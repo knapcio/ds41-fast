@@ -84,7 +84,9 @@ inline bool env_w1w3_p43a() noexcept {
 }
 
 inline constexpr bool use_p43a(int m, int h, int i, bool reuse, int group, int cutoff) noexcept {
-    return (m == 4096 || m == 8192 || m == 16384) && h == 5120 && i == 576 &&
+    // Work is split by expert counts, so the final tile can be partial at
+    // any prompt length. Keep the existing P24D dispatch threshold upstream.
+    return m >= 3584 && m <= 16384 && h == 5120 && i == 576 &&
            !reuse && group == 1 && cutoff < 0;
 }
 
