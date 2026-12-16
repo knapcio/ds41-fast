@@ -98,7 +98,8 @@ static void queue_bounds() {
 }
 
 static void p43a_queues() {
-    assert(!w::use_p43a(4112, 5120, 576, false, 1, -1));
+    assert(!w::use_p43a(3583, 5120, 576, false, 1, -1));
+    assert(!w::use_p43a(16385, 5120, 576, false, 1, -1));
     assert(!w::use_p43a(4096, 4096, 576, false, 1, -1));
     // One 16-tile expert and 16 singletons must share two waves evenly.
     w::P24dWorkItem waves[96]{};
@@ -107,7 +108,7 @@ static void p43a_queues() {
     for (int j = 0; j < 16; ++j)
         w::emit_p43a(j + 1, 65, hot + j * one, hot + 16 * one, 96, waves);
     for (int j = 0; j < 96; ++j) assert((waves[j].ei == 0) == (j % 48 < 24));
-    for (int m : {4096, 8192, 16384}) {
+    for (int m : {3584, 4095, 4096, 4117, 4608, 4609, 8192, 8212, 11999, 12000, 16383, 16384}) {
         assert(w::use_p43a(m, 5120, 576, false, 1, -1));
         assert(!w::use_p43a(m, 5120, 512, false, 1, -1));
         assert(!w::use_p43a(m, 5120, 576, false, 1, 32));

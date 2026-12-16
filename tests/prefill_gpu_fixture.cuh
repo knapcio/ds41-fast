@@ -22,7 +22,12 @@ void stack_map(uint8_t (&dst)[128], uint8_t* data) {
     std::memcpy(dst, &t, sizeof(t));
 }
 
-void w1w3(int m, bool skew, bool ced, bool packed, int split = 0, bool prime = false) {
+enum class W1W3Variant { Sized, Prime, MixedWaves };
+
+void w1w3(int m, bool skew, bool ced, bool packed, int split = 0,
+          W1W3Variant variant = W1W3Variant::Sized) {
+    const bool prime = variant == W1W3Variant::Prime;
+    const bool mixed = variant == W1W3Variant::MixedWaves;
     if (!split) split = m / 2;
     auto h = build_routing(m, skew, 37);
     DevRouting d;
@@ -50,7 +55,7 @@ void w1w3(int m, bool skew, bool ced, bool packed, int split = 0, bool prime = f
         CHECK_CUDA(cudaMemcpy2D(ag.p + kH, stride, xs.p, kH/32, kH/32, m, cudaMemcpyDeviceToDevice));
     }
     auto run = [&](bool candidate) {
-        const bool sized = candidate && !prime;
+        const bool sized = mixed || (candidate && !prime);
         if (ced && sized) {
             w::rt_p24d_build_work_96_kernel<<<1, kE>>>(d.d_offs, count.p, 3, cap, false,
                 items.p, jobs.p, true, 32, sparse.p, ns.p, ctr.p);
@@ -63,7 +68,7 @@ void w1w3(int m, bool skew, bool ced, bool packed, int split = 0, bool prime = f
             nullptr, s1.ptrs.p, nullptr, nullptr, s3.ptrs.p, nullptr, tm1, tm3, true,
             out.p, sc.p, kH, kI, nullptr, packed ? ag.p + split * stride : nullptr,
             split, packed ? stride : 0, -2, ced && sized, sized, ced && sized ? 32 : -1,
-            candidate && prime);
+            candidate && prime, mixed ? candidate : w::env_w1w3_p43a());
     };
     out.fill(0x55); sc.fill(0x55);
     const float ref = time_ms([&]{ run(false); });
@@ -71,8 +76,9 @@ void w1w3(int m, bool skew, bool ced, bool packed, int split = 0, bool prime = f
     out.fill(0xaa); sc.fill(0xaa);
     const float fast = time_ms([&]{ run(true); });
     out.compare(a, "W1W3 FP8"); sc.compare(b, "W1W3 UE8M0");
-    std::printf("W1W3 M=%d skew=%d packed=%d CED=%d M96 %.3f ms %s %.3f ms 0 ULP\n",
-                m, int(skew), int(packed), int(ced), ref, prime ? "primed M96" : "sized", fast);
+    std::printf("W1W3 M=%d skew=%d packed=%d CED=%d %s %.3f ms %s %.3f ms 0 ULP\n",
+                m, int(skew), int(packed), int(ced), mixed ? "sized" : "M96", ref,
+                mixed ? "mixed waves" : prime ? "primed M96" : "sized", fast);
     d.destroy();
 }
 

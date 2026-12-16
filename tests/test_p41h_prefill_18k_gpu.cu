@@ -170,9 +170,10 @@ int main() {
         check_scan<true>(9344, 7040, skew);
         check_scan<true>(131, 135, skew);
         w1w3(4112, skew, false, true, 2048);
+        w1w3(4117, skew, false, true, 2048, W1W3Variant::MixedWaves);
     }
     w1w3(4608, false, false, true, 2304);
-    w1w3(16384, true, false, true, 9344, true);
+    w1w3(16384, true, false, true, 9344, W1W3Variant::Prime);
     check_w2(4112, 2048, 0, true, false);
     check_w2(9344, 0, 0, false, false);
     check_w2(7040, 0, 9344, true, false);
