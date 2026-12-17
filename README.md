@@ -4,7 +4,7 @@
 
 There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`), raw ConnectX-7 200G RoCE RDMA, lossless speculative decoding (`BINV=1`), and a small Rust server speaking both OpenAI and Anthropic APIs.
 
-**Current version · v0.7.6** (2026-12-17) ·
+**Current version · v0.7.7** (2026-12-17) ·
 [Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Tuning](docs/tuning.md) · [Architecture](docs/architecture.md) · [Design notes](docs/design-notes.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
 
 ## ✨ What you get

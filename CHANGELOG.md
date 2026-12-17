@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.7.7 — 2026-12-17
+
+Faster cold prefill for prompt lengths that are not a power of two, and a GPU test fix.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Prefill
+
+- **Mixed W1/W3 waves for any length from 4096 to 16384 rows (PR&nbsp;#3):** chat templates turn a 4096-token prompt into, for example, 4117 rows, which used to bypass the mixed-wave schedule. Mixed waves now apply to every eligible length in that range. Only the work queue changes; each output element is summed in the same order. On 4 nodes, output hashes were identical on all 38 test prompts, and cold-prefill time to first token was about 1–1.5% lower at 4.5K–12K tokens (8,210 tokens: 783&nbsp;ms → 773&nbsp;ms). Set `DS41_PP_W1W3_P43A=0` to disable mixing.
+
+### Tests
+
+- **P41F GPU test (PR&nbsp;#16):** prepares the W2 descriptor table before CUDA graph capture, as runtime initialization does, and keeps its descriptor checks active under `NDEBUG`.
+
 ## v0.7.6 — 2026-12-17
 
 Turns on the bit-exact speedups that v0.7.5 shipped as opt-in.
