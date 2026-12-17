@@ -831,6 +831,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         local_agree.binary_digest_u64,
                         eng->glp_file.effective_digest.data(),
                         eng->glp_file.effective_digest.size());
+                    // DS41_GLP_FUSED changes the attention AllReduce op on GLP layers: fail
+                    // closed if ranks run different effective fusion switches.
+                    const ds41::glp::GlpFusedSwitches glp_fused = ds41::glp::effective_glp_fused_switches(
+                        eng->glp_file, ds41::glp::glp_fused_switches_from_env());
+                    local_agree.binary_digest_u64 = ds41::fold_glp_fused_startup_agreement(
+                        local_agree.binary_digest_u64, glp_fused.ffn, glp_fused.ag);
                 }
                 local_agree.binary_digest_u64 = ds41::fold_vision_startup_agreement(
                     local_agree.binary_digest_u64, eng->vision_enabled, eng->has_all_bias_vl);

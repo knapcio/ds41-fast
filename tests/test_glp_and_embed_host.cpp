@@ -737,6 +737,126 @@ static void test_glp_weightless_v3_mhc_and_isolation() {
     std::printf("[PASS] GLP Weightless v3 (hc_fold_pre_engram) + 4-stream mHC BF16 + cache_namespace_id + StartupAgreement!\n");
 }
 
+// DS41_GLP_FUSED: the effective fusion switches are folded into the startup digest, so
+// ranks that would pick different attention AllReduce ops (FP32 vs BF16-AG) fail closed.
+static void set_glp_fused_env(const char* fused, const char* ffn, const char* ag) {
+    auto apply = [](const char* name, const char* v) {
+        if (v) setenv(name, v, 1); else unsetenv(name);
+    };
+    apply("DS41_GLP_FUSED", fused);
+    apply("DS41_GLP_FUSED_FFN", ffn);
+    apply("DS41_GLP_FUSED_AG", ag);
+}
+
+struct GlpFusedRankEnv {
+    const char* fused;
+    const char* ffn;
+    const char* ag;
+};
+
+static bool glp_fused_cluster_agrees(const ds41::GlpFile& glp, const GlpFusedRankEnv (&env)[4],
+                                     uint64_t base, std::string* err, uint64_t* rank0_digest = nullptr) {
+    std::array<ds41::StartupAgreement, 4> ranks{};
+    for (int r = 0; r < 4; ++r) {
+        set_glp_fused_env(env[r].fused, env[r].ffn, env[r].ag);
+        const ds41::GlpFusedSwitches sw =
+            ds41::glp::effective_glp_fused_switches(glp, ds41::glp::glp_fused_switches_from_env());
+        ranks[r].abi_version = 2u;
+        ranks[r].world_size = 4u;
+        ranks[r].max_slots = 16u;
+        ranks[r].kv_pool_tokens = 524288u;
+        ranks[r].max_graph_m = 64u;
+        ranks[r].flags = ds41::STARTUP_FLAG_GLP_ENABLED;
+        ranks[r].glp_digest_u64 = glp.cache_namespace_id;
+        ranks[r].binary_digest_u64 = ds41::fold_glp_fused_startup_agreement(base, sw.ffn, sw.ag);
+    }
+    set_glp_fused_env(nullptr, nullptr, nullptr);
+    if (rank0_digest) *rank0_digest = ranks[0].binary_digest_u64;
+    return ds41::verify_cluster_agreement(ranks.data(), 4, err);
+}
+
+static void test_glp_fused_startup_agreement() {
+    constexpr int H = ds41::glp::kExpectedHiddenSize;
+    ds41::GlpFile hc{};
+    hc.enabled = true;
+    hc.effective_alpha = 1.0f;
+    hc.hook_point = ds41::GlpHookPoint::HcFoldPreEngram;
+    hc.cache_namespace_id = 0x1234ull;
+    ds41::GlpLayerDirection dir{};
+    dir.layer_index = 5;
+    dir.direction.assign(static_cast<size_t>(H), 0.0f);
+    dir.direction[0] = 1.0f;
+    hc.layers.push_back(dir);
+    REQUIRE(hc.hc_fold_active());
+
+    ds41::GlpFile post = hc;
+    post.hook_point = ds41::GlpHookPoint::PostLayerResidual;
+    ds41::GlpFile alpha0 = hc;
+    alpha0.effective_alpha = 0.0f;
+    REQUIRE(!post.hc_fold_active() && !alpha0.hc_fold_active());
+
+    // Env parsing: master switch gates both parts, parts default on, "0" turns one off.
+    set_glp_fused_env(nullptr, "1", "1");
+    REQUIRE(!ds41::glp::glp_fused_switches_from_env().ffn && !ds41::glp::glp_fused_switches_from_env().ag);
+    set_glp_fused_env("0", nullptr, nullptr);
+    REQUIRE(!ds41::glp::glp_fused_switches_from_env().ffn && !ds41::glp::glp_fused_switches_from_env().ag);
+    set_glp_fused_env("1", nullptr, nullptr);
+    REQUIRE(ds41::glp::glp_fused_switches_from_env().ffn && ds41::glp::glp_fused_switches_from_env().ag);
+    set_glp_fused_env("1", "0", nullptr);
+    REQUIRE(!ds41::glp::glp_fused_switches_from_env().ffn && ds41::glp::glp_fused_switches_from_env().ag);
+    set_glp_fused_env("1", nullptr, "0");
+    REQUIRE(ds41::glp::glp_fused_switches_from_env().ffn && !ds41::glp::glp_fused_switches_from_env().ag);
+    set_glp_fused_env(nullptr, nullptr, nullptr);
+
+    // Fold: both off leaves the digest unchanged; the three "on" combinations are distinct.
+    const uint64_t base = 0x9E3779B97F4A7C15ull;
+    const uint64_t d00 = ds41::fold_glp_fused_startup_agreement(base, false, false);
+    const uint64_t d10 = ds41::fold_glp_fused_startup_agreement(base, true, false);
+    const uint64_t d01 = ds41::fold_glp_fused_startup_agreement(base, false, true);
+    const uint64_t d11 = ds41::fold_glp_fused_startup_agreement(base, true, true);
+    REQUIRE(d00 == base);
+    REQUIRE(d10 != base && d01 != base && d11 != base && d10 != d01 && d10 != d11 && d01 != d11);
+
+    std::string err;
+    uint64_t d0 = 0;
+    const GlpFusedRankEnv all_off[4] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr},
+                                        {nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
+    REQUIRE(glp_fused_cluster_agrees(hc, all_off, base, &err, &d0));
+    REQUIRE(d0 == base); // flag off: identical digest to builds without DS41_GLP_FUSED
+    const GlpFusedRankEnv all_on[4] = {{"1", nullptr, nullptr}, {"1", nullptr, nullptr},
+                                       {"1", nullptr, nullptr}, {"1", nullptr, nullptr}};
+    REQUIRE(glp_fused_cluster_agrees(hc, all_on, base, &err, &d0));
+    REQUIRE(d0 == d11);
+
+    // Mixed ranks fail closed on binary_digest_u64.
+    const GlpFusedRankEnv one_on[4] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr},
+                                       {"1", nullptr, nullptr}, {nullptr, nullptr, nullptr}};
+    err.clear();
+    REQUIRE(!glp_fused_cluster_agrees(hc, one_on, base, &err));
+    REQUIRE(err.find("binary_digest_u64") != std::string::npos);
+    const GlpFusedRankEnv ag_mixed[4] = {{"1", nullptr, nullptr}, {"1", nullptr, "0"},
+                                         {"1", nullptr, nullptr}, {"1", nullptr, nullptr}};
+    err.clear();
+    REQUIRE(!glp_fused_cluster_agrees(hc, ag_mixed, base, &err));
+    REQUIRE(err.find("binary_digest_u64") != std::string::npos);
+    const GlpFusedRankEnv ffn_mixed[4] = {{"1", "0", nullptr}, {"1", nullptr, nullptr},
+                                          {"1", nullptr, nullptr}, {"1", nullptr, nullptr}};
+    err.clear();
+    REQUIRE(!glp_fused_cluster_agrees(hc, ffn_mixed, base, &err));
+
+    // Part switches without the master switch have no effect -> still agree.
+    const GlpFusedRankEnv parts_only[4] = {{nullptr, "0", nullptr}, {nullptr, nullptr, "1"},
+                                           {nullptr, nullptr, nullptr}, {"0", "1", "1"}};
+    REQUIRE(glp_fused_cluster_agrees(hc, parts_only, base, &err));
+
+    // GLP not in hc_fold_pre_engram mode (post-layer hook, or alpha 0): switches are inert,
+    // so mixed environments still agree and leave the digest unchanged.
+    REQUIRE(glp_fused_cluster_agrees(post, one_on, base, &err, &d0) && d0 == base);
+    REQUIRE(glp_fused_cluster_agrees(alpha0, one_on, base, &err, &d0) && d0 == base);
+
+    std::printf("[PASS] DS41_GLP_FUSED effective switches in StartupAgreement: mixed ranks rejected, flag-off digest unchanged!\n");
+}
+
 } // namespace
 
 int main() {
@@ -746,6 +866,7 @@ int main() {
     test_glp_cpu_projection();
     test_glp_invalid_files();
     test_glp_weightless_v3_mhc_and_isolation();
+    test_glp_fused_startup_agreement();
     std::printf("=== ALL HOST GLP & SHARDED EMBED TESTS PASSED ===\n");
     return 0;
 }

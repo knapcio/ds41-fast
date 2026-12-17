@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -79,7 +80,41 @@ struct GlpFile {
     bool is_noop() const noexcept {
         return !enabled || effective_alpha == 0.0f;
     }
+
+    // True when the `hc_fold_pre_engram` fold and companion o_proj hook run (the only GLP
+    // mode that DS41_GLP_FUSED changes).
+    bool hc_fold_active() const noexcept {
+        return enabled && effective_alpha != 0.0f && hook_point == GlpHookPoint::HcFoldPreEngram && !layers.empty();
+    }
 };
+
+// Opt-in bit-exact GLP fusions (default OFF). DS41_GLP_FUSED=1 enables every part;
+// DS41_GLP_FUSED_FFN=0 or DS41_GLP_FUSED_AG=0 switches one part off again.
+// Shared by the runtime and the startup agreement so both read the same values.
+struct GlpFusedSwitches {
+    bool ffn = false; // fused FFN->next boundary kernel + multi-CTA deferred rsqrt
+    bool ag  = false; // BF16-AG attention AllReduce on hc_fold_pre_engram layers
+};
+
+inline bool glp_fused_env_on(const char* name, bool unset_value) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return unset_value;
+    return std::atoi(v) != 0;
+}
+
+inline GlpFusedSwitches glp_fused_switches_from_env() noexcept {
+    GlpFusedSwitches s{};
+    if (!glp_fused_env_on("DS41_GLP_FUSED", false)) return s;
+    s.ffn = glp_fused_env_on("DS41_GLP_FUSED_FFN", true);
+    s.ag  = glp_fused_env_on("DS41_GLP_FUSED_AG", true);
+    return s;
+}
+
+// Switches that actually change execution: both parts act only on hc_fold_pre_engram layers.
+inline GlpFusedSwitches effective_glp_fused_switches(const GlpFile& glp, GlpFusedSwitches env) noexcept {
+    if (!glp.hc_fold_active()) return GlpFusedSwitches{};
+    return env;
+}
 
 struct SyntheticGlpSpec {
     uint32_t gguf_version = kGgufVersion;
@@ -159,6 +194,7 @@ void apply_glp_mhc4_mean_bf16_cpu(uint16_t* h4, const float* dir, int active_tok
 
 namespace ds41 {
 using glp::GlpFile;
+using glp::GlpFusedSwitches;
 using glp::GlpHookPoint;
 using glp::GlpLayerDirection;
 using glp::SyntheticGlpSpec;

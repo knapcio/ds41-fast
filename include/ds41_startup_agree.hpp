@@ -524,6 +524,28 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
     return true;
 }
 
+// DS41_GLP_FUSED: the AG part changes the attention AllReduce op (FP32 vs BF16-AG) on GLP
+// layers, so every rank must run the same effective switches. Pass the EFFECTIVE values
+// (after GLP-active gating). Both off leaves the digest unchanged (same as before the flag).
+inline uint64_t fold_glp_fused_startup_agreement(
+    uint64_t binary_digest_u64,
+    bool fused_ffn_effective,
+    bool fused_ag_effective
+) noexcept {
+    if (!fused_ffn_effective && !fused_ag_effective) return binary_digest_u64;
+    const uint8_t tag[6] = {
+        'G', 'L', 'F', '1',
+        static_cast<uint8_t>(fused_ffn_effective ? 1u : 0u),
+        static_cast<uint8_t>(fused_ag_effective ? 1u : 0u),
+    };
+    uint64_t h = binary_digest_u64;
+    for (size_t i = 0u; i < sizeof(tag); ++i) {
+        h ^= static_cast<uint64_t>(tag[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 inline uint64_t fold_vision_startup_agreement(
     uint64_t binary_digest_u64,
     bool vision_enabled,
