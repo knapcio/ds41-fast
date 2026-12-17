@@ -23,8 +23,10 @@ using Top8 = gumbel_top8::DsparkTop8Out;
 // this path. Never make a collective conditional on a local graph-cache hit.
 constexpr uint32_t kCommandMask = 0xffu << 12;
 inline bool enabled() {
+    // Opt-in. With the pipeline a queued K5 draft blocks the K5->K7 promotion
+    // after a fully accepted step, and each step pays its extra kernels.
     const char* opt = std::getenv("DS41_C1_GPU_PIPELINE");
-    return !opt || !*opt || std::strcmp(opt, "1") == 0;
+    return opt && std::strcmp(opt, "1") == 0;
 }
 inline bool allow_dyn_k() {
     const char* opt = std::getenv("DS41_C1_PIPE_ALLOW_DYNK");
