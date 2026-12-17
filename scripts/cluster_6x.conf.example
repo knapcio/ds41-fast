@@ -1,0 +1,17 @@
+# TP6 example: copy to cluster.conf and replace the example SSH aliases and RoCE addresses.
+# The launcher runs TP6 when DS41_HOSTS lists six hosts. Keep hosts, IPs and rank files in the
+# same order. The pack dir defaults to ~/models/ds41-pack-tp6 (pack_model_1214.py --world-size 6).
+DS41_HOSTS=(spark-01 spark-02 spark-03 spark-04 spark-05 spark-06)
+DS41_PEERS=198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610,198.51.100.15:29610,198.51.100.16:29610
+DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3
+DS41_PORT=8199
+DS41_MAX_SLOTS=64
+DS41_KV_TOKENS=20971520
+DS41_MAX_MODEL_LEN=1048576
+DS41_ENGRAM_SAFETY_FLOOR_MIB=4096
+DS41_MIN_FREE_MIB=3072
+DS41_PREBOOT_COMPACT=1
+
+# Operational overrides (see docs/tuning.md for built-in defaults and advanced knobs).
+# Keep the array on one line.
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000)
