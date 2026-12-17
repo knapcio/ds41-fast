@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.7.6 — 2026-12-17
+
+Turns on the bit-exact speedups that v0.7.5 shipped as opt-in.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### New Defaults
+
+| Variable | Old default | New default | Effect |
+| :--- | :---: | :---: | :--- |
+| `DS41_PREFIX_PARK` | `0` | `1` | Multi-turn prefix caching, `0-ULP` against cold prefill |
+| `DS41_PREFIX_RESUME` | `0` | `2` | Prefix resume after an early divergence (needs prefix caching) |
+| `DS41_GLP_FUSED` | `0` | `1` | Fused GLP decode path; no effect without a GLP vector |
+
+All three leave output identical; see the v0.7.5 notes for the validation. Set a variable to `0` to restore the previous behaviour. Set `DS41_PREFIX_PARK=0` to measure cold prefill and for multi-tenant serving, since cached state is shared across requests.
+
 ## v0.7.5 — 2026-12-17
 
 Faster single-stream decode by default, an opt-in prefix resume that serves edited long prompts without a full prefill, and a faster bit-exact GLP decode path.

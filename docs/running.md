@@ -26,7 +26,7 @@ The default transport uses a **200G RoCE switch** for the full mesh of six rank 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change. Deploy both together, because the frontend rejects a library with a different ABI version.
 
 1. Stop the cluster: `scripts/cluster_4x_stop.sh --config cluster.conf`
-2. Check out v0.7.5 and run the [build step](#1-build-on-gb10) on rank 0.
+2. Check out v0.7.6 and run the [build step](#1-build-on-gb10) on rank 0.
 3. Copy both files to the workers and relaunch:
 
 ```bash
@@ -159,20 +159,18 @@ scripts/cluster_4x_start.sh --config cluster.conf --glp /path/to/vector.gguf --g
 
 ## Multi-turn prefix caching
 
-With `DS41_PREFIX_PARK=1`, a follow-up turn reuses the KV state of the conversation so far instead of prefilling it again. Turn it on for coding agents and other interactive multi-turn sessions. Keep `DS41_BATCH_INVARIANT_EXACT=1`, the setting it was verified with.
+A follow-up turn reuses the KV state of the conversation so far instead of prefilling it again. Prefix caching (`DS41_PREFIX_PARK`) and prefix resume (`DS41_PREFIX_RESUME=2`) are on by default since v0.7.6. Keep `DS41_BATCH_INVARIANT_EXACT=1`, the setting they were verified with.
 
-`DS41_PREFIX_PARK` defaults to `0` so cold-prefill benchmarks stay uncached. To turn it on in your `cluster.conf`, add `DS41_PREFIX_PARK=1` to the `DS41_ENV` array and relaunch:
+Cached state is shared across requests, so turn caching off for multi-tenant serving. To measure cold prefill, add `DS41_PREFIX_PARK=0` to the `DS41_ENV` array of your `cluster.conf` and relaunch:
 
 ```bash
 scripts/cluster_4x_stop.sh --config cluster.conf
-# Edit cluster.conf to include DS41_PREFIX_PARK=1 inside DS41_ENV=(...)
+# Edit cluster.conf to include DS41_PREFIX_PARK=0 inside DS41_ENV=(...)
 grep -o 'DS41_PREFIX_PARK=[01]' cluster.conf
 scripts/cluster_4x_start.sh --config cluster.conf
 ```
 
-Remove it (or set `DS41_PREFIX_PARK=0`) and relaunch before measuring cold prefill.
-
-Verified on four Sparks with `DS41_PREFIX_PARK=1` and `BINV=1`:
+Verified on four Sparks with prefix caching on and `BINV=1`:
 
 | Check | Result |
 | :--- | :--- |
@@ -217,7 +215,7 @@ Use [the example config](../scripts/cluster.conf.example) for the v0.7 release, 
 | `DS41_ENGRAM_CACHE_MIB` | 8192 | Requested cache per node, subject to the memory floor |
 | `DS41_ENGRAM_SAFETY_FLOOR_MIB` | 4096 | Reserve after runtime allocation that allows the full 8 GiB cache with the release KV pool |
 | `DS41_SPEC_MEM` | 0 | Disable persistent learned continuations |
-| `DS41_PREFIX_PARK` | 0 | [Multi-turn prefix caching](#multi-turn-prefix-caching). Set to 1 for interactive sessions and keep 0 for cold-prefill benchmarks |
+| `DS41_PREFIX_PARK` | 1 | [Multi-turn prefix caching](#multi-turn-prefix-caching). Set to 0 for cold-prefill benchmarks and multi-tenant serving |
 | `DS41_SPEC_K`, `DS41_SPEC_VERIFY_MODE` | 5, gumbel | DSpark qualification settings in the template |
 | `DS41_DSPARK_GUMBEL_1AG` | 0 | Experimental C1 Shared-Gumbel rollout. Set to 1 on all four ranks to gather 64 base logits and Markov rows per rank per depth in one collective. Active history biases, dense draft output, refiners and hybrid races use the existing path. Proposal coverage and acceptance can change. |
 | `DS41_PREFILL_CHUNK`, `DS41_PREFILL_HYBRID_16K_W1W3` | 16384, 1 | Enable the large-prompt hybrid prefill path |
