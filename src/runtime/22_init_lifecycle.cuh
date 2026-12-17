@@ -365,6 +365,8 @@ bool Ds41Tp4Runtime::init(
     dspark_win_slot_epoch_.assign(static_cast<size_t>(cfg_.max_slots), 0ULL);
     spec_verify_mode_ = ds41::bverify::parse_spec_verify_mode_env();
     gumbel_top8_cfg_  = ds41::gumbel_top8::parse_top8_switch_config_env();
+    // Hybrid TopClean U TopRace quotas only fit the TP4 {12,2,1,1} gather; TP6 drafts use the clean path.
+    if (weights_->world_size() != 1 && weights_->world_size() != kWorldSize) gumbel_top8_cfg_.hybrid_toprace = false;
     last_draft_top8_valid_   = false;
     last_draft_top8_is_pi_   = false;
     last_draft_top8_K_       = 0;
@@ -705,6 +707,17 @@ bool Ds41Tp4Runtime::init(
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<128, true>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<64, false>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<128, false>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    // TP6 (I_rank = 384) instantiations of the K-templated W2 kernels need the same opt-in.
+    (void)cudaFuncSetAttribute(rt_moe_prefill_w2_c4_k128_kernel<64, 384>,       cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_moe_prefill_w2_c4_k128_kernel<128, 384>,      cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_c4_opt_kernel<64, true, 384>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_c4_opt_kernel<128, true, 384>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_c4_opt_kernel<64, false, 384>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_c4_opt_kernel<128, false, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<64, true, 384>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<128, true, 384>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<64, false, 384>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<128, false, 384>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, false>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, true>,      cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, false>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
@@ -865,8 +878,10 @@ bool Ds41Tp4Runtime::init(
                 // agreement and never allocate or retry from a queued draft.
                 const bool mk_ready = ensure_dspark_mk_int8_head(
                     eff_mk_h, hw_boot.rows, weights_->head_vocab_offset(), &p20a_err);
+                // The 1-AllGather shortlist is laid out for 4 equal vocab shards
+                // (gumbel_1ag::eligible() also requires V_local == V / 4).
                 gumbel_1ag_ready_ = mk_ready &&
-                    ds41::is_distributed_tp_world_size(weights_->world_size()) &&
+                    (weights_->world_size() == kWorldSize) &&
                     ds41::gumbel_1ag::enabled() && ensure_dspark_shortlist_scratch(kMaxSpecK, &p20a_err);
             }
         }

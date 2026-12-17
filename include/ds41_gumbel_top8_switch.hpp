@@ -1546,6 +1546,7 @@ DS41_GT8_HD RankTop12LseCand extract_local_asym_lse(
 ) noexcept {
     const int32_t k_local = asym_rank_k_local(rank, world_size);
     if (k_local >= 12) return extract_local_topk_lse<12>(local_logits, V_local, vocab_off, temperature);
+    if (k_local == 10) return extract_local_topk_lse<10>(local_logits, V_local, vocab_off, temperature); // TP6 rank 0
     if (k_local == 4)  return extract_local_topk_lse<4>(local_logits, V_local, vocab_off, temperature);
     if (k_local == 2)  return extract_local_topk_lse<2>(local_logits, V_local, vocab_off, temperature);
     return extract_local_topk_lse<1>(local_logits, V_local, vocab_off, temperature);

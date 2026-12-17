@@ -5059,13 +5059,13 @@ __global__ void dspark_reduce_asym_top16_lse_pack_kernel(
     __shared__ uint8_t  sm_use_bayes_warp;
 
     if (lane == 0) {
-        const int w = (world_size > kTop8Ranks)
-            ? kTop8Ranks
+        const int w = (world_size > kMaxTopRanks)
+            ? kMaxTopRanks
             : ((world_size > 0) ? world_size : 1);
         const float neg_inf = -static_cast<float>(INFINITY);
-        RankTop12LseCand ranks[kTop8Ranks];
+        RankTop12LseCand ranks[kMaxTopRanks];
         #pragma unroll
-        for (int r = 0; r < kTop8Ranks; ++r) {
+        for (int r = 0; r < kMaxTopRanks; ++r) {
             if (r < w) {
                 ranks[r] = gathered_wxbc[static_cast<size_t>(r) * bc + bi];
             } else {
@@ -5561,6 +5561,12 @@ inline void launch_dspark_markov_asym_lse_clean_batched(
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
             d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+    } else if (k_local == 10) {  // TP6 rank 0 quota
+        launch_dspark_markov_asym_lse_clean_batched_k<10>(
+            d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
+            d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
+            d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
     } else if (k_local == 4) {
         launch_dspark_markov_asym_lse_clean_batched_k<4>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
@@ -5589,6 +5595,8 @@ inline void launch_dspark_asym_lse_final_pack(
 ) {
     if (k_local >= 12) {
         dspark_asym_lse_final_pack_kernel<12><<<bc, 64, 0, stream>>>(d_part_top12, d_out_top12, bc, n_ctas, pack_offset);
+    } else if (k_local == 10) {  // TP6 rank 0 quota
+        dspark_asym_lse_final_pack_kernel<10><<<bc, 64, 0, stream>>>(d_part_top12, d_out_top12, bc, n_ctas, pack_offset);
     } else if (k_local == 4) {
         dspark_asym_lse_final_pack_kernel<4><<<bc, 64, 0, stream>>>(d_part_top12, d_out_top12, bc, n_ctas, pack_offset);
     } else if (k_local == 2) {
@@ -5630,6 +5638,9 @@ inline void launch_dspark_local_asym_lse_strided_pack(
     }
     if (k_local >= 12) {
         dspark_local_asym_lse_strided_pack_kernel<12><<<bc, 256, 0, stream>>>(
+            d_local_logits, d_temps, d_out_top12, bc, K, j, V_local, vocab_offset, pack_offset);
+    } else if (k_local == 10) {  // TP6 rank 0 quota
+        dspark_local_asym_lse_strided_pack_kernel<10><<<bc, 256, 0, stream>>>(
             d_local_logits, d_temps, d_out_top12, bc, K, j, V_local, vocab_offset, pack_offset);
     } else if (k_local == 4) {
         dspark_local_asym_lse_strided_pack_kernel<4><<<bc, 256, 0, stream>>>(
@@ -5764,8 +5775,8 @@ __global__ void dspark_p19c_entropy_merge_and_scales_kernel(
 
     const int bi = row / K;
     const int j  = row % K;
-    const int W  = (world_size < 1) ? 1 : ((world_size > 4) ? 4 : world_size);
-    ds41::propcal_p19c::ShardEntropyStats sh[4];
+    const int W  = (world_size < 1) ? 1 : ((world_size > ds41::kMaxWorldSize) ? ds41::kMaxWorldSize : world_size);
+    ds41::propcal_p19c::ShardEntropyStats sh[ds41::kMaxWorldSize];
     for (int r = 0; r < W; ++r) {
         sh[r] = d_all_stats[r * total_rows + row];
     }
@@ -6013,7 +6024,7 @@ __global__ void dspark_p19c_reduce_qmix_kernel(
     const int bi = static_cast<int>(blockIdx.x);
     if (bi >= bc || threadIdx.x != 0) return;
 
-    const int W = (world_size < 1) ? 1 : ((world_size > 4) ? 4 : world_size);
+    const int W = (world_size < 1) ? 1 : ((world_size > ds41::kMaxWorldSize) ? ds41::kMaxWorldSize : world_size);
     const int sr = (self_rank >= 0 && self_rank < W) ? self_rank : 0;
 
     // 1. Reduce global neural draw d_j^D across ranks 0..W-1
@@ -6041,7 +6052,7 @@ __global__ void dspark_p19c_reduce_qmix_kernel(
 
     if (stoch && stok >= 0 && sphat > 0.0f) {
         const double inv_tq = 1.0 / (static_cast<double>(t_val) * gcouple);
-        ds41::bverify::ShardLogSumExpTok sh[4];
+        ds41::bverify::ShardLogSumExpTok sh[ds41::kMaxWorldSize];
         for (int r = 0; r < W; ++r) {
             const auto& pr = d_gathered[r * bc + bi];
             sh[r].max_x     = pr.max_x;

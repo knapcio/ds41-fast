@@ -314,7 +314,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const bool single_rank = (weights_->world_size() <= 1);
     const bool use_tp4_ring_graph =
         (!single_rank) &&
-        (weights_->world_size() == kWorldSize) &&
+        ds41::is_distributed_tp_world_size(weights_->world_size()) &&
         static_cast<bool>(comm_.allgather_decode_bytes) &&
         comm_.allgather_decode_bytes_graph_capturable &&
         comm_.dspark_ring_graph_enabled &&
@@ -358,9 +358,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         for (int j = 0; j < k_eff; ++j) {
             DraftSparseSupportRow row{};
             struct Cand { float v; int32_t id; };
-            Cand pool[kWorldSize * ds41::gumbel_top8::kAsymMaxRankCands];
+            Cand pool[ds41::kMaxWorldSize * ds41::gumbel_top8::kAsymMaxRankCands];
             int n_pool = 0;
-            double r_lse[kWorldSize + 1];
+            double r_lse[ds41::kMaxWorldSize + 1];
             double max_r_lse = -1e300;
             int n_rlse = 0;
 
@@ -878,7 +878,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             dspark_int8::dspark_p19c_entropy_merge_and_scales_kernel<><<<bc * K, 1, 0, stream_>>>(
                 d_ent_src, d_p19c_tables_ + b0, d_sample_temps_,
                 d_p19c_h_buckets_, d_p19c_row_cB_, d_p19c_row_cM_,
-                bc, K, tp4_ring_mode ? kWorldSize : 1);
+                bc, K, tp4_ring_mode ? weights_->world_size() : 1);
         }
         if (p19c_qmix_eff) {
             dspark_int8::dspark_p19c_init_ctx_kernel<><<<1, bc, 0, stream_>>>(
@@ -928,7 +928,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             ds41::dspark_diet_p20a::cuda::launch_dspark_shortlist_1ag_rollout(
                 d_sl_gat, d_dspark_prev_toks_,
                 static_cast<const __nv_bfloat16*>(eff_mk_embed.data), eff_mk_embed.rows,
-                d_out_all, kWorldSize, K, ds41::dspark_diet_p20a::kShortlistTopS,
+                d_out_all, weights_->world_size(), K, ds41::dspark_diet_p20a::kShortlistTopS,
                 dspark_base_scale, dspark_mk_scale, stream_,
                 stream_mb_publish ? d_dspark_stream_mb_ : nullptr);
             return check_cuda(cudaGetLastError(), "run_chunk_head_and_rollout_sl1ag", step_err);
@@ -1094,7 +1094,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 }
                 if (b2_active) {
                     ds41::dspark_p17f::dspark_reduce_asym_top16_lse_pack_p17f_kernel<true><<<histories, 32, 0, stream_>>>(
-                        d_top12_gather, kWorldSize, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+                        d_top12_gather, weights_->world_size(), d_sample_seeds_, d_sample_pos_, d_sample_temps_,
                         d_sample_top_ps_, conf_ptr, gumbel_top8_cfg_, j, d_top8_out, dev_next_prev,
                         histories, j * bc, (stream_mb_publish && b0 == 0 && bc == 1) ? d_dspark_stream_mb_ : nullptr,
                         d_b2_weights_, d_b2_ctx_, paired ? 0 : n_base, queued_publication, y_row);
@@ -1106,7 +1106,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     const bool fuse_mb = stream_mb_publish && (b0 == 0) && (bc == 1);
                     ds41::dspark_p17f::dspark_reduce_asym_top16_lse_pack_p17f_kernel<><<<histories, 32, 0, stream_>>>(
                         tp4_ring_mode ? d_top12_gather : d_top12_local,
-                        tp4_ring_mode ? kWorldSize : 1,
+                        tp4_ring_mode ? weights_->world_size() : 1,
                         d_sample_seeds_, d_sample_pos_, d_sample_temps_, d_sample_top_ps_,
                         conf_ptr, gumbel_top8_cfg_, j, d_top8_out, dev_next_prev, histories, j * bc,
                         fuse_mb ? d_dspark_stream_mb_ : nullptr, nullptr, nullptr, 0, queued_publication, y_row);
@@ -1117,7 +1117,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 } else {
                     dspark_int8::dspark_reduce_asym_top16_lse_pack_kernel<><<<bc, 32, 0, stream_>>>(
                         tp4_ring_mode ? d_top12_gather : d_top12_local,
-                        tp4_ring_mode ? kWorldSize : 1,
+                        tp4_ring_mode ? weights_->world_size() : 1,
                         d_sample_seeds_, d_sample_pos_, d_sample_temps_, d_sample_top_ps_,
                         conf_ptr, gumbel_top8_cfg_, j, d_top8_out, dev_next_prev, bc, j * bc);
                     if (stream_mb_publish && b0 == 0) {
@@ -1247,7 +1247,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                             tp4_ring_mode ? d_out_all : d_pack,
                             d_p19c_step_out_,
                             dev_next_prev, d_p19c_ctx_, d_p19c_ctx_len_,
-                            bc, j, tp4_ring_mode ? kWorldSize : 1, weights_->rank(), j * bc,
+                            bc, j, tp4_ring_mode ? weights_->world_size() : 1, weights_->rank(), j * bc,
                             stream_mb_publish && b0 == 0 && bc == 1 ? d_dspark_stream_mb_ : nullptr);
                         if (stream_mb_publish && b0 == 0 && bc != 1) {
                             rt_dspark_publish_step_toks_host_kernel<<<1, 32, 0, stream_>>>(
@@ -1687,7 +1687,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             return false;
         }
         if (extract_sparse_support) {
-            const int sp_w = use_tp4_ring_graph ? kWorldSize : 1;
+            const int sp_w = use_tp4_ring_graph ? weights_->world_size() : 1;
             const void* d_sp_src = use_tp4_ring_graph ? d_dspark_sparse_gather_ : d_dspark_sparse_local_;
             const size_t sp_copy_bytes =
                 static_cast<size_t>(sp_w * K) * sizeof(ds41::gumbel_top8::RankTop12LseCand);
@@ -1714,7 +1714,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
         finish_profile();
         if (extract_sparse_support) {
-            finalize_last_draft_sparse_support(K, use_tp4_ring_graph ? kWorldSize : 1);
+            finalize_last_draft_sparse_support(K, use_tp4_ring_graph ? weights_->world_size() : 1);
         }
         for (int j = 0; j < K; ++j) {
             for (int bi = 0; bi < B; ++bi) {
@@ -1906,7 +1906,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     return false;
                 }
                 if (extract_sparse_support && b0 == 0) {
-                    const int sp_w = use_tp4_ring_graph ? kWorldSize : 1;
+                    const int sp_w = use_tp4_ring_graph ? weights_->world_size() : 1;
                     const void* d_sp_src = use_tp4_ring_graph ? d_dspark_sparse_gather_ : d_dspark_sparse_local_;
                     const size_t sp_copy_bytes =
                         static_cast<size_t>(sp_w * K) * sizeof(ds41::gumbel_top8::RankTop12LseCand);
@@ -1932,7 +1932,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     return false;
                 }
                 if (extract_sparse_support && b0 == 0) {
-                    finalize_last_draft_sparse_support(K, use_tp4_ring_graph ? kWorldSize : 1);
+                    finalize_last_draft_sparse_support(K, use_tp4_ring_graph ? weights_->world_size() : 1);
                 }
                 for (int j = 0; j < K; ++j) {
                     for (int bi = 0; bi < bc; ++bi) {
@@ -2598,19 +2598,19 @@ bool Ds41Tp4Runtime::draft_dspark_fork_continuation(
             }
             if (b2_adapter_active()) {
                 ds41::dspark_p17f::dspark_reduce_asym_top16_lse_pack_p17f_kernel<true><<<1, 32, 0, stream_>>>(
-                    d_top12_gather, kWorldSize, d_sample_seeds_, d_sample_pos_, d_sample_temps_, d_sample_top_ps_,
+                    d_top12_gather, weights_->world_size(), d_sample_seeds_, d_sample_pos_, d_sample_temps_, d_sample_top_ps_,
                     conf_ptr, gumbel_top8_cfg_, j_blk, d_top8_out, dev_next_prev, 1, c, nullptr,
                     d_b2_weights_, d_b2_ctx_, ctx.n_base);
             } else if (ctx.p17f_on) {
                 ds41::dspark_p17f::dspark_reduce_asym_top16_lse_pack_p17f_kernel<><<<1, 32, 0, stream_>>>(
                     ctx.use_tp4_ring_graph ? d_top12_gather : d_top12_local,
-                    ctx.use_tp4_ring_graph ? kWorldSize : 1,
+                    ctx.use_tp4_ring_graph ? weights_->world_size() : 1,
                     d_sample_seeds_, d_sample_pos_, d_sample_temps_, d_sample_top_ps_,
                     conf_ptr, gumbel_top8_cfg_, j_blk, d_top8_out, dev_next_prev, 1, c, nullptr);
             } else {
                 dspark_int8::dspark_reduce_asym_top16_lse_pack_kernel<><<<1, 32, 0, stream_>>>(
                     ctx.use_tp4_ring_graph ? d_top12_gather : d_top12_local,
-                    ctx.use_tp4_ring_graph ? kWorldSize : 1,
+                    ctx.use_tp4_ring_graph ? weights_->world_size() : 1,
                     d_sample_seeds_, d_sample_pos_, d_sample_temps_, d_sample_top_ps_,
                     conf_ptr, gumbel_top8_cfg_, j_blk, d_top8_out, dev_next_prev, 1, c);
             }

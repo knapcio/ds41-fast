@@ -271,7 +271,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // Decide P24B before scheduling the shared producer. A disabled Direct-MR
     // path, incompatible band width or MAX_M cap must retain the P13C cutoff.
     const bool use_w2_opt = (M >= 129) && env_prefill_opt_enabled();
-    const bool use_w2_p13e = use_w2_opt && (I_rank == 576) && env_prefill_w2_p13e();
+    const bool use_w2_p13e = use_w2_opt && (I_rank == 576 || I_rank == 384) && env_prefill_w2_p13e();
     const bool sp_w2_overlap_env = sp_active && []() noexcept -> bool {
         const char* e = std::getenv("DS41_SP_W2_OVERLAP");
         if (!e || e[0] == '\0') return true;
@@ -1368,43 +1368,48 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                 }
             } else if (use_w2_p13e) {
-                if (use_w2_inplace) {
-                    if (a4_m_tile == 64) {
-                        rt_prefill_moe_w2_p13e_kernel<64, true><<<band_sm_count, 512, 49152, stream_>>>(
-                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                            d_expert_offs_, d_active_exp_,
-                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                auto launch_p13e = [&](auto k_tag) {
+                    constexpr int KD = decltype(k_tag)::value;
+                    if (use_w2_inplace) {
+                        if (a4_m_tile == 64) {
+                            rt_prefill_moe_w2_p13e_kernel<64, true, KD><<<band_sm_count, 512, 49152, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_,
+                                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                                H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                        } else {
+                            rt_prefill_moe_w2_p13e_kernel<128, true, KD><<<band_sm_count, 512, 65536, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_,
+                                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                                H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                        }
                     } else {
-                        rt_prefill_moe_w2_p13e_kernel<128, true><<<band_sm_count, 512, 65536, stream_>>>(
-                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                            d_expert_offs_, d_active_exp_,
-                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                        if (a4_m_tile == 64) {
+                            rt_prefill_moe_w2_p13e_kernel<64, false, KD><<<band_sm_count, 512, 49152, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_,
+                                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                                H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                        } else {
+                            rt_prefill_moe_w2_p13e_kernel<128, false, KD><<<band_sm_count, 512, 65536, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_,
+                                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                                H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                        }
                     }
-                } else {
-                    if (a4_m_tile == 64) {
-                        rt_prefill_moe_w2_p13e_kernel<64, false><<<band_sm_count, 512, 49152, stream_>>>(
-                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                            d_expert_offs_, d_active_exp_,
-                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
-                    } else {
-                        rt_prefill_moe_w2_p13e_kernel<128, false><<<band_sm_count, 512, 65536, stream_>>>(
-                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                            d_expert_offs_, d_active_exp_,
-                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
-                    }
-                }
+                };
+                if (I_rank == 384) launch_p13e(std::integral_constant<int, 384>{});
+                else               launch_p13e(std::integral_constant<int, 576>{});
             } else if (use_w2_inplace) {
                 auto launch_opt = [&](auto k_tag) {
                     constexpr int KD = decltype(k_tag)::value;
