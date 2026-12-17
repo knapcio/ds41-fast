@@ -97,7 +97,7 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_CED_P42D_FUSE_SHARED` | `1` | Fused shared-expert reduction in tiled Direct-MR CED W2. Set `0` to disable. |
 | `DS41_CED_W2_P24B_MIN_M` | `320` | Minimum CED token count for Direct-MR tiled W2 (`320..INT_MAX`). |
 | `DS41_PP_M1_P24B` | `1` | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`). Set `0` to disable. |
-| `DS41_PP_W1W3_P43A` | `1` | Mix single-tile and multi-tile experts in W1/W3 prefill waves for `3584 <= M <= 16384`. Automatic P24D dispatch starts at `4096`. Set `0` to disable. |
+| `DS41_PP_W1W3_P43A` | `1` | Mix single-tile and multi-tile experts in W1/W3 prefill waves for `4096 <= M <= 16384` by default. Mixing at `3584 <= M < 4096` requires `DS41_PREFILL_MOE_TMA_W1W3=1` and `DS41_W1W3_P24D=1`. These overrides lower the TMA and P24D thresholds to `129` for all eligible prefills. Set `DS41_PP_W1W3_P43A=0` to disable mixing. |
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
 

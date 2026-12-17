@@ -63,6 +63,8 @@ inline constexpr int kW1W3P24dKStep       = 128;
 inline constexpr int kW1W3P24dMinMAuto    = 4096;
 inline constexpr int kW1W3P24dMinMForce   = 129;
 inline constexpr int kW1W3P24dWsMinMAuto  = 12000;
+inline constexpr int kP43aMinM            = 3584; // Matches the minimum ping-pong chunk size.
+inline constexpr int kP43aMaxM            = 16384;
 
 struct P24dWorkItem {
     // M offsets are multiples of 96. Low two bits count additional tiles
@@ -84,9 +86,9 @@ inline bool env_w1w3_p43a() noexcept {
 }
 
 inline constexpr bool use_p43a(int m, int h, int i, bool reuse, int group, int cutoff) noexcept {
-    // Work is split by expert counts, so the final tile can be partial at
-    // any prompt length. Keep the existing P24D dispatch threshold upstream.
-    return m >= 3584 && m <= 16384 && h == 5120 && i == 576 &&
+    // Each expert's row count bounds its last tile, so M need not be a power
+    // of two. The TMA and P24D gates set the automatic minimum of 4096.
+    return m >= kP43aMinM && m <= kP43aMaxM && h == 5120 && i == 576 &&
            !reuse && group == 1 && cutoff < 0;
 }
 

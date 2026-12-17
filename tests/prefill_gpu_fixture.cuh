@@ -22,12 +22,19 @@ void stack_map(uint8_t (&dst)[128], uint8_t* data) {
     std::memcpy(dst, &t, sizeof(t));
 }
 
-enum class W1W3Variant { Sized, Prime, MixedWaves };
+enum class W1W3Variant {
+    DefaultSized, // M96 vs sized, waves from the environment
+    PlainSized,   // M96 vs sized, waves off
+    MixedSized,   // Sized queue, waves off vs on
+    MixedM96,     // Unsized queue, waves off vs on
+    Prime         // Normal vs primed TMA, waves from the environment
+};
 
 void w1w3(int m, bool skew, bool ced, bool packed, int split = 0,
-          W1W3Variant variant = W1W3Variant::Sized) {
+          W1W3Variant variant = W1W3Variant::DefaultSized) {
     const bool prime = variant == W1W3Variant::Prime;
-    const bool mixed = variant == W1W3Variant::MixedWaves;
+    const bool mixed = variant == W1W3Variant::MixedSized || variant == W1W3Variant::MixedM96;
+    const bool default_waves = variant == W1W3Variant::DefaultSized || prime;
     if (!split) split = m / 2;
     auto h = build_routing(m, skew, 37);
     DevRouting d;
@@ -55,7 +62,12 @@ void w1w3(int m, bool skew, bool ced, bool packed, int split = 0,
         CHECK_CUDA(cudaMemcpy2D(ag.p + kH, stride, xs.p, kH/32, kH/32, m, cudaMemcpyDeviceToDevice));
     }
     auto run = [&](bool candidate) {
-        const bool sized = mixed || (candidate && !prime);
+        bool sized = candidate && !prime;
+        bool p43a = default_waves && w::env_w1w3_p43a();
+        if (mixed) {
+            sized = variant == W1W3Variant::MixedSized;
+            p43a = candidate;
+        }
         if (ced && sized) {
             w::rt_p24d_build_work_96_kernel<<<1, kE>>>(d.d_offs, count.p, 3, cap, false,
                 items.p, jobs.p, true, 32, sparse.p, ns.p, ctr.p);
@@ -68,17 +80,35 @@ void w1w3(int m, bool skew, bool ced, bool packed, int split = 0,
             nullptr, s1.ptrs.p, nullptr, nullptr, s3.ptrs.p, nullptr, tm1, tm3, true,
             out.p, sc.p, kH, kI, nullptr, packed ? ag.p + split * stride : nullptr,
             split, packed ? stride : 0, -2, ced && sized, sized, ced && sized ? 32 : -1,
-            candidate && prime, mixed ? candidate : w::env_w1w3_p43a());
+            candidate && prime, p43a);
     };
     out.fill(0x55); sc.fill(0x55);
     const float ref = time_ms([&]{ run(false); });
     const auto a = out.get(), b = sc.get();
+    auto main_queue = [&] {
+        const int n = jobs.get()[0];
+        CHECK_TRUE(n > 0 && n <= cap, "invalid W1W3 queue length");
+        std::vector<w::P24dWorkItem> queue(n);
+        CHECK_CUDA(cudaMemcpy(queue.data(), items.p, n * sizeof(queue[0]), cudaMemcpyDeviceToHost));
+        return queue;
+    };
+    std::vector<w::P24dWorkItem> plain;
+    if (mixed && skew) plain = main_queue();
     out.fill(0xaa); sc.fill(0xaa);
     const float fast = time_ms([&]{ run(true); });
     out.compare(a, "W1W3 FP8"); sc.compare(b, "W1W3 UE8M0");
+    // Uniform routing can produce the same order. Skew must exercise a different queue.
+    if (mixed && skew) {
+        const auto waves = main_queue();
+        CHECK_TRUE(waves.size() != plain.size() ||
+                   std::memcmp(waves.data(), plain.data(), plain.size() * sizeof(plain[0])) != 0,
+                   "mixed waves left the skewed queue unchanged");
+    }
+    const char* baseline = variant == W1W3Variant::MixedSized ? "sized" : "M96";
+    const char* candidate = prime ? "primed M96" : "sized";
+    if (mixed) candidate = "mixed waves";
     std::printf("W1W3 M=%d skew=%d packed=%d CED=%d %s %.3f ms %s %.3f ms 0 ULP\n",
-                m, int(skew), int(packed), int(ced), mixed ? "sized" : "M96", ref,
-                mixed ? "mixed waves" : prime ? "primed M96" : "sized", fast);
+                m, int(skew), int(packed), int(ced), baseline, ref, candidate, fast);
     d.destroy();
 }
 
