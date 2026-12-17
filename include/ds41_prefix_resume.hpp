@@ -35,7 +35,7 @@
 //   - `ds41_swa_cone::min_replay_tokens()` = 3072 only covers the encoder cone
 //     (2540) plus page guards; it ignores the trapezoid and is NOT sufficient.
 //
-// Two exactness levels (see README in the archive for the full argument):
+// Two exactness levels (see the DS41_PREFIX_RESUME row in docs/tuning.md):
 //   Level 1 (strict, shape-identical): s is a multiple of the prefill chunk C;
 //     the replay runs exactly the chunks a cold prefill of the new prompt runs;
 //     every donor entry that is kept was computed by a donor chunk with the
@@ -310,7 +310,7 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
 inline constexpr uint64_t kResumeProtoVersion = 3;
 inline constexpr uint64_t startup_proto_tag(int32_t level) noexcept {
     return level <= 0 ? 0ULL
-                      : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) | static_cast<uint64_t>(level & 0xFF));
+                      : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) | (static_cast<uint64_t>(level & 0xFF) << 24));
 }
 
 // All-rank admission protocol for a resume (CMD_ADOPT_PARKED + kAdoptFlagResume): every rank

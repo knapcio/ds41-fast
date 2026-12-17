@@ -613,6 +613,8 @@ static void test_vote_and_protocol() {
     REQUIRE(pr::startup_proto_tag(0) == 0ULL);
     REQUIRE(pr::startup_proto_tag(1) != 0ULL && pr::startup_proto_tag(2) != 0ULL);
     REQUIRE(pr::startup_proto_tag(1) != pr::startup_proto_tag(2));
+    // The level differs only outside the low flag bits used by pb_cert (0x1) and hfd (0x2).
+    REQUIRE(((pr::startup_proto_tag(1) ^ pr::startup_proto_tag(2)) & 0xFFFFULL) == 0ULL);
     // A peer without resume (tag 0) and one with resume fold different protocol revisions.
     REQUIRE((15ULL ^ pr::startup_proto_tag(1)) != 15ULL);
 }
