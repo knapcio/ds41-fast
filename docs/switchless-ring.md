@@ -2,18 +2,20 @@
 
 **Status: strict opt-in since v0.7.4.** The stock switched transport is unchanged unless you build with `SPARKNET_DIR` and set `DS41_SPARKNET_MAP`.
 
-The backend is [christopherowen/dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking) (`sparknet`, Apache-2.0), a plain-C RoCE library. On a four-node cable ring it:
+The backend is [christopherowen/dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking) (`sparknet` `v0.7.0+`, Apache-2.0), a plain-C RoCE library. On a four-node cable ring it:
 
 - registers the `GpuDirectRingAllocator` slab directly with the local ConnectX-7 HCAs (Direct-MR)
 - writes to both physical neighbors, `(r+1)&3` and `(r+3)&3`, in one RDMA hop
-- reaches the opposite rank, `r^2`, through a cut-through relay on two paths (rail 0 clockwise, rail 1 counterclockwise)
+- reaches the opposite rank, `r^2`, through a 64×256 KiB 3-tier cut-through relay on two paths (rail 0 clockwise, rail 1 counterclockwise)
+- runs host-side Engram sparse A2A over `roce_ctx_t` with cut-through `ring4` relay
 - carries rank 0 → worker control traffic over RDMA
 
 ## Build
 
-`SPARKNET_DIR` is empty by default, and the Makefile never searches for a checkout. Pass the path explicitly:
+Clone `dgx-spark-networking` `v0.7.0` (or newer) and pass `SPARKNET_DIR` explicitly (`SPARKNET_DIR` is empty by default, and the Makefile never searches for a checkout):
 
 ```bash
+git clone --branch v0.7.0 https://github.com/christopherowen/dgx-spark-networking.git /path/to/dgx-spark-networking
 make -B -j4 lib-cuda SPARKNET_DIR=/path/to/dgx-spark-networking
 ```
 
