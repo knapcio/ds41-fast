@@ -8,7 +8,7 @@ Faster cold prefill for prompt lengths that are not a power of two, and a GPU te
 
 ### Prefill
 
-- **Mixed W1/W3 waves for any length from 4096 to 16384 rows (PR&nbsp;#3):** chat templates turn a 4096-token prompt into, for example, 4117 rows, which used to bypass the mixed-wave schedule. Mixed waves now apply to every eligible length in that range. Only the work queue changes; each output element is summed in the same order. On 4 nodes, output hashes were identical on all 38 test prompts, and cold-prefill time to first token was about 1–1.5% lower at 4.5K–12K tokens (8,210 tokens: 783&nbsp;ms → 773&nbsp;ms). Set `DS41_PP_W1W3_P43A=0` to disable mixing.
+- **Mixed W1/W3 waves for any length from 4096 to 16384 rows (PR&nbsp;#3):** chat templates turn a 4096-token prompt into, for example, 4117 rows, which used to bypass the mixed-wave schedule. Mixed waves now apply to every eligible length in that range. Only the work queue changes; each output element is summed in the same order. On 4 nodes, output hashes were identical on all 38 test outputs (7 lengths × 5 runs plus 3 long generations), and cold-prefill time to first token was about 1–1.5% lower at 4.5K–12K tokens (8,210 tokens: 783&nbsp;ms → 773&nbsp;ms). Set `DS41_PP_W1W3_P43A=0` to disable mixing.
 
 ### Tests
 
