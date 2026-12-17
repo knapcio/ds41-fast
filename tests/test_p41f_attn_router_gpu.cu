@@ -261,10 +261,14 @@ void w2(cudaStream_t s) {
     auto* state = a.alloc<uint32_t>(lpt::kLptStateU32Count);
     CUDA(cudaDeviceSynchronize());
 
-    // Match runtime initialization. A cold lookup alone only returns offsets.
+    // Lookup never builds descriptors. Prepare them before capture, as runtime init does.
     const auto cold = lpt::detail::w2_rows(sc, tab, H, I);
-    if (cold.descriptors || cold.table != tab || !lpt::detail::prepare_w2_rows(sc, tab, H, I)) {
-        std::fprintf(stderr, "expected cold W2 offsets followed by successful table preparation\n");
+    if (cold.descriptors || cold.table != tab) {
+        std::fprintf(stderr, "cold W2 lookup did not return the offsets table\n");
+        std::exit(1);
+    }
+    if (!lpt::detail::prepare_w2_rows(sc, tab, H, I)) {
+        std::fprintf(stderr, "W2 descriptor table preparation failed\n");
         std::exit(1);
     }
     const auto prepared = lpt::detail::w2_rows(sc, tab, H, I);
