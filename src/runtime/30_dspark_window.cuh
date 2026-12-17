@@ -335,8 +335,11 @@ bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
             weights_->world_size(), count, H, static_cast<bool>(comm_.allgather_bf16),
             comm_.ring_decode_ag_enabled);
     if (use_shard_main) {
-        const int n_local = H / 4; // 1280 (1280 % 32 == 0!)
-        const int row_off = weights_->rank() * n_local;
+        const int W = weights_->world_size();
+        const int R = weights_->rank();
+        const int n_local   = ds41::sharded::shard_row_local(R, W, H);
+        const int row_off   = ds41::sharded::shard_row_offset(R, W, H);
+        const int wire_cols = ds41::sharded::shard_row_wire_cols(W, H);
         if (use_fp4_main) {
             launch_act_quant_mxfp8(d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, count, tap_dim, stream_);
             ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
@@ -347,8 +350,8 @@ bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
                               dsp.main_proj, d_sharded_ag_tx_, true,
                               count, n_local, tap_dim, row_off, 0, stream_);
         }
-        const size_t elems_per_rank = static_cast<size_t>(count) * static_cast<size_t>(n_local);
-        if (count == 1) {
+        const size_t elems_per_rank = static_cast<size_t>(count) * static_cast<size_t>(wire_cols);
+        if (count == 1 && W == 4) {
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_dspark_seed_x_, elems_per_rank, stream_, err_out)) {
                 return false;
             }
@@ -357,7 +360,7 @@ bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
                 return false;
             }
             ds41::sharded::launch_unpack_rowshard_bf16(
-                d_sharded_ag_buf_, d_dspark_seed_x_, count, n_local, stream_);
+                d_sharded_ag_buf_, d_dspark_seed_x_, count, n_local, stream_, W, H);
         }
     } else {
         if (use_fp4_main) {
@@ -441,8 +444,11 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
             weights_->world_size(), C_pad, H, static_cast<bool>(comm_.allgather_bf16),
             comm_.ring_decode_ag_enabled);
     if (use_shard_main) {
-        const int n_local = H / 4; // 1280
-        const int row_off = weights_->rank() * n_local;
+        const int W = weights_->world_size();
+        const int R = weights_->rank();
+        const int n_local   = ds41::sharded::shard_row_local(R, W, H);
+        const int row_off   = ds41::sharded::shard_row_offset(R, W, H);
+        const int wire_cols = ds41::sharded::shard_row_wire_cols(W, H);
         if (use_fp4_main) {
             ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
                 d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, dspark_main_proj_fp4_,
@@ -452,14 +458,14 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
                               dsp.main_proj, d_sharded_ag_tx_, true,
                               C_pad, n_local, tap_dim, row_off, 0, stream_);
         }
-        const size_t elems_per_rank = static_cast<size_t>(C_pad) * static_cast<size_t>(n_local);
+        const size_t elems_per_rank = static_cast<size_t>(C_pad) * static_cast<size_t>(wire_cols);
         prep_mark(p38a::AgStart);
         if (!run_allgather_bf16(d_sharded_ag_tx_, d_sharded_ag_buf_, elems_per_rank, stream_, err_out)) {
             return false;
         }
         prep_mark(p38a::AgEnd);
         ds41::sharded::launch_unpack_rowshard_bf16(
-            d_sharded_ag_buf_, d_dspark_seed_x_, C_pad, n_local, stream_);
+            d_sharded_ag_buf_, d_dspark_seed_x_, C_pad, n_local, stream_, W, H);
     } else {
         if (use_fp4_main) {
             ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(

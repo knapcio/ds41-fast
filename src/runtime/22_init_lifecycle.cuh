@@ -503,7 +503,7 @@ bool Ds41Tp4Runtime::init(
     if (ds41::is_distributed_tp_world_size(weights_->world_size()) && comm_.allgather_bf16) {
         sharded_max_m_ = std::min(std::max(max_M, 1), ds41::sharded::kShardScratchMaxM);
         const size_t shard_cols_max = (weights_->world_size() == 6)
-            ? static_cast<size_t>(ds41::sharded::shard_qkv_wire_cols(6, kQLoraRank, kHeadDim)) // 320
+            ? static_cast<size_t>(ds41::sharded::shard_row_wire_cols(6, kEngramKvOutDim)) // 4288 (>= 864, >= 320)
             : static_cast<size_t>(kEngramKvOutDim / 4); // 6400 (>= 1280, >= 448)
         const size_t tx_bytes = static_cast<size_t>(sharded_max_m_) * shard_cols_max * sizeof(__nv_bfloat16);
         const size_t ag_bytes = static_cast<size_t>(weights_->world_size()) * tx_bytes;

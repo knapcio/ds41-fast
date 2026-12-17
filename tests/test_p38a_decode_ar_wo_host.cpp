@@ -81,6 +81,24 @@ static void test_collectives() {
     assert(qr_bytes_sum == size_t(kQLoraRank) * kHiddenSize);
     assert(kv_bytes_sum == size_t(kHeadDim) * kHiddenSize);
     assert(!sharded::qkv_weight_span(6, kQLoraRank, kHiddenSize, kQLoraRank, 6).bytes);
+    // TP6 32-aligned uneven row-sharding for main_proj (5120) and engram.wkv (25600)
+    constexpr int kEngramWkvRows = 25600;
+    assert(sharded::should_shard_main_proj(6, 16, kHiddenSize, true, true));
+    assert(sharded::should_shard_engram_wkv(6, 16, kEngramWkvRows, true, true, false));
+    assert(!sharded::should_shard_engram_wkv(6, 16, kEngramWkvRows, true, true, true));
+    for (int full_n : {kHiddenSize, kEngramWkvRows}) {
+        const int wire = sharded::shard_row_wire_cols(6, full_n);
+        assert((wire % 32) == 0);
+        int sum = 0;
+        for (int r = 0; r < 6; ++r) {
+            const int loc = sharded::shard_row_local(r, 6, full_n);
+            const int off = sharded::shard_row_offset(r, 6, full_n);
+            assert((loc % 32) == 0 && loc > 0 && loc <= wire);
+            assert(off == sum);
+            sum += loc;
+        }
+        assert(sum == full_n);
+    }
 }
 
 static void test_accounting() {

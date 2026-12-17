@@ -131,7 +131,7 @@ inline constexpr bool projection_enabled(Z2bMatrixKind kind, bool all_dense, boo
 }
 
 inline constexpr bool use_p37d_shared_w2(bool enabled, int m, int n, int k, bool needs_epilogue) noexcept {
-    return enabled && !needs_epilogue && m >= 1 && m <= 8 && n == 5120 && k == 576;
+    return enabled && !needs_epilogue && m >= 1 && m <= 8 && n == 5120 && (k == 576 || k == 384);
 }
 
 inline bool should_dispatch_decode(
