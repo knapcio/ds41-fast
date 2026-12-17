@@ -1,6 +1,7 @@
-// Verifies exact effective-flag parity between the header-exposed C++
-// production defaults (when DS41_* env vars are unset) and the legacy 48-flag
-// scripts/cluster.conf.example release recipe, plus strict override handling.
+// Verifies the header-exposed C++ production defaults (when DS41_* env vars
+// are unset) against the release recipe, plus strict override handling. The
+// recipe matches the legacy 48-flag profile except DS41_C1_GPU_PIPELINE, which
+// is now opt-in.
 // (Runtime-TU-only flags such as DS41_BATCH_INVARIANT_EXACT, DS41_CDFP16_RS,
 // DS41_PP_FUSE_P43B, DS41_LONGCTX_CERT_PRUNE, DS41_PB_CERT_BV,
 // DS41_PREFILL_CHUNK, and DS41_PROFILE_* are compiled in src/runtime/ and
@@ -157,6 +158,6 @@ int main() {
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("-1") == false);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("1junk") == false);
 
-    std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults == legacy release profile + overrides verified)\n");
+    std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults and overrides verified)\n");
     return 0;
 }

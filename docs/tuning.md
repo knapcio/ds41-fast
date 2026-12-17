@@ -57,12 +57,12 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_INLINE_W2_SCALES` | `1` | Inline UE8M0 W2 scale descriptors in decode LPT MoE. Set `0` for legacy offset table. |
 | `DS41_C1_W1W3` | `1` | C1 small-M MoE W1/W3 specialization (`M <= 8`). Set `0` to disable. |
 | `DS41_C1_W2` | `1` | C1 small-M MoE W2 specialization (`M <= 8`). Set `0` to disable. |
-| `DS41_C1_GPU_PIPELINE` | `0` | C1 GPU-resident draft/verify pipeline (opt-in `1`). Off by default: it blocks K5→K7 draft promotion and adds per-step kernels, so the host-orchestrated path is faster at identical output. |
+| `DS41_C1_GPU_PIPELINE` | `0` | C1 GPU-resident draft/verify pipeline (opt-in `1`). Off by default: a queued draft blocks the K5→K7 draft promotion, and on the measured TP4 configuration the host-orchestrated path was faster with identical output. |
 | `DS41_ROUTER_SHARED_LDG256` | `1` | Fused router + shared expert LDG.256 kernel (`M <= 8`). Set `0` to disable. |
 | `DS41_LONGCTX_CERT_PRUNE` | `1` | Certified `0-ULP` long-context CSA2 candidate pruning. Set `0` to disable. |
 | `DS41_ENGRAM_PRIO_L1` | `2` | L1→L14 Engram NVMe pipeline serialization (`0` = parallel, `1` = submit-pipelined, `2` = strict serialize). |
 | `DS41_ENGRAM_DRAFT_PREFETCH_FORKS` | `1` | Prefetch Engram L1 rows for chosen fork branches during draft rollout. Set `0` to disable. |
-| `DS41_C1_P43D` | `1` | Queued C1 L1 Engram publication path. Set `0` to disable. |
+| `DS41_C1_P43D` | `1` | Queued C1 L1 Engram publication path. Set `0` to disable. Takes effect only with a queued draft from `DS41_C1_GPU_PIPELINE=1`. |
 
 ### Speculative Tree, Verification & Multi-User Budgeting Defaults
 
