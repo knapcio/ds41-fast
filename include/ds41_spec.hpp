@@ -21,6 +21,13 @@ inline bool explicit_opt_in(const char* name) noexcept {
     return value && std::strcmp(value, "1") == 0;
 }
 
+// Default-on switch: unset or empty -> on, "0" -> off, "1" -> on, anything else -> off.
+inline bool default_on_unless_zero(const char* name) noexcept {
+    const char* value = std::getenv(name);
+    if (!value || !*value) return true;
+    return std::strcmp(value, "1") == 0;
+}
+
 // P1-07: NaN/Inf-safe probability clamp to [0, 1] (note: std::min(1.0f, NaN) == 1.0f in C++!).
 inline float safe_clamp01(float v) noexcept {
     return std::isfinite(v) ? std::max(0.0f, std::min(1.0f, v)) : 0.0f;

@@ -307,6 +307,10 @@ static void test_lcp_candidates() {
 
 static void test_env() {
     unsetenv("DS41_PREFIX_RESUME");
+    REQUIRE(pr::level_from_env() == pr::kLevelCone); // default
+    setenv("DS41_PREFIX_RESUME", "", 1);
+    REQUIRE(pr::level_from_env() == pr::kLevelCone);
+    setenv("DS41_PREFIX_RESUME", "0", 1);
     REQUIRE(pr::level_from_env() == pr::kLevelOff);
     setenv("DS41_PREFIX_RESUME", "1", 1);
     REQUIRE(pr::level_from_env() == pr::kLevelStrict);

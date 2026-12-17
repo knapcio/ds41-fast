@@ -88,7 +88,8 @@ struct GlpFile {
     }
 };
 
-// Opt-in bit-exact GLP fusions (default OFF). DS41_GLP_FUSED=1 enables every part;
+// Bit-exact GLP fusions (default ON; DS41_GLP_FUSED=0 turns them off). They act only on
+// hc_fold_pre_engram vectors with a nonzero alpha;
 // DS41_GLP_FUSED_FFN=0 or DS41_GLP_FUSED_AG=0 switches one part off again.
 // Shared by the runtime and the startup agreement so both read the same values.
 struct GlpFusedSwitches {
@@ -104,7 +105,7 @@ inline bool glp_fused_env_on(const char* name, bool unset_value) noexcept {
 
 inline GlpFusedSwitches glp_fused_switches_from_env() noexcept {
     GlpFusedSwitches s{};
-    if (!glp_fused_env_on("DS41_GLP_FUSED", false)) return s;
+    if (!glp_fused_env_on("DS41_GLP_FUSED", true)) return s;
     s.ffn = glp_fused_env_on("DS41_GLP_FUSED_FFN", true);
     s.ag  = glp_fused_env_on("DS41_GLP_FUSED_AG", true);
     return s;

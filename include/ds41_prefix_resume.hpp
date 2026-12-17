@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // include/ds41_prefix_resume.hpp — exact cone resume from a parked slot
-// (`DS41_PREFIX_RESUME`, default 0 = off).
+// (`DS41_PREFIX_RESUME`, default 2; 0 = off).
 //
 // A new prompt that shares a long token prefix d with a parked slot, but
 // diverges before the slot's prompt-end / finish-end checkpoints, resumes from
@@ -100,10 +100,11 @@ enum : int32_t {
     kLevelCone    = 2,
 };
 
-// DS41_PREFIX_RESUME: 0 (default) off, 1 strict, 2 cone-minimal. Anything else -> off.
+// DS41_PREFIX_RESUME: unset or empty -> 2 (cone-minimal, default), 0 off, 1 strict,
+// 2 cone-minimal. Anything else -> off. Only acts with DS41_PREFIX_PARK=1.
 inline int32_t level_from_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_RESUME");
-    if (!e) return kLevelOff;
+    if (!e || !*e) return kLevelCone;
     if (std::strcmp(e, "1") == 0) return kLevelStrict;
     if (std::strcmp(e, "2") == 0) return kLevelCone;
     return kLevelOff;

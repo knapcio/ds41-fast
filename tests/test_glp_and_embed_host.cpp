@@ -797,7 +797,7 @@ static void test_glp_fused_startup_agreement() {
 
     // Env parsing: master switch gates both parts, parts default on, "0" turns one off.
     set_glp_fused_env(nullptr, "1", "1");
-    REQUIRE(!ds41::glp::glp_fused_switches_from_env().ffn && !ds41::glp::glp_fused_switches_from_env().ag);
+    REQUIRE(ds41::glp::glp_fused_switches_from_env().ffn && ds41::glp::glp_fused_switches_from_env().ag); // default on
     set_glp_fused_env("0", nullptr, nullptr);
     REQUIRE(!ds41::glp::glp_fused_switches_from_env().ffn && !ds41::glp::glp_fused_switches_from_env().ag);
     set_glp_fused_env("1", nullptr, nullptr);
@@ -819,18 +819,22 @@ static void test_glp_fused_startup_agreement() {
 
     std::string err;
     uint64_t d0 = 0;
-    const GlpFusedRankEnv all_off[4] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr},
-                                        {nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
+    const GlpFusedRankEnv all_off[4] = {{"0", nullptr, nullptr}, {"0", nullptr, nullptr},
+                                        {"0", nullptr, nullptr}, {"0", nullptr, nullptr}};
     REQUIRE(glp_fused_cluster_agrees(hc, all_off, base, &err, &d0));
     REQUIRE(d0 == base); // flag off: identical digest to builds without DS41_GLP_FUSED
     const GlpFusedRankEnv all_on[4] = {{"1", nullptr, nullptr}, {"1", nullptr, nullptr},
                                        {"1", nullptr, nullptr}, {"1", nullptr, nullptr}};
     REQUIRE(glp_fused_cluster_agrees(hc, all_on, base, &err, &d0));
     REQUIRE(d0 == d11);
+    const GlpFusedRankEnv all_default[4] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr},
+                                            {nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
+    REQUIRE(glp_fused_cluster_agrees(hc, all_default, base, &err, &d0));
+    REQUIRE(d0 == d11); // unset = on
 
     // Mixed ranks fail closed on binary_digest_u64.
-    const GlpFusedRankEnv one_on[4] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr},
-                                       {"1", nullptr, nullptr}, {nullptr, nullptr, nullptr}};
+    const GlpFusedRankEnv one_on[4] = {{"0", nullptr, nullptr}, {"0", nullptr, nullptr},
+                                       {"1", nullptr, nullptr}, {"0", nullptr, nullptr}};
     err.clear();
     REQUIRE(!glp_fused_cluster_agrees(hc, one_on, base, &err));
     REQUIRE(err.find("binary_digest_u64") != std::string::npos);
@@ -845,8 +849,8 @@ static void test_glp_fused_startup_agreement() {
     REQUIRE(!glp_fused_cluster_agrees(hc, ffn_mixed, base, &err));
 
     // Part switches without the master switch have no effect -> still agree.
-    const GlpFusedRankEnv parts_only[4] = {{nullptr, "0", nullptr}, {nullptr, nullptr, "1"},
-                                           {nullptr, nullptr, nullptr}, {"0", "1", "1"}};
+    const GlpFusedRankEnv parts_only[4] = {{"0", "0", nullptr}, {"0", nullptr, "1"},
+                                           {"0", nullptr, nullptr}, {"0", "1", "1"}};
     REQUIRE(glp_fused_cluster_agrees(hc, parts_only, base, &err));
 
     // GLP not in hc_fold_pre_engram mode (post-layer hook, or alpha 0): switches are inert,

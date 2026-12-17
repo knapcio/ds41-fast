@@ -9,7 +9,7 @@ inline bool env_flag_default_on(const char* name) {
     return std::atoi(v) != 0;
 }
 
-// Opt-in bit-exact GLP fusions (default OFF): the same immutable snapshot the startup
+// Bit-exact GLP fusions (default ON): the same immutable snapshot the startup
 // agreement folds into the cross-rank digest.
 inline bool env_glp_fused_ffn() { return ds41::glp::glp_fused_switches_snapshot().ffn; }
 inline bool env_glp_fused_ag()  { return ds41::glp::glp_fused_switches_snapshot().ag; }

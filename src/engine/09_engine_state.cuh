@@ -85,7 +85,9 @@ struct ds41_engine_t {
     int32_t batch_smdp_last_b = 0;                              // Pass 15P: last concurrency B seen by batch_smdp_ctrl
     // Note (Pass 19A): `beta_sam_cal`, `proposal_scale_ctrl` (Rank 0), and BINV=1 `local_tage_ras`
     // now live exclusively inside per-request `ActiveReq::spec_state` (`ds41::RequestSpecState`).
-    bool prefix_park_enabled = ds41::explicit_opt_in("DS41_PREFIX_PARK");
+    // Default on: reuses KV across requests of the same cache namespace. Cross-request state
+    // is meant for single-tenant deployments; set DS41_PREFIX_PARK=0 for multi-tenant serving.
+    bool prefix_park_enabled = ds41::default_on_unless_zero("DS41_PREFIX_PARK");
     bool end_early_enabled = true;   // Pass 6A: DS41_END_EARLY (default 1) — immediate DONE flush & slot release!
     // Pass 19E: Opt-in live W=128 <think> trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
     bool trace_dump_enabled = false;
