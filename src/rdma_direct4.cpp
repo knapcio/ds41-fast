@@ -128,6 +128,10 @@ uint8_t DualRailRoceLink::resolve_qp_timeout_env() noexcept {
     return val;
 }
 
+uint8_t DualRailRoceLink::resolve_traffic_class_env(bool warn_on_invalid) noexcept {
+    return resolve_rdma_traffic_class_env(warn_on_invalid);
+}
+
 struct DualRailRoceLink::RailState {
     ibv_context* ctx = nullptr;
     ibv_pd*      pd  = nullptr;
@@ -330,7 +334,7 @@ struct DualRailRoceLink::RailState {
         return ibv_post_recv(qp, &rwr, &bad) == 0;
     }
 
-    bool bring_up(const QpInfo& rem, int gid_idx) {
+    bool bring_up(const QpInfo& rem, int gid_idx, uint8_t traffic_class) {
         remote = rem;
         ibv_qp_attr attr{};
         attr.qp_state = IBV_QPS_INIT;
@@ -352,6 +356,7 @@ struct DualRailRoceLink::RailState {
         attr.ah_attr.port_num = 1;
         attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_idx);
         attr.ah_attr.grh.hop_limit = 1;
+        attr.ah_attr.grh.traffic_class = traffic_class;
         std::memcpy(attr.ah_attr.grh.dgid.raw, rem.gid, 16);
         if (ibv_modify_qp(qp, &attr,
                 IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
@@ -393,6 +398,7 @@ struct DualRailRoceLink::RailState {
         attr.ah_attr.port_num = 1;
         attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_idx);
         attr.ah_attr.grh.hop_limit = 1;
+        attr.ah_attr.grh.traffic_class = traffic_class;
         std::memcpy(attr.ah_attr.grh.dgid.raw, rem.gid, 16);
         if (ibv_modify_qp(ring_qp, &attr,
                 IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
@@ -440,6 +446,7 @@ struct DualRailRoceLink::RailState {
                 attr.ah_attr.port_num = 1;
                 attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_idx);
                 attr.ah_attr.grh.hop_limit = 1;
+                attr.ah_attr.grh.traffic_class = traffic_class;
                 std::memcpy(attr.ah_attr.grh.dgid.raw, rem.gid, 16);
                 if (ibv_modify_qp(ctrl_qp, &attr,
                         IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
@@ -950,7 +957,9 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
         return false;
     }
 
-    if (!r0_->bring_up(r_ex.r0, cfg.gid_idx) || !r1_->bring_up(r_ex.r1, cfg.gid_idx)) {
+    const uint8_t traffic_class = resolve_traffic_class_env(/*warn_on_invalid=*/true);
+    if (!r0_->bring_up(r_ex.r0, cfg.gid_idx, traffic_class) ||
+        !r1_->bring_up(r_ex.r1, cfg.gid_idx, traffic_class)) {
         close(sock);
         disconnect();
         return false;

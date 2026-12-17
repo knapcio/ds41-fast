@@ -394,10 +394,11 @@ public:
             }
             connected_ = true;
             std::fprintf(stderr,
-                "[ds41_engine] rank=%d/%d sparknet Direct-MR RoCE mesh (ring4=%d, n_hca=%d, n_stripes=%d, "
+                "[ds41_engine] rank=%d/%d sparknet Direct-MR RoCE mesh (ring4=%d, n_hca=%d, n_stripes=%d, tc=%d, "
                 "slab=%zuMiB/%s, ring_direct=%d, zc=%d, wh=%d, dmr=%d, lpt_wh=%d, pf_rs=%d, pf_ag=%d, "
                 "dec_ag=%d, rdma_ctrl=%d, ring_pin=%d, relay_cpu=%llu)\n",
                 rank_, world_size_, sparknet_.ring4(), sparknet_.n_hca(), sparknet_.n_stripes(),
+                sparknet_.traffic_class(),
                 ring_alloc_.slab_bytes() / (1024u * 1024u),
                 ds41::comm::GpuDirectRingAllocator::backend_name(ring_alloc_.backend()),
                 ring_direct_active() ? 1 : 0,
@@ -664,7 +665,7 @@ public:
         }
         connected_ = true;
         std::fprintf(stderr,
-            "[ds41_engine] rank=%d/%d Dual-Rail RoCE mesh (%s,%s gid=%d, mr=%zuMiB/%s, chunk=%zuKiB, qp_to=%u, gpu_mapped=%d/%d, "
+            "[ds41_engine] rank=%d/%d Dual-Rail RoCE mesh (%s,%s gid=%d, mr=%zuMiB/%s, chunk=%zuKiB, qp_to=%u, tc=%u, gpu_mapped=%d/%d, "
             "ring_direct=%d(%s,zc=%d,wh=%d,pf_rs=%d,cdfp16_rs=%d(>=%zu,chunk=%zu),p16l_dmr=%d(q=%zu),pf_ag=%d,dec_ag=%d,rsbal_min=%zu,pin=%d,max_M=%zu) rabenseifner=%d(>=%zuM) bf16_ag=%d decode_rsag=%d(>=%zuB) "
             "rsbal=%d sp_prefill=%d sp_w2_overlap=%d ctrl_spin=%d(%dus) rdma_ctrl=%d skew=%d) + TCP ctrl ready (base_port=%d)\n",
             rank, world_size, rail0_dev.c_str(), rail1_dev.c_str(), gid_idx,
@@ -672,6 +673,7 @@ public:
             ds41::comm::GpuDirectRingAllocator::backend_name(link_mr_backend),
             roce_chunk_bytes_ / 1024u,
             static_cast<unsigned>(ds41::comm::DualRailRoceLink::resolve_qp_timeout_env()),
+            static_cast<unsigned>(ds41::comm::DualRailRoceLink::resolve_traffic_class_env()),
             mapped_links, world_size - 1,
             ring_direct_active() ? 1 : 0,
             ds41::comm::GpuDirectRingAllocator::backend_name(ring_alloc_.backend()),

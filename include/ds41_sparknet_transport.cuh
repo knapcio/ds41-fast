@@ -174,9 +174,7 @@ public:
             err_out = "SparknetTransport requires 4 ranks and >=1 HCA";
             return false;
         }
-        if (const char* tc = std::getenv("SPARKNET_ROCE_TRAFFIC_CLASS"); tc && tc[0] != '\0') {
-            cfg_.traffic_class = std::atoi(tc);
-        }
+        cfg_.traffic_class = resolve_sparknet_traffic_class_env(/*warn_on_invalid=*/true);
 
         host_slot_bytes_ = kDefaultHostSlotBytes;
         single_lane_max_bytes_ = 24576u;
@@ -371,6 +369,7 @@ public:
     int ring4() const noexcept { return cfg_.ring4; }
     int n_hca() const noexcept { return cfg_.n_hca; }
     int n_stripes() const noexcept { return cfg_.n_stripes; }
+    int traffic_class() const noexcept { return cfg_.traffic_class; }
     size_t host_slot_bytes() const noexcept { return static_cast<size_t>(host_slot_bytes_); }
     uint64_t relay_cpu_observed() const noexcept {
         const uint64_t p1 = mesh_ ? roce_mesh_stat(mesh_, 3) : 0ull;

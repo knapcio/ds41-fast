@@ -1,8 +1,11 @@
 #pragma once
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #if defined(__aarch64__) && !defined(__CUDACC__)
@@ -24,6 +27,57 @@ namespace ds41::comm {
 
 inline constexpr size_t kSingleRailThresholdBytes = 16384;
 inline constexpr uint8_t kDefaultRoceQpTimeout    = 10; // 4.096 us * 2^10 = 4.19 ms (was 14 = 67.1 ms)
+inline constexpr uint8_t kDefaultRoceTrafficClass = 0;  // 0 = default (non-PFC); 106 = DSCP 26 / ECN / TC3
+
+// Parses a RoCEv2 GRH traffic_class integer in [0..255].
+// Empty/null returns kDefaultRoceTrafficClass (0). Out-of-range integers clamp to [0, 255]
+// and non-integer strings fall back to 0, emitting a concise stderr warning when requested.
+inline uint8_t parse_rdma_traffic_class(
+    const char* raw,
+    const char* env_name = "DS41_RDMA_TRAFFIC_CLASS",
+    bool warn_on_invalid = true,
+    bool* valid_out = nullptr
+) noexcept {
+    if (raw == nullptr || raw[0] == '\0') {
+        if (valid_out) *valid_out = true;
+        return kDefaultRoceTrafficClass;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0') {
+        if (valid_out) *valid_out = false;
+        if (warn_on_invalid) {
+            std::fprintf(stderr,
+                "[ds41_rdma] WARNING: invalid %s='%s' (expected integer 0..255); using default %u\n",
+                env_name ? env_name : "DS41_RDMA_TRAFFIC_CLASS",
+                raw,
+                static_cast<unsigned>(kDefaultRoceTrafficClass));
+        }
+        return kDefaultRoceTrafficClass;
+    }
+    if (errno == ERANGE || parsed < 0L || parsed > 255L) {
+        const uint8_t clamped = (parsed < 0L) ? 0u : 255u;
+        if (valid_out) *valid_out = false;
+        if (warn_on_invalid) {
+            std::fprintf(stderr,
+                "[ds41_rdma] WARNING: %s='%s' out of range [0..255]; clamping to %u\n",
+                env_name ? env_name : "DS41_RDMA_TRAFFIC_CLASS",
+                raw,
+                static_cast<unsigned>(clamped));
+        }
+        return clamped;
+    }
+    if (valid_out) *valid_out = true;
+    return static_cast<uint8_t>(parsed);
+}
+
+inline uint8_t resolve_rdma_traffic_class_env(bool warn_on_invalid = true) noexcept {
+    return parse_rdma_traffic_class(
+        std::getenv("DS41_RDMA_TRAFFIC_CLASS"),
+        "DS41_RDMA_TRAFFIC_CLASS",
+        warn_on_invalid);
+}
 
 // Direct-MR slab registration info exchanged over TCP control sockets for zero-copy
 // one-sided RDMA_WRITE + inline completion flag ring transport.
@@ -355,6 +409,8 @@ public:
 
     // Resolves DS41_ROCE_QP_TIMEOUT env var (default 10 = 4.19 ms, clamped to [6, 20]).
     static uint8_t resolve_qp_timeout_env() noexcept;
+    // Resolves DS41_RDMA_TRAFFIC_CLASS env var (default 0, integer 0..255).
+    static uint8_t resolve_traffic_class_env(bool warn_on_invalid = false) noexcept;
 
     uint8_t* tx_buf() const noexcept { return tx_buf_; }
     // Returns the active receive slot for the most recent completed exchange (slot 0 before first exchange).

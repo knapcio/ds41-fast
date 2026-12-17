@@ -99,6 +99,12 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
 
+### RoCEv2 Transport
+
+| Variable | Built-in Default | Override / Notes |
+| :--- | :--- | :--- |
+| `DS41_RDMA_TRAFFIC_CLASS` | `0` | RoCEv2 GRH `traffic_class` (`0..255`) applied to switched RDMA QPs and used as fallback for `sparknet` when `SPARKNET_ROCE_TRAFFIC_CLASS` is unset. Keep `0` on non-PFC fabrics; set `106` for standard RoCEv2 DSCP 26 / ECN / TC3 lossless PFC fabrics. |
+
 ---
 
 ## 3. Profiling & Experimental Knobs (Default OFF)

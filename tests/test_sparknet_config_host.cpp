@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 int main() {
@@ -306,6 +307,81 @@ int main() {
         std::string err;
         assert(!load_rank_config_from_json_text(missing_hca, 0, -1, cfg, err));
         assert(!load_rank_config_from_json_text(bad_rank, 0, -1, cfg, err));
+    }
+
+    // 11. RDMA GRH traffic_class parsing & sparknet fallback precedence
+    {
+        using ds41::comm::parse_rdma_traffic_class;
+        using ds41::comm::resolve_rdma_traffic_class_env;
+
+        bool valid = false;
+        assert(parse_rdma_traffic_class(nullptr, "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 0u && valid);
+        assert(parse_rdma_traffic_class("", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 0u && valid);
+        assert(parse_rdma_traffic_class("0", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 0u && valid);
+        assert(parse_rdma_traffic_class("106", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 106u && valid);
+        assert(parse_rdma_traffic_class("255", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 255u && valid);
+
+        // Out-of-range integers clamp to [0, 255] and mark valid=false
+        assert(parse_rdma_traffic_class("-1", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 0u && !valid);
+        assert(parse_rdma_traffic_class("-99999999999999999999999", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 0u && !valid);
+        assert(parse_rdma_traffic_class("256", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 255u && !valid);
+        assert(parse_rdma_traffic_class("99999999999999999999999", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 255u && !valid);
+
+        // Non-integer / malformed inputs fall back to default 0 and mark valid=false
+        assert(parse_rdma_traffic_class("abc", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 0u && !valid);
+        assert(parse_rdma_traffic_class("106abc", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 0u && !valid);
+        assert(parse_rdma_traffic_class("0x6a", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 0u && !valid);
+        assert(parse_rdma_traffic_class("12.5", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 0u && !valid);
+        assert(parse_rdma_traffic_class("   ", "DS41_RDMA_TRAFFIC_CLASS", false, &valid) == 0u && !valid);
+
+        // Direct fallback precedence checks (SPARKNET_ROCE_TRAFFIC_CLASS > DS41_RDMA_TRAFFIC_CLASS > 0)
+        assert(resolve_sparknet_traffic_class(nullptr, nullptr, false) == 0);
+        assert(resolve_sparknet_traffic_class("", "", false) == 0);
+        assert(resolve_sparknet_traffic_class(nullptr, "106", false) == 106);
+        assert(resolve_sparknet_traffic_class("", "106", false) == 106);
+        assert(resolve_sparknet_traffic_class("128", "106", false) == 128);
+        assert(resolve_sparknet_traffic_class("0", "106", false) == 0);
+        assert(resolve_sparknet_traffic_class("300", "106", false) == 255);
+        assert(resolve_sparknet_traffic_class("bogus", "106", false) == 0);
+        assert(resolve_sparknet_traffic_class("", "-5", false) == 0);
+        assert(resolve_sparknet_traffic_class("", "512", false) == 255);
+
+        // Process environment variable checks (save & restore existing env)
+        const char* prev_rdma = std::getenv("DS41_RDMA_TRAFFIC_CLASS");
+        const char* prev_sn = std::getenv("SPARKNET_ROCE_TRAFFIC_CLASS");
+        const bool had_rdma = (prev_rdma != nullptr);
+        const bool had_sn = (prev_sn != nullptr);
+        const std::string saved_rdma = had_rdma ? std::string(prev_rdma) : std::string();
+        const std::string saved_sn = had_sn ? std::string(prev_sn) : std::string();
+
+        unsetenv("DS41_RDMA_TRAFFIC_CLASS");
+        unsetenv("SPARKNET_ROCE_TRAFFIC_CLASS");
+        assert(resolve_rdma_traffic_class_env(false) == 0u);
+        assert(resolve_sparknet_traffic_class_env(false) == 0);
+
+        setenv("DS41_RDMA_TRAFFIC_CLASS", "106", 1);
+        assert(resolve_rdma_traffic_class_env(false) == 106u);
+        assert(resolve_sparknet_traffic_class_env(false) == 106);
+
+        setenv("SPARKNET_ROCE_TRAFFIC_CLASS", "", 1);
+        assert(resolve_sparknet_traffic_class_env(false) == 106);
+
+        setenv("SPARKNET_ROCE_TRAFFIC_CLASS", "64", 1);
+        assert(resolve_rdma_traffic_class_env(false) == 106u);
+        assert(resolve_sparknet_traffic_class_env(false) == 64);
+
+        setenv("SPARKNET_ROCE_TRAFFIC_CLASS", "0", 1);
+        assert(resolve_sparknet_traffic_class_env(false) == 0);
+
+        unsetenv("SPARKNET_ROCE_TRAFFIC_CLASS");
+        setenv("DS41_RDMA_TRAFFIC_CLASS", "999", 1);
+        assert(resolve_rdma_traffic_class_env(false) == 255u);
+        assert(resolve_sparknet_traffic_class_env(false) == 255);
+
+        if (had_rdma) setenv("DS41_RDMA_TRAFFIC_CLASS", saved_rdma.c_str(), 1);
+        else unsetenv("DS41_RDMA_TRAFFIC_CLASS");
+        if (had_sn) setenv("SPARKNET_ROCE_TRAFFIC_CLASS", saved_sn.c_str(), 1);
+        else unsetenv("SPARKNET_ROCE_TRAFFIC_CLASS");
     }
 
     std::printf("PASS: test_sparknet_config_host\n");

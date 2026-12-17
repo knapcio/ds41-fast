@@ -43,7 +43,8 @@ Only `DS41_SPARKNET_MAP` is required.
 | `DS41_SPARKNET_MAP` | — | Path to the four-rank topology JSON |
 | `DS41_SPARKNET_TOPOLOGY` | Auto-detected | Override: `ring4`, `direct`, `switched` or `mesh4` |
 | `DS41_SPARKNET_SINGLE_LANE_MAX_BYTES` | `24576` | Single-lane threshold for host collectives, up to `1048576`. Must match on all ranks |
-| `SPARKNET_ROCE_TRAFFIC_CLASS` | `0` | RoCEv2 traffic class |
+| `SPARKNET_ROCE_TRAFFIC_CLASS` | `DS41_RDMA_TRAFFIC_CLASS` (or `0`) | RoCEv2 GRH traffic class (`0..255`); takes precedence over `DS41_RDMA_TRAFFIC_CLASS` when set |
+| `DS41_RDMA_TRAFFIC_CLASS` | `0` | Shared RoCEv2 GRH traffic class (`0..255`) across switched and `sparknet` fabrics; set `106` for standard DSCP 26 / ECN / TC3 lossless PFC fabrics |
 | `SPARKNET_ROCE_PROXY_CPU` | Set by `sparknet` | Relay thread CPU pinning, for example `fast` |
 | `SPARKNET_ROCE_QP_TIMEOUT` | Set by `sparknet` | Queue pair timeout, for example `10` |
 | `SPARKNET_ROCE_HOST_WAKE` | `1` (set by `ds41-fast`) | Event-driven futex parking for `host_ctx_` so idle CPU stays near 0%; set `0` to disable |

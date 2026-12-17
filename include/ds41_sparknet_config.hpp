@@ -2,6 +2,8 @@
 // Used by ds41_sparknet_transport.cuh and host unit tests (no CUDA dependency).
 #pragma once
 
+#include "ds41_rdma.hpp"
+
 #include <arpa/inet.h>
 #include <array>
 #include <cctype>
@@ -33,6 +35,32 @@ struct SparknetRankConfig {
     std::array<int, kSparknetMaxLocalHcas> gid_prefix{};
     std::array<int, kSparknetWorld * kSparknetMaxStripes> route_hca{};
 };
+
+// Resolves effective RoCEv2 GRH traffic_class for sparknet:
+// SPARKNET_ROCE_TRAFFIC_CLASS takes precedence if non-empty; otherwise falls back
+// to DS41_RDMA_TRAFFIC_CLASS (both validated/clamped to [0..255], default 0).
+inline int resolve_sparknet_traffic_class(
+    const char* sparknet_env,
+    const char* rdma_env,
+    bool warn_on_invalid = true
+) noexcept {
+    if (sparknet_env != nullptr && sparknet_env[0] != '\0') {
+        return static_cast<int>(ds41::comm::parse_rdma_traffic_class(
+            sparknet_env, "SPARKNET_ROCE_TRAFFIC_CLASS", warn_on_invalid));
+    }
+    if (rdma_env != nullptr && rdma_env[0] != '\0') {
+        return static_cast<int>(ds41::comm::parse_rdma_traffic_class(
+            rdma_env, "DS41_RDMA_TRAFFIC_CLASS", warn_on_invalid));
+    }
+    return static_cast<int>(ds41::comm::kDefaultRoceTrafficClass);
+}
+
+inline int resolve_sparknet_traffic_class_env(bool warn_on_invalid = true) noexcept {
+    return resolve_sparknet_traffic_class(
+        std::getenv("SPARKNET_ROCE_TRAFFIC_CLASS"),
+        std::getenv("DS41_RDMA_TRAFFIC_CLASS"),
+        warn_on_invalid);
+}
 
 inline bool parse_cidr_v4(const std::string& cidr, uint32_t& out_net_host, int& out_prefix) {
     const size_t slash = cidr.find('/');

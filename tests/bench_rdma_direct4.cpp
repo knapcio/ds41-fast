@@ -11,6 +11,8 @@
 // (zero relay hops, matching ds41_comm_direct4.cu's 2-kernel CUDA-graph model!).
 // ============================================================================
 
+#include "../include/ds41_rdma.hpp"
+
 #include <infiniband/verbs.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -159,6 +161,7 @@ int main(int argc, char** argv) {
     };
     for (int i = 0; i < 64; ++i) post_recv();
 
+    const uint8_t traffic_class = ds41::comm::resolve_rdma_traffic_class_env();
     std::memset(&attr, 0, sizeof(attr));
     attr.qp_state = IBV_QPS_RTR;
     attr.path_mtu = IBV_MTU_1024; // safe for CRS812 MTU 1500!
@@ -170,6 +173,7 @@ int main(int argc, char** argv) {
     attr.ah_attr.port_num = 1;
     attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_idx);
     attr.ah_attr.grh.hop_limit = 1;
+    attr.ah_attr.grh.traffic_class = traffic_class;
     std::memcpy(attr.ah_attr.grh.dgid.raw, remote.gid, 16);
     if (ibv_modify_qp(qp, &attr,
             IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
@@ -199,7 +203,8 @@ int main(int argc, char** argv) {
     const int ITERS = 500;
 
     if (!is_server) {
-        std::printf("=== LIVE 200G RoCE DIRECT-4 RDMA BENCHMARK (%s, gid=%d, MTU=1024) ===\n", dev_name, gid_idx);
+        std::printf("=== LIVE 200G RoCE DIRECT-4 RDMA BENCHMARK (%s, gid=%d, tc=%u, MTU=1024) ===\n",
+                    dev_name, gid_idx, static_cast<unsigned>(traffic_class));
     }
 
     for (int si = 0; si < 4; ++si) {
