@@ -68,10 +68,11 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     int inline_win_p0 = -1,
     const int32_t* __restrict__ slot_swa_src = nullptr
 ) {
-    // Grid: (H_local / 16, M), Block: 128 (4 warps), 2 CTAs/SM!
+    // Grid: ((H_local + 15) / 16, M), Block: 128 (4 warps), 2 CTAs/SM!
     const int h_tile = static_cast<int>(blockIdx.x) * 16;
     const int m = static_cast<int>(blockIdx.y);
     if (m >= M || h_tile >= H_local) return;
+    const int tile_h = min(16, H_local - h_tile);
 
     const int tid  = static_cast<int>(threadIdx.x); // 0..127
     const int wid  = tid >> 5;                      // 0..3
@@ -99,7 +100,11 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     for (int u = tid; u < 1024; u += 128) {
         const int r = u >> 6;
         const int c = u & 63;
-        dev_cp_async_16b_pol(&smQ_u4[r * 64 + (c ^ (r & 7))], q_src + u, ef);
+        if (r < tile_h) {
+            dev_cp_async_16b_pol(&smQ_u4[r * 64 + (c ^ (r & 7))], q_src + u, ef);
+        } else {
+            smQ_u4[r * 64 + (c ^ (r & 7))] = make_uint4(0u, 0u, 0u, 0u);
+        }
     }
     dev_cp_async_commit();
 
@@ -108,7 +113,9 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
 
     // Register-only online softmax state (replicated across all 4 warps for rows g & g+8 -> deferred row_l!)
     float row_m0 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g) * kLog2E;
-    float row_m1 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    float row_m1 = (g + 8 < tile_h)
+        ? (dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E)
+        : 0.0f;
     float row_l0 = (wid == 0) ? 1.0f : 0.0f;
     float row_l1 = (wid == 0) ? 1.0f : 0.0f;
 
@@ -435,7 +442,9 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
             for (int k = 0; k < 4; ++k) {
                 const int c0 = (bh * 4 + k) * 8 + t * 2;
                 *reinterpret_cast<__nv_bfloat162*>(o_r0 + c0) = bf0[k];
-                *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
+                if (g + 8 < tile_h) {
+                    *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
+                }
             }
         }
         if (O_fp8_out != nullptr && O_sc_out != nullptr) {
@@ -470,11 +479,12 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
         __syncthreads();
         uint4* dst_fp8_u4 = reinterpret_cast<uint4*>(O_fp8_out + h_base * kHeadDim);
         const uint4* src_fp8_u4 = reinterpret_cast<const uint4*>(smOut_fp8);
+        const int fp8_u4_cnt = tile_h * 32; // 512 bytes/head = 32 uint4s/head
         #pragma unroll
-        for (int u = tid; u < 512; u += 128) {
+        for (int u = tid; u < fp8_u4_cnt; u += 128) {
             dev_st_u4_pol(dst_fp8_u4 + u, src_fp8_u4[u], ef);
         }
-        if (tid < 16) {
+        if (tid < tile_h) {
             dev_st_u4_pol(reinterpret_cast<uint4*>(O_sc_out + h_base * (kHeadDim >> 5)) + tid,
                           reinterpret_cast<const uint4*>(smOut_sc)[tid], ef);
         }
@@ -510,11 +520,12 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_swa_flash_attn_tc_kernel(
     int inline_win_p0 = -1,
     const int32_t* __restrict__ slot_swa_src = nullptr
 ) {
-    // Grid: (num_splits, H_local / 16, M)
+    // Grid: (num_splits, (H_local + 15) / 16, M)
     const int split_id = static_cast<int>(blockIdx.x);
     const int h_tile = static_cast<int>(blockIdx.y) * 16;
     const int m = static_cast<int>(blockIdx.z);
     if (m >= M || h_tile >= H_local || split_id >= num_splits) return;
+    const int tile_h = min(16, H_local - h_tile);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5; // 0..7
@@ -545,22 +556,23 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_swa_flash_attn_tc_kernel(
 
     // Initialize online softmax (split 0 carries exact learned attn_sink!)
     if (tid < 16) {
-        if (split_id == 0) {
+        if (split_id == 0 && tid < tile_h) {
             sm_max[tid] = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + tid);
             sm_sum[tid] = 1.0f;
         } else {
             sm_max[tid] = -CUDART_INF_F;
-            sm_sum[tid] = 0.0f;
+            sm_sum[tid] = (split_id == 0) ? 1.0f : 0.0f;
         }
     }
 
-    // Load 16 Q heads [16, 512] ONCE via 1024 uint4 loads (4 per thread)
+    // Load up to 16 Q heads [16, 512] ONCE via 1024 uint4 loads (4 per thread)
     const __nv_bfloat16* q_base = Q_local + (static_cast<size_t>(m) * H_local + h_tile) * kHeadDim;
     for (int u = tid; u < 16 * 64; u += 256) {
         const int hr = u >> 6;
         const int c8 = u & 63;
-        *reinterpret_cast<uint4*>(&smQ[hr][c8 * 8]) =
-            __ldg(reinterpret_cast<const uint4*>(q_base + static_cast<size_t>(hr) * kHeadDim + c8 * 8));
+        *reinterpret_cast<uint4*>(&smQ[hr][c8 * 8]) = (hr < tile_h)
+            ? __ldg(reinterpret_cast<const uint4*>(q_base + static_cast<size_t>(hr) * kHeadDim + c8 * 8))
+            : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
 
@@ -765,10 +777,12 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_swa_flash_attn_tc_kernel(
         for (int ni = 0; ni < 8; ++ni) {
             const int c0 = ni * 8 + t * 2;
             *reinterpret_cast<__nv_bfloat162*>(o_r0 + c0) = __floats2bfloat162_rn(o0[ni] * inv0, o1[ni] * inv0);
-            *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = __floats2bfloat162_rn(o2[ni] * inv1, o3[ni] * inv1);
+            if (g + 8 < tile_h) {
+                *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = __floats2bfloat162_rn(o2[ni] * inv1, o3[ni] * inv1);
+            }
         }
     } else {
-        if (tid < 16) {
+        if (tid < tile_h) {
             const size_t ml_idx = ((static_cast<size_t>(m) * H_local + h_tile + tid) * num_splits + split_id) * 2;
             split_ml[ml_idx + 0] = sm_max[tid];
             split_ml[ml_idx + 1] = sm_sum[tid];
@@ -779,7 +793,9 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_swa_flash_attn_tc_kernel(
         for (int ni = 0; ni < 8; ++ni) {
             const int c0 = ni * 8 + t * 2;
             so_r0[c0 + 0] = o0[ni]; so_r0[c0 + 1] = o1[ni];
-            so_r1[c0 + 0] = o2[ni]; so_r1[c0 + 1] = o3[ni];
+            if (g + 8 < tile_h) {
+                so_r1[c0 + 0] = o2[ni]; so_r1[c0 + 1] = o3[ni];
+            }
         }
     }
 }

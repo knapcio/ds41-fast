@@ -910,7 +910,7 @@ struct Tp4CommHooks {
     bool dspark_ring_graph_enabled = true;
 
     // Optional built-in DualRailRoceLink peers (attach via `make_roce_comm_hooks`).
-    std::array<ds41::comm::DualRailRoceLink*, kWorldSize> peer_links{};
+    std::array<ds41::comm::DualRailRoceLink*, kMaxWorldSize> peer_links{};
 
     // Pass 6A: True when `allreduce_f32` / `allreduce_f32_bf16ag` are 100% async GPU-polled
     // (`GpuDirectRingProxy` active, zero `cudaStreamSynchronize`) and safe inside CUDA Graphs!
@@ -1048,7 +1048,7 @@ struct Tp4CommHooks {
 inline Tp4CommHooks make_roce_comm_hooks(
     int self_rank,
     int world_size,
-    const std::array<ds41::comm::DualRailRoceLink*, kWorldSize>& peers
+    const std::array<ds41::comm::DualRailRoceLink*, kMaxWorldSize>& peers
 ) {
     Tp4CommHooks hooks;
     hooks.peer_links = peers;

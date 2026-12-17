@@ -5,11 +5,13 @@
 namespace ds41 {
 
 // ============================================================================
-// Exact DeepSeek-V4.1-Flash-1214 + 4x DGX Spark (GB10 sm_121a) constants
+// Exact DeepSeek-V4.1-Flash-1214 + multi-Spark (GB10 sm_121a) TP4/TP6 constants
 // Verified against deepseek-ai/DeepSeek-V4.1-Flash-1214/config.json (2026-12-14)
 // ============================================================================
 
-inline constexpr int kWorldSize              = 4;
+inline constexpr int kWorldSize              = 4; // default TP4 world size
+inline constexpr int kMaxWorldSize           = 6; // max supported TP world size (TP4, TP6)
+inline constexpr int kMaxPeers               = kMaxWorldSize - 1; // 5
 inline constexpr int kNumLayers              = 40;
 inline constexpr int kNumEncoderLayers       = 20;
 inline constexpr int kNumDecoderLayers       = 20;
@@ -126,6 +128,91 @@ inline constexpr int kv_compress_ratio_for_source(int layer) {
 
 inline constexpr bool is_engram_layer(int layer) {
     return layer == 1 || layer == 14;
+}
+
+// ============================================================================
+// Runtime TP world-size helpers (supports W=1, 2, 4, 6; TP4 remains exact default)
+// ============================================================================
+
+inline constexpr bool is_supported_world_size(int w) noexcept {
+    return w == 1 || w == 2 || w == 4 || w == 6;
+}
+
+inline constexpr bool is_distributed_tp_world_size(int w) noexcept {
+    return w == 4 || w == 6;
+}
+
+// Attention o_group / head sharding:
+//   W=1: [8] groups (64 heads)
+//   W=2: [4, 4] groups (32, 32 heads)
+//   W=4: [2, 2, 2, 2] groups (16, 16, 16, 16 heads)
+//   W=6: [2, 2, 1, 1, 1, 1] groups (16, 16, 8, 8, 8, 8 heads)
+inline constexpr int attn_o_groups_for_rank(int rank, int world_size) noexcept {
+    if (world_size <= 1) return kOGroups;
+    const int base = kOGroups / world_size;
+    const int rem  = kOGroups % world_size;
+    return base + (rank < rem ? 1 : 0);
+}
+
+inline constexpr int attn_o_group_offset_for_rank(int rank, int world_size) noexcept {
+    if (world_size <= 1) return 0;
+    const int base = kOGroups / world_size;
+    const int rem  = kOGroups % world_size;
+    return rank * base + (rank < rem ? rank : rem);
+}
+
+inline constexpr int attn_heads_for_rank(int rank, int world_size) noexcept {
+    return attn_o_groups_for_rank(rank, world_size) * (kNumHeads / kOGroups);
+}
+
+inline constexpr int attn_head_offset_for_rank(int rank, int world_size) noexcept {
+    return attn_o_group_offset_for_rank(rank, world_size) * (kNumHeads / kOGroups);
+}
+
+inline constexpr int attn_max_o_groups(int world_size) noexcept {
+    return (world_size <= 1) ? kOGroups : ((kOGroups + world_size - 1) / world_size);
+}
+
+inline constexpr int attn_max_heads(int world_size) noexcept {
+    return attn_max_o_groups(world_size) * (kNumHeads / kOGroups);
+}
+
+// MoE routed/shared intermediate per rank (2304 / 4 = 576; 2304 / 6 = 384)
+inline constexpr int moe_inter_for_world(int world_size) noexcept {
+    return (world_size <= 1) ? kMoeInterSize : (kMoeInterSize / world_size);
+}
+
+// Contiguous aligned vocab partition (zero padding, zero dummy tokens):
+//   V=129280, W=4 -> 4 x 32320 (exact byte-for-byte match with TP4)
+//   V=129280, W=6 -> [21568, 21568, 21568, 21568, 21504, 21504] (64-aligned on all 6 ranks!)
+inline constexpr int vocab_align_for(int V, int world_size) noexcept {
+    if (world_size <= 1 || (V % world_size) == 0) return 1;
+    if ((V % 64) == 0 && (V / 64) >= world_size) return 64;
+    if ((V % 32) == 0 && (V / 32) >= world_size) return 32;
+    if ((V % 16) == 0 && (V / 16) >= world_size) return 16;
+    return 1;
+}
+
+inline constexpr int vocab_rows_for_rank(int V, int rank, int world_size) noexcept {
+    if (world_size <= 1) return V;
+    const int a = vocab_align_for(V, world_size);
+    const int blocks = V / a;
+    const int base = blocks / world_size;
+    const int rem  = blocks % world_size;
+    return (base + (rank < rem ? 1 : 0)) * a;
+}
+
+inline constexpr int vocab_offset_for_rank(int V, int rank, int world_size) noexcept {
+    if (world_size <= 1) return 0;
+    const int a = vocab_align_for(V, world_size);
+    const int blocks = V / a;
+    const int base = blocks / world_size;
+    const int rem  = blocks % world_size;
+    return (rank * base + (rank < rem ? rank : rem)) * a;
+}
+
+inline constexpr int vocab_max_rows_for_world(int V, int world_size) noexcept {
+    return vocab_rows_for_rank(V, 0, world_size);
 }
 
 } // namespace ds41

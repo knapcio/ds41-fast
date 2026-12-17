@@ -30,6 +30,14 @@ void ds41_add4_f32_exact(
     add4_f32_exact_impl(r0, r1, r2, r3, dst, n);
 }
 
+void ds41_add6_f32_exact(
+    const float* r0, const float* r1, const float* r2,
+    const float* r3, const float* r4, const float* r5,
+    float* dst, size_t n
+) noexcept {
+    add6_f32_exact_impl(r0, r1, r2, r3, r4, r5, dst, n);
+}
+
 void ds41_f32_to_bf16_rn_vec(const float* src, uint16_t* dst, size_t n) noexcept {
     f32_to_bf16_rn_vec_impl(src, dst, n);
 }

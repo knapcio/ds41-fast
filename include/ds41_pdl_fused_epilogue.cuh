@@ -204,6 +204,76 @@ __device__ __forceinline__ float ld_cg_f32(const float* ptr) {
     return v;
 }
 
+// Resolve rank-ordered FP32 ring pointers for W in {4, 6} into scalar registers (0-byte stack frame!).
+__device__ __forceinline__ bool resolve_ring_f32_ptrs_w(
+    const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
+    const ds41::comm::GpuRingDevState* __restrict__ ds,
+    uint64_t seq_lag,
+    const float* __restrict__ self_f32,
+    int& world_size,
+    const float*& r0,
+    const float*& r1,
+    const float*& r2,
+    const float*& r3,
+    const float*& r4,
+    const float*& r5
+) {
+    int self_rank = 0;
+    const uint8_t* tx_p = nullptr;
+    const uint8_t* rx_p[ds41::comm::kGpuDirectRingMaxPeers]{};
+
+    if (ds) {
+        if (ds->fault_cached != 0u) return false;
+        const uint64_t seq = ds->gpu_seq_counter - seq_lag;
+        const uint32_t sidx = ds41::comm::ring_slot_index(seq, ds->initial_seq);
+        self_rank = static_cast<int>(ds->self_rank);
+        world_size = (ds->world_size == 6u) ? 6 : 4;
+        tx_p = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32) : ds->tx_buf[sidx];
+        const int num_peers = world_size - 1;
+        for (int k = 0; k < num_peers; ++k) rx_p[k] = ds->rx_buf[sidx][k];
+    } else {
+        if (!ctrl) return false;
+        const uint32_t fault = *reinterpret_cast<const volatile uint32_t*>(&ctrl->fault);
+        if (fault != 0u) return false;
+        const uint64_t seq = (*reinterpret_cast<const volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
+        const uint32_t sidx = ds41::comm::ring_slot_index(seq, ctrl->initial_seq);
+        const ds41::comm::GpuDirectRingSlot* slot = &ctrl->slots[sidx];
+        self_rank = static_cast<int>(ctrl->self_rank);
+        world_size = (ctrl->world_size == 6u) ? 6 : 4;
+        tx_p = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32) : slot->dev_tx_buf;
+        const int num_peers = world_size - 1;
+        for (int k = 0; k < num_peers; ++k) rx_p[k] = slot->dev_rx_buf[k];
+    }
+
+    if (world_size == 4) {
+        const float* tx  = reinterpret_cast<const float*>(tx_p);
+        const float* rx0 = reinterpret_cast<const float*>(rx_p[0]);
+        const float* rx1 = reinterpret_cast<const float*>(rx_p[1]);
+        const float* rx2 = reinterpret_cast<const float*>(rx_p[2]);
+        if (self_rank == 0) {
+            r0 = tx;  r1 = rx0; r2 = rx1; r3 = rx2;
+        } else if (self_rank == 1) {
+            r0 = rx0; r1 = tx;  r2 = rx2; r3 = rx1;
+        } else if (self_rank == 2) {
+            r0 = rx1; r1 = rx2; r2 = tx;  r3 = rx0;
+        } else {
+            r0 = rx2; r1 = rx1; r2 = rx0; r3 = tx;
+        }
+        r4 = nullptr;
+        r5 = nullptr;
+        return true;
+    }
+
+    const float* rp[6]{};
+    rp[self_rank] = reinterpret_cast<const float*>(tx_p);
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        rp[ds41::comm::ring_peer_rank_w(self_rank, k, 6)] = reinterpret_cast<const float*>(rx_p[k]);
+    }
+    r0 = rp[0]; r1 = rp[1]; r2 = rp[2]; r3 = rp[3]; r4 = rp[4]; r5 = rp[5];
+    return true;
+}
+
 // Resolve rank-ordered FP32 ring pointers into 4 scalar registers (0-byte stack frame!).
 // Reads GPU-HBM `ds` when provided (zero HOST_NUMA reads), falling back to `ctrl`.
 __device__ __forceinline__ bool resolve_ring_f32_ptrs(
@@ -216,21 +286,37 @@ __device__ __forceinline__ bool resolve_ring_f32_ptrs(
     const float*& r2,
     const float*& r3
 ) {
+    int world_size = 4;
+    const float *r4 = nullptr, *r5 = nullptr;
+    return resolve_ring_f32_ptrs_w(ctrl, ds, seq_lag, self_f32, world_size, r0, r1, r2, r3, r4, r5);
+}
+
+// Resolve rank-ordered BF16-AG pointers for W in {4, 6} into scalar registers.
+__device__ __forceinline__ bool resolve_ring_bf16ag_ptrs_w(
+    const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
+    const ds41::comm::GpuRingDevState* __restrict__ ds,
+    uint64_t seq_lag,
+    int& world_size,
+    const uint16_t*& q0,
+    const uint16_t*& q1,
+    const uint16_t*& q2,
+    const uint16_t*& q3,
+    const uint16_t*& q4,
+    const uint16_t*& q5
+) {
     int self_rank = 0;
-    const uint8_t* tx_p = nullptr;
-    const uint8_t* rx0_p = nullptr;
-    const uint8_t* rx1_p = nullptr;
-    const uint8_t* rx2_p = nullptr;
+    const uint8_t* aux_p = nullptr;
+    const uint8_t* rx_p[ds41::comm::kGpuDirectRingMaxPeers]{};
 
     if (ds) {
         if (ds->fault_cached != 0u) return false;
         const uint64_t seq = ds->gpu_seq_counter - seq_lag;
         const uint32_t sidx = ds41::comm::ring_slot_index(seq, ds->initial_seq);
         self_rank = static_cast<int>(ds->self_rank);
-        tx_p  = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32) : ds->tx_buf[sidx];
-        rx0_p = ds->rx_buf[sidx][0];
-        rx1_p = ds->rx_buf[sidx][1];
-        rx2_p = ds->rx_buf[sidx][2];
+        world_size = (ds->world_size == 6u) ? 6 : 4;
+        aux_p = ds->aux_buf[sidx];
+        const int num_peers = world_size - 1;
+        for (int k = 0; k < num_peers; ++k) rx_p[k] = ds->rx_buf[sidx][k];
     } else {
         if (!ctrl) return false;
         const uint32_t fault = *reinterpret_cast<const volatile uint32_t*>(&ctrl->fault);
@@ -239,26 +325,38 @@ __device__ __forceinline__ bool resolve_ring_f32_ptrs(
         const uint32_t sidx = ds41::comm::ring_slot_index(seq, ctrl->initial_seq);
         const ds41::comm::GpuDirectRingSlot* slot = &ctrl->slots[sidx];
         self_rank = static_cast<int>(ctrl->self_rank);
-        tx_p  = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32) : slot->dev_tx_buf;
-        rx0_p = slot->dev_rx_buf[0];
-        rx1_p = slot->dev_rx_buf[1];
-        rx2_p = slot->dev_rx_buf[2];
+        world_size = (ctrl->world_size == 6u) ? 6 : 4;
+        aux_p = slot->dev_aux_buf;
+        const int num_peers = world_size - 1;
+        for (int k = 0; k < num_peers; ++k) rx_p[k] = slot->dev_rx_buf[k];
     }
 
-    const float* tx  = reinterpret_cast<const float*>(tx_p);
-    const float* rx0 = reinterpret_cast<const float*>(rx0_p);
-    const float* rx1 = reinterpret_cast<const float*>(rx1_p);
-    const float* rx2 = reinterpret_cast<const float*>(rx2_p);
-    // Exact 1-factorization mapping: peer_rank = self_rank ^ (peer_idx + 1)
-    if (self_rank == 0) {
-        r0 = tx;  r1 = rx0; r2 = rx1; r3 = rx2;
-    } else if (self_rank == 1) {
-        r0 = rx0; r1 = tx;  r2 = rx2; r3 = rx1;
-    } else if (self_rank == 2) {
-        r0 = rx1; r1 = rx2; r2 = tx;  r3 = rx0;
-    } else {
-        r0 = rx2; r1 = rx1; r2 = rx0; r3 = tx;
+    if (world_size == 4) {
+        const uint16_t* aux = reinterpret_cast<const uint16_t*>(aux_p);
+        const uint16_t* rx0 = reinterpret_cast<const uint16_t*>(rx_p[0]);
+        const uint16_t* rx1 = reinterpret_cast<const uint16_t*>(rx_p[1]);
+        const uint16_t* rx2 = reinterpret_cast<const uint16_t*>(rx_p[2]);
+        if (self_rank == 0) {
+            q0 = aux; q1 = rx0; q2 = rx1; q3 = rx2;
+        } else if (self_rank == 1) {
+            q0 = rx0; q1 = aux; q2 = rx2; q3 = rx1;
+        } else if (self_rank == 2) {
+            q0 = rx1; q1 = rx2; q2 = aux; q3 = rx0;
+        } else {
+            q0 = rx2; q1 = rx1; q2 = rx0; q3 = aux;
+        }
+        q4 = nullptr;
+        q5 = nullptr;
+        return true;
     }
+
+    const uint16_t* qp[6]{};
+    qp[self_rank] = reinterpret_cast<const uint16_t*>(aux_p);
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        qp[ds41::comm::ring_peer_rank_w(self_rank, k, 6)] = reinterpret_cast<const uint16_t*>(rx_p[k]);
+    }
+    q0 = qp[0]; q1 = qp[1]; q2 = qp[2]; q3 = qp[3]; q4 = qp[4]; q5 = qp[5];
     return true;
 }
 
@@ -272,49 +370,54 @@ __device__ __forceinline__ bool resolve_ring_bf16ag_ptrs(
     const uint16_t*& q2,
     const uint16_t*& q3
 ) {
-    int self_rank = 0;
-    const uint8_t* aux_p = nullptr;
-    const uint8_t* rx0_p = nullptr;
-    const uint8_t* rx1_p = nullptr;
-    const uint8_t* rx2_p = nullptr;
+    int world_size = 4;
+    const uint16_t *q4 = nullptr, *q5 = nullptr;
+    return resolve_ring_bf16ag_ptrs_w(ctrl, ds, seq_lag, world_size, q0, q1, q2, q3, q4, q5);
+}
 
-    if (ds) {
-        if (ds->fault_cached != 0u) return false;
-        const uint64_t seq = ds->gpu_seq_counter - seq_lag;
-        const uint32_t sidx = ds41::comm::ring_slot_index(seq, ds->initial_seq);
-        self_rank = static_cast<int>(ds->self_rank);
-        aux_p = ds->aux_buf[sidx];
-        rx0_p = ds->rx_buf[sidx][0];
-        rx1_p = ds->rx_buf[sidx][1];
-        rx2_p = ds->rx_buf[sidx][2];
-    } else {
-        if (!ctrl) return false;
-        const uint32_t fault = *reinterpret_cast<const volatile uint32_t*>(&ctrl->fault);
-        if (fault != 0u) return false;
-        const uint64_t seq = (*reinterpret_cast<const volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
-        const uint32_t sidx = ds41::comm::ring_slot_index(seq, ctrl->initial_seq);
-        const ds41::comm::GpuDirectRingSlot* slot = &ctrl->slots[sidx];
-        self_rank = static_cast<int>(ctrl->self_rank);
-        aux_p = slot->dev_aux_buf;
-        rx0_p = slot->dev_rx_buf[0];
-        rx1_p = slot->dev_rx_buf[1];
-        rx2_p = slot->dev_rx_buf[2];
-    }
+// Canonical 6-way FP32 sum `((r0+r1)+((r2+r3)+(r4+r5)))` of 8 consecutive elements at `elem_off`,
+// rounded to BF16 identically to `ds41_ring_reduce6_f32_ordered_body` + `rt_mhc_post_update_rsqrt_premix_kernel`.
+__device__ __forceinline__ void load_reduce6_f32_as_bf16_pairs(
+    const float* __restrict__ r0,
+    const float* __restrict__ r1,
+    const float* __restrict__ r2,
+    const float* __restrict__ r3,
+    const float* __restrict__ r4,
+    const float* __restrict__ r5,
+    size_t elem_off,
+    float2& sub0,
+    float2& sub1,
+    float2& sub2,
+    float2& sub3
+) {
+    const float4 a0 = __ldcv(reinterpret_cast<const float4*>(r0 + elem_off));
+    const float4 a1 = __ldcv(reinterpret_cast<const float4*>(r1 + elem_off));
+    const float4 a2 = __ldcv(reinterpret_cast<const float4*>(r2 + elem_off));
+    const float4 a3 = __ldcv(reinterpret_cast<const float4*>(r3 + elem_off));
+    const float4 a4 = __ldcv(reinterpret_cast<const float4*>(r4 + elem_off));
+    const float4 a5 = __ldcv(reinterpret_cast<const float4*>(r5 + elem_off));
 
-    const uint16_t* aux = reinterpret_cast<const uint16_t*>(aux_p);
-    const uint16_t* rx0 = reinterpret_cast<const uint16_t*>(rx0_p);
-    const uint16_t* rx1 = reinterpret_cast<const uint16_t*>(rx1_p);
-    const uint16_t* rx2 = reinterpret_cast<const uint16_t*>(rx2_p);
-    if (self_rank == 0) {
-        q0 = aux; q1 = rx0; q2 = rx1; q3 = rx2;
-    } else if (self_rank == 1) {
-        q0 = rx0; q1 = aux; q2 = rx2; q3 = rx1;
-    } else if (self_rank == 2) {
-        q0 = rx1; q1 = rx2; q2 = aux; q3 = rx0;
-    } else {
-        q0 = rx2; q1 = rx1; q2 = rx0; q3 = aux;
-    }
-    return true;
+    const float s0 = __fadd_rn(__fadd_rn(a0.x, a1.x), __fadd_rn(__fadd_rn(a2.x, a3.x), __fadd_rn(a4.x, a5.x)));
+    const float s1 = __fadd_rn(__fadd_rn(a0.y, a1.y), __fadd_rn(__fadd_rn(a2.y, a3.y), __fadd_rn(a4.y, a5.y)));
+    const float s2 = __fadd_rn(__fadd_rn(a0.z, a1.z), __fadd_rn(__fadd_rn(a2.z, a3.z), __fadd_rn(a4.z, a5.z)));
+    const float s3 = __fadd_rn(__fadd_rn(a0.w, a1.w), __fadd_rn(__fadd_rn(a2.w, a3.w), __fadd_rn(a4.w, a5.w)));
+
+    const float4 b0 = __ldcv(reinterpret_cast<const float4*>(r0 + elem_off + 4u));
+    const float4 b1 = __ldcv(reinterpret_cast<const float4*>(r1 + elem_off + 4u));
+    const float4 b2 = __ldcv(reinterpret_cast<const float4*>(r2 + elem_off + 4u));
+    const float4 b3 = __ldcv(reinterpret_cast<const float4*>(r3 + elem_off + 4u));
+    const float4 b4 = __ldcv(reinterpret_cast<const float4*>(r4 + elem_off + 4u));
+    const float4 b5 = __ldcv(reinterpret_cast<const float4*>(r5 + elem_off + 4u));
+
+    const float s4 = __fadd_rn(__fadd_rn(b0.x, b1.x), __fadd_rn(__fadd_rn(b2.x, b3.x), __fadd_rn(b4.x, b5.x)));
+    const float s5 = __fadd_rn(__fadd_rn(b0.y, b1.y), __fadd_rn(__fadd_rn(b2.y, b3.y), __fadd_rn(b4.y, b5.y)));
+    const float s6 = __fadd_rn(__fadd_rn(b0.z, b1.z), __fadd_rn(__fadd_rn(b2.z, b3.z), __fadd_rn(b4.z, b5.z)));
+    const float s7 = __fadd_rn(__fadd_rn(b0.w, b1.w), __fadd_rn(__fadd_rn(b2.w, b3.w), __fadd_rn(b4.w, b5.w)));
+
+    sub0 = __bfloat1622float2(__floats2bfloat162_rn(s0, s1));
+    sub1 = __bfloat1622float2(__floats2bfloat162_rn(s2, s3));
+    sub2 = __bfloat1622float2(__floats2bfloat162_rn(s4, s5));
+    sub3 = __bfloat1622float2(__floats2bfloat162_rn(s6, s7));
 }
 
 // Canonical 4-way FP32 sum of 8 consecutive elements at `elem_off`, rounded to BF16
@@ -356,6 +459,86 @@ __device__ __forceinline__ void load_reduce4_f32_as_bf16_pairs(
     sub3 = __bfloat1622float2(__floats2bfloat162_rn(s6, s7));
 }
 
+__device__ __forceinline__ void load_reduce_f32_as_bf16_pairs_w(
+    int world_size,
+    const float* __restrict__ r0,
+    const float* __restrict__ r1,
+    const float* __restrict__ r2,
+    const float* __restrict__ r3,
+    const float* __restrict__ r4,
+    const float* __restrict__ r5,
+    size_t elem_off,
+    float2& sub0,
+    float2& sub1,
+    float2& sub2,
+    float2& sub3
+) {
+    if (world_size == 6) {
+        load_reduce6_f32_as_bf16_pairs(r0, r1, r2, r3, r4, r5, elem_off, sub0, sub1, sub2, sub3);
+    } else {
+        load_reduce4_f32_as_bf16_pairs(r0, r1, r2, r3, elem_off, sub0, sub1, sub2, sub3);
+    }
+}
+
+// Direct 128-bit `__ldcv` load of 8 consecutive BF16s from W-partition `RS_F32_AG_BF16`
+// buffers (W in {4, 6}). Exact whenever `(H & 31) == 0` (every partition offset is a multiple of 8!).
+__device__ __forceinline__ void load_bf16ag_part_pairs_w(
+    int world_size,
+    const uint16_t* q0,
+    const uint16_t* q1,
+    const uint16_t* q2,
+    const uint16_t* q3,
+    const uint16_t* q4,
+    const uint16_t* q5,
+    size_t q_base,
+    size_t elem_off,
+    float2& sub0,
+    float2& sub1,
+    float2& sub2,
+    float2& sub3
+) {
+    const uint16_t* src = q0;
+    size_t local_off = elem_off;
+    const size_t o1 = q_base;
+    const size_t o2 = 2u * q_base;
+    const size_t o3 = 3u * q_base;
+    if (world_size == 6) {
+        const size_t o4 = 4u * q_base;
+        const size_t o5 = 5u * q_base;
+        if (elem_off >= o3) {
+            if (elem_off >= o5) {
+                src = q5; local_off = elem_off - o5;
+            } else if (elem_off >= o4) {
+                src = q4; local_off = elem_off - o4;
+            } else {
+                src = q3; local_off = elem_off - o3;
+            }
+        } else {
+            if (elem_off >= o2) {
+                src = q2; local_off = elem_off - o2;
+            } else if (elem_off >= o1) {
+                src = q1; local_off = elem_off - o1;
+            }
+        }
+    } else {
+        if (elem_off >= o2) {
+            if (elem_off >= o3) {
+                src = q3; local_off = elem_off - o3;
+            } else {
+                src = q2; local_off = elem_off - o2;
+            }
+        } else if (elem_off >= o1) {
+            src = q1; local_off = elem_off - o1;
+        }
+    }
+
+    const uint4 sv = __ldcv(reinterpret_cast<const uint4*>(src + local_off));
+    sub0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.x));
+    sub1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.y));
+    sub2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.z));
+    sub3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.w));
+}
+
 // Direct 128-bit `__ldcv` load of 8 consecutive BF16s from the 4-quarter `RS_F32_AG_BF16`
 // buffers without materializing `[M, H]` in DRAM (0-byte stack frame!).
 // Exact whenever `(H & 31) == 0` (which guarantees every quarter offset is a multiple of 8!).
@@ -373,26 +556,9 @@ __device__ __forceinline__ void load_bf16ag_quarter_pairs(
     float2& sub2,
     float2& sub3
 ) {
-    const uint16_t* src = q0;
-    size_t local_off = elem_off;
-    if (elem_off >= q_off2) {
-        if (elem_off >= q_off3) {
-            src = q3;
-            local_off = elem_off - q_off3;
-        } else {
-            src = q2;
-            local_off = elem_off - q_off2;
-        }
-    } else if (elem_off >= q_off1) {
-        src = q1;
-        local_off = elem_off - q_off1;
-    }
-
-    const uint4 sv = __ldcv(reinterpret_cast<const uint4*>(src + local_off));
-    sub0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.x));
-    sub1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.y));
-    sub2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.z));
-    sub3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.w));
+    (void)q_off2;
+    (void)q_off3;
+    load_bf16ag_part_pairs_w(4, q0, q1, q2, q3, nullptr, nullptr, q_off1, elem_off, sub0, sub1, sub2, sub3);
 }
 
 // Pass 17D-B: Direct 128-bit `__ldcv` load of 8 consecutive BF16s from 2-wave
@@ -699,8 +865,9 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_reduce4_f32_fused_mhc_epilog
     // reading `ds`/`ctrl`, `rx_buf`, or any predecessor-produced inputs.
     ds41_pdl_wait<USE_PDL>();
 
-    const float *r0 = nullptr, *r1 = nullptr, *r2 = nullptr, *r3 = nullptr;
-    if (!detail::resolve_ring_f32_ptrs(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3)) return;
+    int world_size = 4;
+    const float *r0 = nullptr, *r1 = nullptr, *r2 = nullptr, *r3 = nullptr, *r4 = nullptr, *r5 = nullptr;
+    if (!detail::resolve_ring_f32_ptrs_w(ctrl, ds, seq_lag, self_f32, world_size, r0, r1, r2, r3, r4, r5)) return;
 
     if (tid < 16) {
         sm_hc[tid] = __ldg(hc_comb + static_cast<size_t>(m) * 16u + tid);
@@ -744,8 +911,8 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_reduce4_f32_fused_mhc_epilog
             const size_t f32_off = WORMHOLE_WAVE_MAJOR
                 ? detail::wormhole_wave_major_f32_off(M, m, i * 8)
                 : (row_off + static_cast<size_t>(i) * 8u);
-            detail::load_reduce4_f32_as_bf16_pairs(
-                r0, r1, r2, r3, f32_off, sub0, sub1, sub2, sub3);
+            detail::load_reduce_f32_as_bf16_pairs_w(
+                world_size, r0, r1, r2, r3, r4, r5, f32_off, sub0, sub1, sub2, sub3);
 
             uint4 o0, o1, o2, o3, ox;
             detail::mhc_process_pair(v0.x, v1.x, v2.x, v3.x, sub0,
@@ -877,8 +1044,9 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
     // Wait for predecessor BEFORE touching `ds`/`ctrl`, `rx_buf`, `h4_in`, or `scratch->epoch[m]`.
     ds41_pdl_wait<USE_PDL>();
 
-    const float *r0 = nullptr, *r1 = nullptr, *r2 = nullptr, *r3 = nullptr;
-    if (!detail::resolve_ring_f32_ptrs(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3)) return;
+    int world_size = 4;
+    const float *r0 = nullptr, *r1 = nullptr, *r2 = nullptr, *r3 = nullptr, *r4 = nullptr, *r5 = nullptr;
+    if (!detail::resolve_ring_f32_ptrs_w(ctrl, ds, seq_lag, self_f32, world_size, r0, r1, r2, r3, r4, r5)) return;
 
     if (local_tid == 0) {
         sm_ep = detail::ld_acquire_gpu_u32(&scratch->epoch[m]);
@@ -903,8 +1071,8 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
     const size_t f32_off = WORMHOLE_WAVE_MAJOR
         ? detail::wormhole_wave_major_f32_off(M, m, gtid * 8)
         : (row_off + static_cast<size_t>(gtid) * 8u);
-    detail::load_reduce4_f32_as_bf16_pairs(
-        r0, r1, r2, r3, f32_off, sub0, sub1, sub2, sub3);
+    detail::load_reduce_f32_as_bf16_pairs_w(
+        world_size, r0, r1, r2, r3, r4, r5, f32_off, sub0, sub1, sub2, sub3);
 
     double d_sq_h4 = 0.0;
     double d_sq_x  = 0.0;
@@ -1032,13 +1200,13 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_unpack_bf16ag_fused_mhc_epil
 
     ds41_pdl_wait<USE_PDL>();
 
-    const uint16_t *q0 = nullptr, *q1 = nullptr, *q2 = nullptr, *q3 = nullptr;
-    if (!detail::resolve_ring_bf16ag_ptrs(ctrl, ds, seq_lag, q0, q1, q2, q3)) return;
+    int world_size = 4;
+    const uint16_t *q0 = nullptr, *q1 = nullptr, *q2 = nullptr, *q3 = nullptr, *q4 = nullptr, *q5 = nullptr;
+    if (!detail::resolve_ring_bf16ag_ptrs_w(ctrl, ds, seq_lag, world_size, q0, q1, q2, q3, q4, q5)) return;
     const int wh2_w0_cols = WORMHOLE_2WAVE ? detail::resolve_ring_wormhole_2wave_w0_cols(ctrl, ds, seq_lag) : 2560;
-    const size_t q_base = (static_cast<size_t>(M) * static_cast<size_t>(H) / 4u) & ~static_cast<size_t>(3u);
-    const size_t q_off1 = q_base;
-    const size_t q_off2 = 2u * q_base;
-    const size_t q_off3 = 3u * q_base;
+    const size_t total_mh = static_cast<size_t>(M) * static_cast<size_t>(H);
+    const size_t align_mask = (world_size == 6 && total_mh >= 48u) ? ~static_cast<size_t>(7u) : ~static_cast<size_t>(3u);
+    const size_t q_base = (total_mh / static_cast<size_t>(world_size)) & align_mask;
 
     if (tid < 16) {
         sm_hc[tid] = __ldg(hc_comb + static_cast<size_t>(m) * 16u + tid);
@@ -1084,8 +1252,8 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_unpack_bf16ag_fused_mhc_epil
             } else if constexpr (WORMHOLE_SUBQ) {
                 detail::load_wormhole_subq_bf16_pairs(q0, q1, q2, q3, M, m, i * 8, sub0, sub1, sub2, sub3);
             } else {
-                detail::load_bf16ag_quarter_pairs(
-                    q0, q1, q2, q3, q_off1, q_off2, q_off3,
+                detail::load_bf16ag_part_pairs_w(
+                    world_size, q0, q1, q2, q3, q4, q5, q_base,
                     row_off + static_cast<size_t>(i) * 8u,
                     sub0, sub1, sub2, sub3);
             }
@@ -1202,13 +1370,13 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag
 
     ds41_pdl_wait<USE_PDL>();
 
-    const uint16_t *q0 = nullptr, *q1 = nullptr, *q2 = nullptr, *q3 = nullptr;
-    if (!detail::resolve_ring_bf16ag_ptrs(ctrl, ds, seq_lag, q0, q1, q2, q3)) return;
+    int world_size = 4;
+    const uint16_t *q0 = nullptr, *q1 = nullptr, *q2 = nullptr, *q3 = nullptr, *q4 = nullptr, *q5 = nullptr;
+    if (!detail::resolve_ring_bf16ag_ptrs_w(ctrl, ds, seq_lag, world_size, q0, q1, q2, q3, q4, q5)) return;
     const int wh2_w0_cols = WORMHOLE_2WAVE ? detail::resolve_ring_wormhole_2wave_w0_cols(ctrl, ds, seq_lag) : 2560;
-    const size_t q_base = (static_cast<size_t>(M) * static_cast<size_t>(H) / 4u) & ~static_cast<size_t>(3u);
-    const size_t q_off1 = q_base;
-    const size_t q_off2 = 2u * q_base;
-    const size_t q_off3 = 3u * q_base;
+    const size_t total_mh = static_cast<size_t>(M) * static_cast<size_t>(H);
+    const size_t align_mask = (world_size == 6 && total_mh >= 48u) ? ~static_cast<size_t>(7u) : ~static_cast<size_t>(3u);
+    const size_t q_base = (total_mh / static_cast<size_t>(world_size)) & align_mask;
 
     if (local_tid == 0) {
         sm_ep = detail::ld_acquire_gpu_u32(&scratch->epoch[m]);
@@ -1235,8 +1403,8 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag
     } else if constexpr (WORMHOLE_SUBQ) {
         detail::load_wormhole_subq_bf16_pairs(q0, q1, q2, q3, M, m, gtid * 8, sub0, sub1, sub2, sub3);
     } else {
-        detail::load_bf16ag_quarter_pairs(
-            q0, q1, q2, q3, q_off1, q_off2, q_off3,
+        detail::load_bf16ag_part_pairs_w(
+            world_size, q0, q1, q2, q3, q4, q5, q_base,
             row_off + static_cast<size_t>(gtid) * 8u,
             sub0, sub1, sub2, sub3);
     }
@@ -1357,8 +1525,9 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
     const int n8   = H >> 3;
 
     __shared__ int      s_ok;
+    __shared__ int      s_world_size;
     __shared__ uint32_t s_wait_done;
-    __shared__ const float* s_r[4];
+    __shared__ const float* s_r[ds41::comm::kGpuDirectRingMaxWorldSize];
     __shared__ float    sm_hc[24];
     __shared__ double   sm_w_h4[8];
     __shared__ double   sm_w_x[8];
@@ -1427,10 +1596,14 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
                         if (!ok) break;
                     }
                 } else {
+                    const uint32_t W = ds ? ((ds->world_size == 6u) ? 6u : 4u)
+                                          : ((ctrl->world_size == 6u) ? 6u : 4u);
+                    const uint32_t num_peers = W - 1u;
                     const bool dual = ds41::comm::ring_use_dual_rail(
                         static_cast<size_t>(H) * sizeof(float), sflags, rsbal_on, rsbal_min);
-                    ok = ds41::comm::ds41_ring_wait_peer_flags_warp_device(
-                        ctrl, slot, seq, dual, dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false);
+                    const uint32_t dmask = dual ? ((1u << num_peers) - 1u) : 0u;
+                    ok = ds41::comm::ds41_ring_wait_peer_flags_warp_mask_device(
+                        ctrl, slot, seq, dmask, num_peers, max_spin_iters, 16u, /*require_local_aux=*/false);
                 }
             } else {
                 int done_ok = 0;
@@ -1438,16 +1611,17 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
             if (tid == 0 && ok) {
+                const int W = static_cast<int>(ds ? ((ds->world_size == 6u) ? 6u : 4u)
+                                                  : ((ctrl->world_size == 6u) ? 6u : 4u));
                 const int self_rank = static_cast<int>(ds ? ds->self_rank : ctrl->self_rank);
+                s_world_size = W;
                 const uint8_t* tx_p  = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32)
                                                 : (ds ? ds->tx_buf[sidx] : slot->dev_tx_buf);
-                const uint8_t* rx0_p = ds ? ds->rx_buf[sidx][0] : slot->dev_rx_buf[0];
-                const uint8_t* rx1_p = ds ? ds->rx_buf[sidx][1] : slot->dev_rx_buf[1];
-                const uint8_t* rx2_p = ds ? ds->rx_buf[sidx][2] : slot->dev_rx_buf[2];
-                s_r[self_rank]                                = reinterpret_cast<const float*>(tx_p);
-                s_r[ds41::comm::ring_peer_rank(self_rank, 0)] = reinterpret_cast<const float*>(rx0_p);
-                s_r[ds41::comm::ring_peer_rank(self_rank, 1)] = reinterpret_cast<const float*>(rx1_p);
-                s_r[ds41::comm::ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(rx2_p);
+                s_r[self_rank] = reinterpret_cast<const float*>(tx_p);
+                for (int k = 0; k < W - 1; ++k) {
+                    const uint8_t* rx_k = ds ? ds->rx_buf[sidx][k] : slot->dev_rx_buf[k];
+                    s_r[ds41::comm::ring_peer_rank_w(self_rank, k, W)] = reinterpret_cast<const float*>(rx_k);
+                }
             }
         }
         if (tid == 0) {
@@ -1494,8 +1668,8 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
             const uint4 v3 = __ldg(in3 + i);
 
             float2 sub0, sub1, sub2, sub3;
-            detail::load_reduce4_f32_as_bf16_pairs(
-                s_r[0], s_r[1], s_r[2], s_r[3],
+            detail::load_reduce_f32_as_bf16_pairs_w(
+                s_world_size, s_r[0], s_r[1], s_r[2], s_r[3], s_r[4], s_r[5],
                 static_cast<size_t>(i) * 8u,
                 sub0, sub1, sub2, sub3);
 

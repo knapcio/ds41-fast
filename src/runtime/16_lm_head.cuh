@@ -93,13 +93,13 @@ __global__ void rt_lm_head_pack_arg_cands_kernel(
 __global__ void rt_lm_head_reduce4_argmax_kernel(
     const DistributedArgmaxCandidate* __restrict__ gathered_4xM,
     DistributedArgmaxCandidate* __restrict__ out_cands,
-    int M
+    int M,
+    int world_size = 4
 ) {
     const int m = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (m >= M) return;
     DistributedArgmaxCandidate best = gathered_4xM[m];
-    #pragma unroll
-    for (int r = 1; r < 4; ++r) {
+    for (int r = 1; r < world_size; ++r) {
         const DistributedArgmaxCandidate cand = gathered_4xM[static_cast<size_t>(r) * M + m];
         if (cand.score > best.score || (cand.score == best.score && cand.token_id < best.token_id)) {
             best = cand;

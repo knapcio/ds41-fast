@@ -75,12 +75,24 @@ inline constexpr bool prefer_prompt_lpt_pair(bool extended, bool lpt_ready, bool
 // Match both host hypercube hops, even for unordered scores and signed
 // zeros. The second peer supplies its own first-hop winner.
 template<class Candidate>
-inline Candidate prompt_winner(const Candidate* gathered, int rank) noexcept {
+inline Candidate prompt_winner(const Candidate* gathered, int rank, int world_size = 4) noexcept {
     auto pick = [](Candidate local, Candidate remote) {
         return remote.score > local.score ||
                (remote.score == local.score && remote.token_id < local.token_id)
             ? remote : local;
     };
+    if (world_size == 6) {
+        // Match the 3-hop K_6 perfect-matching order of hypercube_allreduce_argmax:
+        //   Hop 0: {0,1}, {2,3}, {4,5}
+        //   Hop 1: {0,2}, {1,4}, {3,5}
+        //   Hop 2: {0,4}, {2,5}, {1,3}
+        const Candidate g0 = pick(gathered[0], gathered[1]);
+        const Candidate g1 = pick(gathered[2], gathered[3]);
+        const Candidate g2 = pick(gathered[4], gathered[5]);
+        if (rank == 0 || rank == 4) return pick(pick(g0, g1), pick(g0, g2));
+        if (rank == 2 || rank == 5) return pick(pick(g0, g1), pick(g1, g2));
+        return pick(pick(g0, g2), pick(g1, g2));
+    }
     return pick(pick(gathered[rank], gathered[rank ^ 1]),
                 pick(gathered[rank ^ 2], gathered[rank ^ 3]));
 }

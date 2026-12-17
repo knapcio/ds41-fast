@@ -567,9 +567,10 @@ public:
             touched_bytes += nbytes;
         };
 
-        const int m_sp_stride = (max_prefill_chunk + 3) / 4;
-        const size_t pad_M = (world_size_ == 4 && max_prefill_chunk >= sp_min_m_)
-            ? (static_cast<size_t>(m_sp_stride) * 4u)
+        const int W_sp = ds41::is_distributed_tp_world_size(world_size_) ? world_size_ : 1;
+        const int m_sp_stride = (max_prefill_chunk + W_sp - 1) / W_sp;
+        const size_t pad_M = (ds41::is_distributed_tp_world_size(world_size_) && max_prefill_chunk >= sp_min_m_)
+            ? (static_cast<size_t>(m_sp_stride) * static_cast<size_t>(W_sp))
             : static_cast<size_t>(max_prefill_chunk);
 
         for (int li = 0; li < 2; ++li) {
@@ -626,11 +627,12 @@ public:
             touch_vec(sc.miss_indices, est_k);
             if (cache_enabled_) sc.cache_lookups.reserve(est_k);
             if (sparse_elig) {
-                const size_t est_per_peer = (est_k / 4u + 128u) * ds41::engram::kSparseA2aEntryBytes;
-                for (int q = 0; q < 4; ++q) {
+                const size_t W_sz = static_cast<size_t>(std::max(1, world_size_));
+                const size_t est_per_peer = (est_k / W_sz + 128u) * ds41::engram::kSparseA2aEntryBytes;
+                for (int q = 0; q < world_size_; ++q) {
                     if (q != rank_) touch_vec(sc.sparse_tx[static_cast<size_t>(q)], est_per_peer);
                 }
-                touch_vec(sc.sparse_own_indices, est_k / 4u + 128u);
+                touch_vec(sc.sparse_own_indices, est_k / W_sz + 128u);
             }
         }
 
@@ -1169,7 +1171,7 @@ private:
         std::vector<uint32_t> seen_gid_gen;
         uint32_t seen_gid_epoch = 0u;
         ds41::engram::EngramCoalescingPlan coalesce_plan;
-        std::array<std::vector<uint8_t>, 4> sparse_tx{};
+        std::array<std::vector<uint8_t>, ds41::kMaxWorldSize> sparse_tx{};
         std::vector<uint32_t> sparse_own_indices;
         std::vector<uint8_t>  decode_compact_tx;
         std::vector<uint32_t> hot_lookup_raw_idx;
@@ -1184,7 +1186,7 @@ private:
                li >= 0 && li < 2 &&
                layers_[li].active &&
                layers_[li].is_packed4k &&
-               world_size_ == 4 &&
+               ds41::is_distributed_tp_world_size(world_size_) &&
                cluster_ != nullptr &&
                cluster_->is_active() &&
                cluster_->sp_prefill_enabled() &&
@@ -1994,7 +1996,8 @@ private:
         void* on_nvme_submit_ctx = nullptr
     ) {
         out_local_own_count = 0u;
-        for (int q = 0; q < 4; ++q) sc.sparse_tx[static_cast<size_t>(q)].clear();
+        const int W = ds41::is_distributed_tp_world_size(world_size_) ? world_size_ : 4;
+        for (int q = 0; q < W; ++q) sc.sparse_tx[static_cast<size_t>(q)].clear();
         sc.sparse_own_indices.clear();
         if (M <= 0 || m_sp_stride <= 0 || sp_rows < 0 || sp_rows > m_sp_stride) return false;
 
@@ -2034,8 +2037,8 @@ private:
         constexpr size_t kEntryBytes = ds41::engram::kSparseA2aEntryBytes;
         const uint32_t stride_u32 = static_cast<uint32_t>(m_sp_stride);
         const uint32_t ma_u32 = static_cast<uint32_t>(pp_ma);
-        const uint32_t ma_sp_u32 = pp_ab_split ? static_cast<uint32_t>(pp_ma / 4) : 0u;
-        const uint32_t mb_sp_stride_u32 = pp_ab_split ? static_cast<uint32_t>(((M - pp_ma) + 3) / 4) : 0u;
+        const uint32_t ma_sp_u32 = pp_ab_split ? static_cast<uint32_t>(pp_ma / W) : 0u;
+        const uint32_t mb_sp_stride_u32 = pp_ab_split ? static_cast<uint32_t>(((M - pp_ma) + W - 1) / W) : 0u;
         const uint32_t my_rank_u32 = static_cast<uint32_t>(rank_);
 
         auto map_tok = [&](uint32_t tok_m, uint32_t& q_out, uint32_t& local_m_out) noexcept {
@@ -2076,18 +2079,18 @@ private:
         // Pass 18B/18E: Parallel 2-pass count + prefix-sum + pack (or zero-copy header + direct-dst ptrs!)
         const size_t n_chunks = (K >= 1024u) ? std::min<size_t>(8u, (K + 511u) / 512u) : 1u;
         const size_t chunk_sz = (K + n_chunks - 1u) / n_chunks;
-        std::array<std::array<size_t, 4>, 8> chunk_counts{};
+        std::array<std::array<size_t, ds41::kMaxWorldSize>, 8> chunk_counts{};
         std::atomic<bool> bad_q{false};
 
         auto count_chunk = [&](size_t c) {
             const size_t s = c * chunk_sz;
             const size_t e = std::min(K, s + chunk_sz);
-            std::array<size_t, 4> loc{{0u, 0u, 0u, 0u}};
+            std::array<size_t, ds41::kMaxWorldSize> loc{};
             for (size_t i = s; i < e; ++i) {
                 const uint32_t tok_m = out_idx_ptr[i] / kHeads;
                 uint32_t q = 0u, local_m = 0u;
                 map_tok(tok_m, q, local_m);
-                if (q >= 4u) {
+                if (q >= static_cast<uint32_t>(W)) {
                     bad_q.store(true, std::memory_order_relaxed);
                     return;
                 }
@@ -2104,15 +2107,15 @@ private:
         }
         if (bad_q.load(std::memory_order_relaxed)) return false;
 
-        std::array<std::array<size_t, 4>, 8> chunk_offs{};
-        std::array<size_t, 4> q_totals{{0u, 0u, 0u, 0u}};
+        std::array<std::array<size_t, ds41::kMaxWorldSize>, 8> chunk_offs{};
+        std::array<size_t, ds41::kMaxWorldSize> q_totals{};
         for (size_t c = 0u; c < n_chunks; ++c) {
-            for (int q = 0; q < 4; ++q) {
+            for (int q = 0; q < W; ++q) {
                 chunk_offs[c][static_cast<size_t>(q)] = q_totals[static_cast<size_t>(q)];
                 q_totals[static_cast<size_t>(q)] += chunk_counts[c][static_cast<size_t>(q)];
             }
         }
-        for (int q = 0; q < 4; ++q) {
+        for (int q = 0; q < W; ++q) {
             if (q != rank_) {
                 sc.sparse_tx[static_cast<size_t>(q)].resize(q_totals[static_cast<size_t>(q)] * kEntryBytes);
             }
@@ -2131,7 +2134,7 @@ private:
             auto prep_direct_chunk = [&](size_t c) {
                 const size_t s = c * chunk_sz;
                 const size_t e = std::min(K, s + chunk_sz);
-                std::array<size_t, 4> cur = chunk_offs[c];
+                std::array<size_t, ds41::kMaxWorldSize> cur = chunk_offs[c];
                 for (size_t i = s; i < e; ++i) {
                     const uint32_t idx = out_idx_ptr[i];
                     const uint32_t tok_m = idx / kHeads;
@@ -2179,7 +2182,7 @@ private:
         auto pack_chunk = [&](size_t c) {
             const size_t s = c * chunk_sz;
             const size_t e = std::min(K, s + chunk_sz);
-            std::array<size_t, 4> cur = chunk_offs[c];
+            std::array<size_t, ds41::kMaxWorldSize> cur = chunk_offs[c];
             for (size_t i = s; i < e; ++i) {
                 const uint32_t idx = out_idx_ptr[i];
                 const uint32_t tok_m = idx / kHeads;
@@ -2300,8 +2303,8 @@ private:
         void* on_nvme_submit_ctx = nullptr
     ) {
         if (M <= 0) return false;
-        const size_t pad_M = (world_size_ == 4 && M >= sp_min_m_)
-            ? (static_cast<size_t>((M + 3) / 4) * 4u)
+        const size_t pad_M = (ds41::is_distributed_tp_world_size(world_size_) && M >= sp_min_m_)
+            ? (static_cast<size_t>((M + world_size_ - 1) / world_size_) * static_cast<size_t>(world_size_))
             : static_cast<size_t>(M);
         const size_t alloc_elems = pad_M * ds41::runtime::kEngramFlatDim;
         if (!out_buf.ensure(alloc_elems)) return false;
@@ -2837,13 +2840,14 @@ private:
                         const bool defer_commit = cache_enabled_;
                         used_sparse = is_sp_sparse_a2a_eligible(li, cur_M, cur_fused);
                         if (used_sparse) {
-                            const int m_sp_stride = (cur_M + 3) / 4;
+                            const int W = ds41::is_distributed_tp_world_size(world_size_) ? world_size_ : 4;
+                            const int m_sp_stride = (cur_M + W - 1) / W;
                             const int sp_row_off  = rank_ * m_sp_stride;
                             const int mb_cur      = cur_M - cur_pp_ma;
-                            const int mb_sp_stride = (mb_cur + 3) / 4;
+                            const int mb_sp_stride = (mb_cur + W - 1) / W;
                             const int mb_sp_cur   = std::max(0, std::min(mb_sp_stride, mb_cur - rank_ * mb_sp_stride));
                             const int sp_rows     = cur_pp_ab
-                                ? (cur_pp_ma / 4 + mb_sp_cur)
+                                ? (cur_pp_ma / W + mb_sp_cur)
                                 : std::max(0, std::min(m_sp_stride, cur_M - sp_row_off));
                             used_raw_gpu = gpu_dequant_enabled_;
                             ok = prepare_local_rows_sparse_a2a(
@@ -3076,19 +3080,20 @@ private:
             const size_t full_elems = static_cast<size_t>(pf_M_) * ds41::runtime::kEngramFlatDim;
             const bool sp_quarter_active =
                 ls.is_packed4k &&
-                world_size_ == 4 &&
+                ds41::is_distributed_tp_world_size(world_size_) &&
                 cluster_ != nullptr &&
                 cluster_->is_active() &&
                 cluster_->sp_prefill_enabled() &&
                 !pf_fused_decode_ &&
                 pf_M_ >= sp_min_m_;
-            const int m_sp_stride = sp_quarter_active ? ((pf_M_ + 3) / 4) : pf_M_;
+            const int W_sp = sp_quarter_active ? world_size_ : 1;
+            const int m_sp_stride = sp_quarter_active ? ((pf_M_ + W_sp - 1) / W_sp) : pf_M_;
             const int sp_row_off  = sp_quarter_active ? (rank_ * m_sp_stride) : 0;
             const int sp_rows     = sp_quarter_active
                 ? (pf_pp_ab_split_
-                      ? (pf_pp_ma_ / 4 +
-                         std::max(0, std::min(((pf_M_ - pf_pp_ma_) + 3) / 4,
-                                              (pf_M_ - pf_pp_ma_) - rank_ * (((pf_M_ - pf_pp_ma_) + 3) / 4))))
+                      ? (pf_pp_ma_ / W_sp +
+                         std::max(0, std::min(((pf_M_ - pf_pp_ma_) + W_sp - 1) / W_sp,
+                                              (pf_M_ - pf_pp_ma_) - rank_ * (((pf_M_ - pf_pp_ma_) + W_sp - 1) / W_sp))))
                       : std::max(0, std::min(m_sp_stride, pf_M_ - sp_row_off)))
                 : pf_M_;
 
@@ -3217,7 +3222,7 @@ private:
                             const bool gather_ok = (sp_quarter_active && !pf_pp_ab_split_)
                                 ? cluster_->hypercube_reducescatter_disjoint_bf16(
                                       layer_base,
-                                      4u * static_cast<size_t>(m_sp_stride) * ds41::runtime::kEngramFlatDim)
+                                      static_cast<size_t>(W_sp) * static_cast<size_t>(m_sp_stride) * ds41::runtime::kEngramFlatDim)
                                 : cluster_->hypercube_gather_disjoint_bf16(layer_base, full_elems);
                             if (!gather_ok) {
                                 return ds41::runtime::EngramFetchStatus::ERROR;
@@ -3246,9 +3251,9 @@ private:
             int eff_sp_rows    = sp_rows;
             size_t sparse_buf_row_base = 0u;
             if (sp_quarter_active && pf_pp_ab_split_) {
-                const int ma_sp = pf_pp_ma_ / 4;
+                const int ma_sp = pf_pp_ma_ / W_sp;
                 const int mb    = pf_M_ - pf_pp_ma_;
-                const int mb_sp_stride = (mb + 3) / 4;
+                const int mb_sp_stride = (mb + W_sp - 1) / W_sp;
                 const int mb_sp = std::max(0, std::min(mb_sp_stride, mb - rank_ * mb_sp_stride));
                 if (m0 + mc <= pf_pp_ma_) {
                     eff_sp_row_off = rank_ * ma_sp;

@@ -437,17 +437,19 @@ struct FullSyntheticModelHost {
         ds41::runtime::Ds41ModelWeights& weights
     ) const {
         const int H = ds41::kHiddenSize;
-        const int head_rows = vocab_size / world_size;
+        // Contiguous (possibly uneven, e.g. TP6) vocab shard, same split as the packer.
+        const int head_rows = ds41::vocab_rows_for_rank(vocab_size, rank, world_size);
+        const int head_off  = ds41::vocab_offset_for_rank(vocab_size, rank, world_size);
         std::vector<__nv_bfloat16> head_slice(
-            head.begin() + static_cast<size_t>(rank) * head_rows * H,
-            head.begin() + static_cast<size_t>(rank + 1) * head_rows * H);
+            head.begin() + static_cast<size_t>(head_off) * H,
+            head.begin() + static_cast<size_t>(head_off + head_rows) * H);
 
         weights.set_manual_global(
             rank, world_size,
             {arena.upload(embed), ds41::pack::DTYPE_BF16, vocab_size, H},
             {arena.upload(final_norm), ds41::pack::DTYPE_BF16, H, 1},
             {arena.upload(head_slice), ds41::pack::DTYPE_BF16, head_rows, H},
-            rank * head_rows
+            head_off
         );
 
         auto slice_2d = [](const std::vector<uint8_t>& src, int R, int C, bool row_shard, int rk, int ws) {
@@ -824,10 +826,15 @@ void test_prefill_vs_incremental_decode_kv_parity() {
 }
 
 // ============================================================================
-// Test 4: Exact 4-Rank TP4 Sharded Equivalence (TP4 == TP1 Parity!)
+// Test 4: Exact W-Rank Sharded Equivalence (TP4 == TP1 and TP6 == TP1 Parity!)
+//   TP4: sharded 576 MoE + 16 heads/rank + even vocab split
+//   TP6: sharded 384 MoE + uneven 16/16/8/8/8/8 heads + uneven aligned vocab split
 // ============================================================================
-void test_tp4_equals_tp1_parity() {
-    std::printf("[Test 4] Simulated 4-Rank TP4 (sharded 576 MoE + 16 heads/rank + 32320-style LM head + AllReduce + Philox4x32) == TP1...\n");
+template <int W>
+void test_tpw_equals_tp1_parity() {
+    std::printf("[Test 4/W=%d] Simulated %d-Rank TP%d (sharded %d MoE + %d..%d heads/rank + sharded LM head + AllReduce + Philox4x32) == TP1...\n",
+                W, W, W, ds41::moe_inter_for_world(W),
+                ds41::attn_heads_for_rank(W - 1, W), ds41::attn_heads_for_rank(0, W));
     FullSyntheticModelHost host_m;
     host_m.build({0, 2}, /*zero_sublayers=*/false);
 
@@ -864,7 +871,6 @@ void test_tp4_equals_tp1_parity() {
     // 2-pass exact AllReduce emulator: collect each rank's partial for each seq, sum in rank 0..3 order,
     // and feed the summed buffer back!
     // Even simpler: run 4 std::threads with a reusable barrier so `forward_tokens` runs identically to 4 live Sparks!
-    constexpr int W = 4;
     SyntheticLayerArena arenas[W];
     ds41::runtime::Ds41ModelWeights w4[W];
     for (int r = 0; r < W; ++r) {
@@ -936,7 +942,7 @@ void test_tp4_equals_tp1_parity() {
     ds41::runtime::ForwardOutput tp4_outs[W];
     std::vector<float> tp4_local_logits[W];
     std::string tp4_errs[W];
-    bool tp4_ok[W] = {false, false, false, false};
+    bool tp4_ok[W] = {};
 
     std::vector<std::thread> threads;
     for (int r = 0; r < W; ++r) {
@@ -956,7 +962,7 @@ void test_tp4_equals_tp1_parity() {
             ds41::runtime::Ds41Tp4Runtime rt;
             if (!rt.init(&w4[r], cfg, hooks, {}, &tp4_errs[r])) return;
 
-            const int v_local = host_m.vocab_size / W;
+            const int v_local = ds41::vocab_rows_for_rank(host_m.vocab_size, r, W);
             tp4_local_logits[r].resize(static_cast<size_t>(M) * v_local);
             tp4_outs[r].h_local_logits_out = tp4_local_logits[r].data();
             tp4_outs[r].h_local_logits_rows = M;
@@ -970,24 +976,25 @@ void test_tp4_equals_tp1_parity() {
     }
 
     // Reassemble sharded TP4 logits and compare vs TP1 + verify identical Philox4x32 sampled tokens across all 4 ranks!
-    const int v_local = host_m.vocab_size / W;
     float max_logit_diff = 0.0f;
     for (int m = 0; m < M; ++m) {
         for (int r = 0; r < W; ++r) {
+            const int v_local = ds41::vocab_rows_for_rank(host_m.vocab_size, r, W);
+            const int v_off   = ds41::vocab_offset_for_rank(host_m.vocab_size, r, W);
             CHECK_TRUE(tp4_outs[r].sampled[m].token_id == tp1_out.sampled[m].token_id,
-                       "TP4 Philox4x32 sampled token differed from TP1!");
+                       "TPW Philox4x32 sampled token differed from TP1!");
             for (int vl = 0; vl < v_local; ++vl) {
-                int vg = r * v_local + vl;
+                int vg = v_off + vl;
                 float a = tp1_logits[static_cast<size_t>(m) * host_m.vocab_size + vg];
                 float b = tp4_local_logits[r][static_cast<size_t>(m) * v_local + vl];
                 max_logit_diff = std::max(max_logit_diff, std::fabs(a - b));
             }
         }
     }
-    std::printf("  PASS: 4-Rank TP4 == TP1 max logit diff = %.6e | 3/3 exact Philox4x32 Gumbel-Max tokens (%d, %d, %d)!\n",
-                max_logit_diff,
+    std::printf("  PASS: %d-Rank TP%d == TP1 max logit diff = %.6e | 3/3 exact Philox4x32 Gumbel-Max tokens (%d, %d, %d)!\n",
+                W, W, max_logit_diff,
                 tp1_out.sampled[0].token_id, tp1_out.sampled[1].token_id, tp1_out.sampled[2].token_id);
-    CHECK_TRUE(max_logit_diff < 5e-3f, "TP4 vs TP1 logit divergence too large!");
+    CHECK_TRUE(max_logit_diff < 5e-3f, "TPW vs TP1 logit divergence too large!");
 }
 
 // ============================================================================
@@ -1316,7 +1323,8 @@ int main(int argc, char** argv) {
     test_mhc_4stream_conservation();
     test_raw_vs_hybrid_and_single_layer_math();
     test_prefill_vs_incremental_decode_kv_parity();
-    test_tp4_equals_tp1_parity();
+    test_tpw_equals_tp1_parity<4>();
+    test_tpw_equals_tp1_parity<6>();
     test_independent_host_golden_parity();
 
     CHECK_CUDA(cudaDeviceSynchronize());

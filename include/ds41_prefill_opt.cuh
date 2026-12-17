@@ -1723,7 +1723,7 @@ __global__ __maxnreg__(144) void rt_prefill_moe_w1w3_a4_opt_kernel(
 //    - Prologue cp.async(stage 0) overlapped with hybrid s2 pointer-chase +
 //      compile-time IS_FULL K-step specialization + uint16_t act_scale loads
 // ============================================================================
-template <int M_TILE, bool INPLACE_DST>
+template <int M_TILE, bool INPLACE_DST, int K_DIM = 576>
 __global__ __maxnreg__(112) void rt_prefill_moe_w2_c4_opt_kernel(
     const uint8_t* __restrict__ act_fp8,
     const uint8_t* __restrict__ act_scale,
@@ -1750,12 +1750,15 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_c4_opt_kernel(
     int m_est_override = 0
 ) {
     constexpr int N_TILE = 256;
-    constexpr int K = 576;
-    constexpr int K_BLKS = 18;
+    constexpr int K = K_DIM;
+    constexpr int K_BLKS = K_DIM >> 5;
+    constexpr int K_STEPS = (K_BLKS + 3) / 4;      // 3 for K=384, 5 for K=576
+    constexpr bool HAS_HALF_TAIL = (K_BLKS % 4) != 0;
     constexpr int M_WARPS = 2;
     constexpr int M_SUB = M_TILE / (M_WARPS * 16); // 4 for MT=128, 2 for MT=64
     constexpr int N_SUB = 4;                       // 32 cols/warp -> 2x fewer B expands!
     static_assert(M_TILE == 64 || M_TILE == 128);
+    static_assert(K_DIM == 384 || K_DIM == 576);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
@@ -1790,8 +1793,8 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_c4_opt_kernel(
     float* smOut    = reinterpret_cast<float*>(dyn_k128_opt);
     // Pre-decode ALL 5 K-steps (K=576 -> 18 k32 blocks) of scales ONCE in prologue:
     // frees ~12 live scale regs across the entire K-loop -> 0-spill at 112 regs!
-    __shared__ __align__(16) uint32_t smSFA[5][M_TILE];
-    __shared__ __align__(16) uint32_t smSFB[5][N_TILE];
+    __shared__ __align__(16) uint32_t smSFA[K_STEPS][M_TILE];
+    __shared__ __align__(16) uint32_t smSFB[K_STEPS][N_TILE];
     __shared__ int32_t sm_tok[M_TILE];
     __shared__ uint8_t sm_slot[M_TILE];
     __shared__ int sm_tile_id;
@@ -1826,7 +1829,7 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_c4_opt_kernel(
         // Pure cp.async stage issuer (ZERO scale logic or pointers live inside K-loop!)
         auto issue_cp = [&](int stage, int ks_step) {
             const int kb0 = ks_step * 4;
-            const bool is_full = (ks_step < 4);
+            const bool is_full = !HAS_HALF_TAIL || (ks_step < K_STEPS - 1);
             uint4* smA_st = smA_base + stage * (M_TILE * 8);
             uint4* smB_st = smB_base + stage * (N_TILE * 4);
 
@@ -1882,43 +1885,51 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_c4_opt_kernel(
             }
             if (mode2_row == 1u) {
                 const uint32_t b = __ldg(sp2_row + 1);
-                const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16);
+                uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
+                                 | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8);
+                if constexpr (K_BLKS == 18) {
+                    bits_lo |= (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16);
+                }
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
+                for (int ks = 0; ks < K_STEPS; ++ks) {
+                    const bool full_ks = !HAS_HALF_TAIL || (ks < K_STEPS - 1);
                     const uint32_t bits = (bits_lo >> (ks * 4)) & 0x0Fu;
                     uint32_t s0 = b + ((bits >> 0) & 1u);
                     uint32_t s1 = b + ((bits >> 1) & 1u);
-                    uint32_t s2 = (ks < 4) ? (b + ((bits >> 2) & 1u)) : 127u;
-                    uint32_t s3 = (ks < 4) ? (b + ((bits >> 3) & 1u)) : 127u;
+                    uint32_t s2 = full_ks ? (b + ((bits >> 2) & 1u)) : 127u;
+                    uint32_t s3 = full_ks ? (b + ((bits >> 3) & 1u)) : 127u;
                     smSFB[ks][tid] = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
                 }
             } else if (mode2_row == 2u) {
                 const uint32_t b = __ldg(sp2_row + 1);
-                const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 5)) << 24);
-                const uint32_t bits_hi = static_cast<uint32_t>(__ldg(sp2_row + 6));
+                uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
+                                 | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
+                                 | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16);
+                uint32_t bits_hi = 0u;
+                if constexpr (K_BLKS == 18) {
+                    bits_lo |= (static_cast<uint32_t>(__ldg(sp2_row + 5)) << 24);
+                    bits_hi  = static_cast<uint32_t>(__ldg(sp2_row + 6));
+                }
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
-                    const uint32_t bv = (ks < 4) ? ((bits_lo >> (ks * 8)) & 0xFFu) : bits_hi;
+                for (int ks = 0; ks < K_STEPS; ++ks) {
+                    const bool full_ks = !HAS_HALF_TAIL || (ks < K_STEPS - 1);
+                    const uint32_t bv = full_ks ? ((bits_lo >> (ks * 8)) & 0xFFu) : bits_hi;
                     uint32_t s0 = b + ((bv >> 0) & 3u);
                     uint32_t s1 = b + ((bv >> 2) & 3u);
-                    uint32_t s2 = (ks < 4) ? (b + ((bv >> 4) & 3u)) : 127u;
-                    uint32_t s3 = (ks < 4) ? (b + ((bv >> 6) & 3u)) : 127u;
+                    uint32_t s2 = full_ks ? (b + ((bv >> 4) & 3u)) : 127u;
+                    uint32_t s3 = full_ks ? (b + ((bv >> 6) & 3u)) : 127u;
                     smSFB[ks][tid] = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
                 }
             } else {
                 const uint8_t* p0_s = (mode2_row == 255u) ? sp2_row : (sp2_row + 1);
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
+                for (int ks = 0; ks < K_STEPS; ++ks) {
+                    const bool full_ks = !HAS_HALF_TAIL || (ks < K_STEPS - 1);
                     const uint8_t* p = p0_s + ks * 4;
                     uint32_t s0 = __ldg(p + 0);
                     uint32_t s1 = __ldg(p + 1);
-                    uint32_t s2 = (ks < 4) ? __ldg(p + 2) : 127u;
-                    uint32_t s3 = (ks < 4) ? __ldg(p + 3) : 127u;
+                    uint32_t s2 = full_ks ? __ldg(p + 2) : 127u;
+                    uint32_t s3 = full_ks ? __ldg(p + 3) : 127u;
                     smSFB[ks][tid] = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
                 }
             }
@@ -1927,17 +1938,18 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_c4_opt_kernel(
             if (r < m_valid) {
                 const uint8_t* p0_a = act_scale + static_cast<size_t>(base_row + r) * K_BLKS;
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
+                for (int ks = 0; ks < K_STEPS; ++ks) {
+                    const bool full_ks = !HAS_HALF_TAIL || (ks < K_STEPS - 1);
                     const uint8_t* p = p0_a + ks * 4;
                     uint32_t lo16 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p)));
-                    uint32_t hi16 = (ks < 4)
+                    uint32_t hi16 = full_ks
                         ? static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 2)))
                         : 0x7F7Fu;
                     smSFA[ks][r] = lo16 | (hi16 << 16);
                 }
             } else {
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) smSFA[ks][r] = 0x7F7F7F7Fu;
+                for (int ks = 0; ks < K_STEPS; ++ks) smSFA[ks][r] = 0x7F7F7F7Fu;
             }
         }
 
@@ -1990,9 +2002,9 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_c4_opt_kernel(
 
         int cur = 0;
         #pragma unroll 1
-        for (int ks_step = 0; ks_step < 5; ++ks_step) {
+        for (int ks_step = 0; ks_step < K_STEPS; ++ks_step) {
             const int nxt = cur ^ 1;
-            if (ks_step + 1 < 5) issue_cp(nxt, ks_step + 1);
+            if (ks_step + 1 < K_STEPS) issue_cp(nxt, ks_step + 1);
 
             if (warp_active) {
                 const uint4* smA_c = smA_base + cur * (M_TILE * 8);
@@ -2002,12 +2014,12 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_c4_opt_kernel(
                 for (int ni = 0; ni < N_SUB; ++ni) sfb_pk[ni] = smSFB[ks_step][wn + ni * 8 + g];
                 compute_kb(std::integral_constant<int, 0>{}, smA_c, smB_c, ks_step, sfb_pk);
                 compute_kb(std::integral_constant<int, 1>{}, smA_c, smB_c, ks_step, sfb_pk);
-                if (ks_step < 4) {
+                if (!HAS_HALF_TAIL || ks_step < K_STEPS - 1) {
                     compute_kb(std::integral_constant<int, 2>{}, smA_c, smB_c, ks_step, sfb_pk);
                     compute_kb(std::integral_constant<int, 3>{}, smA_c, smB_c, ks_step, sfb_pk);
                 }
             }
-            if (ks_step + 1 < 5) {
+            if (ks_step + 1 < K_STEPS) {
                 dev_cp_async_wait0();
                 __syncthreads();
             }

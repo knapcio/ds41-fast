@@ -264,23 +264,34 @@ struct RamVoteResult {
     uint64_t worst_free_repl_mib      = 0;
 };
 
-inline RamVoteResult vote_cluster_ram_floor(
-    const uint64_t mem_avail_mib[kWorldSize],
+inline RamVoteResult vote_cluster_ram_floor_n(
+    const uint64_t* mem_avail_mib,
+    int world_size,
     uint64_t base_need_mib,
     uint64_t prefill_shared_rep_mib,
     uint64_t hard_floor_mib = kHardMinFreeRamMiB
 ) {
+    RamVoteResult res;
+    if (!mem_avail_mib || world_size <= 0) return res;
     uint64_t min_avail = mem_avail_mib[0];
-    for (int r = 1; r < kWorldSize; ++r) {
+    for (int r = 1; r < world_size; ++r) {
         if (mem_avail_mib[r] < min_avail) min_avail = mem_avail_mib[r];
     }
-    RamVoteResult res;
     res.worst_free_base_mib = (min_avail > base_need_mib) ? (min_avail - base_need_mib) : 0;
     res.can_boot = (min_avail >= base_need_mib + hard_floor_mib);
     uint64_t repl_need = base_need_mib + prefill_shared_rep_mib;
     res.worst_free_repl_mib = (min_avail > repl_need) ? (min_avail - repl_need) : 0;
     res.admit_prefill_shared_rep = res.can_boot && (min_avail >= repl_need + hard_floor_mib);
     return res;
+}
+
+inline RamVoteResult vote_cluster_ram_floor(
+    const uint64_t mem_avail_mib[kWorldSize],
+    uint64_t base_need_mib,
+    uint64_t prefill_shared_rep_mib,
+    uint64_t hard_floor_mib = kHardMinFreeRamMiB
+) {
+    return vote_cluster_ram_floor_n(mem_avail_mib, kWorldSize, base_need_mib, prefill_shared_rep_mib, hard_floor_mib);
 }
 
 } // namespace ds41

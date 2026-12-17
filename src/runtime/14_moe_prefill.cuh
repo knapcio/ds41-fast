@@ -687,7 +687,7 @@ __global__ __launch_bounds__(512, 1) void rt_moe_prefill_w2_c4_ticket_kernel(
 //   - Optional shared_in_band=true: shared_w2 pre-fills L2-hot out_fp32_band (0 DRAM round-trip!)
 //   - No __threadfence() on slot==5 DRAM stores + __nanosleep(256) spin backoff -> 0-ULP bit-exact!
 // ============================================================================
-template <int M_TILE>
+template <int M_TILE, int K_DIM = 576>
 __global__ __launch_bounds__(512, 1) void rt_moe_prefill_w2_c4_k128_kernel(
     const uint8_t* __restrict__ act_fp8,       // [M*6, 576]
     const uint8_t* __restrict__ act_scale,     // [M*6, 18]
@@ -711,12 +711,15 @@ __global__ __launch_bounds__(512, 1) void rt_moe_prefill_w2_c4_k128_kernel(
     bool shared_in_band = false
 ) {
     constexpr int N_TILE = 256;
-    constexpr int K = 576;
-    constexpr int K_BLKS = 18;
+    constexpr int K = K_DIM;
+    constexpr int K_BLKS = K_DIM >> 5;
+    constexpr int K_STEPS = (K_BLKS + 3) / 4; // 3 for 384, 5 for 576
+    constexpr bool HAS_HALF_TAIL = (K_BLKS % 4) != 0;
     constexpr int M_WARPS = 4;
     constexpr int M_SUB = M_TILE / (M_WARPS * 16); // 1 for M64, 2 for M128
     constexpr int N_SUB = 8; // 64 cols/warp
     static_assert(M_TILE == 64 || M_TILE == 128);
+    static_assert(K_DIM == 384 || K_DIM == 576);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5; // 0..15
@@ -795,22 +798,26 @@ __global__ __launch_bounds__(512, 1) void rt_moe_prefill_w2_c4_k128_kernel(
                 if (mode2_row == 1u) {
                     base2_row = __ldg(sp2_row + 1);
                     s2_bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
-                               | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                               | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16);
+                               | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8);
+                    if constexpr (K_BLKS == 18) {
+                        s2_bits_lo |= (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16);
+                    }
                 } else if (mode2_row == 2u) {
                     base2_row = __ldg(sp2_row + 1);
                     s2_bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
                                | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                               | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16)
-                               | (static_cast<uint32_t>(__ldg(sp2_row + 5)) << 24);
-                    s2_bits_hi = static_cast<uint32_t>(__ldg(sp2_row + 6));
+                               | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16);
+                    if constexpr (K_BLKS == 18) {
+                        s2_bits_lo |= (static_cast<uint32_t>(__ldg(sp2_row + 5)) << 24);
+                        s2_bits_hi  = static_cast<uint32_t>(__ldg(sp2_row + 6));
+                    }
                 }
             }
         }
 
         auto issue_stage = [&](int stage, int ks_step) {
             const int kb0 = ks_step * 4;
-            const bool is_full = (ks_step < 4);
+            const bool is_full = !HAS_HALF_TAIL || (ks_step < K_STEPS - 1);
             uint4* smA_st = smA_base + stage * (M_TILE * 8);
             uint4* smB_st = smB_base + stage * (N_TILE * 4);
 
@@ -898,9 +905,9 @@ __global__ __launch_bounds__(512, 1) void rt_moe_prefill_w2_c4_k128_kernel(
         __syncthreads();
 
         #pragma unroll 1
-        for (int ks_step = 0; ks_step < 5; ++ks_step) {
+        for (int ks_step = 0; ks_step < K_STEPS; ++ks_step) {
             const int nxt = cur ^ 1;
-            if (ks_step + 1 < 5) issue_stage(nxt, ks_step + 1);
+            if (ks_step + 1 < K_STEPS) issue_stage(nxt, ks_step + 1);
 
             if (warp_active) {
                 const uint4* smA_c = smA_base + cur * (M_TILE * 8);
@@ -914,7 +921,7 @@ __global__ __launch_bounds__(512, 1) void rt_moe_prefill_w2_c4_k128_kernel(
                     sfa_pk[mi] = smSFA[cur][(t & 1) ? r1 : r0];
                 }
 
-                const int nkb = (ks_step < 4) ? 4 : 2;
+                const int nkb = (!HAS_HALF_TAIL || ks_step < K_STEPS - 1) ? 4 : 2;
                 for (int kb_in = 0; kb_in < nkb; ++kb_in) {
                     uint32_t a0[M_SUB], a1[M_SUB], a2[M_SUB], a3[M_SUB], sfa_v[M_SUB];
                     #pragma unroll
@@ -943,7 +950,7 @@ __global__ __launch_bounds__(512, 1) void rt_moe_prefill_w2_c4_k128_kernel(
                     }
                 }
             }
-            if (ks_step + 1 < 5) {
+            if (ks_step + 1 < K_STEPS) {
                 dev_cp_async_wait0();
                 __syncthreads();
             }

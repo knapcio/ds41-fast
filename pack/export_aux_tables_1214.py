@@ -251,8 +251,33 @@ def _cert_int8_quantize_chunk_py(
 
 
 # =============================================================================
-# 1. Per-Row INT8 Certified LM-Head Exporter (ds41_cert_int8_head_rank{0..3}.bin)
+# 1. Per-Row INT8 Certified LM-Head Exporter (ds41_cert_int8_head_rank{0..W-1}.bin)
 # =============================================================================
+
+def _vocab_align_for(total_rows: int, world_size: int) -> int:
+    """Exact mirror of ds41::vocab_align_for(V, world_size) in include/ds41_config.h."""
+    if world_size <= 1 or (total_rows % world_size) == 0:
+        return 1
+    for a in (64, 32, 16):
+        if (total_rows % a) == 0 and (total_rows // a) >= world_size:
+            return a
+    return 1
+
+
+def _vocab_row_range(total_rows: int, rank: int, world_size: int) -> Tuple[int, int]:
+    """Exact mirror of ds41::vocab_offset_for_rank / ds41::vocab_rows_for_rank."""
+    if world_size <= 0 or not (0 <= rank < world_size):
+        raise ValueError(f"Invalid rank={rank} for world_size={world_size}")
+    if world_size == 1:
+        return 0, total_rows
+    a = _vocab_align_for(total_rows, world_size)
+    blocks = total_rows // a
+    base = blocks // world_size
+    rem = blocks % world_size
+    start = (rank * base + min(rank, rem)) * a
+    count = (base + (1 if rank < rem else 0)) * a
+    return start, start + count
+
 
 def export_cert_int8_heads(
     model_dir: str,
@@ -274,23 +299,30 @@ def export_cert_int8_heads(
     if len(shape) != 2:
         raise ValueError(f"Expected 2D tensor for '{tensor_name}', got shape {shape}")
     V, D = shape
-    if V % world_size != 0:
-        raise ValueError(f"Vocab size {V} not divisible by world_size={world_size}")
-    V_local = V // world_size
+    if world_size <= 0:
+        raise ValueError(f"Invalid world_size={world_size}")
     b0, b1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
     if (b1 - b0) != V * D * 2:
         raise ValueError(f"Unexpected byte size for '{tensor_name}': {b1 - b0} != {V * D * 2}")
 
-    w_int8_off = align_up(CERT_INT8_HDR_SIZE, TENSOR_ALIGN)
-    scale_off = align_up(w_int8_off + V_local * D, TENSOR_ALIGN)
-    wnorm_off = align_up(scale_off + V_local * 4, TENSOR_ALIGN)
-    bound_off = align_up(wnorm_off + V_local * 4, TENSOR_ALIGN)
-    total_bytes = align_up(bound_off + V_local * 4, PACK_ALIGN)
-
     ranks_info: List[Dict[str, object]] = []
+    v_local_max = 0
     with open(spath, "rb") as fin:
         for rank in range(world_size):
-            vocab_offset = rank * V_local
+            r0, r1 = _vocab_row_range(V, rank, world_size)
+            vocab_offset = r0
+            V_local = r1 - r0
+            if V_local <= 0:
+                raise ValueError(f"Empty vocab shard for rank={rank} world_size={world_size} V={V}")
+            if V_local > v_local_max:
+                v_local_max = V_local
+
+            w_int8_off = align_up(CERT_INT8_HDR_SIZE, TENSOR_ALIGN)
+            scale_off = align_up(w_int8_off + V_local * D, TENSOR_ALIGN)
+            wnorm_off = align_up(scale_off + V_local * 4, TENSOR_ALIGN)
+            bound_off = align_up(wnorm_off + V_local * 4, TENSOR_ALIGN)
+            total_bytes = align_up(bound_off + V_local * 4, PACK_ALIGN)
+
             fname = f"ds41_cert_int8_head_rank{rank}.bin"
             out_path = os.path.join(out_dir, fname)
 
@@ -390,7 +422,8 @@ def export_cert_int8_heads(
         "source_shard": os.path.basename(spath),
         "world_size": world_size,
         "vocab_total": V,
-        "vocab_local": V_local,
+        "vocab_local": v_local_max,
+        "vocab_local_uniform": (V % world_size) == 0,
         "hidden_size": D,
         "ranks": ranks_info,
         "elapsed_sec": round(time.perf_counter() - t0, 2),

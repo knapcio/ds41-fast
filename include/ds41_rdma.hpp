@@ -184,6 +184,45 @@ inline QuarterPartition make_quarter_partition(size_t num_elems) noexcept {
     return p;
 }
 
+// General W-rank 16B-aligned partition for TP4 / TP6 collectives (W <= 6).
+// When W == 4, matches make_quarter_partition() element-for-element.
+struct RankPartition {
+    int    world_size = 4;
+    size_t q_off[7]{};
+    size_t q_len[6]{};
+};
+
+inline RankPartition make_rank_partition(size_t num_elems, int world_size) noexcept {
+    RankPartition p{};
+    const int W = (world_size >= 1 && world_size <= 6) ? world_size : 4;
+    p.world_size = W;
+    const size_t align_mask = (W == 6 && num_elems >= 48u)
+        ? ~static_cast<size_t>(7u)
+        : ~static_cast<size_t>(3u);
+    const size_t q_base = (num_elems / static_cast<size_t>(W)) & align_mask;
+    for (int r = 0; r < W; ++r) {
+        p.q_off[r] = static_cast<size_t>(r) * q_base;
+    }
+    p.q_off[W] = num_elems;
+    for (int r = 0; r < W; ++r) {
+        p.q_len[r] = p.q_off[r + 1] - p.q_off[r];
+    }
+    return p;
+}
+
+// Collision-free 1-factorization of K_W for even W (W=2,4,6), phase in [0..W-2].
+// Preserves exact XOR schedule for W=2,4 and uses the circle-method tournament
+// schedule for W=6 (mutually symmetric across all 5 phases, zero switch incast).
+inline int kw_pairwise_partner(int self, int phase, int world_size) noexcept {
+    if (world_size == 4 || world_size == 2) {
+        return self ^ (phase + 1);
+    }
+    const int m = world_size - 1; // 5 for W=6
+    if (self == m) return phase;
+    if (self == phase) return m;
+    return (2 * phase - self + 2 * m) % m;
+}
+
 // Inline NEON-accelerated (when compiled with host C++ on aarch64) bit-exact primitives
 // shared by src/rdma_direct4.cpp and host unit tests.
 inline void add_f32_exact_impl(const float* a, const float* b, float* dst, size_t n) noexcept {
@@ -237,6 +276,31 @@ inline void add4_f32_exact_impl(
         const float s01 = r0[i] + r1[i];
         const float s23 = r2[i] + r3[i];
         dst[i] = s01 + s23;
+    }
+}
+
+// Exact canonical 6-rank FP32 sum: dst[i] = (r0[i] + r1[i]) + ((r2[i] + r3[i]) + (r4[i] + r5[i]))
+inline void add6_f32_exact_impl(
+    const float* r0, const float* r1, const float* r2,
+    const float* r3, const float* r4, const float* r5,
+    float* dst, size_t n
+) noexcept {
+    size_t i = 0;
+#if defined(__aarch64__) && !defined(__CUDACC__)
+    for (; i + 4u <= n; i += 4u) {
+        float32x4_t s01  = vaddq_f32(vld1q_f32(r0 + i), vld1q_f32(r1 + i));
+        float32x4_t s23  = vaddq_f32(vld1q_f32(r2 + i), vld1q_f32(r3 + i));
+        float32x4_t s45  = vaddq_f32(vld1q_f32(r4 + i), vld1q_f32(r5 + i));
+        float32x4_t s2345 = vaddq_f32(s23, s45);
+        vst1q_f32(dst + i, vaddq_f32(s01, s2345));
+    }
+#endif
+    for (; i < n; ++i) {
+        const float s01   = r0[i] + r1[i];
+        const float s23   = r2[i] + r3[i];
+        const float s45   = r4[i] + r5[i];
+        const float s2345 = s23 + s45;
+        dst[i] = s01 + s2345;
     }
 }
 
@@ -303,6 +367,11 @@ inline void bf16_to_f32_vec_impl(const uint16_t* src, float* dst, size_t n) noex
 //   - ds41_bf16_to_f32_vec:    dst[i] = bf16_to_float(src[i])
 void ds41_add_f32_exact(const float* a, const float* b, float* dst, size_t n) noexcept;
 void ds41_add4_f32_exact(const float* r0, const float* r1, const float* r2, const float* r3, float* dst, size_t n) noexcept;
+void ds41_add6_f32_exact(
+    const float* r0, const float* r1, const float* r2,
+    const float* r3, const float* r4, const float* r5,
+    float* dst, size_t n
+) noexcept;
 void ds41_or_u16_exact(const uint16_t* a, const uint16_t* b, uint16_t* dst, size_t n) noexcept;
 void ds41_f32_to_bf16_rn_vec(const float* src, uint16_t* dst, size_t n) noexcept;
 void ds41_bf16_to_f32_vec(const uint16_t* src, float* dst, size_t n) noexcept;

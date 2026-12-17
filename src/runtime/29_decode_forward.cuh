@@ -226,7 +226,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                     return false;
                 }
                 rt_lm_head_reduce4_argmax_kernel<<<blk_m, 32, 0, stream_>>>(
-                    d_lm_arg_gather_, d_lm_arg_local_, M);
+                    d_lm_arg_gather_, d_lm_arg_local_, M, weights_->world_size());
             } else if (did_local_argmax && d_lm_arg_local_ != nullptr && M <= kDecodeGraphMaxM) {
                 const int blk_m = (M + 31) / 32;
                 rt_lm_head_pack_arg_cands_kernel<<<blk_m, 32, 0, stream_>>>(
@@ -342,7 +342,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     const bool is_prefill_for_win =
         (prompt_total_len > 0u) || last_only_head || slice_tails_head || (M > kDecodeGraphMaxM);
     const bool cqsp64_might_run =
-        (weights_->world_size() == 4) && enc_cqsp64_enabled_ && env_enc_cqsp64() &&
+        ds41::is_distributed_tp_world_size(weights_->world_size()) && enc_cqsp64_enabled_ && env_enc_cqsp64() &&
         (cfg_.start_layer < kNumEncoderLayers);
     const bool use_inline_win_prev =
         contiguous_single_slot && !kv_pool_.has_active_fork() && is_prefill_for_win &&
@@ -474,7 +474,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             const char* sp_e = std::getenv("DS41_SP_PREFILL");
             const bool sp_on = (!sp_e || sp_e[0] == '\0' || std::atoi(sp_e) != 0);
             // Pre-arm only when hardware L2 pinning will actually be used (M >= 16384 or SP banded overlap!)
-            if (M >= 16384 || (weights_->world_size() == kWorldSize && sp_on)) {
+            if (M >= 16384 || (ds41::is_distributed_tp_world_size(weights_->world_size()) && sp_on)) {
                 want_pin = p15q_pin;
             }
         }
@@ -982,7 +982,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             gkey_base.segment            = kDecodeGraphSegmentFull;
             const bool use_graph_ring_argmax =
                 do_head && !skip_target_sample_eff &&
-                (weights_->world_size() == kWorldSize) &&
+                ds41::is_distributed_tp_world_size(weights_->world_size()) &&
                 static_cast<bool>(comm_.allgather_decode_bytes) &&
                 comm_.allgather_decode_bytes_graph_capturable &&
                 (d_lm_arg_local_ != nullptr) && (d_lm_arg_gather_ != nullptr) &&
@@ -1296,7 +1296,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (!e || e[0] == '\0') return true;
         return std::atoi(e) != 0;
     }();
-    const bool ced_cyclic4_env = ds41::cyclic4_ced::env_ced_cyclic4_sp();
+    const bool ced_cyclic4_env = (weights_->world_size() == 4) && ds41::cyclic4_ced::env_ced_cyclic4_sp();
     const bool single_slot_contig = (M == 1) || contiguous_single_slot;
     const bool ced_active =
         ced_env_on &&
@@ -1331,7 +1331,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     auto sp_eligible = [&](int m_cur) noexcept -> bool {
         return sp_env_on &&
                comm_.sp_prefill_enabled &&
-               (weights_->world_size() == 4) &&
+               ds41::is_distributed_tp_world_size(weights_->world_size()) &&
                static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                static_cast<bool>(comm_.allgather_bytes) &&
                (m_cur >= sp_min_m);
@@ -1341,7 +1341,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     auto sp_ced_continue_eligible = [&](int m_cur) noexcept -> bool {
         return sp_env_on &&
                comm_.sp_prefill_enabled &&
-               (weights_->world_size() == 4) &&
+               ds41::is_distributed_tp_world_size(weights_->world_size()) &&
                static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                static_cast<bool>(comm_.allgather_bytes) &&
                (m_cur >= sp_ced_cont_min_m);
@@ -1467,7 +1467,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         last_prefill_diag_.pp_mode  = 0;
         last_prefill_diag_.ma       = M;
         last_prefill_diag_.mb       = 0;
-        last_prefill_diag_.pad_rows = ((M + 3) / 4) * 4 - M;
+        const int W_pad = weights_->world_size();
+        last_prefill_diag_.pad_rows = ((M + W_pad - 1) / W_pad) * W_pad - M;
     }
 
     // Pass 22A: Perform one-time lazy CQSP-64 encoder weight gather BEFORE arming background
@@ -1822,9 +1823,10 @@ bool Ds41Tp4Runtime::forward_tokens(
     CedRowView ced_view(this);
     auto exit_sp_gather_h4 = [&](int m_cur, int drop_rows = 0) -> bool {
         if (!sp_active) return true;
+        const int W = weights_->world_size();
         const int R = weights_->rank();
-        const int m_sp_stride = (m_cur + 3) / 4;
-        if (drop_rows > 0 && drop_rows < m_cur) {
+        const int m_sp_stride = (m_cur + W - 1) / W;
+        if (W == 4 && drop_rows > 0 && drop_rows < m_cur) {
             // Pass 14D: Surviving-row CED AllGather — skip gathering dead rows `< drop_rows`!
             SpCedRange4 surv{};
             int max_surv = 0;
@@ -2084,7 +2086,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
             return true;
         }
-        if (want_next_sp && static_cast<bool>(comm_.alltoall_bytes) && keep_m > 0) {
+        if (weights_->world_size() == 4 && want_next_sp && static_cast<bool>(comm_.alltoall_bytes) && keep_m > 0) {
             const int R = weights_->rank();
             const int old_stride = (cur_m_before + 3) / 4;
             const int new_stride = (keep_m + 3) / 4;
@@ -2349,7 +2351,8 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (glp_hc_fold_layer_active(19)) {
                 attn_carry.reset();
                 if (sp_active) {
-                    const int m_sp_stride = (cur_M + 3) / 4;
+                    const int W_l = weights_->world_size();
+                    const int m_sp_stride = (cur_M + W_l - 1) / W_l;
                     const int m_sp_valid = std::max(0, std::min(m_sp_stride, cur_M - weights_->rank() * m_sp_stride));
                     const size_t ro = static_cast<size_t>(weights_->rank()) * static_cast<size_t>(m_sp_stride);
                     if (m_sp_valid > 0) {
@@ -2372,7 +2375,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                 glp_pre_applied_l = true;
             }
             if (sp_active) {
-                const int m_sp_stride = (cur_M + 3) / 4;
+                const int W_l = weights_->world_size();
+                const int m_sp_stride = (cur_M + W_l - 1) / W_l;
                 const int m_sp_valid = std::max(0, std::min(m_sp_stride, cur_M - weights_->rank() * m_sp_stride));
                 const size_t ro = static_cast<size_t>(weights_->rank()) * static_cast<size_t>(m_sp_stride);
                 if (!attn_carry.attn_input_ready && m_sp_valid > 0) {
@@ -2564,7 +2568,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                         cur_M, dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize,
                         d_dspark_seed_taps_, tail_off);
                 } else if (sp_active) {
-                    const int m_sp_stride = (cur_M + 3) / 4;
+                    const int W_t = weights_->world_size();
+                    const int m_sp_stride = (cur_M + W_t - 1) / W_t;
                     const int m_sp_valid = std::max(0, std::min(m_sp_stride, cur_M - weights_->rank() * m_sp_stride));
                     const size_t ro = static_cast<size_t>(weights_->rank()) * static_cast<size_t>(m_sp_stride);
                     if (m_sp_valid > 0) {
@@ -3015,7 +3020,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         // hypercube comparisons after the existing sync. M>=16 ensures
         // room for four candidates in the pinned max_M staging buffer.
         const bool ring_prompt = last_only && M >= 16 && M <= 128 && prompt_total_len &&
-            weights_->world_size() == kWorldSize && comm_.allgather_decode_bytes &&
+            ds41::is_distributed_tp_world_size(weights_->world_size()) && comm_.allgather_decode_bytes &&
             comm_.allgather_decode_bytes_graph_capturable && env_graph_ring_argmax();
         const bool packed = M_head <= kDecodeGraphMaxM;
         std::vector<double> h_scores;
@@ -3025,11 +3030,11 @@ bool Ds41Tp4Runtime::forward_tokens(
                 d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M_head);
             if (ring_prompt && !comm_.allgather_decode_bytes(
                     d_lm_arg_local_, d_lm_arg_gather_, sizeof(DistributedArgmaxCandidate), stream_)) {
-                if (err_out) *err_out = "TP4 prompt argmax gather failed";
+                if (err_out) *err_out = "TP prompt argmax gather failed";
                 return false;
             }
             if (!check_cuda(cudaMemcpyAsync(h_lm_arg_out_, ring_prompt ? d_lm_arg_gather_ : d_lm_arg_local_,
-                    (ring_prompt ? kWorldSize : M_head) * sizeof(DistributedArgmaxCandidate),
+                    (ring_prompt ? weights_->world_size() : M_head) * sizeof(DistributedArgmaxCandidate),
                     cudaMemcpyDeviceToHost, stream_), "D2H eager candidates", err_out)) return false;
         } else {
             h_scores.resize(M_head);
@@ -3051,7 +3056,7 @@ bool Ds41Tp4Runtime::forward_tokens(
 
         auto* cands = h_lm_arg_out_;
         if (ring_prompt) {
-            cands[0] = p36a::prompt_winner(cands, weights_->rank());
+            cands[0] = p36a::prompt_winner(cands, weights_->rank(), weights_->world_size());
         } else if (!packed) {
             for (int i = 0; i < M_head; ++i) cands[i] = {h_scores[i], h_ids[i], 0};
         }

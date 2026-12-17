@@ -2225,8 +2225,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                         last_draft_top16_is_pi_.assign(static_cast<size_t>(B), 0u);
                     }
                     for (int bi = 0; bi < bc; ++bi) {
-                        ds41::gumbel_top8::RankTop12LseCand ranks[ds41::gumbel_top8::kTop8Ranks];
-                        const int w_eff = std::min(W, ds41::gumbel_top8::kTop8Ranks);
+                        ds41::gumbel_top8::RankTop12LseCand ranks[ds41::gumbel_top8::kMaxTopRanks];
+                        const int w_eff = std::min(W, ds41::gumbel_top8::kMaxTopRanks);
                         for (int r = 0; r < w_eff; ++r) {
                             ranks[r] = h_dspark_top4_all_[static_cast<size_t>(r) * bc + bi];
                         }
@@ -2637,8 +2637,8 @@ bool Ds41Tp4Runtime::draft_dspark_fork_continuation(
                 if (err_out) *err_out = "TP4 allgather_host_small failed during Pass 28A Y-tree fork continuation";
                 return false;
             }
-            ds41::gumbel_top8::RankTop12LseCand ranks[ds41::gumbel_top8::kTop8Ranks];
-            const int w_eff = std::min(W, ds41::gumbel_top8::kTop8Ranks);
+            ds41::gumbel_top8::RankTop12LseCand ranks[ds41::gumbel_top8::kMaxTopRanks];
+            const int w_eff = std::min(W, ds41::gumbel_top8::kMaxTopRanks);
             for (int r = 0; r < w_eff; ++r) ranks[r] = h_dspark_top4_all_[static_cast<size_t>(r)];
             const uint64_t seq_pos = static_cast<uint64_t>(base_pos) + static_cast<uint64_t>(j_blk);
             const float conf_j = (run_conf && h_dspark_conf_) ? h_dspark_conf_[0] : -1.0f;

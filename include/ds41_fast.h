@@ -42,7 +42,7 @@ typedef struct ds41_engine_t ds41_engine_t;
 typedef struct ds41_init_cfg_t {
     uint32_t    abi_version;         // offset  0 (4 B)
     uint32_t    rank;                // offset  4 (4 B)
-    uint32_t    world_size;          // offset  8 (4 B) - must be 4 for TP4 (1 allowed in mock/unit mode)
+    uint32_t    world_size;          // offset  8 (4 B) - 4 (TP4) or 6 (TP6); 1 allowed in mock/unit mode
     uint32_t    max_model_len;       // offset 12 (4 B) - up to 1,048,576
     uint32_t    kv_pool_tokens;      // offset 16 (4 B)
     uint32_t    max_slots;           // offset 20 (4 B) - 1..64

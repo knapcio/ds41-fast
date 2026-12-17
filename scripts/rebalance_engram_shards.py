@@ -251,8 +251,11 @@ def rebalance_layer(
     total_rows: int,
     in_place: bool = False,
     verify: bool = False,
+    world_size: int = WORLD_SIZE,
 ) -> List[Path]:
-    in_paths = [input_dir / f"engram_L{layer_id}_rank{r}.bin" for r in range(WORLD_SIZE)]
+    if world_size <= 0 or (NUM_HEADS % world_size) != 0:
+        raise ValueError(f"Unsupported world_size={world_size}: NUM_HEADS={NUM_HEADS} must be divisible by world_size")
+    in_paths = [input_dir / f"engram_L{layer_id}_rank{r}.bin" for r in range(world_size)]
     for p in in_paths:
         if not p.is_file():
             raise FileNotFoundError(f"Missing input shard: {p}")
@@ -261,11 +264,11 @@ def rebalance_layer(
             if hdr is not None:
                 raise ValueError(f"Input shard {p} is already DS41ENG2 V2 balanced!")
 
-    part_rows = (total_rows + WORLD_SIZE - 1) // WORLD_SIZE
-    v1_starts = [min(r * part_rows, total_rows) for r in range(WORLD_SIZE)]
-    v1_ends = [min((r + 1) * part_rows, total_rows) for r in range(WORLD_SIZE)]
+    part_rows = (total_rows + world_size - 1) // world_size
+    v1_starts = [min(r * part_rows, total_rows) for r in range(world_size)]
+    v1_ends = [min((r + 1) * part_rows, total_rows) for r in range(world_size)]
 
-    head_owner = [h % WORLD_SIZE for h in range(NUM_HEADS)]
+    head_owner = [h % world_size for h in range(NUM_HEADS)]
     out_paths: List[Path] = []
     tmp_paths: List[Path] = []
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -274,7 +277,7 @@ def rebalance_layer(
     writers: List[Packed4kRowWriter] = []
     rank_headers: List[dict] = []
     try:
-        for r in range(WORLD_SIZE):
+        for r in range(world_size):
             head_local_start: List[int] = []
             local_acc = 0
             for h in range(NUM_HEADS):
@@ -286,7 +289,7 @@ def rebalance_layer(
             hdr_bytes = encode_header_v2(
                 layer_id=layer_id,
                 rank=r,
-                world_size=WORLD_SIZE,
+                world_size=world_size,
                 head_owner=head_owner,
                 head_global_start=head_global_start,
                 head_num_rows=head_num_rows,
@@ -362,70 +365,80 @@ def run_self_test() -> None:
         primes, offsets, tot = prod_layout[lid]
         assert len(primes) == NUM_HEADS
         assert tot == expected_tot, f"L{lid} total_rows={tot} != expected {expected_tot}"
-        # Verify 2+2+2 balance across all 4 ranks
-        for r in range(WORLD_SIZE):
-            owned = [h for h in range(NUM_HEADS) if (h % WORLD_SIZE) == r]
+        # Verify 2+2+2 balance across all 4 ranks (TP4)
+        for r in range(4):
+            owned = [h for h in range(NUM_HEADS) if (h % 4) == r]
             assert len(owned) == 6
             ords = [h // HEADS_PER_ORDER for h in owned]
-            assert ords == [0, 0, 1, 1, 2, 2], f"Rank {r} unbalanced orders: {ords}"
+            assert ords == [0, 0, 1, 1, 2, 2], f"TP4 Rank {r} unbalanced orders: {ords}"
+        # Verify 4 heads/rank across all 6 ranks (TP6), >=1 head per order
+        for r in range(6):
+            owned = [h for h in range(NUM_HEADS) if (h % 6) == r]
+            assert len(owned) == 4
+            ords = [h // HEADS_PER_ORDER for h in owned]
+            assert set(ords) == {0, 1, 2}, f"TP6 Rank {r} missing n-gram order: {ords}"
 
-    # 2. Synthetic V1 -> V2 end-to-end rebalance + 0-byte-diff verification + corruption check
+    # 2. Synthetic V1 -> V2 end-to-end rebalance + 0-byte-diff verification for both TP4 and TP6
     synth_layout = compute_layer_head_layout(vocab=32)
-    with tempfile.TemporaryDirectory(prefix="ds41_engram_rebal_") as td:
-        v1_dir = Path(td) / "v1"
-        v2_dir = Path(td) / "v2"
-        v1_dir.mkdir()
-        for lid in ENGRAM_LAYERS:
-            primes, offsets, tot = synth_layout[lid]
-            part = (tot + WORLD_SIZE - 1) // WORLD_SIZE
-            # Write synthetic V1 shards with unique deterministic bytes per global row
-            for r in range(WORLD_SIZE):
-                g0 = min(r * part, tot)
-                g1 = min((r + 1) * part, tot)
-                p = v1_dir / f"engram_L{lid}_rank{r}.bin"
-                n_local = g1 - g0
-                n_pages = (n_local + ROWS_PER_PAGE - 1) // ROWS_PER_PAGE
-                blob = bytearray(n_pages * PAGE_BYTES)
-                for loc_i in range(n_local):
-                    gid = g0 + loc_i
-                    pg = loc_i // ROWS_PER_PAGE
-                    sl = loc_i % ROWS_PER_PAGE
-                    off = pg * PAGE_BYTES + sl * ROW_BYTES
-                    row = bytes(((gid * 131 + lid * 17 + b) & 0xFF) for b in range(ROW_BYTES))
-                    blob[off : off + ROW_BYTES] = row
-                p.write_bytes(blob)
+    for ws in (4, 6):
+        with tempfile.TemporaryDirectory(prefix=f"ds41_engram_rebal_tp{ws}_") as td:
+            v1_dir = Path(td) / "v1"
+            v2_dir = Path(td) / "v2"
+            v1_dir.mkdir()
+            for lid in ENGRAM_LAYERS:
+                primes, offsets, tot = synth_layout[lid]
+                part = (tot + ws - 1) // ws
+                # Write synthetic V1 shards with unique deterministic bytes per global row
+                for r in range(ws):
+                    g0 = min(r * part, tot)
+                    g1 = min((r + 1) * part, tot)
+                    p = v1_dir / f"engram_L{lid}_rank{r}.bin"
+                    n_local = g1 - g0
+                    n_pages = (n_local + ROWS_PER_PAGE - 1) // ROWS_PER_PAGE
+                    blob = bytearray(n_pages * PAGE_BYTES)
+                    for loc_i in range(n_local):
+                        gid = g0 + loc_i
+                        pg = loc_i // ROWS_PER_PAGE
+                        sl = loc_i % ROWS_PER_PAGE
+                        off = pg * PAGE_BYTES + sl * ROW_BYTES
+                        row = bytes(((gid * 131 + lid * 17 + b) & 0xFF) for b in range(ROW_BYTES))
+                        blob[off : off + ROW_BYTES] = row
+                    p.write_bytes(blob)
 
-            out_files = rebalance_layer(
-                layer_id=lid,
-                input_dir=v1_dir,
-                output_dir=v2_dir,
-                head_num_rows=primes,
-                head_global_start=offsets,
-                total_rows=tot,
-                in_place=False,
-                verify=True,
-            )
-            assert len(out_files) == WORLD_SIZE
-            for r, of in enumerate(out_files):
-                raw_p0 = of.read_bytes()[:PAGE_BYTES]
-                hdr = decode_header_v2(raw_p0)
-                assert hdr is not None
-                assert hdr["layer_id"] == lid and hdr["rank"] == r and hdr["total_rows"] == tot
-                # Flip 1 bit in header and ensure digest rejects it
-                bad = bytearray(raw_p0)
-                bad[60] ^= 0x01
-                assert decode_header_v2(bytes(bad)) is None
+                out_files = rebalance_layer(
+                    layer_id=lid,
+                    input_dir=v1_dir,
+                    output_dir=v2_dir,
+                    head_num_rows=primes,
+                    head_global_start=offsets,
+                    total_rows=tot,
+                    in_place=False,
+                    verify=True,
+                    world_size=ws,
+                )
+                assert len(out_files) == ws
+                for r, of in enumerate(out_files):
+                    raw_p0 = of.read_bytes()[:PAGE_BYTES]
+                    hdr = decode_header_v2(raw_p0)
+                    assert hdr is not None
+                    assert hdr["layer_id"] == lid and hdr["rank"] == r
+                    assert hdr["world_size"] == ws and hdr["total_rows"] == tot
+                    # Flip 1 bit in header and ensure digest rejects it
+                    bad = bytearray(raw_p0)
+                    bad[60] ^= 0x01
+                    assert decode_header_v2(bytes(bad)) is None
 
     print(
         f"[rebalance_engram_shards] SELF-TEST PASS "
-        f"(L1={ENGRAM_TABLE_SIZE[1]}, L14={ENGRAM_TABLE_SIZE[14]}, 2+2+2 balanced, 0-byte diff verified!)"
+        f"(L1={ENGRAM_TABLE_SIZE[1]}, L14={ENGRAM_TABLE_SIZE[14]}, TP4 2+2+2 & TP6 4-head balanced, 0-byte diff verified!)"
     )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Rebalance DS41 Engram shards from V1 contiguous to V2 head-mod-4.")
-    ap.add_argument("--input-dir", type=Path, help="Directory containing V1 engram_L{1,14}_rank{0..3}.bin")
+    ap = argparse.ArgumentParser(description="Rebalance DS41 Engram shards from V1 contiguous to V2 head-mod-W.")
+    ap.add_argument("--input-dir", type=Path, help="Directory containing V1 engram_L{1,14}_rank{0..W-1}.bin")
     ap.add_argument("--output-dir", type=Path, help="Output directory for V2 balanced shards")
+    ap.add_argument("--world-size", type=int, default=WORLD_SIZE, help="TP world size (4 or 6; default: 4)")
     ap.add_argument("--in-place", action="store_true", help="Atomically replace V1 shards in --input-dir")
     ap.add_argument("--verify", action="store_true", help="Read back every row and assert 0-byte diff")
     ap.add_argument("--layers", type=int, nargs="+", default=list(ENGRAM_LAYERS), help="Engram layer IDs (default: 1 14)")
@@ -447,7 +460,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if lid not in layout:
             raise ValueError(f"Unsupported Engram layer_id={lid}; expected one of {ENGRAM_LAYERS}")
         primes, offsets, tot = layout[lid]
-        print(f"[rebalance_engram_shards] Rebalancing L{lid} ({tot} rows, 24 heads -> 2+2+2 per rank)...")
+        h_per_rank = NUM_HEADS // args.world_size
+        print(f"[rebalance_engram_shards] Rebalancing L{lid} ({tot} rows, 24 heads -> {h_per_rank} heads/rank for TP{args.world_size})...")
         rebalance_layer(
             layer_id=lid,
             input_dir=args.input_dir,
@@ -457,6 +471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             total_rows=tot,
             in_place=args.in_place,
             verify=args.verify,
+            world_size=args.world_size,
         )
         print(f"[rebalance_engram_shards] L{lid} DONE (verify={args.verify})")
     return 0

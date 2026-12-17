@@ -17,7 +17,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             cfg->max_model_len ? cfg->max_model_len : ds41::kMaxCtx)) {
         return DS41_ERR_INVALID_ARG;
     }
-    if (cfg->world_size == 0 || cfg->world_size > static_cast<uint32_t>(ds41::kWorldSize) ||
+    if (!ds41::is_supported_world_size(static_cast<int>(cfg->world_size)) ||
         cfg->rank >= cfg->world_size) {
         return DS41_ERR_INVALID_ARG;
     }
@@ -143,7 +143,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             static_cast<float>(eng->static_spec_cost.fork_row_ms));
         eng->ytree_fork_cont_cfg = ds41::ytree_p28a::YTreeForkContConfig::from_env();
         eng->c1_dink_ctrl = ds41::c1_dink::C1DinkelbachController::from_env(
-            cfg->world_size == 4u && eng->tree_policy.prose);
+            ds41::is_distributed_tp_world_size(static_cast<int>(cfg->world_size)) && eng->tree_policy.prose);
         eng->stoch_sam_cfg = ds41::stoch_sam::StochasticSamConfig::from_env();
         eng->propcal_p19c_cfg = ds41::propcal_p19c::PropCalP19cConfig::from_env();
         eng->oco_gumbel_cfg = ds41::p25b::OcoGumbelConfig::from_env();
@@ -554,7 +554,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
 
             if (eng->num_bound_layers == ds41::kNumLayers) {
-                eng->engine_name = "ds41-fast-sm121a-v0.6-tp4";
+                eng->engine_name = (cfg->world_size == 6u)
+                    ? "ds41-fast-sm121a-v0.6-tp6"
+                    : "ds41-fast-sm121a-v0.6-tp4";
             } else {
                 eng->engine_name = "ds41-fast-sm121a-v0.6-bringup";
             }
@@ -629,7 +631,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             eng->draft_max_k = std::max(
                 min_draft_max, std::min(parsed_draft_max, ds41::runtime::kMaxSpecK));
 
-            const bool prewarm_cqsp64 = cfg->world_size == ds41::kWorldSize &&
+            const bool prewarm_cqsp64 =
+                ds41::is_distributed_tp_world_size(static_cast<int>(cfg->world_size)) &&
                 ds41::sharded::env_shard_flag("DS41_PREWARM_CQSP64", true);
             // Fail-closed cross-rank StartupAgreement verification (audit Pass 7A+8B P1):
             // ensures DS41_SHARD_ENGRAM_WKV, DS41_SHARD_QKV, DS41_SHARD_MAIN_PROJ,
@@ -688,7 +691,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 const bool dspark_win_kv  = env_def_on("DS41_DSPARK_WIN_KV");
                 const bool can_comm_gpu_merge =
                     (cfg->world_size == 1u) ||
-                    (cfg->world_size == 4u &&
+                    (ds41::is_distributed_tp_world_size(static_cast<int>(cfg->world_size)) &&
                      static_cast<bool>(comm_hooks.allgather_decode_bytes) &&
                      comm_hooks.allgather_decode_bytes_graph_capturable);
                 const bool bv_gpu_merge_eff = env_def_on("DS41_BV_GPU_MERGE") && can_comm_gpu_merge;

@@ -468,19 +468,21 @@ __global__ __launch_bounds__(256, 2) void dspark_ring_fused_mhc_epilogue_256t_ke
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
 
+    int world_size = 4;
     const float* r0 = nullptr; const float* r1 = nullptr;
     const float* r2 = nullptr; const float* r3 = nullptr;
+    const float* r4 = nullptr; const float* r5 = nullptr;
     const uint16_t* q0 = nullptr; const uint16_t* q1 = nullptr;
     const uint16_t* q2 = nullptr; const uint16_t* q3 = nullptr;
-    size_t q_off1 = 0u, q_off2 = 0u, q_off3 = 0u;
+    const uint16_t* q4 = nullptr; const uint16_t* q5 = nullptr;
+    size_t q_base = 0u;
     if constexpr (IS_BF16_AG) {
-        if (!ds41::pdl_epilogue::detail::resolve_ring_bf16ag_ptrs(ctrl, ds, seq_lag, q0, q1, q2, q3)) return;
-        const size_t q_base = (static_cast<size_t>(M) * static_cast<size_t>(H) / 4u) & ~static_cast<size_t>(3u);
-        q_off1 = q_base;
-        q_off2 = 2u * q_base;
-        q_off3 = 3u * q_base;
+        if (!ds41::pdl_epilogue::detail::resolve_ring_bf16ag_ptrs_w(ctrl, ds, seq_lag, world_size, q0, q1, q2, q3, q4, q5)) return;
+        const size_t total_mh = static_cast<size_t>(M) * static_cast<size_t>(H);
+        const size_t align_mask = (world_size == 6 && total_mh >= 48u) ? ~static_cast<size_t>(7u) : ~static_cast<size_t>(3u);
+        q_base = (total_mh / static_cast<size_t>(world_size)) & align_mask;
     } else {
-        if (!ds41::pdl_epilogue::detail::resolve_ring_f32_ptrs(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3)) return;
+        if (!ds41::pdl_epilogue::detail::resolve_ring_f32_ptrs_w(ctrl, ds, seq_lag, self_f32, world_size, r0, r1, r2, r3, r4, r5)) return;
     }
 
     const int src_m = DEDUP_IN ? detail_p17f_num::dedup_src_row(m, B, blk) : m;
@@ -592,11 +594,11 @@ __global__ __launch_bounds__(256, 2) void dspark_ring_fused_mhc_epilogue_256t_ke
             float2 sub0, sub1, sub2, sub3;
             const size_t elem_off = row_off + static_cast<size_t>(i) * 8u;
             if constexpr (IS_BF16_AG) {
-                ds41::pdl_epilogue::detail::load_bf16ag_quarter_pairs(
-                    q0, q1, q2, q3, q_off1, q_off2, q_off3, elem_off, sub0, sub1, sub2, sub3);
+                ds41::pdl_epilogue::detail::load_bf16ag_part_pairs_w(
+                    world_size, q0, q1, q2, q3, q4, q5, q_base, elem_off, sub0, sub1, sub2, sub3);
             } else {
-                ds41::pdl_epilogue::detail::load_reduce4_f32_as_bf16_pairs(
-                    r0, r1, r2, r3, elem_off, sub0, sub1, sub2, sub3);
+                ds41::pdl_epilogue::detail::load_reduce_f32_as_bf16_pairs_w(
+                    world_size, r0, r1, r2, r3, r4, r5, elem_off, sub0, sub1, sub2, sub3);
             }
             uint4 o0, o1, o2, o3, ox;
             process_pair(v0.x, v1.x, v2.x, v3.x, sub0, o0.x, o1.x, o2.x, o3.x, ox.x);

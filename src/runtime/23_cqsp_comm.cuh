@@ -37,7 +37,7 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     release_enc_cqsp64_weights();
     const bool enc_want = env_enc_cqsp64();
     const bool dec_want = ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
-    if (!weights_ || weights_->world_size() != kWorldSize || (!enc_want && !dec_want)) {
+    if (!weights_ || !ds41::is_distributed_tp_world_size(weights_->world_size()) || (!enc_want && !dec_want)) {
         return false;
     }
 
@@ -62,7 +62,7 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
                     dst.ready     = true;
                     ++out_unsharded;
                 }
-            } else if (cqsp64_shard_eligible(lw)) {
+            } else if (weights_->world_size() == kWorldSize && cqsp64_shard_eligible(lw)) {
                 ++out_sharded;
             }
         }

@@ -47,8 +47,10 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     if (use_p15d) {
         const int W = weights_->world_size();
         const int R = weights_->rank();
-        const int H_local = kNumHeads / W;
-        const int o_groups_local = kOGroups / W;
+        const int H_local = ds41::attn_heads_for_rank(R, W);
+        const int H_off = ds41::attn_head_offset_for_rank(R, W);
+        const int o_groups_local = ds41::attn_o_groups_for_rank(R, W);
+        const int o_group_off = ds41::attn_o_group_offset_for_rank(R, W);
         const int o_mid_local_dim = o_groups_local * kOLoraRank;
         const float* freqs32 = d_rope_freqs_;
         const int M_ded = B + 1;
@@ -216,7 +218,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const int M_qnorm = is_layer0_dedup ? M_ded : M_cur;
             rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M_qnorm, 256, 0, stream_>>>(
                 qr_norm_src, lw.q_norm.data, lw.q_norm.dtype, d_act_fp8_, d_act_scale_, M_qnorm, kQLoraRank, kRmsNormEps);
-            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (H_off * kHeadDim);
             const bool use_fp4_wqb =
                 use_p20a_dense_fp4 && fp4_lw.wq_b.valid() && (fp4_lw.wq_b.cols == kQLoraRank) &&
                 (((H_local * kHeadDim) & 31) == 0);
@@ -279,7 +281,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
 
             // 3. Bidirectional Attention over `[window_kv_cache(<=128), draft_kv(blk)]` + `attn_sink`
             //    When `prune_mtp2`, queries are `M_cur = B * cur_blk` while `draft_kv` retains ALL `blk` slots!
-            const int head_base = lw.attn_sharded_in_pack ? 0 : (R * H_local);
+            const int head_base = lw.attn_sharded_in_pack ? 0 : H_off;
             const int h_warps_cur = (M_cur <= 8) ? 1 : ((M_cur <= 16) ? 2 : 4);
             rt_dspark_bidir_attn_kernel<<<dim3((H_local + h_warps_cur - 1) / h_warps_cur, M_cur), dim3(32, h_warps_cur), 0, stream_>>>(
                 d_q_local_, d_dspark_win_kv_[static_cast<size_t>(mtp_idx)],
@@ -291,8 +293,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const int o_flat_k = o_groups_local * 4096;
             ds41::dspark_body_opt::launch_dspark_inv_rope_tail64_quant_fp8(
                 d_o_local_, pos_cur, freqs32, d_act_fp8_, d_act_scale_, M_cur, H_local, stream_);
-            const int group_base = lw.attn_sharded_in_pack ? 0 : (R * o_groups_local);
-            const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
+            const int group_base = lw.attn_sharded_in_pack ? 0 : o_group_off;
+            const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (o_group_off * kOLoraRank);
             const int p12_wo_max_m = p17f_on ? 128 : 32;
             const bool use_fp4_wo =
                 use_p20a_dense_fp4 && fp4_lw.wo_a.valid() && fp4_lw.wo_b.valid() &&
@@ -405,7 +407,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const bool fast_ok =
                 (dsp.topk == kDsparkTopK) &&
                 (E_mtp > 0 && E_mtp <= 128) &&
-                (I_rank == 576 || I_rank == 512) &&
+                (I_rank == 576 || I_rank == 512 || I_rank == 384) &&
                 (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
                 ((I_shared & 31) == 0) &&
                 (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr) &&
