@@ -260,12 +260,43 @@ void w2(cudaStream_t s) {
     auto* tickets = a.alloc<uint32_t>(M * H / 64);
     auto* state = a.alloc<uint32_t>(lpt::kLptStateU32Count);
     CUDA(cudaDeviceSynchronize());
+
+    // Match runtime initialization. A cold lookup alone only returns offsets.
+    const auto cold = lpt::detail::w2_rows(sc, tab, H, I);
+    if (cold.descriptors || cold.table != tab || !lpt::detail::prepare_w2_rows(sc, tab, H, I)) {
+        std::fprintf(stderr, "expected cold W2 offsets followed by successful table preparation\n");
+        std::exit(1);
+    }
+    const auto prepared = lpt::detail::w2_rows(sc, tab, H, I);
+    if (!prepared.descriptors || !prepared.table || prepared.table == tab) {
+        std::fprintf(stderr, "missing prepared W2 descriptor table\n");
+        std::exit(1);
+    }
+
+    // Expert 0 starts with literal, two-bit and one-bit rows. The last expert is uncompressed.
+    const uint32_t* row_tables[E];
+    CUDA(cudaMemcpy(row_tables, prepared.table, sizeof(row_tables), cudaMemcpyDeviceToHost));
+    if (!row_tables[0] || row_tables[E - 1]) {
+        std::fprintf(stderr, "unexpected W2 expert row tables\n");
+        std::exit(1);
+    }
+    uint32_t words[3];
+    CUDA(cudaMemcpy(words, row_tables[0], sizeof(words), cudaMemcpyDeviceToHost));
+    if (words[0] != (inline_w2::kFallback | offsets[0]) ||
+        words[1] != (inline_w2::kFallback | offsets[1]) || !inline_w2::is_inline(words[2])) {
+        std::fprintf(stderr, "expected both fallback and inline W2 descriptors\n");
+        std::exit(1);
+    }
+
     for (bool ticket : {false, true}) {
         auto run = [&](bool encoded) {
             CUDA(cudaMemset(out, encoded ? 0xff : 0, M * H * sizeof(float)));
             return bench(s, [&] {
                 const auto view = encoded ? lpt::detail::w2_rows(sc, tab, H, I) : lpt::W2Rows(tab);
-                assert(view.descriptors == encoded);
+                if (view.descriptors != encoded || view.table != (encoded ? prepared.table : tab)) {
+                    std::fprintf(stderr, "unexpected W2 descriptor selection during capture\n");
+                    std::exit(1);
+                }
                 auto launch = [&](auto flag) {
                     lpt::rt_moe_decode_w2_lpt_kernel<I, false, false, decltype(flag)::value, 0>
                         <<<144, 128, 0, s>>>(x, sx, p, ids, n, w, sc, view, rid, slot, shared,
