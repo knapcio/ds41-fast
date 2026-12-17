@@ -4735,12 +4735,13 @@ void test_rsag_pool_park_wake_and_shutdown() {
 
 // ============================================================================
 // DS41_GLP_FUSED_AG: GLP `hc_fold_pre_engram` o_proj canonicalization across the
-// RS-AG dispatch threshold (M = 8 -> 9 rows of 5120).
+// RS-AG dispatch threshold: engine default DS41_DECODE_RSAG_MIN_BYTES = 65536 B
+// (M = 3 -> 4 rows of 5120) and the RingDispatchConfig default (M = 8 -> 9).
 // On GLP layers the attention AllReduce output is consumed first by the GLP o_proj
 // kernel, which rounds every element to BF16 before ANY use. The test runs the same
 // 4-rank partials through the real proxy for ALLREDUCE_F32_1HOP and RS_F32_AG_BF16_2ROUND
-// and checks, on every rank: (1) the dispatcher picks FP32 for M <= 8 and RS-AG for
-// M >= 9 only when bf16_ag_exact is set, (2) BF16-RN(FP32 result) == BF16-AG result for
+// and checks, on every rank: (1) the dispatcher picks RS-AG above the threshold only
+// when bf16_ag_exact is set, (2) BF16-RN(FP32 result) == BF16-AG result for
 // every element, and (3) a bit-faithful CPU model of the o_proj kernel (256 FMA chains,
 // warp shfl_down tree, 8-warp tree, `scale == 0` skip) gives identical rows for both.
 // ============================================================================
@@ -4795,14 +4796,21 @@ void test_glp_ag_canonicalization_across_rsag_threshold() {
     }
     for (int h = 0; h < H; ++h) dir[h] = static_cast<float>(dir[h] / std::sqrt(nrm));
 
-    const RingDispatchConfig rcfg{true, true, 4, 512u * 5120u, 8u * 5120u + 1u, true, true};
-    for (int M : {1, 7, 8, 9, 16, 33}) {
+    // Engine default (06_cluster_mesh: decode_rsag_min_bytes_ = 65536 B) and struct default.
+    const RingDispatchConfig rcfg_engine{true, true, 4, 512u * 5120u, 65536u / sizeof(float), true, true};
+    const RingDispatchConfig rcfg_struct{true, true, 4, 512u * 5120u, 8u * 5120u + 1u, true, true};
+    for (int M : {1, 2, 3, 4, 5, 7, 8, 9, 16, 33}) {
         const size_t n = static_cast<size_t>(M) * H;
-        const RingDispatchMode m_ag = select_ring_direct_mode(rcfg, n, /*bf16_ag_exact=*/true);
-        const RingDispatchMode m_fp = select_ring_direct_mode(rcfg, n, /*bf16_ag_exact=*/false);
-        CHECK(m_fp == RingDispatchMode::RING_ALLREDUCE_F32, "GLP AG: FP32 request must stay 1-hop M=%d", M);
-        CHECK(m_ag == (M >= 9 ? RingDispatchMode::RING_RS_F32_AG_BF16 : RingDispatchMode::RING_ALLREDUCE_F32),
-              "GLP AG: RS-AG dispatch threshold wrong at M=%d", M);
+        for (int c = 0; c < 2; ++c) {
+            const RingDispatchConfig& rcfg = c == 0 ? rcfg_engine : rcfg_struct;
+            const int first_rsag_m = c == 0 ? 4 : 9;
+            const RingDispatchMode m_ag = select_ring_direct_mode(rcfg, n, /*bf16_ag_exact=*/true);
+            const RingDispatchMode m_fp = select_ring_direct_mode(rcfg, n, /*bf16_ag_exact=*/false);
+            CHECK(m_fp == RingDispatchMode::RING_ALLREDUCE_F32, "GLP AG: FP32 request must stay 1-hop M=%d", M);
+            CHECK(m_ag == (M >= first_rsag_m ? RingDispatchMode::RING_RS_F32_AG_BF16
+                                             : RingDispatchMode::RING_ALLREDUCE_F32),
+                  "GLP AG: RS-AG dispatch threshold wrong at M=%d cfg=%d", M, c);
+        }
 
         for (uint64_t seed : {91001ull, 91002ull}) {
             const uint64_t sd = seed * 131ull + static_cast<uint64_t>(M);
@@ -4855,7 +4863,7 @@ void test_glp_ag_canonicalization_across_rsag_threshold() {
         }
     }
     std::printf("[PASS] GLP o_proj canonicalization: FP32 1-hop and RS-AG BF16 give identical o_proj input/output "
-                "on all 4 ranks, M = 1..33 across the M 8 -> 9 RS-AG threshold\n");
+                "on all 4 ranks, M = 1..33 across the RS-AG thresholds (engine default M 3 -> 4, struct default M 8 -> 9)\n");
 }
 
 int main() {
