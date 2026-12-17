@@ -325,6 +325,34 @@ inline constexpr ResumeVote resume_vote_outcome(bool transport_ok, bool all_rank
     return !transport_ok ? ResumeVote::kFatal : (all_ranks_ok ? ResumeVote::kCommit : ResumeVote::kRollbackLocal);
 }
 
+// Full admission protocol, identical on every rank (rank 0 and workers run it for the same
+// CMD_ADOPT_PARKED). Two collective votes keep every rank on the same outcome:
+//   1. apply locally, vote.  all ok -> kCommitted.
+//   2. otherwise every rank resets the child locally and votes again on the reset result
+//      (rollback acknowledgement). all ok -> kRolledBack (rank 0 takes the RESUME=0 path).
+//   Any failed vote transport, or any rank failing its reset -> kFatal on EVERY rank.
+// `apply()` and `reset()` return bool and may throw (a throw counts as failure);
+// `vote(bool local, bool* all_ok)` returns false when the transport failed.
+enum class ResumeAdmission : uint8_t { kCommitted = 0, kRolledBack = 1, kFatal = 2 };
+template <class Apply, class Vote, class Reset>
+ResumeAdmission run_resume_admission(Apply&& apply, Vote&& vote, Reset&& reset) {
+    bool local_ok = false;
+    try { local_ok = apply(); } catch (...) { local_ok = false; }
+    bool all_ok = false;
+    bool transport_ok = false;
+    try { transport_ok = vote(local_ok, &all_ok); } catch (...) { transport_ok = false; }
+    switch (resume_vote_outcome(transport_ok, all_ok)) {
+        case ResumeVote::kCommit: return ResumeAdmission::kCommitted;
+        case ResumeVote::kFatal: return ResumeAdmission::kFatal;
+        case ResumeVote::kRollbackLocal: break;
+    }
+    bool reset_ok = false;
+    try { reset_ok = reset(); } catch (...) { reset_ok = false; }
+    bool all_reset = false;
+    try { transport_ok = vote(reset_ok, &all_reset); } catch (...) { transport_ok = false; }
+    return (transport_ok && all_reset) ? ResumeAdmission::kRolledBack : ResumeAdmission::kFatal;
+}
+
 // Wire encoding of a resume inside CMD_ADOPT_PARKED: hdr.flags = kAdoptFlagResume,
 // hdr.count = the NEW (child) slot, payload int32 {replay_start, keep_len, donor_slot}.
 // The donor stays parked and unchanged; the child references its pages [0, keep_len).

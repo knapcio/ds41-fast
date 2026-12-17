@@ -1443,7 +1443,11 @@ static ds41_status_t ds41_engine_submit_internal(
             if (child >= 0) {
                 resume_child_guard.slot = child;
                 if (!resume_child_from_parked_lockstep_locked(engine, child, resume_donor, resume_plan, &committed)) {
-                    return DS41_ERR_INTERNAL; // vote transport failed: the guard still resets the child
+                    // Fatal on every rank (vote transport or a rollback failed somewhere): no lockstep
+                    // broadcast into a failed mesh; drop the child locally and abort.
+                    resume_child_guard.release();
+                    try { (void)reset_slot_local_locked(engine, child); } catch (...) {}
+                    return DS41_ERR_INTERNAL;
                 }
                 // A failed vote already reset the child on every rank (slot_in_use cleared).
                 if (!committed) resume_child_guard.release();
@@ -1488,6 +1492,12 @@ static ds41_status_t ds41_engine_submit_internal(
                 slot_id = park_match.slot_id;
                 adopted_parked = true;
                 engine->metrics.prefix_cache_hits++;
+                if (engine->prefix_resume_level > 0) {
+                    // Lets validation tell a checkpoint hit from a cold prefill (resume enabled only).
+                    std::fprintf(stderr, "[ds41_engine] prefix_park_hit req=%llu slot=%d ckpt=%d hit=%d exact=%d\n",
+                                 static_cast<unsigned long long>(params->request_id), park_match.slot_id,
+                                 park_match.ckpt_id, park_match.hit_len, park_match.exact_full_prompt ? 1 : 0);
+                }
             } else {
                 // Fallback safely: evict broken parked slot and allocate fresh
                 if (!evict_parked_slot_lockstep_locked(engine, park_match.slot_id)) return DS41_ERR_INTERNAL;

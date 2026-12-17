@@ -11,6 +11,10 @@
 #include <algorithm>
 #include <random>
 #include <climits>
+#include <condition_variable>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
 #include <set>
 #include <vector>
 
@@ -660,6 +664,72 @@ static void test_sentinel_redirect_model() {
     }
 }
 
+// Review P1 (re-review): rollback must be acknowledged collectively. Four ranks run the real
+// run_resume_admission template in threads with a lockstep gather as the vote. Every rank must
+// end with the SAME outcome; a single worker failing its reset makes every rank fatal.
+struct SimVote {
+    std::mutex mu;
+    std::condition_variable cv;
+    int world = 4, arrived = 0, gen = 0;
+    bool acc = true, result = true;
+    bool transport_ok = true;
+    bool vote(bool mine, bool* all_ok) {
+        std::unique_lock<std::mutex> lk(mu);
+        const int my_gen = gen;
+        acc = acc && mine;
+        if (++arrived == world) {
+            result = acc;
+            acc = true;
+            arrived = 0;
+            ++gen;
+            cv.notify_all();
+        } else {
+            cv.wait(lk, [&] { return gen != my_gen; });
+        }
+        *all_ok = result;
+        return transport_ok;
+    }
+};
+
+static std::vector<pr::ResumeAdmission> run_ranks(std::vector<int> apply_mode, std::vector<int> reset_mode,
+                                                  bool transport_ok = true) {
+    // mode: 0 = ok, 1 = returns false, 2 = throws
+    SimVote sv;
+    sv.transport_ok = transport_ok;
+    std::vector<pr::ResumeAdmission> out(4, pr::ResumeAdmission::kCommitted);
+    std::vector<int> resets(4, 0);
+    std::vector<std::thread> th;
+    for (int r = 0; r < 4; ++r) {
+        th.emplace_back([&, r] {
+            out[static_cast<size_t>(r)] = pr::run_resume_admission(
+                [&]() -> bool {
+                    if (apply_mode[static_cast<size_t>(r)] == 2) throw std::runtime_error("apply");
+                    return apply_mode[static_cast<size_t>(r)] == 0;
+                },
+                [&](bool mine, bool* all) { return sv.vote(mine, all); },
+                [&]() -> bool {
+                    resets[static_cast<size_t>(r)]++;
+                    if (reset_mode[static_cast<size_t>(r)] == 2) throw std::runtime_error("reset");
+                    return reset_mode[static_cast<size_t>(r)] == 0;
+                });
+        });
+    }
+    for (auto& t : th) t.join();
+    for (int r = 1; r < 4; ++r) REQUIRE(out[static_cast<size_t>(r)] == out[0]); // rank-consistent
+    return out;
+}
+
+static void test_rollback_ack() {
+    using A = pr::ResumeAdmission;
+    REQUIRE(run_ranks({0, 0, 0, 0}, {0, 0, 0, 0})[0] == A::kCommitted);
+    REQUIRE(run_ranks({0, 1, 0, 0}, {0, 0, 0, 0})[0] == A::kRolledBack);
+    REQUIRE(run_ranks({0, 0, 2, 0}, {0, 0, 0, 0})[0] == A::kRolledBack);   // apply throws
+    REQUIRE(run_ranks({0, 1, 0, 0}, {0, 0, 1, 0})[0] == A::kFatal);        // single worker reset fails
+    REQUIRE(run_ranks({0, 1, 0, 0}, {0, 0, 0, 2})[0] == A::kFatal);        // reset throws
+    REQUIRE(run_ranks({0, 0, 0, 0}, {1, 1, 1, 1})[0] == A::kCommitted);    // reset never runs on commit
+    REQUIRE(run_ranks({0, 0, 0, 0}, {0, 0, 0, 0}, /*transport_ok=*/false)[0] == A::kFatal);
+}
+
 int main() {
     test_constants();
     test_cone_boundary();
@@ -676,6 +746,7 @@ int main() {
     test_dispatch_class_gate();
     test_vote_and_protocol();
     test_sentinel_redirect_model();
+    test_rollback_ack();
     std::printf("test_prefix_resume_host: all passed\n");
     return 0;
 }

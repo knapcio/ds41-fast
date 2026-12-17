@@ -2,6 +2,18 @@ CXX      := clang++
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude
 BUILD    := build
 
+# Validation-only builds (make lib-cuda PREFIX_RESUME_VALIDATION=1, literal 1) compile the
+# deliberately wrong DS41_PREFIX_RESUME_UNSAFE_SHIFT negative control into a SEPARATE object and
+# library directory, so a production (incremental) build can never pick up validation objects.
+# Any value other than 0 or 1 is an error.
+PREFIX_RESUME_VALIDATION ?= 0
+ifneq ($(filter-out 0 1,$(strip $(PREFIX_RESUME_VALIDATION))),)
+  $(error PREFIX_RESUME_VALIDATION must be 0 or 1, got '$(PREFIX_RESUME_VALIDATION)')
+endif
+ifeq ($(strip $(PREFIX_RESUME_VALIDATION)),1)
+  BUILD := build/prefix-resume-validation
+endif
+
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
   SHLIB_EXT := dylib
@@ -76,7 +88,7 @@ $(BUILD)/test_swa_cone_host: tests/test_swa_cone_host.cpp include/ds41_swa_cone.
 	$(CXX) $(CXXFLAGS) tests/test_swa_cone_host.cpp -o $@
 
 $(BUILD)/test_prefix_resume_host: tests/test_prefix_resume_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) tests/test_prefix_resume_host.cpp -o $@
+	$(CXX) $(CXXFLAGS) -pthread tests/test_prefix_resume_host.cpp -o $@
 
 $(BUILD)/test_spec_fork_exact: tests/test_spec_fork_exact.cpp include/ds41_spec_fork_exact.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_spec_fork_exact.cpp -o $@
@@ -470,6 +482,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_pass11a_prefill_sam_host
 	./$(BUILD)/test_swa_cone_host
 	./$(BUILD)/test_prefix_resume_host
+	sh tests/test_prefix_resume_build.sh
 	./$(BUILD)/test_spec_fork_exact
 	./$(BUILD)/test_kv_nvme_l2_host
 	./$(BUILD)/test_spec_memory_host
@@ -635,7 +648,7 @@ $(ASAN_BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp -o $@
 
 $(ASAN_BUILD)/test_prefix_resume_host: tests/test_prefix_resume_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
-	$(CXX) $(ASAN_FLAGS) tests/test_prefix_resume_host.cpp -o $@
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_prefix_resume_host.cpp -o $@
 
 $(ASAN_BUILD)/test_pass5c_spec_and_park: tests/test_pass5c_spec_and_park.cpp include/ds41_spec.hpp include/ds41_fast.h include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_pass5c_spec_and_park.cpp -o $@
@@ -716,10 +729,7 @@ $(BUILD)/test_p33c_dual_mb_w2_gpu: tests/test_p33c_dual_mb_w2_gpu.cu tests/w2_gp
 	$(NVCC) $(NVCC_FLAGS) --ptxas-options=-v $< -o $@
 
 LIB_CUDA_DEFS := -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1
-# Validation-only builds (make lib-cuda PREFIX_RESUME_VALIDATION=1) compile the deliberately wrong
-# DS41_PREFIX_RESUME_UNSAFE_SHIFT negative control. Never in production libraries.
-PREFIX_RESUME_VALIDATION ?=
-ifneq ($(strip $(PREFIX_RESUME_VALIDATION)),)
+ifeq ($(strip $(PREFIX_RESUME_VALIDATION)),1)
   LIB_CUDA_DEFS += -DDS41_PREFIX_RESUME_VALIDATION=1
 endif
 LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o $(BUILD)/ds41_vision_loader.o $(BUILD)/ds41_vision_kernels.o

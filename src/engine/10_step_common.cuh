@@ -649,12 +649,10 @@ inline bool apply_prefix_resume_locked(
     return true;
 }
 
-// DS41_PREFIX_RESUME admission, run identically on EVERY rank right after CMD_ADOPT_PARKED:
-// apply locally (any exception or failure is a "no" vote), then one all-rank vote.
-//   kCommit        -> *committed = true on every rank.
-//   kRollbackLocal -> every rank resets the child locally (page references dropped, donor
-//                     untouched); *committed = false; rank 0 continues on the RESUME=0 path.
-//   kFatal         -> returns false (vote transport failed: the mesh is unusable).
+// DS41_PREFIX_RESUME admission, run identically on EVERY rank right after CMD_ADOPT_PARKED
+// (ds41::prefix_resume::run_resume_admission): apply + vote; on a "no" vote every rank resets the
+// child locally and a second vote acknowledges the rollback. Returns false (fatal on every rank)
+// if a vote transport failed or any rank could not reset; *committed tells whether it resumed.
 inline bool prefix_resume_apply_and_vote_locked(
     ds41_engine_t* engine,
     int32_t child_slot,
@@ -665,29 +663,31 @@ inline bool prefix_resume_apply_and_vote_locked(
 ) {
     if (committed) *committed = false;
     bool local_ok = false;
-    try {
-        local_ok = apply_prefix_resume_locked(engine, child_slot, donor_slot, replay_start, keep_len);
-    } catch (...) {
-        local_ok = false;
-    }
-    bool all_ok = false;
-    bool transport_ok = false;
-    try {
-        transport_ok = engine->tp4_runtime.vote_all_ranks(local_ok, &all_ok);
-    } catch (...) {
-        transport_ok = false;
-    }
-    if (engine->cluster.is_active() && engine->cfg.rank == 0) engine->cluster.note_collective_sync();
-    switch (ds41::prefix_resume::resume_vote_outcome(transport_ok, all_ok)) {
-        case ds41::prefix_resume::ResumeVote::kCommit:
-            if (committed) *committed = true;
-            return true;
-        case ds41::prefix_resume::ResumeVote::kRollbackLocal:
-            std::fprintf(stderr, "[ds41_engine] rank=%u prefix_resume vote failed (local_ok=%d): child %d rolled back\n",
+    const auto outcome = ds41::prefix_resume::run_resume_admission(
+        [&]() {
+            local_ok = apply_prefix_resume_locked(engine, child_slot, donor_slot, replay_start, keep_len);
+            return local_ok;
+        },
+        [&](bool mine, bool* all_ok) {
+            const bool t = engine->tp4_runtime.vote_all_ranks(mine, all_ok);
+            if (engine->cluster.is_active() && engine->cfg.rank == 0) engine->cluster.note_collective_sync();
+            return t;
+        },
+        [&]() {
+            std::fprintf(stderr, "[ds41_engine] rank=%u prefix_resume vote failed (local_ok=%d): rolling back child %d\n",
                          engine->cfg.rank, local_ok ? 1 : 0, child_slot);
             return reset_slot_local_locked(engine, child_slot);
-        case ds41::prefix_resume::ResumeVote::kFatal:
+        });
+    switch (outcome) {
+        case ds41::prefix_resume::ResumeAdmission::kCommitted:
+            if (committed) *committed = true;
+            return true;
+        case ds41::prefix_resume::ResumeAdmission::kRolledBack:
+            return true;
+        case ds41::prefix_resume::ResumeAdmission::kFatal:
         default:
+            std::fprintf(stderr, "[ds41_engine] rank=%u prefix_resume admission FATAL (vote transport or rollback failed)\n",
+                         engine->cfg.rank);
             return false;
     }
 }
