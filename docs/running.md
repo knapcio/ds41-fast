@@ -56,7 +56,7 @@ sudo apt-get install -y build-essential clang libibverbs-dev python3-venv \
   rsync curl util-linux rdma-core ibverbs-utils
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install huggingface_hub numpy torch safetensors tokenizers
+python3 -m pip install huggingface_hub numpy torch safetensors 'tokenizers<0.24'
 mkdir -p receipts "$HOME/ds41-run"
 python3 -m pip freeze > receipts/python.txt
 if [[ -e .git ]]; then git rev-parse HEAD > receipts/source-revision.txt; fi
@@ -132,6 +132,35 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
 ```
+
+## Six Sparks (TP6)
+
+The same build runs on six Sparks behind a RoCE switch. The launcher takes the world size from the number of `DS41_HOSTS` entries: four hosts start TP4 and six start TP6. Any other count is rejected. The switchless ring supports only four Sparks.
+
+TP6 needs its own pack. Rank 0 and rank 1 hold 16 attention heads each and ranks 2–5 hold 8. The vocabulary splits into four 21,568-row and two 21,504-row slices, and each rank holds 384 of every expert's 2,304 intermediate columns. Each `rank<r>.ds41` is about 54.5 GiB.
+
+```bash
+PACK="$HOME/models/ds41-pack-tp6"
+python3 pack/pack_model_1214.py --model-dir "$MODEL" \
+  --all-ranks --world-size 6 --out-dir "$PACK"
+python3 pack/export_aux_tables_1214.py --model-dir "$MODEL" \
+  --world-size 6 --out-dir "$PACK" --split-engram --cert-int8
+cp "$MODEL/tokenizer.json" "$PACK/tokenizer.json"
+python3 -B pack/export_engram_hash_1214.py --tokenizer "$PACK/tokenizer.json" --out-dir "$PACK"
+```
+
+Distribute with the loop in step 3, using six hosts, `for r in 0 1 2 3 4 5` and `models/ds41-pack-tp6`. Then start from the six-host template, which defaults `DS41_PACK_DIR` to `~/models/ds41-pack-tp6`:
+
+```bash
+if [[ ! -e cluster.conf ]]; then cp scripts/cluster_6x.conf.example cluster.conf; fi
+"${EDITOR:-vi}" cluster.conf
+scripts/cluster_4x_start.sh --config cluster.conf --dry-run   # Mode: ... TP6
+scripts/cluster_4x_start.sh --config cluster.conf
+```
+
+Some TP4-tuned paths stay off at TP6, and the engine uses the generic path instead: prefill ping-pong, the Gumbel 1-AG shortlist and hybrid TopClean ∪ TopRace drafts.
+
+On switched fabrics with DSCP-based lossless PFC (for example priority 3 on DSCP 26), add `DS41_RDMA_TRAFFIC_CLASS=106` to `DS41_ENV` so the RoCE QPs mark packets for the lossless traffic class instead of best-effort TC 0.
 
 ## Opt-in features
 

@@ -430,6 +430,22 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (fcfg.max_batch_tokens < ds41::runtime::kMaxDecodeBatch) {
                 fcfg.max_batch_tokens = ds41::runtime::kMaxDecodeBatch;
             }
+            // Sequence-parallel prefill pads a chunk of M rows to W * ceil(M / W), and scratch is sized
+            // for max_batch_tokens. A full chunk that W does not divide (16384 at TP6 -> 16386 rows)
+            // overruns it on the last rank. Round down to a multiple of lcm(W, 128) so the per-rank
+            // stride and chunk boundaries stay 128-aligned. TP4 defaults (16384 / 8192) are untouched.
+            {
+                const int W = static_cast<int>(cfg->world_size);
+                if (ds41::is_distributed_tp_world_size(W) && (fcfg.max_batch_tokens % W) != 0) {
+                    const int g = std::gcd(W, 128);
+                    const int align = (W / g) * 128;
+                    const int rounded = std::max(align, (fcfg.max_batch_tokens / align) * align);
+                    std::fprintf(stderr,
+                                 "[ds41_engine] rank=%u prefill chunk %d -> %d (multiple of %d for world_size=%d)\n",
+                                 cfg->rank, fcfg.max_batch_tokens, rounded, align, W);
+                    fcfg.max_batch_tokens = rounded;
+                }
+            }
             eng->max_prefill_chunk = fcfg.max_batch_tokens;
             std::fprintf(stderr,
                          "[ds41_engine] rank=%u max_prefill_chunk=%d (DS41_PREFILL_CHUNK max=%d, scratch ~%.0f MiB)\n",

@@ -86,6 +86,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <numeric>
 #include <array>
 #include <atomic>
 #include <cerrno>
