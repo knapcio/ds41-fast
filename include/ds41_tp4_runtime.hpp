@@ -2275,9 +2275,9 @@ private:
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
     float*         d_mhc_inv_rms_ = nullptr; // [16] Pass 9C: 4-CTA broadcast inv_rms
     uint32_t*      d_mhc_barrier_ = nullptr; // [32] Pass 9C: [0..15]=arrive_ctr, [16..31]=epoch
-    __nv_bfloat16* d_mhc_x_raw_tmp_ = nullptr; // [8, 5120] Pass 13A: 48-CTA 2-phase mHC L2-hot scratch
-    double*        d_mhc_sq_h4_8_   = nullptr; // [8, 8]    Pass 13A: 48-CTA 2-phase mHC sum_sq_h4 partials
-    double*        d_mhc_sq_x_8_    = nullptr; // [8, 8]    Pass 13A: 48-CTA 2-phase mHC sum_sq_x partials
+    __nv_bfloat16* d_mhc_x_raw_tmp_ = nullptr; // [mhc_post_rows(), H] two-phase mHC scratch
+    double*        d_mhc_sq_h4_8_   = nullptr; // [mhc_post_rows(), 8] two-phase mHC sum_sq_h4 partials
+    double*        d_mhc_sq_x_8_    = nullptr; // [mhc_post_rows(), 8] two-phase mHC sum_sq_x partials
     void*          d_pdl_epilogue_scratch_ = nullptr; // Pass 15C/20C: 31,872 B self-resetting PdlEpilogueScratch (M <= 96)
     __nv_bfloat16* d_x_norm_    = nullptr; // [max_M, 5120]
     float*         d_sub_out_   = nullptr; // [max_M, 5120]

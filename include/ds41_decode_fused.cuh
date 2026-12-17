@@ -4921,6 +4921,9 @@ inline cudaError_t launch_fused_qkv_shard_mxfp8_p12(
     return cudaPeekAtLastError();
 }
 
+inline constexpr int kMhcPostDefaultRows = 8;
+inline constexpr int kMhcPostWideRows = 30;
+
 template <bool SubOutIsBf16 = false>
 inline cudaError_t launch_mhc_post_update_rsqrt_premix_p12(
     const __nv_bfloat16* h4_in, const void* sub_out_ptr,
@@ -4929,10 +4932,12 @@ inline cudaError_t launch_mhc_post_update_rsqrt_premix_p12(
     __nv_bfloat16* x_out, uint8_t* act_fp8_out, uint8_t* act_sc_out,
     __nv_bfloat16* x_raw_tmp, double* sq_h4_8, double* sq_x_8,
     int M, int H, float eps, cudaStream_t stream,
-    int pdl_override = -1
+    int pdl_override = -1, int scratch_rows = kMhcPostDefaultRows
 ) {
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
-    if (M <= 8) {
+    // Every row uses H temporary BF16 values and eight FP64 values per
+    // partial array. Callers with legacy buffers retain the eight-row cap.
+    if (M <= scratch_rows && M <= kMhcPostWideRows) {
         if (use_pdl) {
             const auto status = detail::launch_pdl_kernel<true>(
                 dim3(8, M), dim3(96), 0, stream,

@@ -840,12 +840,13 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         if (!pdl_fused_done) {
             if (env_decode_fused() && H == kHiddenSize && d_mhc_x_raw_tmp_ != nullptr &&
                 d_mhc_sq_h4_8_ != nullptr && d_mhc_sq_x_8_ != nullptr) {
-                ds41::decode_fused::launch_mhc_post_update_rsqrt_premix_p12<false>(
+                const auto status = ds41::decode_fused::launch_mhc_post_update_rsqrt_premix_p12<false>(
                     d_h4, d_sub_out_, d_hc_post_, d_hc_comb_,
                     d_pre_mix_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
                     d_h4_b_, rsqrt_h4b, d_x_norm_, d_act_fp8_, d_act_scale_,
                     d_mhc_x_raw_tmp_, d_mhc_sq_h4_8_, d_mhc_sq_x_8_,
-                    M, H, kRmsNormEps, stream_);
+                    M, H, kRmsNormEps, stream_, /*pdl_override=*/-1, mhc_post_rows());
+                if (!check_cuda(status, "attn_mhc_post_update", err_out)) return false;
             } else {
                 rt_mhc_post_update_rsqrt_premix_kernel<false><<<M, 256, 0, stream_>>>(
                     d_h4, d_sub_out_, d_hc_post_, d_hc_comb_,
@@ -1203,12 +1204,13 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         if (!pdl_fused_done) {
             if (env_decode_fused() && H == kHiddenSize && d_mhc_x_raw_tmp_ != nullptr &&
                 d_mhc_sq_h4_8_ != nullptr && d_mhc_sq_x_8_ != nullptr) {
-                ds41::decode_fused::launch_mhc_post_update_rsqrt_premix_p12<false>(
+                const auto status = ds41::decode_fused::launch_mhc_post_update_rsqrt_premix_p12<false>(
                     d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,
                     d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
                     d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
                     d_mhc_x_raw_tmp_, d_mhc_sq_h4_8_, d_mhc_sq_x_8_,
-                    M, H, kRmsNormEps, stream_);
+                    M, H, kRmsNormEps, stream_, /*pdl_override=*/-1, mhc_post_rows());
+                if (!check_cuda(status, "ffn_mhc_post_update", err_out)) return false;
             } else {
                 rt_mhc_post_update_rsqrt_premix_kernel<false><<<M, 256, 0, stream_>>>(
                     d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,

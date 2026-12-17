@@ -135,6 +135,15 @@ inline bool env_flag_with_alias(const char* primary, const char* alias, bool def
     }
     return default_val;
 }
+
+// Bind allocation and launch to the same process-wide setting, including
+// CUDA graph capture. The two-phase post-update still uses eight CTAs per row.
+inline int mhc_post_rows() noexcept {
+    static const int rows = env_flag_with_alias("DS41_MHC_POST_WIDE", nullptr, false)
+        ? ds41::decode_fused::kMhcPostWideRows : ds41::decode_fused::kMhcPostDefaultRows;
+    return rows;
+}
+
 inline bool env_pp_fuse_p43b() noexcept {
     static const bool enabled = env_flag_with_alias("DS41_PP_FUSE_P43B", nullptr, true);
     return enabled;

@@ -829,6 +829,13 @@ $(BUILD)/test_p42c_resw2_gpu: tests/test_p42c_resw2_gpu.cu tests/w2_gpu_fixture.
 test-p42c-gpu: $(BUILD)/test_p42c_resw2_gpu
 	./$<
 
+.PHONY: test-mhc-post-rows-gpu
+$(BUILD)/test_mhc_post_rows_gpu: tests/test_mhc_post_rows_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+
+test-mhc-post-rows-gpu: $(BUILD)/test_mhc_post_rows_gpu
+	./$<
+
 .PHONY: test-glp-gpu
 $(BUILD)/test_glp_gpu: tests/test_glp_gpu.cu src/ds41_glp.cpp include/ds41_glp.hpp kernels/ds41_glp.cu include/ds41_config.h | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) tests/test_glp_gpu.cu src/ds41_glp.cpp -o $@

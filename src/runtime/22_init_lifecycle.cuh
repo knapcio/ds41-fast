@@ -225,9 +225,9 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_mhc_sq_part_, static_cast<size_t>(16 * 8) * sizeof(double), "d_mhc_sq_part") ||
         !alloc_z(&d_mhc_inv_rms_, static_cast<size_t>(16) * sizeof(float), "d_mhc_inv_rms") ||
         !alloc_z(&d_mhc_barrier_, static_cast<size_t>(32) * sizeof(uint32_t), "d_mhc_barrier") ||
-        !alloc_z(&d_mhc_x_raw_tmp_, static_cast<size_t>(8) * H * sizeof(__nv_bfloat16), "d_mhc_x_raw_tmp") ||
-        !alloc_z(&d_mhc_sq_h4_8_, static_cast<size_t>(8 * 8) * sizeof(double), "d_mhc_sq_h4_8") ||
-        !alloc_z(&d_mhc_sq_x_8_, static_cast<size_t>(8 * 8) * sizeof(double), "d_mhc_sq_x_8") ||
+        !alloc_z(&d_mhc_x_raw_tmp_, static_cast<size_t>(mhc_post_rows()) * H * sizeof(__nv_bfloat16), "d_mhc_x_raw_tmp") ||
+        !alloc_z(&d_mhc_sq_h4_8_, static_cast<size_t>(mhc_post_rows() * 8) * sizeof(double), "d_mhc_sq_h4_8") ||
+        !alloc_z(&d_mhc_sq_x_8_, static_cast<size_t>(mhc_post_rows() * 8) * sizeof(double), "d_mhc_sq_x_8") ||
         !alloc_z(&d_pdl_epilogue_scratch_, sizeof(ds41::pdl_epilogue::PdlEpilogueScratch), "d_pdl_epilogue_scratch") ||
         !alloc_z(&d_flash_split_o_, static_cast<size_t>(std::max(512, std::min(max_M, 384) * 3)) * H_local * kHeadDim * sizeof(float), "d_flash_split_o") ||
         !alloc_z(&d_flash_split_ml_, static_cast<size_t>(std::max(512, std::min(max_M, 384) * 3)) * H_local * 2 * sizeof(float), "d_flash_split_ml") ||

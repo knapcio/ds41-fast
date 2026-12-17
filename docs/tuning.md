@@ -54,6 +54,7 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | :--- | :--- | :--- |
 | `DS41_P41B_DENSE` | `2` (`Wide`) | Dense GEMV load mode: `2` = LDG.256 (default), `1` = hinted `cp.async`, `0` = legacy P12 control. |
 | `DS41_DSPARK_HEAD_PACKED5` | `1` | Packed5 DSpark LM head. Set `0` to fall back to INT8/BF16 head. |
+| `DS41_MHC_POST_WIDE` | `0` | Extend the two-phase mHC post-update from 8 to 30 rows in fused decode. Uses 228,096 extra scratch bytes per runtime. Set before startup. The fused PDL epilogue keeps priority. |
 | `DS41_INLINE_W2_SCALES` | `1` | Inline UE8M0 W2 scale descriptors in decode LPT MoE. Set `0` for legacy offset table. |
 | `DS41_C1_W1W3` | `1` | C1 small-M MoE W1/W3 specialization (`M <= 8`). Set `0` to disable. |
 | `DS41_C1_W2` | `1` | C1 small-M MoE W2 specialization (`M <= 8`). Set `0` to disable. |
