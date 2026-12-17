@@ -92,6 +92,7 @@ namespace {
 #include "runtime/03_device_mem_mma.cuh"
 #include "runtime/04_prefill_wire_philox.cuh"
 #include "runtime/05_embed_mhc.cuh"
+#include "runtime/05b_glp_fused.cuh"
 #include "runtime/06_norm_rope_quant.cuh"
 #include "runtime/07_linear_mxfp8.cuh"
 #include "runtime/08_linear_bf16.cuh"

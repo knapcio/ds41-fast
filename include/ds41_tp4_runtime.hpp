@@ -2070,7 +2070,10 @@ private:
         bool sp_cyclic4 = false,
         int c4_trim_off = 0,
         bool last_moe_only = false, uint64_t* moe_stamps = nullptr, bool short_prompt_lpt = false,
-        bool glp_pre_applied = false
+        bool glp_pre_applied = false,
+        bool glp_attn_x_ready = false,
+        const LayerWeights* glp_fuse_next_lw = nullptr,
+        bool* glp_fused_next_out = nullptr
     );
     bool run_kv_source_write(
         int layer_id,
@@ -2549,6 +2552,7 @@ private:
     int glp_steered_count_ = 0;
     std::array<uint8_t, kNumLayers> glp_layer_mask_{};
     float* d_glp_dirs_ = nullptr; // [kNumLayers, kHiddenSize] FP32 unit directions when active
+    double* d_glp_rsqrt_part_ = nullptr; // DS41_GLP_FUSED only: [kMhcSplitScratchMaxM, 8] FP64 partials inside d_glp_dirs_
     size_t glp_device_bytes_ = 0u;
 
     // Official 128-token DSpark SWA KV cache (`window_kv_cache[m][slot, 128, 512]` BF16) + seeding scratch

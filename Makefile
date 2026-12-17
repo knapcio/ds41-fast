@@ -860,3 +860,10 @@ $(BUILD)/test_glp_gpu: tests/test_glp_gpu.cu src/ds41_glp.cpp include/ds41_glp.h
 
 test-glp-gpu: $(BUILD)/test_glp_gpu
 	./$<
+
+.PHONY: test-glp-fused-gpu
+$(BUILD)/test_glp_fused_gpu: tests/test_glp_fused_gpu.cu src/runtime/05b_glp_fused.cuh src/runtime/05_embed_mhc.cuh kernels/ds41_glp.cu src/ds41_glp.cpp $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) tests/test_glp_fused_gpu.cu src/ds41_glp.cpp -libverbs -lcuda -ldl -o $@
+
+test-glp-fused-gpu: $(BUILD)/test_glp_fused_gpu
+	./$<

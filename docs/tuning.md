@@ -47,6 +47,7 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | Piggyback CDFP-16 W2 Direct-MR codec (opt-in `1`). |
 | `DS41_SPEC_MEM` | `0` | Persistent NVMe speculative memory (opt-in `1`). |
 | `DS41_PREFIX_PARK` | `0` | Prefix KV parking across requests (opt-in `1`). |
+| `DS41_GLP_FUSED` | `0` | With `--glp`: bit-exact fused GLP fold at the FFN→next-layer boundary, multi-CTA deferred rsqrt, and the BF16 attention all-gather (opt-in `1`). `DS41_GLP_FUSED_FFN=0` / `DS41_GLP_FUSED_AG=0` turn one part off. No effect without `--glp`. |
 
 ### Decode Kernel & Pipeline Defaults
 

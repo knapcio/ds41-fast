@@ -9,6 +9,16 @@ inline bool env_flag_default_on(const char* name) {
     return std::atoi(v) != 0;
 }
 
+// Opt-in bit-exact GLP fusions (default OFF). DS41_GLP_FUSED=1 enables every part;
+// DS41_GLP_FUSED_FFN=0 or DS41_GLP_FUSED_AG=0 switches one part off again for A/B runs.
+inline bool env_glp_fused_part(const char* part) {
+    const char* v = std::getenv("DS41_GLP_FUSED");
+    if (!v || !*v || std::atoi(v) == 0) return false;
+    return env_flag_default_on(part);
+}
+inline bool env_glp_fused_ffn() { static const bool on = env_glp_fused_part("DS41_GLP_FUSED_FFN"); return on; }
+inline bool env_glp_fused_ag()  { static const bool on = env_glp_fused_part("DS41_GLP_FUSED_AG");  return on; }
+
 inline bool env_tc_decode_gemv() { return env_flag_default_on("DS41_TC_DECODE_GEMV"); }
 inline bool env_decode_fused()   { return env_flag_default_on("DS41_DECODE_FUSED"); }
 inline bool env_longctx_opt()    { return env_flag_default_on("DS41_LONGCTX_OPT"); }

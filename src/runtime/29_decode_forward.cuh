@@ -77,6 +77,9 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
     // Note: At L=0->1 and L=13->14, `is_engram_layer(L + 1)` is true so `next_lw` is ALWAYS
     // nullptr and `attn_carry` is guaranteed `{false, false}` at every segment entry (L0, L1, L14)!
     ds41::mhc_behind_ar::MhcLayerCarryState attn_carry = ds41::mhc_behind_ar::MhcLayerCarryState::none();
+    // DS41_GLP_FUSED: set when Layer L-1 already applied its GLP fold and wrote Layer L's
+    // Attention pre-mix/RMSNorm/MXFP8 input (always false when the flag is off or GLP inactive).
+    bool glp_fused_prev = false;
     for (int L = seg_start; L < seg_end; ++L) {
         stamp_decode(p36a::offset(L, p36a::AttnMhc));
         for (int ti = 0; ti < dspark_num_taps_; ++ti) {
@@ -95,13 +98,36 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                 ? &weights_->layer(L + 1)
                 : nullptr;
         ds41::mhc_behind_ar::MhcLayerCarryState next_carry{};
-        if (!forward_single_layer_impl(L, slot_ids, token_ids, positions, M, d_h4_a_, d_pre_mix_a_,
-                                       attn_carry, next_lw, &next_carry, err_out, false)) {
+        const LayerWeights* glp_fuse_next_lw = nullptr;
+        if (env_glp_fused_ffn() && glp_active() && glp_hc_fold_layer_active(L) && !glp_post_layer_active(L) &&
+            L + 1 < seg_end && weights_->has_layer(L + 1) && !is_engram_layer(L + 1)) {
+            // The fold must stay after any DSpark tap read of Layer L+1's input.
+            bool next_is_tap = false;
+            for (int ti = 0; ti < dspark_num_taps_; ++ti) next_is_tap |= (dspark_tap_layers_[ti] == L + 1);
+            if (!next_is_tap) glp_fuse_next_lw = &weights_->layer(L + 1);
+        }
+        bool glp_fused_next = false;
+        bool layer_ok;
+        if (glp_fused_prev || glp_fuse_next_lw != nullptr) {
+            layer_ok = forward_single_layer_impl(L, slot_ids, token_ids, positions, M, d_h4_a_, d_pre_mix_a_,
+                                                 attn_carry, next_lw, &next_carry, err_out, false,
+                                                 /*sp_active=*/false, /*M_q=*/-1, /*force_prefill_kernels=*/false,
+                                                 /*sp_cyclic4=*/false, /*c4_trim_off=*/0, /*last_moe_only=*/false,
+                                                 /*moe_stamps=*/nullptr, /*short_prompt_lpt=*/false,
+                                                 /*glp_pre_applied=*/glp_fused_prev,
+                                                 /*glp_attn_x_ready=*/glp_fused_prev,
+                                                 glp_fuse_next_lw, &glp_fused_next);
+        } else {
+            layer_ok = forward_single_layer_impl(L, slot_ids, token_ids, positions, M, d_h4_a_, d_pre_mix_a_,
+                                                 attn_carry, next_lw, &next_carry, err_out, false);
+        }
+        if (!layer_ok) {
             rejoin_aux_stream();
             return false;
         }
         stamp_decode(p36a::offset(L, p36a::LayerEnd));
         attn_carry = next_carry;
+        glp_fused_prev = glp_fused_next;
     }
 
     if (run_epilogue) {
