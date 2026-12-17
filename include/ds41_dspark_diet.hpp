@@ -143,7 +143,7 @@ inline bool can_use_dspark_direct_mr_qkv(
     size_t slot_rx_bytes
 ) noexcept {
     return env_enabled &&
-           (world_size == ds41::kWorldSize) &&
+           ds41::is_distributed_tp_world_size(world_size) &&
            decode_direct_mr_enabled &&
            ring_ctrl_ready &&
            ring_ds_ready &&

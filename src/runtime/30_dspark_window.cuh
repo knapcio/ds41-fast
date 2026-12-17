@@ -671,28 +671,31 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
             W, M_d, kQLoraRank, kHeadDim, static_cast<bool>(comm_.allgather_bf16),
             comm_.ring_decode_ag_enabled, /*sp_active=*/false);
     if (use_shard_dspark_qkv) {
-        const int qr_local = kQLoraRank / 4; // 320
-        const int kv_local = kHeadDim / 4;   // 128
+        const int qr_local = ds41::sharded::shard_qkv_qr_local(R, W, kQLoraRank);
+        const int qr_off   = ds41::sharded::shard_qkv_qr_offset(R, W, kQLoraRank);
+        const int kv_local = ds41::sharded::shard_qkv_kv_local(R, W, kHeadDim);
+        const int kv_off   = ds41::sharded::shard_qkv_kv_offset(R, W, kHeadDim);
+        const int wire_cols = ds41::sharded::shard_qkv_wire_cols(W, kQLoraRank, kHeadDim);
         const bool fused_ok = env_tc_decode_gemv() &&
             ds41::sharded::launch_fused_qkv_shard_mxfp8(
                 d_act_fp8_, d_act_scale_,
                 lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
                 d_sharded_ag_tx_, M_d, qr_local, kv_local, kHiddenSize,
-                R * qr_local, R * kv_local, stream_);
+                qr_off, kv_off, stream_);
         if (!fused_ok) {
             __nv_bfloat16* d_qr_tx = d_sharded_ag_tx_;
             __nv_bfloat16* d_kv_tx = d_sharded_ag_tx_ + static_cast<size_t>(M_d) * static_cast<size_t>(qr_local);
             launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wq_a, d_qr_tx, true,
-                                       M_d, qr_local, kHiddenSize, R * qr_local, 0, stream_);
+                                       M_d, qr_local, kHiddenSize, qr_off, 0, stream_);
             launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wkv, d_kv_tx, true,
-                                       M_d, kv_local, kHiddenSize, R * kv_local, 0, stream_);
+                                       M_d, kv_local, kHiddenSize, kv_off, 0, stream_);
         }
-        const size_t elems_per_rank = static_cast<size_t>(M_d) * static_cast<size_t>(qr_local + kv_local);
+        const size_t elems_per_rank = static_cast<size_t>(M_d) * static_cast<size_t>(wire_cols);
         if (!run_allgather_bf16(d_sharded_ag_tx_, d_sharded_ag_buf_, elems_per_rank, stream_, err_out)) {
             return false;
         }
         ds41::sharded::launch_unpack_qkv_ag_bf16(
-            d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M_d, qr_local, kv_local, stream_);
+            d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M_d, qr_local, kv_local, stream_, W);
     } else {
         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wq_a, d_qr_, true,
                                    M_d, kQLoraRank, kHiddenSize, 0, 0, stream_);

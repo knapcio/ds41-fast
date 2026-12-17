@@ -292,7 +292,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
                   M, H, comm_.w2_direct_mr_max_q_bytes, 0, 0,
                   ds41::prefill_p16b::env_w2_direct_mr_bands(),
-                  sp_cyclic4 ? c4_trim_off : -1)
+                  sp_cyclic4 ? c4_trim_off : -1,
+                  W)
             : ds41::prefill_p16b::W2DirectMrBandPlan{};
     const bool use_ced_w2_p24b =
         sp_cyclic4 && direct_mr_plan.valid && direct_mr_plan.c4_trim_off >= 0 &&
@@ -322,9 +323,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         op_prof_ != nullptr, weights_->world_size());
     const bool extend_lpt = short_prompt_lpt && ds41::decode_moe_lpt::extend_prompt_lpt(
         short_prompt_lpt, M, I_rank, ds41::decode_moe_lpt::decode_moe_lpt_env_mode(), profile_separately);
+    const int lpt_auto_max_m = (W == 6 && I_rank == 384) ? 48 : ds41::decode_moe_lpt::kLptAutoMaxM;
     const bool use_decode_moe_lpt_pre =
         use_p13c_decode_moe_pre && (!force_prefill_kernels) && (!sp_active) &&
-        ((H & 1023) == 0) && (extend_lpt || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M)) &&
+        ((H & 1023) == 0) && (extend_lpt || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M, -1, lpt_auto_max_m)) &&
         (d_moe_lpt_state_ != nullptr);
     const int lpt_wh_w0_cols = ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
     const ds41::decode_moe_lpt::LptDispatch lpt_dispatch{
@@ -935,8 +937,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 comm_.ring_decode_ag_enabled, /*sp_active=*/false);
         if (next_shard_qkv && p38a::split_prefetch(M) && comm_.decode_direct_mr_enabled &&
             next_lw.wq_a.valid() && next_lw.wkv.valid()) {
-            const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank);
-            const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim);
+            const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank, weights_->world_size());
+            const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim, weights_->world_size());
             if (qa.bytes && kv.bytes) {
                 comm_.set_next_l2_prefetch(next_lw.wq_a.weight + qa.offset, qa.bytes,
                                            next_lw.wkv.weight + kv.offset, kv.bytes);
@@ -945,8 +947,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         if (next_lw.wq_a.valid()) {
             if (next_shard_qkv && next_lw.wq_a.rows >= kQLoraRank) {
-                const int qr_local = kQLoraRank / 4;
-                p0 = next_lw.wq_a.weight + static_cast<size_t>(R * qr_local) * next_lw.wq_a.cols;
+                const int qr_local = ds41::sharded::shard_qkv_qr_local(R, weights_->world_size(), kQLoraRank);
+                const int qr_off   = ds41::sharded::shard_qkv_qr_offset(R, weights_->world_size(), kQLoraRank);
+                p0 = next_lw.wq_a.weight + static_cast<size_t>(qr_off) * next_lw.wq_a.cols;
                 b0 = std::min<size_t>(static_cast<size_t>(qr_local) * next_lw.wq_a.cols, 8ULL * 1024 * 1024);
             } else {
                 p0 = next_lw.wq_a.weight;
@@ -1540,7 +1543,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 M, H, I_rank, a4_m_tile, lw.experts.tma_w2_valid,
                 ds41::prefill_moe_tma::env_moe_tma_w2_mode(),
                 reinterpret_cast<uintptr_t>(d_moe_act_fp8_));
-            const bool use_p24a_sb = (!use_ced_w2_p18b && a4_m_tile == 128) &&
+            const bool use_p24a_sb = (!use_ced_w2_p18b && a4_m_tile == 128 && I_rank == 576) &&
                                      ds41::prefill_p24a::env_w2_p24a_enabled() && !use_tma_w2_sb;
             // Both fused prefixes require the same aligned, in-band K576 FP8 inputs.
             const bool can_fuse_sh = ds41::prefill_p24a::can_use_w2_p24a_fused_shared(
@@ -1705,9 +1708,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         }
                     }
                     uint32_t* ctr_ptr = d_moe_work_ctr_ + (ctr_idx++);
-                    if (a4_m_tile == 64) {
-                        if (use_p16b_discard) {
-                            rt_prefill_moe_w2_p16b_kernel<64, false, true, true><<<band_sm, 512, 49152, stream_>>>(
+                    auto launch_p16b = [&](auto m_tag, auto disc_tag) {
+                        constexpr int MT = decltype(m_tag)::value;
+                        constexpr bool DISC = decltype(disc_tag)::value;
+                        constexpr size_t SMEM = (MT == 64) ? 49152u : 65536u;
+                        if (I_rank == 384) {
+                            rt_prefill_moe_w2_p16b_kernel<MT, false, true, DISC, 0, 384><<<band_sm, 512, SMEM, stream_>>>(
                                 d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                                 d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
                                 lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
@@ -1715,7 +1721,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
                                 ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
                         } else {
-                            rt_prefill_moe_w2_p16b_kernel<64, false, true, false><<<band_sm, 512, 49152, stream_>>>(
+                            rt_prefill_moe_w2_p16b_kernel<MT, false, true, DISC, 0, 576><<<band_sm, 512, SMEM, stream_>>>(
                                 d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                                 d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
                                 lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
@@ -1723,6 +1729,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
                                 ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
                         }
+                    };
+                    if (a4_m_tile == 64) {
+                        if (use_p16b_discard) launch_p16b(std::integral_constant<int, 64>{}, std::true_type{});
+                        else                  launch_p16b(std::integral_constant<int, 64>{}, std::false_type{});
                     } else if (use_p24a_sb) {
                         if (use_p16b_discard) {
                             if (use_p24a_fused_sh) {
@@ -1774,13 +1784,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                     sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
                                     band_sm, H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
                                     ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off, stream_)) {
-                                rt_prefill_moe_w2_p16b_kernel<128, false, true, true><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
+                                launch_p16b(std::integral_constant<int, 128>{}, std::true_type{});
                             }
                         } else {
                             if (!use_tma_w2_sb || !ds41::prefill_moe_tma::launch_prefill_moe_w2_tma<false, true, false, 0>(
@@ -1792,13 +1796,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                     sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
                                     band_sm, H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
                                     ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off, stream_)) {
-                                rt_prefill_moe_w2_p16b_kernel<128, false, true, false><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
+                                launch_p16b(std::integral_constant<int, 128>{}, std::false_type{});
                             }
                         }
                     }

@@ -1140,10 +1140,10 @@ public:
                 return this->alltoall_bytes(d_in_4q, d_out_4q, quarter_bytes, stream, seq);
             };
 #if defined(DS41_RING_HAS_W2_DIRECT_MR_TX)
-            if (world_size_ == 4 && ring_direct_active() && ring_proxy_.direct_mr_active() && ring_prefill_rs_enabled_ &&
+            if (ds41::is_distributed_tp_world_size(world_size_) && ring_direct_active() && ring_proxy_.direct_mr_active() && ring_prefill_rs_enabled_ &&
                 !cdfp16_rs_enabled_ && ring_alloc_.control_dev() != nullptr && ring_alloc_.dev_state() != nullptr) {
                 const size_t max_q_bytes = std::min(
-                    roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+                    roce_chunk_bytes_, std::min(kRingSlotTxBytes / static_cast<size_t>(world_size_ - 1), kRingSlotRxBytes));
                 if (max_q_bytes >= 256u * sizeof(float)) {
                     hooks.w2_direct_mr_enabled     = true;
                     hooks.w2_direct_mr_max_q_bytes = max_q_bytes;
@@ -1176,7 +1176,7 @@ public:
                             d_local_q_f32, d_out_bf16, d_out_bf16_b, q_elems,
                             dst_row_stride, band_cols, band_col_base, split_ma_sp, stream, seq_lag);
                     };
-                    if (w2_direct_mr_cdfp16_enabled_ && p16l_ws_.ready()) {
+                    if (world_size_ == 4 && w2_direct_mr_cdfp16_enabled_ && p16l_ws_.ready()) {
                         hooks.w2_direct_mr_cdfp16_enabled     = true;
                         hooks.w2_direct_mr_cdfp16_cap_q_elems = p16l_ws_.cap_q_elems;
                         for (int p = 0; p < ds41::prefill_p16l::kP16lCyclicPlanes; ++p) {
@@ -5252,9 +5252,9 @@ private:
         uint64_t seq_offset = 1ull
     ) {
         if (q_elems == 0u) return true;
-        if (world_size_ != 4 || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (!ds41::is_distributed_tp_world_size(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         const size_t max_q_bytes = std::min(
-            roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+            roce_chunk_bytes_, std::min(kRingSlotTxBytes / static_cast<size_t>(world_size_ - 1), kRingSlotRxBytes));
         if (q_elems * sizeof(float) > max_q_bytes) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
             quiesce_and_poison_ring();
@@ -5281,7 +5281,7 @@ private:
 
     bool ring_w2_direct_mr_signal_tx(size_t q_elems, cudaStream_t stream, uint32_t desc_idx) {
         if (q_elems == 0u) return true;
-        if (world_size_ != 4 || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (!ds41::is_distributed_tp_world_size(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         const size_t max_q_bytes = std::min(
             roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
         if (q_elems * sizeof(float) > max_q_bytes) return false;
@@ -5316,7 +5316,7 @@ private:
         int split_ma_sp, cudaStream_t stream, uint64_t seq_lag = 0ull
     ) {
         if (q_elems == 0u) return true;
-        if (world_size_ != 4 || !d_local_q_f32 || !d_out_bf16) return false;
+        if (!ds41::is_distributed_tp_world_size(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
         if (poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
             quiesce_and_poison_ring();

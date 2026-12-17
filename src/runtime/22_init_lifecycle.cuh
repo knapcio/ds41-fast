@@ -500,11 +500,13 @@ bool Ds41Tp4Runtime::init(
 
     // Pass 8B: TP4 Sharded Replicated Reads scratch (<= 5.86 MiB total, fixed pointers for CUDA Graphs)
     sharded_max_m_ = 0;
-    if (weights_->world_size() == 4 && comm_.allgather_bf16) {
+    if (ds41::is_distributed_tp_world_size(weights_->world_size()) && comm_.allgather_bf16) {
         sharded_max_m_ = std::min(std::max(max_M, 1), ds41::sharded::kShardScratchMaxM);
-        const size_t shard_cols_max = static_cast<size_t>(kEngramKvOutDim / 4); // 6400 (>= 1280, >= 448)
+        const size_t shard_cols_max = (weights_->world_size() == 6)
+            ? static_cast<size_t>(ds41::sharded::shard_qkv_wire_cols(6, kQLoraRank, kHeadDim)) // 320
+            : static_cast<size_t>(kEngramKvOutDim / 4); // 6400 (>= 1280, >= 448)
         const size_t tx_bytes = static_cast<size_t>(sharded_max_m_) * shard_cols_max * sizeof(__nv_bfloat16);
-        const size_t ag_bytes = 4u * tx_bytes;
+        const size_t ag_bytes = static_cast<size_t>(weights_->world_size()) * tx_bytes;
         if (!alloc_z(&d_sharded_ag_tx_, tx_bytes, "d_sharded_ag_tx") ||
             !alloc_z(&d_sharded_ag_buf_, ag_bytes, "d_sharded_ag_buf")) {
             destroy();
@@ -722,6 +724,10 @@ bool Ds41Tp4Runtime::init(
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, true>,      cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, false>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, true>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, false, 0, 384>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, true, 0, 384>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, false, 0, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, true, 0, 384>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, false, 1>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, true, 1>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, false, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);

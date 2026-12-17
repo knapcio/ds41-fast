@@ -38,7 +38,7 @@ __device__ __forceinline__ void p16l_st_u2_cg_pol(uint2* ptr, uint2 v, uint64_t 
 #endif
 }
 
-template <int M_TILE, bool INPLACE_DST, bool DIRECT_MR_TX, bool DISCARD_L2_ACC, int DIRECT_TX_MODE = 0>
+template <int M_TILE, bool INPLACE_DST, bool DIRECT_MR_TX, bool DISCARD_L2_ACC, int DIRECT_TX_MODE = 0, int K_DIM = 576>
 __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2_p16b_kernel(
     const uint8_t* __restrict__ act_fp8,
     const uint8_t* __restrict__ act_scale,
@@ -85,12 +85,15 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
     static_assert(DIRECT_TX_MODE == 0 || DIRECT_MR_TX,
                   "DIRECT_TX_MODE > 0 requires DIRECT_MR_TX=true");
 
-    constexpr int N_TILE  = 256;
-    constexpr int K       = 576;
-    constexpr int K_BLKS  = 18;
-    constexpr int M_WARPS = 2;
-    constexpr int M_SUB   = M_TILE / (M_WARPS * 16);
-    constexpr int N_SUB   = 4;
+    static_assert(K_DIM == 576 || K_DIM == 384, "K_DIM must be 576 (TP4) or 384 (TP6)");
+    constexpr int N_TILE    = 256;
+    constexpr int K         = K_DIM;
+    constexpr int K_BLKS    = K_DIM / 32;
+    constexpr int KS        = (K_BLKS + 3) / 4; // 5 (K=576) or 3 (K=384)
+    constexpr bool HALF_LAST = (K_BLKS % 4) != 0;
+    constexpr int M_WARPS   = 2;
+    constexpr int M_SUB     = M_TILE / (M_WARPS * 16);
+    constexpr int N_SUB     = 4;
 
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
@@ -120,28 +123,31 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
     uint4* smA_base = reinterpret_cast<uint4*>(dyn_p16b_w2);
     uint4* smB_base = smA_base + 2 * M_TILE * 8;
     float* smOut    = reinterpret_cast<float*>(dyn_p16b_w2);
-    __shared__ __align__(16) uint32_t smSFA[5][M_TILE];
-    __shared__ __align__(16) uint32_t smSFB[5][N_TILE];
+    __shared__ __align__(16) uint32_t smSFA[KS][M_TILE];
+    __shared__ __align__(16) uint32_t smSFB[KS][N_TILE];
     __shared__ int32_t sm_tok[M_TILE];
     __shared__ uint8_t sm_slot[M_TILE];
     __shared__ int sm_tile_id;
 
     __shared__ float* sm_tx_base;
     __shared__ int    sm_self_rank;
+    __shared__ int    sm_world_size;
     __shared__ int    sm_tx_ok;
     if constexpr (DIRECT_MR_TX) {
         if (tid == 0) {
             if (ring_ds != nullptr) {
                 const uint32_t di = tx_desc_idx % ds41::comm::kGpuDirectRingSlots;
                 const ds41::comm::GpuRingDirectTxSlot& dslot = ring_ds->direct_tx_slot[di];
-                sm_tx_base   = dslot.tx_base;
-                sm_self_rank = static_cast<int>(dslot.self_rank);
+                sm_tx_base    = dslot.tx_base;
+                sm_self_rank  = static_cast<int>(dslot.self_rank);
+                sm_world_size = (ring_ds->world_size == 6u) ? 6 : 4;
                 // P16L overlaps prior RX. Signal checks its sticky fault after the producer event.
                 sm_tx_ok = dslot.ok && sm_tx_base && (DIRECT_TX_MODE != 0 || !ring_ds->fault_cached);
             } else {
-                sm_tx_base   = nullptr;
-                sm_self_rank = 0;
-                sm_tx_ok     = 0;
+                sm_tx_base    = nullptr;
+                sm_self_rank  = 0;
+                sm_world_size = 4;
+                sm_tx_ok      = 0;
             }
         }
         __syncthreads();
@@ -155,6 +161,7 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
         (void)c4_trim_off;
         (void)sm_tx_base;
         (void)sm_self_rank;
+        (void)sm_world_size;
         (void)sm_tx_ok;
     }
     if constexpr (DIRECT_TX_MODE == 0) {
@@ -198,7 +205,7 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
 
         auto issue_cp = [&](int stage, int ks_step) {
             const int kb0 = ks_step * 4;
-            const bool is_full = (ks_step < 4);
+            const bool is_full = !HALF_LAST || (ks_step < KS - 1);
             uint4* smA_st = smA_base + stage * (M_TILE * 8);
             uint4* smB_st = smB_base + stage * (N_TILE * 4);
 
@@ -252,41 +259,39 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
             }
             if (mode2_row == 1u) {
                 const uint32_t b = __ldg(sp2_row + 1);
-                const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16);
+                uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
+                                 | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8);
+                if constexpr (K_BLKS > 16) bits_lo |= static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16;
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
+                for (int ks = 0; ks < KS; ++ks) {
+                    const bool full = !HALF_LAST || (ks < KS - 1);
                     const uint32_t bits = (bits_lo >> (ks * 4)) & 0x0Fu;
                     smSFB[ks][tid] = (b + ((bits >> 0) & 1u))
                                    | ((b + ((bits >> 1) & 1u)) << 8)
-                                   | (((ks < 4) ? (b + ((bits >> 2) & 1u)) : 127u) << 16)
-                                   | (((ks < 4) ? (b + ((bits >> 3) & 1u)) : 127u) << 24);
+                                   | ((full ? (b + ((bits >> 2) & 1u)) : 127u) << 16)
+                                   | ((full ? (b + ((bits >> 3) & 1u)) : 127u) << 24);
                 }
             } else if (mode2_row == 2u) {
                 const uint32_t b = __ldg(sp2_row + 1);
-                const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 5)) << 24);
-                const uint32_t bits_hi = static_cast<uint32_t>(__ldg(sp2_row + 6));
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
-                    const uint32_t bv = (ks < 4) ? ((bits_lo >> (ks * 8)) & 0xFFu) : bits_hi;
+                for (int ks = 0; ks < KS; ++ks) {
+                    const bool full = !HALF_LAST || (ks < KS - 1);
+                    const uint32_t bv = static_cast<uint32_t>(__ldg(sp2_row + 2 + ks));
                     smSFB[ks][tid] = (b + ((bv >> 0) & 3u))
                                    | ((b + ((bv >> 2) & 3u)) << 8)
-                                   | (((ks < 4) ? (b + ((bv >> 4) & 3u)) : 127u) << 16)
-                                   | (((ks < 4) ? (b + ((bv >> 6) & 3u)) : 127u) << 24);
+                                   | ((full ? (b + ((bv >> 4) & 3u)) : 127u) << 16)
+                                   | ((full ? (b + ((bv >> 6) & 3u)) : 127u) << 24);
                 }
             } else {
                 const uint8_t* p0_s = (mode2_row == 255u) ? sp2_row : (sp2_row + 1);
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
+                for (int ks = 0; ks < KS; ++ks) {
+                    const bool full = !HALF_LAST || (ks < KS - 1);
                     const uint8_t* p = p0_s + ks * 4;
                     smSFB[ks][tid] = static_cast<uint32_t>(__ldg(p + 0))
                                    | (static_cast<uint32_t>(__ldg(p + 1)) << 8)
-                                   | (((ks < 4) ? static_cast<uint32_t>(__ldg(p + 2)) : 127u) << 16)
-                                   | (((ks < 4) ? static_cast<uint32_t>(__ldg(p + 3)) : 127u) << 24);
+                                   | ((full ? static_cast<uint32_t>(__ldg(p + 2)) : 127u) << 16)
+                                   | ((full ? static_cast<uint32_t>(__ldg(p + 3)) : 127u) << 24);
                 }
             }
         } else if (tid >= 256 && tid < 256 + M_TILE) {
@@ -294,15 +299,16 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
             if (r < m_valid) {
                 const uint8_t* p0_a = act_scale + static_cast<size_t>(base_row + r) * K_BLKS;
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
+                for (int ks = 0; ks < KS; ++ks) {
+                    const bool full = !HALF_LAST || (ks < KS - 1);
                     const uint8_t* p = p0_a + ks * 4;
                     uint32_t lo16 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p)));
-                    uint32_t hi16 = (ks < 4) ? static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 2))) : 0x7F7Fu;
+                    uint32_t hi16 = full ? static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 2))) : 0x7F7Fu;
                     smSFA[ks][r] = lo16 | (hi16 << 16);
                 }
             } else {
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) smSFA[ks][r] = 0x7F7F7F7Fu;
+                for (int ks = 0; ks < KS; ++ks) smSFA[ks][r] = 0x7F7F7F7Fu;
             }
         }
 
@@ -355,9 +361,9 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
 
         int cur = 0;
         #pragma unroll 1
-        for (int ks_step = 0; ks_step < 5; ++ks_step) {
+        for (int ks_step = 0; ks_step < KS; ++ks_step) {
             const int nxt = cur ^ 1;
-            if (ks_step + 1 < 5) issue_cp(nxt, ks_step + 1);
+            if (ks_step + 1 < KS) issue_cp(nxt, ks_step + 1);
 
             if (warp_active) {
                 const uint4* smA_c = smA_base + cur * (M_TILE * 8);
@@ -367,12 +373,12 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
                 for (int ni = 0; ni < N_SUB; ++ni) sfb_pk[ni] = smSFB[ks_step][wn + ni * 8 + g];
                 compute_kb(std::integral_constant<int, 0>{}, smA_c, smB_c, ks_step, sfb_pk);
                 compute_kb(std::integral_constant<int, 1>{}, smA_c, smB_c, ks_step, sfb_pk);
-                if (ks_step < 4) {
+                if (!HALF_LAST || ks_step < KS - 1) {
                     compute_kb(std::integral_constant<int, 2>{}, smA_c, smB_c, ks_step, sfb_pk);
                     compute_kb(std::integral_constant<int, 3>{}, smA_c, smB_c, ks_step, sfb_pk);
                 }
             }
-            if (ks_step + 1 < 5) {
+            if (ks_step + 1 < KS) {
                 dev_cp_async_wait0();
                 __syncthreads();
             }
@@ -499,7 +505,7 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
                             const ds41::prefill_p16b::W2DirectMrTokenDest dest =
                                 ds41::prefill_p16b::w2_direct_mr_map_token(
                                     tok, sm_self_rank, q_rows, dst_stride, col_in_band,
-                                    split_m_a, split_ma_sp, split_mb_sp, c4_trim_off);
+                                    split_m_a, split_ma_sp, split_mb_sp, c4_trim_off, sm_world_size);
                             if (dest.peer_k < 0) {
                                 float4* loc_f4 = reinterpret_cast<float4*>(moe_out_f32 + dest.elem_off);
                                 dev_st_f4_cg_pol(loc_f4 + lane,      a0, ef);

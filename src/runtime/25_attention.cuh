@@ -444,9 +444,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
         if (use_shard_qkv) {
             q_path |= p38a::Sharded;
-            const int qr_local = kQLoraRank / 4; // 320 (320 % 32 == 0!)
-            const int kv_local = kHeadDim / 4;   // 128 (128 % 32 == 0!)
-            const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(qr_local + kv_local);
+            const int qr_local  = ds41::sharded::shard_qkv_qr_local(R, W, kQLoraRank);
+            const int qr_off    = ds41::sharded::shard_qkv_qr_offset(R, W, kQLoraRank);
+            const int kv_local  = ds41::sharded::shard_qkv_kv_local(R, W, kHeadDim);
+            const int kv_off    = ds41::sharded::shard_qkv_kv_offset(R, W, kHeadDim);
+            const int wire_cols = ds41::sharded::shard_qkv_wire_cols(W, kQLoraRank, kHeadDim);
+            const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(wire_cols);
             const bool p12_shard_qkv_ok =
                 env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= 128) &&
                 ((qr_local & 7) == 0) && ((kv_local & 7) == 0) && ((kHiddenSize & 31) == 0) &&
@@ -454,10 +457,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
             const bool p12_qkv_post_norms_ok =
-                env_decode_fused() && qr_local == 320 && kv_local == 128 &&
+                env_decode_fused() &&
+                ((W == 4 && qr_local == 320 && kv_local == 128) ||
+                 (W == 6 && kQLoraRank == 1280 && kHeadDim == 512)) &&
                 lw.q_norm.dtype == ds41::pack::DTYPE_BF16;
             const bool use_direct_mr_qkv =
-                p12_shard_qkv_ok && (W == kWorldSize) &&
+                p12_shard_qkv_ok && ds41::is_distributed_tp_world_size(W) &&
                 comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
                 (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
                 (comm_.direct_mr_ring_dev_state != nullptr) &&
@@ -471,16 +476,17 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 auto* dmr_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
                 auto* dmr_sync = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
                 ds41::decode_fused::QkvDirectMrSink qkv_dmr_sink{};
-                qkv_dmr_sink.ring_ctrl = dmr_ctrl;
-                qkv_dmr_sink.ring_ds   = dmr_ds;
-                qkv_dmr_sink.wave_sync = dmr_sync;
-                qkv_dmr_sink.flags     = comm_.direct_mr_ring_flags |
+                qkv_dmr_sink.ring_ctrl        = dmr_ctrl;
+                qkv_dmr_sink.ring_ds          = dmr_ds;
+                qkv_dmr_sink.wave_sync        = dmr_sync;
+                qkv_dmr_sink.flags            = comm_.direct_mr_ring_flags |
                     p38a::preload_hint(M, p12_qkv_post_norms_ok, ds41::decode_fused::decode_pdl_enabled(M));
+                qkv_dmr_sink.tx_cols_override = (wire_cols != qr_local + kv_local) ? static_cast<uint32_t>(wire_cols) : 0u;
                 ds41::decode_fused::launch_fused_qkv_shard_mxfp8_p12(
                     d_act_fp8_, d_act_scale_,
                     lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
                     d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
-                    R * qr_local, R * kv_local, stream_, -1, qkv_dmr_sink);
+                    qr_off, kv_off, stream_, -1, qkv_dmr_sink);
                 mark(p38a::QReady);
                 if (p12_qkv_post_norms_ok) {
                     // A/B: prime only the actual Z2B blob while AG is in flight.
@@ -505,7 +511,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         /*ag_buf=*/nullptr, d_qr_, d_kv_win_cur_,
                         lw.q_norm.data, lw.q_norm.dtype, lw.kv_norm.data, lw.kv_norm.dtype,
                         d_positions_, freqs32, d_act_fp8_, d_act_scale_, M, kRmsNormEps, stream_,
-                        -1, dmr_ctrl, dmr_ds);
+                        -1, dmr_ctrl, dmr_ds, ds41::decode_fused::dense_load_mode(), W);
                 } else {
                     if (!comm_.direct_mr_finish_allgather_bf16(d_sharded_ag_buf_, elems_per_rank, stream_)) {
                         if (err_out) *err_out = "TP4 Pass 17D-C Direct-MR QKV AG finish failed";
@@ -513,7 +519,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     }
                     mark(p38a::QDone);
                     ds41::sharded::launch_unpack_qkv_ag_bf16(
-                        d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M, qr_local, kv_local, stream_);
+                        d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M, qr_local, kv_local, stream_, W);
                     rt_kv_win_norm_rope_fp8qdq_kernel<<<M, 256, 0, stream_>>>(
                         d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32, M, kRmsNormEps);
                     rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M, 256, 0, stream_>>>(
@@ -525,21 +531,21 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         d_act_fp8_, d_act_scale_,
                         lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
                         d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
-                        R * qr_local, R * kv_local, stream_);
+                        qr_off, kv_off, stream_);
                 } else {
                     const bool fused_ok = env_tc_decode_gemv() &&
                         ds41::sharded::launch_fused_qkv_shard_mxfp8(
                             d_act_fp8_, d_act_scale_,
                             lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
                             d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
-                            R * qr_local, R * kv_local, stream_);
+                            qr_off, kv_off, stream_);
                     if (!fused_ok) {
                         __nv_bfloat16* d_qr_tx = d_sharded_ag_tx_;
                         __nv_bfloat16* d_kv_tx = d_sharded_ag_tx_ + static_cast<size_t>(M) * static_cast<size_t>(qr_local);
                         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wq_a, d_qr_tx, true,
-                                                   M, qr_local, kHiddenSize, R * qr_local, 0, stream_);
+                                                   M, qr_local, kHiddenSize, qr_off, 0, stream_);
                         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wkv, d_kv_tx, true,
-                                                   M, kv_local, kHiddenSize, R * kv_local, 0, stream_);
+                                                   M, kv_local, kHiddenSize, kv_off, 0, stream_);
                     }
                 }
                 mark(p38a::QReady);
@@ -551,10 +557,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     ds41::decode_fused::launch_fused_qkv_post_norms_p12(
                         d_sharded_ag_buf_, d_qr_, d_kv_win_cur_,
                         lw.q_norm.data, lw.q_norm.dtype, lw.kv_norm.data, lw.kv_norm.dtype,
-                        d_positions_, freqs32, d_act_fp8_, d_act_scale_, M, kRmsNormEps, stream_);
+                        d_positions_, freqs32, d_act_fp8_, d_act_scale_, M, kRmsNormEps, stream_,
+                        -1, nullptr, nullptr, ds41::decode_fused::dense_load_mode(), W);
                 } else {
                     ds41::sharded::launch_unpack_qkv_ag_bf16(
-                        d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M, qr_local, kv_local, stream_);
+                        d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M, qr_local, kv_local, stream_, W);
                     rt_kv_win_norm_rope_fp8qdq_kernel<<<M, 256, 0, stream_>>>(
                         d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32, M, kRmsNormEps);
                     rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M, 256, 0, stream_>>>(
@@ -2041,7 +2048,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                            static_cast<bool>(comm_.direct_mr_select_op) &&
                            static_cast<bool>(comm_.direct_mr_finish_allreduce_f32) &&
                            (!skip_allreduce || static_cast<bool>(comm_.direct_mr_finish_fused_mhc_epilogue)) &&
-                           (d_wormhole_wave_sync_ != nullptr) && (M_q >= 1 && M_q <= 32)) {
+                           (d_wormhole_wave_sync_ != nullptr) && (M_q >= 1 && M_q <= ((W == 6) ? 64 : 32))) {
                     uint32_t dmr_op = 0u, dmr_flags = 0u;
                     if (comm_.direct_mr_select_op(
                             static_cast<size_t>(M_q) * kHiddenSize, /*bf16_ag_exact=*/!glp_ar_fp32, dmr_op, dmr_flags)) {

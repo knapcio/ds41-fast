@@ -951,9 +951,12 @@ void rt_fused_qkv_shard_mxfp4_p20a_kernel(
 #endif
             if (prev + 1u == total_ctas) {
                 qkv_dmr.wave_sync->qkv_direct_mr_cta_done = 0u;
+                const int tx_cols = (qkv_dmr.tx_cols_override > 0)
+                                        ? qkv_dmr.tx_cols_override
+                                        : (qr_local + kv_local);
                 (void)ds41::comm::ds41_ring_signal_ready_device(
                     qkv_dmr.ring_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
-                    static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
+                    static_cast<uint64_t>(M) * static_cast<uint64_t>(tx_cols),
                     static_cast<uint32_t>(sizeof(uint16_t)), qkv_dmr.flags,
                     qkv_dmr.ring_ds, /*skip_ctrl_fault_check=*/true);
             }

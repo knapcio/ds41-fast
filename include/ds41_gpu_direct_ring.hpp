@@ -2486,7 +2486,8 @@ static __global__ void ds41_ring_reserve_tx_slot_kernel(
     }
 
     if (ok && pad_zero_count > 0ull && pad_rank_mask != 0u) {
-        for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint32_t W = (ds->world_size == 6u) ? 6u : 4u;
+        for (uint32_t r = 0u; r < W; ++r) {
             if (((pad_rank_mask >> r) & 1u) == 0u) continue;
             float* pad_dst = nullptr;
             if (sr == r) {
@@ -2494,7 +2495,7 @@ static __global__ void ds41_ring_reserve_tx_slot_kernel(
                     pad_dst = d_local_q_f32 + pad_zero_start_elem;
                 }
             } else if (tx_base != nullptr) {
-                const int peer_kr = ring_peer_index(static_cast<int>(sr), static_cast<int>(r));
+                const int peer_kr = ring_peer_index_w(static_cast<int>(sr), static_cast<int>(r), static_cast<int>(W));
                 pad_dst = tx_base + static_cast<uint64_t>(peer_kr) * q_elems + pad_zero_start_elem;
             }
             if (pad_dst != nullptr) {
@@ -3591,16 +3592,18 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
     const GpuRingDevState* __restrict__ ds = nullptr
 ) {
     int self_rank = 0;
-    const float* r[4];
+    int W = 4;
+    const float* r[kGpuDirectRingMaxWorldSize]{};
     if (ds) {
         if (ds->fault_cached != 0u) return;
         const uint64_t seq = ds->gpu_seq_counter - seq_lag;
         const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
         self_rank = static_cast<int>(ds->self_rank);
+        W = (ds->world_size == 6u) ? 6 : 4;
         r[self_rank] = d_local_q_f32;
-        r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][0]);
-        r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][1]);
-        r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][2]);
+        for (int p = 0; p < W - 1; ++p) {
+            r[ring_peer_rank_w(self_rank, p, W)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][p]);
+        }
     } else {
         __shared__ int s_ok;
         if (threadIdx.x == 0) {
@@ -3612,23 +3615,111 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
         const uint64_t seq = (*reinterpret_cast<volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
         GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
         self_rank = static_cast<int>(ctrl->self_rank);
+        W = (ctrl->world_size == 6u) ? 6 : 4;
         r[self_rank] = d_local_q_f32;
-        r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const float*>(slot->dev_rx_buf[0]);
-        r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const float*>(slot->dev_rx_buf[1]);
-        r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(slot->dev_rx_buf[2]);
+        for (int p = 0; p < W - 1; ++p) {
+            r[ring_peer_rank_w(self_rank, p, W)] = reinterpret_cast<const float*>(slot->dev_rx_buf[p]);
+        }
     }
 
     const uint64_t tid    = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
 
     const bool strided = (dst_row_stride > 0 && band_cols > 0);
+    uintptr_t align_or = reinterpret_cast<uintptr_t>(r[0]) | reinterpret_cast<uintptr_t>(r[1]) |
+                         reinterpret_cast<uintptr_t>(r[2]) | reinterpret_cast<uintptr_t>(r[3]);
+    if (W == 6) align_or |= reinterpret_cast<uintptr_t>(r[4]) | reinterpret_cast<uintptr_t>(r[5]);
     const bool aligned16 =
-        (((reinterpret_cast<uintptr_t>(r[0]) | reinterpret_cast<uintptr_t>(r[1]) |
-           reinterpret_cast<uintptr_t>(r[2]) | reinterpret_cast<uintptr_t>(r[3])) & 15u) == 0u) &&
+        ((align_or & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(d_out_bf16) & 7u) == 0u) &&
         ((d_out_bf16_b == nullptr) || ((reinterpret_cast<uintptr_t>(d_out_bf16_b) & 7u) == 0u)) &&
         ((q_elems & 3ull) == 0ull) &&
         (!strided || (((band_cols & 3) == 0) && ((band_col_base & 3) == 0) && ((dst_row_stride & 3) == 0)));
+
+    if (W == 6) {
+        if (aligned16) {
+            const uint64_t vec_n = q_elems >> 2;
+            const float4* __restrict__ r0v = reinterpret_cast<const float4*>(r[0]);
+            const float4* __restrict__ r1v = reinterpret_cast<const float4*>(r[1]);
+            const float4* __restrict__ r2v = reinterpret_cast<const float4*>(r[2]);
+            const float4* __restrict__ r3v = reinterpret_cast<const float4*>(r[3]);
+            const float4* __restrict__ r4v = reinterpret_cast<const float4*>(r[4]);
+            const float4* __restrict__ r5v = reinterpret_cast<const float4*>(r[5]);
+            if (!strided) {
+                uint2* __restrict__ d2 = reinterpret_cast<uint2*>(d_out_bf16);
+                for (uint64_t i = tid; i < vec_n; i += stride) {
+                    const float4 v0 = __ldcv(r0v + i);
+                    const float4 v1 = __ldcv(r1v + i);
+                    const float4 v2 = __ldcv(r2v + i);
+                    const float4 v3 = __ldcv(r3v + i);
+                    const float4 v4 = __ldcv(r4v + i);
+                    const float4 v5 = __ldcv(r5v + i);
+                    const float s0 = __fadd_rn(__fadd_rn(v0.x, v1.x), __fadd_rn(__fadd_rn(v2.x, v3.x), __fadd_rn(v4.x, v5.x)));
+                    const float s1 = __fadd_rn(__fadd_rn(v0.y, v1.y), __fadd_rn(__fadd_rn(v2.y, v3.y), __fadd_rn(v4.y, v5.y)));
+                    const float s2 = __fadd_rn(__fadd_rn(v0.z, v1.z), __fadd_rn(__fadd_rn(v2.z, v3.z), __fadd_rn(v4.z, v5.z)));
+                    const float s3 = __fadd_rn(__fadd_rn(v0.w, v1.w), __fadd_rn(__fadd_rn(v2.w, v3.w), __fadd_rn(v4.w, v5.w)));
+                    const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
+                    const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
+                    uint2 pack{};
+                    pack.x = *reinterpret_cast<const unsigned int*>(&b01);
+                    pack.y = *reinterpret_cast<const unsigned int*>(&b23);
+                    d2[i] = pack;
+                }
+            } else {
+                const uint64_t band_v4 = static_cast<uint64_t>(band_cols >> 2);
+                const uint64_t row_v4  = static_cast<uint64_t>(dst_row_stride >> 2);
+                const uint64_t base_v4 = static_cast<uint64_t>(band_col_base >> 2);
+                uint2* __restrict__ d2_a = reinterpret_cast<uint2*>(d_out_bf16);
+                uint2* __restrict__ d2_b = reinterpret_cast<uint2*>(d_out_bf16_b);
+                for (uint64_t i = tid; i < vec_n; i += stride) {
+                    const float4 v0 = __ldcv(r0v + i);
+                    const float4 v1 = __ldcv(r1v + i);
+                    const float4 v2 = __ldcv(r2v + i);
+                    const float4 v3 = __ldcv(r3v + i);
+                    const float4 v4 = __ldcv(r4v + i);
+                    const float4 v5 = __ldcv(r5v + i);
+                    const float s0 = __fadd_rn(__fadd_rn(v0.x, v1.x), __fadd_rn(__fadd_rn(v2.x, v3.x), __fadd_rn(v4.x, v5.x)));
+                    const float s1 = __fadd_rn(__fadd_rn(v0.y, v1.y), __fadd_rn(__fadd_rn(v2.y, v3.y), __fadd_rn(v4.y, v5.y)));
+                    const float s2 = __fadd_rn(__fadd_rn(v0.z, v1.z), __fadd_rn(__fadd_rn(v2.z, v3.z), __fadd_rn(v4.z, v5.z)));
+                    const float s3 = __fadd_rn(__fadd_rn(v0.w, v1.w), __fadd_rn(__fadd_rn(v2.w, v3.w), __fadd_rn(v4.w, v5.w)));
+                    const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
+                    const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
+                    uint2 pack{};
+                    pack.x = *reinterpret_cast<const unsigned int*>(&b01);
+                    pack.y = *reinterpret_cast<const unsigned int*>(&b23);
+                    const uint64_t row = i / band_v4;
+                    const uint64_t col = i - row * band_v4;
+                    if (d2_b != nullptr && static_cast<int>(row) >= split_ma_sp) {
+                        const uint64_t rb = row - static_cast<uint64_t>(split_ma_sp);
+                        d2_b[rb * row_v4 + base_v4 + col] = pack;
+                    } else {
+                        d2_a[row * row_v4 + base_v4 + col] = pack;
+                    }
+                }
+            }
+        } else {
+            for (uint64_t i = tid; i < q_elems; i += stride) {
+                const float s01 = __fadd_rn(__ldcv(r[0] + i), __ldcv(r[1] + i));
+                const float s23 = __fadd_rn(__ldcv(r[2] + i), __ldcv(r[3] + i));
+                const float s45 = __fadd_rn(__ldcv(r[4] + i), __ldcv(r[5] + i));
+                const float sum = __fadd_rn(s01, __fadd_rn(s23, s45));
+                const __nv_bfloat16 bv = __float2bfloat16_rn(sum);
+                if (!strided) {
+                    d_out_bf16[i] = bv;
+                } else {
+                    const uint64_t row = i / static_cast<uint64_t>(band_cols);
+                    const uint64_t col = i - row * static_cast<uint64_t>(band_cols);
+                    if (d_out_bf16_b != nullptr && static_cast<int>(row) >= split_ma_sp) {
+                        const uint64_t rb = row - static_cast<uint64_t>(split_ma_sp);
+                        d_out_bf16_b[rb * static_cast<uint64_t>(dst_row_stride) + static_cast<uint64_t>(band_col_base) + col] = bv;
+                    } else {
+                        d_out_bf16[row * static_cast<uint64_t>(dst_row_stride) + static_cast<uint64_t>(band_col_base) + col] = bv;
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     if (aligned16) {
         const uint64_t vec_n = q_elems >> 2;

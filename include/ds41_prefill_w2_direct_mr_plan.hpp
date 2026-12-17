@@ -163,14 +163,19 @@ DS41_P16B_HD W2DirectMrBandPlan plan_w2_direct_mr_bands(
     int split_ma = 0,
     int split_mb = 0,
     int preferred_bands = 0,
-    int c4_trim_off = -1
+    int c4_trim_off = -1,
+    int world_size = 4
 ) noexcept {
     W2DirectMrBandPlan p{};
-    if (M < 12 || H <= 0 || (H % 256) != 0 || max_q_bytes < 256u * sizeof(float)) {
+    if ((world_size != 4 && world_size != 6) || M < 12 || H <= 0 || (H % 256) != 0 ||
+        max_q_bytes < 256u * sizeof(float)) {
         return p;
     }
     if (c4_trim_off >= 0 && (split_ma > 0 || split_mb > 0)) {
         return p; // Cyclic-4 and Split-AB are mutually exclusive
+    }
+    if (world_size == 6 && (c4_trim_off >= 0 || split_ma > 0 || split_mb > 0)) {
+        return p; // Cyclic-4 and Split-AB ping-pong are TP4-only
     }
     const int n_tiles256 = H / 256;
     int q_rows = 0;
@@ -210,15 +215,15 @@ DS41_P16B_HD W2DirectMrBandPlan plan_w2_direct_mr_bands(
         pad_rows = (pad_mask != 0u) ? 1 : 0;
         pad_start_row = q_rows - pad_rows;
     } else {
-        q_rows = (M + 3) / 4;
-        // Guarantee all padding rows [M, 4*q_rows) reside strictly inside Rank 3's quarter.
-        if (3 * q_rows > M) {
+        q_rows = (M + world_size - 1) / world_size;
+        // Guarantee all padding rows [M, world_size * q_rows) reside strictly inside Rank (W-1)'s slice.
+        if ((world_size - 1) * q_rows > M) {
             return p;
         }
-        const int M_pad = q_rows * 4;
+        const int M_pad = q_rows * world_size;
         pad_rows = M_pad - M;
         pad_start_row = q_rows - pad_rows;
-        pad_mask = (pad_rows > 0) ? (1u << 3u) : 0u;
+        pad_mask = (pad_rows > 0) ? (1u << static_cast<uint32_t>(world_size - 1)) : 0u;
     }
 
     // Keep live FP32 accumulator sub-band L2-resident inside 24 MiB GB10 L2 and <= 1024 cols (d_moe_out_band_ cap):
@@ -277,6 +282,7 @@ DS41_P16B_HD W2DirectMrBandPlan plan_w2_direct_mr_bands(
             if (try_nb(nb)) return p;
         }
     }
+    if (world_size == 6 && try_nb(20)) return p;
     return p;
 }
 
@@ -340,7 +346,8 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token(
     int split_m_a = 0,
     int split_ma_sp = 0,
     int split_mb_sp = 0,
-    int c4_trim_off = -1
+    int c4_trim_off = -1,
+    int world_size = 4
 ) noexcept {
     W2DirectMrTokenDest d{};
     if (c4_trim_off >= 0) {
@@ -348,6 +355,10 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token(
         d.owner_rank = g & 3;
         const int l_start = (c4_trim_off <= 0) ? 0 : ((c4_trim_off + 3 - d.owner_rank) >> 2);
         d.local_row = (g >> 2) - l_start;
+    } else if (world_size == 6) {
+        d.owner_rank = (tok >= q_rows) + (tok >= 2 * q_rows) + (tok >= 3 * q_rows) +
+                       (tok >= 4 * q_rows) + (tok >= 5 * q_rows);
+        d.local_row = tok - d.owner_rank * q_rows;
     } else {
         // TP4 guarantees 0 <= t < 4 * rows. Three independent comparisons
         // give the exact quotient without a runtime integer division in
@@ -358,7 +369,20 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token(
         d.owner_rank = (t >= rows) + (t >= 2 * rows) + (t >= 3 * rows);
         d.local_row = (b ? split_ma_sp : 0) + t - d.owner_rank * rows;
     }
-    d.peer_k = (self_rank ^ d.owner_rank) - 1;
+    if (world_size == 6) {
+        if (d.owner_rank == self_rank) {
+            d.peer_k = -1;
+        } else if (self_rank == 5) {
+            d.peer_k = d.owner_rank;
+        } else if (d.owner_rank == 5) {
+            d.peer_k = self_rank;
+        } else {
+            // Exact mirror of ds41::comm::ring_peer_index_w(self_rank, owner_rank, 6): ((a + b) * 3) % 5
+            d.peer_k = ((self_rank + d.owner_rank) * 3) % 5;
+        }
+    } else {
+        d.peer_k = (self_rank ^ d.owner_rank) - 1;
+    }
     d.elem_off = static_cast<size_t>(d.local_row) * static_cast<size_t>(band_cols) +
                  static_cast<size_t>(col_in_band);
     return d;

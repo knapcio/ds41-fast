@@ -180,7 +180,7 @@ inline bool decode_moe_lpt_env_default() noexcept {
     return decode_moe_lpt_env_mode() != LptGateMode::Off;
 }
 
-inline bool decode_moe_lpt_enabled(int M, int override_flag = -1) noexcept {
+inline bool decode_moe_lpt_enabled(int M, int override_flag = -1, int max_auto_m = kLptAutoMaxM) noexcept {
     if (M < kLptMinM || M > kLptMaxM) return false;
     LptGateMode mode = decode_moe_lpt_env_mode();
     if (override_flag == 0) mode = LptGateMode::Off;
@@ -188,7 +188,7 @@ inline bool decode_moe_lpt_enabled(int M, int override_flag = -1) noexcept {
     else if (override_flag >= 2) mode = LptGateMode::Auto;
     if (mode == LptGateMode::Off) return false;
     if (mode == LptGateMode::ForceOn) return true;
-    return M <= kLptAutoMaxM;
+    return M <= max_auto_m;
 }
 
 // The operator profiler is local to the measuring rank. Only a single-rank

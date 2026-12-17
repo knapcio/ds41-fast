@@ -54,6 +54,33 @@ static void test_collectives() {
         assert(!sharded::qkv_weight_span(4, dim, kHiddenSize, dim).bytes);
     }
     assert(local == 2293760 && 3 * local * kNumLayers == 275251200);
+    // TP6 uneven 32-aligned QKV shard partition inside uniform wire_cols=320:
+    //   ranks 0..3: qr=224, kv=96 (320); ranks 4..5: qr=192, kv=64 (256)
+    assert(sharded::shard_qkv_wire_cols(6, kQLoraRank, kHeadDim) == 320);
+    assert(sharded::should_shard_qkv(6, 16, kQLoraRank, kHeadDim, true, true, false));
+    assert(!sharded::should_shard_qkv(6, 16, kQLoraRank, kHeadDim, true, true, true));
+    int qr_sum = 0, kv_sum = 0;
+    size_t qr_bytes_sum = 0, kv_bytes_sum = 0;
+    for (int r = 0; r < 6; ++r) {
+        const int ql = sharded::shard_qkv_qr_local(r, 6, kQLoraRank);
+        const int qo = sharded::shard_qkv_qr_offset(r, 6, kQLoraRank);
+        const int kl = sharded::shard_qkv_kv_local(r, 6, kHeadDim);
+        const int ko = sharded::shard_qkv_kv_offset(r, 6, kHeadDim);
+        assert((ql % 32) == 0 && (kl % 32) == 0 && ql + kl <= 320);
+        assert(qo == qr_sum && ko == kv_sum);
+        qr_sum += ql;
+        kv_sum += kl;
+        const auto qs = sharded::qkv_weight_span(r, kQLoraRank, kHiddenSize, kQLoraRank, 6);
+        const auto ks = sharded::qkv_weight_span(r, kHeadDim, kHiddenSize, kHeadDim, 6);
+        assert(qs.offset == size_t(qo) * kHiddenSize && qs.bytes == size_t(ql) * kHiddenSize);
+        assert(ks.offset == size_t(ko) * kHiddenSize && ks.bytes == size_t(kl) * kHiddenSize);
+        qr_bytes_sum += qs.bytes;
+        kv_bytes_sum += ks.bytes;
+    }
+    assert(qr_sum == kQLoraRank && kv_sum == kHeadDim);
+    assert(qr_bytes_sum == size_t(kQLoraRank) * kHiddenSize);
+    assert(kv_bytes_sum == size_t(kHeadDim) * kHiddenSize);
+    assert(!sharded::qkv_weight_span(6, kQLoraRank, kHiddenSize, kQLoraRank, 6).bytes);
 }
 
 static void test_accounting() {
