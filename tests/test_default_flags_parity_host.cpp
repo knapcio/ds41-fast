@@ -91,7 +91,7 @@ int main() {
     assert(ds41::decode_fused::dense_load_mode() == ds41::decode_fused::DenseLoad::Wide);
     assert(ds41::p37d::env_dspark_head_packed5() == true);
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
-    assert(ds41::c1_pipe::enabled() == true);
+    assert(ds41::c1_pipe::enabled() == false);
     assert(ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE")) == true);
     assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 4);
     assert(ds41::routing::env_hurdle({}).emit_q24 ==
@@ -132,8 +132,8 @@ int main() {
     assert(ds41::p37d::env_dspark_head_packed5() == false);
     setenv("DS41_INLINE_W2_SCALES", "0", 1);
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == false);
-    setenv("DS41_C1_GPU_PIPELINE", "0", 1);
-    assert(ds41::c1_pipe::enabled() == false);
+    setenv("DS41_C1_GPU_PIPELINE", "1", 1);
+    assert(ds41::c1_pipe::enabled() == true);
     setenv("DS41_C1_TREE_MAX_FORKS", "2", 1);
     assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 2);
     setenv("DS41_CED_P42D_FUSE_SHARED", "0", 1);

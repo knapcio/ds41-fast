@@ -113,7 +113,9 @@ int main() {
     test_deferred_commit();
     test_stream();
     unsetenv("DS41_C1_GPU_PIPELINE");
-    assert(flags(5, 100));
+    assert(!flags(5, 100));
+    setenv("DS41_C1_GPU_PIPELINE", "", 1);
+    assert(!flags(5, 100));
     setenv("DS41_C1_GPU_PIPELINE", "0", 1);
     assert(!flags(5, 100));
     unsetenv("DS41_C1_PIPE_ALLOW_DYNK");
