@@ -4733,6 +4733,131 @@ void test_rsag_pool_park_wake_and_shutdown() {
 
 } // namespace
 
+// ============================================================================
+// DS41_GLP_FUSED_AG: GLP `hc_fold_pre_engram` o_proj canonicalization across the
+// RS-AG dispatch threshold (M = 8 -> 9 rows of 5120).
+// On GLP layers the attention AllReduce output is consumed first by the GLP o_proj
+// kernel, which rounds every element to BF16 before ANY use. The test runs the same
+// 4-rank partials through the real proxy for ALLREDUCE_F32_1HOP and RS_F32_AG_BF16_2ROUND
+// and checks, on every rank: (1) the dispatcher picks FP32 for M <= 8 and RS-AG for
+// M >= 9 only when bf16_ag_exact is set, (2) BF16-RN(FP32 result) == BF16-AG result for
+// every element, and (3) a bit-faithful CPU model of the o_proj kernel (256 FMA chains,
+// warp shfl_down tree, 8-warp tree, `scale == 0` skip) gives identical rows for both.
+// ============================================================================
+inline float glp_canon_bf16(float v) noexcept { return bf16_to_float(float_to_bf16_rn(v)); }
+
+// CPU model of `ds41_glp_oproj_cached<5120>` / `ds41_glp_project_row_f32_bf16canon_impl`.
+std::vector<float> glp_oproj_row_model(const float* row, const float* dir, int H, float alpha) {
+    std::vector<float> val(static_cast<size_t>(H));
+    for (int h = 0; h < H; ++h) val[h] = glp_canon_bf16(row[h]);
+    float chain[256];
+    for (int t = 0; t < 256; ++t) {
+        float sum = 0.0f;
+        for (int h = t; h < H; h += 256) sum = std::fmaf(val[h], dir[h], sum);
+        chain[t] = sum;
+    }
+    auto warp_tree = [](float (&v)[32]) {
+        for (int off = 16; off > 0; off >>= 1) {
+            float nv[32];
+            for (int l = 0; l < 32; ++l) nv[l] = v[l] + ((l + off < 32) ? v[l + off] : v[l]);
+            std::memcpy(v, nv, sizeof(nv));
+        }
+        return v[0];
+    };
+    float warp_sums[8];
+    for (int w = 0; w < 8; ++w) {
+        float v[32];
+        for (int l = 0; l < 32; ++l) v[l] = chain[w * 32 + l];
+        warp_sums[w] = warp_tree(v);
+    }
+    float v2[32];
+    for (int l = 0; l < 32; ++l) v2[l] = (l < 8) ? warp_sums[l] : 0.0f;
+    const float dot = warp_tree(v2);
+    const float scale = -alpha * dot;
+    std::vector<float> out(static_cast<size_t>(H));
+    for (int h = 0; h < H; ++h) {
+        out[h] = (scale == 0.0f) ? val[h] : glp_canon_bf16(std::fmaf(scale, dir[h], val[h]));
+    }
+    return out;
+}
+
+void test_glp_ag_canonicalization_across_rsag_threshold() {
+    constexpr int H = 5120;
+    SimulatedCluster4 cl;
+    CHECK(cl.init(1u * 1024u * 1024u, 1u * 1024u * 1024u, 256u * 1024u), "GLP AG cluster init failed");
+
+    std::vector<float> dir(H);
+    double nrm = 0.0;
+    for (int h = 0; h < H; ++h) {
+        dir[h] = deterministic_f32(424242ull, 0, static_cast<size_t>(h) * 7u + 3u);
+        if (!std::isfinite(dir[h]) || std::fabs(dir[h]) > 1e6f) dir[h] = 0.5f;
+        nrm += static_cast<double>(dir[h]) * dir[h];
+    }
+    for (int h = 0; h < H; ++h) dir[h] = static_cast<float>(dir[h] / std::sqrt(nrm));
+
+    const RingDispatchConfig rcfg{true, true, 4, 512u * 5120u, 8u * 5120u + 1u, true, true};
+    for (int M : {1, 7, 8, 9, 16, 33}) {
+        const size_t n = static_cast<size_t>(M) * H;
+        const RingDispatchMode m_ag = select_ring_direct_mode(rcfg, n, /*bf16_ag_exact=*/true);
+        const RingDispatchMode m_fp = select_ring_direct_mode(rcfg, n, /*bf16_ag_exact=*/false);
+        CHECK(m_fp == RingDispatchMode::RING_ALLREDUCE_F32, "GLP AG: FP32 request must stay 1-hop M=%d", M);
+        CHECK(m_ag == (M >= 9 ? RingDispatchMode::RING_RS_F32_AG_BF16 : RingDispatchMode::RING_ALLREDUCE_F32),
+              "GLP AG: RS-AG dispatch threshold wrong at M=%d", M);
+
+        for (uint64_t seed : {91001ull, 91002ull}) {
+            const uint64_t sd = seed * 131ull + static_cast<uint64_t>(M);
+            std::array<std::vector<float>, 4> in;
+            for (int r = 0; r < 4; ++r) {
+                in[r].resize(n);
+                for (size_t i = 0; i < n; ++i) in[r][i] = deterministic_f32(sd, r, i);
+            }
+            std::array<std::array<std::vector<float>, 4>, 2> out; // [op][rank]
+            for (int op = 0; op < 2; ++op) {
+                const GpuDirectRingOp kind = op == 0 ? GpuDirectRingOp::ALLREDUCE_F32_1HOP
+                                                     : GpuDirectRingOp::RS_F32_AG_BF16_2ROUND;
+                std::array<uint64_t, 4> seqs{};
+                for (int r = 0; r < 4; ++r) {
+                    GpuDirectRingControl* ctrl = cl.allocs[r].control_host();
+                    const uint64_t next_seq = ctrl->gpu_seq_counter + 1ull;
+                    GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
+                    std::memcpy(slot.tx_buf, in[r].data(), n * sizeof(float));
+                    seqs[r] = ring_host_submit_slot(ctrl, kind, n, sizeof(float), kRingFlagDefault);
+                }
+                for (int r = 0; r < 4; ++r) {
+                    GpuDirectRingControl* ctrl = cl.allocs[r].control_host();
+                    CHECK(ring_host_wait_slot(ctrl, seqs[r]), "GLP AG wait failed op=%d rank=%d M=%d", op, r, M);
+                    const GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(seqs[r], ctrl->initial_seq)];
+                    out[op][r].resize(n);
+                    if (op == 0) ring_host_reduce4_f32(slot, r, out[op][r].data(), nullptr, n);
+                    else         ring_host_unpack_bf16ag(slot, r, out[op][r].data(), nullptr, n);
+                }
+            }
+            size_t raw_diff = 0; // without the BF16 canonicalization the two paths DO differ
+            for (size_t i = 0; i < n; ++i) raw_diff += f32_bits(out[0][0][i]) != f32_bits(out[1][0][i]);
+            CHECK(raw_diff > 0, "GLP AG: vacuous test, FP32 and BF16-AG outputs identical M=%d", M);
+            for (int r = 0; r < 4; ++r) {
+                size_t bad = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    bad += f32_bits(glp_canon_bf16(out[0][r][i])) != f32_bits(out[1][r][i]);
+                    bad += f32_bits(out[0][r][i]) != f32_bits(out[0][0][i]); // ranks agree on S
+                }
+                CHECK(bad == 0, "GLP AG: BF16-RN(FP32 1-hop) != BF16-AG on %zu elems rank=%d M=%d", bad, r, M);
+                for (int row : {0, M - 1}) {
+                    for (float alpha : {1.0f, 0.65f}) {
+                        const auto a = glp_oproj_row_model(out[0][r].data() + static_cast<size_t>(row) * H, dir.data(), H, alpha);
+                        const auto b = glp_oproj_row_model(out[1][r].data() + static_cast<size_t>(row) * H, dir.data(), H, alpha);
+                        size_t diff = 0;
+                        for (int h = 0; h < H; ++h) diff += f32_bits(a[h]) != f32_bits(b[h]);
+                        CHECK(diff == 0, "GLP AG: o_proj model differs on %zu elems rank=%d M=%d row=%d", diff, r, M, row);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("[PASS] GLP o_proj canonicalization: FP32 1-hop and RS-AG BF16 give identical o_proj input/output "
+                "on all 4 ranks, M = 1..33 across the M 8 -> 9 RS-AG threshold\n");
+}
+
 int main() {
     std::printf("=== ds41-fast Pass 6-Ring: GPU-Polled 1-Hop Direct-4 RoCE Ring Host Tests ===\n");
     test_allocator_and_layout();
@@ -4754,6 +4879,7 @@ int main() {
     test_pass15q_unified_wormhole_4wave_roce();
     test_ring4_native_allgather_and_pairwise_exact();
     test_rsag_pool_park_wake_and_shutdown();
+    test_glp_ag_canonicalization_across_rsag_threshold();
     flush_tl_checks();
     std::printf("ALL GPU DIRECT-4 RING HOST TESTS PASSED (%llu checks, 0 failures, 0 BIT DIFFERENCES)!\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));
