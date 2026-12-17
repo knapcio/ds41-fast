@@ -162,6 +162,8 @@ Some TP4-tuned paths stay off at TP6, and the engine uses the generic path inste
 
 On switched fabrics with DSCP-based lossless PFC (for example priority 3 on DSCP 26), add `DS41_RDMA_TRAFFIC_CLASS=106` to `DS41_ENV` so the RoCE QPs mark packets for the lossless traffic class instead of best-effort TC 0.
 
+Keep each rank's `engram_L*_rank<r>.bin` files on local NVMe rather than a network share (NFS reads stall prefill). Because each TP6 rank holds a smaller weight share (~54.5 GiB vs ~79 GiB at TP4), nodes retain ~17 GiB more free RAM and `DS41_ENGRAM_CACHE_MIB` can optionally be raised up to `16384`.
+
 ## Opt-in features
 
 Both features are off by default and cost nothing while off: `0 B` extra VRAM and `0` extra kernels. Turn them on at launch. They can be combined.

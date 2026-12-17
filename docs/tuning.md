@@ -6,14 +6,14 @@ Every promoted default remains overridable via its `DS41_*` environment variable
 
 ---
 
-## 1. Operational Settings (`scripts/cluster.conf.example`)
+## 1. Operational Settings (`scripts/cluster.conf.example` / `scripts/cluster_6x.conf.example`)
 
 These are the only settings normally configured per cluster:
 
 | Setting | Default in `cluster.conf.example` | Purpose |
 | :--- | :--- | :--- |
-| `DS41_HOSTS` | `(spark-01 spark-02 spark-03 spark-04)` | Four SSH aliases in rank order `0..3`. |
-| `DS41_PEERS` | `198.51.100.11..14:29610` | Four rank-ordered RoCEv2 IPv4:port endpoints (replace RFC 5737 placeholders before live launch). |
+| `DS41_HOSTS` | `(spark-01 spark-02 spark-03 spark-04)` | Four (TP4) or six (TP6, see `cluster_6x.conf.example`) SSH aliases in rank order `0..W-1`. |
+| `DS41_PEERS` | `198.51.100.11..14:29610` | Rank-ordered RoCEv2 IPv4:port endpoints, one per host (replace RFC 5737 placeholders before live launch). |
 | `DS41_VERBS` | `rocep1s0f0:3,roceP2p1s0f0:3` | Two RDMA devices sharing the first GID index. |
 | `DS41_PORT` | `8199` | Rank-0 HTTP loopback port (`127.0.0.1:<port>`). |
 | `DS41_MAX_SLOTS` | `64` | Maximum concurrent request slots (`1..64`). |
@@ -27,8 +27,8 @@ These are the only settings normally configured per cluster:
 
 | Variable | Value in `cluster.conf.example` | Library default (when unset) | Purpose |
 | :--- | :--- | :--- | :--- |
-| `DS41_SPEC_K` | `5` | `0` (target-only) | Enables 5-token DSpark speculative decoding in TP4 serving while keeping direct C-API / unit-test callers target-only unless opted in. |
-| `DS41_ENGRAM_CACHE_MIB` | `8192` | `auto` (launcher sets `8192`) | Requested per-rank Engram hot cache size in MiB (`auto` or `0..16384`), clamped by `DS41_ENGRAM_SAFETY_FLOOR_MIB`. |
+| `DS41_SPEC_K` | `5` | `0` (target-only) | Enables 5-token DSpark speculative decoding in TP4/TP6 serving while keeping direct C-API / unit-test callers target-only unless opted in. |
+| `DS41_ENGRAM_CACHE_MIB` | `8192` | `auto` (launcher sets `8192`) | Requested per-rank Engram hot cache size in MiB (`auto` or `0..16384`), clamped by `DS41_ENGRAM_SAFETY_FLOOR_MIB`. On TP6, extra free RAM per node allows raising this up to `16384`. |
 | `DS41_DRIVER_BURST_CAP_US` | `12000` | `5000` | Frontend request-arrival burst coalescing window in microseconds (`front/src/main.rs`). |
 
 ---
