@@ -164,15 +164,19 @@ int main() {
     CHECK_TRUE(dev.major == 12 && dev.minor == 1, "requires sm_121a");
     CHECK_TRUE(!w::env_p24d_mtile_reuse() && w::env_w1w3_p24d_ws_mode() == -1,
                "unset DS41_P24D_MTILE_REUSE and DS41_W1W3_P24D_WS");
+    CHECK_TRUE(w::env_w1w3_p24d_grp() == 1, "unset DS41_W1W3_P24D_GRP");
     w::init_prefill_w1w3_p24d_kernel_attributes();
     for (bool skew : {false, true}) {
         check_scan<false>(2048, 2064, skew);
         check_scan<true>(9344, 7040, skew);
         check_scan<true>(131, 135, skew);
-        w1w3(4112, skew, false, true, 2048);
-        w1w3(4117, skew, false, true, 2048, W1W3Variant::MixedWaves);
+        w1w3(4112, skew, false, true, 2048, W1W3Variant::PlainSized);
+        w1w3(4117, skew, false, true, 2048, W1W3Variant::MixedSized);
     }
-    w1w3(4608, false, false, true, 2304);
+    w1w3(4608, false, false, true, 2304, W1W3Variant::PlainSized);
+    // Cover the unsized queue with both the 384T and WS (16330) kernels.
+    for (int m : {4117, 8212, 16330})
+        w1w3(m, true, false, false, 0, W1W3Variant::MixedM96);
     w1w3(16384, true, false, true, 9344, W1W3Variant::Prime);
     check_w2(4112, 2048, 0, true, false);
     check_w2(9344, 0, 0, false, false);
