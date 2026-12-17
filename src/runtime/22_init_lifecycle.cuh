@@ -785,6 +785,10 @@ bool Ds41Tp4Runtime::init(
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  false>,               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, true>,                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  true>,                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, false, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  false, false, false, P24aRawTx, false, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, true,  false, false, P24aRawTx, false, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  true,  false, false, P24aRawTx, false, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p15l_ldmat_kernel<96, 192, false>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                ds41_w1w3_p15l_smem_bytes<96, 192, false>());

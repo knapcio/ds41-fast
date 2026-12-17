@@ -1543,9 +1543,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 M, H, I_rank, a4_m_tile, lw.experts.tma_w2_valid,
                 ds41::prefill_moe_tma::env_moe_tma_w2_mode(),
                 reinterpret_cast<uintptr_t>(d_moe_act_fp8_));
-            const bool use_p24a_sb = (!use_ced_w2_p18b && a4_m_tile == 128 && I_rank == 576) &&
+            const bool use_p24a_sb = (!use_ced_w2_p18b && a4_m_tile == 128 && (I_rank == 576 || I_rank == 384)) &&
                                      ds41::prefill_p24a::env_w2_p24a_enabled() && !use_tma_w2_sb;
-            // Both fused prefixes require the same aligned, in-band K576 FP8 inputs.
+            // Both fused prefixes require the same aligned, in-band K576/K384 FP8 inputs.
             const bool can_fuse_sh = ds41::prefill_p24a::can_use_w2_p24a_fused_shared(
                 use_ced_w2_p24b || use_p24a_sb,
                 use_ced_w2_p24b ? ds41::ced_w2_p24b::env_p42d_fuse_shared()
@@ -1555,7 +1555,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 reinterpret_cast<uintptr_t>(d_shared_act_fp8_), reinterpret_cast<uintptr_t>(d_shared_act_sc_),
                 reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
                 reinterpret_cast<uintptr_t>(lw.shared_w2.scale));
-            const bool use_p24a_fused_sh = !use_ced_w2_p24b && can_fuse_sh;
+            const bool use_p24a_fused_sh = !use_ced_w2_p24b && can_fuse_sh && (I_shared == I_rank);
             const bool use_p42d_fused_sh = use_ced_w2_p24b && can_fuse_sh;
             if (sp_cyclic4 && ds41::pp_prof::env_pp_profile_level() >= 2) {
                 std::fprintf(stderr, "[ds41_pp_xray] rank=%d L=%d cyclic4 M=%d hybrid_w1w3=%d "
@@ -1734,44 +1734,39 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         if (use_p16b_discard) launch_p16b(std::integral_constant<int, 64>{}, std::true_type{});
                         else                  launch_p16b(std::integral_constant<int, 64>{}, std::false_type{});
                     } else if (use_p24a_sb) {
+                        auto launch_p24a = [&](auto disc_tag, auto fuse_tag) {
+                            constexpr bool DISC = decltype(disc_tag)::value;
+                            constexpr bool FUSE = decltype(fuse_tag)::value;
+                            auto run_k = [&](auto k_tag) {
+                                constexpr int KD = decltype(k_tag)::value;
+                                if constexpr (FUSE) {
+                                    rt_prefill_moe_w2_p24a_kernel<DISC, true, false, false, P24aRawTx, false, KD><<<band_sm, 512, 65536, stream_>>>(
+                                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                        d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                        nullptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                        H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, false, cur_nt,
+                                        ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
+                                        d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2.weight, lw.shared_w2.scale, M);
+                                } else {
+                                    rt_prefill_moe_w2_p24a_kernel<DISC, false, false, false, P24aRawTx, false, KD><<<band_sm, 512, 65536, stream_>>>(
+                                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                        d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                        sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                        H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
+                                        ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off);
+                                }
+                            };
+                            if (I_rank == 384) run_k(std::integral_constant<int, 384>{});
+                            else               run_k(std::integral_constant<int, 576>{});
+                        };
                         if (use_p16b_discard) {
-                            if (use_p24a_fused_sh) {
-                                rt_prefill_moe_w2_p24a_kernel<true, true><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    nullptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, false, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
-                                    d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2.weight, lw.shared_w2.scale, M);
-                            } else {
-                                rt_prefill_moe_w2_p24a_kernel<true, false><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off);
-                            }
+                            if (use_p24a_fused_sh) launch_p24a(std::true_type{}, std::true_type{});
+                            else                   launch_p24a(std::true_type{}, std::false_type{});
                         } else {
-                            if (use_p24a_fused_sh) {
-                                rt_prefill_moe_w2_p24a_kernel<false, true><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    nullptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, false, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
-                                    d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2.weight, lw.shared_w2.scale, M);
-                            } else {
-                                rt_prefill_moe_w2_p24a_kernel<false, false><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off);
-                            }
+                            if (use_p24a_fused_sh) launch_p24a(std::false_type{}, std::true_type{});
+                            else                   launch_p24a(std::false_type{}, std::false_type{});
                         }
                     } else {
                         if (use_p16b_discard) {
