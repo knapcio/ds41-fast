@@ -2284,16 +2284,25 @@ private:
                enc_cqsp64_layers_[static_cast<size_t>(layer_id)].ready;
     }
     bool enc_cqsp64_index_group_ready(int index_source_layer) const noexcept {
-        if (!enc_cqsp64_enabled_) return false;
-        int end_l = -1;
-        if (index_source_layer == 2)       end_l = 7;
-        else if (index_source_layer == 8)  end_l = 13;
-        else if (index_source_layer == 14) end_l = 19;
-        else return false;
-        for (int cl = index_source_layer; cl <= end_l; ++cl) {
-            if (!enc_cqsp64_layer_ready(cl)) return false;
+        if (enc_cqsp64_enabled_ && (index_source_layer == 2 || index_source_layer == 8 || index_source_layer == 14)) {
+            const int end_l = (index_source_layer == 2) ? 7 : ((index_source_layer == 8) ? 13 : 19);
+            for (int cl = index_source_layer; cl <= end_l; ++cl) {
+                if (!enc_cqsp64_layer_ready(cl)) return false;
+            }
+            return true;
         }
-        return true;
+        // TP6 Block-SP decoder CQSP-64: CED crops only at L={24,28,32,36}, so each 4-layer group
+        // [20..23], [24..27], [28..31], [32..35] shares identical M and sp_ro across all 4 layers.
+        if (weights_ && weights_->world_size() == 6 && dec_cqsp64_enabled_ &&
+            (index_source_layer == 20 || index_source_layer == 24 ||
+             index_source_layer == 28 || index_source_layer == 32)) {
+            const int end_l = index_source_layer + 3;
+            for (int cl = index_source_layer; cl <= end_l; ++cl) {
+                if (!dec_cqsp64_layer_ready(cl)) return false;
+            }
+            return true;
+        }
+        return false;
     }
 
     const Ds41ModelWeights* weights_ = nullptr;

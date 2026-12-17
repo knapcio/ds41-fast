@@ -954,8 +954,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
         }
         if (next_lw.wq_b.valid()) {
+            const int H_off_next = ds41::attn_head_offset_for_rank(R, weights_->world_size());
             const int wqb_rows = next_lw.attn_sharded_in_pack ? next_lw.wq_b.rows : (H_local * kHeadDim);
-            const int wqb_off  = next_lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_off  = next_lw.attn_sharded_in_pack ? 0 : (H_off_next * kHeadDim);
             if (wqb_off + wqb_rows <= next_lw.wq_b.rows) {
                 const void* z2b_ptr = nullptr;
                 size_t      z2b_bytes = 0u;

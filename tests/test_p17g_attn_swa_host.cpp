@@ -87,6 +87,21 @@ static void test_head_split_env_and_dispatch() {
     REQUIRE(select_decode_attn_heads_per_cta(6, 16, 1, 0, 2048, HeadSplitMode::Force8)  == 8);
     REQUIRE(select_decode_attn_heads_per_cta(6, 16, 1, 0, 2048, HeadSplitMode::Force4)  == 4);
 
+    // 8-head TP6 ranks (ranks 2..5): always divides 8 evenly (4 or 8), Force16 clamps to 8
+    for (int M : {1, 2, 4, 6, 8, 12, 16, 32, 64}) {
+        for (int splits : {1, 3, 4, 6}) {
+            for (int ratio : {0, 1, 2}) {
+                const int hpc = select_decode_attn_heads_per_cta(M, 8, splits, ratio, 2048, HeadSplitMode::Auto);
+                REQUIRE(hpc == 4 || hpc == 8);
+                REQUIRE((8 % hpc) == 0);
+                if (M > 12) REQUIRE(hpc == 8);
+            }
+        }
+    }
+    REQUIRE(select_decode_attn_heads_per_cta(6, 8, 1, 0, 2048, HeadSplitMode::Force16) == 8);
+    REQUIRE(select_decode_attn_heads_per_cta(6, 8, 1, 0, 2048, HeadSplitMode::Force8)  == 8);
+    REQUIRE(select_decode_attn_heads_per_cta(6, 8, 1, 0, 2048, HeadSplitMode::Force4)  == 4);
+
     // SMEM budgets fit cleanly within GB10 2-CTA/SM (<= 49 KiB = 50,176 B) with disjoint tails for 8 and 4
     REQUIRE(decode_attn_smem_bytes(16) == 50176u);
     REQUIRE(decode_attn_smem_bytes(8)  == 41856u);

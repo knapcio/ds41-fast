@@ -137,7 +137,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     const int cqsp64_max_m_alloc = ((cfg_.max_batch_tokens + W - 1) / W) * W + std::max(4, W);
     const bool use_enc_cqsp64 =
         sp_active && (!sp_cyclic4) && (M_q == M) && ds41::is_distributed_tp_world_size(W) && env_enc_cqsp64() &&
-        enc_cqsp64_layer_ready(layer_id) &&
+        (enc_cqsp64_layer_ready(layer_id) ||
+         (W == 6 && ds41::prefill_cqsp64::env_dec_cqsp64_enabled() && dec_cqsp64_layer_ready(layer_id))) &&
         ds41::prefill_cqsp64::cqsp64_scratch_fits(M_sp_stride, M_sp_stride, cqsp64_max_m_alloc, W) &&
         (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0) &&
         !(env_batch_invariant_exact() > 0 && !force_prefill_kernels && M <= 1024);
@@ -1517,7 +1518,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         (M >= 1 && M <= kDecodeGraphMaxM) && (M_q >= 1 && M_q <= kDecodeGraphMaxM);
     const bool use_lctx_flash_decode =
         (lctx_flash_binv || lctx_flash_fast) &&
-        ((H_local & 15) == 0) && env_longctx_opt() &&
+        ((H_local & 7) == 0) && env_longctx_opt() &&
         (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0);
     const bool use_cqsp_v2 =
         (!use_lctx_flash_decode) && ((H_local & 7) == 0) &&

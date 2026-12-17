@@ -12,6 +12,7 @@ DS41_ENGRAM_SAFETY_FLOOR_MIB=4096
 DS41_MIN_FREE_MIB=3072
 DS41_PREBOOT_COMPACT=1
 
-# Operational overrides (see docs/tuning.md for built-in defaults and advanced knobs).
+# Operational overrides (see docs/tuning.md and docs/running.md for built-in defaults and knobs).
+# On switches with DSCP-based lossless PFC (e.g. priority 3 -> DSCP 26), add DS41_RDMA_TRAFFIC_CLASS=106.
 # Keep the array on one line.
 DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000)

@@ -943,10 +943,11 @@ bool Ds41Tp4Runtime::init(
     // Pass 15N: Optional 0-ULP Z2B-MXFP8 decode bridge (fail-closed: honors 8192 MiB RAM floor
     // & runs zero-scratch GPU 0-bit-diff round-trip verification; falls back to raw FP8 on any error).
     {
+        const int rank_o_mid_local_dim = ds41::attn_o_groups_for_rank(weights_->rank(), W) * kOLoraRank;
         const auto zcfg = ds41::z2b::Z2bRuntimeConfig::from_env(min_free_ram_mib_);
         auto* zb = new ds41::z2b::RuntimeBridge();
         if (zb->init_from_runtime_weights(
-                *weights_, cfg_, H, o_mid_local_dim,
+                *weights_, cfg_, H, rank_o_mid_local_dim,
                 kIndexHeads * kIndexHeadDim, kQLoraRank,
                 [](int L) noexcept { return is_index_source_layer(L); },
                 stream_, zcfg)) {

@@ -473,7 +473,8 @@ inline bool can_use_local_pair_comp_kv_any_m(
     bool has_spec_snapshot,
     bool has_active_fork
 ) noexcept {
-    if (!shard_kv || !ds41::is_distributed_tp_world_size(world_size) || ratio != 2) return false;
+    // LocalPairAnyMPlan and rt_prefill_csa2_scatter_356b_any_m_kernel are 4-rank specific.
+    if (!shard_kv || world_size != ds41::kWorldSize || ratio != 2) return false;
     if (M < 16 || M_sp_stride < 4 || (3 * M_sp_stride) >= M) return false;
     if (!h_slot_ids || !h_positions || has_spec_snapshot || has_active_fork) return false;
     const int s0 = h_slot_ids[0];
