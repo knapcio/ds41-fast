@@ -47,7 +47,7 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | Piggyback CDFP-16 W2 Direct-MR codec (opt-in `1`). |
 | `DS41_SPEC_MEM` | `0` | Persistent NVMe speculative memory (opt-in `1`). |
 | `DS41_PREFIX_PARK` | `0` | Prefix KV parking across requests (opt-in `1`). |
-| `DS41_GLP_FUSED` | `0` | With `--glp`: bit-exact fused GLP fold at the FFN→next-layer boundary, multi-CTA deferred rsqrt, and the BF16 attention all-gather (opt-in `1`). `DS41_GLP_FUSED_FFN=0` / `DS41_GLP_FUSED_AG=0` turn one part off. No effect without `--glp`. |
+| `DS41_GLP_FUSED` | `0` | Opt-in `1`. Acts only with a `--glp` vector whose hook point is `hc_fold_pre_engram` and alpha > 0; otherwise no effect. Bit-exact fused GLP fold at the FFN→next-layer boundary, multi-CTA deferred rsqrt, and BF16-AG attention AllReduce on steered layers. BF16-AG is exact there only because the GLP `o_proj` kernel rounds every input element to BF16 before use; without this flag steered layers keep the FP32 AllReduce. `DS41_GLP_FUSED_FFN=0` / `DS41_GLP_FUSED_AG=0` turn one part off. The effective switches are part of the startup agreement, so all four ranks must use the same values. |
 
 ### Decode Kernel & Pipeline Defaults
 

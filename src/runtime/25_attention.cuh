@@ -2236,8 +2236,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         return true;
     }
     if (skip_allreduce) return true;
-    // Consumer (`rt_mhc_post_update*`) immediately rounds `d_attn_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact
-    // (unless GLP `hc_fold_pre_engram` companion o_proj hook consumes `d_attn_out` before post-update -> require_fp32!).
+    // Consumer (`rt_mhc_post_update*`) immediately rounds `d_attn_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact.
+    // GLP `hc_fold_pre_engram` layers: the companion o_proj kernel reads `d_attn_out` first, but it also rounds every
+    // element to BF16 before any use, so BF16-AG stays exact. FP32 is forced there only while DS41_GLP_FUSED_AG is off
+    // (`glp_ar_fp32`); the effective switch is part of the startup agreement digest.
     ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
         &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
     return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_q) * kHiddenSize, err_out, /*bf16_ag_exact=*/!glp_ar_fp32);
