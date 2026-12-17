@@ -201,6 +201,14 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
                 return DS41_ERR_INTERNAL;
             }
+            if ((static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagResume) != 0u) {
+                // DS41_PREFIX_RESUME: child slot = reset_slot_id, positions = {replay_start, keep_len, donor}.
+                if (positions.size() < 3u ||
+                    !apply_prefix_resume_locked(engine, reset_slot_id, positions[2], positions[0], positions[1])) {
+                    return DS41_ERR_INTERNAL;
+                }
+                return DS41_OK;
+            }
             const int32_t ckpt_id = spec_k_cmd;
             const int32_t new_len = positions.empty() ? 0 : positions[0];
             if (reset_slot_id < 0 || static_cast<size_t>(reset_slot_id) >= engine->slot_checkpoints.size() ||

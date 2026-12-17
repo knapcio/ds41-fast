@@ -128,7 +128,69 @@ bool Ds41Tp4Runtime::run_engram_layer(
     return check_cuda(cudaGetLastError(), "run_engram_layer", err_out);
 }
 
+// DS41_PREFIX_RESUME wrapper: for every slot with an armed resume redirect that this batch
+// writes below its keep_len, swap that slot's page-table entries for [replay_start, keep_len)
+// to its sink page around the write (all writers below address pages through
+// d_page_tables() on stream_), then restore them before any reader runs. A redirect
+// disarms once its slot's seq_len reached keep_len (first replay chunk done).
+// Zero work when nothing is armed (the default and DS41_PREFIX_RESUME=0).
 bool Ds41Tp4Runtime::run_kv_source_write(
+    int layer_id,
+    const int32_t* h_slot_ids,
+    const int32_t* h_positions,
+    int M,
+    const __nv_bfloat16* d_x_in,
+    std::string* err_out,
+    bool sp_active,
+    cudaStream_t comm_s
+) {
+    if (kv_pool_.resume_redirects_armed() <= 0) {
+        return run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s);
+    }
+    for (int sl = 0; sl < kv_pool_.max_slots(); ++sl) {
+        if (kv_pool_.resume_redirect_armed(sl) && kv_pool_.slot_seq_len(sl) >= kv_pool_.resume_redirect_keep(sl)) {
+            kv_pool_.disarm_resume_redirect(sl);
+        }
+    }
+    const int src_idx = kv_source_index_for_layer(layer_id);
+    int touched[4] = {-1, -1, -1, -1};
+    int n_touched = 0;
+    if (kv_pool_.resume_redirects_armed() > 0 && compress_ratio_for_layer(layer_id) > 0 && src_idx >= 0 &&
+        is_kv_source_layer(layer_id)) {
+        for (int m = 0; m < M; ++m) {
+            const int sl = h_slot_ids[m];
+            if (!kv_pool_.resume_redirect_armed(sl) ||
+                h_positions[m] < kv_pool_.resume_redirect_start(sl) ||
+                h_positions[m] >= kv_pool_.resume_redirect_keep(sl)) {
+                continue;
+            }
+            bool seen = false;
+            for (int t = 0; t < n_touched; ++t) seen = seen || (touched[t] == sl);
+            if (seen) continue;
+            if (n_touched == 4) {
+                if (err_out) *err_out = "prefix resume: more than 4 redirected slots in one batch";
+                return false;
+            }
+            touched[n_touched++] = sl;
+        }
+    }
+    for (int t = 0; t < n_touched; ++t) {
+        if (!kv_pool_.apply_resume_redirect(touched[t], src_idx, /*to_sink=*/true, stream_)) {
+            if (err_out) *err_out = "prefix resume: redirect to sink failed";
+            return false;
+        }
+    }
+    const bool ok = run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s);
+    for (int t = 0; t < n_touched; ++t) {
+        if (!kv_pool_.apply_resume_redirect(touched[t], src_idx, /*to_sink=*/false, stream_)) {
+            if (err_out) *err_out = "prefix resume: redirect restore failed";
+            return false;
+        }
+    }
+    return ok;
+}
+
+bool Ds41Tp4Runtime::run_kv_source_write_impl(
     int layer_id,
     const int32_t* h_slot_ids,
     const int32_t* h_positions,

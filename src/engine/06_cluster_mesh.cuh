@@ -2234,14 +2234,22 @@ public:
         return broadcast_ctrl_packet(&hdr, sizeof(hdr));
     }
 
-    bool broadcast_adopt_parked(int32_t slot_id, int32_t ckpt_id, int32_t new_len) {
+    // DS41_PREFIX_RESUME: `ckpt_id` carries ds41::prefix_resume::kAdoptFlagResume, `slot_id` is
+    // the child slot and the payload is int32 {new_len = replay_start, keep_len, donor_slot}.
+    bool broadcast_adopt_parked(int32_t slot_id, int32_t ckpt_id, int32_t new_len,
+                                int32_t keep_len = -1, int32_t donor_slot = -1) {
         if (!is_active() || rank_ != 0) return true;
         if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
+        const bool resume = (static_cast<uint32_t>(ckpt_id) & ds41::prefix_resume::kAdoptFlagResume) != 0u;
         StepCmdHeader hdr{kCtrlMagic, CMD_ADOPT_PARKED,
                           static_cast<uint32_t>(slot_id), static_cast<uint32_t>(ckpt_id), 0u};
-        tx_cmd_buf_.resize(sizeof(hdr) + sizeof(int32_t));
+        const int32_t extra[2] = {keep_len, donor_slot};
+        tx_cmd_buf_.resize(sizeof(hdr) + sizeof(int32_t) + (resume ? sizeof(extra) : 0u));
         std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
         std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), &new_len, sizeof(int32_t));
+        if (resume) {
+            std::memcpy(tx_cmd_buf_.data() + sizeof(hdr) + sizeof(int32_t), extra, sizeof(extra));
+        }
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size());
     }
 
@@ -2487,6 +2495,15 @@ public:
                 return WorkerPollStatus::Error;
             }
             out_positions.assign(1u, new_len);
+            if ((hdr.flags & ds41::prefix_resume::kAdoptFlagResume) != 0u) {
+                int32_t extra[2] = {0, -1}; // keep_len, donor_slot
+                if (!reader.read_exact(extra, sizeof(extra))) {
+                    poisoned_ = true;
+                    return WorkerPollStatus::Error;
+                }
+                out_positions.push_back(extra[0]);
+                out_positions.push_back(extra[1]);
+            }
             return WorkerPollStatus::CmdAdoptParked;
         }
         if (hdr.op == CMD_EVICT_PARKED) {

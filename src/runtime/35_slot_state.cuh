@@ -234,6 +234,75 @@ bool Ds41Tp4Runtime::restore_slot_state(
     return check_cuda(cudaStreamSynchronize(stream_), "sync restore_slot_state", err_out);
 }
 
+// DS41_PREFIX_RESUME (include/ds41_prefix_resume.hpp): turn a slot that holds exactly
+// keep_len positions of shared donor pages (Ds41KvPool::share_prefix_pages) into the start
+// state of a cone replay. Afterwards the slot holds exactly:
+//   - compressed KV + index entries [0, keep_len) of all 4 sources (donor pages, read-only),
+//   - zeroed SWA rings for all layers and empty 2:1 carries (as after a reset),
+//   - seq_len = replay_start, no DSpark window, no spec snapshot, no fork,
+//   - an armed redirect that keeps writes for [replay_start, keep_len) off the
+//     donor pages until the first replay chunk has completed.
+// Every rank executes this with identical arguments (rank 0 decides, CMD_ADOPT_PARKED).
+bool Ds41Tp4Runtime::arm_prefix_resume(
+    int slot_id,
+    int replay_start,
+    int keep_len,
+    std::string* err_out
+) {
+    if (!initialized_ || slot_id < 0 || slot_id >= cfg_.max_slots) {
+        if (err_out) *err_out = "Invalid runtime/slot_id in arm_prefix_resume";
+        return false;
+    }
+    if (replay_start < 128 || keep_len <= replay_start || (replay_start % 128) != 0 || (keep_len % 128) != 0 ||
+        keep_len != kv_pool_.slot_seq_len(slot_id)) {
+        if (err_out) *err_out = "Invalid replay window in arm_prefix_resume";
+        return false;
+    }
+    if (kv_pool_.has_active_fork()) {
+        if (err_out) *err_out = "arm_prefix_resume with an active fork";
+        return false;
+    }
+    if (has_pending_dspark_seed()) {
+        if (!flush_pending_dspark_seed(err_out)) return false;
+    }
+    if (auto* ps = h_c1_) ps->discard();
+
+    // 1. Drop compressed pages past keep_len (comp_len = keep_len / ratio per source).
+    if (!kv_pool_.truncate_slot(slot_id, keep_len, stream_, /*device_committed=*/true)) {
+        if (err_out) *err_out = "truncate_slot failed in arm_prefix_resume";
+        return false;
+    }
+    for (int src = 0; src < kNumKvSources; ++src) {
+        if (kv_pool_.slot_comp_len(slot_id, src) != keep_len / kKvCompressRatios[src]) {
+            if (err_out) *err_out = "comp_len mismatch in arm_prefix_resume";
+            return false;
+        }
+    }
+    kv_pool_.set_slot_seq_len(slot_id, replay_start);
+
+    // 2. Zero all 40 SWA rings and the 2:1 carries of this slot (carry_pos = -1).
+    const size_t ring_elems = static_cast<size_t>(kv_pool_.num_layers()) * kSwaWindow * kHeadDim;
+    const size_t carry_elems = static_cast<size_t>(3 * kHeadDim);
+    if (!check_cuda(cudaMemsetAsync(kv_pool_.d_win_ring() + static_cast<size_t>(slot_id) * ring_elems, 0,
+                                    ring_elems * sizeof(uint16_t), stream_), "resume zero ring", err_out) ||
+        !check_cuda(cudaMemsetAsync(kv_pool_.d_carry_ckv() + static_cast<size_t>(slot_id) * carry_elems, 0,
+                                    carry_elems * sizeof(float), stream_), "resume zero carry_ckv", err_out) ||
+        !check_cuda(cudaMemsetAsync(kv_pool_.d_carry_cscore() + static_cast<size_t>(slot_id) * carry_elems, 0,
+                                    carry_elems * sizeof(float), stream_), "resume zero carry_cscore", err_out) ||
+        !check_cuda(cudaMemsetAsync(kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u, 0xFF,
+                                    3u * sizeof(int32_t), stream_), "resume reset carry_pos", err_out)) {
+        return false;
+    }
+    reset_dspark_window_slot(slot_id);
+
+    // 3. Arm the write redirect (synchronizes the stream before uploading page ids).
+    if (!kv_pool_.arm_resume_redirect(slot_id, replay_start, keep_len)) {
+        if (err_out) *err_out = "arm_resume_redirect failed";
+        return false;
+    }
+    return check_cuda(cudaStreamSynchronize(stream_), "sync arm_prefix_resume", err_out);
+}
+
 bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
     int slot_id,
     int32_t position,

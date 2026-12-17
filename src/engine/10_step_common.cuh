@@ -512,6 +512,9 @@ inline bool reset_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
     clear_slot_checkpoints_locked(engine, slot_id);
     (void)engine->parked_mgr.evict_slot(slot_id);
     engine->slot_history[static_cast<size_t>(slot_id)].clear();
+    if (static_cast<size_t>(slot_id) < engine->slot_resume_prov.size()) {
+        engine->slot_resume_prov[static_cast<size_t>(slot_id)].reset();
+    }
     engine->slot_in_use[static_cast<size_t>(slot_id)] = 0u;
     return true;
 }
@@ -588,8 +591,100 @@ inline bool adopt_parked_slot_lockstep_locked(
             ck.invalidate();
         }
     }
+    if (static_cast<size_t>(slot_id) < engine->slot_resume_prov.size()) {
+        engine->slot_resume_prov[static_cast<size_t>(slot_id)].adopt_checkpoint(new_len);
+    }
     (void)engine->parked_mgr.adopt_slot(slot_id);
     engine->slot_in_use[static_cast<size_t>(slot_id)] = 1u;
+    return true;
+}
+
+// DS41_PREFIX_RESUME: rank-local part of a resume, identical on every rank (rank 0 via
+// resume_child_from_parked_lockstep_locked, workers via CMD_ADOPT_PARKED with
+// ds41::prefix_resume::kAdoptFlagResume). The donor stays parked and untouched: the empty child
+// slot gets reference-counted read-only copies of the donor's page-table entries for
+// [0, keep_len), its own zeroed rings/carries, and the donor's Engram token history [0, replay_start).
+// On failure the caller resets the child (which drops the page references).
+inline bool apply_prefix_resume_locked(
+    ds41_engine_t* engine,
+    int32_t child_slot,
+    int32_t donor_slot,
+    int32_t replay_start,
+    int32_t keep_len
+) {
+    if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return false;
+    const size_t n_slots = engine->slot_checkpoints.size();
+    if (child_slot < 0 || donor_slot < 0 || child_slot == donor_slot ||
+        static_cast<size_t>(child_slot) >= n_slots || static_cast<size_t>(donor_slot) >= n_slots) {
+        return false;
+    }
+    const auto& dhist = engine->slot_history[static_cast<size_t>(donor_slot)];
+    if (replay_start <= 0 || keep_len <= replay_start || dhist.size() < static_cast<size_t>(keep_len)) return false;
+    if (!engine->tp4_runtime.kv_pool().share_prefix_pages(child_slot, donor_slot, keep_len)) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u share_prefix_pages(child=%d, donor=%d, w=%d) failed\n",
+                     engine->cfg.rank, child_slot, donor_slot, keep_len);
+        return false;
+    }
+    std::string rerr;
+    if (!engine->tp4_runtime.arm_prefix_resume(child_slot, replay_start, keep_len, &rerr)) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u arm_prefix_resume(slot=%d, s=%d, w=%d) failed: %s\n",
+                     engine->cfg.rank, child_slot, replay_start, keep_len, rerr.c_str());
+        return false;
+    }
+    auto& hist = engine->slot_history[static_cast<size_t>(child_slot)];
+    hist.assign(dhist.begin(), dhist.begin() + replay_start);
+    if (engine->tp4_runtime.hfd_enabled()) {
+        (void)engine->tp4_runtime.reset_hfd_slot(child_slot);
+        if (hist.size() >= 2u) {
+            (void)engine->tp4_runtime.prime_hfd_slot(child_slot, hist.data(), static_cast<int32_t>(hist.size()));
+        }
+    }
+    clear_slot_checkpoints_locked(engine, child_slot);
+    return true;
+}
+
+// Rank 0: broadcast + local resume of the freshly allocated `child_slot` from parked `donor_slot`.
+// The donor is NOT consumed (stays parked, keeps its checkpoints, LRU tick unchanged).
+inline bool resume_child_from_parked_lockstep_locked(
+    ds41_engine_t* engine,
+    int32_t child_slot,
+    int32_t donor_slot,
+    const ds41::prefix_resume::Plan& plan
+) {
+    if (!plan.found) return false;
+    if (engine->cluster.is_active() && engine->cfg.rank == 0) {
+        if (!engine->cluster.broadcast_adopt_parked(
+                child_slot, static_cast<int32_t>(ds41::prefix_resume::kAdoptFlagResume),
+                plan.replay_start, plan.keep_len, donor_slot)) {
+            return false;
+        }
+    }
+    if (!apply_prefix_resume_locked(engine, child_slot, donor_slot, plan.replay_start, plan.keep_len)) return false;
+    if (engine->tage_ras) {
+        auto& hist = engine->slot_history[static_cast<size_t>(child_slot)];
+        engine->tage_ras->reset_slot(child_slot);
+        if (!hist.empty()) engine->tage_ras->on_tokens_committed(child_slot, hist.data(), hist.size());
+    }
+    // Child provenance (see include/ds41_prefix_resume.hpp), derived from the donor's:
+    //   strict: level 1 replays the cold chunk [s, s+C) with donor entries [0, w) and exact
+    //           rows writing [w, s+C), so [0, s+C) is strict; level 2 keeps only the donor's
+    //           strict prefix below s and freezes.
+    //   relaxed: donor entries [0, w); the replay chunks extend it from there.
+    if (static_cast<size_t>(child_slot) < engine->slot_resume_prov.size() &&
+        static_cast<size_t>(donor_slot) < engine->slot_resume_prov.size()) {
+        auto pv = engine->slot_resume_prov[static_cast<size_t>(donor_slot)];
+        const int32_t C = engine->max_prefill_chunk;
+        if (plan.level == ds41::prefix_resume::kLevelStrict) {
+            pv.strict_end = plan.replay_start + C;
+            pv.strict_chunk = C;
+            pv.strict_frozen = false;
+        } else {
+            pv.strict_end = std::min(pv.strict_end, ds41::prefix_resume::floor_to(plan.replay_start, std::max(1, C)));
+            pv.strict_frozen = true;
+        }
+        pv.relaxed_end = std::min(pv.relaxed_end, plan.keep_len);
+        engine->slot_resume_prov[static_cast<size_t>(child_slot)] = pv;
+    }
     return true;
 }
 
@@ -607,6 +702,9 @@ inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slo
     clear_slot_checkpoints_locked(engine, slot_id);
     (void)engine->parked_mgr.evict_slot(slot_id);
     engine->slot_history[static_cast<size_t>(slot_id)].clear();
+    if (static_cast<size_t>(slot_id) < engine->slot_resume_prov.size()) {
+        engine->slot_resume_prov[static_cast<size_t>(slot_id)].reset();
+    }
     engine->slot_in_use[static_cast<size_t>(slot_id)] = 0u;
     return true;
 }

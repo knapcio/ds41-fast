@@ -72,6 +72,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->slot_in_use.assign(cfg->max_slots, 0u);
         eng->slot_history.resize(cfg->max_slots);
         eng->slot_checkpoints.resize(cfg->max_slots);
+        eng->slot_resume_prov.assign(cfg->max_slots, ds41::prefix_resume::Provenance{});
 
         if (const char* cd = std::getenv("DS41_COPY_DRAFT")) {
             eng->copy_draft_enabled = (std::atoi(cd) != 0);
@@ -163,6 +164,20 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (parsed >= 1) eng->parked_mgr = ds41::ParkedSlotPrefixManager(parsed);
         }
         eng->parked_mgr.set_cache_namespace_id(eng->cache_namespace_id);
+        // DS41_PREFIX_RESUME needs DS41_PREFIX_PARK=1 and the CED prefill (its cone and
+        // chunk signatures assume the L20 trapezoid); any other setting keeps it off.
+        eng->prefix_resume_level = eng->prefix_park_enabled ? ds41::prefix_resume::level_from_env() : 0;
+        if (eng->prefix_resume_level > 0) {
+            const char* ced = std::getenv("DS41_CED_PREFILL");
+            if (ced && ced[0] != '\0' && std::atoi(ced) == 0) eng->prefix_resume_level = 0;
+            if (const char* us = std::getenv("DS41_PREFIX_RESUME_UNSAFE_SHIFT"); us && us[0] != '\0') {
+                eng->prefix_resume_unsafe_shift = std::max(0, std::atoi(us)) / 128 * 128;
+            }
+            std::fprintf(stderr, "[ds41_engine] rank=%u DS41_PREFIX_RESUME level=%d%s%s\n",
+                         cfg->rank, eng->prefix_resume_level,
+                         eng->prefix_resume_level == 0 ? " (disabled: DS41_CED_PREFILL=0)" : "",
+                         eng->prefix_resume_unsafe_shift > 0 ? " UNSAFE_SHIFT set: outputs WILL diverge (test only)" : "");
+        }
         eng->end_early_enabled = ds41::parse_end_early_env();
         if (const char* bp = std::getenv("DS41_BATCH_PREFILL")) {
             eng->batch_prefill_enabled = (std::atoi(bp) != 0);
@@ -1265,34 +1280,115 @@ static ds41_status_t ds41_engine_submit_internal(
             park_match = engine->parked_mgr.find_longest_match(prompt_tokens, prompt_len);
         }
 
+        // DS41_PREFIX_RESUME: if the prompt diverges from a parked slot before its checkpoints,
+        // plan an exact cone resume into a FRESH slot that shares the donor's compressed pages
+        // (rank 0 decides; the plan travels inside CMD_ADOPT_PARKED). The donor stays parked, so
+        // later exact hits on it survive. Used only when strictly cheaper than the checkpoint
+        // match (never against an exact full-prompt hit); otherwise the existing path is untouched.
+        const ds41::ParkedSlotPrefixManager::MatchResult park_match_ckpt = park_match;
+        ds41::prefix_resume::Plan resume_plan{};
+        int32_t resume_donor = -1;
+        bool resume_unsafe = false;
+        if (!has_vision && engine->use_tp4_runtime && engine->prefix_park_enabled &&
+            engine->prefix_resume_level > 0 && engine->batch_invariant_exact && prompt_len > 0 &&
+            prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+            !(park_match.found && park_match.exact_full_prompt)) {
+            namespace pr = ds41::prefix_resume;
+            const auto cands = engine->parked_mgr.lcp_candidates(
+                prompt_tokens, prompt_len, pr::kEncoderCone + pr::kGranule);
+            uint64_t best_lru = 0u;
+            for (const auto& c : cands) {
+                if (c.slot_id < 0 || static_cast<size_t>(c.slot_id) >= engine->slot_resume_prov.size()) continue;
+                pr::Inputs in{};
+                in.lcp = c.lcp;
+                in.prompt_len = static_cast<int32_t>(prompt_len);
+                in.donor_len = std::min<int32_t>(c.kv_tokens,
+                    engine->tp4_runtime.kv_pool().slot_seq_len(c.slot_id));
+                in.chunk = engine->max_prefill_chunk;
+                in.prov = engine->slot_resume_prov[static_cast<size_t>(c.slot_id)];
+                const pr::Plan p = pr::plan_best(engine->prefix_resume_level, in);
+                if (!pr::resume_beats_checkpoint(p, park_match.found, park_match.hit_len,
+                                                 park_match.exact_full_prompt)) {
+                    continue;
+                }
+                const bool better = !resume_plan.found ||
+                    p.replay_start > resume_plan.replay_start ||
+                    (p.replay_start == resume_plan.replay_start && c.lru_tick > best_lru);
+                if (better) {
+                    resume_plan = p;
+                    resume_donor = c.slot_id;
+                    best_lru = c.lru_tick;
+                }
+            }
+            if (resume_plan.found && engine->prefix_resume_unsafe_shift > 0) {
+                const int32_t s2 = resume_plan.replay_start + engine->prefix_resume_unsafe_shift;
+                if (s2 < resume_plan.keep_len &&
+                    resume_plan.first_chunk - (s2 - resume_plan.replay_start) > pr::kBinvSmallMaxM) {
+                    std::fprintf(stderr, "[ds41_engine] prefix_resume UNSAFE negative control: replay_from %d -> %d\n",
+                                 resume_plan.replay_start, s2);
+                    resume_plan.first_chunk -= (s2 - resume_plan.replay_start);
+                    resume_plan.replay_start = s2;
+                    resume_unsafe = true;
+                }
+            }
+            if (resume_plan.found) park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
+        }
+        // Drop the resume and restore the checkpoint match (if its slot is still parked).
+        auto abandon_resume = [&]() {
+            resume_plan = ds41::prefix_resume::Plan{};
+            resume_donor = -1;
+            park_match = (park_match_ckpt.found && engine->parked_mgr.is_parked(park_match_ckpt.slot_id))
+                ? park_match_ckpt : ds41::ParkedSlotPrefixManager::MatchResult{};
+        };
+
         // Reserve the entire declared lifetime. Primary verification is bounded
         // by remaining_tokens (root included), so rejected drafts fit inside
         // this reservation. Optional private fork tails are checked at dispatch.
+        // A resume child gets a fresh slot whose first keep_len positions are the donor's
+        // physical pages: those pages and tokens are not charged twice; +1 redirect sink page.
         const auto* pool = engine->use_tp4_runtime ? &engine->tp4_runtime.kv_pool() : nullptr;
-        ds41::KvAdmissionBudget budget;
-        for (const auto& [_, existing] : engine->reqs) {
-            if (existing.cancelled) continue; // still charged in pool->used_pages()
-            budget.reserve(pool, existing.slot_id, existing.prompt.size(), existing.params.max_tokens);
-        }
-        budget.reserve(pool, park_match.found ? park_match.slot_id : -1, req_prompt, req_max_tok);
+        auto make_budget = [&]() {
+            ds41::KvAdmissionBudget b;
+            for (const auto& [_, existing] : engine->reqs) {
+                if (existing.cancelled) continue; // still charged in pool->used_pages()
+                b.reserve(pool, existing.slot_id, existing.prompt.size(), existing.params.max_tokens);
+            }
+            if (resume_plan.found) {
+                b.reserve(pool, -1, req_prompt, req_max_tok);
+                b.pages += 1 - ds41::prefix_resume::shared_pages_for(resume_plan.keep_len);
+            } else {
+                b.reserve(pool, park_match.found ? park_match.slot_id : -1, req_prompt, req_max_tok);
+            }
+            return b;
+        };
+        ds41::KvAdmissionBudget budget = make_budget();
         if (budget.tokens > kv_pool_tokens) return DS41_ERR_ADMISSION;
 
         auto other_parked_kv = [&]() -> uint64_t {
             uint64_t total = engine->parked_mgr.total_parked_kv_tokens();
+            uint64_t m_kv = 0ULL;
             if (park_match.found) {
-                const uint64_t m_kv = static_cast<uint64_t>(
+                m_kv = static_cast<uint64_t>(
                     std::max(0, engine->parked_mgr.parked_slot_kv_tokens(park_match.slot_id)));
-                total = (total > m_kv) ? (total - m_kv) : 0ULL;
+            } else if (resume_plan.found) {
+                m_kv = static_cast<uint64_t>(std::max(0, std::min(
+                    engine->parked_mgr.parked_slot_kv_tokens(resume_donor), resume_plan.keep_len)));
             }
-            return total;
+            return (total > m_kv) ? (total - m_kv) : 0ULL;
         };
 
         // A matched slot already owns its pages. Restoring a shorter checkpoint
-        // returns any trailing pages before the first append.
+        // returns any trailing pages before the first append. A resume donor is never evicted
+        // to make room for its own child: if nothing else can go, the resume is abandoned.
         while (!budget.fits(pool, kv_pool_tokens, other_parked_kv())) {
-            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(
-                park_match.found ? park_match.slot_id : -1);
+            const int32_t keep = park_match.found ? park_match.slot_id : resume_donor;
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(keep);
             if (victim < 0) {
+                if (resume_plan.found) {
+                    abandon_resume();
+                    budget = make_budget();
+                    continue;
+                }
                 std::fprintf(stderr, "[ds41_engine] submit rejected req=%llu: insufficient KV capacity\n",
                     static_cast<unsigned long long>(params->request_id));
                 return DS41_ERR_ADMISSION;
@@ -1302,7 +1398,50 @@ static ds41_status_t ds41_engine_submit_internal(
 
         int32_t slot_id = -1;
         bool adopted_parked = false;
-        if (park_match.found) {
+        bool resumed_parked = false;
+        if (resume_plan.found) {
+            int32_t child = alloc_slot_locked(engine);
+            if (child < 0) {
+                const int32_t victim = engine->parked_mgr.select_lru_evict_slot(resume_donor);
+                if (victim >= 0) {
+                    if (!evict_parked_slot_lockstep_locked(engine, victim)) return DS41_ERR_INTERNAL;
+                    child = alloc_slot_locked(engine);
+                }
+            }
+            if (child >= 0 && resume_child_from_parked_lockstep_locked(engine, child, resume_donor, resume_plan)) {
+                slot_id = child;
+                adopted_parked = true; // a failed submit must reset the child on all ranks
+                resumed_parked = true;
+                engine->metrics.prefix_cache_hits++;
+                engine->prefix_resume_hits++;
+                engine->prefix_resume_saved_tokens += static_cast<uint64_t>(resume_plan.replay_start);
+                if (resume_unsafe) engine->slot_resume_prov[static_cast<size_t>(child)].reset();
+                std::fprintf(stderr,
+                    "[ds41_engine] prefix_resume req=%llu slot=%d donor=%d level=%d P=%d lcp=%d keep=%d "
+                    "replay_from=%d rows=%d first_chunk=%d\n",
+                    static_cast<unsigned long long>(params->request_id), child, resume_donor, resume_plan.level,
+                    resume_plan.prompt_len, resume_plan.lcp, resume_plan.keep_len, resume_plan.replay_start,
+                    resume_plan.replay_rows(), resume_plan.first_chunk);
+            } else {
+                // Fallback: the child may hold page references on some ranks; a lockstep reset
+                // drops them (the donor is never modified). Then take the existing path.
+                if (child >= 0 && !reset_slot_lockstep_locked(engine, child)) return DS41_ERR_INTERNAL;
+                abandon_resume();
+                // The checkpoint path below may need more pages than the resume did.
+                budget = make_budget();
+                while (!budget.fits(pool, kv_pool_tokens, other_parked_kv())) {
+                    const int32_t victim = engine->parked_mgr.select_lru_evict_slot(
+                        park_match.found ? park_match.slot_id : -1);
+                    if (victim < 0) {
+                        std::fprintf(stderr, "[ds41_engine] submit rejected req=%llu: insufficient KV capacity\n",
+                            static_cast<unsigned long long>(params->request_id));
+                        return DS41_ERR_ADMISSION;
+                    }
+                    if (!evict_parked_slot_lockstep_locked(engine, victim)) return DS41_ERR_INTERNAL;
+                }
+            }
+        }
+        if (!resumed_parked && park_match.found) {
             if (adopt_parked_slot_lockstep_locked(
                     engine, park_match.slot_id, park_match.ckpt_id, park_match.hit_len)) {
                 slot_id = park_match.slot_id;
@@ -1407,7 +1546,13 @@ static ds41_status_t ds41_engine_submit_internal(
             engine->static_spec_cost);
         r.propcal_p19c.reset(engine->propcal_p19c_cfg);
         r.sam_cal_p19c.reset();
-        if (adopted_parked) {
+        if (resumed_parked) {
+            r.prefill_done = resume_plan.replay_start;
+            r.next_pos = resume_plan.replay_start;
+            r.resume_first_chunk = resume_plan.first_chunk;
+            r.exact_prefix_hit_pending_sample = false;
+            r.prompt_ckpt_len = 0;
+        } else if (adopted_parked) {
             r.prefill_done = park_match.hit_len;
             r.next_pos = park_match.hit_len;
             r.exact_prefix_hit_pending_sample = park_match.exact_full_prompt;

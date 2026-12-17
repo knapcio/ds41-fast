@@ -94,6 +94,15 @@ struct ds41_engine_t {
     bool batch_prefill_enabled = true; // Pass 10C: DS41_BATCH_PREFILL (default 1) — pack multi-request short prefill!
     uint64_t end_early_releases = 0;
     ds41::ParkedSlotPrefixManager parked_mgr{ds41::ParkedSlotPrefixManager::kDefaultMinPrefixTokens};
+    // DS41_PREFIX_RESUME (0 off by default, 1 strict, 2 cone): cone resume from parked slots.
+    // Requires DS41_PREFIX_PARK=1. Decisions on rank 0; provenance is rank-0 bookkeeping only.
+    int32_t prefix_resume_level = 0;
+    std::vector<ds41::prefix_resume::Provenance> slot_resume_prov;
+    uint64_t prefix_resume_hits = 0;
+    uint64_t prefix_resume_saved_tokens = 0;
+    // TEST ONLY (negative control): move the replay start later by this many rows (multiple of
+    // 128) so the replay is deliberately too short; outputs are then EXPECTED to diverge.
+    int32_t prefix_resume_unsafe_shift = 0;
     ds41::GlpFile glp_file{};
     uint16_t glp_steered_layers = 0u;
     uint64_t cache_namespace_id = ds41::glp::kStockCacheNamespaceId;

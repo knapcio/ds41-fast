@@ -121,6 +121,10 @@ void Ds41KvPool::destroy() {
     freep(d_spec_even_ckv_);
     freep(d_spec_even_cscore_);
     freep(d_spec_even_pos_);
+    for (auto& r : rr_) freep(r.d_ids);
+    rr_.clear();
+    rr_armed_ = 0;
+    page_shares_.clear();
     slot_seq_len_.clear();
     slot_reset_epoch_.clear();
     slot_comp_len_.clear();
@@ -147,6 +151,7 @@ bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
         (slot_id == forks_[0].src_slot || find_fork_index_by_dst(slot_id) >= 0)) {
         (void)finish_fork_slots(forks_[0].src_slot, -1, s);
     }
+    disarm_resume_redirect(slot_id);
     slot_seq_len_[slot_id] = 0;
     slot_reset_epoch_[slot_id] += 1ULL;
     bool ok = true;
@@ -158,7 +163,7 @@ bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
     for (int src = 0; src < kNumKvSources; ++src) {
         slot_comp_len_[slot_id][src] = 0;
         for (int32_t pg : host_page_tables_[slot_id][src]) {
-            if (pg >= 0) free_pages_.push_back(pg);
+            if (pg >= 0) release_page_(pg);
         }
         host_page_tables_[slot_id][src].clear();
         const size_t row_off = static_cast<size_t>(slot_id * kNumKvSources + src) * max_pages_per_slot_;
@@ -292,7 +297,10 @@ bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bo
             const int old_pages = static_cast<int>(tbl.size());
             if (old_pages > need_pages) {
                 any_page_shrunk = true;
-                kv_layout::kv_release_tail(tbl, free_pages_, need_pages);
+                while (static_cast<int>(tbl.size()) > need_pages) {
+                    if (tbl.back() >= 0) release_page_(tbl.back());
+                    tbl.pop_back();
+                }
                 int32_t* d_freed = d_page_tables_ + (slot_id * kNumKvSources + src) * max_pages_per_slot_ + need_pages;
                 (void)cudaMemsetAsync(d_freed, 0xFF,
                                       static_cast<size_t>(old_pages - need_pages) * sizeof(int32_t), stream);
@@ -729,3 +737,152 @@ uint64_t Ds41KvPool::slot_reset_epoch(int slot_id) const noexcept {
     return (slot_id >= 0 && slot_id < max_slots_) ? slot_reset_epoch_[slot_id] : 0ULL;
 }
 
+
+// ============================================================================
+// DS41_PREFIX_RESUME: shared prefix pages + per-slot compressed-write redirect
+// ============================================================================
+void Ds41KvPool::release_page_(int32_t page) {
+    if (page_shares_.release(page)) free_pages_.push_back(page); // else another holder keeps it
+}
+
+bool Ds41KvPool::share_prefix_pages(int dst_slot, int src_slot, int len) {
+    if (dst_slot < 0 || dst_slot >= max_slots_ || src_slot < 0 || src_slot >= max_slots_ ||
+        dst_slot == src_slot || len <= 0 || (len % (2 * kKvPageTokens)) != 0 ||
+        len > slot_seq_len_[src_slot] || slot_seq_len_[dst_slot] != 0 || num_active_forks_ > 0 ||
+        slot_snap_valid_[dst_slot] || slot_snap_valid_[src_slot] || resume_redirect_armed(dst_slot)) {
+        return false;
+    }
+    std::array<int, kNumKvSources> n{};
+    for (int src = 0; src < kNumKvSources; ++src) {
+        const int entries = len / kKvCompressRatios[src];
+        n[src] = entries / kKvPageTokens;
+        const auto& stbl = host_page_tables_[src_slot][src];
+        if (!host_page_tables_[dst_slot][src].empty() || slot_comp_len_[src_slot][src] < entries ||
+            n[src] > static_cast<int>(stbl.size()) || n[src] > max_pages_per_slot_) {
+            return false;
+        }
+        for (int i = 0; i < n[src]; ++i) {
+            const int32_t pg = stbl[static_cast<size_t>(i)];
+            if (pg < 0 || pg >= total_pages_) return false;
+            if (page_shares_.active() && !page_shares_.can_add(pg)) return false;
+        }
+    }
+    page_shares_.init(total_pages_);
+    // Pending async table uploads of this pool must land before the synchronous copies below.
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+    std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+    for (int src = 0; src < kNumKvSources; ++src) {
+        const auto& stbl = host_page_tables_[src_slot][src];
+        auto& dtbl = host_page_tables_[dst_slot][src];
+        dtbl.assign(stbl.begin(), stbl.begin() + n[src]);
+        for (int32_t pg : dtbl) page_shares_.add(pg);
+        const size_t row_off = static_cast<size_t>(dst_slot * kNumKvSources + src) * max_pages_per_slot_;
+        if (h_page_tables_ != nullptr && n[src] > 0) {
+            std::memcpy(h_page_tables_ + row_off, dtbl.data(), static_cast<size_t>(n[src]) * sizeof(int32_t));
+        }
+        if (n[src] > 0 &&
+            cudaMemcpy(d_page_tables_ + row_off, dtbl.data(), static_cast<size_t>(n[src]) * sizeof(int32_t),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false; // caller resets dst, which releases the references taken so far
+        }
+        slot_comp_len_[dst_slot][src] = len / kKvCompressRatios[src];
+    }
+    slot_seq_len_[dst_slot] = len;
+    return true;
+}
+
+bool Ds41KvPool::arm_resume_redirect(int slot_id, int replay_start, int keep_len) {
+    if (slot_id < 0 || slot_id >= max_slots_) return false;
+    if (rr_.size() != static_cast<size_t>(max_slots_)) rr_.resize(static_cast<size_t>(max_slots_));
+    disarm_resume_redirect(slot_id);
+    if (replay_start <= 0 || keep_len <= replay_start ||
+        (replay_start % (2 * kKvPageTokens)) != 0 || (keep_len % (2 * kKvPageTokens)) != 0 ||
+        free_pages_.empty()) {
+        return false;
+    }
+    auto& r = rr_[static_cast<size_t>(slot_id)];
+    std::array<int, kNumKvSources> pi0{}, pi1{};
+    int need_cap = 0;
+    for (int src = 0; src < kNumKvSources; ++src) {
+        const int ratio = kKvCompressRatios[src];
+        pi0[src] = (replay_start / ratio) / kKvPageTokens;
+        pi1[src] = (keep_len / ratio) / kKvPageTokens;
+        const auto& tbl = host_page_tables_[slot_id][src];
+        if (pi1[src] > static_cast<int>(tbl.size()) || pi1[src] > max_pages_per_slot_ ||
+            slot_comp_len_[slot_id][src] < keep_len / ratio) {
+            return false;
+        }
+        for (int i = pi0[src]; i < pi1[src]; ++i) {
+            if (tbl[static_cast<size_t>(i)] < 0) return false;
+        }
+        need_cap = std::max(need_cap, pi1[src] - pi0[src]);
+    }
+    // Buffers are kept per slot and only grow (never freed while serving: no cudaFree mid-forward).
+    if (r.cap_per_src < need_cap) {
+        if (r.d_ids != nullptr) {
+            if (cudaFree(r.d_ids) != cudaSuccess) return false;
+            r.d_ids = nullptr;
+            r.cap_per_src = 0;
+        }
+        if (cudaMalloc(reinterpret_cast<void**>(&r.d_ids),
+                       static_cast<size_t>(kNumKvSources) * 2u * static_cast<size_t>(need_cap) * sizeof(int32_t)) !=
+            cudaSuccess) {
+            r.d_ids = nullptr;
+            return false;
+        }
+        r.cap_per_src = need_cap;
+    }
+    const int32_t sink = free_pages_.back();
+    const size_t per_src = 2u * static_cast<size_t>(r.cap_per_src);
+    std::vector<int32_t> h(static_cast<size_t>(kNumKvSources) * per_src, -1);
+    for (int src = 0; src < kNumKvSources; ++src) {
+        const auto& tbl = host_page_tables_[slot_id][src];
+        int32_t* orig = h.data() + static_cast<size_t>(src) * per_src;
+        int32_t* snk = orig + r.cap_per_src;
+        for (int i = pi0[src]; i < pi1[src]; ++i) {
+            orig[i - pi0[src]] = tbl[static_cast<size_t>(i)];
+            snk[i - pi0[src]] = sink;
+        }
+    }
+    // Synchronous: arming happens at admission, never inside a forward.
+    if (cudaStreamSynchronize(stream_) != cudaSuccess ||
+        cudaMemcpy(r.d_ids, h.data(), h.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+    free_pages_.pop_back();
+    r.sink_page = sink;
+    r.start = replay_start;
+    r.keep = keep_len;
+    r.pi0 = pi0;
+    r.pi1 = pi1;
+    r.armed = true;
+    ++rr_armed_;
+    return true;
+}
+
+bool Ds41KvPool::apply_resume_redirect(int slot_id, int src_idx, bool to_sink, cudaStream_t stream) {
+    if (!resume_redirect_armed(slot_id) || src_idx < 0 || src_idx >= kNumKvSources) return true;
+    const auto& r = rr_[static_cast<size_t>(slot_id)];
+    const int n = r.pi1[src_idx] - r.pi0[src_idx];
+    if (n <= 0 || r.d_ids == nullptr) return true;
+    const size_t per_src = 2u * static_cast<size_t>(r.cap_per_src);
+    const int32_t* from = r.d_ids + static_cast<size_t>(src_idx) * per_src + (to_sink ? r.cap_per_src : 0);
+    int32_t* dst = d_page_tables_ +
+        static_cast<size_t>(slot_id * kNumKvSources + src_idx) * max_pages_per_slot_ + r.pi0[src_idx];
+    return cudaMemcpyAsync(dst, from, static_cast<size_t>(n) * sizeof(int32_t),
+                           cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+}
+
+void Ds41KvPool::disarm_resume_redirect(int slot_id) noexcept {
+    if (!resume_redirect_armed(slot_id)) return;
+    auto& r = rr_[static_cast<size_t>(slot_id)];
+    // Page table rows are restored after each redirected write on the same stream, so the
+    // sink page may return to the free list now: a later owner writes it after those writes.
+    if (r.sink_page >= 0) free_pages_.push_back(r.sink_page);
+    r.sink_page = -1;
+    r.start = r.keep = 0;
+    r.pi0.fill(0);
+    r.pi1.fill(0);
+    r.armed = false;
+    if (rr_armed_ > 0) --rr_armed_;
+}

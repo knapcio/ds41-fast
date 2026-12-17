@@ -44,6 +44,7 @@
 #include "ds41_c1_dinkelbach.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_prefix_resume.hpp"
 #include "../vision/ds41_vision.hpp"
 #include "ds41_spec_fork_exact.hpp"
 #include "ds41_spec_memory.hpp"

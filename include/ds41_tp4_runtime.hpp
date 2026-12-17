@@ -36,6 +36,7 @@
 #include "ds41_glp.hpp"
 #include "ds41_vision_inject.hpp"
 #include "ds41_kv_layout.hpp"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_dspark_diet.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_dspark_svd_head.cuh"
@@ -645,6 +646,26 @@ public:
     uint64_t slot_reset_epoch(int slot_id) const noexcept;
     bool has_any_spec_snapshot() const noexcept { return active_spec_snapshots_ > 0; }
 
+    // DS41_PREFIX_RESUME (include/ds41_prefix_resume.hpp).
+    // share_prefix_pages: give the EMPTY slot `dst` read-only references to the first
+    // `len / ratio` compressed entries (whole pages, len % 128 == 0) of every source of `src`.
+    // Shared physical pages are reference counted: a page returns to the free list only when
+    // its last holder releases it (reset/truncate of either slot), so the donor stays intact.
+    bool share_prefix_pages(int dst_slot, int src_slot, int len);
+    // Per-slot write redirect: while armed for `slot_id`, every compressed/index write issued by
+    // run_kv_source_write for positions [replay_start, keep_len) of that slot lands on a private
+    // sink page; the resident (shared) entries stay readable and are never written.
+    bool arm_resume_redirect(int slot_id, int replay_start, int keep_len);
+    bool apply_resume_redirect(int slot_id, int src_idx, bool to_sink, cudaStream_t stream);
+    void disarm_resume_redirect(int slot_id) noexcept;
+    int  resume_redirects_armed() const noexcept { return rr_armed_; }
+    bool resume_redirect_armed(int slot_id) const noexcept {
+        return slot_id >= 0 && static_cast<size_t>(slot_id) < rr_.size() && rr_[static_cast<size_t>(slot_id)].armed;
+    }
+    int  resume_redirect_start(int slot_id) const noexcept { return rr_[static_cast<size_t>(slot_id)].start; }
+    int  resume_redirect_keep(int slot_id) const noexcept { return rr_[static_cast<size_t>(slot_id)].keep; }
+    int  shared_page_refs(int page) const noexcept { return page_shares_.refs(page); }
+
     int max_slots() const noexcept { return max_slots_; }
     int num_layers() const noexcept { return num_layers_; }
     int kv_pool_tokens() const noexcept { return kv_pool_tokens_; }
@@ -713,6 +734,22 @@ private:
     std::vector<int> slot_snap_base_pos_;
     std::vector<int> slot_snap_k_;
     std::vector<uint8_t> slot_h2d_pending_;
+
+    // DS41_PREFIX_RESUME state (outside allocated_bytes_ accounting).
+    struct ResumeRedirect {
+        bool armed = false;
+        int start = 0;
+        int keep = 0;
+        int sink_page = -1;
+        std::array<int, kNumKvSources> pi0{};
+        std::array<int, kNumKvSources> pi1{};
+        int32_t* d_ids = nullptr;   // [kNumKvSources][2][cap_per_src]: orig ids, sink ids
+        int cap_per_src = 0;
+    };
+    std::vector<ResumeRedirect> rr_;
+    int rr_armed_ = 0;
+    ds41::prefix_resume::PageShareCounts page_shares_; // extra holders per page (lazy, empty until first share)
+    void release_page_(int32_t page);
 
     // Pass 15G / Pass 16N: Active F <= 4 fork COW state (strictly released by finish_fork_slots / reset_slot / destroy)
     struct ForkSlotEntry {
@@ -1893,6 +1930,15 @@ public:
         const SlotStateCheckpoint& snap,
         std::string* err_out = nullptr
     );
+    // DS41_PREFIX_RESUME: keep compressed KV [0, keep_len), zero the SWA rings and
+    // 2:1 carries, set seq_len = replay_start and arm the [replay_start, keep_len)
+    // write redirect for the first replay chunk (see include/ds41_prefix_resume.hpp).
+    bool arm_prefix_resume(
+        int slot_id,
+        int replay_start,
+        int keep_len,
+        std::string* err_out = nullptr
+    );
     bool sample_from_slot_last_hidden(
         int slot_id,
         int32_t position,
@@ -2084,6 +2130,16 @@ private:
         std::string* err_out,
         bool sp_active = false,
         cudaStream_t comm_s = nullptr
+    );
+    bool run_kv_source_write_impl(
+        int layer_id,
+        const int32_t* h_slot_ids,
+        const int32_t* h_positions,
+        int M,
+        const __nv_bfloat16* d_x_in,
+        std::string* err_out,
+        bool sp_active,
+        cudaStream_t comm_s
     );
     uint64_t cluster_min_host_mem_available_mib() noexcept;
     void cluster_min_free_and_pp_scratch(uint64_t& out_min_free_mib, int32_t& out_min_pp_mb) noexcept;

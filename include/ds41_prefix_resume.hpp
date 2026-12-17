@@ -1,0 +1,346 @@
+#pragma once
+// ============================================================================
+// include/ds41_prefix_resume.hpp — exact cone resume from a parked slot
+// (`DS41_PREFIX_RESUME`, default 0 = off).
+//
+// A new prompt that shares a long token prefix d with a parked slot, but
+// diverges before the slot's prompt-end / finish-end checkpoints, resumes from
+// the slot's compressed KV pages instead of a cold prefill:
+//
+//   1. Keep the slot's compressed KV + index pages for positions [0, w).
+//   2. Reset the 40 SWA rings and the 2:1 carries, set seq_len = s.
+//   3. Replay [s, P) through the ordinary chunked prefill. While the first
+//      replay chunk runs, every compressed/index write for positions [s, w) is
+//      redirected to one sink page, so the resident (donor) entries stay in
+//      place and are the only ones any reader sees.
+//   4. The ordinary CED trapezoid, LM head and DSpark seed run unchanged.
+//
+// Pure C++17 planner + provenance bookkeeping (no CUDA). All decisions are made
+// on rank 0 from host state only and broadcast; workers execute the plan.
+//
+// The cone (verified against src/runtime/25_attention.cuh, 24_engram_kv_write.cuh,
+// 29_decode_forward.cuh and include/ds41_tp4_runtime.hpp):
+//   - SWA window of row r is [r - 127, r] (kSwaWindow = 128 incl. self).
+//   - With empty/zeroed rings at s, the layer-l input of row r is exact iff
+//     r >= s + 127 * l (layer-0 input = embedding, exact for all r >= s).
+//   - Compressed KV for source layer l in {2, 8, 14, 20} is written from the
+//     layer-l input, so entries for positions >= s + 127 * 20 = s + 2540 are
+//     exact; the 2:1 pair (2k, 2k+1) needs both rows, s even keeps pairs whole.
+//   - Every compressed entry < w comes from the donor (redirect), every entry
+//     >= w is written by a row >= w >= s + 2540, i.e. by an exact row.
+//   - The CED trapezoid needs exact layer-20 inputs for the last
+//     ced_exact_win_tail_for_layer(20) = 128 + 127 * 19 = 2541 rows, so
+//     P - 2541 >= s + 2540, i.e. s <= P - 5081. We use the conservative
+//     2560 (= ced_keep_tail_for_layer(20), the non-exact trim) => P - 5100.
+//   - `ds41_swa_cone::min_replay_tokens()` = 3072 only covers the encoder cone
+//     (2540) plus page guards; it ignores the trapezoid and is NOT sufficient.
+//
+// Two exactness levels (see README in the archive for the full argument):
+//   Level 1 (strict, shape-identical): s is a multiple of the prefill chunk C;
+//     the replay runs exactly the chunks a cold prefill of the new prompt runs;
+//     every donor entry that is kept was computed by a donor chunk with the
+//     same (start, M=C, non-final, non-trapezoid) signature as the cold chunk
+//     covering it. Remaining assumption: per-row outputs of a chunk do not
+//     depend on the CONTENT of other rows of the same chunk except through
+//     attention (BINV batch invariance at fixed shape).
+//   Level 2 (cone-minimal, IDEAS-PREFILL A1): s as small as the cone allows,
+//     any chunk alignment. Additionally assumes per-row M-invariance inside the
+//     BINV M > 1024 prefill regime (the property CED exact trim already relies
+//     on). Must be validated on TP4 before use (see README validation plan).
+// ============================================================================
+
+#include "ds41_config.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace ds41::prefix_resume {
+
+// Page-aligned for both ratios: 64 entries per page, ratio 2 -> 128 positions.
+inline constexpr int32_t kGranule = 128;
+// Encoder cone: (window - 1) * encoder layers.
+inline constexpr int32_t kEncoderCone = (kSwaWindow - 1) * kNumEncoderLayers;            // 2540
+// Exact CED L20 window tail (ced_exact_win_tail_for_layer(20)).
+inline constexpr int32_t kCedExactTrapRows = kSwaWindow + (kSwaWindow - 1) * (kNumLayers - 1 - 20); // 2541
+// Conservative trapezoid rows (also covers DS41_CED_EXACT_TRIM=0: ced_keep_tail_for_layer(20)).
+inline constexpr int32_t kTrapRows = 2560;
+// Exact minimum replay (no alignment): 5081. Conservative: 5100.
+inline constexpr int32_t kExactMinReplay = kEncoderCone + kCedExactTrapRows;            // 5081
+inline constexpr int32_t kMinReplay = kEncoderCone + kTrapRows;                         // 5100
+// Under BINV=1, M <= 1024 runs the small-M regime (29_decode_forward.cuh ced_prefill_floor).
+inline constexpr int32_t kBinvSmallMaxM = 1024;
+
+static_assert(kEncoderCone == 2540, "encoder cone");
+static_assert(kCedExactTrapRows == 2541, "CED L20 exact window tail");
+static_assert(kTrapRows >= kCedExactTrapRows, "conservative trapezoid must cover the exact one");
+static_assert(kGranule % 2 == 0, "pairs must stay whole");
+
+enum : int32_t {
+    kLevelOff     = 0,
+    kLevelStrict  = 1,
+    kLevelCone    = 2,
+};
+
+// DS41_PREFIX_RESUME: 0 (default) off, 1 strict, 2 cone-minimal. Anything else -> off.
+inline int32_t level_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_RESUME");
+    if (!e) return kLevelOff;
+    if (std::strcmp(e, "1") == 0) return kLevelStrict;
+    if (std::strcmp(e, "2") == 0) return kLevelCone;
+    return kLevelOff;
+}
+
+constexpr int32_t floor_to(int32_t v, int32_t g) noexcept {
+    return (g <= 0 || v <= 0) ? 0 : (v / g) * g;
+}
+
+// Longest common token prefix.
+inline int32_t common_prefix_len(const int32_t* a, size_t na, const int32_t* b, size_t nb) noexcept {
+    if (!a || !b) return 0;
+    const size_t n = std::min(na, nb);
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return static_cast<int32_t>(std::min<size_t>(i, static_cast<size_t>(INT32_MAX)));
+}
+
+// Which positions of a slot hold compressed entries whose bytes provably equal
+// what a cold prefill (of any prompt sharing those tokens) would write.
+struct Provenance {
+    // Level 1: [0, strict_end) was produced by contiguous single-slot chunks
+    // [kC, (k+1)C) with M == C that were neither final nor touched by the CED
+    // trapezoid of their own prefill. strict_chunk records C.
+    int32_t strict_end    = 0;
+    int32_t strict_chunk  = 0;
+    bool    strict_frozen = false; // no further extension (state not cold-equivalent)
+    // Level 2: [0, relaxed_end) was produced by contiguous single-slot prefill
+    // chunks with M > kBinvSmallMaxM (BINV prefill regime).
+    int32_t relaxed_end   = 0;
+
+    void reset() noexcept { *this = Provenance{}; }
+
+    // After an existing PREFIX_PARK checkpoint adoption at `len` (or any
+    // truncation): entries below len are untouched, the next chunk starts at
+    // len (not chunk-aligned), so strict extension stops.
+    void adopt_checkpoint(int32_t len) noexcept {
+        if (len < 0) len = 0;
+        strict_end = std::min(strict_end, floor_to(len, std::max(1, strict_chunk)));
+        relaxed_end = std::min(relaxed_end, len);
+        strict_frozen = true;
+    }
+
+    // Called on rank 0 after every successful single-slot prefill forward.
+    void observe_prefill_chunk(int32_t pos0, int32_t m, int32_t prompt_total_len, int32_t chunk_c) noexcept {
+        if (pos0 < 0 || m <= 0) return;
+        const int64_t end = static_cast<int64_t>(pos0) + m;
+        // Level 1.
+        if (!strict_frozen && chunk_c > 0 && m == chunk_c && (pos0 % chunk_c) == 0 &&
+            (strict_chunk == 0 || strict_chunk == chunk_c) &&
+            pos0 <= strict_end && end > strict_end &&
+            end + kTrapRows <= static_cast<int64_t>(prompt_total_len)) {
+            strict_end = static_cast<int32_t>(end);
+            strict_chunk = chunk_c;
+        }
+        // Level 2.
+        if (m > kBinvSmallMaxM && pos0 <= relaxed_end && end > relaxed_end) {
+            relaxed_end = static_cast<int32_t>(std::min<int64_t>(end, INT32_MAX));
+        }
+    }
+};
+
+struct Plan {
+    bool    found        = false;
+    int32_t level        = kLevelOff;
+    int32_t replay_start = 0; // s: first recomputed position (prefill_done = s)
+    int32_t keep_len     = 0; // w: donor entries [0, w) kept, writes in [s, w) redirected
+    int32_t prompt_len   = 0; // P
+    int32_t lcp          = 0; // d
+    // Rows of the first replay chunk. It always ends on a cold chunk boundary (a multiple of
+    // C) or at P, so every later replay chunk is identical to the cold run's chunk.
+    int32_t first_chunk  = 0;
+
+    int32_t replay_rows() const noexcept { return found ? (prompt_len - replay_start) : 0; }
+};
+
+struct Inputs {
+    int32_t lcp          = 0;     // d = common prefix of donor tokens and the new prompt
+    int32_t prompt_len   = 0;     // P
+    int32_t donor_len    = 0;     // tokens held by the donor slot (seq_len at park)
+    int32_t chunk        = 0;     // engine max_prefill_chunk C
+    Provenance prov{};
+};
+
+// Shared preconditions. A plan always has s >= kGranule, s % kGranule == 0,
+// w % kGranule == 0, s + kEncoderCone <= w, w <= min(d, donor_len), P - s >= kMinReplay,
+// a first replay chunk of M1 > kBinvSmallMaxM rows that ends on a cold chunk boundary
+// (or at P) and covers the whole kept window (w <= s + M1).
+inline bool plan_invariants_hold(const Plan& p, const Inputs& in) noexcept {
+    if (!p.found) return true;
+    const int32_t s = p.replay_start, w = p.keep_len, m1 = p.first_chunk;
+    const int32_t b1 = s + m1;
+    return s >= kGranule && (s % kGranule) == 0 && (w % kGranule) == 0 &&
+           s + kEncoderCone <= w && w <= in.lcp && w <= in.donor_len &&
+           in.lcp <= in.prompt_len && in.prompt_len - s >= kMinReplay &&
+           m1 > kBinvSmallMaxM && m1 <= in.chunk && w <= b1 &&
+           (b1 == in.prompt_len || (in.chunk > 0 && (b1 % in.chunk) == 0)) &&
+           (in.chunk % 2) == 0;
+}
+
+inline bool common_inputs_ok(const Inputs& in) noexcept {
+    return in.chunk >= kTrapRows + kGranule && (in.chunk % kGranule) == 0 &&
+           in.prompt_len > 0 && in.lcp > 0 && in.lcp <= in.prompt_len &&
+           in.lcp <= in.donor_len;
+}
+
+// Level 1: s = k*C; donor chunks 0..k and cold chunks 0..k share the signature
+// (jC, C, non-final, non-trapezoid); the kept entries [s, w) come from donor
+// chunk k whose rows < w are token-identical with the new prompt.
+inline Plan plan_strict(const Inputs& in) noexcept {
+    Plan p;
+    p.prompt_len = in.prompt_len;
+    p.lcp = in.lcp;
+    if (!common_inputs_ok(in)) return p;
+    const int32_t C = in.chunk;
+    if (in.prov.strict_chunk != C || in.prov.strict_end < 2 * C) return p;
+    const int32_t dw = floor_to(std::min(in.lcp, in.donor_len), kGranule);
+    // kC + (kEncoderCone rounded to granule) <= dw
+    const int32_t cone_g = ((kEncoderCone + kGranule - 1) / kGranule) * kGranule; // 2560
+    if (dw < cone_g) return p;
+    int64_t k = (dw - cone_g) / C;
+    k = std::min<int64_t>(k, in.prov.strict_end / C - 1);
+    const int64_t cold_limit = static_cast<int64_t>(in.prompt_len) - kTrapRows; // (k+1)C <= P - trap
+    if (cold_limit < 2LL * C) return p;
+    k = std::min<int64_t>(k, cold_limit / C - 1);
+    if (k < 1) return p;
+    const int32_t s = static_cast<int32_t>(k * C);
+    const int32_t w = std::min<int32_t>(dw, static_cast<int32_t>((k + 1) * C));
+    p.found = true;
+    p.level = kLevelStrict;
+    p.replay_start = s;
+    p.keep_len = w;
+    p.first_chunk = C; // (k+1)C <= P - kTrapRows < P
+    if (!plan_invariants_hold(p, in)) p = Plan{};
+    return p;
+}
+
+// Level 2: IDEAS-PREFILL A1 with page-aligned s and w, plus chunk-regime parity.
+//
+// TP4 finding (2026-12-17, doc17k_new_question): with natural chunking from s, a cold run whose
+// LAST chunk is short (P = 16384 + 648) computes those rows in the BINV small-M regime
+// (M <= 1024: different kernels, ced_force_prefill off), while the replay computed them inside
+// one 5128-row chunk (prefill regime) -> different bits. The M-invariance assumption only holds
+// within one regime. Fix: the first replay chunk ends on the next cold chunk boundary, so every
+// later replay chunk is IDENTICAL to the cold chunk (whatever its regime), and only the first
+// chunk differs in shape -- it and the cold chunk containing its rows both have M > 1024. The
+// kept window [s, w) must lie inside that first chunk (donor entries in a later cold chunk could
+// sit in a small-M cold chunk), so w <= s + M1.
+inline Plan plan_cone(const Inputs& in) noexcept {
+    Plan p;
+    p.prompt_len = in.prompt_len;
+    p.lcp = in.lcp;
+    if (!common_inputs_ok(in)) return p;
+    const int32_t C = in.chunk;
+    const int32_t P = in.prompt_len;
+    const int32_t w0 = floor_to(std::min({in.lcp, in.donor_len, in.prov.relaxed_end}), kGranule);
+    if (w0 <= 0) return p;
+    int32_t s = floor_to(std::min(w0 - kEncoderCone, P - kMinReplay), kGranule);
+    for (; s >= kGranule; s -= kGranule) {
+        const int64_t next = (static_cast<int64_t>(s) / C + 1) * C;  // next cold chunk boundary
+        const int32_t b1 = static_cast<int32_t>(std::min<int64_t>(next, P));
+        const int32_t m1 = b1 - s;
+        const int32_t w = std::min(w0, floor_to(b1, kGranule));
+        if (m1 <= kBinvSmallMaxM || s + kEncoderCone > w) continue;
+        p.found = true;
+        p.level = kLevelCone;
+        p.replay_start = s;
+        p.keep_len = w;
+        p.first_chunk = m1;
+        break;
+    }
+    if (!plan_invariants_hold(p, in)) {
+        Plan none;
+        none.prompt_len = in.prompt_len;
+        none.lcp = in.lcp;
+        return none;
+    }
+    return p;
+}
+
+// Best plan for `level`: level 2 also accepts a strict plan if it replays fewer rows.
+inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
+    if (level == kLevelStrict) return plan_strict(in);
+    if (level != kLevelCone) return Plan{};
+    Plan a = plan_cone(in);
+    Plan b = plan_strict(in);
+    if (!a.found) return b;
+    if (!b.found) return a;
+    return (b.replay_start > a.replay_start) ? b : a;
+}
+
+// Wire encoding of a resume inside CMD_ADOPT_PARKED: hdr.flags = kAdoptFlagResume,
+// hdr.count = the NEW (child) slot, payload int32 {replay_start, keep_len, donor_slot}.
+// The donor stays parked and unchanged; the child references its pages [0, keep_len).
+inline constexpr uint32_t kAdoptFlagResume = 0x00010000u;
+
+// Extra holders per physical KV page (Ds41KvPool). A page normally has exactly one holder
+// (the slot whose page table lists it). share() adds holders; release() returns true only
+// when the last holder lets go, i.e. when the page must go back to the free list.
+class PageShareCounts {
+public:
+    bool active() const noexcept { return !extra_.empty(); }
+    void init(int32_t total_pages) { if (extra_.empty() && total_pages > 0) extra_.assign(static_cast<size_t>(total_pages), 0u); }
+    void clear() noexcept { extra_.clear(); extra_.shrink_to_fit(); }
+    bool can_add(int32_t pg) const noexcept {
+        return pg >= 0 && static_cast<size_t>(pg) < extra_.size() && extra_[static_cast<size_t>(pg)] < 0xFFFFu;
+    }
+    void add(int32_t pg) noexcept { if (can_add(pg)) ++extra_[static_cast<size_t>(pg)]; }
+    bool release(int32_t pg) noexcept {
+        if (pg < 0) return false;
+        if (static_cast<size_t>(pg) < extra_.size() && extra_[static_cast<size_t>(pg)] > 0u) {
+            --extra_[static_cast<size_t>(pg)];
+            return false;
+        }
+        return true;
+    }
+    int refs(int32_t pg) const noexcept {
+        return (pg >= 0 && static_cast<size_t>(pg) < extra_.size()) ? extra_[static_cast<size_t>(pg)] : 0;
+    }
+private:
+    std::vector<uint16_t> extra_;
+};
+
+// Pages a child shares with its donor for keep length `len` (64 entries per page).
+inline constexpr int32_t shared_pages_for(int32_t len) noexcept {
+    int32_t pages = 0;
+    for (int src = 0; src < kNumKvSources; ++src) pages += (len / kKvCompressRatios[src]) / 64;
+    return pages;
+}
+
+// Prefill work in layer-rows for the last n rows of a prompt: all 20 encoder layers run on
+// every row; decoder layer L (CED exact trim) runs on min(n, W_in(L)) rows with
+// W_in(L) = 128 + 127 * (39 - L). Used to compare a checkpoint continuation (n = P - hit)
+// with a resume replay (n = P - s): the resume must be strictly cheaper.
+inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
+    if (n <= 0) return 0;
+    int64_t c = static_cast<int64_t>(kNumEncoderLayers) * n;
+    for (int L = kNumEncoderLayers; L < kNumLayers; ++L) {
+        const int64_t w = kSwaWindow + static_cast<int64_t>(kSwaWindow - 1) * (kNumLayers - 1 - L);
+        c += (n < w) ? n : w;
+    }
+    return c;
+}
+
+// Should a resume plan replace the checkpoint match (hit_len, exact)? Never against an
+// exact full-prompt hit; otherwise only if the replay is strictly cheaper. Resume never
+// consumes the donor, so nothing else is lost.
+inline bool resume_beats_checkpoint(const Plan& p, bool ckpt_found, int32_t ckpt_hit, bool ckpt_exact) noexcept {
+    if (!p.found) return false;
+    if (!ckpt_found) return true;
+    if (ckpt_exact) return false;
+    return prefill_cost_rows(p.prompt_len - p.replay_start) < prefill_cost_rows(p.prompt_len - ckpt_hit);
+}
+
+} // namespace ds41::prefix_resume

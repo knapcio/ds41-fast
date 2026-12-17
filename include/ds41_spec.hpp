@@ -2999,6 +2999,33 @@ public:
         return best;
     }
 
+    // DS41_PREFIX_RESUME: token LCP of `prompt` against EVERY parked slot of the
+    // current namespace (not only checkpoint lengths). Sorted by slot_id.
+    struct LcpCandidate {
+        int32_t  slot_id   = -1;
+        int32_t  lcp       = 0;
+        int32_t  kv_tokens = 0;
+        uint64_t lru_tick  = 0;
+    };
+    std::vector<LcpCandidate> lcp_candidates(const int32_t* prompt, size_t prompt_len, int32_t min_lcp) const {
+        std::vector<LcpCandidate> out;
+        if (!prompt || prompt_len == 0u) return out;
+        for (const auto& kv : parked_) {
+            const ParkedSlot& ps = kv.second;
+            if (ps.namespace_id != cache_namespace_id_) continue;
+            const size_t n = std::min(prompt_len, ps.tokens.size());
+            size_t i = 0;
+            while (i < n && ps.tokens[i] == prompt[i]) ++i;
+            const int32_t lcp = static_cast<int32_t>(
+                std::min<size_t>(i, static_cast<size_t>(std::numeric_limits<int32_t>::max())));
+            if (lcp < min_lcp) continue;
+            out.push_back({ps.slot_id, lcp, ps.kv_tokens, ps.lru_tick});
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const LcpCandidate& a, const LcpCandidate& b) { return a.slot_id < b.slot_id; });
+        return out;
+    }
+
     // Adopt a matched parked slot (removes it from the parked pool).
     bool adopt_slot(int32_t slot_id) {
         return parked_.erase(slot_id) > 0u;
