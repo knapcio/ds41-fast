@@ -1173,6 +1173,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     kv_pool_.set_slot_seq_len(slot_ids[m], positions[m] + 1);
                 }
             }
+            kv_pool_.disarm_completed_resume_redirects(); // DS41_PREFIX_RESUME (no-op unless armed)
             if (auto_seed_dspark_win && M <= std::min(dspark_max_tap_rows_, kSwaWindow)) {
                 if (!seed_dspark_window_from_taps_dev(d_batch_taps_, slot_ids, positions, M, err_out)) {
                     return false;
@@ -2742,6 +2743,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             kv_pool_.set_slot_seq_len(slot_ids[m], positions[m] + 1);
         }
     }
+    kv_pool_.disarm_completed_resume_redirects(); // DS41_PREFIX_RESUME: disarm once the replay chunk committed
 
     // Seed official 128-token DSpark SWA KV cache from the captured tail taps on prefill chunks
     // and non-speculative decode batches (never on speculative verify where rejected rows exist!).

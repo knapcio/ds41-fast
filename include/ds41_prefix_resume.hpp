@@ -74,6 +74,21 @@ inline constexpr int32_t kMinReplay = kEncoderCone + kTrapRows;                 
 // Under BINV=1, M <= 1024 runs the small-M regime (29_decode_forward.cuh ced_prefill_floor).
 inline constexpr int32_t kBinvSmallMaxM = 1024;
 
+// Prefill kernel-dispatch thresholds by chunk rows M (rank-consistent: from env + cluster
+// capabilities, reported by Ds41Tp4Runtime::prefix_resume_dispatch_thresholds()).
+//   - M <= kBinvSmallMaxM: BINV small-M regime (decode-style kernels, no SP, no forced CED
+//     prefill kernels) -- never mixed with the prefill regime.
+//   - M >= sp_min_m: sequence-parallel prefill (DS41_SP_MIN_M; under BINV at least 1025).
+//   - M >= pp_min_m: dual-microbatch ping-pong eligible (DS41_PREFILL_PINGPONG_MIN_M, 3584).
+// Level 2 only pairs chunks of the SAME class (see plan_cone / Provenance).
+struct DispatchThresholds {
+    int32_t sp_min_m = 1025;
+    int32_t pp_min_m = 3584;
+};
+inline constexpr uint32_t dispatch_class(int64_t m, const DispatchThresholds& th) noexcept {
+    return (m > 1024 ? 1u : 0u) | (m >= th.sp_min_m ? 2u : 0u) | (m >= th.pp_min_m ? 4u : 0u);
+}
+
 static_assert(kEncoderCone == 2540, "encoder cone");
 static_assert(kCedExactTrapRows == 2541, "CED L20 exact window tail");
 static_assert(kTrapRows >= kCedExactTrapRows, "conservative trapezoid must cover the exact one");
@@ -117,7 +132,7 @@ struct Provenance {
     int32_t strict_chunk  = 0;
     bool    strict_frozen = false; // no further extension (state not cold-equivalent)
     // Level 2: [0, relaxed_end) was produced by contiguous single-slot prefill
-    // chunks with M > kBinvSmallMaxM (BINV prefill regime).
+    // chunks whose dispatch class equals that of a full chunk C (see dispatch_class).
     int32_t relaxed_end   = 0;
 
     void reset() noexcept { *this = Provenance{}; }
@@ -133,7 +148,8 @@ struct Provenance {
     }
 
     // Called on rank 0 after every successful single-slot prefill forward.
-    void observe_prefill_chunk(int32_t pos0, int32_t m, int32_t prompt_total_len, int32_t chunk_c) noexcept {
+    void observe_prefill_chunk(int32_t pos0, int32_t m, int32_t prompt_total_len, int32_t chunk_c,
+                               const DispatchThresholds& th = DispatchThresholds{}) noexcept {
         if (pos0 < 0 || m <= 0) return;
         const int64_t end = static_cast<int64_t>(pos0) + m;
         // Level 1.
@@ -145,7 +161,8 @@ struct Provenance {
             strict_chunk = chunk_c;
         }
         // Level 2.
-        if (m > kBinvSmallMaxM && pos0 <= relaxed_end && end > relaxed_end) {
+        if (m > kBinvSmallMaxM && chunk_c > 0 && dispatch_class(m, th) == dispatch_class(chunk_c, th) &&
+            pos0 <= relaxed_end && end > relaxed_end) {
             relaxed_end = static_cast<int32_t>(std::min<int64_t>(end, INT32_MAX));
         }
     }
@@ -171,6 +188,7 @@ struct Inputs {
     int32_t donor_len    = 0;     // tokens held by the donor slot (seq_len at park)
     int32_t chunk        = 0;     // engine max_prefill_chunk C
     Provenance prov{};
+    DispatchThresholds disp{};
 };
 
 // Shared preconditions. A plan always has s >= kGranule, s % kGranule == 0,
@@ -185,6 +203,7 @@ inline bool plan_invariants_hold(const Plan& p, const Inputs& in) noexcept {
            s + kEncoderCone <= w && w <= in.lcp && w <= in.donor_len &&
            in.lcp <= in.prompt_len && in.prompt_len - s >= kMinReplay &&
            m1 > kBinvSmallMaxM && m1 <= in.chunk && w <= b1 &&
+           dispatch_class(m1, in.disp) == dispatch_class(in.chunk, in.disp) &&
            (b1 == in.prompt_len || (in.chunk > 0 && (b1 % in.chunk) == 0)) &&
            (in.chunk % 2) == 0;
 }
@@ -253,6 +272,12 @@ inline Plan plan_cone(const Inputs& in) noexcept {
         const int32_t m1 = b1 - s;
         const int32_t w = std::min(w0, floor_to(b1, kGranule));
         if (m1 <= kBinvSmallMaxM || s + kEncoderCone > w) continue;
+        // Dispatch parity: the lead-in chunk, the cold chunk holding its rows (and the kept
+        // donor rows) and a full chunk must share one kernel-dispatch class.
+        const int64_t cold_start = (static_cast<int64_t>(s) / C) * C;
+        const int64_t m_cold = std::min<int64_t>(C, P - cold_start);
+        const uint32_t cls = dispatch_class(C, in.disp);
+        if (dispatch_class(m1, in.disp) != cls || dispatch_class(m_cold, in.disp) != cls) continue;
         p.found = true;
         p.level = kLevelCone;
         p.replay_start = s;
@@ -278,6 +303,26 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
     if (!a.found) return b;
     if (!b.found) return a;
     return (b.replay_start > a.replay_start) ? b : a;
+}
+
+// Startup-agreement capability: folded into the startup protocol revision whenever resume is
+// enabled, so a peer without (or with a different) resume protocol fails closed at boot.
+inline constexpr uint64_t kResumeProtoVersion = 3;
+inline constexpr uint64_t startup_proto_tag(int32_t level) noexcept {
+    return level <= 0 ? 0ULL
+                      : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) | static_cast<uint64_t>(level & 0xFF));
+}
+
+// All-rank admission protocol for a resume (CMD_ADOPT_PARKED + kAdoptFlagResume): every rank
+// applies the share/arm locally (exceptions count as failure), then all ranks exchange one vote.
+//   transport failed            -> Fatal (the mesh is unusable, as for any failed collective)
+//   transport ok, all ranks ok  -> Commit
+//   transport ok, any rank fail -> RollbackLocal: every rank resets the child locally (drops the
+//                                  page references; the donor is never modified) and rank 0 takes
+//                                  the RESUME=0 path for the request.
+enum class ResumeVote : uint8_t { kCommit = 0, kRollbackLocal = 1, kFatal = 2 };
+inline constexpr ResumeVote resume_vote_outcome(bool transport_ok, bool all_ranks_ok) noexcept {
+    return !transport_ok ? ResumeVote::kFatal : (all_ranks_ok ? ResumeVote::kCommit : ResumeVote::kRollbackLocal);
 }
 
 // Wire encoding of a resume inside CMD_ADOPT_PARKED: hdr.flags = kAdoptFlagResume,

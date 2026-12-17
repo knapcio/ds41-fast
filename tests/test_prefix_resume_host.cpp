@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <random>
+#include <climits>
 #include <set>
 #include <vector>
 
@@ -130,11 +131,12 @@ static void test_cone_boundary() {
     REQUIRE(!simulate(s, s, P).exact);
 }
 
-static pr::Provenance cold_prov(int32_t P, int32_t C) {
+static pr::Provenance cold_prov(int32_t P, int32_t C,
+                                const pr::DispatchThresholds& th = pr::DispatchThresholds{}) {
     pr::Provenance pv;
     for (int32_t pos = 0; pos < P; pos += C) {
         const int32_t m = std::min(C, P - pos);
-        pv.observe_prefill_chunk(pos, m, P, C);
+        pv.observe_prefill_chunk(pos, m, P, C, th);
     }
     return pv;
 }
@@ -207,7 +209,7 @@ static void test_planner_examples() {
         REQUIRE(p1.found && p1.replay_start == 3 * C && p1.keep_len == 64896);
         REQUIRE(simulate(p1.replay_start, p1.keep_len, in.prompt_len).exact);
         pr::Plan p2 = pr::plan_cone(in);
-        REQUIRE(p2.found && p2.keep_len == 64896 && p2.replay_start == ((64896 - 2540) / 128) * 128);
+        REQUIRE(p2.found && p2.keep_len == 64896 && p2.replay_start == 65536 - 3584); // lead-in raised to the ping-pong class
         REQUIRE(simulate(p2.replay_start, p2.keep_len, in.prompt_len).exact);
     }
     // Too short a common prefix.
@@ -478,17 +480,21 @@ static Chunk chunk_of(int r, int origin, int first, int C, int end) {
     const int st = origin + first + k * C;
     return {st, std::min(C, end - st)};
 }
-static bool compatible(Chunk a, Chunk b) {
-    return (a.start == b.start && a.m == b.m) || (a.m > pr::kBinvSmallMaxM && b.m > pr::kBinvSmallMaxM);
+// Compatible = identical chunk (same start and M) or same dispatch class in the prefill regime.
+static bool compatible(Chunk a, Chunk b, const pr::DispatchThresholds& th) {
+    return (a.start == b.start && a.m == b.m) ||
+           (a.m > pr::kBinvSmallMaxM && b.m > pr::kBinvSmallMaxM &&
+            pr::dispatch_class(a.m, th) == pr::dispatch_class(b.m, th));
 }
 // first_chunk <= 0 models the pre-fix behaviour: natural chunks of C starting at s.
-static bool regime_ok(int s, int w, int first_chunk, int P, int C, int donor_len) {
+static bool regime_ok(int s, int w, int first_chunk, int P, int C, int donor_len,
+                      const pr::DispatchThresholds& th = pr::DispatchThresholds{}) {
     const int first = first_chunk > 0 ? first_chunk : C;
     for (int r = s; r < P; ++r) {
-        if (!compatible(chunk_of(r, s, first, C, P), chunk_of(r, 0, C, C, P))) return false;
+        if (!compatible(chunk_of(r, s, first, C, P), chunk_of(r, 0, C, C, P), th)) return false;
     }
     for (int r = 0; r < w; ++r) {
-        if (!compatible(chunk_of(r, 0, C, C, donor_len), chunk_of(r, 0, C, C, P))) return false;
+        if (!compatible(chunk_of(r, 0, C, C, donor_len), chunk_of(r, 0, C, C, P), th)) return false;
     }
     return true;
 }
@@ -498,7 +504,8 @@ static void test_regime_doc17k_repro() {
     // (cold chunks 16384 + 648), lcp 17021, C = 16384.
     const int C = 16384, P = 17032, D = 17758, d = 17021;
     pr::Inputs in{d, P, D, C, cold_prov(D, C)};
-    REQUIRE(in.prov.relaxed_end == D);
+    // The donor's 1374-row tail chunk is below the ping-pong threshold (other dispatch class).
+    REQUIRE(in.prov.relaxed_end == 16384);
     // Pre-fix plan: s = 11904, w = 16896, one 5128-row replay chunk.
     const int s_old = ((std::min((d / 128) * 128 - pr::kEncoderCone, P - pr::kMinReplay)) / 128) * 128;
     REQUIRE(s_old == 11904);
@@ -541,6 +548,118 @@ static void test_regime_fuzz() {
     std::printf("  regime fuzz: %d plans ok; %d would break with natural chunking\n", checked, old_bad);
 }
 
+// Review P2: M > 1024 alone does not make dispatch identical. With DS41_SP_MIN_M=8192 a
+// 4,480-row lead-in would run without SP while the cold 16,384-row chunk runs with SP.
+static void test_dispatch_class_gate() {
+    const int C = 16384, P = 17032, D = 17758, d = 17021;
+    pr::DispatchThresholds sp8k;
+    sp8k.sp_min_m = 8192;
+    REQUIRE(pr::dispatch_class(4480, sp8k) != pr::dispatch_class(16384, sp8k));
+    REQUIRE(pr::dispatch_class(4480, pr::DispatchThresholds{}) == pr::dispatch_class(16384, pr::DispatchThresholds{}));
+    REQUIRE(pr::dispatch_class(2000, pr::DispatchThresholds{}) != pr::dispatch_class(16384, pr::DispatchThresholds{}));
+    pr::Inputs in{d, P, D, C, cold_prov(D, C, sp8k)};
+    in.disp = sp8k;
+    REQUIRE(!regime_ok(11904, 16384, 4480, P, C, D, sp8k));  // the default-threshold plan crosses SP
+    pr::Plan p = pr::plan_cone(in);
+    REQUIRE(p.found && p.first_chunk >= 8192 && p.replay_start == 8192 && p.keep_len == 16384);
+    REQUIRE(regime_ok(p.replay_start, p.keep_len, p.first_chunk, P, C, D, sp8k));
+    REQUIRE(simulate(p.replay_start, p.keep_len, P).exact);
+    // SP unavailable: no SP bit for any M, the gate reduces to the BINV + ping-pong classes.
+    pr::DispatchThresholds nosp;
+    nosp.sp_min_m = INT32_MAX;
+    pr::Inputs in2{d, P, D, C, cold_prov(D, C, nosp)};
+    in2.disp = nosp;
+    pr::Plan q = pr::plan_cone(in2);
+    REQUIRE(q.found && q.replay_start == 11904);
+    REQUIRE(regime_ok(q.replay_start, q.keep_len, q.first_chunk, P, C, D, nosp));
+    // Fuzz over thresholds: every plan respects the class gate and the cone.
+    std::mt19937 rng(4242u);
+    const int32_t sps[] = {1025, 2048, 4096, 8192, INT32_MAX};
+    const int32_t pps[] = {64, 3584, 8193};
+    int checked = 0;
+    for (int it = 0; it < 200; ++it) {
+        pr::DispatchThresholds th;
+        th.sp_min_m = sps[rng() % 5];
+        th.pp_min_m = pps[rng() % 3];
+        const int32_t CC = (rng() % 2) ? 16384 : 8192;
+        const int32_t donor = 6000 + static_cast<int32_t>(rng() % 40000);
+        const int32_t PP = 6000 + static_cast<int32_t>(rng() % 40000);
+        const int32_t lcp = static_cast<int32_t>(rng() % (std::min(donor, PP) + 1));
+        pr::Inputs fi{lcp, PP, donor, CC, cold_prov(donor, CC, th)};
+        fi.disp = th;
+        for (int lvl = 1; lvl <= 2; ++lvl) {
+            const pr::Plan fp = pr::plan_best(lvl, fi);
+            REQUIRE(pr::plan_invariants_hold(fp, fi));
+            if (!fp.found) continue;
+            ++checked;
+            REQUIRE(regime_ok(fp.replay_start, fp.keep_len, fp.first_chunk, PP, CC, donor, th));
+            REQUIRE(simulate(fp.replay_start, fp.keep_len, PP).exact);
+        }
+    }
+    REQUIRE(checked > 40);
+    std::printf("  dispatch-class fuzz: %d plans ok\n", checked);
+}
+
+// Review P0/P1: admission vote, startup capability, sentinel redirect, all-rank rollback.
+static void test_vote_and_protocol() {
+    REQUIRE(pr::resume_vote_outcome(true, true) == pr::ResumeVote::kCommit);
+    REQUIRE(pr::resume_vote_outcome(true, false) == pr::ResumeVote::kRollbackLocal);
+    REQUIRE(pr::resume_vote_outcome(false, true) == pr::ResumeVote::kFatal);
+    REQUIRE(pr::resume_vote_outcome(false, false) == pr::ResumeVote::kFatal);
+    REQUIRE(pr::startup_proto_tag(0) == 0ULL);
+    REQUIRE(pr::startup_proto_tag(1) != 0ULL && pr::startup_proto_tag(2) != 0ULL);
+    REQUIRE(pr::startup_proto_tag(1) != pr::startup_proto_tag(2));
+    // A peer without resume (tag 0) and one with resume fold different protocol revisions.
+    REQUIRE((15ULL ^ pr::startup_proto_tag(1)) != 15ULL);
+}
+
+// Host model of the page-table redirect: writers skip negative pages (as every CUDA writer
+// variant does: `if (phys_page < 0) return;` / `ppage >= 0`). Suppressing [s, w) leaves the
+// shared donor bytes untouched, writes nothing anywhere else, and restores the table exactly.
+static void test_sentinel_redirect_model() {
+    const int pages = 8, per_page = 64;
+    std::vector<int32_t> table = {10, 11, 12, 13, 14, 15, 16, 17};
+    std::vector<int> pool(static_cast<size_t>(32 * per_page), 7);  // donor bytes = 7
+    const std::vector<int> before = pool;
+    const std::vector<int32_t> orig = table;
+    const int pi0 = 2, pi1 = 5;                                    // redirected pages
+    for (int i = pi0; i < pi1; ++i) table[static_cast<size_t>(i)] = -1;
+    // Two writer shapes: one row per CTA, and a page-batched writer; both skip pg < 0.
+    for (int c = pi0 * per_page; c < pages * per_page; ++c) {
+        const int32_t pg = table[static_cast<size_t>(c / per_page)];
+        if (pg < 0) continue;
+        pool[static_cast<size_t>(pg * per_page + c % per_page)] = 1000 + c;
+    }
+    for (int pi = pi0; pi < pages; ++pi) {
+        const int32_t pg = table[static_cast<size_t>(pi)];
+        if (pg < 0) continue;
+        for (int o = 0; o < per_page; ++o) pool[static_cast<size_t>(pg * per_page + o)] = 1000 + pi * per_page + o;
+    }
+    for (int i = pi0; i < pi1; ++i) table[static_cast<size_t>(i)] = orig[static_cast<size_t>(i)];
+    REQUIRE(table == orig);
+    for (int i = 0; i < 32 * per_page; ++i) {
+        const int pg = i / per_page;
+        const bool redirected = pg >= orig[pi0] && pg < orig[pi1];
+        const bool written = pg >= orig[pi1] && pg <= orig[pages - 1];
+        if (redirected || !written) REQUIRE(pool[static_cast<size_t>(i)] == before[static_cast<size_t>(i)]);
+    }
+    // All-rank rollback: rank 2 fails its share; the vote rolls every rank back and each rank's
+    // donor keeps exactly its pages and holder counts.
+    std::vector<MiniPool> ranks(4, MiniPool(200, 4));
+    for (auto& r : ranks) REQUIRE(r.grow(0, 50));
+    bool votes[4];
+    for (int r = 0; r < 4; ++r) votes[r] = (r != 2) && ranks[static_cast<size_t>(r)].share(1, 0, 40);
+    bool all_ok = true;
+    for (bool v : votes) all_ok = all_ok && v;
+    REQUIRE(pr::resume_vote_outcome(true, all_ok) == pr::ResumeVote::kRollbackLocal);
+    for (auto& r : ranks) {
+        r.reset(1);
+        REQUIRE(r.consistent());
+        REQUIRE(r.used() == 50 && r.tables[0].size() == 50u);
+        for (int32_t pg : r.tables[0]) REQUIRE(r.shares.refs(pg) == 0);
+    }
+}
+
 int main() {
     test_constants();
     test_cone_boundary();
@@ -554,6 +673,9 @@ int main() {
     test_alternation_contract();
     test_regime_doc17k_repro();
     test_regime_fuzz();
+    test_dispatch_class_gate();
+    test_vote_and_protocol();
+    test_sentinel_redirect_model();
     std::printf("test_prefix_resume_host: all passed\n");
     return 0;
 }

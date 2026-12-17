@@ -498,11 +498,9 @@ inline void clear_slot_checkpoints_locked(ds41_engine_t* engine, int32_t slot_id
     }
 }
 
-inline bool reset_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
+// Rank-local part of a slot reset (no broadcast). Every rank runs it identically.
+inline bool reset_slot_local_locked(ds41_engine_t* engine, int32_t slot_id) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_in_use.size()) return true;
-    if (engine->cluster.is_active() && engine->cfg.rank == 0) {
-        if (!engine->cluster.broadcast_reset_slot(slot_id)) return false;
-    }
     if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
         if (!ds41::reset_runtime_slot(engine->tp4_runtime, slot_id)) return false;
     }
@@ -517,6 +515,14 @@ inline bool reset_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
     }
     engine->slot_in_use[static_cast<size_t>(slot_id)] = 0u;
     return true;
+}
+
+inline bool reset_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
+    if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_in_use.size()) return true;
+    if (engine->cluster.is_active() && engine->cfg.rank == 0) {
+        if (!engine->cluster.broadcast_reset_slot(slot_id)) return false;
+    }
+    return reset_slot_local_locked(engine, slot_id);
 }
 
 inline bool checkpoint_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id, int32_t ckpt_id) {
@@ -643,15 +649,62 @@ inline bool apply_prefix_resume_locked(
     return true;
 }
 
+// DS41_PREFIX_RESUME admission, run identically on EVERY rank right after CMD_ADOPT_PARKED:
+// apply locally (any exception or failure is a "no" vote), then one all-rank vote.
+//   kCommit        -> *committed = true on every rank.
+//   kRollbackLocal -> every rank resets the child locally (page references dropped, donor
+//                     untouched); *committed = false; rank 0 continues on the RESUME=0 path.
+//   kFatal         -> returns false (vote transport failed: the mesh is unusable).
+inline bool prefix_resume_apply_and_vote_locked(
+    ds41_engine_t* engine,
+    int32_t child_slot,
+    int32_t donor_slot,
+    int32_t replay_start,
+    int32_t keep_len,
+    bool* committed
+) {
+    if (committed) *committed = false;
+    bool local_ok = false;
+    try {
+        local_ok = apply_prefix_resume_locked(engine, child_slot, donor_slot, replay_start, keep_len);
+    } catch (...) {
+        local_ok = false;
+    }
+    bool all_ok = false;
+    bool transport_ok = false;
+    try {
+        transport_ok = engine->tp4_runtime.vote_all_ranks(local_ok, &all_ok);
+    } catch (...) {
+        transport_ok = false;
+    }
+    if (engine->cluster.is_active() && engine->cfg.rank == 0) engine->cluster.note_collective_sync();
+    switch (ds41::prefix_resume::resume_vote_outcome(transport_ok, all_ok)) {
+        case ds41::prefix_resume::ResumeVote::kCommit:
+            if (committed) *committed = true;
+            return true;
+        case ds41::prefix_resume::ResumeVote::kRollbackLocal:
+            std::fprintf(stderr, "[ds41_engine] rank=%u prefix_resume vote failed (local_ok=%d): child %d rolled back\n",
+                         engine->cfg.rank, local_ok ? 1 : 0, child_slot);
+            return reset_slot_local_locked(engine, child_slot);
+        case ds41::prefix_resume::ResumeVote::kFatal:
+        default:
+            return false;
+    }
+}
+
 // Rank 0: broadcast + local resume of the freshly allocated `child_slot` from parked `donor_slot`.
 // The donor is NOT consumed (stays parked, keeps its checkpoints, LRU tick unchanged).
+// Returns false only on a fatal (transport) error; *committed tells whether the child resumed.
+// On a recoverable failure every rank has already reset the child.
 inline bool resume_child_from_parked_lockstep_locked(
     ds41_engine_t* engine,
     int32_t child_slot,
     int32_t donor_slot,
-    const ds41::prefix_resume::Plan& plan
+    const ds41::prefix_resume::Plan& plan,
+    bool* committed
 ) {
-    if (!plan.found) return false;
+    if (committed) *committed = false;
+    if (!plan.found) return true;
     if (engine->cluster.is_active() && engine->cfg.rank == 0) {
         if (!engine->cluster.broadcast_adopt_parked(
                 child_slot, static_cast<int32_t>(ds41::prefix_resume::kAdoptFlagResume),
@@ -659,7 +712,11 @@ inline bool resume_child_from_parked_lockstep_locked(
             return false;
         }
     }
-    if (!apply_prefix_resume_locked(engine, child_slot, donor_slot, plan.replay_start, plan.keep_len)) return false;
+    bool ok = false;
+    if (!prefix_resume_apply_and_vote_locked(engine, child_slot, donor_slot, plan.replay_start, plan.keep_len, &ok)) {
+        return false;
+    }
+    if (!ok) return true;
     if (engine->tage_ras) {
         auto& hist = engine->slot_history[static_cast<size_t>(child_slot)];
         engine->tage_ras->reset_slot(child_slot);
@@ -685,6 +742,7 @@ inline bool resume_child_from_parked_lockstep_locked(
         pv.relaxed_end = std::min(pv.relaxed_end, plan.keep_len);
         engine->slot_resume_prov[static_cast<size_t>(child_slot)] = pv;
     }
+    if (committed) *committed = true;
     return true;
 }
 

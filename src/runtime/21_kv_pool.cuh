@@ -796,8 +796,7 @@ bool Ds41KvPool::arm_resume_redirect(int slot_id, int replay_start, int keep_len
     if (rr_.size() != static_cast<size_t>(max_slots_)) rr_.resize(static_cast<size_t>(max_slots_));
     disarm_resume_redirect(slot_id);
     if (replay_start <= 0 || keep_len <= replay_start ||
-        (replay_start % (2 * kKvPageTokens)) != 0 || (keep_len % (2 * kKvPageTokens)) != 0 ||
-        free_pages_.empty()) {
+        (replay_start % (2 * kKvPageTokens)) != 0 || (keep_len % (2 * kKvPageTokens)) != 0) {
         return false;
     }
     auto& r = rr_[static_cast<size_t>(slot_id)];
@@ -832,25 +831,18 @@ bool Ds41KvPool::arm_resume_redirect(int slot_id, int replay_start, int keep_len
         }
         r.cap_per_src = need_cap;
     }
-    const int32_t sink = free_pages_.back();
     const size_t per_src = 2u * static_cast<size_t>(r.cap_per_src);
-    std::vector<int32_t> h(static_cast<size_t>(kNumKvSources) * per_src, -1);
+    std::vector<int32_t> h(static_cast<size_t>(kNumKvSources) * per_src, -1); // sentinel half stays -1
     for (int src = 0; src < kNumKvSources; ++src) {
         const auto& tbl = host_page_tables_[slot_id][src];
         int32_t* orig = h.data() + static_cast<size_t>(src) * per_src;
-        int32_t* snk = orig + r.cap_per_src;
-        for (int i = pi0[src]; i < pi1[src]; ++i) {
-            orig[i - pi0[src]] = tbl[static_cast<size_t>(i)];
-            snk[i - pi0[src]] = sink;
-        }
+        for (int i = pi0[src]; i < pi1[src]; ++i) orig[i - pi0[src]] = tbl[static_cast<size_t>(i)];
     }
     // Synchronous: arming happens at admission, never inside a forward.
     if (cudaStreamSynchronize(stream_) != cudaSuccess ||
         cudaMemcpy(r.d_ids, h.data(), h.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
         return false;
     }
-    free_pages_.pop_back();
-    r.sink_page = sink;
     r.start = replay_start;
     r.keep = keep_len;
     r.pi0 = pi0;
@@ -860,13 +852,14 @@ bool Ds41KvPool::arm_resume_redirect(int slot_id, int replay_start, int keep_len
     return true;
 }
 
-bool Ds41KvPool::apply_resume_redirect(int slot_id, int src_idx, bool to_sink, cudaStream_t stream) {
+bool Ds41KvPool::apply_resume_redirect(int slot_id, int src_idx, bool suppress, cudaStream_t stream) {
     if (!resume_redirect_armed(slot_id) || src_idx < 0 || src_idx >= kNumKvSources) return true;
     const auto& r = rr_[static_cast<size_t>(slot_id)];
     const int n = r.pi1[src_idx] - r.pi0[src_idx];
     if (n <= 0 || r.d_ids == nullptr) return true;
     const size_t per_src = 2u * static_cast<size_t>(r.cap_per_src);
-    const int32_t* from = r.d_ids + static_cast<size_t>(src_idx) * per_src + (to_sink ? r.cap_per_src : 0);
+    // suppress: copy the -1 sentinels (writers skip negative pages); otherwise restore the ids.
+    const int32_t* from = r.d_ids + static_cast<size_t>(src_idx) * per_src + (suppress ? r.cap_per_src : 0);
     int32_t* dst = d_page_tables_ +
         static_cast<size_t>(slot_id * kNumKvSources + src_idx) * max_pages_per_slot_ + r.pi0[src_idx];
     return cudaMemcpyAsync(dst, from, static_cast<size_t>(n) * sizeof(int32_t),
@@ -875,14 +868,20 @@ bool Ds41KvPool::apply_resume_redirect(int slot_id, int src_idx, bool to_sink, c
 
 void Ds41KvPool::disarm_resume_redirect(int slot_id) noexcept {
     if (!resume_redirect_armed(slot_id)) return;
+    // Host state only: page-table rows are restored after each redirected write on stream_.
     auto& r = rr_[static_cast<size_t>(slot_id)];
-    // Page table rows are restored after each redirected write on the same stream, so the
-    // sink page may return to the free list now: a later owner writes it after those writes.
-    if (r.sink_page >= 0) free_pages_.push_back(r.sink_page);
-    r.sink_page = -1;
     r.start = r.keep = 0;
     r.pi0.fill(0);
     r.pi1.fill(0);
     r.armed = false;
     if (rr_armed_ > 0) --rr_armed_;
+}
+
+void Ds41KvPool::disarm_completed_resume_redirects() noexcept {
+    if (rr_armed_ <= 0) return;
+    for (int sl = 0; sl < max_slots_ && rr_armed_ > 0; ++sl) {
+        if (resume_redirect_armed(sl) && slot_seq_len_[static_cast<size_t>(sl)] >= rr_[static_cast<size_t>(sl)].keep) {
+            disarm_resume_redirect(sl);
+        }
+    }
 }

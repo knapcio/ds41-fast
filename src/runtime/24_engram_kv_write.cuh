@@ -129,10 +129,10 @@ bool Ds41Tp4Runtime::run_engram_layer(
 }
 
 // DS41_PREFIX_RESUME wrapper: for every slot with an armed resume redirect that this batch
-// writes below its keep_len, swap that slot's page-table entries for [replay_start, keep_len)
-// to its sink page around the write (all writers below address pages through
-// d_page_tables() on stream_), then restore them before any reader runs. A redirect
-// disarms once its slot's seq_len reached keep_len (first replay chunk done).
+// writes below its keep_len, set that slot's page-table entries for [replay_start, keep_len)
+// to the -1 sentinel around the write (all writers below address pages through
+// d_page_tables() on stream_ and skip negative pages), then restore them before any reader
+// runs. Redirects disarm right after the replay chunk commits seq_len (forward_tokens).
 // Zero work when nothing is armed (the default and DS41_PREFIX_RESUME=0).
 bool Ds41Tp4Runtime::run_kv_source_write(
     int layer_id,
@@ -147,11 +147,7 @@ bool Ds41Tp4Runtime::run_kv_source_write(
     if (kv_pool_.resume_redirects_armed() <= 0) {
         return run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s);
     }
-    for (int sl = 0; sl < kv_pool_.max_slots(); ++sl) {
-        if (kv_pool_.resume_redirect_armed(sl) && kv_pool_.slot_seq_len(sl) >= kv_pool_.resume_redirect_keep(sl)) {
-            kv_pool_.disarm_resume_redirect(sl);
-        }
-    }
+    kv_pool_.disarm_completed_resume_redirects(); // idempotent safety net
     const int src_idx = kv_source_index_for_layer(layer_id);
     int touched[4] = {-1, -1, -1, -1};
     int n_touched = 0;
@@ -175,14 +171,14 @@ bool Ds41Tp4Runtime::run_kv_source_write(
         }
     }
     for (int t = 0; t < n_touched; ++t) {
-        if (!kv_pool_.apply_resume_redirect(touched[t], src_idx, /*to_sink=*/true, stream_)) {
-            if (err_out) *err_out = "prefix resume: redirect to sink failed";
+        if (!kv_pool_.apply_resume_redirect(touched[t], src_idx, /*suppress=*/true, stream_)) {
+            if (err_out) *err_out = "prefix resume: redirect suppress failed";
             return false;
         }
     }
     const bool ok = run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s);
     for (int t = 0; t < n_touched; ++t) {
-        if (!kv_pool_.apply_resume_redirect(touched[t], src_idx, /*to_sink=*/false, stream_)) {
+        if (!kv_pool_.apply_resume_redirect(touched[t], src_idx, /*suppress=*/false, stream_)) {
             if (err_out) *err_out = "prefix resume: redirect restore failed";
             return false;
         }

@@ -61,6 +61,8 @@ struct ActiveReq {
     int32_t prompt_ckpt_len = 0;
     // DS41_PREFIX_RESUME: rows of the first replay chunk (ends on a cold chunk boundary), 0 = none.
     int32_t resume_first_chunk = 0;
+    // Validation builds only: a deliberately wrong (negative-control) resume never parks its slot.
+    bool resume_no_park = false;
     bool pending_prompt_ckpt = false; // Pass 16J: Defer 45 MB prompt-end checkpoint off TTFT critical path
     bool cancelled = false;
     bool exact_prefix_hit_pending_sample = false;

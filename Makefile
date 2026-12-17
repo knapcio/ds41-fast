@@ -716,6 +716,12 @@ $(BUILD)/test_p33c_dual_mb_w2_gpu: tests/test_p33c_dual_mb_w2_gpu.cu tests/w2_gp
 	$(NVCC) $(NVCC_FLAGS) --ptxas-options=-v $< -o $@
 
 LIB_CUDA_DEFS := -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1
+# Validation-only builds (make lib-cuda PREFIX_RESUME_VALIDATION=1) compile the deliberately wrong
+# DS41_PREFIX_RESUME_UNSAFE_SHIFT negative control. Never in production libraries.
+PREFIX_RESUME_VALIDATION ?=
+ifneq ($(strip $(PREFIX_RESUME_VALIDATION)),)
+  LIB_CUDA_DEFS += -DDS41_PREFIX_RESUME_VALIDATION=1
+endif
 LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o $(BUILD)/ds41_vision_loader.o $(BUILD)/ds41_vision_kernels.o
 
 # Optional dgx-spark-networking (sparknet) native C/CUDA transport (strict opt-in; pass SPARKNET_DIR=/path/to/dgx-spark-networking).

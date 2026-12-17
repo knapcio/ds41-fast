@@ -170,9 +170,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         if (eng->prefix_resume_level > 0) {
             const char* ced = std::getenv("DS41_CED_PREFILL");
             if (ced && ced[0] != '\0' && std::atoi(ced) == 0) eng->prefix_resume_level = 0;
+#if defined(DS41_PREFIX_RESUME_VALIDATION)
+            // Validation builds only (make ... PREFIX_RESUME_VALIDATION=1): negative control.
             if (const char* us = std::getenv("DS41_PREFIX_RESUME_UNSAFE_SHIFT"); us && us[0] != '\0') {
                 eng->prefix_resume_unsafe_shift = std::max(0, std::atoi(us)) / 128 * 128;
             }
+#endif
             std::fprintf(stderr, "[ds41_engine] rank=%u DS41_PREFIX_RESUME level=%d%s%s\n",
                          cfg->rank, eng->prefix_resume_level,
                          eng->prefix_resume_level == 0 ? " (disabled: DS41_CED_PREFILL=0)" : "",
@@ -768,7 +771,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     0x5031354A00000000ULL ^
                     (eng->tp4_runtime.pb_cert_ready() ? 0x5031355000000001ULL : 0ULL) ^
                     (eng->tp4_runtime.hfd_enabled()   ? 0x5031355000000002ULL : 0ULL) ^
-                    (static_cast<uint64_t>(static_cast<int32_t>(eng->spec_verify_policy)) << 40);
+                    (static_cast<uint64_t>(static_cast<int32_t>(eng->spec_verify_policy)) << 40) ^
+                    // DS41_PREFIX_RESUME: resume-capable protocol + level (0 when off -> unchanged digest).
+                    ds41::prefix_resume::startup_proto_tag(eng->prefix_resume_level);
                 local_agree.binary_digest_u64 = ds41::startup_runtime_config_digest_u64(
                     shard_engram_wkv,
                     shard_qkv,
@@ -1297,6 +1302,7 @@ static ds41_status_t ds41_engine_submit_internal(
             const auto cands = engine->parked_mgr.lcp_candidates(
                 prompt_tokens, prompt_len, pr::kEncoderCone + pr::kGranule);
             uint64_t best_lru = 0u;
+            const pr::DispatchThresholds disp = engine->tp4_runtime.prefix_resume_dispatch_thresholds();
             for (const auto& c : cands) {
                 if (c.slot_id < 0 || static_cast<size_t>(c.slot_id) >= engine->slot_resume_prov.size()) continue;
                 pr::Inputs in{};
@@ -1305,6 +1311,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 in.donor_len = std::min<int32_t>(c.kv_tokens,
                     engine->tp4_runtime.kv_pool().slot_seq_len(c.slot_id));
                 in.chunk = engine->max_prefill_chunk;
+                in.disp = disp;
                 in.prov = engine->slot_resume_prov[static_cast<size_t>(c.slot_id)];
                 const pr::Plan p = pr::plan_best(engine->prefix_resume_level, in);
                 if (!pr::resume_beats_checkpoint(p, park_match.found, park_match.hit_len,
@@ -1320,6 +1327,7 @@ static ds41_status_t ds41_engine_submit_internal(
                     best_lru = c.lru_tick;
                 }
             }
+#if defined(DS41_PREFIX_RESUME_VALIDATION)
             if (resume_plan.found && engine->prefix_resume_unsafe_shift > 0) {
                 const int32_t s2 = resume_plan.replay_start + engine->prefix_resume_unsafe_shift;
                 if (s2 < resume_plan.keep_len &&
@@ -1331,6 +1339,7 @@ static ds41_status_t ds41_engine_submit_internal(
                     resume_unsafe = true;
                 }
             }
+#endif
             if (resume_plan.found) park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
         }
         // Drop the resume and restore the checkpoint match (if its slot is still parked).
@@ -1345,7 +1354,8 @@ static ds41_status_t ds41_engine_submit_internal(
         // by remaining_tokens (root included), so rejected drafts fit inside
         // this reservation. Optional private fork tails are checked at dispatch.
         // A resume child gets a fresh slot whose first keep_len positions are the donor's
-        // physical pages: those pages and tokens are not charged twice; +1 redirect sink page.
+        // physical pages: those pages and tokens are not charged twice (no sink page: the
+        // write redirect uses the -1 page sentinel).
         const auto* pool = engine->use_tp4_runtime ? &engine->tp4_runtime.kv_pool() : nullptr;
         auto make_budget = [&]() {
             ds41::KvAdmissionBudget b;
@@ -1355,7 +1365,7 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             if (resume_plan.found) {
                 b.reserve(pool, -1, req_prompt, req_max_tok);
-                b.pages += 1 - ds41::prefix_resume::shared_pages_for(resume_plan.keep_len);
+                b.pages -= ds41::prefix_resume::shared_pages_for(resume_plan.keep_len);
             } else {
                 b.reserve(pool, park_match.found ? park_match.slot_id : -1, req_prompt, req_max_tok);
             }
@@ -1399,6 +1409,27 @@ static ds41_status_t ds41_engine_submit_internal(
         int32_t slot_id = -1;
         bool adopted_parked = false;
         bool resumed_parked = false;
+        // DS41_PREFIX_RESUME child rollback guard, armed the moment the child slot is reserved:
+        // any early return or exception before the request owns the slot resets the child on
+        // every rank (lockstep reset broadcast + local), which drops its shared-page references.
+        struct ResumeChildGuard {
+            ds41_engine_t* eng = nullptr;
+            int32_t slot = -1;
+            ~ResumeChildGuard() noexcept {
+                if (!eng || slot < 0) return;
+                try {
+                    if (!reset_slot_lockstep_locked(eng, slot) &&
+                        static_cast<size_t>(slot) < eng->slot_in_use.size()) {
+                        eng->slot_in_use[static_cast<size_t>(slot)] = 0u;
+                    }
+                } catch (...) {
+                    if (static_cast<size_t>(slot) < eng->slot_in_use.size()) {
+                        eng->slot_in_use[static_cast<size_t>(slot)] = 0u;
+                    }
+                }
+            }
+            void release() noexcept { slot = -1; }
+        } resume_child_guard{engine, -1};
         if (resume_plan.found) {
             int32_t child = alloc_slot_locked(engine);
             if (child < 0) {
@@ -1408,14 +1439,26 @@ static ds41_status_t ds41_engine_submit_internal(
                     child = alloc_slot_locked(engine);
                 }
             }
-            if (child >= 0 && resume_child_from_parked_lockstep_locked(engine, child, resume_donor, resume_plan)) {
+            bool committed = false;
+            if (child >= 0) {
+                resume_child_guard.slot = child;
+                if (!resume_child_from_parked_lockstep_locked(engine, child, resume_donor, resume_plan, &committed)) {
+                    return DS41_ERR_INTERNAL; // vote transport failed: the guard still resets the child
+                }
+                // A failed vote already reset the child on every rank (slot_in_use cleared).
+                if (!committed) resume_child_guard.release();
+            }
+            if (committed) {
                 slot_id = child;
                 adopted_parked = true; // a failed submit must reset the child on all ranks
                 resumed_parked = true;
                 engine->metrics.prefix_cache_hits++;
                 engine->prefix_resume_hits++;
                 engine->prefix_resume_saved_tokens += static_cast<uint64_t>(resume_plan.replay_start);
+                (void)resume_unsafe;
+#if defined(DS41_PREFIX_RESUME_VALIDATION)
                 if (resume_unsafe) engine->slot_resume_prov[static_cast<size_t>(child)].reset();
+#endif
                 std::fprintf(stderr,
                     "[ds41_engine] prefix_resume req=%llu slot=%d donor=%d level=%d P=%d lcp=%d keep=%d "
                     "replay_from=%d rows=%d first_chunk=%d\n",
@@ -1423,9 +1466,7 @@ static ds41_status_t ds41_engine_submit_internal(
                     resume_plan.prompt_len, resume_plan.lcp, resume_plan.keep_len, resume_plan.replay_start,
                     resume_plan.replay_rows(), resume_plan.first_chunk);
             } else {
-                // Fallback: the child may hold page references on some ranks; a lockstep reset
-                // drops them (the donor is never modified). Then take the existing path.
-                if (child >= 0 && !reset_slot_lockstep_locked(engine, child)) return DS41_ERR_INTERNAL;
+                // Fallback to the RESUME=0 path (the donor was never modified).
                 abandon_resume();
                 // The checkpoint path below may need more pages than the resume did.
                 budget = make_budget();
@@ -1493,6 +1534,7 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             void disarm() noexcept { slot = -1; }
         } slot_guard{engine, slot_id, adopted_parked};
+        resume_child_guard.release(); // slot_guard owns the resumed child from here on
 
         // Only encode vision spans AFTER all parameter, span, slot, KV, and RAM-floor checks succeed!
         DeviceVisionSlab vis_slab;
@@ -1550,6 +1592,7 @@ static ds41_status_t ds41_engine_submit_internal(
             r.prefill_done = resume_plan.replay_start;
             r.next_pos = resume_plan.replay_start;
             r.resume_first_chunk = resume_plan.first_chunk;
+            r.resume_no_park = resume_unsafe;
             r.exact_prefix_hit_pending_sample = false;
             r.prompt_ckpt_len = 0;
         } else if (adopted_parked) {

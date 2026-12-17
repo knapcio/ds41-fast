@@ -652,12 +652,16 @@ public:
     // Shared physical pages are reference counted: a page returns to the free list only when
     // its last holder releases it (reset/truncate of either slot), so the donor stays intact.
     bool share_prefix_pages(int dst_slot, int src_slot, int len);
-    // Per-slot write redirect: while armed for `slot_id`, every compressed/index write issued by
-    // run_kv_source_write for positions [replay_start, keep_len) of that slot lands on a private
-    // sink page; the resident (shared) entries stay readable and are never written.
+    // Per-slot write redirect: while armed for `slot_id`, run_kv_source_write sets that slot's
+    // page-table entries for [replay_start, keep_len) to the -1 sentinel around each write. Every
+    // writer variant already skips entries whose physical page is < 0, so the stores are
+    // suppressed (no shared sink page, no write races); the resident (shared) entries stay
+    // readable and are never written. disarm_completed_resume_redirects() runs right after a
+    // forward commits seq_len (eager and graph paths alike).
     bool arm_resume_redirect(int slot_id, int replay_start, int keep_len);
-    bool apply_resume_redirect(int slot_id, int src_idx, bool to_sink, cudaStream_t stream);
+    bool apply_resume_redirect(int slot_id, int src_idx, bool suppress, cudaStream_t stream);
     void disarm_resume_redirect(int slot_id) noexcept;
+    void disarm_completed_resume_redirects() noexcept;
     int  resume_redirects_armed() const noexcept { return rr_armed_; }
     bool resume_redirect_armed(int slot_id) const noexcept {
         return slot_id >= 0 && static_cast<size_t>(slot_id) < rr_.size() && rr_[static_cast<size_t>(slot_id)].armed;
@@ -740,10 +744,9 @@ private:
         bool armed = false;
         int start = 0;
         int keep = 0;
-        int sink_page = -1;
         std::array<int, kNumKvSources> pi0{};
         std::array<int, kNumKvSources> pi1{};
-        int32_t* d_ids = nullptr;   // [kNumKvSources][2][cap_per_src]: orig ids, sink ids
+        int32_t* d_ids = nullptr;   // [kNumKvSources][2][cap_per_src]: orig ids, -1 sentinels
         int cap_per_src = 0;
     };
     std::vector<ResumeRedirect> rr_;
@@ -1939,6 +1942,11 @@ public:
         int keep_len,
         std::string* err_out = nullptr
     );
+    // One host collective: every rank contributes local_ok. Returns false only if the transport
+    // failed; *all_ok tells whether every rank reported success.
+    bool vote_all_ranks(bool local_ok, bool* all_ok);
+    // Chunk-size dispatch thresholds used by the level-2 planner (rank-consistent).
+    ds41::prefix_resume::DispatchThresholds prefix_resume_dispatch_thresholds() const noexcept;
     bool sample_from_slot_last_hidden(
         int slot_id,
         int32_t position,
