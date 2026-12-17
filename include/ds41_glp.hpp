@@ -110,6 +110,15 @@ inline GlpFusedSwitches glp_fused_switches_from_env() noexcept {
     return s;
 }
 
+// Immutable process-wide snapshot, read once from the environment on first use. The runtime
+// (kernel selection, AllReduce op) and the startup agreement digest both read THIS snapshot,
+// so they always agree, even if the environment changes or an engine is re-created later.
+// (Inline function: one static instance per shared library, i.e. one per libds41_fast.so.)
+inline const GlpFusedSwitches& glp_fused_switches_snapshot() noexcept {
+    static const GlpFusedSwitches snap = glp_fused_switches_from_env();
+    return snap;
+}
+
 // Switches that actually change execution: both parts act only on hc_fold_pre_engram layers.
 inline GlpFusedSwitches effective_glp_fused_switches(const GlpFile& glp, GlpFusedSwitches env) noexcept {
     if (!glp.hc_fold_active()) return GlpFusedSwitches{};

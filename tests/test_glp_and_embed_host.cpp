@@ -857,6 +857,40 @@ static void test_glp_fused_startup_agreement() {
     std::printf("[PASS] DS41_GLP_FUSED effective switches in StartupAgreement: mixed ranks rejected, flag-off digest unchanged!\n");
 }
 
+// The runtime (env_glp_fused_*) and the startup agreement digest read one immutable
+// snapshot; later environment changes (e.g. before an engine is re-created) change neither.
+static void test_glp_fused_snapshot_is_immutable() {
+    ds41::GlpFile hc{};
+    hc.enabled = true;
+    hc.effective_alpha = 1.0f;
+    hc.hook_point = ds41::GlpHookPoint::HcFoldPreEngram;
+    ds41::GlpLayerDirection dir{};
+    dir.layer_index = 3;
+    dir.direction.assign(static_cast<size_t>(ds41::glp::kExpectedHiddenSize), 0.0f);
+    hc.layers.push_back(dir);
+
+    // First use in this process: FUSED=1, AG=0.
+    set_glp_fused_env("1", nullptr, "0");
+    const ds41::GlpFusedSwitches& snap = ds41::glp::glp_fused_switches_snapshot();
+    REQUIRE(snap.ffn && !snap.ag);
+    const uint64_t base = 0x0123456789ABCDEFull;
+    const ds41::GlpFusedSwitches eff0 = ds41::glp::effective_glp_fused_switches(hc, snap);
+    const uint64_t digest0 = ds41::fold_glp_fused_startup_agreement(base, eff0.ffn, eff0.ag);
+
+    // Environment changes afterwards: a fresh parse differs, the snapshot does not.
+    set_glp_fused_env("1", "0", "1");
+    REQUIRE(!ds41::glp::glp_fused_switches_from_env().ffn && ds41::glp::glp_fused_switches_from_env().ag);
+    set_glp_fused_env(nullptr, nullptr, nullptr);
+    const ds41::GlpFusedSwitches& again = ds41::glp::glp_fused_switches_snapshot();
+    REQUIRE(&again == &snap);
+    REQUIRE(again.ffn && !again.ag);
+    const ds41::GlpFusedSwitches eff1 = ds41::glp::effective_glp_fused_switches(hc, again);
+    REQUIRE(ds41::fold_glp_fused_startup_agreement(base, eff1.ffn, eff1.ag) == digest0);
+    REQUIRE(digest0 == ds41::fold_glp_fused_startup_agreement(base, true, false));
+
+    std::printf("[PASS] DS41_GLP_FUSED snapshot: runtime and startup digest share one immutable read of the environment!\n");
+}
+
 } // namespace
 
 int main() {
@@ -867,6 +901,7 @@ int main() {
     test_glp_invalid_files();
     test_glp_weightless_v3_mhc_and_isolation();
     test_glp_fused_startup_agreement();
+    test_glp_fused_snapshot_is_immutable();
     std::printf("=== ALL HOST GLP & SHARDED EMBED TESTS PASSED ===\n");
     return 0;
 }
