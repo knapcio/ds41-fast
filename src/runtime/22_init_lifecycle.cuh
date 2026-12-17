@@ -578,6 +578,31 @@ bool Ds41Tp4Runtime::init(
     // (-235.93 MB RAM saved per Spark, -78.64 MB/step DRAM read saved, 0-ULP bit-identical!).
     mhc_onthefly_fp32_ = ds41::mhc_behind_ar::env_mhc_onthefly_fp32();
     mhc_behind_ar_     = ds41::mhc_behind_ar::env_mhc_behind_ar();
+    // DS41_MHC_SIDE_STREAM=1..3: the deferred projection runs on its own stream,
+    // joined by event before the AR epilogue. Nothing is created when off.
+    mhc_side_mode_       = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
+    mhc_core_fork_task_  = nullptr;
+    {
+        const auto mode = ds41::mhc_behind_ar::env_mhc_side_stream();
+        if (mhc_behind_ar_ && mode != ds41::mhc_behind_ar::MhcSideStreamMode::kOff) {
+            int least_prio = 0, greatest_prio = 0;
+            (void)cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
+            const bool low = ds41::mhc_behind_ar::parse_mhc_side_stream_low_prio(
+                std::getenv("DS41_MHC_SIDE_STREAM_PRIO"));
+            if (!check_cuda(cudaStreamCreateWithPriority(&s_mhc_, cudaStreamNonBlocking,
+                                                         low ? least_prio : greatest_prio),
+                            "cudaStreamCreateWithPriority s_mhc", err_out) ||
+                !check_cuda(cudaEventCreateWithFlags(&ev_mhc_fork_, cudaEventDisableTiming), "ev_mhc_fork", err_out) ||
+                !check_cuda(cudaEventCreateWithFlags(&ev_mhc_join_attn_, cudaEventDisableTiming), "ev_mhc_join_attn", err_out) ||
+                !check_cuda(cudaEventCreateWithFlags(&ev_mhc_join_ffn_, cudaEventDisableTiming), "ev_mhc_join_ffn", err_out)) {
+                destroy();
+                return false;
+            }
+            mhc_side_mode_ = mode;
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=%d (deferred mHC on a %s-priority stream)\n",
+                         weights_->rank(), static_cast<int>(mode), low ? "low" : "high");
+        }
+    }
     if (!mhc_onthefly_fp32_ && (H & 63) == 0) {
         const size_t hilo_bytes = static_cast<size_t>(24) * 4 * H * 3 * sizeof(__nv_bfloat16);
         for (int L = cfg_.start_layer; L < cfg_.end_layer && L < kNumLayers; ++L) {
@@ -1896,6 +1921,9 @@ void Ds41Tp4Runtime::destroy() {
     if (ev_aux_idle_)         { cudaEventDestroy(ev_aux_idle_);         ev_aux_idle_ = nullptr; }
     if (ev_dspark_mhc_start_) { cudaEventDestroy(ev_dspark_mhc_start_); ev_dspark_mhc_start_ = nullptr; }
     if (ev_dspark_mhc_done_)  { cudaEventDestroy(ev_dspark_mhc_done_);  ev_dspark_mhc_done_ = nullptr; }
+    if (ev_mhc_fork_)         { cudaEventDestroy(ev_mhc_fork_);         ev_mhc_fork_ = nullptr; }
+    if (ev_mhc_join_attn_)    { cudaEventDestroy(ev_mhc_join_attn_);    ev_mhc_join_attn_ = nullptr; }
+    if (ev_mhc_join_ffn_)     { cudaEventDestroy(ev_mhc_join_ffn_);     ev_mhc_join_ffn_ = nullptr; }
     if (z2b_bridge_) {
         z2b_bridge_->destroy();
         delete z2b_bridge_;
@@ -1920,6 +1948,9 @@ void Ds41Tp4Runtime::destroy() {
     destroy_ev(ev_hfd_upd_done_);
     destroy_pb_cert_head();
     clear_glp();
+    if (s_mhc_)  { (void)cudaStreamSynchronize(s_mhc_); cudaStreamDestroy(s_mhc_); s_mhc_ = nullptr; }
+    mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
+    mhc_core_fork_task_ = nullptr;
     if (s_aux_)  { cudaStreamDestroy(s_aux_);  s_aux_ = nullptr; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     initialized_ = false;

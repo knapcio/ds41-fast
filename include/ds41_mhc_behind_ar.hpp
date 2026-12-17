@@ -106,6 +106,41 @@ inline bool env_mhc_behind_ar() noexcept {
     return parse_env_default_on("DS41_MHC_BEHIND_AR");
 }
 
+// DS41_MHC_SIDE_STREAM (default 0): issue deferred mHC projections on a
+// dedicated high-priority stream and turn the AR-window callback into an event
+// join. Same kernel, inputs and buffers, so outputs are bit-identical.
+//   0  off (unchanged single-stream Pass 17B)
+//   1  attention projection forked at the attention core (after the q path),
+//      FFN projection forked at FFN entry (after the attention epilogue)
+//   2  attention as in 1; FFN projection stays in the MoE AR window
+//   3  both forked as soon as their inputs are final (attention at layer entry)
+// A fork placed before DRAM-light work hides the 1.97 MB read; a fork beside a
+// bandwidth-bound GEMV costs that GEMV about 1.97 MB of DRAM time instead.
+enum class MhcSideStreamMode : int { kOff = 0, kCoreAndFfn = 1, kCoreOnly = 2, kEntry = 3 };
+
+inline MhcSideStreamMode parse_mhc_side_stream(const char* v) noexcept {
+    if (v == nullptr || v[0] < '0' || v[0] > '3' || v[1] != '\0') return MhcSideStreamMode::kOff;
+    return static_cast<MhcSideStreamMode>(v[0] - '0');
+}
+
+inline MhcSideStreamMode env_mhc_side_stream() noexcept {
+    return parse_mhc_side_stream(std::getenv("DS41_MHC_SIDE_STREAM"));
+}
+
+inline constexpr bool side_stream_attn(MhcSideStreamMode m) noexcept { return m != MhcSideStreamMode::kOff; }
+inline constexpr bool side_stream_attn_at_core(MhcSideStreamMode m) noexcept {
+    return m == MhcSideStreamMode::kCoreAndFfn || m == MhcSideStreamMode::kCoreOnly;
+}
+inline constexpr bool side_stream_ffn(MhcSideStreamMode m) noexcept {
+    return m == MhcSideStreamMode::kCoreAndFfn || m == MhcSideStreamMode::kEntry;
+}
+
+// DS41_MHC_SIDE_STREAM_PRIO=low gives the side stream the least priority;
+// anything else (default) the greatest.
+inline bool parse_mhc_side_stream_low_prio(const char* v) noexcept {
+    return v != nullptr && std::strcmp(v, "low") == 0;
+}
+
 // The paired FP32 path already requires BINV's 40 splits, 1..8 rows and
 // fused Sinkhorn. Keep this scheduling experiment opt-in until GPU A/B.
 inline constexpr bool use_p41a_split40(int rows, int hidden, bool binv, bool enabled) noexcept {
@@ -242,27 +277,86 @@ inline bool can_defer_mhc_behind_ar(const MhcBehindArPolicyInput& in) noexcept {
 //        scope exit (normal OR error return), preventing dangling stack captures.
 // ============================================================================
 
+// Stream/event primitives for the DS41_MHC_SIDE_STREAM fork/join. The runtime
+// binds them to CUDA events; host tests bind them to a mock.
+template <typename StreamT>
+struct SideStreamOps {
+    StreamT side{};
+    std::function<void(StreamT main, StreamT side)> fork{};  // record on main, side waits
+    std::function<void(StreamT side)> record_join{};          // record after the projection
+    std::function<void(StreamT consumer)> wait_join{};        // consumer waits for that record
+    bool valid() const noexcept {
+        return static_cast<bool>(fork) && static_cast<bool>(record_join) && static_cast<bool>(wait_join);
+    }
+};
+
 template <typename StreamT>
 class DeferredMhcTask {
 public:
     DeferredMhcTask() = default;
 
     void arm(std::function<void(StreamT)> fn) {
-        fn_     = std::move(fn);
-        armed_  = static_cast<bool>(fn_);
-        ran_    = false;
-        calls_  = 0;
+        fn_           = std::move(fn);
+        armed_        = static_cast<bool>(fn_);
+        ran_          = false;
+        calls_        = 0;
+        side_pending_ = false;
+        forked_       = false;
+        ops_          = SideStreamOps<StreamT>{};
+    }
+
+    // DS41_MHC_SIDE_STREAM: arm for a later `fork_now`. Until then the task
+    // behaves exactly like `arm` (a join before the fork runs `fn` inline on
+    // the consumer stream, i.e. today's order). Invalid ops fall back to `arm`.
+    void arm_side(std::function<void(StreamT)> fn, const SideStreamOps<StreamT>& ops) {
+        arm(std::move(fn));
+        if (armed_ && ops.valid()) {
+            ops_          = ops;
+            side_pending_ = true;
+        }
+    }
+
+    // Issue the projection on the side stream, ordered after all work already
+    // on `main`. Afterwards the AR-window callback and `ensure_ran` only make
+    // the consumer wait for it. Returns true if it forked.
+    bool fork_now(StreamT main) {
+        if (!armed_ || ran_ || !side_pending_) return false;
+        side_pending_ = false;
+        ops_.fork(main, ops_.side);
+        fn_(ops_.side);
+        ops_.record_join(ops_.side);
+        forked_ = true;
+        return true;
+    }
+
+    // Fork immediately (inputs are final now).
+    void arm_forked(std::function<void(StreamT)> fn, StreamT main, const SideStreamOps<StreamT>& ops) {
+        arm_side(std::move(fn), ops);
+        (void)fork_now(main);
     }
 
     bool is_armed() const noexcept { return armed_; }
+    bool is_forked() const noexcept { return forked_; }
+    bool fork_pending() const noexcept { return armed_ && !ran_ && side_pending_; }
     bool has_run() const noexcept  { return ran_; }
     int  run_count() const noexcept { return calls_; }
+
+    // Error-path safety: a fork must be joined back before stream capture
+    // ends. No-op unless a forked task is still waiting for its join.
+    void join_if_forked(StreamT stream) {
+        if (forked_) ensure_ran(stream);
+    }
 
     // Invoked from inside the AR window (after signal_ready, before wait) OR fallback.
     void invoke_once(StreamT stream) {
         if (!armed_ || ran_) return;
         ran_ = true;
         ++calls_;
+        if (forked_) {
+            ops_.wait_join(stream);
+            return;
+        }
+        side_pending_ = false;
         if (fn_) fn_(stream);
     }
 
@@ -282,9 +376,12 @@ public:
 
 private:
     std::function<void(StreamT)> fn_{};
-    bool armed_ = false;
-    bool ran_   = false;
-    int  calls_ = 0;
+    SideStreamOps<StreamT> ops_{};
+    bool armed_        = false;
+    bool ran_          = false;
+    int  calls_        = 0;
+    bool side_pending_ = false;
+    bool forked_       = false;
 };
 
 template <typename StreamT>

@@ -349,6 +349,48 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     };
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t> attn_mhc_task{};
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t> ffn_mhc_task{};
+    // DS41_MHC_SIDE_STREAM: issue the deferred projection on `s_mhc_` instead of
+    // inside the AR window; the window callback / `ensure_ran` become an event
+    // join. Same kernel, inputs and buffers. `at_core` defers the fork to the
+    // attention-core hook in `run_attention_sublayer` (inputs stay final: the
+    // q path does not write d_h4, rsqrt or the mHC outputs/scratch).
+    namespace mbar = ds41::mhc_behind_ar;
+    auto arm_mhc_task = [&](mbar::DeferredMhcTask<cudaStream_t>& task, cudaEvent_t ev_join, bool side, bool at_core,
+                            std::function<void(cudaStream_t)> fn) {
+        if (!side || s_mhc_ == nullptr || ev_mhc_fork_ == nullptr || ev_join == nullptr) {
+            task.arm(std::move(fn));
+            return;
+        }
+        mbar::SideStreamOps<cudaStream_t> ops{};
+        ops.side = s_mhc_;
+        ops.fork = [this](cudaStream_t main_s, cudaStream_t side_s) {
+            cudaEventRecord(ev_mhc_fork_, main_s);
+            cudaStreamWaitEvent(side_s, ev_mhc_fork_, 0);
+        };
+        ops.record_join = [ev_join](cudaStream_t side_s) { cudaEventRecord(ev_join, side_s); };
+        ops.wait_join = [ev_join](cudaStream_t consumer) { cudaStreamWaitEvent(consumer, ev_join, 0); };
+        if (at_core) {
+            task.arm_side(std::move(fn), ops);
+            mhc_core_fork_task_ = &task;
+        } else {
+            task.arm_forked(std::move(fn), stream_, ops);
+        }
+    };
+    const bool side_attn = mbar::side_stream_attn(mhc_side_mode_);
+    const bool side_attn_core = mbar::side_stream_attn_at_core(mhc_side_mode_);
+    const bool side_ffn = mbar::side_stream_ffn(mhc_side_mode_);
+    // Every return joins a pending fork, so stream capture never ends unjoined,
+    // and drops the core-fork pointer before the task leaves scope.
+    struct MhcForkJoinGuard {
+        Ds41Tp4Runtime* rt;
+        mbar::DeferredMhcTask<cudaStream_t>& attn;
+        mbar::DeferredMhcTask<cudaStream_t>& ffn;
+        ~MhcForkJoinGuard() {
+            rt->mhc_core_fork_task_ = nullptr;
+            attn.join_if_forked(rt->stream_);
+            ffn.join_if_forked(rt->stream_);
+        }
+    } mhc_fork_join_guard{this, attn_mhc_task, ffn_mhc_task};
 
     const int x_q_grid = (M_mhc * (H >> 5) + 15) / 16;
     const int x_q_grid_q = (M_mhc_q * (H >> 5) + 15) / 16;
@@ -392,7 +434,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             attn_sinkhorn_full_m = true;
         } else if (!attn_carry.attn_mhc_coeff_ready) {
             if (defer_attn_mhc) {
-                attn_mhc_task.arm([&](cudaStream_t s) {
+                arm_mhc_task(attn_mhc_task, ev_mhc_join_attn_, side_attn, side_attn_core, [&](cudaStream_t s) {
                     mark_mhc(s, p38a::AttnMhcStart);
                     (void)launch_mhc_proj_smallm_split(
                         d_h4, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_, M, s,
@@ -486,7 +528,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 d_act_fp8_, d_act_scale_);
         }
         attn_x_fp8_ready = true;
-        attn_mhc_task.arm([&](cudaStream_t s) {
+        arm_mhc_task(attn_mhc_task, ev_mhc_join_attn_, side_attn, side_attn_core, [&](cudaStream_t s) {
             mark_mhc(s, p38a::AttnMhcStart);
             if (d_glp_rsqrt_part_ != nullptr && glp_prev_layer >= 0 && glp_hc_fold_layer_active(glp_prev_layer) &&
                 M <= ds41::mhc_behind_ar::kMhcSplitScratchMaxM && H4 == kHcMult * kHiddenSize) {
@@ -873,7 +915,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             }
         }
         if (defer_ffn_mhc) {
-            ffn_mhc_task.arm([&, rsqrt_h4b](cudaStream_t s) {
+            arm_mhc_task(ffn_mhc_task, ev_mhc_join_ffn_, side_ffn, /*at_core=*/false, [&, rsqrt_h4b](cudaStream_t s) {
                 mark_mhc(s, p38a::MoeMhcStart);
                 (void)launch_mhc_proj_smallm_split(
                     d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], rsqrt_h4b, M, s,

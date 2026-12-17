@@ -2309,6 +2309,12 @@ private:
     cudaEvent_t             ev_shared_done_ = nullptr;
     cudaEvent_t             ev_l2pf_trigger_ = nullptr;
     cudaEvent_t             ev_aux_idle_ = nullptr;
+    // DS41_MHC_SIDE_STREAM: dedicated stream for the deferred mHC projection
+    // (not s_aux_, which carries the L2PF kernels). Created only when enabled.
+    cudaStream_t            s_mhc_ = nullptr;
+    cudaEvent_t             ev_mhc_fork_ = nullptr;
+    cudaEvent_t             ev_mhc_join_attn_ = nullptr;
+    cudaEvent_t             ev_mhc_join_ffn_ = nullptr;
     bool                    aux_stream_used_ = false;
     bool                    initialized_ = false;
     uint32_t                comm_seq_ = 1;
@@ -2339,6 +2345,11 @@ private:
     uint32_t*      d_mhc_arrive_ctr_ = nullptr; // 128 B Pass 17B: cache-line-aligned self-resetting arrive counter
     bool           mhc_onthefly_fp32_ = true; // Pass 17B: DS41_MHC_ONTHEFLY_FP32 (default 1)
     bool           mhc_behind_ar_     = true; // Pass 17B: DS41_MHC_BEHIND_AR (default 1)
+    // DS41_MHC_SIDE_STREAM (default 0). `mhc_core_fork_task_` is the attention
+    // task waiting for its fork at the attention core (modes 1, 2); it only ever
+    // points at a task on the stack of the running `forward_single_layer_impl`.
+    ds41::mhc_behind_ar::MhcSideStreamMode mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
+    ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_core_fork_task_ = nullptr;
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
     float*         d_mhc_inv_rms_ = nullptr; // [16] Pass 9C: 4-CTA broadcast inv_rms
     uint32_t*      d_mhc_barrier_ = nullptr; // [32] Pass 9C: [0..15]=arrive_ctr, [16..31]=epoch

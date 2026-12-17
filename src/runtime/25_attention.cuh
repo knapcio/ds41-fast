@@ -753,6 +753,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             d_stage_stamps_ + p38a::offset(layer_id, p38a::QPath), q_path);
     } else stamp_decode(p36a::offset(layer_id, p36a::AttnKvIdxFlash));
     if (op_prof_) prof_end(op_prof_->attn_qkv_ms);
+    // DS41_MHC_SIDE_STREAM=1/2: the q path is done; fork this layer's deferred
+    // attention mHC projection so it overlaps the (DRAM-light) attention core.
+    if (mhc_core_fork_task_ != nullptr) {
+        (void)mhc_core_fork_task_->fork_now(stream_);
+        mhc_core_fork_task_ = nullptr;
+    }
 
     // 3. CSA2 Compressed KV + Sparse Indexer (L >= 2)
     if (ratio > 0 && src_idx >= 0) {
