@@ -4,7 +4,7 @@
 
 There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`), raw ConnectX-7 200G RoCE RDMA, lossless speculative decoding (`BINV=1`), and a small Rust server speaking both OpenAI and Anthropic APIs.
 
-**Current version · v0.7.4** (2026-12-17) ·
+**Current version · v0.7.5** (2026-12-17) ·
 [Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Tuning](docs/tuning.md) · [Architecture](docs/architecture.md) · [Design notes](docs/design-notes.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
 
 ## ✨ What you get
@@ -21,8 +21,9 @@ There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`),
 | Feature | Enable with | What it does |
 | :--- | :--- | :--- |
 | [Prefix caching](docs/running.md#multi-turn-prefix-caching) | `DS41_PREFIX_PARK=1` | Cuts TTFT for 64K&nbsp;+&nbsp;301 new tokens from 4,344&nbsp;ms to 270&nbsp;ms, bit-exact |
+| [Prefix resume](docs/tuning.md) | `DS41_PREFIX_RESUME=2` with prefix caching | Edited or re-asked long prompts reuse the cached prefix: a 128K tail edit takes 0.65&nbsp;s instead of 9.4&nbsp;s, bit-exact |
 | [Native Vision](docs/vision.md) | `--vision` | PNG and JPEG input |
-| [GLP steering](docs/glp.md) | `--glp FILE` | Activation steering from a GGUF vector file |
+| [GLP steering](docs/glp.md) | `--glp FILE` | Activation steering from a GGUF vector file. Add `DS41_GLP_FUSED=1` for a bit-exact fused path that is 1–2% faster |
 | [Switchless ring](docs/switchless-ring.md) | Build with `SPARKNET_DIR=...` | Runs four Sparks without a switch through `dgx-spark-networking` |
 
 The default build needs a 200G RoCE switch.
@@ -66,6 +67,19 @@ All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-c
 | 64K + 301 new tokens | 4,344&nbsp;ms | **270&nbsp;ms** | **16.1×** |
 
 Output is `0-ULP` bit-exact against the cold runs. The example configuration leaves caching off so cold-prefill benchmarks stay uncached. [Enable it](docs/running.md#multi-turn-prefix-caching) for interactive multi-turn sessions.
+
+### Prefix resume
+
+`DS41_PREFIX_RESUME=2` together with `DS41_PREFIX_PARK=1` (v0.7.5). A prompt that diverges from a cached one before its checkpoints, such as an edited tail of a long document or a new question after a shared document, recomputes only the rows whose state depends on the change.
+
+| Case | Cold TTFT | Resumed TTFT |
+| :--- | ---: | ---: |
+| 128K document, last 200 tokens edited | 9.41&nbsp;s | **0.65&nbsp;s** |
+| 128K document, edit at 64.5K | 6.28&nbsp;s | **2.03&nbsp;s** |
+| 40K document, new question | 3.01&nbsp;s | **0.61&nbsp;s** |
+| 17K document, new question | 1.70&nbsp;s | **0.90&nbsp;s** |
+
+Outputs match cold prefill on all validation cases at `T=0` and seeded `T=1`. `DS41_PREFIX_RESUME=1` is the conservative variant: it replays whole prefill chunks, so it is slower (about 2.6&nbsp;s for the 128K tail edit).
 
 ### Quality and qualification
 

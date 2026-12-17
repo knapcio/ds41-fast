@@ -26,7 +26,7 @@ The default transport uses a **200G RoCE switch** for the full mesh of six rank 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change. Deploy both together, because the frontend rejects a library with a different ABI version.
 
 1. Stop the cluster: `scripts/cluster_4x_stop.sh --config cluster.conf`
-2. Check out v0.7.4 and run the [build step](#1-build-on-gb10) on rank 0.
+2. Check out v0.7.5 and run the [build step](#1-build-on-gb10) on rank 0.
 3. Copy both files to the workers and relaunch:
 
 ```bash

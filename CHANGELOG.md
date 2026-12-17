@@ -1,5 +1,52 @@
 # Changelog
 
+## v0.7.5 — 2026-12-17
+
+Faster single-stream decode by default, an opt-in prefix resume that serves edited long prompts without a full prefill, and a faster bit-exact GLP decode path.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Single-Stream Decode
+
+- **C1 GPU draft/verify pipeline off by default (PR&nbsp;#19):** with the pipeline on, a queued K5 draft blocked the K5→K7 draft promotion after a fully accepted step. The host-orchestrated path is now the default. `DS41_C1_GPU_PIPELINE=1` restores the previous behaviour.
+
+| Workload (C=1, 4 nodes, switched) | v0.7.4 | v0.7.5 | Change |
+| :--- | ---: | ---: | ---: |
+| Python, `T=0`, 2048 tokens | 141.0&nbsp;tok/s | 147.1&nbsp;tok/s | +4.3% |
+| Prose, `T=0.7`, 2048 tokens | 76.0&nbsp;tok/s | 76.5&nbsp;tok/s | +0.6% |
+| Proof with thinking, `T=1`, 3072 tokens | 92.3&nbsp;tok/s | 93.3&nbsp;tok/s | +1.1% |
+
+Output hashes are identical in both arms. Steps with more than one request never used the pipeline.
+
+### Prefix Resume (Opt-In)
+
+`DS41_PREFIX_RESUME` (with `DS41_PREFIX_PARK=1`) serves a prompt that shares a long prefix with a parked sequence but diverges before its checkpoints, such as an edited tail of a long document or a new question after a shared document. It reuses the parked compressed KV and recomputes only the rows whose sliding-window and compressed-encoder state depend on the divergence.
+
+- `1` replays the same prefill chunks a cold prefill would run.
+- `2` replays the minimum window, at least about 5.1K rows (experimental).
+- The new request shares the donor's KV pages through reference counts, so the donor stays parked and later exact hits are unaffected.
+- All ranks vote before a resume is admitted; any failure, or any request without an eligible plan, takes the normal prefill path. The level and protocol version are part of the startup agreement.
+
+| Case (`DS41_PREFIX_RESUME=2`) | Cold TTFT | Resumed TTFT |
+| :--- | ---: | ---: |
+| 128K document, last 200 tokens edited | 9.41&nbsp;s | **0.65&nbsp;s** |
+| 128K document, edit at 64.5K | 6.28&nbsp;s | **2.03&nbsp;s** |
+| 40K document, new question | 3.01&nbsp;s | **0.61&nbsp;s** |
+| 17K document, new question | 1.70&nbsp;s | **0.90&nbsp;s** |
+
+Outputs matched cold prefill on all 18 validation cases (`T=0` and seeded `T=1`, reasoning and content), on 30 randomized cases (3K–110K tokens), and on 14 questions over one shared document. A deliberately short replay differed, which shows the check is sensitive.
+
+### Weightless GLP
+
+- **Fused GLP decode path (opt-in, `DS41_GLP_FUSED=1`):** fuses the FFN post-update, the GLP fold and the next layer's pre-mix into one kernel with the same operation order, runs the deferred mHC rsqrt on several CTAs with the same FP64 reduction order, and keeps the BF16 attention all-gather on steered layers. Acts only on `hc_fold_pre_engram` vectors with a nonzero alpha. Output hashes are identical to the unfused path; single-stream decode with a 30-layer vector is about 1–2% faster. The switches are part of the startup agreement, and the launcher now accepts `DS41_GLP_FUSED*` in `DS41_ENV`.
+
+### Known Limits
+
+- `DS41_PREFIX_RESUME=2` is experimental: its bit identity across chunk shapes is established by the validation runs above, not by proof. `DS41_PREFIX_RESUME=1` replays the same chunks as a cold prefill.
+- The failed-admission rollback path of prefix resume is covered by host tests; no admission vote failed in the cluster runs.
+- The BF16 all-gather of `DS41_GLP_FUSED` is covered by host tests and end-to-end output hashes; there is no GPU buffer-level comparison yet.
+
+
 ## v0.7.4 — 2026-12-17
 
 Adds an opt-in switchless four-Spark ring, fixes two numerical parity bugs and several CUDA and RoCE races, and lowers small-batch GLP decode overhead.
