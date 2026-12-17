@@ -46,6 +46,7 @@ Only `DS41_SPARKNET_MAP` is required.
 | `SPARKNET_ROCE_TRAFFIC_CLASS` | `0` | RoCEv2 traffic class |
 | `SPARKNET_ROCE_PROXY_CPU` | Set by `sparknet` | Relay thread CPU pinning, for example `fast` |
 | `SPARKNET_ROCE_QP_TIMEOUT` | Set by `sparknet` | Queue pair timeout, for example `10` |
+| `SPARKNET_ROCE_HOST_WAKE` | `1` (set by `ds41-fast`) | Event-driven futex parking for `host_ctx_` so idle CPU stays near 0%; set `0` to disable |
 
 ### Startup checks
 

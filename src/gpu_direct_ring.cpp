@@ -849,6 +849,11 @@ class GpuDirectRingProxy::RsagPool {
     std::fenv_t fp_env_{};
     size_t threads_ = 1;
 
+    // Cold idle-parking state: untouched on the hot active path (parked_count_ == 0).
+    alignas(kGpuDirectRingCacheLine) std::atomic<uint32_t> parked_count_{0};
+    std::mutex wake_mu_;
+    std::condition_variable wake_cv_;
+
     void stripe(size_t i) const noexcept {
         const size_t start = offsets_[i];
         const size_t n = offsets_[i + 1] - start;
@@ -865,18 +870,27 @@ class GpuDirectRingProxy::RsagPool {
         uint64_t seen = 0;
         uint32_t spins_left = 256;
         for (;;) {
-            const uint64_t epoch = epoch_.load(std::memory_order_acquire);
+            uint64_t epoch = epoch_.load(std::memory_order_acquire);
             if (epoch == seen) {
                 if (--spins_left == 0) {
                     if (Clock::now() >= idle_at) {
-                        std::this_thread::sleep_for(std::chrono::microseconds(kGpuDirectRingIdleSleepUs));
-                        spins_left = 1;
+                        std::unique_lock<std::mutex> lk(wake_mu_);
+                        parked_count_.fetch_add(1u, std::memory_order_seq_cst);
+                        wake_cv_.wait(lk, [&]() {
+                            epoch = epoch_.load(std::memory_order_seq_cst);
+                            return epoch != seen;
+                        });
+                        parked_count_.fetch_sub(1u, std::memory_order_seq_cst);
+                        lk.unlock();
+                    } else {
+                        spins_left = 256;
+                        ring_cpu_pause();
                         continue;
                     }
-                    spins_left = 256;
+                } else {
+                    ring_cpu_pause();
+                    continue;
                 }
-                ring_cpu_pause();
-                continue;
             }
             if (epoch == kStop) return;
             worker.fp_ok = std::fesetenv(&fp_env_) == 0;
@@ -890,7 +904,11 @@ class GpuDirectRingProxy::RsagPool {
 
 public:
     ~RsagPool() {
-        epoch_.store(kStop, std::memory_order_release);
+        epoch_.store(kStop, std::memory_order_seq_cst);
+        {
+            std::lock_guard<std::mutex> lk(wake_mu_);
+            wake_cv_.notify_all();
+        }
         for (auto& worker : workers_) {
             if (worker.thread.joinable()) worker.thread.join();
         }
@@ -949,7 +967,11 @@ public:
             return prev;
         }
         const uint64_t epoch = prev + 1 == kStop ? 1 : prev + 1;
-        epoch_.store(epoch, std::memory_order_release);
+        epoch_.store(epoch, std::memory_order_seq_cst);
+        if (parked_count_.load(std::memory_order_seq_cst) != 0u) {
+            std::lock_guard<std::mutex> lk(wake_mu_);
+            wake_cv_.notify_all();
+        }
         stripe(0);
         for (size_t i = 0; i < threads_ - 1; ++i) {
             auto& worker = workers_[i];
@@ -2068,8 +2090,11 @@ void GpuDirectRingProxy::thread_main() {
             );
             if (idle_ns >= cfg_.idle_spin_ns) {
                 idle_sleep_count_.fetch_add(1u, std::memory_order_relaxed);
+                const uint32_t sleep_us = (cfg_.idle_sleep_us > 0u && idle_ns >= 2000000000ull)
+                    ? std::max<uint32_t>(cfg_.idle_sleep_us, 1000u)
+                    : cfg_.idle_sleep_us;
                 std::unique_lock<std::mutex> lk(wake_mtx_);
-                wake_cv_.wait_for(lk, std::chrono::microseconds(cfg_.idle_sleep_us), [&]() {
+                wake_cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
                     return stop_requested_.load(std::memory_order_acquire);
                 });
                 continue;

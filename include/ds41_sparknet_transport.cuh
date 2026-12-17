@@ -307,8 +307,20 @@ public:
         }
         if (roce_local_blob(host_ctx_, local_host_blob.data(), local_host_blob.size()) != 0 ||
             !tcp_allgather(local_host_blob.data(), all_host_blobs.data(), local_host_blob.size()) ||
-            roce_connect(host_ctx_, all_host_blobs.data(), all_host_blobs.size()) != 0 ||
-            roce_start(host_ctx_) != 0) {
+            roce_connect(host_ctx_, all_host_blobs.data(), all_host_blobs.size()) != 0) {
+            err_out = std::string("host roce_ctx bringup failed: ") + roce_error(host_ctx_);
+            shutdown();
+            return false;
+        }
+        // host_ctx_ is driven strictly by roce_host_op() (which calls roce_wake_all()
+        // on every collective), so enable event-driven futex parking by default to keep
+        // idle CPU near 0% unless SPARKNET_ROCE_HOST_WAKE is explicitly overridden.
+        const char* host_wake_env = std::getenv("SPARKNET_ROCE_HOST_WAKE");
+        const bool enable_host_wake =
+            (host_wake_env == nullptr || host_wake_env[0] == '\0') ||
+            (host_wake_env[0] == '1' && host_wake_env[1] == '\0');
+        roce_set_host_wake(enable_host_wake ? 1 : 0);
+        if (roce_start(host_ctx_) != 0) {
             err_out = std::string("host roce_ctx bringup failed: ") + roce_error(host_ctx_);
             shutdown();
             return false;

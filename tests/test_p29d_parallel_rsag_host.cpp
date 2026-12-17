@@ -201,8 +201,15 @@ int main() {
     }
     f.start(-1);
     for (size_t count : kCounts) f.check(count, count >= 16384);
+    for (int ms : {70, 50, 70}) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        f.check(20480, true);
+        f.check(20480, true);
+    }
+    // Shut down while workers are parked on wake_cv_.
     std::this_thread::sleep_for(std::chrono::milliseconds(70));
-    f.check(20480, true);
+    f.proxy.stop();
+    CHECK(!f.proxy.is_running());
     for (int i = 0; i < 16; ++i) {
         f.start(2 + i % 3);
         f.check(20481, true);

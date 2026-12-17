@@ -4672,6 +4672,65 @@ void test_ring4_native_allgather_and_pairwise_exact() {
     std::printf("[PASS] test_ring4_native_allgather_and_pairwise_exact (0 opp writes on AG, odd sizes, UINT64_MAX wrap, interleaved RS+AG: 0 BIT DIFFS!)\n");
 }
 
+// ============================================================================
+// Test 18: RsagPool idle condvar park -> wake -> multi-round -> parked shutdown
+// ============================================================================
+void test_rsag_pool_park_wake_and_shutdown() {
+    SimulatedCluster4 cl;
+    // 65536 FP32 elems total -> 16384 elems/rank (triggers 4-thread RsagPool).
+    constexpr size_t kElems = 65536u;
+    CHECK(cl.init(kElems * sizeof(float), kElems * sizeof(float),
+                  (kElems / 4u) * sizeof(uint16_t), kElems * sizeof(float),
+                  0ull, kGpuDirectRingIdleSpinNs),
+          "rsag park/wake cluster init failed");
+
+    for (int r = 0; r < 4; ++r) {
+        CHECK(cl.proxies[r].stats().rsag_threads == 4u,
+              "rank=%d expected 4 rsag threads, got %u", r, cl.proxies[r].stats().rsag_threads);
+    }
+
+    // Active round before parking.
+    verify_step_rs_f32_ag_bf16_2round(cl, kElems, 91000ull, false);
+    for (int r = 0; r < 4; ++r) {
+        CHECK(cl.proxies[r].stats().rsag_parallel_jobs == 1u,
+              "rank=%d expected 1 parallel rsag job", r);
+    }
+
+    // Let all RsagPool workers expire the 50 ms spin window and park on wake_cv_.
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    // Wake from parked state and run multiple back-to-back active rounds.
+    for (int s = 0; s < 6; ++s) {
+        verify_step_rs_f32_ag_bf16_2round(cl, kElems, 92000ull + static_cast<uint64_t>(s), false);
+    }
+
+    // Exercise park/wake transition right around the 50 ms spin-window boundary.
+    for (int ms : {48, 50, 52, 75}) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        verify_step_rs_f32_ag_bf16_2round(cl, kElems, 93000ull + static_cast<uint64_t>(ms), false);
+        verify_step_rs_f32_ag_bf16_2round(cl, kElems, 94000ull + static_cast<uint64_t>(ms), false);
+    }
+
+    for (int r = 0; r < 4; ++r) {
+        CHECK(cl.proxies[r].stats().rsag_parallel_jobs == 15u,
+              "rank=%d expected 15 parallel rsag jobs, got %llu",
+              r, static_cast<unsigned long long>(cl.proxies[r].stats().rsag_parallel_jobs));
+    }
+
+    // Re-park all RsagPool workers and verify rapid, race-free shutdown while parked.
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    const auto t_stop = std::chrono::steady_clock::now();
+    for (int r = 0; r < 4; ++r) {
+        cl.proxies[r].stop();
+        CHECK(!cl.proxies[r].is_running(), "rank=%d proxy still running after parked stop()", r);
+    }
+    const double stop_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stop).count();
+    CHECK(stop_ms < 200.0, "parked RsagPool shutdown took too long: %.2f ms", stop_ms);
+    std::printf("[PASS] test_rsag_pool_park_wake_and_shutdown (park -> multi-round wake -> boundary race -> parked stop=%.3f ms, 0 BIT DIFFS)\n",
+                stop_ms);
+}
+
 } // namespace
 
 int main() {
@@ -4694,6 +4753,7 @@ int main() {
     test_pass15_global_4rank_phase_isolation_zero_incast();
     test_pass15q_unified_wormhole_4wave_roce();
     test_ring4_native_allgather_and_pairwise_exact();
+    test_rsag_pool_park_wake_and_shutdown();
     flush_tl_checks();
     std::printf("ALL GPU DIRECT-4 RING HOST TESTS PASSED (%llu checks, 0 failures, 0 BIT DIFFERENCES)!\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));
