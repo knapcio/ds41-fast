@@ -288,6 +288,10 @@ $(BUILD)/test_p25b_oco_sam_hfd_host: tests/test_p25b_oco_sam_hfd_host.cpp includ
 $(BUILD)/test_p24d_w1w3_engram_host: tests/test_p24d_w1w3_engram_host.cpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_engram_dedup.hpp include/ds41_prefill_moe_tma.cuh include/ds41_prefill_tma.cuh include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p24d_w1w3_engram_host.cpp -o $@
 
+$(BUILD)/test_engram_sp_dedup_host: tests/test_engram_sp_dedup_host.cpp include/ds41_decode_graph.hpp include/ds41_engram_dedup.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_engram_sp_dedup_host.cpp -o $@
+test-host: $(BUILD)/test_engram_sp_dedup_host
+
 $(BUILD)/test_p26c_trc2_microcal_host: tests/test_p26c_trc2_microcal_host.cpp include/ds41_top16_bayes_weights.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_oco_sam_hfd.hpp include/ds41_request_spec_state.hpp include/ds41_res16_adapter.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p26c_trc2_microcal_host.cpp -o $@
 
@@ -568,6 +572,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p24c_prefill_opt_host
 	./$(BUILD)/test_p25b_oco_sam_hfd_host
 	./$(BUILD)/test_p24d_w1w3_engram_host
+	./$(BUILD)/test_engram_sp_dedup_host
 	./$(BUILD)/test_p26c_trc2_microcal_host
 	./$(BUILD)/test_p27a_moe_tetris_host
 	./$(BUILD)/test_p27c_decode_host
