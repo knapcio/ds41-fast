@@ -217,7 +217,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                 comm_.allgather_decode_bytes) {
                 const int blk_m = (M + 31) / 32;
                 rt_lm_head_pack_arg_cands_kernel<<<blk_m, 32, 0, stream_>>>(
-                    d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M);
+                    d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M, nullptr, h_fault_sink_->row_fault);
                 if (!comm_.allgather_decode_bytes(
                         d_lm_arg_local_, d_lm_arg_gather_,
                         static_cast<size_t>(M) * sizeof(DistributedArgmaxCandidate), stream_)) {
@@ -230,7 +230,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
             } else if (did_local_argmax && d_lm_arg_local_ != nullptr && M <= kDecodeGraphMaxM) {
                 const int blk_m = (M + 31) / 32;
                 rt_lm_head_pack_arg_cands_kernel<<<blk_m, 32, 0, stream_>>>(
-                    d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M);
+                    d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M, nullptr, h_fault_sink_->row_fault);
             }
         }
         stamp_decode(p36a::Head + 1);
@@ -254,6 +254,27 @@ bool Ds41Tp4Runtime::run_decode_graph_body(
     return run_decode_graph_segment(
         slot_ids, token_ids, positions, M, kDecodeGraphSegmentFull, do_head, err_out,
         keep_full_logits, skip_target_sample, use_pb_cert_stage1);
+}
+
+void Ds41Tp4Runtime::arm_fault_sink(const int32_t* slot_ids, int M, bool decode, bool sharded) noexcept {
+    using Sink = ds41::router_guard::FaultSink;
+    if (h_fault_sink_ == nullptr) return;
+    Sink& s = *h_fault_sink_;
+    std::memset(s.row_fault, 0, sizeof(s.row_fault));
+    s.rows = M;
+    if (decode && M <= ds41::router_guard::kMaxRows) {
+        s.mode = Sink::kRow;
+        return;
+    }
+    s.slot = slot_ids[0];
+    s.slots = 0u;
+    bool one_slot = true;
+    for (int m = 0; m < M; ++m) {
+        one_slot &= (slot_ids[m] == slot_ids[0]);
+        s.slots |= uint64_t{1} << slot_ids[m];
+    }
+    s.mode = one_slot ? Sink::kSlot : sharded ? Sink::kAnySlot : Sink::kRowSlot;
+    if (s.mode == Sink::kRowSlot) std::memcpy(h_fault_row_slot_, slot_ids, static_cast<size_t>(M) * sizeof(int32_t));
 }
 
 bool Ds41Tp4Runtime::forward_tokens(
@@ -341,6 +362,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
     const bool is_prefill_for_win =
         (prompt_total_len > 0u) || last_only_head || slice_tails_head || (M > kDecodeGraphMaxM);
+    arm_fault_sink(slot_ids, M, /*decode=*/!is_prefill_for_win, /*sharded=*/true);
     const bool cqsp64_might_run =
         (weights_->world_size() == 4) && enc_cqsp64_enabled_ && env_enc_cqsp64() &&
         (cfg_.start_layer < kNumEncoderLayers);
@@ -1347,6 +1369,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                (m_cur >= sp_ced_cont_min_m);
     };
     bool sp_active = sp_eligible(M);
+    if (is_prefill_for_win && !sp_active) arm_fault_sink(slot_ids, M, /*decode=*/false, /*sharded=*/false);
     bool sp_cyclic4 = false;
 
     // Pass 15H/15J: Pre-select Dual-Microbatch A/B Prefill Ping-Pong BEFORE t=0 Engram prefetch
@@ -3021,8 +3044,12 @@ bool Ds41Tp4Runtime::forward_tokens(
         std::vector<double> h_scores;
         std::vector<int32_t> h_ids;
         if (packed) {
+            // ring_prompt reduces before the host sees the candidate, so fold the slot's state
+            // fault in here. The other paths fold it in on the host after the sync below.
             rt_lm_head_pack_arg_cands_kernel<<<(M_head + 31) / 32, 32, 0, stream_>>>(
-                d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M_head);
+                d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M_head,
+                ring_prompt ? h_fault_sink_->slot_fault + slot_ids[M - 1] : nullptr,
+                h_fault_sink_->mode == ds41::router_guard::FaultSink::kRow ? h_fault_sink_->row_fault : nullptr);
             if (ring_prompt && !comm_.allgather_decode_bytes(
                     d_lm_arg_local_, d_lm_arg_gather_, sizeof(DistributedArgmaxCandidate), stream_)) {
                 if (err_out) *err_out = "TP4 prompt argmax gather failed";
@@ -3054,6 +3081,12 @@ bool Ds41Tp4Runtime::forward_tokens(
             cands[0] = p36a::prompt_winner(cands, weights_->rank());
         } else if (!packed) {
             for (int i = 0; i < M_head; ++i) cands[i] = {h_scores[i], h_ids[i], 0};
+        }
+        if (!ring_prompt) {
+            for (int i = 0; i < M_head; ++i) {
+                const int m = use_slice_tails ? head_rows[static_cast<size_t>(i)] : (m_head_start + i);
+                if (slot_state_faulted(slot_ids[m])) cands[i].score = ds41::numeric_guard::fault_score();
+            }
         }
 
         // Distributed Top-1 / Philox4x32 Gumbel-Max argmax reduction across 4 ranks (16 B/token!)

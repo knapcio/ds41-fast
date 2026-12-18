@@ -61,6 +61,7 @@ inline int kv_private_fork_pages(const Pool& pool, int slot, int base, int end) 
 template<class Runtime>
 inline bool reset_runtime_slot(Runtime& runtime, int slot) {
     if (!runtime.kv_pool().reset_slot(slot)) return false;
+    runtime.clear_slot_state_fault(slot);
     runtime.reset_dspark_window_slot(slot);
     return runtime.reset_hfd_slot(slot);
 }

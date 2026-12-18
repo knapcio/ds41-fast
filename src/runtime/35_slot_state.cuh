@@ -453,6 +453,7 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
         return false;
     }
 
+    if (slot_state_faulted(slot_id)) h_score = ds41::numeric_guard::fault_score();
     DistributedArgmaxCandidate cand{h_score, h_id, 0};
     if (weights_->world_size() > 1) {
         const uint32_t seq = comm_seq_++;

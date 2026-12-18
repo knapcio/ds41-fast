@@ -34,8 +34,38 @@ Faster single-stream decode: L2 prefetch in every decode wait window.
 
 TP4 numbers: TODO
 
+### Tool Calls
+
+- **Markers count only as tokens.** Tool calls and the end of thinking are recognised from the token IDs of `｜DSML｜` and `</think>`, not from decoded text. A model that writes out an example of the tool syntax in ordinary text no longer triggers a call, also inside a real call's argument. The positions travel from the token decoder through the stop-sequence filter to the streaming and the non-streaming parser. Generated tokens do not change.
+- An invoke with a repeated parameter name, or with a marker inside a header, is reported as truncated (`length` / `max_tokens`) and never completes. Arguments still stream as they are generated, with the same IDs and indices.
+- `ds41-serve` exits at startup if the tokenizer has no single token for either marker.
+
+### Prompt Encoding
+
+**Chat and Anthropic prompts now equal the official DeepSeek-V4.1 encoder** (`encoding/encoding.py` of the 1214 checkpoint): same text, same control tokens, same token IDs. Checked on the official test cases, 49 further conversations and 40,000 random ones. What changed:
+
+- Parallel tool results follow the order of the calls, not the order in which the client sends them. Images inside them move along.
+- Without declared tools, reasoning of earlier turns is dropped. It is kept inside the current tool loop and whenever tools are declared.
+- A user message after tool results, and consecutive user messages, form one user turn.
+- Only the first system message leads the prompt. A second one, or a `developer` message after it, gets its own `<｜System｜>` token.
+- Tool-call arguments in the history are written as `[1, 2]` and `{"a": 1}` (was `[1,2]`, `{"a":1}`). Arguments that are not an object are kept as one parameter `arguments` instead of being lost.
+- Content blocks of a type the format cannot carry appear as `[Unsupported <type>]` instead of disappearing.
+- New: tool namespaces, the `latest_reminder` role, and the message fields `tools`, `response_format`, `task` and `wo_eos` of the official format.
+
+After the upgrade, a running conversation whose prompt changes misses the prefix cache once. See [running.md](docs/running.md#prompt-format) for what the official format cannot express.
+
+### Numerical Quarantine
+
+- **A request whose state or logits contain NaN/Inf ends with an error.** Such a row used to be read as "no candidate" and a token was emitted anyway. The request now gets a typed error, its slot is reset on all ranks and never parked, and a parked donor it was started from is dropped. Other requests continue. See [running.md](docs/running.md#numerical-faults).
+- The check reuses values the sampler already computes: the norm of the final hidden state in the certified head, the logits in the BF16 head, and the norm of the compressed KV latents during prefill. The result travels as the winning score through the existing argmax reductions: no new collective and no protocol change.
+- **Router rows without six eligible experts** (NaN scores, or scores below -1e30) used to leave an expert ID out of range, and the CSR packer then wrote through an unset offset. All top-k selectors, decode and prefill, now give such a row distinct valid experts with weight 0 and report it for quarantine. The drafter's selectors are made safe the same way. Valid rows keep their bits.
+- **No uncertified samples.** In the opt-in block and token verification modes (`DS41_SPEC_VERIFY_MODE`), a NaN row could make the residual repair accept the draft token, and an empty residual after a rejection was replaced with a substitute draw. Both now end the request with the same error. The default `gumbel` mode always scores the full vocabulary and has no such path.
+
+Both features follow **Christopher Owen**'s `spark-ds41f` and **MiaAI-Lab** (special-token provenance, request-level quarantine) and **Jason**'s `dsgb10` (incremental tool handling). The implementation is independent.
+
 ### Tests
 
+- `test_numeric_guard_host` (also under ASan) and `make test-numeric-quarantine-gpu` inject NaN, ±Inf and all-zero rows, and router rows with too few experts, and check that only the affected row or slot is flagged, that nothing is written out of bounds and that all other results keep their bits. `cargo test` covers literal, nested and truncated markers, repeated parameters, split UTF-8, cancelled and quarantined requests on both APIs, and 6,000 random outputs parsed in stream and in full. It also compares prompts with the official encoder (`front/testdata/encoding1214_golden.jsonl`, made by `tools/make_encoding_golden.py`).
 - `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
 
 ## v0.7.8 — 2026-12-18

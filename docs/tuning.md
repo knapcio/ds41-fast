@@ -57,6 +57,10 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_PREFIX_CHAIN_MAX` | `4` | Parked slots kept per conversation lineage (slots that share pages: `DS41_PREFIX_SHARE` chains, resume children). When a slot parks, the oldest members of its lineage beyond this are evicted. `0` = no limit. Eviction under KV pressure is lineage-aware: the least recently used conversation goes first. Rank 0 only. |
 | `DS41_PREFIX_CKPT_HOST_MIB` | `256` | Host memory for checkpoint snapshots per rank (about 5.4 MB each). Above it, buffers of slots without a valid snapshot are released and least recently used parked lineages are evicted. Minimum 16. Set it identically on all ranks. |
 
+### Test Hooks
+
+`DS41_TEST_FAULT_SEED=<n>` (unset = off) makes every request with `seed=<n>` hit a [numerical fault](running.md#numerical-faults) after 16 tokens. Use it to test client error handling, never in production.
+
 ### Decode Kernel & Pipeline Defaults
 
 | Variable | Built-in Default | Override / Notes |

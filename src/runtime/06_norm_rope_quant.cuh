@@ -195,7 +195,12 @@ __global__ void rt_rmsnorm_bf16_inplace_kernel(
     __nv_bfloat16* __restrict__ x, // [M, D]
     const void* __restrict__ w,    // [D]
     uint32_t w_dtype,
-    int M, int D, float eps
+    int M, int D, float eps,
+    // Numerical quarantine: host-mapped sticky words, set when a row's sum of squares is
+    // NaN/Inf. Row m belongs to fault_rows[m], or to fault_slot when fault_rows is null.
+    uint32_t* __restrict__ slot_fault = nullptr,
+    const int32_t* __restrict__ fault_rows = nullptr,
+    int fault_slot = -1
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -213,6 +218,10 @@ __global__ void rt_rmsnorm_bf16_inplace_kernel(
     for (int s = 128; s > 0; s >>= 1) {
         if (tid < s) sm[tid] += sm[tid + s];
         __syncthreads();
+    }
+    if (slot_fault != nullptr && tid == 0 && !isfinite(sm[0])) {
+        const int slot = (fault_rows != nullptr) ? fault_rows[m] : fault_slot;
+        if (slot >= 0 && slot < kMaxSlots) slot_fault[slot] = 1u;
     }
     const float inv_rms = static_cast<float>(
         1.0 / sqrt(sm[0] / static_cast<double>(D) + static_cast<double>(eps)));

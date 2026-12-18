@@ -30,9 +30,11 @@ __global__ void rt_lm_head_local_argmax_kernel(
 
     double best_s = -1e300;
     int32_t best_id = vocab_offset;
+    bool bad = false; // any NaN/Inf logit in this row (numerical quarantine)
     if (greedy) {
         for (int v = tid; v < V_local; v += blockDim.x) {
             float lv = row[v];
+            bad |= !isfinite(lv);
             double l = isfinite(lv) ? static_cast<double>(lv) : -1e300;
             int32_t gid = vocab_offset + v;
             if (l > best_s || (l == best_s && gid < best_id)) {
@@ -46,12 +48,14 @@ __global__ void rt_lm_head_local_argmax_kernel(
             const int v = v0 + tid;
             const bool active = (v < V_local);
             const float lv = active ? row[v] : 0.0f;
+            bad |= !isfinite(lv);
             dev_philox_gumbel_f64_update_warp_pruned(
                 active, seed, pos, static_cast<uint32_t>(vocab_offset + v),
                 lv, inv_t, inv_t_f, 1.0, 1.0f,
                 &sm_cta_ord, best_s, best_id);
         }
     }
+    if (bad) best_s = ds41::numeric_guard::fault_score(); // wins every max reduction below
 
     __shared__ double sm_s[256];
     __shared__ int32_t sm_id[256];
@@ -80,14 +84,42 @@ __global__ void rt_lm_head_pack_arg_cands_kernel(
     const double* __restrict__ scores,
     const int32_t* __restrict__ ids,
     DistributedArgmaxCandidate* __restrict__ out_cands,
-    int M
+    int M,
+    const uint32_t* __restrict__ slot_fault = nullptr, // prompt path: sticky state-fault word of the slot
+    const uint32_t* __restrict__ row_fault = nullptr   // decode: rows the MoE router could not route
 ) {
     const int m = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (m < M) {
-        out_cands[m].score    = scores[m];
+        const bool bad = (slot_fault != nullptr && *slot_fault != 0u) ||
+                         (row_fault != nullptr && m < ds41::router_guard::kMaxRows && row_fault[m] != 0u);
+        out_cands[m].score    = bad
+            ? ds41::numeric_guard::fault_score() : scores[m];
         out_cands[m].token_id = ids[m];
         out_cands[m].pad      = 0;
     }
+}
+
+// Block/token verification samples from d_logits_local_ without a Gumbel score, so it needs its
+// own row check: out_fault[m] = 1 when the final hidden state of row m has NaN/Inf (or is zero).
+__global__ void rt_row_fault_kernel(
+    const __nv_bfloat16* __restrict__ X, // [M, K]
+    uint32_t* __restrict__ out_fault,    // host-mapped [M]
+    int M, int K
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = static_cast<int>(threadIdx.x); // 256 threads
+    const __nv_bfloat16* row = X + static_cast<size_t>(m) * K;
+    float amax = 0.0f;
+    bool bad = false;
+    for (int k = tid; k < K; k += static_cast<int>(blockDim.x)) {
+        const float v = __bfloat162float(row[k]);
+        bad |= !isfinite(v);
+        amax = fmaxf(amax, fabsf(v));
+    }
+    const int any_bad = __syncthreads_or(bad ? 1 : 0);
+    const int any_nonzero = __syncthreads_or(amax > 0.0f ? 1 : 0);
+    if (tid == 0) out_fault[m] = (any_bad != 0 || any_nonzero == 0) ? 1u : 0u;
 }
 
 __global__ void rt_lm_head_reduce4_argmax_kernel(
@@ -596,7 +628,8 @@ __global__ void rt_cert_int8_rescore_final_kernel(
     const int32_t* __restrict__ part_id,     // [M, num_part_ctas]
     double* __restrict__ out_best_score,     // [M]
     int32_t* __restrict__ out_best_id,       // [M]
-    int M, int num_part_ctas, int vocab_offset
+    int M, int num_part_ctas, int vocab_offset,
+    const float* __restrict__ x_norms        // [M] ||x|| from rt_cert_int8_xnorm_init_kernel
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -627,7 +660,9 @@ __global__ void rt_cert_int8_rescore_final_kernel(
         __syncthreads();
     }
     if (lane == 0) {
-        out_best_score[m] = sm_s[0];
+        // The certificate bounds assume a finite ||x||. Without one the row has no exact sample.
+        out_best_score[m] = ds41::numeric_guard::row_norm_ok(x_norms[m])
+            ? sm_s[0] : ds41::numeric_guard::fault_score();
         out_best_id[m] = sm_id[0];
     }
 }
@@ -1170,6 +1205,6 @@ inline void launch_rt_cert_int8_lmhead_rescore(
             d_part_s, d_part_id, M, V_local, K, vocab_off, n_part_ctas, surv_cap);
     }
     rt_cert_int8_rescore_final_kernel<<<M, 32, 0, stream>>>(
-        d_part_s, d_part_id, d_arg_scores, d_arg_ids, M, n_part_ctas, vocab_off);
+        d_part_s, d_part_id, d_arg_scores, d_arg_ids, M, n_part_ctas, vocab_off, d_cert_x_norms);
 }
 

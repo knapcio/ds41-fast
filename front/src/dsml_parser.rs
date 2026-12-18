@@ -3,7 +3,10 @@
 //! Invariants:
 //!  1. NEVER scans for `<｜DSML｜ invoke>` inside `<think>...</think>` or outside
 //!     `<｜DSML｜ calls>...</｜DSML｜ calls>` (eliminates phantom tool calls!).
-//!  2. NEVER emits truncated/unclosed `<｜DSML｜ invoke>` in either full or streaming
+//!  2. Control markers are recognised only where the model emitted the control token itself
+//!     (`｜DSML｜`, `</think>`), never from ordinary BPE text that spells the same characters.
+//!     [`MarkedText`] carries those positions from the token decoder through the stop filter.
+//!  3. NEVER emits truncated/unclosed `<｜DSML｜ invoke>` in either full or streaming
 //!     mode -> 100% exact parity on both valid and truncated completions!
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,38 +37,154 @@ pub struct ParsedCompletion {
     pub truncated_tool_call: bool,
 }
 
-const DSML_OPEN_PREFIX: &str = "<｜DSML｜";
-const CALLS_OPEN: &str = "<｜DSML｜ calls>";
-const CALLS_CLOSE: &str = "</｜DSML｜ calls>";
-const INVOKE_OPEN_MARKER: &str = "<｜DSML｜ invoke";
+use crate::encoding1214::{DSML_TOKEN, THINK_END};
+
+/// Generated text plus the byte offsets where a control token (`｜DSML｜` or `</think>`) starts.
+/// Only the token decoder adds marks, so text that merely spells a marker has none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MarkedText {
+    text: String,
+    marks: Vec<usize>, // ascending
+}
+
+impl MarkedText {
+    pub fn with_capacity(bytes: usize) -> Self {
+        Self { text: String::with_capacity(bytes), marks: Vec::new() }
+    }
+
+    pub fn is_control_token(tok: &str) -> bool {
+        tok == DSML_TOKEN || tok == THINK_END
+    }
+
+    #[cfg(test)]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Text sink and mark sink for the token decoder.
+    pub fn parts_mut(&mut self) -> (&mut String, &mut Vec<usize>) {
+        (&mut self.text, &mut self.marks)
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.marks.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn push(&mut self, other: &MarkedText) {
+        let base = self.text.len();
+        self.text.push_str(&other.text);
+        self.marks.extend(other.marks.iter().map(|m| base + m));
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.text.truncate(len);
+        self.marks.retain(|&m| m < len);
+    }
+
+    fn drain_to(&mut self, n: usize) {
+        self.text.drain(..n);
+        self.marks.retain_mut(|m| {
+            let keep = *m >= n;
+            if keep {
+                *m -= n;
+            }
+            keep
+        });
+    }
+
+    /// Move the first `n` bytes, with their marks, to the end of `out`.
+    fn move_prefix(&mut self, n: usize, out: &mut MarkedText) {
+        let base = out.text.len();
+        out.text.push_str(&self.text[..n]);
+        out.marks.extend(self.marks.iter().take_while(|&&m| m < n).map(|m| base + m));
+        self.drain_to(n);
+    }
+
+    /// First occurrence of `needle` that starts in `[from, to)`, ends by `to` and contains a
+    /// control token the model emitted.
+    fn find_in(&self, from: usize, to: usize, needle: &Marker) -> Option<usize> {
+        let first = self.marks.partition_point(|&m| m < from + needle.token_at);
+        self.marks[first..].iter().map(|&m| m - needle.token_at).take_while(|&p| p < to).find(|&p| {
+            p + needle.text.len() <= to && self.text.as_bytes()[p..].starts_with(needle.text.as_bytes())
+        })
+    }
+
+    fn find_from(&self, from: usize, needle: &Marker) -> Option<usize> {
+        self.find_in(from, self.text.len(), needle)
+    }
+
+    fn find(&self, needle: &Marker) -> Option<usize> {
+        self.find_from(0, needle)
+    }
+
+    fn has_mark_in(&self, from: usize, to: usize) -> bool {
+        let first = self.marks.partition_point(|&m| m < from);
+        self.marks.get(first).is_some_and(|&m| m < to)
+    }
+
+    /// Bytes at the end that may still grow into `needle`. A suffix reaching into the control
+    /// token counts only if that token was really emitted.
+    fn holdback(&self, needle: &Marker) -> usize {
+        let max_len = self.text.len().min(needle.text.len() - 1);
+        (1..=max_len)
+            .rev()
+            .find(|&len| {
+                let start = self.text.len() - len;
+                self.text.as_bytes().ends_with(&needle.text.as_bytes()[..len])
+                    && (len <= needle.token_at
+                        || self.marks.binary_search(&(start + needle.token_at)).is_ok())
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// A structural marker and the offset of its control token.
+struct Marker {
+    text: &'static str,
+    token_at: usize,
+}
+
+const fn marker(text: &'static str, token_at: usize) -> Marker {
+    Marker { text, token_at }
+}
+
+const THINK_CLOSE: Marker = marker("</think>", 0);
+const DSML_OPEN: Marker = marker("<｜DSML｜", 1);
+const CALLS_OPEN: Marker = marker("<｜DSML｜ calls>", 1);
+const CALLS_CLOSE: Marker = marker("</｜DSML｜ calls>", 2);
+const INVOKE_OPEN: Marker = marker("<｜DSML｜ invoke", 1);
 const INVOKE_PREFIX: &str = "<｜DSML｜ invoke name=\"";
-const INVOKE_CLOSE: &str = "</｜DSML｜ invoke>";
-const PARAM_OPEN_MARKER: &str = "<｜DSML｜ parameter";
+const INVOKE_CLOSE: Marker = marker("</｜DSML｜ invoke>", 2);
+const PARAM_OPEN: Marker = marker("<｜DSML｜ parameter", 1);
 const PARAM_PREFIX: &str = "<｜DSML｜ parameter name=\"";
-const PARAM_CLOSE: &str = "</｜DSML｜ parameter>";
+const PARAM_CLOSE: Marker = marker("</｜DSML｜ parameter>", 2);
 
-fn split_thinking(raw: &str, thinking_prefilled: bool) -> (&str, &str) {
+/// Reasoning slice and the offset where the visible content starts.
+fn split_thinking(raw: &MarkedText, thinking_prefilled: bool) -> (&str, usize) {
     if !thinking_prefilled {
-        return ("", raw);
+        return ("", 0);
     }
-    if let Some(end_t) = raw.find("</think>") {
-        (raw[..end_t].trim_start_matches('\n'), &raw[end_t + "</think>".len()..])
-    } else {
-        (raw.trim_start_matches('\n'), "")
+    match raw.find(&THINK_CLOSE) {
+        Some(end_t) => (raw.text[..end_t].trim_start_matches('\n'), end_t + THINK_CLOSE.text.len()),
+        None => (raw.text.trim_start_matches('\n'), raw.len()),
     }
 }
 
-#[allow(dead_code)]
-pub fn parse_dsml_completion(raw: &str) -> ParsedCompletion {
-    parse_dsml_completion_with_think(raw, false)
-}
-
-pub fn parse_completion_with_think(raw: &str, thinking_prefilled: bool, parse_tools: bool) -> ParsedCompletion {
+pub fn parse_completion(raw: &MarkedText, thinking_prefilled: bool, parse_tools: bool) -> ParsedCompletion {
     if parse_tools {
-        return parse_dsml_completion_with_think(raw, thinking_prefilled);
+        return parse_dsml(raw, thinking_prefilled);
     }
-    let (reasoning_slice, rest) = split_thinking(raw, thinking_prefilled);
-    let content = rest.trim().to_string();
+    let (reasoning_slice, start) = split_thinking(raw, thinking_prefilled);
+    let content = raw.text[start..].trim().to_string();
     let segments = if content.is_empty() {
         Vec::new()
     } else {
@@ -118,35 +237,34 @@ fn push_full_prose_segment(
     }
 }
 
-pub fn parse_dsml_completion_with_think(raw: &str, thinking_prefilled: bool) -> ParsedCompletion {
-    let (reasoning_slice, rest) = split_thinking(raw, thinking_prefilled);
+fn parse_dsml(raw: &MarkedText, thinking_prefilled: bool) -> ParsedCompletion {
+    let (reasoning_slice, start) = split_thinking(raw, thinking_prefilled);
     let mut content = String::new();
     let mut tool_calls = Vec::new();
     let mut segments = Vec::new();
     let mut emitted_prose = false;
     let mut pending_ws = String::new();
     let mut truncated_tool_call = false;
-    let mut cur = 0usize;
+    let mut cur = start;
 
-    while let Some(rel_open) = rest[cur..].find(CALLS_OPEN) {
-        let open_pos = cur + rel_open;
+    while let Some(open_pos) = raw.find_from(cur, &CALLS_OPEN) {
         push_full_prose_segment(
-            &rest[cur..open_pos],
+            &raw.text[cur..open_pos],
             &mut emitted_prose,
             &mut pending_ws,
             &mut content,
             &mut segments,
         );
-        let body_start = open_pos + CALLS_OPEN.len();
-        let (block, next_cur) = match rest[body_start..].find(CALLS_CLOSE) {
-            Some(rel_close) => (&rest[body_start..body_start + rel_close], body_start + rel_close + CALLS_CLOSE.len()),
-            None => (&rest[body_start..], rest.len()),
+        let body_start = open_pos + CALLS_OPEN.text.len();
+        let (block_end, next_cur) = match raw.find_from(body_start, &CALLS_CLOSE) {
+            Some(close) => (close, close + CALLS_CLOSE.text.len()),
+            None => (raw.len(), raw.len()),
         };
-        parse_complete_invokes_in_block(block, &mut tool_calls, &mut segments, &mut truncated_tool_call);
+        parse_complete_invokes_in_block(raw, body_start, block_end, &mut tool_calls, &mut segments, &mut truncated_tool_call);
         cur = next_cur;
     }
     push_full_prose_segment(
-        &rest[cur..],
+        &raw.text[cur..],
         &mut emitted_prose,
         &mut pending_ws,
         &mut content,
@@ -166,118 +284,107 @@ pub fn parse_dsml_completion_with_think(raw: &str, thinking_prefilled: bool) -> 
 /// flagging `truncated_tool_call` on any incomplete invoke opener/header, unclosed invoke
 /// (including before a subsequent invoke opener), incomplete parameter opener/header, or
 /// unclosed parameter before `</｜DSML｜ invoke>` / `</｜DSML｜ calls>` / EOS.
+/// A header that contains another marker, or a parameter name used twice, also fails the invoke.
 fn parse_complete_invokes_in_block(
-    block: &str,
+    raw: &MarkedText,
+    start: usize,
+    end: usize,
     out: &mut Vec<ToolCall>,
     segments: &mut Vec<ContentSegment>,
     truncated_tool_call: &mut bool,
 ) {
-    let mut cur = 0usize;
-    while let Some(rel) = block[cur..].find(INVOKE_OPEN_MARKER) {
-        let inv_start = cur + rel;
-        if !block[inv_start..].starts_with(INVOKE_PREFIX) {
+    let text = &raw.text[..end];
+    let mut cur = start;
+    while let Some(inv_start) = raw.find_in(cur, end, &INVOKE_OPEN) {
+        if !text[inv_start..].starts_with(INVOKE_PREFIX) {
             *truncated_tool_call = true;
-            cur = inv_start + INVOKE_OPEN_MARKER.len();
+            cur = inv_start + INVOKE_OPEN.text.len();
             continue;
         }
         let name_start = inv_start + INVOKE_PREFIX.len();
-        let next_inv_after_name = block[name_start..].find(INVOKE_OPEN_MARKER);
-        let name_end_rel = block[name_start..].find("\">");
-        let Some(name_end_rel) = name_end_rel else {
+        let next_inv_after_name = raw.find_in(name_start, end, &INVOKE_OPEN);
+        let Some(name_end) = text[name_start..].find("\">").map(|p| name_start + p) else {
             *truncated_tool_call = true;
             if let Some(ni) = next_inv_after_name {
-                cur = name_start + ni;
+                cur = ni;
                 continue;
             }
             break;
         };
-        if let Some(ni) = next_inv_after_name {
-            if ni < name_end_rel + 2 {
-                *truncated_tool_call = true;
-                cur = name_start + ni;
-                continue;
-            }
+        let body_start = name_end + 2;
+        if let Some(ni) = next_inv_after_name.filter(|&ni| ni < body_start) {
+            *truncated_tool_call = true;
+            cur = ni;
+            continue;
         }
-        let name = block[name_start..name_start + name_end_rel].to_string();
-        let body_start = name_start + name_end_rel + 2;
-        let inv_close_rel = block[body_start..].find(INVOKE_CLOSE);
-        let next_inv_rel = block[body_start..].find(INVOKE_OPEN_MARKER);
-        if let Some(ni) = next_inv_rel {
-            if inv_close_rel.is_none_or(|ic| ni < ic) {
+        if raw.has_mark_in(name_start, name_end) {
+            *truncated_tool_call = true;
+            cur = body_start;
+            continue;
+        }
+        let inv_close = raw.find_in(body_start, end, &INVOKE_CLOSE);
+        if let Some(ni) = raw.find_in(body_start, end, &INVOKE_OPEN) {
+            if inv_close.is_none_or(|ic| ni < ic) {
                 // Unclosed invoke terminated by a new invoke opener: resume at the new opener.
                 *truncated_tool_call = true;
-                cur = body_start + ni;
+                cur = ni;
                 continue;
             }
         }
         // Strict: ignore truncated/unclosed invoke!
-        let Some(body_end_rel) = inv_close_rel else {
+        let Some(body_end) = inv_close else {
             *truncated_tool_call = true;
             break;
         };
-        let body_end = body_start + body_end_rel;
-        let inv_body = &block[body_start..body_end];
-        let mut params = Vec::new();
-        let mut pc = 0usize;
-        let mut invoke_truncated = false;
-        while let Some(prel) = inv_body[pc..].find(DSML_OPEN_PREFIX) {
-            let p_start = pc + prel;
-            if !inv_body[p_start..].starts_with(PARAM_PREFIX) {
-                invoke_truncated = true;
-                break;
-            }
-            let pns = p_start + PARAM_PREFIX.len();
-            let Some(pne_rel) = inv_body[pns..].find("\" string=\"") else {
-                invoke_truncated = true;
-                break;
-            };
-            let pname = inv_body[pns..pns + pne_rel].to_string();
-            let flag_start = pns + pne_rel + "\" string=\"".len();
-            let Some(flag_end_rel) = inv_body[flag_start..].find("\">") else {
-                invoke_truncated = true;
-                break;
-            };
-            let is_string = match &inv_body[flag_start..flag_start + flag_end_rel] {
-                "true" => true,
-                "false" => false,
-                _ => {
-                    invoke_truncated = true;
-                    break;
-                }
-            };
-            if pname.contains(DSML_OPEN_PREFIX) {
-                invoke_truncated = true;
-                break;
-            }
-            let val_start = flag_start + flag_end_rel + 2;
-            let Some(val_end_rel) = inv_body[val_start..].find(PARAM_CLOSE) else {
-                invoke_truncated = true;
-                break;
-            };
-            // An unclosed parameter followed by another parameter opener must never
-            // consume the later parameter's closing tag.
-            if let Some(next_param_rel) = inv_body[val_start..val_start + val_end_rel].find(PARAM_OPEN_MARKER) {
-                let _ = next_param_rel;
-                invoke_truncated = true;
-                break;
-            }
-            let val_end = val_start + val_end_rel;
-            params.push(ToolParam {
-                name: pname,
-                is_string,
-                value: inv_body[val_start..val_end].to_string(),
-            });
-            pc = val_end + PARAM_CLOSE.len();
-        }
-        cur = body_end + INVOKE_CLOSE.len();
-        if invoke_truncated {
+        cur = body_end + INVOKE_CLOSE.text.len();
+        let Some(params) = parse_params(raw, body_start, body_end) else {
             *truncated_tool_call = true;
             continue;
-        }
+        };
         let idx = out.len();
-        out.push(ToolCall { name, params });
+        out.push(ToolCall { name: text[name_start..name_end].to_string(), params });
         segments.push(ContentSegment::ToolUse(idx));
     }
+}
+
+/// All parameters of one closed invoke body, or None if any of them is malformed.
+fn parse_params(raw: &MarkedText, start: usize, end: usize) -> Option<Vec<ToolParam>> {
+    const FLAG: &str = "\" string=\"";
+    let text = &raw.text[..end];
+    let mut params: Vec<ToolParam> = Vec::new();
+    let mut cur = start;
+    while let Some(p_start) = raw.find_in(cur, end, &DSML_OPEN) {
+        if !text[p_start..].starts_with(PARAM_PREFIX) {
+            return None;
+        }
+        let name_start = p_start + PARAM_PREFIX.len();
+        let name_end = name_start + text[name_start..].find(FLAG)?;
+        let flag_start = name_end + FLAG.len();
+        let flag_end = flag_start + text[flag_start..].find("\">")?;
+        let is_string = match &text[flag_start..flag_end] {
+            "true" => true,
+            "false" => false,
+            _ => return None,
+        };
+        let name = &text[name_start..name_end];
+        if raw.has_mark_in(name_start, name_end) || params.iter().any(|p| p.name == name) {
+            return None;
+        }
+        let val_start = flag_end + 2;
+        let val_end = raw.find_in(val_start, end, &PARAM_CLOSE)?;
+        // An unclosed parameter followed by another parameter opener must never
+        // consume the later parameter's closing tag.
+        if raw.find_in(val_start, val_end, &PARAM_OPEN).is_some() {
+            return None;
+        }
+        params.push(ToolParam {
+            name: name.to_string(),
+            is_string,
+            value: text[val_start..val_end].to_string(),
+        });
+        cur = val_end + PARAM_CLOSE.text.len();
+    }
+    Some(params)
 }
 
 /// Streaming events emitted incrementally by [`StreamingDsmlSseState`].
@@ -334,22 +441,21 @@ enum ParamBoundary {
     ParamOpen,
 }
 
-fn find_earliest_param_boundary(s: &str) -> Option<(usize, usize, ParamBoundary)> {
-    let mut best: Option<(usize, usize, ParamBoundary)> = None;
-    for (needle, kind) in [
-        (PARAM_CLOSE, ParamBoundary::ParamClose),
-        (INVOKE_CLOSE, ParamBoundary::InvokeClose),
-        (CALLS_CLOSE, ParamBoundary::CallsClose),
-        (INVOKE_OPEN_MARKER, ParamBoundary::InvokeOpen),
-        (PARAM_OPEN_MARKER, ParamBoundary::ParamOpen),
-    ] {
-        if let Some(pos) = s.find(needle) {
-            if best.is_none_or(|(bpos, _, _)| pos < bpos) {
-                best = Some((pos, needle.len(), kind));
-            }
-        }
-    }
-    best
+fn find_earliest<K: Copy>(s: &MarkedText, kinds: &[(&Marker, K)]) -> Option<(usize, usize, K)> {
+    kinds
+        .iter()
+        .filter_map(|&(needle, kind)| s.find(needle).map(|pos| (pos, needle.text.len(), kind)))
+        .min_by_key(|&(pos, ..)| pos)
+}
+
+fn find_earliest_param_boundary(s: &MarkedText) -> Option<(usize, usize, ParamBoundary)> {
+    find_earliest(s, &[
+        (&PARAM_CLOSE, ParamBoundary::ParamClose),
+        (&INVOKE_CLOSE, ParamBoundary::InvokeClose),
+        (&CALLS_CLOSE, ParamBoundary::CallsClose),
+        (&INVOKE_OPEN, ParamBoundary::InvokeOpen),
+        (&PARAM_OPEN, ParamBoundary::ParamOpen),
+    ])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -359,20 +465,12 @@ enum InvokeBoundary {
     InvokeOpen,
 }
 
-fn find_earliest_invoke_boundary(s: &str) -> Option<(usize, usize, InvokeBoundary)> {
-    let mut best: Option<(usize, usize, InvokeBoundary)> = None;
-    for (needle, kind) in [
-        (INVOKE_CLOSE, InvokeBoundary::InvokeClose),
-        (CALLS_CLOSE, InvokeBoundary::CallsClose),
-        (INVOKE_OPEN_MARKER, InvokeBoundary::InvokeOpen),
-    ] {
-        if let Some(pos) = s.find(needle) {
-            if best.is_none_or(|(bpos, _, _)| pos < bpos) {
-                best = Some((pos, needle.len(), kind));
-            }
-        }
-    }
-    best
+fn find_earliest_invoke_boundary(s: &MarkedText) -> Option<(usize, usize, InvokeBoundary)> {
+    find_earliest(s, &[
+        (&INVOKE_CLOSE, InvokeBoundary::InvokeClose),
+        (&CALLS_CLOSE, InvokeBoundary::CallsClose),
+        (&INVOKE_OPEN, InvokeBoundary::InvokeOpen),
+    ])
 }
 
 fn push_coalesced_event(out: &mut Vec<StreamEvent>, ev: StreamEvent) {
@@ -402,13 +500,16 @@ fn push_coalesced_event(out: &mut Vec<StreamEvent>, ev: StreamEvent) {
 pub struct StreamingDsmlSseState {
     parse_tools: bool,
     phase: DsmlStreamPhase,
-    buf: String,
+    buf: MarkedText,
+    param_names: Vec<String>, // of the open invoke
     seen_reasoning_non_nl: bool,
     emitted_prose: bool,
     pending_ws: String,
     next_tool_index: usize,
     completed_tool_calls: usize,
     truncated_tool_call: bool,
+    #[cfg(test)]
+    trusted_input: TrustedChunks,
 }
 
 impl StreamingDsmlSseState {
@@ -420,13 +521,16 @@ impl StreamingDsmlSseState {
             } else {
                 DsmlStreamPhase::Prose
             },
-            buf: String::with_capacity(128),
+            buf: MarkedText::with_capacity(128),
+            param_names: Vec::new(),
             seen_reasoning_non_nl: false,
             emitted_prose: false,
             pending_ws: String::new(),
             next_tool_index: 0,
             completed_tool_calls: 0,
             truncated_tool_call: false,
+            #[cfg(test)]
+            trusted_input: TrustedChunks::default(),
         }
     }
 
@@ -463,22 +567,22 @@ impl StreamingDsmlSseState {
         }
     }
 
-    pub fn push_str<F>(
+    pub fn push<F>(
         &mut self,
-        delta: &str,
+        delta: &MarkedText,
         is_done: bool,
         format_non_string: &F,
         out: &mut Vec<StreamEvent>,
     ) where
         F: Fn(&str) -> String,
     {
-        self.buf.push_str(delta);
+        self.buf.push(delta);
 
         loop {
             match self.phase {
                 DsmlStreamPhase::Thinking => {
-                    if let Some(pos) = self.buf.find("</think>") {
-                        let raw_r = &self.buf[..pos];
+                    if let Some(pos) = self.buf.find(&THINK_CLOSE) {
+                        let raw_r = &self.buf.text[..pos];
                         let emit = if self.seen_reasoning_non_nl {
                             raw_r
                         } else {
@@ -488,12 +592,12 @@ impl StreamingDsmlSseState {
                             self.seen_reasoning_non_nl = true;
                             push_coalesced_event(out, StreamEvent::ReasoningDelta(emit.to_string()));
                         }
-                        self.buf.drain(..pos + "</think>".len());
+                        self.buf.drain_to(pos + THINK_CLOSE.text.len());
                         self.phase = DsmlStreamPhase::Prose;
                         continue;
                     }
                     if is_done {
-                        let raw_r = self.buf.as_str();
+                        let raw_r = self.buf.text.as_str();
                         let emit = if self.seen_reasoning_non_nl {
                             raw_r
                         } else {
@@ -506,10 +610,10 @@ impl StreamingDsmlSseState {
                         self.buf.clear();
                         break;
                     }
-                    let hb = suffix_prefix_holdback(&self.buf, "</think>");
-                    let cut = char_boundary_floor(&self.buf, self.buf.len().saturating_sub(hb));
+                    // `</think>` arrives as one token, so nothing has to be held back.
+                    let cut = self.buf.len();
                     if cut > 0 {
-                        let chunk = &self.buf[..cut];
+                        let chunk = &self.buf.text[..cut];
                         let emit = if self.seen_reasoning_non_nl {
                             chunk
                         } else {
@@ -519,14 +623,14 @@ impl StreamingDsmlSseState {
                             self.seen_reasoning_non_nl = true;
                             push_coalesced_event(out, StreamEvent::ReasoningDelta(emit.to_string()));
                         }
-                        self.buf.drain(..cut);
+                        self.buf.drain_to(cut);
                     }
                     break;
                 }
 
                 DsmlStreamPhase::Prose if !self.parse_tools => {
                     if !self.buf.is_empty() {
-                        let text = std::mem::take(&mut self.buf);
+                        let text = std::mem::take(&mut self.buf).text;
                         self.emit_prose_segment(&text, out);
                     }
                     if is_done {
@@ -536,47 +640,47 @@ impl StreamingDsmlSseState {
                 }
 
                 DsmlStreamPhase::Prose => {
-                    if let Some(open_pos) = self.buf.find(CALLS_OPEN) {
-                        let before = self.buf[..open_pos].to_string();
-                        self.buf.drain(..open_pos + CALLS_OPEN.len());
+                    if let Some(open_pos) = self.buf.find(&CALLS_OPEN) {
+                        let before = self.buf.text[..open_pos].to_string();
+                        self.buf.drain_to(open_pos + CALLS_OPEN.text.len());
                         self.emit_prose_segment(&before, out);
                         self.phase = DsmlStreamPhase::InCalls;
                         continue;
                     }
                     if is_done {
                         if !self.buf.is_empty() {
-                            let tail = std::mem::take(&mut self.buf);
+                            let tail = std::mem::take(&mut self.buf).text;
                             self.emit_prose_segment(&tail, out);
                         }
                         self.pending_ws.clear();
                         break;
                     }
-                    let hb = suffix_prefix_holdback(&self.buf, CALLS_OPEN);
-                    let safe_end = char_boundary_floor(&self.buf, self.buf.len().saturating_sub(hb));
+                    let hb = self.buf.holdback(&CALLS_OPEN);
+                    let safe_end = char_boundary_floor(&self.buf.text, self.buf.len().saturating_sub(hb));
                     if safe_end > 0 {
-                        let safe = self.buf[..safe_end].to_string();
-                        self.buf.drain(..safe_end);
+                        let safe = self.buf.text[..safe_end].to_string();
+                        self.buf.drain_to(safe_end);
                         self.emit_prose_segment(&safe, out);
                     }
                     break;
                 }
 
                 DsmlStreamPhase::InCalls => {
-                    let inv_marker_pos = self.buf.find(INVOKE_OPEN_MARKER);
-                    let close_pos = self.buf.find(CALLS_CLOSE);
+                    let inv_marker_pos = self.buf.find(&INVOKE_OPEN);
+                    let close_pos = self.buf.find(&CALLS_CLOSE);
                     match (inv_marker_pos, close_pos) {
                         (None, Some(cp)) => {
-                            self.buf.drain(..cp + CALLS_CLOSE.len());
+                            self.buf.drain_to(cp + CALLS_CLOSE.text.len());
                             self.phase = DsmlStreamPhase::Prose;
                             continue;
                         }
                         (Some(ip), Some(cp)) if cp < ip => {
-                            self.buf.drain(..cp + CALLS_CLOSE.len());
+                            self.buf.drain_to(cp + CALLS_CLOSE.text.len());
                             self.phase = DsmlStreamPhase::Prose;
                             continue;
                         }
                         (Some(ip), maybe_cp) => {
-                            let rest_from_ip = &self.buf[ip..];
+                            let rest_from_ip = &self.buf.text[ip..];
                             if !rest_from_ip.starts_with(INVOKE_PREFIX) {
                                 // Still waiting for the rest of `INVOKE_PREFIX` unless a later
                                 // boundary or non-prefix character or EOS proves truncation.
@@ -585,7 +689,7 @@ impl StreamingDsmlSseState {
                                     && INVOKE_PREFIX.starts_with(rest_from_ip)
                                 {
                                     if ip > 0 {
-                                        self.buf.drain(..ip);
+                                        self.buf.drain_to(ip);
                                     }
                                     break;
                                 }
@@ -593,44 +697,51 @@ impl StreamingDsmlSseState {
                                 if let Some(cp) = maybe_cp {
                                     // Check if another invoke opener appears before CALLS_CLOSE.
                                     if let Some(next_rel) =
-                                        self.buf[ip + INVOKE_OPEN_MARKER.len()..cp]
-                                            .find(INVOKE_OPEN_MARKER)
+                                        self.buf
+                                            .find_in(ip + INVOKE_OPEN.text.len(), cp, &INVOKE_OPEN)
+                                            .map(|p| p - ip - INVOKE_OPEN.text.len())
                                     {
-                                        self.buf.drain(..ip + INVOKE_OPEN_MARKER.len() + next_rel);
+                                        self.buf.drain_to(ip + INVOKE_OPEN.text.len() + next_rel);
                                     } else {
-                                        self.buf.drain(..cp + CALLS_CLOSE.len());
+                                        self.buf.drain_to(cp + CALLS_CLOSE.text.len());
                                         self.phase = DsmlStreamPhase::Prose;
                                     }
                                     continue;
                                 }
-                                self.buf.drain(..ip + INVOKE_OPEN_MARKER.len());
+                                self.buf.drain_to(ip + INVOKE_OPEN.text.len());
                                 if is_done && self.buf.is_empty() {
                                     break;
                                 }
                                 continue;
                             }
                             let name_start = ip + INVOKE_PREFIX.len();
-                            let next_inv_after = self.buf[name_start..].find(INVOKE_OPEN_MARKER);
-                            if let Some(name_end_rel) = self.buf[name_start..].find("\">") {
+                            let next_inv_after = self.buf.find_from(name_start, &INVOKE_OPEN).map(|p| p - name_start);
+                            if let Some(name_end_rel) = self.buf.text[name_start..].find("\">") {
                                 let header_end = name_start + name_end_rel + 2;
                                 if let Some(ni_rel) = next_inv_after {
                                     let ni = name_start + ni_rel;
                                     if ni < header_end && maybe_cp.is_none_or(|cp| ni < cp) {
-                                        self.buf.drain(..ni);
+                                        self.buf.drain_to(ni);
                                         self.truncated_tool_call = true;
                                         continue;
                                     }
                                 }
                                 if let Some(cp) = maybe_cp {
                                     if cp < header_end {
-                                        self.buf.drain(..cp + CALLS_CLOSE.len());
+                                        self.buf.drain_to(cp + CALLS_CLOSE.text.len());
                                         self.truncated_tool_call = true;
                                         self.phase = DsmlStreamPhase::Prose;
                                         continue;
                                     }
                                 }
-                                let name = self.buf[name_start..name_start + name_end_rel].to_string();
-                                self.buf.drain(..header_end);
+                                if self.buf.has_mark_in(name_start, name_start + name_end_rel) {
+                                    self.buf.drain_to(header_end);
+                                    self.truncated_tool_call = true;
+                                    continue;
+                                }
+                                let name = self.buf.text[name_start..name_start + name_end_rel].to_string();
+                                self.param_names.clear();
+                                self.buf.drain_to(header_end);
                                 let index = self.next_tool_index;
                                 self.next_tool_index += 1;
                                 out.push(StreamEvent::ToolStart { index, name });
@@ -650,13 +761,13 @@ impl StreamingDsmlSseState {
                             if let Some(ni_rel) = next_inv_after {
                                 let ni = name_start + ni_rel;
                                 if maybe_cp.is_none_or(|cp| ni < cp) {
-                                    self.buf.drain(..ni);
+                                    self.buf.drain_to(ni);
                                     self.truncated_tool_call = true;
                                     continue;
                                 }
                             }
                             if let Some(cp) = maybe_cp {
-                                self.buf.drain(..cp + CALLS_CLOSE.len());
+                                self.buf.drain_to(cp + CALLS_CLOSE.text.len());
                                 self.truncated_tool_call = true;
                                 self.phase = DsmlStreamPhase::Prose;
                                 continue;
@@ -667,7 +778,7 @@ impl StreamingDsmlSseState {
                                 break;
                             }
                             if ip > 0 {
-                                self.buf.drain(..ip);
+                                self.buf.drain_to(ip);
                             }
                             break;
                         }
@@ -676,12 +787,12 @@ impl StreamingDsmlSseState {
                                 self.buf.clear();
                                 break;
                             }
-                            let hb = suffix_prefix_holdback(&self.buf, INVOKE_OPEN_MARKER)
-                                .max(suffix_prefix_holdback(&self.buf, CALLS_CLOSE));
+                            let hb = self.buf.holdback(&INVOKE_OPEN)
+                                .max(self.buf.holdback(&CALLS_CLOSE));
                             let drop_len =
-                                char_boundary_floor(&self.buf, self.buf.len().saturating_sub(hb));
+                                char_boundary_floor(&self.buf.text, self.buf.len().saturating_sub(hb));
                             if drop_len > 0 {
-                                self.buf.drain(..drop_len);
+                                self.buf.drain_to(drop_len);
                             }
                             break;
                         }
@@ -689,14 +800,14 @@ impl StreamingDsmlSseState {
                 }
 
                 DsmlStreamPhase::InInvoke { index, param_count } => {
-                    let dsml_marker_pos = self.buf.find(DSML_OPEN_PREFIX);
+                    let dsml_marker_pos = self.buf.find(&DSML_OPEN);
                     let earliest_boundary = find_earliest_invoke_boundary(&self.buf);
 
                     if let Some((bpos, blen, bkind)) = earliest_boundary {
                         if dsml_marker_pos.is_none_or(|pp| bpos <= pp) {
                             match bkind {
                                 InvokeBoundary::InvokeClose => {
-                                    self.buf.drain(..bpos + blen);
+                                    self.buf.drain_to(bpos + blen);
                                     push_coalesced_event(
                                         out,
                                         StreamEvent::ToolArgsDelta {
@@ -709,7 +820,7 @@ impl StreamingDsmlSseState {
                                     self.phase = DsmlStreamPhase::InCalls;
                                 }
                                 InvokeBoundary::CallsClose => {
-                                    self.buf.drain(..bpos + blen);
+                                    self.buf.drain_to(bpos + blen);
                                     out.push(StreamEvent::ToolEnd { index });
                                     self.truncated_tool_call = true;
                                     self.phase = DsmlStreamPhase::Prose;
@@ -717,7 +828,7 @@ impl StreamingDsmlSseState {
                                 InvokeBoundary::InvokeOpen => {
                                     // Unclosed invoke followed by another invoke opener: leave JSON
                                     // unclosed, mark truncated, and preserve the next opener for InCalls.
-                                    self.buf.drain(..bpos);
+                                    self.buf.drain_to(bpos);
                                     out.push(StreamEvent::ToolEnd { index });
                                     self.truncated_tool_call = true;
                                     self.phase = DsmlStreamPhase::InCalls;
@@ -728,15 +839,15 @@ impl StreamingDsmlSseState {
                     }
 
                     if let Some(pp) = dsml_marker_pos {
-                        let rest_from_pp = &self.buf[pp..];
+                        let rest_from_pp = &self.buf.text[pp..];
                         if !rest_from_pp.starts_with(PARAM_PREFIX) {
                             if !is_done
                                 && earliest_boundary.is_none()
                                 && (PARAM_PREFIX.starts_with(rest_from_pp)
-                                    || INVOKE_OPEN_MARKER.starts_with(rest_from_pp))
+                                    || INVOKE_OPEN.text.starts_with(rest_from_pp))
                             {
                                 if pp > 0 {
-                                    self.buf.drain(..pp);
+                                    self.buf.drain_to(pp);
                                 }
                                 break;
                             }
@@ -744,9 +855,9 @@ impl StreamingDsmlSseState {
                             // close/next-invoke/EOS: treat as truncated and leave JSON unclosed.
                             if let Some((bpos, blen, bkind)) = earliest_boundary {
                                 match bkind {
-                                    InvokeBoundary::InvokeOpen => self.buf.drain(..bpos),
+                                    InvokeBoundary::InvokeOpen => self.buf.drain_to(bpos),
                                     InvokeBoundary::InvokeClose | InvokeBoundary::CallsClose => {
-                                        self.buf.drain(..bpos + blen)
+                                        self.buf.drain_to(bpos + blen)
                                     }
                                 };
                                 out.push(StreamEvent::ToolEnd { index });
@@ -766,14 +877,14 @@ impl StreamingDsmlSseState {
                                 break;
                             }
                             if pp > 0 {
-                                self.buf.drain(..pp);
+                                self.buf.drain_to(pp);
                             }
                             break;
                         }
                         let pns = pp + PARAM_PREFIX.len();
-                        let header_parsed = self.buf[pns..].find("\" string=\"").and_then(|pne_rel| {
+                        let header_parsed = self.buf.text[pns..].find("\" string=\"").and_then(|pne_rel| {
                             let flag_start = pns + pne_rel + "\" string=\"".len();
-                            self.buf[flag_start..].find("\">").map(|flag_end_rel| {
+                            self.buf.text[flag_start..].find("\">").map(|flag_end_rel| {
                                 (pne_rel, flag_start, flag_end_rel, flag_start + flag_end_rel + 2)
                             })
                         });
@@ -781,9 +892,9 @@ impl StreamingDsmlSseState {
                             if let Some((bpos, blen, bkind)) = earliest_boundary {
                                 if bpos < header_end {
                                     match bkind {
-                                        InvokeBoundary::InvokeOpen => self.buf.drain(..bpos),
+                                        InvokeBoundary::InvokeOpen => self.buf.drain_to(bpos),
                                         InvokeBoundary::InvokeClose | InvokeBoundary::CallsClose => {
-                                            self.buf.drain(..bpos + blen)
+                                            self.buf.drain_to(bpos + blen)
                                         }
                                     };
                                     out.push(StreamEvent::ToolEnd { index });
@@ -796,17 +907,18 @@ impl StreamingDsmlSseState {
                                     continue;
                                 }
                             }
-                            let pname_slice = &self.buf[pns..pns + pne_rel];
-                            let flag_slice = &self.buf[flag_start..flag_start + flag_end_rel];
+                            let pname_slice = &self.buf.text[pns..pns + pne_rel];
+                            let flag_slice = &self.buf.text[flag_start..flag_start + flag_end_rel];
                             let valid_flag = matches!(flag_slice, "true" | "false");
-                            if !valid_flag || pname_slice.contains(DSML_OPEN_PREFIX) {
-                                // Incomplete parameter header containing a nested DSML opener or
+                            if !valid_flag || self.buf.has_mark_in(pns, pns + pne_rel)
+                                || self.param_names.iter().any(|p| p == pname_slice) {
+                                // Parameter header with a nested marker, a name already used in this invoke, or an
                                 // invalid `string="..."` value: mark truncated and leave JSON unclosed.
                                 if let Some((bpos, blen, bkind)) = earliest_boundary {
                                     match bkind {
-                                        InvokeBoundary::InvokeOpen => self.buf.drain(..bpos),
+                                        InvokeBoundary::InvokeOpen => self.buf.drain_to(bpos),
                                         InvokeBoundary::InvokeClose | InvokeBoundary::CallsClose => {
-                                            self.buf.drain(..bpos + blen)
+                                            self.buf.drain_to(bpos + blen)
                                         }
                                     };
                                     out.push(StreamEvent::ToolEnd { index });
@@ -817,7 +929,7 @@ impl StreamingDsmlSseState {
                                         DsmlStreamPhase::InCalls
                                     };
                                 } else {
-                                    self.buf.drain(..header_end);
+                                    self.buf.drain_to(header_end);
                                     out.push(StreamEvent::ToolEnd { index });
                                     self.truncated_tool_call = true;
                                     self.phase = DsmlStreamPhase::InCalls;
@@ -825,8 +937,9 @@ impl StreamingDsmlSseState {
                                 continue;
                             }
                             let pname = pname_slice.to_string();
+                            self.param_names.push(pname.clone());
                             let is_string = flag_slice == "true";
-                            self.buf.drain(..header_end);
+                            self.buf.drain_to(header_end);
                             let mut key_prefix = String::with_capacity(pname.len() + 8);
                             if param_count > 0 {
                                 key_prefix.push(',');
@@ -859,9 +972,9 @@ impl StreamingDsmlSseState {
                         }
                         if let Some((bpos, blen, bkind)) = earliest_boundary {
                             match bkind {
-                                InvokeBoundary::InvokeOpen => self.buf.drain(..bpos),
+                                InvokeBoundary::InvokeOpen => self.buf.drain_to(bpos),
                                 InvokeBoundary::InvokeClose | InvokeBoundary::CallsClose => {
-                                    self.buf.drain(..bpos + blen)
+                                    self.buf.drain_to(bpos + blen)
                                 }
                             };
                             out.push(StreamEvent::ToolEnd { index });
@@ -883,7 +996,7 @@ impl StreamingDsmlSseState {
                             break;
                         }
                         if pp > 0 {
-                            self.buf.drain(..pp);
+                            self.buf.drain_to(pp);
                         }
                         break;
                     }
@@ -895,13 +1008,13 @@ impl StreamingDsmlSseState {
                         self.phase = DsmlStreamPhase::Prose;
                         break;
                     }
-                    let hb = suffix_prefix_holdback(&self.buf, DSML_OPEN_PREFIX)
-                        .max(suffix_prefix_holdback(&self.buf, INVOKE_CLOSE))
-                        .max(suffix_prefix_holdback(&self.buf, CALLS_CLOSE));
+                    let hb = self.buf.holdback(&DSML_OPEN)
+                        .max(self.buf.holdback(&INVOKE_CLOSE))
+                        .max(self.buf.holdback(&CALLS_CLOSE));
                     let drop_len =
-                        char_boundary_floor(&self.buf, self.buf.len().saturating_sub(hb));
+                        char_boundary_floor(&self.buf.text, self.buf.len().saturating_sub(hb));
                     if drop_len > 0 {
-                        self.buf.drain(..drop_len);
+                        self.buf.drain_to(drop_len);
                     }
                     break;
                 }
@@ -911,7 +1024,7 @@ impl StreamingDsmlSseState {
                         match kind {
                             ParamBoundary::ParamClose => {
                                 let mut delta = String::with_capacity(pos + 8);
-                                crate::push_json_escaped(&mut delta, &self.buf[..pos]);
+                                crate::push_json_escaped(&mut delta, &self.buf.text[..pos]);
                                 delta.push('"');
                                 push_coalesced_event(
                                     out,
@@ -920,7 +1033,7 @@ impl StreamingDsmlSseState {
                                         json_delta: delta,
                                     },
                                 );
-                                self.buf.drain(..pos + blen);
+                                self.buf.drain_to(pos + blen);
                                 self.phase = DsmlStreamPhase::InInvoke { index, param_count };
                             }
                             ParamBoundary::InvokeClose
@@ -929,7 +1042,7 @@ impl StreamingDsmlSseState {
                             | ParamBoundary::ParamOpen => {
                                 if pos > 0 {
                                     let mut delta = String::with_capacity(pos + 8);
-                                    crate::push_json_escaped(&mut delta, &self.buf[..pos]);
+                                    crate::push_json_escaped(&mut delta, &self.buf.text[..pos]);
                                     push_coalesced_event(
                                         out,
                                         StreamEvent::ToolArgsDelta {
@@ -939,9 +1052,9 @@ impl StreamingDsmlSseState {
                                     );
                                 }
                                 if kind == ParamBoundary::InvokeOpen {
-                                    self.buf.drain(..pos);
+                                    self.buf.drain_to(pos);
                                 } else {
-                                    self.buf.drain(..pos + blen);
+                                    self.buf.drain_to(pos + blen);
                                 }
                                 out.push(StreamEvent::ToolEnd { index });
                                 self.truncated_tool_call = true;
@@ -959,7 +1072,7 @@ impl StreamingDsmlSseState {
                         // without appending a closing quote or brace so clients never execute it.
                         if !self.buf.is_empty() {
                             let mut delta = String::with_capacity(self.buf.len() + 8);
-                            crate::push_json_escaped(&mut delta, &self.buf);
+                            crate::push_json_escaped(&mut delta, &self.buf.text);
                             push_coalesced_event(
                                 out,
                                 StreamEvent::ToolArgsDelta {
@@ -974,15 +1087,15 @@ impl StreamingDsmlSseState {
                         self.phase = DsmlStreamPhase::Prose;
                         break;
                     }
-                    let hb = suffix_prefix_holdback(&self.buf, PARAM_CLOSE)
-                        .max(suffix_prefix_holdback(&self.buf, INVOKE_CLOSE))
-                        .max(suffix_prefix_holdback(&self.buf, CALLS_CLOSE))
-                        .max(suffix_prefix_holdback(&self.buf, INVOKE_OPEN_MARKER))
-                        .max(suffix_prefix_holdback(&self.buf, PARAM_OPEN_MARKER));
-                    let cut = char_boundary_floor(&self.buf, self.buf.len().saturating_sub(hb));
+                    let hb = self.buf.holdback(&PARAM_CLOSE)
+                        .max(self.buf.holdback(&INVOKE_CLOSE))
+                        .max(self.buf.holdback(&CALLS_CLOSE))
+                        .max(self.buf.holdback(&INVOKE_OPEN))
+                        .max(self.buf.holdback(&PARAM_OPEN));
+                    let cut = char_boundary_floor(&self.buf.text, self.buf.len().saturating_sub(hb));
                     if cut > 0 {
                         let mut delta = String::with_capacity(cut + 8);
-                        crate::push_json_escaped(&mut delta, &self.buf[..cut]);
+                        crate::push_json_escaped(&mut delta, &self.buf.text[..cut]);
                         push_coalesced_event(
                             out,
                             StreamEvent::ToolArgsDelta {
@@ -990,7 +1103,7 @@ impl StreamingDsmlSseState {
                                 json_delta: delta,
                             },
                         );
-                        self.buf.drain(..cut);
+                        self.buf.drain_to(cut);
                     }
                     break;
                 }
@@ -1009,8 +1122,8 @@ impl StreamingDsmlSseState {
                     if let Some((pos, blen, kind)) = find_earliest_param_boundary(&self.buf) {
                         match kind {
                             ParamBoundary::ParamClose => {
-                                raw_value.push_str(&self.buf[..pos]);
-                                self.buf.drain(..pos + blen);
+                                raw_value.push_str(&self.buf.text[..pos]);
+                                self.buf.drain_to(pos + blen);
                                 key_prefix.push_str(&format_non_string(&raw_value));
                                 push_coalesced_event(
                                     out,
@@ -1028,9 +1141,9 @@ impl StreamingDsmlSseState {
                                 // Premature closure of non-string parameter: do not synthesize
                                 // JSON or count invocation as complete.
                                 if kind == ParamBoundary::InvokeOpen {
-                                    self.buf.drain(..pos);
+                                    self.buf.drain_to(pos);
                                 } else {
-                                    self.buf.drain(..pos + blen);
+                                    self.buf.drain_to(pos + blen);
                                 }
                                 out.push(StreamEvent::ToolEnd { index });
                                 self.truncated_tool_call = true;
@@ -1052,15 +1165,15 @@ impl StreamingDsmlSseState {
                         self.phase = DsmlStreamPhase::Prose;
                         break;
                     }
-                    let hb = suffix_prefix_holdback(&self.buf, PARAM_CLOSE)
-                        .max(suffix_prefix_holdback(&self.buf, INVOKE_CLOSE))
-                        .max(suffix_prefix_holdback(&self.buf, CALLS_CLOSE))
-                        .max(suffix_prefix_holdback(&self.buf, INVOKE_OPEN_MARKER))
-                        .max(suffix_prefix_holdback(&self.buf, PARAM_OPEN_MARKER));
-                    let cut = char_boundary_floor(&self.buf, self.buf.len().saturating_sub(hb));
+                    let hb = self.buf.holdback(&PARAM_CLOSE)
+                        .max(self.buf.holdback(&INVOKE_CLOSE))
+                        .max(self.buf.holdback(&CALLS_CLOSE))
+                        .max(self.buf.holdback(&INVOKE_OPEN))
+                        .max(self.buf.holdback(&PARAM_OPEN));
+                    let cut = char_boundary_floor(&self.buf.text, self.buf.len().saturating_sub(hb));
                     if cut > 0 {
-                        raw_value.push_str(&self.buf[..cut]);
-                        self.buf.drain(..cut);
+                        raw_value.push_str(&self.buf.text[..cut]);
+                        self.buf.drain_to(cut);
                     }
                     self.phase = DsmlStreamPhase::InRawParam {
                         index,
@@ -1072,42 +1185,6 @@ impl StreamingDsmlSseState {
                 }
             }
         }
-    }
-}
-
-/// Incremental streaming parser using the exact same `<think>` + `<｜DSML｜ calls>` scope rules.
-#[derive(Default)]
-#[allow(dead_code)]
-pub struct StreamingDsmlParser {
-    buf: String,
-    emitted_calls: usize,
-    thinking_prefilled: bool,
-}
-
-#[allow(dead_code)]
-impl StreamingDsmlParser {
-    pub fn with_thinking(thinking_prefilled: bool) -> Self {
-        Self {
-            buf: String::new(),
-            emitted_calls: 0,
-            thinking_prefilled,
-        }
-    }
-
-    pub fn push_chunk(&mut self, delta: &str) -> Vec<ToolCall> {
-        self.buf.push_str(delta);
-        let parsed = parse_dsml_completion_with_think(&self.buf, self.thinking_prefilled);
-        if parsed.tool_calls.len() > self.emitted_calls {
-            let newly_closed = parsed.tool_calls[self.emitted_calls..].to_vec();
-            self.emitted_calls = parsed.tool_calls.len();
-            newly_closed
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub fn finish(&self) -> ParsedCompletion {
-        parse_dsml_completion_with_think(&self.buf, self.thinking_prefilled)
     }
 }
 
@@ -1127,26 +1204,18 @@ fn find_earliest_stop(haystack: &str, stops: &[String]) -> Option<(usize, String
 }
 
 /// Truncate a completed raw decode at the earliest post-thinking stop sequence (if any).
-pub fn truncate_at_stop_sequence<'a>(
-    raw: &'a str,
-    thinking_prefilled: bool,
-    stops: &[String],
-) -> (&'a str, Option<String>) {
+pub fn truncate_at_stop_sequence(raw: &mut MarkedText, thinking_prefilled: bool, stops: &[String]) -> Option<String> {
     if stops.is_empty() {
-        return (raw, None);
+        return None;
     }
-    let post_start = if !thinking_prefilled {
+    let post_start = if thinking_prefilled {
+        raw.find(&THINK_CLOSE)? + THINK_CLOSE.text.len()
+    } else {
         0
-    } else if let Some(pos) = raw.find("</think>") {
-        pos + "</think>".len()
-    } else {
-        return (raw, None);
     };
-    if let Some((rel, seq)) = find_earliest_stop(&raw[post_start..], stops) {
-        (&raw[..post_start + rel], Some(seq))
-    } else {
-        (raw, None)
-    }
+    let (rel, seq) = find_earliest_stop(&raw.text[post_start..], stops)?;
+    raw.truncate(post_start + rel);
+    Some(seq)
 }
 
 /// Streaming post-thinking stop-sequence filter with exact cross-chunk holdback.
@@ -1154,7 +1223,7 @@ pub fn truncate_at_stop_sequence<'a>(
 pub struct PostThinkStopFilter {
     in_thinking: bool,
     stops: Vec<String>,
-    buf: String,
+    buf: MarkedText,
     matched: Option<String>,
 }
 
@@ -1179,7 +1248,7 @@ impl PostThinkStopFilter {
         Self {
             in_thinking: thinking_prefilled,
             stops,
-            buf: String::new(),
+            buf: MarkedText::default(),
             matched: None,
         }
     }
@@ -1192,73 +1261,147 @@ impl PostThinkStopFilter {
         self.matched.as_deref()
     }
 
-    pub fn push_str(&mut self, delta: &str, is_done: bool, out: &mut String) -> bool {
+    pub fn push(&mut self, delta: &MarkedText, is_done: bool, out: &mut MarkedText) -> bool {
         if self.matched.is_some() {
             return true;
         }
         if self.stops.is_empty() {
-            out.push_str(delta);
+            out.push(delta);
             return false;
         }
-        self.buf.push_str(delta);
+        self.buf.push(delta);
         loop {
             if self.in_thinking {
-                if let Some(pos) = self.buf.find("</think>") {
-                    let end = pos + "</think>".len();
-                    out.push_str(&self.buf[..end]);
-                    self.buf.drain(..end);
-                    self.in_thinking = false;
-                    continue;
-                }
-                if is_done {
-                    out.push_str(&self.buf);
-                    self.buf.clear();
+                // `</think>` arrives as one token: either it is here or nothing has to wait.
+                let end = self.buf.find(&THINK_CLOSE).map(|pos| pos + THINK_CLOSE.text.len());
+                self.buf.move_prefix(end.unwrap_or(self.buf.len()), out);
+                if end.is_none() {
                     break;
                 }
-                let hb = suffix_prefix_holdback(&self.buf, "</think>");
-                let cut = char_boundary_floor(&self.buf, self.buf.len().saturating_sub(hb));
-                if cut > 0 {
-                    out.push_str(&self.buf[..cut]);
-                    self.buf.drain(..cut);
-                }
-                break;
+                self.in_thinking = false;
+                continue;
             }
-            if let Some((pos, seq)) = find_earliest_stop(&self.buf, &self.stops) {
+            if let Some((pos, seq)) = find_earliest_stop(&self.buf.text, &self.stops) {
                 if !is_done {
                     if let Some(pending_start) =
-                        earliest_pending_stop_start(&self.buf, pos, &self.stops)
+                        earliest_pending_stop_start(&self.buf.text, pos, &self.stops)
                     {
-                        let cut = char_boundary_floor(&self.buf, pending_start);
+                        let cut = char_boundary_floor(&self.buf.text, pending_start);
                         if cut > 0 {
-                            out.push_str(&self.buf[..cut]);
-                            self.buf.drain(..cut);
+                            self.buf.move_prefix(cut, out);
                         }
                         break;
                     }
                 }
-                out.push_str(&self.buf[..pos]);
+                self.buf.move_prefix(pos, out);
                 self.buf.clear();
                 self.matched = Some(seq);
                 return true;
             }
             if is_done {
-                out.push_str(&self.buf);
-                self.buf.clear();
+                self.buf.move_prefix(self.buf.len(), out);
                 break;
             }
             let hb = self
                 .stops
                 .iter()
-                .map(|s| suffix_prefix_holdback(&self.buf, s))
+                .map(|s| suffix_prefix_holdback(&self.buf.text, s))
                 .max()
                 .unwrap_or(0);
-            let cut = char_boundary_floor(&self.buf, self.buf.len().saturating_sub(hb));
+            let cut = char_boundary_floor(&self.buf.text, self.buf.len().saturating_sub(hb));
             if cut > 0 {
-                out.push_str(&self.buf[..cut]);
-                self.buf.drain(..cut);
+                self.buf.move_prefix(cut, out);
             }
             break;
         }
         self.matched.is_some()
+    }
+}
+
+/// Test shim for `&str` input: every control-token spelling counts as the real token. A spelling
+/// split across calls is kept until it is complete, as a tokenizer would deliver it.
+#[cfg(test)]
+#[derive(Default)]
+pub struct TrustedChunks(String);
+
+#[cfg(test)]
+impl TrustedChunks {
+    pub fn push(&mut self, chunk: &str, is_done: bool) -> MarkedText {
+        self.0.push_str(chunk);
+        let hold = if is_done {
+            0
+        } else {
+            // `｜` both ends and starts the DSML token: look only behind the last complete one.
+            let done = [DSML_TOKEN, THINK_END].iter().filter_map(|t| self.0.rfind(t).map(|i| i + t.len())).max();
+            let open = &self.0[done.unwrap_or(0)..];
+            [DSML_TOKEN, THINK_END].iter().map(|t| suffix_prefix_holdback(open, t)).max().unwrap()
+        };
+        let tail = self.0.split_off(self.0.len() - hold);
+        let ready = std::mem::replace(&mut self.0, tail);
+        trusted(&ready)
+    }
+}
+
+#[cfg(test)]
+pub fn trusted(text: &str) -> MarkedText {
+    let mut marks: Vec<usize> = [DSML_TOKEN, THINK_END]
+        .iter()
+        .flat_map(|t| text.match_indices(t).map(|(i, _)| i))
+        .collect();
+    marks.sort_unstable();
+    MarkedText { text: text.to_string(), marks }
+}
+
+// `&str` entry points of the older tests, with every spelling trusted.
+#[cfg(test)]
+impl StreamingDsmlSseState {
+    pub fn push_str<F>(&mut self, delta: &str, is_done: bool, format_non_string: &F, out: &mut Vec<StreamEvent>)
+    where
+        F: Fn(&str) -> String,
+    {
+        let ready = self.trusted_input.push(delta, is_done);
+        self.push(&ready, is_done, format_non_string, out);
+    }
+}
+
+#[cfg(test)]
+pub fn parse_completion_with_think(raw: &str, thinking_prefilled: bool, parse_tools: bool) -> ParsedCompletion {
+    parse_completion(&trusted(raw), thinking_prefilled, parse_tools)
+}
+
+#[cfg(test)]
+pub fn parse_dsml_completion_with_think(raw: &str, thinking_prefilled: bool) -> ParsedCompletion {
+    parse_completion_with_think(raw, thinking_prefilled, true)
+}
+
+#[cfg(test)]
+pub fn parse_dsml_completion(raw: &str) -> ParsedCompletion {
+    parse_completion_with_think(raw, false, true)
+}
+
+/// Whole-buffer reparse on every chunk: the reference for tool calls closed so far.
+#[cfg(test)]
+pub struct StreamingDsmlParser {
+    buf: String,
+    emitted_calls: usize,
+    thinking_prefilled: bool,
+}
+
+#[cfg(test)]
+impl StreamingDsmlParser {
+    pub fn with_thinking(thinking_prefilled: bool) -> Self {
+        Self { buf: String::new(), emitted_calls: 0, thinking_prefilled }
+    }
+
+    pub fn push_chunk(&mut self, delta: &str) -> Vec<ToolCall> {
+        self.buf.push_str(delta);
+        let mut calls = self.finish().tool_calls;
+        let new = calls.split_off(self.emitted_calls.min(calls.len()));
+        self.emitted_calls += new.len();
+        new
+    }
+
+    pub fn finish(&self) -> ParsedCompletion {
+        parse_dsml_completion_with_think(&self.buf, self.thinking_prefilled)
     }
 }

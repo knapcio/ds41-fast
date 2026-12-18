@@ -460,6 +460,12 @@ $(BUILD)/test_p41c_gpu_pipeline_host: tests/test_p41c_gpu_pipeline_host.cpp $(P4
 
 test-host: $(BUILD)/test_p41c_gpu_pipeline_host
 
+NUMERIC_GUARD_DEPS := tests/test_numeric_guard_host.cpp include/ds41_numeric_guard.hpp include/ds41_ot_fork_exact.hpp include/ds41_decode_stage_telemetry.hpp $(P41C_HEADERS)
+$(BUILD)/test_numeric_guard_host: $(NUMERIC_GUARD_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_numeric_guard_host
+
 $(BUILD)/test_p42b_f4_ytree_host: tests/test_p42b_f4_ytree_host.cpp $(P41C_HEADERS) include/ds41_fork_wire.hpp include/ds41_c1_decode.hpp include/ds41_ctrl_fastpath.hpp include/ds41_decode_attn_swa.hpp include/ds41_c1_dinkelbach.hpp include/ds41_top16_bayes_weights.hpp include/ds41_ytree_cont.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -618,6 +624,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p41d_tree_120_host
 	./$(BUILD)/test_p41i_moe_cut_host
 	./$(BUILD)/test_p41c_gpu_pipeline_host
+	./$(BUILD)/test_numeric_guard_host
 	./$(BUILD)/test_p42b_f4_ytree_host
 	./$(BUILD)/test_v07_vision_host
 	./$(BUILD)/test_default_flags_parity_host
@@ -692,6 +699,9 @@ $(ASAN_BUILD)/test_prefix_cancel_park_host: tests/test_prefix_cancel_park_host.c
 $(ASAN_BUILD)/test_pass5c_spec_and_park: tests/test_pass5c_spec_and_park.cpp include/ds41_spec.hpp include/ds41_fast.h include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_pass5c_spec_and_park.cpp -o $@
 
+$(ASAN_BUILD)/test_numeric_guard_host: $(NUMERIC_GUARD_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 $(ASAN_BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l2pf_windows.hpp include/ds41_router_l2_prefetch.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_l2pf_windows_host.cpp -o $@
 
@@ -726,6 +736,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_mhc_side_stream_host \
 	$(ASAN_BUILD)/test_l2pf_windows_host \
 	$(ASAN_BUILD)/test_early_publish_host \
+	$(ASAN_BUILD)/test_numeric_guard_host \
 	$(ASAN_BUILD)/test_p17b_mhc_host \
 	$(ASAN_BUILD)/test_core
 
@@ -857,6 +868,15 @@ $(BUILD)/test_l2pf_windows_gpu: tests/test_l2pf_windows_gpu.cu $(LIB_CUDA_HDRS) 
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
 test-l2pf-windows-gpu: $(BUILD)/test_l2pf_windows_gpu
+	./$<
+
+# Compiles the runtime TU into the test; the other library objects satisfy its host references.
+.PHONY: test-numeric-quarantine-gpu
+QUARANTINE_GPU_OBJS := $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o
+$(BUILD)/test_numeric_quarantine_gpu: tests/test_numeric_quarantine_gpu.cu $(QUARANTINE_GPU_OBJS) $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $(QUARANTINE_GPU_DEFS) $< $(QUARANTINE_GPU_OBJS) -libverbs -lpthread -ldl -o $@
+
+test-numeric-quarantine-gpu: $(BUILD)/test_numeric_quarantine_gpu
 	./$<
 
 .PHONY: test-p41a-gpu

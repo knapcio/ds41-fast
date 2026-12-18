@@ -724,6 +724,9 @@ struct SelectiveForkVerifyResult {
     double  residual_mass[kMaxForkK]{};          // primary residual mass S[0..K-1]
     double  sibling_accept_prob  = 0.0;          // min(1, p_res(alt_tok)/q_2(alt_tok)) if tested
     double  sibling_residual_s2  = 0.0;          // S_2 = sum_v max(0, p_res(v) - q_2(v)) if tested
+    // Rounding left no residual mass after a rejection: the last token is a substitute draw, not
+    // a sample of the exact distribution. The caller must not publish it.
+    bool    uncertified          = false;
 };
 
 namespace detail {
@@ -928,6 +931,7 @@ inline SelectiveForkVerifyResult verify_selective_fork_exact_fp64(
         int32_t corr = detail::sample_from_log_weights_f64(
             log_r1, V, in.step_seed, in.base_pos + static_cast<uint64_t>(stop_j), kDomainForkPrimaryR);
         if (corr < 0) {
+            res.uncertified = true;
             corr = sf_sample_gumbel_f64(
                 p_row, V, inv_tp, in.step_seed,
                 in.base_pos + static_cast<uint64_t>(stop_j), kDomainForkPrimaryR);
@@ -997,6 +1001,7 @@ inline SelectiveForkVerifyResult verify_selective_fork_exact_fp64(
                 log_r1, V, in.step_seed,
                 in.base_pos + static_cast<uint64_t>(stop_j + 1), kDomainForkContR);
             if (cont_corr < 0) {
+                res.uncertified = true;
                 cont_corr = sf_sample_gumbel_f64(
                     in.sibling_target_logits, V, inv_tp, in.step_seed,
                     in.base_pos + static_cast<uint64_t>(stop_j + 1), kDomainForkContR);
@@ -1010,6 +1015,7 @@ inline SelectiveForkVerifyResult verify_selective_fork_exact_fp64(
     int32_t final_tok = detail::sample_from_log_weights_f64(
         log_r2, V, in.step_seed, in.base_pos + static_cast<uint64_t>(stop_j), kDomainForkSiblingR);
     if (final_tok < 0) {
+        res.uncertified = true;
         // Degenerate numerical fallback (p_res == q_2 to ULP): draw from stage-1 p_res.
         final_tok = detail::sample_from_log_weights_f64(
             log_r1, V, in.step_seed, in.base_pos + static_cast<uint64_t>(stop_j), kDomainForkSiblingR);

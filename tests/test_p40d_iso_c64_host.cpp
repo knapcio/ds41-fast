@@ -146,6 +146,7 @@ struct Runtime {
     bool kv_ok = true, hfd_ok = true;
     Runtime& kv_pool() { return *this; }
     bool reset_slot(int s) { if (kv_ok) ++epoch[s]; return kv_ok; }
+    void clear_slot_state_fault(int) {}
     void reset_dspark_window_slot(int s) { assert(epoch[s] > 0); pending[s] = false; }
     bool reset_hfd_slot(int s) { assert(!pending[s]); return hfd_ok; }
 };
