@@ -102,6 +102,10 @@ struct ds41_engine_t {
     std::vector<ds41::prefix_resume::Provenance> slot_resume_prov;
     uint64_t prefix_resume_hits = 0;
     uint64_t prefix_resume_saved_tokens = 0;
+    // DS41_PREFIX_CANCEL_PARK (default 1): a cancelled request parks whatever exact state its
+    // slot still holds (include/ds41_prefix_cancel_park.hpp) instead of resetting the slot.
+    bool prefix_cancel_park_enabled = ds41::prefix_cancel_park::enabled_from_env();
+    ds41_prefix_stats_t prefix_stats{};
     // TEST ONLY (negative control): move the replay start later by this many rows (multiple of
     // 128) so the replay is deliberately too short; outputs are then EXPECTED to diverge.
     int32_t prefix_resume_unsafe_shift = 0;

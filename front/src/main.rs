@@ -1409,11 +1409,15 @@ impl std::ops::Deref for StepBatch {
 
 type StepResult = Result<StepBatch, i32>;
 
+/// Admission result sent back by the driver thread: the engine status plus, on success, the
+/// prefix-cache outcome read right after submit (before any step can finish the request).
+type SubmitReply = (i32, Option<ffi::Ds41PrefixInfo>);
+
 struct SubmitJob {
     params: ffi::Ds41ReqParams,
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
-    reply_rc: SyncSender<i32>,
+    reply_rc: SyncSender<SubmitReply>,
     tok_tx: SyncSender<StepResult>,
     queued_at: Option<Instant>,
 }
@@ -1669,6 +1673,7 @@ struct EngineDriver {
     profile: bool,
     inbox: Arc<DriverQueue>,
     cached_metrics: Arc<Mutex<ffi::Ds41Metrics>>,
+    cached_prefix_stats: Arc<Mutex<Option<ffi::Ds41PrefixStats>>>,
     metrics_requested: Arc<AtomicBool>,
     queued_submits: Arc<AtomicU64>,
     faulted: Arc<AtomicBool>,
@@ -1688,6 +1693,8 @@ impl EngineDriver {
         let initial_metrics = engine.metrics();
         let inbox = Arc::new(DriverQueue::default());
         let cached_metrics = Arc::new(Mutex::new(initial_metrics));
+        let cached_prefix_stats = Arc::new(Mutex::new(engine.prefix_stats()));
+        let prefix_stats_bg = Arc::clone(&cached_prefix_stats);
         let metrics_requested = Arc::new(AtomicBool::new(false));
         let queued_submits = Arc::new(AtomicU64::new(0));
         let faulted = Arc::new(AtomicBool::new(false));
@@ -1702,7 +1709,7 @@ impl EngineDriver {
                 driver_loop(
                     engine,
                     inbox_bg,
-                    metrics_bg,
+                    MetricsCache { metrics: metrics_bg, prefix: prefix_stats_bg },
                     metrics_req_bg,
                     queued_bg,
                     faulted_bg,
@@ -1716,6 +1723,7 @@ impl EngineDriver {
             profile: env_u32("DS41_PROFILE_STEP", 0) != 0,
             inbox,
             cached_metrics,
+            cached_prefix_stats,
             metrics_requested,
             queued_submits,
             faulted,
@@ -1723,6 +1731,7 @@ impl EngineDriver {
         }
     }
 
+    #[cfg(test)]
     fn submit(
         &self,
         params: &ffi::Ds41ReqParams,
@@ -1731,12 +1740,22 @@ impl EngineDriver {
         self.submit_vl(params, prompt_ids, Vec::new())
     }
 
+    #[cfg(test)]
     fn submit_vl(
         &self,
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<Receiver<StepResult>, i32> {
+        self.submit_vl_with_prefix(params, prompt_ids, images).map(|(rx, _)| rx)
+    }
+
+    fn submit_vl_with_prefix(
+        &self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+    ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>), i32> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
         let job = SubmitJob {
@@ -1760,8 +1779,8 @@ impl EngineDriver {
             queue.wake.notify_one();
         }
         match reply_rx.recv() {
-            Ok(ffi::DS41_OK) => Ok(tok_rx),
-            Ok(rc) => Err(rc),
+            Ok((ffi::DS41_OK, prefix)) => Ok((tok_rx, prefix)),
+            Ok((rc, _)) => Err(rc),
             Err(_) => Err(-6),
         }
     }
@@ -1838,10 +1857,30 @@ fn dispatch_step(
     }
 }
 
+/// Metrics snapshots the driver thread refreshes for HTTP handlers.
+struct MetricsCache {
+    metrics: Arc<Mutex<ffi::Ds41Metrics>>,
+    prefix: Arc<Mutex<Option<ffi::Ds41PrefixStats>>>,
+}
+
+impl MetricsCache {
+    fn refresh(&self, engine: &ffi::LoadedEngine) -> ffi::Ds41Metrics {
+        let m = engine.metrics();
+        if let Ok(mut mg) = self.metrics.lock() {
+            *mg = m;
+        }
+        let p = engine.prefix_stats();
+        if let Ok(mut pg) = self.prefix.lock() {
+            *pg = p;
+        }
+        m
+    }
+}
+
 fn driver_loop(
     engine: Arc<ffi::LoadedEngine>,
     queue: Arc<DriverQueue>,
-    cached_metrics: Arc<Mutex<ffi::Ds41Metrics>>,
+    cached_metrics: MetricsCache,
     metrics_requested: Arc<AtomicBool>,
     queued_submits: Arc<AtomicU64>,
     faulted: Arc<AtomicBool>,
@@ -1910,7 +1949,7 @@ fn driver_loop(
 
         if pending.shutdown {
             for job in pending.submits {
-                let _ = job.reply_rc.send(-6);
+                let _ = job.reply_rc.send((-6, None));
             }
             for (req_id, tx) in active_senders.drain() {
                 let _ = engine.cancel(req_id);
@@ -1939,7 +1978,7 @@ fn driver_loop(
         // 2. Drain ALL queued submits together before stepping
         for job in pending.submits {
             if let Some(frc) = faulted_rc {
-                let _ = job.reply_rc.send(frc);
+                let _ = job.reply_rc.send((frc, None));
                 continue;
             }
             let req_id = job.params.request_id;
@@ -1962,21 +2001,20 @@ fn driver_loop(
                     .collect();
                 engine.submit_vl(&job.params, &job.prompt_ids, &c_imgs)
             };
+            let mut prefix = None;
             if rc == ffi::DS41_OK {
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
+                prefix = engine.prefix_info(req_id);
             }
-            let _ = job.reply_rc.send(rc);
+            let _ = job.reply_rc.send((rc, prefix));
         }
 
         // 3. Execute ONE lockstep engine.step() if any request or cancel-reap is active
         if active_senders.is_empty() && draining_cancels.is_empty() {
             if slot_membership_changed || metrics_requested.swap(false, Ordering::AcqRel) {
-                let m = engine.metrics();
-                if let Ok(mut mg) = cached_metrics.lock() {
-                    *mg = m;
-                }
+                cached_metrics.refresh(&engine);
                 last_metrics_refresh = Instant::now();
             }
             continue;
@@ -1998,10 +2036,7 @@ fn driver_loop(
                     || metrics_requested.swap(false, Ordering::AcqRel)
                     || last_metrics_refresh.elapsed() >= METRICS_REFRESH_INTERVAL;
                 if need_metrics {
-                    let m = engine.metrics();
-                    if let Ok(mut mg) = cached_metrics.lock() {
-                        *mg = m;
-                    }
+                    let m = cached_metrics.refresh(&engine);
                     last_metrics_refresh = Instant::now();
                     if m.active_slots == 0 {
                         draining_cancels.clear();
@@ -2069,10 +2104,7 @@ fn driver_loop(
                     let _ = engine.cancel(req_id);
                 }
                 let _ = engine.abort_all();
-                let m = engine.metrics();
-                if let Ok(mut mg) = cached_metrics.lock() {
-                    *mg = m;
-                }
+                cached_metrics.refresh(&engine);
                 faulted_rc = Some(rc);
                 faulted.store(true, Ordering::Release);
                 zero_drain_streak = 0;
@@ -2087,17 +2119,20 @@ enum StepRecv<'a> {
         req_id: u64,
         rx: Receiver<StepResult>,
         finished: bool,
+        prefix: Option<ffi::Ds41PrefixInfo>,
     },
     #[cfg(test)]
     Direct {
         engine: &'a ffi::LoadedEngine,
         req_id: u64,
         finished: bool,
+        prefix: Option<ffi::Ds41PrefixInfo>,
     },
     #[cfg(test)]
     Scripted {
         rx: Receiver<StepResult>,
         finished: bool,
+        prefix: Option<ffi::Ds41PrefixInfo>,
     },
 }
 
@@ -2122,7 +2157,7 @@ impl StepRecv<'_> {
                 driver.cancel(*req_id);
             }
             #[cfg(test)]
-            StepRecv::Direct { engine, req_id, finished } => {
+            StepRecv::Direct { engine, req_id, finished, .. } => {
                 *finished = true;
                 cancel_and_drain_req(engine, *req_id);
             }
@@ -2133,9 +2168,41 @@ impl StepRecv<'_> {
         }
     }
 
+    /// Prefix-cache outcome reported at admission (None: library without the symbol).
+    fn prefix(&self) -> Option<ffi::Ds41PrefixInfo> {
+        match self {
+            StepRecv::Driver { prefix, .. } => *prefix,
+            #[cfg(test)]
+            StepRecv::Direct { prefix, .. } => *prefix,
+            #[cfg(test)]
+            StepRecv::Scripted { prefix, .. } => *prefix,
+        }
+    }
+
     fn recv_next(&mut self, wait: &mut GenerationWait<'_>) -> Result<StepBatch, GenerationError> {
         loop {
-            let slice = wait.next_slice()?;
+            if let Some(batch) = self.recv_next_until(wait, None)? {
+                return Ok(batch);
+            }
+        }
+    }
+
+    /// Like `recv_next`, but returns `Ok(None)` once `idle_until` passes without a batch, so a
+    /// streaming caller can write an SSE keepalive while the engine prefills a long prompt.
+    fn recv_next_until(
+        &mut self,
+        wait: &mut GenerationWait<'_>,
+        idle_until: Option<Instant>,
+    ) -> Result<Option<StepBatch>, GenerationError> {
+        loop {
+            let mut slice = wait.next_slice()?;
+            if let Some(until) = idle_until {
+                let now = Instant::now();
+                if now >= until {
+                    return Ok(None);
+                }
+                slice = slice.min(until - now);
+            }
             let result = match self {
                 StepRecv::Driver { rx, finished, .. } => {
                     let result = match rx.recv_timeout(slice) {
@@ -2154,7 +2221,7 @@ impl StepRecv<'_> {
                     step_and_drain_for_req(engine, *req_id).map(StepBatch::Wide)
                 }
                 #[cfg(test)]
-                StepRecv::Scripted { rx, finished } => {
+                StepRecv::Scripted { rx, finished, .. } => {
                     let result = match rx.recv_timeout(slice) {
                         Ok(result) => result,
                         Err(RecvTimeoutError::Timeout) => continue,
@@ -2179,7 +2246,7 @@ impl StepRecv<'_> {
                     return Err(GenerationError::Cancelled);
                 }
             }
-            return Ok(toks);
+            return Ok(Some(toks));
         }
     }
 }
@@ -2212,6 +2279,9 @@ trait EngineBackend {
         Err(ffi::DS41_ERR_INVALID_ARG)
     }
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics;
+    fn prefix_stats_snapshot(&self) -> Option<ffi::Ds41PrefixStats> {
+        None
+    }
     fn queue_depth(&self) -> u64 {
         0
     }
@@ -2234,12 +2304,13 @@ impl EngineBackend for EngineDriver {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
     ) -> Result<StepRecv<'a>, i32> {
-        let rx = self.submit(params, prompt_ids)?;
+        let (rx, prefix) = self.submit_vl_with_prefix(params, prompt_ids, Vec::new())?;
         Ok(StepRecv::Driver {
             driver: self,
             req_id: params.request_id,
             rx,
             finished: false,
+            prefix,
         })
     }
 
@@ -2249,17 +2320,23 @@ impl EngineBackend for EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<StepRecv<'a>, i32> {
-        let rx = self.submit_vl(params, prompt_ids, images)?;
+        let (rx, prefix) = self.submit_vl_with_prefix(params, prompt_ids, images)?;
         Ok(StepRecv::Driver {
             driver: self,
             req_id: params.request_id,
             rx,
             finished: false,
+            prefix,
         })
     }
 
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
         self.metrics()
+    }
+
+    fn prefix_stats_snapshot(&self) -> Option<ffi::Ds41PrefixStats> {
+        self.metrics();
+        *self.cached_prefix_stats.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn queue_depth(&self) -> u64 {
@@ -2292,6 +2369,7 @@ impl EngineBackend for ffi::LoadedEngine {
                 engine: self,
                 req_id: params.request_id,
                 finished: false,
+                prefix: self.prefix_info(params.request_id),
             })
         } else {
             Err(rc)
@@ -2326,6 +2404,7 @@ impl EngineBackend for ffi::LoadedEngine {
                 engine: self,
                 req_id: params.request_id,
                 finished: false,
+                prefix: self.prefix_info(params.request_id),
             })
         } else {
             Err(rc)
@@ -2385,6 +2464,7 @@ struct GenerationResult {
     tokens: Vec<i32>,
     completion_tokens: usize,
     finish_reason_code: u8,
+    prefix: Option<ffi::Ds41PrefixInfo>,
 }
 
 fn accumulate_step_tokens(
@@ -2559,6 +2639,7 @@ fn run_stream_to_completion_with_stops(
     stop_sequences: &[String],
 ) -> Result<(GenerationResult, Option<String>), GenerationError> {
     let mut wait = GenerationWait::new(timeout, disconnected);
+    let prefix = stream.prefix();
     let mut rendered_tokens: Vec<i32> = Vec::new();
     let mut completion_tokens: usize = 0;
     let mut progress_steps: usize = 0;
@@ -2612,6 +2693,7 @@ fn run_stream_to_completion_with_stops(
                         tokens: rendered_tokens,
                         completion_tokens,
                         finish_reason_code: 1,
+                        prefix,
                     },
                     matched,
                 ));
@@ -2622,6 +2704,7 @@ fn run_stream_to_completion_with_stops(
                         tokens: rendered_tokens,
                         completion_tokens,
                         finish_reason_code,
+                        prefix,
                     },
                     None,
                 ));
@@ -2634,6 +2717,7 @@ fn run_stream_to_completion_with_stops(
                     tokens: rendered_tokens,
                     completion_tokens,
                     finish_reason_code,
+                    prefix,
                 },
                 None,
             ));
@@ -2653,6 +2737,7 @@ fn run_request_to_completion_with_limits(
             engine,
             req_id,
             finished: false,
+            prefix: None,
         },
         max_steps,
         timeout,
@@ -2719,11 +2804,41 @@ fn format_openai_tool_calls_json(
     out
 }
 
+/// Prompt tokens the engine did not prefill again (checkpoint length or resume replay start),
+/// clamped to the prompt. 0 when the library does not report prefix-cache outcomes.
+fn cached_prompt_tokens(prefix: Option<ffi::Ds41PrefixInfo>, prompt_tokens: usize) -> usize {
+    prefix.map_or(0, |p| (p.reused_tokens as usize).min(prompt_tokens))
+}
+
+/// OpenAI usage object. `prompt_tokens` stays the full prompt; the cached part is reported in
+/// `prompt_tokens_details.cached_tokens` (OpenAI semantics).
+fn openai_usage_json(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> String {
+    format!(
+        "{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\
+         \"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}",
+        prompt_tokens + completion_tokens,
+        cached_tokens.min(prompt_tokens)
+    )
+}
+
+/// Anthropic input usage fields. Anthropic semantics: the total prompt is
+/// `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`, so the reused part
+/// moves from `input_tokens` to `cache_read_input_tokens`.
+fn anthropic_input_usage_fields(prompt_tokens: usize, cached_tokens: usize) -> String {
+    let cached = cached_tokens.min(prompt_tokens);
+    format!(
+        "\"input_tokens\":{},\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":{cached}",
+        prompt_tokens - cached
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn format_openai_chat_response_with_stop(
     req_id: u64,
     created: u64,
     stream: bool,
     prompt_tokens: usize,
+    cached_tokens: usize,
     completion_tokens: usize,
     finish_reason_code: u8,
     parsed: &dsml_parser::ParsedCompletion,
@@ -2762,8 +2877,8 @@ fn format_openai_chat_response_with_stop(
         ));
         sse.push_str(&format!(
             "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
-             \"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{}}}}}\n\n",
-            prompt_tokens + completion_tokens
+             \"choices\":[],\"usage\":{}}}\n\n",
+            openai_usage_json(prompt_tokens, completion_tokens, cached_tokens)
         ));
         sse.push_str("data: [DONE]\n\n");
         format!(
@@ -2783,12 +2898,10 @@ fn format_openai_chat_response_with_stop(
             "{{\"id\":\"{cid}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
              \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"{tool_calls_field}}},\
              \"finish_reason\":\"{finish_reason}\"}}],\
-             \"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+             \"usage\":{}}}",
             json_escape(&parsed.content),
             json_escape(&parsed.reasoning),
-            prompt_tokens,
-            completion_tokens,
-            prompt_tokens + completion_tokens,
+            openai_usage_json(prompt_tokens, completion_tokens, cached_tokens),
         );
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2812,6 +2925,7 @@ fn format_openai_chat_response(
         created,
         stream,
         prompt_tokens,
+        0,
         completion_tokens,
         finish_reason_code,
         parsed,
@@ -2832,6 +2946,7 @@ fn format_anthropic_message_response(
         req_id,
         stream,
         prompt_tokens,
+        0,
         completion_tokens,
         finish_reason_code,
         parsed,
@@ -2839,10 +2954,12 @@ fn format_anthropic_message_response(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_anthropic_message_response_with_stop(
     req_id: u64,
     stream: bool,
     prompt_tokens: usize,
+    cached_tokens: usize,
     completion_tokens: usize,
     finish_reason_code: u8,
     parsed: &dsml_parser::ParsedCompletion,
@@ -2860,6 +2977,7 @@ fn format_anthropic_message_response_with_stop(
         ("max_tokens", String::new())
     };
     let msg_id = format!("msg_ds41_{req_id}");
+    let input_usage = anthropic_input_usage_fields(prompt_tokens, cached_tokens);
 
     // Preserve ordered non-reasoning content blocks ([text, tool_use, text]) for Anthropic
     // streaming/non-streaming parity. Fall back when a test constructs ParsedCompletion manually.
@@ -2881,7 +2999,7 @@ fn format_anthropic_message_response_with_stop(
     if stream {
         let mut sse = String::new();
         sse.push_str(&format!(
-            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"DeepSeek-V4.1-Flash-1214\",\"content\":[],\"usage\":{{\"input_tokens\":{prompt_tokens},\"output_tokens\":0}}}}}}\n\n"
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"DeepSeek-V4.1-Flash-1214\",\"content\":[],\"usage\":{{{input_usage},\"output_tokens\":0}}}}}}\n\n"
         ));
         let mut block_idx = 0usize;
         if !parsed.reasoning.is_empty() {
@@ -2942,7 +3060,7 @@ fn format_anthropic_message_response_with_stop(
             );
         }
         sse.push_str(&format!(
-            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{\"output_tokens\":{completion_tokens}}}}}\n\n"
+            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n"
         ));
         sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         format!(
@@ -2985,7 +3103,7 @@ fn format_anthropic_message_response_with_stop(
         let resp_body = format!(
             "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"DeepSeek-V4.1-Flash-1214\",\
               \"content\":[{}],\"stop_reason\":\"{stop_reason}\"{stop_seq_field},\
-              \"usage\":{{\"input_tokens\":{prompt_tokens},\"output_tokens\":{completion_tokens}}}}}",
+              \"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}",
             content_blocks.join(",")
         );
         format!(
@@ -3231,6 +3349,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         created,
         stream,
         prompt_len,
+        cached_prompt_tokens(gen.prefix, prompt_len),
         gen.completion_tokens,
         gen.finish_reason_code,
         &parsed,
@@ -3405,6 +3524,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         req_id,
         stream,
         prompt_len,
+        cached_prompt_tokens(gen.prefix, prompt_len),
         gen.completion_tokens,
         gen.finish_reason_code,
         &parsed,
@@ -3466,6 +3586,31 @@ fn format_prometheus_with_queue(m: &ffi::Ds41Metrics, queue_depth: u64) -> Strin
     )
 }
 
+/// Prefix-cache outcome counters (`ds41_engine_prefix_stats`). `ds41_prefix_cache_hits` above
+/// counts a near-cold resume as a hit; these separate the outcomes and the reused rows.
+fn format_prefix_prometheus(p: &ffi::Ds41PrefixStats) -> String {
+    format!(
+        "# TYPE ds41_prefix_requests_total counter\n\
+         ds41_prefix_requests_total{{outcome=\"exact\"}} {}\n\
+         ds41_prefix_requests_total{{outcome=\"checkpoint\"}} {}\n\
+         ds41_prefix_requests_total{{outcome=\"resume\"}} {}\n\
+         ds41_prefix_requests_total{{outcome=\"miss\"}} {}\n\
+         # TYPE ds41_prefix_reused_tokens_total counter\nds41_prefix_reused_tokens_total {}\n\
+         # TYPE ds41_prefix_prefilled_tokens_total counter\nds41_prefix_prefilled_tokens_total {}\n\
+         # TYPE ds41_prefix_cancel_parks_total counter\n\
+         ds41_prefix_cancel_parks_total{{mode=\"checkpoint\"}} {}\n\
+         ds41_prefix_cancel_parks_total{{mode=\"resume_only\"}} {}\n",
+        p.exact_hits,
+        p.ckpt_hits,
+        p.resume_hits,
+        p.misses,
+        p.reused_tokens_total,
+        p.prefilled_tokens_total,
+        p.cancel_parks,
+        p.cancel_parks_resume_only,
+    )
+}
+
 #[cfg(test)]
 fn format_prometheus(m: &ffi::Ds41Metrics) -> String {
     format_prometheus_with_queue(m, 0)
@@ -3478,6 +3623,27 @@ fn handle_http(engine: &ffi::LoadedEngine, req: &str) -> String {
 
 // SO_SNDTIMEO bounds each blocking write. Also bound retries so a client
 // reading a few bytes at a time cannot reset the budget for a whole frame.
+/// SSE keepalive while a stream is silent (long prefill, or a step blocked behind another
+/// request's prefill chunk). `DS41_SSE_KEEPALIVE_SECS` (default 10, 0 = off).
+fn sse_keepalive_interval() -> Option<Duration> {
+    #[cfg(test)]
+    if let Some(ms) = TEST_KEEPALIVE_MS.with(|c| c.get()) {
+        return (ms > 0).then(|| Duration::from_millis(ms));
+    }
+    let secs = env_u32("DS41_SSE_KEEPALIVE_SECS", 10);
+    (secs > 0).then(|| Duration::from_secs(u64::from(secs)))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_KEEPALIVE_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// OpenAI-compatible streams: an SSE comment line, ignored by SSE parsers.
+const OPENAI_SSE_KEEPALIVE: &str = ": keepalive\n\n";
+/// Anthropic streams: the documented `ping` event.
+const ANTHROPIC_SSE_PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+
 fn write_sse_frame(tcp: &mut impl Write, frame: &str) -> std::io::Result<()> {
     use std::io::ErrorKind;
     let deadline = Instant::now() + WRITE_TIMEOUT;
@@ -3650,21 +3816,33 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let mut sent_role = false;
     let mut sse_buf = String::with_capacity(512);
     let finish_reason_code: u8;
+    let cached_tokens = cached_prompt_tokens(stream.prefix(), prompt_len);
+    let keepalive = sse_keepalive_interval();
+    let mut next_keepalive = keepalive.map(|d| Instant::now() + d);
 
     loop {
         let next = if progress_steps >= max_steps {
             Err(GenerationError::TimedOut)
         } else {
-            stream.recv_next(&mut wait)
+            stream.recv_next_until(&mut wait, next_keepalive)
         };
         let toks = match next {
-            Ok(v) => v,
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                if write_sse_frame(tcp, OPENAI_SSE_KEEPALIVE).is_err() {
+                    stream.cancel();
+                    return;
+                }
+                next_keepalive = keepalive.map(|d| Instant::now() + d);
+                continue;
+            }
             Err(error) => {
                 stream.cancel();
                 write_sse_error(tcp, error);
                 return;
             }
         };
+        next_keepalive = keepalive.map(|d| Instant::now() + d);
         if toks.is_empty() {
             continue;
         }
@@ -3814,11 +3992,9 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
          \"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n\
          data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
-         \"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n\
+         \"choices\":[],\"usage\":{}}}\n\n\
          data: [DONE]\n\n",
-        prompt_len,
-        completion_tokens,
-        prompt_len + completion_tokens
+        openai_usage_json(prompt_len, completion_tokens, cached_tokens)
     );
     let _ = write_sse_frame(tcp, &tail);
 }
@@ -3958,9 +4134,10 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     };
 
     let msg_id = format!("msg_ds41_{req_id}");
+    let input_usage = anthropic_input_usage_fields(prompt_len, cached_prompt_tokens(stream.prefix(), prompt_len));
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n\
-         event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"DeepSeek-V4.1-Flash-1214\",\"content\":[],\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":0}}}}}}\n\n"
+         event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"DeepSeek-V4.1-Flash-1214\",\"content\":[],\"usage\":{{{input_usage},\"output_tokens\":0}}}}}}\n\n"
     );
     if write_sse_frame(tcp, &hdr).is_err() {
         stream.cancel();
@@ -3983,21 +4160,32 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let mut emitted_any_block = false;
     let mut sse_buf = String::with_capacity(512);
     let finish_reason_code: u8;
+    let keepalive = sse_keepalive_interval();
+    let mut next_keepalive = keepalive.map(|d| Instant::now() + d);
 
     loop {
         let next = if progress_steps >= max_steps {
             Err(GenerationError::TimedOut)
         } else {
-            stream.recv_next(&mut wait)
+            stream.recv_next_until(&mut wait, next_keepalive)
         };
         let toks = match next {
-            Ok(v) => v,
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                if write_sse_frame(tcp, ANTHROPIC_SSE_PING).is_err() {
+                    stream.cancel();
+                    return;
+                }
+                next_keepalive = keepalive.map(|d| Instant::now() + d);
+                continue;
+            }
             Err(error) => {
                 stream.cancel();
                 write_anthropic_sse_error(tcp, error);
                 return;
             }
         };
+        next_keepalive = keepalive.map(|d| Instant::now() + d);
         if toks.is_empty() {
             continue;
         }
@@ -4220,7 +4408,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         ("max_tokens", String::new())
     };
     let tail = format!(
-        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{\"output_tokens\":{completion_tokens}}}}}\n\n\
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n\
          event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     );
     let _ = write_sse_frame(tcp, &tail);
@@ -4432,10 +4620,13 @@ fn handle_http_with_backend<B: EngineBackend>(
             )
         }
         ("GET", "/metrics") => {
-            let body = format_prometheus_with_queue(
+            let mut body = format_prometheus_with_queue(
                 &backend.metrics_snapshot(),
                 backend.queue_depth(),
             );
+            if let Some(ps) = backend.prefix_stats_snapshot() {
+                body.push_str(&format_prefix_prometheus(&ps));
+            }
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -5397,7 +5588,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let driver = EngineDriver::with_coalesce_us(engine, 0);
         assert_eq!(driver.metrics().active_slots, 1);
         let (_tx, rx) = mpsc::sync_channel(1);
-        let stream = StepRecv::Driver { driver: &driver, req_id: 1, rx, finished: false };
+        let stream = StepRecv::Driver { driver: &driver, req_id: 1, rx, finished: false, prefix: None };
         let (server, client) = socket_pair();
         let server = std::cell::RefCell::new(server);
         let client = std::cell::Cell::new(Some(client));
@@ -7891,6 +8082,9 @@ sys.stdout.buffer.write(out.tobytes())
     struct ScriptedBackend {
         max_model_len: usize,
         steps: Mutex<Vec<Vec<StepResult>>>,
+        prefix: Option<ffi::Ds41PrefixInfo>,
+        // Silence before the first batch (a long prefill), delivered by a sender thread.
+        first_delay: Option<Duration>,
     }
 
     impl ScriptedBackend {
@@ -7898,6 +8092,8 @@ sys.stdout.buffer.write(out.tobytes())
             Self {
                 max_model_len: 4096,
                 steps: Mutex::new(streams),
+                prefix: None,
+                first_delay: None,
             }
         }
 
@@ -7952,12 +8148,22 @@ sys.stdout.buffer.write(out.tobytes())
                 guard.remove(0)
             };
             let (tx, rx) = mpsc::sync_channel(batches.len().max(1) + 1);
-            for b in batches {
-                let _ = tx.send(b);
+            if let Some(delay) = self.first_delay {
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    for b in batches {
+                        let _ = tx.send(b);
+                    }
+                });
+            } else {
+                for b in batches {
+                    let _ = tx.send(b);
+                }
             }
             Ok(StepRecv::Scripted {
                 rx,
                 finished: false,
+                prefix: self.prefix,
             })
         }
 
@@ -9013,5 +9219,262 @@ sys.stdout.buffer.write(out.tobytes())
             thinking_mode: 0,
         };
         assert_eq!(drv.submit(&p, vec![0, 1]).err(), Some(-6));
+    }
+
+    // ---- Prefix-cache usage fields, SSE keepalive, prefix metrics (cache-fix) ----
+
+    fn sse_payloads(raw: &str) -> Vec<(String, String)> {
+        // (event name, data) pairs of an SSE body; comment lines are skipped like a client does.
+        let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(raw);
+        let mut out = Vec::new();
+        for frame in body.split("\n\n") {
+            let mut ev = String::new();
+            let mut data = String::new();
+            for line in frame.lines() {
+                if line.starts_with(':') {
+                    continue;
+                }
+                if let Some(v) = line.strip_prefix("event: ") {
+                    ev = v.to_string();
+                } else if let Some(v) = line.strip_prefix("data: ") {
+                    data = v.to_string();
+                }
+            }
+            if !ev.is_empty() || !data.is_empty() {
+                out.push((ev, data));
+            }
+        }
+        out
+    }
+
+    fn scripted_hello(prefix: Option<ffi::Ds41PrefixInfo>, delay: Option<Duration>) -> ScriptedBackend {
+        let ids = default_fallback_tokenizer().encode_prompt(&encoding1214::EncodedPrompt {
+            text: "Hello there".to_string(),
+            special_spans: Vec::new(),
+        });
+        let mut b = ScriptedBackend::from_token_chunks(vec![(ids, None), (Vec::new(), Some(1))]);
+        b.prefix = prefix;
+        b.first_delay = delay;
+        b
+    }
+
+    fn with_keepalive_ms<T>(ms: Option<u64>, f: impl FnOnce() -> T) -> T {
+        TEST_KEEPALIVE_MS.with(|c| c.set(ms));
+        let r = f();
+        TEST_KEEPALIVE_MS.with(|c| c.set(None));
+        r
+    }
+
+    const ANTH_STREAM_REQ: &str = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+        {\"model\":\"x\",\"stream\":true,\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
+    const ANTH_JSON_REQ: &str = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+        {\"model\":\"x\",\"stream\":false,\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
+    const OAI_STREAM_REQ: &str = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+        {\"model\":\"x\",\"stream\":true,\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
+    const OAI_JSON_REQ: &str = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+        {\"model\":\"x\",\"stream\":false,\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
+
+    fn usage_num(v: &JsonVal, path: &[&str]) -> usize {
+        let mut cur = v;
+        for k in path {
+            cur = cur.get(k).unwrap_or_else(|| panic!("missing {k} in {}", v.to_json_string()));
+        }
+        cur.as_f64().unwrap() as usize
+    }
+
+    #[test]
+    fn cache_usage_helpers_clamp_and_follow_api_semantics() {
+        let info = |n: u32| Some(ffi::Ds41PrefixInfo { kind: 1, reused_tokens: n, prompt_tokens: 0, reserved: 0 });
+        assert_eq!(cached_prompt_tokens(None, 100), 0);
+        assert_eq!(cached_prompt_tokens(info(40), 100), 40);
+        assert_eq!(cached_prompt_tokens(info(400), 100), 100);
+        let o = parse_json(&openai_usage_json(100, 7, 40)).unwrap();
+        assert_eq!(usage_num(&o, &["prompt_tokens"]), 100);
+        assert_eq!(usage_num(&o, &["total_tokens"]), 107);
+        assert_eq!(usage_num(&o, &["prompt_tokens_details", "cached_tokens"]), 40);
+        let a = parse_json(&format!("{{{}}}", anthropic_input_usage_fields(100, 40))).unwrap();
+        assert_eq!(usage_num(&a, &["input_tokens"]), 60);
+        assert_eq!(usage_num(&a, &["cache_read_input_tokens"]), 40);
+        assert_eq!(usage_num(&a, &["cache_creation_input_tokens"]), 0);
+        let a2 = parse_json(&format!("{{{}}}", anthropic_input_usage_fields(10, 40))).unwrap();
+        assert_eq!(usage_num(&a2, &["input_tokens"]), 0);
+        assert_eq!(usage_num(&a2, &["cache_read_input_tokens"]), 10);
+    }
+
+    #[test]
+    fn anthropic_usage_reports_cache_read_tokens() {
+        let tok = default_fallback_tokenizer();
+        let run = |req: &str, prefix| {
+            let backend = scripted_hello(prefix, None);
+            let mut out = Vec::new();
+            with_keepalive_ms(Some(0), || {
+                assert!(try_serve_anthropic_messages_live(&backend, tok, req, &mut out, &|| false));
+            });
+            String::from_utf8(out).unwrap()
+        };
+        // Baseline (no prefix info): the whole prompt is input_tokens.
+        let cold = run(ANTH_STREAM_REQ, None);
+        let ev = sse_payloads(&cold);
+        let start = parse_json(&ev.iter().find(|(e, _)| e == "message_start").unwrap().1).unwrap();
+        let p = usage_num(&start, &["message", "usage", "input_tokens"]);
+        assert!(p > 3);
+        assert_eq!(usage_num(&start, &["message", "usage", "cache_read_input_tokens"]), 0);
+        // Checkpoint hit of p-3 tokens.
+        let hit = Some(ffi::Ds41PrefixInfo { kind: 1, reused_tokens: (p - 3) as u32, prompt_tokens: p as u32, reserved: 0 });
+        let warm = run(ANTH_STREAM_REQ, hit);
+        let ev = sse_payloads(&warm);
+        let start = parse_json(&ev.iter().find(|(e, _)| e == "message_start").unwrap().1).unwrap();
+        assert_eq!(usage_num(&start, &["message", "usage", "input_tokens"]), 3);
+        assert_eq!(usage_num(&start, &["message", "usage", "cache_read_input_tokens"]), p - 3);
+        assert_eq!(usage_num(&start, &["message", "usage", "cache_creation_input_tokens"]), 0);
+        let delta = parse_json(&ev.iter().find(|(e, _)| e == "message_delta").unwrap().1).unwrap();
+        assert_eq!(usage_num(&delta, &["usage", "input_tokens"]), 3);
+        assert_eq!(usage_num(&delta, &["usage", "cache_read_input_tokens"]), p - 3);
+        assert!(usage_num(&delta, &["usage", "output_tokens"]) > 0);
+        // Non-streaming.
+        let json = run(ANTH_JSON_REQ, hit);
+        let root = parse_json(json.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(usage_num(&root, &["usage", "input_tokens"]), 3);
+        assert_eq!(usage_num(&root, &["usage", "cache_read_input_tokens"]), p - 3);
+    }
+
+    #[test]
+    fn openai_usage_reports_cached_tokens() {
+        let tok = default_fallback_tokenizer();
+        let run = |req: &str, prefix| {
+            let backend = scripted_hello(prefix, None);
+            let mut out = Vec::new();
+            with_keepalive_ms(Some(0), || {
+                assert!(try_serve_openai_chat_live(&backend, tok, req, &mut out, &|| false));
+            });
+            String::from_utf8(out).unwrap()
+        };
+        let hit = Some(ffi::Ds41PrefixInfo { kind: 3, reused_tokens: 5, prompt_tokens: 0, reserved: 0 });
+        let sse = run(OAI_STREAM_REQ, hit);
+        let usage_chunk = sse_payloads(&sse)
+            .into_iter()
+            .filter(|(_, d)| d.contains("\"usage\""))
+            .map(|(_, d)| parse_json(&d).unwrap())
+            .next()
+            .expect("usage chunk");
+        let p = usage_num(&usage_chunk, &["usage", "prompt_tokens"]);
+        assert!(p > 5);
+        assert_eq!(usage_num(&usage_chunk, &["usage", "prompt_tokens_details", "cached_tokens"]), 5);
+        let json = run(OAI_JSON_REQ, hit);
+        let root = parse_json(json.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(usage_num(&root, &["usage", "prompt_tokens"]), p);
+        assert_eq!(usage_num(&root, &["usage", "prompt_tokens_details", "cached_tokens"]), 5);
+        let cold = run(OAI_JSON_REQ, None);
+        let root = parse_json(cold.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(usage_num(&root, &["usage", "prompt_tokens_details", "cached_tokens"]), 0);
+    }
+
+    #[test]
+    fn anthropic_stream_pings_while_prefill_is_silent() {
+        let tok = default_fallback_tokenizer();
+        let backend = scripted_hello(None, Some(Duration::from_millis(450)));
+        let mut out = Vec::new();
+        with_keepalive_ms(Some(100), || {
+            assert!(try_serve_anthropic_messages_live(&backend, tok, ANTH_STREAM_REQ, &mut out, &|| false));
+        });
+        let raw = String::from_utf8(out).unwrap();
+        let ev = sse_payloads(&raw);
+        let names: Vec<&str> = ev.iter().map(|(e, _)| e.as_str()).collect();
+        let pings = names.iter().filter(|e| **e == "ping").count();
+        assert!(pings >= 2, "expected pings during the silent prefill: {names:?}");
+        let first_ping = names.iter().position(|e| *e == "ping").unwrap();
+        let first_block = names.iter().position(|e| *e == "content_block_start").unwrap();
+        assert_eq!(names[0], "message_start");
+        assert!(first_ping < first_block, "{names:?}");
+        assert_eq!(*names.last().unwrap(), "message_stop");
+        for (e, d) in &ev {
+            if e == "ping" {
+                assert_eq!(parse_json(d).unwrap().get("type").and_then(JsonVal::as_str), Some("ping"));
+            }
+        }
+        // Keepalive off: no ping frames.
+        let backend = scripted_hello(None, Some(Duration::from_millis(250)));
+        let mut out = Vec::new();
+        with_keepalive_ms(Some(0), || {
+            assert!(try_serve_anthropic_messages_live(&backend, tok, ANTH_STREAM_REQ, &mut out, &|| false));
+        });
+        assert!(!String::from_utf8(out).unwrap().contains("event: ping"));
+    }
+
+    #[test]
+    fn openai_stream_keepalive_is_an_sse_comment() {
+        let tok = default_fallback_tokenizer();
+        let backend = scripted_hello(None, Some(Duration::from_millis(450)));
+        let mut out = Vec::new();
+        with_keepalive_ms(Some(100), || {
+            assert!(try_serve_openai_chat_live(&backend, tok, OAI_STREAM_REQ, &mut out, &|| false));
+        });
+        let raw = String::from_utf8(out).unwrap();
+        let body = raw.split_once("\r\n\r\n").unwrap().1;
+        assert!(body.starts_with(": keepalive\n\n"), "{body}");
+        assert!(body.matches(": keepalive\n\n").count() >= 2);
+        // Every non-comment frame is still a valid data frame and the stream completes.
+        let frames = sse_payloads(&raw);
+        assert!(frames.iter().all(|(e, d)| e.is_empty() && !d.is_empty()));
+        assert_eq!(frames.last().unwrap().1, "[DONE]");
+        let content: String = frames
+            .iter()
+            .filter(|(_, d)| d != "[DONE]")
+            .filter_map(|(_, d)| {
+                let v = parse_json(d).unwrap();
+                let delta = v.get("choices")?.as_arr()?.first()?.get("delta")?;
+                let r = delta.get("reasoning_content").and_then(JsonVal::as_str).unwrap_or("");
+                let c = delta.get("content").and_then(JsonVal::as_str).unwrap_or("");
+                Some(format!("{r}{c}"))
+            })
+            .collect();
+        assert_eq!(content, "Hello there");
+    }
+
+    #[test]
+    fn recv_next_until_returns_idle_without_losing_batches() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut stream = StepRecv::Scripted { rx, finished: false, prefix: None };
+        let mut wait = GenerationWait::new(Duration::from_secs(5), &|| false);
+        let t0 = Instant::now();
+        let idle = stream.recv_next_until(&mut wait, Some(t0 + Duration::from_millis(30))).unwrap();
+        assert!(idle.is_none());
+        assert!(t0.elapsed() >= Duration::from_millis(30));
+        let rec = ffi::Ds41StepToken { request_id: 1, token_id: 42, is_finished: 1, finish_reason: 1, from_sam: 0, reserved: 0 };
+        tx.send(Ok(StepBatch::from_slice(&[rec]))).unwrap();
+        let got = stream.recv_next_until(&mut wait, Some(Instant::now() + Duration::from_secs(2))).unwrap().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].token_id, 42);
+        assert!(stream.is_finished());
+    }
+
+    #[test]
+    fn driver_reports_prefix_info_and_prefix_metrics_from_the_library() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        assert!(eng.prefix_stats().is_some(), "mock exports ds41_engine_prefix_stats");
+        let driver = EngineDriver::with_coalesce_us(eng, 0);
+        let mut params = parse_chat_req_params(
+            &parse_json(r#"{"temperature":0,"max_tokens":2}"#).unwrap(),
+            NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed),
+        ).unwrap();
+        let first = driver.submit_request(&params, vec![0, 11, 12, 13, 14]).unwrap();
+        let p1 = first.prefix().expect("prefix info");
+        assert_eq!(p1.prompt_tokens, 5);
+        let r1 = run_stream_to_completion_with_limits(first, 20, Duration::from_secs(2), &|| false).unwrap();
+        assert_eq!(r1.completion_tokens, 2);
+        params.request_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        // The mock reuses the LCP with the previous prompt: 4 tokens.
+        let second = driver.submit_request(&params, vec![0, 11, 12, 13, 99, 98]).unwrap();
+        let p2 = second.prefix().unwrap();
+        assert_eq!((p2.kind, p2.reused_tokens, p2.prompt_tokens), (ffi::DS41_PREFIX_KIND_CKPT, 4, 6));
+        let r2 = run_stream_to_completion_with_limits(second, 20, Duration::from_secs(2), &|| false).unwrap();
+        assert_eq!(r2.prefix, Some(p2));
+        let stats = driver.prefix_stats_snapshot().expect("stats");
+        assert!(stats.ckpt_hits >= 1 && stats.reused_tokens_total >= 4);
+        let prom = format_prefix_prometheus(&stats);
+        assert!(prom.contains("ds41_prefix_requests_total{outcome=\"checkpoint\"} "));
+        assert!(prom.contains("ds41_prefix_requests_total{outcome=\"miss\"} "));
+        assert!(prom.contains("ds41_prefix_reused_tokens_total "));
+        assert!(prom.contains("ds41_prefix_cancel_parks_total{mode=\"resume_only\"} 0"));
     }
 }

@@ -2917,11 +2917,14 @@ public:
     }
 
     // Park a finished slot with its exact token sequence and valid checkpoints.
-    // Returns false if no checkpoint reaches `min_prefix_tokens_`.
+    // Returns false if no checkpoint reaches `min_prefix_tokens_`, unless
+    // `allow_without_checkpoint` (a resume-only donor: DS41_PREFIX_RESUME reads its
+    // compressed KV within its provenance; find_longest_match never adopts it).
     bool park_slot(
         int32_t slot_id,
         std::vector<int32_t> tokens,
-        std::vector<CheckpointEntry> checkpoints
+        std::vector<CheckpointEntry> checkpoints,
+        bool allow_without_checkpoint = false
     ) {
         if (slot_id < 0 || tokens.empty()) return false;
         const int32_t tok_sz = static_cast<int32_t>(tokens.size());
@@ -2932,7 +2935,7 @@ public:
                 valid_ckpts.push_back(c);
             }
         }
-        if (valid_ckpts.empty()) return false;
+        if (valid_ckpts.empty() && !allow_without_checkpoint) return false;
         std::sort(valid_ckpts.begin(), valid_ckpts.end(),
                   [](const CheckpointEntry& a, const CheckpointEntry& b) {
                       if (a.seq_len != b.seq_len) return a.seq_len > b.seq_len;

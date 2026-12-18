@@ -63,6 +63,13 @@ struct ActiveReq {
     int32_t resume_first_chunk = 0;
     // Validation builds only: a deliberately wrong (negative-control) resume never parks its slot.
     bool resume_no_park = false;
+    // DS41_PREFIX_CANCEL_PARK: lengths of the copied checkpoint snapshots that were still valid
+    // right after a checkpoint adoption (0 = none). A cancel may re-park exactly these.
+    int32_t adopted_ckpt_len[2] = {0, 0};
+    // Prefix-cache outcome at admission (ds41_engine_prefix_info): DS41_PREFIX_KIND_* and the
+    // prompt positions that were not prefilled again.
+    uint32_t prefix_kind = 0u;
+    int32_t prefix_reused = 0;
     bool pending_prompt_ckpt = false; // Pass 16J: Defer 45 MB prompt-end checkpoint off TTFT critical path
     bool cancelled = false;
     bool exact_prefix_hit_pending_sample = false;

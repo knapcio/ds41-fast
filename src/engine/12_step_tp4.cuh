@@ -15,7 +15,12 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
     int32_t prompt_ckpt_len = it->second.prompt_ckpt_len;
 
     bool parked_ok = false;
-    if (!it->second.has_vision && !it->second.resume_no_park && engine->prefix_park_enabled && !was_cancelled && slot >= 0 &&
+    // DS41_PREFIX_CANCEL_PARK: a cancelled request keeps only checkpoints that predate it or its
+    // own prompt-end checkpoint, or else parks as a resume-only donor (prefill provenance);
+    // never a new decode-written ckpt 1 (include/ds41_prefix_cancel_park.hpp).
+    const bool cancel_park = was_cancelled && engine->prefix_cancel_park_enabled;
+    if (!it->second.has_vision && !it->second.resume_no_park && engine->prefix_park_enabled &&
+        (!was_cancelled || cancel_park) && slot >= 0 &&
         static_cast<size_t>(slot) < engine->slot_history.size()) {
         const int32_t cur_seq = engine->tp4_runtime.kv_pool().slot_seq_len(slot);
         // Pass 16J/17H.2: If request finished right after prefill (e.g. max_tokens=1),
@@ -24,7 +29,8 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
         if (it->second.pending_prompt_ckpt) {
             it->second.pending_prompt_ckpt = false;
             const int32_t prompt_sz = static_cast<int32_t>(it->second.prompt.size());
-            if (!ds41::runtime::ResidentSlotCheckpointMeta::env_enabled() &&
+            // A cancelled request never parks a ckpt 1, so it always copies its prompt-end ckpt 0.
+            if ((was_cancelled || !ds41::runtime::ResidentSlotCheckpointMeta::env_enabled()) &&
                 cur_seq == prompt_sz &&
                 ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(
                     prompt_sz, engine->parked_mgr.min_prefix_tokens()) &&
@@ -35,6 +41,49 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
                 }
             }
         }
+        if (was_cancelled) {
+            namespace cp = ds41::prefix_cancel_park;
+            const auto& r = it->second;
+            const auto& hist = engine->slot_history[static_cast<size_t>(slot)];
+            cp::Inputs in{};
+            in.park_enabled = engine->prefix_park_enabled;
+            in.has_vision = r.has_vision;
+            in.resume_no_park = r.resume_no_park;
+            in.resume_enabled = engine->prefix_resume_level > 0 && engine->batch_invariant_exact;
+            in.redirect_armed = engine->tp4_runtime.kv_pool().resume_redirect_armed(slot);
+            in.cur_seq = cur_seq;
+            in.history_len = static_cast<int32_t>(std::min<size_t>(hist.size(), static_cast<size_t>(INT32_MAX)));
+            in.min_prefix = engine->parked_mgr.min_prefix_tokens();
+            in.prompt_ckpt_len = prompt_ckpt_len;
+            for (int c = 0; c < 2; ++c) {
+                const auto& ck = engine->slot_checkpoints[static_cast<size_t>(slot)][static_cast<size_t>(c)];
+                in.adopted_len[c] = r.adopted_ckpt_len[c];
+                in.snap[c].valid = ck.valid();
+                in.snap[c].resident = ck.resident_in_place;
+                in.snap[c].seq_len = ck.seq_len;
+            }
+            if (static_cast<size_t>(slot) < engine->slot_resume_prov.size()) {
+                in.prov = engine->slot_resume_prov[static_cast<size_t>(slot)];
+            }
+            cp::Decision dec = cp::decide(in);
+            if (dec.park()) {
+                std::vector<int32_t> toks(hist.begin(), hist.begin() + cur_seq);
+                parked_ok = engine->parked_mgr.park_slot(
+                    slot, std::move(toks), dec.ckpts, dec.mode == cp::Mode::kResumeOnly);
+                if (parked_ok) {
+                    if (dec.mode == cp::Mode::kResumeOnly) engine->prefix_stats.cancel_parks_resume_only++;
+                    else engine->prefix_stats.cancel_parks++;
+                }
+            }
+            if (engine->cfg.rank == 0) {
+                int32_t c0 = 0, c1 = 0;
+                for (const auto& e : dec.ckpts) (e.ckpt_id == 0 ? c0 : c1) = e.seq_len;
+                std::fprintf(stderr,
+                    "[ds41_engine] prefix_cancel_park req=%llu slot=%d seq=%d prefill_done=%d parked=%d mode=%s ckpt0=%d ckpt1=%d resume_end=%d\n",
+                    static_cast<unsigned long long>(id), slot, cur_seq, r.prefill_done, parked_ok ? 1 : 0,
+                    dec.reason, c0, c1, dec.resume_horizon);
+            }
+        } else {
         std::vector<ds41::ParkedSlotPrefixManager::CheckpointEntry> ckpts;
         if (prompt_ckpt_len >= engine->parked_mgr.min_prefix_tokens() &&
             prompt_ckpt_len <= cur_seq &&
@@ -55,6 +104,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
                 engine->slot_history[static_cast<size_t>(slot)].begin() + cur_seq);
             parked_ok = engine->parked_mgr.park_slot(slot, std::move(toks), std::move(ckpts));
         }
+        } // !was_cancelled
     }
 
     engine->reqs.erase(it);

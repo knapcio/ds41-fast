@@ -185,6 +185,47 @@ type FnAbortAll = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnStep = unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize) -> i32;
 type FnHealth = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
+type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo) -> i32;
+type FnPrefixStats = unsafe extern "C" fn(*const c_void, *mut Ds41PrefixStats) -> i32;
+
+// `ds41_prefix_info_t::kind` values (documented here; the frontend only reads reused_tokens).
+#[allow(dead_code)]
+pub const DS41_PREFIX_KIND_MISS: u32 = 0;
+#[allow(dead_code)]
+pub const DS41_PREFIX_KIND_CKPT: u32 = 1;
+#[allow(dead_code)]
+pub const DS41_PREFIX_KIND_EXACT: u32 = 2;
+#[allow(dead_code)]
+pub const DS41_PREFIX_KIND_RESUME: u32 = 3;
+
+/// `ds41_prefix_info_t`: prefix-cache outcome of one admitted request (optional symbol).
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Ds41PrefixInfo {
+    pub kind: u32,
+    pub reused_tokens: u32,
+    pub prompt_tokens: u32,
+    pub reserved: u32,
+}
+
+/// `ds41_prefix_stats_t`: engine-wide prefix-cache counters (optional symbol).
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Ds41PrefixStats {
+    pub exact_hits: u64,
+    pub ckpt_hits: u64,
+    pub resume_hits: u64,
+    pub misses: u64,
+    pub reused_tokens_total: u64,
+    pub prefilled_tokens_total: u64,
+    pub cancel_parks: u64,
+    pub cancel_parks_resume_only: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Ds41PrefixInfo>() == 16);
+    assert!(std::mem::size_of::<Ds41PrefixStats>() == 64);
+};
 
 #[derive(Clone, Debug)]
 pub struct EngineLoadConfig {
@@ -244,6 +285,9 @@ pub struct LoadedEngine {
     #[allow(dead_code)]
     fn_health: FnHealth,
     fn_metrics: FnMetrics,
+    // Optional (resolved with dlsym, absent in older libraries).
+    fn_prefix_info: Option<FnPrefixInfo>,
+    fn_prefix_stats: Option<FnPrefixStats>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
     _pack_path: Option<CString>,
     _peers: Option<CString>,
@@ -341,6 +385,10 @@ impl LoadedEngine {
             let fn_step: FnStep = std::mem::transmute(sym("ds41_engine_step")?);
             let fn_health: FnHealth = std::mem::transmute(sym("ds41_engine_health_generate")?);
             let fn_metrics: FnMetrics = std::mem::transmute(sym("ds41_engine_metrics")?);
+            let fn_prefix_info: Option<FnPrefixInfo> =
+                sym("ds41_engine_prefix_info").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixInfo>(p));
+            let fn_prefix_stats: Option<FnPrefixStats> =
+                sym("ds41_engine_prefix_stats").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixStats>(p));
 
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
@@ -413,6 +461,8 @@ impl LoadedEngine {
                 fn_step,
                 fn_health,
                 fn_metrics,
+                fn_prefix_info,
+                fn_prefix_stats,
                 _pack_path: c_pack,
                 _peers: c_peers,
                 _verbs: c_verbs,
@@ -472,6 +522,22 @@ impl LoadedEngine {
     #[allow(dead_code)]
     pub fn health_generate(&self, timeout_ms: u32) -> i32 {
         unsafe { (self.fn_health)(self.eng, timeout_ms) }
+    }
+
+    /// Prefix-cache outcome of an active request; `None` if the library does not report it
+    /// or the request is no longer active.
+    pub fn prefix_info(&self, req_id: u64) -> Option<Ds41PrefixInfo> {
+        let f = self.fn_prefix_info?;
+        let mut info = Ds41PrefixInfo::default();
+        let rc = unsafe { f(self.eng, req_id, &mut info) };
+        (rc == DS41_OK).then_some(info)
+    }
+
+    pub fn prefix_stats(&self) -> Option<Ds41PrefixStats> {
+        let f = self.fn_prefix_stats?;
+        let mut st = Ds41PrefixStats::default();
+        let rc = unsafe { f(self.eng, &mut st) };
+        (rc == DS41_OK).then_some(st)
     }
 
     pub fn metrics(&self) -> Ds41Metrics {

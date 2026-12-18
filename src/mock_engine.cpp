@@ -7,6 +7,7 @@
 #include "ds41_spec.hpp"
 #include "ds41_vision_inject.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -23,6 +24,7 @@ struct MockReq {
     int32_t generated = 0;
     int32_t prefill_done = 0;
     bool cancelled = false;
+    ds41_prefix_info_t prefix{};
     ds41::CedKvStateMachine kv;
     ds41::SkeletonSamIndex sam;
 };
@@ -36,6 +38,9 @@ struct ds41_engine_t {
     std::mutex mu;
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
+    // Mock prefix cache: the previous prompt stands in for a parked slot (LCP reuse).
+    std::vector<int32_t> last_prompt;
+    ds41_prefix_stats_t prefix_stats{};
 };
 
 extern "C" {
@@ -150,6 +155,23 @@ ds41_status_t ds41_engine_submit(
     if (r.params.top_k < 0) r.params.top_k = 0;
     r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
     r.sam.append_tokens(prompt_tokens, prompt_len);
+    {
+        size_t lcp = 0;
+        const size_t n = std::min(prompt_len, engine->last_prompt.size());
+        while (lcp < n && engine->last_prompt[lcp] == prompt_tokens[lcp]) ++lcp;
+        r.prefix.prompt_tokens = static_cast<uint32_t>(prompt_len);
+        r.prefix.reused_tokens = static_cast<uint32_t>(lcp);
+        r.prefix.kind = (lcp == 0) ? DS41_PREFIX_KIND_MISS
+                      : (lcp == prompt_len ? DS41_PREFIX_KIND_EXACT : DS41_PREFIX_KIND_CKPT);
+        switch (r.prefix.kind) {
+            case DS41_PREFIX_KIND_EXACT: engine->prefix_stats.exact_hits++; break;
+            case DS41_PREFIX_KIND_CKPT:  engine->prefix_stats.ckpt_hits++; break;
+            default:                     engine->prefix_stats.misses++; break;
+        }
+        engine->prefix_stats.reused_tokens_total += lcp;
+        engine->prefix_stats.prefilled_tokens_total += prompt_len - lcp;
+        engine->last_prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
+    }
     engine->reqs.emplace(params->request_id, std::move(r));
     engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
     return DS41_OK;
@@ -316,6 +338,23 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t /*time
         }
     }
     return DS41_ERR_INTERNAL;
+}
+
+ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t request_id,
+                                      ds41_prefix_info_t* out_info) {
+    if (!engine || !out_info) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(const_cast<ds41_engine_t*>(engine)->mu);
+    auto it = engine->reqs.find(request_id);
+    if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
+    *out_info = it->second.prefix;
+    return DS41_OK;
+}
+
+ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_stats_t* out_stats) {
+    if (!engine || !out_stats) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(const_cast<ds41_engine_t*>(engine)->mu);
+    *out_stats = engine->prefix_stats;
+    return DS41_OK;
 }
 
 ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics) {

@@ -213,6 +213,37 @@ ds41_status_t ds41_engine_step(
 ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeout_ms);
 ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics);
 
+// Prefix-cache observability (optional symbols, added after ABI v2 without changing it: the
+// frontend resolves them with dlsym and treats a missing symbol as "not reported").
+#define DS41_PREFIX_KIND_MISS   0u  // cold prefill of the whole prompt
+#define DS41_PREFIX_KIND_CKPT   1u  // parked checkpoint adopted, prompt continues after it
+#define DS41_PREFIX_KIND_EXACT  2u  // parked checkpoint covers the whole prompt
+#define DS41_PREFIX_KIND_RESUME 3u  // DS41_PREFIX_RESUME: donor KV kept, replay from reused_tokens
+
+typedef struct ds41_prefix_info_t {
+    uint32_t kind;           // DS41_PREFIX_KIND_*
+    uint32_t reused_tokens;  // prompt positions not prefilled again (checkpoint length / replay start)
+    uint32_t prompt_tokens;
+    uint32_t reserved;
+} ds41_prefix_info_t;
+
+typedef struct ds41_prefix_stats_t {
+    uint64_t exact_hits;
+    uint64_t ckpt_hits;
+    uint64_t resume_hits;
+    uint64_t misses;
+    uint64_t reused_tokens_total;      // sum of reused_tokens over admitted requests
+    uint64_t prefilled_tokens_total;   // sum of (prompt_tokens - reused_tokens)
+    uint64_t cancel_parks;             // cancelled requests whose slot stayed parked with a checkpoint
+    uint64_t cancel_parks_resume_only; // cancelled requests parked as resume-only donors
+} ds41_prefix_stats_t;
+
+// Outcome of the prefix-cache lookup for an admitted request. Valid while the request is
+// active (call it right after a successful submit). DS41_ERR_NOT_FOUND otherwise.
+ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t request_id,
+                                      ds41_prefix_info_t* out_info);
+ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_stats_t* out_stats);
+
 #ifdef __cplusplus
 }
 #endif

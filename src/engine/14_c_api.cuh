@@ -181,6 +181,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          eng->prefix_resume_level == 0 ? " (disabled: DS41_CED_PREFILL=0)" : "",
                          eng->prefix_resume_unsafe_shift > 0 ? " UNSAFE_SHIFT set: outputs WILL diverge (test only)" : "");
         }
+        if (cfg->rank == 0 && eng->prefix_park_enabled) {
+            std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_CANCEL_PARK=%d\n",
+                         eng->prefix_cancel_park_enabled ? 1 : 0);
+        }
         eng->end_early_enabled = ds41::parse_end_early_env();
         if (const char* bp = std::getenv("DS41_BATCH_PREFILL")) {
             eng->batch_prefill_enabled = (std::atoi(bp) != 0);
@@ -1494,9 +1498,15 @@ static ds41_status_t ds41_engine_submit_internal(
                 engine->metrics.prefix_cache_hits++;
                 if (engine->prefix_resume_level > 0) {
                     // Lets validation tell a checkpoint hit from a cold prefill (resume enabled only).
-                    std::fprintf(stderr, "[ds41_engine] prefix_park_hit req=%llu slot=%d ckpt=%d hit=%d exact=%d\n",
+                    // resume_end: the lineage's level-2 provenance after the adoption (how far a
+                    // later resume from this conversation can reuse donor KV; see docs/tuning.md).
+                    const int32_t resume_end =
+                        (static_cast<size_t>(park_match.slot_id) < engine->slot_resume_prov.size())
+                            ? engine->slot_resume_prov[static_cast<size_t>(park_match.slot_id)].relaxed_end : 0;
+                    std::fprintf(stderr, "[ds41_engine] prefix_park_hit req=%llu slot=%d ckpt=%d hit=%d exact=%d resume_end=%d\n",
                                  static_cast<unsigned long long>(params->request_id), park_match.slot_id,
-                                 park_match.ckpt_id, park_match.hit_len, park_match.exact_full_prompt ? 1 : 0);
+                                 park_match.ckpt_id, park_match.hit_len, park_match.exact_full_prompt ? 1 : 0,
+                                 resume_end);
                 }
             } else {
                 // Fallback safely: evict broken parked slot and allocate fresh
@@ -1605,11 +1615,24 @@ static ds41_status_t ds41_engine_submit_internal(
             r.resume_no_park = resume_unsafe;
             r.exact_prefix_hit_pending_sample = false;
             r.prompt_ckpt_len = 0;
+            r.prefix_kind = DS41_PREFIX_KIND_RESUME;
+            r.prefix_reused = resume_plan.replay_start;
         } else if (adopted_parked) {
             r.prefill_done = park_match.hit_len;
             r.next_pos = park_match.hit_len;
             r.exact_prefix_hit_pending_sample = park_match.exact_full_prompt;
             r.prompt_ckpt_len = (park_match.ckpt_id == 0) ? park_match.hit_len : 0;
+            r.prefix_kind = park_match.exact_full_prompt ? DS41_PREFIX_KIND_EXACT : DS41_PREFIX_KIND_CKPT;
+            r.prefix_reused = park_match.hit_len;
+            // DS41_PREFIX_CANCEL_PARK: copied snapshots the adoption kept (status quo before this
+            // request). adopt_parked_slot_lockstep_locked already dropped resident ones and any
+            // beyond hit_len, so these hold exactly [0, seq_len) of untouched state.
+            if (static_cast<size_t>(slot_id) < engine->slot_checkpoints.size()) {
+                for (int c = 0; c < 2 && c < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot; ++c) {
+                    const auto& ck = engine->slot_checkpoints[static_cast<size_t>(slot_id)][static_cast<size_t>(c)];
+                    r.adopted_ckpt_len[c] = (ck.valid() && !ck.resident_in_place) ? ck.seq_len : 0;
+                }
+            }
             if (!engine->use_tp4_runtime) {
                 for (int32_t i = 0; i < park_match.hit_len && static_cast<size_t>(i) < r.prompt.size(); ++i) {
                     const int32_t tok = r.prompt[static_cast<size_t>(i)];
@@ -1621,6 +1644,19 @@ static ds41_status_t ds41_engine_submit_internal(
             r.has_vision = true;
             r.vis_embeds = std::move(vis_slab);
             r.vis_positions = std::move(vis_positions);
+        }
+        {
+            auto& ps = engine->prefix_stats;
+            switch (r.prefix_kind) {
+                case DS41_PREFIX_KIND_EXACT:  ps.exact_hits++; break;
+                case DS41_PREFIX_KIND_CKPT:   ps.ckpt_hits++; break;
+                case DS41_PREFIX_KIND_RESUME: ps.resume_hits++; break;
+                default:                      ps.misses++; break;
+            }
+            const uint64_t reused = static_cast<uint64_t>(std::max(0, r.prefix_reused));
+            const uint64_t total = static_cast<uint64_t>(r.prompt.size());
+            ps.reused_tokens_total += reused;
+            ps.prefilled_tokens_total += (total > reused) ? (total - reused) : 0u;
         }
         engine->reqs.emplace(params->request_id, std::move(r));
         slot_guard.disarm();
@@ -1861,6 +1897,35 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeou
         return DS41_ERR_INTERNAL;
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t request_id,
+                                      ds41_prefix_info_t* out_info) {
+    if (!engine || !out_info) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(const_cast<ds41_engine_t*>(engine)->mu);
+        auto it = engine->reqs.find(request_id);
+        if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
+        ds41_prefix_info_t info{};
+        info.kind = it->second.prefix_kind;
+        info.reused_tokens = static_cast<uint32_t>(std::max(0, it->second.prefix_reused));
+        info.prompt_tokens = static_cast<uint32_t>(it->second.prompt.size());
+        *out_info = info;
+        return DS41_OK;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_stats_t* out_stats) {
+    if (!engine || !out_stats) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(const_cast<ds41_engine_t*>(engine)->mu);
+        *out_stats = engine->prefix_stats;
+        return DS41_OK;
     } catch (...) {
         return DS41_ERR_INTERNAL;
     }
