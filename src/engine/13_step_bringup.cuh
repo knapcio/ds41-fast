@@ -117,6 +117,7 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
         if (done) finished_ids.push_back(al.request_id);
     }
 
+    if (!finished_ids.empty()) publish_early_locked(engine, produced); // slot resets follow
     for (uint64_t id : finished_ids) {
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;

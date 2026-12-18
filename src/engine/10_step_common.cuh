@@ -1108,6 +1108,16 @@ inline void refresh_slot_metrics_locked(ds41_engine_t* engine) noexcept {
     engine->metrics.kv_used_tokens = kv_sum;
 }
 
+// Hands the publishable tokens of `produced` to the ds41_engine_step_early caller now. Call only
+// where more work of the same step follows; otherwise returning from the step is just as fast.
+inline void publish_early_locked(ds41_engine_t* engine, std::vector<ds41_step_token_t>& produced) {
+    if (!engine->early_fn || produced.empty()) return;
+    if (ds41::early_publish::take_publishable(produced, engine->early_buf) == 0u) return;
+    if (engine->early_step_tokens == 0u) engine->early_step_t0 = std::chrono::steady_clock::now();
+    engine->early_step_tokens += engine->early_buf.size();
+    engine->early_fn(engine->early_user, engine->early_buf.data(), engine->early_buf.size());
+}
+
 inline void drain_pending_locked(
     ds41_engine_t* engine,
     ds41_step_token_t* out_tokens,

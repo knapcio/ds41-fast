@@ -323,6 +323,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     }
 
     for (const auto& grp : pf_groups) {
+        // Tokens ready before this group runs (exact prefix hits, earlier groups' first tokens).
+        publish_early_locked(engine, produced);
         if (!grp.is_batched) {
             const auto& sl = pf_plan[grp.start_idx];
             auto& r = engine->reqs.at(sl.request_id);
@@ -775,6 +777,17 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
         }
+    }
+
+    // First tokens of this step's prefills must not wait for the decode pass of the other streams.
+    for (uint64_t id : req_ids) {
+        const auto it = engine->reqs.find(id);
+        if (it == engine->reqs.end() || it->second.cancelled || just_prefilled.count(id) ||
+            it->second.prefill_done < static_cast<int32_t>(it->second.prompt.size())) {
+            continue;
+        }
+        publish_early_locked(engine, produced);
+        break;
     }
 
     // 3. Batched Decode across all active decode slots that finished prefill on a prior step

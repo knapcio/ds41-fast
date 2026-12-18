@@ -186,6 +186,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          eng->prefix_cancel_park_enabled ? 1 : 0, eng->prefix_share_enabled ? 1 : 0);
         }
         eng->end_early_enabled = ds41::parse_end_early_env();
+        eng->early_publish_enabled = ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"));
+        if (cfg->rank == 0) {
+            std::fprintf(stderr, "[ds41_engine] rank=0 DS41_EARLY_PUBLISH=%d\n", eng->early_publish_enabled ? 1 : 0);
+        }
         if (const char* bp = std::getenv("DS41_BATCH_PREFILL")) {
             eng->batch_prefill_enabled = (std::atoi(bp) != 0);
         }
@@ -1932,6 +1936,17 @@ ds41_status_t ds41_engine_step(
     size_t max_out_tokens,
     size_t* out_count
 ) {
+    return ds41_engine_step_early(engine, out_tokens, max_out_tokens, out_count, nullptr, nullptr);
+}
+
+ds41_status_t ds41_engine_step_early(
+    ds41_engine_t* engine,
+    ds41_step_token_t* out_tokens,
+    size_t max_out_tokens,
+    size_t* out_count,
+    ds41_early_tokens_fn on_early,
+    void* user
+) {
     if (!engine || !out_tokens || !out_count) return DS41_ERR_INVALID_ARG;
     try {
         if (engine->pin_cpu_core >= 0 && !engine->step_thread_pinned.load(std::memory_order_relaxed)) {
@@ -1959,7 +1974,18 @@ ds41_status_t ds41_engine_step(
 
         auto& produced = engine->decode_scratch.step_produced;
         produced.clear();
+        struct EarlySinkScope {
+            ds41_engine_t* e;
+            ~EarlySinkScope() { e->early_fn = nullptr; e->early_user = nullptr; }
+        } early_scope{engine};
+        engine->early_fn = engine->early_publish_enabled ? on_early : nullptr;
+        engine->early_user = user;
+        engine->early_step_tokens = 0u;
         ds41_status_t st = step_locked(engine, produced);
+        if (engine->early_step_tokens > 0u && engine->decode_prof.enabled) {
+            std::fprintf(stderr, "[ds41_prof] EARLY_PUBLISH tokens=%zu ahead_ms=%.2f\n", engine->early_step_tokens,
+                         StepProfileStats::ms_since(engine->early_step_t0));
+        }
         if (st != DS41_OK) return st;
 
         if (engine->end_early_enabled) {

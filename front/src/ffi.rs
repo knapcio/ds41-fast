@@ -183,6 +183,9 @@ type FnSubmitVl = unsafe extern "C" fn(
 type FnCancel = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type FnAbortAll = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnStep = unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize) -> i32;
+type EarlyTokensFn = unsafe extern "C" fn(*mut c_void, *const Ds41StepToken, usize);
+type FnStepEarly =
+    unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize, EarlyTokensFn, *mut c_void) -> i32;
 type FnHealth = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
 type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo) -> i32;
@@ -288,6 +291,8 @@ pub struct LoadedEngine {
     fn_cancel: FnCancel,
     fn_abort_all: FnAbortAll,
     fn_step: FnStep,
+    // Optional (resolved with dlsym, absent in older libraries).
+    fn_step_early: Option<FnStepEarly>,
     #[allow(dead_code)]
     fn_health: FnHealth,
     fn_metrics: FnMetrics,
@@ -389,6 +394,8 @@ impl LoadedEngine {
             let fn_cancel: FnCancel = std::mem::transmute(sym("ds41_engine_cancel")?);
             let fn_abort_all: FnAbortAll = std::mem::transmute(sym("ds41_engine_abort_all")?);
             let fn_step: FnStep = std::mem::transmute(sym("ds41_engine_step")?);
+            let fn_step_early: Option<FnStepEarly> =
+                sym("ds41_engine_step_early").ok().map(|p| std::mem::transmute::<*mut c_void, FnStepEarly>(p));
             let fn_health: FnHealth = std::mem::transmute(sym("ds41_engine_health_generate")?);
             let fn_metrics: FnMetrics = std::mem::transmute(sym("ds41_engine_metrics")?);
             let fn_prefix_info: Option<FnPrefixInfo> =
@@ -465,6 +472,7 @@ impl LoadedEngine {
                 fn_cancel,
                 fn_abort_all,
                 fn_step,
+                fn_step_early,
                 fn_health,
                 fn_metrics,
                 fn_prefix_info,
@@ -522,6 +530,34 @@ impl LoadedEngine {
     pub fn step(&self, out: &mut [Ds41StepToken]) -> Result<usize, i32> {
         let mut count: usize = 0;
         let rc = unsafe { (self.fn_step)(self.eng, out.as_mut_ptr(), out.len(), &mut count) };
+        if rc == DS41_OK { Ok(count) } else { Err(rc) }
+    }
+
+    /// `step()`, but tokens that are ready while the step still has other work to do are passed to
+    /// `on_early` right away instead of being returned. `on_early` must not block or call the engine.
+    /// Falls back to `step()` with a library that lacks the symbol.
+    pub fn step_early<F: FnMut(&[Ds41StepToken])>(
+        &self,
+        out: &mut [Ds41StepToken],
+        on_early: &mut F,
+    ) -> Result<usize, i32> {
+        unsafe extern "C" fn trampoline<F: FnMut(&[Ds41StepToken])>(
+            user: *mut c_void,
+            tokens: *const Ds41StepToken,
+            count: usize,
+        ) {
+            if tokens.is_null() || count == 0 {
+                return;
+            }
+            let f = unsafe { &mut *(user as *mut F) };
+            f(unsafe { std::slice::from_raw_parts(tokens, count) });
+        }
+        let Some(f) = self.fn_step_early else {
+            return self.step(out);
+        };
+        let mut count: usize = 0;
+        let user = on_early as *mut F as *mut c_void;
+        let rc = unsafe { f(self.eng, out.as_mut_ptr(), out.len(), &mut count, trampoline::<F>, user) };
         if rc == DS41_OK { Ok(count) } else { Err(rc) }
     }
 
