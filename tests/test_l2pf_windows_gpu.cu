@@ -93,8 +93,20 @@ __global__ void stream_read(const uint4* __restrict__ p, size_t n16, unsigned lo
     if (acc == 0x9e3779b9u) atomicAdd(sink, 1ull);
 }
 
+// Normal-priority loads over 96 MiB replace every line of the 24 MiB L2 with clean lines.
+// (A streaming `__ldcs` read is evict-first and leaves earlier lines resident; a memset leaves
+// dirty lines whose write-back would slow the measured reads.)
+__global__ void flush_read(const uint4* __restrict__ p, size_t n16, unsigned long long* sink) {
+    uint32_t acc = 0;
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += size_t(gridDim.x) * blockDim.x) {
+        const uint4 v = __ldcg(p + i);
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (acc == 0x9e3779b9u) atomicAdd(sink, 1ull);
+}
+
 void flush_l2(const uint4* big, size_t n16, unsigned long long* sink, cudaStream_t s) {
-    stream_read<<<192, 256, 0, s>>>(big, n16, sink);
+    flush_read<<<192, 256, 0, s>>>(big, n16, sink);
 }
 
 void reset_ring(GpuDirectRingControl* d_ctrl, GpuRingDevState* d_ds, bool landed) {
@@ -298,9 +310,9 @@ int main() {
     // 6. Bulk path (Z2B blobs, `cp.async.bulk.prefetch.L2`) with both hints: every base
     //    misalignment 0..15 and sizes that are not multiples of 16, eager and in a captured graph.
     //    The planner trims to 16-byte aligned, multiple-of-16 chunks inside the span; the kernel
-    //    re-checks. Then the warm effect of an aligned 2 MiB bulk prefetch on a following read.
+    //    re-checks. Then the warm effect of an aligned 8 MiB bulk prefetch on a following read.
     {
-        const size_t buf_bytes = 4u << 20;
+        const size_t buf_bytes = 8u << 20;
         uint8_t* d_buf = nullptr;
         CHECK_CUDA(cudaMalloc(&d_buf, buf_bytes));
         CHECK_CUDA(cudaMemset(d_buf, 7, buf_bytes));
@@ -343,7 +355,7 @@ int main() {
         }
         std::printf("PASS bulk prefetch (evict_last + evict_normal): %d eager launches over base %% 16 = 0..15 and "
                     "sizes %% 16 != 0, plus a captured graph x5, no CUDA error\n", launches);
-        const size_t warm_bytes = size_t{2} << 20;
+        const size_t warm_bytes = size_t{8} << 20;  // 2 MiB reads are partly latency-bound on GB10
         float t_ms[3] = {0.f, 0.f, 0.f};  // cold, bulk evict_last, bulk evict_normal
         for (int mode = 0; mode < 3; ++mode) {
             std::vector<float> v;
@@ -356,7 +368,7 @@ int main() {
                     plan.woa_is_z2b = true;
                     ds41::p20bd::cuda::launch_attn_window_l2pf(plan, 1, 0u, s_main, true, mode == 2);
                 }
-                spin_ns<<<1, 1, 0, s_main>>>(30000ull);  // 30 us for the hints to land
+                spin_ns<<<1, 1, 0, s_main>>>(60000ull);  // 60 us for the hints to land
                 CHECK_CUDA(cudaEventRecord(e0, s_main));
                 stream_read<<<192, 256, 0, s_main>>>(reinterpret_cast<const uint4*>(d_buf), warm_bytes / 16, d_sink);
                 CHECK_CUDA(cudaEventRecord(e1, s_main));
@@ -368,7 +380,7 @@ int main() {
             std::sort(v.begin(), v.end());
             t_ms[mode] = v[v.size() / 2];
         }
-        std::printf("bulk 2 MiB read after prefetch: cold %.2f us, evict_last %.2f us, evict_normal %.2f us\n",
+        std::printf("bulk 8 MiB read after prefetch: cold %.2f us, evict_last %.2f us, evict_normal %.2f us\n",
                     t_ms[0] * 1000.f, t_ms[1] * 1000.f, t_ms[2] * 1000.f);
         assert(t_ms[2] < 0.9f * t_ms[0] && t_ms[1] < 0.9f * t_ms[0]);  // both hints actually warm L2
         std::puts("PASS bulk prefetch warms L2 with both hints");
