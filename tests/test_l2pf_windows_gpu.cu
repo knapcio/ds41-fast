@@ -229,7 +229,8 @@ int main() {
                         pf ? saved_us : 0.f, warm_gbs, pf ? net : 0.f);
             // Stop on arrival: the prefetching wait ends within a few us of the no-prefetch
             // wait, never after its whole 8 MiB span (~35 us at 240 GB/s).
-            if (pf) assert(late < base_late + 5.0f);
+            // (The side-stream watcher is a comparison only: its prefetch is not on this stream.)
+            if (in_wait) assert(late < base_late + 5.0f);
         }
     }
     std::puts("PASS stop on arrival (prefetching wait ends < 5 us after the plain wait at T = 3..20 us)");
