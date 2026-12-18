@@ -777,8 +777,11 @@ static bool glp_fused_cluster_agrees(const ds41::GlpFile& glp, const GlpFusedRan
     return ds41::verify_cluster_agreement(ranks.data(), 4, err);
 }
 
-// Every row a cached turn recomputes or keeps must come from the prefill path a cold prefill uses for
-// that row. Row model of both runs with the shipping planner, with and without the GLP bound.
+// Row model of a cached turn against a cold prefill, with the shipping planner.
+//   - Compiled class (4,096 rows): every kept or recomputed row outside an identical chunk comes from a
+//     chunk of at least 4,096 rows in both runs. With GLP such chunks may take different paths, which
+//     is exact because both paths give the same bits (test_glp_pingpong_runtime_gpu).
+//   - DS41_PREFIX_CLASS_MIN_M=7168: every row also takes the path of the cold prefill.
 static void test_glp_pingpong_class_parity() {
     namespace pr = ds41::prefix_resume;
     constexpr int C = 16384;
@@ -788,10 +791,14 @@ static void test_glp_pingpong_class_parity() {
     setenv("DS41_PREFILL_PINGPONG_MIN_M", "4096", 1);
     REQUIRE(ds41::pingpong::effective_min_rows(false) == 4096 && ds41::pingpong::effective_min_rows(true) == 4096);
     unsetenv("DS41_PREFILL_PINGPONG_MIN_M");
-    for (const bool glp : {false, true}) {
-        const int lo = ds41::pingpong::effective_min_rows(glp);
-        pr::DispatchThresholds th;
-        th.pp_min_m = lo;
+    struct Case { bool glp; int kernel_min; };
+    for (const Case& c : {Case{false, 4096}, Case{true, 4096}, Case{true, 7168}}) {
+        const int lo = ds41::pingpong::effective_min_rows(c.glp);
+        const bool same_path = c.kernel_min >= lo; // else a class chunk may be below the ping-pong bound
+        pr::DispatchThresholds th; // as Ds41Tp4Runtime::prefix_resume_dispatch_thresholds builds it
+        th.pp_min_m = std::min(lo, pr::kKernelClassMinRows);
+        th.kernel_min_m = c.kernel_min;
+        REQUIRE(pr::class_min_rows(C, th) == c.kernel_min);
         auto path = [&](int m) { // the runtime's choice for a chunk of m rows
             ds41::pingpong::PingPongConfig cfg;
             cfg.total_tokens = m;
@@ -799,8 +806,9 @@ static void test_glp_pingpong_class_parity() {
             const auto sel = ds41::pingpong::select_pingpong_mode(cfg);
             return m >= lo && sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch && sel.split.valid;
         };
-        for (int m = 64; m <= C; ++m) REQUIRE(path(m) == ((pr::dispatch_class(m, th) & 4u) != 0u));
-        auto cold = [&](int row, int P) { const int at = row / C * C; return path(std::min(C, P - at)); };
+        for (int m = 64; m <= C; ++m) REQUIRE(path(m) == (m >= lo));
+        auto cold_m = [&](int row, int P) { return std::min(C, P - row / C * C); };
+        auto ok = [&](int m1, int m2) { return m1 == m2 || (std::min(m1, m2) >= c.kernel_min && (!same_path || path(m1) == path(m2))); };
         int plans = 0, short_tail = 0, crossed = 0;
         uint32_t x = 12345u;
         auto rnd = [&](int n) { x = x * 1103515245u + 12345u; return static_cast<int>((x >> 8) % static_cast<uint32_t>(n)); };
@@ -814,14 +822,15 @@ static void test_glp_pingpong_class_parity() {
             ++plans;
             const int tail = P % C ? P % C : C;
             short_tail += tail < lo && tail > 1024;
-            for (int row = 0; row < pl.keep_len; row += 64) REQUIRE(cold(row, P0) == cold(row, P)); // kept donor rows
+            for (int row = 0; row < pl.keep_len; row += 64) REQUIRE(ok(cold_m(row, P0), cold_m(row, P))); // kept donor rows
             int m = pl.first_chunk;
             for (int at = pl.replay_start; at < P; at += m, m = std::min(C, P - at))
-                for (int row = at; row < at + m; row += 64) REQUIRE(path(m) == cold(row, P)); // recomputed rows
-            crossed += glp && pl.first_chunk < 7168;
+                for (int row = at; row < at + m; row += 64) REQUIRE(ok(m, cold_m(row, P))); // recomputed rows
+            crossed += pl.first_chunk < lo;
         }
-        REQUIRE(plans > 1000 && short_tail > 100 && crossed == 0);
-        std::printf("[PASS] prefill path parity, ping-pong from %d rows: %d plans, %d with a short last chunk\n", lo, plans, short_tail);
+        REQUIRE(plans > 1000 && short_tail > 100 && (crossed > 0) == !same_path);
+        std::printf("[PASS] cached turns, ping-pong from %d rows, class from %d: %d plans, %d with a short last chunk, %d starting in single-batch\n",
+                    lo, c.kernel_min, plans, short_tail, crossed);
     }
 }
 

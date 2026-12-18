@@ -464,15 +464,18 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->cluster.shutdown_and_close(cfg->rank == 0);
                     return DS41_ERR_INTERNAL;
                 }
-                if (eng->tp4_runtime.glp_active()) {
-                    std::fprintf(stderr, "[ds41_engine] rank=%u GLP prefill path: %s, ping-pong from %d rows (DS41_PP_GLP)\n", cfg->rank,
-                                 eng->tp4_runtime.glp_blocks_pingpong() ? "single-batch" : "ping-pong",
-                                 eng->tp4_runtime.pingpong_min_rows());
-                }
                 if (eng->glp_file.is_noop()) {
                     // Release host direction payload when alpha == 0.0f so zero persistent host direction RAM is kept.
                     std::vector<ds41::GlpLayerDirection>().swap(eng->glp_file.layers);
                 }
+            }
+            {
+                // Both bounds that decide which prefill a row gets and which rows a cached turn may reuse.
+                const int32_t pp_rows = eng->tp4_runtime.pingpong_min_rows();
+                const std::string pp = pp_rows > eng->max_prefill_chunk ? "off" : "from " + std::to_string(pp_rows) + " rows";
+                std::fprintf(stderr, "[ds41_engine] rank=%u prefill path: ping-pong %s (GLP %s), prefix cache class from %d rows\n",
+                             cfg->rank, pp.c_str(), eng->tp4_runtime.glp_active() ? "active" : "off",
+                             ds41::prefix_resume::class_min_rows(eng->max_prefill_chunk, prefix_dispatch_thresholds(eng)));
             }
             eng->cluster.set_main_stream(eng->tp4_runtime.stream());
 
