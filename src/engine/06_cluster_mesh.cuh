@@ -2240,7 +2240,7 @@ public:
                                 int32_t keep_len = -1, int32_t donor_slot = -1) {
         if (!is_active() || rank_ != 0) return true;
         if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
-        const bool resume = (static_cast<uint32_t>(ckpt_id) & ds41::prefix_resume::kAdoptFlagResume) != 0u;
+        const bool resume = ds41::prefix_resume::adopt_has_payload(static_cast<uint32_t>(ckpt_id));
         StepCmdHeader hdr{kCtrlMagic, CMD_ADOPT_PARKED,
                           static_cast<uint32_t>(slot_id), static_cast<uint32_t>(ckpt_id), 0u};
         const int32_t extra[2] = {keep_len, donor_slot};
@@ -2495,7 +2495,7 @@ public:
                 return WorkerPollStatus::Error;
             }
             out_positions.assign(1u, new_len);
-            if ((hdr.flags & ds41::prefix_resume::kAdoptFlagResume) != 0u) {
+            if (ds41::prefix_resume::adopt_has_payload(hdr.flags)) {
                 int32_t extra[2] = {0, -1}; // keep_len, donor_slot
                 if (!reader.read_exact(extra, sizeof(extra))) {
                     poisoned_ = true;

@@ -746,6 +746,134 @@ inline bool resume_child_from_parked_lockstep_locked(
     return true;
 }
 
+// DS41_PREFIX_SHARE: rank-local part of a non-consuming checkpoint adoption, identical on every
+// rank (rank 0 via share_child_from_parked_lockstep_locked, workers via CMD_ADOPT_PARKED with
+// kAdoptFlagShare). The empty child gets the donor's whole pages below hit_len (shared,
+// read-only), a private copy of the partially filled tail page, the donor's copied checkpoint
+// snapshot (rings, carries, taps, last hidden, DSpark window) and the donor's token history
+// [0, hit_len). This is byte for byte the state a consuming adoption leaves in the donor slot
+// (restore_slot_state of the same snapshot over the same entries); the donor is not modified.
+inline bool apply_prefix_share_locked(
+    ds41_engine_t* engine,
+    int32_t child_slot,
+    int32_t donor_slot,
+    int32_t ckpt_id,
+    int32_t hit_len
+) {
+    if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return false;
+    const size_t n_slots = engine->slot_checkpoints.size();
+    if (child_slot < 0 || donor_slot < 0 || child_slot == donor_slot ||
+        static_cast<size_t>(child_slot) >= n_slots || static_cast<size_t>(donor_slot) >= n_slots ||
+        ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
+        return false;
+    }
+    const auto& snap = engine->slot_checkpoints[static_cast<size_t>(donor_slot)][static_cast<size_t>(ckpt_id)];
+    if (!ds41::prefix_resume::share_snapshot_eligible(snap.valid(), snap.resident_in_place, snap.seq_len, hit_len)) {
+        return false;
+    }
+    const auto& dhist = engine->slot_history[static_cast<size_t>(donor_slot)];
+    if (dhist.size() < static_cast<size_t>(hit_len)) return false;
+    if (!engine->tp4_runtime.kv_pool().clone_prefix_pages(child_slot, donor_slot, hit_len, snap.comp_len.data())) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u clone_prefix_pages(child=%d, donor=%d, len=%d) failed\n",
+                     engine->cfg.rank, child_slot, donor_slot, hit_len);
+        return false;
+    }
+    std::string rerr;
+    if (!engine->tp4_runtime.restore_slot_state(child_slot, snap, &rerr)) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u share restore_slot_state(child=%d, donor=%d, ckpt=%d) failed: %s\n",
+                     engine->cfg.rank, child_slot, donor_slot, ckpt_id, rerr.c_str());
+        return false;
+    }
+    auto& hist = engine->slot_history[static_cast<size_t>(child_slot)];
+    hist.assign(dhist.begin(), dhist.begin() + hit_len);
+    if (engine->tp4_runtime.hfd_enabled()) {
+        (void)engine->tp4_runtime.reset_hfd_slot(child_slot);
+        if (hist.size() >= 2u) {
+            (void)engine->tp4_runtime.prime_hfd_slot(child_slot, hist.data(), static_cast<int32_t>(hist.size()));
+        }
+    }
+    clear_slot_checkpoints_locked(engine, child_slot);
+    return true;
+}
+
+// All-rank admission of a share (same two-vote protocol as a resume). Returns false only when
+// fatal on every rank; *committed tells whether the child holds the shared state.
+inline bool prefix_share_apply_and_vote_locked(
+    ds41_engine_t* engine,
+    int32_t child_slot,
+    int32_t donor_slot,
+    int32_t ckpt_id,
+    int32_t hit_len,
+    bool* committed
+) {
+    if (committed) *committed = false;
+    bool local_ok = false;
+    const auto outcome = ds41::prefix_resume::run_resume_admission(
+        [&]() {
+            local_ok = apply_prefix_share_locked(engine, child_slot, donor_slot, ckpt_id, hit_len);
+            return local_ok;
+        },
+        [&](bool mine, bool* all_ok) {
+            const bool t = engine->tp4_runtime.vote_all_ranks(mine, all_ok);
+            if (engine->cluster.is_active() && engine->cfg.rank == 0) engine->cluster.note_collective_sync();
+            return t;
+        },
+        [&]() {
+            std::fprintf(stderr, "[ds41_engine] rank=%u prefix_share vote failed (local_ok=%d): rolling back child %d\n",
+                         engine->cfg.rank, local_ok ? 1 : 0, child_slot);
+            return reset_slot_local_locked(engine, child_slot);
+        });
+    switch (outcome) {
+        case ds41::prefix_resume::ResumeAdmission::kCommitted:
+            if (committed) *committed = true;
+            return true;
+        case ds41::prefix_resume::ResumeAdmission::kRolledBack:
+            return true;
+        case ds41::prefix_resume::ResumeAdmission::kFatal:
+        default:
+            std::fprintf(stderr, "[ds41_engine] rank=%u prefix_share admission FATAL (vote transport or rollback failed)\n",
+                         engine->cfg.rank);
+            return false;
+    }
+}
+
+// Rank 0: broadcast + local share of parked `donor_slot`'s checkpoint into the fresh `child_slot`.
+inline bool share_child_from_parked_lockstep_locked(
+    ds41_engine_t* engine,
+    int32_t child_slot,
+    int32_t donor_slot,
+    int32_t ckpt_id,
+    int32_t hit_len,
+    bool* committed
+) {
+    if (committed) *committed = false;
+    if (engine->cluster.is_active() && engine->cfg.rank == 0) {
+        if (!engine->cluster.broadcast_adopt_parked(
+                child_slot, static_cast<int32_t>(ds41::prefix_resume::kAdoptFlagShare | static_cast<uint32_t>(ckpt_id)),
+                hit_len, hit_len, donor_slot)) {
+            return false;
+        }
+    }
+    bool ok = false;
+    if (!prefix_share_apply_and_vote_locked(engine, child_slot, donor_slot, ckpt_id, hit_len, &ok)) return false;
+    if (!ok) return true;
+    if (engine->tage_ras) {
+        auto& hist = engine->slot_history[static_cast<size_t>(child_slot)];
+        engine->tage_ras->reset_slot(child_slot);
+        if (!hist.empty()) engine->tage_ras->on_tokens_committed(child_slot, hist.data(), hist.size());
+    }
+    // Provenance: what the donor would have after a consuming adoption at hit_len.
+    if (static_cast<size_t>(child_slot) < engine->slot_resume_prov.size() &&
+        static_cast<size_t>(donor_slot) < engine->slot_resume_prov.size()) {
+        auto pv = engine->slot_resume_prov[static_cast<size_t>(donor_slot)];
+        pv.adopt_checkpoint(hit_len);
+        engine->slot_resume_prov[static_cast<size_t>(child_slot)] = pv;
+    }
+    engine->parked_mgr.touch(donor_slot);
+    if (committed) *committed = true;
+    return true;
+}
+
 inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_in_use.size()) return true;
     if (engine->cluster.is_active() && engine->cfg.rank == 0) {

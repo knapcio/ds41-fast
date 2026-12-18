@@ -3599,7 +3599,8 @@ fn format_prefix_prometheus(p: &ffi::Ds41PrefixStats) -> String {
          # TYPE ds41_prefix_prefilled_tokens_total counter\nds41_prefix_prefilled_tokens_total {}\n\
          # TYPE ds41_prefix_cancel_parks_total counter\n\
          ds41_prefix_cancel_parks_total{{mode=\"checkpoint\"}} {}\n\
-         ds41_prefix_cancel_parks_total{{mode=\"resume_only\"}} {}\n",
+         ds41_prefix_cancel_parks_total{{mode=\"resume_only\"}} {}\n\
+         # TYPE ds41_prefix_shared_adoptions_total counter\nds41_prefix_shared_adoptions_total {}\n",
         p.exact_hits,
         p.ckpt_hits,
         p.resume_hits,
@@ -3608,6 +3609,7 @@ fn format_prefix_prometheus(p: &ffi::Ds41PrefixStats) -> String {
         p.prefilled_tokens_total,
         p.cancel_parks,
         p.cancel_parks_resume_only,
+        p.shared_adoptions,
     )
 }
 

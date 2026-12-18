@@ -201,6 +201,21 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
                 return DS41_ERR_INTERNAL;
             }
+            if ((static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagShare) != 0u) {
+                // DS41_PREFIX_SHARE: child = reset_slot_id, positions = {hit_len, hit_len, donor},
+                // ckpt_id in the low byte. Always votes; a failed vote rolls the child back locally.
+                const bool well_formed = positions.size() >= 3u;
+                bool committed = false;
+                if (!prefix_share_apply_and_vote_locked(
+                        engine, reset_slot_id,
+                        well_formed ? positions[2] : -1,
+                        static_cast<int32_t>(static_cast<uint32_t>(spec_k_cmd) & 0xFFu),
+                        well_formed ? positions[0] : 0,
+                        &committed)) {
+                    return DS41_ERR_INTERNAL;
+                }
+                return DS41_OK;
+            }
             if ((static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagResume) != 0u) {
                 // DS41_PREFIX_RESUME: child slot = reset_slot_id, positions = {replay_start, keep_len, donor}.
                 // Always takes part in the all-rank vote (a malformed command votes "no"); a failed

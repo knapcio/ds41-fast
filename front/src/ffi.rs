@@ -220,11 +220,12 @@ pub struct Ds41PrefixStats {
     pub prefilled_tokens_total: u64,
     pub cancel_parks: u64,
     pub cancel_parks_resume_only: u64,
+    pub shared_adoptions: u64,
 }
 
 const _: () = {
     assert!(std::mem::size_of::<Ds41PrefixInfo>() == 16);
-    assert!(std::mem::size_of::<Ds41PrefixStats>() == 64);
+    assert!(std::mem::size_of::<Ds41PrefixStats>() == 72);
 };
 
 #[derive(Clone, Debug)]

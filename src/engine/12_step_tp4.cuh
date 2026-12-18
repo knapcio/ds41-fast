@@ -69,7 +69,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             if (dec.park()) {
                 std::vector<int32_t> toks(hist.begin(), hist.begin() + cur_seq);
                 parked_ok = engine->parked_mgr.park_slot(
-                    slot, std::move(toks), dec.ckpts, dec.mode == cp::Mode::kResumeOnly);
+                    slot, std::move(toks), dec.ckpts, dec.mode == cp::Mode::kResumeOnly, r.share_link);
                 if (parked_ok) {
                     if (dec.mode == cp::Mode::kResumeOnly) engine->prefix_stats.cancel_parks_resume_only++;
                     else engine->prefix_stats.cancel_parks++;
@@ -102,7 +102,8 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             std::vector<int32_t> toks(
                 engine->slot_history[static_cast<size_t>(slot)].begin(),
                 engine->slot_history[static_cast<size_t>(slot)].begin() + cur_seq);
-            parked_ok = engine->parked_mgr.park_slot(slot, std::move(toks), std::move(ckpts));
+            parked_ok = engine->parked_mgr.park_slot(slot, std::move(toks), std::move(ckpts), false,
+                                                     it->second.share_link);
         }
         } // !was_cancelled
     }

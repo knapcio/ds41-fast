@@ -236,6 +236,7 @@ typedef struct ds41_prefix_stats_t {
     uint64_t prefilled_tokens_total;   // sum of (prompt_tokens - reused_tokens)
     uint64_t cancel_parks;             // cancelled requests whose slot stayed parked with a checkpoint
     uint64_t cancel_parks_resume_only; // cancelled requests parked as resume-only donors
+    uint64_t shared_adoptions;         // checkpoint hits served without consuming the parked slot
 } ds41_prefix_stats_t;
 
 // Outcome of the prefix-cache lookup for an admitted request. Valid while the request is
@@ -243,6 +244,11 @@ typedef struct ds41_prefix_stats_t {
 ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t request_id,
                                       ds41_prefix_info_t* out_info);
 ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_stats_t* out_stats);
+
+#ifdef __cplusplus
+static_assert(sizeof(ds41_prefix_info_t) == 16, "ds41_prefix_info_t size");
+static_assert(sizeof(ds41_prefix_stats_t) == 72, "ds41_prefix_stats_t size");
+#endif
 
 #ifdef __cplusplus
 }

@@ -308,10 +308,14 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
 
 // Startup-agreement capability: folded into the startup protocol revision whenever resume is
 // enabled, so a peer without (or with a different) resume protocol fails closed at boot.
-inline constexpr uint64_t kResumeProtoVersion = 3;
-inline constexpr uint64_t startup_proto_tag(int32_t level) noexcept {
-    return level <= 0 ? 0ULL
-                      : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) | (static_cast<uint64_t>(level & 0xFF) << 24));
+// Version 4: CMD_ADOPT_PARKED also carries kAdoptFlagShare (DS41_PREFIX_SHARE) and truncation
+// copies a shared tail page before appending into it.
+inline constexpr uint64_t kResumeProtoVersion = 4;
+inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false) noexcept {
+    return (level <= 0 && !share)
+               ? 0ULL
+               : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) |
+                  (static_cast<uint64_t>(level < 0 ? 0 : (level & 0xFF)) << 24) | (share ? 0x00100000ULL : 0ULL));
 }
 
 // All-rank admission protocol for a resume (CMD_ADOPT_PARKED + kAdoptFlagResume): every rank
@@ -358,6 +362,32 @@ ResumeAdmission run_resume_admission(Apply&& apply, Vote&& vote, Reset&& reset) 
 // hdr.count = the NEW (child) slot, payload int32 {replay_start, keep_len, donor_slot}.
 // The donor stays parked and unchanged; the child references its pages [0, keep_len).
 inline constexpr uint32_t kAdoptFlagResume = 0x00010000u;
+// DS41_PREFIX_SHARE: non-consuming checkpoint adoption. hdr.flags = kAdoptFlagShare | ckpt_id,
+// hdr.count = the NEW (child) slot, payload int32 {hit_len, hit_len, donor_slot}. The child gets
+// the donor's whole pages below hit (shared), a private copy of the partial tail page and the
+// donor's checkpoint snapshot; the donor stays parked and unchanged.
+inline constexpr uint32_t kAdoptFlagShare = 0x00020000u;
+inline constexpr uint32_t kAdoptFlagMask = kAdoptFlagResume | kAdoptFlagShare;
+inline constexpr bool adopt_has_payload(uint32_t flags) noexcept { return (flags & kAdoptFlagMask) != 0u; }
+
+// DS41_PREFIX_SHARE (default 1; "0" = consuming adoption as before).
+inline bool share_enabled_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_SHARE");
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0;
+}
+
+// A checkpoint can be shared only from a copied (host) snapshot of exactly the hit length:
+// a resident (zero-copy) snapshot lives in the donor's own slot buffers.
+inline constexpr bool share_snapshot_eligible(bool valid, bool resident, int32_t snap_len, int32_t hit_len) noexcept {
+    return valid && !resident && hit_len > 0 && snap_len == hit_len;
+}
+
+// Tokens a child holds through whole pages shared with its donor (counted once in the parked
+// budget while both are parked): all sources page-aligned below `len`.
+inline constexpr int32_t shared_prefix_tokens(int32_t len) noexcept {
+    return len <= 0 ? 0 : (len / (2 * 64)) * (2 * 64);
+}
 
 // Extra holders per physical KV page (Ds41KvPool). A page normally has exactly one holder
 // (the slot whose page table lists it). share() adds holders; release() returns true only

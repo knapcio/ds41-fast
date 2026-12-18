@@ -2863,6 +2863,15 @@ inline bool validate_tp4_sampling_contract(
 // matches exact checkpointed positions `P_hit >= min_prefix_tokens` (default 64)
 // where the full 128-slot SWA ring, 2:1 carry, taps, and last_hidden were saved!
 // ============================================================================
+// Physical pages a parked slot shares with a donor (DS41_PREFIX_RESUME / DS41_PREFIX_SHARE).
+// While the donor (identified by slot and park serial) is still parked, those tokens are counted
+// once in ParkedSlotPrefixManager::total_parked_kv_tokens().
+struct ParkedShareLink {
+    int32_t  donor_slot   = -1;
+    uint64_t donor_serial = 0ULL;
+    int32_t  tokens       = 0;
+};
+
 class ParkedSlotPrefixManager {
 public:
     static constexpr int32_t kDefaultMinPrefixTokens = 256;
@@ -2873,13 +2882,17 @@ public:
         int32_t seq_len = 0;  // exact number of tokens covered [0..seq_len)
     };
 
+    using ShareLink = ParkedShareLink;
+
     struct ParkedSlot {
         int32_t slot_id = -1;
         uint64_t namespace_id = 0ULL;
         uint64_t lru_tick = 0;
+        uint64_t serial = 0;  // unique per park_slot call
         int32_t kv_tokens = 0;
         std::vector<int32_t> tokens;
         std::vector<CheckpointEntry> checkpoints;
+        ShareLink share{};
     };
 
     struct MatchResult {
@@ -2911,9 +2924,35 @@ public:
     uint64_t total_parked_kv_tokens() const noexcept {
         uint64_t sum = 0u;
         for (const auto& kv : parked_) {
-            sum += static_cast<uint64_t>(std::max(0, kv.second.kv_tokens));
+            const ParkedSlot& ps = kv.second;
+            int32_t own = std::max(0, ps.kv_tokens);
+            if (ps.share.donor_slot >= 0 && ps.share.tokens > 0) {
+                auto d = parked_.find(ps.share.donor_slot);
+                if (d != parked_.end() && d->second.serial == ps.share.donor_serial) {
+                    own -= std::min(own, ps.share.tokens);
+                }
+            }
+            sum += static_cast<uint64_t>(own);
         }
         return sum;
+    }
+
+    // Park serial of a parked slot (0 if not parked); identifies a donor for ShareLink.
+    uint64_t parked_serial(int32_t slot_id) const noexcept {
+        auto it = parked_.find(slot_id);
+        return (it != parked_.end()) ? it->second.serial : 0ULL;
+    }
+
+    // Mark a parked slot as recently used (a non-consuming adoption read it).
+    void touch(int32_t slot_id) noexcept {
+        auto it = parked_.find(slot_id);
+        if (it != parked_.end()) it->second.lru_tick = ++lru_clock_;
+    }
+
+    // Copied (host) checkpoint lengths of a parked slot (for diagnostics/tests).
+    const ParkedSlot* parked(int32_t slot_id) const noexcept {
+        auto it = parked_.find(slot_id);
+        return (it != parked_.end()) ? &it->second : nullptr;
     }
 
     // Park a finished slot with its exact token sequence and valid checkpoints.
@@ -2924,7 +2963,8 @@ public:
         int32_t slot_id,
         std::vector<int32_t> tokens,
         std::vector<CheckpointEntry> checkpoints,
-        bool allow_without_checkpoint = false
+        bool allow_without_checkpoint = false,
+        ShareLink share = ShareLink{}
     ) {
         if (slot_id < 0 || tokens.empty()) return false;
         const int32_t tok_sz = static_cast<int32_t>(tokens.size());
@@ -2946,7 +2986,9 @@ public:
         ps.slot_id = slot_id;
         ps.namespace_id = cache_namespace_id_;
         ps.lru_tick = ++lru_clock_;
+        ps.serial = ++serial_clock_;
         ps.kv_tokens = tok_sz;
+        ps.share = share;
         ps.tokens = std::move(tokens);
         ps.checkpoints = std::move(valid_ckpts);
         parked_[slot_id] = std::move(ps);
@@ -3070,6 +3112,7 @@ private:
     int32_t min_prefix_tokens_ = kDefaultMinPrefixTokens;
     uint64_t cache_namespace_id_ = 0ULL;
     uint64_t lru_clock_ = 0u;
+    uint64_t serial_clock_ = 0u;
     std::unordered_map<int32_t, ParkedSlot> parked_;
 };
 

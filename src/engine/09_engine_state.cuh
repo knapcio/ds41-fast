@@ -105,6 +105,10 @@ struct ds41_engine_t {
     // DS41_PREFIX_CANCEL_PARK (default 1): a cancelled request parks whatever exact state its
     // slot still holds (include/ds41_prefix_cancel_park.hpp) instead of resetting the slot.
     bool prefix_cancel_park_enabled = ds41::prefix_cancel_park::enabled_from_env();
+    // DS41_PREFIX_SHARE (default 1): a checkpoint hit on a parked slot runs in a new slot that
+    // shares the donor's pages (copy of the partial tail page + the checkpoint snapshot); the
+    // donor stays parked for other requests (concurrent turns, side requests, retries).
+    bool prefix_share_enabled = ds41::prefix_resume::share_enabled_from_env();
     ds41_prefix_stats_t prefix_stats{};
     // TEST ONLY (negative control): move the replay start later by this many rows (multiple of
     // 128) so the replay is deliberately too short; outputs are then EXPECTED to diverge.

@@ -312,6 +312,10 @@ bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bo
         }
 
         slot_seq_len_[slot_id] = new_len;
+        // Shared prefix pages (DS41_PREFIX_RESUME / DS41_PREFIX_SHARE) are read-only for every
+        // holder: if the truncation left this slot's next append inside a page another slot
+        // still holds, give this slot a private copy first.
+        if (page_shares_.active() && !cow_shared_tail_pages_(slot_id, stream)) return false;
     }
 
     // Disarm snapshot after commit/rollback
@@ -789,6 +793,107 @@ bool Ds41KvPool::share_prefix_pages(int dst_slot, int src_slot, int len) {
     }
     slot_seq_len_[dst_slot] = len;
     return true;
+}
+
+bool Ds41KvPool::cow_shared_tail_pages_(int slot_id, cudaStream_t stream) {
+    const cudaStream_t s = (stream != nullptr) ? stream : stream_;
+    for (int src = 0; src < kNumKvSources; ++src) {
+        const int comp = slot_comp_len_[slot_id][src];
+        if (comp % kKvPageTokens == 0) continue; // next append starts a fresh page
+        auto& tbl = host_page_tables_[slot_id][src];
+        const int idx = comp / kKvPageTokens;
+        if (idx >= static_cast<int>(tbl.size())) continue;
+        const int32_t old_pg = tbl[static_cast<size_t>(idx)];
+        if (old_pg < 0 || page_shares_.refs(old_pg) <= 0) continue;
+        if (free_pages_.empty()) return false;
+        const int32_t new_pg = free_pages_.back();
+        free_pages_.pop_back();
+        auto copy = [s](void* dst, const void* src_ptr, size_t bytes) {
+            return cudaMemcpyAsync(dst, src_ptr, bytes, cudaMemcpyDeviceToDevice, s) == cudaSuccess;
+        };
+        if (!kv_layout::kv_copy_page(d_comp_kv_pool_, d_comp_kv_fp4_pool_, d_idx_k_pool_,
+                                     d_idx_k_packed_pool_, new_pg, old_pg, copy)) {
+            free_pages_.push_back(new_pg);
+            return false;
+        }
+        tbl[static_cast<size_t>(idx)] = new_pg;
+        (void)page_shares_.release(old_pg); // refs > 0: the other holder keeps it
+        const size_t row_off = static_cast<size_t>(slot_id * kNumKvSources + src) * max_pages_per_slot_ + idx;
+        // Synchronous table update (rare: only after a truncation into a shared page).
+        if (cudaStreamSynchronize(s) != cudaSuccess) return false;
+        std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+        if (h_page_tables_ != nullptr) h_page_tables_[row_off] = new_pg;
+        if (cudaMemcpy(d_page_tables_ + row_off, &new_pg, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Ds41KvPool::clone_prefix_pages(int dst_slot, int src_slot, int len, const int32_t* comp_lens) {
+    if (dst_slot < 0 || dst_slot >= max_slots_ || src_slot < 0 || src_slot >= max_slots_ ||
+        dst_slot == src_slot || len <= 0 || comp_lens == nullptr ||
+        len > slot_seq_len_[src_slot] || slot_seq_len_[dst_slot] != 0 || num_active_forks_ > 0 ||
+        slot_snap_valid_[dst_slot] || slot_snap_valid_[src_slot] || resume_redirect_armed(dst_slot)) {
+        return false;
+    }
+    std::array<int, kNumKvSources> full{}, part{};
+    int new_pages = 0;
+    for (int src = 0; src < kNumKvSources; ++src) {
+        const int entries = comp_lens[src];
+        const auto& stbl = host_page_tables_[src_slot][src];
+        if (entries != len / kKvCompressRatios[src] || entries > slot_comp_len_[src_slot][src] ||
+            !host_page_tables_[dst_slot][src].empty()) {
+            return false;
+        }
+        full[src] = entries / kKvPageTokens;
+        part[src] = entries % kKvPageTokens;
+        const int pages = full[src] + (part[src] ? 1 : 0);
+        if (pages > static_cast<int>(stbl.size()) || pages > max_pages_per_slot_) return false;
+        for (int i = 0; i < pages; ++i) {
+            const int32_t pg = stbl[static_cast<size_t>(i)];
+            if (pg < 0 || pg >= total_pages_) return false;
+            if (i < full[src] && page_shares_.active() && !page_shares_.can_add(pg)) return false;
+        }
+        new_pages += part[src] ? 1 : 0;
+    }
+    if (static_cast<int>(free_pages_.size()) < new_pages) return false;
+    page_shares_.init(total_pages_);
+    // Pending async table uploads of this pool must land before the synchronous copies below.
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+    std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+    auto copy = [this](void* dst, const void* src_ptr, size_t bytes) {
+        return cudaMemcpyAsync(dst, src_ptr, bytes, cudaMemcpyDeviceToDevice, stream_) == cudaSuccess;
+    };
+    for (int src = 0; src < kNumKvSources; ++src) {
+        const auto& stbl = host_page_tables_[src_slot][src];
+        auto& dtbl = host_page_tables_[dst_slot][src];
+        dtbl.assign(stbl.begin(), stbl.begin() + full[src]);
+        for (int32_t pg : dtbl) page_shares_.add(pg);
+        if (part[src]) {
+            const int32_t s_pg = stbl[static_cast<size_t>(full[src])];
+            const int32_t d_pg = free_pages_.back();
+            free_pages_.pop_back();
+            dtbl.push_back(d_pg); // owned by dst from here on (reset releases it)
+            if (!kv_layout::kv_copy_page(d_comp_kv_pool_, d_comp_kv_fp4_pool_, d_idx_k_pool_,
+                                         d_idx_k_packed_pool_, d_pg, s_pg, copy)) {
+                return false; // caller resets dst, which releases every page taken so far
+            }
+        }
+        const int n = static_cast<int>(dtbl.size());
+        const size_t row_off = static_cast<size_t>(dst_slot * kNumKvSources + src) * max_pages_per_slot_;
+        if (h_page_tables_ != nullptr && n > 0) {
+            std::memcpy(h_page_tables_ + row_off, dtbl.data(), static_cast<size_t>(n) * sizeof(int32_t));
+        }
+        if (n > 0 &&
+            cudaMemcpy(d_page_tables_ + row_off, dtbl.data(), static_cast<size_t>(n) * sizeof(int32_t),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
+        slot_comp_len_[dst_slot][src] = comp_lens[src];
+    }
+    slot_seq_len_[dst_slot] = len;
+    return cudaStreamSynchronize(stream_) == cudaSuccess;
 }
 
 bool Ds41KvPool::arm_resume_redirect(int slot_id, int replay_start, int keep_len) {

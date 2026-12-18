@@ -652,6 +652,11 @@ public:
     // Shared physical pages are reference counted: a page returns to the free list only when
     // its last holder releases it (reset/truncate of either slot), so the donor stays intact.
     bool share_prefix_pages(int dst_slot, int src_slot, int len);
+    // DS41_PREFIX_SHARE (non-consuming checkpoint adoption): give the EMPTY slot `dst` the first
+    // `comp_lens[src]` compressed entries of every source of `src` at sequence length `len`:
+    // whole pages are shared (reference counted, read-only), the partially filled tail page is
+    // copied into a fresh private page (kv_copy_page). The donor is not modified.
+    bool clone_prefix_pages(int dst_slot, int src_slot, int len, const int32_t* comp_lens);
     // Per-slot write redirect: while armed for `slot_id`, run_kv_source_write sets that slot's
     // page-table entries for [replay_start, keep_len) to the -1 sentinel around each write. Every
     // writer variant already skips entries whose physical page is < 0, so the stores are
@@ -753,6 +758,9 @@ private:
     int rr_armed_ = 0;
     ds41::prefix_resume::PageShareCounts page_shares_; // extra holders per page (lazy, empty until first share)
     void release_page_(int32_t page);
+    // Copy-on-write of a slot's last (partially filled) page when another slot still holds it,
+    // before the slot appends into it (after a truncation into shared pages).
+    bool cow_shared_tail_pages_(int slot_id, cudaStream_t stream);
 
     // Pass 15G / Pass 16N: Active F <= 4 fork COW state (strictly released by finish_fork_slots / reset_slot / destroy)
     struct ForkSlotEntry {

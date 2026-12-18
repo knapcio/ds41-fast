@@ -70,6 +70,9 @@ struct ActiveReq {
     // prompt positions that were not prefilled again.
     uint32_t prefix_kind = 0u;
     int32_t prefix_reused = 0;
+    // Pages shared with a parked donor (resume child or DS41_PREFIX_SHARE child): passed to
+    // park_slot so the shared prefix is counted once in the parked-token budget.
+    ds41::ParkedSlotPrefixManager::ShareLink share_link{};
     bool pending_prompt_ckpt = false; // Pass 16J: Defer 45 MB prompt-end checkpoint off TTFT critical path
     bool cancelled = false;
     bool exact_prefix_hit_pending_sample = false;
