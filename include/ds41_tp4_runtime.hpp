@@ -1426,6 +1426,8 @@ public:
     const float* d_draft_logits_local() const noexcept { return d_draft_logits_local_; }
     void set_op_profiler(RuntimeOpProfile* prof) noexcept { op_prof_ = prof; }
     const PrefillDiag& last_prefill_diag() const noexcept { return last_prefill_diag_; }
+    // Launches of the split W2 kernel since init: [0] with two fences per ticket release, [1] with one.
+    const std::array<uint64_t, 2>& w2_fence_launches() const noexcept { return w2_fence_launches_; }
 
     // v0.7 Native Vision: opt-in gate (default OFF -> zero prefill scan / descriptor work!)
     void set_vision_enabled(bool en) noexcept {
@@ -3098,6 +3100,7 @@ private:
     // Optional zero-overhead per-operator profiler (nullptr in production)
     RuntimeOpProfile* op_prof_ = nullptr;
     PrefillDiag last_prefill_diag_{};
+    std::array<uint64_t, 2> w2_fence_launches_{};
     cudaEvent_t       prof_ev0_ = nullptr;
     cudaEvent_t       prof_ev1_ = nullptr;
 

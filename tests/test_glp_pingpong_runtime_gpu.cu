@@ -108,6 +108,34 @@ EndState run_sliced(Rig& rig, int P, const char* what) {
     return e;
 }
 
+// The split W2 kernel with one barrier per ticket release (default) against two, for the GLP state set
+// by the caller. Every rank must have run only the kernel that the switch selects.
+void check_w2_fences(Rig& rig, int P, const char* what, const EndState& dflt) {
+    EndState st[2];
+    for (int one : {1, 0}) {
+        if (one) unsetenv("DS41_W2_ONE_FENCE"); else setenv("DS41_W2_ONE_FENCE", "0", 1);
+        std::array<std::array<uint64_t, 2>, 4> before{};
+        for (int r = 0; r < 4; ++r) before[r] = rig.rts[r].w2_fence_launches();
+        const std::string name = std::string(what) + (one ? ", W2 one fence" : ", W2 two fences");
+        st[one] = run(rig, {P}, name.c_str());
+        require_path(rig, true, name.c_str());
+        bool ok = true;
+        std::printf("     %s: launches per rank (one fence / two fences):", name.c_str());
+        for (int r = 0; r < 4; ++r) {
+            const auto& now = rig.rts[r].w2_fence_launches();
+            const uint64_t n1 = now[1] - before[r][1], n2 = now[0] - before[r][0];
+            std::printf(" %llu/%llu", static_cast<unsigned long long>(n1), static_cast<unsigned long long>(n2));
+            ok &= one ? (n1 > 0 && n2 == 0) : (n1 == 0 && n2 > 0);
+        }
+        std::printf("\n%s %s: the selected W2 kernel ran on every rank\n", ok ? "ok  " : "FAIL", name.c_str());
+        failures += !ok;
+    }
+    unsetenv("DS41_W2_ONE_FENCE");
+    const std::string a = std::string("W2 one fence vs two, ") + what, b = std::string("W2 two fences vs default, ") + what;
+    report(a.c_str(), diff(st[1], st[0]), st[1], st[0], 1);
+    report(b.c_str(), diff(dflt, st[0]), dflt, st[0], 1);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -136,19 +164,8 @@ int main(int argc, char** argv) {
     const EndState a0 = run(rig, {P}, "alpha 0");
     require_path(rig, true, "alpha 0");
     report("alpha 0 vs no GLP", diff(stock, a0), stock, a0, 1);
-    // The split W2 kernel with one barrier per ticket release (default) and with two. The profile
-    // lines on stderr (w2_one_fence_bands) show that the default run really used the new kernel.
     set_glp(rig, nullptr);
-    setenv("DS41_PP_PROFILE", "1", 1);
-    const EndState fence1 = run(rig, {P}, "W2 one fence");
-    require_path(rig, true, "W2 one fence");
-    setenv("DS41_W2_ONE_FENCE", "0", 1);
-    const EndState fence2 = run(rig, {P}, "W2 two fences");
-    require_path(rig, true, "W2 two fences");
-    unsetenv("DS41_W2_ONE_FENCE");
-    unsetenv("DS41_PP_PROFILE");
-    report("W2 one fence vs two", diff(fence1, fence2), fence1, fence2, 1);
-    report("W2 two fences vs default run", diff(stock, fence2), stock, fence2, 1);
+    check_w2_fences(rig, P, "no GLP", stock);
     const EndState stock_cut = run_sliced(rig, P, "no GLP, sliced");
     require_path(rig, true, "no GLP, sliced");
     report("sliced vs whole, no GLP", diff(stock, stock_cut), stock, stock_cut, 1);
@@ -157,11 +174,7 @@ int main(int argc, char** argv) {
     const EndState cold = run(rig, {P}, "GLP cold");
     require_path(rig, true, "GLP");
     report("GLP vs no GLP (steering must act)", diff(stock, cold), stock, cold, 0);
-    setenv("DS41_W2_ONE_FENCE", "0", 1);
-    const EndState cold2 = run(rig, {P}, "GLP, W2 two fences");
-    require_path(rig, true, "GLP, W2 two fences");
-    unsetenv("DS41_W2_ONE_FENCE");
-    report("W2 one fence vs two, GLP", diff(cold, cold2), cold, cold2, 1);
+    check_w2_fences(rig, P, "GLP", cold);
     const EndState again = run(rig, {P}, "GLP cold repeat");
     report("GLP cold repeat", diff(cold, again), cold, again, 1);
     const EndState cut = run_sliced(rig, P, "GLP, sliced");

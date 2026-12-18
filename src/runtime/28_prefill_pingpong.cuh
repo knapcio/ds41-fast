@@ -3251,6 +3251,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                          ring_ds, bd, dmr_q_rows}, starts, ends, tok_sub)) return false;
                             } else if (use_p24a_h16) {
                                 if (pp_prof.active()) pp_prof.gates().w2_one_fence_bands += w2_one_fence && !fresh_w2;
+                                ++w2_fence_launches_[w2_one_fence && !fresh_w2 ? 1 : 0];
                                 auto launch_fence = [&](auto discard, auto fused, auto fresh, auto one_fence) {
                                     rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
                                                                  false, false, P24aRawTx, decltype(fresh)::value,
