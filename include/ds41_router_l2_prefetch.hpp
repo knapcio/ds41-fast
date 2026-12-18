@@ -97,7 +97,7 @@ inline bool router_ldg256_enabled() noexcept {
 
 // Pass 20B: Attention-Window wo_a + wo_b L2 Prefetch. Default ON since v0.7.9 (`0` = off) with
 // the paced 2 MiB / 1 CTA / 128 ns budget and the evict_normal hint (DS41_L2PF_WINDOWS bit 4):
-// TP4 C1 A/B w37/w38 vs v0.7.8. (It was default OFF after task-10158, which measured the old
+// chosen by a four-node single-stream A/B against v0.7.8. (It was default OFF after task-10158, which measured the old
 // unpaced 9 MiB / 2 CTA / evict_last form while the deferred mHC still filled the windows.)
 inline bool env_attn_window_l2pf() noexcept {
     return env_flag_default_on("DS41_ATTN_WINDOW_L2PF");

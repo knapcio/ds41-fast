@@ -82,8 +82,8 @@ inline constexpr int32_t kBinvSmallMaxM = 1024;
 //   - M >= pp_min_m: dual-microbatch ping-pong eligible (DS41_PREFILL_PINGPONG_MIN_M, 3584).
 // Level 2 only pairs chunks of the SAME class (see plan_cone / Provenance).
 //   - M >= kernel_min_m: the W1/W3 MoE GEMM, the MoE AllGather layout and the fused FFN norm are
-//     the ones a full chunk runs (they switch at 4,096 rows). The bound was introduced for TP4
-//     w45, whose cause was the Engram dedup bug (test_engram_sp_dedup_host), not a kernel. It
+//     the ones a full chunk runs (they switch at 4,096 rows). The bound was introduced after
+//     a four-node mismatch at 4,077 rows; its cause was the Engram dedup bug (test_engram_sp_dedup_host), not a kernel. It
 //     stays until TP4 runs with a lower DS41_PREFIX_CLASS_MIN_M show that it is not needed.
 //     tests/test_prefill_thresholds_host.cpp records all thresholds.
 inline constexpr int32_t kKernelClassMinRows = 4096;
@@ -469,11 +469,11 @@ inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
 }
 
 // ============================================================================
-// Checkpoint exactness gate (w42, 2026-12-18).
+// Checkpoint exactness gate.
 //
 // A checkpoint continuation prefills [hit, P) in its own chunks. Under BINV=1, a chunk of at most
 // 1,024 rows runs the small-M kernel set (no SP, no forced prefill kernels, M-dependent splits)
-// while a cold prefill computes the same rows inside a larger chunk: different bits (TP4 w42:
+// while a cold prefill computes the same rows inside a larger chunk: different bits (four nodes:
 // 20/24 small continuations diverged from DS41_PREFIX_PARK=0, every continuation > 1,024 rows
 // matched). The gate admits a checkpoint only where the level-2 resume rule holds:
 //   - exact full-prompt hit (hit == P): only a prompt-end checkpoint (ckpt 0). A finish-end ckpt 1

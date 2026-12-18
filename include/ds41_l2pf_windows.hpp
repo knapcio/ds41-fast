@@ -8,7 +8,7 @@
 // and the q AllGather wait, now hold a collective wait with DRAM idle.
 //
 // `DS41_L2PF_WINDOWS` is a bit mask (decimal). Default since v0.7.9: 15 (all
-// four windows; TP4 A/B w37/w38). `0` turns every bit off (v0.7.8 behaviour):
+// four windows, the fastest arm of a four-node A/B). `0` turns every bit off (v0.7.8 behaviour):
 //
 //   1  W2  q AllGather wait (Direct-MR, post-norm path): the waiting kernel's
 //          spare warps prefetch this layer's wq_b slice (raw FP8, or the Z2B

@@ -72,7 +72,7 @@ void widen_scales(P* const* d_ptrs, size_t n, uint32_t seed) {
     for (int t = 0; t < 8; ++t) fill_scale_wide_k<<<64, 256>>>(h[t], n, seed + t, 106);
 }
 
-// Numbered lines of nine words out of 26: repeated 4-grams and near-ties, like the w45 documents.
+// Numbered lines of nine words out of 26: repeated 4-grams and near-ties, like the documents of the four-node test.
 std::vector<int32_t> g_tokens; // MINV_TOKENS
 
 int token_at(int p) {
