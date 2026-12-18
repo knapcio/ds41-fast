@@ -10,6 +10,10 @@
 #include <cstring>
 #include <vector>
 
+#include <atomic>
+#include <thread>
+#include <unistd.h>
+
 using namespace ds41::comm;
 
 #define CK(e) do { cudaError_t r_ = (e); if (r_ != cudaSuccess) { \
@@ -34,6 +38,24 @@ __global__ __launch_bounds__(256, 2) void busy_kernel(const float4* p, size_t n,
     for (int i = 0; i < iters; ++i) { a = fmaf(a, b, 0.5f); b = fmaf(b, 0.9999f, 0.0001f); }
     if (a == 12345.0f) *out = a + b;
 }
+
+// Another process on the GPU makes a timing worthless, whatever the node lock says. Polls for the
+// whole measurement, so a job that comes and goes inside it is caught as well.
+struct GpuMonitor {
+    std::atomic<bool> stop{false}, foreign{false};
+    std::atomic<int> polls{0};
+    std::thread t;
+    static bool others() {
+        FILE* f = popen("nvidia-smi --query-compute-apps=pid --format=csv,noheader", "r");
+        if (!f) return true;
+        int pid; bool bad = false;
+        while (std::fscanf(f, "%d", &pid) == 1) bad |= pid != int(getpid());
+        return pclose(f) != 0 || bad;
+    }
+    GpuMonitor() { foreign = others(); polls = 1; t = std::thread([this] { while (!stop) { if (others()) foreign = true; ++polls; } }); }
+    bool clean() { stop = true; if (t.joinable()) t.join(); if (others()) foreign = true; return !foreign; }
+    ~GpuMonitor() { clean(); }
+};
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && !std::strcmp(argv[1], "bench");
@@ -144,25 +166,39 @@ int main(int argc, char** argv) {
     state(0);
     cudaEvent_t e0, e1, e2;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1)); CK(cudaEventCreate(&e2));
-    for (int bg = 0; bg < 3; ++bg) for (size_t n : {size_t(1760 * 5376), size_t(2336 * 5376)}) for (int b : {8, 16}) for (int wide = 0; wide < 2; ++wide) {
-        std::vector<float> a, c;
-        for (int it = 0; it < 15; ++it) {
-            if (bg) busy_kernel<<<4096, 256, 0, lo>>>(big, big_n, sink, bg == 1 ? 40000 : 8000, bg == 2);
-            if (bg) { // let the busy grid take the SMs first
-                const auto t = std::chrono::steady_clock::now();
-                while (std::chrono::steady_clock::now() - t < std::chrono::microseconds(300)) {}
+    // Interleaved narrow/wide pairs; a block counts only when no other process used the GPU.
+    for (int bg = 0; bg < 3; ++bg) for (size_t n : {size_t(1760 * 528), size_t(1760 * 5376), size_t(2336 * 5376)}) for (int b : {8, 16}) {
+        bool reported = false;
+        for (int attempt = 0; attempt < 6 && !reported; ++attempt) {
+            GpuMonitor gpu;
+            std::vector<float> st[2], un[2], diff;
+            for (int it = 0; it < 14; ++it) {
+                float sum[2];
+                for (int j = 0; j < 2; ++j) {
+                    const int wide = j ^ (it & 1);
+                    if (bg) {
+                        busy_kernel<<<4096, 256, 0, lo>>>(big, big_n, sink, bg == 1 ? 40000 : 8000, bg == 2);
+                        const auto t = std::chrono::steady_clock::now(); // let the busy grid take the SMs first
+                        while (std::chrono::steady_clock::now() - t < std::chrono::microseconds(300)) {}
+                    }
+                    CK(cudaEventRecord(e0, hi)); stage(wide, n, b, hi); CK(cudaEventRecord(e1, hi));
+                    unpack(wide, n, n, 0, 1, b, hi); CK(cudaEventRecord(e2, hi));
+                    CK(cudaStreamSynchronize(hi)); CK(cudaStreamSynchronize(lo));
+                    float x, y; CK(cudaEventElapsedTime(&x, e0, e1)); CK(cudaEventElapsedTime(&y, e1, e2));
+                    sum[wide] = x + y;
+                    if (it > 1) { st[wide].push_back(x); un[wide].push_back(y); }
+                }
+                if (it > 1) diff.push_back(sum[1] - sum[0]);
             }
-            CK(cudaEventRecord(e0, hi)); stage(wide, n, b, hi); CK(cudaEventRecord(e1, hi));
-            unpack(wide, n, n, 0, 1, b, hi);
-            CK(cudaEventRecord(e2, hi));
-            CK(cudaStreamSynchronize(hi)); CK(cudaStreamSynchronize(lo));
-            float x, y; CK(cudaEventElapsedTime(&x, e0, e1)); CK(cudaEventElapsedTime(&y, e1, e2));
-            a.push_back(x); c.push_back(y);
+            if (!gpu.clean()) { std::this_thread::sleep_for(std::chrono::seconds(2)); continue; }
+            auto mid = [](std::vector<float> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+            int wins = 0; for (float x : diff) wins += x < 0;
+            std::printf("AB bg=%s %5.2f MB blocks=%2d  stage %.3f -> %.3f  unpack %.3f -> %.3f  diff %+.3f ms  wide faster %d/%zu\n",
+                bg == 0 ? "idle" : bg == 1 ? "fma " : "dram", n / 1e6, b, mid(st[0]), mid(st[1]), mid(un[0]), mid(un[1]), mid(diff), wins, diff.size());
+            reported = true;
         }
-        std::sort(a.begin(), a.end()); std::sort(c.begin(), c.end());
-        std::printf("bg=%s bytes=%.2fMB blocks=%2d %s stage %.3f ms  unpack %.3f ms  sum %.3f ms (%.0f GB/s)\n",
-            bg == 0 ? "idle" : bg == 1 ? "fma " : "dram", n / 1e6, b, wide ? "wide  " : "narrow", a[7], c[7], a[7] + c[7],
-            4 * n / 1e6 / (a[7] + c[7]));
+        if (!reported) std::printf("AB bg=%d %.2f MB blocks=%d NO CLEAN SAMPLE\n", bg, n / 1e6, b);
+        std::fflush(stdout);
     }
     return 0;
 }

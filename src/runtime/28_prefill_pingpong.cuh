@@ -236,7 +236,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     };
     const bool p39e_overlap = p39e_encoder && env_flag_with_alias("DS41_PP_P39E_OVERLAP", nullptr, false);
     const bool p39e_tx_stage = p39e_encoder && env_flag_with_alias("DS41_PP_P39E_TX_STAGE", nullptr, false);
-    const bool p39e_router = p39e_encoder && env_flag_with_alias("DS41_PP_P39E_ROUTER", nullptr, false);
+    const bool p39e_router = p39e_encoder && env_flag_with_alias("DS41_PP_P39E_ROUTER", nullptr, true);
     const bool needs_band_stitch = (!is_mode2 && !is_hybrid_16k);
     const bool p13d_on = env_prefill_attn_opt();
     const bool use_w2_p13e = env_prefill_opt_enabled() && env_prefill_w2_p13e();
