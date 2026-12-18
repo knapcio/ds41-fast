@@ -139,7 +139,7 @@ int main() {
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
     assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);
     // v0.7.9: L2 prefetch in all four decode wait windows (TP4 arm l2n_all).
-    assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 15u);
+    assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 31u);
     assert(ds41::p20bd::env_attn_window_l2pf() == true);
     assert(ds41::p20bd::env_attn_l2pf_cap_bytes() == 2ull * 1024 * 1024);
     assert(ds41::p20bd::env_attn_l2pf_ctas() == 1);
@@ -182,7 +182,7 @@ int main() {
     assert(ds41::engram_dpf::draft_forks_enabled("0") == false);
     // v0.7.9 off switches: DS41_L2PF_WINDOWS=0 and DS41_ATTN_WINDOW_L2PF=0 restore v0.7.8.
     setenv("DS41_L2PF_WINDOWS", "", 1);
-    assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 15u);
+    assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 31u);
     setenv("DS41_L2PF_WINDOWS", "0", 1);
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
     setenv("DS41_L2PF_WINDOWS", "9", 1);

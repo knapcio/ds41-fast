@@ -886,6 +886,11 @@ struct Tp4CommHooks {
     // Consumed and cleared by the very next `allreduce_f32` / `allreduce_f32_bf16ag` call on this rank
     // (pure read-only hardware `prefetch.global.L2` hints, 0-ULP, CUDA-Graph-capturable).
     std::function<void(const void* ptr0, size_t bytes0, const void* ptr1, size_t bytes1)> set_next_l2_prefetch;
+    // DS41_L2PF_WINDOWS bit 16: after `set_next_l2_prefetch`, asks a 2-wave MoE AllReduce finish to go
+    // on with those spans on a side stream for `budget_ns` after the arrival (cleared by the next
+    // `set_next_l2_prefetch`). `join_l2_post` makes `stream` wait for an outstanding one.
+    std::function<void(uint32_t budget_ns)> set_next_l2_post;
+    std::function<void(cudaStream_t stream)> join_l2_post;
 
     // Pass 17B: One-shot single-stream GPU compute callback (`DS41_MHC_BEHIND_AR=1`, default ON)
     // invoked AFTER GPU-Direct Ring `signal_ready` (or at the start of Wormhole finish when NIC TX

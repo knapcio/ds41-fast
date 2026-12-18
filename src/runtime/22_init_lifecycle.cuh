@@ -630,7 +630,7 @@ bool Ds41Tp4Runtime::init(
         if (off_reason != nullptr)
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
     }
-    // DS41_L2PF_WINDOWS (default 15 since v0.7.9; 0 = off): print the effective mask, whether the
+    // DS41_L2PF_WINDOWS (default 31; 0 = off): print the effective mask, whether the
     // wait-kernel prefetch is really armed (env AND the cluster installed the hint hook, i.e.
     // DS41_RING_WAIT_L2PF with the direct ring), and the attention-core budget after the clamp.
     {
@@ -642,12 +642,13 @@ bool Ds41Tp4Runtime::init(
         const uint32_t pace = ds41::p20bd::env_attn_l2pf_pace_ns();
         const size_t cap = ds41::p20bd::clamp_attn_l2pf_cap_bytes(cap_env, ctas, pace);
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_WINDOWS=%u (W2 ag_wqb=%d W4 gate=%d W3 evict_normal=%d "
-                     "W1 qkv=%d; ring wait L2PF %s; attn-core L2PF %s %.2f MiB %d CTA %u ns max_m %d)%s%s\n",
+                     "W1 qkv=%d W1 post=%d; ring wait L2PF %s; attn-core L2PF %s %.2f MiB %d CTA %u ns max_m %d)%s%s\n",
                      weights_->rank(), m,
                      (m & ds41::l2pf_windows::kAgWqb) ? 1 : 0, (m & ds41::l2pf_windows::kAttnArGate) ? 1 : 0,
                      (m & ds41::l2pf_windows::kW3EvictNormal) ? 1 : 0, (m & ds41::l2pf_windows::kW1Qkv) ? 1 : 0,
-                     ring_pf ? "on" : (env_ring_wait_l2pf() ? "OFF: no direct ring, bits 1/2/8 inactive"
-                                                            : "OFF: DS41_RING_WAIT_L2PF=0, bits 1/2/8 inactive"),
+                     ((m & ds41::l2pf_windows::kW1Post) && comm_.set_next_l2_post) ? 1 : 0,
+                     ring_pf ? "on" : (env_ring_wait_l2pf() ? "OFF: no direct ring, bits 1/2/8/16 inactive"
+                                                            : "OFF: DS41_RING_WAIT_L2PF=0, bits 1/2/8/16 inactive"),
                      ds41::p20bd::env_attn_window_l2pf() ? "on" : "off",
                      static_cast<double>(cap) / (1024.0 * 1024.0), ctas, pace,
                      ds41::p20bd::env_attn_l2pf_max_m(),

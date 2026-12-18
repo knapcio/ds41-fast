@@ -66,6 +66,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
             cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
             aux_stream_used_ = false;
         }
+        if (comm_.join_l2_post) comm_.join_l2_post(stream_);
     };
 
     if (run_embed_init) {

@@ -7,8 +7,8 @@
 // projection out of the attention and MoE AllReduce windows. Those windows,
 // and the q AllGather wait, now hold a collective wait with DRAM idle.
 //
-// `DS41_L2PF_WINDOWS` is a bit mask (decimal). Default since v0.7.9: 15 (all
-// four windows; TP4 A/B w37/w38). `0` turns every bit off (v0.7.8 behaviour):
+// `DS41_L2PF_WINDOWS` is a bit mask (decimal). Default 31 (v0.7.9: 15, the four
+// windows; TP4 A/B w37/w38). `0` turns every bit off (v0.7.8 behaviour):
 //
 //   1  W2  q AllGather wait (Direct-MR, post-norm path): the waiting kernel's
 //          spare warps prefetch this layer's wq_b slice (raw FP8, or the Z2B
@@ -22,6 +22,14 @@
 //   8  W1  MoE AllReduce wait: prefetch the next layer's sharded wq_a + wkv
 //          slices (exactly the next GEMV's bytes), leaving wq_b to W2. Same
 //          spans as `DS41_P38A_QKV_PREFETCH=1`, without its Z2B-only AG part.
+//  16  W1  post-arrival continuation, decode rows 17..32: when the 2-wave MoE
+//          AllReduce lands, a side-stream kernel (ds41_l2pf_post.cuh) goes on
+//          prefetching the next layer's wq_a / wq_b from exactly where each warp
+//          of the wait kernel stopped, for at most 30 us after the arrival,
+//          while the epilogue leaves DRAM mostly idle. The idea is MiaAI-Lab's
+//          (fab1e46, `p4=16`: 16 us of gate/shared weights after the attention
+//          AllReduce). On GB10 that window measured no net gain for our kernels;
+//          the MoE window does, because wq_b is a pure DRAM-bound read.
 //
 // Every bit issues only `prefetch.global.L2*` / `cp.async.bulk.prefetch.L2`
 // hints: no store, no change to any kernel's inputs, launch shape of a compute
@@ -47,7 +55,8 @@ enum Bits : unsigned {
     kAttnArGate    = 2u,
     kW3EvictNormal = 4u,
     kW1Qkv         = 8u,
-    kAll           = 15u,
+    kW1Post        = 16u,
+    kAll           = 31u,
 };
 
 // Same caps as the existing ring-wait prefetch (M <= 42) and the P38A split
@@ -55,11 +64,15 @@ enum Bits : unsigned {
 inline constexpr int    kAgWqbMaxM     = 16;
 inline constexpr int    kAttnArMaxM    = 42;
 inline constexpr int    kW1QkvMaxM     = 8;
+inline constexpr int    kW1PostMinM    = 17;
+inline constexpr int    kW1PostMaxM    = 32;
+inline constexpr unsigned kPostBudgetNs = 30000u; // from the arrival, absolute
+inline constexpr unsigned kPostIterNs   = 287u;   // 7 x 4 KiB per iteration: 100 GB/s
 inline constexpr size_t kSpanCapBytes  = 8u * 1024u * 1024u; // == kGpuDirectRingWaitL2PfMaxBytes
 
 inline constexpr unsigned kDefaultMask = kAll;
 
-// Unset or empty: the default (15). Decimal 0..15: that mask. Anything else
+// Unset or empty: the default (31). Decimal 0..31: that mask. Anything else
 // (sign, garbage, out of range) is 0, i.e. off, and init prints a warning.
 inline unsigned parse(const char* v) noexcept {
     if (v == nullptr || v[0] == '\0') return kDefaultMask;
@@ -96,6 +109,11 @@ inline constexpr bool w1_qkv_on(unsigned m, int M) noexcept {
     return (m & kW1Qkv) != 0u && M >= 1 && M <= kW1QkvMaxM;
 }
 
+inline constexpr bool w1_post_on(unsigned m, int M) noexcept {
+    return (m & kW1Post) != 0u && M >= kW1PostMinM && M <= kW1PostMaxM;
+}
+
+inline bool w1_post(int M) noexcept { return w1_post_on(mask(), M); }
 inline bool ag_wqb(int M) noexcept { return ag_wqb_on(mask(), M); }
 inline bool attn_ar_gate(int M) noexcept { return attn_ar_gate_on(mask(), M); }
 inline bool w3_evict_normal() noexcept { return w3_evict_normal_on(mask()); }
@@ -135,6 +153,48 @@ inline SpanPair attn_ar_spans(bool gate_first,
     const Span b{w3, std::min(w3_bytes, cap)};
     if (gate_first && g.valid()) return {g, a.valid() ? a : b};
     return {a, b};
+}
+
+// Iteration space shared by the wait kernel's prefetch warps and the post-arrival kernel.
+// Worker warp w (of 7), iteration k of a span covers the 4 KiB chunk of lines
+// [(7k + w) * 32, +32); spans are concatenated in k. A warp that stopped at cursor k has
+// issued exactly its iterations < k, so resuming at k repeats nothing and skips nothing.
+#if defined(__CUDACC__)
+#define DS41_L2PF_HD __host__ __device__ __forceinline__
+#else
+#define DS41_L2PF_HD inline
+#endif
+inline constexpr uint32_t kPfWarps     = 7u;
+inline constexpr uint32_t kPfWarpLines = 32u;
+
+struct PostSpans {
+    const uint8_t* ptr[2] = {nullptr, nullptr};
+    uint64_t       bytes[2] = {0u, 0u};
+};
+struct PfChunk {
+    uint64_t off   = 0u;
+    uint32_t bytes = 0u; // 0: this warp has no line here (span tail)
+    int      span  = -1;
+};
+DS41_L2PF_HD uint32_t pf_span_iters(uint64_t bytes) noexcept {
+    const uint64_t lines = (bytes + 127u) >> 7;
+    return static_cast<uint32_t>((lines + kPfWarps * kPfWarpLines - 1u) / (kPfWarps * kPfWarpLines));
+}
+DS41_L2PF_HD uint32_t pf_total_iters(const PostSpans& s) noexcept {
+    return pf_span_iters(s.ptr[0] ? s.bytes[0] : 0u) + pf_span_iters(s.ptr[1] ? s.bytes[1] : 0u);
+}
+DS41_L2PF_HD PfChunk pf_chunk(const PostSpans& s, uint32_t k, uint32_t w) noexcept {
+    const uint32_t n0 = pf_span_iters(s.ptr[0] ? s.bytes[0] : 0u);
+    const int i = k < n0 ? 0 : 1;
+    if (i) k -= n0;
+    PfChunk c{};
+    const uint64_t size = s.ptr[i] ? s.bytes[i] : 0u;
+    c.off = (static_cast<uint64_t>(k) * kPfWarps + w) * kPfWarpLines * 128u;
+    if (w >= kPfWarps || c.off >= size) return c;
+    const uint64_t left = size - c.off;
+    c.bytes = static_cast<uint32_t>(left < kPfWarpLines * 128u ? left : kPfWarpLines * 128u);
+    c.span  = i;
+    return c;
 }
 
 // The stale-gate fix. `projection_on_side_stream` is true when the side

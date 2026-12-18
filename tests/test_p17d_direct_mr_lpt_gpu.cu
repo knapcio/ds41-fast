@@ -1052,7 +1052,8 @@ void test_part17d_b_lpt_2wave_wormhole(LiveRing4Cluster& cl, std::array<MoeRankF
                     ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
                     ctrl, ds, 0ull, 40000000u,
                     static_cast<const void*>(nullptr), size_t(0),
-                    static_cast<const void*>(nullptr), size_t(0));
+                    static_cast<const void*>(nullptr), size_t(0),
+                    static_cast<ds41::l2pf_windows::PostCursor*>(nullptr));
                 CHECK_CUDA(ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
                     true, ctrl, ds, 0ull,
                     fx[r].d_h4_in, fx[r].d_hc_post, fx[r].d_hc_comb, fx[r].d_next_pre_mix, fx[r].d_next_norm_w,
@@ -1450,7 +1451,8 @@ void test_200_step_cuda_graph_replay(LiveRing4Cluster& cl, std::array<MoeRankFix
                 ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
                 ctrl, ds, 0ull, 40000000u,
                 static_cast<const void*>(nullptr), size_t(0),
-                static_cast<const void*>(nullptr), size_t(0));
+                static_cast<const void*>(nullptr), size_t(0),
+                    static_cast<ds41::l2pf_windows::PostCursor*>(nullptr));
             CHECK_CUDA(ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
                 true, ctrl, ds, 0ull,
                 fx[0].d_h4_in, fx[0].d_hc_post, fx[0].d_hc_comb, fx[0].d_next_pre_mix, fx[0].d_next_norm_w,
@@ -1636,7 +1638,8 @@ void run_cold_l2_benchmarks(LiveRing4Cluster& cl, std::array<MoeRankFixture, 4>&
                             ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
                             ctrl, ds, 0ull, 40000000u,
                             static_cast<const void*>(nullptr), size_t(0),
-                            static_cast<const void*>(nullptr), size_t(0));
+                            static_cast<const void*>(nullptr), size_t(0),
+                    static_cast<ds41::l2pf_windows::PostCursor*>(nullptr));
                         (void)ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
                             true, ctrl, ds, 0ull, fx[r].d_h4_in, fx[r].d_hc_post, fx[r].d_hc_comb,
                             fx[r].d_next_pre_mix, fx[r].d_next_norm_w, fx[r].d_h4_out, fx[r].d_out_rsqrt,
