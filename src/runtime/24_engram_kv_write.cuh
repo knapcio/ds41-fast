@@ -668,7 +668,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         }
         rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, stream_>>>(
             d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
-            kv_fault, fault_rows, fault_slot);
+            kv_fault, one_slot ? nullptr : d_slot_ids_, fault_slot, d_positions_); // row m is batch row m here
     }
 
     // Write packed MLA and index keys, plus optional BF16 shadows.

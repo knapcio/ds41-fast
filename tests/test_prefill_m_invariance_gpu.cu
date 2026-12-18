@@ -258,6 +258,7 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
     for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(0), "reset_slot");
     rig.comm.reset_counters();
     for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(1), "reset_slot");
+    for (auto& rt : rig.rts) for (int s : {0, 1}) rt.clear_slot_state_fault(s);
     int at = 0, slot = 0, prompt_end = 0;
     for (const int P : ends) {
         if (P < 0) {
@@ -305,6 +306,7 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
         }
     }
     for (int r = 0; r < 4; ++r) {
+        CHECK_TRUE(!rig.rts[r].slot_state_faulted(slot), "healthy prefill marked as a numerical fault");
         auto& kv = rig.rts[r].kv_pool();
         es.ring[r].resize(size_t(kv.num_layers()) * ds41::kSwaWindow * ds41::kHeadDim);
         CHECK_CUDA(cudaDeviceSynchronize());

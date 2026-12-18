@@ -569,6 +569,28 @@ int run(bool bench) {
         for (int m = 0; m < L; ++m) if (m != r) REQUIRE(std::memcmp(&out[size_t(m) * D], &lat_clean[size_t(m) * D], D * 2) == 0);
         ++checks;
     }
+    // 2:1 pooling writes only rows at odd positions. NaN left over in the other rows is no fault; NaN in a
+    // pooled row is, and belongs to that row's slot.
+    auto* d_pos = dev<int32_t>(L);
+    for (const int first : {26015, 26016}) for (const int real : {-1, 1, 300, 301, L - 1}) for (int mapped = 0; mapped < 2; ++mapped) {
+        std::vector<int32_t> pos(L);
+        auto bad = lat;
+        for (int m = 0; m < L; ++m) {
+            pos[m] = first + m;
+            if ((pos[m] & 1) == 0) for (int d = 0; d < D; ++d) bad[size_t(m) * D + d] = __float2bfloat16(d & 1 ? nan : inf);
+        }
+        if (real >= 0) bad[size_t(real) * D + 17] = __float2bfloat16(nan);
+        const bool want = real >= 0 && (pos[real] & 1) != 0;
+        put(d_lat, bad); put(d_pos, pos);
+        std::memset(word, 0, kMaxSlots * 4);
+        rt_rmsnorm_bf16_inplace_kernel<<<L, 256>>>(d_lat, d_nw, pack::DTYPE_BF16, L, D, kRmsNormEps,
+                                                   word, mapped ? d_map : nullptr, 5, d_pos);
+        const auto out = get(d_lat, bad.size());
+        for (int s = 0; s < kMaxSlots; ++s) REQUIRE(word[s] == (want && s == (mapped ? map[real] : 5) ? 1u : 0u));
+        for (int m = 0; m < L; ++m)
+            if ((pos[m] & 1) && m != real) REQUIRE(std::memcmp(&out[size_t(m) * D], &lat_clean[size_t(m) * D], D * 2) == 0);
+        ++checks;
+    }
     std::printf("quarantine checks passed: %d\n", checks);
 #endif
     return 0;
