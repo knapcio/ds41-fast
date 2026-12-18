@@ -34,7 +34,8 @@ typedef enum ds41_status_t {
     DS41_ERR_ADMISSION     = -3,
     DS41_ERR_NOT_FOUND     = -4,
     DS41_ERR_OOM_FLOOR     = -5,
-    DS41_ERR_INTERNAL      = -6
+    DS41_ERR_INTERNAL      = -6,
+    DS41_ERR_IMAGE_DATA    = -7   // ds41_engine_submit_images: see ds41_image_ref_t::result
 } ds41_status_t;
 
 typedef struct ds41_engine_t ds41_engine_t;
@@ -196,6 +197,45 @@ ds41_status_t ds41_engine_submit_vl(
     const ds41_image_input_t* images,
     size_t num_images
 );
+
+// Image descriptor for ds41_engine_submit_images() (optional symbol, same ABI version).
+// Spans follow the ds41_image_input_t rules. Pixel data is optional per image:
+//   - features_bf16: [span_len, 5120] BF16 rows this encoder produced earlier for the same source
+//     (a feature cache); the ViT is skipped.
+//   - patches_f32: preprocessed patches; the ViT runs. If features_out is set, it receives the
+//     [span_len, 5120] BF16 rows.
+//   - neither: allowed if the image lies entirely inside the reused prefix. Otherwise the submit
+//     fails with DS41_ERR_IMAGE_DATA and result = DS41_IMAGE_NEEDED for every missing image.
+// `source_id` identifies the pixels exactly: SHA-256 over the source bytes and the preprocessing
+// identity. It is compared, with position, length and grid, before a cached prefix is reused.
+// All-zero = unknown: the image never matches a cached one.
+#define DS41_IMAGE_SKIPPED 1u  // inside the reused prefix: nothing encoded or sent
+#define DS41_IMAGE_CACHED  2u  // features_bf16 used
+#define DS41_IMAGE_ENCODED 3u  // ViT ran (features_out filled if given)
+#define DS41_IMAGE_NEEDED  4u  // patches_f32 or features_bf16 required
+#define DS41_IMAGE_FLAG_VERIFY 1u // both given: also run the ViT and compare the bytes (diagnostic)
+typedef struct ds41_image_ref_t {
+    const float*    patches_f32;
+    const uint16_t* features_bf16;
+    uint16_t*       features_out;
+    uint8_t         source_id[32];
+    uint32_t        n_vit_h;
+    uint32_t        n_vit_w;
+    uint32_t        n_llm_h;
+    uint32_t        n_llm_w;
+    uint32_t        span_start;
+    uint32_t        span_len;
+    uint32_t        flags;        // DS41_IMAGE_FLAG_*
+    uint32_t        result;       // out: DS41_IMAGE_*, 0 if the submit failed earlier
+} ds41_image_ref_t;
+ds41_status_t ds41_engine_submit_images(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    ds41_image_ref_t* images,
+    size_t num_images
+);
 ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id);
 // Terminal abort cleanup: quiesces CUDA work, clears pending vision injection descriptors,
 // and immediately frees all active request slabs without requiring another distributed forward.
@@ -252,6 +292,7 @@ ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_
 
 #ifdef __cplusplus
 static_assert(sizeof(ds41_prefix_info_t) == 16, "ds41_prefix_info_t size");
+static_assert(sizeof(ds41_image_ref_t) == 88, "ds41_image_ref_t size");
 static_assert(sizeof(ds41_prefix_stats_t) == 112, "ds41_prefix_stats_t size");
 #endif
 

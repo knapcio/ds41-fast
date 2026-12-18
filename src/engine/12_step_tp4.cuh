@@ -19,7 +19,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
     // own prompt-end checkpoint, or else parks as a resume-only donor (prefill provenance);
     // never a new decode-written ckpt 1 (include/ds41_prefix_cancel_park.hpp).
     const bool cancel_park = was_cancelled && engine->prefix_cancel_park_enabled;
-    if (!it->second.has_vision && !it->second.resume_no_park && engine->prefix_park_enabled &&
+    if (!it->second.vision_no_park && !it->second.resume_no_park && engine->prefix_park_enabled &&
         (!was_cancelled || cancel_park) && slot >= 0 &&
         static_cast<size_t>(slot) < engine->slot_history.size()) {
         const int32_t cur_seq = engine->tp4_runtime.kv_pool().slot_seq_len(slot);
@@ -47,7 +47,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             const auto& hist = engine->slot_history[static_cast<size_t>(slot)];
             cp::Inputs in{};
             in.park_enabled = engine->prefix_park_enabled;
-            in.has_vision = r.has_vision;
+            in.vision_no_park = r.vision_no_park;
             in.resume_no_park = r.resume_no_park;
             in.resume_enabled = engine->prefix_resume_level > 0 && engine->batch_invariant_exact;
             in.redirect_armed = engine->tp4_runtime.kv_pool().resume_redirect_armed(slot);
@@ -374,11 +374,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     r.vis_positions.begin(), r.vis_positions.end(), static_cast<uint32_t>(lo));
                 return it != r.vis_positions.end() && *it < static_cast<uint32_t>(hi);
             };
-            const bool cur_vis_overlap = vis_overlaps(r.prefill_done, r.prefill_done + chunk);
+            // DS41_PREFIX_XMODAL: after a reused prefix, a chunk also runs as a vision chunk if the
+            // cold chunk of its rows holds an image that is already in the prefix.
+            auto vis_class = [&](int32_t lo, int32_t hi) noexcept -> bool {
+                return vis_overlaps(lo, hi) ||
+                    (engine->vision_enabled && engine->prefix_xmodal_enabled &&
+                     ds41::prefix_image::chunk_vision_class(
+                         r.images, lo, hi, engine->max_prefill_chunk, r.prefix_reused > 0));
+            };
+            const bool cur_vis_class = vis_class(r.prefill_done, r.prefill_done + chunk);
             const int pf_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
                 engine->cluster.sp_prefill_enabled() && chunk >= 64)
                 ? ExternalEngramStore::prefetch_split(
-                    chunk, engine->tp4_runtime.glp_blocks_pingpong() || cur_vis_overlap) : 0;
+                    chunk, engine->tp4_runtime.glp_blocks_pingpong() || cur_vis_class) : 0;
             engine->engram_store.start_prefetch_for_batch(
                 slot_ids.data(), token_ids.data(), positions.data(), chunk, pf_pp_ma > 0, pf_pp_ma);
             ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
@@ -394,11 +402,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int32_t rem_after = static_cast<int32_t>(r.prompt.size()) - next_pos0;
                 const int next_chunk = std::min(rem_after, engine->max_prefill_chunk);
                 if (next_chunk >= 128) {
-                    const bool next_vis_overlap = vis_overlaps(next_pos0, next_pos0 + next_chunk);
+                    const bool next_vis_class = vis_class(next_pos0, next_pos0 + next_chunk);
                     const int next_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
                         engine->cluster.sp_prefill_enabled())
                         ? ExternalEngramStore::prefetch_split(
-                            next_chunk, engine->tp4_runtime.glp_blocks_pingpong() || next_vis_overlap) : 0;
+                            next_chunk, engine->tp4_runtime.glp_blocks_pingpong() || next_vis_class) : 0;
                     const bool next_pp_ab = next_pp_ma > 0;
                     la_hdr.slot_id = r.slot_id;
                     la_hdr.pos0 = next_pos0;
@@ -447,17 +455,20 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     engine->tp4_runtime.set_next_vision_inject(&chunk_vis_desc);
                 }
             }
+            const bool force_vis_class = cur_vis_class && chunk_vis_desc.num_embeds == 0u;
+            engine->tp4_runtime.set_next_vision_class(force_vis_class);
 
             if (engine->cluster.is_active()) {
                 auto tb = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (!engine->cluster.broadcast_forward(
                         slot_ids.data(), token_ids.data(), positions.data(), sps.data(), chunk,
-                        prefill_fwd_flags, prompt_total_len,
+                        prefill_fwd_flags | (force_vis_class ? kFwdFlagVisionClass : 0u), prompt_total_len,
                         nullptr, nullptr, 0, nullptr,
                         la_tok_ptr ? &la_hdr : nullptr,
                         la_tok_ptr,
                         chunk_vis_seq)) {
                     engine->tp4_runtime.set_next_vision_inject(nullptr);
+                    engine->tp4_runtime.set_next_vision_class(false);
                     return DS41_ERR_INTERNAL;
                 }
                 if (pf_prof) pf_prof->ctrl_bcast_ms += StepProfileStats::ms_since(tb);
@@ -514,7 +525,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
             // Provenance also drives the checkpoint exactness gate: track it whenever parking is on.
-            if ((engine->prefix_resume_level > 0 || engine->prefix_park_enabled) && !r.has_vision && r.slot_id >= 0 &&
+            if ((engine->prefix_resume_level > 0 || engine->prefix_park_enabled) && !r.vision_no_park && r.slot_id >= 0 &&
                 static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
                 engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
                     r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
@@ -537,7 +548,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (r.prefill_done >= static_cast<int32_t>(r.prompt.size())) {
                 just_prefilled.insert(sl.request_id);
                 const int32_t prompt_sz = static_cast<int32_t>(r.prompt.size());
-                if (!r.has_vision && engine->prefix_park_enabled &&
+                if (!r.vision_no_park && engine->prefix_park_enabled &&
                     ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(
                         prompt_sz, engine->parked_mgr.min_prefix_tokens()) &&
                     r.prompt_ckpt_len != prompt_sz) {
@@ -736,7 +747,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (r.prefill_done >= static_cast<int32_t>(r.prompt.size())) {
                 just_prefilled.insert(pm.request_id);
                 const int32_t prompt_sz = static_cast<int32_t>(r.prompt.size());
-                if (!r.has_vision && engine->prefix_park_enabled &&
+                if (!r.vision_no_park && engine->prefix_park_enabled &&
                     ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(
                         prompt_sz, engine->parked_mgr.min_prefix_tokens()) &&
                     r.prompt_ckpt_len != prompt_sz) {
@@ -785,7 +796,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             auto it = engine->reqs.find(id);
             if (it == engine->reqs.end()) continue;
             auto& r = it->second;
-            if (r.has_vision) {
+            if (r.vision_no_park) {
                 r.pending_prompt_ckpt = false;
                 continue;
             }

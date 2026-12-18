@@ -78,6 +78,23 @@ Images must be inline base64 PNG or JPEG. Remote and file URLs are rejected to p
 
 Resizing uses a pure-Rust version of PIL's separable antialiased bicubic algorithm, equivalent to `PIL.ImageOps.pad(..., method=Image.Resampling.BICUBIC, color=(127, 127, 127))`. Output stays within 1 LSB of PIL (`91.69 dB` PSNR).
 
+## Prefix reuse and feature cache
+
+An agent that adds, replaces or removes a screenshot keeps the cached text before it (`DS41_PREFIX_XMODAL`, default `1`).
+
+**What is matched.** Every image row has the same placeholder token, so token IDs alone do not identify an image. Each cached prefix also keeps its image spans: position, length, grid and a SHA-256 over the source bytes, the preprocessing version and the vision weights identity. Reuse stops before the first image that differs on either side. The same picture in another file encoding counts as a different image.
+
+**Exactness.** The [exactness rule](running.md#exactness-rule) still decides what is reused. Images add two points:
+
+- *Reused rows.* A prefill chunk with an image never uses the dual-microbatch ping-pong path, so its text rows run in another dispatch class than in a text chunk. Reuse therefore also stops at the first 16K cold chunk that holds an image in only one of the two prompts (`cap=vision_chunk_class`). With a GLP vector that steers an encoder layer, ping-pong is off for every chunk, both kinds run the same kernels, and this cap does not apply (`class_rule=0`).
+- *Recomputed rows.* If the image of a cold chunk lies inside the reused prefix, the replayed rest of that chunk still runs as a vision chunk on all ranks, with no image row.
+
+`bias_vl` and the Engram image mask are per row, and the Engram lookback depends on token history only, so they do not affect other rows.
+
+**Feature cache.** `ds41-serve` on rank 0 keeps the encoder output of recent images in RAM and copies those bytes back instead of decoding and encoding again. Limits: `DS41_VISION_CACHE_MIB` and memory pressure ([tuning.md](tuning.md)). An image that lies entirely inside the reused prefix is neither decoded, encoded nor sent to the other ranks.
+
+**Observability.** One engine log line per image request: `prefix_images req=... images= skipped= cached= encoded= reused= cap=`. `/metrics`: `ds41_vision_images_total{result="skipped|cached|encoded"}`, `ds41_vision_cache_bytes`, `ds41_vision_cache_images`, `ds41_vision_cache_evictions_total`, `ds41_vision_late_decodes_total`.
+
 ## Guardrails & Limits
 
 | Limit | Value | Enforced by |
@@ -91,6 +108,6 @@ Resizing uses a pure-Rust version of PIL's separable antialiased bicubic algorit
 | Outstanding vision buffers | `256 MiB` total | Frontend + engine |
 | Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding |
 
-Requests with images are never parked in the prefix cache, so image embeddings cannot leak into text-only prefixes.
+Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 
 See the [architecture spec](vision_1214_spec.md) for tensor shapes and encoder math, and [quality.md](quality.md#3-opt-in-feature-contracts-v070) for the verification contract.

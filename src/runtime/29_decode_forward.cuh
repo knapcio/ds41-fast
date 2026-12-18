@@ -292,12 +292,21 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (vision_enabled_) {
         active_vis = pending_vision_inject_;
         pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
+        const bool force_class = pending_vision_class_;
+        pending_vision_class_ = false;
         if (active_vis.num_embeds > 0u) {
             if (!ds41::vision::plan_chunk_vision_injection(
                     token_ids, positions, M, active_vis, /*require_device_ptr=*/true, vis_plan, err_out)) {
                 return false;
             }
             vis_chunk_active_ = !vis_plan.empty();
+            vis_scope_guard.rt = this;
+        }
+        if (force_class && !vis_chunk_active_) {
+            // DS41_PREFIX_XMODAL: the cold chunk of these rows holds an image that is already in
+            // the reused prefix. Same dispatch as that chunk, no image row in this one.
+            vis_plan.row_image_mask.assign(static_cast<size_t>(M), 0u);
+            vis_chunk_active_ = true;
             vis_scope_guard.rt = this;
         }
     }
@@ -1575,20 +1584,23 @@ bool Ds41Tp4Runtime::forward_tokens(
                 }
                 vis_buf_cap_ = new_cap;
             }
-            if (!check_cuda(cudaMemcpyAsync(d_vis_chunk_rows_, vis_plan.chunk_rows.data(),
-                                            static_cast<size_t>(K_vis) * sizeof(uint32_t),
-                                            cudaMemcpyHostToDevice, stream_), "H2D vis_chunk_rows", err_out) ||
-                !check_cuda(cudaMemcpyAsync(d_vis_embed_idx_, vis_plan.embed_indices.data(),
-                                            static_cast<size_t>(K_vis) * sizeof(uint32_t),
-                                            cudaMemcpyHostToDevice, stream_), "H2D vis_embed_idx", err_out) ||
+            if ((K_vis > 0 &&
+                 (!check_cuda(cudaMemcpyAsync(d_vis_chunk_rows_, vis_plan.chunk_rows.data(),
+                                              static_cast<size_t>(K_vis) * sizeof(uint32_t),
+                                              cudaMemcpyHostToDevice, stream_), "H2D vis_chunk_rows", err_out) ||
+                  !check_cuda(cudaMemcpyAsync(d_vis_embed_idx_, vis_plan.embed_indices.data(),
+                                              static_cast<size_t>(K_vis) * sizeof(uint32_t),
+                                              cudaMemcpyHostToDevice, stream_), "H2D vis_embed_idx", err_out))) ||
                 !check_cuda(cudaMemcpyAsync(d_vis_row_mask_, vis_plan.row_image_mask.data(),
                                             static_cast<size_t>(M) * sizeof(uint8_t),
                                             cudaMemcpyHostToDevice, stream_), "H2D vis_row_mask", err_out)) {
                 return false;
             }
-            rt_vision_inject_mhc_kernel<<<dim3((kHiddenSize + 255) / 256, K_vis), 256, 0, stream_>>>(
-                static_cast<const __nv_bfloat16*>(active_vis.d_embeds_bf16),
-                d_vis_chunk_rows_, d_vis_embed_idx_, d_h4_a_, K_vis, kHiddenSize);
+            if (K_vis > 0) {
+                rt_vision_inject_mhc_kernel<<<dim3((kHiddenSize + 255) / 256, K_vis), 256, 0, stream_>>>(
+                    static_cast<const __nv_bfloat16*>(active_vis.d_embeds_bf16),
+                    d_vis_chunk_rows_, d_vis_embed_idx_, d_h4_a_, K_vis, kHiddenSize);
+            }
         }
     }
 

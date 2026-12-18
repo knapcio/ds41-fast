@@ -19,8 +19,18 @@ Faster single-stream decode: L2 prefetch in every decode wait window.
 
 TP4 numbers: TODO
 
+### Vision: Prefix Reuse Across Image and Text Turns
+
+- **Cross-modal prefix reuse (`DS41_PREFIX_XMODAL`, default `1`):** with `--vision`, adding, replacing or removing a screenshot no longer discards the cached text history. Cached prefixes keep the position, length, grid and source SHA-256 of their images; reuse ends before the first image that differs on either side, and at the first cold prefill chunk whose dispatch class changes because only one prompt has an image in it. Replayed rows run in the class of their cold chunk. Image requests are now parked like text requests.
+- **Image feature cache (`DS41_VISION_CACHE_MIB`, default `256`):** rank 0 keeps encoder output in RAM, so a repeated image skips decode and ViT. It uses only `MemAvailable` above `DS41_VISION_CACHE_RESERVE_MIB` and shrinks under pressure. Images entirely inside the reused prefix are not decoded, encoded or broadcast.
+- New optional library entry point `ds41_engine_submit_images`. `ds41-serve` and older libraries still work together (without the feature cache). All four ranks need the same library: the prefix protocol version is 6.
+- Ideas adopted from [dsgb10](CREDITS.md) by Jason (`@jasonchen18616`): image marks next to token IDs with a reuse cap before the first mismatch, the content-keyed feature cache, and resolving pixels only after the restart point is known.
+
+TP4 numbers: TODO
+
 ### Tests
 
+- `test_prefix_image_host` (also under ASan) covers image matching, both reuse caps, the checkpoint gate with images, and a fuzz of add/replace/remove conversations against a row-level model of the cold run. `cargo test` covers the feature cache (exact bytes, LRU, memory pressure), SHA-256, and add/replace/remove through the HTTP handler.
 - `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
 
 ## v0.7.8 — 2026-12-18

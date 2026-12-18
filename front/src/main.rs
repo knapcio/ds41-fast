@@ -1,8 +1,10 @@
 mod dsml_parser;
 mod encoding1214;
 mod ffi;
+mod sha256;
 mod tokenizer1214;
 mod vision;
+mod vision_cache;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -646,7 +648,7 @@ fn parse_image_block_to_prepared(item: &JsonVal) -> Result<vision::PreparedImage
         }
         other => return Err(format!("unsupported image block type '{other}'")),
     };
-    vision::prepare_image_from_bytes(&raw_bytes)
+    vision::resolve_image(raw_bytes, vision_cache::global())
 }
 
 fn parse_content_blocks_with_images(
@@ -1411,7 +1413,54 @@ type StepResult = Result<StepBatch, i32>;
 
 /// Admission result sent back by the driver thread: the engine status plus, on success, the
 /// prefix-cache outcome read right after submit (before any step can finish the request).
-type SubmitReply = (i32, Option<ffi::Ds41PrefixInfo>);
+/// The prompt and images come back too: for a retry with the pixels the engine asked for, and so
+/// that the HTTP thread, not the driver, stores features and frees the buffers.
+struct SubmitReply {
+    rc: i32,
+    prefix: Option<ffi::Ds41PrefixInfo>,
+    prompt_ids: Vec<i32>,
+    images: Vec<vision::PreparedImage>,
+}
+
+impl SubmitReply {
+    fn failed(rc: i32, job: &mut SubmitJob) -> Self {
+        Self { rc, prefix: None, prompt_ids: std::mem::take(&mut job.prompt_ids), images: std::mem::take(&mut job.images) }
+    }
+}
+
+/// One engine submit, text or images (through `ds41_engine_submit_images` if the library has it).
+fn engine_submit(
+    engine: &ffi::LoadedEngine,
+    params: &ffi::Ds41ReqParams,
+    prompt_ids: &[i32],
+    images: &mut [vision::PreparedImage],
+) -> i32 {
+    if images.is_empty() {
+        return engine.submit(params, prompt_ids);
+    }
+    if engine.supports_image_refs() {
+        let verify = vision_cache::global().verify();
+        let mut refs: Vec<ffi::Ds41ImageRef> = images.iter_mut().map(|i| i.to_ref(verify)).collect();
+        let rc = engine.submit_images(params, prompt_ids, &mut refs);
+        for (img, r) in images.iter_mut().zip(&refs) {
+            img.result = r.result;
+        }
+        return rc;
+    }
+    let c_imgs: Vec<ffi::Ds41ImageInput> = images
+        .iter()
+        .map(|img| ffi::Ds41ImageInput {
+            patches_f32: img.patches_f32.as_ptr(),
+            n_vit_h: img.n_vit_h,
+            n_vit_w: img.n_vit_w,
+            n_llm_h: img.n_llm_h,
+            n_llm_w: img.n_llm_w,
+            span_start: img.span_start,
+            span_len: img.span_tokens,
+        })
+        .collect();
+    engine.submit_vl(params, prompt_ids, &c_imgs)
+}
 
 struct SubmitJob {
     params: ffi::Ds41ReqParams,
@@ -1756,6 +1805,19 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>), i32> {
+        vision::submit_resolving(vision_cache::global(), prompt_ids, images, |prompt_ids, images| {
+            let (rx, reply) = self.submit_once(params, prompt_ids, images);
+            (reply.rc, (rx, reply.prefix), reply.prompt_ids, reply.images)
+        })
+    }
+
+    fn submit_once(
+        &self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+    ) -> (Receiver<StepResult>, SubmitReply) {
+        let lost = || SubmitReply { rc: -6, prefix: None, prompt_ids: Vec::new(), images: Vec::new() };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
         let job = SubmitJob {
@@ -1770,7 +1832,7 @@ impl EngineDriver {
             let queue = &self.inbox;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutdown {
-                return Err(-6);
+                return (tok_rx, lost());
             }
             guard.submits.push_back(job);
             self.queued_submits
@@ -1778,11 +1840,8 @@ impl EngineDriver {
             queue.pending.store(true, Ordering::Release);
             queue.wake.notify_one();
         }
-        match reply_rx.recv() {
-            Ok((ffi::DS41_OK, prefix)) => Ok((tok_rx, prefix)),
-            Ok((rc, _)) => Err(rc),
-            Err(_) => Err(-6),
-        }
+        let reply = reply_rx.recv().unwrap_or_else(|_| lost());
+        (tok_rx, reply)
     }
 
     fn cancel(&self, req_id: u64) {
@@ -1948,8 +2007,9 @@ fn driver_loop(
         };
 
         if pending.shutdown {
-            for job in pending.submits {
-                let _ = job.reply_rc.send((-6, None));
+            for mut job in pending.submits {
+                let reply = SubmitReply::failed(-6, &mut job);
+                let _ = job.reply_rc.send(reply);
             }
             for (req_id, tx) in active_senders.drain() {
                 let _ = engine.cancel(req_id);
@@ -1991,31 +2051,15 @@ fn driver_loop(
         }
 
         // 2. Drain ALL queued submits together before stepping
-        for job in pending_submits {
+        for mut job in pending_submits {
             if let Some(frc) = faulted_rc {
-                let _ = job.reply_rc.send((frc, None));
+                let reply = SubmitReply::failed(frc, &mut job);
+                let _ = job.reply_rc.send(reply);
                 continue;
             }
             let req_id = job.params.request_id;
             let timing = job.queued_at.filter(|_| solo).map(|queued| (queued, Instant::now()));
-            let rc = if job.images.is_empty() {
-                engine.submit(&job.params, &job.prompt_ids)
-            } else {
-                let c_imgs: Vec<ffi::Ds41ImageInput> = job
-                    .images
-                    .iter()
-                    .map(|img| ffi::Ds41ImageInput {
-                        patches_f32: img.patches_f32.as_ptr(),
-                        n_vit_h: img.n_vit_h,
-                        n_vit_w: img.n_vit_w,
-                        n_llm_h: img.n_llm_h,
-                        n_llm_w: img.n_llm_w,
-                        span_start: img.span_start,
-                        span_len: img.span_tokens,
-                    })
-                    .collect();
-                engine.submit_vl(&job.params, &job.prompt_ids, &c_imgs)
-            };
+            let rc = engine_submit(&engine, &job.params, &job.prompt_ids, &mut job.images);
             let mut prefix = None;
             if rc == ffi::DS41_OK {
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
@@ -2023,7 +2067,7 @@ fn driver_loop(
                 slot_membership_changed = true;
                 prefix = engine.prefix_info(req_id);
             }
-            let _ = job.reply_rc.send((rc, prefix));
+            let _ = job.reply_rc.send(SubmitReply { rc, prefix, prompt_ids: job.prompt_ids, images: job.images });
         }
 
         // 3. Execute ONE lockstep engine.step() if any request or cancel-reap is active
@@ -2397,33 +2441,16 @@ impl EngineBackend for ffi::LoadedEngine {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<StepRecv<'a>, i32> {
-        let rc = if images.is_empty() {
-            self.submit(params, &prompt_ids)
-        } else {
-            let c_imgs: Vec<ffi::Ds41ImageInput> = images
-                .iter()
-                .map(|img| ffi::Ds41ImageInput {
-                    patches_f32: img.patches_f32.as_ptr(),
-                    n_vit_h: img.n_vit_h,
-                    n_vit_w: img.n_vit_w,
-                    n_llm_h: img.n_llm_h,
-                    n_llm_w: img.n_llm_w,
-                    span_start: img.span_start,
-                    span_len: img.span_tokens,
-                })
-                .collect();
-            self.submit_vl(params, &prompt_ids, &c_imgs)
-        };
-        if rc == ffi::DS41_OK {
-            Ok(StepRecv::Direct {
-                engine: self,
-                req_id: params.request_id,
-                finished: false,
-                prefix: self.prefix_info(params.request_id),
-            })
-        } else {
-            Err(rc)
-        }
+        vision::submit_resolving(vision_cache::global(), prompt_ids, images, |prompt_ids, mut images| {
+            let rc = engine_submit(self, params, &prompt_ids, &mut images);
+            (rc, (), prompt_ids, images)
+        })?;
+        Ok(StepRecv::Direct {
+            engine: self,
+            req_id: params.request_id,
+            finished: false,
+            prefix: self.prefix_info(params.request_id),
+        })
     }
 
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
@@ -4653,6 +4680,9 @@ fn handle_http_with_backend<B: EngineBackend>(
             if let Some(ps) = backend.prefix_stats_snapshot() {
                 body.push_str(&format_prefix_prometheus(&ps));
             }
+            if vision_cache::global().is_active() {
+                body.push_str(&vision_cache::global().prometheus());
+            }
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -5269,6 +5299,19 @@ fn main() {
     if let Err(err) = check_live_serving_allowed(&info, &cli.lib_path, cli.allow_scaffold) {
         eprintln!("ds41-serve: {err}");
         std::process::exit(2);
+    }
+
+    if info.vision_active != 0 && engine.supports_image_refs() {
+        // One engine per process, so its packs name the vision weights for the cache key.
+        let env_pack = std::env::var("DS41_VISION_PACK").unwrap_or_default();
+        let weights = format!(
+            "{:016x}|{}|{}|{}",
+            info.startup_digest,
+            cli.pack_path.as_deref().unwrap_or(""),
+            cli.vision_pack.as_deref().unwrap_or(""),
+            env_pack
+        );
+        vision_cache::activate_global(weights.as_bytes());
     }
 
     let tokenizer = Arc::new(match &cli.tokenizer {
@@ -7764,6 +7807,141 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         b64
     }
 
+    /// A data URL whose source bytes differ per `tag` (trailing bytes after IEND are ignored by the
+    /// decoder), so every tag is another source with the same grid.
+    fn tagged_png_url(tag: &str) -> String {
+        let mut raw = vision::decode_base64(&tiny_valid_png_base64()).unwrap();
+        raw.extend_from_slice(tag.as_bytes());
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for ch in raw.chunks(3) {
+            let n = (ch[0] as u32) << 16 | (*ch.get(1).unwrap_or(&0) as u32) << 8 | *ch.get(2).unwrap_or(&0) as u32;
+            for k in 0..4 {
+                b64.push(if k <= ch.len() { TBL[((n >> (18 - 6 * k)) & 63) as usize] as char } else { '=' });
+            }
+        }
+        format!("data:image/png;base64,{b64}")
+    }
+
+    fn vl_body(parts: &[(&str, Option<&str>)]) -> String {
+        let blocks: Vec<String> = parts
+            .iter()
+            .flat_map(|(text, url)| {
+                let mut v = vec![format!(r#"{{"type":"text","text":"{text}"}}"#)];
+                if let Some(u) = url {
+                    v.push(format!(r#"{{"type":"image_url","image_url":{{"url":"{u}"}}}}"#));
+                }
+                v
+            })
+            .collect();
+        format!(
+            r#"{{"model":"m","max_tokens":4,"temperature":0,"messages":[{{"role":"user","content":[{}]}}]}}"#,
+            blocks.join(",")
+        )
+    }
+
+    fn cached_tokens_of(resp: &str) -> u64 {
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let root = parse_json(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        root.get("usage")
+            .and_then(|u| u.get("prompt_tokens_details"))
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(JsonVal::as_f64)
+            .unwrap() as u64
+    }
+
+    /// Text history -> add a screenshot -> replace -> remove, through the HTTP handler, the real
+    /// driver and the mock library (which checks cached rows against its own encoder output).
+    #[test]
+    fn test_cross_modal_prefix_and_feature_cache_e2e() {
+        let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
+        let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
+        assert!(engine.supports_image_refs());
+        let cache = vision_cache::global();
+        cache.activate(b"test-weights");
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        let tok = default_fallback_tokenizer();
+        let run = |parts: &[(&str, Option<&str>)]| {
+            cached_tokens_of(&handle_chat_completions(&driver, tok, &vl_body(parts), &|| false))
+        };
+        let (a, b) = (tagged_png_url("xmodal-a"), tagged_png_url("xmodal-b"));
+        let id = |u: &str| cache.source_id(&vision::parse_data_image_url(u).unwrap());
+        let hist = "a long text history that every request below shares";
+
+        assert_eq!(run(&[(hist, None)]), 0);
+        assert!(matches!(cache.lookup(&id(&a)), vision_cache::Lookup::Unknown));
+        let added = run(&[(hist, Some(&a)), ("look", None)]);
+        assert!(added > 20, "text parent reused up to the image: {added}");
+        let held = match cache.lookup(&id(&a)) {
+            vision_cache::Lookup::Hit(g, f) => {
+                assert_eq!((g.span_tokens, f.bytes()), (184, 184 * 10240));
+                f.as_slice().to_vec()
+            }
+            _ => panic!("encoder output must be cached"),
+        };
+        // Same placeholders, other bytes: nothing at or after the image may be reused.
+        let replaced = run(&[(hist, Some(&b)), ("look", None)]);
+        assert!(replaced >= added && replaced < added + 8, "{replaced} vs {added}"); // = image start
+        // Back to the first image: features come from the cache (the mock verifies the bytes).
+        assert_eq!(run(&[(hist, Some(&a)), ("look", None)]), replaced);
+        // Same image, longer conversation: the image is inside the reused prefix.
+        let grown = run(&[(hist, Some(&a)), ("look again", None)]);
+        assert!(grown >= replaced + 184, "{grown} vs {replaced}");
+        // Removed again: capped at the image.
+        let removed = run(&[(hist, None), ("look", None)]);
+        assert!(removed <= replaced, "{removed}");
+        match cache.lookup(&id(&a)) {
+            vision_cache::Lookup::Hit(_, f) => assert_eq!(f.as_slice(), held),
+            _ => panic!("still cached"),
+        }
+        driver.shutdown();
+    }
+
+    /// A known image without cached features is decoded only when the engine asks for it.
+    #[test]
+    fn test_deferred_image_decode_on_demand() {
+        let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
+        let engine = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap();
+        let cache = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None)); // no features held
+        cache.activate(b"w");
+        let raw = vision::parse_data_image_url(&tagged_png_url("deferred")).unwrap();
+        let late = |c: &vision_cache::FeatureCache| c.counters.late_decodes.load(Ordering::Relaxed);
+        let mut attempts = 0;
+        let go = |req: u64, tail: i32, attempts: &mut i32| {
+            let mut img = vision::resolve_image(raw.clone(), &cache).unwrap();
+            let deferred = img.patches_f32.is_empty();
+            img.span_start = 2;
+            let mut prompt = vec![0, 10];
+            prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+            prompt.extend([20, tail]);
+            let params = ffi::Ds41ReqParams {
+                request_id: req, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0, max_tokens: 1,
+                reasoning_effort: 0, thinking_mode: 0,
+            };
+            let rc = vision::submit_resolving(&cache, prompt, vec![img], |p, mut imgs| {
+                *attempts += 1;
+                let rc = engine_submit(&engine, &params, &p, &mut imgs);
+                (rc, (), p, imgs)
+            });
+            assert_eq!(rc, Ok(()));
+            deferred
+        };
+        assert!(!go(1, 30, &mut attempts), "first time: decoded up front");
+        assert_eq!((attempts, late(&cache)), (1, 0));
+        assert!(go(2, 31, &mut attempts), "known image, inside the reused prefix: never decoded");
+        assert_eq!((attempts, late(&cache)), (2, 0));
+        assert_eq!(cache.counters.skipped.load(Ordering::Relaxed), 1);
+        // The parked prefix is gone: the engine asks, the image is decoded, the retry is admitted.
+        let params = ffi::Ds41ReqParams {
+            request_id: 3, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0, max_tokens: 1,
+            reasoning_effort: 0, thinking_mode: 0,
+        };
+        assert_eq!(engine.submit(&params, &[7, 7, 7]), ffi::DS41_OK);
+        assert!(go(4, 32, &mut attempts));
+        assert_eq!((attempts, late(&cache)), (4, 1));
+        assert_eq!(cache.held_bytes(), 0);
+    }
+
     #[test]
     fn test_v07_vision_decode_grid_encoding_and_http_e2e() {
         let png_b64 = tiny_valid_png_base64();
@@ -9537,7 +9715,7 @@ sys.stdout.buffer.write(out.tobytes())
             driver.inbox.pending.store(true, Ordering::Release);
             driver.inbox.wake.notify_one();
         }
-        let (rc, _prefix) = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let rc = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap().rc;
         assert_eq!(rc, ffi::DS41_OK, "resend must be admitted after the cancelled slot is reaped");
         if let StepRecv::Driver { finished, .. } = &mut first {
             *finished = true; // already cancelled through the inbox

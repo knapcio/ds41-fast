@@ -539,6 +539,9 @@ inline bool reset_slot_local_locked(ds41_engine_t* engine, int32_t slot_id) {
     if (static_cast<size_t>(slot_id) < engine->slot_resume_prov.size()) {
         engine->slot_resume_prov[static_cast<size_t>(slot_id)].reset();
     }
+    if (static_cast<size_t>(slot_id) < engine->slot_images.size()) {
+        engine->slot_images[static_cast<size_t>(slot_id)].clear();
+    }
     engine->slot_in_use[static_cast<size_t>(slot_id)] = 0u;
     return true;
 }
@@ -989,6 +992,9 @@ inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slo
     engine->slot_history[static_cast<size_t>(slot_id)].clear();
     if (static_cast<size_t>(slot_id) < engine->slot_resume_prov.size()) {
         engine->slot_resume_prov[static_cast<size_t>(slot_id)].reset();
+    }
+    if (static_cast<size_t>(slot_id) < engine->slot_images.size()) {
+        engine->slot_images[static_cast<size_t>(slot_id)].clear();
     }
     engine->slot_in_use[static_cast<size_t>(slot_id)] = 0u;
     return true;

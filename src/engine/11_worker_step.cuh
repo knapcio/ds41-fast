@@ -492,6 +492,15 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 engine->tp4_runtime.set_next_vision_inject(nullptr);
                 return DS41_ERR_INTERNAL;
             }
+            const bool vision_class = expected_vis_seq != 0u || (fwd_flags & kFwdFlagVisionClass) != 0u;
+            if ((fwd_flags & kFwdFlagVisionClass) != 0u) {
+                if (!engine->vision_enabled || expected_vis_seq != 0u) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u FATAL: invalid vision-class CMD_FORWARD\n",
+                                 engine->cfg.rank);
+                    return DS41_ERR_INTERNAL;
+                }
+                engine->tp4_runtime.set_next_vision_class(true);
+            }
 
             record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), M);
             if (engine->use_tp4_runtime) {
@@ -505,7 +514,7 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                     }
                     if (contig) {
                         pp_ma = ExternalEngramStore::prefetch_split(
-                            M, engine->tp4_runtime.glp_blocks_pingpong() || expected_vis_seq != 0u);
+                            M, engine->tp4_runtime.glp_blocks_pingpong() || vision_class);
                     }
                 }
                 engine->engram_store.start_prefetch_for_batch(
