@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Multi-User Decode
+
+- **Post-arrival L2 prefetch (`DS41_L2PF_WINDOWS` bit `16`; default mask now `31`):** at 17 to 32 decode rows, the MoE AllReduce wait kernel records where each of its prefetch warps stopped. A kernel on a separate stream resumes exactly there, so nothing is read twice, and goes on with the next layer's wq_a and wq_b until 30&nbsp;µs after the arrival, while the epilogue leaves DRAM mostly idle. Only prefetch hints are issued, so output is bit-identical. `DS41_L2PF_WINDOWS=15` restores v0.7.9.
+- The idea comes from MiaAI-Lab ([`fab1e46`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks), 16&nbsp;µs of gate and shared weights after the attention collective). For our kernels that window gave no net gain on GB10, because the extra traffic slows the epilogue by as much as it saves. The MoE window does gain, so the prefetch runs there.
+
+TP4 numbers: TODO
+
 ## v0.7.9 — unreleased
 
 Faster single-stream decode: L2 prefetch in every decode wait window.
