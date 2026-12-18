@@ -58,14 +58,32 @@ The reference is DeepSeek's official `inference/model.py` and `inference/kernel.
 
 **Whole-model reference** — `tools/golden_teacher_1214.py` runs an independent 40-layer forward pass of the official math in plain PyTorch on one Spark. It supplies reference logits and routing traces. It follows the official math, except that it ranks index scores in FP32 (see above). See [tools/README.md](../tools/README.md).
 
-**End-to-end task scores** — these catch quality regressions, but they do not prove numerical parity:
-
-| Suite | Score |
-| :--- | :--- |
-| RealMark (quick) | **1,898.1&nbsp;·&nbsp;98.7%&nbsp;(A)** |
-| qeval | **72/75** |
+**End-to-end task scores** — RealMark and `qeval` ([below](#release-qualification)) catch quality regressions, but they do not prove numerical parity.
 
 The operator results are small floating-point errors, not a `0-ULP` claim against `model.py`. `0-ULP` on this page refers to internal determinism, or to comparison with stock `ds41-fast` output.
+
+## Release Qualification
+
+The [changelog](../CHANGELOG.md#documentation) lists the build behind these results.
+
+| Check | Result | Scope |
+| :--- | :--- | :--- |
+| RealMark (quick) | **1,898.1&nbsp;·&nbsp;98.7%&nbsp;(A)** | 1 lane, 3 tool-calling tasks, 21K ctx, thinking off, 33.4&nbsp;s, 0% leak |
+| qeval (75 tasks) | **72/75&nbsp;(96.0%)** | code&nbsp;24/25 · format&nbsp;7/7 · json&nbsp;6/8 · math&nbsp;14/14 · prose&nbsp;5/5 · reason&nbsp;16/16 |
+| Determinism | **PASS&nbsp;(8/8&nbsp;+&nbsp;solo=C8)** | T=0 and T=1.0 thinking on, BINV=1, byte-identical |
+| RDMA counters | **PASS&nbsp;(delta=0)** | 16/16 ConnectX-7 `packet_seq_err` counters across 4 nodes |
+| Needle retrieval | **PASS&nbsp;(2/2)** | 118,752&nbsp;tokens (14.7K&nbsp;tok/s) and 459,951&nbsp;tokens (14.4K&nbsp;tok/s) |
+| C64 isolation | **PASS&nbsp;(0&nbsp;leaks)** | 64 concurrent slots, 4.81–5.78&nbsp;GiB free RAM post-peak |
+| SSE & disconnect | **PASS** | `[DONE]` + usage, mid-stream abort reaps slot to 0 |
+
+Live checks on four Sparks, with RDMA `delta=0` on 16/16 counters in every mode:
+
+| Mode | Result | Free RAM per node |
+| :--- | :--- | ---: |
+| Default (Vision and GLP off) | **PASS&nbsp;(6/6)** `qualify`, 0&nbsp;B extra VRAM, 0 extra kernels | 5.33–6.13&nbsp;GiB |
+| `--vision` | **PASS** OpenAI PNG OCR and shapes · Anthropic JPEG in 0.69&nbsp;s · 9.5K-token context with a late PNG in 2.02&nbsp;s | 5.07–6.06&nbsp;GiB |
+| `--vision`, text-only requests | **0-ULP** match vs stock | — |
+| `--glp` | **PASS** alpha 0.0 is a 0-ULP no-op · alpha 1.0 steering active, alone and with `--vision` | 4.99–6.16&nbsp;GiB |
 
 ## 3. Opt-In Feature Contracts (`v0.7.0`)
 

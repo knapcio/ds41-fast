@@ -39,6 +39,8 @@ These are the only settings normally configured per cluster:
 
 Set any variable explicitly in `DS41_ENV=(...)` to override it.
 
+The defaults that matter most to users: prefix caching (`DS41_PREFIX_PARK`), prefix resume (`DS41_PREFIX_RESUME=2`), the fused GLP path (`DS41_GLP_FUSED`, 1–2% faster decode while a GLP vector is loaded), the decode mHC side stream (`DS41_MHC_SIDE_STREAM`), wait-window L2 prefetch (`DS41_L2PF_WINDOWS=15`, `DS41_ATTN_WINDOW_L2PF`), early decode work (`DS41_EARLY_WORK=15`) and equal drafting for concurrent requests (`DS41_B18_LEAD_CUTOFF=0`, `DS41_B18_STRAGGLER_FLOOR=1`). Set a variable to `0` to turn it off. The two drafting settings are the exception: `16` and `0.02` bring back a draft limit for requests that are ahead of the others. The tables below give the details.
+
 ### Correctness, Batch Invariance & Memory Layout
 
 | Variable | Built-in Default | Override / Notes |
