@@ -16,6 +16,11 @@
 //   side-hi+N same, graph instantiated with cudaGraphInstantiateFlagUseNodePriority
 //   side-lo   fork on a least-priority stream
 //   side-gap  side-hi, but forked right before the latency-only gap
+//   serial-P  serial, but the AR wait is fused into the PDL epilogue, launched
+//             directly after the projection (no wait kernel in between)
+//   side-P    side-hi with the PDL epilogue (fused wait) launched directly
+//             after the join's cudaStreamWaitEvent, as the C1 ring paths in
+//             06_cluster_mesh.cuh do
 //   none      no projection at all (lower bound, outputs not compared)
 // Exactness: every epilogue output of every side variant must be bitwise equal
 // to `serial`, and the arrive counter must be 0 after every replay.
@@ -72,6 +77,40 @@ __global__ void epilogue_kernel(const float* pre, const float* post, const float
     }
 }
 
+// PDL secondary with the AR wait fused in (as the production C1 epilogues):
+// griddepcontrol.wait, then the ring wait (here: until t0 + ns), then reads.
+__global__ void epilogue_wait_kernel(const unsigned long long* t0, unsigned long long ns, const float* pre,
+                                     const float* post, const float* comb, int m, float* out) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    if (threadIdx.x == 0) {
+        const unsigned long long target = *t0 + ns;
+        for (;;) {
+            unsigned long long now;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+            if (now >= target) break;
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < m * kPerRow; i += blockDim.x) {
+        const int row = i / kPerRow, j = i % kPerRow;
+        out[i] = j < 4 ? pre[row * 4 + j] : (j < 8 ? post[row * 4 + j - 4] : comb[row * 16 + j - 8]);
+    }
+}
+
+void launch_epilogue_wait_pdl(cudaStream_t s, const unsigned long long* t0, unsigned long long ns, const float* pre,
+                              const float* post, const float* comb, int m, float* out) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(1);
+    cfg.blockDim = dim3(256);
+    cfg.stream = s;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    CHECK_CUDA(cudaLaunchKernelEx(&cfg, epilogue_wait_kernel, t0, ns, pre, post, comb, m, out));
+}
+
 void launch_epilogue_pdl(cudaStream_t s, const float* pre, const float* post, const float* comb, int m, float* out) {
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(1);
@@ -93,7 +132,7 @@ template <class T> struct Buf {
     Buf& operator=(const Buf&) = delete;
 };
 
-enum class Variant { Serial, SideHi, SideHiNodePrio, SideLo, SideAtGap, None };
+enum class Variant { Serial, SideHi, SideHiNodePrio, SideLo, SideAtGap, SerialPdl, SidePdl, None };
 const char* name(Variant v) {
     switch (v) {
         case Variant::Serial: return "serial   ";
@@ -101,6 +140,8 @@ const char* name(Variant v) {
         case Variant::SideHiNodePrio: return "side-hi+N";
         case Variant::SideLo: return "side-lo  ";
         case Variant::SideAtGap: return "side-gap ";
+        case Variant::SerialPdl: return "serial-P ";
+        case Variant::SidePdl: return "side-P   ";
         case Variant::None: return "none     ";
     }
     return "?";
@@ -137,7 +178,8 @@ void build(Ctx& c, Variant v, int m, unsigned long long t_ar_ns, size_t work_poo
            unsigned long long gap_ns, bool capture = true) {
     cudaStream_t side = v == Variant::SideLo ? c.side_lo : c.side_hi;
     const bool forked = v == Variant::SideHi || v == Variant::SideHiNodePrio || v == Variant::SideLo ||
-                        v == Variant::SideAtGap;
+                        v == Variant::SideAtGap || v == Variant::SidePdl;
+    const bool fused_wait = v == Variant::SerialPdl || v == Variant::SidePdl;  // PDL right after the join
     const bool fork_late = v == Variant::SideAtGap;  // fork right before the latency-only gap
     cudaGraph_t g{};
     if (capture) CHECK_CUDA(cudaStreamBeginCapture(c.main, cudaStreamCaptureModeThreadLocal));
@@ -174,11 +216,15 @@ void build(Ctx& c, Variant v, int m, unsigned long long t_ar_ns, size_t work_poo
             if (woff + c.work_u4 > work_pool_u4) woff = 0;
         }
         signal_kernel<<<1, 1, 0, c.main>>>(c.t0.p);
-        if (v == Variant::Serial) proj(c.main);
+        if (v == Variant::Serial || v == Variant::SerialPdl) proj(c.main);
         if (forked) CHECK_CUDA(cudaStreamWaitEvent(c.main, c.ev_join, 0));  // AR-window callback
-        wait_kernel<<<1, 32, 0, c.main>>>(c.t0.p, t_ar_ns);
-        launch_epilogue_pdl(c.main, c.pre.p, c.post.p, c.comb.p, m,
-                            c.out.p + static_cast<size_t>(l) * kRowsCap * kPerRow);
+        float* out_l = c.out.p + static_cast<size_t>(l) * kRowsCap * kPerRow;
+        if (fused_wait) {
+            launch_epilogue_wait_pdl(c.main, c.t0.p, t_ar_ns, c.pre.p, c.post.p, c.comb.p, m, out_l);
+        } else {
+            wait_kernel<<<1, 32, 0, c.main>>>(c.t0.p, t_ar_ns);
+            launch_epilogue_pdl(c.main, c.pre.p, c.post.p, c.comb.p, m, out_l);
+        }
     }
     CHECK_CUDA(cudaGetLastError());
     if (!capture) return;
@@ -322,7 +368,7 @@ int main(int argc, char** argv) {
     std::printf("80 sublayers/graph, work %zu MB/sublayer in %d kernels, gap %llu us, priorities least=%d greatest=%d\n",
                 work_mb, kWorkKernels, gap_us, least, greatest);
     const Variant variants[] = {Variant::Serial, Variant::SideHi, Variant::SideHiNodePrio, Variant::SideLo,
-                                Variant::SideAtGap, Variant::None};
+                                Variant::SideAtGap, Variant::SerialPdl, Variant::SidePdl, Variant::None};
     int failures = 0;
     for (unsigned long long t_ar_us : {2ull, 6ull, 10ull, 14ull, 20ull}) {
         for (int m : {1, 2, 8}) {
@@ -372,7 +418,7 @@ int main(int argc, char** argv) {
         std::printf("FAILED (%d variant/shape mismatches)\n", failures);
         return 1;
     }
-    std::puts("PASS DS41_MHC_SIDE_STREAM: side-stream fork/join in graph capture, PDL epilogue after join, "
-              "0 bit diffs vs serial, counter reset");
+    std::puts("PASS DS41_MHC_SIDE_STREAM: side-stream fork/join in graph capture, PDL epilogue after join "
+              "(also launched directly after the join with the wait fused), 0 bit diffs vs serial, counter reset");
     return 0;
 }
