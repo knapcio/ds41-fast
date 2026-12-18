@@ -176,7 +176,7 @@ Verified on four Sparks with prefix caching on and `BINV=1`:
 
 | Check | Result |
 | :--- | :--- |
-| Exactness | Identical output to cold runs in 182 comparisons on a release candidate with a GLP vector loaded (cancel, retry, side request, edit, concurrent and random cases), under the [exactness rule](#exactness-rule). Without a GLP vector: TODO(final build). See also the [known limitation](#known-limitation-without-a-glp-vector) |
+| Exactness | Identical output in all 242 comparisons for each of two cache settings (the defaults, and `DS41_PREFIX_SHARE=0`), with a GLP vector loaded: cancel, retry, side request, edit, resume, concurrent and random cases, and prompts at the chunk sizes of the Engram fix, under the [exactness rule](#exactness-rule). The reference is the same build with prefix caching and Engram deduplication off (`DS41_PREFIX_PARK=0`, `DS41_ENGRAM_DEDUP_P24D=0`), so every prompt is a cold prefill. Measured on a release candidate with the same prefix-cache code. Without a GLP vector: identical output in all 158 comparisons of a smaller set (no random or resume cases), against the same kind of reference. See also the [known limitation](#known-limitation-without-a-glp-vector) |
 | Speedup | See the [timings](../README.md#multi-turn-prefix-caching) |
 | `qualify` | PASS: 8/8 at T=0, 8/8 and solo=C8 at T=1.0 |
 | Needle retrieval | PASS at 118K and 460K |

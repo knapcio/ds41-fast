@@ -37,6 +37,8 @@ Output hashes were identical (189/189 requests). Streams that start together gai
 
 ### Prefix Cache
 
+This work started from a user report about caching of large prompts.
+
 - **A cancelled request keeps its cache (`DS41_PREFIX_CANCEL_PARK`, default `1`).** After a stop, disconnect or timeout, the conversation's cached prefix stays available. A cancelled cold prefill keeps the chunks it finished, so a retry resumes from them.
 - **A cache hit no longer takes the conversation away from others (`DS41_PREFIX_SHARE`, default `1`).** The request runs in a new slot that shares the cached pages, so retries, side requests and concurrent requests over one prefix all hit.
 - **Limits:** up to `DS41_PREFIX_CHAIN_MAX` (`4`) cached states per conversation and `DS41_PREFIX_CKPT_HOST_MIB` (`256`) of host memory per rank for checkpoints. Under memory pressure the least recently used conversation is evicted first.
@@ -64,7 +66,19 @@ Output hashes were identical (189/189 requests). Streams that start together gai
   - Weights that are read next are prefetched into L2 while the GPU waits for layer 1's Engram rows (bit `4`) and between the draft and the verify pass (bit `8`).
   - `0` turns it off. Bits `1` and `2` move collectives, so all ranks must use the same value (checked at startup). See [tuning.md](docs/tuning.md#decode-kernel--pipeline-defaults).
 
-The measurements below are without early decode work. Three A/B/B/A windows on 4 nodes with the production configuration, against v0.7.8 or the same build with the prefetch off:
+Measured on 4 nodes with the production configuration and a GLP vector, v0.7.9 without early decode work against v0.7.9:
+
+| Workload | Without | v0.7.9 | Change |
+| :--- | ---: | ---: | ---: |
+| Python, T=0, 1 stream | 144.2&nbsp;tok/s | 146.2&nbsp;tok/s | +1.3% |
+| Korean prose, T=0.7, 1 stream | 75.4&nbsp;tok/s | 75.8&nbsp;tok/s | +0.5% |
+| Proof, T=1 with thinking, 1 stream | 88.9&nbsp;tok/s | 89.9&nbsp;tok/s | +1.1% |
+| 4 streams, starting 0.7&nbsp;s apart | 175.4&nbsp;tok/s | 177.5&nbsp;tok/s | +1.2% |
+| 16 streams, starting 0.7&nbsp;s apart | 305.9&nbsp;tok/s | 307.4&nbsp;tok/s | +0.5% |
+
+A single stream gains 1.0% on average (A/B/B/A). Two runs of the same build differ by 0.74%, so the gain is small but above the spread. The results with 4 and 16 streams are one run per build, so they only show that nothing got slower. Output hashes were identical in every run, also with `DS41_EARLY_WORK=0` and `15` on the same build.
+
+The L2 prefetch was measured earlier, without early decode work. Three A/B/B/A windows on 4 nodes with the production configuration, against v0.7.8 or the same build with the prefetch off:
 
 | Workload | Off | v0.7.9 | Change |
 | :--- | ---: | ---: | ---: |
@@ -76,6 +90,8 @@ The gain is close to the run-to-run spread: in one of the three windows Python w
 
 ### Documentation
 
+- **Builds behind the README figures:** the concurrency, long-context, prefix-caching and prefix-resume tables were measured on the final v0.7.9 build. The single-stream `speedbench` table, `sparkDash` prefill, RealMark, qeval and the live checks come from a release candidate without the Engram fix, the prefix-cache changes, the two concurrency defaults and early decode work. Early decode work adds about 1% to a single stream, so the candidate's single-stream figures should be slightly low.
+- The README's 16K and 64K decode figures are now the mean of 3 documents. Before, they came from one document, measured with v0.6.0 (99.0 and 100.1&nbsp;tok/s). On that same document v0.7.9 gives 97.0 and 107.7&nbsp;tok/s.
 - [quality.md](docs/quality.md#2-reference-parity) now states that sparse-attention index scores are ranked in FP32, while the official `inference/model.py` ranks them in BF16. The engine has not changed here.
 
 ### Tests
