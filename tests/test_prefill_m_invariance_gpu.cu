@@ -13,6 +13,9 @@
 // slot 0 and replays from s. Every prompt end goes through checkpoint_slot_state and
 // restore_slot_state, like a park and a checkpoint hit.
 //
+// "0:30243" runs the turns with DS41_PREFILL_PINGPONG=0 and the cold prefill with the mode of the
+// environment, so it compares single-batch with ping-pong prefill of one prompt.
+//
 // Exit 1 when a run whose chunks all have more than 1,024 rows
 // differs. Smaller chunks run other kernels and are reported only.
 //
@@ -322,14 +325,18 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
     return es;
 }
 
-int compare_turns(Rig& rig, const std::vector<int>& ends) {
+int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode) {
     std::string d0, d1, d2;
     static std::map<int, EndState> colds;
     const bool repeat = colds.empty(); // check once that the cold run repeats
     if (!colds.count(ends.back())) colds[ends.back()] = run_turns(rig, {ends.back()}, &d0);
     const EndState& cold = colds[ends.back()];
     const EndState again = repeat ? run_turns(rig, {ends.back()}, &d1) : cold;
+    const char* env = std::getenv("DS41_PREFILL_PINGPONG");
+    const std::string saved = env ? env : "";
+    if (turns_mode) setenv("DS41_PREFILL_PINGPONG", turns_mode, 1);
     const EndState got = run_turns(rig, ends, &d2);
+    if (turns_mode) setenv("DS41_PREFILL_PINGPONG", saved.c_str(), 1);
     std::printf("%s%sTURNS%s\n", d0.empty() ? "" : "COLD", d0.empty() ? "" : (d0 + "\n").c_str(), d2.c_str());
     int bad = 0;
     for (int pass = repeat ? 0 : 1; pass < 2; ++pass) {
@@ -344,16 +351,26 @@ int compare_turns(Rig& rig, const std::vector<int>& ends) {
         }
         for (int src = 0; src < ds41::kNumKvSources; ++src) {
             int n = 0, first = -1, zeros = 0;
+            std::string where;
             for (int r = 0; r < 4; ++r) {
                 const auto &a = cold.comp[r][src], &b = x.comp[r][src];
                 CHECK_TRUE(a.size() == b.size(), "compressed length");
                 for (size_t e = 0; e * 288 < a.size(); ++e)
                 {
                     bool bytes = true;
-                    if (!same_entry(&a[e * 288], &b[e * 288], &bytes)) { if (n++ == 0) first = int(e); }
+                    if (!same_entry(&a[e * 288], &b[e * 288], &bytes)) {
+                        if (n++ == 0) first = int(e);
+                        if (r == 0 && where.size() < 160) {
+                            int nibbles = 0, scales = 0;
+                            for (int i = 0; i < 256; ++i) nibbles += ((a[e * 288 + i] ^ b[e * 288 + i]) & 15) != 0, nibbles += ((a[e * 288 + i] ^ b[e * 288 + i]) >> 4) != 0;
+                            for (int i = 256; i < 288; ++i) scales += a[e * 288 + i] != b[e * 288 + i];
+                            where += " " + std::to_string(e) + "(" + std::to_string(nibbles) + "v," + std::to_string(scales) + "s)";
+                        }
+                    }
                     else zeros += !bytes;
                 }
             }
+            if (n) std::printf("  source %d: %d entries over 4 ranks, rank 0 (values, scales):%s\n", src, n, where.c_str());
             if (zeros) std::printf("  source %d: %d entries differ only in the sign of zero\n", src, zeros);
             if (n) layers += " comp" + std::to_string(src) + ":" + std::to_string(n) + "@" + std::to_string(first);
         }
@@ -395,8 +412,10 @@ int main(int argc, char** argv) {
     int bad = 0;
     for (int a = 1; a < argc; ++a) {
         std::vector<int> ends;
-        for (const char* p = argv[a]; *p;) { ends.push_back(std::atoi(p)); while (*p && *p++ != ',') {} }
-        bad += compare_turns(rig, ends);
+        const char* colon = std::strchr(argv[a], ':');
+        const std::string mode = colon ? std::string(argv[a], size_t(colon - argv[a])) : "";
+        for (const char* p = colon ? colon + 1 : argv[a]; *p;) { ends.push_back(std::atoi(p)); while (*p && *p++ != ',') {} }
+        bad += compare_turns(rig, ends, colon ? mode.c_str() : nullptr);
     }
     std::printf("%s\n", bad ? "FAILED: a continuation above 1,024 rows differs from a cold prefill" : "PASSED");
     return bad ? 1 : 0;
