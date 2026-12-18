@@ -1420,11 +1420,31 @@ public:
         vision_enabled_ = en;
         if (!en) {
             pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
+            pending_vision_class_ = false;
             vis_chunk_active_ = false;
         }
     }
     bool vision_enabled() const noexcept { return vision_enabled_; }
     bool has_pending_vision_inject() const noexcept { return pending_vision_inject_.num_embeds > 0u; }
+
+    // DS41_PREFIX_XMODAL: run the next forward_tokens() as a vision chunk even if it has no image
+    // row (all-zero row mask): a replay chunk whose cold chunk holds an image that lies in the
+    // reused prefix. One-shot, set on every rank (kFwdFlagVisionClass).
+    void set_next_vision_class(bool on) noexcept { pending_vision_class_ = on && vision_enabled_; }
+
+    // Does an image row change the dispatch of the OTHER rows of its prefill chunk? Yes where
+    // ping-pong may run (a vision chunk never does). No if GLP steers a layer every ping-pong span
+    // contains: forward_tokens then runs every chunk single-batch. Conservative: true when unsure.
+    bool vision_chunk_changes_dispatch() const noexcept {
+        int span_end = std::min(cfg_.end_layer, 20); // shortest pp_end_layer in forward_tokens
+        if (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer) {
+            span_end = std::min(span_end, dspark_tap_layers_[0]);
+        }
+        for (int L = cfg_.start_layer; L < span_end; ++L) {
+            if (glp_layer_active(L)) return false;
+        }
+        return true;
+    }
 
     // Verify all bound MoE layers carry exact [384] BF16 or F32 `layers.{L}.ffn.gate.bias_vl`.
     bool has_all_bias_vl() const noexcept {
@@ -3059,6 +3079,7 @@ private:
     // (0 bytes allocated and 0 kernels launched on text-only servers!)
     bool                           vision_enabled_ = false;
     ds41::vision::VisionInjectDesc pending_vision_inject_{};
+    bool                           pending_vision_class_ = false;
     uint32_t* d_vis_chunk_rows_ = nullptr;
     uint32_t* d_vis_embed_idx_  = nullptr;
     uint8_t*  d_vis_row_mask_   = nullptr;

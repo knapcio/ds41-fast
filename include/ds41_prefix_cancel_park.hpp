@@ -37,7 +37,7 @@
 //      finished prompt exposes for those chunks. Planner, cone, regime and admission rules
 //      are unchanged.
 //
-// Never parked: vision requests, validation negative controls (resume_no_park), and a resume
+// Never parked: image requests with DS41_PREFIX_XMODAL=0, validation negative controls (resume_no_park), and a resume
 // child whose write redirect is still armed (cancelled before its first replay chunk).
 // Pure C++17, host-tested (tests/test_prefix_cancel_park_host.cpp).
 // ============================================================================
@@ -68,7 +68,7 @@ struct SnapshotView {
 
 struct Inputs {
     bool    park_enabled    = false;  // DS41_PREFIX_PARK
-    bool    has_vision      = false;
+    bool    vision_no_park  = false;  // image request with DS41_PREFIX_XMODAL=0
     bool    resume_no_park  = false;  // validation negative control
     bool    resume_enabled  = false;  // DS41_PREFIX_RESUME > 0 and BINV=1
     bool    redirect_armed  = false;  // resume child before its first replay chunk
@@ -104,7 +104,7 @@ inline constexpr int32_t kMinResumeHorizon =
 inline Decision decide(const Inputs& in) {
     Decision d;
     if (!in.park_enabled) { d.reason = "park_off"; return d; }
-    if (in.has_vision) { d.reason = "vision"; return d; }
+    if (in.vision_no_park) { d.reason = "vision"; return d; }
     if (in.resume_no_park) { d.reason = "no_park"; return d; }
     if (in.redirect_armed) { d.reason = "redirect_armed"; return d; }
     if (in.cur_seq <= 0 || in.history_len < in.cur_seq) { d.reason = "no_state"; return d; }

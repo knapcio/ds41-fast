@@ -18,6 +18,14 @@ pub const DS41_ERR_ADMISSION: i32 = -3;
 pub const DS41_ERR_NOT_FOUND: i32 = -4;
 pub const DS41_ERR_OOM_FLOOR: i32 = -5;
 pub const DS41_ERR_INTERNAL: i32 = -6;
+/// `ds41_engine_submit_images`: an image outside the reused prefix has no pixel data.
+pub const DS41_ERR_IMAGE_DATA: i32 = -7;
+
+pub const DS41_IMAGE_SKIPPED: u32 = 1;
+pub const DS41_IMAGE_CACHED: u32 = 2;
+pub const DS41_IMAGE_ENCODED: u32 = 3;
+pub const DS41_IMAGE_NEEDED: u32 = 4;
+pub const DS41_IMAGE_FLAG_VERIFY: u32 = 1;
 
 #[repr(C)]
 pub struct Ds41InitCfg {
@@ -134,6 +142,25 @@ pub struct Ds41ImageInput {
     pub span_len: u32,
 }
 
+/// `ds41_image_ref_t` (optional symbol `ds41_engine_submit_images`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct Ds41ImageRef {
+    pub patches_f32: *const f32,
+    pub features_bf16: *const u16,
+    pub features_out: *mut u16,
+    pub source_id: [u8; 32],
+    pub n_vit_h: u32,
+    pub n_vit_w: u32,
+    pub n_llm_h: u32,
+    pub n_llm_w: u32,
+    pub span_start: u32,
+    pub span_len: u32,
+    pub flags: u32,
+    pub result: u32,
+}
+const _: () = assert!(std::mem::size_of::<Ds41ImageRef>() == 88);
+
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
 pub struct Ds41StepToken {
@@ -178,6 +205,14 @@ type FnSubmitVl = unsafe extern "C" fn(
     *const i32,
     usize,
     *const Ds41ImageInput,
+    usize,
+) -> i32;
+type FnSubmitImages = unsafe extern "C" fn(
+    *mut c_void,
+    *const Ds41ReqParams,
+    *const i32,
+    usize,
+    *mut Ds41ImageRef,
     usize,
 ) -> i32;
 type FnCancel = unsafe extern "C" fn(*mut c_void, u64) -> i32;
@@ -299,6 +334,7 @@ pub struct LoadedEngine {
     // Optional (resolved with dlsym, absent in older libraries).
     fn_prefix_info: Option<FnPrefixInfo>,
     fn_prefix_stats: Option<FnPrefixStats>,
+    fn_submit_images: Option<FnSubmitImages>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
     _pack_path: Option<CString>,
     _peers: Option<CString>,
@@ -402,6 +438,8 @@ impl LoadedEngine {
                 sym("ds41_engine_prefix_info").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixInfo>(p));
             let fn_prefix_stats: Option<FnPrefixStats> =
                 sym("ds41_engine_prefix_stats").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixStats>(p));
+            let fn_submit_images: Option<FnSubmitImages> =
+                sym("ds41_engine_submit_images").ok().map(|p| std::mem::transmute::<*mut c_void, FnSubmitImages>(p));
 
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
@@ -477,6 +515,7 @@ impl LoadedEngine {
                 fn_metrics,
                 fn_prefix_info,
                 fn_prefix_stats,
+                fn_submit_images,
                 _pack_path: c_pack,
                 _peers: c_peers,
                 _verbs: c_verbs,
@@ -517,6 +556,16 @@ impl LoadedEngine {
                 images.len(),
             )
         }
+    }
+
+    pub fn supports_image_refs(&self) -> bool {
+        self.fn_submit_images.is_some()
+    }
+
+    /// `ds41_engine_submit_images`; writes each `result`. Only with `supports_image_refs()`.
+    pub fn submit_images(&self, params: &Ds41ReqParams, prompt: &[i32], images: &mut [Ds41ImageRef]) -> i32 {
+        let Some(f) = self.fn_submit_images else { return DS41_ERR_INVALID_ARG };
+        unsafe { f(self.eng, params, prompt.as_ptr(), prompt.len(), images.as_mut_ptr(), images.len()) }
     }
 
     pub fn cancel(&self, req_id: u64) -> i32 {

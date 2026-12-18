@@ -151,7 +151,7 @@ static void test_decide_gates() {
     in.snap[0] = {true, false, 30000};
     REQUIRE(cp::decide(in).mode == cp::Mode::kCheckpoints);
     { auto x = in; x.park_enabled = false;   REQUIRE(!cp::decide(x).park()); }
-    { auto x = in; x.has_vision = true;      REQUIRE(!cp::decide(x).park()); }
+    { auto x = in; x.vision_no_park = true;      REQUIRE(!cp::decide(x).park()); }
     { auto x = in; x.resume_no_park = true;  REQUIRE(!cp::decide(x).park()); }
     { auto x = in; x.redirect_armed = true;  REQUIRE(!cp::decide(x).park()); }
     { auto x = in; x.history_len = 39999;    REQUIRE(!cp::decide(x).park()); }

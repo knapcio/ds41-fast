@@ -320,7 +320,8 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
 // copies a shared tail page before appending into it.
 // Version 5: a plain (consuming) CMD_ADOPT_PARKED also runs the all-rank vote, so the tag is
 // folded in whenever prefix parking is on (`park`).
-inline constexpr uint64_t kResumeProtoVersion = 5;
+// Version 6: CMD_FORWARD bit 21 (kFwdFlagVisionClass, DS41_PREFIX_XMODAL).
+inline constexpr uint64_t kResumeProtoVersion = 6;
 inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false) noexcept {
     return (level <= 0 && !share && !park)
                ? 0ULL
@@ -495,6 +496,8 @@ enum class CkptGate : uint8_t {
     kContinuationClass = 3,   // continuation would need a chunk outside the full-chunk class
     kColdFinalClass = 4,      // the cold run's final chunk of P is outside the full-chunk class
     kBadInputs = 5,
+    kImage = 6,               // an image of the prompt or the donor differs below hit (ds41_prefix_image.hpp)
+    kVisionClass = 7,         // a cold chunk below hit is a vision chunk for only one of the two prompts
 };
 
 inline const char* ckpt_gate_reason(CkptGate g) noexcept {
@@ -504,6 +507,8 @@ inline const char* ckpt_gate_reason(CkptGate g) noexcept {
         case CkptGate::kProvenance: return "provenance_below_hit";
         case CkptGate::kContinuationClass: return "small_continuation";
         case CkptGate::kColdFinalClass: return "cold_final_chunk_class";
+        case CkptGate::kImage: return "image_mismatch";
+        case CkptGate::kVisionClass: return "vision_chunk_class";
         default: return "bad_inputs";
     }
 }

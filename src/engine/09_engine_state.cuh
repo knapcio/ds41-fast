@@ -107,6 +107,10 @@ struct ds41_engine_t {
     // Requires DS41_PREFIX_PARK=1. Decisions on rank 0; provenance is rank-0 bookkeeping only.
     int32_t prefix_resume_level = 0;
     std::vector<ds41::prefix_resume::Provenance> slot_resume_prov;
+    // DS41_PREFIX_XMODAL (default 1, rank 0): image spans of the prompt each slot holds, next to
+    // slot_history (include/ds41_prefix_image.hpp). Empty for text prompts.
+    bool prefix_xmodal_enabled = ds41::prefix_image::enabled_from_env();
+    std::vector<ds41::prefix_image::Marks> slot_images;
     uint64_t prefix_resume_hits = 0;
     uint64_t prefix_resume_saved_tokens = 0;
     // DS41_PREFIX_CANCEL_PARK (default 1): a cancelled request parks whatever exact state its

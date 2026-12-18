@@ -73,6 +73,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->slot_history.resize(cfg->max_slots);
         eng->slot_checkpoints.resize(cfg->max_slots);
         eng->slot_resume_prov.assign(cfg->max_slots, ds41::prefix_resume::Provenance{});
+        eng->slot_images.resize(cfg->max_slots);
 
         if (const char* cd = std::getenv("DS41_COPY_DRAFT")) {
             eng->copy_draft_enabled = (std::atoi(cd) != 0);
@@ -184,6 +185,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         if (cfg->rank == 0 && eng->prefix_park_enabled) {
             std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_CANCEL_PARK=%d DS41_PREFIX_SHARE=%d\n",
                          eng->prefix_cancel_park_enabled ? 1 : 0, eng->prefix_share_enabled ? 1 : 0);
+            if (cfg->enable_vision != 0u) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_XMODAL=%d\n", eng->prefix_xmodal_enabled ? 1 : 0);
+            }
         }
         eng->end_early_enabled = ds41::parse_end_early_env();
         eng->early_publish_enabled = ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"));
@@ -1138,7 +1142,7 @@ static ds41_status_t ds41_engine_submit_internal(
     const ds41_req_params_t* params,
     const int32_t* prompt_tokens,
     size_t prompt_len,
-    const ds41_image_input_t* images,
+    ds41_image_ref_t* images,
     size_t num_images
 ) {
     const bool has_vision = (num_images > 0u);
@@ -1202,11 +1206,11 @@ static ds41_status_t ds41_engine_submit_internal(
 
     try {
         std::vector<uint32_t> vis_positions;
-        size_t total_vis_rows = 0u;
+        ds41::prefix_image::Marks img_marks;
         if (has_vision) {
             std::vector<ds41::vision::ImageSpanMeta> spans(num_images);
             for (size_t i = 0u; i < num_images; ++i) {
-                if (!images[i].patches_f32) return DS41_ERR_INVALID_ARG;
+                images[i].result = 0u;
                 spans[i] = {
                     images[i].n_vit_h,
                     images[i].n_vit_w,
@@ -1215,7 +1219,6 @@ static ds41_status_t ds41_engine_submit_internal(
                     images[i].span_start,
                     images[i].span_len,
                 };
-                total_vis_rows += images[i].span_len;
             }
             std::string verr;
             if (!ds41::vision::validate_vl_image_spans(prompt_tokens, prompt_len, spans.data(), spans.size(), &verr)) {
@@ -1223,13 +1226,18 @@ static ds41_status_t ds41_engine_submit_internal(
                              static_cast<unsigned long long>(params->request_id), verr.c_str());
                 return DS41_ERR_INVALID_ARG;
             }
-            vis_positions.reserve(total_vis_rows);
+            img_marks.resize(num_images);
             for (size_t i = 0u; i < num_images; ++i) {
-                for (uint32_t k = 0u; k < images[i].span_len; ++k) {
-                    vis_positions.push_back(images[i].span_start + k);
-                }
+                auto& m = img_marks[i];
+                m.start   = static_cast<int32_t>(images[i].span_start);
+                m.len     = static_cast<int32_t>(images[i].span_len);
+                m.n_vit_h = images[i].n_vit_h;
+                m.n_vit_w = images[i].n_vit_w;
+                std::memcpy(m.id.data(), images[i].source_id, m.id.size());
             }
         }
+        // DS41_PREFIX_XMODAL=0: image requests prefill cold and leave nothing behind, as before.
+        const bool prefix_ok = !has_vision || engine->prefix_xmodal_enabled;
 
         std::lock_guard<std::mutex> lk(engine->mu);
         if (engine->reqs.size() >= engine->cfg.max_slots) {
@@ -1253,11 +1261,31 @@ static ds41_status_t ds41_engine_submit_internal(
             }
         }
 
-        // Watchdog-safe aggregate vision slab & live MemAvailable admission BEFORE slot mutation or ViT encoding!
-        const size_t vis_slab_bytes = has_vision
-            ? (total_vis_rows * static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t))
-            : 0u;
-        if (has_vision && engine->use_tp4_runtime) {
+        // Images that still need rows when prefill starts at `start` (DS41_PREFIX_XMODAL: an image
+        // entirely inside the reused prefix is neither encoded nor sent).
+        auto image_needed = [&](size_t i, int32_t start) { return img_marks[i].end() > start; };
+        auto needed_vis_bytes = [&](int32_t start) {
+            size_t rows = 0u;
+            for (size_t i = 0u; i < num_images; ++i) {
+                if (image_needed(i, start)) rows += static_cast<size_t>(images[i].span_len);
+            }
+            return rows * static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
+        };
+        // Watchdog-safe aggregate vision slab & live MemAvailable admission plus a check that every
+        // needed image has pixel data. Runs before any slot mutation or ViT encoding, and again if
+        // a planned reuse fell back to an earlier start.
+        auto admit_images = [&](int32_t start) -> ds41_status_t {
+            bool have_data = true;
+            for (size_t i = 0u; i < num_images; ++i) {
+                images[i].result = 0u;
+                if (image_needed(i, start) && !images[i].patches_f32 && !images[i].features_bf16) {
+                    images[i].result = DS41_IMAGE_NEEDED;
+                    have_data = false;
+                }
+            }
+            if (!have_data) return DS41_ERR_IMAGE_DATA;
+            const size_t vis_slab_bytes = needed_vis_bytes(start);
+            if (vis_slab_bytes == 0u || !engine->use_tp4_runtime) return DS41_OK;
             uint64_t outstanding_vis_bytes = 0ULL;
             for (const auto& [_, existing] : engine->reqs) {
                 outstanding_vis_bytes += static_cast<uint64_t>(existing.vis_embeds.nbytes);
@@ -1286,16 +1314,34 @@ static ds41_status_t ds41_engine_submit_internal(
                     return DS41_ERR_OOM_FLOOR;
                 }
             }
-        }
+            return DS41_OK;
+        };
 
         // Task D: Check for exact parked-slot prefix match BEFORE any LRU eviction!
-        // Never adopt a text-only parked prefix for a VL prompt (image spans must be freshly prefilled).
+        // DS41_PREFIX_XMODAL: text and image prompts may reuse each other's prefix, up to the first
+        // differing image or vision-chunk boundary (include/ds41_prefix_image.hpp reuse_cap).
+        const bool vis_class_matters =
+            engine->use_tp4_runtime && engine->vision_enabled && engine->tp4_runtime.vision_chunk_changes_dispatch();
+        const int32_t cold_chunk = ds41::prefix_resume::long_lane_chunk(engine->max_prefill_chunk);
+        ds41::prefix_image::ReuseCap image_cap{};  // strictest cap met by the search, for the log
+        int32_t image_cap_lcp = 0;
+        auto image_reuse_cap = [&](int32_t donor_slot, int32_t common) {
+            static const ds41::prefix_image::Marks kNoImages;
+            const auto& dm = (donor_slot >= 0 && static_cast<size_t>(donor_slot) < engine->slot_images.size())
+                ? engine->slot_images[static_cast<size_t>(donor_slot)] : kNoImages;
+            const auto c = ds41::prefix_image::reuse_cap(dm, img_marks, common, cold_chunk, vis_class_matters);
+            if (c.reason != ds41::prefix_image::Cap::kNone && common > image_cap_lcp) {
+                image_cap = c;
+                image_cap_lcp = common;
+            }
+            return c;
+        };
         // Checkpoint exactness gate (include/ds41_prefix_resume.hpp checkpoint_gate): a checkpoint
         // is used only where its continuation computes every row in the same kernel class as a
         // cold prefill would; otherwise the request takes a resume plan or prefills cold.
         ds41::ParkedSlotPrefixManager::MatchResult park_match{};
         ds41::prefix_resume::CkptGateResult park_gate{};
-        if (!has_vision && engine->use_tp4_runtime && engine->prefix_park_enabled && prompt_len > 0 &&
+        if (prefix_ok && engine->use_tp4_runtime && engine->prefix_park_enabled && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             const ds41::prefix_resume::DispatchThresholds gate_disp =
                 prefix_dispatch_thresholds(engine);
@@ -1304,13 +1350,22 @@ static ds41_status_t ds41_engine_submit_internal(
             park_match = engine->parked_mgr.find_longest_match_if(
                 prompt_tokens, prompt_len,
                 [&](const ds41::ParkedSlotPrefixManager::MatchResult& m) {
+                    const auto cap = image_reuse_cap(m.slot_id, m.hit_len);
+                    if (cap.cap < m.hit_len) {
+                        if (!gated.found) {
+                            gated_reason = (cap.reason == ds41::prefix_image::Cap::kImage)
+                                ? ds41::prefix_resume::CkptGate::kImage
+                                : ds41::prefix_resume::CkptGate::kVisionClass;
+                        }
+                        return false;
+                    }
                     const ds41::prefix_resume::Provenance prov =
                         (static_cast<size_t>(m.slot_id) < engine->slot_resume_prov.size())
                             ? engine->slot_resume_prov[static_cast<size_t>(m.slot_id)]
                             : ds41::prefix_resume::Provenance{};
-                    const auto g = ds41::prefix_resume::checkpoint_gate(
+                    const auto g = ds41::prefix_image::checkpoint_gate(
                         m.ckpt_id, m.hit_len, static_cast<int32_t>(prompt_len), engine->max_prefill_chunk,
-                        prov, gate_disp);
+                        prov, gate_disp, img_marks);
                     if (g.allowed()) {
                         park_gate = g;
                         return true;
@@ -1346,7 +1401,7 @@ static ds41_status_t ds41_engine_submit_internal(
         ds41::prefix_resume::Plan resume_plan{};
         int32_t resume_donor = -1;
         bool resume_unsafe = false;
-        if (!has_vision && engine->use_tp4_runtime && engine->prefix_park_enabled &&
+        if (prefix_ok && engine->use_tp4_runtime && engine->prefix_park_enabled &&
             engine->prefix_resume_level > 0 && engine->batch_invariant_exact && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
             !(park_match.found && park_match.exact_full_prompt)) {
@@ -1358,7 +1413,7 @@ static ds41_status_t ds41_engine_submit_internal(
             for (const auto& c : cands) {
                 if (c.slot_id < 0 || static_cast<size_t>(c.slot_id) >= engine->slot_resume_prov.size()) continue;
                 pr::Inputs in{};
-                in.lcp = c.lcp;
+                in.lcp = image_reuse_cap(c.slot_id, c.lcp).cap;
                 in.prompt_len = static_cast<int32_t>(prompt_len);
                 in.donor_len = std::min<int32_t>(c.kv_tokens,
                     engine->tp4_runtime.kv_pool().slot_seq_len(c.slot_id));
@@ -1410,7 +1465,7 @@ static ds41_status_t ds41_engine_submit_internal(
                           static_cast<size_t>(park_match.hit_len);
             }
             share_plan = ds41::prefix_resume::share_plan_wanted(
-                resume_plan.found, park_match.found, has_vision, engine->prefix_share_enabled, snap_ok, hist_ok);
+                resume_plan.found, park_match.found, !prefix_ok, engine->prefix_share_enabled, snap_ok, hist_ok);
         };
         // A consuming adoption truncates the parked slot to hit_len: refuse it (cold prefill
         // instead) when a page it would release or append into is shared with another slot.
@@ -1434,6 +1489,11 @@ static ds41_status_t ds41_engine_submit_internal(
             compute_share_plan();
             drop_unsafe_consuming();
         };
+        if (has_vision) {
+            const ds41_status_t st = admit_images(
+                resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0));
+            if (st != DS41_OK) return st;
+        }
 
         // Reserve the entire declared lifetime. Primary verification is bounded
         // by remaining_tokens (root included), so rejected drafts fit inside
@@ -1726,27 +1786,69 @@ static ds41_status_t ds41_engine_submit_internal(
         } slot_guard{engine, slot_id, adopted_parked};
         resume_child_guard.release(); // slot_guard owns the resumed child from here on
 
-        // Only encode vision spans AFTER all parameter, span, slot, KV, and RAM-floor checks succeed!
+        // Only encode vision spans AFTER all parameter, span, slot, KV, and RAM-floor checks succeed,
+        // and only those that prefill still has to read.
         DeviceVisionSlab vis_slab;
-        if (has_vision && engine->use_tp4_runtime) {
-            if (!vis_slab.alloc(vis_slab_bytes)) {
-                return DS41_ERR_OOM_FLOOR;
-            }
-            size_t row_off = 0u;
+        if (has_vision) {
+            const int32_t start = resumed_parked ? resume_plan.replay_start
+                                                 : (adopted_parked ? park_match.hit_len : 0);
+            const ds41_status_t ast = admit_images(start);
+            if (ast != DS41_OK) return ast;
+            const size_t vis_slab_bytes = needed_vis_bytes(start);
+            vis_positions.reserve(vis_slab_bytes / (static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t)));
             for (size_t i = 0u; i < num_images; ++i) {
-                ds41::vision::VisionGrid1214 grid{images[i].n_vit_h, images[i].n_vit_w};
-                auto* dst = static_cast<__nv_bfloat16*>(vis_slab.ptr) + row_off * static_cast<size_t>(ds41::kHiddenSize);
-                std::string enc_err;
-                if (!engine->vision_encoder.encode_span_from_host_patches(
-                        images[i].patches_f32, grid, dst, engine->tp4_runtime.stream(),
-                        ds41::vision::VisionConfig1214{}, &enc_err)) {
-                    std::fprintf(stderr, "[ds41_engine] submit_vl encode image[%zu] failed: %s\n", i, enc_err.c_str());
+                if (!image_needed(i, start)) {
+                    images[i].result = DS41_IMAGE_SKIPPED;
+                    continue;
+                }
+                for (uint32_t k = 0u; k < images[i].span_len; ++k) vis_positions.push_back(images[i].span_start + k);
+            }
+            if (engine->use_tp4_runtime && vis_slab_bytes > 0u) {
+                if (!vis_slab.alloc(vis_slab_bytes)) return DS41_ERR_OOM_FLOOR;
+                cudaStream_t vs = engine->tp4_runtime.stream();
+                const size_t row_elems = static_cast<size_t>(ds41::kHiddenSize);
+                size_t row_off = 0u;
+                for (size_t i = 0u; i < num_images; ++i) {
+                    if (!image_needed(i, start)) continue;
+                    auto& im = images[i];
+                    auto* dst = static_cast<__nv_bfloat16*>(vis_slab.ptr) + row_off * row_elems;
+                    const size_t nbytes = static_cast<size_t>(im.span_len) * row_elems * sizeof(uint16_t);
+                    row_off += im.span_len;
+                    const bool verify = im.features_bf16 && im.patches_f32 && (im.flags & DS41_IMAGE_FLAG_VERIFY);
+                    if (im.features_bf16 && !verify) {
+                        if (cudaMemcpy(dst, im.features_bf16, nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                            return DS41_ERR_INTERNAL;
+                        }
+                        im.result = DS41_IMAGE_CACHED;
+                        continue;
+                    }
+                    ds41::vision::VisionGrid1214 grid{im.n_vit_h, im.n_vit_w};
+                    std::string enc_err;
+                    if (!engine->vision_encoder.encode_span_from_host_patches(
+                            im.patches_f32, grid, dst, vs, ds41::vision::VisionConfig1214{}, &enc_err)) {
+                        std::fprintf(stderr, "[ds41_engine] submit_vl encode image[%zu] failed: %s\n", i, enc_err.c_str());
+                        return DS41_ERR_INTERNAL;
+                    }
+                    im.result = DS41_IMAGE_ENCODED;
+                    if (im.features_out || verify) {
+                        std::vector<uint16_t> tmp;
+                        if (!im.features_out) tmp.resize(nbytes / sizeof(uint16_t));
+                        uint16_t* host = im.features_out ? im.features_out : tmp.data();
+                        if (cudaStreamSynchronize(vs) != cudaSuccess ||
+                            cudaMemcpy(host, dst, nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            return DS41_ERR_INTERNAL;
+                        }
+                        if (verify) {
+                            const bool same = std::memcmp(host, im.features_bf16, nbytes) == 0;
+                            std::fprintf(stderr, "[ds41_engine] vision_feature_verify req=%llu image=%zu rows=%u %s\n",
+                                         static_cast<unsigned long long>(params->request_id), i, im.span_len,
+                                         same ? "match" : "MISMATCH");
+                        }
+                    }
+                }
+                if (cudaStreamSynchronize(vs) != cudaSuccess) {
                     return DS41_ERR_INTERNAL;
                 }
-                row_off += images[i].span_len;
-            }
-            if (cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
-                return DS41_ERR_INTERNAL;
             }
         }
 
@@ -1826,6 +1928,26 @@ static ds41_status_t ds41_engine_submit_internal(
             r.has_vision = true;
             r.vis_embeds = std::move(vis_slab);
             r.vis_positions = std::move(vis_positions);
+            r.images = img_marks;
+            r.vision_no_park = !prefix_ok;
+        }
+        if (static_cast<size_t>(slot_id) < engine->slot_images.size()) {
+            engine->slot_images[static_cast<size_t>(slot_id)] = std::move(img_marks);
+        }
+        if (has_vision || image_cap.reason != ds41::prefix_image::Cap::kNone) {
+            size_t n_skip = 0u, n_cached = 0u, n_enc = 0u;
+            for (size_t i = 0u; i < num_images; ++i) {
+                n_skip += images[i].result == DS41_IMAGE_SKIPPED;
+                n_cached += images[i].result == DS41_IMAGE_CACHED;
+                n_enc += images[i].result == DS41_IMAGE_ENCODED;
+            }
+            std::fprintf(stderr,
+                "[ds41_engine] prefix_images req=%llu images=%zu skipped=%zu cached=%zu encoded=%zu P=%zu reused=%d "
+                "cap=%s lcp=%d cap_at=%d class_rule=%d\n",
+                static_cast<unsigned long long>(params->request_id), num_images, n_skip, n_cached, n_enc,
+                r.prompt.size(), r.prefix_reused, ds41::prefix_image::cap_name(image_cap.reason),
+                image_cap_lcp, image_cap.reason != ds41::prefix_image::Cap::kNone ? image_cap.cap : 0,
+                vis_class_matters ? 1 : 0);
         }
         {
             auto& ps = engine->prefix_stats;
@@ -1878,6 +2000,39 @@ ds41_status_t ds41_engine_submit_vl(
         if (num_images == 0u) {
             return ds41_engine_submit(engine, params, prompt_tokens, prompt_len);
         }
+        if (!images) return DS41_ERR_INVALID_ARG;
+        // No source identity on this entry point: the images never match a cached prefix.
+        std::vector<ds41_image_ref_t> refs(num_images);
+        for (size_t i = 0u; i < num_images; ++i) {
+            if (!images[i].patches_f32) return DS41_ERR_INVALID_ARG;
+            refs[i] = ds41_image_ref_t{};
+            refs[i].patches_f32 = images[i].patches_f32;
+            refs[i].n_vit_h = images[i].n_vit_h;
+            refs[i].n_vit_w = images[i].n_vit_w;
+            refs[i].n_llm_h = images[i].n_llm_h;
+            refs[i].n_llm_w = images[i].n_llm_w;
+            refs[i].span_start = images[i].span_start;
+            refs[i].span_len = images[i].span_len;
+        }
+        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, refs.data(), num_images);
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_submit_images(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    ds41_image_ref_t* images,
+    size_t num_images
+) {
+    try {
+        if (num_images == 0u) return ds41_engine_submit(engine, params, prompt_tokens, prompt_len);
+        if (!images) return DS41_ERR_INVALID_ARG;
         return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, images, num_images);
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
@@ -1914,6 +2069,7 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
             engine->tp4_runtime.set_next_vision_inject(nullptr);
             // Slots are freed below without a reset, which would clear these.
             for (int s = 0; s < ds41::kMaxSlots; ++s) engine->tp4_runtime.clear_slot_state_fault(s);
+            engine->tp4_runtime.set_next_vision_class(false);
         }
         engine->worker_staged_vis_seq = 0u;
         engine->reqs.clear();

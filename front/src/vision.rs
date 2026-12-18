@@ -4,9 +4,11 @@
 //! memory allocator via `img/decode.c`) and pure-Rust base64 + PIL-compatible
 //! antialiased bicubic resize (`ImageOps.pad(..., method=BICUBIC)`).
 
+use crate::ffi;
+use crate::vision_cache::{FeatureBuf, FeatureCache, Grid, Lookup, SourceId, FEATURE_DIM};
 use std::os::raw::{c_int, c_uchar};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub const VISION_PATCH_SIZE: u32 = 14;
 pub const VISION_PATCH_DIM: usize = 3 * 14 * 14; // 588
@@ -158,6 +160,7 @@ pub struct ImageGridPlan {
 
 #[derive(Debug)]
 pub struct PreparedImage {
+    /// Empty when `features` are cached or `raw` is kept for a decode on demand.
     pub patches_f32: Vec<f32>,
     pub n_vit_h: u32,
     pub n_vit_w: u32,
@@ -165,7 +168,159 @@ pub struct PreparedImage {
     pub n_llm_w: u32,
     pub span_tokens: u32,
     pub span_start: u32,
+    /// Identity of the pixels (vision_cache); all-zero = unknown, never matches a cached prefix.
+    pub source_id: SourceId,
+    /// Cached encoder output: the ViT is skipped.
+    pub features: Option<Arc<FeatureBuf>>,
+    /// Where the engine copies the encoder output for the cache.
+    features_out: Option<FeatureBuf>,
+    /// Source bytes of an image seen before whose features are not cached: decoded only if the
+    /// engine asks for it (it may lie inside the reused prefix).
+    raw: Vec<u8>,
+    /// DS41_IMAGE_* from the last submit.
+    pub result: u32,
     _host_reservation: VisionHostReservation,
+}
+
+impl PreparedImage {
+    fn grid(&self) -> Grid {
+        Grid {
+            n_vit_h: self.n_vit_h,
+            n_vit_w: self.n_vit_w,
+            n_llm_h: self.n_llm_h,
+            n_llm_w: self.n_llm_w,
+            span_tokens: self.span_tokens,
+        }
+    }
+
+    fn from_grid(g: Grid, source_id: SourceId, features: Option<Arc<FeatureBuf>>, raw: Vec<u8>) -> Result<Self, String> {
+        Ok(Self {
+            patches_f32: Vec::new(),
+            n_vit_h: g.n_vit_h,
+            n_vit_w: g.n_vit_w,
+            n_llm_h: g.n_llm_h,
+            n_llm_w: g.n_llm_w,
+            span_tokens: g.span_tokens,
+            span_start: 0,
+            source_id,
+            features,
+            features_out: None,
+            raw,
+            result: 0,
+            _host_reservation: VisionHostReservation::try_reserve(0)?,
+        })
+    }
+
+    fn has_pixels(&self) -> bool {
+        !self.patches_f32.is_empty() || self.features.is_some()
+    }
+
+    /// Decode and preprocess a deferred image now.
+    fn materialize(&mut self) -> Result<(), String> {
+        if !self.patches_f32.is_empty() {
+            return Ok(());
+        }
+        let p = prepare_image_from_bytes(&self.raw)?;
+        if p.grid() != self.grid() {
+            return Err("image grid changed between decodes".to_string());
+        }
+        self.patches_f32 = p.patches_f32;
+        self._host_reservation = p._host_reservation;
+        self.raw = Vec::new();
+        Ok(())
+    }
+
+    pub fn to_ref(&mut self, verify: bool) -> ffi::Ds41ImageRef {
+        ffi::Ds41ImageRef {
+            patches_f32: if self.patches_f32.is_empty() { std::ptr::null() } else { self.patches_f32.as_ptr() },
+            features_bf16: self.features.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+            features_out: self.features_out.as_mut().map_or(std::ptr::null_mut(), FeatureBuf::as_mut_ptr),
+            source_id: self.source_id,
+            n_vit_h: self.n_vit_h,
+            n_vit_w: self.n_vit_w,
+            n_llm_h: self.n_llm_h,
+            n_llm_w: self.n_llm_w,
+            span_start: self.span_start,
+            span_len: self.span_tokens,
+            flags: if verify { ffi::DS41_IMAGE_FLAG_VERIFY } else { 0 },
+            result: 0,
+        }
+    }
+}
+
+/// Resolve source bytes to an image: cached features, a deferred decode for an image of an earlier
+/// admitted request, or a full decode.
+pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage, String> {
+    if !cache.is_active() {
+        return prepare_image_from_bytes(&raw);
+    }
+    let id = cache.source_id(&raw);
+    match cache.lookup(&id) {
+        Lookup::Hit(grid, f) => {
+            debug_assert_eq!(f.bytes(), grid.span_tokens as u64 * FEATURE_DIM as u64 * 2);
+            let keep = if cache.verify() { raw } else { Vec::new() };
+            let mut img = PreparedImage::from_grid(grid, id, Some(f), keep)?;
+            if cache.verify() {
+                img.materialize()?;
+            }
+            Ok(img)
+        }
+        Lookup::Known(grid) => PreparedImage::from_grid(grid, id, None, raw),
+        Lookup::Unknown => {
+            let mut img = prepare_image_from_bytes(&raw)?;
+            img.source_id = id;
+            Ok(img)
+        }
+    }
+}
+
+/// Submit a prompt with images. `submit` runs one attempt and returns (rc, payload, prompt,
+/// images). If the engine needs pixels of a deferred image (DS41_ERR_IMAGE_DATA: it is not
+/// inside the reused prefix), decode it here, on the HTTP thread, and submit again.
+pub fn submit_resolving<T>(
+    cache: &FeatureCache,
+    mut prompt: Vec<i32>,
+    mut images: Vec<PreparedImage>,
+    mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
+) -> Result<T, i32> {
+    for attempt in 0..3 {
+        for img in &mut images {
+            if !img.patches_f32.is_empty() && img.features.is_none() && img.features_out.is_none() {
+                img.features_out = cache.output_buffer(img.span_tokens);
+            }
+        }
+        let (rc, out, p, imgs) = submit(prompt, images);
+        prompt = p;
+        images = imgs;
+        if rc == ffi::DS41_OK {
+            for img in images {
+                let grid = img.grid();
+                let c = &cache.counters;
+                let (counter, features) = match img.result {
+                    ffi::DS41_IMAGE_SKIPPED => (&c.skipped, None),
+                    ffi::DS41_IMAGE_CACHED => (&c.cached, None),
+                    ffi::DS41_IMAGE_ENCODED => (&c.encoded, img.features_out),
+                    _ => continue,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                cache.admit(img.source_id, grid, features);
+            }
+            return Ok(out);
+        }
+        if rc != ffi::DS41_ERR_IMAGE_DATA {
+            return Err(rc);
+        }
+        // First ask: decode what is needed. A second ask means the reusable prefix shrank in
+        // between (the donor was evicted): decode everything.
+        for img in images.iter_mut().filter(|i| !i.has_pixels() && (attempt > 0 || i.result == ffi::DS41_IMAGE_NEEDED)) {
+            cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
+            img.materialize().map_err(|e| {
+                eprintln!("ds41-serve: deferred image decode failed: {e}");
+                if e.contains("memory budget") { ffi::DS41_ERR_OOM_FLOOR } else { ffi::DS41_ERR_INVALID_ARG }
+            })?;
+        }
+    }
+    Err(ffi::DS41_ERR_INTERNAL)
 }
 
 #[inline]
@@ -649,6 +804,11 @@ pub fn prepare_image_from_bytes(raw: &[u8]) -> Result<PreparedImage, String> {
         n_llm_w: plan.n_llm_w,
         span_tokens: plan.span_tokens,
         span_start: 0,
+        source_id: [0u8; 32],
+        features: None,
+        features_out: None,
+        raw: Vec::new(),
+        result: 0,
         _host_reservation: host_reservation,
     })
 }

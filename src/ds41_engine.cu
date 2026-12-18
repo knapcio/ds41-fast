@@ -48,6 +48,7 @@
 #include "ds41_prefix_resume.hpp"
 #include "ds41_prefix_cancel_park.hpp"
 #include "ds41_prefix_limits.hpp"
+#include "ds41_prefix_image.hpp"
 #include "../vision/ds41_vision.hpp"
 #include "ds41_spec_fork_exact.hpp"
 #include "ds41_spec_memory.hpp"
