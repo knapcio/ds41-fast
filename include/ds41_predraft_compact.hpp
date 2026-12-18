@@ -131,10 +131,10 @@ inline constexpr DsparkWindow unpack_dspark_window(int32_t word, int blk) noexce
 
 // Self-contained mirror of StragglerSync lead parameters (zero dependency on ds41_spec.hpp).
 struct StragglerLeadParams {
-    int  lead_cutoff     = 16;
+    int  lead_cutoff     = 0; // = GlobalScoredPrefixBudget::kDefaultLeadCutoff (off since v0.7.9)
     bool smooth_lead_cap = true;
 
-    static int parse_lead_cutoff_str(const char* raw, int default_val = 16) noexcept {
+    static int parse_lead_cutoff_str(const char* raw, int default_val = 0) noexcept {
         if (!raw || raw[0] == '\0') return default_val;
         char* end_p = nullptr;
         const long parsed = std::strtol(raw, &end_p, 10);

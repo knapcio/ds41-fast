@@ -35,13 +35,15 @@ These are the only settings normally configured per cluster:
 
 ## 2. Built-In Production Defaults (No Longer Needed in `cluster.conf`)
 
-All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any variable explicitly in `DS41_ENV=(...)` to override it.
+**The shipped defaults are our production values.** Nothing here is left at a test or debug setting, and you do not need to enable anything to get the published performance. `test_default_flags_parity_host` checks the main ones when the variables are unset.
+
+Set any variable explicitly in `DS41_ENV=(...)` to override it.
 
 ### Correctness, Batch Invariance & Memory Layout
 
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
-| `DS41_BATCH_INVARIANT_EXACT` | `1` | `0-ULP` batch-invariant execution (`BINV=1`). Set `0` only for non-BINV experiments. |
+| `DS41_BATCH_INVARIANT_EXACT` | `1` | `0-ULP` batch-invariant execution (`BINV=1`). Set `0` only for non-BINV experiments. Prefix resume needs `1`: with `0`, short follow-up turns and edited prompts are prefilled cold. |
 | `DS41_KV_PACKED_ONLY` | `1` | Native packed FP4 KV pool without duplicate BF16 shadows. Set `0` to allocate BF16 shadows. |
 | `DS41_CDFP16_RS` | `0` | Certified CDFP-16 ReduceScatter codec (opt-in `1`; raw FP32 RS is faster on 200G switch). |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | Piggyback CDFP-16 W2 Direct-MR codec (opt-in `1`). |
@@ -50,7 +52,7 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_GLP_FUSED` | `1` | Set `0` to disable. Acts only with a `--glp` vector whose hook point is `hc_fold_pre_engram` and alpha ≠ 0; otherwise no effect. Bit-exact fused GLP fold at the FFN→next-layer boundary, multi-CTA deferred rsqrt, and BF16-AG attention AllReduce on steered layers. BF16-AG is exact there only because the GLP `o_proj` kernel rounds every input element to BF16 before use; without this flag steered layers keep the FP32 AllReduce. `DS41_GLP_FUSED_FFN=0` / `DS41_GLP_FUSED_AG=0` turn one part off. The effective switches are part of the startup agreement, so all four ranks must use the same values. |
 | `DS41_PREFIX_RESUME` | `2` | Set `0` to disable. With `DS41_PREFIX_PARK=1` (default): a prompt that shares a long prefix with a parked sequence but diverges before its checkpoints resumes from the parked compressed KV in a new slot and recomputes everything from a replay start before the divergence. `1` replays whole cold-prefill chunks (the replay runs the same chunks as a cold prefill). `2` (experimental) starts later: at least about 5.1K rows before the prompt end, and more when the divergence is earlier or the first chunk must be lengthened to keep the same kernel dispatch class as a cold prefill. The donor stays parked, an exact checkpoint hit always wins, and any request without an eligible plan (or whose admission vote fails on any rank) takes the `0` path. Set it identically on all ranks (checked at startup). |
 | `DS41_PREFIX_SHARE` | `1` | Set `0` to disable. A checkpoint hit on a parked conversation runs in a new slot that shares the parked pages (whole pages shared, the partial last page and the checkpoint snapshot copied), so the parked conversation stays available for concurrent requests, side requests and retries. The new slot holds byte for byte what the old consuming adoption left in the parked slot. Resident (zero-copy) finish checkpoints, a full slot table or KV budget fall back to the consuming adoption. Set it identically on all ranks (checked at startup). |
-| `DS41_PREFIX_CLASS_MIN_M` | unset (`4096`) | Debug. Minimum chunk rows for a checkpoint continuation or a resume lead-in. A value below 4096 can change outputs; use it only to reproduce a mismatch. |
+| `DS41_PREFIX_CLASS_MIN_M` | unset (`4096`) | Debug. Minimum chunk rows for a checkpoint continuation or a resume lead-in. **A value below 4096 gives up exactness:** a cached conversation can then produce other output than a cold prefill. Use it only to reproduce a mismatch. |
 | `DS41_PREFIX_DIGEST` | `0` | Debug. `1` prints hashes of the slot state at every prompt end on every rank (`prefix_digest` log lines), also with `DS41_PREFIX_PARK=0`. Compare two boots to tell a prefill difference from a decode difference. Adds tens of milliseconds per prompt; set it identically on all ranks. |
 | `DS41_PREFIX_CANCEL_PARK` | `1` | Set `0` to reset the slot of a cancelled request (client stop, disconnect, timeout) as before. With `1` the slot keeps the checkpoints that existed before the request or its own prompt-end checkpoint; without one it parks as a resume-only donor over the prefill chunks it completed, so a retry resumes instead of prefilling cold. Decode-written state is never kept. Rank 0 only. |
 | `DS41_PREFIX_CHAIN_MAX` | `4` | Parked slots kept per conversation lineage (slots that share pages: `DS41_PREFIX_SHARE` chains, resume children). When a slot parks, the oldest members of its lineage beyond this are evicted. `0` = no limit. Eviction under KV pressure is lineage-aware: the least recently used conversation goes first. Rank 0 only. |
@@ -93,6 +95,8 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_YTREE_FORK_CONT` | `1` | Multi-token Y-Tree fork continuation (`L_fork = 1..3`). Set `0` for `L_fork = 1`. |
 | `DS41_DSPARK_INGRAPH_YCONT` | `1` | In-graph Markov continuation for Y-Tree branch 0. Set `0` to disable. |
 | `DS41_C64_K0_MIN_SLOTS` | `48` | High-concurrency slot threshold where drafting switches to `K=0` (`0` disables crossover). |
+| `DS41_B18_LEAD_CUTOFF` | `0` | Drafting stops for a request more than this many tokens ahead of a peer with a similar `max_tokens`. `0` = no limit (default since v0.7.9; was `16`). |
+| `DS41_B18_STRAGGLER_FLOOR` | `1` | Smallest draft priority of a request ahead of its peers. `1` = equal priority (default since v0.7.9; was `0.02`). |
 | `DS41_B18_BUDGET_C4` | `20` | PB-B18 verify row budget anchor at concurrency 4. |
 | `DS41_B18_BUDGET_C8` | `24` | PB-B18 verify row budget anchor at concurrency 8. |
 | `DS41_B18_CUTOFF_C4` | `0.55` | MoE-TETRIS survival cutoff anchor at concurrency 4. |

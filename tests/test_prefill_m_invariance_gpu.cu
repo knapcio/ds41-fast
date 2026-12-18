@@ -13,12 +13,12 @@
 // slot 0 and replays from s. Every prompt end goes through checkpoint_slot_state and
 // restore_slot_state, like a park and a checkpoint hit.
 //
-// Exit 1 when a run whose chunks all have at least prefix_resume::kKernelClassMinRows rows
-// differs. Smaller chunks are reported only.
+// Exit 1 when a run whose chunks all have more than 1,024 rows
+// differs. Smaller chunks run other kernels and are reported only.
 //
 // Synthetic weights by default. MINV_PACK=<dir> loads rank0..3.ds41 (four full packs do not fit
 // on one node: use packs whose expert entries alias a few layers); MINV_TOKENS=<int32 file> gives
-// the prompt. No NIC required.
+// the prompt. MINV_GLP=1 turns on GLP steering. No NIC required.
 
 #define main p24b_ced_tail_main
 #include "test_p24b_ced_tail_gpu.cu"
@@ -27,6 +27,7 @@
 #include "prefill_mock_agreement.hpp"
 
 #include <map>
+#include <random>
 
 namespace {
 
@@ -37,7 +38,7 @@ __global__ void fill_engram_rows_k(__nv_bfloat16* dst, const uint32_t* h4, int M
          i += size_t(gridDim.x) * blockDim.x) {
         uint32_t h = h4[i / kEngRow] ^ (uint32_t(i % kEngRow) * 2654435761u);
         h = (h ^ (h >> 15)) * 2246822519u;
-        dst[i] = __float2bfloat16((float(int(h >> 24)) - 128.f) / 512.f);
+        dst[i] = __float2bfloat16(h4[i / kEngRow] == 0u ? 0.f : (float(int(h >> 24)) - 128.f) / 512.f);
     }
 }
 
@@ -71,7 +72,7 @@ void widen_scales(P* const* d_ptrs, size_t n, uint32_t seed) {
     for (int t = 0; t < 8; ++t) fill_scale_wide_k<<<64, 256>>>(h[t], n, seed + t, 106);
 }
 
-// Numbered lines of nine words out of 26: repeated 4-grams and near-ties, like the w45 documents.
+// Numbered lines of nine words out of 26: repeated 4-grams and near-ties, like the documents of the four-node test.
 std::vector<int32_t> g_tokens; // MINV_TOKENS
 
 int token_at(int p) {
@@ -91,6 +92,27 @@ uint32_t gram4(int p) {
     return h;
 }
 
+// GLP steering as in production (hc_fold_pre_engram, layers 1-30) with random unit directions.
+// It turns ping-pong off and breaks the mHC fusion, so other kernels run than without it.
+ds41::GlpFile random_glp() {
+    ds41::GlpFile g;
+    g.enabled = true;
+    g.file_alpha = g.effective_alpha = 1.0f;
+    g.hook_point = ds41::GlpHookPoint::HcFoldPreEngram;
+    std::mt19937 rng(7u);
+    std::normal_distribution<float> nd;
+    for (int L = 1; L <= 30; ++L) {
+        ds41::GlpLayerDirection d;
+        d.layer_index = L;
+        d.direction.resize(ds41::kHiddenSize);
+        double n = 0.0;
+        for (float& x : d.direction) { x = nd(rng); n += double(x) * x; }
+        for (float& x : d.direction) x = float(x / std::sqrt(n));
+        g.layers.push_back(std::move(d));
+    }
+    return g;
+}
+
 struct Rig {
     Arena arena;
     std::array<ds41::pack::PackVmmLoader, 4> packs;
@@ -99,6 +121,9 @@ struct Rig {
     prefill_test::HostGather gather;
     std::array<ds41::runtime::Ds41Tp4Runtime, 4> rts;
     std::array<uint32_t*, 4> d_gram{};
+    int chunk_start = 0, chunk_rows = 0;
+    const bool sparse = std::getenv("MINV_GLP") ||
+                        (std::getenv("DS41_PREFILL_PINGPONG") && std::atoi(std::getenv("DS41_PREFILL_PINGPONG")) == 0);
 
     explicit Rig(int kv_tokens) {
         constexpr int total = 16384;
@@ -145,6 +170,13 @@ struct Rig {
                 std::vector<uint32_t> g(M);
                 for (int m = 0; m < M; ++m) g[m] = gram4(pos[m]);
                 CHECK_CUDA(cudaStreamSynchronize(st));
+                // Like the sparse store: a rank only holds its own quarter, the rest is zero.
+                // Modelled for single-batch prefill (MINV_GLP or DS41_PREFILL_PINGPONG=0).
+                if (sparse && chunk_rows > 1024) {
+                    const int stride = (chunk_rows + 3) / 4;
+                    for (int m = 0; m < M; ++m)
+                        if ((pos[m] - chunk_start) / stride != r) g[m] = 0u;
+                }
                 CHECK_CUDA(cudaMemcpy(d_gram[r], g.data(), size_t(M) * 4, cudaMemcpyHostToDevice));
                 fill_engram_rows_k<<<256, 256, 0, st>>>(dst, d_gram[r], M);
                 CHECK_CUDA(cudaStreamSynchronize(st));
@@ -152,6 +184,7 @@ struct Rig {
             };
             std::string err;
             CHECK_TRUE(rts[r].init(&ws[r], cfg, h, eng, &err), err.c_str());
+            if (std::getenv("MINV_GLP")) CHECK_TRUE(rts[r].set_glp(random_glp(), &err), err.c_str());
         }
     }
 
@@ -238,6 +271,8 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
         }
         while (at < P) {
             const int M = std::min(C, P - at);
+            rig.chunk_start = at;
+            rig.chunk_rows = M;
             std::vector<int32_t> s(M, slot), tok(M), pos(M);
             for (int i = 0; i < M; ++i) { pos[i] = at + i; tok[i] = token_at(at + i); }
             std::array<std::thread, 4> th;
@@ -336,7 +371,7 @@ int compare_turns(Rig& rig, const std::vector<int>& ends) {
         if (P < 0) at = -P;
         for (; at < P; at += std::min(16384, P - at)) smallest = std::min(smallest, P - at);
     }
-    return bad && smallest >= ds41::prefix_resume::kKernelClassMinRows;
+    return bad && smallest > ds41::prefix_resume::kBinvSmallMaxM;
 }
 
 } // namespace
@@ -362,6 +397,6 @@ int main(int argc, char** argv) {
         for (const char* p = argv[a]; *p;) { ends.push_back(std::atoi(p)); while (*p && *p++ != ',') {} }
         bad += compare_turns(rig, ends);
     }
-    std::printf("%s\n", bad ? "FAILED: a continuation inside the class differs from a cold prefill" : "PASSED");
+    std::printf("%s\n", bad ? "FAILED: a continuation above 1,024 rows differs from a cold prefill" : "PASSED");
     return bad ? 1 : 0;
 }

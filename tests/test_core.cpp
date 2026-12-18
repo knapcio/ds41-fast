@@ -1545,8 +1545,8 @@ static void test_pass15l_pb_b18_causality_straggler_and_c1_non_pruning() {
     // 3. PB-B18 straggler priority: lagging streams (higher remaining_tokens) beat front-runners!
     {
         unsetenv("DS41_B18_STRAGGLER_TAU");
-        unsetenv("DS41_B18_STRAGGLER_FLOOR");
-        unsetenv("DS41_B18_LEAD_CUTOFF");
+        setenv("DS41_B18_STRAGGLER_FLOOR", "0.02", 1); // StragglerSync on (default off)
+        setenv("DS41_B18_LEAD_CUTOFF", "16", 1);
 
         // 4 identical survival curves, but slots 2 & 3 are 45-50 tokens behind slots 0 & 1!
         std::vector<std::vector<float>> eq4(4, {0.75f, 0.56f, 0.42f, 0.31f, 0.23f});
@@ -1570,7 +1570,7 @@ static void test_pass15l_pb_b18_causality_straggler_and_c1_non_pruning() {
         for (int k : pb4_nocut) rows4_nocut += k;
         REQUIRE(rows4_nocut == 20);
         REQUIRE(pb4_nocut[2] + pb4_nocut[3] == 8);
-        unsetenv("DS41_B18_LEAD_CUTOFF");
+        setenv("DS41_B18_LEAD_CUTOFF", "16", 1);
 
         // C16 PB-B18 check: budget == 50, stragglers win 100% of drafts when front-runners are +45 ahead!
         std::vector<std::vector<float>> eq16(16, {0.78f, 0.60f, 0.46f, 0.35f});

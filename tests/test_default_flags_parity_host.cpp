@@ -22,6 +22,7 @@
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_moe_tetris.hpp"
+#include "ds41_predraft_compact.hpp"
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w1w3_tiled.cuh"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
@@ -71,6 +72,8 @@ int main() {
         "DS41_B18_CUTOFF_C4",
         "DS41_B18_CUTOFF_C8",
         "DS41_B18_CUTOFF_C16",
+        "DS41_B18_LEAD_CUTOFF",
+        "DS41_B18_STRAGGLER_FLOOR",
         "DS41_MOE_TETRIS_BASE_MS",
         "DS41_ENGRAM_PRIO_L1",
         "DS41_SPEC_VERIFY_MODE",
@@ -124,6 +127,19 @@ int main() {
     assert(ds41::engram_dpf::draft_forks_enabled(std::getenv("DS41_ENGRAM_DRAFT_PREFETCH_FORKS")) == true);
     assert(ds41::GlobalScoredPrefixBudget::row_budget(4, 3) == 20);
     assert(ds41::GlobalScoredPrefixBudget::row_budget(8, 3) == 24);
+    // v0.7.9: no draft limit for a request ahead of its peers. The cap lives in two places (verify
+    // budget and pre-draft pass); both must be off, or drafts are still withheld before drafting.
+    const auto lead = ds41::GlobalScoredPrefixBudget::parse_env_straggler_config();
+    assert(lead.lead_cutoff == 0 && lead.floor == 1.0f);
+    assert(ds41::predraft_p27d::StragglerLeadParams::from_env().lead_cutoff == 0);
+    assert(ds41::predraft_p27d::StragglerLeadParams{}.lead_cutoff == ds41::GlobalScoredPrefixBudget::kDefaultLeadCutoff);
+    setenv("DS41_B18_LEAD_CUTOFF", "16", 1);
+    setenv("DS41_B18_STRAGGLER_FLOOR", "0.02", 1);
+    assert(ds41::GlobalScoredPrefixBudget::parse_env_straggler_config().lead_cutoff == 16);
+    assert(ds41::GlobalScoredPrefixBudget::parse_env_straggler_config().floor == 0.02f);
+    assert(ds41::predraft_p27d::StragglerLeadParams::from_env().lead_cutoff == 16);
+    unsetenv("DS41_B18_LEAD_CUTOFF");
+    unsetenv("DS41_B18_STRAGGLER_FLOOR");
     const auto tetris = ds41::moe_tetris::TetrisConfig::from_env();
     assert(std::fabs(tetris.base_ms - 13.5f) < 1e-6f);
     assert(std::fabs(tetris.cutoff_c4 - 0.55f) < 1e-6f);
@@ -138,7 +154,7 @@ int main() {
     assert(ds41::mhc_behind_ar::env_mhc_behind_ar() == true);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
     assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);
-    // v0.7.9: L2 prefetch in all four decode wait windows (TP4 arm l2n_all).
+    // v0.7.9: L2 prefetch in all four decode wait windows (four-node A/B).
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 15u);
     assert(ds41::p20bd::env_attn_window_l2pf() == true);
     assert(ds41::p20bd::env_attn_l2pf_cap_bytes() == 2ull * 1024 * 1024);

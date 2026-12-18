@@ -67,7 +67,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
 
         // Pass 24D: Exact 4-Gram `engram.wkv` Row Deduplication (0-ULP bit-exact, BINV=1).
         ds41::engram_dedup_p24d::EngramDedupPlan dedup;
-        if (d_engram_dedup_src_ != nullptr && d_engram_dedup_map_ != nullptr) {
+        if (plan.dedup_sources_owned() && d_engram_dedup_src_ != nullptr && d_engram_dedup_map_ != nullptr) {
             const bool preserve_binv_cublas =
                 (env_batch_invariant_exact() == 1) && env_prefill_cublaslt_enabled();
             ds41::engram_dedup_p24d::build_exact_4gram_dedup_plan(

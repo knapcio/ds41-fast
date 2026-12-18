@@ -288,6 +288,10 @@ $(BUILD)/test_p25b_oco_sam_hfd_host: tests/test_p25b_oco_sam_hfd_host.cpp includ
 $(BUILD)/test_p24d_w1w3_engram_host: tests/test_p24d_w1w3_engram_host.cpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_engram_dedup.hpp include/ds41_prefill_moe_tma.cuh include/ds41_prefill_tma.cuh include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p24d_w1w3_engram_host.cpp -o $@
 
+$(BUILD)/test_engram_sp_dedup_host: tests/test_engram_sp_dedup_host.cpp include/ds41_decode_graph.hpp include/ds41_engram_dedup.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_engram_sp_dedup_host.cpp -o $@
+test-host: $(BUILD)/test_engram_sp_dedup_host
+
 $(BUILD)/test_p26c_trc2_microcal_host: tests/test_p26c_trc2_microcal_host.cpp include/ds41_top16_bayes_weights.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_oco_sam_hfd.hpp include/ds41_request_spec_state.hpp include/ds41_res16_adapter.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p26c_trc2_microcal_host.cpp -o $@
 
@@ -462,7 +466,7 @@ $(BUILD)/test_p42b_f4_ytree_host: tests/test_p42b_f4_ytree_host.cpp $(P41C_HEADE
 $(BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp vision/ds41_vision_loader.cpp src/pack_vmm_loader.cpp vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_v07_vision_host.cpp vision/ds41_vision_loader.cpp src/pack_vmm_loader.cpp -lpthread -o $@
 
-PARITY_HEADERS := include/ds41_block_verify.hpp include/ds41_c1_decode.hpp include/ds41_c1_gpu_pipeline.cuh include/ds41_c1_routing_tree.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_dspark_packed_head.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_kv_layout.hpp include/ds41_l2pf_windows.hpp include/ds41_mhc_behind_ar.hpp include/ds41_moe_tetris.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_router_l2_prefetch.hpp include/ds41_spec.hpp include/ds41_ytree_cont.hpp
+PARITY_HEADERS := include/ds41_block_verify.hpp include/ds41_c1_decode.hpp include/ds41_c1_gpu_pipeline.cuh include/ds41_c1_routing_tree.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_dspark_packed_head.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_kv_layout.hpp include/ds41_l2pf_windows.hpp include/ds41_mhc_behind_ar.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_router_l2_prefetch.hpp include/ds41_spec.hpp include/ds41_ytree_cont.hpp
 
 $(BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp $(PARITY_HEADERS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
@@ -568,6 +572,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p24c_prefill_opt_host
 	./$(BUILD)/test_p25b_oco_sam_hfd_host
 	./$(BUILD)/test_p24d_w1w3_engram_host
+	./$(BUILD)/test_engram_sp_dedup_host
 	./$(BUILD)/test_p26c_trc2_microcal_host
 	./$(BUILD)/test_p27a_moe_tetris_host
 	./$(BUILD)/test_p27c_decode_host
@@ -842,6 +847,17 @@ $(BUILD)/test_l2pf_windows_gpu: tests/test_l2pf_windows_gpu.cu $(LIB_CUDA_HDRS) 
 
 test-l2pf-windows-gpu: $(BUILD)/test_l2pf_windows_gpu
 	./$<
+
+# Four in-process ranks with synthetic weights; needs a GB10 with about 95 GB of free memory.
+# MINV_ARGS, MINV_PACK, MINV_TOKENS and MINV_GLP are described in the test.
+.PHONY: test-prefill-m-invariance-gpu
+MINV_ARGS ?= 26166,30243 24097,-20992,26166,30243
+MINV_OBJS := $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o
+$(BUILD)/test_prefill_m_invariance_gpu: tests/test_prefill_m_invariance_gpu.cu tests/test_p24b_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Itests $< $(MINV_OBJS) -lpthread -ldl -o $@
+
+test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu
+	./$< $(MINV_ARGS)
 
 .PHONY: test-p41a-gpu
 $(BUILD)/test_p41a_ring_wait_gpu: tests/test_p41a_ring_wait_host.cpp tests/mhc_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)

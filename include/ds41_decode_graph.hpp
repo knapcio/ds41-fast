@@ -508,6 +508,10 @@ struct SpEngramChunkPlan {
     int  proj_m             = 0;
     int  proj_row_off       = 0;
     int  kv_gate_off        = 0;
+    // Engram 4-gram dedup copies a repeated row from its first occurrence in the projected rows.
+    // With project_full_chunk those include rows of other ranks, which this rank never fetched
+    // (the sparse A2A path fills them with zeros), so dedup must stay off.
+    bool dedup_sources_owned() const noexcept { return !project_full_chunk; }
 };
 
 inline SpEngramChunkPlan plan_sp_engram_chunk(

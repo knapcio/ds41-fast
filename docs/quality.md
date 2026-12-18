@@ -1,6 +1,6 @@
 # Precision & Verification Contract
 
-`ds41-fast` v0.7.0 serves the original target weights losslessly: no lossy weight quantization, no expert dropping (`OEA`) and no approximate attention. The one exception is deliberate: GLP steering with a non-zero alpha changes the output by design.
+`ds41-fast` serves the original target weights losslessly: no lossy weight quantization, no expert dropping (`OEA`) and no approximate attention kernels. "Lossless" does not mean bit-identical to the official code; [section 2](#2-reference-parity) lists a known difference. The one exception is deliberate: GLP steering with a non-zero alpha changes the output by design.
 
 This page keeps two claims apart:
 
@@ -49,14 +49,21 @@ The reference is DeepSeek's official `inference/model.py` and `inference/kernel.
 | Layer 2 top-6 router and CSR packer | `0/48` ID differences, `rw_err = 0` |
 | `norm.weight` → certified INT8 LM head, vs the full BF16 head | `0/8` token differences at `T=0` and `T=1.0` |
 
-**Whole-model reference** — `tools/golden_teacher_1214.py` runs an independent 40-layer forward pass of the official math in plain PyTorch on one Spark. It supplies reference logits and routing traces. See [tools/README.md](../tools/README.md).
+**Known difference: index scores are ranked in FP32, not BF16.** Sparse attention picks the 512 best keys per query (and, in layer 20, the best blocks) by index score. The checkpoint's `inference/model.py` computes and ranks these scores in BF16, which turns close scores into ties whose order `torch.topk` does not define. We rank the same scores in FP32 and break ties by the lower index, as Hugging Face Transformers does for DeepSeek V3.2 and V4 (which compute them in FP32 too).
+
+- On one 8K-token prompt with the real weights, 63–98% of the queries selected a different set, but only 0.2–1% of their 512 keys differed.
+- Changing only the tie order in the official BF16 arithmetic replaces a similar number of keys, so there is no single official selection to match.
+- The effect on the logits has not been measured.
+- The golden teacher below also ranks in FP32, so agreement with it does not cover this step.
+
+**Whole-model reference** — `tools/golden_teacher_1214.py` runs an independent 40-layer forward pass of the official math in plain PyTorch on one Spark. It supplies reference logits and routing traces. It follows the official math, except that it ranks index scores in FP32 (see above). See [tools/README.md](../tools/README.md).
 
 **End-to-end task scores** — these catch quality regressions, but they do not prove numerical parity:
 
 | Suite | Score |
 | :--- | :--- |
-| RealMark (quick) | **1,533.2&nbsp;·&nbsp;98.4%&nbsp;(A)** |
-| qeval | **71/75** |
+| RealMark (quick) | **1,898.1&nbsp;·&nbsp;98.7%&nbsp;(A)** |
+| qeval | **72/75** |
 
 The operator results are small floating-point errors, not a `0-ULP` claim against `model.py`. `0-ULP` on this page refers to internal determinism, or to comparison with stock `ds41-fast` output.
 

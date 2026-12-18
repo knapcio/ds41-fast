@@ -64,6 +64,19 @@ jobs:
             echo "ERROR: private address, local path, or host alias found in tracked files"
             exit 1
           fi
+          # AI model and assistant names (review notes, attribution). API and client compatibility stays
+          # allowed: "Anthropic", "OpenAI", "/v1/messages", "Claude Code".
+          names='fable|astra|codex|gemini|copilot|chatgpt|(claude|gpt|opus|sonnet|haiku)[ -]?[0-9][0-9.]*|claude'
+          if git grep -nwiE "$names" -- ':!.github/workflows/ci.yml' |
+              sed -E 's/[Cc]laude[ -][Cc]ode//g' |
+              grep -iE "^[^:]*:[0-9]+:(.*[^[:alnum:]_])?($names)([^[:alnum:]_]|\$)"; then
+            echo "ERROR: AI model or assistant name found in tracked files"
+            exit 1
+          fi
+          if git grep -niE 'co-authored-by:|generated (with|by) (an? )?(ai|llm|claude|chatgpt)' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: AI attribution found in tracked files"
+            exit 1
+          fi
 
   sanitizers:
     runs-on: ubuntu-latest
