@@ -5878,6 +5878,20 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             .map(|s| s.to_string())
             .collect();
         assert!(parse_cli_args(&bad_args).is_err());
+
+        // TP6: ranks 0..5 are valid; rank 5 is a worker and rank 6 is rejected.
+        let tp6 = |rank: &str| -> Vec<String> {
+            ["ds41-serve", "--rank", rank, "--world-size", "6"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        };
+        let r5_cfg = parse_cli_args(&tp6("5")).expect("parse TP6 rank 5");
+        assert_eq!(r5_cfg.world_size, 6);
+        assert_eq!(r5_cfg.rank, 5);
+        assert!(r5_cfg.is_worker_mode());
+        assert!(!parse_cli_args(&tp6("0")).expect("parse TP6 rank 0").is_worker_mode());
+        assert!(parse_cli_args(&tp6("6")).is_err());
     }
 
     #[test]

@@ -437,6 +437,127 @@ def test_pack_model_and_aux_tables_e2e(build_dir: str) -> None:
                 assert rs == orig_s[g * eng_sc : (g + 1) * eng_sc], f"L{lid} scale mismatch at row {g}"
 
 
+def test_tp6_pack_and_aux_end_to_end():
+    """Verify TP6 packing with 64-aligned uneven vocab split, MoE/6 sharding, cert-int8, and Engram."""
+    # Exact 129280 vocab partitioning check matching ds41_config.h
+    ranges_4 = [pm.vocab_row_range(129280, r, 4) for r in range(4)]
+    assert [r1 - r0 for r0, r1 in ranges_4] == [32320, 32320, 32320, 32320]
+    ranges_6 = [pm.vocab_row_range(129280, r, 6) for r in range(6)]
+    assert [r1 - r0 for r0, r1 in ranges_6] == [21568, 21568, 21568, 21568, 21504, 21504]
+    assert ranges_6[0][0] == 0 and ranges_6[-1][1] == 129280
+    for i in range(5):
+        assert ranges_6[i][1] == ranges_6[i + 1][0]
+
+    with tempfile.TemporaryDirectory(prefix="ds41_tp6_test_") as td:
+        model_dir = os.path.join(td, "model")
+        pack_dir = os.path.join(td, "pack_tp6")
+        aux_dir = os.path.join(td, "aux_tp6")
+        os.makedirs(model_dir, exist_ok=True)
+
+        # V=256 is NOT divisible by 6 (256 % 6 == 4; 32-aligned -> [64,64,32,32,32,32])
+        V, H, I_full = 256, 32, 24
+        embed_b = bytes(((i * 37 + 5) & 0xFF) for i in range(V * H * 2))
+        head_vals = [struct.pack("<H", 0x3D80 + ((r * 13 + c * 7) % 128)) for r in range(V) for c in range(H)]
+        head_b = b"".join(head_vals)
+        w1_b = bytes(((i * 19 + 3) & 0xFF) for i in range(I_full * (H // 2)))
+        w1_s = bytes((120 + (i % 3)) for i in range(I_full * (H // 32)))
+        w2_b = bytes(((i * 29 + 11) & 0xFF) for i in range(H * (I_full // 2)))
+        w2_s = bytes((118 + (i % 2)) for i in range(H * 6))  # 6 scale cols -> 1/rank for TP6
+        l1_rows, l14_rows, eng_dim, eng_sc = 120, 101, 256, 8
+        l1_w = bytes(((i * 41 + 9) & 0xFF) for i in range(l1_rows * eng_dim))
+        l1_s = bytes((124 + (i % 3)) for i in range(l1_rows * eng_sc))
+        l14_w = bytes(((i * 43 + 7) & 0xFF) for i in range(l14_rows * eng_dim))
+        l14_s = bytes((122 + (i % 3)) for i in range(l14_rows * eng_sc))
+
+        s1 = "model-00001-of-00003.safetensors"
+        s2 = "model-00002-of-00003.safetensors"
+        s3 = "model-00003-of-00003.safetensors"
+        _write_safetensors(
+            os.path.join(model_dir, s1),
+            {
+                "embed.weight": ("BF16", [V, H], embed_b),
+                "head.weight": ("BF16", [V, H], head_b),
+            },
+        )
+        _write_safetensors(
+            os.path.join(model_dir, s2),
+            {
+                "layers.0.ffn.experts.0.w1.weight": ("I8", [I_full, H // 2], w1_b),
+                "layers.0.ffn.experts.0.w1.scale": ("F8_E8M0", [I_full, H // 32], w1_s),
+                "layers.0.ffn.experts.0.w2.weight": ("I8", [H, I_full // 2], w2_b),
+                "layers.0.ffn.experts.0.w2.scale": ("F8_E8M0", [H, 6], w2_s),
+            },
+        )
+        _write_safetensors(
+            os.path.join(model_dir, s3),
+            {
+                "layers.1.engram.embed.weight": ("F8_E4M3", [l1_rows, eng_dim], l1_w),
+                "layers.1.engram.embed.scale": ("F8_E8M0", [l1_rows, eng_sc], l1_s),
+                "layers.14.engram.embed.weight": ("F8_E4M3", [l14_rows, eng_dim], l14_w),
+                "layers.14.engram.embed.scale": ("F8_E8M0", [l14_rows, eng_sc], l14_s),
+            },
+        )
+        wm = {
+            "embed.weight": s1,
+            "head.weight": s1,
+            "layers.0.ffn.experts.0.w1.weight": s2,
+            "layers.0.ffn.experts.0.w1.scale": s2,
+            "layers.0.ffn.experts.0.w2.weight": s2,
+            "layers.0.ffn.experts.0.w2.scale": s2,
+            "layers.1.engram.embed.weight": s3,
+            "layers.1.engram.embed.scale": s3,
+            "layers.14.engram.embed.weight": s3,
+            "layers.14.engram.embed.scale": s3,
+        }
+        with open(os.path.join(model_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+            json.dump({"metadata": {}, "weight_map": wm}, f)
+
+        # Pack all 6 ranks (with --shard-embed too)
+        res = pm.pack_all_ranks(model_dir, pack_dir, world_size=6, shard_embed=True, verbose=False)
+        assert res["manifest"]["world_size"] == 6 and len(res["manifest"]["ranks"]) == 6
+        head_reconstructed = bytearray()
+        embed_reconstructed = bytearray()
+        parsed = [_read_ds41_tensors(os.path.join(pack_dir, f"rank{r}.ds41")) for r in range(6)]
+        for r in range(6):
+            exp_r0, exp_r1 = pm.vocab_row_range(V, r, 6)
+            assert parsed[r]["head.weight"][1] == [exp_r1 - exp_r0, H]
+            assert parsed[r]["embed.weight"][1] == [exp_r1 - exp_r0, H]
+            assert parsed[r]["layers.0.ffn.experts.0.w1.weight"][1] == [I_full // 6, H // 2]
+            assert parsed[r]["layers.0.ffn.experts.0.w2.weight"][1] == [H, (I_full // 2) // 6]
+            head_reconstructed.extend(parsed[r]["head.weight"][2])
+            embed_reconstructed.extend(parsed[r]["embed.weight"][2])
+        assert bytes(head_reconstructed) == head_b
+        assert bytes(embed_reconstructed) == embed_b
+
+        # Certified INT8 head export for TP6 (uneven 32-aligned shards)
+        cert_m = aux.export_cert_int8_heads(model_dir, aux_dir, world_size=6, chunk_rows=16, verbose=False)
+        assert cert_m["world_size"] == 6 and cert_m["vocab_total"] == V and len(cert_m["ranks"]) == 6
+        covered = 0
+        for r in range(6):
+            rinfo = cert_m["ranks"][r]
+            exp_r0, exp_r1 = pm.vocab_row_range(V, r, 6)
+            assert rinfo["vocab_offset"] == exp_r0 and rinfo["vocab_local"] == exp_r1 - exp_r0
+            covered += rinfo["vocab_local"]
+            cpath = os.path.join(aux_dir, rinfo["filename"])
+            with open(cpath, "rb") as f:
+                chdr = struct.unpack(aux.CERT_INT8_HDR_FMT, f.read(aux.CERT_INT8_HDR_SIZE))
+                _, _, cr, cws, cv, cvl, cvoff, cd, _, w_off, sc_off, wn_off, bd_off, ctot, csha, _ = chdr
+                assert cr == r and cws == 6 and cv == V and cvl == exp_r1 - exp_r0 and cvoff == exp_r0 and cd == H
+                assert ctot % 65536 == 0 and os.path.getsize(cpath) == ctot
+                f.seek(w_off); wi = f.read(cvl * cd)
+                f.seek(sc_off); sc = f.read(cvl * 4)
+                f.seek(wn_off); wn = f.read(cvl * 4)
+                f.seek(bd_off); bd = f.read(cvl * 4)
+                assert hashlib.sha256(wi + sc + wn + bd).digest() == csha
+        assert covered == V
+
+        # Engram split for TP6
+        eng_m = aux.split_engram_shards(model_dir, aux_dir, world_size=6, engram_layers=(1, 14), chunk_mib=1, verbose=False)
+        assert eng_m["world_size"] == 6
+        assert [r["local_rows"] for r in eng_m["layers"]["1"]["ranks"]] == [20, 20, 20, 20, 20, 20]
+        assert [r["local_rows"] for r in eng_m["layers"]["14"]["ranks"]] == [17, 17, 17, 17, 17, 16]
+
+
 def test_unknown_dtype():
     with tempfile.TemporaryDirectory() as directory:
         shard = "model.safetensors"
@@ -451,6 +572,7 @@ def test_unknown_dtype():
 
 def main():
     test_unknown_dtype()
+    test_tp6_pack_and_aux_end_to_end()
     raw_scale = test_scale_hybrid_and_numpy_parity()
 
     # Verify 1214 co-sharded ViT detector

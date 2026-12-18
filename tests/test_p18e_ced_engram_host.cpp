@@ -149,6 +149,7 @@ static void test_local_pair_any_m_plan() {
     assert(!can_use_local_pair_comp_kv_any_m(true, 4, 2, 128, 32, s128.data(), p128_odd.data(), false, false));
     assert(!can_use_local_pair_comp_kv_any_m(true, 4, 2, 128, 32, s128.data(), p128_even.data(), true, false));
     assert(!can_use_local_pair_comp_kv_any_m(true, 4, 2, 128, 32, s128.data(), p128_even.data(), false, true));
+    assert(!can_use_local_pair_comp_kv_any_m(true, 6, 2, 128, 22, s128.data(), p128_even.data(), false, false));
     std::printf("[PASS] test_local_pair_any_m_plan (all 4 parity cases, M=16..16384)\n");
 }
 

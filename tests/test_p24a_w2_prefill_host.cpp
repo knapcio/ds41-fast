@@ -152,6 +152,12 @@ void test_fused_shared_guard() {
         6869, 5120, 576, 5120, 576, a16, s2, a16, s2),
         "Valid odd-M fused shared");
 
+    // TP6 sharded I_sh=384 valid!
+    EXPECT_TRUE(can_use_w2_p24a_fused_shared(
+        true, true, true, true, false, 0,
+        16128, 5120, 384, 5120, 384, a16, s2, a16, s2),
+        "Valid TP6 I_sh=384 fused shared");
+
     // Negative cases
     EXPECT_TRUE(!can_use_w2_p24a_fused_shared(
         false, true, true, true, false, 0, 7040, 5120, 576, 5120, 576, a16, s2, a16, s2),

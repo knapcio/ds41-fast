@@ -327,10 +327,13 @@ bool Ds41ModelWeights::load_dspark_svd_head(const std::string& path, std::string
         if (err_out) *err_out = "Short read on DS41SVD2 header: " + path;
         return false;
     }
+    const int hdr_w = std::max(1, static_cast<int>(hdr.world_size));
     const int V_local = head_w_.valid()
         ? head_w_.rows
-        : static_cast<int>(hdr.vocab_size / std::max<uint32_t>(1u, hdr.world_size));
-    const int vocab_off = head_w_.valid() ? head_vocab_offset_ : (rank_ * V_local);
+        : ds41::vocab_rows_for_rank(static_cast<int>(hdr.vocab_size), rank_, hdr_w);
+    const int vocab_off = head_w_.valid()
+        ? head_vocab_offset_
+        : ds41::vocab_offset_for_rank(static_cast<int>(hdr.vocab_size), rank_, hdr_w);
     if (!dspark_svd::validate_svd256_header(hdr, kHiddenSize, vocab_off, V_local, fsize)) {
         if (err_out) *err_out = "Invalid DS41SVD2 header or shard dims in " + path;
         return false;
@@ -800,7 +803,7 @@ bool Ds41ModelWeights::bind_from_pack(
     std::string* err_out
 ) {
     release();
-    if (world_size <= 0 || rank < 0 || rank >= world_size || (kNumHeads % world_size) != 0 || (kOGroups % world_size) != 0) {
+    if (!ds41::is_supported_world_size(world_size) || rank < 0 || rank >= world_size) {
         if (err_out) *err_out = "Invalid TP rank/world_size configuration";
         return false;
     }
@@ -840,7 +843,9 @@ bool Ds41ModelWeights::bind_from_pack(
     if (!bind_dense(loader, "head.weight", head_w_, require_all_40, err_out)) return false;
 
     if (head_w_.valid()) {
-        head_vocab_offset_ = (head_w_.rows < kVocabSize) ? (rank_ * head_w_.rows) : 0;
+        head_vocab_offset_ = (head_w_.rows < kVocabSize)
+            ? ds41::vocab_offset_for_rank(kVocabSize, rank_, world_size_)
+            : 0;
     }
 
     num_bound_layers_ = 0;

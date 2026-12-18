@@ -1768,7 +1768,7 @@ void dspark_moe_w2_fused_combine_kernel(
     uint32_t*      __restrict__ ticket,        // [M, N/N_CTA] zero-init, self-resetting
     DsparkW2DirectMrSink dmr_sink = {}
 ) {
-    static_assert(K_DIM == 512 || K_DIM == 576);
+    static_assert(K_DIM == 384 || K_DIM == 512 || K_DIM == 576);
     static_assert(M_SUB == 1 || M_SUB == 2);
     static_assert(N_LOOPS == 1 || N_LOOPS == 2 || N_LOOPS == 4);
     static_assert(TOPK >= 1 && TOPK <= 8);
@@ -1776,7 +1776,7 @@ void dspark_moe_w2_fused_combine_kernel(
     constexpr int N_CTA        = N_LOOPS * 32;
     constexpr int K_BLKS       = K_DIM >> 5;
     constexpr int U4_ROW       = K_DIM >> 4;
-    constexpr int SM_A_STRIDE  = (K_DIM == 512) ? 32 : 40;
+    constexpr int SM_A_STRIDE  = (K_DIM == 384) ? 24 : ((K_DIM == 512) ? 32 : 40);
     constexpr int SM_B_STRIDE  = K_BLKS + 1;
     constexpr int BURST_U4     = 32 * K_BLKS;
     constexpr int BURST_ITERS  = (BURST_U4 + 127) / 128;
@@ -1883,7 +1883,8 @@ void dspark_moe_w2_fused_combine_kernel(
 
             const int tot_a_u4 = m_valid * U4_ROW;
             for (int u = tid; u < tot_a_u4; u += 128) {
-                const int mr  = (K_DIM == 512) ? (u >> 5) : (u / U4_ROW);
+                const int mr  = (K_DIM == 512) ? (u >> 5)
+                              : ((K_DIM == 384) ? ((u * 2731) >> 16) : (u / U4_ROW));
                 const int c16 = (K_DIM == 512) ? (u & 31) : (u - mr * U4_ROW);
                 const uint4* src = reinterpret_cast<const uint4*>(
                     act_fp8 + static_cast<size_t>(p0 + m_off + mr) * K_DIM);
@@ -1896,7 +1897,11 @@ void dspark_moe_w2_fused_combine_kernel(
                 smSFA[tid][0] = detail::load_u32_unaligned(sp + 0);
                 smSFA[tid][1] = detail::load_u32_unaligned(sp + 4);
                 smSFA[tid][2] = detail::load_u32_unaligned(sp + 8);
-                smSFA[tid][3] = detail::load_u32_unaligned(sp + 12);
+                if constexpr (K_BLKS >= 16) {
+                    smSFA[tid][3] = detail::load_u32_unaligned(sp + 12);
+                } else {
+                    smSFA[tid][3] = 0x7F7F7F7Fu;
+                }
                 if constexpr (K_BLKS == 18) {
                     smSFA[tid][4] = static_cast<uint32_t>(__ldg(sp + 16))
                                   | (static_cast<uint32_t>(__ldg(sp + 17)) << 8) | 0x7F7F0000u;
@@ -1913,8 +1918,9 @@ void dspark_moe_w2_fused_combine_kernel(
                 #pragma unroll
                 for (int it = 0; it < BURST_ITERS; ++it) {
                     const int u = it * 128 + tid;
-                    if (K_DIM == 512 || it < 4 || u < BURST_U4) {
-                        const int r = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                    if (K_DIM != 576 || it < 4 || u < BURST_U4) {
+                        const int r = (K_DIM == 512) ? (u >> 4)
+                                    : ((K_DIM == 384) ? ((u * 5462) >> 16) : ((u * 3641) >> 16));
                         wreg[it] = (full32 || (n_tile + r < N))
                             ? detail::ld_u4_pol(w2_tile_u4 + u, w_pol)
                             : make_uint4(0u, 0u, 0u, 0u);
@@ -1925,8 +1931,9 @@ void dspark_moe_w2_fused_combine_kernel(
                 #pragma unroll
                 for (int it = 0; it < BURST_ITERS; ++it) {
                     const int u = it * 128 + tid;
-                    if (K_DIM == 512 || it < 4 || u < BURST_U4) {
-                        const int r  = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                    if (K_DIM != 576 || it < 4 || u < BURST_U4) {
+                        const int r  = (K_DIM == 512) ? (u >> 4)
+                                     : ((K_DIM == 384) ? ((u * 5462) >> 16) : ((u * 3641) >> 16));
                         const int kb = u - r * K_BLKS;
                         smb.smB[r][kb] = wreg[it];
                     }
@@ -1999,10 +2006,12 @@ void dspark_moe_w2_fused_combine_kernel(
                 step_kb(std::integral_constant<int, 1>{},  9, sf2, 2);
                 step_kb(std::integral_constant<int, 2>{}, 10, sf2, 2);
                 step_kb(std::integral_constant<int, 3>{}, 11, sf2, 2);
-                step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
-                step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
-                step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
-                step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
+                if constexpr (K_BLKS >= 16) {
+                    step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
+                    step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
+                    step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
+                    step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
+                }
                 if constexpr (K_BLKS == 18) {
                     step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
                     step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
@@ -2641,6 +2650,20 @@ inline void launch_dspark_moe_w2_fused_combine(
             } else {
                 const int grid = (max_active * ntiles < sm_count * 3) ? (max_active * ntiles) : (sm_count * 3);
                 dspark_moe_w2_fused_combine_kernel<576, 2, 2, kDsparkTopK, DMR><<<grid, 128, 0, stream>>>(
+                    d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_num_active,
+                    d_w2_ptrs, d_s2_ptrs, d_s2_offs, d_moe_out, H, d_work_ctr,
+                    d_expert_rows, d_pair_slot, d_shared_out, d_ticket, w2_dmr);
+            }
+        } else if (I_rank == 384) {
+            if (M <= 48) {
+                const int grid = (max_active * ntiles < sm_count * 4) ? (max_active * ntiles) : (sm_count * 4);
+                dspark_moe_w2_fused_combine_kernel<384, 1, 2, kDsparkTopK, DMR><<<grid, 128, 0, stream>>>(
+                    d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_num_active,
+                    d_w2_ptrs, d_s2_ptrs, d_s2_offs, d_moe_out, H, d_work_ctr,
+                    d_expert_rows, d_pair_slot, d_shared_out, d_ticket, w2_dmr);
+            } else {
+                const int grid = (max_active * ntiles < sm_count * 3) ? (max_active * ntiles) : (sm_count * 3);
+                dspark_moe_w2_fused_combine_kernel<384, 2, 2, kDsparkTopK, DMR><<<grid, 128, 0, stream>>>(
                     d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_num_active,
                     d_w2_ptrs, d_s2_ptrs, d_s2_offs, d_moe_out, H, d_work_ctr,
                     d_expert_rows, d_pair_slot, d_shared_out, d_ticket, w2_dmr);

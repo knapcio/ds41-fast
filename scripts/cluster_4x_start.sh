@@ -1,33 +1,34 @@
 #!/usr/bin/env bash
-# cluster_4x_start.sh — pre-flight, launch, and health-check a 4-Spark ds41-fast cluster over SSH.
+# cluster_4x_start.sh — pre-flight, launch, and health-check a 4- or 6-Spark ds41-fast cluster over SSH.
+# The world size (TP4 or TP6) is the number of DS41_HOSTS entries.
 #
 # Usage:
 #   scripts/cluster_4x_start.sh [options]
 #
 # Options:
 #   --config FILE         Read DS41_* settings from FILE (parsed line by line, never executed).
-#   --tokenizer FILE      Tokenizer JSON path on each node (default: <DS41_PACK_DIR>/tokenizer.json; verified by sha256sum across all 4 ranks).
-#   --glp FILE            Opt-in Weightless GLP GGUF v3 file path on each node (verified by sha256sum across all 4 ranks; default: off).
+#   --tokenizer FILE      Tokenizer JSON path on each node (default: <DS41_PACK_DIR>/tokenizer.json; verified by sha256sum across all ranks).
+#   --glp FILE            Opt-in Weightless GLP GGUF v3 file path on each node (verified by sha256sum across all ranks; default: off).
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
 #   --max-slots N         Maximum concurrent request slots 1..64 (default: 64).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
-#   --vision              Enable opt-in native 1214 Vision across all 4 ranks (zero-copy from rank0.ds41; default OFF).
+#   --vision              Enable opt-in native 1214 Vision across all ranks (zero-copy from rank0.ds41; default OFF).
 #   --vision-pack FILE    Optional external vision_1214.ds41 override on rank 0 (implies --vision).
-#   --dry-run             Validate settings and print the exact 4 remote commands without running SSH.
+#   --dry-run             Validate settings and print the exact per-rank remote commands without running SSH.
 #   -h, --help            Show this help text.
 #
 # Environment / --config variables (defaults are RFC 5737 documentation placeholders — override them):
-#   DS41_HOSTS            4 distinct SSH targets in rank order 0..3 (default: "spark-01 spark-02 spark-03 spark-04")
-#   DS41_PEERS            4 rank-ordered Rail-0 RoCE IPv4:port endpoints
-#                         (default: "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610")
+#   DS41_HOSTS            4 or 6 distinct SSH targets in rank order 0..N-1 (default: "spark-01 spark-02 spark-03 spark-04")
+#   DS41_PEERS            One rank-ordered Rail-0 RoCE IPv4:port endpoint per host
+#                         (default: "198.51.100.11:29610,...,198.51.100.1N:29610")
 #   DS41_PEERS_RAIL1      Legacy secondary list (unused by the v0.6 engine)
-#                         (default: "192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611")
+#                         (default: "192.0.2.1:29611,...,192.0.2.N:29611")
 #   DS41_VERBS            Two devices sharing the first GID index (default: "rocep1s0f0:3,roceP2p1s0f0:3")
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)
 #   DS41_LIB              Path to libds41_fast.so on each node  (default: ~/ds41-run/libds41_fast.so)
-#   DS41_PACK_DIR         Directory holding rank{0..3}.ds41     (default: ~/models/ds41-pack-tp4)
-#   DS41_PACK_MANIFEST    Pack manifest verified across 4 ranks (default: <DS41_PACK_DIR>/pack_manifest.json)
-#   DS41_TOKENIZER        Tokenizer JSON verified across 4 ranks (default: <DS41_PACK_DIR>/tokenizer.json)
+#   DS41_PACK_DIR         Directory holding rank{0..N-1}.ds41   (default: ~/models/ds41-pack-tp<N>)
+#   DS41_PACK_MANIFEST    Pack manifest verified across all ranks (default: <DS41_PACK_DIR>/pack_manifest.json)
+#   DS41_TOKENIZER        Tokenizer JSON verified across all ranks (default: <DS41_PACK_DIR>/tokenizer.json)
 #   DS41_GLP_FILE         Opt-in Weightless GLP GGUF v3 path on each node (default: unset / off)
 #   DS41_GLP_ALPHA        Optional GLP alpha override in [0.0, 8.0] (requires DS41_GLP_FILE)
 #   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64)
@@ -43,19 +44,20 @@
 #   DS41_HEALTH_TIMEOUT   Readiness deadline in seconds         (default: 180)
 #   DS41_STOP_TIMEOUT     Rollback SIGTERM->SIGKILL grace sec   (default: 10)
 #   DS41_SSH              SSH command (default: "ssh -o BatchMode=yes -o ConnectTimeout=10")
-#   DS41_EXTRA_ARGS       Bash array (--config only) of extra ds41-serve flags for all 4 ranks
+#   DS41_EXTRA_ARGS       Bash array (--config only) of extra ds41-serve flags for all ranks
 #   DS41_ENV              One-line array of VAR=value overrides for all ranks (config only)
 #                         Defaults: exact batch invariance, packed KV, 8192 MiB Engram cache,
 #                         both CDFP16 paths off, persistent speculative memory off.
 #
 # Security: rank 0 strictly binds its HTTP listener to 127.0.0.1:<DS41_PORT> (never 0.0.0.0);
-# ranks 1..3 bind no HTTP port. Never hardcode real hostnames, SSH keys, tokens, or secrets here.
+# ranks 1..N-1 bind no HTTP port. Never hardcode real hostnames, SSH keys, tokens, or secrets here.
 
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
-RANKS="0 1 2 3"
+RANKS=""   # set from DS41_HOSTS (4 or 6 ranks)
+WORLD=0
 HTTP_BIND_HOST="127.0.0.1"
 HARD_MEM_FLOOR_MIB=3072
 
@@ -184,12 +186,22 @@ get_array() {
 # ---------------------------------------------------------------------------------------------------------
 # Defaults & CLI overrides (RFC 5737 placeholders: 198.51.100.11..14 and 192.0.2.1..4)
 # ---------------------------------------------------------------------------------------------------------
-DS41_PEERS="${DS41_PEERS:-198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610}"
-DS41_PEERS_RAIL1="${DS41_PEERS_RAIL1:-192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611}"
+if ! declare -p DS41_HOSTS >/dev/null 2>&1; then DS41_HOSTS="spark-01 spark-02 spark-03 spark-04"; fi
+get_array DS41_HOSTS split; HOSTS=(${REPLY_ARR[@]+"${REPLY_ARR[@]}"})
+WORLD=${#HOSTS[@]}
+[[ "$WORLD" == 4 || "$WORLD" == 6 ]] || die "DS41_HOSTS must list exactly 4 (TP4) or 6 (TP6) hosts (got ${WORLD})"
+RANKS="$(seq -s ' ' 0 $((WORLD - 1)))"
+default_peers() {
+  local prefix="$1" first="$2" port="$3" i out=""
+  for ((i = 0; i < WORLD; i++)); do out+="${out:+,}${prefix}$((first + i)):${port}"; done
+  printf '%s\n' "$out"
+}
+DS41_PEERS="${DS41_PEERS:-$(default_peers 198.51.100. 11 29610)}"
+DS41_PEERS_RAIL1="${DS41_PEERS_RAIL1:-$(default_peers 192.0.2. 1 29611)}"
 DS41_VERBS="${DS41_VERBS:-rocep1s0f0:3,roceP2p1s0f0:3}"
 DS41_SERVE_BIN="${DS41_SERVE_BIN:-~/ds41-run/ds41-serve}"
 DS41_LIB="${DS41_LIB:-~/ds41-run/libds41_fast.so}"
-DS41_PACK_DIR="${DS41_PACK_DIR:-~/models/ds41-pack-tp4}"
+DS41_PACK_DIR="${DS41_PACK_DIR:-~/models/ds41-pack-tp${WORLD}}"
 DS41_PACK_MANIFEST="${DS41_PACK_MANIFEST:-${DS41_PACK_DIR}/pack_manifest.json}"
 DS41_TOKENIZER="${DS41_TOKENIZER:-${DS41_PACK_DIR}/tokenizer.json}"
 [[ -n "$CLI_TOKENIZER" ]] && DS41_TOKENIZER="$CLI_TOKENIZER"
@@ -221,10 +233,8 @@ DS41_RUN_DIR="${DS41_RUN_DIR:-~/.cache/ds41-fast-cluster}"
 DS41_HEALTH_TIMEOUT="${DS41_HEALTH_TIMEOUT:-180}"
 DS41_STOP_TIMEOUT="${DS41_STOP_TIMEOUT:-10}"
 
-if ! declare -p DS41_HOSTS >/dev/null 2>&1; then DS41_HOSTS="spark-01 spark-02 spark-03 spark-04"; fi
 if ! declare -p DS41_SSH >/dev/null 2>&1; then DS41_SSH="ssh -o BatchMode=yes -o ConnectTimeout=10"; fi
 
-get_array DS41_HOSTS split; HOSTS=(${REPLY_ARR[@]+"${REPLY_ARR[@]}"})
 IFS=',' read -r -a PEER_LIST <<<"$DS41_PEERS"
 IFS=',' read -r -a PEER_LIST_R1 <<<"$DS41_PEERS_RAIL1"
 get_array DS41_SSH split;   SSH_CMD=(${REPLY_ARR[@]+"${REPLY_ARR[@]}"})
@@ -271,7 +281,7 @@ valid_uint()  { [[ "$1" =~ ^(0|[1-9][0-9]{0,9})$ ]]; }
 validate_peer_list() {
   local label="$1"; shift
   local list=("$@") i j p
-  [[ ${#list[@]} -eq 4 ]] || die "$label must list exactly 4 IPv4:port entries (got ${#list[@]})"
+  [[ ${#list[@]} -eq $WORLD ]] || die "$label must list exactly $WORLD IPv4:port entries, one per host (got ${#list[@]})"
   for i in $RANKS; do
     p="${list[$i]}"
     [[ "$p" == *:* ]] && valid_ipv4 "${p%:*}" && valid_port "${p##*:}" \
@@ -284,7 +294,7 @@ validate_peer_list() {
 
 validate_config() {
   local i j n p nl=$'\n'
-  [[ ${#HOSTS[@]} -eq 4 ]] || die "DS41_HOSTS must list exactly 4 hosts (got ${#HOSTS[@]})"
+  [[ ${#HOSTS[@]} -eq $WORLD ]] || die "DS41_HOSTS must list exactly $WORLD hosts (got ${#HOSTS[@]})"
   for i in $RANKS; do
     [[ "${HOSTS[$i]}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]] || die "invalid host at rank $i: '${HOSTS[$i]}'"
     for ((j = 0; j < i; j++)); do
@@ -437,8 +447,8 @@ mode_summary() {
       vis_str=" | vision=on(zero-copy)"
     fi
   fi
-  printf 'ds41-fast v0.7 TP4 | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
-    "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
+  printf 'ds41-fast v0.7 TP%d | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
+    "$WORLD" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }
 
 # ---------------------------------------------------------------------------------------------------------
@@ -447,7 +457,7 @@ mode_summary() {
 if [[ "$DRY_RUN" == 1 ]]; then
   echo "dry run: nothing executed. Mode: $(mode_summary)"
   echo "launch generation: ${LAUNCH_GEN_ID} (per-rank flock: ${DS41_RUN_DIR}/rank<r>.lock)"
-  echo "rank 0 HTTP bind: http://${HTTP_BIND_HOST}:${DS41_PORT} (loopback only; ranks 1..3 bind no HTTP port)"
+  echo "rank 0 HTTP bind: http://${HTTP_BIND_HOST}:${DS41_PORT} (loopback only; ranks 1..$((WORLD - 1)) bind no HTTP port)"
   echo "peers: ${DS41_PEERS} | verbs=${DS41_VERBS}"
   glp_preview=""
   if [[ -n "$DS41_GLP_FILE" ]]; then
@@ -465,15 +475,15 @@ if [[ "$DRY_RUN" == 1 ]]; then
       fi
     fi
     echo "  $(rank_label "$idx"):"
-    echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=4 DS41_PEERS=${DS41_PEERS} DS41_PEERS_RAIL1=${DS41_PEERS_RAIL1} DS41_VERBS=${DS41_VERBS} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=${DS41_MIN_FREE_MIB} ${ENV_WORDS[*]+"${ENV_WORDS[*]}"} \\"
-    echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size 4 --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS} --peers ${DS41_PEERS} --verbs ${DS41_VERBS} ${role_arg}${vis_arg}${glp_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
+    echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=${WORLD} DS41_PEERS=${DS41_PEERS} DS41_PEERS_RAIL1=${DS41_PEERS_RAIL1} DS41_VERBS=${DS41_VERBS} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=${DS41_MIN_FREE_MIB} ${ENV_WORDS[*]+"${ENV_WORDS[*]}"} \\"
+    echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size ${WORLD} --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS} --peers ${DS41_PEERS} --verbs ${DS41_VERBS} ${role_arg}${vis_arg}${glp_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
   done
   if [[ "$DS41_PREBOOT_COMPACT" == 1 ]]; then
     echo "pre-boot compact: sync && echo 1 > /proc/sys/vm/compact_memory (DS41_PREBOOT_COMPACT=1; non-fatal, skipped if passwordless sudo unavailable)"
   else
     echo "pre-boot compact: disabled (DS41_PREBOOT_COMPACT=0)"
   fi
-  echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer${DS41_GLP_FILE:+, glp}) across 4 ranks + rank packs + L1/L14 Engram + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
+  echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer${DS41_GLP_FILE:+, glp}) across ${WORLD} ranks + rank packs + L1/L14 Engram + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
   exit 0
 fi
 
@@ -583,7 +593,7 @@ if [ "$RANK" = "0" ] && [ -n "$VIS_PACK_IN" ]; then
 fi
 [ -f "$BIN" ] && [ -x "$BIN" ] || fail "ds41-serve not executable at $BIN"
 [ -f "$LIB" ] && [ -r "$LIB" ] || fail "libds41_fast.so not readable at $LIB"
-[ -f "$PACK_DIR/rank$RANK.ds41" ] && [ -r "$PACK_DIR/rank$RANK.ds41" ] || fail "missing TP4 pack $PACK_DIR/rank$RANK.ds41"
+[ -f "$PACK_DIR/rank$RANK.ds41" ] && [ -r "$PACK_DIR/rank$RANK.ds41" ] || fail "missing rank pack $PACK_DIR/rank$RANK.ds41"
 meta="$PACK_DIR/engram_hash_meta_1214.bin"
 [ -f "$meta" ] && [ -r "$meta" ] && [ -s "$meta" ] || fail "missing or empty Engram hash metadata $meta"
 for layer in 1 14; do
@@ -667,9 +677,10 @@ while alive; do
 done
 '
 
-LAUNCH_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"; BIN_IN="$4"; LIB_IN="$5"; PACK_DIR_IN="$6"; MANIFEST_IN="$7"; TOKENIZER_IN="$8"; CUDA_LIB="$9"; FLOOR_MIB="${10}"; MAX_SLOTS="${11}"; KV_TOKENS="${12}"; MAX_MODEL_LEN="${13}"; PEERS="${14}"; PEERS_R1="${15}"; VERBS="${16}"; GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; NENV="${21}"; shift 21
+LAUNCH_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"; BIN_IN="$4"; LIB_IN="$5"; PACK_DIR_IN="$6"; MANIFEST_IN="$7"; TOKENIZER_IN="$8"; CUDA_LIB="$9"; FLOOR_MIB="${10}"; MAX_SLOTS="${11}"; KV_TOKENS="${12}"; MAX_MODEL_LEN="${13}"; PEERS="${14}"; PEERS_R1="${15}"; VERBS="${16}"; GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; WORLD_IN="${21}"; NENV="${22}"; shift 22
 '"$PRELUDE"'
 '"WD_BODY=$(printf '%q' "$WD_BODY")"'
+case "$WORLD_IN" in 4|6) ;; *) fail "unsupported world size $WORLD_IN" ;; esac
 ENV_WORDS=(); i=0; while [ "$i" -lt "$NENV" ]; do ENV_WORDS+=("$1"); shift; i=$((i + 1)); done
 BIN="$(expand "$BIN_IN")"
 LIB="$(expand "$LIB_IN")"
@@ -705,7 +716,7 @@ done
 RUN_ENV=(
   "LD_LIBRARY_PATH=${LIB_DIR}:${CUDA_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   "DS41_RANK=${RANK}"
-  "DS41_WORLD_SIZE=4"
+  "DS41_WORLD_SIZE=${WORLD_IN}"
   "DS41_PEERS=${PEERS}"
   "DS41_PEERS_RAIL1=${PEERS_R1}"
   "DS41_VERBS=${VERBS}"
@@ -724,7 +735,7 @@ if [ "$RANK" = "0" ]; then
 fi
 RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 [ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"
-setsid env "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size 4 --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >"$LOG" 2>&1 </dev/null 9>&- &
+setsid env "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_IN" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
 START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
 end=$((SECONDS + 10)); ok=0
@@ -791,7 +802,7 @@ launch_rank() {
     "$DS41_PACK_DIR" "$DS41_PACK_MANIFEST" "$DS41_TOKENIZER" "$DS41_CUDA_LIB_DIR" \
     "$DS41_MIN_FREE_MIB" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" \
     "$DS41_PEERS" "$DS41_PEERS_RAIL1" "$DS41_VERBS" \
-    "$DS41_GLP_FILE" "$DS41_GLP_ALPHA" "$DS41_VISION" "$DS41_VISION_PACK" \
+    "$DS41_GLP_FILE" "$DS41_GLP_ALPHA" "$DS41_VISION" "$DS41_VISION_PACK" "$WORLD" \
     "${#ENV_WORDS[@]}" ${ENV_WORDS[@]+"${ENV_WORDS[@]}"} "${args[@]}"
 }
 
@@ -816,7 +827,7 @@ abort_start() {
 # Execute: Pre-flight -> Launch -> Readiness
 # ---------------------------------------------------------------------------------------------------------
 echo "mode: $(mode_summary)"
-echo "pre-flight on 4 nodes ..."
+echo "pre-flight on ${WORLD} nodes (TP${WORLD}) ..."
 fanout preflight_rank
 ref=""; rc=0
 for idx in $RANKS; do
@@ -848,7 +859,7 @@ echo "pre-flight OK (ds41-serve ${ref_bin}, libds41_fast.so ${ref_lib}, manifest
 
 trap 'abort_start "interrupted"' INT TERM
 START_LAUNCHED=1
-echo "launching 4 ranks (gen=${LAUNCH_GEN_ID}) ..."
+echo "launching ${WORLD} ranks (gen=${LAUNCH_GEN_ID}) ..."
 fanout launch_rank
 for idx in $RANKS; do
   line="$(grep '^LAUNCHED ' "$WORK/launch_rank.$idx" | tail -n 1 || true)"
@@ -886,7 +897,7 @@ if [[ "$code" != 200 || "$rc" != 0 ]]; then
   abort_start "cluster did not become healthy within $((SECONDS - t0))s (last http=${code:-none})"
 fi
 
-# Final mandatory liveness verification across ALL 4 ranks (never ignore SSH exit 255!)
+# Final mandatory liveness verification across ALL ranks (never ignore SSH exit 255!)
 fanout alive_rank
 alive_rc=0
 for idx in $RANKS; do

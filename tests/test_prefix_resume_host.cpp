@@ -605,6 +605,21 @@ static void test_dispatch_class_gate() {
         }
     }
     REQUIRE(checked > 40);
+    // TP6 (C=16128, SP active at 1025, ping-pong disabled -> pp_min_m=INT32_MAX):
+    // lead-in chunk m1 in [1025, 3583] stays in the same dispatch class as C=16128.
+    const pr::DispatchThresholds tp6_th{1025, INT32_MAX};
+    for (int32_t tp6_c : {16128, 8064}) {
+        const int32_t tp6_d = tp6_c + 4096;
+        const int32_t tp6_p = tp6_c + 2048;
+        const int32_t tp6_lcp = tp6_c + 1200;
+        pr::Inputs ti{tp6_lcp, tp6_p, tp6_d, tp6_c, cold_prov(tp6_d, tp6_c, tp6_th)};
+        ti.disp = tp6_th;
+        const pr::Plan tp6_plan = pr::plan_best(2, ti);
+        REQUIRE(pr::plan_invariants_hold(tp6_plan, ti));
+        REQUIRE(tp6_plan.found);
+        REQUIRE(regime_ok(tp6_plan.replay_start, tp6_plan.keep_len, tp6_plan.first_chunk, tp6_p, tp6_c, tp6_d, tp6_th));
+        REQUIRE(simulate(tp6_plan.replay_start, tp6_plan.keep_len, tp6_p).exact);
+    }
     std::printf("  dispatch-class fuzz: %d plans ok\n", checked);
 }
 
@@ -700,12 +715,15 @@ struct SimVote {
 static std::vector<pr::ResumeAdmission> run_ranks(std::vector<int> apply_mode, std::vector<int> reset_mode,
                                                   bool transport_ok = true) {
     // mode: 0 = ok, 1 = returns false, 2 = throws
+    const int world = static_cast<int>(apply_mode.size());
+    REQUIRE(world == static_cast<int>(reset_mode.size()) && world > 0);
     SimVote sv;
+    sv.world = world;
     sv.transport_ok = transport_ok;
-    std::vector<pr::ResumeAdmission> out(4, pr::ResumeAdmission::kCommitted);
-    std::vector<int> resets(4, 0);
+    std::vector<pr::ResumeAdmission> out(static_cast<size_t>(world), pr::ResumeAdmission::kCommitted);
+    std::vector<int> resets(static_cast<size_t>(world), 0);
     std::vector<std::thread> th;
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < world; ++r) {
         th.emplace_back([&, r] {
             out[static_cast<size_t>(r)] = pr::run_resume_admission(
                 [&]() -> bool {
@@ -721,7 +739,7 @@ static std::vector<pr::ResumeAdmission> run_ranks(std::vector<int> apply_mode, s
         });
     }
     for (auto& t : th) t.join();
-    for (int r = 1; r < 4; ++r) REQUIRE(out[static_cast<size_t>(r)] == out[0]); // rank-consistent
+    for (int r = 1; r < world; ++r) REQUIRE(out[static_cast<size_t>(r)] == out[0]); // rank-consistent
     return out;
 }
 
@@ -734,6 +752,11 @@ static void test_rollback_ack() {
     REQUIRE(run_ranks({0, 1, 0, 0}, {0, 0, 0, 2})[0] == A::kFatal);        // reset throws
     REQUIRE(run_ranks({0, 0, 0, 0}, {1, 1, 1, 1})[0] == A::kCommitted);    // reset never runs on commit
     REQUIRE(run_ranks({0, 0, 0, 0}, {0, 0, 0, 0}, /*transport_ok=*/false)[0] == A::kFatal);
+    // TP6 (6 ranks): ranks 4 and 5 participate in commit, rollback, and fatal-reset voting.
+    REQUIRE(run_ranks({0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0})[0] == A::kCommitted);
+    REQUIRE(run_ranks({0, 0, 0, 0, 1, 0}, {0, 0, 0, 0, 0, 0})[0] == A::kRolledBack);
+    REQUIRE(run_ranks({0, 0, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 0})[0] == A::kRolledBack);
+    REQUIRE(run_ranks({0, 0, 0, 0, 1, 0}, {0, 0, 0, 0, 0, 1})[0] == A::kFatal);
 }
 
 int main() {

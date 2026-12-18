@@ -212,6 +212,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // Local views only. Both streams consume the same row as the BF16 router.
     auto* const d_act_fp8_ = this->d_act_fp8_ + static_cast<size_t>(activation_row) * H;
     auto* const d_act_scale_ = this->d_act_scale_ + static_cast<size_t>(activation_row) * (H / 32);
+    const int W = weights_->world_size();
     const int R = weights_->rank();
     const int I_rank = lw.experts.inter_per_rank;
     const int I_shared = lw.shared_w1.rows;
@@ -221,8 +222,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         M <= kDecodeGraphMaxM && layer_id >= 0 && layer_id < kNumLayers
         ? reinterpret_cast<int32_t*>(d_tetris_eids_ + ds41::moe_tetris::kTetrisBufElems) + layer_id
         : d_num_active_;
-    const int M_sp_stride = sp_active ? ((M + 3) / 4) : M;
-    const int M_pad       = sp_active ? (M_sp_stride * 4) : M;
+    const int M_sp_stride = sp_active ? ((M + W - 1) / W) : M;
+    const int M_pad       = sp_active ? (M_sp_stride * W) : M;
     const int M_sp        = sp_active
         ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R)
                       : std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)))
@@ -270,7 +271,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // Decide P24B before scheduling the shared producer. A disabled Direct-MR
     // path, incompatible band width or MAX_M cap must retain the P13C cutoff.
     const bool use_w2_opt = (M >= 129) && env_prefill_opt_enabled();
-    const bool use_w2_p13e = use_w2_opt && env_prefill_w2_p13e();
+    const bool use_w2_p13e = use_w2_opt && (I_rank == 576 || I_rank == 384) && env_prefill_w2_p13e();
     const bool sp_w2_overlap_env = sp_active && []() noexcept -> bool {
         const char* e = std::getenv("DS41_SP_W2_OVERLAP");
         if (!e || e[0] == '\0') return true;
@@ -291,7 +292,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
                   M, H, comm_.w2_direct_mr_max_q_bytes, 0, 0,
                   ds41::prefill_p16b::env_w2_direct_mr_bands(),
-                  sp_cyclic4 ? c4_trim_off : -1)
+                  sp_cyclic4 ? c4_trim_off : -1,
+                  W)
             : ds41::prefill_p16b::W2DirectMrBandPlan{};
     const bool use_ced_w2_p24b =
         sp_cyclic4 && direct_mr_plan.valid && direct_mr_plan.c4_trim_off >= 0 &&
@@ -314,16 +316,17 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     }
     const bool use_p13c_decode_moe_pre =
         (M >= 1 && M <= p13c_max_m) && tc_dec &&
-        env_decode_moe_opt() && (I_rank == 576 || I_rank == 512) && ((H & 63) == 0);
+        env_decode_moe_opt() && (I_rank == 576 || I_rank == 512 || I_rank == 384) && ((H & 63) == 0);
     // Pass 16F/17D: Persistent LPT-Sorted Hybrid MoE Decode (`DS41_DECODE_MOE_LPT=1`, M = 4..96) +
     // Pass 17D-B Wave-Major LPT-1K + 2-Wave Wormhole (`2560+2560` M=9..32, optional `4096+1024` M=6..8)!
     const bool profile_separately = ds41::decode_moe_lpt::profile_lpt_separately(
         op_prof_ != nullptr, weights_->world_size());
     const bool extend_lpt = short_prompt_lpt && ds41::decode_moe_lpt::extend_prompt_lpt(
         short_prompt_lpt, M, I_rank, ds41::decode_moe_lpt::decode_moe_lpt_env_mode(), profile_separately);
+    const int lpt_auto_max_m = (W == 6 && I_rank == 384) ? 48 : ds41::decode_moe_lpt::kLptAutoMaxM;
     const bool use_decode_moe_lpt_pre =
         use_p13c_decode_moe_pre && (!force_prefill_kernels) && (!sp_active) &&
-        ((H & 1023) == 0) && (extend_lpt || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M)) &&
+        ((H & 1023) == 0) && (extend_lpt || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M, -1, lpt_auto_max_m)) &&
         (d_moe_lpt_state_ != nullptr);
     const int lpt_wh_w0_cols = ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
     const ds41::decode_moe_lpt::LptDispatch lpt_dispatch{
@@ -550,9 +553,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     prof_start();
     const bool use_p13c_decode_moe =
         (M >= 1 && M <= p13c_max_m) && tc_dec &&
-        env_decode_moe_opt() && (I_rank == 576 || I_rank == 512) && ((H & 63) == 0);
-    const bool shape_a4_ok       = ((I_rank % 96) == 0) && (I_rank == 576) && ((H % 256) == 0);
-    const bool use_a4_w1w3_dec   = (!use_p13c_decode_moe) && (!force_prefill_kernels) && (M >= 17 && M <= 96) && tc_dec && shape_a4_ok;
+        env_decode_moe_opt() && (I_rank == 576 || I_rank == 512 || I_rank == 384) && ((H & 63) == 0);
+    const bool shape_a4_ok       = ((I_rank % 96) == 0) && (I_rank == 576 || I_rank == 384) && ((H % 256) == 0);
+    const bool use_a4_w1w3_dec   = (!use_p13c_decode_moe) && (!force_prefill_kernels) && (M >= 17 && M <= 96) && tc_dec && shape_a4_ok && (I_rank == 576);
     const bool use_a4_c4_prefill = (!use_p13c_decode_moe) && (M >= 17 || force_prefill_kernels) && shape_a4_ok && !use_a4_w1w3_dec;
     const int a4_m_tile = env_prefill_opt_enabled() ? 128 : ((M <= 2048) ? 64 : 128);
     // Pass 16H: Expert-Adaptive Hybrid W1W3 (`M in [160, 2560]`, 0-ULP & BINV=1 exact):
@@ -561,7 +564,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     const bool use_p16h_hybrid_a4 =
         use_a4_c4_prefill && env_prefill_moe_hybrid_w1w3() && env_prefill_opt_enabled() && tc_dec && env_decode_moe_opt() &&
         (a4_m_tile == 128) && (M >= 160 && M <= 2560) &&
-        (I_rank == 576) && ((H & 1023) == 0) && (d_moe_sparse_ei_ != nullptr);
+        (I_rank == 576 || I_rank == 384) && ((H & 1023) == 0) && (d_moe_sparse_ei_ != nullptr);
     // Pass 15Q: Prefill MoE Turbo toggles (strictly 0-ULP; BINV=1 for M<=1024 stays 100% untouched!)
     const bool p15q_moe_ok =
         use_a4_c4_prefill && env_prefill_opt_enabled() &&
@@ -571,7 +574,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     const bool use_w2_zipf =
         (!use_p16h_hybrid_a4) && p15q_moe_ok && env_w2_zipf_interleave() && (M >= 128);
     const bool use_w2_p15l_l2pin =
-        p15q_moe_ok && env_prefill_w2_l2pin() && env_prefill_w2_p13e() &&
+        p15q_moe_ok && (I_rank == 576) && env_prefill_w2_l2pin() && env_prefill_w2_p13e() &&
         (M >= 1024) && (l2_persist_max_bytes_ > 0u) && (l2_policy_max_win_bytes_ > 0u);
     const bool use_discard_l2 =
         p15q_moe_ok && env_prefill_discard_l2() && (M >= 256);
@@ -790,9 +793,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             float*   rw_dst   = sp_active ? (d_router_rw_ + sp_ro * kTopK) : d_router_rw_;
             const size_t moe_q_bytes = static_cast<size_t>(M_sp_stride) * kSpMoeAgRowBytes;
             const size_t q_local_cap =
-                static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
+                static_cast<size_t>(cfg_.max_batch_tokens) * ds41::attn_max_heads(W) * kHeadDim * sizeof(__nv_bfloat16);
             const bool sp_packed_moe_ag_ok =
-                sp_active && (H == kHiddenSize) && (kTopK == 6) && (4u * moe_q_bytes <= q_local_cap);
+                sp_active && (H == kHiddenSize) && (kTopK == 6) && (static_cast<size_t>(W) * moe_q_bytes <= q_local_cap);
             uint8_t* const sp_packed_all = sp_packed_moe_ag_ok ? reinterpret_cast<uint8_t*>(d_q_local_) : nullptr;
             uint8_t* const sp_packed_q   = sp_packed_moe_ag_ok ? (sp_packed_all + static_cast<size_t>(R) * moe_q_bytes) : nullptr;
             const bool use_direct_ag_tail = sp_packed_moe_ag_ok && direct_moe_ag_ready;
@@ -934,8 +937,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 comm_.ring_decode_ag_enabled, /*sp_active=*/false);
         if (next_shard_qkv && p38a::split_prefetch(M) && comm_.decode_direct_mr_enabled &&
             next_lw.wq_a.valid() && next_lw.wkv.valid()) {
-            const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank);
-            const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim);
+            const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank, weights_->world_size());
+            const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim, weights_->world_size());
             if (qa.bytes && kv.bytes) {
                 comm_.set_next_l2_prefetch(next_lw.wq_a.weight + qa.offset, qa.bytes,
                                            next_lw.wkv.weight + kv.offset, kv.bytes);
@@ -944,8 +947,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         if (next_lw.wq_a.valid()) {
             if (next_shard_qkv && next_lw.wq_a.rows >= kQLoraRank) {
-                const int qr_local = kQLoraRank / 4;
-                p0 = next_lw.wq_a.weight + static_cast<size_t>(R * qr_local) * next_lw.wq_a.cols;
+                const int qr_local = ds41::sharded::shard_qkv_qr_local(R, weights_->world_size(), kQLoraRank);
+                const int qr_off   = ds41::sharded::shard_qkv_qr_offset(R, weights_->world_size(), kQLoraRank);
+                p0 = next_lw.wq_a.weight + static_cast<size_t>(qr_off) * next_lw.wq_a.cols;
                 b0 = std::min<size_t>(static_cast<size_t>(qr_local) * next_lw.wq_a.cols, 8ULL * 1024 * 1024);
             } else {
                 p0 = next_lw.wq_a.weight;
@@ -953,8 +957,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
         }
         if (next_lw.wq_b.valid()) {
+            const int H_off_next = ds41::attn_head_offset_for_rank(R, weights_->world_size());
             const int wqb_rows = next_lw.attn_sharded_in_pack ? next_lw.wq_b.rows : (H_local * kHeadDim);
-            const int wqb_off  = next_lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_off  = next_lw.attn_sharded_in_pack ? 0 : (H_off_next * kHeadDim);
             if (wqb_off + wqb_rows <= next_lw.wq_b.rows) {
                 const void* z2b_ptr = nullptr;
                 size_t      z2b_bytes = 0u;
@@ -1367,95 +1372,117 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                 }
             } else if (use_w2_p13e) {
-                if (use_w2_inplace) {
-                    if (a4_m_tile == 64) {
-                        rt_prefill_moe_w2_p13e_kernel<64, true><<<band_sm_count, 512, 49152, stream_>>>(
-                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                            d_expert_offs_, d_active_exp_,
-                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                auto launch_p13e = [&](auto k_tag) {
+                    constexpr int KD = decltype(k_tag)::value;
+                    if (use_w2_inplace) {
+                        if (a4_m_tile == 64) {
+                            rt_prefill_moe_w2_p13e_kernel<64, true, KD><<<band_sm_count, 512, 49152, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_,
+                                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                                H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                        } else {
+                            rt_prefill_moe_w2_p13e_kernel<128, true, KD><<<band_sm_count, 512, 65536, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_,
+                                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                                H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                        }
                     } else {
-                        rt_prefill_moe_w2_p13e_kernel<128, true><<<band_sm_count, 512, 65536, stream_>>>(
-                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                            d_expert_offs_, d_active_exp_,
-                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                        if (a4_m_tile == 64) {
+                            rt_prefill_moe_w2_p13e_kernel<64, false, KD><<<band_sm_count, 512, 49152, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_,
+                                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                                H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                        } else {
+                            rt_prefill_moe_w2_p13e_kernel<128, false, KD><<<band_sm_count, 512, 65536, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_,
+                                d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                                H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                        }
                     }
-                } else {
-                    if (a4_m_tile == 64) {
-                        rt_prefill_moe_w2_p13e_kernel<64, false><<<band_sm_count, 512, 49152, stream_>>>(
-                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                            d_expert_offs_, d_active_exp_,
-                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
-                    } else {
-                        rt_prefill_moe_w2_p13e_kernel<128, false><<<band_sm_count, 512, 65536, stream_>>>(
-                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                            d_expert_offs_, d_active_exp_,
-                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
-                    }
-                }
+                };
+                if (I_rank == 384) launch_p13e(std::integral_constant<int, 384>{});
+                else               launch_p13e(std::integral_constant<int, 576>{});
             } else if (use_w2_inplace) {
-                if (a4_m_tile == 64) {
-                    rt_prefill_moe_w2_c4_opt_kernel<64, true><<<band_sm_count, 512, 49152, stream_>>>(
-                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                        d_expert_offs_, d_active_exp_,
-                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                        sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                        H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
-                } else {
-                    rt_prefill_moe_w2_c4_opt_kernel<128, true><<<band_sm_count, 512, 65536, stream_>>>(
-                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                        d_expert_offs_, d_active_exp_,
-                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                        sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                        H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
-                }
+                auto launch_opt = [&](auto k_tag) {
+                    constexpr int KD = decltype(k_tag)::value;
+                    if (a4_m_tile == 64) {
+                        rt_prefill_moe_w2_c4_opt_kernel<64, true, KD><<<band_sm_count, 512, 49152, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                    } else {
+                        rt_prefill_moe_w2_c4_opt_kernel<128, true, KD><<<band_sm_count, 512, 65536, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                    }
+                };
+                if (I_rank == 384) launch_opt(std::integral_constant<int, 384>{});
+                else               launch_opt(std::integral_constant<int, 576>{});
             } else if (use_w2_opt) {
-                if (a4_m_tile == 64) {
-                    rt_prefill_moe_w2_c4_opt_kernel<64, false><<<band_sm_count, 512, 49152, stream_>>>(
-                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                        d_expert_offs_, d_active_exp_,
-                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                        sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                        H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
-                } else {
-                    rt_prefill_moe_w2_c4_opt_kernel<128, false><<<band_sm_count, 512, 65536, stream_>>>(
-                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                        d_expert_offs_, d_active_exp_,
-                        d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                        sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                        H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
-                }
-            } else if (a4_m_tile == 64) {
-                rt_moe_prefill_w2_c4_k128_kernel<64><<<band_sm_count, 512, 49152, stream_>>>(
-                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                    d_expert_offs_, d_active_exp_,
-                    d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                    H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                auto launch_opt = [&](auto k_tag) {
+                    constexpr int KD = decltype(k_tag)::value;
+                    if (a4_m_tile == 64) {
+                        rt_prefill_moe_w2_c4_opt_kernel<64, false, KD><<<band_sm_count, 512, 49152, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                    } else {
+                        rt_prefill_moe_w2_c4_opt_kernel<128, false, KD><<<band_sm_count, 512, 65536, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                    }
+                };
+                if (I_rank == 384) launch_opt(std::integral_constant<int, 384>{});
+                else               launch_opt(std::integral_constant<int, 576>{});
             } else {
-                rt_moe_prefill_w2_c4_k128_kernel<128><<<band_sm_count, 512, 65536, stream_>>>(
-                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                    d_expert_offs_, d_active_exp_,
-                    d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
-                    H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                auto launch_k128 = [&](auto k_tag) {
+                    constexpr int KD = decltype(k_tag)::value;
+                    if (a4_m_tile == 64) {
+                        rt_moe_prefill_w2_c4_k128_kernel<64, KD><<<band_sm_count, 512, 49152, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                    } else {
+                        rt_moe_prefill_w2_c4_k128_kernel<128, KD><<<band_sm_count, 512, 65536, stream_>>>(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_,
+                            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                            lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                            sh_ptr, d_moe_out_band_, d_moe_ticket_, d_dst_f32, ctr_ptr,
+                            H, nt0, cur_nt, out_stride, out_cbase, band_sh_inline);
+                    }
+                };
+                if (I_rank == 384) launch_k128(std::integral_constant<int, 384>{});
+                else               launch_k128(std::integral_constant<int, 576>{});
             }
         };
 
@@ -1516,9 +1543,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 M, H, I_rank, a4_m_tile, lw.experts.tma_w2_valid,
                 ds41::prefill_moe_tma::env_moe_tma_w2_mode(),
                 reinterpret_cast<uintptr_t>(d_moe_act_fp8_));
-            const bool use_p24a_sb = (!use_ced_w2_p18b && a4_m_tile == 128) &&
+            const bool use_p24a_sb = (!use_ced_w2_p18b && a4_m_tile == 128 && (I_rank == 576 || I_rank == 384)) &&
                                      ds41::prefill_p24a::env_w2_p24a_enabled() && !use_tma_w2_sb;
-            // Both fused prefixes require the same aligned, in-band K576 FP8 inputs.
+            // Both fused prefixes require the same aligned, in-band K576/K384 FP8 inputs.
             const bool can_fuse_sh = ds41::prefill_p24a::can_use_w2_p24a_fused_shared(
                 use_ced_w2_p24b || use_p24a_sb,
                 use_ced_w2_p24b ? ds41::ced_w2_p24b::env_p42d_fuse_shared()
@@ -1528,7 +1555,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 reinterpret_cast<uintptr_t>(d_shared_act_fp8_), reinterpret_cast<uintptr_t>(d_shared_act_sc_),
                 reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
                 reinterpret_cast<uintptr_t>(lw.shared_w2.scale));
-            const bool use_p24a_fused_sh = !use_ced_w2_p24b && can_fuse_sh;
+            const bool use_p24a_fused_sh = !use_ced_w2_p24b && can_fuse_sh && (I_shared == I_rank);
             const bool use_p42d_fused_sh = use_ced_w2_p24b && can_fuse_sh;
             if (sp_cyclic4 && ds41::pp_prof::env_pp_profile_level() >= 2) {
                 std::fprintf(stderr, "[ds41_pp_xray] rank=%d L=%d cyclic4 M=%d hybrid_w1w3=%d "
@@ -1681,9 +1708,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         }
                     }
                     uint32_t* ctr_ptr = d_moe_work_ctr_ + (ctr_idx++);
-                    if (a4_m_tile == 64) {
-                        if (use_p16b_discard) {
-                            rt_prefill_moe_w2_p16b_kernel<64, false, true, true><<<band_sm, 512, 49152, stream_>>>(
+                    auto launch_p16b = [&](auto m_tag, auto disc_tag) {
+                        constexpr int MT = decltype(m_tag)::value;
+                        constexpr bool DISC = decltype(disc_tag)::value;
+                        constexpr size_t SMEM = (MT == 64) ? 49152u : 65536u;
+                        if (I_rank == 384) {
+                            rt_prefill_moe_w2_p16b_kernel<MT, false, true, DISC, 0, 384><<<band_sm, 512, SMEM, stream_>>>(
                                 d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                                 d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
                                 lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
@@ -1691,7 +1721,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
                                 ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
                         } else {
-                            rt_prefill_moe_w2_p16b_kernel<64, false, true, false><<<band_sm, 512, 49152, stream_>>>(
+                            rt_prefill_moe_w2_p16b_kernel<MT, false, true, DISC, 0, 576><<<band_sm, 512, SMEM, stream_>>>(
                                 d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                                 d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
                                 lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
@@ -1699,45 +1729,44 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
                                 ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
                         }
+                    };
+                    if (a4_m_tile == 64) {
+                        if (use_p16b_discard) launch_p16b(std::integral_constant<int, 64>{}, std::true_type{});
+                        else                  launch_p16b(std::integral_constant<int, 64>{}, std::false_type{});
                     } else if (use_p24a_sb) {
+                        auto launch_p24a = [&](auto disc_tag, auto fuse_tag) {
+                            constexpr bool DISC = decltype(disc_tag)::value;
+                            constexpr bool FUSE = decltype(fuse_tag)::value;
+                            auto run_k = [&](auto k_tag) {
+                                constexpr int KD = decltype(k_tag)::value;
+                                if constexpr (FUSE) {
+                                    rt_prefill_moe_w2_p24a_kernel<DISC, true, false, false, P24aRawTx, false, KD><<<band_sm, 512, 65536, stream_>>>(
+                                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                        d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                        nullptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                        H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, false, cur_nt,
+                                        ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
+                                        d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2.weight, lw.shared_w2.scale, M);
+                                } else {
+                                    rt_prefill_moe_w2_p24a_kernel<DISC, false, false, false, P24aRawTx, false, KD><<<band_sm, 512, 65536, stream_>>>(
+                                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                        d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                        sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                        H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
+                                        ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off);
+                                }
+                            };
+                            if (I_rank == 384) run_k(std::integral_constant<int, 384>{});
+                            else               run_k(std::integral_constant<int, 576>{});
+                        };
                         if (use_p16b_discard) {
-                            if (use_p24a_fused_sh) {
-                                rt_prefill_moe_w2_p24a_kernel<true, true><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    nullptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, false, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
-                                    d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2.weight, lw.shared_w2.scale, M);
-                            } else {
-                                rt_prefill_moe_w2_p24a_kernel<true, false><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off);
-                            }
+                            if (use_p24a_fused_sh) launch_p24a(std::true_type{}, std::true_type{});
+                            else                   launch_p24a(std::true_type{}, std::false_type{});
                         } else {
-                            if (use_p24a_fused_sh) {
-                                rt_prefill_moe_w2_p24a_kernel<false, true><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    nullptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, false, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
-                                    d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2.weight, lw.shared_w2.scale, M);
-                            } else {
-                                rt_prefill_moe_w2_p24a_kernel<false, false><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off);
-                            }
+                            if (use_p24a_fused_sh) launch_p24a(std::false_type{}, std::true_type{});
+                            else                   launch_p24a(std::false_type{}, std::false_type{});
                         }
                     } else {
                         if (use_p16b_discard) {
@@ -1750,13 +1779,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                     sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
                                     band_sm, H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
                                     ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off, stream_)) {
-                                rt_prefill_moe_w2_p16b_kernel<128, false, true, true><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
+                                launch_p16b(std::integral_constant<int, 128>{}, std::true_type{});
                             }
                         } else {
                             if (!use_tma_w2_sb || !ds41::prefill_moe_tma::launch_prefill_moe_w2_tma<false, true, false, 0>(
@@ -1768,13 +1791,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                     sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
                                     band_sm, H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
                                     ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off, stream_)) {
-                                rt_prefill_moe_w2_p16b_kernel<128, false, true, false><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
+                                launch_p16b(std::integral_constant<int, 128>{}, std::false_type{});
                             }
                         }
                     }
@@ -1981,7 +1998,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 lpt_dmr_sink.M         = M;
                 lpt_dmr_sink.w0_cols   = lpt_wh_w0_cols;
             } else if (comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
-                       (H == ds41::comm::kRingWormholeHiddenSize) && (weights_->world_size() == kWorldSize) &&
+                       (H == ds41::comm::kRingWormholeHiddenSize) && ds41::is_distributed_tp_world_size(W) &&
                        (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
                        (comm_.direct_mr_ring_dev_state != nullptr) &&
                        static_cast<bool>(comm_.direct_mr_select_op) &&

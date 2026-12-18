@@ -67,9 +67,10 @@ inline HeadSplitMode parse_head_split_env() noexcept {
 }
 
 // Returns HEADS_PER_CTA in {4, 8, 16}.
-// `H_local` must be a multiple of 16 for split-K CQSP decode attention.
+// `H_local` must be a multiple of 8 for split-K CQSP decode attention
+// (16 on TP4 / TP6 ranks 0..1; 8 on TP6 ranks 2..5).
 // Guaranteed:
-//   - M > 12 -> always 16 (unless explicitly forced via Force8 / Force4)
+//   - M > 12 -> always min(16, H_local) (unless explicitly forced via Force8 / Force4)
 //   - Always divides H_local evenly (H_local % ret == 0)
 //   - Only changes head ownership, never the number of softmax partials.
 inline constexpr int select_decode_attn_heads_per_cta(
@@ -80,7 +81,20 @@ inline constexpr int select_decode_attn_heads_per_cta(
     int max_pos,
     HeadSplitMode mode = HeadSplitMode::Auto
 ) noexcept {
-    if (H_local <= 0 || (H_local & 15) != 0) return 16;
+    if (H_local <= 0 || (H_local & 7) != 0) return 16;
+    if ((H_local & 15) != 0) {
+        // 8-head ranks (TP6 ranks 2..5): valid HEADS_PER_CTA in {4, 8}.
+        if (mode == HeadSplitMode::Force4) return 4;
+        if (mode == HeadSplitMode::Force8 || mode == HeadSplitMode::Force16) return 8;
+        if (M <= 0 || M > 12) return 8;
+        const int eff_splits = (num_splits > 0) ? num_splits : 1;
+        const int64_t base_ctas_8 = int64_t(eff_splits) * (H_local / 8) * M;
+        if (ratio == 0) {
+            if (eff_splits == 1 && (M == 1 || M > 8)) return 8;
+            return (base_ctas_8 <= 48) ? 4 : 8;
+        }
+        return (M <= 8 && base_ctas_8 <= 48) ? 4 : 8;
+    }
     if (mode == HeadSplitMode::Force16) return 16;
     if (mode == HeadSplitMode::Force8)  return 8;
     if (mode == HeadSplitMode::Force4)  return 4;

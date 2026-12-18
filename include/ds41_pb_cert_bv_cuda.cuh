@@ -2228,7 +2228,7 @@ __global__ void pb_cert_bv_merge_r1_kernel(
     const int k_b = (raw_k < 0) ? 0 : ((raw_k > bverify::kBvMaxK) ? bverify::kBvMaxK : raw_k);
     const int draft_off = d_slot_draft_off ? d_slot_draft_off[b] : (b * K_uniform);
     const int item_off  = d_slot_item_off  ? d_slot_item_off[b]  : (b * (K_uniform + 1));
-    const int W = (world_size < 1) ? 1 : ((world_size > 4) ? 4 : world_size);
+    const int W = (world_size < 1) ? 1 : ((world_size > ds41::kMaxWorldSize) ? ds41::kMaxWorldSize : world_size);
 
     __shared__ double sm_lzp_lo[bverify::kBvMaxK];
     __shared__ double sm_lzp_hi[bverify::kBvMaxK];
@@ -2245,7 +2245,7 @@ __global__ void pb_cert_bv_merge_r1_kernel(
 
     if (lane < k_b) {
         const int idx = draft_off + lane;
-        ShardIntervalLseTok shp[4];
+        ShardIntervalLseTok shp[ds41::kMaxWorldSize];
         for (int r = 0; r < W; ++r) {
             shp[r] = d_all_p_lse[r * total_drafts + idx];
         }
@@ -2263,7 +2263,7 @@ __global__ void pb_cert_bv_merge_r1_kernel(
             sm_lqx[lane] = ds41::stoch_sam::log_q_point_mass(xj, st);
             sm_ok[lane]  = mp.valid ? 1 : 0;
         } else {
-            bverify::ShardLogSumExpTok shq[4];
+            bverify::ShardLogSumExpTok shq[ds41::kMaxWorldSize];
             for (int r = 0; r < W; ++r) {
                 shq[r] = d_all_q_lse[r * total_drafts + idx];
             }
@@ -2342,7 +2342,7 @@ __global__ void pb_cert_bv_merge_r2_certify_kernel(
     const int fork_idx = d_slot_fork_item_idx ? d_slot_fork_item_idx[b] : -1;
     const int fork_d   = d_slot_fork_depth ? d_slot_fork_depth[b] : -1;
     const int fork_alt = d_slot_fork_alt_tok ? d_slot_fork_alt_tok[b] : -1;
-    const int W = (world_size < 1) ? 1 : ((world_size > 4) ? 4 : world_size);
+    const int W = (world_size < 1) ? 1 : ((world_size > ds41::kMaxWorldSize) ? ds41::kMaxWorldSize : world_size);
 
     __shared__ MergedIntervalCand sm_mc[bverify::kBvMaxK + 1];
     __shared__ MergedIntervalCand sm_fork_mc;
@@ -2350,7 +2350,7 @@ __global__ void pb_cert_bv_merge_r2_certify_kernel(
     __shared__ double sm_S_hi[bverify::kBvMaxK + 1];
 
     if (lane <= k_b) {
-        ShardIntervalCand sh[4];
+        ShardIntervalCand sh[ds41::kMaxWorldSize];
         for (int r = 0; r < W; ++r) {
             sh[r] = d_all_cands[r * total_items + item_off + lane];
         }
@@ -2361,7 +2361,7 @@ __global__ void pb_cert_bv_merge_r2_certify_kernel(
     } else if (lane == k_b + 1) {
         MergedIntervalCand fmc{};
         if (fork_idx >= 0 && fork_idx < total_items) {
-            ShardIntervalCand sh[4];
+            ShardIntervalCand sh[ds41::kMaxWorldSize];
             for (int r = 0; r < W; ++r) {
                 sh[r] = d_all_cands[r * total_items + fork_idx];
             }

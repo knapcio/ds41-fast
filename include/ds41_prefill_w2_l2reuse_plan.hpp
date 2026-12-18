@@ -140,7 +140,7 @@ inline bool can_use_w2_p24a_fused_shared(
     if (!run_shared || !sh_inline) return false;
     if (has_ext_shared_out || sh_ext_limit_tok > 0) return false;
     if (m_cur <= 0 || H <= 0 || (H & 255) != 0) return false;
-    if (I_sh != kP24aFusedSharedK || sh_w2_cols != kP24aFusedSharedK || sh_w2_rows != H) return false;
+    if ((I_sh != kP24aFusedSharedK && I_sh != 384) || sh_w2_cols != I_sh || sh_w2_rows != H) return false;
     if (sh_act_fp8_addr == 0u || sh_act_sc_addr == 0u || sh_w2_fp8_addr == 0u || sh_w2_sc_addr == 0u) return false;
     if ((sh_act_fp8_addr & 15u) != 0u || (sh_w2_fp8_addr & 15u) != 0u) return false;
     if ((sh_act_sc_addr & 1u) != 0u || (sh_w2_sc_addr & 1u) != 0u) return false;

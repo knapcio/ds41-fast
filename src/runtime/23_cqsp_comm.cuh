@@ -37,7 +37,7 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     release_enc_cqsp64_weights();
     const bool enc_want = env_enc_cqsp64();
     const bool dec_want = ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
-    if (!weights_ || weights_->world_size() != kWorldSize || (!enc_want && !dec_want)) {
+    if (!weights_ || !ds41::is_distributed_tp_world_size(weights_->world_size()) || (!enc_want && !dec_want)) {
         return false;
     }
 
@@ -62,7 +62,7 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
                     dst.ready     = true;
                     ++out_unsharded;
                 }
-            } else if (cqsp64_shard_eligible(lw)) {
+            } else if (weights_->world_size() == kWorldSize && cqsp64_shard_eligible(lw)) {
                 ++out_sharded;
             }
         }
@@ -628,8 +628,10 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
             d_rows_src, d_unique_src, d_act_fp8_, d_act_scale_, M, kEngramFlatDim, stream_);
     }
     if (use_shard) {
-        const int n_local = kEngramKvOutDim / 4; // 6400 (6400 % 32 == 0!)
-        const int row_off = weights_->rank() * n_local;
+        const int R = weights_->rank();
+        const int n_local   = ds41::sharded::shard_row_local(R, W, kEngramKvOutDim);
+        const int row_off   = ds41::sharded::shard_row_offset(R, W, kEngramKvOutDim);
+        const int wire_cols = ds41::sharded::shard_row_wire_cols(W, kEngramKvOutDim);
         if (d_unique_src != nullptr) {
             launch_linear_fp8_prequant(
                 d_act_fp8_, d_act_scale_, wkv, d_sharded_ag_tx_, true,
@@ -641,8 +643,8 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
                 wkv, d_sharded_ag_tx_, true,
                 M, n_local, kEngramFlatDim, row_off, 0, stream_);
         }
-        const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(n_local);
-        if (M == 1) {
+        const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(wire_cols);
+        if (M == 1 && W == 4) {
             // [4, 6400] IS [1, 25600] directly — zero extra unpack launch!
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_engram_kv_, elems_per_rank, stream_, err_out)) {
                 return false;
@@ -652,7 +654,7 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
                 return false;
             }
             ds41::sharded::launch_unpack_rowshard_bf16(
-                d_sharded_ag_buf_, d_engram_kv_, M, n_local, stream_);
+                d_sharded_ag_buf_, d_engram_kv_, M, n_local, stream_, W, kEngramKvOutDim);
         }
         return true;
     }

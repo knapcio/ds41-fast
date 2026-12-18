@@ -156,6 +156,39 @@ int main() {
         assert(!ds41::prefill_moe_tma::can_use_moe_tma_w2(m, 5120, 576, 128, true, -1, 16));
     }
     assert(ds41::ced_w2_p24b::should_use_ced_w2_direct_mr_p24b(1041, 5120, 576, 1024, 16384));
+    // TP6 Direct-MR W2 Slot-5 TX band planner & 6-rank circle-method peer mapping
+    {
+        const size_t cap6 = (36u << 20) / 5u; // 7.2 MiB per peer on W=6 (kRingSlotTxBytes / 5)
+        const auto w4k = p16::plan_w2_direct_mr_bands(4224, 5120, cap6, 0, 0, 0, -1, 6);
+        assert(w4k.valid && w4k.num_bands == 5 && w4k.band_cols == 1024 && w4k.q_rows == 704);
+        assert(w4k.pad_zero_count == 0u && w4k.pad_rank_mask == 0u);
+        const auto w16k = p16::plan_w2_direct_mr_bands(16128, 5120, cap6, 0, 0, 0, -1, 6);
+        assert(w16k.valid && w16k.num_bands == 10 && w16k.band_cols == 512 && w16k.q_rows == 2688);
+        assert(w16k.q_bytes <= cap6 && w16k.pad_zero_count == 0u);
+        // Non-multiple-of-6 M pads rank 5's tail rows (4097 = 6*683-1 -> 1 pad row; 4099 = 6*684-5 -> 5 pad rows)
+        const auto wodd1 = p16::plan_w2_direct_mr_bands(4097, 5120, cap6, 0, 0, 0, -1, 6);
+        assert(wodd1.valid && wodd1.q_rows == 683 && wodd1.pad_rank_mask == (1u << 5));
+        assert(wodd1.pad_zero_count == size_t(1 * wodd1.band_cols));
+        const auto wodd5 = p16::plan_w2_direct_mr_bands(4099, 5120, cap6, 0, 0, 0, -1, 6);
+        assert(wodd5.valid && wodd5.q_rows == 684 && wodd5.pad_rank_mask == (1u << 5));
+        assert(wodd5.pad_zero_count == size_t(5 * wodd5.band_cols));
+        // Exhaustively verify w2_direct_mr_map_token peer_k == ring_peer_index_w(self, owner, 6)
+        for (int self = 0; self < 6; ++self) {
+            for (int owner = 0; owner < 6; ++owner) {
+                const int tok = owner * w4k.q_rows + 17;
+                const auto d = p16::w2_direct_mr_map_token(tok, self, w4k.q_rows, w4k.band_cols, 128,
+                                                           0, 0, 0, -1, 6);
+                assert(d.local_row == 17 && d.elem_off == size_t(17) * w4k.band_cols + 128u);
+                if (owner == self) {
+                    assert(d.peer_k == -1);
+                } else {
+                    const int expected_k = ds41::comm::ring_peer_index_w(self, owner, 6);
+                    assert(d.peer_k == expected_k);
+                    assert(ds41::comm::ring_peer_rank_w(self, d.peer_k, 6) == owner);
+                }
+            }
+        }
+    }
     work_tables();
     std::puts("PASS P34B paired credits, Direct-MR layout, work tables and Mode-1 gates");
 }

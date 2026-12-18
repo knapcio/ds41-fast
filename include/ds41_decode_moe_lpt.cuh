@@ -96,15 +96,26 @@ inline bool inline_w2_enabled() noexcept {
 
 // The packer uses mode 1 for spans of at most one. Forward other
 // modes by byte offset, including literal rows and two-bit deltas.
-DS41_LPT_HD bool w2_descriptor(const uint8_t* blob, uint32_t offset, uint32_t& word) {
+template <int K_BLKS = 18>
+DS41_LPT_HD bool w2_descriptor_k(const uint8_t* blob, uint32_t offset, uint32_t& word) {
+    static_assert(K_BLKS == 12 || K_BLKS == 18);
     if (!blob || offset >= inline_w2::kFallback) return false;
     const auto* p = blob + offset;
     if (*p == pack::kScaleRow1Bit) {
-        const uint32_t bits = p[2] | (uint32_t(p[3]) << 8) | (uint32_t(p[4] & 3) << 16);
+        uint32_t bits = p[2];
+        if constexpr (K_BLKS == 18) {
+            bits |= (uint32_t(p[3]) << 8) | (uint32_t(p[4] & 3) << 16);
+        } else {
+            bits |= (uint32_t(p[3] & 0x0Fu) << 8);
+        }
         if (inline_w2::pack(p[1], bits, word)) return true;
     }
     word = inline_w2::kFallback | offset;
     return true;
+}
+
+DS41_LPT_HD bool w2_descriptor(const uint8_t* blob, uint32_t offset, uint32_t& word) {
+    return w2_descriptor_k<18>(blob, offset, word);
 }
 
 DS41_LPT_HD uint32_t unpack_4sc_mode1(uint32_t base4, uint32_t nb4) {
@@ -169,7 +180,7 @@ inline bool decode_moe_lpt_env_default() noexcept {
     return decode_moe_lpt_env_mode() != LptGateMode::Off;
 }
 
-inline bool decode_moe_lpt_enabled(int M, int override_flag = -1) noexcept {
+inline bool decode_moe_lpt_enabled(int M, int override_flag = -1, int max_auto_m = kLptAutoMaxM) noexcept {
     if (M < kLptMinM || M > kLptMaxM) return false;
     LptGateMode mode = decode_moe_lpt_env_mode();
     if (override_flag == 0) mode = LptGateMode::Off;
@@ -177,7 +188,7 @@ inline bool decode_moe_lpt_enabled(int M, int override_flag = -1) noexcept {
     else if (override_flag >= 2) mode = LptGateMode::Auto;
     if (mode == LptGateMode::Off) return false;
     if (mode == LptGateMode::ForceOn) return true;
-    return M <= kLptAutoMaxM;
+    return M <= max_auto_m;
 }
 
 // The operator profiler is local to the measuring rank. Only a single-rank
@@ -213,7 +224,8 @@ struct LptDispatch {
 inline constexpr bool extend_prompt_lpt(bool prompt, int m, int intermediate,
                                         LptGateMode gate, bool profile_separately) noexcept {
     return prompt && !profile_separately && gate != LptGateMode::Off &&
-           m > kLptAutoMaxM && m <= kLptMaxM && intermediate == kMoeInterPerRank;
+           m > kLptAutoMaxM && m <= kLptMaxM &&
+           (intermediate == kMoeInterPerRank || intermediate == 384);
 }
 inline constexpr int prompt_mode(bool extend, int configured) noexcept {
     return extend && configured < 0 ? 4 : -1;
@@ -453,7 +465,7 @@ inline void build_lpt_order_host(
 // independent A/B switches without instantiating C1 for other shapes or sinks.
 template<int KD, int DMR, class Launch>
 inline void dispatch_compact_lpt(int rows, int hidden, c1::Options opts, Launch launch) {
-    if constexpr (KD == kMoeInterPerRank && (DMR == 0 || DMR == 1)) {
+    if constexpr ((KD == kMoeInterPerRank || KD == 384) && (DMR == 0 || DMR == 1)) {
         if (c1::supports(rows, hidden, KD, /*split tile layout=*/true, /*mode=*/0, DMR)) {
             if (opts.w1w3 && opts.w2) return launch(std::true_type{}, std::true_type{});
             if (opts.w1w3) return launch(std::true_type{}, std::false_type{});
@@ -585,7 +597,7 @@ __device__ __forceinline__ void decode_row_scales_k_fast(
     const uint8_t* s2_e, const uint32_t* o2_e, bool descriptors, int gn, int N,
     uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3, uint32_t& w4
 ) {
-    static_assert(K_BLKS == 16 || K_BLKS == 18);
+    static_assert(K_BLKS == 12 || K_BLKS == 16 || K_BLKS == 18);
     w0 = w1 = w2 = w3 = w4 = 0x7F7F7F7Fu;
     if (gn >= N) return;
     if (o2_e == nullptr) {
@@ -601,7 +613,10 @@ __device__ __forceinline__ void decode_row_scales_k_fast(
         if ((addr & 3u) == 0u) {
             const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
             w0 = __ldg(p32 + 0); w1 = __ldg(p32 + 1);
-            w2 = __ldg(p32 + 2); w3 = __ldg(p32 + 3);
+            w2 = __ldg(p32 + 2);
+            if constexpr (K_BLKS >= 16) {
+                w3 = __ldg(p32 + 3);
+            }
             if constexpr (K_BLKS == 18) {
                 w4 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 16))) | 0x7F7F0000u;
             }
@@ -626,14 +641,16 @@ __device__ __forceinline__ void decode_row_scales_k_fast(
         w0 = load_u32_unaligned(p + 0);
         w1 = load_u32_unaligned(p + 4);
         w2 = load_u32_unaligned(p + 8);
-        w3 = load_u32_unaligned(p + 12);
+        if constexpr (K_BLKS >= 16) {
+            w3 = load_u32_unaligned(p + 12);
+        }
         if constexpr (K_BLKS == 18) {
             w4 = static_cast<uint32_t>(__ldg(p + 16)) | (static_cast<uint32_t>(__ldg(p + 17)) << 8) | 0x7F7F0000u;
         }
         return;
     }
     uint32_t offset = __ldg(o2_e + gn);
-    if constexpr (K_BLKS == inline_w2::kScales) {
+    if constexpr (K_BLKS == inline_w2::kScales || K_BLKS == 12) {
         if (descriptors) {
             if (inline_w2::is_inline(offset)) {
                 unpack_w2_descriptor(offset, w0, w1, w2, w3, w4);
@@ -651,7 +668,9 @@ __device__ __forceinline__ void decode_row_scales_k_fast(
         w0 = unpack_4sc_mode1(base4, b0);
         w1 = unpack_4sc_mode1(base4, b0 >> 4);
         w2 = unpack_4sc_mode1(base4, b1);
-        w3 = unpack_4sc_mode1(base4, b1 >> 4);
+        if constexpr (K_BLKS >= 16) {
+            w3 = unpack_4sc_mode1(base4, b1 >> 4);
+        }
         if constexpr (K_BLKS == 18) {
             const uint32_t b2 = __ldg(sp + 4);
             w4 = (base + (b2 & 1u)) | ((base + ((b2 >> 1) & 1u)) << 8) | 0x7F7F0000u;
@@ -662,7 +681,9 @@ __device__ __forceinline__ void decode_row_scales_k_fast(
         w0 = unpack_4sc_mode2(base4, __ldg(sp + 2));
         w1 = unpack_4sc_mode2(base4, __ldg(sp + 3));
         w2 = unpack_4sc_mode2(base4, __ldg(sp + 4));
-        w3 = unpack_4sc_mode2(base4, __ldg(sp + 5));
+        if constexpr (K_BLKS >= 16) {
+            w3 = unpack_4sc_mode2(base4, __ldg(sp + 5));
+        }
         if constexpr (K_BLKS == 18) {
             const uint32_t b4 = __ldg(sp + 6);
             w4 = (base + (b4 & 3u)) | ((base + ((b4 >> 2) & 3u)) << 8) | 0x7F7F0000u;
@@ -672,7 +693,9 @@ __device__ __forceinline__ void decode_row_scales_k_fast(
         w0 = load_u32_unaligned(p + 0);
         w1 = load_u32_unaligned(p + 4);
         w2 = load_u32_unaligned(p + 8);
-        w3 = load_u32_unaligned(p + 12);
+        if constexpr (K_BLKS >= 16) {
+            w3 = load_u32_unaligned(p + 12);
+        }
         if constexpr (K_BLKS == 18) {
             w4 = static_cast<uint32_t>(__ldg(p + 16)) | (static_cast<uint32_t>(__ldg(p + 17)) << 8) | 0x7F7F0000u;
         }
@@ -683,7 +706,7 @@ template <int K_BLKS, bool ACT_CG>
 __device__ __forceinline__ void load_act_scale_row_k(
     const uint8_t* sp, uint32_t out[5]
 ) {
-    static_assert(K_BLKS == 16 || K_BLKS == 18);
+    static_assert(K_BLKS == 12 || K_BLKS == 16 || K_BLKS == 18);
     const uintptr_t addr = reinterpret_cast<uintptr_t>(sp);
     if constexpr (ACT_CG) {
         if ((addr & 3u) == 0u) {
@@ -691,7 +714,11 @@ __device__ __forceinline__ void load_act_scale_row_k(
             out[0] = ld_u32_cg(p32 + 0);
             out[1] = ld_u32_cg(p32 + 1);
             out[2] = ld_u32_cg(p32 + 2);
-            out[3] = ld_u32_cg(p32 + 3);
+            if constexpr (K_BLKS >= 16) {
+                out[3] = ld_u32_cg(p32 + 3);
+            } else {
+                out[3] = 0x7F7F7F7Fu;
+            }
             if constexpr (K_BLKS == 18) {
                 out[4] = static_cast<uint32_t>(ld_u16_cg(reinterpret_cast<const uint16_t*>(sp + 16))) | 0x7F7F0000u;
             } else {
@@ -718,7 +745,11 @@ __device__ __forceinline__ void load_act_scale_row_k(
         out[0] = load_u32_unaligned_cg(sp + 0);
         out[1] = load_u32_unaligned_cg(sp + 4);
         out[2] = load_u32_unaligned_cg(sp + 8);
-        out[3] = load_u32_unaligned_cg(sp + 12);
+        if constexpr (K_BLKS >= 16) {
+            out[3] = load_u32_unaligned_cg(sp + 12);
+        } else {
+            out[3] = 0x7F7F7F7Fu;
+        }
         if constexpr (K_BLKS == 18) {
             out[4] = static_cast<uint32_t>(ld_u8_cg(sp + 16))
                    | (static_cast<uint32_t>(ld_u8_cg(sp + 17)) << 8) | 0x7F7F0000u;
@@ -731,7 +762,11 @@ __device__ __forceinline__ void load_act_scale_row_k(
             out[0] = __ldg(p32 + 0);
             out[1] = __ldg(p32 + 1);
             out[2] = __ldg(p32 + 2);
-            out[3] = __ldg(p32 + 3);
+            if constexpr (K_BLKS >= 16) {
+                out[3] = __ldg(p32 + 3);
+            } else {
+                out[3] = 0x7F7F7F7Fu;
+            }
             if constexpr (K_BLKS == 18) {
                 out[4] = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(sp + 16))) | 0x7F7F0000u;
             } else {
@@ -758,7 +793,11 @@ __device__ __forceinline__ void load_act_scale_row_k(
         out[0] = load_u32_unaligned(sp + 0);
         out[1] = load_u32_unaligned(sp + 4);
         out[2] = load_u32_unaligned(sp + 8);
-        out[3] = load_u32_unaligned(sp + 12);
+        if constexpr (K_BLKS >= 16) {
+            out[3] = load_u32_unaligned(sp + 12);
+        } else {
+            out[3] = 0x7F7F7F7Fu;
+        }
         if constexpr (K_BLKS == 18) {
             out[4] = static_cast<uint32_t>(__ldg(sp + 16))
                    | (static_cast<uint32_t>(__ldg(sp + 17)) << 8) | 0x7F7F0000u;
@@ -1630,7 +1669,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
     uint32_t active_sidx = 0u,
     uint64_t active_seq = 0ull
 ) {
-    static_assert(K_DIM == 512 || K_DIM == 576);
+    static_assert(K_DIM == 384 || K_DIM == 512 || K_DIM == 576);
     constexpr int M_SUB        = W2_M32 ? 2 : 1;
     constexpr int M_TILE       = M_SUB * 16;
     constexpr int N_LOOPS      = 2;
@@ -1678,8 +1717,9 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
             #pragma unroll
             for (int it = 0; it < BURST_ITERS; ++it) {
                 const int u = it * 128 + tid;
-                if (K_DIM == 512 || it < 4 || u < BURST_U4) {
-                    const int r = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                if (K_DIM != 576 || it < 4 || u < BURST_U4) {
+                    const int r = (K_DIM == 512) ? (u >> 4)
+                                : ((K_DIM == 384) ? ((u * 5462) >> 16) : ((u * 3641) >> 16));
                     wreg[it] = (full32 || (n_tile + r < N))
                         ? ld_u4_l1na_pol(w2_tile_u4 + u, w_pol)
                         : make_uint4(0u, 0u, 0u, 0u);
@@ -1690,8 +1730,9 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
             #pragma unroll
             for (int it = 0; it < BURST_ITERS; ++it) {
                 const int u = it * 128 + tid;
-                if (K_DIM == 512 || it < 4 || u < BURST_U4) {
-                    const int r  = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                if (K_DIM != 576 || it < 4 || u < BURST_U4) {
+                    const int r  = (K_DIM == 512) ? (u >> 4)
+                                 : ((K_DIM == 384) ? ((u * 5462) >> 16) : ((u * 3641) >> 16));
                     const int kb = u - r * K_BLKS;
                     sm.w2.b.smB[r][kb] = wreg[it];
                 }
@@ -1717,7 +1758,8 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
 
         const int tot_a_u4 = m_valid * U4_ROW;
         for (int u = tid; u < tot_a_u4; u += 128) {
-            const int mr  = (K_DIM == 512) ? (u >> 5) : (u / U4_ROW);
+            const int mr  = (K_DIM == 512) ? (u >> 5)
+                          : ((K_DIM == 384) ? ((u * 2731) >> 16) : (u / U4_ROW));
             const int c16 = (K_DIM == 512) ? (u & 31) : (u - mr * U4_ROW);
             const uint4* src = reinterpret_cast<const uint4*>(
                 act_fp8 + static_cast<size_t>(p0 + m_off + mr) * K_DIM);
@@ -1807,10 +1849,12 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
             step_kb(std::integral_constant<int, 1>{},  9, sf2, 2);
             step_kb(std::integral_constant<int, 2>{}, 10, sf2, 2);
             step_kb(std::integral_constant<int, 3>{}, 11, sf2, 2);
-            step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
-            step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
-            step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
-            step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
+            if constexpr (K_BLKS >= 16) {
+                step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
+                step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
+                step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
+                step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
+            }
             if constexpr (K_BLKS == 18) {
                 step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
                 step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
@@ -1997,7 +2041,7 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
     uint32_t active_sidx = 0u,
     uint64_t active_seq = 0ull
 ) {
-    static_assert(K_DIM == 512 || K_DIM == 576);
+    static_assert(K_DIM == 384 || K_DIM == 512 || K_DIM == 576);
     constexpr int M_SUB        = W2_M32 ? 2 : 1;
     constexpr int M_TILE       = M_SUB * 16;
     constexpr int N_LOOPS      = 2;
@@ -2045,8 +2089,9 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
             #pragma unroll
             for (int it = 0; it < BURST_ITERS; ++it) {
                 const int u = it * 128 + tid;
-                if (K_DIM == 512 || it < 4 || u < BURST_U4) {
-                    const int r = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                if (K_DIM != 576 || it < 4 || u < BURST_U4) {
+                    const int r = (K_DIM == 512) ? (u >> 4)
+                                : ((K_DIM == 384) ? ((u * 5462) >> 16) : ((u * 3641) >> 16));
                     wreg[it] = (full32 || (n_tile + r < N))
                         ? ld_u4_l1na_pol(w2_tile_u4 + u, w_pol)
                         : make_uint4(0u, 0u, 0u, 0u);
@@ -2057,8 +2102,9 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
             #pragma unroll
             for (int it = 0; it < BURST_ITERS; ++it) {
                 const int u = it * 128 + tid;
-                if (K_DIM == 512 || it < 4 || u < BURST_U4) {
-                    const int r  = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                if (K_DIM != 576 || it < 4 || u < BURST_U4) {
+                    const int r  = (K_DIM == 512) ? (u >> 4)
+                                 : ((K_DIM == 384) ? ((u * 5462) >> 16) : ((u * 3641) >> 16));
                     const int kb = u - r * K_BLKS;
                     sm.w2.b.smB[r][kb] = wreg[it];
                 }
@@ -2083,7 +2129,8 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
 
         const int tot_a_u4 = m_valid * U4_ROW;
         for (int u = tid; u < tot_a_u4; u += 128) {
-            const int mr  = (K_DIM == 512) ? (u >> 5) : (u / U4_ROW);
+            const int mr  = (K_DIM == 512) ? (u >> 5)
+                          : ((K_DIM == 384) ? ((u * 2731) >> 16) : (u / U4_ROW));
             const int c16 = (K_DIM == 512) ? (u & 31) : (u - mr * U4_ROW);
             const uint4* src = reinterpret_cast<const uint4*>(
                 act_fp8 + static_cast<size_t>(p0 + m_off + mr) * K_DIM);
@@ -2170,10 +2217,12 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
             step_kb(std::integral_constant<int, 1>{},  9, sf2, 2);
             step_kb(std::integral_constant<int, 2>{}, 10, sf2, 2);
             step_kb(std::integral_constant<int, 3>{}, 11, sf2, 2);
-            step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
-            step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
-            step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
-            step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
+            if constexpr (K_BLKS >= 16) {
+                step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
+                step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
+                step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
+                step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
+            }
             if constexpr (K_BLKS == 18) {
                 step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
                 step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
@@ -3150,6 +3199,7 @@ struct W2Table {
     uint32_t words[kNumRoutedExperts][kHiddenSize];
 };
 
+template <int K_BLKS = 18>
 static __global__ void build_w2_table(W2Table* dst, const uint8_t* const* scales,
                                       const uint32_t* const* offsets) {
     const int e = blockIdx.y, row = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3158,7 +3208,7 @@ static __global__ void build_w2_table(W2Table* dst, const uint8_t* const* scales
     if (off && row < kHiddenSize) {
         // A validated 5120-row blob occupies at most 5120 * 19 bytes.
         uint32_t word = 0;
-        w2_descriptor(scales[e], off[row], word);
+        w2_descriptor_k<K_BLKS>(scales[e], off[row], word);
         dst->words[e][row] = word;
     }
 }
@@ -3208,7 +3258,7 @@ inline W2CacheStore& w2_cache_store() {
 // outside CUDA Graph capture — never cudaMalloc inside a capturing thread!).
 inline bool prepare_w2_rows(const uint8_t* const* scales, const uint32_t* const* offsets,
                             int hidden, int intermediate) {
-    if (!offsets || !scales || intermediate != 576 || hidden != kHiddenSize ||
+    if (!offsets || !scales || (intermediate != 576 && intermediate != 384) || hidden != kHiddenSize ||
         !inline_w2_enabled()) return false;
 #if CUDART_VERSION >= 12050
     unsigned long long sid{}, oid{};
@@ -3242,8 +3292,13 @@ inline bool prepare_w2_rows(const uint8_t* const* scales, const uint32_t* const*
     W2Table* table = nullptr;
     cudaError_t status = cudaMalloc(reinterpret_cast<void**>(&table), sizeof(W2Table));
     if (status == cudaSuccess) {
-        build_w2_table<<<dim3((kHiddenSize + 255) / 256, kNumRoutedExperts), 256, 0, init>>>(
-            table, scales, offsets);
+        if (intermediate == 384) {
+            build_w2_table<12><<<dim3((kHiddenSize + 255) / 256, kNumRoutedExperts), 256, 0, init>>>(
+                table, scales, offsets);
+        } else {
+            build_w2_table<18><<<dim3((kHiddenSize + 255) / 256, kNumRoutedExperts), 256, 0, init>>>(
+                table, scales, offsets);
+        }
         status = cudaPeekAtLastError();
         if (status == cudaSuccess) status = cudaStreamSynchronize(init);
         if (status != cudaSuccess) {
@@ -3277,7 +3332,7 @@ inline bool prepare_w2_rows(const uint8_t* const* scales, const uint32_t* const*
 // Pure lookup during decode/capture: NEVER allocates or synchronizes!
 inline W2Rows w2_rows(const uint8_t* const* scales, const uint32_t* const* offsets,
                       int hidden, int intermediate) {
-    if (!offsets || !scales || intermediate != 576 || hidden != kHiddenSize ||
+    if (!offsets || !scales || (intermediate != 576 && intermediate != 384) || hidden != kHiddenSize ||
         !inline_w2_enabled()) return offsets;
 #if CUDART_VERSION >= 12050
     unsigned long long sid{}, oid{};
@@ -3341,6 +3396,9 @@ inline void launch_decode_w2_lpt_lockfree(
     if (K == 576) {
         if (use_m32) dispatch(std::integral_constant<int, 576>{}, std::true_type{});
         else         dispatch(std::integral_constant<int, 576>{}, std::false_type{});
+    } else if (K == 384) {
+        if (use_m32) dispatch(std::integral_constant<int, 384>{}, std::true_type{});
+        else         dispatch(std::integral_constant<int, 384>{}, std::false_type{});
     } else if (K == 512) {
         if (use_m32) dispatch(std::integral_constant<int, 512>{}, std::true_type{});
         else         dispatch(std::integral_constant<int, 512>{}, std::false_type{});
@@ -3479,6 +3537,8 @@ inline bool launch_decode_moe_lpt_ordered(
     };
     if (I_rank == 576) {
         dispatch_dmr(std::integral_constant<int, 576>{});
+    } else if (I_rank == 384) {
+        dispatch_dmr(std::integral_constant<int, 384>{});
     } else if (I_rank == 512) {
         dispatch_dmr(std::integral_constant<int, 512>{});
     }

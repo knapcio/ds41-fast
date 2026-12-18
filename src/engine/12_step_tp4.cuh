@@ -1375,7 +1375,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 engine->tp4_runtime.gumbel_top8_active() &&
                 !any_block_verify_draft;
             const bool routing_step = ds41::routing::eligible(engine->c1_routing_tree, binv_exact, step_verify_mode) &&
-                engine->cfg.world_size == 4u && use_gumbel_top8_step && engine->c1_bayes_dynamic_tree_enabled &&
+                ds41::is_distributed_tp_world_size(static_cast<int>(engine->cfg.world_size)) &&
+                use_gumbel_top8_step && engine->c1_bayes_dynamic_tree_enabled &&
                 dec_slots.size() == 1u && !dec_slots[0].use_block_verify && !smdp_rls_step;
             const bool c1_dink_active =
                 !routing_step && !binv_exact_bv_step && (!smdp_rls_step) &&
@@ -1386,7 +1387,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 (dec_slots.size() == 1u) && engine->c1_bayes_dynamic_tree_enabled &&
                 use_gumbel_top8_step;
             const auto& policy = engine->tree_policy;
-            const bool c1_t1 = c1_bayes_tree_active && engine->cfg.world_size == 4u &&
+            const bool c1_t1 = c1_bayes_tree_active &&
+                ds41::is_distributed_tp_world_size(static_cast<int>(engine->cfg.world_size)) &&
                 step_verify_mode == ds41::bverify::SpecVerifyMode::Gumbel &&
                 engine->reqs.at(dec_slots[0].req_id).params.temperature == 1.f;
             const bool prose_step = c1_t1 && policy.prose && engine->c1_tree_ratio_plan &&

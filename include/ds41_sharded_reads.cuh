@@ -63,6 +63,37 @@ inline bool any_shard_explicitly_forced() noexcept {
            env_shard_explicitly_on("DS41_SHARD_MAIN_PROJ");
 }
 
+inline constexpr int shard_row_local(int rank, int world_size, int N) noexcept {
+    if (world_size == 6 && N > 0 && (N % 32) == 0) {
+        const int b32 = N / 32;
+        const int q = b32 / 6;
+        const int rem = b32 % 6;
+        return ((rank < rem) ? (q + 1) : q) * 32;
+    }
+    return (world_size > 0) ? (N / world_size) : N;
+}
+
+inline constexpr int shard_row_offset(int rank, int world_size, int N) noexcept {
+    if (world_size == 6 && N > 0 && (N % 32) == 0) {
+        const int b32 = N / 32;
+        const int q = b32 / 6;
+        const int rem = b32 % 6;
+        const int hi = (rank < rem) ? rank : rem;
+        return (rank * q + hi) * 32;
+    }
+    return (world_size > 0) ? (rank * (N / world_size)) : 0;
+}
+
+inline constexpr int shard_row_wire_cols(int world_size, int N) noexcept {
+    if (world_size == 6 && N > 0 && (N % 32) == 0) {
+        const int b32 = N / 32;
+        const int q = b32 / 6;
+        const int rem = b32 % 6;
+        return ((rem > 0) ? (q + 1) : q) * 32;
+    }
+    return (world_size > 0) ? (N / world_size) : N;
+}
+
 inline bool should_shard_engram_wkv(
     int world_size,
     int M,
@@ -71,12 +102,39 @@ inline bool should_shard_engram_wkv(
     bool ring_decode_ag_default,
     bool sp_active
 ) noexcept {
-    return world_size == 4 &&
+    const bool shape_valid = (world_size == 4)
+        ? (N > 0 && (N % 128) == 0)
+        : (world_size == 6 && N >= 192 && (N % 32) == 0);
+    return shape_valid &&
            has_allgather_bf16 &&
            !sp_active &&
            M >= 1 && M <= kShardEngramWkvMaxM &&
-           N > 0 && (N % 128) == 0 &&
            env_shard_flag("DS41_SHARD_ENGRAM_WKV", ring_decode_ag_default);
+}
+
+inline constexpr int shard_qkv_qr_local(int rank, int world_size, int qr_dim) noexcept {
+    if (world_size == 6 && qr_dim == 1280) return (rank < 4) ? 224 : 192;
+    return (world_size > 0) ? (qr_dim / world_size) : qr_dim;
+}
+
+inline constexpr int shard_qkv_qr_offset(int rank, int world_size, int qr_dim) noexcept {
+    if (world_size == 6 && qr_dim == 1280) return (rank < 4) ? (rank * 224) : (896 + (rank - 4) * 192);
+    return (world_size > 0) ? (rank * (qr_dim / world_size)) : 0;
+}
+
+inline constexpr int shard_qkv_kv_local(int rank, int world_size, int kv_dim) noexcept {
+    if (world_size == 6 && kv_dim == 512) return (rank < 4) ? 96 : 64;
+    return (world_size > 0) ? (kv_dim / world_size) : kv_dim;
+}
+
+inline constexpr int shard_qkv_kv_offset(int rank, int world_size, int kv_dim) noexcept {
+    if (world_size == 6 && kv_dim == 512) return (rank < 4) ? (rank * 96) : (384 + (rank - 4) * 64);
+    return (world_size > 0) ? (rank * (kv_dim / world_size)) : 0;
+}
+
+inline constexpr int shard_qkv_wire_cols(int world_size, int qr_dim, int kv_dim) noexcept {
+    if (world_size == 6 && qr_dim == 1280 && kv_dim == 512) return 320;
+    return (world_size > 0) ? ((qr_dim + kv_dim) / world_size) : (qr_dim + kv_dim);
 }
 
 inline bool should_shard_qkv(
@@ -88,26 +146,35 @@ inline bool should_shard_qkv(
     bool ring_decode_ag_default,
     bool sp_active
 ) noexcept {
-    return world_size == 4 &&
+    const bool w_ok = (world_size == 4 && qr_dim > 0 && (qr_dim % 128) == 0 && kv_dim > 0 && (kv_dim % 128) == 0) ||
+                      (world_size == 6 && qr_dim == 1280 && kv_dim == 512);
+    return w_ok &&
            has_allgather_bf16 &&
            !sp_active &&
            M >= 1 && M <= env_shard_qkv_max_m() &&
-           qr_dim > 0 && (qr_dim % 128) == 0 &&
-           kv_dim > 0 && (kv_dim % 128) == 0 &&
            env_shard_flag("DS41_SHARD_QKV", ring_decode_ag_default);
 }
 
 // Only suggest contiguous, complete row shards. A replicated weight
-// view must include all four shards even for rank zero.
+// view must include all shards even for rank zero.
 struct RowSpan {
     size_t offset = 0;
     size_t bytes = 0;
 };
-inline constexpr RowSpan qkv_weight_span(int rank, int rows, int cols, int dim) noexcept {
-    if (rank < 0 || rank >= 4 || dim <= 0 || dim % 128 || rows < dim || cols != 5120)
+inline constexpr RowSpan qkv_weight_span(int rank, int rows, int cols, int dim, int world_size = 4) noexcept {
+    if (rank < 0 || rank >= world_size || dim <= 0 || rows < dim || cols != 5120)
         return {};
-    const size_t bytes = static_cast<size_t>(dim / 4) * cols;
-    return {static_cast<size_t>(rank) * bytes, bytes};
+    if (world_size == 4) {
+        if (dim % 128) return {};
+        const size_t bytes = static_cast<size_t>(dim / 4) * cols;
+        return {static_cast<size_t>(rank) * bytes, bytes};
+    }
+    if (world_size == 6 && (dim == 1280 || dim == 512)) {
+        const int r_loc = (dim == 1280) ? shard_qkv_qr_local(rank, 6, 1280) : shard_qkv_kv_local(rank, 6, 512);
+        const int r_off = (dim == 1280) ? shard_qkv_qr_offset(rank, 6, 1280) : shard_qkv_kv_offset(rank, 6, 512);
+        return {static_cast<size_t>(r_off) * cols, static_cast<size_t>(r_loc) * cols};
+    }
+    return {};
 }
 
 inline bool should_shard_main_proj(
@@ -117,10 +184,12 @@ inline bool should_shard_main_proj(
     bool has_allgather_bf16,
     bool ring_decode_ag_default
 ) noexcept {
-    return world_size == 4 &&
+    const bool shape_valid = (world_size == 4)
+        ? (N > 0 && (N % 128) == 0)
+        : (world_size == 6 && N >= 192 && (N % 32) == 0);
+    return shape_valid &&
            has_allgather_bf16 &&
            count >= 1 && count <= kShardMainProjMaxM &&
-           N > 0 && (N % 128) == 0 &&
            env_shard_flag("DS41_SHARD_MAIN_PROJ", ring_decode_ag_default);
 }
 
@@ -597,6 +666,54 @@ inline void launch_pack_qkv_shard_bf16(
         qr_local, kv_local, packed_tx, M, qr_cols_local, kv_cols_local);
 }
 
+static __global__ void rt_unpack_qkv_ag_bf16_w6(
+    const __nv_bfloat16* __restrict__ ag_all,
+    __nv_bfloat16* __restrict__ qr_out,
+    __nv_bfloat16* __restrict__ kv_out,
+    int M
+) {
+    // TP6 uneven 32-aligned QKV layout inside wire_cols=320 per rank:
+    //   r in 0..3: qr=[0..M*224), kv=[M*224..M*320)
+    //   r in 4..5: qr=[0..M*192), kv=[M*192..M*256)
+    const size_t m_sz = static_cast<size_t>(M);
+    const size_t rank_stride_v = m_sz * 40u; // 320 / 8 = 40 uint4s per row
+    const size_t qr_tot_v = m_sz * 160u;     // 1280 / 8
+    const size_t tot_v    = m_sz * 224u;     // (1280 + 512) / 8
+    const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(ag_all);
+    uint4* __restrict__ qd4        = reinterpret_cast<uint4*>(qr_out);
+    uint4* __restrict__ kvd4       = reinterpret_cast<uint4*>(kv_out);
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t idx = tid; idx < tot_v; idx += stride) {
+        if (idx < qr_tot_v) {
+            const size_t m  = idx / 160u;
+            const size_t c8 = idx - m * 160u;
+            if (c8 < 112u) {
+                const size_t r = c8 / 28u;
+                const size_t l = c8 - r * 28u;
+                qd4[idx] = src4[r * rank_stride_v + m * 28u + l];
+            } else {
+                const size_t r = 4u + (c8 - 112u) / 24u;
+                const size_t l = (c8 - 112u) % 24u;
+                qd4[idx] = src4[r * rank_stride_v + m * 24u + l];
+            }
+        } else {
+            const size_t kidx = idx - qr_tot_v;
+            const size_t m    = kidx / 64u;
+            const size_t c8   = kidx - m * 64u;
+            if (c8 < 48u) {
+                const size_t r = c8 / 12u;
+                const size_t l = c8 - r * 12u;
+                kvd4[kidx] = src4[r * rank_stride_v + m_sz * 28u + m * 12u + l];
+            } else {
+                const size_t r = 4u + ((c8 - 48u) >> 3);
+                const size_t l = (c8 - 48u) & 7u;
+                kvd4[kidx] = src4[r * rank_stride_v + m_sz * 24u + m * 8u + l];
+            }
+        }
+    }
+}
+
 inline void launch_unpack_qkv_ag_bf16(
     const __nv_bfloat16* ag_all,
     __nv_bfloat16* qr_out,
@@ -604,9 +721,17 @@ inline void launch_unpack_qkv_ag_bf16(
     int M,
     int qr_cols_local,
     int kv_cols_local,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int world_size = 4
 ) {
     if (M <= 0 || (qr_cols_local <= 0 && kv_cols_local <= 0)) return;
+    if (world_size == 6) {
+        const size_t work = static_cast<size_t>(M) * 224u;
+        const unsigned int blocks = static_cast<unsigned int>(
+            std::min<size_t>(48u, std::max<size_t>(1u, (work + 255u) / 256u)));
+        rt_unpack_qkv_ag_bf16_w6<<<blocks, 256, 0, stream>>>(ag_all, qr_out, kv_out, M);
+        return;
+    }
     const size_t total = 4u * static_cast<size_t>(M) * static_cast<size_t>(qr_cols_local + kv_cols_local);
     const size_t work  = ((qr_cols_local & 7) == 0 && (kv_cols_local & 7) == 0) ? (total >> 3) : total;
     const unsigned int blocks = static_cast<unsigned int>(
@@ -615,14 +740,65 @@ inline void launch_unpack_qkv_ag_bf16(
         ag_all, qr_out, kv_out, M, qr_cols_local, kv_cols_local);
 }
 
+static __global__ void rt_unpack_rowshard_bf16_w6(
+    const __nv_bfloat16* __restrict__ ag_all,
+    __nv_bfloat16* __restrict__ out,
+    int M,
+    int N_full
+) {
+    // TP6 32-aligned uneven row-shard layout inside uniform wire_cols per rank:
+    //   b32 = N_full / 32, q = b32 / 6, rem = b32 % 6
+    //   ranks 0..rem-1: hi_cols = (q+1)*32, ranks rem..5: lo_cols = q*32
+    //   wire_cols = (rem > 0) ? hi_cols : lo_cols (all multiples of 32 -> 8 BF16 = uint4 aligned).
+    const size_t m_sz   = static_cast<size_t>(M);
+    const size_t b32    = static_cast<size_t>(N_full >> 5);
+    const size_t q32    = b32 / 6u;
+    const size_t rem    = b32 % 6u;
+    const size_t hi_v   = (q32 + 1u) * 4u; // uint4s per row for ranks < rem
+    const size_t lo_v   = q32 * 4u;        // uint4s per row for ranks >= rem
+    const size_t wire_v = (rem > 0u) ? hi_v : lo_v;
+    const size_t rank_v = m_sz * wire_v;
+    const size_t row_v  = static_cast<size_t>(N_full >> 3);
+    const size_t split_v = rem * hi_v;
+    const size_t tot_v  = m_sz * row_v;
+
+    const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(ag_all);
+    uint4* __restrict__ dst4       = reinterpret_cast<uint4*>(out);
+    const size_t tid    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t idx = tid; idx < tot_v; idx += stride) {
+        const size_t m = idx / row_v;
+        const size_t v = idx - m * row_v;
+        if (v < split_v) {
+            const size_t r  = v / hi_v;
+            const size_t lv = v - r * hi_v;
+            dst4[idx] = src4[r * rank_v + m * hi_v + lv];
+        } else {
+            const size_t v2 = v - split_v;
+            const size_t r  = rem + (v2 / lo_v);
+            const size_t lv = v2 - (r - rem) * lo_v;
+            dst4[idx] = src4[r * rank_v + m * lo_v + lv];
+        }
+    }
+}
+
 inline void launch_unpack_rowshard_bf16(
     const __nv_bfloat16* ag_all,
     __nv_bfloat16* out,
     int M,
     int cols_per_rank,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int world_size = 4,
+    int full_cols = 0
 ) {
-    if (M <= 0 || cols_per_rank <= 0) return;
+    if (M <= 0 || (cols_per_rank <= 0 && full_cols <= 0)) return;
+    if (world_size == 6 && full_cols > 0 && (full_cols % 32) == 0) {
+        const size_t work = static_cast<size_t>(M) * static_cast<size_t>(full_cols >> 3);
+        const unsigned int blocks = static_cast<unsigned int>(
+            std::min<size_t>(48u, std::max<size_t>(1u, (work + 255u) / 256u)));
+        rt_unpack_rowshard_bf16_w6<<<blocks, 256, 0, stream>>>(ag_all, out, M, full_cols);
+        return;
+    }
     const size_t total = 4u * static_cast<size_t>(M) * static_cast<size_t>(cols_per_rank);
     const size_t work  = ((cols_per_rank & 7) == 0) ? (total >> 3) : total;
     const unsigned int blocks = static_cast<unsigned int>(

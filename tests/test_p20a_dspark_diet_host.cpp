@@ -190,6 +190,8 @@ void test_env_gates_and_policy() {
     // Direct-MR gating guards
     CHECK(can_use_dspark_direct_mr_qkv(true, 4, true, true, true, true, true, 5 * 448, 12u * 1024 * 1024),
           "Direct-MR QKV eligible on TP4");
+    CHECK(can_use_dspark_direct_mr_qkv(true, 6, true, true, true, true, true, 5 * 320, 12u * 1024 * 1024),
+          "Direct-MR QKV eligible on TP6");
     CHECK(!can_use_dspark_direct_mr_qkv(true, 1, true, true, true, true, true, 5 * 448, 12u * 1024 * 1024),
           "Direct-MR QKV disabled on W=1");
     CHECK(!can_use_dspark_direct_mr_qkv(true, 4, true, true, true, true, true, 7u * 1024 * 1024, 12u * 1024 * 1024),
@@ -197,6 +199,10 @@ void test_env_gates_and_policy() {
 
     CHECK(can_use_dspark_direct_mr_1wave(true, 4, true, true, true, true, true, true, 80, ds41::kHiddenSize),
           "Direct-MR 1-Wave eligible for M=80 (C16)");
+    CHECK(can_use_dspark_direct_mr_1wave(true, 6, true, true, true, true, true, true, 80, ds41::kHiddenSize),
+          "Direct-MR 1-Wave eligible on TP6");
+    CHECK(!can_use_dspark_direct_mr_1wave(true, 5, true, true, true, true, true, true, 80, ds41::kHiddenSize),
+          "Direct-MR 1-Wave rejects unsupported world_size");
     CHECK(!can_use_dspark_direct_mr_1wave(true, 4, true, true, true, true, true, true, 129, ds41::kHiddenSize),
           "Direct-MR 1-Wave rejects M > 128");
     CHECK(!can_use_dspark_direct_mr_1wave(true, 4, true, true, true, true, true, true, 5, 4096),

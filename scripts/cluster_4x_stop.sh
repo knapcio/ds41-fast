@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cluster_4x_stop.sh — cleanly stop ds41-serve and per-node watchdogs on all 4 Sparks over SSH.
+# cluster_4x_stop.sh — cleanly stop ds41-serve and per-node watchdogs on all 4 or 6 Sparks over SSH.
 #
 # Usage:
 #   scripts/cluster_4x_stop.sh [options]
@@ -12,7 +12,7 @@
 #   -h, --help        Show this help text.
 #
 # Environment / --config variables (defaults are RFC 5737 / generic placeholders — override them):
-#   DS41_HOSTS        4 distinct SSH targets in rank order 0..3 (default: "spark-01 spark-02 spark-03 spark-04")
+#   DS41_HOSTS        4 or 6 distinct SSH targets in rank order 0..N-1 (default: "spark-01 spark-02 spark-03 spark-04")
 #   DS41_RUN_DIR      Private remote dir containing rank<r>.pid and rank<r>-watchdog.pid
 #                     (default: ~/.cache/ds41-fast-cluster)
 #   DS41_STOP_TIMEOUT SIGTERM -> SIGKILL grace period in seconds (default: 10)
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
-RANKS="0 1 2 3"
+RANKS=""   # set from DS41_HOSTS (4 or 6 ranks)
 SETTINGS="DS41_HOSTS DS41_PEERS DS41_PEERS_RAIL1 DS41_VERBS DS41_SERVE_BIN DS41_LIB
   DS41_PACK_DIR DS41_PACK_MANIFEST DS41_TOKENIZER DS41_GLP_FILE DS41_GLP_ALPHA DS41_MAX_SLOTS
   DS41_KV_PACKED_ONLY DS41_ENGRAM_SAFETY_FLOOR_MIB DS41_VISION DS41_VISION_PACK
@@ -108,7 +108,8 @@ if ! declare -p DS41_SSH >/dev/null 2>&1; then DS41_SSH="ssh -o BatchMode=yes -o
 get_array DS41_HOSTS split; HOSTS=(${REPLY_ARR[@]+"${REPLY_ARR[@]}"})
 get_array DS41_SSH split;   SSH_CMD=(${REPLY_ARR[@]+"${REPLY_ARR[@]}"})
 
-[[ ${#HOSTS[@]} -eq 4 ]] || die "DS41_HOSTS must list exactly 4 hosts (got ${#HOSTS[@]})"
+[[ ${#HOSTS[@]} -eq 4 || ${#HOSTS[@]} -eq 6 ]] || die "DS41_HOSTS must list exactly 4 or 6 hosts (got ${#HOSTS[@]})"
+RANKS="$(seq -s ' ' 0 $((${#HOSTS[@]} - 1)))"
 for idx in $RANKS; do
   [[ "${HOSTS[$idx]}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]] || die "invalid host at rank $idx: '${HOSTS[$idx]}'"
   for ((j = 0; j < idx; j++)); do
@@ -279,7 +280,7 @@ for idx in $RANKS; do
 done
 
 if [[ "$rc" == 0 ]]; then
-  echo "stop: all 4 ranks stopped"
+  echo "stop: all ${#HOSTS[@]} ranks stopped"
 else
   echo "stop: FAILED on at least one rank" >&2
 fi

@@ -643,10 +643,11 @@ inline cudaError_t dispatch_dense_load(DenseLoad mode, bool pdl, Launch launch) 
 // ============================================================================
 // Pass 17D-C: Direct-MR QKV AllGather sink (eliminates `stage_and_signal_bf16` launch + HBM copy!)
 struct QkvDirectMrSink {
-    ds41::comm::GpuDirectRingControl*       ring_ctrl = nullptr;
-    ds41::comm::GpuRingDevState*            ring_ds   = nullptr;
-    ds41::wormhole::WormholeSharedWaveSync* wave_sync = nullptr;
-    uint32_t                                flags     = 0u;
+    ds41::comm::GpuDirectRingControl*       ring_ctrl        = nullptr;
+    ds41::comm::GpuRingDevState*            ring_ds          = nullptr;
+    ds41::wormhole::WormholeSharedWaveSync* wave_sync        = nullptr;
+    uint32_t                                flags            = 0u;
+    uint32_t                                tx_cols_override = 0u; // >0 for padded uneven W=6 wire stride (320)
 };
 
 template <int M_WARPS, int LOAD_WARPS = 4, int K_BLKS_STEP = 16, int STAGES = 2,
@@ -689,9 +690,12 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
             if (threadIdx.x == 0) {
                 const uint32_t total_ctas = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y);
                 if (detail::last_arrival(&qkv_dmr.wave_sync->qkv_direct_mr_cta_done, total_ctas)) {
+                    const uint64_t tx_cols = (qkv_dmr.tx_cols_override > 0u)
+                        ? static_cast<uint64_t>(qkv_dmr.tx_cols_override)
+                        : static_cast<uint64_t>(qr_local + kv_local);
                     (void)ds41::comm::ds41_ring_signal_ready_device(
                         qkv_dmr.ring_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
-                        static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
+                        static_cast<uint64_t>(M) * tx_cols,
                         static_cast<uint32_t>(sizeof(uint16_t)), qkv_dmr.flags,
                         qkv_dmr.ring_ds, /*skip_ctrl_fault_check=*/true);
                 }
@@ -941,9 +945,12 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
         if (tid == 0) {
             const uint32_t total_ctas = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y);
             if (detail::last_arrival(&qkv_dmr.wave_sync->qkv_direct_mr_cta_done, total_ctas)) {
+                const uint64_t tx_cols = (qkv_dmr.tx_cols_override > 0u)
+                    ? static_cast<uint64_t>(qkv_dmr.tx_cols_override)
+                    : static_cast<uint64_t>(qr_local + kv_local);
                 (void)ds41::comm::ds41_ring_signal_ready_device(
                     qkv_dmr.ring_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
-                    static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
+                    static_cast<uint64_t>(M) * tx_cols,
                     static_cast<uint32_t>(sizeof(uint16_t)), qkv_dmr.flags,
                     qkv_dmr.ring_ds, /*skip_ctrl_fault_check=*/true);
                 detail::pdl_launch_dependents<USE_PDL>();
@@ -3791,7 +3798,8 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
     const int32_t* __restrict__ positions, const float* __restrict__ freqs32,
     uint8_t* __restrict__ qr_fp8_out, uint8_t* __restrict__ qr_sc_out, int M, float eps,
     const ds41::comm::GpuDirectRingControl* __restrict__ ring_ctrl = nullptr,
-    const ds41::comm::GpuRingDevState* __restrict__ ring_ds = nullptr
+    const ds41::comm::GpuRingDevState* __restrict__ ring_ds = nullptr,
+    int world_size = 4
 ) {
     const int which = static_cast<int>(blockIdx.x), m = static_cast<int>(blockIdx.y);
     if (m >= M) {
@@ -3800,34 +3808,32 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         return;
     }
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, wid = tid >> 5;
-    auto resolve_direct_ring_bf16_ptrs = [&](const __nv_bfloat16* r_ptr[4]) -> bool {
+    const int w_eff = (world_size == 6) ? 6 : 4;
+    auto resolve_direct_ring_bf16_ptrs = [&](const __nv_bfloat16* r_ptr[ds41::kMaxWorldSize]) -> bool {
         if (ag_buf != nullptr || (ring_ds == nullptr && ring_ctrl == nullptr)) return true;
         int sr = 0;
-        const uint8_t *tx_p = nullptr, *rx0_p = nullptr, *rx1_p = nullptr, *rx2_p = nullptr;
+        const uint8_t* tx_p = nullptr;
+        const uint8_t* rx_p[ds41::kMaxPeers]{};
         if (ring_ds != nullptr) {
             if (ring_ds->fault_cached != 0u) return false;
             const uint64_t seq = ring_ds->gpu_seq_counter;
             const uint32_t sidx = ds41::comm::ring_slot_index(seq, ring_ds->initial_seq);
-            sr    = static_cast<int>(ring_ds->self_rank);
-            tx_p  = ring_ds->tx_buf[sidx];
-            rx0_p = ring_ds->rx_buf[sidx][0];
-            rx1_p = ring_ds->rx_buf[sidx][1];
-            rx2_p = ring_ds->rx_buf[sidx][2];
+            sr   = static_cast<int>(ring_ds->self_rank);
+            tx_p = ring_ds->tx_buf[sidx];
+            for (int p = 0; p < w_eff - 1; ++p) rx_p[p] = ring_ds->rx_buf[sidx][p];
         } else {
             if (ds41::comm::ds41_ld_acq_sys_u32(&ring_ctrl->fault) != 0u) return false;
             const uint64_t seq = *reinterpret_cast<const volatile uint64_t*>(&ring_ctrl->gpu_seq_counter);
             const uint32_t sidx = ds41::comm::ring_slot_index(seq, ring_ctrl->initial_seq);
             const ds41::comm::GpuDirectRingSlot* sl = &ring_ctrl->slots[sidx];
-            sr    = static_cast<int>(ring_ctrl->self_rank);
-            tx_p  = sl->dev_tx_buf;
-            rx0_p = sl->dev_rx_buf[0];
-            rx1_p = sl->dev_rx_buf[1];
-            rx2_p = sl->dev_rx_buf[2];
+            sr   = static_cast<int>(ring_ctrl->self_rank);
+            tx_p = sl->dev_tx_buf;
+            for (int p = 0; p < w_eff - 1; ++p) rx_p[p] = sl->dev_rx_buf[p];
         }
-        r_ptr[sr]                                = reinterpret_cast<const __nv_bfloat16*>(tx_p);
-        r_ptr[ds41::comm::ring_peer_rank(sr, 0)] = reinterpret_cast<const __nv_bfloat16*>(rx0_p);
-        r_ptr[ds41::comm::ring_peer_rank(sr, 1)] = reinterpret_cast<const __nv_bfloat16*>(rx1_p);
-        r_ptr[ds41::comm::ring_peer_rank(sr, 2)] = reinterpret_cast<const __nv_bfloat16*>(rx2_p);
+        r_ptr[sr] = reinterpret_cast<const __nv_bfloat16*>(tx_p);
+        for (int p = 0; p < w_eff - 1; ++p) {
+            r_ptr[ds41::comm::ring_peer_rank_w(sr, p, w_eff)] = reinterpret_cast<const __nv_bfloat16*>(rx_p[p]);
+        }
         return true;
     };
     if (which == 0) {
@@ -3844,7 +3850,7 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         }
         detail::pdl_wait<USE_PDL>();
 
-        const __nv_bfloat16* r_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
+        const __nv_bfloat16* r_ptr[ds41::kMaxWorldSize] = {};
         if (!resolve_direct_ring_bf16_ptrs(r_ptr)) {
             detail::pdl_launch_dependents<USE_PDL>();
             return;
@@ -3854,11 +3860,27 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         if (tid < 64) {
             uint4 v;
             if (ag_buf != nullptr) {
-                const int r = tid >> 4, c8 = tid & 15;
-                v = __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(r) * M * 448 + static_cast<size_t>(M) * 320 + static_cast<size_t>(m) * 128) + c8);
+                if (w_eff == 6) {
+                    const int r    = (tid < 48) ? (tid / 12) : (4 + ((tid - 48) >> 3));
+                    const int c8   = (tid < 48) ? (tid - r * 12) : ((tid - 48) & 7);
+                    const int qr_r = (r < 4) ? 224 : 192;
+                    const int kv_r = (r < 4) ? 96  : 64;
+                    v = __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(r) * M * 320 + static_cast<size_t>(M) * qr_r + static_cast<size_t>(m) * kv_r) + c8);
+                } else {
+                    const int r = tid >> 4, c8 = tid & 15;
+                    v = __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(r) * M * 448 + static_cast<size_t>(M) * 320 + static_cast<size_t>(m) * 128) + c8);
+                }
             } else if (r_ptr[0] != nullptr) {
-                const int r = tid >> 4, c8 = tid & 15;
-                v = __ldcv(reinterpret_cast<const uint4*>(r_ptr[r] + static_cast<size_t>(M) * 320 + static_cast<size_t>(m) * 128) + c8);
+                if (w_eff == 6) {
+                    const int r    = (tid < 48) ? (tid / 12) : (4 + ((tid - 48) >> 3));
+                    const int c8   = (tid < 48) ? (tid - r * 12) : ((tid - 48) & 7);
+                    const int qr_r = (r < 4) ? 224 : 192;
+                    const int kv_r = (r < 4) ? 96  : 64;
+                    v = __ldcv(reinterpret_cast<const uint4*>(r_ptr[r] + static_cast<size_t>(M) * qr_r + static_cast<size_t>(m) * kv_r) + c8);
+                } else {
+                    const int r = tid >> 4, c8 = tid & 15;
+                    v = __ldcv(reinterpret_cast<const uint4*>(r_ptr[r] + static_cast<size_t>(M) * 320 + static_cast<size_t>(m) * 128) + c8);
+                }
             } else {
                 v = __ldg(reinterpret_cast<const uint4*>(kv_cur + static_cast<size_t>(m) * kHeadDim) + tid);
             }
@@ -3940,7 +3962,7 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
             ? __ldg(reinterpret_cast<const uint2*>(qw + wc1)) : make_uint2(0u, 0u);
         detail::pdl_wait<USE_PDL>();
 
-        const __nv_bfloat16* r_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
+        const __nv_bfloat16* r_ptr[ds41::kMaxWorldSize] = {};
         if (!resolve_direct_ring_bf16_ptrs(r_ptr)) {
             detail::pdl_launch_dependents<USE_PDL>();
             return;
@@ -3950,11 +3972,25 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         uint4 v{};
         if (tid < 160) {
             if (ag_buf != nullptr) {
-                const int r = tid / 40, c8 = tid - r * 40;
-                v = __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(r) * M * 448 + static_cast<size_t>(m) * 320) + c8);
+                if (w_eff == 6) {
+                    const int r    = (tid < 112) ? (tid / 28) : (4 + (tid - 112) / 24);
+                    const int c8   = (tid < 112) ? (tid - r * 28) : ((tid - 112) % 24);
+                    const int qr_r = (r < 4) ? 224 : 192;
+                    v = __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(r) * M * 320 + static_cast<size_t>(m) * qr_r) + c8);
+                } else {
+                    const int r = tid / 40, c8 = tid - r * 40;
+                    v = __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(r) * M * 448 + static_cast<size_t>(m) * 320) + c8);
+                }
             } else if (r_ptr[0] != nullptr) {
-                const int r = tid / 40, c8 = tid - r * 40;
-                v = __ldcv(reinterpret_cast<const uint4*>(r_ptr[r] + static_cast<size_t>(m) * 320) + c8);
+                if (w_eff == 6) {
+                    const int r    = (tid < 112) ? (tid / 28) : (4 + (tid - 112) / 24);
+                    const int c8   = (tid < 112) ? (tid - r * 28) : ((tid - 112) % 24);
+                    const int qr_r = (r < 4) ? 224 : 192;
+                    v = __ldcv(reinterpret_cast<const uint4*>(r_ptr[r] + static_cast<size_t>(m) * qr_r) + c8);
+                } else {
+                    const int r = tid / 40, c8 = tid - r * 40;
+                    v = __ldcv(reinterpret_cast<const uint4*>(r_ptr[r] + static_cast<size_t>(m) * 320) + c8);
+                }
             } else {
                 v = __ldg(reinterpret_cast<const uint4*>(qr + static_cast<size_t>(m) * kQLoraRank) + tid);
             }
@@ -5339,7 +5375,8 @@ inline cudaError_t launch_fused_qkv_post_norms_p12(
     int pdl_override = -1,
     const ds41::comm::GpuDirectRingControl* ring_ctrl = nullptr,
     const ds41::comm::GpuRingDevState* ring_ds = nullptr,
-    DenseLoad load = dense_load_mode()
+    DenseLoad load = dense_load_mode(),
+    int world_size = 4
 ) {
     const bool reg = load != DenseLoad::P12 && M >= 1 && M <= 8 &&
         q_w_dtype == ds41::pack::DTYPE_BF16 && !(reinterpret_cast<uintptr_t>(qr) & 15u) &&
@@ -5351,11 +5388,11 @@ inline cudaError_t launch_fused_qkv_post_norms_p12(
                 dim3(2, M), dim3(256), 0, stream,
                 rt_fused_qkv_post_norms_pdl_p15i_kernel<true, use_reg>,
                 ag_buf, qr, kv_cur, q_norm_w, q_w_dtype, kv_norm_w, kv_w_dtype,
-                positions, freqs32, qr_fp8_out, qr_sc_out, M, eps, ring_ctrl, ring_ds);
+                positions, freqs32, qr_fp8_out, qr_sc_out, M, eps, ring_ctrl, ring_ds, world_size);
         }
         rt_fused_qkv_post_norms_pdl_p15i_kernel<false, use_reg><<<dim3(2, M), 256, 0, stream>>>(
             ag_buf, qr, kv_cur, q_norm_w, q_w_dtype, kv_norm_w, kv_w_dtype,
-            positions, freqs32, qr_fp8_out, qr_sc_out, M, eps, ring_ctrl, ring_ds);
+            positions, freqs32, qr_fp8_out, qr_sc_out, M, eps, ring_ctrl, ring_ds, world_size);
         return cudaPeekAtLastError();
     };
     return reg ? run(std::true_type{}) : run(std::false_type{});

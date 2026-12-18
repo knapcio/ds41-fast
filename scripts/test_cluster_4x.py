@@ -11,6 +11,7 @@ HERE = Path(__file__).resolve().parent
 START = HERE / "cluster_4x_start.sh"
 STOP = HERE / "cluster_4x_stop.sh"
 EXAMPLE = HERE / "cluster.conf.example"
+EXAMPLE_TP6 = HERE / "cluster_6x.conf.example"
 
 
 class LauncherTests(unittest.TestCase):
@@ -51,6 +52,31 @@ class LauncherTests(unittest.TestCase):
                          "DS41_SPEC_VERIFY_MODE=", "DS41_PROFILE_SKEW="):
             self.assertNotIn(promoted, out, promoted)
         self.assertEqual(self.invoke(script=STOP, config=EXAMPLE.read_text()).count("acquire "), 4)
+
+    def test_tp6_world_size_follows_hosts(self):
+        six = "DS41_HOSTS=(a0 a1 a2 a3 a4 a5)"
+        for config in (six, EXAMPLE_TP6.read_text()):
+            out = self.invoke(config=config)
+            self.assertIn("v0.7 TP6", out)
+            self.assertEqual(out.count("--world-size 6 "), 6)
+            self.assertEqual(out.count("DS41_WORLD_SIZE=6 "), 6)
+            self.assertEqual(out.count("--worker"), 5)
+            self.assertEqual(out.count("--bind"), 1)
+            self.assertIn("ranks 1..5 bind no HTTP port", out)
+            for rank in range(6):
+                self.assertIn(f"--rank {rank} --world-size 6 --pack ~/models/ds41-pack-tp6/rank{rank}.ds41", out)
+        out = self.invoke(config=six)
+        self.assertIn("198.51.100.16:29610 ", out)
+        self.assertIn("192.0.2.6:29611 ", out)
+        self.assertEqual(self.invoke(script=STOP, config=six).count("acquire "), 6)
+        for hosts in ("a0 a1 a2", "a0 a1 a2 a3 a4", "a0 a1 a2 a3 a4 a5 a6 a7"):
+            self.invoke(config=f"DS41_HOSTS=({hosts})", reject="4 (TP4) or 6 (TP6)")
+            self.invoke(script=STOP, config=f"DS41_HOSTS=({hosts})", reject="4 or 6")
+        # Peer lists must match the host count.
+        self.invoke(config=six + "\nDS41_PEERS=198.51.100.11:1,198.51.100.12:1,198.51.100.13:1,198.51.100.14:1",
+                    reject="exactly 6 IPv4:port")
+        self.invoke(DS41_PEERS="198.51.100.11:1,198.51.100.12:1,198.51.100.13:1,198.51.100.14:1,198.51.100.15:1,198.51.100.16:1",
+                    reject="exactly 4 IPv4:port")
 
     def test_engram_metadata_preflight(self):
         # Run the remote preflight locally. A missing manifest stops valid cases before startup.
@@ -166,7 +192,7 @@ class LauncherTests(unittest.TestCase):
         #    PREFLIGHT_SCRIPT while preserving spaces as a single argument!
         start_src = START.read_text()
         self.assertIn(
-            'GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; NENV="${21}"; shift 21',
+            'GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; WORLD_IN="${21}"; NENV="${22}"; shift 22',
             start_src,
         )
         self.assertIn('GLP_FILE="$(expand "$GLP_IN")"', start_src)

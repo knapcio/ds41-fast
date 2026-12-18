@@ -39,6 +39,7 @@
 // ============================================================================
 
 #include "ds41_block_verify.hpp"
+#include "ds41_config.h"
 #include "ds41_spec_fork_exact.hpp"
 #include "ds41_stochastic_sam.hpp"
 
@@ -1058,7 +1059,7 @@ DS41_OTF_HD MergedSparseForkR2State merge_sparse_fork_r2_shards(
 ) noexcept {
     MergedSparseForkR2State out{};
     if (!shards || world_size <= 0 || num_L <= 0 || num_L > kSparseMaxL) return out;
-    const int W = (world_size > 4) ? 4 : world_size;
+    const int W = (world_size > ds41::kMaxWorldSize) ? ds41::kMaxWorldSize : world_size;
 
     // Pairwise FP64 sum for s_out (canonical order matching merge_residual_shards!)
     double s_out = 0.0;

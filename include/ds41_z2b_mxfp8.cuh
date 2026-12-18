@@ -219,6 +219,7 @@ inline cudaError_t launch_dense(const uint8_t* a, const uint8_t* sa, z2b::Z2bVie
             dense::wide<decltype(k)::value,BF16><<<w.N/16,64,bytes,stream>>>(a,sa,w,out,m,stride,groups);
         };
         switch (w.K) {
+        case 384:  run(std::integral_constant<unsigned,384>{}); break;
         case 576:  run(std::integral_constant<unsigned,576>{}); break;
         case 1280: run(std::integral_constant<unsigned,1280>{}); break;
         case 2048: run(std::integral_constant<unsigned,2048>{}); break;

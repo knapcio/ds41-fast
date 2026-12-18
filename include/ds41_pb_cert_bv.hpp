@@ -45,6 +45,7 @@
 // ============================================================================
 
 #include "ds41_block_verify.hpp"
+#include "ds41_config.h"
 #include "ds41_stochastic_sam.hpp"
 
 #include <algorithm>
@@ -1037,7 +1038,7 @@ inline HostPbCertDiagnostics run_pb_cert_bv_host(
 ) {
     HostPbCertDiagnostics diag{};
     const int W = static_cast<int>(shards.size());
-    if (K <= 0 || K > bverify::kBvMaxK || W <= 0 || W > 4 ||
+    if (K <= 0 || K > bverify::kBvMaxK || W <= 0 || W > ds41::kMaxWorldSize ||
         !head_bf16_full || !x_bf16 || !draft_tokens) {
         return diag;
     }
@@ -1276,7 +1277,7 @@ inline HostPbCertDiagnostics run_pb_cert_bv_host(
         double S_lo[bverify::kBvMaxK + 1]{}, S_hi[bverify::kBvMaxK + 1]{};
 
         for (int32_t j = 0; j <= K; ++j) {
-            ShardIntervalCand sc_arr[4]{};
+            ShardIntervalCand sc_arr[ds41::kMaxWorldSize]{};
             const uint64_t pos_j = base_pos + static_cast<uint64_t>(j);
             const double lw_l = (mode == bverify::SpecVerifyMode::Token) ? 0.0 : log_w_lo[j];
             const double lw_h = (mode == bverify::SpecVerifyMode::Token) ? 0.0 : log_w_hi[j];
@@ -1405,7 +1406,7 @@ inline HostPbCertDiagnostics run_pb_cert_bv_host(
             exact_row_k[static_cast<size_t>(v)] = host_exact_bf16_dot(
                 xk, head_bf16_full + static_cast<size_t>(v) * static_cast<size_t>(H), H);
         }
-        bverify::ShardResidualCand sh_b[4]{};
+        bverify::ShardResidualCand sh_b[ds41::kMaxWorldSize]{};
         for (int r = 0; r < W; ++r) {
             const int32_t vl = shards[static_cast<size_t>(r)].layout.V_local;
             const int32_t voff = shard_off[static_cast<size_t>(r)];

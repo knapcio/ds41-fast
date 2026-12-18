@@ -3719,7 +3719,7 @@ inline void launch_flash_decode_cqsp_splitk(
         heads_per_cta = ds41::p17g::select_decode_attn_heads_per_cta(
             M, H_local, num_splits, ratio, max_pos, ds41::p17g::parse_head_split_env());
     }
-    if ((H_local % heads_per_cta) != 0) heads_per_cta = 16;
+    if ((H_local % heads_per_cta) != 0) heads_per_cta = ((H_local & 15) == 0) ? 16 : 8;
 
     auto launch = [&](auto h_tag, auto warp_rows) {
         constexpr int HPC = decltype(h_tag)::value;

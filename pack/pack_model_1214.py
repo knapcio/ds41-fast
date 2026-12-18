@@ -51,12 +51,12 @@ def is_external_engram_table(name: str) -> bool:
     return ".engram.embed." in name
 
 
-def tp4_shard_policy(
+def tp_shard_policy(
     name: str,
     replicate_shared: bool = False,
     shard_embed: bool = False,
 ) -> str:
-    """Return 'row', 'col', 'skip_engram', or 'rep' for TP sharding."""
+    """Return 'row', 'row_vocab', 'col', 'skip_engram', or 'rep' for TP sharding."""
     if is_external_engram_table(name):
         return "skip_engram"
     if ".ffn.experts." in name:
@@ -70,10 +70,44 @@ def tp4_shard_policy(
         if ".w2." in name:
             return "col"
     if name == "head.weight":
-        return "row"
+        return "row_vocab"
     if name == "embed.weight" and shard_embed:
-        return "row"
+        return "row_vocab"
     return "rep"
+
+
+# Backward-compatible alias
+tp4_shard_policy = tp_shard_policy
+
+
+def vocab_align_for(total_rows: int, world: int) -> int:
+    """Exact Python mirror of ds41::vocab_align_for(V, world_size) in include/ds41_config.h."""
+    if world <= 1 or (total_rows % world) == 0:
+        return 1
+    for a in (64, 32, 16):
+        if (total_rows % a) == 0 and (total_rows // a) >= world:
+            return a
+    return 1
+
+
+def vocab_row_range(total_rows: int, rank: int, world: int) -> Tuple[int, int]:
+    """Return contiguous (start_row, end_row) for vocab-sharded tensors (head.weight / embed.weight).
+
+    Matches ds41::vocab_offset_for_rank / ds41::vocab_rows_for_rank in include/ds41_config.h:
+      - V=129280, W=4 -> 4 x 32320 (byte-identical to TP4)
+      - V=129280, W=6 -> [21568, 21568, 21568, 21568, 21504, 21504] (64-aligned on all 6 ranks)
+    """
+    if world <= 0 or not (0 <= rank < world):
+        raise ValueError(f"Invalid TP rank {rank} for world_size={world}")
+    if world == 1:
+        return 0, total_rows
+    a = vocab_align_for(total_rows, world)
+    blocks = total_rows // a
+    base = blocks // world
+    rem = blocks % world
+    start = (rank * base + min(rank, rem)) * a
+    count = (base + (1 if rank < rem else 0)) * a
+    return start, start + count
 
 
 def _prod(shape: Sequence[int]) -> int:
@@ -121,6 +155,10 @@ def slice_tensor_2d(
         s0 = rank * r_per * row_b
         s1 = (rank + 1) * r_per * row_b
         return [r_per, cols], blob[s0:s1]
+    if policy == "row_vocab":
+        r0, r1 = vocab_row_range(rows, rank, world)
+        row_b = cols * elem_bytes
+        return [r1 - r0, cols], blob[r0 * row_b : r1 * row_b]
     if policy == "col":
         if cols % world != 0:
             raise ValueError(
@@ -221,7 +259,7 @@ def _prescan_shards(
                 raise ValueError(
                     f"Shard {shard} tensor '{name}' byte length {nbytes} != expected {expected} for {dt} {sh}"
                 )
-            pol = tp4_shard_policy(name, replicate_shared=replicate_shared, shard_embed=shard_embed)
+            pol = tp_shard_policy(name, replicate_shared=replicate_shared, shard_embed=shard_embed)
             if pol == "row" and len(sh) == 2 and sh[0] % world_size != 0:
                 raise ValueError(
                     f"Tensor '{name}' shape={sh} policy=row not divisible by world_size={world_size}"
@@ -230,7 +268,13 @@ def _prescan_shards(
                 raise ValueError(
                     f"Tensor '{name}' shape={sh} policy=col not divisible by world_size={world_size}"
                 )
-            rank_nbytes = nbytes // world_size if (pol in ("row", "col") and len(sh) == 2) else nbytes
+            if pol == "row_vocab" and len(sh) == 2:
+                r0, r1 = vocab_row_range(sh[0], 0, world_size)
+                rank_nbytes = (r1 - r0) * sh[1] * DTYPE_ELEM_BYTES[dt]
+            elif pol in ("row", "col") and len(sh) == 2:
+                rank_nbytes = nbytes // world_size
+            else:
+                rank_nbytes = nbytes
             est_rank_bytes += rank_nbytes
             items.append((name, dt, sh, b0, b1, pol))
 
@@ -339,14 +383,19 @@ def _stream_pack_ranks(
                         digest = shared_sha.digest()
                         for r in sorted_ranks:
                             writers[r].end_raw_tensor(precomputed_sha256=digest)
-                    elif can_stream_raw and nbytes > STREAM_CHUNK_BYTES and pol == "row" and len(sh) == 2:
+                    elif can_stream_raw and nbytes > STREAM_CHUNK_BYTES and pol in ("row", "row_vocab") and len(sh) == 2:
                         # Stream huge row-sharded tensor (e.g. 1.32 GB head.weight / sharded embed.weight)
-                        r_per = sh[0] // world_size
-                        sh_r = [r_per, sh[1]]
-                        slice_nbytes = r_per * sh[1] * elem_b
+                        row_b = sh[1] * elem_b
                         for r in sorted_ranks:
+                            if pol == "row_vocab":
+                                r0, r1 = vocab_row_range(sh[0], r, world_size)
+                            else:
+                                r_per = sh[0] // world_size
+                                r0, r1 = r * r_per, (r + 1) * r_per
+                            sh_r = [r1 - r0, sh[1]]
+                            slice_nbytes = (r1 - r0) * row_b
                             writers[r].begin_raw_tensor(name, dt, sh_r, slice_nbytes)
-                            f.seek(base + b0 + r * slice_nbytes)
+                            f.seek(base + b0 + r0 * row_b)
                             rem = slice_nbytes
                             while rem > 0:
                                 chunk = _read_exact(f, min(rem, STREAM_CHUNK_BYTES), f"{shard}:{name}[r={r}]")
@@ -518,7 +567,7 @@ def main():
     if args.all_ranks:
         if not args.out_dir and not args.dry_run:
             ap.error("--all-ranks requires --out-dir DIR")
-        out_dir = args.out_dir or "build/ds41-pack-tp4"
+        out_dir = args.out_dir or f"build/ds41-pack-tp{args.world_size}"
         res = pack_all_ranks(
             model_dir=args.model_dir,
             out_dir=out_dir,

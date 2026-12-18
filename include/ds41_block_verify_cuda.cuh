@@ -755,7 +755,7 @@ __global__ void bv_unpack_r2_piggyback_kernel(
 ) {
     const int idx = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
     if (idx >= N) return;
-    const int W = (world_size < 1) ? 1 : ((world_size > 4) ? 4 : world_size);
+    const int W = (world_size < 1) ? 1 : ((world_size > ds41::kMaxWorldSize) ? ds41::kMaxWorldSize : world_size);
     ds41::propcal_p19c::PropCalMomentsShard acc = ds41::propcal_p19c::zero_moments();
     double psam = 0.0;
     for (int r = 0; r < W; ++r) {
@@ -809,7 +809,7 @@ __global__ void bv_merge4_lse_compute_w_kernel(
     const int k_b = (raw_k < 0) ? 0 : ((raw_k > kBvMaxK) ? kBvMaxK : raw_k);
     const int draft_off = d_slot_draft_off ? d_slot_draft_off[b] : (b * K_uniform);
     const int item_off = d_slot_item_off ? d_slot_item_off[b] : (b * (K_uniform + 1));
-    const int W = (world_size < 1) ? 1 : ((world_size > 4) ? 4 : world_size);
+    const int W = (world_size < 1) ? 1 : ((world_size > ds41::kMaxWorldSize) ? ds41::kMaxWorldSize : world_size);
     const int rank_stride = 2 * total_drafts;
 
     __shared__ double sm_lzp[kBvMaxK];
@@ -822,7 +822,7 @@ __global__ void bv_merge4_lse_compute_w_kernel(
 
     if (lane < k_b) {
         const int idx = draft_off + lane;
-        ShardLogSumExpTok sh_p[4];
+        ShardLogSumExpTok sh_p[ds41::kMaxWorldSize];
         for (int r = 0; r < W; ++r) {
             sh_p[r] = d_all_lse[r * rank_stride + idx];
         }
@@ -839,7 +839,7 @@ __global__ void bv_merge4_lse_compute_w_kernel(
             sm_lzq[j] = 0.0;
             sm_lqx[j] = ds41::stoch_sam::log_q_point_mass(xj, st);
         } else {
-            ShardLogSumExpTok sh_q[4];
+            ShardLogSumExpTok sh_q[ds41::kMaxWorldSize];
             for (int r = 0; r < W; ++r) {
                 sh_q[r] = d_all_lse[r * rank_stride + total_drafts + idx];
             }
@@ -907,7 +907,7 @@ __global__ void bv_merge4_choose_depth_and_token_kernel(
     const int k_b = (r1.k_slot < 0) ? 0 : ((r1.k_slot > kBvMaxK) ? kBvMaxK : r1.k_slot);
     const int item_off = d_slot_item_off ? d_slot_item_off[b] : (b * (K_uniform + 1));
     const int fork_idx = d_slot_fork_item_idx ? d_slot_fork_item_idx[b] : -1;
-    const int W = (world_size < 1) ? 1 : ((world_size > 4) ? 4 : world_size);
+    const int W = (world_size < 1) ? 1 : ((world_size > ds41::kMaxWorldSize) ? ds41::kMaxWorldSize : world_size);
 
     __shared__ double sm_S[kBvMaxK + 1];
     __shared__ int32_t sm_tok[kBvMaxK + 1];
@@ -915,7 +915,7 @@ __global__ void bv_merge4_choose_depth_and_token_kernel(
 
     if (lane <= k_b) {
         const int idx = item_off + lane;
-        ShardResidualCand sh[4];
+        ShardResidualCand sh[ds41::kMaxWorldSize];
         for (int r = 0; r < W; ++r) {
             sh[r] = d_all_res[r * total_block_items + idx];
         }
@@ -927,7 +927,7 @@ __global__ void bv_merge4_choose_depth_and_token_kernel(
     } else if (lane == k_b + 1) {
         int32_t ftok = -1;
         if (fork_idx >= 0 && fork_idx < total_block_items) {
-            ShardResidualCand sh[4];
+            ShardResidualCand sh[ds41::kMaxWorldSize];
             for (int r = 0; r < W; ++r) {
                 sh[r] = d_all_res[r * total_block_items + fork_idx];
             }
@@ -1414,13 +1414,13 @@ __global__ void bv_merge4_sparse_ot_fork_decision_kernel(
     int world_size
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    const int W = (world_size < 1) ? 1 : ((world_size > 4) ? 4 : world_size);
+    const int W = (world_size < 1) ? 1 : ((world_size > ds41::kMaxWorldSize) ? ds41::kMaxWorldSize : world_size);
 
     int32_t sib_bon[ds41::ot_fork::kSparseMaxF] = {-1, -1};
     const int sib_idx[2] = {sib0_item_idx, sib1_item_idx};
     for (int f = 0; f < 2; ++f) {
         if (sib_idx[f] >= 0 && sib_idx[f] < sparse_cand_offset) {
-            ShardResidualCand sh[4];
+            ShardResidualCand sh[ds41::kMaxWorldSize];
             for (int r = 0; r < W; ++r) {
                 sh[r] = d_all_res[r * r2_stride_cands + sib_idx[f]];
             }
@@ -1429,7 +1429,7 @@ __global__ void bv_merge4_sparse_ot_fork_decision_kernel(
     }
 
     const ds41::ot_fork::SparseForkSupport sup = *d_sup;
-    ds41::ot_fork::ShardSparseForkR2Payload sf_sh[4];
+    ds41::ot_fork::ShardSparseForkR2Payload sf_sh[ds41::kMaxWorldSize];
     for (int r = 0; r < W; ++r) {
         const ShardResidualCand* p_c = d_all_res + static_cast<size_t>(r) * r2_stride_cands + sparse_cand_offset;
         sf_sh[r] = *reinterpret_cast<const ds41::ot_fork::ShardSparseForkR2Payload*>(p_c);

@@ -113,7 +113,7 @@ inline bool can_use_p17f_mhc_behind_ar(
     int H
 ) noexcept {
     return p17f_on &&
-           (world_size == ds41::kWorldSize) &&
+           ds41::is_distributed_tp_world_size(world_size) &&
            has_aux_stream &&
            has_mhc_events &&
            has_fused_ring_hook &&
@@ -468,19 +468,21 @@ __global__ __launch_bounds__(256, 2) void dspark_ring_fused_mhc_epilogue_256t_ke
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
 
+    int world_size = 4;
     const float* r0 = nullptr; const float* r1 = nullptr;
     const float* r2 = nullptr; const float* r3 = nullptr;
+    const float* r4 = nullptr; const float* r5 = nullptr;
     const uint16_t* q0 = nullptr; const uint16_t* q1 = nullptr;
     const uint16_t* q2 = nullptr; const uint16_t* q3 = nullptr;
-    size_t q_off1 = 0u, q_off2 = 0u, q_off3 = 0u;
+    const uint16_t* q4 = nullptr; const uint16_t* q5 = nullptr;
+    size_t q_base = 0u;
     if constexpr (IS_BF16_AG) {
-        if (!ds41::pdl_epilogue::detail::resolve_ring_bf16ag_ptrs(ctrl, ds, seq_lag, q0, q1, q2, q3)) return;
-        const size_t q_base = (static_cast<size_t>(M) * static_cast<size_t>(H) / 4u) & ~static_cast<size_t>(3u);
-        q_off1 = q_base;
-        q_off2 = 2u * q_base;
-        q_off3 = 3u * q_base;
+        if (!ds41::pdl_epilogue::detail::resolve_ring_bf16ag_ptrs_w(ctrl, ds, seq_lag, world_size, q0, q1, q2, q3, q4, q5)) return;
+        const size_t total_mh = static_cast<size_t>(M) * static_cast<size_t>(H);
+        const size_t align_mask = (world_size == 6 && total_mh >= 48u) ? ~static_cast<size_t>(7u) : ~static_cast<size_t>(3u);
+        q_base = (total_mh / static_cast<size_t>(world_size)) & align_mask;
     } else {
-        if (!ds41::pdl_epilogue::detail::resolve_ring_f32_ptrs(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3)) return;
+        if (!ds41::pdl_epilogue::detail::resolve_ring_f32_ptrs_w(ctrl, ds, seq_lag, self_f32, world_size, r0, r1, r2, r3, r4, r5)) return;
     }
 
     const int src_m = DEDUP_IN ? detail_p17f_num::dedup_src_row(m, B, blk) : m;
@@ -592,11 +594,11 @@ __global__ __launch_bounds__(256, 2) void dspark_ring_fused_mhc_epilogue_256t_ke
             float2 sub0, sub1, sub2, sub3;
             const size_t elem_off = row_off + static_cast<size_t>(i) * 8u;
             if constexpr (IS_BF16_AG) {
-                ds41::pdl_epilogue::detail::load_bf16ag_quarter_pairs(
-                    q0, q1, q2, q3, q_off1, q_off2, q_off3, elem_off, sub0, sub1, sub2, sub3);
+                ds41::pdl_epilogue::detail::load_bf16ag_part_pairs_w(
+                    world_size, q0, q1, q2, q3, q4, q5, q_base, elem_off, sub0, sub1, sub2, sub3);
             } else {
-                ds41::pdl_epilogue::detail::load_reduce4_f32_as_bf16_pairs(
-                    r0, r1, r2, r3, elem_off, sub0, sub1, sub2, sub3);
+                ds41::pdl_epilogue::detail::load_reduce_f32_as_bf16_pairs_w(
+                    world_size, r0, r1, r2, r3, r4, r5, elem_off, sub0, sub1, sub2, sub3);
             }
             uint4 o0, o1, o2, o3, ox;
             process_pair(v0.x, v1.x, v2.x, v3.x, sub0, o0.x, o1.x, o2.x, o3.x, ox.x);
@@ -985,10 +987,10 @@ __device__ __noinline__ void dspark_reduce_asym_top16_fallback_slow(
     int pack_offset
 ) {
     using namespace ds41::gumbel_top8;
-    const int w = (world_size > kTop8Ranks) ? kTop8Ranks : ((world_size > 0) ? world_size : 1);
+    const int w = (world_size > kMaxTopRanks) ? kMaxTopRanks : ((world_size > 0) ? world_size : 1);
     const float neg_inf = -static_cast<float>(INFINITY);
-    RankTop12LseCand ranks[kTop8Ranks];
-    for (int r = 0; r < kTop8Ranks; ++r) {
+    RankTop12LseCand ranks[kMaxTopRanks];
+    for (int r = 0; r < kMaxTopRanks; ++r) {
         if (r < w) {
             ranks[r] = gathered_wxbc[static_cast<size_t>(r) * bc + bi];
         } else {
@@ -2245,7 +2247,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     const float neg_inf_f = -static_cast<float>(INFINITY);
     const double neg_inf_d = gt8_neg_inf();
 
-    const int w = (world_size > kTop8Ranks) ? kTop8Ranks : ((world_size > 0) ? world_size : 1);
+    const int w = (world_size > kMaxTopRanks) ? kMaxTopRanks : ((world_size > 0) ? world_size : 1);
     const uint64_t seed    = seeds ? __ldg(seeds + bi) : 0ULL;
     const uint64_t seq_pos = (seq_pos_base ? __ldg(seq_pos_base + bi) : 0ULL) + static_cast<uint64_t>(j);
     const float    temp    = temps ? __ldg(temps + bi) : 0.0f;
@@ -2253,9 +2255,11 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     const float    conf_j  = conf_step ? __ldg(conf_step + bi) : -1.0f;
 
     const bool has_pos_t = gt8_isfinite_f32(temp) && (temp > 0.0f);
-    const bool want_greedy_fast = (!has_pos_t || !cfg.enabled) && (w == 4 || w == 1);
+    // TP4 quota {12,2,1,1} and TP6 quota {10,2,1,1,1,1} both fill exactly 16 lanes.
+    const bool w_fast = (w == 4 || w == 6 || w == 1);
+    const bool want_greedy_fast = (!has_pos_t || !cfg.enabled) && w_fast;
     const bool use_b2 = B2 && temp == 1.f && w == 4 && !cfg.hybrid_toprace;
-    const bool want_bayes_fast  = (cfg.bayes_top16 || use_b2) && cfg.enabled && has_pos_t && (w == 4 || w == 1);
+    const bool want_bayes_fast  = (cfg.bayes_top16 || use_b2) && cfg.enabled && has_pos_t && w_fast;
     const bool want_any_fast    = want_bayes_fast || want_greedy_fast;
 
     // Check fast Asym 12+2+1+1 (or W=1 top-12) invariant across lanes in 1 cycle:
@@ -2280,6 +2284,27 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
         if (__any_sync(0xFFFFFFFFu, extra_valid) != 0) {
             asym_quota_ok = false;
         }
+    } else if (want_any_fast && w == 6) {
+        // TP6 quota {10,2,1,1,1,1}: 2 + 10 + 4 * 11 = 56 out-of-quota slots, checked in 2 passes.
+        //   slot s in [0,2):   r=0, k=10+s
+        //   slot s in [2,12):  r=1, k=s
+        //   slot s in [12,56): r=2+(s-12)/11, k=1+(s-12)%11
+        bool extra_valid = false;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int s = pass * 32 + lane;
+            if (s < 56) {
+                int r, k;
+                if (s < 2)       { r = 0; k = 10 + s; }
+                else if (s < 12) { r = 1; k = s; }
+                else             { r = 2 + (s - 12) / 11; k = 1 + (s - 12) % 11; }
+                const auto& rk = gathered_wxbc[static_cast<size_t>(r) * bc + bi];
+                extra_valid = extra_valid || (rk.id[k] >= 0 && isfinite(rk.v[k]));
+            }
+        }
+        if (__any_sync(0xFFFFFFFFu, extra_valid) != 0) {
+            asym_quota_ok = false;
+        }
     }
 
     __shared__ Top8Cand sm_cands[kTop16MaxCands];
@@ -2287,8 +2312,8 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     __shared__ double   sm_evict_exp[kHybridMaxPoolSize];
     __shared__ double   sm_g64[kTop16MaxCands];
     __shared__ double   sm_wi[kNumClasses];
-    __shared__ double   sm_rlse[kTop8Ranks + 1];
-    __shared__ double   sm_rexp[kTop8Ranks + 1];
+    __shared__ double   sm_rlse[kMaxTopRanks + 1];
+    __shared__ double   sm_rexp[kMaxTopRanks + 1];
     __shared__ float    sm_vals_b[kNumCands];
     __shared__ float    sm_g_b[kNumCands];
     __shared__ float    sm_s[kNumCands];
@@ -2331,6 +2356,10 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
                 else if (lane < 14) { r = 1; k = lane - 12; }
                 else if (lane == 14){ r = 2; k = 0; }
                 else                { r = 3; k = 0; }
+            } else if (w == 6) {
+                if (lane < 10)      { r = 0; k = lane; }
+                else if (lane < 12) { r = 1; k = lane - 10; }
+                else                { r = 2 + (lane - 12); k = 0; }
             } else {
                 r = 0;
                 k = (lane < 12) ? lane : -1;
@@ -2532,7 +2561,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
 
     double max_r_lse = neg_inf_d;
     #pragma unroll
-    for (int r = 0; r <= 4; ++r) {
+    for (int r = 0; r <= kMaxTopRanks; ++r) {
         if (r <= w && gt8_isfinite_f64(sm_rlse[r]) && sm_rlse[r] > max_r_lse) {
             max_r_lse = sm_rlse[r];
         }
@@ -3063,6 +3092,12 @@ inline void launch_dspark_markov_asym_p17f_part(
             d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
             d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
             d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
+    } else if (k_local == 10) {  // TP6 rank 0 quota
+        launch_dspark_markov_asym_p17f_part_k<10>(
+            d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
+            d_part_top12, bc, K, j, V_local, vocab_off, D_mk, n_ctas, stream,
+            d_draft_logits_out, base_scale, mk_scale, base_stride, j_base, d_base_scale_vec,
+            d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc, d_mk_scale_vec);
     } else if (k_local == 4) {
         launch_dspark_markov_asym_p17f_part_k<4>(
             d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
@@ -3113,6 +3148,9 @@ inline void launch_dspark_asym_lse_final_pack_p17f(
     }
     if (k_local >= 12) {
         dspark_asym_lse_final_pack_p17f_kernel<12><<<bc, 256, 0, stream>>>(
+            d_part_top12, d_out_top12, bc, n_ctas, pack_offset);
+    } else if (k_local == 10) {  // TP6 rank 0 quota
+        dspark_asym_lse_final_pack_p17f_kernel<10><<<bc, 256, 0, stream>>>(
             d_part_top12, d_out_top12, bc, n_ctas, pack_offset);
     } else if (k_local == 4) {
         dspark_asym_lse_final_pack_p17f_kernel<4><<<bc, 256, 0, stream>>>(

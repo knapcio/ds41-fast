@@ -187,7 +187,7 @@ DS41_Z2B_HD bool panel_layout_ok(uint32_t pl) {
 // (which would break 0-ULP parity), so latency-first deployments keep them raw while memory-first
 // deployments can still compress them cleanly.
 DS41_Z2B_HD bool should_compress_for_gb10_decode(uint32_t N, uint32_t K) {
-    return (N >= 4096u) && (K >= 512u);
+    return (N >= 4096u) && (K >= 384u);
 }
 
 DS41_Z2B_HD bool shape_ok(uint32_t N, uint32_t K, uint32_t scale_mode) {

@@ -21,7 +21,7 @@ uint64_t Ds41Tp4Runtime::cluster_min_host_mem_available_mib() noexcept {
     const int W = weights_ ? weights_->world_size() : 1;
     if (W <= 1) return local_mib;
     if (comm_.allgather_host_small) {
-        uint64_t all_mib[kWorldSize] = {0ULL, 0ULL, 0ULL, 0ULL};
+        uint64_t all_mib[kMaxWorldSize]{};
         const uint32_t seq = comm_seq_++;
         if (comm_.allgather_host_small(&local_mib, all_mib, sizeof(uint64_t), seq)) {
             return ds41::pingpong::agree_cluster_min_free_mib(all_mib, W);
@@ -61,7 +61,7 @@ void Ds41Tp4Runtime::cluster_min_free_and_pp_scratch(uint64_t& out_min_free_mib,
     }
     if (comm_.allgather_host_small) {
         uint64_t local_pair[2] = {local_mib, local_pp};
-        uint64_t all_pairs[kWorldSize][2] = {};
+        uint64_t all_pairs[kMaxWorldSize][2] = {};
         const uint32_t seq = comm_seq_++;
         if (comm_.allgather_host_small(local_pair, all_pairs, sizeof(local_pair), seq)) {
             uint64_t min_free = all_pairs[0][0];
@@ -87,7 +87,7 @@ bool Ds41Tp4Runtime::cluster_all_ranks_ok(bool local_ok, uint64_t agreement) noe
     if (W <= 1) return local_ok;
     if (comm_.allgather_host_small) {
         const uint64_t flag = local_ok ? agreement : 0ULL;
-        uint64_t all_flags[kWorldSize] = {0ULL, 0ULL, 0ULL, 0ULL};
+        uint64_t all_flags[kMaxWorldSize]{};
         const uint32_t seq = comm_seq_++;
         if (!comm_.allgather_host_small(&flag, all_flags, sizeof(uint64_t), seq)) return false;
         for (int r = 0; r < W; ++r) {

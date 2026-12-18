@@ -47,8 +47,10 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     if (use_p15d) {
         const int W = weights_->world_size();
         const int R = weights_->rank();
-        const int H_local = kNumHeads / W;
-        const int o_groups_local = kOGroups / W;
+        const int H_local = ds41::attn_heads_for_rank(R, W);
+        const int H_off = ds41::attn_head_offset_for_rank(R, W);
+        const int o_groups_local = ds41::attn_o_groups_for_rank(R, W);
+        const int o_group_off = ds41::attn_o_group_offset_for_rank(R, W);
         const int o_mid_local_dim = o_groups_local * kOLoraRank;
         const float* freqs32 = d_rope_freqs_;
         const int M_ded = B + 1;
@@ -97,9 +99,12 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     W, M_pre, kQLoraRank, kHeadDim, static_cast<bool>(comm_.allgather_bf16),
                     comm_.ring_decode_ag_enabled, /*sp_active=*/false);
             if (use_shard_qkv) {
-                const int qr_local = kQLoraRank / 4;
-                const int kv_local = kHeadDim / 4;
-                const size_t elems_per_rank = static_cast<size_t>(M_pre) * static_cast<size_t>(qr_local + kv_local);
+                const int qr_local = ds41::sharded::shard_qkv_qr_local(R, W, kQLoraRank);
+                const int qr_off   = ds41::sharded::shard_qkv_qr_offset(R, W, kQLoraRank);
+                const int kv_local = ds41::sharded::shard_qkv_kv_local(R, W, kHeadDim);
+                const int kv_off   = ds41::sharded::shard_qkv_kv_offset(R, W, kHeadDim);
+                const int wire_cols = ds41::sharded::shard_qkv_wire_cols(W, kQLoraRank, kHeadDim);
+                const size_t elems_per_rank = static_cast<size_t>(M_pre) * static_cast<size_t>(wire_cols);
                 const bool use_fp4_qkv =
                     use_p20a_dense_fp4 && fp4_lw.wq_a.valid() && fp4_lw.wkv.valid() &&
                     (fp4_lw.wq_a.cols == H) && (fp4_lw.wkv.cols == H);
@@ -124,37 +129,38 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     qkv_dmr_sink.ring_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
                     qkv_dmr_sink.wave_sync = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
                     qkv_dmr_sink.flags     = comm_.direct_mr_ring_flags;
+                    qkv_dmr_sink.tx_cols_override = (wire_cols != (qr_local + kv_local)) ? wire_cols : 0;
                 }
                 if (use_fp4_qkv) {
                     ds41::dspark_diet_p20a::cuda::launch_fused_qkv_shard_mxfp4_p20a(
                         d_act_fp8_, d_act_scale_, fp4_lw.wq_a, fp4_lw.wkv,
                         d_sharded_ag_tx_, M_pre, qr_local, kv_local, H,
-                        R * qr_local, R * kv_local, stream_, qkv_dmr_sink);
+                        qr_off, kv_off, stream_, qkv_dmr_sink);
                 } else if (use_dmr_qkv || p12_qkv_ok) {
                     ds41::decode_fused::launch_fused_qkv_shard_mxfp8_p12(
                         d_act_fp8_, d_act_scale_,
                         lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
                         d_sharded_ag_tx_, M_pre, qr_local, kv_local, H,
-                        R * qr_local, R * kv_local, stream_, -1, qkv_dmr_sink);
+                        qr_off, kv_off, stream_, -1, qkv_dmr_sink);
                 } else {
                     const bool fused_ok = env_tc_decode_gemv() &&
                         ds41::sharded::launch_fused_qkv_shard_mxfp8(
                             d_act_fp8_, d_act_scale_,
                             lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
                             d_sharded_ag_tx_, M_pre, qr_local, kv_local, H,
-                            R * qr_local, R * kv_local, stream_);
+                            qr_off, kv_off, stream_);
                     if (!fused_ok) {
                         __nv_bfloat16* d_qr_tx = d_sharded_ag_tx_;
                         __nv_bfloat16* d_kv_tx = d_sharded_ag_tx_ + static_cast<size_t>(M_pre) * static_cast<size_t>(qr_local);
                         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wq_a, d_qr_tx, true,
-                                                   M_pre, qr_local, H, R * qr_local, 0, stream_);
+                                                   M_pre, qr_local, H, qr_off, 0, stream_);
                         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wkv, d_kv_tx, true,
-                                                   M_pre, kv_local, H, R * kv_local, 0, stream_);
+                                                   M_pre, kv_local, H, kv_off, 0, stream_);
                     }
                 }
                 if (use_dmr_qkv) {
                     if (!comm_.direct_mr_finish_allgather_bf16(d_sharded_ag_buf_, elems_per_rank, stream_)) {
-                        if (err_out) *err_out = "TP4 Pass 20A DSpark Direct-MR QKV AG finish failed";
+                        if (err_out) *err_out = "TP4/TP6 Pass 20A DSpark Direct-MR QKV AG finish failed";
                         return false;
                     }
                 } else {
@@ -163,7 +169,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     }
                 }
                 ds41::sharded::launch_unpack_qkv_ag_bf16(
-                    d_sharded_ag_buf_, d_qr_, kv_pre_dst, M_pre, qr_local, kv_local, stream_);
+                    d_sharded_ag_buf_, d_qr_, kv_pre_dst, M_pre, qr_local, kv_local, stream_, W);
                 if (p36a::compact_mtp2(prune_mtp2, B)) {
                     rt_dspark_compact_mtp2_rows_bf16_kernel<<<dim3(1, M_cur), 256, 0, stream_>>>(
                         d_qr_, d_o_mid_local_, B, blk, cur_blk, kQLoraRank);
@@ -216,7 +222,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const int M_qnorm = is_layer0_dedup ? M_ded : M_cur;
             rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M_qnorm, 256, 0, stream_>>>(
                 qr_norm_src, lw.q_norm.data, lw.q_norm.dtype, d_act_fp8_, d_act_scale_, M_qnorm, kQLoraRank, kRmsNormEps);
-            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (H_off * kHeadDim);
             const bool use_fp4_wqb =
                 use_p20a_dense_fp4 && fp4_lw.wq_b.valid() && (fp4_lw.wq_b.cols == kQLoraRank) &&
                 (((H_local * kHeadDim) & 31) == 0);
@@ -279,7 +285,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
 
             // 3. Bidirectional Attention over `[window_kv_cache(<=128), draft_kv(blk)]` + `attn_sink`
             //    When `prune_mtp2`, queries are `M_cur = B * cur_blk` while `draft_kv` retains ALL `blk` slots!
-            const int head_base = lw.attn_sharded_in_pack ? 0 : (R * H_local);
+            const int head_base = lw.attn_sharded_in_pack ? 0 : H_off;
             const int h_warps_cur = (M_cur <= 8) ? 1 : ((M_cur <= 16) ? 2 : 4);
             rt_dspark_bidir_attn_kernel<<<dim3((H_local + h_warps_cur - 1) / h_warps_cur, M_cur), dim3(32, h_warps_cur), 0, stream_>>>(
                 d_q_local_, d_dspark_win_kv_[static_cast<size_t>(mtp_idx)],
@@ -291,8 +297,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const int o_flat_k = o_groups_local * 4096;
             ds41::dspark_body_opt::launch_dspark_inv_rope_tail64_quant_fp8(
                 d_o_local_, pos_cur, freqs32, d_act_fp8_, d_act_scale_, M_cur, H_local, stream_);
-            const int group_base = lw.attn_sharded_in_pack ? 0 : (R * o_groups_local);
-            const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
+            const int group_base = lw.attn_sharded_in_pack ? 0 : o_group_off;
+            const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (o_group_off * kOLoraRank);
             const int p12_wo_max_m = p17f_on ? 128 : 32;
             const bool use_fp4_wo =
                 use_p20a_dense_fp4 && fp4_lw.wo_a.valid() && fp4_lw.wo_b.valid() &&
@@ -405,7 +411,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const bool fast_ok =
                 (dsp.topk == kDsparkTopK) &&
                 (E_mtp > 0 && E_mtp <= 128) &&
-                (I_rank == 576 || I_rank == 512) &&
+                (I_rank == 576 || I_rank == 512 || I_rank == 384) &&
                 (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
                 ((I_shared & 31) == 0) &&
                 (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr) &&

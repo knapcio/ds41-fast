@@ -950,7 +950,8 @@ inline int ds41_w2_p13e_nt_group(int M, int nt256_per_band, int forced_nt_group 
     return (g < nt256_per_band) ? g : nt256_per_band;
 }
 
-template <int M_TILE, bool INPLACE_DST>
+// K_DIM = 576 (TP4: 4 full 128-wide K steps + 1 half step) or 384 (TP6: 3 full K steps).
+template <int M_TILE, bool INPLACE_DST, int K_DIM = 576>
 __global__ __maxnreg__(112) void rt_prefill_moe_w2_p13e_kernel(
     const uint8_t* __restrict__ act_fp8,
     const uint8_t* __restrict__ act_scale,
@@ -978,8 +979,12 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_p13e_kernel(
     int m_est_override = 0
 ) {
     constexpr int N_TILE  = 256;
-    constexpr int K       = 576;
-    constexpr int K_BLKS  = 18;
+    constexpr int K       = K_DIM;
+    constexpr int K_BLKS  = K / 32;             // 18 or 12
+    constexpr int KS      = (K_BLKS + 3) / 4;   // 5 or 3 K steps of up to 4 blocks
+    constexpr bool HALF_LAST = (K_BLKS % 4) != 0; // 576: last step has 2 blocks
+    static_assert(K_DIM == 576 || K_DIM == 384);
+    static_assert(!HALF_LAST || (K_BLKS % 4) == 2);
     constexpr int M_WARPS = 2;
     constexpr int M_SUB   = M_TILE / (M_WARPS * 16);
     constexpr int N_SUB   = 4;
@@ -1047,7 +1052,7 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_p13e_kernel(
 
         auto issue_cp = [&](int stage, int ks_step) {
             const int kb0 = ks_step * 4;
-            const bool is_full = (ks_step < 4);
+            const bool is_full = !HALF_LAST || (ks_step < KS - 1);
             uint4* smA_st = smA_base + stage * (M_TILE * 8);
             uint4* smB_st = smB_base + stage * (N_TILE * 4);
 
@@ -1100,42 +1105,42 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_p13e_kernel(
                 mode2_row = __ldg(sp2_row);
             }
             if (mode2_row == 1u) {
+                // 1-bit deltas: K_BLKS bits -> 3 bytes (576) or 2 bytes (384).
                 const uint32_t b = __ldg(sp2_row + 1);
-                const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16);
+                uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
+                                 | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8);
+                if constexpr (K_BLKS > 16) bits_lo |= static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16;
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
+                for (int ks = 0; ks < KS; ++ks) {
+                    const bool full = !HALF_LAST || (ks < KS - 1);
                     const uint32_t bits = (bits_lo >> (ks * 4)) & 0x0Fu;
                     smSFB[ks][tid] = (b + ((bits >> 0) & 1u))
                                    | ((b + ((bits >> 1) & 1u)) << 8)
-                                   | (((ks < 4) ? (b + ((bits >> 2) & 1u)) : 127u) << 16)
-                                   | (((ks < 4) ? (b + ((bits >> 3) & 1u)) : 127u) << 24);
+                                   | ((full ? (b + ((bits >> 2) & 1u)) : 127u) << 16)
+                                   | ((full ? (b + ((bits >> 3) & 1u)) : 127u) << 24);
                 }
             } else if (mode2_row == 2u) {
+                // 2-bit deltas: one byte per full K step, plus a half byte for 576.
                 const uint32_t b = __ldg(sp2_row + 1);
-                const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 5)) << 24);
-                const uint32_t bits_hi = static_cast<uint32_t>(__ldg(sp2_row + 6));
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
-                    const uint32_t bv = (ks < 4) ? ((bits_lo >> (ks * 8)) & 0xFFu) : bits_hi;
+                for (int ks = 0; ks < KS; ++ks) {
+                    const bool full = !HALF_LAST || (ks < KS - 1);
+                    const uint32_t bv = static_cast<uint32_t>(__ldg(sp2_row + 2 + ks));
                     smSFB[ks][tid] = (b + ((bv >> 0) & 3u))
                                    | ((b + ((bv >> 2) & 3u)) << 8)
-                                   | (((ks < 4) ? (b + ((bv >> 4) & 3u)) : 127u) << 16)
-                                   | (((ks < 4) ? (b + ((bv >> 6) & 3u)) : 127u) << 24);
+                                   | ((full ? (b + ((bv >> 4) & 3u)) : 127u) << 16)
+                                   | ((full ? (b + ((bv >> 6) & 3u)) : 127u) << 24);
                 }
             } else {
                 const uint8_t* p0_s = (mode2_row == 255u) ? sp2_row : (sp2_row + 1);
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
+                for (int ks = 0; ks < KS; ++ks) {
+                    const bool full = !HALF_LAST || (ks < KS - 1);
                     const uint8_t* p = p0_s + ks * 4;
                     smSFB[ks][tid] = static_cast<uint32_t>(__ldg(p + 0))
                                    | (static_cast<uint32_t>(__ldg(p + 1)) << 8)
-                                   | (((ks < 4) ? static_cast<uint32_t>(__ldg(p + 2)) : 127u) << 16)
-                                   | (((ks < 4) ? static_cast<uint32_t>(__ldg(p + 3)) : 127u) << 24);
+                                   | ((full ? static_cast<uint32_t>(__ldg(p + 2)) : 127u) << 16)
+                                   | ((full ? static_cast<uint32_t>(__ldg(p + 3)) : 127u) << 24);
                 }
             }
         } else if (tid >= 256 && tid < 256 + M_TILE) {
@@ -1143,15 +1148,16 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_p13e_kernel(
             if (r < m_valid) {
                 const uint8_t* p0_a = act_scale + static_cast<size_t>(base_row + r) * K_BLKS;
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) {
+                for (int ks = 0; ks < KS; ++ks) {
+                    const bool full = !HALF_LAST || (ks < KS - 1);
                     const uint8_t* p = p0_a + ks * 4;
                     uint32_t lo16 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p)));
-                    uint32_t hi16 = (ks < 4) ? static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 2))) : 0x7F7Fu;
+                    uint32_t hi16 = full ? static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 2))) : 0x7F7Fu;
                     smSFA[ks][r] = lo16 | (hi16 << 16);
                 }
             } else {
                 #pragma unroll
-                for (int ks = 0; ks < 5; ++ks) smSFA[ks][r] = 0x7F7F7F7Fu;
+                for (int ks = 0; ks < KS; ++ks) smSFA[ks][r] = 0x7F7F7F7Fu;
             }
         }
 
@@ -1204,9 +1210,9 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_p13e_kernel(
 
         int cur = 0;
         #pragma unroll 1
-        for (int ks_step = 0; ks_step < 5; ++ks_step) {
+        for (int ks_step = 0; ks_step < KS; ++ks_step) {
             const int nxt = cur ^ 1;
-            if (ks_step + 1 < 5) issue_cp(nxt, ks_step + 1);
+            if (ks_step + 1 < KS) issue_cp(nxt, ks_step + 1);
 
             if (warp_active) {
                 const uint4* smA_c = smA_base + cur * (M_TILE * 8);
@@ -1216,12 +1222,12 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_p13e_kernel(
                 for (int ni = 0; ni < N_SUB; ++ni) sfb_pk[ni] = smSFB[ks_step][wn + ni * 8 + g];
                 compute_kb(std::integral_constant<int, 0>{}, smA_c, smB_c, ks_step, sfb_pk);
                 compute_kb(std::integral_constant<int, 1>{}, smA_c, smB_c, ks_step, sfb_pk);
-                if (ks_step < 4) {
+                if (!HALF_LAST || ks_step < KS - 1) {
                     compute_kb(std::integral_constant<int, 2>{}, smA_c, smB_c, ks_step, sfb_pk);
                     compute_kb(std::integral_constant<int, 3>{}, smA_c, smB_c, ks_step, sfb_pk);
                 }
             }
-            if (ks_step + 1 < 5) {
+            if (ks_step + 1 < KS) {
                 dev_cp_async_wait0();
                 __syncthreads();
             }

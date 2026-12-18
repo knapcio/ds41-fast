@@ -130,6 +130,7 @@ namespace ds41 {
 namespace gumbel_top8 {
 
 static constexpr int32_t kTop8Ranks      = 4;
+static constexpr int32_t kMaxTopRanks    = ds41::kMaxWorldSize; // 6
 static constexpr int32_t kTop8MaxCands   = 8; // 4 ranks x top-2 local logits
 static constexpr int32_t kTop8MaxSpecK   = bverify::kBvMaxK; // 8
 static constexpr uint32_t kDomainDs41    = bverify::kDomainDraftGumbel; // 0x44533431u "DS41"
@@ -557,7 +558,7 @@ DS41_GT8_HD int32_t gather_top8_from_ranks(
 ) noexcept {
     int32_t n = 0;
     if (!raw_ranks || world_size <= 0) return 0;
-    const int32_t w = (world_size > kTop8Ranks) ? kTop8Ranks : world_size;
+    const int32_t w = (world_size > kMaxTopRanks) ? kMaxTopRanks : world_size;
 
     auto push_cand = [&](float v, int32_t id) {
         if (id < 0 || !gt8_isfinite_f32(v)) return;
@@ -981,8 +982,8 @@ inline SharedGumbelVerifyResult verify_shared_gumbel_exact(
         if (!use_sharded) {
             return sample_token_exact(row, V, pos, sp);
         }
-        SharedGumbelShardMax sh[kTop8Ranks];
-        const int32_t w = (world_size > kTop8Ranks) ? kTop8Ranks : world_size;
+        SharedGumbelShardMax sh[kMaxTopRanks];
+        const int32_t w = (world_size > kMaxTopRanks) ? kMaxTopRanks : world_size;
         const int32_t base = V / w;
         const int32_t rem  = V % w;
         for (int32_t r = 0; r < w; ++r) {
@@ -1357,7 +1358,7 @@ DS41_GT8_HD int32_t gather_top16_lse_from_ranks(
     out_tail_lse = gt8_neg_inf();
     int32_t n = 0;
     if (!raw_ranks || world_size <= 0) return 0;
-    const int32_t w = (world_size > kTop8Ranks) ? kTop8Ranks : world_size;
+    const int32_t w = (world_size > kMaxTopRanks) ? kMaxTopRanks : world_size;
 
     auto push_cand = [&](float v, int32_t id) {
         if (id < 0 || !gt8_isfinite_f32(v)) return;
@@ -1372,7 +1373,7 @@ DS41_GT8_HD int32_t gather_top16_lse_from_ranks(
         }
     };
 
-    double r_lse[kTop8Ranks];
+    double r_lse[kMaxTopRanks];
     double max_r_lse = gt8_neg_inf();
     for (int32_t r = 0; r < w; ++r) {
         for (int k = 0; k < 4; ++k) {
@@ -1463,6 +1464,7 @@ DS41_GT8_HD constexpr int32_t asym_rank_k_local(int32_t rank, int32_t world_size
     if (world_size <= 1) return 12;
     if (world_size == 2) return (rank == 0) ? 12 : 4;
     if (world_size == 3) return (rank == 0) ? 12 : 2;
+    if (world_size == 6) return (rank == 0) ? 10 : ((rank == 1) ? 2 : 1);
     return (rank == 0) ? 12 : ((rank == 1) ? 2 : 1);
 }
 
@@ -1544,6 +1546,7 @@ DS41_GT8_HD RankTop12LseCand extract_local_asym_lse(
 ) noexcept {
     const int32_t k_local = asym_rank_k_local(rank, world_size);
     if (k_local >= 12) return extract_local_topk_lse<12>(local_logits, V_local, vocab_off, temperature);
+    if (k_local == 10) return extract_local_topk_lse<10>(local_logits, V_local, vocab_off, temperature); // TP6 rank 0
     if (k_local == 4)  return extract_local_topk_lse<4>(local_logits, V_local, vocab_off, temperature);
     if (k_local == 2)  return extract_local_topk_lse<2>(local_logits, V_local, vocab_off, temperature);
     return extract_local_topk_lse<1>(local_logits, V_local, vocab_off, temperature);
@@ -1593,7 +1596,7 @@ DS41_GT8_HD int32_t gather_top16_lse_from_asym_ranks(
     out_tail_lse = gt8_neg_inf();
     int32_t n = 0;
     if (!raw_ranks || world_size <= 0) return 0;
-    const int32_t w = (world_size > kTop8Ranks) ? kTop8Ranks : world_size;
+    const int32_t w = (world_size > kMaxTopRanks) ? kMaxTopRanks : world_size;
 
     double extra_max = gt8_neg_inf();
     double extra_sum = 0.0;
@@ -1641,7 +1644,7 @@ DS41_GT8_HD int32_t gather_top16_lse_from_asym_ranks(
         }
     };
 
-    double r_lse[kTop8Ranks + 1];
+    double r_lse[kMaxTopRanks + 1];
     double max_r_lse = gt8_neg_inf();
     for (int32_t r = 0; r < w; ++r) {
         for (int32_t k = 0; k < kAsymMaxRankCands; ++k) {
@@ -1696,7 +1699,7 @@ DS41_GT8_HD int32_t gather_top16_lse_from_asym_ranks(
 // Pass 23B: Deterministic CPU==GPU 0-ULP Gumbel race score `z_v / T + G_{seed, seq_pos, id}`
 // and strict tie-break comparator for Hybrid `TopClean U TopRace`.
 static constexpr int32_t kHybridMergeCleanK = 12; // Keep global Clean-12 + Race-4 = 16 for Bayes-Top16!
-static constexpr int32_t kHybridMaxPoolSize = kTop8Ranks * kAsymMaxRankCands; // 48
+static constexpr int32_t kHybridMaxPoolSize = kMaxTopRanks * kAsymMaxRankCands; // 72
 
 // Pass 23B: High-throughput pure-FP32 exact-tail Gumbel(0, 1) from exact 52-bit Philox4x32-10
 // ("DS41") draw (`max |fast - f64| < 5e-7` across the entire [2^-53, 1 - 2^-53] tail up to G=+36.7,
@@ -1768,13 +1771,13 @@ DS41_GT8_HD int32_t gather_hybrid_top16_lse_from_asym_ranks(
 ) noexcept {
     out_tail_lse = gt8_neg_inf();
     if (!raw_ranks || world_size <= 0) return 0;
-    const int32_t w = (world_size > kTop8Ranks) ? kTop8Ranks : world_size;
+    const int32_t w = (world_size > kMaxTopRanks) ? kMaxTopRanks : world_size;
 
     Top8Cand pool[kHybridMaxPoolSize];
     uint8_t  taken[kHybridMaxPoolSize];
     int32_t  m = 0;
 
-    double r_lse[kTop8Ranks + 1];
+    double r_lse[kMaxTopRanks + 1];
     double max_r_lse = gt8_neg_inf();
     for (int32_t r = 0; r < w; ++r) {
         for (int32_t k = 0; k < kAsymMaxRankCands; ++k) {

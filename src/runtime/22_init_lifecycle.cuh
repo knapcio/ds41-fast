@@ -119,13 +119,14 @@ bool Ds41Tp4Runtime::init(
     }
 
     const int W = weights_->world_size();
+    const int R = weights_->rank();
     const int H = kHiddenSize;
-    const int H_local = kNumHeads / W;
-    const int o_groups_local = kOGroups / W;
+    const int H_local = ds41::attn_max_heads(W);
+    const int o_groups_local = ds41::attn_max_o_groups(W);
     const int o_mid_local_dim = o_groups_local * kOLoraRank;
-    const int max_M = ((cfg_.max_batch_tokens + 3) & ~3) + 4;
+    const int max_M = ((cfg_.max_batch_tokens + W - 1) / W) * W + std::max(4, W);
     const int max_pairs = max_M * kTopK;
-    int inter_rank = kMoeInterSize / W;
+    int inter_rank = ds41::moe_inter_for_world(W);
     int shared_inter_max = kMoeInterSize;
     for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
         if (weights_->has_layer(L)) {
@@ -189,7 +190,9 @@ bool Ds41Tp4Runtime::init(
         return false;
     }
 
-    const int head_rows = weights_->head_weight().valid() ? weights_->head_weight().rows : (kVocabSize / W);
+    const int head_rows = weights_->head_weight().valid()
+        ? weights_->head_weight().rows
+        : ds41::vocab_rows_for_rank(kVocabSize, R, W);
     logits_buf_rows_ = std::min(max_M, (head_rows > 65536) ? 128 : 512);
     cert_head_rows_ = head_rows;
 
@@ -199,7 +202,7 @@ bool Ds41Tp4Runtime::init(
     const size_t tap_bytes = ds41::moe_tetris::kTetrisBufBytes +
         (profile_experts_ ? ds41::c1::kCountBytes + ds41::p35a::kStampBytes : 0u);
     const int p13c_ticket_max_m = std::max(2560, ds41::cyclic4_ced::env_prefill_moe_p13c_max_m());
-    const int max_m_pad4 = ((max_M + 3) / 4) * 4;
+    const int max_m_pad4 = ((max_M + W - 1) / W) * W;
     const int c4_sp_cap  = (max_M + 3) / 4;
     c4_cand_sp_cap_      = c4_sp_cap;
     if (!alloc_z(&d_slot_ids_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_slot_ids") ||
@@ -236,8 +239,8 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_idx_split_cnt_, static_cast<size_t>(48) * 48 * sizeof(int32_t), "d_idx_split_cnt") ||
         !alloc_z(&d_x_norm_, static_cast<size_t>(max_m_pad4) * H * sizeof(__nv_bfloat16), "d_x_norm") ||
         !alloc_z(&d_sub_out_, static_cast<size_t>(max_m_pad4) * H * sizeof(float), "d_sub_out") ||
-        !alloc_z(&d_sub_out_bf16_, static_cast<size_t>((max_M + 3) / 4) * H * sizeof(__nv_bfloat16), "d_sub_out_bf16") ||
-        !alloc_z(&d_sub_out_band_bf16_, static_cast<size_t>((max_M + 3) / 4) * H * sizeof(__nv_bfloat16), "d_sub_out_band_bf16") ||
+        !alloc_z(&d_sub_out_bf16_, static_cast<size_t>((max_M + W - 1) / W) * H * sizeof(__nv_bfloat16), "d_sub_out_bf16") ||
+        !alloc_z(&d_sub_out_band_bf16_, static_cast<size_t>((max_M + W - 1) / W) * H * sizeof(__nv_bfloat16), "d_sub_out_band_bf16") ||
         !alloc_z(&d_act_fp8_, static_cast<size_t>(max_m_pad4) * std::max(8192, H_local * kHeadDim), "d_act_fp8") ||
         !alloc_z(&d_act_scale_, static_cast<size_t>(max_m_pad4) * (std::max(8192, H_local * kHeadDim) / 32), "d_act_scale") ||
         !alloc_z(&d_qr_, static_cast<size_t>(max_m_pad4) * kQLoraRank * sizeof(__nv_bfloat16), "d_qr") ||
@@ -245,9 +248,9 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_kv_win_cur_, static_cast<size_t>(max_m_pad4) * kHeadDim * sizeof(__nv_bfloat16), "d_kv_win_cur") ||
         !alloc_z(&d_o_local_, static_cast<size_t>(max_m_pad4) * H_local * kHeadDim * sizeof(__nv_bfloat16), "d_o_local") ||
         !alloc_z(&d_o_mid_local_, static_cast<size_t>(max_m_pad4) * o_mid_local_dim * sizeof(__nv_bfloat16), "d_o_mid_local") ||
-        !alloc_z(&d_comp_ckv_, static_cast<size_t>(((max_M + 3) / 4) * 4) * kHeadDim * sizeof(float), "d_comp_ckv") ||
-        !alloc_z(&d_comp_cscore_, static_cast<size_t>(((max_M + 3) / 4) * 4) * kHeadDim * sizeof(float), "d_comp_cscore") ||
-        !alloc_z(&d_comp_latent_, static_cast<size_t>(((max_M + 3) / 4) * 4) * kHeadDim * sizeof(__nv_bfloat16), "d_comp_latent") ||
+        !alloc_z(&d_comp_ckv_, static_cast<size_t>(max_m_pad4) * kHeadDim * sizeof(float), "d_comp_ckv") ||
+        !alloc_z(&d_comp_cscore_, static_cast<size_t>(max_m_pad4) * kHeadDim * sizeof(float), "d_comp_cscore") ||
+        !alloc_z(&d_comp_latent_, static_cast<size_t>(max_m_pad4) * kHeadDim * sizeof(__nv_bfloat16), "d_comp_latent") ||
         !alloc_z(&d_fork_meta_, sizeof(ForkMetaDev), "d_fork_meta") ||
         !alloc_z(&d_iq_, static_cast<size_t>(max_m_pad4) * kIndexHeads * kIndexHeadDim * sizeof(__nv_bfloat16), "d_iq") ||
         !alloc_z(&d_iq_packed_, static_cast<size_t>(max_M) * sizeof(ds41::longctx::PackedIndexQuery), "d_iq_packed") ||
@@ -274,7 +277,7 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_num_active_, sizeof(int32_t), "d_num_active") ||
         !alloc_z(&d_moe_act_fp8_, static_cast<size_t>(max_pairs) * inter_rank, "d_moe_act_fp8") ||
         !alloc_z(&d_moe_act_sc_, static_cast<size_t>(max_pairs) * (inter_rank / 32), "d_moe_act_sc") ||
-        !alloc_z(&d_moe_pair_out_, static_cast<size_t>((inter_rank == 576 && (H % 256) == 0) ? std::max<size_t>(std::min(max_M, 128) * kTopK, static_cast<size_t>(cfg_.max_slots) * kMaxSpecK * 4) : max_pairs) * H * sizeof(float), "d_moe_pair_out") ||
+        !alloc_z(&d_moe_pair_out_, static_cast<size_t>(((inter_rank == 576 || inter_rank == 384) && (H % 256) == 0) ? std::max<size_t>(std::min(max_M, 128) * kTopK, static_cast<size_t>(cfg_.max_slots) * kMaxSpecK * 4) : max_pairs) * H * sizeof(float), "d_moe_pair_out") ||
         !alloc_z(&d_moe_out_band_, static_cast<size_t>(max_M) * 1024 * sizeof(float), "d_moe_out_band") ||
         !alloc_z(&d_moe_ticket_, std::max(static_cast<size_t>(max_M) * 20u, static_cast<size_t>(std::min(max_M, p13c_ticket_max_m)) * static_cast<size_t>((H + 63) / 64)) * sizeof(uint32_t), "d_moe_ticket") ||
         !alloc_z(&d_moe_work_ctr_, 64 * sizeof(uint32_t), "d_moe_work_ctr") ||
@@ -308,7 +311,7 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_arg_scores_, static_cast<size_t>(max_M) * sizeof(double), "d_arg_scores") ||
         !alloc_z(&d_arg_ids_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_arg_ids") ||
         !alloc_z(&d_lm_arg_local_, static_cast<size_t>(kDecodeGraphMaxM) * sizeof(DistributedArgmaxCandidate), "d_lm_arg_local") ||
-        !alloc_z(&d_lm_arg_gather_, static_cast<size_t>(kWorldSize) * static_cast<size_t>(kDecodeGraphMaxM) * sizeof(DistributedArgmaxCandidate), "d_lm_arg_gather") ||
+        !alloc_z(&d_lm_arg_gather_, static_cast<size_t>(kMaxWorldSize) * static_cast<size_t>(kDecodeGraphMaxM) * sizeof(DistributedArgmaxCandidate), "d_lm_arg_gather") ||
         !alloc_z(&d_sample_seeds_, static_cast<size_t>(max_M) * sizeof(uint64_t), "d_sample_seeds") ||
         !alloc_z(&d_sample_pos_, static_cast<size_t>(max_M) * sizeof(uint64_t), "d_sample_pos") ||
         !alloc_z(&d_sample_temps_, static_cast<size_t>(max_M) * sizeof(float), "d_sample_temps") ||
@@ -362,6 +365,8 @@ bool Ds41Tp4Runtime::init(
     dspark_win_slot_epoch_.assign(static_cast<size_t>(cfg_.max_slots), 0ULL);
     spec_verify_mode_ = ds41::bverify::parse_spec_verify_mode_env();
     gumbel_top8_cfg_  = ds41::gumbel_top8::parse_top8_switch_config_env();
+    // Hybrid TopClean U TopRace quotas only fit the TP4 {12,2,1,1} gather; TP6 drafts use the clean path.
+    if (weights_->world_size() != 1 && weights_->world_size() != kWorldSize) gumbel_top8_cfg_.hybrid_toprace = false;
     last_draft_top8_valid_   = false;
     last_draft_top8_is_pi_   = false;
     last_draft_top8_K_       = 0;
@@ -405,7 +410,7 @@ bool Ds41Tp4Runtime::init(
             !alloc_z(&d_dspark_seed_act_fp8_, static_cast<size_t>(kSwaWindow) * tap_dim, "d_dspark_seed_act_fp8") ||
             !alloc_z(&d_dspark_seed_act_sc_, static_cast<size_t>(kSwaWindow) * (tap_dim / 32), "d_dspark_seed_act_sc") ||
             !alloc_z(&d_dspark_step_pack_, static_cast<size_t>(cfg_.max_slots) * std::max<size_t>(static_cast<size_t>(kMaxSpecK) * sizeof(dspark_int8::DsparkStepOut), sizeof(ds41::gumbel_top8::RankTop12LseCand)), "d_dspark_step_pack") ||
-            !alloc_z(&d_dspark_gather_pack_, static_cast<size_t>(kWorldSize) * static_cast<size_t>(cfg_.max_slots) * std::max<size_t>(sizeof(dspark_int8::DsparkStepOut), sizeof(ds41::gumbel_top8::RankTop12LseCand)), "d_dspark_gather_pack") ||
+            !alloc_z(&d_dspark_gather_pack_, static_cast<size_t>(kMaxWorldSize) * static_cast<size_t>(cfg_.max_slots) * std::max<size_t>(sizeof(dspark_int8::DsparkStepOut), sizeof(ds41::gumbel_top8::RankTop12LseCand)), "d_dspark_gather_pack") ||
             !alloc_z(&d_dspark_out_all_, static_cast<size_t>(cfg_.max_slots) * kMaxSpecK * sizeof(dspark_int8::DsparkStepOut), "d_dspark_out_all") ||
             !alloc_z(&d_dspark_mhc_split_, static_cast<size_t>(128 * 24 * 8) * sizeof(float), "d_dspark_mhc_split") ||
             !alloc_z(&d_dspark_mhc_arrive_, static_cast<size_t>(128) * sizeof(uint32_t), "d_dspark_mhc_arrive") ||
@@ -414,7 +419,7 @@ bool Ds41Tp4Runtime::init(
             !alloc_z(&d_dspark_meta_slab_, c1_pipe::enabled() ? sizeof(c1_pipe::Device) :
                      sizeof(c1_pipe::Slab), "d_dspark_meta_slab") ||
             !alloc_z(&d_dspark_sparse_local_, static_cast<size_t>(kMaxSpecK) * sizeof(ds41::gumbel_top8::RankTop12LseCand), "d_dspark_sparse_local") ||
-            !alloc_z(&d_dspark_sparse_gather_, static_cast<size_t>(kWorldSize * kMaxSpecK) * sizeof(ds41::gumbel_top8::RankTop12LseCand), "d_dspark_sparse_gather")) {
+            !alloc_z(&d_dspark_sparse_gather_, static_cast<size_t>(kMaxWorldSize * kMaxSpecK) * sizeof(ds41::gumbel_top8::RankTop12LseCand), "d_dspark_sparse_gather")) {
             destroy();
             return false;
         }
@@ -435,7 +440,7 @@ bool Ds41Tp4Runtime::init(
             !alloc_pinned(&h_dspark_conf_, static_cast<size_t>(cfg_.max_slots) * sizeof(float), "h_dspark_conf") ||
             !alloc_pinned(&h_dspark_step_pack_, static_cast<size_t>(cfg_.max_slots) * std::max<size_t>(static_cast<size_t>(kMaxSpecK) * sizeof(dspark_int8::DsparkStepOut), sizeof(ds41::gumbel_top8::RankTop12LseCand)), "h_dspark_step_pack") ||
             !alloc_pinned(&h_dspark_top8_out_, static_cast<size_t>(cfg_.max_slots) * kMaxSpecK * sizeof(ds41::gumbel_top8::DsparkTop8Out), "h_dspark_top8_out") ||
-            !alloc_pinned(&h_dspark_sparse_gather_, static_cast<size_t>(kWorldSize * kMaxSpecK) * sizeof(ds41::gumbel_top8::RankTop12LseCand), "h_dspark_sparse_gather") ||
+            !alloc_pinned(&h_dspark_sparse_gather_, static_cast<size_t>(kMaxWorldSize * kMaxSpecK) * sizeof(ds41::gumbel_top8::RankTop12LseCand), "h_dspark_sparse_gather") ||
             !alloc_pinned(&h_dspark_meta_slab_, sizeof(ds41::dspark_p17f::DsparkHostState), "h_dspark_meta_slab")) {
             destroy();
             return false;
@@ -476,7 +481,7 @@ bool Ds41Tp4Runtime::init(
         h_dspark_miss_slots_.reserve(static_cast<size_t>(cfg_.max_slots));
         h_dspark_miss_pos_.reserve(static_cast<size_t>(cfg_.max_slots));
         h_dspark_cands_.resize(static_cast<size_t>(cfg_.max_slots));
-        h_dspark_top4_all_.resize(static_cast<size_t>(kWorldSize) * static_cast<size_t>(cfg_.max_slots));
+        h_dspark_top4_all_.resize(static_cast<size_t>(kMaxWorldSize) * static_cast<size_t>(cfg_.max_slots));
     }
 
     // Pass 14D: Engram chunk scratch raised 256 -> 2048 (~124 MiB out of 31 GiB free — stops reading 162 MB engram.wkv 8x/L!)
@@ -495,11 +500,13 @@ bool Ds41Tp4Runtime::init(
 
     // Pass 8B: TP4 Sharded Replicated Reads scratch (<= 5.86 MiB total, fixed pointers for CUDA Graphs)
     sharded_max_m_ = 0;
-    if (weights_->world_size() == 4 && comm_.allgather_bf16) {
+    if (ds41::is_distributed_tp_world_size(weights_->world_size()) && comm_.allgather_bf16) {
         sharded_max_m_ = std::min(std::max(max_M, 1), ds41::sharded::kShardScratchMaxM);
-        const size_t shard_cols_max = static_cast<size_t>(kEngramKvOutDim / 4); // 6400 (>= 1280, >= 448)
+        const size_t shard_cols_max = (weights_->world_size() == 6)
+            ? static_cast<size_t>(ds41::sharded::shard_row_wire_cols(6, kEngramKvOutDim)) // 4288 (>= 864, >= 320)
+            : static_cast<size_t>(kEngramKvOutDim / 4); // 6400 (>= 1280, >= 448)
         const size_t tx_bytes = static_cast<size_t>(sharded_max_m_) * shard_cols_max * sizeof(__nv_bfloat16);
-        const size_t ag_bytes = 4u * tx_bytes;
+        const size_t ag_bytes = static_cast<size_t>(weights_->world_size()) * tx_bytes;
         if (!alloc_z(&d_sharded_ag_tx_, tx_bytes, "d_sharded_ag_tx") ||
             !alloc_z(&d_sharded_ag_buf_, ag_bytes, "d_sharded_ag_buf")) {
             destroy();
@@ -702,10 +709,25 @@ bool Ds41Tp4Runtime::init(
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<128, true>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<64, false>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<128, false>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    // TP6 (I_rank = 384) instantiations of the K-templated W2 kernels need the same opt-in.
+    (void)cudaFuncSetAttribute(rt_moe_prefill_w2_c4_k128_kernel<64, 384>,       cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_moe_prefill_w2_c4_k128_kernel<128, 384>,      cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_c4_opt_kernel<64, true, 384>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_c4_opt_kernel<128, true, 384>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_c4_opt_kernel<64, false, 384>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_c4_opt_kernel<128, false, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<64, true, 384>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<128, true, 384>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<64, false, 384>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p13e_kernel<128, false, 384>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, false>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, true>,      cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, false>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, true>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, false, 0, 384>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, true, 0, 384>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, false, 0, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, true, 0, 384>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, false, 1>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<64, false, true, true, 1>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, true, false, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
@@ -763,6 +785,10 @@ bool Ds41Tp4Runtime::init(
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  false>,               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, true>,                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  true>,                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, false, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  false, false, false, P24aRawTx, false, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, true,  false, false, P24aRawTx, false, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  true,  false, false, P24aRawTx, false, 384>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p15l_ldmat_kernel<96, 192, false>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                ds41_w1w3_p15l_smem_bytes<96, 192, false>());
@@ -862,7 +888,10 @@ bool Ds41Tp4Runtime::init(
                 // agreement and never allocate or retry from a queued draft.
                 const bool mk_ready = ensure_dspark_mk_int8_head(
                     eff_mk_h, hw_boot.rows, weights_->head_vocab_offset(), &p20a_err);
-                gumbel_1ag_ready_ = mk_ready && weights_->world_size() == kWorldSize &&
+                // The 1-AllGather shortlist is laid out for 4 equal vocab shards
+                // (gumbel_1ag::eligible() also requires V_local == V / 4).
+                gumbel_1ag_ready_ = mk_ready &&
+                    (weights_->world_size() == kWorldSize) &&
                     ds41::gumbel_1ag::enabled() && ensure_dspark_shortlist_scratch(kMaxSpecK, &p20a_err);
             }
         }
@@ -924,10 +953,11 @@ bool Ds41Tp4Runtime::init(
     // Pass 15N: Optional 0-ULP Z2B-MXFP8 decode bridge (fail-closed: honors 8192 MiB RAM floor
     // & runs zero-scratch GPU 0-bit-diff round-trip verification; falls back to raw FP8 on any error).
     {
+        const int rank_o_mid_local_dim = ds41::attn_o_groups_for_rank(weights_->rank(), W) * kOLoraRank;
         const auto zcfg = ds41::z2b::Z2bRuntimeConfig::from_env(min_free_ram_mib_);
         auto* zb = new ds41::z2b::RuntimeBridge();
         if (zb->init_from_runtime_weights(
-                *weights_, cfg_, H, o_mid_local_dim,
+                *weights_, cfg_, H, rank_o_mid_local_dim,
                 kIndexHeads * kIndexHeadDim, kQLoraRank,
                 [](int L) noexcept { return is_index_source_layer(L); },
                 stream_, zcfg)) {
@@ -1028,7 +1058,8 @@ bool Ds41Tp4Runtime::init(
     // (standalone callers may initialize multiple ranks sequentially).
     prewarm_prefill_resources = [](Ds41Tp4Runtime& rt, std::string* error) {
         if (!rt.is_initialized() || !rt.weights_) return false;
-        if (rt.weights_->world_size() != kWorldSize) return true;
+        const int W_rt = rt.weights_->world_size();
+        if (!ds41::is_distributed_tp_world_size(W_rt)) return true;
         auto fail = [&](const char* reason) {
             if (error) *error = reason;
             return false;
@@ -1053,16 +1084,16 @@ bool Ds41Tp4Runtime::init(
             else if ((l < kNumEncoderLayers ? enc : dec) && cqsp64_shard_eligible(lw))
                 plan[l] = lw.attn_sink.dtype == pack::DTYPE_F32 ? 4 : 2;
         }
-        Plan peers[kWorldSize]{};
+        Plan peers[kMaxWorldSize]{};
         if (!rt.comm_.allgather_host_small ||
             !rt.comm_.allgather_host_small(plan.data(), peers, sizeof(plan), rt.comm_seq_++))
             return fail("CQSP-64 startup agreement failed");
-        for (const auto& peer : peers) {
-            if (peer != plan) return fail("CQSP-64 startup plans differ across ranks");
+        for (int r = 0; r < W_rt; ++r) {
+            if (peers[r] != plan) return fail("CQSP-64 startup plans differ across ranks");
         }
         if (!sp) return true;
 
-        // A budget rejection or coordinated OOM is a normal TP4 fallback.
+        // A budget rejection or coordinated OOM is a normal TP4/TP6 fallback.
         // A failed collective or stream is fatal before any later phase.
         std::string err;
         if (enc) (void)rt.ensure_enc_cqsp64_sharded_gathered(&err);
@@ -1070,9 +1101,9 @@ bool Ds41Tp4Runtime::init(
         if (dec) (void)rt.ensure_dec_cqsp64_sharded_gathered(&err);
         if (!err.empty()) return fail(err.c_str());
         if (phys && (rt.enc_cqsp64_enabled_ || rt.dec_cqsp64_enabled_)) {
-            // Independently rounding the two ping-pong halves up to SP4
+            // Independently rounding the two ping-pong halves up to SP
             // strides can require one more row than rounding their sum.
-            const int rows = (rt.cfg_.max_batch_tokens + kWorldSize - 1) / kWorldSize +
+            const int rows = (rt.cfg_.max_batch_tokens + W_rt - 1) / W_rt +
                              int(prefill_cqsp64::env_cqsp64_all_chunks());
             const size_t bytes = size_t(rows) * kIndexTopK * sizeof(int32_t);
             const uint64_t need_mib = (bytes + (1ULL << 20) - 1ULL) >> 20;
@@ -1153,9 +1184,11 @@ bool Ds41Tp4Runtime::load_dspark_overrides_from_env(std::string* err_out) {
         return (dt == ds41::pack::DTYPE_F32) ? 4u : 2u;
     };
 
-    const int V_local   = weights_->head_weight().valid() ? weights_->head_weight().rows : (kVocabSize / weights_->world_size());
-    const int vocab_off = weights_->head_vocab_offset();
     const int W         = weights_->world_size();
+    const int V_local   = weights_->head_weight().valid()
+        ? weights_->head_weight().rows
+        : ds41::vocab_rows_for_rank(kVocabSize, weights_->rank(), W);
+    const int vocab_off = weights_->head_vocab_offset();
     const int mtp_last  = std::max(0, weights_->dspark().num_layers - 1);
     const std::string p_last = "mtp." + std::to_string(mtp_last) + ".";
 
@@ -1460,8 +1493,9 @@ bool Ds41Tp4Runtime::load_dspark_overrides_from_env(std::string* err_out) {
     }
 
     if (has_b2) {
-        if (W != kWorldSize || V_local * W != ds41::b2::V) {
-            if (err_out) *err_out = "DS41C16B requires the TP4 vocabulary shards";
+        if (!ds41::is_distributed_tp_world_size(W) ||
+            V_local != ds41::vocab_rows_for_rank(ds41::b2::V, weights_->rank(), W)) {
+            if (err_out) *err_out = "DS41C16B requires TP4/TP6 vocabulary shards";
             return false;
         }
         if (!ds41::b2::load(b2_path, b2_adapter_, err_out)) return false;
@@ -1487,8 +1521,9 @@ void Ds41Tp4Runtime::prewarm_prefill_cublaslt() {
     const int W = weights_->world_size();
     const int R = weights_->rank();
     const int H = kHiddenSize;
-    const int H_local = kNumHeads / W;
-    const int o_groups_local = kOGroups / W;
+    const int H_local = ds41::attn_heads_for_rank(R, W);
+    const int H_off   = ds41::attn_head_offset_for_rank(R, W);
+    const int o_groups_local = ds41::attn_o_groups_for_rank(R, W);
     const int o_mid_local_dim = o_groups_local * kOLoraRank;
 
     std::vector<PrefillCublasLtWarmEntry> entries;
@@ -1510,7 +1545,7 @@ void Ds41Tp4Runtime::prewarm_prefill_cublaslt() {
             sb_entries.push_back({lw.wkv.weight, lw.wkv.scale, kHeadDim, H, 0, /*out_bf16=*/true});
         }
         if (lw.wq_b.valid()) {
-            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (H_off * kHeadDim);
             entries.push_back({lw.wq_b.weight, lw.wq_b.scale, H_local * kHeadDim, kQLoraRank, wqb_row_off});
             sb_entries.push_back({lw.wq_b.weight, lw.wq_b.scale, H_local * kHeadDim, kQLoraRank, wqb_row_off, /*out_bf16=*/true});
         }
@@ -2268,10 +2303,10 @@ bool Ds41Tp4Runtime::init_pb_cert_head(std::string* err_out) {
         alloc_dev_z(&d_pbc_active_masks_, static_cast<size_t>(layout.V_local) * sizeof(uint64_t)) &&
         alloc_dev_z(&d_pbc_lse_part_, static_cast<size_t>(M_cap * ds41::pb_cert::cuda::kPbCertSplitParts) * sizeof(ds41::pb_cert::ShardIntervalLseTok)) &&
         alloc_dev_z(&d_pbc_lse_out_, static_cast<size_t>(M_cap) * sizeof(ds41::pb_cert::ShardIntervalLseTok)) &&
-        alloc_dev_z(&d_pbc_all_lse_, static_cast<size_t>(kWorldSize * M_cap) * sizeof(ds41::pb_cert::ShardIntervalLseTok)) &&
+        alloc_dev_z(&d_pbc_all_lse_, static_cast<size_t>(kMaxWorldSize * M_cap) * sizeof(ds41::pb_cert::ShardIntervalLseTok)) &&
         alloc_dev_z(&d_pbc_cand_part_, static_cast<size_t>(R2_cap * ds41::pb_cert::cuda::kPbCertSplitParts) * sizeof(ds41::pb_cert::ShardIntervalCand)) &&
         alloc_dev_z(&d_pbc_cand_out_, static_cast<size_t>(R2_cap) * sizeof(ds41::pb_cert::ShardIntervalCand)) &&
-        alloc_dev_z(&d_pbc_all_cands_, static_cast<size_t>(kWorldSize * R2_cap) * sizeof(ds41::pb_cert::ShardIntervalCand)) &&
+        alloc_dev_z(&d_pbc_all_cands_, static_cast<size_t>(kMaxWorldSize * R2_cap) * sizeof(ds41::pb_cert::ShardIntervalCand)) &&
         alloc_dev_z(&d_pbc_r1_slots_, sizeof(ds41::cert_p17c::BlockVerifyMetaSlab)) &&
         alloc_pin(&h_pbc_r1_slots_, sizeof(ds41::cert_p17c::BlockVerifyMetaSlab)) &&
         alloc_dev_z(&d_pbc_r2_log_w_lo_, static_cast<size_t>(R2_cap) * sizeof(double)) &&

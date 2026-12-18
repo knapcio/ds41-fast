@@ -105,10 +105,10 @@ bool Ds41Tp4Runtime::ensure_block_verify_scratch(
             alloc_tmp_z(&n_pos,          static_cast<size_t>(cap) * sizeof(uint64_t), "d_bv_pos") &&
             alloc_tmp_z(&n_lse_part,     static_cast<size_t>(cap) * ds41::bverify::kBvSplitParts * sizeof(ds41::bverify::ShardLogSumExpTok), "d_bv_lse_part") &&
             alloc_tmp_z(&n_lse_out,      static_cast<size_t>(cap) * sizeof(ds41::bverify::ShardLogSumExpTok), "d_bv_lse_out") &&
-            alloc_tmp_z(&n_all_lse,      static_cast<size_t>(kWorldSize) * static_cast<size_t>(cap) * sizeof(ds41::bverify::ShardLogSumExpTok), "d_bv_all_lse") &&
+            alloc_tmp_z(&n_all_lse,      static_cast<size_t>(ds41::kMaxWorldSize) * static_cast<size_t>(cap) * sizeof(ds41::bverify::ShardLogSumExpTok), "d_bv_all_lse") &&
             alloc_tmp_z(&n_res_part,     static_cast<size_t>(cap) * ds41::bverify::kBvSplitParts * sizeof(ds41::bverify::ShardResidualCand), "d_bv_res_part") &&
             alloc_tmp_z(&n_res_out,      static_cast<size_t>(cap) * sizeof(ds41::bverify::ShardResidualCand), "d_bv_res_out") &&
-            alloc_tmp_z(&n_all_res,      static_cast<size_t>(kWorldSize) * static_cast<size_t>(cap) * sizeof(ds41::bverify::ShardResidualCand), "d_bv_all_res") &&
+            alloc_tmp_z(&n_all_res,      static_cast<size_t>(ds41::kMaxWorldSize) * static_cast<size_t>(cap) * sizeof(ds41::bverify::ShardResidualCand), "d_bv_all_res") &&
             alloc_tmp_z(&n_r2_bonus_dom, static_cast<size_t>(cap) * sizeof(uint32_t), "d_bv_r2_bonus_dom");
         if (!ok_items) {
             free_if(n_t_row); free_if(n_d_row); free_if(n_tok_ids);
@@ -315,7 +315,7 @@ bool Ds41Tp4Runtime::ensure_p19c_draft_scratch(
             alloc_tmp_z(&n_sphat,static_cast<size_t>(scap) * sizeof(float),   "d_p19c_sam_phat") &&
             alloc_tmp_z(&n_sord, static_cast<size_t>(scap) * sizeof(int32_t), "d_p19c_sam_order") &&
             alloc_tmp_z(&n_el,   static_cast<size_t>(rk) * sizeof(ds41::propcal_p19c::ShardEntropyStats), "d_p19c_ent_local") &&
-            alloc_tmp_z(&n_ea,   static_cast<size_t>(kWorldSize * rk) * sizeof(ds41::propcal_p19c::ShardEntropyStats), "d_p19c_ent_all") &&
+            alloc_tmp_z(&n_ea,   static_cast<size_t>(ds41::kMaxWorldSize * rk) * sizeof(ds41::propcal_p19c::ShardEntropyStats), "d_p19c_ent_all") &&
             alloc_tmp_z(&n_hb,   static_cast<size_t>(rk) * sizeof(uint8_t), "d_p19c_h_buckets") &&
             alloc_tmp_z(&n_cb,   static_cast<size_t>(rk) * sizeof(float),   "d_p19c_row_cB") &&
             alloc_tmp_z(&n_cm,   static_cast<size_t>(rk) * sizeof(float),   "d_p19c_row_cM") &&
@@ -413,7 +413,7 @@ bool Ds41Tp4Runtime::ensure_p19c_r2_scratch(int need_items, std::string* err_out
         alloc_tmp_z(&n_mp,  static_cast<size_t>(cap) * ds41::bverify::kBvSplitParts * sizeof(ds41::propcal_p19c::PropCalMomentsShard), "d_p19c_mom_part") &&
         alloc_tmp_z(&n_pp,  static_cast<size_t>(cap) * ds41::bverify::kBvSplitParts * sizeof(double), "d_p19c_psam_part") &&
         alloc_tmp_z(&n_po,  static_cast<size_t>(cap) * sizeof(ds41::propcal_p19c::R2PiggybackPacket), "d_p19c_r2_piggy_out") &&
-        alloc_tmp_z(&n_pa,  static_cast<size_t>(kWorldSize * cap) * sizeof(ds41::propcal_p19c::R2PiggybackPacket), "d_p19c_r2_piggy_all") &&
+        alloc_tmp_z(&n_pa,  static_cast<size_t>(ds41::kMaxWorldSize * cap) * sizeof(ds41::propcal_p19c::R2PiggybackPacket), "d_p19c_r2_piggy_all") &&
         alloc_tmp_z(&n_mm,  static_cast<size_t>(cap) * sizeof(ds41::propcal_p19c::PropCalMomentsShard), "d_p19c_merged_mom") &&
         alloc_tmp_z(&n_mps, static_cast<size_t>(cap) * sizeof(double), "d_p19c_merged_psam");
     if (ok) {
@@ -1144,7 +1144,8 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
     const size_t r2_bytes_per_rank = static_cast<size_t>(r2_stride_cands) * sizeof(ShardResidualCand);
     const bool can_comm_gpu_merge =
         (W == 1) ||
-        (W == 4 && static_cast<bool>(comm_.allgather_decode_bytes) && comm_.allgather_decode_bytes_graph_capturable);
+        (ds41::is_distributed_tp_world_size(W) && static_cast<bool>(comm_.allgather_decode_bytes) &&
+         comm_.allgather_decode_bytes_graph_capturable);
     const bool use_gpu_merge =
         (mode == SpecVerifyMode::Block) &&
         env_bv_gpu_merge() &&
@@ -1312,7 +1313,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
         }
 
         std::vector<ShardResidualCand> h_all(static_cast<size_t>(W) * static_cast<size_t>(stride_cands));
-        if (W == 4 && !comm_.allgather_host_small && comm_.allgather_decode_bytes) {
+        if (ds41::is_distributed_tp_world_size(W) && !comm_.allgather_host_small && comm_.allgather_decode_bytes) {
             if (!comm_.allgather_decode_bytes(d_bv_res_out_, d_bv_all_res_,
                                               static_cast<size_t>(stride_cands) * sizeof(ShardResidualCand), stream_)) {
                 if (err_out) *err_out = "TP4 allgather_decode_bytes failed in block verify fallback";
@@ -1471,7 +1472,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
 
             const ds41::pb_cert::ShardIntervalLseTok* d_p_lse_all = d_pbc_lse_out_;
             const ShardLogSumExpTok* d_q_lse_all = d_bv_lse_out_;
-            if (W == 4) {
+            if (W > 1) {
                 const size_t p_bytes = static_cast<size_t>(total_drafts) * sizeof(ds41::pb_cert::ShardIntervalLseTok);
                 if (!comm_.allgather_decode_bytes(d_pbc_lse_out_, d_pbc_all_lse_, p_bytes, stream_)) {
                     pb_cert_zhat_active_ = false;
@@ -1520,7 +1521,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
                 any_sam_proposal ? dev->r2_sam_alpha : nullptr);
 
             const ds41::pb_cert::ShardIntervalCand* d_cand_all = d_pbc_cand_out_;
-            if (W == 4) {
+            if (W > 1) {
                 const size_t c_bytes = static_cast<size_t>(total_r2_items) * sizeof(ds41::pb_cert::ShardIntervalCand);
                 if (!comm_.allgather_decode_bytes(d_pbc_cand_out_, d_pbc_all_cands_, c_bytes, stream_)) {
                     pb_cert_zhat_active_ = false;
@@ -1887,7 +1888,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
             d_bv_t_row_, d_bv_d_row_, d_bv_tok_ids_, d_bv_inv_tp_, d_bv_inv_tq_,
             d_bv_lse_part_, d_bv_lse_out_, total_drafts, V_local, vocab_off, stream_);
         const ShardLogSumExpTok* d_lse_merged = d_bv_lse_out_;
-        if (W == 4) {
+        if (W > 1) {
             if (!comm_.allgather_decode_bytes(d_bv_lse_out_, d_bv_all_lse_, r1_bytes_per_rank, stream_)) {
                 if (err_out) *err_out = "TP4 allgather_decode_bytes failed in GPU block verify round 1";
                 return false;
@@ -1963,7 +1964,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
         const ShardResidualCand* d_res_merged = d_bv_res_out_;
         if (collect_p19c_r2) {
             const ds41::propcal_p19c::R2PiggybackPacket* d_piggy_src = d_p19c_r2_piggy_out_;
-            if (W == 4) {
+            if (W > 1) {
                 if (!comm_.allgather_decode_bytes(d_p19c_r2_piggy_out_, d_p19c_r2_piggy_all_, r2_piggy_bytes, stream_)) {
                     if (err_out) *err_out = "TP4 allgather_decode_bytes failed in GPU block verify round 2 (Pass 19C piggyback)";
                     return false;
@@ -1973,13 +1974,13 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
             const int ub = (total_r2_items + 63) / 64;
             bv_unpack_r2_piggyback_kernel<<<ub, 64, 0, stream_>>>(
                 d_piggy_src,
-                (W == 4) ? d_bv_all_res_ : nullptr,
+                (W > 1) ? d_bv_all_res_ : nullptr,
                 d_p19c_merged_mom_, d_p19c_merged_psam_,
                 total_r2_items, W);
-            if (W == 4) {
+            if (W > 1) {
                 d_res_merged = d_bv_all_res_;
             }
-        } else if (W == 4) {
+        } else if (W > 1) {
             if (!comm_.allgather_decode_bytes(d_bv_res_out_, d_bv_all_res_, r2_bytes_per_rank, stream_)) {
                 if (err_out) *err_out = "TP4 allgather_decode_bytes failed in GPU block verify round 2";
                 return false;

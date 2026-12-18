@@ -68,8 +68,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const int M_q = (M_q_arg >= 0) ? M_q_arg : M;
     const int delta_q = M - M_q;
     const int c4_q_off = c4_trim_off + delta_q;
+    const int W = weights_->world_size();
     const int R = weights_->rank();
-    const int M_sp_stride = sp_active ? ((M + 3) / 4) : M;
+    const int M_sp_stride = sp_active ? ((M + W - 1) / W) : M;
     const int M_mhc = sp_active
         ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R)
                       : std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)))
@@ -401,7 +402,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const bool p21b_mhc_on =
         env_prefill_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b() && (H == kHiddenSize);
     const size_t p21b_o_local_bytes =
-        static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
+        static_cast<size_t>(cfg_.max_batch_tokens) * ds41::attn_max_heads(W) * kHeadDim * sizeof(__nv_bfloat16);
     auto get_p21b_hilo = [&](const DenseTensorView& hc_fn, const __nv_bfloat16* pre_hilo) -> const uint4* {
         if (!p21b_mhc_on) return nullptr;
         if (!mhc_onthefly_fp32_ && pre_hilo != nullptr) {
@@ -583,7 +584,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const bool want_pdl_attn_to_ffn =
         can_fuse_smallm_attn_to_ffn && !glp_hc_fold_layer_active(layer_id) &&
         (M_q > 0) && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
-        (H == kHiddenSize) && (weights_->world_size() == kWorldSize) &&
+        (H == kHiddenSize) && ds41::is_distributed_tp_world_size(W) &&
         env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
         static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
 
@@ -639,17 +640,17 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 63) == 0);
     // Pass 16H: Wire Pass 16C direct_moe_ag (zero standalone pack kernel!) & h4_b-skip (zero 40 KiB/row h4_b!)
     // into SP single-layer / Cyclic-4 CED L20..L34 path (100% 0-ULP bit-exact!).
-    const int M_sp_q_stride = sp_active ? ((M_q + 3) / 4) : M_q;
+    const int M_sp_q_stride = sp_active ? ((M_q + W - 1) / W) : M_q;
     const size_t moe_ag_q_bytes = static_cast<size_t>(M_sp_q_stride) * kSpMoeAgRowBytes;
     const size_t q_local_cap_m =
-        static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
+        static_cast<size_t>(cfg_.max_batch_tokens) * ds41::attn_max_heads(W) * kHeadDim * sizeof(__nv_bfloat16);
     const bool ffn_hilo_avail = mhc_onthefly_fp32_ || (d_hc_ffn_hilo_[layer_id] != nullptr);
     const bool use_mhc_p13e_s2 =
         sp_active && can_fuse_attn_to_ffn && ffn_hilo_avail &&
         env_prefill_mhc_p13e() && !(env_prefill_mhc64() && M_mhc_q >= 1024);
     const bool use_direct_moe_ag =
         use_mhc_p13e_s2 && env_prefill_mhc_direct_moe_ag() &&
-        (H == kHiddenSize) && (kTopK == 6) && (4u * moe_ag_q_bytes <= q_local_cap_m);
+        (H == kHiddenSize) && (kTopK == 6) && (static_cast<size_t>(W) * moe_ag_q_bytes <= q_local_cap_m);
     // Pass 22A / 24B: Pick rank-disjoint peer quarter (Block-SP) or 3-bank Bank 2 (Cyclic-4)
     // so FFN hc_post/hc_comb NEVER alias Attention's Bank 0 or Bank 1!
     const size_t attn_sk_q_off = attn_sinkhorn_full_m ? static_cast<size_t>(mix_q_off) : 0u;
@@ -967,7 +968,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
     const bool want_pdl_ffn_to_next =
         can_fuse_smallm_ffn_to_next && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
-        (H == kHiddenSize) && (weights_->world_size() == kWorldSize) &&
+        (H == kHiddenSize) && ds41::is_distributed_tp_world_size(W) &&
         env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
         static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
 

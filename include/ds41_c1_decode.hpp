@@ -67,7 +67,8 @@ inline Options options() noexcept {
 
 inline constexpr bool supports(int rows, int hidden, int intermediate, bool split,
                                int mode, int sink) noexcept {
-    return rows >= 1 && rows <= 8 && hidden == kHiddenSize && intermediate == kMoeInterPerRank &&
+    return rows >= 1 && rows <= 8 && hidden == kHiddenSize &&
+           (intermediate == kMoeInterPerRank || intermediate == 384) &&
            split && mode == 0 && (sink == 0 || sink == 1);
 }
 
