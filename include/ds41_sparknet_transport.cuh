@@ -14,6 +14,15 @@
 #error "ds41-fast requires dgx-spark-networking v0.7.0 or newer (SPARKNET_ROCE_MESH_RELAY_SLOTS >= 64)"
 #endif
 
+// Before v0.8.0 sparknet has no version macros.
+#if defined(SPARKNET_VERSION_NUMBER)
+#define DS41_SPARKNET_VERSION_NUMBER SPARKNET_VERSION_NUMBER
+#define DS41_SPARKNET_VERSION_STRING SPARKNET_VERSION_STRING
+#else
+#define DS41_SPARKNET_VERSION_NUMBER 0
+#define DS41_SPARKNET_VERSION_STRING "0.7.x"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -175,6 +184,7 @@ public:
             return false;
         }
         cfg_.traffic_class = resolve_sparknet_traffic_class_env(/*warn_on_invalid=*/true);
+        log_links(map_path);
 
         host_slot_bytes_ = kDefaultHostSlotBytes;
         single_lane_max_bytes_ = 24576u;
@@ -318,6 +328,12 @@ public:
             (host_wake_env == nullptr || host_wake_env[0] == '\0') ||
             (host_wake_env[0] == '1' && host_wake_env[1] == '\0');
         roce_set_host_wake(enable_host_wake ? 1 : 0);
+        if (relay_can_oversleep(DS41_SPARKNET_VERSION_NUMBER, cfg_.ring4 == 1, enable_host_wake)) {
+            std::fprintf(stderr,
+                "[ds41_sparknet] rank=%d WARNING: built with sparknet %s. Since v0.9.0 its relay thread can sleep "
+                "while data for the opposite rank waits. Build with v0.8.0 (docs/switchless-ring.md)\n",
+                rank, DS41_SPARKNET_VERSION_STRING);
+        }
         if (roce_start(host_ctx_) != 0) {
             err_out = std::string("host roce_ctx bringup failed: ") + roce_error(host_ctx_);
             shutdown();
@@ -697,6 +713,28 @@ public:
     }
 
 private:
+    // One line per cable, and a warning for everything that costs bandwidth or cannot connect.
+    void log_links(const char* map_path) const {
+        std::array<HcaLinkInfo, kSparknetMaxLocalHcas> info{};
+        for (int h = 0; h < cfg_.n_hca; ++h) {
+            info[static_cast<size_t>(h)] =
+                read_hca_link_info("/sys/class/infiniband", cfg_.hca_names[static_cast<size_t>(h)]);
+        }
+        LinkReport rep = describe_links(cfg_, info);
+        if (cfg_.ring4 == 1) {
+            std::ifstream ifs(map_path);
+            std::ostringstream text;
+            text << ifs.rdbuf();
+            for (auto& w : ring_map_warnings(text.str())) rep.warnings.push_back(std::move(w));
+        }
+        for (const auto& l : rep.lines) {
+            std::fprintf(stderr, "[ds41_sparknet] rank=%d %s\n", cfg_.rank, l.c_str());
+        }
+        for (const auto& w : rep.warnings) {
+            std::fprintf(stderr, "[ds41_sparknet] rank=%d WARNING: %s\n", cfg_.rank, w.c_str());
+        }
+    }
+
     SparknetRankConfig cfg_{};
     std::atomic<bool> active_{false};
     mutable std::atomic<bool> fault_logged_{false};

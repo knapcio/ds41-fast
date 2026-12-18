@@ -3,7 +3,10 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 int main() {
     using namespace ds41::sparknet_bridge;
@@ -382,6 +385,98 @@ int main() {
         else unsetenv("DS41_RDMA_TRAFFIC_CLASS");
         if (had_sn) setenv("SPARKNET_ROCE_TRAFFIC_CLASS", saved_sn.c_str(), 1);
         else unsetenv("SPARKNET_ROCE_TRAFFIC_CLASS");
+    }
+
+    // 12. Startup report: link lines, one-function cables, slow ports, small MTU, both ends of a cable
+    {
+        auto replace_all = [](std::string t, const std::string& from, const std::string& to) {
+            for (size_t p = 0; (p = t.find(from, p)) != std::string::npos; p += to.size()) t.replace(p, from.size(), to);
+            return t;
+        };
+        auto has = [](const std::vector<std::string>& v, const std::string& part) {
+            for (const auto& s : v) if (s.find(part) != std::string::npos) return true;
+            return false;
+        };
+        SparknetRankConfig cfg{};
+        std::string err;
+
+        // Both functions per cable, 200G, MTU 9000: one clean line per neighbour and no warning.
+        std::array<HcaLinkInfo, kSparknetMaxLocalHcas> good{};
+        good.fill({200, 9000});
+        assert(load_rank_config_from_json_text(ring4_json, 0, -1, cfg, err));
+        LinkReport rep = describe_links(cfg, good);
+        assert(rep.lines.size() == 2u && rep.warnings.empty());
+        assert(rep.lines[0] ==
+               "link to rank 1: rocep1s0f0 + roceP2p1s0f0 (2 of 2 PCIe functions, port 200 Gb/s, MTU 9000)");
+        assert(has(rep.lines, "link to rank 3: rocep1s0f1 + roceP2p1s0f1"));
+        assert(ring_map_warnings(ring4_json).empty());
+
+        // Unknown sysfs values are reported as unknown, never as a problem.
+        rep = describe_links(cfg, std::array<HcaLinkInfo, kSparknetMaxLocalHcas>{});
+        assert(rep.warnings.empty() && has(rep.lines, "port rate unknown, MTU unknown"));
+
+        // The lower value of the two functions counts.
+        auto slow = good;
+        slow[1] = {100, 1500};
+        rep = describe_links(cfg, slow);
+        assert(rep.warnings.size() == 2u && has(rep.warnings, "link to rank 1 runs at 100 Gb/s") &&
+               has(rep.warnings, "link to rank 1 has MTU 1500"));
+
+        // One function per cable (the address plan documented before v0.7.9): accepted, but both links warn.
+        const std::string one_fn = replace_all(replace_all(ring4_json,
+            R"("rocep1s0f0", "roceP2p1s0f0")", R"("rocep1s0f0")"), R"("rocep1s0f1", "roceP2p1s0f1")", R"("rocep1s0f1")");
+        assert(load_rank_config_from_json_text(one_fn, 0, -1, cfg, err) && cfg.n_stripes == 1);
+        rep = describe_links(cfg, good);
+        assert(rep.lines.size() == 2u && has(rep.lines, "1 of 2 PCIe functions"));
+        assert(rep.warnings.size() == 2u && has(rep.warnings, "link to rank 3 uses only one PCIe function (rocep1s0f1)"));
+        assert(ring_map_warnings(one_fn).empty());
+
+        // Rank 1 lists its devices to rank 0 in the other order: the two ends disagree.
+        const std::string crossed = replace_all(ring4_json,
+            R"("0": ["rocep1s0f1", "roceP2p1s0f1"])", R"("0": ["roceP2p1s0f1", "rocep1s0f1"])");
+        auto warn = ring_map_warnings(crossed);
+        assert(warn.size() == 2u && has(warn, "between rank 0 and rank 1: position 0"));
+        // One subnet for the whole ring.
+        warn = ring_map_warnings(replace_all(ring4_json, "/30", "/24"));
+        assert(warn.size() == 7u && has(warn, "eight separate subnets"));
+        assert(has(ring_map_warnings(replace_all(ring4_json, R"("rank": 3)", R"("rank": 2)")), "map entry of rank 2"));
+
+        // One device for both cables is accepted (ring4 mode through a switch) with a warning.
+        const std::string shared = replace_all(ring4_json,
+            R"("3": ["rocep1s0f1", "roceP2p1s0f1"])", R"("3": ["rocep1s0f0", "roceP2p1s0f1"])");
+        assert(load_rank_config_from_json_text(shared, 0, -1, cfg, err));
+        assert(has(ring_map_warnings(shared), "rank 0 lists rocep1s0f0 for both neighbors"));
+
+        // Geometry that cannot work is an error.
+        const std::string two_same = replace_all(ring4_json,
+            R"("1": ["rocep1s0f0", "roceP2p1s0f0"])", R"("1": ["rocep1s0f0", "rocep1s0f0"])");
+        assert(!load_rank_config_from_json_text(two_same, 0, -1, cfg, err) && err.find("listed twice") != std::string::npos);
+        const std::string three = replace_all(ring4_json,
+            R"("1": ["rocep1s0f0", "roceP2p1s0f0"])", R"("1": ["rocep1s0f0", "roceP2p1s0f0", "rocep1s0f1"])");
+        assert(!load_rank_config_from_json_text(three, 0, -1, cfg, err) && err.find("lists 3 HCAs") != std::string::npos);
+        assert(!load_rank_config_from_json_text(ring4_json, 0, 2, cfg, err) && err.find("mesh4") != std::string::npos);
+
+        // sysfs reader
+        char root[] = "/tmp/ds41_ib_XXXXXX";
+        assert(mkdtemp(root) != nullptr);
+        const std::string r = root;
+        for (const char* d : {"/h", "/h/ports", "/h/ports/1", "/h/device", "/h/device/net", "/h/device/net/eth9"}) {
+            assert(mkdir((r + d).c_str(), 0700) == 0);
+        }
+        { std::ofstream(r + "/h/ports/1/rate") << "200 Gb/sec (4X HDR)\n"; }
+        { std::ofstream(r + "/h/device/net/eth9/mtu") << "9000\n"; }
+        const HcaLinkInfo got = read_hca_link_info(r, "h");
+        assert(got.port_gbps == 200 && got.mtu == 9000);
+        const HcaLinkInfo none = read_hca_link_info(r, "absent");
+        assert(none.port_gbps == 0 && none.mtu == 0);
+        for (const char* f : {"/h/ports/1/rate", "/h/device/net/eth9/mtu"}) unlink((r + f).c_str());
+        for (const char* d : {"/h/device/net/eth9", "/h/device/net", "/h/device", "/h/ports/1", "/h/ports", "/h", ""}) {
+            assert(rmdir((r + d).c_str()) == 0);
+        }
+
+        static_assert(relay_can_oversleep(904, true, true) && relay_can_oversleep(900, true, true));
+        static_assert(!relay_can_oversleep(800, true, true) && !relay_can_oversleep(0, true, true));
+        static_assert(!relay_can_oversleep(904, false, true) && !relay_can_oversleep(904, true, false));
     }
 
     std::printf("PASS: test_sparknet_config_host\n");

@@ -141,7 +141,13 @@ ib_write_bw -d roceP2p1s0f0 -x 3 -p 18516 -D 5 --report_gbits 10.12.2.2 & wait
 
 Expect about 98&nbsp;Gb/s on each, 196 together. One device alone gives about 109 (measured by [MiaAI-Lab](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks)).
 
-**3. Read the startup log.** Every rank should print `ring4=1, n_hca=4, n_stripes=2` in its `sparknet Direct-MR RoCE mesh` line, and then `READY`. `n_stripes=1` means one device per cable, about half of the bandwidth.
+**3. Read the startup log.** Every rank prints one line per cable, and later `READY`:
+
+```text
+[ds41_sparknet] rank=0 link to rank 1: rocep1s0f0 + roceP2p1s0f0 (2 of 2 PCIe functions, port 200 Gb/s, MTU 9000)
+```
+
+A `WARNING` follows if a cable uses only one device, runs below 200&nbsp;Gb/s or has a small MTU, or if the two ends of a cable do not match in the map. In v0.7.9 and older, look for `n_hca=4, n_stripes=2` in the `sparknet Direct-MR RoCE mesh` line instead.
 
 **4. Check that the load is even.** Run this on a node before and after a long prompt:
 
