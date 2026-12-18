@@ -1,4 +1,6 @@
 #include "ds41_glp.hpp"
+#include "ds41_prefill_pingpong.hpp"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_sharded_embed.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_startup_agree.hpp"
@@ -775,6 +777,38 @@ static bool glp_fused_cluster_agrees(const ds41::GlpFile& glp, const GlpFusedRan
     return ds41::verify_cluster_agreement(ranks.data(), 4, err);
 }
 
+// Ping-pong prefill with GLP: hc_fold vectors keep it, residual_stream_post_layer vectors do not,
+// DS41_PP_GLP=0 restores the single-batch path, and alpha 0 (no steered layer) never blocks it.
+static void test_glp_pingpong_policy() {
+    using ds41::GlpHookPoint;
+    using ds41::glp::glp_layer_blocks_pingpong;
+    for (const bool sw : {false, true}) {
+        for (const auto hook : {GlpHookPoint::HcFoldPreEngram, GlpHookPoint::PostLayerResidual}) {
+            REQUIRE(!glp_layer_blocks_pingpong(false, hook, sw));
+        }
+        REQUIRE(glp_layer_blocks_pingpong(true, GlpHookPoint::PostLayerResidual, sw));
+        REQUIRE(glp_layer_blocks_pingpong(true, GlpHookPoint::HcFoldPreEngram, sw) == !sw);
+    }
+    REQUIRE(ds41::glp::glp_fused_env_on("DS41_PP_GLP", true)); // unset = on
+    const uint64_t base = 0x9E3779B97F4A7C15ull;
+    REQUIRE(ds41::fold_glp_pingpong_startup_agreement(base, false) == base); // stock, alpha 0, post-layer, switch off
+    REQUIRE(ds41::fold_glp_pingpong_startup_agreement(base, true) != base);
+    REQUIRE(ds41::fold_glp_pingpong_startup_agreement(base, true) != ds41::fold_glp_fused_startup_agreement(base, true, true));
+    // With ping-pong on for steered chunks, the prefix cache's chunk class must predict the path the
+    // runtime takes: a cold, resumed or shared chunk of equal class runs the same one.
+    const ds41::prefix_resume::DispatchThresholds th{};
+    for (int m = 64; m <= 16384; ++m) {
+        ds41::pingpong::PingPongConfig cfg;
+        cfg.total_tokens = m;
+        cfg.runtime_checks_scratch = true;
+        const auto sel = ds41::pingpong::select_pingpong_mode(cfg);
+        const bool pp = sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch && sel.split.valid;
+        REQUIRE(pp == ((ds41::prefix_resume::dispatch_class(m, th) & 4u) != 0u));
+        REQUIRE(!pp || (sel.split.a_tokens > 1024 && sel.split.b_tokens > 1024 && sel.split.a_tokens % 128 == 0));
+    }
+    std::printf("[PASS] GLP ping-pong policy + StartupAgreement\n");
+}
+
 static void test_glp_fused_startup_agreement() {
     constexpr int H = ds41::glp::kExpectedHiddenSize;
     ds41::GlpFile hc{};
@@ -905,6 +939,7 @@ int main() {
     test_glp_invalid_files();
     test_glp_weightless_v3_mhc_and_isolation();
     test_glp_fused_startup_agreement();
+    test_glp_pingpong_policy();
     test_glp_fused_snapshot_is_immutable();
     std::printf("=== ALL HOST GLP & SHARDED EMBED TESTS PASSED ===\n");
     return 0;

@@ -464,6 +464,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->cluster.shutdown_and_close(cfg->rank == 0);
                     return DS41_ERR_INTERNAL;
                 }
+                if (eng->tp4_runtime.glp_active()) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u GLP prefill path: %s (DS41_PP_GLP)\n", cfg->rank,
+                                 eng->tp4_runtime.glp_blocks_pingpong() ? "single-batch" : "ping-pong");
+                }
                 if (eng->glp_file.is_noop()) {
                     // Release host direction payload when alpha == 0.0f so zero persistent host direction RAM is kept.
                     std::vector<ds41::GlpLayerDirection>().swap(eng->glp_file.layers);
@@ -863,6 +867,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         eng->glp_file, ds41::glp::glp_fused_switches_snapshot());
                     local_agree.binary_digest_u64 = ds41::fold_glp_fused_startup_agreement(
                         local_agree.binary_digest_u64, glp_fused.ffn, glp_fused.ag);
+                    local_agree.binary_digest_u64 = ds41::fold_glp_pingpong_startup_agreement(
+                        local_agree.binary_digest_u64,
+                        eng->glp_file.hc_fold_active() && ds41::glp::glp_pingpong_switch_snapshot());
                 }
                 local_agree.binary_digest_u64 = ds41::fold_vision_startup_agreement(
                     local_agree.binary_digest_u64, eng->vision_enabled, eng->has_all_bias_vl);
