@@ -272,7 +272,7 @@ static void test_chain_fuzz(bool class_matters, uint32_t seed) {
     REQUIRE(g_resume > 100 && g_ckpt > 5 && g_forced > 10);
 }
 
-// The class rule must follow the ping-pong selection, GLP included: with DS41_PP_GLP=1 a steered
+// The class rule must follow the ping-pong selection, GLP included: with DS41_PP_GLP=1 (default) a steered
 // text chunk runs ping-pong and a vision chunk does not.
 void test_class_rule_with_glp() {
     using ds41::GlpHookPoint;

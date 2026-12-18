@@ -1446,7 +1446,7 @@ public:
     // Does an image row change the dispatch of the OTHER rows of its prefill chunk? Yes where
     // ping-pong may run (a vision chunk never does). No if a GLP vector blocks ping-pong in a layer
     // every ping-pong span contains: forward_tokens then runs every chunk single-batch. With
-    // DS41_PP_GLP=1 a steered text chunk takes ping-pong, so the answer is yes as without GLP.
+    // DS41_PP_GLP=1 (default) a steered text chunk takes ping-pong, so the answer is yes as without GLP.
     // Conservative: true when unsure.
     bool vision_chunk_changes_dispatch() const noexcept {
         int span_end = std::min(cfg_.end_layer, 20); // shortest pp_end_layer in forward_tokens

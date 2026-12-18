@@ -86,7 +86,7 @@ An agent that adds, replaces or removes a screenshot keeps the cached text befor
 
 **Exactness.** The [exactness rule](running.md#exactness-rule) still decides what is reused. Images add two points:
 
-- *Reused rows.* A prefill chunk with an image never uses the dual-microbatch ping-pong path, so its text rows run in another dispatch class than in a text chunk. Reuse therefore also stops at the first 16K cold chunk that holds an image in only one of the two prompts (`cap=vision_chunk_class`). With a GLP vector that steers an encoder layer, ping-pong is off for every chunk, both kinds run the same kernels, and this cap does not apply (`class_rule=0`). With `DS41_PP_GLP=1`, steered text chunks use ping-pong again and the cap applies (`class_rule=1`).
+- *Reused rows.* A prefill chunk with an image never uses the dual-microbatch ping-pong path, so its text rows run in another dispatch class than in a text chunk. Reuse therefore also stops at the first 16K cold chunk that holds an image in only one of the two prompts (`cap=vision_chunk_class`). The cap does not apply (`class_rule=0`) where a GLP vector switches ping-pong off for every chunk: `residual_stream_post_layer` vectors on an encoder layer, or `DS41_PP_GLP=0`.
 - *Recomputed rows.* If the image of a cold chunk lies inside the reused prefix, the replayed rest of that chunk still runs as a vision chunk on all ranks, with no image row.
 
 `bias_vl` and the Engram image mask are per row, and the Engram lookback depends on token history only, so they do not affect other rows.

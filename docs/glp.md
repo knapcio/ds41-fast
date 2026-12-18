@@ -76,12 +76,12 @@ GLP never modifies DSpark's own 3 MTP layers. Speculative verification stays dis
 With alpha > 0, some optimizations are switched off around steered layers:
 
 - Cross-layer mHC and PDL fusions stop only at steered layer boundaries.
-- Prefill ping-pong is disabled for its whole range if any steered layer falls inside it. With CED active, this includes direction `19` under `hc_fold_pre_engram`, which folds on entry to Layer `20`.
-- `DS41_PP_GLP=1` (opt-in, not validated on four nodes yet) keeps ping-pong running with `hc_fold_pre_engram` vectors. Both hooks project single rows that each microbatch already holds, so they add no communication and no event. The FFN post-update and the fold run as one kernel at steered boundaries. With CED active, direction `19` folds while the last ping-pong layer closes, before the Layer `20` KV write.
-- `residual_stream_post_layer` vectors always use single-batch prefill.
-- With `DS41_PP_GLP=1`, steered chunks run ping-pong from 7,168 rows; smaller chunks keep single-batch prefill, which is faster there (3.9K rows: 8,148 against 7,436 tok/s on 4 nodes). Without GLP the minimum stays 3,584. `DS41_PREFILL_PINGPONG_MIN_M` overrides both. The prefix cache uses the same bound as a chunk class, so kept and recomputed rows always take the path of a cold prefill.
+- Prefill ping-pong keeps running with `hc_fold_pre_engram` vectors. Both hooks project single rows that each microbatch already holds, so they add no communication and no event. The FFN post-update and the fold run as one kernel at steered boundaries. With CED active, direction `19` folds while the last ping-pong layer closes, before the Layer `20` KV write.
+- `residual_stream_post_layer` vectors still disable ping-pong for its whole range if any steered layer falls inside it.
+- Steered chunks run ping-pong from 7,168 rows; smaller chunks keep single-batch prefill, which is faster there (3.9K rows: 8,148 against 7,436 tok/s on 4 nodes). Without GLP the minimum stays 3,584. `DS41_PREFILL_PINGPONG_MIN_M` overrides both. The prefix cache class stays at 4,096 rows, because both paths give the same bits from there on. Startup prints both bounds.
+- `DS41_PP_GLP=0` restores the single-batch prefill of v0.7.9 and earlier for every GLP vector.
 
-**Numerics.** Ping-pong and single-batch prefill use different kernels, so they round differently, with or without GLP. The GLP arithmetic per row is the same in both. With an `hc_fold_pre_engram` vector and alpha > 0, `DS41_PP_GLP=1` can therefore change outputs at the rounding level. Alpha `0` stays bit-identical to a run without GLP. `DS41_PP_GLP` is part of the startup agreement, so ranks with different values refuse to start.
+**Numerics.** The GLP arithmetic per row is the same in ping-pong and single-batch prefill, and both paths give identical bits for chunks of 4,096 rows or more (`test_glp_pingpong_runtime_gpu`). Alpha `0` stays bit-identical to a run without GLP. `DS41_PP_GLP` is part of the startup agreement, so ranks with different values refuse to start.
 
 ## Accepted GGUF v3 Profile (Fail-Closed)
 

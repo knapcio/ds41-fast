@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
     setenv("DS41_BATCH_INVARIANT_EXACT", "1", 0);
     setenv("DS41_SKIP_BOOT_SHA256", "1", 0);
     setenv("DS41_PREFILL_SLICE_TEST", "3", 1); // only acts at a cut
-    setenv("DS41_PP_GLP", "1", 1);             // off by default
+    setenv("DS41_PP_GLP", "1", 1);
     if (const char* f = std::getenv("MINV_TOKENS")) {
         std::ifstream in(f, std::ios::binary | std::ios::ate);
         CHECK_TRUE(in.good(), "MINV_TOKENS");

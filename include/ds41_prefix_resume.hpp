@@ -103,6 +103,15 @@ inline constexpr uint32_t dispatch_class(int64_t m, const DispatchThresholds& th
            (m >= th.kernel_min_m ? 8u : 0u);
 }
 
+// Smallest chunk in the class of a full chunk of `chunk` rows (for the startup log).
+inline constexpr int32_t class_min_rows(int32_t chunk, const DispatchThresholds& th) noexcept {
+    int32_t lo = kBinvSmallMaxM + 1;
+    for (const int32_t t : {th.sp_min_m, th.pp_min_m, th.kernel_min_m}) {
+        if (t <= chunk && t > lo) lo = t;
+    }
+    return lo;
+}
+
 static_assert(kEncoderCone == 2540, "encoder cone");
 static_assert(kCedExactTrapRows == 2541, "CED L20 exact window tail");
 static_assert(kTrapRows >= kCedExactTrapRows, "conservative trapezoid must cover the exact one");

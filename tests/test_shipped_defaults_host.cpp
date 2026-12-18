@@ -122,7 +122,7 @@ std::vector<Row> table() {
         {"DS41_GLP_FUSED", "1", kOn, [] { const auto s = ds41::glp::glp_fused_switches_from_env(); return b(s.ffn && s.ag); }},
 
         // Off until qualified, or a choice with a cost
-        {"DS41_PP_GLP", "0", kOptIn, [] { return b(ds41::glp::glp_pingpong_switch_snapshot()); }},
+        {"DS41_PP_GLP", "1", kOn, [] { return b(ds41::glp::glp_pingpong_switch_snapshot()); }},
         {"DS41_NVME_KV", "0", kOptIn, [] { return b(ds41::nvme_kv::TierConfig::from_env().enabled); }},
         {"DS41_PREFILL_SLICE", "0", kOptIn, [] { return b(ds41::prefill_slice::Config::from_env().enabled); }},
         {"DS41_STREAM_PACE", "0", kOptIn, {}, "front/src/pace.rs", "get(\"DS41_STREAM_PACE\").or_else(|| get(\"DS41_PREFILL_SLICE\")).unwrap_or(0) != 0"},
