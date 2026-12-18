@@ -58,7 +58,13 @@ Output hashes were identical (189/189 requests). Streams that start together gai
 - Only prefetch hints are issued: no store, no change to any compute kernel's inputs, and no collective added, removed, reordered or resized. Output is therefore bit-identical, and the settings are not part of the startup agreement. Set `DS41_L2PF_WINDOWS=0 DS41_ATTN_WINDOW_L2PF=0` to restore v0.7.8. Init prints the effective mask and budget on every rank.
 - `DS41_RING_WAIT_L2PF_SKIP_WHEN_MHC_DEFERRED=1` no longer skips the prefetch in a window whose mHC projection runs on the side stream (decode, or prefill with `DS41_MHC_SIDE_STREAM_PREFILL=1`).
 
-Three A/B/B/A windows on 4 nodes with the production configuration, against v0.7.8 or the same build with the prefetch off:
+- **Early decode work (`DS41_EARLY_WORK`, default `15`):** parts of a decode step start before the critical path needs them. Kernels and inputs are the same, so output is bit-identical.
+  - Layer 14's Engram projection runs on a side stream during layers 1–13, and its all-gather uses the host links (bit `1`, steps of at most 16 rows).
+  - The DSpark window entries of all verify rows are computed right behind the verify pass, while the host accepts; the commit only copies the accepted ones (bit `2`, steps of at most 16 rows).
+  - Weights that are read next are prefetched into L2 while the GPU waits for layer 1's Engram rows (bit `4`) and between the draft and the verify pass (bit `8`).
+  - `0` turns it off. Bits `1` and `2` move collectives, so all ranks must use the same value (checked at startup). See [tuning.md](docs/tuning.md#decode-kernel--pipeline-defaults).
+
+The measurements below are without early decode work. Three A/B/B/A windows on 4 nodes with the production configuration, against v0.7.8 or the same build with the prefetch off:
 
 | Workload | Off | v0.7.9 | Change |
 | :--- | ---: | ---: | ---: |
@@ -75,6 +81,7 @@ The gain is close to the run-to-run spread: in one of the three windows Python w
 ### Tests
 
 - New host tests: `test_engram_sp_dedup_host`, `test_prefix_gate_host`, `test_prefix_share_host`, `test_prefix_cancel_park_host` and `test_prefill_thresholds_host`. `make test-prefill-m-invariance-gpu` compares chunk layouts with four in-process ranks on one GB10. `test_default_flags_parity_host` checks the new decode defaults in both places that use them.
+- `test_early_work_host` covers the mask, row limits and commit bookkeeping of early decode work. `make test-early-work-gpu` compares it bit for bit with the serial order on one GB10.
 - `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
 
 ## v0.7.8 — 2026-12-18
