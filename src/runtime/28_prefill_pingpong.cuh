@@ -235,6 +235,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         if (discard) select_fusion(std::true_type{});
         else select_fusion(std::false_type{});
     };
+    const bool w2_one_fence = ds41::prefill_p24a::env_w2_one_fence();
     const bool p39e_overlap = p39e_encoder && env_flag_with_alias("DS41_PP_P39E_OVERLAP", nullptr, false);
     const bool p39e_tx_stage = p39e_encoder && env_flag_with_alias("DS41_PP_P39E_TX_STAGE", nullptr, false);
     const bool p39e_router = p39e_encoder && env_flag_with_alias("DS41_PP_P39E_ROUTER", nullptr, false);
@@ -3249,9 +3250,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                         {sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
                                          ring_ds, bd, dmr_q_rows}, starts, ends, tok_sub)) return false;
                             } else if (use_p24a_h16) {
-                                auto launch = [&](auto discard, auto fused, auto fresh) {
+                                if (pp_prof.active()) pp_prof.gates().w2_one_fence_bands += w2_one_fence && !fresh_w2;
+                                auto launch_fence = [&](auto discard, auto fused, auto fresh, auto one_fence) {
                                     rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
-                                                                 false, false, P24aRawTx, decltype(fresh)::value>
+                                                                 false, false, P24aRawTx, decltype(fresh)::value,
+                                                                 decltype(one_fence)::value>
                                         <<<band_sm, 512, 65536, stream_>>>(
                                             d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                                             starts, d_active_exp_, tile_ei, tile_moff, num_tiles,
@@ -3261,6 +3264,12 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                             ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, ends, tok_sub, mb.m, -1, 0,
                                             sh_fp8, sh_sc, lw.shared_w2.weight, lw.shared_w2.scale, mb.m, 0,
                                             ds41::p37b::reuse_w2_weights());
+                                };
+                                auto launch = [&](auto discard, auto fused, auto fresh) {
+                                    if constexpr (!decltype(fresh)::value) {
+                                        if (w2_one_fence) return launch_fence(discard, fused, fresh, std::true_type{});
+                                    }
+                                    launch_fence(discard, fused, fresh, std::false_type{});
                                 };
                                 dispatch_p24a_band(h16_discard, fuse_band, fresh_w2, launch);
                             } else if (h16_discard) {
