@@ -183,6 +183,15 @@ std::vector<Router> routers() {
             rt_moe_pack_csr_generic_kernel<<<1, 256>>>(c.ids.p, c.w.p, M, 128, 3, c.act.p, c.offs.p, c.rows.p, c.rw.p, c.t2p.p, c.n_act.p); }},
         {"dspark top3 csr", 64, 3, 128, [=](Csr& c, const float* s, const float* b, int M) {
             dspark_body_opt::dspark_router_topk3_csr_kernel<<<1, 256>>>(s, b, F32, OUT, M, 128); }},
+#ifndef QUARANTINE_BASELINE
+        // DS41_ROUTER_SORT4 (the default selection of the decode kernel). Not part of the hash.
+        {"sort4 mask", 16, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk6_csr_pdl_p15i_kernel<false, 256, 16, true, RouterSelect::Sort4><<<1, 256>>>(s, b, F32, OUT, M); }},
+        {"sort4 512 mask", 64, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk6_csr_pdl_p15i_kernel<false, 512, 64, true, RouterSelect::Sort4><<<1, 512>>>(s, b, F32, OUT, M); }},
+        {"sort4 512 mask M128", 128, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk6_csr_pdl_p15i_kernel<false, 512, 128, true, RouterSelect::Sort4><<<1, 512>>>(s, b, F32, OUT, M); }},
+#endif
     };
 #undef OUT
 }
@@ -219,7 +228,8 @@ void test_router(bool bench) {
         put(d_s, clean); c.reset(); r.run(c, d_s, d_b, M);
         CU(cudaDeviceSynchronize());
         const auto ref = verify_csr(c, M, r.k, r.n_exp, r.k == 6);
-        hash = fnv(ref.ids.data(), ref.ids.size() * 4, fnv(ref.w.data(), ref.w.size() * 4, hash));
+        if (std::strncmp(r.name, "sort4", 5) != 0)
+            hash = fnv(ref.ids.data(), ref.ids.size() * 4, fnv(ref.w.data(), ref.w.size() * 4, hash));
 #ifndef QUARANTINE_BASELINE
         const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
         for (int f = 0; f < kMaxSlots; ++f) REQUIRE(sink->slot_fault[f] == 0u);

@@ -1,6 +1,8 @@
 mod dsml_parser;
 mod encoding1214;
 mod ffi;
+mod response_store;
+mod responses;
 mod tokenizer1214;
 mod vision;
 
@@ -3783,7 +3785,8 @@ fn request_target(req: &str, allow_remote_bind: bool) -> Result<(&str, &str), St
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
     let path = raw_path.split_once('?').map(|(p, _)| p).unwrap_or(raw_path);
-    if method == "POST" {
+    // Stored responses are readable and deletable, so those routes need the Host check too.
+    if method == "POST" || path.starts_with("/v1/responses") {
         let mut seen_host = false;
         for line in lines.take_while(|line| !line.is_empty()) {
             if let Some((name, value)) = line.split_once(':') {
@@ -4561,6 +4564,10 @@ fn serve_owned_http_request(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) {
+    let store = responses::store();
+    let Some(req) = responses::serve(driver, tokenizer, store, allow_remote_bind, req, writer, disconnected) else {
+        return;
+    };
     let route = {
         let (method, path) = match request_target(&req, allow_remote_bind) {
             Ok(target) => target,
@@ -5365,7 +5372,19 @@ fn main() {
     let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
     let max_http_conns = max_http_connections(info.max_slots);
     let active_http_conns = Arc::new(AtomicUsize::new(0));
+    let limits = responses::store().limits();
+    eprintln!(
+        "ds41-serve responses store: max={} mib={} ttl_secs={}",
+        limits.max_responses,
+        limits.max_bytes >> 20,
+        limits.ttl.map_or(0, |t| t.as_secs())
+    );
+    let mut last_sweep = Instant::now();
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        if last_sweep.elapsed() >= Duration::from_secs(10) {
+            responses::store().sweep();
+            last_sweep = Instant::now();
+        }
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -7852,7 +7871,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     /// 8-bit RGB PNG from raw scanlines of at most 64 KiB, stored uncompressed.
-    fn png_base64(width: u8, height: u8, raw: &[u8]) -> String {
+    pub(crate) fn png_base64(width: u8, height: u8, raw: &[u8]) -> String {
         fn crc32(data: &[u8]) -> u32 {
             let mut c: u32 = 0xFFFF_FFFF;
             for &b in data {
@@ -8341,7 +8360,7 @@ sys.stdout.buffer.write(out.tobytes())
     }
 
     /// Model output in which every `｜DSML｜` and `</think>` is the real control token.
-    fn generated(text: &str) -> encoding1214::EncodedPrompt {
+    pub(crate) fn generated(text: &str) -> encoding1214::EncodedPrompt {
         let mut special_spans: Vec<(usize, usize)> = [DSML_TOKEN, encoding1214::THINK_END]
             .iter()
             .flat_map(|t| text.match_indices(t).map(|(i, m)| (i, i + m.len())))

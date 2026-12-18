@@ -103,8 +103,8 @@ void route(const float* raw, const void* bias, uint32_t dt, Route* r, int m, boo
     CUDA(decode_fused::launch_router_topk6_csr_p15i_select<SEL>(raw, bias, dt, r->ids, r->weights, r->active, r->offs,
         r->rows, r->rw, r->map, r->slot, &r->n, r->ctr, m, S, pdl ? 1 : 0, tap ? r->tap : nullptr));
 }
-// Selector alone. Also covers rows with fewer than six eligible experts, which the CSR packer does
-// not support (a missing ID has no CSR slot), so those rows cannot go through the full kernel.
+// Selector alone, before router_guard::repair_lanes. Also covers rows with fewer than six eligible
+// experts; what the full kernel makes of those is checked by test_numeric_quarantine_gpu.
 template<decode_fused::RouterSelect SEL>
 __global__ void select_kernel(const float* raw, const float* bias, int* ids, float* r) {
     const int m = blockIdx.x, lane = threadIdx.x;

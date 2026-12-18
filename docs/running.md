@@ -242,6 +242,67 @@ If NaN or Inf appears in a request's hidden state, logits or KV state, the engin
 
 One event can be a transient memory error. Repeated events point to a damaged pack or a failing node: stop serving, then compare the pack checksums and run hardware diagnostics.
 
+## Responses API
+
+| Endpoint | What it does |
+| :--- | :--- |
+| `POST /v1/responses` | Create a response, as JSON or as named SSE events with `"stream":true` |
+| `GET /v1/responses/{id}` | Read a stored response |
+| `DELETE /v1/responses/{id}` | Delete a stored response |
+
+```bash
+curl -fsSN http://127.0.0.1:8199/v1/responses -H 'Content-Type: application/json' -d '{
+  "input": "What is the weather in Paris?",
+  "reasoning": {"effort": "low"},
+  "tools": [{"type": "function", "name": "get_weather", "description": "Current weather",
+             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}],
+  "stream": true
+}'
+# Send the tool result with the IDs from the response
+curl -fsS http://127.0.0.1:8199/v1/responses -H 'Content-Type: application/json' -d '{
+  "previous_response_id": "resp_...",
+  "input": [{"type": "function_call_output", "call_id": "call_...", "output": "18 C, sunny"}],
+  "tools": [{"type": "function", "name": "get_weather", "description": "Current weather",
+             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]
+}'
+```
+
+As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one request only. Repeat them on every turn; a change also costs the [cached prefix](#what-the-cache-reports-and-where-it-stops).
+
+### Input and output
+
+- **Input items:** messages with text and, with `--vision`, `input_image` data URLs; `reasoning`; `function_call` and `custom_tool_call` with their `*_output` items, whose output may hold text and images. Outputs of parallel calls are put in call order. An output without a matching call is rejected.
+- **Reasoning** is the full trace, as `reasoning_text` content. The server does not write summaries. Reasoning in the history is kept in the prompt on every later turn; a client that drops `content` from the `reasoning` items it sends back loses it, while `previous_response_id` keeps it.
+- **Effort:** `none` turns thinking off; `minimal` and `low` map to 50, `medium`, `high` and `xhigh` to 75, `max` to 100. An integer from 0 to 100 also works. The default is 75.
+- **Tool calls** stream as they are generated. A call cut off by the token limit gets no `done` event, is left out of `output` and is not stored. A malformed call ends the response with `response.failed`. Run a tool only after its `response.output_item.done`.
+- **`parallel_tool_calls: false`** is enforced: generation stops after the first complete call.
+- **Usage** reports `input_tokens_details.cached_tokens` and `output_tokens_details.reasoning_tokens` (tokens up to and including `</think>`).
+- **`seed`** is accepted as an extension.
+
+### Unsupported parameters
+
+| Handling | Parameters |
+| :--- | :--- |
+| Rejected with HTTP `400` and the parameter name | `background`, `conversation`, `prompt`, `max_tool_calls`, `context_management`, `truncation: "auto"`, `text.format` other than `text`, `text.verbosity` other than `medium`, log probabilities, `service_tier` other than `auto` or `default`, hosted tools such as `web_search`, `allowed_tools`, `item_reference` and file inputs, `file_id`, and any unknown parameter |
+| No effect; listed in `ds41.ignored_parameters` | `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `client_metadata`, `reasoning.summary`, `include: ["reasoning.encrypted_content"]`, a tool's `strict`, image `detail` |
+| Given to the model as an instruction, not enforced; listed in `ds41.advisory_parameters` | `tool_choice` `required` or a named tool, a custom tool's grammar |
+
+The `ds41` object in every response also has the effective `reasoning_effort`. `POST /v1/responses/{id}/cancel` returns an error because there is no background mode; close the connection to cancel.
+
+### Stored history
+
+`previous_response_id` continues from any stored response, and several requests can branch from the same one. Each turn stores only its own items and shares the earlier ones, so evicting or deleting a parent does not break its descendants.
+
+An ID only finds the stored items. Every request renders and tokenizes the whole conversation under its current settings, and the engine reuses cached KV only where the token IDs match under the [exactness rule](#exactness-rule). The prompt is the same as when the client sends the whole conversation.
+
+| Variable | Default | Effect |
+| :--- | ---: | :--- |
+| `DS41_RESPONSES_STORE_MAX` | `512` | Stored responses; the least recently used goes first. `0` disables storage |
+| `DS41_RESPONSES_STORE_MIB` | `256` | Memory for stored items and responses on rank 0, shared history counted once |
+| `DS41_RESPONSES_TTL_SECS` | `3600` | Idle time before a response is dropped. `0` disables expiry |
+
+**Privacy:** the server has no authentication, and clients are not isolated from each other. Any client that can reach the port and has a response ID can read, continue or delete that conversation. IDs are 128-bit random values, so treat them as secrets and keep them out of shared logs. `store` defaults to `true`, as in the OpenAI API. Send `"store": false` to keep a single response out of the store, or set `DS41_RESPONSES_STORE_MAX=0` to turn storage off. Deleting a response leaves its items in memory while a stored descendant still uses them; delete the descendants too. The store is never written to disk and is lost on restart.
+
 ## What to check before measuring
 
 The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all four ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables. The per-rank checksums above verify the actual contents of the rank-specific files. Keep those checksum lists and the revision files with the run.
