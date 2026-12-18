@@ -19,6 +19,7 @@
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_kv_layout.hpp"
+#include "ds41_mhc_behind_ar.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w1w3_tiled.cuh"
@@ -80,6 +81,9 @@ int main() {
         "DS41_C1_W1W3",
         "DS41_C1_W2",
         "DS41_ROUTER_SHARED_LDG256",
+        "DS41_MHC_BEHIND_AR",
+        "DS41_MHC_SIDE_STREAM",
+        "DS41_MHC_SIDE_STREAM_PREFILL",
     };
     for (const char* k : cleared) unsetenv(k);
 
@@ -123,6 +127,9 @@ int main() {
     const auto c1_opts = ds41::c1::options();
     assert(c1_opts.w1w3 == true && c1_opts.w2 == true);
     assert(ds41::p20bd::router_ldg256_enabled() == true);
+    assert(ds41::mhc_behind_ar::env_mhc_behind_ar() == true);
+    assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
+    assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
     setenv("DS41_C64_K0_MIN_SLOTS", "32", 1);
@@ -148,6 +155,14 @@ int main() {
     setenv("DS41_PREFILL_HYBRID_16K_W1W3", "0", 1);
     assert(ds41::pingpong::PingPongConfig::from_env().hybrid_16k_w1w3 == false);
     assert(ds41::c1::default_on("0") == false);
+    setenv("DS41_MHC_SIDE_STREAM", "", 1);
+    assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
+    setenv("DS41_MHC_SIDE_STREAM", "0", 1);
+    assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kOff);
+    setenv("DS41_MHC_SIDE_STREAM", "2", 1);
+    assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreOnly);
+    setenv("DS41_MHC_SIDE_STREAM", "on", 1);
+    assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kOff);
     assert(ds41::engram_dpf::draft_forks_enabled("0") == false);
     // Strict boolean parsing for DS41_PP_W1W3_P43A: unset/empty/"1" -> true, malformed -> false.
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a(nullptr) == true);

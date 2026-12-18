@@ -14,7 +14,8 @@
 //   4. the side stream is joined back before the layer returns, also on the
 //      error path, so stream capture never ends unjoined;
 //   5. the main-stream collective sequence is identical with the flag on/off.
-// Plus env parsing (default off, only "1" enables) and the 40-layer schedule.
+// Plus env parsing (unset/empty -> mode 1, "0" off, "1".."3" select a mode,
+// anything else off) and the 40-layer schedule.
 
 #include "ds41_config.h"
 #include "ds41_mhc_behind_ar.hpp"
@@ -350,9 +351,10 @@ void test_invalid_ops_fall_back() {
 
 void test_env() {
     using M = mhc::MhcSideStreamMode;
-    CHECK(mhc::parse_mhc_side_stream(nullptr) == M::kOff, "unset -> off");
-    for (const char* v : {"", "0", "4", "10", "true", "on", "1 ", " 1", "-1"})
-        CHECK(mhc::parse_mhc_side_stream(v) == M::kOff, "only 1, 2, 3 enable");
+    CHECK(mhc::parse_mhc_side_stream(nullptr) == M::kCoreAndFfn, "unset -> mode 1");
+    CHECK(mhc::parse_mhc_side_stream("") == M::kCoreAndFfn, "empty -> mode 1");
+    for (const char* v : {"0", "4", "10", "true", "on", "off", "1 ", " 1", "-1", "01"})
+        CHECK(mhc::parse_mhc_side_stream(v) == M::kOff, "0 and malformed values -> off");
     CHECK(mhc::parse_mhc_side_stream("1") == M::kCoreAndFfn, "1");
     CHECK(mhc::parse_mhc_side_stream("2") == M::kCoreOnly, "2");
     CHECK(mhc::parse_mhc_side_stream("3") == M::kEntry, "3");
@@ -362,9 +364,11 @@ void test_env() {
     CHECK(mhc::side_stream_attn(M::kEntry) && !mhc::side_stream_attn_at_core(M::kEntry) &&
               mhc::side_stream_ffn(M::kEntry), "3: both at entry");
     unsetenv("DS41_MHC_SIDE_STREAM");
-    CHECK(mhc::env_mhc_side_stream() == M::kOff, "default off");
-    setenv("DS41_MHC_SIDE_STREAM", "1", 1);
-    CHECK(mhc::env_mhc_side_stream() == M::kCoreAndFfn, "env 1");
+    CHECK(mhc::env_mhc_side_stream() == M::kCoreAndFfn, "default mode 1");
+    setenv("DS41_MHC_SIDE_STREAM", "0", 1);
+    CHECK(mhc::env_mhc_side_stream() == M::kOff, "env 0 -> off");
+    setenv("DS41_MHC_SIDE_STREAM", "3", 1);
+    CHECK(mhc::env_mhc_side_stream() == M::kEntry, "env 3");
     unsetenv("DS41_MHC_SIDE_STREAM");
     CHECK(!mhc::parse_mhc_side_stream_prefill(nullptr) && !mhc::parse_mhc_side_stream_prefill("0") &&
               !mhc::parse_mhc_side_stream_prefill("11") && mhc::parse_mhc_side_stream_prefill("1"),

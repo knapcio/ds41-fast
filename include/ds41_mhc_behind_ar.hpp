@@ -106,20 +106,26 @@ inline bool env_mhc_behind_ar() noexcept {
     return parse_env_default_on("DS41_MHC_BEHIND_AR");
 }
 
-// DS41_MHC_SIDE_STREAM (default 0): issue deferred mHC projections on a
+// DS41_MHC_SIDE_STREAM (default 1): issue deferred mHC projections on a
 // dedicated high-priority stream and turn the AR-window callback into an event
-// join. Same kernel, inputs and buffers, so outputs are bit-identical.
+// join. Same kernel, inputs and buffers, so outputs are bit-identical. Only
+// the stream changes and no collective is added or reordered, so ranks may
+// differ in this flag without affecting results (not in the startup digest,
+// like DS41_MHC_BEHIND_AR).
+//   unset/empty  same as 1
 //   0  off (unchanged single-stream Pass 17B)
 //   1  attention projection forked at the attention core (after the q path),
 //      FFN projection forked at FFN entry (after the attention epilogue)
 //   2  attention as in 1; FFN projection stays in the MoE AR window
 //   3  both forked as soon as their inputs are final (attention at layer entry)
+//   anything else  off (fail safe: a malformed value never enables a mode)
 // A fork placed before DRAM-light work hides the 1.97 MB read; a fork beside a
 // bandwidth-bound GEMV costs that GEMV about 1.97 MB of DRAM time instead.
 enum class MhcSideStreamMode : int { kOff = 0, kCoreAndFfn = 1, kCoreOnly = 2, kEntry = 3 };
 
 inline MhcSideStreamMode parse_mhc_side_stream(const char* v) noexcept {
-    if (v == nullptr || v[0] < '0' || v[0] > '3' || v[1] != '\0') return MhcSideStreamMode::kOff;
+    if (v == nullptr || v[0] == '\0') return MhcSideStreamMode::kCoreAndFfn;
+    if (v[0] < '0' || v[0] > '3' || v[1] != '\0') return MhcSideStreamMode::kOff;
     return static_cast<MhcSideStreamMode>(v[0] - '0');
 }
 

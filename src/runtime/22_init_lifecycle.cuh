@@ -578,8 +578,9 @@ bool Ds41Tp4Runtime::init(
     // (-235.93 MB RAM saved per Spark, -78.64 MB/step DRAM read saved, 0-ULP bit-identical!).
     mhc_onthefly_fp32_ = ds41::mhc_behind_ar::env_mhc_onthefly_fp32();
     mhc_behind_ar_     = ds41::mhc_behind_ar::env_mhc_behind_ar();
-    // DS41_MHC_SIDE_STREAM=1..3: the deferred projection runs on its own stream,
-    // joined by event before the AR epilogue. Nothing is created when off.
+    // DS41_MHC_SIDE_STREAM (default 1; 0 = off): the deferred projection runs on
+    // its own stream, joined by event before the AR epilogue. Nothing is created
+    // when off or when DS41_MHC_BEHIND_AR=0.
     mhc_side_mode_       = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
     mhc_core_fork_task_  = nullptr;
     mhc_side_decode_scope_ = false;

@@ -9,6 +9,7 @@
 // by all sublayers, as in the runtime, so a missing join shows up as stale data.
 //
 // argv: [work MB per sublayer, default 32] [latency-only gap in us, default 0]
+//       ["prefill": prefill-shaped M=77/117 runs, graph and eager, instead]
 // Variants:
 //   serial    today: projection on the main stream inside the AR window
 //   side-hi   fork at sublayer start on a greatest-priority stream, join in the window
