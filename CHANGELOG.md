@@ -18,8 +18,7 @@ Correctness fixes for prefill and prefix caching, +13–18% aggregate decode whe
   - **Cost:** a short turn at 30–100K tokens of context takes about 0.3–0.6&nbsp;s longer to its first token than before. Sending the identical prompt again still reuses the whole prefix.
   - The 4,096-row minimum is a precaution, separate from the Engram fix. See the [exactness rule](docs/running.md#exactness-rule).
 
-<!-- TODO(release decision): drop this item if the layer-20 input-norm fix goes in -->
-- **Known limitation: cached and cold prefill can round differently without a GLP vector.** With the default configuration, the ping-pong and single-batch prefill paths compute the input norm of layer 20 with different kernels. A cached continuation can therefore differ in the last bits from a cold prefill of the same prompt, and a long generation can diverge. This is rounding, not wrong data. We claim identical cached and cold output only with a GLP vector loaded. `DS41_PREFIX_PARK=0` avoids it. See [running.md](docs/running.md#known-limitation-without-a-glp-vector).
+- **Known limitation: layer 20 can round differently without a GLP vector.** Ping-pong and single-batch prefill compute the input norm of layer 20 with different kernels. Prompts that are prefilled together, chunks with images, and prefills without room for the ping-pong buffers take the single-batch path, so their output can differ from that of a single cold prefill of the same prompt. This is rounding, not wrong data. See [running.md](docs/running.md#known-limitation-without-a-glp-vector).
 
 ### Concurrent Decode
 
