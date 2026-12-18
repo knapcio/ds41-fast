@@ -586,28 +586,49 @@ bool Ds41Tp4Runtime::init(
     mhc_side_decode_scope_ = false;
     mhc_side_prefill_      = false;
     {
-        const auto mode = ds41::mhc_behind_ar::env_mhc_side_stream();
-        if (mhc_behind_ar_ && mode != ds41::mhc_behind_ar::MhcSideStreamMode::kOff) {
+        namespace mbar = ds41::mhc_behind_ar;
+        const char* side_env = std::getenv("DS41_MHC_SIDE_STREAM");
+        if (!mbar::mhc_side_stream_value_recognised(side_env)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_MHC_SIDE_STREAM='%s' not recognised "
+                         "(expected 0, 1, 2 or 3; unset = 1); side stream off\n", weights_->rank(), side_env);
+        }
+        const auto mode = mbar::parse_mhc_side_stream(side_env);
+        const char* off_reason = mode == mbar::MhcSideStreamMode::kOff ? "off"
+                               : (!mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0" : nullptr);
+        if (off_reason == nullptr) {
             int least_prio = 0, greatest_prio = 0;
             (void)cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
-            const bool low = ds41::mhc_behind_ar::parse_mhc_side_stream_low_prio(
-                std::getenv("DS41_MHC_SIDE_STREAM_PRIO"));
-            if (!check_cuda(cudaStreamCreateWithPriority(&s_mhc_, cudaStreamNonBlocking,
-                                                         low ? least_prio : greatest_prio),
-                            "cudaStreamCreateWithPriority s_mhc", err_out) ||
-                !check_cuda(cudaEventCreateWithFlags(&ev_mhc_fork_, cudaEventDisableTiming), "ev_mhc_fork", err_out) ||
-                !check_cuda(cudaEventCreateWithFlags(&ev_mhc_join_attn_, cudaEventDisableTiming), "ev_mhc_join_attn", err_out) ||
-                !check_cuda(cudaEventCreateWithFlags(&ev_mhc_join_ffn_, cudaEventDisableTiming), "ev_mhc_join_ffn", err_out)) {
-                destroy();
-                return false;
+            const bool low = mbar::parse_mhc_side_stream_low_prio(std::getenv("DS41_MHC_SIDE_STREAM_PRIO"));
+            // A setup failure only loses the overlap: fall back to mode 0 (same
+            // results, no collective depends on it) instead of failing init.
+            const char* what = "cudaStreamCreateWithPriority s_mhc";
+            cudaError_t e = cudaStreamCreateWithPriority(&s_mhc_, cudaStreamNonBlocking,
+                                                         low ? least_prio : greatest_prio);
+            if (e == cudaSuccess) { what = "ev_mhc_fork";      e = cudaEventCreateWithFlags(&ev_mhc_fork_, cudaEventDisableTiming); }
+            if (e == cudaSuccess) { what = "ev_mhc_join_attn"; e = cudaEventCreateWithFlags(&ev_mhc_join_attn_, cudaEventDisableTiming); }
+            if (e == cudaSuccess) { what = "ev_mhc_join_ffn";  e = cudaEventCreateWithFlags(&ev_mhc_join_ffn_, cudaEventDisableTiming); }
+            if (e != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (ev_mhc_fork_)      { cudaEventDestroy(ev_mhc_fork_);      ev_mhc_fork_ = nullptr; }
+                if (ev_mhc_join_attn_) { cudaEventDestroy(ev_mhc_join_attn_); ev_mhc_join_attn_ = nullptr; }
+                if (ev_mhc_join_ffn_)  { cudaEventDestroy(ev_mhc_join_ffn_);  ev_mhc_join_ffn_ = nullptr; }
+                if (s_mhc_)            { cudaStreamDestroy(s_mhc_);           s_mhc_ = nullptr; }
+                std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_MHC_SIDE_STREAM setup failed (%s: %s); "
+                             "falling back to 0\n", weights_->rank(), what, cudaGetErrorString(e));
+                off_reason = "off: setup failed";
+            } else {
+                mhc_side_mode_ = mode;
+                mhc_side_prefill_ = mbar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"));
+                // Decode graphs are instantiated without cudaGraphInstantiateFlagUseNodePriority,
+                // so the stream priority applies to eager (non-graph) decode only.
+                std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=%d (deferred mHC on a side stream, %s; "
+                             "%s priority, eager decode only)\n",
+                             weights_->rank(), static_cast<int>(mode),
+                             mhc_side_prefill_ ? "decode+prefill" : "decode only", low ? "low" : "high");
             }
-            mhc_side_mode_ = mode;
-            mhc_side_prefill_ = ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(
-                std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"));
-            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=%d (deferred mHC on a %s-priority stream, %s)\n",
-                         weights_->rank(), static_cast<int>(mode), low ? "low" : "high",
-                         mhc_side_prefill_ ? "decode+prefill" : "decode only");
         }
+        if (off_reason != nullptr)
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
     }
     if (!mhc_onthefly_fp32_ && (H & 63) == 0) {
         const size_t hilo_bytes = static_cast<size_t>(24) * 4 * H * 3 * sizeof(__nv_bfloat16);

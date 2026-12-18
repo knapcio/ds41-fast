@@ -355,6 +355,10 @@ void test_env() {
     CHECK(mhc::parse_mhc_side_stream("") == M::kCoreAndFfn, "empty -> mode 1");
     for (const char* v : {"0", "4", "10", "true", "on", "off", "1 ", " 1", "-1", "01"})
         CHECK(mhc::parse_mhc_side_stream(v) == M::kOff, "0 and malformed values -> off");
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "1", "2", "3"})
+        CHECK(mhc::mhc_side_stream_value_recognised(v), "recognised values: no warning");
+    for (const char* v : {"4", "10", "true", "on", "off", "1 ", " 1", "-1", "01"})
+        CHECK(!mhc::mhc_side_stream_value_recognised(v), "malformed values: init warns");
     CHECK(mhc::parse_mhc_side_stream("1") == M::kCoreAndFfn, "1");
     CHECK(mhc::parse_mhc_side_stream("2") == M::kCoreOnly, "2");
     CHECK(mhc::parse_mhc_side_stream("3") == M::kEntry, "3");

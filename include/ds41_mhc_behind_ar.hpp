@@ -107,7 +107,7 @@ inline bool env_mhc_behind_ar() noexcept {
 }
 
 // DS41_MHC_SIDE_STREAM (default 1): issue deferred mHC projections on a
-// dedicated high-priority stream and turn the AR-window callback into an event
+// dedicated stream (DS41_MHC_SIDE_STREAM_PRIO) and turn the AR-window callback into an event
 // join. Same kernel, inputs and buffers, so outputs are bit-identical. Only
 // the stream changes and no collective is added or reordered, so ranks may
 // differ in this flag without affecting results (not in the startup digest,
@@ -117,7 +117,7 @@ inline bool env_mhc_behind_ar() noexcept {
 //   1  attention projection forked at the attention core (after the q path),
 //      FFN projection forked at FFN entry (after the attention epilogue)
 //   2  attention as in 1; FFN projection stays in the MoE AR window
-//   3  both forked as soon as their inputs are final (attention at layer entry)
+//   3  both forked as soon as their inputs are final (attention at layer entry, FFN at FFN entry)
 //   anything else  off (fail safe: a malformed value never enables a mode)
 // A fork placed before DRAM-light work hides the 1.97 MB read; a fork beside a
 // bandwidth-bound GEMV costs that GEMV about 1.97 MB of DRAM time instead.
@@ -131,6 +131,12 @@ inline MhcSideStreamMode parse_mhc_side_stream(const char* v) noexcept {
 
 inline MhcSideStreamMode env_mhc_side_stream() noexcept {
     return parse_mhc_side_stream(std::getenv("DS41_MHC_SIDE_STREAM"));
+}
+
+// False for a value that `parse_mhc_side_stream` maps to off only because it
+// is malformed (e.g. "1 ", "01", "on"); init logs a warning for those.
+inline bool mhc_side_stream_value_recognised(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || (v[0] >= '0' && v[0] <= '3' && v[1] == '\0');
 }
 
 inline constexpr bool side_stream_attn(MhcSideStreamMode m) noexcept { return m != MhcSideStreamMode::kOff; }
@@ -149,8 +155,10 @@ inline bool parse_mhc_side_stream_prefill(const char* v) noexcept {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
-// DS41_MHC_SIDE_STREAM_PRIO=low gives the side stream the least priority;
-// anything else (default) the greatest.
+// DS41_MHC_SIDE_STREAM_PRIO=low creates the side stream at the least priority;
+// anything else (default) at the greatest. Decode CUDA graphs are instantiated
+// without cudaGraphInstantiateFlagUseNodePriority, so the priority applies to
+// eager (non-graph) decode only and has no effect on graph replay.
 inline bool parse_mhc_side_stream_low_prio(const char* v) noexcept {
     return v != nullptr && std::strcmp(v, "low") == 0;
 }
