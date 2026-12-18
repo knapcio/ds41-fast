@@ -46,6 +46,7 @@ Prompts that match the official encoder, the OpenAI Responses API, image convers
 - **Split Engram L1 reads (`DS41_ENGRAM_READ_RINGS`, default `4`):** in the first chunk of a prompt the GPU waits for the slowest rank to read its layer-1 Engram rows. Reads of 4,096 rows or more are now split over four readers. Every row lands at the same address, and a failed split is repeated on the single reader. Costs 48&nbsp;MiB of host memory per node. `1` restores the single reader.
 - **Ping-pong prefill with a GLP vector (`DS41_PP_GLP`, default `1`):** a `hc_fold_pre_engram` vector no longer forces single-batch prefill for chunks of 7,168 rows or more. Both paths give identical bits for chunks of 4,096 rows or more in the four-rank GPU test. `0` restores the single-batch path. See [glp.md](docs/glp.md).
 - **One kernel for the input of layer 20:** single-batch prefill used a fused kernel there that rounds a few elements differently from ping-pong prefill, and a conversation can mix both paths. Both now use the same kernel. Prompts with a chunk of 1,025 to 3,583 rows, and prompts with images, can therefore change slightly. Nothing changes where a GLP vector steers layer 19.
+- **One memory barrier per W2 ticket release (`DS41_W2_ONE_FENCE`, default `1`):** the split W2 kernel of 16K prefill chunks used two. Output is bit-identical. `0` restores two.
 - **Layer-sliced prefill (`DS41_PREFILL_SLICE`, default `0`, experimental):** a long prefill can be suspended between encoder layers so that running streams keep producing tokens. Decode turns are scheduled from the tokens each stream has in reserve, and the server paces streaming responses while a long prompt waits. Not yet validated on four nodes. See [tuning.md](docs/tuning.md#layer-sliced-prefill-experimental-default-off).
 
 ### APIs
@@ -53,6 +54,10 @@ Prompts that match the official encoder, the OpenAI Responses API, image convers
 - **`POST /v1/responses`** (OpenAI Responses API), streaming and not, with `GET` and `DELETE`: text and images, function and custom tools, reasoning text, usage. `previous_response_id` continues or branches a conversation kept in memory on rank 0; chaining gives the same prompt as sending the whole conversation. Parameters the server cannot honour are rejected or listed in the response. The server has no authentication: anyone who can reach it with a response ID can read that conversation. See [running.md](docs/running.md#responses-api).
 - **Tool-call markers count only as tokens.** Text that spells out the tool syntax or `</think>` stays text, also inside a real argument. A call with a repeated parameter, or a marker inside a header, never completes.
 - New optional C symbols: `ds41_engine_step_early`, `ds41_engine_submit_images`, `ds41_engine_idle_tick`, `ds41_engine_set_stream_slack`. **The ABI version is now 3:** `ds41-serve` and `libds41_fast.so` of different releases refuse to start together and say why. The startup protocol revision is 16.
+
+### Switchless Ring (opt-in build)
+
+- Startup prints what each ring cable uses and warns about cables that run at half rate, a small MTU, ends that do not match in the map, and sparknet v0.9.x. Maps that could never start now fail with a clear message. Not tested on a real ring. See [switchless-ring.md](docs/switchless-ring.md).
 
 ### Credits
 

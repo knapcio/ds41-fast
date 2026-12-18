@@ -10,7 +10,7 @@ Version **v0.7.9** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) 
 
 - **Fast single stream:** 94.4&nbsp;tok/s on `speedbench` with thinking on, 117&nbsp;ms to the first token
 - **Many users at once:** 344.4&nbsp;tok/s in total across 16 streams, 577.1&nbsp;tok/s across 64
-- **Fast prompt reading:** 15,733&nbsp;tok/s on a cold 64K prompt
+- **Fast prompt reading:** 15,733&nbsp;tok/s on a cold 64K prompt (synthetic text, see [sparkDash](#sparkdash))
 - **Prefix caching:** follow-up turns and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 626&nbsp;ms instead of 4,313&nbsp;ms
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
 - **Long context:** up to 1M tokens per request, 64 request slots
@@ -68,7 +68,7 @@ Concurrent decode, [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash): prose,
 | 32 | 389.5&nbsp;tok/s | 12.4&nbsp;tok/s | 568&nbsp;ms |
 | 64 | 577.1&nbsp;tok/s | 9.0&nbsp;tok/s | 1,035&nbsp;ms |
 
-Cold prefill, unique prompts. The rate leaves out about 0.1&nbsp;s of fixed overhead; TTFT is the full measured time. With a GLP vector loaded, prefill rates differ.
+Cold prefill of `sparkDash`'s synthetic, unique prompts. Real text uses the model's experts differently, so its rate can differ. The rate leaves out about 0.1&nbsp;s of fixed overhead; TTFT is the full measured time. With a GLP vector loaded, prefill rates differ.
 
 | Context | Prefill | TTFT |
 | :--- | ---: | ---: |

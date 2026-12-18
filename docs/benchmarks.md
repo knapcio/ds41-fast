@@ -26,7 +26,7 @@ All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-c
 
 **sparkDash decode** uses prose, `temperature=1.0`, thinking on and `max_tokens=400`. A 10-run `×1` stability check with the same settings gave 89.3&nbsp;tok/s median (89.8&nbsp;tok/s mean, range `85.6–95.2`) and 126&nbsp;ms median TTFT.
 
-**sparkDash prefill** uses cold, unique prompts and no GLP vector. The rate is tokens / (TTFT − overhead): `sparkDash` subtracts the time to first token of a 16-token prompt (100.9&nbsp;ms in this run). The TTFT column is the full measured time. With a GLP vector, prefill usually takes another path and the rates differ. The README rounds these rates to whole tok/s.
+**sparkDash prefill** uses cold, unique prompts and no GLP vector. The prompts are synthetic: real text uses the model's experts differently, so its rate can differ. The rate is tokens / (TTFT − overhead): `sparkDash` subtracts the time to first token of a 16-token prompt (100.9&nbsp;ms in this run). The TTFT column is the full measured time. With a GLP vector, prefill usually takes another path and the rates differ. The README rounds these rates to whole tok/s.
 
 | Context | Prefill | TTFT | Tokens |
 | :--- | ---: | ---: | ---: |
