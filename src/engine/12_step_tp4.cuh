@@ -518,7 +518,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
                 engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
                     r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
-                    engine->tp4_runtime.prefix_resume_dispatch_thresholds());
+                    prefix_dispatch_thresholds(engine));
             }
             r.prefill_done += chunk;
             r.next_pos = r.prefill_done;

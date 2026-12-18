@@ -1294,7 +1294,7 @@ static ds41_status_t ds41_engine_submit_internal(
         if (!has_vision && engine->use_tp4_runtime && engine->prefix_park_enabled && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             const ds41::prefix_resume::DispatchThresholds gate_disp =
-                engine->tp4_runtime.prefix_resume_dispatch_thresholds();
+                prefix_dispatch_thresholds(engine);
             ds41::ParkedSlotPrefixManager::MatchResult gated{};
             ds41::prefix_resume::CkptGate gated_reason = ds41::prefix_resume::CkptGate::kAllow;
             park_match = engine->parked_mgr.find_longest_match_if(
@@ -1350,7 +1350,7 @@ static ds41_status_t ds41_engine_submit_internal(
             const auto cands = engine->parked_mgr.lcp_candidates(
                 prompt_tokens, prompt_len, pr::kEncoderCone + pr::kGranule);
             uint64_t best_lru = 0u;
-            const pr::DispatchThresholds disp = engine->tp4_runtime.prefix_resume_dispatch_thresholds();
+            const pr::DispatchThresholds disp = prefix_dispatch_thresholds(engine);
             for (const auto& c : cands) {
                 if (c.slot_id < 0 || static_cast<size_t>(c.slot_id) >= engine->slot_resume_prov.size()) continue;
                 pr::Inputs in{};
