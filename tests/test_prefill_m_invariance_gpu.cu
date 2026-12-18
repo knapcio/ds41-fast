@@ -273,7 +273,8 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
             continue;
         }
         while (at < P) {
-            const int M = std::min(C, P - at);
+            // The first chunk of a resume ends on a cold chunk boundary (plan_cone).
+            const int M = std::min(slot == 1 ? C - at % C : C, P - at);
             rig.chunk_start = at;
             rig.chunk_rows = M;
             std::vector<int32_t> s(M, slot), tok(M), pos(M);
