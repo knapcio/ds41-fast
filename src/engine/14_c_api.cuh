@@ -806,6 +806,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     (eng->tp4_runtime.pb_cert_ready() ? 0x5031355000000001ULL : 0ULL) ^
                     (eng->tp4_runtime.hfd_enabled()   ? 0x5031355000000002ULL : 0ULL) ^
                     (static_cast<uint64_t>(static_cast<int32_t>(eng->spec_verify_policy)) << 40) ^
+                    ds41::early_work::startup_tag(ds41::early_work::mask()) ^
                     // DS41_PREFIX_RESUME: resume-capable protocol + level (0 when off -> unchanged digest).
                     ds41::prefix_resume::startup_proto_tag(
                         eng->prefix_resume_level, eng->prefix_park_enabled && eng->prefix_share_enabled,

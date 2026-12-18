@@ -40,6 +40,7 @@
 #include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_dspark_diet.hpp"
+#include "ds41_early_work.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_dspark_svd_head.cuh"
 #include "ds41_res16_adapter.hpp"
@@ -1694,6 +1695,11 @@ public:
         const int32_t* exact_slot_k = nullptr
     );
 
+    // Tests only: run with a subset of the DS41_EARLY_WORK bits this runtime was initialised with.
+    void debug_set_early_work(unsigned m) noexcept { early_mask_ = m & early_init_mask_; staged_seed_.clear(); }
+    void debug_invalidate_dspark_graphs() noexcept { invalidate_dspark_full_graphs(); }
+    const ds41::early_work::Stats& early_work_stats() const noexcept { return early_stats_; }
+
     // Pass 28A: Zero-extra-layer Multi-Token Y-Tree Fork Continuation (`L_cont in 1..2`, `B == 1`).
     // Reuses the ALREADY-COMPUTED `d_logits_local_` (`base_logits[fork_depth + 1 .. fork_depth + num_cont]`)
     // from the immediately preceding `draft_dspark_block` call (ZERO extra `mtp.0..2` layers, ZERO extra
@@ -2370,6 +2376,23 @@ private:
         std::string* err_out
     );
     bool seed_dspark_window_prologue_graphed(int C_pad, std::string* err_out);
+    bool dspark_seed_fp4_main() const noexcept;
+    bool project_dspark_seed_main(const __nv_bfloat16* d_taps, int count, std::string* err_out);
+    void launch_dspark_seed_wkv(int m, int count, __nv_bfloat16* d_kv_out);
+    // DS41_EARLY_WORK (src/runtime/37_early_work.cuh)
+    bool init_early_work(std::string* err_out);
+    void destroy_early_work() noexcept;
+    void clear_seed_graphs() noexcept;
+    bool start_early_prefetch(const ds41::early_work::PfSpan (&s)[3], std::string* err_out);
+    void stop_early_prefetch() noexcept;
+    bool start_l1_gap_prefetch(std::string* err_out);
+    bool start_seam_prefetch(std::string* err_out);
+    bool early_l14_active(int M, bool split_graph) const noexcept;
+    bool run_engram_l14_early(int M, std::string* err_out);
+    bool run_seed_stage_body(int M, std::string* err_out);
+    bool stage_dspark_seed(const int32_t* positions, int M, std::string* err_out);
+    bool commit_staged_seed(const int32_t* slots, const int32_t* rows, const int32_t* positions, int count,
+                            std::string* err_out);
     bool flush_pending_batch_win_commit(std::string* err_out);
     void stamp_dspark_body(int layer, DsparkStepProfile::BodyMark mark);
     bool run_dspark_attention_sublayer(
@@ -2455,6 +2478,27 @@ private:
     cudaEvent_t             ev_mhc_fork_ = nullptr;
     cudaEvent_t             ev_mhc_join_attn_ = nullptr;
     cudaEvent_t             ev_mhc_join_ffn_ = nullptr;
+    // DS41_EARLY_WORK: its own stream, so nothing queues behind the aux or mHC work.
+    unsigned                early_mask_ = 0u;
+    unsigned                early_init_mask_ = 0u;
+    cudaStream_t            s_early_ = nullptr;
+    cudaEvent_t             ev_early_fork_ = nullptr;
+    cudaEvent_t             ev_early_join_ = nullptr;
+    cudaEvent_t             ev_early_out_ = nullptr;
+    cudaEvent_t             ev_fwd_out_ = nullptr;      // verify outputs are on the host (the seed runs on)
+    uint8_t*                d_early_act_fp8_ = nullptr; // [16, 6144]
+    uint8_t*                d_early_act_sc_ = nullptr;  // [16, 192]
+    __nv_bfloat16*          d_engram_kv_l14_ = nullptr; // [16, 25600]
+    __nv_bfloat16*          d_seed_stage_ = nullptr;    // [3, 16, 512]
+    __nv_bfloat16*          h_early_tx_ = nullptr;      // pinned [16, 6400]
+    __nv_bfloat16*          h_early_rx_ = nullptr;      // pinned [4, 16, 6400]
+    uint32_t*               h_early_stop_ = nullptr;    // pinned: prefetch generation to stop
+    uint32_t                early_gen_ = 0u;
+    ds41::early_work::StagedSeed staged_seed_{};
+    ds41::early_work::Stats early_stats_{};
+    std::array<cudaGraphExec_t, ds41::early_work::kMaxRows + 1> seed_graphs_{};
+    const int32_t*          seed_graph_pos_ = nullptr;
+    bool                    seed_graph_failed_ = false;
     bool                    aux_stream_used_ = false;
     bool                    initialized_ = false;
     uint32_t                comm_seq_ = 1;

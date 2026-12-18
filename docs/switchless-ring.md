@@ -2,7 +2,7 @@
 
 **Status: strict opt-in since v0.7.4.** The stock switched transport is unchanged unless you build with `SPARKNET_DIR` and set `DS41_SPARKNET_MAP`.
 
-The backend is [christopherowen/dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking) (`sparknet` `v0.7.0+`, Apache-2.0), a plain-C RoCE library. On a four-node cable ring it:
+The backend is [christopherowen/dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking) (`sparknet`, Apache-2.0) by Christopher Owen, a plain-C RoCE library. On a four-node cable ring it:
 
 - registers the `GpuDirectRingAllocator` slab directly with the local ConnectX-7 HCAs (Direct-MR)
 - writes to both physical neighbors, `(r+1)&3` and `(r+3)&3`, in one RDMA hop
@@ -12,20 +12,26 @@ The backend is [christopherowen/dgx-spark-networking](https://github.com/christo
 
 ## Build
 
-Clone `dgx-spark-networking` `v0.7.0` (or newer) and pass `SPARKNET_DIR` explicitly (`SPARKNET_DIR` is empty by default, and the Makefile never searches for a checkout):
+**Use `dgx-spark-networking` `v0.8.0`.** Pass its path explicitly, the Makefile never searches for a checkout:
 
 ```bash
-git clone --branch v0.7.0 https://github.com/christopherowen/dgx-spark-networking.git /path/to/dgx-spark-networking
+git clone --branch v0.8.0 https://github.com/christopherowen/dgx-spark-networking.git /path/to/dgx-spark-networking
 make -B -j4 lib-cuda SPARKNET_DIR=/path/to/dgx-spark-networking
 ```
+
+| `sparknet` | Use it? |
+| :--- | :--- |
+| Before `v0.7.0` | No, the build stops with an error |
+| `v0.7.0` to `v0.8.0` | Yes. The relay code is the same in all of them, and it is the code the ring reports in [#18](https://github.com/knapcio/ds41-fast/issues/18) were measured with |
+| `v0.9.0` to `v0.9.4` | Not yet. It compiles, but its relay thread now sleeps when idle, and data from a neighbor does not wake it. If one rank is more than 0.5&nbsp;s late, a step can stall until a timeout. We reproduced this in `sparknet`'s own simulator. `SPARKNET_ROCE_HOST_WAKE=0` avoids it, but keeps one or two CPU cores busy when idle |
 
 Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code or dependency. If you launch that library with `DS41_SPARKNET_MAP` or `DS41_TRANSPORT=sparknet` set, startup fails with a rebuild message.
 
 ## Configure and launch
 
 1. Deploy the rebuilt `libds41_fast.so` to all four nodes.
-2. Keep `DS41_PEERS` set to the four management LAN endpoints (`<mgmt-ip>:29610`) in rank order. Startup handshakes and cross-rank agreement use TCP.
-3. Put the `sparknet` site map JSON at the same path on all four nodes. It defines `roce_peer_hcas` and `roce_subnets` for each rank. `sparknet topology discover` can generate it.
+2. Keep `DS41_PEERS` set to the four management LAN endpoints (`<mgmt-ip>:29610`) in rank order. They carry only startup handshakes and a little control traffic over TCP. `DS41_VERBS` is not used on the ring; leave it at its default.
+3. Put the `sparknet` node map (JSON) at the same path on all four nodes. See [the address plan](#cable-and-address-plan) below.
 4. Add the Sparknet variables to `DS41_ENV` in `cluster.conf`. Keep the array on one line, because the launcher rejects multi-line arrays:
 
    ```bash
@@ -41,13 +47,12 @@ Only `DS41_SPARKNET_MAP` is required.
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `DS41_SPARKNET_MAP` | — | Path to the four-rank topology JSON |
-| `DS41_SPARKNET_TOPOLOGY` | Auto-detected | Override: `ring4`, `direct`, `switched` or `mesh4` |
+| `DS41_SPARKNET_TOPOLOGY` | Auto-detected | `ring4`, or `direct`/`switched` if the map has routes to all three peers. `mesh4` (forwarding by the NIC) is not supported |
 | `DS41_SPARKNET_SINGLE_LANE_MAX_BYTES` | `24576` | Single-lane threshold for host collectives, up to `1048576`. Must match on all ranks |
-| `SPARKNET_ROCE_TRAFFIC_CLASS` | `DS41_RDMA_TRAFFIC_CLASS` (or `0`) | RoCEv2 GRH traffic class (`0..255`); takes precedence over `DS41_RDMA_TRAFFIC_CLASS` when set |
-| `DS41_RDMA_TRAFFIC_CLASS` | `0` | Shared RoCEv2 GRH traffic class (`0..255`) across switched and `sparknet` fabrics; set `106` for standard DSCP 26 / ECN / TC3 lossless PFC fabrics |
-| `SPARKNET_ROCE_PROXY_CPU` | Set by `sparknet` | Relay thread CPU pinning, for example `fast` |
-| `SPARKNET_ROCE_QP_TIMEOUT` | Set by `sparknet` | Queue pair timeout, for example `10` |
-| `SPARKNET_ROCE_HOST_WAKE` | `1` (set by `ds41-fast`) | Event-driven futex parking for `host_ctx_` so idle CPU stays near 0%; set `0` to disable |
+| `SPARKNET_ROCE_PROXY_CPU` | Not pinned | Set it to `fast`: the host thread and the relay thread each get their own fast core |
+| `SPARKNET_ROCE_QP_TIMEOUT` | `14` | Queue pair timeout as a power of two. `10` (about 4&nbsp;ms) recovers faster from a lost packet |
+| `SPARKNET_ROCE_HOST_WAKE` | `1` (set by `ds41-fast`) | The host thread sleeps after 0.5&nbsp;s without work, which keeps an idle node cool. It stays awake while tokens are generated, so this costs nothing per step |
+| `DS41_RDMA_TRAFFIC_CLASS`, `SPARKNET_ROCE_TRAFFIC_CLASS` | `0` | Leave at `0`. Direct cables need no PFC or ECN; the value `106` is for switches. The second variable wins if both are set |
 
 ### Startup checks
 
@@ -67,7 +72,7 @@ Startup fails closed in either case:
 | Host collectives | Engram gather and sparse A2A, argmax and BlockVerify small AllGather use a separate `roce_ctx_t` |
 | Reduction order | `((r0 + r1) + (r2 + r3))`, `0-ULP` canonical with `BINV=1` |
 
-These GPU fast paths stay active:
+The GPU fast paths are the same as with a switch, and startup fails if Direct-MR is not available:
 
 - PDL fused mHC epilogues and DSpark fused mHC
 - 2-wave and 4-wave Wormhole RoCE
@@ -75,20 +80,77 @@ These GPU fast paths stay active:
 - Prefill W2 Direct-MR band overlap
 - Fused Indexer A2A
 - RDMA step control
+- mHC side stream, L2 prefetch windows and [early decode work](tuning.md#decode-kernel--pipeline-defaults). The early Engram all-gather uses the separate `roce_ctx_t`
 
 ## Cable and address plan
 
-Use both QSFP ports on each Spark and four 200G QSFP DAC cables. Connect each right port to the next rank's left port, with one RoCE subnet per cable. These RFC 5737 addresses are examples only:
+Use both QSFP ports on each Spark and four 200G QSFP DAC cables. Port 0 goes to the next rank, port 1 to the previous one. If you cabled it the other way round, swap the two lists in the map; the engine only follows the map.
 
-| Link | Subnet | Right endpoint | Left endpoint |
-| :--- | :--- | :--- | :--- |
-| 0&nbsp;↔&nbsp;1 | `192.0.2.0/30` | Rank&nbsp;0&nbsp;·&nbsp;`192.0.2.1` | Rank&nbsp;1&nbsp;·&nbsp;`192.0.2.2` |
-| 1&nbsp;↔&nbsp;2 | `192.0.2.4/30` | Rank&nbsp;1&nbsp;·&nbsp;`192.0.2.5` | Rank&nbsp;2&nbsp;·&nbsp;`192.0.2.6` |
-| 2&nbsp;↔&nbsp;3 | `192.0.2.8/30` | Rank&nbsp;2&nbsp;·&nbsp;`192.0.2.9` | Rank&nbsp;3&nbsp;·&nbsp;`192.0.2.10` |
-| 3&nbsp;↔&nbsp;0 | `192.0.2.12/30` | Rank&nbsp;3&nbsp;·&nbsp;`192.0.2.13` | Rank&nbsp;0&nbsp;·&nbsp;`192.0.2.14` |
+**Every cable needs two subnets.** Each QSFP port shows up as two network devices, because it sits on two PCIe links (`rocep1s0f0` and `roceP2p1s0f0` on port 0, `rocep1s0f1` and `roceP2p1s0f1` on port 1). One of them carries only about half of the 200G, so give both an address and list both in the map. These example addresses follow the `dgx-spark-networking` scheme; the last number is the rank plus one:
+
+| Cable | First device pair (`rocep1s0f0` → `rocep1s0f1`) | Second device pair (`roceP2p1s0f0` → `roceP2p1s0f1`) |
+| :--- | :--- | :--- |
+| Rank 0 → 1 | `10.12.1.1` → `10.12.1.2` | `10.12.2.1` → `10.12.2.2` |
+| Rank 1 → 2 | `10.23.1.2` → `10.23.1.3` | `10.23.2.2` → `10.23.2.3` |
+| Rank 2 → 3 | `10.34.1.3` → `10.34.1.4` | `10.34.2.3` → `10.34.2.4` |
+| Rank 3 → 0 | `10.14.1.4` → `10.14.1.1` | `10.14.2.4` → `10.14.2.1` |
+
+All are `/24` networks with MTU 9000 and no IPv6. The map with the entry for rank 0 (add the other three to `nodes`):
+
+```json
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "name": "spark-01", "rank": 0, "head": true,
+      "management_ip": "198.51.100.11",
+      "roce_peer_hcas": {"1": ["rocep1s0f0", "roceP2p1s0f0"],
+                         "3": ["rocep1s0f1", "roceP2p1s0f1"]},
+      "roce_subnets": {"rocep1s0f0": "10.12.1.0/24", "roceP2p1s0f0": "10.12.2.0/24",
+                       "rocep1s0f1": "10.14.1.0/24", "roceP2p1s0f1": "10.14.2.0/24"}
+    }
+  ]
+}
+```
+
+- **Order matters.** Both ends of a cable must list its two devices in the same order, so that the first device at one end shares a subnet with the first at the other.
+- **No GID index.** `sparknet` finds it from the subnet. `roce_gid_index` and `roce_traffic_class` are old fields that its validator refuses.
+- `sparknet topology discover HOST1 HOST2 HOST3 HOST4 --out DIR` reads your cabling and writes the map and the network files.
+
+**Hosts:** allow unlimited locked memory (`ulimit -l unlimited`). On kernel 7.0 also boot with `kho=off`; without it, registering memory with the NIC can fail. See `sparknet`'s [topology](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/topology.md) and [host](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/host-prerequisites.md) guides.
 
 ## Verify
 
-1. **Host tests:** run `make -j8 test-all && make -j8 test-asan`. `test_sparknet_config_host` covers map parsing and malformed JSON. `test_gpu_direct_ring_host` checks that ring4 AllGather makes no opposite-rank writes.
-2. **Hardware:** start the cluster. Each rank should log `sparknet Direct-MR RoCE mesh (ring4=1, ...)` and then `READY`.
-3. **Exactness:** keep `DS41_BATCH_INVARIANT_EXACT=1` and run `tools/bench_full_suite.py --mode qualify` to check batch invariance. For `0-ULP` parity, compare the output with a switched run on identical inputs.
+**1. Check the map and each node** (changes nothing). Run in the `sparknet` checkout, the second command on every node with its own name:
+
+```bash
+python3 -m sparknet.cli topology validate nodes.json --transport oneshot-ring4
+python3 -m sparknet.cli probe doctor nodes.json --node spark-01 --transport oneshot-ring4
+```
+
+**2. Measure a cable** with both devices at once, here rank 0 → 1 with `ds41-fast` stopped. `3` is the usual GID index; `show_gids` lists yours.
+
+```bash
+# on rank 1
+ib_write_bw -d rocep1s0f1   -x 3 -p 18515 -D 5 --report_gbits &
+ib_write_bw -d roceP2p1s0f1 -x 3 -p 18516 -D 5 --report_gbits & wait
+# on rank 0
+ib_write_bw -d rocep1s0f0   -x 3 -p 18515 -D 5 --report_gbits 10.12.1.2 &
+ib_write_bw -d roceP2p1s0f0 -x 3 -p 18516 -D 5 --report_gbits 10.12.2.2 & wait
+```
+
+Expect about 98&nbsp;Gb/s on each, 196 together. One device alone gives about 109 (measured by [MiaAI-Lab](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks)).
+
+**3. Read the startup log.** Every rank should print `ring4=1, n_hca=4, n_stripes=2` in its `sparknet Direct-MR RoCE mesh` line, and then `READY`. `n_stripes=1` means one device per cable, about half of the bandwidth.
+
+**4. Check that the load is even.** Run this on a node before and after a long prompt:
+
+```bash
+for d in /sys/class/infiniband/*; do echo "${d##*/} $(( $(cat $d/ports/1/counters/port_xmit_data) / 250000 )) MB"; done
+```
+
+All four devices should grow by a similar amount. `packet_seq_err` in `ports/1/hw_counters` should not grow at all.
+
+**5. Exactness:** keep `DS41_BATCH_INVARIANT_EXACT=1` and run `tools/bench_full_suite.py --mode qualify`. For `0-ULP` parity, compare the output with a switched run on identical inputs.
+
+**What we tested:** our own cluster has a switch. Host tests and builds are ours; every result on a real ring comes from users ([#6](https://github.com/knapcio/ds41-fast/pull/6), [#18](https://github.com/knapcio/ds41-fast/issues/18)).

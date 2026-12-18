@@ -47,10 +47,12 @@ bool Ds41Tp4Runtime::run_engram_layer(
             : ((layer_id == ds41::kEngramLayers[1]) ? 2u : 0u);
         if ((prestaged_engram_mask_ & bit) == 0u) return true;
         __nv_bfloat16* d_rows_src = (layer_id == ds41::kEngramLayers[1]) ? d_engram_rows_l14_ : d_engram_rows_;
-        if (!run_engram_wkv_proj(d_rows_src, lw.engram.wkv, M, /*sp_active=*/false, err_out)) {
+        // Bit 0x40: layer 14 was projected ahead on the side stream (joined before this segment).
+        const bool ahead = layer_id == ds41::kEngramLayers[1] && (prestaged_engram_mask_ & 0x40u) != 0u;
+        if (!ahead && !run_engram_wkv_proj(d_rows_src, lw.engram.wkv, M, /*sp_active=*/false, err_out)) {
             return false;
         }
-        launch_gate(d_h4, d_engram_kv_, M, nullptr, nullptr);
+        launch_gate(d_h4, ahead ? d_engram_kv_l14_ : d_engram_kv_, M, nullptr, nullptr);
         return check_cuda(cudaGetLastError(), "run_engram_layer_prestaged", err_out);
     }
 

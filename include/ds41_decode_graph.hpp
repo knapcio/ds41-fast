@@ -252,7 +252,8 @@ inline DecodeGraphKey make_decode_graph_segment_key(
         k.skip_target_sample = 0u;
         k.short_idx_skip     = static_cast<uint8_t>((base_key.short_idx_skip & 0x01u) | attn_split_bits); // SegB (L1..L13) has only ratio-2 indexers (L2, L8)
     } else if (segment == kDecodeGraphSegmentC) {
-        k.engram_mask        = static_cast<uint8_t>(engram_bits & 0x02u);
+        // 0x40: layer 14's projection ran ahead on a side stream (DS41_EARLY_WORK), the graph has the gate only.
+        k.engram_mask        = static_cast<uint8_t>(engram_bits & 0x42u);
     } else {
         k.engram_mask        = engram_bits;
     }

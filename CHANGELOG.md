@@ -100,6 +100,8 @@ Output hashes were identical (189/189 requests). Streams that start together gai
 
 ### Prefix Cache
 
+This work started from a user report about caching of large prompts.
+
 - **A cancelled request keeps its cache (`DS41_PREFIX_CANCEL_PARK`, default `1`).** After a stop, disconnect or timeout, the conversation's cached prefix stays available. A cancelled cold prefill keeps the chunks it finished, so a retry resumes from them.
 - **A cache hit no longer takes the conversation away from others (`DS41_PREFIX_SHARE`, default `1`).** The request runs in a new slot that shares the cached pages, so retries, side requests and concurrent requests over one prefix all hit.
 - **Limits:** up to `DS41_PREFIX_CHAIN_MAX` (`4`) cached states per conversation and `DS41_PREFIX_CKPT_HOST_MIB` (`256`) of host memory per rank for checkpoints. Under memory pressure the least recently used conversation is evicted first.
@@ -121,7 +123,25 @@ Output hashes were identical (189/189 requests). Streams that start together gai
 - Only prefetch hints are issued: no store, no change to any compute kernel's inputs, and no collective added, removed, reordered or resized. Output is therefore bit-identical, and the settings are not part of the startup agreement. Set `DS41_L2PF_WINDOWS=0 DS41_ATTN_WINDOW_L2PF=0` to restore v0.7.8. Init prints the effective mask and budget on every rank.
 - `DS41_RING_WAIT_L2PF_SKIP_WHEN_MHC_DEFERRED=1` no longer skips the prefetch in a window whose mHC projection runs on the side stream (decode, or prefill with `DS41_MHC_SIDE_STREAM_PREFILL=1`).
 
-Three A/B/B/A windows on 4 nodes with the production configuration, against v0.7.8 or the same build with the prefetch off:
+- **Early decode work (`DS41_EARLY_WORK`, default `15`):** parts of a decode step start before the critical path needs them. Kernels and inputs are the same, so output is bit-identical.
+  - Layer 14's Engram projection runs on a side stream during layers 1–13, and its all-gather uses the host links (bit `1`, steps of at most 16 rows).
+  - The DSpark window entries of all verify rows are computed right behind the verify pass, while the host accepts; the commit only copies the accepted ones (bit `2`, steps of at most 16 rows).
+  - Weights that are read next are prefetched into L2 while the GPU waits for layer 1's Engram rows (bit `4`) and between the draft and the verify pass (bit `8`).
+  - `0` turns it off. Bits `1` and `2` move collectives, so all ranks must use the same value (checked at startup). See [tuning.md](docs/tuning.md#decode-kernel--pipeline-defaults).
+
+Measured on 4 nodes with the production configuration and a GLP vector, v0.7.9 without early decode work against v0.7.9:
+
+| Workload | Without | v0.7.9 | Change |
+| :--- | ---: | ---: | ---: |
+| Python, T=0, 1 stream | 144.2&nbsp;tok/s | 146.2&nbsp;tok/s | +1.3% |
+| Korean prose, T=0.7, 1 stream | 75.4&nbsp;tok/s | 75.8&nbsp;tok/s | +0.5% |
+| Proof, T=1 with thinking, 1 stream | 88.9&nbsp;tok/s | 89.9&nbsp;tok/s | +1.1% |
+| 4 streams, starting 0.7&nbsp;s apart | 175.4&nbsp;tok/s | 177.5&nbsp;tok/s | +1.2% |
+| 16 streams, starting 0.7&nbsp;s apart | 305.9&nbsp;tok/s | 307.4&nbsp;tok/s | +0.5% |
+
+A single stream gains 1.0% on average (A/B/B/A). Two runs of the same build differ by 0.74%, so the gain is small but above the spread. The results with 4 and 16 streams are one run per build, so they only show that nothing got slower. Output hashes were identical in every run, also with `DS41_EARLY_WORK=0` and `15` on the same build.
+
+The L2 prefetch was measured earlier, without early decode work. Three A/B/B/A windows on 4 nodes with the production configuration, against v0.7.8 or the same build with the prefetch off:
 
 | Workload | Off | v0.7.9 | Change |
 | :--- | ---: | ---: | ---: |
@@ -133,11 +153,15 @@ The gain is close to the run-to-run spread: in one of the three windows Python w
 
 ### Documentation
 
+- [Switchless ring](docs/switchless-ring.md#cable-and-address-plan): the address plan was wrong. Each cable needs **two** subnets, one per PCIe function of the port. With the old plan, only one function per port had an address, which is about half of the link rate. If you set up a ring from it, please check yours.
+- **Builds behind the README figures:** the concurrency, long-context, prefix-caching and prefix-resume tables were measured on the final v0.7.9 build. The single-stream `speedbench` table, `sparkDash` prefill, RealMark, qeval and the live checks come from a release candidate without the Engram fix, the prefix-cache changes, the two concurrency defaults and early decode work. Early decode work adds about 1% to a single stream, so the candidate's single-stream figures should be slightly low.
+- The README's 16K and 64K decode figures are now the mean of 3 documents. Before, they came from one document, measured with v0.6.0 (99.0 and 100.1&nbsp;tok/s). On that same document v0.7.9 gives 97.0 and 107.7&nbsp;tok/s.
 - [quality.md](docs/quality.md#2-reference-parity) now states that sparse-attention index scores are ranked in FP32, while the official `inference/model.py` ranks them in BF16. The engine has not changed here.
 
 ### Tests
 
 - New host tests: `test_engram_sp_dedup_host`, `test_prefix_gate_host`, `test_prefix_share_host`, `test_prefix_cancel_park_host` and `test_prefill_thresholds_host`. `make test-prefill-m-invariance-gpu` compares chunk layouts with four in-process ranks on one GB10. `test_default_flags_parity_host` checks the new decode defaults in both places that use them.
+- `test_early_work_host` covers the mask, row limits and commit bookkeeping of early decode work. `make test-early-work-gpu` compares it bit for bit with the serial order on one GB10.
 - `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
 
 ## v0.7.8 — 2026-12-18

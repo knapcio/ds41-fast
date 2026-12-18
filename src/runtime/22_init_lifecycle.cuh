@@ -667,6 +667,10 @@ bool Ds41Tp4Runtime::init(
                      ds41::l2pf_windows::recognised(l2pf_env) ? "" : " WARNING: DS41_L2PF_WINDOWS value not recognised, off",
                      cap != cap_env ? " WARNING: DS41_ATTN_L2PF_MB clamped to the 48 us window budget" : "");
     }
+    if (!init_early_work(err_out)) {
+        destroy();
+        return false;
+    }
     if (!mhc_onthefly_fp32_ && (H & 63) == 0) {
         const size_t hilo_bytes = static_cast<size_t>(24) * 4 * H * 3 * sizeof(__nv_bfloat16);
         for (int L = cfg_.start_layer; L < cfg_.end_layer && L < kNumLayers; ++L) {
@@ -2022,6 +2026,7 @@ void Ds41Tp4Runtime::destroy() {
     destroy_ev(ev_hfd_upd_done_);
     destroy_pb_cert_head();
     clear_glp();
+    destroy_early_work();
     if (s_mhc_)  { (void)cudaStreamSynchronize(s_mhc_); cudaStreamDestroy(s_mhc_); s_mhc_ = nullptr; }
     mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
     mhc_core_fork_task_ = nullptr;

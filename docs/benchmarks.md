@@ -4,6 +4,42 @@ We strictly separate **live hardware measurements** (executed on real Blackwell 
 
 ---
 
+## Release measurements: method and details
+
+These are the details behind the [README tables](../README.md#-performance). The numbered sections below are older kernel and simulator results.
+
+Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example configuration](../scripts/cluster.conf.example), no GLP vector and profiling off, on 2026-12-18. The [changelog](../CHANGELOG.md#documentation) lists the build behind each table. `speedbench`, `sparkDash` and cold long-context figures use `DS41_PREFIX_PARK=0`, so every prompt is a cold prefill.
+
+**speedbench quick** (`speedbench run --mode quick`, 30 prompts × 3 seeds, `T=1.0`, `top_p=1.0`, thinking on):
+
+| Category | Prompts | Geomean | tok/step |
+| :--- | ---: | ---: | ---: |
+| **ALL** | **30** | **94.4&nbsp;tok/s** | **2.89** |
+| Agentic | 4 | 113.3&nbsp;tok/s | 3.84 |
+| Structured | 4 | 103.9&nbsp;tok/s | 3.46 |
+| Code | 6 | 104.3&nbsp;tok/s | 3.57 |
+| Long context | 4 | 92.0&nbsp;tok/s | 2.89 |
+| Multilingual | 4 | 83.0&nbsp;tok/s | 2.39 |
+| Prose | 8 | 82.4&nbsp;tok/s | 2.41 |
+
+All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-call spikes). Median is 92.2&nbsp;tok/s, aggregate 92.6&nbsp;tok/s and median TTFT 117.0&nbsp;ms. Both sentinels were byte-identical, with -0.436% drift. Tool calls stream live: `agentic-01` runs at 136–189&nbsp;tok/s with about 500&nbsp;ms TTFT.
+
+**sparkDash decode** uses prose, `temperature=1.0`, thinking on and `max_tokens=400`. A 10-run `×1` stability check with the same settings gave 89.3&nbsp;tok/s median (89.8&nbsp;tok/s mean, range `85.6–95.2`) and 126&nbsp;ms median TTFT.
+
+**sparkDash prefill** uses cold, unique prompts and no GLP vector. The rate is tokens / (TTFT − overhead): `sparkDash` subtracts the time to first token of a 16-token prompt (100.9&nbsp;ms in this run). The TTFT column is the full measured time. With a GLP vector, prefill usually takes another path and the rates differ. The README rounds these rates to whole tok/s.
+
+| Context | Prefill | TTFT | Tokens |
+| :--- | ---: | ---: | ---: |
+| 4K | 9,913.3&nbsp;tok/s | 516&nbsp;ms | 4,117 |
+| 8K | 13,910.2&nbsp;tok/s | 691&nbsp;ms | 8,212 |
+| 16K | 14,912.5&nbsp;tok/s | 1.20&nbsp;s | 16,406 |
+| 32K | 15,370.2&nbsp;tok/s | 2.23&nbsp;s | 32,787 |
+| 64K | 15,732.8&nbsp;tok/s | 4.27&nbsp;s | 65,552 |
+| 128K | 15,724.9&nbsp;tok/s | 8.44&nbsp;s | 131,092 |
+| 256K | 15,473.3&nbsp;tok/s | 17.04&nbsp;s | 262,163 |
+
+---
+
 ## 1. Live Blackwell GB10 Measurements (`spark-01`, 2026-12-14)
 
 - **Host:** `spark-01` (NVIDIA GB10 `sm_121a`, driver `595.91.07`, CUDA `13.0.88`, 121 GiB LPDDR5X, idle system)

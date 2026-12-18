@@ -1668,6 +1668,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             if (!check_cuda(cudaMemcpyAsync(h_top8_out, d_top8_out,
                                             (static_cast<size_t>(B) * K + y_count) * sizeof(*h_top8_out),
                                             cudaMemcpyDeviceToHost, stream_), "D2H dspark top8 full", err_out) ||
+                !start_seam_prefetch(err_out) || // layer 0 weights, while the host plans the verify batch
                 !check_cuda(cudaStreamSynchronize(stream_), "sync dspark top8 full block", err_out)) {
                 return false;
             }

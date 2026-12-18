@@ -42,7 +42,14 @@ Adding `--vision` does not change this. It binds the 266 vision tensors zero-cop
 
 ## From Hugging Face to the first request
 
-Run the build and deployment blocks in order in one Bash session at the repository root on **rank 0**. Start with empty model and pack directories for a new revision. Use the same software stack on all four nodes. Set up noninteractive SSH from rank 0 to all four aliases, including itself. The examples use `spark-01` through `spark-04` in rank order.
+Clone the repository on **rank 0**, then run the build and deployment blocks in order in one Bash session at the repository root:
+
+```bash
+git clone https://github.com/knapcio/ds41-fast.git
+cd ds41-fast
+```
+
+Start with empty model and pack directories for a new revision. Use the same software stack on all four nodes. Set up noninteractive SSH from rank 0 to all four aliases, including itself. The examples use `spark-01` through `spark-04` in rank order.
 
 Budget about **510 GB** for 48 source shards. Allow another **600 GB** for all four packs and auxiliary tables on rank 0, plus **150 GB** on each worker for its share. These are planning allowances. Check actual disk use before distributing.
 
@@ -176,13 +183,26 @@ Verified on four Sparks with prefix caching on and `BINV=1`:
 
 | Check | Result |
 | :--- | :--- |
-| Exactness | Identical output to cold runs in 182 comparisons on a release candidate with a GLP vector loaded (cancel, retry, side request, edit, concurrent and random cases), under the [exactness rule](#exactness-rule). Without a GLP vector: TODO(final build). |
-| Speedup | See the [timings](../README.md#multi-turn-prefix-caching) |
+| Exactness | Identical output in all 242 comparisons for each of two cache settings (the defaults, and `DS41_PREFIX_SHARE=0`), with a GLP vector loaded: cancel, retry, side request, edit, resume, concurrent and random cases, and prompts at the chunk sizes of the Engram fix, under the [exactness rule](#exactness-rule). The reference is the same build with prefix caching and Engram deduplication off (`DS41_PREFIX_PARK=0`, `DS41_ENGRAM_DEDUP_P24D=0`), so every prompt is a cold prefill. Measured on a release candidate with the same prefix-cache code. Without a GLP vector: identical output in all 158 comparisons of a smaller set (no random or resume cases), against the same kind of reference. Both were measured for v0.7.9 |
+| Speedup | See the [README timings](../README.md#multi-turn-prefix-caching) and [more timings](#more-timings) |
 | `qualify` | PASS: 8/8 at T=0, 8/8 and solo=C8 at T=1.0 |
 | Needle retrieval | PASS at 118K and 460K |
 | C64 isolation | 64/64, 0 cross-leaks |
 | Free RAM per node | 5.05–6.17&nbsp;GiB |
 | RDMA counters | `packet_seq_err` `delta=0` on 16/16 |
+
+Prefix resume is the part of caching that handles a prompt which diverges from a cached one before its checkpoints, such as an edited tail of a long document or a new question after a shared document. It recomputes only the rows whose state depends on the change. `DS41_PREFIX_RESUME=1` is the conservative variant: it replays whole prefill chunks, so it is slower.
+
+### More timings
+
+Time to first token, for cases that the README table leaves out. The document case is one run, the others are the median of 3 runs. The cold runs use `DS41_PREFIX_PARK=0`.
+
+| Prompt | Cold | Cached | Speedup |
+| :--- | ---: | ---: | ---: |
+| 18K, same prompt again | 1,442&nbsp;ms | 10.2&nbsp;ms | 141.4× |
+| 20K + 282 new tokens | 1,631&nbsp;ms | 997&nbsp;ms | 1.6× |
+| 64K + 6,021 new tokens | 4,733&nbsp;ms | 651&nbsp;ms | 7.3× |
+| 17K document, new question | 1.40&nbsp;s | 0.77&nbsp;s | 1.8× |
 
 ### Exactness rule
 
@@ -336,6 +356,7 @@ The launcher compares SHA-256 digests of the executable, library, pack manifest 
 Inspect all four logs before collecting results.
 
 ```bash
+hosts=(spark-01 spark-02 spark-03 spark-04)
 for r in 0 1 2 3; do
   ssh "${hosts[r]}" "grep -E 'attached Engram|Engram runtime ready|max_prefill_chunk|READY engine' .cache/ds41-fast-cluster/rank$r.log"
 done
@@ -378,6 +399,8 @@ The launcher defaults to a preflight and watchdog floor of 3072 MiB available RA
 Run on rank 0 with profiling disabled and no other clients. Keep the four SSH targets in the command so the suite checks RDMA counters. Use the fixed-seed harness for C1. The full suite measures C2, C4, C8, C16, C32 and C64 decode, cold prefill and long-context decode. Use `--concurrencies 32,64` to limit the concurrent decode sweep to those two levels.
 
 ```bash
+hosts=(spark-01 spark-02 spark-03 spark-04)
+mkdir -p receipts
 rdma_hosts=$(IFS=,; echo "${hosts[*]}")
 python3 tools/bench_full_suite.py --mode qualify --check-rdma-hosts "$rdma_hosts" \
   --output-json receipts/qualify.json

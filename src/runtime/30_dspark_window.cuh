@@ -296,39 +296,24 @@ bool Ds41Tp4Runtime::defer_dspark_window_from_batch(
     return true;
 }
 
-bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
-    const __nv_bfloat16* d_taps,
-    const int32_t* h_slot_ids,
-    const int32_t* h_positions,
-    int count,
-    std::string* err_out
+bool Ds41Tp4Runtime::dspark_seed_fp4_main() const noexcept {
+    return ds41::dspark_diet_p20a::env_dspark_dense_fp4() &&
+           dspark_dense_fp4_ready_ &&
+           dspark_main_proj_fp4_.valid() &&
+           dspark_main_proj_fp4_.rows == kHiddenSize &&
+           dspark_main_proj_fp4_.cols == weights_->dspark().num_taps * kHiddenSize;
+}
+
+// Taps -> main_proj (sharded) -> main_norm -> MXFP8, the part of the seed shared by all layers.
+bool Ds41Tp4Runtime::project_dspark_seed_main(
+    const __nv_bfloat16* d_taps, int count, std::string* err_out
 ) {
-    if (!has_dspark() || count <= 0) return true;
-    if (!d_taps || !h_slot_ids || !h_positions || count > kSwaWindow) {
-        if (err_out) *err_out = "Invalid arguments in seed_dspark_window_from_taps_dev";
-        return false;
-    }
     const auto& dsp = weights_->dspark();
     const int H = kHiddenSize;
     const int tap_dim = dsp.num_taps * H;
-    const float* freqs32 = d_rope_freqs_; // DSparkAttention uses standard theta=10000 RoPE (no YaRN)
-
-    if (!check_cuda(cudaMemcpyAsync(d_dspark_seed_slot_, h_slot_ids,
-                                    static_cast<size_t>(count) * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, stream_), "H2D dspark seed_slot", err_out) ||
-        !check_cuda(cudaMemcpyAsync(d_dspark_seed_pos_, h_positions,
-                                    static_cast<size_t>(count) * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, stream_), "H2D dspark seed_pos", err_out)) {
-        return false;
-    }
 
     // 1. Batched main_proj + main_norm ONCE across all `count` rows (`[count, 15360] -> [count, 5120]`)
-    const bool use_fp4_main =
-        ds41::dspark_diet_p20a::env_dspark_dense_fp4() &&
-        dspark_dense_fp4_ready_ &&
-        dspark_main_proj_fp4_.valid() &&
-        dspark_main_proj_fp4_.rows == H &&
-        dspark_main_proj_fp4_.cols == tap_dim;
+    const bool use_fp4_main = dspark_seed_fp4_main();
     const bool use_shard_main =
         d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && count <= sharded_max_m_ &&
         ds41::sharded::should_shard_main_proj(
@@ -381,17 +366,51 @@ bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
         // 2. Quantize `main_x` ONCE to MXFP8 and compute `main_kv` for all 3 MTP layers -> fused norm+RoPE+qdq+scatter!
         launch_act_quant_mxfp8(d_dspark_seed_x_, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, count, H, stream_);
     }
+    return check_cuda(cudaGetLastError(), "project_dspark_seed_main", err_out);
+}
+
+void Ds41Tp4Runtime::launch_dspark_seed_wkv(int m, int count, __nv_bfloat16* d_kv_out) {
+    const DsparkLayerWeights& lw = weights_->dspark().layers[m];
+    const bool use_fp4_main = dspark_seed_fp4_main();
+    if (use_fp4_main && dspark_layers_fp4_[static_cast<size_t>(m)].wkv.valid()) {
+        ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
+            d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
+            dspark_layers_fp4_[static_cast<size_t>(m)].wkv,
+            d_kv_out, count, kHeadDim, kHiddenSize, 0, 0, stream_);
+    } else {
+        launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
+                                   lw.wkv, d_kv_out, true, count, kHeadDim, kHiddenSize, 0, 0, stream_);
+    }
+}
+
+bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
+    const __nv_bfloat16* d_taps,
+    const int32_t* h_slot_ids,
+    const int32_t* h_positions,
+    int count,
+    std::string* err_out
+) {
+    if (!has_dspark() || count <= 0) return true;
+    if (!d_taps || !h_slot_ids || !h_positions || count > kSwaWindow) {
+        if (err_out) *err_out = "Invalid arguments in seed_dspark_window_from_taps_dev";
+        return false;
+    }
+    const auto& dsp = weights_->dspark();
+    const float* freqs32 = d_rope_freqs_; // DSparkAttention uses standard theta=10000 RoPE (no YaRN)
+
+    if (!check_cuda(cudaMemcpyAsync(d_dspark_seed_slot_, h_slot_ids,
+                                    static_cast<size_t>(count) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_), "H2D dspark seed_slot", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_dspark_seed_pos_, h_positions,
+                                    static_cast<size_t>(count) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_), "H2D dspark seed_pos", err_out)) {
+        return false;
+    }
+
+    if (!project_dspark_seed_main(d_taps, count, err_out)) return false;
     for (int m = 0; m < dsp.num_layers; ++m) {
         const DsparkLayerWeights& lw = dsp.layers[m];
-        if (use_fp4_main && dspark_layers_fp4_[static_cast<size_t>(m)].wkv.valid()) {
-            ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
-                d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                dspark_layers_fp4_[static_cast<size_t>(m)].wkv,
-                d_dspark_seed_kv_, count, kHeadDim, H, 0, 0, stream_);
-        } else {
-            launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                                       lw.wkv, d_dspark_seed_kv_, true, count, kHeadDim, H, 0, 0, stream_);
-        }
+        launch_dspark_seed_wkv(m, count, d_dspark_seed_kv_);
         rt_dspark_kv_norm_rope_qdq_scatter_kernel<<<count, 256, 0, stream_>>>(
             d_dspark_seed_kv_, lw.kv_norm.data, lw.kv_norm.dtype,
             d_dspark_seed_pos_, freqs32,
@@ -536,6 +555,11 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch(
         ps->awaiting_commit = false;
         ps->reusable = !ps->current().packet.reason;
         return true;
+    }
+
+    // DS41_EARLY_WORK bit 2: every row of this verify pass is already seeded in the staging buffer.
+    if (staged_seed_.covers(batch_rows, positions, count)) {
+        return commit_staged_seed(slot_ids, batch_rows, positions, count, err_out);
     }
 
     // Pass 17F.2: Defer commit into the next DSpark full CUDA Graph prologue (ZERO ungraphed launches!).
@@ -1233,6 +1257,7 @@ bool Ds41Tp4Runtime::ensure_dspark_dense_fp4(std::string* err_out) {
 void Ds41Tp4Runtime::invalidate_dspark_full_graphs() noexcept {
     dspark_full_graphs_.clear();
     ++dspark_scratch_gen_;
+    clear_seed_graphs();
 }
 
 void Ds41Tp4Runtime::invalidate_dspark_body_graphs() noexcept {

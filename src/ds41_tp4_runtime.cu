@@ -126,5 +126,6 @@ namespace {
 #include "runtime/34_eagle3.cuh"
 #include "runtime/35_slot_state.cuh"
 #include "runtime/36_debug.cuh"
+#include "runtime/37_early_work.cuh"
 #undef DS41_TP4_RUNTIME_TU
 } // namespace ds41::runtime
