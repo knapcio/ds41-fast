@@ -57,7 +57,8 @@ __device__ __forceinline__ void wait_prefetch_warps_with_cursor(
 }
 
 // One CTA, 7 warps. Each warp issues one 4 KiB bulk hint per iteration, paced.
-__global__ void l2pf_post_kernel(
+// Internal linkage: the engine and the runtime TU both include this header.
+static __global__ void l2pf_post_kernel(
     const __grid_constant__ PostSpans s, const PostCursor* __restrict__ cur, uint32_t budget_ns, uint32_t iter_ns
 ) {
     const uint32_t w = threadIdx.x >> 5, lane = threadIdx.x & 31u;
