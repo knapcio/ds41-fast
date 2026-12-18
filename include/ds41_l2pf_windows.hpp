@@ -25,8 +25,8 @@
 //  16  W1  post-arrival continuation, decode rows 17..32: when the 2-wave MoE
 //          AllReduce lands, a side-stream kernel (ds41_l2pf_post.cuh) goes on
 //          prefetching the next layer's wq_a / wq_b from exactly where each warp
-//          of the wait kernel stopped, for at most 30 us after the arrival,
-//          while the epilogue leaves DRAM mostly idle. The idea is MiaAI-Lab's
+//          of the wait kernel stopped, for at most 60 us after the arrival:
+//          the epilogue, the small wq_a/wkv read and the q AllGather wait. The idea is MiaAI-Lab's
 //          (fab1e46, `p4=16`: 16 us of gate/shared weights after the attention
 //          AllReduce). On GB10 that window measured no net gain for our kernels;
 //          the MoE window does, because wq_b is a pure DRAM-bound read.
@@ -66,7 +66,9 @@ inline constexpr int    kAttnArMaxM    = 42;
 inline constexpr int    kW1QkvMaxM     = 8;
 inline constexpr int    kW1PostMinM    = 17;
 inline constexpr int    kW1PostMaxM    = 32;
-inline constexpr unsigned kPostBudgetNs = 30000u; // from the arrival, absolute
+// From the arrival, absolute. GB10, us per layer over 12 (M, wait) cells x 2 runs: 16 us +0.5,
+// 30 us -1.3, 45 us -4.8, 60 us -5.4, 80 us -6.3 (tests/test_l2pf_post_gpu.cu).
+inline constexpr unsigned kPostBudgetNs = 60000u;
 inline constexpr unsigned kPostIterNs   = 287u;   // 7 x 4 KiB per iteration: 100 GB/s
 inline constexpr size_t kSpanCapBytes  = 8u * 1024u * 1024u; // == kGpuDirectRingWaitL2PfMaxBytes
 
