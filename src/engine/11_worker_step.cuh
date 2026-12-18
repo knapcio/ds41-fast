@@ -508,7 +508,7 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                     }
                     if (contig) {
                         pp_ma = ExternalEngramStore::prefetch_split(
-                            M, engine->tp4_runtime.glp_blocks_pingpong() || expected_vis_seq != 0u);
+                            M, M < engine->tp4_runtime.pingpong_min_rows() || expected_vis_seq != 0u);
                     }
                 }
                 engine->engram_store.start_prefetch_for_batch(

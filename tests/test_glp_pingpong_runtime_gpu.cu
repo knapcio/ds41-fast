@@ -120,13 +120,29 @@ int main(int argc, char** argv) {
     report("GLP vs no GLP (steering must act)", diff(stock, cold), stock, cold, 0);
     const EndState again = run(rig, {P}, "GLP cold repeat");
     report("GLP cold repeat", diff(cold, again), cold, again, 1);
-    // Chunks below all have at least kKernelClassMinRows rows.
-    const int mid = P - 6146, tail = P - 4096; // continuation in Mode 1; smallest admitted chunk
+    // Chunks below all have at least 7,168 rows, the ping-pong minimum with GLP.
+    for (auto& rt : rig.rts) CHECK_TRUE(rt.pingpong_min_rows() == 7168, "GLP ping-pong minimum");
+    const int mid = P - 8706, tail = P - 7168; // continuation in Mode 4; smallest ping-pong chunk with GLP
     for (const auto& ends : {std::vector<int>{mid, P}, std::vector<int>{tail, P}, std::vector<int>{mid, -(mid / 128 * 128 - 3200), P},
                              std::vector<int>{tail, -(tail / 128 * 128 - 4096), P}}) {
         const EndState t = run(rig, ends, "GLP turns");
         require_path(rig, true, "GLP turns");
         report(ends.size() == 3 ? "GLP resume vs cold" : "GLP continuation vs cold", diff(cold, t), cold, t, 1);
+    }
+
+    // Last chunk below the minimum: cold runs it in single-batch, and so must a resumed turn. The resume
+    // restarts in the first 16K chunk with 7,168 rows or more, then repeats the cold run's last chunk.
+    {
+        const int Q = 16384 + 6002;
+        const EndState c = run(rig, {Q}, "GLP cold, short last chunk");
+        require_path(rig, false, "short last chunk");
+        const EndState t = run(rig, {Q - 400, -(16384 - 7168), Q}, "GLP turns");
+        report("GLP resume vs cold, short last chunk", diff(c, t), c, t, 1);
+    }
+    // Reported: the class bound is needed only if a chunk that crosses it changes the state.
+    {
+        const EndState t = run(rig, {P - 6146, P}, "GLP turns across the bound");
+        report("GLP 6,146-row single-batch chunk vs cold ping-pong", diff(cold, t), cold, t, -1);
     }
 
     setenv("DS41_PREFILL_PINGPONG", "0", 1);

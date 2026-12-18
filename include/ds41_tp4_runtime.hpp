@@ -1986,7 +1986,8 @@ public:
     void clear_glp() noexcept;
     bool has_glp() const noexcept { return glp_enabled_; }
     bool glp_active() const noexcept { return glp_enabled_ && glp_alpha_ != 0.0f && glp_steered_count_ > 0; }
-    bool glp_blocks_pingpong() const noexcept {
+    // True when GLP steers a layer of the ping-pong range (the range ends at 20 with CED).
+    bool glp_steers_pingpong_range() const noexcept {
         if (!glp_active()) return false;
         const char* e = std::getenv("DS41_CED_PREFILL");
         const bool ced_on = (!e || e[0] == '\0') ? true : (std::atoi(e) != 0);
@@ -1997,9 +1998,19 @@ public:
                                            ? dspark_tap_layers_[0]
                                            : cfg_.end_layer);
         for (int L = cfg_.start_layer; L < pp_end; ++L) {
-            if (glp_layer_blocks_pingpong(L)) return true;
+            if (glp_layer_active(L)) return true;
         }
         return false;
+    }
+    // Every steered layer has the same hook, so one steered layer decides for the whole range.
+    bool glp_blocks_pingpong() const noexcept {
+        return ds41::glp::glp_layer_blocks_pingpong(
+            glp_steers_pingpong_range(), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
+    }
+    // Chunks below this row count use single-batch prefill. INT32_MAX: GLP blocks ping-pong altogether.
+    int32_t pingpong_min_rows() const noexcept {
+        if (glp_blocks_pingpong()) return std::numeric_limits<int32_t>::max();
+        return ds41::pingpong::effective_min_rows(glp_steers_pingpong_range());
     }
     float glp_alpha() const noexcept { return glp_alpha_; }
     ds41::GlpHookPoint glp_hook_point() const noexcept { return glp_hook_point_; }
@@ -2645,11 +2656,6 @@ private:
     }
     bool glp_hc_fold_layer_active(int layer_id) const noexcept {
         return glp_layer_active(layer_id) && glp_hook_point_ == ds41::GlpHookPoint::HcFoldPreEngram;
-    }
-    // Single predicate for the ping-pong selection and the Engram prefetch split that must match it.
-    bool glp_layer_blocks_pingpong(int layer_id) const noexcept {
-        return ds41::glp::glp_layer_blocks_pingpong(
-            glp_layer_active(layer_id), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
     }
     const float* glp_layer_dir(int layer_id) const noexcept {
         return d_glp_dirs_ + static_cast<size_t>(layer_id) * static_cast<size_t>(kHiddenSize);
