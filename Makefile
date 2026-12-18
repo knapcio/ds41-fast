@@ -427,7 +427,7 @@ $(BUILD)/test_p41a_ring_wait_host: tests/test_p41a_ring_wait_host.cpp include/ds
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_p41a_ring_wait_host
-$(BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l2pf_windows.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l2pf_windows.hpp include/ds41_router_l2_prefetch.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_l2pf_windows_host
@@ -662,7 +662,7 @@ $(ASAN_BUILD)/test_prefix_resume_host: tests/test_prefix_resume_host.cpp include
 $(ASAN_BUILD)/test_pass5c_spec_and_park: tests/test_pass5c_spec_and_park.cpp include/ds41_spec.hpp include/ds41_fast.h include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_pass5c_spec_and_park.cpp -o $@
 
-$(ASAN_BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l2pf_windows.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l2pf_windows.hpp include/ds41_router_l2_prefetch.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_l2pf_windows_host.cpp -o $@
 
 $(ASAN_BUILD)/test_mhc_side_stream_host: tests/test_mhc_side_stream_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(ASAN_BUILD)

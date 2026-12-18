@@ -150,6 +150,34 @@ inline uint32_t env_attn_l2pf_pace_ns() noexcept {
     return static_cast<uint32_t>(ns);
 }
 
+// Upper bound on how long the attention-core prefetch may keep `s_aux_` busy. The shared
+// expert's W2 is queued on `s_aux_` later in the same layer (after wo_a/wo_b and the attention
+// AllReduce, >= ~80 us at C1), so the prefetch must finish well before. Nominal duration:
+//   paced:   ceil(lines / (CTAS * 128)) * PACE_NS      (lines = bytes / 128)
+//   unpaced: bytes / 200 GB/s                          (DRAM-bound issue)
+// The default 2 MiB / 1 CTA / 128 ns is 16.4 us; the cap trims only larger configurations.
+inline constexpr uint64_t kAttnL2pfMaxNs       = 48000u;
+inline constexpr double   kAttnL2pfUnpacedGbps = 200.0;
+
+inline constexpr uint64_t attn_l2pf_nominal_ns(size_t bytes, int ctas, uint32_t pace_ns) noexcept {
+    const uint64_t lines   = (static_cast<uint64_t>(bytes) + 127u) >> 7;
+    const uint64_t threads = static_cast<uint64_t>(ctas < 1 ? 1 : ctas) * 128u;
+    return pace_ns > 0u
+        ? ((lines + threads - 1u) / threads) * static_cast<uint64_t>(pace_ns)
+        : static_cast<uint64_t>(static_cast<double>(bytes) / kAttnL2pfUnpacedGbps);
+}
+
+// Largest 128 B-aligned cap <= `cap_bytes` whose nominal duration is <= kAttnL2pfMaxNs.
+inline constexpr size_t clamp_attn_l2pf_cap_bytes(size_t cap_bytes, int ctas, uint32_t pace_ns) noexcept {
+    if (attn_l2pf_nominal_ns(cap_bytes, ctas, pace_ns) <= kAttnL2pfMaxNs) return cap_bytes;
+    const uint64_t threads = static_cast<uint64_t>(ctas < 1 ? 1 : ctas) * 128u;
+    const uint64_t max_bytes = pace_ns > 0u
+        ? (kAttnL2pfMaxNs / pace_ns) * threads * 128u
+        : static_cast<uint64_t>(static_cast<double>(kAttnL2pfMaxNs) * kAttnL2pfUnpacedGbps);
+    const uint64_t capped = max_bytes < cap_bytes ? max_bytes : cap_bytes;
+    return static_cast<size_t>(capped) & ~static_cast<size_t>(127u);
+}
+
 // Pass 20D-1: Certified 0-ULP INT8 Router (opt-in via DS41_CERT_INT8_ROUTER=1;
 // default OFF after live 4-Spark A/B task-10158 lifted C1_prose & C2)
 inline bool env_cert_int8_router() noexcept {
@@ -198,6 +226,13 @@ DS41_P20BD_HD Z2bBulkSpan plan_z2b_bulk_span(uintptr_t base, size_t bytes) noexc
     const size_t prefix = (16u - (base & 15u)) & 15u;
     if (bytes <= prefix) return {};
     return {prefix, (bytes - prefix) & ~size_t{15}};
+}
+
+// cp.async.bulk.prefetch.L2 needs a 16-byte aligned address and a size that is a non-zero
+// multiple of 16; PTX does not promise that a misaligned or out-of-bounds hint is a no-op.
+// The planner above guarantees both for every chunk; the kernel re-checks with this.
+DS41_P20BD_HD bool z2b_bulk_chunk_ok(uintptr_t addr, uint32_t bytes) noexcept {
+    return bytes != 0u && ((addr | static_cast<uintptr_t>(bytes)) & 15u) == 0u;
 }
 
 struct AttnWindowL2pfPlan {

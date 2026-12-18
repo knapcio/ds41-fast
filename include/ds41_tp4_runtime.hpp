@@ -2192,6 +2192,10 @@ private:
         bool* direct_mr_armed_out = nullptr,
         bool* direct_mr_use_rsag_out = nullptr
     );
+    // DS41_L2PF_WINDOWS: true iff `run_attention_sublayer(layer_id, M)` (decode, M_q == M, no SP)
+    // will take the Direct-MR post-norm q AllGather and attach the bit-1 wq_b prefetch (W2).
+    // Mirrors that branch's predicate; used by W1 (bit 8) to keep the wq_b span otherwise.
+    bool l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int M) const;
     bool run_moe_sublayer(
         int layer_id,
         int M,

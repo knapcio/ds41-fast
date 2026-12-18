@@ -87,6 +87,7 @@ void p20b_attn_window_l2pf_kernel(
             for (size_t i = start; i < span.chunk_count(); i += grid_lines) {
                 const uint32_t bytes = span.chunk_bytes(i);
                 const auto* src = base + span.offset + i * kZ2bBulkChunkBytes;
+                if (!z2b_bulk_chunk_ok(reinterpret_cast<uintptr_t>(src), bytes)) continue;  // never true
                 if (evict_normal) {
                     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
                                  :: "l"(src), "r"(bytes) : "memory");

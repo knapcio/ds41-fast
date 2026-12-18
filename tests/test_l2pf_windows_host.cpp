@@ -5,6 +5,7 @@
 // The decisions depend only on (mask, M), so they are rank-symmetric.
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_config.h"
+#include "ds41_router_l2_prefetch.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -124,6 +125,60 @@ void test_stale_skip() {
     CHECK(skip_ring_l2pf_for_deferred_mhc(true, true, true, false));
 }
 
+// P2-4: every bulk chunk is 16-byte aligned, a non-zero multiple of 16 and inside the span.
+void test_bulk_chunks() {
+    using namespace ds41::p20bd;
+    size_t checked = 0;
+    for (uintptr_t base = 0x10000; base < 0x10000 + 32; ++base) {
+        for (size_t bytes : {size_t{0}, size_t{1}, size_t{15}, size_t{16}, size_t{17}, size_t{31}, size_t{4095},
+                             kZ2bBulkChunkBytes - 1, kZ2bBulkChunkBytes, kZ2bBulkChunkBytes + 1,
+                             kZ2bBulkChunkBytes + 17, size_t{2} << 20, (size_t{2} << 20) + 7, (size_t{9} << 20) - 3}) {
+            const Z2bBulkSpan sp = plan_z2b_bulk_span(base, bytes);
+            uint64_t sum = 0;
+            for (size_t i = 0; i < sp.chunk_count(); ++i) {
+                const uintptr_t a = base + sp.offset + i * kZ2bBulkChunkBytes;
+                const uint32_t n = sp.chunk_bytes(i);
+                CHECK(z2b_bulk_chunk_ok(a, n));
+                CHECK(a >= base && a + n <= base + bytes);
+                sum += n;
+                ++checked;
+            }
+            CHECK(sum == sp.bytes && sp.bytes % 16 == 0 && sp.bytes + 30 >= bytes);  // loses < 16 B each end
+            CHECK(sp.chunk_bytes(sp.chunk_count()) == 0u);
+        }
+    }
+    CHECK(checked > 1000);
+    CHECK(!z2b_bulk_chunk_ok(0x10, 0) && !z2b_bulk_chunk_ok(0x11, 16) && !z2b_bulk_chunk_ok(0x10, 24));
+    CHECK(!plan_z2b_bulk_span(0, 64).bytes);                  // null base
+    CHECK(!plan_z2b_bulk_span(UINTPTR_MAX - 8, 64).bytes);    // wrap
+}
+
+// P2-2: the attention-core prefetch duration cap.
+void test_attn_l2pf_clamp() {
+    using namespace ds41::p20bd;
+    const size_t MiB = size_t{1} << 20;
+    // The v0.7.9 default (2 MiB, 1 CTA, 128 ns) is 16.4 us and is not touched.
+    CHECK(attn_l2pf_nominal_ns(2 * MiB, 1, 128) == 16384u);
+    CHECK(clamp_attn_l2pf_cap_bytes(2 * MiB, 1, 128) == 2 * MiB);
+    // Unpaced: DRAM-bound estimate. 9 MiB at 200 GB/s = 47.2 us -> kept; 20 MiB -> clamped to 48 us.
+    CHECK(clamp_attn_l2pf_cap_bytes(9 * MiB, 2, 0) == 9 * MiB);
+    const size_t c20 = clamp_attn_l2pf_cap_bytes(20 * MiB, 2, 0);
+    CHECK(c20 < 20 * MiB && c20 % 128 == 0 && attn_l2pf_nominal_ns(c20, 2, 0) <= kAttnL2pfMaxNs);
+    // Slow pace: 20 MiB, 1 CTA, 256 ns = 328 us nominal -> clamped.
+    CHECK(attn_l2pf_nominal_ns(20 * MiB, 1, 256) > kAttnL2pfMaxNs);
+    const size_t c = clamp_attn_l2pf_cap_bytes(20 * MiB, 1, 256);
+    CHECK(c > 0 && c % 128 == 0 && attn_l2pf_nominal_ns(c, 1, 256) <= kAttnL2pfMaxNs);
+    // More CTAs allow more bytes at the same pace.
+    CHECK(clamp_attn_l2pf_cap_bytes(20 * MiB, 4, 256) > c);
+    // Monotone and never above the request.
+    for (int ctas = 1; ctas <= 8; ++ctas)
+        for (uint32_t pace : {0u, 16u, 64u, 128u, 200u, 256u})
+            for (size_t mb = 0; mb <= 20; ++mb) {
+                const size_t r = clamp_attn_l2pf_cap_bytes(mb * MiB, ctas, pace);
+                CHECK(r <= mb * MiB && attn_l2pf_nominal_ns(r, ctas, pace) <= kAttnL2pfMaxNs);
+            }
+}
+
 void test_env_cached() {
     // mask() is read once; it must agree with parse() of the process env.
     CHECK(mask() == parse(std::getenv("DS41_L2PF_WINDOWS")));
@@ -136,11 +191,13 @@ int main() {
     test_wqb_span();
     test_attn_ar_spans();
     test_stale_skip();
+    test_bulk_chunks();
+    test_attn_l2pf_clamp();
     test_env_cached();
     if (g_fail) {
         std::fprintf(stderr, "test_l2pf_windows_host: %d failure(s)\n", g_fail);
         return 1;
     }
-    std::puts("PASS DS41_L2PF_WINDOWS parser, gates, wq_b slice, W4 order, stale-skip fix");
+    std::puts("PASS DS41_L2PF_WINDOWS parser, gates, wq_b slice, W4 order, stale-skip fix, bulk chunks, W3 clamp");
     return 0;
 }

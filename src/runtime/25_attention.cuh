@@ -20,6 +20,51 @@ inline void Ds41Tp4Runtime::stamp_decode(int index) {
     }
 }
 
+bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int M) const {
+    // Keep in sync with `use_shard_qkv`, `p12_shard_qkv_ok`, `p12_qkv_post_norms_ok`,
+    // `use_direct_mr_qkv` and the W2 span choice in run_attention_sublayer below.
+    if (!l2pf_windows::ag_wqb(M) || !env_ring_wait_l2pf()) return false;
+    const int W = weights_->world_size();
+    const int R = weights_->rank();
+    const int H_local = kNumHeads / W;
+    const bool use_shard_qkv =
+        d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
+        ds41::sharded::should_shard_qkv(
+            W, M, kQLoraRank, kHeadDim, static_cast<bool>(comm_.allgather_bf16),
+            comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+    if (!use_shard_qkv) return false;
+    const int qr_local = kQLoraRank / 4;
+    const int kv_local = kHeadDim / 4;
+    const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(qr_local + kv_local);
+    const bool p12_shard_qkv_ok =
+        env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= 128) &&
+        ((qr_local & 7) == 0) && ((kv_local & 7) == 0) && ((kHiddenSize & 31) == 0) &&
+        (lw.wq_a.cols == kHiddenSize) && (lw.wkv.cols == kHiddenSize) &&
+        ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
+    const bool p12_qkv_post_norms_ok =
+        env_decode_fused() && qr_local == 320 && kv_local == 128 &&
+        lw.q_norm.dtype == ds41::pack::DTYPE_BF16;
+    const bool use_direct_mr_qkv =
+        p12_shard_qkv_ok && (W == kWorldSize) &&
+        comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
+        (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
+        (comm_.direct_mr_ring_dev_state != nullptr) &&
+        (d_wormhole_wave_sync_ != nullptr) &&
+        static_cast<bool>(comm_.direct_mr_wait_allgather_bf16) &&
+        (elems_per_rank * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes);
+    if (!use_direct_mr_qkv || !p12_qkv_post_norms_ok) return false;
+    const int wqb_off_pf = lw.attn_sharded_in_pack ? 0 : R * H_local * kHeadDim;
+    const void* zp = nullptr;
+    size_t      zb = 0u;
+    if (z2b_bridge_ && z2b_bridge_->wq_b_prefetch_span(
+            layer_id, M, H_local * kHeadDim, kQLoraRank, wqb_off_pf, zp, zb) && zp != nullptr && zb > 0u) {
+        return true;
+    }
+    return lw.wq_b.valid() && lw.wq_b.cols == kQLoraRank &&
+        l2pf_windows::wq_b_raw_span(lw.wq_b.weight, lw.wq_b.rows, lw.wq_b.cols, wqb_off_pf, H_local * kHeadDim).valid();
+}
+
 bool Ds41Tp4Runtime::run_attention_sublayer(
     int layer_id,
     const int32_t* h_slot_ids,
@@ -1545,7 +1590,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     // The bulk opt-in alone covers only Z2B blobs. Raw FP8 still requires Pass 20B.
     const bool line_l2pf = ds41::p20bd::env_attn_window_l2pf();
     const bool bulk_l2pf = ds41::p20bd::env_z2b_bulk_l2_prefetch();
-    const size_t attn_l2pf_cap = ds41::p20bd::env_attn_l2pf_cap_bytes();
+    // Bounded so a slow pace or a large budget cannot hold s_aux_ past the window (the shared
+    // expert's W2 runs on s_aux_ later in the layer); the default 2 MiB / 1 CTA / 128 ns is below it.
+    const size_t attn_l2pf_cap = ds41::p20bd::clamp_attn_l2pf_cap_bytes(
+        ds41::p20bd::env_attn_l2pf_cap_bytes(), ds41::p20bd::env_attn_l2pf_ctas(),
+        ds41::p20bd::env_attn_l2pf_pace_ns());
     const bool run_attn_window_l2pf = ds41::p20bd::should_launch_attn_window_l2pf(
         line_l2pf || bulk_l2pf,
         force_prefill_kernels, sp_active, use_enc_cqsp64, use_lctx_flash_decode,
@@ -2218,7 +2267,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     // The skip knob is stale once the side stream runs the attention projection (not in this window).
     const bool skip_ring_l2pf_mhc = l2pf_windows::skip_ring_l2pf_for_deferred_mhc(
         env_ring_wait_l2pf_skip_when_mhc_deferred(), mhc_behind_ar_, comm_.ar_overlap_supported,
-        ds41::mhc_behind_ar::side_stream_attn(mhc_side_mode_) && mhc_side_decode_scope_);
+        ds41::mhc_behind_ar::side_stream_attn(mhc_side_mode_) && (mhc_side_decode_scope_ || mhc_side_prefill_));
     if (ring_wait_l2pf_active && !skip_ring_l2pf_mhc && !force_prefill_kernels && M_q <= 42 && W > 1 && lw.shared_w1.valid()) {
         const size_t sh1_bytes = std::min<size_t>(
             static_cast<size_t>(lw.shared_w1.rows) * lw.shared_w1.cols, 8ULL * 1024 * 1024);
@@ -2228,13 +2277,17 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             : 0u;
         // DS41_L2PF_WINDOWS bit 2 (W4): router gate first (the router CTAs are the co-scheduled grid's
         // long pole), then shared_w1. Without the bit, or without a bf16 gate: shared_w1 + shared_w3.
+        // With the certified INT8 router (opt-in) the screen reads the INT8 matrix, not the bf16 gate.
         const bool gate_first = l2pf_windows::attn_ar_gate(M_q) && lw.ffn_gate_weight.valid() &&
             lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16;
-        const size_t gate_bytes = gate_first
-            ? static_cast<size_t>(lw.ffn_gate_weight.rows) * static_cast<size_t>(lw.ffn_gate_weight.cols) * 2u
-            : 0u;
+        const bool cert_screen = gate_first && ds41::p20bd::env_cert_int8_router() &&
+            M_q <= ds41::p20bd::env_cert_int8_router_max_m() && lw.cert_router.valid();
+        const void*  gate_ptr = cert_screen ? static_cast<const void*>(lw.cert_router.w_int8) : lw.ffn_gate_weight.data;
+        const size_t gate_bytes = !gate_first ? 0u
+            : cert_screen ? static_cast<size_t>(lw.cert_router.rows) * static_cast<size_t>(lw.cert_router.cols)
+                          : static_cast<size_t>(lw.ffn_gate_weight.rows) * static_cast<size_t>(lw.ffn_gate_weight.cols) * 2u;
         const auto pf = l2pf_windows::attn_ar_spans(
-            gate_first, lw.ffn_gate_weight.data, gate_bytes,
+            gate_first, gate_ptr, gate_bytes,
             lw.shared_w1.weight, sh1_bytes, sh3_ptr, sh3_bytes);
         comm_.set_next_l2_prefetch(pf.s0.ptr, pf.s0.bytes, pf.s1.ptr, pf.s1.bytes);
     } else if (!ring_wait_l2pf_active && !force_prefill_kernels && M_q <= 16 && env_l2pf() && s_aux_ != nullptr && W > 1 && lw.shared_w1.valid()) {

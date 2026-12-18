@@ -10,6 +10,8 @@
 // 5. W3 hint: the attention-core prefetch kernel with evict_last vs
 //    evict_normal. A later normal-priority prefetch must survive at least as
 //    well after evict_normal lines as after evict_last lines (40 "layers").
+// 6. Bulk (Z2B) path with both hints: misaligned bases and odd sizes (alignment enforced by the
+//    planner + kernel check), graph capture, and the warm effect.
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_router_l2_prefetch_cuda.cuh"
 
@@ -53,6 +55,11 @@ __global__ void land_flags_after(GpuDirectRingControl* ctrl, uint64_t delay_ns, 
 }
 
 __global__ void stamp(uint64_t* out) { *out = gt_ns(); }
+
+__global__ void spin_ns(uint64_t ns) {
+    const uint64_t t0 = gt_ns();
+    while (gt_ns() - t0 < ns) { }
+}
 
 // Mia-style alternative (test only): the prefetch runs on its own stream, polls the same
 // peer flags read-only, and stops on arrival; the main stream keeps the plain 1-warp wait,
@@ -287,6 +294,85 @@ int main() {
                     mean_ms[0] * 1000.f, mean_ms[1] * 1000.f);
         CHECK_CUDA(cudaFree(d_a));
         CHECK_CUDA(cudaFree(d_b));
+    }
+    // 6. Bulk path (Z2B blobs, `cp.async.bulk.prefetch.L2`) with both hints: every base
+    //    misalignment 0..15 and sizes that are not multiples of 16, eager and in a captured graph.
+    //    The planner trims to 16-byte aligned, multiple-of-16 chunks inside the span; the kernel
+    //    re-checks. Then the warm effect of an aligned 2 MiB bulk prefetch on a following read.
+    {
+        const size_t buf_bytes = 4u << 20;
+        uint8_t* d_buf = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_buf, buf_bytes));
+        CHECK_CUDA(cudaMemset(d_buf, 7, buf_bytes));
+        int launches = 0;
+        for (int normal = 0; normal <= 1; ++normal) {
+            for (int mis = 0; mis < 16; ++mis) {
+                for (size_t bytes : {size_t{1}, size_t{15}, size_t{17}, size_t{4095},
+                                     ds41::p20bd::kZ2bBulkChunkBytes + 33, (size_t{2} << 20) - 5}) {
+                    ds41::p20bd::AttnWindowL2pfPlan plan{};
+                    plan.ptr0 = d_buf + 64 + mis;
+                    plan.bytes0 = bytes;
+                    plan.woa_is_z2b = true;
+                    plan.ptr1 = d_buf + (3u << 20) + 16 - mis;
+                    plan.bytes1 = bytes / 3 + 1;
+                    plan.wob_is_z2b = true;
+                    ds41::p20bd::cuda::launch_attn_window_l2pf(plan, 1 + (mis % 3), 0u, s_main, true, normal != 0);
+                    ++launches;
+                }
+            }
+        }
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_CUDA(cudaStreamSynchronize(s_main));
+        {
+            cudaGraph_t g{};
+            cudaGraphExec_t ge{};
+            CHECK_CUDA(cudaStreamBeginCapture(s_main, cudaStreamCaptureModeThreadLocal));
+            for (int normal = 0; normal <= 1; ++normal) {
+                ds41::p20bd::AttnWindowL2pfPlan plan{};
+                plan.ptr0 = d_buf + 5;
+                plan.bytes0 = (size_t{2} << 20) + 3;
+                plan.woa_is_z2b = true;
+                ds41::p20bd::cuda::launch_attn_window_l2pf(plan, 1, 0u, s_main, true, normal != 0);
+            }
+            CHECK_CUDA(cudaStreamEndCapture(s_main, &g));
+            CHECK_CUDA(cudaGraphInstantiate(&ge, g, 0));
+            for (int i = 0; i < 5; ++i) CHECK_CUDA(cudaGraphLaunch(ge, s_main));
+            CHECK_CUDA(cudaStreamSynchronize(s_main));
+            CHECK_CUDA(cudaGraphExecDestroy(ge));
+            CHECK_CUDA(cudaGraphDestroy(g));
+        }
+        std::printf("PASS bulk prefetch (evict_last + evict_normal): %d eager launches over base %% 16 = 0..15 and "
+                    "sizes %% 16 != 0, plus a captured graph x5, no CUDA error\n", launches);
+        const size_t warm_bytes = size_t{2} << 20;
+        float t_ms[3] = {0.f, 0.f, 0.f};  // cold, bulk evict_last, bulk evict_normal
+        for (int mode = 0; mode < 3; ++mode) {
+            std::vector<float> v;
+            for (int rep = 0; rep < 9; ++rep) {
+                flush_l2(big16, big / 16, d_sink, s_main);
+                if (mode) {
+                    ds41::p20bd::AttnWindowL2pfPlan plan{};
+                    plan.ptr0 = d_buf;
+                    plan.bytes0 = warm_bytes;
+                    plan.woa_is_z2b = true;
+                    ds41::p20bd::cuda::launch_attn_window_l2pf(plan, 1, 0u, s_main, true, mode == 2);
+                }
+                spin_ns<<<1, 1, 0, s_main>>>(30000ull);  // 30 us for the hints to land
+                CHECK_CUDA(cudaEventRecord(e0, s_main));
+                stream_read<<<192, 256, 0, s_main>>>(reinterpret_cast<const uint4*>(d_buf), warm_bytes / 16, d_sink);
+                CHECK_CUDA(cudaEventRecord(e1, s_main));
+                CHECK_CUDA(cudaStreamSynchronize(s_main));
+                float ms = 0.f;
+                CHECK_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+                v.push_back(ms);
+            }
+            std::sort(v.begin(), v.end());
+            t_ms[mode] = v[v.size() / 2];
+        }
+        std::printf("bulk 2 MiB read after prefetch: cold %.2f us, evict_last %.2f us, evict_normal %.2f us\n",
+                    t_ms[0] * 1000.f, t_ms[1] * 1000.f, t_ms[2] * 1000.f);
+        assert(t_ms[2] < 0.9f * t_ms[0] && t_ms[1] < 0.9f * t_ms[0]);  // both hints actually warm L2
+        std::puts("PASS bulk prefetch warms L2 with both hints");
+        CHECK_CUDA(cudaFree(d_buf));
     }
     CHECK_CUDA(cudaGetLastError());
     std::puts("PASS DS41_L2PF_WINDOWS GPU checks");
