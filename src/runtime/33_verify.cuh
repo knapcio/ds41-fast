@@ -1078,9 +1078,9 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
         bool bad = false;
         for (int j = 0; j <= req.k_slot; ++j) {
             const int row = req.verify_row_offset + j;
-            bad |= (row >= 0 && (h_row_fault_[row] != 0u || router_row_faulted(row)));
+            bad |= (row >= 0 && h_row_fault_[row] != 0u);
         }
-        for (const int row : {req.fork_sib_row, req.fork_sib_row2}) bad |= (row >= 0 && (h_row_fault_[row] != 0u || router_row_faulted(row)));
+        for (const int row : {req.fork_sib_row, req.fork_sib_row2}) bad |= (row >= 0 && h_row_fault_[row] != 0u);
         fault[static_cast<size_t>(s)] = {bad ? 1.0 : 0.0, 0, 0}; // max over ranks = OR
     }
     if (weights_->world_size() > 1) {
@@ -1093,7 +1093,13 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
     for (int s = 0; s < num_slots; ++s) {
         auto& o = out_slots[s];
         if (fault[static_cast<size_t>(s)].score > 0.5) o.fault = Fault::kNonFinite;
-        else if (o.final_token < 0 && o.fault == Fault::kNone) o.fault = Fault::kUncertified;
+        else if (o.final_token < 0) o.fault = Fault::kUncertified;
+        else if (o.fault == Fault::kUncertified) {
+            // Rounding alone can cause this in a healthy request, so it must not end the request.
+            std::fprintf(stderr, "[ds41_tp4] numerical fault rank=%d slot=%d check=uncertified log-only: no exact residual\n",
+                         weights_->rank(), slots[s].slot_id);
+            o.fault = Fault::kNone;
+        }
         if (o.fault != Fault::kNone && o.final_token < 0) o.final_token = 0; // a valid id for bookkeeping
     }
     return true;

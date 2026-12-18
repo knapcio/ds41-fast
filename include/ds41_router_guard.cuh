@@ -1,12 +1,22 @@
 #pragma once
-// Rows with fewer than six eligible experts (NaN router scores, or scores below -1e30) and rows
-// whose score sum is not finite have no valid routing.
+// GPU side of the numerical fault reports, and the repair of unroutable MoE rows.
 //
-// The top-k selectors mark a missing expert with 1 << 29. Passed on, that ID made the CSR
-// packers read an unset expert offset and write through it. The helpers below run in every
-// selector, between selection and output: an invalid row gets distinct, in-range expert IDs and
-// weight 0, so every consumer of the CSR keeps its invariants, and the row is reported for the
-// request-level quarantine (ds41_numeric_guard.hpp). Valid rows are untouched.
+// Reports. Kernels store into a host-mapped FaultSink, only for a bad row, so healthy rows cost a
+// compare. The host prints every report on every rank ("numerical fault rank=R ...") and decides
+// what it means:
+//   slot_fault  NaN/Inf in a KV latent that is stored for this slot. Ends the request.
+//   head_row    NaN/Inf hidden state or logit in a sampled row. For the log; the request ends
+//               through the fault score (ds41_numeric_guard.hpp), which knows its owner.
+//   router_row  A row without a valid routing. For the log only: kernel rows are not batch rows
+//               once a prefill is sharded or cropped, and such a row already has NaN in its hidden
+//               state, so the KV latent or the head check reports it with the right owner.
+//
+// Repair. Rows with fewer than six eligible experts (NaN router scores, or scores below -1e30) and
+// rows whose score sum is not finite have no valid routing. The top-k selectors mark a missing
+// expert with 1 << 29. Passed on, that ID made the CSR packers read an unset expert offset and
+// write through it. The helpers below run in every selector, between selection and output: an
+// invalid row gets distinct, in-range expert IDs and weight 0, so every consumer of the CSR keeps
+// its invariants. Valid rows are untouched.
 #include "ds41_config.h"
 
 #if defined(__CUDACC__)
@@ -16,41 +26,19 @@
 
 namespace ds41::router_guard {
 
-inline constexpr int kMaxRows = 128; // decode batches (kDecodeGraphMaxM)
-
-// Host-mapped. The host sets the mode before each forward, after the previous one has been
-// synchronized; kernels only write the fault words, and only for invalid rows.
 struct FaultSink {
-    enum Mode : int32_t {
-        kRow,     // decode: kernel row m is batch row m -> row_fault[m]
-        kSlot,    // the whole forward belongs to `slot`
-        kRowSlot, // batched prefill: kernel row m belongs to row_slot[m]
-        kAnySlot, // sharded batched prefill: the row is not known, report every slot in `slots`
-    };
-    int32_t        mode;
-    int32_t        slot;
-    int32_t        rows;
-    uint64_t       slots;
-    const int32_t* row_slot;
-    uint32_t       row_fault[kMaxRows];
-    uint32_t       slot_fault[kMaxSlots]; // sticky until the slot is reset
+    // Number of the forward that wrote the bad latent, 0 = never. A word counts only if it is newer
+    // than the last reset of the slot, so a late kernel cannot blame the slot's next user.
+    uint32_t slot_fault[kMaxSlots];
+    uint32_t head_row;   // kernel row + 1 of the last report, 0 = none
+    uint32_t router_row; // same
 };
 
 #if defined(__CUDACC__)
 static __constant__ FaultSink* g_fault_sink = nullptr; // set once by the runtime; null = no report
 
-__device__ inline void report(int m) {
-    FaultSink* const s = g_fault_sink;
-    if (s == nullptr || m < 0) return;
-    auto mark = [&](int slot) { if (slot >= 0 && slot < kMaxSlots) s->slot_fault[slot] = 1u; };
-    switch (s->mode) {
-        case FaultSink::kRow:     if (m < kMaxRows) s->row_fault[m] = 1u; break;
-        case FaultSink::kSlot:    mark(s->slot); break;
-        case FaultSink::kRowSlot: if (m < s->rows) mark(s->row_slot[m]); break;
-        default:
-            for (int i = 0; i < kMaxSlots; ++i) if ((s->slots >> i) & 1u) mark(i);
-    }
-}
+__device__ inline void report(int m) { if (FaultSink* const s = g_fault_sink) s->router_row = static_cast<uint32_t>(m) + 1u; }
+__device__ inline void report_head(int m) { if (FaultSink* const s = g_fault_sink) s->head_row = static_cast<uint32_t>(m) + 1u; }
 
 // Selectors that hold a row's K winners in one thread, sorted by ID (a missing one sorts last).
 // Returns true for an invalid row; the caller then writes weight 0.

@@ -218,7 +218,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                 comm_.allgather_decode_bytes) {
                 const int blk_m = (M + 31) / 32;
                 rt_lm_head_pack_arg_cands_kernel<<<blk_m, 32, 0, stream_>>>(
-                    d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M, nullptr, h_fault_sink_->row_fault);
+                    d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M);
                 if (!comm_.allgather_decode_bytes(
                         d_lm_arg_local_, d_lm_arg_gather_,
                         static_cast<size_t>(M) * sizeof(DistributedArgmaxCandidate), stream_)) {
@@ -231,7 +231,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
             } else if (did_local_argmax && d_lm_arg_local_ != nullptr && M <= kDecodeGraphMaxM) {
                 const int blk_m = (M + 31) / 32;
                 rt_lm_head_pack_arg_cands_kernel<<<blk_m, 32, 0, stream_>>>(
-                    d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M, nullptr, h_fault_sink_->row_fault);
+                    d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M);
             }
         }
         stamp_decode(p36a::Head + 1);
@@ -257,25 +257,50 @@ bool Ds41Tp4Runtime::run_decode_graph_body(
         keep_full_logits, skip_target_sample, use_pb_cert_stage1);
 }
 
-void Ds41Tp4Runtime::arm_fault_sink(const int32_t* slot_ids, int M, bool decode, bool sharded) noexcept {
-    using Sink = ds41::router_guard::FaultSink;
+// One line per new report, on every rank. The kernels only ever add reports, so this may run while
+// a forward is in flight: what it misses now is printed by the next call.
+void Ds41Tp4Runtime::log_new_faults() noexcept {
     if (h_fault_sink_ == nullptr) return;
-    Sink& s = *h_fault_sink_;
-    std::memset(s.row_fault, 0, sizeof(s.row_fault));
-    s.rows = M;
-    if (decode && M <= ds41::router_guard::kMaxRows) {
-        s.mode = Sink::kRow;
-        return;
+    auto& s = *h_fault_sink_;
+    const int rank = weights_ != nullptr ? weights_->rank() : -1;
+    for (int i = 0; i < kMaxSlots; ++i) {
+        const uint32_t seq = __atomic_load_n(s.slot_fault + i, __ATOMIC_ACQUIRE);
+        if (seq == slot_logged_seq_[i]) continue;
+        slot_logged_seq_[i] = seq;
+        std::fprintf(stderr, "[ds41_tp4] numerical fault rank=%d slot=%d check=kv-latent forward=%u: NaN/Inf in a stored KV latent\n",
+                     rank, i, seq);
     }
-    s.slot = slot_ids[0];
-    s.slots = 0u;
-    bool one_slot = true;
-    for (int m = 0; m < M; ++m) {
-        one_slot &= (slot_ids[m] == slot_ids[0]);
-        s.slots |= uint64_t{1} << slot_ids[m];
-    }
-    s.mode = one_slot ? Sink::kSlot : sharded ? Sink::kAnySlot : Sink::kRowSlot;
-    if (s.mode == Sink::kRowSlot) std::memcpy(h_fault_row_slot_, slot_ids, static_cast<size_t>(M) * sizeof(int32_t));
+#ifdef DS41_TEST_POISON
+    test_poison.head_reports += s.head_row != 0u;
+    test_poison.router_reports += s.router_row != 0u;
+#endif
+    if (const uint32_t row = __atomic_exchange_n(&s.head_row, 0u, __ATOMIC_ACQ_REL))
+        std::fprintf(stderr, "[ds41_tp4] numerical fault rank=%d row=%u check=head: NaN/Inf in a sampled row\n", rank, row - 1u);
+    if (const uint32_t row = __atomic_exchange_n(&s.router_row, 0u, __ATOMIC_ACQ_REL))
+        std::fprintf(stderr, "[ds41_tp4] numerical fault rank=%d row=%u check=router log-only: fewer than six eligible experts\n",
+                     rank, row - 1u);
+}
+
+#ifdef DS41_TEST_POISON
+void Ds41Tp4Runtime::poison_checked_buffers(bool latents_only) noexcept {
+    const size_t m = static_cast<size_t>(cfg_.max_batch_tokens);
+    auto nan_fill = [&](void* p, size_t bytes) { if (p) (void)cudaMemsetAsync(p, 0xFF, bytes, stream_); };
+    nan_fill(d_comp_latent_, m * kHeadDim * sizeof(__nv_bfloat16));
+    nan_fill(d_comp_ckv_, m * kHeadDim * sizeof(float));
+    nan_fill(d_comp_cscore_, m * kHeadDim * sizeof(float));
+    if (latents_only) return;
+    nan_fill(d_router_raw_, m * kNumRoutedExperts * sizeof(float));
+    nan_fill(d_x_norm_, m * kHiddenSize * sizeof(__nv_bfloat16));
+    nan_fill(d_cert_x_norms_, 64u * sizeof(float));
+    nan_fill(d_logits_local_, static_cast<size_t>(logits_buf_rows_) * weights_->head_weight().rows * sizeof(float));
+    nan_fill(d_arg_scores_, m * sizeof(double));
+}
+#endif
+
+void Ds41Tp4Runtime::clear_slot_state_fault(int slot_id) noexcept {
+    if (slot_id < 0 || slot_id >= kMaxSlots) return;
+    log_new_faults();
+    __atomic_store_n(slot_cleared_seq_ + slot_id, fault_seq_, __ATOMIC_RELEASE);
 }
 
 bool Ds41Tp4Runtime::forward_tokens(
@@ -373,7 +398,11 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
     const bool is_prefill_for_win =
         (prompt_total_len > 0u) || last_only_head || slice_tails_head || (M > kDecodeGraphMaxM);
-    arm_fault_sink(slot_ids, M, /*decode=*/!is_prefill_for_win, /*sharded=*/true);
+    log_new_faults();
+    ++fault_seq_;
+#ifdef DS41_TEST_POISON
+    if (test_poison.on) poison_checked_buffers(/*latents_only=*/false);
+#endif
     const bool cqsp64_might_run =
         (weights_->world_size() == 4) && enc_cqsp64_enabled_ && env_enc_cqsp64() &&
         (cfg_.start_layer < kNumEncoderLayers);
@@ -1380,7 +1409,6 @@ bool Ds41Tp4Runtime::forward_tokens(
                (m_cur >= sp_ced_cont_min_m);
     };
     bool sp_active = sp_eligible(M);
-    if (is_prefill_for_win && !sp_active) arm_fault_sink(slot_ids, M, /*decode=*/false, /*sharded=*/false);
     bool sp_cyclic4 = false;
 
     // Pass 15H/15J: Pre-select Dual-Microbatch A/B Prefill Ping-Pong BEFORE t=0 Engram prefetch
@@ -3104,7 +3132,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             rt_lm_head_pack_arg_cands_kernel<<<(M_head + 31) / 32, 32, 0, stream_>>>(
                 d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M_head,
                 ring_prompt ? h_fault_sink_->slot_fault + slot_ids[M - 1] : nullptr,
-                h_fault_sink_->mode == ds41::router_guard::FaultSink::kRow ? h_fault_sink_->row_fault : nullptr);
+                ring_prompt ? slot_cleared_seq_[slot_ids[M - 1]] : 0u);
             if (ring_prompt && !comm_.allgather_decode_bytes(
                     d_lm_arg_local_, d_lm_arg_gather_, sizeof(DistributedArgmaxCandidate), stream_)) {
                 if (err_out) *err_out = "TP4 prompt argmax gather failed";

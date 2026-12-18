@@ -238,12 +238,25 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     // Numerical quarantine: the FP4 and index writers below turn a NaN latent into ordinary
     // nibbles and the indexer skips NaN scores, so a bad row must be caught at its norm. Decode
     // graphs (kv_cap_prechecked_) skip this; every decode row is checked at the LM head.
+    // Every norm below checks exactly the rows that its writer stores next, and takes the slot from
+    // the same index expression. A norm over other rows needs a mask like pair_positions.
     uint32_t* const kv_fault = kv_cap_prechecked_ ? nullptr : h_fault_sink_->slot_fault;
     bool one_slot = true;
     for (int m = 1; m < M && one_slot; ++m) one_slot = (h_slot_ids[m] == h_slot_ids[0]);
     const int fault_slot = one_slot ? h_slot_ids[0] : -1;
     // Batch row -> slot, only where latent row m is batch row sp_ro + m.
     const int32_t* const fault_rows = one_slot ? nullptr : d_slot_ids_ + sp_ro;
+#ifdef DS41_TEST_POISON
+    if (test_poison.on) poison_checked_buffers(/*latents_only=*/true);
+    if (test_poison.layer == layer_id) {
+        for (int m = static_cast<int>(sp_ro); m < static_cast<int>(sp_ro) + M_sp; ++m) {
+            if (h_slot_ids[m] != test_poison.slot || h_positions[m] != test_poison.pos) continue;
+            ++test_poison.hits;
+            (void)cudaMemsetAsync(const_cast<__nv_bfloat16*>(d_x_in) + static_cast<size_t>(m) * kHiddenSize, 0xFF,
+                                  kHiddenSize * sizeof(__nv_bfloat16), stream_);
+        }
+    }
+#endif
 
     if (ratio == 1) {
         // L=20: latent = rms_norm(linear(x, comp_wkv), comp_norm)
@@ -268,7 +281,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                     M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
                 rt_rmsnorm_bf16_inplace_kernel<<<M_sp, 256, 0, stream_>>>(
                     lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp, kHeadDim, kRmsNormEps,
-                    kv_fault, fault_rows, fault_slot);
+                    kv_fault, fault_rows, fault_slot, nullptr, fault_seq_);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (M_sp + 7) / 8, 128, 0, stream_>>>(
                     lat_sp,
@@ -321,7 +334,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                     M_sp, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
                 rt_rmsnorm_bf16_inplace_kernel<<<M_sp, 256, 0, stream_>>>(
                     lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp, kHeadDim, kRmsNormEps,
-                    kv_fault, fault_rows, fault_slot);
+                    kv_fault, fault_rows, fault_slot, nullptr, fault_seq_);
             }
             const cudaStream_t ag_s = (comm_s != nullptr) ? comm_s : stream_;
             if (ag_s != stream_) {
@@ -348,7 +361,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 M, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
             rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, stream_>>>(
                 d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
-                kv_fault, fault_rows, fault_slot);
+                kv_fault, fault_rows, fault_slot, nullptr, fault_seq_);
         }
     } else {
         // L in {2, 8, 14}: 2:1 softmax-pooled compression with exact odd-token carry!
@@ -388,7 +401,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                     ckv_sp, csc_sp, lat_pairs_sp, pairs_local, wg_rows);
                 rt_rmsnorm_bf16_inplace_kernel<<<pairs_local, 256, 0, stream_>>>(
                     lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_local, kHeadDim, kRmsNormEps,
-                    kv_fault, nullptr, fault_slot);
+                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (pairs_local + 7) / 8, 128, 0, stream_>>>(
                     lat_pairs_sp,
@@ -497,7 +510,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             if (pairs_loc > 0) {
                 rt_rmsnorm_bf16_inplace_kernel<<<pairs_loc, 256, 0, stream_>>>(
                     lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_loc, kHeadDim, kRmsNormEps,
-                    kv_fault, nullptr, fault_slot);
+                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (pairs_loc + 7) / 8, 128, 0, stream_>>>(
                     lat_pairs_sp,
@@ -553,7 +566,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                     pack_all, any_plan.q_bytes, any_plan.trailer_off, lat_str2, wg_rows);
                 rt_rmsnorm_bf16_inplace_kernel<<<2, 256, 0, stream_>>>(
                     lat_str2, lw.comp_norm.data, lw.comp_norm.dtype, 2, kHeadDim, kRmsNormEps,
-                    kv_fault, nullptr, fault_slot);
+                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_);
                 const int sp_idx[2] = {any_plan.straddle_pair0, any_plan.straddle_pair1};
                 for (int si = 0; si < 2; ++si) {
                     uint8_t* p356 = str2_356 + static_cast<size_t>(si) * ds41::prefill_cqsp64::kCompKvPairWireBytes;
@@ -668,7 +681,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         }
         rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, stream_>>>(
             d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
-            kv_fault, one_slot ? nullptr : d_slot_ids_, fault_slot, d_positions_); // row m is batch row m here
+            kv_fault, one_slot ? nullptr : d_slot_ids_, fault_slot, d_positions_, fault_seq_); // row m is batch row m here
     }
 
     // Write packed MLA and index keys, plus optional BF16 shadows.

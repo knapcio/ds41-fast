@@ -195,13 +195,6 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const size_t s_l2_pin      = l2_persist_cur_bytes_;
     const bool  s_snapshot     = kv_pool_.has_any_spec_snapshot();
     const bool  s_fork         = kv_pool_.has_active_fork();
-    // Numerical quarantine: decode points the router's fault reports at its own rows. The words that
-    // mark a slot are sticky and stay. Decode batches never write row_slot.
-    const auto* const sink = h_fault_sink_;
-    const int32_t  s_sink_mode  = sink ? sink->mode : 0;
-    const int32_t  s_sink_slot  = sink ? sink->slot : 0;
-    const int32_t  s_sink_rows  = sink ? sink->rows : 0;
-    const uint64_t s_sink_slots = sink ? sink->slots : 0u;
     inline_win_p0_    = -1;
     vis_chunk_active_ = false;
     reset_w2_l2_pin_limit();
@@ -237,12 +230,6 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     if (kv_pool_.has_any_spec_snapshot() != s_snapshot || kv_pool_.has_active_fork() != s_fork) {
         if (err_out) *err_out = "speculative KV state changed across a prefill slice";
         return false;
-    }
-    if (h_fault_sink_ != nullptr) { // all streams are drained
-        h_fault_sink_->mode  = s_sink_mode;
-        h_fault_sink_->slot  = s_sink_slot;
-        h_fault_sink_->rows  = s_sink_rows;
-        h_fault_sink_->slots = s_sink_slots;
     }
     if (poison) poison_prefill_dead_scratch(M);
     if (!copy_overlap(false)) return false;

@@ -2015,21 +2015,27 @@ public:
     // One host collective: every rank contributes local_ok. Returns false only if the transport
     // failed; *all_ok tells whether every rank reported success.
     bool vote_all_ranks(bool local_ok, bool* all_ok);
-    // Numerical quarantine: during prefill this rank saw NaN/Inf in KV latents it wrote for the
-    // slot, or a row the MoE router could not route. Rank-local, valid after a stream sync, sticky until the slot is reset.
+    // Numerical quarantine: this rank saw NaN/Inf in a KV latent it stored for the slot. Rank-local,
+    // valid after a stream sync, holds until the slot is reset.
     bool slot_state_faulted(int slot_id) const noexcept {
         return h_fault_sink_ != nullptr && slot_id >= 0 && slot_id < kMaxSlots &&
-               __atomic_load_n(h_fault_sink_->slot_fault + slot_id, __ATOMIC_ACQUIRE) != 0u;
+               __atomic_load_n(h_fault_sink_->slot_fault + slot_id, __ATOMIC_ACQUIRE) >
+                   __atomic_load_n(slot_cleared_seq_ + slot_id, __ATOMIC_ACQUIRE);
     }
-    void clear_slot_state_fault(int slot_id) noexcept {
-        if (h_fault_sink_ != nullptr && slot_id >= 0 && slot_id < kMaxSlots)
-            __atomic_store_n(h_fault_sink_->slot_fault + slot_id, 0u, __ATOMIC_RELEASE);
-    }
-    // The MoE router had fewer than six eligible experts for this row of the last decode batch.
-    bool router_row_faulted(int row) const noexcept {
-        return h_fault_sink_ != nullptr && row >= 0 && row < router_guard::kMaxRows &&
-               __atomic_load_n(h_fault_sink_->row_fault + row, __ATOMIC_ACQUIRE) != 0u;
-    }
+#ifdef DS41_TEST_POISON
+    // Test builds only (tests/test_quarantine_poison_gpu.cu). on: before each forward, and before each
+    // KV source write, every buffer a fault check reads is NaN, so a check of an unwritten row fires.
+    // layer >= 0: the KV source write of that layer gets a NaN input row at (slot, pos).
+    struct TestPoison {
+        bool on = false;
+        int layer = -1, slot = -1, pos = -1, hits = 0;
+        int head_reports = 0, router_reports = 0;
+    } test_poison;
+    void poison_checked_buffers(bool latents_only) noexcept;
+#endif
+    // Forget the faults of the slot, including those of kernels that are still in flight.
+    void clear_slot_state_fault(int slot_id) noexcept;
+    void log_new_faults() noexcept;
     // Chunk-size dispatch thresholds used by the level-2 planner (rank-consistent).
     ds41::prefix_resume::DispatchThresholds prefix_resume_dispatch_thresholds() const noexcept;
     bool sample_from_slot_last_hidden(
@@ -2695,7 +2701,6 @@ private:
 
     // Tells the router kernels of the next forward whose rows they process. `sharded`: kernel rows
     // are not batch rows (sequence-parallel prefill).
-    void arm_fault_sink(const int32_t* slot_ids, int M, bool decode, bool sharded) noexcept;
     // Block/token verification without the numerical quarantine check of the public wrapper.
     bool verify_dspark_block_impl(
         ds41::bverify::SpecVerifyMode mode,
@@ -2713,8 +2718,10 @@ private:
     DistributedArgmaxCandidate* d_lm_arg_gather_ = nullptr; // Pass 16J: [4 * kDecodeGraphMaxM] ring-gathered argmax
     DistributedArgmaxCandidate* h_lm_arg_out_    = nullptr; // Pass 16J: pinned [max_M] zero-alloc D2H argmax
     uint32_t*      h_row_fault_     = nullptr; // pinned [max_M] rt_row_fault_kernel output (block/token verify only)
-    router_guard::FaultSink* h_fault_sink_ = nullptr; // pinned; fault words written by the GPU
-    int32_t*       h_fault_row_slot_ = nullptr; // pinned [max_M] FaultSink::row_slot
+    router_guard::FaultSink* h_fault_sink_ = nullptr; // pinned; reports written by the GPU
+    uint32_t       fault_seq_ = 1u;                   // number of the current forward
+    uint32_t       slot_cleared_seq_[kMaxSlots] = {}; // forward at the slot's last reset
+    uint32_t       slot_logged_seq_[kMaxSlots] = {};
     int32_t*       h_fwd_slot_ids_  = nullptr; // Pass 16J: pinned [max_M] zero-sync metadata H2D
     int32_t*       h_fwd_token_ids_ = nullptr; // Pass 16J: pinned [max_M]
     int32_t*       h_fwd_positions_ = nullptr; // Pass 16J: pinned [max_M]

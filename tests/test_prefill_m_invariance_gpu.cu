@@ -116,6 +116,8 @@ ds41::GlpFile random_glp() {
     return g;
 }
 
+int g_rig_slots = 2;
+
 struct Rig {
     Arena arena;
     std::array<ds41::pack::PackVmmLoader, 4> packs;
@@ -143,7 +145,7 @@ struct Rig {
         }
         comm.init();
         ds41::runtime::ForwardConfig cfg{};
-        cfg.max_slots = 2;
+        cfg.max_slots = g_rig_slots;
         cfg.kv_pool_tokens = kv_tokens;
         cfg.max_batch_tokens = total;
         cfg.start_layer = 0;

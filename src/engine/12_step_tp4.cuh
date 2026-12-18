@@ -204,7 +204,7 @@ inline bool check_sampled_row(ActiveReq& r, uint64_t id, const ds41::runtime::To
     const bool injected = inject && r.params.seed == inject_seed && r.generated >= 16;
     if (!r.faulted() && (row.faulted() || injected)) {
         r.fault = ds41::numeric_guard::Fault::kNonFinite;
-        std::fprintf(stderr, "[ds41_engine] numerical fault: req=%llu slot=%d pos=%d; request quarantined\n",
+        std::fprintf(stderr, "[ds41_engine] numerical fault rank=0 req=%llu slot=%d pos=%d: request quarantined\n",
                      static_cast<unsigned long long>(id), r.slot_id, r.next_pos);
     }
     return !r.faulted();
@@ -435,7 +435,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // Rank 0's own share of the chunk; other ranks' faults arrive with the prompt sample.
         if (!r.faulted() && engine->tp4_runtime.slot_state_faulted(r.slot_id)) {
             r.fault = ds41::numeric_guard::Fault::kNonFinite;
-            std::fprintf(stderr, "[ds41_engine] numerical fault: req=%llu slot=%d prefill_end=%d; request quarantined\n",
+            std::fprintf(stderr, "[ds41_engine] numerical fault rank=0 req=%llu slot=%d prefill_end=%d: request quarantined\n",
                          static_cast<unsigned long long>(request_id), r.slot_id, r.prefill_done);
         }
         // Release per-request vision embedding slab immediately once prefill passes last image token!
@@ -3623,8 +3623,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     h_t_logits.begin() + static_cast<std::ptrdiff_t>(std::min(
                         h_t_logits.size(), static_cast<size_t>(total_verify_rows) * static_cast<size_t>(V_full))),
                     [](float v) { return std::isfinite(v); });
-                for (int row = 0; row < total_verify_rows; ++row)
-                    fork_rows_finite &= !engine->tp4_runtime.router_row_faulted(row);
                 if (dp) {
                     dp->pb_fallback_rows += static_cast<uint64_t>(total_verify_rows);
                     dp->pb_skip_reason    = static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::W1ForkHost);
@@ -3913,7 +3911,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // request ends in the next step.
                 if (used_fork_exact_fp64 && is_fork_slot0) {
                     if (!fork_rows_finite) r.fault = ds41::numeric_guard::Fault::kNonFinite;
-                    else if (fork_vr.uncertified) r.fault = ds41::numeric_guard::Fault::kUncertified;
+                    else if (fork_vr.uncertified)
+                        // Rounding alone can cause this in a healthy request, so it must not end the request.
+                        std::fprintf(stderr, "[ds41_engine] numerical fault rank=0 slot=%d check=uncertified log-only: no exact residual\n",
+                                     sds.slot_id);
                 } else if (used_bv) {
                     r.fault = bv_outs[static_cast<size_t>(sds.bv_idx)].fault;
                 } else {
@@ -3927,7 +3928,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 const bool quarantined = r.faulted();
                 if (quarantined && (used_bv || used_fork_exact_fp64)) {
-                    std::fprintf(stderr, "[ds41_engine] numerical fault %u: req=%llu slot=%d pos=%d; request quarantined\n",
+                    std::fprintf(stderr, "[ds41_engine] numerical fault rank=0 cause=%u req=%llu slot=%d pos=%d: request quarantined\n",
                                  static_cast<unsigned>(r.fault), static_cast<unsigned long long>(sds.req_id),
                                  sds.slot_id, sds.base_pos);
                 }

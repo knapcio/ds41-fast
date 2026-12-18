@@ -149,7 +149,6 @@
 1 29_decode_forward.cuh: M <= 64
 1 29_decode_forward.cuh: M <= ds41::moe_tetris::kMaxTetrisM
 3 29_decode_forward.cuh: M <= ds41::pb_cert::kMaxSupportedM
-1 29_decode_forward.cuh: M <= ds41::router_guard::kMaxRows
 6 29_decode_forward.cuh: M <= kDecodeGraphMaxM
 2 29_decode_forward.cuh: M > 1024
 1 29_decode_forward.cuh: M > 128
