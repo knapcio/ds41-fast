@@ -633,6 +633,7 @@ inline ds41::prefix_resume::DispatchThresholds prefix_dispatch_thresholds(const 
     ds41::prefix_resume::DispatchThresholds th = engine->tp4_runtime.prefix_resume_dispatch_thresholds();
     if (const char* e = std::getenv("DS41_PREFIX_CLASS_MIN_M"); e && e[0] != '\0') {
         th.kernel_min_m = std::max(1025, std::atoi(e));
+        th.pp_min_m = std::min(th.pp_min_m, th.kernel_min_m); // a value below 3,584 must take effect too
     }
     return th;
 }
