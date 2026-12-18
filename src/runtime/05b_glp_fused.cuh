@@ -266,3 +266,101 @@ __global__ void rt_glp_rsqrt_final_kernel(
     double tot = sm_w[0] + sm_w[1] + sm_w[2] + sm_w[3] + sm_w[4] + sm_w[5] + sm_w[6] + sm_w[7];
     out_rsqrt[m] = static_cast<float>(1.0 / sqrt(tot / static_cast<double>(H4) + static_cast<double>(eps)));
 }
+
+// ============================================================================
+// Ping-pong prefill boundary with a GLP fold: one launch for
+//   rt_mhc_post_update_skip_h4b_kernel            (FFN post-update of layer L, h4_b recomputed)
+//   launch_ds41_glp_project_mhc4_mean_bf16        (fold of direction L)
+// Same operations in the same order:
+//   * the post-update is element-wise (two `dev_mhc_mix_pair` with a BF16-RN after each), so it can
+//     run in the fold's column layout (thread t owns columns t + 256*i) and stay in registers;
+//   * the fold is `ds41_glp_fold_cached`: same column order, `__fmaf_rn` chain, reduction tree and
+//     `scale == 0` skip (a skipped row keeps its exact post-update bits, including -0.0).
+// Saves one 40 KiB/row write and read of h4. Reads only row m of each input, so a row's result does
+// not depend on the microbatch size, its index or the rank that owns it.
+// Requires H == kHiddenSize, blockDim.x == 256, grid == M, ffn_band_cols a multiple of 256 (or 0).
+// ============================================================================
+__global__ __launch_bounds__(256) void rt_glp_pp_post_update_fold_kernel(
+    __nv_bfloat16* h4_inout,                         // [M, 4, H] IN: h4 before the Attention update, OUT: folded
+    const __nv_bfloat16* __restrict__ attn_sub_bf16, // [M, H]
+    const float* __restrict__ attn_hc_post,          // [M, 4]
+    const float* __restrict__ attn_hc_comb,          // [M, 16]
+    const __nv_bfloat16* __restrict__ ffn_sub_bf16,  // [M, H] or [nb, stride, ffn_band_cols]
+    const float* __restrict__ ffn_hc_post,           // [M, 4]
+    const float* __restrict__ ffn_hc_comb,           // [M, 16]
+    const float* __restrict__ glp_dir,               // [H]
+    float glp_alpha,
+    int M, int ffn_band_cols, int ffn_band_row_stride
+) {
+    constexpr int H = kHiddenSize;
+    constexpr int stride = 256;
+    constexpr int n = H / stride;
+    static_assert(H % stride == 0 && n % 2 == 0, "GLP fold stride");
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t row_h = static_cast<size_t>(m) * H;
+    __nv_bfloat16* row = h4_inout + row_h * 4 + tid;
+    const __nv_bfloat16* attn_row = attn_sub_bf16 + row_h + tid;
+
+    const float* ads = attn_hc_comb + static_cast<size_t>(m) * 16;
+    const float* ahp = attn_hc_post + static_cast<size_t>(m) * 4;
+    const float* ds  = ffn_hc_comb + static_cast<size_t>(m) * 16;
+    const float* hp  = ffn_hc_post + static_cast<size_t>(m) * 4;
+    float ac[16], ap[4], fc[16], fp[4];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) { ac[k] = ads[k]; fc[k] = ds[k]; }
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) { ap[k] = ahp[k]; fp[k] = hp[k]; }
+
+    const int band_tiles = (ffn_band_cols > 0) ? ffn_band_cols / stride : n;
+    const size_t band_rows = static_cast<size_t>((ffn_band_row_stride > 0) ? ffn_band_row_stride : M);
+    auto ffn_at = [&](int i) -> float {
+        if (ffn_band_cols <= 0) return __bfloat162float(ffn_sub_bf16[row_h + i * stride + tid]);
+        const int b = i / band_tiles;
+        return __bfloat162float(ffn_sub_bf16[(static_cast<size_t>(b) * band_rows + static_cast<size_t>(m)) *
+                                             static_cast<size_t>(ffn_band_cols) +
+                                             static_cast<size_t>((i - b * band_tiles) * stride + tid)]);
+    };
+
+    float x[4][n], dv[n], sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < n; i += 2) {
+        float2 ha[4], hb[4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            ha[s] = make_float2(__bfloat162float(row[s * H + i * stride]),
+                                __bfloat162float(row[s * H + (i + 1) * stride]));
+        }
+        const float2 asub = make_float2(__bfloat162float(attn_row[i * stride]),
+                                        __bfloat162float(attn_row[(i + 1) * stride]));
+        const float2 fsub = make_float2(ffn_at(i), ffn_at(i + 1));
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            hb[r] = __bfloat1622float2(dev_mhc_mix_pair(
+                ac[r], ac[4 + r], ac[8 + r], ac[12 + r], ap[r], ha[0], ha[1], ha[2], ha[3], asub));
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float2 v = __bfloat1622float2(dev_mhc_mix_pair(
+                fc[r], fc[4 + r], fc[8 + r], fc[12 + r], fp[r], hb[0], hb[1], hb[2], hb[3], fsub));
+            x[r][i] = v.x;
+            x[r][i + 1] = v.y;
+        }
+        #pragma unroll
+        for (int j = i; j < i + 2; ++j) {
+            dv[j] = __ldg(glp_dir + tid + j * stride);
+            const float mean = 0.25f * (x[0][j] + x[1][j] + x[2][j] + x[3][j]);
+            sum = __fmaf_rn(mean, dv[j], sum);
+        }
+    }
+    const float scale = (glp_alpha != 0.0f) ? -glp_alpha * ds41::cuda::ds41_glp_block_reduce_f32(sum) : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < n; ++i) {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            row[s * H + i * stride] = __float2bfloat16_rn(
+                scale == 0.0f ? x[s][i] : __fmaf_rn(scale, dv[i], x[s][i]));
+        }
+    }
+}

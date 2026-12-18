@@ -964,3 +964,10 @@ $(BUILD)/test_glp_fused_gpu: tests/test_glp_fused_gpu.cu src/runtime/05b_glp_fus
 
 test-glp-fused-gpu: $(BUILD)/test_glp_fused_gpu
 	./$<
+
+.PHONY: test-glp-pingpong-gpu
+$(BUILD)/test_glp_pingpong_gpu: tests/test_glp_pingpong_gpu.cu src/runtime/05b_glp_fused.cuh src/runtime/04_prefill_wire_philox.cuh kernels/ds41_glp.cu src/ds41_glp.cpp $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) tests/test_glp_pingpong_gpu.cu src/ds41_glp.cpp -libverbs -lcuda -ldl -o $@
+
+test-glp-pingpong-gpu: $(BUILD)/test_glp_pingpong_gpu
+	./$<
