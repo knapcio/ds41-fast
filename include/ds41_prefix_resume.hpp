@@ -82,10 +82,10 @@ inline constexpr int32_t kBinvSmallMaxM = 1024;
 //   - M >= pp_min_m: dual-microbatch ping-pong eligible (DS41_PREFILL_PINGPONG_MIN_M, 3584).
 // Level 2 only pairs chunks of the SAME class (see plan_cone / Provenance).
 //   - M >= kernel_min_m: the W1/W3 MoE GEMM, the MoE AllGather layout and the fused FFN norm are
-//     the ones a full chunk runs (they switch at 4,096 rows). TP4 w45/w46: one 4,077-row
-//     continuation differed from a cold prefill, none of at least 4,096 rows did. The bound rests
-//     on that measurement; which kernel differs is not known (a synthetic four-rank run gives
-//     equal bits on both sides). tests/test_prefill_thresholds_host.cpp records all thresholds.
+//     the ones a full chunk runs (they switch at 4,096 rows). The bound was introduced for TP4
+//     w45, whose cause was the Engram dedup bug (test_engram_sp_dedup_host), not a kernel. It
+//     stays until TP4 runs with a lower DS41_PREFIX_CLASS_MIN_M show that it is not needed.
+//     tests/test_prefill_thresholds_host.cpp records all thresholds.
 inline constexpr int32_t kKernelClassMinRows = 4096;
 struct DispatchThresholds {
     int32_t sp_min_m = 1025;
