@@ -7,7 +7,7 @@
 // The numbers are not model output.
 //
 //   test_early_work_gpu PACK            every mask against mask 0 (exit 1 on any difference)
-//   test_early_work_gpu PACK bench      adds ms/step per mask, interleaved
+//   test_early_work_gpu PACK bench M LATE_US [REPS]   ms/step per mask only, interleaved A..F F..A
 //
 // PACK: a rank 0 pack with DSpark (`MINI` packs whose layers alias a few experts are enough).
 #include "ds41_tp4_runtime.hpp"
@@ -195,9 +195,11 @@ struct Rig {
 };
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::printf("usage: %s PACK [bench]\n", argv[0]); return 2; }
+    if (argc < 2) { std::printf("usage: %s PACK [bench M LATE_US [REPS]]\n", argv[0]); return 2; }
     Rig rig(argv[1]);
     int bad = 0;
+    const bool bench = argc > 4 && !std::strcmp(argv[2], "bench");
+    if (!bench) {
     std::vector<int> rows, acc;
     for (int i = 0; i < 48; ++i) { rows.push_back(i % 17 == 16 ? 20 : 1 + (i * 5) % 16); acc.push_back(1 + (i * 7) % rows.back()); }
     const auto ref = rig.run(0u, rows, acc, true, nullptr);
@@ -220,27 +222,30 @@ int main(int argc, char** argv) {
             bad += diff != 0 || !path;
         }
     }
-    if (argc > 2 && !std::strcmp(argv[2], "bench")) {
+    }
+    if (bench) {
         const unsigned masks[] = {0, 1, 2, 4, 8, 15};
-        for (int M : {2, 4, 6}) for (double late : {0.0, 900.0}) {
-            rig.l1_ready_us = late; rig.seam_accept_us = 60; rig.seam_plan_us = 60;
-            const std::vector<int> r(60, M), a(60, std::max(1, M / 2));
-            std::vector<std::vector<double>> v(std::size(masks));
-            for (int rep = 0; rep < 13; ++rep)
-                for (size_t k = 0; k < std::size(masks); ++k) {
-                    const size_t j = rep & 1 ? std::size(masks) - 1 - k : k;
-                    double ms = 0; rig.run(masks[j], r, a, false, &ms);
-                    if (rep) v[j].push_back(ms);
-                }
-            std::printf("M=%d layer 1 rows at %4.0f us |", M, late);
-            auto med = [](std::vector<double> x) { std::sort(x.begin(), x.end()); return x[x.size() / 2]; };
-            const double b = med(v[0]);
-            for (size_t j = 0; j < std::size(masks); ++j) {
-                auto x = v[j]; std::sort(x.begin(), x.end());
-                std::printf(" mask %u %.3f ms (%+.3f, iqr %.3f)", masks[j], med(x), med(x) - b, x[x.size() * 3 / 4] - x[x.size() / 4]);
+        constexpr size_t N = sizeof(masks) / sizeof(masks[0]);
+        const int M = std::atoi(argv[3]), reps = argc > 5 ? std::atoi(argv[5]) : 8;
+        rig.l1_ready_us = std::atof(argv[4]); rig.seam_accept_us = 60; rig.seam_plan_us = 60;
+        const std::vector<int> r(40, M), a(40, std::max(1, M / 2));
+        std::vector<std::vector<double>> v(N);
+        for (int rep = 0; rep <= reps; ++rep)
+            for (size_t k = 0; k < N; ++k) {
+                const size_t j = rep & 1 ? N - 1 - k : k;
+                double ms = 0; rig.run(masks[j], r, a, false, &ms);
+                if (rep) v[j].push_back(ms); // rep 0 captures the graphs
             }
-            std::printf("\n"); std::fflush(stdout);
+        for (auto& x : v) std::sort(x.begin(), x.end());
+        const double b = v[0][v[0].size() / 2];
+        std::printf("M=%d layer 1 rows at %.0f us, %d reps of 38 steps\n", M, rig.l1_ready_us, reps);
+        for (size_t j = 0; j < N; ++j) {
+            const auto& x = v[j];
+            std::printf("  mask %2u  %.3f ms  %+.3f  (iqr %.3f, min %.3f)\n", masks[j], x[x.size() / 2], x[x.size() / 2] - b,
+                        x[x.size() * 3 / 4] - x[x.size() / 4], x[0]);
         }
+        std::fflush(stdout);
+        std::_Exit(0);
     }
     std::printf("%s\n", bad ? "FAILED" : "PASSED: every mask gives the bits of the serial order");
     std::fflush(stdout);
