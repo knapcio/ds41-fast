@@ -7,6 +7,8 @@
 //                alpha 0 == the plain post-update.
 //  2. alpha 0    split boundary (post-update + pre-mix<2>) == stock fused boundary (pre-mix<1>),
 //                so an alpha-0 vector, or an unsteered layer, has the bits of a run without GLP.
+//  2b. o_proj    one coefficient per row (ds41_glp_row_scale_bf16) applied on load by the Attention->FFN
+//                kernel (P21B MODE 0, GLP_SUB) and by the post-update + fold == rows projected in place.
 //  3. half/row   every row of halves A and B, on every rank, for cold, resumed and small chunks has
 //                the bits of the same row computed alone in another batch.
 // `bench` prints the cost per layer at the 16K split. Kernels come from the production sources.
@@ -249,18 +251,20 @@ void fill_pool(Rows& p, Rng& r) {
     put(p.fcomb, d.data(), d.size() * 4); put(p.pm, e.data(), e.size() * 4);
 }
 
+int g_write_x = 1; // need_x_norm: 1 on KV and index source layers only
+
 // Standalone / stock-fused Attention pre-mix, same arguments as run_mb_prev_ffn_post_and_attn_pre.
 template <int MODE>
 void premix(const Layer& l, Rows& r, int off, int m, cudaStream_t st = nullptr) {
     const size_t o = static_cast<size_t>(off);
-    const int g = ds41_mhc_p13e_grid(m, 48, 1);
+    const int g = ds41_mhc_p13e_grid(m, 48, g_write_x);
     const bool one = MODE == 1;
     rt_mhc_p21b_128t_kernel<MODE><<<g, 128, 0, st>>>(
         r.h4 + o * 4 * kH, one ? r.attn + o * kH : nullptr, one ? r.apost + o * 4 : nullptr, one ? r.acomb + o * 16 : nullptr,
         one ? r.ffn + o * kH : nullptr, one ? r.fpost + o * 4 : nullptr, one ? r.fcomb + o * 16 : nullptr,
         r.pm + o * 4, l.hilo, l.scale, ds41::pack::DTYPE_F32, l.base, ds41::pack::DTYPE_F32, l.norm,
         nullptr, r.pm_next + o * 4, r.apost + o * 4, r.acomb + o * 16, l.scratch, r.x + o * kH,
-        r.q + o * kH, r.s + o * (kH / 32), nullptr, m, kH, ds41::kRmsNormEps, 1, false, 0, one ? m : 0);
+        r.q + o * kH, r.s + o * (kH / 32), nullptr, m, kH, ds41::kRmsNormEps, g_write_x, false, 0, one ? m : 0);
 }
 void post_update(Rows& r, int off, int m, cudaStream_t st = nullptr) {
     const size_t o = static_cast<size_t>(off);
@@ -277,9 +281,35 @@ void post_fold(const Layer& l, Rows& r, int off, int m, float alpha, cudaStream_
 void oproj(const Layer& l, Rows& r, int off, int m, float alpha, cudaStream_t st = nullptr) {
     GF_CHECK(ds41::cuda::launch_ds41_glp_project_rows_bf16(r.attn + static_cast<size_t>(off) * kH, l.dir, m, kH, alpha, st));
 }
+// Deferred o_proj: coefficient only, applied by the readers of `attn`.
+float* g_coef = nullptr; // [16384]
+void oproj_coef(const Layer& l, Rows& r, int off, int m, float alpha, cudaStream_t st = nullptr) {
+    ds41::cuda::ds41_glp_row_scale_bf16<kH><<<m, 256, 0, st>>>(r.attn + static_cast<size_t>(off) * kH, l.dir, alpha, g_coef + off);
+}
+void post_fold_deferred(const Layer& l, Rows& r, int off, int m, float alpha, cudaStream_t st = nullptr) {
+    const size_t o = static_cast<size_t>(off);
+    rt_glp_pp_post_update_fold_kernel<<<m, 256, 0, st>>>(
+        r.h4 + o * 4 * kH, r.attn + o * kH, r.apost + o * 4, r.acomb + o * 16, r.ffn + o * kH,
+        r.fpost + o * 4, r.fcomb + o * 16, l.dir, alpha, m, 0, m, g_coef + off);
+}
+// Attention post-update + FFN pre-mix (production: launch_ffn_mhc_p21b). Outputs go to the pre-mix fields.
+template <bool DEFER, bool GLP>
+void attn_to_ffn(const Layer& l, Rows& r, int off, int m, float* inv, uint8_t* packed, cudaStream_t st = nullptr) {
+    const size_t o = static_cast<size_t>(off);
+    const int g = ds41_mhc_p13e_grid(m, 48, 1);
+    rt_mhc_p21b_128t_kernel<0, DEFER, GLP><<<g, 128, 0, st>>>(
+        r.h4 + o * 4 * kH, r.attn + o * kH, r.apost + o * 4, r.acomb + o * 16, nullptr, nullptr, nullptr,
+        r.pm + o * 4, l.hilo, l.scale, ds41::pack::DTYPE_F32, l.base, ds41::pack::DTYPE_F32, l.norm, nullptr,
+        r.pm_next + o * 4, r.fpost + o * 4, r.fcomb + o * 16, l.scratch, r.x + o * kH,
+        r.q + o * kH, r.s + o * (kH / 32), packed, m, kH, ds41::kRmsNormEps, 1, true, 0, 0,
+        ds41::prefill_p21b::kMoeAgRowBytes, inv, GLP ? l.dir : nullptr, GLP ? g_coef + off : nullptr);
+}
+bool g_deferred = false;
 void glp_boundary(const Layer& l, Rows& r, int off, int m, float alpha) {
     if (m <= 0) return;
-    oproj(l, r, off, m, alpha); post_fold(l, r, off, m, alpha); premix<2>(l, r, off, m);
+    if (g_deferred) { oproj_coef(l, r, off, m, alpha); post_fold_deferred(l, r, off, m, alpha); }
+    else { oproj(l, r, off, m, alpha); post_fold(l, r, off, m, alpha); }
+    premix<2>(l, r, off, m);
     GF_CHECK(cudaGetLastError());
 }
 
@@ -344,6 +374,47 @@ unsigned long long test_alpha0(const Layer& l, Rows& pool, size_t* cases) {
     return bad;
 }
 
+// 2b. Deferred o_proj == in-place o_proj in both readers. Row 0 has a zero dot (signed zeros kept).
+template <bool DEFER>
+unsigned long long attn_case(const Layer& l, Rows& pool, int m, float alpha) {
+    const auto idx = iota_idx(m);
+    Rows a(m), b(m);
+    load_rows(pool, a, idx); load_rows(pool, b, idx);
+    float *ia = dalloc<float>(m), *ib = dalloc<float>(m);
+    const size_t pk = static_cast<size_t>(m) * ds41::prefill_p21b::kMoeAgRowBytes;
+    uint8_t *pa = dalloc<uint8_t>(pk), *pb = dalloc<uint8_t>(pk);
+    for (void* p : {(void*)ia, (void*)ib}) GF_CHECK(cudaMemset(p, 0, static_cast<size_t>(m) * 4));
+    GF_CHECK(cudaMemset(pa, 0, pk)); GF_CHECK(cudaMemset(pb, 0, pk));
+    oproj(l, a, 0, m, alpha);      attn_to_ffn<DEFER, false>(l, a, 0, m, ia, pa);
+    oproj_coef(l, b, 0, m, alpha); attn_to_ffn<DEFER, true>(l, b, 0, m, ib, pb);
+    GF_CHECK(cudaGetLastError()); GF_CHECK(cudaDeviceSynchronize());
+    unsigned long long bad = 0;
+    auto cmp = [&](const void* x, const void* y, size_t n) {
+        std::vector<uint8_t> hx(n), hy(n);
+        GF_CHECK(cudaMemcpy(hx.data(), x, n, cudaMemcpyDeviceToHost)); GF_CHECK(cudaMemcpy(hy.data(), y, n, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < n; ++i) bad += hx[i] != hy[i];
+    };
+    const size_t n = static_cast<size_t>(m);
+    cmp(a.x, b.x, n * kH * 2); cmp(a.q, b.q, n * kH); cmp(a.s, b.s, n * kH / 32); cmp(a.pm_next, b.pm_next, n * 16);
+    cmp(a.fpost, b.fpost, n * 16); cmp(a.fcomb, b.fcomb, n * 64); cmp(ia, ib, n * 4); cmp(pa, pb, pk);
+    for (void* p : {(void*)ia, (void*)ib, (void*)pa, (void*)pb}) GF_CHECK(cudaFree(p));
+    return bad;
+}
+unsigned long long test_deferred(const Layer& l, Rows& pool, size_t* cases) {
+    unsigned long long bad = 0;
+    for (int m : {512, 997}) for (float alpha : {1.0f, 0.65f, 8.0f, 0.0f}) {
+        const auto d0 = attn_case<false>(l, pool, m, alpha), d1 = attn_case<true>(l, pool, m, alpha);
+        Rows a(m), b(m); const auto idx = iota_idx(m);
+        load_rows(pool, a, idx); load_rows(pool, b, idx);
+        g_deferred = false; glp_boundary(l, a, 0, m, alpha);
+        g_deferred = true;  glp_boundary(l, b, 0, m, alpha);
+        const auto d2 = diff_rows(a, b, idx);
+        if (d0 + d1 + d2) std::printf("  deferred o_proj M=%d alpha=%g: FFN pre-mix %llu, with router fusion %llu, boundary %llu\n", m, alpha, d0, d1, d2);
+        bad += d0 + d1 + d2; *cases += 3;
+    }
+    return bad;
+}
+
 // 3. Rows of A/B halves on all ranks vs the same rows computed in one separate batch.
 unsigned long long test_rows(const Layer& l, Rows& pool, size_t* cases, size_t* rows_checked) {
     const int P = pool.cap;
@@ -378,27 +449,51 @@ unsigned long long test_rows(const Layer& l, Rows& pool, size_t* cases, size_t* 
     return bad;
 }
 
+// Time of one layer's GLP-dependent kernels. write_x_norm=0 is the common case (no KV or index source).
 void bench(const Layer& l, Rows& pool) {
+    double chunk[5] = {};
     for (int m : {2336, 1760, 512}) { // rank rows of A and B at 16384, and of a half at 4096
         std::vector<int> idx(m); for (int i = 0; i < m; ++i) idx[i] = i % pool.cap;
         Rows r(m); load_rows(pool, r, idx);
         cudaStream_t st; GF_CHECK(cudaStreamCreate(&st));
         cudaEvent_t e0, e1; GF_CHECK(cudaEventCreate(&e0)); GF_CHECK(cudaEventCreate(&e1));
-        auto time = [&](auto f) {
-            for (int i = 0; i < 5; ++i) f();
-            GF_CHECK(cudaEventRecord(e0, st)); for (int i = 0; i < 50; ++i) f(); GF_CHECK(cudaEventRecord(e1, st));
-            GF_CHECK(cudaEventSynchronize(e1)); float ms = 0; GF_CHECK(cudaEventElapsedTime(&ms, e0, e1)); return ms / 50.0;
+        float* inv = dalloc<float>(m);
+        auto one = [&](auto f, int it) {
+            GF_CHECK(cudaEventRecord(e0, st)); for (int i = 0; i < it; ++i) f(); GF_CHECK(cudaEventRecord(e1, st));
+            GF_CHECK(cudaEventSynchronize(e1)); float ms = 0; GF_CHECK(cudaEventElapsedTime(&ms, e0, e1)); return ms / double(it);
         };
-        const double stock = time([&] { premix<1>(l, r, 0, m, st); });
-        const double split = time([&] { oproj(l, r, 0, m, 1.0f, st); post_update(r, 0, m, st);
-            GF_CHECK(ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(r.h4, l.dir, m, kH, 1.0f, st)); premix<2>(l, r, 0, m, st); });
-        const double fused = time([&] { oproj(l, r, 0, m, 1.0f, st); post_fold(l, r, 0, m, 1.0f, st); premix<2>(l, r, 0, m, st); });
-        const double op = time([&] { oproj(l, r, 0, m, 1.0f, st); });
-        const double pf = time([&] { post_fold(l, r, 0, m, 1.0f, st); });
-        std::printf("bench rows=%d: stock boundary %.3f ms | GLP unfused %.3f | GLP fused %.3f (o_proj %.3f, post+fold %.3f) | GLP cost %.3f ms\n",
-                    m, stock, split, fused, op, pf, fused - stock);
+        auto stock = [&] { premix<1>(l, r, 0, m, st); };
+        auto pre2 = [&] { premix<2>(l, r, 0, m, st); };
+        auto fold = [&] { post_fold(l, r, 0, m, 1.0f, st); };
+        auto unfused = [&] { post_update(r, 0, m, st);
+            GF_CHECK(ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(r.h4, l.dir, m, kH, 1.0f, st)); };
+        auto mhc0 = [&] { attn_to_ffn<true, false>(l, r, 0, m, inv, nullptr, st); };
+        // Whole GLP-dependent part of a layer, in production order.
+        auto seq_stock = [&] { mhc0(); stock(); };
+        auto seq_v0 = [&] { oproj(l, r, 0, m, 1.0f, st); mhc0(); unfused(); pre2(); };
+        auto seq_v1 = [&] { oproj(l, r, 0, m, 1.0f, st); mhc0(); fold(); pre2(); };
+        auto seq_d1 = [&] { oproj_coef(l, r, 0, m, 1.0f, st); attn_to_ffn<true, true>(l, r, 0, m, inv, nullptr, st);
+                            post_fold_deferred(l, r, 0, m, 1.0f, st); pre2(); };
+        // Lower bound for a lazy rank-one correction: no extra h4 pass at all, only the coefficient.
+        auto seq_d2 = [&] { oproj_coef(l, r, 0, m, 1.0f, st); attn_to_ffn<true, true>(l, r, 0, m, inv, nullptr, st); stock(); };
+        std::vector<double> t[5];
+        for (int rep = 0; rep < 9; ++rep) { // interleaved, medians
+            t[0].push_back(one(seq_stock, 10)); t[1].push_back(one(seq_v0, 10)); t[2].push_back(one(seq_v1, 10));
+            t[3].push_back(one(seq_d1, 10)); t[4].push_back(one(seq_d2, 10));
+        }
+        double med[5];
+        for (int k = 0; k < 5; ++k) { std::sort(t[k].begin(), t[k].end()); med[k] = t[k][4]; if (m != 512) chunk[k] += med[k]; }
+        std::printf("rows %4d ms/layer: stock %.3f | separate fold %.3f | v1 %.3f | deferred o_proj %.3f | lazy lower bound %.3f\n",
+                    m, med[0], med[1], med[2], med[3], med[4]);
+        std::printf("          parts: pre-mix<1> %.3f, pre-mix<2> %.3f, post+fold %.3f, o_proj in place %.3f, coefficient %.3f\n",
+                    one(stock, 20), one(pre2, 20), one(fold, 20), one([&] { oproj(l, r, 0, m, 1.0f, st); }, 20),
+                    one([&] { oproj_coef(l, r, 0, m, 1.0f, st); }, 20));
+        GF_CHECK(cudaFree(inv));
         GF_CHECK(cudaEventDestroy(e0)); GF_CHECK(cudaEventDestroy(e1)); GF_CHECK(cudaStreamDestroy(st));
     }
+    std::printf("16,384-row chunk, A+B, 19 steered layers: GLP cost separate fold %.1f ms, v1 %.1f, deferred o_proj %.1f; "
+                "lazy correction saves at most %.1f more (17 boundaries)\n",
+                19 * (chunk[1] - chunk[0]), 19 * (chunk[2] - chunk[0]), 19 * (chunk[3] - chunk[0]), 17 * (chunk[3] - chunk[4]));
 }
 
 } // namespace glp_pp_test
@@ -409,14 +504,17 @@ int main(int argc, char** argv) {
     Layer l = make_layer(r);
     Rows pool(997);
     fill_pool(pool, r);
-    if (argc > 1 && std::strcmp(argv[1], "bench") == 0) { bench(l, pool); return 0; }
+    g_coef = dalloc<float>(16384);
+    if (argc > 1 && std::strcmp(argv[1], "bench") == 0) { g_write_x = 0; bench(l, pool); return 0; }
     size_t cases = 0, rows = 0;
     const auto b1 = test_fused(l, pool, &cases);
     const auto b2 = test_alpha0(l, pool, &cases);
-    const auto b3 = test_rows(l, pool, &cases, &rows);
-    std::printf("test_glp_pingpong_gpu: %zu cases, %zu half rows; differing words: fused %llu, alpha0 %llu, rows %llu\n",
-                cases, rows, b1, b2, b3);
-    if (b1 + b2 + b3) { std::printf("FAIL\n"); return 1; }
+    const auto b4 = test_deferred(l, pool, &cases);
+    unsigned long long b3 = 0;
+    for (bool d : {false, true}) { g_deferred = d; b3 += test_rows(l, pool, &cases, &rows); }
+    std::printf("test_glp_pingpong_gpu: %zu cases, %zu half rows; differing words: fused %llu, alpha0 %llu, deferred o_proj %llu, rows %llu\n",
+                cases, rows, b1, b2, b4, b3);
+    if (b1 + b2 + b3 + b4) { std::printf("FAIL\n"); return 1; }
     std::printf("PASS\n");
     return 0;
 }
