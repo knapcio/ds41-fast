@@ -916,7 +916,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         } else stamp_decode(p36a::offset(layer_id, p36a::MoeAr));
         // Pass 15 Archaeology MAX_BS=7 gate: disable L2PF for M > 42 (B > 7) to avoid C16 L2 thrash (+2.75 ms/step)!
         if (sp_active || force_prefill_kernels || M > 42 || weights_->world_size() <= 1) return;
-        if (env_ring_wait_l2pf_skip_when_mhc_deferred() && mhc_behind_ar_ && comm_.ar_overlap_supported) return;
+        // The skip knob is stale once the side stream runs the FFN projection (not in this window).
+        if (l2pf_windows::skip_ring_l2pf_for_deferred_mhc(
+                env_ring_wait_l2pf_skip_when_mhc_deferred(), mhc_behind_ar_, comm_.ar_overlap_supported,
+                ds41::mhc_behind_ar::side_stream_ffn(mhc_side_mode_) && mhc_side_decode_scope_)) return;
         if (!env_ring_wait_l2pf() || !comm_.set_next_l2_prefetch) return;
         const int next_lid = layer_id + 1;
         if (next_lid >= cfg_.end_layer || !weights_->has_layer(next_lid)) return;
@@ -932,7 +935,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             ds41::sharded::should_shard_qkv(
                 W, M, kQLoraRank, kHeadDim, static_cast<bool>(comm_.allgather_bf16),
                 comm_.ring_decode_ag_enabled, /*sp_active=*/false);
-        if (next_shard_qkv && p38a::split_prefetch(M) && comm_.decode_direct_mr_enabled &&
+        // DS41_L2PF_WINDOWS bit 8 (W1): the same wq_a + wkv slices without the P38A Z2B AG hint.
+        if (next_shard_qkv && (p38a::split_prefetch(M) || l2pf_windows::w1_qkv(M)) &&
+            comm_.decode_direct_mr_enabled &&
             next_lw.wq_a.valid() && next_lw.wkv.valid()) {
             const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank);
             const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim);

@@ -992,7 +992,10 @@ struct Tp4CommHooks {
         int M, int H, float eps,
         cudaStream_t stream
     )> wormhole_2wave_finish_fused_mhc_epilogue;
-    std::function<bool(size_t elems_per_rank, cudaStream_t stream)> direct_mr_wait_allgather_bf16;
+    // DS41_L2PF_WINDOWS bit 1: optional (pf_ptr, pf_bytes) read-only L2 prefetch span issued by
+    // the waiting kernel's spare warps until the gather lands (nullptr/0: today's 1-warp wait).
+    std::function<bool(size_t elems_per_rank, cudaStream_t stream, const void* pf_ptr, size_t pf_bytes)>
+        direct_mr_wait_allgather_bf16;
     std::function<bool(__nv_bfloat16* d_out_all, size_t elems_per_rank, cudaStream_t stream)> direct_mr_finish_allgather_bf16;
 
     // Pass 16B: Producer-to-NIC Direct-MR W2 Slot-5 TX hooks (0-ULP, eliminates 503.3 MB/L stage copy!).

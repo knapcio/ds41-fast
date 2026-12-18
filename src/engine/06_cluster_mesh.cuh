@@ -1049,9 +1049,9 @@ public:
                         }
                     }
                     hooks.direct_mr_wait_allgather_bf16 = [this](
-                        size_t elems_per_rank, cudaStream_t stream
+                        size_t elems_per_rank, cudaStream_t stream, const void* pf_ptr, size_t pf_bytes
                     ) -> bool {
-                        return this->ring_direct_mr_wait_allgather_bf16(elems_per_rank, stream);
+                        return this->ring_direct_mr_wait_allgather_bf16(elems_per_rank, stream, pf_ptr, pf_bytes);
                     };
                     hooks.direct_mr_finish_allgather_bf16 = [this](
                         __nv_bfloat16* d_out_all, size_t elems_per_rank, cudaStream_t stream
@@ -4936,7 +4936,8 @@ private:
         return (ep_err == cudaSuccess) && (cudaGetLastError() == cudaSuccess);
     }
 
-    bool ring_direct_mr_wait_allgather_bf16(size_t elems_per_rank, cudaStream_t stream) {
+    bool ring_direct_mr_wait_allgather_bf16(size_t elems_per_rank, cudaStream_t stream,
+                                            const void* pf_ptr = nullptr, size_t pf_bytes = 0u) {
         if (elems_per_rank == 0u) return true;
         if (world_size_ != 4 || poisoned_ || !ring_direct_active()) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
@@ -4954,8 +4955,12 @@ private:
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
 
-        ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
-            d_ctrl, static_cast<uint64_t>(elems_per_rank) * sizeof(uint16_t), 40000000u, 0ull, d_ds);
+        // DS41_L2PF_WINDOWS bit 1: warps 1..7 prefetch the span while warp 0 polls, and all
+        // exit as soon as the gather lands (same multi-warp path as the AR waits). Hints only.
+        const bool attach_pf = ring_wait_l2pf_enabled_ && pf_ptr != nullptr && pf_bytes > 0u;
+        ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, attach_pf ? 256u : 32u, 0, stream>>>(
+            d_ctrl, static_cast<uint64_t>(elems_per_rank) * sizeof(uint16_t), 40000000u, 0ull, d_ds,
+            attach_pf ? pf_ptr : nullptr, attach_pf ? pf_bytes : 0u);
         record_ring_pending_stream(stream);
         return cudaGetLastError() == cudaSuccess;
     }

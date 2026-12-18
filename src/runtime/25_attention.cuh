@@ -479,9 +479,30 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     R * qr_local, R * kv_local, stream_, -1, qkv_dmr_sink);
                 mark(p38a::QReady);
                 if (p12_qkv_post_norms_ok) {
+                    // DS41_L2PF_WINDOWS bit 1 (W2): the AG wait kernel's spare warps prefetch this
+                    // layer's wq_b slice (Z2B blob if active, else raw FP8) until the gather lands.
+                    const void* ag_pf_ptr = nullptr;
+                    size_t      ag_pf_bytes = 0u;
+                    const bool ag_wqb_pf = l2pf_windows::ag_wqb(M) && env_ring_wait_l2pf();
+                    if (ag_wqb_pf) {
+                        const int wqb_off_pf = lw.attn_sharded_in_pack ? 0 : R * H_local * kHeadDim;
+                        const void* zp = nullptr;
+                        size_t      zb = 0u;
+                        if (z2b_bridge_ && z2b_bridge_->wq_b_prefetch_span(
+                                layer_id, M, H_local * kHeadDim, kQLoraRank, wqb_off_pf, zp, zb)) {
+                            ag_pf_ptr   = zp;
+                            ag_pf_bytes = std::min<size_t>(zb, l2pf_windows::kSpanCapBytes);
+                        } else if (lw.wq_b.valid() && lw.wq_b.cols == kQLoraRank) {
+                            const auto sp = l2pf_windows::wq_b_raw_span(
+                                lw.wq_b.weight, lw.wq_b.rows, lw.wq_b.cols, wqb_off_pf, H_local * kHeadDim);
+                            ag_pf_ptr   = sp.ptr;
+                            ag_pf_bytes = sp.bytes;
+                        }
+                    }
                     // A/B: prime only the actual Z2B blob while AG is in flight.
                     // A bounded async hint leaves the wait/credit protocol unchanged.
-                    if (p38a::split_prefetch(M) && z2b_bridge_ && env_ring_wait_l2pf()) {
+                    // (Superseded by W2 above when DS41_L2PF_WINDOWS bit 1 is set.)
+                    if (!ag_wqb_pf && p38a::split_prefetch(M) && z2b_bridge_ && env_ring_wait_l2pf()) {
                         const void* ptr = nullptr;
                         size_t bytes = 0;
                         const int off = lw.attn_sharded_in_pack ? 0 : R * H_local * kHeadDim;
@@ -492,7 +513,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             p20bd::cuda::launch_attn_window_l2pf(plan, 1, 0, stream_, true);
                         }
                     }
-                    if (!comm_.direct_mr_wait_allgather_bf16(elems_per_rank, stream_)) {
+                    if (!comm_.direct_mr_wait_allgather_bf16(elems_per_rank, stream_, ag_pf_ptr, ag_pf_bytes)) {
                         if (err_out) *err_out = "TP4 Pass 17D-C Direct-MR QKV AG wait failed";
                         return false;
                     }
@@ -1569,7 +1590,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 pf_plan,
                 ds41::p20bd::env_attn_l2pf_ctas(),
                 ds41::p20bd::env_attn_l2pf_pace_ns(),
-                s_aux_, bulk_l2pf);
+                s_aux_, bulk_l2pf, l2pf_windows::w3_evict_normal());
             aux_stream_used_ = true;
         }
     } else if (!ring_wait_l2pf_active && !force_prefill_kernels && M_q >= 2 && M_q <= 16 && env_l2pf() && s_aux_ != nullptr && weights_->world_size() > 1 && lw.wo_a.valid()) {
@@ -2194,8 +2215,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     }
     // Pass 14A/14D + Archaeology MAX_BS=7 gate (M <= 42): Kimi-Fast wait-warp L2 prefetch of shared_w1 + shared_w3!
     // Disabled for M > 42 (B > 7) so C16 avoids the +2.75 ms/step L2 cache thrash penalty.
-    const bool skip_ring_l2pf_mhc =
-        env_ring_wait_l2pf_skip_when_mhc_deferred() && mhc_behind_ar_ && comm_.ar_overlap_supported;
+    // The skip knob is stale once the side stream runs the attention projection (not in this window).
+    const bool skip_ring_l2pf_mhc = l2pf_windows::skip_ring_l2pf_for_deferred_mhc(
+        env_ring_wait_l2pf_skip_when_mhc_deferred(), mhc_behind_ar_, comm_.ar_overlap_supported,
+        ds41::mhc_behind_ar::side_stream_attn(mhc_side_mode_) && mhc_side_decode_scope_);
     if (ring_wait_l2pf_active && !skip_ring_l2pf_mhc && !force_prefill_kernels && M_q <= 42 && W > 1 && lw.shared_w1.valid()) {
         const size_t sh1_bytes = std::min<size_t>(
             static_cast<size_t>(lw.shared_w1.rows) * lw.shared_w1.cols, 8ULL * 1024 * 1024);
@@ -2203,7 +2226,17 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         const size_t sh3_bytes = lw.shared_w3.valid()
             ? std::min<size_t>(static_cast<size_t>(lw.shared_w3.rows) * lw.shared_w3.cols, 8ULL * 1024 * 1024)
             : 0u;
-        comm_.set_next_l2_prefetch(lw.shared_w1.weight, sh1_bytes, sh3_ptr, sh3_bytes);
+        // DS41_L2PF_WINDOWS bit 2 (W4): router gate first (the router CTAs are the co-scheduled grid's
+        // long pole), then shared_w1. Without the bit, or without a bf16 gate: shared_w1 + shared_w3.
+        const bool gate_first = l2pf_windows::attn_ar_gate(M_q) && lw.ffn_gate_weight.valid() &&
+            lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16;
+        const size_t gate_bytes = gate_first
+            ? static_cast<size_t>(lw.ffn_gate_weight.rows) * static_cast<size_t>(lw.ffn_gate_weight.cols) * 2u
+            : 0u;
+        const auto pf = l2pf_windows::attn_ar_spans(
+            gate_first, lw.ffn_gate_weight.data, gate_bytes,
+            lw.shared_w1.weight, sh1_bytes, sh3_ptr, sh3_bytes);
+        comm_.set_next_l2_prefetch(pf.s0.ptr, pf.s0.bytes, pf.s1.ptr, pf.s1.bytes);
     } else if (!ring_wait_l2pf_active && !force_prefill_kernels && M_q <= 16 && env_l2pf() && s_aux_ != nullptr && W > 1 && lw.shared_w1.valid()) {
         const size_t sh1_bytes = std::min<size_t>(
             static_cast<size_t>(lw.shared_w1.rows) * lw.shared_w1.cols, 2ULL * 1024 * 1024);
