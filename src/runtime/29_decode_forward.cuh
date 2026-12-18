@@ -2599,7 +2599,11 @@ bool Ds41Tp4Runtime::forward_tokens(
 
         bool suppress_next_fusion =
             glp_post_layer_active(L) ||
-            (L + 1 < cfg_.end_layer && glp_hc_fold_layer_active(L));
+            (L + 1 < cfg_.end_layer && glp_hc_fold_layer_active(L)) ||
+            // Ping-pong prefill ends after layer 19 and computes the input of layer 20 with
+            // rt_mhc_pre_mix_rmsnorm_kernel. The fused layer 19 -> 20 kernel rounds a few elements
+            // differently, so single-batch chunks must not use it there: a conversation mixes both.
+            (ced_active && sp_active && L == 19);
         if (ced_active && ced_exact_trim) {
             if (cur_M_q == 0) {
                 suppress_next_fusion = true;
