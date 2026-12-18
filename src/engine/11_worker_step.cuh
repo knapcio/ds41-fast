@@ -182,6 +182,14 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 nvme_kv_begin_spill_locked(engine, cmd);
                 return DS41_OK;
             }
+            if (cmd.kind == kNvmeKvRetain) {
+                const auto& live = engine->cluster.last_worker_nvme_kv_live();
+                if (engine->nvme_kv) {
+                    (void)engine->nvme_kv->store->retain(live.data(), live.size());
+                    engine->nvme_kv->writer.kick(); // erase what was dropped, write the new times
+                }
+                return DS41_OK;
+            }
             bool committed = false; // a failed restore is not an error, a failed vote is
             return nvme_kv_restore_and_vote_locked(engine, cmd, &committed) ? DS41_OK : DS41_ERR_INTERNAL;
         }

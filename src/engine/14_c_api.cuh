@@ -1711,6 +1711,9 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
             }
         }
+        if (engine->nvme_kv && adopted_parked) {
+            nvme_kv_note_hit_locked(engine, resumed_parked ? resume_donor : park_match.slot_id);
+        }
         if (slot_id < 0) {
             std::fprintf(stderr,
                 "[ds41_engine] submit rejected req=%llu: no free slot available (active=%zu, parked=%zu, max_slots=%u)\n",

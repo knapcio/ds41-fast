@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 
 using namespace ds41::nvme_kv;
@@ -16,6 +17,9 @@ static std::string g_dir;
 static std::mt19937_64 g_rng(20261218);
 static int32_t rnd(int32_t a, int32_t b) { return a + static_cast<int32_t>(g_rng() % static_cast<uint64_t>(b - a + 1)); }
 static Digest id_of(uint8_t v) { Digest d{}; d.fill(v); return d; }
+
+static int64_t wall() { return static_cast<int64_t>(std::time(nullptr)); }
+static constexpr int64_t kHour = 3600, kTtl = 168 * kHour;
 
 static std::string fresh_dir() {
     static int n = 0;
@@ -254,6 +258,7 @@ static void test_crash_recovery() {
             if (at != 0u && std::strcmp(stage, "data") != 0) continue;
             const auto sc = cfg_for(fresh_dir(), 40);
             Conv keep(31, 9000, 400), old(32, 10000, 500), big(33, 30000, 1500); // 8 + 9 + 27 > 40: evicts
+            keep.m.created_unix = old.m.created_unix + 1; // after a restart the LRU order is the last use
             {
                 Tier t;
                 CHECK(t.up(sc, id_of(1)));
@@ -328,7 +333,7 @@ static void test_eviction_bound() {
     CHECK(::stat(t.store->path().c_str(), &st0) == 0);
     for (uint64_t uid = 100; uid < 140; ++uid) {
         Conv c(uid, rnd(300, 20000), rnd(1, 600));
-        if (t.store->find(uid - 1, nullptr) && uid % 3 == 0) t.store->touch(uid - 1);
+        if (t.store->find(uid - 1, nullptr) && uid % 3 == 0) t.store->touch(uid - 1, 1);
         CHECK(t.spill(c));
         all.emplace(uid, std::move(c));
         uint32_t used = 0;
@@ -348,7 +353,7 @@ static void test_eviction_bound() {
     CHECK(l.up(s2, id_of(1)));
     Conv x(1, 1000, 150), y(2, 1000, 150), z(3, 1000, 150), q(4, 1000, 150); // 3 blocks each
     CHECK(l.spill(x) && l.spill(y) && l.spill(z));
-    l.store->touch(1);
+    l.store->touch(1, 1);
     CHECK(l.spill(q) && l.store->find(1, nullptr) && !l.store->find(2, nullptr) && l.store->find(3, nullptr));
     CHECK(l.spill(y, {1, 3}) && l.store->count() == 2); // supersede drops 1 (3 was evicted as LRU)
     l.down();
@@ -476,23 +481,209 @@ static bool file_contains(const std::string& path, const void* needle, size_t n)
     return hit;
 }
 
-static void test_wipe_and_expiry() {
-    auto sc = cfg_for(fresh_dir(), 30);
-    sc.max_age_s = 3600;
+// Any trace of a conversation: tokens from each block-sized stretch, and KV pages.
+static bool traces(const std::string& path, Conv& c) {
+    for (size_t i = 100; i + 16 <= c.tokens.size(); i += 4000) if (file_contains(path, &c.tokens[i], 64)) return true;
+    for (size_t i = 0; i < c.pages.size(); i += 40) if (file_contains(path, &c.pool[i * Conv::kPage], 64)) return true;
+    return false;
+}
+static void sweep_now(Tier& t) {
+    t.w.kick();
+    const auto end = Clock::now() + std::chrono::seconds(20);
+    while (!t.w.swept() && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(t.w.swept());
+}
+
+static void test_wipe() {
+    const auto sc = cfg_for(fresh_dir(), 30);
     Tier t;
     CHECK(t.up(sc, id_of(1)));
     Conv a(81, 9000, 100), b(82, 9000, 100);
-    b.m.created_unix -= 7200;
-    CHECK(t.spill(a) && t.spill(b));
-    CHECK(file_contains(t.store->path(), &a.tokens[100], 64));
-    CHECK(t.store->drop_expired(static_cast<int64_t>(std::time(nullptr))) == 1 && !t.store->find(82, nullptr));
-    CHECK(t.store->wipe() && t.store->count() == 0 && t.store->free_blocks() == 30);
-    CHECK(!file_contains(t.store->path(), &a.tokens[100], 64) && !file_contains(t.store->path(), &b.tokens[100], 64));
+    CHECK(t.spill(a) && t.spill(b) && traces(t.store->path(), a));
+    CHECK(t.store->drop(82));
+    CHECK(t.w.halt_sweep(1000) && t.store->wipe() && t.store->count() == 0 && t.store->free_blocks() == 30);
+    CHECK(!traces(t.store->path(), a) && !traces(t.store->path(), b) && t.store->erase_pending() == 0);
     CHECK(t.spill(a)); // still usable, same identity
     t.down();
     Tier u;
     CHECK(u.up(sc, id_of(1)) && u.fresh.empty() && u.store->count() == 1);
     u.down();
+}
+
+static void test_ttl_expiry_erases_data() {
+    const auto sc = cfg_for(fresh_dir(), 40);
+    Tier t;
+    CHECK(t.up(sc, id_of(1)));
+    const int64_t now = wall();
+    Conv a(201, 20000, 300, 19000), b(202, 20000, 300);
+    a.m.created_unix = now - kTtl + 60;
+    b.m.created_unix = now;
+    CHECK(t.spill(a) && t.spill(b));
+    CHECK(t.store->expire(now).empty() && t.store->expire(now + 59).empty());
+    Conv o = a.blank();
+    CHECK(t.restore(201, &o) && o.same(a) && traces(t.store->path(), a));
+    const auto gone = t.store->expire(now + 60); // exactly 7 days after its last use
+    CHECK(gone.size() == 1 && gone[0] == 201);
+    CHECK(!t.store->find(201, nullptr) && !t.restore(201, &o)); // at once, before any sweep
+    CHECK(t.store->erase_pending() > 0);
+    sweep_now(t);
+    CHECK(t.store->erase_pending() == 0 && t.w.stats().erased_blocks > 0);
+    CHECK(!traces(t.store->path(), a));
+    o = b.blank();
+    CHECK(t.restore(202, &o) && o.same(b) && traces(t.store->path(), b));
+    t.down();
+    Tier u; // nothing comes back
+    CHECK(u.up(sc, id_of(1)) && u.store->count() == 1 && !u.store->find(201, nullptr) && u.store->erase_pending() == 0);
+    u.down();
+    auto none = cfg_for(fresh_dir(), 40); // TTL 0: never
+    none.ttl_s = 0;
+    Tier v;
+    CHECK(v.up(none, id_of(1)) && v.spill(a) && v.store->expire(now + 1000 * kTtl).empty() && v.store->count() == 1);
+    v.down();
+}
+
+static void test_ttl_refresh_on_hit() {
+    const auto sc = cfg_for(fresh_dir(), 40);
+    const int64_t now = wall();
+    Conv a(211, 9000, 100), b(212, 9000, 100);
+    a.m.created_unix = b.m.created_unix = now - 6 * 24 * kHour;
+    {
+        Tier t;
+        CHECK(t.up(sc, id_of(1)) && t.spill(a) && t.spill(b));
+        t.store->touch(211, now);
+        sweep_now(t); // writes the time
+        t.down();
+    }
+    Tier t; // the refresh survives a restart
+    CHECK(t.up(sc, id_of(1)) && t.store->count() == 2);
+    Record r;
+    CHECK(t.store->find(211, &r) && r.last_used == now);
+    const auto gone = t.store->expire(now + 2 * 24 * kHour); // a: 2 days since the hit; b: 8 days
+    CHECK(gone.size() == 1 && gone[0] == 212 && t.store->find(211, nullptr));
+    CHECK(t.store->expire(now + kTtl).size() == 1 && t.store->count() == 0);
+    t.down();
+    // A damaged usage slot falls back to the creation time (earlier, so never a longer life).
+    const auto s2 = cfg_for(fresh_dir(), 40);
+    { Tier u; CHECK(u.up(s2, id_of(1)) && u.spill(a)); u.store->touch(211, now); sweep_now(u); CHECK(u.store->find(211, &r)); u.down(); }
+    flip(Store::file_path(s2.dir, 0), kUsageOffset + r.entry * sizeof(UsageSlot) + 9);
+    Tier u;
+    CHECK(u.up(s2, id_of(1)) && u.store->find(211, &r) && r.last_used == a.m.created_unix);
+    u.down();
+}
+
+static void test_ttl_startup_sweep() {
+    const auto sc = cfg_for(fresh_dir(), 40);
+    Conv a(221, 20000, 300), b(222, 20000, 300);
+    a.m.created_unix = wall() - kTtl - 1;
+    { Tier t; CHECK(t.up(sc, id_of(1)) && t.spill(a) && t.spill(b)); t.down(); }
+    CHECK(traces(Store::file_path(sc.dir, 0), a));
+    Tier t; // rank 0 start: expire, then build the index, then serve
+    CHECK(t.up(sc, id_of(1)));
+    CHECK(t.store->expire(wall()).size() == 1);
+    const auto uids = t.store->uids();
+    CHECK(uids.size() == 1 && uids[0] == 222);
+    sweep_now(t);
+    CHECK(!traces(t.store->path(), a) && traces(t.store->path(), b));
+    t.down();
+    // Data without a record: a crash while storing, and a crash between erasing and the bitmap.
+    for (const char* stage : {"data", "entry", "erased"}) {
+        const auto s2 = cfg_for(fresh_dir(), 40);
+        Conv c(223, 20000, 300);
+        {
+            Tier u;
+            CHECK(u.up(s2, id_of(1), fast_cfg(), [&](const char* s, uint32_t n) { return std::strcmp(s, stage) != 0 || (n != 5u && std::strcmp(s, "data") == 0); }));
+            (void)u.spill(c, {}, false);
+            const auto end = Clock::now() + std::chrono::seconds(20);
+            while (u.w.pending() && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (std::strcmp(stage, "erased") == 0) { CHECK(u.store->drop(223)); sweep_now(u); CHECK(u.store->erase_pending() > 0); }
+            u.down();
+        }
+        if (std::strcmp(stage, "erased") != 0) CHECK(traces(Store::file_path(s2.dir, 0), c));
+        Tier u;
+        CHECK(u.up(s2, id_of(1)) && u.store->count() == 0 && u.store->erase_pending() > 0);
+        sweep_now(u);
+        CHECK(!traces(u.store->path(), c) && u.store->erase_pending() == 0);
+        u.down();
+    }
+}
+
+// Evicted, superseded, dropped and cancelled records leave no readable data either.
+static void test_unreferenced_data_is_erased() {
+    const auto sc = cfg_for(fresh_dir(), 60);
+    Tier t;
+    CHECK(t.up(sc, id_of(1)));
+    Conv a(231, 20000, 300), b(232, 20000, 400), c(233, 20000, 300);
+    CHECK(t.spill(a) && t.spill(b, {231}) && !t.store->find(231, nullptr) && traces(t.store->path(), a));
+    CHECK(t.spill(c) && t.store->drop(233) && traces(t.store->path(), c)); // c went into a's blocks
+    sweep_now(t);
+    CHECK(!traces(t.store->path(), a) && !traces(t.store->path(), c));
+    Conv o = b.blank();
+    CHECK(t.restore(232, &o) && o.same(b));
+    // Reuse prefers such blocks; spills go first and the sweep finishes afterwards.
+    for (uint64_t uid = 240; uid < 250; ++uid) {
+        Conv x(uid, 9000, 300);
+        CHECK(t.spill(x));
+        t.w.kick();
+        CHECK(t.store->drop(uid));
+    }
+    Conv last(251, 9000, 300);
+    CHECK(t.spill(last));
+    sweep_now(t);
+    CHECK(t.store->erase_pending() == 0);
+    o = last.blank();
+    CHECK(t.restore(251, &o) && o.same(last));
+    t.down();
+}
+
+static void test_ttl_clock_jumps() {
+    const auto sc = cfg_for(fresh_dir(), 40);
+    const int64_t now = wall();
+    Tier t;
+    CHECK(t.up(sc, id_of(1)));
+    Conv a(261, 9000, 100);
+    a.m.created_unix = now + 10 * 365 * 24 * kHour; // stored while the clock was ten years ahead
+    CHECK(t.spill(a));
+    CHECK(t.store->expire(now).empty()); // fresh from now
+    Record r;
+    CHECK(t.store->find(261, &r) && r.last_used == now);
+    sweep_now(t);
+    t.down();
+    CHECK(t.up(sc, id_of(1)) && t.store->find(261, &r) && r.last_used == now); // and it is written down
+    CHECK(t.store->expire(now + kTtl - 1).empty());
+    CHECK(t.store->expire(now - 3 * 24 * kHour).empty()); // clock set back three days: restarts there
+    CHECK(t.store->find(261, &r) && r.last_used == now - 3 * 24 * kHour);
+    CHECK(t.store->expire(now + 4 * 24 * kHour).size() == 1); // seven days later: not immortal
+    t.down();
+    // Extreme values must not overflow into "fresh".
+    CHECK(ttl_expired(0, std::numeric_limits<int64_t>::max() / 2, kTtl) && !ttl_expired(std::numeric_limits<int64_t>::max(), 0, kTtl));
+}
+
+// Ranks 1-3 follow rank 0's list: same records, same times, orphans removed and erased.
+static void test_retain_lockstep() {
+    const int64_t now = wall();
+    Tier r0, r1;
+    CHECK(r0.up(cfg_for(fresh_dir(), 40), id_of(1)) && r1.up(cfg_for(fresh_dir(), 40), id_of(1)));
+    Conv a(271, 9000, 100), b(272, 9000, 100), orphan(273, 9000, 100), late(274, 9000, 100);
+    a.m.created_unix = now - kTtl;
+    for (Tier* t : {&r0, &r1}) CHECK(t->spill(a) && t->spill(b));
+    CHECK(r1.spill(orphan)); // stored on this rank only
+    CHECK(r1.spill(late));   // rank 0 is still writing it
+    Record pending;
+    CHECK(r0.store->reserve(late.m, &pending));
+    r0.store->touch(272, now - 100);
+    CHECK(r0.store->expire(now).size() == 1);
+    const auto live = r0.store->live(now);
+    CHECK(live.size() == 2);
+    CHECK(r1.store->retain(live.data(), live.size()) == 2);
+    CHECK((r1.store->uids() == std::vector<uint64_t>{272, 274}));
+    Record r;
+    CHECK(r1.store->find(272, &r) && r.last_used == now - 100);
+    sweep_now(r1);
+    CHECK(!traces(r1.store->path(), a) && !traces(r1.store->path(), orphan) && traces(r1.store->path(), b));
+    CHECK(r1.store->retain(nullptr, 0) == 2 && r1.store->count() == 0);
+    r0.store->release(pending);
+    r0.down();
+    r1.down();
 }
 
 static bool same_plan(const pr::Plan& a, const pr::Plan& b) {
@@ -582,6 +773,8 @@ static void test_index() {
     CHECK(ix.covers(a.chain, 60000, 60000, 60000, 0) && !ix.covers(a.chain, 60000, 60000, 60000, 1));
     const auto sup = ix.covered_by(b.chain, 90000, 90000, 0, 4);
     CHECK(sup.size() == 2); // itself and the shorter turn
+    CHECK(ix.same_line(a.chain, 60000, 0).size() == 2 && ix.same_line(b.chain, 90000, 0).size() == 2);
+    CHECK(ix.same_line(token_chain(edited.data(), edited.size()), 90000, 0).empty() && ix.same_line(a.chain, 60000, 7).empty());
     ix.retain({92});
     CHECK(ix.size() == 1 && !ix.covers(b.chain, 90001, 90000, 0, 0));
 }
@@ -595,6 +788,12 @@ static void test_env() {
     ::setenv("DS41_NVME_KV_DIR", "/x/y/", 1);
     ::setenv("DS41_NVME_KV_GIB", "junk", 1);
     ::setenv("DS41_NVME_KV_DEADLINE_MS", "99999", 1);
+    CHECK(TierConfig::from_env().ttl_s == kTtl);
+    ::setenv("DS41_NVME_KV_TTL_HOURS", "0.5", 1);
+    CHECK(TierConfig::from_env().ttl_s == 1800);
+    ::setenv("DS41_NVME_KV_TTL_HOURS", "0", 1);
+    CHECK(TierConfig::from_env().ttl_s == 0);
+    ::unsetenv("DS41_NVME_KV_TTL_HOURS");
     const auto c = TierConfig::from_env();
     CHECK(c.enabled && c.dir == "/x/y" && c.file_bytes == 32ULL << 30 && c.deadline_ms == 4000); // below the 5 s mesh timeout
     for (const char* n : {"DS41_NVME_KV", "DS41_NVME_KV_DIR", "DS41_NVME_KV_GIB", "DS41_NVME_KV_DEADLINE_MS"}) ::unsetenv(n);
@@ -605,6 +804,8 @@ static int emit(const std::string& dir) {
     Tier t;
     Conv a(1, 9000, 100), b(2, 20000, 200, 19000);
     const bool ok = t.up(cfg_for(dir, 20), id_of(9)) && t.spill(a) && t.spill(b);
+    t.store->touch(1, static_cast<int64_t>(std::time(nullptr)) - 5 * 3600); // written to the usage table only
+    CHECK(t.store->flush_usage());
     t.down();
     return ok ? 0 : 1;
 }
@@ -628,7 +829,13 @@ int main(int argc, char** argv) {
     test_rate_limit();
     test_deadline();
     test_open_refusals();
-    test_wipe_and_expiry();
+    test_wipe();
+    test_ttl_expiry_erases_data();
+    test_ttl_refresh_on_hit();
+    test_ttl_startup_sweep();
+    test_unreferenced_data_is_erased();
+    test_ttl_clock_jumps();
+    test_retain_lockstep();
     test_index();
     test_restricted_donor_is_equivalent();
     (void)std::system(("rm -rf '" + g_dir + "'").c_str());

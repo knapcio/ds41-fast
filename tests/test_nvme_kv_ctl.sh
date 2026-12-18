@@ -7,7 +7,10 @@ D=$(mktemp -d "${TMPDIR:-/tmp}/ds41nvkctl.XXXXXX"); D=$(cd "$D" && pwd -P); trap
 fail() { echo "FAIL test_nvme_kv_ctl: $*" >&2; exit 1; }
 "$BIN" --emit "$D/kv" 2>/dev/null
 out=$(python3 -I scripts/nvme_kv_ctl.py status --dir "$D/kv")
-echo "$out" | grep -q 'not in use, mode 0600, .* 2 conversations, 0.03M tokens' || fail "status: $out"
+for want in 'not in use, mode 0600' 'entries: 2, [0-9]* bytes .* 0.03M tokens' \
+            'last used: oldest 5.0 h ago, newest 0.0 h ago' 'TTL since last use: 7.0 days' 'waiting to be erased: 0 MiB'; do
+  echo "$out" | grep -q "$want" || fail "status lacks '$want': $out"
+done
 python3 -I scripts/nvme_kv_ctl.py wipe --dir "$D/kv" | grep -q deleted || fail "wipe"
 [ ! -e "$D/kv/rank0.kv" ] || fail "file still there"
 python3 -I scripts/nvme_kv_ctl.py status --dir "$D/kv" | grep -q 'no stored conversations' || fail "status after wipe"

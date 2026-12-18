@@ -44,7 +44,7 @@ struct TierConfig {
     double busy_write_mbps = 64.0;  // engine active; 0 = pause
     int64_t deadline_ms = 2500;     // restore, per rank; below the 5 s mesh timeout
     int64_t flush_ms = 4000;        // clean shutdown
-    int64_t max_age_s = 168 * 3600;
+    int64_t ttl_s = 168 * 3600;     // since last use; 0 = no limit
     bool verify_device = false;
     int read_threads = 4;
 
@@ -74,7 +74,7 @@ struct TierConfig {
         c.busy_write_mbps = num("DS41_NVME_KV_BUSY_WRITE_MBPS", c.busy_write_mbps, 0, 100000);
         c.deadline_ms = static_cast<int64_t>(num("DS41_NVME_KV_DEADLINE_MS", 2500, 50, 4000));
         c.flush_ms = static_cast<int64_t>(num("DS41_NVME_KV_FLUSH_MS", 4000, 0, 60000));
-        c.max_age_s = static_cast<int64_t>(num("DS41_NVME_KV_MAX_AGE_H", 168, 0, 87600) * 3600);
+        c.ttl_s = static_cast<int64_t>(num("DS41_NVME_KV_TTL_HOURS", 168, 0, 876000) * 3600);
         c.verify_device = num("DS41_NVME_KV_VERIFY", 0, 0, 1) != 0;
         return c;
     }
@@ -205,7 +205,7 @@ struct SpillJob {
 // Shared with the threads, so a thread stuck in a disk syscall can be left behind safely.
 class Writer {
 public:
-    struct Stats { uint64_t spilled = 0, spilled_bytes = 0, cancelled = 0, failed = 0; };
+    struct Stats { uint64_t spilled = 0, spilled_bytes = 0, cancelled = 0, failed = 0, erased_blocks = 0; };
     // Test hook: called before each durable step; returning false simulates a crash there.
     using CrashHook = std::function<bool(const char* stage, uint32_t block)>;
 
@@ -229,8 +229,20 @@ public:
         st_->q.push_back(std::make_shared<SpillJob>(std::move(j)));
         st_->cv.notify_all();
     }
-    // Clear directory entries of dropped records in the background.
+    // In the background: clear directory entries of dropped records, write last-use times, and
+    // overwrite unreferenced blocks with zeros. Gives way to spill jobs, paced like them.
     void kick() { std::lock_guard<std::mutex> lk(st_->mu); st_->housekeeping = true; st_->cv.notify_all(); }
+    // Nothing of kick() left to do (tests and wipe).
+    bool swept() const { if (!st_) return true; std::lock_guard<std::mutex> lk(st_->mu); return !st_->housekeeping && !st_->sweeping; }
+    // Interrupt the sweep and wait for it; it starts again with the next kick().
+    bool halt_sweep(int64_t timeout_ms) {
+        if (!st_) return true;
+        std::unique_lock<std::mutex> lk(st_->mu);
+        st_->housekeeping = false;
+        st_->abort_sweep = true;
+        st_->cv.notify_all();
+        return st_->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return !st_->sweeping; });
+    }
     size_t pending() const {
         if (!st_) return 0;
         std::lock_guard<std::mutex> lk(st_->mu);
@@ -273,7 +285,7 @@ public:
     bool stop(int64_t timeout_ms = 2000) {
         if (!st_) return true;
         cancel_slot(-1);
-        { std::lock_guard<std::mutex> lk(st_->mu); st_->stop = true; st_->cv.notify_all(); }
+        { std::lock_guard<std::mutex> lk(st_->mu); st_->stop = st_->abort_sweep = true; st_->cv.notify_all(); }
         const auto end = Clock::now() + std::chrono::milliseconds(timeout_ms);
         while (!st_->exited.load() && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         const bool ok = st_->exited.load();
@@ -296,7 +308,7 @@ private:
         std::condition_variable cv;
         std::deque<std::shared_ptr<SpillJob>> q;
         std::shared_ptr<SpillJob> cur;
-        bool cancel_cur = false, stop = false, housekeeping = false;
+        bool cancel_cur = false, stop = false, housekeeping = false, sweeping = false, abort_sweep = false;
         std::atomic<bool> exited{false}, paused{false}, fast{false};
         std::atomic<int64_t> activity_ns{0};
         Stats stats;
@@ -308,11 +320,11 @@ private:
     }
     static bool cancelled(State& s) { std::lock_guard<std::mutex> lk(s.mu); return s.cancel_cur; }
 
-    // Bytes to write now (after waiting for the rate limit); 0 = cancelled.
-    static size_t pace(State& s, size_t left, Clock::time_point& due) {
+    // Bytes to write now (after waiting for the rate limit); 0 = `abort` (guarded by mu) was set.
+    static size_t pace(State& s, size_t left, Clock::time_point& due, const bool& abort) {
         for (;;) {
             std::unique_lock<std::mutex> lk(s.mu);
-            if (s.cancel_cur) return 0;
+            if (abort) return 0;
             const bool fast = s.fast.load();
             const bool busy = now_ns() - s.activity_ns.load(std::memory_order_relaxed) < 200000000LL;
             const bool hold = s.paused.load() || (busy && !fast && s.cfg.busy_write_mbps <= 0);
@@ -332,8 +344,7 @@ private:
     static End write_job(State& s, SpillJob& j) {
         auto crash = [&](const char* stage, uint32_t b) { return s.crash && !s.crash(stage, b); };
         size_t cleared = 0;
-        if (!s.store->flush_clears(&cleared)) return End::kFailed;
-        if (cleared && !s.store->sync()) return End::kFailed;
+        if (!s.store->flush_clears(&cleared) || !s.store->mark_dirty(j.rec.blocks) || !s.store->sync()) return End::kFailed;
         if (crash("cleared", 0)) return End::kCrashed;
         Record& r = j.rec;
         auto due = Clock::now();
@@ -349,7 +360,7 @@ private:
             r.crc[b] = block_crc(s.staging);
             if (crash("data", b)) return End::kCrashed;
             for (size_t done = 0; done < kBlockBytes;) {
-                const size_t piece = pace(s, kBlockBytes - done, due);
+                const size_t piece = pace(s, kBlockBytes - done, due, s.cancel_cur);
                 if (piece == 0) return End::kCancelled;
                 if (!s.store->write_piece(r.blocks[b], done, s.staging + done, piece)) return End::kFailed;
                 done += piece;
@@ -362,7 +373,43 @@ private:
         if (crash("supersede", 0)) return End::kCrashed;
         for (uint64_t uid : j.supersede) if (uid != r.m.uid) (void)s.store->drop(uid);
         (void)s.store->flush_clears();
+        (void)s.store->flush_usage();
         return End::kDone;
+    }
+
+    // Returns true when done, false when it should go on later (a job came in) or was stopped.
+    static bool sweep(State& s) {
+        auto stopped = [&] { std::lock_guard<std::mutex> lk(s.mu); return s.abort_sweep || !s.q.empty(); };
+        // Entries first: after a crash their blocks are unreferenced and the bitmap still lists them.
+        if (!s.store->flush_clears() || !s.store->flush_usage() || !s.store->sync()) return true;
+        auto due = Clock::now();
+        for (;;) {
+            const std::vector<uint32_t> todo = s.store->to_erase(64);
+            if (todo.empty()) return true;
+            std::memset(s.staging, 0, kBlockBytes); // this thread's buffer; no job is running
+            std::vector<uint32_t> done;
+            bool go_on = true;
+            for (uint32_t b : todo) {
+                if (!(go_on = !stopped())) break;
+                size_t at = 0;
+                while (at < kBlockBytes) {
+                    const size_t n = pace(s, kBlockBytes - at, due, s.abort_sweep);
+                    if (n == 0) break;
+                    if (!s.store->write_piece(b, at, s.staging + at, n)) return true; // disk error: retried later
+                    at += n;
+                }
+                if (at < kBlockBytes) { go_on = false; break; }
+                done.push_back(b);
+            }
+            if (!done.empty()) {
+                if (!s.store->sync()) return true;
+                if (s.crash && !s.crash("erased", 0)) return true;
+                if (!s.store->mark_erased(done)) return true;
+                std::lock_guard<std::mutex> lk(s.mu);
+                s.stats.erased_blocks += done.size();
+            }
+            if (!go_on) return false;
+        }
     }
 
     static void run(State& s) {
@@ -377,9 +424,14 @@ private:
                 s.cv.wait(lk, [&] { return s.stop || s.housekeeping || !s.q.empty(); });
                 if (s.stop) return;
                 if (s.q.empty()) {
-                    s.housekeeping = false;
+                    s.housekeeping = s.abort_sweep = false;
+                    s.sweeping = true;
                     lk.unlock();
-                    (void)s.store->flush_clears();
+                    const bool done = sweep(s);
+                    lk.lock();
+                    s.sweeping = false;
+                    if (!done && !s.abort_sweep) s.housekeeping = true; // after the waiting job
+                    s.cv.notify_all();
                     continue;
                 }
                 j = s.q.front();
@@ -582,6 +634,18 @@ public:
             if (rows < b.rows || (b.uid != 0 && rows == b.rows && m.len < b.len)) b = {m.uid, rows, m.len};
         }
         return b;
+    }
+    // Records of the same conversation line as `chain` (one is a prefix of the other): the ones a hit
+    // on an in-memory donor of `len` tokens keeps alive.
+    std::vector<uint64_t> same_line(const std::vector<uint64_t>& chain, int32_t len, uint64_t ns) const {
+        std::vector<uint64_t> out;
+        for (const auto& kv : e_) {
+            const RecordMeta& m = kv.second.m;
+            if (m.namespace_id == ns && chain_lcp(kv.second.chain, chain) >= std::min(m.len, len) / kChainStep * kChainStep) {
+                out.push_back(m.uid);
+            }
+        }
+        return out;
     }
     // A stored record already offers everything donor (chain, len, relaxed_end) offers for resumes
     // of the same tokens.

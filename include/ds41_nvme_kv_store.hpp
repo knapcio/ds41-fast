@@ -3,10 +3,14 @@
 // include/ds41_nvme_kv_store.hpp — per-rank file of the NVMe prefix-cache tier (DS41_NVME_KV).
 //
 // One preallocated private file (0600 in a 0700 directory, flock held while open):
-//   [superblock 4 KiB][pad to 1 MiB][directory: kMaxRecords entries x 32 KiB][data: 1 MiB blocks]
+//   [superblock 4 KiB][usage table: last use per entry, TTL][bitmap: blocks that may hold data]
+//   [at 1 MiB: directory, kMaxRecords entries x 32 KiB][data: 1 MiB blocks]
 // A record is one parked conversation: RecordMeta + a block list + a CRC32C per 256 KiB.
 // Write order: clear reused directory entries, data, fdatasync, entry, fdatasync. After a crash an
 // entry is absent, fails its SHA-256, or describes complete data; data is checked again on read.
+// Erasure: a block's bitmap bit is durable before data is written to it and is cleared only after
+// the block was overwritten with zeros. A block with its bit set and no record (expired, evicted,
+// superseded, cancelled, or left by a crash) is erased by the tier thread's sweep.
 // The file is reused only if the superblock identity matches exactly, else it is emptied.
 //
 // Pure C++17/POSIX, no CUDA (tests/test_nvme_kv_host.cpp). The index is guarded by one mutex;
@@ -24,10 +28,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <ctime>
 #include <fcntl.h>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -48,7 +52,11 @@ inline constexpr uint32_t kMaxRecords   = 512u;
 inline constexpr uint32_t kMaxBlocks    = 1024u; // per record: 1M tokens need about 920
 inline constexpr uint64_t kDirOffset    = kBlockBytes;
 inline constexpr uint64_t kDataOffset   = kDirOffset + static_cast<uint64_t>(kMaxRecords) * kEntryBytes;
-inline constexpr uint32_t kFormatVersion = 1u;
+inline constexpr uint32_t kFormatVersion = 2u;
+inline constexpr uint64_t kUsageOffset  = kSectorBytes;                 // kMaxRecords x UsageSlot
+inline constexpr uint64_t kTtlOffset    = kUsageOffset + 4u * kSectorBytes; // one UsageSlot: {1, TTL seconds}
+inline constexpr uint64_t kBitmapOffset = 65536u;
+inline constexpr uint64_t kMaxFileBlocks = (kDirOffset - kBitmapOffset) * 8u; // about 7.8 TiB
 inline constexpr char     kSuperMagic[8] = {'D', 'S', '4', '1', 'N', 'K', 'V', 'S'};
 inline constexpr char     kEntryMagic[8] = {'D', 'S', '4', '1', 'N', 'K', 'V', 'E'};
 
@@ -99,6 +107,7 @@ struct RecordMeta {
     SnapMeta snap{};
 };
 static_assert(std::is_trivially_copyable<RecordMeta>::value, "RecordMeta is written as bytes");
+static_assert(sizeof(RecordMeta) == 136u, "scripts/nvme_kv_ctl.py reads this layout");
 
 struct DiskEntry {
     char       magic[8];
@@ -125,20 +134,38 @@ struct Superblock {
 };
 static_assert(sizeof(Superblock) == kSectorBytes, "superblock size");
 
+// Rewritten at every refresh, apart from the checksummed entry. An unreadable slot falls back to
+// the record's creation time.
+struct UsageSlot {
+    uint64_t uid;
+    int64_t  last_used_unix;
+    uint64_t check;
+    uint64_t reserved;
+    static uint64_t check_of(uint64_t uid, int64_t t) noexcept { return uid ^ static_cast<uint64_t>(t) ^ 0x5544533431545453ULL; }
+};
+static_assert(sizeof(UsageSlot) == 32u && kMaxRecords * sizeof(UsageSlot) == 4u * kSectorBytes, "usage table size");
+
 struct Record {
     RecordMeta m{};
     std::vector<uint32_t> blocks;
     std::vector<BlockCrc> crc;
     uint32_t entry = 0;   // directory index
     uint64_t lru = 0;
+    int64_t  last_used = 0;  // unix time of the last store, restore or hit
 };
+
+// Wall-clock age rule. A last use in the future (the clock was set back) counts as used now.
+inline int64_t clamp_last_used(int64_t last_used, int64_t now) noexcept { return last_used > now ? now : last_used; }
+inline bool ttl_expired(int64_t last_used, int64_t now, int64_t ttl_s) noexcept {
+    return ttl_s > 0 && now - clamp_last_used(last_used, now) >= ttl_s;
+}
 
 struct StoreConfig {
     std::string dir;
     uint32_t rank = 0;
     uint64_t file_bytes = 32ULL << 30;
     uint64_t min_free_bytes = 64ULL << 30; // must stay free on the filesystem with the file allocated
-    int64_t  max_age_s = 168 * 3600;       // 0 = no limit
+    int64_t  ttl_s = 168 * 3600;           // since last use; 0 = none. Applied by expire() (rank 0)
 };
 
 class Store {
@@ -162,6 +189,7 @@ public:
         auto fail = [&](const std::string& m) { if (err) *err = m; close(); return false; };
         cfg_ = cfg;
         if (cfg.file_bytes < kDataOffset + 8u * kBlockBytes) return fail("file size too small");
+        if (cfg.file_bytes / kBlockBytes > kMaxFileBlocks) return fail("file size too large");
         size_ = cfg.file_bytes / kBlockBytes * kBlockBytes;
         if (!make_dirs(cfg.dir, &why) || !kv_l2::detail::ensure_private_dir(cfg.dir, true, &why)) return fail(why);
         path_ = file_path(cfg.dir, cfg.rank);
@@ -192,6 +220,7 @@ public:
             if (fresh) *fresh = reason;
         }
         load_directory();
+        if (!write_ttl()) return fail("write error");
         return true;
     }
 
@@ -201,7 +230,9 @@ public:
         fd_ = -1;
         recs_.clear();
         block_used_.clear();
+        block_dirty_.clear();
         entry_used_.clear();
+        reserved_.clear();
         free_blocks_ = 0;
     }
     // A read is stuck in the kernel: never close (and so never reuse) the descriptor.
@@ -226,10 +257,51 @@ public:
         if (out) *out = it->second;
         return true;
     }
-    void touch(uint64_t uid) {
+    // A restore or hit at wall-clock time `now`: restarts the TTL. Written by flush_usage().
+    void touch(uint64_t uid, int64_t now_unix) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = recs_.find(uid);
-        if (it != recs_.end()) it->second.lru = ++clock_;
+        if (it == recs_.end()) return;
+        it->second.lru = ++clock_;
+        it->second.last_used = now_unix;
+        usage_dirty_ = true;
+    }
+    // Records past the TTL are forgotten at once (never restorable again); the sweep erases their
+    // data. Times in the future become `now`, so a clock set back cannot make a record immortal.
+    // Rank 0 only: the other ranks follow through retain().
+    std::vector<uint64_t> expire(int64_t now_unix) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<uint64_t> out;
+        for (auto it = recs_.begin(); it != recs_.end();) {
+            auto cur = it++;
+            Record& r = cur->second;
+            if (r.last_used > now_unix) { r.last_used = now_unix; usage_dirty_ = true; }
+            if (ttl_expired(r.last_used, now_unix, cfg_.ttl_s)) { out.push_back(cur->first); erase_locked(cur); }
+        }
+        return out;
+    }
+    struct Live { uint64_t uid; int64_t last_used; };
+    // Every record this rank still wants, stored or being stored.
+    std::vector<Live> live(int64_t now_unix) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<Live> out;
+        for (const auto& kv : recs_) out.push_back({kv.first, kv.second.last_used});
+        for (uint64_t uid : reserved_) out.push_back({uid, now_unix});
+        return out;
+    }
+    // Follow rank 0: drop every stored record it does not list, take its last-use times.
+    size_t retain(const Live* l, size_t n) {
+        std::map<uint64_t, int64_t> keep;
+        for (size_t i = 0; i < n; ++i) keep[l[i].uid] = l[i].last_used;
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t dropped = 0;
+        for (auto it = recs_.begin(); it != recs_.end();) {
+            auto cur = it++;
+            auto k = keep.find(cur->first);
+            if (k == keep.end()) { erase_locked(cur); ++dropped; continue; }
+            if (cur->second.last_used != k->second) { cur->second.last_used = k->second; usage_dirty_ = true; }
+        }
+        return dropped;
     }
 
     // Reserve a directory entry and blocks for a new record, evicting least recently used records
@@ -261,14 +333,19 @@ public:
         r.m = m;
         r.entry = entry;
         r.blocks.reserve(need);
-        for (uint32_t b = 0; b < n_blocks_ && r.blocks.size() < need; ++b) {
-            const uint32_t c = (next_block_ + b) % n_blocks_;
-            if (!block_used_[c]) { block_used_[c] = 1u; r.blocks.push_back(c); }
+        // Blocks still waiting for erasure first: the new data overwrites them.
+        for (int dirty = 1; dirty >= 0; --dirty) {
+            for (uint32_t b = 0; b < n_blocks_ && r.blocks.size() < need; ++b) {
+                const uint32_t c = (next_block_ + b) % n_blocks_;
+                if (!block_used_[c] && block_dirty_[c] == dirty) { block_used_[c] = 1u; r.blocks.push_back(c); }
+            }
         }
         next_block_ = (r.blocks.back() + 1u) % n_blocks_;
         free_blocks_ -= need;
         entry_used_[entry] = 1u;
         r.crc.resize(need);
+        r.last_used = m.created_unix;
+        reserved_.insert(m.uid);
         *out = std::move(r);
         return true;
     }
@@ -276,6 +353,7 @@ public:
     void release(const Record& r) {
         std::lock_guard<std::mutex> lk(mu_);
         if (fd_ < 0) return;
+        reserved_.erase(r.m.uid);
         free_locked(r);
     }
     void publish(const Record& r) {
@@ -283,7 +361,9 @@ public:
         if (fd_ < 0) return;
         Record c = r;
         c.lru = ++clock_;
+        reserved_.erase(r.m.uid);
         recs_[r.m.uid] = std::move(c);
+        usage_dirty_ = true;
     }
     // Forget a record. Its entry is cleared on disk by the next flush_clears().
     bool drop(uint64_t uid) {
@@ -293,16 +373,6 @@ public:
         erase_locked(it);
         return true;
     }
-    size_t drop_expired(int64_t now_unix) {
-        std::lock_guard<std::mutex> lk(mu_);
-        size_t n = 0;
-        for (auto it = recs_.begin(); it != recs_.end();) {
-            auto cur = it++;
-            if (expired(cur->second.m, now_unix)) { erase_locked(cur); ++n; }
-        }
-        return n;
-    }
-
     // ---- I/O (any thread; buffers 4 KiB aligned, sizes and offsets multiples of 4 KiB) ----
     bool write_piece(uint32_t block, size_t off, const uint8_t* p, size_t n) const noexcept {
         return kv_l2::detail::pwrite_exact(fd_, p, n, data_offset(block) + off);
@@ -344,6 +414,50 @@ public:
         return kv_l2::detail::pwrite_exact(fd_, b.data(), kEntryBytes, entry_offset(r.entry));
     }
 
+    // Tier thread, before writing a record: its blocks may hold data from now on (caller syncs).
+    bool mark_dirty(const std::vector<uint32_t>& blocks) {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (uint32_t b : blocks) if (!block_dirty_[b]) { block_dirty_[b] = 1u; changed = true; }
+        }
+        return !changed || write_bitmap();
+    }
+    // Tier thread: up to `max` unreferenced blocks that may still hold conversation data.
+    std::vector<uint32_t> to_erase(size_t max) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<uint32_t> out;
+        for (uint32_t b = 0; b < n_blocks_ && out.size() < max; ++b) if (block_dirty_[b] && !block_used_[b]) out.push_back(b);
+        return out;
+    }
+    size_t erase_pending() const { return to_erase(n_blocks_).size(); }
+    // Tier thread: these blocks were overwritten with zeros and synced. A block reserved meanwhile
+    // is fine: its job runs later on this same thread and marks it again before writing.
+    bool mark_erased(const std::vector<uint32_t>& blocks) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (uint32_t b : blocks) block_dirty_[b] = 0u;
+        }
+        return write_bitmap();
+    }
+    // Tier thread: write changed last-use times.
+    bool flush_usage() {
+        kv_l2::detail::AlignedBuffer b;
+        constexpr size_t n = kMaxRecords * sizeof(UsageSlot);
+        if (!b.ensure(n)) return false;
+        std::memset(b.data(), 0, n);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!usage_dirty_) return true;
+            usage_dirty_ = false;
+            for (const auto& kv : recs_) {
+                const UsageSlot u{kv.first, kv.second.last_used, UsageSlot::check_of(kv.first, kv.second.last_used), 0};
+                std::memcpy(b.data() + kv.second.entry * sizeof(UsageSlot), &u, sizeof(u));
+            }
+        }
+        return kv_l2::detail::pwrite_exact(fd_, b.data(), n, kUsageOffset);
+    }
+
     // Erase every conversation from the file; the file stays allocated and usable.
     bool wipe() {
         {
@@ -351,15 +465,18 @@ public:
             if (fd_ < 0) return false;
             recs_.clear();
             to_clear_.clear();
+            reserved_.clear();
             block_used_.assign(n_blocks_, 0u);
+            block_dirty_.assign(n_blocks_, 0u);
             entry_used_.assign(kMaxRecords, 0u);
             free_blocks_ = n_blocks_;
+            usage_dirty_ = false;
         }
         Superblock sb;
         if (!read_super(&sb)) return false;
         Digest id{};
         std::memcpy(id.data(), sb.identity, 32u);
-        return format(id);
+        return format(id) && write_ttl();
     }
 
     uint64_t data_offset(uint32_t block) const noexcept {
@@ -417,8 +534,23 @@ private:
         }
         return true;
     }
-    bool expired(const RecordMeta& m, int64_t now) const noexcept {
-        return cfg_.max_age_s > 0 && (now - m.created_unix > cfg_.max_age_s || m.created_unix > now + 86400);
+    // Serialized by the callers: open/wipe while the tier thread is stopped or idle, else that thread.
+    bool write_bitmap() {
+        const size_t n = (n_blocks_ / 8u + kSectorBytes) / kSectorBytes * kSectorBytes;
+        kv_l2::detail::AlignedBuffer b;
+        if (!b.ensure(n)) return false;
+        std::memset(b.data(), 0, n);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (uint32_t i = 0; i < n_blocks_; ++i) if (block_dirty_[i]) b.data()[i / 8u] |= static_cast<uint8_t>(1u << (i % 8u));
+        }
+        return kv_l2::detail::pwrite_exact(fd_, b.data(), n, kBitmapOffset);
+    }
+    bool write_ttl() { // for nvme_kv_ctl.py status
+        const UsageSlot u{1u, cfg_.ttl_s, UsageSlot::check_of(1u, cfg_.ttl_s), 0};
+        std::memset(buf_.data(), 0, kSectorBytes);
+        std::memcpy(buf_.data(), &u, sizeof(u));
+        return kv_l2::detail::pwrite_exact(fd_, buf_.data(), kSectorBytes, kTtlOffset);
     }
     void free_locked(const Record& r) {
         for (uint32_t b : r.blocks) if (b < n_blocks_ && block_used_[b]) { block_used_[b] = 0u; ++free_blocks_; }
@@ -477,12 +609,26 @@ private:
         std::lock_guard<std::mutex> lk(mu_);
         recs_.clear();
         to_clear_.clear();
+        reserved_.clear();
         block_used_.assign(n_blocks_, 0u);
+        block_dirty_.assign(n_blocks_, 1u); // unreadable bitmap: assume data everywhere
         entry_used_.assign(kMaxRecords, 0u);
         free_blocks_ = n_blocks_;
         seq_ = clock_ = 0;
         next_block_ = 0;
+        usage_dirty_ = false;
         std::vector<Record> found;
+        std::vector<UsageSlot> usage(kMaxRecords, UsageSlot{});
+        if (kv_l2::detail::pread_exact(fd_, buf_.data(), kMaxRecords * sizeof(UsageSlot), kUsageOffset)) {
+            std::memcpy(usage.data(), buf_.data(), kMaxRecords * sizeof(UsageSlot));
+        }
+        {
+            const size_t n = (n_blocks_ / 8u + kSectorBytes) / kSectorBytes * kSectorBytes;
+            kv_l2::detail::AlignedBuffer b;
+            if (b.ensure(n) && kv_l2::detail::pread_exact(fd_, b.data(), n, kBitmapOffset)) {
+                for (uint32_t i = 0; i < n_blocks_; ++i) block_dirty_[i] = (b.data()[i / 8u] >> (i % 8u)) & 1u;
+            }
+        }
         for (uint32_t i = 0; i < kMaxRecords; ++i) {
             if (!kv_l2::detail::pread_exact(fd_, buf_.data(), kEntryBytes, entry_offset(i))) continue;
             Record r;
@@ -491,10 +637,9 @@ private:
         }
         // Newest first: if two entries claim one block, the newer write owns it.
         std::sort(found.begin(), found.end(), [](const Record& a, const Record& b) { return a.m.seq > b.m.seq; });
-        const int64_t now = static_cast<int64_t>(std::time(nullptr));
         for (Record& r : found) {
             seq_ = std::max(seq_, r.m.seq);
-            bool ok = !expired(r.m, now) && recs_.count(r.m.uid) == 0;
+            bool ok = recs_.count(r.m.uid) == 0;
             std::vector<uint32_t> mine;
             for (uint32_t b : r.blocks) {
                 if (!ok) break;
@@ -509,10 +654,18 @@ private:
             }
             entry_used_[r.entry] = 1u;
             free_blocks_ -= static_cast<uint32_t>(r.blocks.size());
-            r.lru = r.m.seq;
+            for (uint32_t b : r.blocks) block_dirty_[b] = 1u;
+            const UsageSlot& u = usage[r.entry];
+            r.last_used = (u.uid == r.m.uid && u.check == UsageSlot::check_of(u.uid, u.last_used_unix))
+                              ? u.last_used_unix : r.m.created_unix;
             recs_[r.m.uid] = std::move(r);
         }
-        clock_ = seq_;
+        std::vector<Record*> order; // least recently used first, across restarts
+        for (auto& kv : recs_) order.push_back(&kv.second);
+        std::sort(order.begin(), order.end(), [](const Record* a, const Record* b) {
+            return a->last_used != b->last_used ? a->last_used < b->last_used : a->m.seq < b->m.seq;
+        });
+        for (Record* r : order) r->lru = ++clock_;
     }
 
     StoreConfig cfg_{};
@@ -527,6 +680,9 @@ private:
     mutable std::mutex mu_;
     Map recs_;
     std::vector<uint8_t> block_used_, entry_used_;
+    std::vector<uint8_t> block_dirty_; // mirrors the bitmap: may hold conversation data
+    std::set<uint64_t> reserved_;      // being stored
+    bool usage_dirty_ = false;
     std::vector<uint32_t> to_clear_;
     uint32_t free_blocks_ = 0, next_block_ = 0;
     uint64_t seq_ = 0, clock_ = 0;

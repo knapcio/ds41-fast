@@ -119,7 +119,7 @@ inline bool nvme_kv_open(ds41_engine_t* engine) {
         sc.rank = engine->cfg.rank;
         sc.file_bytes = tier->cfg.file_bytes;
         sc.min_free_bytes = tier->cfg.min_free_bytes;
-        sc.max_age_s = tier->cfg.max_age_s;
+        sc.ttl_s = tier->cfg.ttl_s;
         if (!store->open(sc, id, &err, &fresh)) return false;
         void* host = nullptr;
         if (cudaHostAlloc(&host, nvk::Reader::kStagingBytes + nvk::kBlockBytes, cudaHostAllocDefault) != cudaSuccess) {
@@ -136,7 +136,12 @@ inline bool nvme_kv_open(ds41_engine_t* engine) {
             err = "CUDA stream or event creation failed";
             return false;
         }
-        if (engine->cfg.rank == 0) { // token hash chains of the kept records
+        if (engine->cfg.rank == 0) {
+            // Expired records are gone before anything can look them up. The other ranks learn it
+            // from the first retain command, which precedes the first restore.
+            if (!store->expire(static_cast<int64_t>(std::time(nullptr))).empty() &&
+                !(store->flush_clears() && store->sync())) { err = "write error"; return false; }
+            // Token hash chains of the kept records.
             std::vector<uint64_t> uids = store->uids();
             for (uint64_t uid : uids) {
                 nvk::Record r;
@@ -161,6 +166,7 @@ inline bool nvme_kv_open(ds41_engine_t* engine) {
                                if (std::thread::hardware_concurrency() == 20u) (void)sched_setaffinity(0, sizeof(cs), &cs);
 #endif
                            });
+        tier->writer.kick(); // erase what an earlier run left unreferenced
         return true;
     }();
     bool all = false;
@@ -170,11 +176,11 @@ inline bool nvme_kv_open(ds41_engine_t* engine) {
         return true; // tier is destroyed here
     }
     std::fprintf(stderr,
-        "[ds41_engine] rank=%u nvme_kv ON file=%s GiB=%.1f o_direct=%d records=%zu%s%s write=%.0f busy=%.0f MB/s "
+        "[ds41_engine] rank=%u nvme_kv ON file=%s GiB=%.1f o_direct=%d records=%zu%s%s ttl_h=%.1f write=%.0f busy=%.0f MB/s "
         "(conversations are stored on this disk; wipe: scripts/nvme_kv_ctl.py wipe)\n",
         engine->cfg.rank, tier->store->path().c_str(), static_cast<double>(tier->cfg.file_bytes) / 1073741824.0,
         tier->store->direct() ? 1 : 0, tier->store->count(), fresh.empty() ? "" : " emptied: ", fresh.c_str(),
-        tier->cfg.write_mbps, tier->cfg.busy_write_mbps);
+        static_cast<double>(tier->cfg.ttl_s) / 3600.0, tier->cfg.write_mbps, tier->cfg.busy_write_mbps);
     engine->nvme_kv = std::move(tier);
     return true;
 }
@@ -215,7 +221,7 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     m.uid = c.uid;
     m.token_digest = c.token_digest;
     m.namespace_id = engine->cache_namespace_id;
-    m.created_unix = c.created_unix;
+    m.created_unix = c.now_unix;
     m.len = c.len;
     m.ckpt_len = c.ckpt_len;
     m.strict_end = c.strict_end;
@@ -337,7 +343,7 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     std::random_device rd;
     c.uid = ((static_cast<uint64_t>(rd()) << 32) | rd()) | 1ULL;
     c.token_digest = nvk::prefix_hash(chain, ps->tokens.data(), len);
-    c.created_unix = static_cast<int64_t>(std::time(nullptr));
+    c.now_unix = static_cast<int64_t>(std::time(nullptr));
     c.len = len;
     c.ckpt_len = ckpt;
     c.strict_end = prov.strict_end;
@@ -356,7 +362,47 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     return true;
 }
 
-// Every rank, only while it has no work: operator wipe requests and expired records.
+// Rank 0: forget records past the TTL and tell every rank which records stay. Sent when something
+// expired, once after the start (before any restore) and hourly, which also removes records that
+// only some ranks still hold. Returns false only if the broadcast failed.
+inline bool nvme_kv_expire_locked(ds41_engine_t* engine) {
+    auto& t = *engine->nvme_kv;
+    const int64_t wall = static_cast<int64_t>(std::time(nullptr));
+    const auto expired = t.store->expire(wall);
+    for (uint64_t uid : expired) t.index.erase(uid);
+    const auto now = std::chrono::steady_clock::now();
+    if (expired.empty() && now < t.next_retain) return true;
+    t.next_retain = now + std::chrono::hours(1);
+    t.writer.kick();
+    if (!expired.empty()) {
+        std::fprintf(stderr, "[ds41_engine] nvme_kv expired %zu record(s), %zu left\n", expired.size(), t.store->count());
+    }
+    if (!engine->cluster.is_active()) return true;
+    const std::vector<WireNvmeKvLive> live = t.store->live(wall);
+    WireNvmeKvCmd c{};
+    c.kind = kNvmeKvRetain;
+    c.slot = -1;
+    c.now_unix = wall;
+    c.n_supersede = static_cast<uint32_t>(live.size());
+    return engine->cluster.broadcast_nvme_kv(c, &live);
+}
+
+// Rank 0: a request reused in-memory donor `slot`. Its stored record counts as used too.
+inline void nvme_kv_note_hit_locked(ds41_engine_t* engine, int32_t slot) {
+    auto& t = *engine->nvme_kv;
+    const size_t s = static_cast<size_t>(slot);
+    if (slot < 0 || s >= engine->slot_history.size() || t.index.size() == 0u) return;
+    const auto& hist = engine->slot_history[s];
+    const auto& ck = engine->slot_checkpoints[s][0];
+    const int32_t len = nvk::stored_len(engine->slot_resume_prov[s], ck.valid() ? ck.seq_len : 0, static_cast<int32_t>(hist.size()));
+    if (len < t.cfg.min_tokens) return;
+    const auto chain = nvk::token_chain(hist.data(), static_cast<size_t>(len));
+    const int64_t wall = static_cast<int64_t>(std::time(nullptr));
+    for (uint64_t uid : t.index.same_line(chain, len, engine->cache_namespace_id)) t.store->touch(uid, wall);
+    t.writer.kick();
+}
+
+// Every rank, only while it has no work: operator wipe requests.
 inline void nvme_kv_maintain_locked(ds41_engine_t* engine) {
     auto& t = *engine->nvme_kv;
     const auto now = std::chrono::steady_clock::now();
@@ -365,7 +411,7 @@ inline void nvme_kv_maintain_locked(ds41_engine_t* engine) {
     const std::string marker = t.cfg.dir + "/rank" + std::to_string(engine->cfg.rank) + ".wipe";
     if (::access(marker.c_str(), F_OK) == 0) {
         t.writer.cancel_slot(-1);
-        if (t.writer.drain(1000, false)) {
+        if (t.writer.halt_sweep(1000) && t.writer.drain(1000, false)) {
             const bool ok = t.store->wipe();
             t.index.clear();
             t.announced.clear();
@@ -373,10 +419,6 @@ inline void nvme_kv_maintain_locked(ds41_engine_t* engine) {
             std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv wipe %s\n", engine->cfg.rank, ok ? "done" : "FAILED");
             if (ok) (void)::unlink(marker.c_str());
         }
-    }
-    if (now >= t.next_expiry) {
-        t.next_expiry = now + std::chrono::seconds(60);
-        if (t.store->drop_expired(static_cast<int64_t>(std::time(nullptr))) > 0u) t.writer.kick();
     }
 }
 
@@ -387,6 +429,7 @@ inline bool nvme_kv_tick_locked(ds41_engine_t* engine) {
     const auto now = std::chrono::steady_clock::now();
     if (now < t.next_tick) return true;
     t.next_tick = now + std::chrono::milliseconds(250);
+    if (!nvme_kv_expire_locked(engine)) return false;
     return nvme_kv_spill_one_locked(engine, /*flush=*/false);
 }
 
@@ -411,6 +454,11 @@ inline void nvme_kv_close(ds41_engine_t* engine) {
             }
             done = t.writer.drain(std::max<int64_t>(0, left()), true);
         }
+    }
+    if (done && t.writer.halt_sweep(500)) { // last-use times; an unfinished erase goes on at the next start
+        (void)t.store->flush_clears();
+        (void)t.store->flush_usage();
+        (void)t.store->sync();
     }
     const auto st = t.writer.stats();
     std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv close: records=%zu spilled=%llu cancelled=%llu failed=%llu complete=%d\n",
@@ -519,7 +567,7 @@ inline bool nvme_kv_apply_restore_locked(ds41_engine_t* engine, const WireNvmeKv
     trim_idle_ckpt_buffers_locked(engine);
     clear_slot_checkpoints_locked(engine, c.slot);
     if (m.ckpt_len > 0) engine->slot_checkpoints[s][0] = std::move(snap);
-    t.store->touch(c.uid);
+    t.store->touch(c.uid, c.now_unix); // restarts the TTL, rank 0 clock
     std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv restore uid=%016llx slot=%d len=%d ckpt=%d MiB=%u copies=%zu read_ms=%.1f verified=%s\n",
                  engine->cfg.rank, static_cast<unsigned long long>(c.uid), c.slot, m.len, m.ckpt_len, m.n_blocks, segs.count(),
                  read_ms, t.cfg.verify_device ? "file+device" : "file");
@@ -560,6 +608,7 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     auto& t = *engine->nvme_kv;
     t.writer.note_activity();
     if (t.reader.dead() || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
+    if (!nvme_kv_expire_locked(engine)) return false; // an expired record is never a candidate
     nvme_kv_sync_index(t);
     if (t.index.size() == 0u) return true;
     const int32_t P = static_cast<int32_t>(prompt_len);
@@ -617,6 +666,7 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     c.strict_chunk = r.m.strict_chunk;
     c.strict_frozen = r.m.strict_frozen;
     c.relaxed_end = r.m.relaxed_end;
+    c.now_unix = static_cast<int64_t>(std::time(nullptr));
     const auto t0 = std::chrono::steady_clock::now();
     if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) return false;
     bool committed = false;

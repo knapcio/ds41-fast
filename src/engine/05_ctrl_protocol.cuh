@@ -33,16 +33,19 @@ enum StepCmdOp : uint32_t {
     CMD_NVME_KV            = 19, // DS41_NVME_KV: spill a parked slot to / restore it from the local NVMe file
 };
 
-// Payload of CMD_NVME_KV. Spill: no collective follows. Restore: every rank votes.
+// Payload of CMD_NVME_KV. Spill: no collective follows. Restore: every rank votes. Retain: followed
+// by n_supersede WireNvmeKvLive items, the records rank 0 keeps; every other record is dropped and
+// erased (expiry, and records that only some ranks still hold).
 constexpr uint32_t kNvmeKvSpill = 1u;
 constexpr uint32_t kNvmeKvRestore = 2u;
+constexpr uint32_t kNvmeKvRetain = 3u;
 constexpr uint32_t kNvmeKvMaxSupersede = 4u;
 struct WireNvmeKvCmd {
     uint32_t kind;
     int32_t  slot;
     uint64_t uid;
     uint64_t token_digest;
-    int64_t  created_unix;
+    int64_t  now_unix; // rank 0 clock: creation or last-use time
     int32_t  len;
     int32_t  ckpt_len;
     int32_t  strict_end;
@@ -54,6 +57,8 @@ struct WireNvmeKvCmd {
     uint64_t supersede[kNvmeKvMaxSupersede];
 };
 static_assert(sizeof(WireNvmeKvCmd) == 96u && std::is_trivially_copyable<WireNvmeKvCmd>::value);
+using WireNvmeKvLive = ds41::nvme_kv::Store::Live;
+static_assert(sizeof(WireNvmeKvLive) == 16u && std::is_trivially_copyable<WireNvmeKvLive>::value);
 
 // Pass 15M: Lockstep CmdForward flag fusing snapshot_spec metadata into CmdForward
 // (eliminates 1 serial control broadcast + starts Ranks 1..3 Engram L1 prefetch before snapshot!).

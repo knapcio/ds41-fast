@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Inspect or erase the NVMe prefix-cache files (DS41_NVME_KV) of THIS node.
 
-  nvme_kv_ctl.py status [--dir DIR]     sizes, record count, ages (no conversation content)
+  nvme_kv_ctl.py status [--dir DIR]     entries, bytes, time since last use, TTL (no content)
   nvme_kv_ctl.py wipe   [--dir DIR]     erase all stored conversations
 
 `wipe` works with the engine running: it leaves a marker and waits until the engine, once idle, has
@@ -19,6 +19,9 @@ import sys
 import time
 
 BLOCK, ENTRY, RECORDS = 1 << 20, 32768, 512
+VERSION, USAGE, TTL, BITMAP, DATA = 2, 4096, 20480, 65536, (1 << 20) + 512 * 32768
+META = 136  # sizeof(RecordMeta)
+CHECK, U64 = 0x5544533431545453, (1 << 64) - 1
 
 
 def default_dir():
@@ -38,6 +41,13 @@ def in_use(fd):
         return True
 
 
+def usage(f, off):
+    """UsageSlot: (uid, value) or None when the slot is not valid."""
+    f.seek(off)
+    uid, val, check, _ = struct.unpack("<QqQQ", f.read(32))
+    return (uid, val) if check == (uid ^ (val & U64) ^ CHECK) else None
+
+
 def records(f):
     out = []
     for i in range(RECORDS):
@@ -47,8 +57,23 @@ def records(f):
             continue
         # RecordMeta: uid, token_digest, namespace, seq (u64), created (i64), payload, ckpt_hash (u64), len (i32)
         f_ = struct.unpack_from("<QQQQqQQi", e, 16)
-        out.append({"created": f_[4], "bytes": f_[5], "tokens": f_[7]})
+        n_blocks, = struct.unpack_from("<I", e, 16 + 80)
+        u = usage(f, USAGE + i * 32)
+        out.append({"used": u[1] if u and u[0] == f_[0] else f_[4], "bytes": f_[5], "tokens": f_[7],
+                    "blocks": struct.unpack_from("<%dI" % n_blocks, e, 16 + META)})
     return out
+
+
+def unerased(f, size, recs):
+    """Blocks without a record that the engine has not overwritten with zeros yet."""
+    f.seek(BITMAP)
+    bits = f.read((size - DATA) // BLOCK // 8 + 1)
+    marked = {i * 8 + b for i, v in enumerate(bits) if v for b in range(8) if v >> b & 1}
+    return len(marked - {b for r in recs for b in r["blocks"]})
+
+
+def hours(s):
+    return "%.1f h" % (s / 3600) if s < 48 * 3600 else "%.1f days" % (s / 86400)
 
 
 def status(d):
@@ -59,12 +84,22 @@ def status(d):
         with open(p, "rb") as f:
             busy = in_use(f.fileno())
             st = os.fstat(f.fileno())
+            head = f.read(16)
+            if st.st_size < DATA or head[:8] != b"DS41NKVS" or struct.unpack_from("<I", head, 8)[0] != VERSION:
+                print(f"{p}: not a file of this version ({st.st_size / 2**30:.1f} GiB); the engine empties it at start")
+                continue
             r = records(f)
-        ages = [(time.time() - x["created"]) / 3600 for x in r]
+            ttl = usage(f, TTL)
+            left = unerased(f, st.st_size, r)
+        now = time.time()
+        ages = [max(0.0, now - x["used"]) for x in r]
         print(f"{p}: {'in use by an engine' if busy else 'not in use'}, mode {st.st_mode & 0o777:04o}, "
-              f"file {st.st_size / 2**30:.1f} GiB, {len(r)} conversations, "
-              f"{sum(x['tokens'] for x in r) / 1e6:.2f}M tokens, {sum(x['bytes'] for x in r) / 2**30:.2f} GiB"
-              + (f", age {min(ages):.1f}-{max(ages):.1f} h" if ages else ""))
+              f"cap {st.st_size / 2**30:.1f} GiB")
+        print(f"  entries: {len(r)}, {sum(x['bytes'] for x in r)} bytes ({sum(x['bytes'] for x in r) / 2**30:.2f} GiB), "
+              f"{sum(x['tokens'] for x in r) / 1e6:.2f}M tokens")
+        print("  last used: " + (f"oldest {hours(max(ages))} ago, newest {hours(min(ages))} ago" if ages else "-"))
+        print("  TTL since last use: " + ("unknown" if not ttl else hours(ttl[1]) if ttl[1] > 0 else "none"))
+        print(f"  waiting to be erased: {left} MiB")
     return 0
 
 

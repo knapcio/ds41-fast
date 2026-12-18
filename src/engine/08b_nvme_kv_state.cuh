@@ -12,7 +12,7 @@ struct NvmeKvState {
     cudaStream_t spill_stream = nullptr;
     cudaStream_t restore_stream = nullptr;
     cudaEvent_t half_ev[2] = {nullptr, nullptr};
-    std::chrono::steady_clock::time_point next_maint{}, next_tick{}, next_expiry{};
+    std::chrono::steady_clock::time_point next_maint{}, next_tick{}, next_retain{};
 
     // Rank 0 only.
     struct Seen {
