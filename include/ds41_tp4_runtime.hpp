@@ -2048,9 +2048,9 @@ public:
                                            ? dspark_tap_layers_[0]
                                            : cfg_.end_layer);
         for (int L = cfg_.start_layer; L < pp_end; ++L) {
-            if (glp_layer_active(L)) return true;
+            if (glp_layer_blocks_pingpong(L)) return true;
         }
-        return ced_active && pp_end == 20 && glp_hc_fold_layer_active(20);
+        return false;
     }
     float glp_alpha() const noexcept { return glp_alpha_; }
     ds41::GlpHookPoint glp_hook_point() const noexcept { return glp_hook_point_; }
@@ -2240,6 +2240,7 @@ private:
         const ds41::pingpong::MicrobatchSplit& split,
         const ds41::prefill_dual_mb::Plan& reuse,
         const ds41::prefill_p16l::W2DirectMrCdfp16Plan& cdf,
+        bool glp_fold_at_exit, // apply direction[end_layer - 1] (GLP hc_fold) while closing the last layer
         std::string* err_out
     );
     bool run_attention_sublayer(
@@ -2711,6 +2712,11 @@ private:
     }
     bool glp_hc_fold_layer_active(int layer_id) const noexcept {
         return glp_layer_active(layer_id) && glp_hook_point_ == ds41::GlpHookPoint::HcFoldPreEngram;
+    }
+    // Single predicate for the ping-pong selection and the Engram prefetch split that must match it.
+    bool glp_layer_blocks_pingpong(int layer_id) const noexcept {
+        return ds41::glp::glp_layer_blocks_pingpong(
+            glp_layer_active(layer_id), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
     }
     const float* glp_layer_dir(int layer_id) const noexcept {
         return d_glp_dirs_ + static_cast<size_t>(layer_id) * static_cast<size_t>(kHiddenSize);

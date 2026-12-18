@@ -364,6 +364,7 @@ int compare_turns(Rig& rig, const std::vector<int>& ends) {
 
 } // namespace
 
+#ifndef MINV_RIG_ONLY // the rig is also used by test_glp_pingpong_runtime_gpu.cu
 int main(int argc, char** argv) {
     setenv("DS41_BATCH_INVARIANT_EXACT", "1", 0);
     setenv("DS41_SKIP_BOOT_SHA256", "1", 0);
@@ -388,3 +389,4 @@ int main(int argc, char** argv) {
     std::printf("%s\n", bad ? "FAILED: a continuation inside the class differs from a cold prefill" : "PASSED");
     return bad ? 1 : 0;
 }
+#endif

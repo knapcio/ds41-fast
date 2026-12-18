@@ -1424,7 +1424,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                             (pp_sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch) &&
                             pp_sel.split.valid && (pp_end_layer > cfg_.start_layer);
         for (int L = cfg_.start_layer; pp_layers_ok && L < pp_end_layer; ++L) {
-            if (!weights_->has_layer(L) || glp_layer_active(L)) { pp_layers_ok = false; break; }
+            if (!weights_->has_layer(L) || glp_layer_blocks_pingpong(L)) { pp_layers_ok = false; break; }
             const LayerWeights& lw = weights_->layer(L);
             if (lw.wo_b.cols != 8192 || lw.experts.inter_per_rank != 576 ||
                 lw.hc_attn_fn.dtype != ds41::pack::DTYPE_F32 ||
@@ -1434,9 +1434,6 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (!mhc_onthefly_fp32_ && (d_hc_attn_hilo_[L] == nullptr || d_hc_ffn_hilo_[L] == nullptr))) {
                 pp_layers_ok = false;
             }
-        }
-        if (ced_active && pp_end_layer == 20 && glp_hc_fold_layer_active(19)) {
-            pp_layers_ok = false;
         }
         if (pp_layers_ok) {
             const bool local_alloc_ok = ensure_pingpong_scratch(
@@ -2199,10 +2196,15 @@ bool Ds41Tp4Runtime::forward_tokens(
     p15k_phys_resolved_src_ = -1;
 
     // Pass 15H/15J: Execute Dual-Microbatch A/B Prefill Ping-Pong (selection already done before t=0 Engram prefetch!)
+    // GLP `hc_fold_pre_engram`: direction[19] folds on entry to Layer 20, before its KV write. With
+    // CED that write happens right after the ping-pong range, so the range applies the fold itself.
+    // Without CED the next layer's own entry hook applies it (after any DSpark tap capture).
+    const bool pp_glp_l20_folded =
+        pp_will_run && ced_active && pp_end_layer == 20 && cfg_.end_layer > 20 && glp_hc_fold_layer_active(19);
     if (pp_will_run) {
         if (!forward_prefill_pingpong_range(
                 cfg_.start_layer, pp_end_layer, slot_ids, token_ids, positions, M,
-                pp_sel.selected_mode, pp_sel.split, pp_reuse, pp_cdf, err_out)) {
+                pp_sel.selected_mode, pp_sel.split, pp_reuse, pp_cdf, pp_glp_l20_folded, err_out)) {
             return false;
         }
         const int Ma = pp_sel.split.a_tokens;
@@ -2375,7 +2377,7 @@ bool Ds41Tp4Runtime::forward_tokens(
 
     for (int L = loop_start_layer; L < cfg_.end_layer; ++L) {
         bool kv_src_written = (L == 20 && l20_kv_prewritten);
-        bool glp_pre_applied_l = false;
+        bool glp_pre_applied_l = (L == 20 && pp_glp_l20_folded);
         if (ced_active && L == 20 && !l20_kv_prewritten) {
             // Layer 20 MUST write compressed KV + index K for ALL M rows BEFORE cropping!
             const int cur_M = M - ced_view.cur_off;

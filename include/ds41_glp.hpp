@@ -126,6 +126,24 @@ inline GlpFusedSwitches effective_glp_fused_switches(const GlpFile& glp, GlpFuse
     return env;
 }
 
+// Dual-microbatch ping-pong prefill with an active GLP vector (DS41_PP_GLP, default ON).
+// Only `hc_fold_pre_engram` has a ping-pong implementation: both of its hooks act on single rows
+// that the microbatch already owns, so they need no communication and no extra event.
+// 0 restores the v0.7.9 behaviour: any steered layer in the range selects the single-batch path.
+// The two paths round differently (as they do without GLP), so this switch is part of the
+// startup agreement and must not change while cached prefixes are reused.
+inline const bool& glp_pingpong_switch_snapshot() noexcept {
+    static const bool on = glp_fused_env_on("DS41_PP_GLP", true);
+    return on;
+}
+
+// Does a steered layer inside the ping-pong range force the single-batch prefill path?
+// `layer_steered` is already false for alpha == 0, so alpha 0 always takes the stock path.
+inline constexpr bool glp_layer_blocks_pingpong(
+    bool layer_steered, GlpHookPoint hook, bool pingpong_switch) noexcept {
+    return layer_steered && !(pingpong_switch && hook == GlpHookPoint::HcFoldPreEngram);
+}
+
 struct SyntheticGlpSpec {
     uint32_t gguf_version = kGgufVersion;
     uint32_t glp_version = 2;
