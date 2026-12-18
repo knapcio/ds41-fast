@@ -184,7 +184,23 @@ Verified on four Sparks with prefix caching on and `BINV=1`:
 
 ### Exactness rule
 
-Exactness rule: a cached prefix is reused only where every recomputed row runs in the same kernel class as a cold prefill. A continuation after a checkpoint must be at least 3,584 rows in every chunk (the full prefill-chunk class), the cold run's final chunk must be in that class, and the parked rows below the hit must come from such chunks; an identical prompt reuses only a prompt-end checkpoint. Anything else (for example a short follow-up turn) is redirected to prefix resume (at least about 5.1K rows recomputed) or a cold prefill. Before this rule (v0.7.6 to v0.7.9), short continuations of at most 1,024 rows ran the small-batch kernel set and could differ from a cold prefill (TP4 w42). The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. For a conversation that grows in short turns this costs about 0.3–0.6 s more time to first token per turn at 30–100K context than the old checkpoint continuation.
+Exactness rule: a cached prefix is reused only where every recomputed row runs in the same kernel class as a cold prefill. A continuation after a checkpoint must be at least 4,096 rows in every chunk (the full prefill-chunk class), the cold run's final chunk must be in that class, and the parked rows below the hit must come from such chunks; an identical prompt reuses only a prompt-end checkpoint. Anything else (for example a short follow-up turn) is redirected to prefix resume (at least about 5.1K rows recomputed) or a cold prefill. Before this rule (v0.7.6 to v0.7.9), short continuations of at most 1,024 rows ran the small-batch kernel set and could differ from a cold prefill (TP4 w42). The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. For a conversation that grows in short turns this costs about 0.3–0.6 s more time to first token per turn at 30–100K context than the old checkpoint continuation.
+
+The 4,096-row minimum is empirical. With a 3,584-row minimum, one 4,077-row continuation differed from a cold prefill on TP4 (w45); no continuation of at least 4,096 rows has. Larger row counts switch kernels too, without a measured difference:
+
+| Chunk rows | What changes |
+| ---: | :--- |
+| 1,025 | Sequence-parallel prefill instead of the small-batch kernels (outputs differ) |
+| 3,584 | Ping-pong Mode 1 |
+| 4,096 | W1/W3 MoE GEMM (P24D/P43A), packed MoE AllGather, FFN norm fused into the router (P43B) |
+| 4,609 | W2 band count; end of the compact queues |
+| 8,192 / 8,193 | GEMM row split; ping-pong Mode 4. Above about 8,192 rows, each rank's quarter of a half batch exceeds 1,024 rows and dense GEMMs use cuBLASLt |
+| 9,729 | W2 band count |
+| 12,000 | P24D warp-specialized variant |
+| 12,288 | Asymmetric A/B split |
+| 16,384 | L2 pinning |
+
+`tests/prefill_thresholds.txt` lists every row-count comparison in the prefill sources. `test_prefill_thresholds_host` fails when one changes.
 
 ### What the cache reports and where it stops
 
@@ -194,7 +210,7 @@ Exactness rule: a cached prefix is reused only where every recomputed row runs i
 - Any change at the head of the prompt is a full miss: another reasoning-effort bucket, thinking on/off, or a changed tool list (tools render into the system block). The prompt text decides the model's output, so the server does not rewrite it to improve caching.
 - Images in the conversation disable caching for that conversation (`--vision`).
 - The previous answer is normally prefilled again on the next turn: clients send back trimmed or re-rendered text that does not tokenize to the generated tokens, so the match ends at the previous prompt end.
-- Prefix resume (an edit before the last prompt end) reuses KV only up to the end of the last contiguous run of prefill chunks of at least 3,584 rows starting at position 0 (`resume_end=` in the `prefix_park_hit` log line). Turns smaller than that, and decode, do not extend it: KV computed in another kernel regime is not bit-identical to a cold prefill, and every later row depends on it. A long conversation that grew in small turns therefore replays most of the prompt after such an edit. Checkpoint hits (appending to the conversation) are not affected.
+- Prefix resume (an edit before the last prompt end) reuses KV only up to the end of the last contiguous run of prefill chunks of at least 4,096 rows starting at position 0 (`resume_end=` in the `prefix_park_hit` log line). Turns smaller than that, and decode, do not extend it: KV computed in another kernel regime is not bit-identical to a cold prefill, and every later row depends on it. A long conversation that grew in small turns therefore replays most of the prompt after such an edit. Checkpoint hits (appending to the conversation) are not affected.
 
 ## What to check before measuring
 

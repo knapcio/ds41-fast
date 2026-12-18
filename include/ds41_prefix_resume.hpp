@@ -81,12 +81,20 @@ inline constexpr int32_t kBinvSmallMaxM = 1024;
 //   - M >= sp_min_m: sequence-parallel prefill (DS41_SP_MIN_M; under BINV at least 1025).
 //   - M >= pp_min_m: dual-microbatch ping-pong eligible (DS41_PREFILL_PINGPONG_MIN_M, 3584).
 // Level 2 only pairs chunks of the SAME class (see plan_cone / Provenance).
+//   - M >= kernel_min_m: the W1/W3 MoE GEMM, the MoE AllGather layout and the fused FFN norm are
+//     the ones a full chunk runs (they switch at 4,096 rows). TP4 w45/w46: one 4,077-row
+//     continuation differed from a cold prefill, none of at least 4,096 rows did. The bound rests
+//     on that measurement; which kernel differs is not known (a synthetic four-rank run gives
+//     equal bits on both sides). tests/test_prefill_thresholds_host.cpp records all thresholds.
+inline constexpr int32_t kKernelClassMinRows = 4096;
 struct DispatchThresholds {
     int32_t sp_min_m = 1025;
     int32_t pp_min_m = 3584;
+    int32_t kernel_min_m = kKernelClassMinRows;
 };
 inline constexpr uint32_t dispatch_class(int64_t m, const DispatchThresholds& th) noexcept {
-    return (m > 1024 ? 1u : 0u) | (m >= th.sp_min_m ? 2u : 0u) | (m >= th.pp_min_m ? 4u : 0u);
+    return (m > 1024 ? 1u : 0u) | (m >= th.sp_min_m ? 2u : 0u) | (m >= th.pp_min_m ? 4u : 0u) |
+           (m >= th.kernel_min_m ? 8u : 0u);
 }
 
 static_assert(kEncoderCone == 2540, "encoder cone");
@@ -475,7 +483,7 @@ inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
 //         (Provenance::relaxed_end >= hit), so rows in the cold chunk holding `hit` match;
 //       * the cold run's final chunk of P is in the full-chunk class (rows of the continuation
 //         and the parked rows of that chunk are computed in one class by both runs);
-//       * every continuation chunk is in the full-chunk class (>= 3,584 rows with defaults): the
+//       * every continuation chunk is in the full-chunk class (>= 4,096 rows with defaults): the
 //         first chunk is sized so that no tail chunk falls below the class (returned as
 //         first_chunk; later chunks are min(rest, C) like every long prefill).
 // Anything else is redirected: the request takes a resume plan if one exists, else a cold prefill.

@@ -347,6 +347,12 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
     if (const char* e = std::getenv("DS41_PREFILL_PINGPONG_MIN_M"); e && e[0] != '\0') {
         th.pp_min_m = std::max(64, std::atoi(e));
     }
+    // Kernel switches inside the ping-pong range. Forcing a kernel on below its automatic
+    // threshold (DS41_PREFILL_MOE_TMA_W1W3=1, DS41_W1W3_P24D=1) only makes this conservative.
+    static_assert(ds41::prefix_resume::kKernelClassMinRows >= ds41::prefill_moe_tma::kMoeTmaW1W3MinMAuto &&
+                  ds41::prefix_resume::kKernelClassMinRows >= ds41::prefill_w1w3_p24d::kW1W3P24dMinMAuto,
+                  "prefix resume: chunk class must lie above the W1/W3 kernel switch");
+    th.kernel_min_m = ds41::prefix_resume::kKernelClassMinRows;
     return th;
 }
 

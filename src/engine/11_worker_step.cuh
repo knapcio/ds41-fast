@@ -223,6 +223,9 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                              engine->cfg.rank, cerr.c_str());
                 return DS41_ERR_INTERNAL;
             }
+            if (ckpt_id == 0 && prefix_digest_enabled()) {
+                log_prefix_digest(engine, reset_slot_id, engine->slot_checkpoints[static_cast<size_t>(reset_slot_id)][0]);
+            }
             return DS41_OK;
         }
         case WorkerPollStatus::CmdAdoptParked: {

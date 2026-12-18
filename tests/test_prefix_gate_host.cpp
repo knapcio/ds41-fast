@@ -3,9 +3,10 @@
 //
 // TP4 w42 (2026-12-18): a checkpoint continuation of 42-48 rows diverged from DS41_PREFIX_PARK=0 in
 // 20/24 cases (BINV small-M kernels vs the cold run's larger chunk); every continuation > 1,024
-// rows matched. The gate admits a checkpoint only where the level-2 resume rule holds; the cases
-// below are the w42 shapes plus the 1,024 / 1,025 / 3,584 class boundaries and a fuzz against a
-// row-level chunk-class model.
+// rows matched. TP4 w45: a 4,077-row continuation diverged too (several
+// kernels switch at 4,096 rows). The gate admits a checkpoint only where the level-2 resume rule
+// holds; the cases below are the w42 and w45 shapes plus the class boundaries and a fuzz against
+// a row-level chunk-class model.
 #include "ds41_prefix_resume.hpp"
 #include "ds41_spec.hpp"
 
@@ -29,6 +30,7 @@ namespace pr = ds41::prefix_resume;
 using G = pr::CkptGate;
 
 static constexpr int32_t C = 16384;
+static constexpr int32_t K = pr::kKernelClassMinRows;
 
 static pr::Provenance cold_prov(int32_t P) {
     pr::Provenance pv;
@@ -63,24 +65,41 @@ static void test_w42_shapes() {
     REQUIRE(pr::checkpoint_gate(1, 40061, 40061, C, cold_prov(30000)).verdict == G::kNotPromptEnd);
 }
 
+// TP4 w45/w46 growth_edit: cold-parked 22,058 rows, turn 3 +4,108 rows (matched), turn 4 +4,077
+// rows on the checkpoint of that resumed slot (diverged at T=0 in both arms).
+static void test_w45_shapes() {
+    pr::Provenance pv = cold_prov(22058);
+    const auto t3 = pr::checkpoint_gate(0, 22058, 26166, C, pv);
+    REQUIRE(t3.allowed() && t3.first_chunk == 4108);
+    pv.adopt_checkpoint(22058);
+    pv.observe_prefill_chunk(22058, 4108, 26166, C);
+    REQUIRE(pv.relaxed_end == 26166); // a resumed donor keeps its provenance
+    REQUIRE(pr::checkpoint_gate(0, 26166, 30243, C, pv).verdict == G::kContinuationClass);
+    // The boundary does not depend on whether the donor was cold or resumed.
+    for (const pr::Provenance& d : {pv, cold_prov(26166)}) {
+        for (int32_t r : {3584, 3600, 4077, K - 1}) REQUIRE(!pr::checkpoint_gate(0, 26166, 26166 + r, C, d).allowed());
+        for (int32_t r : {K, 4200, 5000, 6146}) REQUIRE(pr::checkpoint_gate(0, 26166, 26166 + r, C, d).allowed());
+    }
+}
+
 static void test_class_boundaries() {
     // Parked prompt 3C (all full chunks), continuation of d rows: cold final chunk = d.
     const pr::Provenance pv = cold_prov(3 * C);
     REQUIRE(pr::checkpoint_gate(0, 3 * C, 3 * C + 1024, C, pv).verdict == G::kColdFinalClass); // small-M
     REQUIRE(pr::checkpoint_gate(0, 3 * C, 3 * C + 1025, C, pv).verdict == G::kColdFinalClass); // SP, no ping-pong
-    REQUIRE(pr::checkpoint_gate(0, 3 * C, 3 * C + 3583, C, pv).verdict == G::kColdFinalClass);
-    const auto ok = pr::checkpoint_gate(0, 3 * C, 3 * C + 3584, C, pv);
-    REQUIRE(ok.allowed() && ok.first_chunk == 3584);
-    // Cold final chunk in class but the continuation itself small: parked 3C + 8000, +1024 / +3584.
+    REQUIRE(pr::checkpoint_gate(0, 3 * C, 3 * C + K - 1, C, pv).verdict == G::kColdFinalClass);
+    const auto ok = pr::checkpoint_gate(0, 3 * C, 3 * C + K, C, pv);
+    REQUIRE(ok.allowed() && ok.first_chunk == K);
+    // Cold final chunk in class but the continuation itself small: parked 3C + 8000, +1024 / +K.
     const pr::Provenance pv2 = cold_prov(3 * C + 8000);
     REQUIRE(pr::checkpoint_gate(0, 3 * C + 8000, 3 * C + 9024, C, pv2).verdict == G::kContinuationClass);
     REQUIRE(pr::checkpoint_gate(0, 3 * C + 8000, 3 * C + 9025, C, pv2).verdict == G::kContinuationClass);
-    REQUIRE(pr::checkpoint_gate(0, 3 * C + 8000, 3 * C + 11583, C, pv2).verdict == G::kContinuationClass);
-    REQUIRE(pr::checkpoint_gate(0, 3 * C + 8000, 3 * C + 11584, C, pv2).allowed());
+    REQUIRE(pr::checkpoint_gate(0, 3 * C + 8000, 3 * C + 8000 + K - 1, C, pv2).verdict == G::kContinuationClass);
+    REQUIRE(pr::checkpoint_gate(0, 3 * C + 8000, 3 * C + 8000 + K, C, pv2).allowed());
     // Continuation of C + 500 rows: the natural 500-row remainder first would be small; the gate
     // balances the first chunk instead (8442 + 8442).
-    const pr::Provenance pv3 = cold_prov(2 * C + 4000);
-    const auto bal = pr::checkpoint_gate(0, 2 * C + 4000, 3 * C + 4500, C, pv3);
+    const pr::Provenance pv3 = cold_prov(2 * C + 4500);
+    const auto bal = pr::checkpoint_gate(0, 2 * C + 4500, 3 * C + 5000, C, pv3);
     REQUIRE(bal.allowed() && bal.first_chunk == 8442);
     REQUIRE(pr::continuation_chunks_in_class(C + 500, 8442, C, pr::dispatch_class(C, {}), {}));
     REQUIRE(!pr::continuation_chunks_in_class(C + 500, 500, C, pr::dispatch_class(C, {}), {}));
@@ -122,11 +141,11 @@ static void test_gate_fuzz() {
         const int32_t P0 = 2000 + static_cast<int32_t>(rng() % 300000);
         pr::Provenance pv = cold_prov(P0);
         int32_t hit = P0;
-        // Random history: 0..4 continuation turns, some gated-in (>= 3584), some small.
+        // Random history: 0..4 continuation turns, some gated-in (>= K), some small.
         const int turns = static_cast<int>(rng() % 5);
         for (int t = 0; t < turns; ++t) {
             const int32_t d = (rng() % 2) ? 50 + static_cast<int32_t>(rng() % 3000)
-                                          : 3584 + static_cast<int32_t>(rng() % 40000);
+                                          : K + static_cast<int32_t>(rng() % 40000);
             pv.adopt_checkpoint(hit);
             for (int32_t pos = hit; pos < hit + d; pos += C) pv.observe_prefill_chunk(pos, std::min(C, hit + d - pos), hit + d, C);
             hit += d;
@@ -209,6 +228,7 @@ static void test_w42_redirects_resolve() {
 
 int main() {
     test_w42_shapes();
+    test_w45_shapes();
     test_class_boundaries();
     test_gate_fuzz();
     test_gated_search();

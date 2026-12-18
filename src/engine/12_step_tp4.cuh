@@ -398,7 +398,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
             engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
                 r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
-                engine->tp4_runtime.prefix_resume_dispatch_thresholds());
+                prefix_dispatch_thresholds(engine));
         }
         r.prefill_done += chunk;
         r.next_pos = r.prefill_done;
@@ -417,7 +417,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (r.prefill_done >= static_cast<int32_t>(r.prompt.size())) {
             just_prefilled.insert(request_id);
             const int32_t prompt_sz = static_cast<int32_t>(r.prompt.size());
-            if (!r.has_vision && engine->prefix_park_enabled &&
+            if (!r.has_vision && (engine->prefix_park_enabled || prefix_digest_enabled()) &&
                 ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(
                     prompt_sz, engine->parked_mgr.min_prefix_tokens()) &&
                 r.prompt_ckpt_len != prompt_sz) {
@@ -907,7 +907,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (r.prefill_done >= static_cast<int32_t>(r.prompt.size())) {
                 just_prefilled.insert(pm.request_id);
                 const int32_t prompt_sz = static_cast<int32_t>(r.prompt.size());
-                if (!r.has_vision && engine->prefix_park_enabled &&
+                if (!r.has_vision && (engine->prefix_park_enabled || prefix_digest_enabled()) &&
                     ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(
                         prompt_sz, engine->parked_mgr.min_prefix_tokens()) &&
                     r.prompt_ckpt_len != prompt_sz) {
@@ -951,7 +951,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // 3. Batched Decode across all active decode slots that finished prefill on a prior step
     // Pass 16J: Materialize any deferred prompt-end prefix checkpoints NOW (after token #1 was
     // already streamed to SSE and BEFORE decode advances the slot beyond `prompt_sz`!).
-    if (engine->prefix_park_enabled) {
+    if (engine->prefix_park_enabled || prefix_digest_enabled()) {
         for (uint64_t id : req_ids) {
             auto it = engine->reqs.find(id);
             if (it == engine->reqs.end()) continue;
