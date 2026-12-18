@@ -18,7 +18,7 @@
 //
 // Synthetic weights by default. MINV_PACK=<dir> loads rank0..3.ds41 (four full packs do not fit
 // on one node: use packs whose expert entries alias a few layers); MINV_TOKENS=<int32 file> gives
-// the prompt. No NIC required.
+// the prompt. MINV_GLP=1 turns on GLP steering. No NIC required.
 
 #define main p24b_ced_tail_main
 #include "test_p24b_ced_tail_gpu.cu"
@@ -27,6 +27,7 @@
 #include "prefill_mock_agreement.hpp"
 
 #include <map>
+#include <random>
 
 namespace {
 
@@ -91,6 +92,27 @@ uint32_t gram4(int p) {
     return h;
 }
 
+// GLP steering as in production (hc_fold_pre_engram, layers 1-30) with random unit directions.
+// It turns ping-pong off and breaks the mHC fusion, so other kernels run than without it.
+ds41::GlpFile random_glp() {
+    ds41::GlpFile g;
+    g.enabled = true;
+    g.file_alpha = g.effective_alpha = 1.0f;
+    g.hook_point = ds41::GlpHookPoint::HcFoldPreEngram;
+    std::mt19937 rng(7u);
+    std::normal_distribution<float> nd;
+    for (int L = 1; L <= 30; ++L) {
+        ds41::GlpLayerDirection d;
+        d.layer_index = L;
+        d.direction.resize(ds41::kHiddenSize);
+        double n = 0.0;
+        for (float& x : d.direction) { x = nd(rng); n += double(x) * x; }
+        for (float& x : d.direction) x = float(x / std::sqrt(n));
+        g.layers.push_back(std::move(d));
+    }
+    return g;
+}
+
 struct Rig {
     Arena arena;
     std::array<ds41::pack::PackVmmLoader, 4> packs;
@@ -152,6 +174,7 @@ struct Rig {
             };
             std::string err;
             CHECK_TRUE(rts[r].init(&ws[r], cfg, h, eng, &err), err.c_str());
+            if (std::getenv("MINV_GLP")) CHECK_TRUE(rts[r].set_glp(random_glp(), &err), err.c_str());
         }
     }
 
