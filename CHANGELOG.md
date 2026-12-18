@@ -2,54 +2,27 @@
 
 ## v0.8.0 — unreleased
 
-A correctness fix for prefill, conversations that stay cached across edits, cancels, images and parallel requests, faster concurrent decode by default, the OpenAI Responses API, and prompts equal to the official encoder. v0.7.9 was never released; its changes are included here.
+The OpenAI Responses API, prompts equal to the official encoder, image conversations that stay cached, earlier first tokens, and typed errors instead of output from damaged state.
 
-**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes; a node with another version is refused at startup. Two changes alter output on purpose: the Engram fix below, and prompt encoding for multi-turn, tool and system messages. Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
-
-### Correctness Fixes
-
-- **Zero Engram vectors in prefill.** The Engram layers process a prompt in blocks of 2,048 rows, split over the four ranks. When a rank owned eight rows or fewer of a block, it projected the whole block, and the 4-gram deduplication could copy the result of a repeated row from a row that only another rank had fetched. That row was zero, so the token lost its Engram contribution at layers 1 and 14. It depended on the chunk size only: cold, continued, resumed and grouped prefills were affected, in v0.7.9 and earlier. Deduplication now stays off for such a block.
-- **Cached prefixes.** A checkpoint is reused only where its continuation runs in the same kernel class as a cold prefill (at least 4,096 rows per chunk); other hits go to prefix resume or a cold prefill. Short continuations could differ from a cold prefill before. The 4,096-row minimum is a precaution. See the [exactness rule](docs/running.md#exactness-rule).
-- **Router rows without six eligible experts** (NaN scores, or scores below -1e30) left an expert ID out of range, and the packer then wrote through an unset offset. Such a row now gets valid experts with weight 0 and the request is quarantined.
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes; a node with another version is refused at startup. One change alters output on purpose: prompt encoding for multi-turn, tool and system messages. Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
 
 ### Numerical Quarantine
 
 - **A request whose state or logits contain NaN or Inf ends with a typed error** (`numerical_fault`). Such a row used to count as "no candidate" and a token was emitted anyway. The slot is reset on all ranks; its state is never parked, shared or stored, and a cached donor it started from is dropped. Other requests continue. `ds41_numerical_faults_total` counts them. See [running.md](docs/running.md#numerical-faults).
 - In the opt-in block and token verification modes, a sample that cannot be certified ends the request with the same error instead of a substitute draw.
+- **Router rows without six eligible experts** (NaN scores, or scores below -1e30) left an expert ID out of range, and the packer then wrote through an unset offset. Such a row now gets valid experts with weight 0 and the request is quarantined.
 
 ### Prefix Cache
 
-- **Parallel and repeated requests share a cached conversation (`DS41_PREFIX_SHARE`, default `1`):** a hit runs in a new slot on shared pages and leaves the cached conversation in place for side requests and retries.
-- **Cancelled requests stay cached (`DS41_PREFIX_CANCEL_PARK`, default `1`),** so a client that disconnects and resends does not prefill from the start.
 - **Images (`DS41_PREFIX_XMODAL`, default `1`, with `--vision`):** adding, replacing or removing a screenshot no longer discards the cached text before it. Reuse ends before the first image that differs, and at the first 16K cold chunk that holds an image in only one of the two prompts. Image conversations are cached like text.
 - **Image feature cache (`DS41_VISION_CACHE_MIB`, default `256`):** a repeated image skips decoding and the encoder. It only uses memory above a reserve and shrinks under pressure. See [vision.md](docs/vision.md#prefix-reuse-and-feature-cache).
 - **NVMe tier (`DS41_NVME_KV`, default `0`, experimental):** idle conversations are stored in a private file on each node and read back after an eviction or a clean restart. **They are written unencrypted.** Every byte is checked against a checksum and all ranks must agree. Image conversations are not stored. Not yet validated on four nodes. See [running.md](docs/running.md#nvme-tier-optional).
 
 ### Concurrent Decode
 
-- **No draft limit for requests ahead of their peers:** `DS41_B18_LEAD_CUTOFF=0` and `DS41_B18_STRAGGLER_FLOOR=1` are now the built-in defaults (were `16` and `0.02`). The old rule gave no drafts to a request more than 16 tokens ahead of another one with a similar `max_tokens`, which is most requests when they do not start together. A/B/B/A on 4 nodes, staggered requests, T=0:
-
-| Concurrent requests | Before | After | Change |
-| ---: | ---: | ---: | ---: |
-| 2 | 111.8&nbsp;tok/s | 127.8&nbsp;tok/s | +14% |
-| 4 | 148.1&nbsp;tok/s | 174.7&nbsp;tok/s | +18% |
-| 8 | 197.3&nbsp;tok/s | 223.1&nbsp;tok/s | +13% |
-| 16 | 255.2&nbsp;tok/s | 302.0&nbsp;tok/s | +18% |
-
-  Requests that start together gain 1–2% at 4 and 8 streams. Every output compared between the two settings was identical.
 - **Profiled verify budget (`DS41_PROFILED_BUDGET`, default `0`):** picks the verify batch size with the most expected tokens per millisecond from a measured cost table. Off until it is validated on four nodes.
 
 ### Single-Stream Decode
-
-- **L2 prefetch in every wait window (`DS41_L2PF_WINDOWS`, default `15`; `DS41_ATTN_WINDOW_L2PF`, default `1`):** kernels that wait for the network, and an idle stream during the attention core, prefetch the weights that are read next. Only prefetch hints are issued. New defaults: `DS41_ATTN_L2PF_MB=2`, `DS41_ATTN_L2PF_CTAS=1`, `DS41_ATTN_L2PF_PACE_NS=128` (were `9`, `2`, `0`). `DS41_L2PF_WINDOWS=0 DS41_ATTN_WINDOW_L2PF=0` restores v0.7.8. A/B/B/A against v0.7.8 on 4 nodes, with identical output hashes:
-
-| Workload | v0.7.8 | With prefetch | Change |
-| :--- | ---: | ---: | ---: |
-| Python, T=0, 2,048 tokens | 143.8&nbsp;tok/s | 143.7&nbsp;tok/s | 0.0% |
-| Korean prose, T=0.7, 2,048 tokens | 74.9&nbsp;tok/s | 75.0&nbsp;tok/s | +0.2% |
-| Proof, T=1 with thinking, 3,072 tokens | 88.5&nbsp;tok/s | 89.6&nbsp;tok/s | +1.3% |
-| 4 concurrent streams | 157.6&nbsp;tok/s | 157.9&nbsp;tok/s | +0.2% |
-| 8 concurrent streams | 211.1&nbsp;tok/s | 212.7&nbsp;tok/s | +0.7% |
 
 - **Router selection (`DS41_ROUTER_SORT4`, default `1`)** uses integer keys and sorted groups of four, and the **Engram gate (`DS41_ENGRAM_GATE_FAST`, default `1`)** a precomputed weight product. Both select or compute the same values as the previous kernels in a bit-for-bit comparison on one GB10. `0` restores the previous kernel.
 - **Long-context index selectors** refine only the keys in the winning histogram bin. Always on; one more scratch buffer of 8&nbsp;MiB per rank at a 1M context limit. Compared with a CPU reference on one GB10.
@@ -73,7 +46,6 @@ A correctness fix for prefill, conversations that stay cached across edits, canc
   - Tool namespaces, `latest_reminder`, and message-level `tools`, `response_format`, `task` and `wo_eos` work.
   - A running conversation whose prompt changes misses the cache once after the upgrade. See [running.md](docs/running.md#prompt-format).
 - **Tool-call markers count only as tokens.** Text that spells out the tool syntax or `</think>` stays text, also inside a real argument. A call with a repeated parameter, or a marker inside a header, never completes.
-- Keepalive comments on idle SSE streams, and cached prompt tokens in `usage`.
 - New optional C symbols: `ds41_engine_step_early`, `ds41_engine_submit_images`, `ds41_engine_idle_tick`, `ds41_engine_set_stream_slack`. The ABI version is unchanged. The startup protocol revision is 16.
 
 ### Credits
@@ -82,8 +54,31 @@ Ideas and prior work, reimplemented here: **MiaAI-Lab** (early publication, requ
 
 ### Tests
 
-- `test_shipped_defaults_host` checks the shipped defaults against the table in [tuning.md](docs/tuning.md#shipped-defaults) and requires every test switch to be off. `test_engram_sp_dedup_host` covers the Engram fix for all chunk sizes.
-- New host tests: early publication, numerical guard, image prefixes, prefill slicing, the NVMe tier, the profiled budget, L2 prefetch windows, prefill thresholds. New GPU tests: `test-numeric-quarantine-gpu`, `test-kernel-micro-gpu`, `test-indexer-select-gpu`, `test-glp-pingpong-gpu`, `test-prefill-slice-gpu`, `test-l2pf-windows-gpu`.
+- `test_shipped_defaults_host` checks the shipped defaults against the table in [tuning.md](docs/tuning.md#shipped-defaults) and requires every test switch to be off.
+- New host tests: early publication, numerical guard, image prefixes, prefill slicing, the NVMe tier, the profiled budget, Engram read rings. New GPU tests: `test-numeric-quarantine-gpu`, `test-kernel-micro-gpu`, `test-indexer-select-gpu`, `test-glp-pingpong-gpu`, `test-prefill-slice-gpu`.
+
+## v0.7.9 — unreleased
+
+Faster single-stream decode: L2 prefetch in every decode wait window.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Single-Stream Decode
+
+- **Wait-window L2 prefetch (`DS41_L2PF_WINDOWS`, default `15`):** v0.7.8 moved the deferred mHC projection out of the AllReduce windows, so decode now spends those windows, and the q AllGather wait, waiting on the network with DRAM idle. The waiting kernel's spare warps prefetch the weights read next and stop when the collective lands:
+  - the q AllGather wait prefetches this layer's wq_b slice (bit `1`, new);
+  - the attention AllReduce wait prefetches the router gate, then shared_w1 (bit `2`; was shared_w1 + shared_w3);
+  - the MoE AllReduce wait prefetches the next layer's wq_a + wkv slices (bit `8`; was wq_a + wq_b). It keeps the old wq_b span for any layer whose q AllGather cannot take the bit-`1` prefetch (for example `DS41_DECODE_FUSED=0`, Direct-MR off, or a mask without bit `1`), so no configuration prefetches less than v0.7.8.
+- **Attention-core prefetch on by default (`DS41_ATTN_WINDOW_L2PF`, default `1`):** the first 2&nbsp;MiB of wo_a are prefetched on the aux stream during the attention core, 1 CTA paced at 128&nbsp;ns per line, with the `evict_normal` hint (bit `4`; was `evict_last`). The new defaults are `DS41_ATTN_L2PF_MB=2`, `DS41_ATTN_L2PF_CTAS=1`, `DS41_ATTN_L2PF_PACE_NS=128` (were `9`, `2`, `0`).
+- The attention-core prefetch's nominal duration is capped at 48&nbsp;µs, so that a slow pace or a large `DS41_ATTN_L2PF_MB` cannot hold the aux stream past the window. Bulk (Z2B) prefetch chunks are 16-byte aligned multiples of 16 inside the blob, and the kernel re-checks this. With `DS41_CERT_INT8_ROUTER=1`, bit `2` prefetches the INT8 screen matrix instead of the bf16 gate.
+- Only prefetch hints are issued: no store, no change to any compute kernel's inputs, and no collective added, removed, reordered or resized. Output is therefore bit-identical, and the settings are not part of the startup agreement. Set `DS41_L2PF_WINDOWS=0 DS41_ATTN_WINDOW_L2PF=0` to restore v0.7.8. Init prints the effective mask and budget on every rank.
+- `DS41_RING_WAIT_L2PF_SKIP_WHEN_MHC_DEFERRED=1` no longer skips the prefetch in a window whose mHC projection runs on the side stream (decode, or prefill with `DS41_MHC_SIDE_STREAM_PREFILL=1`).
+
+TP4 numbers: TODO
+
+### Tests
+
+- `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
 
 ## v0.7.8 — 2026-12-18
 

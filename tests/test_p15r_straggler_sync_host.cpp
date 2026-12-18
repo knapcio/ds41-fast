@@ -184,7 +184,7 @@ BatchSimStats run_homogeneous_mc(int concurrency, int max_tokens, int num_trials
     return out;
 }
 
-// StragglerSync is off by default since v0.8.0. These tests cover the algorithm with the tuning it
+// StragglerSync is off by default since v0.7.9. These tests cover the algorithm with the tuning it
 // shipped with before.
 void enable_straggler_sync() {
     REQUIRE(setenv("DS41_B18_STRAGGLER_FLOOR", "0.02", 1) == 0);

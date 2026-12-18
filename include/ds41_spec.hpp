@@ -3576,7 +3576,7 @@ struct GlobalScoredPrefixBudget {
         return true;
     }
 
-    // StragglerSync is off by default since v0.8.0 (floor 1 = no priority weight, cutoff 0 = no lead
+    // StragglerSync is off by default since v0.7.9 (floor 1 = no priority weight, cutoff 0 = no lead
     // cap). It withheld drafts from every request more than 16 tokens ahead of a peer, which is most
     // requests in staggered traffic. Off: +13..18% aggregate at C2..C16 on TP4, same tokens.
     static constexpr float kDefaultStragglerFloor = 1.0f;
