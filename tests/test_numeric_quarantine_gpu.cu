@@ -12,10 +12,13 @@
 //      keep their bits.
 //   6. Prints hashes. Built with -DQUARANTINE_BASELINE against the tree without the change, they
 //      must match.
-// With the argument `bench` it only measures the changed kernels; compare with the baseline build.
+//   The same for the routers that compute their scores: certified INT8, RIDES, fused GEMV, p17e.
+// `bench` and `bench-gemv` only measure the changed kernels; compare with the baseline build.
+// `gemv` runs only the routers that compute their scores.
 #include "../src/ds41_tp4_runtime.cu"
 
 #include <functional>
+#include <string>
 
 namespace ds41::runtime {
 namespace {
@@ -284,6 +287,118 @@ void test_router(bool bench) {
     std::printf("clean router hash %016llx\nrouter fault checks passed: %d\n", static_cast<unsigned long long>(hash), checks);
 }
 
+// Routers that compute the scores themselves: production decode uses the certified INT8 router,
+// the others are its fallbacks. Faults enter through the hidden state or the gate bias.
+struct GemvRouter { const char* name; std::vector<int> rows; std::function<void(Csr&, int)> run; };
+
+void test_gemv_routers(bool bench) {
+    constexpr int Ish = 576, MX = 32;
+    const uint32_t F32 = pack::DTYPE_F32;
+    Csr c;
+    auto *d_x = dev<__nv_bfloat16>(size_t(MX) * K), *d_w = dev<__nv_bfloat16>(size_t(E) * K);
+    auto *d_b = dev<float>(E), *raw = dev<float>(size_t(MX) * E), *rscale = dev<float>(E), *rbound = dev<float>(E);
+    auto* wi8 = dev<int8_t>(size_t(E) * K);
+    auto *smask = dev<uint32_t>(MX * 12), *arrive = dev<uint32_t>(2), *sh_ctr = dev<uint32_t>(Ish / 32);
+    auto *ceids = dev<int32_t>(E), *ccnt = dev<int32_t>(1);
+    auto filled = [](size_t n, int v) { auto* q = dev<uint8_t>(n); CU(cudaMemset(q, v, n)); return q; };
+    auto *a = filled(size_t(MX) * K, 0x38), *asc = filled(size_t(MX) * (K / 32), 127);
+    auto *w1 = filled(size_t(Ish) * K, 0x34), *w3 = filled(size_t(Ish) * K, 0x32);
+    auto *wsc = filled(size_t(Ish / 32) * (K / 32), 126), *sh_out = dev<uint8_t>(MX * Ish), *sh_sc = dev<uint8_t>(MX * (Ish / 32));
+    auto* scr = dev<float>(size_t(2) * MX * Ish);
+    CU(cudaMemset(arrive, 0, 8)); CU(cudaMemset(sh_ctr, 0, Ish / 32 * 4));
+
+    std::vector<__nv_bfloat16> x(size_t(MX) * K), w(size_t(E) * K);
+    std::vector<float> bias(E);
+    for (auto& v : w) v = __float2bfloat16(0.025f * rnd());
+    for (auto& v : x) v = __float2bfloat16(1.5f * rnd());
+    for (int e = 351; e < 358; ++e) std::copy_n(w.begin() + size_t(350) * K, K, w.begin() + size_t(e) * K); // ties
+    for (int e = 0; e < E; ++e) bias[e] = (e >= 350 && e < 358) ? 0.05f : 0.05f * rnd();
+    put(d_w, w); put(d_x, x); put(d_b, bias);
+    p20bd::cuda::p20d_build_cert_int8_router_kernel<<<E, 256>>>(d_w, wi8, rscale, rbound, E, K);
+    CU(cudaDeviceSynchronize());
+    const p20bd::CertInt8RouterView cr{wi8, rscale, rbound, E, K};
+    const dim3 g48(48, 1), b8(32, 8);
+#define OUT c.ids.p, c.w.p, c.act.p, c.offs.p, c.rows.p, c.rw.p, c.t2p.p, c.slot.p, c.n_act.p, c.ctr
+    const std::vector<GemvRouter> all = {
+        {"certified standalone", {1, 5, 6, 8, 12, 16, 24, 32}, [=](Csr& c, int M) {
+            p20bd::cuda::launch_cert_router_standalone(d_x, d_w, cr, d_b, F32, raw, smask, ceids, ccnt, OUT, arrive, M, K, nullptr); }},
+        {"certified co-scheduled", {1, 5, 6, 8, 12, 16}, [=](Csr& c, int M) {
+            p20bd::cuda::launch_binv_cosched_shared_w1w3_plus_cert_int8_router(a, asc, w1, wsc, w3, wsc, scr, sh_ctr, sh_out, sh_sc, Ish,
+                d_x, cr, d_b, F32, raw, smask, ceids, ccnt, arrive, M, K, nullptr);
+            p20bd::cuda::launch_cert_router_rescore_topk6_csr(d_x, d_w, d_b, F32, smask, ceids, ccnt, raw, OUT, arrive, M, K, nullptr); }},
+        {"rides", {1, 2, 6, 8, 16}, [=](Csr& c, int M) {
+            CU(decode_fused::launch_router_rides_p15s(d_x, d_w, d_b, F32, raw, OUT, M, K, nullptr)); }},
+        {"gemv fused <1>", {1}, [=](Csr& c, int M) {
+            rt_router_gemv_topk6_csr_fused_kernel<1, true><<<g48, b8>>>(d_x, d_w, d_b, F32, raw, OUT, M, K); }},
+        {"gemv fused <6>", {6}, [=](Csr& c, int M) {
+            rt_router_gemv_topk6_csr_fused_kernel<6, true><<<g48, b8>>>(d_x, d_w, d_b, F32, raw, OUT, M, K); }},
+        {"gemv fused <8>", {2, 5, 7, 8}, [=](Csr& c, int M) {
+            rt_router_gemv_topk6_csr_fused_kernel<8, false><<<g48, b8>>>(d_x, d_w, d_b, F32, raw, OUT, M, K); }},
+        {"p17e co-scheduled fused", {1, 6, 8, 16, 32}, [=](Csr& c, int M) {
+            CU(decode_fused::launch_binv_cosched_shared_w1w3_plus_router_p17e(a, asc, w1, wsc, w3, wsc, scr, sh_ctr, sh_out, sh_sc, Ish,
+                d_x, d_w, d_b, F32, raw, OUT, M, K, nullptr, -1, true)); }},
+    };
+#undef OUT
+#ifndef QUARANTINE_BASELINE
+    auto* sink = pin<router_guard::FaultSink>(1);
+    std::memset(static_cast<void*>(sink), 0, sizeof(*sink));
+    CU(cudaMemcpyToSymbol(router_guard::g_fault_sink, &sink, sizeof(sink)));
+#endif
+    if (bench) {
+        c.reset();
+        for (const auto& r : all) for (const int M : r.rows)
+            std::printf("time %s M=%d %.3f us\n", r.name, M, time_us([&] { r.run(c, M); }, 200));
+        return;
+    }
+    for (const auto& r : all) {
+    uint64_t hash = fnv(nullptr, 0);
+    int checks = 0;
+    for (const int M : r.rows) {
+        put(d_x, x); put(d_b, bias); c.reset(); r.run(c, M);
+        CU(cudaDeviceSynchronize());
+        const auto ref = verify_csr(c, M, 6, E, true);
+        hash = fnv(ref.ids.data(), ref.ids.size() * 4, fnv(ref.w.data(), ref.w.size() * 4, hash));
+#ifndef QUARANTINE_BASELINE
+        for (int f = 0; f < kMaxSlots; ++f) REQUIRE(sink->slot_fault[f] == 0u);
+        for (int f = 0; f < router_guard::kMaxRows; ++f) REQUIRE(sink->row_fault[f] == 0u);
+        for (int kind = 0; kind < 5; ++kind) {
+            std::vector<char> bad(M, kind >= 2); // a bad bias hits every row
+            auto x2 = x; auto b2 = bias;
+            if (kind < 2) for (int m = 0; m < M; ++m) if (kind == 1 ? m % 2 == 0 : m == (M * 5) / 7) {
+                bad[m] = 1; x2[size_t(m) * K + 77 + m] = __float2bfloat16(std::numeric_limits<float>::quiet_NaN());
+            }
+            for (int e = 0; e < E; ++e) {
+                if (kind == 2 && e != 1 && e != 5) b2[e] = std::numeric_limits<float>::quiet_NaN(); // two left, low IDs
+                if (kind == 3 && e < E - 5) b2[e] = -3e30f;                                          // five left, top IDs
+                if (kind == 4) b2[e] = std::numeric_limits<float>::quiet_NaN();                      // none left
+            }
+            for (int mode = 0; mode < 2; ++mode) {
+                sink->mode = mode; sink->slot = 11;
+                std::memset(sink->row_fault, 0, sizeof(sink->row_fault));
+                std::memset(sink->slot_fault, 0, sizeof(sink->slot_fault));
+                put(d_x, x2); put(d_b, b2); c.reset(); r.run(c, M);
+                CU(cudaDeviceSynchronize());
+                const auto o = verify_csr(c, M, 6, E, true);
+                for (int m = 0; m < M; ++m) {
+                    for (int k = 0; k < 6; ++k) {
+                        const size_t i = size_t(m) * 6 + k;
+                        REQUIRE(k == 0 || o.ids[i] > o.ids[i - 1]);
+                        if (bad[m]) REQUIRE(o.w[i] == 0.0f);
+                        else REQUIRE(o.ids[i] == ref.ids[i] && std::memcmp(&o.w[i], &ref.w[i], 4) == 0);
+                    }
+                    REQUIRE(sink->row_fault[m] == (mode == 0 && bad[m] ? 1u : 0u));
+                }
+                for (int f = 0; f < kMaxSlots; ++f) REQUIRE(sink->slot_fault[f] == (mode == 1 && f == 11 ? 1u : 0u));
+                ++checks;
+            }
+        }
+        std::memset(sink->slot_fault, 0, sizeof(sink->slot_fault));
+#endif
+    }
+    std::printf("router %-24s clean hash %016llx, fault checks passed: %d\n", r.name, static_cast<unsigned long long>(hash), checks);
+    }
+}
+
 int run(bool bench) {
     Head h;
     std::vector<__nv_bfloat16> w(size_t(V) * K), x(size_t(kMaxRows) * K);
@@ -365,6 +480,7 @@ int run(bool bench) {
     return 0;
     }
     test_router(false);
+    test_gemv_routers(false);
 #ifndef QUARANTINE_BASELINE
     auto* d_loc = dev<DistributedArgmaxCandidate>(64);
     const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
@@ -460,4 +576,8 @@ int run(bool bench) {
 } // namespace
 } // namespace ds41::runtime
 
-int main(int argc, char** argv) { return ds41::runtime::run(argc > 1 && !std::strcmp(argv[1], "bench")); }
+int main(int argc, char** argv) {
+    const std::string mode = argc > 1 ? argv[1] : "";
+    if (mode == "gemv" || mode == "bench-gemv") { ds41::runtime::test_gemv_routers(mode != "gemv"); return 0; }
+    return ds41::runtime::run(mode == "bench");
+}
