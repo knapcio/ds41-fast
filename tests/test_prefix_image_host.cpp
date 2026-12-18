@@ -98,12 +98,12 @@ static void test_gate() {
         const auto b = pi::checkpoint_gate(0, hit, P, C, cold_prov(hit), {}, {});
         REQUIRE(a.verdict == b.verdict && a.first_chunk == b.first_chunk);
     }
-    // hit = 2C + 4000, P = 3C + 4500. Text: balanced 8442 + 8442. With an image in chunk 3 only,
+    // hit = 2C + 5000, P = 3C + 5500. Text: balanced 8442 + 8442. With an image in chunk 3 only,
     // a balanced chunk would mix a text and a vision chunk: split on the boundary instead.
-    const int32_t hit = 2 * C + 4000, P = 3 * C + 4500;
+    const int32_t hit = 2 * C + 5000, P = 3 * C + 5500;
     REQUIRE(pi::checkpoint_gate(0, hit, P, C, cold_prov(hit), {}, {}).first_chunk == 8442);
     auto g = pi::checkpoint_gate(0, hit, P, C, cold_prov(hit), {}, {img(3 * C + 100, 184, 1)});
-    REQUIRE(g.allowed() && g.first_chunk == C - 4000);
+    REQUIRE(g.allowed() && g.first_chunk == C - 5000);
     // Images in both chunks: uniform again.
     g = pi::checkpoint_gate(0, hit, P, C, cold_prov(hit), {}, {img(2 * C + 9000, 184, 1), img(3 * C + 100, 184, 2)});
     REQUIRE(g.allowed() && g.first_chunk == 8442);
