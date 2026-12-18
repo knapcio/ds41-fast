@@ -54,6 +54,7 @@ struct Fixture {
         ws.d_piv_idx = buffer<int>(rows * kLctxMaxPivCand);
         ws.d_out_cnt = buffer<int>(rows);
         ws.d_piv_cnt = buffer<int>(rows);
+        ws.d_blk_max = buffer<uint32_t>(rows * (kMaxCtx / kCandidateBlockSize));
         std::mt19937 rng(33);
         for (int p = 0; p < stride + 2; ++p) {
             for (auto& key : pages[p].values) for (auto& v : key) v = rng();

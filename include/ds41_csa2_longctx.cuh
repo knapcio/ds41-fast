@@ -529,6 +529,7 @@ struct LctxDecodeIndexerWorkspace {
     int32_t*  d_piv_idx    = nullptr; // [max_M, 2048]
     int32_t*  d_out_cnt    = nullptr; // [max_M]       — zero-initialized ONCE at alloc (self-resetting!)
     int32_t*  d_piv_cnt    = nullptr; // [max_M]       — zero-initialized ONCE at alloc (self-resetting!)
+    uint32_t* d_blk_max    = nullptr; // [max_M, max_c_len / 8] L20 block maxima (scratch)
     int       max_M        = 0;
     int       max_c_len    = 0;
 };
@@ -567,74 +568,183 @@ inline void launch_scale_index_weights(float* iw, int rows, cudaStream_t stream)
     if (n > 0) lctx_scale_index_weights_kernel<<<(n + 255) / 256, 256, 0, stream>>>(iw, n);
 }
 
-// Read the complete causal score row before its workspace is reused. Each
-// CTA finds the Kth block maximum by descending radix, then compacts in
-// block order. The top-512 key selection never enters this calculation.
-static __global__ void lctx_select_l20_blocks_kernel(
-    const uint32_t* scores, int stride, const int32_t* positions, int ratio,
-    int32_t* blocks, int32_t* counts
+// Find the histogram bin that holds the need-th largest key and its rank
+// inside the bin. Bins are scanned from the top, BITS-wide digits.
+struct LctxSelectState { uint32_t totals[8], digit, residual, live; };
+template<int BITS>
+__device__ __forceinline__ void lctx_select_digit(
+    const uint32_t* hist, LctxSelectState& st, int shift, uint32_t& pivot, uint32_t& need
 ) {
-    const int m = blockIdx.x, tid = threadIdx.x;
+    constexpr int bins = 1 << BITS, per = bins / cand::threads;
+    const int top = bins - 1 - static_cast<int>(threadIdx.x) * per;
+    uint32_t c = 0;
+    #pragma unroll
+    for (int j = 0; j < per; ++j) c += hist[top - j];
+    uint32_t before = lctx_cand_scan(c, st.totals);
+    if (before < need && need <= before + c) {
+        int bin = top;
+        while (need > before + hist[bin]) before += hist[bin--];
+        st.digit = bin;
+        st.residual = need - before;
+    }
+    __syncthreads();
+    pivot |= st.digit << shift;
+    need = st.residual;
+    __syncthreads();
+}
+
+// Resolve the low 21 bits of the pivot. Only keys that share its top 11 bits
+// count, so `key(i)` may enumerate either the compacted survivors or, when
+// they overflowed, the complete row.
+template<class Key>
+__device__ __forceinline__ void lctx_select_refine(
+    uint32_t* hist, LctxSelectState& st, int n, uint32_t& pivot, uint32_t& need, Key key
+) {
+    const int tid = threadIdx.x;
+    auto pass = [&](auto bits, int shift) {
+        constexpr int B = decltype(bits)::value;
+        for (int i = tid; i < (1 << B); i += cand::threads) hist[i] = 0;
+        __syncthreads();
+        for (int i = tid; i < n; i += cand::threads) {
+            const uint32_t k = key(i);
+            if (k && ((k ^ pivot) >> shift >> B) == 0) atomicAdd(hist + ((k >> shift) & ((1u << B) - 1u)), 1u);
+        }
+        __syncthreads();
+        lctx_select_digit<B>(hist, st, shift, pivot, need);
+    };
+    pass(std::integral_constant<int, 11>{}, 10);
+    pass(std::integral_constant<int, 10>{}, 0);
+}
+
+// Read the complete causal score row before its workspace is reused. `splits`
+// CTAs reduce it to block maxima and an 11-bit histogram. The last CTA of a
+// row to finish then selects the best 2048 blocks from the 8x smaller maxima:
+// find the winning bin, compact its keys, refine only those (the early
+// compaction follows DeepSelect, MIT), and emit in block order.
+// The top-512 key selection never enters this calculation.
+static __global__ void lctx_select_l20_blocks_kernel(
+    const uint32_t* __restrict__ scores, int stride, const int32_t* __restrict__ positions, int ratio,
+    int32_t* __restrict__ blocks, int32_t* __restrict__ counts,
+    uint32_t* __restrict__ maxima,   // [M, stride / 8] scratch
+    uint32_t* __restrict__ row_hist, // [M, 2048] zero on entry and exit
+    int32_t* __restrict__ done,      // [M] zero on entry and exit
+    int splits
+) {
+    const int split = blockIdx.x, m = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     const int len = (positions[m] + 1) / ratio;
     if (len < cand::max_keys) {
         // Zero denotes an unrestricted scan on short rows.
-        if (tid == 0) counts[m] = 0;
+        if (split == 0 && tid == 0) counts[m] = 0;
         return;
     }
-    const int last = (len - 1) / kCandidateBlockSize;
+    const int last = (len - 1) / kCandidateBlockSize, n = last + 1;
     scores += static_cast<size_t>(m) * stride;
+    maxima += static_cast<size_t>(m) * (stride / kCandidateBlockSize);
     blocks += static_cast<size_t>(m) * cand::max_blocks;
-    __shared__ uint32_t hist[256], totals[8], digit, residual, tile;
-    uint32_t pivot = 0, mask = 0, need = cand::max_blocks;
-    // Include zero scores in the histogram so the Kth rank always exists.
-    // Zero here means an entirely invalid block, discarded at emission.
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[tid] = 0;
-        __syncthreads();
-        for (int base = 0; base <= last; base += cand::threads) {
-            const int b = base + tid;
-            const uint32_t key = b <= last ? cand::block_score(scores, b, last) : 0u;
-            const uint32_t d = b <= last && (key & mask) == pivot ? (key >> shift) & 255u : 256u;
-            const unsigned peers = __match_any_sync(0xffffffffu, d);
-            if (d < 256 && (tid & 31) == __ffs(peers) - 1) atomicAdd(hist + d, __popc(peers));
-        }
-        __syncthreads();
-        const uint32_t c = hist[255 - tid];
-        const uint32_t before = lctx_cand_scan(c, totals);
-        if (before < need && need <= before + c) {
-            digit = 255 - tid;
-            residual = need - before;
-        }
-        __syncthreads();
-        pivot |= digit << shift;
-        mask |= 255u << shift;
-        need = residual;
-    }
+    row_hist += static_cast<size_t>(m) * kLctxRadixBins0;
 
-    // Only pack counts within a tile. A 1M row can have 131072 ties.
-    uint32_t written = 0;
-    for (int base = 0; base <= last; base += cand::threads) {
-        const int b = base + tid;
-        const uint32_t key = b <= last ? cand::block_score(scores, b, last) : 0u;
-        const uint32_t pair = cand::counts(key > pivot, key && key == pivot);
-        const uint32_t before = lctx_cand_scan(pair, totals);
-        if (tid == cand::threads - 1) tile = before + pair;
-        if (key > pivot || (key && key == pivot && (before >> 16) < need))
-            blocks[written + cand::offset(before, need)] = b;
-        __syncthreads();
-        written += cand::offset(tile, need);
-        need -= min(need, tile >> 16);
-        __syncthreads();
+    static_assert(kLctxRadixBins0 == 2048);
+    constexpr int max_groups = kMaxCtx / kCandidateBlockSize / 32, live_cap = 2 * max_groups;
+    __shared__ uint32_t hist[kLctxRadixBins0];
+    __shared__ uint2 ballots[max_groups];
+    __shared__ LctxSelectState st;
+    __shared__ int selects;
+    uint32_t* live = reinterpret_cast<uint32_t*>(ballots); // dead before the ballots
+    for (int i = tid; i < kLctxRadixBins0; i += cand::threads) hist[i] = 0;
+    __syncthreads();
+
+    // Zero scores stay in the histogram so the Kth rank always exists.
+    // Zero here means an entirely invalid block, discarded at emission.
+    const int chunk = ((n + splits - 1) / splits + cand::threads - 1) & ~(cand::threads - 1);
+    const int end = min(n, (split + 1) * chunk);
+    for (int b = split * chunk + tid; b < end; b += cand::threads) {
+        const uint32_t key = cand::block_score(scores, b, last);
+        maxima[b] = key;
+        atomicAdd(hist + (key >> 21), 1u);
     }
-    if (tid == 0) counts[m] = written;
+    __syncthreads();
+    for (int i = tid; i < kLctxRadixBins0; i += cand::threads)
+        if (hist[i]) atomicAdd(row_hist + i, hist[i]);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        selects = atomicAdd(done + m, 1) == splits - 1;
+        if (selects) done[m] = 0;
+    }
+    __syncthreads();
+    if (!selects) return;
+    __threadfence();
+
+    for (int i = tid; i < kLctxRadixBins0; i += cand::threads) { hist[i] = row_hist[i]; row_hist[i] = 0; }
+    if (tid == 0) st.live = 0;
+    __syncthreads();
+    uint32_t pivot = 0, need = cand::max_blocks;
+    lctx_select_digit<11>(hist, st, 21, pivot, need);
+    // Survivor order is irrelevant: the ballots below resolve ties by index.
+    for (int i = tid - lane; i < n; i += cand::threads) {
+        const uint32_t key = i + lane < n ? maxima[i + lane] : 0u;
+        const bool on = key && ((key ^ pivot) >> 21) == 0;
+        const unsigned mask = __ballot_sync(0xffffffffu, on);
+        if (!mask) continue;
+        uint32_t at = lane == 0 ? atomicAdd(&st.live, __popc(mask)) : 0u;
+        at = __shfl_sync(0xffffffffu, at, 0) + __popc(mask & ((1u << lane) - 1u));
+        if (on && at < live_cap) live[at] = key;
+    }
+    __syncthreads();
+    // Bin 0 holds only invalid blocks: every ordinal above -inf is past it.
+    if (pivot) {
+        const bool fits = st.live <= live_cap;
+        lctx_select_refine(hist, st, fits ? static_cast<int>(st.live) : n, pivot, need,
+                           [&](int i) { return fits ? live[i] : maxima[i]; });
+    }
+    __syncthreads();
+
+    // One entry per 32 blocks, then one scan. hist is dead: it holds the
+    // prefix of each pair of groups. Fewer than 2048 keys are above the
+    // pivot and at most 131072 tie with it, so 12 + 20 bits suffice.
+    const int groups = (n + 31) >> 5, per = (groups + 2 * cand::threads - 1) / (2 * cand::threads);
+    for (int g = wid; g < per * 2 * cand::threads; g += 8) {
+        const int b = g * 32 + lane;
+        const uint32_t key = b < n ? maxima[b] : 0u;
+        const unsigned gt = __ballot_sync(0xffffffffu, key > pivot);
+        const unsigned eq = __ballot_sync(0xffffffffu, key && key == pivot);
+        if (lane == 0) ballots[g] = make_uint2(gt, eq);
+    }
+    __syncthreads();
+    auto packed = [](uint2 p, uint32_t lower) {
+        return static_cast<uint32_t>(__popc(p.x & lower) | (__popc(p.y & lower) << 12));
+    };
+    uint32_t sum = 0;
+    for (int j = 0; j < per; ++j) {
+        const int pair = tid * per + j;
+        hist[pair] = sum;
+        sum += packed(ballots[2 * pair], ~0u) + packed(ballots[2 * pair + 1], ~0u);
+    }
+    const uint32_t base = lctx_cand_scan(sum, st.totals);
+    if (tid == cand::threads - 1) counts[m] = ((base + sum) & 4095u) + min((base + sum) >> 12, need);
+    for (int j = 0; j < per; ++j) hist[tid * per + j] += base;
+    __syncthreads();
+    const uint32_t bit = 1u << lane;
+    for (int g = wid; g < groups; g += 8) {
+        const uint2 p = ballots[g];
+        if (!((p.x | p.y) & bit)) continue;
+        uint32_t before = hist[g >> 1] + packed(p, bit - 1u);
+        if (g & 1) before += packed(ballots[g - 1], ~0u);
+        const uint32_t ties = before >> 12;
+        if ((p.x & bit) || ties < need) blocks[(before & 4095u) + min(ties, need)] = g * 32 + lane;
+    }
 }
 
 inline void launch_l20_blocks(const LctxDecodeIndexerWorkspace& ws, const int32_t* positions,
                               int32_t* blocks, int32_t* counts, int M, int layer_id,
                               int ratio, cudaStream_t stream) {
-    if (layer_id == kCandidateSourceLayer && blocks && counts && M > 0)
-        lctx_select_l20_blocks_kernel<<<M, cand::threads, 0, stream>>>(
-            ws.d_ord_scores, ws.max_c_len, positions, ratio, blocks, counts);
+    if (layer_id == kCandidateSourceLayer && blocks && counts && M > 0) {
+        const int splits = std::max(1, std::min(16, 48 / M));
+        lctx_select_l20_blocks_kernel<<<dim3(splits, M), cand::threads, 0, stream>>>(
+            ws.d_ord_scores, ws.max_c_len, positions, ratio, blocks, counts,
+            ws.d_blk_max, ws.d_hist0, ws.d_out_cnt, splits);
+    }
 }
 
 __device__ __forceinline__ float lctx_ord_u32_to_float(uint32_t ord) {
@@ -3578,7 +3688,8 @@ inline cudaError_t with_l20_workspace(int rows, int max_len, cudaStream_t stream
     ws.max_M = std::min(rows, 8);
     ws.max_c_len = (max_len + 63) & ~63;
     const size_t n = ws.max_M;
-    const size_t words = n * (ws.max_c_len + kLctxRadixBins0 + kLctxRadixBins1 + 2 * kLctxMaxPivCand + 2);
+    const size_t words = n * (ws.max_c_len + kLctxRadixBins0 + kLctxRadixBins1 + 2 * kLctxMaxPivCand + 2 +
+                              ws.max_c_len / kCandidateBlockSize);
     uint32_t* data = nullptr;
     auto status = cudaMallocAsync(reinterpret_cast<void**>(&data), words * sizeof(uint32_t), stream);
     if (status != cudaSuccess) return status;
@@ -3589,6 +3700,7 @@ inline cudaError_t with_l20_workspace(int rows, int max_len, cudaStream_t stream
     ws.d_hist1 = ws.d_hist0 + n * kLctxRadixBins0;
     ws.d_out_cnt = reinterpret_cast<int32_t*>(ws.d_hist1 + n * kLctxRadixBins1);
     ws.d_piv_cnt = ws.d_out_cnt + n;
+    ws.d_blk_max = reinterpret_cast<uint32_t*>(ws.d_piv_cnt + n);
     status = cudaMemsetAsync(ws.d_hist0, 0, n * (kLctxRadixBins0 + kLctxRadixBins1 + 2) * sizeof(uint32_t), stream);
     if (status == cudaSuccess) {
         launch(ws);
@@ -4498,34 +4610,36 @@ static __global__ void lctx_cand_radix_kernel(
         keys[j] = i >= n ? 0u : (i < cand::stride_a ? a[m * cand::stride_a + i]
                                     : b[m * cand::stride_b + i - cand::stride_a]);
     }
-    __shared__ uint32_t hist[256], totals[8], digit, residual;
-    uint32_t pivot = 0, mask = 0, need = kIndexTopK;
-    // At each pass, need is the 1-based rank within the surviving prefix.
-    // Combine equal digits within a warp to avoid serial atomics on ties.
-    #pragma unroll 1
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[tid] = 0;
-        __syncthreads();
-        #pragma unroll
-        for (int j = 0; j < cand::stripes; ++j) {
-            const uint32_t key = keys[j];
-            const bool live = (key & mask) == pivot && key != 0;
-            const uint32_t d = (key >> shift) & 255u;
-            const unsigned peers = __match_any_sync(0xffffffffu, live ? d : 256u);
-            if (live && lane == __ffs(peers) - 1) atomicAdd(hist + d, __popc(peers));
-        }
-        __syncthreads();
-        const uint32_t c = hist[255 - tid];
-        const uint32_t before = lctx_cand_scan(c, totals);
-        if (before < need && need <= before + c) {
-            digit = 255 - tid;
-            residual = need - before;
-        }
-        __syncthreads();
-        pivot |= digit << shift;
-        mask |= 255u << shift;
-        need = residual;
-    }
+    // Top 11 bits over the row, then refine only the keys in the winning bin.
+    // This early compaction follows DeepSelect (MIT). Plain shared atomics beat
+    // merging equal digits with match_any on GB10, also on all-tied rows.
+    constexpr int live_cap = 8192;
+    __shared__ uint32_t hist[2048], live[live_cap];
+    __shared__ LctxSelectState st;
+    for (int i = tid; i < 2048; i += cand::threads) hist[i] = 0;
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < cand::stripes; ++j)
+        if (keys[j]) atomicAdd(hist + (keys[j] >> 21), 1u);
+    __syncthreads();
+    uint32_t pivot = 0, need = kIndexTopK;
+    lctx_select_digit<11>(hist, st, 21, pivot, need);
+    auto survives = [&](uint32_t key) { return key && ((key ^ pivot) >> 21) == 0; };
+    uint32_t mine = 0;
+    #pragma unroll
+    for (int j = 0; j < cand::stripes; ++j) mine += survives(keys[j]);
+    // Survivor order is irrelevant: the ballots below resolve ties by position.
+    uint32_t at = lctx_cand_scan(mine, st.totals);
+    if (tid == cand::threads - 1) st.live = at + mine;
+    #pragma unroll
+    for (int j = 0; j < cand::stripes; ++j)
+        if (survives(keys[j])) { if (at < live_cap) live[at] = keys[j]; ++at; }
+    __syncthreads();
+    const bool fits = st.live <= live_cap;
+    lctx_select_refine(hist, st, fits ? static_cast<int>(st.live) : n, pivot, need, [&](int i) {
+        return fits ? live[i] : (i < cand::stride_a ? a[m * cand::stride_a + i]
+                                     : b[m * cand::stride_b + i - cand::stride_a]);
+    });
 
     // One entry per consecutive 32 positions. Scan in position order,
     // independent of warp scheduling and of the cyclic score tile owner.
@@ -4547,7 +4661,7 @@ static __global__ void lctx_cand_radix_kernel(
         prefix[first + j] = packed;
         packed += cand::counts(__popc(pair.x), __popc(pair.y));
     }
-    const uint32_t base = lctx_cand_scan(packed, totals);
+    const uint32_t base = lctx_cand_scan(packed, st.totals);
     #pragma unroll
     for (int j = 0; j < cand::groups_per_thread; ++j) prefix[first + j] += base;
     __syncthreads();
@@ -4559,6 +4673,13 @@ static __global__ void lctx_cand_radix_kernel(
         if ((bits.x & (1u << lane)) || ((bits.y & (1u << lane)) && (before >> 16) < need))
             top[cand::offset(before, need)] = cand::position(row, group * 32 + lane);
     }
+}
+
+inline void launch_cand_select(
+    const uint32_t* a, const uint32_t* b, const int32_t* blocks, const int32_t* counts,
+    const int32_t* positions, int ratio, int32_t* top, int32_t* top_n, int rows, cudaStream_t stream
+) {
+    lctx_cand_radix_kernel<<<rows, cand::threads, 0, stream>>>(a, b, blocks, counts, positions, ratio, top, top_n);
 }
 
 template<bool RADIX = false>
@@ -5979,11 +6100,11 @@ inline void launch_cand_indexer_mxf4(
             slot_ids + first, positions + first, page_tables, idx_k_packed_pool,
             blocks, cand_count + first, nullptr, d_split_idx_a, nullptr, nullptr,
             rows, src_idx, ratio, max_pages_per_slot, splits, d_split_idx_b);
-        lctx_cand_radix_kernel<<<rows, cand::threads, 0, stream>>>(
+        launch_cand_select(
             reinterpret_cast<const uint32_t*>(d_split_idx_a),
             reinterpret_cast<const uint32_t*>(d_split_idx_b),
             blocks, cand_count + first, positions + first, ratio,
-            out_topk + static_cast<size_t>(first) * kIndexTopK, out_topk_n + first);
+            out_topk + static_cast<size_t>(first) * kIndexTopK, out_topk_n + first, rows, stream);
     }
 }
 

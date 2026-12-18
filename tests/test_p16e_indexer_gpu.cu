@@ -312,6 +312,7 @@ void run_part1_csa2_prefill_pruner() {
     CHECK_CUDA(cudaMalloc(&rws.d_piv_idx,    static_cast<size_t>(rws.max_M) * kLctxMaxPivCand * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&rws.d_out_cnt,    static_cast<size_t>(rws.max_M) * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&rws.d_piv_cnt,    static_cast<size_t>(rws.max_M) * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&rws.d_blk_max,    static_cast<size_t>(rws.max_M) * (rws.max_c_len / kCandidateBlockSize) * sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(rws.d_hist0, 0, static_cast<size_t>(rws.max_M) * kLctxRadixBins0 * sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(rws.d_hist1, 0, static_cast<size_t>(rws.max_M) * kLctxRadixBins1 * sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(rws.d_out_cnt, 0, static_cast<size_t>(rws.max_M) * sizeof(int32_t)));
@@ -517,7 +518,7 @@ void run_part1_csa2_prefill_pruner() {
     cws.release();
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     cudaFree(rws.d_ord_scores); cudaFree(rws.d_hist0); cudaFree(rws.d_hist1);
-    cudaFree(rws.d_piv_ord); cudaFree(rws.d_piv_idx); cudaFree(rws.d_out_cnt); cudaFree(rws.d_piv_cnt);
+    cudaFree(rws.d_piv_ord); cudaFree(rws.d_piv_idx); cudaFree(rws.d_out_cnt); cudaFree(rws.d_piv_cnt); cudaFree(rws.d_blk_max);
     cudaFree(d_k_packed); cudaFree(d_k_bf16); cudaFree(d_iq_bf16); cudaFree(d_iq_packed);
     cudaFree(d_iw); cudaFree(d_slots); cudaFree(d_pos); cudaFree(d_pt);
     cudaFree(d_topk_ref); cudaFree(d_topkn_ref); cudaFree(d_cblk_ref); cudaFree(d_ccnt_ref);
@@ -951,6 +952,7 @@ void run_part2_and_part3_ring_direct_strided_and_combined() {
     CHECK_CUDA(cudaMalloc(&rws.d_piv_idx,    static_cast<size_t>(rws.max_M) * kLctxMaxPivCand * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&rws.d_out_cnt,    static_cast<size_t>(rws.max_M) * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&rws.d_piv_cnt,    static_cast<size_t>(rws.max_M) * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&rws.d_blk_max,    static_cast<size_t>(rws.max_M) * (rws.max_c_len / kCandidateBlockSize) * sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(rws.d_hist0, 0, static_cast<size_t>(rws.max_M) * kLctxRadixBins0 * sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(rws.d_hist1, 0, static_cast<size_t>(rws.max_M) * kLctxRadixBins1 * sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(rws.d_out_cnt, 0, static_cast<size_t>(rws.max_M) * sizeof(int32_t)));
@@ -1108,7 +1110,7 @@ void run_part2_and_part3_ring_direct_strided_and_combined() {
     cws.release();
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     cudaFree(rws.d_ord_scores); cudaFree(rws.d_hist0); cudaFree(rws.d_hist1);
-    cudaFree(rws.d_piv_ord); cudaFree(rws.d_piv_idx); cudaFree(rws.d_out_cnt); cudaFree(rws.d_piv_cnt);
+    cudaFree(rws.d_piv_ord); cudaFree(rws.d_piv_idx); cudaFree(rws.d_out_cnt); cudaFree(rws.d_piv_cnt); cudaFree(rws.d_blk_max);
     for (int r = 0; r < 4; ++r) {
         cudaFree(d_iq_r[r]); cudaFree(d_iw_r[r]);
         cudaFree(d_slot_str[r]); cudaFree(d_pos_str[r]);

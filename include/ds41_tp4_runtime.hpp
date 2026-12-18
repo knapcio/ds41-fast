@@ -2500,6 +2500,7 @@ private:
     int32_t*       d_lctx_piv_idx_       = nullptr; // [lctx_ws_max_m_, 4096]
     int32_t*       d_lctx_out_cnt_       = nullptr; // [lctx_ws_max_m_] (self-resetting)
     int32_t*       d_lctx_piv_cnt_       = nullptr; // [lctx_ws_max_m_] (self-resetting)
+    uint32_t*      d_lctx_blk_max_       = nullptr; // [lctx_ws_max_m_, lctx_ws_max_c_len_ / 8]
     int            lctx_ws_max_m_        = 0;
     int            lctx_ws_max_c_len_    = 0;
     // Pass 16E: Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~155-310 KiB)

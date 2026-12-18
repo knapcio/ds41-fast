@@ -825,6 +825,13 @@ $(BUILD)/test_p33d_longctx_gpu: tests/test_p33d_longctx_gpu.cu include/ds41_csa2
 test-p33d-gpu: $(BUILD)/test_p33d_longctx_gpu
 	./$(BUILD)/test_p33d_longctx_gpu
 
+.PHONY: test-indexer-select-gpu
+$(BUILD)/test_indexer_select_gpu: tests/test_indexer_select_gpu.cu include/ds41_csa2_longctx.cuh include/ds41_longctx_radix_cand.hpp include/ds41_config.h | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+
+test-indexer-select-gpu: $(BUILD)/test_indexer_select_gpu
+	./$<
+
 .PHONY: test-mhc-side-stream-gpu
 $(BUILD)/test_mhc_side_stream_gpu: tests/test_mhc_side_stream_gpu.cu tests/mhc_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
