@@ -19,6 +19,12 @@ Faster single-stream decode: L2 prefetch in every decode wait window.
 
 TP4 numbers: TODO
 
+### Prefill
+
+- **Split Engram L1 reads (`DS41_ENGRAM_READ_RINGS`, default `4`):** in the first prefill chunk the GPU finishes layer 0 and then waits for the slowest rank to read its L1 Engram rows. One io_uring thread was the limit, so large L1 misses (4,096 rows or more) are now split over four readers of the same shard. Every row lands at the same address, a failed split is repeated on the single reader, and decode and lookahead reads are unchanged. Costs 48&nbsp;MiB of host memory per node. `1` restores the single reader.
+
+TP4 numbers: TODO
+
 ### Tests
 
 - `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.

@@ -243,6 +243,7 @@ public:
 
                 auto rdr = std::make_unique<ds41::engram::RawUringEngramReader>();
                 if (rdr->open(cand_path, ropts)) {
+                    if (i == 0) ls.read_rings.open(cand_path, ropts, ds41::engram::read_rings_from_env());
                     // Pass 18B: Auto-detect Balanced Head-to-Rank V2 header (`DS41ENG2`) on page 0;
                     // falls back 100% transparently to existing headerless V1 contiguous sharding!
                     bool detected_v2 = false;
@@ -450,6 +451,8 @@ public:
             cache_enabled_ = hot_cache_.init(hcfg);
         }
 
+        std::fprintf(stderr,
+            "[ds41_engine] rank=%d Engram L1 read rings=%d\n", rank_, layers_[0].read_rings.size());
         std::fprintf(stderr,
             "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB]/%zu rows, shards=%zu, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
             rank_, cache_enabled_ ? cache_mb : 0u, cache_auto_res.used_auto_mode ? 1 : 0, mem_avail_mib,
@@ -928,6 +931,7 @@ public:
                 pf_async_roce_ = async_roce_ready;
                 pf_decode_compact_ = decode_compact;
                 pf_async_prefill_capable_ = async_prefill_capable;
+                pf_lookahead_job_ = false;
                 pf_prefill_roce_mode_ = async_prefill_capable ? 0 : -1;
                 pf_prefill_roce_layer_ = {{false, false}};
                 pf_l1_nvme_submitted_ = false;
@@ -1137,6 +1141,7 @@ private:
         uint64_t w_file_off = 0;
         uint64_t s_file_off = 0;
         std::unique_ptr<ds41::engram::RawUringEngramReader> reader;
+        ds41::engram::ReadRings read_rings; // extra readers of the same shard (L1 only)
     };
 
     struct PrefetchLayerState {
@@ -1169,6 +1174,7 @@ private:
         std::vector<uint32_t> seen_gid_gen;
         uint32_t seen_gid_epoch = 0u;
         ds41::engram::EngramCoalescingPlan coalesce_plan;
+        bool allow_read_rings = false; // set per job: only a first chunk's L1 read is exposed
         std::array<std::vector<uint8_t>, 4> sparse_tx{};
         std::vector<uint32_t> sparse_own_indices;
         std::vector<uint8_t>  decode_compact_tx;
@@ -1694,10 +1700,17 @@ private:
                             deadline
                         });
                     }
-                    if (!sc.coalesce_plan.build_from_scratch(ls.reader->max_sqe_bytes(), coalesce_gap_pages_)) {
+                    const bool split_ok = sc.allow_read_rings && !on_nvme_submit &&
+                        ls.read_rings.use_for(tasks.size()) &&
+                        ls.read_rings.run(
+                            *ls.reader, lease, tasks, direct_dst_ptrs,
+                            direct_dst_ptrs ? nullptr : sc.raw_rows.data(), K,
+                            static_cast<uint32_t>(ds41::engram::kPhysicalRowBytes), coalesce_gap_pages_, pool);
+                    if (!split_ok &&
+                        !sc.coalesce_plan.build_from_scratch(ls.reader->max_sqe_bytes(), coalesce_gap_pages_)) {
                         return false;
                     }
-                    const bool scatter_ok = direct_dst_ptrs
+                    const bool scatter_ok = split_ok || (direct_dst_ptrs
                         ? sc.coalesce_plan.execute_and_scatter_ptrs(
                               *ls.reader,
                               lease,
@@ -1716,7 +1729,7 @@ private:
                               ds41::engram::ReadMode::Auto,
                               K,
                               on_nvme_submit,
-                              on_nvme_submit_ctx);
+                              on_nvme_submit_ctx));
                     if (!scatter_ok) {
                         return false;
                     }
@@ -2730,6 +2743,7 @@ private:
             bool cur_async_roce = false;
             bool cur_decode_compact = false;
             bool cur_async_prefill_capable = false;
+            bool cur_lookahead = false;
             bool cur_draft_active = false;
             int cur_draft_B = 0;
             int cur_draft_K = 0;
@@ -2748,6 +2762,7 @@ private:
                 cur_async_roce = pf_async_roce_;
                 cur_decode_compact = pf_decode_compact_;
                 cur_async_prefill_capable = pf_async_prefill_capable_;
+                cur_lookahead = pf_lookahead_job_;
                 cur_draft_active = pf_layer_active_[li];
                 cur_draft_B = draft_pf_B_;
                 cur_draft_K = draft_pf_K_;
@@ -2836,6 +2851,8 @@ private:
                         // so L1/L14 RoCE & GPU Segment B never wait on shard locks / CRC32 / LRU writes!
                         const bool defer_commit = cache_enabled_;
                         used_sparse = is_sp_sparse_a2a_eligible(li, cur_M, cur_fused);
+                        // A lookahead read hides behind the previous chunk's GPU work: leave the CPU cores alone.
+                        pf_scratch_[li].allow_read_rings = !cur_lookahead;
                         if (used_sparse) {
                             const int m_sp_stride = (cur_M + 3) / 4;
                             const int sp_row_off  = rank_ * m_sp_stride;
@@ -3555,6 +3572,7 @@ private:
             pf_async_roce_ = false;
             pf_decode_compact_ = la_decode_compact;
             pf_async_prefill_capable_ = la_async_prefill_capable;
+            pf_lookahead_job_ = true;
             pf_prefill_roce_mode_ = la_async_prefill_capable ? 0 : -1;
             pf_prefill_roce_layer_ = {{false, false}};
             pf_l1_nvme_submitted_ = false;
@@ -3669,6 +3687,7 @@ private:
     bool pf_async_roce_ = false;
     bool pf_decode_compact_ = false;
     bool pf_async_prefill_capable_ = false;
+    bool pf_lookahead_job_ = false;
     int  pf_prefill_roce_mode_ = -1; // 0 = pending arm, +1 = armed bg sparse A2A, -1 = main-thread sync
     std::array<bool, 2> pf_prefill_roce_layer_{{false, false}};
     bool pf_fused_decode_ = false;
