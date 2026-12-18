@@ -42,6 +42,7 @@ struct TierConfig {
     int32_t min_save = 4096;
     double write_mbps = 1000.0;     // engine idle
     double busy_write_mbps = 64.0;  // engine active; 0 = pause
+    int64_t sync_wait_ms = 60000;   // engine active: hold a disk flush this long for an idle moment
     int64_t deadline_ms = 2500;     // restore, per rank; below the 5 s mesh timeout
     int64_t flush_ms = 4000;        // clean shutdown
     int64_t max_age_s = 168 * 3600;
@@ -237,7 +238,8 @@ public:
         return st_->q.size() + (st_->cur ? 1u : 0u);
     }
     // The slot's memory is about to be freed or rewritten. On return no copy from it is running or
-    // will run. Waits for at most one block copy. slot < 0: every job.
+    // will run. Waits for at most one block copy. A job that has copied everything goes on.
+    // slot < 0: every job, in any state.
     void cancel_slot(int32_t slot) {
         if (!st_) return;
         std::vector<std::shared_ptr<SpillJob>> dead;
@@ -248,7 +250,7 @@ public:
             for (auto it = st_->q.begin(); it != st_->q.end();) {
                 if (slot < 0 || (*it)->slot == slot) { dead.push_back(*it); it = st_->q.erase(it); } else ++it;
             }
-            if (st_->cur && (slot < 0 || st_->cur->slot == slot)) { st_->cancel_cur = true; current = true; }
+            if (st_->cur && (slot < 0 || (st_->cur->slot == slot && !st_->copied))) { st_->cancel_cur = true; current = true; }
             st_->stats.cancelled += dead.size();
             st_->cv.notify_all();
         }
@@ -297,6 +299,7 @@ private:
         std::deque<std::shared_ptr<SpillJob>> q;
         std::shared_ptr<SpillJob> cur;
         bool cancel_cur = false, stop = false, housekeeping = false;
+        bool copied = false; // the current job no longer reads slot memory
         std::atomic<bool> exited{false}, paused{false}, fast{false};
         std::atomic<int64_t> activity_ns{0};
         Stats stats;
@@ -329,11 +332,26 @@ private:
         }
     }
 
+    // A disk flush delays concurrent Engram reads by about 4 ms (one decode step): wait for the
+    // engine to pause. After sync_wait_ms under constant load the flush runs anyway.
+    static End sync_quietly(State& s) {
+        const auto end = Clock::now() + std::chrono::milliseconds(s.cfg.sync_wait_ms);
+        {
+            std::unique_lock<std::mutex> lk(s.mu);
+            while (!s.cancel_cur && !s.fast.load() && Clock::now() < end &&
+                   now_ns() - s.activity_ns.load(std::memory_order_relaxed) < 200000000LL) {
+                s.cv.wait_for(lk, std::chrono::milliseconds(20));
+            }
+            if (s.cancel_cur) return End::kCancelled;
+        }
+        return s.store->sync() ? End::kDone : End::kFailed;
+    }
+
     static End write_job(State& s, SpillJob& j) {
         auto crash = [&](const char* stage, uint32_t b) { return s.crash && !s.crash(stage, b); };
         size_t cleared = 0;
         if (!s.store->flush_clears(&cleared)) return End::kFailed;
-        if (cleared && !s.store->sync()) return End::kFailed;
+        if (cleared) if (const End e = sync_quietly(s); e != End::kDone) return e;
         if (crash("cleared", 0)) return End::kCrashed;
         Record& r = j.rec;
         auto due = Clock::now();
@@ -345,6 +363,7 @@ private:
                 if (cancelled(s)) return End::kCancelled; // checked under copy_mu: see cancel_slot
                 if (n < kBlockBytes) std::memset(s.staging + n, 0, kBlockBytes - n);
                 if (!j.read(off, n, s.staging)) return End::kFailed;
+                if (b + 1u == r.m.n_blocks) { std::lock_guard<std::mutex> lk(s.mu); s.copied = true; }
             }
             r.crc[b] = block_crc(s.staging);
             if (crash("data", b)) return End::kCrashed;
@@ -355,9 +374,11 @@ private:
                 done += piece;
             }
         }
-        if (!s.store->sync()) return End::kFailed;
+        if (const End e = sync_quietly(s); e != End::kDone) return e;
         if (crash("entry", 0)) return End::kCrashed;
-        if (!s.store->write_entry(r) || !s.store->sync()) return End::kFailed;
+        // From here on the record is complete: a cancel no longer matters.
+        if (!s.store->write_entry(r)) return End::kFailed;
+        if (!s.store->sync()) return End::kFailed;
         s.store->publish(r);
         if (crash("supersede", 0)) return End::kCrashed;
         for (uint64_t uid : j.supersede) if (uid != r.m.uid) (void)s.store->drop(uid);
@@ -385,7 +406,7 @@ private:
                 j = s.q.front();
                 s.q.pop_front();
                 s.cur = j;
-                s.cancel_cur = false;
+                s.cancel_cur = s.copied = false;
             }
             const auto t0 = Clock::now();
             const End e = write_job(s, *j);

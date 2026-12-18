@@ -401,6 +401,7 @@ static void test_rate_limit() {
     TierConfig tc;
     tc.write_mbps = 1e6;
     tc.busy_write_mbps = 40;
+    tc.sync_wait_ms = 0;
     CHECK(t.up(sc, id_of(1), tc));
     std::atomic<bool> stop{false};
     std::thread busy([&] { while (!stop) { t.w.note_activity(); std::this_thread::sleep_for(std::chrono::milliseconds(5)); } });
@@ -412,6 +413,33 @@ static void test_rate_limit() {
     CHECK(sec > 0.20); // 10.5 MB at 40 MB/s is 0.26 s
     stop = true;
     busy.join();
+    t.down();
+}
+
+// While the engine works, a record is written but its disk flush waits for a pause.
+static void test_flush_waits_for_idle() {
+    const auto sc = cfg_for(fresh_dir(), 60);
+    Tier t;
+    CHECK(t.up(sc, id_of(1)));
+    std::atomic<bool> stop{false};
+    std::thread busy([&] { while (!stop) { t.w.note_activity(); std::this_thread::sleep_for(std::chrono::milliseconds(5)); } });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Conv a(65, 1000, 560), b(66, 1000, 560);
+    (void)t.spill(a, {}, false);
+    CHECK(!t.w.drain(500, false) && !t.store->find(65, nullptr));
+    t.w.cancel_slot(65); // the slot may go: everything is copied, the record is kept
+    CHECK(!t.w.drain(100, false));
+    t.w.cancel_slot(-1); // abort, wipe
+    CHECK(t.w.drain(2000, false) && !t.store->find(65, nullptr) && t.store->free_blocks() == 60);
+    (void)t.spill(b, {}, false);
+    CHECK(!t.w.drain(300, false));
+    CHECK(t.w.drain(5000, true) && t.store->find(66, nullptr)); // shutdown does not wait
+    (void)t.spill(a, {}, false);
+    stop = true;
+    busy.join();
+    CHECK(t.w.drain(5000, false) && t.store->find(65, nullptr)); // idle again
+    Conv o = a.blank();
+    CHECK(t.restore(65, &o) && o.same(a));
     t.down();
 }
 
@@ -626,6 +654,7 @@ int main(int argc, char** argv) {
     test_eviction_bound();
     test_cancel();
     test_rate_limit();
+    test_flush_waits_for_idle();
     test_deadline();
     test_open_refusals();
     test_wipe_and_expiry();
