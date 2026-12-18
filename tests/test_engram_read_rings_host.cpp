@@ -65,6 +65,32 @@ int main() try {
             ++cases;
         }
     }
+    // As on a real rank: only every fourth row (or fewer) is owned, and the engine zero-fills the rest. Those rows
+    // must still be zero after a split read, and after a failed split that is repeated on the single reader.
+    {
+        eg::ReadRings rr; rr.open(path, o, 4); check(rr.size() == 4, "size");
+        constexpr size_t kOwned = 5000, kStep = 4, kRows = kOwned * kStep;
+        for (bool fail : {false, true}) {
+            std::vector<uint8_t> out(kRows * kRow, 0); std::vector<uint8_t*> p(kOwned); std::vector<eg::CoalescedPageTask> t(kOwned);
+            for (size_t i = 0; i < kOwned; ++i) {
+                p[i] = out.data() + (i * kStep + 3) * kRow;
+                t[i] = {(rng() % kPages) * eg::kPageBytes, static_cast<uint32_t>(i), static_cast<uint16_t>(kRow * (rng() % 15)), 0};
+            }
+            auto lease = primary.acquire_slab_lease(); auto run = t; if (fail) run[kOwned - 1].page_offset = (kPages + 7) * eg::kPageBytes;
+            check(rr.run(primary, lease, run, p.data(), nullptr, kOwned, kRow, 1u, pool) == !fail, "sparse run");
+            if (fail) {
+                eg::EngramCoalescingPlan plan; plan.mutable_tasks() = t;
+                check(plan.build_from_scratch(primary.max_sqe_bytes(), 1u) &&
+                      plan.execute_and_scatter_ptrs(primary, lease, p.data(), kRow, eg::ReadMode::Auto, kOwned), "sparse fallback");
+            }
+            for (size_t r = 0; r < kRows; ++r) {
+                const uint8_t* got = out.data() + r * kRow;
+                if (r % kStep == 3) { const auto& x = t[r / kStep]; check(!std::memcmp(got, file.data() + x.page_offset + x.in_page, kRow), "owned row"); }
+                else check(std::all_of(got, got + kRow, [](uint8_t b) { return b == 0; }), "unowned row not zero");
+            }
+            ++cases;
+        }
+    }
     eg::ReadRings none; none.open("/nonexistent/shard", o, 4); check(none.size() == 1 && !none.use_for(1u << 20), "missing file must mean one reader");
     ::unlink(path); std::printf("test_engram_read_rings_host PASS (%d cases)\n", cases); return 0;
 } catch (const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
