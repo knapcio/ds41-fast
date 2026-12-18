@@ -37,6 +37,7 @@
 #include "ds41_prefill_slice.hpp"
 #include "ds41_vision_inject.hpp"
 #include "ds41_kv_layout.hpp"
+#include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_dspark_diet.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
