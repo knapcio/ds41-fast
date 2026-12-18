@@ -111,6 +111,22 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
 
+### Layer-Sliced Prefill (experimental, default off)
+
+A cold prefill chunk of 16,384 tokens takes about 1.1 s, and without slicing no other stream decodes during it. With `DS41_PREFILL_SLICE=1` the chunk is suspended between encoder layers while other streams are decoding, they run one or more decode steps, and the chunk continues with the same kernels, buffers and reductions. Chunk sizes and boundaries never change. With no decoding stream the chunk is not sliced, and nothing differs from `0`. Rank 0 chooses the cuts and sends them with the command, so only rank 0 reads the scheduling variables. All four ranks must run the same build (checked at startup).
+
+| Variable | Built-in Default | Override / Notes |
+| :--- | :--- | :--- |
+| `DS41_PREFILL_SLICE` | `0` | `1` enables slicing. It also needs a chunk of at least `DS41_PREFILL_SLICE_MIN_ROWS`, `DS41_C1_GPU_PIPELINE=0`, `DS41_PROFILE_STEP=0` and `DS41_PROFILE_OPS=0`; otherwise the chunk runs whole. |
+| `DS41_PREFILL_SLICE_GAP_MS` | `250` | Target pause of a decoding stream (60..5000). A slice ends before the layer that would exceed it, using measured layer and decode times. It is a soft target: a slice holds at least one layer, and the decoder layers of a final chunk run as one piece. |
+| `DS41_PREFILL_SLICE_DECODE_PCT` | `20` | Share of time for decode with one decoding stream (0..80), plus 3 points per further stream, at most 50. Sets the number of decode steps between two slices. Lower values favour the new prompt's time to first token. |
+| `DS41_PREFILL_SLICE_MAX_TURNS` | `4` | Maximum decode steps between two slices (1..32). If another prompt is waiting, only one step runs. |
+| `DS41_PREFILL_SLICE_MIN_ROWS` | `2048` | Smallest chunk that may be sliced (at least 1025). |
+| `DS41_PREFILL_SLICE_LOG` | `0` | `1` logs one `[ds41_slice]` line per sliced chunk. |
+| `DS41_PREFILL_SLICE_FORCE` | `0` | Tests: fixed cut mask (bit L = suspend before layer L, layers 2..20, `0x1FFFFC` = all), also without decoding streams. |
+| `DS41_PREFILL_SLICE_TEST` | `0` | Tests, set on all ranks: `1` verifies that the parked state is not overwritten, `2` overwrites scratch that is claimed dead, `3` both. Slow. |
+| `DS41_PREFILL_DIGEST` | `0` | Tests, set on all ranks: logs a `[ds41_digest]` checksum of the KV pages, rings and last hidden state after every single-prompt prefill chunk. Slow. |
+
 ### RoCEv2 Transport
 
 | Variable | Built-in Default | Override / Notes |

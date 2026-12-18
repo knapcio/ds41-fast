@@ -5,6 +5,40 @@
 // ============================================================================
 // Engine State
 // ============================================================================
+// DS41_PREFILL_SLICE: the single prefill chunk that may be suspended between encoder layers. Used on
+// every rank; scheduling fields are rank 0 only. The vectors are the forward's inputs and stay put
+// until the chunk completes.
+struct PrefillSliceRun {
+    ds41::prefill_slice::Config cfg = ds41::prefill_slice::Config::from_env();
+    ds41::prefill_slice::CostModel cost{};
+    bool digest = ds41::prefill_slice::env_int("DS41_PREFILL_DIGEST", 0, 0, 1) != 0;
+
+    uint32_t generation = 0u;
+    uint32_t cuts = 0u;
+    uint32_t prompt_total_len = 0u;
+    int layer = 0; // next encoder layer of the suspended chunk
+    std::vector<int32_t> slot_ids, token_ids, positions;
+    std::vector<ds41::SampleParams> sample_params;
+    ds41::runtime::ForwardOutput fout{};
+    std::string err;
+
+    // Rank 0
+    uint64_t request_id = 0u;
+    bool final_chunk = false;
+    bool cold_chunk = false;
+    int turns_owed = 0; // decode-only steps before the next prefill work
+    int slices = 0;
+    int turns = 0;
+    double max_slice_ms = 0.0;
+    double sum_slice_ms = 0.0;
+
+    // Last member: destroyed first, so an abandoned chunk unwinds while its inputs still exist.
+    ds41::prefill_slice::Coroutine co;
+
+    bool active() const noexcept { return co.suspended(); }
+    int rows() const noexcept { return static_cast<int>(slot_ids.size()); }
+};
+
 struct ds41_engine_t {
     ds41_init_cfg_t cfg{};
     std::mutex mu;
@@ -201,6 +235,8 @@ struct ds41_engine_t {
     std::vector<uint16_t>           rank0_vis_bcast_host;
     uint32_t                        next_vis_chunk_seq = 1u;
     uint32_t                        worker_staged_vis_seq = 0u;
+
+    PrefillSliceRun slice;
 
     uint32_t alloc_vision_chunk_seq() noexcept {
         uint32_t seq = next_vis_chunk_seq++;

@@ -830,6 +830,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     &eng->c64_k0_min_slots, sizeof(eng->c64_k0_min_slots));
                 local_agree.binary_digest_u64 = ds41::runtime::prefill_w2_startup_digest(
                     local_agree.binary_digest_u64);
+                local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                    &ds41::prefill_slice::kProtocolTag, sizeof(ds41::prefill_slice::kProtocolTag));
                 if (eng->c1_routing_tree) {
                     constexpr uint32_t routing_version = 0x41324701u;
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
@@ -1080,6 +1082,7 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
         }
         (void)engine->spec_memory.save_atomic(engine->spec_mem_path);
     }
+    abandon_prefill_slice_locked(engine);
     // Stop Engram background prefetch threads BEFORE tearing down RoCE / Sparknet transport!
     engine->engram_store.close();
     // Rank 0 notifies workers with CMD_SHUTDOWN before tearing down RoCE / CUDA state!
@@ -1905,6 +1908,7 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
+        abandon_prefill_slice_locked(engine);
         if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
             (void)cudaDeviceSynchronize();
             engine->tp4_runtime.set_next_vision_inject(nullptr);

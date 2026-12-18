@@ -2228,6 +2228,28 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
 
     // Main Ping-Pong Layer Loop [start_layer, end_layer)
     for (int L = start_layer; L < end_layer; ++L) {
+        // DS41_PREFILL_SLICE: the open FFN post-update of layer L-1 (attention and FFN outputs, both
+        // Sinkhorn banks) is live here for A and B. use_skip_h4b means d_h4_b_ holds nothing.
+        if (L > start_layer && use_skip_h4b && prefill_slice_due(L)) {
+            const size_t m = static_cast<size_t>(M);
+            const size_t sub_bytes = std::min(static_cast<size_t>(Ma_sp_stride + Mb_sp_stride),
+                                              static_cast<size_t>(cfg_.max_batch_tokens + 3) / 4u) * H * sizeof(__nv_bfloat16);
+            std::vector<PrefillLiveRegion> live;
+            for (const MbView* mb : {&mbA, &mbB}) {
+                live.push_back({mb->h4_a, static_cast<size_t>(mb->m_sp) * kHcMult * H * sizeof(__nv_bfloat16)});
+            }
+            live.push_back({d_pre_mix_a_, m * kHcMult * sizeof(float)});
+            live.push_back({d_pre_mix_b_, m * kHcMult * sizeof(float)});
+            live.push_back({d_hc_mixes_, m * 24u * sizeof(float)});
+            live.push_back({d_hc_post_, m * kHcMult * sizeof(float)});
+            live.push_back({d_hc_comb_, m * 16u * sizeof(float)});
+            live.push_back({d_mhc_rsqrt_, m * sizeof(float)});
+            live.push_back({d_sub_out_bf16_, sub_bytes});
+            live.push_back({d_sub_out_band_bf16_, sub_bytes});
+            append_prefill_common_live(M, live);
+            if (!prefill_slice_point(L, M, live, err_out)) return false;
+            p21b_hilo_cached_src = nullptr; // shared weight scratch: split the next hc_fn again
+        }
         ds41::pp_prof::ScopeGuard sg_layer(pp_prof, L, ds41::pp_prof::Stage::kLayerWall, stream_);
         const LayerWeights& lw = weights_->layer(L);
         const bool has_prev = (L > start_layer);

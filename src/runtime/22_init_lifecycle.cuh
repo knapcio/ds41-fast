@@ -193,6 +193,7 @@ bool Ds41Tp4Runtime::init(
     logits_buf_rows_ = std::min(max_M, (head_rows > 65536) ? 128 : 512);
     cert_head_rows_ = head_rows;
 
+    prefill_slice_test_ = ds41::prefill_slice::env_int("DS41_PREFILL_SLICE_TEST", 0, 0, 3);
     profile_experts_ = ds41::c1::profile_enabled(
         std::getenv("DS41_PROFILE_STEP"), std::getenv("DS41_PROFILE_EXPERTS"), weights_->rank());
     static_assert((ds41::moe_tetris::kTetrisBufBytes + ds41::c1::kCountBytes) % alignof(uint64_t) == 0);
@@ -1652,6 +1653,9 @@ void Ds41Tp4Runtime::destroy() {
     inline_win_p0_ = -1;
     freep(d_batch_win_prev_); freep(d_slot_base_pos_);
     freep(d_h4_a_); freep(d_h4_b_);
+    freep(d_slice_sum_);
+    prefill_slice_cuts_ = nullptr;
+    prefill_slice_yield_ = nullptr;
     freep(d_pre_mix_a_); freep(d_pre_mix_b_);
     freep(d_hc_mixes_); freep(d_hc_post_); freep(d_hc_comb_); freep(d_mhc_rsqrt_);
     freep(d_mhc_rsqrt_b_); freep(d_mhc_split_scratch_); freep(d_mhc_arrive_ctr_);

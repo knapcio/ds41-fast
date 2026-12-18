@@ -60,6 +60,7 @@
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_spec_tree_budget.hpp"
 #include "ds41_startup_agree.hpp"
+#include "ds41_prefill_slice.hpp"
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_vmm_loader.hpp"
 

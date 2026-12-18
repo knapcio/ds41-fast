@@ -30,6 +30,7 @@ enum StepCmdOp : uint32_t {
     CMD_TRACE_GATHER_TOP32 = 16, // Pass 23A: Opt-in global 4-rank Top-32 + exact LSE gather for DS41TRC2 (OFF by default)
     CMD_DSPARK_FORK_CONT   = 17, // Pass 28A: Zero-extra-layer Markov-head Y-Tree fork continuation (B == 1, L_cont in 1..2)
     CMD_VISION_CHUNK       = 18, // v0.7 Native Vision: rank-0 -> workers VL chunk BF16 embeddings over TCP ctrl
+    CMD_PREFILL_RESUME     = 19, // DS41_PREFILL_SLICE: count = chunk generation, flags = remaining cut mask
 };
 
 // Pass 15M: Lockstep CmdForward flag fusing snapshot_spec metadata into CmdForward
@@ -45,6 +46,8 @@ constexpr uint32_t kFwdFlagInlineTruncate        = 2048u;
 // v0.7 Native Vision: bit 20 (bits 12..19 are ds41::c1_pipe::kCommandMask) marks a vision-bearing
 // CMD_FORWARD sent strictly over TCP FIFO behind CMD_VISION_CHUNK with matching uint32_t sequence ID.
 constexpr uint32_t kFwdFlagHasVisionChunk        = 1u << 20;
+// DS41_PREFILL_SLICE: a WirePrefillSlice trailer ends the frame. Absent on every unsliced forward.
+constexpr uint32_t kFwdFlagPrefillSlice          = 1u << 21;
 constexpr uint32_t kDraftFlagSlotDepth = 0x40000000u;
 constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
 
@@ -56,6 +59,13 @@ struct WireEngramLookaheadHdr {
     uint32_t next_pp_ab = 0u;
     uint32_t reserved   = 0u;
 };
+
+struct WirePrefillSlice {
+    uint32_t generation = 0u; // never 0 on the wire
+    uint32_t cuts = 0u;       // bit L: suspend before encoder layer L
+    bool valid() const noexcept { return generation != 0u && cuts != 0u && ds41::prefill_slice::valid_mask(cuts); }
+};
+static_assert(sizeof(WirePrefillSlice) == 8);
 
 using ds41::ctrl::kMaxWireForkBranches;
 using ds41::ctrl::WireForkCmd;
@@ -117,6 +127,7 @@ enum class WorkerPollStatus {
     CmdBlockVerify,
     CmdEvalDsparkProbs,
     CmdVisionChunk,
+    CmdPrefillResume,
     CmdTraceGatherTop32,
     CmdDsparkForkCont,
     CmdPrepareFork,

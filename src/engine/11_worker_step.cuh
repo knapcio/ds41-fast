@@ -76,6 +76,22 @@ inline bool exec_worker_truncate_locked(
     return true;
 }
 
+// DS41_PREFILL_SLICE: run the worker's chunk to its next cut or its end.
+inline ds41_status_t worker_advance_prefill_slice_locked(ds41_engine_t* engine, bool start) {
+    auto& s = engine->slice;
+    const SliceStep st = drive_prefill_slice_locked(engine, start);
+    if (st == SliceStep::Failed) return DS41_ERR_INTERNAL;
+    if (st == SliceStep::Suspended) return DS41_OK;
+    const int M = s.rows();
+    const bool final_chunk = static_cast<uint32_t>(s.positions[0] + M) >= s.prompt_total_len;
+    if (!finish_sliced_engram_locked(engine, final_chunk)) return DS41_ERR_INTERNAL;
+    prime_hfd_after_prefill_forward_locked(
+        engine, s.slot_ids.data(), s.positions.data(), M, s.prompt_total_len, s.fout);
+    log_prefill_digest_locked(engine, s.slot_ids[0], s.positions[0], M, s.prompt_total_len);
+    engine->metrics.steps_total++;
+    return DS41_OK;
+}
+
 ds41_status_t step_worker_locked(ds41_engine_t* engine) {
     int32_t reset_slot_id = -1;
     int32_t spec_k_cmd = 0;
@@ -168,6 +184,17 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             engine->tp4_runtime.set_next_vision_inject(&desc);
             engine->worker_staged_vis_seq = vis_seq;
             return DS41_OK;
+        }
+        case WorkerPollStatus::CmdPrefillResume: {
+            auto& s = engine->slice;
+            const WirePrefillSlice wire = engine->cluster.last_worker_prefill_slice();
+            if (!s.active() || wire.generation != s.generation) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u FATAL: prefill resume gen=%u but suspended=%d gen=%u\n",
+                             engine->cfg.rank, wire.generation, s.active() ? 1 : 0, s.generation);
+                return DS41_ERR_INTERNAL;
+            }
+            s.cuts = wire.cuts;
+            return worker_advance_prefill_slice_locked(engine, /*start=*/false);
         }
         case WorkerPollStatus::CmdResetSlot:
         case WorkerPollStatus::CmdEvictParked:
@@ -508,6 +535,9 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                             M, engine->tp4_runtime.glp_blocks_pingpong() || expected_vis_seq != 0u);
                     }
                 }
+                if (is_prefill && !engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], M)) {
+                    return DS41_ERR_INTERNAL;
+                }
                 engine->engram_store.start_prefetch_for_batch(
                     slot_ids.data(), token_ids.data(), positions.data(), M, pp_ma > 0, pp_ma);
                 ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
@@ -539,6 +569,28 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 fout.keep_full_logits = (fwd_flags & 8u) != 0u;
                 fout.skip_target_sample = (fwd_flags & 16u) != 0u;
                 fout.disable_pb_cert = (fwd_flags & kFwdFlagDisablePbCert) != 0u;
+                if ((fwd_flags & kFwdFlagPrefillSlice) != 0u) {
+                    // DS41_PREFILL_SLICE: rank 0 chose the cuts. Stop exactly there and go back to
+                    // serving commands; CMD_PREFILL_RESUME continues this chunk.
+                    auto& s = engine->slice;
+                    const WirePrefillSlice wire = engine->cluster.last_worker_prefill_slice();
+                    if (s.active() || active_prof != nullptr || !engine->tp4_runtime.prefill_slice_supported(M)) {
+                        std::fprintf(stderr, "[ds41_engine] worker rank=%u cannot slice this prefill (active=%d)\n",
+                                     engine->cfg.rank, s.active() ? 1 : 0);
+                        return DS41_ERR_INTERNAL;
+                    }
+                    s.slot_ids.swap(slot_ids);
+                    s.token_ids.swap(token_ids);
+                    s.positions.swap(positions);
+                    s.sample_params.swap(sample_params);
+                    if (!has_sp) s.sample_params.clear();
+                    s.fout = fout;
+                    s.prompt_total_len = prompt_total_len;
+                    s.generation = wire.generation;
+                    s.cuts = wire.cuts;
+                    pf_guard.store = nullptr; // owned by the suspended chunk
+                    return worker_advance_prefill_slice_locked(engine, /*start=*/true);
+                }
                 ds41::c1_pipe::arm(engine->tp4_runtime.c1_pipeline(), fwd_flags, engine->spec_gcouple);
                 std::string ferr;
                 if (!engine->tp4_runtime.forward_tokens(
@@ -561,6 +613,9 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 pf_guard.mark_success_preserve_lookahead();
                 prime_hfd_after_prefill_forward_locked(
                     engine, slot_ids.data(), positions.data(), M, prompt_total_len, fout);
+                if (is_prefill && prompt_total_len > 1u) {
+                    log_prefill_digest_locked(engine, slot_ids[0], positions[0], M, prompt_total_len);
+                }
                 if ((fwd_flags & kFwdFlagSeedPrefillDsparkWin) != 0u && engine->tp4_runtime.has_dspark()) {
                     const int auto_seeded_start_row = compute_forward_auto_seeded_start_row(
                         engine->tp4_runtime.has_dspark(),

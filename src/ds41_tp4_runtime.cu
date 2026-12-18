@@ -115,6 +115,7 @@ namespace {
 #include "runtime/25_attention.cuh"
 #include "runtime/26_moe.cuh"
 #include "runtime/27_layer_forward.cuh"
+#include "runtime/27b_prefill_slice.cuh"
 #include "runtime/28_prefill_pingpong.cuh"
 #include "runtime/29_decode_forward.cuh"
 #include "runtime/30_dspark_window.cuh"

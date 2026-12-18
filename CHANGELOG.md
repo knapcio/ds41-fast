@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — layer-sliced prefill
+
+- **`DS41_PREFILL_SLICE` (default `0`):** suspends a long prefill chunk between encoder layers so that streams which are already decoding keep producing tokens. Chunk geometry, kernels and reductions are unchanged, and an unsliced prefill takes the same path as before. Not yet validated on TP4. See [tuning.md](docs/tuning.md#layer-sliced-prefill-experimental-default-off).
+- Credits: scheduling ideas from MiaAI-Lab and `@habituallyidle`, Jason's `dsgb10`, and Christopher Owen's `spark-ds41f`.
+
 ## v0.7.9 — unreleased
 
 Faster single-stream decode: L2 prefetch in every decode wait window.
