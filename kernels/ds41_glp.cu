@@ -391,23 +391,6 @@ inline cudaError_t launch_ds41_glp_project_rows_f32_bf16canon_devm(
     return cudaGetLastError();
 }
 
-// First half of `ds41_glp_project_rows_bf16_kernel`: stores -alpha * dot per row instead of writing the
-// projected row. The consumer applies `ds41_glp_apply_bf16` while it loads the row. Same 256 strided
-// FMA chains and reduction tree, so the result has the bits of the in-place projection.
-template<int H>
-__global__ void ds41_glp_row_scale_bf16(const __nv_bfloat16* __restrict__ x, const float* __restrict__ dir,
-                                        float alpha, float* __restrict__ out) {
-    constexpr int stride = 256;
-    static_assert(H % stride == 0);
-    const __nv_bfloat16* row = x + static_cast<size_t>(blockIdx.x) * H + threadIdx.x;
-    float sum = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < H / stride; ++i)
-        sum = __fmaf_rn(__bfloat162float(row[i * stride]), __ldg(dir + threadIdx.x + i * stride), sum);
-    const float scale = -alpha * ds41_glp_block_reduce_f32(sum);
-    if (threadIdx.x == 0) out[blockIdx.x] = scale;
-}
-
 __global__ void ds41_glp_project_rows_bf16_kernel(
     __nv_bfloat16* __restrict__ x,
     const float* __restrict__ dir,

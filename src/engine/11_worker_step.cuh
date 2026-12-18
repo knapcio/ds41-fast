@@ -563,7 +563,7 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                     }
                     if (contig) {
                         pp_ma = ExternalEngramStore::prefetch_split(
-                            M, engine->tp4_runtime.glp_blocks_pingpong() || vision_class);
+                            M, M < engine->tp4_runtime.pingpong_min_rows() || vision_class);
                     }
                 }
                 if (is_prefill && !engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], M)) {

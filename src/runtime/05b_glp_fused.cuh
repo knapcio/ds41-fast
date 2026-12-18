@@ -290,8 +290,7 @@ __global__ __launch_bounds__(256) void rt_glp_pp_post_update_fold_kernel(
     const float* __restrict__ ffn_hc_comb,           // [M, 16]
     const float* __restrict__ glp_dir,               // [H]
     float glp_alpha,
-    int M, int ffn_band_cols, int ffn_band_row_stride,
-    const float* __restrict__ attn_scale = nullptr   // [M] o_proj coefficients when attn_sub_bf16 is unprojected
+    int M, int ffn_band_cols, int ffn_band_row_stride
 ) {
     constexpr int H = kHiddenSize;
     constexpr int stride = 256;
@@ -314,8 +313,6 @@ __global__ __launch_bounds__(256) void rt_glp_pp_post_update_fold_kernel(
     #pragma unroll
     for (int k = 0; k < 4; ++k) { ap[k] = ahp[k]; fp[k] = hp[k]; }
 
-    const float oproj_scale = attn_scale ? attn_scale[m] : 0.0f;
-
     const int band_tiles = (ffn_band_cols > 0) ? ffn_band_cols / stride : n;
     const size_t band_rows = static_cast<size_t>((ffn_band_row_stride > 0) ? ffn_band_row_stride : M);
     auto ffn_at = [&](int i) -> float {
@@ -335,14 +332,8 @@ __global__ __launch_bounds__(256) void rt_glp_pp_post_update_fold_kernel(
             ha[s] = make_float2(__bfloat162float(row[s * H + i * stride]),
                                 __bfloat162float(row[s * H + (i + 1) * stride]));
         }
-        dv[i] = __ldg(glp_dir + tid + i * stride);
-        dv[i + 1] = __ldg(glp_dir + tid + (i + 1) * stride);
-        float2 asub = make_float2(__bfloat162float(attn_row[i * stride]),
-                                  __bfloat162float(attn_row[(i + 1) * stride]));
-        if (oproj_scale != 0.0f) {
-            asub = __bfloat1622float2(__floats2bfloat162_rn(
-                __fmaf_rn(oproj_scale, dv[i], asub.x), __fmaf_rn(oproj_scale, dv[i + 1], asub.y)));
-        }
+        const float2 asub = make_float2(__bfloat162float(attn_row[i * stride]),
+                                        __bfloat162float(attn_row[(i + 1) * stride]));
         const float2 fsub = make_float2(ffn_at(i), ffn_at(i + 1));
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -358,6 +349,7 @@ __global__ __launch_bounds__(256) void rt_glp_pp_post_update_fold_kernel(
         }
         #pragma unroll
         for (int j = i; j < i + 2; ++j) {
+            dv[j] = __ldg(glp_dir + tid + j * stride);
             const float mean = 0.25f * (x[0][j] + x[1][j] + x[2][j] + x[3][j]);
             sum = __fmaf_rn(mean, dv[j], sum);
         }

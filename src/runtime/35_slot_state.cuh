@@ -343,10 +343,9 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
     th.sp_min_m = sp_avail
         ? ((env_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m())
         : std::numeric_limits<int32_t>::max();
-    th.pp_min_m = ds41::pingpong::kAutoPingPongMinTokens;
-    if (const char* e = std::getenv("DS41_PREFILL_PINGPONG_MIN_M"); e && e[0] != '\0') {
-        th.pp_min_m = std::max(64, std::atoi(e));
-    }
+    // The exact row count at which forward_tokens switches path: 7,168 with an active hc_fold GLP
+    // vector, 3,584 without. INT32_MAX when GLP blocks ping-pong: then no chunk has this class bit.
+    th.pp_min_m = pingpong_min_rows();
     // Kernel switches inside the ping-pong range. Forcing a kernel on below its automatic
     // threshold (DS41_PREFILL_MOE_TMA_W1W3=1, DS41_W1W3_P24D=1) only makes this conservative.
     static_assert(ds41::prefix_resume::kKernelClassMinRows >= ds41::prefill_moe_tma::kMoeTmaW1W3MinMAuto &&

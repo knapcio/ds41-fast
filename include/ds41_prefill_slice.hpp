@@ -71,9 +71,8 @@ inline constexpr size_t live_bytes_bound(int rows) noexcept {
     const size_t h = size_t(kHiddenSize);
     // h4 + x_norm + act_fp8 + act_scale + two BF16 sublayer outputs, per owned row
     const size_t owned = kH4RowBytes + h * 2u + h + h / 32u + h * 4u + size_t(kIndexTopK) * 4u;
-    // pre_mix a/b, mixes, post, comb, rsqrt, GLP o_proj coefficient, full top-k, counts, metadata,
-    // explicit SWA table
-    const size_t full = 16u + 16u + 96u + 16u + 64u + 4u + 4u + size_t(kIndexTopK) * 4u + 8u + 16u + 512u;
+    // pre_mix a/b, mixes, post, comb, rsqrt, full top-k, counts, metadata, explicit SWA table
+    const size_t full = 16u + 16u + 96u + 16u + 64u + 4u + size_t(kIndexTopK) * 4u + 8u + 16u + 512u;
     return stride * owned + size_t(rows + 8) * full + 64u * 256u;
 }
 inline constexpr bool parking_fits(int rows, int max_rows) noexcept {

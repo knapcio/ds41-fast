@@ -1421,11 +1421,11 @@ bool Ds41Tp4Runtime::forward_tokens(
             : std::min(cfg_.end_layer, (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer)
                                            ? dspark_tap_layers_[0]
                                            : cfg_.end_layer);
-        bool pp_layers_ok = !vis_chunk_active_ &&
+        bool pp_layers_ok = !vis_chunk_active_ && M >= pingpong_min_rows() &&
                             (pp_sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch) &&
                             pp_sel.split.valid && (pp_end_layer > cfg_.start_layer);
         for (int L = cfg_.start_layer; pp_layers_ok && L < pp_end_layer; ++L) {
-            if (!weights_->has_layer(L) || glp_layer_blocks_pingpong(L)) { pp_layers_ok = false; break; }
+            if (!weights_->has_layer(L)) { pp_layers_ok = false; break; }
             const LayerWeights& lw = weights_->layer(L);
             if (lw.wo_b.cols != 8192 || lw.experts.inter_per_rank != 576 ||
                 lw.hc_attn_fn.dtype != ds41::pack::DTYPE_F32 ||
@@ -2672,7 +2672,11 @@ bool Ds41Tp4Runtime::forward_tokens(
 
         bool suppress_next_fusion =
             glp_post_layer_active(L) ||
-            (L + 1 < cfg_.end_layer && glp_hc_fold_layer_active(L));
+            (L + 1 < cfg_.end_layer && glp_hc_fold_layer_active(L)) ||
+            // Ping-pong prefill ends after layer 19 and computes the input of layer 20 with
+            // rt_mhc_pre_mix_rmsnorm_kernel. The fused layer 19 -> 20 kernel rounds a few elements
+            // differently, so single-batch chunks must not use it there: a conversation mixes both.
+            (ced_active && sp_active && L == 19);
         if (ced_active && ced_exact_trim) {
             if (cur_M_q == 0) {
                 suppress_next_fusion = true;

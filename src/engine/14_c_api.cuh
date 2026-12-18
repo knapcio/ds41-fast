@@ -477,8 +477,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     return DS41_ERR_INTERNAL;
                 }
                 if (eng->tp4_runtime.glp_active()) {
-                    std::fprintf(stderr, "[ds41_engine] rank=%u GLP prefill path: %s (DS41_PP_GLP)\n", cfg->rank,
-                                 eng->tp4_runtime.glp_blocks_pingpong() ? "single-batch" : "ping-pong");
+                    std::fprintf(stderr, "[ds41_engine] rank=%u GLP prefill path: %s, ping-pong from %d rows (DS41_PP_GLP)\n", cfg->rank,
+                                 eng->tp4_runtime.glp_blocks_pingpong() ? "single-batch" : "ping-pong",
+                                 eng->tp4_runtime.pingpong_min_rows());
                 }
                 if (eng->glp_file.is_noop()) {
                     // Release host direction payload when alpha == 0.0f so zero persistent host direction RAM is kept.

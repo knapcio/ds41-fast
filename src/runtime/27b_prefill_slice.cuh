@@ -123,7 +123,6 @@ void Ds41Tp4Runtime::poison_prefill_dead_scratch(int M) noexcept {
     junk(d_pair_rw_, m * kTopK * 4u);
     junk(d_shared_out_, m * h * 4u);
     junk(d_hc_fn_hilo_scratch_, d_hc_fn_hilo_scratch_ ? size_t(24) * kHcMult * h * 2u : 0u);
-    junk(d_glp_oproj_scale_, m * 4u);
     zero(d_comp_topk_, m * kIndexTopK * 4u);
     zero(d_comp_topk_n_, m * 4u);
     zero(d_router_eids_, m * kTopK * 4u);

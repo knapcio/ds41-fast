@@ -532,26 +532,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
                 mb.h4_a, glp_layer_dir(dir_layer), mb.m_sp, H, glp_alpha_, stream_), "pp glp_hc_fold", err_out);
     };
-    // Site B writes only one coefficient per row when both later readers of sub_out_bf16 apply it on load:
-    // the fused Attention->FFN mHC kernel (P21B) and the skip_h4b post-update + fold of this layer.
-    auto glp_oproj_deferred = [&](const MbView& mb, int L) -> bool {
-        const LayerWeights& lw = weights_->layer(L);
-        // Same condition as get_p21b_hilo(...) != nullptr, without launching its weight split.
-        const bool has_hilo = mhc_onthefly_fp32_
-            ? (d_hc_fn_hilo_scratch_ != nullptr && lw.hc_ffn_fn.valid() && lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32)
-            : (d_hc_ffn_hilo_[L] != nullptr);
-        return glp_hc_fold_layer_active(L) && use_skip_h4b && d_glp_oproj_scale_ != nullptr &&
-               (L + 1 < end_layer || glp_fold_at_exit) &&
-               ds41::prefill_p21b::should_use_mhc_p21b(
-                   p21b_mhc_on, mb.m_sp, H, has_hilo, lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16);
-    };
     auto glp_oproj_rows = [&](const MbView& mb, int L) -> bool {
         if (mb.m_sp <= 0 || !glp_hc_fold_layer_active(L)) return true;
-        if (glp_oproj_deferred(mb, L)) {
-            ds41::cuda::ds41_glp_row_scale_bf16<kHiddenSize><<<mb.m_sp, 256, 0, stream_>>>(
-                mb.sub_out_bf16, glp_layer_dir(L), glp_alpha_, d_glp_oproj_scale_ + mb.ro_global);
-            return check_cuda(cudaGetLastError(), "pp glp_oproj_scale", err_out);
-        }
         return check_cuda(
             ds41::cuda::launch_ds41_glp_project_rows_bf16(
                 mb.sub_out_bf16, glp_layer_dir(L), mb.m_sp, H, glp_alpha_, stream_), "pp glp_oproj", err_out);
@@ -561,8 +543,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         if (mb.m_sp <= 0) return true;
         rt_glp_pp_post_update_fold_kernel<<<mb.m_sp, 256, 0, stream_>>>(
             mb.h4_a, mb.sub_out_bf16, mb.post, mb.comb, ffn_sub_src, mb.ffn_post, mb.ffn_comb,
-            glp_layer_dir(dir_layer), glp_alpha_, mb.m_sp, band_cols, mb.m_sp_stride,
-            glp_oproj_deferred(mb, dir_layer) ? d_glp_oproj_scale_ + mb.ro_global : nullptr);
+            glp_layer_dir(dir_layer), glp_alpha_, mb.m_sp, band_cols, mb.m_sp_stride);
         return check_cuda(cudaGetLastError(), "pp glp_post_fold", err_out);
     };
 
@@ -1185,9 +1166,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         get_p21b_x_scratch(g, q_dead), mb.x_norm_sp,
                         skip_act ? nullptr : fp8_sp, skip_act ? nullptr : sc_sp,
                         use_direct_moe_ag ? packed_q : nullptr, kPpMoeAgRowBytes,
-                        mb.rsqrt, d_router_raw_, stream_, M >= 4096 && mb.m > 1024,
-                        glp_oproj_deferred(mb, L) ? glp_layer_dir(L) : nullptr,
-                        glp_oproj_deferred(mb, L) ? d_glp_oproj_scale_ + mb.ro_global : nullptr);
+                        mb.rsqrt, d_router_raw_, stream_, M >= 4096 && mb.m > 1024);
                     sinkhorn_fused = true;
                 } else if (mhc_onthefly_fp32_) {
                     rt_mhc_post_update_next_fused_p13e_kernel<true, true><<<g, 128, 0, stream_>>>(
@@ -1635,9 +1614,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     get_p21b_x_scratch(g, true), mb.x_norm_sp,
                     skip_act2 ? nullptr : fp8_sp, skip_act2 ? nullptr : sc_sp,
                     use_direct_moe_ag ? packed_q : nullptr, kPpMoeAgRowBytes,
-                    mb.rsqrt, d_router_raw_, stream_, M >= 4096 && mb.m > 1024,
-                        glp_oproj_deferred(mb, L) ? glp_layer_dir(L) : nullptr,
-                        glp_oproj_deferred(mb, L) ? d_glp_oproj_scale_ + mb.ro_global : nullptr);
+                    mb.rsqrt, d_router_raw_, stream_, M >= 4096 && mb.m > 1024);
                 sinkhorn_fused2 = true;
             } else if (mhc_onthefly_fp32_) {
                 rt_mhc_post_update_next_fused_p13e_kernel<true, true><<<g, 128, 0, stream_>>>(
@@ -2314,10 +2291,6 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             live.push_back({d_mhc_rsqrt_, m * sizeof(float), d_mhc_rsqrt_, sizeof(float)});
             live.push_back({d_sub_out_bf16_, sub_bytes, d_sub_out_bf16_, 0u});           // SP only
             live.push_back({d_sub_out_band_bf16_, sub_bytes, d_sub_out_band_bf16_, 0u}); // SP only
-            if (d_glp_oproj_scale_ != nullptr && glp_hc_fold_layer_active(L - 1)) {
-                // The open post-update applies layer L-1's o_proj projection from these coefficients.
-                live.push_back({d_glp_oproj_scale_, m * sizeof(float), d_glp_oproj_scale_, 0u}); // SP only
-            }
             append_prefill_common_live(M, live);
             if (!prefill_slice_point(L, M, live, err_out)) return false;
             p21b_hilo_cached_src = nullptr; // shared weight scratch: split the next hc_fn again

@@ -4,7 +4,7 @@
 
 The OpenAI Responses API, prompts equal to the official encoder, image conversations that stay cached, earlier first tokens, and typed errors instead of output from damaged state.
 
-**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes; a node with another version is refused at startup. One change alters output on purpose: prompt encoding for multi-turn, tool and system messages. Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes; a node with another version is refused at startup. Two changes alter output on purpose: prompt encoding for multi-turn, tool and system messages, and, without a GLP vector, the rounding of some prefills (see Prefill). Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
 
 ### Numerical Quarantine
 
@@ -31,7 +31,8 @@ The OpenAI Responses API, prompts equal to the official encoder, image conversat
 
 - **Early first tokens (`DS41_EARLY_PUBLISH`, default `1`):** a first token is sent as soon as it is sampled instead of at the end of the engine step. A/B/B/A on 4 nodes: time to first token of a 60-token prompt fell from 133 to 103&nbsp;ms next to 1 live stream, 147 to 107&nbsp;ms next to 4 and 197 to 123&nbsp;ms next to 15. The second token follows later by about the same amount. A single request is unaffected, and outputs of single requests are identical.
 - **Split Engram L1 reads (`DS41_ENGRAM_READ_RINGS`, default `4`):** in the first chunk of a prompt the GPU waits for the slowest rank to read its layer-1 Engram rows. Reads of 4,096 rows or more are now split over four readers. Every row lands at the same address, and a failed split is repeated on the single reader. Costs 48&nbsp;MiB of host memory per node. `1` restores the single reader.
-- **Ping-pong prefill with a GLP vector (`DS41_PP_GLP`, default `0`, opt-in):** a `hc_fold_pre_engram` vector normally switches prefill to the single-batch path; `1` keeps ping-pong. The steering arithmetic per row is the same, but the two paths round differently, so steered outputs can change. Not yet validated on four nodes. See [glp.md](docs/glp.md).
+- **Ping-pong prefill with a GLP vector (`DS41_PP_GLP`, default `0`, opt-in):** a `hc_fold_pre_engram` vector normally switches prefill to the single-batch path; `1` keeps ping-pong for chunks of at least 7,168 rows. The steering arithmetic per row is the same, but the two paths round differently, so steered outputs can change. Not yet validated on four nodes. See [glp.md](docs/glp.md).
+- **One kernel for the input of layer 20:** single-batch prefill used a fused kernel there that rounds a few elements differently from ping-pong prefill, and a conversation can mix both paths. Both now use the same kernel. Prompts with a chunk of 1,025 to 3,583 rows, and prompts with images, can therefore change slightly. Nothing changes where a GLP vector steers layer 19.
 - **Layer-sliced prefill (`DS41_PREFILL_SLICE`, default `0`, experimental):** a long prefill can be suspended between encoder layers so that running streams keep producing tokens. Decode turns are scheduled from the tokens each stream has in reserve, and the server paces streaming responses while a long prompt waits. Not yet validated on four nodes. See [tuning.md](docs/tuning.md#layer-sliced-prefill-experimental-default-off).
 
 ### APIs and Prompt Format
