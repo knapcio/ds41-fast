@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Engram startup on a slow disk:** the short disk probe at startup could run out of time and leave a reader that fails every read. The engine now continues without the padding the probe decides on.
+
 ## v0.7.9 — 2026-12-18
 
 Correctness fixes for prefill and prefix caching, +13–18% aggregate decode when requests do not start together, a prefix cache that survives cancels and side requests, and L2 prefetch in the decode wait windows.

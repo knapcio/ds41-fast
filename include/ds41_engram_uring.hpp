@@ -382,6 +382,7 @@ struct ReaderOptions {
     uint32_t max_sqe_bytes              = kDefaultMdtsBytes;
     size_t       slab_bytes                 = kDefaultSlabBytes;
     uint32_t     cqe_wait_timeout_ms        = kDefaultCqeWaitTimeoutMs; // Audit P1-9: 0 = unlimited, >0 bounded wait (default 15s)
+    uint32_t     pad_probe_timeout_ms       = 200u; // Limit per probe batch at open(); on timeout the reader runs without padding
     UringPadMode pad_mod8_mode              = UringPadMode::Auto;       // Overridden by DS41_ENGRAM_URING_PAD if set
 };
 
@@ -724,39 +725,42 @@ public:
 
 #if defined(__linux__)
         if (opts.enable_io_uring) {
-            uint32_t ring_flags = 0u;
+            const auto setup_ring = [&]() {
+                uint32_t ring_flags = 0u;
 #if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
-            if (opts.single_issuer) {
-                ring_flags |= IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
-            }
+                if (opts.single_issuer) {
+                    ring_flags |= IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+                }
 #endif
-            if (!init_ring_locked(opts.ring_depth, ring_flags) && ring_flags != 0u) {
-                // Retry with default flags on older kernels that reject SINGLE_ISSUER/DEFER_TASKRUN.
-                (void)init_ring_locked(opts.ring_depth, 0u);
-            }
+                if (!init_ring_locked(opts.ring_depth, ring_flags) && ring_flags != 0u) {
+                    // Retry with default flags on older kernels that reject SINGLE_ISSUER/DEFER_TASKRUN.
+                    (void)init_ring_locked(opts.ring_depth, 0u);
+                }
 
-            if (uring_ready_ && opts.register_staging_slab && slab_ && slab_bytes_ > 0u) {
-                if (pad_scratch_) {
-                    struct iovec iovs[2]{};
-                    iovs[0].iov_base = slab_;
-                    iovs[0].iov_len  = slab_bytes_;
-                    iovs[1].iov_base = pad_scratch_;
-                    iovs[1].iov_len  = kPageBytes;
-                    if (detail::sys_io_uring_register(ring_fd_, IORING_REGISTER_BUFFERS, iovs, 2u) == 0) {
-                        bufs_registered_    = true;
-                        pad_buf_registered_ = true;
-                        pad_buf_index_      = 1u;
+                if (uring_ready_ && opts.register_staging_slab && slab_ && slab_bytes_ > 0u) {
+                    if (pad_scratch_) {
+                        struct iovec iovs[2]{};
+                        iovs[0].iov_base = slab_;
+                        iovs[0].iov_len  = slab_bytes_;
+                        iovs[1].iov_base = pad_scratch_;
+                        iovs[1].iov_len  = kPageBytes;
+                        if (detail::sys_io_uring_register(ring_fd_, IORING_REGISTER_BUFFERS, iovs, 2u) == 0) {
+                            bufs_registered_    = true;
+                            pad_buf_registered_ = true;
+                            pad_buf_index_      = 1u;
+                        }
+                    }
+                    if (!bufs_registered_) {
+                        struct iovec iov{};
+                        iov.iov_base = slab_;
+                        iov.iov_len  = slab_bytes_;
+                        if (detail::sys_io_uring_register(ring_fd_, IORING_REGISTER_BUFFERS, &iov, 1u) == 0) {
+                            bufs_registered_ = true;
+                        }
                     }
                 }
-                if (!bufs_registered_) {
-                    struct iovec iov{};
-                    iov.iov_base = slab_;
-                    iov.iov_len  = slab_bytes_;
-                    if (detail::sys_io_uring_register(ring_fd_, IORING_REGISTER_BUFFERS, &iov, 1u) == 0) {
-                        bufs_registered_ = true;
-                    }
-                }
-            }
+            };
+            setup_ring();
 
             const UringPadMode pad_mode = resolve_engram_uring_pad_mode(opts.pad_mod8_mode);
             if (uring_ready_ && pad_scratch_ && sq_entries_ >= kUringPadModulus &&
@@ -764,7 +768,14 @@ public:
                 if (pad_mode == UringPadMode::On) {
                     pad_mod8_active_ = true;
                 } else if (pad_mode == UringPadMode::Auto && o_direct_active_) {
+                    probe_timeout_ms_ = opts.pad_probe_timeout_ms;
                     probe_pad_mod8_locked();
+                    if (ring_poisoned_) {
+                        // The probe is only a measurement: a slow disk must not cost the reader.
+                        // Start a fresh ring without padding (late probe reads only target pad_scratch_).
+                        ring_poisoned_ = false;
+                        setup_ring();
+                    }
                 }
             }
         }
@@ -1177,7 +1188,7 @@ private:
         uint32_t reaped_total      = 0u;
         bool     all_ok            = true;
         bool     ext_arg_supported = true;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(probe_timeout_ms_);
 
         auto reap_probe = [&]() {
             uint32_t head       = *cq_head_;
@@ -1259,11 +1270,7 @@ private:
             ring_poisoned_        = true;
             close_ring_locked(unresolved);
             if (unresolved) {
-                if (slab_owner_) {
-                    detail::retain_unresolved_dma_slab(std::move(slab_owner_));
-                }
-                slab_       = nullptr;
-                slab_bytes_ = 0u;
+                // Probe reads only write to pad_scratch_, so the staging slab stays usable.
                 if (pad_scratch_owner_) {
                     detail::retain_unresolved_dma_slab(std::move(pad_scratch_owner_));
                 }
@@ -1713,6 +1720,7 @@ private:
     uint64_t                 file_size_                  = 0u;
     uint32_t                 max_sqe_bytes_              = kDefaultMdtsBytes;
     uint32_t                 cqe_wait_timeout_ms_        = kDefaultCqeWaitTimeoutMs;
+    uint32_t                 probe_timeout_ms_           = 200u;
     uint32_t                 sq_entries_                 = 0u;
     std::shared_ptr<void>    slab_owner_;
     void*                    slab_                       = nullptr;

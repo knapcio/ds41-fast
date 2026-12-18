@@ -386,6 +386,19 @@ static void test_coalesce_scatter_ptrs() {
     RawUringEngramReader reader;
     ReaderOptions rcfg{};
     rcfg.slab_bytes = 64u * 1024u;
+    {   // A probe that runs out of time at open() must leave a working reader.
+        RawUringEngramReader slow;
+        ReaderOptions scfg = rcfg;
+        scfg.pad_probe_timeout_ms = 0u;
+        assert(slow.open(path.c_str(), scfg));
+        auto slab = slow.acquire_slab_lease();
+        assert(slab);
+        assert(!slow.is_ring_poisoned());
+        assert(slow.read_one(0u, slab.data(), static_cast<uint32_t>(kPageBytes)));
+        assert(std::memcmp(slab.data(), file_bytes.data(), kPageBytes) == 0);
+        std::printf("  probe timeout: o_direct=%d io_uring=%d, reader works\n",
+                    int(slow.is_o_direct()), int(slow.using_io_uring()));
+    }
     assert(reader.open(path.c_str(), rcfg));
     auto lease = reader.acquire_slab_lease();
     assert(lease);
