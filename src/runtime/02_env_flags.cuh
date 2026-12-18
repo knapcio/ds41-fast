@@ -21,6 +21,7 @@ inline bool env_longctx_shared_idx() { return env_flag_default_on("DS41_LONGCTX_
 inline bool env_longctx_cert_prune() {
     return ds41::csa2_prune::parse_env_tristate("DS41_LONGCTX_CERT_PRUNE") != 0;
 }
+inline bool env_engram_gate_fast() { return env_flag_default_on("DS41_ENGRAM_GATE_FAST"); }
 inline bool env_wide_sh()        { return env_flag_default_on("DS41_WIDE_SH"); }
 inline bool env_l2pf()           { return env_flag_default_on("DS41_L2PF"); }
 inline bool env_dspark_win_kv()    { return env_flag_default_on("DS41_DSPARK_WIN_KV"); }

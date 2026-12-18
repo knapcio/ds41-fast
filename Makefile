@@ -846,6 +846,13 @@ $(BUILD)/test_p41a_ring_wait_gpu: tests/test_p41a_ring_wait_host.cpp tests/mhc_g
 test-p41a-gpu: $(BUILD)/test_p41a_ring_wait_gpu
 	./$<
 
+.PHONY: test-kernel-micro-gpu
+$(BUILD)/test_kernel_micro_gpu: tests/test_kernel_micro_gpu.cu $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+
+test-kernel-micro-gpu: $(BUILD)/test_kernel_micro_gpu
+	./$<
+
 .PHONY: test-p38a-gpu
 $(BUILD)/test_p38a_decode_ar_wo_gpu: tests/test_p38a_decode_ar_wo_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@

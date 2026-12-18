@@ -82,6 +82,7 @@ int main() {
         "DS41_C1_W1W3",
         "DS41_C1_W2",
         "DS41_ROUTER_SHARED_LDG256",
+        "DS41_ROUTER_SORT4",
         "DS41_MHC_BEHIND_AR",
         "DS41_MHC_SIDE_STREAM",
         "DS41_MHC_SIDE_STREAM_PREFILL",
@@ -135,6 +136,9 @@ int main() {
     const auto c1_opts = ds41::c1::options();
     assert(c1_opts.w1w3 == true && c1_opts.w2 == true);
     assert(ds41::p20bd::router_ldg256_enabled() == true);
+    assert(ds41::decode_fused::router_sort4_enabled() == true);
+    assert(ds41::decode_fused::parse_router_sort4("") == true);
+    assert(ds41::decode_fused::parse_router_sort4("0") == false);
     assert(ds41::mhc_behind_ar::env_mhc_behind_ar() == true);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
     assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);

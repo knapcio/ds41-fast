@@ -8,6 +8,8 @@
 - **NVIDIA** ([DGX Spark](https://docs.nvidia.com/dgx/dgx-spark/), [`NVIDIA/hyperflare-inference`](https://github.com/NVIDIA/hyperflare-inference)) — The GB10 platform, CUDA Toolkit and ConnectX-7 RoCE stack. `hyperflare-inference` demonstrated Python-free Rust serving over precompiled GB10 CUDA engines.
 - **`kimi-fast` and `kimi-sim-v2`** ([`knapcio/kimi-fast`](https://github.com/knapcio/kimi-fast)) — Earlier GB10 engine and cycle simulator. They informed the rank-pack format, Rust frontend, unified-memory budgeting, `io_uring` slab streaming and simulator calibration.
 
+- **DeepSeek DeepGEMM and TileKernels** (MIT) — The router's sorted-four top-6 selection follows DeepGEMM's Mega Gate epilogue (`sm100_mega_gate.cuh`), and the Engram gate's precomputed `q_weight * k_weight` follows TileKernels' `engram_fused_weight`. Both are reimplemented here with this engine's integer keys, tie rules and FP64 summation order (`include/ds41_decode_fused.cuh`, `include/ds41_engram_gate.cuh`).
+
 ## DGX Spark Community & Prior Work
 
 Thank you to the DGX Spark builders who published their code, notes and measurements:

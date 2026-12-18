@@ -237,6 +237,7 @@ struct EngramLayerWeights {
     DenseTensorView q_weight; // [4, 5120] or [5120]
     DenseTensorView k_weight; // [4, 5120] or [5120]
     Fp8WeightView   wkv;      // [25600, 6144] F8_E4M3 + [800, 192] UE8M0
+    const float*    qk_prod = nullptr; // q_weight * k_weight, [4, 5120] or [5120]; null unless exact in FP32
 
     bool valid() const noexcept { return q_weight.valid() && k_weight.valid() && wkv.valid(); }
 };
@@ -549,6 +550,10 @@ private:
         Mxfp4ExpertTable& out,
         std::string* err_out
     );
+    // DS41_ENGRAM_GATE_FAST: fills w.qk_prod when every q * k is exact in FP32; leaves it null
+    // (the gate then multiplies in FP64) when one is not or the 80 KB allocation fails.
+    bool build_engram_weight_product(EngramLayerWeights& w, std::string* err_out);
+
     bool bind_layer_experts(
         const ds41::pack::PackVmmLoader& loader,
         int layer_id,

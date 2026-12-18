@@ -76,6 +76,17 @@ inline bool decode_pdl_enabled(int M, int pdl_override = -1) {
     return decode_pdl_env_enabled();
 }
 
+// Router top-6 selection: sorted groups + integer keys (default) or the original scan
+// (DS41_ROUTER_SORT4=0). Bit-identical, so not part of the startup agreement.
+inline constexpr bool parse_router_sort4(const char* v) noexcept {
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+inline bool router_sort4_enabled() {
+    static const bool enabled = parse_router_sort4(std::getenv("DS41_ROUTER_SORT4"));
+    return enabled;
+}
+
 // Default to Wide (LDG.256, DS41_P41B_DENSE=2). Set DS41_P41B_DENSE=0 for P12
 // control or =1 for hinted cp.async.
 enum class DenseLoad { P12, Async, Wide };
@@ -2576,11 +2587,117 @@ static __global__ void rt_router_topk6_csr_p12_kernel(
         M, tid, wid, lane);
 }
 
+// Router top-6 selection inside one warp (P15I). All variants return bit-identical winners:
+// highest biased score first, lowest expert ID on ties (+0 == -0), scores below -1e30 and NaN
+// never selected (id 1<<29, score 0).
+//   Scan   12 compares per lane and a 5-stage (score, raw, id) shuffle reduction per winner.
+//   Sort4  P39E order-preserving integer keys in three locally sorted groups of four per lane,
+//          and two integer warp reductions per winner. After DeepGEMM Mega Gate (MIT, (c) 2025
+//          DeepSeek, epilogue/sm100_mega_gate.cuh). The six output lanes re-read the unbiased
+//          score instead of carrying it through the selection.
+enum class RouterSelect : int { Scan = 0, Sort4 = 1 };
+
+namespace detail {
+
+inline constexpr int kRouterMissing = 1 << 29;
+
+// Same mapping as p39e::router_key (ds41_prefill_w2_staging.hpp), which is only visible inside the
+// runtime's P24A namespace. 0 = ineligible; opposite signed zeros share a key.
+__device__ __forceinline__ uint32_t router_order_key(float score) {
+    if (!(score >= -1e30f)) return 0u;
+    if (score == 0.0f) return 0x80000000u;
+    const uint32_t bits = __float_as_uint(score);
+    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+__device__ __forceinline__ void router_cas(uint32_t& ka, uint32_t& ia, uint32_t& kb, uint32_t& ib) {
+    const bool swap = kb > ka || (kb == ka && ib < ia);
+    const uint32_t k = swap ? kb : ka, i = swap ? ib : ia;
+    kb = swap ? ka : kb; ib = swap ? ia : ib;
+    ka = k; ia = i;
+}
+
+// On return lane k < kTopK holds the k-th winner.
+template <RouterSelect SEL>
+__device__ __forceinline__ void router_select_top6(
+    const float* rs, const float (&r_reg)[12], const float (&b_reg)[12], int lane,
+    int32_t& my_id, float& my_r
+) {
+    constexpr unsigned full = 0xFFFFFFFFu;
+    if constexpr (SEL == RouterSelect::Scan) {
+        uint32_t used_mask = 0u;
+        #pragma unroll
+        for (int k = 0; k < kTopK; ++k) {
+            float lb = -1e30f, lr = 0.0f; int32_t le = kRouterMissing;
+            #pragma unroll
+            for (int t = 0; t < 12; ++t) if ((used_mask & (1u << t)) == 0u) {
+                const float cb = b_reg[t]; const int32_t ce = t * 32 + lane;
+                if (cb > lb || (cb == lb && ce < le)) { lb = cb; lr = r_reg[t]; le = ce; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ob = __shfl_xor_sync(full, lb, off), or_ = __shfl_xor_sync(full, lr, off);
+                const int32_t oe = __shfl_xor_sync(full, le, off);
+                if (ob > lb || (ob == lb && oe < le)) { lb = ob; lr = or_; le = oe; }
+            }
+            if (le < kNumRoutedExperts && (le & 31) == lane) used_mask |= (1u << (le >> 5));
+            if (lane == k) { my_id = le; my_r = lr; }
+        }
+    } else {
+        // key[g][0] is the group's best remaining key, the low 2 bits of perm[g] its position.
+        // Consuming it shifts the group down by one (no branches, no indexed cursor).
+        uint32_t key[3][4], perm[3];
+        #pragma unroll
+        for (int g = 0; g < 3; ++g) {
+            uint32_t i0 = 0u, i1 = 1u, i2 = 2u, i3 = 3u;
+            uint32_t (&q)[4] = key[g];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) q[j] = router_order_key(b_reg[g * 4 + j]);
+            router_cas(q[0], i0, q[1], i1);
+            router_cas(q[2], i2, q[3], i3);
+            router_cas(q[0], i0, q[2], i2);
+            router_cas(q[1], i1, q[3], i3);
+            router_cas(q[1], i1, q[2], i2);
+            perm[g] = i0 | (i1 << 2) | (i2 << 4) | (i3 << 6);
+        }
+        #pragma unroll
+        for (int k = 0; k < kTopK; ++k) {
+            // Groups hold ascending IDs, so a strict comparison keeps the lowest ID of the lane.
+            const bool g1 = key[1][0] > key[0][0];
+            const uint32_t b01 = g1 ? key[1][0] : key[0][0];
+            const uint32_t t01 = g1 ? 4u + (perm[1] & 3u) : (perm[0] & 3u);
+            const bool g2 = key[2][0] > b01;
+            const uint32_t best = g2 ? key[2][0] : b01;
+            const uint32_t t = g2 ? 8u + (perm[2] & 3u) : t01;
+            const int32_t le = static_cast<int32_t>(t * 32u) + lane;
+            const uint32_t peak = __reduce_max_sync(full, best);
+            const int32_t win = __reduce_min_sync(full, (best == peak && best != 0u) ? le : kRouterMissing);
+            if (k + 1 < kTopK) {
+                const uint32_t won = win == le ? (t >> 2) : 3u;
+                #pragma unroll
+                for (int g = 0; g < 3; ++g) {
+                    const bool adv = won == static_cast<uint32_t>(g);
+                    key[g][0] = adv ? key[g][1] : key[g][0];
+                    key[g][1] = adv ? key[g][2] : key[g][1];
+                    key[g][2] = adv ? key[g][3] : key[g][2];
+                    key[g][3] = adv ? 0u : key[g][3];
+                    perm[g] = adv ? (perm[g] >> 2) : perm[g];
+                }
+            }
+            my_id = lane == k ? win : my_id;
+        }
+        if (lane < kTopK) my_r = my_id < kNumRoutedExperts ? __ldg(rs + my_id) : 0.0f;
+    }
+}
+
+} // namespace detail
+
 // Pass 15I: PDL-enabled 1-CTA Unsharded TopK-6 + 6-Lane FP64 Norm + O(1) CSR (supports M <= 16!)
 // Preloads static `gate_bias` + zeroes `sm_counts`/`out_work_ctr` BEFORE `pdl_wait()`, then wakes
 // downstream Decode MoE W1W3 via `pdl_launch_dependents()` immediately after CSR scatter!
 template <bool USE_PDL = false, int THREADS = 256,
-          int MAX_M = (THREADS == 512 ? 64 : 16), bool ROW_MASK = true>
+          int MAX_M = (THREADS == 512 ? 64 : 16), bool ROW_MASK = true,
+          RouterSelect SEL = RouterSelect::Scan>
 __global__ void rt_router_topk6_csr_pdl_p15i_kernel(
     const float* __restrict__ raw_scores,
     const void* __restrict__ gate_bias, uint32_t bias_dtype,
@@ -2624,26 +2741,9 @@ __global__ void rt_router_topk6_csr_pdl_p15i_kernel(
             r_reg[t] = r;
             b_reg[t] = r + gb_reg[t];
         }
-        uint32_t used_mask = 0u;
         int32_t my_id = 0;
         float   my_r  = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < kTopK; ++k) {
-            float lb = -1e30f, lr = 0.0f; int32_t le = (1 << 29);
-            #pragma unroll
-            for (int t = 0; t < 12; ++t) if ((used_mask & (1u << t)) == 0u) {
-                const float cb = b_reg[t]; const int32_t ce = t * 32 + lane;
-                if (cb > lb || (cb == lb && ce < le)) { lb = cb; lr = r_reg[t]; le = ce; }
-            }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ob = __shfl_xor_sync(0xFFFFFFFFu, lb, off), or_ = __shfl_xor_sync(0xFFFFFFFFu, lr, off);
-                const int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, le, off);
-                if (ob > lb || (ob == lb && oe < le)) { lb = ob; lr = or_; le = oe; }
-            }
-            if (le < kNumRoutedExperts && (le & 31) == lane) used_mask |= (1u << (le >> 5));
-            if (lane == k) { my_id = le; my_r = lr; }
-        }
+        detail::router_select_top6<SEL>(rs, r_reg, b_reg, lane, my_id, my_r);
         double denom = 1e-20;
         #pragma unroll
         for (int k = 0; k < kTopK; ++k) denom += static_cast<double>(__shfl_sync(0xFFFFFFFFu, my_r, k));
@@ -5162,16 +5262,17 @@ inline cudaError_t launch_router_unsharded_p12(
 
 // Pass 15M/17E: Standalone PDL TopK-6 + CSR launcher (M <= 128) for runtime call site!
 // Uses 256T (8 warps) for M <= 8 and 512T (16 warps = 1 pass!) for M = 9..16.
-inline cudaError_t launch_router_topk6_csr_p15i(
+template <RouterSelect SEL>
+inline cudaError_t launch_router_topk6_csr_p15i_select(
     const float* raw_scores, const void* gate_bias, uint32_t bias_dtype,
     int32_t* out_ids, float* out_weights,
     int32_t* active_exp, int32_t* expert_offs, int32_t* expert_rows, float* pair_rw,
     int32_t* tok_to_pairs, uint8_t* pair_slot, int32_t* out_num_active, uint32_t* out_work_ctr,
-    int M, cudaStream_t stream, int pdl_override = -1, uint16_t* tap = nullptr
+    int M, cudaStream_t stream, int pdl_override, uint16_t* tap
 ) {
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
     if (M > 64) {
-        rt_router_topk6_csr_pdl_p15i_kernel<false, 512, 128><<<1, 512, 0, stream>>>(
+        rt_router_topk6_csr_pdl_p15i_kernel<false, 512, 128, true, SEL><<<1, 512, 0, stream>>>(
             raw_scores, gate_bias, bias_dtype, out_ids, out_weights,
             active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot,
             out_num_active, out_work_ctr, M, tap);
@@ -5179,12 +5280,12 @@ inline cudaError_t launch_router_topk6_csr_p15i(
         if (use_pdl) {
             return detail::launch_pdl_kernel<true>(
                 dim3(1), dim3(512), 0, stream,
-                rt_router_topk6_csr_pdl_p15i_kernel<true, 512>,
+                rt_router_topk6_csr_pdl_p15i_kernel<true, 512, 64, true, SEL>,
                 raw_scores, gate_bias, bias_dtype, out_ids, out_weights,
                 active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot,
                 out_num_active, out_work_ctr, M, tap);
         } else {
-            rt_router_topk6_csr_pdl_p15i_kernel<false, 512><<<1, 512, 0, stream>>>(
+            rt_router_topk6_csr_pdl_p15i_kernel<false, 512, 64, true, SEL><<<1, 512, 0, stream>>>(
                 raw_scores, gate_bias, bias_dtype, out_ids, out_weights,
                 active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot,
                 out_num_active, out_work_ctr, M, tap);
@@ -5193,18 +5294,32 @@ inline cudaError_t launch_router_topk6_csr_p15i(
         if (use_pdl) {
             return detail::launch_pdl_kernel<true>(
                 dim3(1), dim3(256), 0, stream,
-                rt_router_topk6_csr_pdl_p15i_kernel<true, 256>,
+                rt_router_topk6_csr_pdl_p15i_kernel<true, 256, 16, true, SEL>,
                 raw_scores, gate_bias, bias_dtype, out_ids, out_weights,
                 active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot,
                 out_num_active, out_work_ctr, M, tap);
         } else {
-            rt_router_topk6_csr_pdl_p15i_kernel<false, 256><<<1, 256, 0, stream>>>(
+            rt_router_topk6_csr_pdl_p15i_kernel<false, 256, 16, true, SEL><<<1, 256, 0, stream>>>(
                 raw_scores, gate_bias, bias_dtype, out_ids, out_weights,
                 active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot,
                 out_num_active, out_work_ctr, M, tap);
         }
     }
     return cudaPeekAtLastError();
+}
+
+inline cudaError_t launch_router_topk6_csr_p15i(
+    const float* raw_scores, const void* gate_bias, uint32_t bias_dtype,
+    int32_t* out_ids, float* out_weights,
+    int32_t* active_exp, int32_t* expert_offs, int32_t* expert_rows, float* pair_rw,
+    int32_t* tok_to_pairs, uint8_t* pair_slot, int32_t* out_num_active, uint32_t* out_work_ctr,
+    int M, cudaStream_t stream, int pdl_override = -1, uint16_t* tap = nullptr
+) {
+    const auto launch = router_sort4_enabled() ? &launch_router_topk6_csr_p15i_select<RouterSelect::Sort4>
+                                               : &launch_router_topk6_csr_p15i_select<RouterSelect::Scan>;
+    return launch(raw_scores, gate_bias, bias_dtype, out_ids, out_weights,
+                  active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot,
+                  out_num_active, out_work_ctr, M, stream, pdl_override, tap);
 }
 
 inline cudaError_t launch_router_sharded96_p12(

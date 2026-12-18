@@ -22,6 +22,24 @@ bool Ds41Tp4Runtime::run_engram_layer(
     const bool k_is_4 = (lw.engram.k_weight.rows == kHcMult && lw.engram.k_weight.cols == kHiddenSize) ||
                         (lw.engram.k_weight.rows == kHcMult * kHiddenSize);
 
+    auto launch_gate = [&](__nv_bfloat16* h4, const __nv_bfloat16* kv, int rows,
+                           const int32_t* row_map, const uint8_t* image_mask) {
+        if (!env_engram_gate_fast()) {
+            rt_engram_gate_add_kernel<<<dim3(kHcMult, rows), 256, 0, stream_>>>(
+                h4, kv,
+                lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
+                lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
+                rows, kHiddenSize, kRmsNormEps, row_map, image_mask);
+            return;
+        }
+        const auto gate = lw.engram.qk_prod ? rt_engram_gate_add_fast_kernel<true> : rt_engram_gate_add_fast_kernel<false>;
+        gate<<<dim3(kHcMult, rows), 256, 0, stream_>>>(
+            h4, kv, lw.engram.qk_prod, q_is_4 || k_is_4,
+            lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
+            lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
+            rows, kHiddenSize, kRmsNormEps, row_map, image_mask);
+    };
+
     // Pass 6A: CUDA-Graph-safe pre-staged Engram path (rows fetched & H2D copied BEFORE graph launch!)
     if ((prestaged_engram_mask_ & 0x80u) != 0u) {
         const uint8_t bit = (layer_id == ds41::kEngramLayers[0])
@@ -32,12 +50,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
         if (!run_engram_wkv_proj(d_rows_src, lw.engram.wkv, M, /*sp_active=*/false, err_out)) {
             return false;
         }
-        rt_engram_gate_add_kernel<<<dim3(kHcMult, M), 256, 0, stream_>>>(
-            d_h4,
-            d_engram_kv_,
-            lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
-            lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
-            M, kHiddenSize, kRmsNormEps);
+        launch_gate(d_h4, d_engram_kv_, M, nullptr, nullptr);
         return check_cuda(cudaGetLastError(), "run_engram_layer_prestaged", err_out);
     }
 
@@ -98,14 +111,8 @@ bool Ds41Tp4Runtime::run_engram_layer(
             // Note: plan.run_lo is already the global batch row index in [0, M) (includes m0).
             const uint8_t* engram_vis_mask =
                 (vis_chunk_active_ && d_vis_row_mask_ != nullptr) ? (d_vis_row_mask_ + plan.run_lo) : nullptr;
-            rt_engram_gate_add_kernel<<<dim3(kHcMult, plan.run_mc), 256, 0, stream_>>>(
-                d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize,
-                d_engram_kv_,
-                lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
-                lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
-                plan.run_mc, kHiddenSize, kRmsNormEps,
-                d_engram_dedup_map_ + plan.kv_gate_off,
-                engram_vis_mask);
+            launch_gate(d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize, d_engram_kv_,
+                        plan.run_mc, d_engram_dedup_map_ + plan.kv_gate_off, engram_vis_mask);
         } else {
             if (!run_engram_wkv_proj(
                     d_engram_rows_ + static_cast<size_t>(plan.proj_row_off) * kEngramFlatDim,
@@ -115,14 +122,9 @@ bool Ds41Tp4Runtime::run_engram_layer(
 
             const uint8_t* engram_vis_mask =
                 (vis_chunk_active_ && d_vis_row_mask_ != nullptr) ? (d_vis_row_mask_ + plan.run_lo) : nullptr;
-            rt_engram_gate_add_kernel<<<dim3(kHcMult, plan.run_mc), 256, 0, stream_>>>(
-                d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize,
-                d_engram_kv_ + static_cast<size_t>(plan.kv_gate_off) * kEngramKvOutDim,
-                lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
-                lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
-                plan.run_mc, kHiddenSize, kRmsNormEps,
-                nullptr,
-                engram_vis_mask);
+            launch_gate(d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize,
+                        d_engram_kv_ + static_cast<size_t>(plan.kv_gate_off) * kEngramKvOutDim,
+                        plan.run_mc, nullptr, engram_vis_mask);
         }
     }
     return check_cuda(cudaGetLastError(), "run_engram_layer", err_out);
