@@ -643,6 +643,10 @@ public:
     int  slot_seq_len(int slot_id) const noexcept;
     int  slot_comp_len(int slot_id, int src_idx) const noexcept;
     void set_slot_comp_len(int slot_id, int src_idx, int new_comp_len);
+    // Physical pages of a slot's compressed source (0 <= slot_id < max_slots, read only).
+    const std::vector<int32_t>& slot_page_table(int slot_id, int src_idx) const noexcept {
+        return host_page_tables_[static_cast<size_t>(slot_id)][static_cast<size_t>(src_idx)];
+    }
     uint64_t slot_reset_epoch(int slot_id) const noexcept;
     bool has_any_spec_snapshot() const noexcept { return active_spec_snapshots_ > 0; }
 

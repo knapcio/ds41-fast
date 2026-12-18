@@ -59,6 +59,7 @@
 #include "ds41_request_spec_state.hpp"
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_spec_tree_budget.hpp"
+#include "ds41_nvme_kv_tier.hpp"
 #include "ds41_startup_agree.hpp"
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_vmm_loader.hpp"
@@ -97,12 +98,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <random>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -125,9 +129,11 @@ namespace {
 #include "engine/07_engram_store.cuh"
 } // namespace
 #include "engine/08_gpu_workspace.cuh"
+#include "engine/08b_nvme_kv_state.cuh"
 #include "engine/09_engine_state.cuh"
 namespace {
 #include "engine/10_step_common.cuh"
+#include "engine/10b_nvme_kv.cuh"
 #include "engine/11_worker_step.cuh"
 #include "engine/12_step_tp4.cuh"
 #include "engine/13_step_bringup.cuh"

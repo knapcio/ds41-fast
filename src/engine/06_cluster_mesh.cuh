@@ -2253,6 +2253,17 @@ public:
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size());
     }
 
+    bool broadcast_nvme_kv(const WireNvmeKvCmd& cmd) {
+        if (!is_active() || rank_ != 0) return true;
+        if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
+        StepCmdHeader hdr{kCtrlMagic, CMD_NVME_KV, static_cast<uint32_t>(cmd.slot), cmd.kind, 0u};
+        tx_cmd_buf_.resize(sizeof(hdr) + sizeof(cmd));
+        std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
+        std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), &cmd, sizeof(cmd));
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size());
+    }
+    const WireNvmeKvCmd& last_worker_nvme_kv() const noexcept { return worker_nvme_kv_; }
+
     bool broadcast_evict_parked(int32_t slot_id) {
         if (!is_active() || rank_ != 0) return true;
         if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
@@ -2505,6 +2516,13 @@ public:
                 out_positions.push_back(extra[1]);
             }
             return WorkerPollStatus::CmdAdoptParked;
+        }
+        if (hdr.op == CMD_NVME_KV) {
+            if (!reader.read_exact(&worker_nvme_kv_, sizeof(worker_nvme_kv_))) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            return WorkerPollStatus::CmdNvmeKv;
         }
         if (hdr.op == CMD_EVICT_PARKED) {
             out_slot_id = static_cast<int32_t>(hdr.count);
@@ -7440,6 +7458,7 @@ private:
     std::vector<uint16_t> worker_vis_embeds_bf16_;
     uint32_t worker_vis_chunk_seq_ = 0u;
     uint32_t worker_fwd_vis_seq_   = 0u;
+    WireNvmeKvCmd worker_nvme_kv_{};
     PinnedHostBuf<float> h_ar_buf_;
     PinnedHostBuf<float> h_ar_pair_;
     // Pass 6A/6E/11A/14A/14D: Zero-Copy GPU-Polled Direct-4 RoCE Ring (36/12/3 MiB 1-chunk slots!)

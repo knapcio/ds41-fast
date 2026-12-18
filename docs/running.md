@@ -196,6 +196,18 @@ Exactness rule: a cached prefix is reused only where every recomputed row runs i
 - The previous answer is normally prefilled again on the next turn: clients send back trimmed or re-rendered text that does not tokenize to the generated tokens, so the match ends at the previous prompt end.
 - Prefix resume (an edit before the last prompt end) reuses KV only up to the end of the last contiguous run of prefill chunks of at least 3,584 rows starting at position 0 (`resume_end=` in the `prefix_park_hit` log line). Turns smaller than that, and decode, do not extend it: KV computed in another kernel regime is not bit-identical to a cold prefill, and every later row depends on it. A long conversation that grew in small turns therefore replays most of the prompt after such an edit. Checkpoint hits (appending to the conversation) are not affected.
 
+### NVMe tier (optional)
+
+`DS41_NVME_KV=1` (default off, experimental) stores conversations that have been idle for a minute in one preallocated file per node. A conversation that was evicted from memory, or whose engine was restarted cleanly, is then read back instead of prefilled again.
+
+- **Privacy: token ids and KV state of conversations are written to disk, unencrypted.** The file is `rank<r>.kv`, mode 0600, in a 0700 directory. Leave the tier off if conversations must not reach the disk.
+- **Erase:** run `python3 scripts/nvme_kv_ctl.py wipe` on every node, with the engine running or stopped. `status` shows sizes and ages without content. Turning the tier off does not delete the file; the engine prints a reminder. Evicted or expired conversations stay readable in free blocks until they are overwritten or wiped. An SSD may keep erased cells for a while; use disk encryption if that matters.
+- **Exactness:** a restored conversation becomes an ordinary parked one, under the same [exactness rule](#exactness-rule). Every byte is checked against the checksum taken when it left the GPU, and all four ranks must agree; otherwise the request prefills cold.
+- **Restarts:** the file is used only by the same library, weights, GLP file and alpha, vision setting and `DS41_*` settings. Any difference empties it. A clean stop stores what is still missing; a crash loses conversations used in the last minute.
+- **Not stored:** image conversations, and prompts under 8,192 tokens.
+
+Settings are in [tuning.md](tuning.md).
+
 ## What to check before measuring
 
 The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all four ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables. The per-rank checksums above verify the actual contents of the rank-specific files. Keep those checksum lists and the revision files with the run.

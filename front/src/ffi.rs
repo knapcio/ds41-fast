@@ -187,6 +187,7 @@ type FnHealth = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
 type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo) -> i32;
 type FnPrefixStats = unsafe extern "C" fn(*const c_void, *mut Ds41PrefixStats) -> i32;
+type FnIdleTick = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 
 // `ds41_prefix_info_t::kind` values (documented here; the frontend only reads reused_tokens).
 #[allow(dead_code)]
@@ -294,6 +295,7 @@ pub struct LoadedEngine {
     // Optional (resolved with dlsym, absent in older libraries).
     fn_prefix_info: Option<FnPrefixInfo>,
     fn_prefix_stats: Option<FnPrefixStats>,
+    fn_idle_tick: Option<FnIdleTick>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
     _pack_path: Option<CString>,
     _peers: Option<CString>,
@@ -395,6 +397,8 @@ impl LoadedEngine {
                 sym("ds41_engine_prefix_info").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixInfo>(p));
             let fn_prefix_stats: Option<FnPrefixStats> =
                 sym("ds41_engine_prefix_stats").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixStats>(p));
+            let fn_idle_tick: Option<FnIdleTick> =
+                sym("ds41_engine_idle_tick").ok().map(|p| std::mem::transmute::<*mut c_void, FnIdleTick>(p));
 
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
@@ -469,6 +473,7 @@ impl LoadedEngine {
                 fn_metrics,
                 fn_prefix_info,
                 fn_prefix_stats,
+                fn_idle_tick,
                 _pack_path: c_pack,
                 _peers: c_peers,
                 _verbs: c_verbs,
@@ -544,6 +549,19 @@ impl LoadedEngine {
         let mut st = Ds41PrefixStats::default();
         let rc = unsafe { f(self.eng, &mut st) };
         (rc == DS41_OK).then_some(st)
+    }
+
+    /// Background work of an idle rank 0 (DS41_NVME_KV). Returns the delay until the next call;
+    /// `None` = never (older library, tier off, or an error that was logged).
+    pub fn idle_tick(&self) -> Option<std::time::Duration> {
+        let f = self.fn_idle_tick?;
+        let mut ms = 0u32;
+        let rc = unsafe { f(self.eng, &mut ms) };
+        if rc != DS41_OK {
+            eprintln!("ds41-serve: engine idle tick failed (rc={rc}); background work stopped");
+            return None;
+        }
+        (ms > 0).then(|| std::time::Duration::from_millis(u64::from(ms)))
     }
 
     pub fn metrics(&self) -> Ds41Metrics {

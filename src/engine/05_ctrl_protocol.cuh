@@ -30,7 +30,30 @@ enum StepCmdOp : uint32_t {
     CMD_TRACE_GATHER_TOP32 = 16, // Pass 23A: Opt-in global 4-rank Top-32 + exact LSE gather for DS41TRC2 (OFF by default)
     CMD_DSPARK_FORK_CONT   = 17, // Pass 28A: Zero-extra-layer Markov-head Y-Tree fork continuation (B == 1, L_cont in 1..2)
     CMD_VISION_CHUNK       = 18, // v0.7 Native Vision: rank-0 -> workers VL chunk BF16 embeddings over TCP ctrl
+    CMD_NVME_KV            = 19, // DS41_NVME_KV: spill a parked slot to / restore it from the local NVMe file
 };
+
+// Payload of CMD_NVME_KV. Spill: no collective follows. Restore: every rank votes.
+constexpr uint32_t kNvmeKvSpill = 1u;
+constexpr uint32_t kNvmeKvRestore = 2u;
+constexpr uint32_t kNvmeKvMaxSupersede = 4u;
+struct WireNvmeKvCmd {
+    uint32_t kind;
+    int32_t  slot;
+    uint64_t uid;
+    uint64_t token_digest;
+    int64_t  created_unix;
+    int32_t  len;
+    int32_t  ckpt_len;
+    int32_t  strict_end;
+    int32_t  strict_chunk;
+    int32_t  strict_frozen;
+    int32_t  relaxed_end;
+    uint32_t n_supersede;
+    uint32_t reserved;
+    uint64_t supersede[kNvmeKvMaxSupersede];
+};
+static_assert(sizeof(WireNvmeKvCmd) == 96u && std::is_trivially_copyable<WireNvmeKvCmd>::value);
 
 // Pass 15M: Lockstep CmdForward flag fusing snapshot_spec metadata into CmdForward
 // (eliminates 1 serial control broadcast + starts Ranks 1..3 Engram L1 prefetch before snapshot!).
@@ -121,6 +144,7 @@ enum class WorkerPollStatus {
     CmdDsparkForkCont,
     CmdPrepareFork,
     CmdFinishFork,
+    CmdNvmeKv,
     CmdShutdown,
     Error,
 };

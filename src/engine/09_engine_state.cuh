@@ -114,6 +114,8 @@ struct ds41_engine_t {
     int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();
     uint64_t prefix_ckpt_host_budget = ds41::prefix_limits::ckpt_host_budget_from_env();
     ds41_prefix_stats_t prefix_stats{};
+    // DS41_NVME_KV (default off): parked slots also kept in a private file on the local NVMe.
+    std::unique_ptr<NvmeKvState> nvme_kv;
     // TEST ONLY (negative control): move the replay start later by this many rows (multiple of
     // 128) so the replay is deliberately too short; outputs are then EXPECTED to diverge.
     int32_t prefix_resume_unsafe_shift = 0;

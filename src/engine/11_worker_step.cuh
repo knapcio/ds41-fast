@@ -130,8 +130,10 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
         &worker_p25b_oco_inv_tau, &worker_p25b_sp_tbls, &worker_p25b_hfd_masked_slots,
         &has_inline_trunc, &has_inline_trunc_fork, &inline_trunc_fork_cmd, draft_k);
 
+    if (engine->nvme_kv && ps != WorkerPollStatus::Timeout) engine->nvme_kv->writer.note_activity();
     switch (ps) {
         case WorkerPollStatus::Timeout:
+            if (engine->nvme_kv) nvme_kv_maintain_locked(engine);
             return DS41_OK;
         case WorkerPollStatus::CmdShutdown:
             return DS41_ERR_NOT_FOUND;
@@ -174,6 +176,15 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             if (reset_slot_id < 0 || static_cast<size_t>(reset_slot_id) >= engine->slot_history.size())
                 return DS41_ERR_INTERNAL;
             return reset_slot_lockstep_locked(engine, reset_slot_id) ? DS41_OK : DS41_ERR_INTERNAL;
+        case WorkerPollStatus::CmdNvmeKv: {
+            const WireNvmeKvCmd cmd = engine->cluster.last_worker_nvme_kv();
+            if (cmd.kind == kNvmeKvSpill) {
+                nvme_kv_begin_spill_locked(engine, cmd);
+                return DS41_OK;
+            }
+            bool committed = false; // a failed restore is not an error, a failed vote is
+            return nvme_kv_restore_and_vote_locked(engine, cmd, &committed) ? DS41_OK : DS41_ERR_INTERNAL;
+        }
         case WorkerPollStatus::CmdCheckpointSlot: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
                 return DS41_ERR_INTERNAL;

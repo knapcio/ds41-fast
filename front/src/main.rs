@@ -1894,6 +1894,7 @@ fn driver_loop(
     let burst_cap_us = default_driver_burst_cap_us();
     let mut trace: Option<C1Trace> = None;
     let mut last_metrics_refresh = Instant::now();
+    let mut idle_tick = engine.idle_tick();
 
     loop {
         let was_idle = active_senders.is_empty() && draining_cancels.is_empty();
@@ -1903,7 +1904,17 @@ fn driver_loop(
             let cvar = &queue.wake;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
             while was_idle && guard.submits.is_empty() && guard.cancels.is_empty() && !guard.shutdown {
-                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                let Some(delay) = idle_tick else {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                let (g, waited) = cvar.wait_timeout(guard, delay).unwrap_or_else(|e| e.into_inner());
+                guard = g;
+                if waited.timed_out() && guard.submits.is_empty() && guard.cancels.is_empty() && !guard.shutdown {
+                    drop(guard);
+                    idle_tick = engine.idle_tick();
+                    guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                }
             }
             if was_idle && coalesce_us > 0 && !guard.shutdown && !guard.submits.is_empty() {
                 let start = Instant::now();

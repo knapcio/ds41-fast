@@ -1,0 +1,634 @@
+// src/engine/10b_nvme_kv.cuh — NVMe tier of the prefix cache (DS41_NVME_KV): spill and restore of
+// parked slots. Rank 0 decides and broadcasts CMD_NVME_KV; every rank uses its own file.
+#ifndef DS41_ENGINE_TU
+#error "src/engine/10b_nvme_kv.cuh must only be included from src/ds41_engine.cu"
+#endif
+namespace nvk = ds41::nvme_kv;
+
+// The stored byte stream of slot positions [0, len): hash chain, tokens, snapshot arrays, KV and
+// index pages. Used in both directions; the snapshot vectors already have their final size.
+inline bool nvme_kv_segments(ds41_engine_t* engine, int32_t slot, int32_t len, std::vector<uint64_t>& chain,
+                             int32_t* tokens, ds41::runtime::SlotStateCheckpoint* snap, nvk::SegmentList* out) {
+    auto& pool = engine->tp4_runtime.kv_pool();
+    out->add(chain.data(), chain.size() * sizeof(uint64_t), false);
+    out->add(tokens, static_cast<size_t>(len) * sizeof(int32_t), false);
+    if (snap) {
+        out->add(snap->win_ring_bf16.data(), snap->win_ring_bf16.size() * 2u, false);
+        out->add(snap->carry_ckv.data(), snap->carry_ckv.size() * 4u, false);
+        out->add(snap->carry_cscore.data(), snap->carry_cscore.size() * 4u, false);
+        out->add(snap->taps_bf16.data(), snap->taps_bf16.size() * 2u, false);
+        out->add(snap->last_hidden_bf16.data(), snap->last_hidden_bf16.size() * 2u, false);
+        out->add(snap->dspark_win_kv_bf16.data(), snap->dspark_win_kv_bf16.size() * 2u, false);
+    }
+    constexpr size_t kv_page = static_cast<size_t>(ds41::kv_layout::kKvPageTokens) * ds41::kKvEntryBytes;
+    constexpr size_t idx_page = sizeof(ds41::longctx::PackedIndexPage);
+    for (int src = 0; src < ds41::kNumKvSources; ++src) {
+        const int pages = ds41::kv_layout::kv_pages_for_entries(static_cast<size_t>(len / ds41::kKvCompressRatios[src]));
+        const auto& tbl = pool.slot_page_table(slot, src);
+        if (pages > static_cast<int>(tbl.size())) return false;
+        for (int i = 0; i < pages; ++i) {
+            const int32_t pg = tbl[static_cast<size_t>(i)];
+            if (pg < 0 || pg >= pool.total_pages()) return false;
+            out->add(pool.d_comp_kv_fp4_pool() + static_cast<size_t>(pg) * kv_page, kv_page, true);
+        }
+        for (int i = 0; i < pages; ++i) {
+            out->add(pool.d_idx_k_packed_pool() + tbl[static_cast<size_t>(i)], idx_page, true);
+        }
+    }
+    return true;
+}
+
+inline bool nvme_kv_sha256_file(const std::string& path, nvk::Digest* out) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    ds41::kv_l2::Sha256 h;
+    std::vector<uint8_t> buf(1u << 20);
+    size_t n = 0, total = 0;
+    while ((n = std::fread(buf.data(), 1u, buf.size(), f)) > 0u) { h.update(buf.data(), n); total += n; }
+    const bool ok = std::ferror(f) == 0 && total > 0u;
+    std::fclose(f);
+    *out = h.finish();
+    return ok;
+}
+
+// Everything that can change the stored bytes or their meaning. Strict on purpose: any other
+// DS41_* setting than the tier's own (and the launch id) also empties the file.
+inline bool nvme_kv_identity(ds41_engine_t* engine, nvk::Digest* out, std::string* err) {
+    ds41::kv_l2::Sha256 h;
+    auto str = [&](const std::string& s) { h.update_le64(s.size()); h.update(s.data(), s.size()); };
+    auto u64 = [&](uint64_t v) { h.update_le64(v); };
+    str("ds41 nvme kv identity v1");
+    const auto& pool = engine->tp4_runtime.kv_pool();
+    for (uint64_t v : {static_cast<uint64_t>(nvk::kFormatVersion), static_cast<uint64_t>(sizeof(nvk::RecordMeta)),
+                       static_cast<uint64_t>(nvk::kBlockBytes), static_cast<uint64_t>(ds41::kv_layout::kKvPageTokens),
+                       static_cast<uint64_t>(ds41::kKvEntryBytes), static_cast<uint64_t>(sizeof(ds41::longctx::PackedIndexPage)),
+                       static_cast<uint64_t>(ds41::kNumKvSources), static_cast<uint64_t>(ds41::kSwaWindow),
+                       static_cast<uint64_t>(ds41::kHeadDim), static_cast<uint64_t>(ds41::kHiddenSize),
+                       static_cast<uint64_t>(pool.num_layers()), static_cast<uint64_t>(pool.packed_only() ? 1 : 0),
+                       static_cast<uint64_t>(engine->cfg.rank), static_cast<uint64_t>(engine->cfg.world_size),
+                       static_cast<uint64_t>(engine->max_prefill_chunk), static_cast<uint64_t>(engine->vision_enabled ? 1 : 0),
+                       engine->startup_digest, engine->cache_namespace_id,
+                       engine->tp4_runtime.dspark_override_digest_u64()}) u64(v);
+    for (int r : ds41::kKvCompressRatios) u64(static_cast<uint64_t>(r));
+    const auto th = engine->tp4_runtime.prefix_resume_dispatch_thresholds();
+    u64(static_cast<uint64_t>(th.sp_min_m));
+    u64(static_cast<uint64_t>(th.pp_min_m));
+    if (engine->glp_file.enabled) h.update(engine->glp_file.effective_digest.data(), engine->glp_file.effective_digest.size());
+
+    Dl_info di{};
+    nvk::Digest lib{};
+    if (::dladdr(reinterpret_cast<const void*>(&ds41_engine_create), &di) == 0 || !di.dli_fname ||
+        !nvme_kv_sha256_file(di.dli_fname, &lib)) { *err = "cannot hash the engine library"; return false; }
+    h.update(lib.data(), lib.size());
+    const auto& hdr = engine->vmm_loader.header();
+    h.update(hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
+    u64(engine->vmm_loader.num_tensors());
+    u64(engine->vmm_loader.payload_bytes());
+    struct stat st{};
+    if (!engine->cfg.pack_path || ::stat(engine->cfg.pack_path, &st) != 0) { *err = "cannot stat the pack"; return false; }
+    u64(static_cast<uint64_t>(st.st_size));
+    u64(static_cast<uint64_t>(st.st_mtim.tv_sec));
+    u64(static_cast<uint64_t>(st.st_mtim.tv_nsec));
+    std::vector<std::string> env;
+    for (char** e = ::environ; e && *e; ++e) {
+        const std::string s(*e);
+        if (s.rfind("DS41_", 0) == 0 && s.rfind("DS41_NVME_KV", 0) != 0 && s.rfind("DS41_LAUNCH_GEN_ID=", 0) != 0) env.push_back(s);
+    }
+    std::sort(env.begin(), env.end());
+    for (const auto& s : env) str(s);
+    *out = h.finish();
+    return true;
+}
+
+// End of ds41_engine_create, on every rank when DS41_NVME_KV=1 (the setting is part of the startup
+// agreement). Never fails the boot for a local problem: one vote turns the tier off on all ranks.
+// Returns false only if the vote transport failed.
+inline bool nvme_kv_open(ds41_engine_t* engine) {
+    auto tier = std::make_unique<NvmeKvState>();
+    tier->cfg = nvk::TierConfig::from_env();
+    std::string err, fresh;
+    const bool ok = [&]() {
+        if (!engine->prefix_park_enabled) { err = "needs DS41_PREFIX_PARK=1"; return false; }
+        if (!engine->tp4_runtime.kv_pool().packed_only()) { err = "needs DS41_KV_PACKED_ONLY=1"; return false; }
+        if (tier->cfg.dir.empty()) { err = "no directory (DS41_NVME_KV_DIR or HOME)"; return false; }
+        nvk::Digest id{};
+        if (!nvme_kv_identity(engine, &id, &err)) return false;
+        auto store = std::make_shared<nvk::Store>();
+        nvk::StoreConfig sc;
+        sc.dir = tier->cfg.dir;
+        sc.rank = engine->cfg.rank;
+        sc.file_bytes = tier->cfg.file_bytes;
+        sc.min_free_bytes = tier->cfg.min_free_bytes;
+        sc.max_age_s = tier->cfg.max_age_s;
+        if (!store->open(sc, id, &err, &fresh)) return false;
+        void* host = nullptr;
+        if (cudaHostAlloc(&host, nvk::Reader::kStagingBytes + nvk::kBlockBytes, cudaHostAllocDefault) != cudaSuccess) {
+            err = "no pinned memory";
+            return false;
+        }
+        tier->staging = static_cast<uint8_t*>(host);
+        tier->store = store;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaStreamCreate(&tier->spill_stream) != cudaSuccess ||
+            cudaStreamCreate(&tier->restore_stream) != cudaSuccess ||
+            cudaEventCreateWithFlags(&tier->half_ev[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&tier->half_ev[1], cudaEventDisableTiming) != cudaSuccess) {
+            err = "CUDA stream or event creation failed";
+            return false;
+        }
+        if (engine->cfg.rank == 0) { // token hash chains of the kept records
+            std::vector<uint64_t> uids = store->uids();
+            for (uint64_t uid : uids) {
+                nvk::Record r;
+                const bool good = store->find(uid, &r) && nvk::Reader::read_head(*store, r, tier->staging);
+                const size_t n = good ? static_cast<size_t>(r.m.len / nvk::kChainStep) : 0u;
+                if (!good || n * 8u > nvk::kQuarterBytes) { (void)store->drop(uid); continue; }
+                std::vector<uint64_t> chain(n);
+                std::memcpy(chain.data(), tier->staging, n * 8u);
+                tier->index.put(r.m, std::move(chain));
+            }
+            tier->seen.resize(engine->cfg.max_slots);
+        }
+        tier->reader.start(store, tier->staging, tier->cfg.read_threads);
+        tier->writer.start(store, tier->cfg, tier->staging + nvk::Reader::kStagingBytes,
+                           [dev]() {
+                               (void)cudaSetDevice(dev);
+#ifdef __linux__
+                               // Stay off the performance cores (5-9, 15-19) that decode and Engram use.
+                               cpu_set_t cs;
+                               CPU_ZERO(&cs);
+                               for (int c : {0, 1, 2, 3, 4, 10, 11, 12, 13, 14}) CPU_SET(c, &cs);
+                               if (std::thread::hardware_concurrency() == 20u) (void)sched_setaffinity(0, sizeof(cs), &cs);
+#endif
+                           });
+        return true;
+    }();
+    bool all = false;
+    if (!engine->tp4_runtime.vote_all_ranks(ok, &all)) return false;
+    if (!all) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv OFF: %s\n", engine->cfg.rank, ok ? "another rank cannot use it" : err.c_str());
+        return true; // tier is destroyed here
+    }
+    std::fprintf(stderr,
+        "[ds41_engine] rank=%u nvme_kv ON file=%s GiB=%.1f o_direct=%d records=%zu%s%s write=%.0f busy=%.0f MB/s "
+        "(conversations are stored on this disk; wipe: scripts/nvme_kv_ctl.py wipe)\n",
+        engine->cfg.rank, tier->store->path().c_str(), static_cast<double>(tier->cfg.file_bytes) / 1073741824.0,
+        tier->store->direct() ? 1 : 0, tier->store->count(), fresh.empty() ? "" : " emptied: ", fresh.c_str(),
+        tier->cfg.write_mbps, tier->cfg.busy_write_mbps);
+    engine->nvme_kv = std::move(tier);
+    return true;
+}
+
+// With the tier off: remind the operator of a file left from an earlier run.
+inline void nvme_kv_note_leftover(const ds41_engine_t* engine) {
+    const auto c = nvk::TierConfig::from_env();
+    if (c.dir.empty()) return;
+    const std::string p = nvk::Store::file_path(c.dir, engine->cfg.rank);
+    if (::access(p.c_str(), F_OK) == 0) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv is off but %s still holds stored conversations "
+                             "(scripts/nvme_kv_ctl.py wipe)\n", engine->cfg.rank, p.c_str());
+    }
+}
+
+// ---------------------------------------------------------------------------- spill
+// Every rank: queue the copy of a parked slot. Local problems only mean that this rank will vote
+// "no" when the record is wanted.
+inline void nvme_kv_begin_spill_locked(ds41_engine_t* engine, const WireNvmeKvCmd& c,
+                                       nvk::RecordMeta* meta_out = nullptr, std::vector<uint64_t>* chain_out = nullptr) {
+    auto& t = engine->nvme_kv;
+    const size_t s = static_cast<size_t>(c.slot);
+    if (!t || c.slot < 0 || s >= engine->slot_history.size() || c.len <= 0) return;
+    auto& hist = engine->slot_history[s];
+    const auto& pool = engine->tp4_runtime.kv_pool();
+    if (hist.size() < static_cast<size_t>(c.len) || pool.slot_seq_len(c.slot) < c.len) return;
+    for (int src = 0; src < ds41::kNumKvSources; ++src) {
+        if (pool.slot_comp_len(c.slot, src) < c.len / ds41::kKvCompressRatios[src]) return;
+    }
+    auto chain = std::make_shared<std::vector<uint64_t>>(nvk::token_chain(hist.data(), static_cast<size_t>(c.len)));
+    if (nvk::prefix_hash(*chain, hist.data(), c.len) != c.token_digest) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv spill slot=%d: token history differs from rank 0\n",
+                     engine->cfg.rank, c.slot);
+        return;
+    }
+    ds41::runtime::SlotStateCheckpoint* snap = nullptr;
+    nvk::RecordMeta m{};
+    m.uid = c.uid;
+    m.token_digest = c.token_digest;
+    m.namespace_id = engine->cache_namespace_id;
+    m.created_unix = c.created_unix;
+    m.len = c.len;
+    m.ckpt_len = c.ckpt_len;
+    m.strict_end = c.strict_end;
+    m.strict_chunk = c.strict_chunk;
+    m.strict_frozen = c.strict_frozen;
+    m.relaxed_end = c.relaxed_end;
+    if (c.ckpt_len > 0) {
+        snap = &engine->slot_checkpoints[s][0];
+        if (!snap->valid() || snap->resident_in_place || snap->seq_len != c.ckpt_len) return;
+        m.ckpt_hash = nvk::prefix_hash(*chain, hist.data(), c.ckpt_len);
+        m.snap.num_layers = snap->num_layers;
+        m.snap.num_taps = snap->num_taps;
+        for (int i = 0; i < 4; ++i) m.snap.comp_len[i] = snap->comp_len[static_cast<size_t>(i)];
+        for (int i = 0; i < 3; ++i) m.snap.carry_pos[i] = snap->carry_pos[static_cast<size_t>(i)];
+        m.snap.dspark_num_layers = snap->dspark_num_layers;
+        m.snap.dspark_win_last_pos = snap->dspark_win_last_pos;
+        m.snap.dspark_win_valid_count = snap->dspark_win_valid_count;
+    }
+    auto segs = std::make_shared<nvk::SegmentList>();
+    if (!nvme_kv_segments(engine, c.slot, c.len, *chain, hist.data(), snap, segs.get())) return;
+    m.payload_bytes = segs->bytes();
+    // The slot's last writes were queued on the engine stream.
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return;
+    std::shared_ptr<void> ev_owner(static_cast<void*>(ev), [](void* p) { cudaEventDestroy(static_cast<cudaEvent_t>(p)); });
+    if (cudaEventRecord(ev, engine->tp4_runtime.stream()) != cudaSuccess) return;
+    nvk::SpillJob job;
+    if (!t->store->reserve(m, &job.rec)) return;
+    job.slot = c.slot;
+    for (uint32_t i = 0; i < c.n_supersede && i < kNvmeKvMaxSupersede; ++i) job.supersede.push_back(c.supersede[i]);
+    const cudaStream_t st = t->spill_stream;
+    job.read = [segs, chain, ev_owner, st](uint64_t off, size_t n, uint8_t* dst) -> bool {
+        bool device = false;
+        if (off == 0 && cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(ev_owner.get()), 0) != cudaSuccess) return false;
+        const bool ok = segs->for_range(off, n, [&](uint8_t* p, size_t at, size_t bytes, bool dev) {
+            if (!dev) { std::memcpy(dst + at, p, bytes); return true; }
+            device = true;
+            return cudaMemcpyAsync(dst + at, p, bytes, cudaMemcpyDeviceToHost, st) == cudaSuccess;
+        });
+        // Always wait, also after a failure: no copy may outlive this call.
+        return (!device || cudaStreamSynchronize(st) == cudaSuccess) && ok;
+    };
+    if (meta_out) *meta_out = job.rec.m;
+    if (chain_out) *chain_out = *chain;
+    t->writer.submit(std::move(job));
+}
+
+inline void nvme_kv_sync_index(NvmeKvState& t) {
+    const bool idle = t.writer.pending() == 0u; // read first: then a missing record is final
+    for (auto it = t.announced.begin(); it != t.announced.end();) {
+        if (t.store->find(it->first, nullptr)) {
+            t.index.put(it->second.first, std::move(it->second.second));
+            it = t.announced.erase(it);
+        } else if (idle) {
+            it = t.announced.erase(it); // cancelled or failed
+        } else {
+            ++it;
+        }
+    }
+    t.index.retain(t.store->uids());
+}
+
+// Rank 0: start at most one spill of a cold parked donor. `flush` ignores the idle delay.
+// Returns false only if the broadcast failed.
+inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* began = nullptr) {
+    if (began) *began = false;
+    auto& t = *engine->nvme_kv;
+    const auto now = std::chrono::steady_clock::now();
+    const auto delay = std::chrono::milliseconds(flush ? 0 : t.cfg.delay_ms);
+    nvme_kv_sync_index(t);
+    int32_t pick = -1;
+    for (int32_t s = 0; s < static_cast<int32_t>(t.seen.size()); ++s) {
+        auto& seen = t.seen[static_cast<size_t>(s)];
+        const auto* ps = engine->parked_mgr.parked(s);
+        if (!ps) { seen = NvmeKvState::Seen{}; continue; }
+        if (ps->serial != seen.serial) seen = {ps->serial, ps->lru_tick, now, false};
+        else if (ps->lru_tick != seen.lru) { seen.lru = ps->lru_tick; seen.since = now; }
+        if (seen.done || now - seen.since < delay) continue;
+        if (pick < 0 || seen.since < t.seen[static_cast<size_t>(pick)].since) pick = s;
+    }
+    if (pick < 0 || t.writer.pending() != 0u) return true;
+
+    const auto* ps = engine->parked_mgr.parked(pick);
+    const auto& prov = engine->slot_resume_prov[static_cast<size_t>(pick)];
+    int32_t ckpt = 0;
+    const auto& snap = engine->slot_checkpoints[static_cast<size_t>(pick)][0];
+    for (const auto& c : ps->checkpoints) {
+        if (c.ckpt_id == 0 && snap.valid() && !snap.resident_in_place && snap.seq_len == c.seq_len) ckpt = c.seq_len;
+    }
+    const int32_t slot_len = std::min<int32_t>(ps->kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(pick));
+    const int32_t len = nvk::stored_len(prov, ckpt, slot_len);
+    t.seen[static_cast<size_t>(pick)].done = true; // one attempt per parked state
+    if (len < t.cfg.min_tokens) return true;
+    // A longer parked turn of the same conversation will be stored instead.
+    for (int32_t s = 0; s < static_cast<int32_t>(t.seen.size()); ++s) {
+        const auto* o = engine->parked_mgr.parked(s);
+        if (s == pick || !o || o->namespace_id != ps->namespace_id) continue;
+        const auto& op = engine->slot_resume_prov[static_cast<size_t>(s)];
+        if (op.relaxed_end >= len && static_cast<int32_t>(o->tokens.size()) >= len &&
+            (o->kv_tokens > ps->kv_tokens || o->serial > ps->serial) &&
+            std::equal(ps->tokens.begin(), ps->tokens.begin() + len, o->tokens.begin())) return true;
+    }
+    const std::vector<uint64_t> chain = nvk::token_chain(ps->tokens.data(), static_cast<size_t>(len));
+    if (t.index.covers(chain, len, prov.relaxed_end, ckpt, engine->cache_namespace_id)) return true;
+
+    WireNvmeKvCmd c{};
+    c.kind = kNvmeKvSpill;
+    c.slot = pick;
+    static_assert(sizeof(std::random_device::result_type) == 4u);
+    std::random_device rd;
+    c.uid = ((static_cast<uint64_t>(rd()) << 32) | rd()) | 1ULL;
+    c.token_digest = nvk::prefix_hash(chain, ps->tokens.data(), len);
+    c.created_unix = static_cast<int64_t>(std::time(nullptr));
+    c.len = len;
+    c.ckpt_len = ckpt;
+    c.strict_end = prov.strict_end;
+    c.strict_chunk = prov.strict_chunk;
+    c.strict_frozen = prov.strict_frozen ? 1 : 0;
+    c.relaxed_end = prov.relaxed_end;
+    for (uint64_t uid : t.index.covered_by(chain, len, prov.relaxed_end, engine->cache_namespace_id, kNvmeKvMaxSupersede)) {
+        c.supersede[c.n_supersede++] = uid;
+    }
+    if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) return false;
+    nvk::RecordMeta m{};
+    std::vector<uint64_t> kept;
+    nvme_kv_begin_spill_locked(engine, c, &m, &kept);
+    if (m.uid != 0) t.announced[m.uid] = {m, std::move(kept)};
+    if (began) *began = true;
+    return true;
+}
+
+// Every rank, only while it has no work: operator wipe requests and expired records.
+inline void nvme_kv_maintain_locked(ds41_engine_t* engine) {
+    auto& t = *engine->nvme_kv;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < t.next_maint) return;
+    t.next_maint = now + std::chrono::seconds(1);
+    const std::string marker = t.cfg.dir + "/rank" + std::to_string(engine->cfg.rank) + ".wipe";
+    if (::access(marker.c_str(), F_OK) == 0) {
+        t.writer.cancel_slot(-1);
+        if (t.writer.drain(1000, false)) {
+            const bool ok = t.store->wipe();
+            t.index.clear();
+            t.announced.clear();
+            for (auto& s : t.seen) s.done = true; // do not store the same parked turns again
+            std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv wipe %s\n", engine->cfg.rank, ok ? "done" : "FAILED");
+            if (ok) (void)::unlink(marker.c_str());
+        }
+    }
+    if (now >= t.next_expiry) {
+        t.next_expiry = now + std::chrono::seconds(60);
+        if (t.store->drop_expired(static_cast<int64_t>(std::time(nullptr))) > 0u) t.writer.kick();
+    }
+}
+
+// Rank 0: at most once per 250 ms. Returns false only if a broadcast failed.
+inline bool nvme_kv_tick_locked(ds41_engine_t* engine) {
+    auto& t = *engine->nvme_kv;
+    if (engine->reqs.empty()) nvme_kv_maintain_locked(engine);
+    const auto now = std::chrono::steady_clock::now();
+    if (now < t.next_tick) return true;
+    t.next_tick = now + std::chrono::milliseconds(250);
+    return nvme_kv_spill_one_locked(engine, /*flush=*/false);
+}
+
+// Clean shutdown. Rank 0 sends the remaining donors before CMD_SHUTDOWN; workers finish theirs.
+inline void nvme_kv_close(ds41_engine_t* engine) {
+    if (!engine->nvme_kv) return;
+    auto& t = *engine->nvme_kv;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(t.cfg.flush_ms);
+    auto left = [&]() { return std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()).count(); };
+    bool done = t.writer.drain(std::max<int64_t>(0, left()), true);
+    if (engine->cfg.rank == 0 && engine->reqs.empty() && (!engine->cluster.is_active() || engine->cluster.is_healthy())) {
+        while (done && left() > 0) {
+            bool began = false;
+            if (!nvme_kv_spill_one_locked(engine, /*flush=*/true, &began)) break;
+            if (!began) {
+                bool more = false;
+                for (size_t s = 0; s < t.seen.size(); ++s) {
+                    more = more || (engine->parked_mgr.is_parked(static_cast<int32_t>(s)) && !t.seen[s].done);
+                }
+                if (!more) break;
+                continue;
+            }
+            done = t.writer.drain(std::max<int64_t>(0, left()), true);
+        }
+    }
+    const auto st = t.writer.stats();
+    std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv close: records=%zu spilled=%llu cancelled=%llu failed=%llu complete=%d\n",
+                 engine->cfg.rank, t.store->count(), static_cast<unsigned long long>(st.spilled),
+                 static_cast<unsigned long long>(st.cancelled), static_cast<unsigned long long>(st.failed), done ? 1 : 0);
+}
+
+// ---------------------------------------------------------------------------- restore
+// Every rank: read, verify and place record `uid` into the empty slot. Nothing uses the slot
+// before all ranks voted yes. On failure the caller resets the slot.
+inline bool nvme_kv_apply_restore_locked(ds41_engine_t* engine, const WireNvmeKvCmd& c) {
+    if (!engine->nvme_kv) return false;
+    auto& t = *engine->nvme_kv;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto& pool = engine->tp4_runtime.kv_pool();
+    auto fail = [&](const std::string& why) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv restore uid=%016llx slot=%d failed: %s\n", engine->cfg.rank,
+                     static_cast<unsigned long long>(c.uid), c.slot, why.c_str());
+        return false;
+    };
+    const size_t s = static_cast<size_t>(c.slot);
+    if (c.slot < 0 || s >= engine->slot_history.size()) return fail("bad slot");
+    nvk::Record r;
+    if (!t.store->find(c.uid, &r)) return fail("not stored on this rank");
+    const nvk::RecordMeta& m = r.m;
+    if (m.len != c.len || m.ckpt_len != c.ckpt_len || m.token_digest != c.token_digest ||
+        m.relaxed_end != c.relaxed_end || m.strict_end != c.strict_end || m.namespace_id != engine->cache_namespace_id) {
+        return fail("record does not match rank 0");
+    }
+    if (pool.slot_seq_len(c.slot) != 0 || pool.has_active_fork()) return fail("slot is not empty");
+
+    std::vector<uint64_t> chain(static_cast<size_t>(m.len / nvk::kChainStep));
+    std::vector<int32_t> tokens(static_cast<size_t>(m.len));
+    ds41::runtime::SlotStateCheckpoint snap;
+    if (m.ckpt_len > 0) {
+        if (m.snap.num_layers != pool.num_layers() || m.snap.num_taps < 0 || m.snap.num_taps > 16 ||
+            m.snap.dspark_num_layers < 0 || m.snap.dspark_num_layers > 16) return fail("snapshot geometry");
+        const size_t ring = static_cast<size_t>(ds41::kSwaWindow) * ds41::kHeadDim;
+        snap.seq_len = m.ckpt_len;
+        snap.num_layers = m.snap.num_layers;
+        snap.num_taps = m.snap.num_taps;
+        for (int i = 0; i < 4; ++i) snap.comp_len[static_cast<size_t>(i)] = m.snap.comp_len[i];
+        for (int i = 0; i < 3; ++i) snap.carry_pos[static_cast<size_t>(i)] = m.snap.carry_pos[i];
+        snap.win_ring_bf16.resize(static_cast<size_t>(snap.num_layers) * ring);
+        snap.carry_ckv.resize(3u * ds41::kHeadDim);
+        snap.carry_cscore.resize(3u * ds41::kHeadDim);
+        snap.taps_bf16.resize(static_cast<size_t>(snap.num_taps) * ds41::kHiddenSize);
+        snap.last_hidden_bf16.resize(static_cast<size_t>(ds41::kHiddenSize));
+        snap.dspark_num_layers = m.snap.dspark_num_layers;
+        snap.dspark_win_last_pos = m.snap.dspark_win_last_pos;
+        snap.dspark_win_valid_count = m.snap.dspark_win_valid_count;
+        if (snap.dspark_win_valid_count > 0) snap.dspark_win_kv_bf16.resize(static_cast<size_t>(snap.dspark_num_layers) * ring);
+    }
+    const cudaStream_t es = engine->tp4_runtime.stream();
+    for (int src = 0; src < ds41::kNumKvSources; ++src) {
+        if (!pool.ensure_compressed_capacity(c.slot, src, m.len / ds41::kKvCompressRatios[src], es)) return fail("no KV pages");
+    }
+    // Page-table uploads done, and no earlier work still reads the recycled pages.
+    if (cudaStreamSynchronize(es) != cudaSuccess) return fail("stream sync");
+    nvk::SegmentList segs;
+    if (!nvme_kv_segments(engine, c.slot, m.len, chain, tokens.data(), m.ckpt_len > 0 ? &snap : nullptr, &segs) ||
+        segs.bytes() != m.payload_bytes) return fail("payload layout");
+
+    const cudaStream_t rs = t.restore_stream;
+    struct InFlight { // also on an exception: no copy may outlive this call
+        nvk::Writer& w;
+        cudaStream_t s;
+        InFlight(nvk::Writer& writer, cudaStream_t stream) : w(writer), s(stream) { w.pause(true); }
+        ~InFlight() { (void)cudaStreamSynchronize(s); w.pause(false); }
+    } in_flight(t.writer, rs);
+    std::string err;
+    bool ok = t.reader.read(
+        r, t0 + std::chrono::milliseconds(t.cfg.deadline_ms),
+        [&](int half, uint64_t off, size_t n, const uint8_t* p) {
+            return segs.for_range(off, n, [&](uint8_t* dst, size_t at, size_t bytes, bool dev) {
+                if (!dev) { std::memcpy(dst, p + at, bytes); return true; }
+                return cudaMemcpyAsync(dst, p + at, bytes, cudaMemcpyHostToDevice, rs) == cudaSuccess;
+            }) && cudaEventRecord(t.half_ev[half], rs) == cudaSuccess;
+        },
+        [&](int half) { return cudaEventSynchronize(t.half_ev[half]) == cudaSuccess; }, &err);
+    const bool synced = cudaStreamSynchronize(rs) == cudaSuccess; // also before a rollback frees the pages
+    if (!ok || !synced) return fail(ok ? "device copy" : err);
+    if (nvk::prefix_hash(chain, tokens.data(), m.len) != m.token_digest ||
+        nvk::token_chain(tokens.data(), tokens.size()) != chain) return fail("token digest");
+    const double read_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    if (t.cfg.verify_device) { // read the pages back and compare with the CRCs taken at spill time
+        for (uint32_t b = 0; b < m.n_blocks; ++b) {
+            const uint64_t off = static_cast<uint64_t>(b) * nvk::kBlockBytes;
+            uint8_t* buf = t.staging;
+            std::memset(buf, 0, nvk::kBlockBytes);
+            ok = segs.for_range(off, nvk::kBlockBytes, [&](uint8_t* p, size_t at, size_t bytes, bool dev) {
+                if (!dev) { std::memcpy(buf + at, p, bytes); return true; }
+                return cudaMemcpyAsync(buf + at, p, bytes, cudaMemcpyDeviceToHost, rs) == cudaSuccess;
+            });
+            ok = (cudaStreamSynchronize(rs) == cudaSuccess) && ok;
+            if (!ok || nvk::block_crc(buf) != r.crc[b]) return fail("device readback differs in block " + std::to_string(b));
+        }
+    }
+
+    for (int src = 0; src < ds41::kNumKvSources; ++src) {
+        pool.set_slot_comp_len(c.slot, src, m.len / ds41::kKvCompressRatios[src]);
+    }
+    pool.set_slot_seq_len(c.slot, m.len);
+    engine->slot_history[s] = std::move(tokens);
+    trim_idle_ckpt_buffers_locked(engine);
+    clear_slot_checkpoints_locked(engine, c.slot);
+    if (m.ckpt_len > 0) engine->slot_checkpoints[s][0] = std::move(snap);
+    t.store->touch(c.uid);
+    std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv restore uid=%016llx slot=%d len=%d ckpt=%d MiB=%u copies=%zu read_ms=%.1f verified=%s\n",
+                 engine->cfg.rank, static_cast<unsigned long long>(c.uid), c.slot, m.len, m.ckpt_len, m.n_blocks, segs.count(),
+                 read_ms, t.cfg.verify_device ? "file+device" : "file");
+    return true;
+}
+
+// Same two-vote protocol as a resume. Any "no" resets the slot and forgets the record on every
+// rank. Returns false only when fatal on every rank.
+inline bool nvme_kv_restore_and_vote_locked(ds41_engine_t* engine, const WireNvmeKvCmd& c, bool* committed) {
+    if (committed) *committed = false;
+    const auto outcome = ds41::prefix_resume::run_resume_admission(
+        [&]() { return nvme_kv_apply_restore_locked(engine, c); },
+        [&](bool mine, bool* all_ok) {
+            const bool ok = engine->tp4_runtime.vote_all_ranks(mine, all_ok);
+            if (engine->cluster.is_active() && engine->cfg.rank == 0) engine->cluster.note_collective_sync();
+            return ok;
+        },
+        [&]() {
+            if (engine->nvme_kv) {
+                (void)engine->nvme_kv->store->drop(c.uid);
+                engine->nvme_kv->writer.kick();
+            }
+            return reset_slot_local_locked(engine, c.slot);
+        });
+    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv restore FATAL (vote transport or rollback failed)\n", engine->cfg.rank);
+        return false;
+    }
+    if (committed) *committed = outcome == ds41::prefix_resume::ResumeAdmission::kCommitted;
+    return true;
+}
+
+// Rank 0, at admission before the parked-slot lookup: if a stored record would leave clearly fewer
+// rows to prefill than anything in memory, bring it back as an ordinary parked slot. The lookup
+// that follows treats it like any other donor. Returns false only on a fatal error.
+inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* prompt, size_t prompt_len,
+                                         uint64_t req_prompt, uint64_t req_max_tok, uint64_t kv_pool_tokens) {
+    auto& t = *engine->nvme_kv;
+    t.writer.note_activity();
+    if (t.reader.dead() || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
+    nvme_kv_sync_index(t);
+    if (t.index.size() == 0u) return true;
+    const int32_t P = static_cast<int32_t>(prompt_len);
+    const auto th = engine->tp4_runtime.prefix_resume_dispatch_thresholds();
+    const int32_t level = engine->batch_invariant_exact ? engine->prefix_resume_level : 0;
+    const auto chain = nvk::token_chain(prompt, prompt_len);
+    const auto best = t.index.best(prompt, P, chain, engine->cache_namespace_id, level, engine->max_prefill_chunk, th);
+    if (best.uid == 0u || best.rows + t.cfg.min_save > P) return true;
+
+    int32_t mem_rows = P, mem_slot = -1;
+    for (const auto& cand : engine->parked_mgr.lcp_candidates(prompt, prompt_len, nvk::kChainStep)) {
+        const auto* ps = engine->parked_mgr.parked(cand.slot_id);
+        std::array<std::pair<int32_t, int32_t>, ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot> ck{};
+        size_t n = 0;
+        for (const auto& e : ps->checkpoints) if (e.seq_len <= cand.lcp && n < ck.size()) ck[n++] = {e.ckpt_id, e.seq_len};
+        const int32_t rows = nvk::rows_left(level, P, cand.lcp,
+            std::min<int32_t>(cand.kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(cand.slot_id)),
+            ck.data(), n, engine->max_prefill_chunk, engine->slot_resume_prov[static_cast<size_t>(cand.slot_id)], th);
+        if (rows < mem_rows) { mem_rows = rows; mem_slot = cand.slot_id; }
+    }
+    if (best.rows + t.cfg.min_save > mem_rows) return true;
+
+    nvk::Record r;
+    if (!t.store->find(best.uid, &r)) return true;
+    // Room for the record and for the whole request beside it (the shared prefix is counted twice
+    // here, so the normal admission below always fits).
+    const auto* pool = &engine->tp4_runtime.kv_pool();
+    ds41::KvAdmissionBudget b;
+    for (const auto& [_, q] : engine->reqs) {
+        if (!q.cancelled) b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
+    }
+    b.reserve(pool, -1, req_prompt, req_max_tok);
+    b.reserve(pool, -1, static_cast<uint64_t>(r.m.len), 0);
+    if (b.tokens > kv_pool_tokens) return true;
+    while (!b.fits(pool, kv_pool_tokens, engine->parked_mgr.total_parked_kv_tokens())) {
+        const int32_t victim = engine->parked_mgr.select_lru_evict_slot(mem_slot);
+        if (victim < 0) return true;
+        if (!evict_parked_slot_lockstep_locked(engine, victim)) return false;
+    }
+    int32_t slot = alloc_slot_locked(engine);
+    if (slot < 0) {
+        const int32_t victim = engine->parked_mgr.select_lru_evict_slot(mem_slot);
+        if (victim < 0) return true;
+        if (!evict_parked_slot_lockstep_locked(engine, victim)) return false;
+        if ((slot = alloc_slot_locked(engine)) < 0) return true;
+    }
+    WireNvmeKvCmd c{};
+    c.kind = kNvmeKvRestore;
+    c.slot = slot;
+    c.uid = r.m.uid;
+    c.token_digest = r.m.token_digest;
+    c.len = r.m.len;
+    c.ckpt_len = r.m.ckpt_len;
+    c.strict_end = r.m.strict_end;
+    c.strict_chunk = r.m.strict_chunk;
+    c.strict_frozen = r.m.strict_frozen;
+    c.relaxed_end = r.m.relaxed_end;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) return false;
+    bool committed = false;
+    if (!nvme_kv_restore_and_vote_locked(engine, c, &committed)) return false;
+    if (!committed) {
+        ++t.restore_failures;
+        t.index.erase(c.uid);
+        return true; // every rank reset the slot; use memory or prefill cold
+    }
+    engine->slot_resume_prov[static_cast<size_t>(slot)] = nvk::provenance_of(r.m);
+    std::vector<ds41::ParkedSlotPrefixManager::CheckpointEntry> ckpts;
+    if (r.m.ckpt_len > 0) ckpts.push_back({0, r.m.ckpt_len});
+    if (!engine->parked_mgr.park_slot(slot, engine->slot_history[static_cast<size_t>(slot)], std::move(ckpts),
+                                      /*allow_without_checkpoint=*/true)) {
+        return reset_slot_lockstep_locked(engine, slot);
+    }
+    const auto* ps = engine->parked_mgr.parked(slot);
+    t.seen[static_cast<size_t>(slot)] = {ps->serial, ps->lru_tick, std::chrono::steady_clock::now(), true};
+    ++t.restores;
+    std::fprintf(stderr, "[ds41_engine] nvme_kv hit slot=%d len=%d ckpt=%d rows_left=%d instead_of=%d P=%d total_ms=%.1f\n",
+                 slot, r.m.len, r.m.ckpt_len, best.rows, mem_rows, P,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return enforce_parked_limits_locked(engine, slot);
+}
