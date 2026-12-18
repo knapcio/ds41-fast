@@ -97,7 +97,7 @@ enum TestBits : int {
 struct Config {
     bool enabled = false;     // DS41_PREFILL_SLICE: off until the TP4 exactness run has passed
     int gap_ms = 250;         // DS41_PREFILL_SLICE_GAP_MS: largest visible pause of a resident stream
-    int grace_ms = 0;         // DS41_PREFILL_SLICE_GRACE_MS: a prompt that finishes within this many ms
+    int grace_ms = 600;         // DS41_PREFILL_SLICE_GRACE_MS: a prompt that finishes within this many ms
                               // of its start is never interrupted, whatever the gap target says
     int min_rows = 2048;      // DS41_PREFILL_SLICE_MIN_ROWS
     uint32_t force_mask = 0u; // DS41_PREFILL_SLICE_FORCE: fixed mask, also without decoders (tests)
@@ -107,7 +107,7 @@ struct Config {
         Config c{};
         c.enabled = env_int("DS41_PREFILL_SLICE", 0, 0, 1) != 0;
         c.gap_ms = env_int("DS41_PREFILL_SLICE_GAP_MS", 250, 60, 5000);
-        c.grace_ms = env_int("DS41_PREFILL_SLICE_GRACE_MS", 0, 0, 5000);
+        c.grace_ms = env_int("DS41_PREFILL_SLICE_GRACE_MS", 600, 0, 5000);
         c.min_rows = env_int("DS41_PREFILL_SLICE_MIN_ROWS", 2048, 1025, 1 << 20);
         c.force_mask = uint32_t(env_int("DS41_PREFILL_SLICE_FORCE", 0, 0, int(kCutMaskAll))) & kCutMaskAll;
         c.log = env_int("DS41_PREFILL_SLICE_LOG", 0, 0, 1) != 0;

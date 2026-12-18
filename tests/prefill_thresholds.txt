@@ -232,6 +232,10 @@
 1 ds41_prefill_pingpong.hpp: total_tokens < 256
 1 ds41_prefill_pingpong.hpp: total_tokens >= 24
 1 ds41_prefill_pingpong.hpp: total_tokens >= 256
+1 ds41_prefill_slice.hpp: kForeignRows = 640
+1 ds41_prefill_slice.hpp: kMaxCutLayer = 20
+1 ds41_prefill_slice.hpp: kMinCutLayer = 2
+1 ds41_prefill_slice.hpp: kReservedRows = 2048
 2 ds41_prefill_sp_a2a_kernels.cuh: M_sp >= 2048
 3 ds41_prefill_superbatch.cuh: M < 129
 1 ds41_prefill_superbatch.cuh: M < min_m

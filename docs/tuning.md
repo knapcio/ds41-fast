@@ -123,7 +123,7 @@ The reserve of committed tokens decides when to cut. While a long prompt waits f
 | :--- | :--- | :--- |
 | `DS41_PREFILL_SLICE` | `0` | `1` enables slicing. It also needs a chunk of at least `DS41_PREFILL_SLICE_MIN_ROWS`, `DS41_C1_GPU_PIPELINE=0`, `DS41_PROFILE_STEP=0` and `DS41_PROFILE_OPS=0`; otherwise the chunk runs whole. |
 | `DS41_PREFILL_SLICE_GAP_MS` | `250` | Target time between two visible tokens of a stream during a long prefill (60..5000). Read by the engine and the server. Higher values cost the new prompt less time. It is a soft target: a slice holds at least one layer, and the decoder layers of a final chunk run as one piece. Non-streaming requests get a decode step about every 1.1 s. |
-| `DS41_PREFILL_SLICE_GRACE_MS` | `0` | A prompt expected to finish within this many ms of its start is never interrupted (0..5000). `600` covers cold prompts up to about 5,000 tokens, at the price of one pause of that length. |
+| `DS41_PREFILL_SLICE_GRACE_MS` | `600` | A prompt expected to finish within this many ms of its start is never interrupted (0..5000). The default covers cold prompts up to about 5,000 tokens: they lose no time, and other streams see one pause of that length. `0` applies the gap target to every prompt. |
 | `DS41_STREAM_PACE` | follows `DS41_PREFILL_SLICE` | `0` disables pacing in the server. The engine then assumes an empty reserve after every decode step, which costs the new prompt more time. |
 | `DS41_PREFILL_SLICE_MIN_ROWS` | `2048` | Smallest chunk that may be sliced (at least 1025). |
 | `DS41_PREFILL_SLICE_LOG` | `0` | `1` logs one `[ds41_slice]` line per sliced chunk. |

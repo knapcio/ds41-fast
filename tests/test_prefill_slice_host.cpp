@@ -86,6 +86,8 @@ static void test_policy() {
     cost = {};
     // Grace: a prompt that is over soon enough is left alone; a long one never qualifies.
     const ps::Chunk small{4117, true, true, 0};
+    CHECK(cfg.grace_ms == 600);
+    cfg.grace_ms = 0;
     CHECK(!ps::in_grace(cfg, cost, 0, small, 0.0));
     cfg.grace_ms = 600;
     CHECK(ps::in_grace(cfg, cost, 0, small, 0.0) && !ps::in_grace(cfg, cost, 0, small, 400.0));
