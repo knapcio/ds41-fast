@@ -2012,6 +2012,7 @@ void Ds41Tp4Runtime::clear_glp() noexcept {
         (void)cudaFree(d_glp_dirs_);
         d_glp_dirs_ = nullptr;
         d_glp_rsqrt_part_ = nullptr;
+        d_glp_oproj_scale_ = nullptr;
     }
     glp_enabled_ = false;
     glp_alpha_ = 0.0f;
@@ -2067,7 +2068,10 @@ bool Ds41Tp4Runtime::set_glp(const ds41::GlpFile& glp, std::string* err_out) {
     // DS41_GLP_FUSED: 8 KiB of FP64 rsqrt partials appended to the same allocation (flag off: 0 B).
     const size_t rsqrt_part_bytes = env_glp_fused_ffn()
         ? static_cast<size_t>(ds41::mhc_behind_ar::kMhcSplitScratchMaxM) * 8u * sizeof(double) : 0u;
-    const size_t total_bytes = dir_bytes + rsqrt_part_bytes;
+    const size_t oproj_scale_bytes =
+        (glp_hook_point_ == ds41::GlpHookPoint::HcFoldPreEngram && ds41::glp::glp_pingpong_switch_snapshot())
+            ? (static_cast<size_t>((cfg_.max_batch_tokens + 3) & ~3) + 4u) * sizeof(float) : 0u;
+    const size_t total_bytes = dir_bytes + rsqrt_part_bytes + oproj_scale_bytes;
     std::vector<float> host_table(total_floats, 0.0f);
     for (const auto& entry : glp.layers) {
         std::memcpy(
@@ -2090,6 +2094,8 @@ bool Ds41Tp4Runtime::set_glp(const ds41::GlpFile& glp, std::string* err_out) {
     d_glp_dirs_ = d_buf;
     d_glp_rsqrt_part_ = (rsqrt_part_bytes > 0u)
         ? reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(d_buf) + dir_bytes) : nullptr;
+    d_glp_oproj_scale_ = (oproj_scale_bytes > 0u)
+        ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_buf) + dir_bytes + rsqrt_part_bytes) : nullptr;
     glp_device_bytes_ = total_bytes;
     return true;
 }

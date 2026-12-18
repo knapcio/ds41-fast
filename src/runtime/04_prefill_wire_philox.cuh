@@ -23,7 +23,8 @@ inline bool launch_ffn_mhc_p21b(
     const float* post, const float* comb, const float* pre, const uint4* hilo,
     __nv_bfloat16* h4_out, float* next_pre, float* next_post, float* next_comb,
     __nv_bfloat16* scratch, __nv_bfloat16* x, uint8_t* fp8, uint8_t* scales,
-    uint8_t* packed, int stride, float* inv, float* scores, cudaStream_t stream, bool eligible
+    uint8_t* packed, int stride, float* inv, float* scores, cudaStream_t stream, bool eligible,
+    const float* glp_dir = nullptr, const float* glp_sub_scale = nullptr // unprojected `sub` rows (GLP_SUB)
 ) {
     const auto* norm = static_cast<const __nv_bfloat16*>(lw.ffn_norm.data);
     const auto* gate = static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data);
@@ -31,12 +32,16 @@ inline bool launch_ffn_mhc_p21b(
         lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 &&
         ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(norm) |
           reinterpret_cast<uintptr_t>(x)) & 15u) == 0;
-    auto launch = [&](auto defer) {
-        rt_mhc_p21b_128t_kernel<0, decltype(defer)::value><<<grid, 128, 0, stream>>>(
+    auto launch_as = [&](auto defer, auto glp) {
+        rt_mhc_p21b_128t_kernel<0, decltype(defer)::value, decltype(glp)::value><<<grid, 128, 0, stream>>>(
             h4, sub, post, comb, nullptr, nullptr, nullptr, pre, hilo,
             lw.hc_ffn_scale.data, lw.hc_ffn_scale.dtype, lw.hc_ffn_base.data, lw.hc_ffn_base.dtype,
             norm, h4_out, next_pre, next_post, next_comb, scratch, x, fp8, scales, packed,
-            rows, kHiddenSize, kRmsNormEps, 1, true, 0, 0, stride, inv);
+            rows, kHiddenSize, kRmsNormEps, 1, true, 0, 0, stride, inv, glp_dir, glp_sub_scale);
+    };
+    auto launch = [&](auto defer) {
+        if (glp_sub_scale) launch_as(defer, std::true_type{});
+        else launch_as(defer, std::false_type{});
     };
     if (fuse) {
         launch(std::true_type{});
