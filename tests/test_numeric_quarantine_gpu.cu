@@ -6,8 +6,9 @@
 //   3. The compressed-KV RMSNorm marks exactly the slot that owns a NaN/Inf row and leaves the
 //      normalized rows unchanged.
 //   4. rt_row_fault_kernel (block/token verification) flags the same rows.
-//   5. Prints hashes and cold-ish timings. Built with -DQUARANTINE_BASELINE against the tree
-//      without the change, the hashes must match and the timings give the cost.
+//   5. Prints hashes. Built with -DQUARANTINE_BASELINE against the tree without the change, they
+//      must match.
+// With the argument `bench` it only measures the changed kernels; compare with the baseline build.
 #include "../src/ds41_tp4_runtime.cu"
 
 namespace ds41::runtime {
@@ -65,7 +66,7 @@ template <class F> double time_us(F&& f, int iters = 200) {
     return t[t.size() / 2];
 }
 
-int run() {
+int run(bool bench) {
     Head h;
     std::vector<__nv_bfloat16> w(size_t(V) * K), x(size_t(kMaxRows) * K);
     for (auto& v : w) v = __float2bfloat16(0.02f * rnd());
@@ -112,7 +113,7 @@ int run() {
     const auto lat_clean = get(d_lat, lat.size());
     std::printf("clean norm hash %016llx\n", static_cast<unsigned long long>(fnv(lat_clean.data(), lat_clean.size() * 2)));
 
-    // Timings.
+    if (bench) {
     for (const int M : {1, 6, 8, 20}) std::printf("time cert_head M=%d %.2f us\n", M, time_us([&] { h.cert(M); }, 40));
     auto* d_loc = dev<DistributedArgmaxCandidate>(64);
     h.cert(8);
@@ -134,7 +135,10 @@ int run() {
                                                       rows > 8 ? word : nullptr, nullptr, 5);
 #endif
     }, 200));
+    return 0;
+    }
 #ifndef QUARANTINE_BASELINE
+    auto* d_loc = dev<DistributedArgmaxCandidate>(64);
     const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
     uint32_t* row_fault = pin<uint32_t>(64);
     int checks = 0;
@@ -218,4 +222,4 @@ int run() {
 } // namespace
 } // namespace ds41::runtime
 
-int main() { return ds41::runtime::run(); }
+int main(int argc, char** argv) { return ds41::runtime::run(argc > 1 && !std::strcmp(argv[1], "bench")); }
