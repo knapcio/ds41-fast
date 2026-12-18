@@ -184,6 +184,28 @@ BatchSimStats run_homogeneous_mc(int concurrency, int max_tokens, int num_trials
     return out;
 }
 
+// StragglerSync is off by default since v0.7.9. These tests cover the algorithm with the tuning it
+// shipped with before.
+void enable_straggler_sync() {
+    REQUIRE(setenv("DS41_B18_STRAGGLER_FLOOR", "0.02", 1) == 0);
+    REQUIRE(setenv("DS41_B18_LEAD_CUTOFF", "16", 1) == 0);
+}
+
+// Defaults: a request far ahead of its peers still drafts, and the budget is split by survival only.
+void test_default_is_off() {
+    using namespace ds41;
+    unsetenv("DS41_B18_STRAGGLER_TAU");
+    unsetenv("DS41_B18_STRAGGLER_FLOOR");
+    unsetenv("DS41_B18_LEAD_CUTOFF");
+    std::vector<std::vector<float>> surv(4, {0.85f, 0.72f, 0.61f, 0.52f, 0.44f});
+    std::vector<int32_t> level = {4096, 4096, 4096, 4096}, skew = {100, 2000, 4000, 4096}, max_t(4, 4096);
+    const auto a = GlobalScoredPrefixBudget::allocate(surv, 3, 0.25f, 5, 0, 0u, nullptr, nullptr, &level, &max_t);
+    const auto b = GlobalScoredPrefixBudget::allocate(surv, 3, 0.25f, 5, 0, 0u, nullptr, nullptr, &skew, &max_t);
+    REQUIRE(a == b);
+    REQUIRE(*std::min_element(b.begin(), b.end()) > 0);
+    std::printf("[PASS] test_default_is_off (a request ahead of its peers keeps its drafts)\n");
+}
+
 void test_env_parsing_and_clamping() {
     using namespace ds41;
 
@@ -197,8 +219,8 @@ void test_env_parsing_and_clamping() {
     // Fail-safe defaults
     auto def = GlobalScoredPrefixBudget::parse_env_straggler_config();
     REQUIRE(std::fabs(def.tau - 6.0f) < 1e-6f);
-    REQUIRE(std::fabs(def.floor - 0.02f) < 1e-6f);
-    REQUIRE(def.lead_cutoff == 16);
+    REQUIRE(std::fabs(def.floor - 1.0f) < 1e-6f);
+    REQUIRE(def.lead_cutoff == 0);
 
     // Valid overrides
     REQUIRE(setenv("DS41_B18_STRAGGLER_TAU", "10.5", 1) == 0);
@@ -230,20 +252,20 @@ void test_env_parsing_and_clamping() {
     REQUIRE(setenv("DS41_B18_LEAD_CUTOFF", "-5", 1) == 0);
     auto bad = GlobalScoredPrefixBudget::parse_env_straggler_config();
     REQUIRE(std::fabs(bad.tau - 6.0f) < 1e-6f);
-    REQUIRE(std::fabs(bad.floor - 0.02f) < 1e-6f);
-    REQUIRE(bad.lead_cutoff == 16);
+    REQUIRE(std::fabs(bad.floor - 1.0f) < 1e-6f);
+    REQUIRE(bad.lead_cutoff == 0);
 
     REQUIRE(setenv("DS41_B18_STRAGGLER_TAU", "inf", 1) == 0);
     REQUIRE(setenv("DS41_B18_LEAD_CUTOFF", "12xyz", 1) == 0);
     auto bad2 = GlobalScoredPrefixBudget::parse_env_straggler_config();
     REQUIRE(std::fabs(bad2.tau - 6.0f) < 1e-6f);
-    REQUIRE(bad2.lead_cutoff == 16);
+    REQUIRE(bad2.lead_cutoff == 0);
 
     unsetenv("DS41_B18_STRAGGLER_TAU");
     unsetenv("DS41_B18_STRAGGLER_FLOOR");
     unsetenv("DS41_B18_LEAD_CUTOFF");
 
-    std::printf("[PASS] test_env_parsing_and_clamping (defaults 6.0/0.02/16, clamping & fail-safe fallback verified)\n");
+    std::printf("[PASS] test_env_parsing_and_clamping (defaults 6.0/1.0/0, clamping & fail-safe fallback verified)\n");
 }
 
 void test_homogeneous_c4_c8_c16_straggler_sync_mc() {
@@ -254,7 +276,7 @@ void test_homogeneous_c4_c8_c16_straggler_sync_mc() {
     for (int C : {4, 8, 16}) {
         const BatchSimStats no_s  = run_homogeneous_mc(C, 256, 40, "100.0", "1.0",  "0");
         const BatchSimStats old_s = run_homogeneous_mc(C, 256, 40, "14.0",  "0.15", "0");
-        const BatchSimStats new_s = run_homogeneous_mc(C, 256, 40, nullptr, nullptr, nullptr);
+        const BatchSimStats new_s = run_homogeneous_mc(C, 256, 40, nullptr, "0.02", "16");
         const double gain_vs_no  = 100.0 * (new_s.agg_tok_s - no_s.agg_tok_s) / no_s.agg_tok_s;
         const double gain_vs_old = 100.0 * (new_s.agg_tok_s - old_s.agg_tok_s) / old_s.agg_tok_s;
 
@@ -286,8 +308,7 @@ void test_heterogeneous_max_tokens_never_starves_short_request() {
     using namespace ds41;
 
     unsetenv("DS41_B18_STRAGGLER_TAU");
-    unsetenv("DS41_B18_STRAGGLER_FLOOR");
-    unsetenv("DS41_B18_LEAD_CUTOFF");
+    enable_straggler_sync();
 
     // 1. C2 heterogeneous: (max_tokens=64, max_tokens=4096) at step 1 AND mid-generation!
     {
@@ -406,8 +427,7 @@ void test_strict_causality_kl0_tvd0_and_root_guarantee() {
     using namespace ds41;
 
     unsetenv("DS41_B18_STRAGGLER_TAU");
-    unsetenv("DS41_B18_STRAGGLER_FLOOR");
-    unsetenv("DS41_B18_LEAD_CUTOFF");
+    enable_straggler_sync();
 
     const float kNan = std::numeric_limits<float>::quiet_NaN();
     const float perturbs[3] = {1.0f, 0.0f, kNan};
@@ -484,6 +504,7 @@ void test_strict_causality_kl0_tvd0_and_root_guarantee() {
 } // namespace
 
 int main() {
+    test_default_is_off();
     test_env_parsing_and_clamping();
     test_homogeneous_c4_c8_c16_straggler_sync_mc();
     test_heterogeneous_max_tokens_never_starves_short_request();

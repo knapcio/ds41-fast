@@ -151,8 +151,8 @@ void test_10k_random_canonical_snap_invariants() {
     unsetenv("DS41_B18_BUDGET_C8");
     unsetenv("DS41_B18_BUDGET_C16");
     unsetenv("DS41_B18_STRAGGLER_TAU");
-    unsetenv("DS41_B18_STRAGGLER_FLOOR");
-    unsetenv("DS41_B18_LEAD_CUTOFF");
+    setenv("DS41_B18_STRAGGLER_FLOOR", "0.02", 1); // StragglerSync on (default off)
+    setenv("DS41_B18_LEAD_CUTOFF", "16", 1);
     unsetenv("DS41_B18_SMOOTH_LEAD_CAP");
     unsetenv("DS41_CONF_SCHED");
 
