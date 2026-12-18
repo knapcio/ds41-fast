@@ -15,7 +15,6 @@
 
 namespace ps = ds41::prefill_slice;
 
-static int popcount(uint32_t v) { int n = 0; for (; v; v &= v - 1) ++n; return n; }
 
 static void test_masks() {
     CHECK(ps::valid_mask(0u) && ps::valid_mask(ps::kCutMaskAll));
@@ -36,83 +35,65 @@ static void test_parking() {
     CHECK(!ps::parking_fits(1024, 1024) && !ps::parking_fits(0, 16384) && !ps::parking_fits(16385, 16384));
 }
 
-// Largest pause seen by a resident stream if the model is right.
-static double worst_gap(const ps::CostModel& c, uint32_t cuts, int rows, bool fin) {
-    double acc = 0, worst = 0;
-    for (int l = 0; l <= 20; ++l) {
-        if (ps::cut_before(cuts, l)) { worst = std::max(worst, acc); acc = 0; }
-        acc += l < 20 ? c.layer_ms(rows) : (fin ? c.tail_ms : 0.1 * c.layer_ms(rows));
-    }
-    return std::max(worst, acc) + c.overhead_ms + c.decode_ms;
+static void test_overlap() {
+    const size_t row = ps::kH4RowBytes, f = ps::kForeignRows;
+    CHECK(ps::overlap_bytes(0, 4096 * row, row) == f * row);                 // rank 0, 16K chunk
+    for (size_t r = 1; r < 4; ++r) CHECK(ps::overlap_bytes(r * 4096 * row, 4096 * row, row) == 0); // disjoint
+    CHECK(ps::overlap_bytes(512 * row, 512 * row, row) == 128 * row);        // rank 1, 2K chunk: partial
+    CHECK(ps::overlap_bytes(0, 100, row) == 100);
+    CHECK(ps::overlap_bytes(0, 4096 * row, 0) == 0);                         // prefill-only buffer
 }
 
 static void test_policy() {
     ps::Config cfg{};
-    CHECK(!cfg.enabled && ps::plan_cuts(cfg, {}, 0, 16384, true, 4) == 0u); // default off
-    cfg.enabled = true;
     ps::CostModel cost{};
-    // Solo prefill and short chunks are never sliced.
-    for (int rows : {2048, 4096, 8192, 16384}) CHECK(ps::plan_cuts(cfg, cost, 0, rows, true, 0) == 0u);
-    CHECK(ps::plan_cuts(cfg, cost, 0, 2047, true, 4) == 0u);
-    CHECK(ps::plan_cuts(cfg, cost, 0, 2048, false, 4) == 0u); // 7 ms per layer: already under the target
-    ps::Config off = cfg;
-    off.enabled = false;
-    CHECK(ps::plan_cuts(off, cost, 0, 16384, true, 4) == 0u);
+    CHECK(!cfg.enabled && ps::plan_cut(cfg, cost, 0, {16384, true, true, 0}, 4, 0.0) == 0u); // default off
+    cfg.enabled = true;
+    const ps::Chunk big{16384, false, false, 50000};
+    // Nobody decoding, a short chunk, or enough reserve: no cut.
+    CHECK(ps::plan_cut(cfg, cost, 0, big, 0, 0.0) == 0u);
+    CHECK(ps::plan_cut(cfg, cost, 0, {2047, true, true, 0}, 4, 0.0) == 0u);
+    CHECK(ps::plan_cut(cfg, cost, 0, big, 1, 1400.0) == 0u);
+    CHECK(ps::defer_decode(cost, 0, big, 1400.0) && !ps::hold_for_decode(cost, 0, big, 1400.0, 0));
+    // No reserve: decode first, twice at most, then prefill advances by one piece.
+    CHECK(ps::hold_for_decode(cost, 5, big, 20.0, 0) && ps::hold_for_decode(cost, 5, big, 20.0, 1));
+    CHECK(!ps::hold_for_decode(cost, 5, big, 20.0, 2) && !ps::defer_decode(cost, 5, big, 20.0));
+    CHECK(ps::plan_cut(cfg, cost, 5, big, 1, 0.0) == 1u << 6);
+    CHECK(ps::plan_cut(cfg, cost, 0, big, 1, -100.0) == 1u << ps::kMinCutLayer);
 
-    for (double layer : {20.0, 40.0, 55.0, 70.0, 120.0, 300.0}) {
-        for (int gap : {120, 200, 250, 300, 600}) {
-            for (int rows : {4096, 8192, 16384}) {
-                for (bool fin : {false, true}) {
-                    cost.layer_ms_16k = layer;
-                    cfg.gap_ms = gap;
-                    const uint32_t cuts = ps::plan_cuts(cfg, cost, 0, rows, fin, 1);
-                    CHECK(ps::valid_mask(cuts));
-                    // The gap meets the target unless one indivisible piece is already longer.
-                    const double piece = std::max(2 * cost.layer_ms(rows), fin ? cost.tail_ms : 0.0);
-                    const double floor = piece + cost.overhead_ms + cost.decode_ms;
-                    CHECK(worst_gap(cost, cuts, rows, fin) <= std::max(double(gap), floor) + 1e-6);
-                    // Re-planning at every suspension keeps the property and only looks ahead.
-                    for (int l = 2; l <= 20; ++l) {
-                        if (!ps::cut_before(cuts, l)) continue;
-                        const uint32_t rest = ps::plan_cuts(cfg, cost, l, rows, fin, 1);
-                        CHECK(rest == ps::cuts_after(rest, l));
-                        CHECK(ps::plan_cuts(cfg, cost, l, rows, fin, 0) == 0u); // decoders gone: run on
-                    }
-                }
+    for (double layer : {20.0, 55.0, 70.0, 120.0}) for (int rows : {2048, 4096, 8192, 16384})
+    for (bool first : {false, true}) for (bool last : {false, true}) {
+        cost.layer_ms_16k = layer;
+        const ps::Chunk k{rows, first, last, last ? 0 : 30000};
+        for (int at = 0; at <= 20; at = at ? at + 1 : 2) {
+            int prev = 0;
+            for (double slack = 0; slack <= 4000; slack += 50) {
+                const uint32_t m = ps::plan_cut(cfg, cost, at, k, 1, slack);
+                CHECK(ps::valid_mask(m) && (m & (m - 1)) == 0u && m == ps::cuts_after(m, at));
+                int to = 21;
+                double ms = ps::piece_ms(cost, at, k);
+                if (m) { to = 0; while (!((m >> to) & 1u)) ++to; }
+                for (int l = at ? at + 1 : 2; l < to && l <= 20; ++l) ms += ps::piece_ms(cost, l, k);
+                // The slice fits the budget unless it is the single smallest piece, and more reserve
+                // never shortens it.
+                CHECK(ms <= ps::prefill_budget_ms(cost, slack) + 1e-6 || to == (at ? at + 1 : 2) || at == 20);
+                CHECK(to >= prev);
+                prev = to;
             }
+            CHECK(prev == 21);
         }
     }
     cost = {};
-    cfg = {};
-    cfg.enabled = true;
-    const uint32_t def = ps::plan_cuts(cfg, cost, 0, 16384, false, 1);
-    std::printf("default 16K plan: mask=0x%x slices=%d worst_gap=%.0f ms\n", def, popcount(def) + 1,
-                worst_gap(cost, def, 16384, false));
-    CHECK(popcount(def) >= 4 && worst_gap(cost, def, 16384, false) <= 250.0);
+    // Grace: a prompt that is over soon enough is left alone; a long one never qualifies.
+    const ps::Chunk small{4117, true, true, 0};
+    CHECK(!ps::in_grace(cfg, cost, 0, small, 0.0));
+    cfg.grace_ms = 600;
+    CHECK(ps::in_grace(cfg, cost, 0, small, 0.0) && !ps::in_grace(cfg, cost, 0, small, 400.0));
+    CHECK(!ps::in_grace(cfg, cost, 0, big, 0.0) && !ps::in_grace(cfg, cost, 0, {8192, true, true, 0}, 0.0));
 
     cfg.force_mask = ps::kCutMaskAll;
-    CHECK(ps::plan_cuts(cfg, cost, 0, 4096, true, 0) == ps::kCutMaskAll);
-    CHECK(ps::plan_cuts(cfg, cost, 7, 4096, true, 0) == ps::cuts_after(ps::kCutMaskAll, 7));
-}
-
-static void test_turns() {
-    ps::Config cfg{};
-    ps::CostModel cost{};
-    CHECK(ps::decode_turns(cfg, cost, 200, 0, false) == 0);
-    CHECK(ps::decode_turns(cfg, cost, 0, 1, false) == 1);
-    CHECK(ps::decode_turns(cfg, cost, 5000, 8, true) == 1);
-    int prev = 0;
-    for (int d = 1; d <= 32; ++d) {
-        const int n = ps::decode_turns(cfg, cost, 220, d, false);
-        CHECK(n >= 1 && n <= cfg.max_turns && n >= prev);
-        prev = n;
-    }
-    prev = 0;
-    for (int ms = 0; ms <= 1000; ms += 50) {
-        const int n = ps::decode_turns(cfg, cost, ms, 1, false);
-        CHECK(n >= prev);
-        prev = n;
-    }
+    CHECK(ps::plan_cut(cfg, cost, 0, small, 0, 1e9) == ps::kCutMaskAll);
+    CHECK(ps::plan_cut(cfg, cost, 7, small, 0, 1e9) == ps::cuts_after(ps::kCutMaskAll, 7));
 }
 
 static void test_cost() {
@@ -227,9 +208,9 @@ static void test_lockstep() {
         Rank ranks[4];
         for (int done = 0; done < prompt;) {
             const int rows = ds41::plan_interleaved_prefill({{1, prompt - done, prompt, 0}}, 16384, 512, 16)[0].chunk_tokens;
-            const bool fin = done + rows == prompt;
+            const ps::Chunk k{rows, done == 0, done + rows == prompt, prompt - done - rows};
             int decoders = int(rnd() % 5);
-            uint32_t cuts = ps::plan_cuts(cfg, cost, 0, rows, fin, decoders);
+            uint32_t cuts = ps::plan_cut(cfg, cost, 0, k, decoders, double(rnd() % 1500));
             ps::Coroutine::State st[4];
             for (int r = 0; r < 4; ++r) st[r] = ranks[r].forward(cuts);
             int last = 0;
@@ -240,7 +221,7 @@ static void test_lockstep() {
                 cost.note_slice(rows, ranks[0].at - last, 10.0 + double(rnd() % 400));
                 last = ranks[0].at;
                 decoders = int(rnd() % 5);
-                cuts = ps::plan_cuts(cfg, cost, last, rows, fin, decoders);
+                cuts = ps::plan_cut(cfg, cost, last, k, decoders, double(rnd() % 1500));
                 for (int r = 0; r < 4; ++r) st[r] = ranks[r].resume(cuts);
             }
             for (auto& r : ranks) {
@@ -259,8 +240,8 @@ static void test_lockstep() {
 int main() {
     test_masks();
     test_parking();
+    test_overlap();
     test_policy();
-    test_turns();
     test_cost();
     test_coroutine();
     test_lockstep();

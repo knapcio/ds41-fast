@@ -291,24 +291,56 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     //    DS41_PREFILL_SLICE: while other streams decode, a long chunk is suspended between encoder
     //    layers so that their pause stays near the target. Chunk sizes and boundaries are the ones
     //    planned below in every case; only the moment at which layers run changes.
-    int resident_decoders = 0, waiting_prompts = 0;
+    //    The streams' reserve of committed tokens decides: prefill runs until the decode step that
+    //    keeps the first stream from running dry has to start.
+    namespace psl = ds41::prefill_slice;
+    using SliceClock = std::chrono::steady_clock;
+    const bool slice_policy = slice.cfg.enabled && engine->cluster.is_active();
+    int resident_decoders = 0;
     for (const auto& [id, r] : engine->reqs) {
-        if (r.cancelled) continue;
-        if (r.prefill_done >= static_cast<int32_t>(r.prompt.size())) ++resident_decoders;
-        else if (!(slice.active() && id == slice.request_id)) ++waiting_prompts;
+        resident_decoders += !r.cancelled && r.prefill_done >= static_cast<int32_t>(r.prompt.size());
     }
     const auto slice_owner = slice.active() ? engine->reqs.find(slice.request_id) : engine->reqs.end();
     if (slice.active() && slice_owner == engine->reqs.end()) return DS41_ERR_INTERNAL;
     const bool slice_owner_cancelled = slice.active() && slice_owner->second.cancelled;
-    bool hold_prefill = false; // this step only decodes
-    if (slice.turns_owed > 0) {
-        if (resident_decoders > 0 && !slice_owner_cancelled) {
-            --slice.turns_owed;
-            hold_prefill = true;
-        } else {
-            slice.turns_owed = 0;
+    const auto stream_deadline = slice.slack_set
+        ? slice.deadline
+        : std::max(slice.last_decode, SliceClock::now() - std::chrono::milliseconds(slice.cfg.gap_ms)) +
+              std::chrono::milliseconds(slice.cfg.gap_ms);
+    slice.slack_set = false;
+    auto slack_ms = [&]() {
+        return std::chrono::duration<double, std::milli>(stream_deadline - SliceClock::now()).count();
+    };
+    // The long prefill chunk that would run next: the suspended one, else the longest waiting
+    // prompt's. rows = 0 when none is waiting, or when a short prompt goes first.
+    auto next_chunk = [&]() -> psl::Chunk {
+        if (slice.active()) {
+            return {slice.rows(), slice.positions[0] == 0, slice.final_chunk, slice.next_rows};
         }
+        int longest = 0;
+        bool first = false;
+        for (const auto& [id, r] : engine->reqs) {
+            const int left = static_cast<int>(r.prompt.size()) - r.prefill_done;
+            if (r.cancelled || r.exact_prefix_hit_pending_sample || left <= 0) continue;
+            if (static_cast<int>(r.prompt.size()) < slice.cfg.min_rows) return {};
+            if (left > longest) { longest = left; first = r.prefill_done == 0; }
+        }
+        const int rows = std::min(longest, engine->max_prefill_chunk);
+        return {rows, first, rows == longest, longest - rows};
+    };
+    auto prompt_ms = [&](uint64_t id) {
+        return slice.prompt_id == id
+            ? std::chrono::duration<double, std::milli>(SliceClock::now() - slice.prompt_t0).count() : 0.0;
+    };
+    bool hold_prefill = false; // this step only decodes
+    if (slice_policy && slice.cfg.force_mask == 0u && resident_decoders > 0 && !slice_owner_cancelled) {
+        const psl::Chunk k = next_chunk();
+        const int layer = slice.active() ? slice.layer : 0;
+        hold_prefill = k.rows >= slice.cfg.min_rows &&
+            !psl::in_grace(slice.cfg, slice.cost, layer, k, slice.active() ? prompt_ms(slice.request_id) : 0.0) &&
+            psl::hold_for_decode(slice.cost, layer, k, slack_ms(), slice.held);
     }
+    slice.held = hold_prefill ? slice.held + 1 : 0;
     std::vector<ds41::PrefillQueueItem> pf_q;
     for (uint64_t id : req_ids) {
         if (hold_prefill || slice.active()) break;
@@ -431,30 +463,30 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         return DS41_OK;
     };
 
-    // Runs the chunk in engine->slice up to its next cut or its end, then owes the resident streams
-    // their decode steps (the first of them belongs to this step).
+    // Runs the chunk in engine->slice up to its next cut or its end.
     auto advance_slice = [&](bool start) -> ds41_status_t {
         const int from = start ? 0 : slice.layer;
-        const auto t0 = std::chrono::steady_clock::now();
+        const auto t0 = SliceClock::now();
         const SliceStep st = drive_prefill_slice_locked(engine, start);
         const double ms = StepProfileStats::ms_since(t0);
         if (st == SliceStep::Failed) return DS41_ERR_INTERNAL;
         const int rows = slice.rows();
+        const int to = st == SliceStep::Suspended ? slice.layer : psl::kMaxCutLayer;
         slice.slices++;
         slice.sum_slice_ms += ms;
         slice.max_slice_ms = std::max(slice.max_slice_ms, ms);
-        if (st == SliceStep::Suspended) {
-            slice.cost.note_slice(rows, slice.layer - from, ms);
-        } else if (from >= ds41::prefill_slice::kMaxCutLayer) {
-            if (slice.final_chunk) slice.cost.note_tail(ms);
-        } else if (!slice.final_chunk) {
-            slice.cost.note_slice(rows, ds41::prefill_slice::kMaxCutLayer - from, ms);
+        if (!start) {
+            const double park = engine->tp4_runtime.prefill_park_ms();
+            slice.park_ms += park;
+            slice.cost.note_overhead(park);
         }
-        const int turns = ds41::prefill_slice::decode_turns(
-            slice.cfg, slice.cost, ms, resident_decoders, waiting_prompts > 0);
-        slice.turns += turns;
-        const bool more = st == SliceStep::Suspended || !slice.final_chunk;
-        slice.turns_owed = more ? std::max(0, turns - 1) : 0;
+        if (st == SliceStep::Done && slice.final_chunk) {
+            if (from >= psl::kMaxCutLayer) slice.cost.note_tail(ms);
+        } else if (start && slice.positions[0] == 0) {
+            slice.cost.note_start(ms - to * slice.cost.layer_ms(rows));
+        } else {
+            slice.cost.note_slice(rows, to - from, ms);
+        }
         if (st == SliceStep::Suspended) return DS41_OK;
 
         if (!finish_sliced_engram_locked(engine, slice.final_chunk)) return DS41_ERR_INTERNAL;
@@ -463,20 +495,25 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine, slice.slot_ids.data(), slice.positions.data(), rows, slice.prompt_total_len, slice.fout);
         if (slice.cfg.log) {
             std::fprintf(stderr,
-                "[ds41_slice] req=%llu pos=%d rows=%d final=%d slices=%d max_slice_ms=%.1f sum_slice_ms=%.1f "
-                "decode_turns=%d decoders=%d layer_ms_16k=%.1f tail_ms=%.1f decode_ms=%.1f\n",
+                "[ds41_slice] req=%llu pos=%d rows=%d final=%d slices=%d decode_steps=%d max_slice_ms=%.1f "
+                "sum_slice_ms=%.1f park_ms=%.2f decoders=%d layer_ms_16k=%.1f start_ms=%.1f tail_ms=%.1f "
+                "decode_ms=%.1f overhead_ms=%.2f\n",
                 static_cast<unsigned long long>(slice.request_id), slice.positions[0], rows, slice.final_chunk ? 1 : 0,
-                slice.slices, slice.max_slice_ms, slice.sum_slice_ms, slice.turns, resident_decoders,
-                slice.cost.layer_ms_16k, slice.cost.tail_ms, slice.cost.decode_ms);
+                slice.slices, slice.decode_steps, slice.max_slice_ms, slice.sum_slice_ms, slice.park_ms,
+                resident_decoders, slice.cost.layer_ms_16k, slice.cost.start_ms, slice.cost.tail_ms,
+                slice.cost.decode_ms, slice.cost.overhead_ms);
         }
         return complete_chunk(slice.request_id, slice.token_ids, rows, slice.prompt_total_len,
                               slice.cold_chunk, slice.fout);
     };
+    auto next_cuts = [&](uint64_t id, int layer, const psl::Chunk& k) -> uint32_t {
+        if (slice.cfg.force_mask == 0u && psl::in_grace(slice.cfg, slice.cost, layer, k, prompt_ms(id))) return 0u;
+        return psl::plan_cut(slice.cfg, slice.cost, layer, k, resident_decoders, slack_ms());
+    };
 
     if (slice.active() && !hold_prefill) {
         // Re-planned at every suspension: with no resident stream left the chunk runs to its end.
-        slice.cuts = slice_owner_cancelled ? 0u : ds41::prefill_slice::plan_cuts(
-            slice.cfg, slice.cost, slice.layer, slice.rows(), slice.final_chunk, resident_decoders);
+        slice.cuts = slice_owner_cancelled ? 0u : next_cuts(slice.request_id, slice.layer, next_chunk());
         if (engine->cluster.has_pending_truncate() && !engine->cluster.flush_pending_truncate()) {
             return DS41_ERR_INTERNAL;
         }
@@ -617,8 +654,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (engine->cluster.is_active() && pf_prof == nullptr && !engine->profile_ops_enabled &&
                 (resident_decoders > 0 || slice.cfg.force_mask != 0u) &&
                 engine->cluster.sp_prefill_enabled() && engine->tp4_runtime.prefill_slice_supported(chunk)) {
-                wire_slice.cuts = ds41::prefill_slice::plan_cuts(
-                    slice.cfg, slice.cost, 0, chunk, is_final_prefill_chunk, resident_decoders);
+                if (slice.prompt_id != sl.request_id || r.prefill_done == 0) {
+                    slice.prompt_id = sl.request_id;
+                    slice.prompt_t0 = SliceClock::now();
+                }
+                wire_slice.cuts = next_cuts(sl.request_id, 0,
+                    {chunk, r.prefill_done == 0, is_final_prefill_chunk,
+                     static_cast<int>(r.prompt.size()) - r.prefill_done - chunk});
             }
             if (wire_slice.cuts != 0u) {
                 if (++slice.generation == 0u) ++slice.generation;
@@ -655,8 +697,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 slice.token_ids.swap(token_ids);
                 slice.positions.swap(positions);
                 slice.sample_params.swap(sps);
-                slice.slices = slice.turns = 0;
-                slice.max_slice_ms = slice.sum_slice_ms = 0.0;
+                slice.next_rows = static_cast<int>(r.prompt.size()) - r.prefill_done - chunk;
+                slice.slices = slice.decode_steps = 0;
+                slice.max_slice_ms = slice.sum_slice_ms = slice.park_ms = 0.0;
                 pf_guard.store = nullptr; // owned by the suspended chunk
                 const ds41_status_t sst = advance_slice(/*start=*/true);
                 if (sst != DS41_OK) return sst;
@@ -943,14 +986,29 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         elig_ids.push_back(id);
     }
 
+    // DS41_PREFILL_SLICE: prefill work remains and every stream still has a reserve. Go straight to the
+    // next piece; the decode step waits until a stream needs it.
+    if (slice_policy && slice.cfg.force_mask == 0u && !elig_ids.empty() && !hold_prefill) {
+        const psl::Chunk k = next_chunk();
+        const int layer = slice.active() ? slice.layer : 0;
+        // A stream that got its first token in this step is not in the reported slack yet.
+        const double slack = just_prefilled.empty() ? slack_ms() : std::min(slack_ms(), double(slice.cfg.gap_ms));
+        if (k.rows >= slice.cfg.min_rows && psl::defer_decode(slice.cost, layer, k, slack)) elig_ids.clear();
+    }
+
     using RowBudget = ds41::GlobalScoredPrefixBudget;
     static_assert(RowBudget::kVerifyRows == ds41::runtime::kDecodeGraphMaxM);
     const int active_decode = static_cast<int>(elig_ids.size());
     struct DecodeCostNote { // feeds the slice planner; timing never reaches a worker
-        ds41::prefill_slice::CostModel* cost;
+        PrefillSliceRun* run;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-        ~DecodeCostNote() { if (cost) cost->note_decode(StepProfileStats::ms_since(t0)); }
-    } decode_cost_note{active_decode > 0 ? &slice.cost : nullptr};
+        ~DecodeCostNote() {
+            if (!run) return;
+            run->last_decode = std::chrono::steady_clock::now();
+            run->decode_steps++;
+            run->cost.note_decode(std::chrono::duration<double, std::milli>(run->last_decode - t0).count());
+        }
+    } decode_cost_note{active_decode > 0 ? &slice : nullptr};
     const bool use_spec_eagle3 = (engine->spec_k > 0) && engine->tp4_runtime.has_eagle3();
     const bool use_spec_dspark = (engine->spec_k > 0) && !use_spec_eagle3 && engine->tp4_runtime.has_dspark();
     const bool use_spec_copy_only =

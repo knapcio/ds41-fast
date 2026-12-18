@@ -1,6 +1,7 @@
 mod dsml_parser;
 mod encoding1214;
 mod ffi;
+mod pace;
 mod tokenizer1214;
 mod vision;
 
@@ -10,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -1419,6 +1420,7 @@ struct SubmitJob {
     images: Vec<vision::PreparedImage>,
     reply_rc: SyncSender<SubmitReply>,
     tok_tx: SyncSender<StepResult>,
+    reserve: Arc<pace::Reserve>,
     queued_at: Option<Instant>,
 }
 
@@ -1677,6 +1679,7 @@ struct EngineDriver {
     metrics_requested: Arc<AtomicBool>,
     queued_submits: Arc<AtomicU64>,
     faulted: Arc<AtomicBool>,
+    pace: Arc<pace::Hub>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -1703,6 +1706,8 @@ impl EngineDriver {
         let metrics_req_bg = Arc::clone(&metrics_requested);
         let queued_bg = Arc::clone(&queued_submits);
         let faulted_bg = Arc::clone(&faulted);
+        let pace = pace::Hub::from_env();
+        let ledger = pace::Ledger::new(Arc::clone(&pace));
         let handle = std::thread::Builder::new()
             .name("ds41-engine-driver".to_string())
             .spawn(move || {
@@ -1714,6 +1719,7 @@ impl EngineDriver {
                     queued_bg,
                     faulted_bg,
                     coalesce_us,
+                    ledger,
                 )
             })
             .expect("spawn ds41-engine-driver thread");
@@ -1727,6 +1733,7 @@ impl EngineDriver {
             metrics_requested,
             queued_submits,
             faulted,
+            pace,
             worker: Mutex::new(Some(handle)),
         }
     }
@@ -1747,7 +1754,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<Receiver<StepResult>, i32> {
-        self.submit_vl_with_prefix(params, prompt_ids, images).map(|(rx, _)| rx)
+        self.submit_vl_with_prefix(params, prompt_ids, images).map(|(rx, _, _)| rx)
     }
 
     fn submit_vl_with_prefix(
@@ -1755,7 +1762,8 @@ impl EngineDriver {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
-    ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>), i32> {
+    ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), i32> {
+        let reserve = Arc::new(pace::Reserve::default());
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
         let job = SubmitJob {
@@ -1764,6 +1772,7 @@ impl EngineDriver {
             images,
             reply_rc: reply_tx,
             tok_tx,
+            reserve: Arc::clone(&reserve),
             queued_at: self.profile.then(Instant::now),
         };
         {
@@ -1779,7 +1788,7 @@ impl EngineDriver {
             queue.wake.notify_one();
         }
         match reply_rx.recv() {
-            Ok((ffi::DS41_OK, prefix)) => Ok((tok_rx, prefix)),
+            Ok((ffi::DS41_OK, prefix)) => Ok((tok_rx, prefix, pace::Pacer::new(Arc::clone(&self.pace), reserve))),
             Ok((rc, _)) => Err(rc),
             Err(_) => Err(-6),
         }
@@ -1885,6 +1894,7 @@ fn driver_loop(
     queued_submits: Arc<AtomicU64>,
     faulted: Arc<AtomicBool>,
     coalesce_us: u64,
+    mut ledger: pace::Ledger,
 ) {
     let mut active_senders: HashMap<u64, SyncSender<StepResult>> = HashMap::new();
     let mut draining_cancels: HashSet<u64> = HashSet::new();
@@ -2022,6 +2032,8 @@ fn driver_loop(
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
                 prefix = engine.prefix_info(req_id);
+                let reused = prefix.map_or(0, |p| p.reused_tokens as usize);
+                ledger.admitted(req_id, job.reserve, job.prompt_ids.len().saturating_sub(reused));
             }
             let _ = job.reply_rc.send((rc, prefix));
         }
@@ -2035,6 +2047,10 @@ fn driver_loop(
             continue;
         }
 
+        ledger.retain(|id| active_senders.contains_key(&id));
+        if let Some(slack) = ledger.slack_us() {
+            engine.set_stream_slack(slack);
+        }
         let step_start = trace.as_ref().map(|_| Instant::now());
         match engine.step(&mut out_buf) {
             Ok(n) => {
@@ -2079,6 +2095,7 @@ fn driver_loop(
                     && out_buf[1..n].iter().all(|t| t.request_id == single_req_id)
                 {
                     let batch = StepBatch::from_slice(&out_buf[..n]);
+                    ledger.committed(single_req_id, n);
                     dispatch_step(&engine, &mut active_senders, &mut draining_cancels, single_req_id, batch);
                     if active_senders.is_empty() && draining_cancels.is_empty() {
                         if let Some(t) = trace.take() { t.report(); }
@@ -2100,6 +2117,9 @@ fn driver_loop(
                     }
                 }
 
+                for (req_id, batch) in &grouped {
+                    ledger.committed(*req_id, batch.len());
+                }
                 for (req_id, batch) in grouped {
                     dispatch_step(
                         &engine, &mut active_senders, &mut draining_cancels, req_id, StepBatch::Wide(batch),
@@ -2135,6 +2155,7 @@ enum StepRecv<'a> {
         rx: Receiver<StepResult>,
         finished: bool,
         prefix: Option<ffi::Ds41PrefixInfo>,
+        pacer: pace::Pacer,
     },
     #[cfg(test)]
     Direct {
@@ -2183,6 +2204,14 @@ impl StepRecv<'_> {
         }
     }
 
+    /// The caller writes tokens to its client as they arrive: pace them while a long prompt waits.
+    fn set_streaming(&self) {
+        #[allow(irrefutable_let_patterns)]
+        if let StepRecv::Driver { pacer, .. } = self {
+            pacer.set_streaming();
+        }
+    }
+
     /// Prefix-cache outcome reported at admission (None: library without the symbol).
     fn prefix(&self) -> Option<ffi::Ds41PrefixInfo> {
         match self {
@@ -2219,12 +2248,8 @@ impl StepRecv<'_> {
                 slice = slice.min(until - now);
             }
             let result = match self {
-                StepRecv::Driver { rx, finished, .. } => {
-                    let result = match rx.recv_timeout(slice) {
-                        Ok(result) => result,
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => Err(-6),
-                    };
+                StepRecv::Driver { rx, finished, pacer, .. } => {
+                    let Ok(result) = pacer.recv_timeout(rx, slice) else { continue };
                     // The driver already reaps failed requests and dropped senders.
                     if result.is_err() {
                         *finished = true;
@@ -2239,8 +2264,8 @@ impl StepRecv<'_> {
                 StepRecv::Scripted { rx, finished, .. } => {
                     let result = match rx.recv_timeout(slice) {
                         Ok(result) => result,
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => Err(-6),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => Err(-6),
                     };
                     if result.is_err() {
                         *finished = true;
@@ -2319,13 +2344,14 @@ impl EngineBackend for EngineDriver {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
     ) -> Result<StepRecv<'a>, i32> {
-        let (rx, prefix) = self.submit_vl_with_prefix(params, prompt_ids, Vec::new())?;
+        let (rx, prefix, pacer) = self.submit_vl_with_prefix(params, prompt_ids, Vec::new())?;
         Ok(StepRecv::Driver {
             driver: self,
             req_id: params.request_id,
             rx,
             finished: false,
             prefix,
+            pacer,
         })
     }
 
@@ -2335,13 +2361,14 @@ impl EngineBackend for EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<StepRecv<'a>, i32> {
-        let (rx, prefix) = self.submit_vl_with_prefix(params, prompt_ids, images)?;
+        let (rx, prefix, pacer) = self.submit_vl_with_prefix(params, prompt_ids, images)?;
         Ok(StepRecv::Driver {
             driver: self,
             req_id: params.request_id,
             rx,
             finished: false,
             prefix,
+            pacer,
         })
     }
 
@@ -3816,6 +3843,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         }
     };
     drop(root);
+    stream.set_streaming();
 
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
     if write_sse_frame(tcp, hdr).is_err() {
@@ -4159,6 +4187,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         }
     };
 
+    stream.set_streaming();
     let msg_id = format!("msg_ds41_{req_id}");
     let input_usage = anthropic_input_usage_fields(prompt_len, cached_prompt_tokens(stream.prefix(), prompt_len));
     let hdr = format!(
@@ -5411,6 +5440,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_pacer(driver: &EngineDriver) -> pace::Pacer {
+        pace::Pacer::new(Arc::clone(&driver.pace), Arc::default())
+    }
+
     use dsml_parser::{parse_dsml_completion, StreamingDsmlParser, ToolCall, ToolParam};
     use encoding1214::{
         encode_messages_1214, ChatMessage, ContentBlock, ASSISTANT_TOKEN, DSML_TOKEN, IMAGE_TOKEN,
@@ -5614,7 +5648,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let driver = EngineDriver::with_coalesce_us(engine, 0);
         assert_eq!(driver.metrics().active_slots, 1);
         let (_tx, rx) = mpsc::sync_channel(1);
-        let stream = StepRecv::Driver { driver: &driver, req_id: 1, rx, finished: false, prefix: None };
+        let stream = StepRecv::Driver { driver: &driver, req_id: 1, rx, finished: false, prefix: None, pacer: test_pacer(&driver) };
         let (server, client) = socket_pair();
         let server = std::cell::RefCell::new(server);
         let client = std::cell::Cell::new(Some(client));
@@ -9532,6 +9566,7 @@ sys.stdout.buffer.write(out.tobytes())
                 images: Vec::new(),
                 reply_rc: reply_tx,
                 tok_tx,
+                reserve: Arc::default(),
                 queued_at: None,
             });
             driver.inbox.pending.store(true, Ordering::Release);
@@ -9542,7 +9577,7 @@ sys.stdout.buffer.write(out.tobytes())
         if let StepRecv::Driver { finished, .. } = &mut first {
             *finished = true; // already cancelled through the inbox
         }
-        let resend = StepRecv::Driver { driver: &driver, req_id: params.request_id, rx: tok_rx, finished: false, prefix: None };
+        let resend = StepRecv::Driver { driver: &driver, req_id: params.request_id, rx: tok_rx, finished: false, prefix: None, pacer: test_pacer(&driver) };
         let r = run_stream_to_completion_with_limits(resend, 20, Duration::from_secs(2), &|| false).unwrap();
         assert_eq!(r.completion_tokens, 4);
         assert!(driver.is_healthy());

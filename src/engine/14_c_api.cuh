@@ -2102,6 +2102,19 @@ ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t requ
     }
 }
 
+ds41_status_t ds41_engine_set_stream_slack(ds41_engine_t* engine, int64_t slack_us) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        engine->slice.slack_set = slack_us >= 0;
+        engine->slice.deadline = std::chrono::steady_clock::now() +
+            std::chrono::microseconds(std::clamp<int64_t>(slack_us, 0, 60000000));
+        return DS41_OK;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
 ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_stats_t* out_stats) {
     if (!engine || !out_stats) return DS41_ERR_INVALID_ARG;
     try {

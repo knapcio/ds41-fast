@@ -53,6 +53,16 @@ inline constexpr uint32_t cuts_after(uint32_t cuts, int layer) noexcept {
 // The suspended state is parked in the tail of d_h4_b_, which is dead between encoder layers.
 // Decode and DSpark use only the first rows of that buffer (<= 96 verify rows, <= 64 x 9 draft rows).
 inline constexpr int kReservedRows = 2048;
+// Rows of any shared row buffer that decode, draft and slot work may write while a chunk is
+// suspended. Live prefill rows past this limit are disjoint from them and stay where they are; only
+// the overlap is parked. Enforced by guards in forward_tokens() and draft_dspark_block().
+inline constexpr int kForeignRows = 640;
+static_assert(kForeignRows >= 64 * 8 && kForeignRows <= kReservedRows);
+// Bytes of a live region [off, off + bytes) of its buffer that foreign work may overwrite.
+inline constexpr size_t overlap_bytes(size_t off, size_t bytes, size_t row_bytes) noexcept {
+    const size_t limit = size_t(kForeignRows) * row_bytes;
+    return off >= limit ? 0u : std::min(bytes, limit - off);
+}
 inline constexpr size_t kH4RowBytes = size_t(kHcMult) * size_t(kHiddenSize) * 2u;
 
 // Upper bound of the saved state for an M-row chunk, identical on every rank.
@@ -80,15 +90,15 @@ inline int env_int(const char* name, int def, int lo, int hi) noexcept {
 }
 
 enum TestBits : int {
-    kTestChecksum = 1, // the parked copy must be untouched by the decode steps in between
-    kTestPoison   = 2, // overwrite scratch that is claimed dead before resuming
+    kTestChecksum = 1, // all live state, parked or left in place, is bitwise unchanged after a resume
+    kTestPoison   = 2, // park everything, overwrite all scratch, restore: finds state missing from the live set
 };
 
 struct Config {
     bool enabled = false;     // DS41_PREFILL_SLICE: off until the TP4 exactness run has passed
-    int gap_ms = 250;         // DS41_PREFILL_SLICE_GAP_MS: target pause of a resident stream
-    int decode_pct = 20;      // DS41_PREFILL_SLICE_DECODE_PCT: decode share with one resident stream
-    int max_turns = 4;        // DS41_PREFILL_SLICE_MAX_TURNS: decode steps between two slices
+    int gap_ms = 250;         // DS41_PREFILL_SLICE_GAP_MS: largest visible pause of a resident stream
+    int grace_ms = 0;         // DS41_PREFILL_SLICE_GRACE_MS: a prompt that finishes within this many ms
+                              // of its start is never interrupted, whatever the gap target says
     int min_rows = 2048;      // DS41_PREFILL_SLICE_MIN_ROWS
     uint32_t force_mask = 0u; // DS41_PREFILL_SLICE_FORCE: fixed mask, also without decoders (tests)
     bool log = false;         // DS41_PREFILL_SLICE_LOG: one line per sliced chunk
@@ -97,8 +107,7 @@ struct Config {
         Config c{};
         c.enabled = env_int("DS41_PREFILL_SLICE", 0, 0, 1) != 0;
         c.gap_ms = env_int("DS41_PREFILL_SLICE_GAP_MS", 250, 60, 5000);
-        c.decode_pct = env_int("DS41_PREFILL_SLICE_DECODE_PCT", 20, 0, 80);
-        c.max_turns = env_int("DS41_PREFILL_SLICE_MAX_TURNS", 4, 1, 32);
+        c.grace_ms = env_int("DS41_PREFILL_SLICE_GRACE_MS", 0, 0, 5000);
         c.min_rows = env_int("DS41_PREFILL_SLICE_MIN_ROWS", 2048, 1025, 1 << 20);
         c.force_mask = uint32_t(env_int("DS41_PREFILL_SLICE_FORCE", 0, 0, int(kCutMaskAll))) & kCutMaskAll;
         c.log = env_int("DS41_PREFILL_SLICE_LOG", 0, 0, 1) != 0;
@@ -110,8 +119,9 @@ struct Config {
 struct CostModel {
     double layer_ms_16k = 55.0; // one encoder layer at 16,384 rows (cold 16K chunk: 1.1 s / 20)
     double tail_ms = 150.0;     // L20..L39 trapezoid plus head of a final chunk
+    double start_ms = 50.0;     // once per prompt: embed and the first Engram read, not overlapped
     double decode_ms = 30.0;
-    double overhead_ms = 8.0;   // fence, save and restore of one suspension
+    double overhead_ms = 3.0;   // fence, park and restart of one suspension
 
     static double blend(double old_v, double v) noexcept { return old_v + 0.3 * (v - old_v); }
     double layer_ms(int rows) const noexcept { return std::max(0.5, layer_ms_16k * double(rows) / 16384.0); }
@@ -125,42 +135,86 @@ struct CostModel {
     void note_tail(double ms) noexcept {
         if (ms > 0.0) tail_ms = std::clamp(blend(tail_ms, std::min(ms, 3.0 * tail_ms)), 5.0, 2000.0);
     }
+    // First slice of a prompt: what it took beyond its layers.
+    void note_start(double ms) noexcept {
+        start_ms = std::clamp(blend(start_ms, std::min(ms, 3.0 * start_ms + 10.0)), 0.0, 500.0);
+    }
+    void note_overhead(double ms) noexcept {
+        if (ms >= 0.0) overhead_ms = std::clamp(blend(overhead_ms, std::min(ms, 20.0)), 0.2, 20.0);
+    }
     void note_decode(double ms) noexcept {
         if (ms > 0.0) decode_ms = std::clamp(blend(decode_ms, std::min(ms, 3.0 * decode_ms)), 2.0, 1000.0);
     }
 };
 
-// Cut mask for the layers [next_layer, 20) of a chunk plus, on a final chunk, its trapezoid. A slice
-// is closed before the layer that would push the resident gap (slice + overhead + the first decode
-// step) past the target. A slice always holds at least one layer.
-inline uint32_t plan_cuts(const Config& cfg, const CostModel& cost, int next_layer, int rows,
-                          bool final_chunk, int decoders) noexcept {
-    if (cfg.force_mask != 0u) return cuts_after(cfg.force_mask, next_layer);
-    if (!cfg.enabled || decoders <= 0 || rows < cfg.min_rows) return 0u;
-    const double layer = cost.layer_ms(rows);
-    const double budget = std::max(layer, double(cfg.gap_ms) - cost.decode_ms - cost.overhead_ms);
-    uint32_t cuts = 0u;
-    double acc = 0.0;
-    for (int l = std::max(0, next_layer); l <= kMaxCutLayer; ++l) {
-        const double next = l < kMaxCutLayer ? layer : (final_chunk ? cost.tail_ms : 0.1 * layer);
-        if (l > next_layer && l >= kMinCutLayer && acc + next > budget) {
-            cuts |= 1u << l;
-            acc = 0.0;
-        }
-        acc += next;
-    }
-    return cuts;
+// ---------------------------------------------------------------------------
+// Verified-token inventory policy.
+//
+// The front end paces each stream from a FIFO of tokens that are already committed, and before every
+// step reports `slack`: the time until the first resident stream would miss its next visible token
+// if no further token were committed. Prefill may use all of that time except what one decode step
+// needs. With enough reserve a chunk is not cut at all and no decode step runs beside it.
+// Idea: verified-token reserve plus deadline slicing, Astra review of 18 December 2026.
+// ---------------------------------------------------------------------------
+
+struct Chunk {
+    int rows = 0;
+    bool first = false; // first chunk of its prompt
+    bool last = false;  // samples the prompt's first token
+    int next_rows = 0;  // rows of the prompt after this chunk
+};
+
+// Shortest advance of a chunk that is suspended before `layer` (0 = not started).
+inline double piece_ms(const CostModel& cost, int layer, const Chunk& k) noexcept {
+    const double l = cost.layer_ms(k.rows);
+    if (layer >= kMaxCutLayer) return k.last ? cost.tail_ms : 0.1 * l;
+    return layer <= 0 ? kMinCutLayer * l + (k.first ? cost.start_ms : 0.0) : l;
+}
+// Everything from `layer` to the prompt's first token.
+inline double remaining_ms(const CostModel& cost, int layer, const Chunk& k) noexcept {
+    double ms = layer <= 0 && k.first ? cost.start_ms : 0.0;
+    ms += double(std::max(0, kMaxCutLayer - std::max(0, layer))) * cost.layer_ms(k.rows);
+    if (!k.last) ms += 20.0 * cost.layer_ms(k.next_rows);
+    return ms + cost.tail_ms;
 }
 
-// Decode steps to run after a prefill slice. The share grows with the number of resident streams.
-// Another waiting prompt gets the shortest possible wait: one step.
-inline int decode_turns(const Config& cfg, const CostModel& cost, double slice_ms, int decoders,
-                        bool others_waiting) noexcept {
-    if (decoders <= 0) return 0;
-    if (others_waiting) return 1;
-    const double share = std::min(0.5, 0.01 * double(cfg.decode_pct + 3 * (std::min(decoders, 11) - 1)));
-    const double n = share / (1.0 - share) * std::max(0.0, slice_ms) / std::max(1.0, cost.decode_ms);
-    return std::clamp(int(n + 0.5), 1, cfg.max_turns);
+// Prefill time available before the decode step that refills the reserve has to start. The last
+// term covers layer and decode jitter plus delivery.
+inline double prefill_budget_ms(const CostModel& cost, double slack_ms) noexcept {
+    return slack_ms - 1.2 * cost.decode_ms - cost.overhead_ms - 16.0;
+}
+
+// True while a short prompt may still run undisturbed (DS41_PREFILL_SLICE_GRACE_MS).
+inline bool in_grace(const Config& cfg, const CostModel& cost, int layer, const Chunk& k,
+                     double since_start_ms) noexcept {
+    return cfg.grace_ms > 0 && since_start_ms + remaining_ms(cost, layer, k) <= double(cfg.grace_ms);
+}
+
+// The single next cut, or 0 when the rest of the chunk fits the budget. Every resume re-plans, so
+// one cut is enough. The slice holds at least one piece.
+inline uint32_t plan_cut(const Config& cfg, const CostModel& cost, int next_layer, const Chunk& k,
+                         int decoders, double slack_ms) noexcept {
+    if (cfg.force_mask != 0u) return cuts_after(cfg.force_mask, next_layer);
+    if (!cfg.enabled || decoders <= 0 || k.rows < cfg.min_rows) return 0u;
+    const double budget = prefill_budget_ms(cost, slack_ms);
+    double acc = piece_ms(cost, next_layer, k);
+    for (int l = next_layer <= 0 ? kMinCutLayer : next_layer + 1; l <= kMaxCutLayer; ++l) {
+        acc += piece_ms(cost, l, k);
+        if (acc > budget) return 1u << l;
+    }
+    return 0u;
+}
+
+// Decode first when not even one piece fits. Two decode-only steps in a row at most: prefill always
+// makes progress, also when decode steps are so slow that the target cannot be met.
+inline bool hold_for_decode(const CostModel& cost, int next_layer, const Chunk& k, double slack_ms,
+                            int held) noexcept {
+    return held < 2 && prefill_budget_ms(cost, slack_ms) < piece_ms(cost, next_layer, k);
+}
+
+// After prefill work with more to come: no decode step now if the next piece still fits before it.
+inline bool defer_decode(const CostModel& cost, int next_layer, const Chunk& k, double slack_ms) noexcept {
+    return prefill_budget_ms(cost, slack_ms) >= piece_ms(cost, next_layer, k);
 }
 
 // One suspendable call on a private stack. Caller and body always run on the same OS thread (the

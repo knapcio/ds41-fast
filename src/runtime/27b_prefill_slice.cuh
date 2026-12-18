@@ -7,9 +7,9 @@
 //   1. Every stream the chunk used is drained and the ring is fault free, so no prefill kernel, band
 //      reduction or Direct-MR credit is in flight. Collective sequence counters are global and
 //      monotonic on every rank; nothing in a chunk depends on their value.
-//   2. Every device byte the remaining layers read that other work may write is copied into the tail
-//      of d_h4_b_ (dead between encoder layers; decode and DSpark use its first rows only).
-//      Per-slot state (SWA ring, compressed pages, carries) is not shared, so it is not copied.
+//   2. Decode, draft and slot work write at most the first kForeignRows rows of a shared buffer. Live
+//      bytes in that range are copied to the tail of d_h4_b_ (dead between encoder layers) and back;
+//      live rows past it, SP-only buffers and per-slot state are disjoint and are not copied.
 //   3. Runtime members that steer kernel dispatch are restored with the bytes.
 // The chunk then continues with the launches it would have issued without the pause.
 // ============================================================================
@@ -72,20 +72,18 @@ bool Ds41Tp4Runtime::prefill_drain_streams(std::string* err_out) {
 // Batch metadata and index-group state. These are independent of the residual layout.
 void Ds41Tp4Runtime::append_prefill_common_live(int M, std::vector<PrefillLiveRegion>& live) const {
     const size_t m = static_cast<size_t>(M);
-    live.push_back({d_slot_ids_, m * sizeof(int32_t)});
-    live.push_back({d_token_ids_, m * sizeof(int32_t)});
-    live.push_back({d_positions_, m * sizeof(int32_t)});
-    live.push_back({d_tap_slot_dst_, m * sizeof(int32_t)});
-    live.push_back({d_cand_count_, m * sizeof(int32_t)});
-    live.push_back({d_comp_topk_n_, m * sizeof(int32_t)});
-    live.push_back({d_comp_topk_, m * kIndexTopK * sizeof(int32_t)});
+    for (int32_t* p : {d_slot_ids_, d_token_ids_, d_positions_, d_tap_slot_dst_, d_cand_count_, d_comp_topk_n_}) {
+        live.push_back({p, m * sizeof(int32_t), p, sizeof(int32_t)});
+    }
+    live.push_back({d_comp_topk_, m * kIndexTopK * sizeof(int32_t), d_comp_topk_, kIndexTopK * sizeof(int32_t)});
     if (d_cqsp64_topk_phys_ != nullptr) {
-        // Both halves of a ping-pong chunk round up separately: at most one extra row.
+        // Both halves of a ping-pong chunk round up separately: at most one extra row. Decode batches
+        // resolve pages into d_topk_phys_, never here (that path needs more than 128 rows).
         const size_t rows = std::min(static_cast<size_t>(cqsp64_topk_phys_cap_), (m + 3u) / 4u + 1u);
-        live.push_back({d_cqsp64_topk_phys_, rows * kIndexTopK * sizeof(int32_t)});
+        live.push_back({d_cqsp64_topk_phys_, rows * kIndexTopK * sizeof(int32_t), d_cqsp64_topk_phys_, 0u});
     }
     if (inline_win_p0_ < 0) {
-        live.push_back({d_batch_win_prev_, m * kSwaWindow * sizeof(int32_t)});
+        live.push_back({d_batch_win_prev_, m * kSwaWindow * sizeof(int32_t), d_batch_win_prev_, kSwaWindow * sizeof(int32_t)});
     }
 }
 
@@ -138,35 +136,51 @@ bool Ds41Tp4Runtime::prefill_slice_point(
 ) {
     namespace ps = ds41::prefill_slice;
     if (!prefill_drain_streams(err_out)) return false;
+    const auto t_drained = std::chrono::steady_clock::now();
 
+    const bool verify = (prefill_slice_test_ & ps::kTestChecksum) != 0;
+    const bool poison = (prefill_slice_test_ & ps::kTestPoison) != 0;
     uint8_t* const park = reinterpret_cast<uint8_t*>(d_h4_b_) + static_cast<size_t>(ps::kReservedRows) * ps::kH4RowBytes;
     const size_t cap = static_cast<size_t>(cfg_.max_batch_tokens - ps::kReservedRows) * ps::kH4RowBytes;
-    size_t used = 0u;
-    for (const auto& r : live) {
-        if (used + r.bytes > cap) {
-            if (err_out) *err_out = "prefill slice state exceeds its parking area";
-            return false;
+    auto overlap = [&](const PrefillLiveRegion& r) -> size_t {
+        if (poison) return r.bytes;
+        return ps::overlap_bytes(static_cast<size_t>(static_cast<const uint8_t*>(r.ptr) - static_cast<const uint8_t*>(r.base)),
+                                 r.bytes, r.row_bytes);
+    };
+    auto copy_overlap = [&](bool save) -> bool {
+        size_t used = 0u;
+        for (const auto& r : live) {
+            const size_t n = overlap(r);
+            if (n == 0u) continue;
+            if (used + n > cap) {
+                if (err_out) *err_out = "prefill slice state exceeds its parking area";
+                return false;
+            }
+            if (!check_cuda(cudaMemcpyAsync(save ? park + used : r.ptr, save ? r.ptr : park + used, n,
+                                            cudaMemcpyDeviceToDevice, stream_),
+                            save ? "park prefill slice" : "restore prefill slice", err_out)) return false;
+            used = (used + n + 255u) & ~size_t(255u);
         }
-        if (r.bytes != 0u && !check_cuda(cudaMemcpyAsync(park + used, r.ptr, r.bytes, cudaMemcpyDeviceToDevice, stream_),
-                                         "park prefill slice", err_out)) return false;
-        used = (used + r.bytes + 255u) & ~size_t(255u);
-    }
+        return true;
+    };
     auto checksum = [&](unsigned long long& sum) {
         sum = 0ULL;
         if (!d_slice_sum_ && !check_cuda(cudaMalloc(&d_slice_sum_, sizeof(*d_slice_sum_)), "slice checksum", err_out))
             return false;
         (void)cudaMemsetAsync(d_slice_sum_, 0, sizeof(*d_slice_sum_), stream_);
-        rt_prefill_slice_sum_kernel<<<96, 256, 0, stream_>>>(
-            reinterpret_cast<const uint32_t*>(park), used / 4u, 0ULL, d_slice_sum_);
+        uint64_t salt = 1u;
+        for (const auto& r : live) {
+            rt_prefill_slice_sum_kernel<<<96, 256, 0, stream_>>>(
+                static_cast<const uint32_t*>(r.ptr), r.bytes / 4u, (salt++) << 40, d_slice_sum_);
+        }
         return check_cuda(cudaMemcpyAsync(&sum, d_slice_sum_, sizeof(sum), cudaMemcpyDeviceToHost, stream_),
                           "D2H slice checksum", err_out) &&
                check_cuda(cudaStreamSynchronize(stream_), "sync slice checksum", err_out);
     };
     unsigned long long before = 0ULL, after = 0ULL;
-    const bool verify = (prefill_slice_test_ & ps::kTestChecksum) != 0;
     if (verify && !checksum(before)) return false;
     // The copies must be complete before decode launches on the aux and side streams.
-    if (!check_cuda(cudaStreamSynchronize(stream_), "sync prefill slice", err_out)) return false;
+    if (!copy_overlap(true) || !check_cuda(cudaStreamSynchronize(stream_), "sync prefill slice", err_out)) return false;
 
     // Members that other work overwrites and the remaining encoder layers read.
     const int   s_inline_p0    = inline_win_p0_;
@@ -185,7 +199,11 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     vis_chunk_active_ = false;
     reset_w2_l2_pin_limit();
 
+    prefill_parked_ = true;
+    const double park_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_drained).count();
     const bool go = prefill_slice_yield_(layer);
+    const auto t_resumed = std::chrono::steady_clock::now();
+    prefill_parked_ = false;
 
     inline_win_p0_             = s_inline_p0;
     vis_chunk_active_          = s_vis_active;
@@ -213,21 +231,18 @@ bool Ds41Tp4Runtime::prefill_slice_point(
         if (err_out) *err_out = "speculative KV state changed across a prefill slice";
         return false;
     }
+    if (poison) poison_prefill_dead_scratch(M);
+    if (!copy_overlap(false)) return false;
     if (verify) {
         if (!checksum(after)) return false;
         if (before != after) {
-            if (err_out) *err_out = "parked prefill state was overwritten while suspended";
+            if (err_out) *err_out = "live prefill state changed while suspended";
             return false;
         }
     }
-    if ((prefill_slice_test_ & ps::kTestPoison) != 0) poison_prefill_dead_scratch(M);
-    used = 0u;
-    for (const auto& r : live) {
-        if (r.bytes != 0u && !check_cuda(cudaMemcpyAsync(r.ptr, park + used, r.bytes, cudaMemcpyDeviceToDevice, stream_),
-                                         "restore prefill slice", err_out)) return false;
-        used = (used + r.bytes + 255u) & ~size_t(255u);
-    }
     if (s_l2_pin > 0u) ensure_w2_l2_pin_limit(s_l2_pin); // cache hint only
+    prefill_park_ms_ = park_ms +
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_resumed).count();
     return check_cuda(cudaGetLastError(), "prefill_slice_point", err_out);
 }
 

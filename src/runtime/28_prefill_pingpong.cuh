@@ -2236,16 +2236,17 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                               static_cast<size_t>(cfg_.max_batch_tokens + 3) / 4u) * H * sizeof(__nv_bfloat16);
             std::vector<PrefillLiveRegion> live;
             for (const MbView* mb : {&mbA, &mbB}) {
-                live.push_back({mb->h4_a, static_cast<size_t>(mb->m_sp) * kHcMult * H * sizeof(__nv_bfloat16)});
+                live.push_back({mb->h4_a, static_cast<size_t>(mb->m_sp) * kHcMult * H * sizeof(__nv_bfloat16),
+                                d_h4_a_, ds41::prefill_slice::kH4RowBytes});
             }
-            live.push_back({d_pre_mix_a_, m * kHcMult * sizeof(float)});
-            live.push_back({d_pre_mix_b_, m * kHcMult * sizeof(float)});
-            live.push_back({d_hc_mixes_, m * 24u * sizeof(float)});
-            live.push_back({d_hc_post_, m * kHcMult * sizeof(float)});
-            live.push_back({d_hc_comb_, m * 16u * sizeof(float)});
-            live.push_back({d_mhc_rsqrt_, m * sizeof(float)});
-            live.push_back({d_sub_out_bf16_, sub_bytes});
-            live.push_back({d_sub_out_band_bf16_, sub_bytes});
+            live.push_back({d_pre_mix_a_, m * kHcMult * sizeof(float), d_pre_mix_a_, kHcMult * sizeof(float)});
+            live.push_back({d_pre_mix_b_, m * kHcMult * sizeof(float), d_pre_mix_b_, kHcMult * sizeof(float)});
+            live.push_back({d_hc_mixes_, m * 24u * sizeof(float), d_hc_mixes_, 24u * sizeof(float)});
+            live.push_back({d_hc_post_, m * kHcMult * sizeof(float), d_hc_post_, kHcMult * sizeof(float)});
+            live.push_back({d_hc_comb_, m * 16u * sizeof(float), d_hc_comb_, 16u * sizeof(float)});
+            live.push_back({d_mhc_rsqrt_, m * sizeof(float), d_mhc_rsqrt_, sizeof(float)});
+            live.push_back({d_sub_out_bf16_, sub_bytes, d_sub_out_bf16_, 0u});           // SP only
+            live.push_back({d_sub_out_band_bf16_, sub_bytes, d_sub_out_band_bf16_, 0u}); // SP only
             append_prefill_common_live(M, live);
             if (!prefill_slice_point(L, M, live, err_out)) return false;
             p21b_hilo_cached_src = nullptr; // shared weight scratch: split the next hc_fn again

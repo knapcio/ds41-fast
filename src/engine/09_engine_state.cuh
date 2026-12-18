@@ -26,9 +26,18 @@ struct PrefillSliceRun {
     uint64_t request_id = 0u;
     bool final_chunk = false;
     bool cold_chunk = false;
-    int turns_owed = 0; // decode-only steps before the next prefill work
+    int next_rows = 0;  // prompt rows after this chunk
+    int held = 0;       // consecutive decode-only steps while prefill work waits
     int slices = 0;
-    int turns = 0;
+    int decode_steps = 0;
+    double park_ms = 0.0;
+    // ds41_engine_set_stream_slack(): valid for one step. Without it the engine assumes that every
+    // committed token was sent at once.
+    bool slack_set = false;
+    std::chrono::steady_clock::time_point deadline{};
+    std::chrono::steady_clock::time_point last_decode{};
+    uint64_t prompt_id = 0u; // prompt whose prefill started last, and when
+    std::chrono::steady_clock::time_point prompt_t0{};
     double max_slice_ms = 0.0;
     double sum_slice_ms = 0.0;
 

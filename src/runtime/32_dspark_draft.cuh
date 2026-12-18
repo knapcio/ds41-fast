@@ -179,6 +179,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         B, K, use_causal_refiner, short_blk, cfg_.max_batch_tokens);
     const int n_base = use_causal_refiner ? kDsparkBlockSize : K;
     const int M_d = B * blk;
+    if (!prefill_slice_rows_ok(M_d, err_out)) return false;
     if (h_dspark_stamps_) {
         dspark_profile_.batch = B;
         dspark_profile_.blk = blk;

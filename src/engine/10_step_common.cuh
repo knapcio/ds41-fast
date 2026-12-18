@@ -530,7 +530,6 @@ inline SliceStep drive_prefill_slice_locked(ds41_engine_t* engine, bool start) {
 // Shutdown or fault: unwind a suspended chunk locally. It issues no collective.
 inline void abandon_prefill_slice_locked(ds41_engine_t* engine) noexcept {
     auto& s = engine->slice;
-    s.turns_owed = 0;
     if (!s.active()) return;
     s.co.abort();
     engine->tp4_runtime.set_prefill_slice(nullptr, nullptr);

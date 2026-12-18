@@ -1,0 +1,443 @@
+//! Paced delivery of committed tokens while a long prompt is waiting for its first token.
+//!
+//! The engine commits tokens in bursts. While a long prefill runs, it commits few, so a stream that
+//! sent everything at once would then stall. With `DS41_PREFILL_SLICE=1` each streaming handler keeps
+//! the tokens it has received in a FIFO and releases them evenly, and the driver tells the engine how
+//! long those reserves last. When no long prompt is waiting, batches pass straight through.
+//!
+//! The FIFO sits before detokenization, so the stop filter, tool-call streaming and finish handling
+//! see the same token sequence as without pacing, only in different batches.
+
+use crate::{ffi, StepBatch, StepResult};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// A reserve above about four tokens is spread over this horizon instead of the slowest cadence.
+const SPREAD_US: u64 = 1_000_000;
+const MIN_INTERVAL_US: u64 = 5_000;
+/// Safety valve, far above any reserve a prefill can build.
+const MAX_HELD: usize = 256;
+/// Non-streaming requests show no cadence; they keep about one decode step per prefill chunk.
+const HIDDEN_GAP_US: u64 = 1_100_000;
+
+/// Shared by the driver and all handlers.
+pub struct Hub {
+    epoch: Instant,
+    enabled: bool,
+    gap_us: u64,
+    min_rows: usize,
+    /// Admitted long prompts that have not produced a token yet.
+    waiting: AtomicU32,
+}
+
+impl Hub {
+    pub fn new(enabled: bool, gap_ms: u64, min_rows: usize) -> Arc<Self> {
+        Arc::new(Self {
+            // Never hand out 0: it means "nothing released yet".
+            epoch: Instant::now() - Duration::from_micros(1),
+            enabled,
+            gap_us: gap_ms.clamp(60, 5_000) * 1_000,
+            min_rows,
+            waiting: AtomicU32::new(0),
+        })
+    }
+
+    /// `DS41_STREAM_PACE` overrides; by default pacing follows `DS41_PREFILL_SLICE`.
+    pub fn from_env() -> Arc<Self> {
+        let get = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let enabled = get("DS41_STREAM_PACE").or_else(|| get("DS41_PREFILL_SLICE")).unwrap_or(0) != 0;
+        Self::new(
+            enabled,
+            get("DS41_PREFILL_SLICE_GAP_MS").unwrap_or(250),
+            get("DS41_PREFILL_SLICE_MIN_ROWS").unwrap_or(2048).max(1025) as usize,
+        )
+    }
+
+    fn now_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64
+    }
+
+    fn active(&self) -> bool {
+        self.enabled && self.waiting.load(Ordering::Acquire) > 0
+    }
+
+    /// Time between two releases with `held` tokens in reserve. 10% of the gap covers delivery.
+    fn interval_us(&self, held: u32) -> u64 {
+        (SPREAD_US / u64::from(held.max(1))).clamp(MIN_INTERVAL_US, self.gap_us / 10 * 9)
+    }
+}
+
+/// Reserve of one stream. Written by its handler, read by the driver.
+#[derive(Default)]
+pub struct Reserve {
+    held: AtomicU32,
+    last_release_us: AtomicU64,
+    streaming: AtomicBool,
+}
+
+impl Reserve {
+    /// When the client would miss its next token if nothing more were committed.
+    fn deadline_us(&self, hub: &Hub, last_commit_us: u64) -> u64 {
+        if !self.streaming.load(Ordering::Acquire) {
+            return last_commit_us + HIDDEN_GAP_US;
+        }
+        let held = self.held.load(Ordering::Acquire).min(MAX_HELD as u32);
+        let mut t = match self.last_release_us.load(Ordering::Acquire) {
+            0 => last_commit_us,
+            t => t,
+        };
+        for n in 1..=held {
+            t += hub.interval_us(n);
+        }
+        t + hub.gap_us
+    }
+}
+
+struct Tracked {
+    reserve: Arc<Reserve>,
+    long: bool,
+    last_commit_us: u64, // 0 until the first token
+}
+
+/// Driver-side bookkeeping, owned by the driver thread.
+pub struct Ledger {
+    hub: Arc<Hub>,
+    streams: HashMap<u64, Tracked>,
+}
+
+impl Ledger {
+    pub fn new(hub: Arc<Hub>) -> Self {
+        Self { hub, streams: HashMap::new() }
+    }
+
+    pub fn admitted(&mut self, req_id: u64, reserve: Arc<Reserve>, uncached_tokens: usize) {
+        if !self.hub.enabled {
+            return;
+        }
+        let long = uncached_tokens >= self.hub.min_rows;
+        if long {
+            self.hub.waiting.fetch_add(1, Ordering::AcqRel);
+        }
+        self.streams.insert(req_id, Tracked { reserve, long, last_commit_us: 0 });
+    }
+
+    /// Tokens of `req_id` are about to be sent to its handler.
+    pub fn committed(&mut self, req_id: u64, tokens: usize) {
+        let now = if self.hub.enabled { self.hub.now_us() } else { return };
+        if let Some(s) = self.streams.get_mut(&req_id) {
+            if std::mem::take(&mut s.long) {
+                self.hub.waiting.fetch_sub(1, Ordering::AcqRel);
+            }
+            s.last_commit_us = now;
+            s.reserve.held.fetch_add(tokens as u32, Ordering::AcqRel);
+        }
+    }
+
+    /// Drops every stream the driver no longer serves (finished, cancelled, disconnected).
+    pub fn retain(&mut self, live: impl Fn(u64) -> bool) {
+        let hub = &self.hub;
+        self.streams.retain(|id, s| {
+            let keep = live(*id);
+            if !keep && s.long {
+                hub.waiting.fetch_sub(1, Ordering::AcqRel);
+            }
+            keep
+        });
+    }
+
+    /// Microseconds until the first decoding stream runs dry. `None`: no long prompt is waiting, or
+    /// nobody is decoding.
+    pub fn slack_us(&self) -> Option<i64> {
+        if !self.hub.active() {
+            return None;
+        }
+        let first = self
+            .streams
+            .values()
+            .filter(|s| s.last_commit_us != 0)
+            .map(|s| s.reserve.deadline_us(&self.hub, s.last_commit_us))
+            .min()?;
+        Some(first.saturating_sub(self.hub.now_us()) as i64)
+    }
+}
+
+/// Handler side: sits between the driver's channel and the detokenizer.
+pub struct Pacer {
+    hub: Arc<Hub>,
+    reserve: Arc<Reserve>,
+    fifo: VecDeque<ffi::Ds41StepToken>,
+    /// Error or disconnect seen behind tokens that are still held.
+    end: Option<i32>,
+}
+
+impl Pacer {
+    pub fn new(hub: Arc<Hub>, reserve: Arc<Reserve>) -> Self {
+        Self { hub, reserve, fifo: VecDeque::new(), end: None }
+    }
+
+    /// The handler streams to its client.
+    pub fn set_streaming(&self) {
+        self.reserve.streaming.store(true, Ordering::Release);
+    }
+
+    fn released(&self, n: usize) {
+        self.reserve.held.fetch_sub(n as u32, Ordering::AcqRel);
+        self.reserve.last_release_us.store(self.hub.now_us(), Ordering::Release);
+    }
+
+    fn release(&mut self, n: usize) -> StepBatch {
+        self.released(n);
+        if n == 1 {
+            return StepBatch::from_slice(&[self.fifo.pop_front().unwrap_or_default()]);
+        }
+        let out: Vec<_> = self.fifo.drain(..n).collect();
+        StepBatch::from_slice(&out)
+    }
+
+    /// Like `Receiver::recv_timeout`, with a closed channel reported as error -6 after the last
+    /// held token.
+    pub fn recv_timeout(&mut self, rx: &Receiver<StepResult>, timeout: Duration) -> Result<StepResult, RecvTimeoutError> {
+        if !self.hub.enabled || !self.reserve.streaming.load(Ordering::Acquire) {
+            return rx.recv_timeout(timeout).or_else(|e| match e {
+                RecvTimeoutError::Timeout => Err(e),
+                RecvTimeoutError::Disconnected => Ok(Err(-6)),
+            });
+        }
+        let until = Instant::now() + timeout;
+        loop {
+            if self.fifo.is_empty() {
+                if let Some(rc) = self.end.take() {
+                    return Ok(Err(rc));
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(left) {
+                    Ok(Ok(batch)) if !self.hub.active() => {
+                        self.released(batch.len());
+                        return Ok(Ok(batch));
+                    }
+                    Ok(Ok(batch)) => self.fifo.extend(batch.iter().copied()),
+                    Ok(Err(rc)) => return Ok(Err(rc)),
+                    Err(RecvTimeoutError::Timeout) => return Err(RecvTimeoutError::Timeout),
+                    Err(RecvTimeoutError::Disconnected) => return Ok(Err(-6)),
+                }
+                if self.fifo.is_empty() {
+                    return Ok(Ok(StepBatch::from_slice(&[])));
+                }
+            }
+            while self.end.is_none() {
+                match rx.try_recv() {
+                    Ok(Ok(batch)) => self.fifo.extend(batch.iter().copied()),
+                    Ok(Err(rc)) => self.end = Some(rc),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        // Normal after a finish token; otherwise a truncated stream.
+                        let finished = self.fifo.back().is_some_and(|t| t.is_finished != 0);
+                        if finished {
+                            break;
+                        }
+                        self.end = Some(-6);
+                    }
+                }
+            }
+            let n = self.fifo.len();
+            let last = self.fifo.back().copied().unwrap_or_default();
+            if last.is_finished != 0 && last.finish_reason == 3 && n > 1 {
+                return Ok(Ok(self.release(n - 1))); // the caller turns a cancel marker into an error
+            }
+            if last.is_finished != 0 || self.end.is_some() || !self.hub.active() || n > MAX_HELD {
+                return Ok(Ok(self.release(n)));
+            }
+            let now = self.hub.now_us();
+            let due = match self.reserve.last_release_us.load(Ordering::Acquire) {
+                0 => now,
+                t => t + self.hub.interval_us(n as u32),
+            };
+            if now >= due {
+                return Ok(Ok(self.release(1)));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            match rx.recv_timeout(left.min(Duration::from_micros(due - now))) {
+                Ok(Ok(batch)) => self.fifo.extend(batch.iter().copied()),
+                Ok(Err(rc)) => self.end = Some(rc),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => self.end = Some(-6),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{sync_channel, SyncSender};
+
+    fn tok(id: i32, fin: u8, reason: u8) -> ffi::Ds41StepToken {
+        ffi::Ds41StepToken { request_id: 1, token_id: id, is_finished: fin, finish_reason: reason, ..Default::default() }
+    }
+
+    struct Rig {
+        hub: Arc<Hub>,
+        ledger: Ledger,
+        tx: Option<SyncSender<StepResult>>,
+        rx: Receiver<StepResult>,
+        pacer: Pacer,
+    }
+
+    fn rig(enabled: bool, long_waiting: bool) -> Rig {
+        let hub = Hub::new(enabled, 100, 2048);
+        let mut ledger = Ledger::new(Arc::clone(&hub));
+        let reserve = Arc::new(Reserve::default());
+        ledger.admitted(1, Arc::clone(&reserve), 10);
+        if long_waiting {
+            ledger.admitted(2, Arc::new(Reserve::default()), 50_000);
+        }
+        let (tx, rx) = sync_channel(64);
+        let pacer = Pacer::new(Arc::clone(&hub), reserve);
+        pacer.set_streaming();
+        Rig { hub, ledger, tx: Some(tx), rx, pacer }
+    }
+
+    impl Rig {
+        fn send(&mut self, toks: &[ffi::Ds41StepToken]) {
+            self.ledger.committed(1, toks.len());
+            self.tx.as_ref().unwrap().send(Ok(StepBatch::from_slice(toks))).unwrap();
+        }
+        fn next(&mut self) -> Vec<i32> {
+            let b = self.pacer.recv_timeout(&self.rx, Duration::from_secs(5)).unwrap().unwrap();
+            b.iter().map(|t| t.token_id).collect()
+        }
+    }
+
+    #[test]
+    fn passes_batches_through_when_no_long_prompt_waits() {
+        for enabled in [false, true] {
+            let mut r = rig(enabled, false);
+            let t0 = Instant::now();
+            for k in 0..20 {
+                let b: Vec<_> = (0..5).map(|i| tok(k * 5 + i, 0, 0)).collect();
+                r.send(&b);
+                assert_eq!(r.next().len(), 5, "batches must not be split");
+            }
+            assert!(t0.elapsed() < Duration::from_millis(60), "{:?}", t0.elapsed());
+            assert_eq!(r.ledger.slack_us(), None);
+            assert_eq!(r.pacer.reserve.held.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn releases_evenly_and_in_order_under_pressure() {
+        let mut r = rig(true, true);
+        r.send(&(0..6).map(|i| tok(i, 0, 0)).collect::<Vec<_>>());
+        assert_eq!(r.next(), [0], "the first token is never delayed");
+        let (mut got, mut gaps, mut last) = (vec![0], vec![], Instant::now());
+        for _ in 0..5 {
+            got.extend(r.next());
+            gaps.push(last.elapsed());
+            last = Instant::now();
+        }
+        assert_eq!(got, [0, 1, 2, 3, 4, 5]);
+        assert!(gaps.iter().all(|g| *g >= Duration::from_millis(80) && *g < Duration::from_millis(140)), "{gaps:?}");
+    }
+
+    #[test]
+    fn slack_covers_the_whole_reserve() {
+        let mut r = rig(true, true);
+        assert_eq!(r.ledger.slack_us(), None, "nobody decodes yet");
+        r.send(&[tok(0, 0, 0)]);
+        r.next();
+        let empty = r.ledger.slack_us().unwrap();
+        assert!((80_000..=100_000).contains(&empty), "{empty}");
+        r.send(&(1..5).map(|i| tok(i, 0, 0)).collect::<Vec<_>>());
+        let four = r.ledger.slack_us().unwrap();
+        assert!((420_000..=460_000).contains(&four), "4 x 90 ms + 100 ms, got {four}");
+        // A large reserve is spread out: it never releases slower than the target, nor all at once.
+        r.send(&(5..45).map(|i| tok(i, 0, 0)).collect::<Vec<_>>());
+        let many = r.ledger.slack_us().unwrap();
+        assert!(many > 1_500_000 && many < 5_000_000, "{many}");
+        assert_eq!(r.hub.interval_us(1), 90_000);
+        assert!(r.hub.interval_us(44) < 25_000);
+    }
+
+    #[test]
+    fn non_streaming_requests_only_ask_for_a_slow_cadence() {
+        let hub = Hub::new(true, 250, 2048);
+        let mut l = Ledger::new(Arc::clone(&hub));
+        l.admitted(1, Arc::new(Reserve::default()), 10);
+        l.admitted(2, Arc::new(Reserve::default()), 9_000);
+        l.committed(1, 3);
+        let s = l.slack_us().unwrap();
+        assert!(s > 1_000_000 && s <= 1_100_000, "{s}");
+    }
+
+    #[test]
+    fn flushes_when_the_long_prompt_starts_or_leaves() {
+        for cancelled in [false, true] {
+            let mut r = rig(true, true);
+            r.send(&(0..6).map(|i| tok(i, 0, 0)).collect::<Vec<_>>());
+            assert_eq!(r.next(), [0]);
+            if cancelled {
+                r.ledger.retain(|id| id == 1);
+            } else {
+                r.ledger.committed(2, 1);
+            }
+            let t0 = Instant::now();
+            assert_eq!(r.next(), [1, 2, 3, 4, 5]);
+            assert!(t0.elapsed() < Duration::from_millis(20));
+            assert_eq!(r.hub.waiting.load(Ordering::Acquire), 0);
+            r.ledger.retain(|_| false);
+            assert_eq!(r.hub.waiting.load(Ordering::Acquire), 0, "counted once");
+        }
+    }
+
+    #[test]
+    fn finish_cancel_and_errors_flush_without_losing_tokens() {
+        // Finish: everything at once, finish token last.
+        let mut r = rig(true, true);
+        r.send(&[tok(0, 0, 0), tok(1, 0, 0), tok(2, 0, 0)]);
+        assert_eq!(r.next(), [0]);
+        r.send(&[tok(3, 0, 0), tok(4, 1, 1)]);
+        r.tx = None;
+        assert_eq!(r.next(), [1, 2, 3, 4]);
+        // Cancel marker: the tokens before it are delivered in a batch of their own.
+        let mut r = rig(true, true);
+        r.send(&[tok(0, 0, 0), tok(1, 0, 0), tok(2, 0, 0)]);
+        assert_eq!(r.next(), [0]);
+        r.send(&[tok(1, 1, 3)]);
+        assert_eq!(r.next(), [1, 2]);
+        let b = r.pacer.recv_timeout(&r.rx, Duration::from_secs(1)).unwrap().unwrap();
+        assert_eq!((b.len(), b[0].finish_reason), (1, 3));
+        // Engine error and a dropped channel: held tokens first, then the error.
+        for err in [Some(-3), None] {
+            let mut r = rig(true, true);
+            r.send(&[tok(0, 0, 0), tok(1, 0, 0), tok(2, 0, 0)]);
+            assert_eq!(r.next(), [0]);
+            if let Some(rc) = err {
+                r.tx.as_ref().unwrap().send(Err(rc)).unwrap();
+            }
+            r.tx = None;
+            assert_eq!(r.next(), [1, 2]);
+            let end = r.pacer.recv_timeout(&r.rx, Duration::from_secs(1)).unwrap();
+            assert_eq!(end.err(), Some(err.unwrap_or(-6)));
+        }
+    }
+
+    #[test]
+    fn honours_the_caller_timeout_while_tokens_are_held() {
+        let mut r = rig(true, true);
+        r.send(&[tok(0, 0, 0), tok(1, 0, 0)]);
+        assert_eq!(r.next(), [0]);
+        let t0 = Instant::now();
+        assert!(matches!(
+            r.pacer.recv_timeout(&r.rx, Duration::from_millis(20)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        assert!(t0.elapsed() < Duration::from_millis(60));
+        assert_eq!(r.next(), [1]);
+    }
+}

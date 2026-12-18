@@ -186,6 +186,7 @@ type FnStep = unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut 
 type FnHealth = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
 type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo) -> i32;
+type FnSetStreamSlack = unsafe extern "C" fn(*mut c_void, i64) -> i32;
 type FnPrefixStats = unsafe extern "C" fn(*const c_void, *mut Ds41PrefixStats) -> i32;
 
 // `ds41_prefix_info_t::kind` values (documented here; the frontend only reads reused_tokens).
@@ -294,6 +295,7 @@ pub struct LoadedEngine {
     // Optional (resolved with dlsym, absent in older libraries).
     fn_prefix_info: Option<FnPrefixInfo>,
     fn_prefix_stats: Option<FnPrefixStats>,
+    fn_set_stream_slack: Option<FnSetStreamSlack>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
     _pack_path: Option<CString>,
     _peers: Option<CString>,
@@ -396,6 +398,9 @@ impl LoadedEngine {
             let fn_prefix_stats: Option<FnPrefixStats> =
                 sym("ds41_engine_prefix_stats").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixStats>(p));
 
+            let fn_set_stream_slack: Option<FnSetStreamSlack> =
+                sym("ds41_engine_set_stream_slack").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetStreamSlack>(p));
+
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
                 rank: load_cfg.rank,
@@ -469,6 +474,7 @@ impl LoadedEngine {
                 fn_metrics,
                 fn_prefix_info,
                 fn_prefix_stats,
+                fn_set_stream_slack,
                 _pack_path: c_pack,
                 _peers: c_peers,
                 _verbs: c_verbs,
@@ -544,6 +550,13 @@ impl LoadedEngine {
         let mut st = Ds41PrefixStats::default();
         let rc = unsafe { f(self.eng, &mut st) };
         (rc == DS41_OK).then_some(st)
+    }
+
+    /// Time until the first client stream runs out of committed tokens; applies to the next `step`.
+    pub fn set_stream_slack(&self, slack_us: i64) {
+        if let Some(f) = self.fn_set_stream_slack {
+            unsafe { f(self.eng, slack_us) };
+        }
     }
 
     pub fn metrics(&self) -> Ds41Metrics {
