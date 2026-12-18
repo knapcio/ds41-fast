@@ -136,6 +136,19 @@ int main(int argc, char** argv) {
     const EndState a0 = run(rig, {P}, "alpha 0");
     require_path(rig, true, "alpha 0");
     report("alpha 0 vs no GLP", diff(stock, a0), stock, a0, 1);
+    // The split W2 kernel with one barrier per ticket release (default) and with two. The profile
+    // lines on stderr (w2_one_fence_bands) show that the default run really used the new kernel.
+    set_glp(rig, nullptr);
+    setenv("DS41_PP_PROFILE", "1", 1);
+    const EndState fence1 = run(rig, {P}, "W2 one fence");
+    require_path(rig, true, "W2 one fence");
+    setenv("DS41_W2_ONE_FENCE", "0", 1);
+    const EndState fence2 = run(rig, {P}, "W2 two fences");
+    require_path(rig, true, "W2 two fences");
+    unsetenv("DS41_W2_ONE_FENCE");
+    unsetenv("DS41_PP_PROFILE");
+    report("W2 one fence vs two", diff(fence1, fence2), fence1, fence2, 1);
+    report("W2 two fences vs default run", diff(stock, fence2), stock, fence2, 1);
     const EndState stock_cut = run_sliced(rig, P, "no GLP, sliced");
     require_path(rig, true, "no GLP, sliced");
     report("sliced vs whole, no GLP", diff(stock, stock_cut), stock, stock_cut, 1);
