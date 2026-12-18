@@ -1,10 +1,52 @@
 # Changelog
 
-## v0.7.9 — unreleased
+## v0.7.9 — 2026-12-18
 
-Faster single-stream decode: L2 prefetch in every decode wait window.
+Correctness fixes for prefill and prefix caching, +13–18% aggregate decode when requests do not start together, a prefix cache that survives cancels and side requests, and L2 prefetch in the decode wait windows.
 
-**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+**We recommend that everyone on v0.6.0–v0.7.8 updates.** No repacking is needed. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes; a node with another version is refused at startup. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Correctness
+
+- **Some tokens could be prefilled without their Engram vector (v0.6.0–v0.7.8).** For certain prefill chunk sizes, a few tokens that repeat an earlier 4-gram got an all-zero Engram vector at layers 1 and 14 instead of their own. Cold prefills were affected as well as cached, resumed and grouped ones, with default settings and without any error.
+  - **Cause:** Engram rows are projected in blocks of 2,048, and in parallel prefill each rank loads only its own quarter of the chunk. If a rank owned at most 8 rows of a block, the 4-gram deduplication could copy a repeated row from a position that belongs to another rank, which is zero on this one.
+  - **How often:** only prefill chunks of more than 1,024 rows, and under 1% of the sizes up to 16,384 (for example 2,717–2,728 or 8,173–8,188 rows; the exact set depends on the prefill mode). Within such a chunk, at most 8 rows per block and rank are exposed, and only if they repeat an earlier 4-gram. For evenly spread prompt lengths we estimate 0.3–0.6% of prefills. Real traffic was not measured.
+  - **Effect:** the affected tokens miss one input at two layers, so the output can differ from a correct prefill. We have seen changed outputs, not failures, and did not measure the effect on quality.
+  - **Evidence:** traced on four nodes, in builds whose code on this path equals v0.7.8. That v0.6.0–v0.7.7 have the same fault follows from their code and from the host model of the planner, not from runs of those versions.
+  - **Fix:** a block that contains rows of other ranks is no longer deduplicated. `test_engram_sp_dedup_host` checks every chunk size from 1,025 to 16,384. Until you can update, `DS41_ENGRAM_DEDUP_P24D=0` avoids the fault.
+- **Short follow-up turns could differ from a cold prefill (prefix caching, default since v0.7.6, opt-in before).** A continuation of at most 1,024 new rows after a cached prefix ran the small-batch kernels, while a cold prefill computes the same rows in a larger chunk with other kernels. The results are not bit-identical, so the `0-ULP` claim for prefix caching did not hold for such turns. A cached checkpoint is now continued only if every recomputed row runs in the same kernel class as in a cold prefill, with at least 4,096 rows per chunk. Anything shorter goes to prefix resume, or to a cold prefill below about 5.1K tokens.
+  - **Cost:** a short turn at 30–100K tokens of context takes about 0.3–0.6&nbsp;s longer to its first token than before. Sending the identical prompt again still reuses the whole prefix.
+  - The 4,096-row minimum is a precaution, separate from the Engram fix. See the [exactness rule](docs/running.md#exactness-rule).
+
+<!-- TODO(release decision): drop this item if the layer-20 input-norm fix goes in -->
+- **Known limitation: cached and cold prefill can round differently without a GLP vector.** With the default configuration, the ping-pong and single-batch prefill paths compute the input norm of layer 20 with different kernels. A cached continuation can therefore differ in the last bits from a cold prefill of the same prompt, and a long generation can diverge. This is rounding, not wrong data. We claim identical cached and cold output only with a GLP vector loaded. `DS41_PREFIX_PARK=0` avoids it. See [running.md](docs/running.md#known-limitation-without-a-glp-vector).
+
+### Concurrent Decode
+
+- **No draft limit for requests ahead of their peers:** `DS41_B18_LEAD_CUTOFF=0` and `DS41_B18_STRAGGLER_FLOOR=1` are now the built-in defaults (were `16` and `0.02`). The old rule gave no drafts to a request more than 16 tokens ahead of another one with a similar `max_tokens`, which is most requests when they do not start together.
+
+Two A/B pairs on 4 nodes, T=0, requests starting 0.7&nbsp;s apart, production configuration with a GLP vector:
+
+| Concurrent requests | Before | v0.7.9 defaults | Change |
+| ---: | ---: | ---: | ---: |
+| 2 | 111.8&nbsp;tok/s | 127.7&nbsp;tok/s | +14% |
+| 4 | 148.0&nbsp;tok/s | 174.7&nbsp;tok/s | +18% |
+| 8 | 197.3&nbsp;tok/s | 223.0&nbsp;tok/s | +13% |
+| 16 | 255.2&nbsp;tok/s | 302.0&nbsp;tok/s | +18% |
+
+Output hashes were identical (189/189 requests). Streams that start together gain 1–2%, and a single stream is unaffected.
+
+### Prefix Cache
+
+- **A cancelled request keeps its cache (`DS41_PREFIX_CANCEL_PARK`, default `1`).** After a stop, disconnect or timeout, the conversation's cached prefix stays available. A cancelled cold prefill keeps the chunks it finished, so a retry resumes from them.
+- **A cache hit no longer takes the conversation away from others (`DS41_PREFIX_SHARE`, default `1`).** The request runs in a new slot that shares the cached pages, so retries, side requests and concurrent requests over one prefix all hit.
+- **Limits:** up to `DS41_PREFIX_CHAIN_MAX` (`4`) cached states per conversation and `DS41_PREFIX_CKPT_HOST_MIB` (`256`) of host memory per rank for checkpoints. Under memory pressure the least recently used conversation is evicted first.
+- **Metrics:** `ds41_prefix_requests_total{outcome=...}`, reused and prefilled tokens, cancel parks, shared adoptions and `ds41_prefix_gate_redirects_total{reason=...}`.
+
+### API
+
+- **Cached tokens in `usage`:** OpenAI `prompt_tokens_details.cached_tokens` and Anthropic `cache_read_input_tokens`. **Anthropic `input_tokens` now excludes the cached part**, as in Anthropic's API; add both fields for the prompt length.
+- **SSE keepalive (`DS41_SSE_KEEPALIVE_SECS`, default `10`, `0` = off):** while no token has arrived, streams send an Anthropic `ping` event or an SSE comment line, so long prefills do not hit client or proxy idle timeouts.
 
 ### Single-Stream Decode
 
@@ -17,10 +59,23 @@ Faster single-stream decode: L2 prefetch in every decode wait window.
 - Only prefetch hints are issued: no store, no change to any compute kernel's inputs, and no collective added, removed, reordered or resized. Output is therefore bit-identical, and the settings are not part of the startup agreement. Set `DS41_L2PF_WINDOWS=0 DS41_ATTN_WINDOW_L2PF=0` to restore v0.7.8. Init prints the effective mask and budget on every rank.
 - `DS41_RING_WAIT_L2PF_SKIP_WHEN_MHC_DEFERRED=1` no longer skips the prefetch in a window whose mHC projection runs on the side stream (decode, or prefill with `DS41_MHC_SIDE_STREAM_PREFILL=1`).
 
-TP4 numbers: TODO
+Three A/B/B/A windows on 4 nodes with the production configuration, against v0.7.8 or the same build with the prefetch off:
+
+| Workload | Off | v0.7.9 | Change |
+| :--- | ---: | ---: | ---: |
+| Python, T=0, 2,048 tokens | 142.1&nbsp;tok/s | 144.2&nbsp;tok/s | +1.5% |
+| Korean prose, T=0.7, 2,048 tokens | 74.6&nbsp;tok/s | 74.8&nbsp;tok/s | +0.3% |
+| Proof, T=1 with thinking, 3,072 tokens | 88.2&nbsp;tok/s | 89.1&nbsp;tok/s | +1.1% |
+
+The gain is close to the run-to-run spread: in one of the three windows Python was 1% slower. Output hashes were identical in every run. Decode at 4 and 8 concurrent streams and cold-prefill time to first token were unchanged.
+
+### Documentation
+
+- [quality.md](docs/quality.md#2-reference-parity) now states that sparse-attention index scores are ranked in FP32, while the official `inference/model.py` ranks them in BF16. The engine has not changed here.
 
 ### Tests
 
+- New host tests: `test_engram_sp_dedup_host`, `test_prefix_gate_host`, `test_prefix_share_host`, `test_prefix_cancel_park_host` and `test_prefill_thresholds_host`. `test_prefill_m_invariance_gpu` compares chunk layouts across four ranks on one GB10. `test_default_flags_parity_host` checks the new decode defaults in both places that use them.
 - `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
 
 ## v0.7.8 — 2026-12-18

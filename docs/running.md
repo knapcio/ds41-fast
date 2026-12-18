@@ -174,8 +174,8 @@ Verified on four Sparks with prefix caching on and `BINV=1`:
 
 | Check | Result |
 | :--- | :--- |
-| Exactness | Output identical to `DS41_PREFIX_PARK=0` cold runs under the exactness rule below; the earlier 0-ULP claim did not hold for continuations of at most 1,024 rows |
-| Speedup | 19.2× at 18K and 42.6× at 57.5K. With 301 new tokens, 6.3× at 20K and 16.1× at 64K ([timings](../README.md#multi-turn-prefix-caching)) |
+| Exactness | Identical output to cold runs in 182 comparisons on a release candidate with a GLP vector loaded (cancel, retry, side request, edit, concurrent and random cases), under the [exactness rule](#exactness-rule). **Without a GLP vector**, cached and cold prefill can round differently; see [known limitation](#known-limitation-without-a-glp-vector) |
+| Speedup | See the [timings](../README.md#multi-turn-prefix-caching) |
 | `qualify` | PASS: 8/8 at T=0, 8/8 and solo=C8 at T=1.0 |
 | Needle retrieval | PASS at 118K and 460K |
 | C64 isolation | 64/64, 0 cross-leaks |
@@ -184,9 +184,17 @@ Verified on four Sparks with prefix caching on and `BINV=1`:
 
 ### Exactness rule
 
-Exactness rule: a cached prefix is reused only where every recomputed row runs in the same kernel class as a cold prefill. A continuation after a checkpoint must be at least 4,096 rows in every chunk (the full prefill-chunk class), the cold run's final chunk must be in that class, and the parked rows below the hit must come from such chunks; an identical prompt reuses only a prompt-end checkpoint. Anything else (for example a short follow-up turn) is redirected to prefix resume (at least about 5.1K rows recomputed) or a cold prefill. Before this rule (v0.7.6 to v0.7.9), short continuations of at most 1,024 rows ran the small-batch kernel set and could differ from a cold prefill (TP4 w42). The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. For a conversation that grows in short turns this costs about 0.3–0.6 s more time to first token per turn at 30–100K context than the old checkpoint continuation.
+A cached prefix is reused only where every recomputed row runs in the same kernel class as in a cold prefill:
 
-The 4,096-row minimum is a precaution. It was set after a 4,077-row continuation differed from a cold prefill on TP4 (w45). The cause was an Engram deduplication bug that depended on the chunk size and is fixed, not one of the kernels below. The minimum stays until runs with a lower value confirm that. Kernels change at these sizes:
+- **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed.
+- **A continuation after a checkpoint** needs at least 4,096 rows in every chunk. The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
+- **Anything else**, for example a short follow-up turn, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill.
+
+Until v0.7.8, a continuation of at most 1,024 rows ran the small-batch kernels and could differ from a cold prefill.
+
+The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. For a conversation that grows in short turns this costs about 0.3–0.6 s more time to first token per turn at 30–100K context than the old checkpoint continuation.
+
+The 4,096-row minimum is a precaution. It was set after a 4,077-row continuation differed from a cold prefill on four nodes. The cause was an Engram deduplication bug that depended on the chunk size and is fixed, not one of the kernels below. The minimum stays until runs with a lower value confirm that. Kernels change at these sizes:
 
 | Chunk rows | What changes |
 | ---: | :--- |
@@ -201,6 +209,11 @@ The 4,096-row minimum is a precaution. It was set after a 4,077-row continuation
 | 16,384 | L2 pinning |
 
 `tests/prefill_thresholds.txt` lists every row-count comparison in the prefill sources. `test_prefill_thresholds_host` fails when one changes.
+
+### Known limitation without a GLP vector
+
+<!-- TODO(release decision): drop this section if the layer-20 input-norm fix goes in -->
+Without a GLP vector, prefill uses the ping-pong path for chunks of 3,584 rows or more and the single-batch path otherwise. The two compute the input norm of layer 20 with different kernels, so a cached continuation can round differently from a cold prefill of the same prompt. Both are correct results of the same arithmetic, but they are not guaranteed to be bit-identical, and a long generation can diverge. Set `DS41_PREFIX_PARK=0` if you need a conversation to give the same bits as a cold run.
 
 ### What the cache reports and where it stops
 
