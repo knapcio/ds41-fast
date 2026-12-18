@@ -6,7 +6,8 @@
 //      thread writes `chunk` KiB pieces at a fixed rate
 //      with an fdatasync every 90 MiB. Prints burst latency percentiles.
 //
-// Usage: bench_nvme_kv_interference DIR [file_mib=2048] [secs=6] [burst=32] [period_ms=12]
+// Usage: bench_nvme_kv_interference DIR [file_mib=2048] [secs=6] [burst=32] [period_ms=12] [ab]
+// `ab`: only the busy setting (128 KiB, 64 MB/s), with and without the fdatasync, interleaved.
 // Creates two files in DIR and removes them on exit. No GPU, no network.
 #include "ds41_engram_uring.hpp"
 
@@ -107,11 +108,13 @@ int main(int argc, char** argv) {
     std::printf("engram victim: %u x 4 KiB every %.0f ms, uring=%d fixed=%d o_direct=%d\n", burst, period_ms,
                 rd.using_io_uring() ? 1 : 0, rd.buffers_registered() ? 1 : 0, rd.is_o_direct() ? 1 : 0);
 
-    struct Cfg { int chunk_kib; double mbps; };
+    struct Cfg { int chunk_kib; double mbps; bool flush = true; };
+    const bool ab = argc > 6 && std::strcmp(argv[6], "ab") == 0;
     // The tier writes 128 KiB pieces while busy and 1 MiB while idle. Baselines are interleaved.
-    const Cfg cfgs[] = {{0, 0}, {128, 64}, {0, 0}, {128, 128}, {0, 0}, {128, 256}, {0, 0}, {1024, 1000}, {0, 0}, {1024, 1e9}, {0, 0}};
+    const std::vector<Cfg> sweep = {{0, 0}, {128, 64}, {0, 0}, {128, 128}, {0, 0}, {128, 256}, {0, 0}, {1024, 1000}, {0, 0}, {1024, 1e9}, {0, 0}};
     std::printf("%9s %9s | %8s %8s %8s %8s %8s | %s\n", "chunk", "rate", "p50 us", "p90", "p99", "p99.9", "max", "written MB/s");
-    for (const Cfg& c : cfgs) {
+    const std::vector<Cfg> pair = {{0, 0}, {128, 64, false}, {128, 64}, {0, 0}, {128, 64, false}, {128, 64}, {0, 0}, {128, 64, false}, {128, 64}};
+    for (const Cfg& c : ab ? pair : sweep) {
         std::atomic<bool> stop{false};
         std::atomic<uint64_t> written{0};
         std::thread wt([&] {
@@ -123,7 +126,7 @@ int main(int argc, char** argv) {
             for (size_t off = 0; !stop.load(); off = (off + n) % (mib * kMiB)) {
                 io(true, wfd, buf, n, off);
                 written += n;
-                if ((unsynced += n) >= 90u * kMiB) { sync_data(wfd); unsynced = 0; } // one 100K-token record
+                if (c.flush && (unsynced += n) >= 90u * kMiB) { sync_data(wfd); unsynced = 0; } // one 100K-token record
                 due += std::chrono::nanoseconds(static_cast<int64_t>(gap * 1e9));
                 if (due > Clock::now()) std::this_thread::sleep_until(due); else due = Clock::now();
             }
@@ -146,7 +149,8 @@ int main(int argc, char** argv) {
         wt.join();
         std::sort(lat.begin(), lat.end());
         auto q = [&](double p) { return lat[std::min(lat.size() - 1, static_cast<size_t>(p * lat.size()))]; };
-        std::printf("%6d KiB %9.0f | %8.0f %8.0f %8.0f %8.0f %8.0f | %.0f\n", c.chunk_kib, c.mbps, q(.5), q(.9), q(.99), q(.999),
+        const auto over = std::count_if(lat.begin(), lat.end(), [](double v) { return v > 2000.0; });
+        std::printf("%s>2ms: %3ld of %zu | %6d KiB %9.0f | %8.0f %8.0f %8.0f %8.0f %8.0f | %.0f\n", c.chunk_kib == 0 ? "idle     " : (c.flush ? "flush    " : "no flush "), static_cast<long>(over), lat.size(), c.chunk_kib, c.mbps, q(.5), q(.9), q(.99), q(.999),
                     lat.back(), written.load() / el / 1e6);
         std::fflush(stdout);
     }
