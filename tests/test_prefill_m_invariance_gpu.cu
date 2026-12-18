@@ -93,7 +93,7 @@ uint32_t gram4(int p) {
 }
 
 // GLP steering as in production (hc_fold_pre_engram, layers 1-30) with random unit directions.
-// It turns ping-pong off and breaks the mHC fusion, so other kernels run than without it.
+// It breaks the mHC fusion (and turns ping-pong off with DS41_PP_GLP=0), so other kernels run.
 ds41::GlpFile random_glp() {
     ds41::GlpFile g;
     g.enabled = true;

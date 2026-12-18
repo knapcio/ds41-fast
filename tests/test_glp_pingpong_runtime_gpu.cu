@@ -10,6 +10,10 @@
 //   3. Reported only: ping-pong against single-batch prefill, with and without GLP. They round
 //      differently by design; the size of the GLP difference should match the one without GLP.
 //
+//   4. DS41_PREFILL_SLICE: the same prompts suspended before every encoder layer, with every dead
+//      buffer overwritten and the live state checksummed at each cut (DS41_PREFILL_SLICE_TEST=3).
+//      Covers the GLP state that lives across a layer boundary in ping-pong.
+//
 // GLPPP_ALPHA sets the alpha (default 1). MINV_PACK and MINV_TOKENS as in the base test.
 #define MINV_RIG_ONLY
 #include "test_prefill_m_invariance_gpu.cu"
@@ -87,11 +91,27 @@ void require_path(Rig& rig, bool pingpong, const char* what) {
     }
 }
 
+// Like run(), with the chunk suspended before every encoder layer it can be suspended at.
+EndState run_sliced(Rig& rig, int P, const char* what) {
+    static const uint32_t cuts = ds41::prefill_slice::kCutMaskAll;
+    std::array<int, 4> yields{};
+    for (int r = 0; r < 4; ++r) {
+        rig.rts[r].set_prefill_slice(&cuts, [&yields, r](int) { ++yields[r]; return true; });
+    }
+    EndState e = run(rig, {P}, what);
+    for (auto& rt : rig.rts) rt.set_prefill_slice(nullptr, nullptr);
+    std::printf("     %d suspensions per rank\n", yields[0]);
+    const bool equal = yields[0] > 0 && yields[0] == yields[1] && yields[0] == yields[2] && yields[0] == yields[3];
+    if (!equal) { std::printf("FAIL %s: not suspended, or ranks disagree\n", what); ++failures; }
+    return e;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     setenv("DS41_BATCH_INVARIANT_EXACT", "1", 0);
     setenv("DS41_SKIP_BOOT_SHA256", "1", 0);
+    setenv("DS41_PREFILL_SLICE_TEST", "3", 1); // only acts at a cut
     if (const char* f = std::getenv("MINV_TOKENS")) {
         std::ifstream in(f, std::ios::binary | std::ios::ate);
         CHECK_TRUE(in.good(), "MINV_TOKENS");
@@ -113,6 +133,9 @@ int main(int argc, char** argv) {
     const EndState a0 = run(rig, {P}, "alpha 0");
     require_path(rig, true, "alpha 0");
     report("alpha 0 vs no GLP", diff(stock, a0), stock, a0, 1);
+    const EndState stock_cut = run_sliced(rig, P, "no GLP, sliced");
+    require_path(rig, true, "no GLP, sliced");
+    report("sliced vs whole, no GLP", diff(stock, stock_cut), stock, stock_cut, 1);
 
     set_glp(rig, &on);
     const EndState cold = run(rig, {P}, "GLP cold");
@@ -120,6 +143,9 @@ int main(int argc, char** argv) {
     report("GLP vs no GLP (steering must act)", diff(stock, cold), stock, cold, 0);
     const EndState again = run(rig, {P}, "GLP cold repeat");
     report("GLP cold repeat", diff(cold, again), cold, again, 1);
+    const EndState cut = run_sliced(rig, P, "GLP, sliced");
+    require_path(rig, true, "GLP, sliced");
+    report("sliced vs whole, GLP ping-pong", diff(cold, cut), cold, cut, 1);
     // Chunks below all have at least kKernelClassMinRows rows.
     const int mid = P - 6146, tail = P - 4096; // continuation in Mode 1; smallest admitted chunk
     for (const auto& ends : {std::vector<int>{mid, P}, std::vector<int>{tail, P}, std::vector<int>{mid, -(mid / 128 * 128 - 3200), P},
@@ -133,6 +159,8 @@ int main(int argc, char** argv) {
     const EndState sb = run(rig, {P}, "GLP single-batch");
     require_path(rig, false, "GLP single-batch");
     report("GLP ping-pong vs single-batch", diff(cold, sb), cold, sb, -1);
+    const EndState sb_cut = run_sliced(rig, P, "GLP single-batch, sliced");
+    report("sliced vs whole, GLP single-batch", diff(sb, sb_cut), sb, sb_cut, 1);
     set_glp(rig, nullptr);
     const EndState sb0 = run(rig, {P}, "no GLP single-batch");
     report("no GLP ping-pong vs single-batch", diff(stock, sb0), stock, sb0, -1);

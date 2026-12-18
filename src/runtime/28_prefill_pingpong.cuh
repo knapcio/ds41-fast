@@ -2314,6 +2314,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             live.push_back({d_mhc_rsqrt_, m * sizeof(float), d_mhc_rsqrt_, sizeof(float)});
             live.push_back({d_sub_out_bf16_, sub_bytes, d_sub_out_bf16_, 0u});           // SP only
             live.push_back({d_sub_out_band_bf16_, sub_bytes, d_sub_out_band_bf16_, 0u}); // SP only
+            if (d_glp_oproj_scale_ != nullptr && glp_hc_fold_layer_active(L - 1)) {
+                // The open post-update applies layer L-1's o_proj projection from these coefficients.
+                live.push_back({d_glp_oproj_scale_, m * sizeof(float), d_glp_oproj_scale_, 0u}); // SP only
+            }
             append_prefill_common_live(M, live);
             if (!prefill_slice_point(L, M, live, err_out)) return false;
             p21b_hilo_cached_src = nullptr; // shared weight scratch: split the next hc_fn again
