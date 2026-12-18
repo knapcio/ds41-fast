@@ -630,6 +630,16 @@ bool Ds41Tp4Runtime::init(
         if (off_reason != nullptr)
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
     }
+    // DS41_L2PF_WINDOWS (default 0): print the effective mask whenever the variable is set.
+    if (const char* l2pf_env = std::getenv("DS41_L2PF_WINDOWS"); l2pf_env != nullptr && l2pf_env[0] != '\0') {
+        const unsigned m = ds41::l2pf_windows::mask();
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_WINDOWS=%u (W2 ag_wqb=%d W4 gate=%d W3 evict_normal=%d "
+                     "W1 qkv=%d; ring wait L2PF %s)%s\n", weights_->rank(), m,
+                     (m & ds41::l2pf_windows::kAgWqb) ? 1 : 0, (m & ds41::l2pf_windows::kAttnArGate) ? 1 : 0,
+                     (m & ds41::l2pf_windows::kW3EvictNormal) ? 1 : 0, (m & ds41::l2pf_windows::kW1Qkv) ? 1 : 0,
+                     env_ring_wait_l2pf() ? "on" : "OFF: bits 1/2/8 inactive",
+                     (m == 0u && std::strcmp(l2pf_env, "0") != 0) ? " WARNING: value not recognised, off" : "");
+    }
     if (!mhc_onthefly_fp32_ && (H & 63) == 0) {
         const size_t hilo_bytes = static_cast<size_t>(24) * 4 * H * 3 * sizeof(__nv_bfloat16);
         for (int L = cfg_.start_layer; L < cfg_.end_layer && L < kNumLayers; ++L) {
