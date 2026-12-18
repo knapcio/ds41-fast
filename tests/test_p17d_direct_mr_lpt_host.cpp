@@ -4,7 +4,7 @@
 //      `DS41_LPT_WORMHOLE_ASYM`, `lpt_wormhole_w0_cols`).
 //   2. 2-Wave TX layout bijection & 16B alignment (`2560+2560`, `4096+1024`).
 //   3. Invariance of 4-wave Wormhole `1280/320`, `kLptStateU32Count`, and
-//      `kStartupProtocolRev == 15ULL`.
+//      `kStartupProtocolRev == 16ULL`.
 //   4. `kClusterCapLptWormhole2W` agreement / fail-closed rules +
 //      `StartupAgreement` flags & digest sensitivity.
 //   5. 4-Rank `GpuDirectRingProxy` wire verification of `WORMHOLE_2WAVE_RS_F32_AG_BF16`
@@ -242,7 +242,7 @@ void test_env_and_geometry() {
     CHECK(ds41::wormhole::kWormholeWaveCols == 1280, "4-wave 1280-col invariant");
     CHECK(ds41::wormhole::kWormholeSubQuarterCols == 320, "4-wave 320-col invariant");
     CHECK(kLptStateU32Count == 16 + 2 * 384, "kLptStateU32Count invariant");
-    CHECK(ds41::kStartupProtocolRev == 15ULL, "kStartupProtocolRev == 15ULL invariant");
+    CHECK(ds41::kStartupProtocolRev == 16ULL, "kStartupProtocolRev == 16ULL invariant");
 
     // 2. Env parsers
     CHECK(parse_env_default_on(nullptr), "default_on nullptr");

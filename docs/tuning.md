@@ -37,6 +37,79 @@ These are the only settings normally configured per cluster:
 
 All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any variable explicitly in `DS41_ENV=(...)` to override it.
 
+### Shipped Defaults
+
+What a server does with none of these set (`0` also stands for unset). `on`: ships on. `opt-in`: ships off, because it is not qualified on four nodes yet or has a cost. `test only`: never set it in production; some change outputs. `test_shipped_defaults_host` checks this table against the code.
+
+<!-- shipped-defaults:begin -->
+| Variable | Default | Kind | Meaning |
+| :--- | :--- | :--- | :--- |
+| `DS41_PREFIX_PARK` | `1` | on | Keeps finished conversations in memory for reuse |
+| `DS41_PREFIX_RESUME` | `2` | on | Resumes inside a cached prefix; `2` = latest exact start |
+| `DS41_PREFIX_SHARE` | `1` | on | Requests share a cached prefix without consuming it |
+| `DS41_PREFIX_CANCEL_PARK` | `1` | on | A cancelled request stays cached |
+| `DS41_PREFIX_XMODAL` | `1` | on | Reuse across text and image turns (with `--vision`) |
+| `DS41_VISION_CACHE_MIB` | `256` | on | Image feature cache (with `--vision`) |
+| `DS41_EARLY_PUBLISH` | `1` | on | First tokens leave before the rest of the step |
+| `DS41_END_EARLY` | `1` | on | Finished streams are flushed first |
+| `DS41_BATCH_PREFILL` | `1` | on | Short prompts prefill together |
+| `DS41_CTRL_COALESCE_TRUNC` | `1` | on | Truncations travel with the next command |
+| `DS41_RESPONSES_STORE_MAX` | `512` | value | Stored Responses API objects |
+| `DS41_BATCH_INVARIANT_EXACT` | `1` | on | Batch-invariant kernels |
+| `DS41_MHC_BEHIND_AR` | `1` | on | mHC projection overlaps the network |
+| `DS41_MHC_SIDE_STREAM` | `1` | on | mHC projection on its own stream (decode) |
+| `DS41_L2PF_WINDOWS` | `15` | on | L2 prefetch in all four wait windows |
+| `DS41_ATTN_WINDOW_L2PF` | `1` | on | L2 prefetch during the attention core |
+| `DS41_ROUTER_SORT4` | `1` | on | Sorted router selection |
+| `DS41_ENGRAM_GATE_FAST` | `1` | on | Shorter Engram gate |
+| `DS41_ENGRAM_LOOKAHEAD` | `1` | on | Engram prefetch for the next prefill chunk |
+| `DS41_KV_PACKED_ONLY` | `1` | on | Packed KV without a BF16 copy |
+| `DS41_LONGCTX_CERT_PRUNE` | `1` | on | Certified index pruning at long context |
+| `DS41_SPEC_VERIFY_MODE` | `gumbel` | value | Verification against the full-vocabulary sample |
+| `DS41_GSAMPLE_TOP8` | `1` | on | Gumbel-coupled draft proposals |
+| `DS41_BAYES_TOP16` | `1` | on | Top-16 proposal posterior |
+| `DS41_CLAIRVOYANT_B18` | `1` | on | Verify budget uses the realized noise |
+| `DS41_B18_LEAD_CUTOFF` | `0` | value | No draft cap for requests ahead of their peers |
+| `DS41_B18_STRAGGLER_FLOOR` | `1` | value | No draft priority for requests behind their peers |
+| `DS41_PREFILL_CHUNK` | `16384` | value | Prefill chunk rows |
+| `DS41_PP_FUSE_P43B` | `1` | on | FFN norm fused into the prefill router |
+| `DS41_GLP_FUSED` | `1` | on | Fused GLP kernels (with a GLP vector) |
+| `DS41_PP_GLP` | `1` | on | Ping-pong prefill with a GLP vector |
+| `DS41_NVME_KV` | `0` | opt-in | Conversations on the local NVMe |
+| `DS41_PREFILL_SLICE` | `0` | opt-in | Long prefill yields to decode between layers |
+| `DS41_STREAM_PACE` | `0` | opt-in | Paced delivery; follows `DS41_PREFILL_SLICE` when unset |
+| `DS41_PROFILED_BUDGET` | `0` | opt-in | Verify budget from a measured cost table |
+| `DS41_SPEC_MEM` | `0` | opt-in | Persistent speculative memory |
+| `DS41_PB_CERT_BV` | `0` | opt-in | Certified block verification |
+| `DS41_HYBRID_TOPRACE` | `0` | opt-in | Hybrid top-race sampling |
+| `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
+| `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
+| `DS41_MHC_SIDE_STREAM_PREFILL` | `0` | opt-in | mHC side stream in prefill |
+| `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
+| `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
+| `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |
+| `DS41_PREFIX_DIGEST` | `0` | test only | Slot state hashes |
+| `DS41_PREFILL_DIGEST` | `0` | test only | State hashes per prefill chunk |
+| `DS41_PREFILL_SLICE_TEST` | `0` | test only | Checksum or poison at every cut |
+| `DS41_PREFILL_SLICE_FORCE` | `0` | test only | Fixed cut mask |
+| `DS41_PREFILL_SLICE_LOG` | `0` | test only | One line per sliced chunk |
+| `DS41_PROFILED_BUDGET_SWEEP` | `0` | test only | Calibration run |
+| `DS41_NVME_KV_VERIFY` | `0` | test only | GPU readback after a restore |
+| `DS41_VISION_CACHE_VERIFY` | `0` | test only | Re-encodes cached images |
+| `DS41_ALLOW_NO_ENGRAM` | `0` | test only | Starts without Engram data |
+| `DS41_ALLOW_SYNTHETIC_VISION_PACK` | `0` | test only | Starts without vision weights |
+| `DS41_PROFILE_STEP` | `0` | test only | Step profile |
+| `DS41_PROFILE_OPS` | `0` | test only | Kernel profile |
+| `DS41_PROFILE_SKEW` | `0` | test only | Rank skew profile |
+| `DS41_PROFILE_EXPERTS` | `0` | test only | Expert statistics |
+| `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
+| `DS41_DECODE_STAGE_PROF` | `0` | test only | Decode stage profile |
+| `DS41_P38A_PROF` | `0` | test only | AllReduce overlap profile |
+| `DS41_PREFILL_ROW_SPLIT_FORCE` | `0` | test only | Forces row-split GEMMs |
+| `DS41_FORCE_HOST_SLAB` | `0` | test only | Loads weights to host memory |
+| `DS41_TRACE_DUMP_PATH` | `0` | test only | Trace capture |
+<!-- shipped-defaults:end -->
+
 ### Correctness, Batch Invariance & Memory Layout
 
 | Variable | Built-in Default | Override / Notes |
@@ -114,6 +187,12 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_YTREE_FORK_CONT` | `1` | Multi-token Y-Tree fork continuation (`L_fork = 1..3`). Set `0` for `L_fork = 1`. |
 | `DS41_DSPARK_INGRAPH_YCONT` | `1` | In-graph Markov continuation for Y-Tree branch 0. Set `0` to disable. |
 | `DS41_C64_K0_MIN_SLOTS` | `48` | High-concurrency slot threshold where drafting switches to `K=0` (`0` disables crossover). |
+| `DS41_PROFILED_BUDGET` | `0` | Set `1` for a verify budget from a frozen cost table at 2–16 concurrent requests, instead of the PB-B18 / MoE-TETRIS budget (the `DS41_B18_*` and `DS41_MOE_TETRIS_*` rows below). Off until it is qualified on TP4. |
+| `DS41_PROFILED_BUDGET_MAX_M` | `64` | Largest verify batch the profiled budget may choose (`2..64`). |
+| `DS41_PROFILED_BUDGET_TABLE` | unset | Replaces cost-table rows: `C:ms,...;C:...` with `C` in `2,4,8,16` and nine values for `M = 1,8,9,16,17,24,32,48,64`. |
+| `DS41_PROFILED_BUDGET_SWEEP` | `0` | Calibration only: cycles the verify batch size and logs each step time on rank 0. |
+| `DS41_B18_LEAD_CUTOFF` | `0` | Drafting stops for a request more than this many tokens ahead of a peer with a similar `max_tokens`. `0` = no limit (default since v0.8.0; was `16`). |
+| `DS41_B18_STRAGGLER_FLOOR` | `1` | Smallest draft priority of a request ahead of its peers. `1` = equal priority (default since v0.8.0; was `0.02`). |
 | `DS41_B18_BUDGET_C4` | `20` | PB-B18 verify row budget anchor at concurrency 4. |
 | `DS41_B18_BUDGET_C8` | `24` | PB-B18 verify row budget anchor at concurrency 8. |
 | `DS41_B18_CUTOFF_C4` | `0.55` | MoE-TETRIS survival cutoff anchor at concurrency 4. |

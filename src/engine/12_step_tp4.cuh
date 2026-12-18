@@ -1242,6 +1242,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         const bool binv_exact = engine->batch_invariant_exact;
         const bool binv_exact_bv_step =
             binv_exact && (step_verify_mode != ds41::bverify::SpecVerifyMode::Gumbel);
+        // Profiled verify budget at 2..16 requests. It ranks rows by their full draft survival, which is
+        // only safe when the target draw ignores the row choice: shared-Gumbel or greedy verify.
+        const bool profiled_budget_step =
+            engine->profiled_budget_cfg.applies(static_cast<int>(elig_ids.size())) &&
+            use_spec_dspark && !use_spec_eagle3 && !engine->smdp_rls_enabled &&
+            step_verify_mode == ds41::bverify::SpecVerifyMode::Gumbel &&
+            engine->b18_policy == ds41::GlobalScoredPrefixBudget::kPolicyScored;
 
         // Pass 12J / 19A: Strictly-causal Dynamic K=5 -> 7 escalation on high-accept steps.
         // In BINV=1 + Block/Token verify, do NOT condition on `elig_ids.size() <= 2u` so C1 == C8!
@@ -1370,6 +1377,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             (!smdp_rls_multi_pre) &&
             (engine->b18_policy != ds41::GlobalScoredPrefixBudget::kPolicyDisabled) &&
             (!b18_round_robin_policy) &&
+            (!profiled_budget_step) && // every request may draft; the planner prices the rows
             conf_gate_on_step &&
             engine->adaptive_k_enabled;
         dsc.predraft_in.clear();
@@ -2667,6 +2675,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             } else if (conf_gate_on && engine->adaptive_k_enabled && allow_prune_this_batch &&
                 (use_b18_multi || have_live_confs)) {
+                const bool profiled_budget_multi =
+                    profiled_budget_step && use_b18_multi && !any_block_verify_draft &&
+                    engine->profiled_budget_cfg.applies(static_cast<int>(dec_slots.size()));
                 const char* irls_env = std::getenv("DS41_MARGIN_IRLS");
                 const bool irls_opt_in = (irls_env && irls_env[0] != '\0' && std::atoi(irls_env) != 0);
                 std::vector<ds41::BlockVerifySurvivalEstimator> cg_estimators;
@@ -2693,13 +2704,25 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             (draft_confs[base_off] >= 0.0f);
                         float pi1_buf[ds41::runtime::kMaxSpecK]{};
                         bool slot_is_pi = false;
-                        const bool use_clairvoyant_slot =
-                            use_gumbel_top8_step && engine->clairvoyant_b18_enabled &&
-                            (dec_slots.size() >= 2u) &&
+                        const bool pi1_valid =
+                            use_gumbel_top8_step && (dec_slots.size() >= 2u) &&
                             engine->tp4_runtime.get_last_draft_top16_pi1(
-                                sds.neural_idx, sds.k_slot, pi1_buf, &slot_is_pi) &&
-                            slot_is_pi;
-                        if (use_clairvoyant_slot) {
+                                sds.neural_idx, sds.k_slot, pi1_buf, &slot_is_pi);
+                        const bool use_clairvoyant_slot =
+                            engine->clairvoyant_b18_enabled && pi1_valid && slot_is_pi;
+                        if (profiled_budget_multi && (slot_has_conf || pi1_valid)) {
+                            const float temp = req_ref.params.temperature;
+                            const bool pi_usable = pi1_valid && (slot_is_pi || temp <= 0.0f);
+                            surv.resize(static_cast<size_t>(sds.k_slot));
+                            float cum = 1.0f;
+                            for (int j = 0; j < sds.k_slot; ++j) {
+                                cum *= ds41::profiled_budget::accept_probability(
+                                    pi_usable ? pi1_buf[j] : -1.0f,
+                                    slot_has_conf ? draft_confs[base_off + static_cast<size_t>(j)] : -1.0f,
+                                    temp, j);
+                                surv[static_cast<size_t>(j)] = cum;
+                            }
+                        } else if (use_clairvoyant_slot) {
                             surv.resize(static_cast<size_t>(sds.k_slot));
                             const float b18_pi_w =
                                 (!engine->clairvoyant_b18_weight_explicit && engine->gumbel_top8_cfg.bayes_top16)
@@ -2743,7 +2766,23 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int max_rows_cap = std::min(
                     verify_limit, std::max(engine->adaptive_max_rows, static_cast<int>(dec_slots.size())));
                 std::vector<int> pruned_ks;
-                if (use_b18_multi) {
+                if (profiled_budget_multi) {
+                    const auto& pcfg = engine->profiled_budget_cfg;
+                    double ctx_sum = 0.0;
+                    int drafting = 0;
+                    for (const auto& sds : dec_slots) {
+                        ctx_sum += static_cast<double>(engine->reqs.at(sds.req_id).next_pos);
+                        drafting += sds.k_slot > 0;
+                    }
+                    const float mean_ctx = static_cast<float>(ctx_sum / static_cast<double>(dec_slots.size()));
+                    auto budget = ds41::profiled_budget::plan(
+                        cg_surv_probs, max_spec_k_cap, std::min(max_rows_cap, pcfg.max_rows), mean_ctx,
+                        ++engine->b18_epoch, pcfg.cost, pcfg.sweep);
+                    if (pcfg.sweep) {
+                        engine->budget_sweep.next(static_cast<int>(dec_slots.size()), budget.rows, drafting, mean_ctx);
+                    }
+                    pruned_ks = std::move(budget.drafts);
+                } else if (use_b18_multi) {
                     const float thr = engine->conf_sched.threshold_for(static_cast<int>(dec_slots.size()));
                     ds41::moe_tetris::BatchTetrisContext b18_tetris_ctx{};
                     const ds41::moe_tetris::BatchTetrisContext* b18_tetris_ptr = nullptr;
@@ -2852,9 +2891,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         sam_max.push_back(std::max<int32_t>(0, rq.params.max_tokens));
                     }
                     const auto scfg = ds41::GlobalScoredPrefixBudget::parse_env_straggler_config();
-                    ds41::GlobalScoredPrefixBudget::compute_straggler_slot_caps(
-                        sam_rem, &sam_max, static_cast<int>(dec_slots.size()),
-                        ds41::runtime::kMaxSpecK, scfg, nullptr, &sam_slot_lead_caps, nullptr);
+                    if (!profiled_budget_step) {
+                        ds41::GlobalScoredPrefixBudget::compute_straggler_slot_caps(
+                            sam_rem, &sam_max, static_cast<int>(dec_slots.size()),
+                            ds41::runtime::kMaxSpecK, scfg, nullptr, &sam_slot_lead_caps, nullptr);
+                    }
                 }
                 constexpr size_t kQueryHistTail = 64u;
                 std::vector<int32_t> query_tail;

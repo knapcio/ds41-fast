@@ -26,6 +26,7 @@ Thank you to the DGX Spark builders who published their code, notes and measurem
 
 ## Algorithmic & Systems Foundations
 
+- **DeepInfer** (DeepSeek AI, MIT) — Confidence-scheduled verification that picks the graph size with the best expected tokens per millisecond (`csrc/engine/mtp_varlen.hpp`). The concurrent verify budget in `include/ds41_profiled_budget.hpp` is an independent implementation of that objective with a frozen cost table.
 - **DFlash / DSpark** ([`z-lab/dflash`](https://github.com/z-lab/dflash)) — Block-diffusion speculative drafting behind the model's native DSpark draft head.
 - **SpecInfer (Miao et al.)** — Tree-attention speculative decoding and distribution-preserving residual rejection sampling (`TVD = 0.0` relative to the target model).
 - **Philox4x32-10 (Salmon et al., SC11)** — Counter-based PRNG behind bit-identical FP64 Gumbel-Max verification in solo and batched decode (`include/ds41_sampler.hpp`, `include/ds41_dspark_gumbel_1ag.hpp`).

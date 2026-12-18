@@ -111,6 +111,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             ds41::GlobalScoredPrefixBudget::kPolicyScored);
         eng->b18_snap_canonical_m = ds41::GlobalScoredPrefixBudget::parse_env_snap_canonical_m(true);
         eng->moe_tetris_cfg = ds41::moe_tetris::TetrisConfig::from_env();
+        eng->profiled_budget_cfg = ds41::profiled_budget::Config::from_env();
+        if (eng->profiled_budget_cfg.table_rejected) {
+            std::fprintf(stderr, "[ds41_engine] DS41_PROFILED_BUDGET_TABLE is malformed; using the built-in table\n");
+        }
         eng->dspark_slot_compact_enabled = ds41::predraft_p27d::env_dspark_slot_compact();
         eng->dspark_c16_blk              = ds41::predraft_p27d::env_dspark_c16_blk();
         eng->ctrl_coalesce_trunc_enabled = ds41::ctrl::ctrl_coalesce_trunc_enabled_from_env();

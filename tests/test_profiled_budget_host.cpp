@@ -1,0 +1,196 @@
+#include "ds41_profiled_budget.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <vector>
+
+namespace pb = ds41::profiled_budget;
+
+#define REQUIRE(cond)                                                              \
+    do {                                                                           \
+        if (!(cond)) {                                                             \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+            std::exit(1);                                                          \
+        }                                                                          \
+    } while (0)
+
+namespace {
+
+using Surv = std::vector<std::vector<float>>;
+
+Surv random_batch(std::mt19937_64& rng, int B, int K) {
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    Surv s(static_cast<size_t>(B));
+    for (auto& r : s) {
+        const int k = static_cast<int>(rng() % static_cast<uint64_t>(K + 1));
+        float cum = 1.0f;
+        for (int d = 0; d < k; ++d) r.push_back(cum *= std::sqrt(u(rng)));
+    }
+    return s;
+}
+
+float prefix_sum(const Surv& s, const std::vector<int>& k) {
+    float e = static_cast<float>(s.size());
+    for (size_t b = 0; b < s.size(); ++b)
+        for (int d = 0; d < k[b]; ++d) e += s[b][static_cast<size_t>(d)];
+    return e;
+}
+
+// Reference: try every prefix allocation.
+double best_rate(const Surv& s, const pb::CostTable& cost, int cap, float ctx) {
+    int drafting = 0;
+    for (const auto& r : s) drafting += !r.empty();
+    const int B = static_cast<int>(s.size());
+    std::vector<int> k(s.size(), 0);
+    double best = 0.0;
+    while (true) {
+        const int rows = B + std::accumulate(k.begin(), k.end(), 0);
+        if (rows == B || (rows <= cap && pb::feasible_rows(rows)))
+            best = std::max(best, double(prefix_sum(s, k)) / cost.step_ms(rows, B, drafting, ctx));
+        size_t b = 0;
+        while (b < k.size() && k[b] == static_cast<int>(s[b].size())) k[b++] = 0;
+        if (b == k.size()) return best;
+        ++k[b];
+    }
+}
+
+void test_matches_exhaustive_search() {
+    std::mt19937_64 rng(7);
+    const pb::CostTable cost;
+    for (int it = 0; it < 400; ++it) {
+        const int B = 2 + static_cast<int>(rng() % 4);
+        const Surv s = random_batch(rng, B, 5);
+        const int cap = it % 3 == 0 ? B + static_cast<int>(rng() % 12) : 64;
+        const auto p = pb::plan(s, 5, cap, 1000.0f, rng(), cost);
+        REQUIRE(p.rows == B + std::accumulate(p.drafts.begin(), p.drafts.end(), 0));
+        REQUIRE(p.rows <= cap && pb::feasible_rows(p.rows));
+        for (size_t b = 0; b < s.size(); ++b) REQUIRE(p.drafts[b] >= 0 && p.drafts[b] <= int(s[b].size()));
+        REQUIRE(std::fabs(p.expected - prefix_sum(s, p.drafts)) < 1e-3f);
+        REQUIRE(double(p.expected) / p.step_ms >= best_rate(s, cost, cap, 1000.0f) * (1.0 - 1e-5));
+    }
+}
+
+void test_deterministic_and_fair() {
+    std::mt19937_64 rng(11);
+    const pb::CostTable cost;
+    for (int it = 0; it < 200; ++it) {
+        const Surv s = random_batch(rng, 2 + static_cast<int>(rng() % 15), 5);
+        const auto a = pb::plan(s, 5, 64, 500.0f, 42, cost);
+        const auto b = pb::plan(s, 5, 64, 500.0f, 42, cost);
+        REQUIRE(a.drafts == b.drafts && a.rows == b.rows);
+        // The rotation only breaks ties, so the chosen size and value do not depend on it.
+        const auto c = pb::plan(s, 5, 64, 500.0f, 43, cost);
+        REQUIRE(c.rows == a.rows && std::fabs(c.expected - a.expected) < 1e-3f);
+    }
+    // Equal requests that cannot all get a row take turns.
+    const Surv even(8, std::vector<float>{0.9f});
+    REQUIRE(pb::plan(even, 5, 9, 0.0f, 0, cost).drafts != pb::plan(even, 5, 9, 0.0f, 1, cost).drafts);
+}
+
+void test_edges() {
+    const pb::CostTable cost;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE(pb::plan({}, 5, 64, 0.0f, 0, cost).drafts.empty());
+    REQUIRE(pb::plan(Surv(4), 5, 64, 0.0f, 3, cost).rows == 4);
+    REQUIRE(pb::plan({{nan, 1.0f}, {0.0f, 1.0f}}, 5, 64, nan, 0, cost).rows == 2);
+    // Roots are never dropped, even under a cap below the batch size.
+    REQUIRE(pb::plan(Surv(6, {0.99f, 0.98f}), 5, 3, 0.0f, 0, cost).rows == 6);
+    // Certain drafts fill every request; hopeless ones are not verified.
+    const auto all = pb::plan(Surv(4, std::vector<float>(5, 1.0f)), 5, 64, 0.0f, 0, cost);
+    REQUIRE(all.rows == 24);
+    REQUIRE(pb::plan(Surv(4, std::vector<float>(5, 0.02f)), 5, 64, 0.0f, 0, cost).rows == 4);
+    REQUIRE(pb::plan(Surv(4, std::vector<float>(5, 1.0f)), 2, 64, 0.0f, 0, cost).rows <= 12);
+}
+
+void test_step_at_17_rows() {
+    // A row worth its usual ~2.2 ms is taken up to M=16 but does not pay for the M=17 step alone.
+    Surv s(8, std::vector<float>{0.75f});
+    s[0].push_back(0.45f);
+    const pb::CostTable cost;
+    REQUIRE(pb::plan(s, 5, 64, 0.0f, 0, cost).rows == 16);
+    REQUIRE(cost.forward_ms(17, 8) - cost.forward_ms(16, 8) > 4.0f);
+}
+
+void test_cost_table() {
+    pb::CostTable cost;
+    for (int c = 2; c <= 16; ++c)
+        for (int m = c; m < 64; ++m) {
+            REQUIRE(cost.forward_ms(m + 1, c) > cost.forward_ms(m, c));
+            if (c < 16) REQUIRE(cost.forward_ms(m, c + 1) > cost.forward_ms(m, c));
+        }
+    // Trace medians the table was fitted to.
+    REQUIRE(std::fabs(cost.forward_ms(12, 8) - 59.04f) < 0.8f);
+    REQUIRE(std::fabs(cost.forward_ms(16, 8) - 67.35f) < 0.9f);
+    REQUIRE(std::fabs(cost.forward_ms(17, 8) - 72.30f) < 0.8f);
+    REQUIRE(std::fabs(cost.forward_ms(24, 8) - 85.07f) < 0.8f);
+    REQUIRE(std::fabs(cost.forward_ms(12, 4) - 54.47f) < 0.8f);
+    REQUIRE(cost.step_ms(12, 8, 8, 1e9f) == cost.step_ms(12, 8, 8, cost.ctx_max_tokens));
+
+    REQUIRE(cost.parse("16:40,50,52,60,64,70,80,95,110"));
+    REQUIRE(cost.forward_ms(16, 16) == 60.0f);
+    REQUIRE(std::fabs(cost.forward_ms(16, 8) - 68.1f) < 1e-4f);
+    const pb::CostTable before = cost;
+    for (const char* bad : {"", "3:1,2,3,4,5,6,7,8,9", "8:1,2,3", "8:1,2,3,4,5,6,7,8,7", "8:1,2,3,4,5,6,7,8,nan",
+                            "8:1,2,3,4,5,6,7,8,9,10", "8:0,2,3,4,5,6,7,8,9", "4:1,2,3,4,5,6,7,8,9;8:x"}) {
+        REQUIRE(!cost.parse(bad));
+        REQUIRE(cost.ms == before.ms);
+    }
+}
+
+void test_accept_probability() {
+    for (float t : {0.0f, 0.7f, 1.0f})
+        for (int d : {0, 3}) {
+            float last = 0.0f;
+            for (float p = 0.0f; p <= 1.0f; p += 0.05f) {
+                const float q = pb::accept_probability(p, 0.5f, t, d);
+                REQUIRE(q >= last && q > 0.0f && q < 1.0f);
+                last = q;
+            }
+        }
+    REQUIRE(pb::accept_probability(0.8f, 0.6f, 0.7f, 1) < 0.75f); // pi is overconfident at T=0.7
+    REQUIRE(pb::accept_probability(-1.0f, 0.6f, 0.7f, 1) == 0.6f);
+    REQUIRE(pb::accept_probability(0.6f, -1.0f, 0.7f, 1) == 0.6f);
+    REQUIRE(pb::accept_probability(-1.0f, -1.0f, 0.7f, 1) == 0.0f);
+}
+
+void test_sweep_covers_sizes() {
+    const pb::CostTable cost;
+    const Surv s(8, std::vector<float>(5, 0.01f));
+    std::vector<int> seen(65, 0);
+    for (uint64_t e = 0; e < 400; ++e) ++seen[static_cast<size_t>(pb::plan(s, 5, 64, 0.0f, e, cost, true).rows)];
+    for (int m = 8; m <= 48; ++m) REQUIRE((seen[static_cast<size_t>(m)] > 0) == pb::feasible_rows(m));
+}
+
+void test_env() {
+    for (const char* k : {"DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_M", "DS41_PROFILED_BUDGET_TABLE",
+                          "DS41_PROFILED_BUDGET_SWEEP"}) unsetenv(k);
+    auto c = pb::Config::from_env();
+    REQUIRE(!c.enabled && !c.applies(8) && !c.sweep && c.max_rows == 64 && !c.table_rejected);
+    setenv("DS41_PROFILED_BUDGET", "1", 1);
+    c = pb::Config::from_env();
+    REQUIRE(c.enabled && !c.applies(1) && c.applies(2) && c.applies(16) && !c.applies(17));
+    setenv("DS41_PROFILED_BUDGET", "0", 1);
+    setenv("DS41_PROFILED_BUDGET_MAX_M", "65", 1);
+    setenv("DS41_PROFILED_BUDGET_TABLE", "8:1,2", 1);
+    c = pb::Config::from_env();
+    REQUIRE(!c.enabled && !c.applies(8) && c.max_rows == 64 && c.table_rejected);
+}
+
+} // namespace
+
+int main() {
+    test_matches_exhaustive_search();
+    test_deterministic_and_fair();
+    test_edges();
+    test_step_at_17_rows();
+    test_cost_table();
+    test_accept_probability();
+    test_sweep_covers_sizes();
+    test_env();
+    std::puts("test_profiled_budget_host: OK");
+    return 0;
+}

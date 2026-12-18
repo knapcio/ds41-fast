@@ -66,6 +66,7 @@ int main() {
         "DS41_W2_P24A_WEIGHT_REUSE",
         "DS41_LONGCTX_CERT_PRUNE",
         "DS41_ENGRAM_DRAFT_PREFETCH_FORKS",
+        "DS41_PROFILED_BUDGET",
         "DS41_B18_BUDGET_C4",
         "DS41_B18_BUDGET_C8",
         "DS41_B18_CUTOFF_C4",

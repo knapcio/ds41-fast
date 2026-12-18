@@ -3576,10 +3576,15 @@ struct GlobalScoredPrefixBudget {
         return true;
     }
 
+    // StragglerSync is off by default since v0.8.0 (floor 1 = no priority weight, cutoff 0 = no lead
+    // cap). It withheld drafts from every request more than 16 tokens ahead of a peer, which is most
+    // requests in staggered traffic. Off: +13..18% aggregate at C2..C16 on TP4, same tokens.
+    static constexpr float kDefaultStragglerFloor = 1.0f;
+    static constexpr int   kDefaultLeadCutoff     = 0;
     struct StragglerSyncConfig {
         float tau             = 6.0f;  // DS41_B18_STRAGGLER_TAU, clamped [1.0f, 100.0f]
-        float floor           = 0.02f; // DS41_B18_STRAGGLER_FLOOR, clamped [0.0f, 1.0f]
-        int   lead_cutoff     = 16;    // DS41_B18_LEAD_CUTOFF, >= 0 (0 disables hard lead caps)
+        float floor           = kDefaultStragglerFloor; // DS41_B18_STRAGGLER_FLOOR, clamped [0.0f, 1.0f]
+        int   lead_cutoff     = kDefaultLeadCutoff;     // DS41_B18_LEAD_CUTOFF, >= 0 (0 disables hard lead caps)
         bool  smooth_lead_cap = true;  // Pass 17H.1: DS41_B18_SMOOTH_LEAD_CAP (default 1 = progressive cap)
     };
 
@@ -3596,7 +3601,7 @@ struct GlobalScoredPrefixBudget {
         return std::max(1.0f, std::min(100.0f, parsed));
     }
 
-    static float parse_env_straggler_floor(float default_val = 0.02f,
+    static float parse_env_straggler_floor(float default_val = kDefaultStragglerFloor,
                                            const char* env_name = "DS41_B18_STRAGGLER_FLOOR") noexcept {
         if (!env_name) return default_val;
         const char* val = std::getenv(env_name);
@@ -3609,7 +3614,7 @@ struct GlobalScoredPrefixBudget {
         return std::max(0.0f, std::min(1.0f, parsed));
     }
 
-    static int parse_env_lead_cutoff(int default_val = 16,
+    static int parse_env_lead_cutoff(int default_val = kDefaultLeadCutoff,
                                      const char* env_name = "DS41_B18_LEAD_CUTOFF") noexcept {
         if (!env_name) return default_val;
         const char* val = std::getenv(env_name);
@@ -4078,7 +4083,7 @@ struct GlobalScoredPrefixBudget {
         //   Applies BOTH soft priority weighting `w_b = floor + (1 - floor) * exp(-lead_b / tau)`
         //   AND progressive per-slot hard cap `k_lead_cap(lead_b)` even when budget has slack:
         //     lead <= 4 -> k_max, 5..8 -> min(k_max,3), 9..12 -> min(k_max,2), 13..16 -> 1, >16 -> 0
-        //   Env-tunable via `DS41_B18_SMOOTH_LEAD_CAP=1` (default 1) and `DS41_B18_LEAD_CUTOFF=16` (0 disables).
+        //   Env-tunable via `DS41_B18_SMOOTH_LEAD_CAP=1` (default 1) and `DS41_B18_LEAD_CUTOFF` (default 0 = off; the caps below are for 16).
         std::vector<float> slot_weight(static_cast<size_t>(admitted_roots), 1.0f);
         std::vector<int> slot_depth_cap(static_cast<size_t>(admitted_roots), depth_cap);
         std::vector<uint8_t> stopped(static_cast<size_t>(admitted_roots), 0u);
