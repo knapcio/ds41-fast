@@ -24,6 +24,7 @@ There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`),
 | [Prefix resume](#prefix-resume) | `DS41_PREFIX_RESUME` (level `2`) | Edited or re-asked long prompts reuse the cached prefix: a 128K tail edit takes 0.65&nbsp;s instead of 9.4&nbsp;s |
 | [Fused GLP path](docs/glp.md) | `DS41_GLP_FUSED` | 1–2% faster decode while a GLP vector is loaded; no effect without one |
 | [Decode mHC side stream](docs/tuning.md#decode-kernel--pipeline-defaults) | `DS41_MHC_SIDE_STREAM` | Overlaps the deferred mHC projection with attention during decode (since v0.7.8) |
+| [Decode wait-window L2 prefetch](docs/tuning.md#decode-kernel--pipeline-defaults) | `DS41_L2PF_WINDOWS` (mask `15`), `DS41_ATTN_WINDOW_L2PF` | Prefetches the next weights into L2 while decode waits on collectives and while the attention core runs (since v0.7.9) |
 
 Set `DS41_PREFIX_PARK=0` for cold-prefill benchmarks and for multi-tenant serving, since cached state is shared across requests.
 

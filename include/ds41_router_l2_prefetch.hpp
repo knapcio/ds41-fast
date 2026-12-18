@@ -5,7 +5,8 @@
 //
 // Pure C++17 (no CUDA dependency) covering all three 0-ULP lossless wins:
 //   1. Pass 20B — Attention-Window `wo_a + wo_b` Z2B L2 Prefetch
-//      (`DS41_ATTN_WINDOW_L2PF=1` or `DS41_Z2B_BULK_L2_PREFETCH=1`, default OFF)
+//      (`DS41_ATTN_WINDOW_L2PF`, default ON since v0.7.9: 2 MiB, 1 CTA, 128 ns pace;
+//       `DS41_Z2B_BULK_L2_PREFETCH=1` adds the Z2B bulk form, default OFF)
 //   2. Pass 20D-1 — Certified 0-ULP INT8 Router Screen + Exact BF16 Rescore
 //      (`DS41_CERT_INT8_ROUTER=1`, default ON for M <= 32, BINV=1 exact)
 //   3. Pass 20D-2 — Split-Nibble (`DS41_CERT_SPLIT_NIBBLE`) Decoupling from
@@ -35,10 +36,10 @@ namespace ds41::p20bd {
 // ============================================================================
 inline constexpr int      kAttnL2pfDefaultMaxM      = 12;
 inline constexpr int      kAttnL2pfHardMaxM         = 32;
-inline constexpr double   kAttnL2pfDefaultMb        = 9.0;
+inline constexpr double   kAttnL2pfDefaultMb        = 2.0;  // v0.7.9 (was 9.0)
 inline constexpr double   kAttnL2pfHardMaxMb        = 20.0; // Below GB10's 24 MiB L2
-inline constexpr int      kAttnL2pfDefaultCtas      = 2;
-inline constexpr uint32_t kAttnL2pfDefaultPaceNs    = 0u;
+inline constexpr int      kAttnL2pfDefaultCtas      = 1;    // v0.7.9 (was 2)
+inline constexpr uint32_t kAttnL2pfDefaultPaceNs    = 128u; // v0.7.9 (was 0)
 
 // Silicon-verified default M caps on GB10 (sm_121a):
 //   - Standalone (Ranks 1..3): M <= 6 strictly beats BF16 (-0.328 ms/40L @ M=1, -0.074 ms/40L @ M=6).
@@ -94,10 +95,12 @@ inline bool router_ldg256_enabled() noexcept {
     return enabled;
 }
 
-// Pass 20B: Attention-Window wo_a + wo_b L2 Prefetch (opt-in via DS41_ATTN_WINDOW_L2PF=1;
-// default OFF after live 4-Spark A/B task-10158 lifted C1_prose to 99.0 dec & C2 to 129.4/138.8)
+// Pass 20B: Attention-Window wo_a + wo_b L2 Prefetch. Default ON since v0.7.9 (`0` = off) with
+// the paced 2 MiB / 1 CTA / 128 ns budget and the evict_normal hint (DS41_L2PF_WINDOWS bit 4):
+// TP4 C1 A/B w37/w38 vs v0.7.8. (It was default OFF after task-10158, which measured the old
+// unpaced 9 MiB / 2 CTA / evict_last form while the deferred mHC still filled the windows.)
 inline bool env_attn_window_l2pf() noexcept {
-    return env_flag_default_off("DS41_ATTN_WINDOW_L2PF");
+    return env_flag_default_on("DS41_ATTN_WINDOW_L2PF");
 }
 
 inline bool env_z2b_bulk_l2_prefetch() noexcept {

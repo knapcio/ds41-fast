@@ -7,7 +7,8 @@
 // projection out of the attention and MoE AllReduce windows. Those windows,
 // and the q AllGather wait, now hold a collective wait with DRAM idle.
 //
-// `DS41_L2PF_WINDOWS` is a bit mask (decimal, default 0 = today's behaviour):
+// `DS41_L2PF_WINDOWS` is a bit mask (decimal). Default since v0.7.9: 15 (all
+// four windows; TP4 A/B w37/w38). `0` turns every bit off (v0.7.8 behaviour):
 //
 //   1  W2  q AllGather wait (Direct-MR, post-norm path): the waiting kernel's
 //          spare warps prefetch this layer's wq_b slice (raw FP8, or the Z2B
@@ -15,7 +16,7 @@
 //   2  W4  attention AllReduce wait: prefetch the router gate (bf16, read by
 //          the 48 router CTAs, the long pole of the co-scheduled router +
 //          shared W1W3 grid) first, then shared_w1. Today: shared_w1 + w3.
-//   4  W3  attention-core prefetch (`DS41_ATTN_WINDOW_L2PF=1`): use the
+//   4  W3  attention-core prefetch (`DS41_ATTN_WINDOW_L2PF`, default on): use the
 //          `evict_normal` hint instead of `evict_last`, so prefetched wo_a/wo_b
 //          lines do not outlive their one use and crowd later prefetches.
 //   8  W1  MoE AllReduce wait: prefetch the next layer's sharded wq_a + wkv
@@ -56,9 +57,12 @@ inline constexpr int    kAttnArMaxM    = 42;
 inline constexpr int    kW1QkvMaxM     = 8;
 inline constexpr size_t kSpanCapBytes  = 8u * 1024u * 1024u; // == kGpuDirectRingWaitL2PfMaxBytes
 
-// Decimal 0..15. Anything else (sign, garbage, out of range) is 0: off.
+inline constexpr unsigned kDefaultMask = kAll;
+
+// Unset or empty: the default (15). Decimal 0..15: that mask. Anything else
+// (sign, garbage, out of range) is 0, i.e. off, and init prints a warning.
 inline unsigned parse(const char* v) noexcept {
-    if (v == nullptr || v[0] == '\0') return 0u;
+    if (v == nullptr || v[0] == '\0') return kDefaultMask;
     unsigned out = 0u;
     for (const char* p = v; *p; ++p) {
         if (*p < '0' || *p > '9') return 0u;
@@ -66,6 +70,12 @@ inline unsigned parse(const char* v) noexcept {
         if (out > kAll) return 0u;
     }
     return out;
+}
+
+// False for a set value that `parse` maps to off only because it is malformed.
+inline bool recognised(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return true;
+    return parse(v) != 0u || (v[0] == '0' && v[1] == '\0');
 }
 
 inline unsigned mask() noexcept {

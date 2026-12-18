@@ -79,22 +79,33 @@ static bool test_pass20b_env_and_spans() {
         ScopedEnv e4("DS41_ATTN_L2PF_CTAS", nullptr);
         ScopedEnv e5("DS41_ATTN_L2PF_PACE_NS", nullptr);
 
-        if (env_attn_window_l2pf()) {
-            std::fprintf(stderr, "FAIL: DS41_ATTN_WINDOW_L2PF should default OFF\n");
+        if (!env_attn_window_l2pf()) {
+            std::fprintf(stderr, "FAIL: DS41_ATTN_WINDOW_L2PF should default ON (v0.7.9)\n");
             return false;
         }
         if (env_attn_l2pf_max_m() != 12) {
             std::fprintf(stderr, "FAIL: DS41_ATTN_L2PF_MAX_M default != 12\n");
             return false;
         }
-        if (env_attn_l2pf_cap_bytes() != 9ULL * 1024ULL * 1024ULL) {
-            std::fprintf(stderr, "FAIL: DS41_ATTN_L2PF_MB default != 9 MiB\n");
+        if (env_attn_l2pf_cap_bytes() != 2ULL * 1024ULL * 1024ULL) {
+            std::fprintf(stderr, "FAIL: DS41_ATTN_L2PF_MB default != 2 MiB\n");
             return false;
         }
-        if (env_attn_l2pf_ctas() != 2 || env_attn_l2pf_pace_ns() != 0u) {
+        if (env_attn_l2pf_ctas() != 1 || env_attn_l2pf_pace_ns() != 128u) {
             std::fprintf(stderr, "FAIL: unexpected default CTAS/PACE_NS\n");
             return false;
         }
+    }
+
+    // 1b. The off switches
+    {
+        ScopedEnv e1("DS41_ATTN_WINDOW_L2PF", "0");
+        ScopedEnv e2("DS41_ATTN_L2PF_PACE_NS", "0");
+        if (env_attn_window_l2pf() || env_attn_l2pf_pace_ns() != 0u) return false;
+    }
+    {
+        ScopedEnv e1("DS41_ATTN_WINDOW_L2PF", "");
+        if (!env_attn_window_l2pf()) return false;
     }
 
     // 2. Overrides & clamps

@@ -23,8 +23,10 @@ int g_fail = 0;
 using namespace ds41::l2pf_windows;
 
 void test_parse() {
-    CHECK(parse(nullptr) == 0u);
-    CHECK(parse("") == 0u);
+    // v0.7.9: unset/empty = all four windows; "0" = off.
+    CHECK(kDefaultMask == kAll);
+    CHECK(parse(nullptr) == kAll);
+    CHECK(parse("") == kAll);
     CHECK(parse("0") == 0u);
     CHECK(parse("1") == kAgWqb);
     CHECK(parse("2") == kAttnArGate);
@@ -38,6 +40,9 @@ void test_parse() {
     CHECK(parse("0x3") == 0u);
     CHECK(parse("on") == 0u);
     CHECK(parse("99999999999999999999") == 0u);  // no overflow wrap
+    // recognised(): only malformed set values warn.
+    CHECK(recognised(nullptr) && recognised("") && recognised("0") && recognised("15") && recognised("9"));
+    CHECK(!recognised("16") && !recognised("on") && !recognised("1 ") && !recognised("-1") && !recognised("00x"));
 }
 
 void test_gates() {

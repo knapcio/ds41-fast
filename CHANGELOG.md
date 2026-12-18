@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.7.9 — unreleased
+
+Faster single-stream decode: L2 prefetch in every decode wait window.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Single-Stream Decode
+
+- **Wait-window L2 prefetch (`DS41_L2PF_WINDOWS`, default `15`):** v0.7.8 moved the deferred mHC projection out of the AllReduce windows, so decode now spends those windows, and the q AllGather wait, waiting on the network with DRAM idle. The waiting kernel's spare warps prefetch the weights read next and stop when the collective lands:
+  - the q AllGather wait prefetches this layer's wq_b slice (bit `1`, new);
+  - the attention AllReduce wait prefetches the router gate, then shared_w1 (bit `2`; was shared_w1 + shared_w3);
+  - the MoE AllReduce wait prefetches the next layer's wq_a + wkv slices (bit `8`; was wq_a + wq_b).
+- **Attention-core prefetch on by default (`DS41_ATTN_WINDOW_L2PF`, default `1`):** the first 2&nbsp;MiB of wo_a are prefetched on the aux stream during the attention core, 1 CTA paced at 128&nbsp;ns per line, with the `evict_normal` hint (bit `4`; was `evict_last`). The new defaults are `DS41_ATTN_L2PF_MB=2`, `DS41_ATTN_L2PF_CTAS=1`, `DS41_ATTN_L2PF_PACE_NS=128` (were `9`, `2`, `0`).
+- Only prefetch hints are issued: no store, no change to any compute kernel's inputs, and no collective added, removed, reordered or resized. Output is therefore bit-identical, and the settings are not part of the startup agreement. Set `DS41_L2PF_WINDOWS=0 DS41_ATTN_WINDOW_L2PF=0` to restore v0.7.8. Init prints the effective mask and budget on every rank.
+- `DS41_RING_WAIT_L2PF_SKIP_WHEN_MHC_DEFERRED=1` no longer skips the prefetch in a window whose mHC projection runs on the side stream.
+
+TP4 numbers: TODO
+
+### Tests
+
+- `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, and the read time saved per window.
+
 ## v0.7.8 — 2026-12-18
 
 Faster single-stream decode: the deferred mHC projection runs on its own CUDA stream.

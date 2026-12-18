@@ -19,6 +19,7 @@
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_kv_layout.hpp"
+#include "ds41_l2pf_windows.hpp"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_prefill_pingpong.hpp"
@@ -84,6 +85,13 @@ int main() {
         "DS41_MHC_BEHIND_AR",
         "DS41_MHC_SIDE_STREAM",
         "DS41_MHC_SIDE_STREAM_PREFILL",
+        "DS41_L2PF_WINDOWS",
+        "DS41_ATTN_WINDOW_L2PF",
+        "DS41_ATTN_L2PF_MB",
+        "DS41_ATTN_L2PF_CTAS",
+        "DS41_ATTN_L2PF_PACE_NS",
+        "DS41_ATTN_L2PF_MAX_M",
+        "DS41_Z2B_BULK_L2_PREFETCH",
     };
     for (const char* k : cleared) unsetenv(k);
 
@@ -130,6 +138,14 @@ int main() {
     assert(ds41::mhc_behind_ar::env_mhc_behind_ar() == true);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
     assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);
+    // v0.7.9: L2 prefetch in all four decode wait windows (TP4 arm l2n_all).
+    assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 15u);
+    assert(ds41::p20bd::env_attn_window_l2pf() == true);
+    assert(ds41::p20bd::env_attn_l2pf_cap_bytes() == 2ull * 1024 * 1024);
+    assert(ds41::p20bd::env_attn_l2pf_ctas() == 1);
+    assert(ds41::p20bd::env_attn_l2pf_pace_ns() == 128u);
+    assert(ds41::p20bd::env_attn_l2pf_max_m() == 12);
+    assert(ds41::p20bd::env_z2b_bulk_l2_prefetch() == false);
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
     setenv("DS41_C64_K0_MIN_SLOTS", "32", 1);
@@ -164,6 +180,17 @@ int main() {
     setenv("DS41_MHC_SIDE_STREAM", "on", 1);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kOff);
     assert(ds41::engram_dpf::draft_forks_enabled("0") == false);
+    // v0.7.9 off switches: DS41_L2PF_WINDOWS=0 and DS41_ATTN_WINDOW_L2PF=0 restore v0.7.8.
+    setenv("DS41_L2PF_WINDOWS", "", 1);
+    assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 15u);
+    setenv("DS41_L2PF_WINDOWS", "0", 1);
+    assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
+    setenv("DS41_L2PF_WINDOWS", "9", 1);
+    assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 9u);
+    setenv("DS41_L2PF_WINDOWS", "on", 1);
+    assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
+    setenv("DS41_ATTN_WINDOW_L2PF", "0", 1);
+    assert(ds41::p20bd::env_attn_window_l2pf() == false);
     // Strict boolean parsing for DS41_PP_W1W3_P43A: unset/empty/"1" -> true, malformed -> false.
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a(nullptr) == true);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("") == true);
