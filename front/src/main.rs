@@ -1965,6 +1965,7 @@ fn driver_loop(
 
         // 1. Drain ALL queued cancels first
         let mut slot_membership_changed = false;
+        let mut engine_cancelled = false;
         for req_id in pending.cancels {
             if active_senders.remove(&req_id).is_some() {
                 slot_membership_changed = true;
@@ -1972,11 +1973,25 @@ fn driver_loop(
             if engine.cancel(req_id) == ffi::DS41_OK {
                 draining_cancels.insert(req_id);
                 slot_membership_changed = true;
+                engine_cancelled = true;
             }
         }
 
+        // A resend that arrives with the cancel of the request it replaces (client Esc + retry)
+        // must be admitted after the cancelled slot is finished and parked, so that it hits the
+        // cached prefix: step once first and admit these submits in the next iteration.
+        let mut pending_submits = pending.submits;
+        if engine_cancelled && !pending_submits.is_empty() && faulted_rc.is_none() {
+            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(job) = pending_submits.pop_back() {
+                guard.submits.push_front(job);
+            }
+            queued_submits.store(guard.submits.len() as u64, Ordering::Relaxed);
+            queue.pending.store(true, Ordering::Release);
+        }
+
         // 2. Drain ALL queued submits together before stepping
-        for job in pending.submits {
+        for job in pending_submits {
             if let Some(frc) = faulted_rc {
                 let _ = job.reply_rc.send((frc, None));
                 continue;
@@ -9478,5 +9493,49 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(prom.contains("ds41_prefix_requests_total{outcome=\"miss\"} "));
         assert!(prom.contains("ds41_prefix_reused_tokens_total "));
         assert!(prom.contains("ds41_prefix_cancel_parks_total{mode=\"resume_only\"} 0"));
+    }
+
+    #[test]
+    fn resend_queued_with_its_cancel_is_admitted_after_the_cancelled_slot_is_reaped() {
+        // One slot: the resend can only be admitted once the cancelled request has left the
+        // engine. Before the fix the driver admitted it in the same iteration -> ADMISSION.
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 1).unwrap());
+        let driver = EngineDriver::with_coalesce_us(eng, 0);
+        let mut params = parse_chat_req_params(
+            &parse_json(r#"{"temperature":0,"max_tokens":32768}"#).unwrap(),
+            NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed),
+        ).unwrap();
+        let first_id = params.request_id;
+        let mut first = driver.submit_request(&params, vec![0, 5, 6, 7]).unwrap();
+        let mut wait = GenerationWait::new(Duration::from_secs(5), &|| false);
+        assert!(!first.recv_next(&mut wait).unwrap().is_empty());
+        // Cancel + resend in ONE driver iteration (both queued under one inbox lock).
+        params.request_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        params.max_tokens = 4;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
+        {
+            let mut g = driver.inbox.inbox.lock().unwrap();
+            g.cancels.push_back(first_id);
+            g.submits.push_back(SubmitJob {
+                params: clone_req_params(&params),
+                prompt_ids: vec![0, 5, 6, 7],
+                images: Vec::new(),
+                reply_rc: reply_tx,
+                tok_tx,
+                queued_at: None,
+            });
+            driver.inbox.pending.store(true, Ordering::Release);
+            driver.inbox.wake.notify_one();
+        }
+        let (rc, _prefix) = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(rc, ffi::DS41_OK, "resend must be admitted after the cancelled slot is reaped");
+        if let StepRecv::Driver { finished, .. } = &mut first {
+            *finished = true; // already cancelled through the inbox
+        }
+        let resend = StepRecv::Driver { driver: &driver, req_id: params.request_id, rx: tok_rx, finished: false, prefix: None };
+        let r = run_stream_to_completion_with_limits(resend, 20, Duration::from_secs(2), &|| false).unwrap();
+        assert_eq!(r.completion_tokens, 4);
+        assert!(driver.is_healthy());
     }
 }
