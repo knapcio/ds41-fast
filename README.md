@@ -4,27 +4,28 @@
 
 There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`), raw ConnectX-7 200G RoCE RDMA, lossless speculative decoding (`BINV=1`), and a small Rust server speaking both OpenAI and Anthropic APIs.
 
-**Current version · v0.7.8** (2026-12-18) ·
+**Current version · v0.7.9** (2026-12-18) ·
 [Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Tuning](docs/tuning.md) · [Architecture](docs/architecture.md) · [Design notes](docs/design-notes.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
 
 ## ✨ What you get
 
-- **Single-stream decode:** **92.2&nbsp;tok/s** geomean on `speedbench` with thinking on, **116.9&nbsp;ms** median TTFT
-- **Concurrent decode:** **344.2&nbsp;tok/s** across 16 streams (286&nbsp;ms TTFT), **547.1&nbsp;tok/s** across 64 (989&nbsp;ms TTFT)
-- **Cold prefill:** **13,547&nbsp;tok/s** at 8K, **15,713&nbsp;tok/s** at 64K, **15,277&nbsp;tok/s** at 256K
-- **Lossless:** original weights, speculative decoding with `BINV=1` and byte-identical output under load. Scores **1,533.2 (98.4%, Grade&nbsp;A)** on RealMark quick and **71/75** on `qeval`
+- **Single-stream decode:** **94.4&nbsp;tok/s** geomean on `speedbench` with thinking on, **117.0&nbsp;ms** median TTFT
+- **Concurrent decode:** TODO(final build) across 16 streams, TODO(final build) across 64
+- **Cold prefill:** **13,910&nbsp;tok/s** at 8K, **15,733&nbsp;tok/s** at 64K, **15,473&nbsp;tok/s** at 256K (no GLP vector, about 0.1&nbsp;s of fixed overhead subtracted)
+- **Lossless:** original weights, and speculative decoding that gives the same output alone or under load (`BINV=1`). Scores **1,898.1 (98.7%, Grade&nbsp;A)** on RealMark quick and **72/75** on `qeval`
 - **Context:** **1M tokens** per request, with a shared 20,971,520-token KV pool, 64 slots and an 8&nbsp;GiB/rank Engram cache
 - **APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (including Claude Code), with live SSE streaming of thinking, prose and tool-call arguments
 
-**On by default** (since v0.7.6 unless noted), all bit-exact. Set the variable to `0` to turn one off:
+**On by default** (since v0.7.6 unless noted). Set the variable to `0` to turn one off. The shipped defaults are [the values we run in production](docs/tuning.md#2-built-in-production-defaults-no-longer-needed-in-clusterconf), so there is nothing to tune first:
 
 | Feature | Variable | What it does |
 | :--- | :--- | :--- |
-| [Prefix caching](docs/running.md#multi-turn-prefix-caching) | `DS41_PREFIX_PARK` | Cuts TTFT for 64K&nbsp;+&nbsp;301 new tokens from 4,344&nbsp;ms to 270&nbsp;ms |
-| [Prefix resume](#prefix-resume) | `DS41_PREFIX_RESUME` (level `2`) | Edited or re-asked long prompts reuse the cached prefix: a 128K tail edit takes 0.65&nbsp;s instead of 9.4&nbsp;s |
+| [Prefix caching](docs/running.md#multi-turn-prefix-caching) | `DS41_PREFIX_PARK` | TODO(final build): TTFT of a repeated 57.5K prompt and of a 64K follow-up |
+| [Prefix resume](#prefix-resume) | `DS41_PREFIX_RESUME` (level `2`) | Edited or re-asked long prompts reuse the cached prefix: a 128K tail edit takes TODO(final build) instead of a full prefill |
 | [Fused GLP path](docs/glp.md) | `DS41_GLP_FUSED` | 1–2% faster decode while a GLP vector is loaded; no effect without one |
 | [Decode mHC side stream](docs/tuning.md#decode-kernel--pipeline-defaults) | `DS41_MHC_SIDE_STREAM` | Overlaps the deferred mHC projection with attention during decode (since v0.7.8) |
 | [Decode wait-window L2 prefetch](docs/tuning.md#decode-kernel--pipeline-defaults) | `DS41_L2PF_WINDOWS` (mask `15`), `DS41_ATTN_WINDOW_L2PF` | Prefetches the next weights into L2 while decode waits on collectives and while the attention core runs (since v0.7.9) |
+| [Equal drafting for concurrent requests](docs/tuning.md#decode-kernel--pipeline-defaults) | `DS41_B18_LEAD_CUTOFF` (`0`), `DS41_B18_STRAGGLER_FLOOR` (`1`) | +13–18% aggregate at 2–16 requests that do not start together (since v0.7.9). `16` and `0.02` restore the old limit |
 
 Set `DS41_PREFIX_PARK=0` for cold-prefill benchmarks and for multi-tenant serving, since cached state is shared across requests.
 
@@ -40,7 +41,7 @@ The default build needs a 200G RoCE switch.
 
 ## 📊 Performance
 
-Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and profiling off. The `speedbench` quick table and prefix caching results are from v0.7.2, and the live checks table is from v0.7.0. All other figures are from the v0.6.0 release run.
+Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example configuration](scripts/cluster.conf.example), no GLP vector and profiling off, on 2026-12-18. The concurrency, long-context, prefix-caching and prefix-resume tables are from the final v0.7.9 build. All other figures are from the v0.7.9 release candidate, which lacks the Engram fix, the prefix-cache changes and the two concurrency defaults. `speedbench`, `sparkDash` and cold long-context figures use `DS41_PREFIX_PARK=0`, so every prompt is a cold prefill.
 
 ### speedbench
 
@@ -48,35 +49,40 @@ Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example c
 
 | Category | Prompts | Geomean | tok/step |
 | :--- | ---: | ---: | ---: |
-| **ALL** | **30** | **92.2&nbsp;tok/s** | **2.95** |
-| Agentic | 4 | 113.9&nbsp;tok/s | 3.88 |
-| Structured | 4 | 104.2&nbsp;tok/s | 3.54 |
-| Code | 6 | 100.1&nbsp;tok/s | 3.35 |
-| Long context | 4 | 90.3&nbsp;tok/s | 2.95 |
-| Multilingual | 4 | 79.8&nbsp;tok/s | 2.31 |
-| Prose | 8 | 79.6&nbsp;tok/s | 2.36 |
+| **ALL** | **30** | **94.4&nbsp;tok/s** | **2.89** |
+| Agentic | 4 | 113.3&nbsp;tok/s | 3.84 |
+| Structured | 4 | 103.9&nbsp;tok/s | 3.46 |
+| Code | 6 | 104.3&nbsp;tok/s | 3.57 |
+| Long context | 4 | 92.0&nbsp;tok/s | 2.89 |
+| Multilingual | 4 | 83.0&nbsp;tok/s | 2.39 |
+| Prose | 8 | 82.4&nbsp;tok/s | 2.41 |
 
-All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-call spikes). Median is **91.4&nbsp;tok/s**, aggregate **90.2&nbsp;tok/s** and median TTFT **116.9&nbsp;ms**. Both sentinels were byte-identical, with 0.334% drift. Tool calls stream live: `agentic-01` runs at 135–190&nbsp;tok/s with about 500&nbsp;ms TTFT.
+All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-call spikes). Median is **92.2&nbsp;tok/s**, aggregate **92.6&nbsp;tok/s** and median TTFT **117.0&nbsp;ms**. Both sentinels were byte-identical, with -0.436% drift. Tool calls stream live: `agentic-01` runs at 136–189&nbsp;tok/s with about 500&nbsp;ms TTFT.
 
-**Cold long context:** `speedbench longctx`
+**Cold long context:** `speedbench longctx`, geometric mean of 3 documents per size
 
 | Context | Decode | TTFT | Tokens |
 | :--- | ---: | ---: | ---: |
-| 16K | **99.0&nbsp;tok/s** | 1.53&nbsp;s | 18,572 |
-| 64K | **100.1&nbsp;tok/s** | 5.27&nbsp;s | 73,936 |
+| 16K | TODO(final build) | TODO | TODO |
+| 64K | TODO(final build) | TODO | TODO |
 
 ### Multi-turn prefix caching
 
-`DS41_PREFIX_PARK=1` with `BINV=1`, compared with cold runs at `DS41_PREFIX_PARK=0`
+Median of 3, compared with a cold prefill of the same prompt (`DS41_PREFIX_PARK=0`)
 
 | Prompt | Cold TTFT | Cached TTFT | Speedup |
 | :--- | ---: | ---: | ---: |
-| 18K | 1,592&nbsp;ms | **82.8&nbsp;ms** | **19.2×** |
-| 57.5K | 3,939&nbsp;ms | **92.5&nbsp;ms** | **42.6×** |
-| 20K + 301 new tokens | 1,628&nbsp;ms | **257&nbsp;ms** | **6.3×** |
-| 64K + 301 new tokens | 4,344&nbsp;ms | **270&nbsp;ms** | **16.1×** |
+| 18K, same prompt again | TODO(final build) | TODO | TODO |
+| 57.5K, same prompt again | TODO(final build) | TODO | TODO |
+| 20K + 300 new tokens | TODO(final build) | TODO | TODO |
+| 64K + 300 new tokens | TODO(final build) | TODO | TODO |
+| 64K + 6,000 new tokens | TODO(final build) | TODO | TODO |
 
-Exactness rule: a cached prefix is reused only where every recomputed row runs in the same kernel class as a cold prefill. A continuation after a checkpoint must be at least 4,096 rows in every chunk (the full prefill-chunk class), the cold run's final chunk must be in that class, and the parked rows below the hit must come from such chunks; an identical prompt reuses only a prompt-end checkpoint. Anything else (for example a short follow-up turn) is redirected to prefix resume (at least about 5.1K rows recomputed) or a cold prefill. Before this rule (v0.7.6 to v0.7.9), short continuations of at most 1,024 rows ran the small-batch kernel set and could differ from a cold prefill (TP4 w42). The table was measured before the rule: the exact-repeat rows (18K, 57.5K) still apply, while the "+301 new tokens" rows are now served by prefix resume (about 5.1K rows recomputed), so their cached TTFT is higher. Caching is on by default since v0.7.6; set `DS41_PREFIX_PARK=0` to [measure cold prefill](docs/running.md#multi-turn-prefix-caching).
+- **Same prompt again:** nothing is recomputed.
+- **Short follow-up:** at least about 5.1K rows are recomputed through [prefix resume](#prefix-resume), so that they run in the same kernels as a cold prefill. Before v0.7.9 only the new rows were computed, which was faster but could change the output.
+- **Follow-up of 4,096 or more rows:** only the new rows are computed, if the chunk layout allows it.
+
+See the [exactness rule](docs/running.md#exactness-rule) for details. Caching is on by default since v0.7.6; set `DS41_PREFIX_PARK=0` to [measure cold prefill](docs/running.md#multi-turn-prefix-caching).
 
 ### Prefix resume
 
@@ -84,33 +90,33 @@ On by default since v0.7.6 (`DS41_PREFIX_RESUME=2` with prefix caching). A promp
 
 | Case | Cold TTFT | Resumed TTFT |
 | :--- | ---: | ---: |
-| 128K document, last 200 tokens edited | 9.41&nbsp;s | **0.65&nbsp;s** |
-| 128K document, edit at 64.5K | 6.28&nbsp;s | **2.03&nbsp;s** |
-| 40K document, new question | 3.01&nbsp;s | **0.61&nbsp;s** |
-| 17K document, new question | 1.70&nbsp;s | **0.90&nbsp;s** |
+| 128K document, last 200 tokens edited | TODO(final build) | TODO |
+| 128K document, edit at 64.5K | TODO(final build) | TODO |
+| 40K document, new question | TODO(final build) | TODO |
+| 17K document, new question | TODO(final build) | TODO |
 
-Outputs match cold prefill on all validation cases at `T=0` and seeded `T=1`. `DS41_PREFIX_RESUME=1` is the conservative variant: it replays whole prefill chunks, so it is slower (about 2.6&nbsp;s for the 128K tail edit).
+`DS41_PREFIX_RESUME=1` is the conservative variant: it replays whole prefill chunks, so it is slower (about TODO(final build) for the 128K tail edit).
 
 ### Quality and qualification
 
 | Check | Result | Scope |
 | :--- | :--- | :--- |
-| RealMark (quick) | **1,533.2&nbsp;·&nbsp;98.4%&nbsp;(A)** | 1 lane, 3 tool-calling tasks, 21K ctx, thinking off, 47.8&nbsp;s, 0% leak |
-| qeval (75 tasks) | **71/75&nbsp;(94.7%)** | code&nbsp;24/25 · format&nbsp;7/7 · json&nbsp;6/8 · math&nbsp;13/14 · prose&nbsp;5/5 · reason&nbsp;16/16 |
+| RealMark (quick) | **1,898.1&nbsp;·&nbsp;98.7%&nbsp;(A)** | 1 lane, 3 tool-calling tasks, 21K ctx, thinking off, 33.4&nbsp;s, 0% leak |
+| qeval (75 tasks) | **72/75&nbsp;(96.0%)** | code&nbsp;24/25 · format&nbsp;7/7 · json&nbsp;6/8 · math&nbsp;14/14 · prose&nbsp;5/5 · reason&nbsp;16/16 |
 | Determinism | **PASS&nbsp;(8/8&nbsp;+&nbsp;solo=C8)** | T=0 and T=1.0 thinking on, BINV=1, byte-identical |
 | RDMA counters | **PASS&nbsp;(delta=0)** | 16/16 ConnectX-7 `packet_seq_err` counters across 4 nodes |
-| Needle retrieval | **PASS&nbsp;(2/2)** | 118,752&nbsp;tokens (14.5K&nbsp;tok/s) and 459,951&nbsp;tokens (14.3K&nbsp;tok/s) |
-| C64 isolation | **PASS&nbsp;(0&nbsp;leaks)** | 64 concurrent slots, 4.68–5.25&nbsp;GiB free RAM post-peak |
+| Needle retrieval | **PASS&nbsp;(2/2)** | 118,752&nbsp;tokens (14.7K&nbsp;tok/s) and 459,951&nbsp;tokens (14.4K&nbsp;tok/s) |
+| C64 isolation | **PASS&nbsp;(0&nbsp;leaks)** | 64 concurrent slots, 4.81–5.78&nbsp;GiB free RAM post-peak |
 | SSE & disconnect | **PASS** | `[DONE]` + usage, mid-stream abort reaps slot to 0 |
 
-**v0.7.0 live checks** on four Sparks, with RDMA `delta=0` on 16/16 counters in every mode:
+**v0.7.9 live checks** on four Sparks, with RDMA `delta=0` on 16/16 counters in every mode:
 
 | Mode | Result | Free RAM per node |
 | :--- | :--- | ---: |
-| Default (Vision and GLP off) | **PASS&nbsp;(6/6)** `qualify`, 0&nbsp;B extra VRAM, 0 extra kernels | 5.80–6.64&nbsp;GiB |
-| `--vision` | **PASS** OpenAI PNG OCR and shapes · Anthropic JPEG in 0.74&nbsp;s · 9.5K-token context with a late PNG in 2.03&nbsp;s | 5.27–6.37&nbsp;GiB |
+| Default (Vision and GLP off) | **PASS&nbsp;(6/6)** `qualify`, 0&nbsp;B extra VRAM, 0 extra kernels | 5.33–6.13&nbsp;GiB |
+| `--vision` | **PASS** OpenAI PNG OCR and shapes · Anthropic JPEG in 0.69&nbsp;s · 9.5K-token context with a late PNG in 2.02&nbsp;s | 5.07–6.06&nbsp;GiB |
 | `--vision`, text-only requests | **0-ULP** match vs stock | — |
-| `--glp` | **PASS** alpha 0.0 is a 0-ULP no-op · alpha 1.0 steering active, alone and with `--vision` | 5.2–6.3&nbsp;GiB |
+| `--glp` | **PASS** alpha 0.0 is a 0-ULP no-op · alpha 1.0 steering active, alone and with `--vision` | 4.99–6.16&nbsp;GiB |
 
 Vision adds 0.00&nbsp;MiB of weight RAM and a 211.30&nbsp;MiB workspace.
 
@@ -127,27 +133,29 @@ Vision adds 0.00&nbsp;MiB of weight RAM and a 211.30&nbsp;MiB workspace.
 
 | Concurrency | Aggregate | Per stream | TTFT |
 | :--- | ---: | ---: | ---: |
-| ×1<sup>1</sup> | **88.6&nbsp;tok/s** | 88.6&nbsp;tok/s | 128&nbsp;ms |
-| ×2 | **125.5&nbsp;tok/s** | 63.1&nbsp;tok/s | 172&nbsp;ms |
-| ×4 | **175.4&nbsp;tok/s** | 44.0&nbsp;tok/s | 224&nbsp;ms |
-| ×8 | **248.9&nbsp;tok/s** | 31.2&nbsp;tok/s | 331&nbsp;ms |
-| ×16 | **344.2&nbsp;tok/s** | 21.6&nbsp;tok/s | 286&nbsp;ms |
-| ×32 | **386.2&nbsp;tok/s** | 12.1&nbsp;tok/s | 548&nbsp;ms |
-| ×64 | **547.1&nbsp;tok/s** | 8.6&nbsp;tok/s | 989&nbsp;ms |
+| ×1<sup>1</sup> | **82.2&nbsp;tok/s** | 82.2&nbsp;tok/s | 146&nbsp;ms |
+| ×2 | TODO(final build) | TODO | TODO |
+| ×4 | TODO(final build) | TODO | TODO |
+| ×8 | TODO(final build) | TODO | TODO |
+| ×16 | TODO(final build) | TODO | TODO |
+| ×32 | TODO(final build) | TODO | TODO |
+| ×64 | TODO(final build) | TODO | TODO |
 
-<sup>1</sup> 10-run `×1` stability check (`T=1.0`, thinking on): **88.4&nbsp;tok/s** median (**87.3&nbsp;tok/s** mean, range `76.7–97.2`), **126&nbsp;ms** median TTFT.
+<sup>1</sup> 10-run `×1` stability check (`T=1.0`, thinking on): **87.3&nbsp;tok/s** median (**87.3&nbsp;tok/s** mean, range `81.9–93.3`), **126&nbsp;ms** median TTFT.
 
-**Prefill:** cold, unique prompts (`sparkDash` 16-token overhead calibration, 98.6&nbsp;ms)
+**Prefill:** cold, unique prompts, no GLP vector (`sparkDash` 16-token overhead calibration, 100.9&nbsp;ms)
+
+The rate is tokens / (TTFT − overhead): `sparkDash` subtracts the time to first token of a 16-token prompt, about 0.1&nbsp;s. The TTFT column is the full measured time. With a GLP vector, prefill usually takes another path and the rates differ.
 
 | Context | Prefill | TTFT | Tokens |
 | :--- | ---: | ---: | ---: |
-| 4K | **9,701.8&nbsp;tok/s** | 523&nbsp;ms | 4,119 |
-| 8K | **13,546.5&nbsp;tok/s** | 705&nbsp;ms | 8,210 |
-| 16K | **14,814.4&nbsp;tok/s** | 1.21&nbsp;s | 16,402 |
-| 32K | **15,307.9&nbsp;tok/s** | 2.24&nbsp;s | 32,789 |
-| 64K | **15,713.5&nbsp;tok/s** | 4.27&nbsp;s | 65,559 |
-| 128K | **15,690.0&nbsp;tok/s** | 8.45&nbsp;s | 131,092 |
-| 256K | **15,276.9&nbsp;tok/s** | 17.26&nbsp;s | 262,165 |
+| 4K | **9,913.3&nbsp;tok/s** | 516&nbsp;ms | 4,117 |
+| 8K | **13,910.2&nbsp;tok/s** | 691&nbsp;ms | 8,212 |
+| 16K | **14,912.5&nbsp;tok/s** | 1.20&nbsp;s | 16,406 |
+| 32K | **15,370.2&nbsp;tok/s** | 2.23&nbsp;s | 32,787 |
+| 64K | **15,732.8&nbsp;tok/s** | 4.27&nbsp;s | 65,552 |
+| 128K | **15,724.9&nbsp;tok/s** | 8.44&nbsp;s | 131,092 |
+| 256K | **15,473.3&nbsp;tok/s** | 17.04&nbsp;s | 262,163 |
 
 See [quality checks](docs/quality.md) for the method and [historical benchmarks](docs/benchmarks.md) for individual GPU kernels and simulator calibration.
 

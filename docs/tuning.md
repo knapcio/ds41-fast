@@ -35,7 +35,9 @@ These are the only settings normally configured per cluster:
 
 ## 2. Built-In Production Defaults (No Longer Needed in `cluster.conf`)
 
-All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any variable explicitly in `DS41_ENV=(...)` to override it.
+**The shipped defaults are our production values.** Nothing here is left at a test or debug setting, and you do not need to enable anything to get the published performance. `test_default_flags_parity_host` checks the main ones when the variables are unset.
+
+Set any variable explicitly in `DS41_ENV=(...)` to override it.
 
 ### Shipped Defaults
 
@@ -193,8 +195,8 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILED_BUDGET_MAX_M` | `64` | Largest verify batch the profiled budget may choose (`2..64`). |
 | `DS41_PROFILED_BUDGET_TABLE` | unset | Replaces cost-table rows: `C:ms,...;C:...` with `C` in `2,4,8,16` and nine values for `M = 1,8,9,16,17,24,32,48,64`. |
 | `DS41_PROFILED_BUDGET_SWEEP` | `0` | Calibration only: cycles the verify batch size and logs each step time on rank 0. |
-| `DS41_B18_LEAD_CUTOFF` | `0` | Drafting stops for a request more than this many tokens ahead of a peer with a similar `max_tokens`. `0` = no limit (default since v0.8.0; was `16`). |
-| `DS41_B18_STRAGGLER_FLOOR` | `1` | Smallest draft priority of a request ahead of its peers. `1` = equal priority (default since v0.8.0; was `0.02`). |
+| `DS41_B18_LEAD_CUTOFF` | `0` | Drafting stops for a request more than this many tokens ahead of a peer with a similar `max_tokens`. `0` = no limit (default since v0.7.9; was `16`). |
+| `DS41_B18_STRAGGLER_FLOOR` | `1` | Smallest draft priority of a request ahead of its peers. `1` = equal priority (default since v0.7.9; was `0.02`). |
 | `DS41_B18_BUDGET_C4` | `20` | PB-B18 verify row budget anchor at concurrency 4. |
 | `DS41_B18_BUDGET_C8` | `24` | PB-B18 verify row budget anchor at concurrency 8. |
 | `DS41_B18_CUTOFF_C4` | `0.55` | MoE-TETRIS survival cutoff anchor at concurrency 4. |
