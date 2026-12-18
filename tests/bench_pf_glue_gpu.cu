@@ -295,7 +295,7 @@ void run_all() {
             time_ms(nm, m * K * 3e-9, [&] { ds41::engram_dedup_p24d::launch_engram_gather_quant_mxfp8(rows, uniq, fp8, fsc, m, K, g_s); });
             std::snprintf(nm, sizeof nm, "engram gate_add m=%d", m);
             ab(nm, [&] { rt_engram_gate_add_kernel<<<dim3(kHcMult, m), 256, 0, g_s>>>(h4, ekv, qw, ds41::pack::DTYPE_BF16, true, kw, ds41::pack::DTYPE_BF16, true, m, H, kRmsNormEps, uniq, nullptr); },
-                   [&] { rt_engram_gate_add_fast_kernel<<<dim3(kHcMult, m), 256, 0, g_s>>>(h4, ekv, qw, true, kw, true, m, kRmsNormEps, uniq, nullptr); });
+                   [&] { rt_engram_gate_add_prefill_kernel<<<dim3(kHcMult, m), 256, 0, g_s>>>(h4, ekv, qw, true, kw, true, m, kRmsNormEps, uniq, nullptr); });
             std::snprintf(nm, sizeof nm, "engram gate_add fast m=%d", m);
             time_ms(nm, m * H * 2e-9 * (4 + 4 + 4 + 1), [&] {
                 launch_engram_gate_add(h4, ekv, qw, ds41::pack::DTYPE_BF16, true, kw, ds41::pack::DTYPE_BF16, true, m, uniq, nullptr, g_s); });
@@ -355,7 +355,7 @@ void test_gate_add(int rounds = 1, bool unordered_copy = false) {
         CK(cudaMemcpy(map, mp.data(), MM * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(mask, mk.data(), MM, cudaMemcpyHostToDevice));
         const bool four = seed % 2; const int32_t* mpp = seed % 4 < 2 ? map : nullptr; const uint8_t* mkp = seed % 3 == 2 ? mask : nullptr;
         auto run = [&](bool fast, __nv_bfloat16* h) {
-            if (fast) rt_engram_gate_add_fast_kernel<<<dim3(4, m), 256, 0, g_s>>>(h, kv, qw, four, kw, four, m, kRmsNormEps, mpp, mkp);
+            if (fast) rt_engram_gate_add_prefill_kernel<<<dim3(4, m), 256, 0, g_s>>>(h, kv, qw, four, kw, four, m, kRmsNormEps, mpp, mkp);
             else rt_engram_gate_add_kernel<<<dim3(4, m), 256, 0, g_s>>>(h, kv, qw, BF, four, kw, BF, four, m, H, kRmsNormEps, mpp, mkp);
         };
         if (unordered_copy) { // the first version of this test: shows the race, proves nothing about the kernels

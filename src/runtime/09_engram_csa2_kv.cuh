@@ -70,7 +70,7 @@ __global__ void rt_engram_gate_add_kernel(
 //     therefore takes the identical single rounding per element, in the identical order:
 //     thread t adds elements t, t+256, ... and the shared tree folds 256 partials as before.
 //   - 3 FP64 operations per element instead of 10; rows move through shared memory as uint4.
-__global__ void rt_engram_gate_add_fast_kernel(
+__global__ void rt_engram_gate_add_prefill_kernel(
     __nv_bfloat16* __restrict__ h4,
     const __nv_bfloat16* __restrict__ kv_25600,
     const __nv_bfloat16* __restrict__ q_weight, bool q_is_4stream,
@@ -169,10 +169,10 @@ __global__ void rt_engram_gate_add_fast_kernel(
     }
 }
 
-// Runs the fast kernel when its layout conditions hold (DS41_ENGRAM_GATE_FAST, default on).
-inline bool env_engram_gate_fast() noexcept {
+// Runs the fast kernel when its layout conditions hold (DS41_ENGRAM_GATE_PREFILL, default on).
+inline bool env_engram_gate_prefill() noexcept {
     static const bool on = [] {
-        const char* v = std::getenv("DS41_ENGRAM_GATE_FAST");
+        const char* v = std::getenv("DS41_ENGRAM_GATE_PREFILL");
         return !v || v[0] != '0';
     }();
     return on;
@@ -183,12 +183,12 @@ inline void launch_engram_gate_add(
     const void* kw, uint32_t k_dtype, bool k_is_4, int M, const int32_t* row_map,
     const uint8_t* image_mask, cudaStream_t stream
 ) {
-    const bool fast = env_engram_gate_fast() &&
+    const bool fast = env_engram_gate_prefill() &&
         q_dtype == ds41::pack::DTYPE_BF16 && k_dtype == ds41::pack::DTYPE_BF16 &&
         ((reinterpret_cast<uintptr_t>(h4) | reinterpret_cast<uintptr_t>(kv) |
           reinterpret_cast<uintptr_t>(qw) | reinterpret_cast<uintptr_t>(kw)) & 15u) == 0u;
     if (fast) {
-        rt_engram_gate_add_fast_kernel<<<dim3(kHcMult, M), 256, 0, stream>>>(
+        rt_engram_gate_add_prefill_kernel<<<dim3(kHcMult, M), 256, 0, stream>>>(
             h4, kv, static_cast<const __nv_bfloat16*>(qw), q_is_4,
             static_cast<const __nv_bfloat16*>(kw), k_is_4, M, kRmsNormEps, row_map, image_mask);
     } else {

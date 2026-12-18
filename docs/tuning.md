@@ -118,7 +118,7 @@ Set any variable explicitly in `DS41_ENV=(...)` to override it.
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
 | `DS41_PREFILL_MHC_PIPE` | `1` | Read-ahead and FP64-light prefill mHC kernels (P21B). Same output bits. Set `0` for the previous kernels. |
 | `DS41_PP_P39E_ROUTER` | `1` | Four-row top-6 router blocks in the packed ping-pong encoder path. Same output bits. Set `0` for one row per block. |
-| `DS41_ENGRAM_GATE_FAST` | `1` | Faster Engram gate kernel (all but the prestaged decode-graph path). Same output bits. Set `0` for the previous kernel. |
+| `DS41_ENGRAM_GATE_PREFILL` | `1` | Faster Engram gate kernel (all but the prestaged decode-graph path). Same output bits. Set `0` for the previous kernel. |
 | `DS41_RING_WIDE_COPY` | `2` | Bulk byte AllGather copies: `0` one load in flight per thread, `1` eight, `2` also unpacks each peer as its phase lands. Copies the same bytes, so ranks need not agree. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
 
