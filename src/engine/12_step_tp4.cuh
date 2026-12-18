@@ -197,7 +197,12 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
 
 // Marks `r` when the sampled row has no exact distribution. Returns true if it is healthy.
 inline bool check_sampled_row(ActiveReq& r, uint64_t id, const ds41::runtime::TokenSampleOutput& row) {
-    if (!r.faulted() && row.faulted()) {
+    // Test hook: a request with this seed faults after 16 tokens. Unset = off.
+    static const char* const inject_env = std::getenv("DS41_TEST_FAULT_SEED");
+    static const bool inject = inject_env != nullptr && inject_env[0] != '\0';
+    static const uint64_t inject_seed = inject ? std::strtoull(inject_env, nullptr, 10) : 0u;
+    const bool injected = inject && r.params.seed == inject_seed && r.generated >= 16;
+    if (!r.faulted() && (row.faulted() || injected)) {
         r.fault = ds41::numeric_guard::Fault::kNonFinite;
         std::fprintf(stderr, "[ds41_engine] numerical fault: req=%llu slot=%d pos=%d; request quarantined\n",
                      static_cast<unsigned long long>(id), r.slot_id, r.next_pos);
