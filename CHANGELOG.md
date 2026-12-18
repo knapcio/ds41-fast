@@ -19,6 +19,13 @@ Faster single-stream decode: L2 prefetch in every decode wait window.
 
 TP4 numbers: TODO
 
+### Long-Context Indexer
+
+- **Early compaction in both index selectors:** the candidate selector (layers 24 to 36) and the layer-20 block selector take the top 11 bits of every score once, then refine only the keys in the winning bin. The layer-20 selector also splits each row over up to 16 CTAs and selects from block maxima. After DeepSelect (MIT, no code copied). Always on, output unchanged.
+- GB10 kernel times at M=6, before and after: candidate selector 35.3 and 17.9&nbsp;µs per layer; layer-20 selector 70 and 28&nbsp;µs at 64K, 267 and 82&nbsp;µs at 256K, 1,219 and 341&nbsp;µs at 1M. Prompts below 16,384 tokens do not use these kernels.
+- Memory: one more scratch buffer of 8&nbsp;MiB per rank at a 1M context limit.
+- `make test-indexer-select-gpu` compares both selectors with a CPU reference on 20 score patterns with adversarial ties.
+
 ### Tests
 
 - `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
