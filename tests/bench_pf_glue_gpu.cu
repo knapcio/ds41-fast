@@ -1,0 +1,318 @@
+// tests/bench_pf_glue_gpu.cu — per-kernel timing of the non-tensor-core prefill stages at the
+// 16K ping-pong shapes (A: 2,336 local rows, B: 1,760), same TU sources as the runtime.
+// DRAM-cold L2 before every sample. Usage: bench_pf_glue_gpu [filter]
+#include "ds41_tp4_runtime.hpp"
+#include "ds41_cuda_primitives.cuh"
+#include "ds41_prefill_attn_opt.cuh"
+#include "ds41_prefill_cqsp64_enc.cuh"
+#include "ds41_engram_dedup.hpp"
+#include "ds41_prefill_pingpong.hpp"
+#include "ds41_prefill_w2_staging.hpp"
+#include "ds41_prefill_mhc_direct_ag.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <sstream>
+#include <vector>
+
+namespace ds41::runtime {
+namespace {
+#define DS41_TP4_RUNTIME_TU 1
+#include "src/runtime/01_device_primitives.cuh"
+#include "src/runtime/03_device_mem_mma.cuh"
+// from ds41_prefill_opt.cuh
+template <int BYTE_ID>
+__device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e2m1_bid(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa_pk, uint32_t sfb_pk
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, "
+        "%14, {%15, %16}, %17, {%18, %19};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(d0), "f"(d1), "f"(d2), "f"(d3),
+          "r"(sfa_pk), "h"((uint16_t)BYTE_ID), "h"((uint16_t)0),
+          "r"(sfb_pk), "h"((uint16_t)BYTE_ID), "h"((uint16_t)0)
+    );
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1; (void)sfa_pk; (void)sfb_pk;
+#endif
+}
+#include "ds41_prefill_mhc_opt.cuh"
+#include "ds41_prefill_fused.cuh"
+#define DS41_PREFILL_MHC_P21B_DEFINE_KERNELS 1
+#include "ds41_prefill_mhc_direct_ag.cuh"
+#undef DS41_PREFILL_MHC_P21B_DEFINE_KERNELS
+#include "src/runtime/06_norm_rope_quant.cuh"
+#include "src/runtime/09_engram_csa2_kv.cuh"
+#include "src/runtime/12_moe_router_csr.cuh"
+#undef DS41_TP4_RUNTIME_TU
+
+#define CK(e) do { cudaError_t r_ = (e); if (r_ != cudaSuccess) { \
+    std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(r_)); std::exit(2); } } while (0)
+
+// Deterministic values with a roughly log-normal spread, like hidden states.
+__global__ void g_fill_bf16(__nv_bfloat16* p, size_t n, uint32_t seed, float scale) {
+    for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+        uint32_t x = uint32_t(i) * 2654435761u + seed; x ^= x >> 15; x *= 2246822519u; x ^= x >> 13; x *= 3266489917u; x ^= x >> 16;
+        const float u = ((x & 0xffffu) + 0.5f) / 65536.0f, v = ((x >> 16) + 0.5f) / 65536.0f;
+        p[i] = __float2bfloat16(scale * sqrtf(-2.0f * logf(u)) * cosf(6.2831853f * v));
+    }
+}
+__global__ void g_fill_f32(float* p, size_t n, uint32_t seed, float lo, float hi) {
+    for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+        uint32_t x = uint32_t(i) * 2654435761u + seed; x ^= x >> 15; x *= 2246822519u; x ^= x >> 13;
+        p[i] = lo + (hi - lo) * ((x >> 8) / 16777216.0f);
+    }
+}
+__global__ void g_empty() {}
+
+template <class T> T* dev(size_t n) { T* p; CK(cudaMalloc(&p, n * sizeof(T))); CK(cudaMemset(p, 0, n * sizeof(T))); return p; }
+void fb(__nv_bfloat16* p, size_t n, uint32_t s, float sc) { g_fill_bf16<<<512, 256>>>(p, n, s, sc); }
+void ff(float* p, size_t n, uint32_t s, float lo, float hi) { g_fill_f32<<<512, 256>>>(p, n, s, lo, hi); }
+
+void* g_flush; constexpr size_t kFlush = 64u << 20;
+const char* g_filter = "";
+cudaStream_t g_s;
+
+template <class F> float time_ms(const char* name, double gb, F f, int reps = 9) {
+    if (!std::strstr(name, g_filter)) return 0;
+    cudaEvent_t a, b; CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
+    std::vector<float> t;
+    for (int i = 0; i < reps + 2; ++i) {
+        CK(cudaMemsetAsync(g_flush, i, kFlush, g_s));
+        CK(cudaEventRecord(a, g_s)); f(); CK(cudaEventRecord(b, g_s)); CK(cudaStreamSynchronize(g_s));
+        float ms; CK(cudaEventElapsedTime(&ms, a, b)); if (i > 1) t.push_back(ms);
+    }
+    CK(cudaGetLastError());
+    std::sort(t.begin(), t.end());
+    std::printf("%-44s %8.3f ms", name, t[t.size() / 2]);
+    if (gb > 0) std::printf("  %6.1f GB/s of %.0f MB", gb / t[t.size() / 2] * 1e3, gb * 1e3);
+    std::printf("\n"); std::fflush(stdout);
+    return t[t.size() / 2];
+}
+
+void run_all() {
+    constexpr int H = kHiddenSize, MA = 2336, MB = 1760, MM = MA;
+    g_flush = dev<uint8_t>(kFlush);
+    auto* h4 = dev<__nv_bfloat16>(size_t(MM) * 4 * H); fb(h4, size_t(MM) * 4 * H, 1, 0.8f);
+    auto* asub = dev<__nv_bfloat16>(size_t(MM) * H); fb(asub, size_t(MM) * H, 2, 0.3f);
+    auto* fsub = dev<__nv_bfloat16>(size_t(MM) * H); fb(fsub, size_t(MM) * H, 3, 0.3f);
+    auto* apost = dev<float>(MM * 4); ff(apost, MM * 4, 4, 0.1f, 1.f);
+    auto* acomb = dev<float>(MM * 16); ff(acomb, MM * 16, 5, 0.1f, 0.4f);
+    auto* fpost = dev<float>(MM * 4); ff(fpost, MM * 4, 6, 0.1f, 1.f);
+    auto* fcomb = dev<float>(MM * 16); ff(fcomb, MM * 16, 7, 0.1f, 0.4f);
+    auto* pm = dev<float>(MM * 4); ff(pm, MM * 4, 8, 0.1f, 0.4f);
+    auto* pm2 = dev<float>(MM * 4);
+    auto* post2 = dev<float>(MM * 4); auto* comb2 = dev<float>(MM * 16);
+    auto* hcfn = dev<float>(24 * 4 * H); ff(hcfn, 24 * 4 * H, 9, -0.05f, 0.05f);
+    auto* hilo = dev<uint4>((H / 64) * 2304);
+    auto* sc = dev<float>(3); ff(sc, 3, 10, 0.05f, 0.1f);
+    auto* base = dev<float>(24); ff(base, 24, 11, -0.2f, 0.2f);
+    auto* nw = dev<__nv_bfloat16>(H); fb(nw, H, 12, 1.0f);
+    auto* xs = dev<__nv_bfloat16>(size_t(96) * 16 * H);
+    auto* xn = dev<__nv_bfloat16>(size_t(MM) * H);
+    auto* fp8 = dev<uint8_t>(size_t(16384) * 6144); auto* fsc = dev<uint8_t>(size_t(16384) * 192);
+    auto* ag = dev<uint8_t>(size_t(MM) * 5376);
+    auto* inv = dev<float>(MM); auto* scores = dev<float>(size_t(MM) * 384);
+    auto* gate = dev<__nv_bfloat16>(size_t(384) * H); fb(gate, size_t(384) * H, 13, 0.02f);
+    auto* bias = dev<float>(384); ff(bias, 384, 14, -0.02f, 0.02f);
+    auto* eids = dev<int32_t>(16384 * 6); auto* rw = dev<float>(16384 * 6);
+    CK(cudaDeviceSynchronize());
+    const int F32 = ds41::pack::DTYPE_F32;
+
+    time_ms("hilo presplit", 0, [&] { rt_mhc_presplit_hc_fn_f32_p21b_kernel<<<H / 64, 256, 0, g_s>>>(hcfn, hilo, H); });
+    for (int m : {MA, MB}) {
+        char nm[96];
+        const double row = H * 2.0 / 1e9;
+        for (int pipe : {0, 1}) for (int g : {0, 48, 96}) for (int wx : {0, 1}) {
+            const int grid = g ? g : ds41_mhc_p13e_grid(m, 48, wx);
+            std::snprintf(nm, sizeof nm, "mhc_pre  MODE1 m=%d grid=%d%s xnorm=%d pipe=%d", m, grid, g ? "" : "*", wx, pipe);
+            time_ms(nm, m * row * (4 + 4 + 2 + 0.5 + wx), [&] {
+                auto go = [&](auto p) { rt_mhc_p21b_128t_kernel<1, false, decltype(p)::value><<<grid, 128, 0, g_s>>>(h4, asub, apost, acomb, fsub, fpost, fcomb, pm, hilo,
+                    sc, F32, base, F32, nw, nullptr, pm2, post2, comb2, xs, xn, fp8, fsc, nullptr, m, H, kRmsNormEps, wx, false, 0, m); };
+                if (pipe) go(std::true_type{}); else go(std::false_type{});
+            });
+        }
+        for (int pipe : {0, 1}) for (int g : {0, 48, 96}) {
+            const int grid = g ? g : ds41_mhc_p13e_grid(m, 48, 1);
+            std::snprintf(nm, sizeof nm, "mhc_post MODE0 defer m=%d grid=%d%s pipe=%d", m, grid, g ? "" : "*", pipe);
+            time_ms(nm, m * row * (4 + 1 + 1), [&] {
+                auto go = [&](auto p) { rt_mhc_p21b_128t_kernel<0, true, decltype(p)::value><<<grid, 128, 0, g_s>>>(h4, asub, apost, acomb, nullptr, nullptr, nullptr, pm, hilo,
+                    sc, F32, base, F32, nw, nullptr, pm2, post2, comb2, xs, xn, nullptr, nullptr, ag, m, H, kRmsNormEps, 1, true, 0, 0, 5376, inv); };
+                if (pipe) go(std::true_type{}); else go(std::false_type{});
+            });
+        }
+        std::snprintf(nm, sizeof nm, "router p43b m=%d", m);
+        time_ms(nm, m * row * 1.5, [&] { ds41::prefill_attn_opt::launch_ffn_router_p43b(xn, gate, scores, m, {nw, inv, nullptr, nullptr, ag, 5376}, g_s); });
+        std::snprintf(nm, sizeof nm, "topk6 canonical m=%d", m);
+        time_ms(nm, 0, [&] { rt_router_topk6_canonical_kernel<<<m, 32, 0, g_s>>>(scores, bias, F32, eids, rw, m, ag, 5376); });
+        std::snprintf(nm, sizeof nm, "topk6 p39e m=%d", m);
+        time_ms(nm, 0, [&] { rt_prefill_p39e_router_packed_kernel<<<(m + 3) / 4, 128, 0, g_s>>>(scores, bias, F32, eids, rw, m, ag); });
+        std::snprintf(nm, sizeof nm, "FFN chain (post+router+topk6) m=%d", m);
+        time_ms(nm, m * row * 7.5, [&] {
+            rt_mhc_p21b_128t_kernel<0, true><<<ds41_mhc_p13e_grid(m, 48, 1), 128, 0, g_s>>>(h4, asub, apost, acomb, nullptr, nullptr, nullptr, pm, hilo,
+                sc, F32, base, F32, nw, nullptr, pm2, post2, comb2, xs, xn, nullptr, nullptr, ag, m, H, kRmsNormEps, 1, true, 0, 0, 5376, inv);
+            ds41::prefill_attn_opt::launch_ffn_router_p43b(xn, gate, scores, m, {nw, inv, nullptr, nullptr, ag, 5376}, g_s);
+            rt_router_topk6_canonical_kernel<<<m, 32, 0, g_s>>>(scores, bias, F32, eids, rw, m, ag, 5376);
+        });
+    }
+    { // q_norm quant and KV emit
+        auto* qr = dev<__nv_bfloat16>(size_t(MM) * 1280); fb(qr, size_t(MM) * 1280, 20, 0.5f);
+        auto* kv = dev<__nv_bfloat16>(size_t(MM) * 512); fb(kv, size_t(MM) * 512, 21, 0.5f);
+        auto* qn = dev<__nv_bfloat16>(1280); fb(qn, 1280, 22, 1.f);
+        auto* pos = dev<int32_t>(MM); auto* fr = dev<float>(32); ff(fr, 32, 23, 0.f, 1.f);
+        auto* kvq = dev<uint8_t>(size_t(MM) * 528);
+        for (int m : {MA, MB}) {
+            char nm[96]; std::snprintf(nm, sizeof nm, "q_norm+quant m=%d", m);
+            time_ms(nm, m * 1280 * 3e-9, [&] { rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<false><<<m, 256, 0, g_s>>>(qr, qn, ds41::pack::DTYPE_BF16, fp8, fsc, m, 1280, kRmsNormEps); });
+            std::snprintf(nm, sizeof nm, "kv norm+rope+emit m=%d", m);
+            time_ms(nm, m * 512 * 3e-9, [&] { ds41::prefill_cqsp64::rt_kv_win_norm_rope_mxfp8_emit_kernel<<<m, 256, 0, g_s>>>(kv, qn, ds41::pack::DTYPE_BF16, pos, fr, kvq, nullptr, m, kRmsNormEps); });
+        }
+    }
+    { // Engram, one layer, local rows
+        constexpr int K = kEngramFlatDim, N = kEngramKvOutDim;
+        auto* raw = dev<uint8_t>(size_t(MM) * 24 * 264); auto* rows = dev<__nv_bfloat16>(size_t(MM) * K); fb(rows, size_t(MM) * K, 30, 0.5f);
+        CK(cudaMemset(raw, 0x3a, size_t(MM) * 24 * 264));
+        auto* ekv = dev<__nv_bfloat16>(size_t(MM) * N); fb(ekv, size_t(MM) * N, 31, 0.5f);
+        auto* qw = dev<__nv_bfloat16>(4 * H); fb(qw, 4 * H, 32, 1.f);
+        auto* kw = dev<__nv_bfloat16>(4 * H); fb(kw, 4 * H, 33, 1.f);
+        auto* uniq = dev<int32_t>(MM); std::vector<int32_t> id(MM); for (int i = 0; i < MM; ++i) id[i] = i; CK(cudaMemcpy(uniq, id.data(), MM * 4, cudaMemcpyHostToDevice));
+        for (int m : {MA, MB}) {
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "engram gather+quant m=%d", m);
+            time_ms(nm, m * K * 3e-9, [&] { ds41::engram_dedup_p24d::launch_engram_gather_quant_mxfp8(rows, uniq, fp8, fsc, m, K, g_s); });
+            std::snprintf(nm, sizeof nm, "engram gate_add fast m=%d", m);
+            time_ms(nm, m * H * 2e-9 * (4 + 4 + 4 + 1), [&] {
+                launch_engram_gate_add(h4, ekv, qw, ds41::pack::DTYPE_BF16, true, kw, ds41::pack::DTYPE_BF16, true, m, uniq, nullptr, g_s); });
+            std::snprintf(nm, sizeof nm, "engram gate_add m=%d", m);
+            time_ms(nm, m * H * 2e-9 * (4 + 4 + 4 + 1), [&] {
+                rt_engram_gate_add_kernel<<<dim3(kHcMult, m), 256, 0, g_s>>>(h4, ekv, qw, ds41::pack::DTYPE_BF16, true, kw, ds41::pack::DTYPE_BF16, true, m, H, kRmsNormEps, uniq, nullptr); });
+        }
+    }
+    if (std::strstr("gaps: ", g_filter)) { // launch and event overhead
+        cudaStream_t c; CK(cudaStreamCreateWithFlags(&c, cudaStreamNonBlocking));
+        std::vector<cudaEvent_t> ev(128); for (auto& e : ev) CK(cudaEventCreate(&e));
+        time_ms("gaps: 64 empty kernels", 0, [&] { for (int i = 0; i < 64; ++i) g_empty<<<1, 1, 0, g_s>>>(); });
+        time_ms("gaps: 64 empty kernels + 2 events each", 0, [&] { for (int i = 0; i < 64; ++i) { cudaEventRecord(ev[i], g_s); g_empty<<<1, 1, 0, g_s>>>(); cudaEventRecord(ev[64 + i], g_s); } });
+        time_ms("gaps: 64 event pairs, no kernels", 0, [&] { for (int i = 0; i < 64; ++i) { cudaEventRecord(ev[i], g_s); cudaEventRecord(ev[64 + i], g_s); } });
+        time_ms("gaps: 64 cross-stream round trips", 0, [&] { for (int i = 0; i < 32; ++i) {
+            g_empty<<<1, 1, 0, g_s>>>(); cudaEventRecord(ev[i], g_s); cudaStreamWaitEvent(c, ev[i], 0);
+            g_empty<<<1, 1, 0, c>>>(); cudaEventRecord(ev[64 + i], c); cudaStreamWaitEvent(g_s, ev[64 + i], 0); } });
+    }
+}
+
+// Byte comparison of every changed kernel against the one it replaces.
+template <class T> std::vector<T> host(const T* p, size_t n) { std::vector<T> v(n); CK(cudaDeviceSynchronize()); CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
+int g_cases = 0;
+template <class T> void same(const std::vector<T>& a, const std::vector<T>& b, const char* what, int m) {
+    ++g_cases;
+    if (a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(T))) return;
+    size_t i = 0, bad = 0, first = 0;
+    for (; i < a.size(); ++i) if (std::memcmp(&a[i], &b[i], sizeof(T))) { if (!bad) first = i; ++bad; }
+    std::printf("MISMATCH %s m=%d: %zu of %zu, first at %zu\n", what, m, bad, a.size(), first); std::exit(1);
+}
+// Sprinkles values that leave the fast exponent window: zeros, subnormals, tiny and huge.
+void extremes(__nv_bfloat16* p, size_t n, int seed) {
+    std::mt19937 rng(seed);
+    const uint16_t odd[] = {0x0000, 0x8000, 0x0001, 0x807f, 0x0080, 0x1c12, 0x9c80, 0x2070, 0x2080, 0x5f01, 0xdf10, 0x5e80};
+    auto v = host(p, n);
+    for (size_t k = 0; k < n / 97 + 8; ++k) reinterpret_cast<uint16_t&>(v[rng() % n]) = odd[rng() % 12];
+    CK(cudaMemcpy(p, v.data(), n * 2, cudaMemcpyHostToDevice));
+}
+void test_gate_add() {
+    constexpr int H = kHiddenSize, MM = 200, N = kEngramKvOutDim, BF = ds41::pack::DTYPE_BF16;
+    auto* h0 = dev<__nv_bfloat16>(size_t(MM) * 4 * H); auto* h1 = dev<__nv_bfloat16>(size_t(MM) * 4 * H);
+    auto* kv = dev<__nv_bfloat16>(size_t(MM) * N); auto* qw = dev<__nv_bfloat16>(4 * H); auto* kw = dev<__nv_bfloat16>(4 * H);
+    auto* map = dev<int32_t>(MM); auto* mask = dev<uint8_t>(MM);
+    for (int seed = 0; seed < 12; ++seed) for (int m : {1, 129, 200}) {
+        fb(h0, size_t(MM) * 4 * H, 100 + seed, seed % 3 == 0 ? 0.01f : seed % 3 == 1 ? 1.f : 60.f);
+        fb(kv, size_t(MM) * N, 200 + seed, 0.5f); fb(qw, 4 * H, 300 + seed, 1.f); fb(kw, 4 * H, 400 + seed, 0.1f);
+        if (seed >= 4) { extremes(h0, size_t(MM) * 4 * H, seed); extremes(kv, size_t(MM) * N, seed + 50); }
+        if (seed >= 8) { extremes(qw, 4 * H, seed); extremes(kw, 4 * H, seed); }
+        std::vector<int32_t> mp(MM); std::vector<uint8_t> mk(MM);
+        for (int i = 0; i < MM; ++i) { mp[i] = (i * 7) % m; mk[i] = i % 5 == 3; }
+        CK(cudaMemcpy(map, mp.data(), MM * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(mask, mk.data(), MM, cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize()); CK(cudaMemcpy(h1, h0, size_t(MM) * 8 * H, cudaMemcpyDeviceToDevice));
+        const bool four = seed % 2; const int32_t* mpp = seed % 4 < 2 ? map : nullptr; const uint8_t* mkp = seed % 3 == 2 ? mask : nullptr;
+        rt_engram_gate_add_kernel<<<dim3(4, m), 256, 0, g_s>>>(h0, kv, qw, BF, four, kw, BF, four, m, H, kRmsNormEps, mpp, mkp);
+        rt_engram_gate_add_fast_kernel<<<dim3(4, m), 256, 0, g_s>>>(h1, kv, qw, four, kw, four, m, kRmsNormEps, mpp, mkp);
+        same(host(h0, size_t(MM) * 4 * H), host(h1, size_t(MM) * 4 * H), "engram gate_add", m);
+    }
+    std::printf("PASS engram gate_add fast: %d cases bit-identical\n", g_cases);
+}
+
+// PIPE variant of the P21B mHC kernel against the shipped one: every output buffer, all three
+// modes, odd row counts, banded FFN input, deferred norm, persistent and one-wave grids.
+template <int MODE, bool DEFER> void test_mhc_mode(int m, int grid, int seed, int wx, int bands) {
+    constexpr int H = kHiddenSize, MM = 192, F32 = ds41::pack::DTYPE_F32;
+    static __nv_bfloat16 *h0 = dev<__nv_bfloat16>(size_t(MM) * 4 * H), *asub = dev<__nv_bfloat16>(size_t(MM) * H),
+                         *fsub = dev<__nv_bfloat16>(size_t(MM) * H), *nw = dev<__nv_bfloat16>(H), *xs = dev<__nv_bfloat16>(size_t(96) * 16 * H);
+    static float *ap = dev<float>(MM * 4), *ac = dev<float>(MM * 16), *fp = dev<float>(MM * 4), *fc = dev<float>(MM * 16), *pm = dev<float>(MM * 4),
+                 *fn = dev<float>(24 * 4 * H), *sc = dev<float>(3), *base = dev<float>(24);
+    static uint4* hilo = dev<uint4>((H / 64) * 2304);
+    struct Out { __nv_bfloat16 *h4, *h4o, *xn; float *pre, *post, *comb, *inv; uint8_t *fp8, *sc, *ag; };
+    static Out o[2] = {}; 
+    if (!o[0].h4) for (auto& x : o) x = {dev<__nv_bfloat16>(size_t(MM) * 4 * H), dev<__nv_bfloat16>(size_t(MM) * 4 * H), dev<__nv_bfloat16>(size_t(MM) * H),
+        dev<float>(MM * 4), dev<float>(MM * 4), dev<float>(MM * 16), dev<float>(MM), dev<uint8_t>(size_t(MM) * H), dev<uint8_t>(size_t(MM) * 160), dev<uint8_t>(size_t(MM) * 5376)};
+    fb(h0, size_t(MM) * 4 * H, seed, seed % 2 ? 0.8f : 40.f); fb(asub, size_t(MM) * H, seed + 1, 0.3f); fb(fsub, size_t(MM) * H, seed + 2, 0.3f); fb(nw, H, seed + 3, 1.f);
+    if (seed % 3 == 2) { extremes(h0, size_t(MM) * 4 * H, seed); extremes(asub, size_t(MM) * H, seed + 9); }
+    ff(ap, MM * 4, seed + 4, 0.1f, 1.f); ff(ac, MM * 16, seed + 5, 0.f, 0.4f); ff(fp, MM * 4, seed + 6, 0.1f, 1.f); ff(fc, MM * 16, seed + 7, 0.f, 0.4f);
+    ff(pm, MM * 4, seed + 8, 0.f, 0.4f); ff(fn, 24 * 4 * H, seed + 10, -0.05f, 0.05f); ff(sc, 3, seed + 11, 0.05f, 0.1f); ff(base, 24, seed + 12, -0.2f, 0.2f);
+    rt_mhc_presplit_hc_fn_f32_p21b_kernel<<<H / 64, 256, 0, 0>>>(fn, hilo, H);
+    auto go = [&](auto p, Out& x) {
+        CK(cudaMemcpyAsync(x.h4, h0, size_t(MM) * 8 * H, cudaMemcpyDeviceToDevice, 0));
+        CK(cudaMemsetAsync(x.xn, 0, size_t(MM) * 2 * H, 0)); CK(cudaMemsetAsync(x.ag, 0, size_t(MM) * 5376, 0)); CK(cudaMemsetAsync(x.fp8, 0, size_t(MM) * H, 0));
+        rt_mhc_p21b_128t_kernel<MODE, DEFER, decltype(p)::value><<<grid, 128, 0, 0>>>(x.h4, asub, ap, ac, fsub, fp, fc, pm, hilo, sc, F32, base, F32, nw,
+            MODE == 0 && wx == 2 ? x.h4o : nullptr, x.pre, x.post, x.comb, xs, x.xn, x.fp8, x.sc, x.ag, m, H, kRmsNormEps, wx != 0, MODE == 0, bands ? H / bands : 0, bands ? m : 0, 5376, x.inv);
+    };
+    go(std::false_type{}, o[0]); go(std::true_type{}, o[1]);
+    same(host(o[0].h4, size_t(m) * 4 * H), host(o[1].h4, size_t(m) * 4 * H), "mhc h4", m);
+    if (MODE == 0) same(host(o[0].h4o, size_t(m) * 4 * H), host(o[1].h4o, size_t(m) * 4 * H), "mhc h4 out", m);
+    same(host(o[0].xn, size_t(MM) * H), host(o[1].xn, size_t(MM) * H), "mhc x_norm", m);
+    same(host(o[0].pre, m * 4), host(o[1].pre, m * 4), "mhc pre", m); same(host(o[0].post, m * 4), host(o[1].post, m * 4), "mhc post", m);
+    same(host(o[0].comb, m * 16), host(o[1].comb, m * 16), "mhc comb", m); same(host(o[0].fp8, size_t(MM) * H), host(o[1].fp8, size_t(MM) * H), "mhc fp8", m);
+    same(host(o[0].sc, size_t(MM) * 160), host(o[1].sc, size_t(MM) * 160), "mhc scale", m); same(host(o[0].ag, size_t(MM) * 5376), host(o[1].ag, size_t(MM) * 5376), "mhc ag", m);
+    if (DEFER) same(host(o[0].inv, m), host(o[1].inv, m), "mhc inv_rms", m);
+}
+void test_mhc() {
+    const int before = g_cases;
+    int seed = 1000;
+    for (int m : {1, 16, 37, 160, 192}) for (int grid : {(m + 15) / 16, 3}) for (int k = 0; k < 6; ++k) {
+        test_mhc_mode<1, false>(m, grid, ++seed, k % 2, k % 3 == 1 ? 2 : k % 3 == 2 ? 5 : 0);
+        test_mhc_mode<0, false>(m, grid, ++seed, k % 3, 0);
+        test_mhc_mode<0, true>(m, grid, ++seed, 1 + k % 2, 0);
+        test_mhc_mode<2, false>(m, grid, ++seed, k % 2, 0);
+    }
+    std::printf("PASS mhc PIPE: %d buffer comparisons bit-identical\n", g_cases - before);
+}
+} // namespace
+int glue_bench(int argc, char** argv) {
+    if (argc > 1) g_filter = argv[1];
+    CK(cudaStreamCreateWithFlags(&g_s, cudaStreamNonBlocking));
+    if (argc > 1 && !std::strcmp(argv[1], "eq")) { test_gate_add(); test_mhc(); return 0; }
+    run_all();
+    return 0;
+}
+} // namespace ds41::runtime
+int main(int argc, char** argv) { return ds41::runtime::glue_bench(argc, argv); }

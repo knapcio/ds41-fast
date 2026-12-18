@@ -32,7 +32,7 @@ inline bool launch_ffn_mhc_p21b(
         ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(norm) |
           reinterpret_cast<uintptr_t>(x)) & 15u) == 0;
     auto launch = [&](auto defer) {
-        rt_mhc_p21b_128t_kernel<0, decltype(defer)::value><<<grid, 128, 0, stream>>>(
+        launch_mhc_p21b<0, decltype(defer)::value>(grid, stream,
             h4, sub, post, comb, nullptr, nullptr, nullptr, pre, hilo,
             lw.hc_ffn_scale.data, lw.hc_ffn_scale.dtype, lw.hc_ffn_base.data, lw.hc_ffn_base.dtype,
             norm, h4_out, next_pre, next_post, next_comb, scratch, x, fp8, scales, packed,

@@ -561,7 +561,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     if (ds41::prefill_p21b::should_use_mhc_p21b(
                             p21b_mhc_on, mb.m_sp, H, p21b_hilo != nullptr,
                             lw.attn_norm.dtype == ds41::pack::DTYPE_BF16)) {
-                        rt_mhc_p21b_128t_kernel<1><<<g, 128, 0, stream_>>>(
+                        launch_mhc_p21b<1>(g, stream_,
                             mb.h4_a, mb.sub_out_bf16, mb.post, mb.comb,
                             ffn_sub_src, mb.ffn_post, mb.ffn_comb,
                             mb.pm_a, p21b_hilo,
@@ -671,7 +671,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 p21b_mhc_on, mb.m_sp, H, p21b_hilo_st != nullptr,
                 lw.attn_norm.dtype == ds41::pack::DTYPE_BF16)) {
             const int g = ds41_mhc_p13e_grid(mb.m_sp, sm_count, need_x_norm);
-            rt_mhc_p21b_128t_kernel<2><<<g, 128, 0, stream_>>>(
+            launch_mhc_p21b<2>(g, stream_,
                 mb.h4_a, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 mb.pm_a, p21b_hilo_st,
                 lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
