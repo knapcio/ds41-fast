@@ -1831,10 +1831,34 @@ fn dispatch_step(
         if tx.try_send(Ok(batch)).is_ok() {
             return;
         }
-        active.remove(&req_id);
     }
+    reap_unreachable(engine, active, draining, req_id);
+}
+
+// The reader is gone or too slow: drop its sender and cancel the request on the engine.
+fn reap_unreachable(
+    engine: &ffi::LoadedEngine,
+    active: &mut HashMap<u64, SyncSender<StepResult>>,
+    draining: &mut HashSet<u64>,
+    req_id: u64,
+) {
+    active.remove(&req_id);
     if !draining.contains(&req_id) && engine.cancel(req_id) == ffi::DS41_OK {
         draining.insert(req_id);
+    }
+}
+
+// Forward tokens the engine publishes while a step is still running. Returns the requests whose
+// reader is gone: the engine is locked here, so the caller cancels them once the step returns.
+fn send_early(active: &HashMap<u64, SyncSender<StepResult>>, tokens: &[ffi::Ds41StepToken], failed: &mut Vec<u64>) {
+    for t in tokens {
+        let sent = !failed.contains(&t.request_id)
+            && active
+                .get(&t.request_id)
+                .is_some_and(|tx| tx.try_send(Ok(StepBatch::from_slice(std::slice::from_ref(t)))).is_ok());
+        if !sent && !failed.contains(&t.request_id) {
+            failed.push(t.request_id);
+        }
     }
 }
 
@@ -1983,8 +2007,15 @@ fn driver_loop(
         }
 
         let step_start = trace.as_ref().map(|_| Instant::now());
-        match engine.step(&mut out_buf) {
+        let mut early_failed: Vec<u64> = Vec::new();
+        let stepped = engine.step_early(&mut out_buf, &mut |tokens: &[ffi::Ds41StepToken]| {
+            send_early(&active_senders, tokens, &mut early_failed)
+        });
+        match stepped {
             Ok(n) => {
+                for req_id in early_failed {
+                    reap_unreachable(&engine, &mut active_senders, &mut draining_cancels, req_id);
+                }
                 if let (Some(t), Some(start)) = (&mut trace, step_start) {
                     t.observe(start, Instant::now(), n);
                 }
@@ -6636,6 +6667,104 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             }
             Err(e) => panic!("bind ephemeral port: {e}"),
         }
+    }
+
+    fn early_test_params(request_id: u64, seed: u64, max_tokens: i32) -> ffi::Ds41ReqParams {
+        ffi::Ds41ReqParams {
+            request_id, seed, temperature: 1.0, top_p: 1.0, top_k: 0,
+            max_tokens, reasoning_effort: 0, thinking_mode: 0,
+        }
+    }
+
+    #[test]
+    fn test_step_early_returns_the_same_tokens_as_step() {
+        let run = |early_on: bool| -> (HashMap<u64, Vec<ffi::Ds41StepToken>>, usize) {
+            let eng = ffi::LoadedEngine::load(default_lib_path(), 16).expect("load mock lib");
+            let mut got: HashMap<u64, Vec<ffi::Ds41StepToken>> = HashMap::new();
+            let mut early_n = 0usize;
+            let mut buf = [ffi::Ds41StepToken::default(); 64];
+            for step in 0..40u64 {
+                if step < 12 {
+                    let len = 3 + (step as usize * 5) % 40;
+                    let prompt: Vec<i32> = (0..len as i32).collect();
+                    // max_tokens 1 covers a terminal first token, which is never published early.
+                    let p = early_test_params(100 + step, step, 1 + (step as i32 * 3) % 7);
+                    assert_eq!(eng.submit(&p, &prompt), ffi::DS41_OK);
+                }
+                let n = if early_on {
+                    eng.step_early(&mut buf, &mut |toks: &[ffi::Ds41StepToken]| {
+                        for t in toks {
+                            assert_eq!(t.is_finished, 0);
+                            early_n += 1;
+                            got.entry(t.request_id).or_default().push(*t);
+                        }
+                    })
+                } else {
+                    eng.step(&mut buf)
+                }
+                .expect("step");
+                for t in &buf[..n] {
+                    got.entry(t.request_id).or_default().push(*t);
+                }
+            }
+            assert_eq!(eng.metrics().active_slots, 0);
+            (got, early_n)
+        };
+        let (plain, none) = run(false);
+        let (early, some) = run(true);
+        assert_eq!(none, 0);
+        assert!(some > 0, "no token was published early");
+        assert_eq!(plain.len(), 12);
+        for (id, toks) in &plain {
+            let key = |v: &[ffi::Ds41StepToken]| {
+                v.iter().map(|t| (t.token_id, t.is_finished, t.finish_reason)).collect::<Vec<_>>()
+            };
+            assert_eq!(key(toks), key(&early[id]), "request {id}");
+        }
+    }
+
+    #[test]
+    fn test_send_early_reports_unreachable_readers_once() {
+        let tok = |id: u64| ffi::Ds41StepToken { request_id: id, token_id: 7, ..Default::default() };
+        let mut active: HashMap<u64, SyncSender<StepResult>> = HashMap::new();
+        let (tx_ok, rx_ok) = mpsc::sync_channel::<StepResult>(4);
+        let (tx_gone, rx_gone) = mpsc::sync_channel::<StepResult>(4);
+        let (tx_full, _rx_full) = mpsc::sync_channel::<StepResult>(0);
+        drop(rx_gone);
+        active.insert(1, tx_ok);
+        active.insert(2, tx_gone);
+        active.insert(3, tx_full);
+        let mut failed = Vec::new();
+        send_early(&active, &[tok(1), tok(2), tok(3), tok(4), tok(2)], &mut failed);
+        assert_eq!(failed, vec![2, 3, 4]); // gone, full, never registered; no duplicate
+        let batch = rx_ok.try_recv().expect("delivered").expect("ok");
+        assert_eq!((batch.len(), batch[0].token_id), (1, 7));
+    }
+
+    #[test]
+    fn test_reader_gone_before_its_early_token_is_cancelled_and_reaped() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 16).expect("load mock lib"));
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&eng), 0);
+        let keep_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        let keep = driver.submit(&early_test_params(keep_id, 1, 200), vec![0, 1, 2]).expect("submit");
+        for i in 0..8 {
+            let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+            drop(driver.submit(&early_test_params(id, 2 + i, 4_000), vec![0, 3, 4, 5]).expect("submit"));
+        }
+        let mut n = 0;
+        while let Ok(batch) = keep.recv_timeout(Duration::from_secs(10)) {
+            let batch = batch.expect("no engine error");
+            n += batch.len();
+            if batch.iter().any(|t| t.is_finished != 0) {
+                break;
+            }
+        }
+        assert_eq!(n, 200, "the live stream keeps every token");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while driver.metrics().active_slots != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(driver.metrics().active_slots, 0, "dropped requests are reaped");
     }
 
     #[test]

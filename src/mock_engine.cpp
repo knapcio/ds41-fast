@@ -222,6 +222,19 @@ ds41_status_t ds41_engine_step(
     size_t max_out_tokens,
     size_t* out_count
 ) {
+    return ds41_engine_step_early(engine, out_tokens, max_out_tokens, out_count, nullptr, nullptr);
+}
+
+// Mirrors the real engine: with several requests active, a request's non-terminal first token goes
+// to `on_early` and everything else to `out_tokens`.
+ds41_status_t ds41_engine_step_early(
+    ds41_engine_t* engine,
+    ds41_step_token_t* out_tokens,
+    size_t max_out_tokens,
+    size_t* out_count,
+    ds41_early_tokens_fn on_early,
+    void* user
+) {
     if (!engine || !out_tokens || !out_count) return DS41_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->mu);
     *out_count = 0;
@@ -284,7 +297,12 @@ ds41_status_t ds41_engine_step(
 
         bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
         uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1 : 2) : 0;
-        out_tokens[(*out_count)++] = {al.request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0};
+        const ds41_step_token_t st{al.request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0};
+        if (on_early && !done && r.generated == 1 && allocs.size() > 1u) {
+            on_early(user, &st, 1u);
+        } else {
+            out_tokens[(*out_count)++] = st;
+        }
         if (done) finished_ids.push_back(al.request_id);
     }
 

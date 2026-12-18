@@ -10,6 +10,13 @@ struct ds41_engine_t {
     std::mutex mu;
     std::unordered_map<uint64_t, ActiveReq> reqs;
     std::unordered_map<uint64_t, std::vector<ds41_step_token_t>> pending_out;
+    // DS41_EARLY_PUBLISH: sink of the ds41_engine_step_early call in progress (null otherwise).
+    bool early_publish_enabled = true;
+    ds41_early_tokens_fn early_fn = nullptr;
+    void* early_user = nullptr;
+    std::vector<ds41_step_token_t> early_buf;
+    size_t early_step_tokens = 0u;                         // published early by the current step
+    std::chrono::steady_clock::time_point early_step_t0{}; // when the first of them was published
     ds41::TargetLogitRecycler recycler{4096};
 
     // Real 40-layer TP4 runtime path

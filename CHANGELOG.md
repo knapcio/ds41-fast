@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Serving
+
+- **Early first tokens (`DS41_EARLY_PUBLISH`, default `1`):** one engine step runs the pending prefill groups and then the decode pass of the live streams, and used to hand over every token at the end. The first token of a prefill, or of an exact prefix hit, therefore waited for later prefill groups and for that decode pass. It is now sent to the client as soon as it is sampled. Time to first token drops by the remaining work of that step when other requests are active, and the gap between the first and second token grows by the same amount. A request running alone is unaffected.
+- Transport only: sampling, scheduling, collectives and KV are untouched, so output is bit-identical, and the setting is not part of the startup agreement. Terminal tokens are still reported at the end of the step. Set `DS41_EARLY_PUBLISH=0` to restore the previous behaviour.
+- New optional C symbol `ds41_engine_step_early` (the ABI version is unchanged). An older `ds41-serve` with the new library, or the reverse, works and keeps the previous behaviour.
+- The idea of publishing finished tokens ahead of trailing step work comes from MiaAI-Lab's deadline-gated verified publish (v1.6, commit `e6f8d01`); this is an independent implementation.
+
+TP4 numbers: TODO
+
+### Tests
+
+- `test_early_publish_host` (also under ASan) checks the split rules and per-request order on 20,000 random steps. `cargo test` checks `step_early` against `step` on the mock engine and cancellation when the reader is gone. `make test-early-publish-gpu` compares both calls on GB10 with the bring-up runtime.
+
 ## v0.7.9 — unreleased
 
 Faster single-stream decode: L2 prefetch in every decode wait window.

@@ -18,6 +18,7 @@
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_predraft_compact.hpp"
+#include "ds41_early_publish.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_hash_exact.hpp"

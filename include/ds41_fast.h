@@ -209,6 +209,24 @@ ds41_status_t ds41_engine_step(
     size_t* out_count
 );
 
+// Optional symbol, added after ABI v2 without changing it (resolve with dlsym).
+// Same as ds41_engine_step, but non-terminal tokens that are ready while more work remains in the
+// step (first tokens of a prefill, with other prefills or streams still to run) are passed to
+// `on_early` right away and are NOT repeated in `out_tokens`. Per request, early tokens always
+// precede those returned by this call. `on_early` runs on the calling thread while the engine is
+// locked: it must not block, must not call any ds41_engine_* function, and `tokens` is valid only
+// during the call. Tokens passed early stay valid if the step then fails.
+// on_early == NULL or DS41_EARLY_PUBLISH=0: identical to ds41_engine_step.
+typedef void (*ds41_early_tokens_fn)(void* user, const ds41_step_token_t* tokens, size_t count);
+ds41_status_t ds41_engine_step_early(
+    ds41_engine_t* engine,
+    ds41_step_token_t* out_tokens,
+    size_t max_out_tokens,
+    size_t* out_count,
+    ds41_early_tokens_fn on_early,
+    void* user
+);
+
 // Liveness & telemetry
 ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeout_ms);
 ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics);
