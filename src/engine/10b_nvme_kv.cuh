@@ -193,8 +193,8 @@ inline void nvme_kv_note_leftover(const ds41_engine_t* engine) {
 // ---------------------------------------------------------------------------- spill
 // Every rank: queue the copy of a parked slot. Local problems only mean that this rank will vote
 // "no" when the record is wanted.
-inline void nvme_kv_begin_spill_locked(ds41_engine_t* engine, const WireNvmeKvCmd& c,
-                                       nvk::RecordMeta* meta_out = nullptr, std::vector<uint64_t>* chain_out = nullptr) {
+inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd& c,
+                                     nvk::RecordMeta* meta_out, std::vector<uint64_t>* chain_out) {
     auto& t = engine->nvme_kv;
     const size_t s = static_cast<size_t>(c.slot);
     if (!t || c.slot < 0 || s >= engine->slot_history.size() || c.len <= 0) return;
@@ -258,9 +258,18 @@ inline void nvme_kv_begin_spill_locked(ds41_engine_t* engine, const WireNvmeKvCm
         // Always wait, also after a failure: no copy may outlive this call.
         return (!device || cudaStreamSynchronize(st) == cudaSuccess) && ok;
     };
-    if (meta_out) *meta_out = job.rec.m;
     if (chain_out) *chain_out = *chain;
+    if (meta_out) *meta_out = job.rec.m;
     t->writer.submit(std::move(job));
+}
+// Storing is optional work: running out of host memory here must not end the engine step.
+inline void nvme_kv_begin_spill_locked(ds41_engine_t* engine, const WireNvmeKvCmd& c,
+                                       nvk::RecordMeta* meta_out = nullptr, std::vector<uint64_t>* chain_out = nullptr) {
+    try {
+        nvme_kv_begin_spill_impl(engine, c, meta_out, chain_out);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv spill slot=%d skipped: %s\n", engine->cfg.rank, c.slot, e.what());
+    }
 }
 
 inline void nvme_kv_sync_index(NvmeKvState& t) {
