@@ -535,7 +535,8 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_lctx_piv_ord_, static_cast<size_t>(lctx_ws_max_m_) * ds41::longctx::kLctxMaxPivCand * sizeof(uint32_t), "d_lctx_piv_ord") ||
         !alloc_z(&d_lctx_piv_idx_, static_cast<size_t>(lctx_ws_max_m_) * ds41::longctx::kLctxMaxPivCand * sizeof(int32_t), "d_lctx_piv_idx") ||
         !alloc_z(&d_lctx_out_cnt_, static_cast<size_t>(lctx_ws_max_m_) * sizeof(int32_t), "d_lctx_out_cnt") ||
-        !alloc_z(&d_lctx_piv_cnt_, static_cast<size_t>(lctx_ws_max_m_) * sizeof(int32_t), "d_lctx_piv_cnt")) {
+        !alloc_z(&d_lctx_piv_cnt_, static_cast<size_t>(lctx_ws_max_m_) * sizeof(int32_t), "d_lctx_piv_cnt") ||
+        !alloc_z(&d_lctx_blk_max_, static_cast<size_t>(lctx_ws_max_m_) * (lctx_ws_max_c_len_ / kCandidateBlockSize) * sizeof(uint32_t), "d_lctx_blk_max")) {
         destroy();
         return false;
     }
@@ -1688,7 +1689,7 @@ void Ds41Tp4Runtime::destroy() {
     cqsp64_phys_resolved_m_sp_ = 0;
     freep(d_lctx_ord_scores_); freep(d_lctx_hist0_); freep(d_lctx_hist1_);
     freep(d_lctx_piv_ord_); freep(d_lctx_piv_idx_);
-    freep(d_lctx_out_cnt_); freep(d_lctx_piv_cnt_);
+    freep(d_lctx_out_cnt_); freep(d_lctx_piv_cnt_); freep(d_lctx_blk_max_);
     lctx_ws_max_m_ = 0; lctx_ws_max_c_len_ = 0;
     freep(d_csa2_super_c_); freep(d_csa2_r_lo_); freep(d_csa2_r_hi_);
     csa2_cert_max_pages_ = 0;

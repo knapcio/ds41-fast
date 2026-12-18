@@ -29,6 +29,7 @@ Thank you to the DGX Spark builders who published their code, notes and measurem
 - **Philox4x32-10 (Salmon et al., SC11)** — Counter-based PRNG behind bit-identical FP64 Gumbel-Max verification in solo and batched decode (`include/ds41_sampler.hpp`, `include/ds41_dspark_gumbel_1ag.hpp`).
 - **RadixAttention (SGLang)** — Prefix-tree KV sharing design, studied in the standalone `include/ds41_kv_database.hpp`.
 - **Suffix automata and corpus suffix trees** — Exact prompt and context n-gram drafting (`include/ds41_stochastic_sam.hpp`, `include/ds41_corpus_suffix.hpp`).
+- **DeepSelect** ([`deepseek-ai/DeepSelect`](https://github.com/deepseek-ai/DeepSelect), MIT, © 2025 DeepSeek) — Filtering candidates early and refining only the survivors in shared memory, adapted to the CSA2 candidate and L20 block selectors (`include/ds41_csa2_longctx.cuh`). No code copied.
 - **Directional ablation ([Arditi et al.](https://arxiv.org/abs/2406.11717))** — Inference-time residual-stream projection, the basis for GLP steering (`src/ds41_glp.cpp`).
 
 ## Benchmarking, Evaluation & Runtime Stack

@@ -859,6 +859,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 ws.d_piv_idx    = d_lctx_piv_idx_;
                 ws.d_out_cnt    = d_lctx_out_cnt_;
                 ws.d_piv_cnt    = d_lctx_piv_cnt_;
+                ws.d_blk_max    = d_lctx_blk_max_;
                 ws.max_M        = lctx_ws_max_m_;
                 ws.max_c_len    = lctx_ws_max_c_len_;
                 return ws;

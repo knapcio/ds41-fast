@@ -70,6 +70,12 @@ After the upgrade, a running conversation whose prompt changes misses the prefix
 - **No uncertified samples.** In the opt-in block and token verification modes (`DS41_SPEC_VERIFY_MODE`), a NaN row could make the residual repair accept the draft token, and an empty residual after a rejection was replaced with a substitute draw. Both now end the request with the same error. The default `gumbel` mode always scores the full vocabulary and has no such path.
 
 Both features follow **Christopher Owen**'s `spark-ds41f` and **MiaAI-Lab** (special-token provenance, request-level quarantine) and **Jason**'s `dsgb10` (incremental tool handling). The implementation is independent.
+### Long-Context Indexer
+
+- **Early compaction in both index selectors:** the candidate selector (layers 24 to 36) and the layer-20 block selector take the top 11 bits of every score once, then refine only the keys in the winning bin. The layer-20 selector also splits each row over up to 16 CTAs and selects from block maxima. After DeepSelect (MIT, no code copied). Always on, output unchanged.
+- GB10 kernel times at M=6, before and after: candidate selector 35.3 and 17.9&nbsp;µs per layer; layer-20 selector 70 and 28&nbsp;µs at 64K, 267 and 82&nbsp;µs at 256K, 1,219 and 341&nbsp;µs at 1M. Prompts below 16,384 tokens do not use these kernels.
+- Memory: one more scratch buffer of 8&nbsp;MiB per rank at a 1M context limit.
+- `make test-indexer-select-gpu` compares both selectors with a CPU reference on 20 score patterns with adversarial ties.
 
 ### Tests
 
