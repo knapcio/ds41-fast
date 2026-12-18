@@ -1,7 +1,7 @@
 // tests/test_engram_sp_dedup_host.cpp: Engram dedup under sequence-parallel prefill only reuses
 // rows the rank fetched.
 //
-// TP4 w45/w63: a 4,077-row chunk has quarters of 1,020 rows, so rank 2 owns the last 8 rows of the
+// Seen on four nodes: a 4,077-row chunk has quarters of 1,020 rows, so rank 2 owns the last 8 rows of the
 // first 2,048-row Engram block. The whole block was projected, and dedup took rows 2042-2044 from
 // block rows 3-5, which belong to rank 0 and are zero on rank 2: three rows got no Engram vector.
 // This replays run_engram_layer's planning for every chunk size and checks every row the gate reads.
@@ -52,7 +52,7 @@ int main() {
         x = x * 1103515245u + 12345u;
         tok[i] = i % 21 < 12 ? 100 + i % 21 : 200 + static_cast<int32_t>((x >> 16) % 5000u);
     }
-    REQUIRE(foreign_rows(4077, false, tok) > 0); // the w45 chunk fails without the guard
+    REQUIRE(foreign_rows(4077, false, tok) > 0); // the chunk seen on four nodes fails without the guard
     int exposed = 0, exposed_from_4096 = 0;
     for (int M = 1025; M <= 16384; ++M) {
         const bool old_bad = M % 4 == 1 || (M >= 4060 && M <= 4120) ? foreign_rows(M, false, tok) > 0 : false;

@@ -70,7 +70,7 @@ inline constexpr int32_t kMaxSmReserveComm        = 16;
 inline constexpr int32_t kDefaultW2Bands          = 4;     // 4 x 1280 cols = 5120
 inline constexpr int32_t kMinPingPongChunkTokens  = 3584;  // Minimum eligible chunk for explicit Mode 1/2/4 & DAG builder
 inline constexpr int32_t kAutoPingPongMinTokens   = 3584;  // Live 4-Spark A/B receipt (task-10158): Mode 1 beats Mode 0 by -69ms @ PF_4K and beats Mode 4 by -18ms @ PF_8K; Mode 4 wins for M >= 8193!
-// With an active GLP vector. TP4 w59: ping-pong loses 9 % at 3.9K rows and gains 5 % at 7.9K and 9-10 % from 16K.
+// With an active GLP vector. On four nodes, ping-pong loses 9 % at 3.9K rows and gains 5 % at 7.9K and 9-10 % from 16K.
 inline constexpr int32_t kGlpPingPongMinTokens    = 7168;
 inline constexpr int32_t kHybrid16kMinTokens      = 8193;  // Mode 4 Hybrid-16K default threshold (M >= 8193)
 inline constexpr int32_t kScaleTileAlignRows      = 128;   // cuBLASLt 128x4 UE8M0 tile height

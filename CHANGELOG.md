@@ -62,7 +62,7 @@ Ideas and prior work, reimplemented here: **MiaAI-Lab** (early publication, requ
 
 Correctness fixes for prefill and prefix caching, +13–18% aggregate decode when requests do not start together, a prefix cache that survives cancels and side requests, and L2 prefetch in the decode wait windows.
 
-**We recommend that everyone on v0.6.0–v0.7.8 updates.** No repacking is needed. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes; a node with another version is refused at startup. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+**We recommend that everyone on v0.6.0–v0.7.8 updates.** No repacking is needed. Rebuild **both** `ds41-serve` and `libds41_fast.so` and deploy them together on all four nodes. Nothing warns you if only the library is new: a v0.7.8 `ds41-serve` loads it, but has no SSE keepalive and reports no cached tokens. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
 
 ### Correctness
 
@@ -133,7 +133,7 @@ The gain is close to the run-to-run spread: in one of the three windows Python w
 
 ### Tests
 
-- New host tests: `test_engram_sp_dedup_host`, `test_prefix_gate_host`, `test_prefix_share_host`, `test_prefix_cancel_park_host` and `test_prefill_thresholds_host`. `test_prefill_m_invariance_gpu` compares chunk layouts across four ranks on one GB10. `test_default_flags_parity_host` checks the new decode defaults in both places that use them.
+- New host tests: `test_engram_sp_dedup_host`, `test_prefix_gate_host`, `test_prefix_share_host`, `test_prefix_cancel_park_host` and `test_prefill_thresholds_host`. `make test-prefill-m-invariance-gpu` compares chunk layouts with four in-process ranks on one GB10. `test_default_flags_parity_host` checks the new decode defaults in both places that use them.
 - `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
 
 ## v0.7.8 — 2026-12-18
