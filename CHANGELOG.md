@@ -2,9 +2,20 @@
 
 ## v0.8.0 — unreleased
 
-The OpenAI Responses API, prompts equal to the official encoder, image conversations that stay cached, earlier first tokens, and typed errors instead of output from damaged state.
+Prompts that match the official encoder, the OpenAI Responses API, image conversations that stay cached, earlier first tokens, and typed errors instead of output from damaged state.
 
 **Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes; a node with another version is refused at startup. Two changes alter output on purpose: prompt encoding for multi-turn, tool and system messages, and, without a GLP vector, the rounding of some prefills (see Prefill). Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
+
+### Prompt Format
+
+**Chat and Anthropic prompts now match the official DeepSeek-V4.1 encoder** (`encoding/encoding.py` of the 1214 checkpoint) in text, control tokens and token IDs. Before, 40 of 54 test conversations differed or failed; now all of them match, and so do 40,000 random ones. A running conversation whose prompt changes misses the prefix cache once, on its first turn after the upgrade.
+
+- **Parallel tool results follow the order of the calls**, with their images. The format carries no call IDs, so results sent in another order could be matched to the wrong call.
+- Without declared tools, reasoning of earlier turns is dropped.
+- Tool results and the user text after them, and consecutive user messages, form one turn.
+- A second system or `developer` message keeps its own `<｜System｜>` token.
+- Arguments in the history are written as `[1, 2]`; arguments that are not an object are kept.
+- Tool namespaces, `latest_reminder`, and message-level `tools`, `response_format`, `task` and `wo_eos` work. See [running.md](docs/running.md#prompt-format).
 
 ### Numerical Quarantine
 
@@ -37,17 +48,9 @@ The OpenAI Responses API, prompts equal to the official encoder, image conversat
 - **One kernel for the input of layer 20:** single-batch prefill used a fused kernel there that rounds a few elements differently from ping-pong prefill, and a conversation can mix both paths. Both now use the same kernel. Prompts with a chunk of 1,025 to 3,583 rows, and prompts with images, can therefore change slightly. Nothing changes where a GLP vector steers layer 19.
 - **Layer-sliced prefill (`DS41_PREFILL_SLICE`, default `0`, experimental):** a long prefill can be suspended between encoder layers so that running streams keep producing tokens. Decode turns are scheduled from the tokens each stream has in reserve, and the server paces streaming responses while a long prompt waits. Not yet validated on four nodes. See [tuning.md](docs/tuning.md#layer-sliced-prefill-experimental-default-off).
 
-### APIs and Prompt Format
+### APIs
 
 - **`POST /v1/responses`** (OpenAI Responses API), streaming and not, with `GET` and `DELETE`: text and images, function and custom tools, reasoning text, usage. `previous_response_id` continues or branches a conversation kept in memory on rank 0; chaining gives the same prompt as sending the whole conversation. Parameters the server cannot honour are rejected or listed in the response. The server has no authentication: anyone who can reach it with a response ID can read that conversation. See [running.md](docs/running.md#responses-api).
-- **Prompts equal the official DeepSeek-V4.1 encoder** (`encoding/encoding.py` of the 1214 checkpoint) in text, control tokens and token IDs, checked on 40,054 prompts. What changes for clients:
-  - Parallel tool results follow the order of the calls, with their images.
-  - Without declared tools, reasoning of earlier turns is dropped.
-  - Tool results and the user text after them, and consecutive user messages, form one turn.
-  - A second system or `developer` message keeps its own `<｜System｜>` token.
-  - Arguments in the history are written as `[1, 2]`; arguments that are not an object are kept.
-  - Tool namespaces, `latest_reminder`, and message-level `tools`, `response_format`, `task` and `wo_eos` work.
-  - A running conversation whose prompt changes misses the cache once after the upgrade. See [running.md](docs/running.md#prompt-format).
 - **Tool-call markers count only as tokens.** Text that spells out the tool syntax or `</think>` stays text, also inside a real argument. A call with a repeated parameter, or a marker inside a header, never completes.
 - New optional C symbols: `ds41_engine_step_early`, `ds41_engine_submit_images`, `ds41_engine_idle_tick`, `ds41_engine_set_stream_slack`. **The ABI version is now 3:** `ds41-serve` and `libds41_fast.so` of different releases refuse to start together and say why. The startup protocol revision is 16.
 
