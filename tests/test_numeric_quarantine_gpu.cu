@@ -75,7 +75,6 @@ template <class F> double time_us(F&& f, int iters = 200) {
 // ---- MoE router ------------------------------------------------------------------------------
 
 constexpr int E = kNumRoutedExperts, kRMax = 128, kGuard = 4096;
-constexpr uint32_t kPattern = 0x7a7a7a7au;
 
 // Device array with a guard zone on both sides, refilled before each kernel.
 template <class T> struct Guarded {
