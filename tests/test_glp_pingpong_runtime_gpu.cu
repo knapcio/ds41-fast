@@ -157,6 +157,11 @@ int main(int argc, char** argv) {
     const EndState cold = run(rig, {P}, "GLP cold");
     require_path(rig, true, "GLP");
     report("GLP vs no GLP (steering must act)", diff(stock, cold), stock, cold, 0);
+    setenv("DS41_W2_ONE_FENCE", "0", 1);
+    const EndState cold2 = run(rig, {P}, "GLP, W2 two fences");
+    require_path(rig, true, "GLP, W2 two fences");
+    unsetenv("DS41_W2_ONE_FENCE");
+    report("W2 one fence vs two, GLP", diff(cold, cold2), cold, cold2, 1);
     const EndState again = run(rig, {P}, "GLP cold repeat");
     report("GLP cold repeat", diff(cold, again), cold, again, 1);
     const EndState cut = run_sliced(rig, P, "GLP, sliced");
