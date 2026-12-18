@@ -497,7 +497,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 const std::string pp = pp_rows > eng->max_prefill_chunk ? "off" : "from " + std::to_string(pp_rows) + " rows";
                 std::fprintf(stderr, "[ds41_engine] rank=%u prefill path: ping-pong %s (GLP %s), prefix cache class from %d rows\n",
                              cfg->rank, pp.c_str(), eng->tp4_runtime.glp_active() ? "active" : "off",
-                             ds41::prefix_resume::class_min_rows(eng->max_prefill_chunk, prefix_dispatch_thresholds(eng)));
+                             ds41::prefix_resume::class_min_rows(eng->max_prefill_chunk, prefix_dispatch_thresholds(eng.get())));
             }
             eng->cluster.set_main_stream(eng->tp4_runtime.stream());
 
