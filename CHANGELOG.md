@@ -19,8 +19,16 @@ Faster single-stream decode: L2 prefetch in every decode wait window.
 
 TP4 numbers: TODO
 
+### Responses API
+
+- **`POST /v1/responses`**, streaming and non-streaming, with `GET` and `DELETE /v1/responses/{id}`: text and image input, function and custom tools, reasoning text, cached and reasoning token usage. Parameters the server cannot honour are rejected or listed in the response's `ds41` object. Background mode is not supported. See [running.md](docs/running.md#responses-api).
+- **`previous_response_id`** continues or branches a conversation kept on rank 0 as immutable shared segments, bounded by `DS41_RESPONSES_STORE_MAX` (512), `DS41_RESPONSES_STORE_MIB` (256) and `DS41_RESPONSES_TTL_SECS` (3600). The whole prompt is rendered and tokenized again on every request, so output matches sending the full conversation, and KV reuse still depends on token equality alone.
+- The server has no authentication: any client with a response ID can read that conversation. Send `"store": false` or set `DS41_RESPONSES_STORE_MAX=0` to keep nothing.
+- Thanks to Jason ([@jasonchen18616](https://github.com/jasonchen18616)), whose dsgb10 fork introduced the shared-segment history design followed here.
+
 ### Tests
 
+- `cargo test` covers the Responses event sequence, tool round trips, branching, TTL and eviction, unknown IDs, truncated calls and rejected parameters, and checks that a chained request gives the same prompt tokens as the full conversation.
 - `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
 
 ## v0.7.8 — 2026-12-18

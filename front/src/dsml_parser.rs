@@ -430,6 +430,11 @@ impl StreamingDsmlSseState {
         }
     }
 
+    /// `</think>` has not been consumed yet.
+    pub fn in_thinking(&self) -> bool {
+        matches!(self.phase, DsmlStreamPhase::Thinking)
+    }
+
     pub fn completed_tool_calls(&self) -> usize {
         self.completed_tool_calls
     }

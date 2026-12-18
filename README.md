@@ -14,7 +14,7 @@ There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`),
 - **Cold prefill:** **13,547&nbsp;tok/s** at 8K, **15,713&nbsp;tok/s** at 64K, **15,277&nbsp;tok/s** at 256K
 - **Lossless:** original weights, speculative decoding with `BINV=1` and byte-identical output under load. Scores **1,533.2 (98.4%, Grade&nbsp;A)** on RealMark quick and **71/75** on `qeval`
 - **Context:** **1M tokens** per request, with a shared 20,971,520-token KV pool, 64 slots and an 8&nbsp;GiB/rank Engram cache
-- **APIs:** OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` (including Claude Code), with live SSE streaming of thinking, prose and tool-call arguments
+- **APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (including Claude Code), with live SSE streaming of thinking, prose and tool-call arguments
 
 **On by default** (since v0.7.6 unless noted), all bit-exact. Set the variable to `0` to turn one off:
 
@@ -278,6 +278,17 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
 ```
+
+The [Responses API](docs/running.md#responses-api) keeps the conversation on the server, so a follow-up sends only the new input and the previous response's `id`:
+
+```bash
+id=$(curl -fsS http://127.0.0.1:8199/v1/responses -H 'Content-Type: application/json' \
+  -d '{"input":"Pick a number from 1 to 10."}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -fsS http://127.0.0.1:8199/v1/responses -H 'Content-Type: application/json' \
+  -d "{\"previous_response_id\":\"$id\",\"input\":\"Double it.\"}"
+```
+
+Stored conversations live in rank 0's memory for an hour after last use, and any client that has an ID can read them: the server has no authentication. Send `"store":false` or set `DS41_RESPONSES_STORE_MAX=0` to keep nothing.
 
 Rank 0 serves HTTP on `127.0.0.1:8199` only. Workers have no HTTP listener. Before benchmarking, [check the Engram attachments and effective settings](docs/running.md#what-to-check-before-measuring) on every rank.
 

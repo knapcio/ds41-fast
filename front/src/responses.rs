@@ -1,0 +1,1331 @@
+//! OpenAI Responses API: `POST /v1/responses`, `GET` and `DELETE /v1/responses/{id}`.
+//!
+//! A request becomes the same `ChatMessage` list the chat endpoint builds, over the stored items of
+//! `previous_response_id` followed by the new input. Rendering is a function of that flat item list
+//! and the current settings only, so chaining gives the same prompt tokens as sending the whole
+//! conversation. The engine compares those tokens with its cached prefixes; a response ID never
+//! selects KV.
+//!
+//! Parameters the server cannot honour are rejected, or, when they cannot change the output a
+//! client relies on, listed in the response under `ds41.ignored_parameters`. Parameters the model
+//! only sees as instructions are listed under `ds41.advisory_parameters`.
+
+use crate::dsml_parser::{PostThinkStopFilter, StreamEvent, StreamingDsmlSseState, ToolCall, ToolParam};
+use crate::encoding1214::{encode_messages_1214, ChatMessage, ContentBlock};
+use crate::response_store::{History, ResponseStore, StoreLimits};
+use crate::tokenizer1214::BpeTokenizer1214;
+use crate::{ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MODEL: &str = "deepseek-v4.1-flash-1214";
+const ROUTE: &str = "/v1/responses";
+const SSE_HEADER: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+
+static STORE: OnceLock<ResponseStore> = OnceLock::new();
+
+pub fn store() -> &'static ResponseStore {
+    STORE.get_or_init(|| ResponseStore::new(StoreLimits::from_env()))
+}
+
+// ---- Errors: every fallible step returns a complete HTTP error response ----
+
+fn error(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, message: &str) -> String {
+    let quoted = |v: Option<&str>| v.map_or("null".to_string(), js);
+    let body = format!(
+        "{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":{},\"code\":{}}}}}",
+        js(message),
+        quoted(param),
+        quoted(code)
+    );
+    http_json_error(status, &body)
+}
+
+fn invalid(param: &str, message: &str) -> String {
+    error("400 Bad Request", "invalid_request_error", Some(param), Some("invalid_value"), message)
+}
+
+fn unsupported(param: &str, message: &str) -> String {
+    error("400 Bad Request", "invalid_request_error", Some(param), Some("unsupported_parameter"), message)
+}
+
+fn not_found(id: &str) -> String {
+    let message = format!("Response with id '{id}' not found.");
+    error("404 Not Found", "invalid_request_error", None, Some("response_not_found"), &message)
+}
+
+// ---- JSON helpers ----
+
+fn js(s: &str) -> String {
+    format!("\"{}\"", json_escape(s))
+}
+
+fn s(v: impl Into<String>) -> JsonVal {
+    JsonVal::Str(v.into())
+}
+
+fn obj<const N: usize>(fields: [(&str, JsonVal); N]) -> JsonVal {
+    JsonVal::Obj(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// A field that is present and not null.
+fn field<'a>(v: &'a JsonVal, key: &str) -> Option<&'a JsonVal> {
+    v.get(key).filter(|v| !matches!(v, JsonVal::Null))
+}
+
+fn str_field<'a>(v: &'a JsonVal, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(JsonVal::as_str)
+}
+
+fn random_hex() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| {
+            let message = format!("cannot allocate a response id: {e}");
+            error("500 Internal Server Error", "server_error", None, None, &message)
+        })?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+// ---- Request parameters ----
+
+struct Request {
+    /// Sampling, effort and tool fields in chat form, for the helpers shared with the chat API.
+    chat: JsonVal,
+    input: Vec<JsonVal>,
+    instructions: Option<String>,
+    previous: Option<String>,
+    stream: bool,
+    store: bool,
+    parallel_tool_calls: bool,
+    custom_tools: HashSet<String>,
+    metadata: JsonVal,
+    effort: Option<String>,
+    tools: JsonVal,
+    tool_choice: JsonVal,
+    ignored: Vec<String>,
+    advisory: Vec<String>,
+}
+
+fn want_bool(key: &str, v: &JsonVal) -> Result<bool, String> {
+    v.as_bool().ok_or_else(|| invalid(key, "Expected a boolean"))
+}
+
+fn want_str(key: &str, v: JsonVal) -> Result<String, String> {
+    match v {
+        JsonVal::Str(text) => Ok(text),
+        _ => Err(invalid(key, "Expected a string")),
+    }
+}
+
+/// Reject object fields outside `known` unless they are null or false.
+fn only_fields(path: &str, v: &JsonVal, known: &[&str]) -> Result<(), String> {
+    let JsonVal::Obj(entries) = v else {
+        return Err(invalid(path, "Expected an object"));
+    };
+    for (key, value) in entries {
+        if !known.contains(&key.as_str()) && !matches!(value, JsonVal::Null | JsonVal::Bool(false)) {
+            let path = format!("{path}.{key}");
+            return Err(unsupported(&path, &format!("'{path}' is not supported by this server")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> {
+    let JsonVal::Obj(entries) = root else {
+        return Err(invalid("body", "Expected a JSON object"));
+    };
+    let mut r = Request {
+        chat: JsonVal::Null,
+        input: Vec::new(),
+        instructions: None,
+        previous: None,
+        stream: false,
+        store: store_enabled,
+        parallel_tool_calls: true,
+        custom_tools: HashSet::new(),
+        metadata: JsonVal::Obj(Vec::new()),
+        effort: None,
+        tools: JsonVal::Arr(Vec::new()),
+        tool_choice: s("auto"),
+        ignored: Vec::new(),
+        advisory: Vec::new(),
+    };
+    let mut chat: Vec<(String, JsonVal)> = Vec::new();
+    for (key, value) in entries {
+        if matches!(value, JsonVal::Null) {
+            continue;
+        }
+        let no = |message: &str| Err(unsupported(&key, message));
+        match key.as_str() {
+            // One model is served; the response names it.
+            "model" => {
+                want_str(&key, value)?;
+            }
+            "input" => {
+                r.input = match value {
+                    JsonVal::Str(text) => {
+                        vec![obj([("type", s("message")), ("role", s("user")), ("content", s(text))])]
+                    }
+                    JsonVal::Arr(items) => items,
+                    _ => return Err(invalid("input", "Expected a string or an array of items")),
+                }
+            }
+            "instructions" => r.instructions = Some(want_str(&key, value)?),
+            "previous_response_id" => r.previous = Some(want_str(&key, value)?),
+            "stream" => r.stream = want_bool(&key, &value)?,
+            "store" => {
+                r.store = want_bool(&key, &value)?;
+                if r.store && !store_enabled {
+                    return no("Response storage is disabled on this server; send store=false");
+                }
+            }
+            "parallel_tool_calls" => r.parallel_tool_calls = want_bool(&key, &value)?,
+            "background" => {
+                if want_bool(&key, &value)? {
+                    return no("Background mode is not supported; use stream=true");
+                }
+            }
+            "max_output_tokens" => {
+                let n = match &value {
+                    JsonVal::Num(n) => n.parse::<i64>().ok().filter(|n| *n >= 1),
+                    _ => None,
+                };
+                if n.is_none() {
+                    return Err(invalid(&key, "Expected an integer >= 1"));
+                }
+                chat.push(("max_completion_tokens".to_string(), value));
+            }
+            "temperature" | "top_p" | "seed" => chat.push((key, value)),
+            "metadata" => {
+                let JsonVal::Obj(pairs) = &value else {
+                    return Err(invalid(&key, "Expected an object of strings"));
+                };
+                let valid = pairs.len() <= 16
+                    && pairs.iter().all(|(k, v)| {
+                        k.chars().count() <= 64 && v.as_str().is_some_and(|v| v.chars().count() <= 512)
+                    });
+                if !valid {
+                    return Err(invalid(&key, "Expected at most 16 pairs, keys up to 64 and string values up to 512 characters"));
+                }
+                r.metadata = value;
+            }
+            "reasoning" => {
+                only_fields(&key, &value, &["effort", "summary", "generate_summary"])?;
+                for k in ["summary", "generate_summary"] {
+                    if field(&value, k).is_some() {
+                        r.ignored.push(format!("reasoning.{k}"));
+                    }
+                }
+                match field(&value, "effort") {
+                    None => {}
+                    Some(JsonVal::Str(e))
+                        if matches!(e.as_str(), "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") =>
+                    {
+                        r.effort = Some(e.clone());
+                        chat.push(("reasoning_effort".to_string(), s(e.clone())));
+                    }
+                    Some(JsonVal::Num(n)) if n.parse::<i32>().is_ok_and(|n| (0..=100).contains(&n)) => {
+                        chat.push(("reasoning_effort".to_string(), JsonVal::Num(n.clone())));
+                    }
+                    Some(_) => {
+                        return Err(invalid(
+                            "reasoning.effort",
+                            "Expected none, minimal, low, medium, high, xhigh, max or an integer in [0, 100]",
+                        ))
+                    }
+                }
+            }
+            "text" => {
+                only_fields(&key, &value, &["format", "verbosity"])?;
+                if field(&value, "format").is_some_and(|f| str_field(f, "type") != Some("text")) {
+                    return Err(unsupported(
+                        "text.format",
+                        "Only the 'text' format is supported; this server has no constrained decoder to enforce JSON output",
+                    ));
+                }
+                if field(&value, "verbosity").is_some_and(|v| v.as_str() != Some("medium")) {
+                    return Err(unsupported("text.verbosity", "Only the default verbosity 'medium' is supported"));
+                }
+            }
+            "tools" => r.tools = value,
+            "tool_choice" => r.tool_choice = value,
+            "truncation" => {
+                if value.as_str() != Some("disabled") {
+                    return no("Only truncation='disabled' is supported; the server never drops input");
+                }
+            }
+            "include" => {
+                let items = value.as_arr().ok_or_else(|| invalid("include", "Expected an array"))?;
+                for item in items {
+                    match item.as_str() {
+                        // Agents send this with every request. `encrypted_content` stays absent.
+                        Some(v @ "reasoning.encrypted_content") => r.ignored.push(format!("include[{v}]")),
+                        Some(v) => return no(&format!("include value '{v}' is not supported")),
+                        None => return Err(invalid("include", "Expected an array of strings")),
+                    }
+                }
+            }
+            "service_tier" => {
+                if !matches!(value.as_str(), Some("auto" | "default")) {
+                    return no("Only service_tier 'auto' and 'default' are supported");
+                }
+            }
+            "stream_options" => only_fields(&key, &value, &[])?,
+            "top_logprobs" => {
+                if value.as_f64() != Some(0.0) {
+                    return no("Log probabilities are not supported");
+                }
+            }
+            "user" | "safety_identifier" | "prompt_cache_key" | "prompt_cache_retention" | "client_metadata" => {
+                r.ignored.push(key)
+            }
+            "conversation" | "prompt" | "max_tool_calls" | "context_management" => {
+                return no(&format!("'{key}' is not supported by this server"));
+            }
+            _ => {
+                let message = format!("Unknown parameter: '{key}'.");
+                return Err(error("400 Bad Request", "invalid_request_error", Some(&key), Some("unknown_parameter"), &message));
+            }
+        }
+    }
+    parse_tools(&mut r, &mut chat)?;
+    r.chat = JsonVal::Obj(chat);
+    Ok(r)
+}
+
+/// Convert Responses tools and tool_choice to chat form and build the tools echoed to the client.
+fn parse_tools(r: &mut Request, chat: &mut Vec<(String, JsonVal)>) -> Result<(), String> {
+    let JsonVal::Arr(tools) = &mut r.tools else {
+        return Err(invalid("tools", "Expected an array"));
+    };
+    let mut names = HashSet::new();
+    let mut chat_tools = Vec::with_capacity(tools.len());
+    for (i, tool) in tools.iter_mut().enumerate() {
+        let path = format!("tools[{i}]");
+        let kind = str_field(tool, "type").unwrap_or("").to_string();
+        let custom = match kind.as_str() {
+            "function" => false,
+            "custom" => true,
+            _ => {
+                let message = format!("Tool type '{kind}' is not supported; only 'function' and 'custom' tools, run by the client, are");
+                return Err(unsupported(&format!("{path}.type"), &message));
+            }
+        };
+        let name = str_field(tool, "name").filter(|n| !n.is_empty()).map(str::to_string);
+        let Some(name) = name else {
+            return Err(invalid(&format!("{path}.name"), "Expected a non-empty string"));
+        };
+        if !names.insert(name.clone()) {
+            return Err(invalid(&format!("{path}.name"), &format!("Duplicate tool name '{name}'")));
+        }
+        let mut description = field(tool, "description").cloned();
+        let parameters = if custom {
+            only_fields(&path, tool, &["type", "name", "description", "format"])?;
+            if let Some(format) = field(tool, "format").filter(|f| str_field(f, "type") != Some("text")) {
+                // Grammars are shown to the model, not enforced.
+                let (Some("grammar"), Some(syntax), Some(definition)) =
+                    (str_field(format, "type"), str_field(format, "syntax"), str_field(format, "definition"))
+                else {
+                    return Err(invalid(&format!("{path}.format"), "Expected type 'text', or 'grammar' with syntax and definition"));
+                };
+                let mut text = description.as_ref().and_then(JsonVal::as_str).unwrap_or("").to_string();
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                let _ = write!(text, "The input must match this {syntax} grammar:\n{definition}");
+                description = Some(s(text));
+                r.advisory.push(format!("{path}.format"));
+            }
+            r.custom_tools.insert(name.clone());
+            let input = obj([("type", s("string")), ("description", s("Raw tool input"))]);
+            Some(obj([
+                ("type", s("object")),
+                ("properties", obj([("input", input)])),
+                ("required", JsonVal::Arr(vec![s("input")])),
+            ]))
+        } else {
+            only_fields(&path, tool, &["type", "name", "description", "parameters", "strict"])?;
+            if let JsonVal::Obj(entries) = &mut *tool {
+                let strict = entries.iter().any(|(k, v)| k == "strict" && matches!(v, JsonVal::Bool(true)));
+                if strict {
+                    r.ignored.push(format!("{path}.strict"));
+                }
+                entries.retain(|(k, _)| k != "strict");
+                entries.push(("strict".to_string(), JsonVal::Bool(false)));
+            }
+            field(tool, "parameters").cloned()
+        };
+        let mut function = vec![("name".to_string(), s(name))];
+        function.extend(description.map(|d| ("description".to_string(), d)));
+        function.extend(parameters.map(|p| ("parameters".to_string(), p)));
+        chat_tools.push(obj([("type", s("function")), ("function", JsonVal::Obj(function))]));
+    }
+
+    let choice = match &r.tool_choice {
+        JsonVal::Str(c) if matches!(c.as_str(), "auto" | "none" | "required") => {
+            if c == "required" {
+                r.advisory.push("tool_choice".to_string());
+            }
+            s(c.clone())
+        }
+        choice @ JsonVal::Obj(_) => {
+            let kind = str_field(choice, "type").unwrap_or("");
+            if !matches!(kind, "function" | "custom") {
+                return Err(unsupported("tool_choice", &format!("tool_choice type '{kind}' is not supported")));
+            }
+            let name = str_field(choice, "name").unwrap_or("");
+            if !names.contains(name) || r.custom_tools.contains(name) != (kind == "custom") {
+                return Err(invalid("tool_choice", &format!("Tool choice '{name}' does not match a declared {kind} tool")));
+            }
+            r.advisory.push("tool_choice".to_string());
+            obj([("type", s("function")), ("function", obj([("name", s(name))]))])
+        }
+        _ => return Err(invalid("tool_choice", "Expected auto, none, required or a named tool")),
+    };
+    chat.push(("tools".to_string(), JsonVal::Arr(chat_tools)));
+    chat.push(("tool_choice".to_string(), choice));
+    Ok(())
+}
+
+// ---- Input items to chat messages ----
+
+fn item_type(item: &JsonVal) -> &str {
+    match str_field(item, "type") {
+        Some(kind) => kind,
+        None if item.get("role").is_some() => "message",
+        None => "",
+    }
+}
+
+fn is_call(kind: &str) -> bool {
+    matches!(kind, "function_call" | "custom_tool_call")
+}
+
+fn is_output(kind: &str) -> bool {
+    matches!(kind, "function_call_output" | "custom_tool_call_output")
+}
+
+/// Put the outputs of parallel calls in call order, as the official 1214 encoder does (outputs
+/// carry no ID in the prompt), and check that every output answers an earlier call.
+fn order_tool_outputs(items: &mut [&JsonVal], path: &dyn Fn(usize) -> String) -> Result<(), String> {
+    fn settle(items: &mut [&JsonVal], run: &mut Vec<usize>, order: &HashMap<String, usize>) {
+        let mut sorted: Vec<&JsonVal> = run.iter().map(|&i| items[i]).collect();
+        sorted.sort_by_key(|v| str_field(v, "call_id").and_then(|id| order.get(id)).copied().unwrap_or(0));
+        for (slot, item) in run.drain(..).zip(sorted) {
+            items[slot] = item;
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut order: HashMap<String, usize> = HashMap::new();
+    let mut run: Vec<usize> = Vec::new();
+    for i in 0..items.len() {
+        let kind = item_type(items[i]);
+        if !is_call(kind) && !is_output(kind) {
+            continue;
+        }
+        let Some(id) = str_field(items[i], "call_id").filter(|id| !id.is_empty()) else {
+            return Err(invalid(&format!("{}.call_id", path(i)), "Expected a non-empty string"));
+        };
+        if is_call(kind) {
+            if !run.is_empty() {
+                settle(items, &mut run, &order);
+                order.clear();
+            }
+            order.insert(id.to_string(), order.len());
+            seen.insert(id.to_string());
+        } else if seen.contains(id) {
+            run.push(i);
+        } else {
+            let message = format!("No tool call found for tool output with call_id '{id}'.");
+            return Err(invalid(&path(i), &message));
+        }
+    }
+    settle(items, &mut run, &order);
+    Ok(())
+}
+
+struct Conversation {
+    messages: Vec<ChatMessage>,
+    images: Vec<vision::PreparedImage>,
+    image_tokens: u32,
+    vision_enabled: bool,
+    /// The last message is an assistant turn that following assistant items extend.
+    open_turn: bool,
+    ignored_detail: bool,
+}
+
+impl Conversation {
+    fn push(&mut self, role: &str, blocks: Vec<ContentBlock>) {
+        self.open_turn = role == "assistant";
+        self.messages.push(ChatMessage { role: role.to_string(), blocks, reasoning: None, tool_calls: Vec::new() });
+    }
+
+    /// The assistant turn under construction: one model generation is one message.
+    fn turn(&mut self) -> &mut ChatMessage {
+        if !self.open_turn {
+            self.push("assistant", Vec::new());
+        }
+        self.messages.last_mut().expect("an open turn has a message")
+    }
+
+    fn content(&mut self, content: Option<&JsonVal>, path: &str, images_allowed: bool) -> Result<Vec<ContentBlock>, String> {
+        let parts = match content {
+            Some(JsonVal::Str(text)) => return Ok(vec![ContentBlock::Text(text.clone())]),
+            Some(JsonVal::Arr(parts)) => parts,
+            _ => return Err(invalid(path, "Expected a string or an array of content parts")),
+        };
+        let mut blocks = Vec::with_capacity(parts.len());
+        for (i, part) in parts.iter().enumerate() {
+            let path = format!("{path}[{i}]");
+            match str_field(part, "type").unwrap_or("") {
+                kind @ ("input_text" | "output_text" | "text" | "refusal") => {
+                    let key = if kind == "refusal" { "refusal" } else { "text" };
+                    let text = str_field(part, key).ok_or_else(|| invalid(&format!("{path}.{key}"), "Expected a string"))?;
+                    blocks.push(ContentBlock::Text(text.to_string()));
+                }
+                "input_image" if images_allowed => {
+                    let Some(url) = str_field(part, "image_url") else {
+                        return Err(unsupported(&path, "Expected 'image_url' with a base64 PNG or JPEG data URL; file_id is not supported"));
+                    };
+                    self.ignored_detail |= field(part, "detail").is_some_and(|d| d.as_str() != Some("auto"));
+                    // Same decoder, limits and errors as the chat API.
+                    let block = JsonVal::Arr(vec![obj([("type", s("image_url")), ("image_url", s(url))])]);
+                    let image = crate::parse_content_blocks_with_images(
+                        &block,
+                        false,
+                        self.vision_enabled,
+                        &mut self.images,
+                        &mut self.image_tokens,
+                    );
+                    blocks.extend(image.map_err(|e| {
+                        if e.contains("vision host memory budget exceeded") {
+                            error("503 Service Unavailable", "server_error", Some(&path), None, &e)
+                        } else {
+                            invalid(&path, &e)
+                        }
+                    })?);
+                }
+                "input_image" => return Err(unsupported(&path, "Images are only supported in user messages and tool outputs")),
+                kind => return Err(unsupported(&path, &format!("Content type '{kind}' is not supported"))),
+            }
+        }
+        Ok(blocks)
+    }
+
+    fn item(&mut self, item: &JsonVal, path: &str) -> Result<(), String> {
+        match item_type(item) {
+            "message" => {
+                let role = str_field(item, "role").unwrap_or("");
+                if !matches!(role, "user" | "assistant" | "system" | "developer") {
+                    return Err(invalid(&format!("{path}.role"), "Expected user, assistant, system or developer"));
+                }
+                let blocks = self.content(item.get("content"), &format!("{path}.content"), role == "user")?;
+                if role == "assistant" {
+                    self.turn().blocks.extend(blocks);
+                } else {
+                    self.push(role, blocks);
+                }
+            }
+            "reasoning" => {
+                let text = reasoning_text(item, path)?;
+                if !text.is_empty() {
+                    if self.open_turn && (!self.turn().blocks.is_empty() || !self.turn().tool_calls.is_empty()) {
+                        self.open_turn = false;
+                    }
+                    let reasoning = self.turn().reasoning.get_or_insert_with(String::new);
+                    if !reasoning.is_empty() {
+                        reasoning.push_str("\n\n");
+                    }
+                    reasoning.push_str(&text);
+                }
+            }
+            kind if is_call(kind) => {
+                let Some(name) = str_field(item, "name").filter(|n| !n.is_empty()) else {
+                    return Err(invalid(&format!("{path}.name"), "Expected a non-empty string"));
+                };
+                if field(item, "namespace").is_some() {
+                    return Err(unsupported(&format!("{path}.namespace"), "Tool namespaces are not supported"));
+                }
+                let params = if kind == "custom_tool_call" {
+                    let input = str_field(item, "input").ok_or_else(|| invalid(&format!("{path}.input"), "Expected a string"))?;
+                    vec![ToolParam { name: "input".to_string(), is_string: true, value: input.to_string() }]
+                } else {
+                    function_params(str_field(item, "arguments"))
+                        .ok_or_else(|| invalid(&format!("{path}.arguments"), "Expected a string holding a JSON object"))?
+                };
+                self.turn().tool_calls.push(ToolCall { name: name.to_string(), params });
+            }
+            kind if is_output(kind) => {
+                let blocks = self.content(item.get("output"), &format!("{path}.output"), true)?;
+                self.push("tool", blocks);
+            }
+            kind => return Err(unsupported(path, &format!("Input item type '{kind}' is not supported"))),
+        }
+        Ok(())
+    }
+}
+
+fn function_params(arguments: Option<&str>) -> Option<Vec<ToolParam>> {
+    let arguments = arguments?;
+    if arguments.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let Ok(JsonVal::Obj(entries)) = parse_json(arguments) else { return None };
+    let param = |(name, value)| match value {
+        JsonVal::Str(value) => ToolParam { name, is_string: true, value },
+        other => ToolParam { name, is_string: false, value: other.to_json_string() },
+    };
+    Some(entries.into_iter().map(param).collect())
+}
+
+/// The full trace if the client kept it, otherwise the summary it sent.
+fn reasoning_text(item: &JsonVal, path: &str) -> Result<String, String> {
+    for key in ["content", "summary"] {
+        let parts = item.get(key).and_then(JsonVal::as_arr).unwrap_or_default();
+        let texts: Vec<&str> = parts.iter().filter_map(|p| str_field(p, "text")).collect();
+        if !texts.is_empty() {
+            return Ok(texts.join("\n\n"));
+        }
+    }
+    if field(item, "encrypted_content").is_some() {
+        let message = "Encrypted reasoning comes from another provider and cannot be read; remove the item";
+        return Err(unsupported(&format!("{path}.encrypted_content"), message));
+    }
+    Ok(String::new())
+}
+
+/// Render the conversation. `known` is the number of leading items that come from the store.
+fn build_conversation(
+    mut items: Vec<&JsonVal>,
+    known: usize,
+    r: &Request,
+    vision_enabled: bool,
+) -> Result<Conversation, String> {
+    let path = |i: usize| {
+        if i < known { "previous_response_id".to_string() } else { format!("input[{}]", i - known) }
+    };
+    if items.is_empty() {
+        return Err(error(
+            "400 Bad Request",
+            "invalid_request_error",
+            Some("input"),
+            Some("missing_required_parameter"),
+            "Missing required parameter: 'input'.",
+        ));
+    }
+    order_tool_outputs(&mut items, &path)?;
+    let mut c = Conversation {
+        messages: Vec::new(),
+        images: Vec::new(),
+        image_tokens: 0,
+        vision_enabled,
+        open_turn: false,
+        ignored_detail: false,
+    };
+    if let Some(text) = &r.instructions {
+        c.push("system", vec![ContentBlock::Text(text.clone())]);
+    }
+    for (i, item) in items.into_iter().enumerate() {
+        c.item(item, &path(i))?;
+    }
+    if let Some(tools) = crate::parse_tools(&r.chat).map_err(|e| invalid("tools", &e))? {
+        if !c.messages.first().is_some_and(|m| matches!(m.role.as_str(), "system" | "developer")) {
+            let role = "system".to_string();
+            c.messages.insert(0, ChatMessage { role, blocks: Vec::new(), reasoning: None, tool_calls: Vec::new() });
+        }
+        c.messages[0].blocks.push(tools);
+    }
+    Ok(c)
+}
+
+// ---- The response object ----
+
+/// Everything in the response object that does not change while it is generated.
+struct Envelope {
+    id: String,
+    created_at: u64,
+    store: bool,
+    /// Rendered JSON members shared by every snapshot of this response.
+    fixed: String,
+    reasoning_effort: i32,
+    ignored: Vec<String>,
+    advisory: Vec<String>,
+}
+
+impl Envelope {
+    fn new(r: &Request, params: &ffi::Ds41ReqParams) -> Result<Self, String> {
+        let opt = |v: &Option<String>| v.as_deref().map_or("null".to_string(), js);
+        let fixed = format!(
+            "\"background\":false,\"instructions\":{},\"max_output_tokens\":{},\"max_tool_calls\":null,\"metadata\":{},\
+             \"model\":\"{MODEL}\",\"parallel_tool_calls\":{},\"previous_response_id\":{},\
+             \"reasoning\":{{\"effort\":{},\"summary\":null}},\"service_tier\":\"default\",\"temperature\":{},\
+             \"text\":{{\"format\":{{\"type\":\"text\"}}}},\"tool_choice\":{},\"tools\":{},\"top_logprobs\":0,\
+             \"top_p\":{},\"truncation\":\"disabled\",\"user\":null",
+            opt(&r.instructions),
+            params.max_tokens,
+            r.metadata.to_json_string(),
+            r.parallel_tool_calls,
+            opt(&r.previous),
+            opt(&r.effort),
+            params.temperature,
+            r.tool_choice.to_json_string(),
+            r.tools.to_json_string(),
+            params.top_p,
+        );
+        Ok(Self {
+            id: format!("resp_{}", random_hex()?),
+            created_at: unix_now(),
+            store: r.store,
+            fixed,
+            reasoning_effort: params.reasoning_effort,
+            ignored: r.ignored.clone(),
+            advisory: r.advisory.clone(),
+        })
+    }
+
+    fn render(&self, status: Status, output: &[JsonVal], usage: Option<&Usage>) -> String {
+        let list = |v: &[String]| v.iter().map(|x| js(x)).collect::<Vec<_>>().join(",");
+        let (error, incomplete) = match &status {
+            Status::Failed(message) => (format!("{{\"code\":\"server_error\",\"message\":{}}}", js(message)), "null"),
+            Status::Incomplete => ("null".to_string(), "{\"reason\":\"max_output_tokens\"}"),
+            _ => ("null".to_string(), "null"),
+        };
+        let completed_at = match status {
+            Status::Completed => unix_now().to_string(),
+            _ => "null".to_string(),
+        };
+        let items: Vec<String> = output.iter().map(JsonVal::to_json_string).collect();
+        format!(
+            "{{\"id\":\"{}\",\"object\":\"response\",\"created_at\":{},\"completed_at\":{completed_at},\"status\":\"{}\",\
+             \"error\":{error},\"incomplete_details\":{incomplete},{},\"store\":{},\"output\":[{}],\"usage\":{},\
+             \"ds41\":{{\"reasoning_effort\":{},\"ignored_parameters\":[{}],\"advisory_parameters\":[{}]}}}}",
+            self.id,
+            self.created_at,
+            status.name(),
+            self.fixed,
+            self.store,
+            items.join(","),
+            usage.map_or("null".to_string(), Usage::json),
+            self.reasoning_effort,
+            list(&self.ignored),
+            list(&self.advisory),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Status {
+    InProgress,
+    Completed,
+    Incomplete,
+    Failed(String),
+}
+
+impl Status {
+    fn name(&self) -> &'static str {
+        match self {
+            Status::InProgress => "in_progress",
+            Status::Completed => "completed",
+            Status::Incomplete => "incomplete",
+            Status::Failed(_) => "failed",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Usage {
+    input: usize,
+    cached: usize,
+    output: usize,
+    reasoning: usize,
+}
+
+impl Usage {
+    fn json(&self) -> String {
+        format!(
+            "{{\"input_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{},\"cache_write_tokens\":0}},\"output_tokens\":{},\
+             \"output_tokens_details\":{{\"reasoning_tokens\":{}}},\"total_tokens\":{}}}",
+            self.input,
+            self.cached.min(self.input),
+            self.output,
+            self.reasoning,
+            self.input + self.output
+        )
+    }
+}
+
+// ---- Output items and their events ----
+
+enum Open {
+    Reasoning(String),
+    Message(String),
+    Call(OpenCall),
+}
+
+struct OpenCall {
+    call_id: String,
+    name: String,
+    custom: bool,
+    /// Argument JSON so far.
+    args: String,
+    /// Custom tools: decoded input already streamed, and the next unread byte of `args`.
+    sent: String,
+    cursor: usize,
+}
+
+impl OpenCall {
+    const INPUT_PREFIX: &'static str = "{\"input\":\"";
+
+    /// Decode the new part of a custom tool's `{"input":"..."}` argument.
+    fn new_input(&mut self) -> String {
+        let mut piece = String::new();
+        if !self.args.starts_with(Self::INPUT_PREFIX) {
+            return piece;
+        }
+        self.cursor = self.cursor.max(Self::INPUT_PREFIX.len());
+        while let Some(c) = self.args[self.cursor..].chars().next() {
+            if c == '"' {
+                break;
+            }
+            if c != '\\' {
+                piece.push(c);
+                self.cursor += c.len_utf8();
+                continue;
+            }
+            // Wait for the rest of an escape that is still arriving.
+            let rest = &self.args[self.cursor..];
+            let len = if rest[1..].starts_with('u') { 6 } else { 2 };
+            let Some(Ok(JsonVal::Str(text))) = rest.get(..len).map(|e| parse_json(&format!("\"{e}\""))) else {
+                break;
+            };
+            piece.push_str(&text);
+            self.cursor += len;
+        }
+        self.sent.push_str(&piece);
+        piece
+    }
+}
+
+/// Builds output items from parser events and, for a stream, the matching SSE frames.
+struct Output {
+    streaming: bool,
+    frames: String,
+    sequence: u64,
+    id_seed: String,
+    next_id: u32,
+    custom_tools: HashSet<String>,
+    /// Stop after the first complete call (`parallel_tool_calls: false`).
+    single_call: bool,
+    items: Vec<JsonVal>,
+    open: Option<(String, Open)>,
+    stopped: bool,
+    malformed: bool,
+}
+
+impl Output {
+    fn new(r: &Request) -> Result<Self, String> {
+        Ok(Self {
+            streaming: r.stream,
+            frames: String::new(),
+            sequence: 0,
+            id_seed: random_hex()?,
+            next_id: 0,
+            custom_tools: r.custom_tools.clone(),
+            single_call: !r.parallel_tool_calls,
+            items: Vec::new(),
+            open: None,
+            stopped: false,
+            malformed: false,
+        })
+    }
+
+    /// Item and call IDs are unrelated to the response ID, which grants access to the history.
+    fn new_id(&mut self, prefix: &str) -> String {
+        self.next_id += 1;
+        format!("{prefix}_{}{:04x}", self.id_seed, self.next_id)
+    }
+
+    /// One SSE event; `members` are its JSON members after `type` and `sequence_number`.
+    fn event(&mut self, name: &str, members: std::fmt::Arguments<'_>) {
+        if self.streaming {
+            let sequence = self.sequence;
+            let _ = write!(
+                self.frames,
+                "event: {name}\ndata: {{\"type\":\"{name}\",\"sequence_number\":{sequence},{members}}}\n\n"
+            );
+            self.sequence += 1;
+        }
+    }
+
+    fn item_event(&mut self, name: &str, item: &JsonVal) {
+        let index = self.items.len();
+        self.event(name, format_args!("\"output_index\":{index},\"item\":{}", item.to_json_string()));
+    }
+
+    /// An event about one part of the open item.
+    fn part_event(&mut self, name: &str, id: &str, members: std::fmt::Arguments<'_>) {
+        let index = self.items.len();
+        self.event(name, format_args!("\"item_id\":\"{id}\",\"output_index\":{index},{members}"));
+    }
+
+    fn start(&mut self, item: Open) -> String {
+        let (prefix, id_fields): (&str, Vec<(&str, JsonVal)>) = match &item {
+            Open::Reasoning(_) => ("rs", vec![("type", s("reasoning")), ("summary", JsonVal::Arr(vec![])), ("content", JsonVal::Arr(vec![]))]),
+            Open::Message(_) => ("msg", vec![("type", s("message")), ("role", s("assistant")), ("content", JsonVal::Arr(vec![]))]),
+            Open::Call(c) if c.custom => ("ctc", vec![("type", s("custom_tool_call")), ("call_id", s(&*c.call_id)), ("name", s(&*c.name)), ("input", s(""))]),
+            Open::Call(c) => ("fc", vec![("type", s("function_call")), ("call_id", s(&*c.call_id)), ("name", s(&*c.name)), ("arguments", s(""))]),
+        };
+        let id = self.new_id(prefix);
+        let mut fields = vec![("id".to_string(), s(&*id)), ("status".to_string(), s("in_progress"))];
+        fields.extend(id_fields.into_iter().map(|(k, v)| (k.to_string(), v)));
+        self.item_event("response.output_item.added", &JsonVal::Obj(fields));
+        let part = match &item {
+            Open::Reasoning(_) => Some("{\"type\":\"reasoning_text\",\"text\":\"\"}"),
+            Open::Message(_) => Some("{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[],\"logprobs\":[]}"),
+            Open::Call(_) => None,
+        };
+        if let Some(part) = part {
+            self.part_event("response.content_part.added", &id, format_args!("\"content_index\":0,\"part\":{part}"));
+        }
+        self.open = Some((id.clone(), item));
+        id
+    }
+
+    fn finish_item(&mut self, item: JsonVal) {
+        self.item_event("response.output_item.done", &item);
+        self.items.push(item);
+    }
+
+    /// Finish an open reasoning or message item. An open call is dropped: it never completed.
+    fn close_text(&mut self, status: &str) {
+        let Some((id, open)) = self.open.take() else { return };
+        match open {
+            Open::Reasoning(text) => {
+                self.part_event("response.reasoning_text.done", &id, format_args!("\"content_index\":0,\"text\":{}", js(&text)));
+                let part = obj([("type", s("reasoning_text")), ("text", s(text))]);
+                self.part_event("response.content_part.done", &id, format_args!("\"content_index\":0,\"part\":{}", part.to_json_string()));
+                self.finish_item(obj([
+                    ("id", s(id)),
+                    ("type", s("reasoning")),
+                    ("status", s(status)),
+                    ("summary", JsonVal::Arr(Vec::new())),
+                    ("content", JsonVal::Arr(vec![part])),
+                ]));
+            }
+            Open::Message(text) => {
+                self.part_event("response.output_text.done", &id, format_args!("\"content_index\":0,\"text\":{},\"logprobs\":[]", js(&text)));
+                let part = obj([
+                    ("type", s("output_text")),
+                    ("text", s(text)),
+                    ("annotations", JsonVal::Arr(Vec::new())),
+                    ("logprobs", JsonVal::Arr(Vec::new())),
+                ]);
+                self.part_event("response.content_part.done", &id, format_args!("\"content_index\":0,\"part\":{}", part.to_json_string()));
+                self.finish_item(obj([
+                    ("id", s(id)),
+                    ("type", s("message")),
+                    ("status", s(status)),
+                    ("role", s("assistant")),
+                    ("content", JsonVal::Arr(vec![part])),
+                ]));
+            }
+            Open::Call(_) => {}
+        }
+    }
+
+    fn apply(&mut self, event: StreamEvent) {
+        if self.stopped || self.malformed {
+            return;
+        }
+        match event {
+            StreamEvent::ReasoningDelta(delta) => {
+                if delta.is_empty() {
+                    return;
+                }
+                if !matches!(self.open, Some((_, Open::Reasoning(_)))) {
+                    self.close_text("completed");
+                    self.start(Open::Reasoning(String::new()));
+                }
+                let Some((id, Open::Reasoning(text))) = &mut self.open else { return };
+                text.push_str(&delta);
+                let id = id.clone();
+                self.part_event("response.reasoning_text.delta", &id, format_args!("\"content_index\":0,\"delta\":{}", js(&delta)));
+            }
+            StreamEvent::TextDelta(delta) => {
+                if delta.is_empty() {
+                    return;
+                }
+                if !matches!(self.open, Some((_, Open::Message(_)))) {
+                    self.close_text("completed");
+                    self.start(Open::Message(String::new()));
+                }
+                let Some((id, Open::Message(text))) = &mut self.open else { return };
+                text.push_str(&delta);
+                let id = id.clone();
+                self.part_event("response.output_text.delta", &id, format_args!("\"content_index\":0,\"delta\":{},\"logprobs\":[]", js(&delta)));
+            }
+            StreamEvent::ToolStart { name, .. } => {
+                self.close_text("completed");
+                let custom = self.custom_tools.contains(&name);
+                let call_id = self.new_id("call");
+                let call = OpenCall { call_id, name, custom, args: String::new(), sent: String::new(), cursor: 0 };
+                self.start(Open::Call(call));
+            }
+            StreamEvent::ToolArgsDelta { json_delta, .. } => {
+                let Some((id, Open::Call(call))) = &mut self.open else { return };
+                call.args.push_str(&json_delta);
+                let (name, delta) = if call.custom {
+                    ("response.custom_tool_call_input.delta", call.new_input())
+                } else {
+                    ("response.function_call_arguments.delta", json_delta)
+                };
+                let id = id.clone();
+                if !delta.is_empty() {
+                    self.part_event(name, &id, format_args!("\"delta\":{}", js(&delta)));
+                }
+            }
+            StreamEvent::ToolEnd { .. } => self.end_call(),
+        }
+    }
+
+    /// Commit a call. Truncated or malformed arguments leave the JSON object unclosed: such a call
+    /// gets no `done` event and never reaches the output or the history.
+    fn end_call(&mut self) {
+        let Some((id, Open::Call(call))) = self.open.take() else {
+            self.malformed = true;
+            return;
+        };
+        let Ok(args @ JsonVal::Obj(_)) = parse_json(&call.args) else {
+            self.malformed = true;
+            return;
+        };
+        let common = |kind: &str, key: &'static str, value: String| {
+            obj([
+                ("id", s(&*id)),
+                ("type", s(kind)),
+                ("status", s("completed")),
+                ("call_id", s(&*call.call_id)),
+                ("name", s(&*call.name)),
+                (key, s(value)),
+            ])
+        };
+        let item = if call.custom {
+            // The model may use another argument shape; pass it on as JSON text.
+            let input = str_field(&args, "input").map_or_else(|| call.args.clone(), str::to_string);
+            if let Some(rest) = input.strip_prefix(call.sent.as_str()).filter(|rest| !rest.is_empty()) {
+                self.part_event("response.custom_tool_call_input.delta", &id, format_args!("\"delta\":{}", js(rest)));
+            }
+            self.part_event("response.custom_tool_call_input.done", &id, format_args!("\"input\":{}", js(&input)));
+            common("custom_tool_call", "input", input)
+        } else {
+            self.part_event(
+                "response.function_call_arguments.done",
+                &id,
+                format_args!("\"name\":{},\"arguments\":{}", js(&call.name), js(&call.args)),
+            );
+            common("function_call", "arguments", call.args.clone())
+        };
+        self.finish_item(item);
+        self.stopped = self.single_call;
+    }
+}
+
+// ---- Handlers ----
+
+struct Prepared {
+    request: Request,
+    params: ffi::Ds41ReqParams,
+    history: History,
+    prompt: Vec<i32>,
+    images: Vec<vision::PreparedImage>,
+}
+
+fn prepare(
+    root: JsonVal,
+    store: &ResponseStore,
+    tokenizer: &BpeTokenizer1214,
+    vision_enabled: bool,
+    max_model_len: usize,
+) -> Result<Prepared, String> {
+    let mut request = parse_request(root, store.enabled())?;
+    let req_id = crate::NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let mut params = crate::parse_chat_req_params(&request.chat, req_id)?;
+    let history = match &request.previous {
+        None => History::default(),
+        Some(id) => store.history(id).ok_or_else(|| {
+            error(
+                "400 Bad Request",
+                "invalid_request_error",
+                Some("previous_response_id"),
+                Some("previous_response_not_found"),
+                &format!("Previous response with id '{id}' not found."),
+            )
+        })?,
+    };
+    let mut items = history.items();
+    let known = items.len();
+    items.extend(request.input.iter());
+    let mut c = build_conversation(items, known, &request, vision_enabled)?;
+    if c.ignored_detail {
+        request.ignored.push("input_image.detail".to_string());
+    }
+    let encoded = encode_messages_1214(&c.messages, params.thinking_mode != 0, params.reasoning_effort as u32)
+        .map_err(|e| invalid("input", &e))?;
+    let prompt = if c.images.is_empty() {
+        tokenizer.encode_prompt(&encoded)
+    } else {
+        let spans: Vec<u32> = c.images.iter().map(|i| i.span_tokens).collect();
+        let (ids, starts) = tokenizer.encode_prompt_vl(&encoded, &spans).map_err(|e| invalid("input", &e))?;
+        for (image, start) in c.images.iter_mut().zip(starts) {
+            image.span_start = start;
+        }
+        ids
+    };
+    let remaining = max_model_len.saturating_sub(prompt.len());
+    if remaining == 0 {
+        let message = format!("The conversation has {} tokens; the context window is {max_model_len}.", prompt.len());
+        return Err(error("400 Bad Request", "invalid_request_error", Some("input"), Some("context_length_exceeded"), &message));
+    }
+    params.max_tokens = params.max_tokens.min(remaining.min(i32::MAX as usize) as i32);
+    Ok(Prepared { request, params, history, prompt, images: c.images })
+}
+
+fn submit_error(rc: i32) -> String {
+    match rc {
+        ffi::DS41_ERR_INVALID_ARG => {
+            error("400 Bad Request", "invalid_request_error", None, None, "The engine rejected the request parameters")
+        }
+        ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR => {
+            error("503 Service Unavailable", "server_error", None, Some("server_is_overloaded"), "Engine busy or admission rejected")
+        }
+        _ => error("500 Internal Server Error", "server_error", None, None, &format!("Engine submit failed (rc={rc})")),
+    }
+}
+
+/// Run the generation, handing finished frames (or `None` for a keepalive) to `send`.
+fn generate(
+    stream: &mut crate::StepRecv<'_>,
+    tokenizer: &BpeTokenizer1214,
+    params: &ffi::Ds41ReqParams,
+    has_tools: bool,
+    out: &mut Output,
+    usage: &mut Usage,
+    disconnected: &dyn Fn() -> bool,
+    send: &mut dyn FnMut(Option<&str>) -> std::io::Result<()>,
+) -> Result<Status, GenerationError> {
+    let thinking = params.thinking_mode != 0;
+    let max_steps = crate::compute_max_steps(usage.input, params.max_tokens);
+    let mut wait = crate::GenerationWait::new(crate::generation_timeout(out.streaming), disconnected);
+    let keepalive: Option<Duration> = if out.streaming { crate::sse_keepalive_interval() } else { None };
+    let mut filter = PostThinkStopFilter::new(thinking, Vec::new());
+    let mut parser = StreamingDsmlSseState::new(thinking, has_tools);
+    let (mut pending, mut ids) = (Vec::new(), Vec::new());
+    let (mut raw, mut text) = (String::new(), String::new());
+    let mut events = Vec::new();
+    let mut steps = 0usize;
+    let mut idle_until = keepalive.map(|d| Instant::now() + d);
+    loop {
+        if steps >= max_steps {
+            return Err(GenerationError::TimedOut);
+        }
+        let Some(tokens) = stream.recv_next_until(&mut wait, idle_until)? else {
+            send(None).map_err(|_| GenerationError::Disconnected)?;
+            idle_until = keepalive.map(|d| Instant::now() + d);
+            continue;
+        };
+        idle_until = keepalive.map(|d| Instant::now() + d);
+        if tokens.is_empty() {
+            continue;
+        }
+        steps += 1;
+        let mut finish = None;
+        // One token at a time, to count the tokens up to and including `</think>`.
+        for token in tokens.iter() {
+            let (was_thinking, before) = (parser.in_thinking(), usage.output);
+            let (done, _) = crate::decode_step_with_stop_filter(
+                std::slice::from_ref(token),
+                tokenizer,
+                &mut pending,
+                &mut filter,
+                None,
+                &mut ids,
+                &mut usage.output,
+                &mut raw,
+                &mut text,
+            );
+            parser.push_str(&text, done.is_some(), &crate::format_non_string_param_json, &mut events);
+            if was_thinking {
+                usage.reasoning += usage.output - before;
+            }
+            if done.is_some() {
+                finish = done;
+                break;
+            }
+        }
+        for event in events.drain(..) {
+            out.apply(event);
+        }
+        let malformed = out.malformed || parser.had_truncated_tool_call();
+        let status = match finish {
+            _ if out.stopped => Some(Status::Completed),
+            Some(code) if code != 1 => Some(Status::Incomplete),
+            _ if malformed => Some(Status::Failed("The model produced a malformed tool call".to_string())),
+            Some(_) => Some(Status::Completed),
+            None => None,
+        };
+        if let Some(status) = status {
+            out.close_text(if status == Status::Completed { "completed" } else { "incomplete" });
+            return Ok(status);
+        }
+        if !out.frames.is_empty() {
+            send(Some(&out.frames)).map_err(|_| GenerationError::Disconnected)?;
+            out.frames.clear();
+        }
+    }
+}
+
+fn create<B: EngineBackend>(
+    backend: &B,
+    tokenizer: &BpeTokenizer1214,
+    store: &ResponseStore,
+    root: JsonVal,
+    writer: &mut impl Write,
+    disconnected: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len())?;
+    let Prepared { request, params, history, prompt, images } = p;
+    let mut envelope = Envelope::new(&request, &params)?;
+    let mut out = Output::new(&request)?;
+    let mut usage = Usage { input: prompt.len(), ..Usage::default() };
+    let submitted = if images.is_empty() {
+        backend.submit_request(&params, prompt)
+    } else {
+        backend.submit_request_vl(&params, prompt, images)
+    };
+    let mut stream = submitted.map_err(|rc| {
+        eprintln!("ds41-serve submit failed: rc={rc} req={} prompt_len={} (responses)", params.request_id, usage.input);
+        submit_error(rc)
+    })?;
+    usage.cached = crate::cached_prompt_tokens(stream.prefix(), usage.input);
+
+    if request.stream {
+        let initial = envelope.render(Status::InProgress, &[], None);
+        out.frames.push_str(SSE_HEADER);
+        out.event("response.created", format_args!("\"response\":{initial}"));
+        out.event("response.in_progress", format_args!("\"response\":{initial}"));
+        if crate::write_sse_frame(writer, &out.frames).is_err() {
+            return Ok(()); // dropping the stream cancels the request
+        }
+        out.frames.clear();
+    }
+    let has_tools = crate::request_has_tools_enabled(&request.chat);
+    let mut send = |frames: Option<&str>| crate::write_sse_frame(writer, frames.unwrap_or(crate::OPENAI_SSE_KEEPALIVE));
+    let result = generate(&mut stream, tokenizer, &params, has_tools, &mut out, &mut usage, disconnected, &mut send);
+    // Stop the engine before storing: an early stop leaves the request running.
+    drop(stream);
+    let status = match result {
+        Ok(status) => status,
+        Err(GenerationError::Disconnected) => return Ok(()),
+        Err(e) if !request.stream => {
+            return Err(error("500 Internal Server Error", "server_error", None, None, &e.message()));
+        }
+        Err(e) => Status::Failed(e.message()),
+    };
+
+    let full = if envelope.store && matches!(status, Status::Completed | Status::Incomplete) {
+        let mut items = request.input;
+        items.extend(out.items.iter().cloned());
+        Some(history.append(items))
+    } else {
+        None
+    };
+    envelope.store = full.is_some();
+    let mut body = envelope.render(status.clone(), &out.items, Some(&usage));
+    if let Some(full) = full {
+        if store.fits(&full, body.len()) {
+            store.insert(&envelope.id, Arc::from(body.as_str()), full);
+        } else {
+            envelope.store = false;
+            envelope.ignored.push("store".to_string());
+            body = envelope.render(status.clone(), &out.items, Some(&usage));
+        }
+    }
+    let reply = if request.stream {
+        out.event(&format!("response.{}", status.name()), format_args!("\"response\":{body}"));
+        out.frames
+    } else {
+        http_json_error("200 OK", &body)
+    };
+    let _ = crate::write_sse_frame(writer, &reply);
+    Ok(())
+}
+
+/// Serve a Responses API request. Gives the request back if it is for another route.
+pub fn serve<B: EngineBackend>(
+    backend: &B,
+    tokenizer: &BpeTokenizer1214,
+    store: &ResponseStore,
+    allow_remote_bind: bool,
+    req: String,
+    writer: &mut impl Write,
+    disconnected: &dyn Fn() -> bool,
+) -> Option<String> {
+    let target = req.split_whitespace().nth(1).unwrap_or("");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let rest = path.strip_prefix(ROUTE).filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    let Some(rest) = rest.map(str::to_string) else { return Some(req) };
+    let has_query = !query.is_empty();
+    let method = match crate::request_target(&req, allow_remote_bind) {
+        Ok((method, _)) => method.to_string(),
+        Err(response) => {
+            let _ = crate::write_sse_frame(writer, &response);
+            return None;
+        }
+    };
+    let segments: Vec<&str> = rest.split('/').skip(1).collect();
+    let reply = match (method.as_str(), segments.as_slice()) {
+        ("POST", []) => {
+            let parsed = parse_json(req.split_once("\r\n\r\n").map_or("", |(_, b)| b));
+            drop(req);
+            match parsed {
+                Ok(root) => create(backend, tokenizer, store, root, writer, disconnected).err(),
+                Err(e) => Some(error("400 Bad Request", "invalid_request_error", None, Some("invalid_json"), &format!("Invalid JSON: {e}"))),
+            }
+        }
+        ("GET", [_]) if has_query => {
+            Some(unsupported("query", "Query parameters (stream, include, starting_after) are not supported; the stored object is returned"))
+        }
+        ("GET", [id]) => Some(store.get(id).map_or_else(|| not_found(id), |body| http_json_error("200 OK", &body))),
+        ("DELETE", [id]) => Some(if store.delete(id) {
+            http_json_error("200 OK", &format!("{{\"id\":{},\"object\":\"response\",\"deleted\":true}}", js(id)))
+        } else {
+            not_found(id)
+        }),
+        ("POST", [id, "cancel"]) => Some(if store.get(id).is_some() {
+            let message = "Only background responses can be cancelled, and background mode is not supported; close the connection to cancel";
+            error("400 Bad Request", "invalid_request_error", None, None, message)
+        } else {
+            not_found(id)
+        }),
+        _ => Some(error("404 Not Found", "invalid_request_error", None, None, &format!("Unknown route: {method} {path}", path = format!("{ROUTE}{rest}")))),
+    };
+    if let Some(reply) = reply {
+        let _ = crate::write_sse_frame(writer, &reply);
+    }
+    None
+}
+
+#[cfg(test)]
+#[path = "responses_tests.rs"]
+mod tests;
