@@ -95,7 +95,7 @@ On by default since v0.7.6 (`DS41_PREFIX_RESUME=2` with prefix caching). A promp
 | 40K document, new question | TODO(final build) | TODO |
 | 17K document, new question | TODO(final build) | TODO |
 
-`DS41_PREFIX_RESUME=1` is the conservative variant: it replays whole prefill chunks, so it is slower (about TODO(final build) for the 128K tail edit).
+`DS41_PREFIX_RESUME=1` is the conservative variant: it replays whole prefill chunks, so it is slower.
 
 ### Quality and qualification
 
