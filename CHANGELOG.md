@@ -4,7 +4,7 @@
 
 A correctness fix for prefill, conversations that stay cached across edits, cancels, images and parallel requests, faster concurrent decode by default, the OpenAI Responses API, and prompts equal to the official encoder. v0.7.9 was never released; its changes are included here.
 
-**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes; a node with another version is refused at startup. Two changes alter output on purpose: the Engram fix below, and prompt encoding for multi-turn, tool and system messages. With a GLP vector, long prefills also round differently (see Prefill). Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes; a node with another version is refused at startup. Two changes alter output on purpose: the Engram fix below, and prompt encoding for multi-turn, tool and system messages. Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
 
 ### Correctness Fixes
 
@@ -57,7 +57,8 @@ A correctness fix for prefill, conversations that stay cached across edits, canc
 ### Prefill
 
 - **Early first tokens (`DS41_EARLY_PUBLISH`, default `1`):** a first token is sent as soon as it is sampled instead of at the end of the engine step. A/B/B/A on 4 nodes: time to first token of a 60-token prompt fell from 133 to 103&nbsp;ms next to 1 live stream, 147 to 107&nbsp;ms next to 4 and 197 to 123&nbsp;ms next to 15. The second token follows later by about the same amount. A single request is unaffected, and outputs of single requests are identical.
-- **Ping-pong prefill with a GLP vector (`DS41_PP_GLP`, default `1`):** a `hc_fold_pre_engram` vector no longer switches prefill to the single-batch path. The steering arithmetic per row is the same, but the two paths round differently, so steered outputs for prompts with chunks of 3,584 rows or more can differ from v0.7.8. Alpha `0` equals a run without GLP. `0` restores the old path.
+- **Split Engram L1 reads (`DS41_ENGRAM_READ_RINGS`, default `4`):** in the first chunk of a prompt the GPU waits for the slowest rank to read its layer-1 Engram rows. Reads of 4,096 rows or more are now split over four readers. Every row lands at the same address, and a failed split is repeated on the single reader. Costs 48&nbsp;MiB of host memory per node. `1` restores the single reader.
+- **Ping-pong prefill with a GLP vector (`DS41_PP_GLP`, default `0`, opt-in):** a `hc_fold_pre_engram` vector normally switches prefill to the single-batch path; `1` keeps ping-pong. The steering arithmetic per row is the same, but the two paths round differently, so steered outputs can change. Not yet validated on four nodes. See [glp.md](docs/glp.md).
 - **Layer-sliced prefill (`DS41_PREFILL_SLICE`, default `0`, experimental):** a long prefill can be suspended between encoder layers so that running streams keep producing tokens. Decode turns are scheduled from the tokens each stream has in reserve, and the server paces streaming responses while a long prompt waits. Not yet validated on four nodes. See [tuning.md](docs/tuning.md#layer-sliced-prefill-experimental-default-off).
 
 ### APIs and Prompt Format

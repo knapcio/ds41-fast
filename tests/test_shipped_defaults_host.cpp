@@ -25,6 +25,7 @@
 #include "ds41_decode_fused.cuh"
 #include "ds41_early_publish.hpp"
 #include "ds41_engram_hot_cache.hpp"
+#include "ds41_engram_read_rings.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_kv_layout.hpp"
@@ -100,6 +101,7 @@ std::vector<Row> table() {
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
         {"DS41_ENGRAM_GATE_FAST", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_ENGRAM_GATE_FAST\")"},
         {"DS41_ENGRAM_LOOKAHEAD", "1", kOn, [] { return b(ds41::engram::engram_lookahead_enabled_from_env()); }},
+        {"DS41_ENGRAM_READ_RINGS", "4", kOn, [] { return n(ds41::engram::read_rings_from_env()); }},
         {"DS41_KV_PACKED_ONLY", "1", kOn, [] { return b(ds41::kv_layout::kv_packed_only_from_env()); }},
         {"DS41_LONGCTX_CERT_PRUNE", "1", kOn, {}, flags, "parse_env_tristate(\"DS41_LONGCTX_CERT_PRUNE\") != 0"},
         // Speculation
@@ -118,9 +120,9 @@ std::vector<Row> table() {
         {"DS41_PREFILL_CHUNK", "16384", kValue, {}, api, "int env_chunk = 16384;"},
         {"DS41_PP_FUSE_P43B", "1", kOn, {}, flags, "env_flag_with_alias(\"DS41_PP_FUSE_P43B\", nullptr, true)"},
         {"DS41_GLP_FUSED", "1", kOn, [] { const auto s = ds41::glp::glp_fused_switches_from_env(); return b(s.ffn && s.ag); }},
-        {"DS41_PP_GLP", "1", kOn, [] { return b(ds41::glp::glp_pingpong_switch_snapshot()); }},
 
         // Off until qualified, or a choice with a cost
+        {"DS41_PP_GLP", "0", kOptIn, [] { return b(ds41::glp::glp_pingpong_switch_snapshot()); }},
         {"DS41_NVME_KV", "0", kOptIn, [] { return b(ds41::nvme_kv::TierConfig::from_env().enabled); }},
         {"DS41_PREFILL_SLICE", "0", kOptIn, [] { return b(ds41::prefill_slice::Config::from_env().enabled); }},
         {"DS41_STREAM_PACE", "0", kOptIn, {}, "front/src/pace.rs", "get(\"DS41_STREAM_PACE\").or_else(|| get(\"DS41_PREFILL_SLICE\")).unwrap_or(0) != 0"},

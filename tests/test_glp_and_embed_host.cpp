@@ -789,7 +789,7 @@ static void test_glp_pingpong_policy() {
         REQUIRE(glp_layer_blocks_pingpong(true, GlpHookPoint::PostLayerResidual, sw));
         REQUIRE(glp_layer_blocks_pingpong(true, GlpHookPoint::HcFoldPreEngram, sw) == !sw);
     }
-    REQUIRE(ds41::glp::glp_fused_env_on("DS41_PP_GLP", true)); // unset = on
+    REQUIRE(!ds41::glp::glp_fused_env_on("DS41_PP_GLP", ds41::glp::kGlpPingpongDefault)); // unset = off
     const uint64_t base = 0x9E3779B97F4A7C15ull;
     REQUIRE(ds41::fold_glp_pingpong_startup_agreement(base, false) == base); // stock, alpha 0, post-layer, switch off
     REQUIRE(ds41::fold_glp_pingpong_startup_agreement(base, true) != base);

@@ -25,6 +25,7 @@
 #include "ds41_engram_hash_exact.hpp"
 #include "ds41_engram_prewarm.hpp"
 #include "ds41_engram_uring.hpp"
+#include "ds41_engram_read_rings.hpp"
 #include "ds41_gb10_affinity.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_cdfp16_ring_cuda.cuh"

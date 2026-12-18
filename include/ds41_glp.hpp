@@ -126,14 +126,18 @@ inline GlpFusedSwitches effective_glp_fused_switches(const GlpFile& glp, GlpFuse
     return env;
 }
 
-// Dual-microbatch ping-pong prefill with an active GLP vector (DS41_PP_GLP, default ON).
+// Dual-microbatch ping-pong prefill with an active GLP vector (DS41_PP_GLP, default OFF).
 // Only `hc_fold_pre_engram` has a ping-pong implementation: both of its hooks act on single rows
 // that the microbatch already owns, so they need no communication and no extra event.
 // 0 restores the v0.7.9 behaviour: any steered layer in the range selects the single-batch path.
 // The two paths round differently (as they do without GLP), so this switch is part of the
 // startup agreement and must not change while cached prefixes are reused.
+// Off until a difference between single-batch and ping-pong prefill in the four-rank test rig is
+// explained. To ship it on: change this constant, the row in tests/test_shipped_defaults_host.cpp
+// and docs/{tuning,glp,vision}.md.
+inline constexpr bool kGlpPingpongDefault = false;
 inline const bool& glp_pingpong_switch_snapshot() noexcept {
-    static const bool on = glp_fused_env_on("DS41_PP_GLP", true);
+    static const bool on = glp_fused_env_on("DS41_PP_GLP", kGlpPingpongDefault);
     return on;
 }
 

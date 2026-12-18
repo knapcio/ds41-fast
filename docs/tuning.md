@@ -63,6 +63,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_ROUTER_SORT4` | `1` | on | Sorted router selection |
 | `DS41_ENGRAM_GATE_FAST` | `1` | on | Shorter Engram gate |
 | `DS41_ENGRAM_LOOKAHEAD` | `1` | on | Engram prefetch for the next prefill chunk |
+| `DS41_ENGRAM_READ_RINGS` | `4` | on | Readers that share the first Engram read of a prompt |
 | `DS41_KV_PACKED_ONLY` | `1` | on | Packed KV without a BF16 copy |
 | `DS41_LONGCTX_CERT_PRUNE` | `1` | on | Certified index pruning at long context |
 | `DS41_SPEC_VERIFY_MODE` | `gumbel` | value | Verification against the full-vocabulary sample |
@@ -74,7 +75,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PREFILL_CHUNK` | `16384` | value | Prefill chunk rows |
 | `DS41_PP_FUSE_P43B` | `1` | on | FFN norm fused into the prefill router |
 | `DS41_GLP_FUSED` | `1` | on | Fused GLP kernels (with a GLP vector) |
-| `DS41_PP_GLP` | `1` | on | Ping-pong prefill with a GLP vector |
+| `DS41_PP_GLP` | `0` | opt-in | Ping-pong prefill with a GLP vector |
 | `DS41_NVME_KV` | `0` | opt-in | Conversations on the local NVMe |
 | `DS41_PREFILL_SLICE` | `0` | opt-in | Long prefill yields to decode between layers |
 | `DS41_STREAM_PACE` | `0` | opt-in | Paced delivery; follows `DS41_PREFILL_SLICE` when unset |
@@ -122,7 +123,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_SPEC_MEM` | `0` | Persistent NVMe speculative memory (opt-in `1`). |
 | `DS41_PREFIX_PARK` | `1` | Prefix KV parking across requests. Set `0` for cold-prefill benchmarks and multi-tenant serving. A checkpoint is reused only under the exactness rule in [running.md](running.md#exactness-rule) (continuations of at least 4,096 rows per chunk, prompt-end checkpoints for identical prompts); other hits go to prefix resume or a cold prefill. |
 | `DS41_GLP_FUSED` | `1` | Set `0` to disable. Acts only with a `--glp` vector whose hook point is `hc_fold_pre_engram` and alpha ≠ 0; otherwise no effect. Bit-exact fused GLP fold at the FFN→next-layer boundary, multi-CTA deferred rsqrt, and BF16-AG attention AllReduce on steered layers. BF16-AG is exact there only because the GLP `o_proj` kernel rounds every input element to BF16 before use; without this flag steered layers keep the FP32 AllReduce. `DS41_GLP_FUSED_FFN=0` / `DS41_GLP_FUSED_AG=0` turn one part off. The effective switches are part of the startup agreement, so all four ranks must use the same values. |
-| `DS41_PP_GLP` | `1` | Ping-pong prefill with an active `hc_fold_pre_engram` vector. `0` restores single-batch prefill for steered ranges. Changes rounding of GLP-on outputs, not the GLP arithmetic; no effect without GLP or at alpha 0. See [glp.md](glp.md) |
+| `DS41_PP_GLP` | `0` | `1` uses ping-pong prefill with an active `hc_fold_pre_engram` vector. Off: single-batch prefill for steered ranges, as before. Changes rounding of GLP-on outputs, not the GLP arithmetic; no effect without GLP or at alpha 0. Part of the startup agreement. See [glp.md](glp.md) |
 | `DS41_PREFIX_RESUME` | `2` | Set `0` to disable. With `DS41_PREFIX_PARK=1` (default): a prompt that shares a long prefix with a parked sequence but diverges before its checkpoints resumes from the parked compressed KV in a new slot and recomputes everything from a replay start before the divergence. `1` replays whole cold-prefill chunks (the replay runs the same chunks as a cold prefill). `2` (experimental) starts later: at least about 5.1K rows before the prompt end, and more when the divergence is earlier or the first chunk must be lengthened to keep the same kernel dispatch class as a cold prefill. The donor stays parked, an exact checkpoint hit always wins, and any request without an eligible plan (or whose admission vote fails on any rank) takes the `0` path. Set it identically on all ranks (checked at startup). |
 | `DS41_PREFIX_SHARE` | `1` | Set `0` to disable. A checkpoint hit on a parked conversation runs in a new slot that shares the parked pages (whole pages shared, the partial last page and the checkpoint snapshot copied), so the parked conversation stays available for concurrent requests, side requests and retries. The new slot holds byte for byte what the old consuming adoption left in the parked slot. Resident (zero-copy) finish checkpoints, a full slot table or KV budget fall back to the consuming adoption. Set it identically on all ranks (checked at startup). |
 | `DS41_PREFIX_CLASS_MIN_M` | unset (`4096`) | Debug. Minimum chunk rows for a checkpoint continuation or a resume lead-in. A value below 4096 can change outputs; use it only to reproduce a mismatch. |
@@ -169,6 +170,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_ENGRAM_GATE_FAST` | `1` | Engram gate with precomputed `q_weight * k_weight` (only when every product is exact in FP32) and a shorter FP64 reduction in the same tree order. Bit-identical. Adds 80&nbsp;KB per Engram layer. `0` = original kernel. |
 | `DS41_LONGCTX_CERT_PRUNE` | `1` | Certified `0-ULP` long-context CSA2 candidate pruning. Set `0` to disable. |
 | `DS41_ENGRAM_PRIO_L1` | `2` | L1→L14 Engram NVMe pipeline serialization (`0` = parallel, `1` = submit-pipelined, `2` = strict serialize). |
+| `DS41_ENGRAM_READ_RINGS` | `4` | io_uring readers that share one L1 Engram read of at least 4,096 rows in a first (non-lookahead) prefill chunk. `1` = single reader, at most `6`. Local I/O only, output is identical. |
 | `DS41_ENGRAM_DRAFT_PREFETCH_FORKS` | `1` | Prefetch Engram L1 rows for chosen fork branches during draft rollout. Set `0` to disable. |
 | `DS41_C1_P43D` | `1` | Queued C1 L1 Engram publication path. Set `0` to disable. Takes effect only with a queued draft from `DS41_C1_GPU_PIPELINE=1`. |
 
