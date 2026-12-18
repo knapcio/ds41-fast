@@ -64,6 +64,12 @@ struct ArTimes {
         poll += w[1] - w[0];
         tail += end - w[1];
     }
+    // Counts a deferred mHC projection only if both its stamps fall inside this
+    // AR window. With DS41_MHC_SIDE_STREAM != 0 (default 1) the stamps are
+    // written from the side stream and the projection usually starts before the
+    // window (mode 1: attention at the attention core, FFN at FFN entry), so
+    // mhc_inclusive/deferred under-report (typically 0). Profile with
+    // DS41_MHC_SIDE_STREAM=0 to measure the projection itself.
     uint64_t mhc{};
     int deferred{};
     void add_mhc(uint64_t start, uint64_t end, const uint64_t* pair) {

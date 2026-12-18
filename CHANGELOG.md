@@ -8,14 +8,16 @@ Faster single-stream decode: the deferred mHC projection runs on its own CUDA st
 
 ### Single-Stream Decode
 
-- **mHC side stream (`DS41_MHC_SIDE_STREAM`, default `1`):** the deferred mHC projection (Pass 17B, `DS41_MHC_BEHIND_AR=1`) is issued on a dedicated high-priority stream instead of inside the attention and MoE AllReduce windows, and those windows now only wait on an event. In mode `1` the attention projection is forked after the q path, so it overlaps the attention core, and the FFN projection is forked at FFN entry. Same kernel, inputs and buffers, and no collective is added, removed or reordered, so output is bit-identical. The side stream is used only in decode; prefill keeps the single-stream order because an earlier A/B showed slower TTFT on short prompts with it on.
-- Set `DS41_MHC_SIDE_STREAM=0` to restore the previous behaviour. `2` forks only the attention projection, `3` forks both at layer entry; unset or empty means `1`, any other value turns it off. It is not part of the startup agreement because ranks may differ without changing results.
+- **mHC side stream (`DS41_MHC_SIDE_STREAM`, default `1`):** the deferred mHC projection (Pass 17B, `DS41_MHC_BEHIND_AR=1`) is issued on a dedicated CUDA stream instead of inside the attention and MoE AllReduce windows, and those windows now only wait on an event. In mode `1` the attention projection is forked after the q path, so it overlaps the attention core, and the FFN projection is forked at FFN entry. Same kernel, inputs and buffers, and no collective is added, removed or reordered, so output is bit-identical. The side stream is used only in decode; prefill keeps the single-stream order because an earlier A/B showed slower TTFT on short prompts with it on.
+- Set `DS41_MHC_SIDE_STREAM=0` to restore the previous behaviour. `2` forks only the attention projection; `3` forks the attention projection at layer entry and the FFN projection at FFN entry. Unset or empty means `1`; any other value turns it off and logs a warning. Init logs the effective mode on every rank, and falls back to `0` with a warning if the stream or its events cannot be created. It is not part of the startup agreement because ranks may differ without changing results.
+- `DS41_MHC_SIDE_STREAM_PRIO=low` creates the side stream at the least priority (default: greatest). Decode CUDA graphs are instantiated without node priorities, so the priority applies to eager (non-graph) decode only.
+- While the side stream is on, the P38A profiler's `mhc_inclusive`/`deferred` under-report; profile with `DS41_MHC_SIDE_STREAM=0` to measure the projection.
 
 TP4 numbers: TODO
 
 ### Tests
 
-- `test_mhc_side_stream_host` (also under ASan) models the fork/join dependencies on every AllReduce path, and `test_default_flags_parity_host` checks the new default. `make test-mhc-side-stream-gpu` checks 0 bit differences against the serial order in captured graphs on GB10 (`build/test_mhc_side_stream_gpu 32 0 prefill` runs the prefill-shaped eager and graph cases).
+- `test_mhc_side_stream_host` (also under ASan) models the fork/join dependencies on every AllReduce path, and `test_default_flags_parity_host` checks the new default. `make test-mhc-side-stream-gpu` checks 0 bit differences against the serial order in captured graphs on GB10, including a PDL epilogue with the wait fused in, launched directly after the join (`build/test_mhc_side_stream_gpu 32 0 prefill` runs the prefill-shaped eager and graph cases).
 
 ## v0.7.7 — 2026-12-17
 
