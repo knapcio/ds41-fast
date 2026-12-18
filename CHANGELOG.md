@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — v0.7.8
+## v0.7.8 — 2026-12-18
 
 Faster single-stream decode: the deferred mHC projection runs on its own CUDA stream.
 
@@ -13,7 +13,17 @@ Faster single-stream decode: the deferred mHC projection runs on its own CUDA st
 - `DS41_MHC_SIDE_STREAM_PRIO=low` creates the side stream at the least priority (default: greatest). Decode CUDA graphs are instantiated without node priorities, so the priority applies to eager (non-graph) decode only.
 - While the side stream is on, the P38A profiler's `mhc_inclusive`/`deferred` under-report; profile with `DS41_MHC_SIDE_STREAM=0` to measure the projection.
 
-TP4 numbers: TODO
+On 4 nodes, an A/B/B/A run against v0.7.7 with the production configuration (BINV, GLP loaded):
+
+| Workload | v0.7.7 | v0.7.8 | Change |
+| :--- | ---: | ---: | ---: |
+| Python, T=0, 2,048 tokens | 143.1&nbsp;tok/s | 144.5&nbsp;tok/s | +1.0% |
+| Korean prose, T=0.7, 2,048 tokens | 74.2&nbsp;tok/s | 75.3&nbsp;tok/s | +1.5% |
+| Proof, T=1 with thinking, 3,072 tokens | 86.9&nbsp;tok/s | 88.0&nbsp;tok/s | +1.3% |
+| 4 concurrent streams | 158.2&nbsp;tok/s | 158.1&nbsp;tok/s | 0.0% |
+| 8 concurrent streams | 210.2&nbsp;tok/s | 211.7&nbsp;tok/s | +0.7% |
+
+Output hashes were identical in every run: all single-stream cases, 144/144 concurrent streams, and 26/26 prefill outputs. Cold-prefill time to first token at 120–12,000 tokens is unchanged.
 
 ### Tests
 
