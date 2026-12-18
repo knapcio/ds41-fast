@@ -830,7 +830,28 @@ void test_multirank_ctrl_coalescing_harness() {
 
 } // namespace
 
+// Both passes must read the same lead cap from one value (a cap above 256 used to apply to the verify
+// budget only).
+static void test_lead_cutoff_has_one_parser() {
+    using Budget = ds41::GlobalScoredPrefixBudget;
+    const struct { const char* value; int want; } cases[] = {
+        {"", 0}, {"0", 0}, {"16", 16}, {"256", 256}, {"257", 257}, {"100000", 100000}, {" 8 ", 8},
+        {"99999999999999", std::numeric_limits<int>::max()}, {"-5", 0}, {"12xyz", 0}, {"x", 0}};
+    for (const auto& c : cases) {
+        setenv("DS41_B18_LEAD_CUTOFF", c.value, 1);
+        const int pre = ds41::predraft_p27d::StragglerLeadParams::from_env().lead_cutoff;
+        const int budget = Budget::parse_env_straggler_config().lead_cutoff;
+        if (pre != c.want || budget != c.want) {
+            std::fprintf(stderr, "FAIL lead cutoff '%s': pre-draft %d, budget %d, want %d\n", c.value, pre, budget, c.want);
+            std::abort();
+        }
+    }
+    unsetenv("DS41_B18_LEAD_CUTOFF");
+    std::printf("[PASS] test_lead_cutoff_has_one_parser\n");
+}
+
 int main() {
+    test_lead_cutoff_has_one_parser();
     test_level1_predraft_compaction();
     test_level3_c16_short_blk_and_binv();
     test_svd_candidate_union_host();

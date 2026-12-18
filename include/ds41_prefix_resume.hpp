@@ -87,6 +87,12 @@ inline constexpr int32_t kBinvSmallMaxM = 1024;
 //     stays until TP4 runs with a lower DS41_PREFIX_CLASS_MIN_M show that it is not needed.
 //     tests/test_prefill_thresholds_host.cpp records all thresholds.
 inline constexpr int32_t kKernelClassMinRows = 4096;
+// DS41_PREFIX_CLASS_MIN_M (debug, default unset) replaces the minimum to reproduce a mismatch on
+// purpose: a lower value gives up exactness. 0 = not set. Part of the startup agreement.
+inline int32_t class_min_override_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_CLASS_MIN_M");
+    return (e && e[0] != '\0') ? std::max(1025, std::atoi(e)) : 0;
+}
 struct DispatchThresholds {
     int32_t sp_min_m = 1025;
     int32_t pp_min_m = 3584;

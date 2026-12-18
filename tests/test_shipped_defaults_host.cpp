@@ -138,7 +138,7 @@ std::vector<Row> table() {
         // Test, debug and profiling switches
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},
         {"DS41_PREFIX_RESUME_UNSAFE_SHIFT", "0", kTest, {}, api, "#if defined(DS41_PREFIX_RESUME_VALIDATION)"},
-        {"DS41_PREFIX_CLASS_MIN_M", "0", kTest, {}, step, "std::getenv(\"DS41_PREFIX_CLASS_MIN_M\"); e && e[0] != '\\0'"},
+        {"DS41_PREFIX_CLASS_MIN_M", "0", kTest, [] { return n(ds41::prefix_resume::class_min_override_from_env()); }},
         {"DS41_PREFIX_DIGEST", "0", kTest, {}, step, "const char* e = std::getenv(\"DS41_PREFIX_DIGEST\");\n        return e && std::atoi(e) != 0;"},
         {"DS41_PREFILL_DIGEST", "0", kTest, {}, state, "env_int(\"DS41_PREFILL_DIGEST\", 0, 0, 1) != 0"},
         {"DS41_PREFILL_SLICE_TEST", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "env_int(\"DS41_PREFILL_SLICE_TEST\", 0, 0, 3)"},

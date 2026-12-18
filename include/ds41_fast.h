@@ -9,7 +9,10 @@ extern "C" {
 #endif
 
 // Fail-closed ABI contract between Rust frontend (ds41-serve) and libds41_fast.{so,dylib}
-#define DS41_ABI_VERSION 2u
+// 3 (v0.8.0): finish reason 4, image references, early tokens, idle tick, stream slack. Raise it in
+// every release that changes a struct, a symbol or the meaning of a value, so that ds41-serve and a
+// library of different releases refuse each other instead of running with features missing.
+#define DS41_ABI_VERSION 3u
 
 // Capability bits negotiated at startup
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
@@ -84,9 +87,9 @@ typedef struct ds41_engine_info_t {
 } ds41_engine_info_t;
 
 #ifdef __cplusplus
-static_assert(sizeof(void*) == 8, "ds41_fast.h ABI v2 requires 64-bit pointers");
-static_assert(sizeof(ds41_init_cfg_t) == 80, "ds41_init_cfg_t ABI v2 size mismatch");
-static_assert(alignof(ds41_init_cfg_t) == 8, "ds41_init_cfg_t ABI v2 alignment mismatch");
+static_assert(sizeof(void*) == 8, "ds41_fast.h ABI requires 64-bit pointers");
+static_assert(sizeof(ds41_init_cfg_t) == 80, "ds41_init_cfg_t ABI size mismatch");
+static_assert(alignof(ds41_init_cfg_t) == 8, "ds41_init_cfg_t ABI alignment mismatch");
 static_assert(offsetof(ds41_init_cfg_t, abi_version) == 0, "abi_version offset");
 static_assert(offsetof(ds41_init_cfg_t, rank) == 4, "rank offset");
 static_assert(offsetof(ds41_init_cfg_t, world_size) == 8, "world_size offset");
@@ -108,8 +111,8 @@ static_assert(offsetof(ds41_init_cfg_t, glp_has_alpha) == 76, "glp_has_alpha off
 static_assert(offsetof(ds41_init_cfg_t, enable_vision) == 77, "enable_vision offset");
 static_assert(offsetof(ds41_init_cfg_t, reserved_flags) == 78, "reserved_flags offset");
 
-static_assert(sizeof(ds41_engine_info_t) == 120, "ds41_engine_info_t ABI v2 size mismatch");
-static_assert(alignof(ds41_engine_info_t) == 8, "ds41_engine_info_t ABI v2 alignment mismatch");
+static_assert(sizeof(ds41_engine_info_t) == 120, "ds41_engine_info_t ABI size mismatch");
+static_assert(alignof(ds41_engine_info_t) == 8, "ds41_engine_info_t ABI alignment mismatch");
 static_assert(offsetof(ds41_engine_info_t, abi_version) == 0, "info abi_version offset");
 static_assert(offsetof(ds41_engine_info_t, max_model_len) == 4, "info max_model_len offset");
 static_assert(offsetof(ds41_engine_info_t, capabilities) == 8, "info capabilities offset");
@@ -198,7 +201,7 @@ ds41_status_t ds41_engine_submit_vl(
     size_t num_images
 );
 
-// Image descriptor for ds41_engine_submit_images() (optional symbol, same ABI version).
+// Image descriptor for ds41_engine_submit_images() (optional symbol).
 // Spans follow the ds41_image_input_t rules. Pixel data is optional per image:
 //   - features_bf16: [span_len, 5120] BF16 rows this encoder produced earlier for the same source
 //     (a feature cache); the ViT is skipped.
@@ -249,7 +252,7 @@ ds41_status_t ds41_engine_step(
     size_t* out_count
 );
 
-// Optional symbol, added after ABI v2 without changing it (resolve with dlsym).
+// Optional symbol (resolve with dlsym).
 // Same as ds41_engine_step, but non-terminal tokens that are ready while more work remains in the
 // step (first tokens of a prefill, with other prefills or streams still to run) are passed to
 // `on_early` right away and are NOT repeated in `out_tokens`. Per request, early tokens always

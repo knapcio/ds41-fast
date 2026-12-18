@@ -11,7 +11,12 @@ extern "C" {
 ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out_engine) {
     if (out_engine) *out_engine = nullptr;
     if (!cfg || !out_engine) return DS41_ERR_INVALID_ARG;
-    if (cfg->abi_version != DS41_ABI_VERSION) return DS41_ERR_ABI_MISMATCH;
+    if (cfg->abi_version != DS41_ABI_VERSION) {
+        std::fprintf(stderr, "[ds41_engine] this library has ABI %u, the server ABI %u: "
+                             "deploy ds41-serve and libds41_fast.so from the same release\n",
+                     DS41_ABI_VERSION, cfg->abi_version);
+        return DS41_ERR_ABI_MISMATCH;
+    }
     if (!ds41::kv_layout::kv_valid_capacity(cfg->max_slots,
             cfg->kv_pool_tokens ? cfg->kv_pool_tokens : 524288u,
             cfg->max_model_len ? cfg->max_model_len : ds41::kMaxCtx)) {
@@ -185,6 +190,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          cfg->rank, eng->prefix_resume_level,
                          eng->prefix_resume_level == 0 ? " (disabled: DS41_CED_PREFILL=0)" : "",
                          eng->prefix_resume_unsafe_shift > 0 ? " UNSAFE_SHIFT set: outputs WILL diverge (test only)" : "");
+        }
+        if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
+            std::fprintf(stderr, "[ds41_engine] rank=%u WARNING: DS41_PREFIX_CLASS_MIN_M=%d replaces the %d-row minimum "
+                                 "for cached prefixes. Debug only: %s\n", cfg->rank, m, ds41::prefix_resume::kKernelClassMinRows,
+                         m < ds41::prefix_resume::kKernelClassMinRows ? "outputs may differ from a cold prefill" : "more rows are recomputed");
         }
         if (cfg->rank == 0 && eng->prefix_park_enabled) {
             std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_CANCEL_PARK=%d DS41_PREFIX_SHARE=%d\n",
@@ -849,6 +859,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     &eng->c64_k0_min_slots, sizeof(eng->c64_k0_min_slots));
                 local_agree.binary_digest_u64 = ds41::runtime::prefill_w2_startup_digest(
                     local_agree.binary_digest_u64);
+                if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &m, sizeof(m));
+                }
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &ds41::prefill_slice::kProtocolTag, sizeof(ds41::prefill_slice::kProtocolTag));
                 if (eng->c1_routing_tree) {

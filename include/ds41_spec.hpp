@@ -1,6 +1,7 @@
 #pragma once
 #include "ds41_config.h"
 #include "ds41_moe_tetris.hpp"
+#include "ds41_predraft_compact.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -3616,19 +3617,7 @@ struct GlobalScoredPrefixBudget {
 
     static int parse_env_lead_cutoff(int default_val = kDefaultLeadCutoff,
                                      const char* env_name = "DS41_B18_LEAD_CUTOFF") noexcept {
-        if (!env_name) return default_val;
-        const char* val = std::getenv(env_name);
-        if (!val || val[0] == '\0') return default_val;
-        char* end_p = nullptr;
-        const long parsed = std::strtol(val, &end_p, 10);
-        if (!end_p || end_p == val) return default_val;
-        while (*end_p == ' ' || *end_p == '\t') ++end_p;
-        if (*end_p != '\0') return default_val;
-        if (parsed < 0L) return default_val;
-        if (parsed > static_cast<long>(std::numeric_limits<int>::max())) {
-            return std::numeric_limits<int>::max();
-        }
-        return static_cast<int>(parsed);
+        return predraft_p27d::StragglerLeadParams::parse_lead_cutoff_str(env_name ? std::getenv(env_name) : nullptr, default_val);
     }
 
     // Pass 17I / 20C: Canonical CUDA-Graph bucket snapping for multi-user B >= 2 (`DS41_B18_SNAP_CANONICAL_M=1` default).
@@ -3678,15 +3667,7 @@ struct GlobalScoredPrefixBudget {
 
     static bool parse_env_smooth_lead_cap(bool default_val = true,
                                           const char* env_name = "DS41_B18_SMOOTH_LEAD_CAP") noexcept {
-        if (!env_name) return default_val;
-        const char* val = std::getenv(env_name);
-        if (!val || val[0] == '\0') return default_val;
-        char* end_p = nullptr;
-        const long parsed = std::strtol(val, &end_p, 10);
-        if (!end_p || end_p == val) return default_val;
-        while (*end_p == ' ' || *end_p == '\t') ++end_p;
-        if (*end_p != '\0') return default_val;
-        return parsed != 0L;
+        return predraft_p27d::StragglerLeadParams::parse_smooth_lead_cap_str(env_name ? std::getenv(env_name) : nullptr, default_val);
     }
 
     static int parse_env_sam_chain_max_b(int default_val = 2,

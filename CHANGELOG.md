@@ -47,7 +47,7 @@ The OpenAI Responses API, prompts equal to the official encoder, image conversat
   - Tool namespaces, `latest_reminder`, and message-level `tools`, `response_format`, `task` and `wo_eos` work.
   - A running conversation whose prompt changes misses the cache once after the upgrade. See [running.md](docs/running.md#prompt-format).
 - **Tool-call markers count only as tokens.** Text that spells out the tool syntax or `</think>` stays text, also inside a real argument. A call with a repeated parameter, or a marker inside a header, never completes.
-- New optional C symbols: `ds41_engine_step_early`, `ds41_engine_submit_images`, `ds41_engine_idle_tick`, `ds41_engine_set_stream_slack`. The ABI version is unchanged. The startup protocol revision is 16.
+- New optional C symbols: `ds41_engine_step_early`, `ds41_engine_submit_images`, `ds41_engine_idle_tick`, `ds41_engine_set_stream_slack`. **The ABI version is now 3:** `ds41-serve` and `libds41_fast.so` of different releases refuse to start together and say why. The startup protocol revision is 16.
 
 ### Credits
 

@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace ds41::predraft_p27d {
@@ -129,7 +130,8 @@ inline constexpr DsparkWindow unpack_dspark_window(int32_t word, int blk) noexce
     return {word & 255, extent > 0 && extent < blk ? extent : blk};
 }
 
-// Self-contained mirror of StragglerSync lead parameters (zero dependency on ds41_spec.hpp).
+// StragglerSync lead parameters. The verify budget (ds41_spec.hpp) parses both variables with the
+// functions below, so the two passes cannot disagree about a value.
 struct StragglerLeadParams {
     int  lead_cutoff     = 0; // = GlobalScoredPrefixBudget::kDefaultLeadCutoff (off since v0.7.9)
     bool smooth_lead_cap = true;
@@ -141,8 +143,8 @@ struct StragglerLeadParams {
         if (!end_p || end_p == raw) return default_val;
         while (*end_p == ' ' || *end_p == '\t') ++end_p;
         if (*end_p != '\0') return default_val;
-        if (parsed < 0L || parsed > 256L) return default_val;
-        return static_cast<int>(parsed);
+        if (parsed < 0L) return default_val;
+        return static_cast<int>(std::min<long>(parsed, std::numeric_limits<int>::max()));
     }
 
     static bool parse_smooth_lead_cap_str(const char* raw, bool default_val = true) noexcept {

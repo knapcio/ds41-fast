@@ -626,13 +626,12 @@ inline bool reset_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
     return reset_slot_local_locked(engine, slot_id);
 }
 
-// Chunk-class thresholds for the gate, the planner and the provenance. DS41_PREFIX_CLASS_MIN_M
-// (debug, default unset) replaces the 4,096-row minimum to reproduce a mismatch on purpose: a
-// lower value gives up exactness. Read on rank 0; workers execute its decisions.
+// Chunk-class thresholds for the gate, the planner and the provenance, with the debug override
+// DS41_PREFIX_CLASS_MIN_M. Read on rank 0; workers execute its decisions.
 inline ds41::prefix_resume::DispatchThresholds prefix_dispatch_thresholds(const ds41_engine_t* engine) noexcept {
     ds41::prefix_resume::DispatchThresholds th = engine->tp4_runtime.prefix_resume_dispatch_thresholds();
-    if (const char* e = std::getenv("DS41_PREFIX_CLASS_MIN_M"); e && e[0] != '\0') {
-        th.kernel_min_m = std::max(1025, std::atoi(e));
+    if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
+        th.kernel_min_m = m;
         th.pp_min_m = std::min(th.pp_min_m, th.kernel_min_m); // a value below 3,584 must take effect too
     }
     return th;

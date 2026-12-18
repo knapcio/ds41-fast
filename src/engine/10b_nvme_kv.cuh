@@ -627,7 +627,7 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     nvme_kv_sync_index(t);
     if (t.index.size() == 0u) return true;
     const int32_t P = static_cast<int32_t>(prompt_len);
-    const auto th = engine->tp4_runtime.prefix_resume_dispatch_thresholds();
+    const auto th = prefix_dispatch_thresholds(engine);
     const int32_t level = engine->batch_invariant_exact ? engine->prefix_resume_level : 0;
     const auto chain = nvk::token_chain(prompt, prompt_len);
     const auto best = t.index.best(prompt, P, chain, engine->cache_namespace_id, level, engine->max_prefill_chunk, th);

@@ -2,7 +2,16 @@
 
 use std::ffi::{c_char, c_void, CString};
 
-pub const DS41_ABI_VERSION: u32 = 2;
+pub const DS41_ABI_VERSION: u32 = 3;
+
+/// `library`: its ABI version, if it got far enough to report one.
+pub fn abi_mismatch(library: Option<u32>) -> String {
+    let library = library.map_or("another ABI version".to_string(), |v| format!("ABI {v}"));
+    format!(
+        "this ds41-serve needs a libds41_fast.so with ABI {DS41_ABI_VERSION}, but the library has {library}: \
+         deploy both from the same release"
+    )
+}
 pub const DS41_CAP_VISION_PACK_1214: u64 = 1u64 << 7;
 pub const DS41_CAP_WEIGHTLESS_GLP: u64 = 1u64 << 8;
 pub const DS41_GLP_ALPHA_MAX: f32 = 8.0;
@@ -13,6 +22,7 @@ pub const DS41_GLP_HOOK_POST_LAYER_RESIDUAL: u8 = 1;
 #[allow(dead_code)]
 pub const DS41_GLP_HOOK_HC_FOLD_PRE_ENGRAM: u8 = 2;
 pub const DS41_OK: i32 = 0;
+pub const DS41_ERR_ABI_MISMATCH: i32 = -2;
 pub const DS41_ERR_INVALID_ARG: i32 = -1;
 pub const DS41_ERR_ADMISSION: i32 = -3;
 pub const DS41_ERR_NOT_FOUND: i32 = -4;
@@ -474,6 +484,9 @@ impl LoadedEngine {
             };
             let mut eng: *mut c_void = std::ptr::null_mut();
             let rc = fn_create(&cfg, &mut eng);
+            if rc == DS41_ERR_ABI_MISMATCH {
+                return Err(abi_mismatch(None));
+            }
             if rc != DS41_OK || eng.is_null() {
                 return Err(format!("ds41_engine_create failed: rc={rc}"));
             }
@@ -482,7 +495,7 @@ impl LoadedEngine {
             let irc = fn_info(eng, &mut info);
             if irc != DS41_OK || info.abi_version != DS41_ABI_VERSION {
                 fn_destroy(eng);
-                return Err("ABI version mismatch".to_string());
+                return Err(abi_mismatch(Some(info.abi_version)));
             }
             if c_glp.is_some() {
                 if (info.capabilities & DS41_CAP_WEIGHTLESS_GLP) == 0

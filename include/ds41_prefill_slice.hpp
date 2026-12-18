@@ -154,7 +154,7 @@ struct CostModel {
 // step reports `slack`: the time until the first resident stream would miss its next visible token
 // if no further token were committed. Prefill may use all of that time except what one decode step
 // needs. With enough reserve a chunk is not cut at all and no decode step runs beside it.
-// Idea: verified-token reserve plus deadline slicing, Astra review of 18 December 2026.
+// Verified-token reserve plus deadline slicing.
 // ---------------------------------------------------------------------------
 
 struct Chunk {
