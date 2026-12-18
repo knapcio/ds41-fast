@@ -551,6 +551,72 @@ inline bool reset_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
     return reset_slot_local_locked(engine, slot_id);
 }
 
+// DS41_PREFIX_DIGEST=1 (debug, default off): print hashes of the slot state at every prompt end, on
+// every rank, with prefix parking on or off. Two boots that print equal lines for a prompt entered
+// decode in the same state; otherwise the first unequal ring names the layer.
+inline bool prefix_digest_enabled() noexcept {
+    static const bool on = []() noexcept {
+        const char* e = std::getenv("DS41_PREFIX_DIGEST");
+        return e && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+inline void log_prefix_digest(ds41_engine_t* engine, int32_t slot, const ds41::runtime::SlotStateCheckpoint& c) {
+    auto mix = [](const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+        return h;
+    };
+    auto add = [](std::string& s, uint64_t h) {
+        char b[12];
+        std::snprintf(b, sizeof(b), "%s%08x", s.empty() ? "" : ",", static_cast<uint32_t>(h ^ (h >> 32)));
+        s += b;
+    };
+    std::string rings, comp, idx;
+    const size_t per = static_cast<size_t>(ds41::kSwaWindow) * ds41::kHeadDim * sizeof(uint16_t);
+    const auto* ring = reinterpret_cast<const uint8_t*>(c.win_ring_bf16.data());
+    for (int L = 0; L < c.num_layers; ++L) add(rings, mix(ring + static_cast<size_t>(L) * per, per));
+    auto& kv = engine->tp4_runtime.kv_pool();
+    const int max_pages = kv.max_pages_per_slot();
+    std::vector<int32_t> pages(static_cast<size_t>(ds41::kNumKvSources) * max_pages);
+    bool ok = cudaMemcpy(pages.data(), kv.d_page_tables() + static_cast<size_t>(slot) * pages.size(),
+                         pages.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+    constexpr size_t kEntry = 288, kPage = 64 * kEntry;
+    std::vector<uint8_t> buf(kPage), ibuf(sizeof(ds41::longctx::PackedIndexPage));
+    for (int src = 0; ok && src < ds41::kNumKvSources; ++src) {
+        uint64_t h = mix(nullptr, 0), hi = h;
+        for (int p = 0; ok && p * 64 < c.comp_len[src]; ++p) {
+            const size_t phys = static_cast<size_t>(pages[static_cast<size_t>(src) * max_pages + p]);
+            const size_t n = static_cast<size_t>(std::min(64, c.comp_len[src] - p * 64));
+            ok = cudaMemcpy(buf.data(), kv.d_comp_kv_fp4_pool() + phys * kPage, n * kEntry, cudaMemcpyDeviceToHost) == cudaSuccess;
+            for (size_t e = 0; e < n; ++e)
+                for (size_t i = 0; i < 256; ++i) { // FP4 -0 and +0 have the same value
+                    uint8_t& v = buf[e * kEntry + i];
+                    if ((v & 0x0Fu) == 0x08u) v &= 0xF0u;
+                    if ((v & 0xF0u) == 0x80u) v &= 0x0Fu;
+                }
+            h = mix(buf.data(), n * kEntry, h);
+            if (n == 64 && kv.d_idx_k_packed_pool()) { // a partial page has undefined tail bytes
+                ok = ok && cudaMemcpy(ibuf.data(), kv.d_idx_k_packed_pool() + phys, ibuf.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+                hi = mix(ibuf.data(), ibuf.size(), hi);
+            }
+            if (p % 32 == 31) { add(comp, h); add(idx, hi); } // running hash every 2,048 entries
+        }
+        add(comp, h);
+        add(idx, hi);
+        comp += ";";
+        idx += ";";
+    }
+    std::string tail;
+    add(tail, mix(c.last_hidden_bf16.data(), c.last_hidden_bf16.size() * 2));
+    add(tail, mix(c.taps_bf16.data(), c.taps_bf16.size() * 2));
+    add(tail, mix(c.dspark_win_kv_bf16.data(), c.dspark_win_kv_bf16.size() * 2));
+    std::fprintf(stderr, "[ds41_engine] prefix_digest rank=%u seq=%d ok=%d last,taps,dspark=%s dwin=%d/%d carry_pos=%d,%d,%d rings=%s comp=%s idx=%s\n",
+                 engine->cfg.rank, c.seq_len, ok ? 1 : 0, tail.c_str(), c.dspark_win_last_pos, c.dspark_win_valid_count,
+                 c.carry_pos[0], c.carry_pos[1], c.carry_pos[2], rings.c_str(), comp.c_str(), idx.c_str());
+}
+
 inline bool checkpoint_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id, int32_t ckpt_id) {
     if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return false;
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_checkpoints.size()) return false;
@@ -570,6 +636,9 @@ inline bool checkpoint_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_
         std::fprintf(stderr, "[ds41_engine] rank=%u checkpoint_slot_state(slot=%d, ckpt=%d) failed: %s\n",
                      engine->cfg.rank, slot_id, ckpt_id, cerr.c_str());
         return false;
+    }
+    if (ckpt_id == 0 && prefix_digest_enabled()) {
+        log_prefix_digest(engine, slot_id, engine->slot_checkpoints[static_cast<size_t>(slot_id)][0]);
     }
     return true;
 }

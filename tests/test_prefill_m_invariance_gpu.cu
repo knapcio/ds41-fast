@@ -1,0 +1,367 @@
+// tests/test_prefill_m_invariance_gpu.cu: does the state after a prefill depend on its chunks?
+//
+// Prefix park/resume continues a checkpoint with a chunk of another size than the cold run
+// used. That is exact only if every kernel selected by the row count M gives the same bits.
+// Four in-process TP4 ranks (Direct-MR W2 ring and collectives emulated on the host) run all 40
+// layers with the CED trapezoid. For each argument P1,P2,... the test prefills prompts ending at
+// P1, P2, ... in one slot, then the last prompt cold, and compares the SWA rings of all layers,
+// every compressed KV and index entry, the sampled token and its score.
+//
+//   test_prefill_m_invariance_gpu 26166,30243 24097,-20992,26166,30243
+//
+// A negative number -s makes the next prompt a prefix resume: slot 1 shares the compressed KV of
+// slot 0 and replays from s. Every prompt end goes through checkpoint_slot_state and
+// restore_slot_state, like a park and a checkpoint hit.
+//
+// Exit 1 when a run whose chunks all have at least prefix_resume::kKernelClassMinRows rows
+// differs. Smaller chunks are reported only.
+//
+// Synthetic weights by default. MINV_PACK=<dir> loads rank0..3.ds41 (four full packs do not fit
+// on one node: use packs whose expert entries alias a few layers); MINV_TOKENS=<int32 file> gives
+// the prompt. No NIC required.
+
+#define main p24b_ced_tail_main
+#include "test_p24b_ced_tail_gpu.cu"
+#undef main
+#include "ds41_prefix_resume.hpp"
+#include "prefill_mock_agreement.hpp"
+
+#include <map>
+
+namespace {
+
+constexpr int kEngRow = 24 * 256, kEngOut = 25600;
+
+__global__ void fill_engram_rows_k(__nv_bfloat16* dst, const uint32_t* h4, int M) {
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < size_t(M) * kEngRow;
+         i += size_t(gridDim.x) * blockDim.x) {
+        uint32_t h = h4[i / kEngRow] ^ (uint32_t(i % kEngRow) * 2654435761u);
+        h = (h ^ (h >> 15)) * 2246822519u;
+        dst[i] = __float2bfloat16((float(int(h >> 24)) - 128.f) / 512.f);
+    }
+}
+
+// The shared fixture uses a narrow range of FP8 exponents and block scales. Many dot products are
+// then exact in FP32 whatever the summation order, and the test could not see an order change.
+// Use every finite E4M3 code and 16 octaves of block scale, like trained weights.
+__global__ void fill_fp8_full_k(uint8_t* p, size_t n, uint32_t seed) {
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+        uint32_t h = (uint32_t(i) ^ seed) * 2654435761u;
+        h = (h ^ (h >> 15)) * 2246822519u;
+        h ^= h >> 13;
+        p[i] = uint8_t((h & 0x80u) | ((h >> 8) % 0x7Fu));
+    }
+}
+__global__ void fill_scale_wide_k(uint8_t* p, size_t n, uint32_t seed, int base) {
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+        uint32_t h = (uint32_t(i) ^ seed) * 2654435761u;
+        h = (h ^ (h >> 15)) * 2246822519u;
+        p[i] = uint8_t(base + ((h >> 16) & 15u));
+    }
+}
+void widen(const ds41::runtime::Fp8WeightView& v, uint32_t seed) {
+    if (!v.weight || !v.scale) return;
+    fill_fp8_full_k<<<256, 256>>>(const_cast<uint8_t*>(v.weight), size_t(v.rows) * v.cols, seed);
+    fill_scale_wide_k<<<64, 256>>>(const_cast<uint8_t*>(v.scale), size_t(v.rows / 32) * (v.cols / 32), seed ^ 77u, 99);
+}
+template <class P>
+void widen_scales(P* const* d_ptrs, size_t n, uint32_t seed) {
+    std::vector<uint8_t*> h(8);
+    CHECK_CUDA(cudaMemcpy(h.data(), d_ptrs, 8 * sizeof(void*), cudaMemcpyDeviceToHost));
+    for (int t = 0; t < 8; ++t) fill_scale_wide_k<<<64, 256>>>(h[t], n, seed + t, 106);
+}
+
+// Numbered lines of nine words out of 26: repeated 4-grams and near-ties, like the w45 documents.
+std::vector<int32_t> g_tokens; // MINV_TOKENS
+
+int token_at(int p) {
+    if (size_t(p) < g_tokens.size()) return g_tokens[size_t(p)];
+    const int line = p / 21, col = p % 21;
+    if (col < 6) return 40 + col;
+    if (col < 9) return 60 + (line / (col == 6 ? 100 : col == 7 ? 10 : 1)) % 10;
+    if (col >= 18) return 80 + col;
+    uint32_t h = uint32_t(p) * 2654435761u;
+    h = (h ^ (h >> 13)) * 2246822519u;
+    return 100 + int((h >> 12) % 26u);
+}
+
+uint32_t gram4(int p) {
+    uint32_t h = 17u;
+    for (int s = 0; s < 4; ++s) h = h * 1000003u + uint32_t(p >= s ? token_at(p - s) : 1025);
+    return h;
+}
+
+struct Rig {
+    Arena arena;
+    std::array<ds41::pack::PackVmmLoader, 4> packs;
+    std::array<ds41::runtime::Ds41ModelWeights, 4> ws;
+    InProcTp4DirectMrComm comm;
+    prefill_test::HostGather gather;
+    std::array<ds41::runtime::Ds41Tp4Runtime, 4> rts;
+    std::array<uint32_t*, 4> d_gram{};
+
+    explicit Rig(int kv_tokens) {
+        constexpr int total = 16384;
+        const char* dir = std::getenv("MINV_PACK");
+        if (dir) {
+            for (int r = 0; r < 4; ++r) {
+                std::string err;
+                CHECK_TRUE(packs[r].load_file(std::string(dir) + "/rank" + std::to_string(r) + ".ds41"), "load pack");
+                CHECK_TRUE(ws[r].bind_from_pack(packs[r], r, 4, true, &err), err.c_str());
+            }
+        } else {
+            build_sharded_tp4_models(arena, ws);
+            synthetic_ranges();
+        }
+        comm.init();
+        ds41::runtime::ForwardConfig cfg{};
+        cfg.max_slots = 2;
+        cfg.kv_pool_tokens = kv_tokens;
+        cfg.max_batch_tokens = total;
+        cfg.start_layer = 0;
+        cfg.end_layer = ds41::kNumLayers;
+        for (int r = 0; r < 4; ++r) {
+            CHECK_CUDA(cudaMalloc(&d_gram[r], size_t(total) * 4));
+            auto h = comm.hooks(r);
+            h.allgather_host_small = [this, r](const void* in, void* out, size_t n, uint32_t seq) {
+                return gather.gather(r, in, out, n, seq, [this]() { comm.barrier_run([]() {}); });
+            };
+            h.allreduce_f32_bf16ag = [this, r, ar = h.allreduce_f32](float* d, size_t n, cudaStream_t st, uint32_t seq) {
+                if (!ar(d, n, st, seq)) return false;
+                std::vector<float> v(n);
+                CHECK_CUDA(cudaMemcpy(v.data(), d, n * 4, cudaMemcpyDeviceToHost));
+                for (float& x : v) x = ds41::comm::bf16_to_float(ds41::comm::float_to_bf16_rn(x));
+                CHECK_CUDA(cudaMemcpy(d, v.data(), n * 4, cudaMemcpyHostToDevice));
+                return true;
+            };
+            // Same slot bookkeeping as the ordinary reservation: signals retire in FIFO order.
+            h.w2_direct_mr_reserve_tx_ahead = [rs = h.w2_direct_mr_reserve_tx](
+                uint32_t d, size_t qe, size_t ps, size_t pc, float* loc, cudaStream_t st, uint32_t mask, uint64_t) {
+                return rs(d, qe, ps, pc, loc, st, mask);
+            };
+            ds41::runtime::EngramRuntimeProvider eng;
+            eng.fetch_rows = [this, r](int, const int32_t*, const int32_t*, const int32_t* pos, int M,
+                                       __nv_bfloat16* dst, cudaStream_t st) {
+                std::vector<uint32_t> g(M);
+                for (int m = 0; m < M; ++m) g[m] = gram4(pos[m]);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                CHECK_CUDA(cudaMemcpy(d_gram[r], g.data(), size_t(M) * 4, cudaMemcpyHostToDevice));
+                fill_engram_rows_k<<<256, 256, 0, st>>>(dst, d_gram[r], M);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                return ds41::runtime::EngramFetchStatus::READY;
+            };
+            std::string err;
+            CHECK_TRUE(rts[r].init(&ws[r], cfg, h, eng, &err), err.c_str());
+        }
+    }
+
+
+    void synthetic_ranges() {
+        auto* w = static_cast<uint8_t*>(arena.alloc(size_t(kEngOut) * kEngRow));
+        auto* s = static_cast<uint8_t*>(arena.alloc(size_t(kEngOut / 32) * (kEngRow / 32)));
+        auto* q = static_cast<__nv_bfloat16*>(arena.alloc(ds41::kHiddenSize * 2));
+        auto* k = static_cast<__nv_bfloat16*>(arena.alloc(ds41::kHiddenSize * 2));
+        fill_fp8_full_k<<<256, 256>>>(w, size_t(kEngOut) * kEngRow, 91u);
+        fill_scale_wide_k<<<64, 256>>>(s, size_t(kEngOut / 32) * (kEngRow / 32), 92u, 99);
+        for (int L = 0; L < 4; ++L) { // templates repeat every four layers
+            for (int r = 0; r < 4; ++r) {
+                const auto& lw = ws[r].layer(L);
+                const uint32_t sd = 1000u * (L + 1);
+                if (r == 0) { widen(lw.wq_a, sd + 1); widen(lw.wkv, sd + 2); widen(lw.wo_b, sd + 3); }
+                widen(lw.wq_b, sd + 10 + r);
+                widen(lw.wo_a, sd + 20 + r);
+                widen(lw.shared_w1, sd + 30 + r);
+                widen(lw.shared_w3, sd + 40 + r);
+                widen(lw.shared_w2, sd + 50 + r);
+                if (L == 0) {
+                    const size_t ns = size_t(ds41::kMoeInterPerRank) * (ds41::kHiddenSize / 32);
+                    widen_scales(lw.experts.d_s1_ptrs, ns, 7000u + 100u * r);
+                    widen_scales(lw.experts.d_s3_ptrs, ns, 8000u + 100u * r);
+                    widen_scales(lw.experts.d_s2_ptrs, ns, 9000u + 100u * r);
+                }
+            }
+        }
+        widen(ws[0].layer(2).idx_wq_b, 501u);
+        widen(ws[0].layer(20).idx_wq_b, 502u);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        fill_bf16_k<<<64, 256>>>(q, ds41::kHiddenSize, 93u, 0.5f);
+        fill_bf16_k<<<64, 256>>>(k, ds41::kHiddenSize, 94u, 0.5f);
+        for (int r = 0; r < 4; ++r) {
+            for (int L : ds41::kEngramLayers) {
+                auto lw = ws[r].layer(L);
+                lw.engram.q_weight = {q, ds41::pack::DTYPE_BF16, ds41::kHiddenSize, 1};
+                lw.engram.k_weight = {k, ds41::pack::DTYPE_BF16, ds41::kHiddenSize, 1};
+                lw.engram.wkv = {w, s, kEngOut, kEngRow};
+                ws[r].set_manual_layer(L, lw);
+            }
+        }
+    }
+};
+
+struct EndState {
+    std::array<std::vector<uint16_t>, 4> ring; // [layers, 128, 512]
+    std::array<std::array<std::vector<uint8_t>, ds41::kNumKvSources>, 4> comp; // FP4 entries, then index pages
+    std::array<double, 4> score{};
+    std::array<int32_t, 4> tok{};
+};
+
+// FP4 zero has two encodings with the same value. Count those apart from real differences.
+bool same_entry(const uint8_t* a, const uint8_t* b, bool* bytes_equal) {
+    *bytes_equal = std::memcmp(a, b, 288) == 0;
+    if (*bytes_equal) return true;
+    auto canon = [](uint8_t v) { return uint8_t(((v & 0x0F) == 0x08 ? 0 : v & 0x0F) | ((v & 0xF0) == 0x80 ? 0 : v & 0xF0)); };
+    for (int i = 0; i < 256; ++i)
+        if (canon(a[i]) != canon(b[i])) return false;
+    return std::memcmp(a + 256, b + 256, 32) == 0;
+}
+
+// Prefill prompts ending at ends[0] < ends[1] < ... in one slot, each with its own CED trapezoid.
+EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
+    constexpr int C = 16384;
+    EndState es;
+    for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(0), "reset_slot");
+    rig.comm.reset_counters();
+    for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(1), "reset_slot");
+    int at = 0, slot = 0, prompt_end = 0;
+    for (const int P : ends) {
+        if (P < 0) {
+            const int keep = prompt_end / 128 * 128;
+            for (auto& rt : rig.rts) {
+                std::string err;
+                CHECK_TRUE(slot == 0 && rt.kv_pool().share_prefix_pages(1, 0, keep), "share_prefix_pages");
+                CHECK_TRUE(rt.arm_prefix_resume(1, -P, keep, &err), err.c_str());
+            }
+            slot = 1;
+            at = -P;
+            *diag += " resume(keep " + std::to_string(keep) + ")";
+            continue;
+        }
+        while (at < P) {
+            const int M = std::min(C, P - at);
+            std::vector<int32_t> s(M, slot), tok(M), pos(M);
+            for (int i = 0; i < M; ++i) { pos[i] = at + i; tok[i] = token_at(at + i); }
+            std::array<std::thread, 4> th;
+            for (int r = 0; r < 4; ++r) th[r] = std::thread([&, r]() {
+                ds41::runtime::ForwardOutput fo{};
+                fo.lm_head_last_row_only = true;
+                fo.skip_lm_head = at + M < P;
+                std::string err;
+                CHECK_TRUE(rig.rts[r].forward_tokens(s.data(), tok.data(), pos.data(), M, nullptr, &fo, nullptr,
+                                                     nullptr, &err, static_cast<uint32_t>(P)), err.c_str());
+                if (at + M == P) { es.score[r] = fo.sampled[M - 1].best_score; es.tok[r] = fo.sampled[M - 1].token_id; }
+            });
+            for (auto& t : th) t.join();
+            char b[64];
+            const auto& d = rig.rts[0].last_prefill_diag();
+            std::snprintf(b, sizeof(b), " [%d+%d mode=%d]", at, M, d.pp_mode);
+            *diag += b;
+            at += M;
+        }
+        prompt_end = P;
+        for (auto& rt : rig.rts) {
+            ds41::runtime::SlotStateCheckpoint snap;
+            std::string err;
+            CHECK_TRUE(rt.checkpoint_slot_state(slot, snap, &err), err.c_str());
+            CHECK_TRUE(rt.restore_slot_state(slot, snap, &err), err.c_str());
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        auto& kv = rig.rts[r].kv_pool();
+        es.ring[r].resize(size_t(kv.num_layers()) * ds41::kSwaWindow * ds41::kHeadDim);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_CUDA(cudaMemcpy(es.ring[r].data(), kv.d_win_ring() + size_t(slot) * es.ring[r].size(), es.ring[r].size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<int32_t> pt(size_t(ds41::kNumKvSources) * kv.max_pages_per_slot());
+        CHECK_CUDA(cudaMemcpy(pt.data(), kv.d_page_tables() + size_t(slot) * pt.size(), pt.size() * 4, cudaMemcpyDeviceToHost));
+        for (int src = 0; src < ds41::kNumKvSources; ++src) {
+            constexpr size_t page = 64u * 288u;
+            const int n = kv.slot_comp_len(slot, src), pages = (n + 63) / 64;
+            auto& c = es.comp[r][src];
+            c.assign(size_t(pages) * page, 0);
+            for (int p = 0; p < pages; ++p) {
+                const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
+                CHECK_CUDA(cudaMemcpy(c.data() + p * page, kv.d_comp_kv_fp4_pool() + at_page * page,
+                                      std::min<size_t>(64, n - p * 64) * 288u, cudaMemcpyDeviceToHost));
+            }
+        }
+    }
+    return es;
+}
+
+int compare_turns(Rig& rig, const std::vector<int>& ends) {
+    std::string d0, d1, d2;
+    static std::map<int, EndState> colds;
+    const bool repeat = colds.empty(); // check once that the cold run repeats
+    if (!colds.count(ends.back())) colds[ends.back()] = run_turns(rig, {ends.back()}, &d0);
+    const EndState& cold = colds[ends.back()];
+    const EndState again = repeat ? run_turns(rig, {ends.back()}, &d1) : cold;
+    const EndState got = run_turns(rig, ends, &d2);
+    std::printf("%s%sTURNS%s\n", d0.empty() ? "" : "COLD", d0.empty() ? "" : (d0 + "\n").c_str(), d2.c_str());
+    int bad = 0;
+    for (int pass = repeat ? 0 : 1; pass < 2; ++pass) {
+        const EndState& x = pass ? got : again;
+        const size_t per = size_t(ds41::kSwaWindow) * ds41::kHeadDim;
+        std::string layers;
+        for (size_t L = 0; L * per < cold.ring[0].size(); ++L) {
+            size_t n = 0;
+            for (int r = 0; r < 4; ++r)
+                for (size_t i = L * per; i < (L + 1) * per; ++i) n += cold.ring[r][i] != x.ring[r][i];
+            if (n) layers += " L" + std::to_string(L) + ":" + std::to_string(n);
+        }
+        for (int src = 0; src < ds41::kNumKvSources; ++src) {
+            int n = 0, first = -1, zeros = 0;
+            for (int r = 0; r < 4; ++r) {
+                const auto &a = cold.comp[r][src], &b = x.comp[r][src];
+                CHECK_TRUE(a.size() == b.size(), "compressed length");
+                for (size_t e = 0; e * 288 < a.size(); ++e)
+                {
+                    bool bytes = true;
+                    if (!same_entry(&a[e * 288], &b[e * 288], &bytes)) { if (n++ == 0) first = int(e); }
+                    else zeros += !bytes;
+                }
+            }
+            if (zeros) std::printf("  source %d: %d entries differ only in the sign of zero\n", src, zeros);
+            if (n) layers += " comp" + std::to_string(src) + ":" + std::to_string(n) + "@" + std::to_string(first);
+        }
+        const bool head = cold.score == x.score && cold.tok == x.tok;
+        const bool same = layers.empty() && head;
+        std::printf("%s %s token %d/%d score %.17g/%.17g state diffs%s\n", pass ? "turns vs cold" : "cold repeat  ",
+                    same ? "SAME" : "DIFF", cold.tok[0], x.tok[0], cold.score[0], x.score[0],
+                    layers.empty() ? " none" : layers.c_str());
+        std::fflush(stdout);
+        CHECK_TRUE(pass || same, "the cold prefill does not repeat: the harness is not deterministic");
+        bad += !same;
+    }
+    int at = 0, smallest = 16384;
+    for (int P : ends) {
+        if (P < 0) at = -P;
+        for (; at < P; at += std::min(16384, P - at)) smallest = std::min(smallest, P - at);
+    }
+    return bad && smallest >= ds41::prefix_resume::kKernelClassMinRows;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    setenv("DS41_BATCH_INVARIANT_EXACT", "1", 0);
+    setenv("DS41_SKIP_BOOT_SHA256", "1", 0);
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: %s P1,P2,... [P1,P2,... ...]\n", argv[0]);
+        return 2;
+    }
+    if (const char* f = std::getenv("MINV_TOKENS")) {
+        std::ifstream in(f, std::ios::binary | std::ios::ate);
+        CHECK_TRUE(in.good(), "MINV_TOKENS");
+        g_tokens.resize(size_t(in.tellg()) / 4);
+        in.seekg(0);
+        in.read(reinterpret_cast<char*>(g_tokens.data()), std::streamsize(g_tokens.size() * 4));
+    }
+    Rig rig(65536);
+    int bad = 0;
+    for (int a = 1; a < argc; ++a) {
+        std::vector<int> ends;
+        for (const char* p = argv[a]; *p;) { ends.push_back(std::atoi(p)); while (*p && *p++ != ',') {} }
+        bad += compare_turns(rig, ends);
+    }
+    std::printf("%s\n", bad ? "FAILED: a continuation inside the class differs from a cold prefill" : "PASSED");
+    return bad ? 1 : 0;
+}
