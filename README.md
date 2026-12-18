@@ -16,13 +16,14 @@ There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`),
 - **Context:** **1M tokens** per request, with a shared 20,971,520-token KV pool, 64 slots and an 8&nbsp;GiB/rank Engram cache
 - **APIs:** OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` (including Claude Code), with live SSE streaming of thinking, prose and tool-call arguments
 
-**On by default since v0.7.6**, all bit-exact. Set the variable to `0` to turn one off:
+**On by default** (since v0.7.6 unless noted), all bit-exact. Set the variable to `0` to turn one off:
 
 | Feature | Variable | What it does |
 | :--- | :--- | :--- |
 | [Prefix caching](docs/running.md#multi-turn-prefix-caching) | `DS41_PREFIX_PARK` | Cuts TTFT for 64K&nbsp;+&nbsp;301 new tokens from 4,344&nbsp;ms to 270&nbsp;ms |
 | [Prefix resume](#prefix-resume) | `DS41_PREFIX_RESUME` (level `2`) | Edited or re-asked long prompts reuse the cached prefix: a 128K tail edit takes 0.65&nbsp;s instead of 9.4&nbsp;s |
 | [Fused GLP path](docs/glp.md) | `DS41_GLP_FUSED` | 1–2% faster decode while a GLP vector is loaded; no effect without one |
+| [Decode mHC side stream](docs/tuning.md#decode-kernel--pipeline-defaults) | `DS41_MHC_SIDE_STREAM` | Overlaps the deferred mHC projection with attention during decode (since v0.7.8) |
 
 Set `DS41_PREFIX_PARK=0` for cold-prefill benchmarks and for multi-tenant serving, since cached state is shared across requests.
 
