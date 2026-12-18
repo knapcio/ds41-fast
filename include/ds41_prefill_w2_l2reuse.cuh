@@ -57,8 +57,11 @@ __device__ __forceinline__ void p24a_fence_acq_rel_gpu() {
 // 128-row chunks of [A | B]). A boundary chunk uses a single set of K
 // loads for both halves. Sibling chunks stay adjacent in the atomic queue.
 struct P24aRawTx {};
+// ONE_FENCE drops the standalone fence.acq_rel.gpu in front of the ticket
+// release. __syncwarp() orders the accumulator stores of all lanes before
+// lanes 0..3, and st.release.gpu publishes everything ordered before it.
 template <bool DISCARD_L2_ACC, bool FUSE_SHARED, bool DUAL_MB = false, bool SINGLE_N = false,
-          class Tx = P24aRawTx, bool FRESH_BAND = false>
+          class Tx = P24aRawTx, bool FRESH_BAND = false, bool ONE_FENCE = false>
 __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     const uint8_t* __restrict__ act_fp8,
     const uint8_t* __restrict__ act_scale,
@@ -396,7 +399,7 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                         dev_st_f4_cg_pol(acc_f32 + lane,      v0, el);
                         dev_st_f4_cg_pol(acc_f32 + lane + 32, v1, el);
                     }
-                    p24a_fence_acq_rel_gpu();
+                    if constexpr (!ONE_FENCE) p24a_fence_acq_rel_gpu();
                     __syncwarp();
                     if (lane < 4) {
                         const int lr = warp_id + lane * 16;
@@ -812,7 +815,7 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                     }
                 }
                 if (rel_mask != 0u) {
-                    p24a_fence_acq_rel_gpu();
+                    if constexpr (!ONE_FENCE) p24a_fence_acq_rel_gpu();
                     __syncwarp();
                     if (lane < 4 && ((rel_mask >> lane) & 1u)) {
                         dev_st_release_gpu_u32(my_tptr, tk_base + my_slot + 1u);

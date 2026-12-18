@@ -236,10 +236,21 @@ void test_early_reserve_schedule() {
     EXPECT_TRUE(gpu_seq > init_seq + 300ull, "simulated all 40 halves");
 }
 
+void test_one_fence_switch() {
+    EnvGuard g("DS41_W2_ONE_FENCE");
+    g.unset();
+    EXPECT_TRUE(!ds41::prefill_p24a::env_w2_one_fence(), "off by default");
+    g.set("1");
+    EXPECT_TRUE(ds41::prefill_p24a::env_w2_one_fence(), "on with 1");
+    g.set("0");
+    EXPECT_TRUE(!ds41::prefill_p24a::env_w2_one_fence(), "off with 0");
+}
+
 } // namespace
 
 int main() {
     test_env_controls();
+    test_one_fence_switch();
     test_l2_pin_planner();
     test_fused_shared_guard();
     test_early_reserve_schedule();

@@ -800,6 +800,19 @@ bool Ds41Tp4Runtime::init(
             return false;
         }
     }
+    if (ds41::prefill_p24a::env_w2_one_fence()) {
+        auto setup = [&](auto discard, auto fused) {
+            return check_cuda(cudaFuncSetAttribute(
+                rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
+                                             false, false, P24aRawTx, false, true>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "W2 one-fence shared memory", err_out);
+        };
+        if (!setup(std::false_type{}, std::false_type{}) || !setup(std::false_type{}, std::true_type{}) ||
+            !setup(std::true_type{}, std::false_type{}) || !setup(std::true_type{}, std::true_type{})) {
+            destroy();
+            return false;
+        }
+    }
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, false>,               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  false>,               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, true>,                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);

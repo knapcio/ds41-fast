@@ -56,6 +56,13 @@ inline bool env_w2_p24a_fused_shared() noexcept {
     return std::atoi(v) != 0;
 }
 
+// One GPU-scope barrier per P24A ticket release instead of two (split W2).
+// Same bits, so ranks may differ.
+inline bool env_w2_one_fence() noexcept {
+    const char* v = std::getenv("DS41_W2_ONE_FENCE");
+    return v && std::atoi(v) != 0;
+}
+
 // 1-band-ahead Direct-MR TX slot reservation (`seq_offset=2`, default OFF = 0
 // after live 4-Spark C16 SingleBatch deadlock in task-10240; opt-in via =1).
 inline bool env_w2_p24a_early_reserve() noexcept {
