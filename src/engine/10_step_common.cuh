@@ -489,6 +489,77 @@ inline bool commit_batched_prefill_dspark_window_locked(
         static_cast<int>(win_slots.size()), err_out);
 }
 
+// ----------------------------------------------------------------------------
+// DS41_PREFILL_SLICE: shared by rank 0 and the workers
+// ----------------------------------------------------------------------------
+enum class SliceStep { Failed, Suspended, Done };
+
+// Runs the chunk described by engine->slice up to its next cut or its end. The forward lives on its
+// own stack; this function returns to the step loop while it is suspended.
+inline SliceStep drive_prefill_slice_locked(ds41_engine_t* engine, bool start) {
+    using State = ds41::prefill_slice::Coroutine::State;
+    auto& s = engine->slice;
+    State st;
+    if (start) {
+        s.err.clear();
+        s.layer = 0;
+        engine->tp4_runtime.set_prefill_slice(&s.cuts, [engine](int layer) -> bool {
+            auto& run = engine->slice;
+            run.layer = layer;
+            return engine->engram_store.park_batch() && run.co.yield() && engine->engram_store.unpark_batch();
+        });
+        st = s.co.start([engine]() -> bool {
+            auto& run = engine->slice;
+            return engine->tp4_runtime.forward_tokens(
+                run.slot_ids.data(), run.token_ids.data(), run.positions.data(), run.rows(),
+                run.sample_params.empty() ? nullptr : run.sample_params.data(),
+                &run.fout, nullptr, nullptr, &run.err, run.prompt_total_len);
+        });
+    } else {
+        st = s.co.resume();
+    }
+    if (st == State::Suspended) return SliceStep::Suspended;
+    engine->tp4_runtime.set_prefill_slice(nullptr, nullptr);
+    if (st == State::Done && s.co.result()) return SliceStep::Done;
+    engine->engram_store.drop_parked_batch();
+    std::fprintf(stderr, "[ds41_engine] rank=%u sliced prefill forward failed before layer %d: %s\n",
+                 engine->cfg.rank, s.layer, s.err.c_str());
+    return SliceStep::Failed;
+}
+
+// Shutdown or fault: unwind a suspended chunk locally. It issues no collective.
+inline void abandon_prefill_slice_locked(ds41_engine_t* engine) noexcept {
+    auto& s = engine->slice;
+    if (!s.active()) return;
+    s.co.abort();
+    engine->tp4_runtime.set_prefill_slice(nullptr, nullptr);
+    engine->engram_store.drop_parked_batch();
+}
+
+// A sliced chunk finished: retire its Engram batch. The next chunk's lookahead is parked so that the
+// decode steps before that chunk do not throw it away.
+inline bool finish_sliced_engram_locked(ds41_engine_t* engine, bool final_chunk) noexcept {
+    engine->engram_store.finish_batch(/*preserve_launched_lookahead=*/true);
+    return final_chunk || engine->engram_store.park_batch();
+}
+
+// DS41_PREFILL_DIGEST=1: state left behind by a single-slot prefill chunk, for exactness tests.
+inline void log_prefill_digest_locked(
+    ds41_engine_t* engine, int32_t slot, int32_t pos0, int rows, uint32_t prompt_total_len
+) {
+    if (!engine->slice.digest || slot < 0) return;
+    uint64_t d[3] = {0u, 0u, 0u};
+    std::string err;
+    const bool final_chunk = static_cast<uint32_t>(pos0 + rows) >= prompt_total_len;
+    if (!engine->tp4_runtime.slot_state_digest(slot, final_chunk, d, &err)) {
+        std::fprintf(stderr, "[ds41_digest] rank=%u FAILED: %s\n", engine->cfg.rank, err.c_str());
+        return;
+    }
+    std::fprintf(stderr, "[ds41_digest] rank=%u prompt=%u pos=%d rows=%d kv=%016llx ring=%016llx hidden=%016llx\n",
+                 engine->cfg.rank, prompt_total_len, pos0, rows, static_cast<unsigned long long>(d[0]),
+                 static_cast<unsigned long long>(d[1]), static_cast<unsigned long long>(d[2]));
+}
+
 // Host bytes of all checkpoint snapshot buffers on this rank (valid or retained).
 inline uint64_t ckpt_host_bytes_total(const ds41_engine_t* engine) noexcept {
     uint64_t sum = 0u;

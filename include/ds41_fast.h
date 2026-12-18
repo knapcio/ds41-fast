@@ -312,6 +312,11 @@ ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t requ
                                       ds41_prefix_info_t* out_info);
 ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_stats_t* out_stats);
 
+// Rank 0, optional. Time in microseconds, from now, until the first client stream would miss its next
+// visible token if the engine committed no further token. Call it right before ds41_engine_step(); it
+// applies to that step only. A negative value clears it. Scheduling only: output never depends on it.
+ds41_status_t ds41_engine_set_stream_slack(ds41_engine_t* engine, int64_t slack_us);
+
 #ifdef __cplusplus
 static_assert(sizeof(ds41_prefix_info_t) == 16, "ds41_prefix_info_t size");
 static_assert(sizeof(ds41_image_ref_t) == 88, "ds41_image_ref_t size");

@@ -844,6 +844,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     &eng->c64_k0_min_slots, sizeof(eng->c64_k0_min_slots));
                 local_agree.binary_digest_u64 = ds41::runtime::prefill_w2_startup_digest(
                     local_agree.binary_digest_u64);
+                local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                    &ds41::prefill_slice::kProtocolTag, sizeof(ds41::prefill_slice::kProtocolTag));
                 if (eng->c1_routing_tree) {
                     constexpr uint32_t routing_version = 0x41324701u;
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
@@ -1107,6 +1109,7 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
         }
         (void)engine->spec_memory.save_atomic(engine->spec_mem_path);
     }
+    abandon_prefill_slice_locked(engine);
     nvme_kv_close(engine); // before CMD_SHUTDOWN: rank 0 may still send spills
     // Stop Engram background prefetch threads BEFORE tearing down RoCE / Sparknet transport!
     engine->engram_store.close();
@@ -2095,6 +2098,7 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
+        abandon_prefill_slice_locked(engine);
         // First: a running spill reads the slots and their fault words.
         nvme_kv_cancel_slot(engine->nvme_kv, -1);
         if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
@@ -2326,6 +2330,19 @@ ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t requ
         info.reused_tokens = static_cast<uint32_t>(std::max(0, it->second.prefix_reused));
         info.prompt_tokens = static_cast<uint32_t>(it->second.prompt.size());
         *out_info = info;
+        return DS41_OK;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_set_stream_slack(ds41_engine_t* engine, int64_t slack_us) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        engine->slice.slack_set = slack_us >= 0;
+        engine->slice.deadline = std::chrono::steady_clock::now() +
+            std::chrono::microseconds(std::clamp<int64_t>(slack_us, 0, 60000000));
         return DS41_OK;
     } catch (...) {
         return DS41_ERR_INTERNAL;

@@ -23,6 +23,12 @@ TP4 numbers: TODO
 - `test_early_publish_host` (also under ASan) checks the split rules and per-request order on 20,000 random steps. `cargo test` checks `step_early` against `step` on the mock engine and cancellation when the reader is gone. `make test-early-publish-gpu` compares both calls on GB10 with the bring-up runtime.
 - `make test-kernel-micro-gpu` compares both kernels bit for bit with the originals on GB10 over random, tie-heavy, NaN, signed-zero, denormal, infinite and random-bit inputs, then times them in a 40-node CUDA graph.
 
+## Unreleased — layer-sliced prefill
+
+- **`DS41_PREFILL_SLICE` (default `0`):** suspends a long prefill chunk between encoder layers so that streams which are already decoding keep producing tokens. Chunk geometry, kernels and reductions are unchanged, and an unsliced prefill takes the same path as before. Not yet validated on TP4. See [tuning.md](docs/tuning.md#layer-sliced-prefill-experimental-default-off).
+- **Token reserve and pacing:** decode steps beside a long prefill are scheduled from the tokens each stream has in reserve, not from a fixed share of time. The server paces streaming responses only while a long prompt waits. New optional C API call `ds41_engine_set_stream_slack`. A suspension copies only the buffer rows that decode can overwrite (the first 640).
+- Credits: scheduling ideas from MiaAI-Lab and `@habituallyidle`, Jason's `dsgb10`, and Christopher Owen's `spark-ds41f`.
+
 ## v0.7.9 — unreleased
 
 Faster single-stream decode: L2 prefetch in every decode wait window.

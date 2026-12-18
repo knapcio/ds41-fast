@@ -230,9 +230,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     std::unordered_set<uint64_t> just_prefilled;
 
     // 1. Emit cancelled completions first in canonical order (fail-closed flush pending trunc first!)
+    auto& slice = engine->slice;
     for (uint64_t id : req_ids) {
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
+        // DS41_PREFILL_SLICE: a suspended chunk still owns its slot. It first runs to its end below
+        // (at most one chunk, as without slicing) and is reaped by the next step.
+        if (slice.active() && id == slice.request_id) continue;
         if (it->second.cancelled || it->second.faulted()) {
             if (engine->cluster.has_pending_truncate() && !engine->cluster.flush_pending_truncate()) {
                 return DS41_ERR_INTERNAL;
@@ -313,8 +317,63 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     //    (`DS41_BATCH_PREFILL=1`, each slice <= 512 tokens, packed sum <= min(max_prefill_chunk, 2048)),
     //    pack them into ONE single `broadcast_forward` + `forward_tokens` call!
     //    Single-slot and >512-token long prompts stay on the exact unchanged single-slot CED path.
+    //
+    //    DS41_PREFILL_SLICE: while other streams decode, a long chunk is suspended between encoder
+    //    layers so that their pause stays near the target. Chunk sizes and boundaries are the ones
+    //    planned below in every case; only the moment at which layers run changes.
+    //    The streams' reserve of committed tokens decides: prefill runs until the decode step that
+    //    keeps the first stream from running dry has to start.
+    namespace psl = ds41::prefill_slice;
+    using SliceClock = std::chrono::steady_clock;
+    const bool slice_policy = slice.cfg.enabled && engine->cluster.is_active();
+    int resident_decoders = 0;
+    for (const auto& [id, r] : engine->reqs) {
+        resident_decoders += !r.cancelled && !r.faulted() && r.prefill_done >= static_cast<int32_t>(r.prompt.size());
+    }
+    const auto slice_owner = slice.active() ? engine->reqs.find(slice.request_id) : engine->reqs.end();
+    if (slice.active() && slice_owner == engine->reqs.end()) return DS41_ERR_INTERNAL;
+    const bool slice_owner_cancelled = slice.active() && slice_owner->second.cancelled;
+    const auto stream_deadline = slice.slack_set
+        ? slice.deadline
+        : std::max(slice.last_decode, SliceClock::now() - std::chrono::milliseconds(slice.cfg.gap_ms)) +
+              std::chrono::milliseconds(slice.cfg.gap_ms);
+    slice.slack_set = false;
+    auto slack_ms = [&]() {
+        return std::chrono::duration<double, std::milli>(stream_deadline - SliceClock::now()).count();
+    };
+    // The long prefill chunk that would run next: the suspended one, else the longest waiting
+    // prompt's. rows = 0 when none is waiting, or when a short prompt goes first.
+    auto next_chunk = [&]() -> psl::Chunk {
+        if (slice.active()) {
+            return {slice.rows(), slice.positions[0] == 0, slice.final_chunk, slice.next_rows};
+        }
+        int longest = 0;
+        bool first = false;
+        for (const auto& [id, r] : engine->reqs) {
+            const int left = static_cast<int>(r.prompt.size()) - r.prefill_done;
+            if (r.cancelled || r.faulted() || r.exact_prefix_hit_pending_sample || left <= 0) continue;
+            if (static_cast<int>(r.prompt.size()) < slice.cfg.min_rows) return {};
+            if (left > longest) { longest = left; first = r.prefill_done == 0; }
+        }
+        const int rows = std::min(longest, engine->max_prefill_chunk);
+        return {rows, first, rows == longest, longest - rows};
+    };
+    auto prompt_ms = [&](uint64_t id) {
+        return slice.prompt_id == id
+            ? std::chrono::duration<double, std::milli>(SliceClock::now() - slice.prompt_t0).count() : 0.0;
+    };
+    bool hold_prefill = false; // this step only decodes
+    if (slice_policy && slice.cfg.force_mask == 0u && resident_decoders > 0 && !slice_owner_cancelled) {
+        const psl::Chunk k = next_chunk();
+        const int layer = slice.active() ? slice.layer : 0;
+        hold_prefill = k.rows >= slice.cfg.min_rows &&
+            !psl::in_grace(slice.cfg, slice.cost, layer, k, slice.active() ? prompt_ms(slice.request_id) : 0.0) &&
+            psl::hold_for_decode(slice.cost, layer, k, slack_ms(), slice.held);
+    }
+    slice.held = hold_prefill ? slice.held + 1 : 0;
     std::vector<ds41::PrefillQueueItem> pf_q;
     for (uint64_t id : req_ids) {
+        if (hold_prefill || slice.active()) break;
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
         auto& r = it->second;
@@ -350,6 +409,157 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
     if (!pf_groups.empty() && engine->cluster.has_pending_truncate()) {
         if (!engine->cluster.flush_pending_truncate()) return DS41_ERR_INTERNAL;
+    }
+
+    // Bookkeeping after a single-slot prefill chunk whose forward has finished, sliced or not.
+    auto complete_chunk = [&](uint64_t request_id, const std::vector<int32_t>& token_ids, int chunk,
+                              uint32_t prompt_total_len, bool is_cold_first_chunk,
+                              const ds41::runtime::ForwardOutput& fout) -> ds41_status_t {
+        auto& r = engine->reqs.at(request_id);
+        log_prefill_digest_locked(engine, r.slot_id, r.prefill_done, chunk, prompt_total_len);
+        if (!engine->use_tp4_runtime) {
+            for (int i = 0; i < chunk; ++i) {
+                const int32_t tok = token_ids[static_cast<size_t>(i)];
+                r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
+            }
+        }
+        // Provenance also drives the checkpoint exactness gate: track it whenever parking is on.
+        if ((engine->prefix_resume_level > 0 || engine->prefix_park_enabled) && !r.vision_no_park && r.slot_id >= 0 &&
+            static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
+            engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
+                r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
+                prefix_dispatch_thresholds(engine));
+        }
+        r.prefill_done += chunk;
+        r.next_pos = r.prefill_done;
+        // Rank 0's own share of the chunk; other ranks' faults arrive with the prompt sample.
+        if (!r.faulted() && engine->tp4_runtime.slot_state_faulted(r.slot_id)) {
+            r.fault = ds41::numeric_guard::Fault::kNonFinite;
+            std::fprintf(stderr, "[ds41_engine] numerical fault: req=%llu slot=%d prefill_end=%d; request quarantined\n",
+                         static_cast<unsigned long long>(request_id), r.slot_id, r.prefill_done);
+        }
+        // Release per-request vision embedding slab immediately once prefill passes last image token!
+        if (r.has_vision && !r.vis_positions.empty() &&
+            static_cast<uint32_t>(r.prefill_done) > r.vis_positions.back()) {
+            r.vis_embeds.reset();
+            r.vis_positions.clear();
+        }
+        if (is_cold_first_chunk) {
+            engine->metrics.prefix_cache_misses++;
+        }
+
+        // Final prefill chunk defers 45 MB prompt-end checkpoint off the TTFT critical path
+        // (materialized right before step-1 decode or on finish) & emits first token immediately!
+        if (r.prefill_done >= static_cast<int32_t>(r.prompt.size())) {
+            just_prefilled.insert(request_id);
+            const int32_t prompt_sz = static_cast<int32_t>(r.prompt.size());
+            if (!r.vision_no_park && (engine->prefix_park_enabled || prefix_digest_enabled()) &&
+                ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(
+                    prompt_sz, engine->parked_mgr.min_prefix_tokens()) &&
+                r.prompt_ckpt_len != prompt_sz) {
+                r.pending_prompt_ckpt = true;
+            }
+            if (r.cancelled) return DS41_OK; // cancelled while suspended: reaped by the next step
+            if (static_cast<int>(fout.sampled.size()) < chunk) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 missing sampled output on prefill completion\n");
+                return DS41_ERR_INTERNAL;
+            }
+            const auto& last_row = fout.sampled[static_cast<size_t>(chunk - 1)];
+            if (!check_sampled_row(r, request_id, last_row)) return DS41_OK;
+            const int32_t tok = last_row.token_id;
+            r.last_token = tok;
+            r.generated++;
+            if (!engine->use_tp4_runtime) {
+                r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
+            }
+            r.sam.append_tokens(&tok, 1);
+            r.copy_drafter.add_source_tokens(&tok, 1);
+            if (r.spec_state.local_tage_ras) {
+                r.spec_state.local_tage_ras->reset_slot(0);
+                r.spec_state.local_tage_ras->on_tokens_committed(0, r.prompt.data(), r.prompt.size());
+                r.spec_state.local_tage_ras->on_tokens_committed(0, &tok, 1u);
+            } else if (engine->tage_ras) {
+                engine->tage_ras->reset_slot(r.slot_id);
+                engine->tage_ras->on_tokens_committed(r.slot_id, r.prompt.data(), r.prompt.size());
+                engine->tage_ras->on_tokens_committed(r.slot_id, &tok, 1u);
+            }
+
+            engine->metrics.emitted_tokens_total += 1;
+
+            const bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
+            const uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1u : 2u) : 0u;
+            produced.push_back({request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
+            if (done) {
+                if (engine->end_early_enabled) {
+                    if (finish_request_tp4_locked(engine, request_id) != DS41_OK) return DS41_ERR_INTERNAL;
+                    refresh_slot_metrics_locked(engine);
+                } else {
+                    finished_ids.push_back(request_id);
+                }
+            }
+        }
+        return DS41_OK;
+    };
+
+    // Runs the chunk in engine->slice up to its next cut or its end.
+    auto advance_slice = [&](bool start) -> ds41_status_t {
+        const int from = start ? 0 : slice.layer;
+        const auto t0 = SliceClock::now();
+        const SliceStep st = drive_prefill_slice_locked(engine, start);
+        const double ms = StepProfileStats::ms_since(t0);
+        if (st == SliceStep::Failed) return DS41_ERR_INTERNAL;
+        const int rows = slice.rows();
+        const int to = st == SliceStep::Suspended ? slice.layer : psl::kMaxCutLayer;
+        slice.slices++;
+        slice.sum_slice_ms += ms;
+        slice.max_slice_ms = std::max(slice.max_slice_ms, ms);
+        if (!start) {
+            const double park = engine->tp4_runtime.prefill_park_ms();
+            slice.park_ms += park;
+            slice.cost.note_overhead(park);
+        }
+        if (st == SliceStep::Done && slice.final_chunk) {
+            if (from >= psl::kMaxCutLayer) slice.cost.note_tail(ms);
+        } else if (start && slice.positions[0] == 0) {
+            slice.cost.note_start(ms - to * slice.cost.layer_ms(rows));
+        } else {
+            slice.cost.note_slice(rows, to - from, ms);
+        }
+        if (st == SliceStep::Suspended) return DS41_OK;
+
+        if (!finish_sliced_engram_locked(engine, slice.final_chunk)) return DS41_ERR_INTERNAL;
+        engine->cluster.note_collective_sync();
+        prime_hfd_after_prefill_forward_locked(
+            engine, slice.slot_ids.data(), slice.positions.data(), rows, slice.prompt_total_len, slice.fout);
+        if (slice.cfg.log) {
+            std::fprintf(stderr,
+                "[ds41_slice] req=%llu pos=%d rows=%d final=%d slices=%d decode_steps=%d max_slice_ms=%.1f "
+                "sum_slice_ms=%.1f park_ms=%.2f decoders=%d layer_ms_16k=%.1f start_ms=%.1f tail_ms=%.1f "
+                "decode_ms=%.1f overhead_ms=%.2f\n",
+                static_cast<unsigned long long>(slice.request_id), slice.positions[0], rows, slice.final_chunk ? 1 : 0,
+                slice.slices, slice.decode_steps, slice.max_slice_ms, slice.sum_slice_ms, slice.park_ms,
+                resident_decoders, slice.cost.layer_ms_16k, slice.cost.start_ms, slice.cost.tail_ms,
+                slice.cost.decode_ms, slice.cost.overhead_ms);
+        }
+        return complete_chunk(slice.request_id, slice.token_ids, rows, slice.prompt_total_len,
+                              slice.cold_chunk, slice.fout);
+    };
+    auto next_cuts = [&](uint64_t id, int layer, const psl::Chunk& k) -> uint32_t {
+        if (slice.cfg.force_mask == 0u && psl::in_grace(slice.cfg, slice.cost, layer, k, prompt_ms(id))) return 0u;
+        return psl::plan_cut(slice.cfg, slice.cost, layer, k, resident_decoders, slack_ms());
+    };
+
+    if (slice.active() && !hold_prefill) {
+        // First tokens of exact prefix hits must not wait for the next piece of the chunk.
+        publish_early_locked(engine, produced);
+        // Re-planned at every suspension: with no resident stream left the chunk runs to its end.
+        slice.cuts = slice_owner_cancelled ? 0u : next_cuts(slice.request_id, slice.layer, next_chunk());
+        if (engine->cluster.has_pending_truncate() && !engine->cluster.flush_pending_truncate()) {
+            return DS41_ERR_INTERNAL;
+        }
+        if (!engine->cluster.broadcast_prefill_resume(slice.generation, slice.cuts)) return DS41_ERR_INTERNAL;
+        const ds41_status_t sst = advance_slice(/*start=*/false);
+        if (sst != DS41_OK) return sst;
     }
 
     for (const auto& grp : pf_groups) {
@@ -419,6 +629,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 engine->cluster.sp_prefill_enabled() && chunk >= 64)
                 ? ExternalEngramStore::prefetch_split(
                     chunk, engine->tp4_runtime.glp_blocks_pingpong() || cur_vis_class) : 0;
+            if (!engine->engram_store.resume_parked_lookahead(r.slot_id, r.prefill_done, chunk)) return DS41_ERR_INTERNAL;
             engine->engram_store.start_prefetch_for_batch(
                 slot_ids.data(), token_ids.data(), positions.data(), chunk, pf_pp_ma > 0, pf_pp_ma);
             ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
@@ -490,6 +701,24 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool force_vis_class = cur_vis_class && chunk_vis_desc.num_embeds == 0u;
             engine->tp4_runtime.set_next_vision_class(force_vis_class);
 
+            // DS41_PREFILL_SLICE: no resident stream means no cuts, and then nothing below changes.
+            WirePrefillSlice wire_slice{};
+            if (engine->cluster.is_active() && pf_prof == nullptr && !engine->profile_ops_enabled &&
+                (resident_decoders > 0 || slice.cfg.force_mask != 0u) &&
+                engine->cluster.sp_prefill_enabled() && engine->tp4_runtime.prefill_slice_supported(chunk)) {
+                if (slice.prompt_id != sl.request_id || r.prefill_done == 0) {
+                    slice.prompt_id = sl.request_id;
+                    slice.prompt_t0 = SliceClock::now();
+                }
+                wire_slice.cuts = next_cuts(sl.request_id, 0,
+                    {chunk, r.prefill_done == 0, is_final_prefill_chunk,
+                     static_cast<int>(r.prompt.size()) - r.prefill_done - chunk});
+            }
+            if (wire_slice.cuts != 0u) {
+                if (++slice.generation == 0u) ++slice.generation;
+                wire_slice.generation = slice.generation;
+            }
+
             if (engine->cluster.is_active()) {
                 auto tb = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (!engine->cluster.broadcast_forward(
@@ -498,7 +727,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         nullptr, nullptr, 0, nullptr,
                         la_tok_ptr ? &la_hdr : nullptr,
                         la_tok_ptr,
-                        chunk_vis_seq)) {
+                        chunk_vis_seq,
+                        wire_slice.cuts != 0u ? &wire_slice : nullptr)) {
                     engine->tp4_runtime.set_next_vision_inject(nullptr);
                     engine->tp4_runtime.set_next_vision_class(false);
                     return DS41_ERR_INTERNAL;
@@ -509,6 +739,25 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             ds41::runtime::ForwardOutput fout{};
             fout.lm_head_last_row_only = is_final_prefill_chunk;
             fout.skip_lm_head = !is_final_prefill_chunk;
+            if (wire_slice.cuts != 0u) {
+                slice.cuts = wire_slice.cuts;
+                slice.request_id = sl.request_id;
+                slice.final_chunk = is_final_prefill_chunk;
+                slice.cold_chunk = is_cold_first_chunk;
+                slice.prompt_total_len = prompt_total_len;
+                slice.fout = fout;
+                slice.slot_ids.swap(slot_ids);
+                slice.token_ids.swap(token_ids);
+                slice.positions.swap(positions);
+                slice.sample_params.swap(sps);
+                slice.next_rows = static_cast<int>(r.prompt.size()) - r.prefill_done - chunk;
+                slice.slices = slice.decode_steps = 0;
+                slice.max_slice_ms = slice.sum_slice_ms = slice.park_ms = 0.0;
+                pf_guard.store = nullptr; // owned by the suspended chunk
+                const ds41_status_t sst = advance_slice(/*start=*/true);
+                if (sst != DS41_OK) return sst;
+                continue;
+            }
             std::string ferr;
             auto tf = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (engine->profile_ops_enabled) {
@@ -550,86 +799,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 pf_prof->flush_prefill(chunk, StepProfileStats::ms_since(t_chunk0), &engine->tp4_runtime.last_prefill_diag());
             }
 
-            if (!engine->use_tp4_runtime) {
-                for (int i = 0; i < chunk; ++i) {
-                    const int32_t tok = token_ids[static_cast<size_t>(i)];
-                    r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
-                }
-            }
-            // Provenance also drives the checkpoint exactness gate: track it whenever parking is on.
-            if ((engine->prefix_resume_level > 0 || engine->prefix_park_enabled) && !r.vision_no_park && r.slot_id >= 0 &&
-                static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
-                engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
-                    r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
-                    prefix_dispatch_thresholds(engine));
-            }
-            r.prefill_done += chunk;
-            r.next_pos = r.prefill_done;
-            // Rank 0's own share of the chunk; other ranks' faults arrive with the prompt sample.
-            if (!r.faulted() && engine->tp4_runtime.slot_state_faulted(r.slot_id)) {
-                r.fault = ds41::numeric_guard::Fault::kNonFinite;
-                std::fprintf(stderr, "[ds41_engine] numerical fault: req=%llu slot=%d prefill_end=%d; request quarantined\n",
-                             static_cast<unsigned long long>(sl.request_id), r.slot_id, r.prefill_done);
-            }
-            // Release per-request vision embedding slab immediately once prefill passes last image token!
-            if (r.has_vision && !r.vis_positions.empty() &&
-                static_cast<uint32_t>(r.prefill_done) > r.vis_positions.back()) {
-                r.vis_embeds.reset();
-                r.vis_positions.clear();
-            }
-            if (is_cold_first_chunk) {
-                engine->metrics.prefix_cache_misses++;
-            }
-
-            // Final prefill chunk defers 45 MB prompt-end checkpoint off the TTFT critical path
-            // (materialized right before step-1 decode or on finish) & emits first token immediately!
-            if (r.prefill_done >= static_cast<int32_t>(r.prompt.size())) {
-                just_prefilled.insert(sl.request_id);
-                const int32_t prompt_sz = static_cast<int32_t>(r.prompt.size());
-                if (!r.vision_no_park && (engine->prefix_park_enabled || prefix_digest_enabled()) &&
-                    ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(
-                        prompt_sz, engine->parked_mgr.min_prefix_tokens()) &&
-                    r.prompt_ckpt_len != prompt_sz) {
-                    r.pending_prompt_ckpt = true;
-                }
-                if (static_cast<int>(fout.sampled.size()) < chunk) {
-                    std::fprintf(stderr, "[ds41_engine] rank=0 missing sampled output on prefill completion\n");
-                    return DS41_ERR_INTERNAL;
-                }
-                const auto& last_row = fout.sampled[static_cast<size_t>(chunk - 1)];
-                if (!check_sampled_row(r, sl.request_id, last_row)) continue;
-                const int32_t tok = last_row.token_id;
-                r.last_token = tok;
-                r.generated++;
-                if (!engine->use_tp4_runtime) {
-                    r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
-                }
-                r.sam.append_tokens(&tok, 1);
-                r.copy_drafter.add_source_tokens(&tok, 1);
-                if (r.spec_state.local_tage_ras) {
-                    r.spec_state.local_tage_ras->reset_slot(0);
-                    r.spec_state.local_tage_ras->on_tokens_committed(0, r.prompt.data(), r.prompt.size());
-                    r.spec_state.local_tage_ras->on_tokens_committed(0, &tok, 1u);
-                } else if (engine->tage_ras) {
-                    engine->tage_ras->reset_slot(r.slot_id);
-                    engine->tage_ras->on_tokens_committed(r.slot_id, r.prompt.data(), r.prompt.size());
-                    engine->tage_ras->on_tokens_committed(r.slot_id, &tok, 1u);
-                }
-
-                engine->metrics.emitted_tokens_total += 1;
-
-                const bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
-                const uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1u : 2u) : 0u;
-                produced.push_back({sl.request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
-                if (done) {
-                    if (engine->end_early_enabled) {
-                        if (finish_request_tp4_locked(engine, sl.request_id) != DS41_OK) return DS41_ERR_INTERNAL;
-                        refresh_slot_metrics_locked(engine);
-                    } else {
-                        finished_ids.push_back(sl.request_id);
-                    }
-                }
-            }
+            const ds41_status_t cst = complete_chunk(
+                sl.request_id, token_ids, chunk, prompt_total_len, is_cold_first_chunk, fout);
+            if (cst != DS41_OK) return cst;
             continue;
         }
 
@@ -718,6 +890,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // Pass 15M (#5C): Start async Grace-CPU Engram L1 & L14 prefetch at t=0
         // BEFORE broadcast_forward so NVMe/cache lookup overlaps RoCE broadcast + embed + L0!
         record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), total_M);
+        if (!engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], total_M)) return DS41_ERR_INTERNAL;
         engine->engram_store.start_prefetch_for_batch(
             slot_ids.data(), token_ids.data(), positions.data(), total_M);
         ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
@@ -879,9 +1052,29 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         elig_ids.push_back(id);
     }
 
+    // DS41_PREFILL_SLICE: prefill work remains and every stream still has a reserve. Go straight to the
+    // next piece; the decode step waits until a stream needs it.
+    if (slice_policy && slice.cfg.force_mask == 0u && !elig_ids.empty() && !hold_prefill) {
+        const psl::Chunk k = next_chunk();
+        const int layer = slice.active() ? slice.layer : 0;
+        // A stream that got its first token in this step is not in the reported slack yet.
+        const double slack = just_prefilled.empty() ? slack_ms() : std::min(slack_ms(), double(slice.cfg.gap_ms));
+        if (k.rows >= slice.cfg.min_rows && psl::defer_decode(slice.cost, layer, k, slack)) elig_ids.clear();
+    }
+
     using RowBudget = ds41::GlobalScoredPrefixBudget;
     static_assert(RowBudget::kVerifyRows == ds41::runtime::kDecodeGraphMaxM);
     const int active_decode = static_cast<int>(elig_ids.size());
+    struct DecodeCostNote { // feeds the slice planner; timing never reaches a worker
+        PrefillSliceRun* run;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~DecodeCostNote() {
+            if (!run) return;
+            run->last_decode = std::chrono::steady_clock::now();
+            run->decode_steps++;
+            run->cost.note_decode(std::chrono::duration<double, std::milli>(run->last_decode - t0).count());
+        }
+    } decode_cost_note{active_decode > 0 ? &slice : nullptr};
     const bool use_spec_eagle3 = (engine->spec_k > 0) && engine->tp4_runtime.has_eagle3();
     const bool use_spec_dspark = (engine->spec_k > 0) && !use_spec_eagle3 && engine->tp4_runtime.has_dspark();
     const bool use_spec_copy_only =

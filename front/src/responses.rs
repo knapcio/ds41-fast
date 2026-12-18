@@ -1209,6 +1209,7 @@ fn create<B: EngineBackend>(
     usage.cached = crate::cached_prompt_tokens(stream.prefix(), usage.input);
 
     if request.stream {
+        stream.set_streaming();
         let initial = envelope.render(Status::InProgress, &[], None);
         out.frames.push_str(SSE_HEADER);
         out.event("response.created", format_args!("\"response\":{initial}"));

@@ -125,6 +125,14 @@ public:
         is_cuda_pinned_ = false;
     }
 
+    void swap(PinnedHostBuf& o) noexcept {
+        std::swap(ptr_, o.ptr_);
+        std::swap(dev_ptr_, o.dev_ptr_);
+        std::swap(cap_, o.cap_);
+        std::swap(size_, o.size_);
+        std::swap(is_cuda_pinned_, o.is_cuda_pinned_);
+    }
+
     T*       data() noexcept { return ptr_; }
     const T* data() const noexcept { return ptr_; }
     T*       dev_data() noexcept { return dev_ptr_; }

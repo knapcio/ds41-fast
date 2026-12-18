@@ -1943,6 +1943,15 @@ public:
         return broadcast_ctrl_packet(&hdr, sizeof(hdr));
     }
 
+    // DS41_PREFILL_SLICE: continue the suspended chunk up to the next cut in `cuts` (0 = to its end).
+    bool broadcast_prefill_resume(uint32_t generation, uint32_t cuts) {
+        if (!is_active() || rank_ != 0) return true;
+        if (generation == 0u || !ds41::prefill_slice::valid_mask(cuts)) return false;
+        if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
+        StepCmdHeader hdr{kCtrlMagic, CMD_PREFILL_RESUME, generation, cuts, 0u};
+        return broadcast_ctrl_packet(&hdr, sizeof(hdr));
+    }
+
     bool broadcast_forward(
         const int32_t* slot_ids,
         const int32_t* token_ids,
@@ -1957,10 +1966,12 @@ public:
         const WireForkCmd* inline_prepare_fork = nullptr,
         const WireEngramLookaheadHdr* inline_lookahead_hdr = nullptr,
         const int32_t* inline_lookahead_tokens = nullptr,
-        uint32_t vision_chunk_seq = 0u
+        uint32_t vision_chunk_seq = 0u,
+        const WirePrefillSlice* prefill_slice = nullptr
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (M <= 0 || !slot_ids || !token_ids || !positions) return false;
+        if (prefill_slice != nullptr && !prefill_slice->valid()) return false;
 
         const bool has_sp = (sample_params != nullptr);
         const bool has_snap = (B_snap > 0 && snap_slot_ids != nullptr && snap_ks != nullptr);
@@ -1976,7 +1987,8 @@ public:
                                    (has_fork ? kFwdFlagInlinePrepareFork : 0u) |
                                    (has_la ? kFwdFlagInlineEngramLookahead : 0u) |
                                    (has_inline_trunc ? kFwdFlagInlineTruncate : 0u) |
-                                   (has_vis_seq ? kFwdFlagHasVisionChunk : 0u);
+                                   (has_vis_seq ? kFwdFlagHasVisionChunk : 0u) |
+                                   (prefill_slice ? kFwdFlagPrefillSlice : 0u);
         StepCmdHeader hdr{kCtrlMagic, CMD_FORWARD, static_cast<uint32_t>(M),
                           hdr_flags, prompt_total_len};
         const size_t meta_bytes = static_cast<size_t>(M) * sizeof(int32_t);
@@ -1990,7 +2002,8 @@ public:
             : 0u;
         const size_t trunc_bytes = has_inline_trunc ? pending_trunc_.inline_payload_bytes() : 0u;
         const size_t vis_seq_bytes = has_vis_seq ? sizeof(uint32_t) : 0u;
-        const size_t total = sizeof(hdr) + 3u * meta_bytes + sp_bytes + snap_bytes + fork_bytes + la_bytes + trunc_bytes + vis_seq_bytes;
+        const size_t total = sizeof(hdr) + 3u * meta_bytes + sp_bytes + snap_bytes + fork_bytes + la_bytes + trunc_bytes + vis_seq_bytes +
+                             (prefill_slice ? sizeof(WirePrefillSlice) : 0u);
 
         tx_cmd_buf_.resize(total);
         uint8_t* p = tx_cmd_buf_.data();
@@ -2045,6 +2058,10 @@ public:
         if (has_vis_seq) {
             std::memcpy(p, &vision_chunk_seq, sizeof(uint32_t));
             p += sizeof(uint32_t);
+        }
+        if (prefill_slice) {
+            std::memcpy(p, prefill_slice, sizeof(WirePrefillSlice));
+            p += sizeof(WirePrefillSlice);
         }
 
         // Vision-bearing forwards MUST travel over the exact same TCP FIFO as CMD_VISION_CHUNK
@@ -2448,6 +2465,7 @@ public:
     const std::vector<uint16_t>& last_worker_vis_embeds() const noexcept { return worker_vis_embeds_bf16_; }
     uint32_t last_worker_vis_chunk_seq() const noexcept { return worker_vis_chunk_seq_; }
     uint32_t last_worker_fwd_vis_seq() const noexcept { return worker_fwd_vis_seq_; }
+    WirePrefillSlice last_worker_prefill_slice() const noexcept { return worker_prefill_slice_; }
 
     // Shared command deserializer used identically by BOTH Rail-0 RDMA ctrl and buffered TCP ctrl!
     template <typename ByteReader>
@@ -2490,6 +2508,14 @@ public:
         if (hdr.op == CMD_NOP) {
             ctrl_spin_active_ = false;
             return WorkerPollStatus::Timeout;
+        }
+        if (hdr.op == CMD_PREFILL_RESUME) {
+            worker_prefill_slice_ = WirePrefillSlice{hdr.count, hdr.flags};
+            if (hdr.count == 0u || !ds41::prefill_slice::valid_mask(hdr.flags)) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            return WorkerPollStatus::CmdPrefillResume;
         }
         if (hdr.op == CMD_RESET_SLOT) {
             out_slot_id = static_cast<int32_t>(hdr.count);
@@ -2809,6 +2835,13 @@ public:
                     return WorkerPollStatus::Error;
                 }
                 worker_fwd_vis_seq_ = vseq;
+            }
+            worker_prefill_slice_ = WirePrefillSlice{};
+            if ((hdr.flags & kFwdFlagPrefillSlice) != 0u &&
+                (!reader.read_exact(&worker_prefill_slice_, sizeof(worker_prefill_slice_)) ||
+                 !worker_prefill_slice_.valid())) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
             }
             return WorkerPollStatus::CmdForward;
         }
@@ -7473,6 +7506,7 @@ private:
     uint32_t worker_fwd_vis_seq_   = 0u;
     WireNvmeKvCmd worker_nvme_kv_{};
     std::vector<WireNvmeKvLive> worker_nvme_kv_live_;
+    WirePrefillSlice worker_prefill_slice_{};
     PinnedHostBuf<float> h_ar_buf_;
     PinnedHostBuf<float> h_ar_pair_;
     // Pass 6A/6E/11A/14A/14D: Zero-Copy GPU-Polled Direct-4 RoCE Ring (36/12/3 MiB 1-chunk slots!)

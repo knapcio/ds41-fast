@@ -462,6 +462,11 @@ $(BUILD)/test_early_publish_host: tests/test_early_publish_host.cpp include/ds41
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_early_publish_host
+
+$(BUILD)/test_prefill_slice_host: tests/test_prefill_slice_host.cpp include/ds41_prefill_slice.hpp include/ds41_sched.hpp include/ds41_kv_layout.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_prefill_slice_host
 $(BUILD)/test_p41d_tree_120_host: tests/test_p41d_tree_120_host.cpp tests/trc2_trace_fixture.hpp include/ds41_c1_decode.hpp include/ds41_c1_dinkelbach.hpp include/ds41_ytree_markov.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_dspark_diet.hpp include/ds41_res16_adapter.hpp include/ds41_ytree_cont.hpp include/ds41_top16_bayes_weights.hpp include/ds41_sampler.hpp include/ds41_block_verify.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -530,6 +535,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_prefix_cancel_park_host
 	./$(BUILD)/test_prefix_share_host
 	./$(BUILD)/test_prefix_gate_host
+	./$(BUILD)/test_prefill_slice_host
 	./$(BUILD)/test_prefill_thresholds_host
 	./$(BUILD)/test_prefix_image_host
 	./$(BUILD)/test_spec_fork_exact
@@ -726,6 +732,9 @@ $(ASAN_BUILD)/test_pass5c_spec_and_park: tests/test_pass5c_spec_and_park.cpp inc
 $(ASAN_BUILD)/test_numeric_guard_host: $(NUMERIC_GUARD_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
+$(ASAN_BUILD)/test_prefill_slice_host: tests/test_prefill_slice_host.cpp include/ds41_prefill_slice.hpp include/ds41_sched.hpp include/ds41_kv_layout.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_prefill_slice_host.cpp -o $@
+
 $(ASAN_BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l2pf_windows.hpp include/ds41_router_l2_prefetch.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_l2pf_windows_host.cpp -o $@
 
@@ -763,6 +772,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_l2pf_windows_host \
 	$(ASAN_BUILD)/test_early_publish_host \
 	$(ASAN_BUILD)/test_numeric_guard_host \
+	$(ASAN_BUILD)/test_prefill_slice_host \
 	$(ASAN_BUILD)/test_p17b_mhc_host \
 	$(ASAN_BUILD)/test_core
 
@@ -890,6 +900,12 @@ test-indexer-select-gpu: $(BUILD)/test_indexer_select_gpu
 	./$<
 
 .PHONY: test-mhc-side-stream-gpu
+$(BUILD)/test_prefill_slice_gpu: tests/test_prefill_slice_gpu.cu include/ds41_prefill_slice.hpp include/ds41_config.h | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+.PHONY: test-prefill-slice-gpu
+test-prefill-slice-gpu: $(BUILD)/test_prefill_slice_gpu
+	./$<
+
 $(BUILD)/test_mhc_side_stream_gpu: tests/test_mhc_side_stream_gpu.cu tests/mhc_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 

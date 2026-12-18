@@ -658,7 +658,10 @@ public:
             pf_h2d_stream_[i] = nullptr;
             pf_buf_[i].free_buf();
             pf_raw_buf_[i].free_buf();
+            parked_.buf[i].free_buf();
+            parked_.raw_buf[i].free_buf();
         }
+        drop_parked_batch();
         if (d_engram_raw_stage_) {
             (void)cudaFree(d_engram_raw_stage_);
             d_engram_raw_stage_ = nullptr;
@@ -1065,6 +1068,95 @@ public:
         pf_M_ = 0;
         pf_pp_ab_split_ = false;
         pf_pp_ma_ = 0;
+    }
+
+    // DS41_PREFILL_SLICE: set the current batch aside so that decode can use the workers, buffers and
+    // batch arrays, then put it back. Two states occur, identically on all four ranks:
+    //   * the chunk's own batch, L14 not consumed yet. Its background exchange was armed before L0 on
+    //     every rank, so it is allowed to complete here and is never repeated;
+    //   * the next chunk's lookahead, local rows only. Its exchange is not armed, so it is parked
+    //     before the exchange and continues from there once resumed.
+    // Called on the engine thread with all GPU streams drained.
+    bool park_batch() noexcept {
+        drop_parked_batch();
+        if (!pf_thread_started_) return true;
+        auto& p = parked_;
+        {
+            std::unique_lock<std::mutex> lk(pf_mu_);
+            p.unarmed = pf_mode_ == PfJobMode::Batch && pf_M_ > 0 && pf_prefill_roce_mode_ == 0;
+            if (p.unarmed) {
+                pf_prefill_roce_mode_ = -1;
+                pf_cv_.notify_all();
+            }
+            pf_cv_.wait(lk, [&]() { return !pf_layer_active_[0] && !pf_layer_active_[1]; });
+        }
+        for (int li = 0; li < 2; ++li) {
+            if (!wait_h2d_event_safe(pf_h2d_ev_[li], pf_h2d_ev_recorded_[li], pf_h2d_stream_[li], "pf_park")) return false;
+        }
+        swap_parked();
+        p.held = true;
+        pf_M_ = 0;
+        pf_pp_ab_split_ = false;
+        pf_pp_ma_ = 0;
+        return true;
+    }
+
+    bool unpark_batch() noexcept {
+        if (!parked_.held) return true;
+        finish_batch(); // retire whatever decode left behind
+        for (int li = 0; li < 2; ++li) {
+            if (!wait_h2d_event_safe(pf_h2d_ev_[li], pf_h2d_ev_recorded_[li], pf_h2d_stream_[li], "pf_unpark")) return false;
+        }
+        auto& p = parked_;
+        p.held = false;
+        bool relaunch = false;
+        {
+            std::lock_guard<std::mutex> lk(pf_mu_);
+            swap_parked();
+            pf_mode_ = PfJobMode::Batch;
+            pf_cancel_.store(false, std::memory_order_release);
+            pf_rows_ready_ = {{false, false}};
+            if (p.unarmed && pf_M_ > 0) {
+                for (int li = 0; li < 2; ++li) {
+                    if (!pf_layer_[li].ready || !pf_layer_[li].ok || pf_layer_[li].gathered ||
+                        pf_layer_[li].consumed || !pf_layer_[li].sparse_a2a) continue;
+                    pf_rows_ready_[li] = true;
+                    relaunch = true;
+                }
+            }
+            if (relaunch) {
+                // Workers skip NVMe and cache, then wait for arm_async_prefill_roce() as before.
+                for (int li = 0; li < 2; ++li) {
+                    if (!pf_rows_ready_[li]) continue;
+                    pf_layer_[li].ready = false;
+                    pf_layer_active_[li] = true;
+                }
+                pf_l1_nvme_done_ = true;
+                pf_l1_roce_done_ = !pf_rows_ready_[0];
+                pf_prefill_roce_mode_ = 0;
+                pf_prefill_roce_layer_ = {{false, false}};
+                ++pf_job_gen_;
+            }
+            p.unarmed = false;
+        }
+        if (relaunch) pf_cv_.notify_all();
+        return true;
+    }
+
+    // A new prefill chunk begins. Continue the lookahead parked at the previous chunk's end when it is
+    // this chunk's; otherwise forget it. Depends on lockstep inputs only.
+    bool resume_parked_lookahead(int32_t slot, int32_t pos0, int M) noexcept {
+        const auto& p = parked_;
+        if (p.held && p.M == M && M > 0 && static_cast<int>(p.slots.size()) == M &&
+            p.slots[0] == slot && p.positions[0] == pos0) return unpark_batch();
+        drop_parked_batch();
+        return true;
+    }
+
+    // Forget a parked batch (its chunk failed or its request is gone).
+    void drop_parked_batch() noexcept {
+        parked_.held = false;
+        parked_.unarmed = false;
     }
 
     struct PrefetchScopeGuard {
@@ -2730,6 +2822,8 @@ private:
             bool cur_async_roce = false;
             bool cur_decode_compact = false;
             bool cur_async_prefill_capable = false;
+            bool cur_rows_ready = false; // unpark_batch(): pf_buf_/pf_scratch_ already hold this layer
+            PrefetchLayerState cur_ready_state{};
             bool cur_draft_active = false;
             int cur_draft_B = 0;
             int cur_draft_K = 0;
@@ -2748,6 +2842,9 @@ private:
                 cur_async_roce = pf_async_roce_;
                 cur_decode_compact = pf_decode_compact_;
                 cur_async_prefill_capable = pf_async_prefill_capable_;
+                cur_rows_ready = pf_mode_ == PfJobMode::Batch && pf_rows_ready_[li];
+                if (cur_rows_ready) cur_ready_state = pf_layer_[li];
+                pf_rows_ready_[li] = false;
                 cur_draft_active = pf_layer_active_[li];
                 cur_draft_B = draft_pf_B_;
                 cur_draft_K = draft_pf_K_;
@@ -2769,6 +2866,9 @@ private:
                 }
                 continue;
             }
+
+            // A resumed batch can leave one layer finished: it has no work for that layer's worker.
+            if (!cur_draft_active) continue;
 
             // Pass 13B/15J/18B/18E/20E/22A: Priority L1-before-L14 (`DS41_ENGRAM_PRIO_L1`):
             //   - Pass 22A: Wait for L1 local NVMe (`pf_l1_nvme_done_`) before launching L14 NVMe
@@ -2846,6 +2946,12 @@ private:
                                 ? (cur_pp_ma / 4 + mb_sp_cur)
                                 : std::max(0, std::min(m_sp_stride, cur_M - sp_row_off));
                             used_raw_gpu = gpu_dequant_enabled_;
+                            if (cur_rows_ready) {
+                                ok = true;
+                                local_own_cnt = cur_ready_state.sparse_local_own_count;
+                                hits = cur_ready_state.cache_hits;
+                                misses = cur_ready_state.cache_misses;
+                            } else
                             ok = prepare_local_rows_sparse_a2a(
                                 li, batch_toks4_.data(), cur_M, m_sp_stride, sp_row_off, sp_rows,
                                 cur_pp_ab, cur_pp_ma,
@@ -2975,7 +3081,7 @@ private:
                             }
                         }
                         need_deferred_commit =
-                            ok && defer_commit && !pf_scratch_[li].cache_res.misses.empty();
+                            ok && defer_commit && !cur_rows_ready && !pf_scratch_[li].cache_res.misses.empty();
                     }
                 }
             }
@@ -3689,5 +3795,64 @@ private:
     const ds41::engram_dpf::DsparkStreamMailbox* draft_pf_mb_ = nullptr;
     ds41::c1_pipe::DraftStream draft_pf_stream_{};
     std::array<PrefetchLayerState, 2> pf_layer_{};
+
+    // DS41_PREFILL_SLICE: batch set aside by park_batch(). The buffers are swapped, never copied.
+    struct ParkedBatch {
+        bool held = false;
+        bool unarmed = false;
+        std::vector<int32_t> slots, tokens, positions;
+        std::vector<int64_t> toks4;
+        bool has_tokens = false;
+        bool la_armed = false, la_launched = false, la_pp_ab = false;
+        int  la_M = 0, la_pp_ma = 0;
+        std::vector<int32_t> la_slots, la_tokens, la_positions;
+        std::vector<int64_t> la_toks4;
+        std::array<LayerScratch, 2> scratch{};
+        std::array<PinnedHostBuf<__nv_bfloat16>, 2> buf{};
+        std::array<PinnedHostBuf<uint8_t>, 2> raw_buf{};
+        std::array<PrefetchLayerState, 2> layer{};
+        int  M = 0, pp_ma = 0, roce_mode = -1;
+        bool pp_ab = false, fused = false, fused_ok = false, async_roce = false;
+        bool compact = false, async_prefill = false, l1_nvme = false, l1_roce = false;
+        std::array<bool, 2> roce_layer{{false, false}};
+    } parked_;
+    std::array<bool, 2> pf_rows_ready_{{false, false}};
+
+    // Exchanges the live batch with the parked one. Workers are idle.
+    void swap_parked() noexcept {
+        auto& p = parked_;
+        std::swap(batch_slots_, p.slots);
+        std::swap(batch_tokens_, p.tokens);
+        std::swap(batch_positions_, p.positions);
+        std::swap(batch_toks4_, p.toks4);
+        std::swap(batch_has_tokens_, p.has_tokens);
+        std::swap(la_armed_, p.la_armed);
+        std::swap(la_launched_, p.la_launched);
+        std::swap(la_pp_ab_, p.la_pp_ab);
+        std::swap(la_M_, p.la_M);
+        std::swap(la_pp_ma_, p.la_pp_ma);
+        std::swap(la_slots_, p.la_slots);
+        std::swap(la_tokens_, p.la_tokens);
+        std::swap(la_positions_, p.la_positions);
+        std::swap(la_toks4_, p.la_toks4);
+        for (int li = 0; li < 2; ++li) {
+            std::swap(pf_scratch_[li], p.scratch[li]);
+            pf_buf_[li].swap(p.buf[li]);
+            pf_raw_buf_[li].swap(p.raw_buf[li]);
+        }
+        std::swap(pf_layer_, p.layer);
+        std::swap(pf_M_, p.M);
+        std::swap(pf_pp_ma_, p.pp_ma);
+        std::swap(pf_prefill_roce_mode_, p.roce_mode);
+        std::swap(pf_pp_ab_split_, p.pp_ab);
+        std::swap(pf_fused_decode_, p.fused);
+        std::swap(pf_fused_alloc_ok_, p.fused_ok);
+        std::swap(pf_async_roce_, p.async_roce);
+        std::swap(pf_decode_compact_, p.compact);
+        std::swap(pf_async_prefill_capable_, p.async_prefill);
+        std::swap(pf_l1_nvme_done_, p.l1_nvme);
+        std::swap(pf_l1_roce_done_, p.l1_roce);
+        std::swap(pf_prefill_roce_layer_, p.roce_layer);
+    }
 };
 

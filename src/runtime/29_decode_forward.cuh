@@ -297,6 +297,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "Invalid forward_tokens arguments";
         return false;
     }
+    if (!prefill_slice_rows_ok(M, err_out)) return false;
     pb_cert_zhat_active_ = false;
     pb_cert_zhat_M_ = 0;
 
@@ -2214,6 +2215,17 @@ bool Ds41Tp4Runtime::forward_tokens(
         const int R = weights_->rank();
         const int Ma_sp = std::max(0, std::min(Ma_sp_stride, Ma - R * Ma_sp_stride));
         const int Mb_sp = std::max(0, std::min(Mb_sp_stride, Mb - R * Mb_sp_stride));
+        if (pp_end_layer == 20 && cfg_.end_layer > 20 && prefill_slice_due(20)) {
+            // DS41_PREFILL_SLICE: both halves are closed; only their residual shards are live.
+            const size_t ro_a = static_cast<size_t>(R) * static_cast<size_t>(Ma_sp_stride);
+            const size_t ro_b = static_cast<size_t>(Ma) + static_cast<size_t>(R) * static_cast<size_t>(Mb_sp_stride);
+            std::vector<PrefillLiveRegion> live{
+                {d_h4_a_ + ro_a * kHcMult * kHiddenSize, static_cast<size_t>(Ma_sp) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16), d_h4_a_, ds41::prefill_slice::kH4RowBytes},
+                {d_h4_a_ + ro_b * kHcMult * kHiddenSize, static_cast<size_t>(Mb_sp) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16), d_h4_a_, ds41::prefill_slice::kH4RowBytes},
+                {d_pre_mix_a_, static_cast<size_t>(M) * kHcMult * sizeof(float), d_pre_mix_a_, kHcMult * sizeof(float)}};
+            append_prefill_common_live(M, live);
+            if (!prefill_slice_point(20, M, live, err_out)) return false;
+        }
         auto gather_ab_h4_replicated = [&]() -> bool {
             const size_t ro_a = static_cast<size_t>(R) * static_cast<size_t>(Ma_sp_stride);
             const size_t ro_b = static_cast<size_t>(Ma) + static_cast<size_t>(R) * static_cast<size_t>(Mb_sp_stride);
@@ -2376,6 +2388,30 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
 
     for (int L = loop_start_layer; L < cfg_.end_layer; ++L) {
+        // DS41_PREFILL_SLICE: the uncropped Block-SP encoder owns one contiguous residual shard. When
+        // layer L-1 fused layer L's attention preamble, its outputs are live as well.
+        if (!pp_will_run && L > cfg_.start_layer && sp_active && !sp_cyclic4 && ced_view.cur_off == 0 &&
+            prefill_slice_due(L)) {
+            const size_t stride = static_cast<size_t>((M + 3) / 4);
+            const size_t ro = static_cast<size_t>(weights_->rank()) * stride;
+            const size_t n = static_cast<size_t>(std::max<int>(0, std::min<int>(int(stride), M - int(ro))));
+            std::vector<PrefillLiveRegion> live{
+                {d_h4_a_ + ro * kHcMult * kHiddenSize, n * kHcMult * kHiddenSize * sizeof(__nv_bfloat16), d_h4_a_, ds41::prefill_slice::kH4RowBytes},
+                {d_pre_mix_a_ + ro * kHcMult, n * kHcMult * sizeof(float), d_pre_mix_a_, kHcMult * sizeof(float)}};
+            if (attn_carry.attn_input_ready || attn_carry.attn_mhc_coeff_ready || attn_carry.attn_mhc_sinkhorn_done) {
+                // The FP8 buffers hold up to 8,192 columns per decode row.
+                live.push_back({d_x_norm_ + ro * kHiddenSize, n * kHiddenSize * sizeof(__nv_bfloat16), d_x_norm_, kHiddenSize * sizeof(__nv_bfloat16)});
+                live.push_back({d_act_fp8_ + ro * kHiddenSize, n * kHiddenSize, d_act_fp8_, 8192u});
+                live.push_back({d_act_scale_ + ro * (kHiddenSize / 32), n * (kHiddenSize / 32), d_act_scale_, 256u});
+                live.push_back({d_hc_mixes_ + ro * 24u, n * 24u * sizeof(float), d_hc_mixes_, 24u * sizeof(float)});
+                live.push_back({d_pre_mix_b_ + ro * kHcMult, n * kHcMult * sizeof(float), d_pre_mix_b_, kHcMult * sizeof(float)});
+                live.push_back({d_hc_post_ + ro * kHcMult, n * kHcMult * sizeof(float), d_hc_post_, kHcMult * sizeof(float)});
+                live.push_back({d_hc_comb_ + ro * 16u, n * 16u * sizeof(float), d_hc_comb_, 16u * sizeof(float)});
+                live.push_back({d_mhc_rsqrt_ + ro, n * sizeof(float), d_mhc_rsqrt_, sizeof(float)});
+            }
+            append_prefill_common_live(M, live);
+            if (!prefill_slice_point(L, M, live, err_out)) return false;
+        }
         bool kv_src_written = (L == 20 && l20_kv_prewritten);
         bool glp_pre_applied_l = (L == 20 && pp_glp_l20_folded);
         if (ced_active && L == 20 && !l20_kv_prewritten) {

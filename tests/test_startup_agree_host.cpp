@@ -287,9 +287,9 @@ int main() {
     }
 
     // 9. Pass 13/14D/15: bv_gpu_merge, w2_l2_budget_mib, engram_prio_l1, draft_dyn, draft_max_k,
-    //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, Pass 15 flags, and proto_rev (14 vs 15) fail closed!
+    //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, Pass 15 flags, and proto_rev fail closed!
     {
-        static_assert(ds41::kStartupProtocolRev == 15ULL, "Pass 15 Grand Wire protocol revision must be 15");
+        static_assert(ds41::kStartupProtocolRev == 16ULL, "v0.8.0 protocol revision must be 16");
         const uint64_t d_ref = ds41::startup_runtime_config_digest_u64(
             true, true, true, 96, 1.0,
             /*ced_prefill=*/true, /*ced_exact_trim=*/true, /*dspark_win_kv=*/true,

@@ -34,6 +34,7 @@
 #include "ds41_causal_refiner.cuh"
 #include "ds41_config.h"
 #include "ds41_glp.hpp"
+#include "ds41_prefill_slice.hpp"
 #include "ds41_vision_inject.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_prefix_resume.hpp"
@@ -2058,6 +2059,22 @@ public:
     size_t glp_device_bytes() const noexcept { return glp_device_bytes_; }
 
     // Pass 6A/12A: Single-Graph / 3-Segment Overlapped Engram Decode Capture controls
+    // DS41_PREFILL_SLICE: while a hook is set, the next prefill forward calls `yield(L)` before every
+    // encoder layer L whose bit is set in `*cuts`. At that point all streams are drained and the live
+    // scratch is parked, so `yield` may run decode, draft and slot commands for OTHER slots on this
+    // runtime. It returns false to abandon the chunk (shutdown or fault): the forward then returns
+    // false without entering another collective. `cuts` is re-read after every yield.
+    bool prefill_slice_supported(int rows) const noexcept;
+    void set_prefill_slice(const uint32_t* cuts, std::function<bool(int)> yield) {
+        prefill_slice_cuts_ = cuts;
+        prefill_slice_yield_ = std::move(yield);
+    }
+    double prefill_park_ms() const noexcept { return prefill_park_ms_; }
+    // Physical-placement independent checksum of everything a prefill leaves behind for `slot`:
+    // full compressed KV and index pages, SWA ring, last hidden state. Diagnostic (synchronous).
+    // `final_chunk` adds the decoder rings and the hidden state, which earlier chunks do not write.
+    bool slot_state_digest(int slot, bool final_chunk, uint64_t out[3], std::string* err_out = nullptr);
+
     void invalidate_decode_graphs() noexcept;
     bool cuda_graph_enabled() const noexcept { return cuda_graph_enabled_; }
     bool graph_engram_split_enabled() const noexcept { return graph_engram_split_enabled_; }
@@ -2224,6 +2241,22 @@ private:
         bool sp_active,
         cudaStream_t comm_s
     );
+    // `base` and `row_bytes` describe the buffer a region lies in. row_bytes = 0: prefill-only buffer.
+    struct PrefillLiveRegion { void* ptr; size_t bytes; const void* base; size_t row_bytes; };
+    bool prefill_slice_due(int layer) const noexcept {
+        return prefill_slice_cuts_ != nullptr && prefill_slice_yield_ &&
+               ds41::prefill_slice::cut_before(*prefill_slice_cuts_, layer);
+    }
+    bool prefill_slice_point(int layer, int M, const std::vector<PrefillLiveRegion>& live, std::string* err_out);
+    void append_prefill_common_live(int M, std::vector<PrefillLiveRegion>& live) const;
+    void poison_prefill_dead_scratch(int M) noexcept;
+    bool prefill_drain_streams(std::string* err_out);
+    // A suspended chunk leaves live rows in place past kForeignRows.
+    bool prefill_slice_rows_ok(int rows, std::string* err_out) const {
+        if (!prefill_parked_ || rows <= ds41::prefill_slice::kForeignRows) return true;
+        if (err_out) *err_out = "batch too wide while a prefill chunk is suspended";
+        return false;
+    }
     uint64_t cluster_min_host_mem_available_mib() noexcept;
     void cluster_min_free_and_pp_scratch(uint64_t& out_min_free_mib, int32_t& out_min_pp_mb) noexcept;
     bool cluster_all_ranks_ok(bool local_ok, uint64_t agreement) noexcept;
@@ -2375,6 +2408,13 @@ private:
         }
         return true;
     }
+
+    const uint32_t*           prefill_slice_cuts_ = nullptr;
+    std::function<bool(int)>  prefill_slice_yield_;
+    bool                      prefill_parked_ = false;
+    double                    prefill_park_ms_ = 0.0;  // host time of the last suspension, decode excluded
+    int                       prefill_slice_test_ = 0; // ds41::prefill_slice::TestBits
+    unsigned long long*       d_slice_sum_ = nullptr;  // [1] test checksums only
 
     const Ds41ModelWeights* weights_ = nullptr;
     ForwardConfig           cfg_{};

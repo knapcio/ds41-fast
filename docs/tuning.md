@@ -134,6 +134,24 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
 
+### Layer-Sliced Prefill (experimental, default off)
+
+A cold prefill chunk of 16,384 tokens takes about 1.1 s, and without slicing no other stream decodes during it. With `DS41_PREFILL_SLICE=1` the chunk can be suspended between encoder layers for a decode step, and then continues with the same kernels, buffers and reductions. Chunk sizes and boundaries never change. With no decoding stream the chunk is not sliced. Rank 0 chooses the cuts and sends them with the command, so only rank 0 reads the scheduling variables. All four ranks must run the same build (checked at startup).
+
+The reserve of committed tokens decides when to cut. While a long prompt waits for its first token, the server holds the tokens of each streaming response in a FIFO, releases them evenly, and tells the engine when the first stream would run dry (`ds41_engine_set_stream_slack`). Prefill runs until the decode step that prevents this has to start. If no reserve runs out, there are no cuts. When no long prompt is waiting, tokens are sent at once, as without this feature. A finish, a cancel or an error sends all held tokens first. Pacing changes delivery times only: the stop filter, tool calls and finish reasons see the same token sequence.
+
+| Variable | Built-in Default | Override / Notes |
+| :--- | :--- | :--- |
+| `DS41_PREFILL_SLICE` | `0` | `1` enables slicing. It also needs a chunk of at least `DS41_PREFILL_SLICE_MIN_ROWS`, `DS41_C1_GPU_PIPELINE=0`, `DS41_PROFILE_STEP=0` and `DS41_PROFILE_OPS=0`; otherwise the chunk runs whole. |
+| `DS41_PREFILL_SLICE_GAP_MS` | `250` | Target time between two visible tokens of a stream during a long prefill (60..5000). Read by the engine and the server. Higher values cost the new prompt less time. It is a soft target: a slice holds at least one layer, and the decoder layers of a final chunk run as one piece. Non-streaming requests get a decode step about every 1.1 s. |
+| `DS41_PREFILL_SLICE_GRACE_MS` | `600` | A prompt expected to finish within this many ms of its start is never interrupted (0..5000). The default covers cold prompts up to about 5,000 tokens: they lose no time, and other streams see one pause of that length. `0` applies the gap target to every prompt. |
+| `DS41_STREAM_PACE` | follows `DS41_PREFILL_SLICE` | `0` disables pacing in the server. The engine then assumes an empty reserve after every decode step, which costs the new prompt more time. |
+| `DS41_PREFILL_SLICE_MIN_ROWS` | `2048` | Smallest chunk that may be sliced (at least 1025). |
+| `DS41_PREFILL_SLICE_LOG` | `0` | `1` logs one `[ds41_slice]` line per sliced chunk. |
+| `DS41_PREFILL_SLICE_FORCE` | `0` | Tests: fixed cut mask (bit L = suspend before layer L, layers 2..20, `0x1FFFFC` = all), also without decoding streams. |
+| `DS41_PREFILL_SLICE_TEST` | `0` | Tests, set on all ranks: `1` verifies that all live state is unchanged after every resume, including the rows that stay in place; `2` parks everything, overwrites the scratch and restores it, which finds state missing from the live set; `3` both. Use `1` and `2` in separate runs: `2` disables the in-place rows that `1` is meant to check. Slow. |
+| `DS41_PREFILL_DIGEST` | `0` | Tests, set on all ranks: logs a `[ds41_digest]` checksum of the KV pages, rings and last hidden state after every single-prompt prefill chunk. Slow. |
+
 ### RoCEv2 Transport
 
 | Variable | Built-in Default | Override / Notes |

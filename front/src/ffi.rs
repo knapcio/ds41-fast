@@ -224,6 +224,7 @@ type FnStepEarly =
 type FnHealth = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
 type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo) -> i32;
+type FnSetStreamSlack = unsafe extern "C" fn(*mut c_void, i64) -> i32;
 type FnPrefixStats = unsafe extern "C" fn(*const c_void, *mut Ds41PrefixStats) -> i32;
 type FnIdleTick = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 
@@ -337,6 +338,7 @@ pub struct LoadedEngine {
     fn_prefix_stats: Option<FnPrefixStats>,
     fn_submit_images: Option<FnSubmitImages>,
     fn_idle_tick: Option<FnIdleTick>,
+    fn_set_stream_slack: Option<FnSetStreamSlack>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
     _pack_path: Option<CString>,
     _peers: Option<CString>,
@@ -445,6 +447,9 @@ impl LoadedEngine {
             let fn_idle_tick: Option<FnIdleTick> =
                 sym("ds41_engine_idle_tick").ok().map(|p| std::mem::transmute::<*mut c_void, FnIdleTick>(p));
 
+            let fn_set_stream_slack: Option<FnSetStreamSlack> =
+                sym("ds41_engine_set_stream_slack").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetStreamSlack>(p));
+
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
                 rank: load_cfg.rank,
@@ -521,6 +526,7 @@ impl LoadedEngine {
                 fn_prefix_stats,
                 fn_submit_images,
                 fn_idle_tick,
+                fn_set_stream_slack,
                 _pack_path: c_pack,
                 _peers: c_peers,
                 _verbs: c_verbs,
@@ -647,6 +653,13 @@ impl LoadedEngine {
             return None;
         }
         (ms > 0).then(|| std::time::Duration::from_millis(u64::from(ms)))
+    }
+
+    /// Time until the first client stream runs out of committed tokens; applies to the next `step`.
+    pub fn set_stream_slack(&self, slack_us: i64) {
+        if let Some(f) = self.fn_set_stream_slack {
+            unsafe { f(self.eng, slack_us) };
+        }
     }
 
     pub fn metrics(&self) -> Ds41Metrics {

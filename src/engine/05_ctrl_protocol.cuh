@@ -31,6 +31,7 @@ enum StepCmdOp : uint32_t {
     CMD_DSPARK_FORK_CONT   = 17, // Pass 28A: Zero-extra-layer Markov-head Y-Tree fork continuation (B == 1, L_cont in 1..2)
     CMD_VISION_CHUNK       = 18, // v0.7 Native Vision: rank-0 -> workers VL chunk BF16 embeddings over TCP ctrl
     CMD_NVME_KV            = 19, // DS41_NVME_KV: spill a parked slot to / restore it from the local NVMe file
+    CMD_PREFILL_RESUME     = 20, // DS41_PREFILL_SLICE: count = chunk generation, flags = remaining cut mask
 };
 
 // Payload of CMD_NVME_KV. Spill: no collective follows. Restore: every rank votes. Retain: followed
@@ -76,6 +77,10 @@ constexpr uint32_t kFwdFlagHasVisionChunk        = 1u << 20;
 // DS41_PREFIX_XMODAL: run this forward as a vision chunk although it carries no image row
 // (Ds41Tp4Runtime::set_next_vision_class). Never set together with kFwdFlagHasVisionChunk.
 constexpr uint32_t kFwdFlagVisionClass           = 1u << 21;
+// DS41_PREFILL_SLICE: a WirePrefillSlice trailer ends the frame. Absent on every unsliced forward.
+constexpr uint32_t kFwdFlagPrefillSlice          = 1u << 22;
+static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice)) == 0u &&
+              (kFwdFlagVisionClass & kFwdFlagPrefillSlice) == 0u);
 constexpr uint32_t kDraftFlagSlotDepth = 0x40000000u;
 constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
 
@@ -87,6 +92,13 @@ struct WireEngramLookaheadHdr {
     uint32_t next_pp_ab = 0u;
     uint32_t reserved   = 0u;
 };
+
+struct WirePrefillSlice {
+    uint32_t generation = 0u; // never 0 on the wire
+    uint32_t cuts = 0u;       // bit L: suspend before encoder layer L
+    bool valid() const noexcept { return generation != 0u && cuts != 0u && ds41::prefill_slice::valid_mask(cuts); }
+};
+static_assert(sizeof(WirePrefillSlice) == 8);
 
 using ds41::ctrl::kMaxWireForkBranches;
 using ds41::ctrl::WireForkCmd;
@@ -148,6 +160,7 @@ enum class WorkerPollStatus {
     CmdBlockVerify,
     CmdEvalDsparkProbs,
     CmdVisionChunk,
+    CmdPrefillResume,
     CmdTraceGatherTop32,
     CmdDsparkForkCont,
     CmdPrepareFork,
