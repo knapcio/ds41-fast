@@ -81,6 +81,11 @@ inline constexpr bool seed_on(unsigned m, int M, bool dspark_window, bool auto_s
            dspark_window && !auto_seed && !queued_c1;
 }
 
+// How often each part ran (tests, diagnostics).
+struct Stats {
+    uint64_t l14 = 0, seeds = 0, staged_commits = 0, prefetches = 0;
+};
+
 // Rows [0, M) of the last verify pass, seeded into the staging buffer.
 struct StagedSeed {
     int     M = 0;

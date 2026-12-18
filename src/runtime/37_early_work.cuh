@@ -138,6 +138,7 @@ bool Ds41Tp4Runtime::start_early_prefetch(const ew::PfSpan (&s)[3], std::string*
     if (!check_cuda(cudaEventRecord(ev_early_fork_, stream_), "early L2PF fork", err_out) ||
         !check_cuda(cudaStreamWaitEvent(s_early_, ev_early_fork_, 0), "early L2PF wait", err_out)) return false;
     rt_early_l2_prefetch_kernel<<<1, ew::kPfThreads, 0, s_early_>>>(s[0], s[1], s[2], h_early_stop_, ++early_gen_);
+    ++early_stats_.prefetches;
     return check_cuda(cudaGetLastError(), "early L2PF", err_out);
 }
 
@@ -208,6 +209,7 @@ bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
             ds41::sharded::launch_unpack_rowshard_bf16(h_early_rx_, d_engram_kv_l14_, M, n_local, s_early_);
         }
     }
+    ++early_stats_.l14;
     return check_cuda(cudaGetLastError(), "run_engram_l14_early", err_out) &&
            check_cuda(cudaEventRecord(ev_early_join_, s_early_), "early L14 join", err_out) &&
            check_cuda(cudaStreamWaitEvent(stream_, ev_early_join_, 0), "early L14 join wait", err_out);
@@ -256,6 +258,7 @@ bool Ds41Tp4Runtime::stage_dspark_seed(const int32_t* positions, int M, std::str
         return false;
     }
     staged_seed_.arm(positions, M);
+    ++early_stats_.seeds;
     return true;
 }
 
@@ -266,5 +269,6 @@ bool Ds41Tp4Runtime::commit_staged_seed(const int32_t* slots, const int32_t* row
     rt_dspark_commit_staged_kernel<<<dim3(c.n, kDsparkLayers), 128, 0, stream_>>>(
         c, d_seed_stage_, d_dspark_win_kv_[0], d_dspark_win_kv_[1], d_dspark_win_kv_[2]);
     for (int i = 0; i < count; ++i) record_dspark_win_pos(slots[i], positions[i]);
+    ++early_stats_.staged_commits;
     return check_cuda(cudaGetLastError(), "commit_staged_seed", err_out);
 }

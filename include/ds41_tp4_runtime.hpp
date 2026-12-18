@@ -1653,6 +1653,7 @@ public:
 
     // Tests only: run with a subset of the DS41_EARLY_WORK bits this runtime was initialised with.
     void debug_set_early_work(unsigned m) noexcept { early_mask_ = m & early_init_mask_; staged_seed_.clear(); }
+    const ds41::early_work::Stats& early_work_stats() const noexcept { return early_stats_; }
 
     // Pass 28A: Zero-extra-layer Multi-Token Y-Tree Fork Continuation (`L_cont in 1..2`, `B == 1`).
     // Reuses the ALREADY-COMPUTED `d_logits_local_` (`base_logits[fork_depth + 1 .. fork_depth + num_cont]`)
@@ -2381,6 +2382,7 @@ private:
     uint32_t*               h_early_stop_ = nullptr;    // pinned: prefetch generation to stop
     uint32_t                early_gen_ = 0u;
     ds41::early_work::StagedSeed staged_seed_{};
+    ds41::early_work::Stats early_stats_{};
     std::array<cudaGraphExec_t, ds41::early_work::kMaxRows + 1> seed_graphs_{};
     const int32_t*          seed_graph_pos_ = nullptr;
     bool                    seed_graph_failed_ = false;

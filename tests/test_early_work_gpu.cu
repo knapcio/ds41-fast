@@ -63,6 +63,8 @@ struct Step { // everything the engine can see after a step
     }
 };
 
+enum Event { kNone, kFinishAndPark, kCancelAfterVerify, kCancelBeforeVerify };
+
 struct Rig {
     ds41::pack::PackVmmLoader loader;
     Ds41ModelWeights w;
@@ -135,22 +137,24 @@ struct Rig {
 
     // Decode steps after a 40-token prompt. rows[i] verify rows: up to 9 (K = 8) in slot 0, of which
     // acc[i] are kept, the rest in slot 1, of which about half are kept. Only slot 0 is drafted.
-    std::vector<Step> run(unsigned mask, const std::vector<int>& rows, const std::vector<int>& acc, bool state, double* ms) {
+    std::vector<Step> run(unsigned mask, const std::vector<int>& rows, const std::vector<int>& acc, const std::vector<int>& events,
+                          bool state, double* ms) {
         std::string err;
         rt.debug_set_early_work(mask);
-        std::vector<int32_t> s(40, 0), t(40), p(40);
-        for (int i = 0; i < 40; ++i) { t[i] = (i * 7919 + 13) % 120000; p[i] = i; }
+        auto prefill = [&](int slot, int n, int salt) {
+            std::vector<int32_t> s(n, slot), t(n), p(n);
+            for (int i = 0; i < n; ++i) { t[i] = (i * 7919 + 13 + salt) % 120000; p[i] = i; }
+            if (!rt.kv_pool().reset_slot(slot)) DIE("reset");
+            rt.reset_dspark_window_slot(slot);
+            ForwardOutput fo{};
+            fo.lm_head_last_row_only = true;
+            if (!rt.forward_tokens(s.data(), t.data(), p.data(), n, nullptr, &fo, nullptr, nullptr, &err, uint32_t(n))) DIE("prefill: %s", err.c_str());
+        };
         // A slot reset leaves old entries in the window rings. The drafter never reads them, but the hash does.
         for (int l = 0; l < ds41::kDsparkLayers; ++l)
             CU(cudaMemset(const_cast<__nv_bfloat16*>(rt.d_dspark_win_kv(l)), 0, 2 * size_t(ds41::kSwaWindow) * ds41::kHeadDim * 2));
-        for (int slot : {1, 0}) {
-            if (!rt.kv_pool().reset_slot(slot)) DIE("reset");
-            rt.reset_dspark_window_slot(slot);
-            std::fill(s.begin(), s.end(), slot);
-            ForwardOutput fo{};
-            fo.lm_head_last_row_only = true;
-            if (!rt.forward_tokens(s.data(), t.data(), p.data(), 40, nullptr, &fo, nullptr, nullptr, &err, 40u)) DIE("prefill: %s", err.c_str());
-        }
+        prefill(1, 40, 0);
+        prefill(0, 40, 0);
         int32_t last = 17, base = 40, base1 = 40;
         constexpr int K = 5;
         int32_t draft[16]{}; float conf[16]{};
@@ -158,6 +162,18 @@ struct Rig {
         auto do_draft = [&]() {
             const int32_t slot = 0, anchor = base - 1;
             if (!rt.draft_dspark_block(&slot, &last, &anchor, 1, K, &sp, 0.0, draft, &err, conf)) DIE("draft: %s", err.c_str());
+        };
+        auto observe = [&](const ForwardOutput& f) {
+            Step st;
+            for (auto& x : f.sampled) { st.tok.push_back(x.token_id); st.score.push_back(x.best_score); }
+            st.draft.assign(draft, draft + K); st.conf.assign(conf, conf + K);
+            CU(cudaDeviceSynchronize());
+            std::vector<uint16_t> win(2 * size_t(ds41::kSwaWindow) * ds41::kHeadDim); // slots 0 and 1
+            for (int l = 0; l < ds41::kDsparkLayers; ++l) {
+                CU(cudaMemcpy(win.data(), rt.d_dspark_win_kv(l), win.size() * 2, cudaMemcpyDeviceToHost));
+                st.window = fnv(win.data(), win.size() * 2, st.window + 1);
+            }
+            return st;
         };
         do_draft();
         std::vector<Step> out;
@@ -174,6 +190,13 @@ struct Rig {
                 vp[m] = m < m0 ? base + m : base1 + m - m0;
                 vt[m] = m == 0 ? last : (m <= std::min(K, m0 - 1) ? draft[m - 1] : (vp[m] * 31 + m * 977) % 120000);
             }
+            const int ev = events.empty() ? kNone : events[i];
+            if (ev == kCancelBeforeVerify) { // the draft is thrown away while its seam prefetch may still run
+                prefill(0, 43, 5 + int(i));
+                base = 43; last = 21;
+                do_draft();
+                for (int m = 0; m < m0; ++m) { vp[m] = base + m; vt[m] = m == 0 ? last : (m <= K ? draft[m - 1] : (vp[m] * 31 + m * 977) % 120000); }
+            }
             spin_us(seam_plan_us);
             if (!rt.kv_pool().snapshot_slot_for_spec(0, m0 - 1, rt.stream()) ||
                 (m1 && !rt.kv_pool().snapshot_slot_for_spec(1, m1 - 1, rt.stream()))) DIE("snapshot");
@@ -181,6 +204,14 @@ struct Rig {
             fwd_t0 = Clock::now();
             if (!rt.forward_tokens(vs.data(), vt.data(), vp.data(), M, vsp.data(), &f, nullptr, nullptr, &err)) DIE("verify M=%d: %s", M, err.c_str());
             spin_us(seam_accept_us);
+            if (ev == kCancelAfterVerify) { // nothing is committed: the staged seed must not leak into the next request
+                prefill(0, 41, 9 + int(i));
+                base = 41; last = 33;
+                if (m1) prefill(1, 40, 3), base1 = 40;
+                do_draft();
+                if (state) out.push_back(observe(f));
+                continue;
+            }
             std::vector<int32_t> cr, cp, cs;
             auto finish = [&](int slot, int first, int b0, int n) {
                 if (!rt.commit_slot_tap_from_batch(slot, first + n - 1, &err) || !rt.kv_pool().truncate_slot(slot, b0 + n, rt.stream()))
@@ -194,19 +225,12 @@ struct Rig {
             if (m1) base1 += keep1;
             base += keep;
             last = f.sampled[keep - 1].token_id;
-            do_draft();
-            if (state) {
-                Step st;
-                for (auto& x : f.sampled) { st.tok.push_back(x.token_id); st.score.push_back(x.best_score); }
-                st.draft.assign(draft, draft + K); st.conf.assign(conf, conf + K);
-                CU(cudaDeviceSynchronize());
-                std::vector<uint16_t> win(2 * size_t(ds41::kSwaWindow) * ds41::kHeadDim); // slots 0 and 1
-                for (int l = 0; l < ds41::kDsparkLayers; ++l) {
-                    CU(cudaMemcpy(win.data(), rt.d_dspark_win_kv(l), win.size() * 2, cudaMemcpyDeviceToHost));
-                    st.window = fnv(win.data(), win.size() * 2, st.window + 1);
-                }
-                out.push_back(std::move(st));
+            if (ev == kFinishAndPark) { // the request ends here, is parked, and a follow-up restores it
+                SlotStateCheckpoint snap;
+                if (!rt.checkpoint_slot_state(0, snap, &err) || !rt.restore_slot_state(0, snap, &err)) DIE("park: %s", err.c_str());
             }
+            do_draft();
+            if (state) out.push_back(observe(f));
         }
         if (ms) { CU(cudaDeviceSynchronize()); *ms = us_since(t0) / 1000.0 / timed; }
         return out;
@@ -219,9 +243,17 @@ int main(int argc, char** argv) {
     int bad = 0;
     const bool bench = argc > 4 && !std::strcmp(argv[2], "bench");
     if (!bench) {
-    std::vector<int> rows, acc;
-    for (int i = 0; i < 48; ++i) { rows.push_back(1 + (i * 5) % 18); acc.push_back(1 + (i * 7) % std::min(rows.back(), 9)); }
-    const auto ref = rig.run(0u, rows, acc, true, nullptr);
+    // Every M = 1..16 with one row kept, about half, and all; then 17 and 18 (above the limit). The
+    // second half repeats it with a finish/park, a cancel after verify or a cancel before it every third step.
+    std::vector<int> rows, acc, events;
+    for (int half = 0; half < 2; ++half)
+        for (int M = 1; M <= 18; ++M)
+            for (int k = 0; k < 3; ++k) {
+                const int m0 = std::min(M, 9);
+                rows.push_back(M); acc.push_back(k == 0 ? 1 : (k == 1 ? (m0 + 1) / 2 : m0));
+                events.push_back(half && k == M % 3 ? 1 + (M / 2) % 3 : 0);
+            }
+    const auto ref = rig.run(0u, rows, acc, events, true, nullptr);
     int finite = 0;
     for (auto& s : ref) for (double v : s.score) finite += std::isfinite(v);
     std::printf("reference: %zu steps, %d finite scores, tokens of step 5:", ref.size(), finite);
@@ -231,14 +263,26 @@ int main(int argc, char** argv) {
     for (unsigned mask : {0u, 1u, 2u, 4u, 8u, 15u}) {
         for (double late : {0.0, 900.0}) {
             rig.host_gathers = 0; rig.l1_ready_us = late;
-            const auto got = rig.run(mask, rows, acc, true, nullptr);
+            const auto s0 = rig.rt.early_work_stats();
+            const auto got = rig.run(mask, rows, acc, events, true, nullptr);
             int diff = 0, first = -1, what = 0;
             for (size_t i = 0; i < ref.size(); ++i) if (const int d = got[i].diff(ref[i])) { if (!diff++) first = int(i); what |= d; }
-            int want = 0;
-            for (int M : rows) want += (mask & 1u) && M <= ds41::early_work::kMaxRows;
-            const bool path = rig.host_gathers == want;
-            std::printf("mask %2u, layer 1 rows at %4.0f us: %d of %zu steps differ%s, host gathers %d/%d %s\n", mask, late, diff, ref.size(),
-                        diff ? (" (first " + std::to_string(first) + ", fields " + std::to_string(what) + ")").c_str() : "", rig.host_gathers, want, (diff || !path) ? "FAIL" : "ok");
+            const auto& s1 = rig.rt.early_work_stats();
+            uint64_t l14 = 0, seeds = 0, commits = 0;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                const bool in = rows[i] <= ds41::early_work::kMaxRows;
+                l14 += (mask & 1u) && in;
+                seeds += (mask & 2u) && in && rows[i] >= 2;
+                commits += (mask & 2u) && in && rows[i] >= 2 && events[i] != kCancelAfterVerify;
+            }
+            const bool path = s1.l14 - s0.l14 >= l14 && s1.seeds - s0.seeds == seeds && s1.staged_commits - s0.staged_commits == commits &&
+                              ((s1.prefetches != s0.prefetches) == ((mask & 12u) != 0u)) && (rig.host_gathers != 0) == ((mask & 1u) != 0u);
+            std::printf("mask %2u, layer 1 rows at %4.0f us: %d of %zu steps differ%s | ran: L14 %llu/%llu, seeds %llu/%llu, staged commits %llu/%llu, prefetches %llu %s\n",
+                        mask, late, diff, ref.size(),
+                        diff ? (" (first " + std::to_string(first) + ", fields " + std::to_string(what) + ")").c_str() : "",
+                        (unsigned long long)(s1.l14 - s0.l14), (unsigned long long)l14, (unsigned long long)(s1.seeds - s0.seeds), (unsigned long long)seeds,
+                        (unsigned long long)(s1.staged_commits - s0.staged_commits), (unsigned long long)commits,
+                        (unsigned long long)(s1.prefetches - s0.prefetches), (diff || !path) ? "FAIL" : "ok");
             bad += diff != 0 || !path;
         }
     }
@@ -253,7 +297,7 @@ int main(int argc, char** argv) {
         for (int rep = 0; rep <= reps; ++rep)
             for (size_t k = 0; k < N; ++k) {
                 const size_t j = rep & 1 ? N - 1 - k : k;
-                double ms = 0; rig.run(masks[j], r, a, false, &ms);
+                double ms = 0; rig.run(masks[j], r, a, {}, false, &ms);
                 if (rep) v[j].push_back(ms); // rep 0 captures the graphs
             }
         for (auto& x : v) std::sort(x.begin(), x.end());
