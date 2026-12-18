@@ -22,6 +22,8 @@ The OpenAI Responses API, prompts equal to the official encoder, image conversat
 
 - **Profiled verify budget (`DS41_PROFILED_BUDGET`, default `0`):** picks the verify batch size with the most expected tokens per millisecond from a measured cost table. Off until it is validated on four nodes.
 
+- **Post-arrival L2 prefetch (`DS41_L2PF_WINDOWS` bit `16`; the default mask is now `31`):** in decode steps of 17 to 32 rows, the prefetch of the next layer's attention weights continues for up to 60&nbsp;µs after the MoE AllReduce has landed. Only prefetch hints are issued. On one GB10 with a simulated network it saves about 5.4&nbsp;µs per layer. `15` restores v0.7.9. After an idea from MiaAI-Lab (`fab1e46`).
+
 ### Single-Stream Decode
 
 - **Router selection (`DS41_ROUTER_SORT4`, default `1`)** uses integer keys and sorted groups of four, and the **Engram gate (`DS41_ENGRAM_GATE_FAST`, default `1`)** a precomputed weight product. Both select or compute the same values as the previous kernels in a bit-for-bit comparison on one GB10. `0` restores the previous kernel.

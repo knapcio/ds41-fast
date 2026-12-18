@@ -24,7 +24,7 @@ int g_fail = 0;
 using namespace ds41::l2pf_windows;
 
 void test_parse() {
-    // v0.7.9: unset/empty = all four windows; "0" = off.
+    // Unset/empty = every window; "0" = off.
     CHECK(kDefaultMask == kAll);
     CHECK(parse(nullptr) == kAll);
     CHECK(parse("") == kAll);
@@ -33,17 +33,19 @@ void test_parse() {
     CHECK(parse("2") == kAttnArGate);
     CHECK(parse("4") == kW3EvictNormal);
     CHECK(parse("8") == kW1Qkv);
-    CHECK(parse("15") == kAll);
+    CHECK(parse("15") == (kAll & ~kW1Post));  // the v0.7.9 default
+    CHECK(parse("16") == kW1Post);
+    CHECK(parse("31") == kAll);
     CHECK(parse("9") == (kAgWqb | kW1Qkv));
-    CHECK(parse("16") == 0u);      // out of range: off, not truncated
+    CHECK(parse("32") == 0u);      // out of range: off, not truncated
     CHECK(parse("-1") == 0u);
     CHECK(parse("1 ") == 0u);
     CHECK(parse("0x3") == 0u);
     CHECK(parse("on") == 0u);
     CHECK(parse("99999999999999999999") == 0u);  // no overflow wrap
     // recognised(): only malformed set values warn.
-    CHECK(recognised(nullptr) && recognised("") && recognised("0") && recognised("15") && recognised("9"));
-    CHECK(!recognised("16") && !recognised("on") && !recognised("1 ") && !recognised("-1") && !recognised("00x"));
+    CHECK(recognised(nullptr) && recognised("") && recognised("0") && recognised("31") && recognised("9"));
+    CHECK(!recognised("32") && !recognised("on") && !recognised("1 ") && !recognised("-1") && !recognised("00x"));
 }
 
 void test_gates() {
@@ -52,6 +54,8 @@ void test_gates() {
         CHECK(ag_wqb_on(kAll, M) == (M >= 1 && M <= kAgWqbMaxM));
         CHECK(attn_ar_gate_on(kAll, M) == (M >= 1 && M <= kAttnArMaxM));
         CHECK(w1_qkv_on(kAll, M) == (M >= 1 && M <= kW1QkvMaxM));
+        CHECK(w1_post_on(kAll, M) == (M >= 17 && M <= 32));
+        CHECK(!w1_post_on(0u, M) && !w1_post_on(kAll & ~kW1Post, M));
         // Bits are independent.
         CHECK(!ag_wqb_on(kAll & ~kAgWqb, M));
         CHECK(!attn_ar_gate_on(kAll & ~kAttnArGate, M));
@@ -179,6 +183,41 @@ void test_attn_l2pf_clamp() {
             }
 }
 
+// Bit 16: each warp stops wherever it was when the collective landed and the post-arrival
+// kernel resumes there. Every byte of both spans is hinted exactly once, whatever the cursors.
+void test_post_cursor() {
+    std::vector<uint8_t> a(1), b(1);
+    uint32_t rnd = 12345u;
+    for (uint64_t b0 : {uint64_t{0}, uint64_t{1}, uint64_t{4096}, uint64_t{28672}, uint64_t{28673}, uint64_t{1638400}}) {
+        for (uint64_t b1 : {uint64_t{0}, uint64_t{130}, uint64_t{8} << 20, (uint64_t{3} << 20) + 77}) {
+            PostSpans s{};
+            s.ptr[0] = b0 ? a.data() : nullptr; s.bytes[0] = b0;
+            s.ptr[1] = b1 ? b.data() : nullptr; s.bytes[1] = b1;
+            const uint32_t total = pf_total_iters(s);
+            CHECK((total == 0u) == (b0 + b1 == 0u));
+            std::vector<uint8_t> seen[2] = {std::vector<uint8_t>((b0 + 4095) / 4096), std::vector<uint8_t>((b1 + 4095) / 4096)};
+            uint64_t sum = 0;
+            for (uint32_t w = 0; w < kPfWarps; ++w) {
+                rnd = rnd * 1664525u + 1013904223u;
+                const uint32_t stop = total ? (rnd >> 8) % (total + 1) : 0u;  // this warp's cursor
+                for (int phase = 0; phase < 2; ++phase) {
+                    for (uint32_t k = phase ? stop : 0u; k < (phase ? total : stop); ++k) {
+                        const PfChunk c = pf_chunk(s, k, w);
+                        if (c.bytes == 0u) continue;
+                        CHECK(c.span == 0 || c.span == 1);
+                        CHECK(c.off % 4096 == 0 && c.off + c.bytes <= s.bytes[c.span] && c.bytes <= 4096u);
+                        CHECK(seen[c.span][c.off / 4096]++ == 0);
+                        sum += c.bytes;
+                    }
+                }
+            }
+            CHECK(sum == b0 + b1);
+            // Past the end (a stale cursor): nothing is issued, never out of bounds.
+            for (uint32_t w = 0; w < 8; ++w) CHECK(pf_chunk(s, total, w).bytes == 0u && pf_chunk(s, total + 1000u, w).bytes == 0u);
+        }
+    }
+}
+
 void test_env_cached() {
     // mask() is read once; it must agree with parse() of the process env.
     CHECK(mask() == parse(std::getenv("DS41_L2PF_WINDOWS")));
@@ -193,11 +232,12 @@ int main() {
     test_stale_skip();
     test_bulk_chunks();
     test_attn_l2pf_clamp();
+    test_post_cursor();
     test_env_cached();
     if (g_fail) {
         std::fprintf(stderr, "test_l2pf_windows_host: %d failure(s)\n", g_fail);
         return 1;
     }
-    std::puts("PASS DS41_L2PF_WINDOWS parser, gates, wq_b slice, W4 order, stale-skip fix, bulk chunks, W3 clamp");
+    std::puts("PASS DS41_L2PF_WINDOWS parser, gates, wq_b slice, W4 order, stale-skip fix, bulk chunks, W3 clamp, post cursor");
     return 0;
 }

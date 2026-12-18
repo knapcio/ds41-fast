@@ -977,6 +977,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         if ((p0 && b0 > 0u) || (p1 && b1 > 0u)) {
             comm_.set_next_l2_prefetch(p0, b0, p1, b1);
+            // Bit 16: go on after the arrival. Decode segments only (they join the stream at their end),
+            // and not into a layer that starts the next segment: that join would then be on the path.
+            if (comm_.set_next_l2_post && mhc_side_decode_scope_ && l2pf_windows::w1_post(M) &&
+                !is_engram_layer(next_lid)) {
+                comm_.set_next_l2_post(l2pf_windows::kPostBudgetNs);
+            }
         }
     };
 

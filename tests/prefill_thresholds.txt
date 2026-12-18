@@ -190,9 +190,13 @@
 1 ds41_engram_dedup.hpp: proj_m > kMaxEngramDedupChunk
 1 ds41_l2pf_windows.hpp: M <= kAgWqbMaxM
 1 ds41_l2pf_windows.hpp: M <= kAttnArMaxM
+1 ds41_l2pf_windows.hpp: M <= kW1PostMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1QkvMaxM
+1 ds41_l2pf_windows.hpp: M >= kW1PostMinM
 1 ds41_l2pf_windows.hpp: kAgWqbMaxM = 16
 1 ds41_l2pf_windows.hpp: kAttnArMaxM = 42
+1 ds41_l2pf_windows.hpp: kW1PostMaxM = 32
+1 ds41_l2pf_windows.hpp: kW1PostMinM = 17
 1 ds41_l2pf_windows.hpp: kW1QkvMaxM = 8
 1 ds41_prefill_cdfp16_gate.hpp: M >= 12288
 1 ds41_prefill_cdfp16_gate.hpp: rows <= 96

@@ -958,6 +958,14 @@ $(BUILD)/test_prefill_m_invariance_gpu: tests/test_prefill_m_invariance_gpu.cu t
 test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	./$< $(MINV_ARGS)
 
+
+.PHONY: test-l2pf-post-gpu
+$(BUILD)/test_l2pf_post_gpu: tests/test_l2pf_post_gpu.cu tests/mhc_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Itests $< -o $@
+
+test-l2pf-post-gpu: $(BUILD)/test_l2pf_post_gpu
+	./$<
+
 .PHONY: test-p41a-gpu
 $(BUILD)/test_p41a_ring_wait_gpu: tests/test_p41a_ring_wait_host.cpp tests/mhc_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -x cu -Xptxas=-v $< -o $@

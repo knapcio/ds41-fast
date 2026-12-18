@@ -1069,7 +1069,17 @@ public:
                         this->next_l2_pf_bytes0_ = bytes0;
                         this->next_l2_pf_ptr1_   = ptr1;
                         this->next_l2_pf_bytes1_ = bytes1;
+                        this->next_l2_post_ns_   = 0u;
                     };
+                    if (ds41::l2pf_windows::mask() & ds41::l2pf_windows::kW1Post) {
+                        if (this->ensure_l2_post_resources()) {
+                            hooks.set_next_l2_post = [this](uint32_t budget_ns) { this->next_l2_post_ns_ = budget_ns; };
+                            hooks.join_l2_post = [this](cudaStream_t stream) { this->join_l2_post(stream); };
+                        } else {
+                            std::fprintf(stderr, "[ds41] rank=%d WARNING: DS41_L2PF_WINDOWS bit 16: stream, event or "
+                                         "cursor setup failed; post-arrival prefetch off\n", rank_);
+                        }
+                    }
                 }
 #endif
                 if (world_size_ == 4) {
@@ -3271,6 +3281,7 @@ public:
         ring_pending_streams_[1] = nullptr;
         ring_pending_stream_count_ = 0u;
         ring_ops_pending_ = false;
+        release_l2_post_resources();
         if (d2h_stream_) {
             (void)cudaStreamSynchronize(d2h_stream_);
             (void)cudaStreamDestroy(d2h_stream_);
@@ -3895,6 +3906,61 @@ private:
                 sp_w2_overlap_enabled_ ? 1 : 0);
         }
         return true;
+    }
+
+    // DS41_L2PF_WINDOWS bit 16: own stream, so that nothing on the main, aux or mHC stream
+    // queues behind the post-arrival hints.
+    bool ensure_l2_post_resources() noexcept {
+        if (s_l2_post_) return true;
+        const bool ok =
+            cudaStreamCreateWithFlags(&s_l2_post_, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaEventCreateWithFlags(&ev_l2_post_fork_, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&ev_l2_post_join_, cudaEventDisableTiming) == cudaSuccess &&
+            cudaMalloc(&d_l2_post_cursor_, sizeof(ds41::l2pf_windows::PostCursor)) == cudaSuccess &&
+            cudaMemset(d_l2_post_cursor_, 0, sizeof(ds41::l2pf_windows::PostCursor)) == cudaSuccess;
+        if (!ok) {
+            release_l2_post_resources();
+            (void)cudaGetLastError();
+        }
+        return ok;
+    }
+    void release_l2_post_resources() noexcept {
+        if (s_l2_post_)        { (void)cudaStreamSynchronize(s_l2_post_); (void)cudaStreamDestroy(s_l2_post_); }
+        if (ev_l2_post_fork_)  (void)cudaEventDestroy(ev_l2_post_fork_);
+        if (ev_l2_post_join_)  (void)cudaEventDestroy(ev_l2_post_join_);
+        if (d_l2_post_cursor_) (void)cudaFree(d_l2_post_cursor_);
+        s_l2_post_ = nullptr;
+        ev_l2_post_fork_ = nullptr;
+        ev_l2_post_join_ = nullptr;
+        d_l2_post_cursor_ = nullptr;
+        l2_post_pending_ = false;
+    }
+    // Takes the one-shot budget. Empty spans mean: no post-arrival prefetch for this op.
+    ds41::l2pf_windows::PostSpans take_l2_post(const void* p0, size_t b0, const void* p1, size_t b1,
+                                               bool attach_pf, bool use_pdl, uint32_t& budget_ns) noexcept {
+        budget_ns = next_l2_post_ns_;
+        next_l2_post_ns_ = 0u;
+        ds41::l2pf_windows::PostSpans s{};
+        if (budget_ns == 0u || !attach_pf || use_pdl || !s_l2_post_) return s;
+        // Same clamp as the wait kernel's own spans.
+        s.ptr[0] = static_cast<const uint8_t*>(p0);
+        s.bytes[0] = p0 ? std::min<size_t>(b0, ds41::comm::kGpuDirectRingWaitL2PfMaxBytes) : 0u;
+        s.ptr[1] = static_cast<const uint8_t*>(p1);
+        s.bytes[1] = p1 ? std::min<size_t>(b1, ds41::comm::kGpuDirectRingWaitL2PfMaxBytes) : 0u;
+        return ds41::l2pf_windows::post_spans_ok(s) ? s : ds41::l2pf_windows::PostSpans{};
+    }
+    void fork_l2_post(const ds41::l2pf_windows::PostSpans& s, uint32_t budget_ns, cudaStream_t stream) noexcept {
+        (void)cudaEventRecord(ev_l2_post_fork_, stream);
+        (void)cudaStreamWaitEvent(s_l2_post_, ev_l2_post_fork_, 0);
+        ds41::l2pf_windows::launch_l2pf_post(s, d_l2_post_cursor_, budget_ns, s_l2_post_);
+        l2_post_pending_ = true;
+    }
+    // End of a decode segment (a capture must not end with an unjoined stream).
+    void join_l2_post(cudaStream_t stream) noexcept {
+        if (!l2_post_pending_) return;
+        (void)cudaEventRecord(ev_l2_post_join_, s_l2_post_);
+        (void)cudaStreamWaitEvent(stream, ev_l2_post_join_, 0);
+        l2_post_pending_ = false;
     }
 
     void quiesce_and_poison_ring() noexcept {
@@ -4912,11 +4978,20 @@ private:
             ar_overlap_fn = nullptr;
         }
 
-        ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
-            d_ctrl, d_ds, /*out_bf16=*/nullptr, d_out_f32, M, stream, 0ull,
-            /*use_pdl=*/(M <= ds41::pdl_epilogue::kPdlMaxM),
-            attach_pf ? pf_ptr0 : nullptr, attach_pf ? pf_bytes0 : 0u,
-            attach_pf ? pf_ptr1 : nullptr, attach_pf ? pf_bytes1 : 0u);
+        const bool use_pdl = M <= ds41::pdl_epilogue::kPdlMaxM;
+        uint32_t post_ns = 0u;
+        const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, use_pdl, post_ns);
+        if (ds41::l2pf_windows::pf_total_iters(post) > 0u) {
+            ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
+                d_ctrl, d_ds, /*out_bf16=*/nullptr, d_out_f32, M, stream, 0ull, /*use_pdl=*/false,
+                post.ptr[0], post.bytes[0], post.ptr[1], post.bytes[1], d_l2_post_cursor_,
+                [&] { fork_l2_post(post, post_ns, stream); });
+        } else {
+            ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
+                d_ctrl, d_ds, /*out_bf16=*/nullptr, d_out_f32, M, stream, 0ull, use_pdl,
+                attach_pf ? pf_ptr0 : nullptr, attach_pf ? pf_bytes0 : 0u,
+                attach_pf ? pf_ptr1 : nullptr, attach_pf ? pf_bytes1 : 0u);
+        }
         record_ring_pending_stream(stream);
         return cudaGetLastError() == cudaSuccess;
     }
@@ -4981,12 +5056,20 @@ private:
         }
 
         const bool use_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
+        uint32_t post_ns = 0u;
+        const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, use_pdl, post_ns);
         const unsigned int wait_thr = attach_pf ? 256u : 32u;
         if (use_pdl) {
             ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
                 dim3(1u), dim3(wait_thr), 0u, stream,
                 ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
-                d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+                d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1,
+                static_cast<ds41::l2pf_windows::PostCursor*>(nullptr));
+        } else if (ds41::l2pf_windows::pf_total_iters(post) > 0u) {
+            ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<false><<<1u, 256u, 0u, stream>>>(
+                d_ctrl, d_ds, 0ull, 40000000u, post.ptr[0], post.bytes[0], post.ptr[1], post.bytes[1],
+                d_l2_post_cursor_);
+            fork_l2_post(post, post_ns, stream);
         } else {
             ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<false><<<1u, wait_thr, 0u, stream>>>(
                 d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
@@ -7542,6 +7625,12 @@ private:
     size_t                             next_l2_pf_bytes0_       = 0u;
     const void*                        next_l2_pf_ptr1_         = nullptr;
     size_t                             next_l2_pf_bytes1_       = 0u;
+    uint32_t                           next_l2_post_ns_         = 0u;
+    cudaStream_t                       s_l2_post_               = nullptr;
+    cudaEvent_t                        ev_l2_post_fork_         = nullptr;
+    cudaEvent_t                        ev_l2_post_join_         = nullptr;
+    ds41::l2pf_windows::PostCursor*    d_l2_post_cursor_        = nullptr;
+    bool                               l2_post_pending_         = false;
     std::function<void(cudaStream_t)>  next_ar_overlap_fn_{};
     cudaStream_t                       main_stream_             = nullptr;
     bool                               sp_prefill_enabled_      = true;
