@@ -251,7 +251,11 @@ __device__ __forceinline__ void dev_p21b_discard_l2_128b(void* ptr) {
 //   - Fused Warp-16 Sinkhorn-20 in dead `smA_u4` (0-ULP bit-exact, zero separate kernel launch!).
 //   - 100% 0-ULP bit-exact and 100% BINV=1!
 // ============================================================================
-template <int MODE, bool DEFER_FFN_NORM = false>
+//
+// GLP_SUB (MODE 0 only): `attn_sub_bf16` holds unprojected o_proj rows. Each element gets the GLP
+// projection `bf16_rn(fma(glp_sub_scale[m], glp_dir[h], x))` on load (a zero scale keeps the bits), which
+// equals projecting the rows in place first.
+template <int MODE, bool DEFER_FFN_NORM = false, bool GLP_SUB = false>
 __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
     __nv_bfloat16* h4_inout,                         // [M, 4, H] (read-only in MODE 0/2; in-place RW in MODE 1)
     const __nv_bfloat16* __restrict__ attn_sub_bf16, // [M, H] (MODE 0/1)
@@ -277,9 +281,12 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
     int M, int H, float eps, int write_x_norm, bool x_norm_evict_last,
     int ffn_band_cols = 0, int ffn_band_row_stride = 0,
     int ag_row_bytes = ds41::prefill_p21b::kMoeAgRowBytes,
-    float* __restrict__ ffn_inv_rms = nullptr
+    float* __restrict__ ffn_inv_rms = nullptr,
+    const float* __restrict__ glp_dir = nullptr,
+    const float* __restrict__ glp_sub_scale = nullptr
 ) {
     static_assert(!DEFER_FFN_NORM || MODE == 0);
+    static_assert(!GLP_SUB || MODE == 0);
     constexpr int M_TILE = 16;
     constexpr int K_STEP = 64;
 
@@ -367,6 +374,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
 
         const float pm0 = sm_pm[row_u][0], pm1 = sm_pm[row_u][1];
         const float pm2 = sm_pm[row_u][2], pm3 = sm_pm[row_u][3];
+        const float glp_scale = (GLP_SUB && gm_u < M) ? __ldg(glp_sub_scale + gm_u) : 0.0f;
         const size_t h4_base_u = static_cast<size_t>(gm_u) * 4 * H;
         const size_t x_base_u  = static_cast<size_t>(gm_u) * H;
         const size_t x_tmp_base_u = use_scratch ? scratch_x_base_u : x_base_u;
@@ -519,6 +527,18 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
                             s2[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a2[k]));
                             s3[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a3[k]));
                             sub[k] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&aa[k]));
+                        }
+                        if constexpr (GLP_SUB) {
+                            if (glp_scale != 0.0f) {
+                                const float4 dl = __ldg(reinterpret_cast<const float4*>(glp_dir + col));
+                                const float4 dh = __ldg(reinterpret_cast<const float4*>(glp_dir + col + 4));
+                                const float2 dp[4] = {{dl.x, dl.y}, {dl.z, dl.w}, {dh.x, dh.y}, {dh.z, dh.w}};
+                                #pragma unroll
+                                for (int k = 0; k < 4; ++k) {
+                                    sub[k] = __bfloat1622float2(__floats2bfloat162_rn(
+                                        __fmaf_rn(glp_scale, dp[k].x, sub[k].x), __fmaf_rn(glp_scale, dp[k].y, sub[k].y)));
+                                }
+                            }
                         }
                     }
 

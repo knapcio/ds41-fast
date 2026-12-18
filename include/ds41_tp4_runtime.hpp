@@ -2664,6 +2664,7 @@ private:
     std::array<uint8_t, kNumLayers> glp_layer_mask_{};
     float* d_glp_dirs_ = nullptr; // [kNumLayers, kHiddenSize] FP32 unit directions when active
     double* d_glp_rsqrt_part_ = nullptr; // DS41_GLP_FUSED only: [kMhcSplitScratchMaxM, 8] FP64 partials inside d_glp_dirs_
+    float* d_glp_oproj_scale_ = nullptr; // ping-pong GLP only: [max_batch_tokens + 4] o_proj coefficients inside d_glp_dirs_
     size_t glp_device_bytes_ = 0u;
 
     // Official 128-token DSpark SWA KV cache (`window_kv_cache[m][slot, 128, 512]` BF16) + seeding scratch
