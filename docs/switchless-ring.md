@@ -78,14 +78,27 @@ These GPU fast paths stay active:
 
 ## Cable and address plan
 
-Use both QSFP ports on each Spark and four 200G QSFP DAC cables. Connect each right port to the next rank's left port, with one RoCE subnet per cable. These RFC 5737 addresses are examples only:
+Use both QSFP ports on each Spark and four 200G QSFP DAC cables. Port 0 goes to the next rank, port 1 to the previous one.
 
-| Link | Subnet | Right endpoint | Left endpoint |
-| :--- | :--- | :--- | :--- |
-| 0&nbsp;↔&nbsp;1 | `192.0.2.0/30` | Rank&nbsp;0&nbsp;·&nbsp;`192.0.2.1` | Rank&nbsp;1&nbsp;·&nbsp;`192.0.2.2` |
-| 1&nbsp;↔&nbsp;2 | `192.0.2.4/30` | Rank&nbsp;1&nbsp;·&nbsp;`192.0.2.5` | Rank&nbsp;2&nbsp;·&nbsp;`192.0.2.6` |
-| 2&nbsp;↔&nbsp;3 | `192.0.2.8/30` | Rank&nbsp;2&nbsp;·&nbsp;`192.0.2.9` | Rank&nbsp;3&nbsp;·&nbsp;`192.0.2.10` |
-| 3&nbsp;↔&nbsp;0 | `192.0.2.12/30` | Rank&nbsp;3&nbsp;·&nbsp;`192.0.2.13` | Rank&nbsp;0&nbsp;·&nbsp;`192.0.2.14` |
+**Every cable needs two subnets.** Each QSFP port shows up as two network devices, because it sits on two PCIe links (`rocep1s0f0` and `roceP2p1s0f0` on port 0, `rocep1s0f1` and `roceP2p1s0f1` on port 1). One of them carries only about half of the 200G, so give both an address and list both in the map. These example addresses follow the `dgx-spark-networking` scheme; the last number is the rank plus one:
+
+| Cable | First device pair (`rocep1s0f0` → `rocep1s0f1`) | Second device pair (`roceP2p1s0f0` → `roceP2p1s0f1`) |
+| :--- | :--- | :--- |
+| Rank 0 → 1 | `10.12.1.1` → `10.12.1.2` | `10.12.2.1` → `10.12.2.2` |
+| Rank 1 → 2 | `10.23.1.2` → `10.23.1.3` | `10.23.2.2` → `10.23.2.3` |
+| Rank 2 → 3 | `10.34.1.3` → `10.34.1.4` | `10.34.2.3` → `10.34.2.4` |
+| Rank 3 → 0 | `10.14.1.4` → `10.14.1.1` | `10.14.2.4` → `10.14.2.1` |
+
+All are `/24` networks with MTU 9000 and no IPv6. The matching map entries for rank 0:
+
+```json
+"roce_peer_hcas": {"1": ["rocep1s0f0", "roceP2p1s0f0"],
+                   "3": ["rocep1s0f1", "roceP2p1s0f1"]},
+"roce_subnets": {"rocep1s0f0": "10.12.1.0/24", "roceP2p1s0f0": "10.12.2.0/24",
+                 "rocep1s0f1": "10.14.1.0/24", "roceP2p1s0f1": "10.14.2.0/24"}
+```
+
+The other ranks follow the same pattern. `sparknet topology discover` writes the whole map for you, and `sparknet topology validate` checks it. See the [topology guide](https://github.com/christopherowen/dgx-spark-networking/blob/main/docs/topology.md).
 
 ## Verify
 

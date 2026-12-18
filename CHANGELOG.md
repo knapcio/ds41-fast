@@ -90,6 +90,7 @@ The gain is close to the run-to-run spread: in one of the three windows Python w
 
 ### Documentation
 
+- [Switchless ring](docs/switchless-ring.md#cable-and-address-plan): the address plan was wrong. Each cable needs **two** subnets, one per PCIe function of the port. With the old plan, only one function per port had an address, which is about half of the link rate. If you set up a ring from it, please check yours.
 - **Builds behind the README figures:** the concurrency, long-context, prefix-caching and prefix-resume tables were measured on the final v0.7.9 build. The single-stream `speedbench` table, `sparkDash` prefill, RealMark, qeval and the live checks come from a release candidate without the Engram fix, the prefix-cache changes, the two concurrency defaults and early decode work. Early decode work adds about 1% to a single stream, so the candidate's single-stream figures should be slightly low.
 - The README's 16K and 64K decode figures are now the mean of 3 documents. Before, they came from one document, measured with v0.6.0 (99.0 and 100.1&nbsp;tok/s). On that same document v0.7.9 gives 97.0 and 107.7&nbsp;tok/s.
 - [quality.md](docs/quality.md#2-reference-parity) now states that sparse-attention index scores are ranked in FP32, while the official `inference/model.py` ranks them in BF16. The engine has not changed here.
