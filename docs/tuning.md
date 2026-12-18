@@ -117,7 +117,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
-| `DS41_BATCH_INVARIANT_EXACT` | `1` | `0-ULP` batch-invariant execution (`BINV=1`). Set `0` only for non-BINV experiments. |
+| `DS41_BATCH_INVARIANT_EXACT` | `1` | `0-ULP` batch-invariant execution (`BINV=1`). Set `0` only for non-BINV experiments. Prefix resume needs `1`: with `0`, short follow-up turns and edited prompts are prefilled cold. |
 | `DS41_KV_PACKED_ONLY` | `1` | Native packed FP4 KV pool without duplicate BF16 shadows. Set `0` to allocate BF16 shadows. |
 | `DS41_CDFP16_RS` | `0` | Certified CDFP-16 ReduceScatter codec (opt-in `1`; raw FP32 RS is faster on 200G switch). |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | Piggyback CDFP-16 W2 Direct-MR codec (opt-in `1`). |
@@ -128,7 +128,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PP_GLP` | `0` | `1` uses ping-pong prefill with an active `hc_fold_pre_engram` vector. Off: single-batch prefill for steered ranges, as before. Changes rounding of GLP-on outputs, not the GLP arithmetic; no effect without GLP or at alpha 0. Part of the startup agreement. See [glp.md](glp.md) |
 | `DS41_PREFIX_RESUME` | `2` | Set `0` to disable. With `DS41_PREFIX_PARK=1` (default): a prompt that shares a long prefix with a parked sequence but diverges before its checkpoints resumes from the parked compressed KV in a new slot and recomputes everything from a replay start before the divergence. `1` replays whole cold-prefill chunks (the replay runs the same chunks as a cold prefill). `2` (experimental) starts later: at least about 5.1K rows before the prompt end, and more when the divergence is earlier or the first chunk must be lengthened to keep the same kernel dispatch class as a cold prefill. The donor stays parked, an exact checkpoint hit always wins, and any request without an eligible plan (or whose admission vote fails on any rank) takes the `0` path. Set it identically on all ranks (checked at startup). |
 | `DS41_PREFIX_SHARE` | `1` | Set `0` to disable. A checkpoint hit on a parked conversation runs in a new slot that shares the parked pages (whole pages shared, the partial last page and the checkpoint snapshot copied), so the parked conversation stays available for concurrent requests, side requests and retries. The new slot holds byte for byte what the old consuming adoption left in the parked slot. Resident (zero-copy) finish checkpoints, a full slot table or KV budget fall back to the consuming adoption. Set it identically on all ranks (checked at startup). |
-| `DS41_PREFIX_CLASS_MIN_M` | unset (`4096`) | Debug. Minimum chunk rows for a checkpoint continuation or a resume lead-in. A value below 4096 can change outputs; use it only to reproduce a mismatch. |
+| `DS41_PREFIX_CLASS_MIN_M` | unset (`4096`) | Debug. Minimum chunk rows for a checkpoint continuation or a resume lead-in. **A value below 4096 gives up exactness:** a cached conversation can then produce other output than a cold prefill. Use it only to reproduce a mismatch. |
 | `DS41_PREFIX_DIGEST` | `0` | Debug. `1` prints hashes of the slot state at every prompt end on every rank (`prefix_digest` log lines), also with `DS41_PREFIX_PARK=0`. Compare two boots to tell a prefill difference from a decode difference. Adds tens of milliseconds per prompt; set it identically on all ranks. |
 | `DS41_PREFIX_XMODAL` | `1` | Set `0` to prefill image requests cold and leave nothing cached after them, as before. With `1` (and `--vision`) text and image prompts reuse each other's prefix up to the first differing image; see [vision.md](vision.md#prefix-reuse-and-feature-cache). Rank 0 only. |
 | `DS41_VISION_CACHE_MIB` | `256` | RAM on rank 0 for encoded image features (10&nbsp;KiB per image token, 1.8–10&nbsp;MiB per image). `0` = off, maximum 4096. |
@@ -215,6 +215,10 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PP_M1_P24B` | `1` | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`). Set `0` to disable. |
 | `DS41_PP_W1W3_P43A` | `1` | Mix single-tile and multi-tile experts in W1/W3 prefill waves for `4096 <= M <= 16384` by default. Mixing at `3584 <= M < 4096` requires `DS41_PREFILL_MOE_TMA_W1W3=1` and `DS41_W1W3_P24D=1`. These overrides lower the TMA and P24D thresholds to `129` for all eligible prefills. Set `DS41_PP_W1W3_P43A=0` to disable mixing. |
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
+| `DS41_PREFILL_MHC_PIPE` | `1` | Read-ahead and FP64-light prefill mHC kernels (P21B). Same output bits. Set `0` for the previous kernels. |
+| `DS41_PP_P39E_ROUTER` | `1` | Four-row top-6 router blocks in the packed ping-pong encoder path. Same output bits. Set `0` for one row per block. |
+| `DS41_ENGRAM_GATE_PREFILL` | `1` | Faster Engram gate kernel (all but the prestaged decode-graph path). Same output bits. Set `0` for the previous kernel. |
+| `DS41_RING_WIDE_COPY` | `2` | Bulk byte AllGather copies: `0` one load in flight per thread, `1` eight, `2` also unpacks each peer as its phase lands. Copies the same bytes, so ranks need not agree. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
 
 ### Layer-Sliced Prefill (experimental, default off)

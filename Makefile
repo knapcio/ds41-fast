@@ -947,6 +947,17 @@ $(BUILD)/test_numeric_quarantine_gpu: tests/test_numeric_quarantine_gpu.cu $(QUA
 test-numeric-quarantine-gpu: $(BUILD)/test_numeric_quarantine_gpu
 	./$<
 
+# Four in-process ranks with synthetic weights; needs a GB10 with about 95 GB of free memory.
+# MINV_ARGS, MINV_PACK, MINV_TOKENS and MINV_GLP are described in the test.
+.PHONY: test-prefill-m-invariance-gpu
+MINV_ARGS ?= 26166,30243 24097,-20992,26166,30243
+MINV_OBJS := $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o
+$(BUILD)/test_prefill_m_invariance_gpu: tests/test_prefill_m_invariance_gpu.cu tests/test_p24b_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Itests $< $(MINV_OBJS) -lpthread -ldl -o $@
+
+test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu
+	./$< $(MINV_ARGS)
+
 .PHONY: test-p41a-gpu
 $(BUILD)/test_p41a_ring_wait_gpu: tests/test_p41a_ring_wait_host.cpp tests/mhc_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -x cu -Xptxas=-v $< -o $@
@@ -1035,6 +1046,18 @@ $(BUILD)/test_p42d_ced_tp4: tests/test_p24b_ced_tail_gpu.cu $(LIB_CUDA_OBJS) $(L
 
 test-p42d-tp4: $(BUILD)/test_p42d_ced_tp4
 	./$< --p42d
+
+.PHONY: test-pf-glue-gpu bench-pf-glue-gpu
+$(BUILD)/bench_pf_glue_gpu: tests/bench_pf_glue_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+$(BUILD)/test_ring_wide_copy_gpu: tests/test_ring_wide_copy_gpu.cu src/gpu_direct_ring.cpp $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+test-pf-glue-gpu: $(BUILD)/bench_pf_glue_gpu $(BUILD)/test_ring_wide_copy_gpu
+	./$(BUILD)/bench_pf_glue_gpu eq
+	./$(BUILD)/test_ring_wide_copy_gpu
+bench-pf-glue-gpu: $(BUILD)/bench_pf_glue_gpu $(BUILD)/test_ring_wide_copy_gpu
+	./$(BUILD)/bench_pf_glue_gpu
+	./$(BUILD)/test_ring_wide_copy_gpu bench
 
 .PHONY: test-p41h-gpu
 $(BUILD)/test_p41h_prefill_18k_gpu: tests/test_p41h_prefill_18k_gpu.cu tests/w2_gpu_fixture.cuh tests/prefill_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)

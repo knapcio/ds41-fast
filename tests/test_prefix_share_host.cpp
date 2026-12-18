@@ -308,7 +308,7 @@ static void test_fuzz_shared_pages() {
 }
 
 // ---------------------------------------------------------------------------
-// Review fixes (2026-12-18)
+// Safe adoption, eviction order and memory caps
 // ---------------------------------------------------------------------------
 
 // P1: a consuming adoption may only truncate into pages nobody else holds.

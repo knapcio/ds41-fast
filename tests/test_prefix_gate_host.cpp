@@ -1,11 +1,11 @@
 // tests/test_prefix_gate_host.cpp — checkpoint exactness gate (ds41::prefix_resume::checkpoint_gate)
 // and the gated checkpoint search (ParkedSlotPrefixManager::find_longest_match_if).
 //
-// TP4 w42 (2026-12-18): a checkpoint continuation of 42-48 rows diverged from DS41_PREFIX_PARK=0 in
+// On four nodes, a checkpoint continuation of 42-48 rows diverged from DS41_PREFIX_PARK=0 in
 // 20/24 cases (BINV small-M kernels vs the cold run's larger chunk); every continuation > 1,024
-// rows matched. TP4 w45: a 4,077-row continuation diverged too (several
-// kernels switch at 4,096 rows). The gate admits a checkpoint only where the level-2 resume rule
-// holds; the cases below are the w42 and w45 shapes plus the class boundaries and a fuzz against
+// rows matched. A 4,077-row continuation diverged too (cause: the Engram
+// dedup bug, test_engram_sp_dedup_host). The gate admits a checkpoint only where the level-2 resume rule
+// holds; the cases below are the shapes of those runs plus the class boundaries and a fuzz against
 // a row-level chunk-class model.
 #include "ds41_prefix_resume.hpp"
 #include "ds41_spec.hpp"
@@ -38,7 +38,7 @@ static pr::Provenance cold_prov(int32_t P) {
     return pv;
 }
 
-static void test_w42_shapes() {
+static void test_short_continuation_shapes() {
     // side_request/side: cold-parked main_turn1 (80193 = 4C + 14657), side request +48 rows.
     REQUIRE(cold_prov(80193).relaxed_end == 80193);
     REQUIRE(pr::checkpoint_gate(0, 80193, 80241, C, cold_prov(80193)).verdict == G::kContinuationClass);
@@ -65,9 +65,9 @@ static void test_w42_shapes() {
     REQUIRE(pr::checkpoint_gate(1, 40061, 40061, C, cold_prov(30000)).verdict == G::kNotPromptEnd);
 }
 
-// TP4 w45/w46 growth_edit: cold-parked 22,058 rows, turn 3 +4,108 rows (matched), turn 4 +4,077
+// Growing conversation, four-node shape: cold-parked 22,058 rows, turn 3 +4,108 rows (matched), turn 4 +4,077
 // rows on the checkpoint of that resumed slot (diverged at T=0 in both arms).
-static void test_w45_shapes() {
+static void test_growing_conversation_shapes() {
     pr::Provenance pv = cold_prov(22058);
     const auto t3 = pr::checkpoint_gate(0, 22058, 26166, C, pv);
     REQUIRE(t3.allowed() && t3.first_chunk == 4108);
@@ -194,9 +194,9 @@ static void test_gated_search() {
     REQUIRE(!none.found && rejected.hit_len == 60300);
 }
 
-// What the redirected w42 requests do instead: a level-2 resume from the same parked slot (lcp at
+// What the redirected short continuations do instead: a level-2 resume from the same parked slot (lcp at
 // the old prompt end), or a cold prefill when no plan exists.
-static void test_w42_redirects_resolve() {
+static void test_short_continuation_redirects() {
     struct Case { const char* name; int32_t hit; int32_t P; bool expect_resume; };
     const Case cases[] = {
         {"side_request/side", 80193, 80241, true},
@@ -227,12 +227,12 @@ static void test_w42_redirects_resolve() {
 }
 
 int main() {
-    test_w42_shapes();
-    test_w45_shapes();
+    test_short_continuation_shapes();
+    test_growing_conversation_shapes();
     test_class_boundaries();
     test_gate_fuzz();
     test_gated_search();
-    test_w42_redirects_resolve();
+    test_short_continuation_redirects();
     std::printf("test_prefix_gate_host: OK\n");
     return 0;
 }

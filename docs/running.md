@@ -4,7 +4,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 - **New install:** follow [From Hugging Face to the first request](#from-hugging-face-to-the-first-request).
 - **Already on v0.6.0 or v0.7.x:** follow [Upgrading from v0.6.0 or v0.7.x](#upgrading-from-v060-or-v07x).
-- **Multi-turn coding agents:** turn on [prefix caching](#multi-turn-prefix-caching).
+- **Multi-turn coding agents:** [prefix caching](#multi-turn-prefix-caching) is on by default.
 - **Vision or steering:** see [Opt-in features](#opt-in-features).
 
 ## Verified NVIDIA DGX Spark stack
@@ -23,10 +23,12 @@ The default transport uses a **200G RoCE switch** for the full mesh of six rank 
 
 ## Upgrading from v0.6.0 or v0.7.x
 
-**No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change. Deploy both together, because the frontend rejects a library with a different ABI version.
+**No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
+
+**Always update both files together, on all four nodes.** Nothing checks that the two match each other: a `ds41-serve` from v0.7.8 starts with the v0.7.9 library without any warning, but then has no SSE keepalive and reports no cached tokens. The launcher only compares each file across the four nodes.
 
 1. Stop the cluster: `scripts/cluster_4x_stop.sh --config cluster.conf`
-2. Check out v0.7.7 and run the [build step](#1-build-on-gb10) on rank 0.
+2. Check out v0.7.9 and run the [build step](#1-build-on-gb10) on rank 0.
 3. Copy both files to the workers and relaunch:
 
 ```bash
@@ -188,7 +190,7 @@ A cached prefix is reused only where every recomputed row runs in the same kerne
 
 - **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed.
 - **A continuation after a checkpoint** needs at least 4,096 rows in every chunk. The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
-- **Anything else**, for example a short follow-up turn, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill.
+- **Anything else**, for example a short follow-up turn, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
 
 Until v0.7.8, a continuation of at most 1,024 rows ran the small-batch kernels and could differ from a cold prefill.
 
