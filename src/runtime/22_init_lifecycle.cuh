@@ -582,6 +582,8 @@ bool Ds41Tp4Runtime::init(
     // joined by event before the AR epilogue. Nothing is created when off.
     mhc_side_mode_       = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
     mhc_core_fork_task_  = nullptr;
+    mhc_side_decode_scope_ = false;
+    mhc_side_prefill_      = false;
     {
         const auto mode = ds41::mhc_behind_ar::env_mhc_side_stream();
         if (mhc_behind_ar_ && mode != ds41::mhc_behind_ar::MhcSideStreamMode::kOff) {
@@ -599,8 +601,11 @@ bool Ds41Tp4Runtime::init(
                 return false;
             }
             mhc_side_mode_ = mode;
-            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=%d (deferred mHC on a %s-priority stream)\n",
-                         weights_->rank(), static_cast<int>(mode), low ? "low" : "high");
+            mhc_side_prefill_ = ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(
+                std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"));
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=%d (deferred mHC on a %s-priority stream, %s)\n",
+                         weights_->rank(), static_cast<int>(mode), low ? "low" : "high",
+                         mhc_side_prefill_ ? "decode+prefill" : "decode only");
         }
     }
     if (!mhc_onthefly_fp32_ && (H & 63) == 0) {

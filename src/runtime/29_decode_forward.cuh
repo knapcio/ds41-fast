@@ -53,6 +53,13 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
             return false;
     }
 
+    // DS41_MHC_SIDE_STREAM is decode-only: mark the layer loop below as decode.
+    struct MhcSideDecodeScope {
+        bool& flag;
+        explicit MhcSideDecodeScope(bool& f) : flag(f) { flag = true; }
+        ~MhcSideDecodeScope() { flag = false; }
+    } mhc_side_decode_scope{mhc_side_decode_scope_};
+
     auto rejoin_aux_stream = [&]() noexcept {
         if (aux_stream_used_ && s_aux_ != nullptr) {
             cudaEventRecord(ev_aux_idle_, s_aux_);

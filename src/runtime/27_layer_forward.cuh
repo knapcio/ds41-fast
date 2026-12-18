@@ -357,7 +357,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     namespace mbar = ds41::mhc_behind_ar;
     auto arm_mhc_task = [&](mbar::DeferredMhcTask<cudaStream_t>& task, cudaEvent_t ev_join, bool side, bool at_core,
                             std::function<void(cudaStream_t)> fn) {
-        if (!side || s_mhc_ == nullptr || ev_mhc_fork_ == nullptr || ev_join == nullptr) {
+        if (!side || !(mhc_side_decode_scope_ || mhc_side_prefill_) ||
+            s_mhc_ == nullptr || ev_mhc_fork_ == nullptr || ev_join == nullptr) {
             task.arm(std::move(fn));
             return;
         }

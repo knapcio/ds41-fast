@@ -35,6 +35,7 @@ constexpr int kWidth = 4 * kHiddenSize;      // 20480
 constexpr int kWsize = kWidth * 24;          // floats per hc_fn
 constexpr int kPerRow = 24;                  // 4 pre + 4 post + 16 comb
 constexpr int kWorkKernels = 4;
+constexpr int kRowsCap = 128;                // prefill-shaped runs use M up to 128
 
 __global__ void work_read_kernel(const uint4* __restrict__ p, size_t n, float* __restrict__ sink) {
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
@@ -107,15 +108,15 @@ const char* name(Variant v) {
 struct Ctx {
     cudaStream_t main{}, side_hi{}, side_lo{};
     cudaEvent_t ev_fork{}, ev_join{};
-    Buf<__nv_bfloat16> input{8 * static_cast<size_t>(kWidth)};
+    Buf<__nv_bfloat16> input{kRowsCap * static_cast<size_t>(kWidth)};
     Buf<float> bank{static_cast<size_t>(kSub) * kWsize};
-    Buf<float> scale{3}, bias{24}, rsqrt{8};
+    Buf<float> scale{3}, bias{24}, rsqrt{kRowsCap};
     Buf<float> split{static_cast<size_t>(mhc_behind_ar::kMhcSplitScratchElems)};
-    Buf<float> pre{8 * 4}, post{8 * 4}, comb{8 * 16};
+    Buf<float> pre{kRowsCap * 4}, post{kRowsCap * 4}, comb{kRowsCap * 16};
     Buf<uint32_t> counter{32};
     Buf<unsigned long long> t0{1};
     Buf<float> sink{4096};
-    Buf<float> out{static_cast<size_t>(kSub) * 8 * kPerRow};
+    Buf<float> out{static_cast<size_t>(kSub) * kRowsCap * kPerRow};
     size_t work_u4 = 0;  // uint4 per work kernel
     Buf<uint4> work;
     explicit Ctx(size_t work_bytes_total) : work{work_bytes_total / sizeof(uint4)} {}
@@ -132,20 +133,30 @@ __global__ void gap_kernel(unsigned long long ns) {
 }
 
 void build(Ctx& c, Variant v, int m, unsigned long long t_ar_ns, size_t work_pool_u4, cudaGraphExec_t* exec,
-           unsigned long long gap_ns) {
+           unsigned long long gap_ns, bool capture = true) {
     cudaStream_t side = v == Variant::SideLo ? c.side_lo : c.side_hi;
     const bool forked = v == Variant::SideHi || v == Variant::SideHiNodePrio || v == Variant::SideLo ||
                         v == Variant::SideAtGap;
     const bool fork_late = v == Variant::SideAtGap;  // fork right before the latency-only gap
     cudaGraph_t g{};
-    CHECK_CUDA(cudaStreamBeginCapture(c.main, cudaStreamCaptureModeThreadLocal));
+    if (capture) CHECK_CUDA(cudaStreamBeginCapture(c.main, cudaStreamCaptureModeThreadLocal));
     size_t woff = 0;
     for (int l = 0; l < kSub; ++l) {
-        auto proj = [&](cudaStream_t s) {
-            rt_mhc_project_hilo_tc_split40_kernel<1, true, true><<<dim3(3, 1, 40), 128, 0, s>>>(
-                c.input.p, c.bank.p + static_cast<size_t>(l) * kWsize, c.split.p, m, kHiddenSize,
-                c.counter.p, c.rsqrt.p, c.scale.p, pack::DTYPE_F32, c.bias.p, pack::DTYPE_F32,
-                c.pre.p, c.post.p, c.comb.p);
+        auto proj = [&](cudaStream_t s) {  // same kernel choice as launch_mhc_proj_smallm_split (BINV=1)
+            const float* wl = c.bank.p + static_cast<size_t>(l) * kWsize;
+            if (m <= 8) {
+                rt_mhc_project_hilo_tc_split40_kernel<1, true, true><<<dim3(3, 1, 40), 128, 0, s>>>(
+                    c.input.p, wl, c.split.p, m, kHiddenSize, c.counter.p, c.rsqrt.p, c.scale.p, pack::DTYPE_F32,
+                    c.bias.p, pack::DTYPE_F32, c.pre.p, c.post.p, c.comb.p);
+            } else if (m <= 96) {
+                rt_mhc_project_hilo_tc_split40_kernel<6, true><<<dim3(3, 1, 40), 192, 0, s>>>(
+                    c.input.p, wl, c.split.p, m, kHiddenSize, c.counter.p, c.rsqrt.p, c.scale.p, pack::DTYPE_F32,
+                    c.bias.p, pack::DTYPE_F32, c.pre.p, c.post.p, c.comb.p);
+            } else {
+                rt_mhc_project_hilo_tc_split40_kernel<8, true><<<dim3(3, 1, 40), 256, 0, s>>>(
+                    c.input.p, wl, c.split.p, m, kHiddenSize, c.counter.p, c.rsqrt.p, c.scale.p, pack::DTYPE_F32,
+                    c.bias.p, pack::DTYPE_F32, c.pre.p, c.post.p, c.comb.p);
+            }
         };
         auto fork = [&]() {
             CHECK_CUDA(cudaEventRecord(c.ev_fork, c.main));
@@ -165,9 +176,11 @@ void build(Ctx& c, Variant v, int m, unsigned long long t_ar_ns, size_t work_poo
         if (v == Variant::Serial) proj(c.main);
         if (forked) CHECK_CUDA(cudaStreamWaitEvent(c.main, c.ev_join, 0));  // AR-window callback
         wait_kernel<<<1, 32, 0, c.main>>>(c.t0.p, t_ar_ns);
-        launch_epilogue_pdl(c.main, c.pre.p, c.post.p, c.comb.p, m, c.out.p + static_cast<size_t>(l) * 8 * kPerRow);
+        launch_epilogue_pdl(c.main, c.pre.p, c.post.p, c.comb.p, m,
+                            c.out.p + static_cast<size_t>(l) * kRowsCap * kPerRow);
     }
     CHECK_CUDA(cudaGetLastError());
+    if (!capture) return;
     CHECK_CUDA(cudaStreamEndCapture(c.main, &g));
     const unsigned long long flags = v == Variant::SideHiNodePrio ? cudaGraphInstantiateFlagUseNodePriority : 0ull;
     CHECK_CUDA(cudaGraphInstantiate(exec, g, flags));
@@ -195,11 +208,11 @@ float replay(Ctx& c, cudaGraphExec_t exec, int reps, std::vector<float>* out_hos
         }
     }
     if (out_host) {
-        out_host->resize(static_cast<size_t>(kSub) * 8 * kPerRow);
+        out_host->resize(static_cast<size_t>(kSub) * kRowsCap * kPerRow);
         CHECK_CUDA(cudaMemcpy(out_host->data(), c.out.p, out_host->size() * sizeof(float), cudaMemcpyDeviceToHost));
         for (int l = 0; l < kSub; ++l)  // rows >= m are never written; zero them for the compare
-            std::fill(out_host->begin() + (static_cast<size_t>(l) * 8 + m) * kPerRow,
-                      out_host->begin() + static_cast<size_t>(l + 1) * 8 * kPerRow, 0.f);
+            std::fill(out_host->begin() + (static_cast<size_t>(l) * kRowsCap + m) * kPerRow,
+                      out_host->begin() + static_cast<size_t>(l + 1) * kRowsCap * kPerRow, 0.f);
     }
     CHECK_CUDA(cudaEventDestroy(b));
     CHECK_CUDA(cudaEventDestroy(e));
@@ -229,7 +242,7 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaEventCreateWithFlags(&c.ev_join, cudaEventDisableTiming));
 
     std::mt19937 rng(1217);
-    std::vector<__nv_bfloat16> x(8 * static_cast<size_t>(kWidth));
+    std::vector<__nv_bfloat16> x(kRowsCap * static_cast<size_t>(kWidth));
     for (auto& v : x) v = __float2bfloat16((int(rng() % 8192) - 4096) / 4096.f);
     CHECK_CUDA(cudaMemcpy(c.input.p, x.data(), x.size() * sizeof(x[0]), cudaMemcpyHostToDevice));
     std::vector<float> w(kWsize);
@@ -238,15 +251,73 @@ int main(int argc, char** argv) {
         CHECK_CUDA(cudaMemcpy(c.bank.p + static_cast<size_t>(l) * kWsize, w.data(), w.size() * sizeof(float),
                               cudaMemcpyHostToDevice));
     }
-    float scales[] = {.015f, .02f, .01f}, biases[24], inv[8];
+    float scales[] = {.015f, .02f, .01f}, biases[24], inv[kRowsCap];
     for (int j = 0; j < 24; ++j) biases[j] = .01f * (j - 12);
-    for (int mm = 0; mm < 8; ++mm) inv[mm] = .6f + .1f * mm;
+    for (int mm = 0; mm < kRowsCap; ++mm) inv[mm] = .6f + .003f * mm;
     CHECK_CUDA(cudaMemcpy(c.scale.p, scales, sizeof(scales), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(c.bias.p, biases, sizeof(biases), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(c.rsqrt.p, inv, sizeof(inv), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemset(c.counter.p, 0, 32 * sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(c.work.p, 0x3c, pool_bytes));
 
+    // Prefill-shaped mode (short prompts, M 77/117, as in the TP4 TTFT runs):
+    // graph vs eager, serial vs side stream. argv[3] = "prefill".
+    if (argc > 3 && std::strcmp(argv[3], "prefill") == 0) {
+        int fails = 0;
+        for (unsigned long long t_ar_us : {20ull, 60ull}) {
+            for (int m : {77, 117}) {
+                for (bool capture : {true, false}) {
+                    std::vector<float> ref, got;
+                    std::string line;
+                    for (Variant v : {Variant::Serial, Variant::SideHi, Variant::SideAtGap, Variant::None}) {
+                        float ms = 0.f;
+                        CHECK_CUDA(cudaMemset(c.out.p, 0xa5, static_cast<size_t>(kSub) * kRowsCap * kPerRow * 4));
+                        if (capture) {
+                            cudaGraphExec_t exec{};
+                            build(c, v, m, t_ar_us * 1000ull, pool_u4, &exec, gap_us * 1000ull);
+                            ms = replay(c, exec, 7, v == Variant::None ? nullptr : (v == Variant::Serial ? &ref : &got), m);
+                            CHECK_CUDA(cudaGraphExecDestroy(exec));
+                        } else {
+                            cudaEvent_t b, e;
+                            CHECK_CUDA(cudaEventCreate(&b));
+                            CHECK_CUDA(cudaEventCreate(&e));
+                            std::vector<float> t(7);
+                            build(c, v, m, t_ar_us * 1000ull, pool_u4, nullptr, gap_us * 1000ull, false);
+                            CHECK_CUDA(cudaStreamSynchronize(c.main));
+                            for (auto& x : t) {
+                                CHECK_CUDA(cudaEventRecord(b, c.main));
+                                build(c, v, m, t_ar_us * 1000ull, pool_u4, nullptr, gap_us * 1000ull, false);
+                                CHECK_CUDA(cudaEventRecord(e, c.main));
+                                CHECK_CUDA(cudaEventSynchronize(e));
+                                CHECK_CUDA(cudaEventElapsedTime(&x, b, e));
+                            }
+                            std::sort(t.begin(), t.end());
+                            ms = t[t.size() / 2];
+                            if (v != Variant::None) {
+                                auto& dst = v == Variant::Serial ? ref : got;
+                                dst.resize(static_cast<size_t>(kSub) * kRowsCap * kPerRow);
+                                CHECK_CUDA(cudaMemcpy(dst.data(), c.out.p, dst.size() * 4, cudaMemcpyDeviceToHost));
+                            }
+                            CHECK_CUDA(cudaEventDestroy(b));
+                            CHECK_CUDA(cudaEventDestroy(e));
+                        }
+                        if (v != Variant::Serial && v != Variant::None &&
+                            std::memcmp(ref.data(), got.data(), ref.size() * 4) != 0) {
+                            ++fails;
+                            std::printf("FAIL prefill %s M=%d\n", name(v), m);
+                        }
+                        char buf[64];
+                        std::snprintf(buf, sizeof(buf), " %s %.3f", name(v), ms);
+                        line += buf;
+                    }
+                    std::printf("prefill-shaped %s T_ar=%2llu us M=%3d ms/80:%s\n", capture ? "graph" : "eager",
+                                t_ar_us, m, line.c_str());
+                }
+            }
+        }
+        std::puts(fails ? "FAILED prefill-shaped" : "PASS prefill-shaped: 0 bit diffs vs serial (graph and eager)");
+        return fails ? 1 : 0;
+    }
     std::printf("80 sublayers/graph, work %zu MB/sublayer in %d kernels, gap %llu us, priorities least=%d greatest=%d\n",
                 work_mb, kWorkKernels, gap_us, least, greatest);
     const Variant variants[] = {Variant::Serial, Variant::SideHi, Variant::SideHiNodePrio, Variant::SideLo,
@@ -260,7 +331,7 @@ int main(int argc, char** argv) {
             for (Variant v : variants) {
                 cudaGraphExec_t exec{};
                 build(c, v, m, t_ar_us * 1000ull, pool_u4, &exec, gap_us * 1000ull);
-                CHECK_CUDA(cudaMemset(c.out.p, 0xa5, static_cast<size_t>(kSub) * 8 * kPerRow * sizeof(float)));
+                CHECK_CUDA(cudaMemset(c.out.p, 0xa5, static_cast<size_t>(kSub) * kRowsCap * kPerRow * sizeof(float)));
                 const float ms = replay(c, exec, 9, v == Variant::None ? nullptr : (v == Variant::Serial ? &ref : &got), m);
                 CHECK_CUDA(cudaGraphExecDestroy(exec));
                 if (v == Variant::Serial) t_serial = ms;

@@ -135,6 +135,14 @@ inline constexpr bool side_stream_ffn(MhcSideStreamMode m) noexcept {
     return m == MhcSideStreamMode::kCoreAndFfn || m == MhcSideStreamMode::kEntry;
 }
 
+// The side stream is used only inside decode graph segments (captured or
+// eager). Prefill and every other caller keep the single-stream order, which
+// left TTFT +7-10 ms on short prompts (M 77-117, eager) in the first TP4 A/B.
+// DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic only) also allows it there.
+inline bool parse_mhc_side_stream_prefill(const char* v) noexcept {
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 // DS41_MHC_SIDE_STREAM_PRIO=low gives the side stream the least priority;
 // anything else (default) the greatest.
 inline bool parse_mhc_side_stream_low_prio(const char* v) noexcept {

@@ -366,6 +366,9 @@ void test_env() {
     setenv("DS41_MHC_SIDE_STREAM", "1", 1);
     CHECK(mhc::env_mhc_side_stream() == M::kCoreAndFfn, "env 1");
     unsetenv("DS41_MHC_SIDE_STREAM");
+    CHECK(!mhc::parse_mhc_side_stream_prefill(nullptr) && !mhc::parse_mhc_side_stream_prefill("0") &&
+              !mhc::parse_mhc_side_stream_prefill("11") && mhc::parse_mhc_side_stream_prefill("1"),
+          "prefill opt-in: only literal 1");
     CHECK(!mhc::parse_mhc_side_stream_low_prio(nullptr) && !mhc::parse_mhc_side_stream_low_prio("high") &&
               mhc::parse_mhc_side_stream_low_prio("low"),
           "priority: high unless 'low'");
