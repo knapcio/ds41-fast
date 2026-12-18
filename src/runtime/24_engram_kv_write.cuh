@@ -236,7 +236,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     // Numerical quarantine: the FP4 and index writers below turn a NaN latent into ordinary
     // nibbles and the indexer skips NaN scores, so a bad row must be caught at its norm. Decode
     // graphs (kv_cap_prechecked_) skip this; every decode row is checked at the LM head.
-    uint32_t* const kv_fault = kv_cap_prechecked_ ? nullptr : h_slot_fault_;
+    uint32_t* const kv_fault = kv_cap_prechecked_ ? nullptr : h_fault_sink_->slot_fault;
     bool one_slot = true;
     for (int m = 1; m < M && one_slot; ++m) one_slot = (h_slot_ids[m] == h_slot_ids[0]);
     const int fault_slot = one_slot ? h_slot_ids[0] : -1;

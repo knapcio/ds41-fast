@@ -36,6 +36,7 @@
 #include "ds41_sharded_reads.cuh"
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_pack.h"
+#include "ds41_router_guard.cuh"
 #include "ds41_wormhole_roce.hpp"
 
 #ifdef __CUDACC__
@@ -2263,9 +2264,10 @@ __global__ __launch_bounds__(128, 4) void rt_router_gemv_topk6_csr_96cta_p12_ker
             for (int k = 0; k < kTopK; ++k) denom += static_cast<double>(top_r[k]);
             for (int i = 0; i < kTopK; ++i) for (int j = i + 1; j < kTopK; ++j)
                 if (top_id[j] < top_id[i]) { int32_t ti=top_id[i]; top_id[i]=top_id[j]; top_id[j]=ti; float tr=top_r[i]; top_r[i]=top_r[j]; top_r[j]=tr; }
+            const bool invalid = ds41::router_guard::repair_sorted(top_id, denom, m);
             for (int k = 0; k < kTopK; ++k) {
                 const int32_t e = top_id[k];
-                const float w = static_cast<float>((static_cast<double>(top_r[k]) / denom) * static_cast<double>(kRoutedScalingFactor));
+                const float w = invalid ? 0.0f : static_cast<float>((static_cast<double>(top_r[k]) / denom) * static_cast<double>(kRoutedScalingFactor));
                 const int p = m * kTopK + k;
                 out_ids[p] = e; out_weights[p] = w; sm_eids[p] = static_cast<int16_t>(e); sm_rw[p] = w;
                 if (e >= 0 && e < kNumRoutedExperts) atomicAdd(&sm_counts[e], 1);
@@ -2556,13 +2558,14 @@ static __global__ void rt_router_topk6_csr_p12_kernel(
         for (int k = 0; k < kTopK; ++k) denom += static_cast<double>(__shfl_sync(0xFFFFFFFFu, my_r, k));
         // Parallel sort & parallel 6-lane FP64 division across lanes 0..5 (6x faster on GB10 FP64!)
         if (lane < kTopK) {
+            const bool invalid = ds41::router_guard::repair_lanes(my_id, denom, lane, m);
             int rank = 0;
             #pragma unroll
             for (int j = 0; j < kTopK; ++j) {
                 const int32_t oid = __shfl_sync(0x3Fu, my_id, j);
                 if (oid < my_id || (oid == my_id && j < lane)) ++rank;
             }
-            const float w = static_cast<float>((static_cast<double>(my_r) / denom) * static_cast<double>(kRoutedScalingFactor));
+            const float w = invalid ? 0.0f : static_cast<float>((static_cast<double>(my_r) / denom) * static_cast<double>(kRoutedScalingFactor));
             const int p = m * kTopK + rank;
             out_ids[p] = my_id; out_weights[p] = w;
             sm_eids[p] = static_cast<int16_t>(my_id); sm_rw[p] = w;
@@ -2648,13 +2651,14 @@ __global__ void rt_router_topk6_csr_pdl_p15i_kernel(
         #pragma unroll
         for (int k = 0; k < kTopK; ++k) denom += static_cast<double>(__shfl_sync(0xFFFFFFFFu, my_r, k));
         if (lane < kTopK) {
+            const bool invalid = ds41::router_guard::repair_lanes(my_id, denom, lane, m);
             int rank = 0;
             #pragma unroll
             for (int j = 0; j < kTopK; ++j) {
                 const int32_t oid = __shfl_sync(0x3Fu, my_id, j);
                 if (oid < my_id || (oid == my_id && j < lane)) ++rank;
             }
-            const float w = static_cast<float>((static_cast<double>(my_r) / denom) * static_cast<double>(kRoutedScalingFactor));
+            const float w = invalid ? 0.0f : static_cast<float>((static_cast<double>(my_r) / denom) * static_cast<double>(kRoutedScalingFactor));
             const int p = m * kTopK + rank;
             out_ids[p] = my_id; out_weights[p] = w;
             sm_eids[p] = static_cast<int16_t>(my_id); sm_rw[p] = w;
@@ -2818,13 +2822,14 @@ static __global__ void rt_router_merge_top6_csr_p12_kernel(
         #pragma unroll
         for (int k = 0; k < kTopK; ++k) denom += static_cast<double>(__shfl_sync(0xFFFFFFFFu, my_r, k));
         if (lane < kTopK) {
+            const bool invalid = ds41::router_guard::repair_lanes(my_id, denom, lane, m);
             int rank = 0;
             #pragma unroll
             for (int j = 0; j < kTopK; ++j) {
                 const int32_t oid = __shfl_sync(0x3Fu, my_id, j);
                 if (oid < my_id || (oid == my_id && j < lane)) ++rank;
             }
-            const float w = static_cast<float>((static_cast<double>(my_r) / denom) * static_cast<double>(kRoutedScalingFactor));
+            const float w = invalid ? 0.0f : static_cast<float>((static_cast<double>(my_r) / denom) * static_cast<double>(kRoutedScalingFactor));
             const int p = m * kTopK + rank;
             out_ids[p] = my_id; out_weights[p] = w;
             sm_eids[p] = static_cast<int16_t>(my_id); sm_rw[p] = w;
@@ -2885,13 +2890,14 @@ __global__ void rt_router_merge_top6_csr_pdl_p15i_kernel(
         #pragma unroll
         for (int k = 0; k < kTopK; ++k) denom += static_cast<double>(__shfl_sync(0xFFFFFFFFu, my_r, k));
         if (lane < kTopK) {
+            const bool invalid = ds41::router_guard::repair_lanes(my_id, denom, lane, m);
             int rank = 0;
             #pragma unroll
             for (int j = 0; j < kTopK; ++j) {
                 const int32_t oid = __shfl_sync(0x3Fu, my_id, j);
                 if (oid < my_id || (oid == my_id && j < lane)) ++rank;
             }
-            const float w = static_cast<float>((static_cast<double>(my_r) / denom) * static_cast<double>(kRoutedScalingFactor));
+            const float w = invalid ? 0.0f : static_cast<float>((static_cast<double>(my_r) / denom) * static_cast<double>(kRoutedScalingFactor));
             const int p = m * kTopK + rank;
             out_ids[p] = my_id; out_weights[p] = w;
             sm_eids[p] = static_cast<int16_t>(my_id); sm_rw[p] = w;
@@ -5859,10 +5865,11 @@ void rt_router_rides_96cta_fused_kernel(
                         int32_t ti = top_id[i]; top_id[i] = top_id[j]; top_id[j] = ti;
                         float   tr = top_r[i];  top_r[i]  = top_r[j];  top_r[j]  = tr;
                     }
+            const bool invalid = ds41::router_guard::repair_sorted(top_id, denom, m);
             #pragma unroll
             for (int k = 0; k < kTopK; ++k) {
                 const int32_t e = top_id[k];
-                const float w = static_cast<float>(
+                const float w = invalid ? 0.0f : static_cast<float>(
                     (static_cast<double>(top_r[k]) / denom) * static_cast<double>(kRoutedScalingFactor));
                 const int p = m * kTopK + k;
                 out_ids[p] = e; out_weights[p] = w;
@@ -6475,13 +6482,14 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
                     denom += static_cast<double>(__shfl_sync(0xFFFFFFFFu, my_r, k));
                 }
                 if (lane < kTopK) {
+                    const bool invalid = ds41::router_guard::repair_lanes(my_id, denom, lane, m);
                     int rank = 0;
                     #pragma unroll
                     for (int j = 0; j < kTopK; ++j) {
                         const int32_t oid = __shfl_sync(0x3Fu, my_id, j);
                         if (oid < my_id || (oid == my_id && j < lane)) ++rank;
                     }
-                    const float w = static_cast<float>(
+                    const float w = invalid ? 0.0f : static_cast<float>(
                         (static_cast<double>(my_r) / denom) * static_cast<double>(kRoutedScalingFactor));
                     const int p = m * kTopK + rank;
                     out_ids[p]     = my_id;

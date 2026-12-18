@@ -1657,9 +1657,11 @@ __global__ __launch_bounds__(256, 1) void dspark_router_topk3_csr_kernel(
                     }
                 }
             }
+            // The drafter only proposes tokens, so an invalid row is made safe but not reported.
+            const bool invalid = ds41::router_guard::repair_sorted(top_id, denom, m, TOPK, E, false);
             #pragma unroll
             for (int k = 0; k < TOPK; ++k) {
-                const float w = static_cast<float>(
+                const float w = invalid ? 0.0f : static_cast<float>(
                     (static_cast<double>(top_r[k]) / denom) * static_cast<double>(kRoutedScalingFactor));
                 sm_eids[m * TOPK + k] = top_id[k];
                 sm_rw[m * TOPK + k]   = w;

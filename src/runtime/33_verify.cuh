@@ -1078,9 +1078,9 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
         bool bad = false;
         for (int j = 0; j <= req.k_slot; ++j) {
             const int row = req.verify_row_offset + j;
-            bad |= (row >= 0 && h_row_fault_[row] != 0u);
+            bad |= (row >= 0 && (h_row_fault_[row] != 0u || router_row_faulted(row)));
         }
-        for (const int row : {req.fork_sib_row, req.fork_sib_row2}) bad |= (row >= 0 && h_row_fault_[row] != 0u);
+        for (const int row : {req.fork_sib_row, req.fork_sib_row2}) bad |= (row >= 0 && (h_row_fault_[row] != 0u || router_row_faulted(row)));
         fault[static_cast<size_t>(s)] = {bad ? 1.0 : 0.0, 0, 0}; // max over ranks = OR
     }
     if (weights_->world_size() > 1) {

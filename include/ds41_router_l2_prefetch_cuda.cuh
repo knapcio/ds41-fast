@@ -630,7 +630,6 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
                         lb = ob; lr = or_; le = oe;
                     }
                 }
-                if (le >= kCertRouterExperts) { le = k; lr = 0.0f; }
                 if (my_ce == le) avail = false;
                 if (lane == k) { my_id = le; my_r = lr; }
             }
@@ -640,13 +639,14 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
                 denom += static_cast<double>(__shfl_sync(0xFFFFFFFFu, my_r, k));
             }
             if (lane < kCertRouterTopK) {
+                const bool invalid = ds41::router_guard::repair_lanes(my_id, denom, lane, m);
                 int rank = 0;
                 #pragma unroll
                 for (int j = 0; j < kCertRouterTopK; ++j) {
                     const int32_t oid = __shfl_sync(0x3Fu, my_id, j);
                     if (oid < my_id || (oid == my_id && j < lane)) ++rank;
                 }
-                const float w = static_cast<float>(
+                const float w = invalid ? 0.0f : static_cast<float>(
                     (static_cast<double>(my_r) / denom) * static_cast<double>(kCertRouterScaleFactor));
                 const int p = m * kCertRouterTopK + rank;
                 out_ids[p]     = my_id;
@@ -743,10 +743,7 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
                     lb = ob; lr = or_; le = oe;
                 }
             }
-            if (le >= kCertRouterExperts) {
-                le = k;
-                lr = 0.0f;
-            } else if ((le & 31) == lane) {
+            if (le < kCertRouterExperts && (le & 31) == lane) {
                 used_mask |= (1u << (le >> 5));
             }
             if (lane == k) {
@@ -761,13 +758,14 @@ __device__ __forceinline__ void p20d_run_topk6_csr_from_surv(
             denom += static_cast<double>(__shfl_sync(0xFFFFFFFFu, my_r, k));
         }
         if (lane < kCertRouterTopK) {
+            const bool invalid = ds41::router_guard::repair_lanes(my_id, denom, lane, m);
             int rank = 0;
             #pragma unroll
             for (int j = 0; j < kCertRouterTopK; ++j) {
                 const int32_t oid = __shfl_sync(0x3Fu, my_id, j);
                 if (oid < my_id || (oid == my_id && j < lane)) ++rank;
             }
-            const float w = static_cast<float>(
+            const float w = invalid ? 0.0f : static_cast<float>(
                 (static_cast<double>(my_r) / denom) * static_cast<double>(kCertRouterScaleFactor));
             const int p = m * kCertRouterTopK + rank;
             out_ids[p]     = my_id;

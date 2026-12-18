@@ -51,6 +51,7 @@
 #include "ds41_numeric_guard.hpp"
 #include "ds41_ot_fork_exact.hpp"
 #include "ds41_pack.h"
+#include "ds41_router_guard.cuh"
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_oco_sam_hfd.hpp"
 #include "ds41_pb_cert_bv.hpp"
@@ -1975,15 +1976,20 @@ public:
     // One host collective: every rank contributes local_ok. Returns false only if the transport
     // failed; *all_ok tells whether every rank reported success.
     bool vote_all_ranks(bool local_ok, bool* all_ok);
-    // Numerical quarantine: this rank saw NaN/Inf in KV latents it wrote for the slot during
-    // prefill. Rank-local, valid after a stream sync, sticky until the slot is reset.
+    // Numerical quarantine: during prefill this rank saw NaN/Inf in KV latents it wrote for the
+    // slot, or a row the MoE router could not route. Rank-local, valid after a stream sync, sticky until the slot is reset.
     bool slot_state_faulted(int slot_id) const noexcept {
-        return h_slot_fault_ != nullptr && slot_id >= 0 && slot_id < kMaxSlots &&
-               __atomic_load_n(h_slot_fault_ + slot_id, __ATOMIC_ACQUIRE) != 0u;
+        return h_fault_sink_ != nullptr && slot_id >= 0 && slot_id < kMaxSlots &&
+               __atomic_load_n(h_fault_sink_->slot_fault + slot_id, __ATOMIC_ACQUIRE) != 0u;
     }
     void clear_slot_state_fault(int slot_id) noexcept {
-        if (h_slot_fault_ != nullptr && slot_id >= 0 && slot_id < kMaxSlots)
-            __atomic_store_n(h_slot_fault_ + slot_id, 0u, __ATOMIC_RELEASE);
+        if (h_fault_sink_ != nullptr && slot_id >= 0 && slot_id < kMaxSlots)
+            __atomic_store_n(h_fault_sink_->slot_fault + slot_id, 0u, __ATOMIC_RELEASE);
+    }
+    // The MoE router had fewer than six eligible experts for this row of the last decode batch.
+    bool router_row_faulted(int row) const noexcept {
+        return h_fault_sink_ != nullptr && row >= 0 && row < router_guard::kMaxRows &&
+               __atomic_load_n(h_fault_sink_->row_fault + row, __ATOMIC_ACQUIRE) != 0u;
     }
     // Chunk-size dispatch thresholds used by the level-2 planner (rank-consistent).
     ds41::prefix_resume::DispatchThresholds prefix_resume_dispatch_thresholds() const noexcept;
@@ -2596,6 +2602,9 @@ private:
     __nv_bfloat16* d_sharded_ag_buf_ = nullptr; // [4, sharded_max_m_, 6400]
     int            sharded_max_m_    = 0;
 
+    // Tells the router kernels of the next forward whose rows they process. `sharded`: kernel rows
+    // are not batch rows (sequence-parallel prefill).
+    void arm_fault_sink(const int32_t* slot_ids, int M, bool decode, bool sharded) noexcept;
     // Block/token verification without the numerical quarantine check of the public wrapper.
     bool verify_dspark_block_impl(
         ds41::bverify::SpecVerifyMode mode,
@@ -2613,7 +2622,8 @@ private:
     DistributedArgmaxCandidate* d_lm_arg_gather_ = nullptr; // Pass 16J: [4 * kDecodeGraphMaxM] ring-gathered argmax
     DistributedArgmaxCandidate* h_lm_arg_out_    = nullptr; // Pass 16J: pinned [max_M] zero-alloc D2H argmax
     uint32_t*      h_row_fault_     = nullptr; // pinned [max_M] rt_row_fault_kernel output (block/token verify only)
-    uint32_t*      h_slot_fault_    = nullptr; // pinned [kMaxSlots] sticky NaN/Inf word per slot, written by the GPU
+    router_guard::FaultSink* h_fault_sink_ = nullptr; // pinned; fault words written by the GPU
+    int32_t*       h_fault_row_slot_ = nullptr; // pinned [max_M] FaultSink::row_slot
     int32_t*       h_fwd_slot_ids_  = nullptr; // Pass 16J: pinned [max_M] zero-sync metadata H2D
     int32_t*       h_fwd_token_ids_ = nullptr; // Pass 16J: pinned [max_M]
     int32_t*       h_fwd_positions_ = nullptr; // Pass 16J: pinned [max_M]

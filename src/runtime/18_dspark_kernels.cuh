@@ -733,9 +733,11 @@ __global__ void rt_router_topk_generic_canonical_kernel(
                 }
             }
         }
+        // The drafter only proposes tokens, so an invalid row is made safe but not reported.
+        const bool invalid = ds41::router_guard::repair_sorted(top_id, denom, m, topk, E, false);
         for (int k = 0; k < topk; ++k) {
             out_ids[m * topk + k] = top_id[k];
-            out_weights[m * topk + k] = static_cast<float>(
+            out_weights[m * topk + k] = invalid ? 0.0f : static_cast<float>(
                 (static_cast<double>(top_r[k]) / denom) * static_cast<double>(kRoutedScalingFactor));
         }
     }

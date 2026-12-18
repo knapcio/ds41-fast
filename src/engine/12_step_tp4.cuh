@@ -3365,6 +3365,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     h_t_logits.begin() + static_cast<std::ptrdiff_t>(std::min(
                         h_t_logits.size(), static_cast<size_t>(total_verify_rows) * static_cast<size_t>(V_full))),
                     [](float v) { return std::isfinite(v); });
+                for (int row = 0; row < total_verify_rows; ++row)
+                    fork_rows_finite &= !engine->tp4_runtime.router_row_faulted(row);
                 if (dp) {
                     dp->pb_fallback_rows += static_cast<uint64_t>(total_verify_rows);
                     dp->pb_skip_reason    = static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::W1ForkHost);

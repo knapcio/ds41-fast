@@ -85,11 +85,14 @@ __global__ void rt_lm_head_pack_arg_cands_kernel(
     const int32_t* __restrict__ ids,
     DistributedArgmaxCandidate* __restrict__ out_cands,
     int M,
-    const uint32_t* __restrict__ slot_fault = nullptr // prompt path: sticky state-fault word of the slot
+    const uint32_t* __restrict__ slot_fault = nullptr, // prompt path: sticky state-fault word of the slot
+    const uint32_t* __restrict__ row_fault = nullptr   // decode: rows the MoE router could not route
 ) {
     const int m = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (m < M) {
-        out_cands[m].score    = (slot_fault != nullptr && *slot_fault != 0u)
+        const bool bad = (slot_fault != nullptr && *slot_fault != 0u) ||
+                         (row_fault != nullptr && m < ds41::router_guard::kMaxRows && row_fault[m] != 0u);
+        out_cands[m].score    = bad
             ? ds41::numeric_guard::fault_score() : scores[m];
         out_cands[m].token_id = ids[m];
         out_cands[m].pad      = 0;

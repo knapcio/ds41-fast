@@ -58,13 +58,14 @@ __global__ void rt_prefill_p39e_router_packed_kernel(
     }
 
     denom = __shfl_sync(mask, denom, 0);
+    const bool invalid = lane < kTopK && ds41::router_guard::repair_lanes(id, denom, lane, row);
     int slot = 0;
     #pragma unroll
     for (int i = 0; i < kTopK; ++i) {
         slot += p39e::precedes(id, lane, __shfl_sync(mask, id, i), i);
     }
     if (lane < kTopK) {
-        const float w = static_cast<float>(
+        const float w = invalid ? 0.0f : static_cast<float>(
             (static_cast<double>(value) / denom) * static_cast<double>(kRoutedScalingFactor));
         ids[row * kTopK + slot] = id;
         weights[row * kTopK + slot] = w;

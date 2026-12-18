@@ -142,10 +142,11 @@ __global__ void rt_router_topk6_canonical_kernel(
                 }
             }
         }
+        const bool invalid = ds41::router_guard::repair_sorted(top_id, denom, m);
         float w_out[kTopK];
         #pragma unroll
         for (int k = 0; k < kTopK; ++k) {
-            const float wv = static_cast<float>(
+            const float wv = invalid ? 0.0f : static_cast<float>(
                 (static_cast<double>(top_r[k]) / denom) * static_cast<double>(kRoutedScalingFactor));
             w_out[k] = wv;
             out_ids[m * kTopK + k] = top_id[k];
@@ -270,10 +271,11 @@ __global__ void rt_router_topk6_pack_csr_fused_kernel(
                     }
                 }
             }
+            const bool invalid = ds41::router_guard::repair_sorted(top_id, denom, m);
             #pragma unroll
             for (int k = 0; k < kTopK; ++k) {
                 const int32_t e = top_id[k];
-                const float w = static_cast<float>(
+                const float w = invalid ? 0.0f : static_cast<float>(
                     (static_cast<double>(top_r[k]) / denom) * static_cast<double>(kRoutedScalingFactor));
                 const int p = m * kTopK + k;
                 out_ids[p]     = e;
@@ -540,10 +542,11 @@ __global__ __launch_bounds__(256, 2) void rt_router_gemv_topk6_csr_fused_kernel(
                     }
                 }
             }
+            const bool invalid = ds41::router_guard::repair_sorted(top_id, denom, m);
             #pragma unroll
             for (int k = 0; k < kTopK; ++k) {
                 const int32_t e = top_id[k];
-                const float w = static_cast<float>(
+                const float w = invalid ? 0.0f : static_cast<float>(
                     (static_cast<double>(top_r[k]) / denom) * static_cast<double>(kRoutedScalingFactor));
                 const int p = m * kTopK + k;
                 out_ids[p]     = e;

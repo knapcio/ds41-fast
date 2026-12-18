@@ -6,10 +6,16 @@
 //   3. The compressed-KV RMSNorm marks exactly the slot that owns a NaN/Inf row and leaves the
 //      normalized rows unchanged.
 //   4. rt_row_fault_kernel (block/token verification) flags the same rows.
-//   5. Prints hashes. Built with -DQUARANTINE_BASELINE against the tree without the change, they
+//   5. Router rows with fewer than six eligible experts, or an infinite score sum: every top-k
+//      selector gives distinct in-range expert IDs with weight 0, every CSR packer stays a
+//      permutation without out-of-bounds writes, only the bad rows are reported, and valid rows
+//      keep their bits.
+//   6. Prints hashes. Built with -DQUARANTINE_BASELINE against the tree without the change, they
 //      must match.
 // With the argument `bench` it only measures the changed kernels; compare with the baseline build.
 #include "../src/ds41_tp4_runtime.cu"
+
+#include <functional>
 
 namespace ds41::runtime {
 namespace {
@@ -66,6 +72,209 @@ template <class F> double time_us(F&& f, int iters = 200) {
     return t[t.size() / 2];
 }
 
+// ---- MoE router ------------------------------------------------------------------------------
+
+constexpr int E = kNumRoutedExperts, kRMax = 128, kGuard = 4096;
+constexpr uint32_t kPattern = 0x7a7a7a7au;
+
+// Device array with a guard zone on both sides, refilled before each kernel.
+template <class T> struct Guarded {
+    size_t n; T* base; T* p;
+    explicit Guarded(size_t count) : n(count), base(dev<T>(count + 2 * kGuard)), p(base + kGuard) {}
+    void reset() { CU(cudaMemset(base, 0x7a, (n + 2 * kGuard) * sizeof(T))); }
+    void check() const {
+        const auto h = get(base, n + 2 * kGuard);
+        const auto* b = reinterpret_cast<const uint8_t*>(h.data());
+        for (size_t i = 0; i < kGuard * sizeof(T); ++i)
+            REQUIRE(b[i] == 0x7a && b[(n + kGuard) * sizeof(T) + i] == 0x7a);
+    }
+};
+
+struct Csr {
+    Guarded<int32_t> ids{kRMax * 6}, act{E}, offs{E + 1}, rows{kRMax * 6}, t2p{kRMax * 6}, n_act{1}, blk{48 * E};
+    Guarded<float> w{kRMax * 6}, rw{kRMax * 6};
+    Guarded<uint8_t> slot{kRMax * 6}, packed{size_t(kRMax) * prefill_p21b::kMoeAgRowBytes};
+    uint32_t* ctr = dev<uint32_t>(64);
+    void reset() {
+        ids.reset(); act.reset(); offs.reset(); rows.reset(); t2p.reset(); n_act.reset(); blk.reset();
+        w.reset(); rw.reset(); slot.reset(); packed.reset(); CU(cudaMemset(ctr, 0, 256));
+    }
+    void guards() const {
+        ids.check(); act.check(); offs.check(); rows.check(); t2p.check(); n_act.check(); blk.check();
+        w.check(); rw.check(); slot.check(); packed.check();
+    }
+};
+
+struct RouterOut { std::vector<int32_t> ids; std::vector<float> w; };
+
+// The CSR must be a permutation of the M * k pairs, grouped by ascending expert, rows ascending.
+RouterOut verify_csr(Csr& c, int M, int k, int n_exp, bool has_slot) {
+    c.guards();
+    const size_t n = size_t(M) * k;
+    RouterOut o{get(c.ids.p, n), get(c.w.p, n)};
+    const auto act = get(c.act.p, n_exp), offs = get(c.offs.p, n_exp + 1), rows = get(c.rows.p, n), t2p = get(c.t2p.p, n);
+    const auto rw = get(c.rw.p, n); const auto slot = get(c.slot.p, n);
+    const int na = get(c.n_act.p, 1)[0];
+    REQUIRE(na > 0 && na <= n_exp && offs[0] == 0 && offs[na] == int(n));
+    std::vector<int> owner(n, -1), seen(n, 0);
+    for (int a = 0; a < na; ++a) {
+        REQUIRE(act[a] >= 0 && act[a] < n_exp && (a == 0 || act[a] > act[a - 1]) && offs[a + 1] > offs[a]);
+        for (int d = offs[a]; d < offs[a + 1]; ++d) {
+            owner[d] = act[a];
+            REQUIRE(d == offs[a] || rows[d] > rows[d - 1]); // one pair per row and expert
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const int d = t2p[i];
+        REQUIRE(d >= 0 && d < int(n) && seen[d]++ == 0);
+        REQUIRE(owner[d] == o.ids[i] && rows[d] == int(i) / k && std::memcmp(&rw[d], &o.w[i], 4) == 0);
+        if (has_slot) REQUIRE(slot[d] == i % k);
+    }
+    return o;
+}
+
+// name, max rows, top-k, experts, launches the selector and its packer
+struct Router { const char* name; int max_m, k, n_exp; std::function<void(Csr&, const float*, const float*, int)> run; };
+
+std::vector<Router> routers() {
+    using namespace decode_fused;
+    constexpr uint32_t F32 = pack::DTYPE_F32;
+    auto pack1 = [](Csr& c, int M) {
+        rt_moe_pack_csr_kernel<<<1, 384>>>(c.ids.p, c.w.p, M, c.act.p, c.offs.p, c.rows.p, c.rw.p, c.t2p.p, c.slot.p,
+                                           c.n_act.p, 0, nullptr, nullptr, nullptr, c.ctr);
+    };
+    auto pack48 = [](Csr& c, int M) {
+        rt_moe_pack_csr_hist_kernel<<<kCsrParallelBlocks, 256>>>(c.ids.p, M * 6, c.blk.p);
+        rt_moe_pack_csr_scan_kernel<<<1, E>>>(c.blk.p, c.act.p, c.offs.p, c.n_act.p, 0, nullptr, nullptr, nullptr);
+        rt_moe_pack_csr_scatter_kernel<<<kCsrParallelBlocks, 256>>>(c.ids.p, c.w.p, M * 6, c.blk.p, c.rows.p, c.rw.p, c.t2p.p, c.slot.p);
+    };
+    static auto* cand = dev<ShardedRouterCand>(size_t(4) * kRMax * 6);
+    static float* shard = dev<float>(size_t(kRMax) * 96);
+    auto sharded = [](Csr&, const float* s, const float* b, int M) {
+        for (int r = 0; r < 4; ++r) {
+            CU(cudaMemcpy2D(shard, 96 * 4, s + r * 96, E * 4, 96 * 4, M, cudaMemcpyDeviceToDevice));
+            rt_router_sharded96_top6_mcta_pdl_p15i_kernel<false><<<M, 32>>>(shard, b, pack::DTYPE_F32, cand + size_t(r) * M * 6, M, r * 96);
+        }
+    };
+#define OUT c.ids.p, c.w.p, c.act.p, c.offs.p, c.rows.p, c.rw.p, c.t2p.p, c.slot.p, c.n_act.p, c.ctr
+    return {
+        {"topk6_csr_p12", 8, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk6_csr_p12_kernel<<<1, 256>>>(s, b, F32, OUT, M); }},
+        {"topk6_csr_p15i mask", 16, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk6_csr_pdl_p15i_kernel<false, 256><<<1, 256>>>(s, b, F32, OUT, M); }},
+        {"topk6_csr_p15i 512 mask", 64, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk6_csr_pdl_p15i_kernel<false, 512><<<1, 512>>>(s, b, F32, OUT, M); }},
+        {"topk6_csr_p15i count", 16, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk6_csr_pdl_p15i_kernel<false, 256, 16, false><<<1, 256>>>(s, b, F32, OUT, M); }},
+        {"sharded merge p12", 8, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            sharded(c, s, b, M); rt_router_merge_top6_csr_p12_kernel<<<1, 256>>>(cand, OUT, M); }},
+        {"sharded merge p15i", 16, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            sharded(c, s, b, M); rt_router_merge_top6_csr_pdl_p15i_kernel<false><<<1, 256>>>(cand, OUT, M); }},
+        {"topk6_pack_csr_fused", 128, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk6_pack_csr_fused_kernel<<<1, E>>>(s, b, F32, M, c.ids.p, c.w.p, c.act.p, c.offs.p, c.rows.p, c.rw.p,
+                c.t2p.p, c.slot.p, c.n_act.p, 0, nullptr, nullptr, nullptr, c.ctr); }},
+        {"canonical + pack", 128, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk6_canonical_kernel<<<M, 32>>>(s, b, F32, c.ids.p, c.w.p, M); pack1(c, M); }},
+        {"canonical + pack48", 128, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk6_canonical_kernel<<<M, 32>>>(s, b, F32, c.ids.p, c.w.p, M); pack48(c, M); }},
+        {"p39e packed + pack48", 128, 6, E, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_prefill_p39e_router_packed_kernel<<<(M + 3) / 4, 128>>>(s, b, F32, c.ids.p, c.w.p, M, c.packed.p); pack48(c, M); }},
+        {"dspark top3 generic", 64, 3, 128, [=](Csr& c, const float* s, const float* b, int M) {
+            rt_router_topk_generic_canonical_kernel<<<M, 32>>>(s, b, F32, c.ids.p, c.w.p, M, 128, 3);
+            rt_moe_pack_csr_generic_kernel<<<1, 256>>>(c.ids.p, c.w.p, M, 128, 3, c.act.p, c.offs.p, c.rows.p, c.rw.p, c.t2p.p, c.n_act.p); }},
+        {"dspark top3 csr", 64, 3, 128, [=](Csr& c, const float* s, const float* b, int M) {
+            dspark_body_opt::dspark_router_topk3_csr_kernel<<<1, 256>>>(s, b, F32, OUT, M, 128); }},
+    };
+#undef OUT
+}
+
+void test_router(bool bench) {
+    Csr c;
+    auto* d_s = dev<float>(size_t(kRMax) * E); auto* d_b = dev<float>(E);
+    std::vector<float> bias(E), score(size_t(kRMax) * E);
+    for (auto& v : bias) v = 0.3f * rnd();
+    for (auto& v : score) v = 0.5f + 0.5f * rnd();
+    for (int e = 0; e < 12; ++e) score[size_t(3) * E + e * 7] = 2.0f; // ties
+    put(d_b, bias);
+#ifndef QUARANTINE_BASELINE
+    auto* sink = pin<router_guard::FaultSink>(1);
+    auto* row_slot = pin<int32_t>(kRMax);
+    std::memset(static_cast<void*>(sink), 0, sizeof(*sink));
+    sink->row_slot = row_slot; sink->rows = kRMax;
+    CU(cudaMemcpyToSymbol(router_guard::g_fault_sink, &sink, sizeof(sink)));
+#endif
+    if (bench) {
+        put(d_s, score); c.reset();
+        for (const auto& r : routers()) {
+            const int M = std::min(r.max_m, r.max_m >= 128 ? 128 : 8);
+            std::printf("time router %s M=%d %.3f us\n", r.name, M, time_us([&] { r.run(c, d_s, d_b, M); }, 200));
+        }
+        return;
+    }
+    uint64_t hash = fnv(nullptr, 0);
+    int checks = 0;
+    for (const auto& r : routers()) for (int M : {1, 2, 7, 8, 16, 33, 64, 128}) {
+        if (M > r.max_m) continue;
+        // The drafter reads rows of 128 scores.
+        auto clean = score;
+        put(d_s, clean); c.reset(); r.run(c, d_s, d_b, M);
+        CU(cudaDeviceSynchronize());
+        const auto ref = verify_csr(c, M, r.k, r.n_exp, r.k == 6);
+        hash = fnv(ref.ids.data(), ref.ids.size() * 4, fnv(ref.w.data(), ref.w.size() * 4, hash));
+#ifndef QUARANTINE_BASELINE
+        const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+        for (int f = 0; f < kMaxSlots; ++f) REQUIRE(sink->slot_fault[f] == 0u);
+        for (int f = 0; f < router_guard::kMaxRows; ++f) REQUIRE(sink->row_fault[f] == 0u);
+        for (int kind = 0; kind < 6; ++kind) {
+            std::vector<char> bad(M, 0);
+            bad[(M * 5) / 7] = 1;
+            if (kind >= 4) for (int m = 0; m < M; m += 2) bad[m] = 1; // several, for M = 1 all rows
+            auto s = score;
+            for (int m = 0; m < M; ++m) if (bad[m]) for (int e = 0; e < r.n_exp; ++e) {
+                float& v = s[size_t(m) * r.n_exp + e];
+                switch (kind) {
+                    case 0: v = nan; break;                                 // no eligible expert
+                    case 1: if (e != 1 && e != 5) v = nan; break;           // two, at low IDs
+                    case 2: if (e < r.n_exp - 2) v = nan; break;            // two, at the top IDs
+                    case 3: if (e == 9) v = inf; break;                     // enough experts, infinite sum
+                    case 4: v = -3e30f; break;                              // all below the threshold
+                    default: if (e % 97 != 3) v = (e & 1) ? nan : -2e30f;   // mixed
+                }
+            }
+            for (int mode = 0; mode < 4; ++mode) {
+                sink->mode = mode; sink->slot = 11; sink->slots = (1ull << 4) | (1ull << 63);
+                for (int m = 0; m < kRMax; ++m) row_slot[m] = (m * 3) % kMaxSlots;
+                std::memset(sink->row_fault, 0, sizeof(sink->row_fault));
+                std::memset(sink->slot_fault, 0, sizeof(sink->slot_fault));
+                put(d_s, s); c.reset(); r.run(c, d_s, d_b, M);
+                CU(cudaDeviceSynchronize());
+                const auto o = verify_csr(c, M, r.k, r.n_exp, r.k == 6);
+                std::vector<uint32_t> want_row(router_guard::kMaxRows, 0u), want_slot(kMaxSlots, 0u);
+                for (int m = 0; m < M; ++m) {
+                    for (int k = 0; k < r.k; ++k) {
+                        const size_t i = size_t(m) * r.k + k;
+                        REQUIRE(k == 0 || o.ids[i] > o.ids[i - 1]);
+                        if (bad[m]) REQUIRE(o.w[i] == 0.0f);
+                        else REQUIRE(o.ids[i] == ref.ids[i] && std::memcmp(&o.w[i], &ref.w[i], 4) == 0);
+                    }
+                    if (!bad[m] || r.k != 6) continue; // the drafter does not report
+                    if (mode == router_guard::FaultSink::kRow) want_row[m] = 1u;
+                    if (mode == router_guard::FaultSink::kSlot) want_slot[11] = 1u;
+                    if (mode == router_guard::FaultSink::kRowSlot) want_slot[row_slot[m]] = 1u;
+                    if (mode == router_guard::FaultSink::kAnySlot) want_slot[4] = want_slot[63] = 1u;
+                }
+                REQUIRE(std::memcmp(want_row.data(), sink->row_fault, sizeof(sink->row_fault)) == 0);
+                REQUIRE(std::memcmp(want_slot.data(), sink->slot_fault, sizeof(sink->slot_fault)) == 0);
+                ++checks;
+            }
+        }
+        std::memset(sink->row_fault, 0, sizeof(sink->row_fault));
+        std::memset(sink->slot_fault, 0, sizeof(sink->slot_fault));
+#endif
+    }
+    std::printf("clean router hash %016llx\nrouter fault checks passed: %d\n", static_cast<unsigned long long>(hash), checks);
+}
+
 int run(bool bench) {
     Head h;
     std::vector<__nv_bfloat16> w(size_t(V) * K), x(size_t(kMaxRows) * K);
@@ -117,13 +326,21 @@ int run(bool bench) {
     for (const int M : {1, 6, 8, 20}) std::printf("time cert_head M=%d %.2f us\n", M, time_us([&] { h.cert(M); }, 40));
     auto* d_loc = dev<DistributedArgmaxCandidate>(64);
     h.cert(8);
+#ifndef QUARANTINE_BASELINE
+    uint32_t* sink_rows = pin<uint32_t>(router_guard::kMaxRows); // host-mapped, as in the runtime
+    std::memset(sink_rows, 0, router_guard::kMaxRows * 4);
+#endif
     std::printf("time rescore_final+pack M=8 %.3f us\n", time_us([&] {
 #ifdef QUARANTINE_BASELINE
         rt_cert_int8_rescore_final_kernel<<<8, 32>>>(h.coarse, reinterpret_cast<int32_t*>(h.coarse + 8 * 48), h.score, h.id, 8, 48, 0);
 #else
         rt_cert_int8_rescore_final_kernel<<<8, 32>>>(h.coarse, reinterpret_cast<int32_t*>(h.coarse + 8 * 48), h.score, h.id, 8, 48, 0, h.xn);
 #endif
+#ifdef QUARANTINE_BASELINE
         rt_lm_head_pack_arg_cands_kernel<<<1, 32>>>(h.score, h.id, d_loc, 8);
+#else
+        rt_lm_head_pack_arg_cands_kernel<<<1, 32>>>(h.score, h.id, d_loc, 8, nullptr, sink_rows);
+#endif
     }, 1000));
     std::printf("time bf16 argmax M=8 %.2f us\n", time_us([&] {
         rt_lm_head_local_argmax_kernel<<<8, 256>>>(h.logits, h.seeds, h.pos, h.temps, h.score, h.id, 8, V, 0); }, 100));
@@ -135,8 +352,10 @@ int run(bool bench) {
                                                       rows > 8 ? word : nullptr, nullptr, 5);
 #endif
     }, 200));
+    test_router(true);
     return 0;
     }
+    test_router(false);
 #ifndef QUARANTINE_BASELINE
     auto* d_loc = dev<DistributedArgmaxCandidate>(64);
     const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
@@ -198,6 +417,16 @@ int run(bool bench) {
         const auto c = get(d_loc, 1);
         REQUIRE(numeric_guard::score_faulted(c[0].score) == (v != 0u));
         if (!v) REQUIRE(std::memcmp(&c[0].score, &clean_s[1][0], 8) == 0);
+    }
+    // Decode: a row the router reported overrides its score, the others keep theirs.
+    h.cert(8);
+    std::memset(row_fault, 0, 64 * 4);
+    row_fault[3] = 1u;
+    rt_lm_head_pack_arg_cands_kernel<<<1, 32>>>(h.score, h.id, d_loc, 8, nullptr, row_fault);
+    const auto rows8 = get(d_loc, 8);
+    for (int m = 0; m < 8; ++m) {
+        REQUIRE(numeric_guard::score_faulted(rows8[m].score) == (m == 3));
+        if (m != 3) REQUIRE(std::memcmp(&rows8[m].score, &clean_s[8][m], 8) == 0);
     }
     // Latent norm: only the owner of a bad row is marked, and good rows keep their bits.
     auto* d_map = dev<int32_t>(L);
