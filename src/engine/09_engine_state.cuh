@@ -66,6 +66,8 @@ struct ds41_engine_t {
     int b18_policy = ds41::GlobalScoredPrefixBudget::kPolicyScored; // Pass 15B: DS41_B18_POLICY (default 3)
     bool b18_snap_canonical_m = true; // Pass 17I: DS41_B18_SNAP_CANONICAL_M (default 1) — causal M snap to canonical CUDA-Graph buckets
     ds41::moe_tetris::TetrisConfig moe_tetris_cfg{}; // Pass 27A: DS41_MOE_TETRIS (default 1) + DS41_B18_RENEWAL_STOP (default 1)
+    ds41::profiled_budget::Config   profiled_budget_cfg{}; // DS41_PROFILED_BUDGET (default 1): 2..16 requests
+    ds41::profiled_budget::SweepLog budget_sweep{};
     bool dspark_slot_compact_enabled = true;  // Pass 27D: DS41_DSPARK_SLOT_COMPACT (default 1) — Level-1 whole-slot DSpark compaction
     int  dspark_c16_blk = 0;                  // Pass 27D: DS41_DSPARK_C16_BLK (default 0=5, opt-in 2|3 for B>=8 A/B)
     bool ctrl_coalesce_trunc_enabled = true;  // Pass 27D: DS41_CTRL_COALESCE_TRUNC (default 1) — piggyback truncate onto next draft/fwd

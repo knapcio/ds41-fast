@@ -91,6 +91,10 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_YTREE_FORK_CONT` | `1` | Multi-token Y-Tree fork continuation (`L_fork = 1..3`). Set `0` for `L_fork = 1`. |
 | `DS41_DSPARK_INGRAPH_YCONT` | `1` | In-graph Markov continuation for Y-Tree branch 0. Set `0` to disable. |
 | `DS41_C64_K0_MIN_SLOTS` | `48` | High-concurrency slot threshold where drafting switches to `K=0` (`0` disables crossover). |
+| `DS41_PROFILED_BUDGET` | `1` | Verify budget for 2–16 concurrent requests from a frozen cost table. Set `0` for the PB-B18 / MoE-TETRIS budget (the `DS41_B18_*` and `DS41_MOE_TETRIS_*` rows below). |
+| `DS41_PROFILED_BUDGET_MAX_M` | `64` | Largest verify batch the profiled budget may choose (`2..64`). |
+| `DS41_PROFILED_BUDGET_TABLE` | unset | Replaces cost-table rows: `C:ms,...;C:...` with `C` in `2,4,8,16` and nine values for `M = 1,8,9,16,17,24,32,48,64`. |
+| `DS41_PROFILED_BUDGET_SWEEP` | `0` | Calibration only: cycles the verify batch size and logs each step time on rank 0. |
 | `DS41_B18_BUDGET_C4` | `20` | PB-B18 verify row budget anchor at concurrency 4. |
 | `DS41_B18_BUDGET_C8` | `24` | PB-B18 verify row budget anchor at concurrency 8. |
 | `DS41_B18_CUTOFF_C4` | `0.55` | MoE-TETRIS survival cutoff anchor at concurrency 4. |

@@ -6,6 +6,14 @@ Faster single-stream decode: L2 prefetch in every decode wait window.
 
 **Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
 
+### Concurrent Decode
+
+- **Profiled verify budget for 2–16 requests (`DS41_PROFILED_BUDGET`, default `1`):** each step picks the verify batch size with the most expected tokens per millisecond over all feasible graph sizes, from a frozen cost table indexed by rows, concurrency and context.
+  - Every request may draft. The previous budget gave no drafts to a request more than 16 tokens ahead of a peer with a similar `max_tokens`, so with staggered requests usually only one of eight drafted.
+  - Draft survival blends the shortlist posterior with the DSpark confidence head. The posterior alone was overconfident at T=0.6–0.7 (predicted 0.82, accepted 0.73).
+  - No wall clock enters the decision and rank 0 broadcasts it as before. Output is unchanged; only the number of verified rows differs. It applies to shared-Gumbel and greedy verify. `DS41_PROFILED_BUDGET=0` restores the previous budget.
+  - The table is measured up to 24 rows at 2–8 requests and extrapolated beyond. `DS41_PROFILED_BUDGET_SWEEP=1` logs the step times to replace it through `DS41_PROFILED_BUDGET_TABLE`.
+
 ### Single-Stream Decode
 
 - **Wait-window L2 prefetch (`DS41_L2PF_WINDOWS`, default `15`):** v0.7.8 moved the deferred mHC projection out of the AllReduce windows, so decode now spends those windows, and the q AllGather wait, waiting on the network with DRAM idle. The waiting kernel's spare warps prefetch the weights read next and stop when the collective lands:
