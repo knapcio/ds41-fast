@@ -1,6 +1,7 @@
 // tests/test_prefix_image_host.cpp — prefix reuse across image and text prompts
 // (include/ds41_prefix_image.hpp): image matching, the two caps, the checkpoint gate with images
 // and a chain fuzz against a row-level model of what a cold prefill computes.
+#include "ds41_glp.hpp"
 #include "ds41_prefix_image.hpp"
 
 #include <cstdint>
@@ -271,7 +272,24 @@ static void test_chain_fuzz(bool class_matters, uint32_t seed) {
     REQUIRE(g_resume > 100 && g_ckpt > 5 && g_forced > 10);
 }
 
+// The class rule must follow the ping-pong selection, GLP included: with DS41_PP_GLP=1 a steered
+// text chunk runs ping-pong and a vision chunk does not.
+void test_class_rule_with_glp() {
+    using ds41::GlpHookPoint;
+    for (bool on : {false, true}) {
+        for (auto hook : {GlpHookPoint::HcFoldPreEngram, GlpHookPoint::PostLayerResidual}) {
+            for (bool alpha : {false, true}) { // alpha 0 steers no layer
+                const bool rule = ds41::prefix_image::vision_changes_dispatch(0, 20, [&](int L) {
+                    return ds41::glp::glp_layer_blocks_pingpong(alpha && L >= 1 && L <= 30, hook, on);
+                });
+                REQUIRE(rule == (!alpha || (on && hook == GlpHookPoint::HcFoldPreEngram)));
+            }
+        }
+    }
+}
+
 int main() {
+    test_class_rule_with_glp();
     test_image_match();
     test_reuse_cap();
     test_gate();

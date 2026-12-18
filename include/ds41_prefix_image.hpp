@@ -197,6 +197,17 @@ inline prefix_resume::CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hi
     return r;
 }
 
+// Does a vision chunk run other kernels than a text chunk? A vision chunk never takes ping-pong; a
+// text chunk does unless some layer of [start, end) blocks it (a steered layer, see
+// glp::glp_layer_blocks_pingpong). Must use the predicate forward_tokens uses to select ping-pong.
+template <typename BlocksPingpong>
+constexpr bool vision_changes_dispatch(int start, int end, BlocksPingpong blocks) {
+    for (int L = start; L < end; ++L) {
+        if (blocks(L)) return false;
+    }
+    return true;
+}
+
 // Class of the chunk [lo, hi) that the engine is about to prefill. A chunk with image rows is a
 // vision chunk by itself; `replay` (the request reused a prefix) adds the class of the cold chunk.
 inline bool chunk_vision_class(const Marks& m, int32_t lo, int32_t hi, int32_t chunk, bool replay) noexcept {

@@ -1437,17 +1437,17 @@ public:
     void set_next_vision_class(bool on) noexcept { pending_vision_class_ = on && vision_enabled_; }
 
     // Does an image row change the dispatch of the OTHER rows of its prefill chunk? Yes where
-    // ping-pong may run (a vision chunk never does). No if GLP steers a layer every ping-pong span
-    // contains: forward_tokens then runs every chunk single-batch. Conservative: true when unsure.
+    // ping-pong may run (a vision chunk never does). No if a GLP vector blocks ping-pong in a layer
+    // every ping-pong span contains: forward_tokens then runs every chunk single-batch. With
+    // DS41_PP_GLP=1 a steered text chunk takes ping-pong, so the answer is yes as without GLP.
+    // Conservative: true when unsure.
     bool vision_chunk_changes_dispatch() const noexcept {
         int span_end = std::min(cfg_.end_layer, 20); // shortest pp_end_layer in forward_tokens
         if (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer) {
             span_end = std::min(span_end, dspark_tap_layers_[0]);
         }
-        for (int L = cfg_.start_layer; L < span_end; ++L) {
-            if (glp_layer_active(L)) return false;
-        }
-        return true;
+        return ds41::prefix_image::vision_changes_dispatch(
+            cfg_.start_layer, span_end, [this](int L) { return glp_layer_blocks_pingpong(L); });
     }
 
     // Verify all bound MoE layers carry exact [384] BF16 or F32 `layers.{L}.ffn.gate.bias_vl`.

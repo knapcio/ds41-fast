@@ -93,7 +93,7 @@ $(BUILD)/test_prefix_resume_host: tests/test_prefix_resume_host.cpp include/ds41
 $(BUILD)/test_prefill_thresholds_host: tests/test_prefill_thresholds_host.cpp include/ds41_prefix_resume.hpp include/ds41_prefill_moe_tma.cuh include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_pingpong.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_prefill_thresholds_host.cpp -o $@
 
-$(BUILD)/test_prefix_image_host: tests/test_prefix_image_host.cpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_prefix_image_host: tests/test_prefix_image_host.cpp include/ds41_glp.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_prefix_image_host.cpp -o $@
 
 $(BUILD)/test_prefix_gate_host: tests/test_prefix_gate_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
@@ -705,7 +705,7 @@ $(ASAN_BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src
 $(ASAN_BUILD)/test_prefix_resume_host: tests/test_prefix_resume_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_prefix_resume_host.cpp -o $@
 
-$(ASAN_BUILD)/test_prefix_image_host: tests/test_prefix_image_host.cpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_prefix_image_host: tests/test_prefix_image_host.cpp include/ds41_glp.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_prefix_image_host.cpp -o $@
 
 $(ASAN_BUILD)/test_prefix_gate_host: tests/test_prefix_gate_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
