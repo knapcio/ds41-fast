@@ -76,7 +76,11 @@ GLP never modifies DSpark's own 3 MTP layers. Speculative verification stays dis
 With alpha > 0, some optimizations are switched off around steered layers:
 
 - Cross-layer mHC and PDL fusions stop only at steered layer boundaries.
-- Prefill ping-pong is disabled for its whole range if any steered layer falls inside it. With CED active, this includes direction `19` under `hc_fold_pre_engram`, which folds on entry to Layer `20`.
+- Prefill ping-pong keeps running with `hc_fold_pre_engram` vectors. Both hooks project single rows that each microbatch already holds, so they add no communication and no event. The FFN post-update and the fold run as one kernel at steered boundaries. With CED active, direction `19` folds while the last ping-pong layer closes, before the Layer `20` KV write.
+- `residual_stream_post_layer` vectors still disable ping-pong for its whole range if any steered layer falls inside it.
+- `DS41_PP_GLP=0` restores the single-batch prefill of v0.7.9 and earlier for every GLP vector.
+
+**Numerics.** Ping-pong and single-batch prefill use different kernels, so they round differently, with or without GLP. The GLP arithmetic per row is the same in both. With an `hc_fold_pre_engram` vector and alpha > 0, outputs can therefore differ at the rounding level from v0.7.9 and from `DS41_PP_GLP=0`. Alpha `0` stays bit-identical to a run without GLP. `DS41_PP_GLP` is part of the startup agreement, so ranks with different values refuse to start.
 
 ## Accepted GGUF v3 Profile (Fail-Closed)
 
