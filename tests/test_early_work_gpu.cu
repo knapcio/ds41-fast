@@ -56,9 +56,10 @@ struct Step { // everything the engine can see after a step
     std::vector<double> score;
     std::vector<float> conf;
     uint64_t window = 0;
-    bool operator==(const Step& o) const {
-        return tok == o.tok && draft == o.draft && window == o.window &&
-               !std::memcmp(score.data(), o.score.data(), score.size() * 8) && !std::memcmp(conf.data(), o.conf.data(), conf.size() * 4);
+    // Bits: 1 tokens, 2 scores, 4 drafts, 8 draft confidences, 16 window KV.
+    int diff(const Step& o) const {
+        return (tok != o.tok) | (score.size() != o.score.size() || std::memcmp(score.data(), o.score.data(), score.size() * 8)) << 1 |
+               (draft != o.draft) << 2 | (std::memcmp(conf.data(), o.conf.data(), conf.size() * 4) != 0) << 3 | (window != o.window) << 4;
     }
 };
 
@@ -132,18 +133,25 @@ struct Rig {
         if (!rt.has_dspark()) DIE("the pack has no DSpark weights");
     }
 
-    // `steps` decode steps in slot 0 after a 40-token prompt. rows[i] verify rows, acc[i] of them kept.
+    // Decode steps after a 40-token prompt. rows[i] verify rows: up to 9 (K = 8) in slot 0, of which
+    // acc[i] are kept, the rest in slot 1, of which about half are kept. Only slot 0 is drafted.
     std::vector<Step> run(unsigned mask, const std::vector<int>& rows, const std::vector<int>& acc, bool state, double* ms) {
         std::string err;
         rt.debug_set_early_work(mask);
-        if (!rt.kv_pool().reset_slot(0)) DIE("reset");
-        rt.reset_dspark_window_slot(0);
         std::vector<int32_t> s(40, 0), t(40), p(40);
         for (int i = 0; i < 40; ++i) { t[i] = (i * 7919 + 13) % 120000; p[i] = i; }
-        ForwardOutput fo{};
-        fo.lm_head_last_row_only = true;
-        if (!rt.forward_tokens(s.data(), t.data(), p.data(), 40, nullptr, &fo, nullptr, nullptr, &err, 40u)) DIE("prefill: %s", err.c_str());
-        int32_t last = 17, base = 40;
+        // A slot reset leaves old entries in the window rings. The drafter never reads them, but the hash does.
+        for (int l = 0; l < ds41::kDsparkLayers; ++l)
+            CU(cudaMemset(const_cast<__nv_bfloat16*>(rt.d_dspark_win_kv(l)), 0, 2 * size_t(ds41::kSwaWindow) * ds41::kHeadDim * 2));
+        for (int slot : {1, 0}) {
+            if (!rt.kv_pool().reset_slot(slot)) DIE("reset");
+            rt.reset_dspark_window_slot(slot);
+            std::fill(s.begin(), s.end(), slot);
+            ForwardOutput fo{};
+            fo.lm_head_last_row_only = true;
+            if (!rt.forward_tokens(s.data(), t.data(), p.data(), 40, nullptr, &fo, nullptr, nullptr, &err, 40u)) DIE("prefill: %s", err.c_str());
+        }
+        int32_t last = 17, base = 40, base1 = 40;
         constexpr int K = 5;
         int32_t draft[16]{}; float conf[16]{};
         ds41::SampleParams sp{1234u, 0.0f, 1.0f, 0};
@@ -156,23 +164,34 @@ struct Rig {
         auto t0 = Clock::now();
         int timed = 0;
         for (size_t i = 0; i < rows.size(); ++i) {
-            const int M = rows[i], keep = acc[i];
+            const int M = rows[i], m0 = std::min(M, 9), m1 = M - m0, keep = std::min(acc[i], m0), keep1 = (m1 + 1) / 2;
             if (ms && i == 2) { CU(cudaDeviceSynchronize()); t0 = Clock::now(); }
             if (ms && i >= 2) ++timed;
             std::vector<int32_t> vs(M, 0), vt(M), vp(M);
             std::vector<ds41::SampleParams> vsp(M, sp);
-            for (int m = 0; m < M; ++m) { vt[m] = m == 0 ? last : (m <= K ? draft[m - 1] : (base * 31 + m * 977) % 120000); vp[m] = base + m; }
+            for (int m = 0; m < M; ++m) {
+                vs[m] = m < m0 ? 0 : 1;
+                vp[m] = m < m0 ? base + m : base1 + m - m0;
+                vt[m] = m == 0 ? last : (m <= std::min(K, m0 - 1) ? draft[m - 1] : (vp[m] * 31 + m * 977) % 120000);
+            }
             spin_us(seam_plan_us);
-            if (!rt.kv_pool().snapshot_slot_for_spec(0, M - 1, rt.stream())) DIE("snapshot");
+            if (!rt.kv_pool().snapshot_slot_for_spec(0, m0 - 1, rt.stream()) ||
+                (m1 && !rt.kv_pool().snapshot_slot_for_spec(1, m1 - 1, rt.stream()))) DIE("snapshot");
             ForwardOutput f{};
             fwd_t0 = Clock::now();
             if (!rt.forward_tokens(vs.data(), vt.data(), vp.data(), M, vsp.data(), &f, nullptr, nullptr, &err)) DIE("verify M=%d: %s", M, err.c_str());
             spin_us(seam_accept_us);
-            if (!rt.commit_slot_tap_from_batch(0, keep - 1, &err) || !rt.kv_pool().truncate_slot(0, base + keep, rt.stream())) DIE("truncate: %s", err.c_str());
-            rt.truncate_dspark_window_slot(0, base + keep);
-            std::vector<int32_t> cr(keep), cp(keep), cs(keep, 0);
-            for (int k = 0; k < keep; ++k) { cr[k] = k; cp[k] = base + k; }
-            if (!rt.commit_dspark_window_from_batch(cs.data(), cr.data(), cp.data(), keep, &err, true)) DIE("commit: %s", err.c_str());
+            std::vector<int32_t> cr, cp, cs;
+            auto finish = [&](int slot, int first, int b0, int n) {
+                if (!rt.commit_slot_tap_from_batch(slot, first + n - 1, &err) || !rt.kv_pool().truncate_slot(slot, b0 + n, rt.stream()))
+                    DIE("truncate: %s", err.c_str());
+                rt.truncate_dspark_window_slot(slot, b0 + n);
+                for (int k = 0; k < n; ++k) { cs.push_back(slot); cr.push_back(first + k); cp.push_back(b0 + k); }
+            };
+            finish(0, 0, base, keep);
+            if (m1) finish(1, m0, base1, keep1);
+            if (!rt.commit_dspark_window_from_batch(cs.data(), cr.data(), cp.data(), int(cs.size()), &err, true)) DIE("commit: %s", err.c_str());
+            if (m1) base1 += keep1;
             base += keep;
             last = f.sampled[keep - 1].token_id;
             do_draft();
@@ -181,7 +200,7 @@ struct Rig {
                 for (auto& x : f.sampled) { st.tok.push_back(x.token_id); st.score.push_back(x.best_score); }
                 st.draft.assign(draft, draft + K); st.conf.assign(conf, conf + K);
                 CU(cudaDeviceSynchronize());
-                std::vector<uint16_t> win(size_t(ds41::kSwaWindow) * ds41::kHeadDim);
+                std::vector<uint16_t> win(2 * size_t(ds41::kSwaWindow) * ds41::kHeadDim); // slots 0 and 1
                 for (int l = 0; l < ds41::kDsparkLayers; ++l) {
                     CU(cudaMemcpy(win.data(), rt.d_dspark_win_kv(l), win.size() * 2, cudaMemcpyDeviceToHost));
                     st.window = fnv(win.data(), win.size() * 2, st.window + 1);
@@ -201,24 +220,25 @@ int main(int argc, char** argv) {
     const bool bench = argc > 4 && !std::strcmp(argv[2], "bench");
     if (!bench) {
     std::vector<int> rows, acc;
-    for (int i = 0; i < 48; ++i) { rows.push_back(i % 17 == 16 ? 20 : 1 + (i * 5) % 16); acc.push_back(1 + (i * 7) % rows.back()); }
+    for (int i = 0; i < 48; ++i) { rows.push_back(1 + (i * 5) % 18); acc.push_back(1 + (i * 7) % std::min(rows.back(), 9)); }
     const auto ref = rig.run(0u, rows, acc, true, nullptr);
     int finite = 0;
     for (auto& s : ref) for (double v : s.score) finite += std::isfinite(v);
     std::printf("reference: %zu steps, %d finite scores, tokens of step 5:", ref.size(), finite);
     for (int t : ref[5].tok) std::printf(" %d", t);
     std::printf("\n");
+    // Mask 0 comes first: it is the control. If it differs, the loop itself does not repeat.
     for (unsigned mask : {0u, 1u, 2u, 4u, 8u, 15u}) {
         for (double late : {0.0, 900.0}) {
             rig.host_gathers = 0; rig.l1_ready_us = late;
             const auto got = rig.run(mask, rows, acc, true, nullptr);
-            int diff = 0, first = -1;
-            for (size_t i = 0; i < ref.size(); ++i) if (!(got[i] == ref[i])) { if (!diff++) first = int(i); }
+            int diff = 0, first = -1, what = 0;
+            for (size_t i = 0; i < ref.size(); ++i) if (const int d = got[i].diff(ref[i])) { if (!diff++) first = int(i); what |= d; }
             int want = 0;
             for (int M : rows) want += (mask & 1u) && M <= ds41::early_work::kMaxRows;
             const bool path = rig.host_gathers == want;
             std::printf("mask %2u, layer 1 rows at %4.0f us: %d of %zu steps differ%s, host gathers %d/%d %s\n", mask, late, diff, ref.size(),
-                        diff ? (" (first " + std::to_string(first) + ")").c_str() : "", rig.host_gathers, want, (diff || !path) ? "FAIL" : "ok");
+                        diff ? (" (first " + std::to_string(first) + ", fields " + std::to_string(what) + ")").c_str() : "", rig.host_gathers, want, (diff || !path) ? "FAIL" : "ok");
             bad += diff != 0 || !path;
         }
     }
