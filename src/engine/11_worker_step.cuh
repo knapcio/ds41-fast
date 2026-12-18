@@ -183,6 +183,7 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
                 return DS41_ERR_INTERNAL;
             }
+            trim_idle_ckpt_buffers_locked(engine);
             std::string cerr;
             const bool use_resident =
                 (ckpt_id == 1) && ds41::runtime::ResidentSlotCheckpointMeta::env_enabled();
@@ -232,37 +233,13 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 }
                 return DS41_OK;
             }
+            // Consuming adoption: apply + all-rank vote; a failed vote resets the slot on every
+            // rank (rank 0 then prefills cold). Never a worker-only error.
             const int32_t ckpt_id = spec_k_cmd;
             const int32_t new_len = positions.empty() ? 0 : positions[0];
-            if (reset_slot_id < 0 || static_cast<size_t>(reset_slot_id) >= engine->slot_checkpoints.size() ||
-                ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
+            bool committed = false;
+            if (!consuming_adopt_apply_and_vote_locked(engine, reset_slot_id, ckpt_id, new_len, &committed)) {
                 return DS41_ERR_INTERNAL;
-            }
-            const auto& snap =
-                engine->slot_checkpoints[static_cast<size_t>(reset_slot_id)][static_cast<size_t>(ckpt_id)];
-            std::string rerr;
-            if (!engine->tp4_runtime.restore_slot_state(reset_slot_id, snap, &rerr)) {
-                std::fprintf(stderr, "[ds41_engine] worker rank=%u restore_slot_state failed: %s\n",
-                             engine->cfg.rank, rerr.c_str());
-                return DS41_ERR_INTERNAL;
-            }
-            if (static_cast<size_t>(reset_slot_id) < engine->slot_history.size() &&
-                new_len >= 0 &&
-                engine->slot_history[static_cast<size_t>(reset_slot_id)].size() > static_cast<size_t>(new_len)) {
-                engine->slot_history[static_cast<size_t>(reset_slot_id)].resize(static_cast<size_t>(new_len));
-            }
-            if (engine->tp4_runtime.hfd_enabled() &&
-                static_cast<size_t>(reset_slot_id) < engine->slot_history.size()) {
-                (void)engine->tp4_runtime.reset_hfd_slot(reset_slot_id);
-                const auto& whist = engine->slot_history[static_cast<size_t>(reset_slot_id)];
-                if (whist.size() >= 2u) {
-                    (void)engine->tp4_runtime.prime_hfd_slot(
-                        reset_slot_id, whist.data(), static_cast<int32_t>(whist.size()));
-                }
-            }
-            for (int c = 0; c < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot; ++c) {
-                auto& ck = engine->slot_checkpoints[static_cast<size_t>(reset_slot_id)][static_cast<size_t>(c)];
-                if (ck.seq_len > new_len || ck.resident_in_place) ck.invalidate();
             }
             return DS41_OK;
         }

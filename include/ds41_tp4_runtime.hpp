@@ -657,6 +657,19 @@ public:
     // whole pages are shared (reference counted, read-only), the partially filled tail page is
     // copied into a fresh private page (kv_copy_page). The donor is not modified.
     bool clone_prefix_pages(int dst_slot, int src_slot, int len, const int32_t* comp_lens);
+    // True if truncating `slot_id` to `len` would release or append into a page another slot
+    // also holds (see ds41::prefix_resume::pages_shared_from). A consuming adoption at `len` is
+    // then refused (rank 0 decides before any broadcast).
+    bool pages_shared_from(int slot_id, int len) const noexcept {
+        if (slot_id < 0 || slot_id >= max_slots_ || len < 0) return true;
+        for (int src = 0; src < kNumKvSources; ++src) {
+            if (ds41::prefix_resume::pages_shared_from(host_page_tables_[static_cast<size_t>(slot_id)][src],
+                                                       len / kKvCompressRatios[src], page_shares_)) {
+                return true;
+            }
+        }
+        return false;
+    }
     // Per-slot write redirect: while armed for `slot_id`, run_kv_source_write sets that slot's
     // page-table entries for [replay_start, keep_len) to the -1 sentinel around each write. Every
     // writer variant already skips entries whose physical page is < 0, so the stores are

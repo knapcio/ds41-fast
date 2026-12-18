@@ -90,7 +90,7 @@ $(BUILD)/test_swa_cone_host: tests/test_swa_cone_host.cpp include/ds41_swa_cone.
 $(BUILD)/test_prefix_resume_host: tests/test_prefix_resume_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_prefix_resume_host.cpp -o $@
 
-$(BUILD)/test_prefix_share_host: tests/test_prefix_share_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_prefix_share_host: tests/test_prefix_share_host.cpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_prefix_share_host.cpp -o $@
 
 $(BUILD)/test_prefix_cancel_park_host: tests/test_prefix_cancel_park_host.cpp include/ds41_prefix_cancel_park.hpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
@@ -667,7 +667,7 @@ $(ASAN_BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src
 $(ASAN_BUILD)/test_prefix_resume_host: tests/test_prefix_resume_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_prefix_resume_host.cpp -o $@
 
-$(ASAN_BUILD)/test_prefix_share_host: tests/test_prefix_share_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_prefix_share_host: tests/test_prefix_share_host.cpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_prefix_share_host.cpp -o $@
 
 $(ASAN_BUILD)/test_prefix_cancel_park_host: tests/test_prefix_cancel_park_host.cpp include/ds41_prefix_cancel_park.hpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)

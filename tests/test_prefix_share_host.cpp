@@ -7,6 +7,7 @@
 //     and truncate_slot's copy-on-write of a shared tail page. It reproduces the hazard the COW
 //     fixes (a slot truncated into a page another slot still holds, then appending into it) and
 //     checks that no holder ever sees another holder's writes, with random fuzz.
+#include "ds41_prefix_limits.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_spec.hpp"
 
@@ -306,12 +307,161 @@ static void test_fuzz_shared_pages() {
     std::printf("  shared-page fuzz: %d operations, every holder reads only its own writes\n", ops);
 }
 
+// ---------------------------------------------------------------------------
+// Review fixes (Fable, 2026-12-18)
+// ---------------------------------------------------------------------------
+
+// P1: a consuming adoption may only truncate into pages nobody else holds.
+static void test_consuming_adopt_refused_below_share_horizon() {
+    ModelPool p(64);
+    REQUIRE(p.append(0, 1000, 1));                 // donor: checkpoint at 600, prefill to 1000
+    p.share(1, 0, 896);                            // resume child holds pages [0, 896)
+    pr::PageShareCounts& sc = p.shares;
+    // Truncating the donor to 600 keeps page 9 (entries 576..639) and releases 10..15:
+    // pages 9..13 are shared -> refused. At 896 (page 14 on) nothing is shared -> allowed.
+    REQUIRE(pr::pages_shared_from(p.tables[0], 600, sc));
+    REQUIRE(pr::pages_shared_from(p.tables[0], 895, sc));
+    REQUIRE(!pr::pages_shared_from(p.tables[0], 896, sc));
+    REQUIRE(!pr::pages_shared_from(p.tables[0], 1000, sc));
+    // The old budget credited every donor page above 600 as freed by the truncation: only the
+    // unshared ones are. With the refusal the credit is exact.
+    const int free_before = static_cast<int>(p.free_list.size());
+    REQUIRE(p.truncate(0, 896));
+    REQUIRE(static_cast<int>(p.free_list.size()) == free_before + (16 - 14)); // pages 14, 15 freed
+    REQUIRE(p.accounting_ok());
+    // No sharing at all: never refused.
+    pr::PageShareCounts empty;
+    REQUIRE(!pr::pages_shared_from(p.tables[0], 0, empty));
+}
+
+// P1: parked tokens after a consuming adoption: the adopted slot leaves and links to it stop
+// discounting.
+static void test_budget_without_adopted_donor() {
+    ParkedSlotPrefixManager m;
+    REQUIRE(m.park_slot(1, std::vector<int32_t>(10000, 1), {{0, 10000}}));
+    ParkedSlotPrefixManager::ShareLink link{1, m.parked_serial(1), 8192};
+    REQUIRE(m.park_slot(2, std::vector<int32_t>(12000, 1), {{0, 12000}}, false, link));
+    REQUIRE(m.total_parked_kv_tokens() == 10000u + 12000u - 8192u);
+    REQUIRE(m.total_parked_kv_tokens_without(1) == 12000u);       // child pays its full prefix
+    REQUIRE(m.total_parked_kv_tokens_without(2) == 10000u);
+    REQUIRE(m.total_parked_kv_tokens_without(-1) == m.total_parked_kv_tokens());
+}
+
+// P2: after abandoning a resume plan the restored checkpoint match is shared when possible.
+static void test_share_plan_recomputed_after_abandon() {
+    REQUIRE(!pr::share_plan_wanted(true, true, false, true, true, true));   // resume chosen
+    REQUIRE(pr::share_plan_wanted(false, true, false, true, true, true));   // resume abandoned
+    REQUIRE(!pr::share_plan_wanted(false, true, true, true, true, true));   // vision
+    REQUIRE(!pr::share_plan_wanted(false, true, false, false, true, true)); // disabled
+    REQUIRE(!pr::share_plan_wanted(false, true, false, true, false, true)); // resident snapshot
+    REQUIRE(!pr::share_plan_wanted(false, false, false, true, true, true)); // no match
+}
+
+// P2: lineage-aware LRU. A share chain is as recent as its newest member; the least recent
+// lineage goes first, inside it the oldest member.
+static void test_lineage_lru_and_cap() {
+    ParkedSlotPrefixManager m;
+    auto park = [&](int slot, int donor) {
+        ParkedSlotPrefixManager::ShareLink l{};
+        if (donor >= 0) l = {donor, m.parked_serial(donor), 4096};
+        REQUIRE(m.park_slot(slot, std::vector<int32_t>(5000, slot), {{0, 5000}}, false, l));
+    };
+    park(10, -1);            // conversation X: 10 <- 11 <- 12 (chain), oldest root
+    park(20, -1);            // conversation Y: single slot, parked after X's root
+    park(11, 10);
+    park(12, 11);
+    REQUIRE(m.lineage(12) == (std::vector<int32_t>{10, 11, 12}));
+    REQUIRE(m.lineage(20) == (std::vector<int32_t>{20}));
+    // Plain LRU would take 10 (X's root, oldest tick) although X is the most recent lineage.
+    REQUIRE(m.select_lru_evict_slot() == 20);
+    REQUIRE(m.select_lru_evict_slot(20) == 10);   // then X, root first
+    m.touch(20);                                  // Y becomes the most recent lineage
+    REQUIRE(m.select_lru_evict_slot() == 10);
+    // Lineage cap: at most 2 members of X stay; the oldest goes, never the just-parked slot.
+    REQUIRE(m.lineage_cap_victims(12, 2) == (std::vector<int32_t>{10}));
+    REQUIRE(m.lineage_cap_victims(12, 3).empty());
+    REQUIRE(m.lineage_cap_victims(12, 0).empty());
+    m.touch(10);                                  // the just-parked slot itself is never a victim
+    REQUIRE(m.lineage_cap_victims(10, 1) == (std::vector<int32_t>{11, 12}));
+    // Evicting a member breaks the chain into lineages that follow the live links.
+    REQUIRE(m.evict_slot(11));
+    REQUIRE(m.lineage(12) == (std::vector<int32_t>{12}));
+    REQUIRE(m.lineage(10) == (std::vector<int32_t>{10}));
+}
+
+struct FakeSnap {
+    std::vector<uint16_t> win_ring_bf16, taps_bf16, last_hidden_bf16, dspark_win_kv_bf16;
+    std::vector<float> carry_ckv, carry_cscore;
+};
+
+// P2: host snapshot budget.
+static void test_snapshot_budget() {
+    unsetenv("DS41_PREFIX_CHAIN_MAX");
+    unsetenv("DS41_PREFIX_CKPT_HOST_MIB");
+    REQUIRE(ds41::prefix_limits::chain_max_from_env() == 4);
+    REQUIRE(ds41::prefix_limits::ckpt_host_budget_from_env() == (256ull << 20));
+    setenv("DS41_PREFIX_CHAIN_MAX", "0", 1);
+    REQUIRE(ds41::prefix_limits::chain_max_from_env() == 0);
+    setenv("DS41_PREFIX_CKPT_HOST_MIB", "1", 1);
+    REQUIRE(ds41::prefix_limits::ckpt_host_budget_from_env() == (16ull << 20));
+    unsetenv("DS41_PREFIX_CHAIN_MAX");
+    unsetenv("DS41_PREFIX_CKPT_HOST_MIB");
+    // A real snapshot: 40 x 128 x 512 BF16 rings + carries + 3 taps + last hidden + 1 DSpark layer.
+    FakeSnap f;
+    f.win_ring_bf16.resize(static_cast<size_t>(kNumLayers) * kSwaWindow * kHeadDim);
+    f.carry_ckv.resize(3 * kHeadDim);
+    f.carry_cscore.resize(3 * kHeadDim);
+    f.taps_bf16.resize(3u * kHiddenSize);
+    f.last_hidden_bf16.resize(kHiddenSize);
+    f.dspark_win_kv_bf16.resize(static_cast<size_t>(kSwaWindow) * kHeadDim);
+    const uint64_t b = ds41::prefix_limits::snapshot_host_bytes(f);
+    REQUIRE(b >= 5242880u && b < 6000000u);
+    std::printf("  checkpoint snapshot: %.2f MB host per rank\n", static_cast<double>(b) / 1e6);
+    ds41::prefix_limits::release_snapshot_buffers(f);
+    REQUIRE(ds41::prefix_limits::snapshot_host_bytes(f) == 0u);
+    // Eviction loop: evicts LRU until under budget, never the kept slot, stops without victims.
+    ParkedSlotPrefixManager m;
+    std::map<int, uint64_t> bytes;
+    for (int sl = 0; sl < 8; ++sl) {
+        REQUIRE(m.park_slot(sl, std::vector<int32_t>(1000, sl), {{0, 1000}}));
+        bytes[sl] = b;
+    }
+    auto total = [&]() { uint64_t t = 0; for (auto& kv : bytes) t += kv.second; return t; };
+    const uint64_t budget = 3 * b + 1;
+    std::vector<int32_t> evicted;
+    REQUIRE(ds41::prefix_limits::evict_while(
+        [&]() { return total() > budget; },
+        [&](int32_t keep) { return m.select_lru_evict_slot(keep); },
+        [&](int32_t v) { evicted.push_back(v); bytes.erase(v); return m.evict_slot(v); },
+        7));
+    REQUIRE(evicted == (std::vector<int32_t>{0, 1, 2, 3, 4}));
+    REQUIRE(total() <= budget && m.is_parked(7));
+    // Only the kept slot left and still over: the loop ends without evicting it.
+    std::vector<int32_t> none;
+    REQUIRE(ds41::prefix_limits::evict_while([&]() { return true; },
+        [&](int32_t keep) { return m.parked_count() == 1u ? -1 : m.select_lru_evict_slot(keep); },
+        [&](int32_t v) { none.push_back(v); return m.evict_slot(v); }, 7));
+    REQUIRE(m.is_parked(7));
+}
+
+static void test_startup_tag_park_vote() {
+    REQUIRE(pr::startup_proto_tag(0, false, true) != 0ULL);  // consuming adoption votes too
+    REQUIRE(pr::startup_proto_tag(2, true, true) != pr::startup_proto_tag(2, true, false));
+    REQUIRE(pr::startup_proto_tag(0, false, false) == 0ULL);  // PARK=0: digest unchanged
+}
+
 int main() {
     test_protocol_helpers();
     test_share_keeps_donor_parked();
     test_cow_fixes_truncate_into_shared_page();
     test_clone_is_isolated();
     test_fuzz_shared_pages();
+    test_consuming_adopt_refused_below_share_horizon();
+    test_budget_without_adopted_donor();
+    test_share_plan_recomputed_after_abandon();
+    test_lineage_lru_and_cap();
+    test_snapshot_budget();
+    test_startup_tag_park_vote();
     std::printf("test_prefix_share_host: OK\n");
     return 0;
 }

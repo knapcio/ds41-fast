@@ -310,12 +310,15 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
 // enabled, so a peer without (or with a different) resume protocol fails closed at boot.
 // Version 4: CMD_ADOPT_PARKED also carries kAdoptFlagShare (DS41_PREFIX_SHARE) and truncation
 // copies a shared tail page before appending into it.
-inline constexpr uint64_t kResumeProtoVersion = 4;
-inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false) noexcept {
-    return (level <= 0 && !share)
+// Version 5: a plain (consuming) CMD_ADOPT_PARKED also runs the all-rank vote, so the tag is
+// folded in whenever prefix parking is on (`park`).
+inline constexpr uint64_t kResumeProtoVersion = 5;
+inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false) noexcept {
+    return (level <= 0 && !share && !park)
                ? 0ULL
                : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) |
-                  (static_cast<uint64_t>(level < 0 ? 0 : (level & 0xFF)) << 24) | (share ? 0x00100000ULL : 0ULL));
+                  (static_cast<uint64_t>(level < 0 ? 0 : (level & 0xFF)) << 24) | (share ? 0x00100000ULL : 0ULL) |
+                  (park ? 0x00200000ULL : 0ULL));
 }
 
 // All-rank admission protocol for a resume (CMD_ADOPT_PARKED + kAdoptFlagResume): every rank
@@ -383,6 +386,13 @@ inline constexpr bool share_snapshot_eligible(bool valid, bool resident, int32_t
     return valid && !resident && hit_len > 0 && snap_len == hit_len;
 }
 
+// Admission: serve a checkpoint match by a share (DS41_PREFIX_SHARE) when no resume plan is
+// chosen; recomputed whenever the resume plan is abandoned and the checkpoint match restored.
+inline constexpr bool share_plan_wanted(bool resume_found, bool park_found, bool has_vision, bool enabled,
+                                        bool snapshot_ok, bool history_ok) noexcept {
+    return !resume_found && park_found && !has_vision && enabled && snapshot_ok && history_ok;
+}
+
 // Tokens a child holds through whole pages shared with its donor (counted once in the parked
 // budget while both are parked): all sources page-aligned below `len`.
 inline constexpr int32_t shared_prefix_tokens(int32_t len) noexcept {
@@ -415,6 +425,19 @@ public:
 private:
     std::vector<uint16_t> extra_;
 };
+
+// A consuming adoption truncates the slot to `entries` compressed entries of a source and then
+// appends from there. It is safe only if no page from index floor(entries / 64) on (the page the
+// next append writes into, and every page the truncation releases) has another holder: those
+// pages are then freed or written by this slot alone, and the admission budget's credit for
+// them is real.
+inline bool pages_shared_from(const std::vector<int32_t>& table, int32_t entries, const PageShareCounts& sc) noexcept {
+    if (!sc.active() || entries < 0) return false;
+    for (size_t i = static_cast<size_t>(entries / 64); i < table.size(); ++i) {
+        if (table[i] >= 0 && sc.refs(table[i]) > 0) return true;
+    }
+    return false;
+}
 
 // Pages a child shares with its donor for keep length `len` (64 entries per page).
 inline constexpr int32_t shared_pages_for(int32_t len) noexcept {

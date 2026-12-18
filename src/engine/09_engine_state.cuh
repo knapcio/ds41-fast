@@ -109,6 +109,10 @@ struct ds41_engine_t {
     // shares the donor's pages (copy of the partial tail page + the checkpoint snapshot); the
     // donor stays parked for other requests (concurrent turns, side requests, retries).
     bool prefix_share_enabled = ds41::prefix_resume::share_enabled_from_env();
+    // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
+    // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).
+    int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();
+    uint64_t prefix_ckpt_host_budget = ds41::prefix_limits::ckpt_host_budget_from_env();
     ds41_prefix_stats_t prefix_stats{};
     // TEST ONLY (negative control): move the replay start later by this many rows (multiple of
     // 128) so the replay is deliberately too short; outputs are then EXPECTED to diverge.

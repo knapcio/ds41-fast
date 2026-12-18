@@ -778,7 +778,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     (static_cast<uint64_t>(static_cast<int32_t>(eng->spec_verify_policy)) << 40) ^
                     // DS41_PREFIX_RESUME: resume-capable protocol + level (0 when off -> unchanged digest).
                     ds41::prefix_resume::startup_proto_tag(
-                        eng->prefix_resume_level, eng->prefix_park_enabled && eng->prefix_share_enabled);
+                        eng->prefix_resume_level, eng->prefix_park_enabled && eng->prefix_share_enabled,
+                        eng->prefix_park_enabled);
                 local_agree.binary_digest_u64 = ds41::startup_runtime_config_digest_u64(
                     shard_engram_wkv,
                     shard_qkv,
@@ -1351,22 +1352,41 @@ static ds41_status_t ds41_engine_submit_internal(
         // pages and copies its snapshot, so the parked donor survives for other requests
         // (concurrent turns, side requests, retries). Falls back to the consuming adoption.
         bool share_plan = false;
-        if (!resume_plan.found && park_match.found && !has_vision && engine->prefix_share_enabled &&
-            static_cast<size_t>(park_match.slot_id) < engine->slot_checkpoints.size() &&
-            park_match.ckpt_id >= 0 && park_match.ckpt_id < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
-            const auto& snap = engine->slot_checkpoints[static_cast<size_t>(park_match.slot_id)]
-                                                       [static_cast<size_t>(park_match.ckpt_id)];
-            share_plan = ds41::prefix_resume::share_snapshot_eligible(
-                             snap.valid(), snap.resident_in_place, snap.seq_len, park_match.hit_len) &&
-                         engine->slot_history[static_cast<size_t>(park_match.slot_id)].size() >=
-                             static_cast<size_t>(park_match.hit_len);
-        }
-        // Drop the resume and restore the checkpoint match (if its slot is still parked).
+        auto compute_share_plan = [&]() {
+            bool snap_ok = false, hist_ok = false;
+            if (park_match.found && static_cast<size_t>(park_match.slot_id) < engine->slot_checkpoints.size() &&
+                park_match.ckpt_id >= 0 && park_match.ckpt_id < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
+                const auto& snap = engine->slot_checkpoints[static_cast<size_t>(park_match.slot_id)]
+                                                           [static_cast<size_t>(park_match.ckpt_id)];
+                snap_ok = ds41::prefix_resume::share_snapshot_eligible(
+                    snap.valid(), snap.resident_in_place, snap.seq_len, park_match.hit_len);
+                hist_ok = engine->slot_history[static_cast<size_t>(park_match.slot_id)].size() >=
+                          static_cast<size_t>(park_match.hit_len);
+            }
+            share_plan = ds41::prefix_resume::share_plan_wanted(
+                resume_plan.found, park_match.found, has_vision, engine->prefix_share_enabled, snap_ok, hist_ok);
+        };
+        // A consuming adoption truncates the parked slot to hit_len: refuse it (cold prefill
+        // instead) when a page it would release or append into is shared with another slot.
+        auto drop_unsafe_consuming = [&]() {
+            if (park_match.found && !share_plan && engine->use_tp4_runtime &&
+                engine->tp4_runtime.kv_pool().pages_shared_from(park_match.slot_id, park_match.hit_len)) {
+                std::fprintf(stderr, "[ds41_engine] prefix_park_hit req=%llu slot=%d hit=%d refused: shared pages above hit\n",
+                             static_cast<unsigned long long>(params->request_id), park_match.slot_id, park_match.hit_len);
+                park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
+            }
+        };
+        compute_share_plan();
+        drop_unsafe_consuming();
+        // Drop the resume and restore the checkpoint match (if its slot is still parked); the
+        // restored match is served by a share when possible, else by a safe consuming adoption.
         auto abandon_resume = [&]() {
             resume_plan = ds41::prefix_resume::Plan{};
             resume_donor = -1;
             park_match = (park_match_ckpt.found && engine->parked_mgr.is_parked(park_match_ckpt.slot_id))
                 ? park_match_ckpt : ds41::ParkedSlotPrefixManager::MatchResult{};
+            compute_share_plan();
+            drop_unsafe_consuming();
         };
 
         // Reserve the entire declared lifetime. Primary verification is bounded
@@ -1403,8 +1423,9 @@ static ds41_status_t ds41_engine_submit_internal(
                 m_kv = static_cast<uint64_t>(std::max(0, std::min(
                     engine->parked_mgr.parked_slot_kv_tokens(park_match.slot_id), park_match.hit_len)));
             } else if (park_match.found) {
-                m_kv = static_cast<uint64_t>(
-                    std::max(0, engine->parked_mgr.parked_slot_kv_tokens(park_match.slot_id)));
+                // Consuming adoption: the slot leaves the parked pool, and links to it stop
+                // discounting the prefix its children share with it.
+                return engine->parked_mgr.total_parked_kv_tokens_without(park_match.slot_id);
             } else if (resume_plan.found) {
                 m_kv = static_cast<uint64_t>(std::max(0, std::min(
                     engine->parked_mgr.parked_slot_kv_tokens(resume_donor), resume_plan.keep_len)));
@@ -1426,6 +1447,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
                 if (share_plan) {
                     share_plan = false; // the consuming adoption needs fewer pages
+                    drop_unsafe_consuming();
                     budget = make_budget();
                     continue;
                 }
@@ -1551,6 +1573,7 @@ static ds41_status_t ds41_engine_submit_internal(
             } else {
                 // Fall back to the consuming adoption (the donor was never modified).
                 share_plan = false;
+                drop_unsafe_consuming();
                 budget = make_budget();
                 while (!budget.fits(pool, kv_pool_tokens, other_parked_kv())) {
                     const int32_t victim = engine->parked_mgr.select_lru_evict_slot(donor);
@@ -1563,9 +1586,36 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
             }
         }
+        // A cold prefill needs more pages than the checkpoint continuation it replaces: re-run
+        // the admission budget for it (evicting LRU parked slots) before allocating.
+        auto ensure_cold_budget = [&]() -> ds41_status_t {
+            budget = make_budget();
+            while (!budget.fits(pool, kv_pool_tokens, other_parked_kv())) {
+                const int32_t victim = engine->parked_mgr.select_lru_evict_slot();
+                if (victim < 0) {
+                    std::fprintf(stderr, "[ds41_engine] submit rejected req=%llu: insufficient KV capacity\n",
+                        static_cast<unsigned long long>(params->request_id));
+                    return DS41_ERR_ADMISSION;
+                }
+                if (!evict_parked_slot_lockstep_locked(engine, victim)) return DS41_ERR_INTERNAL;
+            }
+            return DS41_OK;
+        };
         if (!resumed_parked && !shared_parked && park_match.found) {
-            if (adopt_parked_slot_lockstep_locked(
-                    engine, park_match.slot_id, park_match.ckpt_id, park_match.hit_len)) {
+            // Pages may have been unshared by evictions above: re-check right before adopting.
+            drop_unsafe_consuming();
+            if (!park_match.found) {
+                const ds41_status_t st = ensure_cold_budget();
+                if (st != DS41_OK) return st;
+            }
+        }
+        if (!resumed_parked && !shared_parked && park_match.found) {
+            bool adopt_committed = false;
+            if (!adopt_parked_slot_lockstep_locked(
+                    engine, park_match.slot_id, park_match.ckpt_id, park_match.hit_len, &adopt_committed)) {
+                return DS41_ERR_INTERNAL; // fatal on every rank (vote transport or rollback failed)
+            }
+            if (adopt_committed) {
                 slot_id = park_match.slot_id;
                 adopted_parked = true;
                 engine->metrics.prefix_cache_hits++;
@@ -1582,9 +1632,10 @@ static ds41_status_t ds41_engine_submit_internal(
                                  resume_end);
                 }
             } else {
-                // Fallback safely: evict broken parked slot and allocate fresh
-                if (!evict_parked_slot_lockstep_locked(engine, park_match.slot_id)) return DS41_ERR_INTERNAL;
+                // Every rank voted and reset the slot (it is no longer parked): prefill cold.
                 park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
+                const ds41_status_t st = ensure_cold_budget();
+                if (st != DS41_OK) return st;
             }
         }
         if (!adopted_parked) {

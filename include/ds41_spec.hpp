@@ -2921,20 +2921,69 @@ public:
         return parked_.find(slot_id) != parked_.end();
     }
 
-    uint64_t total_parked_kv_tokens() const noexcept {
+    uint64_t total_parked_kv_tokens() const noexcept { return total_parked_kv_tokens_without(-1); }
+
+    // Parked tokens as if `removed_slot` were no longer parked (adopted by a consuming
+    // adoption): its own tokens are not counted and links to it give no discount any more.
+    uint64_t total_parked_kv_tokens_without(int32_t removed_slot) const noexcept {
         uint64_t sum = 0u;
         for (const auto& kv : parked_) {
             const ParkedSlot& ps = kv.second;
+            if (ps.slot_id == removed_slot) continue;
             int32_t own = std::max(0, ps.kv_tokens);
-            if (ps.share.donor_slot >= 0 && ps.share.tokens > 0) {
-                auto d = parked_.find(ps.share.donor_slot);
-                if (d != parked_.end() && d->second.serial == ps.share.donor_serial) {
-                    own -= std::min(own, ps.share.tokens);
-                }
+            if (ps.share.donor_slot != removed_slot && link_live(ps.share)) {
+                own -= std::min(own, ps.share.tokens);
             }
             sum += static_cast<uint64_t>(own);
         }
         return sum;
+    }
+
+    // A share link counts while its donor is still parked under the same park serial.
+    bool link_live(const ShareLink& l) const noexcept {
+        if (l.donor_slot < 0 || l.tokens <= 0) return false;
+        auto d = parked_.find(l.donor_slot);
+        return d != parked_.end() && d->second.serial == l.donor_serial;
+    }
+
+    // Parked slots connected to `slot_id` through live share links (both directions), the slot
+    // included: the parked states of one conversation lineage (DS41_PREFIX_SHARE chains, resume
+    // children). Sorted by slot id.
+    std::vector<int32_t> lineage(int32_t slot_id) const {
+        std::vector<int32_t> out;
+        if (parked_.find(slot_id) == parked_.end()) return out;
+        std::vector<int32_t> stack{slot_id};
+        while (!stack.empty()) {
+            const int32_t s = stack.back();
+            stack.pop_back();
+            if (std::find(out.begin(), out.end(), s) != out.end()) continue;
+            out.push_back(s);
+            const ParkedSlot& ps = parked_.at(s);
+            if (link_live(ps.share)) stack.push_back(ps.share.donor_slot);
+            for (const auto& kv : parked_) {
+                if (kv.second.share.donor_slot == s && link_live(kv.second.share)) stack.push_back(kv.first);
+            }
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    // DS41_PREFIX_CHAIN_MAX: members of `slot_id`'s lineage to evict so that at most `max_members`
+    // stay parked; oldest (LRU) first, never `slot_id` itself.
+    std::vector<int32_t> lineage_cap_victims(int32_t slot_id, int32_t max_members) const {
+        std::vector<int32_t> members = lineage(slot_id);
+        std::vector<int32_t> victims;
+        if (max_members <= 0 || static_cast<int32_t>(members.size()) <= max_members) return victims;
+        std::sort(members.begin(), members.end(), [&](int32_t a, int32_t b) {
+            const uint64_t ta = parked_.at(a).lru_tick, tb = parked_.at(b).lru_tick;
+            return ta != tb ? ta < tb : a < b;
+        });
+        const size_t n_evict = members.size() - static_cast<size_t>(max_members);
+        for (int32_t m : members) {
+            if (victims.size() >= n_evict) break;
+            if (m != slot_id) victims.push_back(m);
+        }
+        return victims;
     }
 
     // Park serial of a parked slot (0 if not parked); identifies a donor for ShareLink.
@@ -3084,16 +3133,31 @@ public:
     }
 
     // Pick the oldest LRU parked slot for eviction (returns -1 if none, optionally excluding `exclude_slot_id`).
-    int32_t select_lru_evict_slot(int32_t exclude_slot_id = -1) const noexcept {
+    // Lineage-aware LRU: a lineage is as recent as its newest member, so the least recently
+    // used conversation goes first and the current one keeps its pages (evicting one member of
+    // a share chain frees only its unshared pages). Inside the chosen lineage the oldest member
+    // goes first. Without share links this is plain LRU by tick, then slot id.
+    int32_t select_lru_evict_slot(int32_t exclude_slot_id = -1) const {
+        std::unordered_map<int32_t, uint64_t> eff;
+        for (const auto& kv : parked_) {
+            if (eff.count(kv.first)) continue;
+            const std::vector<int32_t> members = lineage(kv.first);
+            uint64_t newest = 0u;
+            for (int32_t m : members) newest = std::max(newest, parked_.at(m).lru_tick);
+            for (int32_t m : members) eff[m] = newest;
+        }
         int32_t victim = -1;
-        uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
+        uint64_t best_eff = 0u, best_tick = 0u;
         for (const auto& kv : parked_) {
             const ParkedSlot& ps = kv.second;
             if (ps.slot_id == exclude_slot_id) continue;
-            if (victim < 0 || ps.lru_tick < oldest_tick ||
-                (ps.lru_tick == oldest_tick && ps.slot_id < victim)) {
+            const uint64_t e = eff[ps.slot_id];
+            const bool better = victim < 0 || e < best_eff ||
+                (e == best_eff && (ps.lru_tick < best_tick || (ps.lru_tick == best_tick && ps.slot_id < victim)));
+            if (better) {
                 victim = ps.slot_id;
-                oldest_tick = ps.lru_tick;
+                best_eff = e;
+                best_tick = ps.lru_tick;
             }
         }
         return victim;

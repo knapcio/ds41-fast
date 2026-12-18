@@ -489,12 +489,38 @@ inline bool commit_batched_prefill_dspark_window_locked(
         static_cast<int>(win_slots.size()), err_out);
 }
 
+// Host bytes of all checkpoint snapshot buffers on this rank (valid or retained).
+inline uint64_t ckpt_host_bytes_total(const ds41_engine_t* engine) noexcept {
+    uint64_t sum = 0u;
+    for (const auto& per_slot : engine->slot_checkpoints) {
+        for (const auto& ck : per_slot) sum += ds41::prefix_limits::snapshot_host_bytes(ck);
+    }
+    return sum;
+}
+
+// Over DS41_PREFIX_CKPT_HOST_MIB: release the buffers of every snapshot that is not valid
+// (capacity kept from an earlier checkpoint). Rank-local memory only; runs on every rank.
+inline void trim_idle_ckpt_buffers_locked(ds41_engine_t* engine) {
+    if (ckpt_host_bytes_total(engine) <= engine->prefix_ckpt_host_budget) return;
+    for (auto& per_slot : engine->slot_checkpoints) {
+        for (auto& ck : per_slot) {
+            if (!ck.valid()) ds41::prefix_limits::release_snapshot_buffers(ck);
+        }
+    }
+}
+
 inline void clear_slot_checkpoints_locked(ds41_engine_t* engine, int32_t slot_id) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_checkpoints.size()) return;
     for (auto& ck : engine->slot_checkpoints[static_cast<size_t>(slot_id)]) {
         // Pass 16J/17H.2: Invalidate checkpoint metadata (including resident_in_place) while
-        // retaining backing vector capacity to eliminate repeated 45 MB mmap/munmap page faults!
+        // retaining backing vector capacity to avoid repeated mmap/munmap page faults, unless the
+        // snapshots on this rank exceed DS41_PREFIX_CKPT_HOST_MIB.
         ck.invalidate();
+    }
+    if (ckpt_host_bytes_total(engine) > engine->prefix_ckpt_host_budget) {
+        for (auto& ck : engine->slot_checkpoints[static_cast<size_t>(slot_id)]) {
+            ds41::prefix_limits::release_snapshot_buffers(ck);
+        }
     }
 }
 
@@ -532,6 +558,7 @@ inline bool checkpoint_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_
     if (engine->cluster.is_active() && engine->cfg.rank == 0) {
         if (!engine->cluster.broadcast_checkpoint_slot(slot_id, ckpt_id)) return false;
     }
+    trim_idle_ckpt_buffers_locked(engine);
     std::string cerr;
     const bool use_resident =
         (ckpt_id == 1) && ds41::runtime::ResidentSlotCheckpointMeta::env_enabled();
@@ -547,7 +574,12 @@ inline bool checkpoint_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_
     return true;
 }
 
-inline bool adopt_parked_slot_lockstep_locked(
+// Rank-local part of a consuming checkpoint adoption, identical on every rank: restore the
+// snapshot into the parked slot itself (truncating its pages to new_len), trim the token
+// history, re-prime HFD and drop checkpoints the continuation will overwrite. Rank 0 refuses the
+// adoption before broadcasting when the truncation would touch a page another slot holds
+// (Ds41KvPool::pages_shared_from), so the pages it releases and appends into are its own.
+inline bool apply_consuming_adopt_locked(
     ds41_engine_t* engine,
     int32_t slot_id,
     int32_t ckpt_id,
@@ -556,8 +588,10 @@ inline bool adopt_parked_slot_lockstep_locked(
     if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return false;
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_checkpoints.size()) return false;
     if (ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) return false;
-    if (engine->cluster.is_active() && engine->cfg.rank == 0) {
-        if (!engine->cluster.broadcast_adopt_parked(slot_id, ckpt_id, new_len)) return false;
+    if (engine->tp4_runtime.kv_pool().pages_shared_from(slot_id, new_len)) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u consuming adopt(slot=%d, len=%d) refused: shared pages above len\n",
+                     engine->cfg.rank, slot_id, new_len);
+        return false;
     }
     const auto& snap = engine->slot_checkpoints[static_cast<size_t>(slot_id)][static_cast<size_t>(ckpt_id)];
     std::string rerr;
@@ -576,6 +610,78 @@ inline bool adopt_parked_slot_lockstep_locked(
             (void)engine->tp4_runtime.prime_hfd_slot(slot_id, hist.data(), static_cast<int32_t>(hist.size()));
         }
     }
+    // Drop any checkpoint beyond `new_len` AND immediately invalidate any `resident_in_place`
+    // checkpoint on this slot since subsequent decode steps will mutate GPU buffers in-place!
+    for (int c = 0; c < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot; ++c) {
+        auto& ck = engine->slot_checkpoints[static_cast<size_t>(slot_id)][static_cast<size_t>(c)];
+        if (ck.seq_len > new_len || ck.resident_in_place) {
+            ck.invalidate();
+        }
+    }
+    return true;
+}
+
+// All-rank admission of a consuming adoption (same two-vote protocol as a resume): every rank
+// applies, then votes; on any "no" every rank resets the slot locally (the parked state is gone
+// everywhere, no rank continues alone). Returns false only when fatal on every rank.
+inline bool consuming_adopt_apply_and_vote_locked(
+    ds41_engine_t* engine,
+    int32_t slot_id,
+    int32_t ckpt_id,
+    int32_t new_len,
+    bool* committed
+) {
+    if (committed) *committed = false;
+    bool local_ok = false;
+    const auto outcome = ds41::prefix_resume::run_resume_admission(
+        [&]() {
+            local_ok = apply_consuming_adopt_locked(engine, slot_id, ckpt_id, new_len);
+            return local_ok;
+        },
+        [&](bool mine, bool* all_ok) {
+            const bool t = engine->tp4_runtime.vote_all_ranks(mine, all_ok);
+            if (engine->cluster.is_active() && engine->cfg.rank == 0) engine->cluster.note_collective_sync();
+            return t;
+        },
+        [&]() {
+            std::fprintf(stderr, "[ds41_engine] rank=%u consuming adopt vote failed (local_ok=%d): resetting slot %d\n",
+                         engine->cfg.rank, local_ok ? 1 : 0, slot_id);
+            return reset_slot_local_locked(engine, slot_id);
+        });
+    switch (outcome) {
+        case ds41::prefix_resume::ResumeAdmission::kCommitted:
+            if (committed) *committed = true;
+            return true;
+        case ds41::prefix_resume::ResumeAdmission::kRolledBack:
+            return true;
+        case ds41::prefix_resume::ResumeAdmission::kFatal:
+        default:
+            std::fprintf(stderr, "[ds41_engine] rank=%u consuming adopt admission FATAL\n", engine->cfg.rank);
+            return false;
+    }
+}
+
+// Rank 0: consuming adoption of a parked slot's checkpoint. Returns false only on a fatal error
+// (every rank fails together); *committed tells whether the slot now holds the request. When it
+// did not commit, every rank has reset the slot (it is no longer parked).
+inline bool adopt_parked_slot_lockstep_locked(
+    ds41_engine_t* engine,
+    int32_t slot_id,
+    int32_t ckpt_id,
+    int32_t new_len,
+    bool* committed
+) {
+    if (committed) *committed = false;
+    if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return true;
+    if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_checkpoints.size()) return true;
+    if (ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) return true;
+    if (engine->cluster.is_active() && engine->cfg.rank == 0) {
+        if (!engine->cluster.broadcast_adopt_parked(slot_id, ckpt_id, new_len)) return false;
+    }
+    bool ok = false;
+    if (!consuming_adopt_apply_and_vote_locked(engine, slot_id, ckpt_id, new_len, &ok)) return false;
+    if (!ok) return true;
+    auto& hist = engine->slot_history[static_cast<size_t>(slot_id)];
     if (engine->tage_ras) {
         const uint32_t cur_tlen = engine->tage_ras->slot_length(slot_id);
         const uint32_t tgt_tlen = static_cast<uint32_t>(std::max<int32_t>(0, new_len));
@@ -589,19 +695,12 @@ inline bool adopt_parked_slot_lockstep_locked(
             }
         }
     }
-    // Drop any checkpoint beyond `new_len` AND immediately invalidate any `resident_in_place`
-    // checkpoint on this slot since subsequent decode steps will mutate GPU buffers in-place!
-    for (int c = 0; c < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot; ++c) {
-        auto& ck = engine->slot_checkpoints[static_cast<size_t>(slot_id)][static_cast<size_t>(c)];
-        if (ck.seq_len > new_len || ck.resident_in_place) {
-            ck.invalidate();
-        }
-    }
     if (static_cast<size_t>(slot_id) < engine->slot_resume_prov.size()) {
         engine->slot_resume_prov[static_cast<size_t>(slot_id)].adopt_checkpoint(new_len);
     }
     (void)engine->parked_mgr.adopt_slot(slot_id);
     engine->slot_in_use[static_cast<size_t>(slot_id)] = 1u;
+    if (committed) *committed = true;
     return true;
 }
 
@@ -893,6 +992,23 @@ inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slo
     }
     engine->slot_in_use[static_cast<size_t>(slot_id)] = 0u;
     return true;
+}
+
+// Rank 0, after `keep_slot` parked: apply DS41_PREFIX_CHAIN_MAX to its lineage, then evict
+// least recently used lineages while the checkpoint snapshots exceed DS41_PREFIX_CKPT_HOST_MIB.
+// Returns false only if an eviction broadcast failed.
+inline bool enforce_parked_limits_locked(ds41_engine_t* engine, int32_t keep_slot) {
+    if (engine->prefix_chain_max > 0) {
+        for (int32_t v : engine->parked_mgr.lineage_cap_victims(keep_slot, engine->prefix_chain_max)) {
+            if (!evict_parked_slot_lockstep_locked(engine, v)) return false;
+        }
+    }
+    trim_idle_ckpt_buffers_locked(engine);
+    return ds41::prefix_limits::evict_while(
+        [&]() { return ckpt_host_bytes_total(engine) > engine->prefix_ckpt_host_budget; },
+        [&](int32_t keep) { return engine->parked_mgr.select_lru_evict_slot(keep); },
+        [&](int32_t v) { return evict_parked_slot_lockstep_locked(engine, v); },
+        keep_slot);
 }
 
 inline void refresh_slot_metrics_locked(ds41_engine_t* engine) noexcept {

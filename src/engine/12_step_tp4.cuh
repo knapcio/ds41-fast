@@ -109,6 +109,13 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
     }
 
     engine->reqs.erase(it);
+    if (parked_ok && !enforce_parked_limits_locked(engine, slot)) {
+        if (fp) {
+            fp->finish_req_ms += StepProfileStats::ms_since(t_fin0);
+            fp->finish_req_calls++;
+        }
+        return DS41_ERR_INTERNAL;
+    }
     if (!parked_ok) {
         if (!reset_slot_lockstep_locked(engine, slot)) {
             if (fp) {
