@@ -675,6 +675,42 @@ bool Ds41ModelWeights::bind_layer_experts(
     return bind_experts_with_prefix(loader, prefix, kNumRoutedExperts, out, err_out);
 }
 
+bool Ds41ModelWeights::build_engram_weight_product(EngramLayerWeights& w, std::string* err_out) {
+    auto is_4stream = [](const DenseTensorView& v) {
+        return (v.rows == kHcMult && v.cols == kHiddenSize) || v.rows == kHcMult * kHiddenSize;
+    };
+    const bool q4 = is_4stream(w.q_weight), k4 = is_4stream(w.k_weight);
+    const int rows = (q4 || k4) ? kHcMult : 1;
+    w.qk_prod = nullptr;
+    float* prod = nullptr;
+    int* d_inexact = nullptr;
+    if (cudaMalloc(&prod, static_cast<size_t>(rows) * kHiddenSize * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_inexact, sizeof(int)) != cudaSuccess) {
+        if (prod) cudaFree(prod);
+        (void)cudaGetLastError();
+        return true;
+    }
+    int inexact = -1;
+    const bool ok =
+        check_cuda(cudaMemset(d_inexact, 0, sizeof(int)), "engram weight product", err_out) &&
+        [&] {
+            rt_engram_weight_product_kernel<<<rows, 256>>>(
+                w.q_weight.data, w.q_weight.dtype, q4, w.k_weight.data, w.k_weight.dtype, k4,
+                prod, d_inexact, rows, kHiddenSize);
+            return check_cuda(cudaGetLastError(), "engram weight product", err_out);
+        }() &&
+        check_cuda(cudaMemcpy(&inexact, d_inexact, sizeof(int), cudaMemcpyDeviceToHost),
+                   "engram weight product", err_out);
+    cudaFree(d_inexact);
+    if (!ok || inexact != 0) {
+        cudaFree(prod);
+        return ok;
+    }
+    owned_gpu_allocs_.push_back(prod);
+    w.qk_prod = prod;
+    return true;
+}
+
 bool Ds41ModelWeights::bind_dspark_from_pack(
     const ds41::pack::PackVmmLoader& loader,
     std::string* err_out
@@ -961,6 +997,10 @@ bool Ds41ModelWeights::bind_from_pack(
             (void)bind_dense(loader, ep + "q_weight", lw.engram.q_weight, false, nullptr);
             (void)bind_dense(loader, ep + "k_weight", lw.engram.k_weight, false, nullptr);
             (void)decode_or_bind_fp8(loader, ep + "wkv.weight", ep + "wkv.scale", lw.engram.wkv, false, nullptr);
+            if (env_engram_gate_fast() && lw.engram.q_weight.valid() && lw.engram.k_weight.valid() &&
+                !build_engram_weight_product(lw.engram, err_out)) {
+                return false;
+            }
         }
 
         lw.bound = true;

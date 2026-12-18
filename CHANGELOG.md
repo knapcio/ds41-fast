@@ -8,12 +8,20 @@
 - Transport only: sampling, scheduling, collectives and KV are untouched, so output is bit-identical, and the setting is not part of the startup agreement. Terminal tokens are still reported at the end of the step. Set `DS41_EARLY_PUBLISH=0` to restore the previous behaviour.
 - New optional C symbol `ds41_engine_step_early` (the ABI version is unchanged). An older `ds41-serve` with the new library, or the reverse, works and keeps the previous behaviour.
 - The idea of publishing finished tokens ahead of trailing step work comes from MiaAI-Lab's deadline-gated verified publish (v1.6, commit `e6f8d01`); this is an independent implementation.
+Two bit-exact decode kernel optimizations. Output is unchanged, and no collective changes.
+
+### Decode Kernels
+
+- **Sorted-four router selection (`DS41_ROUTER_SORT4`, default `1`):** the top-6 selection in the router CSR kernel now uses order-preserving integer keys, three sorted groups of four per lane and two integer warp reductions per winner, instead of 12 compares and a five-stage three-value shuffle reduction per winner. Expert IDs, ties, signed zeros, NaN handling, the FP64 denominator order, the weights, the CSR and the router taps are unchanged. On one GB10, the kernel takes 3.6&nbsp;µs instead of 5.2&nbsp;µs at `M=1` and 4.6 instead of 6.3 at `M=8` (40 launches per step: 0.064–0.069&nbsp;ms). After DeepGEMM's Mega Gate (DeepSeek, MIT).
+- **Engram gate (`DS41_ENGRAM_GATE_FAST`, default `1`):** `q_weight * k_weight` is precomputed at load when every product is exact in FP32 (it is for the 1214 weights; otherwise the gate multiplies in FP64 as before), the FP64 partial sums are reduced in the same tree order by warp shuffles (two barriers instead of nine), and one thread computes the gate instead of 256. 15.6&nbsp;µs instead of 23.2&nbsp;µs at `M=1..8` (two layers per step: 0.015&nbsp;ms). Uses 80&nbsp;KB more memory per Engram layer. After TileKernels' `engram_fused_weight` (DeepSeek, MIT).
+- Set either flag to `0` to restore the previous kernel. The settings are not part of the startup agreement because ranks may differ without changing results.
 
 TP4 numbers: TODO
 
 ### Tests
 
 - `test_early_publish_host` (also under ASan) checks the split rules and per-request order on 20,000 random steps. `cargo test` checks `step_early` against `step` on the mock engine and cancellation when the reader is gone. `make test-early-publish-gpu` compares both calls on GB10 with the bring-up runtime.
+- `make test-kernel-micro-gpu` compares both kernels bit for bit with the originals on GB10 over random, tie-heavy, NaN, signed-zero, denormal, infinite and random-bit inputs, then times them in a 40-node CUDA graph.
 
 ## v0.7.9 — unreleased
 
