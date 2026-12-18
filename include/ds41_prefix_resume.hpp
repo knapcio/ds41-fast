@@ -460,6 +460,106 @@ inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
     return c;
 }
 
+// ============================================================================
+// Checkpoint exactness gate (w42, 2026-12-18).
+//
+// A checkpoint continuation prefills [hit, P) in its own chunks. Under BINV=1, a chunk of at most
+// 1,024 rows runs the small-M kernel set (no SP, no forced prefill kernels, M-dependent splits)
+// while a cold prefill computes the same rows inside a larger chunk: different bits (TP4 w42:
+// 20/24 small continuations diverged from DS41_PREFIX_PARK=0, every continuation > 1,024 rows
+// matched). The gate admits a checkpoint only where the level-2 resume rule holds:
+//   - exact full-prompt hit (hit == P): only a prompt-end checkpoint (ckpt 0). A finish-end ckpt 1
+//     holds decode-written rows, which a cold prefill never produces.
+//   - continuation (hit < P):
+//       * provenance: the slot's rows [0, hit) come from full-chunk-class prefill chunks
+//         (Provenance::relaxed_end >= hit), so rows in the cold chunk holding `hit` match;
+//       * the cold run's final chunk of P is in the full-chunk class (rows of the continuation
+//         and the parked rows of that chunk are computed in one class by both runs);
+//       * every continuation chunk is in the full-chunk class (>= 3,584 rows with defaults): the
+//         first chunk is sized so that no tail chunk falls below the class (returned as
+//         first_chunk; later chunks are min(rest, C) like every long prefill).
+// Anything else is redirected: the request takes a resume plan if one exists, else a cold prefill.
+// ============================================================================
+enum class CkptGate : uint8_t {
+    kAllow = 0,
+    kNotPromptEnd = 1,        // exact hit on a finish-end (decode) checkpoint
+    kProvenance = 2,          // rows below hit not all from full-class prefill chunks
+    kContinuationClass = 3,   // continuation would need a chunk outside the full-chunk class
+    kColdFinalClass = 4,      // the cold run's final chunk of P is outside the full-chunk class
+    kBadInputs = 5,
+};
+
+inline const char* ckpt_gate_reason(CkptGate g) noexcept {
+    switch (g) {
+        case CkptGate::kAllow: return "allow";
+        case CkptGate::kNotPromptEnd: return "exact_hit_not_prompt_end";
+        case CkptGate::kProvenance: return "provenance_below_hit";
+        case CkptGate::kContinuationClass: return "small_continuation";
+        case CkptGate::kColdFinalClass: return "cold_final_chunk_class";
+        default: return "bad_inputs";
+    }
+}
+
+struct CkptGateResult {
+    CkptGate verdict = CkptGate::kBadInputs;
+    int32_t first_chunk = 0; // rows of the first continuation chunk (0 for an exact hit)
+    bool allowed() const noexcept { return verdict == CkptGate::kAllow; }
+};
+
+// Chunk rows the engine's long-prefill lane uses after the first chunk (ds41_sched.hpp).
+inline constexpr int32_t long_lane_chunk(int32_t chunk) noexcept { return (chunk / 2) * 2; }
+
+// True if a continuation of `rows` rows starting with a `first`-row chunk keeps every chunk in
+// class `cls` (first, then min(rest, long_lane_chunk(C)) chunks).
+inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t chunk, uint32_t cls,
+                                         const DispatchThresholds& th) noexcept {
+    const int32_t c = long_lane_chunk(chunk);
+    if (first <= 0 || first > chunk || first > rows || c <= 0) return false;
+    if (dispatch_class(first, th) != cls) return false;
+    int32_t rest = rows - first;
+    while (rest > 0) {
+        const int32_t m = std::min(rest, c);
+        if (dispatch_class(m, th) != cls) return false;
+        rest -= m;
+    }
+    return true;
+}
+
+inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
+                                      const Provenance& prov,
+                                      const DispatchThresholds& th = DispatchThresholds{}) noexcept {
+    CkptGateResult r;
+    if (chunk <= kBinvSmallMaxM || hit <= 0 || prompt_len <= 0 || hit > prompt_len) return r;
+    if (hit == prompt_len) {
+        r.verdict = (ckpt_id == 0) ? CkptGate::kAllow : CkptGate::kNotPromptEnd;
+        return r;
+    }
+    const uint32_t cls = dispatch_class(chunk, th);
+    const int32_t cold_c = long_lane_chunk(chunk);
+    const int32_t cold_final = prompt_len - ((prompt_len - 1) / cold_c) * cold_c;
+    if (dispatch_class(cold_final, th) != cls) {
+        r.verdict = CkptGate::kColdFinalClass;
+        return r;
+    }
+    if (prov.relaxed_end < hit) {
+        r.verdict = CkptGate::kProvenance;
+        return r;
+    }
+    const int32_t rows = prompt_len - hit;
+    const int32_t c = long_lane_chunk(chunk);
+    const int32_t n = (rows + c - 1) / c;
+    const int32_t cands[2] = {rows - (n - 1) * c, (rows + n - 1) / n};
+    for (int32_t f : cands) {
+        if (continuation_chunks_in_class(rows, f, chunk, cls, th)) {
+            r.verdict = CkptGate::kAllow;
+            r.first_chunk = f;
+            return r;
+        }
+    }
+    r.verdict = CkptGate::kContinuationClass;
+    return r;
+}
+
 // Should a resume plan replace the checkpoint match (hit_len, exact)? Never against an
 // exact full-prompt hit; otherwise only if the replay is strictly cheaper. Resume never
 // consumes the donor, so nothing else is lost.

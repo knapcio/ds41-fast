@@ -221,11 +221,16 @@ pub struct Ds41PrefixStats {
     pub cancel_parks: u64,
     pub cancel_parks_resume_only: u64,
     pub shared_adoptions: u64,
+    pub gate_redirects: u64,
+    pub gate_not_prompt_end: u64,
+    pub gate_provenance: u64,
+    pub gate_small_continuation: u64,
+    pub gate_cold_final_chunk: u64,
 }
 
 const _: () = {
     assert!(std::mem::size_of::<Ds41PrefixInfo>() == 16);
-    assert!(std::mem::size_of::<Ds41PrefixStats>() == 72);
+    assert!(std::mem::size_of::<Ds41PrefixStats>() == 112);
 };
 
 #[derive(Clone, Debug)]

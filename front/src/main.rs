@@ -3615,7 +3615,12 @@ fn format_prefix_prometheus(p: &ffi::Ds41PrefixStats) -> String {
          # TYPE ds41_prefix_cancel_parks_total counter\n\
          ds41_prefix_cancel_parks_total{{mode=\"checkpoint\"}} {}\n\
          ds41_prefix_cancel_parks_total{{mode=\"resume_only\"}} {}\n\
-         # TYPE ds41_prefix_shared_adoptions_total counter\nds41_prefix_shared_adoptions_total {}\n",
+         # TYPE ds41_prefix_shared_adoptions_total counter\nds41_prefix_shared_adoptions_total {}\n\
+         # TYPE ds41_prefix_gate_redirects_total counter\n\
+         ds41_prefix_gate_redirects_total{{reason=\"exact_hit_not_prompt_end\"}} {}\n\
+         ds41_prefix_gate_redirects_total{{reason=\"provenance_below_hit\"}} {}\n\
+         ds41_prefix_gate_redirects_total{{reason=\"small_continuation\"}} {}\n\
+         ds41_prefix_gate_redirects_total{{reason=\"cold_final_chunk_class\"}} {}\n",
         p.exact_hits,
         p.ckpt_hits,
         p.resume_hits,
@@ -3625,6 +3630,10 @@ fn format_prefix_prometheus(p: &ffi::Ds41PrefixStats) -> String {
         p.cancel_parks,
         p.cancel_parks_resume_only,
         p.shared_adoptions,
+        p.gate_not_prompt_end,
+        p.gate_provenance,
+        p.gate_small_continuation,
+        p.gate_cold_final_chunk,
     )
 }
 

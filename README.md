@@ -76,7 +76,7 @@ All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-c
 | 20K + 301 new tokens | 1,628&nbsp;ms | **257&nbsp;ms** | **6.3×** |
 | 64K + 301 new tokens | 4,344&nbsp;ms | **270&nbsp;ms** | **16.1×** |
 
-Output is `0-ULP` bit-exact against the cold runs. Caching is on by default since v0.7.6; set `DS41_PREFIX_PARK=0` to [measure cold prefill](docs/running.md#multi-turn-prefix-caching).
+Exactness rule: a cached prefix is reused only where every recomputed row runs in the same kernel class as a cold prefill. A continuation after a checkpoint must be at least 3,584 rows in every chunk (the full prefill-chunk class), the cold run's final chunk must be in that class, and the parked rows below the hit must come from such chunks; an identical prompt reuses only a prompt-end checkpoint. Anything else (for example a short follow-up turn) is redirected to prefix resume (at least about 5.1K rows recomputed) or a cold prefill. Before this rule (v0.7.6 to v0.7.9), short continuations of at most 1,024 rows ran the small-batch kernel set and could differ from a cold prefill (TP4 w42). The table was measured before the rule: the exact-repeat rows (18K, 57.5K) still apply, while the "+301 new tokens" rows are now served by prefix resume (about 5.1K rows recomputed), so their cached TTFT is higher. Caching is on by default since v0.7.6; set `DS41_PREFIX_PARK=0` to [measure cold prefill](docs/running.md#multi-turn-prefix-caching).
 
 ### Prefix resume
 

@@ -237,6 +237,11 @@ typedef struct ds41_prefix_stats_t {
     uint64_t cancel_parks;             // cancelled requests whose slot stayed parked with a checkpoint
     uint64_t cancel_parks_resume_only; // cancelled requests parked as resume-only donors
     uint64_t shared_adoptions;         // checkpoint hits served without consuming the parked slot
+    uint64_t gate_redirects;           // longest checkpoint refused by the exactness gate
+    uint64_t gate_not_prompt_end;      //   exact hit on a finish-end (decode) checkpoint
+    uint64_t gate_provenance;          //   rows below the hit not from full-class prefill chunks
+    uint64_t gate_small_continuation;  //   a continuation chunk would fall below the full-chunk class
+    uint64_t gate_cold_final_chunk;    //   the cold run's final chunk is below the full-chunk class
 } ds41_prefix_stats_t;
 
 // Outcome of the prefix-cache lookup for an admitted request. Valid while the request is
@@ -247,7 +252,7 @@ ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_
 
 #ifdef __cplusplus
 static_assert(sizeof(ds41_prefix_info_t) == 16, "ds41_prefix_info_t size");
-static_assert(sizeof(ds41_prefix_stats_t) == 72, "ds41_prefix_stats_t size");
+static_assert(sizeof(ds41_prefix_stats_t) == 112, "ds41_prefix_stats_t size");
 #endif
 
 #ifdef __cplusplus

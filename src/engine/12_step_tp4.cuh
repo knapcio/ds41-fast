@@ -513,7 +513,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
                 }
             }
-            if (engine->prefix_resume_level > 0 && !r.has_vision && r.slot_id >= 0 &&
+            // Provenance also drives the checkpoint exactness gate: track it whenever parking is on.
+            if ((engine->prefix_resume_level > 0 || engine->prefix_park_enabled) && !r.has_vision && r.slot_id >= 0 &&
                 static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
                 engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
                     r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,

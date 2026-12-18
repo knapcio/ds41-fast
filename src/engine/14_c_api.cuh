@@ -1286,9 +1286,51 @@ static ds41_status_t ds41_engine_submit_internal(
 
         // Task D: Check for exact parked-slot prefix match BEFORE any LRU eviction!
         // Never adopt a text-only parked prefix for a VL prompt (image spans must be freshly prefilled).
+        // Checkpoint exactness gate (include/ds41_prefix_resume.hpp checkpoint_gate): a checkpoint
+        // is used only where its continuation computes every row in the same kernel class as a
+        // cold prefill would; otherwise the request takes a resume plan or prefills cold.
         ds41::ParkedSlotPrefixManager::MatchResult park_match{};
-        if (!has_vision && engine->use_tp4_runtime && engine->prefix_park_enabled && prompt_len > 0) {
-            park_match = engine->parked_mgr.find_longest_match(prompt_tokens, prompt_len);
+        ds41::prefix_resume::CkptGateResult park_gate{};
+        if (!has_vision && engine->use_tp4_runtime && engine->prefix_park_enabled && prompt_len > 0 &&
+            prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            const ds41::prefix_resume::DispatchThresholds gate_disp =
+                engine->tp4_runtime.prefix_resume_dispatch_thresholds();
+            ds41::ParkedSlotPrefixManager::MatchResult gated{};
+            ds41::prefix_resume::CkptGate gated_reason = ds41::prefix_resume::CkptGate::kAllow;
+            park_match = engine->parked_mgr.find_longest_match_if(
+                prompt_tokens, prompt_len,
+                [&](const ds41::ParkedSlotPrefixManager::MatchResult& m) {
+                    const ds41::prefix_resume::Provenance prov =
+                        (static_cast<size_t>(m.slot_id) < engine->slot_resume_prov.size())
+                            ? engine->slot_resume_prov[static_cast<size_t>(m.slot_id)]
+                            : ds41::prefix_resume::Provenance{};
+                    const auto g = ds41::prefix_resume::checkpoint_gate(
+                        m.ckpt_id, m.hit_len, static_cast<int32_t>(prompt_len), engine->max_prefill_chunk,
+                        prov, gate_disp);
+                    if (g.allowed()) {
+                        park_gate = g;
+                        return true;
+                    }
+                    if (!gated.found) gated_reason = g.verdict;
+                    return false;
+                },
+                &gated);
+            if (gated.found) {
+                // The longest checkpoint was redirected (to a shorter checkpoint, a resume or cold).
+                engine->prefix_stats.gate_redirects++;
+                switch (gated_reason) {
+                    case ds41::prefix_resume::CkptGate::kNotPromptEnd: engine->prefix_stats.gate_not_prompt_end++; break;
+                    case ds41::prefix_resume::CkptGate::kProvenance: engine->prefix_stats.gate_provenance++; break;
+                    case ds41::prefix_resume::CkptGate::kContinuationClass: engine->prefix_stats.gate_small_continuation++; break;
+                    case ds41::prefix_resume::CkptGate::kColdFinalClass: engine->prefix_stats.gate_cold_final_chunk++; break;
+                    default: break;
+                }
+                std::fprintf(stderr,
+                    "[ds41_engine] prefix_gate req=%llu slot=%d ckpt=%d hit=%d P=%zu reason=%s next=%s\n",
+                    static_cast<unsigned long long>(params->request_id), gated.slot_id, gated.ckpt_id,
+                    gated.hit_len, prompt_len, ds41::prefix_resume::ckpt_gate_reason(gated_reason),
+                    park_match.found ? "shorter_checkpoint" : "resume_or_cold");
+            }
         }
 
         // DS41_PREFIX_RESUME: if the prompt diverges from a parked slot before its checkpoints,
@@ -1747,6 +1789,11 @@ static ds41_status_t ds41_engine_submit_internal(
             r.prefill_done = park_match.hit_len;
             r.next_pos = park_match.hit_len;
             r.exact_prefix_hit_pending_sample = park_match.exact_full_prompt;
+            // Gate-approved continuation: the first chunk is sized so every chunk stays in the
+            // full-chunk dispatch class (same mechanism as a resume's lead-in chunk).
+            if (!park_match.exact_full_prompt && park_gate.allowed() && park_gate.first_chunk > 0) {
+                r.resume_first_chunk = park_gate.first_chunk;
+            }
             // A shared child holds no snapshot of its own: the donor keeps the checkpoint.
             r.prompt_ckpt_len = (!shared_parked && park_match.ckpt_id == 0) ? park_match.hit_len : 0;
             if (shared_parked) {

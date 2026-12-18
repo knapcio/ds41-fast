@@ -174,13 +174,17 @@ Verified on four Sparks with prefix caching on and `BINV=1`:
 
 | Check | Result |
 | :--- | :--- |
-| Exactness | `0-ULP` bit-exact against `DS41_PREFIX_PARK=0` cold runs |
+| Exactness | Output identical to `DS41_PREFIX_PARK=0` cold runs under the exactness rule below; the earlier 0-ULP claim did not hold for continuations of at most 1,024 rows |
 | Speedup | 19.2× at 18K and 42.6× at 57.5K. With 301 new tokens, 6.3× at 20K and 16.1× at 64K ([timings](../README.md#multi-turn-prefix-caching)) |
 | `qualify` | PASS: 8/8 at T=0, 8/8 and solo=C8 at T=1.0 |
 | Needle retrieval | PASS at 118K and 460K |
 | C64 isolation | 64/64, 0 cross-leaks |
 | Free RAM per node | 5.05–6.17&nbsp;GiB |
 | RDMA counters | `packet_seq_err` `delta=0` on 16/16 |
+
+### Exactness rule
+
+Exactness rule: a cached prefix is reused only where every recomputed row runs in the same kernel class as a cold prefill. A continuation after a checkpoint must be at least 3,584 rows in every chunk (the full prefill-chunk class), the cold run's final chunk must be in that class, and the parked rows below the hit must come from such chunks; an identical prompt reuses only a prompt-end checkpoint. Anything else (for example a short follow-up turn) is redirected to prefix resume (at least about 5.1K rows recomputed) or a cold prefill. Before this rule (v0.7.6 to v0.7.9), short continuations of at most 1,024 rows ran the small-batch kernel set and could differ from a cold prefill (TP4 w42). The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. For a conversation that grows in short turns this costs about 0.3–0.6 s more time to first token per turn at 30–100K context than the old checkpoint continuation.
 
 ### What the cache reports and where it stops
 

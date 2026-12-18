@@ -3047,55 +3047,62 @@ public:
     // Find the parked slot + checkpoint with the LONGEST exact token-for-token
     // prefix match against `prompt[0..prompt_len)` with `hit_len >= min_prefix_tokens_`.
     // Tie-break: most recently used (higher lru_tick), then smaller slot_id.
-    MatchResult find_longest_match(const int32_t* prompt, size_t prompt_len) const noexcept {
+    MatchResult find_longest_match(const int32_t* prompt, size_t prompt_len) const {
+        return find_longest_match_if(prompt, prompt_len, [](const MatchResult&) { return true; });
+    }
+
+    // Same order, but return the first candidate `allow(match)` accepts (the checkpoint exactness
+    // gate). Every checkpoint of every slot with seq_len <= its LCP is a candidate, longest first.
+    // `rejected` (optional) receives the best candidate that was rejected, if it ranks above the
+    // returned one.
+    template <class Allow>
+    MatchResult find_longest_match_if(const int32_t* prompt, size_t prompt_len, Allow&& allow,
+                                      MatchResult* rejected = nullptr) const {
         MatchResult best{};
+        if (rejected) *rejected = MatchResult{};
         if (!prompt || prompt_len < static_cast<size_t>(min_prefix_tokens_) || parked_.empty()) {
             return best;
         }
-        uint64_t best_lru = 0u;
         const int32_t p_len = static_cast<int32_t>(
             std::min<size_t>(prompt_len, static_cast<size_t>(std::numeric_limits<int32_t>::max())));
-
+        struct Cand { MatchResult m; uint64_t lru; };
+        std::vector<Cand> cands;
         for (const auto& kv : parked_) {
             const ParkedSlot& ps = kv.second;
             if (ps.namespace_id != cache_namespace_id_) continue;
             if (ps.checkpoints.empty()) continue;
-            // Quick upper-bound skip: largest checkpoint cannot beat current best
             int32_t max_possible = 0;
             for (const auto& c : ps.checkpoints) {
-                if (c.seq_len <= p_len && c.seq_len > max_possible) {
-                    max_possible = c.seq_len;
-                }
+                if (c.seq_len <= p_len && c.seq_len > max_possible) max_possible = c.seq_len;
             }
-            if (max_possible < min_prefix_tokens_ || max_possible < best.hit_len) continue;
-
-            // Compute exact common prefix length up to max_possible
+            if (max_possible < min_prefix_tokens_) continue;
             int32_t lcp = 0;
             while (lcp < max_possible &&
                    ps.tokens[static_cast<size_t>(lcp)] == prompt[static_cast<size_t>(lcp)]) {
                 ++lcp;
             }
             if (lcp < min_prefix_tokens_) continue;
-
-            // Pick the largest checkpoint <= lcp
             for (const auto& c : ps.checkpoints) {
                 if (c.seq_len <= lcp && c.seq_len >= min_prefix_tokens_) {
-                    const bool better =
-                        !best.found ||
-                        (c.seq_len > best.hit_len) ||
-                        (c.seq_len == best.hit_len && ps.lru_tick > best_lru) ||
-                        (c.seq_len == best.hit_len && ps.lru_tick == best_lru && ps.slot_id < best.slot_id);
-                    if (better) {
-                        best.found = true;
-                        best.slot_id = ps.slot_id;
-                        best.ckpt_id = c.ckpt_id;
-                        best.hit_len = c.seq_len;
-                        best.exact_full_prompt = (static_cast<size_t>(c.seq_len) == prompt_len);
-                        best_lru = ps.lru_tick;
-                    }
-                    break; // checkpoints are sorted descending by seq_len
+                    MatchResult m;
+                    m.found = true;
+                    m.slot_id = ps.slot_id;
+                    m.ckpt_id = c.ckpt_id;
+                    m.hit_len = c.seq_len;
+                    m.exact_full_prompt = (static_cast<size_t>(c.seq_len) == prompt_len);
+                    cands.push_back({m, ps.lru_tick});
                 }
             }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            if (a.m.hit_len != b.m.hit_len) return a.m.hit_len > b.m.hit_len;
+            if (a.lru != b.lru) return a.lru > b.lru;
+            if (a.m.slot_id != b.m.slot_id) return a.m.slot_id < b.m.slot_id;
+            return a.m.ckpt_id < b.m.ckpt_id;
+        });
+        for (const auto& c : cands) {
+            if (allow(c.m)) return c.m;
+            if (rejected && !rejected->found) *rejected = c.m;
         }
         return best;
     }
