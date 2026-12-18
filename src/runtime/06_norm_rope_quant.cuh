@@ -196,14 +196,15 @@ __global__ void rt_rmsnorm_bf16_inplace_kernel(
     const void* __restrict__ w,    // [D]
     uint32_t w_dtype,
     int M, int D, float eps,
-    // Numerical quarantine: host-mapped sticky words, set when a row's sum of squares is
+    // Numerical quarantine: host-mapped words, set to fault_seq when a row's sum of squares is
     // NaN/Inf. Row m belongs to fault_rows[m], or to fault_slot when fault_rows is null.
     // pair_positions: 2:1 pooled rows. Only a row at an odd position holds a latent; the others
     // hold whatever was in the buffer before and must not be reported.
     uint32_t* __restrict__ slot_fault = nullptr,
     const int32_t* __restrict__ fault_rows = nullptr,
     int fault_slot = -1,
-    const int32_t* __restrict__ pair_positions = nullptr
+    const int32_t* __restrict__ pair_positions = nullptr,
+    uint32_t fault_seq = 1u
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -225,7 +226,7 @@ __global__ void rt_rmsnorm_bf16_inplace_kernel(
     if (slot_fault != nullptr && tid == 0 && !isfinite(sm[0]) &&
         (pair_positions == nullptr || (pair_positions[m] & 1) != 0)) {
         const int slot = (fault_rows != nullptr) ? fault_rows[m] : fault_slot;
-        if (slot >= 0 && slot < kMaxSlots) slot_fault[slot] = 1u;
+        if (slot >= 0 && slot < kMaxSlots) slot_fault[slot] = fault_seq;
     }
     const float inv_rms = static_cast<float>(
         1.0 / sqrt(sm[0] / static_cast<double>(D) + static_cast<double>(eps)));

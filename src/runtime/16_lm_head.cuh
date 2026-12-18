@@ -75,6 +75,7 @@ __global__ void rt_lm_head_local_argmax_kernel(
     if (tid == 0) {
         out_best_score[m] = sm_s[0];
         out_best_id[m] = sm_id[0];
+        if (ds41::numeric_guard::score_faulted(sm_s[0])) ds41::router_guard::report_head(m);
     }
 }
 
@@ -85,13 +86,12 @@ __global__ void rt_lm_head_pack_arg_cands_kernel(
     const int32_t* __restrict__ ids,
     DistributedArgmaxCandidate* __restrict__ out_cands,
     int M,
-    const uint32_t* __restrict__ slot_fault = nullptr, // prompt path: sticky state-fault word of the slot
-    const uint32_t* __restrict__ row_fault = nullptr   // decode: rows the MoE router could not route
+    const uint32_t* __restrict__ slot_fault = nullptr, // prompt path: state-fault word of the slot,
+    uint32_t slot_cleared = 0u                         // which counts if it is newer than this
 ) {
     const int m = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (m < M) {
-        const bool bad = (slot_fault != nullptr && *slot_fault != 0u) ||
-                         (row_fault != nullptr && m < ds41::router_guard::kMaxRows && row_fault[m] != 0u);
+        const bool bad = slot_fault != nullptr && *slot_fault > slot_cleared;
         out_cands[m].score    = bad
             ? ds41::numeric_guard::fault_score() : scores[m];
         out_cands[m].token_id = ids[m];
@@ -661,8 +661,9 @@ __global__ void rt_cert_int8_rescore_final_kernel(
     }
     if (lane == 0) {
         // The certificate bounds assume a finite ||x||. Without one the row has no exact sample.
-        out_best_score[m] = ds41::numeric_guard::row_norm_ok(x_norms[m])
-            ? sm_s[0] : ds41::numeric_guard::fault_score();
+        const bool ok = ds41::numeric_guard::row_norm_ok(x_norms[m]);
+        out_best_score[m] = ok ? sm_s[0] : ds41::numeric_guard::fault_score();
+        if (!ok) ds41::router_guard::report_head(m);
         out_best_id[m] = sm_id[0];
     }
 }

@@ -347,7 +347,6 @@ bool Ds41Tp4Runtime::init(
             !alloc_fwd_pinned(&h_lm_arg_out_, static_cast<size_t>(max_M) * sizeof(DistributedArgmaxCandidate), "h_lm_arg_out") ||
             !alloc_fwd_pinned(&h_row_fault_, static_cast<size_t>(max_M) * sizeof(uint32_t), "h_row_fault") ||
             !alloc_fwd_pinned(&h_fault_sink_, sizeof(ds41::router_guard::FaultSink), "h_fault_sink") ||
-            !alloc_fwd_pinned(&h_fault_row_slot_, static_cast<size_t>(max_M) * sizeof(int32_t), "h_fault_row_slot") ||
             !alloc_fwd_pinned(&h_tetris_eids_, tap_bytes, "h_tetris_eids") ||
             !alloc_fwd_pinned(&h_dec_meta_slab_, sizeof(ds41::p17g::DecodeMetaSlab), "h_dec_meta_slab") ||
             !alloc_z(&d_dec_meta_slab_, sizeof(ds41::p17g::DecodeMetaSlab), "d_dec_meta_slab")) {
@@ -356,12 +355,15 @@ bool Ds41Tp4Runtime::init(
         }
         std::memset(h_dec_meta_slab_, 0, sizeof(ds41::p17g::DecodeMetaSlab));
         std::memset(static_cast<void*>(h_fault_sink_), 0, sizeof(*h_fault_sink_));
-        h_fault_sink_->row_slot = h_fault_row_slot_;
+        fault_seq_ = 1u;
+        std::memset(slot_cleared_seq_, 0, sizeof(slot_cleared_seq_));
+        std::memset(slot_logged_seq_, 0, sizeof(slot_logged_seq_));
         if (!check_cuda(cudaMemcpyToSymbol(ds41::router_guard::g_fault_sink, &h_fault_sink_, sizeof(h_fault_sink_)),
-                        "set router fault sink", err_out)) {
+                        "set fault sink", err_out)) {
             destroy();
             return false;
         }
+        std::fprintf(stderr, "[ds41_tp4] fault reporting on rank=%d\n", weights_->rank());
         std::memset(h_tetris_eids_, 0xFF, ds41::moe_tetris::kTetrisBufBytes);
         moe_tetris_capture_enabled_ = ds41::moe_tetris::parse_env_enabled();
         tetris_last_m_ = 0;
@@ -1792,11 +1794,11 @@ void Ds41Tp4Runtime::destroy() {
         free_fwd_h(h_lm_arg_out_);
         free_fwd_h(h_row_fault_);
         if (h_fault_sink_) { // no kernel may see the freed pointer
+            log_new_faults();
             const ds41::router_guard::FaultSink* none = nullptr;
             (void)cudaMemcpyToSymbol(ds41::router_guard::g_fault_sink, &none, sizeof(none));
         }
         free_fwd_h(h_fault_sink_);
-        free_fwd_h(h_fault_row_slot_);
         free_fwd_h(h_tetris_eids_);
         free_fwd_h(h_dec_meta_slab_);
         tetris_last_m_ = 0;

@@ -972,6 +972,16 @@ $(BUILD)/test_prefill_m_invariance_gpu: tests/test_prefill_m_invariance_gpu.cu t
 test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	./$< $(MINV_ARGS)
 
+# The same rig with a runtime that fills every buffer read by a numerical-fault check with NaN.
+.PHONY: test-quarantine-poison-gpu
+$(BUILD)/ds41_tp4_runtime_poison.o: src/ds41_tp4_runtime.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_POISON -c $< -o $@
+$(BUILD)/test_quarantine_poison_gpu: tests/test_quarantine_poison_gpu.cu tests/test_prefill_m_invariance_gpu.cu tests/test_p24b_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(BUILD)/ds41_tp4_runtime_poison.o $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_POISON -Itests $< $(BUILD)/ds41_tp4_runtime_poison.o $(filter-out %/ds41_tp4_runtime.o,$(MINV_OBJS)) -lpthread -ldl -o $@
+
+test-quarantine-poison-gpu: $(BUILD)/test_quarantine_poison_gpu
+	./$<
+
 
 .PHONY: test-l2pf-post-gpu
 $(BUILD)/test_l2pf_post_gpu: tests/test_l2pf_post_gpu.cu tests/mhc_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)

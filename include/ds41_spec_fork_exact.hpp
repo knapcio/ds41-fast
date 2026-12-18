@@ -725,7 +725,7 @@ struct SelectiveForkVerifyResult {
     double  sibling_accept_prob  = 0.0;          // min(1, p_res(alt_tok)/q_2(alt_tok)) if tested
     double  sibling_residual_s2  = 0.0;          // S_2 = sum_v max(0, p_res(v) - q_2(v)) if tested
     // Rounding left no residual mass after a rejection: the last token is a substitute draw, not
-    // a sample of the exact distribution. The caller must not publish it.
+    // a sample of the exact distribution. Rounding can do this in a healthy request: the caller logs it.
     bool    uncertified          = false;
 };
 
