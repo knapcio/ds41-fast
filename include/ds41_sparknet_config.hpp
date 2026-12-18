@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <array>
+#include <dirent.h>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -22,11 +23,12 @@ namespace sparknet_bridge {
 static constexpr int kSparknetWorld = 4;
 static constexpr int kSparknetMaxLocalHcas = 4;
 static constexpr int kSparknetMaxStripes = 4;
+static constexpr int kSparknetPortFunctions = 2;  // a QSFP port is two PCIe functions
 
 struct SparknetRankConfig {
     int world = kSparknetWorld;
     int rank = 0;
-    int ring4 = 1;  // 0 = direct/switched, 1 = ring4 host relay, 2 = mesh4
+    int ring4 = 1;  // 0 = direct/switched, 1 = ring4 host relay
     int n_hca = 0;
     int n_stripes = 2;
     int traffic_class = 0;
@@ -498,6 +500,12 @@ inline bool load_rank_config_from_json_text(
                     err = "HCA '" + hname + "' in roce_peer_hcas missing from roce_subnets";
                     return false;
                 }
+                for (int prior : peer_lanes[static_cast<size_t>(peer_r)]) {
+                    if (prior == hidx) {
+                        err = "HCA '" + hname + "' is listed twice for peer " + peer_key + " in roce_peer_hcas";
+                        return false;
+                    }
+                }
                 peer_lanes[static_cast<size_t>(peer_r)].push_back(hidx);
                 detail::skip_ws(peer_hcas_blk, p);
                 if (p >= peer_hcas_blk.size()) break;
@@ -518,8 +526,9 @@ inline bool load_rank_config_from_json_text(
                 return false;
             }
             const int this_stripes = static_cast<int>(peer_lanes[static_cast<size_t>(peer_r)].size());
-            if (this_stripes < 1 || this_stripes > kSparknetMaxStripes) {
-                err = "invalid stripe count in roce_peer_hcas for peer " + peer_key;
+            if (this_stripes < 1 || this_stripes > kSparknetPortFunctions) {
+                err = "roce_peer_hcas lists " + std::to_string(this_stripes) + " HCAs for peer " + peer_key +
+                      "; a cable has one or two (the two PCIe functions of its port)";
                 return false;
             }
             if (detected_stripes == 0) {
@@ -553,6 +562,11 @@ inline bool load_rank_config_from_json_text(
         return false;
     }
 
+    if (ring4_override == 2) {
+        // roce_mesh_create() accepts only 0 and 1, in every release up to v0.9.4.
+        err = "topology mesh4 (forwarding by the NIC) is not supported by sparknet's Direct-MR mesh; use ring4";
+        return false;
+    }
     const int eff_ring4 = (ring4_override >= 0) ? ring4_override : ((peer_count == 2) ? 1 : 0);
     if (eff_ring4 == 1) {
         const int next_r = (rank + 1) % kSparknetWorld;
@@ -568,7 +582,7 @@ inline bool load_rank_config_from_json_text(
         }
     } else {
         if (peer_count != kSparknetWorld - 1) {
-            err = "direct/mesh4 topology requires routes to all 3 peers (found " +
+            err = "direct topology requires routes to all 3 peers (found " +
                   std::to_string(peer_count) + ")";
             return false;
         }
@@ -602,6 +616,147 @@ inline bool load_rank_config_from_json(
     std::ostringstream ss;
     ss << ifs.rdbuf();
     return load_rank_config_from_json_text(ss.str(), rank, ring4_override, out, err);
+}
+
+// ---------------------------------------------------------------------------
+// Startup report: what each cable uses. Reads the map and sysfs, changes nothing.
+// ---------------------------------------------------------------------------
+
+// Compares both ends of every cable of a ring map. A mismatch here means queue pairs that cannot connect.
+inline std::vector<std::string> ring_map_warnings(const std::string& text) {
+    std::vector<std::string> out;
+    std::array<SparknetRankConfig, kSparknetWorld> cfg{};
+    for (int r = 0; r < kSparknetWorld; ++r) {
+        std::string err;
+        if (!load_rank_config_from_json_text(text, r, 1, cfg[static_cast<size_t>(r)], err)) {
+            out.push_back("map entry of rank " + std::to_string(r) + ": " + err);
+        }
+    }
+    if (!out.empty()) return out;
+    struct Net { uint32_t net; int prefix; };
+    std::vector<Net> seen;
+    auto masked = [](uint32_t net, int prefix) -> uint32_t {
+        return prefix == 0 ? 0u : (net & (0xFFFFFFFFu << (32 - prefix)));
+    };
+    // Legal (ring4 mode can run through a switch on one port), but never right on a cabled ring.
+    for (int r = 0; r < kSparknetWorld; ++r) {
+        const auto& c = cfg[static_cast<size_t>(r)];
+        const size_t next = static_cast<size_t>((r + 1) % kSparknetWorld * c.n_stripes);
+        const size_t prev = static_cast<size_t>((r + 3) % kSparknetWorld * c.n_stripes);
+        for (int l = 0; l < c.n_stripes * c.n_stripes; ++l) {
+            const int h = c.route_hca[next + static_cast<size_t>(l / c.n_stripes)];
+            if (h != c.route_hca[prev + static_cast<size_t>(l % c.n_stripes)]) continue;
+            out.push_back("rank " + std::to_string(r) + " lists " + c.hca_names[static_cast<size_t>(h)] +
+                          " for both neighbors; each cable has its own port");
+            break;
+        }
+    }
+    for (int r = 0; r < kSparknetWorld; ++r) {
+        const int q = (r + 1) % kSparknetWorld;
+        const auto& a = cfg[static_cast<size_t>(r)];
+        const auto& b = cfg[static_cast<size_t>(q)];
+        const std::string cable = "cable between rank " + std::to_string(r) + " and rank " + std::to_string(q);
+        if (a.n_stripes != b.n_stripes) {
+            out.push_back(cable + ": " + std::to_string(a.n_stripes) + " HCAs at one end, " +
+                          std::to_string(b.n_stripes) + " at the other");
+            continue;
+        }
+        for (int l = 0; l < a.n_stripes; ++l) {
+            const size_t ha = static_cast<size_t>(a.route_hca[static_cast<size_t>(q * a.n_stripes + l)]);
+            const size_t hb = static_cast<size_t>(b.route_hca[static_cast<size_t>(r * b.n_stripes + l)]);
+            const uint32_t na = masked(a.gid_network[ha], a.gid_prefix[ha]);
+            const uint32_t nb = masked(b.gid_network[hb], b.gid_prefix[hb]);
+            if (na != nb || a.gid_prefix[ha] != b.gid_prefix[hb]) {
+                out.push_back(cable + ": position " + std::to_string(l) + " of roce_peer_hcas has different subnets (" +
+                              a.hca_names[ha] + ", " + b.hca_names[hb] + "); list the devices in the same order");
+                continue;
+            }
+            for (const auto& s : seen) {
+                const int p = s.prefix < a.gid_prefix[ha] ? s.prefix : a.gid_prefix[ha];
+                if (masked(s.net, p) == masked(na, p)) {
+                    out.push_back(cable + ": the subnet of " + a.hca_names[ha] +
+                                  " is also used elsewhere on the ring; a ring needs eight separate subnets");
+                    break;
+                }
+            }
+            seen.push_back({na, a.gid_prefix[ha]});
+        }
+    }
+    return out;
+}
+
+struct HcaLinkInfo {
+    int port_gbps = 0;  // 0 = unknown
+    int mtu = 0;        // netdev MTU, 0 = unknown
+};
+
+inline HcaLinkInfo read_hca_link_info(const std::string& sysfs_ib_root, const std::string& hca) {
+    HcaLinkInfo info{};
+    const std::string base = sysfs_ib_root + "/" + hca;
+    {
+        std::ifstream f(base + "/ports/1/rate");  // "200 Gb/sec (4X HDR)"
+        double v = 0.0;
+        if (f >> v && v > 0.0 && v < 100000.0) info.port_gbps = static_cast<int>(v);
+    }
+    if (DIR* d = ::opendir((base + "/device/net").c_str())) {
+        while (const dirent* e = ::readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            std::ifstream f(base + "/device/net/" + e->d_name + "/mtu");
+            int m = 0;
+            if (f >> m && m > 0) {
+                info.mtu = m;
+                break;
+            }
+        }
+        ::closedir(d);
+    }
+    return info;
+}
+
+struct LinkReport {
+    std::vector<std::string> lines;
+    std::vector<std::string> warnings;
+};
+
+inline LinkReport describe_links(
+    const SparknetRankConfig& cfg,
+    const std::array<HcaLinkInfo, kSparknetMaxLocalHcas>& info
+) {
+    LinkReport rep;
+    for (int p = 0; p < kSparknetWorld; ++p) {
+        if (p == cfg.rank || cfg.route_hca[static_cast<size_t>(p * cfg.n_stripes)] < 0) continue;
+        const std::string link = "link to rank " + std::to_string(p);
+        std::string names;
+        int gbps = 0, mtu = 0;  // lowest known value of the link's functions
+        for (int l = 0; l < cfg.n_stripes; ++l) {
+            const size_t h = static_cast<size_t>(cfg.route_hca[static_cast<size_t>(p * cfg.n_stripes + l)]);
+            names += (l ? " + " : "") + cfg.hca_names[h];
+            if (info[h].port_gbps > 0 && (gbps == 0 || info[h].port_gbps < gbps)) gbps = info[h].port_gbps;
+            if (info[h].mtu > 0 && (mtu == 0 || info[h].mtu < mtu)) mtu = info[h].mtu;
+        }
+        rep.lines.push_back(link + ": " + names + " (" + std::to_string(cfg.n_stripes) + " of " +
+                            std::to_string(kSparknetPortFunctions) + " PCIe functions, port " +
+                            (gbps ? std::to_string(gbps) + " Gb/s" : std::string("rate unknown")) + ", MTU " +
+                            (mtu ? std::to_string(mtu) : std::string("unknown")) + ")");
+        if (cfg.n_stripes < kSparknetPortFunctions) {
+            rep.warnings.push_back(link + " uses only one PCIe function (" + names +
+                "), about half of a 200G cable. Give both functions of the port an address in their own "
+                "subnet and list both in roce_peer_hcas (docs/switchless-ring.md)");
+        }
+        if (gbps > 0 && gbps < 200) {
+            rep.warnings.push_back(link + " runs at " + std::to_string(gbps) + " Gb/s, not 200; check the cable");
+        }
+        if (mtu > 0 && mtu < 4200) {  // below this RoCE cannot use its 4096-byte MTU
+            rep.warnings.push_back(link + " has MTU " + std::to_string(mtu) + "; set 9000 on both ends");
+        }
+    }
+    return rep;
+}
+
+// sparknet v0.9.0 to v0.9.4 park the ring relay thread without a timeout while host wake is on. Data from a
+// neighbour does not wake it, so it can stay in the relay until this rank sends again or a wait times out.
+inline constexpr bool relay_can_oversleep(int sparknet_version_number, bool ring4, bool host_wake) noexcept {
+    return ring4 && host_wake && sparknet_version_number >= 900;
 }
 
 }  // namespace sparknet_bridge
