@@ -7,6 +7,8 @@
 // The numbers are not model output.
 //
 //   test_early_work_gpu PACK            every mask against mask 0 (exit 1 on any difference)
+//   test_early_work_gpu PACK poison     only the checks that a rolled-back window entry is never read
+//   EARLY_WORK_BREAK=1 ...              positive control: masks 1 and 15 must fail, the others pass
 //   test_early_work_gpu PACK bench M LATE_US [REPS]   ms/step per mask only, interleaved A..F F..A
 //
 // PACK: a rank 0 pack with DSpark (`MINI` packs whose layers alias a few experts are enough).
@@ -77,7 +79,10 @@ struct Rig {
     __nv_bfloat16* h_rows[2]{};
     cudaEvent_t ev[2]{};
     cudaStream_t l14_stream = nullptr;
-    int host_gathers = 0, ring_gathers = 0;
+    int host_gathers = 0, ring_gathers = 0, full_rollbacks = 0;
+    const bool broken = std::getenv("EARLY_WORK_BREAK") != nullptr; // positive control: one wrong peer slot
+    int poison = 0; // before the draft after a rollback, overwrite: 1 the rolled-back row's ring entry, 2 a live one
+                    // (12 positions back: the rows of this step are still pending in the off arm and would be written again)
     double l1_ready_us = 0, seam_accept_us = 0, seam_plan_us = 0;
     Clock::time_point fwd_t0;
 
@@ -121,7 +126,7 @@ struct Rig {
             ++host_gathers;
             for (int r = 0; r < 4; ++r)
                 for (size_t i = 0; i < bytes / 2; ++i)
-                    static_cast<uint16_t*>(out)[size_t(r) * (bytes / 2) + i] = static_cast<const uint16_t*>(in)[i] ^ uint16_t(r);
+                    static_cast<uint16_t*>(out)[size_t(r) * (bytes / 2) + i] = static_cast<const uint16_t*>(in)[i] ^ uint16_t(broken && r == 3 ? 2 : r);
             spin_us(15);
             return true;
         };
@@ -162,6 +167,9 @@ struct Rig {
         prefill(1, 40, 0);
         prefill(0, 40, 0);
         int32_t last = 17, base = 40, base1 = 40;
+        // Live window entries per slot, as Ds41Tp4Runtime counts them: the last `live` positions. A rolled-back
+        // row leaves the window, and with it the 128 positions older entry its ring slot held before.
+        int live = 40, live1 = 40;
         constexpr int K = 5;
         int32_t draft[16]{}; float conf[16]{};
         ds41::SampleParams sp{1234u, 0.0f, 1.0f, 0};
@@ -174,10 +182,13 @@ struct Rig {
             for (auto& x : f.sampled) { st.tok.push_back(x.token_id); st.score.push_back(x.best_score); }
             st.draft.assign(draft, draft + K); st.conf.assign(conf, conf + K);
             CU(cudaDeviceSynchronize());
-            std::vector<uint16_t> win(2 * size_t(ds41::kSwaWindow) * ds41::kHeadDim); // slots 0 and 1
+            constexpr int W = ds41::kSwaWindow, H = ds41::kHeadDim;
+            std::vector<uint16_t> win(2 * size_t(W) * H); // slots 0 and 1
             for (int l = 0; l < ds41::kDsparkLayers; ++l) {
                 CU(cudaMemcpy(win.data(), rt.d_dspark_win_kv(l), win.size() * 2, cudaMemcpyDeviceToHost));
-                st.window = fnv(win.data(), win.size() * 2, st.window + 1);
+                for (int slot = 0; slot < 2; ++slot)
+                    for (int q = (slot ? base1 - live1 : base - live); q < (slot ? base1 : base); ++q)
+                        st.window = fnv(win.data() + (size_t(slot) * W + q % W) * H, H * 2, st.window + 1);
             }
             return st;
         };
@@ -199,7 +210,7 @@ struct Rig {
             const int ev = events.empty() ? kNone : events[i];
             if (ev == kCancelBeforeVerify) { // the draft is thrown away while its seam prefetch may still run
                 prefill(0, 43, 5 + int(i));
-                base = 43; last = 21;
+                base = live = 43; last = 21;
                 do_draft();
                 for (int m = 0; m < m0; ++m) { vp[m] = base + m; vt[m] = m == 0 ? last : (m <= K ? draft[m - 1] : (vp[m] * 31 + m * 977) % 120000); }
             }
@@ -223,7 +234,7 @@ struct Rig {
                 const int32_t fs[2] = {0, 0}, fr[2] = {0, M - 1}, fp[2] = {base, base + 1};
                 if (!rt.commit_dspark_window_from_batch(fs, fr, fp, 2, &err, true)) DIE("fork commit: %s", err.c_str());
                 rt.reset_dspark_window_slot(2);
-                base += 2;
+                base += 2; live = std::min(live + 2, ds41::kSwaWindow);
                 last = f.sampled[M - 1].token_id;
                 do_draft();
                 if (state) out.push_back(observe(f));
@@ -231,8 +242,8 @@ struct Rig {
             }
             if (ev == kCancelAfterVerify) { // nothing is committed: the staged seed must not leak into the next request
                 prefill(0, 41, 9 + int(i));
-                base = 41; last = 33;
-                if (m1) prefill(1, 40, 3), base1 = 40;
+                base = live = 41; last = 33;
+                if (m1) prefill(1, 40, 3), base1 = live1 = 40;
                 do_draft();
                 if (state) out.push_back(observe(f));
                 continue;
@@ -247,13 +258,19 @@ struct Rig {
             finish(0, 0, base, keep);
             if (m1) finish(1, m0, base1, keep1);
             if (!rt.commit_dspark_window_from_batch(cs.data(), cr.data(), cp.data(), int(cs.size()), &err, true)) DIE("commit: %s", err.c_str());
-            if (m1) base1 += keep1;
-            base += keep;
+            if (m1) base1 += keep1, live1 = std::min(live1 + keep1, ds41::kSwaWindow);
+            base += keep; live = std::min(live + keep, ds41::kSwaWindow);
             last = f.sampled[keep - 1].token_id;
             if (ev == kRollback && keep >= 2) {
                 if (!rt.commit_slot_tap_from_batch(0, keep - 2, &err) || !rt.kv_pool().truncate_slot(0, base - 1, rt.stream())) DIE("rollback: %s", err.c_str());
                 rt.truncate_dspark_window_slot(0, base - 1);
-                --base;
+                --base; --live;
+                if (live == ds41::kSwaWindow - 1) ++full_rollbacks;
+                if (poison) {
+                    CU(cudaStreamSynchronize(rt.stream()));
+                    for (int l = 0; l < ds41::kDsparkLayers; ++l)
+                        CU(cudaMemset(const_cast<__nv_bfloat16*>(rt.d_dspark_win_kv(l)) + size_t((base - (poison == 2 ? 12 : 0)) % ds41::kSwaWindow) * ds41::kHeadDim, 0x45, ds41::kHeadDim * 2));
+                }
                 last = f.sampled[keep - 2].token_id;
             }
             if (ev == kFinishAndPark) { // the request ends here, is parked, and a follow-up restores it
@@ -274,6 +291,7 @@ int main(int argc, char** argv) {
     int bad = 0;
     const bool bench = argc > 4 && !std::strcmp(argv[2], "bench");
     if (!bench) {
+    const bool poison_only = argc > 2 && !std::strcmp(argv[2], "poison");
     // Every M = 1..16 with one row kept, about half, and all; then 17 and 18 (above the limit). The
     // other passes repeat it with one of the six events on every third step.
     std::vector<int> rows, acc, events;
@@ -284,14 +302,31 @@ int main(int argc, char** argv) {
                 rows.push_back(M); acc.push_back(k == 0 ? 1 : (k == 1 ? (m0 + 1) / 2 : m0));
                 events.push_back(pass && k == (M + pass) % 3 ? 1 + (M + 2 * pass) % 6 : 0);
             }
+    // Then one long request without a cancel: rollbacks with a full 128-entry window.
+    rows.push_back(9); acc.push_back(9); events.push_back(kCancelAfterVerify);
+    for (int i = 0; i < 60; ++i) { rows.push_back(3 + i % 7); acc.push_back(3 + i % 7); events.push_back(i % 3 == 2 ? kRollback : kNone); }
     const auto ref = rig.run(0u, rows, acc, events, true, nullptr);
+    std::printf("%d rollbacks with a full window\n", rig.full_rollbacks);
+    if (rig.full_rollbacks < 5) { std::printf("too few rollbacks with a full window\n"); ++bad; }
+    for (int what : {1, 2}) {
+        rig.poison = what;
+        const auto got = rig.run(0u, rows, acc, events, true, nullptr);
+        int n = 0; // scores, drafts and confidences only: the hash would see the overwritten live entry itself
+        for (size_t i = 0; i < ref.size(); ++i) n += (got[i].diff(ref[i]) & 15) != 0;
+        const bool ok = what == 1 ? n == 0 : n > 0;
+        std::printf("mask 0, %s entry overwritten: output of %d of %zu steps differs, expected %s %s\n",
+                    what == 1 ? "rolled-back" : "live", n, ref.size(), what == 1 ? "none" : "some", ok ? "ok" : "FAIL");
+        bad += !ok;
+    }
+    rig.poison = 0;
     int finite = 0;
     for (auto& s : ref) for (double v : s.score) finite += std::isfinite(v);
     std::printf("reference: %zu steps, %d finite scores, tokens of step 5:", ref.size(), finite);
     for (int t : ref[5].tok) std::printf(" %d", t);
-    std::printf("\n");
+    std::printf("\n"); std::fflush(stdout);
     // Mask 0 comes first: it is the control. If it differs, the loop itself does not repeat.
     for (unsigned mask : {0u, 1u, 2u, 4u, 8u, 15u}) {
+        if (poison_only) break;
         for (double late : {0.0, 900.0}) {
             rig.host_gathers = 0; rig.l1_ready_us = late;
             const auto s0 = rig.rt.early_work_stats();
@@ -314,6 +349,7 @@ int main(int argc, char** argv) {
                         (unsigned long long)(s1.l14 - s0.l14), (unsigned long long)l14, (unsigned long long)(s1.seeds - s0.seeds), (unsigned long long)seeds,
                         (unsigned long long)(s1.staged_commits - s0.staged_commits), (unsigned long long)commits,
                         (unsigned long long)(s1.prefetches - s0.prefetches), (diff || !path) ? "FAIL" : "ok");
+            std::fflush(stdout);
             bad += diff != 0 || !path;
         }
     }
