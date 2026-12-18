@@ -196,6 +196,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     const ds41::pingpong::MicrobatchSplit& split,
     const ds41::prefill_dual_mb::Plan& reuse,
     const ds41::prefill_p16l::W2DirectMrCdfp16Plan& cdf,
+    bool glp_fold_at_exit,
     std::string* err_out
 ) {
     const int W = weights_->world_size();
@@ -521,6 +522,31 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     // Pass 16B: Track whether Mode 1 previous layer needs BF16 band stitching (0 when Direct-MR wrote directly to sub_out_bf16!).
     int m1_prev_stitch_bands = 0;
 
+    // GLP `hc_fold_pre_engram` in ping-pong. Both hooks are per-row projections of rows this rank
+    // already holds for the microbatch, launched on stream_ between kernels that are already
+    // ordered there: no communication, no event, no change to the A/B DAG.
+    //   Site A: 4-stream fold of direction L-1 on entry to layer L (before Engram / pre-mix).
+    //   Site B: direction L on the BF16 o_proj output, before the Attention mHC post-update.
+    auto glp_fold_rows = [&](const MbView& mb, int dir_layer) -> bool {
+        return mb.m_sp <= 0 || check_cuda(
+            ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
+                mb.h4_a, glp_layer_dir(dir_layer), mb.m_sp, H, glp_alpha_, stream_), "pp glp_hc_fold", err_out);
+    };
+    auto glp_oproj_rows = [&](const MbView& mb, int L) -> bool {
+        if (mb.m_sp <= 0 || !glp_hc_fold_layer_active(L)) return true;
+        return check_cuda(
+            ds41::cuda::launch_ds41_glp_project_rows_bf16(
+                mb.sub_out_bf16, glp_layer_dir(L), mb.m_sp, H, glp_alpha_, stream_), "pp glp_oproj", err_out);
+    };
+    // skip_h4b FFN post-update of layer `dir_layer` + its GLP fold in one pass over the rows.
+    auto glp_post_fold_skip_h4b = [&](const MbView& mb, int dir_layer, const __nv_bfloat16* ffn_sub_src, int band_cols) -> bool {
+        if (mb.m_sp <= 0) return true;
+        rt_glp_pp_post_update_fold_kernel<<<mb.m_sp, 256, 0, stream_>>>(
+            mb.h4_a, mb.sub_out_bf16, mb.post, mb.comb, ffn_sub_src, mb.ffn_post, mb.ffn_comb,
+            glp_layer_dir(dir_layer), glp_alpha_, mb.m_sp, band_cols, mb.m_sp_stride);
+        return check_cuda(cudaGetLastError(), "pp glp_post_fold", err_out);
+    };
+
     // Helper: Finish previous layer FFN post-mHC (fused with layer L attn pre-mHC when not Engram!),
     //         OR run layer L attn pre-mHC standalone!
     auto run_mb_prev_ffn_post_and_attn_pre = [&](const MbView& mb, int L, bool has_prev, bool prev_already_closed,
@@ -528,6 +554,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         const LayerWeights& lw = weights_->layer(L);
         uint8_t* fp8_sp = mb.act_fp8 + mb.ro_local * H;
         uint8_t* sc_sp  = mb.act_sc + mb.ro_local * (H / 32);
+        // A GLP fold between the FFN post-update and the Attention pre-mix splits the fused boundary
+        // the same way Engram does; without Engram the standalone pre-mix below then runs directly.
+        const bool glp_fold_prev = has_prev && glp_hc_fold_layer_active(L - 1);
+        const bool split_boundary = next_is_engram || glp_fold_prev;
 
         if (has_prev && !prev_already_closed) {
             // Only weights may cross the W2 tail. A and B reuse this stream-local
@@ -543,7 +573,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             // Pass 18A: skip_h4b kernels natively accept `ffn_band_row_stride = mb.m_sp_stride` so they
             // ALWAYS fuse Mode-1 banded reads without overwriting `mb.sub_out_bf16` (saved attn_sub_bf16)!
             const bool fuse_m1_stitch =
-                m1_has_bands && (use_skip_h4b || ((mb.m_sp == mb.m_sp_stride) && (next_is_engram || use_mhc_p13e)));
+                m1_has_bands && (use_skip_h4b || ((mb.m_sp == mb.m_sp_stride) && (split_boundary || use_mhc_p13e)));
             if (m1_has_bands && !fuse_m1_stitch) {
                 // Mode 1 fallback: Stitch m1_prev_stitch_bands bands into mb.sub_out_bf16 (MUST use m_sp_stride!)
                 rt_sp_stitch_nbands_bf16_kernel<<<dim3((H / 8 + 255) / 256, mb.m_sp_stride), 256, 0, stream_>>>(
@@ -552,7 +582,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             if (mb.m_sp <= 0) return true;
             const __nv_bfloat16* ffn_sub_src = (fuse_m1_stitch || use_skip_h4b) ? mb.ffn_sub_out_bf16 : mb.sub_out_bf16;
             const int ffn_band_cols = fuse_m1_stitch ? (H / m1_prev_stitch_bands) : 0;
-            if (!next_is_engram) {
+            if (!split_boundary) {
                 const int need_x_norm = (is_kv_source_layer(L) || is_index_source_layer(L)) ? 1 : 0;
                 const void* attn_w_ptr = mhc_onthefly_fp32_ ? lw.hc_attn_fn.data : static_cast<const void*>(d_hc_attn_hilo_[L]);
                 if (use_skip_h4b) {
@@ -651,16 +681,19 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     mb.pm_b, mb.post, mb.comb, mb.m_sp);
                 return true;
             }
-            // Previous FFN post-update only (Engram will run before Attn pre-mHC)
-            if (use_skip_h4b) {
+            // Previous FFN post-update only (Engram and/or the GLP fold run before Attn pre-mHC)
+            if (glp_fold_prev && use_skip_h4b) {
+                if (!glp_post_fold_skip_h4b(mb, L - 1, ffn_sub_src, ffn_band_cols)) return false;
+            } else if (use_skip_h4b) {
                 rt_mhc_post_update_skip_h4b_kernel<<<dim3((H / 8 + 255) / 256, mb.m_sp), 256, 0, stream_>>>(
                     mb.h4_a, mb.sub_out_bf16, mb.post, mb.comb,
                     ffn_sub_src, mb.ffn_post, mb.ffn_comb, mb.m_sp, H, ffn_band_cols, mb.m_sp_stride);
             } else {
                 rt_mhc_post_update_kernel<true><<<dim3((H / 8 + 255) / 256, mb.m_sp), 256, 0, stream_>>>(
                     mb.h4_b, ffn_sub_src, mb.post, mb.comb, mb.h4_a, mb.m_sp, H, ffn_band_cols);
+                if (glp_fold_prev && !glp_fold_rows(mb, L - 1)) return false;
             }
-            return true;
+            if (next_is_engram) return true;
         }
         // Standalone layer L Attn pre-mHC (first layer or right after Engram)
         if (mb.m_sp <= 0) return true;
@@ -1058,8 +1091,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     };
 
     // Helper: Unpack wo_a2a + 4x wo_b + reduce4 + Attn->FFN mHC + router + topk6 + pack_moe_ag
-    auto run_mb_wob_mhc_router_pack = [&](const MbView& mb, int L, bool skip_act_for_zero_unpack = false) {
-        if (mb.m_sp <= 0) return;
+    auto run_mb_wob_mhc_router_pack = [&](const MbView& mb, int L, bool skip_act_for_zero_unpack = false) -> bool {
+        if (mb.m_sp <= 0) return true;
         const LayerWeights& lw = weights_->layer(L);
         if (H == 5120 && lw.wo_b.cols == 8192 && ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u)) {
             ds41::prefill_p15k::launch_p15k_wo_b_sp_a2a_64x128_k128(
@@ -1087,6 +1120,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             rt_sp_wo_a2a_reduce4_to_bf16_kernel<<<rb, 256, 0, stream_>>>(
                 mb.sub_out_f32, mb.sub_out_bf16, y_q_elems);
         }
+
+        if (!glp_oproj_rows(mb, L)) return false;
 
         // Attn Post-Update + FFN mHC Pre-Mix + RMSNorm + FP8 Quant (write_x_norm=1 for BF16 router)
         uint8_t* fp8_sp = mb.act_fp8 + mb.ro_local * H;
@@ -1206,6 +1241,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             rt_sp_pack_moe_ag_kernel<<<pb, 256, 0, stream_>>>(
                 fp8_sp, sc_sp, eids_sp, rw_sp, packed_q, mb.m_sp, kPpMoeAgRowU4);
         }
+        return true;
     };
 
     // Pass 15M Helpers: Encoder L0..L19 CQSP-64 Ping-Pong (528 B MXFP8 kv_ag, ZERO wo_a2a!)
@@ -1550,6 +1586,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 mb.sub_out_f32, mb.sub_out_bf16, y_q_elems);
         }
         }
+
+        if (!glp_oproj_rows(mb, L)) return false;
 
         // 6. Attn Post-Update + FFN mHC Pre-Mix + RMSNorm + FP8 Quant + Router + Top-6 + Direct MoE AG
         ds41::pp_prof::ScopeGuard sg_mr(pp_prof, L, ds41::pp_prof::Stage::kMhcRouter, stream_);
@@ -2226,6 +2264,12 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         return true;
     };
 
+    // Entry hook of a range that does not start at layer 0 (the single-batch path folds here too).
+    if (start_layer > 0 && glp_hc_fold_layer_active(start_layer - 1) &&
+        (!glp_fold_rows(mbA, start_layer - 1) || !glp_fold_rows(mbB, start_layer - 1))) {
+        return false;
+    }
+
     // Main Ping-Pong Layer Loop [start_layer, end_layer)
     for (int L = start_layer; L < end_layer; ++L) {
         ds41::pp_prof::ScopeGuard sg_layer(pp_prof, L, ds41::pp_prof::Stage::kLayerWall, stream_);
@@ -2598,7 +2642,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
 
         // Wait COMM3 (A wo_a2a) -> A wo_b + reduce4 + Attn->FFN mHC + router + pack_moe_ag
         if (!check_cuda(cudaStreamWaitEvent(stream_, mbA.ev_comm, 0), "pp wait A a2a", err_out)) return false;
-        run_mb_wob_mhc_router_pack(mbA, L, use_zero_unpack_L);
+        if (!run_mb_wob_mhc_router_pack(mbA, L, use_zero_unpack_L)) return false;
 
         // ---- STAGE 3: COMM4 (A sp_moe_ag) <-> B KV_write + Idx + FlashAttn + win_commit + wo_a + pack ----
         if (!check_cuda(cudaEventRecord(mbA.ev_ready, stream_), "pp A moe_ag ready", err_out) ||
@@ -2657,7 +2701,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
 
         // Wait COMM5 (B wo_a2a) -> B wo_b + reduce4 + Attn->FFN mHC + router + pack_moe_ag
         if (!check_cuda(cudaStreamWaitEvent(stream_, mbB.ev_comm, 0), "pp wait B a2a", err_out)) return false;
-        run_mb_wob_mhc_router_pack(mbB, L, use_zero_unpack_L);
+        if (!run_mb_wob_mhc_router_pack(mbB, L, use_zero_unpack_L)) return false;
 
         // ---- STAGE 5: COMM6 (B sp_moe_ag) ----
         if (!check_cuda(cudaEventRecord(mbB.ev_ready, stream_), "pp B moe_ag ready", err_out) ||
@@ -4028,13 +4072,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             if (Ma_sp > 0) {
                 const int fin_a_bcols = fin_a_fuse ? (H / m1_prev_stitch_bands) : 0;
                 const __nv_bfloat16* fin_a_sub = (fin_a_fuse || use_skip_h4b) ? mbA.ffn_sub_out_bf16 : mbA.sub_out_bf16;
-                if (use_skip_h4b) {
+                if (glp_fold_at_exit && use_skip_h4b) {
+                    if (!glp_post_fold_skip_h4b(mbA, L, fin_a_sub, fin_a_bcols)) return false;
+                } else if (use_skip_h4b) {
                     rt_mhc_post_update_skip_h4b_kernel<<<dim3((H / 8 + 255) / 256, Ma_sp), 256, 0, stream_>>>(
                         mbA.h4_a, mbA.sub_out_bf16, mbA.post, mbA.comb,
                         fin_a_sub, mbA.ffn_post, mbA.ffn_comb, Ma_sp, H, fin_a_bcols, Ma_sp_stride);
                 } else {
                     rt_mhc_post_update_kernel<true><<<dim3((H / 8 + 255) / 256, Ma_sp), 256, 0, stream_>>>(
                         mbA.h4_b, fin_a_sub, mbA.post, mbA.comb, mbA.h4_a, Ma_sp, H, fin_a_bcols);
+                    if (glp_fold_at_exit && !glp_fold_rows(mbA, L)) return false;
                 }
             }
 
@@ -4047,13 +4094,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             if (Mb_sp > 0) {
                 const int fin_b_bcols = fin_b_fuse ? (H / m1_prev_stitch_bands) : 0;
                 const __nv_bfloat16* fin_b_sub = (fin_b_fuse || use_skip_h4b) ? mbB.ffn_sub_out_bf16 : mbB.sub_out_bf16;
-                if (use_skip_h4b) {
+                if (glp_fold_at_exit && use_skip_h4b) {
+                    if (!glp_post_fold_skip_h4b(mbB, L, fin_b_sub, fin_b_bcols)) return false;
+                } else if (use_skip_h4b) {
                     rt_mhc_post_update_skip_h4b_kernel<<<dim3((H / 8 + 255) / 256, Mb_sp), 256, 0, stream_>>>(
                         mbB.h4_a, mbB.sub_out_bf16, mbB.post, mbB.comb,
                         fin_b_sub, mbB.ffn_post, mbB.ffn_comb, Mb_sp, H, fin_b_bcols, Mb_sp_stride);
                 } else {
                     rt_mhc_post_update_kernel<true><<<dim3((H / 8 + 255) / 256, Mb_sp), 256, 0, stream_>>>(
                         mbB.h4_b, fin_b_sub, mbB.post, mbB.comb, mbB.h4_a, Mb_sp, H, fin_b_bcols);
+                    if (glp_fold_at_exit && !glp_fold_rows(mbB, L)) return false;
                 }
             }
         }

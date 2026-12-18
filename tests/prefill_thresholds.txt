@@ -221,6 +221,7 @@
 1 ds41_prefill_pingpong.hpp: M < min_tokens
 2 ds41_prefill_pingpong.hpp: M >= 16
 1 ds41_prefill_pingpong.hpp: kAutoPingPongMinTokens = 3584
+1 ds41_prefill_pingpong.hpp: kGlpPingPongMinTokens = 7168
 1 ds41_prefill_pingpong.hpp: kHybrid16kMinTokens = 8193
 1 ds41_prefill_pingpong.hpp: kMaxSmReserveComm = 16
 1 ds41_prefill_pingpong.hpp: kMinPingPongChunkTokens = 3584

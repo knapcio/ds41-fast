@@ -1986,7 +1986,8 @@ public:
     void clear_glp() noexcept;
     bool has_glp() const noexcept { return glp_enabled_; }
     bool glp_active() const noexcept { return glp_enabled_ && glp_alpha_ != 0.0f && glp_steered_count_ > 0; }
-    bool glp_blocks_pingpong() const noexcept {
+    // True when GLP steers a layer of the ping-pong range (the range ends at 20 with CED).
+    bool glp_steers_pingpong_range() const noexcept {
         if (!glp_active()) return false;
         const char* e = std::getenv("DS41_CED_PREFILL");
         const bool ced_on = (!e || e[0] == '\0') ? true : (std::atoi(e) != 0);
@@ -1999,7 +2000,17 @@ public:
         for (int L = cfg_.start_layer; L < pp_end; ++L) {
             if (glp_layer_active(L)) return true;
         }
-        return ced_active && pp_end == 20 && glp_hc_fold_layer_active(20);
+        return false;
+    }
+    // Every steered layer has the same hook, so one steered layer decides for the whole range.
+    bool glp_blocks_pingpong() const noexcept {
+        return ds41::glp::glp_layer_blocks_pingpong(
+            glp_steers_pingpong_range(), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
+    }
+    // Chunks below this row count use single-batch prefill. INT32_MAX: GLP blocks ping-pong altogether.
+    int32_t pingpong_min_rows() const noexcept {
+        if (glp_blocks_pingpong()) return std::numeric_limits<int32_t>::max();
+        return ds41::pingpong::effective_min_rows(glp_steers_pingpong_range());
     }
     float glp_alpha() const noexcept { return glp_alpha_; }
     ds41::GlpHookPoint glp_hook_point() const noexcept { return glp_hook_point_; }
@@ -2189,6 +2200,7 @@ private:
         const ds41::pingpong::MicrobatchSplit& split,
         const ds41::prefill_dual_mb::Plan& reuse,
         const ds41::prefill_p16l::W2DirectMrCdfp16Plan& cdf,
+        bool glp_fold_at_exit, // apply direction[end_layer - 1] (GLP hc_fold) while closing the last layer
         std::string* err_out
     );
     bool run_attention_sublayer(

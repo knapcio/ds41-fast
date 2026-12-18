@@ -1,4 +1,6 @@
 #include "ds41_glp.hpp"
+#include "ds41_prefill_pingpong.hpp"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_sharded_embed.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_startup_agree.hpp"
@@ -775,6 +777,75 @@ static bool glp_fused_cluster_agrees(const ds41::GlpFile& glp, const GlpFusedRan
     return ds41::verify_cluster_agreement(ranks.data(), 4, err);
 }
 
+// Every row a cached turn recomputes or keeps must come from the prefill path a cold prefill uses for
+// that row. Row model of both runs with the shipping planner, with and without the GLP bound.
+static void test_glp_pingpong_class_parity() {
+    namespace pr = ds41::prefix_resume;
+    constexpr int C = 16384;
+    unsetenv("DS41_PREFILL_PINGPONG_MIN_M");
+    REQUIRE(ds41::pingpong::effective_min_rows(false) == 3584);
+    REQUIRE(ds41::pingpong::effective_min_rows(true) == 7168);
+    setenv("DS41_PREFILL_PINGPONG_MIN_M", "4096", 1);
+    REQUIRE(ds41::pingpong::effective_min_rows(false) == 4096 && ds41::pingpong::effective_min_rows(true) == 4096);
+    unsetenv("DS41_PREFILL_PINGPONG_MIN_M");
+    for (const bool glp : {false, true}) {
+        const int lo = ds41::pingpong::effective_min_rows(glp);
+        pr::DispatchThresholds th;
+        th.pp_min_m = lo;
+        auto path = [&](int m) { // the runtime's choice for a chunk of m rows
+            ds41::pingpong::PingPongConfig cfg;
+            cfg.total_tokens = m;
+            cfg.runtime_checks_scratch = true;
+            const auto sel = ds41::pingpong::select_pingpong_mode(cfg);
+            return m >= lo && sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch && sel.split.valid;
+        };
+        for (int m = 64; m <= C; ++m) REQUIRE(path(m) == ((pr::dispatch_class(m, th) & 4u) != 0u));
+        auto cold = [&](int row, int P) { const int at = row / C * C; return path(std::min(C, P - at)); };
+        int plans = 0, short_tail = 0, crossed = 0;
+        uint32_t x = 12345u;
+        auto rnd = [&](int n) { x = x * 1103515245u + 12345u; return static_cast<int>((x >> 8) % static_cast<uint32_t>(n)); };
+        for (int it = 0; it < 4000; ++it) {
+            const int P0 = 6000 + rnd(90000), lcp = P0 - rnd(3000), P = std::max(lcp, P0) + 1 + rnd(it % 2 ? 600 : 20000);
+            pr::Inputs in;
+            in.donor_len = P0; in.lcp = lcp; in.prompt_len = P; in.chunk = C; in.disp = th;
+            for (int p = 0; p < P0; p += C) in.prov.observe_prefill_chunk(p, std::min(C, P0 - p), P0, C, th);
+            const pr::Plan pl = pr::plan_best(pr::kLevelCone, in);
+            if (!pl.found) continue;
+            ++plans;
+            const int tail = P % C ? P % C : C;
+            short_tail += tail < lo && tail > 1024;
+            for (int row = 0; row < pl.keep_len; row += 64) REQUIRE(cold(row, P0) == cold(row, P)); // kept donor rows
+            int m = pl.first_chunk;
+            for (int at = pl.replay_start; at < P; at += m, m = std::min(C, P - at))
+                for (int row = at; row < at + m; row += 64) REQUIRE(path(m) == cold(row, P)); // recomputed rows
+            crossed += glp && pl.first_chunk < 7168;
+        }
+        REQUIRE(plans > 1000 && short_tail > 100 && crossed == 0);
+        std::printf("[PASS] prefill path parity, ping-pong from %d rows: %d plans, %d with a short last chunk\n", lo, plans, short_tail);
+    }
+}
+
+// Ping-pong prefill with GLP: hc_fold vectors keep it, residual_stream_post_layer vectors do not,
+// DS41_PP_GLP=0 restores the single-batch path, and alpha 0 (no steered layer) never blocks it.
+static void test_glp_pingpong_policy() {
+    using ds41::GlpHookPoint;
+    using ds41::glp::glp_layer_blocks_pingpong;
+    for (const bool sw : {false, true}) {
+        for (const auto hook : {GlpHookPoint::HcFoldPreEngram, GlpHookPoint::PostLayerResidual}) {
+            REQUIRE(!glp_layer_blocks_pingpong(false, hook, sw));
+        }
+        REQUIRE(glp_layer_blocks_pingpong(true, GlpHookPoint::PostLayerResidual, sw));
+        REQUIRE(glp_layer_blocks_pingpong(true, GlpHookPoint::HcFoldPreEngram, sw) == !sw);
+    }
+    REQUIRE(ds41::glp::glp_fused_env_on("DS41_PP_GLP", true)); // unset = on
+    const uint64_t base = 0x9E3779B97F4A7C15ull;
+    REQUIRE(ds41::fold_glp_pingpong_startup_agreement(base, false) == base); // stock, alpha 0, post-layer, switch off
+    REQUIRE(ds41::fold_glp_pingpong_startup_agreement(base, true) != base);
+    REQUIRE(ds41::fold_glp_pingpong_startup_agreement(base, true) != ds41::fold_glp_fused_startup_agreement(base, true, true));
+    test_glp_pingpong_class_parity();
+    std::printf("[PASS] GLP ping-pong policy + StartupAgreement\n");
+}
+
 static void test_glp_fused_startup_agreement() {
     constexpr int H = ds41::glp::kExpectedHiddenSize;
     ds41::GlpFile hc{};
@@ -905,6 +976,7 @@ int main() {
     test_glp_invalid_files();
     test_glp_weightless_v3_mhc_and_isolation();
     test_glp_fused_startup_agreement();
+    test_glp_pingpong_policy();
     test_glp_fused_snapshot_is_immutable();
     std::printf("=== ALL HOST GLP & SHARDED EMBED TESTS PASSED ===\n");
     return 0;
