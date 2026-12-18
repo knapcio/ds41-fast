@@ -1,0 +1,248 @@
+// tests/test_early_work_gpu.cu — DS41_EARLY_WORK against the serial order, bit for bit, and its timing
+//
+// One rank of a TP4 world runs the single-stream loop (verify M rows, accept a prefix, commit, draft
+// K=5) through the real runtime and its captured graphs. The collectives are mocks: they wait as long
+// as the network would and give each "peer" slot the local bytes with its low bits changed, the same way
+// on the GPU ring and on the host links, so a wrong slot, layout or carrier shows up in the bits.
+// The numbers are not model output.
+//
+//   test_early_work_gpu PACK            every mask against mask 0 (exit 1 on any difference)
+//   test_early_work_gpu PACK bench      adds ms/step per mask, interleaved
+//
+// PACK: a rank 0 pack with DSpark (`MINI` packs whose layers alias a few experts are enough).
+#include "ds41_tp4_runtime.hpp"
+#include "ds41_early_work.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace ds41::runtime;
+using Clock = std::chrono::steady_clock;
+
+#define DIE(...) do { std::printf(__VA_ARGS__); std::printf("\n"); std::fflush(stdout); std::_Exit(2); } while (0)
+#define CU(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) DIE("%s:%d %s", __FILE__, __LINE__, cudaGetErrorString(e_)); } while (0)
+
+static double us_since(Clock::time_point t) { return std::chrono::duration<double, std::micro>(Clock::now() - t).count(); }
+static void spin_us(double us) { auto t = Clock::now(); while (us_since(t) < us) {} }
+static uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+    auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+__device__ void wait_ns(unsigned ns) {
+    unsigned long long a, b;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(a));
+    do { asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(b)); } while (b - a < ns);
+}
+__global__ void net_wait_k(unsigned ns) { wait_ns(ns); }
+// Sum of four "ranks": an exact scaling, so the residual stream stays in range.
+__global__ void ar_k(float* d, size_t n) {
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) d[i] *= 2.0f;
+}
+__global__ void ag16_k(const uint16_t* in, uint16_t* out, size_t n, unsigned flip) {
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < 4 * n; i += size_t(gridDim.x) * blockDim.x)
+        out[i] = in[i % n] ^ (flip ? uint16_t(i / n) : uint16_t(0));
+}
+
+struct Step { // everything the engine can see after a step
+    std::vector<int32_t> tok, draft;
+    std::vector<double> score;
+    std::vector<float> conf;
+    uint64_t window = 0;
+    bool operator==(const Step& o) const {
+        return tok == o.tok && draft == o.draft && window == o.window &&
+               !std::memcmp(score.data(), o.score.data(), score.size() * 8) && !std::memcmp(conf.data(), o.conf.data(), conf.size() * 4);
+    }
+};
+
+struct Rig {
+    ds41::pack::PackVmmLoader loader;
+    Ds41ModelWeights w;
+    Ds41Tp4Runtime rt;
+    __nv_bfloat16* h_rows[2]{};
+    cudaEvent_t ev[2]{};
+    cudaStream_t l14_stream = nullptr;
+    int host_gathers = 0, ring_gathers = 0;
+    double l1_ready_us = 0, seam_accept_us = 0, seam_plan_us = 0;
+    Clock::time_point fwd_t0;
+
+    explicit Rig(const char* pack) {
+        std::string err;
+        if (!loader.load_file(pack, true)) DIE("load %s", pack);
+        if (!w.bind_from_pack(loader, 0, 4, true, &err)) DIE("bind: %s", err.c_str());
+        for (int i = 0; i < 2; ++i) { CU(cudaHostAlloc(&h_rows[i], 64 * kEngramFlatDim * 2, 0)); CU(cudaEventCreate(&ev[i])); }
+        EngramRuntimeProvider ep;
+        ep.fetch_rows = [this](int layer, const int32_t*, const int32_t* tok, const int32_t* pos, int M, __nv_bfloat16* d, cudaStream_t s) {
+            const int li = layer == ds41::kEngramLayers[0] ? 0 : 1;
+            CU(cudaEventSynchronize(ev[li]));
+            if (li == 1) l14_stream = s;
+            for (int m = 0; m < M; ++m) {
+                uint64_t x = layer * 99991ull + uint64_t(tok[m]) * 131ull + uint64_t(pos[m]) * 17ull + 1;
+                for (int i = 0; i < kEngramFlatDim; i += 4) {
+                    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                    for (int j = 0; j < 4; ++j) h_rows[li][size_t(m) * kEngramFlatDim + i + j] = __float2bfloat16((int((x >> (j * 12)) % 2001) - 1000) * 1e-3f);
+                }
+            }
+            if (li == 0) while (us_since(fwd_t0) < l1_ready_us) {}
+            CU(cudaMemcpyAsync(d, h_rows[li], size_t(M) * kEngramFlatDim * 2, cudaMemcpyHostToDevice, s));
+            CU(cudaEventRecord(ev[li], s));
+            return EngramFetchStatus::READY;
+        };
+        Tp4CommHooks h;
+        auto ar = [](float* d, size_t n, cudaStream_t s, uint32_t) {
+            net_wait_k<<<1, 1, 0, s>>>(8000 + unsigned(n / 5));  // about 12 us at M=4
+            ar_k<<<32, 256, 0, s>>>(d, n);
+            return cudaGetLastError() == cudaSuccess;
+        };
+        h.allreduce_f32 = ar;
+        h.allreduce_f32_bf16ag = ar;
+        h.allgather_bf16 = [this](const __nv_bfloat16* in, __nv_bfloat16* out, size_t n, cudaStream_t s, uint32_t) {
+            ++ring_gathers;
+            net_wait_k<<<1, 1, 0, s>>>(4000 + unsigned(n / 4));
+            ag16_k<<<32, 256, 0, s>>>(reinterpret_cast<const uint16_t*>(in), reinterpret_cast<uint16_t*>(out), n, 1u);
+            return cudaGetLastError() == cudaSuccess;
+        };
+        h.allgather_host_small = [this](const void* in, void* out, size_t bytes, uint32_t) {
+            ++host_gathers;
+            for (int r = 0; r < 4; ++r)
+                for (size_t i = 0; i < bytes / 2; ++i)
+                    static_cast<uint16_t*>(out)[size_t(r) * (bytes / 2) + i] = static_cast<const uint16_t*>(in)[i] ^ uint16_t(r);
+            spin_us(15);
+            return true;
+        };
+        h.allgather_decode_bytes = [](const void* in, void* out, size_t bytes, cudaStream_t s) {
+            net_wait_k<<<1, 1, 0, s>>>(5000);
+            ag16_k<<<4, 256, 0, s>>>(static_cast<const uint16_t*>(in), static_cast<uint16_t*>(out), bytes / 2, 0u);
+            return cudaGetLastError() == cudaSuccess;
+        };
+        h.allgather_decode_bytes_graph_capturable = true;
+        h.allreduce_argmax = [](DistributedArgmaxCandidate*, int, uint32_t) { return true; };
+        h.is_graph_capturable = true;
+        h.graph_max_allreduce_elems = size_t(1) << 22;
+        ForwardConfig cfg{};
+        cfg.max_slots = 8; cfg.kv_pool_tokens = 16384; cfg.max_batch_tokens = 256;
+        if (!rt.init(&w, cfg, h, ep, &err)) DIE("init: %s", err.c_str());
+        if (!rt.has_dspark()) DIE("the pack has no DSpark weights");
+    }
+
+    // `steps` decode steps in slot 0 after a 40-token prompt. rows[i] verify rows, acc[i] of them kept.
+    std::vector<Step> run(unsigned mask, const std::vector<int>& rows, const std::vector<int>& acc, bool state, double* ms) {
+        std::string err;
+        rt.debug_set_early_work(mask);
+        if (!rt.kv_pool().reset_slot(0)) DIE("reset");
+        rt.reset_dspark_window_slot(0);
+        std::vector<int32_t> s(40, 0), t(40), p(40);
+        for (int i = 0; i < 40; ++i) { t[i] = (i * 7919 + 13) % 120000; p[i] = i; }
+        ForwardOutput fo{};
+        fo.lm_head_last_row_only = true;
+        if (!rt.forward_tokens(s.data(), t.data(), p.data(), 40, nullptr, &fo, nullptr, nullptr, &err, 40u)) DIE("prefill: %s", err.c_str());
+        int32_t last = 17, base = 40;
+        constexpr int K = 5;
+        int32_t draft[16]{}; float conf[16]{};
+        ds41::SampleParams sp{1234u, 0.0f, 1.0f, 0};
+        auto do_draft = [&]() {
+            const int32_t slot = 0, anchor = base - 1;
+            if (!rt.draft_dspark_block(&slot, &last, &anchor, 1, K, &sp, 0.0, draft, &err, conf)) DIE("draft: %s", err.c_str());
+        };
+        do_draft();
+        std::vector<Step> out;
+        auto t0 = Clock::now();
+        int timed = 0;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const int M = rows[i], keep = acc[i];
+            if (ms && i == 2) { CU(cudaDeviceSynchronize()); t0 = Clock::now(); }
+            if (ms && i >= 2) ++timed;
+            std::vector<int32_t> vs(M, 0), vt(M), vp(M);
+            std::vector<ds41::SampleParams> vsp(M, sp);
+            for (int m = 0; m < M; ++m) { vt[m] = m == 0 ? last : (m <= K ? draft[m - 1] : (base * 31 + m * 977) % 120000); vp[m] = base + m; }
+            spin_us(seam_plan_us);
+            if (!rt.kv_pool().snapshot_slot_for_spec(0, M - 1, rt.stream())) DIE("snapshot");
+            ForwardOutput f{};
+            fwd_t0 = Clock::now();
+            if (!rt.forward_tokens(vs.data(), vt.data(), vp.data(), M, vsp.data(), &f, nullptr, nullptr, &err)) DIE("verify M=%d: %s", M, err.c_str());
+            spin_us(seam_accept_us);
+            if (!rt.commit_slot_tap_from_batch(0, keep - 1, &err) || !rt.kv_pool().truncate_slot(0, base + keep, rt.stream())) DIE("truncate: %s", err.c_str());
+            rt.truncate_dspark_window_slot(0, base + keep);
+            std::vector<int32_t> cr(keep), cp(keep), cs(keep, 0);
+            for (int k = 0; k < keep; ++k) { cr[k] = k; cp[k] = base + k; }
+            if (!rt.commit_dspark_window_from_batch(cs.data(), cr.data(), cp.data(), keep, &err, true)) DIE("commit: %s", err.c_str());
+            base += keep;
+            last = f.sampled[keep - 1].token_id;
+            do_draft();
+            if (state) {
+                Step st;
+                for (auto& x : f.sampled) { st.tok.push_back(x.token_id); st.score.push_back(x.best_score); }
+                st.draft.assign(draft, draft + K); st.conf.assign(conf, conf + K);
+                CU(cudaDeviceSynchronize());
+                std::vector<uint16_t> win(size_t(ds41::kSwaWindow) * ds41::kHeadDim);
+                for (int l = 0; l < ds41::kDsparkLayers; ++l) {
+                    CU(cudaMemcpy(win.data(), rt.d_dspark_win_kv(l), win.size() * 2, cudaMemcpyDeviceToHost));
+                    st.window = fnv(win.data(), win.size() * 2, st.window + 1);
+                }
+                out.push_back(std::move(st));
+            }
+        }
+        if (ms) { CU(cudaDeviceSynchronize()); *ms = us_since(t0) / 1000.0 / timed; }
+        return out;
+    }
+};
+
+int main(int argc, char** argv) {
+    if (argc < 2) { std::printf("usage: %s PACK [bench]\n", argv[0]); return 2; }
+    Rig rig(argv[1]);
+    int bad = 0;
+    std::vector<int> rows, acc;
+    for (int i = 0; i < 48; ++i) { rows.push_back(i % 17 == 16 ? 20 : 1 + (i * 5) % 16); acc.push_back(1 + (i * 7) % rows.back()); }
+    const auto ref = rig.run(0u, rows, acc, true, nullptr);
+    int finite = 0;
+    for (auto& s : ref) for (double v : s.score) finite += std::isfinite(v);
+    std::printf("reference: %zu steps, %d finite scores, tokens of step 5:", ref.size(), finite);
+    for (int t : ref[5].tok) std::printf(" %d", t);
+    std::printf("\n");
+    for (unsigned mask : {0u, 1u, 2u, 4u, 8u, 15u}) {
+        for (double late : {0.0, 900.0}) {
+            rig.host_gathers = 0; rig.l1_ready_us = late;
+            const auto got = rig.run(mask, rows, acc, true, nullptr);
+            int diff = 0, first = -1;
+            for (size_t i = 0; i < ref.size(); ++i) if (!(got[i] == ref[i])) { if (!diff++) first = int(i); }
+            int want = 0;
+            for (int M : rows) want += (mask & 1u) && M <= ds41::early_work::kMaxRows;
+            const bool path = rig.host_gathers == want;
+            std::printf("mask %2u, layer 1 rows at %4.0f us: %d of %zu steps differ%s, host gathers %d/%d %s\n", mask, late, diff, ref.size(),
+                        diff ? (" (first " + std::to_string(first) + ")").c_str() : "", rig.host_gathers, want, (diff || !path) ? "FAIL" : "ok");
+            bad += diff != 0 || !path;
+        }
+    }
+    if (argc > 2 && !std::strcmp(argv[2], "bench")) {
+        const unsigned masks[] = {0, 1, 2, 4, 8, 15};
+        for (int M : {2, 4, 6}) for (double late : {0.0, 900.0}) {
+            rig.l1_ready_us = late; rig.seam_accept_us = 60; rig.seam_plan_us = 60;
+            const std::vector<int> r(60, M), a(60, std::max(1, M / 2));
+            std::vector<std::vector<double>> v(std::size(masks));
+            for (int rep = 0; rep < 13; ++rep)
+                for (size_t k = 0; k < std::size(masks); ++k) {
+                    const size_t j = rep & 1 ? std::size(masks) - 1 - k : k;
+                    double ms = 0; rig.run(masks[j], r, a, false, &ms);
+                    if (rep) v[j].push_back(ms);
+                }
+            std::printf("M=%d layer 1 rows at %4.0f us |", M, late);
+            auto med = [](std::vector<double> x) { std::sort(x.begin(), x.end()); return x[x.size() / 2]; };
+            const double b = med(v[0]);
+            for (size_t j = 0; j < std::size(masks); ++j) {
+                auto x = v[j]; std::sort(x.begin(), x.end());
+                std::printf(" mask %u %.3f ms (%+.3f, iqr %.3f)", masks[j], med(x), med(x) - b, x[x.size() * 3 / 4] - x[x.size() / 4]);
+            }
+            std::printf("\n"); std::fflush(stdout);
+        }
+    }
+    std::printf("%s\n", bad ? "FAILED" : "PASSED: every mask gives the bits of the serial order");
+    std::fflush(stdout);
+    std::_Exit(bad ? 1 : 0);
+}

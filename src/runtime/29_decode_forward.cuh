@@ -513,7 +513,9 @@ bool Ds41Tp4Runtime::forward_tokens(
     int graph_segments = 0;
     const bool with_draft = d_stage_stamps_ && draft_profile_pending_;
     if (with_draft) draft_profile_pending_ = false;
-    auto sync_forward = [&](bool decode, const char* tag, bool copy_taps = true, bool queue_c1 = false) -> bool {
+    staged_seed_.clear();
+    auto sync_forward = [&](bool decode, const char* tag, bool copy_taps = true, bool queue_c1 = false,
+                            bool stage_seed = false) -> bool {
         const bool counts = (decode || short_prompt) && profile_experts_ && M <= kDecodeGraphMaxM;
         const auto dma = ds41::c1::transfer(ds41::moe_tetris::kTetrisBufBytes,
             decode && copy_taps && tetris_step_tap_mask != 0u, counts);
@@ -552,6 +554,12 @@ bool Ds41Tp4Runtime::forward_tokens(
                 h_dspark_stream_mb_->arm_host(++dspark_stream_gen_, 1, plan.draft_k);
                 pipe->prefetch_started = engram_.start_c1_prefetch(*pipe, h_dspark_stream_mb_);
             }
+        } else if (stage_seed) {
+            // Every output copy is queued: wait for those only, and let the GPU seed the DSpark window
+            // of all rows behind them while the host accepts.
+            if (!check_cuda(cudaEventRecord(ev_fwd_out_, stream_), tag, err_out) ||
+                !stage_dspark_seed(positions, M, err_out) ||
+                !check_cuda(cudaEventSynchronize(ev_fwd_out_), tag, err_out)) return false;
         } else if (!check_cuda(cudaStreamSynchronize(stream_), tag, err_out)) return false;
         if (stages) {
             const auto t = p36a::summarize(h_stage_stamps_, cfg_.start_layer, cfg_.end_layer);
@@ -1111,9 +1119,12 @@ bool Ds41Tp4Runtime::forward_tokens(
             uint8_t engram_bits = 0u;
             if (use_engram_split) {
                 prestaged_engram_mask_ = 0x80u;
+                stop_early_prefetch(); // draft -> verify seam: layer 0 starts now
                 if (!exec_decode_segment(kDecodeGraphSegmentA, /*cur_engram_bits=*/0u)) {
                     return false;
                 }
+                // Runs from the end of layer 0 until the layer 1 rows are here.
+                if (!start_l1_gap_prefetch(err_out)) return false;
 
                 // Fetch L1 Engram on CPU while GPU runs Segment A (`embed + L0`)!
                 // Pass 6A P1-2: Only ABSENT leaves bit 0 clear; ERROR immediately aborts fail-closed!
@@ -1127,6 +1138,14 @@ bool Ds41Tp4Runtime::forward_tokens(
                     }
                     return false;
                 }
+                stop_early_prefetch();
+                // The rows' H2D and dequantisation use one staging buffer for both layers, so the side
+                // stream may only start layer 14's after layer 1's, queued on `stream_` just now.
+                const bool l14_early = early_l14_active(M, use_engram_split);
+                if (l14_early && (!check_cuda(cudaEventRecord(ev_early_fork_, stream_), "early L14 fork", err_out) ||
+                                  !check_cuda(cudaStreamWaitEvent(s_early_, ev_early_fork_, 0), "early L14 wait", err_out))) {
+                    return false;
+                }
                 prestaged_engram_mask_ = static_cast<uint8_t>(0x80u | engram_bits);
                 if (!exec_decode_segment(kDecodeGraphSegmentB, engram_bits)) {
                     return false;
@@ -1134,7 +1153,8 @@ bool Ds41Tp4Runtime::forward_tokens(
 
                 // Fetch L14 Engram on CPU while GPU runs Segment B (`L1..L13`, ~9.5 ms on GB10)!
                 const EngramFetchStatus est14 =
-                    engram_.fetch_rows(l14_lid, slot_ids, token_ids, positions, M, d_engram_rows_l14_, stream_);
+                    engram_.fetch_rows(l14_lid, slot_ids, token_ids, positions, M, d_engram_rows_l14_,
+                                       l14_early ? s_early_ : stream_);
                 if (!apply_engram_prestage_status(engram_bits, 1, est14)) {
                     (void)cudaStreamSynchronize(stream_);
                     if (err_out) {
@@ -1142,6 +1162,13 @@ bool Ds41Tp4Runtime::forward_tokens(
                                    std::to_string(l14_lid);
                     }
                     return false;
+                }
+                if (l14_early && (engram_bits & 2u)) {
+                    if (!run_engram_l14_early(M, err_out)) {
+                        (void)cudaStreamSynchronize(stream_);
+                        return false;
+                    }
+                    engram_bits |= 0x40u;
                 }
                 prestaged_engram_mask_ = static_cast<uint8_t>(0x80u | engram_bits);
                 if (!exec_decode_segment(kDecodeGraphSegmentC, engram_bits)) {
@@ -1205,7 +1232,10 @@ bool Ds41Tp4Runtime::forward_tokens(
                 if (!queue_c1 && !check_cuda(cudaMemcpyAsync(h_lm_arg_out_, d_lm_arg_local_,
                         static_cast<size_t>(M) * sizeof(DistributedArgmaxCandidate),
                         cudaMemcpyDeviceToHost, stream_), "D2H lm_arg_out", err_out)) return false;
-                if (!sync_forward(true, "sync forward_tokens graph", true, queue_c1)) return false;
+                const bool stage_seed = ds41::early_work::seed_on(
+                    early_mask_, M, has_dspark() && env_dspark_win_kv() && cfg_.end_layer == kNumLayers,
+                    auto_seed_dspark_win, queue_c1, dspark_max_tap_rows_);
+                if (!sync_forward(true, "sync forward_tokens graph", true, queue_c1, stage_seed)) return false;
                 if (tetris_step_tap_mask != 0u) {
                     tetris_last_m_ = M;
                     tetris_last_tap_mask_ = tetris_step_tap_mask;

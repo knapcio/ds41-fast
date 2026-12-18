@@ -447,6 +447,10 @@ $(BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_l2pf_windows_host
+$(BUILD)/test_early_work_host: tests/test_early_work_host.cpp include/ds41_early_work.hpp include/ds41_decode_graph.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_early_work_host
 $(BUILD)/test_p41d_tree_120_host: tests/test_p41d_tree_120_host.cpp tests/trc2_trace_fixture.hpp include/ds41_c1_decode.hpp include/ds41_c1_dinkelbach.hpp include/ds41_ytree_markov.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_dspark_diet.hpp include/ds41_res16_adapter.hpp include/ds41_ytree_cont.hpp include/ds41_top16_bayes_weights.hpp include/ds41_sampler.hpp include/ds41_block_verify.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -615,6 +619,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p41f_attn_router_host
 	./$(BUILD)/test_p41a_ring_wait_host
 	./$(BUILD)/test_l2pf_windows_host
+	./$(BUILD)/test_early_work_host
 	./$(BUILD)/test_p41d_tree_120_host
 	./$(BUILD)/test_p41i_moe_cut_host
 	./$(BUILD)/test_p41c_gpu_pipeline_host
@@ -840,6 +845,14 @@ $(BUILD)/test_mhc_side_stream_gpu: tests/test_mhc_side_stream_gpu.cu tests/mhc_g
 
 test-mhc-side-stream-gpu: $(BUILD)/test_mhc_side_stream_gpu
 	./$<
+
+.PHONY: test-early-work-gpu
+$(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o src/pack_vmm_loader.cpp src/ds41_glp.cpp -lpthread -ldl -o $@
+
+# EARLY_WORK_PACK: a rank 0 pack with DSpark weights.
+test-early-work-gpu: $(BUILD)/test_early_work_gpu
+	./$< $(EARLY_WORK_PACK)
 
 .PHONY: test-l2pf-windows-gpu
 $(BUILD)/test_l2pf_windows_gpu: tests/test_l2pf_windows_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)

@@ -1,0 +1,270 @@
+// src/runtime/37_early_work.cuh — DS41_EARLY_WORK: decode work started ahead of the critical path
+#ifndef DS41_TP4_RUNTIME_TU
+#error "src/runtime/37_early_work.cuh must only be included from src/ds41_tp4_runtime.cu"
+#endif
+
+namespace ew = ds41::early_work;
+
+// Copies the accepted rows' window KV (three layers) from the staging buffer into the window ring.
+// One CTA per (row, layer), 128 threads x 8 bytes = one 512 x BF16 entry.
+__global__ void rt_dspark_commit_staged_kernel(
+    const __grid_constant__ ew::CommitRows c,
+    const __nv_bfloat16* __restrict__ d_stage, // [layers, kMaxRows, 512]
+    __nv_bfloat16* __restrict__ d_win0,        // [slots, 128, 512]
+    __nv_bfloat16* __restrict__ d_win1,
+    __nv_bfloat16* __restrict__ d_win2
+) {
+    static_assert(kHeadDim * sizeof(__nv_bfloat16) == 128u * sizeof(uint64_t), "one entry per CTA");
+    const int i = static_cast<int>(blockIdx.x), l = static_cast<int>(blockIdx.y);
+    if (i >= c.n) return;
+    __nv_bfloat16* win = (l == 0) ? d_win0 : ((l == 1) ? d_win1 : d_win2);
+    const auto* src = reinterpret_cast<const uint64_t*>(
+        d_stage + (static_cast<size_t>(l) * ew::kMaxRows + c.row[i]) * kHeadDim);
+    auto* dst = reinterpret_cast<uint64_t*>(
+        win + (static_cast<size_t>(c.slot[i]) * kSwaWindow + c.ring[i]) * kHeadDim);
+    dst[threadIdx.x] = src[threadIdx.x];
+}
+
+// Read-only L2 warm-up of up to three weight shards. Warp 0 polls the host's stop word (it holds the
+// generation to stop); warps 1..7 issue the hints. Returns when done or stopped.
+__global__ void rt_early_l2_prefetch_kernel(
+    const __grid_constant__ ew::PfSpan s0,
+    const __grid_constant__ ew::PfSpan s1,
+    const __grid_constant__ ew::PfSpan s2,
+    const volatile uint32_t* h_stop,
+    uint32_t gen
+) {
+    __shared__ volatile uint32_t sm_stop;
+    __shared__ uint32_t sm_done;
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) { sm_stop = 0u; sm_done = 0u; }
+    __syncthreads();
+    if (tid < 32u) {
+        if (tid == 0u) {
+            while (atomicAdd(&sm_done, 0u) < static_cast<uint32_t>(ew::kPfThreads) / 32u - 1u) {
+                if (static_cast<int32_t>(*h_stop - gen) >= 0) { sm_stop = 1u; break; }
+            }
+        }
+        return;
+    }
+    const uint32_t w = tid - 32u, W = static_cast<uint32_t>(ew::kPfThreads) - 32u;
+    for (int k = 0; k < 3; ++k) {
+        const ew::PfSpan& s = (k == 0) ? s0 : ((k == 1) ? s1 : s2);
+        if (s.ptr == nullptr) continue;
+        const uint32_t per_row = (s.head + 127u) >> 7;
+        const uint32_t lines = s.rows * per_row;
+        for (uint32_t i = w; i < lines; i += W) {
+            if (sm_stop != 0u) { k = 3; break; }
+            const uint8_t* p = s.ptr + static_cast<size_t>(i / per_row) * s.stride + (i % per_row) * 128u;
+            asm volatile("prefetch.global.L2::evict_normal [%0];" :: "l"(p));
+        }
+    }
+    __syncwarp();
+    if ((tid & 31u) == 0u) atomicAdd(&sm_done, 1u);
+}
+
+bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
+    const char* env = std::getenv("DS41_EARLY_WORK");
+    early_mask_ = ew::mask();
+    if (!weights_->has_dspark()) early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeamL2);
+    early_init_mask_ = early_mask_;
+    if (early_mask_ != 0u) {
+        // These buffers are small (2.3 MB). Bits 1 and 2 move collectives, so a rank must not
+        // continue without them: fail init instead of falling back on one rank only.
+        const size_t rows = static_cast<size_t>(ew::kMaxRows);
+        auto dev = [&](void** p, size_t n, const char* what) {
+            return check_cuda(cudaMalloc(p, n), what, err_out) && check_cuda(cudaMemset(*p, 0, n), what, err_out);
+        };
+        auto host = [&](void** p, size_t n, const char* what) {
+            if (!check_cuda(cudaHostAlloc(p, n, cudaHostAllocMapped), what, err_out)) return false;
+            std::memset(*p, 0, n);
+            return true;
+        };
+        // Least priority: the side work yields to whatever the main stream has ready.
+        int least = 0, greatest = 0;
+        (void)cudaDeviceGetStreamPriorityRange(&least, &greatest);
+        const bool ok =
+            check_cuda(cudaStreamCreateWithPriority(&s_early_, cudaStreamNonBlocking, least), "s_early", err_out) &&
+            check_cuda(cudaEventCreateWithFlags(&ev_early_fork_, cudaEventDisableTiming), "ev_early_fork", err_out) &&
+            check_cuda(cudaEventCreateWithFlags(&ev_early_join_, cudaEventDisableTiming), "ev_early_join", err_out) &&
+            check_cuda(cudaEventCreateWithFlags(&ev_early_out_, cudaEventDisableTiming), "ev_early_out", err_out) &&
+            check_cuda(cudaEventCreateWithFlags(&ev_fwd_out_, cudaEventDisableTiming), "ev_fwd_out", err_out) &&
+            dev(reinterpret_cast<void**>(&d_early_act_fp8_), rows * kEngramFlatDim, "d_early_act_fp8") &&
+            dev(reinterpret_cast<void**>(&d_early_act_sc_), rows * (kEngramFlatDim / 32), "d_early_act_sc") &&
+            dev(reinterpret_cast<void**>(&d_engram_kv_l14_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l14") &&
+            dev(reinterpret_cast<void**>(&d_seed_stage_), kDsparkLayers * rows * kHeadDim * sizeof(__nv_bfloat16), "d_seed_stage") &&
+            host(reinterpret_cast<void**>(&h_early_tx_), rows * (kEngramKvOutDim / 4) * sizeof(__nv_bfloat16), "h_early_tx") &&
+            host(reinterpret_cast<void**>(&h_early_rx_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "h_early_rx") &&
+            host(reinterpret_cast<void**>(&h_early_stop_), sizeof(uint32_t), "h_early_stop");
+        if (!ok) return false;
+    }
+    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_EARLY_WORK=%u (L14 Engram hoist=%d DSpark staged seed=%d "
+                 "L1-gap L2PF=%d draft-verify seam L2PF=%d, up to %d rows)%s\n",
+                 weights_->rank(), early_mask_, (early_mask_ & ew::kEngramL14) ? 1 : 0,
+                 (early_mask_ & ew::kDsparkSeed) ? 1 : 0, (early_mask_ & ew::kL1GapL2) ? 1 : 0,
+                 (early_mask_ & ew::kSeamL2) ? 1 : 0, ew::kMaxRows,
+                 ew::recognised(env) ? "" : " WARNING: DS41_EARLY_WORK value not recognised, off");
+    return true;
+}
+
+void Ds41Tp4Runtime::clear_seed_graphs() noexcept {
+    for (auto& g : seed_graphs_) {
+        if (g) (void)cudaGraphExecDestroy(g);
+        g = nullptr;
+    }
+    seed_graph_pos_ = nullptr;
+    seed_graph_failed_ = false;
+    staged_seed_.clear();
+}
+
+void Ds41Tp4Runtime::destroy_early_work() noexcept {
+    if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+    if (s_early_) { (void)cudaStreamSynchronize(s_early_); (void)cudaStreamDestroy(s_early_); s_early_ = nullptr; }
+    clear_seed_graphs();
+    for (cudaEvent_t* e : {&ev_early_fork_, &ev_early_join_, &ev_early_out_, &ev_fwd_out_}) {
+        if (*e) (void)cudaEventDestroy(*e);
+        *e = nullptr;
+    }
+    auto d = [](auto*& p) { if (p) (void)cudaFree(p); p = nullptr; };
+    auto h = [](auto*& p) { if (p) (void)cudaFreeHost(p); p = nullptr; };
+    d(d_early_act_fp8_); d(d_early_act_sc_); d(d_engram_kv_l14_); d(d_seed_stage_);
+    h(h_early_tx_); h(h_early_rx_); h(h_early_stop_);
+    early_mask_ = 0u;
+}
+
+// Starts a prefetch on the side stream once everything queued on the main stream so far is done.
+bool Ds41Tp4Runtime::start_early_prefetch(const ew::PfSpan (&s)[3], std::string* err_out) {
+    if (!s[0].ptr && !s[1].ptr && !s[2].ptr) return true;
+    if (!check_cuda(cudaEventRecord(ev_early_fork_, stream_), "early L2PF fork", err_out) ||
+        !check_cuda(cudaStreamWaitEvent(s_early_, ev_early_fork_, 0), "early L2PF wait", err_out)) return false;
+    rt_early_l2_prefetch_kernel<<<1, ew::kPfThreads, 0, s_early_>>>(s[0], s[1], s[2], h_early_stop_, ++early_gen_);
+    return check_cuda(cudaGetLastError(), "early L2PF", err_out);
+}
+
+void Ds41Tp4Runtime::stop_early_prefetch() noexcept {
+    if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+}
+
+bool Ds41Tp4Runtime::start_l1_gap_prefetch(std::string* err_out) {
+    if (!(early_mask_ & ew::kL1GapL2)) return true;
+    const auto& w = weights_->layer(ds41::kEngramLayers[0]).engram.wkv;
+    const int W = weights_->world_size(), n = kEngramKvOutDim / (W == 4 ? 4 : 1);
+    if (!w.valid() || w.rows != kEngramKvOutDim) return true;
+    const ew::PfSpan s[3] = {ew::pf_span(w.weight, (W == 4) ? weights_->rank() * n : 0, n, w.cols, ew::kL1GapBytes), {}, {}};
+    return start_early_prefetch(s, err_out);
+}
+
+bool Ds41Tp4Runtime::start_seam_prefetch(std::string* err_out) {
+    if (!(early_mask_ & ew::kSeamL2) || weights_->world_size() != 4 || cfg_.start_layer != 0 || !weights_->has_layer(0))
+        return true;
+    const LayerWeights& lw = weights_->layer(0);
+    const int R = weights_->rank(), rows_b = (kNumHeads / 4) * kHeadDim;
+    const int off_b = lw.attn_sharded_in_pack ? 0 : R * rows_b;
+    ew::PfSpan s[3];
+    if (lw.wq_a.valid() && lw.wq_a.rows == kQLoraRank)
+        s[0] = ew::pf_span(lw.wq_a.weight, R * (kQLoraRank / 4), kQLoraRank / 4, lw.wq_a.cols, SIZE_MAX);
+    if (lw.wkv.valid() && lw.wkv.rows == kHeadDim)
+        s[1] = ew::pf_span(lw.wkv.weight, R * (kHeadDim / 4), kHeadDim / 4, lw.wkv.cols, SIZE_MAX);
+    if (lw.wq_b.valid() && off_b + rows_b <= lw.wq_b.rows)
+        s[2] = ew::pf_span(lw.wq_b.weight, off_b, rows_b, lw.wq_b.cols, SIZE_MAX);
+    return start_early_prefetch(s, err_out);
+}
+
+bool Ds41Tp4Runtime::early_l14_active(int M, bool split_graph) const noexcept {
+    const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
+        ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+    return ew::engram_l14_on(early_mask_, M, split_graph, sharded, static_cast<bool>(comm_.allgather_host_small));
+}
+
+// Layer 14 Engram projection beside L1..L13. `d_engram_rows_l14_` was filled on `s_early_`. The result
+// (`d_engram_kv_l14_`) has the bits `run_engram_wkv_proj` would give: same quantiser, GEMV and shard.
+bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
+    const Fp8WeightView& wkv = weights_->layer(ds41::kEngramLayers[1]).engram.wkv;
+    const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
+        ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+    if (!sharded) {
+        launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, d_engram_kv_l14_, true,
+                          M, kEngramKvOutDim, kEngramFlatDim, 0, 0, s_early_);
+    } else {
+        constexpr int n_local = kEngramKvOutDim / 4;
+        launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, h_early_tx_, true,
+                          M, n_local, kEngramFlatDim, weights_->rank() * n_local, 0, s_early_);
+        if (!check_cuda(cudaEventRecord(ev_early_out_, s_early_), "early L14 out", err_out) ||
+            !check_cuda(cudaEventSynchronize(ev_early_out_), "early L14 sync", err_out)) return false;
+        // Main thread, host links: same place in every rank's host-collective order (right after the
+        // layer 14 row gather). The GPU ring sequence loses exactly one all-gather on every rank.
+        const uint32_t seq = comm_seq_++;
+        if (!comm_.allgather_host_small(h_early_tx_, h_early_rx_,
+                static_cast<size_t>(M) * n_local * sizeof(__nv_bfloat16), seq)) {
+            if (err_out) *err_out = "TP4 host all-gather of the layer 14 Engram projection failed";
+            return false;
+        }
+        if (M == 1) {
+            if (!check_cuda(cudaMemcpyAsync(d_engram_kv_l14_, h_early_rx_, kEngramKvOutDim * sizeof(__nv_bfloat16),
+                                            cudaMemcpyHostToDevice, s_early_), "early L14 H2D", err_out)) return false;
+        } else {
+            ds41::sharded::launch_unpack_rowshard_bf16(h_early_rx_, d_engram_kv_l14_, M, n_local, s_early_);
+        }
+    }
+    return check_cuda(cudaGetLastError(), "run_engram_l14_early", err_out) &&
+           check_cuda(cudaEventRecord(ev_early_join_, s_early_), "early L14 join", err_out) &&
+           check_cuda(cudaStreamWaitEvent(stream_, ev_early_join_, 0), "early L14 join wait", err_out);
+}
+
+// Window KV of every verify row into `d_seed_stage_`. Reads `d_batch_taps_` and the positions the
+// forward just uploaded (`d_positions_`), both unchanged until the next forward is queued.
+bool Ds41Tp4Runtime::run_seed_stage_body(int M, std::string* err_out) {
+    if (!project_dspark_seed_main(d_batch_taps_, M, err_out)) return false;
+    const auto& dsp = weights_->dspark();
+    for (int m = 0; m < dsp.num_layers; ++m) {
+        const DsparkLayerWeights& lw = dsp.layers[m];
+        __nv_bfloat16* out = d_seed_stage_ + static_cast<size_t>(m) * ew::kMaxRows * kHeadDim;
+        launch_dspark_seed_wkv(m, M, out);
+        rt_dspark_kv_norm_rope_qdq_scatter_kernel<<<M, 256, 0, stream_>>>(
+            out, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, d_rope_freqs_, nullptr, nullptr, M, kRmsNormEps);
+    }
+    return check_cuda(cudaGetLastError(), "run_seed_stage_body", err_out);
+}
+
+bool Ds41Tp4Runtime::stage_dspark_seed(const int32_t* positions, int M, std::string* err_out) {
+    if (seed_graph_pos_ != d_positions_) { clear_seed_graphs(); seed_graph_pos_ = d_positions_; }
+    cudaGraphExec_t& exec = seed_graphs_[static_cast<size_t>(M)];
+    const bool graph_ok = cuda_graph_enabled_ && !seed_graph_failed_ &&
+        (weights_->world_size() == 1 || comm_.is_graph_capturable);
+    if (exec == nullptr && graph_ok &&
+        cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+        std::string cap_err;
+        const uint32_t seq0 = comm_seq_;
+        const bool body = run_seed_stage_body(M, &cap_err);
+        cudaGraph_t g = nullptr;
+        const bool end = cudaStreamEndCapture(stream_, &g) == cudaSuccess && g != nullptr;
+        if (!(body && end && cudaGraphInstantiate(&exec, g, 0) == cudaSuccess)) {
+            exec = nullptr;
+            comm_seq_ = seq0; // the eager run below counts the gather again
+            seed_graph_failed_ = true; // this rank goes on eagerly: same kernels, same collective
+            (void)cudaGetLastError();
+            std::fprintf(stderr, "[ds41_tp4] rank=%d staged DSpark seed: graph capture failed (%s), eager\n",
+                         weights_->rank(), cap_err.c_str());
+        }
+        if (g) (void)cudaGraphDestroy(g);
+    }
+    if (exec != nullptr) {
+        if (!check_cuda(cudaGraphLaunch(exec, stream_), "staged DSpark seed graph", err_out)) return false;
+    } else if (!run_seed_stage_body(M, err_out)) {
+        return false;
+    }
+    staged_seed_.arm(positions, M);
+    return true;
+}
+
+bool Ds41Tp4Runtime::commit_staged_seed(const int32_t* slots, const int32_t* rows, const int32_t* positions,
+                                        int count, std::string* err_out) {
+    static_assert(kDsparkLayers == 3, "rt_dspark_commit_staged_kernel takes three windows");
+    const ew::CommitRows c = ew::make_commit(slots, rows, positions, count, kSwaWindow);
+    rt_dspark_commit_staged_kernel<<<dim3(c.n, kDsparkLayers), 128, 0, stream_>>>(
+        c, d_seed_stage_, d_dspark_win_kv_[0], d_dspark_win_kv_[1], d_dspark_win_kv_[2]);
+    for (int i = 0; i < count; ++i) record_dspark_win_pos(slots[i], positions[i]);
+    return check_cuda(cudaGetLastError(), "commit_staged_seed", err_out);
+}
