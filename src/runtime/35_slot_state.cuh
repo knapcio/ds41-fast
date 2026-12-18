@@ -311,12 +311,13 @@ bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
         return true;
     }
     if (comm_.allgather_host_small) {
+        if (W > kMaxWorldSize) return false;
         const uint64_t mine = local_ok ? 1ULL : 2ULL; // 0 never sent: a zeroed slot means "no vote"
-        uint64_t all[kWorldSize] = {0ULL, 0ULL, 0ULL, 0ULL};
+        uint64_t all[kMaxWorldSize]{};
         const uint32_t seq = comm_seq_++;
         if (!comm_.allgather_host_small(&mine, all, sizeof(uint64_t), seq)) return false;
         bool ok = true;
-        for (int r = 0; r < W && r < kWorldSize; ++r) ok = ok && (all[r] == 1ULL);
+        for (int r = 0; r < W; ++r) ok = ok && (all[r] == 1ULL);
         if (all_ok) *all_ok = ok;
         return true;
     }
@@ -334,18 +335,25 @@ bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
 
 ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_thresholds() const noexcept {
     ds41::prefix_resume::DispatchThresholds th{};
+    const int W = weights_ ? weights_->world_size() : 1;
     const char* sp_env = std::getenv("DS41_SP_PREFILL");
     const bool sp_env_on = !sp_env || sp_env[0] == '\0' || std::atoi(sp_env) != 0;
-    const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled && weights_ && (weights_->world_size() == 4) &&
+    const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled &&
+                          ds41::is_distributed_tp_world_size(W) &&
                           static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                           static_cast<bool>(comm_.allgather_bytes);
     // Mirrors forward_tokens: under BINV the SP threshold is at least 1025.
     th.sp_min_m = sp_avail
         ? ((env_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m())
         : std::numeric_limits<int32_t>::max();
-    th.pp_min_m = ds41::pingpong::kAutoPingPongMinTokens;
-    if (const char* e = std::getenv("DS41_PREFILL_PINGPONG_MIN_M"); e && e[0] != '\0') {
-        th.pp_min_m = std::max(64, std::atoi(e));
+    // Dual-microbatch ping-pong prefill is TP4-only (12_step_tp4.cuh / 28_prefill_pingpong.cuh).
+    if (W == ds41::kWorldSize) {
+        th.pp_min_m = ds41::pingpong::kAutoPingPongMinTokens;
+        if (const char* e = std::getenv("DS41_PREFILL_PINGPONG_MIN_M"); e && e[0] != '\0') {
+            th.pp_min_m = std::max(64, std::atoi(e));
+        }
+    } else {
+        th.pp_min_m = std::numeric_limits<int32_t>::max();
     }
     return th;
 }
