@@ -10,7 +10,7 @@ The OpenAI Responses API, prompts equal to the official encoder, image conversat
 
 - **A request whose state or logits contain NaN or Inf ends with a typed error** (`numerical_fault`). Such a row used to count as "no candidate" and a token was emitted anyway. The slot is reset on all ranks; its state is never parked, shared or stored, and a cached donor it started from is dropped. Other requests continue. `ds41_numerical_faults_total` counts them. See [running.md](docs/running.md#numerical-faults).
 - In the opt-in block and token verification modes, a sample that cannot be certified ends the request with the same error instead of a substitute draw.
-- **Router rows without six eligible experts** (NaN scores, or scores below -1e30) left an expert ID out of range, and the packer then wrote through an unset offset. Such a row now gets valid experts with weight 0 and the request is quarantined.
+- **Router rows without six eligible experts** (NaN scores, or scores below -1e30) left an expert ID out of range, and the packer then wrote through an unset offset. Such a row now gets valid experts with weight 0 and the request is quarantined. Normal rows keep their result: all router variants, the certified ones included, gave identical experts and weights before and after the change on one GB10.
 
 ### Prefix Cache
 
