@@ -35,6 +35,7 @@
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
+#include "ds41_prefill_w2_l2reuse_plan.hpp"
 #include "ds41_prefix_cancel_park.hpp"
 #include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
@@ -121,6 +122,7 @@ std::vector<Row> table() {
         // Prefill and GLP
         {"DS41_PREFILL_CHUNK", "16384", kValue, {}, api, "int env_chunk = 16384;"},
         {"DS41_PP_FUSE_P43B", "1", kOn, {}, flags, "env_flag_with_alias(\"DS41_PP_FUSE_P43B\", nullptr, true)"},
+        {"DS41_W2_ONE_FENCE", "1", kOn, [] { return b(ds41::prefill_p24a::env_w2_one_fence()); }},
         {"DS41_GLP_FUSED", "1", kOn, [] { const auto s = ds41::glp::glp_fused_switches_from_env(); return b(s.ffn && s.ag); }},
 
         // Off until qualified, or a choice with a cost

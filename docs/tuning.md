@@ -79,6 +79,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_B18_STRAGGLER_FLOOR` | `1` | value | No draft priority for requests behind their peers |
 | `DS41_PREFILL_CHUNK` | `16384` | value | Prefill chunk rows |
 | `DS41_PP_FUSE_P43B` | `1` | on | FFN norm fused into the prefill router |
+| `DS41_W2_ONE_FENCE` | `1` | on | One memory barrier per W2 ticket release (16K prefill) |
 | `DS41_GLP_FUSED` | `1` | on | Fused GLP kernels (with a GLP vector) |
 | `DS41_PP_GLP` | `1` | on | Ping-pong prefill with a GLP vector |
 | `DS41_NVME_KV` | `0` | opt-in | Conversations on the local NVMe |
@@ -220,7 +221,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PP_W1W3_P43A` | `1` | Mix single-tile and multi-tile experts in W1/W3 prefill waves for `4096 <= M <= 16384` by default. Mixing at `3584 <= M < 4096` requires `DS41_PREFILL_MOE_TMA_W1W3=1` and `DS41_W1W3_P24D=1`. These overrides lower the TMA and P24D thresholds to `129` for all eligible prefills. Set `DS41_PP_W1W3_P43A=0` to disable mixing. |
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
-| `DS41_W2_ONE_FENCE` | `0` | Set `1` to use one GPU-scope memory barrier per ticket release instead of two in the split (16K ping-pong) W2 kernel. Same output bits. |
+| `DS41_W2_ONE_FENCE` | `1` | One GPU-scope memory barrier per ticket release instead of two in the split (16K ping-pong) W2 kernel. Same output bits. `0` = two. |
 
 ### Layer-Sliced Prefill (experimental, default off)
 
