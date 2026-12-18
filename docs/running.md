@@ -251,6 +251,8 @@ If NaN or Inf appears in a request's hidden state, logits or KV state, the engin
 - `/metrics` counts these requests in `ds41_numerical_faults_total`. Rank 0 logs `numerical fault rank=0 req=...`.
 - Every rank logs what it saw: `numerical fault rank=R` with the slot or row and the check (`kv-latent`, `head`, `router`). Lines marked `log-only` never end a request. At startup each rank prints `fault reporting on rank=R`.
 
+KV state is checked when it is stored, not when it is read. A value that goes bad in memory afterwards (for example in the sliding window) is not reported: attention turns NaN into a large finite value, so that request gets wrong tokens. Other requests are not affected.
+
 One event can be a transient memory error. Repeated events point to a damaged pack or a failing node: stop serving, then compare the pack checksums and run hardware diagnostics.
 
 ## Responses API
