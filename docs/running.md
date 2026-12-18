@@ -176,7 +176,7 @@ Verified on four Sparks with prefix caching on and `BINV=1`:
 
 | Check | Result |
 | :--- | :--- |
-| Exactness | Identical output to cold runs in 182 comparisons on a release candidate with a GLP vector loaded (cancel, retry, side request, edit, concurrent and random cases), under the [exactness rule](#exactness-rule). **Without a GLP vector**, cached and cold prefill can round differently; see [known limitation](#known-limitation-without-a-glp-vector) |
+| Exactness | Identical output to cold runs in 182 comparisons on a release candidate with a GLP vector loaded (cancel, retry, side request, edit, concurrent and random cases), under the [exactness rule](#exactness-rule). Without a GLP vector: TODO(final build). See also the [known limitation](#known-limitation-without-a-glp-vector) |
 | Speedup | See the [timings](../README.md#multi-turn-prefix-caching) |
 | `qualify` | PASS: 8/8 at T=0, 8/8 and solo=C8 at T=1.0 |
 | Needle retrieval | PASS at 118K and 460K |
@@ -214,8 +214,13 @@ The 4,096-row minimum is a precaution. It was set after a 4,077-row continuation
 
 ### Known limitation without a GLP vector
 
-<!-- TODO(release decision): drop this section if the layer-20 input-norm fix goes in -->
-Without a GLP vector, prefill uses the ping-pong path for chunks of 3,584 rows or more and the single-batch path otherwise. The two compute the input norm of layer 20 with different kernels, so a cached continuation can round differently from a cold prefill of the same prompt. Both are correct results of the same arithmetic, but they are not guaranteed to be bit-identical, and a long generation can diverge. Set `DS41_PREFIX_PARK=0` if you need a conversation to give the same bits as a cold run.
+Without a GLP vector, a single text prompt uses ping-pong prefill for chunks of 3,584 rows or more. These cases use single-batch prefill instead:
+
+- prompts that are prefilled together,
+- chunks that contain images,
+- prefills without room for the ping-pong buffers.
+
+The two paths compute the input norm of layer 20 with different kernels. The same prompt can therefore round differently there, and a long generation can diverge from that of a single cold prefill. Both results are valid, but they are not bit-identical.
 
 ### What the cache reports and where it stops
 

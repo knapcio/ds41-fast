@@ -82,8 +82,7 @@ Median of 3, compared with a cold prefill of the same prompt (`DS41_PREFIX_PARK=
 - **Short follow-up:** at least about 5.1K rows are recomputed through [prefix resume](#prefix-resume), so that they run in the same kernels as a cold prefill. Before v0.7.9 only the new rows were computed, which was faster but could change the output.
 - **Follow-up of 4,096 or more rows:** only the new rows are computed, if the chunk layout allows it.
 
-<!-- TODO(release decision): drop the next sentence if the layer-20 input-norm fix goes in -->
-Without a GLP vector, a cached reply can still differ from a cold one by rounding ([known limitation](docs/running.md#known-limitation-without-a-glp-vector)). See the [exactness rule](docs/running.md#exactness-rule) for details. Caching is on by default since v0.7.6; set `DS41_PREFIX_PARK=0` to [measure cold prefill](docs/running.md#multi-turn-prefix-caching).
+See the [exactness rule](docs/running.md#exactness-rule) for details. Caching is on by default since v0.7.6; set `DS41_PREFIX_PARK=0` to [measure cold prefill](docs/running.md#multi-turn-prefix-caching).
 
 ### Prefix resume
 
@@ -96,7 +95,7 @@ On by default since v0.7.6 (`DS41_PREFIX_RESUME=2` with prefix caching). A promp
 | 40K document, new question | TODO(final build) | TODO |
 | 17K document, new question | TODO(final build) | TODO |
 
-`DS41_PREFIX_RESUME=1` is the conservative variant: it replays whole prefill chunks, so it is slower (about TODO(final build) for the 128K tail edit).
+`DS41_PREFIX_RESUME=1` is the conservative variant: it replays whole prefill chunks, so it is slower.
 
 ### Quality and qualification
 
