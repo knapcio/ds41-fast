@@ -1653,6 +1653,7 @@ public:
 
     // Tests only: run with a subset of the DS41_EARLY_WORK bits this runtime was initialised with.
     void debug_set_early_work(unsigned m) noexcept { early_mask_ = m & early_init_mask_; staged_seed_.clear(); }
+    void debug_invalidate_dspark_graphs() noexcept { invalidate_dspark_full_graphs(); }
     const ds41::early_work::Stats& early_work_stats() const noexcept { return early_stats_; }
 
     // Pass 28A: Zero-extra-layer Multi-Token Y-Tree Fork Continuation (`L_cont in 1..2`, `B == 1`).

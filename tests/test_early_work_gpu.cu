@@ -63,7 +63,12 @@ struct Step { // everything the engine can see after a step
     }
 };
 
-enum Event { kNone, kFinishAndPark, kCancelAfterVerify, kCancelBeforeVerify };
+enum Event {
+    kNone, kFinishAndPark, kCancelAfterVerify, kCancelBeforeVerify,
+    kInvalidate, // the DSpark graphs are dropped while the seed graph runs, before the commit
+    kFork,       // the last row is a fork sibling of row 1 (same position) and wins
+    kRollback    // one committed row is taken back (a stop string)
+};
 
 struct Rig {
     ds41::pack::PackVmmLoader loader;
@@ -126,6 +131,7 @@ struct Rig {
             return cudaGetLastError() == cudaSuccess;
         };
         h.allgather_decode_bytes_graph_capturable = true;
+        h.decode_direct_mr_enabled = true; // the flag only: without control pointers the Direct-MR kernels stay off
         h.allreduce_argmax = [](DistributedArgmaxCandidate*, int, uint32_t) { return true; };
         h.is_graph_capturable = true;
         h.graph_max_allreduce_elems = size_t(1) << 22;
@@ -197,13 +203,32 @@ struct Rig {
                 do_draft();
                 for (int m = 0; m < m0; ++m) { vp[m] = base + m; vt[m] = m == 0 ? last : (m <= K ? draft[m - 1] : (vp[m] * 31 + m * 977) % 120000); }
             }
+            const bool fork = ev == kFork && M >= 3 && M <= 9;
+            if (fork) {
+                const int fslot = 2, j = 0, len = 1;
+                vs[M - 1] = fslot; vp[M - 1] = base + 1; vt[M - 1] = (vt[1] + 7) % 120000;
+                if (!rt.kv_pool().prepare_fork_slots(0, 1, &fslot, base, &j, rt.stream(), &len)) DIE("prepare fork");
+            }
             spin_us(seam_plan_us);
-            if (!rt.kv_pool().snapshot_slot_for_spec(0, m0 - 1, rt.stream()) ||
+            if (!rt.kv_pool().snapshot_slot_for_spec(0, m0 - 1 - int(fork), rt.stream()) ||
                 (m1 && !rt.kv_pool().snapshot_slot_for_spec(1, m1 - 1, rt.stream()))) DIE("snapshot");
             ForwardOutput f{};
             fwd_t0 = Clock::now();
             if (!rt.forward_tokens(vs.data(), vt.data(), vp.data(), M, vsp.data(), &f, nullptr, nullptr, &err)) DIE("verify M=%d: %s", M, err.c_str());
+            if (ev == kInvalidate) rt.debug_invalidate_dspark_graphs();
             spin_us(seam_accept_us);
+            if (fork) { // as exec_finish_fork_locked: primary row 0, then the sibling row
+                if (!rt.kv_pool().finish_fork_slots(0, 0, rt.stream(), 1) || !rt.commit_slot_tap_from_batch(0, M - 1, &err)) DIE("finish fork: %s", err.c_str());
+                rt.truncate_dspark_window_slot(0, base + 1);
+                const int32_t fs[2] = {0, 0}, fr[2] = {0, M - 1}, fp[2] = {base, base + 1};
+                if (!rt.commit_dspark_window_from_batch(fs, fr, fp, 2, &err, true)) DIE("fork commit: %s", err.c_str());
+                rt.reset_dspark_window_slot(2);
+                base += 2;
+                last = f.sampled[M - 1].token_id;
+                do_draft();
+                if (state) out.push_back(observe(f));
+                continue;
+            }
             if (ev == kCancelAfterVerify) { // nothing is committed: the staged seed must not leak into the next request
                 prefill(0, 41, 9 + int(i));
                 base = 41; last = 33;
@@ -225,6 +250,12 @@ struct Rig {
             if (m1) base1 += keep1;
             base += keep;
             last = f.sampled[keep - 1].token_id;
+            if (ev == kRollback && keep >= 2) {
+                if (!rt.commit_slot_tap_from_batch(0, keep - 2, &err) || !rt.kv_pool().truncate_slot(0, base - 1, rt.stream())) DIE("rollback: %s", err.c_str());
+                rt.truncate_dspark_window_slot(0, base - 1);
+                --base;
+                last = f.sampled[keep - 2].token_id;
+            }
             if (ev == kFinishAndPark) { // the request ends here, is parked, and a follow-up restores it
                 SlotStateCheckpoint snap;
                 if (!rt.checkpoint_slot_state(0, snap, &err) || !rt.restore_slot_state(0, snap, &err)) DIE("park: %s", err.c_str());
@@ -244,14 +275,14 @@ int main(int argc, char** argv) {
     const bool bench = argc > 4 && !std::strcmp(argv[2], "bench");
     if (!bench) {
     // Every M = 1..16 with one row kept, about half, and all; then 17 and 18 (above the limit). The
-    // second half repeats it with a finish/park, a cancel after verify or a cancel before it every third step.
+    // other passes repeat it with one of the six events on every third step.
     std::vector<int> rows, acc, events;
-    for (int half = 0; half < 2; ++half)
+    for (int pass = 0; pass < 4; ++pass)
         for (int M = 1; M <= 18; ++M)
             for (int k = 0; k < 3; ++k) {
                 const int m0 = std::min(M, 9);
                 rows.push_back(M); acc.push_back(k == 0 ? 1 : (k == 1 ? (m0 + 1) / 2 : m0));
-                events.push_back(half && k == M % 3 ? 1 + (M / 2) % 3 : 0);
+                events.push_back(pass && k == (M + pass) % 3 ? 1 + (M + 2 * pass) % 6 : 0);
             }
     const auto ref = rig.run(0u, rows, acc, events, true, nullptr);
     int finite = 0;

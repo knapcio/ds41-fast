@@ -66,6 +66,9 @@ __global__ void rt_early_l2_prefetch_kernel(
 bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
     const char* env = std::getenv("DS41_EARLY_WORK");
     early_mask_ = ew::mask();
+    // With these non-default kernels a row's bits are not known to be independent of the batch size.
+    if (!env_tc_decode_gemv() || ds41::dspark_diet_p20a::env_dspark_dense_fp4())
+        early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed);
     if (!weights_->has_dspark()) early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeamL2);
     early_init_mask_ = early_mask_;
     if (early_mask_ != 0u) {
@@ -107,20 +110,26 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
     return true;
 }
 
+// The staged rows stay valid: they are data on the device, and whether a commit may use them has to
+// be the same on every rank, while this can run on one rank alone (a scratch buffer that grew).
 void Ds41Tp4Runtime::clear_seed_graphs() noexcept {
+    bool any = false;
+    for (auto g : seed_graphs_) any = any || g != nullptr;
+    // forward_tokens returns while the seed graph may still run.
+    if (any && stream_ != nullptr) (void)cudaStreamSynchronize(stream_);
     for (auto& g : seed_graphs_) {
         if (g) (void)cudaGraphExecDestroy(g);
         g = nullptr;
     }
     seed_graph_pos_ = nullptr;
     seed_graph_failed_ = false;
-    staged_seed_.clear();
 }
 
 void Ds41Tp4Runtime::destroy_early_work() noexcept {
     if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
     if (s_early_) { (void)cudaStreamSynchronize(s_early_); (void)cudaStreamDestroy(s_early_); s_early_ = nullptr; }
     clear_seed_graphs();
+    staged_seed_.clear();
     for (cudaEvent_t* e : {&ev_early_fork_, &ev_early_join_, &ev_early_out_, &ev_fwd_out_}) {
         if (*e) (void)cudaEventDestroy(*e);
         *e = nullptr;
@@ -175,7 +184,10 @@ bool Ds41Tp4Runtime::early_l14_active(int M, bool split_graph) const noexcept {
     const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
             static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
-    return ew::engram_l14_on(early_mask_, M, split_graph, sharded, static_cast<bool>(comm_.allgather_host_small));
+    // Without the Direct-MR ring the host links first wait for the main stream (drain_legacy_qp_gpu_reads),
+    // which would hold layer 14 back instead of helping it.
+    return ew::engram_l14_on(early_mask_, M, split_graph, sharded,
+                             comm_.decode_direct_mr_enabled && static_cast<bool>(comm_.allgather_host_small));
 }
 
 // Layer 14 Engram projection beside L1..L13. `d_engram_rows_l14_` was filled on `s_early_`. The result
