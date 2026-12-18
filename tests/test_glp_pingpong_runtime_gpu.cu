@@ -7,8 +7,10 @@
 //   1. alpha 0 == no GLP, through ping-pong.
 //   2. GLP on (layers 1-30): ping-pong is the path taken, steering has an effect, a cold prefill
 //      repeats, and resumed and continued prompts (chunks of the full-chunk class) equal the cold one.
-//   3. Reported only: ping-pong against single-batch prefill, with and without GLP. They round
-//      differently by design; the size of the GLP difference should match the one without GLP.
+//   3. Ping-pong == single-batch for the same chunk, over chunk sizes from 3,584 to 16,384, odd ones
+//      included, and a two-chunk prompt. With GLP on L1-30, without GLP, with alpha 0, and with vectors
+//      that stop before layer 19 or steer only layer 19. Layer 20's input norm is the known trap: both
+//      paths must compute it with the same kernel whether or not GLP steers layer 19.
 //
 // GLPPP_ALPHA sets the alpha (default 1). MINV_PACK and MINV_TOKENS as in the base test.
 #define MINV_RIG_ONLY
@@ -16,13 +18,13 @@
 
 namespace {
 
-ds41::GlpFile synthetic_glp(float alpha, ds41::GlpHookPoint hook) {
+ds41::GlpFile synthetic_glp(float alpha, ds41::GlpHookPoint hook, int first = 1, int last = 30) {
     ds41::GlpFile g;
     g.enabled = true;
     g.effective_alpha = g.file_alpha = alpha;
     g.hook_point = hook;
     g.cache_namespace_id = 1;
-    for (int L = 1; L <= 30; ++L) {
+    for (int L = first; L <= last; ++L) {
         ds41::GlpLayerDirection d;
         d.layer_index = L;
         d.direction.resize(ds41::kHiddenSize);
@@ -66,11 +68,11 @@ Diff diff(const EndState& a, const EndState& b) {
 }
 
 int failures = 0;
-void report(const char* what, const Diff& d, const EndState& a, const EndState& b, int expect /* 1 same, 0 differ, -1 report */) {
-    const bool ok = expect < 0 || d.same() == (expect == 1);
+void report(const char* what, const Diff& d, const EndState& a, const EndState& b, int expect /* 1 same, 0 differ */) {
+    const bool ok = d.same() == (expect == 1);
     failures += !ok;
     std::printf("%-4s %-52s ring %zu  kv entries %zu  token %d/%d  score %.9g/%.9g\n",
-                expect < 0 ? "info" : ok ? "ok" : "FAIL", what, d.ring, d.comp, a.tok[0], b.tok[0], a.score[0], b.score[0]);
+                ok ? "ok" : "FAIL", what, d.ring, d.comp, a.tok[0], b.tok[0], a.score[0], b.score[0]);
     std::fflush(stdout);
 }
 EndState run(Rig& rig, std::vector<int> ends, const char* what) {
@@ -139,20 +141,35 @@ int main(int argc, char** argv) {
         const EndState t = run(rig, {Q - 400, -(16384 - 7168), Q}, "GLP turns");
         report("GLP resume vs cold, short last chunk", diff(c, t), c, t, 1);
     }
-    // Reported: the class bound is needed only if a chunk that crosses it changes the state.
-    {
-        const EndState t = run(rig, {P - 6146, P}, "GLP turns across the bound");
-        report("GLP 6,146-row single-batch chunk vs cold ping-pong", diff(cold, t), cold, t, -1);
+    // Continuations that cross the 7,168 bound: single-batch rows after a ping-pong prefix.
+    for (int d : {6146, 4096, 4227, 2038, 1100}) {
+        const EndState t = run(rig, {P - d, P}, "GLP turns across the bound");
+        char what[64];
+        std::snprintf(what, sizeof(what), "GLP %d-row single-batch continuation vs cold", d);
+        report(what, diff(cold, t), cold, t, 1);
     }
 
-    setenv("DS41_PREFILL_PINGPONG", "0", 1);
-    const EndState sb = run(rig, {P}, "GLP single-batch");
-    require_path(rig, false, "GLP single-batch");
-    report("GLP ping-pong vs single-batch", diff(cold, sb), cold, sb, -1);
-    set_glp(rig, nullptr);
-    const EndState sb0 = run(rig, {P}, "no GLP single-batch");
-    report("no GLP ping-pong vs single-batch", diff(stock, sb0), stock, sb0, -1);
-    unsetenv("DS41_PREFILL_PINGPONG");
+    // The same prompt through both paths.
+    const ds41::GlpFile before19 = synthetic_glp(alpha, hc, 1, 18), only19 = synthetic_glp(alpha, hc, 19, 19);
+    struct Vec { const char* name; const ds41::GlpFile* g; bool full; };
+    for (const Vec& v : {Vec{"GLP L1-30", &on, true}, Vec{"no GLP", nullptr, true}, Vec{"alpha 0", &zero, false},
+                         Vec{"GLP L1-18", &before19, false}, Vec{"GLP L19", &only19, false}}) {
+        set_glp(rig, v.g);
+        for (int n : {30242, 16384, 13859, 9378, 7168, 4096, 3584, 4227, 5122, 6146, 7167, 8191, 8193, 10001, 12288, 15361, 16381}) {
+            if (!v.full && n == 3584) break; // the first six sizes for the special vectors
+            setenv("DS41_PREFILL_PINGPONG_MIN_M", "3584", 1);
+            const EndState pp = run(rig, {n}, v.name);
+            require_path(rig, true, "both-path sweep");
+            setenv("DS41_PREFILL_PINGPONG", "0", 1);
+            const EndState sb = run(rig, {n}, v.name);
+            require_path(rig, false, "both-path sweep");
+            unsetenv("DS41_PREFILL_PINGPONG");
+            char what[80];
+            std::snprintf(what, sizeof(what), "%s, %d tokens: ping-pong vs single-batch", v.name, n);
+            report(what, diff(pp, sb), pp, sb, 1);
+        }
+        unsetenv("DS41_PREFILL_PINGPONG_MIN_M");
+    }
 
     const ds41::GlpFile post = synthetic_glp(alpha, ds41::GlpHookPoint::PostLayerResidual);
     set_glp(rig, &post);
