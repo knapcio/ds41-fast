@@ -1,122 +1,88 @@
 # Changelog
 
-## Unreleased
+## v0.8.0 — unreleased
 
-### Serving
+A correctness fix for prefill, conversations that stay cached across edits, cancels, images and parallel requests, faster concurrent decode by default, the OpenAI Responses API, and prompts equal to the official encoder. v0.7.9 was never released; its changes are included here.
 
-- **Early first tokens (`DS41_EARLY_PUBLISH`, default `1`):** one engine step runs the pending prefill groups and then the decode pass of the live streams, and used to hand over every token at the end. The first token of a prefill, or of an exact prefix hit, therefore waited for later prefill groups and for that decode pass. It is now sent to the client as soon as it is sampled. Time to first token drops by the remaining work of that step when other requests are active, and the gap between the first and second token grows by the same amount. A request running alone is unaffected.
-- Transport only: sampling, scheduling, collectives and KV are untouched, so output is bit-identical, and the setting is not part of the startup agreement. Terminal tokens are still reported at the end of the step. Set `DS41_EARLY_PUBLISH=0` to restore the previous behaviour.
-- New optional C symbol `ds41_engine_step_early` (the ABI version is unchanged). An older `ds41-serve` with the new library, or the reverse, works and keeps the previous behaviour.
-- The idea of publishing finished tokens ahead of trailing step work comes from MiaAI-Lab's deadline-gated verified publish (v1.6, commit `e6f8d01`); this is an independent implementation.
-Two bit-exact decode kernel optimizations. Output is unchanged, and no collective changes.
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes; a node with another version is refused at startup. Two changes alter output on purpose: the Engram fix below, and prompt encoding for multi-turn, tool and system messages. With a GLP vector, long prefills also round differently (see Prefill). Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
 
-### Decode Kernels
+### Correctness Fixes
 
-- **Sorted-four router selection (`DS41_ROUTER_SORT4`, default `1`):** the top-6 selection in the router CSR kernel now uses order-preserving integer keys, three sorted groups of four per lane and two integer warp reductions per winner, instead of 12 compares and a five-stage three-value shuffle reduction per winner. Expert IDs, ties, signed zeros, NaN handling, the FP64 denominator order, the weights, the CSR and the router taps are unchanged. On one GB10, the kernel takes 3.6&nbsp;µs instead of 5.2&nbsp;µs at `M=1` and 4.6 instead of 6.3 at `M=8` (40 launches per step: 0.064–0.069&nbsp;ms). After DeepGEMM's Mega Gate (DeepSeek, MIT).
-- **Engram gate (`DS41_ENGRAM_GATE_FAST`, default `1`):** `q_weight * k_weight` is precomputed at load when every product is exact in FP32 (it is for the 1214 weights; otherwise the gate multiplies in FP64 as before), the FP64 partial sums are reduced in the same tree order by warp shuffles (two barriers instead of nine), and one thread computes the gate instead of 256. 15.6&nbsp;µs instead of 23.2&nbsp;µs at `M=1..8` (two layers per step: 0.015&nbsp;ms). Uses 80&nbsp;KB more memory per Engram layer. After TileKernels' `engram_fused_weight` (DeepSeek, MIT).
-- Set either flag to `0` to restore the previous kernel. The settings are not part of the startup agreement because ranks may differ without changing results.
-
-TP4 numbers: TODO
-
-### Tests
-
-- `test_early_publish_host` (also under ASan) checks the split rules and per-request order on 20,000 random steps. `cargo test` checks `step_early` against `step` on the mock engine and cancellation when the reader is gone. `make test-early-publish-gpu` compares both calls on GB10 with the bring-up runtime.
-- `make test-kernel-micro-gpu` compares both kernels bit for bit with the originals on GB10 over random, tie-heavy, NaN, signed-zero, denormal, infinite and random-bit inputs, then times them in a 40-node CUDA graph.
-
-## Unreleased — layer-sliced prefill
-
-- **`DS41_PREFILL_SLICE` (default `0`):** suspends a long prefill chunk between encoder layers so that streams which are already decoding keep producing tokens. Chunk geometry, kernels and reductions are unchanged, and an unsliced prefill takes the same path as before. Not yet validated on TP4. See [tuning.md](docs/tuning.md#layer-sliced-prefill-experimental-default-off).
-- **Token reserve and pacing:** decode steps beside a long prefill are scheduled from the tokens each stream has in reserve, not from a fixed share of time. The server paces streaming responses only while a long prompt waits. New optional C API call `ds41_engine_set_stream_slack`. A suspension copies only the buffer rows that decode can overwrite (the first 640).
-- Credits: scheduling ideas from MiaAI-Lab and `@habituallyidle`, Jason's `dsgb10`, and Christopher Owen's `spark-ds41f`.
-
-## v0.7.9 — unreleased
-
-Faster single-stream decode: L2 prefetch in every decode wait window.
-
-**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
-
-### Concurrent Decode
-
-- **Profiled verify budget for 2–16 requests (`DS41_PROFILED_BUDGET`, default `0`):** each step picks the verify batch size with the most expected tokens per millisecond over all feasible graph sizes, from a frozen cost table indexed by rows, concurrency and context.
-  - Every request may draft. The previous budget gave no drafts to a request more than 16 tokens ahead of a peer with a similar `max_tokens`, so with staggered requests usually only one of eight drafted.
-  - Draft survival blends the shortlist posterior with the DSpark confidence head. The posterior alone was overconfident at T=0.6–0.7 (predicted 0.82, accepted 0.73).
-  - No wall clock enters the decision and rank 0 broadcasts it as before. Output is unchanged; only the number of verified rows differs. It applies to shared-Gumbel and greedy verify. `DS41_PROFILED_BUDGET=0` restores the previous budget.
-  - The table is measured up to 24 rows at 2–8 requests and extrapolated beyond. `DS41_PROFILED_BUDGET_SWEEP=1` logs the step times to replace it through `DS41_PROFILED_BUDGET_TABLE`.
-
-### Single-Stream Decode
-
-- **Wait-window L2 prefetch (`DS41_L2PF_WINDOWS`, default `15`):** v0.7.8 moved the deferred mHC projection out of the AllReduce windows, so decode now spends those windows, and the q AllGather wait, waiting on the network with DRAM idle. The waiting kernel's spare warps prefetch the weights read next and stop when the collective lands:
-  - the q AllGather wait prefetches this layer's wq_b slice (bit `1`, new);
-  - the attention AllReduce wait prefetches the router gate, then shared_w1 (bit `2`; was shared_w1 + shared_w3);
-  - the MoE AllReduce wait prefetches the next layer's wq_a + wkv slices (bit `8`; was wq_a + wq_b). It keeps the old wq_b span for any layer whose q AllGather cannot take the bit-`1` prefetch (for example `DS41_DECODE_FUSED=0`, Direct-MR off, or a mask without bit `1`), so no configuration prefetches less than v0.7.8.
-- **Attention-core prefetch on by default (`DS41_ATTN_WINDOW_L2PF`, default `1`):** the first 2&nbsp;MiB of wo_a are prefetched on the aux stream during the attention core, 1 CTA paced at 128&nbsp;ns per line, with the `evict_normal` hint (bit `4`; was `evict_last`). The new defaults are `DS41_ATTN_L2PF_MB=2`, `DS41_ATTN_L2PF_CTAS=1`, `DS41_ATTN_L2PF_PACE_NS=128` (were `9`, `2`, `0`).
-- The attention-core prefetch's nominal duration is capped at 48&nbsp;µs, so that a slow pace or a large `DS41_ATTN_L2PF_MB` cannot hold the aux stream past the window. Bulk (Z2B) prefetch chunks are 16-byte aligned multiples of 16 inside the blob, and the kernel re-checks this. With `DS41_CERT_INT8_ROUTER=1`, bit `2` prefetches the INT8 screen matrix instead of the bf16 gate.
-- Only prefetch hints are issued: no store, no change to any compute kernel's inputs, and no collective added, removed, reordered or resized. Output is therefore bit-identical, and the settings are not part of the startup agreement. Set `DS41_L2PF_WINDOWS=0 DS41_ATTN_WINDOW_L2PF=0` to restore v0.7.8. Init prints the effective mask and budget on every rank.
-- `DS41_RING_WAIT_L2PF_SKIP_WHEN_MHC_DEFERRED=1` no longer skips the prefetch in a window whose mHC projection runs on the side stream (decode, or prefill with `DS41_MHC_SIDE_STREAM_PREFILL=1`).
-
-TP4 numbers: TODO
-
-### Tool Calls
-
-- **Markers count only as tokens.** Tool calls and the end of thinking are recognised from the token IDs of `｜DSML｜` and `</think>`, not from decoded text. A model that writes out an example of the tool syntax in ordinary text no longer triggers a call, also inside a real call's argument. The positions travel from the token decoder through the stop-sequence filter to the streaming and the non-streaming parser. Generated tokens do not change.
-- An invoke with a repeated parameter name, or with a marker inside a header, is reported as truncated (`length` / `max_tokens`) and never completes. Arguments still stream as they are generated, with the same IDs and indices.
-- `ds41-serve` exits at startup if the tokenizer has no single token for either marker.
-
-### Prompt Encoding
-
-**Chat and Anthropic prompts now equal the official DeepSeek-V4.1 encoder** (`encoding/encoding.py` of the 1214 checkpoint): same text, same control tokens, same token IDs. Checked on the official test cases, 49 further conversations and 40,000 random ones. What changed:
-
-- Parallel tool results follow the order of the calls, not the order in which the client sends them. Images inside them move along.
-- Without declared tools, reasoning of earlier turns is dropped. It is kept inside the current tool loop and whenever tools are declared.
-- A user message after tool results, and consecutive user messages, form one user turn.
-- Only the first system message leads the prompt. A second one, or a `developer` message after it, gets its own `<｜System｜>` token.
-- Tool-call arguments in the history are written as `[1, 2]` and `{"a": 1}` (was `[1,2]`, `{"a":1}`). Arguments that are not an object are kept as one parameter `arguments` instead of being lost.
-- Content blocks of a type the format cannot carry appear as `[Unsupported <type>]` instead of disappearing.
-- New: tool namespaces, the `latest_reminder` role, and the message fields `tools`, `response_format`, `task` and `wo_eos` of the official format.
-
-After the upgrade, a running conversation whose prompt changes misses the prefix cache once. See [running.md](docs/running.md#prompt-format) for what the official format cannot express.
+- **Zero Engram vectors in prefill.** The Engram layers process a prompt in blocks of 2,048 rows, split over the four ranks. When a rank owned eight rows or fewer of a block, it projected the whole block, and the 4-gram deduplication could copy the result of a repeated row from a row that only another rank had fetched. That row was zero, so the token lost its Engram contribution at layers 1 and 14. It depended on the chunk size only: cold, continued, resumed and grouped prefills were affected, in v0.7.9 and earlier. Deduplication now stays off for such a block.
+- **Cached prefixes.** A checkpoint is reused only where its continuation runs in the same kernel class as a cold prefill (at least 4,096 rows per chunk); other hits go to prefix resume or a cold prefill. Short continuations could differ from a cold prefill before. The 4,096-row minimum is a precaution. See the [exactness rule](docs/running.md#exactness-rule).
+- **Router rows without six eligible experts** (NaN scores, or scores below -1e30) left an expert ID out of range, and the packer then wrote through an unset offset. Such a row now gets valid experts with weight 0 and the request is quarantined.
 
 ### Numerical Quarantine
 
-- **A request whose state or logits contain NaN/Inf ends with an error.** Such a row used to be read as "no candidate" and a token was emitted anyway. The request now gets a typed error, its slot is reset on all ranks and never parked, and a parked donor it was started from is dropped. Other requests continue. See [running.md](docs/running.md#numerical-faults).
-- The check reuses values the sampler already computes: the norm of the final hidden state in the certified head, the logits in the BF16 head, and the norm of the compressed KV latents during prefill. The result travels as the winning score through the existing argmax reductions: no new collective and no protocol change.
-- **Router rows without six eligible experts** (NaN scores, or scores below -1e30) used to leave an expert ID out of range, and the CSR packer then wrote through an unset offset. All top-k selectors, decode and prefill, now give such a row distinct valid experts with weight 0 and report it for quarantine. The drafter's selectors are made safe the same way. Valid rows keep their bits.
-- **No uncertified samples.** In the opt-in block and token verification modes (`DS41_SPEC_VERIFY_MODE`), a NaN row could make the residual repair accept the draft token, and an empty residual after a rejection was replaced with a substitute draw. Both now end the request with the same error. The default `gumbel` mode always scores the full vocabulary and has no such path.
+- **A request whose state or logits contain NaN or Inf ends with a typed error** (`numerical_fault`). Such a row used to count as "no candidate" and a token was emitted anyway. The slot is reset on all ranks; its state is never parked, shared or stored, and a cached donor it started from is dropped. Other requests continue. `ds41_numerical_faults_total` counts them. See [running.md](docs/running.md#numerical-faults).
+- In the opt-in block and token verification modes, a sample that cannot be certified ends the request with the same error instead of a substitute draw.
 
-Both features follow **Christopher Owen**'s `spark-ds41f` and **MiaAI-Lab** (special-token provenance, request-level quarantine) and **Jason**'s `dsgb10` (incremental tool handling). The implementation is independent.
-### Long-Context Indexer
+### Prefix Cache
 
-- **Early compaction in both index selectors:** the candidate selector (layers 24 to 36) and the layer-20 block selector take the top 11 bits of every score once, then refine only the keys in the winning bin. The layer-20 selector also splits each row over up to 16 CTAs and selects from block maxima. After DeepSelect (MIT, no code copied). Always on, output unchanged.
-- GB10 kernel times at M=6, before and after: candidate selector 35.3 and 17.9&nbsp;µs per layer; layer-20 selector 70 and 28&nbsp;µs at 64K, 267 and 82&nbsp;µs at 256K, 1,219 and 341&nbsp;µs at 1M. Prompts below 16,384 tokens do not use these kernels.
-- Memory: one more scratch buffer of 8&nbsp;MiB per rank at a 1M context limit.
-- `make test-indexer-select-gpu` compares both selectors with a CPU reference on 20 score patterns with adversarial ties.
+- **Parallel and repeated requests share a cached conversation (`DS41_PREFIX_SHARE`, default `1`):** a hit runs in a new slot on shared pages and leaves the cached conversation in place for side requests and retries.
+- **Cancelled requests stay cached (`DS41_PREFIX_CANCEL_PARK`, default `1`),** so a client that disconnects and resends does not prefill from the start.
+- **Images (`DS41_PREFIX_XMODAL`, default `1`, with `--vision`):** adding, replacing or removing a screenshot no longer discards the cached text before it. Reuse ends before the first image that differs, and at the first 16K cold chunk that holds an image in only one of the two prompts. Image conversations are cached like text.
+- **Image feature cache (`DS41_VISION_CACHE_MIB`, default `256`):** a repeated image skips decoding and the encoder. It only uses memory above a reserve and shrinks under pressure. See [vision.md](docs/vision.md#prefix-reuse-and-feature-cache).
+- **NVMe tier (`DS41_NVME_KV`, default `0`, experimental):** idle conversations are stored in a private file on each node and read back after an eviction or a clean restart. **They are written unencrypted.** Every byte is checked against a checksum and all ranks must agree. Image conversations are not stored. Not yet validated on four nodes. See [running.md](docs/running.md#nvme-tier-optional).
+
+### Concurrent Decode
+
+- **No draft limit for requests ahead of their peers:** `DS41_B18_LEAD_CUTOFF=0` and `DS41_B18_STRAGGLER_FLOOR=1` are now the built-in defaults (were `16` and `0.02`). The old rule gave no drafts to a request more than 16 tokens ahead of another one with a similar `max_tokens`, which is most requests when they do not start together. A/B/B/A on 4 nodes, staggered requests, T=0:
+
+| Concurrent requests | Before | After | Change |
+| ---: | ---: | ---: | ---: |
+| 2 | 111.8&nbsp;tok/s | 127.8&nbsp;tok/s | +14% |
+| 4 | 148.1&nbsp;tok/s | 174.7&nbsp;tok/s | +18% |
+| 8 | 197.3&nbsp;tok/s | 223.1&nbsp;tok/s | +13% |
+| 16 | 255.2&nbsp;tok/s | 302.0&nbsp;tok/s | +18% |
+
+  Requests that start together gain 1–2% at 4 and 8 streams. Every output compared between the two settings was identical.
+- **Profiled verify budget (`DS41_PROFILED_BUDGET`, default `0`):** picks the verify batch size with the most expected tokens per millisecond from a measured cost table. Off until it is validated on four nodes.
+
+### Single-Stream Decode
+
+- **L2 prefetch in every wait window (`DS41_L2PF_WINDOWS`, default `15`; `DS41_ATTN_WINDOW_L2PF`, default `1`):** kernels that wait for the network, and an idle stream during the attention core, prefetch the weights that are read next. Only prefetch hints are issued. New defaults: `DS41_ATTN_L2PF_MB=2`, `DS41_ATTN_L2PF_CTAS=1`, `DS41_ATTN_L2PF_PACE_NS=128` (were `9`, `2`, `0`). `DS41_L2PF_WINDOWS=0 DS41_ATTN_WINDOW_L2PF=0` restores v0.7.8. A/B/B/A against v0.7.8 on 4 nodes, with identical output hashes:
+
+| Workload | v0.7.8 | With prefetch | Change |
+| :--- | ---: | ---: | ---: |
+| Python, T=0, 2,048 tokens | 143.8&nbsp;tok/s | 143.7&nbsp;tok/s | 0.0% |
+| Korean prose, T=0.7, 2,048 tokens | 74.9&nbsp;tok/s | 75.0&nbsp;tok/s | +0.2% |
+| Proof, T=1 with thinking, 3,072 tokens | 88.5&nbsp;tok/s | 89.6&nbsp;tok/s | +1.3% |
+| 4 concurrent streams | 157.6&nbsp;tok/s | 157.9&nbsp;tok/s | +0.2% |
+| 8 concurrent streams | 211.1&nbsp;tok/s | 212.7&nbsp;tok/s | +0.7% |
+
+- **Router selection (`DS41_ROUTER_SORT4`, default `1`)** uses integer keys and sorted groups of four, and the **Engram gate (`DS41_ENGRAM_GATE_FAST`, default `1`)** a precomputed weight product. Both select or compute the same values as the previous kernels in a bit-for-bit comparison on one GB10. `0` restores the previous kernel.
+- **Long-context index selectors** refine only the keys in the winning histogram bin. Always on; one more scratch buffer of 8&nbsp;MiB per rank at a 1M context limit. Compared with a CPU reference on one GB10.
+
+### Prefill
+
+- **Early first tokens (`DS41_EARLY_PUBLISH`, default `1`):** a first token is sent as soon as it is sampled instead of at the end of the engine step. A/B/B/A on 4 nodes: time to first token of a 60-token prompt fell from 133 to 103&nbsp;ms next to 1 live stream, 147 to 107&nbsp;ms next to 4 and 197 to 123&nbsp;ms next to 15. The second token follows later by about the same amount. A single request is unaffected, and outputs of single requests are identical.
+- **Ping-pong prefill with a GLP vector (`DS41_PP_GLP`, default `1`):** a `hc_fold_pre_engram` vector no longer switches prefill to the single-batch path. The steering arithmetic per row is the same, but the two paths round differently, so steered outputs for prompts with chunks of 3,584 rows or more can differ from v0.7.8. Alpha `0` equals a run without GLP. `0` restores the old path.
+- **Layer-sliced prefill (`DS41_PREFILL_SLICE`, default `0`, experimental):** a long prefill can be suspended between encoder layers so that running streams keep producing tokens. Decode turns are scheduled from the tokens each stream has in reserve, and the server paces streaming responses while a long prompt waits. Not yet validated on four nodes. See [tuning.md](docs/tuning.md#layer-sliced-prefill-experimental-default-off).
+
+### APIs and Prompt Format
+
+- **`POST /v1/responses`** (OpenAI Responses API), streaming and not, with `GET` and `DELETE`: text and images, function and custom tools, reasoning text, usage. `previous_response_id` continues or branches a conversation kept in memory on rank 0; chaining gives the same prompt as sending the whole conversation. Parameters the server cannot honour are rejected or listed in the response. The server has no authentication: anyone who can reach it with a response ID can read that conversation. See [running.md](docs/running.md#responses-api).
+- **Prompts equal the official DeepSeek-V4.1 encoder** (`encoding/encoding.py` of the 1214 checkpoint) in text, control tokens and token IDs, checked on 40,054 prompts. What changes for clients:
+  - Parallel tool results follow the order of the calls, with their images.
+  - Without declared tools, reasoning of earlier turns is dropped.
+  - Tool results and the user text after them, and consecutive user messages, form one turn.
+  - A second system or `developer` message keeps its own `<｜System｜>` token.
+  - Arguments in the history are written as `[1, 2]`; arguments that are not an object are kept.
+  - Tool namespaces, `latest_reminder`, and message-level `tools`, `response_format`, `task` and `wo_eos` work.
+  - A running conversation whose prompt changes misses the cache once after the upgrade. See [running.md](docs/running.md#prompt-format).
+- **Tool-call markers count only as tokens.** Text that spells out the tool syntax or `</think>` stays text, also inside a real argument. A call with a repeated parameter, or a marker inside a header, never completes.
+- Keepalive comments on idle SSE streams, and cached prompt tokens in `usage`.
+- New optional C symbols: `ds41_engine_step_early`, `ds41_engine_submit_images`, `ds41_engine_idle_tick`, `ds41_engine_set_stream_slack`. The ABI version is unchanged. The startup protocol revision is 16.
+
+### Credits
+
+Ideas and prior work, reimplemented here: **MiaAI-Lab** (early publication, request quarantine, marker provenance, the disk tier, interruptible prefill with `@habituallyidle`), **Christopher Owen** (`spark-ds41f`: provenance, quarantine, layer yields), **Jason** (`@jasonchen18616`, `dsgb10`: response history, image-aware session forks, feature cache, long-read scheduling, streaming tool rules), **DeepSeek** (DeepGEMM, TileKernels, DeepSelect, DeepInfer). Details in [CREDITS.md](CREDITS.md).
 
 ### Tests
 
-- `test_numeric_guard_host` (also under ASan) and `make test-numeric-quarantine-gpu` inject NaN, ±Inf and all-zero rows, and router rows with too few experts, and check that only the affected row or slot is flagged, that nothing is written out of bounds and that all other results keep their bits. `cargo test` covers literal, nested and truncated markers, repeated parameters, split UTF-8, cancelled and quarantined requests on both APIs, and 6,000 random outputs parsed in stream and in full. It also compares prompts with the official encoder (`front/testdata/encoding1214_golden.jsonl`, made by `tools/make_encoding_golden.py`).
-### Responses API
-
-- **`POST /v1/responses`**, streaming and non-streaming, with `GET` and `DELETE /v1/responses/{id}`: text and image input, function and custom tools, reasoning text, cached and reasoning token usage. Parameters the server cannot honour are rejected or listed in the response's `ds41` object. Background mode is not supported. See [running.md](docs/running.md#responses-api).
-- **`previous_response_id`** continues or branches a conversation kept on rank 0 as immutable shared segments, bounded by `DS41_RESPONSES_STORE_MAX` (512), `DS41_RESPONSES_STORE_MIB` (256) and `DS41_RESPONSES_TTL_SECS` (3600). The whole prompt is rendered and tokenized again on every request, so output matches sending the full conversation, and KV reuse still depends on token equality alone.
-- The server has no authentication: any client with a response ID can read that conversation. Send `"store": false` or set `DS41_RESPONSES_STORE_MAX=0` to keep nothing.
-- Thanks to Jason ([@jasonchen18616](https://github.com/jasonchen18616)), whose dsgb10 fork introduced the shared-segment history design followed here.
-
-### Tests
-
-- `cargo test` covers the Responses event sequence, tool round trips, branching, TTL and eviction, unknown IDs, truncated calls and rejected parameters, and checks that a chained request gives the same prompt tokens as the full conversation.
-### Vision: Prefix Reuse Across Image and Text Turns
-
-- **Cross-modal prefix reuse (`DS41_PREFIX_XMODAL`, default `1`):** with `--vision`, adding, replacing or removing a screenshot no longer discards the cached text history. Cached prefixes keep the position, length, grid and source SHA-256 of their images; reuse ends before the first image that differs on either side, and at the first cold prefill chunk whose dispatch class changes because only one prompt has an image in it. Replayed rows run in the class of their cold chunk. Image requests are now parked like text requests.
-- **Image feature cache (`DS41_VISION_CACHE_MIB`, default `256`):** rank 0 keeps encoder output in RAM, so a repeated image skips decode and ViT. It uses only `MemAvailable` above `DS41_VISION_CACHE_RESERVE_MIB` and shrinks under pressure. Images entirely inside the reused prefix are not decoded, encoded or broadcast.
-- New optional library entry point `ds41_engine_submit_images`. `ds41-serve` and older libraries still work together (without the feature cache). All four ranks need the same library: the prefix protocol version is 6.
-- Ideas adopted from [dsgb10](CREDITS.md) by Jason (`@jasonchen18616`): image marks next to token IDs with a reuse cap before the first mismatch, the content-keyed feature cache, and resolving pixels only after the restart point is known.
-
-TP4 numbers: TODO
-
-### Tests
-
-- `test_prefix_image_host` (also under ASan) covers image matching, both reuse caps, the checkpoint gate with images, and a fuzz of add/replace/remove conversations against a row-level model of the cold run. `cargo test` covers the feature cache (exact bytes, LRU, memory pressure), SHA-256, and add/replace/remove through the HTTP handler.
-- `test_l2pf_windows_host` (also under ASan) covers the mask parser and defaults, the per-window row limits, the wq_b slice on the TP4 shapes, the gate-first order and the skip rule. `test_default_flags_parity_host` and `test_p20bd_l2pf_router_host` check the new defaults and off switches. `make test-l2pf-windows-gpu` checks, on GB10, the q AllGather wait with a prefetch span (eager and captured graph), stop on arrival, the timeout path, the read time saved per window, and the bulk path with both hints over misaligned bases and odd sizes.
+- `test_shipped_defaults_host` checks the shipped defaults against the table in [tuning.md](docs/tuning.md#shipped-defaults) and requires every test switch to be off. `test_engram_sp_dedup_host` covers the Engram fix for all chunk sizes.
+- New host tests: early publication, numerical guard, image prefixes, prefill slicing, the NVMe tier, the profiled budget, L2 prefetch windows, prefill thresholds. New GPU tests: `test-numeric-quarantine-gpu`, `test-kernel-micro-gpu`, `test-indexer-select-gpu`, `test-glp-pingpong-gpu`, `test-prefill-slice-gpu`, `test-l2pf-windows-gpu`.
 
 ## v0.7.8 — 2026-12-18
 
