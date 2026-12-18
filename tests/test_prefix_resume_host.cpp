@@ -213,7 +213,7 @@ static void test_planner_examples() {
         REQUIRE(p1.found && p1.replay_start == 3 * C && p1.keep_len == 64896);
         REQUIRE(simulate(p1.replay_start, p1.keep_len, in.prompt_len).exact);
         pr::Plan p2 = pr::plan_cone(in);
-        REQUIRE(p2.found && p2.keep_len == 64896 && p2.replay_start == 65536 - 3584); // lead-in raised to the ping-pong class
+        REQUIRE(p2.found && p2.keep_len == 64896 && p2.replay_start == 65536 - pr::kKernelClassMinRows); // lead-in raised to the full-chunk class
         REQUIRE(simulate(p2.replay_start, p2.keep_len, in.prompt_len).exact);
     }
     // Too short a common prefix.
