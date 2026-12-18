@@ -196,6 +196,36 @@ Exactness rule: a cached prefix is reused only where every recomputed row runs i
 - The previous answer is normally prefilled again on the next turn: clients send back trimmed or re-rendered text that does not tokenize to the generated tokens, so the match ends at the previous prompt end.
 - Prefix resume (an edit before the last prompt end) reuses KV only up to the end of the last contiguous run of prefill chunks of at least 3,584 rows starting at position 0 (`resume_end=` in the `prefix_park_hit` log line). Turns smaller than that, and decode, do not extend it: KV computed in another kernel regime is not bit-identical to a cold prefill, and every later row depends on it. A long conversation that grew in small turns therefore replays most of the prompt after such an edit. Checkpoint hits (appending to the conversation) are not affected.
 
+## Prompt format
+
+Prompts are byte-identical, control tokens included, to the official DeepSeek-V4.1 encoder (`encoding/encoding.py` in the checkpoint). Some client input has no official equivalent. The server handles it as follows:
+
+| Input | What the server does |
+| :--- | :--- |
+| `developer` role | Same as `system` at that position |
+| `tool_choice: "none"` | Tools are left out. Reasoning of earlier turns is then dropped, as for any request without tools |
+| `tool_choice` `required` / `any` / a named tool | One instruction line after the tool schemas; a named tool also hides the other schemas. This guides the model and is not enforced |
+| Conversation ends with an assistant message (or holds only a system message) | A new assistant turn is opened after it. To continue the message instead, set `"wo_eos": true` on it (OpenAI endpoint) |
+| OpenAI `response_format` at the top level | Ignored. The official format takes `response_format` as a field of a system message, which is supported |
+| Anthropic `input_schema` tools | Written as an OpenAI function: `name`, `description`, `parameters`. Other tool fields are dropped |
+| Anthropic text after a `tool_use` block | All text first, then the calls |
+| Anthropic `redacted_thinking`, `is_error`, `cache_control` | Dropped |
+| Several `thinking` blocks in one message | Joined with a blank line |
+| Image in a system or assistant message | HTTP 400 |
+| Image placeholder text typed by a user | Encoded as ordinary text. The official encoder refuses it |
+| `x-anthropic-billing-header` lines | Removed, so that they do not break prefix caching |
+
+## Numerical faults
+
+If NaN or Inf appears in a request's hidden state, logits or KV state, the engine stops that request instead of sampling from it. Other requests continue.
+
+- **OpenAI:** HTTP 500 with `error.code = "numerical_fault"`. In a stream: an `error` event and no `[DONE]`.
+- **Anthropic:** HTTP 500 or an `error` event of type `api_error` whose message starts with `numerical fault`.
+- The slot is reset on all ranks and never enters the prefix cache, so a retry starts from clean state.
+- `/metrics` counts these requests in `ds41_numerical_faults_total`. Rank 0 logs `numerical fault: req=...`.
+
+One event can be a transient memory error. Repeated events point to a damaged pack or a failing node: stop serving, then compare the pack checksums and run hardware diagnostics.
+
 ## What to check before measuring
 
 The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all four ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables. The per-rank checksums above verify the actual contents of the rank-specific files. Keep those checksum lists and the revision files with the run.
