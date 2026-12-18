@@ -99,6 +99,18 @@ $(BUILD)/test_prefix_image_host: tests/test_prefix_image_host.cpp include/ds41_p
 $(BUILD)/test_prefix_gate_host: tests/test_prefix_gate_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_prefix_gate_host.cpp -o $@
 
+$(BUILD)/test_nvme_kv_host: tests/test_nvme_kv_host.cpp include/ds41_nvme_kv_tier.hpp include/ds41_nvme_kv_store.hpp include/ds41_kv_nvme_l2.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/test_nvme_kv_host.cpp -o $@
+
+# Own line, apart from the other prefix tests, so that branches adding tests merge cleanly.
+test-host: $(BUILD)/test_nvme_kv_host
+
+$(BUILD)/bench_nvme_kv_interference: tests/bench_nvme_kv_interference.cpp include/ds41_engram_uring.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/bench_nvme_kv_interference.cpp -o $@
+
+$(BUILD)/test_nvme_kv_gpu: tests/test_nvme_kv_gpu.cu include/ds41_kv_layout.hpp include/ds41_nvme_kv_tier.hpp include/ds41_nvme_kv_store.hpp | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lpthread -o $@
+
 $(BUILD)/test_prefix_share_host: tests/test_prefix_share_host.cpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_prefix_share_host.cpp -o $@
 
@@ -522,6 +534,8 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_prefix_image_host
 	./$(BUILD)/test_spec_fork_exact
 	./$(BUILD)/test_kv_nvme_l2_host
+	./$(BUILD)/test_nvme_kv_host
+	./tests/test_nvme_kv_ctl.sh $(BUILD)/test_nvme_kv_host
 	./$(BUILD)/test_spec_memory_host
 	./$(BUILD)/test_z2b_mxfp8_host
 	./$(BUILD)/test_prefill_pingpong_host
@@ -697,6 +711,9 @@ $(ASAN_BUILD)/test_prefix_image_host: tests/test_prefix_image_host.cpp include/d
 $(ASAN_BUILD)/test_prefix_gate_host: tests/test_prefix_gate_host.cpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_prefix_gate_host.cpp -o $@
 
+$(ASAN_BUILD)/test_nvme_kv_host: tests/test_nvme_kv_host.cpp include/ds41_nvme_kv_tier.hpp include/ds41_nvme_kv_store.hpp include/ds41_kv_nvme_l2.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_nvme_kv_host.cpp -o $@
+
 $(ASAN_BUILD)/test_prefix_share_host: tests/test_prefix_share_host.cpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_prefix_share_host.cpp -o $@
 
@@ -740,6 +757,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_prefix_share_host \
 	$(ASAN_BUILD)/test_prefix_gate_host \
 	$(ASAN_BUILD)/test_prefix_image_host \
+	$(ASAN_BUILD)/test_nvme_kv_host \
 	$(ASAN_BUILD)/test_pass5c_spec_and_park \
 	$(ASAN_BUILD)/test_mhc_side_stream_host \
 	$(ASAN_BUILD)/test_l2pf_windows_host \

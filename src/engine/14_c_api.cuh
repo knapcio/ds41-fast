@@ -787,7 +787,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     // DS41_PREFIX_RESUME: resume-capable protocol + level (0 when off -> unchanged digest).
                     ds41::prefix_resume::startup_proto_tag(
                         eng->prefix_resume_level, eng->prefix_park_enabled && eng->prefix_share_enabled,
-                        eng->prefix_park_enabled);
+                        eng->prefix_park_enabled) ^
+                    // DS41_NVME_KV adds a boot vote and a command: every rank must have it, or none.
+                    (ds41::nvme_kv::TierConfig::from_env().enabled ? 0x4E564B5600000001ULL : 0ULL);
                 local_agree.binary_digest_u64 = ds41::startup_runtime_config_digest_u64(
                     shard_engram_wkv,
                     shard_qkv,
@@ -1068,6 +1070,16 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             eng->engine_name = "ds41-fast-sm121a-v0.5-bringup";
         }
 
+        if (eng->use_tp4_runtime) {
+            if (!ds41::nvme_kv::TierConfig::from_env().enabled) {
+                nvme_kv_note_leftover(eng.get());
+            } else if (!nvme_kv_open(eng.get())) {
+                eng->engram_store.close();
+                eng->cluster.shutdown_and_close(cfg->rank == 0);
+                return DS41_ERR_INTERNAL;
+            }
+        }
+
         *out_engine = eng.release();
         return DS41_OK;
     } catch (const std::bad_alloc&) {
@@ -1088,10 +1100,12 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
         }
         (void)engine->spec_memory.save_atomic(engine->spec_mem_path);
     }
+    nvme_kv_close(engine); // before CMD_SHUTDOWN: rank 0 may still send spills
     // Stop Engram background prefetch threads BEFORE tearing down RoCE / Sparknet transport!
     engine->engram_store.close();
     // Rank 0 notifies workers with CMD_SHUTDOWN before tearing down RoCE / CUDA state!
     engine->cluster.shutdown_and_close(engine->cfg.rank == 0);
+    engine->nvme_kv.reset(); // its thread reads KV pages: stop it before the runtime goes away
     engine->reqs.clear();
     engine->vision_encoder.release();
     engine->worker_vis_slab.reset();
@@ -1316,6 +1330,13 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             return DS41_OK;
         };
+
+        // DS41_NVME_KV: bring a stored conversation back as a parked slot if that beats everything
+        // in memory. The lookup below then treats it like any other parked slot.
+        if (engine->nvme_kv && !has_vision && prompt_len > 0 &&
+            !nvme_kv_maybe_restore_locked(engine, prompt_tokens, prompt_len, req_prompt, req_max_tok, kv_pool_tokens)) {
+            return DS41_ERR_INTERNAL;
+        }
 
         // Task D: Check for exact parked-slot prefix match BEFORE any LRU eviction!
         // DS41_PREFIX_XMODAL: text and image prompts may reuse each other's prefix, up to the first
@@ -1754,6 +1775,9 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
             }
         }
+        if (engine->nvme_kv && adopted_parked) {
+            nvme_kv_note_hit_locked(engine, resumed_parked ? resume_donor : park_match.slot_id);
+        }
         if (slot_id < 0) {
             std::fprintf(stderr,
                 "[ds41_engine] submit rejected req=%llu: no free slot available (active=%zu, parked=%zu, max_slots=%u)\n",
@@ -2064,6 +2088,8 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
+        // First: a running spill reads the slots and their fault words.
+        nvme_kv_cancel_slot(engine->nvme_kv, -1);
         if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
             (void)cudaDeviceSynchronize();
             engine->tp4_runtime.set_next_vision_inject(nullptr);
@@ -2139,12 +2165,14 @@ ds41_status_t ds41_engine_step_early(
         engine->early_fn = engine->early_publish_enabled ? on_early : nullptr;
         engine->early_user = user;
         engine->early_step_tokens = 0u;
+        if (engine->nvme_kv) engine->nvme_kv->writer.note_activity();
         ds41_status_t st = step_locked(engine, produced);
         if (engine->early_step_tokens > 0u && engine->decode_prof.enabled) {
             std::fprintf(stderr, "[ds41_prof] EARLY_PUBLISH tokens=%zu ahead_ms=%.2f\n", engine->early_step_tokens,
                          StepProfileStats::ms_since(engine->early_step_t0));
         }
         if (st != DS41_OK) return st;
+        if (engine->nvme_kv && !nvme_kv_tick_locked(engine)) return DS41_ERR_INTERNAL;
 
         if (engine->end_early_enabled) {
             // DS41_END_EARLY=1: Flush finished streams' final token + DONE FIRST!
@@ -2159,6 +2187,21 @@ ds41_status_t ds41_engine_step_early(
             }
         }
         return DS41_OK;
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
+    if (!engine || !next_ms) return DS41_ERR_INVALID_ARG;
+    *next_ms = 0u;
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (!engine->nvme_kv || engine->cfg.rank != 0) return DS41_OK;
+        *next_ms = 500u;
+        return nvme_kv_tick_locked(engine) ? DS41_OK : DS41_ERR_INTERNAL;
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {

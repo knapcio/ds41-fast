@@ -303,6 +303,22 @@ An ID only finds the stored items. Every request renders and tokenizes the whole
 
 **Privacy:** the server has no authentication, and clients are not isolated from each other. Any client that can reach the port and has a response ID can read, continue or delete that conversation. IDs are 128-bit random values, so treat them as secrets and keep them out of shared logs. `store` defaults to `true`, as in the OpenAI API. Send `"store": false` to keep a single response out of the store, or set `DS41_RESPONSES_STORE_MAX=0` to turn storage off. Deleting a response leaves its items in memory while a stored descendant still uses them; delete the descendants too. The store is never written to disk and is lost on restart.
 
+### NVMe tier (optional)
+
+`DS41_NVME_KV=1` (default off, experimental) stores conversations that have been idle for a minute in one preallocated file per node. A conversation that was evicted from memory, or whose engine was restarted cleanly, is then read back instead of prefilled again.
+
+- **Privacy: token ids and KV state of conversations are written to disk, unencrypted.** The file is `rank<r>.kv`, mode 0600, in a 0700 directory. Leave the tier off if conversations must not reach the disk.
+  - **Lifetime:** a conversation is erased 7 days after its last use (`DS41_NVME_KV_TTL_HOURS`). Every restore or cache hit restarts the time. An expired conversation is never restored, also right after a start.
+  - **Size cap:** 32 GiB per node (`DS41_NVME_KV_GIB`). The least recently used conversations go first. The tier stays off if less than 64 GiB would remain free.
+  - **Erasing** overwrites the blocks with zeros in the background, at the same limited rate as storing. It also covers conversations that were evicted, replaced by a longer turn or left by a crash, within about an hour. It only happens while the engine runs: after stopping for good, or turning the tier off, use `wipe`.
+  - **Wipe now:** run `python3 scripts/nvme_kv_ctl.py wipe` on every node, with the engine running or stopped. `status` shows the number of entries, bytes, the oldest and newest last use, the TTL and what still waits to be erased, without content.
+  - An SSD may keep old cells internally after both. Use disk encryption if that matters.
+- **Exactness:** a restored conversation becomes an ordinary parked one, under the same [exactness rule](#exactness-rule). Every byte is checked against the checksum taken when it left the GPU, and all four ranks must agree; otherwise the request prefills cold.
+- **Restarts:** the file is used only by the same library, weights, GLP file and alpha, vision setting and `DS41_*` settings. Any difference empties it. A clean stop stores what is still missing; a crash loses conversations used in the last minute.
+- **Not stored:** image conversations, prompts under 8,192 tokens, and state with a [numerical fault](#numerical-faults).
+
+Settings are in [tuning.md](tuning.md).
+
 ## What to check before measuring
 
 The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all four ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables. The per-rank checksums above verify the actual contents of the rank-specific files. Keep those checksum lists and the revision files with the run.

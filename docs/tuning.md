@@ -60,6 +60,15 @@ All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any
 | `DS41_PREFIX_CANCEL_PARK` | `1` | Set `0` to reset the slot of a cancelled request (client stop, disconnect, timeout) as before. With `1` the slot keeps the checkpoints that existed before the request or its own prompt-end checkpoint; without one it parks as a resume-only donor over the prefill chunks it completed, so a retry resumes instead of prefilling cold. Decode-written state is never kept. Rank 0 only. |
 | `DS41_PREFIX_CHAIN_MAX` | `4` | Parked slots kept per conversation lineage (slots that share pages: `DS41_PREFIX_SHARE` chains, resume children). When a slot parks, the oldest members of its lineage beyond this are evicted. `0` = no limit. Eviction under KV pressure is lineage-aware: the least recently used conversation goes first. Rank 0 only. |
 | `DS41_PREFIX_CKPT_HOST_MIB` | `256` | Host memory for checkpoint snapshots per rank (about 5.4 MB each). Above it, buffers of slots without a valid snapshot are released and least recently used parked lineages are evicted. Minimum 16. Set it identically on all ranks. |
+| `DS41_NVME_KV` | `0` | Set `1` to keep idle conversations in a private file on each node's NVMe, so that evicted conversations and planned restarts do not need a cold prefill. **Writes conversations to disk unencrypted**: read [NVMe tier](running.md#nvme-tier-optional) first. Needs `DS41_PREFIX_PARK=1` and `DS41_KV_PACKED_ONLY=1`; must be set on all ranks or none. |
+| `DS41_NVME_KV_DIR` | `~/.cache/ds41-fast-kv` | Directory (created 0700; refused if other users can access it). |
+| `DS41_NVME_KV_GIB` / `DS41_NVME_KV_MIN_FREE_GIB` | `32` / `64` | Size cap: file size per rank, reserved at start (about 36M tokens; the least recently used conversations go first), and the space that must stay free beside it. If it does not, the tier turns off on all ranks. |
+| `DS41_NVME_KV_DELAY_MS` | `60000` | How long a parked conversation must be unused before it is stored. |
+| `DS41_NVME_KV_MIN_TOKENS` / `DS41_NVME_KV_MIN_SAVE` | `8192` / `4096` | Shortest conversation stored, and the fewest prefill rows a restore must save. |
+| `DS41_NVME_KV_WRITE_MBPS` / `DS41_NVME_KV_BUSY_WRITE_MBPS` | `1000` / `64` | Write rate per rank while the engine is idle and while it works (shared with the Engram reads; `0` pauses). |
+| `DS41_NVME_KV_DEADLINE_MS` / `DS41_NVME_KV_FLUSH_MS` | `2500` / `4000` | A restore is given up after this time (at most 4000: the mesh vote times out at 5 s). Time a clean shutdown may spend storing conversations. |
+| `DS41_NVME_KV_TTL_HOURS` | `168` | Stored conversations are erased this long after their last use (7 days). Every restore or cache hit restarts the time. Fractions are allowed; `0` = no limit. Rank 0 decides. |
+| `DS41_NVME_KV_VERIFY` | `0` | Set `1` to read restored pages back from the GPU and check them again (validation). |
 
 ### Test Hooks
 

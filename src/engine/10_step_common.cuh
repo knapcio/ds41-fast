@@ -527,6 +527,7 @@ inline void clear_slot_checkpoints_locked(ds41_engine_t* engine, int32_t slot_id
 // Rank-local part of a slot reset (no broadcast). Every rank runs it identically.
 inline bool reset_slot_local_locked(ds41_engine_t* engine, int32_t slot_id) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_in_use.size()) return true;
+    nvme_kv_cancel_slot(engine->nvme_kv, slot_id);
     if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
         if (!ds41::reset_runtime_slot(engine->tp4_runtime, slot_id)) return false;
     }
@@ -677,6 +678,7 @@ inline bool apply_consuming_adopt_locked(
                      engine->cfg.rank, slot_id, new_len);
         return false;
     }
+    nvme_kv_cancel_slot(engine->nvme_kv, slot_id);
     const auto& snap = engine->slot_checkpoints[static_cast<size_t>(slot_id)][static_cast<size_t>(ckpt_id)];
     std::string rerr;
     if (!engine->tp4_runtime.restore_slot_state(slot_id, snap, &rerr)) {
@@ -1064,6 +1066,7 @@ inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slo
     if (engine->cluster.is_active() && engine->cfg.rank == 0) {
         if (!engine->cluster.broadcast_evict_parked(slot_id)) return false;
     }
+    nvme_kv_cancel_slot(engine->nvme_kv, slot_id);
     if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
         if (!ds41::reset_runtime_slot(engine->tp4_runtime, slot_id)) return false;
     }

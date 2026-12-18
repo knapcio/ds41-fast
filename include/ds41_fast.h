@@ -267,6 +267,10 @@ ds41_status_t ds41_engine_step_early(
     void* user
 );
 
+// Optional symbol (DS41_NVME_KV): background work of an idle rank 0. Call it from the thread that
+// calls ds41_engine_step while no request is active. *next_ms = delay until the next call, 0 = never.
+ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms);
+
 // Liveness & telemetry
 ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeout_ms);
 ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics);
