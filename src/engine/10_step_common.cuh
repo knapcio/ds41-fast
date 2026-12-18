@@ -588,6 +588,7 @@ inline bool apply_consuming_adopt_locked(
     if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return false;
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_checkpoints.size()) return false;
     if (ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) return false;
+    if (engine->tp4_runtime.slot_state_faulted(slot_id)) return false; // votes "no" (quarantine)
     if (engine->tp4_runtime.kv_pool().pages_shared_from(slot_id, new_len)) {
         std::fprintf(stderr, "[ds41_engine] rank=%u consuming adopt(slot=%d, len=%d) refused: shared pages above len\n",
                      engine->cfg.rank, slot_id, new_len);
@@ -723,6 +724,7 @@ inline bool apply_prefix_resume_locked(
         static_cast<size_t>(child_slot) >= n_slots || static_cast<size_t>(donor_slot) >= n_slots) {
         return false;
     }
+    if (engine->tp4_runtime.slot_state_faulted(donor_slot)) return false; // votes "no" (quarantine)
     const auto& dhist = engine->slot_history[static_cast<size_t>(donor_slot)];
     if (replay_start <= 0 || keep_len <= replay_start || dhist.size() < static_cast<size_t>(keep_len)) return false;
     if (!engine->tp4_runtime.kv_pool().share_prefix_pages(child_slot, donor_slot, keep_len)) {
@@ -866,6 +868,7 @@ inline bool apply_prefix_share_locked(
         ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
         return false;
     }
+    if (engine->tp4_runtime.slot_state_faulted(donor_slot)) return false; // votes "no" (quarantine)
     const auto& snap = engine->slot_checkpoints[static_cast<size_t>(donor_slot)][static_cast<size_t>(ckpt_id)];
     if (!ds41::prefix_resume::share_snapshot_eligible(snap.valid(), snap.resident_in_place, snap.seq_len, hit_len)) {
         return false;

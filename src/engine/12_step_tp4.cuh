@@ -20,6 +20,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
     // never a new decode-written ckpt 1 (include/ds41_prefix_cancel_park.hpp).
     const bool cancel_park = was_cancelled && engine->prefix_cancel_park_enabled;
     if (!it->second.has_vision && !it->second.resume_no_park && engine->prefix_park_enabled &&
+        !it->second.faulted() &&
         (!was_cancelled || cancel_park) && slot >= 0 &&
         static_cast<size_t>(slot) < engine->slot_history.size()) {
         const int32_t cur_seq = engine->tp4_runtime.kv_pool().slot_seq_len(slot);
@@ -108,7 +109,15 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
         } // !was_cancelled
     }
 
+    // The fault may come from state adopted from a parked donor. Drop the donor as well, so a
+    // retry of the request prefills cold instead of failing again.
+    const int32_t suspect_donor =
+        (it->second.faulted() && it->second.share_link.donor_slot >= 0 &&
+         engine->parked_mgr.is_parked(it->second.share_link.donor_slot) &&
+         engine->parked_mgr.parked_serial(it->second.share_link.donor_slot) == it->second.share_link.donor_serial)
+            ? it->second.share_link.donor_slot : -1;
     engine->reqs.erase(it);
+    if (suspect_donor >= 0 && !evict_parked_slot_lockstep_locked(engine, suspect_donor)) return DS41_ERR_INTERNAL;
     if (parked_ok && !enforce_parked_limits_locked(engine, slot)) {
         if (fp) {
             fp->finish_req_ms += StepProfileStats::ms_since(t_fin0);
@@ -186,6 +195,16 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
     return groups;
 }
 
+// Marks `r` when the sampled row has no exact distribution. Returns true if it is healthy.
+inline bool check_sampled_row(ActiveReq& r, uint64_t id, const ds41::runtime::TokenSampleOutput& row) {
+    if (!r.faulted() && row.faulted()) {
+        r.fault = ds41::numeric_guard::Fault::kNonFinite;
+        std::fprintf(stderr, "[ds41_engine] numerical fault: req=%llu slot=%d pos=%d; request quarantined\n",
+                     static_cast<unsigned long long>(id), r.slot_id, r.next_pos);
+    }
+    return !r.faulted();
+}
+
 ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token_t>& produced) {
     produced.clear();
     if (engine->reqs.empty()) {
@@ -209,11 +228,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     for (uint64_t id : req_ids) {
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
-        if (it->second.cancelled) {
+        if (it->second.cancelled || it->second.faulted()) {
             if (engine->cluster.has_pending_truncate() && !engine->cluster.flush_pending_truncate()) {
                 return DS41_ERR_INTERNAL;
             }
-            produced.push_back({id, ds41::kEosTokenId, 1, 3, 0, 0});
+            if (it->second.faulted()) {
+                produced.push_back({id, ds41::kEosTokenId, 1, ds41::numeric_guard::kFinishReasonFault, 0,
+                                    static_cast<uint8_t>(it->second.fault)});
+            } else {
+                produced.push_back({id, ds41::kEosTokenId, 1, 3, 0, 0});
+            }
             if (engine->end_early_enabled) {
                 if (finish_request_tp4_locked(engine, id) != DS41_OK) return DS41_ERR_INTERNAL;
                 refresh_slot_metrics_locked(engine);
@@ -247,8 +271,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             return DS41_ERR_INTERNAL;
         }
         engine->cluster.note_collective_sync();
-        const int32_t tok = tok_out.token_id;
         just_prefilled.insert(id);
+        if (!check_sampled_row(r, id, tok_out)) continue;
+        const int32_t tok = tok_out.token_id;
         r.last_token = tok;
         r.generated++;
         if (!engine->use_tp4_runtime) {
@@ -288,7 +313,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
         auto& r = it->second;
-        if (!r.cancelled && !r.exact_prefix_hit_pending_sample &&
+        if (!r.cancelled && !r.faulted() && !r.exact_prefix_hit_pending_sample &&
             r.prefill_done < static_cast<int32_t>(r.prompt.size())) {
             pf_q.push_back({id, static_cast<int32_t>(r.prompt.size()) - r.prefill_done,
                             static_cast<int32_t>(r.prompt.size()), r.prefill_wait_turns++});
@@ -522,6 +547,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             r.prefill_done += chunk;
             r.next_pos = r.prefill_done;
+            // Rank 0's own share of the chunk; other ranks' faults arrive with the prompt sample.
+            if (!r.faulted() && engine->tp4_runtime.slot_state_faulted(r.slot_id)) {
+                r.fault = ds41::numeric_guard::Fault::kNonFinite;
+                std::fprintf(stderr, "[ds41_engine] numerical fault: req=%llu slot=%d prefill_end=%d; request quarantined\n",
+                             static_cast<unsigned long long>(sl.request_id), r.slot_id, r.prefill_done);
+            }
             // Release per-request vision embedding slab immediately once prefill passes last image token!
             if (r.has_vision && !r.vis_positions.empty() &&
                 static_cast<uint32_t>(r.prefill_done) > r.vis_positions.back()) {
@@ -547,7 +578,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     std::fprintf(stderr, "[ds41_engine] rank=0 missing sampled output on prefill completion\n");
                     return DS41_ERR_INTERNAL;
                 }
-                const int32_t tok = fout.sampled[static_cast<size_t>(chunk - 1)].token_id;
+                const auto& last_row = fout.sampled[static_cast<size_t>(chunk - 1)];
+                if (!check_sampled_row(r, sl.request_id, last_row)) continue;
+                const int32_t tok = last_row.token_id;
                 r.last_token = tok;
                 r.generated++;
                 if (!engine->use_tp4_runtime) {
@@ -742,7 +775,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     r.prompt_ckpt_len != prompt_sz) {
                     r.pending_prompt_ckpt = true;
                 }
-                const int32_t tok = fout.sampled[static_cast<size_t>(pm.offset + pm.chunk - 1)].token_id;
+                const auto& last_row = fout.sampled[static_cast<size_t>(pm.offset + pm.chunk - 1)];
+                if (!check_sampled_row(r, pm.request_id, last_row)) continue;
+                const int32_t tok = last_row.token_id;
                 r.last_token = tok;
                 r.generated++;
                 if (!engine->use_tp4_runtime) {
@@ -790,7 +825,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 continue;
             }
             if (!r.pending_prompt_ckpt) continue;
-            if (r.cancelled || just_prefilled.count(id)) continue;
+            if (r.cancelled || r.faulted() || just_prefilled.count(id)) continue;
             r.pending_prompt_ckpt = false;
             const int32_t prompt_sz = static_cast<int32_t>(r.prompt.size());
             if (ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(
@@ -808,7 +843,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
         const auto& r = it->second;
-        if (r.cancelled || r.exact_prefix_hit_pending_sample) continue;
+        if (r.cancelled || r.faulted() || r.exact_prefix_hit_pending_sample) continue;
         if (r.prefill_done < static_cast<int32_t>(r.prompt.size())) continue;
         if (just_prefilled.count(id)) continue;
         if (static_cast<int>(elig_ids.size()) >= ds41::runtime::kMaxDecodeBatch) break;
@@ -893,6 +928,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             for (int i = 0; i < M; ++i) {
                 const uint64_t id = decode_ids[static_cast<size_t>(i)];
                 auto& r = engine->reqs.at(id);
+                if (!check_sampled_row(r, id, fout.sampled[static_cast<size_t>(i)])) continue;
                 const int32_t tok = fout.sampled[static_cast<size_t>(i)].token_id;
                 r.next_pos++;
                 r.last_token = tok;
@@ -3288,6 +3324,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             std::vector<ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotOut> bv_outs;
             ds41::spec_fork::SelectiveForkVerifyResult fork_vr{};
             bool used_fork_exact_fp64 = false;
+            bool fork_rows_finite = true;
             if (fork_active_this_step && fork_stochastic_w1) {
                 std::vector<float> h_t_logits, h_d_logits;
                 int32_t V_full = 0;
@@ -3318,6 +3355,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     : ds41::spec_fork::ForkPrimaryMode::Token;
                 fork_vr = ds41::spec_fork::verify_selective_fork_exact_fp64(fin);
                 used_fork_exact_fp64 = true;
+                fork_rows_finite = std::all_of(
+                    h_t_logits.begin(),
+                    h_t_logits.begin() + static_cast<std::ptrdiff_t>(std::min(
+                        h_t_logits.size(), static_cast<size_t>(total_verify_rows) * static_cast<size_t>(V_full))),
+                    [](float v) { return std::isfinite(v); });
                 if (dp) {
                     dp->pb_fallback_rows += static_cast<uint64_t>(total_verify_rows);
                     dp->pb_skip_reason    = static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::W1ForkHost);
@@ -3600,6 +3642,30 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                     }
                 }
+                // Every row the acceptance walk consumed must have an exact sample: the primary rows
+                // 0..accepted_primary and, after a fork hit, the sibling rows. If one has not, the
+                // step's tokens stay internal (they only keep the KV bookkeeping consistent) and the
+                // request ends in the next step.
+                if (used_fork_exact_fp64 && is_fork_slot0) {
+                    if (!fork_rows_finite) r.fault = ds41::numeric_guard::Fault::kNonFinite;
+                    else if (fork_vr.uncertified) r.fault = ds41::numeric_guard::Fault::kUncertified;
+                } else if (used_bv) {
+                    r.fault = bv_outs[static_cast<size_t>(sds.bv_idx)].fault;
+                } else {
+                    for (int j = 0; j <= accepted_primary; ++j)
+                        (void)check_sampled_row(r, sds.req_id, fout.sampled[static_cast<size_t>(sds.batch_offset + j)]);
+                    if (took_sibling && hit_fork_idx >= 0 && hit_fork_idx < fork_active_count) {
+                        for (int j = 0; j < step_emit_n - accepted_primary - 1; ++j)
+                            (void)check_sampled_row(r, sds.req_id,
+                                fout.sampled[static_cast<size_t>(fork_sib_batch_rows[hit_fork_idx] + j)]);
+                    }
+                }
+                const bool quarantined = r.faulted();
+                if (quarantined && (used_bv || used_fork_exact_fp64)) {
+                    std::fprintf(stderr, "[ds41_engine] numerical fault %u: req=%llu slot=%d pos=%d; request quarantined\n",
+                                 static_cast<unsigned>(r.fault), static_cast<unsigned long long>(sds.req_id),
+                                 sds.slot_id, sds.base_pos);
+                }
                 int emitted = 0;
                 int accepted_drafts = 0;
                 bool req_done = false;
@@ -3622,6 +3688,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const uint8_t reason = packet
                         ? (j + 1 == stream_count ? packet->reason : 0)
                         : (tok == ds41::kEosTokenId ? 1 : (r.generated >= r.params.max_tokens ? 2 : 0));
+                    if (quarantined) continue;
                     const bool done = reason != 0;
                     const uint8_t from_copy =
                         (is_accepted_draft && (sds.used_copy_draft || (!took_sibling && j >= sds.k_neural))) ? 1u : 0u;
@@ -3651,7 +3718,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 // Pass 16B / 19A: Strictly post-verify PersistentSpecMemory feedback + token ingestion
                 // (disabled for exact Block/Token verify slots in BINV=1 so sessions stay 100% isolated!)
-                if (engine->spec_mem_enabled && !(binv_exact && sds.use_block_verify) && emitted > 0) {
+                if (engine->spec_mem_enabled && !quarantined && !(binv_exact && sds.use_block_verify) && emitted > 0) {
                     if (sds.used_spec_mem) {
                         engine->spec_memory.record_proposal_feedback(
                             sm_pre_tail, sm_pre_tail_len, sds.spec_mem_prop, accepted_drafts);
@@ -3791,7 +3858,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 // Fix B: `accepted_tokens_total` tracks ONLY accepted draft tokens (excluding target bonus/correction token!),
                 // while `emitted_tokens_total` tracks total emitted output tokens!
-                engine->metrics.emitted_tokens_total += static_cast<uint64_t>(emitted);
+                engine->metrics.emitted_tokens_total += quarantined ? 0u : static_cast<uint64_t>(emitted);
                 if (sds.k_slot > 0) {
                     if (budget_step) r.b2_budget.commit(sds.k_slot);
                     engine->metrics.draft_tokens_total += static_cast<uint64_t>(sds.k_slot);
@@ -3992,7 +4059,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     bool any_exact_hit_left = false;
                     for (const auto& kv : engine->reqs) {
                         const auto& rq = kv.second;
-                        if (rq.cancelled) any_cancelled_left = true;
+                        if (rq.cancelled || rq.faulted()) any_cancelled_left = true;
                         if (rq.exact_prefix_hit_pending_sample) any_exact_hit_left = true;
                         if (rq.prefill_done < static_cast<int32_t>(rq.prompt.size())) any_prefill_left = true;
                     }

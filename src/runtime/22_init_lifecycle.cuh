@@ -344,6 +344,8 @@ bool Ds41Tp4Runtime::init(
             !alloc_fwd_pinned(&h_fwd_spos_, static_cast<size_t>(max_M) * sizeof(uint64_t), "h_fwd_spos") ||
             !alloc_fwd_pinned(&h_fwd_temps_, static_cast<size_t>(max_M) * sizeof(float), "h_fwd_temps") ||
             !alloc_fwd_pinned(&h_lm_arg_out_, static_cast<size_t>(max_M) * sizeof(DistributedArgmaxCandidate), "h_lm_arg_out") ||
+            !alloc_fwd_pinned(&h_row_fault_, static_cast<size_t>(max_M) * sizeof(uint32_t), "h_row_fault") ||
+            !alloc_fwd_pinned(&h_slot_fault_, static_cast<size_t>(kMaxSlots) * sizeof(uint32_t), "h_slot_fault") ||
             !alloc_fwd_pinned(&h_tetris_eids_, tap_bytes, "h_tetris_eids") ||
             !alloc_fwd_pinned(&h_dec_meta_slab_, sizeof(ds41::p17g::DecodeMetaSlab), "h_dec_meta_slab") ||
             !alloc_z(&d_dec_meta_slab_, sizeof(ds41::p17g::DecodeMetaSlab), "d_dec_meta_slab")) {
@@ -351,6 +353,7 @@ bool Ds41Tp4Runtime::init(
             return false;
         }
         std::memset(h_dec_meta_slab_, 0, sizeof(ds41::p17g::DecodeMetaSlab));
+        std::memset(h_slot_fault_, 0, static_cast<size_t>(kMaxSlots) * sizeof(uint32_t));
         std::memset(h_tetris_eids_, 0xFF, ds41::moe_tetris::kTetrisBufBytes);
         moe_tetris_capture_enabled_ = ds41::moe_tetris::parse_env_enabled();
         tetris_last_m_ = 0;
@@ -1757,6 +1760,8 @@ void Ds41Tp4Runtime::destroy() {
         free_fwd_h(h_fwd_spos_);
         free_fwd_h(h_fwd_temps_);
         free_fwd_h(h_lm_arg_out_);
+        free_fwd_h(h_row_fault_);
+        free_fwd_h(h_slot_fault_);
         free_fwd_h(h_tetris_eids_);
         free_fwd_h(h_dec_meta_slab_);
         tetris_last_m_ = 0;

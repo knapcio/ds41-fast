@@ -1908,6 +1908,8 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
         if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
             (void)cudaDeviceSynchronize();
             engine->tp4_runtime.set_next_vision_inject(nullptr);
+            // Slots are freed below without a reset, which would clear these.
+            for (int s = 0; s < ds41::kMaxSlots; ++s) engine->tp4_runtime.clear_slot_state_fault(s);
         }
         engine->worker_staged_vis_seq = 0u;
         engine->reqs.clear();

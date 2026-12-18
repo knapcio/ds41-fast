@@ -25,6 +25,7 @@
 #include "ds41_dspark_body_opt.cuh"
 #include "ds41_dspark_int8_head.cuh"
 #include "ds41_cert_head_tc_cuda.cuh"
+#include "ds41_numeric_guard.hpp"
 #include "ds41_glp.hpp"
 #include "kernels/ds41_glp.cu"
 #include "ds41_hfd_fastweights_cuda.cuh"

@@ -3021,8 +3021,11 @@ bool Ds41Tp4Runtime::forward_tokens(
         std::vector<double> h_scores;
         std::vector<int32_t> h_ids;
         if (packed) {
+            // ring_prompt reduces before the host sees the candidate, so fold the slot's state
+            // fault in here. The other paths fold it in on the host after the sync below.
             rt_lm_head_pack_arg_cands_kernel<<<(M_head + 31) / 32, 32, 0, stream_>>>(
-                d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M_head);
+                d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M_head,
+                ring_prompt ? h_slot_fault_ + slot_ids[M - 1] : nullptr);
             if (ring_prompt && !comm_.allgather_decode_bytes(
                     d_lm_arg_local_, d_lm_arg_gather_, sizeof(DistributedArgmaxCandidate), stream_)) {
                 if (err_out) *err_out = "TP4 prompt argmax gather failed";
@@ -3054,6 +3057,12 @@ bool Ds41Tp4Runtime::forward_tokens(
             cands[0] = p36a::prompt_winner(cands, weights_->rank());
         } else if (!packed) {
             for (int i = 0; i < M_head; ++i) cands[i] = {h_scores[i], h_ids[i], 0};
+        }
+        if (!ring_prompt) {
+            for (int i = 0; i < M_head; ++i) {
+                const int m = use_slice_tails ? head_rows[static_cast<size_t>(i)] : (m_head_start + i);
+                if (slot_state_faulted(slot_ids[m])) cands[i].score = ds41::numeric_guard::fault_score();
+            }
         }
 
         // Distributed Top-1 / Philox4x32 Gumbel-Max argmax reduction across 4 ranks (16 B/token!)

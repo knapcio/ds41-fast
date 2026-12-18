@@ -849,6 +849,13 @@ struct alignas(8) SparseOtForkDecision {
     double           alpha_sib[kSparseMaxF]{};
     double           u_sib[kSparseMaxF]{};
     double           z_stage[kSparseMaxF + 1]{}; // Z_1, Z_2, Z_3
+
+    // A sibling was rejected and rounding then left no residual mass to draw from, so
+    // emitted_at_tau is not a sample of the stage-2 residual. The caller must not publish it.
+    DS41_OTF_HD bool residual_lost() const noexcept {
+        return path_taken == SparseOtForkPath::FallbackEmpty &&
+               z_stage[0] > 0.0 && bverify::bv_isfinite(z_stage[0]);
+    }
 };
 static_assert(std::is_trivially_copyable<SparseOtForkDecision>::value,
               "SparseOtForkDecision must be trivially copyable POD");

@@ -1044,7 +1044,62 @@ bool Ds41Tp4Runtime::copy_fork_logits_to_host_w1(
     return true;
 }
 
+// A NaN/Inf row reads as "p == 0 everywhere" in the sharded sums, and the empty-residual repair
+// would then accept the draft. Flag such slots on every rank before using the verifier's answer.
 bool Ds41Tp4Runtime::verify_dspark_block_distributed(
+    ds41::bverify::SpecVerifyMode mode,
+    const BlockVerifySlotReq* slots,
+    int num_slots,
+    BlockVerifySlotOut* out_slots,
+    std::string* err_out,
+    const ds41::ot_fork::SparseForkSupport* sparse_fork
+) {
+    using ds41::numeric_guard::Fault;
+    if (!initialized_ || !slots || !out_slots || num_slots <= 0 || !d_x_norm_ || !h_row_fault_) {
+        if (err_out) *err_out = "Invalid arguments to verify_dspark_block_distributed";
+        return false;
+    }
+    int rows = 0;
+    for (int s = 0; s < num_slots; ++s) {
+        out_slots[s].fault = Fault::kNone;
+        rows = std::max({rows, slots[s].verify_row_offset + slots[s].k_slot + 1,
+                         slots[s].fork_sib_row + 1, slots[s].fork_sib_row2 + 1});
+    }
+    if (rows <= 0 || rows > cfg_.max_batch_tokens) {
+        if (err_out) *err_out = "Out-of-range verify rows";
+        return false;
+    }
+    rt_row_fault_kernel<<<rows, 256, 0, stream_>>>(d_x_norm_, h_row_fault_, rows, kHiddenSize);
+    if (!check_cuda(cudaStreamSynchronize(stream_), "sync verify row check", err_out)) return false;
+
+    std::vector<DistributedArgmaxCandidate> fault(static_cast<size_t>(num_slots));
+    for (int s = 0; s < num_slots; ++s) {
+        const auto& req = slots[s];
+        bool bad = false;
+        for (int j = 0; j <= req.k_slot; ++j) {
+            const int row = req.verify_row_offset + j;
+            bad |= (row >= 0 && h_row_fault_[row] != 0u);
+        }
+        for (const int row : {req.fork_sib_row, req.fork_sib_row2}) bad |= (row >= 0 && h_row_fault_[row] != 0u);
+        fault[static_cast<size_t>(s)] = {bad ? 1.0 : 0.0, 0, 0}; // max over ranks = OR
+    }
+    if (weights_->world_size() > 1) {
+        if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(fault.data(), num_slots, comm_seq_++)) {
+            if (err_out) *err_out = "verify row check all-reduce failed";
+            return false;
+        }
+    }
+    if (!verify_dspark_block_impl(mode, slots, num_slots, out_slots, err_out, sparse_fork)) return false;
+    for (int s = 0; s < num_slots; ++s) {
+        auto& o = out_slots[s];
+        if (fault[static_cast<size_t>(s)].score > 0.5) o.fault = Fault::kNonFinite;
+        else if (o.final_token < 0 && o.fault == Fault::kNone) o.fault = Fault::kUncertified;
+        if (o.fault != Fault::kNone && o.final_token < 0) o.final_token = 0; // a valid id for bookkeeping
+    }
+    return true;
+}
+
+bool Ds41Tp4Runtime::verify_dspark_block_impl(
     ds41::bverify::SpecVerifyMode mode,
     const BlockVerifySlotReq* slots,
     int num_slots,
@@ -1693,9 +1748,9 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
 
             if (!full_fb_reqs.empty()) {
                 std::vector<BlockVerifySlotOut> full_fb_outs(full_fb_reqs.size());
-                if (!verify_dspark_block_distributed(
+                if (!verify_dspark_block_impl(
                         mode, full_fb_reqs.data(), static_cast<int>(full_fb_reqs.size()),
-                        full_fb_outs.data(), err_out)) {
+                        full_fb_outs.data(), err_out, nullptr)) {
                     return false;
                 }
                 for (size_t i = 0; i < full_fb_slots.size(); ++i) {
@@ -2063,6 +2118,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
                 } else if (sdec.took_sib_idx == 1) {
                     out_slots[0].fork_sib_bonus_tok2 = sdec.sib_bonus_tok;
                 }
+                if (sdec.residual_lost()) out_slots[0].fault = ds41::numeric_guard::Fault::kUncertified;
                 if (sdec.needs_fallback != 0 || out_slots[0].final_token < 0) {
                     fallback_slots.push_back(0);
                 }
@@ -2252,6 +2308,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
                         sib_bon, *sparse_fork, sp_merged, slots[0].seed, slots[0].base_pos);
                     out_slots[0].final_token       = sdec.emitted_at_tau;
                     out_slots[0].fork_took_sib_idx = sdec.took_sib_idx;
+                    if (sdec.residual_lost()) out_slots[0].fault = ds41::numeric_guard::Fault::kUncertified;
                     if (sdec.needs_fallback != 0 || out_slots[0].final_token < 0) fallback_slots.push_back(0);
                 } else if (out_slots[s].final_token < 0) {
                     fallback_slots.push_back(s);
@@ -2399,6 +2456,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
                         sib_bon, *sparse_fork, sp_merged, req.seed, req.base_pos);
                     out_slots[0].final_token       = sdec.emitted_at_tau;
                     out_slots[0].fork_took_sib_idx = sdec.took_sib_idx;
+                    if (sdec.residual_lost()) out_slots[0].fault = ds41::numeric_guard::Fault::kUncertified;
                     if (sdec.needs_fallback != 0 || out_slots[0].final_token < 0) fallback_slots.push_back(0);
                 } else if (out_slots[s].final_token < 0) {
                     fallback_slots.push_back(s);
@@ -2510,6 +2568,10 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
                 int32_t dd_tok = -1;
                 merge_residual_shards(all_rc.data(), W, &dd_S, &dd_tok);
                 if (dd_tok >= 0 && dd_S > 0.0) {
+                    // Reached past a depth whose residual is empty even at 106 bits: that depth had
+                    // rejected, so this draw is not the verifier's distribution.
+                    if (cur_a != out_slots[s].accepted_drafts)
+                        out_slots[s].fault = ds41::numeric_guard::Fault::kUncertified;
                     out_slots[s].accepted_drafts = cur_a;
                     out_slots[s].final_token     = dd_tok;
                     repaired_tok = dd_tok;
@@ -2519,7 +2581,9 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
                 ++cur_a;
             }
             if (repaired_tok < 0) {
-                // Every depth cur_a..k_slot-1 was mathematically identical (p == q) -> emit exact bonus row K!
+                // Every depth cur_a..k_slot-1 was mathematically identical (p == q) -> bonus row K.
+                // Same reasoning as above: the rejection that led here has no exact continuation.
+                out_slots[s].fault = ds41::numeric_guard::Fault::kUncertified;
                 out_slots[s].accepted_drafts = req.k_slot;
                 bonus_only_fb.push_back(s);
             }
