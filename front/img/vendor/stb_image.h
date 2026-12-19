@@ -3437,7 +3437,18 @@ static int stbi__decode_jpeg_image(stbi__jpeg *j)
    while (!stbi__EOI(m)) {
       if (stbi__SOS(m)) {
          if (++j->scans > 500 || !stbi__process_scan_header(j)) return 0;
-         if (!stbi__parse_entropy_coded_data(j) || j->truncated || j->code_bits > 7 || j->eob_run) return 0;
+         if (!stbi__parse_entropy_coded_data(j) || j->truncated || j->eob_run) return 0;
+         if (j->code_bits < 24) stbi__grow_buffer_unsafe(j);
+         if (j->code_bits > 7) {
+            // Allow a single trailing all-1s byte-stuffed 0xFF 0x00 pad byte before the
+            // terminating marker (e.g. jpeg-js flushes 8 all-1 bits on byte-aligned scans).
+            if (j->code_bits <= 15 && j->code_buffer == ((stbi__uint32)0xffffffffu << (32 - j->code_bits))) {
+               j->code_buffer = 0;
+               j->code_bits = 0;
+            } else {
+               return 0;
+            }
+         }
          m = stbi__get_marker(j);
       } else if (stbi__DNL(m)) {
          int Ld = stbi__get16be(j->s);

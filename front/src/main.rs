@@ -8014,10 +8014,27 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         jpeg_with_trailing.extend_from_slice(b"\x00\x00CAMERA_TRAILING_METADATA_12345");
         let (tw, th, trgb) =
             vision::decode_png_or_jpeg_rgb(&jpeg_with_trailing).expect("JPEG with benign trailing bytes");
-        assert_eq!((tw, th, trgb), (2, 2, rgb));
+        assert_eq!((tw, th, &trgb), (2, 2, &rgb));
 
         let truncated_jpeg = &valid_jpeg_2x2[..valid_jpeg_2x2.len() - 4];
         assert!(vision::decode_png_or_jpeg_rgb(truncated_jpeg).is_err());
+
+        // Trailing all-1s byte-stuffed 0xFF 0x00 pad byte before EOI (emitted by jpeg-js when a
+        // scan ends on a byte boundary) must decode identically, while non-0xFF garbage or
+        // repeated extra bytes before EOI must still be rejected.
+        let mut jpeg_with_ff00_pad = valid_jpeg_2x2[..valid_jpeg_2x2.len() - 2].to_vec();
+        jpeg_with_ff00_pad.extend_from_slice(&[0xFF, 0x00, 0xFF, 0xD9]);
+        let (pw, ph, prgb) = vision::decode_png_or_jpeg_rgb(&jpeg_with_ff00_pad)
+            .expect("JPEG with trailing 0xFF 0x00 pad byte");
+        assert_eq!((pw, ph, &prgb), (2, 2, &rgb));
+
+        let mut jpeg_with_corrupt_pre_eoi = valid_jpeg_2x2[..valid_jpeg_2x2.len() - 2].to_vec();
+        jpeg_with_corrupt_pre_eoi.extend_from_slice(&[0x12, 0xFF, 0xD9]);
+        assert!(vision::decode_png_or_jpeg_rgb(&jpeg_with_corrupt_pre_eoi).is_err());
+
+        let mut jpeg_with_double_ff00_pad = valid_jpeg_2x2[..valid_jpeg_2x2.len() - 2].to_vec();
+        jpeg_with_double_ff00_pad.extend_from_slice(&[0xFF, 0x00, 0xFF, 0x00, 0xFF, 0xD9]);
+        assert!(vision::decode_png_or_jpeg_rgb(&jpeg_with_double_ff00_pad).is_err());
 
         // 2. Compare Rust PIL-compatible antialiased bicubic `resize_and_pad_rgb` against Python
         //    `PIL.ImageOps.pad(..., method=Image.Resampling.BICUBIC, color=(127, 127, 127))` on a
