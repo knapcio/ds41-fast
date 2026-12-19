@@ -4,7 +4,7 @@
 
 There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs.
 
-Version **v0.7.9** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.8.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## ✨ What you get
 
@@ -15,6 +15,7 @@ Version **v0.7.9** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) 
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
 - **Long context:** up to 1M tokens per request, 64 request slots
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
+- **Official prompt encoding:** chat and Anthropic messages match the official DeepSeek encoder, including tool calls and images
 
 Everything above is on by default. There is nothing to tune first.
 
@@ -107,6 +108,7 @@ Honest limits:
 
 - Lossless means original weights and no lossy quantization. It does not mean bit-identical to DeepSeek's reference code. [Quality](docs/quality.md) explains what was checked and the one known difference.
 - Prompts that are prefilled together can round differently from a single cold prefill. Both results are valid. See the [exactness rule](docs/running.md#exactness-rule).
+- **Without a GLP vector, some cold-prefill outputs can differ from v0.7.9.** Single-batch prefill now computes the input of layer 20 with the same kernel as ping-pong prefill, changing a few BF16 roundings for chunks of 1,025 to 3,583 rows and for images. Reverting only that change restores all 120 qualification prompts to v0.7.9 hashes; with it, 46 of 120 match. Outputs with a GLP vector are equal. See the [changelog](CHANGELOG.md#prefill).
 
 ## 🧱 Verified stack
 

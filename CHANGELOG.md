@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.8.0 — unreleased
+## v0.8.0 — 2026-12-19
 
 Prompts that match the official encoder, the OpenAI Responses API, image conversations that stay cached, earlier first tokens, and typed errors instead of output from damaged state.
 
@@ -46,7 +46,7 @@ Prompts that match the official encoder, the OpenAI Responses API, image convers
 - **Early first tokens (`DS41_EARLY_PUBLISH`, default `1`):** a first token is sent as soon as it is sampled instead of at the end of the engine step. A/B/B/A on 4 nodes: time to first token of a 60-token prompt fell from 133 to 103&nbsp;ms next to 1 live stream, 147 to 107&nbsp;ms next to 4 and 197 to 123&nbsp;ms next to 15. The second token follows later by about the same amount. A single request is unaffected, and outputs of single requests are identical.
 - **Split Engram L1 reads (`DS41_ENGRAM_READ_RINGS`, default `4`):** in the first chunk of a prompt the GPU waits for the slowest rank to read its layer-1 Engram rows. Reads of 4,096 rows or more are now split over four readers. Every row lands at the same address, and a failed split is repeated on the single reader. Costs 48&nbsp;MiB of host memory per node. `1` restores the single reader.
 - **Ping-pong prefill with a GLP vector (`DS41_PP_GLP`, default `1`):** a `hc_fold_pre_engram` vector no longer forces single-batch prefill for chunks of 7,168 rows or more. Both paths give identical bits for chunks of 4,096 rows or more in the four-rank GPU test. `0` restores the single-batch path. See [glp.md](docs/glp.md).
-- **One kernel for the input of layer 20:** single-batch prefill used a fused kernel there that rounds a few elements differently from ping-pong prefill, and a conversation can mix both paths. Both now use the same kernel. Prompts with a chunk of 1,025 to 3,583 rows, and prompts with images, can therefore change slightly. Nothing changes where a GLP vector steers layer 19.
+- **One kernel for the input of layer 20:** single-batch prefill used a fused kernel there that rounds a few elements differently from ping-pong prefill, and a conversation can mix both paths. Both now use the same kernel. Prompts with a chunk of 1,025 to 3,583 rows, and prompts with images, can therefore change slightly. Nothing changes where a GLP vector steers layer 19. This is the only cause of the cold-prefill hash differences from v0.7.9 without GLP: 46 of 120 qualification prompts matched, and reverting only this commit restored 120 of 120.
 - **One memory barrier per W2 ticket release (`DS41_W2_ONE_FENCE`, default `1`):** the split W2 kernel of 16K prefill chunks used two. Output is bit-identical. About 3&nbsp;ms per 16K chunk (1% of this kernel's time) in a single-node kernel replay with expert routes from real text; not measured on four nodes. `0` restores two.
 - **Prefill kernels (`DS41_RING_WIDE_COPY`, `DS41_ENGRAM_GATE_PREFILL`, `DS41_PREFILL_MHC_PIPE`, `DS41_PP_P39E_ROUTER`, all on by default):** wide AllGather copies (`0` one load in flight per thread, `1` eight, `2` also unpacks each peer as its phase lands), a faster Engram gate kernel in prefill, read-ahead mHC kernels and four-row top-6 router blocks in the packed ping-pong encoder path. Output bits are identical in all 30 test cells with and without GLP. On real text a chunk saved 13&nbsp;ms at 16K, 63&nbsp;ms at 64K (1.5 %) and 254&nbsp;ms at 256K (1.6 %) without GLP; with GLP, 64K saved 22&nbsp;ms (0.5 %) and 256K 124&nbsp;ms (0.7 %).
 - **Layer-sliced prefill (`DS41_PREFILL_SLICE`, default `0`, experimental):** a long prefill can be suspended between encoder layers so that running streams keep producing tokens. Decode turns are scheduled from the tokens each stream has in reserve, and the server paces streaming responses while a long prompt waits. Not yet validated on four nodes. See [tuning.md](docs/tuning.md#layer-sliced-prefill-experimental-default-off).
@@ -75,6 +75,10 @@ Ideas and prior work, reimplemented here: **MiaAI-Lab** (early publication, requ
 
 - `test_shipped_defaults_host` checks the shipped defaults against the table in [tuning.md](docs/tuning.md#shipped-defaults) and requires every test switch to be off.
 - New host tests: early publication, numerical guard, image prefixes, prefill slicing, the NVMe tier, the profiled budget, Engram read rings. New GPU tests: `test-numeric-quarantine-gpu`, `test-kernel-micro-gpu`, `test-indexer-select-gpu`, `test-glp-pingpong-gpu`, `test-prefill-slice-gpu`.
+
+### Documentation
+
+The README performance tables are the v0.7.9 measurements. The v0.8.0 four-node qualification re-measured speed and prefill against v0.7.9: single-stream and concurrency stayed within the A/A spread, and cold prefill on real text was faster (with GLP +6.0 to +7.3%, without GLP +1.5 to +1.7%). The `exact`, `speed`, `public` and `prefill` gate parts passed on build r18 (7cd8ac8) with zero numerical faults in every candidate arm. `nvme` also passed (23 state comparisons). The README numbers were not regenerated for v0.8.0.
 
 ## v0.7.9 — 2026-12-18
 
