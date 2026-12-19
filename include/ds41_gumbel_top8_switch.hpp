@@ -271,14 +271,14 @@ inline int32_t env_c1_tree_max_forks(bool c1_bayes_dynamic_tree = true,
                                      int capacity = kC1TreeMaxForksCap) noexcept {
     const int cap = std::clamp(capacity, 0, c1::TreeBudget::max_forks);
     // Max simultaneous fork branches for C1 Bayes Dynamic Renewal Tree
-    // (`DS41_C1_TREE_MAX_FORKS`: default 4 when DS41_C1_BAYES_DYNAMIC_TREE=1,
-    //  =1..2 for narrower trees, =0 disables fork).
+    // (`DS41_C1_TREE_MAX_FORKS`: default 1; =2..4 for wider trees, =0 disables fork).
     if (const char* v = std::getenv("DS41_C1_TREE_MAX_FORKS"); v && v[0] != '\0') {
         const int parsed = std::atoi(v);
         if (parsed <= 0) return 0;
         return std::min(cap, parsed);
     }
-    return std::min(cap, c1_bayes_dynamic_tree ? 4 : 1);
+    (void)c1_bayes_dynamic_tree;
+    return std::min(cap, 1);
 }
 
 // BINV always uses request-local prices. Only non-BINV may opt into EMA.

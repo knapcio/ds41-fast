@@ -113,6 +113,7 @@ std::vector<Row> table() {
         {"DS41_GSAMPLE_TOP8", "1", kOn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().enabled); }},
         {"DS41_BAYES_TOP16", "1", kOn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().bayes_top16); }},
         {"DS41_CLAIRVOYANT_B18", "1", kOn, [] { return b(ds41::gumbel_top8::env_clairvoyant_b18_enabled()); }},
+        {"DS41_C1_TREE_MAX_FORKS", "1", kValue, [] { return n(ds41::gumbel_top8::env_c1_tree_max_forks(true)); }},
         {"DS41_B18_LEAD_CUTOFF", "0", kValue, [] {
             // Two parsers read it: the verify budget and the pre-draft compaction. They must agree.
             const int a = Budget::parse_env_straggler_config().lead_cutoff;

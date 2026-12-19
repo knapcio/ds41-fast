@@ -75,6 +75,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_GSAMPLE_TOP8` | `1` | on | Gumbel-coupled draft proposals |
 | `DS41_BAYES_TOP16` | `1` | on | Top-16 proposal posterior |
 | `DS41_CLAIRVOYANT_B18` | `1` | on | Verify budget uses the realized noise |
+| `DS41_C1_TREE_MAX_FORKS` | `1` | value | Max simultaneous C1 dynamic renewal tree fork branches (`0..4`) |
 | `DS41_B18_LEAD_CUTOFF` | `0` | value | No draft cap for requests ahead of their peers |
 | `DS41_B18_STRAGGLER_FLOOR` | `1` | value | No draft priority for requests behind their peers |
 | `DS41_PREFILL_CHUNK` | `16384` | value | Prefill chunk rows |
@@ -195,7 +196,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_BAYES_TOP16` | `1` | `< 4 KB` Bayes-optimal Exact-Gumbel Top-16 scorer. Set `0` for analytical fallback. |
 | `DS41_HYBRID_TOPRACE` | `0` | Hybrid TopClean∪TopRace wire candidates (opt-in `1`). |
 | `DS41_C1_ROUTING_TREE` | `1` | Expert-routing-aware C1 tree planner. Set `0` to disable. |
-| `DS41_C1_TREE_MAX_FORKS` | `4` | Max simultaneous C1 dynamic renewal tree fork branches (`0..4`). |
+| `DS41_C1_TREE_MAX_FORKS` | `1` | Max simultaneous C1 dynamic renewal tree fork branches (`0..4`). |
 | `DS41_C1_ROUTING_HURDLE_TPS` | `90` | C1 routing tree throughput hurdle in tok/s (or `auto`). |
 | `DS41_YTREE_FORK_CONT` | `1` | Multi-token Y-Tree fork continuation (`L_fork = 1..3`). Set `0` for `L_fork = 1`. |
 | `DS41_DSPARK_INGRAPH_YCONT` | `1` | In-graph Markov continuation for Y-Tree branch 0. Set `0` to disable. |

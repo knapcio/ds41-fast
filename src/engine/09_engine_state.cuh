@@ -85,7 +85,7 @@ struct ds41_engine_t {
     bool wrong_path_reuse_enabled = true; // Pass 15S Wave 1: DS41_WRONG_PATH_REUSE (default 1) — stale-row target recycling (TVD=0)
     bool wpr_v2_enabled = true;           // Pass 23B Action 4: DS41_WPR_V2 (default 1) — multi-depth stale target recycling (<=4 depths, BINV=1, TVD=0)
     bool c1_bayes_dynamic_tree_enabled = true; // Pass 23A: DS41_C1_BAYES_DYNAMIC_TREE (default 1) — C1 exact renewal tree K=0..7, F=0..2
-    int32_t c1_tree_max_forks = 4;             // DS41_C1_TREE_MAX_FORKS (default 4 when dynamic tree ON; =1..2 narrower; =0 off)
+    int32_t c1_tree_max_forks = 1;             // DS41_C1_TREE_MAX_FORKS (default 1; =2..4 wider; =0 off)
     int32_t c1_tree_min_k = 1;                 // DS41_C1_TREE_MIN_K (default 1, supports 0..7)
     bool c1_tree_ratio_plan = true;
     bool c1_routing_tree = true;

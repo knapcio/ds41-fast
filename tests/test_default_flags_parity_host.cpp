@@ -111,7 +111,7 @@ int main() {
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
     assert(ds41::c1_pipe::enabled() == false);
     assert(ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE")) == true);
-    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 4);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 1);
     assert(ds41::routing::env_hurdle({}).emit_q24 ==
            ds41::top16_bayes::RenewalRate::from(90.f, 1000000).emit_q24);
     assert(ds41::ytree_p28a::YTreeForkContConfig::from_env().enabled == true);
