@@ -677,6 +677,7 @@ public:
 
         max_sqe_bytes_              = opts.max_sqe_bytes;
         cqe_wait_timeout_ms_        = opts.cqe_wait_timeout_ms;
+        probe_timeout_ms_           = opts.pad_probe_timeout_ms;
         enforce_o_direct_alignment_ = opts.enforce_o_direct_alignment;
         ring_poisoned_              = false;
         stats_                      = ReaderStats{};
@@ -768,7 +769,6 @@ public:
                 if (pad_mode == UringPadMode::On) {
                     pad_mod8_active_ = true;
                 } else if (pad_mode == UringPadMode::Auto && o_direct_active_) {
-                    probe_timeout_ms_ = opts.pad_probe_timeout_ms;
                     probe_pad_mod8_locked();
                     if (ring_poisoned_) {
                         // The probe is only a measurement: a slow disk must not cost the reader.
