@@ -80,6 +80,10 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PREFILL_CHUNK` | `16384` | value | Prefill chunk rows |
 | `DS41_PP_FUSE_P43B` | `1` | on | FFN norm fused into the prefill router |
 | `DS41_W2_ONE_FENCE` | `1` | on | One memory barrier per W2 ticket release (16K prefill) |
+| `DS41_PREFILL_MHC_PIPE` | `1` | on | Read-ahead and FP64-light prefill mHC kernels |
+| `DS41_PP_P39E_ROUTER` | `1` | on | Four-row top-6 router blocks in the packed ping-pong encoder path |
+| `DS41_ENGRAM_GATE_PREFILL` | `1` | on | Faster Engram gate kernel in prefill |
+| `DS41_RING_WIDE_COPY` | `2` | on | Bulk byte AllGather copies (eight loads in flight, per-peer unpack) |
 | `DS41_GLP_FUSED` | `1` | on | Fused GLP kernels (with a GLP vector) |
 | `DS41_PP_GLP` | `1` | on | Ping-pong prefill with a GLP vector |
 | `DS41_NVME_KV` | `0` | opt-in | Conversations on the local NVMe |
