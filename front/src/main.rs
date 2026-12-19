@@ -1661,6 +1661,118 @@ impl IncrementalSseDecoder {
     }
 }
 
+const LATENCY_BUCKET_BOUNDS_SECS: [f64; 13] = [
+    0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestOutcome {
+    Ok,
+    Cancelled,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LatencyHistogramSnapshot {
+    buckets: [u64; 14], // 13 finite bounds + +Inf
+    sum_us: u64,
+    count: u64,
+}
+
+struct LatencyHistogram {
+    buckets: [AtomicU64; 14],
+    sum_us: AtomicU64,
+    count: AtomicU64,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            sum_us: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+}
+
+impl LatencyHistogram {
+    fn observe(&self, d: Duration) {
+        let secs = d.as_secs_f64();
+        let us = d.as_micros().min(u64::MAX as u128) as u64;
+        for (i, &bound) in LATENCY_BUCKET_BOUNDS_SECS.iter().enumerate() {
+            if secs <= bound {
+                self.buckets[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.buckets[LATENCY_BUCKET_BOUNDS_SECS.len()].fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> LatencyHistogramSnapshot {
+        let mut buckets = [0u64; 14];
+        for (i, b) in self.buckets.iter().enumerate() {
+            buckets[i] = b.load(Ordering::Relaxed);
+        }
+        LatencyHistogramSnapshot {
+            buckets,
+            sum_us: self.sum_us.load(Ordering::Relaxed),
+            count: self.count.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FrontendMetricsSnapshot {
+    prompt_tokens_total: u64,
+    completed_ok: u64,
+    completed_cancelled: u64,
+    completed_error: u64,
+    ttft: LatencyHistogramSnapshot,
+    duration: LatencyHistogramSnapshot,
+}
+
+#[derive(Default)]
+struct FrontendMetrics {
+    prompt_tokens_total: AtomicU64,
+    completed_ok: AtomicU64,
+    completed_cancelled: AtomicU64,
+    completed_error: AtomicU64,
+    ttft: LatencyHistogram,
+    duration: LatencyHistogram,
+}
+
+impl FrontendMetrics {
+    fn record_admitted(&self, prompt_tokens: u64) {
+        self.prompt_tokens_total
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
+    }
+
+    fn record_ttft(&self, d: Duration) {
+        self.ttft.observe(d);
+    }
+
+    fn record_completed(&self, outcome: RequestOutcome, d: Duration) {
+        match outcome {
+            RequestOutcome::Ok => self.completed_ok.fetch_add(1, Ordering::Relaxed),
+            RequestOutcome::Cancelled => self.completed_cancelled.fetch_add(1, Ordering::Relaxed),
+            RequestOutcome::Error => self.completed_error.fetch_add(1, Ordering::Relaxed),
+        };
+        self.duration.observe(d);
+    }
+
+    fn snapshot(&self) -> FrontendMetricsSnapshot {
+        FrontendMetricsSnapshot {
+            prompt_tokens_total: self.prompt_tokens_total.load(Ordering::Relaxed),
+            completed_ok: self.completed_ok.load(Ordering::Relaxed),
+            completed_cancelled: self.completed_cancelled.load(Ordering::Relaxed),
+            completed_error: self.completed_error.load(Ordering::Relaxed),
+            ttft: self.ttft.snapshot(),
+            duration: self.duration.snapshot(),
+        }
+    }
+}
+
 /// Dedicated single-thread continuous-batching engine driver.
 ///
 /// Owns all calls to `engine.submit()`, `engine.cancel()`, `engine.step()`, and `engine.metrics()`
@@ -1677,6 +1789,7 @@ struct EngineDriver {
     metrics_requested: Arc<AtomicBool>,
     queued_submits: Arc<AtomicU64>,
     faulted: Arc<AtomicBool>,
+    frontend_metrics: Arc<FrontendMetrics>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -1727,6 +1840,7 @@ impl EngineDriver {
             metrics_requested,
             queued_submits,
             faulted,
+            frontend_metrics: Arc::new(FrontendMetrics::default()),
             worker: Mutex::new(Some(handle)),
         }
     }
@@ -2135,6 +2249,9 @@ enum StepRecv<'a> {
         rx: Receiver<StepResult>,
         finished: bool,
         prefix: Option<ffi::Ds41PrefixInfo>,
+        submitted_at: Instant,
+        ttft_recorded: bool,
+        outcome_recorded: bool,
     },
     #[cfg(test)]
     Direct {
@@ -2163,12 +2280,37 @@ impl StepRecv<'_> {
     }
 
     fn cancel(&mut self) {
+        self.cancel_with_outcome(RequestOutcome::Cancelled);
+    }
+
+    fn cancel_for_stop(&mut self) {
+        self.cancel_with_outcome(RequestOutcome::Ok);
+    }
+
+    fn cancel_for_timeout(&mut self) {
+        self.cancel_with_outcome(RequestOutcome::Error);
+    }
+
+    fn cancel_with_outcome(&mut self, outcome: RequestOutcome) {
         if self.is_finished() {
             return;
         }
         match self {
-            StepRecv::Driver { driver, req_id, finished, .. } => {
+            StepRecv::Driver {
+                driver,
+                req_id,
+                finished,
+                submitted_at,
+                outcome_recorded,
+                ..
+            } => {
                 *finished = true;
+                if !*outcome_recorded {
+                    *outcome_recorded = true;
+                    driver
+                        .frontend_metrics
+                        .record_completed(outcome, submitted_at.elapsed());
+                }
                 driver.cancel(*req_id);
             }
             #[cfg(test)]
@@ -2219,7 +2361,14 @@ impl StepRecv<'_> {
                 slice = slice.min(until - now);
             }
             let result = match self {
-                StepRecv::Driver { rx, finished, .. } => {
+                StepRecv::Driver {
+                    driver,
+                    rx,
+                    finished,
+                    submitted_at,
+                    outcome_recorded,
+                    ..
+                } => {
                     let result = match rx.recv_timeout(slice) {
                         Ok(result) => result,
                         Err(RecvTimeoutError::Timeout) => continue,
@@ -2228,6 +2377,12 @@ impl StepRecv<'_> {
                     // The driver already reaps failed requests and dropped senders.
                     if result.is_err() {
                         *finished = true;
+                        if !*outcome_recorded {
+                            *outcome_recorded = true;
+                            driver
+                                .frontend_metrics
+                                .record_completed(RequestOutcome::Error, submitted_at.elapsed());
+                        }
                     }
                     result
                 }
@@ -2249,9 +2404,45 @@ impl StepRecv<'_> {
                 }
             };
             let toks = result.map_err(GenerationError::EngineError)?;
+            if !toks.is_empty() {
+                match self {
+                    StepRecv::Driver {
+                        driver,
+                        submitted_at,
+                        ttft_recorded,
+                        ..
+                    } => {
+                        if !*ttft_recorded {
+                            *ttft_recorded = true;
+                            driver.frontend_metrics.record_ttft(submitted_at.elapsed());
+                        }
+                    }
+                    #[cfg(test)]
+                    StepRecv::Direct { .. } | StepRecv::Scripted { .. } => {}
+                }
+            }
             if let Some(last) = toks.iter().find(|t| t.is_finished != 0) {
                 match self {
-                    StepRecv::Driver { finished, .. } => *finished = true,
+                    StepRecv::Driver {
+                        driver,
+                        finished,
+                        submitted_at,
+                        outcome_recorded,
+                        ..
+                    } => {
+                        *finished = true;
+                        if !*outcome_recorded {
+                            *outcome_recorded = true;
+                            let outcome = if last.finish_reason == 3 {
+                                RequestOutcome::Cancelled
+                            } else {
+                                RequestOutcome::Ok
+                            };
+                            driver
+                                .frontend_metrics
+                                .record_completed(outcome, submitted_at.elapsed());
+                        }
+                    }
                     #[cfg(test)]
                     StepRecv::Direct { finished, .. } => *finished = true,
                     #[cfg(test)]
@@ -2297,6 +2488,9 @@ trait EngineBackend {
     fn prefix_stats_snapshot(&self) -> Option<ffi::Ds41PrefixStats> {
         None
     }
+    fn frontend_metrics_snapshot(&self) -> Option<FrontendMetricsSnapshot> {
+        None
+    }
     fn queue_depth(&self) -> u64 {
         0
     }
@@ -2319,13 +2513,19 @@ impl EngineBackend for EngineDriver {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
     ) -> Result<StepRecv<'a>, i32> {
+        let submitted_at = Instant::now();
+        let prompt_len = prompt_ids.len() as u64;
         let (rx, prefix) = self.submit_vl_with_prefix(params, prompt_ids, Vec::new())?;
+        self.frontend_metrics.record_admitted(prompt_len);
         Ok(StepRecv::Driver {
             driver: self,
             req_id: params.request_id,
             rx,
             finished: false,
             prefix,
+            submitted_at,
+            ttft_recorded: false,
+            outcome_recorded: false,
         })
     }
 
@@ -2335,13 +2535,19 @@ impl EngineBackend for EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<StepRecv<'a>, i32> {
+        let submitted_at = Instant::now();
+        let prompt_len = prompt_ids.len() as u64;
         let (rx, prefix) = self.submit_vl_with_prefix(params, prompt_ids, images)?;
+        self.frontend_metrics.record_admitted(prompt_len);
         Ok(StepRecv::Driver {
             driver: self,
             req_id: params.request_id,
             rx,
             finished: false,
             prefix,
+            submitted_at,
+            ttft_recorded: false,
+            outcome_recorded: false,
         })
     }
 
@@ -2352,6 +2558,10 @@ impl EngineBackend for EngineDriver {
     fn prefix_stats_snapshot(&self) -> Option<ffi::Ds41PrefixStats> {
         self.metrics();
         *self.cached_prefix_stats.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn frontend_metrics_snapshot(&self) -> Option<FrontendMetricsSnapshot> {
+        Some(self.frontend_metrics.snapshot())
     }
 
     fn queue_depth(&self) -> u64 {
@@ -2673,7 +2883,7 @@ fn run_stream_to_completion_with_stops(
     };
     loop {
         if progress_steps >= max_steps || wait_steps >= max_wait_steps {
-            stream.cancel();
+            stream.cancel_for_timeout();
             return Err(GenerationError::TimedOut);
         }
         // Dropping an unfinished StepRecv cancels the request on every error path.
@@ -2701,7 +2911,7 @@ fn run_stream_to_completion_with_stops(
             if stop_hit {
                 let matched = filter.matched().map(str::to_string);
                 if done_opt.is_none() {
-                    stream.cancel();
+                    stream.cancel_for_stop();
                 }
                 return Ok((
                     GenerationResult {
@@ -3637,6 +3847,41 @@ fn format_prefix_prometheus(p: &ffi::Ds41PrefixStats) -> String {
     )
 }
 
+fn append_histogram_prometheus(out: &mut String, name: &str, h: &LatencyHistogramSnapshot) {
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    for (i, &bound) in LATENCY_BUCKET_BOUNDS_SECS.iter().enumerate() {
+        let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {}", h.buckets[i]);
+    }
+    let _ = writeln!(
+        out,
+        "{name}_bucket{{le=\"+Inf\"}} {}",
+        h.buckets[LATENCY_BUCKET_BOUNDS_SECS.len()]
+    );
+    let _ = writeln!(out, "{name}_sum {:.6}", h.sum_us as f64 / 1_000_000.0);
+    let _ = writeln!(out, "{name}_count {}", h.count);
+}
+
+/// Frontend request counters and latency histograms (`ds41-serve` admission -> first token / completion).
+fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
+    let mut out = String::with_capacity(1400);
+    let _ = writeln!(
+        out,
+        "# TYPE ds41_prompt_tokens_total counter\nds41_prompt_tokens_total {}",
+        m.prompt_tokens_total
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE ds41_requests_completed_total counter\n\
+         ds41_requests_completed_total{{outcome=\"ok\"}} {}\n\
+         ds41_requests_completed_total{{outcome=\"cancelled\"}} {}\n\
+         ds41_requests_completed_total{{outcome=\"error\"}} {}",
+        m.completed_ok, m.completed_cancelled, m.completed_error
+    );
+    append_histogram_prometheus(&mut out, "ds41_time_to_first_token_seconds", &m.ttft);
+    append_histogram_prometheus(&mut out, "ds41_request_duration_seconds", &m.duration);
+    out
+}
+
 #[cfg(test)]
 fn format_prometheus(m: &ffi::Ds41Metrics) -> String {
     format_prometheus_with_queue(m, 0)
@@ -3889,7 +4134,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         );
         let effective_done = done_opt.is_some() || stop_hit;
         if stop_hit && done_opt.is_none() {
-            stream.cancel();
+            stream.cancel_for_stop();
         }
         events.clear();
         sse_state.push_str(
@@ -4232,7 +4477,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         );
         let effective_done = done_opt.is_some() || stop_hit;
         if stop_hit && done_opt.is_none() {
-            stream.cancel();
+            stream.cancel_for_stop();
         }
         events.clear();
         sse_state.push_str(
@@ -4652,6 +4897,9 @@ fn handle_http_with_backend<B: EngineBackend>(
             );
             if let Some(ps) = backend.prefix_stats_snapshot() {
                 body.push_str(&format_prefix_prometheus(&ps));
+            }
+            if let Some(fm) = backend.frontend_metrics_snapshot() {
+                body.push_str(&format_frontend_prometheus(&fm));
             }
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -5614,7 +5862,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let driver = EngineDriver::with_coalesce_us(engine, 0);
         assert_eq!(driver.metrics().active_slots, 1);
         let (_tx, rx) = mpsc::sync_channel(1);
-        let stream = StepRecv::Driver { driver: &driver, req_id: 1, rx, finished: false, prefix: None };
+        let stream = StepRecv::Driver { driver: &driver, req_id: 1, rx, finished: false, prefix: None, submitted_at: Instant::now(), ttft_recorded: false, outcome_recorded: false };
         let (server, client) = socket_pair();
         let server = std::cell::RefCell::new(server);
         let client = std::cell::Cell::new(Some(client));
@@ -9542,9 +9790,99 @@ sys.stdout.buffer.write(out.tobytes())
         if let StepRecv::Driver { finished, .. } = &mut first {
             *finished = true; // already cancelled through the inbox
         }
-        let resend = StepRecv::Driver { driver: &driver, req_id: params.request_id, rx: tok_rx, finished: false, prefix: None };
+        let resend = StepRecv::Driver { driver: &driver, req_id: params.request_id, rx: tok_rx, finished: false, prefix: None, submitted_at: Instant::now(), ttft_recorded: false, outcome_recorded: false };
         let r = run_stream_to_completion_with_limits(resend, 20, Duration::from_secs(2), &|| false).unwrap();
         assert_eq!(r.completion_tokens, 4);
         assert!(driver.is_healthy());
+    }
+
+    #[test]
+    fn frontend_prometheus_format_and_histogram_buckets() {
+        let fm = FrontendMetrics::default();
+        fm.record_admitted(128);
+        fm.record_admitted(256);
+        fm.record_ttft(Duration::from_millis(80));
+        fm.record_ttft(Duration::from_millis(400));
+        fm.record_completed(RequestOutcome::Ok, Duration::from_millis(300));
+        fm.record_completed(RequestOutcome::Cancelled, Duration::from_secs(2));
+        let snap = fm.snapshot();
+        assert_eq!(snap.prompt_tokens_total, 384);
+        assert_eq!(
+            (snap.completed_ok, snap.completed_cancelled, snap.completed_error),
+            (1, 1, 0)
+        );
+        assert_eq!(snap.ttft.count, 2);
+        assert_eq!(snap.ttft.buckets[0], 0); // <= 0.05s
+        assert_eq!(snap.ttft.buckets[1], 1); // <= 0.1s
+        assert_eq!(snap.ttft.buckets[2], 1); // <= 0.25s
+        assert_eq!(snap.ttft.buckets[3], 2); // <= 0.5s
+        assert_eq!(snap.ttft.buckets[LATENCY_BUCKET_BOUNDS_SECS.len()], 2); // +Inf
+        for w in snap.ttft.buckets.windows(2) {
+            assert!(w[0] <= w[1], "histogram buckets must be cumulative monotonic");
+        }
+        let prom = format_frontend_prometheus(&snap);
+        assert!(prom.contains("# TYPE ds41_prompt_tokens_total counter\nds41_prompt_tokens_total 384\n"));
+        assert!(prom.contains("ds41_requests_completed_total{outcome=\"ok\"} 1\n"));
+        assert!(prom.contains("ds41_requests_completed_total{outcome=\"cancelled\"} 1\n"));
+        assert!(prom.contains("ds41_requests_completed_total{outcome=\"error\"} 0\n"));
+        assert!(prom.contains("# TYPE ds41_time_to_first_token_seconds histogram\n"));
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"0.1\"} 1\n"));
+        assert!(prom.contains("ds41_time_to_first_token_seconds_bucket{le=\"+Inf\"} 2\n"));
+        assert!(prom.contains("ds41_time_to_first_token_seconds_count 2\n"));
+        assert!(prom.contains("# TYPE ds41_request_duration_seconds histogram\n"));
+        assert!(prom.contains("ds41_request_duration_seconds_count 2\n"));
+    }
+
+    #[test]
+    fn frontend_metrics_exposed_over_http_for_ok_and_cancelled_requests() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 8).expect("load mock lib"));
+        let driver = Arc::new(EngineDriver::with_coalesce_us(eng, 0));
+        let tok = Arc::new(tokenizer1214::BpeTokenizer1214::builtin_fallback());
+
+        // 1. OpenAI non-streaming request -> outcome=ok, TTFT + duration recorded
+        let oai_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"hello metrics\"}],\"temperature\":0,\"max_tokens\":4,\"stream\":false}";
+        let oai_resp = handle_http_with_driver(&driver, &tok, oai_req);
+        assert!(oai_resp.starts_with("HTTP/1.1 200 OK"), "oai_resp={oai_resp}");
+
+        // 2. Anthropic non-streaming request -> outcome=ok
+        let ant_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"max_tokens\":4,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hello anthropic\"}]}";
+        let ant_resp = handle_http_with_driver(&driver, &tok, ant_req);
+        assert!(ant_resp.starts_with("HTTP/1.1 200 OK"), "ant_resp={ant_resp}");
+
+        // 3. Dropped in-flight StepRecv -> outcome=cancelled
+        {
+            let params = parse_chat_req_params(
+                &parse_json(r#"{"temperature":0,"max_tokens":64}"#).unwrap(),
+                NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed),
+            )
+            .unwrap();
+            let mut stream = driver
+                .submit_request(&params, vec![0, 5, 6, 7, 8])
+                .expect("submit cancel test");
+            let mut wait = GenerationWait::new(Duration::from_secs(2), &|| false);
+            assert!(!stream.recv_next(&mut wait).unwrap().is_empty());
+            // Drop early without finishing -> StepRecv::drop records cancelled
+        }
+
+        let snap = driver.frontend_metrics_snapshot().expect("frontend snapshot");
+        assert!(snap.prompt_tokens_total >= 5, "snap={snap:?}");
+        assert_eq!(snap.completed_ok, 2, "snap={snap:?}");
+        assert_eq!(snap.completed_cancelled, 1, "snap={snap:?}");
+        assert_eq!(snap.completed_error, 0, "snap={snap:?}");
+        assert_eq!(snap.ttft.count, 3, "snap={snap:?}");
+        assert_eq!(snap.duration.count, 3, "snap={snap:?}");
+
+        let m_resp = handle_http_with_driver(&driver, &tok, "GET /metrics HTTP/1.1\r\n\r\n");
+        assert!(m_resp.starts_with("HTTP/1.1 200 OK"), "m_resp={m_resp}");
+        assert!(
+            m_resp.contains(&format!("ds41_prompt_tokens_total {}\n", snap.prompt_tokens_total)),
+            "m_resp={m_resp}"
+        );
+        assert!(m_resp.contains("ds41_requests_completed_total{outcome=\"ok\"} 2\n"), "m_resp={m_resp}");
+        assert!(m_resp.contains("ds41_requests_completed_total{outcome=\"cancelled\"} 1\n"), "m_resp={m_resp}");
+        assert!(m_resp.contains("ds41_time_to_first_token_seconds_count 3\n"), "m_resp={m_resp}");
+        assert!(m_resp.contains("ds41_request_duration_seconds_count 3\n"), "m_resp={m_resp}");
     }
 }
