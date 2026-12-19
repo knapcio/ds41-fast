@@ -6062,9 +6062,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(resp_sse.contains("chat.completion.chunk"));
         assert!(resp_sse.contains("data: [DONE]"));
 
-        // Verify Anthropic messages and token counts.
+        // Verify Anthropic messages and token counts. Pin temperature 0 like the OpenAI request
+        // above: the Anthropic default 1.0 with a random seed lets the mock sample EOS (~0.15%).
         let anth_json = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: none\r\n\r\n\
-            {\"model\":\"DeepSeek-V4.1-Flash-1214\",\"max_tokens\":3,\"messages\":[{\"role\":\"user\",\"content\":\"x-anthropic-billing-header: abc\\nHi\"}]}";
+            {\"model\":\"DeepSeek-V4.1-Flash-1214\",\"max_tokens\":3,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"x-anthropic-billing-header: abc\\nHi\"}]}";
         let resp_anth = handle_http(&eng, anth_json);
         assert!(resp_anth.starts_with("HTTP/1.1 200 OK"));
         assert!(resp_anth.contains("\"type\":\"message\""));
@@ -7133,8 +7134,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(oai_resp.starts_with("HTTP/1.1 200 OK"), "oai_resp={oai_resp}");
         assert!(oai_resp.contains("\"completion_tokens\":4"), "oai_resp={oai_resp}");
 
+        // Temperature 0: the Anthropic default 1.0 with a random seed lets the mock sample EOS (~0.15%)
+        // and end the response after one token, which is valid behavior but not what this test checks.
         let anth_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
-            {\"model\":\"DeepSeek-V4.1-Flash-1214\",\"max_tokens\":3,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+            {\"model\":\"DeepSeek-V4.1-Flash-1214\",\"max_tokens\":3,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
         let anth_resp = handle_http_with_driver(&driver, &tok, anth_req);
         assert!(anth_resp.starts_with("HTTP/1.1 200 OK"), "anth_resp={anth_resp}");
         assert!(anth_resp.contains("\"output_tokens\":3"), "anth_resp={anth_resp}");
