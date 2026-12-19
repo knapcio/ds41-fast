@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Accept JPEGs with one extra stuffed FF byte emitted by jpeg-js on byte-aligned scans (thanks @xiongyidxx, #23).
+
 - **Engram startup on a slow disk:** the short disk probe at startup could run out of time and leave a reader that fails every read. The engine now continues without the padding the probe decides on.
 
 ## v0.7.9 — 2026-12-18

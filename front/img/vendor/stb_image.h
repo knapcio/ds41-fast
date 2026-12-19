@@ -1978,6 +1978,7 @@ typedef struct
 
    stbi__uint32   code_buffer; // jpeg entropy-coded buffer
    int            code_bits;   // number of valid bits
+   int            last_ff_stuffed; // last entropy FF was exactly FF 00
    unsigned char  marker;      // marker seen while filling entropy buffer
    int            nomore;      // flag if we saw a marker so must stop
 
@@ -2083,12 +2084,14 @@ static void stbi__grow_buffer_unsafe(stbi__jpeg *j)
       b = stbi__get8(j->s);
       if (b == 0xff) {
          int c = stbi__get8(j->s);
+         int stuffed = (c == 0);
          while (c == 0xff) c = stbi__get8(j->s); // consume fill bytes
          if (c != 0) {
             j->marker = (unsigned char) c;
             j->nomore = 1;
             return;
          }
+         j->last_ff_stuffed = stuffed;
       }
       j->code_buffer |= b << (24 - j->code_bits);
       j->code_bits += 8;
@@ -2949,6 +2952,7 @@ static void stbi__jpeg_reset(stbi__jpeg *j)
    j->code_bits = 0;
    j->code_buffer = 0;
    j->nomore = 0;
+   j->last_ff_stuffed = 0;
    j->img_comp[0].dc_pred = j->img_comp[1].dc_pred = j->img_comp[2].dc_pred = j->img_comp[3].dc_pred = 0;
    j->marker = STBI__MARKER_none;
    j->todo = j->restart_interval ? j->restart_interval : 0x7fffffff;
@@ -3439,17 +3443,13 @@ static int stbi__decode_jpeg_image(stbi__jpeg *j)
          if (++j->scans > 500 || !stbi__process_scan_header(j)) return 0;
          if (!stbi__parse_entropy_coded_data(j) || j->truncated || j->eob_run) return 0;
          if (j->code_bits < 24) stbi__grow_buffer_unsafe(j);
-         if (j->code_bits > 7) {
-            // Allow a single trailing all-1s byte-stuffed 0xFF 0x00 pad byte before the
-            // terminating marker (e.g. jpeg-js flushes 8 all-1 bits on byte-aligned scans).
-            if (j->code_bits <= 15 && j->code_buffer == ((stbi__uint32)0xffffffffu << (32 - j->code_bits))) {
-               j->code_buffer = 0;
-               j->code_bits = 0;
-            } else {
-               return 0;
-            }
-         }
          m = stbi__get_marker(j);
+         // jpeg-js flushes one stuffed FF on a byte-aligned sequential scan.
+         // Allow only that exact byte at EOI, never between scans or after partial padding.
+         if (j->code_bits > 7 &&
+             !(stbi__EOI(m) && !j->progressive && j->scans == 1 && j->scan_n == j->s->img_n &&
+               j->code_bits == 8 && j->code_buffer == 0xff000000u && j->last_ff_stuffed))
+            return 0;
       } else if (stbi__DNL(m)) {
          int Ld = stbi__get16be(j->s);
          stbi__uint32 NL = stbi__get16be(j->s);

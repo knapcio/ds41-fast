@@ -8036,6 +8036,23 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         jpeg_with_double_ff00_pad.extend_from_slice(&[0xFF, 0x00, 0xFF, 0x00, 0xFF, 0xD9]);
         assert!(vision::decode_png_or_jpeg_rgb(&jpeg_with_double_ff00_pad).is_err());
 
+        let entropy = &valid_jpeg_2x2[..valid_jpeg_2x2.len() - 2];
+        for tail in [
+            &b"\xff\xff\x00\xff\xd9"[..], // extra FF before the stuffed zero
+            b"\xff\x00\xff\xfe\x00\x02\xff\xd9", // COM before EOI
+            b"\xff\x00\xff", // missing EOI code
+        ] {
+            assert!(vision::decode_png_or_jpeg_rgb(&[entropy, tail].concat()).is_err());
+        }
+
+        // Same tables, DC +1 then zero differences and EOBs. Six fill bits
+        // complete the last byte, so another FF 00 would leave 14 bits.
+        let mut partial = entropy[..entropy.len() - 8].to_vec();
+        partial.extend_from_slice(&[0x5a, 0x28, 0xa2, 0x80, 0x3f]);
+        assert!(vision::decode_png_or_jpeg_rgb(&[&partial[..], b"\xff\xd9"].concat()).is_ok());
+        partial.extend_from_slice(b"\xff\x00\xff\xd9");
+        assert!(vision::decode_png_or_jpeg_rgb(&partial).is_err());
+
         // 2. Compare Rust PIL-compatible antialiased bicubic `resize_and_pad_rgb` against Python
         //    `PIL.ImageOps.pad(..., method=Image.Resampling.BICUBIC, color=(127, 127, 127))` on a
         //    synthetic sharp 4K (3840x2160) high-frequency text/edge pattern — require PSNR > 45 dB!
