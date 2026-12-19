@@ -230,7 +230,7 @@ impl PreparedImage {
         Ok(())
     }
 
-    pub fn to_ref(&mut self, verify: bool) -> ffi::Ds41ImageRef {
+    pub fn ffi_ref(&mut self, verify: bool) -> ffi::Ds41ImageRef {
         ffi::Ds41ImageRef {
             patches_f32: if self.patches_f32.is_empty() { std::ptr::null() } else { self.patches_f32.as_ptr() },
             features_bf16: self.features.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),

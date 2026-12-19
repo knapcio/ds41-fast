@@ -1428,7 +1428,7 @@ fn engine_submit(
     }
     if engine.supports_image_refs() {
         let verify = vision_cache::global().verify();
-        let mut refs: Vec<ffi::Ds41ImageRef> = images.iter_mut().map(|i| i.to_ref(verify)).collect();
+        let mut refs: Vec<ffi::Ds41ImageRef> = images.iter_mut().map(|i| i.ffi_ref(verify)).collect();
         let rc = engine.submit_images(params, prompt_ids, &mut refs);
         for (img, r) in images.iter_mut().zip(&refs) {
             img.result = r.result;
