@@ -9,13 +9,12 @@ Version **v0.8.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) 
 ## ✨ What you get
 
 - **Fast single stream:** 94.4&nbsp;tok/s on `speedbench` with thinking on, 117&nbsp;ms to the first token
-- **Many users at once:** 344.4&nbsp;tok/s in total across 16 streams, 577.1&nbsp;tok/s across 64
+- **Many users at once:** 349.6&nbsp;tok/s in total across 16 streams, 564.7&nbsp;tok/s across 64
 - **Fast prompt reading:** 15,733&nbsp;tok/s on a cold 64K prompt (synthetic text, see [sparkDash](#sparkdash))
-- **Prefix caching:** follow-up turns and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 626&nbsp;ms instead of 4,313&nbsp;ms
+- **Prefix caching:** follow-up turns and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
 - **Long context:** up to 1M tokens per request, 64 request slots
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
-- **Official prompt encoding:** chat and Anthropic messages match the official DeepSeek encoder, including tool calls and images
 
 Everything above is on by default. There is nothing to tune first.
 
@@ -52,8 +51,8 @@ Long prompts, `speedbench longctx`, geometric mean of 3 documents per size:
 
 | Context | Decode | TTFT | Tokens |
 | :--- | ---: | ---: | ---: |
-| 16K | 90.3&nbsp;tok/s | 1.52&nbsp;s | 18,670 |
-| 64K | 92.5&nbsp;tok/s | 5.24&nbsp;s | 74,654 |
+| 16K | 85.4&nbsp;tok/s | 1.50&nbsp;s | 18,670 |
+| 64K | 92.9&nbsp;tok/s | 5.15&nbsp;s | 74,654 |
 
 ### sparkDash
 
@@ -61,13 +60,13 @@ Concurrent decode, [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash): prose,
 
 | Streams | Total | Per stream | TTFT |
 | ---: | ---: | ---: | ---: |
-| 1 | 90.7&nbsp;tok/s | 90.7&nbsp;tok/s | 128&nbsp;ms |
-| 2 | 128.6&nbsp;tok/s | 66.2&nbsp;tok/s | 177&nbsp;ms |
-| 4 | 189.0&nbsp;tok/s | 48.5&nbsp;tok/s | 225&nbsp;ms |
-| 8 | 253.1&nbsp;tok/s | 32.9&nbsp;tok/s | 252&nbsp;ms |
-| 16 | 344.4&nbsp;tok/s | 22.4&nbsp;tok/s | 303&nbsp;ms |
-| 32 | 389.5&nbsp;tok/s | 12.4&nbsp;tok/s | 568&nbsp;ms |
-| 64 | 577.1&nbsp;tok/s | 9.0&nbsp;tok/s | 1,035&nbsp;ms |
+| 1 | 80.1&nbsp;tok/s | 80.1&nbsp;tok/s | 124&nbsp;ms |
+| 2 | 120.5&nbsp;tok/s | 63.5&nbsp;tok/s | 175&nbsp;ms |
+| 4 | 187.8&nbsp;tok/s | 48.3&nbsp;tok/s | 224&nbsp;ms |
+| 8 | 256.4&nbsp;tok/s | 33.2&nbsp;tok/s | 336&nbsp;ms |
+| 16 | 349.6&nbsp;tok/s | 22.5&nbsp;tok/s | 302&nbsp;ms |
+| 32 | 390.0&nbsp;tok/s | 12.4&nbsp;tok/s | 421&nbsp;ms |
+| 64 | 564.7&nbsp;tok/s | 8.9&nbsp;tok/s | 829&nbsp;ms |
 
 Cold prefill of `sparkDash`'s synthetic, unique prompts. Real text uses the model's experts differently, so its rate can differ. The rate leaves out about 0.1&nbsp;s of fixed overhead; TTFT is the full measured time. With a GLP vector loaded, prefill rates differ.
 
@@ -87,11 +86,11 @@ Time to first token, against a cold prefill of the same prompt. The first two ro
 
 | Prompt | Cold | Cached |
 | :--- | ---: | ---: |
-| 57.5K, same prompt again | 3,886&nbsp;ms | 19.0&nbsp;ms |
-| 64K + 283 new tokens | 4,313&nbsp;ms | 626&nbsp;ms |
-| 128K document, last 200 tokens edited | 8.96&nbsp;s | 0.63&nbsp;s |
-| 128K document, edit at 64.5K | 5.91&nbsp;s | 2.18&nbsp;s |
-| 40K document, new question | 2.84&nbsp;s | 0.59&nbsp;s |
+| 57.5K, same prompt again | 3,824&nbsp;ms | 18.7&nbsp;ms |
+| 64K + 286 new tokens | 4,229&nbsp;ms | 628&nbsp;ms |
+| 128K document, last 200 tokens edited | 8.79&nbsp;s | 0.64&nbsp;s |
+| 128K document, edit at 64.5K | 5.77&nbsp;s | 2.13&nbsp;s |
+| 40K document, new question | 2.78&nbsp;s | 0.58&nbsp;s |
 
 A cached prefix is only reused where the result equals a cold prefill, so a short follow-up still recomputes at least about 5.1K tokens. Details: [prefix caching](docs/running.md#multi-turn-prefix-caching).
 
@@ -108,7 +107,7 @@ Honest limits:
 
 - Lossless means original weights and no lossy quantization. It does not mean bit-identical to DeepSeek's reference code. [Quality](docs/quality.md) explains what was checked and the one known difference.
 - Prompts that are prefilled together can round differently from a single cold prefill. Both results are valid. See the [exactness rule](docs/running.md#exactness-rule).
-- **Without a GLP vector, some cold-prefill outputs can differ from v0.7.9.** Single-batch prefill now computes the input of layer 20 with the same kernel as ping-pong prefill, changing a few BF16 roundings for chunks of 1,025 to 3,583 rows and for images. Reverting only that change restores all 120 qualification prompts to v0.7.9 hashes; with it, 46 of 120 match. Outputs with a GLP vector are equal. See the [changelog](CHANGELOG.md#prefill).
+- Without a GLP vector, cold prefill can also differ from v0.7.9 at layer 20 (rounding). See the [changelog](CHANGELOG.md#prefill).
 
 ## 🧱 Verified stack
 

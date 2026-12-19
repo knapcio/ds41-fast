@@ -78,7 +78,7 @@ Ideas and prior work, reimplemented here: **MiaAI-Lab** (early publication, requ
 
 ### Documentation
 
-The README performance tables are the v0.7.9 measurements. The v0.8.0 four-node qualification re-measured speed and prefill against v0.7.9: single-stream and concurrency stayed within the A/A spread, and cold prefill on real text was faster (with GLP +6.0 to +7.3%, without GLP +1.5 to +1.7%). The `exact`, `speed`, `public` and `prefill` gate parts passed on build r18 (7cd8ac8) with zero numerical faults in every candidate arm. `nvme` also passed (23 state comparisons). The README numbers were not regenerated for v0.8.0.
+The README long-context, sparkDash decode, prefix-caching and prefix-resume tables were re-measured on v0.8.0; the other tables are v0.7.9 measurements. The v0.8.0 four-node qualification re-measured speed and prefill against v0.7.9: single-stream and concurrency stayed within the A/A spread, and cold prefill on real text was faster (with GLP +6.0 to +7.3%, without GLP +1.5 to +1.7%). The `exact`, `speed`, `public` and `prefill` gate parts passed on build r18 (7cd8ac8) with zero numerical faults in every candidate arm. `nvme` also passed (23 state comparisons).
 
 ## v0.7.9 — 2026-12-18
 
