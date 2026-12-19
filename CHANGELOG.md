@@ -60,6 +60,10 @@ Prompts that match the official encoder, the OpenAI Responses API, image convers
 
 - Startup prints what each ring cable uses and warns about cables that run at half rate, a small MTU, ends that do not match in the map, and sparknet v0.9.x. Maps that could never start now fail with a clear message. Not tested on a real ring. See [switchless-ring.md](docs/switchless-ring.md).
 
+### Fixes
+
+- **Engram startup on a slow disk:** the short disk probe at startup could run out of time and leave a reader that fails every read. The engine now continues without the padding the probe decides on.
+
 ### Credits
 
 Ideas and prior work, reimplemented here: **MiaAI-Lab** (early publication, request quarantine, marker provenance, the disk tier, interruptible prefill with `@habituallyidle`), **Christopher Owen** (`spark-ds41f`: provenance, quarantine, layer yields), **Jason** (`@jasonchen18616`, `dsgb10`: response history, image-aware session forks, feature cache, long-read scheduling, streaming tool rules), **DeepSeek** (DeepGEMM, TileKernels, DeepSelect, DeepInfer). Details in [CREDITS.md](CREDITS.md).
