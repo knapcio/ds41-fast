@@ -80,6 +80,8 @@ Ideas and prior work, reimplemented here: **MiaAI-Lab** (early publication, requ
 
 The README long-context, sparkDash decode, prefix-caching, prefix-resume and RealMark quick tables, and the `qeval` result, were re-measured on v0.8.0. The speedbench quick, sparkDash prefill and remaining quality rows are still v0.7.9 measurements. The sparkDash 1-stream row is the median of 10 runs on v0.8.0. The v0.8.0 four-node qualification re-measured speed and prefill against v0.7.9: single-stream and concurrency stayed within the A/A spread, and cold prefill on real text was faster (with GLP +6.0 to +7.3%, without GLP +1.5 to +1.7%). The `exact`, `speed`, `public` and `prefill` gate parts passed on build r18 (7cd8ac8) with zero numerical faults in every candidate arm. The NVMe tier (experimental, default off) passed on four nodes (23 state comparisons against a cold reference).
 
+**Correction:** the RealMark score 1,898.1 in the v0.7.9 README came from an early v0.7.9 build, before the final cache exactness rules, and was wrongly kept there. Under the same conditions the final v0.7.9 gives 1,743.3 and v0.8.0 1,759.7. The README keeps 1,756.2, the v0.8.0 quick run.
+
 ## v0.7.9 — 2026-12-18
 
 Correctness fixes for prefill and prefix caching, +13–18% aggregate decode when requests do not start together, a prefix cache that survives cancels and side requests, and L2 prefetch in the decode wait windows.
