@@ -63,6 +63,8 @@ Prompts that match the official encoder, the OpenAI Responses API, image convers
 
 ### Fixes
 
+- Accept JPEGs with one extra stuffed FF byte emitted by jpeg-js on byte-aligned scans (thanks @xiongyidxx, #23).
+
 - **Engram startup on a slow disk:** the short disk probe at startup could run out of time and leave a reader that fails every read. The engine now continues without the padding the probe decides on.
 
 ### Credits
