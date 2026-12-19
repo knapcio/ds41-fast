@@ -60,7 +60,7 @@ Concurrent decode, [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash): prose,
 
 | Streams | Total | Per stream | TTFT |
 | ---: | ---: | ---: | ---: |
-| 1 | 80.1&nbsp;tok/s | 80.1&nbsp;tok/s | 124&nbsp;ms |
+| 1 | 88.9&nbsp;tok/s | 88.9&nbsp;tok/s | 125&nbsp;ms |
 | 2 | 120.5&nbsp;tok/s | 63.5&nbsp;tok/s | 175&nbsp;ms |
 | 4 | 187.8&nbsp;tok/s | 48.3&nbsp;tok/s | 224&nbsp;ms |
 | 8 | 256.4&nbsp;tok/s | 33.2&nbsp;tok/s | 336&nbsp;ms |
@@ -98,7 +98,7 @@ A cached prefix is only reused where the result equals a cold prefill, so a shor
 
 | Check | Result |
 | :--- | :--- |
-| [RealMark](https://github.com/kindlingai/realmark) quick | 1,898.1 · 98.7% (Grade A) |
+| [RealMark](https://github.com/kindlingai/realmark) quick | 1,756.2 · 98.5% (Grade A) |
 | `qeval`, 75 tasks | 72/75 |
 | Same output alone and with 8 concurrent requests | Pass, byte-identical at `T=0` and `T=1.0` |
 | Needle retrieval at 118,752 and 459,951 tokens | Pass |
@@ -107,7 +107,6 @@ Honest limits:
 
 - Lossless means original weights and no lossy quantization. It does not mean bit-identical to DeepSeek's reference code. [Quality](docs/quality.md) explains what was checked and the one known difference.
 - Prompts that are prefilled together can round differently from a single cold prefill. Both results are valid. See the [exactness rule](docs/running.md#exactness-rule).
-- Without a GLP vector, cold prefill can also differ from v0.7.9 at layer 20 (rounding). See the [changelog](CHANGELOG.md#prefill).
 
 ## 🧱 Verified stack
 

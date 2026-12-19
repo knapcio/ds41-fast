@@ -28,7 +28,7 @@ Prompts that match the official encoder, the OpenAI Responses API, image convers
 
 - **Images (`DS41_PREFIX_XMODAL`, default `1`, with `--vision`):** adding, replacing or removing a screenshot no longer discards the cached text before it. Reuse ends before the first image that differs, and at the first 16K cold chunk that holds an image in only one of the two prompts. Image conversations are cached like text.
 - **Image feature cache (`DS41_VISION_CACHE_MIB`, default `256`):** a repeated image skips decoding and the encoder. It only uses memory above a reserve and shrinks under pressure. See [vision.md](docs/vision.md#prefix-reuse-and-feature-cache).
-- **NVMe tier (`DS41_NVME_KV`, default `0`, experimental):** idle conversations are stored in a private file on each node and read back after an eviction or a clean restart. **They are written unencrypted.** Every byte is checked against a checksum and all ranks must agree. Image conversations are not stored. Not yet validated on four nodes. See [running.md](docs/running.md#nvme-tier-optional).
+- **NVMe tier (`DS41_NVME_KV`, default `0`, experimental):** idle conversations are stored in a private file on each node and read back after an eviction or a clean restart. **They are written unencrypted.** Every byte is checked against a checksum and all ranks must agree. Image conversations are not stored. Validated on four nodes: the qualification passed (23 state comparisons against a cold reference). See [running.md](docs/running.md#nvme-tier-optional).
 
 ### Concurrent Decode
 
@@ -78,7 +78,7 @@ Ideas and prior work, reimplemented here: **MiaAI-Lab** (early publication, requ
 
 ### Documentation
 
-The README long-context, sparkDash decode, prefix-caching and prefix-resume tables were re-measured on v0.8.0; the other tables are v0.7.9 measurements. The v0.8.0 four-node qualification re-measured speed and prefill against v0.7.9: single-stream and concurrency stayed within the A/A spread, and cold prefill on real text was faster (with GLP +6.0 to +7.3%, without GLP +1.5 to +1.7%). The `exact`, `speed`, `public` and `prefill` gate parts passed on build r18 (7cd8ac8) with zero numerical faults in every candidate arm. `nvme` also passed (23 state comparisons).
+The README long-context, sparkDash decode, prefix-caching, prefix-resume and RealMark quick tables, and the `qeval` result, were re-measured on v0.8.0. The speedbench quick, sparkDash prefill and remaining quality rows are still v0.7.9 measurements. The sparkDash 1-stream row is the median of 10 runs on v0.8.0. The v0.8.0 four-node qualification re-measured speed and prefill against v0.7.9: single-stream and concurrency stayed within the A/A spread, and cold prefill on real text was faster (with GLP +6.0 to +7.3%, without GLP +1.5 to +1.7%). The `exact`, `speed`, `public` and `prefill` gate parts passed on build r18 (7cd8ac8) with zero numerical faults in every candidate arm. The NVMe tier (experimental, default off) passed on four nodes (23 state comparisons against a cold reference).
 
 ## v0.7.9 — 2026-12-18
 
