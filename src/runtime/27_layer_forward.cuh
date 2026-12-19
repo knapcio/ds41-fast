@@ -465,7 +465,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                     p21b_mhc_on, M_mhc, H, p21b_hilo_s1 != nullptr,
                     lw.attn_norm.dtype == ds41::pack::DTYPE_BF16)) {
                 const int g = ds41::prefill_p21b::mhc_p21b_grid(M_mhc, sm_count_, need_x_norm);
-                rt_mhc_p21b_128t_kernel<2><<<g, 128, 0, stream_>>>(
+                launch_mhc_p21b<2>(g, stream_,
                     h4_a_sp, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                     pm_a_sp, p21b_hilo_s1,
                     lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
@@ -1034,7 +1034,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                 float* const next_comb_sp = sp_cyclic4
                                     ? (d_hc_comb_ + static_cast<size_t>(next_bank) * c4_hc_bank_stride * 16u)
                                     : comb_sp;
-                                rt_mhc_p21b_128t_kernel<1><<<g, 128, 0, stream_>>>(
+                                launch_mhc_p21b<1>(g, stream_,
                                     h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
                                     d_sub_out_band_bf16_, ffn_post_sp, ffn_comb_sp,
                                     pm_a_sp_q, p21b_hilo_s3,

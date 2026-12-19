@@ -5657,6 +5657,13 @@ private:
             (num_chunks >= 2u) &&
             (!ring_proxy_.direct_mr_active() || first_chunk_bytes > ring_pairwise_min_bytes_);
 
+        // Several loads in flight per thread for bulk payloads. Copies the same bytes, so ranks
+        // need not agree on it.
+        auto wide_copy_ok = [&](size_t cnt) {
+            return d_ds != nullptr && cnt >= 65536u && ((cnt | quarter_bytes | slot_cap_bytes |
+                reinterpret_cast<uintptr_t>(d_in_u8) | reinterpret_cast<uintptr_t>(d_out_u8)) & 15u) == 0u &&
+                ds41::comm::ring_wide_copy_mode() > 0;
+        };
         auto launch_stage_signal = [&](size_t ci) {
             const size_t off = ci * slot_cap_bytes;
             const size_t cnt = std::min(slot_cap_bytes, quarter_bytes - off);
@@ -5667,8 +5674,13 @@ private:
                 ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                     d_ctrl, d_ds);
             }
-            ds41::comm::ds41_ring_stage_tx_bytes_kernel<<<stage_blocks, 256, 0, stream>>>(
-                d_ctrl, d_in_u8 + off, static_cast<uint64_t>(cnt), d_ds);
+            if (wide_copy_ok(cnt)) {
+                ds41::comm::ds41_ring_stage_tx_bytes_wide_kernel<<<stage_blocks, 256, 0, stream>>>(
+                    d_in_u8 + off, static_cast<uint64_t>(cnt), d_ds);
+            } else {
+                ds41::comm::ds41_ring_stage_tx_bytes_kernel<<<stage_blocks, 256, 0, stream>>>(
+                    d_ctrl, d_in_u8 + off, static_cast<uint64_t>(cnt), d_ds);
+            }
             ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
                 d_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BYTES_1HOP,
                 static_cast<uint64_t>(cnt), 1u, flags, d_ds);
@@ -5676,6 +5688,24 @@ private:
         auto launch_wait_unpack = [&](size_t ci, uint64_t seq_lag) {
             const size_t off = ci * slot_cap_bytes;
             const size_t cnt = std::min(slot_cap_bytes, quarter_bytes - off);
+            const bool wide = wide_copy_ok(cnt);
+            auto unpack_wide = [&](int first, int last, unsigned int blocks) {
+                ds41::comm::ds41_ring_unpack_allgather_bytes_wide_kernel<<<blocks, 256, 0, stream>>>(
+                    d_out_u8, static_cast<uint64_t>(cnt), static_cast<uint64_t>(quarter_bytes),
+                    static_cast<uint64_t>(off), seq_lag, first, last, d_ds);
+            };
+            // Pairwise phases land one peer at a time (peer index k is phase k).
+            if (wide && skip_self != 0u && ds41::comm::ring_wide_copy_mode() >= 2 &&
+                ring_proxy_.direct_mr_active() && cnt > ring_pairwise_min_bytes_) {
+                const unsigned int blocks = static_cast<unsigned int>(
+                    std::min<size_t>(block_cap, std::max<size_t>(1u, ((cnt >> 4) + 255u) / 256u)));
+                for (int k = 0; k < 3; ++k) {
+                    ds41::comm::ds41_ring_wait_one_peer_kernel<<<1, 32, 0, stream>>>(
+                        d_ctrl, static_cast<uint64_t>(cnt), k, 40000000u, seq_lag, d_ds);
+                    unpack_wide(k, k + 1, blocks);
+                }
+                return;
+            }
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(cnt), 40000000u, seq_lag, d_ds);
             const size_t unpack_work =
@@ -5684,6 +5714,10 @@ private:
                     : (num_unpack_ranks * cnt);
             const unsigned int unpack_blocks = static_cast<unsigned int>(
                 std::min<size_t>(block_cap, std::max<size_t>(1u, (unpack_work + 255u) / 256u)));
+            if (wide) {
+                unpack_wide(0, skip_self != 0u ? 3 : 4, unpack_blocks);
+                return;
+            }
             ds41::comm::ds41_ring_unpack_allgather_bytes_kernel<<<unpack_blocks, 256, 0, stream>>>(
                 d_ctrl, d_out_u8,
                 static_cast<uint64_t>(cnt),

@@ -6,6 +6,9 @@
 // Design:
 //   - 0.00 ms overhead when `DS41_PP_PROFILE` is unset or `0` (not even a
 //     single cudaEvent is allocated or recorded).
+//   - `3` adds one timeline line per layer: every span as stage@start+duration, in us from
+//     the first span, with `c:` marking comm-stream spans. Gaps between spans are the
+//     unaccounted time.
 //   - When `DS41_PP_PROFILE=1` (summary) or `2` (summary + per-layer):
 //     records non-blocking `cudaEventRecord` pairs on `stream_` and
 //     `comm_stream_` with ZERO mid-loop `cudaStreamSynchronize`, preserving
@@ -296,6 +299,20 @@ public:
                         a[static_cast<size_t>(Stage::kW2Staged)] + a[static_cast<size_t>(Stage::kW2Codec)],
                     wt,
                     a[static_cast<size_t>(Stage::kCommW2Rs)]);
+            }
+        }
+        if (level_ >= 3) {
+            for (int li = 0; li < n_layers; ++li) {
+                std::fprintf(stderr, "[ds41_pp_tl] rank=%d M=%d L=%d", g.rank, g.M, g.start_layer + li);
+                for (const Span& sp : spans_) {
+                    if (sp.layer != g.start_layer + li) continue;
+                    float at = 0.0f, dur = 0.0f;
+                    if (cudaEventElapsedTime(&at, spans_[0].ev0, sp.ev0) != cudaSuccess ||
+                        cudaEventElapsedTime(&dur, sp.ev0, sp.ev1) != cudaSuccess) continue;
+                    std::fprintf(stderr, " %s%s@%.0f+%.0f", sp.stage >= Stage::kCommKvAg ? "c:" : "",
+                                 stage_name(sp.stage), at * 1000.0f, dur * 1000.0f);
+                }
+                std::fprintf(stderr, "\n");
             }
         }
         std::fflush(stderr);

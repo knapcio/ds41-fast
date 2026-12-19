@@ -61,6 +61,12 @@ inline bool env_prefill_mhc_p21b() noexcept {
     return s_on;
 }
 
+// Read-ahead and FP64-light variant of the P21B kernel. Same output bits.
+inline bool env_prefill_mhc_pipe() noexcept {
+    static const bool s_on = parse_p21b_flag(std::getenv("DS41_PREFILL_MHC_PIPE"), true);
+    return s_on;
+}
+
 inline bool env_prefill_zero_unpack() noexcept {
     static const bool s_on = parse_p21b_flag(std::getenv("DS41_PREFILL_ZERO_UNPACK"), true);
     return s_on;
@@ -168,6 +174,18 @@ __global__ void rt_mhc_presplit_hc_fn_f32_p21b_kernel(
     }
 }
 
+// Exact float -> double through integer registers, keeping the 1/64-rate FP64 pipe for the
+// arithmetic that needs it. Subnormals take the hardware conversion.
+__device__ __forceinline__ double dev_f32_to_f64_bits(float f) {
+    const uint32_t u = __float_as_uint(f), mag = u & 0x7fffffffu;
+    if (__builtin_expect(mag - 0x00800000u >= 0x7f000000u, 0)) { // zero, subnormal, inf, nan
+        if (mag == 0u) return __hiloint2double(static_cast<int>(u), 0);
+        return static_cast<double>(f);
+    }
+    return __hiloint2double(
+        static_cast<int>((u & 0x80000000u) | ((mag >> 3) + 0x38000000u)), static_cast<int>(u << 29));
+}
+
 // Exact 0-ULP Warp-16 Sinkhorn-20 matching `rt_mhc_split_sinkhorn_kernel` bit-for-bit.
 __device__ __forceinline__ void dev_p21b_sinkhorn_hw16(
     int gm, int sl, const float* __restrict__ mx24,
@@ -251,7 +269,9 @@ __device__ __forceinline__ void dev_p21b_discard_l2_128b(void* ptr) {
 //   - Fused Warp-16 Sinkhorn-20 in dead `smA_u4` (0-ULP bit-exact, zero separate kernel launch!).
 //   - 100% 0-ULP bit-exact and 100% BINV=1!
 // ============================================================================
-template <int MODE, bool DEFER_FFN_NORM = false>
+// PIPE (DS41_PREFILL_MHC_PIPE): same arithmetic in the same order. Row loads for block d+1 are
+// issued before block d is processed, and FP32 -> FP64 conversions use integer registers.
+template <int MODE, bool DEFER_FFN_NORM = false, bool PIPE = false>
 __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
     __nv_bfloat16* h4_inout,                         // [M, 4, H] (read-only in MODE 0/2; in-place RW in MODE 1)
     const __nv_bfloat16* __restrict__ attn_sub_bf16, // [M, H] (MODE 0/1)
@@ -380,6 +400,38 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
         double sq_h4_acc = 0.0;
         double sq_x_acc  = 0.0;
 
+        struct RowIn { uint4 h[4], attn, ffn; };
+        auto load_row = [&](int blk) {
+            const int col = (blk << 6) + c8 * 8;
+            RowIn in;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                in.h[r] = dev_ld_u4_pol(reinterpret_cast<const uint4*>(h4_inout + h4_base_u + r * H + col), ef);
+            if constexpr (MODE != 2)
+                in.attn = dev_ld_u4_pol(reinterpret_cast<const uint4*>(attn_sub_bf16 + x_base_u + col), ef);
+            if constexpr (MODE == 1) {
+                size_t sub_off;
+                if (ffn_band_cols > 0) {
+                    const int b = (ffn_band_cols == (H >> 1))
+                        ? ((col >= ffn_band_cols) ? 1 : 0)
+                        : (col / ffn_band_cols);
+                    const int lb = col - b * ffn_band_cols;
+                    const int fm = (ffn_band_row_stride > 0) ? ffn_band_row_stride : M;
+                    sub_off = (static_cast<size_t>(b) * static_cast<size_t>(fm) + static_cast<size_t>(gm_u))
+                            * static_cast<size_t>(ffn_band_cols) + static_cast<size_t>(lb);
+                } else {
+                    sub_off = x_base_u + col;
+                }
+                in.ffn = dev_ld_u4_pol(reinterpret_cast<const uint4*>(ffn_sub_bf16 + sub_off), ef);
+            }
+            return in;
+        };
+        auto to_f64 = [](float f) { return PIPE ? dev_f32_to_f64_bits(f) : static_cast<double>(f); };
+        RowIn ahead;
+        if constexpr (PIPE) {
+            if (gm_u < M) ahead = load_row(0);
+        }
+
         for (int d_blk = 0; d_blk < n_blks; ++d_blk) {
             const uint4* w_blk = hc_fn_hilo + static_cast<size_t>(d_blk) * 2304u;
             #pragma unroll
@@ -390,10 +442,11 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
 
             const int col = (d_blk << 6) + c8 * 8;
             if (gm_u < M) {
-                const uint4 v0 = dev_ld_u4_pol(reinterpret_cast<const uint4*>(h4_inout + h4_base_u + 0 * H + col), ef);
-                const uint4 v1 = dev_ld_u4_pol(reinterpret_cast<const uint4*>(h4_inout + h4_base_u + 1 * H + col), ef);
-                const uint4 v2 = dev_ld_u4_pol(reinterpret_cast<const uint4*>(h4_inout + h4_base_u + 2 * H + col), ef);
-                const uint4 v3 = dev_ld_u4_pol(reinterpret_cast<const uint4*>(h4_inout + h4_base_u + 3 * H + col), ef);
+                const RowIn in = PIPE ? ahead : load_row(d_blk);
+                if constexpr (PIPE) {
+                    if (d_blk + 1 < n_blks) ahead = load_row(d_blk + 1);
+                }
+                const uint4 v0 = in.h[0], v1 = in.h[1], v2 = in.h[2], v3 = in.h[3];
 
                 if constexpr (MODE == 2) {
                     const uint4 vv[4] = {v0, v1, v2, v3};
@@ -428,7 +481,8 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
                             }
                         }
                     }
-                    sq_h4_acc += (static_cast<double>(sq_h4_hi) + static_cast<double>(sq_h4_lo)) + sq_h4_ext;
+                    if (PIPE && sq_h4_ext == 0.0) sq_h4_acc += to_f64(sq_h4_hi) + to_f64(sq_h4_lo); // x + 0.0 == x
+                    else sq_h4_acc += (to_f64(sq_h4_hi) + to_f64(sq_h4_lo)) + sq_h4_ext;
                     uint32_t xw[4];
                     float2 xbf[4];
                     uint32_t x_bad = 0u;
@@ -446,7 +500,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
                             dev_twosum_f32(shi, slo, xbf[k].x * xbf[k].x);
                             dev_twosum_f32(shi, slo, xbf[k].y * xbf[k].y);
                         }
-                        sq_x_acc += static_cast<double>(shi) + static_cast<double>(slo);
+                        sq_x_acc += to_f64(shi) + to_f64(slo);
                     } else {
                         double sx = 0.0;
                         #pragma unroll
@@ -459,23 +513,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
                     dev_st_u4_pol(reinterpret_cast<uint4*>(x_tmp_ptr + x_tmp_base_u + col),
                                   make_uint4(xw[0], xw[1], xw[2], xw[3]), el);
                 } else {
-                    const uint4 av = dev_ld_u4_pol(reinterpret_cast<const uint4*>(attn_sub_bf16 + x_base_u + col), ef);
-                    uint4 sv = make_uint4(0u, 0u, 0u, 0u);
-                    if constexpr (MODE == 1) {
-                        size_t sub_off;
-                        if (ffn_band_cols > 0) {
-                            const int b = (ffn_band_cols == (H >> 1))
-                                ? ((col >= ffn_band_cols) ? 1 : 0)
-                                : (col / ffn_band_cols);
-                            const int lb = col - b * ffn_band_cols;
-                            const int fm = (ffn_band_row_stride > 0) ? ffn_band_row_stride : M;
-                            sub_off = (static_cast<size_t>(b) * static_cast<size_t>(fm) + static_cast<size_t>(gm_u))
-                                    * static_cast<size_t>(ffn_band_cols) + static_cast<size_t>(lb);
-                        } else {
-                            sub_off = x_base_u + col;
-                        }
-                        sv = dev_ld_u4_pol(reinterpret_cast<const uint4*>(ffn_sub_bf16 + sub_off), ef);
-                    }
+                    const uint4 av = in.attn, sv = in.ffn;
                     const uint32_t a0[4] = {v0.x, v0.y, v0.z, v0.w};
                     const uint32_t a1[4] = {v1.x, v1.y, v1.z, v1.w};
                     const uint32_t a2[4] = {v2.x, v2.y, v2.z, v2.w};
@@ -565,7 +603,8 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
                         }
                         smA_u4[r][row_u][row_swz_u] = out_u4;
                     }
-                    sq_h4_acc += (static_cast<double>(sq_h4_hi) + static_cast<double>(sq_h4_lo)) + sq_h4_ext;
+                    if (PIPE && sq_h4_ext == 0.0) sq_h4_acc += to_f64(sq_h4_hi) + to_f64(sq_h4_lo); // x + 0.0 == x
+                    else sq_h4_acc += (to_f64(sq_h4_hi) + to_f64(sq_h4_lo)) + sq_h4_ext;
 
                     uint32_t xw[4];
                     float2 xbf[4];
@@ -584,7 +623,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
                             dev_twosum_f32(shi, slo, xbf[k].x * xbf[k].x);
                             dev_twosum_f32(shi, slo, xbf[k].y * xbf[k].y);
                         }
-                        sq_x_acc += static_cast<double>(shi) + static_cast<double>(slo);
+                        sq_x_acc += to_f64(shi) + to_f64(slo);
                     } else {
                         double sx = 0.0;
                         #pragma unroll
@@ -774,6 +813,15 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
         }
         __syncthreads();
     }
+}
+
+// Every P21B launch goes through here, so one switch selects the variant for all paths.
+template <int MODE, bool DEFER_FFN_NORM = false, class... Args>
+inline void launch_mhc_p21b(int grid, cudaStream_t stream, Args... args) {
+    if (ds41::prefill_p21b::env_prefill_mhc_pipe())
+        rt_mhc_p21b_128t_kernel<MODE, DEFER_FFN_NORM, true><<<grid, 128, 0, stream>>>(args...);
+    else
+        rt_mhc_p21b_128t_kernel<MODE, DEFER_FFN_NORM, false><<<grid, 128, 0, stream>>>(args...);
 }
 
 #endif // defined(__CUDACC__) && defined(DS41_PREFILL_MHC_P21B_DEFINE_KERNELS)

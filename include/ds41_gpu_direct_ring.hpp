@@ -14,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <algorithm>
 #include <vector>
 
 #ifdef __CUDACC__
@@ -4412,6 +4413,130 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_kernel(
 
     ds41_ring_unpack_allgather_bf16_body(
         slot, static_cast<int>(ctrl->self_rank), out_bf16, elem_count, rank_stride, rows, cols_per_rank);
+}
+
+// Wide byte copies for the bulk ALLGATHER_BYTES_1HOP path (DS41_RING_WIDE_COPY, default on).
+// The narrow kernels below keep one 16-byte load in flight per thread, so 8 comm-stream CTAs
+// top out near 8 * 256 * 16 B / 1.3 us = 25 GB/s. These issue WIDE loads per thread before the
+// first store. Same bytes, same addresses, same loads (__ldcv from RX slots); only the order in
+// which independent 16-byte words move is different.
+inline constexpr int kRingWideCopyLoads = 8;
+
+// 0: narrow kernels. 1: wide copies. 2 (default): wide copies, and each peer's rows are unpacked
+// as soon as that peer's RX flags land, while the remaining pairwise phases are on the wire.
+inline int ring_wide_copy_mode() noexcept {
+    static const int mode = [] {
+        const char* v = std::getenv("DS41_RING_WIDE_COPY");
+        return (!v || v[0] == '\0') ? 2 : std::max(0, std::min(2, std::atoi(v)));
+    }();
+    return mode;
+}
+
+// Both pointers 16-byte aligned. Blocks take WIDE * blockDim vectors at a time.
+template <bool VOLATILE_SRC, int WIDE = kRingWideCopyLoads>
+__device__ __forceinline__ void ds41_ring_copy_vec16_wide(
+    uint4* __restrict__ dst, const uint4* __restrict__ src, uint64_t vec_n
+) {
+    const uint64_t unit = static_cast<uint64_t>(blockDim.x) * WIDE;
+    for (uint64_t base = blockIdx.x * unit; base < vec_n; base += gridDim.x * unit) {
+        uint4 v[WIDE];
+        #pragma unroll
+        for (int j = 0; j < WIDE; ++j) {
+            const uint64_t i = base + static_cast<uint64_t>(j) * blockDim.x + threadIdx.x;
+            if (i < vec_n) v[j] = VOLATILE_SRC ? __ldcv(src + i) : __ldcg(src + i);
+        }
+        #pragma unroll
+        for (int j = 0; j < WIDE; ++j) {
+            const uint64_t i = base + static_cast<uint64_t>(j) * blockDim.x + threadIdx.x;
+            if (i < vec_n) __stcg(dst + i, v[j]);
+        }
+    }
+}
+
+// 16-byte aligned source, slot and size only (the launcher checks), HBM ring state only.
+static __global__ void ds41_ring_stage_tx_bytes_wide_kernel(
+    const uint8_t* __restrict__ src_bytes,
+    uint64_t byte_count,
+    const GpuRingDevState* __restrict__ ds
+) {
+    if (ds->fault_cached != 0u) return;
+    const uint32_t sidx = ring_slot_index(ds->gpu_seq_counter + 1ull, ds->initial_seq);
+    ds41_ring_copy_vec16_wide<false>(
+        reinterpret_cast<uint4*>(ds->tx_buf[sidx]),
+        reinterpret_cast<const uint4*>(src_bytes), byte_count >> 4);
+}
+
+// Peers [first, last) in ring_peer_index order; index 3 is this rank's own TX slot.
+static __global__ void ds41_ring_unpack_allgather_bytes_wide_kernel(
+    uint8_t* __restrict__ out_full,
+    uint64_t chunk_bytes,
+    uint64_t rank_stride,
+    uint64_t chunk_off,
+    uint64_t seq_lag,
+    int first,
+    int last,
+    const GpuRingDevState* __restrict__ ds
+) {
+    if (ds->fault_cached != 0u) return;
+    const uint32_t sidx = ring_slot_index(ds->gpu_seq_counter - seq_lag, ds->initial_seq);
+    const int self = static_cast<int>(ds->self_rank);
+    #pragma unroll 1
+    for (int k = first; k < last; ++k) {
+        const int r = (k < 3) ? ring_peer_rank(self, k) : self;
+        const uint8_t* src = (k < 3) ? ds->rx_buf[sidx][k] : ds->tx_buf[sidx];
+        ds41_ring_copy_vec16_wide<true>(
+            reinterpret_cast<uint4*>(out_full + static_cast<uint64_t>(r) * rank_stride + chunk_off),
+            reinterpret_cast<const uint4*>(src), chunk_bytes >> 4);
+    }
+}
+
+// Waits for one peer's RX flags (both rails when the payload is split). One warp. A fault or a
+// timeout latches exactly as in ds41_ring_wait_peer_flags_1thread_kernel, so later stages skip.
+static __global__ void ds41_ring_wait_one_peer_kernel(
+    GpuDirectRingControl* __restrict__ ctrl,
+    uint64_t wire_bytes_per_peer,
+    int peer_idx,
+    uint32_t max_spin_iters,
+    uint64_t seq_lag,
+    GpuRingDevState* __restrict__ ds
+) {
+    const unsigned lane = threadIdx.x;
+    if (blockIdx.x != 0 || lane >= 32u || ds->fault_cached != 0u) return;
+    if (lane == 0u) ds41_ring_ensure_ds_cfg(ctrl, ds);
+    __syncwarp(0xFFFFFFFFu);
+    const uint64_t seq = ds->gpu_seq_counter - seq_lag;
+    const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
+    GpuDirectRingSlot* slot = &ctrl->slots[sidx];
+    bool ok = true;
+    if (ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, wire_bytes_per_peer)) {
+        const bool dual = ring_use_dual_rail(
+            static_cast<size_t>(wire_bytes_per_peer), ds->slot_flags[sidx],
+            ds->rsbal_enabled != 0u, static_cast<size_t>(ds->rsbal_min_bytes));
+        const uint64_t* flag = (lane == 0u || (lane == 1u && dual)) ? &slot->peer_rx_flag[peer_idx][lane].seq : nullptr;
+        int ready = flag == nullptr;
+        for (uint32_t spins = 0u;; ++spins) {
+            if (!ready) ready = ring_seq_reached(ds41_ld_acq_sys_u64(flag), seq);
+            const int fault = (lane == 7u && (spins & 15u) == 0u) ? ds41_ring_load_fault_device(ctrl) != 0u : 0;
+            const unsigned pending = __ballot_sync(0xFFFFFFFFu, !ready || fault);
+            if (pending & (1u << 7)) { ok = false; break; }
+            if (!pending) break;
+            if (spins + 1u >= max_spin_iters) {
+                if (lane == 0u) {
+                    atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), static_cast<unsigned int>(kRingStatusTimeout));
+                    __threadfence_system();
+                }
+                __syncwarp(0xFFFFFFFFu);
+                ok = false;
+                break;
+            }
+            __nanosleep(spins < 4096u ? 16u : spins < 16384u ? 256u : 1024u);
+        }
+    } else {
+        int done = 0;
+        if (lane == 0u) done = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+        ok = __shfl_sync(0xFFFFFFFFu, done, 0) != 0;
+    }
+    if (!ok && lane == 0u) ds->fault_cached = 1u;
 }
 
 // Pass 9B/11C: Graph-capturable multi-CTA raw byte TX staging kernel (`ALLGATHER_BYTES_1HOP`):

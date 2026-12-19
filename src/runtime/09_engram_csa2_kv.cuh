@@ -4,6 +4,139 @@
 #endif
 #include "ds41_engram_gate.cuh"
 
+// Same result bits as rt_engram_gate_add_kernel. BF16 gate weights only (the launcher checks).
+//   - hv*kv and qw*kw have at most 16 significant bits, so they are exact in FP32 inside the
+//     exponent window checked below, and hv*(qw*kw)*kv is exact in FP64 either way. Each sum
+//     therefore takes the identical single rounding per element, in the identical order:
+//     thread t adds elements t, t+256, ... and the shared tree folds 256 partials as before.
+//   - 3 FP64 operations per element instead of 10; rows move through shared memory as uint4.
+__global__ void rt_engram_gate_add_prefill_kernel(
+    __nv_bfloat16* __restrict__ h4,
+    const __nv_bfloat16* __restrict__ kv_25600,
+    const __nv_bfloat16* __restrict__ q_weight, bool q_is_4stream,
+    const __nv_bfloat16* __restrict__ k_weight, bool k_is_4stream,
+    int M, float eps,
+    const int32_t* __restrict__ kv_row_map = nullptr,
+    const uint8_t* __restrict__ row_image_mask = nullptr
+) {
+    constexpr int H = kHiddenSize, VEC = H / 8; // 640 uint4 per row
+    const int s = static_cast<int>(blockIdx.x), m = static_cast<int>(blockIdx.y);
+    if (m >= M || s >= kHcMult) return;
+    if (row_image_mask != nullptr && row_image_mask[m] != 0u) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int kv_m = (kv_row_map != nullptr) ? __ldg(kv_row_map + m) : m;
+    const uint64_t ef = dev_evict_first_pol();
+
+    uint4* hs = reinterpret_cast<uint4*>(h4 + (static_cast<size_t>(m) * kHcMult + s) * H);
+    const __nv_bfloat16* kvr = kv_25600 + static_cast<size_t>(kv_m) * kEngramKvOutDim;
+    const uint4* ks  = reinterpret_cast<const uint4*>(kvr + static_cast<size_t>(s) * H);
+    const uint4* val = reinterpret_cast<const uint4*>(kvr + static_cast<size_t>(kHcMult) * H);
+    const uint4* qw4 = reinterpret_cast<const uint4*>(q_weight + (q_is_4stream ? static_cast<size_t>(s) * H : 0u));
+    const uint4* kw4 = reinterpret_cast<const uint4*>(k_weight + (k_is_4stream ? static_cast<size_t>(s) * H : 0u));
+
+    __shared__ uint4 sm_hs[VEC], sm_ks[VEC], sm_qw[VEC], sm_kw[VEC];
+    __shared__ double sm_h[256], sm_k[256], sm_d[256];
+    #pragma unroll
+    for (int i = 0; i < (VEC + 255) / 256; ++i) {
+        const int v = i * 256 + tid;
+        if (v < VEC) {
+            sm_hs[v] = dev_ld_u4_pol(hs + v, ef);
+            sm_ks[v] = dev_ld_u4_pol(ks + v, ef);
+            sm_qw[v] = __ldg(qw4 + v);
+            sm_kw[v] = __ldg(kw4 + v);
+        }
+    }
+    __syncthreads();
+
+    const __nv_bfloat16* xh = reinterpret_cast<const __nv_bfloat16*>(sm_hs);
+    const __nv_bfloat16* xk = reinterpret_cast<const __nv_bfloat16*>(sm_ks);
+    const __nv_bfloat16* xq = reinterpret_cast<const __nv_bfloat16*>(sm_qw);
+    const __nv_bfloat16* xw = reinterpret_cast<const __nv_bfloat16*>(sm_kw);
+    // Zero, or 2^-62 <= |x| < 2^63: products of two stay normal and finite in FP32.
+    auto window = [](float f) {
+        const uint32_t a = __float_as_uint(f) & 0x7fffffffu;
+        return a == 0u || (a - 0x20800000u) < 0x3e800000u;
+    };
+    double h_sq = 0.0, k_sq = 0.0, dot = 0.0;
+    #pragma unroll 4
+    for (int d = tid; d < H; d += 256) {
+        const float hv = __bfloat162float(xh[d]), kv = __bfloat162float(xk[d]);
+        const float qw = __bfloat162float(xq[d]), kw = __bfloat162float(xw[d]);
+        const double hd = dev_f32_to_f64_bits(hv), kd = dev_f32_to_f64_bits(kv);
+        h_sq = fma(hd, hd, h_sq);
+        k_sq = fma(kd, kd, k_sq);
+        if (__builtin_expect(window(hv) && window(kv) && window(qw) && window(kw), 1)) {
+            dot = fma(dev_f32_to_f64_bits(hv * kv), dev_f32_to_f64_bits(qw * kw), dot);
+        } else {
+            dot = fma(hd * (dev_f32_to_f64_bits(qw) * dev_f32_to_f64_bits(kw)), kd, dot);
+        }
+    }
+    sm_h[tid] = h_sq; sm_k[tid] = k_sq; sm_d[tid] = dot;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) {
+            sm_h[tid] += sm_h[tid + st];
+            sm_k[tid] += sm_k[tid + st];
+            sm_d[tid] += sm_d[tid + st];
+        }
+        __syncthreads();
+    }
+    __shared__ float sm_gate;
+    if (tid == 0) {
+        const double rstd = (1.0 / sqrt(sm_h[0] / static_cast<double>(H) + static_cast<double>(eps)))
+                          * (1.0 / sqrt(sm_k[0] / static_cast<double>(H) + static_cast<double>(eps)));
+        const double d_scaled = sm_d[0] * rstd / sqrt(static_cast<double>(H));
+        const float mag = sqrtf(fmaxf(fabsf(static_cast<float>(d_scaled)), 1e-6f));
+        sm_gate = 1.0f / (1.0f + expf(-((d_scaled < 0.0) ? -mag : mag)));
+    }
+    __syncthreads();
+    const float gate = sm_gate;
+    #pragma unroll
+    for (int i = 0; i < (VEC + 255) / 256; ++i) {
+        const int v = i * 256 + tid;
+        if (v >= VEC) continue;
+        const uint4 h = sm_hs[v], a = dev_ld_u4_pol(val + v, ef);
+        const uint32_t hw[4] = {h.x, h.y, h.z, h.w}, aw[4] = {a.x, a.y, a.z, a.w};
+        uint32_t o[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 hf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hw[k]));
+            const float2 vf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&aw[k]));
+            const __nv_bfloat162 r = __floats2bfloat162_rn(hf.x + gate * vf.x, hf.y + gate * vf.y);
+            o[k] = *reinterpret_cast<const uint32_t*>(&r);
+        }
+        dev_st_u4_pol(hs + v, make_uint4(o[0], o[1], o[2], o[3]), ef);
+    }
+}
+
+// Runs the fast kernel when its layout conditions hold (DS41_ENGRAM_GATE_PREFILL, default on).
+inline bool env_engram_gate_prefill() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("DS41_ENGRAM_GATE_PREFILL");
+        return !v || v[0] != '0';
+    }();
+    return on;
+}
+
+inline void launch_engram_gate_add(
+    __nv_bfloat16* h4, const __nv_bfloat16* kv, const void* qw, uint32_t q_dtype, bool q_is_4,
+    const void* kw, uint32_t k_dtype, bool k_is_4, int M, const int32_t* row_map,
+    const uint8_t* image_mask, cudaStream_t stream
+) {
+    const bool fast = env_engram_gate_prefill() &&
+        q_dtype == ds41::pack::DTYPE_BF16 && k_dtype == ds41::pack::DTYPE_BF16 &&
+        ((reinterpret_cast<uintptr_t>(h4) | reinterpret_cast<uintptr_t>(kv) |
+          reinterpret_cast<uintptr_t>(qw) | reinterpret_cast<uintptr_t>(kw)) & 15u) == 0u;
+    if (fast) {
+        rt_engram_gate_add_prefill_kernel<<<dim3(kHcMult, M), 256, 0, stream>>>(
+            h4, kv, static_cast<const __nv_bfloat16*>(qw), q_is_4,
+            static_cast<const __nv_bfloat16*>(kw), k_is_4, M, kRmsNormEps, row_map, image_mask);
+    } else {
+        rt_engram_gate_add_kernel<<<dim3(kHcMult, M), 256, 0, stream>>>(
+            h4, kv, qw, q_dtype, q_is_4, kw, k_dtype, k_is_4, M, kHiddenSize, kRmsNormEps, row_map, image_mask);
+    }
+}
+
 // ============================================================================
 // 6. CSA2 KV Cache Update, 2:1 Softmax Pooling, Sparse Indexer, & FlashAttn
 // ============================================================================
