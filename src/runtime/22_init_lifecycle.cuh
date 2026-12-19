@@ -668,6 +668,30 @@ bool Ds41Tp4Runtime::init(
                      ds41::p20bd::env_attn_l2pf_max_m(),
                      ds41::l2pf_windows::recognised(l2pf_env) ? "" : " WARNING: DS41_L2PF_WINDOWS value not recognised, off",
                      cap != cap_env ? " WARNING: DS41_ATTN_L2PF_MB clamped to the 48 us window budget" : "");
+        const char* dspark_l2pf_env = std::getenv("DS41_DSPARK_L2PF_MB");
+        const auto dspark_l2pf_parsed = ds41::l2pf_windows::parse_dspark_wait_mb_strict(dspark_l2pf_env);
+        const int dspark_l2pf_mb = ds41::l2pf_windows::dspark_wait_mb();
+        const bool dspark_fused_eligible =
+            weights_->has_dspark() &&
+            env_dspark_body_opt() &&
+            ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(
+                ds41::dspark_p17f::env_dspark_fast_p17f(), weights_->world_size(),
+                (s_aux_ != nullptr),
+                (ev_dspark_mhc_start_ != nullptr && ev_dspark_mhc_done_ != nullptr),
+                static_cast<bool>(comm_.allreduce_f32_dspark_fused_mhc),
+                /*M_d=*/1, kHiddenSize);
+        const char* dspark_l2pf_state =
+            dspark_l2pf_mb == 0 ? "off"
+            : (!env_ring_wait_l2pf() ? "OFF: DS41_RING_WAIT_L2PF=0"
+               : (!dspark_fused_eligible ? "OFF: DSpark fused ring path inactive"
+                  : "configured"));
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_L2PF_MB=%d (dspark wait L2PF %s; max_m %d)%s\n",
+                     weights_->rank(), dspark_l2pf_mb,
+                     dspark_l2pf_state,
+                     ds41::l2pf_windows::kDsparkWaitMaxM,
+                     dspark_l2pf_parsed.ok
+                         ? ""
+                         : " WARNING: DS41_DSPARK_L2PF_MB value not recognised, off");
     }
     if (!init_early_work(err_out)) {
         destroy();

@@ -99,6 +99,7 @@ std::vector<Row> table() {
         {"DS41_MHC_BEHIND_AR", "1", kOn, [] { return b(ds41::mhc_behind_ar::env_mhc_behind_ar()); }},
         {"DS41_MHC_SIDE_STREAM", "1", kOn, [] { return n(static_cast<int>(ds41::mhc_behind_ar::env_mhc_side_stream())); }},
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
+        {"DS41_DSPARK_L2PF_MB", "2", kValue, [] { return n(ds41::l2pf_windows::dspark_wait_mb()); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask()); }},
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},

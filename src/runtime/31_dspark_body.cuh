@@ -2,6 +2,7 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/31_dspark_body.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+#include "ds41_l2pf_windows.hpp"
 
 namespace {
 thread_local int g_tl_dspark_mtp2_demand_k = 0;
@@ -30,6 +31,14 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     const int M_d = B * blk;
     const int H   = kHiddenSize;
     const int H4  = kHcMult * H;
+    const int dspark_hint_mb = ds41::l2pf_windows::dspark_wait_mb();
+    auto dense_nbytes = [](const DenseTensorView& v) -> size_t {
+        if (v.nbytes) return v.nbytes;
+        if (v.rows <= 0 || v.cols <= 0) return 0u;
+        const size_t item = v.dtype == ds41::pack::DTYPE_F32 ? 4u :
+                            (v.dtype == ds41::pack::DTYPE_BF16 ? 2u : 0u);
+        return item * static_cast<size_t>(v.rows) * static_cast<size_t>(v.cols);
+    };
 
     // Pass 15D: Optimized 3-Layer DSpark Body (Layer-0 Noise-Row Dedup on B+1 rows,
     // 192-CTA Split-8 mHC+Sinkhorn, fused post-update+norm+quant, fused Inv-RoPE+quant,
@@ -632,6 +641,22 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 fp.write_x_pre     = false;
                 fp.direct_mr_already_signaled = attn_dmr_armed;
                 fp.direct_mr_use_rsag         = attn_dmr_rsag;
+                if (dspark_hint_mb > 0 && M_cur <= ds41::l2pf_windows::kDsparkWaitMaxM) {
+                    const size_t gate_bytes = lw.ffn_gate_weight.data ? dense_nbytes(lw.ffn_gate_weight) : 0u;
+                    const bool sw_ok = (!use_p20a_dense_fp4) && lw.shared_w1.valid() &&
+                                       lw.shared_w1.rows > 0 && lw.shared_w1.cols > 0;
+                    const size_t sw_bytes = sw_ok
+                        ? static_cast<size_t>(lw.shared_w1.rows) * static_cast<size_t>(lw.shared_w1.cols) : 0u;
+                    const auto sp = ds41::l2pf_windows::dspark_attn_ar_spans(
+                        dspark_hint_mb, M_cur, R,
+                        lw.ffn_gate_weight.data, gate_bytes,
+                        sw_ok ? lw.shared_w1.weight : nullptr, sw_bytes,
+                        lw.shared_replicated);
+                    fp.l2pf_ptr0   = sp.s0.ptr;
+                    fp.l2pf_bytes0 = sp.s0.bytes;
+                    fp.l2pf_ptr1   = sp.s1.ptr;
+                    fp.l2pf_bytes1 = sp.s1.bytes;
+                }
                 fp.after_stage_cb  = [&](cudaStream_t st) {
                     cudaEventRecord(ev_dspark_mhc_start_, st);
                     cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0);
@@ -751,6 +776,35 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     fp.write_x_pre     = write_x_pre_moe;
                     fp.direct_mr_already_signaled = moe_dmr_armed;
                     fp.direct_mr_use_rsag         = moe_dmr_rsag;
+                    if (dspark_hint_mb > 0 && M_cur <= ds41::l2pf_windows::kDsparkWaitMaxM) {
+                        ds41::l2pf_windows::SpanPair sp{};
+                        if (has_next_layer) {
+                            const DsparkLayerWeights& nl = dsp.layers[m + 1];
+                            const bool next_shard_qkv =
+                                d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr &&
+                                M_d <= sharded_max_m_ &&
+                                ds41::sharded::should_shard_qkv(
+                                    W, M_d, kQLoraRank, kHeadDim,
+                                    static_cast<bool>(comm_.allgather_bf16),
+                                    comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+                            if (!use_p20a_dense_fp4) {
+                                sp = ds41::l2pf_windows::dspark_moe_next_qkv_spans(
+                                    dspark_hint_mb, M_cur, R, next_shard_qkv,
+                                    nl.wq_a.valid() ? nl.wq_a.weight : nullptr, nl.wq_a.rows, nl.wq_a.cols, kQLoraRank,
+                                    nl.wkv.valid()  ? nl.wkv.weight  : nullptr, nl.wkv.rows,  nl.wkv.cols,  kHeadDim);
+                            }
+                        } else if (h_dspark_meta_slab_) {
+                            auto* hs = static_cast<ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+                            sp = ds41::l2pf_windows::dspark_moe_head_spans(
+                                dspark_hint_mb, M_cur,
+                                hs->packed7.draft5, hs->packed7_draft5_bytes,
+                                hs->packed7.tiles, hs->packed7_storage_bytes);
+                        }
+                        fp.l2pf_ptr0   = sp.s0.ptr;
+                        fp.l2pf_bytes0 = sp.s0.bytes;
+                        fp.l2pf_ptr1   = sp.s1.ptr;
+                        fp.l2pf_bytes1 = sp.s1.bytes;
+                    }
                     fp.after_stage_cb  = [&](cudaStream_t st) {
                         cudaEventRecord(ev_dspark_mhc_start_, st);
                         cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0);

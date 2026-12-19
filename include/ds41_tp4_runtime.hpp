@@ -876,6 +876,13 @@ struct Tp4CommHooks {
         bool                 write_x_pre     = false;
         bool                 direct_mr_already_signaled = false; // Pass 20A: wo_b/MoE W2 already wrote TX MR & signaled NIC
         bool                 direct_mr_use_rsag         = false;
+        // Explicit L2 prefetch hints for this DSpark AllReduce only. Passed by the
+        // caller after it chose the fused path: the fallback allreduce must not pick
+        // them up from the shared pending-span state.
+        const void*          l2pf_ptr0   = nullptr;
+        size_t               l2pf_bytes0 = 0;
+        const void*          l2pf_ptr1   = nullptr;
+        size_t               l2pf_bytes1 = 0;
         std::function<void(cudaStream_t)> after_stage_cb;
         std::function<void(cudaStream_t)> after_wait_cb;
     };
@@ -1700,6 +1707,7 @@ public:
     // Tests only: run with a subset of the DS41_EARLY_WORK bits this runtime was initialised with.
     void debug_set_early_work(unsigned m) noexcept { early_mask_ = m & early_init_mask_; staged_seed_.clear(); }
     void debug_invalidate_dspark_graphs() noexcept { invalidate_dspark_full_graphs(); }
+    void debug_dspark_packed_head_span(const void*& ptr, size_t& bytes) const noexcept;
     const ds41::early_work::Stats& early_work_stats() const noexcept { return early_stats_; }
 
     // Pass 28A: Zero-extra-layer Multi-Token Y-Tree Fork Continuation (`L_cont in 1..2`, `B == 1`).

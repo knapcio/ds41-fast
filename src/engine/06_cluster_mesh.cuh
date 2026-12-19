@@ -4464,14 +4464,13 @@ private:
             return false;
         }
 
-        const void*  pf_ptr0   = next_l2_pf_ptr0_;
-        const size_t pf_bytes0 = next_l2_pf_bytes0_;
-        const void*  pf_ptr1   = next_l2_pf_ptr1_;
-        const size_t pf_bytes1 = next_l2_pf_bytes1_;
-        next_l2_pf_ptr0_   = nullptr;
-        next_l2_pf_bytes0_ = 0u;
-        next_l2_pf_ptr1_   = nullptr;
-        next_l2_pf_bytes1_ = 0u;
+        // Only the caller's explicit spans for this call. Nothing is read from
+        // next_l2_pf_* and nothing is armed there: if this call is not taken, a
+        // fallback collective cannot consume spans meant for the fused path.
+        const void*  pf_ptr0   = p.l2pf_ptr0;
+        const size_t pf_bytes0 = p.l2pf_ptr0 ? p.l2pf_bytes0 : 0u;
+        const void*  pf_ptr1   = p.l2pf_ptr1;
+        const size_t pf_bytes1 = p.l2pf_ptr1 ? p.l2pf_bytes1 : 0u;
 
         const bool attach_pf =
             ring_wait_l2pf_enabled_ &&

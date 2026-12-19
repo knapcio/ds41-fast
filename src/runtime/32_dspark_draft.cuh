@@ -476,13 +476,14 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     auto* h_top12_local  = static_cast<ds41::gumbel_top8::RankTop12LseCand*>(h_dspark_step_pack_);
     const int n_ctas = (V_local >= 4096) ? std::min(64, std::max(1, sm_count_)) : std::max(1, (V_local + 255) / 256);
 
-    // Restore once for a raw-only consumer, before any capture. Retire graphs
-    // referring to the old allocation before freeing it.
+    // Restore once for a raw-only consumer, before any capture. Retire both body
+    // graphs (which capture final-block wait prefetch pointers into packed7) and
+    // full graphs before freeing the packed allocations.
     auto ensure_raw_proposal = [&]() {
         if (int8_head->w_int8) return true;
         if (!check_cuda(ds41::dspark_p17f::restore_raw_head(head_state->packed7,
                         owned_dspark_int8_head_.w_int8, stream_), "restore DSpark INT8", err_out)) return false;
-        invalidate_dspark_full_graphs();
+        invalidate_dspark_body_graphs();
         head_state->release_packed7();
         return true;
     };

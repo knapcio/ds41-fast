@@ -1264,3 +1264,17 @@ void Ds41Tp4Runtime::invalidate_dspark_body_graphs() noexcept {
     dspark_body_graphs_.clear();
     invalidate_dspark_full_graphs();
 }
+
+void Ds41Tp4Runtime::debug_dspark_packed_head_span(const void*& ptr, size_t& bytes) const noexcept {
+    ptr = nullptr;
+    bytes = 0u;
+    if (!h_dspark_meta_slab_) return;
+    const auto* hs = static_cast<const ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+    if (hs->packed7.draft5) {
+        ptr = hs->packed7.draft5;
+        bytes = hs->packed7_draft5_bytes;
+    } else if (hs->packed7.tiles) {
+        ptr = hs->packed7.tiles;
+        bytes = hs->packed7_storage_bytes;
+    }
+}

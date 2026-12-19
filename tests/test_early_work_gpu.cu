@@ -8,12 +8,14 @@
 //
 //   test_early_work_gpu PACK            every mask against mask 0 (exit 1 on any difference)
 //   test_early_work_gpu PACK poison     only the checks that a rolled-back window entry is never read
+//   test_early_work_gpu PACK spans [R]  verify DSpark wait L2PF rank-local spans for rank R (0..3)
 //   EARLY_WORK_BREAK=1 ...              positive control: masks 1 and 15 must fail, the others pass
 //   test_early_work_gpu PACK bench M LATE_US [REPS]   ms/step per mask only, interleaved A..F F..A
 //
 // PACK: a rank 0 pack with DSpark (`MINI` packs whose layers alias a few experts are enough).
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_early_work.hpp"
+#include "ds41_l2pf_windows.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -80,16 +82,28 @@ struct Rig {
     cudaEvent_t ev[2]{};
     cudaStream_t l14_stream = nullptr;
     int host_gathers = 0, ring_gathers = 0, full_rollbacks = 0;
+    int bound_rank = 0;
+    uint32_t dspark_l2pf_sites_seen = 0u;
+    int dspark_l2pf_calls = 0;
+    int dspark_l2pf_errors = 0;
+    struct DsparkObservedSpan {
+        const void* p0 = nullptr;
+        size_t      b0 = 0u;
+        const void* p1 = nullptr;
+        size_t      b1 = 0u;
+        int         M  = 0;
+    };
+    DsparkObservedSpan dspark_site_spans[6]{};
     const bool broken = std::getenv("EARLY_WORK_BREAK") != nullptr; // positive control: one wrong peer slot
     int poison = 0; // before the draft after a rollback, overwrite: 1 the rolled-back row's ring entry, 2 a live one
                     // (12 positions back: the rows of this step are still pending in the off arm and would be written again)
     double l1_ready_us = 0, seam_accept_us = 0, seam_plan_us = 0;
     Clock::time_point fwd_t0;
 
-    explicit Rig(const char* pack) {
+    explicit Rig(const char* pack, int rank = 0) : bound_rank(rank) {
         std::string err;
         if (!loader.load_file(pack, true)) DIE("load %s", pack);
-        if (!w.bind_from_pack(loader, 0, 4, true, &err)) DIE("bind: %s", err.c_str());
+        if (!w.bind_from_pack(loader, rank, 4, true, &err)) DIE("bind: %s", err.c_str());
         for (int i = 0; i < 2; ++i) { CU(cudaHostAlloc(&h_rows[i], 64 * kEngramFlatDim * 2, 0)); CU(cudaEventCreate(&ev[i])); }
         EngramRuntimeProvider ep;
         ep.fetch_rows = [this](int layer, const int32_t*, const int32_t* tok, const int32_t* pos, int M, __nv_bfloat16* d, cudaStream_t s) {
@@ -116,6 +130,110 @@ struct Rig {
         };
         h.allreduce_f32 = ar;
         h.allreduce_f32_bf16ag = ar;
+        // Verify exact DSpark wait-window L2PF pointers and byte lengths for every
+        // AR site on this rank, then decline fused execution so the normal mHC + AR
+        // fallback produces every output bit for the early-work bit-exactness checks.
+        h.allreduce_f32_dspark_fused_mhc = [this](const Tp4CommHooks::DsparkFusedRingMhcParams& fp,
+                                                  cudaStream_t, uint32_t, bool* executed) {
+            ++dspark_l2pf_calls;
+            const auto& dsp = w.dspark();
+            const int hint_mb = ds41::l2pf_windows::dspark_wait_mb();
+            const size_t cap = hint_mb > 0 ? (static_cast<size_t>(hint_mb) << 20) : 0u;
+            int site = -1;
+            for (int m = 0; m < dsp.num_layers && m < 3; ++m) {
+                if (fp.d_next_norm_w == dsp.layers[m].ffn_norm.data) {
+                    site = 2 * m;
+                    break;
+                }
+                if (m + 1 < dsp.num_layers && fp.d_next_norm_w == dsp.layers[m + 1].attn_norm.data) {
+                    site = 2 * m + 1;
+                    break;
+                }
+            }
+            if (site < 0 && dsp.num_layers > 0 && fp.d_next_norm_w == dsp.final_norm.data) {
+                site = 2 * (dsp.num_layers - 1) + 1;
+            }
+            if (site < 0 || site >= 6) {
+                if (dspark_l2pf_errors++ < 8)
+                    std::printf("FAIL dspark_l2pf: unrecognized site norm ptr=%p\n", fp.d_next_norm_w);
+            } else {
+                dspark_l2pf_sites_seen |= (1u << site);
+                dspark_site_spans[site] = {fp.l2pf_ptr0, fp.l2pf_bytes0, fp.l2pf_ptr1, fp.l2pf_bytes1, fp.M};
+                const int m = site / 2;
+                const bool is_moe = (site & 1) != 0;
+                const bool expect_on = (hint_mb > 0 && fp.M >= 1 && fp.M <= ds41::l2pf_windows::kDsparkWaitMaxM);
+                // Compute expected pointers and byte lengths independently of the production planners.
+                const void* want_p0 = nullptr;
+                size_t want_b0 = 0u;
+                const void* want_p1 = nullptr;
+                size_t want_b1 = 0u;
+                if (!is_moe) {
+                    const auto& lw = dsp.layers[m];
+                    const size_t gate_bytes = lw.ffn_gate_weight.nbytes
+                        ? lw.ffn_gate_weight.nbytes
+                        : ((lw.ffn_gate_weight.rows > 0 && lw.ffn_gate_weight.cols > 0)
+                            ? (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_F32 ? 4u : 2u) *
+                              static_cast<size_t>(lw.ffn_gate_weight.rows) * static_cast<size_t>(lw.ffn_gate_weight.cols)
+                            : 0u);
+                    const bool run_shared = (!lw.shared_replicated) || (bound_rank == 0);
+                    const size_t sw_bytes = (run_shared && lw.shared_w1.valid() && lw.shared_w1.rows > 0 && lw.shared_w1.cols > 0)
+                        ? static_cast<size_t>(lw.shared_w1.rows) * static_cast<size_t>(lw.shared_w1.cols) : 0u;
+                    if (expect_on && lw.ffn_gate_weight.data && gate_bytes > 0u) {
+                        want_b0 = std::min(gate_bytes, cap);
+                        want_p0 = lw.ffn_gate_weight.data;
+                    }
+                    if (expect_on && cap > want_b0 && sw_bytes > 0u) {
+                        want_b1 = std::min(sw_bytes, cap - want_b0);
+                        want_p1 = lw.shared_w1.weight;
+                    }
+                } else if (m + 1 < dsp.num_layers) {
+                    const auto& nl = dsp.layers[m + 1];
+                    const bool shard_qkv = ds41::sharded::should_shard_qkv(
+                        4, fp.B * fp.blk, ds41::kQLoraRank, ds41::kHeadDim, true, true, false);
+                    const size_t qa_slice = static_cast<size_t>(ds41::kQLoraRank / 4) * static_cast<size_t>(ds41::kHiddenSize);
+                    const size_t kv_slice = static_cast<size_t>(ds41::kHeadDim / 4) * static_cast<size_t>(ds41::kHiddenSize);
+                    if (expect_on && nl.wq_a.valid() && nl.wq_a.rows > 0 && nl.wq_a.cols > 0) {
+                        const uint8_t* qa_ptr = shard_qkv
+                            ? (nl.wq_a.weight + static_cast<size_t>(bound_rank) * qa_slice)
+                            : nl.wq_a.weight;
+                        const size_t qa_len = shard_qkv
+                            ? qa_slice
+                            : static_cast<size_t>(nl.wq_a.rows) * static_cast<size_t>(nl.wq_a.cols);
+                        want_b0 = std::min(qa_len, cap);
+                        want_p0 = want_b0 ? qa_ptr : nullptr;
+                    }
+                    if (expect_on && cap > want_b0 && nl.wkv.valid() && nl.wkv.rows > 0 && nl.wkv.cols > 0) {
+                        const uint8_t* kv_ptr = shard_qkv
+                            ? (nl.wkv.weight + static_cast<size_t>(bound_rank) * kv_slice)
+                            : nl.wkv.weight;
+                        const size_t kv_len = shard_qkv
+                            ? kv_slice
+                            : static_cast<size_t>(nl.wkv.rows) * static_cast<size_t>(nl.wkv.cols);
+                        want_b1 = std::min(kv_len, cap - want_b0);
+                        want_p1 = want_b1 ? kv_ptr : nullptr;
+                    }
+                } else {
+                    // Final block MoE AR wait: assert exact live packed head pointer and clamped byte length.
+                    const void* head_ptr = nullptr;
+                    size_t head_bytes = 0u;
+                    rt.debug_dspark_packed_head_span(head_ptr, head_bytes);
+                    if (expect_on && head_ptr != nullptr && head_bytes > 0u) {
+                        want_p0 = head_ptr;
+                        want_b0 = std::min(head_bytes, cap);
+                    }
+                }
+                if (fp.l2pf_ptr0 != want_p0 || fp.l2pf_bytes0 != want_b0 ||
+                    fp.l2pf_ptr1 != want_p1 || fp.l2pf_bytes1 != want_b1) {
+                    if (dspark_l2pf_errors++ < 8)
+                        std::printf("FAIL dspark_l2pf rank=%d site=%d (b%d-%s): got (%p,%zu)/(%p,%zu) want (%p,%zu)/(%p,%zu)\n",
+                                    bound_rank, site, m, is_moe ? "moe" : "attn",
+                                    fp.l2pf_ptr0, fp.l2pf_bytes0, fp.l2pf_ptr1, fp.l2pf_bytes1,
+                                    want_p0, want_b0, want_p1, want_b1);
+                }
+            }
+            *executed = false;
+            return true;
+        };
         h.allgather_bf16 = [this](const __nv_bfloat16* in, __nv_bfloat16* out, size_t n, cudaStream_t s, uint32_t) {
             ++ring_gathers;
             net_wait_k<<<1, 1, 0, s>>>(4000 + unsigned(n / 4));
@@ -286,9 +404,25 @@ struct Rig {
 };
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::printf("usage: %s PACK [bench M LATE_US [REPS]]\n", argv[0]); return 2; }
-    Rig rig(argv[1]);
+    if (argc < 2) { std::printf("usage: %s PACK [poison | spans [R] | bench M LATE_US [REPS]]\n", argv[0]); return 2; }
+    const bool spans_only = argc > 2 && !std::strcmp(argv[2], "spans");
+    const int rank = (spans_only && argc > 3) ? std::atoi(argv[3]) : 0;
+    Rig rig(argv[1], rank);
     int bad = 0;
+    if (spans_only) {
+        const std::vector<int> rows = {1}, acc = {1};
+        (void)rig.run(0u, rows, acc, {}, false, nullptr);
+        const bool ok = (rig.dspark_l2pf_calls >= 6 && rig.dspark_l2pf_sites_seen == 0x3Fu && rig.dspark_l2pf_errors == 0);
+        std::printf("dspark_l2pf spans rank=%d mb=%d: calls=%d sites=0x%x errors=%d %s\n",
+                    rank, ds41::l2pf_windows::dspark_wait_mb(), rig.dspark_l2pf_calls,
+                    rig.dspark_l2pf_sites_seen, rig.dspark_l2pf_errors, ok ? "PASS" : "FAIL");
+        for (int s = 0; s < 6; ++s) {
+            const auto& o = rig.dspark_site_spans[s];
+            std::printf("  site %d M=%d: span0=(%p, %zu) span1=(%p, %zu)\n", s, o.M, o.p0, o.b0, o.p1, o.b1);
+        }
+        std::fflush(stdout);
+        std::_Exit(ok ? 0 : 1);
+    }
     const bool bench = argc > 4 && !std::strcmp(argv[2], "bench");
     if (!bench) {
     const bool poison_only = argc > 2 && !std::strcmp(argv[2], "poison");
@@ -377,6 +511,15 @@ int main(int argc, char** argv) {
         }
         std::fflush(stdout);
         std::_Exit(0);
+    }
+    if (rig.dspark_l2pf_calls < 6 || rig.dspark_l2pf_sites_seen != 0x3Fu || rig.dspark_l2pf_errors != 0) {
+        std::printf("FAIL dspark_l2pf spans: calls=%d sites=0x%x errors=%d\n",
+                    rig.dspark_l2pf_calls, rig.dspark_l2pf_sites_seen, rig.dspark_l2pf_errors);
+        ++bad;
+    } else {
+        std::printf("PASS dspark_l2pf spans verified: rank=%d mb=%d calls=%d sites=0x%x errors=0\n",
+                    rig.bound_rank, ds41::l2pf_windows::dspark_wait_mb(),
+                    rig.dspark_l2pf_calls, rig.dspark_l2pf_sites_seen);
     }
     std::printf("%s\n", bad ? "FAILED" : "PASSED: every mask gives the bits of the serial order");
     std::fflush(stdout);

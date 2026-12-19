@@ -43,6 +43,8 @@
 // `skip_ring_l2pf_for_deferred_mhc` now keeps the prefetch armed there.
 // ============================================================================
 
+#include "ds41_sharded_reads.cuh"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -96,6 +98,45 @@ inline bool recognised(const char* v) noexcept {
 inline unsigned mask() noexcept {
     static const unsigned m = parse(std::getenv("DS41_L2PF_WINDOWS"));
     return m;
+}
+
+// DSpark draft AllReduce waits (three blocks, attention + MoE each). Hint cap in
+// MiB per wait; 2 = the measured-safe default, 3 allowed for the explicit A/B,
+// 0 = off. Malformed or out of range reads as off, and init prints a warning.
+inline constexpr int kDefaultDsparkWaitMb = 2;
+inline constexpr int kMaxDsparkWaitMb     = 3;
+inline constexpr int kDsparkWaitMaxM      = 8;
+
+struct DsparkWaitMbParse {
+    int  mb = kDefaultDsparkWaitMb;
+    bool ok = true;
+};
+
+// Unset or empty: default (2 MiB). Canonical single-digit "0".."3": that cap in
+// MiB. Anything else (leading zeros such as "00"/"02", signs, spaces, suffixes,
+// or out of range) maps to 0 (off) with ok=false so init warns consistently.
+inline DsparkWaitMbParse parse_dspark_wait_mb_strict(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return {kDefaultDsparkWaitMb, true};
+    if (v[1] == '\0' && v[0] >= '0' && v[0] <= static_cast<char>('0' + kMaxDsparkWaitMb)) {
+        return {static_cast<int>(v[0] - '0'), true};
+    }
+    return {0, false};
+}
+
+inline int parse_dspark_wait_mb(const char* v) noexcept {
+    return parse_dspark_wait_mb_strict(v).mb;
+}
+
+inline bool dspark_wait_mb_recognised(const char* v) noexcept {
+    return parse_dspark_wait_mb_strict(v).ok;
+}
+
+inline int dspark_wait_mb_from_env() noexcept {
+    return parse_dspark_wait_mb(std::getenv("DS41_DSPARK_L2PF_MB"));
+}
+inline int dspark_wait_mb() noexcept {
+    static const int n = dspark_wait_mb_from_env();
+    return n;
 }
 
 inline constexpr bool ag_wqb_on(unsigned m, int M) noexcept {
@@ -155,6 +196,79 @@ inline SpanPair attn_ar_spans(bool gate_first,
     const Span b{w3, std::min(w3_bytes, cap)};
     if (gate_first && g.valid()) return {g, a.valid() ? a : b};
     return {a, b};
+}
+
+// Fill up to two DSpark wait-window prefetch spans within a shared byte cap.
+inline SpanPair dspark_budget_pair(const void* p0, size_t len0,
+                                   const void* p1, size_t len1,
+                                   size_t cap_bytes) noexcept {
+    if (cap_bytes == 0u) return {};
+    const size_t b0 = (p0 != nullptr && len0 > 0u) ? std::min(len0, cap_bytes) : 0u;
+    const size_t rem = cap_bytes - b0;
+    const size_t b1 = (p1 != nullptr && len1 > 0u && rem > 0u) ? std::min(len1, rem) : 0u;
+    return {b0 ? Span{p0, b0} : Span{}, b1 ? Span{p1, b1} : Span{}};
+}
+
+// DSpark attention AR wait: this layer's ffn_gate_weight, then shared_w1 on ranks
+// that execute the shared expert (!shared_replicated || rank == 0).
+inline SpanPair dspark_attn_ar_spans(int hint_mb, int M_cur, int rank,
+                                     const void* gate_ptr, size_t gate_bytes,
+                                     const void* shared_w1_ptr, size_t shared_w1_bytes,
+                                     bool shared_replicated) noexcept {
+    if (hint_mb <= 0 || M_cur < 1 || M_cur > kDsparkWaitMaxM) return {};
+    const size_t cap = static_cast<size_t>(hint_mb) << 20;
+    const bool run_shared = (!shared_replicated) || (rank == 0);
+    return dspark_budget_pair(gate_ptr, gate_bytes,
+                              run_shared ? shared_w1_ptr : nullptr,
+                              run_shared ? shared_w1_bytes : 0u,
+                              cap);
+}
+
+// DSpark MoE AR wait (blocks with a next layer): next layer's wq_a then wkv.
+// When TP4 sharded QKV is active, each rank prefetches only its own contiguous
+// row slice via ds41::sharded::qkv_weight_span (matching target W1).
+inline SpanPair dspark_moe_next_qkv_spans(int hint_mb, int M_cur, int rank, bool shard_qkv,
+                                          const uint8_t* wq_a_ptr, int wq_a_rows, int wq_a_cols, int qr_dim,
+                                          const uint8_t* wkv_ptr, int wkv_rows, int wkv_cols, int kv_dim) noexcept {
+    if (hint_mb <= 0 || M_cur < 1 || M_cur > kDsparkWaitMaxM) return {};
+    const size_t cap = static_cast<size_t>(hint_mb) << 20;
+    const uint8_t* p0 = nullptr;
+    size_t len0 = 0u;
+    const uint8_t* p1 = nullptr;
+    size_t len1 = 0u;
+    auto resolve = [&](const uint8_t* base, int rows, int cols, int dim,
+                       const uint8_t*& out_p, size_t& out_len) {
+        if (base == nullptr || rows <= 0 || cols <= 0) return;
+        if (shard_qkv) {
+            const auto span = ds41::sharded::qkv_weight_span(rank, rows, cols, dim);
+            if (span.bytes > 0u) {
+                out_p = base + span.offset;
+                out_len = span.bytes;
+            }
+        } else {
+            out_p = base;
+            out_len = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+        }
+    };
+    resolve(wq_a_ptr, wq_a_rows, wq_a_cols, qr_dim, p0, len0);
+    resolve(wkv_ptr, wkv_rows, wkv_cols, kv_dim, p1, len1);
+    return dspark_budget_pair(p0, len0, p1, len1, cap);
+}
+
+// DSpark final-block MoE AR wait: Packed5 draft5 head if present, else Packed7
+// tiles, strictly bounded by the recorded allocation size (0 if unrecorded).
+inline SpanPair dspark_moe_head_spans(int hint_mb, int M_cur,
+                                      const void* draft5_ptr, size_t draft5_bytes,
+                                      const void* tiles_ptr, size_t tiles_bytes) noexcept {
+    if (hint_mb <= 0 || M_cur < 1 || M_cur > kDsparkWaitMaxM) return {};
+    const size_t cap = static_cast<size_t>(hint_mb) << 20;
+    if (draft5_ptr != nullptr) {
+        return draft5_bytes > 0u ? dspark_budget_pair(draft5_ptr, draft5_bytes, nullptr, 0u, cap) : SpanPair{};
+    }
+    if (tiles_ptr != nullptr && tiles_bytes > 0u) {
+        return dspark_budget_pair(tiles_ptr, tiles_bytes, nullptr, 0u, cap);
+    }
+    return {};
 }
 
 // Iteration space shared by the wait kernel's prefetch warps and the post-arrival kernel.

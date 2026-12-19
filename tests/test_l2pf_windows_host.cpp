@@ -218,6 +218,152 @@ void test_post_cursor() {
     }
 }
 
+void test_dspark_wait_mb_parse() {
+    CHECK(kDefaultDsparkWaitMb == 2);
+    CHECK(kMaxDsparkWaitMb == 3);
+    CHECK(parse_dspark_wait_mb(nullptr) == 2);
+    CHECK(parse_dspark_wait_mb("") == 2);
+    CHECK(parse_dspark_wait_mb("0") == 0);
+    CHECK(parse_dspark_wait_mb("1") == 1);
+    CHECK(parse_dspark_wait_mb("2") == 2);
+    CHECK(parse_dspark_wait_mb("3") == 3);
+    // Out of range, leading zeros, or malformed (including numeric prefixes that atoi would accept): off.
+    CHECK(parse_dspark_wait_mb("00") == 0);
+    CHECK(parse_dspark_wait_mb("01") == 0);
+    CHECK(parse_dspark_wait_mb("02") == 0);
+    CHECK(parse_dspark_wait_mb("03") == 0);
+    CHECK(parse_dspark_wait_mb("4") == 0);
+    CHECK(parse_dspark_wait_mb("-1") == 0);
+    CHECK(parse_dspark_wait_mb("2abc") == 0);
+    CHECK(parse_dspark_wait_mb(" 2") == 0);
+    CHECK(parse_dspark_wait_mb("2 ") == 0);
+    CHECK(parse_dspark_wait_mb("+2") == 0);
+    CHECK(parse_dspark_wait_mb("0x2") == 0);
+    CHECK(parse_dspark_wait_mb("on") == 0);
+    CHECK(parse_dspark_wait_mb("99999999999999999999") == 0);
+    // Unified strict parse: recognised predicate agrees with value on every input.
+    CHECK(dspark_wait_mb_recognised(nullptr) && dspark_wait_mb_recognised("") &&
+          dspark_wait_mb_recognised("0") && dspark_wait_mb_recognised("1") &&
+          dspark_wait_mb_recognised("2") && dspark_wait_mb_recognised("3"));
+    CHECK(!dspark_wait_mb_recognised("00") && !dspark_wait_mb_recognised("01") &&
+          !dspark_wait_mb_recognised("02") && !dspark_wait_mb_recognised("03") &&
+          !dspark_wait_mb_recognised("4") && !dspark_wait_mb_recognised("-1") &&
+          !dspark_wait_mb_recognised("2abc") && !dspark_wait_mb_recognised(" 2") &&
+          !dspark_wait_mb_recognised("2 ") && !dspark_wait_mb_recognised("+2") &&
+          !dspark_wait_mb_recognised("00x") && !dspark_wait_mb_recognised("on"));
+    CHECK(dspark_wait_mb() == parse_dspark_wait_mb(std::getenv("DS41_DSPARK_L2PF_MB")));
+}
+
+void test_dspark_spans() {
+    using namespace ds41;
+    const size_t MiB = size_t{1} << 20;
+    const size_t gate_bytes = static_cast<size_t>(128) * kHiddenSize * 2u;   // 1,310,720 B (1.25 MiB)
+    const size_t sw_bytes   = static_cast<size_t>(576) * kHiddenSize;        // 2,949,120 B (2.8125 MiB)
+    const size_t qa_full    = static_cast<size_t>(kQLoraRank) * kHiddenSize; // 6,553,600 B (6.25 MiB)
+    const size_t kv_full    = static_cast<size_t>(kHeadDim) * kHiddenSize;   // 2,621,440 B (2.50 MiB)
+    const size_t qa_shard   = static_cast<size_t>(kQLoraRank / 4) * kHiddenSize;  // 1,638,400 B (1.5625 MiB)
+    const size_t kv_shard   = static_cast<size_t>(kHeadDim / 4) * kHiddenSize;    // 655,360 B (0.625 MiB)
+    // Size every fixture to its advertised extent so pointer arithmetic stays strictly in-bounds.
+    std::vector<uint8_t> fake_gate(gate_bytes), fake_sw(sw_bytes);
+    std::vector<uint8_t> fake_qa(qa_full), fake_kv(kv_full);
+    std::vector<uint8_t> fake_d5(4u << 20), fake_t7(4u << 20);
+    const uint8_t* g = fake_gate.data();
+    const uint8_t* sw = fake_sw.data();
+    const uint8_t* qa = fake_qa.data();
+    const uint8_t* kv = fake_kv.data();
+
+    // 1. Attention AR spans: gate first, then shared_w1; shared_replicated gates ranks 1..3.
+    for (int R = 0; R < 4; ++R) {
+        // Off (cap=0) and M out of bounds.
+        CHECK(!dspark_attn_ar_spans(0, 5, R, g, gate_bytes, sw, sw_bytes, false).s0.valid());
+        CHECK(!dspark_attn_ar_spans(2, 0, R, g, gate_bytes, sw, sw_bytes, false).s0.valid());
+        CHECK(!dspark_attn_ar_spans(2, 9, R, g, gate_bytes, sw, sw_bytes, false).s0.valid());
+
+        // 1 MiB cap: fills gate only (1.0 MiB < 1.25 MiB).
+        SpanPair p1 = dspark_attn_ar_spans(1, 5, R, g, gate_bytes, sw, sw_bytes, false);
+        CHECK(p1.s0.ptr == g && p1.s0.bytes == MiB && !p1.s1.valid());
+
+        // 2 MiB cap, sharded shared_w1: full gate (1.25 MiB) + 0.75 MiB of shared_w1.
+        SpanPair p2 = dspark_attn_ar_spans(2, 5, R, g, gate_bytes, sw, sw_bytes, false);
+        CHECK(p2.s0.ptr == g && p2.s0.bytes == gate_bytes);
+        CHECK(p2.s1.ptr == sw && p2.s1.bytes == 2 * MiB - gate_bytes);
+
+        // 3 MiB cap, sharded shared_w1: full gate (1.25 MiB) + 1.75 MiB of shared_w1.
+        SpanPair p3 = dspark_attn_ar_spans(3, 8, R, g, gate_bytes, sw, sw_bytes, false);
+        CHECK(p3.s0.ptr == g && p3.s0.bytes == gate_bytes);
+        CHECK(p3.s1.ptr == sw && p3.s1.bytes == 3 * MiB - gate_bytes);
+
+        // Replicated shared_w1: only rank 0 prefetches shared_w1; ranks 1..3 skip s1.
+        SpanPair pr = dspark_attn_ar_spans(2, 5, R, g, gate_bytes, sw, sw_bytes, true);
+        CHECK(pr.s0.ptr == g && pr.s0.bytes == gate_bytes);
+        if (R == 0) {
+            CHECK(pr.s1.ptr == sw && pr.s1.bytes == 2 * MiB - gate_bytes);
+        } else {
+            CHECK(!pr.s1.valid());
+        }
+    }
+
+    // 2. MoE AR next-layer QKV spans (blocks 0 & 1): rank-local slices when shard_qkv is true.
+    for (int R = 0; R < 4; ++R) {
+        const uint8_t* want_qa = qa + static_cast<size_t>(R) * qa_shard;
+        const uint8_t* want_kv = kv + static_cast<size_t>(R) * kv_shard;
+
+        // Off and M > 8.
+        CHECK(!dspark_moe_next_qkv_spans(0, 5, R, true, qa, kQLoraRank, kHiddenSize, kQLoraRank,
+                                         kv, kHeadDim, kHiddenSize, kHeadDim).s0.valid());
+        CHECK(!dspark_moe_next_qkv_spans(2, 9, R, true, qa, kQLoraRank, kHiddenSize, kQLoraRank,
+                                         kv, kHeadDim, kHiddenSize, kHeadDim).s0.valid());
+
+        // 1 MiB cap: 1.0 MiB of rank R's wq_a, 0 of wkv.
+        SpanPair q1 = dspark_moe_next_qkv_spans(1, 5, R, true, qa, kQLoraRank, kHiddenSize, kQLoraRank,
+                                                kv, kHeadDim, kHiddenSize, kHeadDim);
+        CHECK(q1.s0.ptr == want_qa && q1.s0.bytes == MiB && !q1.s1.valid());
+
+        // 2 MiB cap: all 1.5625 MiB of rank R's wq_a + 0.4375 MiB (458,752 B) of rank R's wkv.
+        SpanPair q2 = dspark_moe_next_qkv_spans(2, 5, R, true, qa, kQLoraRank, kHiddenSize, kQLoraRank,
+                                                kv, kHeadDim, kHiddenSize, kHeadDim);
+        CHECK(q2.s0.ptr == want_qa && q2.s0.bytes == qa_shard);
+        CHECK(q2.s1.ptr == want_kv && q2.s1.bytes == 2 * MiB - qa_shard);
+
+        // 3 MiB cap: all 1.5625 MiB of rank R's wq_a + all 0.625 MiB of rank R's wkv (never spills into rank R+1).
+        SpanPair q3 = dspark_moe_next_qkv_spans(3, 5, R, true, qa, kQLoraRank, kHiddenSize, kQLoraRank,
+                                                kv, kHeadDim, kHiddenSize, kHeadDim);
+        CHECK(q3.s0.ptr == want_qa && q3.s0.bytes == qa_shard);
+        CHECK(q3.s1.ptr == want_kv && q3.s1.bytes == kv_shard);
+        CHECK(q3.s0.bytes + q3.s1.bytes == qa_shard + kv_shard);
+    }
+    // Unsharded fallback (W == 1 or DS41_SHARD_QKV=0): offset 0, capped at budget.
+    SpanPair qu = dspark_moe_next_qkv_spans(2, 5, 2, false, qa, kQLoraRank, kHiddenSize, kQLoraRank,
+                                            kv, kHeadDim, kHiddenSize, kHeadDim);
+    CHECK(qu.s0.ptr == qa && qu.s0.bytes == 2 * MiB && !qu.s1.valid());
+    // Invalid rank/dimensions in sharded mode produce empty spans instead of OOB pointers.
+    CHECK(!dspark_moe_next_qkv_spans(2, 5, 4, true, qa, kQLoraRank, kHiddenSize, kQLoraRank,
+                                     kv, kHeadDim, kHiddenSize, kHeadDim).s0.valid());
+    CHECK(!dspark_moe_next_qkv_spans(2, 5, 0, true, qa, -1, kHiddenSize, kQLoraRank,
+                                     kv, 0, kHiddenSize, kHeadDim).s0.valid());
+
+    // 3. Final-block MoE AR head spans: prefers draft5 over tiles and clamps strictly to recorded bytes.
+    const size_t prod_d5 = fake_d5.size();
+    const size_t prod_t7 = fake_t7.size();
+    SpanPair h_prod = dspark_moe_head_spans(2, 5, fake_d5.data(), prod_d5, fake_t7.data(), prod_t7);
+    CHECK(h_prod.s0.ptr == fake_d5.data() && h_prod.s0.bytes == 2 * MiB && !h_prod.s1.valid());
+
+    const size_t small_d5 = size_t{256} * 10u * 320u;  // 819,200 B < 2 MiB
+    SpanPair h_small = dspark_moe_head_spans(2, 5, fake_d5.data(), small_d5, fake_t7.data(), prod_t7);
+    CHECK(h_small.s0.ptr == fake_d5.data() && h_small.s0.bytes == small_d5 && !h_small.s1.valid());
+
+    const size_t small_t7 = size_t{500000};
+    SpanPair h_tiles = dspark_moe_head_spans(2, 5, nullptr, 0u, fake_t7.data(), small_t7);
+    CHECK(h_tiles.s0.ptr == fake_t7.data() && h_tiles.s0.bytes == small_t7 && !h_tiles.s1.valid());
+
+    // Missing recorded byte length on active draft5 or tiles emits 0 bytes (never guesses or falls back).
+    CHECK(!dspark_moe_head_spans(2, 5, fake_d5.data(), 0u, fake_t7.data(), prod_t7).s0.valid());
+    CHECK(!dspark_moe_head_spans(2, 5, fake_d5.data(), 0u, nullptr, 0u).s0.valid());
+    CHECK(!dspark_moe_head_spans(2, 5, nullptr, 0u, fake_t7.data(), 0u).s0.valid());
+    CHECK(!dspark_moe_head_spans(0, 5, fake_d5.data(), prod_d5, fake_t7.data(), prod_t7).s0.valid());
+    CHECK(!dspark_moe_head_spans(2, 9, fake_d5.data(), prod_d5, fake_t7.data(), prod_t7).s0.valid());
+}
+
 void test_env_cached() {
     // mask() is read once; it must agree with parse() of the process env.
     CHECK(mask() == parse(std::getenv("DS41_L2PF_WINDOWS")));
@@ -233,11 +379,13 @@ int main() {
     test_bulk_chunks();
     test_attn_l2pf_clamp();
     test_post_cursor();
+    test_dspark_wait_mb_parse();
+    test_dspark_spans();
     test_env_cached();
     if (g_fail) {
         std::fprintf(stderr, "test_l2pf_windows_host: %d failure(s)\n", g_fail);
         return 1;
     }
-    std::puts("PASS DS41_L2PF_WINDOWS parser, gates, wq_b slice, W4 order, stale-skip fix, bulk chunks, W3 clamp, post cursor");
+    std::puts("PASS DS41_L2PF_WINDOWS parser, gates, wq_b slice, W4 order, stale-skip fix, bulk chunks, W3 clamp, post cursor, dspark spans");
     return 0;
 }
