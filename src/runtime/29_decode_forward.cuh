@@ -1590,7 +1590,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
     const bool l20_resume_active = (l20_resume_snap_ != nullptr);
-    const bool l20_eff_p21b_mhc_on = env_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b();
+    const bool l20_eff_p21b_mhc_on = env_prefill_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b();
     const bool l20_eff_p21b_pipe_on = ds41::prefill_p21b::env_prefill_mhc_pipe();
     if (l20_resume_active) {
         const auto& sp = l20_resume_snap_->prov;

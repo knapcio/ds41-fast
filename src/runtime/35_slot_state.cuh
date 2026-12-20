@@ -382,7 +382,7 @@ bool Ds41Tp4Runtime::resume_from_l20_boundary(
     query.pp_mode           = static_cast<int32_t>(pp_sel.selected_mode);
     query.prefix_hash       = prefix_hash;
     query.ced_exact_trim    = ced_env_on && ced_exact_trim;
-    query.p21b_mhc_on       = env_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b();
+    query.p21b_mhc_on       = env_prefill_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b();
     query.p21b_pipe_on      = ds41::prefill_p21b::env_prefill_mhc_pipe();
     query.glp_l20_folded    = glp_hc_fold_layer_active(19);
     query.prompt_has_vision = prompt_has_vision;
