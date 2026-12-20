@@ -150,6 +150,7 @@ std::vector<Row> table() {
         {"DS41_HYBRID_TOPRACE", "0", kOptIn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().hybrid_toprace); }},
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
+        {"DS41_W2_DECOUPLED_TX", "0", kOptIn, [] { return b(ds41::prefill_p24a::env_w2_decoupled_tx()); }},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
         {"DS41_C1_TREE_COST_V2", "0", kOptIn, [] { return b(ds41::c1::TreeCostV2Config::from_env().enabled); }},

@@ -27,6 +27,7 @@ inline constexpr int kDefaultP24aL2PinMb     = 13;
 inline constexpr int kMaxP24aL2PinMb         = 18;
 inline constexpr int kP24aFusedSharedK       = 576; // TP4 sharded shared_w2 K = kMoeInterPerRank
 inline constexpr uint32_t kP24aRingSlots     = 3u;  // Matches ds41::comm::kGpuDirectRingSlots
+inline constexpr uint32_t kP24aRingSlotLimit = 8u;  // Upper bound compatible with WH-1 DS41_RING_SLOTS=3..8
 
 // ============================================================================
 // Environment Controls (independent kill switches for every P24A component!)
@@ -69,6 +70,29 @@ inline bool env_w2_p24a_early_reserve() noexcept {
     const char* v = std::getenv("DS41_W2_P24A_EARLY_RESERVE");
     if (!v || v[0] == '\0') return false;
     return std::atoi(v) != 0;
+}
+
+// FlashOverlap Decoupled W2 TX mode (opt-in default OFF = 0):
+//   0 = OFF (stock coupled comm_stream_ path)
+//   1 = Early RX reuse fence (wait RX retirement -> reserve TX -> W2 -> signal)
+//   2 = Late RX reuse fence  (reserve TX -> W2 -> wait RX retirement -> signal;
+//       overlaps TX credit + W2 GEMM with previous slot's RX reduction!)
+//   Moves W2 Direct-MR `reserve_tx` + `signal_tx` onto `stream_` with explicit
+//   per-band sequence handoff (`w2_decoupled_seq[band_slot]`) and RX-reuse event
+//   fencing (`sp_w2_tx_ev_[band_slot]`), keeping `comm_stream_` dedicated purely
+//   to `wait_reduce` so neither `signal_tx` nor `reserve_tx` suffers head-of-line
+//   blocking behind `wait_reduce` or cross-stream ping-pong.
+//   0-ULP identical wire bytes & reduction order on both K4 and switchless ring4.
+inline int env_w2_decoupled_tx_mode() noexcept {
+    const char* v = std::getenv("DS41_W2_DECOUPLED_TX");
+    if (!v || v[0] == '\0') return 0;
+    const int parsed = std::atoi(v);
+    if (parsed <= 0) return 0;
+    return (parsed >= 2) ? 2 : 1;
+}
+
+inline bool env_w2_decoupled_tx() noexcept {
+    return env_w2_decoupled_tx_mode() != 0;
 }
 
 // ============================================================================
@@ -248,6 +272,171 @@ inline bool verify_p24a_early_reserve_schedule(
     }
     return (gpu_seq == gpu_seq_start + static_cast<uint64_t>(num_bands)) &&
            desc_owner[0] == -1 && desc_owner[1] == -1 && desc_owner[2] == -1;
+}
+
+// ============================================================================
+// 4. FlashOverlap Decoupled W2 TX Eligibility & Schedule Verifier
+// ============================================================================
+// Transaction-wide Split-AB eligibility gate:
+//   - Requires BOTH halves A and B to have valid Direct-MR plans (>= 2 bands each)
+//     so A and B NEVER split ownership of `gpu_seq_counter` / `fault_cached` across
+//     generic fallback RS and decoupled TX (eliminates mixed fallback-A/decoupled-B!).
+//   - Requires BOTH halves' quarter bytes to strictly exceed the cluster-negotiated
+//     `negotiated_pairwise_min_bytes` (matching `GpuDirectRingProxy::cfg_.pairwise_min_bytes`),
+//     guaranteeing pairwise K4 / switchless `ring4` phase-ack isolation before any
+//     remote peer writes into a reused RX ring slot.
+//   - Fails closed on any out-of-range `ring_slots` (no silent coercion).
+inline bool can_use_w2_decoupled_tx_split_ab(
+    int decoupled_mode,
+    bool resw2,
+    bool a_valid,
+    int a_num_bands,
+    size_t a_q_bytes,
+    bool b_valid,
+    int b_num_bands,
+    size_t b_q_bytes,
+    size_t negotiated_pairwise_min_bytes,
+    bool has_decoupled_hooks,
+    uint32_t ring_slots
+) noexcept {
+    if (decoupled_mode <= 0 || resw2 || !has_decoupled_hooks) return false;
+    if (ring_slots < kP24aRingSlots || ring_slots > kP24aRingSlotLimit) return false;
+    if (!a_valid || !b_valid) return false;
+    if (a_num_bands < 2 || b_num_bands < 2) return false;
+    if (a_q_bytes <= negotiated_pairwise_min_bytes ||
+        b_q_bytes <= negotiated_pairwise_min_bytes) {
+        return false;
+    }
+    return true;
+}
+
+inline bool can_use_w2_decoupled_tx(
+    bool decoupled_enabled,
+    bool dmr_lag1,
+    bool has_decoupled_hooks,
+    int num_bands,
+    uint32_t ring_slots = kP24aRingSlots
+) noexcept {
+    return decoupled_enabled && dmr_lag1 && has_decoupled_hooks &&
+           (num_bands >= 2) && (ring_slots >= kP24aRingSlots) && (ring_slots <= kP24aRingSlotLimit);
+}
+
+// Verify that running Split-AB (`bands_a` + `bands_b`) with decoupled `stream_`
+// reserve/signal and asynchronous `comm_stream_` wait_reduce never aliases
+// `direct_tx_slot[0]`, `w2_decoupled_seq[band_slot]`, `slot_op`/`slot_flags`,
+// `tx_buf[sidx]`, or `rx_buf[sidx]` while TX CQE or RX reduction is live,
+// for BOTH Mode 1 (early RX reuse fence) and Mode 2 (late RX reuse fence before
+// signal), AND verifies tail-transition safety for a subsequent non-pairwise
+// collective at `S_last + 1`.
+inline bool verify_w2_decoupled_tx_schedule(
+    int bands_a,
+    int bands_b,
+    uint32_t ring_slots,
+    uint64_t initial_seq,
+    uint64_t gpu_seq_start,
+    bool late_rx_fence = false
+) noexcept {
+    if (bands_a < 2 || bands_b < 2 || bands_a > 1024 || bands_b > 1024 ||
+        ring_slots < kP24aRingSlots || ring_slots > kP24aRingSlotLimit) {
+        return false;
+    }
+    const uint32_t total = static_cast<uint32_t>(bands_a) + static_cast<uint32_t>(bands_b);
+    uint64_t gpu_seq = gpu_seq_start;
+    uint8_t  band_slot_rx_live[kP24aRingSlotLimit]{};
+    uint64_t band_slot_seq[kP24aRingSlotLimit]{};
+    uint32_t band_slot_sidx[kP24aRingSlotLimit]{};
+    uint8_t  slot_tx_live[kP24aRingSlotLimit]{};
+    uint64_t slot_tx_seq[kP24aRingSlotLimit]{};
+    uint8_t  slot_rx_live[kP24aRingSlotLimit]{};
+    uint64_t slot_rx_seq[kP24aRingSlotLimit]{};
+    uint8_t  slot_meta_live[kP24aRingSlotLimit]{};
+
+    auto retire_band_rx = [&](uint32_t bslot_to_retire) -> bool {
+        if (!band_slot_rx_live[bslot_to_retire]) return false;
+        const uint64_t prev_seq  = band_slot_seq[bslot_to_retire];
+        const uint32_t prev_sidx = band_slot_sidx[bslot_to_retire];
+        if (!slot_rx_live[prev_sidx] || slot_rx_seq[prev_sidx] != prev_seq) return false;
+        slot_rx_live[prev_sidx]            = 0u;
+        slot_meta_live[prev_sidx]          = 0u;
+        band_slot_rx_live[bslot_to_retire] = 0u;
+        return true;
+    };
+
+    for (uint32_t gbd = 0u; gbd < total; ++gbd) {
+        const uint32_t bslot = gbd % ring_slots;
+        const uint64_t next_seq = gpu_seq + 1ull;
+        const uint32_t sidx = static_cast<uint32_t>(
+            ((next_seq - initial_seq) - 1ull) % static_cast<uint64_t>(ring_slots));
+
+        // Mode 1 (Early RX fence): retire `gbd - ring_slots` RX & metadata BEFORE reserve_tx.
+        if (!late_rx_fence && gbd >= ring_slots) {
+            if (!retire_band_rx(bslot)) return false;
+        }
+
+        // `reserve_tx(desc=0)` on `stream_`: waits for `send_done_seq >= next_seq - ring_slots`.
+        // Verify that the prior TX on `sidx` matches `next_seq - ring_slots` before freeing `tx_buf[sidx]`.
+        if (gbd >= ring_slots) {
+            const uint64_t expected_prev = next_seq - static_cast<uint64_t>(ring_slots);
+            if (!slot_tx_live[sidx] || slot_tx_seq[sidx] != expected_prev) return false;
+            slot_tx_live[sidx] = 0u;
+        }
+        // `W2(gbd)` writes `tx_buf[sidx]` — TX buffer MUST NOT be live!
+        // (In Mode 2, `slot_rx_live[sidx]` and `slot_meta_live[sidx]` MAY still be live while
+        //  W2 writes `tx_buf[sidx]` because TX and RX regions are disjoint and reserve/W2 do
+        //  not touch `slot_op`, `slot_flags`, `w2_decoupled_seq`, or `rx_buf[sidx]`!)
+        if (slot_tx_live[sidx]) return false;
+
+        // Mode 2 (Late RX fence): retire `gbd - ring_slots` RX & metadata IMMEDIATELY BEFORE signal_tx!
+        if (late_rx_fence && gbd >= ring_slots) {
+            if (!retire_band_rx(bslot)) return false;
+        }
+
+        // Tail-transition fence on the final band (`gbd == total - 1`): retire `total - ring_slots`
+        // BEFORE signaling `S_last`, so ANY subsequent non-pairwise collective at `S_last + 1`
+        // (which maps to `sidx(total - ring_slots)`) finds its RX slot already retired!
+        if (gbd + 1u == total && total >= ring_slots) {
+            const uint32_t next_bslot = (bslot + 1u) % ring_slots;
+            if (!retire_band_rx(next_bslot)) return false;
+        }
+
+        // `signal_tx_decoupled` writes `slot_op[sidx]`, `slot_flags[sidx]`, `w2_decoupled_seq[bslot]`,
+        // and rings `gpu_ready_seq` — RX, metadata, and `bslot` MUST all be retired!
+        if (slot_rx_live[sidx] || slot_meta_live[sidx] || band_slot_rx_live[bslot]) return false;
+
+        ++gpu_seq;
+        if (gpu_seq != next_seq) return false;
+        slot_tx_live[sidx]        = 1u;
+        slot_tx_seq[sidx]         = gpu_seq;
+        slot_rx_live[sidx]        = 1u;
+        slot_rx_seq[sidx]         = gpu_seq;
+        slot_meta_live[sidx]      = 1u;
+        band_slot_seq[bslot]      = gpu_seq;
+        band_slot_sidx[bslot]     = sidx;
+        band_slot_rx_live[bslot]  = 1u;
+    }
+
+    // Verify a subsequent non-pairwise collective at `S_last + 1` lands on an ALREADY-RETIRED RX slot!
+    {
+        const uint64_t next_coll_seq = gpu_seq + 1ull;
+        const uint32_t next_coll_sidx = static_cast<uint32_t>(
+            ((next_coll_seq - initial_seq) - 1ull) % static_cast<uint64_t>(ring_slots));
+        if (slot_rx_live[next_coll_sidx] || slot_meta_live[next_coll_sidx]) return false;
+    }
+
+    // Drain remaining outstanding bands on `comm_stream_` before `mbB.ev_w2_rs`.
+    // (When `total >= ring_slots`, `total - ring_slots` was already retired by the tail fence,
+    //  leaving exactly `ring_slots - 1` bands still pending.)
+    const uint32_t first_pending = (total >= ring_slots) ? (total - ring_slots + 1u) : 0u;
+    for (uint32_t rem = first_pending; rem < total; ++rem) {
+        const uint32_t bslot = rem % ring_slots;
+        const uint64_t expected_seq = gpu_seq_start + static_cast<uint64_t>(rem) + 1ull;
+        if (!band_slot_rx_live[bslot] || band_slot_seq[bslot] != expected_seq) return false;
+        if (!retire_band_rx(bslot)) return false;
+    }
+    for (uint32_t i = 0u; i < ring_slots; ++i) {
+        if (band_slot_rx_live[i] || slot_rx_live[i] || slot_meta_live[i]) return false;
+    }
+    return gpu_seq == gpu_seq_start + static_cast<uint64_t>(total);
 }
 
 } // namespace prefill_p24a

@@ -100,6 +100,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_HYBRID_TOPRACE` | `0` | opt-in | Hybrid top-race sampling |
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
+| `DS41_W2_DECOUPLED_TX` | `0` | opt-in | Decoupled stream-side W2 Direct-MR TX (`1` early RX fence, `2` late RX fence before signal) |
 | `DS41_MHC_SIDE_STREAM_PREFILL` | `0` | opt-in | mHC side stream in prefill |
 | `DS41_C1_TREE_COST_V2` | `0` | opt-in | Measured v0.8.0 C1 tree cost curve and bias-corrected closed-loop hurdle |
 | `DS41_C1_DUAL_CONF_CUTOFF` | `0` | opt-in | Dual-confidence speculative prefix cutoff in the C1 renewal tree |

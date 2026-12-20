@@ -3162,6 +3162,22 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         : ds41::prefill_p16b::W2DirectMrBandPlan{};
             };
             const auto wire_a = half_wire(Ma), wire_b = half_wire(Mb);
+            // FlashOverlap Decoupled W2 TX: decide ONCE transaction-wide across Split-AB
+            // (both wire_a and wire_b must be valid, >= 2 bands, and strictly above the
+            // cluster-negotiated pairwise threshold; no mixed fallback-A / decoupled-B!).
+            const int h16_decoupled_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
+            const uint32_t h16_ring_slots = comm_.w2_direct_mr_ring_slots;
+            const bool h16_use_decoupled_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_split_ab(
+                h16_decoupled_mode, resw2,
+                wire_a.valid, wire_a.num_bands, wire_a.q_elems * sizeof(float),
+                wire_b.valid, wire_b.num_bands, wire_b.q_elems * sizeof(float),
+                comm_.w2_direct_mr_pairwise_min_bytes,
+                static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
+                    static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
+                h16_ring_slots);
+            const bool h16_decoupled_late_rx = h16_use_decoupled_tx && (h16_decoupled_mode >= 2);
+            const int h16_decoupled_total_bands = h16_use_decoupled_tx
+                ? (wire_a.num_bands + wire_b.num_bands) : 0;
             // Without either Direct-MR plan the two FP32 halves are contiguous.
             // Project once into both, then retain the original RS events and padding.
             const bool joint_staged = resw2 && !wire_a.valid && !wire_b.valid &&
@@ -3185,7 +3201,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                           int tok_sub, int sh_tok_off, bool sh_precomputed,
                                           bool& out_rs_launched,
                                           PendingH16DmrDrain* prev_drain,
-                                          PendingH16DmrDrain* defer_out) -> bool {
+                                          PendingH16DmrDrain* defer_out,
+                                          int* decoupled_global_bd) -> bool {
                 out_rs_launched = false;
                 if (joint_staged) return true;
                 const bool table_b = split_scan && mb.idx == 1;
@@ -3257,6 +3274,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         ds41::prefill_p24a::env_w2_p24a_enabled(),
                         ds41::prefill_p24a::env_w2_p24a_early_reserve(),
                         static_cast<bool>(comm_.w2_direct_mr_reserve_tx_ahead), dmr_bands);
+                    const uint32_t dmr_ring_slots = h16_ring_slots;
+                    const bool use_decoupled_tx =
+                        h16_use_decoupled_tx && (decoupled_global_bd != nullptr) && !had_prev_drain;
                     const size_t p24a_acc_bytes =
                         static_cast<size_t>(mb.m) * static_cast<size_t>(std::min(dmr_tpb, dmr_sub_nt)) * 256u * sizeof(float);
                     const auto p24a_l2 = (use_p24a_h16 || resw2)
@@ -3265,24 +3285,26 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                               ds41::prefill_p24a::env_w2_p24a_l2pin_mb())
                         : ds41::prefill_p24a::P24aL2PinPlan{};
 
-                    if (!comm_.w2_direct_mr_reserve_tx(
-                            0u, dmr_q_el, h16_dmr_plan.pad_zero_start_elem, h16_dmr_plan.pad_zero_count,
-                            mb.sub_out_f32, comm_stream_, h16_dmr_plan.pad_rank_mask) ||
-                        !check_cuda(cudaEventRecord(sp_w2_tx_ev_[0], comm_stream_), "pp H16 tx_ev[0]", err_out)) {
-                        if (err_out && err_out->empty()) *err_out = "pp H16 Direct-MR reserve_tx[0] failed";
-                        return false;
-                    }
-                    if (had_prev_drain) {
-                        if (!drain_h16_pending(*prev_drain)) return false;
-                    }
-                    if (use_p24a_early_res) {
-                        float* d_local_q_1 = mb.sub_out_f32 + dmr_q_el;
-                        if (!comm_.w2_direct_mr_reserve_tx_ahead(
-                                1u, dmr_q_el, h16_dmr_plan.pad_zero_start_elem, h16_dmr_plan.pad_zero_count,
-                                d_local_q_1, comm_stream_, h16_dmr_plan.pad_rank_mask, 2ull) ||
-                            !check_cuda(cudaEventRecord(sp_w2_tx_ev_[1], comm_stream_), "pp H16 tx_ev[1] ahead", err_out)) {
-                            if (err_out && err_out->empty()) *err_out = "pp H16 Direct-MR reserve_tx_ahead[1] failed";
+                    if (!use_decoupled_tx) {
+                        if (!comm_.w2_direct_mr_reserve_tx(
+                                0u, dmr_q_el, h16_dmr_plan.pad_zero_start_elem, h16_dmr_plan.pad_zero_count,
+                                mb.sub_out_f32, comm_stream_, h16_dmr_plan.pad_rank_mask) ||
+                            !check_cuda(cudaEventRecord(sp_w2_tx_ev_[0], comm_stream_), "pp H16 tx_ev[0]", err_out)) {
+                            if (err_out && err_out->empty()) *err_out = "pp H16 Direct-MR reserve_tx[0] failed";
                             return false;
+                        }
+                        if (had_prev_drain) {
+                            if (!drain_h16_pending(*prev_drain)) return false;
+                        }
+                        if (use_p24a_early_res) {
+                            float* d_local_q_1 = mb.sub_out_f32 + dmr_q_el;
+                            if (!comm_.w2_direct_mr_reserve_tx_ahead(
+                                    1u, dmr_q_el, h16_dmr_plan.pad_zero_start_elem, h16_dmr_plan.pad_zero_count,
+                                    d_local_q_1, comm_stream_, h16_dmr_plan.pad_rank_mask, 2ull) ||
+                                !check_cuda(cudaEventRecord(sp_w2_tx_ev_[1], comm_stream_), "pp H16 tx_ev[1] ahead", err_out)) {
+                                if (err_out && err_out->empty()) *err_out = "pp H16 Direct-MR reserve_tx_ahead[1] failed";
+                                return false;
+                            }
                         }
                     }
                     {
@@ -3291,13 +3313,21 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         p24a_l2.active ? static_cast<void*>(d_moe_out_band_) : nullptr,
                         p24a_l2.win_bytes, p24a_l2.pin_bytes, l2_policy_max_win_bytes_);
                     for (int bd = 0; bd < dmr_bands; ++bd) {
-                        const bool fuse_band = use_p24a_fused_sh && !p39e::stage_before_credit(
-                            p39e_tx_stage, bd, had_prev_drain, dmr_lag1, use_p24a_early_res);
-                        const int band_sm = (bd == 0 && !had_prev_drain) ? sm_count : dmr_ovl_sm;
+                        const int gbd = use_decoupled_tx ? ((*decoupled_global_bd)++) : bd;
+                        const uint32_t bslot = use_decoupled_tx
+                            ? (static_cast<uint32_t>(gbd) % dmr_ring_slots)
+                            : static_cast<uint32_t>(bd);
+                        const bool fuse_band = use_decoupled_tx
+                            ? use_p24a_fused_sh
+                            : (use_p24a_fused_sh && !p39e::stage_before_credit(
+                                  p39e_tx_stage, bd, had_prev_drain, dmr_lag1, use_p24a_early_res));
+                        const int band_sm = use_decoupled_tx
+                            ? ((gbd == 0) ? sm_count : dmr_ovl_sm)
+                            : ((bd == 0 && !had_prev_drain) ? sm_count : dmr_ovl_sm);
                         float* d_local_q_b = mb.sub_out_f32 + static_cast<size_t>(bd) * dmr_q_el;
                         const int nt_begin = bd * dmr_tpb;
                         const int nt_end   = nt_begin + dmr_tpb;
-                        const uint32_t desc_idx = static_cast<uint32_t>(bd);
+                        const uint32_t desc_idx = use_decoupled_tx ? 0u : static_cast<uint32_t>(bd);
                         for (int nt0 = nt_begin; nt0 < nt_end; nt0 += dmr_sub_nt) {
                             const int cur_nt = std::min(dmr_sub_nt, nt_end - nt0);
                             if (half_sh_inline && !fuse_band) {
@@ -3311,8 +3341,26 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                     pp_prof, L,
                                     (bd == 0) ? ds41::pp_prof::Stage::kW2WaitTx0 : ds41::pp_prof::Stage::kW2WaitTxN,
                                     stream_);
-                                if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[bd], 0), "pp H16 wait tx_ev", err_out)) {
-                                    return false;
+                                if (use_decoupled_tx) {
+                                    // Mode 1 (Early RX fence): retire `gbd - ring_slots` RX BEFORE reserve_tx.
+                                    // Mode 2 (Late RX fence): defer RX retirement until after W2, before signal_tx!
+                                    if (!h16_decoupled_late_rx && gbd >= static_cast<int>(dmr_ring_slots)) {
+                                        if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[bslot], 0),
+                                                        "pp H16 wait rx_reuse_ev", err_out)) {
+                                            return false;
+                                        }
+                                    }
+                                    if (!comm_.w2_direct_mr_reserve_tx(
+                                            0u, dmr_q_el, h16_dmr_plan.pad_zero_start_elem,
+                                            h16_dmr_plan.pad_zero_count, d_local_q_b, stream_,
+                                            h16_dmr_plan.pad_rank_mask)) {
+                                        if (err_out && err_out->empty()) *err_out = "pp H16 Decoupled reserve_tx failed";
+                                        return false;
+                                    }
+                                } else {
+                                    if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[bd], 0), "pp H16 wait tx_ev", err_out)) {
+                                        return false;
+                                    }
                                 }
                             }
                             ds41::pp_prof::ScopeGuard sg_rw2(pp_prof, L, ds41::pp_prof::Stage::kW2Routed, stream_);
@@ -3384,6 +3432,53 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                 }
                             }
                         }
+                        if (use_decoupled_tx) {
+                            // Mode 2 (Late RX fence): retire `gbd - ring_slots` RX & slot metadata
+                            // AFTER W2 and IMMEDIATELY BEFORE signal_tx publishes new metadata/doorbell!
+                            if (h16_decoupled_late_rx && gbd >= static_cast<int>(dmr_ring_slots)) {
+                                ds41::pp_prof::ScopeGuard sg_lrx(
+                                    pp_prof, L, ds41::pp_prof::Stage::kW2WaitTxN, stream_);
+                                if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[bslot], 0),
+                                                "pp H16 wait late rx_reuse_ev", err_out)) {
+                                    return false;
+                                }
+                            }
+                            // Tail-transition fence on the final Split-AB band (`gbd == total - 1`):
+                            // retire `total - ring_slots` BEFORE signaling `S_last`, guaranteeing that
+                            // ANY subsequent collective `S_last + 1` (even non-pairwise!) hits a retired RX slot!
+                            if (gbd + 1 == h16_decoupled_total_bands &&
+                                h16_decoupled_total_bands >= static_cast<int>(dmr_ring_slots)) {
+                                const uint32_t next_bslot = (bslot + 1u) % dmr_ring_slots;
+                                if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[next_bslot], 0),
+                                                "pp H16 wait tail rx_reuse_ev", err_out)) {
+                                    return false;
+                                }
+                            }
+                            ++comm_seq_;
+                            if (!comm_.w2_direct_mr_signal_tx_decoupled(dmr_q_el, stream_, 0u, bslot)) {
+                                if (err_out) *err_out = "pp H16 Decoupled signal_tx failed";
+                                return false;
+                            }
+                            if (!check_cuda(cudaEventRecord(sp_w2_ev_[bslot], stream_), "pp H16 dec w2_ev", err_out) ||
+                                !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[bslot], 0), "pp H16 comm wait dec w2_ev", err_out)) {
+                                return false;
+                            }
+                            {
+                            ds41::pp_prof::ScopeGuard sg_cw2(pp_prof, L, ds41::pp_prof::Stage::kCommW2Rs, comm_stream_);
+                            if (!comm_.w2_direct_mr_wait_reduce_band(
+                                    d_local_q_b,
+                                    reinterpret_cast<uint16_t*>(use_skip_h4b ? mb.ffn_sub_out_bf16 : mb.sub_out_bf16),
+                                    nullptr,
+                                    dmr_q_el, H, dmr_bcols, bd * dmr_bcols, 0, comm_stream_, bslot)) {
+                                if (err_out) *err_out = "pp H16 Decoupled wait_reduce_band failed";
+                                return false;
+                            }
+                            }
+                            if (!check_cuda(cudaEventRecord(sp_w2_tx_ev_[bslot], comm_stream_), "pp H16 dec rx_reuse_ev", err_out)) {
+                                return false;
+                            }
+                            continue;
+                        }
                         if (!check_cuda(cudaEventRecord(sp_w2_ev_[bd], stream_), "pp H16 w2_ev", err_out) ||
                             !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[bd], 0), "pp H16 comm wait w2_ev", err_out)) {
                             return false;
@@ -3443,6 +3538,13 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         }
                         }
                     }
+                    }
+                    if (use_decoupled_tx) {
+                        if (!check_cuda(cudaEventRecord(mb.ev_w2_rs, comm_stream_), "pp H16 dec w2_rs done", err_out)) {
+                            return false;
+                        }
+                        out_rs_launched = true;
+                        return true;
                     }
                     if (dmr_lag1) {
                         const int last_bd = dmr_bands - 1;
@@ -3551,9 +3653,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
 
             // Reserve B0 before draining the last one or two A bands.
             PendingH16DmrDrain pending_a_drain{};
+            int h16_decoupled_global_bd = 0;
             bool h16_a_rs_done = false;
             if (!run_hybrid_w2_half(mbA, d_expert_offs_, d_expert_mid_, 0, 0, h16_sh_a_precomputed,
-                                    h16_a_rs_done, nullptr, &pending_a_drain)) {
+                                    h16_a_rs_done, nullptr, &pending_a_drain, &h16_decoupled_global_bd)) {
                 return false;
             }
             if (!h16_a_rs_done) {
@@ -3576,7 +3679,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             // Partitioned W2 B (overlapping COMM7 A w2_rs!) -> COMM8 (B w2_rs)
             bool h16_b_rs_done = false;
             if (!run_hybrid_w2_half(mbB, d_expert_mid_, d_expert_offs_ + 1, Ma, Ma, false,
-                                    h16_b_rs_done, &pending_a_drain, nullptr)) {
+                                    h16_b_rs_done, &pending_a_drain, nullptr, &h16_decoupled_global_bd)) {
                 return false;
             }
             if (pending_a_drain.active && !drain_h16_pending(pending_a_drain)) return false;

@@ -1144,6 +1144,7 @@ public:
                     roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
                 if (max_q_bytes >= 256u * sizeof(float)) {
                     hooks.w2_direct_mr_enabled            = true;
+                    hooks.w2_direct_mr_ring_slots         = ds41::comm::kGpuDirectRingSlots;
                     hooks.w2_direct_mr_max_q_bytes        = max_q_bytes;
                     hooks.w2_direct_mr_pairwise_min_bytes = ring_proxy_.pairwise_min_bytes();
                     hooks.w2_direct_mr_ring_ds            = static_cast<void*>(ring_alloc_.dev_state());
@@ -1175,6 +1176,22 @@ public:
                             d_local_q_f32, d_out_bf16, d_out_bf16_b, q_elems,
                             dst_row_stride, band_cols, band_col_base, split_ma_sp, stream, seq_lag);
                     };
+#if defined(DS41_RING_HAS_W2_DECOUPLED_TX)
+                    hooks.w2_direct_mr_signal_tx_decoupled = [this](
+                        size_t q_elems, cudaStream_t stream, uint32_t desc_idx, uint32_t band_slot
+                    ) -> bool {
+                        return this->ring_w2_direct_mr_signal_tx_decoupled(q_elems, stream, desc_idx, band_slot);
+                    };
+                    hooks.w2_direct_mr_wait_reduce_band = [this](
+                        const float* d_local_q_f32, uint16_t* d_out_bf16, uint16_t* d_out_bf16_b,
+                        size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+                        int split_ma_sp, cudaStream_t stream, uint32_t band_slot
+                    ) -> bool {
+                        return this->ring_w2_direct_mr_wait_reduce_band(
+                            d_local_q_f32, d_out_bf16, d_out_bf16_b, q_elems,
+                            dst_row_stride, band_cols, band_col_base, split_ma_sp, stream, band_slot);
+                    };
+#endif
                     if (w2_direct_mr_cdfp16_enabled_ && p16l_ws_.ready()) {
                         hooks.w2_direct_mr_cdfp16_enabled     = true;
                         hooks.w2_direct_mr_cdfp16_cap_q_elems = p16l_ws_.cap_q_elems;
@@ -5302,7 +5319,11 @@ private:
             pad_rank_mask,
             seq_offset);
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
 
     bool ring_w2_direct_mr_signal_tx(size_t q_elems, cudaStream_t stream, uint32_t desc_idx) {
@@ -5373,6 +5394,91 @@ private:
         record_ring_pending_stream(stream);
         return cudaGetLastError() == cudaSuccess;
     }
+
+#if defined(DS41_RING_HAS_W2_DECOUPLED_TX)
+    bool ring_w2_direct_mr_signal_tx_decoupled(
+        size_t q_elems, cudaStream_t stream, uint32_t desc_idx, uint32_t band_slot
+    ) {
+        if (q_elems == 0u) return true;
+        if (world_size_ != 4 || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (band_slot >= ds41::comm::kGpuDirectRingDecoupledBandSlots) return false;
+        const size_t max_q_bytes = std::min(
+            roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+        if (q_elems * sizeof(float) > max_q_bytes) return false;
+        if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
+        if (prof) ++prof->allreduce_calls;
+
+        ds41::comm::GpuDirectRingControl* d_ctrl = ring_alloc_.control_dev();
+        ds41::comm::GpuRingDevState* d_ds        = ring_alloc_.dev_state();
+        if (!d_ctrl || !d_ds) {
+            poisoned_ = true;
+            return false;
+        }
+        const uint32_t flags =
+            (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
+            ds41::comm::kRingFlagInlineHint |
+            ds41::comm::kRingFlagOutputBf16;
+        ds41::comm::ds41_ring_signal_ready_decoupled_kernel<<<1, 1, 0, stream>>>(
+            d_ctrl, ds41::comm::GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
+            static_cast<uint64_t>(q_elems), static_cast<uint32_t>(sizeof(float)), flags, d_ds,
+            static_cast<int>(desc_idx), band_slot);
+        record_ring_pending_stream(stream);
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
+    }
+
+    bool ring_w2_direct_mr_wait_reduce_band(
+        const float* d_local_q_f32, uint16_t* d_out_bf16, uint16_t* d_out_bf16_b,
+        size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+        int split_ma_sp, cudaStream_t stream, uint32_t band_slot
+    ) {
+        if (q_elems == 0u) return true;
+        if (world_size_ != 4 || !d_local_q_f32 || !d_out_bf16) return false;
+        if (band_slot >= ds41::comm::kGpuDirectRingDecoupledBandSlots) return false;
+        if (poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        ds41::comm::GpuDirectRingControl* d_ctrl = ring_alloc_.control_dev();
+        ds41::comm::GpuRingDevState* d_ds        = ring_alloc_.dev_state();
+        if (!d_ctrl || !d_ds) {
+            poisoned_ = true;
+            return false;
+        }
+        const bool is_secondary_stream = (main_stream_ != nullptr && stream != main_stream_);
+        const int block_cap = ds41::prefill_p16b::direct_mr_comm_blocks(
+            is_secondary_stream, w2_comm_blocks_env_set_, w2_comm_blocks_);
+        const int red_blocks = std::min(block_cap, ar_grid_blocks(q_elems));
+
+        ds41::comm::ds41_ring_wait_ready_band_kernel<<<1, 32, 0, stream>>>(
+            d_ctrl, static_cast<uint64_t>(q_elems), band_slot, 40000000u, d_ds);
+        record_ring_pending_stream(stream);
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel<<<red_blocks, 256, 0, stream>>>(
+            d_local_q_f32,
+            reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
+            reinterpret_cast<__nv_bfloat16*>(d_out_bf16_b),
+            static_cast<uint64_t>(q_elems),
+            dst_row_stride, band_cols, band_col_base, split_ma_sp, d_ds, band_slot);
+        record_ring_pending_stream(stream);
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
+    }
+#endif
 
     // Pass 16L: Strict 0-ULP Piggyback Certified Direct-MR CDFP-16 W2 Ring Operations.
     bool ring_w2_direct_mr_cdfp16_reserve_tx(

@@ -1048,10 +1048,11 @@ struct Tp4CommHooks {
 
     // Pass 16B: Producer-to-NIC Direct-MR W2 Slot-5 TX hooks (0-ULP, eliminates 503.3 MB/L stage copy!).
     // Enabled ONLY when GpuDirectRing Direct-MR is active & CDFP-16 is OFF.
-    bool   w2_direct_mr_enabled            = false;
-    size_t w2_direct_mr_max_q_bytes        = 0;
-    size_t w2_direct_mr_pairwise_min_bytes = ~static_cast<size_t>(0); // Fail-closed unless engine exports negotiated proxy threshold
-    void*  w2_direct_mr_ring_ds            = nullptr;
+    bool     w2_direct_mr_enabled            = false;
+    uint32_t w2_direct_mr_ring_slots         = 3u;
+    size_t   w2_direct_mr_max_q_bytes        = 0;
+    size_t   w2_direct_mr_pairwise_min_bytes = ~static_cast<size_t>(0); // Fail-closed unless engine exports negotiated proxy threshold
+    void*    w2_direct_mr_ring_ds            = nullptr;
     std::function<bool(
         uint32_t desc_idx, size_t q_elems, size_t pad_zero_start, size_t pad_zero_count,
         float* d_local_q_f32, cudaStream_t stream, uint32_t pad_rank_mask
@@ -1067,6 +1068,14 @@ struct Tp4CommHooks {
         size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
         int split_ma_sp, cudaStream_t stream, uint64_t seq_lag
     )> w2_direct_mr_wait_reduce;
+    // FlashOverlap Decoupled W2 TX hooks (stream_-side signal + comm_stream_-side per-band wait/reduce).
+    std::function<bool(size_t q_elems, cudaStream_t stream, uint32_t desc_idx, uint32_t band_slot)>
+        w2_direct_mr_signal_tx_decoupled;
+    std::function<bool(
+        const float* d_local_q_f32, uint16_t* d_out_bf16, uint16_t* d_out_bf16_b,
+        size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+        int split_ma_sp, cudaStream_t stream, uint32_t band_slot
+    )> w2_direct_mr_wait_reduce_band;
 
     // Pass 16L: Fused Direct-MR Piggyback Certified 0-ULP CDFP-16 W2 Hooks (opt-in DS41_W2_DIRECT_MR_CDFP16=1).
     // Enabled ONLY when all 4 ranks agree on kClusterCapW2DirectMrCdfp16 & P16lDirectMrWorkspace is ready.

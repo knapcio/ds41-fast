@@ -1261,7 +1261,8 @@ bool GpuDirectRingProxy::reap_single_rail_cq(int pidx, uint32_t rail, uint64_t& 
         slot_pending_sends_[s]         -= 1u;
         total_pending_sends_           -= 1u;
         reaped_out                     += 1u;
-        if (slot_posting_complete_[s] && slot_pending_sends_[s] == 0u) {
+        if (slot_posting_complete_[s] && slot_pending_sends_[s] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&ctrl_->slots[s].send_done_seq, slot_pending_seq_[s]);
         }
     }
@@ -2052,7 +2053,9 @@ void GpuDirectRingProxy::thread_main() {
                 ring_host_or_release_u32(&ctrl_->fault, st);
                 ring_host_to_gpu_dma_fence();
                 ring_host_store_release(&slot.cpu_done_seq, expected_seq);
-                ring_host_store_release(&slot.send_done_seq, expected_seq);
+                // Do NOT publish send_done_seq on a failed operation: partial-post DMA
+                // (e.g. rail 0 posted before rail 1 failed) may still be reading slot.tx_buf;
+                // GPU send-credit waiters unblock fail-closed via ctrl_->fault != 0!
             } else if (!direct_peer_flag_done) {
                 // Legacy / fallback path: ensure all RDMA/CPU writes into slot buffers are
                 // visible to GB10 GPU BEFORE releasing cpu_done_seq!
