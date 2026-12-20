@@ -24,12 +24,12 @@ static void check_dispatch() {
 
     pp::PingPongConfig cfg;
     cfg.hybrid_16k_w1w3 = true;
-    for (int m : {2048, 2560, 2561, 3583, 3584, 4095, 4096, 4112, 8192, 8193, 8212, 16384}) {
+    for (int m : {2048, 2560, 2561, 3583, 3584, 4095, 4096, 4112, 7167, 7168, 8192, 8193, 8212, 16384}) {
         cfg.total_tokens = m;
         const auto sel = pp::select_pingpong_mode(cfg);
-        assert(sel.selected_mode == (m < 3584 ? Mode::kSingleBatch :
+        assert(sel.selected_mode == (m < 7168 ? Mode::kSingleBatch :
             m <= 8192 ? Mode::kAttnPingPongUnifiedMoe : Mode::kHybrid16kW1W3));
-        if (m == 4112) assert(sel.split.a_tokens == 2048 && sel.split.b_tokens == 2064);
+        if (m == 7168) assert(sel.split.a_tokens == 3584 && sel.split.b_tokens == 3584);
         if (m == 8212) assert(sel.split.a_tokens == 4096 && sel.split.b_tokens == 4116);
         assert(w::can_use_w1w3_p24d(m, kHiddenSize, 576, true, false, -1,
                                      0x1000, 0x2000, true, cap) == (m >= 4096));

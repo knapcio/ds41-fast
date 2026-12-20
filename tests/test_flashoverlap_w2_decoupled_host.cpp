@@ -1072,7 +1072,7 @@ void test_live_fault_injection_missing_rail(bool ring4) {
 }
 
 void test_live_partial_post_tx_ownership(bool ring4) {
-    // Regression test for Astra R2 P0 (Failed transport TX ownership race in Mode 2):
+    // Regression test for failed transport TX ownership race in Mode 2:
     //   On Rank 1 at seq=4 (sidx=0): Rail 0 posts successfully with 25ms delayed DMA
     //   reading `tx_buf[0]`, while Rail 1 fails immediately (`post_direct_write_with_flag`
     //   returns false). Mode 2's producer advances toward `next_seq=7` (reusing `sidx=0`).

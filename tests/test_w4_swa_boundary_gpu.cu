@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_w4_swa_boundary_gpu.cu — Wave-4 Astra High 5-Minute Poison-Omitted-
+// tests/test_w4_swa_boundary_gpu.cu — Wave-4 Poison-Omitted-Rows Falsifier +
 //   Rows Falsifier + Cold-L2 Timing Verification for `DS41_PREFILL_SWA_BOUNDARY_AG`
 //
 // Proves 0-ULP (0 bit differences) on GB10 (sm_121a) across:
