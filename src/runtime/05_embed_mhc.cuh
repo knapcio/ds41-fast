@@ -1720,8 +1720,8 @@ __global__ void rt_mhc_split_sinkhorn_kernel(
     if (tid < 4) {
         float b_pre  = dev_load_dense_elem(hc_base, base_dtype, tid);
         float b_post = dev_load_dense_elem(hc_base, base_dtype, 4 + tid);
-        float z_pre  = load_mx(tid) * sc0 + b_pre;
-        float z_post = load_mx(4 + tid) * sc1 + b_post;
+        float z_pre  = fmaf(load_mx(tid), sc0, b_pre);
+        float z_post = fmaf(load_mx(4 + tid), sc1, b_post);
         out_pre[m * 4 + tid]  = (1.0f / (1.0f + expf(-z_pre))) + kHcEps;
         out_post[m * 4 + tid] = 2.0f / (1.0f + expf(-z_post));
     }
@@ -1731,7 +1731,7 @@ __global__ void rt_mhc_split_sinkhorn_kernel(
     const int c = tid & 3;
     const int r_base = r << 2;
     float b_comb = dev_load_dense_elem(hc_base, base_dtype, 8 + tid);
-    float v = load_mx(8 + tid) * sc2 + b_comb;
+    float v = fmaf(load_mx(8 + tid), sc2, b_comb);
 
     // 1. Row-wise softmax(-1) + eps
     {

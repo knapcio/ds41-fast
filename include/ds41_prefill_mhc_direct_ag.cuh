@@ -200,8 +200,10 @@ __device__ __forceinline__ void dev_p21b_sinkhorn_hw16(
     const float sc1 = dev_load_dense_elem(hc_scale, scale_dtype, 1);
     const float sc2 = dev_load_dense_elem(hc_scale, scale_dtype, 2);
     if (sl < 4) {
-        const float z_pre  = mx24[sl] * sc0 + dev_load_dense_elem(hc_base, base_dtype, sl);
-        const float z_post = mx24[4 + sl] * sc1 + dev_load_dense_elem(hc_base, base_dtype, 4 + sl);
+        const float b_pre  = dev_load_dense_elem(hc_base, base_dtype, sl);
+        const float b_post = dev_load_dense_elem(hc_base, base_dtype, 4 + sl);
+        const float z_pre  = fmaf(mx24[sl], sc0, b_pre);
+        const float z_post = fmaf(mx24[4 + sl], sc1, b_post);
         out_pre[static_cast<size_t>(gm) * 4 + sl]  = (1.0f / (1.0f + expf(-z_pre))) + ds41::kHcEps;
         out_post[static_cast<size_t>(gm) * 4 + sl] = 2.0f / (1.0f + expf(-z_post));
     }
@@ -209,7 +211,8 @@ __device__ __forceinline__ void dev_p21b_sinkhorn_hw16(
     const int r = sl >> 2;
     const int c = sl & 3;
     const int r_base = base_lane + (r << 2);
-    float v = mx24[8 + sl] * sc2 + dev_load_dense_elem(hc_base, base_dtype, 8 + sl);
+    const float b_comb = dev_load_dense_elem(hc_base, base_dtype, 8 + sl);
+    float v = fmaf(mx24[8 + sl], sc2, b_comb);
     {
         const float r0 = __shfl_sync(hmask, v, r_base + 0);
         const float r1 = __shfl_sync(hmask, v, r_base + 1);
