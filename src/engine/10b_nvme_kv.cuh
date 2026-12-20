@@ -74,6 +74,8 @@ inline bool nvme_kv_identity(ds41_engine_t* engine, nvk::Digest* out, std::strin
                        static_cast<uint64_t>(pool.num_layers()), static_cast<uint64_t>(pool.packed_only() ? 1 : 0),
                        static_cast<uint64_t>(engine->cfg.rank), static_cast<uint64_t>(engine->cfg.world_size),
                        static_cast<uint64_t>(engine->max_prefill_chunk), static_cast<uint64_t>(engine->vision_enabled ? 1 : 0),
+                       static_cast<uint64_t>(engine->prefill_tail_balance ? 1 : 0),
+                       static_cast<uint64_t>(ds41::comm::kGpuDirectRingSlots),
                        engine->startup_digest, engine->cache_namespace_id,
                        engine->tp4_runtime.dspark_override_digest_u64()}) u64(v);
     for (int r : ds41::kKvCompressRatios) u64(static_cast<uint64_t>(r));

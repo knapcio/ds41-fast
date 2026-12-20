@@ -448,8 +448,9 @@ __global__ void advance_sim_seq_kernel(
 struct SimRankRig {
     ds41::comm::GpuDirectRingControl* h_ctrl = nullptr;
     ds41::comm::GpuRingDevState*      d_ds   = nullptr;
-    uint8_t*                          d_tx[3]{nullptr, nullptr, nullptr};
-    uint8_t*                          d_rx[3][3]{};
+    static constexpr uint32_t kRingSlots = ds41::comm::kGpuDirectRingSlots;
+    uint8_t*                          d_tx[kRingSlots]{};
+    uint8_t*                          d_rx[kRingSlots][3]{};
     ds41::prefill_p16l::cuda::P16lDirectMrWorkspace ws{};
     size_t                            slice_cap = 0u;
 
@@ -467,7 +468,7 @@ struct SimRankRig {
         h_ds.direct_mr_enabled = 1u;
         h_ds.rsbal_enabled = 1u;
         h_ds.rx_capacity_bytes = max_slice;
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             CHECK_CUDA(cudaMalloc(&d_tx[s], 3u * max_slice));
             h_ds.tx_buf[s] = d_tx[s];
             h_ctrl->slots[s].dev_tx_buf = d_tx[s];
@@ -486,7 +487,7 @@ struct SimRankRig {
 
     void destroy() {
         ws.release();
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             if (d_tx[s]) cudaFree(d_tx[s]);
             for (int k = 0; k < 3; ++k) if (d_rx[s][k]) cudaFree(d_rx[s][k]);
         }
@@ -854,7 +855,7 @@ static void bench_cold_l2_gb10(int M) {
 
     ds41::comm::GpuRingDevState h_ds{};
     h_ds.self_rank = 0u;
-    for (int s = 0; s < 3; ++s) {
+    for (uint32_t s = 0u; s < ds41::comm::kGpuDirectRingSlots; ++s) {
         h_ds.tx_buf[s] = d_tx_slab;
         h_ds.direct_tx_slot[s].tx_base   = reinterpret_cast<float*>(d_tx_slab);
         h_ds.direct_tx_slot[s].self_rank = 0u;
@@ -1046,7 +1047,7 @@ static void bench_comm_kernels_16k() {
         std::memcpy(slice.data() + ds41::prefill_p16l::kP16lHeaderBytes, h_c.data(), q_el * sizeof(uint16_t));
         std::memcpy(slice.data() + ds41::prefill_p16l::kP16lHeaderBytes + plan.r1_codes_bytes, h_em.data(), q_el / 32u);
         std::memcpy(slice.data() + bmap_off, h_bm.data(), h_bm.size() * sizeof(uint32_t));
-        CHECK_CUDA(cudaMemcpy(rig.d_rx[2][k], slice.data(), hdr.total_bytes, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(rig.d_rx[ds41::comm::ring_slot_index(6ull, 0ull)][k], slice.data(), hdr.total_bytes, cudaMemcpyHostToDevice));
     }
     CHECK_CUDA(cudaMemcpy(rig.ws.d_self_bmap[0], h_bm.data(), h_bm.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
     advance_sim_seq_kernel<<<1, 1>>>(rig.h_ctrl, rig.d_ds, 6ull);

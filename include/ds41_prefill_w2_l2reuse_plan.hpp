@@ -26,7 +26,10 @@ namespace prefill_p24a {
 inline constexpr int kDefaultP24aL2PinMb     = 13;
 inline constexpr int kMaxP24aL2PinMb         = 18;
 inline constexpr int kP24aFusedSharedK       = 576; // TP4 sharded shared_w2 K = kMoeInterPerRank
-inline constexpr uint32_t kP24aRingSlots     = 3u;  // Matches ds41::comm::kGpuDirectRingSlots
+#ifndef DS41_GPU_DIRECT_RING_SLOTS
+#define DS41_GPU_DIRECT_RING_SLOTS 5u
+#endif
+inline constexpr uint32_t kP24aRingSlots     = static_cast<uint32_t>(DS41_GPU_DIRECT_RING_SLOTS); // Matches ds41::comm::kGpuDirectRingSlots
 
 // ============================================================================
 // Environment Controls (independent kill switches for every P24A component!)
@@ -205,9 +208,14 @@ inline bool verify_p24a_early_reserve_schedule(
     if (num_bands < 2 || gpu_seq_start < initial_seq) return false;
 
     uint64_t gpu_seq = gpu_seq_start;
-    int desc_owner[kP24aRingSlots] = {-1, -1, -1};
-    uint64_t desc_seq[kP24aRingSlots] = {0ull, 0ull, 0ull};
-    uint32_t desc_sidx[kP24aRingSlots] = {0u, 0u, 0u};
+    int desc_owner[kP24aRingSlots];
+    uint64_t desc_seq[kP24aRingSlots];
+    uint32_t desc_sidx[kP24aRingSlots];
+    for (uint32_t j = 0u; j < kP24aRingSlots; ++j) {
+        desc_owner[j] = -1;
+        desc_seq[j]   = 0ull;
+        desc_sidx[j]  = 0u;
+    }
 
     auto do_reserve = [&](int bd, uint64_t seq_off) noexcept -> bool {
         if (bd < 0 || bd >= num_bands) return false;
@@ -246,8 +254,11 @@ inline bool verify_p24a_early_reserve_schedule(
             if (!do_reserve(bd + 2, 2ull)) return false;
         }
     }
-    return (gpu_seq == gpu_seq_start + static_cast<uint64_t>(num_bands)) &&
-           desc_owner[0] == -1 && desc_owner[1] == -1 && desc_owner[2] == -1;
+    if (gpu_seq != gpu_seq_start + static_cast<uint64_t>(num_bands)) return false;
+    for (uint32_t j = 0u; j < kP24aRingSlots; ++j) {
+        if (desc_owner[j] != -1) return false;
+    }
+    return true;
 }
 
 } // namespace prefill_p24a

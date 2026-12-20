@@ -42,6 +42,7 @@
 #include "ds41_predraft_compact.hpp"
 #include "ds41_profiled_budget.hpp"
 #include "ds41_router_l2_prefetch.hpp"
+#include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
 
 #include <cstdio>
@@ -133,6 +134,7 @@ std::vector<Row> table() {
         {"DS41_PP_GLP", "1", kOn, [] { return b(ds41::glp::glp_pingpong_switch_snapshot()); }},
         {"DS41_NVME_KV", "0", kOptIn, [] { return b(ds41::nvme_kv::TierConfig::from_env().enabled); }},
         {"DS41_PREFILL_SLICE", "0", kOptIn, [] { return b(ds41::prefill_slice::Config::from_env().enabled); }},
+        {"DS41_PREFILL_TAIL_BALANCE", "0", kOptIn, [] { return b(ds41::prefill_tail_balance_from_env()); }},
         {"DS41_STREAM_PACE", "0", kOptIn, {}, "front/src/pace.rs", "get(\"DS41_STREAM_PACE\").or_else(|| get(\"DS41_PREFILL_SLICE\")).unwrap_or(0) != 0"},
         {"DS41_PROFILED_BUDGET", "0", kOptIn, [] { return b(ds41::profiled_budget::Config::from_env().enabled); }},
         {"DS41_SPEC_MEM", "0", kOptIn, [] { return b(ds41::explicit_opt_in("DS41_SPEC_MEM")); }},

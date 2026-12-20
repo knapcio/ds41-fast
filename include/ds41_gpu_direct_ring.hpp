@@ -68,7 +68,12 @@ namespace ds41::comm {
 //      FP8 SP collectives) inside the SAME CUDA Graph!
 // ============================================================================
 
-inline constexpr uint32_t kGpuDirectRingSlots          = 3u;
+#ifndef DS41_GPU_DIRECT_RING_SLOTS
+#define DS41_GPU_DIRECT_RING_SLOTS 5u
+#endif
+inline constexpr uint32_t kGpuDirectRingSlots          = static_cast<uint32_t>(DS41_GPU_DIRECT_RING_SLOTS);
+static_assert(kGpuDirectRingSlots >= 3u && kGpuDirectRingSlots <= 8u,
+              "DS41_GPU_DIRECT_RING_SLOTS must be in [3, 8]");
 inline constexpr uint32_t kGpuDirectRingWorldSize      = 4u;
 inline constexpr uint32_t kGpuDirectRingPeers          = 3u;
 inline constexpr size_t   kGpuDirectRingCacheLine      = 128u;
@@ -527,8 +532,8 @@ DS41_RING_HD inline constexpr bool ring_seq_reached(uint64_t observed, uint64_t 
     return static_cast<int64_t>(observed - target) >= 0;
 }
 
-// Wraparound-safe 3-slot mapping relative to `initial_seq`:
-// produces strict 0, 1, 2, 0, 1, 2, ... cadence even across UINT64_MAX -> 0 -> 1!
+// Wraparound-safe N-slot mapping relative to `initial_seq`:
+// produces strict 0, 1, ..., N-1, 0, ... cadence even across UINT64_MAX -> 0 -> 1!
 DS41_RING_HD inline constexpr uint32_t ring_slot_index(uint64_t seq, uint64_t initial_seq = 0ull) noexcept {
     return static_cast<uint32_t>(((seq - initial_seq) - 1ull) % static_cast<uint64_t>(kGpuDirectRingSlots));
 }
@@ -808,7 +813,7 @@ struct alignas(64) GpuRingDevState {
     uint64_t direct_mr_credit_claim;
     uint32_t active_w0_cols;
     uint32_t slot_w0_cols[kGpuDirectRingSlots];
-    // Pass 16B: Direct-MR W2 Slot-5 TX reserved slot descriptors (indexed by desc_idx % 3).
+    // Pass 16B: Direct-MR W2 Slot-5 TX reserved slot descriptors (indexed by desc_idx % kGpuDirectRingSlots).
     GpuRingDirectTxSlot direct_tx_slot[kGpuDirectRingSlots];
 
     // Device-local diagnostics and scheduling. No mapped slab changes.
@@ -1398,9 +1403,9 @@ private:
     size_t                   slab_bytes_ = 0;
 
     // Direct-MR send CQE credit tracking (owned exclusively by proxy worker thread)
-    uint32_t                 slot_pending_sends_[kGpuDirectRingSlots]{0u, 0u, 0u};
-    uint64_t                 slot_pending_seq_[kGpuDirectRingSlots]{0ull, 0ull, 0ull};
-    bool                     slot_posting_complete_[kGpuDirectRingSlots]{true, true, true};
+    uint32_t                 slot_pending_sends_[kGpuDirectRingSlots]{};
+    uint64_t                 slot_pending_seq_[kGpuDirectRingSlots]{};
+    bool                     slot_posting_complete_[kGpuDirectRingSlots]{};
     uint32_t                 peer_rail_pending_[kGpuDirectRingPeers][2]{{0u, 0u}, {0u, 0u}, {0u, 0u}};
     uint32_t                 total_pending_sends_ = 0u;
     // Pass 15 P1-1: Inter-op pairwise Phase 2 RX tracking (owned exclusively by proxy worker thread)

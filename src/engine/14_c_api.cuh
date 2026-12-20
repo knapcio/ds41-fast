@@ -458,8 +458,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             eng->max_prefill_chunk = fcfg.max_batch_tokens;
             std::fprintf(stderr,
-                         "[ds41_engine] rank=%u max_prefill_chunk=%d (DS41_PREFILL_CHUNK max=%d, scratch ~%.0f MiB)\n",
-                         cfg->rank, eng->max_prefill_chunk, ds41::runtime::kMaxPrefillBatch,
+                         "[ds41_engine] rank=%u max_prefill_chunk=%d tail_balance=%d ring_slots=%u (DS41_PREFILL_CHUNK max=%d, scratch ~%.0f MiB)\n",
+                         cfg->rank, eng->max_prefill_chunk, eng->prefill_tail_balance ? 1 : 0,
+                         ds41::comm::kGpuDirectRingSlots, ds41::runtime::kMaxPrefillBatch,
                          static_cast<double>(eng->max_prefill_chunk) * 0.205 + 42.0);
             fcfg.start_layer = start_layer;
             fcfg.end_layer = end_layer;
@@ -812,7 +813,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         eng->prefix_resume_level, eng->prefix_park_enabled && eng->prefix_share_enabled,
                         eng->prefix_park_enabled) ^
                     // DS41_NVME_KV adds a boot vote and a command: every rank must have it, or none.
-                    (ds41::nvme_kv::TierConfig::from_env().enabled ? 0x4E564B5600000001ULL : 0ULL);
+                    (ds41::nvme_kv::TierConfig::from_env().enabled ? 0x4E564B5600000001ULL : 0ULL) ^
+                    // Fail-closed 4-rank agreement on ring depth (0 at legacy 3 slots -> unchanged digest)
+                    // and opt-in balanced tail chunking (0 when off -> unchanged digest).
+                    (ds41::comm::kGpuDirectRingSlots != 3u
+                        ? (0x52494E47534C0000ULL | static_cast<uint64_t>(ds41::comm::kGpuDirectRingSlots))
+                        : 0ULL) ^
+                    (eng->prefill_tail_balance ? 0x5046544200000001ULL : 0ULL);
                 local_agree.binary_digest_u64 = ds41::startup_runtime_config_digest_u64(
                     shard_engram_wkv,
                     shard_qkv,
@@ -1418,7 +1425,7 @@ static ds41_status_t ds41_engine_submit_internal(
                             : ds41::prefix_resume::Provenance{};
                     const auto g = ds41::prefix_image::checkpoint_gate(
                         m.ckpt_id, m.hit_len, static_cast<int32_t>(prompt_len), engine->max_prefill_chunk,
-                        prov, gate_disp, img_marks);
+                        prov, gate_disp, img_marks, engine->prefill_tail_balance && !has_vision);
                     if (g.allowed()) {
                         park_gate = g;
                         return true;
@@ -1473,6 +1480,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 in.chunk = engine->max_prefill_chunk;
                 in.disp = disp;
                 in.prov = engine->slot_resume_prov[static_cast<size_t>(c.slot_id)];
+                in.tail_balance = engine->prefill_tail_balance && !has_vision && img_marks.empty();
                 const pr::Plan p = pr::plan_best(engine->prefix_resume_level, in);
                 if (!pr::resume_beats_checkpoint(p, park_match.found, park_match.hit_len,
                                                  park_match.exact_full_prompt)) {

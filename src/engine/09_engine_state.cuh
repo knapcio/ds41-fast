@@ -66,6 +66,7 @@ struct ds41_engine_t {
     bool use_tp4_runtime = false;
     int num_bound_layers = 0;
     int max_prefill_chunk = 4096;
+    bool prefill_tail_balance = ds41::prefill_tail_balance_from_env();
     ds41::PrefillFairness prefill_fairness{};
     int c64_k0_min_slots = ds41::GlobalScoredPrefixBudget::c64_k0_min_slots();
     int spec_k = 0;            // Controlled by DS41_SPEC_K=0|3|5|6|8 (default 0 => target-only)

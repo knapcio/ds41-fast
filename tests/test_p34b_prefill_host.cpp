@@ -21,25 +21,27 @@ constexpr size_t cap = std::min(ring::kRingSlotRxBytes, ring::kRingSlotTxBytes /
 // slot ownership. The initial sequence need not be aligned to descriptor 0.
 static void schedule(const dual::Plan& p) {
     uint64_t seq = 19;
-    uint64_t desc[3]{}, rx[3]{};
+    constexpr uint32_t kSlots = ring::kGpuDirectRingSlots;
+    uint64_t desc[kSlots]{}, rx[kSlots]{};
     for (int layer = 0; layer < 80; ++layer) {
         const auto start = seq;
         int produced = 0, reduced = 0;
         auto reserve = [&](int i, int offset) {
             assert(seq + offset == start + i + 1);
-            assert(!desc[i % 3] && !rx[ring::ring_slot_index(seq + offset, 7)]);
-            desc[i % 3] = seq + offset;
+            assert(!desc[static_cast<uint32_t>(i) % kSlots] && !rx[ring::ring_slot_index(seq + offset, 7)]);
+            desc[static_cast<uint32_t>(i) % kSlots] = seq + offset;
             return true;
         };
         auto produce = [&](int i) {
             assert(i == produced && !p.is_b(i));
-            assert(desc[i % 3] == seq + 1 && desc[(i + 1) % 3] == seq + 2);
+            assert(desc[static_cast<uint32_t>(i) % kSlots] == seq + 1 &&
+                   desc[static_cast<uint32_t>(i + 1) % kSlots] == seq + 2);
             produced += 2;
             return true;
         };
         auto signal = [&](int i) {
-            assert(i < produced && desc[i % 3] == seq + 1);
-            desc[i % 3] = 0;
+            assert(i < produced && desc[static_cast<uint32_t>(i) % kSlots] == seq + 1);
+            desc[static_cast<uint32_t>(i) % kSlots] = 0;
             ++seq;
             auto& slot = rx[ring::ring_slot_index(seq, 7)];
             assert(!slot);

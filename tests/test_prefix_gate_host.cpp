@@ -8,6 +8,7 @@
 // holds; the cases below are the shapes of those runs plus the class boundaries and a fuzz against
 // a row-level chunk-class model.
 #include "ds41_prefix_resume.hpp"
+#include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
 
 #include <cstdint>
@@ -226,6 +227,120 @@ static void test_short_continuation_redirects() {
     }
 }
 
+static void test_prefill_tail_balance() {
+    // Env parser defaults OFF (opt-in until TP4 qualification).
+    REQUIRE(!ds41::parse_prefill_tail_balance_env(nullptr));
+    REQUIRE(!ds41::parse_prefill_tail_balance_env(""));
+    REQUIRE(!ds41::parse_prefill_tail_balance_env("0"));
+    REQUIRE(ds41::parse_prefill_tail_balance_env("1"));
+
+    // Real-prompt cliff cases at C = 16384:
+    //   17671 -> [8832, 8839] (both >= 8193 Mode 4, boundary 128-aligned)
+    //   18085 -> [8960, 9125] (both >= 8193 Mode 4, boundary 128-aligned)
+    //   16385 -> [8192, 8193] (both >= 8192 >= 4096)
+    //   20479 -> [10240, 10239] (both >= 10239 >= 8193)
+    //   20480 -> [16384, 4096] (untouched: natural tail already >= 4096)
+    REQUIRE(ds41::balanced_long_prefill_chunk(17671, 16384, false) == 16384);
+    REQUIRE(ds41::balanced_long_prefill_chunk(17671, 16384, true)  == 8832);
+    REQUIRE(ds41::balanced_long_prefill_chunk(18085, 16384, true)  == 8960);
+    REQUIRE(ds41::balanced_long_prefill_chunk(16385, 16384, true)  == 8192);
+    REQUIRE(ds41::balanced_long_prefill_chunk(20479, 16384, true)  == 10240);
+    REQUIRE(ds41::balanced_long_prefill_chunk(20480, 16384, true)  == 16384);
+    REQUIRE(ds41::balanced_long_prefill_chunk(34000, 16384, true)  == 16384);
+    REQUIRE(ds41::balanced_long_prefill_chunk(34000 - 16384, 16384, true) == 8704);
+
+    // Exhaustive sweep across P = 1..65536 for C in {2048, 4096, 8192, 16384}:
+    for (int32_t max_c : {2048, 4096, 8192, 16384}) {
+        for (int32_t P = 1; P <= 65536; P += (P < 24576 ? 1 : 97)) {
+            int32_t rem = P;
+            int32_t pos = 0;
+            int32_t last_m = 0;
+            while (rem > 0) {
+                const auto pl = ds41::plan_interleaved_prefill({{1u, rem, P, 0u}}, max_c, 0, 0, nullptr, true);
+                REQUIRE(pl.size() == 1u);
+                const int32_t m = pl[0].chunk_tokens;
+                REQUIRE(m > 0 && m <= max_c && m <= rem);
+                REQUIRE(m == pr::cold_chunk_take(rem, max_c, true, pr::kKernelClassMinRows));
+                if (rem > m) {
+                    // Every non-final chunk boundary stays even and 128-aligned when balanced.
+                    REQUIRE((m % 2) == 0);
+                    if (max_c >= 2 * pr::kKernelClassMinRows) {
+                        REQUIRE(((pos + m) % pr::kGranule) == 0);
+                    }
+                }
+                if (P >= pr::kKernelClassMinRows && max_c >= 2 * pr::kKernelClassMinRows) {
+                    REQUIRE(m >= pr::kKernelClassMinRows);
+                }
+                int32_t cs = 0, ce = 0;
+                pr::cold_chunk_covering(pos, P, max_c, true, pr::kKernelClassMinRows, cs, ce);
+                REQUIRE(cs == pos && ce == pos + m);
+                pos += m;
+                rem -= m;
+                last_m = m;
+            }
+            REQUIRE(pos == P);
+            REQUIRE(last_m == pr::cold_final_chunk_rows(P, max_c, true, pr::kKernelClassMinRows));
+        }
+    }
+
+    // Prefix checkpoint gate + cone resume synergy on cliff prompt P = 17671:
+    //   Stock (tail_balance=false): cold final is 1287 < 4096 -> rejected with kColdFinalClass.
+    //   Balanced (tail_balance=true): cold final is 8839 >= 4096 -> allowed for hit=8192 (+9479 >= 4096)!
+    {
+        const int32_t hit = 8192;
+        const int32_t P   = 17671;
+        pr::Provenance pv{};
+        pv.observe_prefill_chunk(0, hit, hit, C);
+        const auto g_off = pr::checkpoint_gate(0, hit, P, C, pv, {}, false);
+        REQUIRE(!g_off.allowed() && g_off.verdict == pr::CkptGate::kColdFinalClass);
+        const auto g_on = pr::checkpoint_gate(0, hit, P, C, pv, {}, true);
+        REQUIRE(g_on.allowed() && g_on.first_chunk == P - hit);
+
+        // Cone resume on P = 17671 with balanced donor [8832, 8839]:
+        pr::Provenance pv_bal{};
+        pv_bal.observe_prefill_chunk(0, 8832, P, C);
+        pv_bal.observe_prefill_chunk(8832, 8839, P, C);
+        REQUIRE(pv_bal.relaxed_end == P);
+        pr::Inputs in{};
+        in.lcp = 14000;
+        in.prompt_len = P;
+        in.donor_len = P;
+        in.chunk = C;
+        in.prov = pv_bal;
+        in.tail_balance = true;
+        const pr::Plan rp = pr::plan_best(pr::kLevelCone, in);
+        REQUIRE(rp.found && pr::plan_invariants_hold(rp, in));
+        REQUIRE(rp.replay_start + rp.first_chunk == P);
+        REQUIRE(rp.first_chunk >= pr::kKernelClassMinRows);
+
+        // Regression: DS41_PREFIX_CLASS_MIN_M override must NOT alter the modeled
+        // cold chunk schedule (scheduler always balances at kPrefillTailBalanceMinRows = 4096).
+        // At C=16384, P=21000, th.kernel_min_m=5000: actual cold chunks are [16384, 4616]
+        // (4616 >= 4096 so scheduler does NOT split), and 4616 < 5000 MUST fail kColdFinalClass!
+        static_assert(ds41::kPrefillTailBalanceMinRows == pr::kKernelClassMinRows,
+                      "scheduler and prefix planner must share exact balance threshold");
+        pr::DispatchThresholds th5k{};
+        th5k.kernel_min_m = 5000;
+        const auto g_5k = pr::checkpoint_gate(0, hit, 21000, C, pv, th5k, true);
+        REQUIRE(!g_5k.allowed() && g_5k.verdict == pr::CkptGate::kColdFinalClass);
+
+        // Regression: per-request persistent vision flag isolates vision prompts
+        // without perturbing concurrent text requests in the same prefill queue.
+        const std::vector<ds41::PrefillQueueItem> mixed_q = {
+            {10u, 17671, 17671, 2u, true},   // text request (selected by wait_turns)
+            {20u, 17671, 17671, 0u, false},  // unrelated queued vision request
+        };
+        const auto pl_txt = ds41::plan_interleaved_prefill(mixed_q, C, 512, 16, nullptr, true);
+        REQUIRE(pl_txt.size() == 1u && pl_txt[0].request_id == 10u && pl_txt[0].chunk_tokens == 8832);
+        const std::vector<ds41::PrefillQueueItem> vis_q = {
+            {20u, 17671, 17671, 1u, false},  // vision request stays fixed-C even after image rows pass
+        };
+        const auto pl_vis = ds41::plan_interleaved_prefill(vis_q, C, 512, 16, nullptr, true);
+        REQUIRE(pl_vis.size() == 1u && pl_vis[0].request_id == 20u && pl_vis[0].chunk_tokens == 16384);
+    }
+    std::printf("  prefill tail balance: OK (16385..20479 balanced >= 4096, 128-aligned, gate/resume exact)\n");
+}
+
 int main() {
     test_short_continuation_shapes();
     test_growing_conversation_shapes();
@@ -233,6 +348,7 @@ int main() {
     test_gate_fuzz();
     test_gated_search();
     test_short_continuation_redirects();
+    test_prefill_tail_balance();
     std::printf("test_prefix_gate_host: OK\n");
     return 0;
 }

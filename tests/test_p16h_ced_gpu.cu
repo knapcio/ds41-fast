@@ -1307,7 +1307,8 @@ static void run_all_tests() {
     std::printf("\n[Bench B] Fixed-M 20-Layer Cold-L2 MoE (W1W3 + W2 + C4 pack) Before vs After:\n");
     {
         float *d_out_f32, *d_c4_buf, *d_band_buf, *d_loc_q;
-        uint8_t* d_tx_slabs[3];
+        constexpr uint32_t kRingSlots = ds41::comm::kGpuDirectRingSlots;
+        uint8_t* d_tx_slabs[kRingSlots]{};
         ds41::comm::GpuRingDevState* d_ds = nullptr;
         CHECK_CUDA(cudaMalloc(&d_out_f32, static_cast<size_t>(MAX_M) * H * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_c4_buf,  static_cast<size_t>(MAX_M + 4) * H * sizeof(float)));
@@ -1316,7 +1317,7 @@ static void run_all_tests() {
         ds41::comm::GpuRingDevState h_ds{};
         h_ds.self_rank = 0u;
         h_ds.direct_mr_enabled = 1u;
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             CHECK_CUDA(cudaMalloc(&d_tx_slabs[s], 3u * static_cast<size_t>(MAX_M / 4 + 4) * 1024 * sizeof(float)));
             h_ds.tx_buf[s] = d_tx_slabs[s];
             h_ds.direct_tx_slot[s].tx_base   = reinterpret_cast<float*>(d_tx_slabs[s]);
@@ -1552,7 +1553,7 @@ static void run_all_tests() {
 
         CHECK_CUDA(cudaFree(d_out_f32)); CHECK_CUDA(cudaFree(d_c4_buf)); CHECK_CUDA(cudaFree(d_band_buf));
         CHECK_CUDA(cudaFree(d_loc_q)); CHECK_CUDA(cudaFree(d_ds));
-        for (int s = 0; s < 3; ++s) CHECK_CUDA(cudaFree(d_tx_slabs[s]));
+        for (uint32_t s = 0u; s < kRingSlots; ++s) CHECK_CUDA(cudaFree(d_tx_slabs[s]));
     }
 
     // 4. Router M=61 & M=108 Cold-L2 (40L)

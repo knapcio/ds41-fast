@@ -144,11 +144,12 @@ inline uint64_t fnv1a_mix_u64(uint64_t h, uint64_t v) noexcept {
 }
 
 inline uint64_t encode_direct_wr_id(uint32_t slot_idx, uint64_t seq) noexcept {
-    return (static_cast<uint64_t>(slot_idx & 0x3u) << 60) | (seq & 0x0FFFFFFFFFFFFFFFull);
+    static_assert(kGpuDirectRingSlots <= 16u, "WR ID carries 4-bit slot index in bits [60..63]");
+    return (static_cast<uint64_t>(slot_idx & 0xFu) << 60) | (seq & 0x0FFFFFFFFFFFFFFFull);
 }
 
 inline uint32_t decode_direct_wr_slot(uint64_t wr_id) noexcept {
-    return static_cast<uint32_t>((wr_id >> 60) & 0x3ull);
+    return static_cast<uint32_t>((wr_id >> 60) & 0xFull);
 }
 
 } // namespace
@@ -990,7 +991,11 @@ inline void GpuDirectRingProxy::reduce_rsag(const float* const src[4], uint16_t*
     rsag_parallel_jobs_.store(rsag_pool_->reduce(src, dst, count), std::memory_order_relaxed);
 }
 
-GpuDirectRingProxy::GpuDirectRingProxy() = default;
+GpuDirectRingProxy::GpuDirectRingProxy() {
+    for (uint32_t s = 0u; s < kGpuDirectRingSlots; ++s) {
+        slot_posting_complete_[s] = true;
+    }
+}
 
 GpuDirectRingProxy::~GpuDirectRingProxy() {
     stop();

@@ -213,7 +213,82 @@ struct Inputs {
     int32_t chunk        = 0;     // engine max_prefill_chunk C
     Provenance prov{};
     DispatchThresholds disp{};
+    bool    tail_balance = false; // DS41_PREFILL_TAIL_BALANCE active for this text prompt
 };
+
+// Matches ds41::balanced_long_prefill_chunk() exactly without coupling header includes.
+inline constexpr int32_t cold_chunk_take(int32_t remaining, int32_t chunk, bool tail_balance = false,
+                                         int32_t min_tail = kKernelClassMinRows) noexcept {
+    const int32_t c = (chunk / 2) * 2;
+    if (remaining <= 0 || c <= 0) return 0;
+    if (!tail_balance || remaining <= c || min_tail <= 0 || c < 2 * min_tail || remaining - c >= min_tail) {
+        return std::min(c, remaining);
+    }
+    const int32_t half = (remaining + 1) / 2;
+    const int32_t aligned_down = (half / kGranule) * kGranule;
+    const int32_t aligned_up   = ((half + kGranule - 1) / kGranule) * kGranule;
+    if (aligned_down >= min_tail && aligned_down <= c &&
+        (remaining - aligned_down) >= min_tail && (remaining - aligned_down) <= c) {
+        return aligned_down;
+    }
+    if (aligned_up >= min_tail && aligned_up <= c &&
+        (remaining - aligned_up) >= min_tail && (remaining - aligned_up) <= c) {
+        return aligned_up;
+    }
+    int32_t even_half = (half / 2) * 2;
+    if (even_half < min_tail) even_half = ((min_tail + 1) / 2) * 2;
+    if (even_half > c) even_half = c;
+    return even_half;
+}
+
+// Cold chunk [start, end) covering position `pos` in [0, prompt_len).
+inline constexpr void cold_chunk_covering(int32_t pos, int32_t prompt_len, int32_t chunk, bool tail_balance,
+                                          int32_t min_tail, int32_t& out_start, int32_t& out_end) noexcept {
+    const int32_t c = (chunk / 2) * 2;
+    if (c <= 0 || prompt_len <= 0 || pos < 0 || pos >= prompt_len) {
+        out_start = 0;
+        out_end = 0;
+        return;
+    }
+    if (!tail_balance || min_tail <= 0 || c < 2 * min_tail) {
+        const int64_t k = static_cast<int64_t>(pos) / c;
+        out_start = static_cast<int32_t>(k * c);
+        out_end = static_cast<int32_t>(std::min<int64_t>((k + 1) * c, prompt_len));
+        return;
+    }
+    // All full chunks strictly before a possible balanced last pair stay at exact multiples of c.
+    const int32_t tail_rem = prompt_len % c;
+    if (prompt_len <= c || tail_rem == 0 || tail_rem >= min_tail) {
+        const int64_t k = static_cast<int64_t>(pos) / c;
+        out_start = static_cast<int32_t>(k * c);
+        out_end = static_cast<int32_t>(std::min<int64_t>((k + 1) * c, prompt_len));
+        return;
+    }
+    const int32_t pair_start = prompt_len - (c + tail_rem); // >= 0 and multiple of c
+    if (pos < pair_start) {
+        const int64_t k = static_cast<int64_t>(pos) / c;
+        out_start = static_cast<int32_t>(k * c);
+        out_end = static_cast<int32_t>((k + 1) * c);
+        return;
+    }
+    const int32_t c0 = cold_chunk_take(prompt_len - pair_start, c, true, min_tail);
+    const int32_t mid = pair_start + c0;
+    if (pos < mid) {
+        out_start = pair_start;
+        out_end = mid;
+    } else {
+        out_start = mid;
+        out_end = prompt_len;
+    }
+}
+
+inline constexpr int32_t cold_final_chunk_rows(int32_t prompt_len, int32_t chunk, bool tail_balance = false,
+                                               int32_t min_tail = kKernelClassMinRows) noexcept {
+    if (prompt_len <= 0 || chunk <= 0) return 0;
+    int32_t s = 0, e = 0;
+    cold_chunk_covering(prompt_len - 1, prompt_len, chunk, tail_balance, min_tail, s, e);
+    return e - s;
+}
 
 // Shared preconditions. A plan always has s >= kGranule, s % kGranule == 0,
 // w % kGranule == 0, s + kEncoderCone <= w, w <= min(d, donor_len), P - s >= kMinReplay,
@@ -223,12 +298,16 @@ inline bool plan_invariants_hold(const Plan& p, const Inputs& in) noexcept {
     if (!p.found) return true;
     const int32_t s = p.replay_start, w = p.keep_len, m1 = p.first_chunk;
     const int32_t b1 = s + m1;
+    int32_t cs = 0, ce = 0;
+    cold_chunk_covering(s, in.prompt_len, in.chunk, in.tail_balance, kKernelClassMinRows, cs, ce);
+    const bool boundary_ok = (b1 == in.prompt_len) || (b1 == ce) ||
+                             (!in.tail_balance && in.chunk > 0 && (b1 % in.chunk) == 0);
     return s >= kGranule && (s % kGranule) == 0 && (w % kGranule) == 0 &&
            s + kEncoderCone <= w && w <= in.lcp && w <= in.donor_len &&
            in.lcp <= in.prompt_len && in.prompt_len - s >= kMinReplay &&
            m1 > kBinvSmallMaxM && m1 <= in.chunk && w <= b1 &&
            dispatch_class(m1, in.disp) == dispatch_class(in.chunk, in.disp) &&
-           (b1 == in.prompt_len || (in.chunk > 0 && (b1 % in.chunk) == 0)) &&
+           boundary_ok &&
            (in.chunk % 2) == 0;
 }
 
@@ -291,15 +370,14 @@ inline Plan plan_cone(const Inputs& in) noexcept {
     if (w0 <= 0) return p;
     int32_t s = floor_to(std::min(w0 - kEncoderCone, P - kMinReplay), kGranule);
     for (; s >= kGranule; s -= kGranule) {
-        const int64_t next = (static_cast<int64_t>(s) / C + 1) * C;  // next cold chunk boundary
-        const int32_t b1 = static_cast<int32_t>(std::min<int64_t>(next, P));
+        int32_t cold_start = 0, b1 = 0;
+        cold_chunk_covering(s, P, C, in.tail_balance, kKernelClassMinRows, cold_start, b1);
         const int32_t m1 = b1 - s;
         const int32_t w = std::min(w0, floor_to(b1, kGranule));
         if (m1 <= kBinvSmallMaxM || s + kEncoderCone > w) continue;
         // Dispatch parity: the lead-in chunk, the cold chunk holding its rows (and the kept
         // donor rows) and a full chunk must share one kernel-dispatch class.
-        const int64_t cold_start = (static_cast<int64_t>(s) / C) * C;
-        const int64_t m_cold = std::min<int64_t>(C, P - cold_start);
+        const int64_t m_cold = static_cast<int64_t>(b1 - cold_start);
         const uint32_t cls = dispatch_class(C, in.disp);
         if (dispatch_class(m1, in.disp) != cls || dispatch_class(m_cold, in.disp) != cls) continue;
         p.found = true;
@@ -538,16 +616,16 @@ struct CkptGateResult {
 inline constexpr int32_t long_lane_chunk(int32_t chunk) noexcept { return (chunk / 2) * 2; }
 
 // True if a continuation of `rows` rows starting with a `first`-row chunk keeps every chunk in
-// class `cls` (first, then min(rest, long_lane_chunk(C)) chunks).
+// class `cls` (first, then cold_chunk_take(rest, C, tail_balance, kKernelClassMinRows) chunks).
 inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t chunk, uint32_t cls,
-                                         const DispatchThresholds& th) noexcept {
+                                         const DispatchThresholds& th, bool tail_balance = false) noexcept {
     const int32_t c = long_lane_chunk(chunk);
     if (first <= 0 || first > chunk || first > rows || c <= 0) return false;
     if (dispatch_class(first, th) != cls) return false;
     int32_t rest = rows - first;
     while (rest > 0) {
-        const int32_t m = std::min(rest, c);
-        if (dispatch_class(m, th) != cls) return false;
+        const int32_t m = cold_chunk_take(rest, c, tail_balance, kKernelClassMinRows);
+        if (m <= 0 || dispatch_class(m, th) != cls) return false;
         rest -= m;
     }
     return true;
@@ -555,7 +633,8 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
 
 inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
                                       const Provenance& prov,
-                                      const DispatchThresholds& th = DispatchThresholds{}) noexcept {
+                                      const DispatchThresholds& th = DispatchThresholds{},
+                                      bool tail_balance = false) noexcept {
     CkptGateResult r;
     if (chunk <= kBinvSmallMaxM || hit <= 0 || prompt_len <= 0 || hit > prompt_len) return r;
     if (hit == prompt_len) {
@@ -564,7 +643,7 @@ inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prom
     }
     const uint32_t cls = dispatch_class(chunk, th);
     const int32_t cold_c = long_lane_chunk(chunk);
-    const int32_t cold_final = prompt_len - ((prompt_len - 1) / cold_c) * cold_c;
+    const int32_t cold_final = cold_final_chunk_rows(prompt_len, cold_c, tail_balance, kKernelClassMinRows);
     if (dispatch_class(cold_final, th) != cls) {
         r.verdict = CkptGate::kColdFinalClass;
         return r;
@@ -576,9 +655,13 @@ inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prom
     const int32_t rows = prompt_len - hit;
     const int32_t c = long_lane_chunk(chunk);
     const int32_t n = (rows + c - 1) / c;
-    const int32_t cands[2] = {rows - (n - 1) * c, (rows + n - 1) / n};
+    const int32_t cands[3] = {
+        rows - (n - 1) * c,
+        tail_balance ? cold_chunk_take(rows, c, true, kKernelClassMinRows) : (rows + n - 1) / n,
+        (rows + n - 1) / n
+    };
     for (int32_t f : cands) {
-        if (continuation_chunks_in_class(rows, f, chunk, cls, th)) {
+        if (continuation_chunks_in_class(rows, f, chunk, cls, th, tail_balance)) {
             r.verdict = CkptGate::kAllow;
             r.first_chunk = f;
             return r;

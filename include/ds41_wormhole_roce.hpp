@@ -494,11 +494,12 @@ inline uint64_t wh_fnv1a_mix(uint64_t h, uint64_t v) noexcept {
 }
 
 inline uint64_t wh_encode_wr_id(uint32_t slot_idx, uint64_t seq) noexcept {
-    return (static_cast<uint64_t>(slot_idx & 0x3u) << 60) | (seq & 0x0FFFFFFFFFFFFFFFull);
+    static_assert(kWormholeSlots <= 16u, "WR ID carries 4-bit slot index in bits [60..63]");
+    return (static_cast<uint64_t>(slot_idx & 0xFu) << 60) | (seq & 0x0FFFFFFFFFFFFFFFull);
 }
 
 inline uint32_t wh_decode_wr_slot(uint64_t wr_id) noexcept {
-    return static_cast<uint32_t>((wr_id >> 60) & 0x3ull);
+    return static_cast<uint32_t>((wr_id >> 60) & 0xFull);
 }
 
 inline uint64_t wh_decode_wr_seq(uint64_t wr_id) noexcept {
@@ -819,7 +820,11 @@ struct WormholeProxyConfig {
 
 class WormholeRoceProxy {
 public:
-    WormholeRoceProxy() = default;
+    WormholeRoceProxy() {
+        for (uint32_t s = 0u; s < kWormholeSlots; ++s) {
+            slot_posting_complete_[s] = true;
+        }
+    }
     ~WormholeRoceProxy() { stop(); }
 
     WormholeRoceProxy(const WormholeRoceProxy&) = delete;
@@ -1511,9 +1516,9 @@ private:
     WormholeProxyConfig         cfg_{};
     bool                        direct_mr_active_ = false;
 
-    uint32_t slot_pending_sends_[kWormholeSlots]{0u, 0u, 0u};
-    bool     slot_posting_complete_[kWormholeSlots]{true, true, true};
-    uint64_t slot_pending_seq_[kWormholeSlots]{0ull, 0ull, 0ull};
+    uint32_t slot_pending_sends_[kWormholeSlots]{};
+    bool     slot_posting_complete_[kWormholeSlots]{};
+    uint64_t slot_pending_seq_[kWormholeSlots]{};
     uint32_t peer_rail_pending_[kWormholePeers][2]{{0u, 0u}, {0u, 0u}, {0u, 0u}};
     uint32_t total_pending_sends_ = 0u;
 

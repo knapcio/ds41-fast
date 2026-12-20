@@ -48,12 +48,14 @@ static void paired() {
         assert(next == 5120);
         assert(plan.b.pad_zero_rows == (4 - (m % 4)) % 4);
     }
-    // A9 and A8 still have live RX buffers when B0 is reserved.
-    for (uint64_t seq = 11; seq < 200; ++seq) {
+    // A9 and A8 still have live RX buffers when B0 is reserved; with N slots,
+    // seq + 1 is disjoint from the prior N - 1 bands and wraps cleanly at N.
+    for (uint64_t seq = 11 + ring::kGpuDirectRingSlots; seq < 200; ++seq) {
         const auto next = ring::ring_slot_index(seq + 1, 7);
-        assert(next != ring::ring_slot_index(seq, 7));
-        assert(next != ring::ring_slot_index(seq - 1, 7));
-        assert(next == ring::ring_slot_index(seq - 2, 7));
+        for (uint64_t d = 0; d + 1u < ring::kGpuDirectRingSlots; ++d) {
+            assert(next != ring::ring_slot_index(seq - d, 7));
+        }
+        assert(next == ring::ring_slot_index(seq + 1u - ring::kGpuDirectRingSlots, 7));
     }
 }
 

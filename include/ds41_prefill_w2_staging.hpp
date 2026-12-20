@@ -24,13 +24,18 @@ DS41_PP_HD constexpr int tile_row(int work, int siblings) noexcept {
            siblings == 1 ? work : work / siblings;
 }
 
+#ifndef DS41_GPU_DIRECT_RING_SLOTS
+#define DS41_GPU_DIRECT_RING_SLOTS 5u
+#endif
+
 // Only the shared projection is independent of the TX descriptor. B0 can
-// wait for the A tail and B1 for its deferred drains. From band 3 on, a
-// reservation recycles a slot from this half and can trail a lag-1 RX.
+// wait for the A tail and B1 for its deferred drains. From band kGpuDirectRingSlots on,
+// a reservation recycles a slot from this half and can trail a lag-1 RX.
 // Do not change the actual reserve, signal, wait or reduce sequence.
 inline constexpr bool stage_before_credit(bool enabled, int band, bool previous_drain,
-                                           bool lag1, bool ahead) noexcept {
-    return enabled && lag1 && !ahead && (band >= 3 || (previous_drain && band < 2));
+                                           bool lag1, bool ahead,
+                                           int ring_slots = static_cast<int>(DS41_GPU_DIRECT_RING_SLOTS)) noexcept {
+    return enabled && lag1 && !ahead && (band >= ring_slots || (previous_drain && band < 2));
 }
 
 enum class Addend { none, band, external };

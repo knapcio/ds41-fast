@@ -233,7 +233,24 @@ void test_allocator_and_layout() {
     CHECK((reinterpret_cast<uintptr_t>(ctrl) & (kGpuDirectRingPageAlign - 1u)) == 0u,
           "control header not page-aligned");
     CHECK(ctrl->gpu_seq_counter == 42ull && ctrl->initial_seq == 42ull, "bad initial_seq");
-    CHECK(ctrl->self_rank == 2u && ctrl->world_size == 4u && ctrl->num_slots == 3u, "bad ctrl metadata");
+    CHECK(ctrl->self_rank == 2u && ctrl->world_size == 4u && ctrl->num_slots == kGpuDirectRingSlots, "bad ctrl metadata");
+    // Verify wraparound-safe slot indexing across UINT64_MAX -> 0 -> 1 for any slot depth.
+    {
+        constexpr uint64_t wrap_init = std::numeric_limits<uint64_t>::max() - 2ull;
+        for (uint64_t step = 1ull; step <= 24ull; ++step) {
+            const uint64_t seq = wrap_init + step;
+            CHECK(ring_slot_index(seq, wrap_init) == static_cast<uint32_t>((step - 1ull) % kGpuDirectRingSlots),
+                  "ring_slot_index wraparound mismatch");
+        }
+        // Production slab accounting: per_slot = 36 + 3*12 + 3 = 75 MiB/slot (+150 MiB for 5 vs 3).
+        const size_t prod_per_slot = kRingSlotTxBytes + kGpuDirectRingPeers * kRingSlotRxBytes + kRingSlotAuxBytes;
+        CHECK(prod_per_slot == 75u * 1024u * 1024u, "expected 75 MiB per ring slot");
+        CHECK(ctrl->slab_bytes == ((sizeof(GpuDirectRingControl) + kGpuDirectRingPageAlign - 1u) &
+                                   ~(kGpuDirectRingPageAlign - 1u)) +
+                                      static_cast<size_t>(kGpuDirectRingSlots) *
+                                          (cfg.slot_tx_bytes + kGpuDirectRingPeers * cfg.slot_rx_bytes + cfg.slot_aux_bytes),
+              "slab_bytes accounting mismatch");
+    }
 
     for (uint32_t s = 0u; s < kGpuDirectRingSlots; ++s) {
         const GpuDirectRingSlot& sl = ctrl->slots[s];

@@ -349,13 +349,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
         int longest = 0;
         bool first = false;
+        bool longest_allow_tb = true;
         for (const auto& [id, r] : engine->reqs) {
             const int left = static_cast<int>(r.prompt.size()) - r.prefill_done;
             if (r.cancelled || r.faulted() || r.exact_prefix_hit_pending_sample || left <= 0) continue;
             if (static_cast<int>(r.prompt.size()) < slice.cfg.min_rows) return {};
-            if (left > longest) { longest = left; first = r.prefill_done == 0; }
+            if (left > longest) {
+                longest = left;
+                first = r.prefill_done == 0;
+                longest_allow_tb = !(r.has_vision || !r.images.empty());
+            }
         }
-        const int rows = std::min(longest, engine->max_prefill_chunk);
+        const int rows = ds41::balanced_long_prefill_chunk(
+            longest, engine->max_prefill_chunk, engine->prefill_tail_balance && longest_allow_tb);
         return {rows, first, rows == longest, longest - rows};
     };
     auto prompt_ms = [&](uint64_t id) {
@@ -379,8 +385,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         auto& r = it->second;
         if (!r.cancelled && !r.faulted() && !r.exact_prefix_hit_pending_sample &&
             r.prefill_done < static_cast<int32_t>(r.prompt.size())) {
+            const bool req_allow_tb = !(r.has_vision || !r.images.empty());
             pf_q.push_back({id, static_cast<int32_t>(r.prompt.size()) - r.prefill_done,
-                            static_cast<int32_t>(r.prompt.size()), r.prefill_wait_turns++});
+                            static_cast<int32_t>(r.prompt.size()), r.prefill_wait_turns++, req_allow_tb});
         }
     }
     const int32_t pf_short_thresh = engine->batch_prefill_enabled ? 512 : 256;
@@ -388,7 +395,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         ? static_cast<int32_t>(std::max<uint32_t>(16u, engine->cfg.max_slots))
         : 4;
     auto pf_plan = ds41::plan_interleaved_prefill(
-        pf_q, engine->max_prefill_chunk, pf_short_thresh, pf_max_short, &engine->prefill_fairness);
+        pf_q, engine->max_prefill_chunk, pf_short_thresh, pf_max_short, &engine->prefill_fairness,
+        engine->prefill_tail_balance);
     for (const auto& sl : pf_plan) engine->reqs.at(sl.request_id).prefill_wait_turns = 0;
     const int pf_batch_cap = engine->tp4_runtime.has_dspark()
         ? std::min(2048, dspark_batch_tap_row_cap(engine))
@@ -570,9 +578,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             auto& r = engine->reqs.at(sl.request_id);
             int chunk_sel = std::min(sl.chunk_tokens, engine->max_prefill_chunk);
             if (r.resume_first_chunk > 0) {
-                // DS41_PREFIX_RESUME: the first replay chunk stops on the cold chunk boundary so all
-                // later chunks are identical to a cold prefill's (see plan_cone).
-                chunk_sel = std::min(chunk_sel, r.resume_first_chunk);
+                // DS41_PREFIX_RESUME: the first replay/continuation chunk stops on the exact planned
+                // boundary so all later chunks match the cold run (never clipped by tail_balance).
+                const int rem = static_cast<int>(r.prompt.size()) - r.prefill_done;
+                chunk_sel = std::min(std::min(rem, engine->max_prefill_chunk), r.resume_first_chunk);
                 r.resume_first_chunk = 0;
             }
             const int chunk = chunk_sel;

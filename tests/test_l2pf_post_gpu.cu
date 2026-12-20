@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
         for (int r = -1; r < reps; ++r) for (int ai = 0; ai < NA; ++ai) {
             const int a = r & 1 ? NA - 1 - ai : ai;  // balanced order
             GpuRingDevState d{}; d.direct_mr_enabled = 1; d.rx_capacity_bytes = kRx; d.self_rank = 0;
-            for (int s = 0; s < 3; ++s) { d.aux_buf[s] = rx; for (int p = 0; p < 3; ++p) d.rx_buf[s][p] = rx + (p + 1) * kRx; }
+            for (uint32_t s = 0u; s < kGpuDirectRingSlots; ++s) { d.aux_buf[s] = rx; for (int p = 0; p < 3; ++p) d.rx_buf[s][p] = rx + (p + 1) * kRx; }
             CHECK_CUDA(cudaDeviceSynchronize());
             memset((void*)ctrl, 0, sizeof *ctrl); CHECK_CUDA(cudaMemcpy(ds, &d, sizeof d, cudaMemcpyHostToDevice));
             cudaEventRecord(b0, S); CHECK_CUDA(cudaGraphLaunch(ex[a], S)); cudaEventRecord(b1, S);

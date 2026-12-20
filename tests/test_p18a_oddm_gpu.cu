@@ -466,10 +466,9 @@ struct OddmW2Harness {
     ds41::comm::GpuDirectRingControl* h_ctrl = nullptr;
     ds41::comm::GpuDirectRingControl* d_ctrl = nullptr;
     ds41::comm::GpuRingDevState*      d_ds   = nullptr;
-    uint8_t* d_tx_slab[3]    = {nullptr, nullptr, nullptr};
-    uint8_t* d_rx_slab[3][3] = {{nullptr, nullptr, nullptr},
-                                {nullptr, nullptr, nullptr},
-                                {nullptr, nullptr, nullptr}};
+    static constexpr uint32_t kRingSlots = ds41::comm::kGpuDirectRingSlots;
+    uint8_t* d_tx_slab[kRingSlots]{};
+    uint8_t* d_rx_slab[kRingSlots][3]{};
     unsigned long long* d_diffs = nullptr;
 
     void init() {
@@ -532,7 +531,7 @@ struct OddmW2Harness {
         CHECK_CUDA(cudaMalloc(&d_ds, sizeof(*d_ds)));
 
         constexpr size_t kQCap = 12u * 1024u * 1024u;
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             CHECK_CUDA(cudaMalloc(&d_tx_slab[s], 3u * kQCap));
             for (int k = 0; k < 3; ++k) {
                 CHECK_CUDA(cudaMalloc(&d_rx_slab[s][k], kQCap));
@@ -552,7 +551,7 @@ struct OddmW2Harness {
         cudaFree(d_num_tiles); cudaFree(d_ticket); cudaFree(d_work_ctr); cudaFree(d_out_band);
         cudaFree(d_ref_out); cudaFree(d_cand_loc); cudaFree(d_ref_bf16_bands);
         cudaFree(d_ref_bf16_a); cudaFree(d_cand_bf16_a); cudaFree(d_cand_bf16_b);
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             cudaFree(d_tx_slab[s]);
             for (int k = 0; k < 3; ++k) cudaFree(d_rx_slab[s][k]);
         }
@@ -565,7 +564,7 @@ struct OddmW2Harness {
         h_ctrl->world_size = 4u;
         h_ctrl->initial_seq = 0ull;
         h_ctrl->gpu_seq_counter = 0ull;
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             h_ctrl->slots[s].dev_tx_buf = d_tx_slab[s];
             for (int k = 0; k < 3; ++k) h_ctrl->slots[s].dev_rx_buf[k] = d_rx_slab[s][k];
         }
@@ -575,7 +574,7 @@ struct OddmW2Harness {
         h_ds.rsbal_enabled     = 1u;
         h_ds.rsbal_min_bytes   = ds41::comm::kGpuDirectRingRsbalMinBytes;
         h_ds.rx_capacity_bytes = ds41::comm::kRingSlotRxBytes;
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             h_ctrl->slots[s].tx_capacity_bytes = ds41::comm::kRingSlotTxBytes;
             h_ctrl->slots[s].rx_capacity_bytes = ds41::comm::kRingSlotRxBytes;
             h_ctrl->slots[s].send_done_seq     = 0ull;
@@ -699,7 +698,7 @@ struct OddmW2Harness {
         const size_t qb = static_cast<size_t>(plan.split_mb_sp) * plan.band_cols;
 
         for (int bd = 0; bd < plan.num_bands; ++bd) {
-            const uint32_t sidx = static_cast<uint32_t>(bd % 3);
+            const uint32_t sidx = static_cast<uint32_t>(bd) % kRingSlots;
             // Poison BOTH TX and local_q band before reserve_tx to prove zeroing covers every padding bit!
             CHECK_CUDA(cudaMemset(d_tx_slab[sidx], 0x5A, 3u * plan.q_bytes));
             float* d_loc_bd = d_cand_loc + static_cast<size_t>(bd) * plan.q_elems;

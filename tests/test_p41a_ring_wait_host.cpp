@@ -46,19 +46,19 @@ void test_staged_tx() {
     assert(ring_p41a_stage_op(hooks, true, 6, H, flags) == Op::NONE);
     ctrl.gpu_seq_counter = ctrl.initial_seq = UINT64_MAX - 2;
     ctrl.direct_mr_enabled = 1;
-    std::vector<float> input(6 * H), tx(3 * input.size());
-    for (unsigned i = 0; i < 3; ++i) {
+    std::vector<float> input(6 * H), tx(kGpuDirectRingSlots * input.size());
+    for (unsigned i = 0; i < kGpuDirectRingSlots; ++i) {
         ctrl.slots[i].tx_buf = reinterpret_cast<uint8_t*>(tx.data() + i * input.size());
         ctrl.slots[i].tx_capacity_bytes = input.size() * sizeof(float);
     }
-    for (unsigned step = 0; step < 9; ++step) {
+    for (unsigned step = 0; step < 3u * kGpuDirectRingSlots; ++step) {
         selected = step % 2 ? Op::ALLREDUCE_F32_1HOP : Op::RS_F32_AG_BF16_2ROUND;
         Op op = ring_p41a_stage_op(hooks, true, 6, H, flags);
         assert(op == selected && flags == kRingFlagDefault);
         for (size_t j = 0; j < input.size(); ++j) input[j] = float(j) - step;
         uint64_t seq = 0;
         assert(ring_host_try_stage_and_submit_f32(&ctrl, input.data(), op, input.size(), flags, &seq));
-        auto& slot = ctrl.slots[step % 3];
+        auto& slot = ctrl.slots[step % kGpuDirectRingSlots];
         assert(seq == ctrl.initial_seq + step + 1 && slot.gpu_ready_seq == seq);
         assert(slot.flags == flags && slot.op == op && slot.elem_count == input.size());
         assert(std::memcmp(input.data(), slot.tx_buf, slot.tx_capacity_bytes) == 0);
@@ -86,9 +86,9 @@ void test_dispatch() {
     GpuRingDevState ds{};
     ds.initial_seq = UINT64_MAX - 2;
     for (Op op : {Op::ALLREDUCE_F32_1HOP, Op::RS_F32_AG_BF16_2ROUND}) {
-        for (unsigned step = 1; step <= 9; ++step) {
+        for (unsigned step = 1; step <= 3u * kGpuDirectRingSlots; ++step) {
             ds.gpu_seq_counter = ds.initial_seq + step;
-            const unsigned slot = (step - 1) % 3;
+            const unsigned slot = (step - 1) % kGpuDirectRingSlots;
             ds.slot_op[slot] = static_cast<unsigned>(op);
             ds.p41a_compact_wait = 1;
             ds.direct_mr_enabled = 1;

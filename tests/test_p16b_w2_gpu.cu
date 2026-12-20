@@ -410,8 +410,9 @@ struct SyntheticMoeState {
     ds41::comm::GpuDirectRingControl* h_ctrl = nullptr;
     ds41::comm::GpuDirectRingControl* d_ctrl = nullptr;
     ds41::comm::GpuRingDevState*      d_ds   = nullptr;
-    uint8_t* h_tx_slab[3]{};
-    uint8_t* d_tx_slab[3]{};
+    static constexpr uint32_t kRingSlots = ds41::comm::kGpuDirectRingSlots;
+    uint8_t* h_tx_slab[kRingSlots]{};
+    uint8_t* d_tx_slab[kRingSlots]{};
     uint8_t* h_ref_tx_slab = nullptr;
     uint8_t* d_ref_tx_slab = nullptr;
     float*   d_rx_peer[3]{}; // Simulated peer RX buffers (12 MiB each)
@@ -482,7 +483,7 @@ struct SyntheticMoeState {
         CHECK_CUDA(cudaMalloc(&d_ds, sizeof(ds41::comm::GpuRingDevState)));
         CHECK_CUDA(cudaMemset(d_ds, 0, sizeof(ds41::comm::GpuRingDevState)));
 
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             CHECK_CUDA(cudaHostAlloc(&h_tx_slab[s], ds41::comm::kRingSlotTxBytes, cudaHostAllocMapped));
             CHECK_CUDA(cudaHostGetDevicePointer(&d_tx_slab[s], h_tx_slab[s], 0));
         }
@@ -521,7 +522,7 @@ struct SyntheticMoeState {
         h_ds.rsbal_enabled     = 1u;
         h_ds.rsbal_min_bytes   = ds41::comm::kGpuDirectRingRsbalMinBytes;
         h_ds.rx_capacity_bytes = ds41::comm::kRingSlotRxBytes;
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             h_ctrl->slots[s].tx_buf            = h_tx_slab[s];
             h_ctrl->slots[s].dev_tx_buf        = d_tx_slab[s];
             h_ctrl->slots[s].tx_capacity_bytes = ds41::comm::kRingSlotTxBytes;
@@ -659,7 +660,7 @@ struct SyntheticMoeState {
         unsigned long long tot_loc_diffs = 0ull, tot_tx_diffs = 0ull;
 
         for (int bd = 0; bd < plan.num_bands; ++bd) {
-            const uint32_t sidx = static_cast<uint32_t>(bd % 3);
+            const uint32_t sidx = static_cast<uint32_t>(bd) % kRingSlots;
             // Poison TX slot before reserve to prove odd-M padding zeroing + slot-5 write cover every bit!
             CHECK_CUDA(cudaMemset(d_tx_slab[sidx], 0x5A, 3u * plan.q_bytes));
             float* d_loc_bd = d_cand_loc + static_cast<size_t>(bd) * plan.q_elems;
@@ -947,7 +948,7 @@ struct SyntheticMoeState {
         cudaFree(d_ref_bf16_bands); cudaFree(d_ref_bf16_a); cudaFree(d_ref_bf16_b);
         cudaFree(d_cand_bf16_a); cudaFree(d_cand_bf16_b);
         cudaFree(d_ds);
-        for (int s = 0; s < 3; ++s) cudaFreeHost(h_tx_slab[s]);
+        for (uint32_t s = 0u; s < kRingSlots; ++s) cudaFreeHost(h_tx_slab[s]);
         cudaFreeHost(h_ref_tx_slab);
         cudaFreeHost(h_ctrl);
         for (int k = 0; k < 3; ++k) cudaFree(d_rx_peer[k]);

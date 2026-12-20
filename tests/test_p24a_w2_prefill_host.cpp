@@ -228,7 +228,7 @@ void test_early_reserve_schedule() {
         for (int bd = 0; bd < nb; ++bd) {
             const uint64_t next_seq = gpu_seq + 1ull;
             const uint32_t sidx = ds41::comm::ring_slot_index(next_seq, init_seq);
-            const uint32_t exp_sidx = static_cast<uint32_t>(((next_seq - init_seq) - 1ull) % 3ull);
+            const uint32_t exp_sidx = static_cast<uint32_t>(((next_seq - init_seq) - 1ull) % static_cast<uint64_t>(kP24aRingSlots));
             EXPECT_TRUE(sidx == exp_sidx, "ring_slot_index bijection");
             ++gpu_seq;
         }

@@ -76,8 +76,8 @@ static void check_ring_and_bands() {
     tx.slot_idx = ring_slot_index(0, initial);
     assert(ring_tx_reservation_matches(tx, 0, tx.slot_idx));
     assert(!ring_tx_reservation_matches(tx, 1, ring_slot_index(1, initial)));
-    assert(!ring_tx_reservation_matches(tx, 3, ring_slot_index(3, initial)));
-    assert(!ring_tx_reservation_matches(tx, 0, (tx.slot_idx + 1) % 3));
+    assert(!ring_tx_reservation_matches(tx, kGpuDirectRingSlots, ring_slot_index(kGpuDirectRingSlots, initial)));
+    assert(!ring_tx_reservation_matches(tx, 0, (tx.slot_idx + 1) % kGpuDirectRingSlots));
     tx.ok = 0;
     assert(!ring_tx_reservation_matches(tx, 0, tx.slot_idx));
 

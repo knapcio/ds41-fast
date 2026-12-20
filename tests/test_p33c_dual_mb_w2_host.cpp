@@ -18,20 +18,21 @@ constexpr size_t cap = std::min(ring::kRingSlotTxBytes / 3, ring::kRingSlotRxByt
 static void schedule(const dual::Plan& p) {
     assert(p.valid);
     uint64_t seq = 17;
-    uint64_t desc[3]{}, rx[3]{};
+    constexpr uint32_t kSlots = ring::kGpuDirectRingSlots;
+    uint64_t desc[kSlots]{}, rx[kSlots]{};
     for (int layer = 0; layer < 4 * 20; ++layer) {
         uint64_t credit[2]{}, ready[2]{};
         int sent = 0, reduced = 0;
         size_t local = 0;
         auto reserve = [&](int i) {
-            assert(i == sent && !credit[i % 2] && !desc[i % 3]);
+            assert(i == sent && !credit[i % 2] && !desc[static_cast<uint32_t>(i) % kSlots]);
             assert(!rx[ring::ring_slot_index(seq + 1, 0)]);
-            desc[i % 3] = credit[i % 2] = seq + 1;
+            desc[static_cast<uint32_t>(i) % kSlots] = credit[i % 2] = seq + 1;
             return true;
         };
         auto produce = [&](int i) {
             assert(credit[i % 2] == seq + 1 && !ready[i % 2]);
-            assert(reduced == i && desc[i % 3] == seq + 1);
+            assert(reduced == i && desc[static_cast<uint32_t>(i) % kSlots] == seq + 1);
             assert(p.local_offset(i) + p.wire(i).q_elems <= p.local_elems);
             ready[i % 2] = credit[i % 2];
             credit[i % 2] = 0;
@@ -39,9 +40,9 @@ static void schedule(const dual::Plan& p) {
         };
         auto signal = [&](int i) {
             ++seq;
-            assert(ready[i % 2] == seq && desc[i % 3] == seq);
+            assert(ready[i % 2] == seq && desc[static_cast<uint32_t>(i) % kSlots] == seq);
             if (p.separate) assert(i == 2 * p.band(i) + int(p.is_b(i)));
-            ready[i % 2] = desc[i % 3] = 0;
+            ready[i % 2] = desc[static_cast<uint32_t>(i) % kSlots] = 0;
             rx[ring::ring_slot_index(seq, 0)] = seq;
             ++sent;
             return true;

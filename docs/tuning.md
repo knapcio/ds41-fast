@@ -88,6 +88,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PP_GLP` | `1` | on | Ping-pong prefill with a GLP vector |
 | `DS41_NVME_KV` | `0` | opt-in | Conversations on the local NVMe |
 | `DS41_PREFILL_SLICE` | `0` | opt-in | Long prefill yields to decode between layers |
+| `DS41_PREFILL_TAIL_BALANCE` | `0` | opt-in | Balances the final two long-prefill chunks on a 128-row boundary when the tail would fall below 4,096 rows |
 | `DS41_STREAM_PACE` | `0` | opt-in | Paced delivery; follows `DS41_PREFILL_SLICE` when unset |
 | `DS41_PROFILED_BUDGET` | `0` | opt-in | Verify budget from a measured cost table |
 | `DS41_SPEC_MEM` | `0` | opt-in | Persistent speculative memory |

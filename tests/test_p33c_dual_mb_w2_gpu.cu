@@ -73,7 +73,7 @@ __global__ void verify_band(float* reference, bool save, const float* local,
     if (idx >= 4 * q * width) return;
     const int row = idx / width, owner = row / q, r = row % q;
     const int peer = (owner ^ int(ds->self_rank)) - 1;
-    const float* src = peer < 0 ? local : ds->direct_tx_slot[desc % 3].tx_base + peer * q * width;
+    const float* src = peer < 0 ? local : ds->direct_tx_slot[static_cast<uint32_t>(desc) % ring::kGpuDirectRingSlots].tx_base + peer * q * width;
     const float v = src[idx % (q * width)];
     const int token = !split ? owner * q + r :
         (r < split / 4 ? owner * (split / 4) + r : split + owner * (q - split / 4) + r - split / 4);
@@ -125,7 +125,7 @@ struct Harness {
     static constexpr int M = 16384;
     Buffer<uint8_t> x{M * 6 * kI}, sc{M * 6 * 18};
     Buffer<float> shared{M * kH}, ref{M * kH}, out{M * kH}, scratch{M * 1024};
-    Buffer<float> tx{3 * ring::kRingSlotTxBytes / sizeof(float)};
+    Buffer<float> tx{ring::kGpuDirectRingSlots * ring::kRingSlotTxBytes / sizeof(float)};
     Buffer<uint32_t> tickets{M * 4}, counters{64};
     Buffer<int> errors{1};
     Buffer<ring::GpuDirectRingControl> ctrl{1};
@@ -185,7 +185,7 @@ struct Harness {
         d.initial_seq = c.initial_seq = d.gpu_seq_counter = seq;
         d.self_rank = c.self_rank = rank;
         d.direct_mr_enabled = c.direct_mr_enabled = 1;
-        for (int j = 0; j < 3; ++j) {
+        for (uint32_t j = 0u; j < ring::kGpuDirectRingSlots; ++j) {
             d.tx_buf[j] = reinterpret_cast<uint8_t*>(tx.p) + j * ring::kRingSlotTxBytes;
             c.slots[j].send_done_seq = seq;
         }

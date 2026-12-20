@@ -265,7 +265,8 @@ struct P21aGpuHarness {
 
     ds41::comm::GpuDirectRingControl *h_ctrl = nullptr, *d_ctrl = nullptr;
     ds41::comm::GpuRingDevState      *d_ds   = nullptr;
-    uint8_t *h_tx_slab[3]{}, *d_tx_slab[3]{};
+    static constexpr uint32_t kRingSlots = ds41::comm::kGpuDirectRingSlots;
+    uint8_t *h_tx_slab[kRingSlots]{}, *d_tx_slab[kRingSlots]{};
     float   *d_rx_peer[3]{};
     uint4   *d_l2_flush = nullptr;
     unsigned long long *d_diffs = nullptr;
@@ -327,7 +328,7 @@ struct P21aGpuHarness {
         CHECK_CUDA(cudaHostAlloc(&h_ctrl, sizeof(ds41::comm::GpuDirectRingControl), cudaHostAllocMapped));
         CHECK_CUDA(cudaHostGetDevicePointer(&d_ctrl, h_ctrl, 0));
         CHECK_CUDA(cudaMalloc(&d_ds, sizeof(ds41::comm::GpuRingDevState)));
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             CHECK_CUDA(cudaHostAlloc(&h_tx_slab[s], ds41::comm::kRingSlotTxBytes, cudaHostAllocMapped));
             CHECK_CUDA(cudaHostGetDevicePointer(&d_tx_slab[s], h_tx_slab[s], 0));
         }
@@ -351,7 +352,7 @@ struct P21aGpuHarness {
         h_ds.self_rank = static_cast<uint32_t>(self_rank);
         h_ds.direct_mr_enabled = 1u;
         h_ds.rx_capacity_bytes = ds41::comm::kRingSlotRxBytes;
-        for (int s = 0; s < 3; ++s) {
+        for (uint32_t s = 0u; s < kRingSlots; ++s) {
             h_ctrl->slots[s].tx_buf = h_tx_slab[s];
             h_ctrl->slots[s].dev_tx_buf = d_tx_slab[s];
             h_ctrl->slots[s].tx_capacity_bytes = ds41::comm::kRingSlotTxBytes;
@@ -465,7 +466,7 @@ struct P21aGpuHarness {
         CHECK_CUDA(cudaMemset(d_ref_bf16_a, 0, static_cast<size_t>(plan.split_ma_sp) * H * sizeof(__nv_bfloat16)));
         CHECK_CUDA(cudaMemset(d_ref_bf16_b, 0, static_cast<size_t>(plan.split_mb_sp) * H * sizeof(__nv_bfloat16)));
         for (int bd = 0; bd < plan.num_bands; ++bd) {
-            const uint32_t sidx = static_cast<uint32_t>(bd % 3);
+            const uint32_t sidx = static_cast<uint32_t>(bd) % kRingSlots;
             h_ctrl->slots[sidx].send_done_seq = static_cast<uint64_t>(bd);
             float* loc = d_ref_loc + static_cast<size_t>(bd) * plan.q_elems;
             ds41::comm::ds41_ring_reserve_tx_slot_kernel<<<1, 32>>>(
@@ -495,7 +496,7 @@ struct P21aGpuHarness {
         CHECK_CUDA(cudaMemset(d_cand_bf16_b, 0, static_cast<size_t>(plan.split_mb_sp) * H * sizeof(__nv_bfloat16)));
         run_sh_slice(0, Ma, H, 0, d_sh_out, H, false); // Hoisted inside WAIT_moe_ag_B!
         for (int bd = 0; bd < plan.num_bands; ++bd) {
-            const uint32_t sidx = static_cast<uint32_t>(bd % 3);
+            const uint32_t sidx = static_cast<uint32_t>(bd) % kRingSlots;
             h_ctrl->slots[sidx].send_done_seq = static_cast<uint64_t>(bd);
             float* loc = d_cand_loc + static_cast<size_t>(bd) * plan.q_elems;
             ds41::comm::ds41_ring_reserve_tx_slot_kernel<<<1, 32>>>(
@@ -629,7 +630,7 @@ struct P21aGpuHarness {
         cudaFree(d_ref_loc); cudaFree(d_cand_loc);
         cudaFree(d_ref_bf16_a); cudaFree(d_ref_bf16_b); cudaFree(d_cand_bf16_a); cudaFree(d_cand_bf16_b);
         cudaFree(d_ds);
-        for (int s = 0; s < 3; ++s) cudaFreeHost(h_tx_slab[s]);
+        for (uint32_t s = 0u; s < kRingSlots; ++s) cudaFreeHost(h_tx_slab[s]);
         cudaFreeHost(h_ctrl);
         for (int k = 0; k < 3; ++k) cudaFree(d_rx_peer[k]);
         cudaFree(d_l2_flush); cudaFree(d_diffs);

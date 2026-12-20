@@ -123,14 +123,15 @@ __global__ void send_band(comm::GpuRingDevState* state, int band, const float* s
     const int lane = threadIdx.x;
     const size_t off = blockIdx.x * 256;
     const float4* f = reinterpret_cast<const float4*>(src + off);
-    tx.store(state->direct_tx_slot[band % 3].tx_base, blockIdx.y, q, off, lane, f[lane], f[lane + 32]);
+    tx.store(state->direct_tx_slot[static_cast<uint32_t>(band) % comm::kGpuDirectRingSlots].tx_base, blockIdx.y, q, off, lane, f[lane], f[lane + 32]);
     if (!lane && !blockIdx.x && !blockIdx.y) state->gpu_seq_counter = band + 1;
 }
 
 void check_repair() {
     constexpr int bands = 5, cols = 256, q = 145 * cols, total = q * bands; // Multi-CTA scans and partial exponent group
     const size_t stride = c::p16l_max_slice_bytes(q), codes = c::p16l_r1_codes_bytes(q);
-    Buf<uint8_t> slots(4 * 3 * 3 * stride);
+    constexpr int kSlots = static_cast<int>(comm::kGpuDirectRingSlots);
+    Buf<uint8_t> slots(4 * kSlots * 3 * stride);
     Buf<comm::GpuRingDevState> rings(4);
     Buf<float> src(4 * total);
     Buf<uint16_t> out(4 * total);
@@ -148,11 +149,11 @@ void check_repair() {
     out.fill(0x55); src.put(h.data()); slots.fill();
     c::cuda::P16lDirectMrWorkspace ws[4];
     comm::GpuRingDevState ds[4]{};
-    auto base = [&](int rank, int s) { return slots.p + (rank * 3 + s) * 3 * stride; };
+    auto base = [&](int rank, int s) { return slots.p + (rank * kSlots + s) * 3 * stride; };
     for (int r = 0; r < 4; ++r) {
         CHECK_TRUE(ws[r].alloc(q), "P16L workspace");
         ds[r].self_rank = r;
-        for (int s = 0; s < 3; ++s) {
+        for (int s = 0; s < kSlots; ++s) {
             ds[r].direct_tx_slot[s].ok = 1;
             ds[r].direct_tx_slot[s].tx_base = reinterpret_cast<float*>(base(r, s));
             for (int k = 0; k < 3; ++k)

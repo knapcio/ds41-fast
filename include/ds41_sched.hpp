@@ -188,10 +188,11 @@ inline std::vector<RowAllocation> allocate_rows_confidence_auction(
 }
 
 struct PrefillQueueItem {
-    uint64_t request_id       = 0;
-    int32_t  remaining_tokens = 0;
-    int32_t  total_tokens     = 0;
-    uint32_t wait_turns       = 0;
+    uint64_t request_id         = 0;
+    int32_t  remaining_tokens   = 0;
+    int32_t  total_tokens       = 0;
+    uint32_t wait_turns         = 0;
+    bool     allow_tail_balance = true; // Persistent per-request flag (false for vision prompts)
 };
 
 struct PrefillFairness {
@@ -205,6 +206,55 @@ struct PrefillSlicePlan {
     bool     is_short     = false;
 };
 
+// Balanced prefill tail chunking (DS41_PREFILL_TAIL_BALANCE, opt-in default 0).
+// Design inspired by NVIDIA Flare (Apache-2.0): when a prompt's final two chunks would otherwise
+// split as [C, tail] with tail < kPrefillTailBalanceMinRows (4096 = kKernelClassMinRows), split
+// those final two chunks evenly on a 128-row boundary (matching kGranule / kScaleTileAlignRows)
+// so both chunks stay >= 4096 (full prefill kernel class, avoiding the small-tail cliff).
+inline constexpr int32_t kPrefillTailBalanceMinRows   = 4096;
+inline constexpr int32_t kPrefillTailBalanceAlignRows = 128;
+
+inline bool parse_prefill_tail_balance_env(const char* v) noexcept {
+    if (!v || !*v) return false;
+    return std::atoi(v) != 0;
+}
+
+inline bool prefill_tail_balance_from_env() noexcept {
+    return parse_prefill_tail_balance_env(std::getenv("DS41_PREFILL_TAIL_BALANCE"));
+}
+
+inline constexpr int32_t balanced_long_prefill_chunk(
+    int32_t remaining_tokens,
+    int32_t fixed_long_chunk,
+    bool tail_balance = false,
+    int32_t min_tail_rows = kPrefillTailBalanceMinRows
+) noexcept {
+    const int32_t c = (fixed_long_chunk / 2) * 2;
+    if (remaining_tokens <= 0 || c <= 0) return 0;
+    if (!tail_balance || remaining_tokens <= c || min_tail_rows <= 0 || c < 2 * min_tail_rows) {
+        return std::min(c, remaining_tokens);
+    }
+    if (remaining_tokens - c >= min_tail_rows) {
+        return c;
+    }
+    const int32_t half = (remaining_tokens + 1) / 2;
+    const int32_t aligned_down = (half / kPrefillTailBalanceAlignRows) * kPrefillTailBalanceAlignRows;
+    const int32_t aligned_up   = ((half + kPrefillTailBalanceAlignRows - 1) / kPrefillTailBalanceAlignRows) *
+                                 kPrefillTailBalanceAlignRows;
+    if (aligned_down >= min_tail_rows && aligned_down <= c &&
+        (remaining_tokens - aligned_down) >= min_tail_rows && (remaining_tokens - aligned_down) <= c) {
+        return aligned_down;
+    }
+    if (aligned_up >= min_tail_rows && aligned_up <= c &&
+        (remaining_tokens - aligned_up) >= min_tail_rows && (remaining_tokens - aligned_up) <= c) {
+        return aligned_up;
+    }
+    int32_t even_half = (half / 2) * 2;
+    if (even_half < min_tail_rows) even_half = ((min_tail_rows + 1) / 2) * 2;
+    if (even_half > c) even_half = c;
+    return even_half;
+}
+
 // Traffic-invariant interleaved prefill scheduler:
 //  - If short prompts wait, they run in their own micro-prefill turn (up to max_short_per_step)
 //    without altering the fixed chunk size (`fixed_long_chunk`, even multiple of 256) of any long prompt!
@@ -214,7 +264,8 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     int32_t fixed_long_chunk = 2048,
     int32_t short_thresh = 256,
     int32_t max_short_per_step = 4,
-    PrefillFairness* fairness = nullptr
+    PrefillFairness* fairness = nullptr,
+    bool tail_balance = false
 ) {
     std::vector<PrefillQueueItem> shorts, longs;
     for (const auto& q : queue) {
@@ -250,9 +301,9 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
 
     if (!longs.empty()) {
         if (fairness) fairness->consecutive_short = 0;
-        // Strict fixed even chunk size (only final tail can be < fixed_long_chunk)
-        int32_t aligned_chunk = (fixed_long_chunk / 2) * 2;
-        int32_t take = std::min(aligned_chunk, longs[0].remaining_tokens);
+        // Strict fixed even chunk size (or balanced final pair when tail_balance is enabled for this request)
+        const bool req_tb = tail_balance && longs[0].allow_tail_balance;
+        int32_t take = balanced_long_prefill_chunk(longs[0].remaining_tokens, fixed_long_chunk, req_tb);
         plan.push_back({longs[0].request_id, take, false});
     }
     return plan;
