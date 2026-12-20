@@ -594,13 +594,34 @@ __device__ __forceinline__ void rmsnorm_and_mxfp8_quant_vec8_preloaded(
     const __nv_bfloat162 b3 = __floats2bfloat162_rn(fw3.x * (fx3.x * inv_rms), fw3.y * (fx3.y * inv_rms));
 
     if (x_row) {
-        reinterpret_cast<uint4*>(x_row)[i] = make_uint4(
-            *reinterpret_cast<const uint32_t*>(&b0),
-            *reinterpret_cast<const uint32_t*>(&b1),
-            *reinterpret_cast<const uint32_t*>(&b2),
-            *reinterpret_cast<const uint32_t*>(&b3));
+        ds41::prim::st_global_u4(x_row + i * 8, make_uint4(
+            ds41::prim::bf16x2_to_u32(b0),
+            ds41::prim::bf16x2_to_u32(b1),
+            ds41::prim::bf16x2_to_u32(b2),
+            ds41::prim::bf16x2_to_u32(b3)));
     }
 
+#if DS41_HAS_PTX92_DEQUANT
+    const __nv_bfloat162 amax_b2 = __hmax2(
+        __hmax2(__habs2(b0), __habs2(b1)),
+        __hmax2(__habs2(b2), __habs2(b3)));
+    const float2 af = __bfloat1622float2(amax_b2);
+    float amax = fmaxf(af.x, af.y);
+
+    // 4 consecutive lanes hold 4 * 8 = 32 elements = 1 exact MXFP8 Block-32 group!
+    // Keep exact 4-lane qmask shuffle (never redux.sync on sub-warp masks!).
+    const unsigned qmask = 0xFu << (lane & 28);
+    amax = fmaxf(amax, __shfl_xor_sync(qmask, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(qmask, amax, 1));
+
+    const uint8_t s = ue8m0_from_amax_fp8(amax);
+    const uint32_t inv_bf2 = ds41::prim::ue8m0_to_inv_bf16x2_u32(s);
+    const uint32_t pk_lo = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(
+        ds41::prim::bf16x2_to_u32(b0), ds41::prim::bf16x2_to_u32(b1), inv_bf2);
+    const uint32_t pk_hi = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(
+        ds41::prim::bf16x2_to_u32(b2), ds41::prim::bf16x2_to_u32(b3), inv_bf2);
+    ds41::prim::st_global_u2(fp8_row + i * 8, make_uint2(pk_lo, pk_hi));
+#else
     const float2 fv0 = __bfloat1622float2(b0);
     const float2 fv1 = __bfloat1622float2(b1);
     const float2 fv2 = __bfloat1622float2(b2);
@@ -630,6 +651,7 @@ __device__ __forceinline__ void rmsnorm_and_mxfp8_quant_vec8_preloaded(
     const uint32_t pk_lo = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
     const uint32_t pk_hi = q4 | (q5 << 8) | (q6 << 16) | (q7 << 24);
     reinterpret_cast<uint2*>(fp8_row)[i] = make_uint2(pk_lo, pk_hi);
+#endif
 
     if ((lane & 3) == 0) {
         sc_row[i >> 2] = s;

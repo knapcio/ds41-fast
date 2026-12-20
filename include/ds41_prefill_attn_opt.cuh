@@ -1061,6 +1061,55 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_bf16_64x128_k64_opt_kernel(
 __device__ __forceinline__ void pa_dequant_fp4_to_bf16_smem(
     uint4* smKV_u4, int row, int lane, uint2 raw, uint8_t sc_byte
 ) {
+#if DS41_HAS_PTX92_DEQUANT
+    const uint16_t sc_u16 = static_cast<uint16_t>(sc_byte);
+    uint32_t sc_bf2_lo;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(sc_bf2_lo) : "h"(sc_u16));
+    const __nv_bfloat162 sc_b2 = __bfloat162bfloat162(
+        __low2bfloat16(ds41::prim::u32_to_bf16x2(sc_bf2_lo)));
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3)
+        : "r"(raw.x)
+    );
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(t4), "=r"(t5), "=r"(t6), "=r"(t7)
+        : "r"(raw.y)
+    );
+    const __nv_bfloat162 m0 = __hmul2(ds41::prim::u32_to_bf16x2(t0), sc_b2);
+    const __nv_bfloat162 m1 = __hmul2(ds41::prim::u32_to_bf16x2(t1), sc_b2);
+    const __nv_bfloat162 m2 = __hmul2(ds41::prim::u32_to_bf16x2(t2), sc_b2);
+    const __nv_bfloat162 m3 = __hmul2(ds41::prim::u32_to_bf16x2(t3), sc_b2);
+    const __nv_bfloat162 m4 = __hmul2(ds41::prim::u32_to_bf16x2(t4), sc_b2);
+    const __nv_bfloat162 m5 = __hmul2(ds41::prim::u32_to_bf16x2(t5), sc_b2);
+    const __nv_bfloat162 m6 = __hmul2(ds41::prim::u32_to_bf16x2(t6), sc_b2);
+    const __nv_bfloat162 m7 = __hmul2(ds41::prim::u32_to_bf16x2(t7), sc_b2);
+    const uint4 out0 = make_uint4(
+        ds41::prim::bf16x2_to_u32(m0), ds41::prim::bf16x2_to_u32(m1),
+        ds41::prim::bf16x2_to_u32(m2), ds41::prim::bf16x2_to_u32(m3));
+    const uint4 out1 = make_uint4(
+        ds41::prim::bf16x2_to_u32(m4), ds41::prim::bf16x2_to_u32(m5),
+        ds41::prim::bf16x2_to_u32(m6), ds41::prim::bf16x2_to_u32(m7));
+    const int swz = row & 7;
+    smKV_u4[row * 64 + ((lane * 2 + 0) ^ swz)] = out0;
+    smKV_u4[row * 64 + ((lane * 2 + 1) ^ swz)] = out1;
+#else
     const __half_raw sc_hr = __nv_cvt_fp8_to_halfraw(sc_byte, __NV_E4M3);
     const __half2 sc_h2 = __half2half2(*reinterpret_cast<const __half*>(&sc_hr));
     const uint32_t words[2] = {raw.x, raw.y};
@@ -1081,6 +1130,7 @@ __device__ __forceinline__ void pa_dequant_fp4_to_bf16_smem(
     const int swz = row & 7;
     smKV_u4[row * 64 + ((lane * 2 + 0) ^ swz)] = out[0];
     smKV_u4[row * 64 + ((lane * 2 + 1) ^ swz)] = out[1];
+#endif
 }
 
 inline constexpr size_t kPrefillFlashOptSmemBytes = 50176u; // 49 KiB exact => 2 CTAs/SM on GB10!

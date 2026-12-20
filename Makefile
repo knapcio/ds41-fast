@@ -835,11 +835,21 @@ ASAN_BINS := \
 test-asan: $(ASAN_BINS)
 	@for bin in $(ASAN_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
 
-.PHONY: all clean test-host test-pack test-sim test-front test-all test-asan cuda-check lib-cuda
+.PHONY: all clean test-host test-pack test-sim test-front test-all test-asan cuda-check cuda-toolchain-check lib-cuda
 
 # Target for GB10 / spark-01 or spark-02 nvcc verification (CUDA 13+ sm_121a)
-NVCC ?= /usr/local/cuda/bin/nvcc
+CUDA_HOME ?= /usr/local/cuda
+NVCC ?= $(CUDA_HOME)/bin/nvcc
 NVCC_FLAGS := -std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a -I. -Iinclude
+
+cuda-toolchain-check:
+	@ver="$$($(NVCC) --version)"; \
+	printf '%s\n' "$$ver"; \
+	printf '%s\n' "$$ver" | grep -qE 'release 13\.' || { echo "ERROR: expected CUDA 13.x nvcc, got: $$ver" >&2; exit 1; }; \
+	printf '%s\n' "$(NVCC_FLAGS)" | grep -q 'code=sm_121a' || { echo "ERROR: NVCC_FLAGS must target native code=sm_121a" >&2; exit 1; }; \
+	if [ -n "$(EXPECTED_NVCC)" ]; then \
+	  printf '%s\n' "$$ver" | grep -qF "$(EXPECTED_NVCC)" || { echo "ERROR: expected nvcc $(EXPECTED_NVCC)" >&2; exit 1; }; \
+	fi
 
 $(BUILD)/test_p33b_b2_adapter_gpu: tests/test_p33b_b2_adapter_gpu.cu include/ds41_dspark_b2_adapter.hpp include/ds41_dspark_fast_body.cuh include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
@@ -922,7 +932,7 @@ $(BUILD)/ds41_vision_kernels.o: vision/ds41_vision_kernels.cu $(LIB_CUDA_HDRS) |
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xcompiler -fPIC -c $< -o $@
 
 lib-cuda: $(LIB_CUDA_OBJS)
-	$(NVCC) $(NVCC_FLAGS) --shared $(LIB_CUDA_OBJS) -libverbs -lpthread -ldl -o $(BUILD)/libds41_fast.so
+	$(NVCC) $(NVCC_FLAGS) --cudart=static --shared $(LIB_CUDA_OBJS) -libverbs -lpthread -ldl -o $(BUILD)/libds41_fast.so
 
 $(BUILD)/test_early_publish_gpu: tests/test_early_publish_gpu.cpp include/ds41_fast.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -ldl -o $@

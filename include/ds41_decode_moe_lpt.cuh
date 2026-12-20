@@ -1334,9 +1334,7 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
 
             for (int mr = warp_id; mr < m_valid; mr += 4) {
                 const float v = (n_tile + lane < N) ? sm.w1w3.a.smAct[mr][lane] : 0.0f;
-                float amax = fabsf(v);
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                const float amax = ds41::prim::warp_amax_f32_full(v);
                 const uint8_t s = ue8m0_from_amax_fp8(amax);
                 const float inv_s = ue8m0_to_inv_float(s);
                 const uint8_t q = float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
@@ -1497,9 +1495,7 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
 
             for (int mr = warp_id; mr < m_cnt; mr += 4) {
                 const float v = (n_tile + lane < N) ? sm.w1w3.a.smAct[mr][lane] : 0.0f;
-                float amax = fabsf(v);
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                const float amax = ds41::prim::warp_amax_f32_full(v);
                 const uint8_t s = ue8m0_from_amax_fp8(amax);
                 const float inv_s = ue8m0_to_inv_float(s);
                 const uint8_t q = float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
@@ -1651,9 +1647,7 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
 
             for (int mr = warp_id; mr < m_valid; mr += 4) {
                 const float v = (n_tile + lane < N) ? sm.w1w3.a.smAct[mr][lane] : 0.0f;
-                float amax = fabsf(v);
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                const float amax = ds41::prim::warp_amax_f32_full(v);
                 const uint8_t s = ue8m0_from_amax_fp8(amax);
                 const float inv_s = ue8m0_to_inv_float(s);
                 const uint8_t q = float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));

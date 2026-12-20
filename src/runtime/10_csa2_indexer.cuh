@@ -23,8 +23,8 @@ __device__ __forceinline__ void dev_stage_index8(
     } else {
         const auto& page = packed[pg];
         const uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(&page.values[row][c8 * 4]));
-        const float sc = ds41::longctx::lctx_ue8m0_to_float(page.scales[row][c8 >> 2]);
-        *dst = ds41::longctx::lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw, sc);
+        const uint8_t sc_u8 = __ldg(&page.scales[row][c8 >> 2]);
+        *dst = ds41::longctx::lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw, sc_u8);
     }
 }
 

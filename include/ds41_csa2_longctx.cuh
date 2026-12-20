@@ -219,6 +219,38 @@ __device__ __forceinline__ uint4 lctx_dequant_fp4x8_ue8m0_to_bf16_u4(uint32_t pk
     return *reinterpret_cast<const uint4*>(b2);
 }
 
+// Type-safe UE8M0-byte specialization (0-ULP exact across all 4,096 E2M1 x UE8M0 pairs,
+// including s=0 -> 2^-127, s=254 -> 2^127, and s=255 -> +0.0).
+__device__ __forceinline__ uint4 lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(uint32_t pk, uint8_t sc_u8) {
+#if DS41_HAS_PTX92_DEQUANT
+    const uint32_t sc_bf_lo = (sc_u8 == 255u) ? 0u : ((sc_u8 == 0u) ? 0x0040u : (static_cast<uint32_t>(sc_u8) << 7));
+    const __nv_bfloat162 sc_b2 = __bfloat162bfloat162(
+        __low2bfloat16(ds41::prim::u32_to_bf16x2(sc_bf_lo)));
+    uint32_t t0, t1, t2, t3;
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3)
+        : "r"(pk)
+    );
+    const __nv_bfloat162 m0 = __hmul2(ds41::prim::u32_to_bf16x2(t0), sc_b2);
+    const __nv_bfloat162 m1 = __hmul2(ds41::prim::u32_to_bf16x2(t1), sc_b2);
+    const __nv_bfloat162 m2 = __hmul2(ds41::prim::u32_to_bf16x2(t2), sc_b2);
+    const __nv_bfloat162 m3 = __hmul2(ds41::prim::u32_to_bf16x2(t3), sc_b2);
+    return make_uint4(
+        ds41::prim::bf16x2_to_u32(m0), ds41::prim::bf16x2_to_u32(m1),
+        ds41::prim::bf16x2_to_u32(m2), ds41::prim::bf16x2_to_u32(m3));
+#else
+    return lctx_dequant_fp4x8_ue8m0_to_bf16_u4(pk, lctx_ue8m0_to_float(sc_u8));
+#endif
+}
+
 // Coalesced loader: loads ONE entire 64-key PackedIndexPage (4,352 B) into swizzled smK_st[64][16] (uint4).
 // Works for THREADS == 256 (1 block-32 per thread!) OR THREADS == 512 (tid < 256 active!).
 template <int THREADS>
@@ -239,11 +271,10 @@ __device__ __forceinline__ void lctx_load_packed_index_page_to_smem(
             const uint4 raw16 = lctx_ld_u4_pol(
                 reinterpret_cast<const uint4*>(&pg_ptr->values[kr][blk * 16]), pol);
             const uint8_t sc_u8 = __ldg(&pg_ptr->scales[kr][blk]);
-            const float sc = lctx_ue8m0_to_float(sc_u8);
-            smK_st[kr * 16 + ((c0 + 0) ^ swz)] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.x, sc);
-            smK_st[kr * 16 + ((c0 + 1) ^ swz)] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.y, sc);
-            smK_st[kr * 16 + ((c0 + 2) ^ swz)] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.z, sc);
-            smK_st[kr * 16 + ((c0 + 3) ^ swz)] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.w, sc);
+            smK_st[kr * 16 + ((c0 + 0) ^ swz)] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.x, sc_u8);
+            smK_st[kr * 16 + ((c0 + 1) ^ swz)] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.y, sc_u8);
+            smK_st[kr * 16 + ((c0 + 2) ^ swz)] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.z, sc_u8);
+            smK_st[kr * 16 + ((c0 + 3) ^ swz)] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.w, sc_u8);
         } else {
             const uint4 z = make_uint4(0u, 0u, 0u, 0u);
             smK_st[kr * 16 + ((c0 + 0) ^ swz)] = z;
@@ -271,6 +302,48 @@ __global__ void lctx_pack_idx_k_pages_kernel(
     const int blk = tid & 3;   // 0..3
 
     const __nv_bfloat16* src = idx_k_bf16_in + (static_cast<size_t>(pg) * 64 + kr) * 128 + blk * 32;
+#if DS41_HAS_PTX92_DEQUANT
+    // Contract: idx_k_bf16_in / idx_k_bf16_qdq_out are 16B-aligned [num_pages, 64, 128] BF16 buffers
+    // (offset blk*32 = 64B multiple); PackedIndexPage is alignas(128) (offset blk*16 = 16B multiple).
+    const uint4 v0 = ds41::prim::ld_global_nc_u4(src + 0);
+    const uint4 v1 = ds41::prim::ld_global_nc_u4(src + 8);
+    const uint4 v2 = ds41::prim::ld_global_nc_u4(src + 16);
+    const uint4 v3 = ds41::prim::ld_global_nc_u4(src + 24);
+    const uint32_t bw[16] = {
+        v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
+        v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w
+    };
+    __nv_bfloat162 amax_b2 = ds41::prim::u32_to_bf16x2(0u);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        amax_b2 = __hmax2(amax_b2, __habs2(ds41::prim::u32_to_bf16x2(bw[i])));
+    }
+    const float2 af = __bfloat1622float2(amax_b2);
+    const uint8_t sc_u8 = ds41::prim::ue8m0_from_amax_fp4(fmaxf(af.x, af.y));
+    const float inv_sc = lctx_ue8m0_to_inv_float(sc_u8);
+    uint32_t pk_w[4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float2 f0 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 0]));
+        const float2 f1 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 1]));
+        const float2 f2 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 2]));
+        const float2 f3 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 3]));
+        pk_w[g] = ds41::prim::float8_to_fp4_e2m1x8_u32(
+            f0.x * inv_sc, f0.y * inv_sc, f1.x * inv_sc, f1.y * inv_sc,
+            f2.x * inv_sc, f2.y * inv_sc, f3.x * inv_sc, f3.y * inv_sc);
+    }
+    ds41::prim::st_global_u4(&packed_pages_out[pg].values[kr][blk * 16],
+                             make_uint4(pk_w[0], pk_w[1], pk_w[2], pk_w[3]));
+    packed_pages_out[pg].scales[kr][blk] = sc_u8;
+
+    if (idx_k_bf16_qdq_out != nullptr) {
+        __nv_bfloat16* dst = idx_k_bf16_qdq_out + (static_cast<size_t>(pg) * 64 + kr) * 128 + blk * 32;
+        ds41::prim::st_global_u4(dst + 0,  lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[0], sc_u8));
+        ds41::prim::st_global_u4(dst + 8,  lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[1], sc_u8));
+        ds41::prim::st_global_u4(dst + 16, lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[2], sc_u8));
+        ds41::prim::st_global_u4(dst + 24, lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[3], sc_u8));
+    }
+#else
     float vals[32];
     float amax = 0.0f;
     #pragma unroll
@@ -304,6 +377,7 @@ __global__ void lctx_pack_idx_k_pages_kernel(
             dst[2 * i + 1] = __float2bfloat16(q1 * sc);
         }
     }
+#endif
 }
 
 // Reconstruct BF16 [num_pages, 64, 128] from SoA PackedIndexPage[num_pages] (for 0-ULP parity test!)
@@ -318,19 +392,68 @@ __global__ void lctx_unpack_idx_k_pages_kernel(
     const int kr  = tid >> 2;
     const int blk = tid & 3;
     const uint4 raw16 = *reinterpret_cast<const uint4*>(&packed_pages_in[pg].values[kr][blk * 16]);
-    const float sc = lctx_ue8m0_to_float(packed_pages_in[pg].scales[kr][blk]);
+    const uint8_t sc_u8 = packed_pages_in[pg].scales[kr][blk];
     uint4* dst = reinterpret_cast<uint4*>(
         idx_k_bf16_out + (static_cast<size_t>(pg) * 64 + kr) * 128 + blk * 32);
-    dst[0] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.x, sc);
-    dst[1] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.y, sc);
-    dst[2] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.z, sc);
-    dst[3] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.w, sc);
+    dst[0] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.x, sc_u8);
+    dst[1] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.y, sc_u8);
+    dst[2] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.z, sc_u8);
+    dst[3] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.w, sc_u8);
 }
 
 // Fast exact FP4*FP8_E4M3 -> BF16 dequant to swizzled SMEM (288B KV entry -> 512 BF16)
 __device__ __forceinline__ void lctx_dequant_fp4_kv_to_bf16_smem(
     uint4* smKV_u4, int row, int lane, uint2 raw, uint8_t sc_byte
 ) {
+#if DS41_HAS_PTX92_DEQUANT
+    const uint16_t sc_u16 = static_cast<uint16_t>(sc_byte);
+    uint32_t sc_bf2_lo;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(sc_bf2_lo) : "h"(sc_u16));
+    const __nv_bfloat162 sc_b2 = __bfloat162bfloat162(
+        __low2bfloat16(ds41::prim::u32_to_bf16x2(sc_bf2_lo)));
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3)
+        : "r"(raw.x)
+    );
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(t4), "=r"(t5), "=r"(t6), "=r"(t7)
+        : "r"(raw.y)
+    );
+    const __nv_bfloat162 m0 = __hmul2(ds41::prim::u32_to_bf16x2(t0), sc_b2);
+    const __nv_bfloat162 m1 = __hmul2(ds41::prim::u32_to_bf16x2(t1), sc_b2);
+    const __nv_bfloat162 m2 = __hmul2(ds41::prim::u32_to_bf16x2(t2), sc_b2);
+    const __nv_bfloat162 m3 = __hmul2(ds41::prim::u32_to_bf16x2(t3), sc_b2);
+    const __nv_bfloat162 m4 = __hmul2(ds41::prim::u32_to_bf16x2(t4), sc_b2);
+    const __nv_bfloat162 m5 = __hmul2(ds41::prim::u32_to_bf16x2(t5), sc_b2);
+    const __nv_bfloat162 m6 = __hmul2(ds41::prim::u32_to_bf16x2(t6), sc_b2);
+    const __nv_bfloat162 m7 = __hmul2(ds41::prim::u32_to_bf16x2(t7), sc_b2);
+    const uint4 out0 = make_uint4(
+        ds41::prim::bf16x2_to_u32(m0), ds41::prim::bf16x2_to_u32(m1),
+        ds41::prim::bf16x2_to_u32(m2), ds41::prim::bf16x2_to_u32(m3));
+    const uint4 out1 = make_uint4(
+        ds41::prim::bf16x2_to_u32(m4), ds41::prim::bf16x2_to_u32(m5),
+        ds41::prim::bf16x2_to_u32(m6), ds41::prim::bf16x2_to_u32(m7));
+    const int swz = row & 7;
+    smKV_u4[row * 64 + ((lane * 2 + 0) ^ swz)] = out0;
+    smKV_u4[row * 64 + ((lane * 2 + 1) ^ swz)] = out1;
+#else
     const __half_raw sc_hr = __nv_cvt_fp8_to_halfraw(sc_byte, __NV_E4M3);
     const __half2 sc_h2 = __half2half2(*reinterpret_cast<const __half*>(&sc_hr));
     const uint32_t words[2] = {raw.x, raw.y};
@@ -350,6 +473,7 @@ __device__ __forceinline__ void lctx_dequant_fp4_kv_to_bf16_smem(
     const int swz = row & 7;
     smKV_u4[row * 64 + ((lane * 2 + 0) ^ swz)] = out[0];
     smKV_u4[row * 64 + ((lane * 2 + 1) ^ swz)] = out[1];
+#endif
 }
 
 // ============================================================================
@@ -4251,6 +4375,48 @@ __global__ void lctx_pack_iq_bf16_to_mxf4_kernel(
     const int blk = tid & 3;  // 0..3
 
     const __nv_bfloat16* src = iq_bf16 + (static_cast<size_t>(m) * kIndexHeads + h) * kIndexHeadDim + blk * 32;
+#if DS41_HAS_PTX92_DEQUANT
+    // Contract: iq_bf16 / iq_qdq_out are 16B-aligned [M, 32, 128] BF16 buffers (offset blk*32 = 64B multiple);
+    // PackedIndexQuery is alignas(16) (offset blk*16 = 16B multiple).
+    const uint4 v0 = ds41::prim::ld_global_nc_u4(src + 0);
+    const uint4 v1 = ds41::prim::ld_global_nc_u4(src + 8);
+    const uint4 v2 = ds41::prim::ld_global_nc_u4(src + 16);
+    const uint4 v3 = ds41::prim::ld_global_nc_u4(src + 24);
+    const uint32_t bw[16] = {
+        v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
+        v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w
+    };
+    __nv_bfloat162 amax_b2 = ds41::prim::u32_to_bf16x2(0u);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        amax_b2 = __hmax2(amax_b2, __habs2(ds41::prim::u32_to_bf16x2(bw[i])));
+    }
+    const float2 af = __bfloat1622float2(amax_b2);
+    const uint8_t sc_u8 = ds41::prim::ue8m0_from_amax_fp4(fmaxf(af.x, af.y));
+    const float inv_sc = lctx_ue8m0_to_inv_float(sc_u8);
+    uint32_t pk_w[4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float2 f0 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 0]));
+        const float2 f1 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 1]));
+        const float2 f2 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 2]));
+        const float2 f3 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 3]));
+        pk_w[g] = ds41::prim::float8_to_fp4_e2m1x8_u32(
+            f0.x * inv_sc, f0.y * inv_sc, f1.x * inv_sc, f1.y * inv_sc,
+            f2.x * inv_sc, f2.y * inv_sc, f3.x * inv_sc, f3.y * inv_sc);
+    }
+    ds41::prim::st_global_u4(&iq_packed[m].values[h][blk * 16],
+                             make_uint4(pk_w[0], pk_w[1], pk_w[2], pk_w[3]));
+    iq_packed[m].scales[h][blk] = sc_u8;
+
+    if (iq_qdq_out != nullptr) {
+        __nv_bfloat16* dst = iq_qdq_out + (static_cast<size_t>(m) * kIndexHeads + h) * kIndexHeadDim + blk * 32;
+        ds41::prim::st_global_u4(dst + 0,  lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[0], sc_u8));
+        ds41::prim::st_global_u4(dst + 8,  lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[1], sc_u8));
+        ds41::prim::st_global_u4(dst + 16, lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[2], sc_u8));
+        ds41::prim::st_global_u4(dst + 24, lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[3], sc_u8));
+    }
+#else
     float vals[32];
     float amax = 0.0f;
     #pragma unroll
@@ -4281,6 +4447,7 @@ __global__ void lctx_pack_iq_bf16_to_mxf4_kernel(
             dst[2 * i + 1] = __float2bfloat16(lctx_decode_fp4_e2m1_nibble(pk16[i] >> 4) * sc);
         }
     }
+#endif
 }
 
 // Helper: preload 1 PackedIndexQuery into 20 registers per lane (ZERO SMEM!)

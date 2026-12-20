@@ -718,9 +718,14 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                     const float inv = dev_ue8m0_to_inv_float(s);
                     #pragma unroll
                     for (int ni = 0; ni < N_SUB; ++ni) {
+#if DS41_HAS_PTX92_DEQUANT
+                        const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
+                            __fmul_rn(g0[mi][ni], inv), __fmul_rn(g1[mi][ni], inv));
+#else
                         const uint16_t pk = static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g0[mi][ni], inv)))))
                                           | (static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g1[mi][ni], inv))))) << 8);
-                        *reinterpret_cast<uint16_t*>(&smOut[r0 * N_TILE + wn + ni * 8 + t * 2]) = pk;
+#endif
+                        std::memcpy(&smOut[r0 * N_TILE + wn + ni * 8 + t * 2], &pk, sizeof(pk));
                     }
                     if (t == 0) dev_st_u8_pol(act_sc_out + static_cast<size_t>(p0 + m_off + r0) * n_blks + n_blk_cta + nw, s, ef);
                 }
@@ -729,9 +734,14 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                     const float inv = dev_ue8m0_to_inv_float(s);
                     #pragma unroll
                     for (int ni = 0; ni < N_SUB; ++ni) {
+#if DS41_HAS_PTX92_DEQUANT
+                        const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
+                            __fmul_rn(g2[mi][ni], inv), __fmul_rn(g3[mi][ni], inv));
+#else
                         const uint16_t pk = static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g2[mi][ni], inv)))))
                                           | (static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g3[mi][ni], inv))))) << 8);
-                        *reinterpret_cast<uint16_t*>(&smOut[r1 * N_TILE + wn + ni * 8 + t * 2]) = pk;
+#endif
+                        std::memcpy(&smOut[r1 * N_TILE + wn + ni * 8 + t * 2], &pk, sizeof(pk));
                     }
                     if (t == 0) dev_st_u8_pol(act_sc_out + static_cast<size_t>(p0 + m_off + r1) * n_blks + n_blk_cta + nw, s, ef);
                 }
@@ -776,9 +786,14 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                     const float inv = dev_ue8m0_to_inv_float(s);
                     #pragma unroll
                     for (int ni = 0; ni < N_SUB; ++ni) {
+#if DS41_HAS_PTX92_DEQUANT
+                        const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
+                            __fmul_rn(g0[mi][ni], inv), __fmul_rn(g1[mi][ni], inv));
+#else
                         const uint16_t pk = static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g0[mi][ni], inv)))))
                                           | (static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g1[mi][ni], inv))))) << 8);
-                        *reinterpret_cast<uint16_t*>(&smOut[r0 * N_TILE + wn + ni * 8 + t * 2]) = pk;
+#endif
+                        std::memcpy(&smOut[r0 * N_TILE + wn + ni * 8 + t * 2], &pk, sizeof(pk));
                     }
                     if ((nw & 1) == 0 && t == 0) dev_st_u8_pol(act_sc_out + static_cast<size_t>(p0 + m_off + r0) * n_blks + n_blk_cta + nw_pair, s, ef);
                 }
@@ -787,9 +802,14 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                     const float inv = dev_ue8m0_to_inv_float(s);
                     #pragma unroll
                     for (int ni = 0; ni < N_SUB; ++ni) {
+#if DS41_HAS_PTX92_DEQUANT
+                        const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
+                            __fmul_rn(g2[mi][ni], inv), __fmul_rn(g3[mi][ni], inv));
+#else
                         const uint16_t pk = static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g2[mi][ni], inv)))))
                                           | (static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g3[mi][ni], inv))))) << 8);
-                        *reinterpret_cast<uint16_t*>(&smOut[r1 * N_TILE + wn + ni * 8 + t * 2]) = pk;
+#endif
+                        std::memcpy(&smOut[r1 * N_TILE + wn + ni * 8 + t * 2], &pk, sizeof(pk));
                     }
                     if ((nw & 1) == 0 && t == 0) dev_st_u8_pol(act_sc_out + static_cast<size_t>(p0 + m_off + r1) * n_blks + n_blk_cta + nw_pair, s, ef);
                 }
@@ -842,9 +862,14 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                         #pragma unroll
                         for (int k = 0; k < 2; ++k) {
                             const int ni = pair * 2 + k;
+#if DS41_HAS_PTX92_DEQUANT
+                            const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
+                                __fmul_rn(g0[mi][ni], inv), __fmul_rn(g1[mi][ni], inv));
+#else
                             const uint16_t pk = static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g0[mi][ni], inv)))))
                                               | (static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g1[mi][ni], inv))))) << 8);
-                            *reinterpret_cast<uint16_t*>(&smOut[r0 * N_TILE + wn + ni * 8 + t * 2]) = pk;
+#endif
+                            std::memcpy(&smOut[r0 * N_TILE + wn + ni * 8 + t * 2], &pk, sizeof(pk));
                         }
                         if ((s16 & 1) == 0 && t == 0) dev_st_u8_pol(act_sc_out + static_cast<size_t>(p0 + m_off + r0) * n_blks + n_blk_cta + b32, s, ef);
                     }
@@ -854,9 +879,14 @@ __global__ __maxnreg__(168) void rt_prefill_moe_w1w3_p15l_ldmat_kernel(
                         #pragma unroll
                         for (int k = 0; k < 2; ++k) {
                             const int ni = pair * 2 + k;
+#if DS41_HAS_PTX92_DEQUANT
+                            const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
+                                __fmul_rn(g2[mi][ni], inv), __fmul_rn(g3[mi][ni], inv));
+#else
                             const uint16_t pk = static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g2[mi][ni], inv)))))
                                               | (static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g3[mi][ni], inv))))) << 8);
-                            *reinterpret_cast<uint16_t*>(&smOut[r1 * N_TILE + wn + ni * 8 + t * 2]) = pk;
+#endif
+                            std::memcpy(&smOut[r1 * N_TILE + wn + ni * 8 + t * 2], &pk, sizeof(pk));
                         }
                         if ((s16 & 1) == 0 && t == 0) dev_st_u8_pol(act_sc_out + static_cast<size_t>(p0 + m_off + r1) * n_blks + n_blk_cta + b32, s, ef);
                     }

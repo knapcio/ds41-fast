@@ -362,7 +362,13 @@ __global__ __launch_bounds__(256, 1) void rt_mhc_post_update_next_fused_mhc64_ke
         const float inv_rms = sm_x_rsqrt[row_u];
         for (int d_off = 0; d_off < H; d_off += K_STEP) {
             const int col = d_off + c8 * 8;
-            float2 fy[4]; uint32_t yw[4]; float amax = 0.0f;
+            uint32_t yw[4];
+#if DS41_HAS_PTX92_DEQUANT
+            __nv_bfloat162 amax_b2 = ds41::prim::u32_to_bf16x2(0u);
+#else
+            float2 fy[4];
+#endif
+            float amax = 0.0f;
             if (gm_u < M) {
                 const uint4 xv = reuse_x_scratch
                     ? dev_ld_u4_pol(reinterpret_cast<const uint4*>(out_x_norm + x_tmp_base_u + col), el)
@@ -371,22 +377,40 @@ __global__ __launch_bounds__(256, 1) void rt_mhc_post_update_next_fused_mhc64_ke
                 const uint32_t xa[4] = {xv.x, xv.y, xv.z, xv.w}, wa[4] = {wv.x, wv.y, wv.z, wv.w};
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const float2 fx = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xa[k]));
-                    const float2 fw = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wa[k]));
+                    __nv_bfloat162 bx, bw;
+                    std::memcpy(&bx, &xa[k], sizeof(bx));
+                    std::memcpy(&bw, &wa[k], sizeof(bw));
+                    const float2 fx = __bfloat1622float2(bx);
+                    const float2 fw = __bfloat1622float2(bw);
                     const __nv_bfloat162 b = __floats2bfloat162_rn(fw.x * (fx.x * inv_rms), fw.y * (fx.y * inv_rms));
-                    yw[k] = *reinterpret_cast<const uint32_t*>(&b);
+                    std::memcpy(&yw[k], &b, sizeof(yw[k]));
+#if DS41_HAS_PTX92_DEQUANT
+                    amax_b2 = __hmax2(amax_b2, __habs2(b));
+#else
                     fy[k] = __bfloat1622float2(b);
                     amax = fmaxf(amax, fmaxf(fabsf(fy[k].x), fabsf(fy[k].y)));
+#endif
                 }
                 if (write_x_norm) {
                     dev_st_u4_pol(reinterpret_cast<uint4*>(out_x_norm + x_base_u + col),
                                   make_uint4(yw[0], yw[1], yw[2], yw[3]), el);
                 }
             }
+#if DS41_HAS_PTX92_DEQUANT
+            {
+                const float2 af = __bfloat1622float2(amax_b2);
+                amax = fmaxf(af.x, af.y);
+            }
+#endif
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
             if (gm_u < M) {
                 const uint8_t s = dev_ue8m0_from_amax_fp8(amax);
+#if DS41_HAS_PTX92_DEQUANT
+                const uint32_t inv_bf2 = ds41::prim::ue8m0_to_inv_bf16x2_u32(s);
+                const uint32_t p0 = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(yw[0], yw[1], inv_bf2);
+                const uint32_t p1 = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(yw[2], yw[3], inv_bf2);
+#else
                 const float inv_s = dev_ue8m0_to_inv_float(s);
                 const uint32_t p0 = static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[0].x * inv_s))))
                                   | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[0].y * inv_s)))) << 8)
@@ -396,6 +420,7 @@ __global__ __launch_bounds__(256, 1) void rt_mhc_post_update_next_fused_mhc64_ke
                                   | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[2].y * inv_s)))) << 8)
                                   | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[3].x * inv_s)))) << 16)
                                   | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[3].y * inv_s)))) << 24);
+#endif
                 dev_st_u2_pol(reinterpret_cast<uint2*>(out_act_fp8 + x_base_u + col), make_uint2(p0, p1), ef);
                 if (sc_sub == 0) dev_st_u8_pol(out_act_scale + static_cast<size_t>(gm_u) * k_blocks + (d_off >> 5) + sc_half, s, ef);
             }

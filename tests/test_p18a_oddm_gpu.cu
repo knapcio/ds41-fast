@@ -16,6 +16,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_discard_stride.cuh"

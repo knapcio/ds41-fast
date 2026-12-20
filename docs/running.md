@@ -79,6 +79,46 @@ install -m 644 build/libds41_fast.so "$HOME/ds41-run/"
 (cd "$HOME/ds41-run" && sha256sum ds41-serve libds41_fast.so) > receipts/runtime.sha256
 ```
 
+#### Optional side-by-side CUDA 13.5.79 build (PTX 9.1/9.2)
+
+CUDA 13.0.88 (`/usr/local/cuda`) remains the supported default baseline. To enable the PTX 9.1/9.2 Blackwell quant/dequant/reduction fast paths on GB10 (`sm_121a`) while staying compatible with driver R595 (`595.91.07`), extract the `nvcc 13.5.79` toolchain side-by-side without replacing `/usr/local/cuda` and keep runtime `libcublasLt` pinned to `13.1.1.3` (`DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64`). Never install `libcublas-13-5` or put the extracted 13.5 `lib64` directory onto `LD_LIBRARY_PATH`.
+
+```bash
+# Ubuntu 24.04 ARM64 builder with NVIDIA ubuntu2404/sbsa repository configured
+set -euo pipefail
+test "$(dpkg --print-architecture)" = arm64
+ROOT="$HOME/toolchains/ds41-cuda135"
+mkdir -p "$ROOT/debs" "$ROOT/root"
+(
+  cd "$ROOT/debs"
+  apt-get download \
+    cuda-nvcc-13-5=13.5.79-1 \
+    cuda-crt-13-5=13.5.79-1 \
+    libnvvm-13-5=13.5.79-1 \
+    libnvptxcompiler-13-5=13.5.79-1 \
+    cuda-cudart-13-5=13.5.76-1 \
+    cuda-cudart-dev-13-5=13.5.76-1 \
+    cuda-culibos-dev-13-5=13.5.76-1 \
+    cuda-driver-dev-13-5=13.5.76-1 \
+    cccl-13-5=13.3.5.0.6-1 \
+    cuda-cuobjdump-13-5=13.5.76-1 \
+    cuda-nvdisasm-13-5=13.5.76-1 \
+    cuda-nvtx-13-5=13.5.76-1 \
+    libcublas-dev-13-5=13.11.0.59-1
+  sha256sum ./*.deb > packages.sha256
+  for pkg in ./*.deb; do dpkg-deb -x "$pkg" "$ROOT/root"; done
+)
+
+CUDA135="$ROOT/root/usr/local/cuda-13.5"
+make cuda-toolchain-check CUDA_HOME="$CUDA135" EXPECTED_NVCC="V13.5.79"
+make -B -j1 lib-cuda \
+  BUILD=build-135 \
+  CUDA_HOME="$CUDA135" \
+  NVCC_FLAGS='-std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a -I. -Iinclude --ftz=false --prec-div=true --prec-sqrt=true --fmad=true -Xptxas=-v,--warn-on-spills'
+```
+
+The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64` in `cluster.conf` so `dlopen("libcublasLt.so.13")` resolves `libcublasLt 13.1.1.3`, and ensure no `libcublasLt.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
+
 ### 2. Pin the checkpoint and pack all four ranks
 
 The first run records the resolved Hugging Face commit. Reuse that file to repeat the run. To select a specific snapshot, set `HF_REVISION` to its full commit hash before this step. Keep embedding weights replicated.

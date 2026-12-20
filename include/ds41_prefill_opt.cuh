@@ -961,12 +961,29 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_linear_mxfp8_64x128_k128_ke
                 const int gn_blk = n_cta + nb * 32;
                 if (gm < M && gn_blk < N) {
                     const uint2 v2 = *reinterpret_cast<const uint2*>(&sm.smC_bf[r][nb * 32 + q_sub * 4]);
+                    const unsigned qmask = 0xFFu << (tid & 24);
+#if DS41_HAS_PTX92_DEQUANT
+                    const __nv_bfloat162 amax_b2 = __hmax2(
+                        __habs2(ds41::prim::u32_to_bf16x2(v2.x)),
+                        __habs2(ds41::prim::u32_to_bf16x2(v2.y)));
+                    const float2 af = __bfloat1622float2(amax_b2);
+                    float amax = fmaxf(af.x, af.y);
+                    amax = fmaxf(amax, __shfl_xor_sync(qmask, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(qmask, amax, 2));
+                    amax = fmaxf(amax, __shfl_xor_sync(qmask, amax, 4));
+                    const uint8_t s = dev_ue8m0_from_amax_fp8(amax);
+                    const uint32_t inv_bf2 = ds41::prim::ue8m0_to_inv_bf16x2_u32(s);
+                    const uint32_t pk4 = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(v2.x, v2.y, inv_bf2);
+                    ds41::prim::st_global_u32(
+                        C_fp8_out + static_cast<size_t>(gm) * c_row_stride + g_c_col_off + gn_blk + q_sub * 4,
+                        pk4);
+#else
                     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v2.x));
                     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v2.y));
                     float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+                    amax = fmaxf(amax, __shfl_xor_sync(qmask, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(qmask, amax, 2));
+                    amax = fmaxf(amax, __shfl_xor_sync(qmask, amax, 4));
                     const uint8_t s = dev_ue8m0_from_amax_fp8(amax);
                     const float inv_s = dev_ue8m0_to_inv_float(s);
                     const uint32_t q0 = dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, f0.x * inv_s)));
@@ -976,6 +993,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_linear_mxfp8_64x128_k128_ke
                     *reinterpret_cast<uint32_t*>(
                         C_fp8_out + static_cast<size_t>(gm) * c_row_stride + g_c_col_off + gn_blk + q_sub * 4) =
                         q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+#endif
                     if (q_sub == 0) {
                         C_sc_out[static_cast<size_t>(gm) * c_k_blocks + g_c_kb_off + (gn_blk >> 5)] = s;
                     }
@@ -1225,9 +1243,14 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_shared_w1w3_64x64_k128_kern
         const float inv_s = dev_ue8m0_to_inv_float(s_u8);
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
+#if DS41_HAS_PTX92_DEQUANT
+            const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
+                h[ni * 2 + 0] * inv_s, h[ni * 2 + 1] * inv_s);
+#else
             const uint16_t pk = static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, h[ni * 2 + 0] * inv_s))))
                               | (static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, h[ni * 2 + 1] * inv_s)))) << 8);
-            *reinterpret_cast<uint16_t*>(&sm.smOut[lr][wn + ni * 8 + t * 2]) = pk;
+#endif
+            std::memcpy(&sm.smOut[lr][wn + ni * 8 + t * 2], &pk, sizeof(pk));
         }
         if (t == 0 && gm < M) {
             out_scale[static_cast<size_t>(gm) * n_blocks + ((n_cta + wn) >> 5)] = s_u8;
@@ -1672,9 +1695,14 @@ __global__ __maxnreg__(144) void rt_prefill_moe_w1w3_a4_opt_kernel(
                 #pragma unroll
                 for (int ni = 0; ni < N_SUB; ++ni) {
                     const int col = wn + ni * 8 + t * 2;
+#if DS41_HAS_PTX92_DEQUANT
+                    const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
+                        __fmul_rn(g0[mi][ni], inv_s), __fmul_rn(g1[mi][ni], inv_s));
+#else
                     const uint16_t pk = static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g0[mi][ni], inv_s)))))
                                       | (static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g1[mi][ni], inv_s))))) << 8);
-                    *reinterpret_cast<uint16_t*>(&smOut[r0 * N_TILE + col]) = pk;
+#endif
+                    std::memcpy(&smOut[r0 * N_TILE + col], &pk, sizeof(pk));
                 }
                 if ((nw & 1) == 0 && t == 0) {
                     const size_t pid = static_cast<size_t>(p0 + m_off + r0);
@@ -1688,9 +1716,14 @@ __global__ __maxnreg__(144) void rt_prefill_moe_w1w3_a4_opt_kernel(
                 #pragma unroll
                 for (int ni = 0; ni < N_SUB; ++ni) {
                     const int col = wn + ni * 8 + t * 2;
+#if DS41_HAS_PTX92_DEQUANT
+                    const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
+                        __fmul_rn(g2[mi][ni], inv_s), __fmul_rn(g3[mi][ni], inv_s));
+#else
                     const uint16_t pk = static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g2[mi][ni], inv_s)))))
                                       | (static_cast<uint16_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __fmul_rn(g3[mi][ni], inv_s))))) << 8);
-                    *reinterpret_cast<uint16_t*>(&smOut[r1 * N_TILE + col]) = pk;
+#endif
+                    std::memcpy(&smOut[r1 * N_TILE + col], &pk, sizeof(pk));
                 }
                 if ((nw & 1) == 0 && t == 0) {
                     const size_t pid = static_cast<size_t>(p0 + m_off + r1);
@@ -2458,11 +2491,15 @@ __global__ void rt_prefill_csa2_write_compressed_pool_opt_kernel(
         // 3. Quant-dequant index_k (FP4 block-32 UE8M0) and pack the BF16-rounded values in registers.
         {
             float v = sm_ik[i][tid];
+#if DS41_HAS_PTX92_DEQUANT
+            const float amax = ds41::prim::warp_amax_f32_full(v);
+#else
             float amax = fabsf(v);
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
             }
+#endif
             const uint8_t s = dev_ue8m0_from_amax_fp4(amax);
             const float q = dev_quant_fp4_e2m1_scalar(v * dev_ue8m0_to_inv_float(s));
             const size_t dst = (static_cast<size_t>(phys_page) * kKvPageTokens + page_off) * kIndexHeadDim + tid;
@@ -2487,8 +2524,27 @@ __global__ void rt_prefill_csa2_write_compressed_pool_opt_kernel(
             const float clamped = fmaxf(amax, 6.0f * (1.0f / 512.0f));
             const uint8_t sc_u8 = dev_float_to_fp8_e4m3(clamped * (1.0f / 6.0f));
             const float sc = dev_fp8_e4m3_to_float(sc_u8);
-            const float q = dev_quant_fp4_e2m1_scalar(v / sc);
             const size_t dst = (static_cast<size_t>(phys_page) * kKvPageTokens + page_off) * kHeadDim + d;
+#if DS41_HAS_PTX92_DEQUANT
+            // Keep FP32 v/sc (no BF16 underflow drift!); clear nibble 8 (-0.0) -> 0 for packed format
+            // while keeping -0.0 in BF16 QDQ output, matching stock (q < 0.0f) re-encode 0-ULP!
+            const uint8_t raw_nib = ds41::prim::float_to_fp4_e2m1_nibble(v / sc);
+            if (comp_kv_pool) {
+                const float q = ds41::prim::fp4_e2m1_nibble_to_float(raw_nib);
+                comp_kv_pool[dst] = __float2bfloat16(q * sc);
+            }
+            if (fp4_entry != nullptr) {
+                const uint32_t nib = (raw_nib == 8u) ? 0u : static_cast<uint32_t>(raw_nib);
+                const uint32_t nib_odd = __shfl_xor_sync(0xFFFFFFFFu, nib, 1);
+                if ((tid & 1) == 0) {
+                    fp4_entry[d >> 1] = static_cast<uint8_t>(nib | (nib_odd << 4));
+                }
+                if ((tid & 15) == 0) {
+                    fp4_entry[256 + (d >> 4)] = sc_u8;
+                }
+            }
+#else
+            const float q = dev_quant_fp4_e2m1_scalar(v / sc);
             if (comp_kv_pool) comp_kv_pool[dst] = __float2bfloat16(q * sc);
 
             if (fp4_entry != nullptr) {
@@ -2511,6 +2567,7 @@ __global__ void rt_prefill_csa2_write_compressed_pool_opt_kernel(
                     fp4_entry[256 + (d >> 4)] = sc_u8;
                 }
             }
+#endif
         }
     }
 }
