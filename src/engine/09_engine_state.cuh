@@ -89,6 +89,8 @@ struct ds41_engine_t {
     int32_t c1_tree_min_k = 1;                 // DS41_C1_TREE_MIN_K (default 1, supports 0..7)
     bool c1_tree_ratio_plan = true;
     bool c1_routing_tree = true;
+    ds41::c1::TreeCostV2Config c1_tree_cost_v2{};
+    ds41::c1::TreePlantIdTable c1_tree_plant_id{};
     ds41::p36c::TreePolicy tree_policy{};
     ds41::StaticSpecCostTable static_spec_cost{}; // Pass 23A: Calibrated GB10 deterministic latency table (env-overridable, BINV=1 exact)
     ds41::gumbel_top8::C1BayesRenewalTreeController c1_bayes_tree_ctrl{}; // Pass 16G/16N/23A: causal EMA lambda_ema + online-calibrated latency curve

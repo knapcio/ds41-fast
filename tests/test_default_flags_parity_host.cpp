@@ -11,6 +11,7 @@
 #include "ds41_c1_decode.hpp"
 #include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_c1_routing_tree.hpp"
+#include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_ced_w2_tiled.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_moe_lpt.cuh"
@@ -51,6 +52,7 @@ int main() {
         "DS41_INLINE_W2_SCALES",
         "DS41_C1_GPU_PIPELINE",
         "DS41_C1_ROUTING_TREE",
+        "DS41_C1_TREE_COST_V2",
         "DS41_C1_TREE_MAX_FORKS",
         "DS41_C1_ROUTING_HURDLE_TPS",
         "DS41_C1_TREE_GLOBAL_TPS",
@@ -111,6 +113,8 @@ int main() {
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
     assert(ds41::c1_pipe::enabled() == false);
     assert(ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE")) == true);
+    assert(ds41::c1::TreeCostV2Config::from_env().enabled == false);
+    assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() == 0ULL);
     assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 4);
     assert(ds41::routing::env_hurdle({}).emit_q24 ==
            ds41::top16_bayes::RenewalRate::from(90.f, 1000000).emit_q24);

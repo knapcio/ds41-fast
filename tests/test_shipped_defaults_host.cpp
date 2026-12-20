@@ -20,6 +20,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 #include "ds41_block_verify.hpp"
+#include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_decode_ar_overlap.hpp"
 #include "ds41_decode_fused.cuh"
@@ -142,6 +143,7 @@ std::vector<Row> table() {
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
+        {"DS41_C1_TREE_COST_V2", "0", kOptIn, [] { return b(ds41::c1::TreeCostV2Config::from_env().enabled); }},
 
         // Test, debug and profiling switches
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},

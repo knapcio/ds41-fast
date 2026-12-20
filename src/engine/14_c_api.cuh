@@ -145,6 +145,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->c1_tree_min_k     = ds41::gumbel_top8::env_c1_tree_min_k();
         eng->c1_tree_ratio_plan = ds41::gumbel_top8::env_c1_tree_ratio_plan(eng->batch_invariant_exact);
         eng->c1_routing_tree = ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE"));
+        eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env();
+        eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
         eng->tree_policy = ds41::p36c::TreePolicy::from_env();
         eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env();
         eng->c1_bayes_tree_ctrl.configure_priors(
@@ -875,6 +877,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     const auto hurdle = ds41::routing::routing_hurdle();
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &hurdle, sizeof(hurdle));
+                }
+                if (eng->c1_tree_cost_v2.enabled) {
+                    const uint64_t tv2_digest = eng->c1_tree_cost_v2.digest_u64();
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &tv2_digest, sizeof(tv2_digest));
                 }
                 // A queued draft adds collectives to CMD_FORWARD. Reject mixed
                 // binaries or incompatible graph modes before any request runs.
@@ -1933,7 +1940,8 @@ static ds41_status_t ds41_engine_submit_internal(
             engine->tage_ras_cfg,
             engine->oco_gumbel_cfg,
             engine->hfd_think_guard_cfg,
-            engine->static_spec_cost);
+            engine->static_spec_cost,
+            engine->c1_tree_cost_v2);
         r.propcal_p19c.reset(engine->propcal_p19c_cfg);
         r.sam_cal_p19c.reset();
         if (resumed_parked) {

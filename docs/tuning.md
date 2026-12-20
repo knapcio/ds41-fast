@@ -96,6 +96,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_MHC_SIDE_STREAM_PREFILL` | `0` | opt-in | mHC side stream in prefill |
+| `DS41_C1_TREE_COST_V2` | `0` | opt-in | Measured v0.8.0 C1 tree cost curve and bias-corrected closed-loop hurdle |
 | `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
 | `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
 | `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |
@@ -197,6 +198,14 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_ROUTING_TREE` | `1` | Expert-routing-aware C1 tree planner. Set `0` to disable. |
 | `DS41_C1_TREE_MAX_FORKS` | `4` | Max simultaneous C1 dynamic renewal tree fork branches (`0..4`). |
 | `DS41_C1_ROUTING_HURDLE_TPS` | `90` | C1 routing tree throughput hurdle in tok/s (or `auto`). |
+| `DS41_C1_TREE_COST_V2` | `0` | Opt-in (`1`) measured v0.8.0 `T(M)` step curve, calibrated sibling/continuation costs, and bias-corrected closed-loop renewal hurdle (strictly lossless, `BINV=1` deterministic). |
+| `DS41_C1_TREE_V2_SIBLING_MS` | `1.78` | Sibling fork marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
+| `DS41_C1_TREE_V2_CONT_MS` | `1.89` | Y-continuation marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
+| `DS41_C1_TREE_V2_CLOSED_LOOP` | `1` | Enable per-request closed-loop renewal hurdle when `DS41_C1_TREE_COST_V2=1` (`0` uses static `DS41_C1_ROUTING_HURDLE_TPS`). |
+| `DS41_C1_TREE_V2_RENEWAL_ALPHA` | `1.00` | Renewal-rate hurdle multiplier when `DS41_C1_TREE_COST_V2=1` (`0.50..1.25`). |
+| `DS41_C1_TREE_V2_BIAS_CORRECT` | `1` | Enable causal optimism-ratio bias correction on the closed-loop hurdle (`0`/`1`). |
+| `DS41_C1_TREE_V2_BIAS_PRIOR_SPEC` | `0.50` | Neutral-bias Bayesian exposure prior in speculative tokens (`0.05..5.00`). |
+| `DS41_C1_TREE_V2_PLANT_ID` | `0` | Opt-in (`1`) online wall-clock EWMA step-time update on pure-primary steps (non-`BINV` only). |
 | `DS41_YTREE_FORK_CONT` | `1` | Multi-token Y-Tree fork continuation (`L_fork = 1..3`). Set `0` for `L_fork = 1`. |
 | `DS41_DSPARK_INGRAPH_YCONT` | `1` | In-graph Markov continuation for Y-Tree branch 0. Set `0` to disable. |
 | `DS41_C64_K0_MIN_SLOTS` | `48` | High-concurrency slot threshold where drafting switches to `K=0` (`0` disables crossover). |

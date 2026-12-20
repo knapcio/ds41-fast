@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_moe_tetris.hpp"
 
@@ -75,10 +76,40 @@ inline int plan_greedy_adapt_k(int k_neural, const float* conf) noexcept {
     return best_k;
 }
 
+// Opt-in v2 T=0.0 greedy adaptive-K pruner using measured v0.8.0 T(M=1..8) + KV floor delta
+// (0-ULP greedy exact, strictly lossless, BINV=1 deterministic when plant_t_ms is null).
+inline int plan_greedy_adapt_k_v2(
+    int k_neural, const float* conf, const c1::TreeCostV2Config& cfg,
+    double kv_delta_ms = 0.0, const double* plant_t_ms = nullptr
+) noexcept {
+    if (!cfg.enabled) return plan_greedy_adapt_k(k_neural, conf);
+    if (k_neural <= 0 || !conf) return 0;
+    const double kv_ms = (std::isfinite(kv_delta_ms) && kv_delta_ms > 0.0) ? kv_delta_ms : 0.0;
+    const double t0 = std::max(1.0, cfg.primary_ms(0, plant_t_ms) + kv_ms);
+    double best_rate = 1.0 / t0;
+    int best_k = 0;
+    double reach = 1.0;
+    double emit = 1.0;
+    for (int k = 1; k <= k_neural; ++k) {
+        const float raw = conf[k - 1];
+        const double p = std::isfinite(raw) ? std::clamp(static_cast<double>(raw), 0.0, 1.0) : 0.0;
+        reach *= p;
+        emit += reach;
+        const double tk = std::max(1.0, cfg.primary_ms(k, plant_t_ms) + kv_ms);
+        const double rate = emit / tk;
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
 // Same-request chain prior, with a separate same-prefix sibling marginal.
 // A continuation advances the prefix again. Never add MoE to an all-in price.
-inline constexpr double prior(int k, int forks, int cont = 0) noexcept {
-    return Cost::union_size(k + cont) + forks * Cost::sibling;
+inline constexpr double prior(int k, int forks, int cont = 0,
+                              double sibling_experts = Cost::sibling) noexcept {
+    return Cost::union_size(k + cont) + forks * sibling_experts;
 }
 
 inline int64_t step_us(top16_bayes::RenewalCostUs prices, double experts) noexcept {
@@ -134,12 +165,12 @@ struct Union {
         siblings += other.siblings;
     }
 
-    double correction() const noexcept {
+    double correction(double sibling_experts = Cost::sibling) const noexcept {
         if (known < 2) return 0.;
         int count = 0;
         for (const auto& m : seen) count += m.popcount();
         const int f = std::min(siblings, known - 1);
-        return .25 * (double(count) / taps - prior(known - 1 - f, f));
+        return .25 * (double(count) / taps - prior(known - 1 - f, f, 0, sibling_experts));
     }
 };
 
@@ -168,6 +199,9 @@ struct Planner {
     c1::TreeBudget budget{};
     top16_bayes::RenewalCostUs prices = c1_dink::ProseCost::prices(1200);
     Rate hurdle = routing_hurdle();
+    c1::TreeCostV2Config cost_v2{};
+    int64_t kv_delta_us = 0;
+    const double* plant_t_ms = nullptr;
     float primary[Cost::max_k]{}, second[Cost::max_k]{}, third[Cost::max_k]{};
     const Routes* chain[max_rows]{};
     const Routes* alt[2*Cost::max_k]{};
@@ -230,9 +264,19 @@ struct Planner {
                 largest[i] = std::max(largest[i+1], gain[i]);
             }
             int chosen[c1::TreeBudget::max_forks]{};
+            const double sib_exp_eff = cost_v2.enabled
+                ? (cost_v2.sibling_ms * 1000.0 / expert_us)
+                : Cost::sibling;
+            const int64_t min_us = cost_v2.enabled
+                ? std::max<int64_t>(0, static_cast<int64_t>(0.75 * static_cast<double>(cost_v2.sibling_us())) - 1)
+                : static_cast<int64_t>(.75 * Cost::sibling * expert_us);
             auto search = [&](auto&& self, int first, int f, int c, float extra, const Union& u) -> void {
-                const double experts = prior(k, f, c) + u.correction();
-                const auto rate = Rate::from(emit + extra, step_us(prices, experts) + setup);
+                const int64_t total_us = cost_v2.enabled
+                    ? (cost_v2.step_us(k, f, c, kv_delta_us,
+                                       std::llround(expert_us * u.correction(sib_exp_eff)),
+                                       plant_t_ms) + setup)
+                    : (step_us(prices, prior(k, f, c) + u.correction()) + setup);
+                const auto rate = Rate::from(emit + extra, total_us);
                 if (c1_dink::better_tree(rate, best_rate, hurdle)) {
                     best_rate = rate;
                     best = {};
@@ -253,7 +297,6 @@ struct Planner {
                 // and the best gain times free slots. Charge just one row
                 // at maximum overlap (25% discount), rounding time down
                 // and padding the FP32 sum. Y is evaluated separately.
-                constexpr int64_t min_us = int64_t(.75 * Cost::sibling * expert_us);
                 for (int i = first; i < 2*k; ++i) {
                     if (!(gain[i] > 0.f) || (c && i == 2*y.depth)) continue;
                     const float upper = std::min(remaining[i], largest[i] * (std::min(forks, room-c) - f));
