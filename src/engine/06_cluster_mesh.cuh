@@ -3156,6 +3156,14 @@ public:
             if (ctrl_spin_enabled_ && ctrl_spin_active_ && ctrl_spin_us_ > 0) {
                 const auto spin_deadline =
                     std::chrono::steady_clock::now() + std::chrono::microseconds(ctrl_spin_us_);
+                const bool wfet_on = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitCtrl);
+                const uint64_t wfet_ticks = wfet_on ? ds41::arm64_wfet::wfet_ticks() : 0ull;
+                const uint64_t wfet_spin_ticks = wfet_on ? ds41::arm64_wfet::spin_ticks() : 0ull;
+                const uint64_t spin_start_ticks = wfet_on ? ds41::arm64_wfet::read_cntvct() : 0ull;
+                const uint64_t spin_budget_ticks = wfet_on
+                    ? ds41::arm64_wfet::ns_to_ticks(static_cast<uint64_t>(ctrl_spin_us_) * 1000ull)
+                    : 0ull;
+                bool wfet_napping = false;
                 uint32_t iters = 0u;
                 for (;;) {
                     if (use_rdma) {
@@ -3170,7 +3178,8 @@ public:
                             return WorkerPollStatus::Error;
                         }
                     }
-                    if (rdma_ctrl_sync_.can_read_tcp() && (!use_rdma || (iters & 31u) == 0u)) {
+                    if (rdma_ctrl_sync_.can_read_tcp() &&
+                        (!use_rdma || wfet_napping || (iters & 31u) == 0u)) {
                         const int tr = ctrl_rx_buf_.try_fill_nonblocking(rank0_ctrl_fd_);
                         if (tr > 0) {
                             woke = true;
@@ -3179,6 +3188,20 @@ public:
                         if (tr < 0) {
                             worker_shutdown_ = true;
                             return WorkerPollStatus::CmdShutdown;
+                        }
+                    }
+                    if (wfet_on) {
+                        const uint64_t now_ticks = ds41::arm64_wfet::read_cntvct();
+                        const uint64_t elapsed_ticks = now_ticks - spin_start_ticks;
+                        if (elapsed_ticks >= spin_budget_ticks) {
+                            break;
+                        }
+                        if (wfet_napping || elapsed_ticks >= wfet_spin_ticks) {
+                            wfet_napping = true;
+                            const uint64_t rem_ticks = spin_budget_ticks - elapsed_ticks;
+                            const uint64_t step_ticks = (rem_ticks < wfet_ticks) ? rem_ticks : wfet_ticks;
+                            ds41::arm64_wfet::nap_until_ticks(now_ticks + step_ticks);
+                            continue;
                         }
                     }
                     cpu_pause_hint();

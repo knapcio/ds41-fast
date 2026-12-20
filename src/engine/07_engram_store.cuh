@@ -2737,15 +2737,29 @@ private:
             if (li == 0) draft_pf_l1_done_phase_.store(cur_K + 1, std::memory_order_release);
             return;
         }
+        const bool wfet_on = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitEngram);
+        const uint64_t wfet_ticks = wfet_on ? ds41::arm64_wfet::wfet_ticks() : 0ull;
+        const uint64_t wfet_spin_ticks = wfet_on ? ds41::arm64_wfet::spin_ticks() : 0ull;
+        uint64_t last_active_ticks = wfet_on ? ds41::arm64_wfet::read_cntvct() : 0ull;
         if (li == 1) {
-            while (draft_pf_l1_done_phase_.load(std::memory_order_acquire) < 0 &&
-                   !draft_pf_stop_.load(std::memory_order_acquire) &&
-                   !pf_cancel_.load(std::memory_order_acquire)) {
-                cpu_pause_hint();
+            for (;;) {
+                const int cur_phase = draft_pf_l1_done_phase_.load(std::memory_order_acquire);
+                if (cur_phase >= 0 ||
+                    draft_pf_stop_.load(std::memory_order_acquire) ||
+                    pf_cancel_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (wfet_on &&
+                    (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
+                    ds41::arm64_wfet::park_eq_atomic_i32_ticks(&draft_pf_l1_done_phase_, cur_phase, wfet_ticks);
+                } else {
+                    cpu_pause_hint();
+                }
             }
             if (draft_pf_stop_.load(std::memory_order_acquire) || pf_cancel_.load(std::memory_order_acquire)) {
                 return;
             }
+            if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
         }
         std::vector<int64_t> toks4_buf;
         std::vector<int64_t> fork_toks4_buf;
@@ -2778,18 +2792,26 @@ private:
         }
         std::vector<int32_t> local_draft(static_cast<size_t>(eff_K) * static_cast<size_t>(cur_B), 0);
         int fetched_j = 0;
+        if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
         while (fetched_j < eff_K &&
                !pf_cancel_.load(std::memory_order_acquire) &&
                !draft_pf_stop_.load(std::memory_order_acquire)) {
             // L1 is the sole bridge to the ordinary mailbox, even while the
             // engine thread is committing taps or waiting for the next command.
-            if (li == 0 && draft_pf_stream_.slot) draft_pf_stream_.pump();
+            uint64_t queued_steps_seen = 0ull;
+            if (li == 0 && draft_pf_stream_.slot) {
+                if (wfet_on) {
+                    queued_steps_seen = __atomic_load_n(&draft_pf_stream_.slot->drafted_steps, __ATOMIC_ACQUIRE);
+                }
+                draft_pf_stream_.pump();
+            }
             const uint32_t raw_pub = mb->load_published_acquire();
             uint32_t avail = std::min<uint32_t>(raw_pub, static_cast<uint32_t>(eff_K));
+            int l1_done_seen = -1;
             if (li == 1) {
-                const int l1_done = draft_pf_l1_done_phase_.load(std::memory_order_acquire);
+                l1_done_seen = draft_pf_l1_done_phase_.load(std::memory_order_acquire);
                 avail = static_cast<uint32_t>(ds41::engram_dpf::ready_l14_depths(
-                    cur_B, static_cast<int>(avail), l1_done));
+                    cur_B, static_cast<int>(avail), l1_done_seen));
             }
             if (avail > static_cast<uint32_t>(fetched_j)) {
                 const int up_to = std::min<int>(eff_K, static_cast<int>(avail));
@@ -2819,13 +2841,31 @@ private:
                     ds41::engram_dpf::stage_c1_forks(*mb, fetched_j, up_to,
                         toks4_buf, fork_toks4_buf, coalesce_forks);
                 }
+                if (pf_cancel_.load(std::memory_order_acquire) ||
+                    draft_pf_stop_.load(std::memory_order_acquire)) {
+                    break;
+                }
                 prefetch_toks4_layer_into_step_cache(li, toks4_buf.data(), static_cast<int>(toks4_buf.size() / 4u));
                 fetched_j = up_to;
+                if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
                 if (li == 0) {
                     draft_pf_l1_done_phase_.store(fetched_j, std::memory_order_release);
                 }
             } else {
-                cpu_pause_hint();
+                if (wfet_on &&
+                    (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
+                    if (li == 0 && draft_pf_stream_.slot) {
+                        ds41::arm64_wfet::park_eq_u64_ticks(
+                            &draft_pf_stream_.slot->drafted_steps, queued_steps_seen, wfet_ticks);
+                    } else if (li == 1 && raw_pub > avail) {
+                        ds41::arm64_wfet::park_eq_atomic_i32_ticks(
+                            &draft_pf_l1_done_phase_, l1_done_seen, wfet_ticks);
+                    } else {
+                        ds41::arm64_wfet::park_eq_u32_ticks(&mb->published_steps, raw_pub, wfet_ticks);
+                    }
+                } else {
+                    cpu_pause_hint();
+                }
             }
         }
         // P43D leaves this deferred list empty on the queued L1 worker.

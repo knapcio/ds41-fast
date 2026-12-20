@@ -1,4 +1,5 @@
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_gb10_affinity.hpp"
 
 #include <algorithm>
@@ -869,6 +870,10 @@ class GpuDirectRingProxy::RsagPool {
 
     void run(size_t i) noexcept {
         using Clock = std::chrono::steady_clock;
+        const bool wfet_on = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitProxy);
+        const uint64_t wfet_ticks = wfet_on ? ds41::arm64_wfet::wfet_ticks() : 0ull;
+        const uint64_t wfet_spin_ticks = wfet_on ? ds41::arm64_wfet::spin_ticks() : 0ull;
+        uint64_t last_active_ticks = wfet_on ? ds41::arm64_wfet::read_cntvct() : 0ull;
         auto idle_at = Clock::now() + std::chrono::nanoseconds(kGpuDirectRingEngineIdleSpinNs);
         Worker& worker = workers_[i];
         uint64_t seen = 0;
@@ -876,7 +881,22 @@ class GpuDirectRingProxy::RsagPool {
         for (;;) {
             uint64_t epoch = epoch_.load(std::memory_order_acquire);
             if (epoch == seen) {
-                if (--spins_left == 0) {
+                if (wfet_on &&
+                    (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
+                    if (Clock::now() >= idle_at) {
+                        std::unique_lock<std::mutex> lk(wake_mu_);
+                        parked_count_.fetch_add(1u, std::memory_order_seq_cst);
+                        wake_cv_.wait(lk, [&]() {
+                            epoch = epoch_.load(std::memory_order_seq_cst);
+                            return epoch != seen;
+                        });
+                        parked_count_.fetch_sub(1u, std::memory_order_seq_cst);
+                        lk.unlock();
+                    } else {
+                        ds41::arm64_wfet::park_eq_atomic_u64_ticks(&epoch_, seen, wfet_ticks);
+                        continue;
+                    }
+                } else if (--spins_left == 0) {
                     if (Clock::now() >= idle_at) {
                         std::unique_lock<std::mutex> lk(wake_mu_);
                         parked_count_.fetch_add(1u, std::memory_order_seq_cst);
@@ -903,6 +923,7 @@ class GpuDirectRingProxy::RsagPool {
             seen = epoch;
             spins_left = 256;
             idle_at = Clock::now() + std::chrono::nanoseconds(kGpuDirectRingEngineIdleSpinNs);
+            if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
         }
     }
 
@@ -2038,6 +2059,10 @@ void GpuDirectRingProxy::thread_main() {
     auto last_active_tp   = std::chrono::steady_clock::now();
     uint32_t empty_spins  = 0u;
     uint32_t reap_div     = 0u;
+    const bool wfet_on    = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitProxy);
+    const uint64_t wfet_ticks = wfet_on ? ds41::arm64_wfet::wfet_ticks() : 0ull;
+    const uint64_t wfet_spin_ticks = wfet_on ? ds41::arm64_wfet::spin_ticks() : 0ull;
+    uint64_t last_active_ticks = wfet_on ? ds41::arm64_wfet::read_cntvct() : 0ull;
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         // Check GPU doorbell FIRST before polling NIC send CQs so the critical
@@ -2079,6 +2104,7 @@ void GpuDirectRingProxy::thread_main() {
             empty_spins = 0u;
             reap_div = 0u;
             last_active_tp = std::chrono::steady_clock::now();
+            if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
             continue;
         }
 
@@ -2089,6 +2115,30 @@ void GpuDirectRingProxy::thread_main() {
             if (slot_pending_sends_[slot_idx] > 0u || ((++reap_div & 3u) == 0u)) {
                 (void)reap_direct_send_cqes();
             }
+        }
+
+        // Opt-in ARM64 FEAT_WFxT cool-wait after hot-burst spin grace (only when all
+        // Direct-MR sends have retired so pending send CQEs are never delayed): arm LDAXR
+        // on slot.gpu_ready_seq so GPU NVLink-C2C stores wake the core in hardware.
+        if (wfet_on && total_pending_sends_ == 0u &&
+            (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t idle_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_active_tp).count()
+            );
+            if (idle_ns >= cfg_.idle_spin_ns) {
+                idle_sleep_count_.fetch_add(1u, std::memory_order_relaxed);
+                const uint32_t sleep_us = (cfg_.idle_sleep_us > 0u && idle_ns >= 2000000000ull)
+                    ? std::max<uint32_t>(cfg_.idle_sleep_us, 1000u)
+                    : cfg_.idle_sleep_us;
+                std::unique_lock<std::mutex> lk(wake_mtx_);
+                wake_cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
+                    return stop_requested_.load(std::memory_order_acquire);
+                });
+                continue;
+            }
+            ds41::arm64_wfet::park_eq_u64_ticks(&slot.gpu_ready_seq, ready_seq, wfet_ticks);
+            continue;
         }
 
         // Active low-latency spin while busy (or while Direct-MR Send CQEs are still draining!);

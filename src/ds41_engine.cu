@@ -14,6 +14,7 @@
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_decode.hpp"
 #include "ds41_config.h"
