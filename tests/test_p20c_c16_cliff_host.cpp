@@ -91,11 +91,11 @@ void test_fused_epilogue_decoupling_and_scratch() {
     static_assert(kFusedEpilogueMctaMaxM == 28, "GB10 silicon-verified mcta<5> cutoff");
     static_assert(alignof(PdlEpilogueScratch) == 128u, "PdlEpilogueScratch must be 128B aligned");
 
-    // Verify PdlEpilogueScratch fits cleanly in L2 (~31.1 KiB) and covers all 96 rows
+    // Verify PdlEpilogueScratch fits cleanly in L2 (~31.4 KiB) and covers all 96 rows + wait-sync lines
     constexpr size_t expected_min_bytes =
-        sizeof(double) * 96u * 20u * 2u + (sizeof(float) + 2u * sizeof(uint32_t)) * 96u;
-    static_assert(expected_min_bytes == 31872u, "Expected 31,872 B payload");
-    static_assert(sizeof(PdlEpilogueScratch) == 31872u, "Exact 128B-aligned PdlEpilogueScratch size");
+        sizeof(double) * 96u * 20u * 2u + (sizeof(float) + 2u * sizeof(uint32_t)) * 96u + 256u;
+    static_assert(expected_min_bytes == 32128u, "Expected 32,128 B payload");
+    static_assert(sizeof(PdlEpilogueScratch) == 32128u, "Exact 128B-aligned PdlEpilogueScratch size");
     static_assert(sizeof(PdlEpilogueScratch) <= 32768u, "Must fit within 32 KiB L2 budget");
 
     PdlEpilogueScratch scr{};
@@ -128,6 +128,27 @@ void test_fused_epilogue_decoupling_and_scratch() {
     REQUIRE(parse_fused_epilogue_max_m("256")   == 96); // clamped to kFusedEpilogueMaxM
     REQUIRE(parse_fused_epilogue_max_m("-5")    == 0);  // clamped to 0
     REQUIRE(parse_fused_epilogue_max_m("bogus") == 96); // fail-safe default
+
+    REQUIRE(parse_fused_wait_epilogue_mode(nullptr) == 1);
+    REQUIRE(parse_fused_wait_epilogue_mode("")      == 1);
+    REQUIRE(parse_fused_wait_epilogue_mode("0")     == 0);
+    REQUIRE(parse_fused_wait_epilogue_mode("1")     == 1);
+    REQUIRE(parse_fused_wait_epilogue_mode("2")     == 2);
+    REQUIRE(parse_fused_wait_epilogue_mode("9")     == 2);
+    REQUIRE(parse_fused_wait_epilogue_mode("-1")    == 0);
+    REQUIRE(parse_fused_wait_epilogue_mode("bogus") == 1);
+
+    // 63-bit matching wait_epoch_ok / grid_epoch generation wraparound checks
+    static_assert(kWaitEpochMask == ((1ull << 63) - 1ull), "63-bit tag width");
+    REQUIRE(next_wait_epoch(0ull) == 1ull);
+    REQUIRE(next_wait_epoch(0x7FFFFFFFull) == 0x80000000ull); // no 31-bit wrap bug!
+    REQUIRE(unpack_wait_epoch(pack_wait_epoch_ok(0x80000000ull, true)) == 0x80000000ull);
+    REQUIRE(unpack_wait_ok(pack_wait_epoch_ok(0x80000000ull, true)) == true);
+    REQUIRE(unpack_wait_ok(pack_wait_epoch_ok(0x80000000ull, false)) == false);
+    REQUIRE(next_wait_epoch(kWaitEpochMask) == 0ull); // exact wraparound to 0
+    REQUIRE(unpack_wait_epoch(pack_wait_epoch_ok(kWaitEpochMask, true)) == kWaitEpochMask);
+    REQUIRE(unpack_wait_epoch(pack_wait_epoch_ok(0ull, false)) == 0ull);
+    REQUIRE(unpack_wait_epoch(pack_wait_epoch_ok(kWaitEpochMask, true)) != next_wait_epoch(kWaitEpochMask));
 
     // Runtime gate across M = 0..100
     for (int m = 0; m <= 100; ++m) {

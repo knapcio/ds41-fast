@@ -92,20 +92,79 @@ inline bool fused_epilogue_enabled_for_m(int M, int max_m_override = -1) noexcep
     return M >= 1 && M <= lim;
 }
 
-// Self-resetting L2-resident scratch for multi-CTA-per-row fused epilogue (31,872 B total, ~31.1 KiB).
+// Self-resetting L2-resident scratch for multi-CTA-per-row fused epilogue (32,128 B total, <= 32 KiB).
 // Zero-initialize once at allocation (`cudaMemset(scratch, 0, sizeof(PdlEpilogueScratch))`).
 // 100% CUDA-Graph replay safe: the last arriving CTA per row resets `arrive[m] = 0` and
-// increments `epoch[m]` with release semantics before exiting.
+// increments `epoch[m]` with release semantics before exiting; fused wait+epilogue advances
+// `wait_epoch_ok` (on its own 128B cache line) and `grid_epoch` via `rows_done`.
 struct alignas(128) PdlEpilogueScratch {
     double   sq_h4[kFusedEpilogueMaxM][kHiddenWarps5120];
     double   sq_x[kFusedEpilogueMaxM][kHiddenWarps5120];
     float    inv_rms[kFusedEpilogueMaxM];
     uint32_t arrive[kFusedEpilogueMaxM];
     uint32_t epoch[kFusedEpilogueMaxM];
+    alignas(128) uint64_t wait_epoch_ok; // ((expected_epoch & kWaitEpochMask) << 1) | wait_ok
+    uint64_t wait_pad0[15];
+    alignas(128) uint64_t grid_epoch;    // monotonic launch generation in [0, kWaitEpochMask]
+    uint32_t rows_done;                  // success-path row completion counter
+    uint32_t abort_ctas_done;            // abort-path CTA completion counter (isolated from arrive[])
+    uint32_t scratch_faulted;            // sticky fail-closed latch if any row barrier ever aborts
+    uint32_t wait_pad1[27];
 };
 
 static_assert(alignof(PdlEpilogueScratch) == 128u, "PdlEpilogueScratch must be 128B aligned");
+static_assert(sizeof(PdlEpilogueScratch) == 32128u, "PdlEpilogueScratch must be 32,128 B (<= 32 KiB L2)");
 static_assert(kFusedEpilogueMctaMaxM <= kFusedEpilogueMaxM, "mcta cutoff must fit in PdlEpilogueScratch");
+
+// 63-bit generation tag matching `wait_epoch_ok` and `grid_epoch` widths (bit 0 = ok flag).
+inline constexpr uint64_t kWaitEpochMask = (1ull << 63) - 1ull;
+
+#ifdef __CUDACC__
+#define DS41_EPILOGUE_HD __host__ __device__
+#else
+#define DS41_EPILOGUE_HD
+#endif
+
+DS41_EPILOGUE_HD constexpr inline uint64_t next_wait_epoch(uint64_t cur_epoch) noexcept {
+    return (cur_epoch + 1ull) & kWaitEpochMask;
+}
+
+DS41_EPILOGUE_HD constexpr inline uint64_t pack_wait_epoch_ok(uint64_t expected_epoch, bool ok) noexcept {
+    return ((expected_epoch & kWaitEpochMask) << 1) | (ok ? 1ull : 0ull);
+}
+
+DS41_EPILOGUE_HD constexpr inline uint64_t unpack_wait_epoch(uint64_t packed) noexcept {
+    return packed >> 1;
+}
+
+DS41_EPILOGUE_HD constexpr inline bool unpack_wait_ok(uint64_t packed) noexcept {
+    return (packed & 1ull) != 0ull;
+}
+
+#undef DS41_EPILOGUE_HD
+
+// Env knob for fused single-kernel Wait + HC_RES_EARLY + 7-warp L2PF + mHC Epilogue (M <= 8, H == 5120):
+//   0 = off (disables 1-kernel wait fusion; retains parallel dual-RMSNorm, coalesced 1-hop FP32,
+//            S=20 M<=8 mcta epilogue, and legacy M=1 1-hop 1-CTA wait+epilogue when L2PF is absent)
+//   1 = auto (default: 1-kernel fused wait+epilogue on RSAG M<=8 and !attach_pf M<=8;
+//             2-kernel wait + S=20 epilogue on 1-hop with attached L2PF)
+//   2 = force 1-kernel fused wait+epilogue on ALL eligible M<=8 (1-hop + RSAG)
+inline int parse_fused_wait_epilogue_mode(const char* v) noexcept {
+    if (!v || !*v) return 1;
+    char* end = nullptr;
+    const long x = std::strtol(v, &end, 10);
+    if (!end || end == v) return 1;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return 1;
+    if (x <= 0L) return 0;
+    if (x >= 2L) return 2;
+    return 1;
+}
+
+inline int fused_wait_epilogue_mode_env() noexcept {
+    static const int mode = parse_fused_wait_epilogue_mode(std::getenv("DS41_FUSED_WAIT_EPILOGUE"));
+    return mode;
+}
 
 #ifdef __CUDACC__
 
@@ -181,6 +240,90 @@ __device__ __forceinline__ void st_release_gpu_u32(uint32_t* ptr, uint32_t val) 
 #else
     __threadfence();
     *reinterpret_cast<volatile uint32_t*>(ptr) = val;
+#endif
+}
+
+__device__ __forceinline__ uint64_t ld_acquire_gpu_u64(const uint64_t* ptr) {
+    uint64_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+#else
+    v = *reinterpret_cast<const volatile uint64_t*>(ptr);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ void st_release_gpu_u64(uint64_t* ptr, uint64_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+#else
+    __threadfence();
+    *reinterpret_cast<volatile uint64_t*>(ptr) = val;
+#endif
+}
+
+__device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* ptr) {
+    uint32_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+#else
+    v = *reinterpret_cast<const volatile uint32_t*>(ptr);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ uint64_t cas_acq_rel_gpu_u64(
+    uint64_t* ptr, uint64_t expected, uint64_t desired
+) {
+    uint64_t prev = 0ull;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("atom.acq_rel.gpu.global.cas.b64 %0, [%1], %2, %3;"
+                 : "=l"(prev) : "l"(ptr), "l"(expected), "l"(desired) : "memory");
+#else
+    prev = static_cast<uint64_t>(atomicCAS(
+        reinterpret_cast<unsigned long long*>(ptr),
+        static_cast<unsigned long long>(expected),
+        static_cast<unsigned long long>(desired)));
+    __threadfence();
+#endif
+    return prev;
+}
+
+// Single-winner terminal publication for `expected_gep`.
+// Transitions `wait_epoch_ok` to tag `expected_gep` at most once per launch so
+// the poller and every follower CTA (even under a timeout race) ALWAYS observe
+// the exact same canonical `(expected_gep, ok)` outcome.
+__device__ __forceinline__ uint64_t publish_wait_epoch_once(
+    uint64_t* ptr, uint64_t expected_gep, bool ok
+) {
+    const uint64_t desired = pack_wait_epoch_ok(expected_gep, ok);
+    uint64_t cur = ld_acquire_gpu_u64(ptr);
+    while (unpack_wait_epoch(cur) != expected_gep) {
+        const uint64_t prev = cas_acq_rel_gpu_u64(ptr, cur, desired);
+        if (prev == cur) return desired;
+        cur = prev;
+    }
+    return cur;
+}
+
+// GPU-scope acq_rel arrival RMW with atomic relaxed reset on the last arriver.
+// Joins all prior CTA publications at the final arriving lane; callers that
+// fan out reads across additional lanes of warp 0 MUST issue `__syncwarp()`.
+__device__ __forceinline__ bool arrival_is_last_gpu(uint32_t* counter, uint32_t expected) {
+    uint32_t prev = 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(prev) : "l"(counter) : "memory");
+    if (prev + 1u != expected) return false;
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;"
+                 :: "l"(counter), "r"(0u) : "memory");
+    return true;
+#else
+    __threadfence();
+    prev = atomicAdd(counter, 1u);
+    if (prev + 1u != expected) return false;
+    atomicExch(counter, 0u);
+    return true;
 #endif
 }
 
@@ -354,6 +497,75 @@ __device__ __forceinline__ void load_reduce4_f32_as_bf16_pairs(
     sub1 = __bfloat1622float2(__floats2bfloat162_rn(s2, s3));
     sub2 = __bfloat1622float2(__floats2bfloat162_rn(s4, s5));
     sub3 = __bfloat1622float2(__floats2bfloat162_rn(s6, s7));
+}
+
+// Contiguous warp-coalesced 4-way FP32 load from coherent HOST_NUMA ring buffers +
+// BF16 warp shuffle redistribution (eliminates 16B-gap strided __ldcv; 0-ULP bit-exact!).
+__device__ __forceinline__ void load_reduce4_f32_as_bf16_pairs_coalesced(
+    const float* __restrict__ r0,
+    const float* __restrict__ r1,
+    const float* __restrict__ r2,
+    const float* __restrict__ r3,
+    size_t warp_elem_off,
+    int lane,
+    float2& sub0,
+    float2& sub1,
+    float2& sub2,
+    float2& sub3
+) {
+    const size_t off_lo = warp_elem_off + static_cast<size_t>(lane) * 4u;
+    const float4 a0 = __ldcv(reinterpret_cast<const float4*>(r0 + off_lo));
+    const float4 a1 = __ldcv(reinterpret_cast<const float4*>(r1 + off_lo));
+    const float4 a2 = __ldcv(reinterpret_cast<const float4*>(r2 + off_lo));
+    const float4 a3 = __ldcv(reinterpret_cast<const float4*>(r3 + off_lo));
+
+    const float s0 = __fadd_rn(__fadd_rn(a0.x, a1.x), __fadd_rn(a2.x, a3.x));
+    const float s1 = __fadd_rn(__fadd_rn(a0.y, a1.y), __fadd_rn(a2.y, a3.y));
+    const float s2 = __fadd_rn(__fadd_rn(a0.z, a1.z), __fadd_rn(a2.z, a3.z));
+    const float s3 = __fadd_rn(__fadd_rn(a0.w, a1.w), __fadd_rn(a2.w, a3.w));
+
+    const __nv_bfloat162 lo01 = __floats2bfloat162_rn(s0, s1);
+    const __nv_bfloat162 lo23 = __floats2bfloat162_rn(s2, s3);
+
+    const size_t off_hi = warp_elem_off + 128u + static_cast<size_t>(lane) * 4u;
+    const float4 b0 = __ldcv(reinterpret_cast<const float4*>(r0 + off_hi));
+    const float4 b1 = __ldcv(reinterpret_cast<const float4*>(r1 + off_hi));
+    const float4 b2 = __ldcv(reinterpret_cast<const float4*>(r2 + off_hi));
+    const float4 b3 = __ldcv(reinterpret_cast<const float4*>(r3 + off_hi));
+
+    const float s4 = __fadd_rn(__fadd_rn(b0.x, b1.x), __fadd_rn(b2.x, b3.x));
+    const float s5 = __fadd_rn(__fadd_rn(b0.y, b1.y), __fadd_rn(b2.y, b3.y));
+    const float s6 = __fadd_rn(__fadd_rn(b0.z, b1.z), __fadd_rn(b2.z, b3.z));
+    const float s7 = __fadd_rn(__fadd_rn(b0.w, b1.w), __fadd_rn(b2.w, b3.w));
+
+    const __nv_bfloat162 hi01 = __floats2bfloat162_rn(s4, s5);
+    const __nv_bfloat162 hi23 = __floats2bfloat162_rn(s6, s7);
+
+    const uint32_t ulo01 = *reinterpret_cast<const uint32_t*>(&lo01);
+    const uint32_t ulo23 = *reinterpret_cast<const uint32_t*>(&lo23);
+    const uint32_t uhi01 = *reinterpret_cast<const uint32_t*>(&hi01);
+    const uint32_t uhi23 = *reinterpret_cast<const uint32_t*>(&hi23);
+
+    const int src0 = (lane & 15) * 2;
+    const int src1 = src0 + 1;
+    const uint32_t t0_lo = __shfl_sync(0xFFFFFFFFu, ulo01, src0);
+    const uint32_t t1_lo = __shfl_sync(0xFFFFFFFFu, ulo23, src0);
+    const uint32_t t2_lo = __shfl_sync(0xFFFFFFFFu, ulo01, src1);
+    const uint32_t t3_lo = __shfl_sync(0xFFFFFFFFu, ulo23, src1);
+    const uint32_t t0_hi = __shfl_sync(0xFFFFFFFFu, uhi01, src0);
+    const uint32_t t1_hi = __shfl_sync(0xFFFFFFFFu, uhi23, src0);
+    const uint32_t t2_hi = __shfl_sync(0xFFFFFFFFu, uhi01, src1);
+    const uint32_t t3_hi = __shfl_sync(0xFFFFFFFFu, uhi23, src1);
+
+    const uint32_t u0 = (lane < 16) ? t0_lo : t0_hi;
+    const uint32_t u1 = (lane < 16) ? t1_lo : t1_hi;
+    const uint32_t u2 = (lane < 16) ? t2_lo : t2_hi;
+    const uint32_t u3 = (lane < 16) ? t3_lo : t3_hi;
+
+    sub0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u0));
+    sub1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u1));
+    sub2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u2));
+    sub3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u3));
 }
 
 // Direct 128-bit `__ldcv` load of 8 consecutive BF16s from the 4-quarter `RS_F32_AG_BF16`
@@ -566,6 +778,350 @@ __device__ __forceinline__ double sum_20_warps_canonical_cg(const double* sq_row
     return g0 + g1 + g2 + g3 + g4 + g5 + g6 + g7;
 }
 
+// Parallel warp-0 dual RMSNorm reduction (lanes 0..7 for sq_x, lanes 8..15 for sq_h4,
+// strict left-to-right fold -> 0-ULP bit-exact with `sum_20_warps_canonical_cg`!).
+// Must be invoked by ALL 32 lanes of warp 0 (`local_wid == 0`).
+template <int CTAS_PER_ROW, bool CHECK_FAULT = true>
+__device__ __forceinline__ float barrier_and_dual_rmsnorm_warp0(
+    PdlEpilogueScratch* __restrict__ scratch,
+    const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
+    const ds41::comm::GpuRingDevState* __restrict__ ds,
+    float* __restrict__ out_rsqrt,
+    int m,
+    int H,
+    float eps,
+    uint32_t ep_lane0,
+    int lane,
+    bool* out_is_last_cta = nullptr,
+    bool* out_aborted = nullptr
+) {
+    int is_last = 0;
+    if (lane == 0) {
+        is_last = arrival_is_last_gpu(&scratch->arrive[m], static_cast<uint32_t>(CTAS_PER_ROW)) ? 1 : 0;
+    }
+    is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
+    if (out_is_last_cta) *out_is_last_cta = (is_last != 0);
+
+    float inv_rms_lane0 = 0.0f;
+    int aborted_lane0 = 0;
+    if (is_last) {
+        // Transfer lane 0's GPU-scope acq_rel arrival ordering to lanes 0..15
+        // before they read `sq_x[m]` and `sq_h4[m]` (shuffle carries no memory order).
+        __syncwarp(0xFFFFFFFFu);
+        double g = 0.0;
+        if (lane < 16) {
+            const int grp = lane & 7;
+            const double* sq_ptr = (lane < 8) ? scratch->sq_x[m] : scratch->sq_h4[m];
+            double v = ld_cg_f64(sq_ptr + grp) + ld_cg_f64(sq_ptr + grp + 8);
+            if (grp < 4) {
+                v = v + ld_cg_f64(sq_ptr + grp + 16);
+            }
+            g = v;
+        }
+        const int base_lane = (lane & 8);
+        const double g0 = __shfl_sync(0xFFFFFFFFu, g, base_lane + 0);
+        const double g1 = __shfl_sync(0xFFFFFFFFu, g, base_lane + 1);
+        const double g2 = __shfl_sync(0xFFFFFFFFu, g, base_lane + 2);
+        const double g3 = __shfl_sync(0xFFFFFFFFu, g, base_lane + 3);
+        const double g4 = __shfl_sync(0xFFFFFFFFu, g, base_lane + 4);
+        const double g5 = __shfl_sync(0xFFFFFFFFu, g, base_lane + 5);
+        const double g6 = __shfl_sync(0xFFFFFFFFu, g, base_lane + 6);
+        const double g7 = __shfl_sync(0xFFFFFFFFu, g, base_lane + 7);
+
+        if (lane == 0 || lane == 8) {
+            const double tot = ((((((g0 + g1) + g2) + g3) + g4) + g5) + g6) + g7;
+            const double denom = (lane == 0) ? static_cast<double>(H) : static_cast<double>(4 * H);
+            const float r = static_cast<float>(1.0 / sqrt(tot / denom + static_cast<double>(eps)));
+            if (lane == 0) {
+                scratch->inv_rms[m] = r;
+                st_release_gpu_u32(&scratch->epoch[m], ep_lane0 + 1u);
+                inv_rms_lane0 = r;
+            } else {
+                out_rsqrt[m] = r;
+            }
+        }
+    } else if (lane == 0) {
+        uint32_t spins = 0u;
+        while (ld_acquire_gpu_u32(&scratch->epoch[m]) == ep_lane0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+            __nanosleep(16u);
+#endif
+            ++spins;
+            if ((spins & 63u) == 63u) {
+                bool faulted = false;
+                if constexpr (CHECK_FAULT) {
+                    faulted = (ds && ds->fault_cached != 0u) ||
+                        (ctrl && ld_acquire_sys_u32(&ctrl->fault) != 0u);
+                }
+                if (faulted || spins >= 4000000u) {
+                    aborted_lane0 = 1;
+                    break;
+                }
+            }
+        }
+        if (aborted_lane0) {
+            // Fail-closed latch: poison ring fault + scratch latch so no later launch
+            // on this scratch can ever fold stale `arrive[m]` partials and host
+            // `check_ring_fault()` immediately poisons and aborts the cluster.
+            st_release_gpu_u32(&scratch->scratch_faulted, 1u);
+            if (ctrl) {
+                atomicOr_system(
+                    const_cast<unsigned int*>(reinterpret_cast<const unsigned int*>(&ctrl->fault)),
+                    static_cast<unsigned int>(ds41::comm::kRingStatusTimeout));
+                __threadfence_system();
+            }
+            if (ds) {
+                *const_cast<volatile uint32_t*>(&ds->fault_cached) = 1u;
+            }
+        } else {
+            inv_rms_lane0 = ld_cg_f32(&scratch->inv_rms[m]);
+        }
+    }
+    const int aborted = __shfl_sync(0xFFFFFFFFu, aborted_lane0, 0);
+    if (out_aborted) *out_aborted = (aborted != 0);
+    return __shfl_sync(0xFFFFFFFFu, inv_rms_lane0, 0);
+}
+
+// HC_RES_EARLY pre-wait/post-wait exact FMA split of `mhc_process_pair` (0-ULP bit-exact!).
+struct MhcEarlyPair {
+    float2 a0, a1, a2, a3;
+};
+
+__device__ __forceinline__ MhcEarlyPair mhc_pre_comb_pair(
+    uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
+    float c00, float c01, float c02, float c03,
+    float c10, float c11, float c12, float c13,
+    float c20, float c21, float c22, float c23,
+    float c30, float c31, float c32, float c33
+) {
+    const float2 s0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u0));
+    const float2 s1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u1));
+    const float2 s2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u2));
+    const float2 s3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u3));
+
+    MhcEarlyPair e;
+    e.a0 = make_float2(
+        c00 * s0.x + c10 * s1.x + c20 * s2.x + c30 * s3.x,
+        c00 * s0.y + c10 * s1.y + c20 * s2.y + c30 * s3.y);
+    e.a1 = make_float2(
+        c01 * s0.x + c11 * s1.x + c21 * s2.x + c31 * s3.x,
+        c01 * s0.y + c11 * s1.y + c21 * s2.y + c31 * s3.y);
+    e.a2 = make_float2(
+        c02 * s0.x + c12 * s1.x + c22 * s2.x + c32 * s3.x,
+        c02 * s0.y + c12 * s1.y + c22 * s2.y + c32 * s3.y);
+    e.a3 = make_float2(
+        c03 * s0.x + c13 * s1.x + c23 * s2.x + c33 * s3.x,
+        c03 * s0.y + c13 * s1.y + c23 * s2.y + c33 * s3.y);
+    return e;
+}
+
+__device__ __forceinline__ void mhc_post_add_pair(
+    const MhcEarlyPair& e,
+    float2 sub_p,
+    float p0,  float p1,  float p2,  float p3,
+    float pm0, float pm1, float pm2, float pm3,
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+    uint32_t& rx_out,
+    double& d_sq_h4,
+    double& d_sq_x
+) {
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(e.a0.x + p0 * sub_p.x, e.a0.y + p0 * sub_p.y);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(e.a1.x + p1 * sub_p.x, e.a1.y + p1 * sub_p.y);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(e.a2.x + p2 * sub_p.x, e.a2.y + p2 * sub_p.y);
+    const __nv_bfloat162 b3 = __floats2bfloat162_rn(e.a3.x + p3 * sub_p.x, e.a3.y + p3 * sub_p.y);
+
+    r0 = *reinterpret_cast<const uint32_t*>(&b0);
+    r1 = *reinterpret_cast<const uint32_t*>(&b1);
+    r2 = *reinterpret_cast<const uint32_t*>(&b2);
+    r3 = *reinterpret_cast<const uint32_t*>(&b3);
+
+    const float2 f0 = __bfloat1622float2(b0);
+    const float2 f1 = __bfloat1622float2(b1);
+    const float2 f2 = __bfloat1622float2(b2);
+    const float2 f3 = __bfloat1622float2(b3);
+
+    d_sq_h4 += static_cast<double>(f0.x * f0.x) + static_cast<double>(f0.y * f0.y);
+    d_sq_h4 += static_cast<double>(f1.x * f1.x) + static_cast<double>(f1.y * f1.y);
+    d_sq_h4 += static_cast<double>(f2.x * f2.x) + static_cast<double>(f2.y * f2.y);
+    d_sq_h4 += static_cast<double>(f3.x * f3.x) + static_cast<double>(f3.y * f3.y);
+
+    const __nv_bfloat162 bx = __floats2bfloat162_rn(
+        pm0 * f0.x + pm1 * f1.x + pm2 * f2.x + pm3 * f3.x,
+        pm0 * f0.y + pm1 * f1.y + pm2 * f2.y + pm3 * f3.y);
+    rx_out = *reinterpret_cast<const uint32_t*>(&bx);
+    const float2 bxf = __bfloat1622float2(bx);
+    d_sq_x += static_cast<double>(bxf.x * bxf.x) + static_cast<double>(bxf.y * bxf.y);
+}
+
+// Multi-warp GPU-epoch L2 prefetch helper for fused wait+epilogue (checks wait_epoch_ok before any
+// prefetch so wire_delay==0 has zero prefetch overhead, and every 64 lines = 8 KiB!).
+__device__ __forceinline__ bool epoch_l2_prefetch_span(
+    const void* ptr,
+    size_t bytes,
+    const uint64_t* wait_epoch_ok,
+    uint64_t expected_gep,
+    int worker_id,
+    int num_workers,
+    int lane
+) {
+    if (!ptr || bytes == 0u || worker_id < 0 || worker_id >= num_workers) return false;
+    const size_t clamped = (bytes > ds41::comm::kGpuDirectRingWaitL2PfMaxBytes)
+        ? ds41::comm::kGpuDirectRingWaitL2PfMaxBytes : bytes;
+    const uint64_t total_lines = (static_cast<uint64_t>(clamped) + 127ull) >> 7;
+    if (total_lines == 0ull) return false;
+
+    const uint8_t* base = static_cast<const uint8_t*>(ptr);
+    const uint64_t stride = static_cast<uint64_t>(num_workers) * 32ull;
+    uint64_t lb = static_cast<uint64_t>(worker_id) * 32ull;
+    uint32_t iter = 0u;
+    while (lb < total_lines) {
+        if ((iter & 1u) == 0u) {
+            int done = 0;
+            if (lane == 0) {
+                done = (unpack_wait_epoch(ld_acquire_gpu_u64(wait_epoch_ok)) == expected_gep) ? 1 : 0;
+            }
+            if (__shfl_sync(0xFFFFFFFFu, done, 0) != 0) return true;
+        }
+        const uint64_t line = lb + static_cast<uint64_t>(lane);
+        if (line < total_lines) {
+            const uint64_t off = line << 7;
+            if (off < static_cast<uint64_t>(clamped)) {
+                ds41::comm::ds41_ring_prefetch_l2_128b(base + off);
+            }
+        }
+        lb += stride;
+        ++iter;
+    }
+    return false;
+}
+
+// Validate slot pointers once in the poller before publishing wait success.
+template <bool IS_RSAG>
+__device__ __forceinline__ bool ring_slot_ptrs_valid(
+    const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
+    const ds41::comm::GpuRingDevState* __restrict__ ds,
+    uint64_t seq_lag,
+    const float* __restrict__ self_f32
+) {
+    if (ds) {
+        const uint64_t seq = ds->gpu_seq_counter - seq_lag;
+        const uint32_t sidx = ds41::comm::ring_slot_index(seq, ds->initial_seq);
+        const uint8_t* p0 = IS_RSAG ? ds->aux_buf[sidx]
+                                    : (self_f32 ? reinterpret_cast<const uint8_t*>(self_f32) : ds->tx_buf[sidx]);
+        return p0 != nullptr && ds->rx_buf[sidx][0] != nullptr &&
+               ds->rx_buf[sidx][1] != nullptr && ds->rx_buf[sidx][2] != nullptr;
+    }
+    if (!ctrl) return false;
+    const uint64_t seq = (*reinterpret_cast<const volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
+    const uint32_t sidx = ds41::comm::ring_slot_index(seq, ctrl->initial_seq);
+    const ds41::comm::GpuDirectRingSlot* slot = &ctrl->slots[sidx];
+    const uint8_t* p0 = IS_RSAG ? slot->dev_aux_buf
+                                : (self_f32 ? reinterpret_cast<const uint8_t*>(self_f32) : slot->dev_tx_buf);
+    return p0 != nullptr && slot->dev_rx_buf[0] != nullptr &&
+           slot->dev_rx_buf[1] != nullptr && slot->dev_rx_buf[2] != nullptr;
+}
+
+// Unchecked pointer resolvers for CTAs after the poller has validated pointers
+// and release-published wait success (zero per-thread fault checks or early exits).
+__device__ __forceinline__ void resolve_ring_f32_ptrs_unchecked(
+    const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
+    const ds41::comm::GpuRingDevState* __restrict__ ds,
+    uint64_t seq_lag,
+    const float* __restrict__ self_f32,
+    const float*& r0,
+    const float*& r1,
+    const float*& r2,
+    const float*& r3
+) {
+    int self_rank = 0;
+    const uint8_t* tx_p = nullptr;
+    const uint8_t* rx0_p = nullptr;
+    const uint8_t* rx1_p = nullptr;
+    const uint8_t* rx2_p = nullptr;
+
+    if (ds) {
+        const uint64_t seq = ds->gpu_seq_counter - seq_lag;
+        const uint32_t sidx = ds41::comm::ring_slot_index(seq, ds->initial_seq);
+        self_rank = static_cast<int>(ds->self_rank);
+        tx_p  = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32) : ds->tx_buf[sidx];
+        rx0_p = ds->rx_buf[sidx][0];
+        rx1_p = ds->rx_buf[sidx][1];
+        rx2_p = ds->rx_buf[sidx][2];
+    } else {
+        const uint64_t seq = (*reinterpret_cast<const volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
+        const uint32_t sidx = ds41::comm::ring_slot_index(seq, ctrl->initial_seq);
+        const ds41::comm::GpuDirectRingSlot* slot = &ctrl->slots[sidx];
+        self_rank = static_cast<int>(ctrl->self_rank);
+        tx_p  = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32) : slot->dev_tx_buf;
+        rx0_p = slot->dev_rx_buf[0];
+        rx1_p = slot->dev_rx_buf[1];
+        rx2_p = slot->dev_rx_buf[2];
+    }
+
+    const float* tx  = reinterpret_cast<const float*>(tx_p);
+    const float* rx0 = reinterpret_cast<const float*>(rx0_p);
+    const float* rx1 = reinterpret_cast<const float*>(rx1_p);
+    const float* rx2 = reinterpret_cast<const float*>(rx2_p);
+    if (self_rank == 0) {
+        r0 = tx;  r1 = rx0; r2 = rx1; r3 = rx2;
+    } else if (self_rank == 1) {
+        r0 = rx0; r1 = tx;  r2 = rx2; r3 = rx1;
+    } else if (self_rank == 2) {
+        r0 = rx1; r1 = rx2; r2 = tx;  r3 = rx0;
+    } else {
+        r0 = rx2; r1 = rx1; r2 = rx0; r3 = tx;
+    }
+}
+
+__device__ __forceinline__ void resolve_ring_bf16ag_ptrs_unchecked(
+    const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
+    const ds41::comm::GpuRingDevState* __restrict__ ds,
+    uint64_t seq_lag,
+    const uint16_t*& q0,
+    const uint16_t*& q1,
+    const uint16_t*& q2,
+    const uint16_t*& q3
+) {
+    int self_rank = 0;
+    const uint8_t* aux_p = nullptr;
+    const uint8_t* rx0_p = nullptr;
+    const uint8_t* rx1_p = nullptr;
+    const uint8_t* rx2_p = nullptr;
+
+    if (ds) {
+        const uint64_t seq = ds->gpu_seq_counter - seq_lag;
+        const uint32_t sidx = ds41::comm::ring_slot_index(seq, ds->initial_seq);
+        self_rank = static_cast<int>(ds->self_rank);
+        aux_p = ds->aux_buf[sidx];
+        rx0_p = ds->rx_buf[sidx][0];
+        rx1_p = ds->rx_buf[sidx][1];
+        rx2_p = ds->rx_buf[sidx][2];
+    } else {
+        const uint64_t seq = (*reinterpret_cast<const volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
+        const uint32_t sidx = ds41::comm::ring_slot_index(seq, ctrl->initial_seq);
+        const ds41::comm::GpuDirectRingSlot* slot = &ctrl->slots[sidx];
+        self_rank = static_cast<int>(ctrl->self_rank);
+        aux_p = slot->dev_aux_buf;
+        rx0_p = slot->dev_rx_buf[0];
+        rx1_p = slot->dev_rx_buf[1];
+        rx2_p = slot->dev_rx_buf[2];
+    }
+
+    const uint16_t* aux = reinterpret_cast<const uint16_t*>(aux_p);
+    const uint16_t* rx0 = reinterpret_cast<const uint16_t*>(rx0_p);
+    const uint16_t* rx1 = reinterpret_cast<const uint16_t*>(rx1_p);
+    const uint16_t* rx2 = reinterpret_cast<const uint16_t*>(rx2_p);
+    if (self_rank == 0) {
+        q0 = aux; q1 = rx0; q2 = rx1; q3 = rx2;
+    } else if (self_rank == 1) {
+        q0 = rx0; q1 = aux; q2 = rx2; q3 = rx1;
+    } else if (self_rank == 2) {
+        q0 = rx1; q1 = rx2; q2 = aux; q3 = rx0;
+    } else {
+        q0 = rx2; q1 = rx1; q2 = rx0; q3 = aux;
+    }
+}
+
 // Register-resident 4-lane-per-Block-32 RMSNorm + MXFP8 Quant (pre-loaded `wv`!)
 // Strictly 0-ULP bit-exact with 8-lane-per-Block-32 `rt_mhc_post_update_rsqrt_premix_kernel`!
 __device__ __forceinline__ void rmsnorm_and_mxfp8_quant_vec8_preloaded(
@@ -690,17 +1246,27 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_reduce4_f32_fused_mhc_epilog
     const size_t base = static_cast<size_t>(m) * 4u * static_cast<size_t>(H);
     const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(H);
 
-    __shared__ float  sm_hc[24];
-    __shared__ double sm_w_h4[8];
-    __shared__ double sm_w_x[8];
-    __shared__ float  sm_inv_rms;
+    __shared__ float    sm_hc[24];
+    __shared__ double   sm_w_h4[8];
+    __shared__ double   sm_w_x[8];
+    __shared__ float    sm_inv_rms;
+    __shared__ uint32_t sm_ok;
 
     // Wait for predecessor (e.g., `ds41_ring_wait_peer_flags_1thread_kernel`) BEFORE
     // reading `ds`/`ctrl`, `rx_buf`, or any predecessor-produced inputs.
     ds41_pdl_wait<USE_PDL>();
 
+    if (tid == 0) {
+        const bool ok = (ds ? (ds->fault_cached == 0u)
+                            : (ctrl != nullptr && detail::ld_acquire_sys_u32(&ctrl->fault) == 0u)) &&
+                        detail::ring_slot_ptrs_valid<false>(ctrl, ds, seq_lag, self_f32);
+        sm_ok = ok ? 1u : 0u;
+    }
+    __syncthreads();
+    if (!sm_ok) return;
+
     const float *r0 = nullptr, *r1 = nullptr, *r2 = nullptr, *r3 = nullptr;
-    if (!detail::resolve_ring_f32_ptrs(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3)) return;
+    detail::resolve_ring_f32_ptrs_unchecked(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3);
 
     if (tid < 16) {
         sm_hc[tid] = __ldg(hc_comb + static_cast<size_t>(m) * 16u + tid);
@@ -829,7 +1395,8 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_reduce4_f32_fused_mhc_epilog
 //        `CTAS_PER_ROW in {5, 10, 20}` and strictly batch-invariant across M!
 // ============================================================================
 template <bool USE_PDL, int CTAS_PER_ROW, bool WORMHOLE_WAVE_MAJOR = false>
-__global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel(
+__global__ __launch_bounds__(640 / CTAS_PER_ROW, (CTAS_PER_ROW == 20 ? 8 : (CTAS_PER_ROW == 10 ? 4 : 2)))
+void ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel(
     const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     const ds41::comm::GpuRingDevState* __restrict__ ds,
     uint64_t seq_lag,
@@ -868,8 +1435,9 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
     const size_t base    = static_cast<size_t>(m) * 4u * static_cast<size_t>(H);
     const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(H);
 
-    __shared__ uint32_t sm_ep;
     __shared__ float    sm_inv_rms;
+    __shared__ uint32_t sm_ok;
+    __shared__ uint32_t sm_aborted;
 
     // Preload static read-only `next_norm_w` BEFORE `pdl_wait` to overlap with predecessor tail!
     const uint4 wv = __ldg(reinterpret_cast<const uint4*>(next_norm_w) + gtid);
@@ -877,11 +1445,35 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
     // Wait for predecessor BEFORE touching `ds`/`ctrl`, `rx_buf`, `h4_in`, or `scratch->epoch[m]`.
     ds41_pdl_wait<USE_PDL>();
 
-    const float *r0 = nullptr, *r1 = nullptr, *r2 = nullptr, *r3 = nullptr;
-    if (!detail::resolve_ring_f32_ptrs(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3)) return;
+    // CTA-uniform fault & pointer check so async host fault on `ds == nullptr`
+    // can never cause intra-CTA divergence before barriers or corrupt `arrive[m]`.
+    if constexpr (kWarpsPerCta > 1) {
+        if (local_tid == 0) {
+            const bool ok = (ds ? (ds->fault_cached == 0u)
+                                : (ctrl != nullptr && detail::ld_acquire_sys_u32(&ctrl->fault) == 0u)) &&
+                            (detail::ld_acquire_gpu_u32(&scratch->scratch_faulted) == 0u) &&
+                            detail::ring_slot_ptrs_valid<false>(ctrl, ds, seq_lag, self_f32);
+            sm_ok = ok ? 1u : 0u;
+        }
+        __syncthreads();
+        if (!sm_ok) return;
+    } else {
+        int cta_ok = 0;
+        if (lane == 0) {
+            cta_ok = ((ds ? (ds->fault_cached == 0u)
+                          : (ctrl != nullptr && detail::ld_acquire_sys_u32(&ctrl->fault) == 0u)) &&
+                      (detail::ld_acquire_gpu_u32(&scratch->scratch_faulted) == 0u) &&
+                      detail::ring_slot_ptrs_valid<false>(ctrl, ds, seq_lag, self_f32)) ? 1 : 0;
+        }
+        if (__shfl_sync(0xFFFFFFFFu, cta_ok, 0) == 0) return;
+    }
 
+    const float *r0 = nullptr, *r1 = nullptr, *r2 = nullptr, *r3 = nullptr;
+    detail::resolve_ring_f32_ptrs_unchecked(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3);
+
+    uint32_t my_ep = 0u;
     if (local_tid == 0) {
-        sm_ep = detail::ld_acquire_gpu_u32(&scratch->epoch[m]);
+        my_ep = detail::ld_acquire_gpu_u32(&scratch->epoch[m]);
     }
 
     const float* hc_c = hc_comb + static_cast<size_t>(m) * 16u;
@@ -900,11 +1492,11 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
     const uint4 v3 = __ldg(reinterpret_cast<const uint4*>(h4_in + base + 3 * H) + gtid);
 
     float2 sub0, sub1, sub2, sub3;
-    const size_t f32_off = WORMHOLE_WAVE_MAJOR
-        ? detail::wormhole_wave_major_f32_off(M, m, gtid * 8)
-        : (row_off + static_cast<size_t>(gtid) * 8u);
-    detail::load_reduce4_f32_as_bf16_pairs(
-        r0, r1, r2, r3, f32_off, sub0, sub1, sub2, sub3);
+    const size_t warp_f32_off = WORMHOLE_WAVE_MAJOR
+        ? detail::wormhole_wave_major_f32_off(M, m, gwid * 256)
+        : (row_off + static_cast<size_t>(gwid) * 256u);
+    detail::load_reduce4_f32_as_bf16_pairs_coalesced(
+        r0, r1, r2, r3, warp_f32_off, lane, sub0, sub1, sub2, sub3);
 
     double d_sq_h4 = 0.0;
     double d_sq_x  = 0.0;
@@ -946,44 +1538,29 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
         __syncwarp(0xFFFFFFFFu);
     }
 
-    bool is_last = false;
-    if (local_tid == 0) {
-        __threadfence();
-        const uint32_t ep = sm_ep;
-        const uint32_t prev = atomicAdd(&scratch->arrive[m], 1u);
-        if (prev == static_cast<uint32_t>(CTAS_PER_ROW - 1)) {
-            is_last = true;
-            const double tot_x = detail::sum_20_warps_canonical_cg(scratch->sq_x[m]);
-            const float inv_rms = static_cast<float>(1.0 / sqrt(tot_x / static_cast<double>(H) + static_cast<double>(eps)));
-            scratch->inv_rms[m] = inv_rms;
-            scratch->arrive[m]  = 0u;
-            sm_inv_rms = inv_rms;
-            // Release all peer CTAs immediately BEFORE computing `out_rsqrt[m]`!
-            detail::st_release_gpu_u32(&scratch->epoch[m], ep + 1u);
-        } else {
-            while (detail::ld_acquire_gpu_u32(&scratch->epoch[m]) == ep) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-                __nanosleep(16u);
-#endif
+    float inv_rms = 0.0f;
+    bool row_aborted = false;
+    if (local_wid == 0) {
+        inv_rms = detail::barrier_and_dual_rmsnorm_warp0<CTAS_PER_ROW>(
+            scratch, ctrl, ds, out_rsqrt, m, H, eps, my_ep, lane, nullptr, &row_aborted);
+        if constexpr (kWarpsPerCta > 1) {
+            if (lane == 0) {
+                sm_inv_rms = inv_rms;
+                sm_aborted = row_aborted ? 1u : 0u;
             }
-            sm_inv_rms = detail::ld_cg_f32(&scratch->inv_rms[m]);
         }
     }
     if constexpr (kWarpsPerCta > 1) {
         __syncthreads();
-    } else {
-        __syncwarp(0xFFFFFFFFu);
+        if (sm_aborted) return;
+        inv_rms = sm_inv_rms;
+    } else if (row_aborted) {
+        return;
     }
 
-    // Launch downstream PDL-enabled kernels while our CTAs complete Loop 2 + `out_rsqrt[m]`!
+    // Launch downstream PDL-enabled kernels while our CTAs complete Loop 2!
     ds41_pdl_launch_dependents<USE_PDL>();
 
-    if (is_last) {
-        const double tot_h4 = detail::sum_20_warps_canonical_cg(scratch->sq_h4[m]);
-        out_rsqrt[m] = static_cast<float>(1.0 / sqrt(tot_h4 / static_cast<double>(4 * H) + static_cast<double>(eps)));
-    }
-
-    const float inv_rms = sm_inv_rms;
     __nv_bfloat16* x_row = x_out ? (x_out + row_off) : nullptr;
     uint8_t* fp8_row = act_fp8_out + row_off;
     uint8_t* sc_row  = act_sc_out + static_cast<size_t>(m) * static_cast<size_t>(n_blks);
@@ -1025,15 +1602,25 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_unpack_bf16ag_fused_mhc_epil
     const size_t base = static_cast<size_t>(m) * 4u * static_cast<size_t>(H);
     const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(H);
 
-    __shared__ float  sm_hc[24];
-    __shared__ double sm_w_h4[8];
-    __shared__ double sm_w_x[8];
-    __shared__ float  sm_inv_rms;
+    __shared__ float    sm_hc[24];
+    __shared__ double   sm_w_h4[8];
+    __shared__ double   sm_w_x[8];
+    __shared__ float    sm_inv_rms;
+    __shared__ uint32_t sm_ok;
 
     ds41_pdl_wait<USE_PDL>();
 
+    if (tid == 0) {
+        const bool ok = (ds ? (ds->fault_cached == 0u)
+                            : (ctrl != nullptr && detail::ld_acquire_sys_u32(&ctrl->fault) == 0u)) &&
+                        detail::ring_slot_ptrs_valid<true>(ctrl, ds, seq_lag, nullptr);
+        sm_ok = ok ? 1u : 0u;
+    }
+    __syncthreads();
+    if (!sm_ok) return;
+
     const uint16_t *q0 = nullptr, *q1 = nullptr, *q2 = nullptr, *q3 = nullptr;
-    if (!detail::resolve_ring_bf16ag_ptrs(ctrl, ds, seq_lag, q0, q1, q2, q3)) return;
+    detail::resolve_ring_bf16ag_ptrs_unchecked(ctrl, ds, seq_lag, q0, q1, q2, q3);
     const int wh2_w0_cols = WORMHOLE_2WAVE ? detail::resolve_ring_wormhole_2wave_w0_cols(ctrl, ds, seq_lag) : 2560;
     const size_t q_base = (static_cast<size_t>(M) * static_cast<size_t>(H) / 4u) & ~static_cast<size_t>(3u);
     const size_t q_off1 = q_base;
@@ -1157,7 +1744,8 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_unpack_bf16ag_fused_mhc_epil
 //    Unpack + mHC Post-Update + rsqrt + Pre-Mix + RMSNorm + MXFP8 (`H==5120`)
 // ============================================================================
 template <bool USE_PDL, int CTAS_PER_ROW, bool WORMHOLE_SUBQ = false, bool WORMHOLE_2WAVE = false>
-__global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel(
+__global__ __launch_bounds__(640 / CTAS_PER_ROW, (CTAS_PER_ROW == 20 ? 8 : (CTAS_PER_ROW == 10 ? 4 : 2)))
+void ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel(
     const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     const ds41::comm::GpuRingDevState* __restrict__ ds,
     uint64_t seq_lag,
@@ -1195,23 +1783,48 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag
     const size_t base    = static_cast<size_t>(m) * 4u * static_cast<size_t>(H);
     const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(H);
 
-    __shared__ uint32_t sm_ep;
     __shared__ float    sm_inv_rms;
+    __shared__ uint32_t sm_ok;
+    __shared__ uint32_t sm_aborted;
 
     const uint4 wv = __ldg(reinterpret_cast<const uint4*>(next_norm_w) + gtid);
 
     ds41_pdl_wait<USE_PDL>();
 
+    // CTA-uniform fault & pointer check so async host fault on `ds == nullptr`
+    // can never cause intra-CTA divergence before barriers or corrupt `arrive[m]`.
+    if constexpr (kWarpsPerCta > 1) {
+        if (local_tid == 0) {
+            const bool ok = (ds ? (ds->fault_cached == 0u)
+                                : (ctrl != nullptr && detail::ld_acquire_sys_u32(&ctrl->fault) == 0u)) &&
+                            (detail::ld_acquire_gpu_u32(&scratch->scratch_faulted) == 0u) &&
+                            detail::ring_slot_ptrs_valid<true>(ctrl, ds, seq_lag, nullptr);
+            sm_ok = ok ? 1u : 0u;
+        }
+        __syncthreads();
+        if (!sm_ok) return;
+    } else {
+        int cta_ok = 0;
+        if (lane == 0) {
+            cta_ok = ((ds ? (ds->fault_cached == 0u)
+                          : (ctrl != nullptr && detail::ld_acquire_sys_u32(&ctrl->fault) == 0u)) &&
+                      (detail::ld_acquire_gpu_u32(&scratch->scratch_faulted) == 0u) &&
+                      detail::ring_slot_ptrs_valid<true>(ctrl, ds, seq_lag, nullptr)) ? 1 : 0;
+        }
+        if (__shfl_sync(0xFFFFFFFFu, cta_ok, 0) == 0) return;
+    }
+
     const uint16_t *q0 = nullptr, *q1 = nullptr, *q2 = nullptr, *q3 = nullptr;
-    if (!detail::resolve_ring_bf16ag_ptrs(ctrl, ds, seq_lag, q0, q1, q2, q3)) return;
+    detail::resolve_ring_bf16ag_ptrs_unchecked(ctrl, ds, seq_lag, q0, q1, q2, q3);
     const int wh2_w0_cols = WORMHOLE_2WAVE ? detail::resolve_ring_wormhole_2wave_w0_cols(ctrl, ds, seq_lag) : 2560;
     const size_t q_base = (static_cast<size_t>(M) * static_cast<size_t>(H) / 4u) & ~static_cast<size_t>(3u);
     const size_t q_off1 = q_base;
     const size_t q_off2 = 2u * q_base;
     const size_t q_off3 = 3u * q_base;
 
+    uint32_t my_ep = 0u;
     if (local_tid == 0) {
-        sm_ep = detail::ld_acquire_gpu_u32(&scratch->epoch[m]);
+        my_ep = detail::ld_acquire_gpu_u32(&scratch->epoch[m]);
     }
 
     const float* hc_c = hc_comb + static_cast<size_t>(m) * 16u;
@@ -1281,46 +1894,338 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag
         __syncwarp(0xFFFFFFFFu);
     }
 
-    bool is_last = false;
-    if (local_tid == 0) {
-        __threadfence();
-        const uint32_t ep = sm_ep;
-        const uint32_t prev = atomicAdd(&scratch->arrive[m], 1u);
-        if (prev == static_cast<uint32_t>(CTAS_PER_ROW - 1)) {
-            is_last = true;
-            const double tot_x = detail::sum_20_warps_canonical_cg(scratch->sq_x[m]);
-            const float inv_rms = static_cast<float>(1.0 / sqrt(tot_x / static_cast<double>(H) + static_cast<double>(eps)));
-            scratch->inv_rms[m] = inv_rms;
-            scratch->arrive[m]  = 0u;
-            sm_inv_rms = inv_rms;
-            detail::st_release_gpu_u32(&scratch->epoch[m], ep + 1u);
-        } else {
-            while (detail::ld_acquire_gpu_u32(&scratch->epoch[m]) == ep) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-                __nanosleep(16u);
-#endif
+    float inv_rms = 0.0f;
+    bool row_aborted = false;
+    if (local_wid == 0) {
+        inv_rms = detail::barrier_and_dual_rmsnorm_warp0<CTAS_PER_ROW>(
+            scratch, ctrl, ds, out_rsqrt, m, H, eps, my_ep, lane, nullptr, &row_aborted);
+        if constexpr (kWarpsPerCta > 1) {
+            if (lane == 0) {
+                sm_inv_rms = inv_rms;
+                sm_aborted = row_aborted ? 1u : 0u;
             }
-            sm_inv_rms = detail::ld_cg_f32(&scratch->inv_rms[m]);
         }
     }
     if constexpr (kWarpsPerCta > 1) {
         __syncthreads();
-    } else {
-        __syncwarp(0xFFFFFFFFu);
+        if (sm_aborted) return;
+        inv_rms = sm_inv_rms;
+    } else if (row_aborted) {
+        return;
     }
 
     ds41_pdl_launch_dependents<USE_PDL>();
 
-    if (is_last) {
-        const double tot_h4 = detail::sum_20_warps_canonical_cg(scratch->sq_h4[m]);
-        out_rsqrt[m] = static_cast<float>(1.0 / sqrt(tot_h4 / static_cast<double>(4 * H) + static_cast<double>(eps)));
-    }
-
-    const float inv_rms = sm_inv_rms;
     __nv_bfloat16* x_row = x_out ? (x_out + row_off) : nullptr;
     uint8_t* fp8_row = act_fp8_out + row_off;
     uint8_t* sc_row  = act_sc_out + static_cast<size_t>(m) * static_cast<size_t>(n_blks);
 
+    detail::rmsnorm_and_mxfp8_quant_vec8_preloaded(
+        ox, wv, gtid, lane, inv_rms, x_row, fp8_row, sc_row);
+}
+
+// ============================================================================
+// 4b. Single-Kernel Fused Wait + HC_RES_EARLY + 7-Warp L2PF + Coalesced Reduce4
+//     (or BF16-AG Unpack) + Idea #9 Dual RMSNorm + MXFP8 Quant (M <= 8, H == 5120)
+// ============================================================================
+template <bool USE_PDL, int CTAS_PER_ROW, bool IS_RSAG, int NUM_PF_WARPS = 7>
+__global__ __launch_bounds__(640 / CTAS_PER_ROW, (CTAS_PER_ROW == 10 ? 4 : 2))
+void ds41_ring_fused_wait_mhc_epilogue_mcta_kernel(
+    ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
+    ds41::comm::GpuRingDevState* __restrict__ ds,
+    uint64_t seq_lag,
+    uint32_t max_spin_iters,
+    const void* __restrict__ pf_ptr0,
+    size_t pf_bytes0,
+    const void* __restrict__ pf_ptr1,
+    size_t pf_bytes1,
+    const float* __restrict__ self_f32,
+    const __nv_bfloat16* __restrict__ h4_in,
+    const float* __restrict__ hc_post,
+    const float* __restrict__ hc_comb,
+    const float* __restrict__ next_pre_mix,
+    const __nv_bfloat16* __restrict__ next_norm_w,
+    __nv_bfloat16* __restrict__ h4_out,
+    float* __restrict__ out_rsqrt,
+    __nv_bfloat16* __restrict__ x_out,
+    uint8_t* __restrict__ act_fp8_out,
+    uint8_t* __restrict__ act_sc_out,
+    PdlEpilogueScratch* __restrict__ scratch,
+    int M,
+    int H,
+    float eps
+) {
+    static_assert(CTAS_PER_ROW == 5 || CTAS_PER_ROW == 10,
+                  "Fused wait+epilogue mcta requires CTAS_PER_ROW in {5, 10} (kWarpsPerCta >= 2)");
+    constexpr int kThreadsPerCta = 640 / CTAS_PER_ROW;
+    constexpr int kWarpsPerCta   = kThreadsPerCta / 32;
+
+    const int s_id = static_cast<int>(blockIdx.x);
+    const int m    = static_cast<int>(blockIdx.y);
+    if (m >= M || s_id >= CTAS_PER_ROW) return;
+
+    const int local_tid = static_cast<int>(threadIdx.x);
+    const int local_wid = local_tid >> 5;
+    const int lane      = local_tid & 31;
+    const int gwid      = s_id * kWarpsPerCta + local_wid;
+    const int gtid      = s_id * kThreadsPerCta + local_tid;
+
+    const int n_blks     = H >> 5;
+    const size_t base    = static_cast<size_t>(m) * 4u * static_cast<size_t>(H);
+    const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(H);
+
+    __shared__ uint64_t sm_expected_gep;
+    __shared__ uint32_t sm_wait_ok;
+    __shared__ float    sm_inv_rms;
+    __shared__ uint32_t sm_aborted;
+
+    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(next_norm_w) + gtid);
+    ds41_pdl_wait<USE_PDL>();
+
+    uint32_t my_ep = 0u;
+    if (local_tid == 0) {
+        my_ep = detail::ld_acquire_gpu_u32(&scratch->epoch[m]);
+        sm_expected_gep = next_wait_epoch(detail::ld_acquire_gpu_u64(&scratch->grid_epoch));
+    }
+
+    const float* hc_c = hc_comb + static_cast<size_t>(m) * 16u;
+    const float* hc_p = hc_post + static_cast<size_t>(m) * 4u;
+    const float* hc_m = next_pre_mix + static_cast<size_t>(m) * 4u;
+    const float c00 = __ldg(hc_c + 0),  c01 = __ldg(hc_c + 1),  c02 = __ldg(hc_c + 2),  c03 = __ldg(hc_c + 3);
+    const float c10 = __ldg(hc_c + 4),  c11 = __ldg(hc_c + 5),  c12 = __ldg(hc_c + 6),  c13 = __ldg(hc_c + 7);
+    const float c20 = __ldg(hc_c + 8),  c21 = __ldg(hc_c + 9),  c22 = __ldg(hc_c + 10), c23 = __ldg(hc_c + 11);
+    const float c30 = __ldg(hc_c + 12), c31 = __ldg(hc_c + 13), c32 = __ldg(hc_c + 14), c33 = __ldg(hc_c + 15);
+    const float p0  = __ldg(hc_p + 0),  p1  = __ldg(hc_p + 1),  p2  = __ldg(hc_p + 2),  p3  = __ldg(hc_p + 3);
+    const float pm0 = __ldg(hc_m + 0),  pm1 = __ldg(hc_m + 1),  pm2 = __ldg(hc_m + 2),  pm3 = __ldg(hc_m + 3);
+
+    const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(h4_in + base + 0 * H) + gtid);
+    const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(h4_in + base + 1 * H) + gtid);
+    const uint4 v2 = __ldg(reinterpret_cast<const uint4*>(h4_in + base + 2 * H) + gtid);
+    const uint4 v3 = __ldg(reinterpret_cast<const uint4*>(h4_in + base + 3 * H) + gtid);
+
+    // HC_RES_EARLY: compute sum(comb * h4_in) BEFORE peer-flag wait!
+    const detail::MhcEarlyPair e0 = detail::mhc_pre_comb_pair(v0.x, v1.x, v2.x, v3.x,
+        c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33);
+    const detail::MhcEarlyPair e1 = detail::mhc_pre_comb_pair(v0.y, v1.y, v2.y, v3.y,
+        c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33);
+    const detail::MhcEarlyPair e2 = detail::mhc_pre_comb_pair(v0.z, v1.z, v2.z, v3.z,
+        c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33);
+    const detail::MhcEarlyPair e3 = detail::mhc_pre_comb_pair(v0.w, v1.w, v2.w, v3.w,
+        c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33);
+
+    __syncthreads();
+    const uint64_t expected_gep = sm_expected_gep;
+
+    const bool is_poller = (s_id == 0 && m == 0);
+    const bool has_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u);
+    const int pf_worker = (m == 0 && gwid >= 1 && gwid <= NUM_PF_WARPS) ? (gwid - 1) : -1;
+
+    if (is_poller && local_wid == 0) {
+        bool ok = false;
+        int pre_fault = 0;
+        if (lane == 0) {
+            if (!ctrl || detail::ld_acquire_gpu_u32(&scratch->scratch_faulted) != 0u) {
+                pre_fault = 1;
+            } else if ((ds && ds->fault_cached != 0u) ||
+                       detail::ld_acquire_sys_u32(&ctrl->fault) != 0u) {
+                if (ds) ds->fault_cached = 1u;
+                pre_fault = 1;
+            }
+        }
+        pre_fault = __shfl_sync(0xFFFFFFFFu, pre_fault, 0);
+        if (!pre_fault) {
+            if (lane == 0) ds41::comm::ds41_ring_ensure_ds_cfg(ctrl, ds);
+            __syncwarp(0xFFFFFFFFu);
+            const uint64_t seq = (ds ? ds->gpu_seq_counter
+                                     : (*reinterpret_cast<const volatile uint64_t*>(&ctrl->gpu_seq_counter))) - seq_lag;
+            const uint64_t init_seq = ds ? ds->initial_seq : ctrl->initial_seq;
+            const uint32_t sidx = ds41::comm::ring_slot_index(seq, init_seq);
+            ds41::comm::GpuDirectRingSlot* slot = &ctrl->slots[sidx];
+            const uint64_t elem_count = static_cast<uint64_t>(M) * static_cast<uint64_t>(H);
+            const uint64_t check_arg = IS_RSAG ? elem_count : (elem_count * sizeof(float));
+            const bool direct_ok = ds ? ds41::comm::ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, check_arg)
+                                      : ds41::comm::ring_slot_uses_direct_peer_flags(ctrl, slot);
+            const bool trace = (lane == 0) && ds && ds->profile_decode_wait && !seq_lag;
+            if (trace) ds->wait_begin_ns = ds41::comm::ring_timer_ns();
+            if (direct_ok) {
+                const uint32_t sflags = ds ? ds->slot_flags[sidx] : slot->flags;
+                const bool rsbal_on = (ds ? ds->rsbal_enabled : ctrl->rsbal_enabled) != 0u;
+                const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
+                if constexpr (IS_RSAG) {
+                    const ds41::comm::RingQuarterPartition qp =
+                        ds41::comm::ring_make_quarter_partition(static_cast<size_t>(elem_count));
+                    const int sr = static_cast<int>(ds ? ds->self_rank : ctrl->self_rank);
+                    const bool d0 = ds41::comm::ring_use_dual_rail(
+                        qp.q_len[ds41::comm::ring_peer_rank(sr, 0)] * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+                    const bool d1 = ds41::comm::ring_use_dual_rail(
+                        qp.q_len[ds41::comm::ring_peer_rank(sr, 1)] * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+                    const bool d2 = ds41::comm::ring_use_dual_rail(
+                        qp.q_len[ds41::comm::ring_peer_rank(sr, 2)] * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+                    ok = ds41::comm::ds41_ring_wait_peer_flags_warp_device<true>(
+                        ctrl, slot, seq, d0, d1, d2, max_spin_iters, 16u, /*require_local_aux=*/true);
+                } else {
+                    const bool dual = ds41::comm::ring_use_dual_rail(
+                        static_cast<size_t>(check_arg), sflags, rsbal_on, rsbal_min);
+                    ok = ds41::comm::ds41_ring_wait_peer_flags_warp_device<true>(
+                        ctrl, slot, seq, dual, dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false);
+                }
+            } else {
+                int done_ok = 0;
+                if (lane == 0) done_ok = ds41::comm::ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
+            }
+            // Converge poller warp AFTER lanes 0..6 finish system-scope peer/rail/local-aux
+            // flag acquires and BEFORE lane 0 release-publishes `wait_epoch_ok`.
+            __syncwarp(0xFFFFFFFFu);
+            if (ok && lane == 0 && !detail::ring_slot_ptrs_valid<IS_RSAG>(ctrl, ds, seq_lag, self_f32)) {
+                ok = false;
+                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault),
+                                static_cast<unsigned int>(ds41::comm::kRingStatusInvalidBounds));
+                __threadfence_system();
+            }
+            if (trace && ok) {
+                ds->wait_end_ns = ds41::comm::ring_timer_ns();
+                ds->wait_seq = seq;
+            }
+            if (!ok && lane == 0 && ds) ds->fault_cached = 1u;
+        }
+        // Single-winner terminal success-or-failure publication for this launch.
+        __syncwarp(0xFFFFFFFFu);
+        if (lane == 0) {
+            const uint64_t final_pub = detail::publish_wait_epoch_once(
+                &scratch->wait_epoch_ok, expected_gep, ok);
+            const bool final_ok = unpack_wait_ok(final_pub);
+            if (!final_ok && ds) ds->fault_cached = 1u;
+            sm_wait_ok = final_ok ? 1u : 0u;
+        }
+    } else {
+        if (has_pf && pf_worker >= 0) {
+            if (!detail::epoch_l2_prefetch_span(
+                    pf_ptr0, pf_bytes0, &scratch->wait_epoch_ok, expected_gep, pf_worker, NUM_PF_WARPS, lane)) {
+                (void)detail::epoch_l2_prefetch_span(
+                    pf_ptr1, pf_bytes1, &scratch->wait_epoch_ok, expected_gep, pf_worker, NUM_PF_WARPS, lane);
+            }
+        }
+        if (local_wid == 0 && lane == 0) {
+            // Strictly >= 2x poller bound so the poller always publishes first in
+            // any normal timeout; if the emergency bound is ever reached, race via
+            // single-winner CAS so poller and all followers agree on the exact same
+            // terminal outcome (zero split abort/success states!).
+            const uint64_t max_follow = (static_cast<uint64_t>(max_spin_iters) << 1) + 131072ull;
+            uint64_t spins = 0ull;
+            uint64_t v = detail::ld_acquire_gpu_u64(&scratch->wait_epoch_ok);
+            while (unpack_wait_epoch(v) != expected_gep && spins < max_follow) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                const uint32_t ns = (spins < 4096ull) ? 32u : ((spins < 16384ull) ? 256u : 1024u);
+                __nanosleep(ns);
+#endif
+                v = detail::ld_acquire_gpu_u64(&scratch->wait_epoch_ok);
+                ++spins;
+            }
+            if (unpack_wait_epoch(v) != expected_gep) {
+                v = detail::publish_wait_epoch_once(&scratch->wait_epoch_ok, expected_gep, false);
+                if (!unpack_wait_ok(v)) {
+                    if (ctrl) {
+                        atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault),
+                                        static_cast<unsigned int>(ds41::comm::kRingStatusTimeout));
+                        __threadfence_system();
+                    }
+                    if (ds) ds->fault_cached = 1u;
+                }
+            }
+            sm_wait_ok = unpack_wait_ok(v) ? 1u : 0u;
+        }
+    }
+
+    __syncthreads();
+    if (!sm_wait_ok) {
+        // Uniform abort exit: NEVER touch `arrive[m]`, `epoch[m]`, or outputs!
+        // Single-winner CAS guarantees 100% of CTAs agree on `sm_wait_ok == 0`,
+        // so `abort_ctas_done` cleanly advances `grid_epoch` for graph replay.
+        if (local_tid == 0) {
+            if (detail::arrival_is_last_gpu(
+                    &scratch->abort_ctas_done, static_cast<uint32_t>(CTAS_PER_ROW * M))) {
+                detail::st_release_gpu_u64(&scratch->grid_epoch, expected_gep);
+            }
+        }
+        return;
+    }
+
+    const float *r0 = nullptr, *r1 = nullptr, *r2 = nullptr, *r3 = nullptr;
+    const uint16_t *q0 = nullptr, *q1 = nullptr, *q2 = nullptr, *q3 = nullptr;
+    if constexpr (IS_RSAG) {
+        detail::resolve_ring_bf16ag_ptrs_unchecked(ctrl, ds, seq_lag, q0, q1, q2, q3);
+    } else {
+        detail::resolve_ring_f32_ptrs_unchecked(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3);
+    }
+
+    float2 sub0, sub1, sub2, sub3;
+    if constexpr (IS_RSAG) {
+        const size_t q_base = (static_cast<size_t>(M) * static_cast<size_t>(H) / 4u) & ~static_cast<size_t>(3u);
+        detail::load_bf16ag_quarter_pairs(
+            q0, q1, q2, q3, q_base, 2u * q_base, 3u * q_base,
+            row_off + static_cast<size_t>(gtid) * 8u, sub0, sub1, sub2, sub3);
+    } else {
+        detail::load_reduce4_f32_as_bf16_pairs_coalesced(
+            r0, r1, r2, r3, row_off + static_cast<size_t>(gwid) * 256u, lane,
+            sub0, sub1, sub2, sub3);
+    }
+
+    double d_sq_h4 = 0.0, d_sq_x = 0.0;
+    uint4 o0, o1, o2, o3, ox;
+    detail::mhc_post_add_pair(e0, sub0, p0, p1, p2, p3, pm0, pm1, pm2, pm3,
+        o0.x, o1.x, o2.x, o3.x, ox.x, d_sq_h4, d_sq_x);
+    detail::mhc_post_add_pair(e1, sub1, p0, p1, p2, p3, pm0, pm1, pm2, pm3,
+        o0.y, o1.y, o2.y, o3.y, ox.y, d_sq_h4, d_sq_x);
+    detail::mhc_post_add_pair(e2, sub2, p0, p1, p2, p3, pm0, pm1, pm2, pm3,
+        o0.z, o1.z, o2.z, o3.z, ox.z, d_sq_h4, d_sq_x);
+    detail::mhc_post_add_pair(e3, sub3, p0, p1, p2, p3, pm0, pm1, pm2, pm3,
+        o0.w, o1.w, o2.w, o3.w, ox.w, d_sq_h4, d_sq_x);
+
+    reinterpret_cast<uint4*>(h4_out + base + 0 * H)[gtid] = o0;
+    reinterpret_cast<uint4*>(h4_out + base + 1 * H)[gtid] = o1;
+    reinterpret_cast<uint4*>(h4_out + base + 2 * H)[gtid] = o2;
+    reinterpret_cast<uint4*>(h4_out + base + 3 * H)[gtid] = o3;
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        d_sq_h4 += __shfl_down_sync(0xFFFFFFFFu, d_sq_h4, off);
+        d_sq_x  += __shfl_down_sync(0xFFFFFFFFu, d_sq_x, off);
+    }
+    if (lane == 0) {
+        scratch->sq_h4[m][gwid] = d_sq_h4;
+        scratch->sq_x[m][gwid]  = d_sq_x;
+    }
+    __syncthreads();
+
+    float inv_rms = 0.0f;
+    bool is_last = false;
+    bool row_aborted = false;
+    if (local_wid == 0) {
+        // Single-winner CAS already guaranteed uniform admission across all CTAs;
+        // do not split a healthy row on an unrelated late async fault bit, only
+        // keep the safety spin-limit escape (which latches fault fail-closed).
+        inv_rms = detail::barrier_and_dual_rmsnorm_warp0<CTAS_PER_ROW, /*CHECK_FAULT=*/false>(
+            scratch, ctrl, ds, out_rsqrt, m, H, eps, my_ep, lane, &is_last, &row_aborted);
+        if (is_last && lane == 0) {
+            if (detail::arrival_is_last_gpu(&scratch->rows_done, static_cast<uint32_t>(M))) {
+                detail::st_release_gpu_u64(&scratch->grid_epoch, expected_gep);
+            }
+        }
+        if (lane == 0) {
+            sm_inv_rms = inv_rms;
+            sm_aborted = row_aborted ? 1u : 0u;
+        }
+    }
+    __syncthreads();
+    if (sm_aborted) return;
+    inv_rms = sm_inv_rms;
+
+    ds41_pdl_launch_dependents<USE_PDL>();
+
+    __nv_bfloat16* x_row = x_out ? (x_out + row_off) : nullptr;
+    uint8_t* fp8_row = act_fp8_out + row_off;
+    uint8_t* sc_row  = act_sc_out + static_cast<size_t>(m) * static_cast<size_t>(n_blks);
     detail::rmsnorm_and_mxfp8_quant_vec8_preloaded(
         ox, wv, gtid, lane, inv_rms, x_row, fp8_row, sc_row);
 }
@@ -1584,6 +2489,13 @@ inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue_impl(
 ) {
     if (M <= 0 || H <= 0 || (H & 31) != 0 || H > 6144) return cudaErrorInvalidValue;
     if (scratch != nullptr && M <= kFusedEpilogueMctaMaxM && H == ds41::kHiddenSize) {
+        if (M <= 8) {
+            return launch_pdl_kernel<USE_PDL>(
+                dim3(20u, static_cast<unsigned int>(M)), dim3(32u), 0u, stream,
+                ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel<USE_PDL, 20, WORMHOLE_WAVE_MAJOR>,
+                ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
+        }
         if (M <= 12) {
             return launch_pdl_kernel<USE_PDL>(
                 dim3(10u, static_cast<unsigned int>(M)), dim3(64u), 0u, stream,
@@ -1670,6 +2582,13 @@ inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl(
 ) {
     if (M <= 0 || H <= 0 || (H & 31) != 0 || H > 6144) return cudaErrorInvalidValue;
     if (scratch != nullptr && M <= kFusedEpilogueMctaMaxM && H == ds41::kHiddenSize) {
+        if (M <= 8) {
+            return launch_pdl_kernel<USE_PDL>(
+                dim3(20u, static_cast<unsigned int>(M)), dim3(32u), 0u, stream,
+                ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<USE_PDL, 20, WORMHOLE_SUBQ, WORMHOLE_2WAVE>,
+                ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
+        }
         if (M <= 12) {
             return launch_pdl_kernel<USE_PDL>(
                 dim3(10u, static_cast<unsigned int>(M)), dim3(64u), 0u, stream,
@@ -1741,6 +2660,67 @@ inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue(
     return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<false, false, false>(
         ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
         h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+}
+
+// Single-kernel Variant C dispatcher (M <= 8, H == 5120, guaranteed co-resident on 48 SMs).
+inline cudaError_t launch_ring_fused_wait_mhc_epilogue(
+    bool allow_pdl,
+    bool use_rsag,
+    ds41::comm::GpuDirectRingControl* ctrl,
+    ds41::comm::GpuRingDevState* ds,
+    uint64_t seq_lag,
+    uint32_t max_spin_iters,
+    const void* pf_ptr0,
+    size_t pf_bytes0,
+    const void* pf_ptr1,
+    size_t pf_bytes1,
+    const float* self_f32,
+    const __nv_bfloat16* h4_in,
+    const float* hc_post,
+    const float* hc_comb,
+    const float* next_pre_mix,
+    const __nv_bfloat16* next_norm_w,
+    __nv_bfloat16* h4_out,
+    float* out_rsqrt,
+    __nv_bfloat16* x_out,
+    uint8_t* act_fp8_out,
+    uint8_t* act_sc_out,
+    PdlEpilogueScratch* scratch,
+    int M,
+    int H,
+    float eps,
+    cudaStream_t stream
+) {
+    if (!scratch || M <= 0 || M > 8 || H != ds41::kHiddenSize) return cudaErrorInvalidValue;
+    const bool use_pdl = allow_pdl && pdl_enabled_for_m(M);
+    const dim3 grid(10u, static_cast<unsigned int>(M));
+    const dim3 block(64u);
+    if (use_rsag) {
+        if (use_pdl) {
+            return launch_pdl_kernel<true>(grid, block, 0u, stream,
+                ds41_ring_fused_wait_mhc_epilogue_mcta_kernel<true, 10, true, 7>,
+                ctrl, ds, seq_lag, max_spin_iters, pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1,
+                self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
+        }
+        return launch_pdl_kernel<false>(grid, block, 0u, stream,
+            ds41_ring_fused_wait_mhc_epilogue_mcta_kernel<false, 10, true, 7>,
+            ctrl, ds, seq_lag, max_spin_iters, pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1,
+            self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
+    }
+    if (use_pdl) {
+        return launch_pdl_kernel<true>(grid, block, 0u, stream,
+            ds41_ring_fused_wait_mhc_epilogue_mcta_kernel<true, 10, false, 7>,
+            ctrl, ds, seq_lag, max_spin_iters, pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1,
+            self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
+    }
+    return launch_pdl_kernel<false>(grid, block, 0u, stream,
+        ds41_ring_fused_wait_mhc_epilogue_mcta_kernel<false, 10, false, 7>,
+        ctrl, ds, seq_lag, max_spin_iters, pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1,
+        self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+        h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
 }
 
 #endif // __CUDACC__

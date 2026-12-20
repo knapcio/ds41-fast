@@ -4383,8 +4383,19 @@ private:
 
         // 2. Wait + Fused Ring-mHC Epilogue (PDL strictly M<=16; USE_PDL=false for M=17..96; ZERO `[M, 5120]` `d_sub_out` round-trip!)
         const bool allow_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
+        const int fwe_mode = ds41::pdl_epilogue::fused_wait_epilogue_mode_env();
+        const bool use_fused_wait =
+            (d_pdl_scratch != nullptr) && (M >= 1 && M <= 8) && (H == ds41::kHiddenSize) &&
+            ((fwe_mode >= 2) || (fwe_mode == 1 && (use_rsag || !attach_pf)));
         cudaError_t ep_err = cudaSuccess;
-        if (use_rsag) {
+        if (use_fused_wait) {
+            ep_err = ds41::pdl_epilogue::launch_ring_fused_wait_mhc_epilogue(
+                allow_pdl, use_rsag, d_ctrl, d_ds, 0ull, 40000000u,
+                c_pf0, c_pb0, c_pf1, c_pb1, static_cast<const float*>(nullptr),
+                d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
+                d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
+                d_pdl_scratch, M, H, eps, stream);
+        } else if (use_rsag) {
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
@@ -4907,8 +4918,19 @@ private:
 
         const size_t num_elems = static_cast<size_t>(M) * static_cast<size_t>(H);
         const bool allow_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
+        const int fwe_mode = ds41::pdl_epilogue::fused_wait_epilogue_mode_env();
+        const bool use_fused_wait =
+            (d_pdl_scratch != nullptr) && (M >= 1 && M <= 8) && (H == ds41::kHiddenSize) &&
+            ((fwe_mode >= 2) || (fwe_mode == 1 && (use_rsag || !attach_pf)));
         cudaError_t ep_err = cudaSuccess;
-        if (use_rsag) {
+        if (use_fused_wait) {
+            ep_err = ds41::pdl_epilogue::launch_ring_fused_wait_mhc_epilogue(
+                allow_pdl, use_rsag, d_ctrl, d_ds, 0ull, 40000000u,
+                c_pf0, c_pb0, c_pf1, c_pb1, static_cast<const float*>(nullptr),
+                d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
+                d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
+                d_pdl_scratch, M, H, eps, stream);
+        } else if (use_rsag) {
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
