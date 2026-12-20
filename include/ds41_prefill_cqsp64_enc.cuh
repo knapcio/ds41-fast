@@ -1033,10 +1033,10 @@ static __global__ void rt_kv_win_norm_rope_mxfp8_emit_kernel(
 
     __shared__ __align__(16) __nv_bfloat16 sm_x[ds41::kHeadDim];
     __shared__ __align__(16) uint8_t sm_q[kKvWinMxfp8RowBytes]; // 528 B = 33 x uint4
-    __shared__ double sm_sq[8];
+    __shared__ double sm_sq[2];
+    __shared__ float  sm_inv_rms;
 
-    // 1. Load 512 BF16 (64 uint4s -> tid < 64) + exact FP64 sum_sq
-    double sq = 0.0;
+    // 1. Load 512 BF16 (64 uint4s -> tid < 64) + exact FP64 sum_sq (warps 0..1 only)
     if (tid < 64) {
         const uint4 v = __ldg(reinterpret_cast<const uint4*>(xm) + tid);
         reinterpret_cast<uint4*>(sm_x)[tid] = v;
@@ -1047,23 +1047,25 @@ static __global__ void rt_kv_win_norm_rope_mxfp8_emit_kernel(
             const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[k]));
             lsq = fmaf(f.x, f.x, fmaf(f.y, f.y, lsq));
         }
-        sq = static_cast<double>(lsq);
+        double sq = static_cast<double>(lsq);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        if (lane == 0) sm_sq[wid] = sq;
     }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
-    if (lane == 0) sm_sq[wid] = sq;
+    const float nw0 = cq_load_dense_elem(w, w_dtype, tid);
+    const float nw1 = cq_load_dense_elem(w, w_dtype, 256 + tid);
     __syncthreads();
-    const double tot = sm_sq[0] + sm_sq[1];
-    const float inv_rms = static_cast<float>(
-        1.0 / sqrt(tot / static_cast<double>(ds41::kHeadDim) + static_cast<double>(eps)));
+    if (tid == 0) {
+        const double tot = sm_sq[0] + sm_sq[1];
+        sm_inv_rms = static_cast<float>(
+            1.0 / sqrt(tot / static_cast<double>(ds41::kHeadDim) + static_cast<double>(eps)));
+    }
+    __syncthreads();
+    const float inv_rms = sm_inv_rms;
 
     // 2. Apply RMSNorm in SMEM (2 elems/thread)
-    #pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        const int d = k * 256 + tid;
-        const float nw = cq_load_dense_elem(w, w_dtype, d);
-        sm_x[d] = __float2bfloat16(nw * (__bfloat162float(sm_x[d]) * inv_rms));
-    }
+    sm_x[tid]       = __float2bfloat16(nw0 * (__bfloat162float(sm_x[tid])       * inv_rms));
+    sm_x[256 + tid] = __float2bfloat16(nw1 * (__bfloat162float(sm_x[256 + tid]) * inv_rms));
     __syncthreads();
 
     // 3. Apply Tail-64 RoPE in SMEM (tid < 32)

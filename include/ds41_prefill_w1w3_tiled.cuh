@@ -273,6 +273,79 @@ inline bool can_use_w1w3_p24d(
     return M >= min_m;
 }
 
+#ifdef __CUDACC__
+#define DS41_W1W3_P24D_HD __host__ __device__ __forceinline__
+#else
+#define DS41_W1W3_P24D_HD inline
+#endif
+
+// Mode-1 hybrid scale row payload length in bytes: 1 bit per 32-element K block.
+DS41_W1W3_P24D_HD constexpr int mode1_payload_bytes(int k_blks) noexcept {
+    return (k_blks + 7) >> 3;
+}
+
+DS41_W1W3_P24D_HD constexpr uint32_t replicate_u8x4(uint8_t base) noexcept {
+    return static_cast<uint32_t>(base) * 0x01010101u;
+}
+
+// Expand 4 packed 1-bit deltas into 4 UE8M0 scale bytes added to replicated base.
+// Valid Mode-1 rows guarantee base + delta <= 255 (zero inter-byte carry).
+DS41_W1W3_P24D_HD constexpr uint32_t unpack_mode1_4(uint32_t base_rep, uint32_t bits4) noexcept {
+    const uint32_t delta4 = ((bits4 & 0xFu) * 0x00204081u) & 0x01010101u;
+    return base_rep + delta4;
+}
+
+// Expand 4 packed 2-bit deltas (1 byte) into 4 UE8M0 scale bytes added to replicated base.
+// Valid Mode-2 rows guarantee base + delta <= 255 (zero inter-byte carry).
+DS41_W1W3_P24D_HD constexpr uint32_t unpack_mode2_4(uint32_t base_rep, uint32_t bv8) noexcept {
+    const uint32_t bv = bv8 & 0xFFu;
+    const uint32_t d02 = (bv * 0x1001u) & 0x00030003u;
+    const uint32_t d13 = (bv * 0x00040040u) & 0x03000300u;
+    return base_rep + d02 + d13;
+}
+
+// Bounds-safe Mode-1 bitmask preload (up to 160 K-blocks = 20 payload bytes = 5 u32 words).
+// Fast path at shipped H=5120 (k_blks=160, nbytes=20) loads 5 full u32 words;
+// smaller admitted H (e.g., H=4096 -> 16 bytes, H=128 -> 1 byte) never reads past nbytes.
+template <typename LoadU8>
+DS41_W1W3_P24D_HD void preload_mode1_words(
+    const uint8_t* payload, int k_blks, uint32_t (&hw)[5], LoadU8 ld_u8
+) noexcept {
+    const int nbytes = mode1_payload_bytes(k_blks);
+    if (nbytes == 20) {
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const int off = j * 4;
+            hw[j] = static_cast<uint32_t>(ld_u8(payload + off))
+                  | (static_cast<uint32_t>(ld_u8(payload + off + 1)) << 8)
+                  | (static_cast<uint32_t>(ld_u8(payload + off + 2)) << 16)
+                  | (static_cast<uint32_t>(ld_u8(payload + off + 3)) << 24);
+        }
+        return;
+    }
+    #pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        const int off = j * 4;
+        uint32_t w = 0u;
+        if (off + 3 < nbytes) {
+            w = static_cast<uint32_t>(ld_u8(payload + off))
+              | (static_cast<uint32_t>(ld_u8(payload + off + 1)) << 8)
+              | (static_cast<uint32_t>(ld_u8(payload + off + 2)) << 16)
+              | (static_cast<uint32_t>(ld_u8(payload + off + 3)) << 24);
+        } else {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                if (off + b < nbytes) {
+                    w |= static_cast<uint32_t>(ld_u8(payload + off + b)) << (b * 8);
+                }
+            }
+        }
+        hw[j] = w;
+    }
+}
+
+#undef DS41_W1W3_P24D_HD
+
 // ============================================================================
 // 2. CUDA Device Kernels & Host Launch Wrapper (sm_121a)
 // ============================================================================
@@ -338,10 +411,11 @@ __device__ __forceinline__ void p24d_load_expand_b(
     ds41::prefill_moe_tma::p18c_expand_8fp4_to_mxf8f6f4_b(pk, b0, b1);
 }
 
-// Compact 8-register scale row decoder (supports Raw UE8M0 & Hybrid Mode-1/2/3)
+// Compact scale row decoder (supports Raw UE8M0 & Hybrid Mode-1/2/3)
 struct ScaleRowCompact {
     const uint8_t* sp_row = nullptr;
-    uint32_t meta = 0u; // bits 0..7=mode (0=raw,1=m1,2=m2,3=m3,255=oob), 8..15=base, 16=aligned16, 17=preload_m1
+    uint32_t meta = 0u;     // bits 0..7=mode (0=raw,1=m1,2=m2,3=m3,255=oob), 16=aligned16, 17=preload_m1
+    uint32_t base_rep = 0u; // hoisted replicated Mode-1/2 base byte (base * 0x01010101u)
     uint32_t hw0 = 0u, hw1 = 0u, hw2 = 0u, hw3 = 0u, hw4 = 0u;
 
     __device__ __forceinline__ static uint32_t ld_u32_ua(const uint8_t* p) {
@@ -356,36 +430,49 @@ struct ScaleRowCompact {
     ) {
         if (sc_row >= I_dim) {
             meta = 255u;
+            base_rep = 0u;
             return;
         }
         const uint32_t pm1 = (k_blks <= 160) ? (1u << 17) : 0u;
         if (o_e == nullptr) {
             sp_row = s_e + static_cast<size_t>(sc_row) * static_cast<size_t>(k_blks);
-            meta = ((reinterpret_cast<uintptr_t>(sp_row) & 15u) == 0u) ? (1u << 16) : 0u;
+            base_rep = 0u;
+            meta = (((reinterpret_cast<uintptr_t>(sp_row) & 15u) == 0u) && ((k_blks & 15) == 0))
+                ? (1u << 16) : 0u;
         } else {
             sp_row = s_e + __ldg(o_e + sc_row);
             const uint32_t md = __ldg(sp_row);
-            uint32_t b = 0u;
+            base_rep = 0u;
             if (md == 1u) {
-                b = __ldg(sp_row + 1);
+                base_rep = replicate_u8x4(__ldg(sp_row + 1));
                 if (pm1) {
-                    hw0 = ld_u32_ua(sp_row + 2);  hw1 = ld_u32_ua(sp_row + 6);
-                    hw2 = ld_u32_ua(sp_row + 10); hw3 = ld_u32_ua(sp_row + 14);
-                    hw4 = ld_u32_ua(sp_row + 18);
+                    uint32_t hw[5];
+                    preload_mode1_words(sp_row + 2, k_blks, hw, [](const uint8_t* p) { return __ldg(p); });
+                    hw0 = hw[0]; hw1 = hw[1]; hw2 = hw[2]; hw3 = hw[3]; hw4 = hw[4];
                 }
             } else if (md == 2u) {
-                b = __ldg(sp_row + 1);
+                base_rep = replicate_u8x4(__ldg(sp_row + 1));
             }
             // Hybrid raw rows include a mode byte before the scales.
             // Headerless raw tensors use the separate o_e == nullptr path.
             if (md == 0u) ++sp_row;
-            meta = md | (b << 8) | pm1;
+            meta = md | pm1;
         }
     }
 
     __device__ __forceinline__ uint32_t load(int ks) {
         const uint32_t md = meta & 0xFFu;
         if (md == 255u) return 0x7F7F7F7Fu;
+        if (md == 1u) {
+            const uint32_t bits = (meta & (1u << 17))
+                ? ((ds41::prefill_moe_tma::p18c_sel5(ks >> 3, hw0, hw1, hw2, hw3, hw4) >> ((ks & 7) * 4)) & 0xFu)
+                : ((static_cast<uint32_t>(__ldg(sp_row + 2 + (ks >> 1))) >> ((ks & 1) * 4)) & 0xFu);
+            return unpack_mode1_4(base_rep, bits);
+        }
+        if (md == 2u) {
+            const uint32_t bv = __ldg(sp_row + 2 + ks);
+            return unpack_mode2_4(base_rep, bv);
+        }
         const int kb0 = ks * 4;
         if (md == 0u) {
             if (meta & (1u << 16)) {
@@ -397,31 +484,16 @@ struct ScaleRowCompact {
                 return ds41::prefill_moe_tma::p18c_sel4(sub, hw0, hw1, hw2, hw3);
             }
             return ld_u32_ua(sp_row + kb0);
-        } else if (md == 1u) {
-            const uint32_t bits = (meta & (1u << 17))
-                ? ((ds41::prefill_moe_tma::p18c_sel5(ks >> 3, hw0, hw1, hw2, hw3, hw4) >> ((ks & 7) * 4)) & 0xFu)
-                : ((static_cast<uint32_t>(__ldg(sp_row + 2 + (ks >> 1))) >> ((ks & 1) * 4)) & 0xFu);
-            const uint32_t b = (meta >> 8) & 0xFFu;
-            return (b + (bits & 1u))
-                 | ((b + ((bits >> 1) & 1u)) << 8)
-                 | ((b + ((bits >> 2) & 1u)) << 16)
-                 | ((b + ((bits >> 3) & 1u)) << 24);
-        } else if (md == 2u) {
-            const uint32_t bv = __ldg(sp_row + 2 + ks);
-            const uint32_t b = (meta >> 8) & 0xFFu;
-            return (b + (bv & 3u))
-                 | ((b + ((bv >> 2) & 3u)) << 8)
-                 | ((b + ((bv >> 4) & 3u)) << 16)
-                 | ((b + ((bv >> 6) & 3u)) << 24);
         }
         return ld_u32_ua(sp_row + 1 + kb0);
     }
 };
 
-// Ultra-lean 3-register scale decoder for WS consumers (Mode-1 hw0..hw4 live in SMEM!)
+// Lean scale decoder for WS consumers (Mode-1 hw0..hw4 live in SMEM; base_rep hoisted!)
 struct ScaleRowSmemM1 {
     const uint8_t* sp_row = nullptr;
-    uint32_t meta = 0u; // bits 0..7=mode, 8..15=base, 17=preload_m1
+    uint32_t meta = 0u;     // bits 0..7=mode, 17=preload_m1
+    uint32_t base_rep = 0u; // hoisted replicated Mode-1/2 base byte (base * 0x01010101u)
 
     __device__ __forceinline__ static uint32_t ld_u32_ua(const uint8_t* p) {
         return static_cast<uint32_t>(__ldg(p))
@@ -435,45 +507,41 @@ struct ScaleRowSmemM1 {
     ) {
         if (sc_row >= I_dim) {
             meta = 255u;
+            base_rep = 0u;
             return;
         }
         const uint32_t pm1 = (k_blks <= 160) ? (1u << 17) : 0u;
         if (o_e == nullptr) {
             sp_row = s_e + static_cast<size_t>(sc_row) * static_cast<size_t>(k_blks);
             meta = 0u;
+            base_rep = 0u;
         } else {
             sp_row = s_e + __ldg(o_e + sc_row);
             const uint32_t md = __ldg(sp_row);
-            const uint32_t b  = (md == 1u || md == 2u) ? static_cast<uint32_t>(__ldg(sp_row + 1)) : 0u;
+            base_rep = (md == 1u || md == 2u) ? replicate_u8x4(__ldg(sp_row + 1)) : 0u;
             // Hybrid raw rows include a mode byte before the scales.
             // Headerless raw tensors use the separate o_e == nullptr path.
             if (md == 0u) ++sp_row;
-            meta = md | (b << 8) | pm1;
+            meta = md | pm1;
         }
     }
 
     __device__ __forceinline__ uint32_t load(int ks, const uint32_t* sm_hw5) const {
         const uint32_t md = meta & 0xFFu;
         if (md == 255u) return 0x7F7F7F7Fu;
-        const int kb0 = ks * 4;
-        if (md == 0u) {
-            return ld_u32_ua(sp_row + kb0);
-        } else if (md == 1u) {
+        if (md == 1u) {
             const uint32_t bits = (meta & (1u << 17))
                 ? ((sm_hw5[ks >> 3] >> ((ks & 7) * 4)) & 0xFu)
                 : ((static_cast<uint32_t>(__ldg(sp_row + 2 + (ks >> 1))) >> ((ks & 1) * 4)) & 0xFu);
-            const uint32_t b = (meta >> 8) & 0xFFu;
-            return (b + (bits & 1u))
-                 | ((b + ((bits >> 1) & 1u)) << 8)
-                 | ((b + ((bits >> 2) & 1u)) << 16)
-                 | ((b + ((bits >> 3) & 1u)) << 24);
-        } else if (md == 2u) {
+            return unpack_mode1_4(base_rep, bits);
+        }
+        if (md == 2u) {
             const uint32_t bv = __ldg(sp_row + 2 + ks);
-            const uint32_t b = (meta >> 8) & 0xFFu;
-            return (b + (bv & 3u))
-                 | ((b + ((bv >> 2) & 3u)) << 8)
-                 | ((b + ((bv >> 4) & 3u)) << 16)
-                 | ((b + ((bv >> 6) & 3u)) << 24);
+            return unpack_mode2_4(base_rep, bv);
+        }
+        const int kb0 = ks * 4;
+        if (md == 0u) {
+            return ld_u32_ua(sp_row + kb0);
         }
         return ld_u32_ua(sp_row + 1 + kb0);
     }
@@ -682,11 +750,8 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
         if (o_e != nullptr && sc_row < I_dim) {
             const uint8_t* sp = (is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e]) + __ldg(o_e + sc_row);
             if (__ldg(sp) == 1u) {
-                uint32_t* dst = is_s1 ? sm.sm_m1_hw1[col_loc] : sm.sm_m1_hw3[col_loc];
-                #pragma unroll
-                for (int j = 0; j < 5; ++j) {
-                    dst[j] = detail::ScaleRowSmemM1::ld_u32_ua(sp + 2 + j * 4);
-                }
+                auto& dst = is_s1 ? sm.sm_m1_hw1[col_loc] : sm.sm_m1_hw3[col_loc];
+                preload_mode1_words(sp + 2, k_blks, dst, [](const uint8_t* p) { return __ldg(p); });
             }
         }
     }
@@ -1090,12 +1155,16 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
             ds41::prefill_moe_tma::p18c_cp_async_commit();
             if (tid < M_TILE) {
                 if (xsc) {
-                    const int sub = ks & 3;
-                    if (sub == 0) {
-                        const uint4 v = __ldg(reinterpret_cast<const uint4*>(xsc + kb0));
-                        xb0 = v.x; xb1 = v.y; xb2 = v.z; xb3 = v.w;
+                    if ((k_blks & 15) == 0 && (reinterpret_cast<uintptr_t>(xsc) & 15u) == 0u) {
+                        const int sub = ks & 3;
+                        if (sub == 0) {
+                            const uint4 v = __ldg(reinterpret_cast<const uint4*>(xsc + kb0));
+                            xb0 = v.x; xb1 = v.y; xb2 = v.z; xb3 = v.w;
+                        }
+                        sm.smSFA[st][tid] = ds41::prefill_moe_tma::p18c_sel4(sub, xb0, xb1, xb2, xb3);
+                    } else {
+                        sm.smSFA[st][tid] = __ldg(reinterpret_cast<const uint32_t*>(xsc + kb0));
                     }
-                    sm.smSFA[st][tid] = ds41::prefill_moe_tma::p18c_sel4(sub, xb0, xb1, xb2, xb3);
                 } else {
                     sm.smSFA[st][tid] = 0x7F7F7F7Fu;
                 }
