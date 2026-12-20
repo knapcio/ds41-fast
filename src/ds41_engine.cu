@@ -14,6 +14,7 @@
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_host_seam_opt.hpp"
 #include "ds41_block_verify.hpp"
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"

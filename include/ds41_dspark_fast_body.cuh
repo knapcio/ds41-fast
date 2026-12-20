@@ -1116,9 +1116,10 @@ void dspark_markov_asym_p17f_part_kernel(
     __shared__ uint8_t  sm_valid[BC_TILE];
     __shared__ uint32_t sm_any_res16;
 
+    constexpr bool kSharedBase = (BC_TILE == 2 || BC_TILE == 3);
     const int n8 = D_mk >> 3;
-    // A zero stride broadcasts the non-autoregressive body row to both histories.
-    const int eff_base_stride = BC_TILE == 2 ? 0 : (base_stride > 0 ? base_stride : K);
+    // A zero stride broadcasts the non-autoregressive body row to all histories.
+    const int eff_base_stride = kSharedBase ? 0 : (base_stride > 0 ? base_stride : K);
     const int eff_j_base      = (j_base >= 0) ? j_base : j;
     const bool unit_scales = (base_scale_vec == nullptr && mk_scale_vec == nullptr && base_scale == 1.0f && mk_scale == 1.0f);
     const int head_off = (mk_head_rows <= V_local && vocab_off > 0) ? 0 : vocab_off;
@@ -1135,7 +1136,7 @@ void dspark_markov_asym_p17f_part_kernel(
             sm_valid[tid]   = (ptok >= 0 && ptok < mk_embed_rows && D_mk <= MAX_D_MK) ? 1u : 0u;
             sm_row_off[tid] = static_cast<size_t>(gbi * eff_base_stride + eff_j_base) * static_cast<size_t>(V_local);
             sm_out_off[tid] = static_cast<size_t>(gbi * K + j) * static_cast<size_t>(V_local);
-            const int request = BC_TILE == 2 ? 0 : gbi;
+            const int request = kSharedBase ? 0 : gbi;
             sm_bscale[tid]  = (base_scale_vec != nullptr) ? __ldg(base_scale_vec + request) : base_scale;
             sm_mscale[tid]  = (mk_scale_vec   != nullptr) ? __ldg(mk_scale_vec   + request) : mk_scale;
             const float temp_i = (temps != nullptr) ? __ldg(temps + gbi) : 0.0f;
@@ -1418,10 +1419,10 @@ void dspark_markov_asym_p17f_part_kernel(
             const int32_t gid = vocab_off + v;
             const bool v_ok = tile_ok && (lane < r_lim);
 
-            // The paired C1 specialization reuses the same base logit in
+            // The paired/tripled C1 specializations reuse the same base logit in
             // addition to sharing both INT8 weight loads above.
             float shared_base = 0.f;
-            if constexpr (BC_TILE == 2) {
+            if constexpr (kSharedBase) {
                 if (v_ok) shared_base = ds41::runtime::dspark_int8::ld_f32_evict(base_logits + sm_row_off[0] + v, ef);
             }
             // Compute `lv[0..BC_TILE-1]` into registers ONCE (ZERO extra SMEM!)
@@ -1430,7 +1431,7 @@ void dspark_markov_asym_p17f_part_kernel(
             #pragma unroll
             for (int bi = 0; bi < BC_TILE; ++bi) {
                 if (bi < bc_cur && v_ok) {
-                    const float base_v = BC_TILE == 2 ? shared_base :
+                    const float base_v = kSharedBase ? shared_base :
                         ds41::runtime::dspark_int8::ld_f32_evict(base_logits + sm_row_off[bi] + v, ef);
                     const float mk_v   = sm_mk[wid][bi][lane];
                     float lv = unit_scales ? (base_v + mk_v) : fmaf(base_v, sm_bscale[bi], mk_v * sm_mscale[bi]);
@@ -2226,14 +2227,19 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     ds41::engram_dpf::DsparkStreamMailbox* __restrict__ stream_mb = nullptr,
     const uint16_t* b2_weights = nullptr, const float* b2_ctx = nullptr, int b2_stride = 0,
     const DraftPublication* queued = nullptr,
-    int continuation_row = -1
+    int continuation_row = -1,
+    int continuation_row_2 = -1
 ) {
     const int bi = static_cast<int>(blockIdx.x);
     if (bi >= bc) return;
-    // Keep primary output and mailbox indices unchanged. Only the second
-    // history writes beyond K, including on the slow reducer path.
+    // Keep primary output and mailbox indices unchanged. Continuation histories
+    // write to their scheduled destination slots, including on the slow reducer path.
     if (continuation_row >= 0 && bi == 1) {
-        pack_offset = continuation_row - bi;
+        pack_offset = continuation_row - 1;
+        stream_mb = nullptr;
+        queued = nullptr;
+    } else if (continuation_row_2 >= 0 && bi == 2) {
+        pack_offset = continuation_row_2 - 2;
         stream_mb = nullptr;
         queued = nullptr;
     }
@@ -2941,6 +2947,13 @@ inline void launch_dspark_markov_asym_p17f_part_k(
                     d_mk_scale_vec, d_seeds, d_seq_pos_base);
             } else if (bc == 2 && base_stride == 0) {
                 dspark_markov_asym_p17f_part_kernel<2, 32, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
+                    d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
+                    d_part_top12, d_draft_logits_out,
+                    bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,
+                    d_base_scale_vec, d_res16_u, d_res16_h, d_res16_lam, d_mk_head_i8, d_mk_head_sc,
+                    d_mk_scale_vec, d_seeds, d_seq_pos_base);
+            } else if (bc == 3 && base_stride == 0) {
+                dspark_markov_asym_p17f_part_kernel<3, 32, 32, 256, K_LOCAL, I8, K_CLEAN_HYB, K_RACE_HYB><<<dim3(n_ctas, 1), 1024, 0, stream>>>(
                     d_base_logits, d_prev_toks, d_mk_embed, mk_embed_rows, d_mk_head, mk_head_rows, d_temps,
                     d_part_top12, d_draft_logits_out,
                     bc, K, j, V_local, vocab_off, D_mk, n_ctas, base_scale, mk_scale, base_stride, j_base,

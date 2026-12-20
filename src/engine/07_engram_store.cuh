@@ -158,6 +158,19 @@ public:
         return hash_.digest_u64();
     }
 
+    void set_fork_history_overlay(const WireForkCmd& fc) noexcept {
+        fork_overlay_.set_from_cmd(fc);
+    }
+    void clear_fork_history_overlay() noexcept {
+        fork_overlay_.clear();
+    }
+    void invalidate_fork_history_overlay_slot(int32_t slot) noexcept {
+        fork_overlay_.invalidate_slot(slot);
+    }
+    bool is_fork_overlay_slot(int32_t slot) const noexcept {
+        return fork_overlay_.find(slot) != nullptr;
+    }
+
     bool init(
         const std::string& pack_dir,
         std::string& hash_error,
@@ -169,6 +182,7 @@ public:
         bool defer_hot_cache = false
     ) {
         close();
+        fork_overlay_.clear();
         rank_ = rank;
         world_size_ = world_size;
         cluster_ = cluster;
@@ -1382,18 +1396,10 @@ private:
             const int64_t t0 = h_token_ids
                 ? static_cast<int64_t>(h_token_ids[m])
                 : static_cast<int64_t>(ds41::kEngramPadTokenId);
-            const std::vector<int32_t>* hist =
-                (slot_history_ && slot >= 0 && static_cast<size_t>(slot) < slot_history_->size())
-                    ? &(*slot_history_)[static_cast<size_t>(slot)]
-                    : nullptr;
             ds41::vision::build_engram_toks4_with_image_boundary(
                 t0,
                 [&](int sh) noexcept -> int64_t {
-                    const int p = pos - sh;
-                    if (hist && p >= 0 && static_cast<size_t>(p) < hist->size()) {
-                        return static_cast<int64_t>((*hist)[static_cast<size_t>(p)]);
-                    }
-                    return ds41::kEngramPadTokenId;
+                    return fork_overlay_.lookup_token(slot, pos - sh, slot_history_);
                 },
                 t4,
                 vision_enabled_);
@@ -3725,6 +3731,7 @@ private:
     uint32_t coalesce_gap_pages_ = ds41::engram::engram_coalesce_gap_pages_from_env();
     ClusterMesh* cluster_ = nullptr;
     const std::vector<std::vector<int32_t>>* slot_history_ = nullptr;
+    ds41::host_seam::ForkHistoryOverlay fork_overlay_{};
     StepProfileStats* prof_ = nullptr;
     std::atomic<bool> prof_active_{false};
 

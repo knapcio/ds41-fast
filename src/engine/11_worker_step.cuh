@@ -510,11 +510,13 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             auto t0 = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
             // Pass 16J + 16N: Handle fused inline prepare_fork_slots (`kFwdFlagInlinePrepareFork`) before history & prefetch!
+            ForkOverlayScopeGuard worker_fork_overlay_guard{};
             if ((fwd_flags & kFwdFlagInlinePrepareFork) != 0u && engine->use_tp4_runtime) {
                 if (!exec_prepare_fork_locked(engine, fork_cmd)) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u inline prepare_fork_slots failed\n", engine->cfg.rank);
                     return DS41_ERR_INTERNAL;
                 }
+                worker_fork_overlay_guard.store = &engine->engram_store;
             }
 
             // v0.7 Native Vision: verify staged CMD_VISION_CHUNK sequence ID matches CMD_FORWARD
@@ -704,6 +706,7 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                     active_prof->maybe_flush_decode(engine->use_tp4_runtime ? &gstats : nullptr);
                 }
             }
+            worker_fork_overlay_guard.disarm();
             engine->metrics.steps_total++;
             return DS41_OK;
         }

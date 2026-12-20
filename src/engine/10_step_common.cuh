@@ -149,36 +149,15 @@ inline void record_slot_history_locked(
         const int32_t s = slot_ids[m];
         const int32_t p = positions[m];
         if (s < 0 || static_cast<size_t>(s) >= engine->slot_history.size() || p < 0) continue;
+        // Active fork slots resolve `[0..pos_s)` from `src_slot` and `[pos_s..pos_s+flen)` from
+        // `engram_store`'s zero-copy `ForkHistoryOverlay` (avoiding O(seq_len) vector allocations).
+        const bool fork_live = !engine->use_tp4_runtime || engine->tp4_runtime.kv_pool().has_active_fork();
+        if (fork_live && engine->engram_store.is_fork_overlay_slot(s)) continue;
         auto& hist = engine->slot_history[static_cast<size_t>(s)];
         if (static_cast<size_t>(p) >= hist.size()) {
             hist.resize(static_cast<size_t>(p) + 1u, ds41::kEngramPadTokenId);
         }
         hist[static_cast<size_t>(p)] = token_ids[m];
-    }
-    // Pass 15G / Pass 16N: When F <= 4 forks are active, mirror the in-batch primary prefix
-    // `[base_pos .. base_pos + j_star[f]]` into `slot_history[fork_slot[f]]` so Engram
-    // 3-gram hashing at `pos_s` sees the exact committed + primary-prefix context on ALL ranks!
-    if (engine->use_tp4_runtime && engine->tp4_runtime.kv_pool().has_active_fork()) {
-        const int nf = engine->tp4_runtime.kv_pool().num_active_forks();
-        for (int f = 0; f < nf; ++f) {
-            const int32_t f_src  = engine->tp4_runtime.kv_pool().fork_src_slot(f);
-            const int32_t f_dst  = engine->tp4_runtime.kv_pool().fork_dst_slot(f);
-            const int32_t f_base = engine->tp4_runtime.kv_pool().fork_base_pos(f);
-            const int32_t f_j    = engine->tp4_runtime.kv_pool().fork_j_star(f);
-            if (f_src >= 0 && f_dst >= 0 && f_base >= 0 && f_j >= 0 &&
-                static_cast<size_t>(f_src) < engine->slot_history.size() &&
-                static_cast<size_t>(f_dst) < engine->slot_history.size()) {
-                const auto& sh = engine->slot_history[static_cast<size_t>(f_src)];
-                auto& fh       = engine->slot_history[static_cast<size_t>(f_dst)];
-                const int32_t end_p = f_base + f_j;
-                if (static_cast<int32_t>(fh.size()) <= end_p) {
-                    fh.resize(static_cast<size_t>(end_p) + 1u, ds41::kEngramPadTokenId);
-                }
-                for (int32_t p = f_base; p <= end_p && static_cast<size_t>(p) < sh.size(); ++p) {
-                    fh[static_cast<size_t>(p)] = sh[static_cast<size_t>(p)];
-                }
-            }
-        }
     }
 }
 
@@ -187,42 +166,30 @@ inline bool exec_prepare_fork_locked(ds41_engine_t* engine, const WireForkCmd& f
     if (!engine || fc.num_forks < 1 || fc.num_forks > kMaxWireForkBranches) return false;
     int32_t fork_lens[kMaxWireForkBranches] = {1, 1, 1, 1};
     for (int f = 0; f < fc.num_forks; ++f) {
-        const int32_t flen = (f == 0 && fc.fork_len[0] >= 1 && fc.fork_len[0] <= ds41::ytree_p28a::kMaxForkLen)
+        fork_lens[f] = (f == 0 && fc.fork_len[0] >= 1 && fc.fork_len[0] <= ds41::ytree_p28a::kMaxForkLen)
             ? fc.fork_len[0] : 1;
-        fork_lens[f] = flen;
-        const int32_t pos_s = fc.base_pos + fc.j_star[f] + 1;
-        if (fc.src_slot >= 0 && static_cast<size_t>(fc.src_slot) < engine->slot_history.size() &&
-            fc.fork_slot[f] >= 0 && static_cast<size_t>(fc.fork_slot[f]) < engine->slot_history.size()) {
-            const auto& sh = engine->slot_history[static_cast<size_t>(fc.src_slot)];
-            auto& fh       = engine->slot_history[static_cast<size_t>(fc.fork_slot[f])];
-            const size_t copy_n = std::min<size_t>(sh.size(), static_cast<size_t>(std::max(0, pos_s)));
-            fh.assign(sh.begin(), sh.begin() + static_cast<ptrdiff_t>(copy_n));
-            if (static_cast<int32_t>(fh.size()) < pos_s + flen) {
-                fh.resize(static_cast<size_t>(pos_s + flen), 0);
-            }
-            fh[static_cast<size_t>(pos_s)] = fc.alt_tok[f];
-            if (f == 0) {
-                for (int fj = 1; fj < flen; ++fj) {
-                    fh[static_cast<size_t>(pos_s + fj)] = fc.cont_tok[fj - 1];
-                }
-            }
-        }
     }
     if (!engine->tp4_runtime.kv_pool().prepare_fork_slots(
             fc.src_slot, fc.num_forks, fc.fork_slot, fc.base_pos, fc.j_star,
             engine->tp4_runtime.stream(), fork_lens)) {
-        for (int f = 0; f < fc.num_forks; ++f) {
-            if (fc.fork_slot[f] >= 0 && static_cast<size_t>(fc.fork_slot[f]) < engine->slot_history.size()) {
-                engine->slot_history[static_cast<size_t>(fc.fork_slot[f])].clear();
-            }
-        }
+        engine->engram_store.clear_fork_history_overlay();
         return false;
     }
+    engine->engram_store.set_fork_history_overlay(fc);
     return true;
 }
 
+struct ForkOverlayScopeGuard {
+    ExternalEngramStore* store = nullptr;
+    ~ForkOverlayScopeGuard() {
+        if (store) store->clear_fork_history_overlay();
+    }
+    void disarm() noexcept { store = nullptr; }
+};
+
 inline bool exec_finish_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc, const char* role_tag) {
     if (!engine || fc.num_forks < 1 || fc.num_forks > kMaxWireForkBranches) return false;
+    ForkOverlayScopeGuard overlay_guard{&engine->engram_store};
     const int32_t win_idx = (fc.winner_idx >= 0 && fc.winner_idx < fc.num_forks) ? fc.winner_idx : -1;
     const int32_t win_kv_len = (win_idx >= 0)
         ? ((fc.win_fork_kv_len >= 1 && fc.win_fork_kv_len <= ds41::ytree_p28a::kMaxForkLen)
@@ -293,10 +260,12 @@ inline bool exec_finish_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc
             }
         }
     }
+    engine->engram_store.clear_fork_history_overlay();
     for (int f = 0; f < fc.num_forks; ++f) {
         if (fc.fork_slot[f] >= 0 && static_cast<size_t>(fc.fork_slot[f]) < engine->slot_history.size()) {
             engine->tp4_runtime.reset_dspark_window_slot(fc.fork_slot[f]);
-            engine->slot_history[static_cast<size_t>(fc.fork_slot[f])].clear();
+            auto& fh = engine->slot_history[static_cast<size_t>(fc.fork_slot[f])];
+            if (!fh.empty()) fh.clear();
         }
     }
     return true;
@@ -607,6 +576,7 @@ inline bool reset_slot_local_locked(ds41_engine_t* engine, int32_t slot_id) {
     }
     clear_slot_checkpoints_locked(engine, slot_id);
     (void)engine->parked_mgr.evict_slot(slot_id);
+    engine->engram_store.invalidate_fork_history_overlay_slot(slot_id);
     engine->slot_history[static_cast<size_t>(slot_id)].clear();
     if (static_cast<size_t>(slot_id) < engine->slot_resume_prov.size()) {
         engine->slot_resume_prov[static_cast<size_t>(slot_id)].reset();
@@ -1146,6 +1116,7 @@ inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slo
     }
     clear_slot_checkpoints_locked(engine, slot_id);
     (void)engine->parked_mgr.evict_slot(slot_id);
+    engine->engram_store.invalidate_fork_history_overlay_slot(slot_id);
     engine->slot_history[static_cast<size_t>(slot_id)].clear();
     if (static_cast<size_t>(slot_id) < engine->slot_resume_prov.size()) {
         engine->slot_resume_prov[static_cast<size_t>(slot_id)].reset();
@@ -1189,6 +1160,31 @@ inline void refresh_slot_metrics_locked(ds41_engine_t* engine) noexcept {
         }
     }
     engine->metrics.kv_used_tokens = kv_sum;
+}
+
+inline void flush_deferred_post_locked(ds41_engine_t* engine, bool measure_hidden = false) {
+    if (!engine || engine->deferred_post.empty()) return;
+    const bool prof = measure_hidden && engine->host_seam_prof.enabled;
+    const auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    engine->deferred_post.drain([&](const ds41::host_seam::DeferredPostEntry& e) {
+        auto it = engine->reqs.find(e.req_id);
+        if (it == engine->reqs.end()) return;
+        auto& r = it->second;
+        if (r.instance_id != e.req_instance_id || r.faulted()) return;
+        if (e.num_sam_tokens > 0) {
+            r.sam.append_tokens(e.sam_tokens, static_cast<size_t>(e.num_sam_tokens));
+        }
+        for (int32_t ti = 0; ti < e.num_tetris_rows; ++ti) {
+            const auto& row = e.tetris_rows[ti];
+            r.spec_state.expert_affinity.observe_committed_token(row.eids, row.tap_mask);
+            if (r.route_history) {
+                r.route_history->commit(row.token_id, row.eids, row.tap_mask);
+            }
+        }
+    });
+    if (prof) {
+        engine->host_seam_prof.deferred_hidden_us += ds41::host_seam::HostSeamProfiler::us_since(t0);
+    }
 }
 
 // Hands the publishable tokens of `produced` to the ds41_engine_step_early caller now. Call only

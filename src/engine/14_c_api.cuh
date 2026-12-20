@@ -216,6 +216,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         const bool prof_on = (prof_env && std::atoi(prof_env) != 0);
         const char* ops_env = std::getenv("DS41_PROFILE_OPS");
         eng->profile_ops_enabled = (ops_env && std::atoi(ops_env) != 0);
+        eng->overlap_post_enabled = ds41::host_seam::env_overlap_post_enabled();
+        eng->host_seam_prof.enabled = (cfg->rank == 0) && ds41::host_seam::env_host_seam_prof_enabled();
         eng->prefill_prof.enabled = prof_on;
         eng->prefill_prof.rank = cfg->rank;
         eng->decode_prof.enabled = prof_on;
@@ -1138,6 +1140,7 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     // Rank 0 notifies workers with CMD_SHUTDOWN before tearing down RoCE / CUDA state!
     engine->cluster.shutdown_and_close(engine->cfg.rank == 0);
     engine->nvme_kv.reset(); // its thread reads KV pages: stop it before the runtime goes away
+    engine->deferred_post.clear();
     engine->reqs.clear();
     engine->vision_encoder.release();
     engine->worker_vis_slab.reset();
@@ -2018,6 +2021,7 @@ static ds41_status_t ds41_engine_submit_internal(
             ps.reused_tokens_total += reused;
             ps.prefilled_tokens_total += (total > reused) ? (total - reused) : 0u;
         }
+        r.instance_id = engine->next_req_instance_id++;
         engine->reqs.emplace(params->request_id, std::move(r));
         slot_guard.disarm();
         engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
@@ -2131,6 +2135,8 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
             engine->tp4_runtime.set_next_vision_class(false);
         }
         engine->worker_staged_vis_seq = 0u;
+        engine->engram_store.clear_fork_history_overlay();
+        engine->deferred_post.clear();
         engine->reqs.clear();
         engine->pending_out.clear();
         engine->worker_vis_slab.reset();
@@ -2279,6 +2285,7 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeou
             auto it = engine->reqs.find(probe_id);
             if (it != engine->reqs.end()) {
                 int32_t sid = it->second.slot_id;
+                engine->deferred_post.erase_req(it->first, it->second.instance_id);
                 engine->reqs.erase(it);
                 if (sid >= 0 && static_cast<size_t>(sid) < engine->slot_in_use.size()) {
                     engine->slot_in_use[static_cast<size_t>(sid)] = 0u;
@@ -2299,6 +2306,7 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeou
         const int32_t prompt[2] = {ds41::kBosTokenId, 42};
         r.prompt.assign(prompt, prompt + 2);
         r.sam.append_tokens(prompt, 2);
+        r.instance_id = engine->next_req_instance_id++;
         engine->reqs.emplace(probe_id, std::move(r));
         engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
 

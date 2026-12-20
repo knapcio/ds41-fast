@@ -96,6 +96,10 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_MHC_SIDE_STREAM_PREFILL` | `0` | opt-in | mHC side stream in prefill |
+| `DS41_HOST_SEAM_OVERLAP_POST` | `1` | on | Overlap post-verify SAM/Tetris/route-history updates behind DSpark GPU draft |
+| `DS41_HOST_SYNC_SPIN` | `0` | opt-in | Spin-poll CUDA event/stream completion on dedicated engine cores (capped by default) |
+| `DS41_HOST_SYNC_SPIN_US` | `0` | value | Spin-poll budget in microseconds before falling back to blocking CUDA wait (`>0` enables spin; `0` uses `5000` us when `DS41_HOST_SYNC_SPIN=1`) |
+| `DS41_DSPARK_INGRAPH_YCONT_DEPTHS` | `1` | value | In-graph Y-continuation root depths (`1` = depth 0; `2` or `3` for depths `0..1` / `0..2`) |
 | `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
 | `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
 | `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |
@@ -116,6 +120,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
 | `DS41_DECODE_STAGE_PROF` | `0` | test only | Decode stage profile |
 | `DS41_P38A_PROF` | `0` | test only | AllReduce overlap profile |
+| `DS41_HOST_SEAM_PROF` | `0` | test only | Host-seam phase micro-profiler |
 | `DS41_PREFILL_ROW_SPLIT_FORCE` | `0` | test only | Forces row-split GEMMs |
 | `DS41_FORCE_HOST_SLAB` | `0` | test only | Loads weights to host memory |
 | `DS41_TRACE_DUMP_PATH` | `0` | test only | Trace capture |

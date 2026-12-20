@@ -79,6 +79,7 @@ struct RuntimeBridge;
 
 #include "ds41_decode_attn_swa.hpp"
 #include "ds41_decode_graph.hpp"
+#include "ds41_host_seam_opt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -659,6 +660,17 @@ public:
     }
     uint64_t slot_reset_epoch(int slot_id) const noexcept;
     bool has_any_spec_snapshot() const noexcept { return active_spec_snapshots_ > 0; }
+    // Call after `synced_stream` has definitively synchronized past all prior page-table H2Ds
+    // queued on that exact stream so subsequent `prepare_fork_slots` / `truncate_slot` / `reset_slot`
+    // calls skip redundant stream syncs without losing track of uploads on other streams.
+    void note_stream_synced(cudaStream_t synced_stream) noexcept {
+        for (size_t i = 0; i < slot_h2d_pending_.size(); ++i) {
+            if (slot_h2d_pending_[i] != 0u && slot_h2d_stream_[i] == synced_stream) {
+                slot_h2d_pending_[i] = 0u;
+                slot_h2d_stream_[i] = nullptr;
+            }
+        }
+    }
 
     // DS41_PREFIX_RESUME (include/ds41_prefix_resume.hpp).
     // share_prefix_pages: give the EMPTY slot `dst` read-only references to the first
@@ -770,6 +782,30 @@ private:
     std::vector<int> slot_snap_base_pos_;
     std::vector<int> slot_snap_k_;
     std::vector<uint8_t> slot_h2d_pending_;
+    std::vector<cudaStream_t> slot_h2d_stream_;
+    bool sync_pending_h2d_slot_(int slot_id) noexcept {
+        if (h_page_tables_ == nullptr || slot_id < 0 ||
+            static_cast<size_t>(slot_id) >= slot_h2d_pending_.size() ||
+            !slot_h2d_pending_[static_cast<size_t>(slot_id)]) {
+            return true;
+        }
+        const cudaStream_t pend_s = slot_h2d_stream_[static_cast<size_t>(slot_id)];
+        if (cudaStreamSynchronize(pend_s) != cudaSuccess) return false;
+        note_stream_synced(pend_s);
+        return true;
+    }
+    bool sync_all_pending_h2d_(cudaStream_t primary_stream) noexcept {
+        if (cudaStreamSynchronize(primary_stream) != cudaSuccess) return false;
+        note_stream_synced(primary_stream);
+        for (size_t i = 0; i < slot_h2d_pending_.size(); ++i) {
+            if (slot_h2d_pending_[i] != 0u) {
+                const cudaStream_t other_s = slot_h2d_stream_[i];
+                if (cudaStreamSynchronize(other_s) != cudaSuccess) return false;
+                note_stream_synced(other_s);
+            }
+        }
+        return true;
+    }
 
     // DS41_PREFIX_RESUME state (outside allocated_bytes_ accounting).
     struct ResumeRedirect {
@@ -1694,7 +1730,8 @@ public:
         float* out_conf = nullptr,
         bool save_draft_logits = false,
         bool capture_trace_draft_logits = false,
-        const int32_t* exact_slot_k = nullptr
+        const int32_t* exact_slot_k = nullptr,
+        std::function<void()> on_draft_inflight = nullptr
     );
 
     // Tests only: run with a subset of the DS41_EARLY_WORK bits this runtime was initialised with.
@@ -1710,8 +1747,11 @@ public:
         return last_dspark_cont_ctx_.valid;
     }
     int ingraph_ycount(int alt) const noexcept {
+        return ingraph_ycount(0, alt);
+    }
+    int ingraph_ycount(int depth, int alt) const noexcept {
         const auto& ctx = last_dspark_cont_ctx_;
-        return ctx.valid && alt >= 0 && alt == ctx.graph_y.root ? ctx.graph_y.count : 0;
+        return ctx.valid ? ctx.graph_y.count_for(depth, alt) : 0;
     }
     bool get_ingraph_ycont(int depth, int alt, int n, int32_t* tokens, double* probs) const noexcept {
         return last_dspark_cont_ctx_.valid &&
@@ -2494,6 +2534,23 @@ private:
     cudaEvent_t             ev_early_join_ = nullptr;
     cudaEvent_t             ev_early_out_ = nullptr;
     cudaEvent_t             ev_fwd_out_ = nullptr;      // verify outputs are on the host (the seed runs on)
+    ds41::host_seam::HostSyncSpinConfig host_sync_spin_cfg_{};
+    cudaError_t sync_stream_host(cudaStream_t s) const noexcept {
+        return static_cast<cudaError_t>(ds41::host_seam::sync_spin_or_block(
+            host_sync_spin_cfg_,
+            static_cast<int>(cudaSuccess),
+            static_cast<int>(cudaErrorNotReady),
+            [s]() noexcept { return static_cast<int>(cudaStreamQuery(s)); },
+            [s]() noexcept { return static_cast<int>(cudaStreamSynchronize(s)); }));
+    }
+    cudaError_t sync_event_host(cudaEvent_t ev) const noexcept {
+        return static_cast<cudaError_t>(ds41::host_seam::sync_spin_or_block(
+            host_sync_spin_cfg_,
+            static_cast<int>(cudaSuccess),
+            static_cast<int>(cudaErrorNotReady),
+            [ev]() noexcept { return static_cast<int>(cudaEventQuery(ev)); },
+            [ev]() noexcept { return static_cast<int>(cudaEventSynchronize(ev)); }));
+    }
     uint8_t*                d_early_act_fp8_ = nullptr; // [16, 6144]
     uint8_t*                d_early_act_sc_ = nullptr;  // [16, 192]
     __nv_bfloat16*          d_engram_kv_l14_ = nullptr; // [16, 25600]

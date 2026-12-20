@@ -1848,12 +1848,15 @@ __device__ __forceinline__ void warp_halving_reduce_to_smem(
             v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
         if ((lane & 15) == 0 && (lane >> 4) < bc_cur)
             sm_mk_row[lane >> 4][r] = HAS_SCALE ? v * row_scale : v;
-    } else if constexpr (BC_TILE == 4) {
+    } else if constexpr (BC_TILE == 3 || BC_TILE == 4) {
         const float a0 = dot[0] + __shfl_xor_sync(0xFFFFFFFFu, dot[0], 16);
         const float b0 = dot[2] + __shfl_xor_sync(0xFFFFFFFFu, dot[2], 16);
         const float s1_0 = (lane & 16) ? b0 : a0;
         const float a1 = dot[1] + __shfl_xor_sync(0xFFFFFFFFu, dot[1], 16);
-        const float b1 = dot[3] + __shfl_xor_sync(0xFFFFFFFFu, dot[3], 16);
+        float b1 = 0.0f;
+        if constexpr (BC_TILE == 4) {
+            b1 = dot[3] + __shfl_xor_sync(0xFFFFFFFFu, dot[3], 16);
+        }
         const float s1_1 = (lane & 16) ? b1 : a1;
 
         const float c0 = s1_0 + __shfl_xor_sync(0xFFFFFFFFu, s1_0, 8);

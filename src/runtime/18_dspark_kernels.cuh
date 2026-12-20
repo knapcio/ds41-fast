@@ -182,6 +182,241 @@ __global__ void rt_kv_win_ring_snapshot_kernel(
     snap_ring[dst] = win_ring[src];
 }
 
+// Fused 1-launch speculative snapshot: SWA ring + 2:1 odd-token carry + slot_snap_base + spec_even_pos reset.
+// Replaces 6 separate CUDA API calls (including a pageable stack H2D) with a single kernel launch.
+__global__ void rt_kv_spec_snapshot_fused_kernel(
+    const __nv_bfloat16* __restrict__ win_ring,
+    __nv_bfloat16* __restrict__ snap_ring,
+    const float* __restrict__ carry_ckv,
+    const float* __restrict__ carry_cscore,
+    const int32_t* __restrict__ carry_pos,
+    float* __restrict__ snap_carry_ckv,
+    float* __restrict__ snap_carry_cscore,
+    int32_t* __restrict__ snap_carry_pos,
+    int32_t* __restrict__ slot_snap_base,
+    int32_t* __restrict__ spec_even_pos,
+    int slot_id, int base_pos, int snap_cnt, int num_layers
+) {
+    const int layer = static_cast<int>(blockIdx.y);
+    if (layer < num_layers) {
+        const int j = static_cast<int>(blockIdx.z);
+        const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        if (j >= snap_cnt || d >= kHeadDim) return;
+        const int ring_slot = (base_pos + j) & (kSwaWindow - 1);
+        const size_t src = (((static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWindow) + ring_slot) * kHeadDim + d;
+        const size_t dst = (((static_cast<size_t>(slot_id) * num_layers + layer) * kMaxSpecSnapRing) + j) * kHeadDim + d;
+        snap_ring[dst] = win_ring[src];
+        return;
+    }
+    if (blockIdx.z != 0 || blockIdx.x != 0) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    constexpr int kCarryElems = 3 * kHeadDim;
+    const size_t carry_off = static_cast<size_t>(slot_id) * kCarryElems;
+    for (int i = tid; i < kCarryElems; i += blockDim.x) {
+        snap_carry_ckv[carry_off + i] = carry_ckv[carry_off + i];
+        snap_carry_cscore[carry_off + i] = carry_cscore[carry_off + i];
+    }
+    if (tid < 3) {
+        snap_carry_pos[slot_id * 3 + tid] = carry_pos[slot_id * 3 + tid];
+    }
+    if (tid == 0) {
+        slot_snap_base[slot_id] = base_pos;
+    }
+    constexpr int kEvenEntries = 3 * kMaxSpecEvenSlots;
+    const size_t ep_off = static_cast<size_t>(slot_id) * kEvenEntries;
+    for (int i = tid; i < kEvenEntries; i += blockDim.x) {
+        spec_even_pos[ep_off + i] = -1;
+    }
+}
+
+// Fused 1-launch speculative truncate/restore: SWA ring restore + 2:1 carry restore + optional snap disarm.
+__global__ void rt_kv_truncate_restore_fused_kernel(
+    const __nv_bfloat16* __restrict__ snap_ring,
+    __nv_bfloat16* __restrict__ win_ring,
+    const float* __restrict__ snap_carry_ckv,
+    const float* __restrict__ snap_carry_cscore,
+    const int32_t* __restrict__ snap_carry_pos,
+    const float* __restrict__ spec_even_ckv,
+    const float* __restrict__ spec_even_cscore,
+    const int32_t* __restrict__ spec_even_pos,
+    float* __restrict__ carry_ckv,
+    float* __restrict__ carry_cscore,
+    int32_t* __restrict__ carry_pos,
+    int32_t* __restrict__ slot_snap_base,
+    int slot_id, int base_pos, int new_len, int restore_cnt, int num_layers,
+    int do_restore_carry, int disarm_snap
+) {
+    const int layer = static_cast<int>(blockIdx.y);
+    if (layer < num_layers) {
+        if (restore_cnt <= 0 || blockIdx.x >= 2) return;
+        const int j = static_cast<int>(blockIdx.z);
+        const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        if (j >= restore_cnt || d >= kHeadDim) return;
+        const int pos = new_len + j;
+        const int snap_j = pos - base_pos;
+        if (snap_j < 0 || snap_j >= kMaxSpecSnapRing) return;
+        const int ring_slot = pos & (kSwaWindow - 1);
+        const size_t src = (((static_cast<size_t>(slot_id) * num_layers + layer) * kMaxSpecSnapRing) + snap_j) * kHeadDim + d;
+        const size_t dst = (((static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWindow) + ring_slot) * kHeadDim + d;
+        win_ring[dst] = snap_ring[src];
+        return;
+    }
+    if (blockIdx.z != 0) return;
+    const int src_idx = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (disarm_snap && src_idx == 0 && tid == 0) {
+        slot_snap_base[slot_id] = -1;
+    }
+    if (!do_restore_carry || src_idx >= 3) return;
+
+    const int cp_idx = slot_id * 3 + src_idx;
+    if ((new_len & 1) == 0) {
+        if (tid == 0) carry_pos[cp_idx] = -1;
+        return;
+    }
+    const int target_even = new_len - 1;
+    __shared__ int sm_skip;
+    if (tid == 0) sm_skip = (carry_pos[cp_idx] == target_even) ? 1 : 0;
+    __syncthreads();
+    if (sm_skip) return;
+
+    const size_t dst_base = static_cast<size_t>(cp_idx) * kHeadDim;
+    if (snap_carry_pos[cp_idx] == target_even) {
+        for (int d = tid; d < kHeadDim; d += blockDim.x) {
+            carry_ckv[dst_base + d] = snap_carry_ckv[dst_base + d];
+            carry_cscore[dst_base + d] = snap_carry_cscore[dst_base + d];
+        }
+        __syncthreads();
+        if (tid == 0) carry_pos[cp_idx] = target_even;
+        return;
+    }
+    const int ep_base = cp_idx * kMaxSpecEvenSlots;
+    int found = -1;
+    for (int e = 0; e < kMaxSpecEvenSlots; ++e) {
+        if (spec_even_pos[ep_base + e] == target_even) {
+            found = e;
+            break;
+        }
+    }
+    if (found >= 0) {
+        const size_t src_base = static_cast<size_t>(ep_base + found) * kHeadDim;
+        for (int d = tid; d < kHeadDim; d += blockDim.x) {
+            carry_ckv[dst_base + d] = spec_even_ckv[src_base + d];
+            carry_cscore[dst_base + d] = spec_even_cscore[src_base + d];
+        }
+        __syncthreads();
+        if (tid == 0) carry_pos[cp_idx] = target_even;
+    } else if (tid == 0) {
+        carry_pos[cp_idx] = -1;
+    }
+}
+
+__global__ void rt_kv_disarm_snap_kernel(int32_t* __restrict__ slot_snap_base, int slot_id) {
+    slot_snap_base[slot_id] = -1;
+}
+
+struct ForkPrepKernelPod {
+    int num_forks;
+    int src_slot;
+    int fork_slots[4];
+    int arm_even_pos_s[4]; // >= 0 => flen > 1: set slot_snap_base & clear spec_even_pos
+};
+
+__global__ void rt_kv_prepare_fork_meta_fused_kernel(
+    const __grid_constant__ ForkPrepKernelPod pod,
+    float* __restrict__ carry_ckv,
+    float* __restrict__ carry_cscore,
+    int32_t* __restrict__ carry_pos,
+    int32_t* __restrict__ slot_snap_base,
+    int32_t* __restrict__ spec_even_pos,
+    int32_t* __restrict__ slot_swa_src
+) {
+    const int f = static_cast<int>(blockIdx.x);
+    if (f >= pod.num_forks) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int fork_slot = pod.fork_slots[f];
+    constexpr int kCarryElems = 3 * kHeadDim;
+    const size_t src_off = static_cast<size_t>(pod.src_slot) * kCarryElems;
+    const size_t dst_off = static_cast<size_t>(fork_slot) * kCarryElems;
+    for (int i = tid; i < kCarryElems; i += blockDim.x) {
+        carry_ckv[dst_off + i] = carry_ckv[src_off + i];
+        carry_cscore[dst_off + i] = carry_cscore[src_off + i];
+    }
+    if (tid < 3) {
+        carry_pos[fork_slot * 3 + tid] = carry_pos[pod.src_slot * 3 + tid];
+    }
+    if (pod.arm_even_pos_s[f] >= 0 && slot_snap_base != nullptr && spec_even_pos != nullptr) {
+        if (tid == 0) slot_snap_base[fork_slot] = pod.arm_even_pos_s[f];
+        constexpr int kEvenEntries = 3 * kMaxSpecEvenSlots;
+        const size_t ep_off = static_cast<size_t>(fork_slot) * kEvenEntries;
+        for (int i = tid; i < kEvenEntries; i += blockDim.x) {
+            spec_even_pos[ep_off + i] = -1;
+        }
+    }
+    if (tid == 0 && slot_swa_src != nullptr) {
+        slot_swa_src[fork_slot] = pod.src_slot;
+    }
+}
+
+struct ForkClearKernelPod {
+    int num_forks;
+    int max_pages_per_slot;
+    int fork_slots[4];
+    int old_n[4][4];
+    int clear_snap_base[4];
+};
+
+__global__ void rt_kv_finish_fork_clear_fused_kernel(
+    const __grid_constant__ ForkClearKernelPod pod,
+    int32_t* __restrict__ page_tables,
+    int32_t* __restrict__ carry_pos,
+    int32_t* __restrict__ slot_snap_base,
+    int32_t* __restrict__ slot_swa_src
+) {
+    const int f = static_cast<int>(blockIdx.x);
+    if (f >= pod.num_forks) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int fork_slot = pod.fork_slots[f];
+    for (int src = 0; src < 4; ++src) {
+        const int n = pod.old_n[f][src];
+        if (n > 0) {
+            int32_t* row = page_tables + static_cast<size_t>(fork_slot * 4 + src) * pod.max_pages_per_slot;
+            for (int i = tid; i < n; i += blockDim.x) {
+                row[i] = -1;
+            }
+        }
+    }
+    if (tid < 3) {
+        carry_pos[fork_slot * 3 + tid] = -1;
+    }
+    if (tid == 0) {
+        if (pod.clear_snap_base[f] && slot_snap_base != nullptr) {
+            slot_snap_base[fork_slot] = -1;
+        }
+        if (slot_swa_src != nullptr) {
+            slot_swa_src[fork_slot] = fork_slot;
+        }
+    }
+}
+
+// Fused 1-launch tap + last_hidden D2D commit (replaces 2 separate cudaMemcpyAsync D2D calls).
+__global__ void rt_commit_slot_tap_and_hidden_kernel(
+    const uint4* __restrict__ src_tap_u4,
+    uint4* __restrict__ dst_tap_u4,
+    size_t tap_u4,
+    const uint4* __restrict__ src_hid_u4,
+    uint4* __restrict__ dst_hid_u4,
+    size_t hid_u4
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < tap_u4) {
+        dst_tap_u4[idx] = src_tap_u4[idx];
+    } else if (idx < tap_u4 + hid_u4) {
+        const size_t h = idx - tap_u4;
+        dst_hid_u4[h] = src_hid_u4[h];
+    }
+}
+
 // Restore SWA ring slots `(new_len + j) & 127` for rejected positions `[new_len .. new_len + restore_cnt - 1]`
 __global__ void rt_kv_win_ring_restore_kernel(
     const __nv_bfloat16* __restrict__ snap_ring, // [max_slots, num_layers, kMaxSpecSnapRing, 512]
@@ -1231,6 +1466,25 @@ __global__ void rt_dspark_seed_y_kernel(
     positions[1] = positions[0];
     temperatures[1] = temperatures[0];
     top_ps[1] = top_ps[0];
+}
+
+// Multi-depth in-graph Y-continuation history transition (depths 0..2, <= 3 active histories).
+__global__ void rt_dspark_seed_y_step_kernel(
+    const gumbel_top8::DsparkTop8Out* out_all, int32_t* prev, uint64_t* seeds,
+    uint64_t* positions, float* temperatures, float* top_ps,
+    int shift_prev2_to_1, int seed_bi, int seed_root_j
+) {
+    if (shift_prev2_to_1) {
+        prev[1] = prev[2];
+    }
+    if (seed_bi >= 1 && seed_root_j >= 0) {
+        const auto& root = out_all[seed_root_j];
+        prev[seed_bi] = root.fork_alt_id >= 0 ? root.fork_alt_id : root.primary_id;
+        seeds[seed_bi] = seeds[0];
+        positions[seed_bi] = positions[0];
+        temperatures[seed_bi] = temperatures[0];
+        top_ps[seed_bi] = top_ps[0];
+    }
 }
 
 // Pass 6C/7C: Stock 3L DSpark Confidence Gate (`sigmoid(confidence_proj([x_pre ; markov_embed(prev)]))`)

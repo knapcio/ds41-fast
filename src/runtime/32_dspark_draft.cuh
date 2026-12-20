@@ -58,8 +58,8 @@ bool Ds41Tp4Runtime::try_reuse_c1_draft(int slot, int token, int anchor, int k, 
     }
     unpack_top8_draft(result.proposals, 1, k, tokens, conf);
     if (last_dspark_cont_ctx_.valid && last_dspark_cont_ctx_.graph_y.count > 0 && last_dspark_cont_ctx_.K == k) {
-        last_dspark_cont_ctx_.graph_y.root = result.proposals[0].fork_alt_id;
-        std::copy_n(result.proposals + k, last_dspark_cont_ctx_.graph_y.count, last_dspark_cont_ctx_.graph_y.rows);
+        last_dspark_cont_ctx_.graph_y.set_depth(
+            0, result.proposals[0].fork_alt_id, last_dspark_cont_ctx_.graph_y.count, result.proposals + k);
     }
     pipe->discard();
     pipe->reused = reused = true;
@@ -79,7 +79,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     float* out_conf,
     bool save_draft_logits,
     bool capture_trace_draft_logits,
-    const int32_t* exact_slot_k
+    const int32_t* exact_slot_k,
+    std::function<void()> on_draft_inflight
 ) {
     if (!has_dspark()) {
         if (err_out) *err_out = "DSpark mtp.0/1/2 weights not bound in runtime";
@@ -760,7 +761,14 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         has_markov && D_mk == 256 && use_fused_markov_argmax_eff_r16 && !use_causal_refiner &&
         !need_draft_logits_buf && !res16_fuse_in_markov && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
         !hfd_active && !p25b_sp_eff;
-    const int y_count = paired_rollout ? std::min<int>(K - 1, gumbel_top8_cfg_.ingraph_ycont) : 0;
+    const int y_depths_req = (!queueing && cfg_.max_slots >= 3)
+        ? std::min<int>(gumbel_top8_cfg_.ingraph_ycont_depths, ds41::host_seam::kMaxInGraphYDepths)
+        : 1;
+    const auto y_sched = paired_rollout
+        ? ds41::host_seam::InGraphYSchedule::build(K, gumbel_top8_cfg_.ingraph_ycont, y_depths_req)
+        : ds41::host_seam::InGraphYSchedule{};
+    const int y_count = y_sched.total_y_rows;
+    const int y_depths_eff = y_sched.y_depths;
 
     auto launch_proposal_int8 = [&](const __nv_bfloat16* input, int rows) {
         if (use_packed7) {
@@ -936,13 +944,22 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
 
         for (int j = 0; j < K; ++j) {
-            const bool paired = j > 0 && j <= y_count;
-            const int histories = paired ? 2 : bc;
-            const int y_row = paired ? K + j - 1 : -1;
-            if (j == 1 && paired) {
-                rt_dspark_seed_y_kernel<<<1, 1, 0, stream_>>>(
-                    d_top8_out, d_dspark_prev_toks_, d_sample_seeds_, d_sample_pos_,
-                    d_sample_temps_, d_sample_top_ps_);
+            const auto& yst = y_sched.steps[j];
+            const bool paired = (y_count > 0) && (yst.histories > 1);
+            const int histories = paired ? yst.histories : bc;
+            const int y_row = paired ? yst.continuation_row : -1;
+            const int y_row_2 = paired ? yst.continuation_row_bi2 : -1;
+            if (paired && (yst.shift_prev2_to_1 || yst.seed_bi >= 1)) {
+                if (y_depths_eff == 1 && !yst.shift_prev2_to_1 && yst.seed_bi == 1 && yst.seed_root_j == 0) {
+                    rt_dspark_seed_y_kernel<<<1, 1, 0, stream_>>>(
+                        d_top8_out, d_dspark_prev_toks_, d_sample_seeds_, d_sample_pos_,
+                        d_sample_temps_, d_sample_top_ps_);
+                } else {
+                    rt_dspark_seed_y_step_kernel<<<1, 1, 0, stream_>>>(
+                        d_top8_out, d_dspark_prev_toks_, d_sample_seeds_, d_sample_pos_,
+                        d_sample_temps_, d_sample_top_ps_,
+                        yst.shift_prev2_to_1 ? 1 : 0, yst.seed_bi, yst.seed_root_j);
+                }
             }
             int32_t* dev_next_prev = (j + 1 < K && (has_markov || has_conf || hfd_active || p25b_sp_eff)) ? d_dspark_prev_toks_ : nullptr;
             const float* conf_ptr = has_conf ? d_dspark_conf_ : nullptr;
@@ -1098,7 +1115,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                         d_top12_gather, kWorldSize, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
                         d_sample_top_ps_, conf_ptr, gumbel_top8_cfg_, j, d_top8_out, dev_next_prev,
                         histories, j * bc, (stream_mb_publish && b0 == 0 && bc == 1) ? d_dspark_stream_mb_ : nullptr,
-                        d_b2_weights_, d_b2_ctx_, paired ? 0 : n_base, queued_publication, y_row);
+                        d_b2_weights_, d_b2_ctx_, paired ? 0 : n_base, queued_publication, y_row, y_row_2);
                     if (stream_mb_publish && b0 == 0 && bc != 1) {
                         rt_dspark_publish_step_toks_host_kernel<<<1, 32, 0, stream_>>>(
                             d_top8_out, true, j * bc, bc, j, d_dspark_stream_mb_);
@@ -1110,7 +1127,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                         tp4_ring_mode ? kWorldSize : 1,
                         d_sample_seeds_, d_sample_pos_, d_sample_temps_, d_sample_top_ps_,
                         conf_ptr, gumbel_top8_cfg_, j, d_top8_out, dev_next_prev, histories, j * bc,
-                        fuse_mb ? d_dspark_stream_mb_ : nullptr, nullptr, nullptr, 0, queued_publication, y_row);
+                        fuse_mb ? d_dspark_stream_mb_ : nullptr, nullptr, nullptr, 0, queued_publication, y_row, y_row_2);
                     if (stream_mb_publish && b0 == 0 && !fuse_mb) {
                         rt_dspark_publish_step_toks_host_kernel<<<1, 32, 0, stream_>>>(
                             d_top8_out, /*is_top8=*/true, j * bc, bc, j, d_dspark_stream_mb_);
@@ -1387,12 +1404,17 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             use_fused_markov_argmax_eff_r16 && !use_causal_refiner && !use_mk_shortlist_1ag) {
             DsparkForkContCtx ctx{};
             ctx.valid                = true;
-            if (y_count) {
-                ctx.graph_y.count = y_count;
+            if (y_count > 0) {
                 if (!queueing) {
-                    ctx.graph_y.root = h_top8_out[0].fork_alt_id;
-                    std::copy_n(h_top8_out + K, y_count, ctx.graph_y.rows);
+                    for (int d = 0; d < y_sched.y_depths; ++d) {
+                        const int cnt = y_sched.depth_count[d];
+                        if (cnt > 0) {
+                            ctx.graph_y.set_depth(d, h_top8_out[d].fork_alt_id, cnt,
+                                                  h_top8_out + K + y_sched.depth_offset[d]);
+                        }
+                    }
                 } else {
+                    ctx.graph_y.count = y_count;
                     ctx.graph_y.root = -1;
                 }
             }
@@ -1559,7 +1581,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             fkey.use_gumbel_top8 = use_gumbel_top8 ? 1u : 0u;
             fkey.commit_bucket   = static_cast<uint8_t>(C_pad);
             // A device-seeded graph must never replay a captured host slab upload.
-            fkey.p17f_fast       = (queueing ? 2u : (p17f_on ? 1u : 0u)) | (y_count ? 4u : 0u);
+            const uint8_t y_tag = (y_count > 0) ? static_cast<uint8_t>(y_depths_eff) : 0u;
+            fkey.p17f_fast       = static_cast<uint8_t>((queueing ? 2u : (p17f_on ? 1u : 0u)) | (y_tag << 2));
             fkey.p20a_flags      = p20a_flags;
             std::memcpy(&fkey.gcouple_bits, &gcouple, sizeof(uint64_t));
             if (use_causal_refiner) {
@@ -1668,10 +1691,17 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             if (!check_cuda(cudaMemcpyAsync(h_top8_out, d_top8_out,
                                             (static_cast<size_t>(B) * K + y_count) * sizeof(*h_top8_out),
                                             cudaMemcpyDeviceToHost, stream_), "D2H dspark top8 full", err_out) ||
-                !start_seam_prefetch(err_out) || // layer 0 weights, while the host plans the verify batch
-                !check_cuda(cudaStreamSynchronize(stream_), "sync dspark top8 full block", err_out)) {
+                !start_seam_prefetch(err_out)) {
                 return false;
             }
+            if (on_draft_inflight) {
+                on_draft_inflight();
+                on_draft_inflight = nullptr;
+            }
+            if (!check_cuda(sync_stream_host(stream_), "sync dspark top8 full block", err_out)) {
+                return false;
+            }
+            kv_pool_.note_stream_synced(stream_);
             const auto& check = comm_.check_fault;
             if (check && !check()) {
                 if (err_out) *err_out = "TP4 comm/ring fault detected after DSpark Top-8 draft sync";
@@ -1706,10 +1736,17 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             (p19c_5x4_eff && !p19c_qmix_eff &&
              !check_cuda(cudaMemcpyAsync(h_p19c_h_buckets_, d_p19c_h_buckets_,
                                          static_cast<size_t>(B) * K * sizeof(uint8_t),
-                                         cudaMemcpyDeviceToHost, stream_), "D2H p19c h_buckets", err_out)) ||
-            !check_cuda(cudaStreamSynchronize(stream_), "sync dspark full block", err_out)) {
+                                         cudaMemcpyDeviceToHost, stream_), "D2H p19c h_buckets", err_out))) {
             return false;
         }
+        if (on_draft_inflight) {
+            on_draft_inflight();
+            on_draft_inflight = nullptr;
+        }
+        if (!check_cuda(sync_stream_host(stream_), "sync dspark full block", err_out)) {
+            return false;
+        }
+        kv_pool_.note_stream_synced(stream_);
         if (comm_.check_fault && !comm_.check_fault()) {
             if (err_out) *err_out = "TP4 comm/ring fault detected after DSpark draft sync";
             return false;

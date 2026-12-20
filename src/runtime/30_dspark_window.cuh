@@ -22,21 +22,20 @@ bool Ds41Tp4Runtime::commit_slot_tap_from_batch(
     }
 
     const size_t tap_elems = static_cast<size_t>(dspark_num_taps_) * kHiddenSize;
-    if (!check_cuda(cudaMemcpyAsync(
-            d_slot_taps_ + static_cast<size_t>(slot_id) * tap_elems,
-            d_batch_taps_ + static_cast<size_t>(batch_row) * tap_elems,
-            tap_elems * sizeof(__nv_bfloat16),
-            cudaMemcpyDeviceToDevice, stream_), "D2D commit_slot_tap", err_out)) {
-        return false;
-    }
-    if (!check_cuda(cudaMemcpyAsync(
-            d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize,
-            d_batch_last_hidden_ + static_cast<size_t>(batch_row) * kHiddenSize,
-            static_cast<size_t>(kHiddenSize) * sizeof(__nv_bfloat16),
-            cudaMemcpyDeviceToDevice, stream_), "D2D commit_slot_hidden", err_out)) {
-        return false;
-    }
-    return true;
+    static_assert((kHiddenSize * sizeof(__nv_bfloat16)) % sizeof(uint4) == 0u,
+                  "kHiddenSize BF16 row must be 16-byte aligned");
+    const size_t tap_u4 = (tap_elems * sizeof(__nv_bfloat16)) / sizeof(uint4);
+    const size_t hid_u4 = (static_cast<size_t>(kHiddenSize) * sizeof(__nv_bfloat16)) / sizeof(uint4);
+    const size_t total_u4 = tap_u4 + hid_u4;
+    const unsigned int blocks = static_cast<unsigned int>((total_u4 + 255u) / 256u);
+    rt_commit_slot_tap_and_hidden_kernel<<<blocks, 256, 0, stream_>>>(
+        reinterpret_cast<const uint4*>(d_batch_taps_ + static_cast<size_t>(batch_row) * tap_elems),
+        reinterpret_cast<uint4*>(d_slot_taps_ + static_cast<size_t>(slot_id) * tap_elems),
+        tap_u4,
+        reinterpret_cast<const uint4*>(d_batch_last_hidden_ + static_cast<size_t>(batch_row) * kHiddenSize),
+        reinterpret_cast<uint4*>(d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize),
+        hid_u4);
+    return check_cuda(cudaGetLastError(), "commit_slot_tap_and_hidden", err_out);
 }
 
 void Ds41Tp4Runtime::sync_dspark_slot_state(int slot_id) noexcept {

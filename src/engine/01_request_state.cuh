@@ -51,6 +51,7 @@ struct DeviceVisionSlab {
 
 struct ActiveReq {
     ds41_req_params_t params{};
+    uint64_t instance_id = 0u;
     std::vector<int32_t> prompt;
     int32_t slot_id = -1;
     int32_t prefill_done = 0;

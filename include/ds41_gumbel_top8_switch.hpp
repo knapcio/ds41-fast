@@ -41,6 +41,7 @@
 
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_dinkelbach.hpp"
+#include "ds41_host_seam_opt.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_top16_bayes_weights.hpp"
 #include "ds41_ytree_cont.hpp"
@@ -95,7 +96,8 @@ inline YTreeContTrigger check_ytree_cont_trigger(
     const int32_t (&tokens)[N], const int32_t (&alt)[N], float lambda,
     float legacy_row_ms, int rows, const YTreeForkContConfig& cfg,
     uint8_t (&neural)[N], top16_bayes::RenewalRate baseline, int64_t legacy_us,
-    int cached_depth_zero = 0
+    int cached_depth_zero = 0,
+    const int* cached_by_depth = nullptr
 ) noexcept {
     const int limit = std::min<int>(N, top16_bayes::kMaxTreeK);
     k = std::min(k, limit);
@@ -117,7 +119,10 @@ inline YTreeContTrigger check_ytree_cont_trigger(
         const int cap = std::min({kMaxContSteps, cfg.max_fork_len - 1, k - d - 1, rows - d - 3});
         int n = 0;
         while (n < cap && neural[d + 1 + n]) ++n;
-        const int64_t setup = (d == 0 && n <= cached_depth_zero) ? 0 : cost.setup_us;
+        const int cached_d = cached_by_depth
+            ? (d < host_seam::kMaxInGraphYDepths ? cached_by_depth[d] : 0)
+            : (d == 0 ? cached_depth_zero : 0);
+        const int64_t setup = (n <= cached_d) ? 0 : cost.setup_us;
         if (n && top16_bayes::RenewalRate::from(n * hit, setup + n * cost.row_us).beats(baseline))
             best = {true, d, alt[d], n, hit};
     }
@@ -213,7 +218,8 @@ struct Top8SwitchConfig {
     // Only the clean runner-up can displace greedy. Other candidates
     // retain their posterior mass and remain eligible for sibling rows.
     bool conditional_top2 = false;
-    uint8_t ingraph_ycont = 0; // number of extra Markov rows (0..2)
+    uint8_t ingraph_ycont = 0;        // number of extra Markov rows per root (0..2)
+    uint8_t ingraph_ycont_depths = 1; // number of root depths covered in-graph (1..3; default 1 = depth 0)
     uint64_t tree_prices = 0;
 
     DS41_GT8_HD const Top8SwitchParams& select_for_top_p(float top_p) const noexcept {
@@ -383,8 +389,10 @@ inline Top8SwitchConfig parse_top8_switch_config_env() noexcept {
     // The existing startup cost digest sees only the legacy discounted
     // price. Include the undiscounted row, one-off setup and fixed rate too.
     const auto cont = ytree_p28a::YTreeForkContConfig::from_env();
-    if (cont.enabled && c1::default_on(std::getenv("DS41_DSPARK_INGRAPH_YCONT")))
+    if (cont.enabled && c1::default_on(std::getenv("DS41_DSPARK_INGRAPH_YCONT"))) {
         cfg.ingraph_ycont = static_cast<uint8_t>(cont.max_fork_len - 1);
+        cfg.ingraph_ycont_depths = static_cast<uint8_t>(host_seam::parse_ingraph_ycont_depths_env());
+    }
     const auto y = ytree_p28a::MarkovCost::from(cont);
     const auto rate = ytree_p28a::global_rate();
     // Env bounds are 5000 us (13 bits), 2000 us (11), 1000 tok/s (34).
@@ -419,6 +427,9 @@ inline uint64_t top8_switch_config_digest_u64(const Top8SwitchConfig& cfg) noexc
     h = mix_u64(h, cfg.bayes_top16 ? 0x4241594500000001ULL : 0x4241594500000000ULL);
     h = mix_u64(h, cfg.tree_prices);
     if (cfg.ingraph_ycont) h = mix_u64(h, 0x59434f4e54000000ULL | cfg.ingraph_ycont);
+    if (cfg.ingraph_ycont && cfg.ingraph_ycont_depths > 1u) {
+        h = mix_u64(h, 0x5944455054480000ULL | cfg.ingraph_ycont_depths);
+    }
     if (cfg.conditional_top2) h = mix_u64(h, 0x544F503200000001ULL);
     h = mix_u64(h, cfg.hybrid_toprace ? 0x5452414300000001ULL : 0x5452414300000000ULL);
     return h;
@@ -857,19 +868,49 @@ struct alignas(16) DsparkTop8Out {
 
 // The additional records immediately follow the K primary proposals. Match
 // the actual root after WPR before consuming a precomputed continuation.
+// Depth 0 uses the direct `root`/`count`/`rows` members for source compatibility;
+// optional depths 1..2 live in `extra_roots`/`extra_counts`/`extra_rows`.
 struct GraphYContinuation {
     int root = -1;
     int count = 0;
     DsparkTop8Out rows[ytree_p28a::kMaxContSteps]{};
+    int extra_roots[host_seam::kMaxInGraphYDepths - 1] = {-1, -1};
+    int extra_counts[host_seam::kMaxInGraphYDepths - 1]{};
+    DsparkTop8Out extra_rows[host_seam::kMaxInGraphYDepths - 1][ytree_p28a::kMaxContSteps]{};
+
+    void set_depth(int depth, int alt, int n, const DsparkTop8Out* src) noexcept {
+        if (depth < 0 || depth >= host_seam::kMaxInGraphYDepths) return;
+        const int clamped = std::clamp(n, 0, static_cast<int>(ytree_p28a::kMaxContSteps));
+        if (depth == 0) {
+            root = alt;
+            count = clamped;
+            if (src && clamped > 0) std::copy_n(src, clamped, rows);
+        } else {
+            extra_roots[depth - 1] = alt;
+            extra_counts[depth - 1] = clamped;
+            if (src && clamped > 0) std::copy_n(src, clamped, extra_rows[depth - 1]);
+        }
+    }
+
+    int count_for(int depth, int alt) const noexcept {
+        if (alt < 0 || depth < 0 || depth >= host_seam::kMaxInGraphYDepths) return 0;
+        if (depth == 0) return (root >= 0 && alt == root) ? count : 0;
+        const int r = extra_roots[depth - 1];
+        return (r >= 0 && alt == r) ? extra_counts[depth - 1] : 0;
+    }
 
     bool get(int depth, int alt, int n, int32_t* tokens, double* probs) const noexcept {
-        if (depth != 0 || root < 0 || alt != root || n < 1 || n > count ||
-            n > ytree_p28a::kMaxContSteps || !tokens || !probs) return false;
+        if (depth < 0 || depth >= host_seam::kMaxInGraphYDepths ||
+            n < 1 || n > ytree_p28a::kMaxContSteps || !tokens || !probs) return false;
+        const int r = (depth == 0) ? root : extra_roots[depth - 1];
+        const int c = (depth == 0) ? count : extra_counts[depth - 1];
+        const DsparkTop8Out* src = (depth == 0) ? rows : extra_rows[depth - 1];
+        if (r < 0 || alt != r || n > c) return false;
         for (int i = 0; i < n; ++i)
-            if (rows[i].primary_id < 0 || rows[i].primary_id >= kVocabSize) return false;
+            if (src[i].primary_id < 0 || src[i].primary_id >= kVocabSize) return false;
         for (int i = 0; i < n; ++i) {
-            tokens[i] = rows[i].primary_id;
-            probs[i] = rows[i].p_top1;
+            tokens[i] = src[i].primary_id;
+            probs[i] = src[i].p_top1;
         }
         return true;
     }

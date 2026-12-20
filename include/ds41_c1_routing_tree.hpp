@@ -292,7 +292,8 @@ struct Planner {
     // at each eligible root against the unpaid tree, using cold future IDs.
     ytree_p28a::YTreeContTrigger preflight(int neural, const uint8_t* pure, const int* ids,
                                            const ytree_p28a::YTreeForkContConfig& cfg,
-                                           int cached_depth_zero = 0) const noexcept {
+                                           int cached_depth_zero = 0,
+                                           const int* cached_by_depth = nullptr) const noexcept {
         if (!cfg.enabled || !pure || !ids || budget.forks <= 0) return {};
         Rate best{};
         plan({}, &best);
@@ -306,8 +307,11 @@ struct Planner {
             int n = 0;
             while (n < 2 && n+1 < cfg.max_fork_len && d+1+n < k && pure[d+1+n]) ++n;
             if (!n) continue;
-            // The graph may cover only the first of two available rows.
-            const int cached = d == 0 ? std::clamp(cached_depth_zero, 0, n) : 0;
+            // The graph may cover only the first of two available rows, or multiple depths.
+            const int avail_cached = cached_by_depth
+                ? (d < host_seam::kMaxInGraphYDepths ? cached_by_depth[d] : 0)
+                : (d == 0 ? cached_depth_zero : 0);
+            const int cached = std::clamp(avail_cached, 0, n);
             auto try_rollout = [&](int count, bool in_graph) {
                 Rate rate{};
                 const auto upper = plan({d, count, {1.f, 1.f}, ytree_p28a::MarkovCost::from(cfg).setup_us},

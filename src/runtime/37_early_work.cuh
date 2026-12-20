@@ -64,6 +64,7 @@ __global__ void rt_early_l2_prefetch_kernel(
 }
 
 bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
+    host_sync_spin_cfg_ = ds41::host_seam::HostSyncSpinConfig::from_env();
     const char* env = std::getenv("DS41_EARLY_WORK");
     early_mask_ = ew::mask();
     // With these non-default kernels a row's bits are not known to be independent of the batch size.

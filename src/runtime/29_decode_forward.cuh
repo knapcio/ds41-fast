@@ -621,8 +621,12 @@ bool Ds41Tp4Runtime::forward_tokens(
             // of all rows behind them while the host accepts.
             if (!check_cuda(cudaEventRecord(ev_fwd_out_, stream_), tag, err_out) ||
                 !stage_dspark_seed(positions, M, err_out) ||
-                !check_cuda(cudaEventSynchronize(ev_fwd_out_), tag, err_out)) return false;
-        } else if (!check_cuda(cudaStreamSynchronize(stream_), tag, err_out)) return false;
+                !check_cuda(sync_event_host(ev_fwd_out_), tag, err_out)) return false;
+            kv_pool_.note_stream_synced(stream_);
+        } else {
+            if (!check_cuda(sync_stream_host(stream_), tag, err_out)) return false;
+            kv_pool_.note_stream_synced(stream_);
+        }
         if (stages) {
             const auto t = p36a::summarize(h_stage_stamps_, cfg_.start_layer, cfg_.end_layer);
             if (t.valid && cfg_.start_layer == 0 && cfg_.end_layer == kNumLayers) {

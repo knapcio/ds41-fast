@@ -29,6 +29,7 @@
 #include "ds41_engram_read_rings.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
+#include "ds41_host_seam_opt.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_mhc_behind_ar.hpp"
@@ -142,6 +143,10 @@ std::vector<Row> table() {
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
+        {"DS41_HOST_SEAM_OVERLAP_POST", "1", kOn, [] { return b(ds41::host_seam::env_overlap_post_enabled()); }},
+        {"DS41_HOST_SYNC_SPIN", "0", kOptIn, [] { return b(ds41::host_seam::HostSyncSpinConfig::from_env().enabled); }},
+        {"DS41_HOST_SYNC_SPIN_US", "0", kValue, [] { return n(ds41::host_seam::HostSyncSpinConfig::from_env().max_spin_us); }},
+        {"DS41_DSPARK_INGRAPH_YCONT_DEPTHS", "1", kValue, [] { return n(ds41::host_seam::parse_ingraph_ycont_depths_env()); }},
 
         // Test, debug and profiling switches
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},
@@ -164,6 +169,7 @@ std::vector<Row> table() {
         {"DS41_PP_PROFILE", "0", kTest, {}, "include/ds41_pp_profile.cuh", "if (!v || v[0] == '\\0') return 0;"},
         {"DS41_DECODE_STAGE_PROF", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "p36a::profile_enabled(std::getenv(\"DS41_DECODE_STAGE_PROF\")"},
         {"DS41_P38A_PROF", "0", kTest, [] { return b(ds41::p38a::detail()); }},
+        {"DS41_HOST_SEAM_PROF", "0", kTest, [] { return b(ds41::host_seam::env_host_seam_prof_enabled()); }},
         {"DS41_PREFILL_ROW_SPLIT_FORCE", "0", kTest, {}, "include/ds41_prefill_superbatch.cuh", "if (e[0] != '\\0' && std::atoi(e) != 0) cfg.policy = RowSplitPolicy::kForceMinK;"},
         {"DS41_FORCE_HOST_SLAB", "0", kTest, {}, "src/pack_vmm_loader.cpp", "!(force_host_env && std::strcmp(force_host_env, \"1\") == 0)"},
         {"DS41_TRACE_DUMP_PATH", "0", kTest, {}, "include/ds41_res16_adapter.hpp", "std::getenv(\"DS41_TRACE_DUMP_PATH\")"},

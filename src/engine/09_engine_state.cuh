@@ -187,6 +187,10 @@ struct ds41_engine_t {
     StepProfileStats decode_prof;
     ds41::runtime::RuntimeOpProfile runtime_op_prof;
     bool profile_ops_enabled = false;
+    bool overlap_post_enabled = true;
+    uint64_t next_req_instance_id = 1u;
+    ds41::host_seam::DeferredPostQueue deferred_post;
+    ds41::host_seam::HostSeamProfiler host_seam_prof;
     std::vector<uint8_t> slot_in_use;
     std::vector<std::vector<int32_t>> slot_history;
     std::vector<std::array<ds41::runtime::SlotStateCheckpoint,

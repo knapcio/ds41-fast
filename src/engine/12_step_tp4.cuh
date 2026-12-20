@@ -116,6 +116,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
          engine->parked_mgr.is_parked(it->second.share_link.donor_slot) &&
          engine->parked_mgr.parked_serial(it->second.share_link.donor_slot) == it->second.share_link.donor_serial)
             ? it->second.share_link.donor_slot : -1;
+    engine->deferred_post.erase_req(it->first, it->second.instance_id);
     engine->reqs.erase(it);
     if (suspect_donor >= 0 && !evict_parked_slot_lockstep_locked(engine, suspect_donor)) return DS41_ERR_INTERNAL;
     if (parked_ok && !enforce_parked_limits_locked(engine, slot)) {
@@ -1147,6 +1148,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 return DS41_ERR_INTERNAL;
             }
 
+            flush_deferred_post_locked(engine);
             for (int i = 0; i < M; ++i) {
                 const uint64_t id = decode_ids[static_cast<size_t>(i)];
                 auto& r = engine->reqs.at(id);
@@ -1686,6 +1688,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
         if (!dec_slots.empty()) {
             StepProfileStats* dp = engine->decode_prof.enabled ? &engine->decode_prof : nullptr;
+            ds41::host_seam::HostSeamProfiler* hsp = engine->host_seam_prof.enabled ? &engine->host_seam_prof : nullptr;
             if (dp) {
                 engine->cluster.set_profiler(dp);
                 engine->engram_store.set_profiler(dp);
@@ -2121,11 +2124,17 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         if (dp) dp->ctrl_bcast_ms += StepProfileStats::ms_since(tb);
                     }
                     auto tdraft = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    std::function<void()> on_draft_inflight;
+                    if (!reused && !engine->deferred_post.empty()) {
+                        on_draft_inflight = [engine]() {
+                            flush_deferred_post_locked(engine, /*measure_hidden=*/true);
+                        };
+                    }
                     if (!reused && !engine->tp4_runtime.draft_dspark_block(
                             neural_slot_ids.data(), neural_in_tokens.data(), neural_anchor_pos.data(),
                             B_sp, max_k_neural, neural_sps.data(), engine->spec_gcouple,
                             draft_toks.data(), &derr, draft_confs.data(), save_draft_logits_eff,
-                            capture_trace_draft_eff, exact_slot_k)) {
+                            capture_trace_draft_eff, exact_slot_k, std::move(on_draft_inflight))) {
                         std::fprintf(stderr, "[ds41_engine] rank=0 draft_dspark_block failed: %s\n", derr.c_str());
                         return DS41_ERR_INTERNAL;
                     }
@@ -2202,6 +2211,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     dpf_guard.keep_running_until_forward();
                 }
             }
+            // Fail-safe drain if no DSpark GPU draft ran this step (e.g., copy-draft hit or reused c1_pipe).
+            flush_deferred_post_locked(engine);
+            const auto t_hsp_tree0 = hsp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
             // 3a.5 Pass 6C/11D/12G/15B/15L: Live per-depth Confidence Gate & Progress-Balanced PB-B18!
             //   - `B == 1` (C1): T=0.0 greedy adaptive-K (`DS41_GREEDY_ADAPT_K`, default on when
@@ -2515,15 +2527,20 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         baseline = ds41::top16_bayes::RenewalRate::from(
                             base.expected_emit, prices.step_us(base.K, base.F));
                     }
+                    int cached_y[ds41::host_seam::kMaxInGraphYDepths]{};
+                    for (int yd = 0; yd < ds41::host_seam::kMaxInGraphYDepths && yd < k_neural_c1; ++yd) {
+                        cached_y[yd] = engine->tp4_runtime.ingraph_ycount(yd, fork_sib_toks[yd]);
+                    }
                     const auto trig = routing_step
                         ? routing.preflight(k_neural_c1, depth_pure_neural, fork_sib_toks, engine->ytree_fork_cont_cfg,
-                                            engine->tp4_runtime.ingraph_ycount(fork_sib_toks[0]))
+                                            cached_y[0], cached_y)
                         : ds41::ytree_p28a::check_ytree_cont_trigger(
                             std::min(k_neural_c1, b2_k_limit), oco_p1, oco_p2, fork_prim_toks, fork_sib_toks,
                             ratio_cost ? 0.0f : engine->c1_bayes_tree_ctrl.lambda_ema(), fork_cont_row_ms_eff,
                             m_max, engine->ytree_fork_cont_cfg, depth_pure_neural, baseline, prices.continuation_us,
-                            engine->tp4_runtime.ingraph_ycount(fork_sib_toks[0]));
+                            cached_y[0], cached_y);
                     if (trig.should_run && trig.num_cont >= 1) {
+                        const auto t_hsp_yc = hsp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         double raw_p_cont[ds41::ytree_p28a::kMaxContSteps] = {0.0, 0.0};
                         used_graph_y = engine->tp4_runtime.get_ingraph_ycont(
                             trig.fork_depth, trig.alt_tok, trig.num_cont, cont_toks, raw_p_cont);
@@ -2553,6 +2570,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 dp->dspark_draft_ms += ms;
                                 dp->dspark_cont_ms += ms;
                             }
+                        }
+                        if (hsp) {
+                            hsp->ycont_us += ds41::host_seam::HostSeamProfiler::us_since(t_hsp_yc);
+                            if (used_graph_y) ++hsp->ycont_graph_hits;
+                            else ++hsp->ycont_eager_runs;
                         }
                         cont_fork_depth = trig.fork_depth;
                         cont_alt_tok    = trig.alt_tok;
@@ -2852,6 +2874,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if (dec_slots[0].used_copy_draft) dec_slots[0].copy_tokens.resize(b2_k_limit);
             }
 
+            if (hsp) hsp->tree_plan_us += ds41::host_seam::HostSeamProfiler::us_since(t_hsp_tree0);
+            const auto t_hsp_sam0 = hsp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // 3a.6 Pass 11A / 15M / 17H: Exact Lossless DSpark -> SAM Chaining + Mixture q_mix (T == 0 AND T > 0!)
             //   - T <= 0.0f: 0-ULP exact greedy chaining.
             //   - T > 0.0f (DS41_STOCHASTIC_SAM=1 & Block/Token verify):
@@ -3185,6 +3209,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
+            if (hsp) hsp->sam_chain_us += ds41::host_seam::HostSeamProfiler::us_since(t_hsp_sam0);
             // Build final KV snapshot lists & verify batch offsets from confidence-gated + SAM-chained k_slot!
             snap_slot_ids.clear();
             snap_ks.clear();
@@ -3221,6 +3246,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             int32_t fork_cont_toks[ds41::ytree_p28a::kMaxContSteps] = {-1, -1};
             bool    fork_stochastic_w1 = false;
             WireForkCmd pending_prepare_fork_cmd{};
+            ForkOverlayScopeGuard rank0_fork_overlay_guard{};
             const bool sam_fork_compatible =
                 dec_slots.empty() ? false :
                 (dec_slots[0].sam_chain_tokens.empty() ||
@@ -3399,6 +3425,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
 
                 if (fc.num_forks > 0) {
+                    const auto t_hsp_fp0 = hsp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     // Pass 16J + 16N + 17G + 19D + 28A: Zero-copy COW F <= 4 (`L_fork0 in 1..3`) prepare_fork_slots inline in broadcast_forward!
                     // The runtime's fork precheck covers only the private tails.
                     // Leave room for the primary verify and any winning continuation
@@ -3414,6 +3441,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const int growth = ds41::kv_growth_pages(pool, fc.src_slot, main_end);
                     if (ds41::kv_pages_available(pool, growth + private_pages) &&
                         exec_prepare_fork_locked(engine, fc)) {
+                        rank0_fork_overlay_guard.store = &engine->engram_store;
                         pending_prepare_fork_cmd = fc;
                         fork_active_count = fc.num_forks;
                         int32_t row_cursor = total_verify_rows;
@@ -3434,7 +3462,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         fork_stochastic_w1  = want_stoch_w1;
                         fork_total_rows     = row_cursor - total_verify_rows;
                         total_verify_rows   = row_cursor;
+                    } else if (engine->tp4_runtime.kv_pool().has_active_fork()) {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 prepare_fork cleanup left active fork; failing closed\n");
+                        return DS41_ERR_INTERNAL;
                     }
+                    if (hsp) hsp->fork_prep_us += ds41::host_seam::HostSeamProfiler::us_since(t_hsp_fp0);
                 }
             }
             const bool fork_active_this_step = (fork_active_count > 0);
@@ -3537,11 +3569,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 if (dp) dp->ctrl_bcast_ms += StepProfileStats::ms_since(tb);
             }
+            const auto t_hsp_eng0 = hsp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             engine->engram_store.start_prefetch_for_batch(
                 v_slots.data(), v_tokens.data(), v_positions.data(), total_verify_rows);
+            if (hsp) hsp->engram_start_us += ds41::host_seam::HostSeamProfiler::us_since(t_hsp_eng0);
             ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
             if (B_snap > 0) {
-                auto tsnap = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                auto tsnap = (dp || hsp) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 for (int b = 0; b < B_snap; ++b) {
                     if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
                             snap_slot_ids[static_cast<size_t>(b)],
@@ -3551,6 +3585,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 }
                 if (dp) dp->spec_snapshot_ms += StepProfileStats::ms_since(tsnap);
+                if (hsp) hsp->snap_us += ds41::host_seam::HostSeamProfiler::us_since(tsnap);
             }
 
             ds41::runtime::ForwardOutput fout{};
@@ -3937,6 +3972,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 bool req_done = false;
                 int32_t last_emitted_tok = r.last_token;
                 const int stream_count = packet ? packet->emitted : step_emit_n;
+                const auto t_hsp_pa0 = hsp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 for (int j = 0; j < stream_count; ++j) {
                     const int32_t tok = step_emit_toks[j];
                     const bool is_accepted_draft =
@@ -3948,8 +3984,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (!engine->use_tp4_runtime) {
                         r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
                     }
-                    r.sam.append_tokens(&tok, 1);
-                    r.copy_drafter.add_source_tokens(&tok, 1);
 
                     const uint8_t reason = packet
                         ? (j + 1 == stream_count ? packet->reason : 0)
@@ -3963,6 +3997,24 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         finished_ids.push_back(sds.req_id);
                         req_done = true;
                         break;
+                    }
+                }
+                if (hsp) hsp->post_accept_us += ds41::host_seam::HostSeamProfiler::us_since(t_hsp_pa0);
+                const auto t_hsp_pt0 = hsp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const bool defer_post_slot = engine->overlap_post_enabled && !req_done && !quarantined &&
+                                             (emitted > 0) &&
+                                             (emitted <= ds41::host_seam::kMaxDeferredTokens);
+                ds41::host_seam::DeferredPostEntry deferred_entry{};
+                deferred_entry.req_id = sds.req_id;
+                deferred_entry.req_instance_id = r.instance_id;
+                if (emitted > 0) {
+                    r.copy_drafter.add_source_tokens(step_emit_toks, static_cast<size_t>(emitted));
+                    if (defer_post_slot) {
+                        deferred_entry.num_sam_tokens = emitted;
+                        std::memcpy(deferred_entry.sam_tokens, step_emit_toks,
+                                    static_cast<size_t>(emitted) * sizeof(int32_t));
+                    } else {
+                        r.sam.append_tokens(step_emit_toks, static_cast<size_t>(emitted));
                     }
                 }
                 // Audit #3 P1-06 + Pass 28A: Commit exact number of consumed fork KV rows
@@ -4102,9 +4154,17 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         uint8_t tap_mask = 0u;
                         if (engine->tp4_runtime.get_last_tetris_row_eids(
                                 sds.batch_offset + j, row_eids, &tap_mask)) {
-                            r.spec_state.expert_affinity.observe_committed_token(row_eids, tap_mask);
-                            if (r.route_history)
-                                r.route_history->commit(v_tokens[sds.batch_offset + j], row_eids, tap_mask);
+                            if (defer_post_slot &&
+                                deferred_entry.num_tetris_rows < ds41::host_seam::kMaxDeferredTokens) {
+                                auto& dr = deferred_entry.tetris_rows[deferred_entry.num_tetris_rows++];
+                                dr.token_id = v_tokens[sds.batch_offset + j];
+                                dr.tap_mask = tap_mask;
+                                std::memcpy(dr.eids, row_eids, sizeof(dr.eids));
+                            } else {
+                                r.spec_state.expert_affinity.observe_committed_token(row_eids, tap_mask);
+                                if (r.route_history)
+                                    r.route_history->commit(v_tokens[sds.batch_offset + j], row_eids, tap_mask);
+                            }
                         }
                     }
                     if (is_fork_slot0 && took_sibling && hit_fork_idx >= 0 &&
@@ -4114,13 +4174,25 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             uint8_t tap_mask = 0u;
                             if (engine->tp4_runtime.get_last_tetris_row_eids(
                                     fork_sib_batch_rows[hit_fork_idx] + fj, sib_eids, &tap_mask)) {
-                                r.spec_state.expert_affinity.observe_committed_token(sib_eids, tap_mask);
-                                if (r.route_history)
-                                    r.route_history->commit(v_tokens[fork_sib_batch_rows[hit_fork_idx] + fj], sib_eids, tap_mask);
+                                if (defer_post_slot &&
+                                    deferred_entry.num_tetris_rows < ds41::host_seam::kMaxDeferredTokens) {
+                                    auto& dr = deferred_entry.tetris_rows[deferred_entry.num_tetris_rows++];
+                                    dr.token_id = v_tokens[fork_sib_batch_rows[hit_fork_idx] + fj];
+                                    dr.tap_mask = tap_mask;
+                                    std::memcpy(dr.eids, sib_eids, sizeof(dr.eids));
+                                } else {
+                                    r.spec_state.expert_affinity.observe_committed_token(sib_eids, tap_mask);
+                                    if (r.route_history)
+                                        r.route_history->commit(v_tokens[fork_sib_batch_rows[hit_fork_idx] + fj], sib_eids, tap_mask);
+                                }
                             }
                         }
                     }
                 }
+                if (defer_post_slot) {
+                    engine->deferred_post.push_entry(deferred_entry);
+                }
+                if (hsp) hsp->post_trackers_us += ds41::host_seam::HostSeamProfiler::us_since(t_hsp_pt0);
 
                 // Fix B: `accepted_tokens_total` tracks ONLY accepted draft tokens (excluding target bonus/correction token!),
                 // while `emitted_tokens_total` tracks total emitted output tokens!
@@ -4299,9 +4371,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 pending_finish_fork_cmd = fc;
                 has_pending_finish_fork = true;
+                const auto t_hsp_ff0 = hsp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (!exec_finish_fork_locked(engine, fc, "rank0")) {
                     return DS41_ERR_INTERNAL;
                 }
+                if (hsp) hsp->fork_fin_us += ds41::host_seam::HostSeamProfiler::us_since(t_hsp_ff0);
                 if (!sib_commit_full && win_fi >= 0) {
                     // Request hit EOS/max_tokens right on `alt_tok` (before consuming bonus token):
                     // truncate src_slot back to `base_pos + fork_depths[win_fi] + 1` cleanly.
@@ -4357,7 +4431,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
             if (!trunc_items.empty()) {
-                auto ttr = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                auto ttr = (dp || hsp) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 auto& win_slots = dsc.win_slots;
                 auto& win_rows  = dsc.win_rows;
                 auto& win_pos   = dsc.win_pos;
@@ -4403,6 +4477,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 }
                 if (dp) dp->spec_truncate_ms += StepProfileStats::ms_since(ttr);
+                if (hsp) hsp->trunc_us += ds41::host_seam::HostSeamProfiler::us_since(ttr);
             }
 
             if (smdp_rls_step) {
@@ -4442,6 +4517,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 dp->decode_out_sum += step_emitted_total;
                 const auto gstats = engine->tp4_runtime.decode_graph_stats();
                 dp->maybe_flush_decode(&gstats);
+            }
+            if (hsp) {
+                ++hsp->steps;
+                hsp->maybe_flush(0);
             }
         }
     }

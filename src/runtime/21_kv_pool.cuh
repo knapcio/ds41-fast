@@ -78,6 +78,7 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
     slot_snap_base_pos_.assign(static_cast<size_t>(max_slots_), -1);
     slot_snap_k_.assign(static_cast<size_t>(max_slots_), 0);
     slot_h2d_pending_.assign(static_cast<size_t>(max_slots_), 0u);
+    slot_h2d_stream_.assign(static_cast<size_t>(max_slots_), nullptr);
     active_spec_snapshots_ = 0;
     host_page_tables_.resize(static_cast<size_t>(max_slots_));
     for (int s = 0; s < max_slots_; ++s) {
@@ -132,6 +133,7 @@ void Ds41KvPool::destroy() {
     slot_snap_base_pos_.clear();
     slot_snap_k_.clear();
     slot_h2d_pending_.clear();
+    slot_h2d_stream_.clear();
     host_page_tables_.clear();
     free_pages_.clear();
     max_slots_ = num_layers_ = kv_pool_tokens_ = total_pages_ = max_pages_per_slot_ = active_spec_snapshots_ = 0;
@@ -156,9 +158,8 @@ bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
     slot_reset_epoch_[slot_id] += 1ULL;
     bool ok = true;
     const size_t row_bytes = static_cast<size_t>(max_pages_per_slot_) * sizeof(int32_t);
-    if (h_page_tables_ != nullptr && slot_h2d_pending_[slot_id]) {
-        if (cudaStreamSynchronize(s) != cudaSuccess) ok = false;
-        std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+    if (!sync_pending_h2d_slot_(slot_id)) {
+        ok = false;
     }
     for (int src = 0; src < kNumKvSources; ++src) {
         slot_comp_len_[slot_id][src] = 0;
@@ -201,28 +202,15 @@ bool Ds41KvPool::snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream
     const int base_pos = slot_seq_len_[slot_id];
     const int snap_cnt = std::min(kMaxSpecSnapRing, max_draft_k + 1);
 
-    // 1. Snapshot SWA ring slots `(base_pos + 0 .. base_pos + max_draft_k) & 127` across all layers
-    rt_kv_win_ring_snapshot_kernel<<<dim3((kHeadDim + 255) / 256, num_layers_, snap_cnt), 256, 0, stream>>>(
-        d_win_ring_, d_snap_win_ring_, slot_id, base_pos, snap_cnt, num_layers_);
-
-    // 2. Snapshot pre-verify 2:1 odd-token carry state (sources 0, 1, 2)
-    const size_t carry_slot_elems = 3u * kHeadDim;
-    const size_t carry_off = static_cast<size_t>(slot_id) * carry_slot_elems;
-    if (cudaMemcpyAsync(d_snap_carry_ckv_ + carry_off, d_carry_ckv_ + carry_off,
-                        carry_slot_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(d_snap_carry_cscore_ + carry_off, d_carry_cscore_ + carry_off,
-                        carry_slot_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(d_snap_carry_pos_ + slot_id * 3, d_carry_pos_ + slot_id * 3,
-                        3 * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-        return false;
-    }
-
-    // 3. Arm verify-batch even-token recording for this slot
-    const int32_t base_i32 = static_cast<int32_t>(base_pos);
-    if (cudaMemcpyAsync(d_slot_snap_base_ + slot_id, &base_i32, sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemsetAsync(d_spec_even_pos_ + static_cast<size_t>(slot_id) * 3 * kMaxSpecEvenSlots,
-                        0xFF, 3 * kMaxSpecEvenSlots * sizeof(int32_t), stream) != cudaSuccess) {
+    // Fused 1-launch snapshot: SWA ring + 2:1 odd-token carry + slot_snap_base + spec_even_pos reset.
+    // Replaces 6 separate CUDA API calls (including a pageable stack H2D) with a single kernel.
+    rt_kv_spec_snapshot_fused_kernel<<<dim3((kHeadDim + 255) / 256, num_layers_ + 1, snap_cnt), 256, 0, stream>>>(
+        d_win_ring_, d_snap_win_ring_,
+        d_carry_ckv_, d_carry_cscore_, d_carry_pos_,
+        d_snap_carry_ckv_, d_snap_carry_cscore_, d_snap_carry_pos_,
+        d_slot_snap_base_, d_spec_even_pos_,
+        slot_id, base_pos, snap_cnt, num_layers_);
+    if (cudaGetLastError() != cudaSuccess) {
         return false;
     }
 
@@ -232,7 +220,7 @@ bool Ds41KvPool::snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream
     }
     slot_snap_base_pos_[slot_id] = base_pos;
     slot_snap_k_[slot_id] = max_draft_k;
-    return cudaGetLastError() == cudaSuccess;
+    return true;
 }
 
 bool Ds41KvPool::queue_c1_rollback(const c1_pipe::Plan& p, c1_pipe::Device* dev, cudaStream_t stream) {
@@ -268,24 +256,27 @@ bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bo
     const int base_pos = slot_snap_base_pos_[slot_id];
     const int snap_k = slot_snap_k_[slot_id];
 
-    if (new_len < old_len) {
-        // 1. Restore overwritten SWA ring slots for rejected positions `[new_len .. old_len - 1]`
-        if (!device_committed && had_snap && new_len >= base_pos) {
-            const int end_pos = std::min(old_len, base_pos + snap_k + 1);
-            const int restore_cnt = end_pos - new_len;
-            if (restore_cnt > 0) {
-                rt_kv_win_ring_restore_kernel<<<dim3((kHeadDim + 255) / 256, num_layers_, restore_cnt), 256, 0, stream>>>(
-                    d_snap_win_ring_, d_win_ring_, slot_id, base_pos, new_len, restore_cnt, num_layers_);
-            }
-        }
-
-        // 2. Restore exact 2:1 odd-token carry state for sources 0, 1, 2
-        if (!device_committed) rt_kv_restore_carry_kernel<<<3, 256, 0, stream>>>(
+    const bool do_restore_carry = (!device_committed && new_len < old_len);
+    int restore_cnt = 0;
+    if (!device_committed && new_len < old_len && had_snap && new_len >= base_pos) {
+        const int end_pos = std::min(old_len, base_pos + snap_k + 1);
+        restore_cnt = std::max(0, end_pos - new_len);
+    }
+    if (restore_cnt > 0 || do_restore_carry) {
+        // Fused 1-launch restore: SWA ring + 2:1 carry + snapshot disarm.
+        rt_kv_truncate_restore_fused_kernel<<<dim3(3, num_layers_ + 1, std::max(1, restore_cnt)), 256, 0, stream>>>(
+            d_snap_win_ring_, d_win_ring_,
             d_snap_carry_ckv_, d_snap_carry_cscore_, d_snap_carry_pos_,
             d_spec_even_ckv_, d_spec_even_cscore_, d_spec_even_pos_,
             d_carry_ckv_, d_carry_cscore_, d_carry_pos_,
-            slot_id, new_len);
+            d_slot_snap_base_,
+            slot_id, base_pos, new_len, restore_cnt, num_layers_,
+            do_restore_carry ? 1 : 0, had_snap ? 1 : 0);
+    } else if (had_snap) {
+        rt_kv_disarm_snap_kernel<<<1, 1, 0, stream>>>(d_slot_snap_base_, slot_id);
+    }
 
+    if (new_len < old_len) {
         // 3. Truncate compressed KV lengths and return freed trailing pages to `free_pages_`
         bool any_page_shrunk = false;
         for (int src = 0; src < kNumKvSources; ++src) {
@@ -306,9 +297,8 @@ bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bo
                                       static_cast<size_t>(old_pages - need_pages) * sizeof(int32_t), stream);
             }
         }
-        if (any_page_shrunk && h_page_tables_ != nullptr && slot_h2d_pending_[slot_id]) {
-            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
-            std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+        if (any_page_shrunk && !sync_pending_h2d_slot_(slot_id)) {
+            return false;
         }
 
         slot_seq_len_[slot_id] = new_len;
@@ -318,9 +308,8 @@ bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bo
         if (page_shares_.active() && !cow_shared_tail_pages_(slot_id, stream)) return false;
     }
 
-    // Disarm snapshot after commit/rollback
+    // Disarm snapshot host state (device d_slot_snap_base_ was already disarmed in fused kernel above)
     if (had_snap) {
-        (void)cudaMemsetAsync(d_slot_snap_base_ + slot_id, 0xFF, sizeof(int32_t), stream);
         slot_snap_valid_[slot_id] = 0u;
         slot_snap_base_pos_[slot_id] = -1;
         slot_snap_k_[slot_id] = 0;
@@ -355,9 +344,15 @@ bool Ds41KvPool::ensure_compressed_capacity(int slot_id, int src_idx, int min_co
     const size_t bytes = static_cast<size_t>(add) * sizeof(int32_t);
     cudaError_t err = cudaSuccess;
     if (h_dst != nullptr) {
-        err = cudaMemcpyAsync(d_dst, h_dst, bytes, cudaMemcpyHostToDevice, stream);
+        if (slot_h2d_pending_[slot_id] && slot_h2d_stream_[slot_id] != stream) {
+            if (!sync_pending_h2d_slot_(slot_id)) err = cudaErrorUnknown;
+        }
         if (err == cudaSuccess) {
-            slot_h2d_pending_[slot_id] = 1u;
+            err = cudaMemcpyAsync(d_dst, h_dst, bytes, cudaMemcpyHostToDevice, stream);
+            if (err == cudaSuccess) {
+                slot_h2d_pending_[slot_id] = 1u;
+                slot_h2d_stream_[slot_id] = stream;
+            }
         }
     } else {
         err = cudaMemcpyAsync(d_dst, tbl.data() + old_pages, bytes, cudaMemcpyHostToDevice, stream);
@@ -429,26 +424,24 @@ bool Ds41KvPool::prepare_fork_slots(
     }
 
     if (h_page_tables_ != nullptr) {
-        bool need_sync = false;
         for (int f = 0; f < num_forks; ++f) {
-            if (slot_h2d_pending_[fork_slots[f]]) {
-                need_sync = true;
-                break;
-            }
-        }
-        if (need_sync) {
-            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
-            std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+            if (!sync_pending_h2d_slot_(fork_slots[f])) return false;
         }
     }
 
-    const size_t carry_slot_elems = 3u * kHeadDim;
+    static_assert(kMaxForkBranches <= 4, "ForkPrepKernelPod supports up to 4 fork slots");
+    ForkPrepKernelPod prep_pod{};
+    prep_pod.num_forks = num_forks;
+    prep_pod.src_slot  = src_slot;
 
     for (int f = 0; f < num_forks; ++f) {
         const int fork_slot = fork_slots[f];
         const int j_star    = j_stars[f];
         const int flen      = resolved_lens[f];
         const int pos_s     = base_pos + j_star + 1;
+
+        prep_pod.fork_slots[f]     = fork_slot;
+        prep_pod.arm_even_pos_s[f] = (flen > 1) ? pos_s : -1;
 
         auto& fk = forks_[static_cast<size_t>(f)];
         fk = ForkSlotEntry{};
@@ -459,42 +452,6 @@ bool Ds41KvPool::prepare_fork_slots(
         fk.fork_len = flen;
         fk.shared_pages.fill(0);
         fk.cow_page_idx.fill(-1);
-
-        // Pass 17G Part 2: ZERO-COPY Historical SWA Ring!
-        // Eliminates the 2 x 5 MiB = 10 MiB D2D SWA ring copy: historical reads (< base_pos)
-        // read directly from `src_slot`'s ring via `d_slot_swa_src_[fork_slot] = src_slot`,
-        // while `rt_kv_win_ring_commit_kernel` writes ONLY the sibling's new token(s) to
-        // `fork_slot`'s ring (and `finish_fork_slots` copies the winning entries!).
-
-        // 1. Copy 2:1 odd-token carry state (sources 0, 1, 2)
-        if (cudaMemcpyAsync(
-                d_carry_ckv_ + static_cast<size_t>(fork_slot) * carry_slot_elems,
-                d_carry_ckv_ + static_cast<size_t>(src_slot)  * carry_slot_elems,
-                carry_slot_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-            cudaMemcpyAsync(
-                d_carry_cscore_ + static_cast<size_t>(fork_slot) * carry_slot_elems,
-                d_carry_cscore_ + static_cast<size_t>(src_slot)  * carry_slot_elems,
-                carry_slot_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-            cudaMemcpyAsync(
-                d_carry_pos_ + fork_slot * 3,
-                d_carry_pos_ + src_slot  * 3,
-                3 * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            if (num_active_forks_ > 0) (void)finish_fork_slots(src_slot, -1, stream);
-            return false;
-        }
-        // Pass 28A: When evaluating multi-token continuation (`flen > 1`), arm `d_slot_snap_base_[fork_slot]`
-        // so the already-running `rt_csa2_record_spec_even_kernel` captures every even position in
-        // `[pos_s .. pos_s + flen - 1]` for exact 0-ULP partial-continuation 2:1 carry commit!
-        if (flen > 1 && d_slot_snap_base_ != nullptr && d_spec_even_pos_ != nullptr) {
-            const int32_t ps_i32 = static_cast<int32_t>(pos_s);
-            if (cudaMemcpyAsync(d_slot_snap_base_ + fork_slot, &ps_i32, sizeof(int32_t),
-                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-                cudaMemsetAsync(d_spec_even_pos_ + static_cast<size_t>(fork_slot) * 3 * kMaxSpecEvenSlots,
-                                0xFF, 3 * kMaxSpecEvenSlots * sizeof(int32_t), stream) != cudaSuccess) {
-                if (num_active_forks_ > 0) (void)finish_fork_slots(src_slot, -1, stream);
-                return false;
-            }
-        }
 
         // 3. Build COW page tables: share read-only committed pages [0..sh), allocate fresh tail COW pages
         //    Register branch active before popping pages so any mid-loop failure cleanly releases ALL COW pages.
@@ -543,6 +500,7 @@ bool Ds41KvPool::prepare_fork_slots(
                     cpy_err = cudaMemcpyAsync(d_row, h_row, bytes, cudaMemcpyHostToDevice, stream);
                     if (cpy_err == cudaSuccess) {
                         slot_h2d_pending_[fork_slot] = 1u;
+                        slot_h2d_stream_[fork_slot] = stream;
                     }
                 } else {
                     cpy_err = cudaMemcpyAsync(d_row, dst_tbl.data(), bytes, cudaMemcpyHostToDevice, stream);
@@ -558,18 +516,19 @@ bool Ds41KvPool::prepare_fork_slots(
         slot_seq_len_[fork_slot] = pos_s;
     }
 
-    // Pass 17G Part 2: Publish 1-int per-slot SWA read-source mapping (e.g. 64 B async H2D vs 10 MiB D2D!)
-    if (h_slot_swa_src_ != nullptr && d_slot_swa_src_ != nullptr) {
+    // Fused 1-launch carry copy + multi-token fork snap arm + SWA read-source update across all forks.
+    if (h_slot_swa_src_ != nullptr) {
         ds41::p17g::apply_fork_slot_swa_src(h_slot_swa_src_, max_slots_, src_slot, num_forks, fork_slots);
-        if (cudaMemcpyAsync(d_slot_swa_src_, h_slot_swa_src_,
-                            static_cast<size_t>(max_slots_) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-            (void)finish_fork_slots(src_slot, -1, stream);
-            return false;
-        }
+    }
+    rt_kv_prepare_fork_meta_fused_kernel<<<num_forks, 256, 0, stream>>>(
+        prep_pod, d_carry_ckv_, d_carry_cscore_, d_carry_pos_,
+        d_slot_snap_base_, d_spec_even_pos_, d_slot_swa_src_);
+    if (cudaGetLastError() != cudaSuccess) {
+        (void)finish_fork_slots(src_slot, -1, stream);
+        return false;
     }
 
-    return cudaGetLastError() == cudaSuccess;
+    return true;
 }
 
 bool Ds41KvPool::prepare_fork_slot(int src_slot, int fork_slot, int base_pos, int j_star, cudaStream_t stream) {
@@ -662,11 +621,16 @@ bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t st
     // Always release ONLY each fork_slot's non-shared COW pages (NEVER double-free src_slot's shared pages!)
     int clear_fork_slots[kMaxForkBranches]{};
     const int clear_nf = num_active_forks_;
+    ForkClearKernelPod clear_pod{};
+    clear_pod.max_pages_per_slot = max_pages_per_slot_;
     for (int f = num_active_forks_ - 1; f >= 0; --f) {
         const auto& fk        = forks_[static_cast<size_t>(f)];
         const int   fork_slot = fk.dst_slot;
         clear_fork_slots[f]   = fork_slot;
         if (fork_slot < 0 || fork_slot >= max_slots_) continue;
+        const int pi = clear_pod.num_forks++;
+        clear_pod.fork_slots[pi] = fork_slot;
+        clear_pod.clear_snap_base[pi] = (fk.fork_len > 1) ? 1 : 0;
         for (int src = 0; src < kNumKvSources; ++src) {
             auto& tbl = host_page_tables_[fork_slot][src];
             const int sh = fk.shared_pages[src];
@@ -678,26 +642,19 @@ bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t st
             const int old_n = static_cast<int>(tbl.size());
             tbl.clear();
             slot_comp_len_[fork_slot][src] = 0;
-            if (old_n > 0) {
-                int32_t* d_row = d_page_tables_ + (fork_slot * kNumKvSources + src) * max_pages_per_slot_;
-                (void)cudaMemsetAsync(d_row, 0xFF, static_cast<size_t>(old_n) * sizeof(int32_t), stream);
-            }
-        }
-        (void)cudaMemsetAsync(d_carry_pos_ + fork_slot * 3, 0xFF, 3 * sizeof(int32_t), stream);
-        if (fk.fork_len > 1 && d_slot_snap_base_ != nullptr) {
-            (void)cudaMemsetAsync(d_slot_snap_base_ + fork_slot, 0xFF, sizeof(int32_t), stream);
+            clear_pod.old_n[pi][src] = old_n;
         }
         slot_seq_len_[fork_slot] = 0;
         slot_reset_epoch_[fork_slot] += 1ULL;
     }
 
-    if (h_slot_swa_src_ != nullptr && d_slot_swa_src_ != nullptr && clear_nf > 0) {
+    if (h_slot_swa_src_ != nullptr && clear_nf > 0) {
         ds41::p17g::clear_fork_slot_swa_src(h_slot_swa_src_, max_slots_, clear_nf, clear_fork_slots);
-        if (cudaMemcpyAsync(d_slot_swa_src_, h_slot_swa_src_,
-                            static_cast<size_t>(max_slots_) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-            ok = false;
-        }
+    }
+    if (clear_pod.num_forks > 0) {
+        static_assert(kNumKvSources == 4, "rt_kv_finish_fork_clear_fused_kernel assumes 4 KV sources");
+        rt_kv_finish_fork_clear_fused_kernel<<<clear_pod.num_forks, 256, 0, stream>>>(
+            clear_pod, d_page_tables_, d_carry_pos_, d_slot_snap_base_, d_slot_swa_src_);
     }
 
     num_active_forks_ = 0;
@@ -773,8 +730,7 @@ bool Ds41KvPool::share_prefix_pages(int dst_slot, int src_slot, int len) {
     }
     page_shares_.init(total_pages_);
     // Pending async table uploads of this pool must land before the synchronous copies below.
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
-    std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+    if (!sync_all_pending_h2d_(stream_)) return false;
     for (int src = 0; src < kNumKvSources; ++src) {
         const auto& stbl = host_page_tables_[src_slot][src];
         auto& dtbl = host_page_tables_[dst_slot][src];
@@ -820,8 +776,7 @@ bool Ds41KvPool::cow_shared_tail_pages_(int slot_id, cudaStream_t stream) {
         (void)page_shares_.release(old_pg); // refs > 0: the other holder keeps it
         const size_t row_off = static_cast<size_t>(slot_id * kNumKvSources + src) * max_pages_per_slot_ + idx;
         // Synchronous table update (rare: only after a truncation into a shared page).
-        if (cudaStreamSynchronize(s) != cudaSuccess) return false;
-        std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+        if (!sync_all_pending_h2d_(s)) return false;
         if (h_page_tables_ != nullptr) h_page_tables_[row_off] = new_pg;
         if (cudaMemcpy(d_page_tables_ + row_off, &new_pg, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
             return false;
@@ -860,8 +815,7 @@ bool Ds41KvPool::clone_prefix_pages(int dst_slot, int src_slot, int len, const i
     if (static_cast<int>(free_pages_.size()) < new_pages) return false;
     page_shares_.init(total_pages_);
     // Pending async table uploads of this pool must land before the synchronous copies below.
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
-    std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+    if (!sync_all_pending_h2d_(stream_)) return false;
     auto copy = [this](void* dst, const void* src_ptr, size_t bytes) {
         return cudaMemcpyAsync(dst, src_ptr, bytes, cudaMemcpyDeviceToDevice, stream_) == cudaSuccess;
     };
