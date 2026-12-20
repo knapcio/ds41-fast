@@ -15,6 +15,7 @@
 
 #include "ds41_fast.h"
 #include "ds41_block_verify.hpp"
+#include "ds41_c1_decode.hpp"
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_predraft_compact.hpp"

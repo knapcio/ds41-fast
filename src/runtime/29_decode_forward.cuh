@@ -318,6 +318,10 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "Ds41Tp4Runtime not initialized";
         return false;
     }
+    if (c1_moe_pdl_redasync_fatal_) {
+        if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+        return false;
+    }
     if (M <= 0 || M > cfg_.max_batch_tokens || !slot_ids || !positions || (!token_ids && !d_init_streams4)) {
         if (err_out) *err_out = "Invalid forward_tokens arguments";
         return false;
@@ -1145,6 +1149,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                                 cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
                                 cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
                                 cudaStreamCaptureStatus mhc_cap  = cudaStreamCaptureStatusNone;
+                                cudaStreamCaptureStatus w2_cap   = cudaStreamCaptureStatusNone;
                                 const cudaError_t main_cap_err = cudaStreamIsCapturing(stream_, &main_cap);
                                 const cudaError_t aux_cap_err  = (s_aux_ != nullptr)
                                     ? cudaStreamIsCapturing(s_aux_, &aux_cap)
@@ -1152,20 +1157,25 @@ bool Ds41Tp4Runtime::forward_tokens(
                                 const cudaError_t mhc_cap_err  = (s_mhc_ != nullptr)
                                     ? cudaStreamIsCapturing(s_mhc_, &mhc_cap)
                                     : cudaSuccess;
+                                const cudaError_t w2_cap_err   = (s_w2_ != nullptr)
+                                    ? cudaStreamIsCapturing(s_w2_, &w2_cap)
+                                    : cudaSuccess;
                                 if (main_cap_err != cudaSuccess || main_cap != cudaStreamCaptureStatusNone ||
                                     aux_cap_err  != cudaSuccess || aux_cap  != cudaStreamCaptureStatusNone ||
-                                    mhc_cap_err  != cudaSuccess || mhc_cap  != cudaStreamCaptureStatusNone) {
+                                    mhc_cap_err  != cudaSuccess || mhc_cap  != cudaStreamCaptureStatusNone ||
+                                    w2_cap_err   != cudaSuccess || w2_cap   != cudaStreamCaptureStatusNone) {
                                     // Fail closed: do not clear aux_stream_used_ or retry eagerly if
                                     // any stream is still capturing (or capture query failed).
                                     std::string msg = "CUDA Graph capture teardown left stream in capture state";
                                     if (!cap_err.empty()) { msg += " (body="; msg += cap_err; msg += ")"; }
                                     if (err_out) *err_out = msg;
                                     std::fprintf(stderr,
-                                        "[ds41_tp4] rank=%d %s (end=%s, main_cap=%d/%s, aux_cap=%d/%s, mhc_cap=%d/%s)\n",
+                                        "[ds41_tp4] rank=%d %s (end=%s, main_cap=%d/%s, aux_cap=%d/%s, mhc_cap=%d/%s, w2_cap=%d/%s)\n",
                                         weights_->rank(), msg.c_str(), cudaGetErrorString(cap_end),
                                         static_cast<int>(main_cap), cudaGetErrorString(main_cap_err),
                                         static_cast<int>(aux_cap), cudaGetErrorString(aux_cap_err),
-                                        static_cast<int>(mhc_cap), cudaGetErrorString(mhc_cap_err));
+                                        static_cast<int>(mhc_cap), cudaGetErrorString(mhc_cap_err),
+                                        static_cast<int>(w2_cap), cudaGetErrorString(w2_cap_err));
                                     return false;
                                 }
                                 if (aux_stream_used_ || aux_stream_drain_failed_) {

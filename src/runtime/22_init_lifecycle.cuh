@@ -705,6 +705,42 @@ bool Ds41Tp4Runtime::init(
                          req_shard_attn ? "off: DS41_MHC_BEHIND_AR=0" : "off");
         }
     }
+    // DS41_C1_MOE_PDL_REDASYNC (default 0): dedicated s_w2_ stream & per-layer
+    // programmatic/join events for C1 decode W1/W3 -> W2 overlap (Shared-W2 preserved on s_aux_).
+    if (ds41::decode_moe_lpt::c1_moe_pdl_redasync_enabled()) {
+#if CUDART_VERSION >= 12030
+        if (!check_cuda(cudaStreamCreateWithFlags(&s_w2_, cudaStreamNonBlocking),
+                        "cudaStreamCreateWithFlags s_w2", err_out)) {
+            destroy();
+            return false;
+        }
+        for (int l = 0; l < kNumLayers; ++l) {
+            if (!check_cuda(cudaEventCreateWithFlags(&ev_csr_ready_[static_cast<size_t>(l)], cudaEventDisableTiming),
+                            "cudaEventCreateWithFlags ev_csr_ready", err_out) ||
+                !check_cuda(cudaEventCreateWithFlags(&ev_w1w3_pdl_[static_cast<size_t>(l)], cudaEventDisableTiming),
+                            "cudaEventCreateWithFlags ev_w1w3_pdl", err_out) ||
+                !check_cuda(cudaEventCreateWithFlags(&ev_w2_done_[static_cast<size_t>(l)], cudaEventDisableTiming),
+                            "cudaEventCreateWithFlags ev_w2_done", err_out)) {
+                destroy();
+                return false;
+            }
+        }
+        if (!check_cuda(ds41::decode_moe_lpt::prepare_c1_pdl_redasync_kernels(),
+                        "prepare_c1_pdl_redasync_kernels", err_out)) {
+            destroy();
+            return false;
+        }
+        c1_moe_pdl_redasync_ = true;
+        c1_moe_pdl_redasync_fatal_ = false;
+        std::fprintf(stderr,
+            "[ds41_tp4] rank=%d DS41_C1_MOE_PDL_REDASYNC=1 (mid-K2 PDL + red.async C1 W1/W3 -> W2 overlap on s_w2_, Shared-W2 on s_aux_)\n",
+            weights_->rank());
+#else
+        if (err_out) *err_out = "DS41_C1_MOE_PDL_REDASYNC=1 requires CUDA >= 12.3 (cudaLaunchAttributeProgrammaticEvent)";
+        destroy();
+        return false;
+#endif
+    }
     // DS41_L2PF_WINDOWS (default 31; 0 = off): print the effective mask, whether the
     // wait-kernel prefetch is really armed (env AND the cluster installed the hint hook, i.e.
     // DS41_RING_WAIT_L2PF with the direct ring), and the attention-core budget after the clamp.
@@ -1725,10 +1761,12 @@ void Ds41Tp4Runtime::reset_w2_l2_pin_limit() noexcept {
 
 void Ds41Tp4Runtime::destroy() {
     reset_w2_l2_pin_limit();
-    if (s_mhc_)   (void)cudaStreamSynchronize(s_mhc_);
-    if (s_early_) (void)cudaStreamSynchronize(s_early_);
-    if (s_aux_)   (void)cudaStreamSynchronize(s_aux_);
-    if (stream_)  (void)cudaStreamSynchronize(stream_);
+    if (s_mhc_)       (void)cudaStreamSynchronize(s_mhc_);
+    if (s_early_)     (void)cudaStreamSynchronize(s_early_);
+    if (s_aux_)       (void)cudaStreamSynchronize(s_aux_);
+    if (s_w2_)        (void)cudaStreamSynchronize(s_w2_);
+    if (comm_stream_) (void)cudaStreamSynchronize(comm_stream_);
+    if (stream_)      (void)cudaStreamSynchronize(stream_);
     decode_graphs_.invalidate_all();
     invalidate_dspark_body_graphs();
     ds41_prefill_cublaslt_clear_stream(stream_);
@@ -2085,6 +2123,11 @@ void Ds41Tp4Runtime::destroy() {
     if (ev_mhc_shard_tx_done_) { cudaEventDestroy(ev_mhc_shard_tx_done_); ev_mhc_shard_tx_done_ = nullptr; }
     freep(d_mhc_shard_seq_);
     freep(d_mhc_shard_grp_ctr_);
+    for (int l = 0; l < kNumLayers; ++l) {
+        destroy_ev(ev_csr_ready_[static_cast<size_t>(l)]);
+        destroy_ev(ev_w1w3_pdl_[static_cast<size_t>(l)]);
+        destroy_ev(ev_w2_done_[static_cast<size_t>(l)]);
+    }
     if (z2b_bridge_) {
         z2b_bridge_->destroy();
         delete z2b_bridge_;
@@ -2119,6 +2162,9 @@ void Ds41Tp4Runtime::destroy() {
     mhc_side_err_        = cudaSuccess;
     mhc_side_err_what_   = nullptr;
     graph_node_prio_     = false;
+    if (s_w2_)   { (void)cudaStreamSynchronize(s_w2_);  cudaStreamDestroy(s_w2_);  s_w2_ = nullptr; }
+    c1_moe_pdl_redasync_ = false;
+    c1_moe_pdl_redasync_fatal_ = false;
     if (s_aux_)  { cudaStreamDestroy(s_aux_);  s_aux_ = nullptr; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     initialized_ = false;

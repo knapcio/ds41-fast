@@ -82,6 +82,10 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     float* d_pre_mix,
     std::string* err_out
 ) {
+    if (c1_moe_pdl_redasync_fatal_) {
+        if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+        return false;
+    }
     if (aux_stream_drain_failed_) {
         if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device entry")) return false;
     }

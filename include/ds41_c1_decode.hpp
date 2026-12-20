@@ -11,6 +11,10 @@ inline bool opt_in(const char* value) noexcept {
     return value && value[0] == '1' && value[1] == '\0';
 }
 
+inline constexpr uint64_t pdl_redasync_startup_tag(bool enabled) noexcept {
+    return enabled ? 0x50444C5245444131ULL : 0ULL; // "PDLREDA1"
+}
+
 inline bool default_on(const char* value) noexcept {
     if (!value || !*value) return true;
     return value[0] == '1' && value[1] == '\0';

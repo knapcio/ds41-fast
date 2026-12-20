@@ -2018,6 +2018,20 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             // The input event forks s_aux_. Only W2 consumes its result.
             // Keep the fused path when there is no auxiliary work to hide.
             const bool split = wide_sh && ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled();
+            if (c1_moe_pdl_redasync_fatal_) {
+                if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+                return false;
+            }
+            ds41::decode_moe_lpt::LptPdlRedAsyncCtx pdl_ra{};
+            if (split && c1_moe_pdl_redasync_ && s_w2_ != nullptr &&
+                ev_shared_done_ != nullptr && layer_id >= 0 && layer_id < kNumLayers) {
+                pdl_ra.s_w2         = s_w2_;
+                pdl_ra.ev_csr_ready = ev_csr_ready_[static_cast<size_t>(layer_id)];
+                pdl_ra.ev_sh_done   = ev_shared_done_;
+                pdl_ra.ev_w1w3_pdl  = ev_w1w3_pdl_[static_cast<size_t>(layer_id)];
+                pdl_ra.ev_w2_done   = ev_w2_done_[static_cast<size_t>(layer_id)];
+                pdl_ra.fatal_out    = &c1_moe_pdl_redasync_fatal_;
+            }
             if (!ds41::decode_moe_lpt::launch_decode_moe_lpt_ordered(
                 split, finish_shared,
                 d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_pair_slot_,
@@ -2032,7 +2046,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 /*d_shared_done_flag=*/nullptr,
                 ds41::decode_moe_lpt::prompt_mode(extend_lpt,
                     ds41::decode_moe_lpt::decode_moe_lpt_fused_mode_env_default()),
-                lpt_dmr_sink, -1, -1, -1, c1_opts)) return false;
+                lpt_dmr_sink, -1, -1, -1, c1_opts, pdl_ra)) {
+                if (c1_moe_pdl_redasync_fatal_) {
+                    decode_graphs_.invalidate_all();
+                }
+                if (err_out && err_out->empty()) *err_out = "launch_decode_moe_lpt_ordered failed";
+                return false;
+            }
             // Keep the shared join and both projections together in the fused interval.
             if (op_prof_) prof_end(op_prof_->moe_combine_ms);
         } else {

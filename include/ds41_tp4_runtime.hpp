@@ -1386,6 +1386,7 @@ public:
     bool has_dspark() const noexcept { return initialized_ && weights_ && weights_->has_dspark(); }
     bool hfd_enabled() const noexcept { return hfd_bank_ != nullptr && hfd_cfg_.enabled; }
     bool pb_cert_ready() const noexcept { return pb_cert_ready_; }
+    bool c1_moe_pdl_redasync_enabled() const noexcept { return c1_moe_pdl_redasync_; }
     bool reset_hfd_slot(int32_t slot_id);
     bool prime_hfd_slot(int32_t slot_id, const int32_t* h_prompt_tokens, int32_t num_tokens);
     bool has_causal_refiner() const noexcept {
@@ -2500,6 +2501,14 @@ private:
         return 0ull;
 #endif
     }
+    // DS41_C1_MOE_PDL_REDASYNC: dedicated W2 overlap stream and per-layer
+    // CSR/programmatic/join events for C1 decode W1/W3 -> W2 overlap (default off).
+    bool                                c1_moe_pdl_redasync_ = false;
+    bool                                c1_moe_pdl_redasync_fatal_ = false;
+    cudaStream_t                        s_w2_ = nullptr;
+    std::array<cudaEvent_t, kNumLayers> ev_csr_ready_{};
+    std::array<cudaEvent_t, kNumLayers> ev_w1w3_pdl_{};
+    std::array<cudaEvent_t, kNumLayers> ev_w2_done_{};
     // DS41_EARLY_WORK: its own stream, so nothing queues behind the aux or mHC work.
     unsigned                early_mask_ = 0u;
     unsigned                early_init_mask_ = 0u;
