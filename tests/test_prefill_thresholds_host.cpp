@@ -39,9 +39,12 @@ namespace fs = std::filesystem;
     } while (0)
 
 // The class minimum covers every switch between kernels that have their own GEMM or rounding code.
+// Ping-pong vs single-batch share the same bits from kKernelClassMinRows (4096) on, and
+// prefix_resume_dispatch_thresholds() clamps pp_min_m to min(pingpong_min_rows(), kKernelClassMinRows).
 static_assert(pr::kKernelClassMinRows >= ds41::prefill_moe_tma::kMoeTmaW1W3MinMAuto);
 static_assert(pr::kKernelClassMinRows >= ds41::prefill_w1w3_p24d::kW1W3P24dMinMAuto);
-static_assert(pr::kKernelClassMinRows >= ds41::pingpong::kAutoPingPongMinTokens);
+static_assert(pr::kKernelClassMinRows >= ds41::pingpong::kMinPingPongChunkTokens);
+static_assert(ds41::pingpong::kAutoPingPongMinTokens == ds41::pingpong::kGlpPingPongMinTokens);
 static_assert(pr::DispatchThresholds{}.kernel_min_m == pr::kKernelClassMinRows);
 
 static const char* kInventory = "tests/prefill_thresholds.txt";

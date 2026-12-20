@@ -138,7 +138,7 @@ int main() {
     assert(ds41::c1::default_on(std::getenv("DS41_C1_P43D")) == true);
     assert(ds41::ced_w2_p24b::env_p42d_fuse_shared() == true);
     assert(ds41::ced_w2_p24b::env_ced_w2_p24b_min_m() == 320);
-    assert(ds41::ced_w2_p24b::env_m1_p24b() == true);
+    assert(ds41::ced_w2_p24b::env_m1_p24b() == false);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_p43a() == true);
     assert(ds41::p37b::reuse_w2_weights() == true);
     assert(ds41::engram_dpf::draft_forks_enabled(std::getenv("DS41_ENGRAM_DRAFT_PREFETCH_FORKS")) == true);
@@ -212,8 +212,8 @@ int main() {
     assert(ds41::ced_w2_p24b::env_p42d_fuse_shared() == false);
     setenv("DS41_CED_W2_P24B_MIN_M", "577", 1);
     assert(ds41::ced_w2_p24b::env_ced_w2_p24b_min_m() == 577);
-    setenv("DS41_PP_M1_P24B", "0", 1);
-    assert(ds41::ced_w2_p24b::env_m1_p24b() == false);
+    setenv("DS41_PP_M1_P24B", "1", 1);
+    assert(ds41::ced_w2_p24b::env_m1_p24b() == true);
     setenv("DS41_ENGRAM_PRIO_L1", "1", 1);
     assert(ds41::engram::engram_prio_l1_mode_from_env() == 1);
     setenv("DS41_PREFILL_HYBRID_16K_W1W3", "0", 1);

@@ -218,6 +218,7 @@
 1 ds41_prefill_cqsp64_enc.cuh: M_sp < 256
 1 ds41_prefill_cqsp64_enc.cuh: M_sp >= 2048
 1 ds41_prefill_cqsp64_enc.cuh: kCqsp64KvPageTokens = 64
+2 ds41_prefill_cqsp64_enc.cuh: kMaxE4m3Bf2 = 0
 1 ds41_prefill_ldmatrix_moe.cuh: M <= 4096
 1 ds41_prefill_mhc_direct_ag.cuh: M >= 3072
 1 ds41_prefill_mhc_direct_ag.cuh: Mb <= 8192
@@ -236,7 +237,7 @@
 1 ds41_prefill_paired_32k.hpp: kMaxPairedTokens = 2
 1 ds41_prefill_pingpong.hpp: M < min_tokens
 2 ds41_prefill_pingpong.hpp: M >= 16
-1 ds41_prefill_pingpong.hpp: kAutoPingPongMinTokens = 3584
+1 ds41_prefill_pingpong.hpp: kAutoPingPongMinTokens = 7168
 1 ds41_prefill_pingpong.hpp: kGlpPingPongMinTokens = 7168
 1 ds41_prefill_pingpong.hpp: kHybrid16kMinTokens = 8193
 1 ds41_prefill_pingpong.hpp: kMaxSmReserveComm = 16

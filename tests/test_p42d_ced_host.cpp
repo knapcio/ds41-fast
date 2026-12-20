@@ -68,7 +68,7 @@ void policy() {
 
 void mode1() {
     unsetenv("DS41_PP_M1_P24B");
-    assert(env_m1_p24b());
+    assert(!env_m1_p24b());
     setenv("DS41_PP_M1_P24B", "0", 1);
     assert(!env_m1_p24b());
     setenv("DS41_PP_M1_P24B", "1", 1);
