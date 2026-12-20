@@ -24,8 +24,9 @@ uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
     h = (h ^ ds41::prefill_w1w3_p24d::env_w1w3_p43a()) * 1099511628211ULL;
     h = ds41::prefill_p24a::fold_w2_decoupled_tx_startup_digest(
         h, ds41::prefill_p24a::env_w2_decoupled_tx_mode());
-    return startup_digest(h, env_ced_w2_p24b(), env_ced_w2_p24b_min_m(), env_ced_w2_p24b_max_m(),
-                          cyclic4_ced::env_prefill_moe_p13c_max_m(), env_m1_p24b(), env_pp_fuse_p43b());
+    h = startup_digest(h, env_ced_w2_p24b(), env_ced_w2_p24b_min_m(), env_ced_w2_p24b_max_m(),
+                       cyclic4_ced::env_prefill_moe_p13c_max_m(), env_m1_p24b(), env_pp_fuse_p43b());
+    return ds41::scratch_arena::mix_startup_digest(h, ds41::scratch_arena::env_pf_scratch());
 }
 
 bool Ds41Tp4Runtime::init(
@@ -266,8 +267,6 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_mhc_sq_h4_8_, static_cast<size_t>(8 * 8) * sizeof(double), "d_mhc_sq_h4_8") ||
         !alloc_z(&d_mhc_sq_x_8_, static_cast<size_t>(8 * 8) * sizeof(double), "d_mhc_sq_x_8") ||
         !alloc_z(&d_pdl_epilogue_scratch_, sizeof(ds41::pdl_epilogue::PdlEpilogueScratch), "d_pdl_epilogue_scratch") ||
-        !alloc_z(&d_flash_split_o_, static_cast<size_t>(std::max(512, std::min(max_M, 384) * 3)) * H_local * kHeadDim * sizeof(float), "d_flash_split_o") ||
-        !alloc_z(&d_flash_split_ml_, static_cast<size_t>(std::max(512, std::min(max_M, 384) * 3)) * H_local * 2 * sizeof(float), "d_flash_split_ml") ||
         !alloc_z(&d_idx_split_val_, static_cast<size_t>(48) * 48 * kIndexTopK * sizeof(float), "d_idx_split_val") ||
         !alloc_z(&d_idx_split_idx_, 2u * ds41::longctx::cand::plane_words * sizeof(int32_t), "d_idx_split_idx") ||
         !alloc_z(&d_idx_split_cnt_, static_cast<size_t>(48) * 48 * sizeof(int32_t), "d_idx_split_cnt") ||
@@ -277,18 +276,7 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_sub_out_band_bf16_, static_cast<size_t>((max_M + 3) / 4) * H * sizeof(__nv_bfloat16), "d_sub_out_band_bf16") ||
         !alloc_z(&d_act_fp8_, static_cast<size_t>(max_m_pad4) * std::max(8192, H_local * kHeadDim), "d_act_fp8") ||
         !alloc_z(&d_act_scale_, static_cast<size_t>(max_m_pad4) * (std::max(8192, H_local * kHeadDim) / 32), "d_act_scale") ||
-        !alloc_z(&d_qr_, static_cast<size_t>(max_m_pad4) * kQLoraRank * sizeof(__nv_bfloat16), "d_qr") ||
-        !alloc_z(&d_q_local_, static_cast<size_t>(max_m_pad4) * H_local * kHeadDim * sizeof(__nv_bfloat16), "d_q_local") ||
-        !alloc_z(&d_kv_win_cur_, static_cast<size_t>(max_m_pad4) * kHeadDim * sizeof(__nv_bfloat16), "d_kv_win_cur") ||
-        !alloc_z(&d_o_local_, static_cast<size_t>(max_m_pad4) * H_local * kHeadDim * sizeof(__nv_bfloat16), "d_o_local") ||
-        !alloc_z(&d_o_mid_local_, static_cast<size_t>(max_m_pad4) * o_mid_local_dim * sizeof(__nv_bfloat16), "d_o_mid_local") ||
-        !alloc_z(&d_comp_ckv_, static_cast<size_t>(((max_M + 3) / 4) * 4) * kHeadDim * sizeof(float), "d_comp_ckv") ||
-        !alloc_z(&d_comp_cscore_, static_cast<size_t>(((max_M + 3) / 4) * 4) * kHeadDim * sizeof(float), "d_comp_cscore") ||
-        !alloc_z(&d_comp_latent_, static_cast<size_t>(((max_M + 3) / 4) * 4) * kHeadDim * sizeof(__nv_bfloat16), "d_comp_latent") ||
         !alloc_z(&d_fork_meta_, sizeof(ForkMetaDev), "d_fork_meta") ||
-        !alloc_z(&d_iq_, static_cast<size_t>(max_m_pad4) * kIndexHeads * kIndexHeadDim * sizeof(__nv_bfloat16), "d_iq") ||
-        !alloc_z(&d_iq_packed_, static_cast<size_t>(max_M) * sizeof(ds41::longctx::PackedIndexQuery), "d_iq_packed") ||
-        !alloc_z(&d_iw_, static_cast<size_t>(max_M) * kIndexHeads * sizeof(float), "d_iw") ||
         !alloc_z(&d_comp_topk_, static_cast<size_t>(max_m_pad4) * kIndexTopK * sizeof(int32_t), "d_comp_topk") ||
         !alloc_z(&d_comp_topk_n_, static_cast<size_t>(max_m_pad4) * sizeof(int32_t), "d_comp_topk_n") ||
         !alloc_z(&d_cand_blocks_, static_cast<size_t>(max_m_pad4) * kCandidateTopKBlocks * sizeof(int32_t), "d_cand_blocks") ||
@@ -309,10 +297,6 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_tok_to_pairs_, static_cast<size_t>(max_pairs) * sizeof(int32_t), "d_tok_to_pairs") ||
         !alloc_z(&d_pair_slot_, static_cast<size_t>(max_pairs) * sizeof(uint8_t), "d_pair_slot") ||
         !alloc_z(&d_num_active_, sizeof(int32_t), "d_num_active") ||
-        !alloc_z(&d_moe_act_fp8_, static_cast<size_t>(max_pairs) * inter_rank, "d_moe_act_fp8") ||
-        !alloc_z(&d_moe_act_sc_, static_cast<size_t>(max_pairs) * (inter_rank / 32), "d_moe_act_sc") ||
-        !alloc_z(&d_moe_pair_out_, static_cast<size_t>((inter_rank == 576 && (H % 256) == 0) ? std::max<size_t>(std::min(max_M, 128) * kTopK, static_cast<size_t>(cfg_.max_slots) * kMaxSpecK * 4) : max_pairs) * H * sizeof(float), "d_moe_pair_out") ||
-        !alloc_z(&d_moe_out_band_, static_cast<size_t>(max_M) * 1024 * sizeof(float), "d_moe_out_band") ||
         !alloc_z(&d_moe_ticket_, std::max(static_cast<size_t>(max_M) * 20u, static_cast<size_t>(std::min(max_M, p13c_ticket_max_m)) * static_cast<size_t>((H + 63) / 64)) * sizeof(uint32_t), "d_moe_ticket") ||
         !alloc_z(&d_moe_work_ctr_, 64 * sizeof(uint32_t), "d_moe_work_ctr") ||
         !alloc_z(&d_moe_lpt_state_, ds41::decode_moe_lpt::kLptStateU32Count * sizeof(uint32_t), "d_moe_lpt_state") ||
@@ -326,15 +310,11 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_moe_dense_tile_ei_, static_cast<size_t>(4096) * sizeof(int32_t), "d_moe_dense_tile_ei") ||
         !alloc_z(&d_moe_dense_tile_moff_, static_cast<size_t>(4096) * sizeof(int32_t), "d_moe_dense_tile_moff") ||
         !alloc_z(&d_moe_num_dense_tiles_, sizeof(int32_t), "d_moe_num_dense_tiles") ||
-        !alloc_z(&d_shared_gate_, static_cast<size_t>(max_M) * shared_inter_max * sizeof(float), "d_shared_gate") ||
-        !alloc_z(&d_shared_up_, static_cast<size_t>(max_M) * shared_inter_max * sizeof(float), "d_shared_up") ||
-        !alloc_z(&d_shared_act_, static_cast<size_t>(max_M) * shared_inter_max * sizeof(__nv_bfloat16), "d_shared_act") ||
         !alloc_z(&d_shared_act_fp8_, static_cast<size_t>(max_M) * shared_inter_max, "d_shared_act_fp8") ||
         !alloc_z(&d_shared_act_sc_, static_cast<size_t>(max_M) * (shared_inter_max / 32), "d_shared_act_sc") ||
         !alloc_z(&d_sh_p12_scratch_, static_cast<size_t>(2 * 128) * shared_inter_max * sizeof(float), "d_sh_p12_scratch") ||
         !alloc_z(&d_sh_p12_ctr_, static_cast<size_t>(4 * std::max(1, shared_inter_max / 32)) * sizeof(uint32_t), "d_sh_p12_ctr") ||
         !alloc_z(&d_wormhole_wave_sync_, sizeof(ds41::wormhole::WormholeSharedWaveSync), "d_wormhole_wave_sync") ||
-        !alloc_z(&d_shared_out_, static_cast<size_t>(max_m_pad4) * H * sizeof(float), "d_shared_out") ||
         !alloc_z(&d_logits_local_, static_cast<size_t>(logits_buf_rows_) * head_rows * sizeof(float), "d_logits_local") ||
         !alloc_z(&d_cert_x_norms_, static_cast<size_t>(64) * sizeof(float), "d_cert_x_norms") ||
         !alloc_z(&d_cert_coarse_, std::max<size_t>(static_cast<size_t>(64) * head_rows, static_cast<size_t>(64) * 48u * 2u) * sizeof(double), "d_cert_coarse") ||
@@ -533,7 +513,6 @@ bool Ds41Tp4Runtime::init(
     const int eng_graph_rows = std::min(max_M, kDecodeGraphMaxM);
     if (!alloc_z(&d_engram_rows_, static_cast<size_t>(eng_chunk) * kEngramFlatDim * sizeof(__nv_bfloat16), "d_engram_rows") ||
         !alloc_z(&d_engram_rows_l14_, static_cast<size_t>(eng_graph_rows) * kEngramFlatDim * sizeof(__nv_bfloat16), "d_engram_rows_l14") ||
-        !alloc_z(&d_engram_kv_, static_cast<size_t>(eng_chunk) * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv") ||
         !alloc_z(&d_engram_dedup_src_, static_cast<size_t>(eng_chunk) * sizeof(int32_t), "d_engram_dedup_src") ||
         !alloc_z(&d_engram_dedup_map_, static_cast<size_t>(eng_chunk) * sizeof(int32_t), "d_engram_dedup_map") ||
         !alloc_z(&d_comp_pair_even_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_comp_pair_even") ||
@@ -557,6 +536,7 @@ bool Ds41Tp4Runtime::init(
     }
 
     // Pass 13A: Long-Context MXFP4 Radix Indexer Workspace + Pre-Resolved Physical Row Scratch
+    // Self-zeroing histograms/counters (d_lctx_hist0/1_, d_lctx_out/piv_cnt_) stay outside the arena.
     topk_phys_cap_ = std::min(max_M, 384);
     topk_phys_resolved_src_ = -1;
     cqsp64_phys_resolved_src_ = -1;
@@ -568,16 +548,140 @@ bool Ds41Tp4Runtime::init(
     lctx_ws_max_m_ = (lctx_ws_max_c_len_ > 131072) ? 16 : 32;
     if (lctx_ws_max_m_ > max_M) lctx_ws_max_m_ = max_M;
     if (!alloc_z(&d_topk_phys_, static_cast<size_t>(topk_phys_cap_) * kIndexTopK * sizeof(int32_t), "d_topk_phys") ||
-        !alloc_z(&d_lctx_ord_scores_, static_cast<size_t>(lctx_ws_max_m_) * lctx_ws_max_c_len_ * sizeof(uint32_t), "d_lctx_ord_scores") ||
         !alloc_z(&d_lctx_hist0_, static_cast<size_t>(lctx_ws_max_m_) * ds41::longctx::kLctxRadixBins0 * sizeof(uint32_t), "d_lctx_hist0") ||
         !alloc_z(&d_lctx_hist1_, static_cast<size_t>(lctx_ws_max_m_) * ds41::longctx::kLctxRadixBins1 * sizeof(uint32_t), "d_lctx_hist1") ||
         !alloc_z(&d_lctx_piv_ord_, static_cast<size_t>(lctx_ws_max_m_) * ds41::longctx::kLctxMaxPivCand * sizeof(uint32_t), "d_lctx_piv_ord") ||
         !alloc_z(&d_lctx_piv_idx_, static_cast<size_t>(lctx_ws_max_m_) * ds41::longctx::kLctxMaxPivCand * sizeof(int32_t), "d_lctx_piv_idx") ||
         !alloc_z(&d_lctx_out_cnt_, static_cast<size_t>(lctx_ws_max_m_) * sizeof(int32_t), "d_lctx_out_cnt") ||
-        !alloc_z(&d_lctx_piv_cnt_, static_cast<size_t>(lctx_ws_max_m_) * sizeof(int32_t), "d_lctx_piv_cnt") ||
-        !alloc_z(&d_lctx_blk_max_, static_cast<size_t>(lctx_ws_max_m_) * (lctx_ws_max_c_len_ / kCandidateBlockSize) * sizeof(uint32_t), "d_lctx_blk_max")) {
+        !alloc_z(&d_lctx_piv_cnt_, static_cast<size_t>(lctx_ws_max_m_) * sizeof(int32_t), "d_lctx_piv_cnt")) {
         destroy();
         return false;
+    }
+
+    // Typed two-pass 4-phase prefill scratch arena (`DS41_PF_SCRATCH`, default 0).
+    // When enabled, aliases 24 disjoint-phase scratch buffers into one 256B-aligned
+    // backing allocation (~1.15 GiB/rank saved at max_batch_tokens=16384); when disabled,
+    // delegates directly to per-buffer `alloc_z` (identical to v0.8.0).
+    {
+        namespace sa = ds41::scratch_arena;
+        const char* scr_env = std::getenv("DS41_PF_SCRATCH");
+        const bool scr_rec = sa::pf_scratch_value_recognised(scr_env);
+        if (!scr_rec) {
+            std::fprintf(stderr,
+                         "[ds41_tp4] rank=%d WARNING: DS41_PF_SCRATCH='%s' not recognised "
+                         "(expected 0 or 1; unset = 0); scratch arena off\n",
+                         weights_->rank(), scr_env);
+        }
+        pf_scratch_enabled_ = scr_rec && sa::parse_pf_scratch_env(scr_env);
+
+        sa::RuntimeScratchDims sdims{};
+        sdims.max_m            = static_cast<size_t>(max_M);
+        sdims.max_m_pad4       = static_cast<size_t>(max_m_pad4);
+        sdims.max_pairs        = static_cast<size_t>(max_pairs);
+        sdims.hidden_size      = static_cast<size_t>(H);
+        sdims.heads_local      = static_cast<size_t>(H_local);
+        sdims.head_dim         = static_cast<size_t>(kHeadDim);
+        sdims.q_lora_rank      = static_cast<size_t>(kQLoraRank);
+        sdims.o_mid_local_dim  = static_cast<size_t>(o_mid_local_dim);
+        sdims.idx_heads        = static_cast<size_t>(kIndexHeads);
+        sdims.idx_head_dim     = static_cast<size_t>(kIndexHeadDim);
+        sdims.lctx_max_m       = static_cast<size_t>(lctx_ws_max_m_);
+        sdims.lctx_max_c_len   = static_cast<size_t>(lctx_ws_max_c_len_);
+        sdims.cand_block_size  = static_cast<size_t>(kCandidateBlockSize);
+        sdims.flash_split_rows = static_cast<size_t>(std::max(512, std::min(max_M, 384) * 3));
+        sdims.eng_chunk        = static_cast<size_t>(eng_chunk);
+        sdims.eng_kv_out_dim   = static_cast<size_t>(kEngramKvOutDim);
+        sdims.inter_rank       = static_cast<size_t>(inter_rank);
+        sdims.shared_inter_max = static_cast<size_t>(shared_inter_max);
+        sdims.moe_pair_out_rows = (inter_rank == 576 && (H % 256) == 0)
+            ? std::max<size_t>(static_cast<size_t>(std::min(max_M, 128)) * kTopK,
+                               static_cast<size_t>(cfg_.max_slots) * kMaxSpecK * 4u)
+            : static_cast<size_t>(max_pairs);
+
+        sa::RuntimeScratchPtrs<__nv_bfloat16, ds41::longctx::PackedIndexQuery> sptrs{};
+        sa::ScratchArena arena{};
+        size_t c4_ded_bytes = 0u;
+        if (pf_scratch_enabled_) {
+            if (!sa::bind_runtime_scratch_arena(arena, sdims, sptrs, alloc_z) || arena.peak == 0u) {
+                if (err_out) *err_out = "ScratchArena Pass-0 layout sizing failed";
+                destroy();
+                return false;
+            }
+            // Dedicated persistent storage for cross-layer Cyclic-4 CQSP-64 local top-k
+            // so Phase 4 MoE aliasing d_o_local_ cannot clobber retained top-k across layers.
+            if (!alloc_z(&d_c4_local_topk_, static_cast<size_t>(c4_cand_sp_cap_) * kIndexTopK * sizeof(int32_t), "d_c4_local_topk") ||
+                !alloc_z(&d_c4_local_topk_n_, static_cast<size_t>(c4_cand_sp_cap_) * sizeof(int32_t), "d_c4_local_topk_n") ||
+                !alloc_z(&d_pf_scratch_arena_, arena.peak, "d_pf_scratch_arena")) {
+                destroy();
+                return false;
+            }
+            c4_ded_bytes = sa::c4_local_topk_bytes(static_cast<size_t>(max_M));
+            pf_scratch_arena_bytes_ = arena.peak;
+            pf_scratch_saved_bytes_ = (arena.saved_bytes() > c4_ded_bytes)
+                ? (arena.saved_bytes() - c4_ded_bytes) : 0u;
+        }
+        // Allocate d_moe_act_fp8_ and d_moe_act_sc_ independently outside ScratchArena so
+        // paired-32K (28b) can safely swap them to 2x slabs via cudaFree without interior frees.
+        if (!alloc_z(&d_moe_act_fp8_, static_cast<size_t>(max_pairs) * static_cast<size_t>(inter_rank), "d_moe_act_fp8") ||
+            !alloc_z(&d_moe_act_sc_, static_cast<size_t>(max_pairs) * static_cast<size_t>(inter_rank / 32), "d_moe_act_sc")) {
+            destroy();
+            return false;
+        }
+        if (!arena.begin_bind(d_pf_scratch_arena_) ||
+            !sa::bind_runtime_scratch_arena(arena, sdims, sptrs, alloc_z)) {
+            if (err_out && err_out->empty()) *err_out = "ScratchArena Pass-1 binding failed";
+            // If arena disabled, copy any partially allocated pointers before destroy() frees them.
+            if (!d_pf_scratch_arena_) {
+                d_q_local_ = sptrs.q_local; d_o_local_ = sptrs.o_local; d_o_mid_local_ = sptrs.o_mid_local;
+                d_qr_ = sptrs.qr; d_kv_win_cur_ = sptrs.kv_win_cur;
+                d_comp_ckv_ = sptrs.comp_ckv; d_comp_cscore_ = sptrs.comp_cscore; d_comp_latent_ = sptrs.comp_latent;
+                d_iq_ = sptrs.iq; d_iq_packed_ = sptrs.iq_packed; d_iw_ = sptrs.iw;
+                d_lctx_ord_scores_ = sptrs.lctx_ord; d_lctx_blk_max_ = sptrs.lctx_blk_max;
+                d_flash_split_o_ = sptrs.flash_split_o; d_flash_split_ml_ = sptrs.flash_split_ml;
+                d_engram_kv_ = sptrs.engram_kv;
+                d_shared_gate_ = sptrs.shared_gate; d_shared_act_ = sptrs.shared_act;
+                d_shared_out_ = sptrs.shared_out; d_shared_up_ = sptrs.shared_up;
+                d_moe_pair_out_ = sptrs.moe_pair_out; d_moe_out_band_ = sptrs.moe_out_band;
+            }
+            destroy();
+            return false;
+        }
+        d_q_local_         = sptrs.q_local;
+        d_o_local_         = sptrs.o_local;
+        d_o_mid_local_     = sptrs.o_mid_local;
+        d_qr_              = sptrs.qr;
+        d_kv_win_cur_      = sptrs.kv_win_cur;
+        d_comp_ckv_        = sptrs.comp_ckv;
+        d_comp_cscore_     = sptrs.comp_cscore;
+        d_comp_latent_     = sptrs.comp_latent;
+        d_iq_              = sptrs.iq;
+        d_iq_packed_       = sptrs.iq_packed;
+        d_iw_              = sptrs.iw;
+        d_lctx_ord_scores_ = sptrs.lctx_ord;
+        d_lctx_blk_max_    = sptrs.lctx_blk_max;
+        d_flash_split_o_   = sptrs.flash_split_o;
+        d_flash_split_ml_  = sptrs.flash_split_ml;
+        d_engram_kv_       = sptrs.engram_kv;
+        d_shared_gate_     = sptrs.shared_gate;
+        d_shared_act_      = sptrs.shared_act;
+        d_shared_out_      = sptrs.shared_out;
+        d_shared_up_       = sptrs.shared_up;
+        d_moe_pair_out_    = sptrs.moe_pair_out;
+        d_moe_out_band_    = sptrs.moe_out_band;
+
+        if (pf_scratch_enabled_) {
+            std::fprintf(stderr,
+                         "[ds41_tp4] rank=%d DS41_PF_SCRATCH=1 (arena %.2f MiB, c4_topk %.2f MiB, separate %.2f MiB, net_saved %.2f MiB for max_M=%d)\n",
+                         weights_->rank(),
+                         static_cast<double>(arena.peak) / (1024.0 * 1024.0),
+                         static_cast<double>(c4_ded_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(arena.separate) / (1024.0 * 1024.0),
+                         static_cast<double>(pf_scratch_saved_bytes_) / (1024.0 * 1024.0),
+                         max_M);
+        } else {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PF_SCRATCH=0 (separate scratch allocations)\n",
+                         weights_->rank());
+        }
     }
     // Pass 16E: Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~155-310 KiB)
     csa2_cert_max_pages_ = ((std::max(kv_pool_.max_pages_per_slot(), 64) + 63) & ~63);
@@ -1821,6 +1925,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_slot_ids_); freep(d_token_ids_); freep(d_positions_);
     freep(d_c4_slot_sp_); freep(d_c4_pos_sp_);
     freep(d_c4_cblk_sp_); freep(d_c4_ccnt_sp_);
+    freep(d_c4_local_topk_); freep(d_c4_local_topk_n_);
     c4_cand_sp_cap_ = 0;
     inline_win_p0_ = -1;
     freep(d_batch_win_prev_); freep(d_slot_base_pos_);
@@ -1834,14 +1939,21 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_mhc_sq_part_); freep(d_mhc_inv_rms_); freep(d_mhc_barrier_);
     freep(d_mhc_x_raw_tmp_); freep(d_mhc_sq_h4_8_); freep(d_mhc_sq_x_8_);
     freep(d_pdl_epilogue_scratch_);
-    freep(d_flash_split_o_); freep(d_flash_split_ml_);
+    auto free_arena_member = [&](auto*& p) {
+        if (p) {
+            if (!d_pf_scratch_arena_) cudaFree(p);
+            p = nullptr;
+        }
+    };
+    free_arena_member(d_flash_split_o_); free_arena_member(d_flash_split_ml_);
     freep(d_idx_split_val_); freep(d_idx_split_idx_); freep(d_idx_split_cnt_);
     freep(d_x_norm_); freep(d_sub_out_);
     freep(d_sub_out_bf16_); freep(d_sub_out_band_bf16_);
     freep(d_act_fp8_); freep(d_act_scale_);
-    freep(d_qr_); freep(d_q_local_); freep(d_kv_win_cur_); freep(d_o_local_); freep(d_o_mid_local_);
-    freep(d_comp_ckv_); freep(d_comp_cscore_); freep(d_comp_latent_);
-    freep(d_iq_); freep(d_iq_packed_); freep(d_iw_);
+    free_arena_member(d_qr_); free_arena_member(d_q_local_); free_arena_member(d_kv_win_cur_);
+    free_arena_member(d_o_local_); free_arena_member(d_o_mid_local_);
+    free_arena_member(d_comp_ckv_); free_arena_member(d_comp_cscore_); free_arena_member(d_comp_latent_);
+    free_arena_member(d_iq_); free_arena_member(d_iq_packed_); free_arena_member(d_iw_);
     freep(d_comp_topk_); freep(d_comp_topk_n_);
     freep(d_topk_phys_);
     topk_phys_cap_ = 0;
@@ -1852,9 +1964,9 @@ void Ds41Tp4Runtime::destroy() {
     p15k_phys_topk_ptr_ = nullptr;
     p15k_phys_resolved_src_ = -1;
     cqsp64_phys_resolved_m_sp_ = 0;
-    freep(d_lctx_ord_scores_); freep(d_lctx_hist0_); freep(d_lctx_hist1_);
+    free_arena_member(d_lctx_ord_scores_); freep(d_lctx_hist0_); freep(d_lctx_hist1_);
     freep(d_lctx_piv_ord_); freep(d_lctx_piv_idx_);
-    freep(d_lctx_out_cnt_); freep(d_lctx_piv_cnt_); freep(d_lctx_blk_max_);
+    freep(d_lctx_out_cnt_); freep(d_lctx_piv_cnt_); free_arena_member(d_lctx_blk_max_);
     lctx_ws_max_m_ = 0; lctx_ws_max_c_len_ = 0;
     freep(d_csa2_super_c_); freep(d_csa2_r_lo_); freep(d_csa2_r_hi_);
     csa2_cert_max_pages_ = 0;
@@ -1871,19 +1983,23 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_cert_router_cand_eids_); freep(d_cert_router_cand_cnt_); freep(d_cert_router_arrive_);
     freep(d_active_exp_); freep(d_expert_offs_); freep(d_expert_mid_); freep(d_expert_rows_);
     freep(d_pair_rw_); freep(d_tok_to_pairs_); freep(d_pair_slot_); freep(d_num_active_);
-    freep(d_moe_act_fp8_); freep(d_moe_act_sc_); freep(d_moe_pair_out_);
-    freep(d_moe_out_band_); freep(d_moe_ticket_); freep(d_moe_work_ctr_); freep(d_moe_lpt_state_);
+    freep(d_moe_act_fp8_); freep(d_moe_act_sc_); free_arena_member(d_moe_pair_out_);
+    free_arena_member(d_moe_out_band_); freep(d_moe_ticket_); freep(d_moe_work_ctr_); freep(d_moe_lpt_state_);
     freep(d_moe_tile_ei_); freep(d_moe_tile_moff_); freep(d_moe_num_tiles_);
     freep(d_p16a_work_items_); freep(d_p16a_num_work_);
     p16a_work_cap_ = 0;
     freep(d_moe_sparse_ei_); freep(d_moe_num_sparse_);
     freep(d_moe_dense_tile_ei_); freep(d_moe_dense_tile_moff_); freep(d_moe_num_dense_tiles_);
-    freep(d_shared_gate_); freep(d_shared_up_); freep(d_shared_act_);
+    free_arena_member(d_shared_gate_); free_arena_member(d_shared_up_); free_arena_member(d_shared_act_);
     freep(d_shared_act_fp8_); freep(d_shared_act_sc_);
     freep(d_sh_p12_scratch_); freep(d_sh_p12_ctr_);
     freep(d_wormhole_wave_sync_);
-    freep(d_shared_out_);
-    freep(d_engram_rows_); freep(d_engram_rows_l14_); freep(d_engram_kv_);
+    free_arena_member(d_shared_out_);
+    freep(d_engram_rows_); freep(d_engram_rows_l14_); free_arena_member(d_engram_kv_);
+    freep(d_pf_scratch_arena_);
+    pf_scratch_arena_bytes_ = 0u;
+    pf_scratch_saved_bytes_ = 0u;
+    pf_scratch_enabled_     = false;
     freep(d_engram_dedup_src_); freep(d_engram_dedup_map_);
     freep(d_sharded_ag_tx_); freep(d_sharded_ag_buf_);
     sharded_max_m_ = 0;

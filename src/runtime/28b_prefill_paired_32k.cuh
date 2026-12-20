@@ -169,8 +169,24 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out) {
     }
 
     // Unanimous agreement: atomically commit pointer swaps and free old 1x buffers!
-    auto swap_old = [](auto*& dst, auto*& src) {
-        if (dst) cudaFree(dst);
+    // Defense-in-depth: never cudaFree a pointer inside d_pf_scratch_arena_, and check status.
+    const uintptr_t arena_lo = reinterpret_cast<uintptr_t>(d_pf_scratch_arena_);
+    const uintptr_t arena_hi = (d_pf_scratch_arena_ != nullptr) ? (arena_lo + pf_scratch_arena_bytes_) : 0u;
+    bool swap_free_ok = true;
+    auto swap_old = [&](auto*& dst, auto*& src, const char* tag) {
+        if (dst) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(dst);
+            if (arena_hi > arena_lo && p >= arena_lo && p < arena_hi) {
+                std::fprintf(stderr, "[ds41_tp4] ERROR: paired_32k swap_old(%s) refused interior ScratchArena pointer\n", tag);
+                swap_free_ok = false;
+            } else {
+                const cudaError_t ferr = cudaFree(dst);
+                if (ferr != cudaSuccess) {
+                    std::fprintf(stderr, "[ds41_tp4] ERROR: paired_32k cudaFree(%s) failed: %s\n", tag, cudaGetErrorString(ferr));
+                    swap_free_ok = false;
+                }
+            }
+        }
         dst = src;
         src = nullptr;
     };
@@ -190,11 +206,16 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out) {
     d_p32k_expert_b1_        = txn.exp_b1;       txn.exp_b1      = nullptr;
     d_p32k_expert_a2_        = txn.exp_a2;       txn.exp_a2      = nullptr;
     d_p32k_expert_b2_        = txn.exp_b2;       txn.exp_b2      = nullptr;
-    swap_old(d_moe_act_fp8_, txn.act_fp8_2x);
-    swap_old(d_moe_act_sc_,  txn.act_sc_2x);
-    swap_old(d_expert_rows_, txn.exp_rows_2x);
-    swap_old(d_pair_rw_,     txn.pair_rw_2x);
-    swap_old(d_pair_slot_,   txn.pair_slot_2x);
+    swap_old(d_moe_act_fp8_, txn.act_fp8_2x, "d_moe_act_fp8_");
+    swap_old(d_moe_act_sc_,  txn.act_sc_2x,  "d_moe_act_sc_");
+    swap_old(d_expert_rows_, txn.exp_rows_2x, "d_expert_rows_");
+    swap_old(d_pair_rw_,     txn.pair_rw_2x,  "d_pair_rw_");
+    swap_old(d_pair_slot_,   txn.pair_slot_2x, "d_pair_slot_");
+    if (!swap_free_ok) {
+        p32k_scratch_ready_ = false;
+        if (err_out) *err_out = "paired_32k swap_old cudaFree failure";
+        return false;
+    }
     p32k_scratch_ready_ = true;
 
     std::fprintf(stderr,

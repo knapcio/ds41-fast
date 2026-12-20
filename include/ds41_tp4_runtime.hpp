@@ -2769,6 +2769,8 @@ private:
     // Pass 24B: Cyclic-4 Decoder CQSP-64 rank-local topk / cand_blocks / phys-cache tracking
     int32_t*           c4_local_topk_ptr_          = nullptr;
     int32_t*           c4_local_topk_n_ptr_        = nullptr;
+    int32_t*           d_c4_local_topk_            = nullptr; // [c4_sp_cap, kIndexTopK] persistent when DS41_PF_SCRATCH=1
+    int32_t*           d_c4_local_topk_n_          = nullptr; // [c4_sp_cap] persistent when DS41_PF_SCRATCH=1
     int                c4_local_topk_l0_           = 0;
     int                c4_local_topk_m_sp_         = 0;
     int                c4_local_topk_src_layer_    = -1;
@@ -2905,6 +2907,13 @@ private:
     __nv_bfloat16* d_engram_kv_        = nullptr; // [max_M, 25600]
     int32_t*       d_engram_dedup_src_ = nullptr; // [2048] Pass 24D exact 4-gram unique source row indices
     int32_t*       d_engram_dedup_map_ = nullptr; // [2048] Pass 24D orig row -> unique row map
+
+    // Opt-in 4-phase prefill scratch arena (`DS41_PF_SCRATCH=1`, default 0).
+    // When non-null, owns the single backing allocation for all 24 disjoint-phase scratch pointers.
+    uint8_t*       d_pf_scratch_arena_      = nullptr;
+    size_t         pf_scratch_arena_bytes_  = 0u;
+    size_t         pf_scratch_saved_bytes_  = 0u;
+    bool           pf_scratch_enabled_      = false;
 
     // Pass 8B: TP4 Sharded Replicated Reads BF16 AllGather scratch (fixed GPU pointers, graph-capturable)
     __nv_bfloat16* d_sharded_ag_tx_  = nullptr; // [sharded_max_m_, 6400]

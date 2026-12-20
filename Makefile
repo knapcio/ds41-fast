@@ -557,8 +557,10 @@ test-host: $(BUILD)/test_c2t_calibrator_host
 $(BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-test-host: $(BUILD)/test_sparknet_config_host
-test-host: $(BUILD)/test_dspark_m3_pdl_host
+$(BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_longctx_decode.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_sparknet_config_host $(BUILD)/test_dspark_m3_pdl_host $(BUILD)/test_scratch_arena_host
 test-host: $(BUILD)/test_v07_vision_host
 test-host: $(BUILD)/test_p42b_f4_ytree_host
 test-host: $(BUILD)/test_p39f_prewarm_selz2b_host $(BUILD)/test_p40a_engram_exact_host $(BUILD)/test_p39h_pbc_expert_tree_host $(BUILD)/test_p40d_iso_c64_host
@@ -724,6 +726,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_shipped_defaults_host
 	./$(BUILD)/test_w4_swa_boundary_host
 	./$(BUILD)/test_sparknet_config_host
+	./$(BUILD)/test_scratch_arena_host
 	python3 -B scripts/rebalance_engram_shards.py --self-test
 	bash -n scripts/cluster_4x_start.sh && bash -n scripts/cluster_4x_stop.sh
 	python3 -B scripts/test_cluster_4x.py
@@ -775,6 +778,9 @@ $(ASAN_BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_ho
 
 $(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_sparknet_config_host.cpp -o $@
+
+$(ASAN_BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_longctx_decode.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_scratch_arena_host.cpp -o $@
 
 $(ASAN_BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp include/ds41_gpu_direct_ring.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp -o $@
@@ -855,6 +861,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_startup_agree_host \
 	$(ASAN_BUILD)/test_default_flags_parity_host \
 	$(ASAN_BUILD)/test_sparknet_config_host \
+	$(ASAN_BUILD)/test_scratch_arena_host \
 	$(ASAN_BUILD)/test_gpu_direct_ring_host \
 	$(ASAN_BUILD)/test_prefix_resume_host \
 	$(ASAN_BUILD)/test_prefix_cancel_park_host \

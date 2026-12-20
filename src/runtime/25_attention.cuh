@@ -1082,10 +1082,18 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     rt_csa2_indexer_fast_small_ctx_kernel<<<M_q, 256, 0, stream_>>>(
                         d_pos_q, d_topk_q, d_topk_n_q, d_cand_cnt_q, M_q, layer_id, ratio);
                     if (use_dec_cqsp64) {
-                        // Also fill rank R's local M_sp_q topk in dead tail of d_o_local_ (after kv_mxfp8_all) for L36 CQSP-64!
-                        int32_t* l36_tk   = reinterpret_cast<int32_t*>(kv_mxfp8_c4_ag);
-                        int32_t* l36_tkn  = l36_tk + static_cast<size_t>(M_sp_q_stride) * kIndexTopK;
-                        int32_t* l36_ccnt = l36_tkn + static_cast<size_t>(M_sp_q_stride);
+                        // Also fill rank R's local M_sp_q topk for downstream CQSP-64 layers.
+                        // When DS41_PF_SCRATCH=1, d_o_local_ aliases Phase 4 MoE, so store retained
+                        // top-k in dedicated persistent d_c4_local_topk_ / d_c4_local_topk_n_.
+                        const bool use_ded_c4_tk =
+                            (d_c4_local_topk_ != nullptr && d_c4_local_topk_n_ != nullptr);
+                        if (use_ded_c4_tk && M_sp_q > c4_cand_sp_cap_) {
+                            if (err_out) *err_out = "c4_local_topk capacity exceeded";
+                            return false;
+                        }
+                        int32_t* l36_tk   = use_ded_c4_tk ? d_c4_local_topk_   : reinterpret_cast<int32_t*>(kv_mxfp8_c4_ag);
+                        int32_t* l36_tkn  = use_ded_c4_tk ? d_c4_local_topk_n_ : (l36_tk + static_cast<size_t>(M_sp_q_stride) * kIndexTopK);
+                        int32_t* l36_ccnt = use_ded_c4_tk ? reinterpret_cast<int32_t*>(kv_mxfp8_c4_ag) : (l36_tkn + static_cast<size_t>(M_sp_q_stride));
                         if (M_sp_q > 0) {
                             rt_csa2_indexer_fast_small_ctx_kernel<<<M_sp_q, 256, 0, stream_>>>(
                                 d_c4_pos_sp_ + delta_sp_r, l36_tk, l36_tkn, l36_ccnt, M_sp_q, layer_id, ratio);
@@ -1144,19 +1152,31 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 int32_t* topk_ag_all = c4_idx_fused_ag
                     ? reinterpret_cast<int32_t*>(c4_idx_packed_all + 4u * c4_idx_q_bytes)
                     : reinterpret_cast<int32_t*>(c4_idx_o_base);
+                const bool use_ded_c4_tk =
+                    use_dec_cqsp64 && (!dec_cqsp64_local_idx) &&
+                    (d_c4_local_topk_ != nullptr) && (d_c4_local_topk_n_ != nullptr);
+                if (use_ded_c4_tk && M_sp_q > c4_cand_sp_cap_) {
+                    if (err_out) *err_out = "c4_local_topk capacity exceeded";
+                    return false;
+                }
+                const bool c4_ded_local_topk_direct = use_ded_c4_tk && c4_idx_fused_ag;
                 int32_t* topk_sp_q   = dec_cqsp64_local_idx
                     ? d_topk_q
-                    : (c4_idx_fused_ag
-                           ? topk_ag_all
-                           : (topk_ag_all + static_cast<size_t>(R) * static_cast<size_t>(M_sp_q_stride) * kIndexTopK));
+                    : (c4_ded_local_topk_direct
+                           ? d_c4_local_topk_
+                           : (c4_idx_fused_ag
+                                  ? topk_ag_all
+                                  : (topk_ag_all + static_cast<size_t>(R) * static_cast<size_t>(M_sp_q_stride) * kIndexTopK)));
                 int32_t* topk_n_all  = c4_idx_fused_ag
-                    ? (topk_sp_q + static_cast<size_t>(M_sp_q_stride) * kIndexTopK)
+                    ? (topk_ag_all + static_cast<size_t>(M_sp_q_stride) * kIndexTopK)
                     : (topk_ag_all + static_cast<size_t>(4) * static_cast<size_t>(M_sp_q_stride) * kIndexTopK);
                 int32_t* topk_n_sp_q = dec_cqsp64_local_idx
                     ? d_topk_n_q
-                    : (c4_idx_fused_ag
-                           ? topk_n_all
-                           : (topk_n_all + static_cast<size_t>(R) * static_cast<size_t>(M_sp_q_stride)));
+                    : (c4_ded_local_topk_direct
+                           ? d_c4_local_topk_n_
+                           : (c4_idx_fused_ag
+                                  ? topk_n_all
+                                  : (topk_n_all + static_cast<size_t>(R) * static_cast<size_t>(M_sp_q_stride))));
                 const bool reuse_local_cand =
                     use_dec_cqsp64 && c4_local_cand_valid_ &&
                     (c4_local_cand_blk_ptr_ != nullptr) && (c4_local_cand_cnt_ptr_ != nullptr);
@@ -1296,9 +1316,29 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             !gather_rows(ccnt_sp_q, d_cand_cnt_q, 1)) return false;
                     }
                     if (use_dec_cqsp64) {
-                        // L36 (or any boundary source): topk_sp_q / topk_n_sp_q are still intact in d_o_local_ tail!
-                        c4_local_topk_ptr_       = topk_sp_q;
-                        c4_local_topk_n_ptr_     = topk_n_sp_q;
+                        // L36 (or any boundary source): retain rank R's local top-k across layers.
+                        // When DS41_PF_SCRATCH=1, d_o_local_ aliases Phase 4 MoE, so ensure retained
+                        // pointers live in dedicated persistent d_c4_local_topk_ / d_c4_local_topk_n_.
+                        int32_t* retained_tk  = topk_sp_q;
+                        int32_t* retained_tkn = topk_n_sp_q;
+                        if (use_ded_c4_tk && (retained_tk != d_c4_local_topk_ || retained_tkn != d_c4_local_topk_n_)) {
+                            if (M_sp_q > 0) {
+                                if (!check_cuda(cudaMemcpyAsync(
+                                        d_c4_local_topk_, topk_sp_q,
+                                        static_cast<size_t>(M_sp_q) * kIndexTopK * sizeof(int32_t),
+                                        cudaMemcpyDeviceToDevice, stream_), "c4_local_topk copy", err_out) ||
+                                    !check_cuda(cudaMemcpyAsync(
+                                        d_c4_local_topk_n_, topk_n_sp_q,
+                                        static_cast<size_t>(M_sp_q) * sizeof(int32_t),
+                                        cudaMemcpyDeviceToDevice, stream_), "c4_local_topk_n copy", err_out)) {
+                                    return false;
+                                }
+                            }
+                            retained_tk  = d_c4_local_topk_;
+                            retained_tkn = d_c4_local_topk_n_;
+                        }
+                        c4_local_topk_ptr_       = retained_tk;
+                        c4_local_topk_n_ptr_     = retained_tkn;
                         c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R);
                         c4_local_topk_m_sp_      = M_sp_q;
                         c4_local_topk_src_layer_ = layer_id;
