@@ -106,6 +106,33 @@ bool Ds41Tp4Runtime::cluster_all_ranks_ok(bool local_ok, uint64_t agreement) noe
     return local_ok;
 }
 
+ds41::prefill_swa_boundary::ClusterAgreementResult Ds41Tp4Runtime::cluster_agree_pingpong(
+    bool local_ok,
+    uint64_t base_wire,
+    bool want_swa_boundary_a,
+    bool want_swa_boundary_b
+) noexcept {
+    ds41::prefill_swa_boundary::ClusterAgreementResult res{};
+    const int W = weights_ ? weights_->world_size() : 1;
+    if (W <= 1) {
+        res.pp_ok = local_ok;
+        return res; // CQSP-64 SWA boundary AG requires W == 4.
+    }
+    if (comm_.allgather_host_small) {
+        const uint64_t word = ds41::prefill_swa_boundary::pack_cluster_agreement_word(
+            local_ok, base_wire, want_swa_boundary_a, want_swa_boundary_b);
+        uint64_t all_words[kWorldSize] = {0ULL, 0ULL, 0ULL, 0ULL};
+        const uint32_t seq = comm_seq_++;
+        if (!comm_.allgather_host_small(&word, all_words, sizeof(uint64_t), seq)) {
+            return ds41::prefill_swa_boundary::ClusterAgreementResult{};
+        }
+        return ds41::prefill_swa_boundary::resolve_cluster_agreement(all_words, W, base_wire);
+    }
+    // Without allgather_host_small, fall back to stock full SWA KV AG (fail closed).
+    res.pp_ok = cluster_all_ranks_ok(local_ok, base_wire);
+    return res;
+}
+
 bool Ds41Tp4Runtime::ensure_cqsp64_phys_cache(int need_m_sp, std::string* err_out, bool startup) {
     if (need_m_sp <= 0) return false;
     if (cqsp64_topk_phys_cap_ >= need_m_sp && d_cqsp64_topk_phys_ != nullptr) {
@@ -197,7 +224,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     const ds41::prefill_dual_mb::Plan& reuse,
     const ds41::prefill_p16l::W2DirectMrCdfp16Plan& cdf,
     bool glp_fold_at_exit,
-    std::string* err_out
+    std::string* err_out,
+    const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_a,
+    const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_b
 ) {
     const int W = weights_->world_size();
     const int R = weights_->rank();
@@ -408,6 +437,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     last_prefill_diag_.ma           = Ma;
     last_prefill_diag_.mb           = Mb;
     last_prefill_diag_.pad_rows     = Mb_pad - Mb;
+    last_prefill_diag_.cqsp64_layers = 0;
+    last_prefill_diag_.swa_boundary_ag_calls = 0;
+    last_prefill_diag_.cqsp64_halfregq_calls = 0;
+    last_prefill_diag_.cqsp64_swa_bf16_calls = 0;
     const bool use_direct_moe_ag = use_mhc_p13e && env_prefill_mhc_direct_moe_ag() && (H == kHiddenSize) && (kTopK == 6);
     int cq_phys_resolved_src[2] = {-1, -1};
 
@@ -1495,6 +1528,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             if (contiguous) {
                 ds41::prefill_cqsp64::prepare_swa_bf16(
                     mb.qkv_ag_buf, mb.kv_win_cur, int(mb.ro_local), mb.m_sp, stream_);
+                ++last_prefill_diag_.cqsp64_swa_bf16_calls;
+            }
+            const bool has_csa2_fa = (ratio > 0) && (src_idx >= 0) && (kv_pool_.d_comp_kv_fp4_pool() != nullptr);
+            if (ds41::prefill_cqsp64::select_cqsp64_qtiled_plan(
+                    ds41::prefill_cqsp64::env_prefill_cqsp64_qtiled_mode(),
+                    mb.m_sp, has_csa2_fa, has_csa2_fa && (cq_phys_ptr != nullptr),
+                    mb.qkv_ag_buf != nullptr, mb.inline_p0, mb.win_prev != nullptr,
+                    mb.act_fp8 != nullptr && mb.act_sc != nullptr,
+                    ds41::prefill_cqsp64::env_cqsp64_all_chunks()) != ds41::prefill_cqsp64::Cqsp64QtiledPlan::Baseline) {
+                ++last_prefill_diag_.cqsp64_halfregq_calls;
             }
             if (!check_cuda(ds41::prefill_cqsp64::launch_prefill_csa2_flash_attn_cqsp64(
                 d_q_local_, mb.qkv_ag_buf, nullptr, kv_pool_.d_win_ring(),
@@ -2513,6 +2556,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         };
 
         if (use_enc_cqsp64_L) {
+            ++last_prefill_diag_.cqsp64_layers;
             if (pp_prof.active()) pp_prof.gates().cqsp64_layers++;
             // Pass 15M Encoder L0..L19 CQSP-64 Ping-Pong:
             //   - 4.45x smaller kv_ag (528 B/row MXFP8; qr_fp8 stays 100% local!)
@@ -2526,10 +2570,24 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             }
             {
                 ds41::pp_prof::ScopeGuard sg_c(pp_prof, L, ds41::pp_prof::Stage::kCommKvAg, comm_stream_);
-                const size_t kv_q_a = static_cast<size_t>(Ma_sp_stride) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes;
-                if (!run_sp_allgather_bytes(mbA.qkv_ag_buf + static_cast<size_t>(R) * kv_q_a,
-                                            mbA.qkv_ag_buf, kv_q_a, comm_stream_, err_out)) {
-                    return false;
+                if (swa_bnd_plan_a.valid) {
+                    const uint8_t* tx_tail = mbA.qkv_ag_buf +
+                        static_cast<size_t>(swa_bnd_plan_a.rank_tail0[R]) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes;
+                    uint8_t* rx_bnd = mbA.qkv_ag_buf + swa_bnd_plan_a.scratch_off;
+                    if (!run_sp_allgather_bytes(tx_tail, rx_bnd, swa_bnd_plan_a.quarter_bytes, comm_stream_, err_out) ||
+                        !check_cuda(ds41::prefill_cqsp64::launch_swa_boundary_scatter_mxfp8(
+                                        rx_bnd, mbA.qkv_ag_buf, R, mbA.m, Ma_sp_stride, comm_stream_),
+                                    "pp cq A swa bnd scatter", err_out)) {
+                        return false;
+                    }
+                    ++last_prefill_diag_.swa_boundary_ag_calls;
+                    if (pp_prof.active()) pp_prof.gates().swa_boundary_ag_calls++;
+                } else {
+                    const size_t kv_q_a = static_cast<size_t>(Ma_sp_stride) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes;
+                    if (!run_sp_allgather_bytes(mbA.qkv_ag_buf + static_cast<size_t>(R) * kv_q_a,
+                                                mbA.qkv_ag_buf, kv_q_a, comm_stream_, err_out)) {
+                        return false;
+                    }
                 }
                 if (!check_cuda(cudaEventRecord(mbA.ev_comm, comm_stream_), "pp cq A kv done", err_out)) return false;
             }
@@ -2542,10 +2600,24 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             }
             {
                 ds41::pp_prof::ScopeGuard sg_c(pp_prof, L, ds41::pp_prof::Stage::kCommKvAg, comm_stream_);
-                const size_t kv_q_b = static_cast<size_t>(Mb_sp_stride) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes;
-                if (!run_sp_allgather_bytes(mbB.qkv_ag_buf + static_cast<size_t>(R) * kv_q_b,
-                                            mbB.qkv_ag_buf, kv_q_b, comm_stream_, err_out)) {
-                    return false;
+                if (swa_bnd_plan_b.valid) {
+                    const uint8_t* tx_tail = mbB.qkv_ag_buf +
+                        static_cast<size_t>(swa_bnd_plan_b.rank_tail0[R]) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes;
+                    uint8_t* rx_bnd = mbB.qkv_ag_buf + swa_bnd_plan_b.scratch_off;
+                    if (!run_sp_allgather_bytes(tx_tail, rx_bnd, swa_bnd_plan_b.quarter_bytes, comm_stream_, err_out) ||
+                        !check_cuda(ds41::prefill_cqsp64::launch_swa_boundary_scatter_mxfp8(
+                                        rx_bnd, mbB.qkv_ag_buf, R, mbB.m, Mb_sp_stride, comm_stream_),
+                                    "pp cq B swa bnd scatter", err_out)) {
+                        return false;
+                    }
+                    ++last_prefill_diag_.swa_boundary_ag_calls;
+                    if (pp_prof.active()) pp_prof.gates().swa_boundary_ag_calls++;
+                } else {
+                    const size_t kv_q_b = static_cast<size_t>(Mb_sp_stride) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes;
+                    if (!run_sp_allgather_bytes(mbB.qkv_ag_buf + static_cast<size_t>(R) * kv_q_b,
+                                                mbB.qkv_ag_buf, kv_q_b, comm_stream_, err_out)) {
+                        return false;
+                    }
                 }
                 if (!check_cuda(cudaEventRecord(mbB.ev_comm, comm_stream_), "pp cq B kv done", err_out)) return false;
             }

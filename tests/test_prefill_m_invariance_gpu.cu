@@ -26,6 +26,7 @@
 #define main p24b_ced_tail_main
 #include "test_p24b_ced_tail_gpu.cu"
 #undef main
+#include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "prefill_mock_agreement.hpp"
 
@@ -191,6 +192,21 @@ struct Rig {
             CHECK_TRUE(rts[r].init(&ws[r], cfg, h, eng, &err), err.c_str());
             if (std::getenv("MINV_GLP")) CHECK_TRUE(rts[r].set_glp(random_glp(), &err), err.c_str());
         }
+        // Invoke production CQSP-64 startup prewarm collectively across all 4 ranks when
+        // ALL_CHUNKS=1 or MINV_PREWARM_CQSP64=1 so ensure_cqsp64_phys_cache() succeeds!
+        if (ds41::prefill_cqsp64::env_cqsp64_all_chunks() ||
+            (std::getenv("MINV_PREWARM_CQSP64") && std::atoi(std::getenv("MINV_PREWARM_CQSP64")) != 0)) {
+            auto prewarm_fn = ds41::runtime::prewarm_prefill_resources;
+            CHECK_TRUE(prewarm_fn != nullptr, "prewarm_prefill_resources not registered by runtime init");
+            std::array<std::thread, 4> pw;
+            for (int r = 0; r < 4; ++r) {
+                pw[r] = std::thread([this, prewarm_fn, r]() {
+                    std::string err;
+                    CHECK_TRUE(prewarm_fn(rts[r], &err), err.c_str());
+                });
+            }
+            for (auto& t : pw) t.join();
+        }
     }
 
 
@@ -238,7 +254,10 @@ struct Rig {
 
 struct EndState {
     std::array<std::vector<uint16_t>, 4> ring; // [layers, 128, 512]
-    std::array<std::array<std::vector<uint8_t>, ds41::kNumKvSources>, 4> comp; // FP4 entries, then index pages
+    std::array<std::array<std::vector<uint8_t>, ds41::kNumKvSources>, 4> comp; // FP4 entries
+    std::array<std::array<std::vector<uint8_t>, ds41::kNumKvSources>, 4> idx_k; // PackedIndexPage valid bytes
+    std::array<std::vector<float>, 4> logits; // full rank-local last-row logits (when captured)
+    std::vector<std::array<ds41::runtime::PrefillDiag, 4>> chunk_diags;
     std::array<double, 4> score{};
     std::array<int32_t, 4> tok{};
 };
@@ -254,7 +273,7 @@ bool same_entry(const uint8_t* a, const uint8_t* b, bool* bytes_equal) {
 }
 
 // Prefill prompts ending at ends[0] < ends[1] < ... in one slot, each with its own CED trapezoid.
-EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
+EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bool capture_strict_extras = false) {
     constexpr int C = 16384;
     EndState es;
     for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(0), "reset_slot");
@@ -287,15 +306,25 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
                 ds41::runtime::ForwardOutput fo{};
                 fo.lm_head_last_row_only = true;
                 fo.skip_lm_head = at + M < P;
+                if (capture_strict_extras && !fo.skip_lm_head && rig.ws[r].head_weight().valid()) {
+                    es.logits[r].assign(static_cast<size_t>(rig.ws[r].head_weight().rows), 0.0f);
+                    fo.h_local_logits_out = es.logits[r].data();
+                    fo.h_local_logits_rows = 1;
+                }
                 std::string err;
                 CHECK_TRUE(rig.rts[r].forward_tokens(s.data(), tok.data(), pos.data(), M, nullptr, &fo, nullptr,
                                                      nullptr, &err, static_cast<uint32_t>(P)), err.c_str());
                 if (at + M == P) { es.score[r] = fo.sampled[M - 1].best_score; es.tok[r] = fo.sampled[M - 1].token_id; }
             });
             for (auto& t : th) t.join();
-            char b[64];
-            const auto& d = rig.rts[0].last_prefill_diag();
-            std::snprintf(b, sizeof(b), " [%d+%d mode=%d]", at, M, d.pp_mode);
+            std::array<ds41::runtime::PrefillDiag, 4> cdiag{};
+            for (int r = 0; r < 4; ++r) cdiag[r] = rig.rts[r].last_prefill_diag();
+            es.chunk_diags.push_back(cdiag);
+            char b[96];
+            const auto& d = cdiag[0];
+            std::snprintf(b, sizeof(b), " [%d+%d mode=%d ma=%d mb=%d cq=%d swab=%d hrq=%d bf16=%d]",
+                          at, M, d.pp_mode, d.ma, d.mb, d.cqsp64_layers,
+                          d.swa_boundary_ag_calls, d.cqsp64_halfregq_calls, d.cqsp64_swa_bf16_calls);
             *diag += b;
             at += M;
         }
@@ -320,15 +349,116 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
             const int n = kv.slot_comp_len(slot, src), pages = (n + 63) / 64;
             auto& c = es.comp[r][src];
             c.assign(size_t(pages) * page, 0);
+            auto& ik = es.idx_k[r][src];
+            ik.clear();
+            if (capture_strict_extras && kv.d_idx_k_packed_pool()) {
+                ik.reserve(static_cast<size_t>(n) * sizeof(uint8_t) * 68u);
+            }
             for (int p = 0; p < pages; ++p) {
                 const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
+                const size_t valid_n = std::min<size_t>(64, n - p * 64);
                 CHECK_CUDA(cudaMemcpy(c.data() + p * page, kv.d_comp_kv_fp4_pool() + at_page * page,
-                                      std::min<size_t>(64, n - p * 64) * 288u, cudaMemcpyDeviceToHost));
+                                      valid_n * 288u, cudaMemcpyDeviceToHost));
+                if (capture_strict_extras && kv.d_idx_k_packed_pool()) {
+                    ds41::longctx::PackedIndexPage h_pg{};
+                    CHECK_CUDA(cudaMemcpy(&h_pg, kv.d_idx_k_packed_pool() + at_page,
+                                          sizeof(h_pg), cudaMemcpyDeviceToHost));
+                    const size_t vbytes = valid_n * 64u;
+                    const size_t sbytes = valid_n * 4u;
+                    const size_t old_sz = ik.size();
+                    ik.resize(old_sz + vbytes + sbytes);
+                    std::memcpy(ik.data() + old_sz, h_pg.values, vbytes);
+                    std::memcpy(ik.data() + old_sz + vbytes, h_pg.scales, sbytes);
+                }
             }
         }
     }
     return es;
 }
+
+#if !defined(MINV_RIG_ONLY) && defined(DS41_TEST_HOOKS)
+// Strict 0-byte OFF vs ON comparison for DS41_PREFILL_SWA_BOUNDARY_AG under identical
+// ping-pong geometry: asserts exact activation counts on every chunk & rank, HalfRegQ &
+// BF16-reuse activation when configured, and strict memcmp==0 on SWA rings, compressed
+// FP4 KV, packed index-key pool, full rank-local logits, sampled token & bitwise score!
+int compare_swa_boundary_off_vs_on(Rig& rig, const std::vector<int>& ends) {
+    std::string d_off, d_on;
+    for (auto& rt : rig.rts) rt.set_swa_boundary_ag_enabled(false);
+    const EndState off = run_turns(rig, ends, &d_off, /*capture_strict_extras=*/true);
+    for (auto& rt : rig.rts) rt.set_swa_boundary_ag_enabled(true);
+    const EndState on  = run_turns(rig, ends, &d_on,  /*capture_strict_extras=*/true);
+    for (auto& rt : rig.rts) rt.set_swa_boundary_ag_enabled(ds41::prefill_swa_boundary::env_enabled());
+
+    std::printf("SWAB_OFF%s\nSWAB_ON %s\n", d_off.c_str(), d_on.c_str());
+
+    CHECK_TRUE(off.chunk_diags.size() == on.chunk_diags.size(), "chunk count mismatch OFF vs ON");
+    const bool expect_halfregq = ds41::prefill_cqsp64::env_cqsp64_all_chunks() &&
+                                 ds41::prefill_cqsp64::env_prefill_cqsp64_qtiled_mode() > 0;
+    const bool expect_bf16_swa = expect_halfregq && ds41::prefill_cqsp64::env_cqsp64_swa_bf16_reuse();
+
+    int total_eligible_chunks = 0;
+    for (size_t ci = 0; ci < off.chunk_diags.size(); ++ci) {
+        for (int r = 0; r < 4; ++r) {
+            const auto& a = off.chunk_diags[ci][r];
+            const auto& b = on.chunk_diags[ci][r];
+            CHECK_TRUE(a.pp_mode == b.pp_mode && a.ma == b.ma && a.mb == b.mb &&
+                       a.cqsp64_layers == b.cqsp64_layers,
+                       "OFF vs ON ping-pong geometry or CQSP-64 layer count diverged!");
+            CHECK_TRUE(a.swa_boundary_ag_calls == 0, "OFF control must have 0 swa_boundary_ag_calls!");
+            if (b.pp_mode != 0 && b.cqsp64_layers > 0) {
+                const size_t cap = static_cast<size_t>((std::max(b.ma, b.mb) + 3) & ~3) * 2352u;
+                const bool ea = ds41::prefill_swa_boundary::plan_microbatch(true, true, true, 4, b.ma, cap).valid;
+                const bool eb = ds41::prefill_swa_boundary::plan_microbatch(true, true, true, 4, b.mb, cap).valid;
+                const int exp_calls = (int(ea) + int(eb)) * b.cqsp64_layers;
+                if (b.swa_boundary_ag_calls != exp_calls) {
+                    std::fprintf(stderr,
+                        "[FAIL] chunk=%zu rank=%d ma=%d mb=%d cqsp64=%d: swa_boundary_ag_calls=%d != expected=%d\n",
+                        ci, r, b.ma, b.mb, b.cqsp64_layers, b.swa_boundary_ag_calls, exp_calls);
+                    return 1;
+                }
+                if (exp_calls > 0 && r == 0) ++total_eligible_chunks;
+                if (expect_halfregq && b.ma > 1024 && b.mb > 1024) {
+                    CHECK_TRUE(b.cqsp64_halfregq_calls == 2 * b.cqsp64_layers,
+                               "ALL_CHUNKS=1 expected HalfRegQ on all CQSP-64 microbatches (check CQSP-64 prewarm!)");
+                }
+                if (expect_bf16_swa && b.pp_mode != 2 && b.ma > 1024 && b.mb > 1024) {
+                    CHECK_TRUE(b.cqsp64_swa_bf16_calls == 2 * b.cqsp64_layers,
+                               "SWA_BF16_REUSE=1 expected prepare_swa_bf16 on all CQSP-64 microbatches!");
+                }
+            }
+        }
+    }
+    CHECK_TRUE(total_eligible_chunks > 0, "expected at least one eligible CQSP-64 ping-pong chunk in swab: test!");
+
+    size_t ring_diffs = 0, comp_byte_diffs = 0, idx_byte_diffs = 0, logit_byte_diffs = 0;
+    for (int r = 0; r < 4; ++r) {
+        CHECK_TRUE(off.ring[r].size() == on.ring[r].size(), "ring size");
+        for (size_t i = 0; i < off.ring[r].size(); ++i) ring_diffs += (off.ring[r][i] != on.ring[r][i]);
+        for (int src = 0; src < ds41::kNumKvSources; ++src) {
+            CHECK_TRUE(off.comp[r][src].size() == on.comp[r][src].size(), "comp size");
+            for (size_t i = 0; i < off.comp[r][src].size(); ++i)
+                comp_byte_diffs += (off.comp[r][src][i] != on.comp[r][src][i]);
+            CHECK_TRUE(off.idx_k[r][src].size() == on.idx_k[r][src].size(), "idx_k size");
+            for (size_t i = 0; i < off.idx_k[r][src].size(); ++i)
+                idx_byte_diffs += (off.idx_k[r][src][i] != on.idx_k[r][src][i]);
+        }
+        CHECK_TRUE(!off.logits[r].empty() && off.logits[r].size() == on.logits[r].size(), "full logits captured");
+        const auto* la = reinterpret_cast<const uint8_t*>(off.logits[r].data());
+        const auto* lb = reinterpret_cast<const uint8_t*>(on.logits[r].data());
+        for (size_t i = 0; i < off.logits[r].size() * sizeof(float); ++i)
+            logit_byte_diffs += (la[i] != lb[i]);
+    }
+    const bool score_bits_eq = (std::memcmp(off.score.data(), on.score.data(), sizeof(off.score)) == 0);
+    const bool head = score_bits_eq && (off.tok == on.tok);
+    const bool exact = (ring_diffs == 0 && comp_byte_diffs == 0 && idx_byte_diffs == 0 &&
+                        logit_byte_diffs == 0 && head);
+    std::printf("swab OFF vs ON %s token %d/%d score %.17g/%.17g strict_bytes(ring=%zu comp=%zu idxk=%zu logits=%zu) chunks=%d\n",
+                exact ? "EXACT" : "DIFF", off.tok[0], on.tok[0], off.score[0], on.score[0],
+                ring_diffs, comp_byte_diffs, idx_byte_diffs, logit_byte_diffs, total_eligible_chunks);
+    std::fflush(stdout);
+    return exact ? 0 : 1;
+}
+#endif
 
 int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode) {
     std::string d0, d1, d2;
@@ -420,7 +550,16 @@ int main(int argc, char** argv) {
         const char* colon = std::strchr(argv[a], ':');
         const std::string mode = colon ? std::string(argv[a], size_t(colon - argv[a])) : "";
         for (const char* p = colon ? colon + 1 : argv[a]; *p;) { ends.push_back(std::atoi(p)); while (*p && *p++ != ',') {} }
-        bad += compare_turns(rig, ends, colon ? mode.c_str() : nullptr);
+        if (mode == "swab") {
+#ifdef DS41_TEST_HOOKS
+            bad += compare_swa_boundary_off_vs_on(rig, ends);
+#else
+            std::fprintf(stderr, "swab: mode requires building test_prefill_m_invariance_gpu with -DDS41_TEST_HOOKS=1\n");
+            return 2;
+#endif
+        } else {
+            bad += compare_turns(rig, ends, colon ? mode.c_str() : nullptr);
+        }
     }
     std::printf("%s\n", bad ? "FAILED: a continuation above 1,024 rows differs from a cold prefill" : "PASSED");
     return bad ? 1 : 0;

@@ -38,6 +38,7 @@
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_prefill_slice.hpp"
+#include "ds41_prefill_swa_boundary.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_prefill_w2_l2reuse_plan.hpp"
 #include "ds41_prefix_cancel_park.hpp"
@@ -156,6 +157,8 @@ std::vector<Row> table() {
         {"DS41_C1_DUAL_CONF_MAX_TEMP", "0.70", kValue, [] {
             return std::fabs(ds41::routing::DualConfCutoffConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_C1_C2T_CALIB", "0", kOptIn, [] { return b(ds41::routing::C2TCalibratorConfig::from_env().enabled); }},
+        {"DS41_PREFILL_SWA_BOUNDARY_AG", "0", kOptIn, [] {
+            return b(ds41::prefill_swa_boundary::env_enabled()); }},
 
         // Test, debug and profiling switches
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},

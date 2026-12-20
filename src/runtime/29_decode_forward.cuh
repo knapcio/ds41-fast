@@ -1502,6 +1502,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     ds41::prefill_p16l::W2DirectMrCdfp16Plan pp_cdf{};
     int pp_end_layer = cfg_.start_layer;
     bool pp_will_run = false;
+    ds41::prefill_swa_boundary::MicrobatchPlan pp_swa_plan_a{};
+    ds41::prefill_swa_boundary::MicrobatchPlan pp_swa_plan_b{};
     if (sp_active && single_slot_contig && (weights_->world_size() == 4) &&
         (comm_stream_ != nullptr) && env_sp_wo_a2a() &&
         static_cast<bool>(comm_.alltoall_bytes) &&
@@ -1600,9 +1602,32 @@ bool Ds41Tp4Runtime::forward_tokens(
                     M, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, comm_.w2_direct_mr_cdfp16_cap_q_elems,
                     ma, mb, ds41::prefill_p16b::env_w2_direct_mr_bands());
             }
-            const uint64_t wire = pp_cdf.valid ? ds41::p35a::cdfp16_agreement(pp_cdf) : pp_reuse.agreement(ma, mb);
-            if (cluster_all_ranks_ok(local_alloc_ok, wire)) {
+            const bool swa_bnd_en = swa_boundary_ag_enabled_;
+            if (swa_bnd_en && local_alloc_ok) {
+                const size_t qkv_cap_bytes = static_cast<size_t>(pp_scratch_max_mb_) * kSpQkvAgRowBytes;
+                const bool swa_bnd_opt = env_prefill_opt_enabled();
+                const bool swa_bnd_contig_a = ds41::prefill_swa_boundary::is_contiguous_single_slot(
+                    slot_ids, positions, ma, kv_pool_.has_active_fork());
+                const bool swa_bnd_contig_b = ds41::prefill_swa_boundary::is_contiguous_single_slot(
+                    slot_ids + ma, positions + ma, mb, kv_pool_.has_active_fork());
+                pp_swa_plan_a = ds41::prefill_swa_boundary::plan_microbatch(
+                    true, swa_bnd_opt, swa_bnd_contig_a, weights_->world_size(), ma, qkv_cap_bytes);
+                pp_swa_plan_b = ds41::prefill_swa_boundary::plan_microbatch(
+                    true, swa_bnd_opt, swa_bnd_contig_b, weights_->world_size(), mb, qkv_cap_bytes);
+            }
+            uint64_t wire = pp_cdf.valid ? ds41::p35a::cdfp16_agreement(pp_cdf) : pp_reuse.agreement(ma, mb);
+            wire = ds41::prefill_swa_boundary::encode_fallback_split_wire(
+                wire, swa_bnd_en, pp_cdf.valid || pp_reuse.valid, ma, mb,
+                static_cast<int>(pp_sel.selected_mode));
+            const auto pp_agree = cluster_agree_pingpong(
+                local_alloc_ok, wire, pp_swa_plan_a.valid, pp_swa_plan_b.valid);
+            if (pp_agree.pp_ok) {
                 pp_will_run = true;
+                if (!pp_agree.swa_boundary_a) pp_swa_plan_a.valid = false;
+                if (!pp_agree.swa_boundary_b) pp_swa_plan_b.valid = false;
+            } else {
+                pp_swa_plan_a.valid = false;
+                pp_swa_plan_b.valid = false;
             }
         }
     }
@@ -2319,7 +2344,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (pp_will_run) {
         if (!forward_prefill_pingpong_range(
                 cfg_.start_layer, pp_end_layer, slot_ids, token_ids, positions, M,
-                pp_sel.selected_mode, pp_sel.split, pp_reuse, pp_cdf, pp_glp_l20_folded, err_out)) {
+                pp_sel.selected_mode, pp_sel.split, pp_reuse, pp_cdf, pp_glp_l20_folded, err_out,
+                pp_swa_plan_a, pp_swa_plan_b)) {
             return false;
         }
         const int Ma = pp_sel.split.a_tokens;

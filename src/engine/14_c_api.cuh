@@ -897,6 +897,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64);
                 local_agree.binary_digest_u64 = ds41::mhc_sharded::fold_startup_agreement(
                     local_agree.binary_digest_u64, ds41::mhc_sharded::env_shard_agreement());
+                local_agree.binary_digest_u64 = ds41::prefill_swa_boundary::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->tp4_runtime.swa_boundary_ag_enabled());
                 if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &m, sizeof(m));
                 }

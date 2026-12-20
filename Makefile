@@ -522,10 +522,15 @@ $(BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp vision/ds41_vision
 
 PARITY_HEADERS := include/ds41_block_verify.hpp include/ds41_c1_decode.hpp include/ds41_c1_gpu_pipeline.cuh include/ds41_c1_routing_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_dspark_packed_head.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_hybrid_toprace.hpp include/ds41_kv_layout.hpp include/ds41_l2pf_windows.hpp include/ds41_mhc_behind_ar.hpp include/ds41_mhc_sharded.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_router_l2_prefetch.hpp include/ds41_spec.hpp include/ds41_ytree_cont.hpp
 
-$(BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_early_publish.hpp include/ds41_nvme_kv_tier.hpp include/ds41_prefill_slice.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_glp.hpp | $(BUILD)
+$(BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_early_publish.hpp include/ds41_nvme_kv_tier.hpp include/ds41_prefill_slice.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_glp.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_shipped_defaults_host.cpp -o $@
 
 test-host: $(BUILD)/test_shipped_defaults_host
+
+$(BUILD)/test_w4_swa_boundary_host: tests/test_w4_swa_boundary_host.cpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_w2_dual_mb_plan.hpp include/ds41_prefill_cdfp16_gate.hpp include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_w4_swa_boundary_host
 
 $(BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp $(PARITY_HEADERS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
@@ -707,6 +712,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_w4_wpr_dualconf_host
 	./$(BUILD)/test_c2t_calibrator_host
 	./$(BUILD)/test_shipped_defaults_host
+	./$(BUILD)/test_w4_swa_boundary_host
 	./$(BUILD)/test_sparknet_config_host
 	python3 -B scripts/rebalance_engram_shards.py --self-test
 	bash -n scripts/cluster_4x_start.sh && bash -n scripts/cluster_4x_stop.sh
@@ -823,6 +829,9 @@ $(ASAN_BUILD)/test_w4_wpr_dualconf_host: tests/test_w4_wpr_dualconf_host.cpp inc
 $(ASAN_BUILD)/test_c2t_calibrator_host: tests/test_c2t_calibrator_host.cpp include/ds41_c1_routing_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_startup_agree.hpp include/ds41_sampler.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_c2t_calibrator_host.cpp -o $@
 
+$(ASAN_BUILD)/test_w4_swa_boundary_host: tests/test_w4_swa_boundary_host.cpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_w2_dual_mb_plan.hpp include/ds41_prefill_cdfp16_gate.hpp include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 ASAN_BINS := \
 	$(ASAN_BUILD)/test_kv_database_host \
 	$(ASAN_BUILD)/test_kv_nvme_l2_host \
@@ -853,6 +862,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_dspark_m3_pdl_host \
 	$(ASAN_BUILD)/test_c2t_calibrator_host \
 	$(ASAN_BUILD)/test_p24d_w1w3_engram_host \
+	$(ASAN_BUILD)/test_w4_swa_boundary_host \
 	$(ASAN_BUILD)/test_core
 
 test-asan: $(ASAN_BINS)
@@ -879,6 +889,13 @@ $(BUILD)/test_p33b_b2_adapter_gpu: tests/test_p33b_b2_adapter_gpu.cu include/ds4
 
 $(BUILD)/test_p37b_prefill_17k_gpu: tests/test_p37b_prefill_17k_gpu.cu tests/prefill_gpu_fixture.cuh tests/w2_gpu_fixture.cuh $(P37B_HEADERS) include/ds41_prefill_w2_direct_mr.cuh include/ds41_prefill_w2_l2reuse.cuh include/ds41_prefill_w2_cdfp16_cuda.cuh include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -lcuda -o $@
+
+$(BUILD)/test_w4_swa_boundary_gpu: tests/test_w4_swa_boundary_gpu.cu include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_cqsp64_enc.cuh include/ds41_cuda_primitives.cuh include/ds41_csa2_longctx.cuh include/ds41_config.h include/ds41_pack.h | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@
+
+.PHONY: test-w4-swa-boundary-gpu
+test-w4-swa-boundary-gpu: $(BUILD)/test_w4_swa_boundary_gpu
+	./$<
 
 .PHONY: test-p37b-gpu
 test-p37b-gpu: $(BUILD)/test_p37b_prefill_17k_gpu
@@ -1045,7 +1062,7 @@ test-numeric-quarantine-gpu: $(BUILD)/test_numeric_quarantine_gpu
 MINV_ARGS ?= 26166,30243 24097,-20992,26166,30243
 MINV_OBJS := $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o
 $(BUILD)/test_prefill_m_invariance_gpu: tests/test_prefill_m_invariance_gpu.cu tests/test_p24b_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Itests $< $(MINV_OBJS) -lpthread -ldl -o $@
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_HOOKS=1 -Itests $< $(MINV_OBJS) -lpthread -ldl -o $@
 
 test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	./$< $(MINV_ARGS)

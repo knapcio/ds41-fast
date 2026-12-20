@@ -105,6 +105,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_DUAL_CONF_CUTOFF` | `0` | opt-in | Dual-confidence speculative prefix cutoff in the C1 renewal tree |
 | `DS41_C1_DUAL_CONF_MAX_TEMP` | `0.70` | value | Optional upper temperature gate for `DS41_C1_DUAL_CONF_CUTOFF` (`0` = unrestricted) |
 | `DS41_C1_C2T_CALIB` | `0` | opt-in | 30-parameter C2T logistic calibrator for `T > 0` C1 renewal tree probabilities |
+| `DS41_PREFILL_SWA_BOUNDARY_AG` | `0` | opt-in | Boundary-only 128-row SWA KV AllGather in encoder CQSP-64 ping-pong prefill |
 | `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
 | `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
 | `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |
@@ -139,6 +140,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_KV_PACKED_ONLY` | `1` | Native packed FP4 KV pool without duplicate BF16 shadows. Set `0` to allocate BF16 shadows. |
 | `DS41_CDFP16_RS` | `0` | Certified CDFP-16 ReduceScatter codec (opt-in `1`; raw FP32 RS is faster on 200G switch). |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | Piggyback CDFP-16 W2 Direct-MR codec (opt-in `1`). |
+| `DS41_PREFILL_SWA_BOUNDARY_AG` | `0` | Opt-in (`1`) 0-ULP boundary-only SWA KV AllGather for contiguous single-slot encoder CQSP-64 ping-pong microbatches (`67,584 B/rank` vs `1,081,344 B/rank` at 8,192 rows/half: **−93.75%** logical / K4 per-rank data traffic [`3,244,032 B -> 202,752 B`], **−91.67%** physical switchless `ring4` per-rank data traffic [`3,244,032 B -> 270,336 B`] due to the opposite-rank relay hop; cluster-agreed admission, fails closed to stock full SWA KV AG on small, irregular, multi-slot, forked, or non-contiguous layouts). |
 | `DS41_EARLY_PUBLISH` | `1` | Sends a first token to the client as soon as it is sampled when the same step still has other prefills or streams to run. Transport only, output is bit-identical. Set `0` to send it at the end of the step. With `DS41_PROFILE_STEP=1`, rank 0 logs the time gained (`EARLY_PUBLISH ahead_ms`). |
 | `DS41_SPEC_MEM` | `0` | Persistent NVMe speculative memory (opt-in `1`). |
 | `DS41_PREFIX_PARK` | `1` | Prefix KV parking across requests. Set `0` for cold-prefill benchmarks and multi-tenant serving. A checkpoint is reused only under the exactness rule in [running.md](running.md#exactness-rule) (continuations of at least 4,096 rows per chunk, prompt-end checkpoints for identical prompts); other hits go to prefix resume or a cold prefill. |

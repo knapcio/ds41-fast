@@ -205,6 +205,7 @@
 1 ds41_prefill_compact_queues.hpp: m >= 4096
 1 ds41_prefill_cqsp64_enc.cuh: M < 16
 1 ds41_prefill_cqsp64_enc.cuh: M < ds41::kSwaWindow
+1 ds41_prefill_cqsp64_enc.cuh: M <= ds41::kSwaWindow
 1 ds41_prefill_cqsp64_enc.cuh: M_sp < 256
 1 ds41_prefill_cqsp64_enc.cuh: M_sp >= 2048
 1 ds41_prefill_cqsp64_enc.cuh: kCqsp64KvPageTokens = 64
@@ -249,6 +250,9 @@
 1 ds41_prefill_superbatch.cuh: kScaleTileRows = 128
 1 ds41_prefill_superbatch.cuh: kStandardChunk8K = 8192
 1 ds41_prefill_superbatch.cuh: kSuperbatchChunk16K = 16384
+2 ds41_prefill_swa_boundary.hpp: m <= kBoundaryRows
+1 ds41_prefill_swa_boundary.hpp: ma > 32767
+1 ds41_prefill_swa_boundary.hpp: mb > 32767
 1 ds41_prefill_tma.cuh: M >= 1024
 2 ds41_prefill_tma.cuh: M >= 2048
 5 ds41_prefill_tma.cuh: M >= 512

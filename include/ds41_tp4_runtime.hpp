@@ -62,6 +62,7 @@
 #include "ds41_pb_cert_bv.hpp"
 #include "ds41_propcal.hpp"
 #include "ds41_prefill_pingpong.hpp"
+#include "ds41_prefill_swa_boundary.hpp"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
 #include "ds41_rdma.hpp"
 #include "ds41_sampler.hpp"
@@ -1339,6 +1340,10 @@ struct PrefillDiag {
     int mb           = 0; // Mb (0 in SingleBatch)
     int cdfp16_bands = 0; // Compressed W2 bands per layer, excluding the FP32 tail
     int pad_rows     = 0; // Rank-3 tail padding rows (0..3)
+    int cqsp64_layers = 0;          // Encoder CQSP-64 layers executed in ping-pong
+    int swa_boundary_ag_calls = 0;  // Wave-4 opt-in SWA boundary-only AG microbatch calls
+    int cqsp64_halfregq_calls = 0;  // CQSP-64 HalfRegQ (P48Swa/Q4Csa2) microbatch calls
+    int cqsp64_swa_bf16_calls = 0;  // CQSP-64 prepare_swa_bf16 microbatch calls
 
     void reset() noexcept { *this = PrefillDiag{}; }
 };
@@ -1443,6 +1448,10 @@ public:
     const float* d_draft_logits_local() const noexcept { return d_draft_logits_local_; }
     void set_op_profiler(RuntimeOpProfile* prof) noexcept { op_prof_ = prof; }
     const PrefillDiag& last_prefill_diag() const noexcept { return last_prefill_diag_; }
+    bool swa_boundary_ag_enabled() const noexcept { return swa_boundary_ag_enabled_; }
+#ifdef DS41_TEST_HOOKS
+    void set_swa_boundary_ag_enabled(bool en) noexcept { swa_boundary_ag_enabled_ = en; }
+#endif
     // Launches of the split W2 kernel since init: [0] with two fences per ticket release, [1] with one.
     const std::array<uint64_t, 2>& w2_fence_launches() const noexcept { return w2_fence_launches_; }
 
@@ -2313,6 +2322,8 @@ private:
     uint64_t cluster_min_host_mem_available_mib() noexcept;
     void cluster_min_free_and_pp_scratch(uint64_t& out_min_free_mib, int32_t& out_min_pp_mb) noexcept;
     bool cluster_all_ranks_ok(bool local_ok, uint64_t agreement) noexcept;
+    ds41::prefill_swa_boundary::ClusterAgreementResult cluster_agree_pingpong(
+        bool local_ok, uint64_t base_wire, bool want_swa_boundary_a, bool want_swa_boundary_b) noexcept;
     bool ensure_cqsp64_phys_cache(int need_m_sp, std::string* err_out, bool startup = false);
     bool ensure_pingpong_scratch(int need_mb, std::string* err_out, uint64_t agreed_min_free_mib = 0ULL);
     bool forward_prefill_pingpong_range(
@@ -2327,7 +2338,9 @@ private:
         const ds41::prefill_dual_mb::Plan& reuse,
         const ds41::prefill_p16l::W2DirectMrCdfp16Plan& cdf,
         bool glp_fold_at_exit, // apply direction[end_layer - 1] (GLP hc_fold) while closing the last layer
-        std::string* err_out
+        std::string* err_out,
+        const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_a = {},
+        const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_b = {}
     );
     bool rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept;
     bool run_attention_sublayer(
@@ -2600,6 +2613,7 @@ private:
         const float*         hc_fn = nullptr;
         ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* task = nullptr;
     } mhc_shard_req_{};
+    bool           swa_boundary_ag_enabled_ = false; // DS41_PREFILL_SWA_BOUNDARY_AG=1 (startup snapshot)
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
     float*         d_mhc_inv_rms_ = nullptr; // [16] Pass 9C: 4-CTA broadcast inv_rms
     uint32_t*      d_mhc_barrier_ = nullptr; // [32] Pass 9C: [0..15]=arrive_ctr, [16..31]=epoch
@@ -3401,5 +3415,7 @@ bool debug_verify_fused_router_m8_parity_gpu(
     int M,
     std::string* err_out = nullptr
 );
+
+extern thread_local bool (*prewarm_prefill_resources)(Ds41Tp4Runtime&, std::string*);
 
 } // namespace ds41::runtime

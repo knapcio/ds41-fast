@@ -100,28 +100,9 @@ enum class Cqsp64QtiledPlan : int {
     HalfRegQQ4Csa2 = 2,
 };
 
-inline int parse_prefill_cqsp64_qtiled_env(const char* v) noexcept {
-    if (!v || !*v) return 1; // Pass 18D: Default ON (silicon-proven faster, 0-ULP exact!)
-    return std::atoi(v);
-}
-
-inline int env_prefill_cqsp64_qtiled_mode() noexcept {
-    static const int s_mode = parse_prefill_cqsp64_qtiled_env(std::getenv("DS41_PREFILL_CQSP64_QTILED"));
-    return s_mode;
-}
-
-inline bool env_cqsp64_all_chunks() noexcept {
-    static const bool enabled = [] {
-        const char* v = std::getenv("DS41_PREFILL_CQSP64_ALL_CHUNKS");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    return enabled;
-}
-
-inline bool env_cqsp64_swa_bf16_reuse() noexcept {
-    static const bool reuse = p37b::enabled("DS41_CQSP64_SWA_BF16_REUSE");
-    return reuse;
-}
+// `parse_prefill_cqsp64_qtiled_env`, `env_prefill_cqsp64_qtiled_mode`,
+// `env_cqsp64_all_chunks`, and `env_cqsp64_swa_bf16_reuse` are defined in
+// `ds41_prefill_w2_reuse_policy.hpp` (pure host header, included above).
 
 // Absolute positions select the ring slot. Only in-batch rows are relative
 // to the start of this half, even on ranks whose first query is much later.
@@ -1229,6 +1210,64 @@ static __global__ void rt_prefill_kv_win_ring_commit_mxfp8_contig_kernel(
     uint4* dst = reinterpret_cast<uint4*>(win_ring + ring_idx);
     dst[lane * 2 + 0] = out[0];
     dst[lane * 2 + 1] = out[1];
+}
+
+// Wave-4 Opt-In SWA Boundary-Only AllGather Scatter (0-ULP Exact, 16B uint4 copies):
+// Scatters the compact 4 x 128 x 528 B (270,336 B) boundary AllGather output into
+// the exact expected row locations of `kv_win_mxfp8` [M_pad, 528]:
+//   - rank > 0: preceding rank (rank - 1)'s last 128 valid rows -> [rank * m_sp_stride - 128, rank * m_sp_stride)
+//   - rank < 3: rank 3's final 128 valid rows                   -> [M - 128, M) (for SWA ring commit)
+// Rank R's own local rows [rank * m_sp_stride, rank * m_sp_stride + m_sp) are untouched.
+static __global__ void rt_swa_boundary_scatter_mxfp8_kernel(
+    const uint8_t* __restrict__ boundary_all, // [4, 128, 528]
+    uint8_t* __restrict__ kv_win_mxfp8,       // [M_pad, 528]
+    int rank,
+    int M,
+    int m_sp_stride
+) {
+    constexpr size_t kBndU4 = static_cast<size_t>(ds41::kSwaWindow) * kKvWinMxfp8RowU4; // 4,224 x 16B = 67,584 B
+    const bool copy_prev = (rank > 0);
+    const bool copy_tail = (rank < ds41::kWorldSize - 1);
+    const size_t total_u4 = (static_cast<size_t>(copy_prev) + static_cast<size_t>(copy_tail)) * kBndU4;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= total_u4) return;
+
+    const uint4* src_base = reinterpret_cast<const uint4*>(boundary_all);
+    uint4* dst_base = reinterpret_cast<uint4*>(kv_win_mxfp8);
+
+    if (copy_prev && tid < kBndU4) {
+        const size_t src_off = static_cast<size_t>(rank - 1) * kBndU4 + tid;
+        const size_t dst_row0 = static_cast<size_t>(rank) * static_cast<size_t>(m_sp_stride) -
+                                static_cast<size_t>(ds41::kSwaWindow);
+        dst_base[dst_row0 * kKvWinMxfp8RowU4 + tid] = __ldg(src_base + src_off);
+    } else if (copy_tail) {
+        const size_t local_u4 = copy_prev ? (tid - kBndU4) : tid;
+        const size_t src_off = static_cast<size_t>(ds41::kWorldSize - 1) * kBndU4 + local_u4;
+        const size_t dst_row0 = static_cast<size_t>(M - ds41::kSwaWindow);
+        dst_base[dst_row0 * kKvWinMxfp8RowU4 + local_u4] = __ldg(src_base + src_off);
+    }
+}
+
+inline cudaError_t launch_swa_boundary_scatter_mxfp8(
+    const uint8_t* boundary_all,
+    uint8_t* kv_win_mxfp8,
+    int rank,
+    int M,
+    int m_sp_stride,
+    cudaStream_t stream
+) {
+    if (!boundary_all || !kv_win_mxfp8 || rank < 0 || rank >= ds41::kWorldSize ||
+        M <= ds41::kSwaWindow || m_sp_stride <= ds41::kSwaWindow ||
+        (M - 3 * m_sp_stride) < ds41::kSwaWindow) {
+        return cudaErrorInvalidValue;
+    }
+    constexpr size_t kBndU4 = static_cast<size_t>(ds41::kSwaWindow) * kKvWinMxfp8RowU4;
+    const size_t segs = static_cast<size_t>(rank > 0) + static_cast<size_t>(rank < ds41::kWorldSize - 1);
+    const size_t total_u4 = segs * kBndU4;
+    const unsigned int blocks = static_cast<unsigned int>((total_u4 + 255u) / 256u);
+    rt_swa_boundary_scatter_mxfp8_kernel<<<blocks, 256, 0, stream>>>(
+        boundary_all, kv_win_mxfp8, rank, M, m_sp_stride);
+    return cudaGetLastError();
 }
 
 // ============================================================================

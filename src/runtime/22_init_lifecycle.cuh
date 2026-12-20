@@ -625,6 +625,11 @@ bool Ds41Tp4Runtime::init(
     mhc_attn_tx_forked_    = false;
     mhc_side_err_          = cudaSuccess;
     mhc_side_err_what_     = nullptr;
+    swa_boundary_ag_enabled_ = ds41::prefill_swa_boundary::env_enabled();
+    if (swa_boundary_ag_enabled_) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_SWA_BOUNDARY_AG=1 (opt-in 128-row boundary-only SWA KV AllGather)\n",
+                     weights_->rank());
+    }
     {
         namespace mbar = ds41::mhc_behind_ar;
         namespace msh  = ds41::mhc_sharded;
