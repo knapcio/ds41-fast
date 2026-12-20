@@ -1162,6 +1162,7 @@ fn generate(
     let mut idle_until = keepalive.map(|d| Instant::now() + d);
     loop {
         if steps >= max_steps {
+            stream.cancel_for_timeout();
             return Err(GenerationError::TimedOut);
         }
         let Some(tokens) = stream.recv_next_until(&mut wait, idle_until)? else {
@@ -1210,6 +1211,13 @@ fn generate(
             None => None,
         };
         if let Some(status) = status {
+            if finish.is_none() {
+                if matches!(status, Status::Failed(_, _)) {
+                    stream.cancel_for_timeout();
+                } else {
+                    stream.cancel_for_stop();
+                }
+            }
             out.close_text(if status == Status::Completed { "completed" } else { "incomplete" });
             return Ok(status);
         }
