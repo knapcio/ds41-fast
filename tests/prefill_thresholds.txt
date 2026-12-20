@@ -32,7 +32,7 @@
 2 25_attention.cuh: M <= 48
 1 25_attention.cuh: M <= 64
 1 25_attention.cuh: M <= 96
-1 25_attention.cuh: M <= kDecodeGraphMaxM
+2 25_attention.cuh: M <= kDecodeGraphMaxM
 1 25_attention.cuh: M <= kSwaWindow
 2 25_attention.cuh: M <= sharded_max_m_
 2 25_attention.cuh: M > 1024
@@ -172,7 +172,7 @@
 1 ds41_ced_w2_tiled.cuh: kLegacyMinM = 577
 1 ds41_ced_w2_tiled.cuh: kP42dMinM = 320
 1 ds41_ced_w2_tiled.cuh: kSharedRows = 64
-1 ds41_csa2_longctx.cuh: M <= 16
+3 ds41_csa2_longctx.cuh: M <= 16
 1 ds41_csa2_longctx.cuh: M <= 24
 1 ds41_csa2_longctx.cuh: M <= 32
 1 ds41_csa2_longctx.cuh: M >= 16

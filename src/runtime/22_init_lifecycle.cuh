@@ -60,6 +60,8 @@ bool Ds41Tp4Runtime::init(
         }
     }
     aux_stream_used_ = false;
+    aux_stream_drain_failed_ = false;
+    forward_is_prefill_ = false;
     if (!check_cuda(cudaEventCreateWithFlags(&ev_moe_in_ready_, cudaEventDisableTiming), "ev_moe_in_ready", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_shared_done_, cudaEventDisableTiming), "ev_shared_done", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_l2pf_trigger_, cudaEventDisableTiming), "ev_l2pf_trigger", err_out) ||
@@ -1674,6 +1676,8 @@ void Ds41Tp4Runtime::destroy() {
     kv_cap_prechecked_ = false;
     prestaged_engram_mask_ = 0u;
     aux_stream_used_ = false;
+    aux_stream_drain_failed_ = false;
+    forward_is_prefill_ = false;
     unload_eagle3();
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     freep(d_rope_freqs_);

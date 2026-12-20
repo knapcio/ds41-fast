@@ -151,9 +151,118 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         }
     };
 
-    // 0. Layer 20 compressed KV + index K source-write runs AHEAD of Q/KV projection
-    //    (reads only d_x_in; Pass 11B: shards comp_wkv + comp_norm on M/4 when sp_active -> 10x smaller AG!).
-    if (layer_id == 20 && !kv_source_already_written) {
+    // 0. Compressed KV + index K source-write:
+    //    - Non-SP decode (L2, L8, L14, L20): fork onto s_aux_ ahead of q_a_kv so its dense
+    //      projections + serial pool/norm/write kernels overlap q_ag + q_norms + wq_b (0-ULP!).
+    //    - Otherwise: Layer 20 runs ahead of Q/KV on stream_; L2/L8/L14 run after q_b.
+    struct KvWriteJoinGuard {
+        cudaStream_t main_s;
+        cudaStream_t aux_s;
+        cudaEvent_t ev_done;
+        bool* aux_used;
+        bool* aux_drain_failed;
+        std::string* err_out;
+        bool forked = false;
+        bool done_recorded = false;
+
+        void handle_join_failure(cudaError_t fail_err, const char* op, const char* ctx, std::string* err) noexcept {
+            forked = false; // Disarm so destructor never retries and discards.
+            cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
+            cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
+            const bool main_cap_ok = (cudaStreamIsCapturing(main_s, &main_cap) == cudaSuccess);
+            const bool aux_cap_ok  = (cudaStreamIsCapturing(aux_s, &aux_cap) == cudaSuccess);
+            const bool capturing =
+                (!main_cap_ok || main_cap != cudaStreamCaptureStatusNone) ||
+                (!aux_cap_ok  || aux_cap  != cudaStreamCaptureStatusNone);
+            cudaError_t sync_err = cudaSuccess;
+            if (!capturing) {
+                // Eager path: drain s_aux_ so caller recovery cannot reuse shared scratch/pool
+                // while partially enqueued KV work is still in flight.
+                sync_err = cudaStreamSynchronize(aux_s);
+                if (sync_err == cudaSuccess) {
+                    *aux_used = false;
+                    *aux_drain_failed = false;
+                } else {
+                    *aux_drain_failed = true;
+                }
+            }
+            // Capture path: cudaStreamSynchronize is invalid during capture; leave *aux_used
+            // set for capture teardown and propagate the explicit error.
+            std::string msg = std::string(ctx) + " (" + op + "): " + cudaGetErrorString(fail_err);
+            if (!capturing && sync_err != cudaSuccess) {
+                msg += std::string("; s_aux_ sync failed: ") + cudaGetErrorString(sync_err);
+            }
+            if (err != nullptr) {
+                if (err->empty()) *err = msg;
+                else { *err += "; "; *err += msg; }
+            } else {
+                std::fprintf(stderr, "[ds41_tp4] %s\n", msg.c_str());
+            }
+        }
+
+        bool join(std::string* err, const char* ctx) noexcept {
+            if (!forked) return true;
+            forked = false;
+            if (!done_recorded) {
+                const cudaError_t rec_err = cudaEventRecord(ev_done, aux_s);
+                if (rec_err != cudaSuccess) {
+                    handle_join_failure(rec_err, "record", ctx, err);
+                    return false;
+                }
+                done_recorded = true;
+            }
+            const cudaError_t wait_err = cudaStreamWaitEvent(main_s, ev_done, 0);
+            if (wait_err != cudaSuccess) {
+                handle_join_failure(wait_err, "wait", ctx, err);
+                return false;
+            }
+            *aux_used = false;
+            *aux_drain_failed = false;
+            return true;
+        }
+
+        ~KvWriteJoinGuard() {
+            if (forked) {
+                (void)join(err_out, "kv_write side cleanup join");
+            }
+        }
+    } kv_write_join_guard{stream_, s_aux_, ev_aux_idle_, &aux_stream_used_, &aux_stream_drain_failed_, err_out};
+
+    bool kv_poison_active = false;
+#ifdef DS41_TEST_POISON
+    kv_poison_active = test_poison.on || (test_poison.layer >= 0);
+#endif
+    const bool can_overlap_kv_write =
+        env_kv_write_side_stream() &&
+        (!forward_is_prefill_) &&
+        (!aux_stream_drain_failed_) &&
+        (!kv_poison_active) &&
+        is_kv_source_layer(layer_id) && !kv_source_already_written &&
+        (!sp_active) && (!force_prefill_kernels) && (M_q == M) &&
+        (M >= 1 && M <= kDecodeGraphMaxM) &&
+        (s_aux_ != nullptr) && (ev_l2pf_trigger_ != nullptr) && (ev_aux_idle_ != nullptr) &&
+        (kv_pool_.resume_redirects_armed() <= 0) && (op_prof_ == nullptr);
+    if (can_overlap_kv_write) {
+        if (!check_cuda(cudaEventRecord(ev_l2pf_trigger_, stream_), "kv_write side fork record", err_out) ||
+            !check_cuda(cudaStreamWaitEvent(s_aux_, ev_l2pf_trigger_, 0), "kv_write side fork wait", err_out)) {
+            return false;
+        }
+        // Arm join guard immediately once the fork succeeds, before any s_aux_ work is queued.
+        aux_stream_used_ = true;
+        kv_write_join_guard.forked = true;
+        if (!run_kv_source_write(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out,
+                                 /*sp_active=*/false, /*comm_s=*/nullptr, /*exec_s=*/s_aux_)) {
+            (void)kv_write_join_guard.join(err_out, "kv_write side error join");
+            return false;
+        }
+        const cudaError_t rec_err = cudaEventRecord(ev_aux_idle_, s_aux_);
+        if (rec_err != cudaSuccess) {
+            kv_write_join_guard.handle_join_failure(rec_err, "record", "kv_write side done", err_out);
+            return false;
+        }
+        kv_write_join_guard.done_recorded = true;
+        kv_source_already_written = true;
+    } else if (layer_id == 20 && !kv_source_already_written) {
         if (!run_kv_source_write(layer_id, h_slot_ids, h_positions, M, sp_active ? d_x_norm_ : d_x_in, err_out, sp_active)) {
             return false;
         }
@@ -827,6 +936,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     }
 
     // 3. CSA2 Compressed KV + Sparse Indexer (L >= 2)
+    if (!kv_write_join_guard.join(err_out, "kv_write side join")) {
+        return false;
+    }
     if (ratio > 0 && src_idx >= 0) {
         if (is_kv_source_layer(layer_id) && layer_id != 20 && !kv_source_already_written) {
             if (!run_kv_source_write(layer_id, h_slot_ids, h_positions, M, sp_active ? d_x_norm_ : d_x_in, err_out, sp_active)) {
@@ -1548,9 +1660,13 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             p15k_phys_topk_ptr_ = nullptr;
             p15k_phys_resolved_src_ = -1;
             if (use_longctx && !sp_active && M_q == M && M_q > 0 && M_q <= topk_phys_cap_ && d_topk_phys_ != nullptr) {
-                ds41::longctx::lctx_resolve_topk_phys_rows_kernel<<<M_q, 256, 0, stream_>>>(
+                const bool resolve_pdl =
+                    (!forward_is_prefill_) && (!force_prefill_kernels) &&
+                    ds41::decode_fused::decode_pdl_enabled(M);
+                ds41::longctx::launch_resolve_topk_phys_rows(
                     d_topk_q, d_topk_n_q, d_slot_q, kv_pool_.d_page_tables(), d_topk_phys_,
-                    M_q, src_idx, kv_pool_.max_pages_per_slot());
+                    M_q, src_idx, kv_pool_.max_pages_per_slot(), stream_,
+                    resolve_pdl);
                 topk_phys_resolved_src_ = src_idx;
             } else {
                 topk_phys_resolved_src_ = -1;
@@ -1729,6 +1845,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         }
         o_act_fp8_fused = true;
     } else if (use_lctx_flash_decode) {
+        // Strictly decode-only: gate on true decode (!forward_is_prefill_), total batch M <= 16,
+        // and non-prefill/non-SP so small prompts and multi-slice prefill tails stay untouched.
+        const bool flash_decode_pdl =
+            (!forward_is_prefill_) && (!force_prefill_kernels) && (!sp_active) && (M_q == M) &&
+            ds41::decode_fused::decode_pdl_enabled(M);
         if (env_batch_invariant_exact() > 0) {
             // Strict 0-ULP batch-invariant M=1..1024: USE_P_HI_LO=false, fixed num_splits=(ratio>0 ? 3 : 1),
             // sliced in <=384-row chunks (ZERO extra VRAM, 0/5120 & 0/32320 diffs across M=1..1024!).
@@ -1765,7 +1886,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     eff_inline_win_p0, kv_pool_.d_slot_swa_src(), 0,
                     allow_serial3_m16,
                     slice_can_commit ? kv_pool_.d_win_ring() : nullptr,
-                    slice_can_commit ? &ring_committed_in_attn : nullptr);
+                    slice_can_commit ? &ring_committed_in_attn : nullptr,
+                    flash_decode_pdl);
             }
         } else {
             const int32_t* phys_rows =
@@ -1789,7 +1911,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 eff_inline_win_p0, kv_pool_.d_slot_swa_src(), 0,
                 allow_serial3_m16,
                 can_fuse_ring_commit ? kv_pool_.d_win_ring() : nullptr,
-                can_fuse_ring_commit ? &ring_committed_in_attn : nullptr);
+                can_fuse_ring_commit ? &ring_committed_in_attn : nullptr,
+                flash_decode_pdl);
         }
         o_act_fp8_fused = true;
     } else if (use_cqsp_v2) {

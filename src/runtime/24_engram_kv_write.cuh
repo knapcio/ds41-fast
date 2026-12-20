@@ -164,10 +164,11 @@ bool Ds41Tp4Runtime::run_kv_source_write(
     const __nv_bfloat16* d_x_in,
     std::string* err_out,
     bool sp_active,
-    cudaStream_t comm_s
+    cudaStream_t comm_s,
+    cudaStream_t exec_s
 ) {
     if (kv_pool_.resume_redirects_armed() <= 0) {
-        return run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s);
+        return run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s, exec_s);
     }
     kv_pool_.disarm_completed_resume_redirects(); // idempotent safety net
     const int src_idx = kv_source_index_for_layer(layer_id);
@@ -198,7 +199,7 @@ bool Ds41Tp4Runtime::run_kv_source_write(
             return false;
         }
     }
-    const bool ok = run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s);
+    const bool ok = run_kv_source_write_impl(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out, sp_active, comm_s, exec_s);
     for (int t = 0; t < n_touched; ++t) {
         if (!kv_pool_.apply_resume_redirect(touched[t], src_idx, /*suppress=*/false, stream_)) {
             if (err_out) *err_out = "prefix resume: redirect restore failed";
@@ -216,16 +217,18 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     const __nv_bfloat16* d_x_in,
     std::string* err_out,
     bool sp_active,
-    cudaStream_t comm_s
+    cudaStream_t comm_s,
+    cudaStream_t exec_s
 ) {
     const int ratio = compress_ratio_for_layer(layer_id);
     const int src_idx = kv_source_index_for_layer(layer_id);
     if (ratio <= 0 || src_idx < 0 || !is_kv_source_layer(layer_id)) return true;
 
+    const cudaStream_t s = (exec_s != nullptr) ? exec_s : stream_;
     const LayerWeights& lw = weights_->layer(layer_id);
     const float* freqs32 = d_rope_freqs_ + ((ratio > 0) ? 32 : 0);
 
-    if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
+    if (op_prof_) cudaEventRecord(prof_ev0_, s);
     // Ensure paged compressed pool capacity for all slots in this batch
     // (skipped inside CUDA Graph capture/replay when already pre-checked before launch!)
     if (!kv_cap_prechecked_) {
@@ -237,7 +240,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         }
         for (const auto& [slot, c_need] : max_c_per_slot) {
             if (c_need > 0) {
-                if (!kv_pool_.ensure_compressed_capacity(slot, src_idx, c_need, stream_)) {
+                if (!kv_pool_.ensure_compressed_capacity(slot, src_idx, c_need, s)) {
                     if (err_out) *err_out = "Ds41KvPool compressed page pool exhausted";
                     return false;
                 }
@@ -378,8 +381,8 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         } else {
             launch_linear_dense<true, 0>(
                 d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_latent_,
-                M, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
-            rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, stream_>>>(
+                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s);
+            rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, s>>>(
                 d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
                 kv_fault, fault_rows, fault_slot, nullptr, fault_seq_);
         }
@@ -668,38 +671,38 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         } else {
             launch_linear_dense<false, 0>(
                 d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_ckv_,
-                M, kHeadDim, kHiddenSize, 1.0f, nullptr, stream_);
+                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s);
             launch_linear_dense<false, 0>(
                 d_x_in, lw.comp_wgate.data, lw.comp_wgate.dtype, d_comp_cscore_,
-                M, wg_rows, kHiddenSize, 1.0f, nullptr, stream_);
+                M, wg_rows, kHiddenSize, 1.0f, nullptr, s);
         }
 
         int32_t* d_pair_even = d_comp_pair_even_;
         int32_t* d_save_even = d_comp_save_even_;
         if (!comp_pair_preloaded_) {
-            rt_csa2_build_pairs_kernel<<<(M + 255) / 256, 256, 0, stream_>>>(
+            rt_csa2_build_pairs_kernel<<<(M + 255) / 256, 256, 0, s>>>(
                 d_slot_ids_, d_positions_, d_pair_even, d_save_even, M);
             if (kv_pool_.has_active_fork() && d_fork_meta_ != nullptr && M <= 32) {
-                rt_fork_fix_pair_kernel<<<1, 32, 0, stream_>>>(
+                rt_fork_fix_pair_kernel<<<1, 32, 0, s>>>(
                     static_cast<const ForkMetaDev*>(d_fork_meta_), d_slot_ids_, d_positions_, d_pair_even, M);
             }
         }
-        rt_csa2_pool_2to1_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
+        rt_csa2_pool_2to1_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
             d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_pair_even,
             kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
             d_comp_latent_, M, src_idx, wg_rows);
-        rt_csa2_save_even_carry_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
+        rt_csa2_save_even_carry_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
             d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_save_even,
             kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
             M, src_idx, wg_rows);
         if (kv_pool_.has_any_spec_snapshot()) {
-            rt_csa2_record_spec_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
+            rt_csa2_record_spec_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
                 d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
                 kv_pool_.d_slot_snap_base(),
                 kv_pool_.d_spec_even_ckv(), kv_pool_.d_spec_even_cscore(), kv_pool_.d_spec_even_pos(),
                 M, src_idx, wg_rows);
         }
-        rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, stream_>>>(
+        rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, s>>>(
             d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
             kv_fault, one_slot ? nullptr : d_slot_ids_, fault_slot, d_positions_, fault_seq_); // row m is batch row m here
     }
@@ -739,7 +742,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps);
         }
     } else {
-        rt_csa2_write_compressed_pool_kernel<<<M, 256, 0, stream_>>>(
+        rt_csa2_write_compressed_pool_kernel<<<M, 256, 0, s>>>(
             d_comp_latent_,
             lw.idx_wk.data, lw.idx_wk.dtype,
             lw.idx_k_norm.data, lw.idx_k_norm.dtype,
@@ -749,7 +752,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps,
             kv_pool_.d_idx_k_packed_pool());
         if (kv_pool_.has_active_fork() && d_fork_meta_ != nullptr) {
-            rt_fork_sync_prefix_comp_kv_kernel<<<8, 256, 0, stream_>>>(
+            rt_fork_sync_prefix_comp_kv_kernel<<<8, 256, 0, s>>>(
                 static_cast<const ForkMetaDev*>(d_fork_meta_),
                 kv_pool_.d_page_tables(),
                 kv_pool_.d_comp_kv_pool(),
@@ -760,7 +763,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         }
     }
     if (op_prof_) {
-        cudaEventRecord(prof_ev1_, stream_);
+        cudaEventRecord(prof_ev1_, s);
         cudaEventSynchronize(prof_ev1_);
         float ms = 0.0f;
         cudaEventElapsedTime(&ms, prof_ev0_, prof_ev1_);

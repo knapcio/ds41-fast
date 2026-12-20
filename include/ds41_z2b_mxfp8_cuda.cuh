@@ -24,6 +24,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#ifdef __CUDACC__
+#include <cuda/atomic>
+#endif
 
 #include <cstdint>
 #include <cstring>
@@ -209,6 +212,16 @@ inline void prefer_max_shared(KernelFn* fn, size_t max_dyn_smem = 0u) {
 namespace dev {
 
 static constexpr uint32_t kFullMask = 0xFFFFFFFFu;
+
+// A warp/CTA barrier publishes all producers to lane 0. The acq_rel chain
+// joins those publications at the final leader. A second warp barrier must
+// precede cooperative reads of other CTAs' scratch. Reuse is stream ordered.
+__device__ __forceinline__ bool last_arrival(uint32_t* counter, uint32_t expected) {
+    ::cuda::atomic_ref<uint32_t, ::cuda::thread_scope_device> ctr(*counter);
+    if (ctr.fetch_add(1u, ::cuda::memory_order_acq_rel) + 1u != expected) return false;
+    ctr.store(0u, ::cuda::memory_order_relaxed);
+    return true;
+}
 
 struct BulkEscReader {
     uint32_t* sm;
@@ -1829,6 +1842,11 @@ void z2b_mxfp8_decode_woa_atomic_quant_kernel(
         }
     }
 
+    // DRAM weight reads are done. Trigger downstream wo_b across ALL 256 CTAs BEFORE
+    // scratch store + threadfence + atomicAdd + FP8 quant (fixing the old !is_last skip
+    // without contending for DRAM during the K-loop).
+    if constexpr (USE_PDL) ptx::pdl_launch_dependents();
+
     const uint32_t col = n_local + 2u * t;
     const uint32_t g_c_col = gl * c_group_off;
     if (mm.live0) {
@@ -1844,16 +1862,15 @@ void z2b_mxfp8_decode_woa_atomic_quant_kernel(
         }
     }
 
-    __threadfence();
     __syncwarp();
     const uint32_t blk32_global = (gl * N_per_group + n_local) >> 5u;
     const uint32_t blk32_local  = n_local >> 5u;
     int is_last_l0 = 0;
     if (lane == 0u) {
-        const uint32_t prev = atomicAdd(blk_arrive_ctr + blk32_global, 1u);
-        if (prev + 1u == 4u) { blk_arrive_ctr[blk32_global] = 0u; is_last_l0 = 1; }
+        is_last_l0 = dev::last_arrival(blk_arrive_ctr + blk32_global, 4u) ? 1 : 0;
     }
     const int is_last = __shfl_sync(0xFFFFFFFFu, is_last_l0, 0);
+    __syncwarp();
     if (!is_last) return;
 
     const uint32_t c_kb = c_row_stride >> 5u;
@@ -1881,7 +1898,6 @@ void z2b_mxfp8_decode_woa_atomic_quant_kernel(
             q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
         if (q_sub == 0u) C_sc_out[static_cast<size_t>(r) * c_kb + g_c_kb + blk32_local] = s;
     }
-    if constexpr (USE_PDL) ptx::pdl_launch_dependents();
 }
 
 // ============================================================================

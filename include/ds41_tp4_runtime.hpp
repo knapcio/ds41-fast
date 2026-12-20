@@ -2263,7 +2263,8 @@ private:
         const __nv_bfloat16* d_x_in,
         std::string* err_out,
         bool sp_active = false,
-        cudaStream_t comm_s = nullptr
+        cudaStream_t comm_s = nullptr,
+        cudaStream_t exec_s = nullptr
     );
     bool run_kv_source_write_impl(
         int layer_id,
@@ -2273,7 +2274,8 @@ private:
         const __nv_bfloat16* d_x_in,
         std::string* err_out,
         bool sp_active,
-        cudaStream_t comm_s
+        cudaStream_t comm_s,
+        cudaStream_t exec_s = nullptr
     );
     // `base` and `row_bytes` describe the buffer a region lies in. row_bytes = 0: prefill-only buffer.
     struct PrefillLiveRegion { void* ptr; size_t bytes; const void* base; size_t row_bytes; };
@@ -2310,6 +2312,7 @@ private:
         bool glp_fold_at_exit, // apply direction[end_layer - 1] (GLP hc_fold) while closing the last layer
         std::string* err_out
     );
+    bool rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept;
     bool run_attention_sublayer(
         int layer_id,
         const int32_t* h_slot_ids,
@@ -2508,6 +2511,7 @@ private:
     const int32_t*          seed_graph_pos_ = nullptr;
     bool                    seed_graph_failed_ = false;
     bool                    aux_stream_used_ = false;
+    bool                    aux_stream_drain_failed_ = false;
     bool                    initialized_ = false;
     uint32_t                comm_seq_ = 1;
 
@@ -2544,6 +2548,7 @@ private:
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_core_fork_task_ = nullptr;
     bool           mhc_side_decode_scope_ = false; // inside run_decode_graph_segment's layer loop
     bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
+    bool           forward_is_prefill_    = false; // true while forward_tokens runs a prefill batch
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
     float*         d_mhc_inv_rms_ = nullptr; // [16] Pass 9C: 4-CTA broadcast inv_rms
     uint32_t*      d_mhc_barrier_ = nullptr; // [32] Pass 9C: [0..15]=arrive_ctr, [16..31]=epoch

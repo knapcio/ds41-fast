@@ -3397,21 +3397,29 @@ inline bool launch_decode_moe_lpt_ordered(
         constexpr bool M32 = decltype(m32_tag)::value;
         constexpr bool INP = decltype(inp_tag)::value;
         constexpr int DMR  = decltype(dmr_tag)::value;
-        // Use ordinary launches on both sides of the event. In particular W2
-        // cannot start under PDL before all W1W3 writes and the join complete.
+        // W1W3 immediately follows router_shared (before the shared_w2 event join),
+        // so input-side PDL on W1W3 cleanly overlaps launch with router_shared.
+        // W2 still sits after the event join and stays non-PDL until decoupled.
         auto w1w3 = [&] {
             constexpr bool C1 = decltype(w1w3_tag)::value;
-            static const bool c_w1w3 = (
-                cudaFuncSetAttribute(
-                    rt_moe_decode_w1w3_lpt_kernel<F16, false, DMR, C1>,
-                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared),
-                true);
-            (void)c_w1w3;
-            rt_moe_decode_w1w3_lpt_kernel<F16, false, DMR, C1><<<grid, 128, 0, stream>>>(
-                d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
-                d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
-                d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink);
+            auto run_w1w3 = [&](auto pdl_tag) {
+                constexpr bool PDL = decltype(pdl_tag)::value;
+                auto kernel = rt_moe_decode_w1w3_lpt_kernel<F16, PDL, DMR, C1>;
+                static const bool c_w1w3 = (
+                    cudaFuncSetAttribute(
+                        kernel,
+                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                        cudaSharedmemCarveoutMaxShared),
+                    true);
+                (void)c_w1w3;
+                detail::launch_pdl_kernel<PDL>(
+                    dim3(grid), dim3(128), 0, stream, kernel,
+                    d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+                    d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
+                    d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink);
+            };
+            if (use_pdl) run_w1w3(std::true_type{});
+            else         run_w1w3(std::false_type{});
         };
         auto w2 = [&] {
             constexpr bool C1 = decltype(w2_tag)::value;

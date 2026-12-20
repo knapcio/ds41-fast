@@ -2,6 +2,76 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/27_layer_forward.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+bool Ds41Tp4Runtime::rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept {
+    if ((!aux_stream_used_ && !aux_stream_drain_failed_) || s_aux_ == nullptr) {
+        return true;
+    }
+    auto append_err = [](std::string* err, const std::string& msg) {
+        if (err != nullptr) {
+            if (err->empty()) *err = msg;
+            else { *err += "; "; *err += msg; }
+        } else {
+            std::fprintf(stderr, "[ds41_tp4] %s\n", msg.c_str());
+        }
+    };
+    auto is_either_capturing = [&]() noexcept -> bool {
+        cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
+        cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
+        const bool main_cap_ok = (cudaStreamIsCapturing(stream_, &main_cap) == cudaSuccess);
+        const bool aux_cap_ok  = (cudaStreamIsCapturing(s_aux_, &aux_cap) == cudaSuccess);
+        return (!main_cap_ok || main_cap != cudaStreamCaptureStatusNone) ||
+               (!aux_cap_ok  || aux_cap  != cudaStreamCaptureStatusNone);
+    };
+    if (aux_stream_drain_failed_) {
+        // A prior eager drain failed on s_aux_; do not retry unchecked event record/wait or clear
+        // aux_stream_used_ until a non-capturing stream synchronize succeeds.
+        if (is_either_capturing()) {
+            append_err(err_out, std::string(ctx) + ": s_aux_ drain previously failed while capturing");
+            return false;
+        }
+        const cudaError_t sync_err = cudaStreamSynchronize(s_aux_);
+        if (sync_err == cudaSuccess) {
+            aux_stream_used_ = false;
+            aux_stream_drain_failed_ = false;
+            return true;
+        }
+        append_err(err_out, std::string(ctx) + ": s_aux_ drain retry failed: " + cudaGetErrorString(sync_err));
+        return false;
+    }
+    if (ev_aux_idle_ == nullptr) {
+        append_err(err_out, std::string(ctx) + ": ev_aux_idle_ is null with aux_stream_used_=true");
+        return false;
+    }
+    const cudaError_t rec_err = cudaEventRecord(ev_aux_idle_, s_aux_);
+    const cudaError_t wait_err = (rec_err == cudaSuccess)
+        ? cudaStreamWaitEvent(stream_, ev_aux_idle_, 0)
+        : cudaSuccess;
+    if (rec_err == cudaSuccess && wait_err == cudaSuccess) {
+        aux_stream_used_ = false;
+        return true;
+    }
+    const cudaError_t fail_err = (rec_err != cudaSuccess) ? rec_err : wait_err;
+    const char* op = (rec_err != cudaSuccess) ? "record" : "wait";
+    const bool capturing = is_either_capturing();
+    cudaError_t sync_err = cudaSuccess;
+    if (!capturing) {
+        sync_err = cudaStreamSynchronize(s_aux_);
+        if (sync_err == cudaSuccess) {
+            aux_stream_used_ = false;
+            aux_stream_drain_failed_ = false;
+        } else {
+            aux_stream_drain_failed_ = true;
+        }
+    }
+    // Fail closed: never clear aux_stream_used_ if neither event join nor eager drain succeeded.
+    std::string msg = std::string(ctx) + " (" + op + "): " + cudaGetErrorString(fail_err);
+    if (!capturing && sync_err != cudaSuccess) {
+        msg += std::string("; s_aux_ sync failed: ") + cudaGetErrorString(sync_err);
+    }
+    append_err(err_out, msg);
+    return false;
+}
+
 bool Ds41Tp4Runtime::forward_single_layer_device(
     int layer_id,
     const int32_t* h_slot_ids,
@@ -12,6 +82,9 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     float* d_pre_mix,
     std::string* err_out
 ) {
+    if (aux_stream_drain_failed_) {
+        if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device entry")) return false;
+    }
     topk_phys_resolved_src_ = -1;
     cqsp64_phys_resolved_src_ = -1;
     p15k_phys_topk_ptr_ = nullptr;
@@ -20,10 +93,8 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     const bool ok = forward_single_layer_impl(
         layer_id, h_slot_ids, h_token_ids, h_positions, M, d_h4, d_pre_mix,
         ds41::mhc_behind_ar::MhcLayerCarryState::none(), nullptr, &dummy_next, err_out);
-    if (aux_stream_used_ && s_aux_ != nullptr && ev_aux_idle_ != nullptr) {
-        cudaEventRecord(ev_aux_idle_, s_aux_);
-        cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-        aux_stream_used_ = false;
+    if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device aux join")) {
+        return false;
     }
     return ok;
 }
