@@ -448,16 +448,18 @@ public:
             hcfg.combined_budget_bytes = hcfg.tier2_budget_bytes;
             hcfg.verify_integrity = false; // Zero CRC overhead on hot DRAM lookups
             hcfg.admit_misses_to_tier2 = true;
+            hcfg.tinylfu_admission = ds41::engram::engram_tinylfu_enabled_from_env();
             cache_enabled_ = hot_cache_.init(hcfg);
         }
 
         std::fprintf(stderr,
             "[ds41_engine] rank=%d Engram L1 read rings=%d\n", rank_, layers_[0].read_rings.size());
         std::fprintf(stderr,
-            "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB]/%zu rows, shards=%zu, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
+            "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB]/%zu rows, shards=%zu, tinylfu=%d, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
             rank_, cache_enabled_ ? cache_mb : 0u, cache_auto_res.used_auto_mode ? 1 : 0, mem_avail_mib,
             cache_enabled_ ? hot_cache_.tier2().capacity() : 0u,
             cache_enabled_ ? hot_cache_.tier2().num_shards() : 0u,
+            (cache_enabled_ && hot_cache_.tier2().tinylfu_enabled()) ? 1 : 0,
             prefetch_enabled_ ? 1 : 0,
             draft_pf_enabled_ ? 1 : 0,
             draft_pf_l14_c1_ ? 1 : 0,

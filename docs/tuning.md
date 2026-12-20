@@ -96,6 +96,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_MHC_SIDE_STREAM_PREFILL` | `0` | opt-in | mHC side stream in prefill |
+| `DS41_ENGRAM_TINYLFU` | `0` | opt-in | Scan-resistant Count-Min TinyLFU admission for the Tier-2 Engram cache |
 | `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
 | `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
 | `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |
@@ -182,6 +183,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_LONGCTX_CERT_PRUNE` | `1` | Certified `0-ULP` long-context CSA2 candidate pruning. Set `0` to disable. |
 | `DS41_ENGRAM_PRIO_L1` | `2` | L1→L14 Engram NVMe pipeline serialization (`0` = parallel, `1` = submit-pipelined, `2` = strict serialize). |
 | `DS41_ENGRAM_READ_RINGS` | `4` | io_uring readers that share one L1 Engram read of at least 4,096 rows in a first (non-lookahead) prefill chunk. `1` = single reader, at most `6`. Local I/O only, output is identical. |
+| `DS41_ENGRAM_TINYLFU` | `0` | Opt-in (`1`) scan-resistant 4-hash Count-Min TinyLFU admission filter for the Tier-2 Engram RAM cache. Allocates its sketch strictly inside the Tier-2 budget and shields hot Zipf n-grams from one-shot prefill scans. Local cache policy only, output is identical; off by default pending 4-node TP4 validation. |
 | `DS41_ENGRAM_DRAFT_PREFETCH_FORKS` | `1` | Prefetch Engram L1 rows for chosen fork branches during draft rollout. Set `0` to disable. |
 | `DS41_C1_P43D` | `1` | Queued C1 L1 Engram publication path. Set `0` to disable. Takes effect only with a queued draft from `DS41_C1_GPU_PIPELINE=1`. |
 

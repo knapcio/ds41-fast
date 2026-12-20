@@ -866,6 +866,161 @@ void test_4gib_capacity_math_and_meminfo_clamp() {
         cap_8g, static_cast<double>(req_8g) / (1024.0 * 1024.0));
 }
 
+// ============================================================================
+// Test 8: TinyLFU Opt-In Default, Policy Rejection Contract, and Scan Resistance
+// ============================================================================
+void test_tinylfu_scan_resistance() {
+    using namespace ds41::engram;
+
+    // 0. Env default must be OFF (opt-in) and accept explicit 0/1 overrides.
+    ::unsetenv("DS41_ENGRAM_TINYLFU");
+    CHECK(!engram_tinylfu_enabled_from_env(), "DS41_ENGRAM_TINYLFU must default OFF (opt-in)");
+    ::setenv("DS41_ENGRAM_TINYLFU", "1", 1);
+    CHECK(engram_tinylfu_enabled_from_env(), "DS41_ENGRAM_TINYLFU=1 must enable TinyLFU");
+    ::setenv("DS41_ENGRAM_TINYLFU", "0", 1);
+    CHECK(!engram_tinylfu_enabled_from_env(), "DS41_ENGRAM_TINYLFU=0 must disable TinyLFU");
+    ::unsetenv("DS41_ENGRAM_TINYLFU");
+
+    // 1. Direct SessionEngramReplayCache::insert() policy-rejection contract.
+    {
+        SessionEngramReplayCache small;
+        CHECK(small.init(kPhysicalRowBytes, 64u * 1024u, true, 4u, true), "init tiny TinyLFU shard");
+        CHECK(small.tinylfu_enabled(), "small TinyLFU must be enabled");
+        CHECK(small.memory_bytes() <= 64u * 1024u, "small TinyLFU must stay inside budget");
+
+        std::vector<uint8_t> row(kPhysicalRowBytes);
+        std::vector<uint8_t> out(kPhysicalRowBytes);
+        for (uint64_t i = 0u; i < 4u; ++i) {
+            const EngramKey k{1u, 0u, 1u, i + 1u};
+            fill_deterministic_row(i + 1u, row.data(), kPhysicalRowBytes);
+            bool ev = false, rej = false;
+            CHECK(small.insert(k, row.data(), kPhysicalRowBytes, &ev, &rej), "fill initial slot");
+            CHECK(!ev && !rej, "initial fill must neither evict nor reject");
+            for (int r = 0; r < 8; ++r) {
+                CHECK(small.lookup(k, out.data(), kPhysicalRowBytes), "warm hot entry");
+            }
+        }
+
+        // Insert a cold unseen key: insert() must return false, set rejected_out=true,
+        // leave evicted_out=false, and leave caller's row buffer untouched.
+        const EngramKey cold_k{1u, 0u, 1u, 99999u};
+        fill_deterministic_row(99999u, row.data(), kPhysicalRowBytes);
+        std::vector<uint8_t> cold_expected = row;
+        bool ev = true, rej = false;
+        const bool admitted = small.insert(cold_k, row.data(), kPhysicalRowBytes, &ev, &rej);
+        CHECK(!admitted, "cold key insert must return false on TinyLFU policy rejection");
+        CHECK(!ev, "rejected insert must set evicted_out=false");
+        CHECK(rej, "rejected insert must set rejected_out=true");
+        CHECK(small.admission_rejection_count() == 1u, "rejection counter must increment");
+        CHECK(std::memcmp(row.data(), cold_expected.data(), kPhysicalRowBytes) == 0,
+              "rejected insert must leave caller buffer untouched");
+        CHECK(!small.contains(cold_k), "rejected key must not reside in cache");
+        for (uint64_t i = 0u; i < 4u; ++i) {
+            CHECK(small.contains(EngramKey{1u, 0u, 1u, i + 1u}), "hot victims must survive rejection");
+        }
+    }
+
+    // 2. Full 16-shard scan resistance & strict memory cap under 10x cold scan.
+    constexpr size_t kBudget = 512u * 1024u; // ~1,500 rows across 16 shards
+    HotCacheConfig lru_cfg{};
+    lru_cfg.entry_bytes           = kPhysicalRowBytes;
+    lru_cfg.tier1_budget_bytes    = 0u;
+    lru_cfg.tier2_budget_bytes    = kBudget;
+    lru_cfg.combined_budget_bytes = kBudget;
+    lru_cfg.verify_integrity      = false;
+    lru_cfg.tinylfu_admission     = false;
+
+    HotCacheConfig lfu_cfg = lru_cfg;
+    lfu_cfg.tinylfu_admission = true;
+
+    EngramHotCache lru_cache;
+    EngramHotCache lfu_cache;
+    CHECK(lru_cache.init(lru_cfg), "init pure LRU cache");
+    CHECK(lfu_cache.init(lfu_cfg), "init TinyLFU cache");
+    CHECK(!lru_cache.tier2().tinylfu_enabled(), "pure LRU must report tinylfu_enabled()==false");
+    CHECK(lfu_cache.tier2().tinylfu_enabled(), "TinyLFU must be enabled");
+    CHECK(lfu_cache.tier2_memory_bytes() <= kBudget, "TinyLFU total RAM (incl. sketch) must fit inside budget");
+    CHECK(lfu_cache.total_memory_bytes() <= kBudget, "TinyLFU combined RAM must fit inside budget");
+
+    auto make_key = [](uint64_t gid) -> EngramKey {
+        return EngramKey{static_cast<uint16_t>((gid & 1u) ? 14u : 1u), 0u, 1u, gid};
+    };
+
+    constexpr uint64_t kHotCount = 400u;
+    std::vector<uint8_t> hot_payloads(kHotCount * kPhysicalRowBytes);
+    for (uint64_t i = 0u; i < kHotCount; ++i) {
+        fill_deterministic_row(i + 1000u, hot_payloads.data() + i * kPhysicalRowBytes, kPhysicalRowBytes);
+    }
+
+    auto resolve_and_commit = [&](EngramHotCache& c, const std::vector<uint64_t>& gids, std::vector<uint8_t>& out_buf) -> uint32_t {
+        const uint32_t n = static_cast<uint32_t>(gids.size());
+        out_buf.assign(static_cast<size_t>(n) * kPhysicalRowBytes, 0u);
+        std::vector<EngramLookup> lks(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            lks[i].key = make_key(gids[i]);
+            lks[i].dst_buf = out_buf.data() + static_cast<size_t>(i) * kPhysicalRowBytes;
+            lks[i].byte_len = static_cast<uint32_t>(kPhysicalRowBytes);
+        }
+        ResolveBatchResult res;
+        bool ok = false;
+        if (n >= 1024u) {
+            ok = c.resolve_batch_parallel(lks.data(), n, res, [](size_t cnt, size_t, auto&& fn) { fn(0u, cnt); });
+        } else {
+            ok = c.resolve_batch(lks.data(), n, res);
+        }
+        if (!ok) return 0u;
+        for (const auto& m : res.misses) {
+            fill_deterministic_row(m.key.ngram_hash + 1000u, static_cast<uint8_t*>(m.dst_buf), kPhysicalRowBytes);
+        }
+        c.commit_misses(res.misses);
+        return res.tier2_hits;
+    };
+
+    std::vector<uint64_t> hot_gids(kHotCount);
+    for (uint64_t i = 0u; i < kHotCount; ++i) hot_gids[i] = i;
+    std::vector<uint8_t> tmp_buf;
+    for (int rep = 0; rep < 10; ++rep) {
+        (void)resolve_and_commit(lru_cache, hot_gids, tmp_buf);
+        (void)resolve_and_commit(lfu_cache, hot_gids, tmp_buf);
+    }
+
+    for (uint64_t base = 10000u; base < 22000u; base += 2000u) {
+        std::vector<uint64_t> scan_gids(2000u);
+        for (size_t i = 0u; i < 2000u; ++i) scan_gids[i] = base + i;
+        (void)resolve_and_commit(lru_cache, scan_gids, tmp_buf);
+        (void)resolve_and_commit(lfu_cache, scan_gids, tmp_buf);
+    }
+
+    std::vector<uint8_t> lru_out, lfu_out;
+    const uint32_t lru_hits = resolve_and_commit(lru_cache, hot_gids, lru_out);
+    const uint32_t lfu_hits = resolve_and_commit(lfu_cache, hot_gids, lfu_out);
+    CHECK(std::memcmp(lfu_out.data(), hot_payloads.data(), hot_payloads.size()) == 0,
+          "TinyLFU output must be 0-ULP byte-identical to cold reference");
+    CHECK(std::memcmp(lru_out.data(), hot_payloads.data(), hot_payloads.size()) == 0,
+          "LRU output must be 0-ULP byte-identical to cold reference");
+    CHECK(lru_hits < 40u, "pure LRU must be flushed by 10x cold scan");
+    CHECK(lfu_hits >= 360u, "TinyLFU must retain >=90% of hot working set across 10x cold scan");
+    CHECK(lfu_cache.tier2().admission_rejection_count() > 0u, "TinyLFU must record scan rejections");
+    CHECK(lfu_cache.stats().tier2_admission_rejections == lfu_cache.tier2().admission_rejection_count(),
+          "TinyLFU rejection stats must match shard totals");
+
+    // 3. Newly hot keys (repeatedly probed >12x) must gain admission cleanly (no livelock).
+    std::vector<uint64_t> rising_gids(32u);
+    for (size_t i = 0u; i < rising_gids.size(); ++i) rising_gids[i] = 900000u + i;
+    uint32_t rising_hits = 0u;
+    for (int rep = 0; rep < 20; ++rep) {
+        rising_hits = resolve_and_commit(lfu_cache, rising_gids, tmp_buf);
+    }
+    CHECK(rising_hits == rising_gids.size(), "frequently accessed new keys must gain TinyLFU admission");
+
+    std::printf(
+        "[PASS] test_tinylfu_scan_resistance (hot retained: LRU=%u/%llu vs TinyLFU=%u/%llu, rejects=%llu, mem=%.1fKiB<=512KiB)\n",
+        lru_hits, static_cast<unsigned long long>(kHotCount),
+        lfu_hits, static_cast<unsigned long long>(kHotCount),
+        static_cast<unsigned long long>(lfu_cache.tier2().admission_rejection_count()),
+        static_cast<double>(lfu_cache.tier2_memory_bytes()) / 1024.0);
+}
+
 } // namespace
 
 int main() {
@@ -876,6 +1031,7 @@ int main() {
     test_memory_budget_hard_cap_and_lru_eviction();
     test_corrupted_tag_rejection_and_recovery();
     test_4gib_capacity_math_and_meminfo_clamp();
+    test_tinylfu_scan_resistance();
 
     if (g_failures == 0) {
         std::printf("ALL ENGRAM HOT CACHE TESTS PASSED (0 failures)\n");

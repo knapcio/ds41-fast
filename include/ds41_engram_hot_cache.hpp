@@ -613,12 +613,13 @@ public:
     bool init(size_t entry_bytes,
               size_t budget_bytes,
               bool verify_integrity = true,
-              size_t max_entries_override = 0u) {
+              size_t max_entries_override = 0u,
+              bool tinylfu_admission = false) {
         std::array<std::unique_lock<std::mutex>, kMaxShards> locks;
         for (size_t s = 0u; s < kMaxShards; ++s) {
             locks[s] = std::unique_lock<std::mutex>(shards_[s].mu);
         }
-        return init_locked(entry_bytes, budget_bytes, verify_integrity, max_entries_override);
+        return init_locked(entry_bytes, budget_bytes, verify_integrity, max_entries_override, tinylfu_admission);
     }
 
     void clear() noexcept {
@@ -640,15 +641,20 @@ public:
         return lookup_shard_locked(sh, key, dst_buf, dst_len, corrupted_out);
     }
 
-    // O(1) insert or update. If cache is full, evicts the LRU tail entry.
-    // Returns true if inserted/updated, false if disabled (capacity == 0) or invalid input.
+    // O(1) insert or update. If the shard is full, evicts the LRU tail entry unless
+    // TinyLFU admission rejects a colder incoming key (promoting the hotter tail victim
+    // to MRU). Returns true if inserted/updated; returns false if disabled (capacity == 0),
+    // given invalid input, or rejected by TinyLFU admission policy (in which case
+    // `*rejected_out`, if non-null, is set to true and the caller's fetched buffer is
+    // left untouched).
     bool insert(const EngramKey& key,
                 const void* src_buf,
                 size_t src_len,
-                bool* evicted_out = nullptr) noexcept {
+                bool* evicted_out = nullptr,
+                bool* rejected_out = nullptr) noexcept {
         Shard& sh = shards_[shard_index_for(key)];
         std::lock_guard<std::mutex> lk(sh.mu);
-        return insert_shard_locked(sh, key, src_buf, src_len, evicted_out);
+        return insert_shard_locked(sh, key, src_buf, src_len, evicted_out, rejected_out);
     }
 
     bool contains(const EngramKey& key) const noexcept {
@@ -717,13 +723,27 @@ public:
         return total;
     }
 
+    uint64_t admission_rejection_count() const noexcept {
+        uint64_t total = 0u;
+        for (size_t s = 0u; s < num_shards_; ++s) {
+            std::lock_guard<std::mutex> lk(shards_[s].mu);
+            total += shards_[s].admission_rejections;
+        }
+        return total;
+    }
+
+    bool tinylfu_enabled() const noexcept {
+        return tinylfu_admission_;
+    }
+
     size_t memory_bytes() const noexcept {
         size_t total = 0u;
         for (size_t s = 0u; s < num_shards_; ++s) {
             std::lock_guard<std::mutex> lk(shards_[s].mu);
             total += shards_[s].nodes.capacity() * sizeof(Node) +
                      shards_[s].buckets.capacity() * sizeof(uint32_t) +
-                     shards_[s].payloads.capacity();
+                     shards_[s].payloads.capacity() +
+                     shards_[s].sketch.memory_bytes();
         }
         return total;
     }
@@ -756,11 +776,78 @@ private:
     static constexpr uint32_t kInvalidIdx   = std::numeric_limits<uint32_t>::max();
     static constexpr uint32_t kFlagOccupied = 1u;
 
+    // 4-hash Count-Min TinyLFU frequency sketch with saturating uint8_t counters and
+    // periodic halving every `10 * counters.size()` observations.
+    //
+    // Adapted in C++17 from NVIDIA Flare (`helios/src/engram/cache.rs`, `Frequency`),
+    // licensed under the Apache License, Version 2.0 (see THIRD_PARTY_LICENSES/Apache-2.0-Flare.txt).
+    //
+    // Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+    // Copyright 2026 Flare community contributors
+    // SPDX-License-Identifier: Apache-2.0
+    //
+    // Modifications: ported to C++17 inside SessionEngramReplayCache::Shard using
+    // ds41::engram::hash_engram_key() hashes, per-shard mutex synchronization,
+    // and hard Tier-2 memory-budget accounting.
+    struct TinyLfuSketch {
+        std::vector<uint8_t> counters;
+        size_t               samples = 0u;
+
+        bool active() const noexcept { return counters.size() >= 16u; }
+        size_t memory_bytes() const noexcept { return counters.capacity(); }
+
+        void reset() noexcept {
+            counters.clear();
+            counters.shrink_to_fit();
+            samples = 0u;
+        }
+
+        void clear() noexcept {
+            std::fill(counters.begin(), counters.end(), uint8_t(0u));
+            samples = 0u;
+        }
+
+        void init(size_t total_bytes) {
+            counters.assign(total_bytes, uint8_t(0u));
+            samples = 0u;
+        }
+
+        inline uint8_t estimate_hash(uint64_t h) const noexcept {
+            if (!active()) return 0u;
+            const size_t width = counters.size() >> 2u;
+            const size_t mask  = width - 1u;
+            uint8_t mn = 255u;
+            for (size_t i = 0u; i < 4u; ++i) {
+                const uint64_t rot = (i == 0u) ? h : ((h >> (i * 16u)) | (h << (64u - i * 16u)));
+                const uint8_t v = counters[i * width + (static_cast<size_t>(rot) & mask)];
+                if (v < mn) mn = v;
+            }
+            return mn;
+        }
+
+        inline void observe_hash(uint64_t h) noexcept {
+            if (!active()) return;
+            ++samples;
+            if (samples >= counters.size() * 10u) {
+                for (uint8_t& c : counters) c >>= 1u;
+                samples = 0u;
+            }
+            const size_t width = counters.size() >> 2u;
+            const size_t mask  = width - 1u;
+            for (size_t i = 0u; i < 4u; ++i) {
+                const uint64_t rot = (i == 0u) ? h : ((h >> (i * 16u)) | (h << (64u - i * 16u)));
+                uint8_t& cell = counters[i * width + (static_cast<size_t>(rot) & mask)];
+                if (cell < 255u) ++cell;
+            }
+        }
+    };
+
     struct alignas(64) Shard {
         mutable std::mutex    mu;
         std::vector<uint32_t> buckets;
         std::vector<Node>     nodes;
         std::vector<uint8_t>  payloads;
+        TinyLfuSketch         sketch;
         size_t                capacity             = 0u;
         size_t                size                 = 0u;
         size_t                allocated            = 0u;
@@ -770,6 +857,7 @@ private:
         uint64_t              evictions            = 0u;
         uint64_t              inserts              = 0u;
         uint64_t              integrity_rejections = 0u;
+        uint64_t              admission_rejections = 0u;
     };
 
     static size_t bucket_count_for(size_t capacity) noexcept {
@@ -784,6 +872,7 @@ private:
         sh.buckets.shrink_to_fit();
         sh.payloads.clear();
         sh.payloads.shrink_to_fit();
+        sh.sketch.reset();
         sh.capacity             = 0u;
         sh.size                 = 0u;
         sh.allocated            = 0u;
@@ -793,34 +882,61 @@ private:
         sh.evictions            = 0u;
         sh.inserts              = 0u;
         sh.integrity_rejections = 0u;
+        sh.admission_rejections = 0u;
     }
 
     bool init_locked(size_t entry_bytes,
                      size_t budget_bytes,
                      bool verify_integrity,
-                     size_t max_entries_override) {
+                     size_t max_entries_override,
+                     bool tinylfu_admission) {
         for (size_t s = 0u; s < kMaxShards; ++s) {
             reset_shard_locked(shards_[s]);
         }
 
-        entry_bytes_      = entry_bytes;
-        budget_bytes_     = budget_bytes;
-        verify_integrity_ = verify_integrity;
-        capacity_         = 0u;
-        num_shards_       = 1u;
+        entry_bytes_       = entry_bytes;
+        budget_bytes_      = budget_bytes;
+        verify_integrity_  = verify_integrity;
+        tinylfu_admission_ = false;
+        capacity_          = 0u;
+        num_shards_        = 1u;
 
         if (entry_bytes == 0u || entry_bytes > kMaxEntryBytes) return false;
-        size_t cap = max_capacity_for_budget(budget_bytes, entry_bytes);
-        if (max_entries_override > 0u && max_entries_override < cap) {
-            cap = max_entries_override;
+        size_t cap0 = max_capacity_for_budget(budget_bytes, entry_bytes);
+        if (max_entries_override > 0u && max_entries_override < cap0) {
+            cap0 = max_entries_override;
         }
-        if (cap == 0u) {
+        if (cap0 == 0u) {
             return true; // Disabled cleanly within budget
         }
 
         // Shard into 16 independent layer+hash LRU shards for all non-tiny caches
         // (preserves exact single-LRU behavior for tiny unit-test capacities / overrides).
-        const size_t nsh = (cap >= 512u && max_entries_override == 0u) ? kMaxShards : 1u;
+        const size_t nsh = (cap0 >= 512u && max_entries_override == 0u) ? kMaxShards : 1u;
+
+        // Reserve bounded TinyLFU Count-Min Sketch bytes strictly inside `budget_bytes`.
+        size_t per_shard_hist = 0u;
+        size_t eff_budget = budget_bytes;
+        if (tinylfu_admission && budget_bytes >= 256u) {
+            const size_t raw_total_hist = std::clamp<size_t>(budget_bytes / 64u, 16u * nsh, 1ull << 20);
+            size_t sh_hist = detail::next_pow2_size(std::max<size_t>(16u, raw_total_hist / nsh));
+            while (sh_hist > 16u && sh_hist * nsh > budget_bytes / 16u) {
+                sh_hist >>= 1u;
+            }
+            if (sh_hist >= 16u && sh_hist * nsh < budget_bytes) {
+                per_shard_hist = sh_hist;
+                eff_budget = budget_bytes - per_shard_hist * nsh;
+            }
+        }
+
+        size_t cap = max_capacity_for_budget(eff_budget, entry_bytes);
+        if (max_entries_override > 0u && max_entries_override < cap) {
+            cap = max_entries_override;
+        }
+        if (cap == 0u) {
+            return true;
+        }
+
         std::array<size_t, kMaxShards> shard_caps{};
         if (nsh == 1u) {
             shard_caps[0] = cap;
@@ -842,8 +958,8 @@ private:
                 }
                 return tot;
             };
-            while (total_req() > budget_bytes) {
-                size_t over = total_req() - budget_bytes;
+            while (total_req() > eff_budget) {
+                size_t over = total_req() - eff_budget;
                 const size_t per_slot = sizeof(Node) + entry_bytes_;
                 size_t step_all = std::max<size_t>(1u, over / (nsh * per_slot));
                 bool any_dec = false;
@@ -852,7 +968,7 @@ private:
                         const size_t dec = std::min(step_all, shard_caps[s] - 1u);
                         shard_caps[s] -= dec;
                         any_dec = true;
-                        if (total_req() <= budget_bytes) break;
+                        if (total_req() <= eff_budget) break;
                     }
                 }
                 if (!any_dec) break;
@@ -873,6 +989,9 @@ private:
                 shards_[s].buckets.assign(bucket_cnt, kInvalidIdx);
                 shards_[s].nodes.resize(scap);
                 shards_[s].payloads.resize(payload_bytes);
+                if (per_shard_hist >= 16u) {
+                    shards_[s].sketch.init(per_shard_hist);
+                }
                 shards_[s].capacity = scap;
                 total_allocated_cap += scap;
             }
@@ -881,8 +1000,9 @@ private:
             return false;
         }
 
-        num_shards_ = nsh;
-        capacity_   = total_allocated_cap;
+        num_shards_        = nsh;
+        capacity_          = total_allocated_cap;
+        tinylfu_admission_ = (per_shard_hist >= 16u);
         return true;
     }
 
@@ -893,6 +1013,7 @@ private:
         for (size_t i = 0u; i < sh.allocated; ++i) {
             sh.nodes[i] = Node{};
         }
+        sh.sketch.clear();
         sh.size      = 0u;
         sh.allocated = 0u;
         sh.head      = kInvalidIdx;
@@ -998,6 +1119,9 @@ private:
                              bool* corrupted_out) noexcept {
         if (corrupted_out) *corrupted_out = false;
         if (sh.capacity == 0u || !dst_buf || dst_len != entry_bytes_) return false;
+        if (sh.sketch.active()) {
+            sh.sketch.observe_hash(hash_engram_key(key));
+        }
         const uint32_t idx = find_index_shard_locked(sh, key);
         if (idx == kInvalidIdx) return false;
 
@@ -1020,8 +1144,10 @@ private:
                              const EngramKey& key,
                              const void* src_buf,
                              size_t src_len,
-                             bool* evicted_out) noexcept {
+                             bool* evicted_out,
+                             bool* rejected_out = nullptr) noexcept {
         if (evicted_out) *evicted_out = false;
+        if (rejected_out) *rejected_out = false;
         if (sh.capacity == 0u || !src_buf || src_len != entry_bytes_) return false;
 
         const auto* src_bytes = static_cast<const uint8_t*>(src_buf);
@@ -1047,8 +1173,19 @@ private:
             idx = static_cast<uint32_t>(sh.allocated++);
             ++sh.size;
         } else {
-            // Evict LRU tail within this shard
+            // Shard is full: when TinyLFU admission is active, shield hotter LRU-tail entries
+            // from one-shot prefill scan rows (second-chance promote surviving hot victims).
             idx = sh.tail;
+            if (sh.sketch.active()) {
+                const uint8_t inc_freq = sh.sketch.estimate_hash(hash_engram_key(key));
+                const uint8_t vic_freq = sh.sketch.estimate_hash(hash_engram_key(sh.nodes[idx].key));
+                if (inc_freq < vic_freq) {
+                    ++sh.admission_rejections;
+                    lru_move_to_front_shard_locked(sh, idx);
+                    if (rejected_out) *rejected_out = true;
+                    return false;
+                }
+            }
             hash_remove_shard_locked(sh, idx);
             lru_unlink_shard_locked(sh, idx);
             ++sh.evictions;
@@ -1069,11 +1206,12 @@ private:
     }
 
     std::array<Shard, kMaxShards> shards_;
-    size_t                        num_shards_       = 1u;
-    size_t                        entry_bytes_      = 0u;
-    size_t                        budget_bytes_     = 0u;
-    size_t                        capacity_         = 0u;
-    bool                          verify_integrity_ = true;
+    size_t                        num_shards_        = 1u;
+    size_t                        entry_bytes_       = 0u;
+    size_t                        budget_bytes_      = 0u;
+    size_t                        capacity_          = 0u;
+    bool                          verify_integrity_  = true;
+    bool                          tinylfu_admission_ = false;
 };
 
 // ============================================================================
@@ -1087,18 +1225,20 @@ struct HotCacheConfig {
     size_t   tier2_max_entries     = 0u;                         // 0 = derive strictly from tier2_budget_bytes
     bool     verify_integrity      = true;
     bool     admit_misses_to_tier2 = true;
+    bool     tinylfu_admission     = false;                      // Opt-in scan-resistant 4-hash Count-Min TinyLFU filter
 };
 
 struct CacheStats {
-    uint64_t total_lookups        = 0u;
-    uint64_t tier1_hits           = 0u;
-    uint64_t tier2_hits           = 0u;
-    uint64_t nvme_misses          = 0u;
-    uint64_t bytes_saved_nvme     = 0u;
-    uint64_t nvme_bytes_missed    = 0u;
-    uint64_t tier2_inserts        = 0u;
-    uint64_t tier2_evictions      = 0u;
-    uint64_t integrity_rejections = 0u;
+    uint64_t total_lookups              = 0u;
+    uint64_t tier1_hits                 = 0u;
+    uint64_t tier2_hits                 = 0u;
+    uint64_t nvme_misses                = 0u;
+    uint64_t bytes_saved_nvme           = 0u;
+    uint64_t nvme_bytes_missed          = 0u;
+    uint64_t tier2_inserts              = 0u;
+    uint64_t tier2_evictions            = 0u;
+    uint64_t tier2_admission_rejections = 0u;
+    uint64_t integrity_rejections       = 0u;
 
     uint64_t total_hits() const noexcept {
         return tier1_hits + tier2_hits;
@@ -1197,7 +1337,8 @@ public:
 
         cfg_ = cfg;
         tier1_.reset();
-        if (!tier2_.init(cfg_.entry_bytes, cfg_.tier2_budget_bytes, cfg_.verify_integrity, cfg_.tier2_max_entries)) {
+        if (!tier2_.init(cfg_.entry_bytes, cfg_.tier2_budget_bytes, cfg_.verify_integrity,
+                         cfg_.tier2_max_entries, cfg_.tinylfu_admission)) {
             return false;
         }
         reset_stats();
@@ -1576,19 +1717,23 @@ public:
 
         const size_t nsh = tier2_.num_shards();
         if (nsh <= 1u) {
-            uint64_t ins = 0u, ev = 0u;
+            uint64_t ins = 0u, ev = 0u, rej = 0u;
             std::lock_guard<std::mutex> lk(tier2_.shards_[0].mu);
             for (const EngramMiss& m : misses) {
                 if (!m.dst_buf || static_cast<size_t>(m.byte_len) != cfg_.entry_bytes) continue;
                 if (!m.tier1_rejected && tier1_.contains(m.key)) continue;
                 bool evicted = false;
-                if (tier2_.insert_shard_locked(tier2_.shards_[0], m.key, m.dst_buf, cfg_.entry_bytes, &evicted)) {
+                bool rejected = false;
+                if (tier2_.insert_shard_locked(tier2_.shards_[0], m.key, m.dst_buf, cfg_.entry_bytes, &evicted, &rejected)) {
                     ++ins;
                     if (evicted) ++ev;
+                } else if (rejected) {
+                    ++rej;
                 }
             }
             if (ins) stats_tier2_inserts_.fetch_add(ins, std::memory_order_relaxed);
             if (ev)  stats_tier2_evictions_.fetch_add(ev, std::memory_order_relaxed);
+            if (rej) stats_tier2_admission_rejections_.fetch_add(rej, std::memory_order_relaxed);
             return;
         }
 
@@ -1600,7 +1745,7 @@ public:
         }
 
         constexpr size_t kCommitSlice = 256u;
-        uint64_t total_ins = 0u, total_ev = 0u;
+        uint64_t total_ins = 0u, total_ev = 0u, total_rej = 0u;
         for (size_t s = 0u; s < nsh; ++s) {
             const auto& vec = per_shard[s];
             if (vec.empty()) continue;
@@ -1610,15 +1755,19 @@ public:
                 std::lock_guard<std::mutex> lk(sh.mu);
                 for (size_t k = off; k < end; ++k) {
                     bool evicted = false;
-                    if (tier2_.insert_shard_locked(sh, vec[k]->key, vec[k]->dst_buf, cfg_.entry_bytes, &evicted)) {
+                    bool rejected = false;
+                    if (tier2_.insert_shard_locked(sh, vec[k]->key, vec[k]->dst_buf, cfg_.entry_bytes, &evicted, &rejected)) {
                         ++total_ins;
                         if (evicted) ++total_ev;
+                    } else if (rejected) {
+                        ++total_rej;
                     }
                 }
             }
         }
         if (total_ins) stats_tier2_inserts_.fetch_add(total_ins, std::memory_order_relaxed);
         if (total_ev)  stats_tier2_evictions_.fetch_add(total_ev, std::memory_order_relaxed);
+        if (total_rej) stats_tier2_admission_rejections_.fetch_add(total_rej, std::memory_order_relaxed);
     }
 
     // Convenience end-to-end helper:
@@ -1802,20 +1951,22 @@ public:
         stats_nvme_bytes_missed_.store(0u, std::memory_order_relaxed);
         stats_tier2_inserts_.store(0u, std::memory_order_relaxed);
         stats_tier2_evictions_.store(0u, std::memory_order_relaxed);
+        stats_tier2_admission_rejections_.store(0u, std::memory_order_relaxed);
         stats_integrity_rejections_.store(0u, std::memory_order_relaxed);
     }
 
     CacheStats stats() const noexcept {
         CacheStats s{};
-        s.total_lookups        = stats_total_lookups_.load(std::memory_order_relaxed);
-        s.tier1_hits           = stats_tier1_hits_.load(std::memory_order_relaxed);
-        s.tier2_hits           = stats_tier2_hits_.load(std::memory_order_relaxed);
-        s.nvme_misses          = stats_nvme_misses_.load(std::memory_order_relaxed);
-        s.bytes_saved_nvme     = stats_bytes_saved_nvme_.load(std::memory_order_relaxed);
-        s.nvme_bytes_missed    = stats_nvme_bytes_missed_.load(std::memory_order_relaxed);
-        s.tier2_inserts        = stats_tier2_inserts_.load(std::memory_order_relaxed);
-        s.tier2_evictions      = stats_tier2_evictions_.load(std::memory_order_relaxed);
-        s.integrity_rejections = stats_integrity_rejections_.load(std::memory_order_relaxed);
+        s.total_lookups              = stats_total_lookups_.load(std::memory_order_relaxed);
+        s.tier1_hits                 = stats_tier1_hits_.load(std::memory_order_relaxed);
+        s.tier2_hits                 = stats_tier2_hits_.load(std::memory_order_relaxed);
+        s.nvme_misses                = stats_nvme_misses_.load(std::memory_order_relaxed);
+        s.bytes_saved_nvme           = stats_bytes_saved_nvme_.load(std::memory_order_relaxed);
+        s.nvme_bytes_missed          = stats_nvme_bytes_missed_.load(std::memory_order_relaxed);
+        s.tier2_inserts              = stats_tier2_inserts_.load(std::memory_order_relaxed);
+        s.tier2_evictions            = stats_tier2_evictions_.load(std::memory_order_relaxed);
+        s.tier2_admission_rejections = stats_tier2_admission_rejections_.load(std::memory_order_relaxed);
+        s.integrity_rejections       = stats_integrity_rejections_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -1841,6 +1992,7 @@ private:
     std::atomic<uint64_t>    stats_nvme_bytes_missed_{0u};
     std::atomic<uint64_t>    stats_tier2_inserts_{0u};
     std::atomic<uint64_t>    stats_tier2_evictions_{0u};
+    std::atomic<uint64_t>    stats_tier2_admission_rejections_{0u};
     std::atomic<uint64_t>    stats_integrity_rejections_{0u};
     bool                     initialized_ = false;
 };
@@ -1949,6 +2101,12 @@ inline bool engram_gpu_dequant_enabled_from_env() noexcept {
 
 inline bool engram_lookahead_enabled_from_env() noexcept {
     return parse_engram_bool_env("DS41_ENGRAM_LOOKAHEAD", true);
+}
+
+// Opt-in scan-resistant 4-hash Count-Min TinyLFU admission filter for the Tier-2
+// Engram cache (`DS41_ENGRAM_TINYLFU`, default OFF=0; set 1 to enable).
+inline bool engram_tinylfu_enabled_from_env() noexcept {
+    return parse_engram_bool_env("DS41_ENGRAM_TINYLFU", false);
 }
 
 // Pass 18E: 8-way parallel sharded HotCache resolve (`DS41_ENGRAM_PAR_CACHE`, default ON=1).

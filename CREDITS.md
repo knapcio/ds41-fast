@@ -1,6 +1,6 @@
 # Credits & Acknowledgments
 
-`ds41-fast` is an independent implementation in C++17, CUDA (`sm_121a`), `libibverbs` and zero-dependency Rust. No code was copied from other community engines. It builds on the open weights, specifications, research, contributions and tools below.
+`ds41-fast` is an independent implementation in C++17, CUDA (`sm_121a`), `libibverbs` and zero-dependency Rust, except for explicitly attributed third-party components noted below. It builds on the open weights, specifications, research, contributions and tools below.
 
 ## Models, Formats & Platform
 
@@ -8,6 +8,10 @@
 - **NVIDIA** ([DGX Spark](https://docs.nvidia.com/dgx/dgx-spark/), [`NVIDIA/hyperflare-inference`](https://github.com/NVIDIA/hyperflare-inference)) — The GB10 platform, CUDA Toolkit and ConnectX-7 RoCE stack. `hyperflare-inference` demonstrated Python-free Rust serving over precompiled GB10 CUDA engines.
 - **`kimi-fast` and `kimi-sim-v2`** ([`knapcio/kimi-fast`](https://github.com/knapcio/kimi-fast)) — Earlier GB10 engine and cycle simulator. They informed the rank-pack format, Rust frontend, unified-memory budgeting, `io_uring` slab streaming and simulator calibration.
 
+- **NVIDIA Flare** (Apache-2.0, full license text in [`THIRD_PARTY_LICENSES/Apache-2.0-Flare.txt`](THIRD_PARTY_LICENSES/Apache-2.0-Flare.txt)) — `TinyLfuSketch` in `include/ds41_engram_hot_cache.hpp` is adapted in C++17 from Flare's Rust `Frequency` 4-hash Count-Min Sketch (`helios/src/engram/cache.rs`), modified for per-shard mutex synchronization, `ds41::engram::hash_engram_key()` hashing, and hard Tier-2 memory-budget accounting. Upstream `NOTICE`:
+  - `Flare`
+  - `Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.`
+  - `Copyright 2026 Flare community contributors`
 - **DeepSeek DeepGEMM and TileKernels** (MIT) — The router's sorted-four top-6 selection follows DeepGEMM's Mega Gate epilogue (`sm100_mega_gate.cuh`), and the Engram gate's precomputed `q_weight * k_weight` follows TileKernels' `engram_fused_weight`. Both are reimplemented here with this engine's integer keys, tie rules and FP64 summation order (`include/ds41_decode_fused.cuh`, `include/ds41_engram_gate.cuh`).
 
 ## DGX Spark Community & Prior Work
