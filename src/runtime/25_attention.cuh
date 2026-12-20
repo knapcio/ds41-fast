@@ -65,6 +65,109 @@ bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int
         l2pf_windows::wq_b_raw_span(lw.wq_b.weight, lw.wq_b.rows, lw.wq_b.cols, wqb_off_pf, H_local * kHeadDim).valid();
 }
 
+ds41::wo_tma_l2pf::WoTmaQueue Ds41Tp4Runtime::build_wo_tma_queue(
+    int layer_id, const LayerWeights& lw, int M, size_t budget_bytes
+) const {
+    const int W = weights_->world_size();
+    const int R = weights_->rank();
+    const int H_local = kNumHeads / W;
+    const int o_groups_local = H_local / 8;
+    const int o_mid_local_dim = o_groups_local * kOLoraRank;
+    const int group_base = lw.attn_sharded_in_pack ? 0 : (R * o_groups_local);
+    const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
+
+    const void* woa_ptr = nullptr;
+    size_t      woa_bytes = 0u;
+    const void* woa_sc_ptr = nullptr;
+    size_t      woa_sc_bytes = 0u;
+    if (z2b_bridge_ && z2b_bridge_->wo_a_prefetch_span(
+            layer_id, M, kOLoraRank, 4096, o_groups_local, group_base * kOLoraRank,
+            woa_ptr, woa_bytes)) {
+        // Z2B blob already packs scales alongside data.
+    } else if (lw.wo_a.valid() && lw.wo_a.cols == 4096) {
+        const int woa_row_off = group_base * kOLoraRank;
+        if (woa_row_off >= 0 && woa_row_off + o_mid_local_dim <= lw.wo_a.rows) {
+            woa_ptr   = lw.wo_a.weight + static_cast<size_t>(woa_row_off) * lw.wo_a.cols;
+            woa_bytes = static_cast<size_t>(o_mid_local_dim) * lw.wo_a.cols;
+            if ((woa_row_off & 31) == 0 && (o_mid_local_dim & 31) == 0 && (lw.wo_a.cols & 31) == 0) {
+                const size_t sc_cols = static_cast<size_t>(lw.wo_a.cols >> 5);
+                woa_sc_ptr   = lw.wo_a.scale + static_cast<size_t>(woa_row_off >> 5) * sc_cols;
+                woa_sc_bytes = static_cast<size_t>(o_mid_local_dim >> 5) * sc_cols;
+            }
+        }
+    }
+
+    const void* wob_ptr = nullptr;
+    size_t      wob_bytes = 0u;
+    const void* wob_sc_ptr = nullptr;
+    size_t      wob_sc_bytes = 0u;
+    if (z2b_bridge_ && z2b_bridge_->wo_b_prefetch_span(
+            layer_id, M, kHiddenSize, o_mid_local_dim, wob_col_off,
+            wob_ptr, wob_bytes)) {
+        // Z2B blob already packs scales alongside data.
+    } else if (lw.wo_b.valid() && lw.wo_b.rows == kHiddenSize && lw.wo_b.cols == o_mid_local_dim) {
+        wob_ptr   = lw.wo_b.weight;
+        wob_bytes = static_cast<size_t>(lw.wo_b.rows) * lw.wo_b.cols;
+        if ((lw.wo_b.rows & 31) == 0 && (lw.wo_b.cols & 31) == 0) {
+            wob_sc_ptr   = lw.wo_b.scale;
+            wob_sc_bytes = static_cast<size_t>(lw.wo_b.rows >> 5) * static_cast<size_t>(lw.wo_b.cols >> 5);
+        }
+    }
+
+    return ds41::wo_tma_l2pf::plan_queue(
+        woa_ptr, woa_bytes, woa_sc_ptr, woa_sc_bytes,
+        wob_ptr, wob_bytes, wob_sc_ptr, wob_sc_bytes,
+        budget_bytes);
+}
+
+void Ds41Tp4Runtime::disable_wo_tma_l2pf_fail_closed() noexcept {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing =
+        (stream_ != nullptr &&
+         cudaStreamIsCapturing(stream_, &cap) == cudaSuccess &&
+         cap != cudaStreamCaptureStatusNone);
+    if (!capturing) {
+        if (s_wo_l2pf_ != nullptr) (void)cudaStreamSynchronize(s_wo_l2pf_);
+        if (stream_ != nullptr)    (void)cudaStreamSynchronize(stream_);
+    }
+    wo_l2pf_stream_used_ = false;
+    wo_l2pf_cursor_layer_ = -1;
+    wo_stateful_l2pf_enabled_ = false;
+}
+
+bool Ds41Tp4Runtime::join_wo_tma_l2pf_stream(bool on_error) noexcept {
+    wo_l2pf_cursor_layer_ = -1;
+    if (!wo_l2pf_stream_used_) return true;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing =
+        (stream_ != nullptr &&
+         cudaStreamIsCapturing(stream_, &cap) == cudaSuccess &&
+         cap != cudaStreamCaptureStatusNone);
+    if (on_error && !capturing) {
+        disable_wo_tma_l2pf_fail_closed();
+        return false;
+    }
+    if (s_wo_l2pf_ == nullptr || ev_wo_l2pf_join_ == nullptr || stream_ == nullptr) {
+        wo_l2pf_stream_used_ = false;
+        if (!capturing) wo_stateful_l2pf_enabled_ = false;
+        return false;
+    }
+    const cudaError_t e_rec = cudaEventRecord(ev_wo_l2pf_join_, s_wo_l2pf_);
+    const cudaError_t e_wait = (e_rec == cudaSuccess)
+        ? cudaStreamWaitEvent(stream_, ev_wo_l2pf_join_, 0)
+        : e_rec;
+    if (e_rec != cudaSuccess || e_wait != cudaSuccess) {
+        if (!capturing) {
+            disable_wo_tma_l2pf_fail_closed();
+        } else {
+            wo_l2pf_stream_used_ = false;
+        }
+        return false;
+    }
+    wo_l2pf_stream_used_ = false;
+    return true;
+}
+
 bool Ds41Tp4Runtime::run_attention_sublayer(
     int layer_id,
     const int32_t* h_slot_ids,
@@ -558,9 +661,34 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             p20bd::cuda::launch_attn_window_l2pf(plan, 1, 0, stream_, true);
                         }
                     }
-                    if (!comm_.direct_mr_wait_allgather_bf16(elems_per_rank, stream_, ag_pf_ptr, ag_pf_bytes)) {
+                    ds41::wo_tma_l2pf::WoTmaOverflowSpec w2_wo_ovf{};
+                    const ds41::wo_tma_l2pf::WoTmaOverflowSpec* w2_wo_ovf_ptr = nullptr;
+                    if (wo_stateful_l2pf_enabled_ && !sp_active && !force_prefill_kernels &&
+                        M >= 1 && M <= ds41::wo_tma_l2pf::env_max_m() &&
+                        d_wo_l2pf_state_ != nullptr && env_ring_wait_l2pf()) {
+                        const auto q = build_wo_tma_queue(
+                            layer_id, lw, M, ds41::wo_tma_l2pf::env_budget_bytes());
+                        if (q.valid()) {
+                            const bool w1_ran = (wo_l2pf_cursor_layer_ == layer_id);
+                            w2_wo_ovf.queue        = q;
+                            w2_wo_ovf.state        = d_wo_l2pf_state_ + layer_id;
+                            w2_wo_ovf.max_chunks   = q.budget_chunks;
+                            w2_wo_ovf.ns_per_chunk = ds41::wo_tma_l2pf::env_ns_per_chunk();
+                            w2_wo_ovf.reset_cursor = w1_ran ? 0u : 1u;
+                            w2_wo_ovf_ptr          = &w2_wo_ovf;
+                            if (ds41::wo_tma_l2pf::env_skip_wqb()) {
+                                ag_pf_ptr   = nullptr;
+                                ag_pf_bytes = 0u;
+                            }
+                        }
+                    }
+                    if (!comm_.direct_mr_wait_allgather_bf16(elems_per_rank, stream_, ag_pf_ptr, ag_pf_bytes, w2_wo_ovf_ptr)) {
+                        wo_l2pf_cursor_layer_ = -1;
                         if (err_out) *err_out = "TP4 Pass 17D-C Direct-MR QKV AG wait failed";
                         return false;
+                    }
+                    if (w2_wo_ovf_ptr != nullptr) {
+                        wo_l2pf_cursor_layer_ = layer_id;
                     }
                     q_path |= p38a::AgWait;
                     ds41::decode_fused::launch_fused_qkv_post_norms_p12(
@@ -1588,6 +1716,49 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         (M_q >= 24 || force_prefill_kernels ||
          (env_batch_invariant_exact() > 0 && (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0)));
 
+    // DS41_WO_STATEFUL_L2PF (opt-in): stateful cross-window (W1 -> W2 -> W3) 8 KiB TMA bulk
+    // L2 prefetch for wo_a + wo_b on dedicated low-priority `s_wo_l2pf_`, stopped on flash exit.
+    // When active, supersedes the legacy 2 MiB 128B Pass 20B prefetch on `s_aux_`.
+    uint32_t* d_wo_w3_done_epoch = nullptr;
+    const bool run_wo_stateful_w3 = ds41::wo_tma_l2pf::should_run(
+        wo_stateful_l2pf_enabled_, force_prefill_kernels, sp_active, use_enc_cqsp64, use_lctx_flash_decode,
+        M_q, ds41::wo_tma_l2pf::env_max_m(),
+        (s_wo_l2pf_ != nullptr && ev_wo_l2pf_fork_ != nullptr && ev_wo_l2pf_join_ != nullptr && d_wo_l2pf_state_ != nullptr),
+        ds41::wo_tma_l2pf::env_budget_bytes());
+    if (run_wo_stateful_w3) {
+        const auto wo_q = build_wo_tma_queue(
+            layer_id, lw, M_q, ds41::wo_tma_l2pf::env_budget_bytes());
+        if (wo_q.valid()) {
+            const bool has_prior = (wo_l2pf_cursor_layer_ == layer_id);
+            const cudaError_t e_rec  = cudaEventRecord(ev_wo_l2pf_fork_, stream_);
+            const cudaError_t e_wait = (e_rec == cudaSuccess)
+                ? cudaStreamWaitEvent(s_wo_l2pf_, ev_wo_l2pf_fork_, 0)
+                : e_rec;
+            const cudaError_t e_launch = (e_wait == cudaSuccess)
+                ? ds41::wo_tma_l2pf::cuda::launch_w3(
+                      wo_q, d_wo_l2pf_state_ + layer_id, has_prior,
+                      ds41::wo_tma_l2pf::env_ns_per_chunk(), s_wo_l2pf_)
+                : e_wait;
+            if (e_launch == cudaSuccess) {
+                wo_l2pf_stream_used_ = true;
+                d_wo_w3_done_epoch   = &(d_wo_l2pf_state_[layer_id].w3_done_epoch);
+            } else {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                const bool capturing =
+                    (stream_ != nullptr &&
+                     cudaStreamIsCapturing(stream_, &cap) == cudaSuccess &&
+                     cap != cudaStreamCaptureStatusNone);
+                if (capturing) {
+                    if (err_out) *err_out = std::string("WO TMA L2PF W3 launch failed during capture: ") + cudaGetErrorString(e_launch);
+                    return false;
+                }
+                (void)cudaGetLastError();
+                disable_wo_tma_l2pf_fail_closed();
+            }
+        }
+    }
+    if (wo_l2pf_cursor_layer_ == layer_id) wo_l2pf_cursor_layer_ = -1;
+
     // The bulk opt-in alone covers only Z2B blobs. Raw FP8 still requires Pass 20B.
     const bool line_l2pf = ds41::p20bd::env_attn_window_l2pf();
     const bool bulk_l2pf = ds41::p20bd::env_z2b_bulk_l2_prefetch();
@@ -1596,7 +1767,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     const size_t attn_l2pf_cap = ds41::p20bd::clamp_attn_l2pf_cap_bytes(
         ds41::p20bd::env_attn_l2pf_cap_bytes(), ds41::p20bd::env_attn_l2pf_ctas(),
         ds41::p20bd::env_attn_l2pf_pace_ns());
-    const bool run_attn_window_l2pf = ds41::p20bd::should_launch_attn_window_l2pf(
+    const bool run_attn_window_l2pf = (d_wo_w3_done_epoch == nullptr) && ds41::p20bd::should_launch_attn_window_l2pf(
         line_l2pf || bulk_l2pf,
         force_prefill_kernels, sp_active, use_enc_cqsp64, use_lctx_flash_decode,
         M_q, ds41::p20bd::env_attn_l2pf_max_m(),
@@ -1765,7 +1936,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     eff_inline_win_p0, kv_pool_.d_slot_swa_src(), 0,
                     allow_serial3_m16,
                     slice_can_commit ? kv_pool_.d_win_ring() : nullptr,
-                    slice_can_commit ? &ring_committed_in_attn : nullptr);
+                    slice_can_commit ? &ring_committed_in_attn : nullptr,
+                    (m0 + mc >= M_q) ? d_wo_w3_done_epoch : nullptr);
             }
         } else {
             const int32_t* phys_rows =
@@ -1789,7 +1961,21 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 eff_inline_win_p0, kv_pool_.d_slot_swa_src(), 0,
                 allow_serial3_m16,
                 can_fuse_ring_commit ? kv_pool_.d_win_ring() : nullptr,
-                can_fuse_ring_commit ? &ring_committed_in_attn : nullptr);
+                can_fuse_ring_commit ? &ring_committed_in_attn : nullptr,
+                d_wo_w3_done_epoch);
+        }
+        if (d_wo_w3_done_epoch != nullptr && cudaPeekAtLastError() != cudaSuccess) {
+            const cudaError_t e_flash = cudaPeekAtLastError();
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            const bool capturing =
+                (stream_ != nullptr &&
+                 cudaStreamIsCapturing(stream_, &cap) == cudaSuccess &&
+                 cap != cudaStreamCaptureStatusNone);
+            if (!capturing) {
+                disable_wo_tma_l2pf_fail_closed();
+            }
+            if (err_out) *err_out = std::string("Flash decode launch failed after WO TMA L2PF W3 fork: ") + cudaGetErrorString(e_flash);
+            return false;
         }
         o_act_fp8_fused = true;
     } else if (use_cqsp_v2) {

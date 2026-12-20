@@ -1049,9 +1049,10 @@ public:
                         }
                     }
                     hooks.direct_mr_wait_allgather_bf16 = [this](
-                        size_t elems_per_rank, cudaStream_t stream, const void* pf_ptr, size_t pf_bytes
+                        size_t elems_per_rank, cudaStream_t stream, const void* pf_ptr, size_t pf_bytes,
+                        const ds41::wo_tma_l2pf::WoTmaOverflowSpec* wo_ovf
                     ) -> bool {
-                        return this->ring_direct_mr_wait_allgather_bf16(elems_per_rank, stream, pf_ptr, pf_bytes);
+                        return this->ring_direct_mr_wait_allgather_bf16(elems_per_rank, stream, pf_ptr, pf_bytes, wo_ovf);
                     };
                     hooks.direct_mr_finish_allgather_bf16 = [this](
                         __nv_bfloat16* d_out_all, size_t elems_per_rank, cudaStream_t stream
@@ -1070,6 +1071,20 @@ public:
                         this->next_l2_pf_ptr1_   = ptr1;
                         this->next_l2_pf_bytes1_ = bytes1;
                         this->next_l2_post_ns_   = 0u;
+                        if (this->next_l2_wo_cursor_out_) *this->next_l2_wo_cursor_out_ = -1;
+                        this->next_l2_wo_ovf_        = {};
+                        this->next_l2_wo_cursor_out_ = nullptr;
+                        this->next_l2_wo_target_layer_ = -1;
+                    };
+                    hooks.set_next_l2_wo_overflow = [this](
+                        const ds41::wo_tma_l2pf::WoTmaOverflowSpec& spec,
+                        int* cursor_layer_out,
+                        int target_layer
+                    ) {
+                        if (cursor_layer_out) *cursor_layer_out = -1;
+                        this->next_l2_wo_ovf_          = spec;
+                        this->next_l2_wo_cursor_out_   = cursor_layer_out;
+                        this->next_l2_wo_target_layer_ = target_layer;
                     };
                     if (ds41::l2pf_windows::mask() & ds41::l2pf_windows::kW1Post) {
                         if (this->ensure_l2_post_resources()) {
@@ -4794,18 +4809,27 @@ private:
         const size_t pf_bytes0 = next_l2_pf_bytes0_;
         const void*  pf_ptr1   = next_l2_pf_ptr1_;
         const size_t pf_bytes1 = next_l2_pf_bytes1_;
+        const ds41::wo_tma_l2pf::WoTmaOverflowSpec wo_ovf = next_l2_wo_ovf_;
+        int* const   wo_cursor_out = next_l2_wo_cursor_out_;
+        const int    wo_target_layer = next_l2_wo_target_layer_;
         next_l2_pf_ptr0_   = nullptr;
         next_l2_pf_bytes0_ = 0u;
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
+        next_l2_wo_ovf_          = {};
+        next_l2_wo_cursor_out_   = nullptr;
+        next_l2_wo_target_layer_ = -1;
+        if (wo_cursor_out) *wo_cursor_out = -1;
 
+        const bool attach_wo = ring_wait_l2pf_enabled_ && wo_ovf.valid();
         const bool attach_pf =
             ring_wait_l2pf_enabled_ &&
-            ((pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u));
+            ((pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u) || attach_wo);
         const void*  c_pf0 = attach_pf ? pf_ptr0   : nullptr;
         const size_t c_pb0 = attach_pf ? pf_bytes0 : 0u;
         const void*  c_pf1 = attach_pf ? pf_ptr1   : nullptr;
         const size_t c_pb1 = attach_pf ? pf_bytes1 : 0u;
+        const ds41::wo_tma_l2pf::WoTmaOverflowSpec c_wo = attach_wo ? wo_ovf : ds41::wo_tma_l2pf::WoTmaOverflowSpec{};
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
@@ -4818,13 +4842,15 @@ private:
             ar_overlap_fn = nullptr;
         }
 
+        bool wo_submitted = false;
         if (use_rsag) {
             const unsigned int wait_blocks = static_cast<unsigned int>(
                 std::min<size_t>(48u, std::max<size_t>(1u, (((num_elems + 7u) >> 3) + 255u) / 256u)));
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_wo);
+            wo_submitted = attach_wo && (cudaPeekAtLastError() == cudaSuccess);
             ds41::comm::ds41_ring_unpack_bf16ag_vec_kernel<<<wait_blocks, 256, 0, stream>>>(
                 d_ctrl, d_out_f32, nullptr, static_cast<uint64_t>(num_elems), 0ull, d_ds);
         } else if (num_elems <= 10240u) {
@@ -4837,10 +4863,12 @@ private:
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems) * sizeof(float), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_wo);
+            wo_submitted = attach_wo && (cudaPeekAtLastError() == cudaSuccess);
             ds41::comm::ds41_ring_reduce4_f32_vec_kernel<<<wait_blocks, 256, 0, stream>>>(
                 d_ctrl, d_out_f32, nullptr, static_cast<uint64_t>(num_elems), 0ull, d_ds, nullptr);
         }
+        if (wo_submitted && wo_cursor_out) *wo_cursor_out = wo_target_layer;
         record_ring_pending_stream(stream);
         return cudaGetLastError() == cudaSuccess;
     }
@@ -4881,18 +4909,27 @@ private:
         const size_t pf_bytes0 = next_l2_pf_bytes0_;
         const void*  pf_ptr1   = next_l2_pf_ptr1_;
         const size_t pf_bytes1 = next_l2_pf_bytes1_;
+        const ds41::wo_tma_l2pf::WoTmaOverflowSpec wo_ovf = next_l2_wo_ovf_;
+        int* const   wo_cursor_out = next_l2_wo_cursor_out_;
+        const int    wo_target_layer = next_l2_wo_target_layer_;
         next_l2_pf_ptr0_   = nullptr;
         next_l2_pf_bytes0_ = 0u;
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
+        next_l2_wo_ovf_          = {};
+        next_l2_wo_cursor_out_   = nullptr;
+        next_l2_wo_target_layer_ = -1;
+        if (wo_cursor_out) *wo_cursor_out = -1;
 
+        const bool attach_wo = ring_wait_l2pf_enabled_ && wo_ovf.valid();
         const bool attach_pf =
             ring_wait_l2pf_enabled_ &&
-            ((pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u));
+            ((pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u) || attach_wo);
         const void*  c_pf0 = attach_pf ? pf_ptr0   : nullptr;
         const size_t c_pb0 = attach_pf ? pf_bytes0 : 0u;
         const void*  c_pf1 = attach_pf ? pf_ptr1   : nullptr;
         const size_t c_pb1 = attach_pf ? pf_bytes1 : 0u;
+        const ds41::wo_tma_l2pf::WoTmaOverflowSpec c_wo = attach_wo ? wo_ovf : ds41::wo_tma_l2pf::WoTmaOverflowSpec{};
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
@@ -4908,11 +4945,13 @@ private:
         const size_t num_elems = static_cast<size_t>(M) * static_cast<size_t>(H);
         const bool allow_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         cudaError_t ep_err = cudaSuccess;
+        bool wo_submitted = false;
         if (use_rsag) {
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_wo);
+            wo_submitted = attach_wo && (cudaPeekAtLastError() == cudaSuccess);
             ep_err = ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
                 allow_pdl, d_ctrl, d_ds, 0ull,
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
@@ -4930,13 +4969,15 @@ private:
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems) * sizeof(float), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_wo);
+            wo_submitted = attach_wo && (cudaPeekAtLastError() == cudaSuccess);
             ep_err = ds41::pdl_epilogue::launch_ring_reduce4_f32_fused_mhc_epilogue(
                 allow_pdl, d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
                 d_pdl_scratch, M, H, eps, stream);
         }
+        if (wo_submitted && wo_cursor_out) *wo_cursor_out = wo_target_layer;
         record_ring_pending_stream(stream);
         return (ep_err == cudaSuccess) && (cudaGetLastError() == cudaSuccess);
     }
@@ -4963,6 +5004,10 @@ private:
         next_l2_pf_bytes0_ = 0u;
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
+        if (next_l2_wo_cursor_out_) *next_l2_wo_cursor_out_ = -1;
+        next_l2_wo_ovf_          = {};
+        next_l2_wo_cursor_out_   = nullptr;
+        next_l2_wo_target_layer_ = -1;
 
         const bool attach_pf =
             ring_wait_l2pf_enabled_ &&
@@ -5035,6 +5080,10 @@ private:
         next_l2_pf_bytes0_ = 0u;
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
+        if (next_l2_wo_cursor_out_) *next_l2_wo_cursor_out_ = -1;
+        next_l2_wo_ovf_          = {};
+        next_l2_wo_cursor_out_   = nullptr;
+        next_l2_wo_target_layer_ = -1;
 
         const bool attach_pf =
             ring_wait_l2pf_enabled_ &&
@@ -5084,7 +5133,8 @@ private:
     }
 
     bool ring_direct_mr_wait_allgather_bf16(size_t elems_per_rank, cudaStream_t stream,
-                                            const void* pf_ptr = nullptr, size_t pf_bytes = 0u) {
+                                            const void* pf_ptr = nullptr, size_t pf_bytes = 0u,
+                                            const ds41::wo_tma_l2pf::WoTmaOverflowSpec* wo_ovf = nullptr) {
         if (elems_per_rank == 0u) return true;
         if (world_size_ != 4 || poisoned_ || !ring_direct_active()) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
@@ -5104,10 +5154,14 @@ private:
 
         // DS41_L2PF_WINDOWS bit 1: warps 1..7 prefetch the span while warp 0 polls, and all
         // exit as soon as the gather lands (same multi-warp path as the AR waits). Hints only.
-        const bool attach_pf = ring_wait_l2pf_enabled_ && pf_ptr != nullptr && pf_bytes > 0u;
+        const bool attach_wo = ring_wait_l2pf_enabled_ && wo_ovf != nullptr && wo_ovf->valid();
+        const bool attach_pf = ring_wait_l2pf_enabled_ && ((pf_ptr != nullptr && pf_bytes > 0u) || attach_wo);
+        const ds41::wo_tma_l2pf::WoTmaOverflowSpec c_wo = attach_wo ? *wo_ovf : ds41::wo_tma_l2pf::WoTmaOverflowSpec{};
         ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, attach_pf ? 256u : 32u, 0, stream>>>(
             d_ctrl, static_cast<uint64_t>(elems_per_rank) * sizeof(uint16_t), 40000000u, 0ull, d_ds,
-            attach_pf ? pf_ptr : nullptr, attach_pf ? pf_bytes : 0u);
+            (attach_pf && pf_ptr != nullptr && pf_bytes > 0u) ? pf_ptr : nullptr,
+            (attach_pf && pf_ptr != nullptr && pf_bytes > 0u) ? pf_bytes : 0u,
+            nullptr, 0u, c_wo);
         record_ring_pending_stream(stream);
         return cudaGetLastError() == cudaSuccess;
     }
@@ -7068,6 +7122,10 @@ private:
         next_l2_pf_bytes0_ = 0u;
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
+        if (next_l2_wo_cursor_out_) *next_l2_wo_cursor_out_ = -1;
+        next_l2_wo_ovf_          = {};
+        next_l2_wo_cursor_out_   = nullptr;
+        next_l2_wo_target_layer_ = -1;
 
         const ds41::comm::RingDispatchConfig rcfg{
             ring_direct_enabled_,
@@ -7660,6 +7718,9 @@ private:
     const void*                        next_l2_pf_ptr1_         = nullptr;
     size_t                             next_l2_pf_bytes1_       = 0u;
     uint32_t                           next_l2_post_ns_         = 0u;
+    ds41::wo_tma_l2pf::WoTmaOverflowSpec next_l2_wo_ovf_{};
+    int*                               next_l2_wo_cursor_out_   = nullptr;
+    int                                next_l2_wo_target_layer_ = -1;
     cudaStream_t                       s_l2_post_               = nullptr;
     cudaEvent_t                        ev_l2_post_fork_         = nullptr;
     cudaEvent_t                        ev_l2_post_join_         = nullptr;

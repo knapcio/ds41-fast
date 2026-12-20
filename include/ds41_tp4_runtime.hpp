@@ -41,6 +41,8 @@
 #include "ds41_prefix_resume.hpp"
 #include "ds41_dspark_diet.hpp"
 #include "ds41_early_work.hpp"
+#include "ds41_wo_tma_l2pf.hpp"
+#include "ds41_wo_tma_l2pf_cuda.cuh"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_dspark_svd_head.cuh"
 #include "ds41_res16_adapter.hpp"
@@ -921,6 +923,11 @@ struct Tp4CommHooks {
     // Consumed and cleared by the very next `allreduce_f32` / `allreduce_f32_bf16ag` call on this rank
     // (pure read-only hardware `prefetch.global.L2` hints, 0-ULP, CUDA-Graph-capturable).
     std::function<void(const void* ptr0, size_t bytes0, const void* ptr1, size_t bytes1)> set_next_l2_prefetch;
+    // DS41_WO_STATEFUL_L2PF: one-shot W1 overflow TMA bulk L2 prefetch for wo_a + wo_b.
+    // Sets `*cursor_layer_out = target_layer` iff the collective actually submits W1;
+    // sets `*cursor_layer_out = -1` if the collective discards the overflow without running W1.
+    std::function<void(const ds41::wo_tma_l2pf::WoTmaOverflowSpec& spec,
+                       int* cursor_layer_out, int target_layer)> set_next_l2_wo_overflow;
     // DS41_L2PF_WINDOWS bit 16: after `set_next_l2_prefetch`, asks a 2-wave MoE AllReduce finish to go
     // on with those spans on a side stream for `budget_ns` after the arrival (cleared by the next
     // `set_next_l2_prefetch`). `join_l2_post` makes `stream` wait for an outstanding one.
@@ -1034,7 +1041,9 @@ struct Tp4CommHooks {
     )> wormhole_2wave_finish_fused_mhc_epilogue;
     // DS41_L2PF_WINDOWS bit 1: optional (pf_ptr, pf_bytes) read-only L2 prefetch span issued by
     // the waiting kernel's spare warps until the gather lands (nullptr/0: today's 1-warp wait).
-    std::function<bool(size_t elems_per_rank, cudaStream_t stream, const void* pf_ptr, size_t pf_bytes)>
+    // Optional `wo_ovf` spills any remaining wait time into stateful 8 KiB TMA hints for wo_a + wo_b.
+    std::function<bool(size_t elems_per_rank, cudaStream_t stream, const void* pf_ptr, size_t pf_bytes,
+                       const ds41::wo_tma_l2pf::WoTmaOverflowSpec* wo_ovf)>
         direct_mr_wait_allgather_bf16;
     std::function<bool(__nv_bfloat16* d_out_all, size_t elems_per_rank, cudaStream_t stream)> direct_mr_finish_allgather_bf16;
 
@@ -2336,6 +2345,9 @@ private:
     // will take the Direct-MR post-norm q AllGather and attach the bit-1 wq_b prefetch (W2).
     // Mirrors that branch's predicate; used by W1 (bit 8) to keep the wq_b span otherwise.
     bool l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int M) const;
+    ds41::wo_tma_l2pf::WoTmaQueue build_wo_tma_queue(int layer_id, const LayerWeights& lw, int M, size_t budget_bytes) const;
+    bool join_wo_tma_l2pf_stream(bool on_error = false) noexcept;
+    void disable_wo_tma_l2pf_fail_closed() noexcept;
     bool run_moe_sublayer(
         int layer_id,
         int M,
@@ -2480,6 +2492,16 @@ private:
     cudaEvent_t             ev_shared_done_ = nullptr;
     cudaEvent_t             ev_l2pf_trigger_ = nullptr;
     cudaEvent_t             ev_aux_idle_ = nullptr;
+    // DS41_WO_STATEFUL_L2PF: dedicated low-priority stream + per-layer cursor/epoch state
+    // for cross-window (W1 -> W2 -> W3) 8 KiB TMA bulk L2 prefetch of wo_a + wo_b.
+    // Created only when opt-in DS41_WO_STATEFUL_L2PF=1 is active (zero cost when disabled).
+    bool                    wo_stateful_l2pf_enabled_ = false;
+    cudaStream_t            s_wo_l2pf_ = nullptr;
+    cudaEvent_t             ev_wo_l2pf_fork_ = nullptr;
+    cudaEvent_t             ev_wo_l2pf_join_ = nullptr;
+    ds41::wo_tma_l2pf::WoTmaState* d_wo_l2pf_state_ = nullptr;
+    bool                    wo_l2pf_stream_used_ = false;
+    int                     wo_l2pf_cursor_layer_ = -1;
     // DS41_MHC_SIDE_STREAM: dedicated stream for the deferred mHC projection
     // (not s_aux_, which carries the L2PF kernels). Created only when enabled.
     cudaStream_t            s_mhc_ = nullptr;

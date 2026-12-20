@@ -16,6 +16,7 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     cqsp64_phys_resolved_src_ = -1;
     p15k_phys_topk_ptr_ = nullptr;
     p15k_phys_resolved_src_ = -1;
+    wo_l2pf_cursor_layer_ = -1;
     ds41::mhc_behind_ar::MhcLayerCarryState dummy_next{};
     const bool ok = forward_single_layer_impl(
         layer_id, h_slot_ids, h_token_ids, h_positions, M, d_h4, d_pre_mix,
@@ -25,7 +26,11 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
         cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
         aux_stream_used_ = false;
     }
-    return ok;
+    const bool wo_ok = join_wo_tma_l2pf_stream(!ok);
+    if (ok && !wo_ok && err_out && err_out->empty()) {
+        *err_out = "WO TMA L2PF stream join failed in forward_single_layer_device";
+    }
+    return ok && wo_ok;
 }
 
 bool Ds41Tp4Runtime::forward_single_layer_impl(

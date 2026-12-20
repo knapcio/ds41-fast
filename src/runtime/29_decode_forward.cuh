@@ -60,13 +60,16 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         ~MhcSideDecodeScope() { flag = false; }
     } mhc_side_decode_scope{mhc_side_decode_scope_};
 
-    auto rejoin_aux_stream = [&]() noexcept {
+    wo_l2pf_cursor_layer_ = -1;
+    auto rejoin_aux_stream = [&](bool on_error = false) noexcept -> bool {
         if (aux_stream_used_ && s_aux_ != nullptr) {
             cudaEventRecord(ev_aux_idle_, s_aux_);
             cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
             aux_stream_used_ = false;
         }
+        const bool wo_ok = join_wo_tma_l2pf_stream(on_error);
         if (comm_.join_l2_post) comm_.join_l2_post(stream_);
+        return wo_ok;
     };
 
     if (run_embed_init) {
@@ -130,7 +133,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                                                  attn_carry, next_lw, &next_carry, err_out, false);
         }
         if (!layer_ok) {
-            rejoin_aux_stream();
+            (void)rejoin_aux_stream(true);
             return false;
         }
         stamp_decode(p36a::offset(L, p36a::LayerEnd));
@@ -223,7 +226,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                         d_lm_arg_local_, d_lm_arg_gather_,
                         static_cast<size_t>(M) * sizeof(DistributedArgmaxCandidate), stream_)) {
                     if (err_out) *err_out = "TP4 allgather_decode_bytes failed during Segment-C argmax";
-                    rejoin_aux_stream();
+                    (void)rejoin_aux_stream(true);
                     return false;
                 }
                 rt_lm_head_reduce4_argmax_kernel<<<blk_m, 32, 0, stream_>>>(
@@ -237,7 +240,10 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         stamp_decode(p36a::Head + 1);
     }
 
-    rejoin_aux_stream();
+    if (!rejoin_aux_stream(false)) {
+        if (err_out) *err_out = "WO TMA L2PF stream join failed in run_decode_graph_segment";
+        return false;
+    }
     return check_cuda(cudaGetLastError(), "run_decode_graph_segment", err_out);
 }
 
@@ -337,6 +343,14 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     };
     VisionChunkScopeGuard vis_scope_guard{nullptr};
+    wo_l2pf_cursor_layer_ = -1;
+    struct WoL2pfScopeGuard {
+        Ds41Tp4Runtime* rt = nullptr;
+        bool ok = false;
+        ~WoL2pfScopeGuard() noexcept {
+            if (rt) (void)rt->join_wo_tma_l2pf_stream(!ok);
+        }
+    } wo_l2pf_scope_guard{this, false};
     if (vision_enabled_) {
         active_vis = pending_vision_inject_;
         pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
@@ -2925,11 +2939,16 @@ bool Ds41Tp4Runtime::forward_tokens(
             cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
             aux_stream_used_ = false;
         }
+        if (!join_wo_tma_l2pf_stream(false)) {
+            if (err_out) *err_out = "WO TMA L2PF stream join failed after forward_tokens CED";
+            return false;
+        }
         if (!check_cuda(cudaStreamSynchronize(stream_), "sync forward_tokens", err_out)) return false;
         if (comm_.check_fault && !comm_.check_fault()) {
             if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens CED sync";
             return false;
         }
+        wo_l2pf_scope_guard.ok = true;
         return true;
     }
 
@@ -3130,6 +3149,10 @@ bool Ds41Tp4Runtime::forward_tokens(
             cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
             aux_stream_used_ = false;
         }
+        if (!join_wo_tma_l2pf_stream(false)) {
+            if (err_out) *err_out = "WO TMA L2PF stream join failed before forward_tokens sync";
+            return false;
+        }
         const bool tetris_eager_decode_ok = (!sp_active && !ced_force_prefill && !ced_active);
         if (skip_target_sample_eager) {
             if (!sync_forward(tetris_eager_decode_ok, "sync forward_tokens")) {
@@ -3144,6 +3167,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 return false;
             }
             if (out) out->sampled.clear();
+            wo_l2pf_scope_guard.ok = true;
             return true;
         }
         // A terminal prompt needs just one candidate. Use the same
@@ -3237,6 +3261,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 }
             }
         }
+        wo_l2pf_scope_guard.ok = true;
         return true;
     }
 
@@ -3245,6 +3270,10 @@ bool Ds41Tp4Runtime::forward_tokens(
         cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
         aux_stream_used_ = false;
     }
+    if (!join_wo_tma_l2pf_stream(false)) {
+        if (err_out) *err_out = "WO TMA L2PF stream join failed before forward_tokens no-head sync";
+        return false;
+    }
     if (!sync_forward(!sp_active && !ced_force_prefill && !ced_active, "sync forward_tokens", false)) {
         return false;
     }
@@ -3252,6 +3281,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens no-head sync";
         return false;
     }
+    wo_l2pf_scope_guard.ok = true;
     return true;
 }
 

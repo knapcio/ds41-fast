@@ -669,6 +669,50 @@ bool Ds41Tp4Runtime::init(
                      ds41::l2pf_windows::recognised(l2pf_env) ? "" : " WARNING: DS41_L2PF_WINDOWS value not recognised, off",
                      cap != cap_env ? " WARNING: DS41_ATTN_L2PF_MB clamped to the 48 us window budget" : "");
     }
+    {
+        const char* wo_env = std::getenv("DS41_WO_STATEFUL_L2PF");
+        const char* wo_mb_env = std::getenv("DS41_WO_L2PF_MB");
+        wo_stateful_l2pf_enabled_ = false;
+        wo_l2pf_stream_used_ = false;
+        wo_l2pf_cursor_layer_ = -1;
+        if (ds41::wo_tma_l2pf::env_enabled()) {
+            const size_t budget_bytes = ds41::wo_tma_l2pf::env_budget_bytes();
+            int least_prio = 0, greatest_prio = 0;
+            (void)cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
+            const size_t state_bytes = static_cast<size_t>(kNumLayers) * sizeof(ds41::wo_tma_l2pf::WoTmaState);
+            const bool ok =
+                budget_bytes >= static_cast<size_t>(ds41::wo_tma_l2pf::kChunkBytes) &&
+                cudaStreamCreateWithPriority(&s_wo_l2pf_, cudaStreamNonBlocking, least_prio) == cudaSuccess &&
+                cudaEventCreateWithFlags(&ev_wo_l2pf_fork_, cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&ev_wo_l2pf_join_, cudaEventDisableTiming) == cudaSuccess &&
+                cudaMalloc(reinterpret_cast<void**>(&d_wo_l2pf_state_), state_bytes) == cudaSuccess &&
+                cudaMemset(d_wo_l2pf_state_, 0, state_bytes) == cudaSuccess;
+            if (ok) {
+                wo_stateful_l2pf_enabled_ = true;
+                std::fprintf(stderr,
+                    "[ds41_tp4] rank=%d DS41_WO_STATEFUL_L2PF=1 (%.2f MiB budget, %u ns/8KiB, max_m %d, skip_wqb=%d, low-prio stream)%s\n",
+                    weights_->rank(),
+                    static_cast<double>(budget_bytes) / (1024.0 * 1024.0),
+                    ds41::wo_tma_l2pf::env_ns_per_chunk(),
+                    ds41::wo_tma_l2pf::env_max_m(),
+                    ds41::wo_tma_l2pf::env_skip_wqb() ? 1 : 0,
+                    ds41::wo_tma_l2pf::recognised_budget_mb(wo_mb_env) ? "" : " WARNING: DS41_WO_L2PF_MB invalid, using default");
+            } else {
+                (void)cudaGetLastError();
+                if (d_wo_l2pf_state_) { (void)cudaFree(d_wo_l2pf_state_); d_wo_l2pf_state_ = nullptr; }
+                if (ev_wo_l2pf_fork_) { (void)cudaEventDestroy(ev_wo_l2pf_fork_); ev_wo_l2pf_fork_ = nullptr; }
+                if (ev_wo_l2pf_join_) { (void)cudaEventDestroy(ev_wo_l2pf_join_); ev_wo_l2pf_join_ = nullptr; }
+                if (s_wo_l2pf_)       { (void)cudaStreamDestroy(s_wo_l2pf_); s_wo_l2pf_ = nullptr; }
+                std::fprintf(stderr,
+                    "[ds41_tp4] rank=%d WARNING: DS41_WO_STATEFUL_L2PF=1 setup failed or budget=0; falling back to off\n",
+                    weights_->rank());
+            }
+        } else if (!ds41::wo_tma_l2pf::recognised_enabled(wo_env)) {
+            std::fprintf(stderr,
+                "[ds41_tp4] rank=%d WARNING: DS41_WO_STATEFUL_L2PF value not recognised, off\n",
+                weights_->rank());
+        }
+    }
     if (!init_early_work(err_out)) {
         destroy();
         return false;
@@ -1664,6 +1708,7 @@ void Ds41Tp4Runtime::reset_w2_l2_pin_limit() noexcept {
 
 void Ds41Tp4Runtime::destroy() {
     reset_w2_l2_pin_limit();
+    if (s_wo_l2pf_) (void)cudaStreamSynchronize(s_wo_l2pf_);
     if (s_aux_) (void)cudaStreamSynchronize(s_aux_);
     if (stream_) (void)cudaStreamSynchronize(stream_);
     decode_graphs_.invalidate_all();
@@ -2012,6 +2057,12 @@ void Ds41Tp4Runtime::destroy() {
     if (ev_shared_done_)      { cudaEventDestroy(ev_shared_done_);      ev_shared_done_ = nullptr; }
     if (ev_l2pf_trigger_)     { cudaEventDestroy(ev_l2pf_trigger_);     ev_l2pf_trigger_ = nullptr; }
     if (ev_aux_idle_)         { cudaEventDestroy(ev_aux_idle_);         ev_aux_idle_ = nullptr; }
+    if (ev_wo_l2pf_fork_)     { cudaEventDestroy(ev_wo_l2pf_fork_);     ev_wo_l2pf_fork_ = nullptr; }
+    if (ev_wo_l2pf_join_)     { cudaEventDestroy(ev_wo_l2pf_join_);     ev_wo_l2pf_join_ = nullptr; }
+    freep(d_wo_l2pf_state_);
+    wo_stateful_l2pf_enabled_ = false;
+    wo_l2pf_stream_used_ = false;
+    wo_l2pf_cursor_layer_ = -1;
     if (ev_dspark_mhc_start_) { cudaEventDestroy(ev_dspark_mhc_start_); ev_dspark_mhc_start_ = nullptr; }
     if (ev_dspark_mhc_done_)  { cudaEventDestroy(ev_dspark_mhc_done_);  ev_dspark_mhc_done_ = nullptr; }
     if (ev_mhc_fork_)         { cudaEventDestroy(ev_mhc_fork_);         ev_mhc_fork_ = nullptr; }
@@ -2042,6 +2093,7 @@ void Ds41Tp4Runtime::destroy() {
     destroy_pb_cert_head();
     clear_glp();
     destroy_early_work();
+    if (s_wo_l2pf_) { (void)cudaStreamSynchronize(s_wo_l2pf_); cudaStreamDestroy(s_wo_l2pf_); s_wo_l2pf_ = nullptr; }
     if (s_mhc_)  { (void)cudaStreamSynchronize(s_mhc_); cudaStreamDestroy(s_mhc_); s_mhc_ = nullptr; }
     mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
     mhc_core_fork_task_ = nullptr;

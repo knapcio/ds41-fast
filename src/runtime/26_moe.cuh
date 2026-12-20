@@ -946,6 +946,24 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             if (qa.bytes && kv.bytes) {
                 comm_.set_next_l2_prefetch(next_lw.wq_a.weight + qa.offset, qa.bytes,
                                            next_lw.wkv.weight + kv.offset, kv.bytes);
+                // DS41_WO_STATEFUL_L2PF (W1 overflow): once wq_a+wkv (2.29 MB) finishes during
+                // moe_ar wait, spill remaining RDMA wait time into next layer's {wo_a, wo_b}
+                // via 8 KiB TMA bulk hints and seed `d_wo_l2pf_state_[next_lid].cursor_chunks`.
+                if (wo_stateful_l2pf_enabled_ && comm_.set_next_l2_wo_overflow &&
+                    d_wo_l2pf_state_ != nullptr && M <= ds41::wo_tma_l2pf::env_max_m() &&
+                    !is_engram_layer(next_lid)) {
+                    const auto q = build_wo_tma_queue(
+                        next_lid, next_lw, M, ds41::wo_tma_l2pf::env_budget_bytes());
+                    if (q.valid()) {
+                        ds41::wo_tma_l2pf::WoTmaOverflowSpec ovf{};
+                        ovf.queue        = q;
+                        ovf.state        = d_wo_l2pf_state_ + next_lid;
+                        ovf.max_chunks   = q.budget_chunks;
+                        ovf.ns_per_chunk = ds41::wo_tma_l2pf::env_ns_per_chunk();
+                        ovf.reset_cursor = 1u;
+                        comm_.set_next_l2_wo_overflow(ovf, &wo_l2pf_cursor_layer_, next_lid);
+                    }
+                }
                 return;
             }
         }

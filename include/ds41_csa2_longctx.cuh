@@ -2248,7 +2248,8 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
     int M, int H_local, int head_base_global,
     int layer_id, int num_layers, int src_idx, int ratio, int max_pages_per_slot, int num_splits,
     int inline_win_p0 = -1,
-    const int32_t* __restrict__ slot_swa_src = nullptr
+    const int32_t* __restrict__ slot_swa_src = nullptr,
+    uint32_t* __restrict__ l2pf_w3_done_epoch = nullptr
 ) {
     static_assert(HEADS_PER_CTA == 16 || HEADS_PER_CTA == 8 || HEADS_PER_CTA == 4,
                   "HEADS_PER_CTA must be 16, 8, or 4");
@@ -2879,6 +2880,15 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
                            reinterpret_cast<const uint4*>(smOut_sc)[tid], ef);
         }
     }
+    if (l2pf_w3_done_epoch != nullptr && num_splits == 1 &&
+        blockIdx.x == 0u && blockIdx.y == 0u && blockIdx.z == 0u && tid == 0) {
+        const uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(l2pf_w3_done_epoch);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(l2pf_w3_done_epoch), "r"(cur + 1u) : "memory");
+#else
+        *reinterpret_cast<volatile uint32_t*>(l2pf_w3_done_epoch) = cur + 1u;
+#endif
+    }
 }
 
 // ============================================================================
@@ -2915,7 +2925,8 @@ __global__ __launch_bounds__(128, 1) void lctx_csa2_flash_decode_cqsp_serial3_ke
     int M, int H_local, int head_base_global,
     int layer_id, int num_layers, int src_idx, int ratio, int max_pages_per_slot,
     int inline_win_p0 = -1,
-    const int32_t* __restrict__ slot_swa_src = nullptr
+    const int32_t* __restrict__ slot_swa_src = nullptr,
+    uint32_t* __restrict__ l2pf_w3_done_epoch = nullptr
 ) {
     static_assert(HEADS_PER_CTA == 8 || HEADS_PER_CTA == 4,
                   "Serial-3-split requires HEADS_PER_CTA == 8 or 4 (2 CTAs/SM, 0 spills)");
@@ -3408,6 +3419,15 @@ __global__ __launch_bounds__(128, 1) void lctx_csa2_flash_decode_cqsp_serial3_ke
                            reinterpret_cast<const uint4*>(smOut_sc)[tid], ef);
         }
     }
+    if (l2pf_w3_done_epoch != nullptr &&
+        blockIdx.x == 0u && blockIdx.y == 0u && blockIdx.z == 0u && tid == 0) {
+        const uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(l2pf_w3_done_epoch);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(l2pf_w3_done_epoch), "r"(cur + 1u) : "memory");
+#else
+        *reinterpret_cast<volatile uint32_t*>(l2pf_w3_done_epoch) = cur + 1u;
+#endif
+    }
 }
 
 __global__ void lctx_csa2_flash_split_merge_kernel(
@@ -3425,7 +3445,8 @@ __global__ void lctx_csa2_flash_split_merge_kernel(
     __nv_bfloat16* __restrict__ win_ring_commit         = nullptr,
     const int32_t* __restrict__ slot_ids_commit         = nullptr,
     int layer_id_commit                                 = 0,
-    int num_layers_commit                               = 0
+    int num_layers_commit                               = 0,
+    uint32_t* __restrict__ l2pf_w3_done_epoch           = nullptr
 ) {
     const int hd = static_cast<int>(blockIdx.x);
     const int m  = static_cast<int>(blockIdx.y);
@@ -3520,6 +3541,14 @@ __global__ void lctx_csa2_flash_split_merge_kernel(
         pk.x = *reinterpret_cast<const uint32_t*>(&b0);
         pk.y = *reinterpret_cast<const uint32_t*>(&b1);
         *reinterpret_cast<uint2*>(O_local + (static_cast<size_t>(m) * H_local + hd) * kHeadDim + d0) = pk;
+    }
+    if (l2pf_w3_done_epoch != nullptr && hd == 0 && m == 0 && tid == 0) {
+        const uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(l2pf_w3_done_epoch);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(l2pf_w3_done_epoch), "r"(cur + 1u) : "memory");
+#else
+        *reinterpret_cast<volatile uint32_t*>(l2pf_w3_done_epoch) = cur + 1u;
+#endif
     }
 }
 
@@ -3783,7 +3812,8 @@ inline void launch_flash_decode_cqsp_splitk(
     int heads_per_cta_override = 0,
     bool allow_serial3_m16 = false,
     __nv_bfloat16* win_ring_commit = nullptr,
-    bool* out_ring_committed = nullptr
+    bool* out_ring_committed = nullptr,
+    uint32_t* l2pf_w3_done_epoch = nullptr
 ) {
     if (out_ring_committed) *out_ring_committed = false;
     int num_splits = num_splits_override;
@@ -3819,7 +3849,7 @@ inline void launch_flash_decode_cqsp_splitk(
                     slot_ids, positions, attn_sink, sink_dtype, freqs32,
                     O_local, O_fp8_out, O_sc_out, softmax_scale,
                     M, H_local, head_base_global, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
-                    inline_win_p0, slot_swa_src);
+                    inline_win_p0, slot_swa_src, l2pf_w3_done_epoch);
         };
         if (s3_hpc == 4) dispatch_s3(std::integral_constant<int, 4>{});
         else             dispatch_s3(std::integral_constant<int, 8>{});
@@ -3843,7 +3873,7 @@ inline void launch_flash_decode_cqsp_splitk(
                 slot_ids, positions, attn_sink, sink_dtype, freqs32,
                 O_local, O_fp8_out, O_sc_out, split_o, split_ml, softmax_scale,
                 M, H_local, head_base_global, layer_id, num_layers, src_idx, ratio, max_pages_per_slot, num_splits,
-                inline_win_p0, slot_swa_src);
+                inline_win_p0, slot_swa_src, (num_splits == 1) ? l2pf_w3_done_epoch : nullptr);
     };
 
     auto dispatch = [&](auto h_tag) {
@@ -3866,7 +3896,7 @@ inline void launch_flash_decode_cqsp_splitk(
             do_commit ? kv_win_cur : nullptr,
             do_commit ? win_ring_commit : nullptr,
             do_commit ? slot_ids : nullptr,
-            layer_id, num_layers);
+            layer_id, num_layers, l2pf_w3_done_epoch);
         if (do_commit && out_ring_committed) *out_ring_committed = true;
     }
 }

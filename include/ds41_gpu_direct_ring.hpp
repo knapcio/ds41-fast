@@ -1,6 +1,10 @@
 #pragma once
 
 #include "ds41_rdma.hpp"
+#include "ds41_wo_tma_l2pf.hpp"
+#ifdef __CUDACC__
+#include "ds41_wo_tma_l2pf_cuda.cuh"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -2861,15 +2865,15 @@ __device__ __forceinline__ bool ds41_ring_wait_l2_prefetch_span_warps(
     return false;
 }
 
-__device__ __forceinline__ void ds41_ring_wait_l2_prefetch_warps(
+__device__ __forceinline__ bool ds41_ring_wait_l2_prefetch_warps(
     const void* pf_ptr0,
     size_t pf_bytes0,
     const void* pf_ptr1,
     size_t pf_bytes1,
     const uint32_t* s_wait_done
 ) {
-    if (ds41_ring_wait_l2_prefetch_span_warps(pf_ptr0, pf_bytes0, s_wait_done)) return;
-    (void)ds41_ring_wait_l2_prefetch_span_warps(pf_ptr1, pf_bytes1, s_wait_done);
+    if (ds41_ring_wait_l2_prefetch_span_warps(pf_ptr0, pf_bytes0, s_wait_done)) return true;
+    return ds41_ring_wait_l2_prefetch_span_warps(pf_ptr1, pf_bytes1, s_wait_done);
 }
 
 // Pass 11C/14A: Warp-0 parallel Direct-MR peer-flag wait!
@@ -3062,17 +3066,20 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
     const void* pf_ptr0 = nullptr,
     size_t pf_bytes0 = 0u,
     const void* pf_ptr1 = nullptr,
-    size_t pf_bytes1 = 0u
+    size_t pf_bytes1 = 0u,
+    ds41::wo_tma_l2pf::WoTmaOverflowSpec wo_ovf = {}
 ) {
     if (blockIdx.x != 0) return;
-    const bool has_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u);
+    const bool has_wo_ovf = wo_ovf.valid();
+    const bool has_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u) || has_wo_ovf;
     if (blockDim.x >= 32) {
         // The narrow path uses the polling warp's idle lanes for both
         // hints. No shared stop flag, worker drain or entry/exit barriers.
         const bool multi_warp_pf = has_pf && (blockDim.x >= 64) &&
-            !((wire_bytes_per_peer % sizeof(float)) == 0 &&
-              ring_p41a_compact(ds, seq_lag, wire_bytes_per_peer / sizeof(float),
-                                GpuDirectRingOp::ALLREDUCE_F32_1HOP));
+            (has_wo_ovf ||
+             !((wire_bytes_per_peer % sizeof(float)) == 0 &&
+               ring_p41a_compact(ds, seq_lag, wire_bytes_per_peer / sizeof(float),
+                                 GpuDirectRingOp::ALLREDUCE_F32_1HOP)));
         __shared__ uint32_t s_wait_done;
         if (multi_warp_pf) {
             if (threadIdx.x == 0) s_wait_done = 0u;
@@ -3119,7 +3126,11 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
                 ds41_ring_cta_flag_store(&s_wait_done, 1u);
             }
         } else {
-            ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done);
+            const bool stopped = ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done);
+            if (has_wo_ovf) {
+                ds41::wo_tma_l2pf::cuda::run_wait_overflow_warp(
+                    wo_ovf, stopped, [&]() -> uint32_t { return ds41_ring_cta_flag_load(&s_wait_done); });
+            }
         }
         if (multi_warp_pf) {
             __syncthreads();
@@ -3161,13 +3172,16 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
     const void* pf_ptr0 = nullptr,
     size_t pf_bytes0 = 0u,
     const void* pf_ptr1 = nullptr,
-    size_t pf_bytes1 = 0u
+    size_t pf_bytes1 = 0u,
+    ds41::wo_tma_l2pf::WoTmaOverflowSpec wo_ovf = {}
 ) {
     if (blockIdx.x != 0) return;
-    const bool has_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u);
+    const bool has_wo_ovf = wo_ovf.valid();
+    const bool has_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u) || has_wo_ovf;
     if (blockDim.x >= 32) {
         const bool multi_warp_pf = has_pf && (blockDim.x >= 64) &&
-            !ring_p41a_compact(ds, seq_lag, elem_count, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND);
+            (has_wo_ovf ||
+             !ring_p41a_compact(ds, seq_lag, elem_count, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND));
         __shared__ uint32_t s_wait_done;
         if (multi_warp_pf) {
             if (threadIdx.x == 0) s_wait_done = 0u;
@@ -3217,7 +3231,11 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
                 ds41_ring_cta_flag_store(&s_wait_done, 1u);
             }
         } else {
-            ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done);
+            const bool stopped = ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done);
+            if (has_wo_ovf) {
+                ds41::wo_tma_l2pf::cuda::run_wait_overflow_warp(
+                    wo_ovf, stopped, [&]() -> uint32_t { return ds41_ring_cta_flag_load(&s_wait_done); });
+            }
         }
         if (multi_warp_pf) {
             __syncthreads();
