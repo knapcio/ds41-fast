@@ -176,6 +176,261 @@ inline int dual_conf_prefix_limit(
     return k_neural;
 }
 
+// Opt-in (`DS41_C1_C2T_CALIB`, default 0):
+// 30-parameter C2T logistic acceptance calibrator (120 bytes of static float32 weights,
+// sub-microsecond CPU, 0 GPU FLOPs, TVD=0 and BINV=1 deterministic under Shared-Gumbel).
+// Calibrates T > 0 conditional primary (13 weights), fork-1/fork-2 (13 weights), and
+// first-continuation (4 weights, evaluated on the archived primary-depth j0+1 proxy and
+// capped against the pre-C2T Markov posterior) probabilities fed into the C1 tree planner.
+// Fitted with L2=10.0 logistic regression on x2+x1s C1 traces (32,231 steps, 59,552 reached
+// primary rows, 30,646 fork rows, 1,330 continuation rows; 5-fold LFO-CV validated).
+// Greedy T = 0 paths are never touched. Intentional parity refinement vs offline Python:
+// exact zero fork posteriors (absent/duplicate siblings) remain 0.0 rather than receiving
+// ~2e-4 sigmoid mass.
+struct C2TWeights {
+    static constexpr int kNumPrim = 13;
+    static constexpr int kNumFork = 13;
+    static constexpr int kNumCont = 4;
+    static constexpr int kTotalParams = kNumPrim + kNumFork + kNumCont;
+
+    float w_prim[kNumPrim];
+    float w_fork[kNumFork];
+    float w_cont[kNumCont];
+};
+static_assert(sizeof(C2TWeights) == C2TWeights::kTotalParams * sizeof(float) &&
+              sizeof(C2TWeights) == 120u,
+              "C2TWeights must be exactly 30 float32 parameters (120 bytes)");
+
+inline constexpr C2TWeights kDefaultC2TWeights = {
+    // w_prim[13]: [1, logit(p1), p1, H3, conf, logit(conf), log(cum_conf), log(cum_p1),
+    //              j==0, j==1, j==2, j>=3, temp>=0.9]
+    {
+        -1.07903314f,  0.527765393f,  0.510587692f, -0.0693477169f,
+         0.0782000944f, 0.427225202f, -0.0919632688f, 0.0737504736f,
+        -0.0994672626f, 0.0399399698f, 0.015763076f,  0.0335374326f,
+         0.928395629f
+    },
+    // w_fork[13]: [1, logit(pf), pf, p1, H3, conf, log(cum_conf), log(cum_p1),
+    //              j==0, j==1, j>=2, rank==2, temp>=0.9]
+    {
+        -0.444600105f,  0.729203165f,  0.673511744f, -0.220547557f,
+        -0.191840738f,  0.402101398f,  0.161540851f, -0.0835440904f,
+        -0.191131592f,  0.0289969612f, 0.147013783f,  0.00271219271f,
+        -0.0195955914f
+    },
+    // w_cont[4]: [1, logit(cp), cp, float(j0)]
+    {
+         0.43162033f,  0.231731579f, -0.250366181f,  0.0822938383f
+    }
+};
+
+struct C2TCalibratorConfig {
+    bool enabled = false;
+
+    static C2TCalibratorConfig from_env() noexcept {
+        C2TCalibratorConfig cfg{};
+        cfg.enabled = DualConfCutoffConfig::parse_bool(std::getenv("DS41_C1_C2T_CALIB"));
+        return cfg;
+    }
+
+    // FNV-1a digest over enable tag + all 120 bytes of static float32 weights
+    // (returns 0 when disabled so default OFF matches stock startup agreement bit-for-bit).
+    uint64_t digest_u64(const C2TWeights& w = kDefaultC2TWeights) const noexcept {
+        if (!enabled) return 0ULL;
+        uint64_t h = 14695981039346656037ULL;
+        auto mix_bytes = [&h](const void* ptr, size_t n) noexcept {
+            const auto* b = static_cast<const uint8_t*>(ptr);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= static_cast<uint64_t>(b[i]);
+                h *= 1099511628211ULL;
+            }
+        };
+        constexpr uint64_t kTag = 0x4332543100000001ULL; // "C2T1\x00\x00\x00\x01"
+        mix_bytes(&kTag, sizeof(kTag));
+        mix_bytes(&w, sizeof(w));
+        return h;
+    }
+};
+
+inline double c2t_clamp01(double p) noexcept {
+    return std::isfinite(p) ? std::clamp(p, 0.0, 1.0) : 0.0;
+}
+
+inline double c2t_logit(double p) noexcept {
+    const double q = std::isfinite(p) ? std::clamp(p, 1e-5, 1.0 - 1e-5) : 1e-5;
+    return std::log(q / (1.0 - q));
+}
+
+inline double c2t_sigmoid(double z) noexcept {
+    if (!std::isfinite(z)) return 0.0;
+    const double zc = std::clamp(z, -20.0, 20.0);
+    return 1.0 / (1.0 + std::exp(-zc));
+}
+
+// Top-3 Bayes posterior entropy proxy (residual mass split uniformly over 13 remaining top-16 slots).
+inline double c2t_entropy_proxy_3(double p1, double p2, double p3) noexcept {
+    const double a = c2t_clamp01(p1);
+    const double b = std::clamp(c2t_clamp01(p2), 0.0, std::max(0.0, 1.0 - a));
+    const double c = std::clamp(c2t_clamp01(p3), 0.0, std::max(0.0, 1.0 - a - b));
+    const double rem = std::max(0.0, 1.0 - a - b - c);
+    double h = 0.0;
+    if (a > 1e-9) h -= a * std::log(a);
+    if (b > 1e-9) h -= b * std::log(b);
+    if (c > 1e-9) h -= c * std::log(c);
+    if (rem > 1e-9) h -= rem * std::log(rem / 13.0);
+    return h;
+}
+
+// Calibrates conditional primary (p1) and fork-1/fork-2 (p2, p3) probabilities across
+// neural draft depths j in [0, k_neural). Safe for in-place aliasing (out_* == in_*).
+// Strictly skips greedy / non-positive / non-finite temperatures (returns false and
+// preserves inputs untouched when temp <= 0.0f).
+// Preserves exact 0.0 sentinels for absent/sanitized forks (in_p2 <= 0 or in_p3 <= 0).
+inline bool c2t_calibrate_chain(
+    int k_neural,
+    float temp,
+    const float* draft_confs,
+    const double* in_p1,
+    const double* in_p2,
+    const double* in_p3,
+    double* out_p1,
+    double* out_p2,
+    double* out_p3,
+    const C2TWeights& w = kDefaultC2TWeights
+) noexcept {
+    if (k_neural <= 0 || !in_p1 || !out_p1 || !std::isfinite(temp) || temp <= 0.0f) {
+        if (k_neural > 0) {
+            if (in_p1 && out_p1 && out_p1 != in_p1) {
+                for (int j = 0; j < k_neural; ++j) out_p1[j] = in_p1[j];
+            }
+            if (in_p2 && out_p2 && out_p2 != in_p2) {
+                for (int j = 0; j < k_neural; ++j) out_p2[j] = in_p2[j];
+            }
+            if (in_p3 && out_p3 && out_p3 != in_p3) {
+                for (int j = 0; j < k_neural; ++j) out_p3[j] = in_p3[j];
+            }
+        }
+        return false;
+    }
+
+    // Single binary32 temperature boundary at exactly 0.9f (0.6f/0.7f -> 0.0; 0.9f/1.0f -> 1.0).
+    const double temp_hi = (temp >= 0.9f) ? 1.0 : 0.0;
+    double cum_cf = 1.0;
+    double cum_p1 = 1.0;
+
+    for (int j = 0; j < k_neural; ++j) {
+        const double raw_p1 = c2t_clamp01(in_p1[j]);
+        const double raw_p2 = in_p2 ? c2t_clamp01(in_p2[j]) : 0.0;
+        const double raw_p3 = in_p3 ? c2t_clamp01(in_p3[j]) : 0.0;
+        const double cf = (draft_confs && std::isfinite(draft_confs[j]) && draft_confs[j] >= 0.0f)
+            ? std::clamp(static_cast<double>(draft_confs[j]), 0.0, 1.0)
+            : raw_p1;
+
+        cum_cf *= std::clamp(cf, 1e-4, 1.0);
+        cum_p1 *= std::clamp(raw_p1, 1e-4, 1.0);
+
+        const double h3 = c2t_entropy_proxy_3(raw_p1, raw_p2, raw_p3);
+        const double log_ccf = std::log(std::max(1e-5, cum_cf));
+        const double log_cp1 = std::log(std::max(1e-5, cum_p1));
+        const double d0 = (j == 0) ? 1.0 : 0.0;
+        const double d1 = (j == 1) ? 1.0 : 0.0;
+        const double d2 = (j == 2) ? 1.0 : 0.0;
+        const double d3p = (j >= 3) ? 1.0 : 0.0;
+        const double d2p = (j >= 2) ? 1.0 : 0.0;
+
+        const double zp =
+            static_cast<double>(w.w_prim[0])
+            + static_cast<double>(w.w_prim[1]) * c2t_logit(raw_p1)
+            + static_cast<double>(w.w_prim[2]) * raw_p1
+            + static_cast<double>(w.w_prim[3]) * h3
+            + static_cast<double>(w.w_prim[4]) * cf
+            + static_cast<double>(w.w_prim[5]) * c2t_logit(cf)
+            + static_cast<double>(w.w_prim[6]) * log_ccf
+            + static_cast<double>(w.w_prim[7]) * log_cp1
+            + static_cast<double>(w.w_prim[8]) * d0
+            + static_cast<double>(w.w_prim[9]) * d1
+            + static_cast<double>(w.w_prim[10]) * d2
+            + static_cast<double>(w.w_prim[11]) * d3p
+            + static_cast<double>(w.w_prim[12]) * temp_hi;
+        const double cal_p1 = c2t_sigmoid(zp);
+
+        auto eval_fork = [&](double pf, double is_r2) noexcept -> double {
+            const double zf =
+                static_cast<double>(w.w_fork[0])
+                + static_cast<double>(w.w_fork[1]) * c2t_logit(pf)
+                + static_cast<double>(w.w_fork[2]) * pf
+                + static_cast<double>(w.w_fork[3]) * raw_p1
+                + static_cast<double>(w.w_fork[4]) * h3
+                + static_cast<double>(w.w_fork[5]) * cf
+                + static_cast<double>(w.w_fork[6]) * log_ccf
+                + static_cast<double>(w.w_fork[7]) * log_cp1
+                + static_cast<double>(w.w_fork[8]) * d0
+                + static_cast<double>(w.w_fork[9]) * d1
+                + static_cast<double>(w.w_fork[10]) * d2p
+                + static_cast<double>(w.w_fork[11]) * is_r2
+                + static_cast<double>(w.w_fork[12]) * temp_hi;
+            return c2t_sigmoid(zf);
+        };
+
+        double cal_p2 = (raw_p2 > 0.0) ? eval_fork(raw_p2, 0.0) : 0.0;
+        double cal_p3 = (raw_p3 > 0.0) ? eval_fork(raw_p3, 1.0) : 0.0;
+
+        const double rem = std::max(0.0, 1.0 - cal_p1);
+        const double fsum = cal_p2 + cal_p3;
+        if (fsum > rem) {
+            const double sc = rem / std::max(1e-9, fsum);
+            cal_p2 *= sc;
+            cal_p3 *= sc;
+        }
+
+        out_p1[j] = cal_p1;
+        if (out_p2) out_p2[j] = cal_p2;
+        if (out_p3) out_p3[j] = cal_p3;
+    }
+    return true;
+}
+
+// Exact 4-parameter C2T continuation logistic head (returns 0.0 for non-positive/non-finite cp).
+inline double c2t_calibrate_cont(
+    int fork_depth_j0,
+    double cp,
+    const C2TWeights& w = kDefaultC2TWeights
+) noexcept {
+    if (!std::isfinite(cp) || cp <= 0.0) return 0.0;
+    const double p = std::clamp(cp, 0.0, 1.0);
+    const double j0 = static_cast<double>(std::clamp(fork_depth_j0, 0, 7));
+    const double zc =
+        static_cast<double>(w.w_cont[0])
+        + static_cast<double>(w.w_cont[1]) * c2t_logit(p)
+        + static_cast<double>(w.w_cont[2]) * p
+        + static_cast<double>(w.w_cont[3]) * j0;
+    return c2t_sigmoid(zc);
+}
+
+// Runtime first-continuation guard: evaluates w_cont on the exact training feature
+// (pre-C2T primary posterior at fork_depth_j0 + 1) and caps against both the raw
+// Markov continuation posterior and the pre-C2T planner score so low-probability
+// continuations are never inflated.
+inline double c2t_calibrate_cont_guarded(
+    int fork_depth_j0,
+    double proxy_primary_p1_next,
+    double raw_markov_cp,
+    double pre_c2t_cp,
+    const C2TWeights& w = kDefaultC2TWeights
+) noexcept {
+    if (!std::isfinite(pre_c2t_cp) || pre_c2t_cp <= 0.0) return 0.0;
+    if (std::isfinite(raw_markov_cp) && raw_markov_cp <= 0.0) return 0.0;
+    const double pre_clamped = std::clamp(pre_c2t_cp, 0.0, 1.0);
+    const double upper = std::isfinite(raw_markov_cp)
+        ? std::min(std::clamp(raw_markov_cp, 0.0, 1.0), pre_clamped)
+        : pre_clamped;
+    if (!std::isfinite(proxy_primary_p1_next) || proxy_primary_p1_next <= 0.0) {
+        return upper;
+    }
+    const double cal = c2t_calibrate_cont(fork_depth_j0, proxy_primary_p1_next, w);
+    return std::min(upper, cal);
+}
+
 // T=0.0 greedy C1 adaptive-K survival ratio pruner (0-ULP greedy exact,
 // stateless & BINV=1 deterministic):
 //   k* = arg max_{k in 0..k_neural} (1 + sum_{j=0}^{k-1} prod_{i<=j} p_i) / (19.0 + 3.0 * k)

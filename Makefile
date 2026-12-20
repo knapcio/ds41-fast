@@ -536,6 +536,11 @@ $(BUILD)/test_w4_wpr_dualconf_host: tests/test_w4_wpr_dualconf_host.cpp include/
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_w4_wpr_dualconf_host
+
+$(BUILD)/test_c2t_calibrator_host: tests/test_c2t_calibrator_host.cpp include/ds41_c1_routing_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_startup_agree.hpp include/ds41_sampler.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_c2t_calibrator_host
 $(BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -700,6 +705,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_v07_vision_host
 	./$(BUILD)/test_default_flags_parity_host
 	./$(BUILD)/test_w4_wpr_dualconf_host
+	./$(BUILD)/test_c2t_calibrator_host
 	./$(BUILD)/test_shipped_defaults_host
 	./$(BUILD)/test_sparknet_config_host
 	python3 -B scripts/rebalance_engram_shards.py --self-test
@@ -811,6 +817,9 @@ $(ASAN_BUILD)/test_core: tests/test_core.cpp src/cpu_ref_layer.cpp include/ds41_
 $(ASAN_BUILD)/test_w4_wpr_dualconf_host: tests/test_w4_wpr_dualconf_host.cpp include/ds41_c1_routing_tree.hpp include/ds41_hybrid_toprace.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_sampler.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_w4_wpr_dualconf_host.cpp -o $@
 
+$(ASAN_BUILD)/test_c2t_calibrator_host: tests/test_c2t_calibrator_host.cpp include/ds41_c1_routing_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_startup_agree.hpp include/ds41_sampler.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_c2t_calibrator_host.cpp -o $@
+
 ASAN_BINS := \
 	$(ASAN_BUILD)/test_kv_database_host \
 	$(ASAN_BUILD)/test_kv_nvme_l2_host \
@@ -839,6 +848,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_c1_tree_cost_v2_host \
 	$(ASAN_BUILD)/test_w4_wpr_dualconf_host \
 	$(ASAN_BUILD)/test_dspark_m3_pdl_host \
+	$(ASAN_BUILD)/test_c2t_calibrator_host \
 	$(ASAN_BUILD)/test_core
 
 test-asan: $(ASAN_BINS)

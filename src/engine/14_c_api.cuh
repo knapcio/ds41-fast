@@ -150,6 +150,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env();
         eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
         eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env();
+        eng->c1_c2t_calib_cfg = ds41::routing::C2TCalibratorConfig::from_env();
         eng->tree_policy = ds41::p36c::TreePolicy::from_env();
         eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env();
         eng->c1_bayes_tree_ctrl.configure_priors(
@@ -929,6 +930,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             &mt_tag, sizeof(mt_tag));
                     }
                 }
+                if (eng->c1_c2t_calib_cfg.enabled) {
+                    const uint64_t c2t_tag = eng->c1_c2t_calib_cfg.digest_u64();
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &c2t_tag, sizeof(c2t_tag));
+                }
                 // A queued draft adds collectives to CMD_FORWARD. Reject mixed
                 // binaries or incompatible graph modes before any request runs.
                 if (eng->tp4_runtime.c1_pipeline() || eng->gumbel_top8_cfg.ingraph_ycont) {
@@ -1125,15 +1131,17 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->batch_prefill_enabled ? 1 : 0,
                 eng->pin_cpu_core,
                 static_cast<unsigned long long>(eng->startup_digest));
-            if (eng->wpr_no_stale_promo || eng->c1_dual_conf_cfg.enabled || eng->w4_prune_stats) {
+            if (eng->wpr_no_stale_promo || eng->c1_dual_conf_cfg.enabled ||
+                eng->c1_c2t_calib_cfg.enabled || eng->w4_prune_stats) {
                 std::fprintf(stderr,
-                    "[ds41_engine] rank=%u/%u wave4_tree_prune wpr_no_stale_promo=%d dual_conf_cutoff=%d(c=%.4f,p=%.4f,max_temp=%.4f) stats=%d\n",
+                    "[ds41_engine] rank=%u/%u wave4_tree_prune wpr_no_stale_promo=%d dual_conf_cutoff=%d(c=%.4f,p=%.4f,max_temp=%.4f) c2t_calib=%d stats=%d\n",
                     cfg->rank, cfg->world_size,
                     eng->wpr_no_stale_promo ? 1 : 0,
                     eng->c1_dual_conf_cfg.enabled ? 1 : 0,
                     eng->c1_dual_conf_cfg.c_thresh,
                     eng->c1_dual_conf_cfg.p_thresh,
                     eng->c1_dual_conf_cfg.max_temp,
+                    eng->c1_c2t_calib_cfg.enabled ? 1 : 0,
                     eng->w4_prune_stats ? 1 : 0);
             }
         } else {

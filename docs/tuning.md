@@ -104,6 +104,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_TREE_COST_V2` | `0` | opt-in | Measured v0.8.0 C1 tree cost curve and bias-corrected closed-loop hurdle |
 | `DS41_C1_DUAL_CONF_CUTOFF` | `0` | opt-in | Dual-confidence speculative prefix cutoff in the C1 renewal tree |
 | `DS41_C1_DUAL_CONF_MAX_TEMP` | `0.70` | value | Optional upper temperature gate for `DS41_C1_DUAL_CONF_CUTOFF` (`0` = unrestricted) |
+| `DS41_C1_C2T_CALIB` | `0` | opt-in | 30-parameter C2T logistic calibrator for `T > 0` C1 renewal tree probabilities |
 | `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
 | `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
 | `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |
@@ -222,6 +223,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_DUAL_CONF_C` | `0.20` | Cumulative DSpark confidence-product threshold in `[0.0, 1.0]` for `DS41_C1_DUAL_CONF_CUTOFF=1`. |
 | `DS41_C1_DUAL_CONF_P` | `0.75` | Current-depth primary posterior threshold in `[0.0, 1.0]` for `DS41_C1_DUAL_CONF_CUTOFF=1`. |
 | `DS41_C1_DUAL_CONF_MAX_TEMP` | `0.70` | Optional request-local upper temperature gate in `[0.0, 10.0]` when `DS41_C1_DUAL_CONF_CUTOFF=1`. Default `0.70` applies DualConf only when `0 < temp <= 0.70` (leaving greedy `T=0` unchanged and bypassing `T=1.0` thinking); set `0` for unrestricted activation. Folded into TP4 startup agreement when `DS41_C1_DUAL_CONF_CUTOFF=1` and `> 0`. |
+| `DS41_C1_C2T_CALIB` | `0` | Opt-in (`1`) 30-parameter (`120 B`, sub-microsecond CPU, `0` GPU FLOPs) C2T logistic acceptance calibrator for `T > 0` C1 renewal tree planning (`p1`, `p2`, `p3`, and guarded first-continuation damping on the pre-C2T primary-depth proxy). Runs orthogonally after `DS41_C1_DUAL_CONF_CUTOFF` on raw `oco_p1`, leaves greedy `T=0` untouched, preserves `TVD=0` and `BINV=1`, and folds its weight digest into TP4 startup agreement when enabled. |
 | `DS41_W4_PRUNE_STATS` | `0` | Diagnostic only (`1`): records rank-0 Wave-4 WPR/DualConf provenance counters (candidate-level counts, materialized forks after cap/SAM/row/KV filtering, actual sibling hits, eligible/cut/invalid counts, and `d1..d7` histogram) and logs `[ds41_w4_stats]` periodically and on shutdown. Keep `0` in timing runs for zero hot-path overhead. |
 | `DS41_YTREE_FORK_CONT` | `1` | Multi-token Y-Tree fork continuation (`L_fork = 1..3`). Set `0` for `L_fork = 1`. |
 | `DS41_DSPARK_INGRAPH_YCONT` | `1` | In-graph Markov continuation for Y-Tree branch 0. Set `0` to disable. |

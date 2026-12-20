@@ -108,6 +108,7 @@ int main() {
         "DS41_C1_DUAL_CONF_C",
         "DS41_C1_DUAL_CONF_P",
         "DS41_C1_DUAL_CONF_MAX_TEMP",
+        "DS41_C1_C2T_CALIB",
         "DS41_W4_PRUNE_STATS",
     };
     for (const char* k : cleared) unsetenv(k);
@@ -190,6 +191,7 @@ int main() {
         assert(std::fabs(dcc.c_thresh - 0.20) < 1e-9);
         assert(std::fabs(dcc.p_thresh - 0.75) < 1e-9);
         assert(std::fabs(dcc.max_temp - 0.70) < 1e-9);
+        assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == false);
         assert(ds41::routing::env_w4_prune_stats_enabled() == false);
     }
 
@@ -258,6 +260,10 @@ int main() {
         assert(dcc.enabled == true);
         assert(dcc.max_temp == 0.0);
     }
+    setenv("DS41_C1_C2T_CALIB", "1", 1);
+    assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == true);
+    setenv("DS41_C1_C2T_CALIB", "0", 1);
+    assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == false);
     // Strict boolean parsing for DS41_PP_W1W3_P43A: unset/empty/"1" -> true, malformed -> false.
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a(nullptr) == true);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("") == true);

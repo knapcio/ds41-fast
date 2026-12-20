@@ -2444,17 +2444,18 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     oco_p1, oco_p2, use_third ? oco_p3 : nullptr);
                 // Wave 4 opt-in (`DS41_C1_DUAL_CONF_CUTOFF`, default 0):
                 // Dual-confidence speculative prefix cutoff (TVD=0 under Shared-Gumbel BINV=1).
-                // Optional request-local temperature gate (`DS41_C1_DUAL_CONF_MAX_TEMP`, default 0 = off).
+                // Optional request-local temperature gate (`DS41_C1_DUAL_CONF_MAX_TEMP`, default 0.70; 0 = off).
                 // Limits primary, sibling, continuation, corpus-tail, and SAM-chain rows to
                 // the surviving depth while preserving the first draft token (j=0).
+                const size_t conf_off =
+                    static_cast<size_t>(dec_slots[0].neural_idx) * static_cast<size_t>(max_k_neural);
+                const float* c1_confs =
+                    (k_neural_c1 <= max_k_neural &&
+                     conf_off + static_cast<size_t>(k_neural_c1) <= draft_confs.size())
+                        ? (draft_confs.data() + conf_off)
+                        : nullptr;
                 int32_t k_dual_conf_limit = k_neural_c1;
                 if (engine->c1_dual_conf_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 2) {
-                    const size_t conf_off =
-                        static_cast<size_t>(dec_slots[0].neural_idx) * static_cast<size_t>(max_k_neural);
-                    const float* c1_confs =
-                        (conf_off + static_cast<size_t>(k_neural_c1) <= draft_confs.size())
-                            ? (draft_confs.data() + conf_off)
-                            : nullptr;
                     bool dcc_invalid = false;
                     k_dual_conf_limit = ds41::routing::dual_conf_prefix_limit(
                         k_neural_c1, c1_confs, oco_p1, engine->c1_dual_conf_cfg,
@@ -2473,6 +2474,21 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (k_dual_conf_limit < k_neural_c1) {
                         b2_k_limit = std::min(b2_k_limit, k_dual_conf_limit);
                     }
+                }
+                // Opt-in 30-parameter C2T logistic calibrator (`DS41_C1_C2T_CALIB`, default 0):
+                // Runs orthogonally after DualConf on raw oco_p1 and strictly for T > 0
+                // (greedy T=0 untouched; 0 GPU FLOPs, TVD=0, BINV=1).
+                // Preserve pre-C2T oco_p1 so w_cont consumes the exact primary-depth j0+1
+                // feature it was trained on when calibrating the first continuation (c == 0).
+                double c2t_pre_p1[ds41::runtime::kMaxSpecK]{};
+                bool c2t_applied_step = false;
+                if (engine->c1_c2t_calib_cfg.enabled && r0_mut.params.temperature > 0.0f && k_neural_c1 >= 1) {
+                    const int k_save = std::min<int>(k_neural_c1, ds41::runtime::kMaxSpecK);
+                    for (int j = 0; j < k_save; ++j) c2t_pre_p1[j] = oco_p1[j];
+                    c2t_applied_step = ds41::routing::c2t_calibrate_chain(
+                        k_neural_c1, r0_mut.params.temperature, c1_confs,
+                        oco_p1, oco_p2, use_third ? oco_p3 : fork_p3,
+                        oco_p1, oco_p2, use_third ? oco_p3 : nullptr);
                 }
                 // Pass 28B Mode A: Free read-only corpus suffix tail extension (K=5 -> 6..7 inside M <= 8),
                 // priced honestly inside `plan_ytree` against F=1..4 neural forks & Y-continuations!
@@ -2626,12 +2642,26 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         got_cont        = trig.num_cont;
                         for (int c = 0; c < got_cont; ++c) {
                             const int32_t cj = cont_fork_depth + 1 + c;
+                            const double raw_markov_p_cont = raw_p_cont[c];
                             // The continuation interface exports only the primary score.
                             if (b2_step && policy.calibrate) {
                                 raw_p_cont[c] = ds41::b2::continuation_prob(cj, raw_p_cont[c]);
                             }
                             oco_p_cont[c] = static_cast<double>(
                                 r0_mut.spec_state.oco_cal.calibrate_prob(cj, static_cast<float>(raw_p_cont[c])));
+                            // First continuation (c == 0) only: evaluate w_cont on the exact
+                            // archived primary-depth proxy c2t_pre_p1[cont_fork_depth + 1],
+                            // capped against both raw_markov_p_cont and pre-C2T oco_p_cont[0].
+                            // Second continuation (c >= 1) is left unchanged.
+                            if (c == 0 && c2t_applied_step &&
+                                cont_fork_depth >= 0 &&
+                                cont_fork_depth + 1 < k_neural_c1 &&
+                                cont_fork_depth + 1 < ds41::runtime::kMaxSpecK &&
+                                oco_p_cont[0] > 0.0) {
+                                oco_p_cont[0] = ds41::routing::c2t_calibrate_cont_guarded(
+                                    cont_fork_depth, c2t_pre_p1[cont_fork_depth + 1],
+                                    raw_markov_p_cont, oco_p_cont[0]);
+                            }
                         }
                     }
                 }
