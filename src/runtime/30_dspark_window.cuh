@@ -1044,6 +1044,92 @@ bool Ds41Tp4Runtime::ensure_dspark_int4_head(std::string* err_out) {
     return true;
 }
 
+bool Ds41Tp4Runtime::ensure_dspark_mxfp4_head(std::string* err_out) {
+    if (dspark_mxfp4_head_disabled_) {
+        if (err_out) *err_out = "dspark_mxfp4_head disabled for runtime lifetime";
+        return false;
+    }
+    if (!initialized_ || !weights_) {
+        if (err_out) *err_out = "ensure_dspark_mxfp4_head requires initialized runtime";
+        return false;
+    }
+    const auto& hw = weights_->head_weight();
+    if (!hw.valid() || hw.dtype != ds41::pack::DTYPE_BF16 ||
+        !ds41::dspark_mxfp4_head::shape_valid(hw.rows, hw.cols)) {
+        dspark_mxfp4_head_disabled_ = true;
+        dspark_mxfp4_mode_ = ds41::dspark_mxfp4_head::Mode::Off;
+        if (err_out) *err_out = "ensure_dspark_mxfp4_head requires BF16 head.weight with N%16==0, K%1024==0";
+        return false;
+    }
+    if (d_dspark_mxfp4_w_ && d_dspark_mxfp4_s_ &&
+        d_dspark_mxfp4_src_ == hw.data &&
+        dspark_mxfp4_v_local_ == hw.rows &&
+        dspark_mxfp4_hidden_ == hw.cols) {
+        return true;
+    }
+    // Retire any captured draft graphs before freeing old weight pointers.
+    invalidate_dspark_body_graphs();
+    if (d_dspark_mxfp4_w_) { cudaFree(d_dspark_mxfp4_w_); d_dspark_mxfp4_w_ = nullptr; }
+    if (d_dspark_mxfp4_s_) { cudaFree(d_dspark_mxfp4_s_); d_dspark_mxfp4_s_ = nullptr; }
+    d_dspark_mxfp4_src_   = nullptr;
+    dspark_mxfp4_v_local_ = 0;
+    dspark_mxfp4_hidden_  = 0;
+
+    const int V_local = hw.rows;
+    const int H = hw.cols;
+    const size_t w4_bytes = ds41::dspark_mxfp4_head::weight_bytes(V_local, H);
+    const size_t s4_bytes = ds41::dspark_mxfp4_head::scale_bytes(V_local, H);
+    uint8_t* d_w4 = nullptr;
+    uint8_t* d_s4 = nullptr;
+    uint32_t* d_err = nullptr;
+    if (!check_cuda(cudaMalloc(&d_w4, w4_bytes), "cudaMalloc dspark_mxfp4_w", err_out) ||
+        !check_cuda(cudaMalloc(&d_s4, s4_bytes), "cudaMalloc dspark_mxfp4_s", err_out) ||
+        !check_cuda(cudaMalloc(&d_err, sizeof(uint32_t)), "cudaMalloc dspark_mxfp4_err", err_out)) {
+        if (d_w4)  cudaFree(d_w4);
+        if (d_s4)  cudaFree(d_s4);
+        if (d_err) cudaFree(d_err);
+        (void)cudaGetLastError(); // Recoverable OOM: latch disabled and fall back cleanly
+        dspark_mxfp4_head_disabled_ = true;
+        dspark_mxfp4_mode_ = ds41::dspark_mxfp4_head::Mode::Off;
+        return false;
+    }
+    uint32_t h_err = 1u;
+    if (!check_cuda(cudaMemsetAsync(d_err, 0, sizeof(uint32_t), stream_), "memset dspark_mxfp4_err", err_out) ||
+        !check_cuda(ds41::dspark_mxfp4_head::cuda::launch_build_mxfp4_draft_head(
+                        static_cast<const __nv_bfloat16*>(hw.data), d_w4, d_s4, d_err, V_local, H, stream_),
+                    "build dspark_mxfp4_head", err_out) ||
+        !check_cuda(cudaMemcpyAsync(&h_err, d_err, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream_),
+                    "D2H dspark_mxfp4_err", err_out) ||
+        !check_cuda(cudaStreamSynchronize(stream_), "sync dspark_mxfp4_build", err_out)) {
+        cudaFree(d_w4);
+        cudaFree(d_s4);
+        cudaFree(d_err);
+        dspark_mxfp4_head_disabled_ = true;
+        dspark_mxfp4_mode_ = ds41::dspark_mxfp4_head::Mode::Off;
+        return false;
+    }
+    cudaFree(d_err);
+    if (h_err != 0u) {
+        cudaFree(d_w4);
+        cudaFree(d_s4);
+        dspark_mxfp4_head_disabled_ = true;
+        dspark_mxfp4_mode_ = ds41::dspark_mxfp4_head::Mode::Off;
+        if (err_out) {
+            *err_out = (h_err == 1u)
+                ? "dspark_mxfp4_head: non-finite BF16 weight rejected"
+                : "dspark_mxfp4_head: UE8M0 scale outside [1, 128]";
+        }
+        return false;
+    }
+    d_dspark_mxfp4_w_     = d_w4;
+    d_dspark_mxfp4_s_     = d_s4;
+    d_dspark_mxfp4_src_   = hw.data;
+    dspark_mxfp4_v_local_ = V_local;
+    dspark_mxfp4_hidden_  = H;
+    invalidate_dspark_body_graphs();
+    return true;
+}
+
 bool Ds41Tp4Runtime::ensure_dspark_svd_scratch(int min_rows, int rank_svd, int rescore_k, std::string* err_out) {
     if (!initialized_) {
         if (err_out) *err_out = "ensure_dspark_svd_scratch requires initialized runtime";

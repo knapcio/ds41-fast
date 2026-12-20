@@ -324,6 +324,7 @@ struct DsparkFullGraphKey {
     int32_t  blk             = 0;
     uint8_t  use_int8        = 0;
     uint8_t  use_int4        = 0;
+    uint8_t  use_mxfp4       = 0; // DS41_DSPARK_HEAD_MXFP4 mode (0=off, 1=ref1024t2, 2=ref512t2, 3=pure)
     uint8_t  use_svd         = 0; // Pass 15S: 1 iff L2-resident Rank-256 INT8 SVD drafter head active
     uint16_t svd_rescore_k   = 0; // Pass 15S: exact Top-K rescore count (0, 64, 128, 256, 512)
     uint8_t  save_logits     = 0;
@@ -348,6 +349,7 @@ struct DsparkFullGraphKey {
                blk == o.blk &&
                use_int8 == o.use_int8 &&
                use_int4 == o.use_int4 &&
+               use_mxfp4 == o.use_mxfp4 &&
                use_svd == o.use_svd &&
                svd_rescore_k == o.svd_rescore_k &&
                save_logits == o.save_logits &&
@@ -392,7 +394,8 @@ struct DsparkFullGraphKeyHash {
             (static_cast<uint64_t>(k.svd_rescore_k)   << 17) |
             (static_cast<uint64_t>(k.commit_bucket)   << 33) |
             (static_cast<uint64_t>(k.p17f_fast)       << 41) |
-            (static_cast<uint64_t>(k.p20a_flags)      << 44));
+            (static_cast<uint64_t>(k.p20a_flags)      << 44) |
+            (static_cast<uint64_t>(k.use_mxfp4)       << 52));
         mix(k.gcouple_bits);
         mix((static_cast<uint64_t>(k.base_scale_bits) << 32) |
             static_cast<uint64_t>(k.mk_scale_bits));

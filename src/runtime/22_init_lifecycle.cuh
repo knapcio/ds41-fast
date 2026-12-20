@@ -862,8 +862,39 @@ bool Ds41Tp4Runtime::init(
         std::string cq_err;
         (void)init_enc_cqsp64_weights(&cq_err);
     }
-    // Pass 8A/9C/15S: Ensure INT8 + INT4 + SVD proposal heads/scratch are ready upfront when DSpark is bound.
-    if (weights_->has_dspark() && env_dspark_int8_head()) {
+    // Pass 8A/9C/15S: Ensure MXFP4 / INT8 / INT4 / SVD proposal heads/scratch are ready upfront when DSpark is bound.
+    // Latch effective MXFP4 head mode ONCE at boot so all ranks agree fail-closed at startup
+    // and never retry or diverge on collective geometry per draft.
+    dspark_mxfp4_mode_ = ds41::dspark_mxfp4_head::Mode::Off;
+    dspark_mxfp4_head_disabled_ = false;
+    bool mxfp4_head_boot_ready = false;
+    {
+        const auto req_mxfp4_mode = ds41::dspark_mxfp4_head::env_mode();
+        if (ds41::dspark_mxfp4_head::is_enabled(req_mxfp4_mode)) {
+            if (weights_->has_dspark() &&
+                !env_dspark_int4_head() &&
+                !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head())) {
+                std::string mxfp4_err;
+                if (ensure_dspark_mxfp4_head(&mxfp4_err)) {
+                    dspark_mxfp4_mode_ = req_mxfp4_mode;
+                    mxfp4_head_boot_ready = true;
+                } else {
+                    dspark_mxfp4_head_disabled_ = true;
+                    dspark_mxfp4_mode_ = ds41::dspark_mxfp4_head::Mode::Off;
+                    std::fprintf(stderr,
+                                 "[ds41_runtime] rank=%d DS41_DSPARK_HEAD_MXFP4=%u disabled at boot (%s); "
+                                 "falling back to stock draft head\n",
+                                 weights_->rank(),
+                                 static_cast<unsigned>(req_mxfp4_mode),
+                                 mxfp4_err.empty() ? "build failed" : mxfp4_err.c_str());
+                }
+            } else {
+                dspark_mxfp4_head_disabled_ = true;
+                dspark_mxfp4_mode_ = ds41::dspark_mxfp4_head::Mode::Off;
+            }
+        }
+    }
+    if (weights_->has_dspark() && env_dspark_int8_head() && !mxfp4_head_boot_ready) {
         std::string cert_err;
         if (ensure_cert_int8_head(&cert_err)) {
             const auto* head = active_dspark_int8_head();
@@ -1950,6 +1981,13 @@ void Ds41Tp4Runtime::destroy() {
         d_dspark_int4_rscale_ = nullptr;
         dspark_int4_v_local_  = 0;
         dspark_int4_hidden_   = 0;
+        freep(d_dspark_mxfp4_w_);
+        freep(d_dspark_mxfp4_s_);
+        d_dspark_mxfp4_src_   = nullptr;
+        dspark_mxfp4_v_local_ = 0;
+        dspark_mxfp4_hidden_  = 0;
+        dspark_mxfp4_mode_    = ds41::dspark_mxfp4_head::Mode::Off;
+        dspark_mxfp4_head_disabled_ = false;
         freep(d_dspark_mk_i8_w_);
         freep(d_dspark_mk_i8_sc_);
         dspark_mk_i8_src_      = nullptr;

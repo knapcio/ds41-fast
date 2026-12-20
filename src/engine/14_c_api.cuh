@@ -812,7 +812,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         eng->prefix_resume_level, eng->prefix_park_enabled && eng->prefix_share_enabled,
                         eng->prefix_park_enabled) ^
                     // DS41_NVME_KV adds a boot vote and a command: every rank must have it, or none.
-                    (ds41::nvme_kv::TierConfig::from_env().enabled ? 0x4E564B5600000001ULL : 0ULL);
+                    (ds41::nvme_kv::TierConfig::from_env().enabled ? 0x4E564B5600000001ULL : 0ULL) ^
+                    // DS41_DSPARK_HEAD_MXFP4: latched boot-time mode (0 when off -> unchanged digest).
+                    ds41::dspark_mxfp4_head::startup_proto_tag(
+                        eng->tp4_runtime.dspark_mxfp4_head_mode());
                 local_agree.binary_digest_u64 = ds41::startup_runtime_config_digest_u64(
                     shard_engram_wkv,
                     shard_qkv,

@@ -96,6 +96,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_MHC_SIDE_STREAM_PREFILL` | `0` | opt-in | mHC side stream in prefill |
+| `DS41_DSPARK_HEAD_MXFP4` | `0` | opt-in | MXFP4-BF16TC C1 draft head with BF16 stripe refine (`0` = off, `1`/`2`/`3`) |
 | `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
 | `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
 | `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |
@@ -165,6 +166,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | :--- | :--- | :--- |
 | `DS41_P41B_DENSE` | `2` (`Wide`) | Dense GEMV load mode: `2` = LDG.256 (default), `1` = hinted `cp.async`, `0` = legacy P12 control. |
 | `DS41_DSPARK_HEAD_PACKED5` | `1` | Packed5 DSpark LM head. Set `0` to fall back to INT8/BF16 head. |
+| `DS41_DSPARK_HEAD_MXFP4` | `0` | Opt-in MXFP4-BF16TC DSpark draft head (`87.91 MB`/rank for `[32320, 5120]`, `1 <= M <= 16`; wider batches fall back to INT8/BF16). Draft-only: target weights and verification are untouched, preserving canonical target output for greedy and Shared-Gumbel. `0` = off (default, stock Packed5/INT8 path), `1` = MXFP4-BF16TC + exact-BF16 Stripe-1024 Top-2 refine (zero extra workspace, reads resident BF16 `head.weight`), `2` = MXFP4-BF16TC + exact-BF16 Stripe-512 Top-2 refine (higher top-k coverage), `3` = pure unrefined MXFP4-BF16TC (A/B only). Latched once at boot and part of the startup agreement; set identically on all ranks. |
 | `DS41_INLINE_W2_SCALES` | `1` | Inline UE8M0 W2 scale descriptors in decode LPT MoE. Set `0` for legacy offset table. |
 | `DS41_C1_W1W3` | `1` | C1 small-M MoE W1/W3 specialization (`M <= 8`). Set `0` to disable. |
 | `DS41_C1_W2` | `1` | C1 small-M MoE W2 specialization (`M <= 8`). Set `0` to disable. |

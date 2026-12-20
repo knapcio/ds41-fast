@@ -64,6 +64,7 @@
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_spec_tree_budget.hpp"
 #include "ds41_nvme_kv_tier.hpp"
+#include "ds41_dspark_mxfp4_head.hpp"
 #include "ds41_startup_agree.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_tp4_runtime.hpp"

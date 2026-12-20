@@ -283,9 +283,28 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         std::fill(out_conf, out_conf + static_cast<size_t>(B) * K, -1.0f);
     }
 
+    const int B_chunk = std::max(1, logits_buf_rows_ / n_base);
+    // Use ONLY the boot-latched MXFP4 mode agreed at startup; never retry per draft.
+    const auto mxfp4_mode = dspark_mxfp4_head_mode();
+    ds41::dspark_mxfp4_head::DeviceView mxfp4_head{};
+    if (ds41::dspark_mxfp4_head::is_enabled(mxfp4_mode) &&
+        dspark_mxfp4_head_ready() &&
+        d_dspark_mxfp4_src_ == hw.data &&
+        dspark_mxfp4_v_local_ == V_local && dspark_mxfp4_hidden_ == H &&
+        !env_dspark_int4_head() &&
+        !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) &&
+        hw.dtype == ds41::pack::DTYPE_BF16 &&
+        ds41::dspark_mxfp4_head::can_launch(std::min(B, B_chunk) * n_base, V_local, H, false)) {
+        mxfp4_head.w4          = d_dspark_mxfp4_w_;
+        mxfp4_head.s4          = d_dspark_mxfp4_s_;
+        mxfp4_head.src_bf16    = d_dspark_mxfp4_src_;
+        mxfp4_head.vocab_local = dspark_mxfp4_v_local_;
+        mxfp4_head.hidden_size = dspark_mxfp4_hidden_;
+    }
+
     auto* head_state = static_cast<ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
     const CertInt8HeadView* int8_head = nullptr;
-    if (env_dspark_int8_head() && hw.dtype == ds41::pack::DTYPE_BF16 && hw.cols == H) {
+    if (!mxfp4_head.valid() && env_dspark_int8_head() && hw.dtype == ds41::pack::DTYPE_BF16 && hw.cols == H) {
         int8_head = active_dspark_int8_head();
         if (!int8_head && head_state && head_state->packed7.tiles &&
             head_state->packed_scale == owned_dspark_int8_head_.row_scale) {
@@ -303,7 +322,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
     }
 
-    const int B_chunk = std::max(1, logits_buf_rows_ / n_base);
     // Pass 23A (P0-A fix): Split `capture_trace_draft_logits` from `save_draft_logits` so
     // `DS41_TRACE_DUMP_PATH` allocates/writes `d_draft_logits_local_` WITHOUT disabling `use_gumbel_top8`!
     const bool need_draft_logits_buf = save_draft_logits || capture_trace_draft_logits;
@@ -582,15 +600,16 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (!res16_adapter_.has_post_head_cond) &&
         (svd_head == nullptr) &&
         (!int4_head.valid()) &&
+        (!mxfp4_head.valid()) &&
         (int8_head != nullptr && !int8_head->split_nibble) &&
         (!use_dev_scales) &&
         (dspark_base_scale == 1.0f);
     const bool use_packed7 = int8_head && head_state && head_state->packed7.tiles &&
-        head_state->packed_scale == int8_head->row_scale && !svd_head && !int4_head.valid() &&
+        head_state->packed_scale == int8_head->row_scale && !svd_head && !int4_head.valid() && !mxfp4_head.valid() &&
         ds41::p37d::env_dspark_head_packed7() &&
         ds41::p37d::can_launch_packed7(std::min(B, B_chunk) * n_base, V_local, H,
                                         int8_head->split_nibble, res16_fuse_in_head);
-    if (int8_head && !use_packed7 && !ensure_raw_proposal()) return false;
+    if (int8_head && !use_packed7 && !mxfp4_head.valid() && !ensure_raw_proposal()) return false;
     const bool res16_fuse_in_markov = res16_active && !res16_fuse_in_head;
     const bool res16_rank16_fused_ok = (!res16_fuse_in_markov) || (res16_adapter_.rank == ds41::res16::kRank);
     const bool use_fused_markov_argmax_eff_r16 = use_fused_markov_argmax_eff && res16_rank16_fused_ok;
@@ -818,6 +837,11 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         if (!used_fast_head && int4_head.valid()) {
             used_fast_head = dspark_int8::launch_dspark_int4_head(
                 d_head_in, int4_head, d_logits_local_, rows_head, V_local, H, stream_);
+        }
+        if (!used_fast_head && mxfp4_head.valid()) {
+            used_fast_head = ds41::dspark_mxfp4_head::cuda::launch_mxfp4_draft_head(
+                d_head_in, mxfp4_head, static_cast<const __nv_bfloat16*>(hw.data),
+                d_logits_local_, rows_head, V_local, H, mxfp4_mode, stream_);
         }
         if (!used_fast_head && int8_head) {
             if (int8_head->split_nibble) {
@@ -1547,6 +1571,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             fkey.blk          = blk;
             fkey.use_int8      = use_packed7 ? 2u : (int8_head ? 1u : 0u);
             fkey.use_int4      = int4_head.valid() ? 1u : 0u;
+            fkey.use_mxfp4     = mxfp4_head.valid() ? static_cast<uint8_t>(mxfp4_mode) : 0u;
             fkey.use_svd       = (svd_head != nullptr) ? 1u : 0u;
             fkey.svd_rescore_k = (svd_head != nullptr) ? static_cast<uint16_t>(svd_rescore_k) : 0u;
             fkey.save_logits  = static_cast<uint8_t>(
@@ -2012,6 +2037,11 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             if (!used_fast_head && int4_head.valid()) {
                 used_fast_head = dspark_int8::launch_dspark_int4_head(
                     d_head_in, int4_head, d_logits_local_, rows_head, V_local, H, stream_);
+            }
+            if (!used_fast_head && mxfp4_head.valid()) {
+                used_fast_head = ds41::dspark_mxfp4_head::cuda::launch_mxfp4_draft_head(
+                    d_head_in, mxfp4_head, static_cast<const __nv_bfloat16*>(hw.data),
+                    d_logits_local_, rows_head, V_local, H, mxfp4_mode, stream_);
             }
             if (!used_fast_head && int8_head) {
                 if (int8_head->split_nibble) {

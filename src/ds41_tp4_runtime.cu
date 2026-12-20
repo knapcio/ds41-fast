@@ -24,6 +24,7 @@
 #include "ds41_decode_ar_overlap.hpp"
 #include "ds41_dspark_body_opt.cuh"
 #include "ds41_dspark_int8_head.cuh"
+#include "ds41_dspark_mxfp4_head.cuh"
 #include "ds41_cert_head_tc_cuda.cuh"
 #include "ds41_numeric_guard.hpp"
 #include "ds41_glp.hpp"

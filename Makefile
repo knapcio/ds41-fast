@@ -404,6 +404,9 @@ $(BUILD)/test_p37b_prefill_17k_host: tests/test_p37b_prefill_17k_host.cpp $(P37B
 $(BUILD)/test_p37d_dense_dspark_host: tests/test_p37d_dense_dspark_host.cpp include/ds41_dspark_packed_head.hpp include/ds41_z2b_mxfp8.cuh include/ds41_z2b_mxfp8.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
+$(BUILD)/test_dspark_mxfp4_head_host: tests/test_dspark_mxfp4_head_host.cpp include/ds41_dspark_mxfp4_head.hpp include/ds41_dspark_diet.hpp include/ds41_fp4_e2m1.hpp include/ds41_decode_graph.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
 $(BUILD)/test_p38a_decode_ar_wo_host: tests/test_p38a_decode_ar_wo_host.cpp include/ds41_decode_ar_overlap.hpp include/ds41_decode_stage_telemetry.hpp include/ds41_gpu_direct_ring.hpp include/ds41_mhc_behind_ar.hpp include/ds41_sharded_reads.cuh include/ds41_dspark_fast_body.cuh include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -509,7 +512,7 @@ $(BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp vision/ds41_vision
 
 PARITY_HEADERS := include/ds41_block_verify.hpp include/ds41_c1_decode.hpp include/ds41_c1_gpu_pipeline.cuh include/ds41_c1_routing_tree.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_dspark_packed_head.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_kv_layout.hpp include/ds41_l2pf_windows.hpp include/ds41_mhc_behind_ar.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_router_l2_prefetch.hpp include/ds41_spec.hpp include/ds41_ytree_cont.hpp
 
-$(BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_early_publish.hpp include/ds41_nvme_kv_tier.hpp include/ds41_prefill_slice.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_glp.hpp | $(BUILD)
+$(BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_early_publish.hpp include/ds41_nvme_kv_tier.hpp include/ds41_prefill_slice.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_glp.hpp include/ds41_dspark_mxfp4_head.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_shipped_defaults_host.cpp -o $@
 
 test-host: $(BUILD)/test_shipped_defaults_host
@@ -525,7 +528,7 @@ test-host: $(BUILD)/test_sparknet_config_host
 test-host: $(BUILD)/test_v07_vision_host
 test-host: $(BUILD)/test_p42b_f4_ytree_host
 test-host: $(BUILD)/test_p39f_prewarm_selz2b_host $(BUILD)/test_p40a_engram_exact_host $(BUILD)/test_p39h_pbc_expert_tree_host $(BUILD)/test_p40d_iso_c64_host
-test-host: $(BUILD)/test_p38a_decode_ar_wo_host $(BUILD)/test_p37b_prefill_17k_host $(BUILD)/test_p37c_longctx_radix_host $(BUILD)/test_p37d_dense_dspark_host $(BUILD)/test_p38b_b3_adapter_host $(BUILD)/test_p36a_c1_ttft_host $(BUILD)/test_p36c_b2_spec_cal_host
+test-host: $(BUILD)/test_p38a_decode_ar_wo_host $(BUILD)/test_p37b_prefill_17k_host $(BUILD)/test_p37c_longctx_radix_host $(BUILD)/test_p37d_dense_dspark_host $(BUILD)/test_dspark_mxfp4_head_host $(BUILD)/test_p38b_b3_adapter_host $(BUILD)/test_p36a_c1_ttft_host $(BUILD)/test_p36c_b2_spec_cal_host
 test-host: $(BUILD)/test_p35a_c1_ttft_nonmoe_host $(BUILD)/test_p35b_prefill_xray_host
 test-host: $(BUILD)/test_p34a_c1_decode_host $(BUILD)/test_p34b_prefill_host
 test-host: $(BUILD)/test_p32a_dsbody_host $(BUILD)/test_p32c_packed_only_kv_host $(BUILD)/test_p33b_b2_adapter_host $(BUILD)/test_p33c_dual_mb_w2_host $(BUILD)/test_p33d_longctx_shared_idx_host
@@ -652,6 +655,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p35b_prefill_xray_host
 	./$(BUILD)/test_p37b_prefill_17k_host
 	./$(BUILD)/test_p37d_dense_dspark_host
+	./$(BUILD)/test_dspark_mxfp4_head_host
 	./$(BUILD)/test_p38b_b3_adapter_host
 	./$(BUILD)/test_p38a_decode_ar_wo_host
 	./$(BUILD)/test_p39f_prewarm_selz2b_host
@@ -775,6 +779,9 @@ $(ASAN_BUILD)/test_p17b_mhc_host: tests/test_p17b_mhc_host.cpp include/ds41_mhc_
 $(ASAN_BUILD)/test_core: tests/test_core.cpp src/cpu_ref_layer.cpp include/ds41_config.h include/ds41_sampler.hpp include/ds41_kv_state.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_cpu_ref.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_core.cpp src/cpu_ref_layer.cpp -o $@
 
+$(ASAN_BUILD)/test_dspark_mxfp4_head_host: tests/test_dspark_mxfp4_head_host.cpp include/ds41_dspark_mxfp4_head.hpp include/ds41_dspark_diet.hpp include/ds41_fp4_e2m1.hpp include/ds41_decode_graph.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 ASAN_BINS := \
 	$(ASAN_BUILD)/test_kv_database_host \
 	$(ASAN_BUILD)/test_kv_nvme_l2_host \
@@ -799,6 +806,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_numeric_guard_host \
 	$(ASAN_BUILD)/test_prefill_slice_host \
 	$(ASAN_BUILD)/test_p17b_mhc_host \
+	$(ASAN_BUILD)/test_dspark_mxfp4_head_host \
 	$(ASAN_BUILD)/test_core
 
 test-asan: $(ASAN_BINS)

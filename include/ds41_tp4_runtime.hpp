@@ -40,6 +40,7 @@
 #include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_dspark_diet.hpp"
+#include "ds41_dspark_mxfp4_head.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_dspark_svd_head.cuh"
@@ -1963,6 +1964,22 @@ public:
     const CertInt8HeadView* active_dspark_int8_head() const noexcept;
     // Pass 9C / 15S: Build per-group-32 symmetric INT4 DSpark proposal head (~88 MB) from INT8 head (all M >= 1!).
     bool ensure_dspark_int4_head(std::string* err_out = nullptr);
+    // Opt-in MXFP4-BF16TC C1 draft head (87.91 MB/rank, DS41_DSPARK_HEAD_MXFP4=1/2/3).
+    bool ensure_dspark_mxfp4_head(std::string* err_out = nullptr);
+    bool dspark_mxfp4_head_ready() const noexcept {
+        return !dspark_mxfp4_head_disabled_ &&
+               d_dspark_mxfp4_w_ != nullptr && d_dspark_mxfp4_s_ != nullptr &&
+               dspark_mxfp4_v_local_ > 0 && dspark_mxfp4_hidden_ > 0;
+    }
+    ds41::dspark_mxfp4_head::Mode dspark_mxfp4_head_mode() const noexcept {
+        return dspark_mxfp4_head_ready() ? dspark_mxfp4_mode_ : ds41::dspark_mxfp4_head::Mode::Off;
+    }
+    const uint8_t* dspark_mxfp4_w_ptr() const noexcept { return d_dspark_mxfp4_w_; }
+    size_t dspark_mxfp4_w_bytes() const noexcept {
+        return (d_dspark_mxfp4_w_ && dspark_mxfp4_v_local_ > 0 && dspark_mxfp4_hidden_ > 0)
+            ? (static_cast<size_t>(dspark_mxfp4_v_local_) * static_cast<size_t>(dspark_mxfp4_hidden_ >> 1))
+            : 0u;
+    }
     // Pass 15S: Ensure tiny scratch buffers for L2-resident Rank-256 INT8 SVD drafter head.
     bool ensure_dspark_svd_scratch(int min_rows, int rank_svd, int rescore_k, std::string* err_out = nullptr);
     // Pass 20A: DSpark Diet — L2-resident INT8 Markov-256 head, 1-AllGather shortlist scratch,
@@ -2865,6 +2882,13 @@ private:
     // persistent pinned host staging buffers, packed step D2H, & body graphs
     CertInt8HeadView owned_dspark_int8_head_{};
     uint8_t*         d_dspark_int4_w_       = nullptr; // [V_local, H/2] packed symmetric INT4 (q+8)
+    uint8_t*         d_dspark_mxfp4_w_      = nullptr; // [V_local/8][H/128][512B] tiled MXFP4 draft head
+    uint8_t*         d_dspark_mxfp4_s_      = nullptr; // [V_local/8][H/128][32B]  tiled UE8M0 scales
+    const void*      d_dspark_mxfp4_src_    = nullptr; // source BF16 head.weight pointer identity
+    int              dspark_mxfp4_v_local_  = 0;
+    int              dspark_mxfp4_hidden_   = 0;
+    ds41::dspark_mxfp4_head::Mode dspark_mxfp4_mode_ = ds41::dspark_mxfp4_head::Mode::Off;
+    bool             dspark_mxfp4_head_disabled_ = false;
     uint8_t*         d_dspark_int4_amax_    = nullptr; // [V_local, H/32] exact uint8_t per-group amax
     const float*     d_dspark_int4_rscale_  = nullptr; // aliased from active_dspark_int8_head()->row_scale
     int              dspark_int4_v_local_   = 0;
