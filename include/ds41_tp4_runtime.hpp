@@ -1053,6 +1053,7 @@ struct Tp4CommHooks {
     size_t   w2_direct_mr_max_q_bytes        = 0;
     size_t   w2_direct_mr_pairwise_min_bytes = ~static_cast<size_t>(0); // Fail-closed unless engine exports negotiated proxy threshold
     void*    w2_direct_mr_ring_ds            = nullptr;
+    std::function<void()> poison_ring;
     std::function<bool(
         uint32_t desc_idx, size_t q_elems, size_t pad_zero_start, size_t pad_zero_count,
         float* d_local_q_f32, cudaStream_t stream, uint32_t pad_rank_mask

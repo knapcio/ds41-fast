@@ -1098,6 +1098,7 @@ public:
         hooks.sp_w2_overlap_enabled     = sp_w2_overlap_enabled_;
         hooks.ring_decode_ag_enabled    = ring_direct_active() && ring_decode_ag_enabled_;
         hooks.dspark_ring_graph_enabled = ring_direct_active() && dspark_ring_graph_enabled_;
+        hooks.poison_ring               = [this]() { this->mark_poisoned(); };
         if (world_size_ == 4) {
             hooks.allgather_bf16 = [this](
                 const __nv_bfloat16* d_in_local, __nv_bfloat16* d_out_all,
@@ -5354,7 +5355,11 @@ private:
             static_cast<uint64_t>(q_elems), static_cast<uint32_t>(sizeof(float)), flags, d_ds,
             static_cast<int>(desc_idx));
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
 
     bool ring_w2_direct_mr_wait_reduce(
@@ -5385,6 +5390,11 @@ private:
 
         ds41::comm::ds41_ring_wait_ready_1thread_kernel<<<1, 32, 0, stream>>>(
             d_ctrl, static_cast<uint64_t>(q_elems), 40000000u, seq_lag, d_ds);
+        record_ring_pending_stream(stream);
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
         ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_kernel<<<red_blocks, 256, 0, stream>>>(
             d_ctrl, d_local_q_f32,
             reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
@@ -5392,7 +5402,11 @@ private:
             static_cast<uint64_t>(q_elems),
             dst_row_stride, band_cols, band_col_base, split_ma_sp, seq_lag, d_ds);
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
 
 #if defined(DS41_RING_HAS_W2_DECOUPLED_TX)

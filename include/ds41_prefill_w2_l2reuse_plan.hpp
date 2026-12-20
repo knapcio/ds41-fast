@@ -95,6 +95,22 @@ inline bool env_w2_decoupled_tx() noexcept {
     return env_w2_decoupled_tx_mode() != 0;
 }
 
+// Fail-closed 4-rank startup digest fold for effective DS41_W2_DECOUPLED_TX mode
+// (normalized to 0 / 1 / 2) using bytewise FNV-1a with a domain tag so mixed
+// decoupled-mode ranks are rejected at cluster startup before any forward pass.
+inline constexpr uint64_t fold_w2_decoupled_tx_startup_digest(
+    uint64_t h,
+    int decoupled_mode
+) noexcept {
+    const uint32_t eff_mode = (decoupled_mode <= 0) ? 0u : ((decoupled_mode >= 2) ? 2u : 1u);
+    const uint64_t tag = (0x464F5732ULL << 32) | static_cast<uint64_t>(eff_mode);
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h ^= (tag >> (i * 8u)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 // ============================================================================
 // 1. Direct-MR Persisting L2 Window Planner
 // ============================================================================

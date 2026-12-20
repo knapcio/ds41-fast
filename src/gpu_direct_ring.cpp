@@ -540,16 +540,20 @@ bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& c
 
     // Pass 11C: Allocate GPU-HBM `GpuRingDevState` mirror via `cudaMalloc` when CUDA runtime
     // is available so all multi-CTA ring kernels read ONLY GPU-L2-cached HBM (zero HOST_NUMA!).
+    // Fail closed if GPU device-state allocation/sync fails on a GPU-visible slab so no rank
+    // can silently advertise Direct-MR capability while lacking `dev_state_`.
 #if defined(__CUDACC__) || (defined(__linux__) && defined(DS41_RING_HAS_CUDART_H) && defined(DS41_USE_CUDART))
-    {
+    if (!cfg.allow_posix_fallback || slab_.backend != RingAllocBackend::POSIX_MEMALIGN) {
         GpuRingDevState* d_state = nullptr;
-        if (cudaMalloc(reinterpret_cast<void**>(&d_state), sizeof(GpuRingDevState)) == cudaSuccess &&
-            d_state != nullptr) {
-            dev_state_ = d_state;
-            if (!sync_dev_state()) {
-                (void)cudaFree(dev_state_);
-                dev_state_ = nullptr;
-            }
+        if (cudaMalloc(reinterpret_cast<void**>(&d_state), sizeof(GpuRingDevState)) != cudaSuccess ||
+            d_state == nullptr) {
+            release();
+            return false;
+        }
+        dev_state_ = d_state;
+        if (!sync_dev_state()) {
+            release();
+            return false;
         }
     }
 #endif
@@ -1596,7 +1600,8 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
         slot.last_wire_rounds   = 2u;
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         return kRingStatusOk;
@@ -1714,7 +1719,8 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
     slot.last_wire_rounds   = 3u;
     slot_posting_complete_[slot_idx] = true;
     if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-    if (slot_pending_sends_[slot_idx] == 0u) {
+    if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+        ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
         ring_host_store_release(&slot.send_done_seq, seq);
     }
     return kRingStatusOk;
@@ -1928,7 +1934,8 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
     slot.last_wire_rounds   = 3u;
     slot_posting_complete_[slot_idx] = true;
     if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-    if (slot_pending_sends_[slot_idx] == 0u) {
+    if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+        ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
         ring_host_store_release(&slot.send_done_seq, seq);
     }
     return kRingStatusOk;
@@ -2553,7 +2560,8 @@ uint32_t GpuDirectRingProxy::run_prefill_rs_f32_to_bf16(
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         direct_peer_flag_out = true;
@@ -2771,7 +2779,8 @@ uint32_t GpuDirectRingProxy::run_alltoall_fp8_1hop(
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         direct_peer_flag_out = true;
@@ -3102,7 +3111,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_low_m_waves(
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         slot.last_wire_rounds = 1u;
@@ -3326,7 +3336,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         slot.last_wire_rounds = 2u;
@@ -3596,7 +3607,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         slot.last_wire_rounds = 2u;

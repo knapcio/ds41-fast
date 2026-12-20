@@ -1492,7 +1492,7 @@ inline bool ring_host_wait_send_credit(
     const uint64_t prev_seq = next_seq - static_cast<uint64_t>(kGpuDirectRingSlots);
     GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
     if (ring_seq_reached(ring_host_load_acquire(&slot.send_done_seq), prev_seq)) {
-        return true;
+        return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     uint32_t spins = 0u;
@@ -2355,26 +2355,37 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
             if (ok) {
                 ds41_st_rel_gpu_u64(&ds->direct_mr_credit_seq, next_seq);
             } else {
+                // Publish ONLY the sticky fault flag on failure; never advance
+                // `direct_mr_credit_seq` so fast-path CTAs cannot observe a failed
+                // credit as valid. Followers already poll `fault_cached != 0u`.
                 ds41_st_rel_gpu_u32(&ds->fault_cached, 1u);
-                __threadfence();
-                ds41_st_rel_gpu_u64(&ds->direct_mr_credit_seq, next_seq);
             }
         }
         return ok;
     }
 
-    // Follower CTA: spin strictly in GPU-L2 on `ds->direct_mr_credit_seq` (ZERO C2C loads!)
+    // Follower CTA: bounded spin strictly in GPU-L2 on `ds->direct_mr_credit_seq` (ZERO C2C loads!)
     int ok_i = 0;
     if (lane == 0u) {
         uint32_t backoff = 16u;
+        uint32_t spins = 0u;
+        bool timed_out = false;
         while (!ring_seq_reached(ds41_ld_acq_gpu_u64(&ds->direct_mr_credit_seq), next_seq)) {
             if (ds41_ld_acq_gpu_u32(&ds->fault_cached) != 0u) break;
+            if (++spins >= max_spin_iters) {
+                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault),
+                                static_cast<unsigned int>(kRingStatusTimeout));
+                __threadfence_system();
+                ds41_st_rel_gpu_u32(&ds->fault_cached, 1u);
+                timed_out = true;
+                break;
+            }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
             __nanosleep(backoff);
             if (backoff < 256u) backoff <<= 1;
 #endif
         }
-        ok_i = (ds41_ld_acq_gpu_u32(&ds->fault_cached) == 0u) ? 1 : 0;
+        ok_i = (!timed_out && ds41_ld_acq_gpu_u32(&ds->fault_cached) == 0u) ? 1 : 0;
     }
     return __shfl_sync(0xFFFFFFFFu, ok_i, 0) != 0;
 }

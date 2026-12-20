@@ -22,6 +22,8 @@ thread_local bool (*prewarm_prefill_resources)(Ds41Tp4Runtime&, std::string*) = 
 uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
     using namespace ds41::ced_w2_p24b;
     h = (h ^ ds41::prefill_w1w3_p24d::env_w1w3_p43a()) * 1099511628211ULL;
+    h = ds41::prefill_p24a::fold_w2_decoupled_tx_startup_digest(
+        h, ds41::prefill_p24a::env_w2_decoupled_tx_mode());
     return startup_digest(h, env_ced_w2_p24b(), env_ced_w2_p24b_min_m(), env_ced_w2_p24b_max_m(),
                           cyclic4_ced::env_prefill_moe_p13c_max_m(), env_m1_p24b(), env_pp_fuse_p43b());
 }
