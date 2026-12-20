@@ -46,20 +46,41 @@ bool Ds41Tp4Runtime::init(
     engram_ = engram;
     comm_seq_ = 1;
 
-    if (!check_cuda(cudaStreamCreate(&stream_), "cudaStreamCreate", err_out)) {
-        destroy();
-        return false;
-    }
     {
+        const char* prio_env = std::getenv("DS41_GRAPH_NODE_PRIO");
+        if (!ds41::mhc_behind_ar::graph_node_prio_value_recognised(prio_env)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_GRAPH_NODE_PRIO='%s' not recognised "
+                         "(expected 0 or 1; unset = 1); graph node priority off\n", weights_->rank(), prio_env);
+        }
+        graph_node_prio_ = ds41::mhc_behind_ar::parse_graph_node_prio(prio_env);
         int least_prio = 0, greatest_prio = 0;
         (void)cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
-        if (!check_cuda(cudaStreamCreateWithPriority(&s_aux_, cudaStreamNonBlocking, greatest_prio),
+        const auto sp = ds41::mhc_behind_ar::resolve_stream_priorities(
+            least_prio, greatest_prio, graph_node_prio_, /*mhc_low=*/false);
+        if (graph_node_prio_) {
+            if (!check_cuda(cudaStreamCreateWithPriority(&stream_, cudaStreamDefault, sp.main_prio),
+                            "cudaStreamCreateWithPriority stream", err_out)) {
+                destroy();
+                return false;
+            }
+        } else {
+            if (!check_cuda(cudaStreamCreate(&stream_), "cudaStreamCreate", err_out)) {
+                destroy();
+                return false;
+            }
+        }
+        if (!check_cuda(cudaStreamCreateWithPriority(&s_aux_, cudaStreamNonBlocking, sp.aux_prio),
                         "cudaStreamCreateWithPriority s_aux", err_out)) {
             destroy();
             return false;
         }
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_GRAPH_NODE_PRIO=%d (stream_=%d s_aux_=%d range=[%d..%d])\n",
+                     weights_->rank(), graph_node_prio_ ? 1 : 0, sp.main_prio, sp.aux_prio,
+                     greatest_prio, least_prio);
     }
     aux_stream_used_ = false;
+    aux_stream_drain_failed_ = false;
+    forward_is_prefill_ = false;
     if (!check_cuda(cudaEventCreateWithFlags(&ev_moe_in_ready_, cudaEventDisableTiming), "ev_moe_in_ready", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_shared_done_, cudaEventDisableTiming), "ev_shared_done", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_l2pf_trigger_, cudaEventDisableTiming), "ev_l2pf_trigger", err_out) ||
@@ -595,29 +616,45 @@ bool Ds41Tp4Runtime::init(
     // DS41_MHC_SIDE_STREAM (default 1; 0 = off): the deferred projection runs on
     // its own stream, joined by event before the AR epilogue. Nothing is created
     // when off or when DS41_MHC_BEHIND_AR=0.
-    mhc_side_mode_       = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
-    mhc_core_fork_task_  = nullptr;
+    mhc_side_mode_         = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
+    mhc_core_fork_task_    = nullptr;
     mhc_side_decode_scope_ = false;
     mhc_side_prefill_      = false;
+    mhc_shard_attn_        = false;
+    mhc_shard_req_         = MhcShardReq{};
+    mhc_attn_tx_forked_    = false;
+    mhc_side_err_          = cudaSuccess;
+    mhc_side_err_what_     = nullptr;
     {
         namespace mbar = ds41::mhc_behind_ar;
+        namespace msh  = ds41::mhc_sharded;
         const char* side_env = std::getenv("DS41_MHC_SIDE_STREAM");
         if (!mbar::mhc_side_stream_value_recognised(side_env)) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_MHC_SIDE_STREAM='%s' not recognised "
                          "(expected 0, 1, 2 or 3; unset = 1); side stream off\n", weights_->rank(), side_env);
         }
-        const auto mode = mbar::parse_mhc_side_stream(side_env);
-        const char* off_reason = mode == mbar::MhcSideStreamMode::kOff ? "off"
+        const auto side_mode = mbar::parse_mhc_side_stream(side_env);
+
+        const char* shard_env = std::getenv("DS41_MHC_SHARDED");
+        if (!msh::mhc_sharded_value_recognised(shard_env)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_MHC_SHARDED='%s' not recognised "
+                         "(expected 0 or 1; unset = 1); sharded mHC off\n", weights_->rank(), shard_env);
+        }
+        const bool req_shard_attn = msh::parse_mhc_sharded(shard_env);
+        const bool eff_shard_attn = mhc_behind_ar_ && req_shard_attn;
+        const bool need_side_stream =
+            mhc_behind_ar_ && (side_mode != mbar::MhcSideStreamMode::kOff || eff_shard_attn);
+
+        const char* off_reason = side_mode == mbar::MhcSideStreamMode::kOff ? "off"
                                : (!mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0" : nullptr);
-        if (off_reason == nullptr) {
+        if (need_side_stream) {
             int least_prio = 0, greatest_prio = 0;
             (void)cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
             const bool low = mbar::parse_mhc_side_stream_low_prio(std::getenv("DS41_MHC_SIDE_STREAM_PRIO"));
-            // A setup failure only loses the overlap: fall back to mode 0 (same
-            // results, no collective depends on it) instead of failing init.
+            const auto sp = mbar::resolve_stream_priorities(
+                least_prio, greatest_prio, graph_node_prio_, low);
             const char* what = "cudaStreamCreateWithPriority s_mhc";
-            cudaError_t e = cudaStreamCreateWithPriority(&s_mhc_, cudaStreamNonBlocking,
-                                                         low ? least_prio : greatest_prio);
+            cudaError_t e = cudaStreamCreateWithPriority(&s_mhc_, cudaStreamNonBlocking, sp.mhc_prio);
             if (e == cudaSuccess) { what = "ev_mhc_fork";      e = cudaEventCreateWithFlags(&ev_mhc_fork_, cudaEventDisableTiming); }
             if (e == cudaSuccess) { what = "ev_mhc_join_attn"; e = cudaEventCreateWithFlags(&ev_mhc_join_attn_, cudaEventDisableTiming); }
             if (e == cudaSuccess) { what = "ev_mhc_join_ffn";  e = cudaEventCreateWithFlags(&ev_mhc_join_ffn_, cudaEventDisableTiming); }
@@ -627,22 +664,46 @@ bool Ds41Tp4Runtime::init(
                 if (ev_mhc_join_attn_) { cudaEventDestroy(ev_mhc_join_attn_); ev_mhc_join_attn_ = nullptr; }
                 if (ev_mhc_join_ffn_)  { cudaEventDestroy(ev_mhc_join_ffn_);  ev_mhc_join_ffn_ = nullptr; }
                 if (s_mhc_)            { cudaStreamDestroy(s_mhc_);           s_mhc_ = nullptr; }
+                if (eff_shard_attn) {
+                    if (err_out) *err_out = std::string("DS41_MHC_SHARDED setup failed: ") + what;
+                    destroy();
+                    return false;
+                }
                 std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_MHC_SIDE_STREAM setup failed (%s: %s); "
                              "falling back to 0\n", weights_->rank(), what, cudaGetErrorString(e));
                 off_reason = "off: setup failed";
             } else {
-                mhc_side_mode_ = mode;
-                mhc_side_prefill_ = mbar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"));
-                // Decode graphs are instantiated without cudaGraphInstantiateFlagUseNodePriority,
-                // so the stream priority applies to eager (non-graph) decode only.
-                std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=%d (deferred mHC on a side stream, %s; "
-                             "%s priority, eager decode only)\n",
-                             weights_->rank(), static_cast<int>(mode),
-                             mhc_side_prefill_ ? "decode+prefill" : "decode only", low ? "low" : "high");
+                if (side_mode != mbar::MhcSideStreamMode::kOff) {
+                    mhc_side_mode_ = side_mode;
+                    mhc_side_prefill_ = mbar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"));
+                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=%d (deferred mHC on a side stream, %s; "
+                                 "%s priority, %s)\n",
+                                 weights_->rank(), static_cast<int>(side_mode),
+                                 mhc_side_prefill_ ? "decode+prefill" : "decode only", low ? "low" : "high",
+                                 graph_node_prio_ ? "graph+eager" : "eager decode only");
+                }
+                if (eff_shard_attn) {
+                    if (!check_cuda(cudaEventCreateWithFlags(&ev_mhc_shard_tx_done_, cudaEventDisableTiming),
+                                    "ev_mhc_shard_tx_done", err_out) ||
+                        !alloc_z(&d_mhc_shard_seq_, sizeof(uint64_t), "d_mhc_shard_seq") ||
+                        !alloc_z(&d_mhc_shard_grp_ctr_, msh::kGroupCtrAllocBytes, "d_mhc_shard_grp_ctr")) {
+                        destroy();
+                        return false;
+                    }
+                    mhc_shard_attn_ = true;
+                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=1 (attention only; splits %d..%d, 288 B/row/rank)\n",
+                                 weights_->rank(),
+                                 msh::rank_split_begin(weights_->rank()),
+                                 msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1);
+                }
             }
         }
         if (off_reason != nullptr)
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
+        if (!eff_shard_attn) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=0 (%s)\n", weights_->rank(),
+                         req_shard_attn ? "off: DS41_MHC_BEHIND_AR=0" : "off");
+        }
     }
     // DS41_L2PF_WINDOWS (default 31; 0 = off): print the effective mask, whether the
     // wait-kernel prefetch is really armed (env AND the cluster installed the hint hook, i.e.
@@ -1664,8 +1725,10 @@ void Ds41Tp4Runtime::reset_w2_l2_pin_limit() noexcept {
 
 void Ds41Tp4Runtime::destroy() {
     reset_w2_l2_pin_limit();
-    if (s_aux_) (void)cudaStreamSynchronize(s_aux_);
-    if (stream_) (void)cudaStreamSynchronize(stream_);
+    if (s_mhc_)   (void)cudaStreamSynchronize(s_mhc_);
+    if (s_early_) (void)cudaStreamSynchronize(s_early_);
+    if (s_aux_)   (void)cudaStreamSynchronize(s_aux_);
+    if (stream_)  (void)cudaStreamSynchronize(stream_);
     decode_graphs_.invalidate_all();
     invalidate_dspark_body_graphs();
     ds41_prefill_cublaslt_clear_stream(stream_);
@@ -1674,6 +1737,8 @@ void Ds41Tp4Runtime::destroy() {
     kv_cap_prechecked_ = false;
     prestaged_engram_mask_ = 0u;
     aux_stream_used_ = false;
+    aux_stream_drain_failed_ = false;
+    forward_is_prefill_ = false;
     unload_eagle3();
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     freep(d_rope_freqs_);
@@ -2014,9 +2079,12 @@ void Ds41Tp4Runtime::destroy() {
     if (ev_aux_idle_)         { cudaEventDestroy(ev_aux_idle_);         ev_aux_idle_ = nullptr; }
     if (ev_dspark_mhc_start_) { cudaEventDestroy(ev_dspark_mhc_start_); ev_dspark_mhc_start_ = nullptr; }
     if (ev_dspark_mhc_done_)  { cudaEventDestroy(ev_dspark_mhc_done_);  ev_dspark_mhc_done_ = nullptr; }
-    if (ev_mhc_fork_)         { cudaEventDestroy(ev_mhc_fork_);         ev_mhc_fork_ = nullptr; }
-    if (ev_mhc_join_attn_)    { cudaEventDestroy(ev_mhc_join_attn_);    ev_mhc_join_attn_ = nullptr; }
-    if (ev_mhc_join_ffn_)     { cudaEventDestroy(ev_mhc_join_ffn_);     ev_mhc_join_ffn_ = nullptr; }
+    if (ev_mhc_fork_)          { cudaEventDestroy(ev_mhc_fork_);          ev_mhc_fork_ = nullptr; }
+    if (ev_mhc_join_attn_)     { cudaEventDestroy(ev_mhc_join_attn_);     ev_mhc_join_attn_ = nullptr; }
+    if (ev_mhc_join_ffn_)      { cudaEventDestroy(ev_mhc_join_ffn_);      ev_mhc_join_ffn_ = nullptr; }
+    if (ev_mhc_shard_tx_done_) { cudaEventDestroy(ev_mhc_shard_tx_done_); ev_mhc_shard_tx_done_ = nullptr; }
+    freep(d_mhc_shard_seq_);
+    freep(d_mhc_shard_grp_ctr_);
     if (z2b_bridge_) {
         z2b_bridge_->destroy();
         delete z2b_bridge_;
@@ -2043,8 +2111,14 @@ void Ds41Tp4Runtime::destroy() {
     clear_glp();
     destroy_early_work();
     if (s_mhc_)  { (void)cudaStreamSynchronize(s_mhc_); cudaStreamDestroy(s_mhc_); s_mhc_ = nullptr; }
-    mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
-    mhc_core_fork_task_ = nullptr;
+    mhc_side_mode_       = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
+    mhc_shard_attn_      = false;
+    mhc_core_fork_task_  = nullptr;
+    mhc_shard_req_       = MhcShardReq{};
+    mhc_attn_tx_forked_  = false;
+    mhc_side_err_        = cudaSuccess;
+    mhc_side_err_what_   = nullptr;
+    graph_node_prio_     = false;
     if (s_aux_)  { cudaStreamDestroy(s_aux_);  s_aux_ = nullptr; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     initialized_ = false;

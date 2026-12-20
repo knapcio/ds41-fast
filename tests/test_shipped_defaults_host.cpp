@@ -20,6 +20,8 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 #include "ds41_block_verify.hpp"
+#include "ds41_c1_routing_tree.hpp"
+#include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_decode_ar_overlap.hpp"
 #include "ds41_decode_fused.cuh"
@@ -29,9 +31,11 @@
 #include "ds41_engram_read_rings.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
+#include "ds41_hybrid_toprace.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_mhc_sharded.hpp"
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
@@ -98,6 +102,9 @@ std::vector<Row> table() {
         {"DS41_BATCH_INVARIANT_EXACT", "1", kOn, {}, flags, "if (!v || !*v) return 1; // Pass 12H: default ON"},
         {"DS41_MHC_BEHIND_AR", "1", kOn, [] { return b(ds41::mhc_behind_ar::env_mhc_behind_ar()); }},
         {"DS41_MHC_SIDE_STREAM", "1", kOn, [] { return n(static_cast<int>(ds41::mhc_behind_ar::env_mhc_side_stream())); }},
+        {"DS41_KV_WRITE_SIDE_STREAM", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_KV_WRITE_SIDE_STREAM\")"},
+        {"DS41_GRAPH_NODE_PRIO", "1", kOn, [] { return b(ds41::mhc_behind_ar::env_graph_node_prio()); }},
+        {"DS41_MHC_SHARDED", "1", kOn, [] { return b(ds41::mhc_sharded::env_mhc_sharded()); }},
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask()); }},
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
@@ -113,6 +120,8 @@ std::vector<Row> table() {
         {"DS41_GSAMPLE_TOP8", "1", kOn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().enabled); }},
         {"DS41_BAYES_TOP16", "1", kOn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().bayes_top16); }},
         {"DS41_CLAIRVOYANT_B18", "1", kOn, [] { return b(ds41::gumbel_top8::env_clairvoyant_b18_enabled()); }},
+        {"DS41_C1_TREE_MAX_FORKS", "1", kValue, [] { return n(ds41::gumbel_top8::env_c1_tree_max_forks(true)); }},
+        {"DS41_WPR_NO_STALE_PROMO", "1", kOn, [] { return b(ds41::p23b::env_wpr_no_stale_promo()); }},
         {"DS41_B18_LEAD_CUTOFF", "0", kValue, [] {
             // Two parsers read it: the verify budget and the pre-draft compaction. They must agree.
             const int a = Budget::parse_env_straggler_config().lead_cutoff;
@@ -142,6 +151,10 @@ std::vector<Row> table() {
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
+        {"DS41_C1_TREE_COST_V2", "0", kOptIn, [] { return b(ds41::c1::TreeCostV2Config::from_env().enabled); }},
+        {"DS41_C1_DUAL_CONF_CUTOFF", "0", kOptIn, [] { return b(ds41::routing::DualConfCutoffConfig::from_env().enabled); }},
+        {"DS41_C1_DUAL_CONF_MAX_TEMP", "0.70", kValue, [] {
+            return std::fabs(ds41::routing::DualConfCutoffConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
 
         // Test, debug and profiling switches
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},
@@ -167,6 +180,7 @@ std::vector<Row> table() {
         {"DS41_PREFILL_ROW_SPLIT_FORCE", "0", kTest, {}, "include/ds41_prefill_superbatch.cuh", "if (e[0] != '\\0' && std::atoi(e) != 0) cfg.policy = RowSplitPolicy::kForceMinK;"},
         {"DS41_FORCE_HOST_SLAB", "0", kTest, {}, "src/pack_vmm_loader.cpp", "!(force_host_env && std::strcmp(force_host_env, \"1\") == 0)"},
         {"DS41_TRACE_DUMP_PATH", "0", kTest, {}, "include/ds41_res16_adapter.hpp", "std::getenv(\"DS41_TRACE_DUMP_PATH\")"},
+        {"DS41_W4_PRUNE_STATS", "0", kTest, [] { return b(ds41::routing::env_w4_prune_stats_enabled()); }},
     };
 }
 

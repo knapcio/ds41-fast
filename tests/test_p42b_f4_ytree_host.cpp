@@ -85,7 +85,7 @@ void invalid_plans() {
 void planning() {
     using namespace gumbel_top8;
     unsetenv("DS41_C1_TREE_MAX_FORKS");
-    assert(env_c1_tree_max_forks() == 4 && env_c1_tree_max_forks(false) == 1);
+    assert(env_c1_tree_max_forks() == 1 && env_c1_tree_max_forks(false) == 1);
     setenv("DS41_C1_TREE_GLOBAL_TPS", "100", 1);
     setenv("DS41_YTREE_FORK_ROW_MS", "1.20", 1);
     setenv("DS41_YTREE_FORK_CONT_OVERHEAD_MS", ".08", 1);

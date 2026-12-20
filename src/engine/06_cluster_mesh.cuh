@@ -1084,7 +1084,7 @@ public:
 #endif
                 if (world_size_ == 4) {
                     hooks.ar_overlap_supported = true;
-                    hooks.set_next_ar_overlap_fn = [this](std::function<void(cudaStream_t)> fn) {
+                    hooks.set_next_ar_overlap_fn = [this](std::function<bool(cudaStream_t)> fn) {
                         this->next_ar_overlap_fn_ = std::move(fn);
                     };
                 }
@@ -4182,7 +4182,7 @@ private:
         const bool has_pf =
             ring_wait_l2pf_enabled_ &&
             ((pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u));
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
 
         for (size_t off = 0u; off < num_elems; off += slot_cap_elems) {
@@ -4216,8 +4216,9 @@ private:
             // Pass 17B: Run deferred mHC projection FIRST in the AR window (NIC TX is now in flight!),
             // then let the wait kernel use any remaining slack for L2 prefetch (Safety Spec #5).
             if (off == 0u && ar_overlap_fn) {
-                ar_overlap_fn(stream);
+                const bool overlap_ok = ar_overlap_fn(stream);
                 ar_overlap_fn = nullptr;
+                if (!overlap_ok) return false;
             }
 
             if (chunk_rsag) {
@@ -4354,7 +4355,7 @@ private:
             : ds41::comm::GpuDirectRingOp::ALLREDUCE_F32_1HOP;
 
         if (out_executed) *out_executed = true;
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
 
         // 1. Stage local partial FP32 output & signal GPU-Direct Ring proxy
@@ -4377,8 +4378,9 @@ private:
         // Pass 17B: Run deferred mHC projection FIRST in the AR window (NIC TX is now in flight!),
         // producing fresh `d_hc_post_`/`d_hc_comb_`/`d_pre_mix_*` before wait + fused epilogue!
         if (ar_overlap_fn) {
-            ar_overlap_fn(stream);
+            const bool overlap_ok = ar_overlap_fn(stream);
             ar_overlap_fn = nullptr;
+            if (!overlap_ok) return false;
         }
 
         // 2. Wait + Fused Ring-mHC Epilogue (PDL strictly M<=16; USE_PDL=false for M=17..96; ZERO `[M, 5120]` `d_sub_out` round-trip!)
@@ -4613,7 +4615,7 @@ private:
         if (next_ar_overlap_fn_) {
             auto ar_overlap_fn = std::move(next_ar_overlap_fn_);
             next_ar_overlap_fn_ = nullptr;
-            ar_overlap_fn(stream);
+            if (!ar_overlap_fn(stream)) return false;
         }
 
         ds41::wormhole::launch_ring_wormhole_wait_and_unpack(
@@ -4682,7 +4684,7 @@ private:
         if (next_ar_overlap_fn_) {
             auto ar_overlap_fn = std::move(next_ar_overlap_fn_);
             next_ar_overlap_fn_ = nullptr;
-            ar_overlap_fn(stream);
+            if (!ar_overlap_fn(stream)) return false;
         }
 
         const bool use_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
@@ -4811,11 +4813,12 @@ private:
         if (prof) ++prof->allreduce_calls;
 
         // Pass 17B+17D: Run deferred mHC projection FIRST in the Direct-MR AR flight window!
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
-            ar_overlap_fn(stream);
+            const bool overlap_ok = ar_overlap_fn(stream);
             ar_overlap_fn = nullptr;
+            if (!overlap_ok) return false;
         }
 
         if (use_rsag) {
@@ -4898,11 +4901,12 @@ private:
         if (prof) ++prof->allreduce_calls;
 
         // Pass 17B+17D: Run deferred mHC projection FIRST in the Direct-MR fused epilogue AR flight window!
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
-            ar_overlap_fn(stream);
+            const bool overlap_ok = ar_overlap_fn(stream);
             ar_overlap_fn = nullptr;
+            if (!overlap_ok) return false;
         }
 
         const size_t num_elems = static_cast<size_t>(M) * static_cast<size_t>(H);
@@ -4971,11 +4975,12 @@ private:
         if (prof) ++prof->allreduce_calls;
 
         // Pass 17B+17D: Run deferred mHC projection FIRST in the 2-Wave Wormhole AR flight window!
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
-            ar_overlap_fn(stream);
+            const bool overlap_ok = ar_overlap_fn(stream);
             ar_overlap_fn = nullptr;
+            if (!overlap_ok) return false;
         }
 
         const bool use_pdl = M <= ds41::pdl_epilogue::kPdlMaxM;
@@ -5048,11 +5053,12 @@ private:
         if (prof) ++prof->allreduce_calls;
 
         // Pass 17B+17D: Run deferred mHC projection FIRST in the 2-Wave Wormhole fused epilogue AR flight window!
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
-            ar_overlap_fn(stream);
+            const bool overlap_ok = ar_overlap_fn(stream);
             ar_overlap_fn = nullptr;
+            if (!overlap_ok) return false;
         }
 
         const bool use_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
@@ -7665,7 +7671,7 @@ private:
     cudaEvent_t                        ev_l2_post_join_         = nullptr;
     ds41::l2pf_windows::PostCursor*    d_l2_post_cursor_        = nullptr;
     bool                               l2_post_pending_         = false;
-    std::function<void(cudaStream_t)>  next_ar_overlap_fn_{};
+    std::function<bool(cudaStream_t)>  next_ar_overlap_fn_{};
     cudaStream_t                       main_stream_             = nullptr;
     bool                               sp_prefill_enabled_      = true;
     bool                               sp_w2_overlap_enabled_   = true;

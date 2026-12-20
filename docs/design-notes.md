@@ -28,7 +28,7 @@ Measured directly on real `DeepSeek-V4.1-Flash-1214` tensors:
 
 ## 3. Active Engine Mechanisms
 
-- **Dinkelbach Adaptive-K & Routing-Aware Speculation Tree (`F ≤ 4`):** Uses calibrated `mtp_2_confidence_head` and routing-aware marginal cost (`DS41_C1_ROUTING_TREE=1`, `DS41_C1_TREE_MAX_FORKS=4`, `DS41_DSPARK_INGRAPH_YCONT=1`), with `K=0` skip on high-entropy roots and SAM super-block drafting on structured/code workloads.
+- **Dinkelbach Adaptive-K & Routing-Aware Speculation Tree (`F ≤ 4`, default `1`):** Uses calibrated `mtp_2_confidence_head` and routing-aware marginal cost (`DS41_C1_ROUTING_TREE=1`, `DS41_C1_TREE_MAX_FORKS=1`, `DS41_DSPARK_INGRAPH_YCONT=1`), with `K=0` skip on high-entropy roots and SAM super-block drafting on structured/code workloads.
 - **Native Blackwell `sm_121a` Block-Scaled MMA:** Uses warp-level `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32` for exact `MXFP8 × MXFP4` MoE and `MXFP8 × MXFP8` dense projections, matching official `DeepSeek-V4.1-Flash-1214` `act_quant(32, ue8m0) + fp4_gemm`.
 - **Per-Row INT8 Certified Target LM Head & Rank-256 SVD Drafter Head:** Exact Cauchy-Schwarz certified pruning over BF16 target vocabulary rows (`0-ULP` exact at both `T=0` and `T>0` Philox4x32 Gumbel-Max), paired with a compact Rank-256 INT8 SVD + top-K rescore screen inside the DSpark drafter.
 - **Hardware L2 Eviction Hints (`L2::evict_first` / `L2::evict_last`):** Streams routed MoE weights with `evict_first` while retaining the shared expert and router gate with `evict_last` inside GB10's 24 MB L2 cache (`0-ULP` cache hint).

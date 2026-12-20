@@ -140,11 +140,16 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         }
         eng->wrong_path_reuse_enabled = ds41::gumbel_top8::env_wrong_path_reuse_enabled();
         eng->wpr_v2_enabled           = ds41::p23b::env_wpr_v2_enabled();
+        eng->wpr_no_stale_promo       = ds41::p23b::env_wpr_no_stale_promo();
+        eng->w4_prune_stats           = ds41::routing::env_w4_prune_stats_enabled();
         eng->c1_bayes_dynamic_tree_enabled = ds41::gumbel_top8::env_c1_bayes_dynamic_tree_enabled();
         eng->c1_tree_max_forks = ds41::gumbel_top8::env_c1_tree_max_forks(eng->c1_bayes_dynamic_tree_enabled);
         eng->c1_tree_min_k     = ds41::gumbel_top8::env_c1_tree_min_k();
         eng->c1_tree_ratio_plan = ds41::gumbel_top8::env_c1_tree_ratio_plan(eng->batch_invariant_exact);
         eng->c1_routing_tree = ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE"));
+        eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env();
+        eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
+        eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env();
         eng->tree_policy = ds41::p36c::TreePolicy::from_env();
         eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env();
         eng->c1_bayes_tree_ctrl.configure_priors(
@@ -863,6 +868,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     &eng->c64_k0_min_slots, sizeof(eng->c64_k0_min_slots));
                 local_agree.binary_digest_u64 = ds41::runtime::prefill_w2_startup_digest(
                     local_agree.binary_digest_u64);
+                local_agree.binary_digest_u64 = ds41::mhc_sharded::fold_startup_agreement(
+                    local_agree.binary_digest_u64, ds41::mhc_sharded::env_shard_agreement());
                 if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &m, sizeof(m));
                 }
@@ -875,6 +882,26 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     const auto hurdle = ds41::routing::routing_hurdle();
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &hurdle, sizeof(hurdle));
+                }
+                if (eng->c1_tree_cost_v2.enabled) {
+                    const uint64_t tv2_digest = eng->c1_tree_cost_v2.digest_u64();
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &tv2_digest, sizeof(tv2_digest));
+                }
+                if (eng->wpr_no_stale_promo) {
+                    constexpr uint32_t wpr_nsp_tag = 0x57505230u; // "WPR0"
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &wpr_nsp_tag, sizeof(wpr_nsp_tag));
+                }
+                if (eng->c1_dual_conf_cfg.enabled) {
+                    const uint64_t dcc_tag = eng->c1_dual_conf_cfg.digest_u64();
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &dcc_tag, sizeof(dcc_tag));
+                    if (eng->c1_dual_conf_cfg.max_temp > 0.0) {
+                        const uint64_t mt_tag = eng->c1_dual_conf_cfg.max_temp_digest_u64();
+                        local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                            &mt_tag, sizeof(mt_tag));
+                    }
                 }
                 // A queued draft adds collectives to CMD_FORWARD. Reject mixed
                 // binaries or incompatible graph modes before any request runs.
@@ -1072,6 +1099,17 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->batch_prefill_enabled ? 1 : 0,
                 eng->pin_cpu_core,
                 static_cast<unsigned long long>(eng->startup_digest));
+            if (eng->wpr_no_stale_promo || eng->c1_dual_conf_cfg.enabled || eng->w4_prune_stats) {
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%u/%u wave4_tree_prune wpr_no_stale_promo=%d dual_conf_cutoff=%d(c=%.4f,p=%.4f,max_temp=%.4f) stats=%d\n",
+                    cfg->rank, cfg->world_size,
+                    eng->wpr_no_stale_promo ? 1 : 0,
+                    eng->c1_dual_conf_cfg.enabled ? 1 : 0,
+                    eng->c1_dual_conf_cfg.c_thresh,
+                    eng->c1_dual_conf_cfg.p_thresh,
+                    eng->c1_dual_conf_cfg.max_temp,
+                    eng->w4_prune_stats ? 1 : 0);
+            }
         } else {
             // No-pack bringup fallback (keeps test_so_gpu_e2e 100% compatible!)
             if (cfg->world_size > 1 && has_peers) {
@@ -1122,6 +1160,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
 void ds41_engine_destroy(ds41_engine_t* engine) {
     if (!engine) return;
+    engine->log_w4_prune_stats("shutdown");
     // Pass 16B: Atomically persist cross-session SpecMemory on rank 0 before teardown
     if (engine->cfg.rank == 0 && engine->spec_mem_enabled &&
         !engine->spec_mem_path.empty() && engine->spec_memory.stats().total_ingested_tokens > 0u) {
@@ -1933,7 +1972,8 @@ static ds41_status_t ds41_engine_submit_internal(
             engine->tage_ras_cfg,
             engine->oco_gumbel_cfg,
             engine->hfd_think_guard_cfg,
-            engine->static_spec_cost);
+            engine->static_spec_cost,
+            engine->c1_tree_cost_v2);
         r.propcal_p19c.reset(engine->propcal_p19c_cfg);
         r.sam_cal_p19c.reset();
         if (resumed_parked) {

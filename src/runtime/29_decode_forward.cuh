@@ -60,13 +60,10 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         ~MhcSideDecodeScope() { flag = false; }
     } mhc_side_decode_scope{mhc_side_decode_scope_};
 
-    auto rejoin_aux_stream = [&]() noexcept {
-        if (aux_stream_used_ && s_aux_ != nullptr) {
-            cudaEventRecord(ev_aux_idle_, s_aux_);
-            cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-            aux_stream_used_ = false;
-        }
+    auto rejoin_aux_stream = [&](const char* ctx) noexcept -> bool {
+        const bool ok = rejoin_aux_stream_checked(err_out, ctx);
         if (comm_.join_l2_post) comm_.join_l2_post(stream_);
+        return ok;
     };
 
     if (run_embed_init) {
@@ -130,7 +127,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                                                  attn_carry, next_lw, &next_carry, err_out, false);
         }
         if (!layer_ok) {
-            rejoin_aux_stream();
+            (void)rejoin_aux_stream("run_decode_graph_segment layer error aux join");
             return false;
         }
         stamp_decode(p36a::offset(L, p36a::LayerEnd));
@@ -223,7 +220,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                         d_lm_arg_local_, d_lm_arg_gather_,
                         static_cast<size_t>(M) * sizeof(DistributedArgmaxCandidate), stream_)) {
                     if (err_out) *err_out = "TP4 allgather_decode_bytes failed during Segment-C argmax";
-                    rejoin_aux_stream();
+                    (void)rejoin_aux_stream("run_decode_graph_segment argmax error aux join");
                     return false;
                 }
                 rt_lm_head_reduce4_argmax_kernel<<<blk_m, 32, 0, stream_>>>(
@@ -237,7 +234,9 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         stamp_decode(p36a::Head + 1);
     }
 
-    rejoin_aux_stream();
+    if (!rejoin_aux_stream("run_decode_graph_segment aux join")) {
+        return false;
+    }
     return check_cuda(cudaGetLastError(), "run_decode_graph_segment", err_out);
 }
 
@@ -324,6 +323,9 @@ bool Ds41Tp4Runtime::forward_tokens(
         return false;
     }
     if (!prefill_slice_rows_ok(M, err_out)) return false;
+    if (aux_stream_drain_failed_) {
+        if (!rejoin_aux_stream_checked(err_out, "forward_tokens entry")) return false;
+    }
     pb_cert_zhat_active_ = false;
     pb_cert_zhat_M_ = 0;
 
@@ -427,6 +429,17 @@ bool Ds41Tp4Runtime::forward_tokens(
     // ONE single pinned->device `cudaMemcpyAsync` on fixed CUDA-Graph-invariant addresses!
     DecodeGraphGateInput gin{};
     gin.is_prefill            = (prompt_total_len > 0u) || last_only_head || slice_tails_head;
+    struct ForwardPrefillScopeGuard {
+        Ds41Tp4Runtime* rt;
+        bool prev;
+        ForwardPrefillScopeGuard(Ds41Tp4Runtime* r, bool is_prefill) noexcept
+            : rt(r), prev(r->forward_is_prefill_) {
+            rt->forward_is_prefill_ = is_prefill;
+        }
+        ~ForwardPrefillScopeGuard() noexcept {
+            rt->forward_is_prefill_ = prev;
+        }
+    } forward_prefill_scope_guard{this, gin.is_prefill};
     gin.M                     = M;
     gin.cuda_graph_enabled    = cuda_graph_enabled_;
     gin.world_size            = weights_->world_size();
@@ -1107,7 +1120,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                             if (body_ok && cap_end == cudaSuccess && graph != nullptr) {
                                 cudaGraphExec_t new_exec = nullptr;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-                                cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, 0);
+                                cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, graph_instantiate_flags());
 #else
                                 cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0);
 #endif
@@ -1128,8 +1141,40 @@ bool Ds41Tp4Runtime::forward_tokens(
                             } else {
                                 if (graph != nullptr) (void)cudaGraphDestroy(graph);
                                 (void)cudaGetLastError();
-                                aux_stream_used_ = false;
                                 decode_graphs_.record_capture_failure();
+                                cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
+                                cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
+                                cudaStreamCaptureStatus mhc_cap  = cudaStreamCaptureStatusNone;
+                                const cudaError_t main_cap_err = cudaStreamIsCapturing(stream_, &main_cap);
+                                const cudaError_t aux_cap_err  = (s_aux_ != nullptr)
+                                    ? cudaStreamIsCapturing(s_aux_, &aux_cap)
+                                    : cudaSuccess;
+                                const cudaError_t mhc_cap_err  = (s_mhc_ != nullptr)
+                                    ? cudaStreamIsCapturing(s_mhc_, &mhc_cap)
+                                    : cudaSuccess;
+                                if (main_cap_err != cudaSuccess || main_cap != cudaStreamCaptureStatusNone ||
+                                    aux_cap_err  != cudaSuccess || aux_cap  != cudaStreamCaptureStatusNone ||
+                                    mhc_cap_err  != cudaSuccess || mhc_cap  != cudaStreamCaptureStatusNone) {
+                                    // Fail closed: do not clear aux_stream_used_ or retry eagerly if
+                                    // any stream is still capturing (or capture query failed).
+                                    std::string msg = "CUDA Graph capture teardown left stream in capture state";
+                                    if (!cap_err.empty()) { msg += " (body="; msg += cap_err; msg += ")"; }
+                                    if (err_out) *err_out = msg;
+                                    std::fprintf(stderr,
+                                        "[ds41_tp4] rank=%d %s (end=%s, main_cap=%d/%s, aux_cap=%d/%s, mhc_cap=%d/%s)\n",
+                                        weights_->rank(), msg.c_str(), cudaGetErrorString(cap_end),
+                                        static_cast<int>(main_cap), cudaGetErrorString(main_cap_err),
+                                        static_cast<int>(aux_cap), cudaGetErrorString(aux_cap_err),
+                                        static_cast<int>(mhc_cap), cudaGetErrorString(mhc_cap_err));
+                                    return false;
+                                }
+                                if (aux_stream_used_ || aux_stream_drain_failed_) {
+                                    // Both streams exited capture; join/drain s_aux_ before clearing
+                                    // the flag and retrying eagerly.
+                                    if (!rejoin_aux_stream_checked(err_out, "capture fallback aux join")) {
+                                        return false;
+                                    }
+                                }
                                 std::fprintf(stderr,
                                     "[ds41_tp4] rank=%d CUDA Graph capture failed for M=%d seg=%u (end=%s, body=%s); falling back to prestaged eager\n",
                                     weights_->rank(), M, static_cast<unsigned>(segment), cudaGetErrorString(cap_end), cap_err.c_str());
@@ -2835,6 +2880,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                                        cur_M_q, layer_force_prefill, sp_cyclic4, ced_view.cur_off, last_moe_only,
                                        prompt_stamps ? prompt_stamps + 2 * L : nullptr, short_prompt_lpt,
                                        glp_pre_applied_l)) {
+            (void)rejoin_aux_stream_checked(err_out, "forward_tokens layer error aux join");
             return false;
         }
         attn_carry = next_carry;
@@ -2920,11 +2966,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
 
     if (ced_stopped_early) {
-        if (aux_stream_used_ && s_aux_ != nullptr) {
-            cudaEventRecord(ev_aux_idle_, s_aux_);
-            cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-            aux_stream_used_ = false;
-        }
+        if (!rejoin_aux_stream_checked(err_out, "forward_tokens CED aux join")) return false;
         if (!check_cuda(cudaStreamSynchronize(stream_), "sync forward_tokens", err_out)) return false;
         if (comm_.check_fault && !comm_.check_fault()) {
             if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens CED sync";
@@ -3125,11 +3167,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
         }
 
-        if (aux_stream_used_ && s_aux_ != nullptr) {
-            cudaEventRecord(ev_aux_idle_, s_aux_);
-            cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-            aux_stream_used_ = false;
-        }
+        if (!rejoin_aux_stream_checked(err_out, "forward_tokens head aux join")) return false;
         const bool tetris_eager_decode_ok = (!sp_active && !ced_force_prefill && !ced_active);
         if (skip_target_sample_eager) {
             if (!sync_forward(tetris_eager_decode_ok, "sync forward_tokens")) {
@@ -3240,11 +3278,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         return true;
     }
 
-    if (aux_stream_used_ && s_aux_ != nullptr) {
-        cudaEventRecord(ev_aux_idle_, s_aux_);
-        cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-        aux_stream_used_ = false;
-    }
+    if (!rejoin_aux_stream_checked(err_out, "forward_tokens no-head aux join")) return false;
     if (!sync_forward(!sp_active && !ced_force_prefill && !ced_active, "sync forward_tokens", false)) {
         return false;
     }

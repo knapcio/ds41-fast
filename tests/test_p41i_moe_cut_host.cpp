@@ -32,7 +32,7 @@ void test_routing_settings() {
     unsetenv("DS41_C1_TREE_MAX_FORKS");
     CHECK(env_hurdle({}).emit_q24 == Rate::from(90.f, 1000000).emit_q24);
     CHECK(env_hurdle(global).emit_q24 == global.emit_q24);
-    CHECK(gumbel_top8::env_c1_tree_max_forks() == 4);
+    CHECK(gumbel_top8::env_c1_tree_max_forks() == 1);
     Planner t;
     double p[]{.7}, q[]{.115};
     t.prepare(1, p, q, nullptr, {});

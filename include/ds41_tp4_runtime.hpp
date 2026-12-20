@@ -50,6 +50,7 @@
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hfd_fastweights.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_mhc_sharded.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_numeric_guard.hpp"
 #include "ds41_ot_fork_exact.hpp"
@@ -930,7 +931,7 @@ struct Tp4CommHooks {
     // Pass 17B: One-shot single-stream GPU compute callback (`DS41_MHC_BEHIND_AR=1`, default ON)
     // invoked AFTER GPU-Direct Ring `signal_ready` (or at the start of Wormhole finish when NIC TX
     // is already in flight) and BEFORE Ring `wait` + L2PF + reduce/fused mHC epilogue (0-ULP, Graph-safe!).
-    std::function<void(std::function<void(cudaStream_t)>)> set_next_ar_overlap_fn;
+    std::function<void(std::function<bool(cudaStream_t)>)> set_next_ar_overlap_fn;
     bool ar_overlap_supported = false;
 
     // Optional Pass 8B TP4 Sharded Replicated Reads 1-Hop BF16 AllGather (0-ULP exact, W=4):
@@ -2263,7 +2264,8 @@ private:
         const __nv_bfloat16* d_x_in,
         std::string* err_out,
         bool sp_active = false,
-        cudaStream_t comm_s = nullptr
+        cudaStream_t comm_s = nullptr,
+        cudaStream_t exec_s = nullptr
     );
     bool run_kv_source_write_impl(
         int layer_id,
@@ -2273,7 +2275,8 @@ private:
         const __nv_bfloat16* d_x_in,
         std::string* err_out,
         bool sp_active,
-        cudaStream_t comm_s
+        cudaStream_t comm_s,
+        cudaStream_t exec_s = nullptr
     );
     // `base` and `row_bytes` describe the buffer a region lies in. row_bytes = 0: prefill-only buffer.
     struct PrefillLiveRegion { void* ptr; size_t bytes; const void* base; size_t row_bytes; };
@@ -2310,6 +2313,7 @@ private:
         bool glp_fold_at_exit, // apply direction[end_layer - 1] (GLP hc_fold) while closing the last layer
         std::string* err_out
     );
+    bool rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept;
     bool run_attention_sublayer(
         int layer_id,
         const int32_t* h_slot_ids,
@@ -2328,7 +2332,7 @@ private:
         int c4_trim_off = 0,
         bool* wormhole_armed_out = nullptr,
         bool* wormhole_high_m_out = nullptr,
-        const std::function<void(cudaStream_t)>* ar_overlap_fn = nullptr,
+        const std::function<bool(cudaStream_t)>* ar_overlap_fn = nullptr,
         bool* direct_mr_armed_out = nullptr,
         bool* direct_mr_use_rsag_out = nullptr
     );
@@ -2352,7 +2356,7 @@ private:
         bool* wormhole_high_m_out = nullptr,
         bool direct_moe_ag_ready = false,
         __nv_bfloat16* sp_sub_out_bf16_dst = nullptr,
-        const std::function<void(cudaStream_t)>* ar_overlap_fn = nullptr,
+        const std::function<bool(cudaStream_t)>* ar_overlap_fn = nullptr,
         bool* direct_mr_armed_out = nullptr,
         bool* direct_mr_use_rsag_out = nullptr,
         bool* wormhole_2wave_armed_out = nullptr,
@@ -2486,6 +2490,15 @@ private:
     cudaEvent_t             ev_mhc_fork_ = nullptr;
     cudaEvent_t             ev_mhc_join_attn_ = nullptr;
     cudaEvent_t             ev_mhc_join_ffn_ = nullptr;
+    cudaEvent_t             ev_mhc_shard_tx_done_ = nullptr; // DS41_MHC_SHARDED: attention shard TX done
+    bool                    graph_node_prio_ = false;        // DS41_GRAPH_NODE_PRIO=1 (UseNodePriority)
+    unsigned long long      graph_instantiate_flags() const noexcept {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+        return graph_node_prio_ ? static_cast<unsigned long long>(cudaGraphInstantiateFlagUseNodePriority) : 0ull;
+#else
+        return 0ull;
+#endif
+    }
     // DS41_EARLY_WORK: its own stream, so nothing queues behind the aux or mHC work.
     unsigned                early_mask_ = 0u;
     unsigned                early_init_mask_ = 0u;
@@ -2508,6 +2521,7 @@ private:
     const int32_t*          seed_graph_pos_ = nullptr;
     bool                    seed_graph_failed_ = false;
     bool                    aux_stream_used_ = false;
+    bool                    aux_stream_drain_failed_ = false;
     bool                    initialized_ = false;
     uint32_t                comm_seq_ = 1;
 
@@ -2544,6 +2558,24 @@ private:
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_core_fork_task_ = nullptr;
     bool           mhc_side_decode_scope_ = false; // inside run_decode_graph_segment's layer loop
     bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
+    bool           forward_is_prefill_    = false; // true while forward_tokens runs a prefill batch
+    // DS41_MHC_SHARDED (default 1, attention-only; 0 = off): 30-CTA quarter-sharded
+    // attention mHC with 288 B/row 3-group wire partials riding the Direct-MR QKV AG.
+    bool           mhc_shard_attn_      = false;
+    uint64_t*      d_mhc_shard_seq_     = nullptr; // 8 B: published QKV+mHC Direct-MR seq
+    uint32_t*      d_mhc_shard_grp_ctr_ = nullptr; // 128 B: 9 self-resetting group arrive counters
+    bool           mhc_attn_tx_forked_  = false;   // ev_mhc_shard_tx_done_ pending join on stream_
+    cudaError_t    mhc_side_err_        = cudaSuccess; // first CUDA error from mHC side-stream ops/RX launch
+    const char*    mhc_side_err_what_   = nullptr;
+    struct MhcShardReq {
+        bool                 armed = false;
+        bool                 taken = false;
+        int                  layer = -1;
+        int                  rows  = 0;
+        const __nv_bfloat16* h4    = nullptr;
+        const float*         hc_fn = nullptr;
+        ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* task = nullptr;
+    } mhc_shard_req_{};
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
     float*         d_mhc_inv_rms_ = nullptr; // [16] Pass 9C: 4-CTA broadcast inv_rms
     uint32_t*      d_mhc_barrier_ = nullptr; // [32] Pass 9C: [0..15]=arrive_ctr, [16..31]=epoch

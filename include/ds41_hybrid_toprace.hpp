@@ -57,6 +57,53 @@ inline bool env_wpr_v2_enabled() noexcept {
     return true;
 }
 
+inline bool parse_wpr_no_stale_promo(const char* v) noexcept {
+    if (!v || v[0] == '\0') return true;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+           std::strcmp(v, "yes") == 0 || std::strcmp(v, "on") == 0;
+}
+
+// Wave-4 (`DS41_WPR_NO_STALE_PROMO`, default 1; =0 rollback):
+// Suppresses WPR Case 4/5 (and F1 Case 3) synthetic insertion of stale tokens
+// absent from DSpark's original top-3, while preserving genuine DSpark agreement
+// boosts (Cases 1/2/3). Strictly TVD=0 under Shared-Gumbel BINV=1.
+inline bool env_wpr_no_stale_promo() noexcept {
+    return parse_wpr_no_stale_promo(std::getenv("DS41_WPR_NO_STALE_PROMO"));
+}
+
+enum class WprV2Outcome : uint8_t {
+    kNone            = 0,
+    kAgreePrimary    = 1,
+    kAgreeFork2      = 2,
+    kAgreeFork3      = 3,
+    kPromoteFork2    = 4,
+    kPromoteFork3    = 5,
+    kSuppressedPromo = 6,
+};
+
+struct WprV2StepProvenance {
+    uint8_t outcome[kWprV2MaxEntries]{};
+    int32_t agree_primary    = 0;
+    int32_t agree_fork       = 0;
+    int32_t promo_inserted   = 0;
+    int32_t promo_suppressed = 0;
+
+    void record(int32_t depth_j, WprV2Outcome out) noexcept {
+        if (depth_j >= 0 && depth_j < kWprV2MaxEntries) {
+            outcome[depth_j] = static_cast<uint8_t>(out);
+        }
+        switch (out) {
+            case WprV2Outcome::kAgreePrimary:    ++agree_primary;    break;
+            case WprV2Outcome::kAgreeFork2:
+            case WprV2Outcome::kAgreeFork3:      ++agree_fork;       break;
+            case WprV2Outcome::kPromoteFork2:
+            case WprV2Outcome::kPromoteFork3:    ++promo_inserted;   break;
+            case WprV2Outcome::kSuppressedPromo: ++promo_suppressed; break;
+            case WprV2Outcome::kNone:            break;
+        }
+    }
+};
+
 // ============================================================================
 // 2. Action 2: Per-Rank Hybrid `TopClean U TopRace` Quotas (<= 12 slots/rank)
 //    Packs into existing 112 B `RankTop12LseCand` (448 B TP4 wire packet):
@@ -274,8 +321,11 @@ inline bool apply_wpr_v2_to_fork_depth(
     int32_t& fork_alt_j,
     double& fork_p1_j,
     double& fork_p2_j,
-    bool is_gumbel_posterior
+    bool is_gumbel_posterior,
+    bool suppress_stale_promo = false,
+    WprV2Outcome* outcome_out = nullptr
 ) noexcept {
+    if (outcome_out) *outcome_out = WprV2Outcome::kNone;
     if (y_stale < 0 || primary_j < 0 || depth_j < 0 || depth_j >= kWprV2MaxEntries) return false;
     const double decay  = kWprV2DepthDecay[depth_j];
     const double mscale = wpr_v2_margin_scale(stale_margin);
@@ -294,6 +344,7 @@ inline bool apply_wpr_v2_to_fork_depth(
                 fork_p1_j = new_p1;
                 const double rem = std::max(0.0, 1.0 - new_p1);
                 if (fork_p2_j > rem) fork_p2_j = rem;
+                if (outcome_out) *outcome_out = WprV2Outcome::kAgreePrimary;
                 return true;
             }
         }
@@ -310,6 +361,7 @@ inline bool apply_wpr_v2_to_fork_depth(
         const double boosted = std::min(rem, std::max(p2, std::min(cap, p2 + add)));
         if (boosted > p2) {
             fork_p2_j = boosted;
+            if (outcome_out) *outcome_out = WprV2Outcome::kAgreeFork2;
             return true;
         }
         return false;
@@ -323,8 +375,13 @@ inline bool apply_wpr_v2_to_fork_depth(
         const double base_prior = is_gumbel_posterior ? 0.22 : 0.24;
         const double prior_p2 = std::min(rem, base_prior * decay * std::min(1.15, mscale));
         if (prior_p2 > p2) {
+            if (suppress_stale_promo) {
+                if (outcome_out) *outcome_out = WprV2Outcome::kSuppressedPromo;
+                return false;
+            }
             fork_alt_j = y_stale;
             fork_p2_j  = prior_p2;
+            if (outcome_out) *outcome_out = WprV2Outcome::kPromoteFork2;
             return true;
         }
     }
@@ -344,8 +401,11 @@ inline bool apply_wpr_v2_to_fork_depth_f2(
     double& fork_p1_j,
     double& fork_p2_j,
     double& fork_p3_j,
-    bool is_gumbel_posterior
+    bool is_gumbel_posterior,
+    bool suppress_stale_promo = false,
+    WprV2Outcome* outcome_out = nullptr
 ) noexcept {
+    if (outcome_out) *outcome_out = WprV2Outcome::kNone;
     if (y_stale < 0 || primary_j < 0 || depth_j < 0 || depth_j >= kWprV2MaxEntries) return false;
     const double decay  = kWprV2DepthDecay[depth_j];
     const double mscale = wpr_v2_margin_scale(stale_margin);
@@ -365,6 +425,7 @@ inline bool apply_wpr_v2_to_fork_depth_f2(
                 if (fork_p2_j > rem) fork_p2_j = rem;
                 const double rem3 = std::max(0.0, rem - fork_p2_j);
                 if (fork_p3_j > rem3) fork_p3_j = rem3;
+                if (outcome_out) *outcome_out = WprV2Outcome::kAgreePrimary;
                 return true;
             }
         }
@@ -383,6 +444,7 @@ inline bool apply_wpr_v2_to_fork_depth_f2(
             fork_p2_j = boosted;
             const double rem3 = std::max(0.0, rem - fork_p2_j);
             if (fork_p3_j > rem3) fork_p3_j = rem3;
+            if (outcome_out) *outcome_out = WprV2Outcome::kAgreeFork2;
             return true;
         }
         return false;
@@ -400,6 +462,7 @@ inline bool apply_wpr_v2_to_fork_depth_f2(
                 std::swap(fork_alt_j, fork2_alt_j);
                 std::swap(fork_p2_j, fork_p3_j);
             }
+            if (outcome_out) *outcome_out = WprV2Outcome::kAgreeFork3;
             return true;
         }
         return false;
@@ -412,6 +475,10 @@ inline bool apply_wpr_v2_to_fork_depth_f2(
         const double base_prior = is_gumbel_posterior ? 0.22 : 0.24;
         const double prior_p2 = std::min(rem, base_prior * decay * std::min(1.15, mscale));
         if (prior_p2 > p2) {
+            if (suppress_stale_promo) {
+                if (outcome_out) *outcome_out = WprV2Outcome::kSuppressedPromo;
+                return false;
+            }
             const int32_t old_alt = fork_alt_j;
             const double  old_p2  = p2;
             fork_alt_j = y_stale;
@@ -423,6 +490,7 @@ inline bool apply_wpr_v2_to_fork_depth_f2(
             } else if (fork_p3_j > rem3) {
                 fork_p3_j = rem3;
             }
+            if (outcome_out) *outcome_out = WprV2Outcome::kPromoteFork2;
             return true;
         }
     }
@@ -434,8 +502,13 @@ inline bool apply_wpr_v2_to_fork_depth_f2(
         const double base_prior3 = is_gumbel_posterior ? 0.16 : 0.18;
         const double prior_p3 = std::min(rem3, base_prior3 * decay * std::min(1.15, mscale));
         if (prior_p3 > p3) {
+            if (suppress_stale_promo) {
+                if (outcome_out) *outcome_out = WprV2Outcome::kSuppressedPromo;
+                return false;
+            }
             fork2_alt_j = y_stale;
             fork_p3_j   = prior_p3;
+            if (outcome_out) *outcome_out = WprV2Outcome::kPromoteFork3;
             return true;
         }
     }
@@ -459,8 +532,11 @@ inline int32_t apply_wpr_v2_multi_depth(
     double* fork_p2,
     double* fork_p3,         // nullable when f_max < 2
     bool is_gumbel_posterior,
-    bool allow_f2
+    bool allow_f2,
+    bool suppress_stale_promo = false,
+    WprV2StepProvenance* prov_out = nullptr
 ) noexcept {
+    if (prov_out) *prov_out = WprV2StepProvenance{};
     if (wpr_state.num_entries <= 0 || k_slot <= 0 || base_pos < 0 ||
         !fork_prim_toks || !fork_sib_toks || !fork_p1 || !fork_p2) {
         return 0;
@@ -471,17 +547,21 @@ inline int32_t apply_wpr_v2_multi_depth(
         WprV2Entry ent{};
         if (!wpr_state.find_at(base_pos + j, seed, temp, top_p, top_k, &ent)) continue;
         bool chg = false;
+        WprV2Outcome out = WprV2Outcome::kNone;
         if (allow_f2 && fork_sib2_toks && fork_p3) {
             chg = apply_wpr_v2_to_fork_depth_f2(
                 ent.token_id, ent.margin, j,
                 fork_prim_toks[j], fork_sib_toks[j], fork_sib2_toks[j],
-                fork_p1[j], fork_p2[j], fork_p3[j], is_gumbel_posterior);
+                fork_p1[j], fork_p2[j], fork_p3[j], is_gumbel_posterior,
+                suppress_stale_promo, &out);
         } else {
             chg = apply_wpr_v2_to_fork_depth(
                 ent.token_id, ent.margin, j,
                 fork_prim_toks[j], fork_sib_toks[j],
-                fork_p1[j], fork_p2[j], is_gumbel_posterior);
+                fork_p1[j], fork_p2[j], is_gumbel_posterior,
+                suppress_stale_promo, &out);
         }
+        if (prov_out) prov_out->record(j, out);
         if (chg) ++updated;
     }
     return updated;

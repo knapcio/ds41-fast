@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_moe_tetris.hpp"
 
@@ -52,6 +53,129 @@ inline bool greedy_adapt_k_enabled() noexcept {
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
+// Wave-4 opt-in (`DS41_C1_DUAL_CONF_CUTOFF`, default 0):
+// Dual-confidence speculative prefix cutoff (100% TVD=0 under Shared-Gumbel BINV=1).
+// Computes C_j = prod_{i=0..j} clamp(conf_i, 0, 1) along the primary draft chain and
+// stops extending the speculative tree at the first j >= 1 where BOTH:
+//   C_j < c_thresh (DS41_C1_DUAL_CONF_C, default 0.20) AND
+//   p1[j] < p_thresh (DS41_C1_DUAL_CONF_P, default 0.75).
+// Depth 0 (the first draft token) is always preserved. Optional request-local
+// temperature gate (`DS41_C1_DUAL_CONF_MAX_TEMP`, default 0.70; 0.0 = unrestricted):
+// when > 0.0, activates only for `0 < temp <= max_temp` (preserving greedy T=0
+// unchanged and bypassing high-temperature regimes such as T=1.0).
+struct DualConfCutoffConfig {
+    static constexpr double kDefaultCThresh  = 0.20;
+    static constexpr double kDefaultPThresh  = 0.75;
+    static constexpr double kDefaultMaxTemp  = 0.70; // 0.0 = unrestricted (no upper temp gate)
+    static constexpr double kMaxValidTemp    = 10.0;
+
+    bool   enabled  = false;
+    double c_thresh = kDefaultCThresh;
+    double p_thresh = kDefaultPThresh;
+    double max_temp = kDefaultMaxTemp;
+
+    static bool parse_bool(const char* v) noexcept {
+        if (!v || !*v) return false;
+        return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+               std::strcmp(v, "yes") == 0 || std::strcmp(v, "on") == 0;
+    }
+
+    static double parse_range(const char* v, double def, double lo, double hi) noexcept {
+        if (!v || !*v) return def;
+        char* end = nullptr;
+        const double d = std::strtod(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(d) || d < lo || d > hi) return def;
+        return d;
+    }
+
+    static double parse_prob(const char* v, double def) noexcept {
+        return parse_range(v, def, 0.0, 1.0);
+    }
+
+    static double parse_max_temp(const char* v) noexcept {
+        return parse_range(v, kDefaultMaxTemp, 0.0, kMaxValidTemp);
+    }
+
+    void canonicalize() noexcept {
+        c_thresh = static_cast<double>(std::llround(std::clamp(c_thresh, 0.0, 1.0) * 10000.0)) / 10000.0;
+        p_thresh = static_cast<double>(std::llround(std::clamp(p_thresh, 0.0, 1.0) * 10000.0)) / 10000.0;
+        max_temp = static_cast<double>(std::llround(std::clamp(max_temp, 0.0, kMaxValidTemp) * 10000.0)) / 10000.0;
+    }
+
+    static DualConfCutoffConfig from_env() noexcept {
+        DualConfCutoffConfig cfg{};
+        cfg.enabled  = parse_bool(std::getenv("DS41_C1_DUAL_CONF_CUTOFF"));
+        cfg.c_thresh = parse_prob(std::getenv("DS41_C1_DUAL_CONF_C"), kDefaultCThresh);
+        cfg.p_thresh = parse_prob(std::getenv("DS41_C1_DUAL_CONF_P"), kDefaultPThresh);
+        cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_DUAL_CONF_MAX_TEMP"));
+        cfg.canonicalize();
+        return cfg;
+    }
+
+    bool temp_eligible(float temp) const noexcept {
+        if (!enabled) return false;
+        if (max_temp <= 0.0) return true;
+        // Tolerance 1e-6 ensures binary32 literals like 0.6f (~0.6000000238) match max_temp=0.60.
+        return std::isfinite(temp) && temp > 0.0f && static_cast<double>(temp) <= max_temp + 1e-6;
+    }
+
+    uint64_t digest_u64() const noexcept {
+        const uint64_t qc = static_cast<uint64_t>(std::llround(std::clamp(c_thresh, 0.0, 1.0) * 10000.0));
+        const uint64_t qp = static_cast<uint64_t>(std::llround(std::clamp(p_thresh, 0.0, 1.0) * 10000.0));
+        return 0x4443433100000000ULL | (static_cast<uint64_t>(enabled ? 1u : 0u) << 31) |
+               ((qc & 0x7FFFu) << 16) | (qp & 0xFFFFu);
+    }
+
+    uint64_t max_temp_digest_u64() const noexcept {
+        const uint64_t qt = static_cast<uint64_t>(std::llround(std::clamp(max_temp, 0.0, kMaxValidTemp) * 10000.0));
+        return 0x44434D5400000000ULL | (qt & 0xFFFFFFFFULL);
+    }
+};
+
+// Diagnostic-only opt-in (`DS41_W4_PRUNE_STATS`, default 0):
+// Enables rank-0 Wave-4 provenance counters and periodic/shutdown summary logging.
+// Keep 0 in production/timing runs for zero hot-path overhead.
+inline bool env_w4_prune_stats_enabled() noexcept {
+    return DualConfCutoffConfig::parse_bool(std::getenv("DS41_W4_PRUNE_STATS"));
+}
+
+// Returns surviving primary draft depth in [1..k_neural] (or k_neural unchanged when
+// disabled, k_neural <= 1, or any conf[j]/p1[j] in [0, k_neural) is unavailable,
+// negative, or non-finite). Sets *invalid_out = true iff enabled && k_neural > 1 and
+// an input pointer/element failed prevalidation.
+inline int dual_conf_prefix_limit(
+    int k_neural,
+    const float* draft_confs,
+    const double* p1,
+    const DualConfCutoffConfig& cfg,
+    bool* invalid_out = nullptr
+) noexcept {
+    if (invalid_out) *invalid_out = false;
+    if (!cfg.enabled || k_neural <= 1) return k_neural;
+    if (!draft_confs || !p1) {
+        if (invalid_out) *invalid_out = true;
+        return k_neural;
+    }
+    // Prevalidate the full neural vector so any negative/NaN sentinel at any depth
+    // triggers a clean no-cut fallback rather than silently converting to 0.0.
+    for (int j = 0; j < k_neural; ++j) {
+        if (!std::isfinite(draft_confs[j]) || draft_confs[j] < 0.0f ||
+            !std::isfinite(p1[j]) || p1[j] < 0.0) {
+            if (invalid_out) *invalid_out = true;
+            return k_neural;
+        }
+    }
+    double c_prod = std::clamp(static_cast<double>(draft_confs[0]), 0.0, 1.0);
+    for (int j = 1; j < k_neural; ++j) {
+        c_prod *= std::clamp(static_cast<double>(draft_confs[j]), 0.0, 1.0);
+        const double pj = std::clamp(p1[j], 0.0, 1.0);
+        if (c_prod < cfg.c_thresh && pj < cfg.p_thresh) {
+            return j;
+        }
+    }
+    return k_neural;
+}
+
 // T=0.0 greedy C1 adaptive-K survival ratio pruner (0-ULP greedy exact,
 // stateless & BINV=1 deterministic):
 //   k* = arg max_{k in 0..k_neural} (1 + sum_{j=0}^{k-1} prod_{i<=j} p_i) / (19.0 + 3.0 * k)
@@ -75,10 +199,40 @@ inline int plan_greedy_adapt_k(int k_neural, const float* conf) noexcept {
     return best_k;
 }
 
+// Opt-in v2 T=0.0 greedy adaptive-K pruner using measured v0.8.0 T(M=1..8) + KV floor delta
+// (0-ULP greedy exact, strictly lossless, BINV=1 deterministic when plant_t_ms is null).
+inline int plan_greedy_adapt_k_v2(
+    int k_neural, const float* conf, const c1::TreeCostV2Config& cfg,
+    double kv_delta_ms = 0.0, const double* plant_t_ms = nullptr
+) noexcept {
+    if (!cfg.enabled) return plan_greedy_adapt_k(k_neural, conf);
+    if (k_neural <= 0 || !conf) return 0;
+    const double kv_ms = (std::isfinite(kv_delta_ms) && kv_delta_ms > 0.0) ? kv_delta_ms : 0.0;
+    const double t0 = std::max(1.0, cfg.primary_ms(0, plant_t_ms) + kv_ms);
+    double best_rate = 1.0 / t0;
+    int best_k = 0;
+    double reach = 1.0;
+    double emit = 1.0;
+    for (int k = 1; k <= k_neural; ++k) {
+        const float raw = conf[k - 1];
+        const double p = std::isfinite(raw) ? std::clamp(static_cast<double>(raw), 0.0, 1.0) : 0.0;
+        reach *= p;
+        emit += reach;
+        const double tk = std::max(1.0, cfg.primary_ms(k, plant_t_ms) + kv_ms);
+        const double rate = emit / tk;
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
 // Same-request chain prior, with a separate same-prefix sibling marginal.
 // A continuation advances the prefix again. Never add MoE to an all-in price.
-inline constexpr double prior(int k, int forks, int cont = 0) noexcept {
-    return Cost::union_size(k + cont) + forks * Cost::sibling;
+inline constexpr double prior(int k, int forks, int cont = 0,
+                              double sibling_experts = Cost::sibling) noexcept {
+    return Cost::union_size(k + cont) + forks * sibling_experts;
 }
 
 inline int64_t step_us(top16_bayes::RenewalCostUs prices, double experts) noexcept {
@@ -134,12 +288,12 @@ struct Union {
         siblings += other.siblings;
     }
 
-    double correction() const noexcept {
+    double correction(double sibling_experts = Cost::sibling) const noexcept {
         if (known < 2) return 0.;
         int count = 0;
         for (const auto& m : seen) count += m.popcount();
         const int f = std::min(siblings, known - 1);
-        return .25 * (double(count) / taps - prior(known - 1 - f, f));
+        return .25 * (double(count) / taps - prior(known - 1 - f, f, 0, sibling_experts));
     }
 };
 
@@ -168,6 +322,9 @@ struct Planner {
     c1::TreeBudget budget{};
     top16_bayes::RenewalCostUs prices = c1_dink::ProseCost::prices(1200);
     Rate hurdle = routing_hurdle();
+    c1::TreeCostV2Config cost_v2{};
+    int64_t kv_delta_us = 0;
+    const double* plant_t_ms = nullptr;
     float primary[Cost::max_k]{}, second[Cost::max_k]{}, third[Cost::max_k]{};
     const Routes* chain[max_rows]{};
     const Routes* alt[2*Cost::max_k]{};
@@ -230,9 +387,19 @@ struct Planner {
                 largest[i] = std::max(largest[i+1], gain[i]);
             }
             int chosen[c1::TreeBudget::max_forks]{};
+            const double sib_exp_eff = cost_v2.enabled
+                ? (cost_v2.sibling_ms * 1000.0 / expert_us)
+                : Cost::sibling;
+            const int64_t min_us = cost_v2.enabled
+                ? std::max<int64_t>(0, static_cast<int64_t>(0.75 * static_cast<double>(cost_v2.sibling_us())) - 1)
+                : static_cast<int64_t>(.75 * Cost::sibling * expert_us);
             auto search = [&](auto&& self, int first, int f, int c, float extra, const Union& u) -> void {
-                const double experts = prior(k, f, c) + u.correction();
-                const auto rate = Rate::from(emit + extra, step_us(prices, experts) + setup);
+                const int64_t total_us = cost_v2.enabled
+                    ? (cost_v2.step_us(k, f, c, kv_delta_us,
+                                       std::llround(expert_us * u.correction(sib_exp_eff)),
+                                       plant_t_ms) + setup)
+                    : (step_us(prices, prior(k, f, c) + u.correction()) + setup);
+                const auto rate = Rate::from(emit + extra, total_us);
                 if (c1_dink::better_tree(rate, best_rate, hurdle)) {
                     best_rate = rate;
                     best = {};
@@ -253,7 +420,6 @@ struct Planner {
                 // and the best gain times free slots. Charge just one row
                 // at maximum overlap (25% discount), rounding time down
                 // and padding the FP32 sum. Y is evaluated separately.
-                constexpr int64_t min_us = int64_t(.75 * Cost::sibling * expert_us);
                 for (int i = first; i < 2*k; ++i) {
                     if (!(gain[i] > 0.f) || (c && i == 2*y.depth)) continue;
                     const float upper = std::min(remaining[i], largest[i] * (std::min(forks, room-c) - f));

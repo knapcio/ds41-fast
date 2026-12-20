@@ -22,6 +22,7 @@
 // ============================================================================
 
 #include "ds41_block_verify.hpp"
+#include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_ot_fork_exact.hpp"
 #include "ds41_oco_sam_hfd.hpp"
@@ -172,6 +173,7 @@ struct RequestSpecState {
     ds41::p25b::OcoGumbelCalibrator                oco_cal{};         // Pass 25B: Per-request Gumbel-Cal OCO
     ds41::p25b::HfdThinkGuard                      hfd_guard{};       // Pass 25B: Per-request HFD <think> guard
     ds41::moe_tetris::RequestExpertAffinity        expert_affinity{}; // Pass 27A: Per-request 384-bit MoE-TETRIS affinity
+    ds41::c1::TreeRenewalState                     tree_v2_state{};   // Opt-in DS41_C1_TREE_COST_V2 per-request renewal state
 
     RequestSpecStateSnapshot frozen_snap{};
     StaticSpecCostTable      static_cost{};
@@ -183,7 +185,8 @@ struct RequestSpecState {
         const ds41::tage_ras::TageRasConfig& tage_cfg = ds41::tage_ras::TageRasConfig{},
         const ds41::p25b::OcoGumbelConfig& oco_cfg = ds41::p25b::OcoGumbelConfig{},
         const ds41::p25b::HfdThinkGuardConfig& hfd_guard_cfg = ds41::p25b::HfdThinkGuardConfig{},
-        const StaticSpecCostTable& cost = StaticSpecCostTable{}
+        const StaticSpecCostTable& cost = StaticSpecCostTable{},
+        const ds41::c1::TreeCostV2Config& tree_v2_cfg = ds41::c1::TreeCostV2Config{}
     ) {
         static_cost = cost;
         logical_step     = 0u;
@@ -196,6 +199,7 @@ struct RequestSpecState {
         oco_cal.reset(oco_cfg);
         hfd_guard.reset(hfd_guard_cfg);
         expert_affinity.reset();
+        tree_v2_state.reset(tree_v2_cfg);
         if (enable_local_tage_ras && tage_cfg.enabled) {
             if (!local_tage_ras) {
                 local_tage_ras = std::make_unique<ds41::tage_ras::TageRasPredictor>(tage_cfg);
@@ -359,6 +363,10 @@ struct RequestSpecState {
         mix_bytes(&oco_h, sizeof(oco_h));
         mix_bytes(&hfd_h, sizeof(hfd_h));
         mix_bytes(&tet_h, sizeof(tet_h));
+        if (tree_v2_state.active) {
+            const uint64_t tv2_h = tree_v2_state.digest_u64();
+            mix_bytes(&tv2_h, sizeof(tv2_h));
+        }
         return h;
     }
 };

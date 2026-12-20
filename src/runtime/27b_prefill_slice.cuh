@@ -54,11 +54,7 @@ bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
 }
 
 bool Ds41Tp4Runtime::prefill_drain_streams(std::string* err_out) {
-    if (aux_stream_used_ && s_aux_ != nullptr) {
-        cudaEventRecord(ev_aux_idle_, s_aux_);
-        cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-        aux_stream_used_ = false;
-    }
+    if (!rejoin_aux_stream_checked(err_out, "prefill_drain_streams")) return false;
     for (cudaStream_t s : {stream_, comm_stream_, s_aux_, s_mhc_}) {
         if (s != nullptr && !check_cuda(cudaStreamSynchronize(s), "drain prefill slice", err_out)) return false;
     }

@@ -201,6 +201,7 @@ inline bool env_wormhole_low_m() noexcept {
 }
 inline bool env_decode_moe_opt()      { return env_flag_default_on("DS41_DECODE_MOE_OPT"); }
 inline bool env_pdl_fused_epilogue()  { return env_flag_default_on("DS41_PDL_FUSED_EPILOGUE"); }
+inline bool env_kv_write_side_stream(){ return env_flag_default_on("DS41_KV_WRITE_SIDE_STREAM"); }
 inline bool env_dspark_body_opt()     { return env_flag_default_on("DS41_DSPARK_BODY_OPT"); }
 inline bool env_ring_wait_l2pf()      { return env_flag_default_on("DS41_RING_WAIT_L2PF"); }
 inline bool env_graph_ring_argmax()   { return env_flag_default_on("DS41_GRAPH_RING_ARGMAX"); }

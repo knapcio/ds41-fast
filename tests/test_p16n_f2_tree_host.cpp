@@ -904,7 +904,7 @@ static void test_env_and_startup_digest_f2() {
     // Verify env defaults (when unset)
     unsetenv("DS41_C1_TREE_MAX_FORKS");
     unsetenv("DS41_C1_TREE_MIN_K");
-    CHECK(env_c1_tree_max_forks(true) == 4, "Default DS41_C1_TREE_MAX_FORKS when tree=1 must be 4");
+    CHECK(env_c1_tree_max_forks(true) == 1, "Default DS41_C1_TREE_MAX_FORKS when tree=1 must be 1");
     CHECK(env_c1_tree_max_forks(false) == 1, "Default DS41_C1_TREE_MAX_FORKS when tree=0 must be 1");
     CHECK(env_c1_tree_min_k() == 1, "Default DS41_C1_TREE_MIN_K must be 1");
 

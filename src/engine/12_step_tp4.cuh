@@ -1721,12 +1721,24 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool budget_step = policy.use_budget(b2_step, engine->c1_tree_min_k);
             int b2_k_limit = budget_step ? engine->reqs.at(dec_slots[0].req_id).b2_budget.limit()
                                          : ds41::runtime::kMaxSpecK;
-            const auto t_c1_step0 = (c1_dink_active || smdp_rls_step ||
+            const bool tree_v2_plant_obs =
+                engine->c1_tree_cost_v2.enabled && engine->c1_tree_cost_v2.plant_id &&
+                !binv_exact && (dec_slots.size() == 1u);
+            const auto t_c1_step0 = (c1_dink_active || smdp_rls_step || tree_v2_plant_obs ||
                                      (c1_bayes_tree_active && !engine->c1_tree_ratio_plan))
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             ds41::c1_dink::C1DinkelbachPlan c1_dink_plan{};
             bool c1_dink_planned = false;
             bool wpr_applied_this_step = false;
+            ds41::p23b::WprV2StepProvenance wpr_step_prov{};
+            bool tree_v2_step_planned = false;
+            bool tree_v2_step_sampled = false;
+            int32_t tree_v2_planned_k = 0;
+            int32_t tree_v2_planned_f = 0;
+            int32_t tree_v2_planned_fork_rows = 0;
+            double tree_v2_pred_emit = 1.0;
+            double tree_v2_planned_ms = 0.0;
+            int64_t tree_v2_kv_delta_us = 0;
 
             // Preserve the two-slot eviction budget unless a wider C1 tree is requested.
             const int32_t scratch_limit = c1_bayes_tree_active && use_gumbel_top8_step
@@ -2371,7 +2383,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             r0_mut.params.seed, r0_mut.params.temperature, r0_mut.params.top_p, r0_mut.params.top_k,
                             fork_prim_toks, fork_sib_toks, use_third ? fork_sib2_toks : nullptr,
                             fork_p1, fork_p2, use_third ? fork_p3 : nullptr,
-                            fork_is_gumbel_posterior, use_third);
+                            fork_is_gumbel_posterior, use_third,
+                            engine->wpr_no_stale_promo,
+                            engine->w4_prune_stats ? &wpr_step_prov : nullptr);
+                        if (engine->w4_prune_stats) {
+                            engine->wpr_agree_primary    += static_cast<uint64_t>(wpr_step_prov.agree_primary);
+                            engine->wpr_agree_fork       += static_cast<uint64_t>(wpr_step_prov.agree_fork);
+                            engine->wpr_promo_inserted   += static_cast<uint64_t>(wpr_step_prov.promo_inserted);
+                            engine->wpr_promo_suppressed += static_cast<uint64_t>(wpr_step_prov.promo_suppressed);
+                        }
                     } else if (r0_mut.wpr_state.matches(
                             dec_slots[0].base_pos, r0_mut.params.seed, r0_mut.params.temperature,
                             r0_mut.params.top_p, r0_mut.params.top_k)) {
@@ -2379,11 +2399,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             (void)ds41::gumbel_top8::apply_wrong_path_reuse_to_fork_depth0_f2(
                                 r0_mut.wpr_state.stale_tok, fork_prim_toks[0],
                                 fork_sib_toks[0], fork_sib2_toks[0],
-                                fork_p1[0], fork_p2[0], fork_p3[0], fork_is_gumbel_posterior);
+                                fork_p1[0], fork_p2[0], fork_p3[0], fork_is_gumbel_posterior,
+                                engine->wpr_no_stale_promo);
                         } else {
                             (void)ds41::gumbel_top8::apply_wrong_path_reuse_to_fork_depth0(
                                 r0_mut.wpr_state.stale_tok, fork_prim_toks[0],
-                                fork_sib_toks[0], fork_p1[0], fork_p2[0], fork_is_gumbel_posterior);
+                                fork_sib_toks[0], fork_p1[0], fork_p2[0], fork_is_gumbel_posterior,
+                                engine->wpr_no_stale_promo);
                         }
                     }
                     r0_mut.wpr_state.clear();
@@ -2420,6 +2442,38 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     k_neural_c1, fork_p1, fork_p2,
                     use_third ? fork_p3 : nullptr,
                     oco_p1, oco_p2, use_third ? oco_p3 : nullptr);
+                // Wave 4 opt-in (`DS41_C1_DUAL_CONF_CUTOFF`, default 0):
+                // Dual-confidence speculative prefix cutoff (TVD=0 under Shared-Gumbel BINV=1).
+                // Optional request-local temperature gate (`DS41_C1_DUAL_CONF_MAX_TEMP`, default 0 = off).
+                // Limits primary, sibling, continuation, corpus-tail, and SAM-chain rows to
+                // the surviving depth while preserving the first draft token (j=0).
+                int32_t k_dual_conf_limit = k_neural_c1;
+                if (engine->c1_dual_conf_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 2) {
+                    const size_t conf_off =
+                        static_cast<size_t>(dec_slots[0].neural_idx) * static_cast<size_t>(max_k_neural);
+                    const float* c1_confs =
+                        (conf_off + static_cast<size_t>(k_neural_c1) <= draft_confs.size())
+                            ? (draft_confs.data() + conf_off)
+                            : nullptr;
+                    bool dcc_invalid = false;
+                    k_dual_conf_limit = ds41::routing::dual_conf_prefix_limit(
+                        k_neural_c1, c1_confs, oco_p1, engine->c1_dual_conf_cfg,
+                        engine->w4_prune_stats ? &dcc_invalid : nullptr);
+                    if (engine->w4_prune_stats) {
+                        ++engine->dual_conf_eligible;
+                        if (dcc_invalid) {
+                            ++engine->dual_conf_invalid;
+                        } else if (k_dual_conf_limit < k_neural_c1) {
+                            ++engine->dual_conf_cut;
+                            if (k_dual_conf_limit >= 1 && k_dual_conf_limit < 8) {
+                                ++engine->dual_conf_cut_depth[k_dual_conf_limit];
+                            }
+                        }
+                    }
+                    if (k_dual_conf_limit < k_neural_c1) {
+                        b2_k_limit = std::min(b2_k_limit, k_dual_conf_limit);
+                    }
+                }
                 // Pass 28B Mode A: Free read-only corpus suffix tail extension (K=5 -> 6..7 inside M <= 8),
                 // priced honestly inside `plan_ytree` against F=1..4 neural forks & Y-continuations!
                 int32_t k_tree_avail = k_neural_c1;
@@ -2431,6 +2485,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     engine->corpus_suffix_cfg.mode_a_enabled &&
                     engine->corpus_suffix_tree.active() &&
                     engine->sam_chain_enabled && engine->sam_chain_max > 0 &&
+                    k_dual_conf_limit == k_neural_c1 &&
                     k_neural_c1 >= 1 && k_neural_c1 < std::min<int32_t>(7, m_max - 1)) {
                     const int32_t max_k_pos_c1 = std::max(0, (max_model_len - 1) - r0_mut.next_pos);
                     const int32_t max_k_gen_c1 = std::max(0, r0_mut.params.max_tokens - r0_mut.generated - 1);
@@ -2481,6 +2536,18 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     routing.prepare(k_tree_avail, plan_p1, plan_p2, plan_p3, engine->c1_bayes_tree_ctrl.joint);
                     routing.budget = {m_max, f_max, k_min_eff};
                     routing.prices = prices;
+                    if (engine->c1_tree_cost_v2.enabled) {
+                        routing.cost_v2 = engine->c1_tree_cost_v2;
+                        const int64_t f0 = static_cost.floor_us(0);
+                        const int64_t fp = static_cost.floor_us(dec_slots[0].base_pos);
+                        tree_v2_kv_delta_us = (fp > f0) ? (fp - f0) : 0;
+                        routing.kv_delta_us = tree_v2_kv_delta_us;
+                        if (engine->c1_tree_cost_v2.plant_id && !binv_exact) {
+                            routing.plant_t_ms = engine->c1_tree_plant_id.t_ms;
+                        }
+                        routing.hurdle = r0_mut.spec_state.tree_v2_state.effective_hurdle(
+                            engine->c1_tree_cost_v2, routing.hurdle);
+                    }
                     if (history) routing.chain[0] = history->find(r0_mut.last_token);
                     for (int j = 0; j < routing.available; ++j) {
                         if (j >= k_neural_c1 || !depth_pure_neural[j])
@@ -2505,7 +2572,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 double  oco_p_cont[ds41::ytree_p28a::kMaxContSteps] = {0.0, 0.0};
                 if (engine->ytree_fork_cont_cfg.enabled && f_max >= 1 &&
                     !dec_slots[0].use_block_verify && !binv_exact_bv_step &&
-                    !neural_sps.empty() && k_neural_c1 >= 2 &&
+                    !neural_sps.empty() && k_neural_c1 >= 2 && k_tree_avail >= 2 &&
                     engine->tp4_runtime.can_draft_dspark_fork_continuation()) {
                     ds41::top16_bayes::RenewalRate baseline{};
                     if (ratio_cost && !routing_step) {
@@ -2580,6 +2647,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         cont_fork_depth, got_cont, (got_cont > 0) ? oco_p_cont : nullptr,
                         nullptr, f_max, m_max, k_min_eff,
                         fork_row_ms_eff, fork_cont_row_ms_eff, ratio_cost, used_graph_y);
+                if (routing_step && engine->c1_tree_cost_v2.enabled) {
+                    tree_v2_step_planned      = true;
+                    tree_v2_step_sampled      = true;
+                    tree_v2_planned_k         = btree.K;
+                    tree_v2_planned_f         = btree.F;
+                    tree_v2_planned_fork_rows = btree.total_fork_rows;
+                    tree_v2_pred_emit         = static_cast<double>(btree.expected_emit);
+                    tree_v2_planned_ms        = static_cast<double>(btree.expected_ms);
+                }
                 if (routing_step) {
                     // Default: do not refill with unpriced SAM rows on prose chains.
                     // Opt-in DS41_C1_ROUTING_SAM_CHAIN=1 unlocks free SAM rows only when
@@ -2631,6 +2707,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         planned_forks[planned_num_forks++] = {fd, alt, flen};
                     }
                 }
+                if (engine->w4_prune_stats) {
+                    ++engine->w4_stats_steps;
+                    if ((engine->w4_stats_steps & 511u) == 0u) {
+                        engine->log_w4_prune_stats("periodic");
+                    }
+                }
                 c1_dink_plan.use_fork     = (planned_num_forks > 0);
                 c1_dink_plan.fork_depth   = (planned_num_forks > 0) ? planned_forks[0].depth : -1;
                 c1_dink_plan.fork_alt_tok = (planned_num_forks > 0) ? planned_forks[0].alt_tok : -1;
@@ -2666,8 +2748,29 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if (base_off + static_cast<size_t>(dec_slots[0].k_slot) <= draft_confs.size() &&
                     draft_confs[base_off] >= 0.0f) {
                     const int k_orig = dec_slots[0].k_slot;
-                    const int k_star = ds41::routing::plan_greedy_adapt_k(
-                        k_orig, draft_confs.data() + base_off);
+                    int k_star = 0;
+                    if (engine->c1_tree_cost_v2.enabled) {
+                        const auto& st_cost = engine->reqs.at(dec_slots[0].req_id).spec_state.static_cost;
+                        const int64_t f0 = st_cost.floor_us(0);
+                        const int64_t fp = st_cost.floor_us(dec_slots[0].base_pos);
+                        tree_v2_kv_delta_us = (fp > f0) ? (fp - f0) : 0;
+                        const double* pt = (engine->c1_tree_cost_v2.plant_id && !binv_exact)
+                            ? engine->c1_tree_plant_id.t_ms : nullptr;
+                        k_star = ds41::routing::plan_greedy_adapt_k_v2(
+                            k_orig, draft_confs.data() + base_off, engine->c1_tree_cost_v2,
+                            static_cast<double>(tree_v2_kv_delta_us) * 0.001, pt);
+                        tree_v2_step_planned      = true;
+                        tree_v2_step_sampled      = false;
+                        tree_v2_planned_k         = std::min(k_orig, k_star);
+                        tree_v2_planned_f         = 0;
+                        tree_v2_planned_fork_rows = 0;
+                        tree_v2_pred_emit         = 1.0;
+                        tree_v2_planned_ms        = static_cast<double>(
+                            engine->c1_tree_cost_v2.step_us(tree_v2_planned_k, 0, 0, tree_v2_kv_delta_us, 0, pt)) * 0.001;
+                    } else {
+                        k_star = ds41::routing::plan_greedy_adapt_k(
+                            k_orig, draft_confs.data() + base_off);
+                    }
                     dec_slots[0].k_slot = std::min(k_orig, k_star);
                     if (k_star < k_orig) {
                         b2_k_limit = std::min(b2_k_limit, k_star);
@@ -3218,6 +3321,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             int32_t fork_alt_toks[kMaxWireForkBranches]       = {-1, -1, -1, -1};
             int32_t fork_lens[kMaxWireForkBranches]           = {1, 1, 1, 1};
             int32_t fork_sib_batch_rows[kMaxWireForkBranches] = {-1, -1, -1, -1};
+            bool    fork_is_wpr_promo[kMaxWireForkBranches]   = {false, false, false, false};
             int32_t fork_cont_toks[ds41::ytree_p28a::kMaxContSteps] = {-1, -1};
             bool    fork_stochastic_w1 = false;
             WireForkCmd pending_prepare_fork_cmd{};
@@ -3233,18 +3337,28 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if (!wpr_applied_this_step) {
                     if (engine->wrong_path_reuse_enabled && !dec_slots[0].use_block_verify) {
                         if (engine->wpr_v2_enabled) {
+                            wpr_step_prov = ds41::p23b::WprV2StepProvenance{};
                             (void)ds41::p23b::apply_wpr_v2_multi_depth(
                                 r0_mut.wpr_state, dec_slots[0].base_pos, dec_slots[0].k_slot,
                                 r0_mut.params.seed, r0_mut.params.temperature, r0_mut.params.top_p, r0_mut.params.top_k,
                                 fork_prim_toks, fork_sib_toks, nullptr,
                                 fork_p1, fork_p2, nullptr,
-                                fork_is_gumbel_posterior, false);
+                                fork_is_gumbel_posterior, false,
+                                engine->wpr_no_stale_promo,
+                                engine->w4_prune_stats ? &wpr_step_prov : nullptr);
+                            if (engine->w4_prune_stats) {
+                                engine->wpr_agree_primary    += static_cast<uint64_t>(wpr_step_prov.agree_primary);
+                                engine->wpr_agree_fork       += static_cast<uint64_t>(wpr_step_prov.agree_fork);
+                                engine->wpr_promo_inserted   += static_cast<uint64_t>(wpr_step_prov.promo_inserted);
+                                engine->wpr_promo_suppressed += static_cast<uint64_t>(wpr_step_prov.promo_suppressed);
+                            }
                         } else if (r0_mut.wpr_state.matches(
                                 dec_slots[0].base_pos, r0_mut.params.seed, r0_mut.params.temperature,
                                 r0_mut.params.top_p, r0_mut.params.top_k)) {
                             (void)ds41::gumbel_top8::apply_wrong_path_reuse_to_fork_depth0(
                                 r0_mut.wpr_state.stale_tok, fork_prim_toks[0],
-                                fork_sib_toks[0], fork_p1[0], fork_p2[0], fork_is_gumbel_posterior);
+                                fork_sib_toks[0], fork_p1[0], fork_p2[0], fork_is_gumbel_posterior,
+                                engine->wpr_no_stale_promo);
                         }
                     }
                     r0_mut.wpr_state.clear();
@@ -3424,6 +3538,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             fork_lens[fi]           = fc.fork_len[fi];
                             fork_sib_batch_rows[fi] = row_cursor;
                             row_cursor             += fc.fork_len[fi];
+                            if (engine->w4_prune_stats) {
+                                ++engine->w4_exec_forks;
+                                const int32_t fd = fc.j_star[fi];
+                                const int32_t alt = fc.alt_tok[fi];
+                                if (fd >= 0 && fd < ds41::gumbel_top8::kWprV2MaxEntries) {
+                                    const auto out = static_cast<ds41::p23b::WprV2Outcome>(wpr_step_prov.outcome[fd]);
+                                    if ((out == ds41::p23b::WprV2Outcome::kPromoteFork2 && alt == fork_sib_toks[fd]) ||
+                                        (out == ds41::p23b::WprV2Outcome::kPromoteFork3 && alt == fork_sib2_toks[fd])) {
+                                        fork_is_wpr_promo[fi] = true;
+                                        ++engine->w4_exec_promo_forks;
+                                    }
+                                }
+                            }
                         }
                         fork_cont_toks[0] = fc.cont_tok[0];
                         fork_cont_toks[1] = fc.cont_tok[1];
@@ -4275,6 +4402,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                         fork_winner_idx_this_step < fork_active_count)
                     ? fork_winner_idx_this_step
                     : -1;
+                if (engine->w4_prune_stats && win_fi >= 0) {
+                    ++engine->w4_sib_hits;
+                    if (fork_is_wpr_promo[win_fi]) {
+                        ++engine->w4_promo_sib_hits;
+                    }
+                }
                 const int32_t win_kv_len = (win_fi >= 0) ? fork_win_kv_len_this_step : 0;
                 const bool sib_commit_full =
                     (win_fi >= 0) &&
@@ -4405,6 +4538,52 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if (dp) dp->spec_truncate_ms += StepProfileStats::ms_since(ttr);
             }
 
+            if (tree_v2_step_planned && engine->c1_tree_cost_v2.enabled && dec_slots.size() == 1u) {
+                const int32_t exec_fork_rows = fork_total_rows;
+                const int32_t exec_f         = fork_active_count;
+                const int32_t primary_rows_m = std::max<int32_t>(1, total_verify_rows - exec_fork_rows);
+                const int32_t exec_k         = std::max<int32_t>(0, primary_rows_m - 1);
+                auto req_it = engine->reqs.find(dec_slots[0].req_id);
+                const bool step_terminal_or_fault =
+                    (req_it == engine->reqs.end()) ||
+                    req_it->second.faulted() ||
+                    req_it->second.cancelled ||
+                    (std::find(finished_ids.begin(), finished_ids.end(), dec_slots[0].req_id) != finished_ids.end());
+                // Only train on steps whose finalized verified topology matches the planned tree
+                // (skip when KV caps drop forks, continuations are clipped, or SAM alters primary).
+                const bool topology_matched =
+                    (exec_k == tree_v2_planned_k) &&
+                    (exec_f == tree_v2_planned_f) &&
+                    (exec_fork_rows == tree_v2_planned_fork_rows) &&
+                    dec_slots[0].sam_chain_tokens.empty() &&
+                    c1_corpus_tail_planned.empty();
+                double obs_ms = tree_v2_planned_ms;
+                if (!(obs_ms > 0.0) || !std::isfinite(obs_ms)) {
+                    const int32_t exec_c = std::max<int32_t>(0, exec_fork_rows - exec_f);
+                    const double* pt = (engine->c1_tree_cost_v2.plant_id && !binv_exact)
+                        ? engine->c1_tree_plant_id.t_ms : nullptr;
+                    obs_ms = static_cast<double>(
+                        engine->c1_tree_cost_v2.step_us(exec_k, exec_f, exec_c, tree_v2_kv_delta_us, 0, pt)) * 0.001;
+                }
+                if (tree_v2_plant_obs && topology_matched && !step_terminal_or_fault) {
+                    const double wall_ms = StepProfileStats::ms_since(t_c1_step0);
+                    if (std::isfinite(wall_ms) && wall_ms >= 5.0 && wall_ms <= 500.0) {
+                        obs_ms = wall_ms;
+                        if (exec_f == 0 && exec_fork_rows == 0 && tree_v2_kv_delta_us == 0) {
+                            (void)engine->c1_tree_plant_id.observe_primary_step(
+                                primary_rows_m, wall_ms, engine->c1_tree_cost_v2.plant_alpha);
+                        }
+                    }
+                }
+                if (topology_matched && !step_terminal_or_fault) {
+                    req_it->second.spec_state.tree_v2_state.observe_step(
+                        engine->c1_tree_cost_v2,
+                        static_cast<int>(step_emitted_total),
+                        tree_v2_pred_emit,
+                        obs_ms,
+                        tree_v2_step_sampled);
+                }
+            }
             if (smdp_rls_step) {
                 const int32_t fork_rows_f = fork_total_rows;
                 const int32_t primary_rows_m = std::max<int32_t>(1, total_verify_rows - fork_rows_f);

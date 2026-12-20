@@ -194,7 +194,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     bool* wormhole_high_m_out,
     bool direct_moe_ag_ready,
     __nv_bfloat16* sp_sub_out_bf16_dst,
-    const std::function<void(cudaStream_t)>* ar_overlap_fn,
+    const std::function<bool(cudaStream_t)>* ar_overlap_fn,
     bool* direct_mr_armed_out,
     bool* direct_mr_use_rsag_out,
     bool* wormhole_2wave_armed_out,

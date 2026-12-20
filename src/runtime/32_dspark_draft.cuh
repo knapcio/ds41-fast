@@ -1604,7 +1604,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     if (full_ok && cap_end == cudaSuccess && graph != nullptr) {
                         cudaGraphExec_t new_exec = nullptr;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-                        cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, 0);
+                        cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, graph_instantiate_flags());
 #else
                         cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0);
 #endif
@@ -1785,7 +1785,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 if (body_ok && cap_end == cudaSuccess && graph != nullptr) {
                     cudaGraphExec_t new_exec = nullptr;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-                    cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, 0);
+                    cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, graph_instantiate_flags());
 #else
                     cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0);
 #endif
