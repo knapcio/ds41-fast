@@ -84,26 +84,25 @@ void Ds41Tp4Runtime::cluster_min_free_and_pp_scratch(uint64_t& out_min_free_mib,
 
 bool Ds41Tp4Runtime::cluster_all_ranks_ok(bool local_ok, uint64_t agreement) noexcept {
     const int W = weights_ ? weights_->world_size() : 1;
-    if (W <= 1) return local_ok;
+    if (W <= 1) return local_ok && (agreement != 0ULL);
     if (comm_.allgather_host_small) {
-        const uint64_t flag = local_ok ? agreement : 0ULL;
+        const uint64_t flag = (local_ok && agreement != 0ULL) ? agreement : 0ULL;
         uint64_t all_flags[kWorldSize] = {0ULL, 0ULL, 0ULL, 0ULL};
         const uint32_t seq = comm_seq_++;
-        if (!comm_.allgather_host_small(&flag, all_flags, sizeof(uint64_t), seq)) return false;
-        for (int r = 0; r < W; ++r) {
-            if (all_flags[r] != agreement) return false;
-        }
-        return true;
+        const bool transport_ok = comm_.allgather_host_small(&flag, all_flags, sizeof(uint64_t), seq);
+        return ds41::paired_32k::evaluate_cluster_vote(
+            all_flags, W, local_ok, agreement, transport_ok).accepted;
     }
     if (comm_.allreduce_argmax) {
+        const bool eff_ok = local_ok && (agreement != 0ULL);
         DistributedArgmaxCandidate cand{};
-        cand.score = local_ok ? 0.0 : 1.0;
+        cand.score = eff_ok ? 0.0 : 1.0;
         cand.token_id = 0;
         const uint32_t seq = comm_seq_++;
         if (!comm_.allreduce_argmax(&cand, 1, seq)) return false;
-        return cand.score < 0.5;
+        return eff_ok && (cand.score < 0.5);
     }
-    return local_ok;
+    return local_ok && (agreement != 0ULL);
 }
 
 ds41::prefill_swa_boundary::ClusterAgreementResult Ds41Tp4Runtime::cluster_agree_pingpong(

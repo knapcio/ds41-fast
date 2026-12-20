@@ -196,6 +196,7 @@ struct ds41_engine_t {
     std::ofstream trace_dump_file;
     uint64_t trace_dump_step = 0u;
     bool batch_prefill_enabled = true; // Pass 10C: DS41_BATCH_PREFILL (default 1) — pack multi-request short prefill!
+    bool paired_32k_ready = false;     // Opt-in DS41_PREFILL_PAIRED_32K_W1W3=1 cluster-agreed 32K W1/W3 scratch ready.
     uint64_t end_early_releases = 0;
     ds41::ParkedSlotPrefixManager parked_mgr{ds41::ParkedSlotPrefixManager::kDefaultMinPrefixTokens};
     // DS41_PREFIX_RESUME (0 off by default, 1 strict, 2 cone): cone resume from parked slots.

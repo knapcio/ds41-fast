@@ -63,6 +63,7 @@
 #include "ds41_propcal.hpp"
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_swa_boundary.hpp"
+#include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
 #include "ds41_rdma.hpp"
 #include "ds41_sampler.hpp"
@@ -507,6 +508,9 @@ public:
         int head_vocab_offset
     );
     void set_manual_layer(int layer_id, const LayerWeights& lw);
+    // Build Blackwell sm_121a per-expert TMA 2D descriptors for manually constructed test weights
+    // (ownership of descriptor tables is tracked in owned_gpu_allocs_).
+    bool build_manual_expert_tma_tables(Mxfp4ExpertTable& table, int hidden_dim = kHiddenSize);
     void set_manual_dspark(const Ds41DsparkWeights& dw);
 
     // Load pre-exported Per-Row INT8 Certified LM Head (`ds41_cert_int8_head_rank{r}.bin`, 0-ULP exact!)
@@ -1214,6 +1218,15 @@ struct EngramRuntimeProvider {
         bool pingpong_ab_split,
         int ma_tokens
     )> start_prefetch;
+    std::function<bool(
+        const int32_t* h_slot_ids,
+        const int32_t* h_token_ids,
+        const int32_t* h_positions,
+        int M_total,
+        int pair_m1,
+        int ma1_tokens,
+        int ma2_tokens
+    )> start_prefetch_paired;
     std::function<void()> finish_prefetch;
     std::function<bool(c1_pipe::State&, engram_dpf::DsparkStreamMailbox*)> start_c1_prefetch;
 
@@ -1462,6 +1475,8 @@ public:
 #ifdef DS41_TEST_HOOKS
     void set_swa_boundary_ag_enabled(bool en) noexcept { swa_boundary_ag_enabled_ = en; }
 #endif
+    const ds41::paired_32k::Paired32kDiag& paired_32k_diag() const noexcept { return paired_32k_diag_; }
+    void reset_paired_32k_diag() noexcept { paired_32k_diag_.reset(); }
     // Launches of the split W2 kernel since init: [0] with two fences per ticket release, [1] with one.
     const std::array<uint64_t, 2>& w2_fence_launches() const noexcept { return w2_fence_launches_; }
 
@@ -1571,6 +1586,23 @@ public:
             slot_ids, token_ids, positions, M, sample_params, out,
             d_init_streams4, d_init_pre_mix, err_out, batch_meta.prompt_total_len);
     }
+
+    // Opt-in TP4 Paired 32K W1/W3 (DS41_PREFILL_PAIRED_32K_W1W3=1):
+    // Cluster-agreed CQSP-64 startup prewarm & paired-32K scratch allocation (fail-closed back to stock 16K).
+    bool prewarm_prefill_cluster_agreed(std::string* err_out = nullptr);
+    bool init_paired_32k_cluster_agreed(std::string* err_out = nullptr);
+    bool paired_32k_scratch_ready() const noexcept { return p32k_scratch_ready_; }
+    bool forward_tokens_paired_32k(
+        const int32_t* slot_ids,
+        const int32_t* token_ids,
+        const int32_t* positions,
+        int M1,
+        int M2,
+        const ds41::SampleParams* sample_params,
+        ForwardOutput* out,
+        std::string* err_out = nullptr,
+        uint32_t prompt_total_len = 0
+    );
 
     // Executes a single transformer layer `L` in-place on device 4-stream state
     // `d_h4 [M, 4, 5120]` BF16 and `d_pre_mix [M, 4]` FP32 (exposed for modular testing).
@@ -2336,6 +2368,8 @@ private:
         bool local_ok, uint64_t base_wire, bool want_swa_boundary_a, bool want_swa_boundary_b) noexcept;
     bool ensure_cqsp64_phys_cache(int need_m_sp, std::string* err_out, bool startup = false);
     bool ensure_pingpong_scratch(int need_mb, std::string* err_out, uint64_t agreed_min_free_mib = 0ULL);
+    bool ensure_paired_32k_scratch(uint64_t agreed_min_free_mib, std::string* err_out);
+    void release_paired_32k_scratch() noexcept;
     bool forward_prefill_pingpong_range(
         int start_layer,
         int end_layer,
@@ -2353,6 +2387,25 @@ private:
         const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_b = {}
     );
     bool rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept;
+    bool forward_prefill_pingpong_paired_32k_range(
+        int start_layer,
+        int end_layer,
+        const int32_t* slot_ids,
+        const int32_t* token_ids,
+        const int32_t* positions,
+        int M1,
+        int M2,
+        const ds41::pingpong::MicrobatchSplit& split1,
+        const ds41::pingpong::MicrobatchSplit& split2,
+        const ds41::prefill_dual_mb::Plan& reuse1,
+        const ds41::prefill_dual_mb::Plan& reuse2,
+        bool glp_fold_at_exit,
+        std::string* err_out,
+        const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_a1 = {},
+        const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_b1 = {},
+        const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_a2 = {},
+        const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_b2 = {}
+    );
     bool run_attention_sublayer(
         int layer_id,
         const int32_t* h_slot_ids,
@@ -2669,6 +2722,39 @@ private:
     cudaEvent_t    pp_ev_b_w2_rs_       = nullptr;
     cudaEvent_t    pp_ev_kv_ready_      = nullptr;
     cudaEvent_t    pp_ev_kv_done_       = nullptr;
+
+    // Opt-in TP4 Paired 32K W1/W3 (DS41_PREFILL_PAIRED_32K_W1W3=1):
+    // 0 bytes allocated when flag is OFF or cluster boot vote declines.
+    bool           p32k_scratch_ready_      = false;
+    bool           p32k_w2_smem_ready_      = false;
+    int            p32k_inter_rank_         = 0;
+    int            p32k_shared_inter_max_   = 0;
+    ds41::paired_32k::Paired32kDiag paired_32k_diag_{};
+    uint8_t*       d_p32k_moe_ag_           = nullptr; // [max_m_pad4, 5376] Chunk 1 A2+B2 packed MoE AG
+    uint8_t*       d_p32k_shared_act_fp8_   = nullptr; // [max_M, I_shared_max]
+    uint8_t*       d_p32k_shared_act_sc_    = nullptr; // [max_M, I_shared_max / 32]
+    float*         d_p32k_pre_mix_a_        = nullptr; // [max_m_pad4, 4]
+    float*         d_p32k_pre_mix_b_        = nullptr; // [max_M, 4]
+    float*         d_p32k_hc_post_          = nullptr; // [max_M, 4]
+    float*         d_p32k_hc_comb_          = nullptr; // [max_M, 16]
+    int32_t*       d_p32k_comp_topk_        = nullptr; // [max_m_sp, 512] rank-local quarter topk
+    int32_t*       d_p32k_comp_topk_n_      = nullptr; // [max_m_sp]
+    int32_t*       d_p32k_cqsp64_topk_phys_ = nullptr; // [max_m_sp, 512] rank-local physical page cache
+    int32_t*       d_p32k_slot_ids_         = nullptr; // [max_M]
+    int32_t*       d_p32k_token_ids_        = nullptr; // [max_M]
+    int32_t*       d_p32k_positions_        = nullptr; // [max_M]
+    int32_t*       d_p32k_expert_b1_        = nullptr; // [385] 4-way CSR boundary: start of B1
+    int32_t*       d_p32k_expert_a2_        = nullptr; // [385] 4-way CSR boundary: start of A2 / end of Chunk 0
+    int32_t*       d_p32k_expert_b2_        = nullptr; // [385] 4-way CSR boundary: start of B2
+    cudaEvent_t    p32k_ev_a2_ready_        = nullptr;
+    cudaEvent_t    p32k_ev_b2_ready_        = nullptr;
+    cudaEvent_t    p32k_ev_a2_comm_         = nullptr;
+    cudaEvent_t    p32k_ev_b2_comm_         = nullptr;
+    cudaEvent_t    p32k_ev_a2_w2_rs_        = nullptr;
+    cudaEvent_t    p32k_ev_b2_w2_rs_        = nullptr;
+    bool           p32k_handoff_l20_active_ = false;
+    ds41::pingpong::ModeSelectionResult p32k_handoff_pp_sel_{};
+    bool           p32k_handoff_glp_folded_ = false;
 
     // Pass 15M / Pass 24B: Encoder (L0..L19) + Decoder Cyclic-4 (L20..L36) CQSP-64 full-64-head views
     // (0 extra bytes when rank*.ds41 is unsharded; lazy AllGather + independent fail-closed RAM check if sharded!)

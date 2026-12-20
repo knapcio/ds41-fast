@@ -568,6 +568,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (!grp.is_batched) {
             const auto& sl = pf_plan[grp.start_idx];
             auto& r = engine->reqs.at(sl.request_id);
+            const bool was_resume_first = (r.resume_first_chunk > 0);
             int chunk_sel = std::min(sl.chunk_tokens, engine->max_prefill_chunk);
             if (r.resume_first_chunk > 0) {
                 // DS41_PREFIX_RESUME: the first replay chunk stops on the cold chunk boundary so all
@@ -578,6 +579,179 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const int chunk = chunk_sel;
             if (chunk <= 0) continue;
             const bool is_cold_first_chunk = (r.prefill_done == 0);
+
+            auto vis_overlaps = [&](int32_t lo, int32_t hi) noexcept -> bool {
+                if (!engine->vision_enabled || !r.has_vision || r.vis_positions.empty()) return false;
+                const auto it = std::lower_bound(
+                    r.vis_positions.begin(), r.vis_positions.end(), static_cast<uint32_t>(lo));
+                return it != r.vis_positions.end() && *it < static_cast<uint32_t>(hi);
+            };
+            // DS41_PREFIX_XMODAL: after a reused prefix, a chunk also runs as a vision chunk if the
+            // cold chunk of its rows holds an image that is already in the prefix.
+            auto vis_class = [&](int32_t lo, int32_t hi) noexcept -> bool {
+                return vis_overlaps(lo, hi) ||
+                    (engine->vision_enabled && engine->prefix_xmodal_enabled &&
+                     ds41::prefix_image::chunk_vision_class(
+                         r.images, lo, hi, engine->max_prefill_chunk, r.prefix_reused > 0));
+            };
+
+            // Opt-in TP4 Paired 32K W1/W3 (DS41_PREFILL_PAIRED_32K_W1W3=1, default OFF):
+            // Zero overhead on single-chunk <=16K prompts; pairs two 16K-class chunks of an idle
+            // cold prefill request so W1/W3 MXFP4 weights are read ONCE across both chunks (0-ULP!).
+            const bool p32k_ced_on = []() noexcept -> bool {
+                const char* e = std::getenv("DS41_CED_PREFILL");
+                return (!e || e[0] == '\0' || std::atoi(e) != 0);
+            }();
+            const bool p32k_mode4_allowed = []() noexcept -> bool {
+                const auto cfg_pp = ds41::pingpong::PingPongConfig::from_env();
+                return cfg_pp.requested_mode == ds41::pingpong::PingPongMode::kAuto ||
+                       cfg_pp.requested_mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3;
+            }();
+            const int32_t rem_prompt_tokens = static_cast<int32_t>(r.prompt.size()) - r.prefill_done;
+            const int32_t cand_c1_hi = std::min<int32_t>(
+                static_cast<int32_t>(r.prompt.size()),
+                r.prefill_done + 2 * engine->max_prefill_chunk);
+            ds41::paired_32k::Paired32kPlanInput p32k_in{};
+            p32k_in.feature_enabled       = ds41::paired_32k::env_paired_32k_enabled();
+            p32k_in.cluster_agreed_ready  = engine->paired_32k_ready && engine->use_tp4_runtime &&
+                                            engine->cluster.is_active();
+            p32k_in.world_size            = static_cast<int>(engine->cfg.world_size);
+            p32k_in.sp_prefill_enabled    = engine->cluster.sp_prefill_enabled();
+            p32k_in.max_prefill_chunk     = engine->max_prefill_chunk;
+            p32k_in.resident_decoders     = resident_decoders;
+            p32k_in.slice_active          = slice.active() || (slice.cfg.force_mask != 0u);
+            p32k_in.has_vision_chunk0     = vis_class(r.prefill_done, r.prefill_done + chunk);
+            p32k_in.has_vision_chunk1     = (rem_prompt_tokens > chunk) &&
+                                            vis_class(r.prefill_done + chunk, cand_c1_hi);
+            p32k_in.is_resume_first_chunk = was_resume_first;
+            p32k_in.prefill_done          = r.prefill_done;
+            p32k_in.prompt_len            = static_cast<int32_t>(r.prompt.size());
+            p32k_in.first_chunk_planned   = chunk;
+            p32k_in.pingpong_min_rows     = engine->tp4_runtime.pingpong_min_rows();
+            p32k_in.ced_prefill_enabled   = p32k_ced_on;
+            p32k_in.cdfp16_enabled        = ds41::prefill_p16l::env_w2_direct_mr_cdfp16();
+            p32k_in.mode4_allowed         = p32k_mode4_allowed;
+            p32k_in.batch_prefill_multi   = false;
+            const ds41::paired_32k::Paired32kPlan p32k_plan = ds41::paired_32k::plan_paired_32k(p32k_in);
+
+            if (p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens) {
+                const int M1 = p32k_plan.chunk0_tokens;
+                const int M2 = p32k_plan.chunk1_tokens;
+                const int M_pair = M1 + M2;
+
+                std::vector<int32_t> slot_ids(static_cast<size_t>(M_pair), r.slot_id);
+                std::vector<int32_t> token_ids(static_cast<size_t>(M_pair));
+                std::vector<int32_t> positions(static_cast<size_t>(M_pair));
+                std::vector<ds41::SampleParams> sps(
+                    static_cast<size_t>(M_pair),
+                    ds41::SampleParams{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k});
+                for (int i = 0; i < M_pair; ++i) {
+                    const int32_t pos = r.prefill_done + i;
+                    token_ids[static_cast<size_t>(i)] = r.prompt[static_cast<size_t>(pos)];
+                    positions[static_cast<size_t>(i)] = pos;
+                }
+
+                const bool prof_pf = engine->prefill_prof.enabled;
+                StepProfileStats* pf_prof = prof_pf ? &engine->prefill_prof : nullptr;
+                if (pf_prof) {
+                    pf_prof->reset_window();
+                    engine->cluster.set_profiler(pf_prof);
+                    engine->engram_store.set_profiler(pf_prof);
+                }
+                auto t_chunk0 = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+                const bool is_final_pair = (r.prefill_done + M_pair >= static_cast<int32_t>(r.prompt.size()));
+                const uint32_t prefill_fwd_flags = is_final_pair ? 2u : 4u;
+                const uint32_t prompt_total_len = static_cast<uint32_t>(r.prompt.size());
+
+                record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), M_pair);
+                const int pf_pp_ma1 = ExternalEngramStore::prefetch_split(M1, false);
+                const int pf_pp_ma2 = ExternalEngramStore::prefetch_split(M2, false);
+                // Streamed 2x16K Engram: Chunk 0 hits stock <=16K lookahead (0 extra pinned slab bytes!).
+                if (!engine->engram_store.resume_parked_lookahead(r.slot_id, r.prefill_done, M1)) {
+                    return DS41_ERR_INTERNAL;
+                }
+                engine->engram_store.start_prefetch_paired(
+                    slot_ids.data(), token_ids.data(), positions.data(), M1, M2, pf_pp_ma1, pf_pp_ma2);
+                ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
+
+                // Lookahead always prefetches the next single <=16K chunk (Chunk 2 of 64K/128K or odd tail)
+                // with stock WireEngramLookaheadHdr (reserved == 0, next_m <= 16384)!
+                WireEngramLookaheadHdr la_hdr{};
+                const int32_t* la_tok_ptr = nullptr;
+                if (!is_final_pair && engine->engram_store.any_active() &&
+                    ds41::engram::engram_lookahead_enabled_from_env()) {
+                    const int32_t next_pos0 = r.prefill_done + M_pair;
+                    const int32_t rem_after = static_cast<int32_t>(r.prompt.size()) - next_pos0;
+                    const int32_t nc0 = std::min(rem_after, engine->max_prefill_chunk);
+                    if (nc0 >= 128) {
+                        const bool next_vis = vis_class(next_pos0, next_pos0 + nc0);
+                        const int next_pp_ma = ExternalEngramStore::prefetch_split(
+                            nc0, nc0 < engine->tp4_runtime.pingpong_min_rows() || next_vis);
+                        la_hdr.slot_id    = r.slot_id;
+                        la_hdr.pos0       = next_pos0;
+                        la_hdr.next_m     = nc0;
+                        la_hdr.next_pp_ab = (next_pp_ma > 0) ? 1u : 0u;
+                        la_hdr.next_pp_ma = next_pp_ma;
+                        la_hdr.reserved   = 0u;
+                        la_tok_ptr = r.prompt.data() + static_cast<size_t>(next_pos0);
+                        engine->engram_store.arm_next_chunk_lookahead(
+                            la_hdr.slot_id, la_hdr.pos0, la_tok_ptr, la_hdr.next_m,
+                            la_hdr.next_pp_ab != 0u, next_pp_ma);
+                    }
+                }
+
+                const WirePaired32k wire_p32k{M1, M2};
+                {
+                    auto tb = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    if (!engine->cluster.broadcast_forward(
+                            slot_ids.data(), token_ids.data(), positions.data(), sps.data(), M_pair,
+                            prefill_fwd_flags, prompt_total_len,
+                            nullptr, nullptr, 0, nullptr,
+                            la_tok_ptr ? &la_hdr : nullptr,
+                            la_tok_ptr,
+                            0u,
+                            nullptr,
+                            &wire_p32k)) {
+                        return DS41_ERR_INTERNAL;
+                    }
+                    if (pf_prof) pf_prof->ctrl_bcast_ms += StepProfileStats::ms_since(tb);
+                }
+
+                ds41::runtime::ForwardOutput fout{};
+                fout.lm_head_last_row_only = is_final_pair;
+                fout.skip_lm_head = !is_final_pair;
+                std::string ferr;
+                auto tf = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                if (!engine->tp4_runtime.forward_tokens_paired_32k(
+                        slot_ids.data(), token_ids.data(), positions.data(), M1, M2,
+                        sps.data(), &fout, &ferr, prompt_total_len)) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 prefill forward_tokens_paired_32k failed: %s\n",
+                                 ferr.c_str());
+                    return DS41_ERR_INTERNAL;
+                }
+                pf_guard.mark_success_preserve_lookahead();
+                engine->cluster.note_collective_sync();
+                prime_hfd_after_prefill_forward_locked(
+                    engine, slot_ids.data() + M1, positions.data() + M1, M2, prompt_total_len, fout);
+                if (pf_prof) {
+                    pf_prof->target_forward_ms += StepProfileStats::ms_since(tf);
+                    pf_prof->flush_prefill(M_pair, StepProfileStats::ms_since(t_chunk0),
+                                           &engine->tp4_runtime.last_prefill_diag());
+                }
+
+                ds41::runtime::ForwardOutput fout_c0{};
+                fout_c0.skip_lm_head = true;
+                std::vector<int32_t> tok0(token_ids.begin(), token_ids.begin() + M1);
+                std::vector<int32_t> tok1(token_ids.begin() + M1, token_ids.end());
+                const ds41_status_t cst0 = complete_chunk(
+                    sl.request_id, tok0, M1, prompt_total_len, is_cold_first_chunk, fout_c0);
+                if (cst0 != DS41_OK) return cst0;
+                const ds41_status_t cst1 = complete_chunk(
+                    sl.request_id, tok1, M2, prompt_total_len, /*is_cold_first_chunk=*/false, fout);
+                if (cst1 != DS41_OK) return cst1;
+                continue;
+            }
 
             std::vector<int32_t> slot_ids(static_cast<size_t>(chunk), r.slot_id);
             std::vector<int32_t> token_ids(static_cast<size_t>(chunk));
@@ -610,20 +784,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             // Pass 15M (#5C): Start async Grace-CPU Engram L1 & L14 prefetch at t=0
             // BEFORE broadcast_forward so NVMe/cache lookup overlaps RoCE broadcast + embed + L0!
             record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), chunk);
-            auto vis_overlaps = [&](int32_t lo, int32_t hi) noexcept -> bool {
-                if (!engine->vision_enabled || !r.has_vision || r.vis_positions.empty()) return false;
-                const auto it = std::lower_bound(
-                    r.vis_positions.begin(), r.vis_positions.end(), static_cast<uint32_t>(lo));
-                return it != r.vis_positions.end() && *it < static_cast<uint32_t>(hi);
-            };
-            // DS41_PREFIX_XMODAL: after a reused prefix, a chunk also runs as a vision chunk if the
-            // cold chunk of its rows holds an image that is already in the prefix.
-            auto vis_class = [&](int32_t lo, int32_t hi) noexcept -> bool {
-                return vis_overlaps(lo, hi) ||
-                    (engine->vision_enabled && engine->prefix_xmodal_enabled &&
-                     ds41::prefix_image::chunk_vision_class(
-                         r.images, lo, hi, engine->max_prefill_chunk, r.prefix_reused > 0));
-            };
             const bool cur_vis_class = vis_class(r.prefill_done, r.prefill_done + chunk);
             const int pf_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
                 engine->cluster.sp_prefill_enabled() && chunk >= 64)

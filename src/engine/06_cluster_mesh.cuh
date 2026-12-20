@@ -1996,11 +1996,13 @@ public:
         const WireEngramLookaheadHdr* inline_lookahead_hdr = nullptr,
         const int32_t* inline_lookahead_tokens = nullptr,
         uint32_t vision_chunk_seq = 0u,
-        const WirePrefillSlice* prefill_slice = nullptr
+        const WirePrefillSlice* prefill_slice = nullptr,
+        const WirePaired32k* paired_32k = nullptr
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (M <= 0 || !slot_ids || !token_ids || !positions) return false;
         if (prefill_slice != nullptr && !prefill_slice->valid()) return false;
+        if (paired_32k != nullptr && !paired_32k->valid(M)) return false;
 
         const bool has_sp = (sample_params != nullptr);
         const bool has_snap = (B_snap > 0 && snap_slot_ids != nullptr && snap_ks != nullptr);
@@ -2017,7 +2019,8 @@ public:
                                    (has_la ? kFwdFlagInlineEngramLookahead : 0u) |
                                    (has_inline_trunc ? kFwdFlagInlineTruncate : 0u) |
                                    (has_vis_seq ? kFwdFlagHasVisionChunk : 0u) |
-                                   (prefill_slice ? kFwdFlagPrefillSlice : 0u);
+                                   (prefill_slice ? kFwdFlagPrefillSlice : 0u) |
+                                   (paired_32k ? kFwdFlagPaired32k : 0u);
         StepCmdHeader hdr{kCtrlMagic, CMD_FORWARD, static_cast<uint32_t>(M),
                           hdr_flags, prompt_total_len};
         const size_t meta_bytes = static_cast<size_t>(M) * sizeof(int32_t);
@@ -2032,7 +2035,8 @@ public:
         const size_t trunc_bytes = has_inline_trunc ? pending_trunc_.inline_payload_bytes() : 0u;
         const size_t vis_seq_bytes = has_vis_seq ? sizeof(uint32_t) : 0u;
         const size_t total = sizeof(hdr) + 3u * meta_bytes + sp_bytes + snap_bytes + fork_bytes + la_bytes + trunc_bytes + vis_seq_bytes +
-                             (prefill_slice ? sizeof(WirePrefillSlice) : 0u);
+                             (prefill_slice ? sizeof(WirePrefillSlice) : 0u) +
+                             (paired_32k ? sizeof(WirePaired32k) : 0u);
 
         tx_cmd_buf_.resize(total);
         uint8_t* p = tx_cmd_buf_.data();
@@ -2091,6 +2095,10 @@ public:
         if (prefill_slice) {
             std::memcpy(p, prefill_slice, sizeof(WirePrefillSlice));
             p += sizeof(WirePrefillSlice);
+        }
+        if (paired_32k) {
+            std::memcpy(p, paired_32k, sizeof(WirePaired32k));
+            p += sizeof(WirePaired32k);
         }
 
         // Vision-bearing forwards MUST travel over the exact same TCP FIFO as CMD_VISION_CHUNK
@@ -2495,6 +2503,7 @@ public:
     uint32_t last_worker_vis_chunk_seq() const noexcept { return worker_vis_chunk_seq_; }
     uint32_t last_worker_fwd_vis_seq() const noexcept { return worker_fwd_vis_seq_; }
     WirePrefillSlice last_worker_prefill_slice() const noexcept { return worker_prefill_slice_; }
+    WirePaired32k last_worker_paired_32k() const noexcept { return worker_paired_32k_; }
 
     // Shared command deserializer used identically by BOTH Rail-0 RDMA ctrl and buffered TCP ctrl!
     template <typename ByteReader>
@@ -2770,7 +2779,11 @@ public:
         }
         if (hdr.op == CMD_FORWARD) {
             const uint32_t M = hdr.count;
-            if (M == 0 || M > static_cast<uint32_t>(ds41::runtime::kMaxPrefillBatch)) {
+            const bool is_paired_32k = (hdr.flags & kFwdFlagPaired32k) != 0u;
+            const uint32_t max_m = is_paired_32k
+                ? static_cast<uint32_t>(2 * ds41::runtime::kMaxPrefillBatch)
+                : static_cast<uint32_t>(ds41::runtime::kMaxPrefillBatch);
+            if (M == 0 || M > max_m) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -2831,8 +2844,13 @@ public:
             if ((hdr.flags & kFwdFlagInlineEngramLookahead) != 0u) {
                 WireEngramLookaheadHdr lah{};
                 if (!reader.read_exact(&lah, sizeof(WireEngramLookaheadHdr)) ||
-                    lah.next_m <= 0 ||
-                    lah.next_m > ds41::runtime::kMaxPrefillBatch) {
+                    !ds41::paired_32k::validate_lookahead_hdr(
+                        lah.slot_id, lah.pos0, lah.next_m,
+                        lah.next_pp_ab, lah.next_pp_ma, lah.reserved,
+                        ds41::kMaxSlots, ds41::runtime::kMaxPrefillBatch, ds41::kMaxCtx,
+                        is_paired_32k, hdr.flags,
+                        out_slots[0], out_positions[0], static_cast<int32_t>(M),
+                        hdr.prompt_total_len)) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -2871,6 +2889,20 @@ public:
                  !worker_prefill_slice_.valid())) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
+            }
+            worker_paired_32k_ = WirePaired32k{};
+            if ((hdr.flags & kFwdFlagPaired32k) != 0u) {
+                constexpr uint32_t kIncompatiblePairedFlags =
+                    kFwdFlagSeedPrefillDsparkWin | kFwdFlagLmHeadSliceTails |
+                    kFwdFlagInlineSnapshotSpec | kFwdFlagInlinePrepareFork |
+                    kFwdFlagHasVisionChunk | kFwdFlagVisionClass |
+                    kFwdFlagPrefillSlice | 8u | 16u;
+                if ((hdr.flags & kIncompatiblePairedFlags) != 0u ||
+                    !reader.read_exact(&worker_paired_32k_, sizeof(worker_paired_32k_)) ||
+                    !worker_paired_32k_.valid(static_cast<int>(M))) {
+                    poisoned_ = true;
+                    return WorkerPollStatus::Error;
+                }
             }
             return WorkerPollStatus::CmdForward;
         }
@@ -7749,6 +7781,7 @@ private:
     WireNvmeKvCmd worker_nvme_kv_{};
     std::vector<WireNvmeKvLive> worker_nvme_kv_live_;
     WirePrefillSlice worker_prefill_slice_{};
+    WirePaired32k worker_paired_32k_{};
     PinnedHostBuf<float> h_ar_buf_;
     PinnedHostBuf<float> h_ar_pair_;
     // Pass 6A/6E/11A/14A/14D: Zero-Copy GPU-Polled Direct-4 RoCE Ring (36/12/3 MiB 1-chunk slots!)

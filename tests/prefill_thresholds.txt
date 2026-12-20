@@ -144,6 +144,13 @@
 2 28_prefill_pingpong.cuh: mb.m_sp >= 1024
 3 28_prefill_pingpong.cuh: mb.m_sp >= 129
 1 28_prefill_pingpong.cuh: mb.m_sp >= 16
+1 28b_prefill_paired_32k.cuh: m_cur > 128
+3 28b_prefill_paired_32k.cuh: mb.m > 1024
+1 28b_prefill_paired_32k.cuh: mb.m > 384
+2 28b_prefill_paired_32k.cuh: mb.m > kSwaWindow
+2 28b_prefill_paired_32k.cuh: mb.m_sp > 128
+2 28b_prefill_paired_32k.cuh: mb.m_sp >= 129
+1 28b_prefill_paired_32k.cuh: mb.m_sp >= 16
 1 29_decode_forward.cuh: M < env_sp_min_m()
 4 29_decode_forward.cuh: M <= 128
 1 29_decode_forward.cuh: M <= 64
@@ -162,7 +169,9 @@
 2 29_decode_forward.cuh: cur_M_q > 96
 1 29_decode_forward.cuh: m_cur >= sp_ced_cont_min_m
 1 29_decode_forward.cuh: m_cur >= sp_min_m
+1 29_decode_forward.cuh: ma < 4096
 2 29_decode_forward.cuh: ma >= 128
+1 29_decode_forward.cuh: mb < 1024
 2 29_decode_forward.cuh: mb >= 128
 1 ds41_ced_w2_slotbuf.cuh: M < min_m
 1 ds41_ced_w2_slotbuf.cuh: M > max_m
@@ -223,6 +232,8 @@
 1 ds41_prefill_moe_tma.cuh: kMoeTmaW1W3MinMForce = 129
 1 ds41_prefill_moe_tma.cuh: kMoeTmaW2MinM = 129
 2 ds41_prefill_opt.cuh: M < 129
+1 ds41_prefill_paired_32k.hpp: kFullChunkTokens = 16384
+1 ds41_prefill_paired_32k.hpp: kMaxPairedTokens = 2
 1 ds41_prefill_pingpong.hpp: M < min_tokens
 2 ds41_prefill_pingpong.hpp: M >= 16
 1 ds41_prefill_pingpong.hpp: kAutoPingPongMinTokens = 3584
@@ -259,7 +270,7 @@
 1 ds41_prefill_w1w3_tiled.cuh: M > 128
 1 ds41_prefill_w1w3_tiled.cuh: M >= kW1W3P24dWsMinMAuto
 1 ds41_prefill_w1w3_tiled.cuh: M >= min_m
-1 ds41_prefill_w1w3_tiled.cuh: kP43aMaxM = 16384
+1 ds41_prefill_w1w3_tiled.cuh: kP43aMaxM = 32768
 1 ds41_prefill_w1w3_tiled.cuh: kP43aMinM = 3584
 1 ds41_prefill_w1w3_tiled.cuh: kW1W3P24dMinMAuto = 4096
 1 ds41_prefill_w1w3_tiled.cuh: kW1W3P24dMinMForce = 129

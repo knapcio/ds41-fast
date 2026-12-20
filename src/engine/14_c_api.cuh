@@ -904,6 +904,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &ds41::prefill_slice::kProtocolTag, sizeof(ds41::prefill_slice::kProtocolTag));
+                if (ds41::paired_32k::env_paired_32k_enabled()) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &ds41::paired_32k::kStartupProtoTag, sizeof(ds41::paired_32k::kStartupProtoTag));
+                }
                 if (eng->c1_routing_tree) {
                     constexpr uint32_t routing_version = 0x41324701u;
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
@@ -980,6 +984,19 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
                 const uint64_t agree_digest = ds41::startup_agreement_digest_u64(local_agree);
                 eng->startup_digest = fnv1a_update(eng->startup_digest, &agree_digest, sizeof(agree_digest));
+                if (ds41::paired_32k::env_paired_32k_enabled() &&
+                    eng->max_prefill_chunk == ds41::paired_32k::kFullChunkTokens &&
+                    cfg->world_size == ds41::kWorldSize) {
+                    std::string p32k_err;
+                    eng->paired_32k_ready = eng->tp4_runtime.init_paired_32k_cluster_agreed(&p32k_err);
+                    if (cfg->rank == 0u) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] DS41_PREFILL_PAIRED_32K_W1W3=1 cluster_agreed=%d%s%s\n",
+                            eng->paired_32k_ready ? 1 : 0,
+                            p32k_err.empty() ? "" : " reason=",
+                            p32k_err.c_str());
+                    }
+                }
             }
 
             // Pass 23A: Opt-in Rank-0 global 4-rank `DS41TRC2` live trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)

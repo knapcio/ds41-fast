@@ -41,6 +41,7 @@
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_prefill_compact_queues.hpp"
 #include "ds41_prefill_moe_tma.cuh"
+#include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_tma.cuh"
 
 #include <cstddef>
@@ -64,7 +65,7 @@ inline constexpr int kW1W3P24dMinMAuto    = 4096;
 inline constexpr int kW1W3P24dMinMForce   = 129;
 inline constexpr int kW1W3P24dWsMinMAuto  = 12000;
 inline constexpr int kP43aMinM            = 3584; // Matches the minimum ping-pong chunk size.
-inline constexpr int kP43aMaxM            = 16384;
+inline constexpr int kP43aMaxM            = 32768; // Supports paired 32K W1/W3 (<= 2432 hot tiles << 65535)
 
 struct P24dWorkItem {
     // M offsets are multiples of 96. Low two bits count additional tiles
@@ -677,7 +678,7 @@ using SmemW1W3P24d384t = Smem384<96>;
 //     Warps 0..11  (384T, 2x6): Consumers @ setmaxnreg.inc(160)
 //     Warps 12..15 (128T):      Producers @ setmaxnreg.dec(32)
 // ============================================================================
-template <bool USE_GRID_CONST, bool PRIME_TMA = false>
+template <bool USE_GRID_CONST, bool PRIME_TMA = false, bool FOUR_WAY = false>
 __global__ __launch_bounds__(512, 1)
 void rt_prefill_moe_w1w3_p24d_ws_kernel(
     const __grid_constant__ CUtensorMap tmW1_all,
@@ -702,7 +703,8 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
     const int32_t* __restrict__ d_num_work,
     const uint8_t* __restrict__ x_fp8_b,
     int ag_split_m,
-    int ag_row_stride
+    int ag_row_stride,
+    ds41::paired_32k::AgSplit4 ag4 = {}
 ) {
     constexpr int M_TILE = 96, N_TILE = 192, K_STEP = 128;
     constexpr uint32_t kTxBytes = 2u * static_cast<uint32_t>(N_TILE * (K_STEP / 2));
@@ -816,7 +818,11 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
                 const int32_t rid = (pt < m_valid) ? __ldg(expert_rows + e_start + m_off + pt) : -1;
                 sm.sm_rw[pt] = (pt < m_valid) ? __ldg(pair_rw + e_start + m_off + pt) : 0.0f;
                 if (rid >= 0) {
-                    if (ag_row_stride > 0) {
+                    if constexpr (FOUR_WAY) {
+                        const uint8_t* xp = ag4.resolve(rid);
+                        sm.sm_xptr[pt]   = xp;
+                        sm.sm_xscptr[pt] = xp + H;
+                    } else if (ag_row_stride > 0) {
                         const uint8_t* xp = ds41::prefill_moe_tma::split_ag_row(
                             x_fp8, x_fp8_b, rid, ag_split_m, ag_row_stride);
                         sm.sm_xptr[pt]   = xp;
@@ -1020,7 +1026,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
 // 2D. 384T, 2x6 warps. Each warp has one, two or three 16x32 fragments.
 //     Fastest for medium batch sizes M = 4096..11999 on GB10 sm_121a.
 // ============================================================================
-template <bool USE_GRID_CONST, int M_TILE = 96>
+template <bool USE_GRID_CONST, int M_TILE = 96, bool FOUR_WAY = false>
 __global__ __launch_bounds__(384, 1)
 void rt_prefill_moe_w1w3_p24d_384t_kernel(
     const __grid_constant__ CUtensorMap tmW1_all,
@@ -1045,7 +1051,8 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
     const int32_t* __restrict__ d_num_work,
     const uint8_t* __restrict__ x_fp8_b,
     int ag_split_m,
-    int ag_row_stride
+    int ag_row_stride,
+    ds41::paired_32k::AgSplit4 ag4 = {}
 ) {
     static_assert(M_TILE == 32 || M_TILE == 64 || M_TILE == 96);
     constexpr int M_SUB = M_TILE / 32;
@@ -1092,7 +1099,11 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
             const int32_t rid = (tid < m_valid) ? __ldg(expert_rows + e_start + m_off + tid) : -1;
             sm.sm_rw[tid] = (tid < m_valid) ? __ldg(pair_rw + e_start + m_off + tid) : 0.0f;
             if (rid >= 0) {
-                if (ag_row_stride > 0) {
+                if constexpr (FOUR_WAY) {
+                    const uint8_t* xp = ag4.resolve(rid);
+                    sm.sm_xptr[tid]   = xp;
+                    sm.sm_xscptr[tid] = xp + H;
+                } else if (ag_row_stride > 0) {
                     const uint8_t* xp = ds41::prefill_moe_tma::split_ag_row(
                         x_fp8, x_fp8_b, rid, ag_split_m, ag_row_stride);
                     sm.sm_xptr[tid]   = xp;
@@ -1350,11 +1361,21 @@ inline void init_prefill_w1w3_p24d_kernel_attributes() noexcept {
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<true, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<true,  false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<false, true,  true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<true,  true,  true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
+    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true,  96, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
     auto init_small = [](auto rows) {
         constexpr int R = decltype(rows)::value;
         (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true, R>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
         (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false, R>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
+        (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true, R, true>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
+        (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false, R, true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
     };
     init_small(std::integral_constant<int, 32>{});
@@ -1476,6 +1497,120 @@ inline void launch_prefill_moe_w1w3_p24d(
                 tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
                 act_fp8, act_scale, H, I_rank, witems, d_num_work,
                 x_fp8_b, ag_split_m, ag_row_stride);
+        }
+    }
+}
+
+inline void launch_prefill_moe_w1w3_p24d_4way(
+    const ds41::paired_32k::AgSplit4& ag4,
+    const int32_t* expert_rows,
+    const float*   pair_rw,
+    const int32_t* expert_offs,
+    const int32_t* active_experts,
+    const int32_t* d_num_active,
+    void*          d_work_items_buf,
+    int32_t*       d_num_work,
+    int            work_cap,
+    int            M,
+    const void*    d_w1_tmaps,
+    const uint8_t* const* w1_s_ptrs,
+    const uint32_t* const* w1_o_ptrs,
+    const void*    d_w3_tmaps,
+    const uint8_t* const* w3_s_ptrs,
+    const uint32_t* const* w3_o_ptrs,
+    const uint8_t (&w1_stack_tmap_bytes)[128],
+    const uint8_t (&w3_stack_tmap_bytes)[128],
+    bool           w1w3_stack_valid,
+    uint8_t*       act_fp8,
+    uint8_t*       act_scale,
+    int            H,
+    int            I_rank,
+    cudaStream_t   stream,
+    int            ws_mode_override = -2,
+    bool           work_ready = true,
+    bool           request_sized = false,
+    bool           prime_tma = false,
+    bool           request_p43a = env_w1w3_p43a()
+) noexcept {
+    const int n_tiles = compute_n_tiles_192(I_rank);
+    const int group = env_w1w3_p24d_grp();
+    const bool reuse = env_p24d_mtile_reuse();
+    const bool sized = use_sized_queues(M, I_rank, work_cap, reuse, request_sized);
+    const bool p43a = request_p43a && use_p43a(M, H, I_rank, reuse, group, -1);
+    const int limit = reuse ? ds41::kNumRoutedExperts * n_tiles
+                            : compute_max_work_items(M, I_rank, ds41::kNumRoutedExperts, group);
+    const int max_work = !sized ? (limit < work_cap ? limit : work_cap)
+                         : p43a ? p43a_sized_blocks(M, limit)
+                                : p41h::sized_main_blocks(M, n_tiles, limit);
+    auto* witems = static_cast<P24dWorkItem*>(d_work_items_buf);
+    if (!work_ready) {
+        rt_p24d_build_work_96_kernel<<<1, ds41::kNumRoutedExperts, 0, stream>>>(
+            expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
+            sized, -1, nullptr, nullptr, nullptr, group, p43a);
+    }
+
+    const bool use_stack = w1w3_stack_valid && ((I_rank % 96) == 0);
+    CUtensorMap tm1{}, tm3{};
+    if (use_stack) {
+        std::memcpy(&tm1, w1_stack_tmap_bytes, sizeof(CUtensorMap));
+        std::memcpy(&tm3, w3_stack_tmap_bytes, sizeof(CUtensorMap));
+    }
+    const auto* tm1_dev = static_cast<const CUtensorMap*>(d_w1_tmaps);
+    const auto* tm3_dev = static_cast<const CUtensorMap*>(d_w3_tmaps);
+
+    if (sized) {
+        auto launch_tail = [&](auto rows, auto stack) {
+            constexpr int R = decltype(rows)::value;
+            const int stride = p37b::tail_stride(n_tiles);
+            const int blocks = p37b::ced_grid_blocks(M, n_tiles, R, -1, stride - 1);
+            if (!blocks) return;
+            const auto* base = witems + work_cap - (R / 32) * stride;
+            rt_prefill_moe_w1w3_p24d_384t_kernel<decltype(stack)::value, R, true>
+                <<<blocks, 384, sizeof(Smem384<R>), stream>>>(
+                    tm1, tm3, ag4.ptr[0], ag4.ptr[0] + H, expert_rows, pair_rw, expert_offs, active_experts,
+                    tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
+                    act_fp8, act_scale, H, I_rank, base + 1, &base->m_off,
+                    ag4.ptr[1], ag4.off[0], ag4.stride, ag4);
+        };
+        auto tails = [&](auto stack) {
+            launch_tail(std::integral_constant<int, 32>{}, stack);
+            launch_tail(std::integral_constant<int, 64>{}, stack);
+        };
+        if (use_stack) tails(std::true_type{});
+        else tails(std::false_type{});
+    }
+    const int ws_mode = (ws_mode_override == -2) ? env_w1w3_p24d_ws_mode() : ws_mode_override;
+    const bool use_ws = should_use_ws_variant(M, ws_mode);
+    if (use_ws) {
+        constexpr size_t kSmem = sizeof(SmemW1W3P24dWs);
+        auto launch_ws = [&](auto stack, auto prime) {
+            rt_prefill_moe_w1w3_p24d_ws_kernel<decltype(stack)::value, decltype(prime)::value, true>
+                <<<max_work, 512, kSmem, stream>>>(
+                    tm1, tm3, ag4.ptr[0], ag4.ptr[0] + H, expert_rows, pair_rw, expert_offs, active_experts,
+                    tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
+                    act_fp8, act_scale, H, I_rank, witems, d_num_work,
+                    ag4.ptr[1], ag4.off[0], ag4.stride, ag4);
+        };
+        auto dispatch = [&](auto stack) {
+            if (prime_tma && !reuse) launch_ws(stack, std::true_type{});
+            else launch_ws(stack, std::false_type{});
+        };
+        if (use_stack) dispatch(std::true_type{});
+        else dispatch(std::false_type{});
+    } else {
+        constexpr size_t kSmem = sizeof(SmemW1W3P24d384t);
+        if (use_stack) {
+            rt_prefill_moe_w1w3_p24d_384t_kernel<true, 96, true><<<max_work, 384, kSmem, stream>>>(
+                tm1, tm3, ag4.ptr[0], ag4.ptr[0] + H, expert_rows, pair_rw, expert_offs, active_experts,
+                tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
+                act_fp8, act_scale, H, I_rank, witems, d_num_work,
+                ag4.ptr[1], ag4.off[0], ag4.stride, ag4);
+        } else {
+            rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, true><<<max_work, 384, kSmem, stream>>>(
+                tm1, tm3, ag4.ptr[0], ag4.ptr[0] + H, expert_rows, pair_rw, expert_offs, active_experts,
+                tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
+                act_fp8, act_scale, H, I_rank, witems, d_num_work,
+                ag4.ptr[1], ag4.off[0], ag4.stride, ag4);
         }
     }
 }

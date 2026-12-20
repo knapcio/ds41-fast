@@ -128,7 +128,13 @@ bool Ds41Tp4Runtime::init(
             !check_cuda(cudaEventCreateWithFlags(&pp_ev_a_w2_rs_, cudaEventDisableTiming), "pp_ev_a_w2_rs", err_out) ||
             !check_cuda(cudaEventCreateWithFlags(&pp_ev_b_w2_rs_, cudaEventDisableTiming), "pp_ev_b_w2_rs", err_out) ||
             !check_cuda(cudaEventCreateWithFlags(&pp_ev_kv_ready_, cudaEventDisableTiming), "pp_ev_kv_ready", err_out) ||
-            !check_cuda(cudaEventCreateWithFlags(&pp_ev_kv_done_, cudaEventDisableTiming), "pp_ev_kv_done", err_out)) {
+            !check_cuda(cudaEventCreateWithFlags(&pp_ev_kv_done_, cudaEventDisableTiming), "pp_ev_kv_done", err_out) ||
+            !check_cuda(cudaEventCreateWithFlags(&p32k_ev_a2_ready_, cudaEventDisableTiming), "p32k_ev_a2_ready", err_out) ||
+            !check_cuda(cudaEventCreateWithFlags(&p32k_ev_b2_ready_, cudaEventDisableTiming), "p32k_ev_b2_ready", err_out) ||
+            !check_cuda(cudaEventCreateWithFlags(&p32k_ev_a2_comm_, cudaEventDisableTiming), "p32k_ev_a2_comm", err_out) ||
+            !check_cuda(cudaEventCreateWithFlags(&p32k_ev_b2_comm_, cudaEventDisableTiming), "p32k_ev_b2_comm", err_out) ||
+            !check_cuda(cudaEventCreateWithFlags(&p32k_ev_a2_w2_rs_, cudaEventDisableTiming), "p32k_ev_a2_w2_rs", err_out) ||
+            !check_cuda(cudaEventCreateWithFlags(&p32k_ev_b2_w2_rs_, cudaEventDisableTiming), "p32k_ev_b2_w2_rs", err_out)) {
             destroy();
             return false;
         }
@@ -150,11 +156,18 @@ bool Ds41Tp4Runtime::init(
     const int max_pairs = max_M * kTopK;
     int inter_rank = kMoeInterSize / W;
     int shared_inter_max = kMoeInterSize;
+    int enc_shared_inter_max = 0;
     for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
         if (weights_->has_layer(L)) {
             inter_rank = std::max(inter_rank, weights_->layer(L).experts.inter_per_rank);
             shared_inter_max = std::max(shared_inter_max, weights_->layer(L).shared_w1.rows);
+            if (L < kNumEncoderLayers) {
+                enc_shared_inter_max = std::max(enc_shared_inter_max, weights_->layer(L).shared_w1.rows);
+            }
         }
+    }
+    if (enc_shared_inter_max <= 0) {
+        enc_shared_inter_max = inter_rank;
     }
     if (weights_->has_dspark()) {
         if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
@@ -835,6 +848,8 @@ bool Ds41Tp4Runtime::init(
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_a4_opt_kernel<64>,   cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_a4_opt_kernel<128>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 57344);
     p16a_work_cap_ = 4096 * std::max(6, inter_rank / 96);
+    p32k_inter_rank_ = inter_rank;
+    p32k_shared_inter_max_ = enc_shared_inter_max;
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p16a_kernel<64, false>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                ds41_w1w3_p16a_dyn_smem_bytes<64>());
@@ -873,6 +888,16 @@ bool Ds41Tp4Runtime::init(
                                            cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "dual P24A", err_out))) {
         destroy();
         return false;
+    }
+    // P0-6 + Run 130: Paired-32K always runs production Split W2 (Dual-MB W2 is killed by Run 130).
+    // Register checked 64 KiB dynamic SMEM for staged P16B W2 fallback used by paired-32K.
+    p32k_w2_smem_ready_ = false;
+    if (ds41::paired_32k::env_paired_32k_enabled()) {
+        const bool smem_ok =
+            (cudaFuncSetAttribute(rt_prefill_moe_w2_p16b_kernel<128, false, false, false>,
+                                  cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) == cudaSuccess);
+        if (!smem_ok) (void)cudaGetLastError();
+        p32k_w2_smem_ready_ = smem_ok;
     }
     if ((ds41::prefill_dual_mb::enabled() || ds41::prefill_p16b::env_h16_unified_w2()) &&
         !check_cuda(cudaFuncSetAttribute(rt_dual_mb_w2_pairs, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -1187,73 +1212,78 @@ bool Ds41Tp4Runtime::init(
     // Install a stateless startup callback. init itself must never communicate
     // (standalone callers may initialize multiple ranks sequentially).
     prewarm_prefill_resources = [](Ds41Tp4Runtime& rt, std::string* error) {
-        if (!rt.is_initialized() || !rt.weights_) return false;
-        if (rt.weights_->world_size() != kWorldSize) return true;
-        auto fail = [&](const char* reason) {
-            if (error) *error = reason;
-            return false;
-        };
-
-        // Compare exact layer membership and sink widths, not just counts.
-        // Every rank participates even for unsharded packs or disabled SP.
-        const int sp_min = env_batch_invariant_exact() > 0 ? std::max(1025, env_sp_min_m()) : env_sp_min_m();
-        const bool sp = rt.comm_.sp_prefill_enabled && rt.comm_.allgather_bytes &&
-                        rt.comm_.reducescatter_f32_to_bf16 && rt.cfg_.max_batch_tokens >= sp_min;
-        const bool enc = sp && rt.cfg_.start_layer < kNumEncoderLayers &&
-                         env_enc_cqsp64() && rt.enc_cqsp64_needs_lazy_gather_;
-        const bool dec = sp && rt.cfg_.end_layer > kNumEncoderLayers &&
-                         prefill_cqsp64::env_dec_cqsp64_enabled() && rt.dec_cqsp64_needs_lazy_gather_;
-        const bool phys = sp && env_cqsp64_phys_cache() && rt.kv_pool_.d_comp_kv_fp4_pool();
-        using Plan = std::array<uint8_t, prefill_cqsp64::kDecCqsp64EndLayer + 1>;
-        Plan plan{};
-        plan.back() = enc | (dec << 1) | (phys << 2) | (sp << 3);
-        for (int l = 0; l < prefill_cqsp64::kDecCqsp64EndLayer; ++l) {
-            const auto& lw = rt.weights_->layer(l);
-            if (rt.enc_cqsp64_layers_[l].ready) plan[l] = 1;
-            else if ((l < kNumEncoderLayers ? enc : dec) && cqsp64_shard_eligible(lw))
-                plan[l] = lw.attn_sink.dtype == pack::DTYPE_F32 ? 4 : 2;
-        }
-        Plan peers[kWorldSize]{};
-        if (!rt.comm_.allgather_host_small ||
-            !rt.comm_.allgather_host_small(plan.data(), peers, sizeof(plan), rt.comm_seq_++))
-            return fail("CQSP-64 startup agreement failed");
-        for (const auto& peer : peers) {
-            if (peer != plan) return fail("CQSP-64 startup plans differ across ranks");
-        }
-        if (!sp) return true;
-
-        // A budget rejection or coordinated OOM is a normal TP4 fallback.
-        // A failed collective or stream is fatal before any later phase.
-        std::string err;
-        if (enc) (void)rt.ensure_enc_cqsp64_sharded_gathered(&err);
-        if (!err.empty()) return fail(err.c_str());
-        if (dec) (void)rt.ensure_dec_cqsp64_sharded_gathered(&err);
-        if (!err.empty()) return fail(err.c_str());
-        if (phys && (rt.enc_cqsp64_enabled_ || rt.dec_cqsp64_enabled_)) {
-            // Independently rounding the two ping-pong halves up to SP4
-            // strides can require one more row than rounding their sum.
-            const int rows = (rt.cfg_.max_batch_tokens + kWorldSize - 1) / kWorldSize +
-                             int(prefill_cqsp64::env_cqsp64_all_chunks());
-            const size_t bytes = size_t(rows) * kIndexTopK * sizeof(int32_t);
-            const uint64_t need_mib = (bytes + (1ULL << 20) - 1ULL) >> 20;
-            if (rt.cluster_min_host_mem_available_mib() >= rt.min_free_ram_mib_ + need_mib) {
-                const bool cached = rt.ensure_cqsp64_phys_cache(rows, &err, /*startup=*/true);
-                if (!cached) (void)cudaGetLastError();
-                if (!rt.cluster_all_ranks_ok(cached, 1ULL) && cached) {
-                    cudaFree(rt.d_cqsp64_topk_phys_);
-                    rt.d_cqsp64_topk_phys_ = nullptr;
-                    rt.cqsp64_topk_phys_cap_ = 0;
-                }
-            }
-        }
-        const bool synced = cudaStreamSynchronize(rt.stream_) == cudaSuccess;
-        const bool healthy = !rt.comm_.check_fault || rt.comm_.check_fault();
-        if (!rt.cluster_all_ranks_ok(synced && healthy, 1ULL))
-            return fail("CQSP-64 startup stream or transport fault");
-        return true;
+        return rt.prewarm_prefill_cluster_agreed(error);
     };
 
     (void)cudaStreamSynchronize(stream_);
+    return true;
+}
+
+bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
+    Ds41Tp4Runtime& rt = *this;
+    if (!rt.is_initialized() || !rt.weights_) return false;
+    if (rt.weights_->world_size() != kWorldSize) return true;
+    auto fail = [&](const char* reason) {
+        if (error) *error = reason;
+        return false;
+    };
+
+    // Compare exact layer membership and sink widths, not just counts.
+    // Every rank participates even for unsharded packs or disabled SP.
+    const int sp_min = env_batch_invariant_exact() > 0 ? std::max(1025, env_sp_min_m()) : env_sp_min_m();
+    const bool sp = rt.comm_.sp_prefill_enabled && rt.comm_.allgather_bytes &&
+                    rt.comm_.reducescatter_f32_to_bf16 && rt.cfg_.max_batch_tokens >= sp_min;
+    const bool enc = sp && rt.cfg_.start_layer < kNumEncoderLayers &&
+                     env_enc_cqsp64() && rt.enc_cqsp64_needs_lazy_gather_;
+    const bool dec = sp && rt.cfg_.end_layer > kNumEncoderLayers &&
+                     prefill_cqsp64::env_dec_cqsp64_enabled() && rt.dec_cqsp64_needs_lazy_gather_;
+    const bool phys = sp && env_cqsp64_phys_cache() && rt.kv_pool_.d_comp_kv_fp4_pool();
+    using Plan = std::array<uint8_t, prefill_cqsp64::kDecCqsp64EndLayer + 1>;
+    Plan plan{};
+    plan.back() = enc | (dec << 1) | (phys << 2) | (sp << 3);
+    for (int l = 0; l < prefill_cqsp64::kDecCqsp64EndLayer; ++l) {
+        const auto& lw = rt.weights_->layer(l);
+        if (rt.enc_cqsp64_layers_[l].ready) plan[l] = 1;
+        else if ((l < kNumEncoderLayers ? enc : dec) && cqsp64_shard_eligible(lw))
+            plan[l] = lw.attn_sink.dtype == pack::DTYPE_F32 ? 4 : 2;
+    }
+    Plan peers[kWorldSize]{};
+    if (!rt.comm_.allgather_host_small ||
+        !rt.comm_.allgather_host_small(plan.data(), peers, sizeof(plan), rt.comm_seq_++))
+        return fail("CQSP-64 startup agreement failed");
+    for (const auto& peer : peers) {
+        if (peer != plan) return fail("CQSP-64 startup plans differ across ranks");
+    }
+    if (!sp) return true;
+
+    // A budget rejection or coordinated OOM is a normal TP4 fallback.
+    // A failed collective or stream is fatal before any later phase.
+    std::string err;
+    if (enc) (void)rt.ensure_enc_cqsp64_sharded_gathered(&err);
+    if (!err.empty()) return fail(err.c_str());
+    if (dec) (void)rt.ensure_dec_cqsp64_sharded_gathered(&err);
+    if (!err.empty()) return fail(err.c_str());
+    if (phys && (rt.enc_cqsp64_enabled_ || rt.dec_cqsp64_enabled_)) {
+        // Independently rounding the two ping-pong halves up to SP4
+        // strides can require one more row than rounding their sum.
+        const int rows = (rt.cfg_.max_batch_tokens + kWorldSize - 1) / kWorldSize +
+                         int(prefill_cqsp64::env_cqsp64_all_chunks());
+        const size_t bytes = size_t(rows) * kIndexTopK * sizeof(int32_t);
+        const uint64_t need_mib = (bytes + (1ULL << 20) - 1ULL) >> 20;
+        if (rt.cluster_min_host_mem_available_mib() >= rt.min_free_ram_mib_ + need_mib) {
+            const bool cached = rt.ensure_cqsp64_phys_cache(rows, &err, /*startup=*/true);
+            if (!cached) (void)cudaGetLastError();
+            if (!rt.cluster_all_ranks_ok(cached, 1ULL) && cached) {
+                cudaFree(rt.d_cqsp64_topk_phys_);
+                rt.d_cqsp64_topk_phys_ = nullptr;
+                rt.cqsp64_topk_phys_cap_ = 0;
+            }
+        }
+    }
+    const bool synced = cudaStreamSynchronize(rt.stream_) == cudaSuccess;
+    const bool healthy = !rt.comm_.check_fault || rt.comm_.check_fault();
+    if (!rt.cluster_all_ranks_ok(synced && healthy, 1ULL))
+        return fail("CQSP-64 startup stream or transport fault");
     return true;
 }
 
@@ -2088,6 +2118,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_hc_fn_hilo_scratch_);
     kv_pool_.destroy();
     release_enc_cqsp64_weights();
+    release_paired_32k_scratch();
     for (int i = 0; i < 2; ++i) {
         freep(d_pp_qkv_ag_[i]);
         freep(d_pp_wo_a2a_tx_[i]);
@@ -2111,6 +2142,12 @@ void Ds41Tp4Runtime::destroy() {
     destroy_ev(pp_ev_b_w2_rs_);
     destroy_ev(pp_ev_kv_ready_);
     destroy_ev(pp_ev_kv_done_);
+    destroy_ev(p32k_ev_a2_ready_);
+    destroy_ev(p32k_ev_b2_ready_);
+    destroy_ev(p32k_ev_a2_comm_);
+    destroy_ev(p32k_ev_b2_comm_);
+    destroy_ev(p32k_ev_a2_w2_rs_);
+    destroy_ev(p32k_ev_b2_w2_rs_);
     if (comm_stream_) {
         (void)cudaStreamSynchronize(comm_stream_);
         cudaStreamDestroy(comm_stream_);

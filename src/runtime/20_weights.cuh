@@ -727,6 +727,26 @@ bool Ds41ModelWeights::bind_layer_experts(
     return bind_experts_with_prefix(loader, prefix, kNumRoutedExperts, out, err_out);
 }
 
+bool Ds41ModelWeights::build_manual_expert_tma_tables(Mxfp4ExpertTable& table, int hidden_dim) {
+    if (table.num_experts <= 0 || !table.d_w1_ptrs || !table.d_w3_ptrs || !table.d_w2_ptrs) {
+        return false;
+    }
+    const int E = table.num_experts;
+    std::vector<const uint8_t*> h_w1(static_cast<size_t>(E), nullptr);
+    std::vector<const uint8_t*> h_w3(static_cast<size_t>(E), nullptr);
+    std::vector<const uint8_t*> h_w2(static_cast<size_t>(E), nullptr);
+    if (cudaMemcpy(h_w1.data(), table.d_w1_ptrs, static_cast<size_t>(E) * sizeof(void*), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_w3.data(), table.d_w3_ptrs, static_cast<size_t>(E) * sizeof(void*), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_w2.data(), table.d_w2_ptrs, static_cast<size_t>(E) * sizeof(void*), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+    }
+    return ds41::prefill_moe_tma::build_expert_tma_tables(
+        h_w1, h_w3, h_w2, hidden_dim, table.inter_per_rank, owned_gpu_allocs_,
+        table.d_w1_tmaps, table.d_w3_tmaps, table.d_w2_tmaps,
+        table.w1_stack_tmap, table.w3_stack_tmap, table.w2_stack_tmap,
+        table.tma_w1w3_valid, table.tma_w2_valid, table.w1w3_stack_valid, table.w2_stack_valid);
+}
+
 bool Ds41ModelWeights::build_engram_weight_product(EngramLayerWeights& w, std::string* err_out) {
     auto is_4stream = [](const DenseTensorView& v) {
         return (v.rows == kHcMult && v.cols == kHiddenSize) || v.rows == kHcMult * kHiddenSize;

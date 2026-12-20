@@ -61,7 +61,7 @@ struct P24aRawTx {};
 // release. __syncwarp() orders the accumulator stores of all lanes before
 // lanes 0..3, and st.release.gpu publishes everything ordered before it.
 template <bool DISCARD_L2_ACC, bool FUSE_SHARED, bool DUAL_MB = false, bool SINGLE_N = false,
-          class Tx = P24aRawTx, bool FRESH_BAND = false, bool ONE_FENCE = false>
+          class Tx = P24aRawTx, bool FRESH_BAND = false, bool ONE_FENCE = false, bool RANGE_SLICE = false>
 __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     const uint8_t* __restrict__ act_fp8,
     const uint8_t* __restrict__ act_scale,
@@ -114,8 +114,10 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     if constexpr (SINGLE_N) {
         nt256_per_band = forced_nt_group = 1;
         shared_in_band = false;
-        expert_ends = nullptr;
-        tok_sub_offset = 0;
+        if constexpr (!RANGE_SLICE) {
+            expert_ends = nullptr;
+            tok_sub_offset = 0;
+        }
         out_row_stride = 512;
         N = 5120;
     }

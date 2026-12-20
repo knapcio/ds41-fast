@@ -121,4 +121,74 @@ __global__ void rt_moe_pack_csr_scan_ab_kernel(
         cur_b += cb;
     }
 }
+
+// 4-way CSR scan for Paired 32K W1/W3 across halves [A1 | B1 | A2 | B2].
+// Compacts active experts in strictly ascending physical expert ID order
+// and emits exact per-expert boundaries [offs, b1) [b1, a2) [a2, b2) [b2, offs+1).
+template<class Work = NoCsrWork>
+__global__ void rt_moe_pack_csr_scan_ab4_kernel(
+    int32_t* __restrict__ blk_cnt_a1,     // [48, 384] in: counts A1; out: write cursors A1
+    int32_t* __restrict__ blk_cnt_b1,     // [48, 384] in: counts B1; out: write cursors B1
+    int32_t* __restrict__ blk_cnt_a2,     // [48, 384] in: counts A2; out: write cursors A2
+    int32_t* __restrict__ blk_cnt_b2,     // [48, 384] in: counts B2; out: write cursors B2
+    int32_t* __restrict__ active_exp,     // [384]
+    int32_t* __restrict__ expert_offs,    // [385] start of A1 (and Chunk 0)
+    int32_t* __restrict__ expert_b1,      // [385] start of B1
+    int32_t* __restrict__ expert_a2,      // [385] start of A2 (and Chunk 1, end of Chunk 0)
+    int32_t* __restrict__ expert_b2,      // [385] start of B2
+    int32_t* __restrict__ out_num_active, // [1]
+    uint32_t* __restrict__ w2_counters = nullptr,
+    Work work = {}
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ int sums[2][12];
+    if (w2_counters && tid < 64) w2_counters[tid] = 0;
+
+    int t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+    #pragma unroll 4
+    for (int b = 0; b < kP16aCsrBlocks; ++b) {
+        const int idx = b * ds41::kNumRoutedExperts + tid;
+        t0 += blk_cnt_a1[idx];
+        t1 += blk_cnt_b1[idx];
+        t2 += blk_cnt_a2[idx];
+        t3 += blk_cnt_b2[idx];
+    }
+    const int count = t0 + t1 + t2 + t3;
+    const auto rows = ds41_expert_prefix(count, sums[0]);
+    const auto active = ds41_expert_prefix(count != 0, sums[1]);
+    if (count) {
+        active_exp[active.begin]  = tid;
+        expert_offs[active.begin] = rows.begin;
+        expert_b1[active.begin]   = rows.begin + t0;
+        expert_a2[active.begin]   = rows.begin + t0 + t1;
+        expert_b2[active.begin]   = rows.begin + t0 + t1 + t2;
+    }
+    if (tid >= active.total) {
+        active_exp[tid] = 0;
+        expert_b2[tid] = expert_a2[tid] = expert_b1[tid] = expert_offs[tid] = rows.total;
+    }
+    if (tid == 0) {
+        expert_offs[ds41::kNumRoutedExperts] = rows.total;
+        expert_b1[ds41::kNumRoutedExperts]   = rows.total;
+        expert_a2[ds41::kNumRoutedExperts]   = rows.total;
+        expert_b2[ds41::kNumRoutedExperts]   = rows.total;
+        *out_num_active = active.total;
+    }
+
+    // All 384 threads participate, including inactive physical experts.
+    work(active.begin, count);
+
+    int c0 = rows.begin;
+    int c1 = rows.begin + t0;
+    int c2 = rows.begin + t0 + t1;
+    int c3 = rows.begin + t0 + t1 + t2;
+    #pragma unroll 4
+    for (int b = 0; b < kP16aCsrBlocks; ++b) {
+        const int idx = b * ds41::kNumRoutedExperts + tid;
+        const int v0 = blk_cnt_a1[idx]; blk_cnt_a1[idx] = c0; c0 += v0;
+        const int v1 = blk_cnt_b1[idx]; blk_cnt_b1[idx] = c1; c1 += v1;
+        const int v2 = blk_cnt_a2[idx]; blk_cnt_a2[idx] = c2; c2 += v2;
+        const int v3 = blk_cnt_b2[idx]; blk_cnt_b2[idx] = c3; c3 += v3;
+    }
+}
 #endif

@@ -61,9 +61,15 @@ static_assert(sizeof(WireNvmeKvCmd) == 96u && std::is_trivially_copyable<WireNvm
 using WireNvmeKvLive = ds41::nvme_kv::Store::Live;
 static_assert(sizeof(WireNvmeKvLive) == 16u && std::is_trivially_copyable<WireNvmeKvLive>::value);
 
+// Pass 12J: Lockstep CmdForward flag for batched multi-request prefill DSpark SWA-128 seeding.
+constexpr uint32_t kFwdFlagSeedPrefillDsparkWin = 32u;
+// Pass 15L: Lockstep CmdForward flag for batched prefill tail-row-only LM head gather.
+constexpr uint32_t kFwdFlagLmHeadSliceTails     = 64u;
 // Pass 15M: Lockstep CmdForward flag fusing snapshot_spec metadata into CmdForward
 // (eliminates 1 serial control broadcast + starts Ranks 1..3 Engram L1 prefetch before snapshot!).
 constexpr uint32_t kFwdFlagInlineSnapshotSpec = 128u;
+// Pass 15P: Lockstep CmdForward flag disabling PB-Cert-BV Stage 1 on SAM/Fork/Token steps.
+constexpr uint32_t kFwdFlagDisablePbCert        = 256u;
 // Pass 16J: Lockstep CmdForward flag fusing WireForkCmd prepare_fork inline into CmdForward!
 constexpr uint32_t kFwdFlagInlinePrepareFork  = 512u;
 // Pass 18B: Lockstep CmdForward flag piggybacking next-chunk Engram lookahead tokens (32K-128K)!
@@ -79,8 +85,11 @@ constexpr uint32_t kFwdFlagHasVisionChunk        = 1u << 20;
 constexpr uint32_t kFwdFlagVisionClass           = 1u << 21;
 // DS41_PREFILL_SLICE: a WirePrefillSlice trailer ends the frame. Absent on every unsliced forward.
 constexpr uint32_t kFwdFlagPrefillSlice          = 1u << 22;
-static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice)) == 0u &&
-              (kFwdFlagVisionClass & kFwdFlagPrefillSlice) == 0u);
+// DS41_PREFILL_PAIRED_32K_W1W3: a WirePaired32k trailer ends the frame (two 16K-class chunks paired).
+constexpr uint32_t kFwdFlagPaired32k             = 1u << 23;
+static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
+              (kFwdFlagVisionClass & (kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
+              (kFwdFlagPrefillSlice & kFwdFlagPaired32k) == 0u);
 constexpr uint32_t kDraftFlagSlotDepth = 0x40000000u;
 constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
 
@@ -99,6 +108,18 @@ struct WirePrefillSlice {
     bool valid() const noexcept { return generation != 0u && cuts != 0u && ds41::prefill_slice::valid_mask(cuts); }
 };
 static_assert(sizeof(WirePrefillSlice) == 8);
+
+struct WirePaired32k {
+    int32_t chunk0_tokens = 0;
+    int32_t chunk1_tokens = 0;
+    bool valid(int total_m) const noexcept {
+        return chunk0_tokens == ds41::paired_32k::kFullChunkTokens &&
+               chunk1_tokens >= ds41::paired_32k::kMinSecondChunkTokens &&
+               chunk1_tokens <= ds41::paired_32k::kFullChunkTokens &&
+               (chunk0_tokens + chunk1_tokens == total_m);
+    }
+};
+static_assert(sizeof(WirePaired32k) == 8 && std::is_trivially_copyable<WirePaired32k>::value);
 
 using ds41::ctrl::kMaxWireForkBranches;
 using ds41::ctrl::WireForkCmd;
