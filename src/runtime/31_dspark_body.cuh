@@ -17,6 +17,84 @@ struct DsparkMtp2DemandGuard {
     DsparkMtp2DemandGuard(const DsparkMtp2DemandGuard&) = delete;
     DsparkMtp2DemandGuard& operator=(const DsparkMtp2DemandGuard&) = delete;
 };
+
+inline bool dspark_m3_aligned16(const void* ptr) noexcept {
+    return ptr != nullptr && ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u);
+}
+
+inline bool dspark_m3_aligned4(const void* ptr) noexcept {
+    return ptr != nullptr && ((reinterpret_cast<uintptr_t>(ptr) & 3u) == 0u);
+}
+
+// Shared builder used by BOTH StartupAgreement eligibility calculation AND runtime dispatch
+// so startup checks and live dispatch validate the exact same tensor/layout contract.
+inline ds41::dspark_moe_m3::DsparkMoeM3DispatchParams build_dspark_moe_m3_layer_params(
+    const ds41::runtime::DsparkLayerWeights& lw,
+    int topk,
+    int M_cur,
+    int H,
+    int sm_count,
+    bool run_shared,
+    bool env_enabled,
+    bool use_dense_fp4_or_requested,
+    bool z2b_shared_w2_active,
+    bool scratch_ptrs_valid,
+    bool dmr_armed,
+    bool dmr_sink_valid,
+    uint32_t dmr_op,
+    int dmr_M
+) noexcept {
+    const int E_mtp    = lw.experts.num_experts;
+    const int I_rank   = lw.experts.inter_per_rank;
+    const int I_shared = lw.shared_w1.rows;
+    ds41::dspark_moe_m3::DsparkMoeM3DispatchParams p{};
+    p.env_enabled                = env_enabled;
+    p.M                          = M_cur;
+    p.H                          = H;
+    p.E_mtp                      = E_mtp;
+    p.topk                       = topk;
+    p.I_rank                     = I_rank;
+    p.I_shared                   = I_shared;
+    p.sm_count                   = sm_count;
+    p.run_shared                 = run_shared;
+    p.shared_replicated          = lw.shared_replicated;
+    p.use_dense_fp4              = use_dense_fp4_or_requested;
+    p.hybrid_scales_valid        = ((lw.experts.is_hybrid_s1) == (lw.experts.d_s1_offs != nullptr)) &&
+                                   ((lw.experts.is_hybrid_s3) == (lw.experts.d_s3_offs != nullptr)) &&
+                                   ((lw.experts.is_hybrid_s2) == (lw.experts.d_s2_offs != nullptr));
+    p.z2b_shared_w2_active       = z2b_shared_w2_active;
+    p.allow_bypass_z2b_shared_w2 = lw.shared_w2.valid() && lw.shared_w2.m3_fp8_layout_valid;
+    p.gate_weight_bf16_valid     = ds41::dspark_moe_m3::gate_weight_tensor_valid(
+                                       lw.ffn_gate_weight.data, lw.ffn_gate_weight.dtype,
+                                       lw.ffn_gate_weight.ndim, lw.ffn_gate_weight.rows,
+                                       lw.ffn_gate_weight.cols, lw.ffn_gate_weight.nbytes,
+                                       E_mtp, H);
+    p.gate_bias_valid            = ds41::dspark_moe_m3::gate_bias_tensor_valid(
+                                       lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+                                       lw.ffn_gate_bias.ndim, lw.ffn_gate_bias.rows,
+                                       lw.ffn_gate_bias.cols, lw.ffn_gate_bias.nbytes,
+                                       E_mtp);
+    p.shared_weights_valid       = lw.shared_w1.valid() && lw.shared_w3.valid() && lw.shared_w2.valid() &&
+                                   lw.shared_w1.m3_fp8_layout_valid &&
+                                   lw.shared_w3.m3_fp8_layout_valid &&
+                                   lw.shared_w2.m3_fp8_layout_valid &&
+                                   (lw.shared_w1.rows == I_shared) && (lw.shared_w1.cols == H) &&
+                                   (lw.shared_w3.rows == I_shared) && (lw.shared_w3.cols == H) &&
+                                   (lw.shared_w2.rows == H) && (lw.shared_w2.cols == I_shared) &&
+                                   dspark_m3_aligned16(lw.shared_w1.weight) &&
+                                   dspark_m3_aligned16(lw.shared_w3.weight) &&
+                                   dspark_m3_aligned16(lw.shared_w2.weight);
+    p.experts_ptrs_valid         = lw.experts.m3_raw_layout_valid &&
+                                   (lw.experts.d_w1_ptrs != nullptr) && (lw.experts.d_s1_ptrs != nullptr) &&
+                                   (lw.experts.d_w3_ptrs != nullptr) && (lw.experts.d_s3_ptrs != nullptr) &&
+                                   (lw.experts.d_w2_ptrs != nullptr) && (lw.experts.d_s2_ptrs != nullptr);
+    p.scratch_ptrs_valid         = scratch_ptrs_valid;
+    p.dmr_armed                  = dmr_armed;
+    p.dmr_sink_valid             = dmr_sink_valid;
+    p.dmr_op                     = dmr_op;
+    p.dmr_M                      = dmr_M;
+    return p;
+}
 } // namespace
 
 bool Ds41Tp4Runtime::run_dspark_body_eager(
@@ -404,7 +482,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const bool run_shared = (!lw.shared_replicated) || (R == 0);
             const bool fast_ok =
                 (dsp.topk == kDsparkTopK) &&
-                (E_mtp > 0 && E_mtp <= 128) &&
+                (E_mtp >= dsp.topk && E_mtp <= 128 && (E_mtp & 7) == 0) &&
                 (I_rank == 576 || I_rank == 512) &&
                 (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
                 ((I_shared & 31) == 0) &&
@@ -430,7 +508,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 uint32_t dmr_op = 0u, dmr_flags = 0u;
                 if (comm_.direct_mr_select_op(
                         static_cast<size_t>(M_cur) * static_cast<size_t>(H),
-                        /*bf16_ag_exact=*/true, dmr_op, dmr_flags)) {
+                        /*bf16_ag_exact=*/true, dmr_op, dmr_flags) &&
+                    ds41::dspark_moe_m3::dmr_op_supported_for_m3(dmr_op)) {
                     dmr_moe_armed = true;
                     dmr_moe_use_rsag =
                         (dmr_op == static_cast<uint32_t>(ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND));
@@ -453,7 +532,52 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const bool use_z2b_sh2 =
                 (!use_p20a_dense_fp4) && run_shared && (z2b_bridge_ != nullptr) &&
                 z2b_bridge_->has_dspark_shared_w2(mtp_idx, M_cur, H, I_shared);
-            if (use_z2b_sh2) {
+
+            const bool m3_scratch_ok =
+                dspark_m3_aligned4(d_x_norm_) &&
+                dspark_m3_aligned16(d_act_fp8_) && dspark_m3_aligned16(d_act_scale_) &&
+                (d_router_raw_ != nullptr) &&
+                (d_active_exp_ != nullptr) && (d_expert_offs_ != nullptr) &&
+                (d_expert_rows_ != nullptr) && (d_pair_rw_ != nullptr) &&
+                (d_tok_to_pairs_ != nullptr) && (d_pair_slot_ != nullptr) &&
+                (d_num_active_ != nullptr) && (d_moe_work_ctr_ != nullptr) &&
+                dspark_m3_aligned16(d_shared_act_fp8_) && (d_shared_act_sc_ != nullptr) &&
+                dspark_m3_aligned16(d_moe_act_fp8_) && (d_moe_act_sc_ != nullptr) &&
+                (d_sub_out_ != nullptr);
+            // Freeze M3 off whenever dense FP4 was requested OR became ready so a late
+            // ensure_dspark_dense_fp4() retry can never diverge ranks after StartupAgreement.
+            const bool m3_dense_fp4_blocked =
+                ds41::dspark_diet_p20a::env_dspark_dense_fp4() || dspark_dense_fp4_ready_;
+            const auto m3p = build_dspark_moe_m3_layer_params(
+                lw, dsp.topk, M_cur, H, sm_count_, run_shared,
+                ds41::dspark_moe_m3::env_dspark_moe_m3_pdl(),
+                m3_dense_fp4_blocked, use_z2b_sh2, m3_scratch_ok,
+                dmr_moe_armed, w2_dmr_sink.active(),
+                static_cast<uint32_t>(w2_dmr_sink.op), w2_dmr_sink.M);
+
+            if (ds41::dspark_moe_m3::can_use_dspark_moe_m3_pdl(m3p)) {
+                const bool use_pdl = ds41::decode_fused::decode_pdl_enabled(M_cur);
+                const cudaError_t m3_err = ds41::dspark_body_opt::launch_dspark_moe_m3_pdl(
+                    d_x_norm_, d_act_fp8_, d_act_scale_,
+                    static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+                    lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+                    lw.shared_w1.weight, lw.shared_w1.scale,
+                    lw.shared_w3.weight, lw.shared_w3.scale,
+                    lw.shared_w2.weight, lw.shared_w2.scale,
+                    lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                    d_router_raw_, d_router_eids_, d_router_rw_,
+                    d_active_exp_, d_expert_offs_, d_expert_rows_,
+                    d_pair_rw_, d_tok_to_pairs_, d_pair_slot_,
+                    d_num_active_, d_moe_work_ctr_,
+                    d_shared_act_fp8_, d_shared_act_sc_,
+                    d_moe_act_fp8_, d_moe_act_sc_,
+                    d_sub_out_,
+                    M_cur, E_mtp, I_rank, H, sm_count_,
+                    use_pdl, stream_, w2_dmr_sink);
+                if (!check_cuda(m3_err, "run_dspark_moe_p15d_m3", err_out)) return false;
+            } else if (use_z2b_sh2) {
                 // Pass 27C: 0-ULP Z2B-MXFP8 DSpark `shared_w2` (no edits needed to ds41_dspark_body_opt.cuh!)
                 auto run_sh_z2b = [&](cudaStream_t st) {
                     ds41::dspark_body_opt::launch_dspark_shared_w1w3_swiglu_quant(
@@ -919,5 +1043,138 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
         aux_stream_used_ = false;
     }
     return check_cuda(cudaGetLastError(), "run_dspark_body_eager", err_out);
+}
+
+bool Ds41Tp4Runtime::dspark_moe_m3_pdl_pdl_enabled() const noexcept {
+    return ds41::decode_fused::decode_pdl_env_enabled();
+}
+
+uint32_t Ds41Tp4Runtime::dspark_moe_m3_pdl_control_flags() const noexcept {
+    return ds41::dspark_moe_m3::pack_dspark_m3_control_flags(
+        ds41::decode_fused::decode_pdl_env_enabled(),
+        env_dspark_mtp2_demand_prune() && (d_dspark_seed_pos_ != nullptr),
+        ds41::dspark_diet_p20a::env_dspark_direct_mr(),
+        ds41::dspark_diet_p20a::env_dspark_dense_fp4(),
+        dspark_dense_fp4_ready_,
+        env_dspark_body_opt(),
+        comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled(),
+        ds41::dspark_p17f::env_dspark_fast_p17f(),
+        ds41::predraft_p27d::env_dspark_c16_blk(),
+        env_tc_decode_gemv(),
+        env_prefill_attn_opt(),
+        env_batch_invariant_exact() > 0);
+}
+
+uint64_t Ds41Tp4Runtime::dspark_moe_m3_pdl_layer_geometry_digest() const noexcept {
+    const uint32_t mask = dspark_moe_m3_pdl_eligible_layer_mask();
+    if (!initialized_ || !weights_ || !weights_->has_dspark()) {
+        return ds41::dspark_moe_m3::dspark_m3_layer_geometry_digest(0u, mask, nullptr);
+    }
+    const auto& dsp = weights_->dspark();
+    const uint32_t n_layers = (dsp.num_layers > 0)
+        ? static_cast<uint32_t>((dsp.num_layers < 32) ? dsp.num_layers : 32)
+        : 0u;
+    const bool stock_scratch_ok =
+        (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr) &&
+        (d_shared_act_fp8_ != nullptr) && (d_shared_act_sc_ != nullptr);
+    ds41::dspark_moe_m3::DsparkM3LayerGeom geoms[32]{};
+    for (uint32_t m = 0; m < n_layers; ++m) {
+        const DsparkLayerWeights& lw = dsp.layers[m];
+        if (!lw.bound) continue;
+        auto pos32 = [](int v) noexcept -> uint32_t {
+            return (v > 0) ? static_cast<uint32_t>(v) : 0u;
+        };
+        const int E_mtp    = lw.experts.num_experts;
+        const int I_rank   = lw.experts.inter_per_rank;
+        const int I_shared = lw.shared_w1.rows;
+        const bool stock_fast_ok =
+            env_dspark_body_opt() &&
+            (dsp.topk == kDsparkTopK) &&
+            (E_mtp >= dsp.topk && E_mtp <= 128 && (E_mtp & 7) == 0) &&
+            (I_rank == 576 || I_rank == 512) &&
+            (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
+            ((I_shared & 31) == 0) &&
+            stock_scratch_ok;
+        const bool has_hyb =
+            lw.experts.is_hybrid_s1 || lw.experts.is_hybrid_s3 || lw.experts.is_hybrid_s2 ||
+            (lw.experts.d_s1_offs != nullptr) || (lw.experts.d_s3_offs != nullptr) || (lw.experts.d_s2_offs != nullptr);
+        geoms[m].num_experts         = pos32(E_mtp);
+        geoms[m].gate_rows           = pos32(lw.ffn_gate_weight.rows);
+        geoms[m].routed_inter_rank   = pos32(I_rank);
+        geoms[m].shared_inter_dim    = pos32(I_shared);
+        geoms[m].gate_weight_dtype   = lw.ffn_gate_weight.dtype;
+        geoms[m].gate_bias_dtype     = lw.ffn_gate_bias.dtype;
+        geoms[m].shared_replicated   = lw.shared_replicated ? 1u : 0u;
+        geoms[m].stock_fast_eligible = stock_fast_ok ? 1u : 0u;
+        geoms[m].m3_eligible         = ((mask & (1u << m)) != 0u) ? 1u : 0u;
+        geoms[m].has_hybrid_scales   = has_hyb ? 1u : 0u;
+    }
+    return ds41::dspark_moe_m3::dspark_m3_layer_geometry_digest(n_layers, mask, geoms);
+}
+
+const char* Ds41Tp4Runtime::dspark_moe_m3_pdl_ineligible_reason() const noexcept {
+    if (!initialized_ || !weights_ || !weights_->has_dspark()) return "no_dspark";
+    if (!env_dspark_body_opt()) return "body_opt_disabled";
+    if (ds41::dspark_diet_p20a::env_dspark_dense_fp4() || dspark_dense_fp4_ready_) return "dense_fp4_active";
+    const auto& dsp = weights_->dspark();
+    if (dsp.num_layers <= 0) return "zero_layers";
+    if (dsp.topk != ds41::dspark_moe_m3::kDsparkM3TopK) return "topk_mismatch";
+    const int n_layers = (dsp.num_layers < 32) ? dsp.num_layers : 32;
+    for (int m = 0; m < n_layers; ++m) {
+        const DsparkLayerWeights& lw = dsp.layers[m];
+        if (!lw.bound) continue;
+        if (lw.shared_replicated) return "shared_replicated";
+        if (lw.experts.inter_per_rank != ds41::dspark_moe_m3::kDsparkM3InterDim ||
+            lw.shared_w1.rows != ds41::dspark_moe_m3::kDsparkM3InterDim) return "inter_dim_mismatch";
+        if (((lw.experts.is_hybrid_s1) != (lw.experts.d_s1_offs != nullptr)) ||
+            ((lw.experts.is_hybrid_s3) != (lw.experts.d_s3_offs != nullptr)) ||
+            ((lw.experts.is_hybrid_s2) != (lw.experts.d_s2_offs != nullptr))) {
+            return "hybrid_scale_offs_mismatch";
+        }
+        if (!lw.experts.m3_raw_layout_valid) return "routed_layout_ineligible";
+        if (!lw.shared_w1.m3_fp8_layout_valid || !lw.shared_w3.m3_fp8_layout_valid || !lw.shared_w2.m3_fp8_layout_valid) {
+            return "shared_fp8_layout_ineligible";
+        }
+    }
+    return "scratch_or_gate_ineligible";
+}
+
+uint32_t Ds41Tp4Runtime::dspark_moe_m3_pdl_eligible_layer_mask() const noexcept {
+    if (!initialized_ || !weights_ || !weights_->has_dspark() || !env_dspark_body_opt()) {
+        return 0u;
+    }
+    const auto& dsp = weights_->dspark();
+    const int R = weights_->rank();
+    const bool m3_dense_fp4_blocked =
+        ds41::dspark_diet_p20a::env_dspark_dense_fp4() || dspark_dense_fp4_ready_;
+    const bool scratch_ok =
+        (d_dspark_mhc_split_ != nullptr) && (d_dspark_mhc_arrive_ != nullptr) && (d_dspark_dedup_ids_ != nullptr) &&
+        (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr) &&
+        dspark_m3_aligned4(d_x_norm_) &&
+        dspark_m3_aligned16(d_act_fp8_) && dspark_m3_aligned16(d_act_scale_) &&
+        (d_router_raw_ != nullptr) &&
+        (d_active_exp_ != nullptr) && (d_expert_offs_ != nullptr) &&
+        (d_expert_rows_ != nullptr) && (d_pair_rw_ != nullptr) &&
+        (d_tok_to_pairs_ != nullptr) && (d_pair_slot_ != nullptr) &&
+        (d_num_active_ != nullptr) && (d_moe_work_ctr_ != nullptr) &&
+        dspark_m3_aligned16(d_shared_act_fp8_) && (d_shared_act_sc_ != nullptr) &&
+        dspark_m3_aligned16(d_moe_act_fp8_) && (d_moe_act_sc_ != nullptr) &&
+        (d_sub_out_ != nullptr);
+    uint32_t mask = 0u;
+    const int n_layers = (dsp.num_layers < 32) ? dsp.num_layers : 32;
+    for (int m = 0; m < n_layers; ++m) {
+        const DsparkLayerWeights& lw = dsp.layers[m];
+        if (!lw.bound) continue;
+        const bool run_shared = (!lw.shared_replicated) || (R == 0);
+        const auto p = build_dspark_moe_m3_layer_params(
+            lw, dsp.topk, /*M_cur=*/1, kHiddenSize, sm_count_, run_shared,
+            /*env_enabled=*/true, m3_dense_fp4_blocked,
+            /*z2b_shared_w2_active=*/false, scratch_ok,
+            /*dmr_armed=*/false, /*dmr_sink_valid=*/false, /*dmr_op=*/0u, /*dmr_M=*/0);
+        if (ds41::dspark_moe_m3::can_use_dspark_moe_m3_pdl(p)) {
+            mask |= (1u << static_cast<uint32_t>(m));
+        }
+    }
+    return mask;
 }
 

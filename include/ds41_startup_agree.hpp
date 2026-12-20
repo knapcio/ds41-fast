@@ -97,6 +97,34 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // build of one of them must never join a v0.8.0 cluster.
 inline constexpr uint64_t kStartupProtocolRev = 16ULL;
 
+// Opt-in DS41_DSPARK_MOE_M3_PDL=1 startup agreement tag (0 when off -> v0.8.0 digest unchanged).
+// Folds requested opt-in flag, effective control flags (PDL, MTP2 demand prune, Direct-MR,
+// dense FP4 requested/effective, body opt, fast P17F, C16 short-blk), per-layer M3 eligibility
+// mask, and per-layer expert/gate geometry digest so mixed env or rank-divergent layout,
+// expert count, or collective/PDL state fails closed at boot.
+inline constexpr uint64_t dspark_moe_m3_pdl_startup_tag(
+    bool requested,
+    uint32_t control_flags = 0u,
+    uint32_t eligible_layer_mask = 0u,
+    uint64_t geometry_digest = 0ULL
+) noexcept {
+    if (!requested) {
+        return 0ULL;
+    }
+    uint64_t h = 0x44534D3350444C33ULL; // "DSM3PDL3" (raw + DTYPE_SCALE_HYB routed scales)
+    auto mix = [&](uint64_t v) noexcept {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (8 * i)) & 0xFFULL;
+            h *= 1099511628211ULL;
+        }
+    };
+    mix(1ULL);
+    mix(static_cast<uint64_t>(control_flags));
+    mix(static_cast<uint64_t>(eligible_layer_mask));
+    mix(geometry_digest);
+    return h ? h : 0x44534D3350444C33ULL;
+}
+
 inline constexpr int kStartupAgreementMaxWorldSize = 64;
 
 // Keep the TCP exchange exactly 64 bytes. World size and slots are validated

@@ -792,8 +792,11 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
     const int I_rank = lw.experts.inter_per_rank;
     const int I_shared = lw.shared_w1.rows;
 
-    // 1. Canonical Top-3 Router over 128 experts (`sqrtsoftplus + bias`, ascending-ID tie-break)
-    if (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 && ((H & 31) == 0)) {
+    // 1. Canonical Top-3 Router over routed experts (`sqrtsoftplus + bias`, ascending-ID tie-break).
+    //    `launch_linear_dense<false, 2>` requires E_mtp >= 8 and 16B-aligned BF16 weights;
+    //    smaller expert counts fall back safely to `rt_router_scores_kernel`.
+    if (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 && ((H & 31) == 0) &&
+        E_mtp >= 8 && ((reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data) & 15u) == 0u)) {
         launch_linear_dense<false, 2>(
             d_x_in, lw.ffn_gate_weight.data, lw.ffn_gate_weight.dtype, d_router_raw_,
             M_d, E_mtp, H, 1.0f, nullptr, stream_);

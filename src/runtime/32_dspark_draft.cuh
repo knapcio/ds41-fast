@@ -679,7 +679,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     // Pass 20A: Ensure MXFP4 DSpark dense weights, L2-resident INT8 Markov-256 head, and optional
     // 1-AllGather shortlist scratch are ready before CUDA Graph capture.
     const bool p20a_dense_fp4_want = ds41::dspark_diet_p20a::env_dspark_dense_fp4();
-    if (p20a_dense_fp4_want && !dspark_dense_fp4_ready_) {
+    // Freeze dense-FP4 readiness after StartupAgreement when DS41_DSPARK_MOE_M3_PDL=1
+    // so a post-boot lazy allocation retry cannot diverge FP4 vs FP8 fallback across ranks.
+    if (p20a_dense_fp4_want && !dspark_dense_fp4_ready_ && !dspark_moe_m3_pdl_requested()) {
         std::string p20a_err;
         (void)ensure_dspark_dense_fp4(&p20a_err);
     }

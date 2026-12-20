@@ -819,7 +819,31 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     // DS41_NVME_KV adds a boot vote and a command: every rank must have it, or none.
                     (ds41::nvme_kv::TierConfig::from_env().enabled ? 0x4E564B5600000001ULL : 0ULL) ^
                     // DS41_C1_MOE_PDL_REDASYNC: mid-K2 PDL + red.async C1 MoE overlap (0 when off -> unchanged digest).
-                    ds41::c1::pdl_redasync_startup_tag(eng->tp4_runtime.c1_moe_pdl_redasync_enabled());
+                    ds41::c1::pdl_redasync_startup_tag(eng->tp4_runtime.c1_moe_pdl_redasync_enabled()) ^
+                    // DS41_DSPARK_MOE_M3_PDL=1: opt-in 1-stream Dual-PDL DSpark MoE (0 when off -> v0.8.0 digest unchanged).
+                    ds41::dspark_moe_m3_pdl_startup_tag(
+                        eng->tp4_runtime.dspark_moe_m3_pdl_requested(),
+                        eng->tp4_runtime.dspark_moe_m3_pdl_control_flags(),
+                        eng->tp4_runtime.dspark_moe_m3_pdl_eligible_layer_mask(),
+                        eng->tp4_runtime.dspark_moe_m3_pdl_layer_geometry_digest());
+                if (eng->tp4_runtime.dspark_moe_m3_pdl_requested() && cfg->rank == 0u) {
+                    const uint32_t elig_mask = eng->tp4_runtime.dspark_moe_m3_pdl_eligible_layer_mask();
+                    if (elig_mask != 0u) {
+                        std::fprintf(stderr,
+                                     "[ds41_dspark_m3] rank=0 ACTIVE (DS41_DSPARK_MOE_M3_PDL=1, pdl=%d, ctrl=0x%x, eligible_layers=0x%x, geom=0x%llx)\n",
+                                     eng->tp4_runtime.dspark_moe_m3_pdl_pdl_enabled() ? 1 : 0,
+                                     eng->tp4_runtime.dspark_moe_m3_pdl_control_flags(),
+                                     elig_mask,
+                                     static_cast<unsigned long long>(eng->tp4_runtime.dspark_moe_m3_pdl_layer_geometry_digest()));
+                    } else {
+                        std::fprintf(stderr,
+                                     "[ds41_dspark_m3] rank=0 REQUESTED_INACTIVE (DS41_DSPARK_MOE_M3_PDL=1, pdl=%d, ctrl=0x%x, eligible_layers=0x0, reason=%s, geom=0x%llx)\n",
+                                     eng->tp4_runtime.dspark_moe_m3_pdl_pdl_enabled() ? 1 : 0,
+                                     eng->tp4_runtime.dspark_moe_m3_pdl_control_flags(),
+                                     eng->tp4_runtime.dspark_moe_m3_pdl_ineligible_reason(),
+                                     static_cast<unsigned long long>(eng->tp4_runtime.dspark_moe_m3_pdl_layer_geometry_digest()));
+                    }
+                }
                 local_agree.binary_digest_u64 = ds41::startup_runtime_config_digest_u64(
                     shard_engram_wkv,
                     shard_qkv,

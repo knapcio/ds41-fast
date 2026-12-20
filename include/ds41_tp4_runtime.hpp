@@ -40,6 +40,7 @@
 #include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_dspark_diet.hpp"
+#include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_dspark_svd_head.cuh"
@@ -198,6 +199,10 @@ struct Fp8WeightView {
     const uint8_t* scale  = nullptr; // [rows/32, cols/32] raw UE8M0 (decoded once if pack used SCALE_HYB)
     int            rows   = 0;
     int            cols   = 0;
+    // Bind-time structural validation: E4M3 2D weight with exact [rows/32, cols/32] scale bounds.
+    bool           fp8_block32_valid   = false;
+    // Bind-time M3 validation: structural validity + 16B weight alignment.
+    bool           m3_fp8_layout_valid = false;
 
     bool valid() const noexcept { return weight != nullptr && scale != nullptr && rows > 0 && cols > 0; }
 };
@@ -219,6 +224,7 @@ struct Mxfp4ExpertTable {
     bool             is_hybrid_s1  = false;
     bool             is_hybrid_s3  = false;
     bool             is_hybrid_s2  = false;
+    bool             m3_raw_layout_valid = false; // Bind-time verified raw MXFP4/UE8M0 layout across all experts
 
     // Pass 18C: Pre-encoded Blackwell sm_121a TMA 2D CUtensorMap descriptors (zero weight copy!).
     // Stored as opaque pointers/bytes so host-only .cpp translation units need no <cuda.h>.
@@ -1394,6 +1400,14 @@ public:
     }
     bool causal_refiner_int8() const noexcept { return causal_refiner_w_.valid && causal_refiner_w_.use_int8; }
     uint64_t dspark_override_digest_u64() const noexcept { return dspark_override_digest_u64_; }
+    bool dspark_moe_m3_pdl_requested() const noexcept {
+        return ds41::dspark_moe_m3::env_dspark_moe_m3_pdl();
+    }
+    bool dspark_moe_m3_pdl_pdl_enabled() const noexcept;
+    uint32_t dspark_moe_m3_pdl_control_flags() const noexcept;
+    uint32_t dspark_moe_m3_pdl_eligible_layer_mask() const noexcept;
+    uint64_t dspark_moe_m3_pdl_layer_geometry_digest() const noexcept;
+    const char* dspark_moe_m3_pdl_ineligible_reason() const noexcept;
     bool b2_adapter_active() const noexcept {
         return d_b2_weights_ && gumbel_top8_active() && !gumbel_top8_cfg_.hybrid_toprace;
     }

@@ -527,6 +527,11 @@ DS41_RING_HD inline constexpr bool ring_seq_reached(uint64_t observed, uint64_t 
     return static_cast<int64_t>(observed - target) >= 0;
 }
 
+// Wraparound-safe strict 64-bit sequence ordering: true iff `a > b` in modular 2^64 order.
+DS41_RING_HD inline constexpr bool ring_seq_gt(uint64_t a, uint64_t b) noexcept {
+    return static_cast<int64_t>(a - b) > 0;
+}
+
 // Wraparound-safe 3-slot mapping relative to `initial_seq`:
 // produces strict 0, 1, 2, 0, 1, 2, ... cadence even across UINT64_MAX -> 0 -> 1!
 DS41_RING_HD inline constexpr uint32_t ring_slot_index(uint64_t seq, uint64_t initial_seq = 0ull) noexcept {
@@ -2151,6 +2156,25 @@ __device__ __forceinline__ void ds41_st_rel_gpu_u64(uint64_t* p, uint64_t v) {
 #endif
 }
 
+__device__ __forceinline__ uint32_t ds41_ld_acq_gpu_u32(const uint32_t* p) {
+    uint32_t v = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#else
+    v = *reinterpret_cast<const volatile uint32_t*>(p);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ void ds41_st_rel_gpu_u32(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    __threadfence();
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+#endif
+}
+
 __device__ __forceinline__ bool ds41_ring_slot_uses_direct_peer_flags_hbm(
     const GpuRingDevState* __restrict__ ds,
     uint32_t sidx,
@@ -2199,6 +2223,10 @@ __device__ __forceinline__ bool ds41_ring_slot_uses_direct_peer_flags_hbm(
     }
 }
 
+#ifdef DS41_RING_TEST_POLL_HOOK
+static __device__ uint64_t* ds41_ring_test_poll_entered_ptr = nullptr;
+#endif
+
 // Warp-0 parallel Direct-MR send-credit wait (lanes 0 & 1 issue `send_done_seq` and `fault`
 // `ld.acquire.sys` in parallel in ONE NVLink-C2C RTT!). Must be called by all 32 lanes of warp 0.
 __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
@@ -2243,6 +2271,11 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
         if (__ballot_sync(0xFFFFFFFFu, my_ready != 0) == 0xFFFFFFFFu) {
             return true;
         }
+#ifdef DS41_RING_TEST_POLL_HOOK
+        if (lane == 0u && spins == 0u && ds41_ring_test_poll_entered_ptr != nullptr) {
+            ds41_st_rel_sys_u64(ds41_ring_test_poll_entered_ptr, next_seq);
+        }
+#endif
         if (++spins >= max_spin_iters) {
             if (lane == 0u) {
                 atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), static_cast<unsigned int>(kRingStatusTimeout));
@@ -2269,15 +2302,31 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
     const unsigned lane = threadIdx.x & 31u;
     int fast_state = 0; // 0 = need check, 1 = fast ok, -1 = fault, 2 = elected winner, 3 = follower
     if (lane == 0u) {
-        if (!ctrl || !ds || ds->fault_cached != 0u) {
+        if (!ctrl || !ds || ds41_ld_acq_gpu_u32(&ds->fault_cached) != 0u) {
             fast_state = -1;
         } else if (ring_seq_reached(ds41_ld_acq_gpu_u64(&ds->direct_mr_credit_seq), next_seq)) {
-            fast_state = 1;
+            // Re-check fault_cached AFTER acquiring direct_mr_credit_seq so a racing CTA
+            // cannot mistake a failed credit publication (fault_cached=1 before st.release)
+            // for a valid credit grant.
+            fast_state = (ds41_ld_acq_gpu_u32(&ds->fault_cached) == 0u) ? 1 : -1;
         } else {
-            const uint64_t prev_claim = static_cast<uint64_t>(atomicMax(
-                reinterpret_cast<unsigned long long*>(&ds->direct_mr_credit_claim),
-                static_cast<unsigned long long>(next_seq)));
-            fast_state = (prev_claim < next_seq) ? 2 : 3;
+            // Wraparound-safe CAS election across UINT64_MAX -> 0 rollover.
+            bool won_election = false;
+            unsigned long long* claim_ptr =
+                reinterpret_cast<unsigned long long*>(&ds->direct_mr_credit_claim);
+            uint64_t cur_claim = ds41_ld_acq_gpu_u64(&ds->direct_mr_credit_claim);
+            while (ring_seq_gt(next_seq, cur_claim)) {
+                const uint64_t observed = static_cast<uint64_t>(atomicCAS(
+                    claim_ptr,
+                    static_cast<unsigned long long>(cur_claim),
+                    static_cast<unsigned long long>(next_seq)));
+                if (observed == cur_claim) {
+                    won_election = true;
+                    break;
+                }
+                cur_claim = observed;
+            }
+            fast_state = won_election ? 2 : 3;
         }
     }
     fast_state = __shfl_sync(0xFFFFFFFFu, fast_state, 0);
@@ -2292,7 +2341,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
             if (ok) {
                 ds41_st_rel_gpu_u64(&ds->direct_mr_credit_seq, next_seq);
             } else {
-                ds->fault_cached = 1u;
+                ds41_st_rel_gpu_u32(&ds->fault_cached, 1u);
                 __threadfence();
                 ds41_st_rel_gpu_u64(&ds->direct_mr_credit_seq, next_seq);
             }
@@ -2305,13 +2354,13 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
     if (lane == 0u) {
         uint32_t backoff = 16u;
         while (!ring_seq_reached(ds41_ld_acq_gpu_u64(&ds->direct_mr_credit_seq), next_seq)) {
-            if (ds->fault_cached != 0u) break;
+            if (ds41_ld_acq_gpu_u32(&ds->fault_cached) != 0u) break;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
             __nanosleep(backoff);
             if (backoff < 256u) backoff <<= 1;
 #endif
         }
-        ok_i = (ds->fault_cached == 0u) ? 1 : 0;
+        ok_i = (ds41_ld_acq_gpu_u32(&ds->fault_cached) == 0u) ? 1 : 0;
     }
     return __shfl_sync(0xFFFFFFFFu, ok_i, 0) != 0;
 }
