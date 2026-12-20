@@ -31,6 +31,8 @@ from unittest.mock import patch
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 BENCH_SCRIPT = os.path.join(TOOLS_DIR, "bench_full_suite.py")
 CAL_SCRIPT = os.path.join(TOOLS_DIR, "calibrate_dspark_proposal.py")
+SCAN_SCRIPT = os.path.join(TOOLS_DIR, "scan_sm121_binary.py")
+CSUF_SCRIPT = os.path.join(TOOLS_DIR, "build_corpus_suffix_p28b.py")
 MODEL_ID = "deepseek-v4.1-flash-1214"
 
 
@@ -49,6 +51,7 @@ class MockEngineState:
         self.prefix_cache_misses = 0
         self.active_slots = 0
         self.kv_used_tokens = 0
+        self.aborted_streams = 0
         self.seen_prefixes: Set[str] = set()
 
     def prometheus_text(self) -> str:
@@ -264,7 +267,10 @@ def make_handler(state: MockEngineState):
                         "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                     })
 
-                per_chunk_sleep = 0.004 if max_tokens >= 500 else 0.0005
+                if "[COLD-SALT:abort_storm_" in user_prompt:
+                    per_chunk_sleep = 0.09
+                else:
+                    per_chunk_sleep = 0.004 if max_tokens >= 500 else 0.0005
                 for ev in events:
                     chunk = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
                     self.wfile.write(chunk)
@@ -307,6 +313,8 @@ def make_handler(state: MockEngineState):
                     state.sam_accepted_total += sam_acc
             except (BrokenPipeError, ConnectionResetError, OSError):
                 # Simulated client disconnect mid-stream: exit cleanly so finally decrements active_slots.
+                with state.lock:
+                    state.aborted_streams += 1
                 return
             finally:
                 with state.lock:
@@ -561,17 +569,373 @@ def test_calibrate_dry_run_and_live_eval(srv: MockServerContext, tmpdir: str) ->
     print("[PASS] test_calibrate_dry_run_and_live_eval (dry-run + 2-point live-eval ledger ranked)")
 
 
+def test_bench_abort_storm_and_rdma_all4(srv: MockServerContext, tmpdir: str) -> None:
+    if TOOLS_DIR not in sys.path:
+        sys.path.insert(0, TOOLS_DIR)
+    import bench_full_suite as bfs
+
+    # 1. RDMA all4 counter diffing (no label collision across 4 counters on the same port)
+    c4 = bfs.resolve_rdma_counter_names("all4")
+    assert c4 == (
+        "rx_icrc_encapsulated",
+        "packet_seq_err",
+        "rnr_nak_retry_err",
+        "out_of_sequence",
+    )
+    base = "/sys/class/infiniband/rocep1s0f0/ports/1/hw_counters"
+    before = {"spark-01": {f"{base}/{c}": 0 for c in c4}}
+    after_ok = {"spark-01": {f"{base}/{c}": 0 for c in c4}}
+    rep_ok = bfs.diff_rdma_counters(before, after_ok, [], [], counter_names=c4)
+    assert rep_ok["pass"] is True
+    assert rep_ok["counters_found"] == 4
+    assert len(rep_ok["per_host"]["spark-01"]) == 4
+    assert "rocep1s0f0:p1/rnr_nak_retry_err" in rep_ok["per_host"]["spark-01"]
+
+    after_bad = dict(after_ok["spark-01"])
+    after_bad[f"{base}/rnr_nak_retry_err"] = 2
+    rep_bad = bfs.diff_rdma_counters(before, {"spark-01": after_bad}, [], [], counter_names=c4)
+    assert rep_bad["pass"] is False
+    assert rep_bad["total_delta"] == 2
+    assert rep_bad["per_counter_delta"]["rnr_nak_retry_err"] == 2
+
+    # Missing requested counters MUST fail closed (P1-5 regression)
+    only_one = {"spark-01": {f"{base}/packet_seq_err": 0}}
+    rep_missing = bfs.diff_rdma_counters(only_one, only_one, [], [], counter_names=c4)
+    assert rep_missing["pass"] is False, rep_missing
+    assert len(rep_missing["missing_counters"]) == 3, rep_missing
+    assert rep_missing["per_counter_delta"]["rnr_nak_retry_err"] is None
+
+    # Single-counter legacy label stays exact (no '/packet_seq_err' suffix)
+    c1 = bfs.resolve_rdma_counter_names("packet_seq_err")
+    b1 = {"spark-01": {f"{base}/packet_seq_err": 5}}
+    rep1 = bfs.diff_rdma_counters(b1, b1, [], [], counter_names=c1)
+    assert rep1["pass"] is True
+    assert "rocep1s0f0:p1" in rep1["per_host"]["spark-01"]
+
+    # Invalid/malformed remote path & non-numeric port MUST fail closed
+    bad_path = {"spark-01": {"/tmp/not_a_counter": 0}}
+    assert bfs.diff_rdma_counters(bad_path, bad_path, [], [], counter_names=c1)["pass"] is False
+    bad_port = {"spark-01": {"/sys/class/infiniband/rocep1s0f0/ports/abc/hw_counters/packet_seq_err": 0}}
+    assert bfs.diff_rdma_counters(bad_port, bad_port, [], [], counter_names=c1)["pass"] is False
+
+    # Port missing all 4 counters MUST surface as an error from read_rdma_hw_counters (P1 regression)
+    fake_ssh_proc = subprocess.CompletedProcess(
+        args=["ssh"],
+        returncode=0,
+        stdout=(
+            f"{base}/rx_icrc_encapsulated=0\n"
+            f"{base}/packet_seq_err=0\n"
+            f"{base}/rnr_nak_retry_err=0\n"
+            f"{base}/out_of_sequence=0\n"
+            "MISSING:/sys/class/infiniband/rocep1s0f1/ports/1/hw_counters/rx_icrc_encapsulated\n"
+        ),
+        stderr="",
+    )
+    with patch.object(subprocess, "run", return_value=fake_ssh_proc):
+        rd_map, rd_errs = bfs.read_rdma_hw_counters(["spark-01"], counter_names=c4)
+    assert len(rd_errs) == 1 and "rocep1s0f1" in rd_errs[0], (rd_map, rd_errs)
+    assert bfs.diff_rdma_counters(rd_map, rd_map, rd_errs, rd_errs, counter_names=c4)["pass"] is False
+
+    # 2. Live raw-TCP abort storm -> C=4 recovery + negative HTTP 413 test (when real TCP loopback is active)
+    if srv._thread is not None:
+        aborts_before = srv.state.aborted_streams
+        out_json = os.path.join(tmpdir, "qualify_abort_storm.json")
+        proc = srv.run_cmd([
+            sys.executable, BENCH_SCRIPT,
+            "--url", srv.url,
+            "--mode", "qualify",
+            "--check-abort-storm",
+            "--abort-storm-count", "4",
+            "--abort-storm-prompt-tokens", "512",
+            "--abort-storm-recovery-c", "4",
+            "--output-json", out_json,
+        ])
+        with open(out_json, "r", encoding="utf-8") as fh:
+            rec = json.load(fh)
+        ab = rec["qualification"]["gates"]["hard_abort_storm_recovery"]
+        assert rec["qualification"]["overall_pass"] is True, rec
+        assert ab["pass"] is True, ab
+        assert ab["aborted_mid_flight"] == 4, ab
+        assert ab["rejected"] == 0 and ab["completed_before_abort"] == 0, ab
+        assert ab["recovery_ok"] == 4, ab
+        assert ab["slots_after_recovery"] == 0 and ab["idle_settled"] is True, ab
+        assert srv.state.aborted_streams - aborts_before >= 4, (
+            f"Expected real mid-stream disconnects, got {srv.state.aborted_streams - aborts_before}"
+        )
+        assert "Raw-TCP Hard-Abort Storm -> C=4 Recovery" in proc.stdout
+
+        # Negative P1-1 regression: HTTP 413 rejection MUST fail hard_abort_raw_tcp!
+        class Reject413Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                if n > 0:
+                    self.rfile.read(n)
+                body = b'{"error":"payload too large"}'
+                self.send_response(413)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        rej_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Reject413Handler)
+        rej_th = threading.Thread(target=rej_srv.serve_forever, daemon=True)
+        rej_th.start()
+        try:
+            rej_client = bfs.OpenAIClient(f"http://127.0.0.1:{rej_srv.server_address[1]}")
+            outcome, detail = rej_client.hard_abort_raw_tcp(MODEL_ID, "short", max_tokens=64, dwell_s=0.1)
+            assert outcome == "rejected" and detail and "413" in detail, (outcome, detail)
+        finally:
+            rej_srv.shutdown()
+            rej_srv.server_close()
+            rej_th.join(timeout=5.0)
+        print("[PASS] test_bench_abort_storm_and_rdma_all4 (4-counter RoCE + raw-TCP abort storm recovery + 413 reject)")
+    else:
+        print("[PASS] test_bench_abort_storm_and_rdma_all4 (4-counter RoCE passed; [SKIP] raw-TCP storm: loopback unavailable)")
+
+
+def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
+    if TOOLS_DIR not in sys.path:
+        sys.path.insert(0, TOOLS_DIR)
+    import ast
+    import scan_sm121_binary as scan_mod
+    import build_corpus_suffix_p28b as csuf_mod
+    import stat
+    import struct
+    import types
+
+    # 1. scan_sm121_binary architecture parsing (P1-3 + P2-5 regressions)
+    ok, _, has_c, has_p = scan_mod.check_elf_ptx_listings(
+        "ELF file    1: libds41_fast.1.sm_121a.cubin\n", "", require_sm121a_cubin=True
+    )
+    assert ok and has_c and not has_p
+    bad_ok, _, _, _ = scan_mod.check_elf_ptx_listings(
+        "ELF file    1: bad.1.sm_120a.cubin\n", ""
+    )
+    assert not bad_ok
+    # Filename prefix sm_121a with terminal sm_120a MUST be rejected!
+    spoof_ok, _, _, _ = scan_mod.check_elf_ptx_listings(
+        "ELF file    1: sm_121a.1.sm_120a.cubin\n", "", require_sm121a_cubin=True
+    )
+    assert not spoof_ok
+    # Family-compatible sm_120f / sm_121f PTX accepted; sm_120a PTX rejected
+    assert scan_mod.check_elf_ptx_listings("", "PTX file    1: k.1.sm_120f.ptx\n")[0]
+    assert scan_mod.check_elf_ptx_listings("", "PTX file    1: k.1.sm_121f.ptx\n")[0]
+    assert not scan_mod.check_elf_ptx_listings("", "PTX file    1: k.1.sm_120a.ptx\n")[0]
+
+    # 2. SASS & PTX scanners (P1-2, P1-4, P2-6 regressions)
+    sass_clean = (
+        "Function : my_kernel\n"
+        "  /* multiline comment\n"
+        "     LDG.E.256 R4, [R2.64] ;\n"
+        "  */\n"
+        "  /*0010*/ LDG.E.128 R4, [R2.64] ; // avoid LDG.E.256\n"
+    )
+    s_ok, s_err, s_hits = scan_mod.scan_sass_text(sass_clean)
+    assert s_ok and s_err is None and s_hits == []
+    # Empty SASS, header-only SASS, and bare ';' MUST fail closed!
+    assert not scan_mod.scan_sass_text("")[0]
+    assert not scan_mod.scan_sass_text("Function : k\n")[0]
+    assert not scan_mod.scan_sass_text("Function : k\n/*0000*/ ;\n")[0]
+    sass_bad = "Function : bad_kernel\n  /*0020*/ LDG.E.256 R4, [R2.64] ;\n"
+    s_ok2, _, s_hits2 = scan_mod.scan_sass_text(sass_bad)
+    assert not s_ok2 and len(s_hits2) == 1 and s_hits2[0][1] == "bad_kernel"
+
+    ptx_hdr = ".version 8.8\n.target sm_121a\n.address_size 64\n"
+    ptx_clean = (
+        ptx_hdr
+        + "/* multiline comment:\n   ld.global.v8.u32 {r0,r1,r2,r3,r4,r5,r6,r7}, [rd];\n*/\n"
+        + "// ld.global.v4.f64 is banned\n"
+        + "ld.global.v4.u32 {%r0,%r1,%r2,%r3}, [%rd0];\n"
+    )
+    assert scan_mod.scan_ptx_text(ptx_clean)[0]
+    assert scan_mod.scan_ptx_text(ptx_hdr + ".visible .entry k() { ret; }\n")[0]
+    assert not scan_mod.scan_ptx_text("")[0]
+    assert not scan_mod.scan_ptx_text(".version 8.8\n")[0]
+    assert not scan_mod.scan_ptx_text(".version 8.8\n.target sm_121a\n")[0]
+    assert not scan_mod.scan_ptx_text(ptx_hdr)[0]
+    for bad_op in (
+        "ld.global.v8.u32 {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7}, [%rd0];",
+        "st.global.v8.b32 [%rd0], {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7};",
+        "ld.global.v8.s32 {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7}, [%rd0];",
+        "st.global.v8.f32 [%rd0], {%f0,%f1,%f2,%f3,%f4,%f5,%f6,%f7};",
+        "ld.global.nc.L2::evict_first.v4.f64 {%fd0,%fd1,%fd2,%fd3}, [%rd0];",
+        "st.global.v4.u64 [%rd0], {%rd1,%rd2,%rd3,%rd4};",
+        "ld.global.v4.b64 {%rd1,%rd2,%rd3,%rd4}, [%rd0];",
+        "@p st.global.v4.s64 [%rd0], {%rd1,%rd2,%rd3,%rd4};",
+    ):
+        p_ok, _, p_hits = scan_mod.scan_ptx_text(ptx_hdr + bad_op + "\n")
+        assert not p_ok and len(p_hits) == 1, bad_op
+
+    ptx_dir = os.path.join(tmpdir, "keep_ptx")
+    os.makedirs(ptx_dir, exist_ok=True)
+    ok_empty, _, _ = scan_mod.scan_ptx_dir(scan_mod.Path(ptx_dir))
+    assert not ok_empty
+    with open(os.path.join(ptx_dir, "ok.ptx"), "w", encoding="utf-8") as fh:
+        fh.write(ptx_clean)
+    res_cli = subprocess.run(
+        [sys.executable, SCAN_SCRIPT, "--ptx-dir", ptx_dir],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_cli.returncode == 0, res_cli.stdout + res_cli.stderr
+    # P2-7: --require-sm121a-cubin rejected on PTX-only invocation
+    res_incompat = subprocess.run(
+        [sys.executable, SCAN_SCRIPT, "--require-sm121a-cubin", "--ptx-dir", ptx_dir],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_incompat.returncode == 2
+    with open(os.path.join(ptx_dir, "bad.ptx"), "w", encoding="utf-8") as fh:
+        fh.write(ptx_hdr + "ld.global.nc.L2::evict_first.v4.f64 {%fd0,%fd1,%fd2,%fd3}, [%rd0];\n")
+    res_bad = subprocess.run(
+        [sys.executable, SCAN_SCRIPT, "--ptx-dir", ptx_dir],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_bad.returncode == 1
+
+    # Fake cuobjdump CLI test (P1-2 regression: empty SASS & nonzero exit with no-device-code phrase MUST fail!)
+    fake_bin = os.path.join(tmpdir, "fake.so")
+    open(fake_bin, "wb").write(b"\x7fELF")
+    fake_cuobjdump = os.path.join(tmpdir, "fake_cuobjdump.py")
+    with open(fake_cuobjdump, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "mode = os.environ['FAKE_CUOBJ_MODE']\n"
+            "if '--list-elf' in sys.argv:\n"
+            "    print('ELF file    1: libds41_fast.1.sm_121a.cubin')\n"
+            "    sys.exit(0)\n"
+            "if '--list-ptx' in sys.argv:\n"
+            "    sys.stderr.write('cuobjdump info    : File does not contain device code\\n')\n"
+            "    sys.exit(0)\n"
+            "if '-sass' in sys.argv:\n"
+            "    if mode == 'ok':\n"
+            "        print('Function : k1\\n  /*0000*/ LDG.E.128 R4, [R2.64] ;')\n"
+            "        sys.exit(0)\n"
+            "    if mode == 'empty_sass':\n"
+            "        sys.exit(0)\n"
+            "    if mode == 'masked_fail':\n"
+            "        print('Function : k1\\n  /*0000*/ LDG.E.256 R4, [R2.64] ;')\n"
+            "        sys.stderr.write('does not contain device code\\n')\n"
+            "        sys.exit(1)\n"
+        )
+    os.chmod(fake_cuobjdump, os.stat(fake_cuobjdump).st_mode | stat.S_IXUSR)
+    for mode, expected_rc in (("ok", 0), ("empty_sass", 1), ("masked_fail", 1)):
+        env = dict(os.environ, FAKE_CUOBJ_MODE=mode)
+        r = subprocess.run(
+            [sys.executable, SCAN_SCRIPT, "--cuobjdump", fake_cuobjdump, "--require-sm121a-cubin", fake_bin],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        assert r.returncode == expected_rc, (mode, r.returncode, r.stdout, r.stderr)
+
+    # 3. build_corpus_suffix_p28b --pack-rank0 extraction + validations (P2-8 regressions)
+    pack_path = os.path.join(tmpdir, "rank0.ds41")
+    fake_sha = bytes(range(1, 33))
+    hdr = struct.pack("<8sIIIIQQQQ", b"DS41PACK", 1, 0, 4, 0, 0, 112, 112, 112) + fake_sha + (b"\x00" * 24)
+    assert len(hdr) == 112
+    with open(pack_path, "wb") as fh:
+        fh.write(hdr)
+    assert csuf_mod.extract_pack_checkpoint_sha256(csuf_mod.Path(pack_path)) == fake_sha
+
+    # Reject rank != 0 and truncated pack
+    rank1_path = os.path.join(tmpdir, "rank1.ds41")
+    hdr_r1 = struct.pack("<8sIIIIQQQQ", b"DS41PACK", 1, 1, 4, 0, 0, 112, 112, 112) + fake_sha + (b"\x00" * 24)
+    open(rank1_path, "wb").write(hdr_r1)
+    try:
+        csuf_mod.extract_pack_checkpoint_sha256(csuf_mod.Path(rank1_path))
+        raise AssertionError("expected ValueError for rank=1")
+    except ValueError:
+        pass
+    trunc_path = os.path.join(tmpdir, "trunc.ds41")
+    hdr_tr = struct.pack("<8sIIIIQQQQ", b"DS41PACK", 1, 0, 4, 0, 0, 112, 65536, 65536) + fake_sha + (b"\x00" * 24)
+    open(trunc_path, "wb").write(hdr_tr)
+    try:
+        csuf_mod.extract_pack_checkpoint_sha256(csuf_mod.Path(trunc_path))
+        raise AssertionError("expected ValueError for truncated pack")
+    except ValueError:
+        pass
+
+    jsonl_path = os.path.join(tmpdir, "docs.jsonl")
+    with open(jsonl_path, "w", encoding="utf-8") as fh:
+        for _ in range(4):
+            fh.write(json.dumps({"tokens": [10, 20, 30, 40, 50, 60, 70]}) + "\n")
+    csuf_out = os.path.join(tmpdir, "out.csuf")
+    r_pack = subprocess.run(
+        [sys.executable, CSUF_SCRIPT, "--input", jsonl_path, "--output", csuf_out, "--pack-rank0", pack_path],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_pack.returncode == 0, r_pack.stderr
+    blob = open(csuf_out, "rb").read()
+    assert blob[56:88] == fake_sha
+
+    # Reject empty explicit SHA & output==pack collision
+    r_empty_sha = subprocess.run(
+        [sys.executable, CSUF_SCRIPT, "--input", jsonl_path, "--output", csuf_out, "--checkpoint-sha256", ""],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_empty_sha.returncode == 2
+    r_collide = subprocess.run(
+        [sys.executable, CSUF_SCRIPT, "--input", jsonl_path, "--output", pack_path, "--pack-rank0", pack_path],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_collide.returncode == 2
+
+    r_warn = subprocess.run(
+        [sys.executable, CSUF_SCRIPT, "--input", jsonl_path, "--output", csuf_out, "--tokenizer-sha256", fake_sha.hex()],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_warn.returncode == 0, r_warn.stderr
+    assert "WARNING: --tokenizer-sha256" in r_warn.stderr
+    assert "--pack-rank0" in r_warn.stderr
+
+    # 4. golden_teacher_1214._load_compatible_tokenizer (P2-9 regressions, stdlib-safe AST load)
+    gt_src = open(os.path.join(TOOLS_DIR, "golden_teacher_1214.py"), "r", encoding="utf-8").read()
+    gt_tree = ast.parse(gt_src)
+    fn_nodes = [
+        node for node in gt_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_load_compatible_tokenizer"
+    ]
+    assert len(fn_nodes) == 1
+    ns: Dict[str, Any] = {"Any": Any}
+    exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), "golden_teacher_1214.py", "exec"), ns)
+    load_compat_tok = ns["_load_compatible_tokenizer"]
+
+    for bad_ver, vocab_attr in (("1.0.0", lambda: 10), ("v1.0", lambda: 10), ("0.21.0", None)):
+        fake_tok_mod = types.ModuleType("tokenizers")
+        fake_tok_mod.__version__ = bad_ver
+        class _FakeTokenizer:
+            get_vocab_size = staticmethod(vocab_attr) if callable(vocab_attr) else vocab_attr
+            decode = staticmethod(lambda ids, skip_special_tokens=False: "")
+            encode = staticmethod(lambda s: types.SimpleNamespace(ids=[]))
+            id_to_token = staticmethod(lambda i: "")
+            @classmethod
+            def from_file(cls, p: str) -> "_FakeTokenizer":
+                return cls()
+        fake_tok_mod.Tokenizer = _FakeTokenizer
+        with patch.dict(sys.modules, {"tokenizers": fake_tok_mod}):
+            try:
+                load_compat_tok("dummy.json")
+                raise AssertionError(f"expected RuntimeError for version={bad_ver}, vocab_attr={vocab_attr}")
+            except RuntimeError as exc:
+                assert "tokenizers<1" in str(exc), str(exc)
+
+    print("[PASS] test_scan_sm121_and_csuf_pack_sha (sm_121a/SASS/PTX guard + Pass 28B --pack-rank0 + tokenizers<1)")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ds41_tools_test_") as tmpdir:
         with MockServerContext(force_nondet=False) as srv:
             test_bench_quick(srv, tmpdir)
             test_bench_concurrencies(srv, tmpdir)
             test_bench_qualify_pass(srv, tmpdir)
+            test_bench_abort_storm_and_rdma_all4(srv, tmpdir)
             test_calibrate_dry_run_and_live_eval(srv, tmpdir)
             assert srv.state.active_slots == 0, f"Leaked active_slots={srv.state.active_slots}"
         test_bench_qualify_catches_nondeterminism(tmpdir)
+        test_scan_sm121_and_csuf_pack_sha(tmpdir)
 
-    print("\nALL OFFLINE TOOL TESTS PASSED (5/5 suites, 0 leaked slots)!")
+    print("\nALL OFFLINE TOOL TESTS PASSED (7/7 suites, 0 leaked slots)!")
     return 0
 
 

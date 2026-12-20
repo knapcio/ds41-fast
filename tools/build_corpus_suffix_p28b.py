@@ -33,6 +33,54 @@ MAX_NODES_HARD = 80000
 HEADER_BYTES = 96
 NODE_BYTES = 24
 MAX_FILE_BYTES = 2 * 1024 * 1024  # Strict < 2 MiB cap
+PACK_MAGIC = b"DS41PACK"
+PACK_VERSION = 1
+PACK_HEADER_BYTES = 112
+PACK_CHECKPOINT_SHA256_OFFSET = 56
+PACK_CHECKPOINT_SHA256_LEN = 32
+
+
+def extract_pack_checkpoint_sha256(pack_path: Path) -> bytes:
+    """Read PackHeader.checkpoint_sha256 (bytes [56, 88)) from a rank0.ds41 pack file."""
+    file_size = pack_path.stat().st_size
+    if file_size < PACK_HEADER_BYTES:
+        raise ValueError(
+            f"Pack file '{pack_path}' is too small ({file_size} B < {PACK_HEADER_BYTES} B PackHeader)"
+        )
+    with pack_path.open("rb") as fh:
+        hdr = fh.read(PACK_HEADER_BYTES)
+    if len(hdr) < PACK_HEADER_BYTES:
+        raise ValueError(
+            f"Pack file '{pack_path}' is too small ({len(hdr)} B < {PACK_HEADER_BYTES} B PackHeader)"
+        )
+    magic, version, rank, world_size, _flags, _num_tensors, _table_off, _data_off, total_bytes = (
+        struct.unpack_from("<8sIIIIQQQQ", hdr, 0)
+    )
+    if magic != PACK_MAGIC:
+        raise ValueError(
+            f"Pack file '{pack_path}' has invalid magic {magic!r} (expected {PACK_MAGIC!r})"
+        )
+    if version != PACK_VERSION:
+        raise ValueError(
+            f"Pack file '{pack_path}' has unsupported version {version} (expected {PACK_VERSION})"
+        )
+    if rank != 0:
+        raise ValueError(
+            f"Pack file '{pack_path}' has rank={rank} (expected rank=0 for --pack-rank0)"
+        )
+    if world_size == 0:
+        raise ValueError(
+            f"Pack file '{pack_path}' has invalid world_size=0"
+        )
+    if total_bytes < PACK_HEADER_BYTES:
+        raise ValueError(
+            f"Pack file '{pack_path}' has invalid total_file_bytes={total_bytes} (< {PACK_HEADER_BYTES} B)"
+        )
+    if file_size < total_bytes:
+        raise ValueError(
+            f"Pack file '{pack_path}' appears truncated ({file_size} B < header total_file_bytes={total_bytes} B)"
+        )
+    return hdr[PACK_CHECKPOINT_SHA256_OFFSET : PACK_CHECKPOINT_SHA256_OFFSET + PACK_CHECKPOINT_SHA256_LEN]
 
 
 def fnv1a_64(data: bytes) -> int:
@@ -655,16 +703,81 @@ def main() -> int:
     ap.add_argument("--min-docs", type=int, default=1, help="Min distinct doc/episode support for depth>=3 (default 1).")
     ap.add_argument("--max-nodes", type=int, default=MAX_NODES_HARD, help="Hard node cap (<= 80000 for < 2 MiB).")
     ap.add_argument("--vocab-size", type=int, default=0, help="Optional vocab size bound (0 = auto/agnostic).")
-    ap.add_argument("--tokenizer-sha256", default="", help="Optional 64-char hex tokenizer SHA-256.")
+    ap.add_argument(
+        "--pack-rank0",
+        default=None,
+        help=(
+            "Path to rank0.ds41 pack file; extracts PackHeader.checkpoint_sha256 "
+            "(bytes [56, 88)) directly, matching the runtime check in ds41_engine."
+        ),
+    )
+    ap.add_argument(
+        "--checkpoint-sha256",
+        default=None,
+        help="Optional 64-char hex checkpoint SHA-256 (bytes [56, 88) of rank0.ds41).",
+    )
+    ap.add_argument(
+        "--tokenizer-sha256",
+        default=None,
+        help=(
+            "Deprecated alias for --checkpoint-sha256. NOTE: ds41_engine validates this field "
+            "against rank0.ds41 checkpoint_sha256 (bytes [56, 88)), NOT sha256(tokenizer.json)."
+        ),
+    )
     ap.add_argument("--cv-eval", action="store_true", help="Run strict K-fold prompt/doc-grouped CV.")
     ap.add_argument("--folds", type=int, default=5, help="Number of CV folds (default 5).")
     args = ap.parse_args()
 
+    sha_sources = sum(
+        1 for v in (args.pack_rank0, args.checkpoint_sha256, args.tokenizer_sha256) if v is not None
+    )
+    if sha_sources > 1:
+        ap.error("Specify at most one of --pack-rank0, --checkpoint-sha256, or --tokenizer-sha256")
+
     tok_sha = b"\x00" * 32
-    if args.tokenizer_sha256:
-        tok_sha = bytes.fromhex(args.tokenizer_sha256.strip())
+    pack_path: Optional[Path] = None
+    if args.pack_rank0 is not None:
+        if not args.pack_rank0.strip():
+            ap.error("--pack-rank0 cannot be empty")
+        pack_path = Path(args.pack_rank0)
+        if not pack_path.is_file():
+            raise FileNotFoundError(f"Pack file not found: {pack_path}")
+        tok_sha = extract_pack_checkpoint_sha256(pack_path)
+        if not any(b != 0 for b in tok_sha):
+            print(
+                f"[build_corpus_suffix_p28b] WARNING: '{pack_path}' has an all-zero checkpoint_sha256; "
+                "writing SHA-agnostic DS41CSUF header.",
+                file=sys.stderr,
+            )
+    elif args.checkpoint_sha256 is not None:
+        hex_str = args.checkpoint_sha256.strip()
+        if not hex_str:
+            ap.error("--checkpoint-sha256 cannot be empty (omit flag for SHA-agnostic header)")
+        tok_sha = bytes.fromhex(hex_str)
+        if len(tok_sha) != 32:
+            raise ValueError("--checkpoint-sha256 must decode to exactly 32 bytes")
+    elif args.tokenizer_sha256 is not None:
+        hex_str = args.tokenizer_sha256.strip()
+        if not hex_str:
+            ap.error("--tokenizer-sha256 cannot be empty (omit flag for SHA-agnostic header)")
+        print(
+            "[build_corpus_suffix_p28b] WARNING: --tokenizer-sha256 is a legacy alias for the "
+            "32-byte checkpoint_sha256 in rank0.ds41 bytes [56, 88), NOT sha256(tokenizer.json). "
+            "Passing sha256(tokenizer.json) causes ds41_engine to fail-closed with an empty tree! "
+            "Prefer --pack-rank0 <path/to/rank0.ds41> or --checkpoint-sha256 <hex>.",
+            file=sys.stderr,
+        )
+        tok_sha = bytes.fromhex(hex_str)
         if len(tok_sha) != 32:
             raise ValueError("--tokenizer-sha256 must decode to exactly 32 bytes")
+
+    if args.output:
+        out_resolved = Path(args.output).resolve()
+        if pack_path is not None and out_resolved == pack_path.resolve():
+            ap.error("--output cannot overwrite --pack-rank0")
+        for inp_str in args.input:
+            if out_resolved == Path(inp_str).resolve():
+                ap.error(f"--output cannot overwrite --input '{inp_str}'")
 
     all_docs: List[List[int]] = []
     trc2_episodes: List[dict] = []
@@ -753,10 +866,15 @@ def main() -> int:
         tmp_path = out_path.with_suffix(out_path.suffix + f".tmp.{os.getpid()}")
         tmp_path.write_bytes(blob)
         os.replace(tmp_path, out_path)
+        sha_note = (
+            f", checkpoint_sha256={tok_sha.hex()[:16]}..."
+            if any(b != 0 for b in tok_sha)
+            else ", checkpoint_sha256=none"
+        )
         print(
             f"[build_corpus_suffix_p28b] Wrote '{out_path}': "
             f"nodes={len(nodes)}, bytes={len(blob)} ({len(blob)/1024.0:.1f} KiB < 2048 KiB), "
-            f"docs={src_docs}, tokens={src_toks}, max_depth={args.max_depth}"
+            f"docs={src_docs}, tokens={src_toks}, max_depth={args.max_depth}{sha_note}"
         )
     return 0
 

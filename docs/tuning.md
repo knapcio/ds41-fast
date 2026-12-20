@@ -28,7 +28,7 @@ These are the only settings normally configured per cluster:
 | Variable | Value in `cluster.conf.example` | Library default (when unset) | Purpose |
 | :--- | :--- | :--- | :--- |
 | `DS41_SPEC_K` | `5` | `0` (target-only) | Enables 5-token DSpark speculative decoding in TP4 serving while keeping direct C-API / unit-test callers target-only unless opted in. |
-| `DS41_ENGRAM_CACHE_MIB` | `8192` | `auto` (launcher sets `8192`) | Requested per-rank Engram hot cache size in MiB (`auto` or `0..16384`), clamped by `DS41_ENGRAM_SAFETY_FLOOR_MIB`. |
+| `DS41_ENGRAM_CACHE_MIB` | `8192` | `auto` (launcher sets `8192`) | Requested per-rank Engram hot cache size in MiB (`auto` or `0..24576`), clamped by `DS41_ENGRAM_SAFETY_FLOOR_MIB`. |
 | `DS41_DRIVER_BURST_CAP_US` | `12000` | `5000` | Frontend request-arrival burst coalescing window in microseconds (`front/src/main.rs`). |
 
 ---

@@ -350,8 +350,8 @@ validate_config() {
         valid_uint "${p#*=}" && (( ${p#*=} >= HARD_MEM_FLOOR_MIB )) \
           || die "DS41_ENGRAM_SAFETY_FLOOR_MIB must be >= ${HARD_MEM_FLOOR_MIB} MiB" ;;
       DS41_ENGRAM_CACHE_MIB=*)
-        [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 16384 )); } \
-          || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..16384" ;;
+        [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 24576 )); } \
+          || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..24576" ;;
       DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "${p%%=*} must be 0 or 1" ;;
       DS41_C1_DUAL_CONF_C=*|DS41_C1_DUAL_CONF_P=*)

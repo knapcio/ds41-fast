@@ -590,7 +590,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (eng->engram_store.any_active()) {
                 (void)eng->engram_store.init_hot_cache(
                     /*kv_budget_mib=*/0u,
-                    ds41::engram_pw::resolve_engram_safety_floor_mib_from_env(), kv_mib);
+                    ds41::engram_pw::resolve_engram_safety_floor_mib_from_env(),
+                    kv_mib,
+                    static_cast<size_t>(eff_min_free_mib));
             }
 
             if (eng->num_bound_layers == ds41::kNumLayers) {

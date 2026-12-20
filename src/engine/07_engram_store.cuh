@@ -420,7 +420,8 @@ public:
     bool init_hot_cache(
         size_t kv_budget_mib = 0u,
         size_t safety_floor_mib = ds41::engram_pw::kPostRuntimeSafetyFloorMiB,
-        size_t resident_kv_mib = 0u
+        size_t resident_kv_mib = 0u,
+        size_t min_hard_floor_mib = 0u
     ) {
         if (!any_active_) return false;
         wait_prefetch_idle();
@@ -430,7 +431,7 @@ public:
         size_t mem_avail_mib = 0u;
         const bool has_mem_avail = read_proc_memavailable_mib(mem_avail_mib);
         const auto cache_auto_res = ds41::engram_pw::resolve_engram_cache_mib_from_env(
-            mem_avail_mib, has_mem_avail, kv_budget_mib, eff_safety_floor);
+            mem_avail_mib, has_mem_avail, kv_budget_mib, eff_safety_floor, min_hard_floor_mib);
         const size_t cache_mb = cache_auto_res.cache_mib;
         std::fprintf(stderr,
             "[ds41_engram] rank=%d cache_mib=%zu (mode=%s, avail=%zu MiB, kv_est=%zu MiB, kv_pending=%zu MiB, safety_floor=%zu MiB, post_free=%zu MiB, hard_clamped=%d)\n",

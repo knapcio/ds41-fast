@@ -337,10 +337,11 @@ struct PrefillCublasLtState {
                            pref, 16, res, &nres) == CUBLAS_STATUS_SUCCESS) {
                     for (int i = 0; i < nres; ++i) {
                         if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
-                        int sk = 1;
+                        uint32_t sk = 0u;
                         size_t ret = 0;
-                        p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret);
-                        if (sk == 1) {
+                        if (p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret) ==
+                                CUBLAS_STATUS_SUCCESS &&
+                            ret == sizeof(sk) && sk == 1u) {
                             plan.algo = res[i].algo;
                             plan.valid = true;
                             break;
@@ -377,10 +378,11 @@ struct PrefillCublasLtState {
                            pref, 16, res, &nres) == CUBLAS_STATUS_SUCCESS) {
                     for (int i = 0; i < nres; ++i) {
                         if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
-                        int sk = 1;
+                        uint32_t sk = 0u;
                         size_t ret = 0;
-                        p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret);
-                        if (sk == 1) {
+                        if (p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret) ==
+                                CUBLAS_STATUS_SUCCESS &&
+                            ret == sizeof(sk) && sk == 1u) {
                             plan.algo = res[i].algo;
                             plan.valid = true;
                             break;

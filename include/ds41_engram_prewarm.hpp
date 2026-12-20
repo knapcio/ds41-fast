@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_engram_prewarm.hpp — Pass 16B: Engram 16 GiB RAM-Cache Auto-Sizer,
+// include/ds41_engram_prewarm.hpp — Pass 16B: Engram RAM-Cache Auto-Sizer (up to 24 GiB/node),
 //                                   Persistent Hot-ID Recorder, Sorted-LBA
 //                                   Sequential Pre-Warm & 0-ULP Pre-Dequant Audit
 //
@@ -9,9 +9,10 @@
 //
 // Components:
 //   1. `compute_safe_engram_cache_mib` + `parse_engram_cache_mib_spec`:
-//      Auto-sizes per-rank Engram hot RAM cache up to 12-16 GiB/node (48-64 GiB
-//      cluster-wide = ~24-31% of the 203 GB Zipfian table) while preserving
-//      a default hard reserve of 8,192 MiB, adjustable down to 3,072 MiB.
+//      Auto-sizes per-rank Engram hot RAM cache up to 24 GiB/node (96 GiB
+//      cluster-wide = ~47% of the 203 GB Zipfian table) while preserving
+//      both the preferred reserve (default 9,216 MiB post-runtime, adjustable
+//      down to 3,072 MiB) and the engine's configured hard RAM floor.
 //   2. `HotBucketTracker`:
 //      Low-overhead Count-Min Sketch (fast-path O(1) gate) + bounded top-K
 //      indexed min-heap heavy-hitter table tracking hottest (layer_id, bucket_id)
@@ -76,7 +77,7 @@ inline constexpr size_t   kHardRamFloorMiB           = static_cast<size_t>(ds41:
 inline constexpr size_t   kDefaultSafetyFloorMiB     = 14336u; // 14 GiB legacy pre-runtime headroom default
 inline constexpr size_t   kPostRuntimeSafetyFloorMiB = 9216u;  // Pass 26D: 9 GiB post-runtime headroom (>= 1 GiB above 8 GiB hard floor)
 inline constexpr size_t   kMinSafeCacheMiB           = 256u;   // Minimum safe cache under tight RAM (if >= hard floor)
-inline constexpr size_t   kMaxAutoCacheMiB        = 16384u; // 16 GiB/node -> 64 GiB cluster-wide (~31% of 203 GB)
+inline constexpr size_t   kMaxAutoCacheMiB        = 24576u; // 24 GiB/node -> 96 GiB cluster-wide (~47% of 203 GB), hard-floor clamped
 inline constexpr size_t   kAutoSizeGranularityMiB = 64u;    // Clean 64 MiB alignment when >= 64 MiB
 
 inline constexpr uint32_t kDefaultPrewarmMaxGapPages  = 16u;               // 64 KiB gap coalescing window
@@ -370,12 +371,17 @@ inline bool read_file_all(const std::string& path, std::vector<uint8_t>& out, si
 } // namespace detail
 
 // ============================================================================
-// 1. Engram 16 GiB RAM-Cache Auto-Sizer (`compute_safe_engram_cache_mib`)
+// 1. Engram RAM-Cache Auto-Sizer (`compute_safe_engram_cache_mib`, up to 24 GiB/node)
 //
 // Keep the default 8 GiB hard reserve unless the caller explicitly selects
-// a lower safety floor. The same cap applies to auto and explicit cache sizes.
-inline size_t engram_hard_floor_mib(size_t safety_floor_mib) noexcept {
-    return std::clamp(safety_floor_mib, kMinSafetyFloorMiB, kHardRamFloorMiB);
+// a lower safety floor, and never dip below an independently configured engine
+// hard floor (`min_hard_floor_mib`). The same cap applies to auto and explicit sizes.
+inline size_t engram_hard_floor_mib(
+    size_t safety_floor_mib,
+    size_t min_hard_floor_mib = 0u
+) noexcept {
+    const size_t base_floor = std::clamp(safety_floor_mib, kMinSafetyFloorMiB, kHardRamFloorMiB);
+    return std::max<size_t>(base_floor, min_hard_floor_mib);
 }
 
 inline size_t compute_safe_engram_cache_mib(
@@ -383,9 +389,11 @@ inline size_t compute_safe_engram_cache_mib(
     size_t kv_budget_mib,
     size_t safety_floor_mib = kDefaultSafetyFloorMiB,
     size_t max_cache_mib    = kMaxAutoCacheMiB,
-    size_t min_cache_mib    = kMinSafeCacheMiB
+    size_t min_cache_mib    = kMinSafeCacheMiB,
+    size_t min_hard_floor_mib = 0u
 ) noexcept {
-    const size_t hard_reserved = detail::saturating_add(kv_budget_mib, engram_hard_floor_mib(safety_floor_mib));
+    const size_t hard_floor = engram_hard_floor_mib(safety_floor_mib, min_hard_floor_mib);
+    const size_t hard_reserved = detail::saturating_add(kv_budget_mib, hard_floor);
     if (mem_available_mib <= hard_reserved) {
         return 0u;
     }
@@ -393,7 +401,8 @@ inline size_t compute_safe_engram_cache_mib(
     const size_t effective_max = std::min<size_t>(max_cache_mib, hard_cap);
     if (effective_max == 0u) return 0u;
 
-    const size_t effective_safety = std::max<size_t>(safety_floor_mib, kMinSafetyFloorMiB);
+    const size_t effective_safety = std::max<size_t>(
+        std::max<size_t>(safety_floor_mib, kMinSafetyFloorMiB), hard_floor);
     const size_t safe_reserved    = detail::saturating_add(kv_budget_mib, effective_safety);
 
     size_t desired = 0u;
@@ -427,7 +436,8 @@ inline CacheAutoSizeResult parse_engram_cache_mib_spec(
     size_t mem_available_mib,
     bool has_mem_available,
     size_t kv_budget_mib,
-    size_t safety_floor_mib = kDefaultSafetyFloorMiB
+    size_t safety_floor_mib = kDefaultSafetyFloorMiB,
+    size_t min_hard_floor_mib = 0u
 ) noexcept {
     CacheAutoSizeResult res{};
 
@@ -457,16 +467,29 @@ inline CacheAutoSizeResult parse_engram_cache_mib_spec(
 
     res.used_auto_mode = is_auto;
     if (!has_mem_available) {
-        res.cache_mib = is_auto ? ds41::engram::kDefaultEngineCacheMiB : explicit_mib;
+        // Without live MemAvailable telemetry, bound even explicit requests to the conservative
+        // default fallback so a raised ceiling cannot trigger an unguarded OOM.
+        const size_t fallback_cap = static_cast<size_t>(ds41::engram::kDefaultEngineCacheMiB);
+        if (is_auto) {
+            res.cache_mib = fallback_cap;
+        } else if (explicit_mib > fallback_cap) {
+            res.cache_mib = fallback_cap;
+            res.clamped_by_hard_floor = true;
+        } else {
+            res.cache_mib = explicit_mib;
+        }
         res.post_alloc_free_mib = 0u;
         return res;
     }
 
-    const size_t hard_reserved = detail::saturating_add(kv_budget_mib, engram_hard_floor_mib(safety_floor_mib));
+    const size_t hard_floor = engram_hard_floor_mib(safety_floor_mib, min_hard_floor_mib);
+    const size_t hard_reserved = detail::saturating_add(kv_budget_mib, hard_floor);
     const size_t hard_cap = (mem_available_mib > hard_reserved) ? (mem_available_mib - hard_reserved) : 0u;
 
     if (is_auto) {
-        res.cache_mib = compute_safe_engram_cache_mib(mem_available_mib, kv_budget_mib, safety_floor_mib);
+        res.cache_mib = compute_safe_engram_cache_mib(
+            mem_available_mib, kv_budget_mib, safety_floor_mib, kMaxAutoCacheMiB, kMinSafeCacheMiB,
+            min_hard_floor_mib);
         res.clamped_by_hard_floor = (res.cache_mib == hard_cap && hard_cap < kMaxAutoCacheMiB);
     } else {
         if (explicit_mib > hard_cap) {
@@ -508,11 +531,13 @@ inline CacheAutoSizeResult resolve_engram_cache_mib_from_env(
     size_t mem_available_mib,
     bool has_mem_available,
     size_t kv_budget_mib,
-    size_t safety_floor_mib = kDefaultSafetyFloorMiB
+    size_t safety_floor_mib = kDefaultSafetyFloorMiB,
+    size_t min_hard_floor_mib = 0u
 ) noexcept {
     const char* env = std::getenv("DS41_ENGRAM_CACHE_MIB");
     if (!env || env[0] == '\0') env = std::getenv("DS41_ENGRAM_CACHE_MB");
-    return parse_engram_cache_mib_spec(env, mem_available_mib, has_mem_available, kv_budget_mib, safety_floor_mib);
+    return parse_engram_cache_mib_spec(
+        env, mem_available_mib, has_mem_available, kv_budget_mib, safety_floor_mib, min_hard_floor_mib);
 }
 
 inline size_t estimate_engram_rows_for_cache_mib(

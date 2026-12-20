@@ -65,7 +65,7 @@ sudo apt-get install -y build-essential clang libibverbs-dev python3-venv \
   rsync curl util-linux rdma-core ibverbs-utils
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install huggingface_hub numpy torch safetensors tokenizers
+python3 -m pip install huggingface_hub numpy torch safetensors 'tokenizers<1'
 mkdir -p receipts "$HOME/ds41-run"
 python3 -m pip freeze > receipts/python.txt
 if [[ -e .git ]]; then git rev-parse HEAD > receipts/source-revision.txt; fi

@@ -1708,6 +1708,8 @@ impl IncrementalSseDecoder {
 struct EngineDriver {
     max_model_len: usize,
     vision_enabled: bool,
+    max_slots: u32,
+    kv_pool_tokens: u32,
     profile: bool,
     inbox: Arc<DriverQueue>,
     cached_metrics: Arc<Mutex<ffi::Ds41Metrics>>,
@@ -1762,6 +1764,8 @@ impl EngineDriver {
         Self {
             max_model_len,
             vision_enabled,
+            max_slots: info.max_slots,
+            kv_pool_tokens: info.kv_pool_tokens,
             profile: env_u32("DS41_PROFILE_STEP", 0) != 0,
             inbox,
             cached_metrics,
@@ -2409,6 +2413,12 @@ trait EngineBackend {
     fn queue_depth(&self) -> u64 {
         0
     }
+    fn max_slots(&self) -> u32 {
+        0
+    }
+    fn kv_pool_tokens(&self) -> u32 {
+        0
+    }
     fn is_healthy(&self) -> bool {
         true
     }
@@ -2469,6 +2479,14 @@ impl EngineBackend for EngineDriver {
         self.queue_depth()
     }
 
+    fn max_slots(&self) -> u32 {
+        self.max_slots
+    }
+
+    fn kv_pool_tokens(&self) -> u32 {
+        self.kv_pool_tokens
+    }
+
     fn is_healthy(&self) -> bool {
         !self.faulted.load(Ordering::Acquire)
     }
@@ -2522,6 +2540,14 @@ impl EngineBackend for ffi::LoadedEngine {
 
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
         self.metrics()
+    }
+
+    fn max_slots(&self) -> u32 {
+        self.info().max_slots
+    }
+
+    fn kv_pool_tokens(&self) -> u32 {
+        self.info().kv_pool_tokens
     }
 }
 
@@ -3684,7 +3710,14 @@ fn handle_anthropic_messages<B: EngineBackend>(
     handle_parsed_anthropic_messages(backend, tokenizer, root, disconnected)
 }
 
-fn format_prometheus_with_queue(m: &ffi::Ds41Metrics, queue_depth: u64) -> String {
+#[derive(Copy, Clone, Default)]
+struct EngineLimits {
+    queue_depth: u64,
+    max_slots: u32,
+    kv_pool_tokens: u32,
+}
+
+fn format_prometheus_with_limits(m: &ffi::Ds41Metrics, limits: EngineLimits) -> String {
     let avg_accepted_drafts_per_step = if m.spec_slot_steps_total > 0 {
         m.accepted_tokens_total as f64 / m.spec_slot_steps_total as f64
     } else {
@@ -3707,8 +3740,10 @@ fn format_prometheus_with_queue(m: &ffi::Ds41Metrics, queue_depth: u64) -> Strin
          # TYPE ds41_avg_accepted_drafts_per_step gauge\nds41_avg_accepted_drafts_per_step {:.6}\n\
          # TYPE ds41_avg_emitted_tokens_per_step gauge\nds41_avg_emitted_tokens_per_step {:.6}\n\
          # TYPE ds41_active_slots gauge\nds41_active_slots {}\n\
+         # TYPE ds41_slots_total gauge\nds41_slots_total {}\n\
          # TYPE ds41_queue_depth gauge\nds41_queue_depth {}\n\
          # TYPE ds41_kv_used_tokens gauge\nds41_kv_used_tokens {}\n\
+         # TYPE ds41_kv_pool_tokens gauge\nds41_kv_pool_tokens {}\n\
          # TYPE ds41_numerical_faults_total counter\nds41_numerical_faults_total {}\n",
         m.steps_total,
         m.draft_tokens_total,
@@ -3721,9 +3756,19 @@ fn format_prometheus_with_queue(m: &ffi::Ds41Metrics, queue_depth: u64) -> Strin
         avg_accepted_drafts_per_step,
         avg_emitted_tokens_per_step,
         m.active_slots,
-        queue_depth,
+        limits.max_slots,
+        limits.queue_depth,
         m.kv_used_tokens,
+        limits.kv_pool_tokens,
         NUMERICAL_FAULTS.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+fn format_prometheus_with_queue(m: &ffi::Ds41Metrics, queue_depth: u64) -> String {
+    format_prometheus_with_limits(
+        m,
+        EngineLimits { queue_depth, ..EngineLimits::default() },
     )
 }
 
@@ -4768,7 +4813,7 @@ fn handle_http_with_backend<B: EngineBackend>(
         }
         ("GET", "/v1/models") => {
             let body = format!(
-                r#"{{"object":"list","data":[{{"id":"deepseek-v4.1-flash-1214","object":"model","max_model_len":{}}}]}}"#,
+                r#"{{"object":"list","data":[{{"id":"deepseek-v4.1-flash-1214","object":"model","owned_by":"ds41","max_model_len":{}}}]}}"#,
                 backend.max_model_len()
             );
             format!(
@@ -4778,9 +4823,13 @@ fn handle_http_with_backend<B: EngineBackend>(
             )
         }
         ("GET", "/metrics") => {
-            let mut body = format_prometheus_with_queue(
+            let mut body = format_prometheus_with_limits(
                 &backend.metrics_snapshot(),
-                backend.queue_depth(),
+                EngineLimits {
+                    queue_depth: backend.queue_depth(),
+                    max_slots: backend.max_slots(),
+                    kv_pool_tokens: backend.kv_pool_tokens(),
+                },
             );
             if let Some(ps) = backend.prefix_stats_snapshot() {
                 body.push_str(&format_prefix_prometheus(&ps));
@@ -7275,6 +7324,17 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let m_resp = handle_http_with_driver(&driver, &tok, "GET /metrics HTTP/1.1\r\n\r\n");
         assert!(m_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(m_resp.contains("ds41_queue_depth 0\n"), "m_resp={m_resp}");
+        assert!(m_resp.contains("# TYPE ds41_slots_total gauge\nds41_slots_total 16\n"), "m_resp={m_resp}");
+        assert!(
+            m_resp.contains(&format!(
+                "# TYPE ds41_kv_pool_tokens gauge\nds41_kv_pool_tokens {}\n",
+                eng.info().kv_pool_tokens
+            )),
+            "m_resp={m_resp}"
+        );
+        let models_resp = handle_http_with_driver(&driver, &tok, "GET /v1/models HTTP/1.1\r\n\r\n");
+        assert!(models_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(models_resp.contains("\"owned_by\":\"ds41\""), "models_resp={models_resp}");
 
         let (mut tcp, mut cli) = socket_pair();
         let drv_srv = Arc::clone(&driver);
