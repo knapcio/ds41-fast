@@ -30,6 +30,7 @@
 #include "ds41_glp.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_kv_layout.hpp"
+#include "ds41_l20_boundary_ckpt.hpp"
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_nvme_kv_tier.hpp"
@@ -142,6 +143,7 @@ std::vector<Row> table() {
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
+        {"DS41_L20_BOUNDARY_CKPT", "0", kOptIn, [] { return b(ds41::l20_boundary::env_l20_boundary_ckpt_enabled()); }},
 
         // Test, debug and profiling switches
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},

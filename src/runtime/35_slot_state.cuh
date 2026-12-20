@@ -303,6 +303,175 @@ bool Ds41Tp4Runtime::arm_prefix_resume(
     return check_cuda(cudaStreamSynchronize(stream_), "sync arm_prefix_resume", err_out);
 }
 
+bool Ds41Tp4Runtime::resume_from_l20_boundary(
+    int slot_id,
+    const L20FrontierCheckpoint& snap,
+    int32_t prompt_total_len,
+    uint64_t prefix_hash,
+    bool prompt_has_vision,
+    std::string* err_out
+) {
+    if (!initialized_ || slot_id < 0 || slot_id >= cfg_.max_slots) {
+        if (err_out) *err_out = "Invalid runtime/slot_id in resume_from_l20_boundary";
+        return false;
+    }
+    if (!ds41::l20_boundary::env_l20_boundary_ckpt_enabled()) {
+        if (err_out) *err_out = "DS41_L20_BOUNDARY_CKPT is disabled";
+        return false;
+    }
+    if (!snap.valid()) {
+        if (err_out) *err_out = "Invalid L20FrontierCheckpoint in resume_from_l20_boundary";
+        return false;
+    }
+    if (kv_pool_.has_active_fork()) {
+        if (err_out) *err_out = "resume_from_l20_boundary with an active fork";
+        return false;
+    }
+
+    // Single pre-mutation provenance & dispatch gate for BOTH short (1 <= N < 2541) and long
+    // (N >= 2541) branches: reject fail-closed BEFORE modifying slot rings, carries, or seq_len.
+    const auto& sp = snap.prov;
+    if (sp.rank != weights_->rank() || sp.world_size != weights_->world_size() ||
+        cfg_.start_layer > 20 || cfg_.end_layer != kNumLayers ||
+        kv_pool_.num_layers() < ds41::l20_boundary::kNumEncoderLayers) {
+        if (err_out) *err_out = "L20 boundary rank/layer configuration mismatch";
+        return false;
+    }
+    const bool ced_env_on = []() noexcept -> bool {
+        const char* e = std::getenv("DS41_CED_PREFILL");
+        return (!e || e[0] == '\0') ? true : (std::atoi(e) != 0);
+    }();
+    const bool ced_exact_trim = []() noexcept -> bool {
+        const char* e = std::getenv("DS41_CED_EXACT_TRIM");
+        return (!e || e[0] == '\0') ? true : (std::atoi(e) != 0);
+    }();
+    if (!ced_env_on || !ced_exact_trim) {
+        if (err_out) *err_out = "L20 boundary resume requires exact CED (DS41_CED_PREFILL=1, DS41_CED_EXACT_TRIM=1)";
+        return false;
+    }
+
+    // Recompute the effective cold Chunk-k ping-pong split and dispatch provenance.
+    ds41::pingpong::PingPongConfig pp_cfg = ds41::pingpong::PingPongConfig::from_env();
+    pp_cfg.total_tokens = sp.chunk_M;
+    pp_cfg.world_size   = weights_->world_size();
+    pp_cfg.sp_active    = (weights_->world_size() == 4) && comm_.sp_prefill_enabled;
+    uint64_t agreed_min_free_mib = 0ULL;
+    int32_t  agreed_pp_scratch_mb = 0;
+    cluster_min_free_and_pp_scratch(agreed_min_free_mib, agreed_pp_scratch_mb);
+    pp_cfg.worst_rank_free_mib     = agreed_min_free_mib;
+    pp_cfg.hard_ram_floor_mib      = min_free_ram_mib_;
+    pp_cfg.preallocated_scratch_mb = agreed_pp_scratch_mb;
+    if (const char* e_min = std::getenv("DS41_PREFILL_PINGPONG_MIN_M")) {
+        if (e_min[0] != '\0') {
+            const int v = std::max(64, std::atoi(e_min));
+            pp_cfg.min_pingpong_tokens      = v;
+            pp_cfg.auto_min_pingpong_tokens = v;
+        }
+    } else if (pp_cfg.requested_mode == ds41::pingpong::PingPongMode::kAuto) {
+        pp_cfg.min_pingpong_tokens      = ds41::pingpong::kMinPingPongChunkTokens;
+        pp_cfg.auto_min_pingpong_tokens = ds41::pingpong::kAutoPingPongMinTokens;
+    }
+    const auto pp_sel = ds41::pingpong::select_pingpong_mode(pp_cfg);
+
+    ds41::l20_boundary::L20ResumeQuery query{};
+    query.prompt_len        = prompt_total_len;
+    query.lcp               = sp.p_ckpt;
+    query.chunk_M           = sp.chunk_M;
+    query.Ma                = pp_sel.split.valid ? pp_sel.split.a_tokens : 0;
+    query.Mb                = pp_sel.split.valid ? pp_sel.split.b_tokens : 0;
+    query.pp_mode           = static_cast<int32_t>(pp_sel.selected_mode);
+    query.prefix_hash       = prefix_hash;
+    query.ced_exact_trim    = ced_env_on && ced_exact_trim;
+    query.p21b_mhc_on       = env_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b();
+    query.p21b_pipe_on      = ds41::prefill_p21b::env_prefill_mhc_pipe();
+    query.glp_l20_folded    = glp_hc_fold_layer_active(19);
+    query.prompt_has_vision = prompt_has_vision;
+    query.glp_namespace_id  = glp_cache_namespace_id_;
+
+    const auto plan = ds41::l20_boundary::plan_l20_boundary_resume(sp, query);
+    if (!plan.allowed()) {
+        if (err_out) *err_out = "L20 boundary pre-mutation provenance gate rejected resume";
+        return false;
+    }
+
+    // Verify compressed KV + index pages [0, p_ckpt) are already present/shared on all 4 sources.
+    for (int src = 0; src < kNumKvSources; ++src) {
+        if (kv_pool_.slot_comp_len(slot_id, src) != sp.comp_len[static_cast<size_t>(src)]) {
+            if (err_out) *err_out = "comp_len mismatch in resume_from_l20_boundary";
+            return false;
+        }
+    }
+
+    if (has_pending_dspark_seed()) {
+        if (!flush_pending_dspark_seed(err_out)) return false;
+    }
+    if (auto* ps = h_c1_) ps->discard();
+
+    // 1. H2D-restore encoder SWA rings (L0..L19) + 2:1 carries (L2, L8, L14) and zero decoder
+    //    SWA rings (L20..L39) so the decoder rings match exact cold pre-L20 validity.
+    const int n_layers = kv_pool_.num_layers();
+    const size_t full_ring_elems = static_cast<size_t>(n_layers) * kSwaWindow * kHeadDim;
+    const size_t enc_ring_elems  = ds41::l20_boundary::kEncRingElems;
+    const size_t dec_ring_elems  = full_ring_elems - enc_ring_elems;
+    const size_t ring_off        = static_cast<size_t>(slot_id) * full_ring_elems;
+    const size_t carry_off       = static_cast<size_t>(slot_id) * ds41::l20_boundary::kCarryElems;
+
+    if (!check_cuda(cudaMemcpyAsync(
+            kv_pool_.d_win_ring() + ring_off, snap.enc_win_ring_bf16.data(),
+            enc_ring_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_), "L20 resume enc ring", err_out) ||
+        (dec_ring_elems > 0u && !check_cuda(cudaMemsetAsync(
+            kv_pool_.d_win_ring() + ring_off + enc_ring_elems, 0,
+            dec_ring_elems * sizeof(uint16_t), stream_), "L20 resume zero dec ring", err_out)) ||
+        !check_cuda(cudaMemcpyAsync(
+            kv_pool_.d_carry_ckv() + carry_off, snap.carry_ckv.data(),
+            ds41::l20_boundary::kCarryElems * sizeof(float), cudaMemcpyHostToDevice, stream_), "L20 resume ckv", err_out) ||
+        !check_cuda(cudaMemcpyAsync(
+            kv_pool_.d_carry_cscore() + carry_off, snap.carry_cscore.data(),
+            ds41::l20_boundary::kCarryElems * sizeof(float), cudaMemcpyHostToDevice, stream_), "L20 resume cscore", err_out) ||
+        !check_cuda(cudaMemcpyAsync(
+            kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u, snap.carry_pos.data(),
+            3u * sizeof(int32_t), cudaMemcpyHostToDevice, stream_), "L20 resume cpos", err_out)) {
+        return false;
+    }
+    reset_dspark_window_slot(slot_id);
+
+    if (plan.skip_chunk_k_decoder) {
+        // Cold Chunk k has 0 surviving exact-CED L20..L39 decoder rows -> skip Chunk k decoder!
+        kv_pool_.set_slot_seq_len(slot_id, sp.p_ckpt);
+        return check_cuda(cudaStreamSynchronize(stream_), "sync L20 resume skip_dec", err_out);
+    }
+
+    // 2. Run ONLY Chunk k's surviving L20..L39 decoder slice with the exact cold row counts and layout.
+    const int M = sp.chunk_M;
+    const int chunk_start = sp.p_ckpt - M;
+    kv_pool_.set_slot_seq_len(slot_id, chunk_start);
+
+    std::vector<int32_t> slot_ids(static_cast<size_t>(M), slot_id);
+    std::vector<int32_t> dummy_tokens(static_cast<size_t>(M), 0);
+    std::vector<int32_t> positions(static_cast<size_t>(M));
+    for (int i = 0; i < M; ++i) positions[static_cast<size_t>(i)] = chunk_start + i;
+
+    struct L20ResumeClearGuard {
+        const L20FrontierCheckpoint** ptr = nullptr;
+        ~L20ResumeClearGuard() noexcept { if (ptr) *ptr = nullptr; }
+    } resume_guard{&l20_resume_snap_};
+    l20_resume_snap_ = &snap;
+
+    ForwardOutput fout{};
+    fout.skip_lm_head = true;
+    const bool ok = forward_tokens(
+        slot_ids.data(), dummy_tokens.data(), positions.data(), M,
+        nullptr, &fout, nullptr, nullptr, err_out,
+        static_cast<uint32_t>(prompt_total_len));
+    if (!ok) {
+        // Caller must reset/discard the slot on resume failure so partial decoder state is never reused.
+        kv_pool_.set_slot_seq_len(slot_id, chunk_start);
+        return false;
+    }
+    kv_pool_.set_slot_seq_len(slot_id, sp.p_ckpt);
+    return true;
+}
+
 bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
     if (all_ok) *all_ok = false;
     const int W = weights_ ? weights_->world_size() : 1;

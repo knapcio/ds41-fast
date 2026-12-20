@@ -39,6 +39,7 @@
 #include "ds41_kv_layout.hpp"
 #include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_l20_boundary_ckpt.hpp"
 #include "ds41_dspark_diet.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
@@ -1287,6 +1288,53 @@ struct SlotStateCheckpoint {
     }
 };
 
+// Exact L20 encoder/decoder boundary snapshot captured right after Layer 20's compressed KV/index
+// write and immediately before the Layer 20 CED lightcone crop (`ds41_l20_boundary_ckpt.hpp`).
+struct L20FrontierCheckpoint {
+    ds41::l20_boundary::L20BoundaryProvenance prov{};
+    ds41::l20_boundary::L20TailSlice          slice{};
+    std::vector<uint16_t> h4_a_bf16;       // [slice.a_cnt * kHcMult * kHiddenSize]
+    std::vector<float>    pm_a_f32;        // [slice.a_cnt * kHcMult]
+    std::vector<uint16_t> h4_b_bf16;       // [slice.b_cnt * kHcMult * kHiddenSize]
+    std::vector<float>    pm_b_f32;        // [slice.b_cnt * kHcMult]
+    std::vector<uint16_t> enc_win_ring_bf16; // [20 * kSwaWindow * kHeadDim]
+    std::vector<float>    carry_ckv;       // [3 * kHeadDim]
+    std::vector<float>    carry_cscore;    // [3 * kHeadDim]
+    std::array<int32_t, 3> carry_pos{{-1, -1, -1}};
+
+    void invalidate() noexcept {
+        prov = {};
+        slice = {};
+        std::vector<uint16_t>().swap(h4_a_bf16);
+        std::vector<float>().swap(pm_a_f32);
+        std::vector<uint16_t>().swap(h4_b_bf16);
+        std::vector<float>().swap(pm_b_f32);
+        std::vector<uint16_t>().swap(enc_win_ring_bf16);
+        std::vector<float>().swap(carry_ckv);
+        std::vector<float>().swap(carry_cscore);
+        carry_pos.fill(-1);
+    }
+
+    bool valid() const noexcept {
+        return prov.valid && slice.ok &&
+               h4_a_bf16.size() == static_cast<size_t>(slice.a_cnt) * kHcMult * kHiddenSize &&
+               pm_a_f32.size()  == static_cast<size_t>(slice.a_cnt) * kHcMult &&
+               h4_b_bf16.size() == static_cast<size_t>(slice.b_cnt) * kHcMult * kHiddenSize &&
+               pm_b_f32.size()  == static_cast<size_t>(slice.b_cnt) * kHcMult &&
+               enc_win_ring_bf16.size() == ds41::l20_boundary::kEncRingElems &&
+               carry_ckv.size() == ds41::l20_boundary::kCarryElems &&
+               carry_cscore.size() == ds41::l20_boundary::kCarryElems;
+    }
+
+    size_t byte_size() const noexcept {
+        return h4_a_bf16.size() * sizeof(uint16_t) + pm_a_f32.size() * sizeof(float) +
+               h4_b_bf16.size() * sizeof(uint16_t) + pm_b_f32.size() * sizeof(float) +
+               enc_win_ring_bf16.size() * sizeof(uint16_t) +
+               (carry_ckv.size() + carry_cscore.size()) * sizeof(float) +
+               carry_pos.size() * sizeof(int32_t);
+    }
+};
+
 struct ForwardOutput {
     // If true and run_lm_head == true, computes final norm + LM head + argmax ONLY on row `M - 1`
     // (populates `sampled[M - 1]`). Cuts prefill LM head from ~35 ms -> ~0.79 ms on final chunk!
@@ -2018,6 +2066,33 @@ public:
         int slot_id,
         int replay_start,
         int keep_len,
+        std::string* err_out = nullptr
+    );
+    // Opt-in L20 encoder/decoder boundary checkpoint capture & resume (`ds41_l20_boundary_ckpt.hpp`).
+    // `arm_l20_boundary_capture` ties capture to a specific non-zero prefix hash, prompt-wide
+    // vision exclusion, and optional slot; `prov.valid` is published only after `forward_tokens`
+    // completes cleanly without error or numerical quarantine.
+    void arm_l20_boundary_capture(
+        L20FrontierCheckpoint* dst,
+        uint64_t prefix_hash,
+        bool prompt_has_vision = false,
+        int target_slot = -1
+    ) noexcept {
+        l20_capture_dst_               = dst;
+        l20_capture_prefix_hash_       = prefix_hash;
+        l20_capture_prompt_has_vision_ = prompt_has_vision;
+        l20_capture_slot_              = target_slot;
+    }
+    // Pre-mutation provenance-gated resume on a slot whose compressed KV [0, snap.prov.p_ckpt)
+    // is already shared. Validates `DS41_L20_BOUNDARY_CKPT`, exact CED, prefix identity,
+    // prompt-wide vision exclusion, A/B layout, P21B/PIPE dispatch, and GLP provenance BEFORE
+    // mutating any slot state, then skips 100% of L0..L19.
+    bool resume_from_l20_boundary(
+        int slot_id,
+        const L20FrontierCheckpoint& snap,
+        int32_t prompt_total_len,
+        uint64_t prefix_hash,
+        bool prompt_has_vision = false,
         std::string* err_out = nullptr
     );
     // One host collective: every rank contributes local_ok. Returns false only if the transport
@@ -2840,6 +2915,13 @@ private:
     float* d_glp_dirs_ = nullptr; // [kNumLayers, kHiddenSize] FP32 unit directions when active
     double* d_glp_rsqrt_part_ = nullptr; // DS41_GLP_FUSED only: [kMhcSplitScratchMaxM, 8] FP64 partials inside d_glp_dirs_
     size_t glp_device_bytes_ = 0u;
+
+    // Opt-in L20 boundary checkpoint capture/resume hooks (null unless armed by caller)
+    L20FrontierCheckpoint*       l20_capture_dst_               = nullptr;
+    uint64_t                     l20_capture_prefix_hash_       = 0ULL;
+    bool                         l20_capture_prompt_has_vision_ = false;
+    int                          l20_capture_slot_              = -1;
+    const L20FrontierCheckpoint* l20_resume_snap_               = nullptr;
 
     // Official 128-token DSpark SWA KV cache (`window_kv_cache[m][slot, 128, 512]` BF16) + seeding scratch
     std::array<__nv_bfloat16*, kDsparkLayers> d_dspark_win_kv_{}; // [max_slots, 128, 512] BF16 per MTP layer

@@ -96,6 +96,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_MHC_SIDE_STREAM_PREFILL` | `0` | opt-in | mHC side stream in prefill |
+| `DS41_L20_BOUNDARY_CKPT` | `0` | opt-in | L20 encoder/decoder boundary checkpoint capture/resume (runtime foundation; engine pool wiring follow-up) |
 | `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
 | `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
 | `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |

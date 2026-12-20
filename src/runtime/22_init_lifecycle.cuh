@@ -1687,6 +1687,11 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_slice_sum_);
     prefill_slice_cuts_ = nullptr;
     prefill_slice_yield_ = nullptr;
+    l20_capture_dst_ = nullptr;
+    l20_capture_prefix_hash_ = 0ULL;
+    l20_capture_prompt_has_vision_ = false;
+    l20_capture_slot_ = -1;
+    l20_resume_snap_ = nullptr;
     freep(d_pre_mix_a_); freep(d_pre_mix_b_);
     freep(d_hc_mixes_); freep(d_hc_post_); freep(d_hc_comb_); freep(d_mhc_rsqrt_);
     freep(d_mhc_rsqrt_b_); freep(d_mhc_split_scratch_); freep(d_mhc_arrive_ctr_);

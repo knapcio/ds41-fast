@@ -316,9 +316,47 @@ bool Ds41Tp4Runtime::forward_tokens(
     uint32_t prompt_total_len
 ) {
     if (!initialized_) {
+        l20_capture_dst_ = nullptr;
+        l20_capture_prefix_hash_ = 0ULL;
+        l20_capture_prompt_has_vision_ = false;
+        l20_capture_slot_ = -1;
         if (err_out) *err_out = "Ds41Tp4Runtime not initialized";
         return false;
     }
+    struct L20CaptureScopeGuard {
+        Ds41Tp4Runtime* rt = nullptr;
+        L20FrontierCheckpoint* armed_dst = nullptr;
+        uint64_t armed_prefix_hash = 0ULL;
+        bool armed_prompt_has_vision = false;
+        int armed_slot = -1;
+        L20FrontierCheckpoint* pending_dst = nullptr;
+        int pending_slot = -1;
+        bool published = false;
+
+        explicit L20CaptureScopeGuard(Ds41Tp4Runtime* r) noexcept
+            : rt(r),
+              armed_dst(r->l20_capture_dst_),
+              armed_prefix_hash(r->l20_capture_prefix_hash_),
+              armed_prompt_has_vision(r->l20_capture_prompt_has_vision_),
+              armed_slot(r->l20_capture_slot_) {
+            r->l20_capture_dst_ = nullptr;
+            r->l20_capture_prefix_hash_ = 0ULL;
+            r->l20_capture_prompt_has_vision_ = false;
+            r->l20_capture_slot_ = -1;
+        }
+        void publish_if_healthy() noexcept {
+            if (!pending_dst) return;
+            if (pending_slot >= 0 && rt && !rt->slot_state_faulted(pending_slot)) {
+                pending_dst->prov.valid = true;
+                published = true;
+            }
+        }
+        ~L20CaptureScopeGuard() noexcept {
+            if (pending_dst && !published) {
+                pending_dst->invalidate();
+            }
+        }
+    } l20_cap_guard{this};
     if (M <= 0 || M > cfg_.max_batch_tokens || !slot_ids || !positions || (!token_ids && !d_init_streams4)) {
         if (err_out) *err_out = "Invalid forward_tokens arguments";
         return false;
@@ -1551,6 +1589,22 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
         }
     }
+    const bool l20_resume_active = (l20_resume_snap_ != nullptr);
+    const bool l20_eff_p21b_mhc_on = env_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b();
+    const bool l20_eff_p21b_pipe_on = ds41::prefill_p21b::env_prefill_mhc_pipe();
+    if (l20_resume_active) {
+        const auto& sp = l20_resume_snap_->prov;
+        if (!l20_resume_snap_->valid() || !pp_will_run || !ced_active || !ced_exact_trim ||
+            pp_end_layer != 20 || cfg_.end_layer != kNumLayers || vis_chunk_active_ || !single_slot_contig ||
+            M != sp.chunk_M || pp_sel.split.a_tokens != sp.Ma || pp_sel.split.b_tokens != sp.Mb ||
+            static_cast<int>(pp_sel.selected_mode) != sp.pp_mode ||
+            l20_eff_p21b_mhc_on != sp.p21b_mhc_on || l20_eff_p21b_pipe_on != sp.p21b_pipe_on ||
+            weights_->rank() != sp.rank || weights_->world_size() != sp.world_size ||
+            glp_cache_namespace_id_ != sp.glp_namespace_id) {
+            if (err_out) *err_out = "L20 boundary resume provenance/dispatch mismatch";
+            return false;
+        }
+    }
     last_prefill_diag_.reset();
     if (!pp_will_run) {
         last_prefill_diag_.pp_mode  = 0;
@@ -1598,7 +1652,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     };
     EngramPrefetchGuard engram_pf_guard{&engram_, false};
-    if (engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
+    if (!l20_resume_active && engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
         const int pp_ma = pp_will_run ? pp_sel.split.a_tokens : 0;
         engram_pf_guard.active = engram_.start_prefetch(slot_ids, token_ids, positions, M, pp_will_run, pp_ma);
         if (engram_.arm_async_prefill_roce) {
@@ -1619,7 +1673,39 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
 
     // 2. Initialize 4-stream mHC state & pre_mix (eager / prefill path)
-    if (d_init_streams4 != nullptr) {
+    if (l20_resume_active) {
+        const auto& sl = l20_resume_snap_->slice;
+        if (sl.a_cnt > 0) {
+            if (!check_cuda(cudaMemcpyAsync(
+                    d_h4_a_ + static_cast<size_t>(sl.a_g0) * kHcMult * kHiddenSize,
+                    l20_resume_snap_->h4_a_bf16.data(),
+                    static_cast<size_t>(sl.a_cnt) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                    cudaMemcpyHostToDevice, stream_), "H2D L20 resume h4_a", err_out) ||
+                !check_cuda(cudaMemcpyAsync(
+                    d_pre_mix_a_ + static_cast<size_t>(sl.a_g0) * kHcMult,
+                    l20_resume_snap_->pm_a_f32.data(),
+                    static_cast<size_t>(sl.a_cnt) * kHcMult * sizeof(float),
+                    cudaMemcpyHostToDevice, stream_), "H2D L20 resume pm_a", err_out)) {
+                return false;
+            }
+        }
+        if (sl.b_cnt > 0) {
+            if (!check_cuda(cudaMemcpyAsync(
+                    d_h4_a_ + static_cast<size_t>(sl.b_g0) * kHcMult * kHiddenSize,
+                    l20_resume_snap_->h4_b_bf16.data(),
+                    static_cast<size_t>(sl.b_cnt) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                    cudaMemcpyHostToDevice, stream_), "H2D L20 resume h4_b", err_out) ||
+                !check_cuda(cudaMemcpyAsync(
+                    d_pre_mix_a_ + static_cast<size_t>(sl.b_g0) * kHcMult,
+                    l20_resume_snap_->pm_b_f32.data(),
+                    static_cast<size_t>(sl.b_cnt) * kHcMult * sizeof(float),
+                    cudaMemcpyHostToDevice, stream_), "H2D L20 resume pm_b", err_out)) {
+                return false;
+            }
+        }
+        (void)cudaMemsetAsync(d_comp_topk_n_, 0, static_cast<size_t>(M) * sizeof(int32_t), stream_);
+        (void)cudaMemsetAsync(d_cand_count_, 0, static_cast<size_t>(M) * sizeof(int32_t), stream_);
+    } else if (d_init_streams4 != nullptr) {
         if (!check_cuda(cudaMemcpyAsync(d_h4_a_, d_init_streams4,
                                         static_cast<size_t>(M) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
                                         cudaMemcpyDeviceToDevice, stream_), "D2D init_streams4", err_out)) {
@@ -2261,11 +2347,17 @@ bool Ds41Tp4Runtime::forward_tokens(
     // Without CED the next layer's own entry hook applies it (after any DSpark tap capture).
     const bool pp_glp_l20_folded =
         pp_will_run && ced_active && pp_end_layer == 20 && cfg_.end_layer > 20 && glp_hc_fold_layer_active(19);
+    if (l20_resume_active && pp_glp_l20_folded != l20_resume_snap_->prov.glp_l20_folded) {
+        if (err_out) *err_out = "L20 boundary resume GLP fold state mismatch";
+        return false;
+    }
     if (pp_will_run) {
-        if (!forward_prefill_pingpong_range(
-                cfg_.start_layer, pp_end_layer, slot_ids, token_ids, positions, M,
-                pp_sel.selected_mode, pp_sel.split, pp_reuse, pp_cdf, pp_glp_l20_folded, err_out)) {
-            return false;
+        if (!l20_resume_active) {
+            if (!forward_prefill_pingpong_range(
+                    cfg_.start_layer, pp_end_layer, slot_ids, token_ids, positions, M,
+                    pp_sel.selected_mode, pp_sel.split, pp_reuse, pp_cdf, pp_glp_l20_folded, err_out)) {
+                return false;
+            }
         }
         const int Ma = pp_sel.split.a_tokens;
         const int Mb = pp_sel.split.b_tokens;
@@ -2303,40 +2395,140 @@ bool Ds41Tp4Runtime::forward_tokens(
         };
 
         if (ced_active && pp_end_layer == 20 && cfg_.end_layer > 20) {
-            // Write Layer 20 compressed KV + index K for ALL M rows (A then B) BEFORE cropping!
-            const LayerWeights& lw20 = weights_->layer(20);
-            const size_t ro_a = static_cast<size_t>(R) * static_cast<size_t>(Ma_sp_stride);
-            const size_t ro_b = static_cast<size_t>(Ma) + static_cast<size_t>(R) * static_cast<size_t>(Mb_sp_stride);
-            if (Ma_sp > 0) {
-                // Pass 16H: L20 KV source write only needs d_x_norm_ (d_hc_mixes_/d_act_fp8_ are discarded
-                // immediately by Cyclic-4/CED transition!) -> avoid wasted full-M 40-split hilo GEMM!
-                rt_mhc_pre_mix_rmsnorm_kernel<<<Ma_sp, 256, 0, stream_>>>(
-                    d_h4_a_ + ro_a * kHcMult * kHiddenSize, d_pre_mix_a_ + ro_a * kHcMult,
-                    lw20.attn_norm.data, lw20.attn_norm.dtype,
-                    d_x_norm_ + ro_a * kHiddenSize, Ma_sp, kHiddenSize, kRmsNormEps);
-            }
-            if (!run_kv_source_write(20, slot_ids, positions, Ma, d_x_norm_, err_out, /*sp_active=*/true)) {
-                return false;
-            }
-            if (Mb_sp > 0) {
-                rt_mhc_pre_mix_rmsnorm_kernel<<<Mb_sp, 256, 0, stream_>>>(
-                    d_h4_a_ + ro_b * kHcMult * kHiddenSize, d_pre_mix_a_ + ro_b * kHcMult,
-                    lw20.attn_norm.data, lw20.attn_norm.dtype,
-                    d_x_norm_ + ro_b * kHiddenSize, Mb_sp, kHiddenSize, kRmsNormEps);
-            }
-            {
-                int32_t* saved_slots = d_slot_ids_;
-                int32_t* saved_pos   = d_positions_;
-                d_slot_ids_  = saved_slots + Ma;
-                d_positions_ = saved_pos + Ma;
-                const bool kv_b_ok = run_kv_source_write(
-                    20, slot_ids + Ma, positions + Ma, Mb, d_x_norm_ + static_cast<size_t>(Ma) * kHiddenSize,
-                    err_out, /*sp_active=*/true);
-                d_slot_ids_  = saved_slots;
-                d_positions_ = saved_pos;
-                if (!kv_b_ok) return false;
+            if (!l20_resume_active) {
+                // Write Layer 20 compressed KV + index K for ALL M rows (A then B) BEFORE cropping!
+                const LayerWeights& lw20 = weights_->layer(20);
+                const size_t ro_a = static_cast<size_t>(R) * static_cast<size_t>(Ma_sp_stride);
+                const size_t ro_b = static_cast<size_t>(Ma) + static_cast<size_t>(R) * static_cast<size_t>(Mb_sp_stride);
+                if (Ma_sp > 0) {
+                    // Pass 16H: L20 KV source write only needs d_x_norm_ (d_hc_mixes_/d_act_fp8_ are discarded
+                    // immediately by Cyclic-4/CED transition!) -> avoid wasted full-M 40-split hilo GEMM!
+                    rt_mhc_pre_mix_rmsnorm_kernel<<<Ma_sp, 256, 0, stream_>>>(
+                        d_h4_a_ + ro_a * kHcMult * kHiddenSize, d_pre_mix_a_ + ro_a * kHcMult,
+                        lw20.attn_norm.data, lw20.attn_norm.dtype,
+                        d_x_norm_ + ro_a * kHiddenSize, Ma_sp, kHiddenSize, kRmsNormEps);
+                }
+                if (!run_kv_source_write(20, slot_ids, positions, Ma, d_x_norm_, err_out, /*sp_active=*/true)) {
+                    return false;
+                }
+                if (Mb_sp > 0) {
+                    rt_mhc_pre_mix_rmsnorm_kernel<<<Mb_sp, 256, 0, stream_>>>(
+                        d_h4_a_ + ro_b * kHcMult * kHiddenSize, d_pre_mix_a_ + ro_b * kHcMult,
+                        lw20.attn_norm.data, lw20.attn_norm.dtype,
+                        d_x_norm_ + ro_b * kHiddenSize, Mb_sp, kHiddenSize, kRmsNormEps);
+                }
+                {
+                    int32_t* saved_slots = d_slot_ids_;
+                    int32_t* saved_pos   = d_positions_;
+                    d_slot_ids_  = saved_slots + Ma;
+                    d_positions_ = saved_pos + Ma;
+                    const bool kv_b_ok = run_kv_source_write(
+                        20, slot_ids + Ma, positions + Ma, Mb, d_x_norm_ + static_cast<size_t>(Ma) * kHiddenSize,
+                        err_out, /*sp_active=*/true);
+                    d_slot_ids_  = saved_slots;
+                    d_positions_ = saved_pos;
+                    if (!kv_b_ok) return false;
+                }
             }
             l20_kv_prewritten = true;
+
+            // Opt-in L20 Encoder/Decoder Boundary Checkpoint capture (right BEFORE exact-CED crop).
+            // Publication (`prov.valid = true`) is deferred until `forward_tokens` exits cleanly
+            // after stream sync + comm fault check + numerical quarantine check.
+            if (!l20_resume_active && l20_cap_guard.armed_dst != nullptr &&
+                ds41::l20_boundary::env_l20_boundary_ckpt_enabled() &&
+                ced_active && ced_exact_trim && !vis_chunk_active_ &&
+                !l20_cap_guard.armed_prompt_has_vision && l20_cap_guard.armed_prefix_hash != 0ULL &&
+                single_slot_contig && cfg_.end_layer == kNumLayers &&
+                (l20_cap_guard.armed_slot < 0 || l20_cap_guard.armed_slot == slot_ids[0])) {
+                const auto sl = ds41::l20_boundary::L20TailSlice::compute(
+                    M, Ma, Mb, R, weights_->world_size(), ds41::l20_boundary::kTailRows);
+                if (sl.ok) {
+                    L20FrontierCheckpoint& dst = *l20_cap_guard.armed_dst;
+                    dst.invalidate();
+                    dst.slice = sl;
+                    dst.prov.p_ckpt            = positions[M - 1] + 1;
+                    dst.prov.chunk_M           = M;
+                    dst.prov.Ma                = Ma;
+                    dst.prov.Mb                = Mb;
+                    dst.prov.pp_mode           = static_cast<int32_t>(pp_sel.selected_mode);
+                    dst.prov.rank              = R;
+                    dst.prov.world_size        = weights_->world_size();
+                    dst.prov.prefix_hash       = l20_cap_guard.armed_prefix_hash;
+                    dst.prov.ced_exact_trim    = true;
+                    dst.prov.p21b_mhc_on       = l20_eff_p21b_mhc_on;
+                    dst.prov.p21b_pipe_on      = l20_eff_p21b_pipe_on;
+                    dst.prov.glp_l20_folded    = pp_glp_l20_folded;
+                    dst.prov.prompt_has_vision = false;
+                    dst.prov.glp_namespace_id  = glp_cache_namespace_id_;
+                    const int sid = slot_ids[0];
+                    for (int src = 0; src < kNumKvSources; ++src) {
+                        dst.prov.comp_len[static_cast<size_t>(src)] = kv_pool_.slot_comp_len(sid, src);
+                    }
+                    dst.h4_a_bf16.resize(static_cast<size_t>(sl.a_cnt) * kHcMult * kHiddenSize);
+                    dst.pm_a_f32.resize(static_cast<size_t>(sl.a_cnt) * kHcMult);
+                    dst.h4_b_bf16.resize(static_cast<size_t>(sl.b_cnt) * kHcMult * kHiddenSize);
+                    dst.pm_b_f32.resize(static_cast<size_t>(sl.b_cnt) * kHcMult);
+                    dst.enc_win_ring_bf16.resize(ds41::l20_boundary::kEncRingElems);
+                    dst.carry_ckv.resize(ds41::l20_boundary::kCarryElems);
+                    dst.carry_cscore.resize(ds41::l20_boundary::kCarryElems);
+
+                    if (sl.a_cnt > 0) {
+                        if (!check_cuda(cudaMemcpyAsync(
+                                dst.h4_a_bf16.data(),
+                                d_h4_a_ + static_cast<size_t>(sl.a_g0) * kHcMult * kHiddenSize,
+                                dst.h4_a_bf16.size() * sizeof(uint16_t),
+                                cudaMemcpyDeviceToHost, stream_), "D2H L20 ckpt h4_a", err_out) ||
+                            !check_cuda(cudaMemcpyAsync(
+                                dst.pm_a_f32.data(),
+                                d_pre_mix_a_ + static_cast<size_t>(sl.a_g0) * kHcMult,
+                                dst.pm_a_f32.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream_), "D2H L20 ckpt pm_a", err_out)) {
+                            dst.invalidate();
+                            return false;
+                        }
+                    }
+                    if (sl.b_cnt > 0) {
+                        if (!check_cuda(cudaMemcpyAsync(
+                                dst.h4_b_bf16.data(),
+                                d_h4_a_ + static_cast<size_t>(sl.b_g0) * kHcMult * kHiddenSize,
+                                dst.h4_b_bf16.size() * sizeof(uint16_t),
+                                cudaMemcpyDeviceToHost, stream_), "D2H L20 ckpt h4_b", err_out) ||
+                            !check_cuda(cudaMemcpyAsync(
+                                dst.pm_b_f32.data(),
+                                d_pre_mix_a_ + static_cast<size_t>(sl.b_g0) * kHcMult,
+                                dst.pm_b_f32.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream_), "D2H L20 ckpt pm_b", err_out)) {
+                            dst.invalidate();
+                            return false;
+                        }
+                    }
+                    const size_t full_ring_elems = static_cast<size_t>(kv_pool_.num_layers()) * kSwaWindow * kHeadDim;
+                    const size_t ring_off = static_cast<size_t>(sid) * full_ring_elems;
+                    const size_t carry_off = static_cast<size_t>(sid) * ds41::l20_boundary::kCarryElems;
+                    if (!check_cuda(cudaMemcpyAsync(
+                            dst.enc_win_ring_bf16.data(), kv_pool_.d_win_ring() + ring_off,
+                            ds41::l20_boundary::kEncRingBytes, cudaMemcpyDeviceToHost, stream_), "D2H L20 ckpt ring", err_out) ||
+                        !check_cuda(cudaMemcpyAsync(
+                            dst.carry_ckv.data(), kv_pool_.d_carry_ckv() + carry_off,
+                            ds41::l20_boundary::kCarryElems * sizeof(float), cudaMemcpyDeviceToHost, stream_), "D2H L20 ckpt ckv", err_out) ||
+                        !check_cuda(cudaMemcpyAsync(
+                            dst.carry_cscore.data(), kv_pool_.d_carry_cscore() + carry_off,
+                            ds41::l20_boundary::kCarryElems * sizeof(float), cudaMemcpyDeviceToHost, stream_), "D2H L20 ckpt cscore", err_out) ||
+                        !check_cuda(cudaMemcpyAsync(
+                            dst.carry_pos.data(), kv_pool_.d_carry_pos() + static_cast<size_t>(sid) * 3u,
+                            3u * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "D2H L20 ckpt cpos", err_out)) {
+                        dst.invalidate();
+                        return false;
+                    }
+                    if (!check_cuda(cudaStreamSynchronize(stream_), "sync L20 boundary capture", err_out)) {
+                        dst.invalidate();
+                        return false;
+                    }
+                    l20_cap_guard.pending_dst = &dst;
+                    l20_cap_guard.pending_slot = sid;
+                }
+            }
 
             const int new_off = compute_ced_win_off(20, 0);
             if (new_off >= M) {
@@ -2930,6 +3122,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens CED sync";
             return false;
         }
+        l20_cap_guard.publish_if_healthy();
         return true;
     }
 
@@ -3144,6 +3337,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 return false;
             }
             if (out) out->sampled.clear();
+            l20_cap_guard.publish_if_healthy();
             return true;
         }
         // A terminal prompt needs just one candidate. Use the same
@@ -3237,6 +3431,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 }
             }
         }
+        l20_cap_guard.publish_if_healthy();
         return true;
     }
 
@@ -3252,6 +3447,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens no-head sync";
         return false;
     }
+    l20_cap_guard.publish_if_healthy();
     return true;
 }
 
