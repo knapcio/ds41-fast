@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ds41_config.h"
+#include "ds41_engram_ingraph.hpp"
 
 #include <algorithm>
 #include <array>
@@ -255,6 +256,8 @@ inline DecodeGraphKey make_decode_graph_segment_key(
         // 0x40: layer 14's projection ran ahead on a side stream (DS41_EARLY_WORK), the graph has the gate only.
         k.engram_mask        = static_cast<uint8_t>(engram_bits & 0x42u);
     } else {
+        // Full segment preserves 0x01 (L1), 0x02 (L14), 0x20 (Idea #2 in-graph device-polled wait),
+        // and 0x40 (DS41_EARLY_WORK L14 side-stream hoist).
         k.engram_mask        = engram_bits;
     }
     return k;
@@ -587,6 +590,23 @@ struct DecodeGraphGate {
         const char* e = std::getenv("DS41_GRAPH_ENGRAM_SPLIT");
         if (!e || e[0] == '\0') return true;
         return std::atoi(e) != 0;
+    }
+
+    // Idea #2: Unified 1-Segment In-Graph Device-Polled Engram Decode CUDA Graph
+    // (`DS41_ENGRAM_INGRAPH_WAIT=1`, strictly opt-in default OFF until proven on 4-node cluster).
+    static bool parse_engram_ingraph_env() noexcept {
+        return ds41::engram_ingraph::enabled_from_env();
+    }
+
+    static bool should_use_engram_ingraph(
+        bool ingraph_env_enabled,
+        bool use_engram_split,
+        bool has_query_hook,
+        bool has_dispatch_buf,
+        int M
+    ) noexcept {
+        return ds41::engram_ingraph::should_use_ingraph_decode(
+            ingraph_env_enabled, use_engram_split, has_query_hook, has_dispatch_buf, M);
     }
 
     // Pass 12B: 0-ULP Short-Context Indexer Skip in ordinary decode (`DS41_DECODE_SHORT_IDX_SKIP=1` default ON).

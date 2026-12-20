@@ -96,6 +96,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_MHC_SIDE_STREAM_PREFILL` | `0` | opt-in | mHC side stream in prefill |
+| `DS41_ENGRAM_INGRAPH_WAIT` | `0` | opt-in | Single-graph decode with device-polled Engram readiness |
 | `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
 | `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
 | `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |
@@ -271,3 +272,5 @@ Keep these unset (`0`) in production; enable selectively during profiling or res
 | `DS41_CERT_HI4_LOW_M` | `0` | Decoupled low-M 4-bit certified head plane (empirically slower than INT8 at `M >= 4`). |
 | `DS41_CED_P42D_PERSIST_M32` | `0` | Persistent M32 CED W2 mode (empirically slower on GB10 cold prefill). |
 | `DS41_ENGRAM_DRAFT_PREFETCH_L14` | unset (auto) | Auto enables L14 draft prefetch for `C1` and disables for `C > 1`; leave unset unless testing. |
+| `DS41_ENGRAM_INGRAPH_WAIT` | `0` | Unifies the 3-segment decode Engram CUDA graph into a single graph using double-buffered mapped slots and device-polled readiness (preserving `DS41_EARLY_WORK=15` L14 hoist). Requires `DS41_CUDA_GRAPH=1`, `DS41_GRAPH_ENGRAM_SPLIT=1`, 4-rank packed4k compact decode RoCE, and `M <= 96`; must be set identically on all ranks (checked by startup digest). |
+| `DS41_ENGRAM_WAIT_TIMEOUT_MS` | `5000` | Bounded device (`%globaltimer`) and host wait timeout in milliseconds (`1..60000`) when `DS41_ENGRAM_INGRAPH_WAIT=1`. |

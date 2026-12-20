@@ -1084,6 +1084,9 @@ struct Tp4CommHooks {
     // Inspect the mapped fault word after a system-release publication without
     // draining later work already queued on the decode stream.
     std::function<bool()> check_queued_fault;
+    // Poison/abort cluster transport (both Direct-MR ring and peer_links_) on fatal rank-local fault
+    // so peers' collectives and background worker threads fail fast instead of hanging.
+    std::function<void()> poison_transport;
 };
 
 // Header-only helper to bind `DualRailRoceLink` peers into `Tp4CommHooks`
@@ -1205,6 +1208,26 @@ struct EngramRuntimeProvider {
 
     // Optional external NVMe io_uring readers for L1 (`readers[0]`) and L14 (`readers[1]`).
     std::array<ds41::engram::RawUringEngramReader*, kNumEngramLayers> uring_readers{};
+
+    // Idea #2 (`DS41_ENGRAM_INGRAPH_WAIT=1`): Double-buffered mapped slot hooks for unified
+    // 1-segment decode CUDA graph with device-polled readiness and terminal error/timeout sentinel.
+    std::function<bool(int M)> is_ingraph_batch_expected;
+    std::function<bool(
+        const int32_t* h_slot_ids,
+        const int32_t* h_token_ids,
+        const int32_t* h_positions,
+        int M,
+        ds41::engram_ingraph::EngramInGraphStepDesc* out_desc
+    )> query_ingraph_step;
+    std::function<bool(int li, uint64_t seq, uint64_t timeout_ns)> wait_ingraph_layer;
+    std::function<bool(
+        uint64_t seq,
+        uint64_t timeout_ns,
+        bool* out_l1_ok,
+        bool* out_l14_ok,
+        bool* out_worker_timed_out
+    )> finish_ingraph_step;
+    std::function<void(uint64_t seq)> cancel_ingraph_step;
 };
 
 // ============================================================================
@@ -1378,6 +1401,7 @@ public:
         const EngramRuntimeProvider& engram = EngramRuntimeProvider{},
         std::string* err_out = nullptr
     );
+    bool drain_streams() noexcept;
     void destroy();
 
     bool is_initialized() const noexcept { return initialized_; }
@@ -2113,6 +2137,8 @@ public:
     bool cuda_graph_enabled() const noexcept { return cuda_graph_enabled_; }
     bool graph_engram_split_enabled() const noexcept { return graph_engram_split_enabled_; }
     void set_graph_engram_split_enabled(bool enabled) noexcept { graph_engram_split_enabled_ = enabled; }
+    bool graph_engram_ingraph_enabled() const noexcept { return graph_engram_ingraph_enabled_; }
+    void set_graph_engram_ingraph_enabled(bool enabled) noexcept { graph_engram_ingraph_enabled_ = enabled; }
     DecodeGraphCacheStats decode_graph_stats() const noexcept;
     const DsparkStepProfile& last_dspark_profile() const noexcept { return dspark_profile_; }
 
@@ -2397,6 +2423,8 @@ private:
     bool start_seam_prefetch(std::string* err_out);
     bool early_l14_active(int M, bool split_graph) const noexcept;
     bool run_engram_l14_early(int M, std::string* err_out);
+    bool run_engram_l14_early_ingraph(int M, const uint8_t* d_raw_slots, uint64_t seq,
+                                      uint64_t timeout_ns, std::string* err_out);
     bool run_seed_stage_body(int M, std::string* err_out);
     bool stage_dspark_seed(const int32_t* positions, int M, std::string* err_out);
     bool commit_staged_seed(const int32_t* slots, const int32_t* rows, const int32_t* positions, int count,
@@ -3119,6 +3147,17 @@ private:
     __nv_bfloat16* d_engram_rows_l14_     = nullptr; // [min(max_M, kDecodeGraphMaxM), 6144] pre-staged Engram L14 rows
     bool           cuda_graph_enabled_         = true;
     bool           graph_engram_split_enabled_ = true;
+    bool           graph_engram_ingraph_enabled_ = false;
+    bool           engram_ig_stream_quarantined_ = false;
+    uint64_t       engram_ingraph_timeout_ns_ = ds41::engram_ingraph::kDefaultTimeoutMs * 1000000ULL;
+    bool           ingraph_engram_active_ = false;
+    ds41::engram_ingraph::EngramInGraphStepDesc ingraph_engram_desc_{};
+    ds41::engram_ingraph::EngramStepDispatch*   h_engram_ig_dispatch_ = nullptr;
+    ds41::engram_ingraph::EngramStepDispatch*   d_engram_ig_dispatch_ = nullptr;
+    ds41::engram_ingraph::EngramMappedSlotCtrl* h_l14_early_kv_ctrl_  = nullptr;
+    ds41::engram_ingraph::EngramMappedSlotCtrl* d_l14_early_kv_ctrl_  = nullptr;
+    ds41::engram_ingraph::EngramWaitTelemetry*  h_l14_early_telem_    = nullptr;
+    ds41::engram_ingraph::EngramWaitTelemetry*  d_l14_early_telem_    = nullptr;
     bool           comp_pair_preloaded_        = false;
     bool           kv_cap_prechecked_     = false;
     uint8_t        prestaged_engram_mask_ = 0u;

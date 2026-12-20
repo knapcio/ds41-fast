@@ -509,7 +509,12 @@ $(BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp vision/ds41_vision
 
 PARITY_HEADERS := include/ds41_block_verify.hpp include/ds41_c1_decode.hpp include/ds41_c1_gpu_pipeline.cuh include/ds41_c1_routing_tree.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_dspark_packed_head.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_kv_layout.hpp include/ds41_l2pf_windows.hpp include/ds41_mhc_behind_ar.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_router_l2_prefetch.hpp include/ds41_spec.hpp include/ds41_ytree_cont.hpp
 
-$(BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_early_publish.hpp include/ds41_nvme_kv_tier.hpp include/ds41_prefill_slice.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_glp.hpp | $(BUILD)
+$(BUILD)/test_engram_ingraph_wait_host: tests/test_engram_ingraph_wait_host.cpp include/ds41_engram_ingraph.hpp include/ds41_decode_graph.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/test_engram_ingraph_wait_host.cpp -o $@
+
+test-host: $(BUILD)/test_engram_ingraph_wait_host
+
+$(BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_early_publish.hpp include/ds41_engram_ingraph.hpp include/ds41_nvme_kv_tier.hpp include/ds41_prefill_slice.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_glp.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_shipped_defaults_host.cpp -o $@
 
 test-host: $(BUILD)/test_shipped_defaults_host
@@ -669,6 +674,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_l2pf_windows_host
 	./$(BUILD)/test_early_publish_host
 	./$(BUILD)/test_early_work_host
+	./$(BUILD)/test_engram_ingraph_wait_host
 	./$(BUILD)/test_p41d_tree_120_host
 	./$(BUILD)/test_p41i_moe_cut_host
 	./$(BUILD)/test_p41c_gpu_pipeline_host
@@ -766,6 +772,9 @@ $(ASAN_BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/d
 $(ASAN_BUILD)/test_early_publish_host: tests/test_early_publish_host.cpp include/ds41_early_publish.hpp include/ds41_fast.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_early_publish_host.cpp -o $@
 
+$(ASAN_BUILD)/test_engram_ingraph_wait_host: tests/test_engram_ingraph_wait_host.cpp include/ds41_engram_ingraph.hpp include/ds41_decode_graph.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_engram_ingraph_wait_host.cpp -o $@
+
 $(ASAN_BUILD)/test_mhc_side_stream_host: tests/test_mhc_side_stream_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_mhc_side_stream_host.cpp -o $@
 
@@ -796,6 +805,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_mhc_side_stream_host \
 	$(ASAN_BUILD)/test_l2pf_windows_host \
 	$(ASAN_BUILD)/test_early_publish_host \
+	$(ASAN_BUILD)/test_engram_ingraph_wait_host \
 	$(ASAN_BUILD)/test_numeric_guard_host \
 	$(ASAN_BUILD)/test_prefill_slice_host \
 	$(ASAN_BUILD)/test_p17b_mhc_host \

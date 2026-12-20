@@ -898,6 +898,9 @@ public:
             hooks.allgather_host_small = [this](const void* local_in, void* out_all, size_t bytes_per_rank, uint32_t seq) -> bool {
                 return this->hypercube_allgather_host_small(local_in, out_all, bytes_per_rank, seq);
             };
+            hooks.poison_transport = [this]() {
+                this->mark_poisoned();
+            };
             if (ring_direct_active()) {
                 hooks.is_graph_capturable = true;
                 hooks.graph_max_allreduce_elems = ring_max_elems_;
@@ -3965,6 +3968,11 @@ private:
 
     void quiesce_and_poison_ring() noexcept {
         poisoned_ = true;
+        for (size_t p = 0; p < peer_links_.size(); ++p) {
+            if (peer_links_[p]) {
+                peer_links_[p]->mark_poisoned();
+            }
+        }
         if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
             ds41::comm::ring_host_or_release_u32(
                 &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);

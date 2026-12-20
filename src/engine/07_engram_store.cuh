@@ -204,6 +204,7 @@ public:
         sparse_a2a_enabled_ = parse_sparse_a2a_enabled();
         gpu_dequant_enabled_ = ds41::engram::engram_gpu_dequant_enabled_from_env();
         lookahead_enabled_ = ds41::engram::engram_lookahead_enabled_from_env();
+        ingraph_wait_enabled_ = ds41::engram_ingraph::enabled_from_env();
         sp_min_m_ = parse_sp_min_m();
 
         const int lids[2] = {ds41::kEngramLayers[0], ds41::kEngramLayers[1]};
@@ -399,6 +400,58 @@ public:
                 sync_h2d_stream_ = nullptr;
             }
 
+            // Idea #2 (`DS41_ENGRAM_INGRAPH_WAIT=1`): Allocate fixed-address double-buffered
+            // pinned+mapped 264B raw slots + control + telemetry (2.33 MiB total, only when opted in).
+            if (ingraph_wait_enabled_) {
+                auto alloc_mapped_raw = [&](void** hp, void** dp, size_t bytes, const char* tag) -> bool {
+                    void* h = nullptr;
+                    cudaError_t err = cudaHostAlloc(&h, bytes, cudaHostAllocMapped);
+                    if (err != cudaSuccess) {
+                        std::fprintf(stderr, "[ds41_engine] rank=%d FATAL: Engram %s cudaHostAlloc(%zu) failed: %s\n",
+                                     rank, tag, bytes, cudaGetErrorString(err));
+                        return false;
+                    }
+                    std::memset(h, 0, bytes);
+                    void* d = nullptr;
+                    err = cudaHostGetDevicePointer(&d, h, 0);
+                    if (err != cudaSuccess) {
+                        (void)cudaFreeHost(h);
+                        std::fprintf(stderr, "[ds41_engine] rank=%d FATAL: Engram %s cudaHostGetDevicePointer failed: %s\n",
+                                     rank, tag, cudaGetErrorString(err));
+                        return false;
+                    }
+                    *hp = h;
+                    *dp = d;
+                    return true;
+                };
+                bool ig_ok = true;
+                for (int i = 0; i < 2 && ig_ok; ++i) {
+                    void* hc = nullptr; void* dc = nullptr;
+                    void* hr = nullptr; void* dr = nullptr;
+                    void* ht = nullptr; void* dt = nullptr;
+                    ig_ok =
+                        alloc_mapped_raw(&hc, &dc,
+                                         static_cast<size_t>(ds41::engram_ingraph::kNumSlots) *
+                                             sizeof(ds41::engram_ingraph::EngramMappedSlotCtrl),
+                                         "ingraph_ctrl") &&
+                        alloc_mapped_raw(&hr, &dr,
+                                         static_cast<size_t>(ds41::engram_ingraph::kNumSlots) *
+                                             ds41::engram_ingraph::kSlotStrideBytes,
+                                         "ingraph_raw") &&
+                        alloc_mapped_raw(&ht, &dt,
+                                         sizeof(ds41::engram_ingraph::EngramWaitTelemetry),
+                                         "ingraph_telem");
+                    if (hc) { ingraph_ctrl_h_[i]  = static_cast<ds41::engram_ingraph::EngramMappedSlotCtrl*>(hc); ingraph_ctrl_d_[i]  = static_cast<ds41::engram_ingraph::EngramMappedSlotCtrl*>(dc); }
+                    if (hr) { ingraph_raw_h_[i]   = static_cast<uint8_t*>(hr);                                   ingraph_raw_d_[i]   = static_cast<uint8_t*>(dr); }
+                    if (ht) { ingraph_telem_h_[i] = static_cast<ds41::engram_ingraph::EngramWaitTelemetry*>(ht);  ingraph_telem_d_[i] = static_cast<ds41::engram_ingraph::EngramWaitTelemetry*>(dt); }
+                }
+                if (!ig_ok) {
+                    close();
+                    return false;
+                }
+                ingraph_slots_ready_ = true;
+            }
+
             // Start persistent background prefetch thread (overlaps L1 with L0, L14 with L2..L13)
             if (prefetch_enabled_) {
                 start_prefetch_thread();
@@ -519,6 +572,10 @@ public:
             const uint32_t mode = 0x34334400u | (draft_pf_forks_ ? 1u : 0u) |
                                   (draft_pf_enabled_ ? 2u : 0u); // "43D"
             h = fnv1a_update(h, &mode, sizeof(mode));
+        }
+        if (ingraph_wait_enabled_) {
+            const uint32_t ig_tag = ds41::engram_ingraph::kStartupDigestTag;
+            h = fnv1a_update(h, &ig_tag, sizeof(ig_tag));
         }
         for (int i = 0; i < 2; ++i) {
             const uint8_t la = layers_[i].active ? 1u : 0u;
@@ -646,11 +703,13 @@ public:
         return touched_bytes;
     }
 
-    void close() {
+    void close(bool free_ingraph_mapped = true) {
+        cancel_pending_ingraph();
         stop_prefetch_thread();
         engram_pool_l1_.stop();
         engram_pool_l14_.stop();
         apst_keepalive_.stop();
+        const bool can_free_ig = free_ingraph_mapped && !ingraph_quarantined_;
         for (int i = 0; i < 2; ++i) {
             if (pf_h2d_ev_[i]) {
                 (void)wait_h2d_event_safe(pf_h2d_ev_[i], pf_h2d_ev_recorded_[i], pf_h2d_stream_[i], "close_pf");
@@ -663,7 +722,18 @@ public:
             pf_raw_buf_[i].free_buf();
             parked_.buf[i].free_buf();
             parked_.raw_buf[i].free_buf();
+            if (can_free_ig) {
+                if (ingraph_ctrl_h_[i])  { (void)cudaFreeHost(ingraph_ctrl_h_[i]); }
+                if (ingraph_raw_h_[i])   { (void)cudaFreeHost(ingraph_raw_h_[i]); }
+                if (ingraph_telem_h_[i]) { (void)cudaFreeHost(ingraph_telem_h_[i]); }
+            }
+            ingraph_ctrl_h_[i]  = nullptr; ingraph_ctrl_d_[i]  = nullptr;
+            ingraph_raw_h_[i]   = nullptr; ingraph_raw_d_[i]   = nullptr;
+            ingraph_telem_h_[i] = nullptr; ingraph_telem_d_[i] = nullptr;
         }
+        ingraph_slots_ready_ = false;
+        ingraph_quarantined_ = false;
+        pf_ingraph_seq_ = 0ULL;
         drop_parked_batch();
         if (d_engram_raw_stage_) {
             (void)cudaFree(d_engram_raw_stage_);
@@ -923,6 +993,37 @@ public:
             (cluster_ != nullptr) &&
             cluster_->can_async_prefill_engram_roce();
 
+        // Idea #2 (`DS41_ENGRAM_INGRAPH_WAIT=1`): Arm double-buffered mapped raw slot + monotonic seq.
+        const bool ingraph_batch = ds41::engram_ingraph::can_arm_ingraph_batch(
+            ingraph_wait_enabled_,
+            decode_compact,
+            async_roce_ready,
+            M,
+            layers_[0].active && layers_[0].is_packed4k,
+            layers_[1].active && layers_[1].is_packed4k,
+            ingraph_slots_ready_,
+            ingraph_quarantined_);
+        uint64_t next_ingraph_seq = 0ULL;
+        if (ingraph_batch) {
+            ingraph_seq_ = ds41::engram_ingraph::next_seq(ingraph_seq_);
+            next_ingraph_seq = ingraph_seq_;
+            const uint32_t sidx = ds41::engram_ingraph::slot_index_for_seq(next_ingraph_seq);
+            const uint32_t exp_rows =
+                static_cast<uint32_t>(M) * static_cast<uint32_t>(ds41::runtime::kEngramRowsPerLayer);
+            for (int li = 0; li < 2; ++li) {
+                ingraph_ctrl_h_[li][sidx].expected_rows = exp_rows;
+                ingraph_ctrl_h_[li][sidx].host_pub_ns   = 0ULL;
+                __atomic_store_n(
+                    &ingraph_ctrl_h_[li][sidx].state_seq,
+                    ds41::engram_ingraph::pack_state(next_ingraph_seq, ds41::engram_ingraph::SlotStatus::kPending),
+                    __ATOMIC_RELEASE);
+                __atomic_store_n(
+                    &ingraph_telem_h_[li]->fault,
+                    ds41::engram_ingraph::kFaultNone,
+                    __ATOMIC_RELEASE);
+            }
+        }
+
             {
                 std::lock_guard<std::mutex> lk(pf_mu_);
                 pf_mode_ = PfJobMode::Batch;
@@ -934,6 +1035,7 @@ public:
                 pf_async_roce_ = async_roce_ready;
                 pf_decode_compact_ = decode_compact;
                 pf_async_prefill_capable_ = async_prefill_capable;
+                pf_ingraph_seq_ = next_ingraph_seq;
                 pf_lookahead_job_ = false;
                 pf_prefill_roce_mode_ = async_prefill_capable ? 0 : -1;
                 pf_prefill_roce_layer_ = {{false, false}};
@@ -1046,6 +1148,32 @@ public:
         la_toks4_.clear();
     }
 
+    // Immediately publish terminal kError sentinel for any still-pending in-graph Engram sequence
+    // BEFORE waiting for GPU streams or worker idle (prevents teardown/cancel deadlocks).
+    void cancel_pending_ingraph(uint64_t target_seq = 0ULL) noexcept {
+        if (!ingraph_slots_ready_) return;
+        uint64_t seq = target_seq;
+        if (seq == 0ULL) {
+            std::lock_guard<std::mutex> lk(pf_mu_);
+            pf_cancel_.store(true, std::memory_order_release);
+            seq = pf_ingraph_seq_;
+        } else {
+            pf_cancel_.store(true, std::memory_order_release);
+        }
+        if (seq != 0ULL) {
+            const uint32_t sidx = ds41::engram_ingraph::slot_index_for_seq(seq);
+            for (int li = 0; li < 2; ++li) {
+                if (ingraph_ctrl_h_[li] != nullptr) {
+                    (void)ds41::engram_ingraph::cas_publish_state_host(
+                        &ingraph_ctrl_h_[li][sidx].state_seq,
+                        seq,
+                        ds41::engram_ingraph::SlotStatus::kError);
+                }
+            }
+        }
+        pf_cv_.notify_all();
+    }
+
     // Drains any remaining background prefetch work at the end of forward_tokens
     // (no-op in ~20 ns on normal completion since L14 finished 25+ layers earlier).
     void finish_batch(bool preserve_launched_lookahead = false) noexcept {
@@ -1060,13 +1188,45 @@ public:
             return;
         }
         clear_lookahead_state();
+        uint64_t cancel_ig_seq = 0ULL;
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
             draft_pf_stop_.store(true, std::memory_order_release);
             pf_cancel_.store(true, std::memory_order_release);
+            cancel_ig_seq = pf_ingraph_seq_;
+            pf_ingraph_seq_ = 0ULL;
+        }
+        // P0.3: Publish terminal kError sentinel BEFORE waiting for worker idle so a stalled
+        // producer can never outlive the GPU timeout or deadlock GPU stream drain.
+        if (cancel_ig_seq != 0ULL && ingraph_slots_ready_) {
+            const uint32_t sidx = ds41::engram_ingraph::slot_index_for_seq(cancel_ig_seq);
+            for (int li = 0; li < 2; ++li) {
+                if (ingraph_ctrl_h_[li] != nullptr) {
+                    (void)ds41::engram_ingraph::cas_publish_state_host(
+                        &ingraph_ctrl_h_[li][sidx].state_seq,
+                        cancel_ig_seq,
+                        ds41::engram_ingraph::SlotStatus::kError);
+                }
+            }
         }
         pf_cv_.notify_all();
-        wait_prefetch_idle();
+        if (ingraph_quarantined_) {
+            bool idle = false;
+            {
+                std::unique_lock<std::mutex> lk(pf_mu_);
+                idle = pf_cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                    return !pf_layer_active_[0] && !pf_layer_active_[1];
+                });
+            }
+            if (!idle) {
+                // P1: Do NOT clear worker-owned caches or reset batch state while a stalled
+                // worker may still be unwinding; leave quarantined until teardown aborts transport.
+                if (world_size_ > 1 && cluster_) cluster_->mark_poisoned();
+                return;
+            }
+        } else {
+            wait_prefetch_idle();
+        }
         step_pf_cache_.clear();
         step_pf_cache_l14_.clear();
         pf_M_ = 0;
@@ -1215,6 +1375,51 @@ public:
         prov.arm_async_prefill_roce = [this](bool allow_async_roce, bool l1_needed, bool l14_needed) {
             this->arm_async_prefill_roce(allow_async_roce, l1_needed, l14_needed);
         };
+        prov.is_ingraph_batch_expected = [this](int M) -> bool {
+            const bool fuse_decode =
+                parse_fuse_decode_allowed() &&
+                (M > 0 && M <= 96) &&
+                layers_[0].active && layers_[1].active &&
+                layers_[0].is_packed4k && layers_[1].is_packed4k &&
+                (world_size_ > 1) && (cluster_ != nullptr) && cluster_->is_active();
+            const bool async_roce_ready =
+                async_roce_enabled_ && !fuse_decode && (world_size_ > 1) && (cluster_ != nullptr) &&
+                cluster_->is_active();
+            const bool compact_m_ok =
+                (M >= 1 && M <= ds41::engram_dpf::kCompactRoceMaxM);
+            const bool decode_compact =
+                decode_compact_roce_enabled_ && gpu_dequant_enabled_ && !fuse_decode &&
+                compact_m_ok && (world_size_ == 4) && (cluster_ != nullptr) &&
+                cluster_->can_compact_engram_roce(M) &&
+                layers_[0].active && layers_[0].is_packed4k &&
+                layers_[1].active && layers_[1].is_packed4k;
+            return ds41::engram_ingraph::can_arm_ingraph_batch(
+                ingraph_wait_enabled_, decode_compact, async_roce_ready, M,
+                layers_[0].active && layers_[0].is_packed4k,
+                layers_[1].active && layers_[1].is_packed4k,
+                ingraph_slots_ready_, false);
+        };
+        prov.query_ingraph_step = [this](
+            const int32_t* h_slot_ids,
+            const int32_t* h_token_ids,
+            const int32_t* h_positions,
+            int M,
+            ds41::engram_ingraph::EngramInGraphStepDesc* out_desc
+        ) -> bool {
+            return this->query_ingraph_step_impl(h_slot_ids, h_token_ids, h_positions, M, out_desc);
+        };
+        prov.wait_ingraph_layer = [this](int li, uint64_t seq, uint64_t timeout_ns) -> bool {
+            return this->wait_ingraph_layer_impl(li, seq, timeout_ns);
+        };
+        prov.finish_ingraph_step = [this](
+            uint64_t seq, uint64_t timeout_ns,
+            bool* out_l1_ok, bool* out_l14_ok, bool* out_worker_timed_out
+        ) -> bool {
+            return this->finish_ingraph_step_impl(seq, timeout_ns, out_l1_ok, out_l14_ok, out_worker_timed_out);
+        };
+        prov.cancel_ingraph_step = [this](uint64_t seq) {
+            this->cancel_pending_ingraph(seq);
+        };
         return prov;
     }
 
@@ -1243,6 +1448,7 @@ private:
         bool consumed = false;
         bool sparse_a2a = false;
         bool raw_gpu_dequant = false;
+        uint64_t gathered_ingraph_seq = 0ULL;
         int  next_m0 = 0;
         size_t sparse_local_own_count = 0u;
         uint64_t cache_hits = 0;
@@ -2445,10 +2651,17 @@ private:
         if (!pf_thread_started_) return;
         draft_pf_stop_.store(true, std::memory_order_release);
         pf_cancel_.store(true, std::memory_order_release);
+        bool any_active = false;
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
             pf_stopping_ = true;
+            any_active = pf_layer_active_[0] || pf_layer_active_[1];
             ++pf_job_gen_;
+        }
+        // P0.3: If any producer worker is still executing in-flight Engram transport during
+        // teardown or after quarantine, poison transport BEFORE join() so peer_links_ aborts fast.
+        if ((any_active || ingraph_quarantined_) && world_size_ > 1 && cluster_) {
+            cluster_->mark_poisoned();
         }
         pf_cv_.notify_all();
         for (int li = 0; li < 2; ++li) {
@@ -2835,6 +3048,7 @@ private:
             bool cur_async_roce = false;
             bool cur_decode_compact = false;
             bool cur_async_prefill_capable = false;
+            uint64_t cur_ingraph_seq = 0ULL;
             bool cur_rows_ready = false; // unpark_batch(): pf_buf_/pf_scratch_ already hold this layer
             PrefetchLayerState cur_ready_state{};
             bool cur_lookahead = false;
@@ -2856,6 +3070,7 @@ private:
                 cur_async_roce = pf_async_roce_;
                 cur_decode_compact = pf_decode_compact_;
                 cur_async_prefill_capable = pf_async_prefill_capable_;
+                cur_ingraph_seq = pf_ingraph_seq_;
                 cur_rows_ready = pf_mode_ == PfJobMode::Batch && pf_rows_ready_[li];
                 if (cur_rows_ready) cur_ready_state = pf_layer_[li];
                 pf_rows_ready_[li] = false;
@@ -2925,6 +3140,7 @@ private:
             bool used_sparse = false;
             bool used_raw_gpu = false;
             bool need_deferred_commit = false;
+            uint64_t gathered_ig_seq = 0ULL;
             size_t local_own_cnt = 0u;
             uint64_t hits = 0u, misses = 0u;
             const auto l1_submit_cb = (li == 0 && prio_l1_mode_ == 1 && !cur_fused && !cur_async_roce &&
@@ -3052,13 +3268,25 @@ private:
                                 if (ok) {
                                     const size_t total_expected =
                                         static_cast<size_t>(cur_M) * ds41::runtime::kEngramRowsPerLayer;
+                                    const bool use_mapped_dst =
+                                        (cur_ingraph_seq != 0ULL && ingraph_raw_h_[li] != nullptr);
+                                    uint8_t* dst_raw =
+                                        use_mapped_dst
+                                            ? (ingraph_raw_h_[li] +
+                                               static_cast<size_t>(
+                                                   ds41::engram_ingraph::slot_index_for_seq(cur_ingraph_seq)) *
+                                                   ds41::engram_ingraph::kSlotStrideBytes)
+                                            : pf_raw_buf_[li].data();
                                     ok = cluster_->hypercube_allgather_compact_268b(
                                         pf_scratch_[li].decode_compact_tx.data(),
                                         local_own_cnt,
                                         total_expected,
-                                        pf_raw_buf_[li].data(),
+                                        dst_raw,
                                         /*from_bg_thread=*/true);
                                     did_bg_roce = ok;
+                                    if (ok && use_mapped_dst) {
+                                        gathered_ig_seq = cur_ingraph_seq;
+                                    }
                                 }
                             }
                         } else {
@@ -3104,12 +3332,30 @@ private:
             }
             if (l1_submit_cb) notify_l1_nvme_submitted();
 
+            // Idea #2: Publish release sequence (or explicit terminal kError sentinel!) directly
+            // to pinned+mapped GPU-visible control word BEFORE acquiring `pf_mu_` so GPU wakes
+            // with zero host mutex/futex latency! Uses atomic CAS from kPending so a late worker
+            // finishing after cancellation/timeout can never overwrite kError back to kReady.
+            if (cur_ingraph_seq != 0ULL && ingraph_ctrl_h_[li] != nullptr) {
+                const uint32_t sidx = ds41::engram_ingraph::slot_index_for_seq(cur_ingraph_seq);
+                const bool cancelled = pf_cancel_.load(std::memory_order_acquire);
+                const ds41::engram_ingraph::SlotStatus st =
+                    (ok && did_bg_roce && !cancelled) ? ds41::engram_ingraph::SlotStatus::kReady
+                                                      : ds41::engram_ingraph::SlotStatus::kError;
+                ingraph_ctrl_h_[li][sidx].host_pub_ns = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                (void)ds41::engram_ingraph::cas_publish_state_host(
+                    &ingraph_ctrl_h_[li][sidx].state_seq, cur_ingraph_seq, st);
+            }
+
             {
                 std::lock_guard<std::mutex> lk(pf_mu_);
                 pf_layer_[li].ok = ok;
                 pf_layer_[li].gathered = did_bg_roce;
                 pf_layer_[li].sparse_a2a = used_sparse;
                 pf_layer_[li].raw_gpu_dequant = used_raw_gpu;
+                pf_layer_[li].gathered_ingraph_seq = gathered_ig_seq;
                 pf_layer_[li].sparse_local_own_count = local_own_cnt;
                 pf_layer_[li].draft_hits = ok ? pf_scratch_[li].draft_hits : 0;
                 pf_layer_[li].cache_hits = hits;
@@ -3168,6 +3414,131 @@ private:
             return false;
         }
         return true;
+    }
+
+    // Idea #2: Query whether the active background batch prefetch is armed for in-graph
+    // device-polled readiness and return fixed CUDA-graph-invariant mapped pointers.
+    bool query_ingraph_step_impl(
+        const int32_t* h_slot_ids,
+        const int32_t* h_token_ids,
+        const int32_t* h_positions,
+        int M,
+        ds41::engram_ingraph::EngramInGraphStepDesc* out_desc
+    ) noexcept {
+        if (!out_desc || !ingraph_wait_enabled_ || !ingraph_slots_ready_ ||
+            ingraph_quarantined_ || !pf_thread_started_) {
+            return false;
+        }
+        if (M <= 0 || M > ds41::engram_ingraph::kMaxM || pf_M_ != M) {
+            return false;
+        }
+        if (!matches_prefetched_chunk(0, h_slot_ids, h_token_ids, h_positions, M) ||
+            !matches_prefetched_chunk(1, h_slot_ids, h_token_ids, h_positions, M)) {
+            return false;
+        }
+        uint64_t seq = 0ULL;
+        {
+            std::lock_guard<std::mutex> lk(pf_mu_);
+            if (pf_mode_ != PfJobMode::Batch || pf_ingraph_seq_ == 0ULL ||
+                !pf_decode_compact_ || !pf_async_roce_ || pf_fused_decode_) {
+                return false;
+            }
+            seq = pf_ingraph_seq_;
+        }
+        out_desc->seq = seq;
+        for (int li = 0; li < 2; ++li) {
+            out_desc->d_ctrl[li]  = ingraph_ctrl_d_[li];
+            out_desc->d_raw[li]   = ingraph_raw_d_[li];
+            out_desc->d_telem[li] = ingraph_telem_d_[li];
+            out_desc->h_telem[li] = ingraph_telem_h_[li];
+        }
+        return true;
+    }
+
+    // Bounded wait on CPU for worker `li` (typically L14 for DS41_EARLY_WORK=15 L14 hoist) to finish
+    // writing raw 264B rows for `seq` into its double-buffered mapped slot. Never hangs past `timeout_ns`.
+    bool wait_ingraph_layer_impl(int li, uint64_t seq, uint64_t timeout_ns) noexcept {
+        if (li < 0 || li >= 2 || seq == 0ULL || !pf_thread_started_ || ingraph_quarantined_) return false;
+        const auto dur = std::chrono::nanoseconds(
+            timeout_ns > 0ULL ? timeout_ns : (ds41::engram_ingraph::kDefaultTimeoutMs * 1000000ULL));
+        bool done = false;
+        bool ok = false;
+        {
+            std::unique_lock<std::mutex> lk(pf_mu_);
+            done = pf_cv_.wait_for(lk, dur, [&]() {
+                return pf_layer_[li].ready || !pf_layer_active_[li] || pf_ingraph_seq_ != seq || pf_stopping_;
+            });
+            ok = done && (pf_ingraph_seq_ == seq) && pf_layer_[li].ready && pf_layer_[li].ok && pf_layer_[li].gathered;
+        }
+        if (!done) {
+            // Producer stalled past timeout budget -> cancel, quarantine mapped slots, poison cluster,
+            // and CAS-publish kError so GPU wait exits cleanly.
+            ingraph_quarantined_ = true;
+            cancel_pending_ingraph(seq);
+            if (world_size_ > 1 && cluster_) cluster_->mark_poisoned();
+            return false;
+        }
+        return ok;
+    }
+
+    // Bounded post-sync completion check & telemetry harvest for an in-graph Engram step.
+    bool finish_ingraph_step_impl(
+        uint64_t seq,
+        uint64_t timeout_ns,
+        bool* out_l1_ok,
+        bool* out_l14_ok,
+        bool* out_worker_timed_out
+    ) noexcept {
+        bool ok[2] = {false, false};
+        bool timed_out = false;
+        uint64_t hits[2] = {0u, 0u};
+        uint64_t misses[2] = {0u, 0u};
+        uint64_t dhits[2] = {0u, 0u};
+        double lock_ms = 0.0;
+        double deq_ms = 0.0;
+        const auto dur = std::chrono::nanoseconds(
+            timeout_ns > 0ULL ? timeout_ns : (ds41::engram_ingraph::kDefaultTimeoutMs * 1000000ULL));
+        {
+            std::unique_lock<std::mutex> lk(pf_mu_);
+            const bool done = pf_cv_.wait_for(lk, dur, [&]() {
+                return ((pf_layer_[0].ready || !pf_layer_active_[0]) &&
+                        (pf_layer_[1].ready || !pf_layer_active_[1])) ||
+                       pf_ingraph_seq_ != seq || pf_stopping_;
+            });
+            if (!done) {
+                timed_out = true;
+            } else {
+                for (int li = 0; li < 2; ++li) {
+                    ok[li] = (pf_ingraph_seq_ == seq) && pf_layer_[li].ready && pf_layer_[li].ok && pf_layer_[li].gathered;
+                    hits[li]   = pf_layer_[li].cache_hits;
+                    misses[li] = pf_layer_[li].cache_misses;
+                    dhits[li]  = pf_layer_[li].draft_hits;
+                    lock_ms   += pf_layer_[li].lock_ms;
+                    deq_ms    += pf_layer_[li].deq_ms;
+                    pf_layer_[li].consumed = true;
+                    pf_layer_[li].next_m0 = pf_M_;
+                }
+            }
+        }
+        if (out_l1_ok)  *out_l1_ok  = ok[0];
+        if (out_l14_ok) *out_l14_ok = ok[1];
+        if (out_worker_timed_out) *out_worker_timed_out = timed_out;
+        if (timed_out) {
+            ingraph_quarantined_ = true;
+            cancel_pending_ingraph(seq);
+            if (world_size_ > 1 && cluster_) cluster_->mark_poisoned();
+            return false;
+        }
+        StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
+        if (prof) {
+            prof->engram_draft_hits[0] += dhits[0];
+            prof->engram_draft_hits[1] += dhits[1];
+            prof->engram_cache_hits    += hits[0] + hits[1];
+            prof->engram_cache_misses  += misses[0] + misses[1];
+            prof->engram_lock_ms       += lock_ms;
+            prof->engram_deq_ms        += deq_ms;
+        }
+        return ok[0] && ok[1];
     }
 
     ds41::runtime::EngramFetchStatus fetch_rows_impl(
@@ -3454,8 +3825,12 @@ private:
                     if (!ensure_device_raw_stage(raw_bytes)) {
                         return ds41::runtime::EngramFetchStatus::ERROR;
                     }
+                    const uint8_t* raw_base = ds41::engram_ingraph::select_legacy_raw_base(
+                        pf_layer_[li].gathered_ingraph_seq,
+                        ingraph_raw_h_[li],
+                        pf_raw_buf_[li].data());
                     const uint8_t* src_raw =
-                        pf_raw_buf_[li].data() +
+                        raw_base +
                         (static_cast<size_t>(m0) + row_off) * ds41::runtime::kEngramRowsPerLayer *
                             ds41::engram::kPhysicalRowBytes;
                     __nv_bfloat16* dst = d_engram_rows_bf16 + row_off * ds41::runtime::kEngramFlatDim;
@@ -3678,6 +4053,7 @@ private:
             pf_async_roce_ = false;
             pf_decode_compact_ = la_decode_compact;
             pf_async_prefill_capable_ = la_async_prefill_capable;
+            pf_ingraph_seq_ = 0ULL;
             pf_lookahead_job_ = true;
             pf_prefill_roce_mode_ = la_async_prefill_capable ? 0 : -1;
             pf_prefill_roce_layer_ = {{false, false}};
@@ -3718,6 +4094,17 @@ private:
     bool sparse_a2a_enabled_ = parse_sparse_a2a_enabled();
     bool gpu_dequant_enabled_ = ds41::engram::engram_gpu_dequant_enabled_from_env();
     bool lookahead_enabled_ = ds41::engram::engram_lookahead_enabled_from_env();
+    bool ingraph_wait_enabled_ = ds41::engram_ingraph::enabled_from_env();
+    bool ingraph_slots_ready_ = false;
+    bool ingraph_quarantined_ = false;
+    uint64_t ingraph_seq_ = 0ULL;
+    uint64_t pf_ingraph_seq_ = 0ULL;
+    std::array<ds41::engram_ingraph::EngramMappedSlotCtrl*, 2> ingraph_ctrl_h_{{nullptr, nullptr}};
+    std::array<ds41::engram_ingraph::EngramMappedSlotCtrl*, 2> ingraph_ctrl_d_{{nullptr, nullptr}};
+    std::array<uint8_t*, 2> ingraph_raw_h_{{nullptr, nullptr}};
+    std::array<uint8_t*, 2> ingraph_raw_d_{{nullptr, nullptr}};
+    std::array<ds41::engram_ingraph::EngramWaitTelemetry*, 2> ingraph_telem_h_{{nullptr, nullptr}};
+    std::array<ds41::engram_ingraph::EngramWaitTelemetry*, 2> ingraph_telem_d_{{nullptr, nullptr}};
     bool par_cache_enabled_ = ds41::engram::engram_par_cache_enabled_from_env();
     bool direct_dst_enabled_ = ds41::engram::engram_direct_dst_enabled_from_env();
     int  sp_min_m_ = parse_sp_min_m();
@@ -3833,6 +4220,7 @@ private:
         int  M = 0, pp_ma = 0, roce_mode = -1;
         bool pp_ab = false, fused = false, fused_ok = false, async_roce = false;
         bool compact = false, async_prefill = false, lookahead_job = false, l1_nvme = false, l1_roce = false;
+        uint64_t ingraph_seq = 0ULL;
         std::array<bool, 2> roce_layer{{false, false}};
     } parked_;
     std::array<bool, 2> pf_rows_ready_{{false, false}};
@@ -3869,6 +4257,7 @@ private:
         std::swap(pf_async_roce_, p.async_roce);
         std::swap(pf_decode_compact_, p.compact);
         std::swap(pf_async_prefill_capable_, p.async_prefill);
+        std::swap(pf_ingraph_seq_, p.ingraph_seq);
         std::swap(pf_lookahead_job_, p.lookahead_job);
         std::swap(pf_l1_nvme_done_, p.l1_nvme);
         std::swap(pf_l1_roce_done_, p.l1_roce);

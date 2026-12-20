@@ -1134,7 +1134,12 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     abandon_prefill_slice_locked(engine);
     nvme_kv_close(engine); // before CMD_SHUTDOWN: rank 0 may still send spills
     // Stop Engram background prefetch threads BEFORE tearing down RoCE / Sparknet transport!
-    engine->engram_store.close();
+    // Cancel any pending in-graph Engram sentinel and drain GPU streams FIRST so no in-flight
+    // GPU kernel can read mapped Engram slots while `engram_store.close()` frees them.
+    // If GPU stream drain fails, quarantine mapped slots instead of freeing them (avoid UAF).
+    engine->engram_store.cancel_pending_ingraph();
+    const bool gpu_streams_drained = engine->tp4_runtime.drain_streams();
+    engine->engram_store.close(/*free_ingraph_mapped=*/gpu_streams_drained);
     // Rank 0 notifies workers with CMD_SHUTDOWN before tearing down RoCE / CUDA state!
     engine->cluster.shutdown_and_close(engine->cfg.rank == 0);
     engine->nvme_kv.reset(); // its thread reads KV pages: stop it before the runtime goes away

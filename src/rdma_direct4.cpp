@@ -503,7 +503,8 @@ struct DualRailRoceLink::RailState {
     bool wait_both(uint32_t wire_gen, size_t expected_chunk, size_t total_nbytes,
                    bool dual_rail, int timeout_ms = 5000,
                    const std::chrono::steady_clock::time_point* post_tp = nullptr,
-                   HopSkewSample* skew_out = nullptr) {
+                   HopSkewSample* skew_out = nullptr,
+                   const std::atomic<bool>* abort_flag = nullptr) {
         const uint32_t expected_imm = encode_imm_tag(wire_gen, total_nbytes, dual_rail, rail_id);
         const uint32_t expected_len = static_cast<uint32_t>(expected_chunk);
         const uint64_t expected_wr_id = encode_send_wr_id(expected_imm, expected_len);
@@ -536,6 +537,7 @@ struct DualRailRoceLink::RailState {
             if (n < 0) return false;
             if (n == 0) {
                 if ((++empty_polls & 4095u) == 0u) {
+                    if (abort_flag && abort_flag->load(std::memory_order_acquire)) return false;
                     if (std::chrono::steady_clock::now() > deadline) return false;
                 }
                 continue;
@@ -1050,7 +1052,7 @@ bool DualRailRoceLink::wait_exchange_full_duplex() {
     const std::chrono::steady_clock::time_point* post_ptr = profile_skew_ ? &post_tp_ : nullptr;
     if (!dual) {
         HopSkewSample s0{};
-        if (!r0_->wait_both(gen, nbytes, nbytes, false, 5000, post_ptr, profile_skew_ ? &s0 : nullptr)) {
+        if (!r0_->wait_both(gen, nbytes, nbytes, false, 5000, post_ptr, profile_skew_ ? &s0 : nullptr, &poisoned_)) {
             poisoned_ = true;
             return false;
         }
@@ -1060,8 +1062,8 @@ bool DualRailRoceLink::wait_exchange_full_duplex() {
         const size_t rem  = nbytes - half;
         HopSkewSample s0{};
         HopSkewSample s1{};
-        if (!r0_->wait_both(gen, half, nbytes, true, 5000, post_ptr, profile_skew_ ? &s0 : nullptr) ||
-            !r1_->wait_both(gen, rem, nbytes, true, 5000, post_ptr, profile_skew_ ? &s1 : nullptr)) {
+        if (!r0_->wait_both(gen, half, nbytes, true, 5000, post_ptr, profile_skew_ ? &s0 : nullptr, &poisoned_) ||
+            !r1_->wait_both(gen, rem, nbytes, true, 5000, post_ptr, profile_skew_ ? &s1 : nullptr, &poisoned_)) {
             poisoned_ = true;
             return false;
         }

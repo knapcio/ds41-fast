@@ -577,7 +577,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (with_draft) draft_profile_pending_ = false;
     staged_seed_.clear();
     auto sync_forward = [&](bool decode, const char* tag, bool copy_taps = true, bool queue_c1 = false,
-                            bool stage_seed = false) -> bool {
+                            bool stage_seed = false,
+                            const std::function<bool()>& pre_retire_check = nullptr) -> bool {
         const bool counts = (decode || short_prompt) && profile_experts_ && M <= kDecodeGraphMaxM;
         const auto dma = ds41::c1::transfer(ds41::moe_tetris::kTetrisBufBytes,
             decode && copy_taps && tetris_step_tap_mask != 0u, counts);
@@ -608,6 +609,12 @@ bool Ds41Tp4Runtime::forward_tokens(
             pipe->queueing = false;
             if (!ok || !check_cuda(c1_pipe::poll(pipe->current().verified, pipe->sequence, stream_),
                                    "C1 verification", err_out)) return false;
+            // P0.2: Validate in-graph Engram telemetry + cross-rank fault agreement BEFORE
+            // `finish_prefetch()` clears `pf_ingraph_seq_` or starts the next C1 draft prefetch!
+            if (pre_retire_check && !pre_retire_check()) {
+                (void)cudaStreamSynchronize(stream_);
+                return false;
+            }
             const auto& slot = pipe->current();
             if (!slot.fault && !slot.packet.reason && engram_.start_c1_prefetch &&
                 h_dspark_stream_mb_ && engram_dpf::engram_draft_prefetch_enabled_from_env()) {
@@ -1178,8 +1185,219 @@ bool Ds41Tp4Runtime::forward_tokens(
                 l1_lid,
                 l14_lid);
 
+            ds41::engram_ingraph::EngramInGraphStepDesc ig_desc{};
+            bool use_engram_ingraph = false;
+            bool ig_l14_early = false;
+            bool ig_l14_early_ok = true;
+            std::string ig_l14_early_err;
+            if (DecodeGraphGate::should_use_engram_ingraph(
+                    graph_engram_ingraph_enabled_,
+                    use_engram_split,
+                    static_cast<bool>(engram_.query_ingraph_step),
+                    /*has_dispatch_buf=*/true,
+                    M)) {
+                const bool ig_expected =
+                    !engram_.is_ingraph_batch_expected || engram_.is_ingraph_batch_expected(M);
+                if (ig_expected) {
+                    const bool local_ready =
+                        !engram_ig_stream_quarantined_ &&
+                        h_engram_ig_dispatch_ != nullptr && d_engram_ig_dispatch_ != nullptr &&
+                        engram_.query_ingraph_step(slot_ids, token_ids, positions, M, &ig_desc) &&
+                        ig_desc.seq != 0ULL &&
+                        ig_desc.d_ctrl[0] != nullptr && ig_desc.d_ctrl[1] != nullptr &&
+                        ig_desc.d_raw[0] != nullptr && ig_desc.d_raw[1] != nullptr &&
+                        ig_desc.d_telem[0] != nullptr && ig_desc.d_telem[1] != nullptr;
+                    if (local_ready) {
+                        use_engram_ingraph = true;
+                    } else if (weights_->world_size() > 1) {
+                        // P0.4: Deterministic cluster gate expected an in-graph batch; never silently
+                        // fall back on one rank while peers run in-graph. Poison transport & fail closed.
+                        if (comm_.poison_transport) comm_.poison_transport();
+                        if (err_out) {
+                            *err_out = "Engram in-graph batch expected by cluster config but unavailable/quarantined on rank";
+                        }
+                        return false;
+                    }
+                }
+            }
+
+            struct InGraphScopeGuard {
+                Ds41Tp4Runtime* rt = nullptr;
+                uint64_t seq = 0ULL;
+                bool l14_early = false;
+                bool finalized = false;
+                ~InGraphScopeGuard() noexcept {
+                    if (rt) {
+                        if (!finalized && seq != 0ULL) {
+                            // P1.1: On any early/error exit, publish terminal kError sentinels FIRST
+                            // and drain GPU streams so no kernel can still read mapped slots/dispatch.
+                            if (l14_early && rt->h_l14_early_kv_ctrl_ != nullptr) {
+                                const uint32_t sidx = ds41::engram_ingraph::slot_index_for_seq(seq);
+                                (void)ds41::engram_ingraph::cas_publish_state_host(
+                                    &rt->h_l14_early_kv_ctrl_[sidx].state_seq,
+                                    seq,
+                                    ds41::engram_ingraph::SlotStatus::kError);
+                            }
+                            if (rt->engram_.cancel_ingraph_step) {
+                                rt->engram_.cancel_ingraph_step(seq);
+                            }
+                            if (rt->comm_.poison_transport) {
+                                rt->comm_.poison_transport();
+                            }
+                            if (!rt->engram_ig_stream_quarantined_) {
+                                (void)rt->drain_streams(); // sets engram_ig_stream_quarantined_ on CUDA error
+                            }
+                        }
+                        rt->ingraph_engram_active_ = false;
+                        rt->ingraph_engram_desc_ = {};
+                    }
+                }
+            };
+            InGraphScopeGuard ig_scope_guard{use_engram_ingraph ? this : nullptr, ig_desc.seq, false, false};
+
+            bool ig_finalized = false;
+            bool ig_final_ok = true;
+            auto finalize_ingraph_engram = [&]() -> bool {
+                if (!use_engram_ingraph) return true;
+                if (ig_finalized) return ig_final_ok;
+                ig_finalized = true;
+
+                // P0.3: Check device fault telemetry FIRST so a GPU timeout never waits unboundedly
+                // on a stalled host producer.
+                const uint32_t f_l1 = (ig_desc.h_telem[0] != nullptr)
+                    ? __atomic_load_n(&ig_desc.h_telem[0]->fault, __ATOMIC_ACQUIRE)
+                    : ds41::engram_ingraph::kFaultNone;
+                const uint32_t f_l14 = ig_l14_early
+                    ? __atomic_load_n(&h_l14_early_telem_->fault, __ATOMIC_ACQUIRE)
+                    : ((ig_desc.h_telem[1] != nullptr)
+                           ? __atomic_load_n(&ig_desc.h_telem[1]->fault, __ATOMIC_ACQUIRE)
+                           : ds41::engram_ingraph::kFaultNone);
+                const bool dev_faulted =
+                    (f_l1 != ds41::engram_ingraph::kFaultNone) ||
+                    (f_l14 != ds41::engram_ingraph::kFaultNone) ||
+                    !ig_l14_early_ok;
+
+                bool l1_ok = true;
+                bool l14_ok = true;
+                bool worker_timed_out = false;
+                bool finish_ok = true;
+                if (engram_.finish_ingraph_step) {
+                    const uint64_t wait_budget_ns = dev_faulted ? 5000000ULL : engram_ingraph_timeout_ns_;
+                    finish_ok = engram_.finish_ingraph_step(
+                        ig_desc.seq, wait_budget_ns, &l1_ok, &l14_ok, &worker_timed_out);
+                }
+
+                const bool local_ok = finish_ok && l1_ok && l14_ok && !worker_timed_out && !dev_faulted;
+                // P0.4: Step-wide cross-rank fault agreement BEFORE committing KV or accepting outputs!
+                // Safe on `peer_links_` because both L1/L14 workers have finished (or cluster is already
+                // poisoned on `worker_timed_out`, making `cluster_all_ranks_ok` return false immediately).
+                const bool all_ok = cluster_all_ranks_ok(
+                    local_ok, ds41::engram_ingraph::kFaultAgreeTag ^ ig_desc.seq);
+                if (!all_ok) {
+                    if (comm_.poison_transport) comm_.poison_transport();
+                    if (ig_l14_early && s_early_ != nullptr && !engram_ig_stream_quarantined_) {
+                        // P0.3: Deadline-bounded drain on `s_early_` (never unbounded cudaStreamSynchronize).
+                        bool early_drained = false;
+                        if (ev_early_join_ != nullptr &&
+                            cudaEventRecord(ev_early_join_, s_early_) == cudaSuccess) {
+                            const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                            uint32_t spins = 0u;
+                            for (;;) {
+                                const cudaError_t q = cudaEventQuery(ev_early_join_);
+                                if (q == cudaSuccess) { early_drained = true; break; }
+                                if (q != cudaErrorNotReady) break;
+                                if (std::chrono::steady_clock::now() >= dl) break;
+                                if (++spins > 64u) std::this_thread::yield();
+                            }
+                        }
+                        if (!early_drained) engram_ig_stream_quarantined_ = true;
+                    }
+                    ig_final_ok = false;
+                    if (err_out) {
+                        *err_out = "Engram in-graph wait failed/disagreed across ranks (seq=" +
+                                   std::to_string(ig_desc.seq) +
+                                   " local_ok=" + std::to_string(local_ok ? 1 : 0) +
+                                   " l1_ok=" + std::to_string(l1_ok ? 1 : 0) +
+                                   " l14_ok=" + std::to_string(l14_ok ? 1 : 0) +
+                                   " l14_early_ok=" + std::to_string(ig_l14_early_ok ? 1 : 0) +
+                                   " worker_to=" + std::to_string(worker_timed_out ? 1 : 0) +
+                                   " f_l1=" + std::to_string(f_l1) +
+                                   " f_l14=" + std::to_string(f_l14) +
+                                   (ig_l14_early_err.empty() ? "" : (" err=" + ig_l14_early_err)) + ")";
+                    }
+                    return false;
+                }
+                ig_scope_guard.finalized = true;
+                ig_final_ok = true;
+                return true;
+            };
+
             uint8_t engram_bits = 0u;
-            if (use_engram_split) {
+            if (use_engram_ingraph) {
+                // Idea #2: Unify Seg A + Seg B + Seg C into ONE single cached verify CUDA graph!
+                // Device-side `rt_engram_wait_seq_kernel` acquires readiness directly from
+                // double-buffered mapped 264B slots right before L1 and L14 dequant.
+                ig_l14_early =
+                    early_l14_active(M, /*split_graph=*/true) &&
+                    h_l14_early_kv_ctrl_ != nullptr && d_l14_early_kv_ctrl_ != nullptr &&
+                    h_l14_early_telem_ != nullptr && d_l14_early_telem_ != nullptr &&
+                    static_cast<bool>(engram_.wait_ingraph_layer);
+                ig_scope_guard.l14_early = ig_l14_early;
+                const uint32_t slot_idx = ds41::engram_ingraph::slot_index_for_seq(ig_desc.seq);
+                if (ig_l14_early) {
+                    __atomic_store_n(
+                        &h_l14_early_kv_ctrl_[slot_idx].state_seq,
+                        ds41::engram_ingraph::pack_state(ig_desc.seq, ds41::engram_ingraph::SlotStatus::kPending),
+                        __ATOMIC_RELEASE);
+                    __atomic_store_n(&h_l14_early_telem_->fault, ds41::engram_ingraph::kFaultNone, __ATOMIC_RELEASE);
+                }
+                h_engram_ig_dispatch_->wait_seq[0]  = ig_desc.seq;
+                h_engram_ig_dispatch_->wait_seq[1]  = ig_desc.seq;
+                h_engram_ig_dispatch_->timeout_ns   = engram_ingraph_timeout_ns_;
+                h_engram_ig_dispatch_->l14_early_kv = ig_l14_early ? 1u : 0u;
+                h_engram_ig_dispatch_->M            = static_cast<uint32_t>(M);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+
+                ingraph_engram_desc_   = ig_desc;
+                ingraph_engram_active_ = true;
+                engram_bits = static_cast<uint8_t>(0x03u | 0x20u | (ig_l14_early ? 0x40u : 0u));
+                prestaged_engram_mask_ = static_cast<uint8_t>(0x80u | engram_bits);
+
+                stop_early_prefetch(); // draft -> verify seam: layer 0 starts now
+                if (!exec_decode_segment(kDecodeGraphSegmentFull, engram_bits)) {
+                    return false; // ig_scope_guard publishes kError sentinels and drains streams
+                }
+                if (ig_l14_early) {
+                    // Kick main-stream pushbuffer immediately before waiting on CPU for L14.
+                    (void)cudaStreamQuery(stream_);
+                    // Main stream is now executing L0..L13 inside ONE single cached graph.
+                    // Bounded wait for L14 raw rows on CPU, project + host-AG onto `d_engram_kv_l14_`
+                    // on `s_early_`, and publish host release readiness (or explicit kError sentinel!).
+                    const bool l14_raw_ok = engram_.wait_ingraph_layer(1, ig_desc.seq, engram_ingraph_timeout_ns_);
+                    if (l14_raw_ok) {
+                        ig_l14_early_ok = run_engram_l14_early_ingraph(
+                            M, ig_desc.d_raw[1], ig_desc.seq, engram_ingraph_timeout_ns_, &ig_l14_early_err);
+                    } else {
+                        ig_l14_early_ok = false;
+                        ig_l14_early_err = "L14 raw engram fetch failed/timed out before early hoist";
+                    }
+                    if (!ig_l14_early_ok) {
+                        (void)ds41::engram_ingraph::cas_publish_state_host(
+                            &h_l14_early_kv_ctrl_[slot_idx].state_seq,
+                            ig_desc.seq,
+                            ds41::engram_ingraph::SlotStatus::kError);
+                        // P0.4: Do not silently skip host all-gather while peers enter it;
+                        // poison cluster transport immediately and fail closed before touching host KV.
+                        if (comm_.poison_transport) comm_.poison_transport();
+                        if (err_out) {
+                            *err_out = "Engram in-graph early L14 failed (seq=" +
+                                       std::to_string(ig_desc.seq) +
+                                       (ig_l14_early_err.empty() ? "" : (": " + ig_l14_early_err)) + ")";
+                        }
+                        return false;
+                    }
+                }
+            } else if (use_engram_split) {
                 prestaged_engram_mask_ = 0x80u;
                 stop_early_prefetch(); // draft -> verify seam: layer 0 starts now
                 if (!exec_decode_segment(kDecodeGraphSegmentA, /*cur_engram_bits=*/0u)) {
@@ -1297,10 +1515,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                 const bool stage_seed = ds41::early_work::seed_on(
                     early_mask_, M, has_dspark() && env_dspark_win_kv() && cfg_.end_layer == kNumLayers,
                     auto_seed_dspark_win, queue_c1, dspark_max_tap_rows_);
-                if (!sync_forward(true, "sync forward_tokens graph", true, queue_c1, stage_seed)) return false;
-                if (tetris_step_tap_mask != 0u) {
-                    tetris_last_m_ = M;
-                    tetris_last_tap_mask_ = tetris_step_tap_mask;
+                if (!sync_forward(true, "sync forward_tokens graph", true, queue_c1, stage_seed,
+                                  use_engram_ingraph ? std::function<bool()>(finalize_ingraph_engram) : nullptr)) {
+                    return false;
                 }
                 // Pass 6A P0-4: Mandatory host ring/comm fault check AFTER forward sync
                 // (including CUDA Graph replay!) BEFORE issuing host argmax or accepting outputs!
@@ -1308,6 +1525,13 @@ bool Ds41Tp4Runtime::forward_tokens(
                 if (check && !check()) {
                     if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens graph sync";
                     return false;
+                }
+                if (!finalize_ingraph_engram()) {
+                    return false;
+                }
+                if (tetris_step_tap_mask != 0u) {
+                    tetris_last_m_ = M;
+                    tetris_last_tap_mask_ = tetris_step_tap_mask;
                 }
 
                 if (queue_c1) {
@@ -1359,13 +1583,16 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (!sync_forward(true, "sync forward_tokens graph")) {
                 return false;
             }
-            if (tetris_step_tap_mask != 0u) {
-                tetris_last_m_ = M;
-                tetris_last_tap_mask_ = tetris_step_tap_mask;
-            }
             if (comm_.check_fault && !comm_.check_fault()) {
                 if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens graph no-head sync";
                 return false;
+            }
+            if (!finalize_ingraph_engram()) {
+                return false;
+            }
+            if (tetris_step_tap_mask != 0u) {
+                tetris_last_m_ = M;
+                tetris_last_tap_mask_ = tetris_step_tap_mask;
             }
             if (do_head && skip_target_sample_eff) {
                 pb_cert_zhat_active_ = use_pb_cert_stage1_graph;

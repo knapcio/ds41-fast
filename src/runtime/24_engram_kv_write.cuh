@@ -23,13 +23,14 @@ bool Ds41Tp4Runtime::run_engram_layer(
                         (lw.engram.k_weight.rows == kHcMult * kHiddenSize);
 
     auto launch_gate = [&](__nv_bfloat16* h4, const __nv_bfloat16* kv, int rows,
-                           const int32_t* row_map, const uint8_t* image_mask) {
+                           const int32_t* row_map, const uint8_t* image_mask,
+                           const uint32_t* fault_flag = nullptr) {
         if (!env_engram_gate_fast()) {
             rt_engram_gate_add_kernel<<<dim3(kHcMult, rows), 256, 0, stream_>>>(
                 h4, kv,
                 lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
                 lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
-                rows, kHiddenSize, kRmsNormEps, row_map, image_mask);
+                rows, kHiddenSize, kRmsNormEps, row_map, image_mask, fault_flag);
             return;
         }
         const auto gate = lw.engram.qk_prod ? rt_engram_gate_add_fast_kernel<true> : rt_engram_gate_add_fast_kernel<false>;
@@ -37,22 +38,67 @@ bool Ds41Tp4Runtime::run_engram_layer(
             h4, kv, lw.engram.qk_prod, q_is_4 || k_is_4,
             lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
             lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
-            rows, kHiddenSize, kRmsNormEps, row_map, image_mask);
+            rows, kHiddenSize, kRmsNormEps, row_map, image_mask, fault_flag);
     };
 
-    // Pass 6A: CUDA-Graph-safe pre-staged Engram path (rows fetched & H2D copied BEFORE graph launch!)
+    // Pass 6A / Idea #2: CUDA-Graph-safe pre-staged or in-graph device-polled Engram path
     if ((prestaged_engram_mask_ & 0x80u) != 0u) {
         const uint8_t bit = (layer_id == ds41::kEngramLayers[0])
             ? 1u
             : ((layer_id == ds41::kEngramLayers[1]) ? 2u : 0u);
         if ((prestaged_engram_mask_ & bit) == 0u) return true;
         __nv_bfloat16* d_rows_src = (layer_id == ds41::kEngramLayers[1]) ? d_engram_rows_l14_ : d_engram_rows_;
-        // Bit 0x40: layer 14 was projected ahead on the side stream (joined before this segment).
+        // Bit 0x40: layer 14 was projected ahead on the side stream (joined before this segment or signaled in-graph).
         const bool ahead = layer_id == ds41::kEngramLayers[1] && (prestaged_engram_mask_ & 0x40u) != 0u;
+        // Bit 0x20 (Idea #2): Acquire readiness in-graph from double-buffered mapped slots and dequant directly.
+        const bool ingraph = ((prestaged_engram_mask_ & 0x20u) != 0u) &&
+                             ingraph_engram_active_ && (d_engram_ig_dispatch_ != nullptr);
+        const uint32_t* gate_fault_flag = nullptr;
+        if (ingraph) {
+            const int li = (layer_id == ds41::kEngramLayers[1]) ? 1 : 0;
+            if (ahead) {
+                gate_fault_flag = &d_l14_early_telem_->fault;
+                if (!check_cuda(
+                        ds41::engram_ingraph::cuda::launch_engram_wait_seq(
+                            d_l14_early_kv_ctrl_,
+                            &d_engram_ig_dispatch_->wait_seq[1],
+                            &d_engram_ig_dispatch_->timeout_ns,
+                            d_l14_early_telem_,
+                            stream_),
+                        "engram_ingraph_wait_l14_early", err_out)) {
+                    return false;
+                }
+            } else {
+                gate_fault_flag = &ingraph_engram_desc_.d_telem[li]->fault;
+                if (!check_cuda(
+                        ds41::engram_ingraph::cuda::launch_engram_wait_seq(
+                            ingraph_engram_desc_.d_ctrl[li],
+                            &d_engram_ig_dispatch_->wait_seq[li],
+                            &d_engram_ig_dispatch_->timeout_ns,
+                            ingraph_engram_desc_.d_telem[li],
+                            stream_),
+                        "engram_ingraph_wait_raw", err_out)) {
+                    return false;
+                }
+                const size_t num_head_rows =
+                    static_cast<size_t>(M) * static_cast<size_t>(kEngramRowsPerLayer);
+                if (!check_cuda(
+                        ds41::engram_ingraph::cuda::launch_engram_dequant_from_mapped_slot(
+                            ingraph_engram_desc_.d_raw[li],
+                            &d_engram_ig_dispatch_->wait_seq[li],
+                            ingraph_engram_desc_.d_telem[li],
+                            d_rows_src,
+                            num_head_rows,
+                            stream_),
+                        "engram_ingraph_dequant", err_out)) {
+                    return false;
+                }
+            }
+        }
         if (!ahead && !run_engram_wkv_proj(d_rows_src, lw.engram.wkv, M, /*sp_active=*/false, err_out)) {
             return false;
         }
-        launch_gate(d_h4, ahead ? d_engram_kv_l14_ : d_engram_kv_, M, nullptr, nullptr);
+        launch_gate(d_h4, ahead ? d_engram_kv_l14_ : d_engram_kv_, M, nullptr, nullptr, gate_fault_flag);
         return check_cuda(cudaGetLastError(), "run_engram_layer_prestaged", err_out);
     }
 

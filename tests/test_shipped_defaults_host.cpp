@@ -26,6 +26,7 @@
 #include "ds41_early_publish.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_engram_hot_cache.hpp"
+#include "ds41_engram_ingraph.hpp"
 #include "ds41_engram_read_rings.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
@@ -142,6 +143,8 @@ std::vector<Row> table() {
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
+        {"DS41_ENGRAM_INGRAPH_WAIT", "0", kOptIn, [] {
+            return b(ds41::engram_ingraph::enabled_from_env()); }},
 
         // Test, debug and profiling switches
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},

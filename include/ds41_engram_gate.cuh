@@ -14,13 +14,19 @@ __global__ void rt_engram_gate_add_kernel(
     uint32_t k_dtype, bool k_is_4stream,
     int M, int H, float eps,
     const int32_t* __restrict__ kv_row_map = nullptr, // Pass 24D: optional [M] -> row in kv_25600
-    const uint8_t* __restrict__ row_image_mask = nullptr // v0.7 VL: 1 => gate 0 (skip Engram residual)
+    const uint8_t* __restrict__ row_image_mask = nullptr, // v0.7 VL: 1 => gate 0 (skip Engram residual)
+    const uint32_t* __restrict__ fault_flag = nullptr // Idea #2: non-zero => skip gate on wait fault
 ) {
     // Grid: (4 streams, M), Block: 256
     const int s = static_cast<int>(blockIdx.x);
     const int m = static_cast<int>(blockIdx.y);
     if (m >= M || s >= kHcMult) return;
     if (row_image_mask != nullptr && row_image_mask[m] != 0u) return;
+    if (fault_flag != nullptr) {
+        uint32_t f = 0u;
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(f) : "l"(fault_flag) : "memory");
+        if (f != 0u) return;
+    }
     const int tid = static_cast<int>(threadIdx.x);
     const int kv_m = (kv_row_map != nullptr) ? __ldg(kv_row_map + m) : m;
 
@@ -79,12 +85,18 @@ __global__ void rt_engram_gate_add_fast_kernel(
     const void* __restrict__ k_weight, uint32_t k_dtype, bool k_is_4stream,
     int M, int H, float eps,
     const int32_t* __restrict__ kv_row_map = nullptr,
-    const uint8_t* __restrict__ row_image_mask = nullptr
+    const uint8_t* __restrict__ row_image_mask = nullptr,
+    const uint32_t* __restrict__ fault_flag = nullptr
 ) {
     const int s = static_cast<int>(blockIdx.x);
     const int m = static_cast<int>(blockIdx.y);
     if (m >= M || s >= kHcMult) return;
     if (row_image_mask != nullptr && row_image_mask[m] != 0u) return;
+    if (fault_flag != nullptr) {
+        uint32_t f = 0u;
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(f) : "l"(fault_flag) : "memory");
+        if (f != 0u) return;
+    }
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31;
     const int kv_m = (kv_row_map != nullptr) ? __ldg(kv_row_map + m) : m;
 

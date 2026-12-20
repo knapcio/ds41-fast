@@ -227,6 +227,93 @@ bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
            check_cuda(cudaStreamWaitEvent(stream_, ev_early_join_, 0), "early L14 join wait", err_out);
 }
 
+// Idea #2 (`DS41_ENGRAM_INGRAPH_WAIT=1`): Same 0-ULP L14 Engram hoist on `s_early_` while the
+// single unified verify CUDA graph executes L0..L13 on `stream_`. Dequants directly from the
+// mapped double-buffered L14 raw slot, runs the exact same projection + host all-gather + unpack
+// into `d_engram_kv_l14_`, and publishes host release readiness to `h_l14_early_kv_ctrl_` so
+// the unified graph's L14 wait kernel acquires it without any graph split or stream join!
+// All host waits on `s_early_` are strictly bounded by `timeout_ns`.
+bool Ds41Tp4Runtime::run_engram_l14_early_ingraph(
+    int M,
+    const uint8_t* d_raw_slots,
+    uint64_t seq,
+    uint64_t timeout_ns,
+    std::string* err_out
+) {
+    if (!d_raw_slots || !d_l14_early_kv_ctrl_ || seq == 0ULL) {
+        if (err_out) *err_out = "run_engram_l14_early_ingraph invalid mapped slot or seq";
+        return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::nanoseconds(
+            timeout_ns > 0ULL ? timeout_ns : (ds41::engram_ingraph::kDefaultTimeoutMs * 1000000ULL));
+    auto wait_event_bounded = [&](cudaEvent_t ev, const char* tag) -> bool {
+        uint32_t spins = 0u;
+        for (;;) {
+            const cudaError_t q = cudaEventQuery(ev);
+            if (q == cudaSuccess) return true;
+            if (q != cudaErrorNotReady) {
+                return check_cuda(q, tag, err_out);
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                engram_ig_stream_quarantined_ = true;
+                if (comm_.poison_transport) comm_.poison_transport();
+                if (err_out) *err_out = std::string(tag) + " timed out";
+                return false;
+            }
+            if (++spins > 64u) {
+                std::this_thread::yield();
+            }
+        }
+    };
+
+    const uint32_t slot_idx = ds41::engram_ingraph::slot_index_for_seq(seq);
+    const size_t num_head_rows = static_cast<size_t>(M) * static_cast<size_t>(kEngramRowsPerLayer);
+    if (!check_cuda(
+            ds41::engram_ingraph::cuda::launch_engram_dequant_from_mapped_direct(
+                d_raw_slots, slot_idx, d_engram_rows_l14_, num_head_rows, s_early_),
+            "early L14 ingraph dequant", err_out)) {
+        return false;
+    }
+    const Fp8WeightView& wkv = weights_->layer(ds41::kEngramLayers[1]).engram.wkv;
+    const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
+        ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+    if (!sharded) {
+        launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, d_engram_kv_l14_, true,
+                          M, kEngramKvOutDim, kEngramFlatDim, 0, 0, s_early_);
+    } else {
+        constexpr int n_local = kEngramKvOutDim / 4;
+        launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, h_early_tx_, true,
+                          M, n_local, kEngramFlatDim, weights_->rank() * n_local, 0, s_early_);
+        if (!check_cuda(cudaEventRecord(ev_early_out_, s_early_), "early L14 ingraph out", err_out) ||
+            !wait_event_bounded(ev_early_out_, "early L14 ingraph sync")) return false;
+        const uint32_t cseq = comm_seq_++;
+        if (!comm_.allgather_host_small(h_early_tx_, h_early_rx_,
+                static_cast<size_t>(M) * n_local * sizeof(__nv_bfloat16), cseq)) {
+            if (err_out) *err_out = "TP4 host all-gather of the layer 14 Engram projection failed (ingraph)";
+            return false;
+        }
+        if (M == 1) {
+            if (!check_cuda(cudaMemcpyAsync(d_engram_kv_l14_, h_early_rx_, kEngramKvOutDim * sizeof(__nv_bfloat16),
+                                            cudaMemcpyHostToDevice, s_early_), "early L14 ingraph H2D", err_out)) return false;
+        } else {
+            ds41::sharded::launch_unpack_rowshard_bf16(h_early_rx_, d_engram_kv_l14_, M, n_local, s_early_);
+        }
+    }
+    ++early_stats_.l14;
+    // Bounded sync on `s_early_` on the free host thread (while GPU runs L1..L13 in the unified graph)
+    // and publish via host CAS release store. Works identically at `least` stream priority (`0`).
+    if (!check_cuda(cudaEventRecord(ev_early_join_, s_early_), "early L14 ingraph done_rec", err_out) ||
+        !wait_event_bounded(ev_early_join_, "early L14 ingraph sync_done")) {
+        return false;
+    }
+    return ds41::engram_ingraph::cas_publish_state_host(
+        &h_l14_early_kv_ctrl_[slot_idx].state_seq,
+        seq,
+        ds41::engram_ingraph::SlotStatus::kReady);
+}
+
 // Window KV of every verify row into `d_seed_stage_`. Reads `d_batch_taps_` and the positions the
 // forward just uploaded (`d_positions_`), both unchanged until the next forward is queued.
 bool Ds41Tp4Runtime::run_seed_stage_body(int M, std::string* err_out) {

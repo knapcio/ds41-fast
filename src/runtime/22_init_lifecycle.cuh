@@ -578,6 +578,43 @@ bool Ds41Tp4Runtime::init(
     }
     cuda_graph_enabled_ = DecodeGraphGate::parse_env_enabled();
     graph_engram_split_enabled_ = DecodeGraphGate::parse_engram_split_env();
+    graph_engram_ingraph_enabled_ = DecodeGraphGate::parse_engram_ingraph_env();
+    engram_ingraph_timeout_ns_ = ds41::engram_ingraph::timeout_ns_from_env();
+    if (graph_engram_ingraph_enabled_) {
+        auto alloc_mapped_raw = [&](void** h_ptr, void** d_ptr, size_t bytes, const char* tag) -> bool {
+            void* hp = nullptr;
+            if (!check_cuda(cudaHostAlloc(&hp, bytes, cudaHostAllocMapped), tag, err_out)) return false;
+            std::memset(hp, 0, bytes);
+            void* dp = nullptr;
+            if (!check_cuda(cudaHostGetDevicePointer(&dp, hp, 0), tag, err_out)) {
+                (void)cudaFreeHost(hp);
+                return false;
+            }
+            *h_ptr = hp;
+            *d_ptr = dp;
+            return true;
+        };
+        void* hd = nullptr; void* dd = nullptr;
+        void* hc = nullptr; void* dc = nullptr;
+        void* ht = nullptr; void* dt = nullptr;
+        const bool ok_ig =
+            alloc_mapped_raw(&hd, &dd, sizeof(ds41::engram_ingraph::EngramStepDispatch), "engram_ig_dispatch") &&
+            alloc_mapped_raw(&hc, &dc,
+                             static_cast<size_t>(ds41::engram_ingraph::kNumSlots) *
+                                 sizeof(ds41::engram_ingraph::EngramMappedSlotCtrl),
+                             "l14_early_kv_ctrl") &&
+            alloc_mapped_raw(&ht, &dt, sizeof(ds41::engram_ingraph::EngramWaitTelemetry), "l14_early_telem");
+        if (hd) { h_engram_ig_dispatch_ = static_cast<ds41::engram_ingraph::EngramStepDispatch*>(hd); d_engram_ig_dispatch_ = static_cast<ds41::engram_ingraph::EngramStepDispatch*>(dd); }
+        if (hc) { h_l14_early_kv_ctrl_  = static_cast<ds41::engram_ingraph::EngramMappedSlotCtrl*>(hc); d_l14_early_kv_ctrl_  = static_cast<ds41::engram_ingraph::EngramMappedSlotCtrl*>(dc); }
+        if (ht) { h_l14_early_telem_    = static_cast<ds41::engram_ingraph::EngramWaitTelemetry*>(ht);  d_l14_early_telem_    = static_cast<ds41::engram_ingraph::EngramWaitTelemetry*>(dt); }
+        if (!ok_ig) {
+            destroy();
+            return false;
+        }
+        std::fprintf(stderr,
+            "[ds41_tp4] rank=%d DS41_ENGRAM_INGRAPH_WAIT=1 (unified 1-segment verify graph, timeout=%llu ms)\n",
+            weights_->rank(), static_cast<unsigned long long>(engram_ingraph_timeout_ns_ / 1000000ULL));
+    }
     if (comm_.is_graph_capturable && !comm_.ring_decode_ag_enabled && comm_.allgather_bf16 &&
         ds41::sharded::any_shard_explicitly_forced()) {
         // Host-sync fallback allgather_bytes cannot run inside CUDA Graph capture.
@@ -1662,10 +1699,18 @@ void Ds41Tp4Runtime::reset_w2_l2_pin_limit() noexcept {
     l2_persist_cur_bytes_ = 0u;
 }
 
+bool Ds41Tp4Runtime::drain_streams() noexcept {
+    bool ok = true;
+    if (s_early_ && cudaStreamSynchronize(s_early_) != cudaSuccess) ok = false;
+    if (s_aux_   && cudaStreamSynchronize(s_aux_)   != cudaSuccess) ok = false;
+    if (stream_  && cudaStreamSynchronize(stream_)  != cudaSuccess) ok = false;
+    if (!ok) engram_ig_stream_quarantined_ = true;
+    return ok;
+}
+
 void Ds41Tp4Runtime::destroy() {
     reset_w2_l2_pin_limit();
-    if (s_aux_) (void)cudaStreamSynchronize(s_aux_);
-    if (stream_) (void)cudaStreamSynchronize(stream_);
+    const bool streams_ok = drain_streams();
     decode_graphs_.invalidate_all();
     invalidate_dspark_body_graphs();
     ds41_prefill_cublaslt_clear_stream(stream_);
@@ -1801,6 +1846,21 @@ void Ds41Tp4Runtime::destroy() {
         free_fwd_h(h_fault_sink_);
         free_fwd_h(h_tetris_eids_);
         free_fwd_h(h_dec_meta_slab_);
+        if (streams_ok && !engram_ig_stream_quarantined_) {
+            free_fwd_h(h_engram_ig_dispatch_);
+            free_fwd_h(h_l14_early_kv_ctrl_);
+            free_fwd_h(h_l14_early_telem_);
+        } else {
+            // Quarantine mapped host buffers on fatal stream-drain failure (avoid UAF).
+            h_engram_ig_dispatch_ = nullptr;
+            h_l14_early_kv_ctrl_  = nullptr;
+            h_l14_early_telem_    = nullptr;
+        }
+        d_engram_ig_dispatch_ = nullptr;
+        d_l14_early_kv_ctrl_  = nullptr;
+        d_l14_early_telem_    = nullptr;
+        ingraph_engram_active_ = false;
+        ingraph_engram_desc_ = {};
         tetris_last_m_ = 0;
         tetris_last_tap_mask_ = 0u;
     }
