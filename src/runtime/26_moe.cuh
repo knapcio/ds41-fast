@@ -1494,7 +1494,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const int dmr_c4_off   = direct_mr_plan.c4_trim_off;
             const bool dmr_lag1 =
                 (dmr_bands >= 2) &&
-                (dmr_q_el * sizeof(float) > ds41::comm::kGpuDirectRingPairwiseMinBytes);
+                (dmr_q_el * sizeof(float) > comm_.w2_direct_mr_pairwise_min_bytes);
             const bool use_ced_w2_p18b =
                 (!use_ced_w2_p24b) &&
                 sp_cyclic4 && (dmr_c4_off >= 0) && (d_moe_sparse_ei_ != nullptr) && (d_shared_out_ != nullptr) &&

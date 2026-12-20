@@ -245,6 +245,22 @@ public:
             }
         }
 
+        // Configure sparknet host-wake policy BEFORE creating/starting either the Direct-MR
+        // mesh or host_ctx_ so ring4's relay thread (sparknet >= v0.9.0) cannot race with
+        // init_host_wake_env() or park indefinitely on relay_parked.
+        // host_ctx_ is driven strictly by roce_host_op() (which calls roce_wake_all()
+        // on every collective), so event-driven futex parking stays enabled by default on
+        // safe topologies/versions unless SPARKNET_ROCE_HOST_WAKE disables it.
+        (void)apply_host_wake_policy(
+            DS41_SPARKNET_VERSION_NUMBER, cfg_.ring4 == 1, std::getenv("SPARKNET_ROCE_HOST_WAKE"),
+            [](int enable) { roce_set_host_wake(enable); },
+            [rank](const HostWakePolicy&) {
+                std::fprintf(stderr,
+                    "[ds41_sparknet] rank=%d WARNING: built with sparknet %s on ring4; forcing host_wake=0 "
+                    "before roce_mesh_create() to avoid the v0.9.x relay oversleep race (docs/switchless-ring.md)\n",
+                    rank, DS41_SPARKNET_VERSION_STRING);
+            });
+
         // 1. Initialize Direct-MR 4-node RoCE mesh on the caller's GpuDirectRing slab.
         const int mesh_blob_sz = roce_mesh_blob_size();
         std::vector<uint8_t> local_mesh_blob(static_cast<size_t>(mesh_blob_sz), 0u);
@@ -319,20 +335,6 @@ public:
             err_out = std::string("host roce_ctx bringup failed: ") + roce_error(host_ctx_);
             shutdown();
             return false;
-        }
-        // host_ctx_ is driven strictly by roce_host_op() (which calls roce_wake_all()
-        // on every collective), so enable event-driven futex parking by default to keep
-        // idle CPU near 0% unless SPARKNET_ROCE_HOST_WAKE is explicitly overridden.
-        const char* host_wake_env = std::getenv("SPARKNET_ROCE_HOST_WAKE");
-        const bool enable_host_wake =
-            (host_wake_env == nullptr || host_wake_env[0] == '\0') ||
-            (host_wake_env[0] == '1' && host_wake_env[1] == '\0');
-        roce_set_host_wake(enable_host_wake ? 1 : 0);
-        if (relay_can_oversleep(DS41_SPARKNET_VERSION_NUMBER, cfg_.ring4 == 1, enable_host_wake)) {
-            std::fprintf(stderr,
-                "[ds41_sparknet] rank=%d WARNING: built with sparknet %s. Since v0.9.0 its relay thread can sleep "
-                "while data for the opposite rank waits. Build with v0.8.0 (docs/switchless-ring.md)\n",
-                rank, DS41_SPARKNET_VERSION_STRING);
         }
         if (roce_start(host_ctx_) != 0) {
             err_out = std::string("host roce_ctx bringup failed: ") + roce_error(host_ctx_);

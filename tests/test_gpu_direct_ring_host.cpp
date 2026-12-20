@@ -4866,6 +4866,140 @@ void test_glp_ag_canonicalization_across_rsag_threshold() {
                 "on all 4 ranks, M = 1..33 across the RS-AG thresholds (engine default M 3 -> 4, struct default M 8 -> 9)\n");
 }
 
+static void test_row_rounded_idx_a2a_pipeline_and_pairwise_sync() {
+    // Hole C regression: DS41_ROCE_CHUNK_KB=513 (525,312 B) exceeds default 512 KiB
+    // (524,288 B) unrounded, but Top-K row-rounding (2064 B/row) caps each chunk at
+    // 254 rows = 524,256 B <= 524,288 B. Direct-MR proxy therefore skips pairwise pacing,
+    // so 2-stage lag-1 pipelining MUST be disabled on row-rounded wire bytes.
+    constexpr size_t kChunk513KiB = 513u * 1024u; // 525,312 B
+    constexpr size_t kChunk514KiB = 514u * 1024u; // 526,336 B
+    constexpr size_t kChunk512KiB = 512u * 1024u; // 524,288 B
+
+    static_assert(kRingIdxTopkRowBytes == 2064u);
+    static_assert(kRingIdxQRowBytes == 2304u);
+    static_assert(ring_row_chunk_rows_cap(kRingIdxTopkRowBytes, kChunk513KiB) == 254u);
+    static_assert(ring_row_chunk_first_wire_bytes(1024u, kRingIdxTopkRowBytes, kChunk513KiB) == 524256u);
+    static_assert(ring_row_chunk_first_wire_bytes(1024u, kRingIdxTopkRowBytes, kChunk514KiB) == 526320u);
+
+    // 513 KiB with default 512 KiB pairwise threshold: MUST disable lag-1 on Direct-MR!
+    CHECK(kChunk513KiB > kGpuDirectRingPairwiseMinBytes, "precondition: unrounded 513 KiB > 512 KiB");
+    CHECK(ring_row_chunk_first_wire_bytes(1024u, kRingIdxTopkRowBytes, kChunk513KiB) <= kGpuDirectRingPairwiseMinBytes,
+          "precondition: 254 * 2064 = 524,256 <= 524,288");
+    CHECK(!ring_row_chunk_pipeline_2stage_allowed(
+              1024u, kRingIdxTopkRowBytes, kChunk513KiB, /*direct_mr_active=*/true, kGpuDirectRingPairwiseMinBytes),
+          "Hole C: 513 KiB Top-K A2A must disable lag-1 under 512 KiB pairwise threshold");
+    // 514 KiB rounds to 255 * 2064 = 526,320 > 524,288: lag-1 allowed when multi-chunk.
+    CHECK(ring_row_chunk_pipeline_2stage_allowed(
+              1024u, kRingIdxTopkRowBytes, kChunk514KiB, /*direct_mr_active=*/true, kGpuDirectRingPairwiseMinBytes),
+          "514 KiB Top-K A2A must allow lag-1 when multi-chunk wire bytes > pairwise_min");
+    // Single chunk (q_rows <= rows_cap) never pipelines.
+    CHECK(!ring_row_chunk_pipeline_2stage_allowed(
+              255u, kRingIdxTopkRowBytes, kChunk514KiB, /*direct_mr_active=*/true, kGpuDirectRingPairwiseMinBytes),
+          "single-chunk Top-K A2A must not enable lag-1");
+    // Non-Direct-MR (exchange_round barrier) still allows multi-chunk lag-1.
+    CHECK(ring_row_chunk_pipeline_2stage_allowed(
+              1024u, kRingIdxTopkRowBytes, kChunk513KiB, /*direct_mr_active=*/false, kGpuDirectRingPairwiseMinBytes),
+          "non-Direct-MR multi-chunk A2A allows lag-1");
+    // Same row-rounding defect on idx_q (2304 B/row): 512 KiB -> 227 * 2304 = 523,008 B.
+    static_assert(ring_row_chunk_rows_cap(kRingIdxQRowBytes, kChunk512KiB) == 227u);
+    static_assert(ring_row_chunk_first_wire_bytes(1024u, kRingIdxQRowBytes, kChunk512KiB) == 523008u);
+    CHECK(!ring_row_chunk_pipeline_2stage_allowed(
+              1024u, kRingIdxQRowBytes, kChunk512KiB, /*direct_mr_active=*/true, 524000u),
+          "Hole C: idx_q 512 KiB rounds to 523,008 <= 524,000 and must disable lag-1");
+    CHECK(ring_row_chunk_pipeline_2stage_allowed(
+              1024u, kRingIdxQRowBytes, kChunk512KiB, /*direct_mr_active=*/true, 523007u),
+          "idx_q 512 KiB wire 523,008 > 523,007 allows lag-1");
+
+    // End-to-end 4-rank Direct-MR proxy verification: prove proxy's pairwise_min_bytes()
+    // agrees with the exact wire boundary at both default (512 KiB) and negotiated (8 MiB).
+    auto verify_proxy_pairwise = [&](size_t negotiated_pairwise_min, uint64_t init_seq,
+                                     size_t sz_a, uint32_t rounds_a, bool acks_a,
+                                     size_t sz_b, uint32_t rounds_b, bool acks_b) {
+        InProcessDirectMrFabric mr_fabric;
+        std::array<GpuDirectRingAllocator, 4> allocs;
+        std::array<std::array<std::unique_ptr<MockDirectMrLink>, 3>, 4> links;
+        std::array<RdmaDirect4MeshT<MockDirectMrLink>, 4> meshes;
+        std::array<GpuDirectRingProxy, 4> proxies;
+
+        for (int r = 0; r < 4; ++r) {
+            GpuDirectRingSlabConfig scfg{};
+            scfg.rank = r;
+            scfg.world_size = 4;
+            scfg.slot_tx_bytes = 4u * 1024u * 1024u;
+            scfg.slot_rx_bytes = 1024u * 1024u;
+            scfg.slot_aux_bytes = 128u * 1024u;
+            scfg.initial_seq = init_seq;
+            scfg.prefer_cu_mem_host_numa = false;
+            scfg.allow_cuda_mapped_fallback = false;
+            scfg.allow_posix_fallback = true;
+            CHECK(allocs[r].allocate_ring_slab(scfg), "Hole C alloc init failed rank=%d", r);
+            mr_fabric.attach_rank(r, static_cast<uint8_t*>(allocs[r].slab_host_ptr()), allocs[r].slab_bytes());
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int k = 0; k < 3; ++k) {
+                links[r][k] = std::make_unique<MockDirectMrLink>(mr_fabric, r, ring_peer_rank(r, k), 1024u * 1024u);
+            }
+            CHECK(meshes[r].init(r, links[r][0].get(), links[r][1].get(), links[r][2].get()),
+                  "Hole C mesh init failed rank=%d", r);
+            GpuDirectRingProxyConfig pcfg{};
+            pcfg.rank = r;
+            pcfg.world_size = 4;
+            pcfg.rsbal_enabled = true;
+            pcfg.rsbal_min_bytes = 4096u;
+            pcfg.pairwise_min_bytes = negotiated_pairwise_min;
+            pcfg.initial_seq = init_seq;
+            pcfg.enable_direct_mr = true;
+            CHECK(proxies[r].start(allocs[r].control_host(), &meshes[r], pcfg),
+                  "Hole C proxy start failed rank=%d", r);
+            CHECK(proxies[r].direct_mr_active(), "Hole C expected direct_mr_active rank=%d", r);
+            CHECK(proxies[r].pairwise_min_bytes() == negotiated_pairwise_min,
+                  "Hole C proxy pairwise_min_bytes() mismatch rank=%d", r);
+        }
+
+        auto run_a2a_wire_size = [&](size_t slice_bytes, uint32_t expected_rounds, bool expect_phase_acks) {
+            const uint64_t acks_before = proxies[0].stats().direct_phase_acks_posted;
+            std::array<uint64_t, 4> seqs{};
+            for (int r = 0; r < 4; ++r) {
+                GpuDirectRingControl* ctrl = allocs[r].control_host();
+                const uint64_t next_seq = ctrl->gpu_seq_counter + 1ull;
+                GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
+                std::memset(slot.tx_buf, static_cast<int>(0x20 + r), 4u * slice_bytes);
+                seqs[r] = ring_host_submit_slot(
+                    ctrl, GpuDirectRingOp::ALLTOALL_FP8_1HOP, slice_bytes, 1u, kRingFlagDefault);
+            }
+            for (int r = 0; r < 4; ++r) {
+                GpuDirectRingControl* ctrl = allocs[r].control_host();
+                CHECK(ring_host_wait_slot(ctrl, seqs[r]), "Hole C A2A wait failed sz=%zu rank=%d", slice_bytes, r);
+                const auto& slot = ctrl->slots[ring_slot_index(seqs[r], ctrl->initial_seq)];
+                CHECK(proxies[r].wait_direct_sends_drained(), "Hole C drain failed sz=%zu rank=%d", slice_bytes, r);
+                CHECK(slot.last_wire_rounds == expected_rounds,
+                      "Hole C sz=%zu expected rounds=%u got=%u", slice_bytes, expected_rounds, slot.last_wire_rounds);
+            }
+            const uint64_t acks_delta = proxies[0].stats().direct_phase_acks_posted - acks_before;
+            CHECK(expect_phase_acks ? (acks_delta > 0ull) : (acks_delta == 0ull),
+                  "Hole C sz=%zu unexpected phase_acks delta=%llu",
+                  slice_bytes, static_cast<unsigned long long>(acks_delta));
+        };
+
+        run_a2a_wire_size(sz_a, rounds_a, acks_a);
+        if (sz_b > 0u) run_a2a_wire_size(sz_b, rounds_b, acks_b);
+        for (int r = 0; r < 4; ++r) proxies[r].stop();
+    };
+
+    const size_t wire_513 = ring_row_chunk_first_wire_bytes(1024u, kRingIdxTopkRowBytes, kChunk513KiB);
+    const size_t wire_514 = ring_row_chunk_first_wire_bytes(1024u, kRingIdxTopkRowBytes, kChunk514KiB);
+    // Default 512 KiB threshold: 254*2064=524,256 skips pairwise (1 round); 255*2064=526,320 uses pairwise (3 rounds).
+    verify_proxy_pairwise(kGpuDirectRingPairwiseMinBytes, 500ull, wire_513, 1u, false, wire_514, 3u, true);
+    // Non-default negotiated 8 MiB threshold: 526,320 skips pairwise and pipeline_2stage agrees.
+    constexpr size_t kNegotiated8MiB = 8u * 1024u * 1024u;
+    CHECK(!ring_row_chunk_pipeline_2stage_allowed(
+              1024u, kRingIdxTopkRowBytes, kChunk514KiB, /*direct_mr_active=*/true, kNegotiated8MiB),
+          "Hole A/C: 514 KiB Top-K A2A must disable lag-1 under negotiated 8 MiB pairwise threshold");
+    verify_proxy_pairwise(kNegotiated8MiB, 700ull, wire_514, 1u, false, 0u, 0u, false);
+
+    std::printf("[PASS] Hole C row-rounded idx_topk/idx_q A2A pipeline gate + Direct-MR proxy pairwise boundary (512 KiB & 8 MiB)\n");
+}
+
 int main() {
     std::printf("=== ds41-fast Pass 6-Ring: GPU-Polled 1-Hop Direct-4 RoCE Ring Host Tests ===\n");
     test_allocator_and_layout();
@@ -4888,6 +5022,7 @@ int main() {
     test_ring4_native_allgather_and_pairwise_exact();
     test_rsag_pool_park_wake_and_shutdown();
     test_glp_ag_canonicalization_across_rsag_threshold();
+    test_row_rounded_idx_a2a_pipeline_and_pairwise_sync();
     flush_tl_checks();
     std::printf("ALL GPU DIRECT-4 RING HOST TESTS PASSED (%llu checks, 0 failures, 0 BIT DIFFERENCES)!\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

@@ -1942,7 +1942,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             int ctr_idx = 0;
             const bool dmr_lag1 =
                 (dmr_bands >= 2) &&
-                (dmr_q_el * sizeof(float) > ds41::comm::kGpuDirectRingPairwiseMinBytes);
+                (dmr_q_el * sizeof(float) > comm_.w2_direct_mr_pairwise_min_bytes);
             const bool use_tma_w2_m2 = (a4_mt == 128) && ds41::prefill_moe_tma::can_use_moe_tma_w2(
                 mb.m, H, I_rank, a4_mt, lw.experts.tma_w2_valid,
                 ds41::prefill_moe_tma::env_moe_tma_w2_mode(),
@@ -3023,7 +3023,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     l2_persist_cur_bytes_, l2_policy_max_win_bytes_, ds41::prefill_p24a::env_w2_p24a_l2pin_mb());
                 StreamL2PolicyGuard guard(stream_, d_moe_out_band_, pin.win_bytes, pin.pin_bytes, l2_policy_max_win_bytes_);
                 const bool ok = reuse.native_p24a
-                    ? ds41::prefill_dual_mb::run_p24a(reuse, reserve, produce, signal, reduce)
+                    ? ds41::prefill_dual_mb::run_p24a(
+                          reuse, reserve, produce, signal, reduce, comm_.w2_direct_mr_pairwise_min_bytes)
                     : ds41::prefill_dual_mb::run(reuse, reserve, produce, signal, reduce);
                 if (!ok) {
                     if (err_out && err_out->empty()) *err_out = "Mode 4 W2 Direct-MR transaction failed";
@@ -3162,7 +3163,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     int ctr_idx = 0;
                     const bool dmr_lag1 =
                         (dmr_bands >= 2) &&
-                        (dmr_q_el * sizeof(float) > ds41::comm::kGpuDirectRingPairwiseMinBytes);
+                        (dmr_q_el * sizeof(float) > comm_.w2_direct_mr_pairwise_min_bytes);
                     const bool had_prev_drain = (prev_drain != nullptr && prev_drain->active);
                     const bool use_tma_w2_h16 = ds41::prefill_moe_tma::can_use_moe_tma_w2(
                         mb.m, H, I_rank, 128, lw.experts.tma_w2_valid,
@@ -3715,7 +3716,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     int ctr_idx = 0;
                     const bool dmr_lag1 =
                         (dmr_bands >= 2) &&
-                        (dmr_q_el * sizeof(float) > ds41::comm::kGpuDirectRingPairwiseMinBytes);
+                        (dmr_q_el * sizeof(float) > comm_.w2_direct_mr_pairwise_min_bytes);
                     if (pp_prof.active()) {
                         auto& g = pp_prof.gates();
                         g.p24a_layers += use_p24a_m1;

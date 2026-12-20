@@ -1315,6 +1315,7 @@ public:
     void stop();
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
     bool direct_mr_active() const noexcept { return direct_mr_used_atomic_.load(std::memory_order_acquire); }
+    size_t pairwise_min_bytes() const noexcept { return cfg_.pairwise_min_bytes; }
     bool wait_direct_sends_drained(uint32_t timeout_ms = 5000u) const noexcept;
 
     GpuDirectRingProxyStats stats() const noexcept;
@@ -1974,6 +1975,55 @@ inline bool ring_host_wormhole_wait_waves(
     }
     std::atomic_thread_fence(std::memory_order_acquire);
     return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
+}
+
+// ============================================================================
+// Pass 16E: Fused Zero-Copy Direct-MR 1-Hop Strided Indexer All-to-All Sizing
+//   Host-visible single source of truth shared by CUDA launchers, engine
+//   pipeline gating, and host unit tests.
+// ============================================================================
+inline constexpr size_t kRingIdxQRowU4       = 144u; // 136 uint4 (2176 B PackedIndexQuery) + 8 uint4 (128 B iw[32])
+inline constexpr size_t kRingIdxQIqU4        = 136u;
+inline constexpr size_t kRingIdxQRowBytes    = kRingIdxQRowU4 * 16u; // 2304 B
+inline constexpr size_t kRingIdxTopkRowU4    = 129u; // 128 uint4 (2048 B topk[512]) + 1 uint4 (topk_n + pad)
+inline constexpr size_t kRingIdxTopkRowBytes = kRingIdxTopkRowU4 * 16u; // 2064 B
+
+inline constexpr size_t ring_row_chunk_rows_cap(
+    size_t row_bytes,
+    size_t max_chunk_bytes = 0u
+) noexcept {
+    if (row_bytes == 0u) return 0u;
+    const size_t default_cap = ((kRingSlotTxBytes / kGpuDirectRingWorldSize) < kRingSlotRxBytes)
+        ? (kRingSlotTxBytes / kGpuDirectRingWorldSize) : kRingSlotRxBytes;
+    const size_t chunk_cap_bytes = (max_chunk_bytes > 0u) ? max_chunk_bytes : default_cap;
+    return chunk_cap_bytes / row_bytes;
+}
+
+// Exact first-chunk wire payload (in bytes) produced by row-chunked Direct-MR
+// all-to-all launchers (`launch_gpu_direct_ring_alltoall_idx_q` / `_idx_topk`).
+// Always rounds `max_chunk_bytes` down to whole `row_bytes` rows so 2-stage
+// lag-1 pipelining agrees identically with `GpuDirectRingProxy`'s pairwise gate.
+inline constexpr size_t ring_row_chunk_first_wire_bytes(
+    size_t q_rows,
+    size_t row_bytes,
+    size_t max_chunk_bytes = 0u
+) noexcept {
+    const size_t rows_cap = ring_row_chunk_rows_cap(row_bytes, max_chunk_bytes);
+    if (q_rows == 0u || rows_cap == 0u) return 0u;
+    const size_t first_rows = (q_rows < rows_cap) ? q_rows : rows_cap;
+    return first_rows * row_bytes;
+}
+
+inline constexpr bool ring_row_chunk_pipeline_2stage_allowed(
+    size_t q_rows,
+    size_t row_bytes,
+    size_t max_chunk_bytes,
+    bool direct_mr_active,
+    size_t pairwise_min_bytes
+) noexcept {
+    const size_t rows_cap = ring_row_chunk_rows_cap(row_bytes, max_chunk_bytes);
+    if (rows_cap == 0u || q_rows <= rows_cap) return false;
+    return !direct_mr_active || (rows_cap * row_bytes) > pairwise_min_bytes;
 }
 
 // ============================================================================
@@ -5261,11 +5311,6 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_bytes(
 //   directly from `(iq_packed, iw)` / `(topk, topk_n)` into Direct-MR `tx_buf`
 //   and unpacking directly from Direct-MR `rx_buf` into target buffers!
 // ============================================================================
-inline constexpr size_t kRingIdxQRowU4       = 144u; // 136 uint4 (2176 B PackedIndexQuery) + 8 uint4 (128 B iw[32])
-inline constexpr size_t kRingIdxQIqU4        = 136u;
-inline constexpr size_t kRingIdxQRowBytes    = kRingIdxQRowU4 * 16u; // 2304 B
-inline constexpr size_t kRingIdxTopkRowU4    = 129u; // 128 uint4 (2048 B topk[512]) + 1 uint4 (topk_n + pad)
-inline constexpr size_t kRingIdxTopkRowBytes = kRingIdxTopkRowU4 * 16u; // 2064 B
 
 static __global__ void ds41_ring_stage_tx_idx_q_a2a_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
@@ -5559,10 +5604,7 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_idx_q(
         return cudaErrorInvalidValue;
     }
     const size_t q_rows = static_cast<size_t>(m_sp >> 2);
-    const size_t default_cap = ((kRingSlotTxBytes / kGpuDirectRingWorldSize) < kRingSlotRxBytes)
-        ? (kRingSlotTxBytes / kGpuDirectRingWorldSize) : kRingSlotRxBytes;
-    const size_t chunk_cap_bytes = (max_chunk_bytes > 0u) ? max_chunk_bytes : default_cap;
-    const size_t rows_cap = chunk_cap_bytes / kRingIdxQRowBytes;
+    const size_t rows_cap = ring_row_chunk_rows_cap(kRingIdxQRowBytes, max_chunk_bytes);
     if (rows_cap == 0u) return cudaErrorInvalidValue;
 
     const size_t num_chunks = (q_rows + rows_cap - 1u) / rows_cap;
@@ -5644,10 +5686,7 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_idx_topk(
         return cudaErrorInvalidValue;
     }
     const size_t q_rows = static_cast<size_t>(m_sp >> 2);
-    const size_t default_cap = ((kRingSlotTxBytes / kGpuDirectRingWorldSize) < kRingSlotRxBytes)
-        ? (kRingSlotTxBytes / kGpuDirectRingWorldSize) : kRingSlotRxBytes;
-    const size_t chunk_cap_bytes = (max_chunk_bytes > 0u) ? max_chunk_bytes : default_cap;
-    const size_t rows_cap = chunk_cap_bytes / kRingIdxTopkRowBytes;
+    const size_t rows_cap = ring_row_chunk_rows_cap(kRingIdxTopkRowBytes, max_chunk_bytes);
     if (rows_cap == 0u) return cudaErrorInvalidValue;
 
     const size_t num_chunks = (q_rows + rows_cap - 1u) / rows_cap;

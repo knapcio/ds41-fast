@@ -478,6 +478,7 @@ struct InProcTp4DirectMrComm {
         // True 4-Rank Direct-MR W2 Ring Hooks (canonical `((v0 + v1) + (v2 + v3))`!)
         h.w2_direct_mr_enabled = true;
         h.w2_direct_mr_max_q_bytes = kMaxSlotQBytes;
+        h.w2_direct_mr_pairwise_min_bytes = ds41::comm::kGpuDirectRingPairwiseMinBytes;
         h.w2_direct_mr_ring_ds = static_cast<void*>(d_ring_ds[rank]);
 
         h.w2_direct_mr_reserve_tx = [this, rank](

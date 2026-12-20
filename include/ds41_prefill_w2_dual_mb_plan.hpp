@@ -90,14 +90,32 @@ inline Plan plan_p24a(int ma, int mb, size_t cap, int preferred = 0) noexcept {
     return {};
 }
 
+inline constexpr bool p24a_lag1_allowed(const Plan& p, size_t pairwise_min_bytes) noexcept {
+    return p.valid && p.native_p24a &&
+           p.a.q_bytes > pairwise_min_bytes &&
+           p.b.q_bytes > pairwise_min_bytes;
+}
+
 // A and B credits precede a single producer. Publish in sequence order.
 // Drain A before reserving the next B (same physical slot as current A).
+// Overlap B's signal with A's reduction (lag=1) only when both wire quarters
+// exceed the negotiated proxy pairwise threshold; otherwise drain A (lag=0)
+// before signaling B so non-pairwise peers cannot overwrite A's RX slot.
 // The next producer can overlap the B reduction. No third live credit.
 template<class Reserve, class Produce, class Signal, class Reduce>
-bool run_p24a(const Plan& p, Reserve reserve, Produce produce, Signal signal, Reduce reduce) {
+bool run_p24a(
+    const Plan& p, Reserve reserve, Produce produce, Signal signal, Reduce reduce,
+    size_t pairwise_min_bytes = ~static_cast<size_t>(0)
+) {
     if (!p.valid || !p.native_p24a || !reserve(0, 1) || !reserve(1, 2)) return false;
+    const bool lag1 = p24a_lag1_allowed(p, pairwise_min_bytes);
     for (int i = 0; i < p.transfers(); i += 2) {
-        if (!produce(i) || !signal(i) || !signal(i + 1) || !reduce(i, 1)) return false;
+        if (!produce(i) || !signal(i)) return false;
+        if (lag1) {
+            if (!signal(i + 1) || !reduce(i, 1)) return false;
+        } else {
+            if (!reduce(i, 0) || !signal(i + 1)) return false;
+        }
         if (i + 2 < p.transfers() && (!reserve(i + 2, 1) || !reserve(i + 3, 2))) return false;
         if (!reduce(i + 1, 0)) return false;
     }

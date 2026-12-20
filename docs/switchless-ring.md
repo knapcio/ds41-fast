@@ -23,7 +23,7 @@ make -B -j4 lib-cuda SPARKNET_DIR=/path/to/dgx-spark-networking
 | :--- | :--- |
 | Before `v0.7.0` | No, the build stops with an error |
 | `v0.7.0` to `v0.8.0` | Yes. The relay code is the same in all of them, and it is the code the ring reports in [#18](https://github.com/knapcio/ds41-fast/issues/18) were measured with |
-| `v0.9.0` to `v0.9.4` | Not yet. It compiles, but its relay thread now sleeps when idle, and data from a neighbor does not wake it. If one rank is more than 0.5&nbsp;s late, a step can stall until a timeout. We reproduced this in `sparknet`'s own simulator. `SPARKNET_ROCE_HOST_WAKE=0` avoids it, but keeps one or two CPU cores busy when idle |
+| `v0.9.0` to `v0.9.4` | Still recommend `v0.8.0`. In `v0.9.0`–`v0.9.4`, the relay thread sleeps when idle and data from a neighbor does not wake it when `host_wake` is on. `ds41-fast` now forces `host_wake=0` before `roce_mesh_create()` on `ring4` to prevent stalls, at the cost of keeping the relay/host proxy CPU cores busy when idle |
 
 Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code or dependency. If you launch that library with `DS41_SPARKNET_MAP` or `DS41_TRANSPORT=sparknet` set, startup fails with a rebuild message.
 
@@ -51,7 +51,7 @@ Only `DS41_SPARKNET_MAP` is required.
 | `DS41_SPARKNET_SINGLE_LANE_MAX_BYTES` | `24576` | Single-lane threshold for host collectives, up to `1048576`. Must match on all ranks |
 | `SPARKNET_ROCE_PROXY_CPU` | Not pinned | Set it to `fast`: the host thread and the relay thread each get their own fast core |
 | `SPARKNET_ROCE_QP_TIMEOUT` | `14` | Queue pair timeout as a power of two. `10` (about 4&nbsp;ms) recovers faster from a lost packet |
-| `SPARKNET_ROCE_HOST_WAKE` | `1` (set by `ds41-fast`) | The host thread sleeps after 0.5&nbsp;s without work, which keeps an idle node cool. It stays awake while tokens are generated, so this costs nothing per step |
+| `SPARKNET_ROCE_HOST_WAKE` | `1` on safe builds; forced `0` on `ring4` with `sparknet >= v0.9.0` | The host thread sleeps after 0.5&nbsp;s without work, which keeps an idle node cool. It stays awake while tokens are generated, so this costs nothing per step. On `ring4` with `sparknet >= v0.9.0`, `ds41-fast` forces `host_wake=0` before `roce_mesh_create()` so the relay thread cannot oversleep |
 | `DS41_RDMA_TRAFFIC_CLASS`, `SPARKNET_ROCE_TRAFFIC_CLASS` | `0` | Leave at `0`. Direct cables need no PFC or ECN; the value `106` is for switches. The second variable wins if both are set |
 
 ### Startup checks

@@ -1143,9 +1143,10 @@ public:
                 const size_t max_q_bytes = std::min(
                     roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
                 if (max_q_bytes >= 256u * sizeof(float)) {
-                    hooks.w2_direct_mr_enabled     = true;
-                    hooks.w2_direct_mr_max_q_bytes = max_q_bytes;
-                    hooks.w2_direct_mr_ring_ds     = static_cast<void*>(ring_alloc_.dev_state());
+                    hooks.w2_direct_mr_enabled            = true;
+                    hooks.w2_direct_mr_max_q_bytes        = max_q_bytes;
+                    hooks.w2_direct_mr_pairwise_min_bytes = ring_proxy_.pairwise_min_bytes();
+                    hooks.w2_direct_mr_ring_ds            = static_cast<void*>(ring_alloc_.dev_state());
                     hooks.w2_direct_mr_reserve_tx  = [this](
                         uint32_t desc_idx, size_t q_elems, size_t pad_zero_start, size_t pad_zero_count,
                         float* d_local_q_f32, cudaStream_t stream, uint32_t pad_rank_mask
@@ -5839,10 +5840,9 @@ private:
         const uint32_t flags =
             (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
             ds41::comm::kRingFlagInlineHint;
-        const size_t quarter_bytes = static_cast<size_t>(m_sp >> 2) * ds41::comm::kRingIdxQRowBytes;
-        const size_t first_chunk   = std::min(max_chunk_bytes, quarter_bytes);
-        const bool pipeline_2stage =
-            (!ring_proxy_.direct_mr_active() || first_chunk > ring_pairwise_min_bytes_);
+        const bool pipeline_2stage = ds41::comm::ring_row_chunk_pipeline_2stage_allowed(
+            static_cast<size_t>(m_sp >> 2), ds41::comm::kRingIdxQRowBytes,
+            max_chunk_bytes, ring_proxy_.direct_mr_active(), ring_pairwise_min_bytes_);
         const cudaError_t err = ds41::comm::launch_gpu_direct_ring_alltoall_idx_q(
             d_ctrl, d_ds, d_iq_in, d_iw_in, d_iq_out, d_iw_out, m_sp, stream,
             max_chunk_bytes, flags, (comm_blocks > 0) ? comm_blocks : 48, pipeline_2stage);
@@ -5883,10 +5883,9 @@ private:
         const uint32_t flags =
             (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
             ds41::comm::kRingFlagInlineHint;
-        const size_t quarter_bytes = static_cast<size_t>(m_sp >> 2) * ds41::comm::kRingIdxTopkRowBytes;
-        const size_t first_chunk   = std::min(max_chunk_bytes, quarter_bytes);
-        const bool pipeline_2stage =
-            (!ring_proxy_.direct_mr_active() || first_chunk > ring_pairwise_min_bytes_);
+        const bool pipeline_2stage = ds41::comm::ring_row_chunk_pipeline_2stage_allowed(
+            static_cast<size_t>(m_sp >> 2), ds41::comm::kRingIdxTopkRowBytes,
+            max_chunk_bytes, ring_proxy_.direct_mr_active(), ring_pairwise_min_bytes_);
         const cudaError_t err = ds41::comm::launch_gpu_direct_ring_alltoall_idx_topk(
             d_ctrl, d_ds, d_topk_in, d_topk_n_in, d_topk_out, d_topk_n_out, m_sp, stream,
             max_chunk_bytes, flags, (comm_blocks > 0) ? comm_blocks : 48, pipeline_2stage);
