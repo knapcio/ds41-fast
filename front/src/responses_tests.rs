@@ -534,3 +534,42 @@ fn images_follow_their_reordered_outputs() {
     assert_ne!(sorted[0], sorted[1]);
     assert_eq!(sorted, spans(&[call("a"), call("b"), out("b", &big), out("a", SMALL)]));
 }
+
+#[test]
+fn tool_output_with_system_reminder_preserves_interleaved_thinking() {
+    let b = Backend::new(&[("plan_1</think>calling", 1), ("done</think>final", 1)]);
+    let st = new_store();
+    let req_first = r#"{
+        "tool_choice": "none",
+        "input": "list files"
+    }"#;
+    let first = post(&b, &st, req_first);
+    assert_eq!(text(&first, "status"), "completed");
+
+    let req_tool = r#"{
+        "tool_choice": "none",
+        "input": [
+            {"role": "user", "content": "list files"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "active tool thought"}]},
+            {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "a.py"},
+            {"role": "user", "content": "<system-reminder>Keep going.</system-reminder>"}
+        ]
+    }"#;
+    let resp = post(&b, &st, req_tool);
+    assert_eq!(text(&resp, "status"), "completed");
+    let prompt0 = b.prompt(0);
+    let prompt1 = b.prompt(1);
+    assert!(
+        prompt1.starts_with(&prompt0),
+        "trailing <system-reminder> after function_call_output busted token-ID KV prefix"
+    );
+    let rendered = tokenizer().decode(&prompt1);
+    assert!(
+        rendered.contains("<｜Assistant｜><think>active tool thought</think>"),
+        "trailing <system-reminder> after function_call_output dropped reasoning:\n{rendered}"
+    );
+    assert!(rendered.ends_with(
+        "<｜User｜><tool_result>a.py</tool_result>\n\n<system-reminder>Keep going.</system-reminder><｜Assistant｜><think>"
+    ));
+}
