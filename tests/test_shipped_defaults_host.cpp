@@ -23,6 +23,7 @@
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_decode_ar_overlap.hpp"
 #include "ds41_decode_fused.cuh"
+#include "ds41_decode_moe_lpt.cuh"
 #include "ds41_early_publish.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_engram_hot_cache.hpp"
@@ -102,6 +103,7 @@ std::vector<Row> table() {
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask()); }},
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
+        {"DS41_MOE_PDL_CHAIN", "1", kOn, [] { return b(ds41::decode_moe_lpt::lpt_pdl_chain_enabled()); }},
         {"DS41_ENGRAM_GATE_FAST", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_ENGRAM_GATE_FAST\")"},
         {"DS41_ENGRAM_LOOKAHEAD", "1", kOn, [] { return b(ds41::engram::engram_lookahead_enabled_from_env()); }},
         {"DS41_ENGRAM_READ_RINGS", "4", kOn, [] { return n(ds41::engram::read_rings_from_env()); }},

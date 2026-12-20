@@ -31,6 +31,30 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     const int H   = kHiddenSize;
     const int H4  = kHcMult * H;
 
+    // On any early error return after forking onto s_aux_, rejoin/drain s_aux_
+    // when not capturing so eager retry never races with in-flight aux work.
+    struct DsparkAuxErrorGuard {
+        Ds41Tp4Runtime* rt;
+        ~DsparkAuxErrorGuard() noexcept {
+            if (!rt->aux_stream_used_ || rt->s_aux_ == nullptr) return;
+            cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
+            cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
+            const bool main_ok = (cudaStreamIsCapturing(rt->stream_, &main_cap) == cudaSuccess);
+            const bool aux_ok  = (cudaStreamIsCapturing(rt->s_aux_, &aux_cap) == cudaSuccess);
+            if (!main_ok || main_cap != cudaStreamCaptureStatusNone ||
+                !aux_ok  || aux_cap  != cudaStreamCaptureStatusNone) {
+                return;
+            }
+            if (rt->ev_aux_idle_ != nullptr &&
+                cudaEventRecord(rt->ev_aux_idle_, rt->s_aux_) == cudaSuccess &&
+                cudaStreamWaitEvent(rt->stream_, rt->ev_aux_idle_, 0) == cudaSuccess) {
+                rt->aux_stream_used_ = false;
+            } else if (cudaStreamSynchronize(rt->s_aux_) == cudaSuccess) {
+                rt->aux_stream_used_ = false;
+            }
+        }
+    } dspark_aux_error_guard{this};
+
     // Pass 15D: Optimized 3-Layer DSpark Body (Layer-0 Noise-Row Dedup on B+1 rows,
     // 192-CTA Split-8 mHC+Sinkhorn, fused post-update+norm+quant, fused Inv-RoPE+quant,
     // fused Shared + 255 GB/s TOPK=3 ticketed in-place Routed MoE -> 0-ULP, CUDA-Graph safe!).
@@ -271,9 +295,19 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     }
                 }
                 if (!kv_already_normed) {
-                    rt_dspark_kv_norm_rope_qdq_scatter_kernel<<<M_d, 256, 0, stream_>>>(
-                        d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype,
-                        d_positions_, freqs32, nullptr, nullptr, M_d, kRmsNormEps);
+                    if (ds41::decode_moe_opt::decode_pdl_enabled(M_cur)) {
+                        ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+                            dim3(M_d), dim3(256), 0, stream_,
+                            rt_dspark_kv_norm_rope_qdq_scatter_pdl_kernel<true>,
+                            d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype,
+                            d_positions_, freqs32,
+                            static_cast<const int32_t*>(nullptr),
+                            static_cast<__nv_bfloat16*>(nullptr), M_d, kRmsNormEps);
+                    } else {
+                        rt_dspark_kv_norm_rope_qdq_scatter_kernel<<<M_d, 256, 0, stream_>>>(
+                            d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype,
+                            d_positions_, freqs32, nullptr, nullptr, M_d, kRmsNormEps);
+                    }
                 }
             }
 
@@ -281,11 +315,22 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             //    When `prune_mtp2`, queries are `M_cur = B * cur_blk` while `draft_kv` retains ALL `blk` slots!
             const int head_base = lw.attn_sharded_in_pack ? 0 : (R * H_local);
             const int h_warps_cur = (M_cur <= 8) ? 1 : ((M_cur <= 16) ? 2 : 4);
-            rt_dspark_bidir_attn_kernel<<<dim3((H_local + h_warps_cur - 1) / h_warps_cur, M_cur), dim3(32, h_warps_cur), 0, stream_>>>(
-                d_q_local_, d_dspark_win_kv_[static_cast<size_t>(mtp_idx)],
-                d_dspark_slot_ids_, d_dspark_win_start_, d_dspark_win_count_,
-                d_kv_win_cur_, lw.attn_sink.data, lw.attn_sink.dtype,
-                d_o_local_, attn_scale, B, blk, H_local, head_base, cur_blk);
+            if (ds41::decode_moe_opt::decode_pdl_enabled(M_cur)) {
+                ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+                    dim3((H_local + h_warps_cur - 1) / h_warps_cur, M_cur),
+                    dim3(32, h_warps_cur), 0, stream_,
+                    rt_dspark_bidir_attn_pdl_kernel<true>,
+                    d_q_local_, d_dspark_win_kv_[static_cast<size_t>(mtp_idx)],
+                    d_dspark_slot_ids_, d_dspark_win_start_, d_dspark_win_count_,
+                    d_kv_win_cur_, lw.attn_sink.data, lw.attn_sink.dtype,
+                    d_o_local_, attn_scale, B, blk, H_local, head_base, cur_blk);
+            } else {
+                rt_dspark_bidir_attn_kernel<<<dim3((H_local + h_warps_cur - 1) / h_warps_cur, M_cur), dim3(32, h_warps_cur), 0, stream_>>>(
+                    d_q_local_, d_dspark_win_kv_[static_cast<size_t>(mtp_idx)],
+                    d_dspark_slot_ids_, d_dspark_win_start_, d_dspark_win_count_,
+                    d_kv_win_cur_, lw.attn_sink.data, lw.attn_sink.dtype,
+                    d_o_local_, attn_scale, B, blk, H_local, head_base, cur_blk);
+            }
 
             // 4. Fused Inverse RoPE + MXFP8 Quant -> wo_a -> wo_b -> (optional Direct-MR 1-Wave) TP4 AllReduce
             const int o_flat_k = o_groups_local * 4096;
@@ -454,14 +499,15 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 (!use_p20a_dense_fp4) && run_shared && (z2b_bridge_ != nullptr) &&
                 z2b_bridge_->has_dspark_shared_w2(mtp_idx, M_cur, H, I_shared);
             if (use_z2b_sh2) {
-                // Pass 27C: 0-ULP Z2B-MXFP8 DSpark `shared_w2` (no edits needed to ds41_dspark_body_opt.cuh!)
-                auto run_sh_z2b = [&](cudaStream_t st) {
+                // Pass 27C: 0-ULP Z2B-MXFP8 DSpark `shared_w2` with checked fork/producer/join statuses
+                auto run_sh_z2b = [&](cudaStream_t st) -> bool {
                     ds41::dspark_body_opt::launch_dspark_shared_w1w3_swiglu_quant(
                         d_act_fp8_, d_act_scale_,
                         lw.shared_w1.weight, lw.shared_w1.scale,
                         lw.shared_w3.weight, lw.shared_w3.scale,
                         d_sh_p12_scratch_, d_sh_p12_ctr_,
                         d_shared_act_fp8_, d_shared_act_sc_, M_cur, I_shared, H, st);
+                    if (!check_cuda(cudaGetLastError(), "dspark_shared_w1w3", err_out)) return false;
                     if (!z2b_bridge_->try_launch_dspark_shared_w2(
                             mtp_idx, d_shared_act_fp8_, d_shared_act_sc_, d_shared_out_,
                             M_cur, H, I_shared, st,
@@ -472,14 +518,20 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                             lw.shared_w2.weight, lw.shared_w2.scale,
                             d_shared_out_, M_cur, H, I_shared, st);
                     }
+                    return check_cuda(cudaGetLastError(), "dspark_shared_w2", err_out);
                 };
                 if (overlap_sh) {
-                    cudaEventRecord(ev_moe_in_ready_, stream_);
-                    cudaStreamWaitEvent(s_aux_, ev_moe_in_ready_, 0);
-                    run_sh_z2b(s_aux_);
-                    cudaEventRecord(ev_shared_done_, s_aux_);
+                    if (!check_cuda(cudaEventRecord(ev_moe_in_ready_, stream_), "dspark record shared input", err_out) ||
+                        !check_cuda(cudaStreamWaitEvent(s_aux_, ev_moe_in_ready_, 0), "dspark wait shared input", err_out)) {
+                        return false;
+                    }
+                    aux_stream_used_ = true;
+                    if (!run_sh_z2b(s_aux_)) return false;
+                    if (!check_cuda(cudaEventRecord(ev_shared_done_, s_aux_), "dspark record shared W2", err_out)) {
+                        return false;
+                    }
                 } else {
-                    run_sh_z2b(stream_);
+                    if (!run_sh_z2b(stream_)) return false;
                 }
                 ds41::dspark_body_opt::launch_dspark_router_topk3_csr(
                     d_x_norm_,
@@ -488,23 +540,29 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     d_router_raw_, d_router_eids_, d_router_rw_,
                     d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_,
                     d_pair_slot_, d_num_active_, d_moe_work_ctr_, M_cur, E_mtp, H, stream_);
+                if (!check_cuda(cudaGetLastError(), "dspark_router_topk3_csr", err_out)) return false;
                 ds41::dspark_body_opt::launch_dspark_moe_w1w3(
                     d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
                     lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
                     lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
                     d_moe_act_fp8_, d_moe_act_sc_, M_cur, E_mtp, kDsparkTopK, H, I_rank, sm_count_,
                     d_num_active_, d_moe_work_ctr_ + 0, stream_);
+                if (!check_cuda(cudaGetLastError(), "dspark_moe_w1w3", err_out)) return false;
                 if (overlap_sh) {
-                    cudaStreamWaitEvent(stream_, ev_shared_done_, 0);
+                    if (!check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "dspark wait shared W2", err_out)) {
+                        return false;
+                    }
                 }
                 ds41::dspark_body_opt::launch_dspark_moe_w2_fused_combine(
                     d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, d_num_active_,
                     lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
                     d_expert_rows_, d_pair_slot_, d_shared_out_,
                     d_sub_out_, d_moe_ticket_, d_moe_work_ctr_ + 1,
-                    M_cur, E_mtp, kDsparkTopK, I_rank, H, sm_count_, stream_, w2_dmr_sink);
+                    M_cur, E_mtp, kDsparkTopK, I_rank, H, sm_count_, stream_, w2_dmr_sink,
+                    overlap_sh ? 0 : -1);
             } else {
-                ds41::dspark_body_opt::launch_dspark_moe_sublayer_fast(
+                bool dspark_aux_forked = false;
+                const cudaError_t fast_ec = ds41::dspark_body_opt::launch_dspark_moe_sublayer_fast(
                     d_x_norm_, d_act_fp8_, d_act_scale_,
                     static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
                     lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
@@ -528,7 +586,11 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     overlap_sh ? ev_moe_in_ready_ : nullptr,
                     overlap_sh ? ev_shared_done_ : nullptr,
                     sh_fp4,
-                    w2_dmr_sink);
+                    w2_dmr_sink,
+                    -1,
+                    &dspark_aux_forked);
+                if (dspark_aux_forked) aux_stream_used_ = true;
+                if (!check_cuda(fast_ec, "launch_dspark_moe_sublayer_fast", err_out)) return false;
             }
             if (!check_cuda(cudaGetLastError(), "run_dspark_moe_p15d", err_out)) return false;
             stamp_dspark_body(mtp_idx, DsparkStepProfile::MoeAr);
@@ -831,10 +893,12 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
         }
 
         // Shared W2 and both mHC projections have already joined stream_
-        // at their consumers. The legacy MoE fallback still needs its join.
+        // at their consumers. Rejoin s_aux_ with checked statuses.
         if (aux_stream_used_ && s_aux_ != nullptr) {
-            cudaEventRecord(ev_aux_idle_, s_aux_);
-            cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
+            if (!check_cuda(cudaEventRecord(ev_aux_idle_, s_aux_), "dspark p15d record ev_aux_idle", err_out) ||
+                !check_cuda(cudaStreamWaitEvent(stream_, ev_aux_idle_, 0), "dspark p15d wait ev_aux_idle", err_out)) {
+                return false;
+            }
             aux_stream_used_ = false;
         }
         return check_cuda(cudaGetLastError(), "run_dspark_body_eager_p15d", err_out);
@@ -914,8 +978,10 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
         nullptr, nullptr, has_conf ? d_h4_b_ : nullptr);
 
     if (aux_stream_used_ && s_aux_ != nullptr) {
-        cudaEventRecord(ev_aux_idle_, s_aux_);
-        cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
+        if (!check_cuda(cudaEventRecord(ev_aux_idle_, s_aux_), "dspark record ev_aux_idle", err_out) ||
+            !check_cuda(cudaStreamWaitEvent(stream_, ev_aux_idle_, 0), "dspark wait ev_aux_idle", err_out)) {
+            return false;
+        }
         aux_stream_used_ = false;
     }
     return check_cuda(cudaGetLastError(), "run_dspark_body_eager", err_out);

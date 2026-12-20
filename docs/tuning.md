@@ -66,6 +66,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_EARLY_WORK` | `15` | on | Engram, draft-window and prefetch work before a decode step needs it |
 | `DS41_ATTN_WINDOW_L2PF` | `1` | on | L2 prefetch during the attention core |
 | `DS41_ROUTER_SORT4` | `1` | on | Sorted router selection |
+| `DS41_MOE_PDL_CHAIN` | `1` | on | Inline PDL shared W2 and fused LPT decode MoE chain (`M = 2..16`) |
 | `DS41_ENGRAM_GATE_FAST` | `1` | on | Shorter Engram gate |
 | `DS41_ENGRAM_LOOKAHEAD` | `1` | on | Engram prefetch for the next prefill chunk |
 | `DS41_ENGRAM_READ_RINGS` | `4` | on | Readers that share the first Engram read of a prompt |

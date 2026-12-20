@@ -629,13 +629,26 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         const int slot = ds41::moe_tetris::tap_slot_for_layer(layer_id);
         if (slot >= 0) tap = d_tetris_eids_ + slot * ds41::moe_tetris::kTetrisTapStrideElems;
     }
-    auto launch_topk_csr = [&]() {
-        ds41::decode_fused::launch_router_topk6_csr_p15i(
+    auto launch_topk_csr = [&]() -> bool {
+        const cudaError_t st = ds41::decode_fused::launch_router_topk6_csr_p15i(
             d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
             d_router_eids_, d_router_rw_, d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
             d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_, M, stream_, -1, tap);
         tap = nullptr; // Captured by value in the kernel arguments.
+        return check_cuda(st, "launch_router_topk6_csr_p15i", err_out);
     };
+    // Blackwell PDL unbroken MoE chain (DS41_MOE_PDL_CHAIN=1, default ON for decode M = 2..16):
+    // Strictly decode-only (`!forward_is_prefill_ && !force_prefill_kernels`). Run
+    // `topk6_csr -> shared_w2` inline on `stream_` under PDL and launch the single
+    // persistent Fused LPT kernel (`split = false`), eliminating BOTH the `s_aux_`
+    // fork/join AND the W1W3 -> W2 inter-grid barrier (0-ULP, Pass 30A deadlock-free).
+    // M == 1 keeps Split + s_aux_.
+    const bool inline_pdl_shared_w2 =
+        (!forward_is_prefill_) && (!force_prefill_kernels) &&
+        use_lpt_pair && wide_sh && (csr_tile_m == 0) && (M >= 2) &&
+        ds41::decode_moe_opt::decode_pdl_enabled(M) &&
+        ds41::decode_moe_lpt::lpt_pdl_chain_enabled();
+    bool shared_w2_inlined = false;
     bool sp_moe_ag_done = false;
     if (use_p20d_cosched_sh_router && csr_tile_m == 0) {
         // Pass 20D-1: 0-ULP Certified INT8 Router Screen+Filter co-scheduled inside Pass 17E 192-CTA grid
@@ -669,31 +682,53 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M, H, stream_);
             x_act_fp8_ready = true;
         }
-        ds41::decode_fused::launch_rides_shared_w1w3_plus_router_p15s(
-            d_act_fp8_, d_act_scale_,
-            lw.shared_w1.weight, lw.shared_w1.scale,
-            lw.shared_w3.weight, lw.shared_w3.scale,
-            d_sh_p12_scratch_, d_sh_p12_ctr_,
-            d_shared_act_fp8_, d_shared_act_sc_, I_shared,
-            d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
-            d_router_raw_, M, H, stream_);
-        if (!launch_shared_async(true)) return false;
-        launch_topk_csr();
+        if (!check_cuda(
+                ds41::decode_fused::launch_rides_shared_w1w3_plus_router_p15s(
+                    d_act_fp8_, d_act_scale_,
+                    lw.shared_w1.weight, lw.shared_w1.scale,
+                    lw.shared_w3.weight, lw.shared_w3.scale,
+                    d_sh_p12_scratch_, d_sh_p12_ctr_,
+                    d_shared_act_fp8_, d_shared_act_sc_, I_shared,
+                    d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+                    d_router_raw_, M, H, stream_),
+                "launch_rides_shared_w1w3_plus_router_p15s", err_out)) {
+            return false;
+        }
+        if (inline_pdl_shared_w2) {
+            if (!launch_topk_csr()) return false;
+            launch_shared_w2_only_on(stream_);
+            if (!check_cuda(cudaGetLastError(), "inline_pdl_shared_w2_rides", err_out)) return false;
+            shared_w2_inlined = true;
+        } else {
+            if (!launch_shared_async(true)) return false;
+            if (!launch_topk_csr()) return false;
+        }
     } else if (use_binv_cosched_sh_router && csr_tile_m == 0) {
         if (!x_act_fp8_ready) {
             launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M, H, stream_);
             x_act_fp8_ready = true;
         }
-        ds41::decode_fused::launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
-            d_act_fp8_, d_act_scale_,
-            lw.shared_w1.weight, lw.shared_w1.scale,
-            lw.shared_w3.weight, lw.shared_w3.scale,
-            d_sh_p12_scratch_, d_sh_p12_ctr_,
-            d_shared_act_fp8_, d_shared_act_sc_, I_shared,
-            d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
-            d_router_raw_, M, H, stream_);
-        if (!launch_shared_async(true)) return false;
-        launch_topk_csr();
+        if (!check_cuda(
+                ds41::decode_fused::launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
+                    d_act_fp8_, d_act_scale_,
+                    lw.shared_w1.weight, lw.shared_w1.scale,
+                    lw.shared_w3.weight, lw.shared_w3.scale,
+                    d_sh_p12_scratch_, d_sh_p12_ctr_,
+                    d_shared_act_fp8_, d_shared_act_sc_, I_shared,
+                    d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+                    d_router_raw_, M, H, stream_),
+                "launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e", err_out)) {
+            return false;
+        }
+        if (inline_pdl_shared_w2) {
+            if (!launch_topk_csr()) return false;
+            launch_shared_w2_only_on(stream_);
+            if (!check_cuda(cudaGetLastError(), "inline_pdl_shared_w2_binv", err_out)) return false;
+            shared_w2_inlined = true;
+        } else {
+            if (!launch_shared_async(true)) return false;
+            if (!launch_topk_csr()) return false;
+        }
     } else if (cert_router_eligible) {
         // Pass 20D-1: Standalone 0-ULP Certified INT8 Router Screen+Filter -> Exact BF16 Rescore + TopK6 + CSR (M <= 32)
         ds41::p20bd::cuda::launch_cert_router_standalone(
@@ -778,7 +813,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             (M <= 16 || (!force_prefill_kernels && M <= 128 && env_batch_invariant_exact() > 0))) {
             // Pass 15M: Wire Pass 15I PDL TopK-6 + CSR kernel (M <= 16, preloads gate_bias before pdl_wait
             // and wakes downstream Decode MoE W1W3 via pdl_launch_dependents, 0-ULP bit-exact!)
-            launch_topk_csr();
+            if (!launch_topk_csr()) return false;
         } else if (!vl_bias_active && !sp_active && M <= 128) {
             rt_router_topk6_pack_csr_fused_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                 d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype, M,
@@ -2015,11 +2050,16 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     lpt_dmr_sink.M         = M;
                 }
             }
-            // The input event forks s_aux_. Only W2 consumes its result.
-            // Keep the fused path when there is no auxiliary work to hide.
-            const bool split = wide_sh && ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled();
+            // When shared_w2 was inlined on stream_ under PDL (above, M >= 2),
+            // launch the single persistent Fused LPT kernel (`split = false`) with
+            // zero s_aux_ event join and zero inter-W1W3/W2 grid barrier!
+            auto lpt_join = [&]() -> bool {
+                if (shared_w2_inlined) return true;
+                return finish_shared();
+            };
+            const bool split = !shared_w2_inlined && wide_sh && ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled();
             if (!ds41::decode_moe_lpt::launch_decode_moe_lpt_ordered(
-                split, finish_shared,
+                split, lpt_join,
                 d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                 d_expert_offs_, d_active_exp_, num_active,
                 lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,

@@ -2544,6 +2544,7 @@ private:
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_core_fork_task_ = nullptr;
     bool           mhc_side_decode_scope_ = false; // inside run_decode_graph_segment's layer loop
     bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
+    bool           forward_is_prefill_    = false; // true while forward_tokens runs a prefill batch
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
     float*         d_mhc_inv_rms_ = nullptr; // [16] Pass 9C: 4-CTA broadcast inv_rms
     uint32_t*      d_mhc_barrier_ = nullptr; // [32] Pass 9C: [0..15]=arrive_ctr, [16..31]=epoch

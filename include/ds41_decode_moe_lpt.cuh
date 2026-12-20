@@ -327,6 +327,11 @@ inline bool lpt_split_shared_overlap_enabled() noexcept {
     return enabled;
 }
 
+inline bool lpt_pdl_chain_enabled() noexcept {
+    static const bool enabled = parse_env_default_on(std::getenv("DS41_MOE_PDL_CHAIN"));
+    return enabled;
+}
+
 // The join must succeed before any consumer of shared_out can be enqueued.
 template<class W1W3, class Join, class W2, class Fused>
 inline bool schedule_lpt_shared(bool split, W1W3 w1w3, Join join, W2 w2, Fused fused) {
@@ -1628,7 +1633,9 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
     ds41::comm::GpuDirectRingControl* dmr_ctrl = nullptr,
     ds41::wormhole::WormholeSharedWaveSync* wave_sync = nullptr,
     uint32_t active_sidx = 0u,
-    uint64_t active_seq = 0ull
+    uint64_t active_seq = 0ull,
+    bool preloaded_first = false,
+    const uint4* preloaded_nl1_wreg = nullptr
 ) {
     static_assert(K_DIM == 512 || K_DIM == 576);
     constexpr int M_SUB        = W2_M32 ? 2 : 1;
@@ -1669,6 +1676,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
         const int m_sub_act = (m_valid + 15) >> 4;
         const bool half_m   = C1 || (m_valid <= 8);
         const uint64_t w_pol = (m_off + M_TILE >= m_cnt) ? ef : el;
+        const bool use_pre  = preloaded_first && (m_off == 0);
 
         auto issue_nl = [&](int nl_idx, uint4 wreg[BURST_ITERS]) {
             const int n_tile = n_cta_base + nl_idx * 32;
@@ -1698,19 +1706,24 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
             }
         };
 
-        // Fire cold DRAM W2 weight burst at cycle 0 BEFORE serialized scale/meta loads!
+        // Fire cold DRAM W2 weight burst at cycle 0 BEFORE serialized scale/meta loads
+        // (skipped when already preloaded before pdl_wait on task 0!).
         uint4 wreg[BURST_ITERS];
-        issue_nl(0, wreg);
-
-        if (m_off == 0 && tid < N_CTA) {
-            uint32_t w0, w1, w2, w3, w4;
-            decode_row_scales_k_fast<K_BLKS>(s2_e, o2_e, s2_offs.descriptors, n_cta_base + tid, N,
-                                               w0, w1, w2, w3, w4);
-            sm.w2.smSFB[tid][0] = w0; sm.w2.smSFB[tid][1] = w1;
-            sm.w2.smSFB[tid][2] = w2; sm.w2.smSFB[tid][3] = w3; sm.w2.smSFB[tid][4] = w4;
+        if (!use_pre) {
+            issue_nl(0, wreg);
+            if (m_off == 0 && tid < N_CTA) {
+                uint32_t w0, w1, w2, w3, w4;
+                decode_row_scales_k_fast<K_BLKS>(s2_e, o2_e, s2_offs.descriptors, n_cta_base + tid, N,
+                                                   w0, w1, w2, w3, w4);
+                sm.w2.smSFB[tid][0] = w0; sm.w2.smSFB[tid][1] = w1;
+                sm.w2.smSFB[tid][2] = w2; sm.w2.smSFB[tid][3] = w3; sm.w2.smSFB[tid][4] = w4;
+            }
+        } else if (preloaded_nl1_wreg != nullptr) {
+            #pragma unroll
+            for (int it = 0; it < BURST_ITERS; ++it) wreg[it] = preloaded_nl1_wreg[it];
         }
         if (tid == 0) meta.sm_comb_cnt = 0;
-        if (tid < m_valid) {
+        if (!use_pre && tid < m_valid) {
             meta.sm_rids[tid] = __ldg(expert_rows + p0 + m_off + tid);
             meta.sm_slot[tid] = __ldg(pair_slot   + p0 + m_off + tid);
         }
@@ -1743,7 +1756,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
             }
         }
 
-        store_nl(wreg);
+        if (!use_pre) store_nl(wreg);
         __syncthreads();
 
         uint32_t sfa[M_SUB][5];
@@ -1761,7 +1774,9 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
         #pragma unroll 1
         for (int nl = 0; nl < num_nl; ++nl) {
             const int n_tile = n_cta_base + nl * 32;
-            if (nl + 1 < num_nl) issue_nl(nl + 1, wreg);
+            if (nl + 1 < num_nl && !(use_pre && nl == 0 && preloaded_nl1_wreg != nullptr)) {
+                issue_nl(nl + 1, wreg);
+            }
 
             float d0[M_SUB], d1[M_SUB], d2[M_SUB], d3[M_SUB];
             #pragma unroll
@@ -1995,7 +2010,9 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
     ds41::comm::GpuDirectRingControl* dmr_ctrl = nullptr,
     ds41::wormhole::WormholeSharedWaveSync* wave_sync = nullptr,
     uint32_t active_sidx = 0u,
-    uint64_t active_seq = 0ull
+    uint64_t active_seq = 0ull,
+    bool preloaded_first = false,
+    const uint4* preloaded_nl1_wreg = nullptr
 ) {
     static_assert(K_DIM == 512 || K_DIM == 576);
     constexpr int M_SUB        = W2_M32 ? 2 : 1;
@@ -2036,6 +2053,7 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
         const int m_sub_act = (m_valid + 15) >> 4;
         const bool half_m   = (m_valid <= 8);
         const uint64_t w_pol = (m_off + M_TILE >= m_cnt) ? ef : el;
+        const bool use_pre  = preloaded_first && (m_off == 0);
 
         auto issue_nl = [&](int nl_idx, uint4 wreg[BURST_ITERS]) {
             const int n_tile = n_cta_base + nl_idx * 32;
@@ -2065,18 +2083,23 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
             }
         };
 
-        // Fire cold DRAM W2 weight burst at cycle 0 BEFORE serialized scale/meta loads!
+        // Fire cold DRAM W2 weight burst at cycle 0 BEFORE serialized scale/meta loads
+        // (skipped when already preloaded before pdl_wait on task 0!).
         uint4 wreg[BURST_ITERS];
-        issue_nl(0, wreg);
-
-        if (m_off == 0 && tid < N_CTA) {
-            uint32_t w0, w1, w2, w3, w4;
-            decode_row_scales_k_fast<K_BLKS>(s2_e, o2_e, s2_offs.descriptors, n_cta_base + tid, N,
-                                               w0, w1, w2, w3, w4);
-            sm.w2.smSFB[tid][0] = w0; sm.w2.smSFB[tid][1] = w1;
-            sm.w2.smSFB[tid][2] = w2; sm.w2.smSFB[tid][3] = w3; sm.w2.smSFB[tid][4] = w4;
+        if (!use_pre) {
+            issue_nl(0, wreg);
+            if (m_off == 0 && tid < N_CTA) {
+                uint32_t w0, w1, w2, w3, w4;
+                decode_row_scales_k_fast<K_BLKS>(s2_e, o2_e, s2_offs.descriptors, n_cta_base + tid, N,
+                                                   w0, w1, w2, w3, w4);
+                sm.w2.smSFB[tid][0] = w0; sm.w2.smSFB[tid][1] = w1;
+                sm.w2.smSFB[tid][2] = w2; sm.w2.smSFB[tid][3] = w3; sm.w2.smSFB[tid][4] = w4;
+            }
+        } else if (preloaded_nl1_wreg != nullptr) {
+            #pragma unroll
+            for (int it = 0; it < BURST_ITERS; ++it) wreg[it] = preloaded_nl1_wreg[it];
         }
-        if (tid < m_valid) {
+        if (!use_pre && tid < m_valid) {
             meta.sm_rids[tid] = __ldg(expert_rows + p0 + m_off + tid);
             meta.sm_slot[tid] = __ldg(pair_slot   + p0 + m_off + tid);
         }
@@ -2109,7 +2132,7 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
             }
         }
 
-        store_nl(wreg);
+        if (!use_pre) store_nl(wreg);
         __syncthreads();
 
         uint32_t sfa[M_SUB][5];
@@ -2127,7 +2150,9 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
         #pragma unroll 1
         for (int nl = 0; nl < num_nl; ++nl) {
             const int n_tile = n_cta_base + nl * 32;
-            if (nl + 1 < num_nl) issue_nl(nl + 1, wreg);
+            if (nl + 1 < num_nl && !(use_pre && nl == 0 && preloaded_nl1_wreg != nullptr)) {
+                issue_nl(nl + 1, wreg);
+            }
 
             float d0[M_SUB], d1[M_SUB], d2[M_SUB], d3[M_SUB];
             #pragma unroll
@@ -2521,6 +2546,9 @@ void rt_moe_decode_w1w3_lpt_kernel(
         pdl_launch_dependents<USE_PDL>();
         return;
     }
+    // Silicon-verified (GB10 v2 vs v3): triggering W2 after pdl_wait() lets W2
+    // preload 18.4 KB/CTA of cold weights during W1W3's tail (+0.073..+0.210 ms/40L).
+    pdl_launch_dependents<USE_PDL>();
 
     __shared__ LptComputeUnionT<W1_FULL16, false> sm;
     __shared__ LptMetaSmemT<false>                meta;
@@ -2570,7 +2598,6 @@ void rt_moe_decode_w1w3_lpt_kernel(
             act_fp8_out, act_sc_out, ef, el);
         __syncthreads();
     }
-    pdl_launch_dependents<USE_PDL>();
 }
 
 // ============================================================================
@@ -2690,10 +2717,15 @@ void rt_moe_decode_w2_lpt_lockfree_kernel(
     pdl_launch_dependents<USE_PDL>();
 }
 
-// Pass 30A. A normal stream edge from W1W3 publishes all routed activations
-// and the Direct-MR credit result. The event join publishes shared_out.
-// No producer queue, shared flag or programmatic launch dependency is needed.
-template<int K_DIM, bool W1_FULL16, bool W2_M32, bool INPLACE_TICKET, int DMR_MODE, bool C1 = false>
+// Pass 30A + Blackwell PDL:
+// When USE_PDL=true (predecessor W1W3 called pdl_launch_dependents AFTER its
+// own pdl_wait), CSR metadata (d_num_active, expert_offs, active_exp,
+// expert_rows, pair_slot) and lpt_state[1]==0 are already published before W2
+// starts. Each CTA claims task 0 and preloads ALL 64 rows of cold W2 weights
+// (nl=0 into smB, nl=1 into pre_wreg) + 64 row scales (smSFB) BEFORE calling
+// pdl_wait<USE_PDL>(), which guarantees W1W3's act_fp8/act_scale and Direct-MR
+// status (lpt_state[5]) are visible before MMA execution!
+template<int K_DIM, bool W1_FULL16, bool W2_M32, bool INPLACE_TICKET, int DMR_MODE, bool C1 = false, bool USE_PDL = false>
 __global__ __launch_bounds__(128, W1_FULL16 ? 2 : 3)
 void rt_moe_decode_w2_lpt_kernel(
     const uint8_t* __restrict__ act_fp8,
@@ -2715,12 +2747,116 @@ void rt_moe_decode_w2_lpt_kernel(
     using namespace detail;
     const int tid = static_cast<int>(threadIdx.x);
     const int n_act = *d_num_active;
-    if (n_act <= 0) return;
+    if (n_act <= 0) {
+        pdl_wait<USE_PDL>();
+        pdl_launch_dependents<USE_PDL>();
+        return;
+    }
 
     __shared__ LptComputeUnionT<W1_FULL16, W2_M32> sm;
     __shared__ LptMetaSmemT<W2_M32> meta;
     if constexpr (!INPLACE_TICKET) {
         build_tile_lpt_order<C1>(expert_offs, n_act, sm.sm_offs_init, meta.sm_lpt_ei);
+    }
+
+    const int ntiles = (H + 63) / 64;
+    const int total_tasks = n_act * ntiles;
+    const int w0_tiles = DMR_MODE == 2 ? sink.w0_cols / 64 : 0;
+    const bool discard = ((reinterpret_cast<uintptr_t>(pair_out) & 127u) == 0u) && ((H & 63) == 0);
+    const uint64_t ef = evict_first_pol();
+    const uint64_t el = evict_last_pol();
+
+    constexpr int K_BLKS       = K_DIM >> 5;
+    constexpr int BURST_U4     = 32 * K_BLKS;
+    constexpr int BURST_ITERS  = (BURST_U4 + 127) / 128;
+    constexpr int W2_ROW_BYTES = K_DIM >> 1;
+    constexpr int M_TILE       = (W2_M32 ? 2 : 1) * 16;
+
+    uint4 pre_wreg[BURST_ITERS];
+    int task0 = total_tasks;
+    LptW2Task pre_tile{};
+    int pre_ei = 0, pre_p0 = 0, pre_count = 0, pre_e = 0;
+    bool has_preloaded = false;
+    bool has_preloaded_nl1 = false;
+
+    if constexpr (USE_PDL) {
+        if (tid == 0) meta.sm_task = static_cast<int>(atomicAdd(lpt_state + 1, 1u));
+        __syncthreads();
+        task0 = meta.sm_task;
+        if (task0 < total_tasks) {
+            pre_tile = lpt_w2_task(task0, n_act, ntiles, w0_tiles);
+            pre_ei = INPLACE_TICKET ? pre_tile.expert_index : meta.sm_lpt_ei[pre_tile.expert_index];
+            pre_p0 = expert_offs[pre_ei];
+            pre_count = expert_offs[pre_ei + 1] - pre_p0;
+            pre_e = active_exp[pre_ei];
+            const int n_cta_base = pre_tile.nt * 64;
+            if (pre_count > 0 && n_cta_base < H) {
+                const uint8_t*  w2_e = w2_ptrs[pre_e];
+                const uint8_t*  s2_e = s2_ptrs[pre_e];
+                const uint32_t* o2_e = s2_offs.table ? s2_offs.table[pre_e] : nullptr;
+                const int m_valid = min(M_TILE, pre_count);
+                const uint64_t w_pol = (M_TILE >= pre_count) ? ef : el;
+                const int num_nl = min(2, (H - n_cta_base + 31) >> 5);
+                // 1. Issue cold DRAM W2 weight burst for nl=0 (9.2 KB/CTA)
+                {
+                    const int n_tile = n_cta_base;
+                    const uint4* w2_tile_u4 = reinterpret_cast<const uint4*>(
+                        w2_e + static_cast<size_t>(n_tile) * W2_ROW_BYTES);
+                    const bool full32 = (n_tile + 32 <= H);
+                    #pragma unroll
+                    for (int it = 0; it < BURST_ITERS; ++it) {
+                        const int u = it * 128 + tid;
+                        if (K_DIM == 512 || it < 4 || u < BURST_U4) {
+                            const int r = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                            pre_wreg[it] = (full32 || (n_tile + r < H))
+                                ? ld_u4_l1na_pol(w2_tile_u4 + u, w_pol)
+                                : make_uint4(0u, 0u, 0u, 0u);
+                        }
+                    }
+                }
+                // 2. Decode all 64 row scales into smSFB + load sm_rids/sm_slot
+                if (tid < 64) {
+                    uint32_t w0, w1, w2, w3, w4;
+                    decode_row_scales_k_fast<K_BLKS>(s2_e, o2_e, s2_offs.descriptors, n_cta_base + tid, H,
+                                                     w0, w1, w2, w3, w4);
+                    sm.w2.smSFB[tid][0] = w0; sm.w2.smSFB[tid][1] = w1;
+                    sm.w2.smSFB[tid][2] = w2; sm.w2.smSFB[tid][3] = w3; sm.w2.smSFB[tid][4] = w4;
+                }
+                if (tid < m_valid) {
+                    meta.sm_rids[tid] = __ldg(expert_rows + pre_p0 + tid);
+                    meta.sm_slot[tid] = __ldg(pair_slot   + pre_p0 + tid);
+                }
+                // 3. Store nl=0 into smB, then issue nl=1 (another 9.2 KB/CTA) into pre_wreg!
+                #pragma unroll
+                for (int it = 0; it < BURST_ITERS; ++it) {
+                    const int u = it * 128 + tid;
+                    if (K_DIM == 512 || it < 4 || u < BURST_U4) {
+                        const int r  = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                        const int kb = u - r * K_BLKS;
+                        sm.w2.b.smB[r][kb] = pre_wreg[it];
+                    }
+                }
+                if (num_nl > 1) {
+                    const int n_tile = n_cta_base + 32;
+                    const uint4* w2_tile_u4 = reinterpret_cast<const uint4*>(
+                        w2_e + static_cast<size_t>(n_tile) * W2_ROW_BYTES);
+                    const bool full32 = (n_tile + 32 <= H);
+                    #pragma unroll
+                    for (int it = 0; it < BURST_ITERS; ++it) {
+                        const int u = it * 128 + tid;
+                        if (K_DIM == 512 || it < 4 || u < BURST_U4) {
+                            const int r = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                            pre_wreg[it] = (full32 || (n_tile + r < H))
+                                ? ld_u4_l1na_pol(w2_tile_u4 + u, w_pol)
+                                : make_uint4(0u, 0u, 0u, 0u);
+                        }
+                    }
+                    has_preloaded_nl1 = true;
+                }
+                has_preloaded = true;
+            }
+        }
+        pdl_wait<true>();
     }
 
     float* tx = nullptr;
@@ -2740,41 +2876,55 @@ void rt_moe_decode_w2_lpt_kernel(
         }
     }
 
-    const int ntiles = (H + 63) / 64;
-    const int w0_tiles = DMR_MODE == 2 ? sink.w0_cols / 64 : 0;
-    const bool discard = ((reinterpret_cast<uintptr_t>(pair_out) & 127u) == 0u) && ((H & 63) == 0);
-    const uint64_t ef = evict_first_pol();
-    const uint64_t el = evict_last_pol();
     bool shared_ready = true;
+    bool first_iter = USE_PDL;
     while (true) {
-        // Dynamic from the first claim. Each predecessor of a ticket holder
-        // has already been claimed by a running CTA, even with partial residency.
-        if (tid == 0) meta.sm_task = static_cast<int>(atomicAdd(lpt_state + 1, 1u));
-        __syncthreads();
-        const int task = meta.sm_task;
-        if (task >= n_act * ntiles) break;
-        const auto tile = lpt_w2_task(task, n_act, ntiles, w0_tiles);
-        const int ei = INPLACE_TICKET ? tile.expert_index : meta.sm_lpt_ei[tile.expert_index];
-        const int p0 = expert_offs[ei];
-        const int count = expert_offs[ei + 1] - p0;
-        const int e = active_exp[ei];
+        LptW2Task tile;
+        int ei, p0, count, e;
+        bool use_pre_this = false;
+        const uint4* pre_nl1_ptr = nullptr;
+        if (first_iter) {
+            first_iter = false;
+            if (task0 >= total_tasks) break;
+            tile = pre_tile;
+            ei = pre_ei;
+            p0 = pre_p0;
+            count = pre_count;
+            e = pre_e;
+            use_pre_this = has_preloaded;
+            pre_nl1_ptr = has_preloaded_nl1 ? pre_wreg : nullptr;
+        } else {
+            // Dynamic from the first claim. Each predecessor of a ticket holder
+            // has already been claimed by a running CTA, even with partial residency.
+            if (tid == 0) meta.sm_task = static_cast<int>(atomicAdd(lpt_state + 1, 1u));
+            __syncthreads();
+            const int task = meta.sm_task;
+            if (task >= total_tasks) break;
+            tile = lpt_w2_task(task, n_act, ntiles, w0_tiles);
+            ei = INPLACE_TICKET ? tile.expert_index : meta.sm_lpt_ei[tile.expert_index];
+            p0 = expert_offs[ei];
+            count = expert_offs[ei + 1] - p0;
+            e = active_exp[ei];
+        }
         const uint32_t expected = DMR_MODE == 2 ? sink.M * tile.wave_tiles : 0;
         if constexpr (INPLACE_TICKET) {
             run_w2_tile_inplace_ticket<K_DIM, W1_FULL16, W2_M32, true, DMR_MODE>(
                 sm, meta, act_fp8, act_scale, expert_rows, pair_slot,
                 p0, count, e, tile.nt, ntiles, H, w2_ptrs, s2_ptrs, s2_offs,
                 shared_out, moe_out, tile_arrive, nullptr, shared_ready, ef, el,
-                tx, sink.M, sink.w0_cols, tile.wave, expected, sink.ring_ctrl, sink.wave_sync, sidx, seq);
+                tx, sink.M, sink.w0_cols, tile.wave, expected, sink.ring_ctrl, sink.wave_sync, sidx, seq,
+                use_pre_this, pre_nl1_ptr);
         } else {
             run_w2_tile_lockfree<K_DIM, W1_FULL16, W2_M32, true, DMR_MODE, C1>(
                 sm, meta, act_fp8, act_scale, expert_rows, pair_slot,
                 p0, count, e, tile.nt, ntiles, H, w2_ptrs, s2_ptrs, s2_offs,
                 shared_out, pair_out, moe_out, tile_arrive, nullptr, shared_ready, discard, ef, el,
-                tx, sink.M, sink.w0_cols, tile.wave, expected, sink.ring_ctrl, sink.wave_sync, sidx, seq);
+                tx, sink.M, sink.w0_cols, tile.wave, expected, sink.ring_ctrl, sink.wave_sync, sidx, seq,
+                use_pre_this, pre_nl1_ptr);
         }
         __syncthreads();
     }
-    finish_lpt_grid<DMR_MODE, false, false>(meta, lpt_state, n_act, H, nullptr, sink);
+    finish_lpt_grid<DMR_MODE, USE_PDL, false>(meta, lpt_state, n_act, H, nullptr, sink);
 }
 
 // ============================================================================
@@ -3388,6 +3538,9 @@ inline bool launch_decode_moe_lpt_ordered(
     const LptEarlyW2Policy ew2 = compute_lpt_early_w2_policy(
         M, grid, early_w2_override, early_w2_k_ready_override, early_w2_frac_den_override);
     const bool use_pdl   = ds41::decode_moe_opt::decode_pdl_enabled(M, pdl_override);
+    // Setting DS41_MOE_PDL_CHAIN=0 cleanly disables the new split W1W3->W2 PDL
+    // path as well (matching v0.8.0 split launches unless pdl_override > 0).
+    const bool split_pdl = use_pdl && (pdl_override > 0 || lpt_pdl_chain_enabled());
 
     bool joined = false;
     auto dispatch = [&](auto k_tag, auto f16_tag, auto m32_tag, auto inp_tag, auto dmr_tag,
@@ -3397,35 +3550,47 @@ inline bool launch_decode_moe_lpt_ordered(
         constexpr bool M32 = decltype(m32_tag)::value;
         constexpr bool INP = decltype(inp_tag)::value;
         constexpr int DMR  = decltype(dmr_tag)::value;
-        // Use ordinary launches on both sides of the event. In particular W2
-        // cannot start under PDL before all W1W3 writes and the join complete.
-        auto w1w3 = [&] {
-            constexpr bool C1 = decltype(w1w3_tag)::value;
+        auto launch_w1w3 = [&](auto pdl_tag) {
+            constexpr bool PDL = decltype(pdl_tag)::value;
+            constexpr bool C1  = decltype(w1w3_tag)::value;
+            auto kernel = rt_moe_decode_w1w3_lpt_kernel<F16, PDL, DMR, C1>;
             static const bool c_w1w3 = (
                 cudaFuncSetAttribute(
-                    rt_moe_decode_w1w3_lpt_kernel<F16, false, DMR, C1>,
+                    kernel,
                     cudaFuncAttributePreferredSharedMemoryCarveout,
                     cudaSharedmemCarveoutMaxShared),
                 true);
             (void)c_w1w3;
-            rt_moe_decode_w1w3_lpt_kernel<F16, false, DMR, C1><<<grid, 128, 0, stream>>>(
+            detail::launch_pdl_kernel<PDL>(
+                dim3(grid), dim3(128), 0, stream, kernel,
                 d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
                 d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
                 d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink);
         };
-        auto w2 = [&] {
-            constexpr bool C1 = decltype(w2_tag)::value;
+        auto w1w3 = [&] {
+            if (split_pdl) launch_w1w3(std::true_type{});
+            else           launch_w1w3(std::false_type{});
+        };
+        auto launch_w2 = [&](auto pdl_tag) {
+            constexpr bool PDL = decltype(pdl_tag)::value;
+            constexpr bool C1  = decltype(w2_tag)::value;
+            auto kernel = rt_moe_decode_w2_lpt_kernel<KD, F16, M32, INP, DMR, C1, PDL>;
             static const bool c_w2 = (
                 cudaFuncSetAttribute(
-                    rt_moe_decode_w2_lpt_kernel<KD, F16, M32, INP, DMR, C1>,
+                    kernel,
                     cudaFuncAttributePreferredSharedMemoryCarveout,
                     cudaSharedmemCarveoutMaxShared),
                 true);
             (void)c_w2;
-            rt_moe_decode_w2_lpt_kernel<KD, F16, M32, INP, DMR, C1><<<grid, 128, 0, stream>>>(
+            detail::launch_pdl_kernel<PDL>(
+                dim3(grid), dim3(128), 0, stream, kernel,
                 d_act_fp8, d_act_sc, d_expert_offs, d_active_exp, d_num_active,
                 d_w2_ptrs, d_s2_ptrs, rows, d_expert_rows, d_pair_slot,
                 d_shared_out, d_pair_out, d_moe_out, d_tile_arrive, d_lpt_state, H, dmr_sink);
+        };
+        auto w2 = [&] {
+            if (split_pdl) launch_w2(std::true_type{});
+            else           launch_w2(std::false_type{});
         };
         auto launch_fused = [&](auto pdl_tag) {
             constexpr bool PDL = decltype(pdl_tag)::value;

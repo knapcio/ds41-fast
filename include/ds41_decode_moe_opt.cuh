@@ -309,8 +309,9 @@ __device__ __forceinline__ void decode_row_scales_k(
 //     byte_id=0..3 + `evict_last` L2-hot output stores!
 //     - 100% 0-ULP bit-exact to `rt_moe_exact1214_w1w3_swiglu_quant_kernel`!
 // ============================================================================
-static __global__ __launch_bounds__(128, 4)
-void rt_moe_decode_w1w3_p13c_k16_m8_kernel(
+template <bool USE_PDL = false>
+__device__ __forceinline__
+void rt_moe_decode_w1w3_p13c_k16_m8_body(
     const uint8_t* __restrict__ x_fp8,
     const uint8_t* __restrict__ x_scale,
     const int32_t* __restrict__ expert_rows,
@@ -333,8 +334,13 @@ void rt_moe_decode_w1w3_p13c_k16_m8_kernel(
     using namespace detail;
     constexpr int M_TILE = 8;
 
+    pdl_wait<USE_PDL>();
+
     const int n_act = *d_num_active;
-    if (n_act <= 0) return;
+    if (n_act <= 0) {
+        pdl_launch_dependents<USE_PDL>();
+        return;
+    }
     const int n_blocks = N >> 5;
     const int n_ntiles = (N + 31) >> 5;
     const int total_tasks = n_act * n_ntiles;
@@ -372,6 +378,7 @@ void rt_moe_decode_w1w3_p13c_k16_m8_kernel(
     __shared__ int32_t sm_task;
 
     int static_task = static_cast<int>(blockIdx.x);
+    bool pdl_fired = false;
     while (true) {
         int task;
         if (work_ctr != nullptr) {
@@ -546,6 +553,16 @@ void rt_moe_decode_w1w3_p13c_k16_m8_kernel(
                 __syncthreads();
             }
 
+            // Final-wave post-K-loop / pre-epilogue PDL trigger: avoids mid-grid
+            // DRAM contention while letting W2 preload cold weights during drain!
+            if constexpr (USE_PDL) {
+                if (!pdl_fired && (m_off + M_TILE >= m_cnt) &&
+                    (task + static_cast<int>(gridDim.x) >= total_tasks)) {
+                    pdl_launch_dependents<true>();
+                    pdl_fired = true;
+                }
+            }
+
             const int local_c0 = warp_id * 8 + t * 2;
             const int local_c1 = local_c0 + 1;
             if (g < m_valid) {
@@ -571,6 +588,64 @@ void rt_moe_decode_w1w3_p13c_k16_m8_kernel(
         }
         __syncthreads();
     }
+    if constexpr (USE_PDL) {
+        if (!pdl_fired) pdl_launch_dependents<true>();
+    }
+}
+
+static __global__ __launch_bounds__(128, 4)
+void rt_moe_decode_w1w3_p13c_k16_m8_kernel(
+    const uint8_t* __restrict__ x_fp8,
+    const uint8_t* __restrict__ x_scale,
+    const int32_t* __restrict__ expert_rows,
+    const float* __restrict__ pair_rw,
+    const int32_t* __restrict__ expert_offs,
+    const int32_t* __restrict__ active_exp,
+    const uint8_t* const* __restrict__ w1_ptrs,
+    const uint8_t* const* __restrict__ s1_ptrs,
+    const uint32_t* const* __restrict__ s1_offs,
+    const uint8_t* const* __restrict__ w3_ptrs,
+    const uint8_t* const* __restrict__ s3_ptrs,
+    const uint32_t* const* __restrict__ s3_offs,
+    uint8_t* __restrict__ act_fp8_out,
+    uint8_t* __restrict__ act_sc_out,
+    int K, int N,
+    const int32_t* __restrict__ d_num_active,
+    uint32_t* __restrict__ work_ctr,
+    const int32_t* __restrict__ sparse_ei_map = nullptr
+) {
+    rt_moe_decode_w1w3_p13c_k16_m8_body<false>(
+        x_fp8, x_scale, expert_rows, pair_rw, expert_offs, active_exp,
+        w1_ptrs, s1_ptrs, s1_offs, w3_ptrs, s3_ptrs, s3_offs,
+        act_fp8_out, act_sc_out, K, N, d_num_active, work_ctr, sparse_ei_map);
+}
+
+template <bool USE_PDL>
+__global__ __launch_bounds__(128, 4)
+void rt_moe_decode_w1w3_p13c_k16_m8_pdl_kernel(
+    const uint8_t* __restrict__ x_fp8,
+    const uint8_t* __restrict__ x_scale,
+    const int32_t* __restrict__ expert_rows,
+    const float* __restrict__ pair_rw,
+    const int32_t* __restrict__ expert_offs,
+    const int32_t* __restrict__ active_exp,
+    const uint8_t* const* __restrict__ w1_ptrs,
+    const uint8_t* const* __restrict__ s1_ptrs,
+    const uint32_t* const* __restrict__ s1_offs,
+    const uint8_t* const* __restrict__ w3_ptrs,
+    const uint8_t* const* __restrict__ s3_ptrs,
+    const uint32_t* const* __restrict__ s3_offs,
+    uint8_t* __restrict__ act_fp8_out,
+    uint8_t* __restrict__ act_sc_out,
+    int K, int N,
+    const int32_t* __restrict__ d_num_active,
+    uint32_t* __restrict__ work_ctr,
+    const int32_t* __restrict__ sparse_ei_map = nullptr
+) {
+    rt_moe_decode_w1w3_p13c_k16_m8_body<USE_PDL>(
+        x_fp8, x_scale, expert_rows, pair_rw, expert_offs, active_exp,
+        w1_ptrs, s1_ptrs, s1_offs, w3_ptrs, s3_ptrs, s3_offs,
+        act_fp8_out, act_sc_out, K, N, d_num_active, work_ctr, sparse_ei_map);
 }
 
 // ============================================================================

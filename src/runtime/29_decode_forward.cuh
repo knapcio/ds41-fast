@@ -427,6 +427,17 @@ bool Ds41Tp4Runtime::forward_tokens(
     // ONE single pinned->device `cudaMemcpyAsync` on fixed CUDA-Graph-invariant addresses!
     DecodeGraphGateInput gin{};
     gin.is_prefill            = (prompt_total_len > 0u) || last_only_head || slice_tails_head;
+    struct ForwardPrefillScopeGuard {
+        Ds41Tp4Runtime* rt;
+        bool prev;
+        ForwardPrefillScopeGuard(Ds41Tp4Runtime* r, bool is_prefill) noexcept
+            : rt(r), prev(r->forward_is_prefill_) {
+            rt->forward_is_prefill_ = is_prefill;
+        }
+        ~ForwardPrefillScopeGuard() noexcept {
+            rt->forward_is_prefill_ = prev;
+        }
+    } forward_prefill_scope_guard{this, gin.is_prefill};
     gin.M                     = M;
     gin.cuda_graph_enabled    = cuda_graph_enabled_;
     gin.world_size            = weights_->world_size();

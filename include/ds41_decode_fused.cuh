@@ -2732,6 +2732,9 @@ __global__ void rt_router_topk6_csr_pdl_p15i_kernel(
         }
     }
     __syncthreads();
+    // Trigger downstream PDL consumer early (before pdl_wait; safe because this
+    // kernel waits on router_raw below and consumers wait before reading CSR).
+    detail::pdl_launch_dependents<USE_PDL>();
     detail::pdl_wait<USE_PDL>();
 
     for (int m = wid; m < M; m += N_WARPS) {
@@ -2779,7 +2782,6 @@ __global__ void rt_router_topk6_csr_pdl_p15i_kernel(
         sm_eids, sm_rw, sm_counts, sm_exp_base,
         active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot, out_num_active,
         M, tid, wid, lane);
-    detail::pdl_launch_dependents<USE_PDL>();
 }
 
 // M-CTA (1 SM per token!) Local Top-6 selector on 96 sharded scores!
@@ -4374,6 +4376,11 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
         for (int st = 0; st < preload; ++st) issue_stage(st * K_BLKS_STEP, st);
     }
 
+    // Defer PDL trigger until post-K-loop (before epilogue stores) unless
+    // RDMA/done_flag ordering requires deferring until the epilogue signal.
+    const bool early_pdl_trigger = (EPILOGUE_MODE != 0) ||
+        (wh_sink.wave_sync == nullptr && done_flag == nullptr);
+
     for (int step = 0; step < n_steps; ++step) {
         if constexpr (wide) pipe.publish(sm.p.smB[0]);
         const int cur = step % STAGES, nxt_step = step + (STAGES - 1), kb0 = step * K_BLKS_STEP, rem = min(K_BLKS_STEP, k_blocks - kb0);
@@ -4408,6 +4415,9 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
         }
         if (step + 1 < n_steps) __syncthreads();
     }
+    if constexpr (USE_PDL) {
+        if (early_pdl_trigger) detail::pdl_launch_dependents<true>();
+    }
 
     const int lr0 = mw * 16 + g, lr1 = lr0 + 8, gr0 = m_cta + lr0, gr1 = m_cta + lr1, c0 = n_cta + nw * 8 + t * 2;
     if constexpr (EPILOGUE_MODE == 1) {
@@ -4424,7 +4434,6 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
         if constexpr (M_SMEM > 8) {
             if (gr1 < M) *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(C_out) + static_cast<size_t>(gr1)*c_row_stride + g_c_col_off + c0) = b1;
         }
-        detail::pdl_launch_dependents<USE_PDL>();
         return;
     }
     if constexpr (EPILOGUE_MODE == 2) {
@@ -4450,7 +4459,6 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
             static_cast<__nv_bfloat16*>(C_out)[static_cast<size_t>(m_cta + r)*c_row_stride + g_c_col_off + n_cta + lane] =
                 __float2bfloat16(detail::quant_fp4_e2m1_scalar(v * detail::ue8m0_to_inv_float(s)) * detail::ue8m0_to_float(s));
         }
-        detail::pdl_launch_dependents<USE_PDL>();
         return;
     }
     if constexpr (EPILOGUE_MODE == 3) {
@@ -4480,7 +4488,6 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
             *reinterpret_cast<uint32_t*>(C_fp8_out + static_cast<size_t>(gm)*c_row_stride + g_c_col_off + n_cta + q_sub*4) = q0|(q1<<8)|(q2<<16)|(q3<<24);
             if (q_sub == 0) C_sc_out[static_cast<size_t>(gm)*c_k_blocks + g_c_kb_off + (n_cta >> 5)] = s;
         }
-        detail::pdl_launch_dependents<USE_PDL>();
         return;
     }
     if constexpr (!OUT_BF16) {
@@ -4610,7 +4617,9 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
             }
         }
     }
-    detail::pdl_launch_dependents<USE_PDL>();
+    if (!early_pdl_trigger) {
+        detail::pdl_launch_dependents<USE_PDL>();
+    }
 }
 
 // ============================================================================
@@ -4758,6 +4767,9 @@ void rt_shared_w1w3_swiglu_quant_144cta_p12_kernel(
         }
         if (step + 1 < n_steps) __syncthreads();
     }
+    // Post-K-loop / pre-epilogue PDL trigger across ALL 144 CTAs: fixes the
+    // 87.5%-CTA skip on !sm_is_last return while avoiding K-loop DRAM contention.
+    detail::pdl_launch_dependents<USE_PDL>();
 
     if (warp_id < T_M) {
         const int m_base = warp_id * 16;
@@ -4790,7 +4802,6 @@ void rt_shared_w1w3_swiglu_quant_144cta_p12_kernel(
         out_fp8[static_cast<size_t>(mr) * N + n_blk_col] = detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * detail::ue8m0_to_inv_float(s))));
         if (lane == 0) out_scale[static_cast<size_t>(mr) * n_blocks + nb] = s;
     }
-    detail::pdl_launch_dependents<USE_PDL>();
 }
 
 // ============================================================================
@@ -6114,6 +6125,7 @@ void rt_rides_shared_w1w3_plus_router_kernel(
                 }
             }
         }
+        detail::pdl_launch_dependents<USE_PDL>();
         #pragma unroll
         for (int mi = 0; mi < M_MAX; ++mi) {
             if (EXACT_M || mi < M) {
@@ -6126,7 +6138,6 @@ void rt_rides_shared_w1w3_plus_router_kernel(
                 }
             }
         }
-        detail::pdl_launch_dependents<USE_PDL>();
         return;
     }
 
@@ -6206,6 +6217,7 @@ void rt_rides_shared_w1w3_plus_router_kernel(
         }
         if (step + 1 < n_steps) __syncthreads();
     }
+    detail::pdl_launch_dependents<USE_PDL>();
     if (warp_id == 0) {
         float* dst_base = scratch_gu + static_cast<size_t>(is_w3) * M * I_shared;
         const int c0 = n_cta + t * 2;
@@ -6237,7 +6249,6 @@ void rt_rides_shared_w1w3_plus_router_kernel(
             detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * detail::ue8m0_to_inv_float(s))));
         if (lane == 0) sh_out_scale[static_cast<size_t>(mr) * n_blocks + nb] = s;
     }
-    detail::pdl_launch_dependents<USE_PDL>();
 }
 
 inline cudaError_t launch_router_rides_p15s(
@@ -6473,7 +6484,6 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
                 detail::pdl_wait<USE_PDL>();
             }
         }
-
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         const int r0   = g;
         const int r1   = g + 8;
@@ -6509,6 +6519,8 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
             }
             if (step + 1 < n_steps) __syncthreads();
         }
+        // Post-K-loop / pre-epilogue PDL trigger across ALL 48 Role-A CTAs.
+        detail::pdl_launch_dependents<USE_PDL>();
 
         if (warp_id < T_M) {
             const int m_base = warp_id * 16;
@@ -6530,7 +6542,6 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
         }
 
         if constexpr (!FUSE_TOPK_CSR) {
-            detail::pdl_launch_dependents<USE_PDL>();
             return;
         } else {
             __threadfence();
@@ -6622,7 +6633,6 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
                 active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot,
                 out_num_active, M, tid, warp_id, lane);
             __syncthreads();
-            detail::pdl_launch_dependents<USE_PDL>();
             return;
         }
     }
@@ -6723,7 +6733,6 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
             detail::pdl_wait<USE_PDL>();
         }
     }
-
     const int ar      = (M_SMEM == 8) ? (lane & 7) : (lane & 15);
     const int a_lc    = lane >> 4;
     const int sfa_row = (M_SMEM == 8) ? g : ((t & 1) ? (g + 8) : g);
@@ -6756,6 +6765,9 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
         }
         if (step + 1 < n_steps) __syncthreads();
     }
+    // Post-K-loop / pre-epilogue PDL trigger across ALL 144 Role-B CTAs:
+    // fixes the 87.5%-CTA skip on !sm_is_last return while avoiding K-loop DRAM contention.
+    detail::pdl_launch_dependents<USE_PDL>();
 
     if (warp_id < T_M) {
         const int m_base = warp_id * 16;
@@ -6795,7 +6807,6 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
             detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * detail::ue8m0_to_inv_float(s))));
         if (lane == 0) sh_out_scale[static_cast<size_t>(mr) * n_blocks + nb] = s;
     }
-    detail::pdl_launch_dependents<USE_PDL>();
 }
 
 inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(

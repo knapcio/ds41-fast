@@ -1588,6 +1588,7 @@ void z2b_mxfp8_decode_tide_sma_kernel(
     }
 
     if constexpr (USE_PDL) ptx::pdl_wait();
+    const bool defer_pdl = (wh_sink.wave_sync != nullptr) || (done_flag != nullptr && done_arrive_ctr != nullptr);
     if (valid_w) es.join<0>();
 
     auto issue_smA_pair = [&](uint32_t p, int st) {
@@ -1711,10 +1712,12 @@ void z2b_mxfp8_decode_tide_sma_kernel(
         }
     }
 
-    const bool defer_pdl = (wh_sink.wave_sync != nullptr) || (done_flag != nullptr && done_arrive_ctr != nullptr);
+    // Post-K-loop / pre-epilogue PDL trigger: avoids mid-K-loop DRAM contention
+    // with downstream consumers while still hiding epilogue + grid-drain latency!
     if constexpr (USE_PDL) {
         if (!defer_pdl) ptx::pdl_launch_dependents();
     }
+
     if constexpr (!OUT_BF16) {
         if (wh_sink.direct_mr_1wave) (void)dev::wait_direct_mr_1wave_credit_cta(wh_sink);
     }
@@ -1829,6 +1832,11 @@ void z2b_mxfp8_decode_woa_atomic_quant_kernel(
         }
     }
 
+    // Post-K-loop / pre-epilogue PDL trigger across ALL 256 CTAs:
+    // fixes the 75%-CTA skip on !is_last return while avoiding step-0 DRAM
+    // contention with downstream wo_b!
+    if constexpr (USE_PDL) ptx::pdl_launch_dependents();
+
     const uint32_t col = n_local + 2u * t;
     const uint32_t g_c_col = gl * c_group_off;
     if (mm.live0) {
@@ -1881,7 +1889,6 @@ void z2b_mxfp8_decode_woa_atomic_quant_kernel(
             q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
         if (q_sub == 0u) C_sc_out[static_cast<size_t>(r) * c_kb + g_c_kb + blk32_local] = s;
     }
-    if constexpr (USE_PDL) ptx::pdl_launch_dependents();
 }
 
 // ============================================================================

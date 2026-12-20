@@ -303,278 +303,71 @@ __global__ void rt_kv_restore_carry_kernel(
 //   rms_norm(kv, kv_norm) -> RoPE(tail 64, theta=10000) -> act_quant_dequant_fp8 -> scatter(win_kv_pool[slot, pos & 127]) or in-place!
 // Replaces 4 separate kernels + 4 global roundtrips with 1 single-CTA (256 threads) kernel!
 __global__ void rt_dspark_kv_norm_rope_qdq_scatter_kernel(
-    __nv_bfloat16* __restrict__ kv_buf,          // [N, 512] input (and output when win_kv_pool == nullptr)
-    const void* __restrict__ kv_norm_w,          // [512]
+    __nv_bfloat16* __restrict__ kv_buf,
+    const void* __restrict__ kv_norm_w,
     uint32_t kv_norm_dtype,
-    const int32_t* __restrict__ positions,       // [N]
-    const float* __restrict__ freqs32,           // [32] (theta=10000)
-    const int32_t* __restrict__ slot_ids,        // [N] (nullable when win_kv_pool == nullptr)
-    __nv_bfloat16* __restrict__ win_kv_pool,     // [max_slots, 128, 512] (nullable => write in-place to kv_buf)
+    const int32_t* __restrict__ positions,
+    const float* __restrict__ freqs32,
+    const int32_t* __restrict__ slot_ids,
+    __nv_bfloat16* __restrict__ win_kv_pool,
     int N, float eps
 ) {
-    const int row = static_cast<int>(blockIdx.x);
-    if (row >= N) return;
-    const int tid = static_cast<int>(threadIdx.x); // 256 threads = 8 warps
-
-    __nv_bfloat16* xm = kv_buf + static_cast<size_t>(row) * kHeadDim;
-    __shared__ __align__(16) __nv_bfloat16 sm_x[kHeadDim];
-    __shared__ double sm_sq[256];
-
-    // 1. Load [512] BF16 into SMEM + exact FP64 sum-of-squares (identical reduction order to rt_rmsnorm_bf16_inplace_kernel!)
-    const __nv_bfloat16 b0 = xm[tid];
-    const __nv_bfloat16 b1 = xm[tid + 256];
-    sm_x[tid] = b0;
-    sm_x[tid + 256] = b1;
-    const double v0 = static_cast<double>(__bfloat162float(b0));
-    const double v1 = static_cast<double>(__bfloat162float(b1));
-    sm_sq[tid] = v0 * v0 + v1 * v1;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) sm_sq[tid] += sm_sq[tid + s];
-        __syncthreads();
-    }
-    const float inv_rms = static_cast<float>(
-        1.0 / sqrt(sm_sq[0] / static_cast<double>(kHeadDim) + static_cast<double>(eps)));
-
-    // 2. RMSNorm scale -> BF16 in SMEM
-    {
-        const float w0 = dev_load_dense_elem(kv_norm_w, kv_norm_dtype, tid);
-        const float w1 = dev_load_dense_elem(kv_norm_w, kv_norm_dtype, tid + 256);
-        sm_x[tid]       = __float2bfloat16(w0 * (__bfloat162float(b0) * inv_rms));
-        sm_x[tid + 256] = __float2bfloat16(w1 * (__bfloat162float(b1) * inv_rms));
-    }
-    __syncthreads();
-
-    // 3. RoPE on tail 64 dims [448..511]
-    const int pos = __ldg(positions + row);
-    if (tid < 32) {
-        const float angle = static_cast<float>(pos) * __ldg(freqs32 + tid);
-        float sn, cs;
-        sincosf(angle, &sn, &cs);
-        __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(sm_x + (kHeadDim - 64)) + tid;
-        const float2 fv = __bfloat1622float2(*p2);
-        *p2 = __floats2bfloat162_rn(fv.x * cs - fv.y * sn, fv.x * sn + fv.y * cs);
-    }
-    __syncthreads();
-
-    // 4. Block-32 FP8 E4M3 quant-dequant + direct write to destination (win_kv_pool[slot, pos & 127] or in-place!)
-    __nv_bfloat16* dst = xm;
-    if (win_kv_pool != nullptr && slot_ids != nullptr) {
-        const int slot = __ldg(slot_ids + row);
-        const int ridx = pos & (kSwaWindow - 1);
-        dst = win_kv_pool + (static_cast<size_t>(slot) * kSwaWindow + ridx) * kHeadDim;
-    }
-    const int wid = tid >> 5;   // 0..7
-    const int lane = tid & 31;  // 0..31
-    #pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const int kb = wid + pass * 8; // covers all 16 blocks of 32 = 512 dims
-        const int d = kb * 32 + lane;
-        const float fv = __bfloat162float(sm_x[d]);
-        float amax = fabsf(fv);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-        }
-        const uint8_t s = dev_ue8m0_from_amax_fp8(amax);
-        const float sc = dev_ue8m0_to_float(s);
-        const float inv_s = dev_ue8m0_to_inv_float(s);
-        const uint8_t q = dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fv * inv_s)));
-        dst[d] = __float2bfloat16(dev_fp8_e4m3_to_float(q) * sc);
-    }
+    ds41::dspark_body_opt::dspark_kv_norm_rope_qdq_scatter_body<false>(
+        kv_buf, kv_norm_w, kv_norm_dtype, positions, freqs32, slot_ids, win_kv_pool, N, eps);
 }
 
-// Bidirectional DSparkAttention over 128-token SWA window `win_kv_pool[slot, win_start..+win_count]`
-// PLUS `blk` draft tokens `draft_kv[b*blk .. b*blk+blk-1]` + learned `attn_sink`.
-// 1 warp (32 lanes x 16 dims = 512 dims) per `(m_d = b * blk + j, hd_local)`, vectorized uint4 loads/stores!
+template <bool USE_PDL>
+__global__ void rt_dspark_kv_norm_rope_qdq_scatter_pdl_kernel(
+    __nv_bfloat16* __restrict__ kv_buf,
+    const void* __restrict__ kv_norm_w,
+    uint32_t kv_norm_dtype,
+    const int32_t* __restrict__ positions,
+    const float* __restrict__ freqs32,
+    const int32_t* __restrict__ slot_ids,
+    __nv_bfloat16* __restrict__ win_kv_pool,
+    int N, float eps
+) {
+    ds41::dspark_body_opt::dspark_kv_norm_rope_qdq_scatter_body<USE_PDL>(
+        kv_buf, kv_norm_w, kv_norm_dtype, positions, freqs32, slot_ids, win_kv_pool, N, eps);
+}
+
 __global__ void rt_dspark_bidir_attn_kernel(
-    const __nv_bfloat16* __restrict__ Q_local,     // [B * q_blk, H_local, 512]
-    const __nv_bfloat16* __restrict__ win_kv_pool, // [max_slots, 128, 512]
-    const int32_t* __restrict__ slot_ids,          // [B]
-    const int32_t* __restrict__ win_start,         // [B] starting ring slot (0..127)
-    const int32_t* __restrict__ win_count,         // [B] valid window length (0..128)
-    const __nv_bfloat16* __restrict__ draft_kv,    // [B * blk, 512]
+    const __nv_bfloat16* __restrict__ Q_local,
+    const __nv_bfloat16* __restrict__ win_kv_pool,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ win_start,
+    const int32_t* __restrict__ win_count,
+    const __nv_bfloat16* __restrict__ draft_kv,
     const void* __restrict__ attn_sink,
     uint32_t sink_dtype,
-    __nv_bfloat16* __restrict__ O_local,           // [B * q_blk, H_local, 512]
+    __nv_bfloat16* __restrict__ O_local,
     float softmax_scale,
     int B, int blk, int H_local, int head_base_global,
     int q_blk = 0
 ) {
-    const int m_d = static_cast<int>(blockIdx.y);
-    const int hd = static_cast<int>(blockIdx.x * blockDim.y + threadIdx.y);
-    const int q_stride = (q_blk > 0) ? q_blk : blk;
-    const int M_d = B * q_stride;
-    if (m_d >= M_d || hd >= H_local) return;
+    ds41::dspark_body_opt::dspark_bidir_attn_body<false>(
+        Q_local, win_kv_pool, slot_ids, win_start, win_count, draft_kv,
+        attn_sink, sink_dtype, O_local, softmax_scale, B, blk, H_local, head_base_global, q_blk);
+}
 
-    const int lane = static_cast<int>(threadIdx.x);
-    const int b = m_d / q_stride;
-
-    auto unpack_u4 = [](const uint4& v, float out[8]) {
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-        out[0] = f0.x; out[1] = f0.y;
-        out[2] = f1.x; out[3] = f1.y;
-        out[4] = f2.x; out[5] = f2.y;
-        out[6] = f3.x; out[7] = f3.y;
-    };
-
-    const uint4* q4 = reinterpret_cast<const uint4*>(
-        Q_local + (static_cast<size_t>(m_d) * H_local + hd) * kHeadDim);
-    float q_reg[16];
-    float o_acc[16];
-    unpack_u4(__ldg(q4 + lane), q_reg);
-    unpack_u4(__ldg(q4 + 32 + lane), q_reg + 8);
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        o_acc[i] = 0.0f;
-    }
-
-    constexpr float kLog2E = 1.4426950408889634f;
-    const float scale_log2 = softmax_scale * kLog2E;
-    float m_max = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + hd) * kLog2E;
-    float l_sum = 1.0f;
-
-    auto attend_vec = [&](const __nv_bfloat16* kv_ptr) {
-        const uint4* kv4 = reinterpret_cast<const uint4*>(kv_ptr);
-        float kv_reg[16];
-        unpack_u4(__ldg(kv4 + lane), kv_reg);
-        unpack_u4(__ldg(kv4 + 32 + lane), kv_reg + 8);
-        float dot = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            dot = fmaf(q_reg[i], kv_reg[i], dot);
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
-        }
-        const float logit = dot * scale_log2;
-        const float new_max = fmaxf(m_max, logit);
-        const float exp_old = exp2f(m_max - new_max);
-        const float exp_new = exp2f(logit - new_max);
-        l_sum = fmaf(l_sum, exp_old, exp_new);
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            o_acc[i] = fmaf(o_acc[i], exp_old, exp_new * kv_reg[i]);
-        }
-        m_max = new_max;
-    };
-
-    auto attend_vec4 = [&](const __nv_bfloat16* p0, const __nv_bfloat16* p1,
-                           const __nv_bfloat16* p2, const __nv_bfloat16* p3) {
-        const uint4* u0 = reinterpret_cast<const uint4*>(p0);
-        const uint4* u1 = reinterpret_cast<const uint4*>(p1);
-        const uint4* u2 = reinterpret_cast<const uint4*>(p2);
-        const uint4* u3 = reinterpret_cast<const uint4*>(p3);
-        const uint4 a0 = __ldg(u0 + lane), b0 = __ldg(u0 + 32 + lane);
-        const uint4 a1 = __ldg(u1 + lane), b1 = __ldg(u1 + 32 + lane);
-        const uint4 a2 = __ldg(u2 + lane), b2 = __ldg(u2 + 32 + lane);
-        const uint4 a3 = __ldg(u3 + lane), b3 = __ldg(u3 + 32 + lane);
-        float k0[16], k1[16], k2[16], k3[16];
-        unpack_u4(a0, k0); unpack_u4(b0, k0 + 8);
-        unpack_u4(a1, k1); unpack_u4(b1, k1 + 8);
-        unpack_u4(a2, k2); unpack_u4(b2, k2 + 8);
-        unpack_u4(a3, k3); unpack_u4(b3, k3 + 8);
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            d0 = fmaf(q_reg[i], k0[i], d0);
-            d1 = fmaf(q_reg[i], k1[i], d1);
-            d2 = fmaf(q_reg[i], k2[i], d2);
-            d3 = fmaf(q_reg[i], k3[i], d3);
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, off);
-            d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, off);
-            d2 += __shfl_xor_sync(0xFFFFFFFFu, d2, off);
-            d3 += __shfl_xor_sync(0xFFFFFFFFu, d3, off);
-        }
-        const float lg0 = d0 * scale_log2;
-        const float lg1 = d1 * scale_log2;
-        const float lg2 = d2 * scale_log2;
-        const float lg3 = d3 * scale_log2;
-        const float new_max = fmaxf(m_max, fmaxf(fmaxf(lg0, lg1), fmaxf(lg2, lg3)));
-        const float w0 = exp2f(lg0 - new_max);
-        const float w1 = exp2f(lg1 - new_max);
-        const float w2 = exp2f(lg2 - new_max);
-        const float w3 = exp2f(lg3 - new_max);
-        if (new_max > m_max) {
-            const float exp_old = exp2f(m_max - new_max);
-            l_sum = fmaf(l_sum, exp_old, (w0 + w1) + (w2 + w3));
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                o_acc[i] = fmaf(o_acc[i], exp_old,
-                                fmaf(w0, k0[i], fmaf(w1, k1[i], fmaf(w2, k2[i], w3 * k3[i]))));
-            }
-            m_max = new_max;
-        } else {
-            l_sum += (w0 + w1) + (w2 + w3);
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                o_acc[i] = fmaf(w0, k0[i], fmaf(w1, k1[i], fmaf(w2, k2[i], fmaf(w3, k3[i], o_acc[i]))));
-            }
-        }
-    };
-
-    // 1. Attend over all `w_cnt` cached main_kv window slots (`0..min(128, anchor_pos+1)-1` in steady state)
-    const int slot = slot_ids[b];
-    const int w_start = win_start[b];
-    static_assert(kSwaWindow < 256);
-    const auto window = ds41::predraft_p27d::unpack_dspark_window(win_count[b], blk);
-    const int w_cnt = window.count;
-    const __nv_bfloat16* slot_win =
-        win_kv_pool + static_cast<size_t>(slot) * kSwaWindow * kHeadDim;
-    if (w_start == 0) {
-        int t = 0;
-        for (; t + 3 < w_cnt; t += 4) {
-            attend_vec4(slot_win + static_cast<size_t>(t + 0) * kHeadDim,
-                        slot_win + static_cast<size_t>(t + 1) * kHeadDim,
-                        slot_win + static_cast<size_t>(t + 2) * kHeadDim,
-                        slot_win + static_cast<size_t>(t + 3) * kHeadDim);
-        }
-        for (; t < w_cnt; ++t) {
-            attend_vec(slot_win + static_cast<size_t>(t) * kHeadDim);
-        }
-    } else {
-        int t = 0;
-        for (; t + 3 < w_cnt; t += 4) {
-            attend_vec4(slot_win + static_cast<size_t>((w_start + t + 0) & (kSwaWindow - 1)) * kHeadDim,
-                        slot_win + static_cast<size_t>((w_start + t + 1) & (kSwaWindow - 1)) * kHeadDim,
-                        slot_win + static_cast<size_t>((w_start + t + 2) & (kSwaWindow - 1)) * kHeadDim,
-                        slot_win + static_cast<size_t>((w_start + t + 3) & (kSwaWindow - 1)) * kHeadDim);
-        }
-        for (; t < w_cnt; ++t) {
-            const int ridx = (w_start + t) & (kSwaWindow - 1);
-            attend_vec(slot_win + static_cast<size_t>(ridx) * kHeadDim);
-        }
-    }
-
-    // The physical stride is rectangular. Only the solo KV extent is visible.
-    const __nv_bfloat16* draft_base = draft_kv + static_cast<size_t>(b * blk) * kHeadDim;
-    for (int j = 0; j < window.extent; ++j) {
-        attend_vec(draft_base + static_cast<size_t>(j) * kHeadDim);
-    }
-
-    const float inv_l = 1.0f / l_sum;
-    auto pack_u4 = [&](const float in[8]) -> uint4 {
-        const __nv_bfloat162 b0 = __floats2bfloat162_rn(in[0] * inv_l, in[1] * inv_l);
-        const __nv_bfloat162 b1 = __floats2bfloat162_rn(in[2] * inv_l, in[3] * inv_l);
-        const __nv_bfloat162 b2 = __floats2bfloat162_rn(in[4] * inv_l, in[5] * inv_l);
-        const __nv_bfloat162 b3 = __floats2bfloat162_rn(in[6] * inv_l, in[7] * inv_l);
-        return make_uint4(
-            *reinterpret_cast<const uint32_t*>(&b0),
-            *reinterpret_cast<const uint32_t*>(&b1),
-            *reinterpret_cast<const uint32_t*>(&b2),
-            *reinterpret_cast<const uint32_t*>(&b3));
-    };
-    uint4* o4 = reinterpret_cast<uint4*>(
-        O_local + (static_cast<size_t>(m_d) * H_local + hd) * kHeadDim);
-    o4[lane]      = pack_u4(o_acc);
-    o4[32 + lane] = pack_u4(o_acc + 8);
+template <bool USE_PDL>
+__global__ void rt_dspark_bidir_attn_pdl_kernel(
+    const __nv_bfloat16* __restrict__ Q_local,
+    const __nv_bfloat16* __restrict__ win_kv_pool,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ win_start,
+    const int32_t* __restrict__ win_count,
+    const __nv_bfloat16* __restrict__ draft_kv,
+    const void* __restrict__ attn_sink,
+    uint32_t sink_dtype,
+    __nv_bfloat16* __restrict__ O_local,
+    float softmax_scale,
+    int B, int blk, int H_local, int head_base_global,
+    int q_blk = 0
+) {
+    ds41::dspark_body_opt::dspark_bidir_attn_body<USE_PDL>(
+        Q_local, win_kv_pool, slot_ids, win_start, win_count, draft_kv,
+        attn_sink, sink_dtype, O_local, softmax_scale, B, blk, H_local, head_base_global, q_blk);
 }
 
 // Pass 27C: Compact demanded rows `[b * blk + j]` (`j < n_demand`) -> `[b * n_demand + j]`
