@@ -1238,9 +1238,10 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     const bool dec = sp && rt.cfg_.end_layer > kNumEncoderLayers &&
                      prefill_cqsp64::env_dec_cqsp64_enabled() && rt.dec_cqsp64_needs_lazy_gather_;
     const bool phys = sp && env_cqsp64_phys_cache() && rt.kv_pool_.d_comp_kv_fp4_pool();
+    const bool all_chunks = prefill_cqsp64::env_cqsp64_all_chunks();
     using Plan = std::array<uint8_t, prefill_cqsp64::kDecCqsp64EndLayer + 1>;
     Plan plan{};
-    plan.back() = enc | (dec << 1) | (phys << 2) | (sp << 3);
+    plan.back() = enc | (dec << 1) | (phys << 2) | (sp << 3) | (all_chunks << 4);
     for (int l = 0; l < prefill_cqsp64::kDecCqsp64EndLayer; ++l) {
         const auto& lw = rt.weights_->layer(l);
         if (rt.enc_cqsp64_layers_[l].ready) plan[l] = 1;

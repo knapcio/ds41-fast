@@ -895,6 +895,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     &eng->c64_k0_min_slots, sizeof(eng->c64_k0_min_slots));
                 local_agree.binary_digest_u64 = ds41::runtime::prefill_w2_startup_digest(
                     local_agree.binary_digest_u64);
+                local_agree.binary_digest_u64 = ds41::prefill_cqsp64::fold_cqsp64_all_chunks_startup_digest(
+                    local_agree.binary_digest_u64, ds41::prefill_cqsp64::env_cqsp64_all_chunks());
                 local_agree.binary_digest_u64 = ds41::mhc_sharded::fold_startup_agreement(
                     local_agree.binary_digest_u64, ds41::mhc_sharded::env_shard_agreement());
                 local_agree.binary_digest_u64 = ds41::prefill_swa_boundary::fold_startup_agreement(

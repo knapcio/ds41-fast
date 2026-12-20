@@ -99,12 +99,27 @@ inline int env_prefill_cqsp64_qtiled_mode() noexcept {
     return s_mode;
 }
 
+inline bool parse_cqsp64_all_chunks_env(const char* v) noexcept {
+    // Default ON: unset, empty, or "1" enable all-chunks HalfRegQQ4; "0" or malformed disable.
+    return !v || !*v || std::strcmp(v, "1") == 0;
+}
+
 inline bool env_cqsp64_all_chunks() noexcept {
-    static const bool enabled = [] {
-        const char* v = std::getenv("DS41_PREFILL_CQSP64_ALL_CHUNKS");
-        return v && std::strcmp(v, "1") == 0;
-    }();
+    static const bool enabled = parse_cqsp64_all_chunks_env(
+        std::getenv("DS41_PREFILL_CQSP64_ALL_CHUNKS"));
     return enabled;
+}
+
+inline constexpr uint64_t fold_cqsp64_all_chunks_startup_digest(
+    uint64_t h,
+    bool all_chunks
+) noexcept {
+    const uint64_t tag = (0x43514143ULL << 32) | (all_chunks ? 1ULL : 0ULL); // "CQAC"
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h ^= (tag >> (i * 8u)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 inline bool env_cqsp64_swa_bf16_reuse() noexcept {
