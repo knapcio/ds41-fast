@@ -1107,7 +1107,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                             if (body_ok && cap_end == cudaSuccess && graph != nullptr) {
                                 cudaGraphExec_t new_exec = nullptr;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-                                cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, 0);
+                                cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, graph_instantiate_flags());
 #else
                                 cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0);
 #endif

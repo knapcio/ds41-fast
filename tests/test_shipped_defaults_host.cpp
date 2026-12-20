@@ -32,6 +32,7 @@
 #include "ds41_kv_layout.hpp"
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_mhc_sharded.hpp"
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
@@ -142,6 +143,10 @@ std::vector<Row> table() {
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
+        {"DS41_GRAPH_NODE_PRIO", "0", kOptIn, [] {
+            return b(ds41::mhc_behind_ar::env_graph_node_prio()); }},
+        {"DS41_MHC_SHARDED", "0", kOptIn, [] {
+            return n(static_cast<int>(ds41::mhc_sharded::env_mhc_sharded_mode())); }},
 
         // Test, debug and profiling switches
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},

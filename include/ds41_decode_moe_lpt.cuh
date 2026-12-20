@@ -393,14 +393,15 @@ enum class LptDirectMrMode : uint32_t {
 };
 
 struct LptDirectMrSink {
-    ds41::comm::GpuDirectRingControl*       ring_ctrl = nullptr;
-    ds41::comm::GpuRingDevState*            ring_ds   = nullptr;
-    ds41::wormhole::WormholeSharedWaveSync* wave_sync = nullptr;
-    ds41::comm::GpuDirectRingOp             op        = ds41::comm::GpuDirectRingOp::NONE;
-    uint32_t                                flags     = 0u;
-    int                                     M         = 0;
-    int                                     w0_cols   = 0;
-    LptDirectMrMode                         mode      = LptDirectMrMode::NONE;
+    ds41::comm::GpuDirectRingControl*       ring_ctrl         = nullptr;
+    ds41::comm::GpuRingDevState*            ring_ds           = nullptr;
+    ds41::wormhole::WormholeSharedWaveSync* wave_sync         = nullptr;
+    ds41::comm::GpuDirectRingOp             op                = ds41::comm::GpuDirectRingOp::NONE;
+    uint32_t                                flags             = 0u;
+    int                                     M                 = 0;
+    int                                     w0_cols           = 0;
+    LptDirectMrMode                         mode              = LptDirectMrMode::NONE;
+    uint32_t                                defer_begin_to_w2 = 0u;
 };
 static_assert(std::is_standard_layout<LptDirectMrSink>::value,
               "LptDirectMrSink must be standard-layout");
@@ -2526,7 +2527,11 @@ void rt_moe_decode_w1w3_lpt_kernel(
     __shared__ LptMetaSmemT<false>                meta;
 
     // Split launches pass the base of lpt_state as work_ctr (counter 0).
-    begin_lpt_direct_mr<DMR_MODE>(meta, work_ctr, K, dmr_sink);
+    // When defer_begin_to_w2 is set (e.g. an overlapped side-stream collective
+    // finishes before W2), keep W1W3 purely compute and arm Direct-MR in W2.
+    if (dmr_sink.defer_begin_to_w2 == 0u) {
+        begin_lpt_direct_mr<DMR_MODE>(meta, work_ctr, K, dmr_sink);
+    }
     build_tile_lpt_order<C1>(expert_offs, n_act, sm.sm_offs_init, meta.sm_lpt_ei);
 
     const int n_ntiles    = (N + 31) >> 5;
@@ -2719,6 +2724,11 @@ void rt_moe_decode_w2_lpt_kernel(
 
     __shared__ LptComputeUnionT<W1_FULL16, W2_M32> sm;
     __shared__ LptMetaSmemT<W2_M32> meta;
+    if constexpr (DMR_MODE != 0) {
+        if (sink.defer_begin_to_w2 != 0u) {
+            begin_lpt_direct_mr<DMR_MODE>(meta, lpt_state, H, sink);
+        }
+    }
     if constexpr (!INPLACE_TICKET) {
         build_tile_lpt_order<C1>(expert_offs, n_act, sm.sm_offs_init, meta.sm_lpt_ei);
     }
@@ -2727,7 +2737,26 @@ void rt_moe_decode_w2_lpt_kernel(
     uint32_t sidx = 0;
     uint64_t seq = 0;
     if constexpr (DMR_MODE != 0) {
-        if (lpt_state[5] == 1u) {
+        int dmr_status = 0;
+        if (sink.defer_begin_to_w2 != 0u) {
+            if (tid == 0) {
+                uint32_t st = ld_acquire_gpu_u32(lpt_state + 5);
+                uint32_t backoff = 16u;
+                while (st == 0u) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                    __nanosleep(backoff);
+                    if (backoff < 256u) backoff <<= 1;
+#endif
+                    st = ld_acquire_gpu_u32(lpt_state + 5);
+                }
+                meta.sm_dmr_status = static_cast<int>(st);
+            }
+            __syncthreads();
+            dmr_status = meta.sm_dmr_status;
+        } else {
+            dmr_status = static_cast<int>(lpt_state[5]);
+        }
+        if (dmr_status == 1) {
             auto* ds = sink.ring_ds;
             if constexpr (DMR_MODE == 1) {
                 seq = ds->gpu_seq_counter + 1ull;

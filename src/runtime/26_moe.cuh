@@ -482,11 +482,24 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
 
     // Never rely on concurrent kernel residency for forward progress. This
     // dependency covers split and fused LPT, P13C and both four-wave Wormhole layouts.
+    // Also joins any sharded FFN mHC task on `s_mhc_` strictly before W2 Direct-MR
+    // advances `ds->gpu_seq_counter`.
     auto finish_shared = [&]() {
         if (wide_sh) {
-            return check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait shared W2", err_out);
+            if (!check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait shared W2", err_out)) {
+                return false;
+            }
+        } else if (run_shared) {
+            launch_shared_expert_on(stream_);
         }
-        if (run_shared) launch_shared_expert_on(stream_);
+        if (mhc_ffn_pre_w2_join_task_ != nullptr) {
+            mhc_ffn_pre_w2_join_task_->ensure_ran(stream_);
+            mhc_ffn_pre_w2_join_task_ = nullptr;
+        }
+        if (!mhc_ffn_comm_ok_) {
+            if (err_out) *err_out = "TP4 DS41_MHC_SHARDED FFN allgather_bytes failed";
+            return false;
+        }
         return true;
     };
 
@@ -909,6 +922,18 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     }
 
     stamp_decode(p36a::offset(layer_id, p36a::RoutedMoe));
+    // DS41_MHC_SHARDED (FFN): router_shared is done; fork rank-sharded FFN mHC
+    // (30 CTAs + 1-CTA 288*M B RDMA AG + 1-CTA Sinkhorn) onto `s_mhc_`
+    // so it overlaps W1W3 without contending with router_shared and joins in
+    // `finish_shared()` strictly before W2 Direct-MR.
+    if (mhc_ffn_fork_task_ != nullptr) {
+        (void)mhc_ffn_fork_task_->fork_now(stream_);
+        mhc_ffn_fork_task_ = nullptr;
+        if (!mhc_ffn_comm_ok_) {
+            if (err_out) *err_out = "TP4 DS41_MHC_SHARDED FFN allgather_bytes failed";
+            return false;
+        }
+    }
     auto arm_next_layer_wait_l2pf = [&](unsigned path = 0) {
         if (d_stage_stamps_ && (prestaged_engram_mask_ & 0x80u) && p38a::detail()) {
             p38a::mark_kernel<<<1, 1, 0, stream_>>>(d_stage_stamps_ + p36a::offset(layer_id, p36a::MoeAr),
@@ -919,7 +944,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         // The skip knob is stale once the side stream runs the FFN projection (not in this window).
         if (l2pf_windows::skip_ring_l2pf_for_deferred_mhc(
                 env_ring_wait_l2pf_skip_when_mhc_deferred(), mhc_behind_ar_, comm_.ar_overlap_supported,
-                ds41::mhc_behind_ar::side_stream_ffn(mhc_side_mode_) && (mhc_side_decode_scope_ || mhc_side_prefill_))) return;
+                (ds41::mhc_behind_ar::side_stream_ffn(mhc_side_mode_) ||
+                 ds41::mhc_sharded::shard_ffn_enabled(mhc_shard_mode_)) &&
+                (mhc_side_decode_scope_ || mhc_side_prefill_))) return;
         if (!env_ring_wait_l2pf() || !comm_.set_next_l2_prefetch) return;
         const int next_lid = layer_id + 1;
         if (next_lid >= cfg_.end_layer || !weights_->has_layer(next_lid)) return;
@@ -1956,6 +1983,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         // Consumer (`rt_mhc_post_update*`) immediately rounds `d_moe_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact!
         arm_next_layer_wait_l2pf();
         if (skip_allreduce) return true;
+        if (mhc_ffn_pre_w2_join_task_ != nullptr) {
+            mhc_ffn_pre_w2_join_task_->ensure_ran(stream_);
+            mhc_ffn_pre_w2_join_task_ = nullptr;
+        }
+        if (!mhc_ffn_comm_ok_) {
+            if (err_out) *err_out = "TP4 DS41_MHC_SHARDED FFN allgather_bytes failed";
+            return false;
+        }
         ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
             &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
         return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true);
@@ -1976,6 +2011,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 2 * sizeof(uint32_t), stream_);
         }
         if (use_wormhole_w2) {
+            if (mhc_ffn_pre_w2_join_task_ != nullptr) {
+                mhc_ffn_pre_w2_join_task_->ensure_ran(stream_);
+                mhc_ffn_pre_w2_join_task_ = nullptr;
+            }
+            if (!mhc_ffn_comm_ok_) {
+                if (err_out) *err_out = "TP4 DS41_MHC_SHARDED FFN allgather_bytes failed";
+                return false;
+            }
             if (!comm_.wormhole_begin_op(M, wh_w2_high_m, /*use_pdl=*/false, stream_)) {
                 if (err_out) *err_out = "TP4 Wormhole MoE W2 begin_op failed";
                 return false;
@@ -1984,15 +2027,25 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         bool lpt_dmr_1w_armed = false;
         bool lpt_dmr_1w_use_rsag = false;
         if (use_lpt_pair) {
+            // The input event forks s_aux_ / s_mhc_. Only W2 consumes their results.
+            // Keep the fused path when there is no auxiliary work to hide.
+            const bool split = (wide_sh || mhc_ffn_pre_w2_join_task_ != nullptr) &&
+                ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled();
+            // When FFN sharded mHC runs its all-gather on s_mhc_ in parallel with
+            // split W1W3, defer Direct-MR credit/publication from W1W3 to W2 (after
+            // finish_shared() joins s_mhc_) so the two collectives never overlap.
+            const uint32_t defer_dmr_begin =
+                (split && mhc_ffn_pre_w2_join_task_ != nullptr) ? 1u : 0u;
             ds41::decode_moe_lpt::LptDirectMrSink lpt_dmr_sink{};
             if (use_lpt_wormhole_2w) {
-                lpt_dmr_sink.mode      = ds41::decode_moe_lpt::LptDirectMrMode::WORMHOLE_2WAVE;
-                lpt_dmr_sink.ring_ctrl = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev);
-                lpt_dmr_sink.ring_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
-                lpt_dmr_sink.wave_sync = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
-                lpt_dmr_sink.flags     = comm_.direct_mr_ring_flags;
-                lpt_dmr_sink.M         = M;
-                lpt_dmr_sink.w0_cols   = lpt_wh_w0_cols;
+                lpt_dmr_sink.mode              = ds41::decode_moe_lpt::LptDirectMrMode::WORMHOLE_2WAVE;
+                lpt_dmr_sink.ring_ctrl         = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev);
+                lpt_dmr_sink.ring_ds           = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
+                lpt_dmr_sink.wave_sync         = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
+                lpt_dmr_sink.flags             = comm_.direct_mr_ring_flags;
+                lpt_dmr_sink.M                 = M;
+                lpt_dmr_sink.w0_cols           = lpt_wh_w0_cols;
+                lpt_dmr_sink.defer_begin_to_w2 = defer_dmr_begin;
             } else if (comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
                        (H == ds41::comm::kRingWormholeHiddenSize) && (weights_->world_size() == kWorldSize) &&
                        (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
@@ -2006,18 +2059,16 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     lpt_dmr_1w_armed = true;
                     lpt_dmr_1w_use_rsag =
                         (dmr_op == static_cast<uint32_t>(ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND));
-                    lpt_dmr_sink.mode      = ds41::decode_moe_lpt::LptDirectMrMode::DIRECT_MR_1WAVE;
-                    lpt_dmr_sink.ring_ctrl = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev);
-                    lpt_dmr_sink.ring_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
-                    lpt_dmr_sink.op        = static_cast<ds41::comm::GpuDirectRingOp>(dmr_op);
-                    lpt_dmr_sink.flags     = dmr_flags |
+                    lpt_dmr_sink.mode              = ds41::decode_moe_lpt::LptDirectMrMode::DIRECT_MR_1WAVE;
+                    lpt_dmr_sink.ring_ctrl         = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev);
+                    lpt_dmr_sink.ring_ds           = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
+                    lpt_dmr_sink.op                = static_cast<ds41::comm::GpuDirectRingOp>(dmr_op);
+                    lpt_dmr_sink.flags             = dmr_flags |
                         p38a::preload_hint(M, skip_allreduce, ds41::pdl_epilogue::pdl_enabled_for_m(M));
-                    lpt_dmr_sink.M         = M;
+                    lpt_dmr_sink.M                 = M;
+                    lpt_dmr_sink.defer_begin_to_w2 = defer_dmr_begin;
                 }
             }
-            // The input event forks s_aux_. Only W2 consumes its result.
-            // Keep the fused path when there is no auxiliary work to hide.
-            const bool split = wide_sh && ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled();
             if (!ds41::decode_moe_lpt::launch_decode_moe_lpt_ordered(
                 split, finish_shared,
                 d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_pair_slot_,
@@ -2163,6 +2214,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             return true;
         }
         if (skip_allreduce) return true;
+        if (mhc_ffn_pre_w2_join_task_ != nullptr) {
+            mhc_ffn_pre_w2_join_task_->ensure_ran(stream_);
+            mhc_ffn_pre_w2_join_task_ = nullptr;
+        }
+        if (!mhc_ffn_comm_ok_) {
+            if (err_out) *err_out = "TP4 DS41_MHC_SHARDED FFN allgather_bytes failed";
+            return false;
+        }
         ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
             &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
         return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true);
@@ -2331,6 +2390,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // Consumer (`rt_mhc_post_update*`) immediately rounds `d_moe_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact!
     arm_next_layer_wait_l2pf();
     if (skip_allreduce) return true;
+    if (mhc_ffn_pre_w2_join_task_ != nullptr) {
+        mhc_ffn_pre_w2_join_task_->ensure_ran(stream_);
+        mhc_ffn_pre_w2_join_task_ = nullptr;
+    }
+    if (!mhc_ffn_comm_ok_) {
+        if (err_out) *err_out = "TP4 DS41_MHC_SHARDED FFN allgather_bytes failed";
+        return false;
+    }
     ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
         &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
     return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true);

@@ -156,11 +156,50 @@ inline bool parse_mhc_side_stream_prefill(const char* v) noexcept {
 }
 
 // DS41_MHC_SIDE_STREAM_PRIO=low creates the side stream at the least priority;
-// anything else (default) at the greatest. Decode CUDA graphs are instantiated
-// without cudaGraphInstantiateFlagUseNodePriority, so the priority applies to
-// eager (non-graph) decode only and has no effect on graph replay.
+// anything else (default) at the greatest. With DS41_GRAPH_NODE_PRIO=1, decode
+// CUDA graphs are instantiated with cudaGraphInstantiateFlagUseNodePriority and
+// `stream_` runs at mid priority so high/low side-stream priorities take effect
+// inside graph replay as well as eager decode.
 inline bool parse_mhc_side_stream_low_prio(const char* v) noexcept {
     return v != nullptr && std::strcmp(v, "low") == 0;
+}
+
+// DS41_AUX_STREAM_PRIO=low creates s_aux_ at the least priority; anything else
+// (default) keeps greatest priority.
+inline bool parse_aux_stream_low_prio(const char* v) noexcept {
+    return v != nullptr && std::strcmp(v, "low") == 0;
+}
+
+// DS41_GRAPH_NODE_PRIO (default 0, opt-in): instantiate decode/draft CUDA
+// graphs with cudaGraphInstantiateFlagUseNodePriority and create the main
+// compute stream at mid priority between least and greatest.
+inline bool parse_graph_node_prio(const char* v) noexcept {
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline bool env_graph_node_prio() noexcept {
+    return parse_graph_node_prio(std::getenv("DS41_GRAPH_NODE_PRIO"));
+}
+
+struct StreamPriorities {
+    int main_prio = 0;
+    int mhc_prio  = 0;
+    int aux_prio  = 0;
+};
+
+// CUDA stream priorities use numerically smaller integers for higher priority
+// (greatest_prio <= least_prio, e.g. -5 <= 0 on GB10). When node_prio is off,
+// main_prio stays 0 (default stream creation). When node_prio is on, main_prio
+// sits strictly between greatest and least whenever the device offers >= 3
+// levels, isolating high-priority tiny side kernels from low-priority bulk work.
+inline constexpr StreamPriorities resolve_stream_priorities(
+    int least_prio, int greatest_prio, bool node_prio, bool mhc_low, bool aux_low
+) noexcept {
+    StreamPriorities p{};
+    p.main_prio = node_prio ? ((least_prio + greatest_prio) / 2) : 0;
+    p.mhc_prio  = mhc_low ? least_prio : greatest_prio;
+    p.aux_prio  = aux_low ? least_prio : greatest_prio;
+    return p;
 }
 
 // The paired FP32 path already requires BINV's 40 splits, 1..8 rows and

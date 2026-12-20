@@ -316,6 +316,7 @@ __global__ __launch_bounds__((SPLIT_K > 1 ? 128 : 256), (J_BLK * M_BLK <= 16 ? 4
 }
 
 #include "ds41_mhc_split40.cuh"
+#include "ds41_mhc_sharded.cuh"
 #define DS41_P41A_SPLIT40_IMPL
 #include "ds41_mhc_behind_ar.hpp"
 

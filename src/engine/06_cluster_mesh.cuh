@@ -3277,8 +3277,7 @@ public:
         ctrl_rx_buf_.reset();
         (void)drain_pending_gpu_mr_reads();
         ring_proxy_.stop();
-        ring_pending_streams_[0] = nullptr;
-        ring_pending_streams_[1] = nullptr;
+        for (auto& st : ring_pending_streams_) st = nullptr;
         ring_pending_stream_count_ = 0u;
         ring_ops_pending_ = false;
         release_l2_post_resources();
@@ -4035,10 +4034,10 @@ private:
         for (uint32_t i = 0u; i < ring_pending_stream_count_; ++i) {
             if (ring_pending_streams_[i] == stream) return;
         }
-        if (ring_pending_stream_count_ < 2u) {
+        if (ring_pending_stream_count_ < 4u) {
             ring_pending_streams_[ring_pending_stream_count_++] = stream;
         } else {
-            ring_pending_streams_[1] = stream;
+            ring_pending_streams_[3] = stream;
         }
     }
 
@@ -5649,7 +5648,11 @@ private:
                 static_cast<uint64_t>(quarter_bytes),
                 0ull, skip_self, 40000000u, 0ull, d_ds);
             record_ring_pending_stream(stream);
-            return cudaGetLastError() == cudaSuccess;
+            if (cudaGetLastError() != cudaSuccess) {
+                quiesce_and_poison_ring();
+                return false;
+            }
+            return true;
         }
 #endif
         const size_t first_chunk_bytes = std::min(slot_cap_bytes, quarter_bytes);
@@ -5743,7 +5746,11 @@ private:
         }
 
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
 #endif
 
@@ -7669,7 +7676,7 @@ private:
     cudaStream_t                       main_stream_             = nullptr;
     bool                               sp_prefill_enabled_      = true;
     bool                               sp_w2_overlap_enabled_   = true;
-    cudaStream_t                       ring_pending_streams_[2]{nullptr, nullptr};
+    cudaStream_t                       ring_pending_streams_[4]{nullptr, nullptr, nullptr, nullptr};
     uint32_t                           ring_pending_stream_count_ = 0u;
     bool                               ring_ops_pending_        = false;
     ds41::comm::GpuDirectRingAllocator ring_alloc_{};

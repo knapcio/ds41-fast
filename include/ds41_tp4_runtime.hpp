@@ -50,6 +50,7 @@
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hfd_fastweights.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_mhc_sharded.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_numeric_guard.hpp"
 #include "ds41_ot_fork_exact.hpp"
@@ -2486,6 +2487,15 @@ private:
     cudaEvent_t             ev_mhc_fork_ = nullptr;
     cudaEvent_t             ev_mhc_join_attn_ = nullptr;
     cudaEvent_t             ev_mhc_join_ffn_ = nullptr;
+    cudaEvent_t             ev_mhc_shard_tx_done_ = nullptr; // DS41_MHC_SHARDED: attention shard TX done
+    bool                    graph_node_prio_ = false;        // DS41_GRAPH_NODE_PRIO=1 (UseNodePriority)
+    unsigned long long      graph_instantiate_flags() const noexcept {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+        return graph_node_prio_ ? static_cast<unsigned long long>(cudaGraphInstantiateFlagUseNodePriority) : 0ull;
+#else
+        return 0ull;
+#endif
+    }
     // DS41_EARLY_WORK: its own stream, so nothing queues behind the aux or mHC work.
     unsigned                early_mask_ = 0u;
     unsigned                early_init_mask_ = 0u;
@@ -2542,8 +2552,27 @@ private:
     // points at a task on the stack of the running `forward_single_layer_impl`.
     ds41::mhc_behind_ar::MhcSideStreamMode mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_core_fork_task_ = nullptr;
+    ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_ffn_fork_task_ = nullptr;
+    ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_ffn_pre_w2_join_task_ = nullptr;
     bool           mhc_side_decode_scope_ = false; // inside run_decode_graph_segment's layer loop
     bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
+    // DS41_MHC_SHARDED (default 0; 1=attn+ffn, 2=attn, 3=ffn): 30-CTA quarter-sharded
+    // mHC with 288 B/row 3-group wire partials.
+    ds41::mhc_sharded::MhcShardMode mhc_shard_mode_ = ds41::mhc_sharded::MhcShardMode::kOff;
+    uint64_t*      d_mhc_shard_seq_     = nullptr; // 8 B: published QKV+mHC Direct-MR seq
+    uint32_t*      d_mhc_shard_grp_ctr_ = nullptr; // 128 B: 9 self-resetting group arrive counters
+    float*         d_mhc_ffn_rx_        = nullptr; // 9,216 B: [4, 8, 3, 24] FFN sharded AG buffer
+    bool           mhc_attn_tx_forked_  = false;   // ev_mhc_shard_tx_done_ pending join on stream_
+    bool           mhc_ffn_comm_ok_     = true;    // FFN allgather_decode_bytes status for current layer
+    struct MhcShardReq {
+        bool                 armed = false;
+        bool                 taken = false;
+        int                  layer = -1;
+        int                  rows  = 0;
+        const __nv_bfloat16* h4    = nullptr;
+        const float*         hc_fn = nullptr;
+        ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* task = nullptr;
+    } mhc_shard_req_{};
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
     float*         d_mhc_inv_rms_ = nullptr; // [16] Pass 9C: 4-CTA broadcast inv_rms
     uint32_t*      d_mhc_barrier_ = nullptr; // [32] Pass 9C: [0..15]=arrive_ctr, [16..31]=epoch

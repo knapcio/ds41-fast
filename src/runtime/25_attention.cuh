@@ -511,17 +511,72 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 auto* dmr_ctrl = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev);
                 auto* dmr_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
                 auto* dmr_sync = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
+                namespace msh = ds41::mhc_sharded;
+                const size_t shard_total_elems = elems_per_rank + static_cast<size_t>(M) * msh::kPayloadU16PerRow;
+                const bool take_mhc_shard =
+                    p12_qkv_post_norms_ok && mhc_shard_req_.armed &&
+                    (mhc_shard_req_.layer == layer_id) && (mhc_shard_req_.rows == M) &&
+                    (mhc_shard_req_.h4 != nullptr) && (mhc_shard_req_.hc_fn != nullptr) &&
+                    (mhc_shard_req_.task != nullptr) &&
+                    (s_mhc_ != nullptr) && (ev_mhc_fork_ != nullptr) && (ev_mhc_shard_tx_done_ != nullptr) &&
+                    (d_mhc_split_scratch_ != nullptr) && (d_mhc_shard_grp_ctr_ != nullptr) &&
+                    (d_mhc_shard_seq_ != nullptr) &&
+                    (shard_total_elems * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes);
+                const size_t ag_elems_per_rank = take_mhc_shard ? shard_total_elems : elems_per_rank;
+                const uint32_t qkv_flags = comm_.direct_mr_ring_flags |
+                    p38a::preload_hint(M, p12_qkv_post_norms_ok, ds41::decode_fused::decode_pdl_enabled(M));
                 ds41::decode_fused::QkvDirectMrSink qkv_dmr_sink{};
                 qkv_dmr_sink.ring_ctrl = dmr_ctrl;
                 qkv_dmr_sink.ring_ds   = dmr_ds;
                 qkv_dmr_sink.wave_sync = dmr_sync;
-                qkv_dmr_sink.flags     = comm_.direct_mr_ring_flags |
-                    p38a::preload_hint(M, p12_qkv_post_norms_ok, ds41::decode_fused::decode_pdl_enabled(M));
-                ds41::decode_fused::launch_fused_qkv_shard_mxfp8_p12(
-                    d_act_fp8_, d_act_scale_,
-                    lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
-                    d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
-                    R * qr_local, R * kv_local, stream_, -1, qkv_dmr_sink);
+                qkv_dmr_sink.flags     = qkv_flags;
+                if (take_mhc_shard) {
+                    if (!check_cuda(cudaEventRecord(ev_mhc_fork_, stream_),
+                                    "DS41_MHC_SHARDED attn fork record", err_out) ||
+                        !check_cuda(cudaStreamWaitEvent(s_mhc_, ev_mhc_fork_, 0),
+                                    "DS41_MHC_SHARDED attn fork wait", err_out)) {
+                        return false;
+                    }
+                    // Fork is live on s_mhc_: arm cleanup before launching shard work
+                    // or recording ev_mhc_shard_tx_done_ so any error still joins s_mhc_.
+                    mhc_attn_tx_forked_ = true;
+                    const uint32_t qkv_ctas = static_cast<uint32_t>((qr_local + kv_local + 7) / 8);
+                    const uint32_t total_wave_ctas = qkv_ctas + static_cast<uint32_t>(msh::kShardCtas);
+                    const size_t byte_off = mhc_shard_payload_byte_off(M, qr_local + kv_local);
+                    qkv_dmr_sink.extra_ctas          = static_cast<uint32_t>(msh::kShardCtas);
+                    qkv_dmr_sink.elem_count_override = static_cast<uint64_t>(ag_elems_per_rank);
+                    qkv_dmr_sink.seq_out             = d_mhc_shard_seq_;
+                    rt_mhc_shard_split30_dmr_kernel<<<dim3(msh::kShardGridX, 1, msh::kShardGridZ), 128, 0, s_mhc_>>>(
+                        mhc_shard_req_.h4, mhc_shard_req_.hc_fn,
+                        d_mhc_split_scratch_, d_mhc_shard_grp_ctr_,
+                        M, kHiddenSize, R,
+                        dmr_ctrl, dmr_ds, dmr_sync, byte_off,
+                        total_wave_ctas, static_cast<uint64_t>(ag_elems_per_rank), qkv_flags,
+                        d_mhc_shard_seq_);
+                    if (!check_cuda(cudaGetLastError(), "rt_mhc_shard_split30_dmr_kernel", err_out) ||
+                        !check_cuda(cudaEventRecord(ev_mhc_shard_tx_done_, s_mhc_),
+                                    "DS41_MHC_SHARDED attn tx done record", err_out)) {
+                        return false;
+                    }
+                    mhc_shard_req_.taken = true;
+                }
+                if (!check_cuda(ds41::decode_fused::launch_fused_qkv_shard_mxfp8_p12(
+                        d_act_fp8_, d_act_scale_,
+                        lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
+                        d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
+                        R * qr_local, R * kv_local, stream_, -1, qkv_dmr_sink),
+                        "launch_fused_qkv_shard_mxfp8_p12", err_out)) {
+                    return false;
+                }
+                if (take_mhc_shard) {
+                    // Ensure all 86 wave CTAs (56 QKV + 30 mHC) have finished so
+                    // ds->gpu_seq_counter and *d_mhc_shard_seq_ are updated before AG wait.
+                    if (!check_cuda(cudaStreamWaitEvent(stream_, ev_mhc_shard_tx_done_, 0),
+                                    "DS41_MHC_SHARDED attn tx done wait", err_out)) {
+                        return false;
+                    }
+                    mhc_attn_tx_forked_ = false;
+                }
                 mark(p38a::QReady);
                 if (p12_qkv_post_norms_ok) {
                     // DS41_L2PF_WINDOWS bit 1 (W2): the AG wait kernel's spare warps prefetch this
@@ -558,9 +613,16 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             p20bd::cuda::launch_attn_window_l2pf(plan, 1, 0, stream_, true);
                         }
                     }
-                    if (!comm_.direct_mr_wait_allgather_bf16(elems_per_rank, stream_, ag_pf_ptr, ag_pf_bytes)) {
+                    if (!comm_.direct_mr_wait_allgather_bf16(ag_elems_per_rank, stream_, ag_pf_ptr, ag_pf_bytes)) {
                         if (err_out) *err_out = "TP4 Pass 17D-C Direct-MR QKV AG wait failed";
                         return false;
+                    }
+                    if (take_mhc_shard) {
+                        // All 4 ranks' 288 B/row partials are in TX/RX: fork the 1-CTA
+                        // RX+Sinkhorn on s_mhc_ so it finishes under q_norms + wq_b,
+                        // completely before attn_kv_idx_flash and W3 L2PF begin.
+                        (void)mhc_shard_req_.task->fork_now(stream_);
+                        mhc_core_fork_task_ = nullptr;
                     }
                     q_path |= p38a::AgWait;
                     ds41::decode_fused::launch_fused_qkv_post_norms_p12(

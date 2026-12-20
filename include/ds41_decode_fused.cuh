@@ -659,6 +659,13 @@ struct QkvDirectMrSink {
     ds41::comm::GpuRingDevState*            ring_ds   = nullptr;
     ds41::wormhole::WormholeSharedWaveSync* wave_sync = nullptr;
     uint32_t                                flags     = 0u;
+    // DS41_MHC_SHARDED: when > 0, `extra_ctas` concurrent mHC shard CTAs on
+    // `s_mhc_` share `wave_sync->qkv_direct_mr_cta_done` and append their
+    // 288 B/row partials behind the QKV rows; whichever CTA finishes last
+    // publishes `elem_count_override` u16 once and records the published seq.
+    uint32_t                                extra_ctas          = 0u;
+    uint64_t                                elem_count_override = 0ull;
+    uint64_t*                               seq_out             = nullptr;
 };
 
 template <int M_WARPS, int LOAD_WARPS = 4, int K_BLKS_STEP = 16, int STAGES = 2,
@@ -699,13 +706,18 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
         if (use_qkv_dmr) {
             __syncthreads();
             if (threadIdx.x == 0) {
-                const uint32_t total_ctas = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y);
+                const uint32_t total_ctas =
+                    static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y) + qkv_dmr.extra_ctas;
                 if (detail::last_arrival(&qkv_dmr.wave_sync->qkv_direct_mr_cta_done, total_ctas)) {
-                    (void)ds41::comm::ds41_ring_signal_ready_device(
+                    const uint64_t elem_cnt = (qkv_dmr.elem_count_override > 0ull)
+                        ? qkv_dmr.elem_count_override
+                        : static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local);
+                    const uint64_t seq = ds41::comm::ds41_ring_signal_ready_device(
                         qkv_dmr.ring_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
-                        static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
+                        elem_cnt,
                         static_cast<uint32_t>(sizeof(uint16_t)), qkv_dmr.flags,
                         qkv_dmr.ring_ds, /*skip_ctrl_fault_check=*/true);
+                    if (qkv_dmr.seq_out != nullptr) *qkv_dmr.seq_out = seq;
                 }
             }
         }
@@ -951,13 +963,18 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
         __threadfence();
         __syncthreads();
         if (tid == 0) {
-            const uint32_t total_ctas = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y);
+            const uint32_t total_ctas =
+                static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y) + qkv_dmr.extra_ctas;
             if (detail::last_arrival(&qkv_dmr.wave_sync->qkv_direct_mr_cta_done, total_ctas)) {
-                (void)ds41::comm::ds41_ring_signal_ready_device(
+                const uint64_t elem_cnt = (qkv_dmr.elem_count_override > 0ull)
+                    ? qkv_dmr.elem_count_override
+                    : static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local);
+                const uint64_t seq = ds41::comm::ds41_ring_signal_ready_device(
                     qkv_dmr.ring_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
-                    static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
+                    elem_cnt,
                     static_cast<uint32_t>(sizeof(uint16_t)), qkv_dmr.flags,
                     qkv_dmr.ring_ds, /*skip_ctrl_fault_check=*/true);
+                if (qkv_dmr.seq_out != nullptr) *qkv_dmr.seq_out = seq;
                 detail::pdl_launch_dependents<USE_PDL>();
             }
         }

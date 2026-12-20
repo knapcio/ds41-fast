@@ -207,7 +207,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 float* post_c = sk_out_post ? (sk_out_post + static_cast<size_t>(m0) * kHcMult) : nullptr;
                 float* comb_c = sk_out_comb ? (sk_out_comb + static_cast<size_t>(m0) * 16) : nullptr;
                 if (use_onthefly) {
-                    static const bool pair_mhc = env_flag_default_on("DS41_C1_MHC_PAIRED");
+                    const bool pair_mhc = ds41::mhc_sharded::env_c1_mhc_paired();
                     if (m_rows >= 1 && m_rows <= 8 && fuse_sk && pair_mhc) {
                         launch_p41a_or_paired(s, force_hilo_split40,
                             h4_c, w_ptr, sub_c, mc, H,
@@ -380,14 +380,109 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const bool side_attn = mbar::side_stream_attn(mhc_side_mode_);
     const bool side_attn_core = mbar::side_stream_attn_at_core(mhc_side_mode_);
     const bool side_ffn = mbar::side_stream_ffn(mhc_side_mode_);
+    namespace msh = ds41::mhc_sharded;
+    const bool p41a_terms_env = msh::env_flag_is_one(std::getenv("DS41_P41A_MHC_TERMS"));
+    const bool paired_mhc_env = msh::env_c1_mhc_paired();
+    const bool shard_comm_ready =
+        mhc_side_decode_scope_ && (s_mhc_ != nullptr) && (ev_mhc_fork_ != nullptr) &&
+        (ev_mhc_join_attn_ != nullptr) && (ev_mhc_join_ffn_ != nullptr) &&
+        (ev_mhc_shard_tx_done_ != nullptr) && (d_mhc_shard_seq_ != nullptr) &&
+        (d_mhc_shard_grp_ctr_ != nullptr) && (d_mhc_ffn_rx_ != nullptr) &&
+        comm_.decode_direct_mr_enabled &&
+        (comm_.direct_mr_ring_ctrl_dev != nullptr) && (comm_.direct_mr_ring_dev_state != nullptr);
+    const bool shard_attn = msh::can_shard({
+        msh::shard_attn_enabled(mhc_shard_mode_),
+        binv_mhc_smallm,
+        defer_attn_mhc,
+        mhc_onthefly_fp32_,
+        p41a_terms_env,
+        paired_mhc_env,
+        M,
+        H,
+        weights_->world_size(),
+        shard_comm_ready,
+    });
+    const bool shard_ffn = msh::can_shard({
+        msh::shard_ffn_enabled(mhc_shard_mode_),
+        binv_mhc_smallm,
+        defer_ffn_mhc,
+        mhc_onthefly_fp32_,
+        p41a_terms_env,
+        paired_mhc_env,
+        M,
+        H,
+        weights_->world_size(),
+        shard_comm_ready && comm_.allgather_decode_bytes_graph_capturable &&
+            static_cast<bool>(comm_.allgather_decode_bytes),
+    });
+    auto make_mhc_side_ops = [&](cudaEvent_t ev_join) {
+        mbar::SideStreamOps<cudaStream_t> ops{};
+        ops.side = s_mhc_;
+        ops.fork = [this](cudaStream_t main_s, cudaStream_t side_s) {
+            cudaEventRecord(ev_mhc_fork_, main_s);
+            cudaStreamWaitEvent(side_s, ev_mhc_fork_, 0);
+        };
+        ops.record_join = [ev_join](cudaStream_t side_s) { cudaEventRecord(ev_join, side_s); };
+        ops.wait_join = [ev_join](cudaStream_t consumer) { cudaStreamWaitEvent(consumer, ev_join, 0); };
+        return ops;
+    };
+    auto shard_attn_rx = [&](cudaStream_t s) {
+        const auto* dmr_ds = static_cast<const ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
+        const size_t byte_off = mhc_shard_payload_byte_off(M, kQLoraRank / 4 + kHeadDim / 4);
+        rt_mhc_shard_dmr_rx_sinkhorn_kernel<<<1, 128, 0, s>>>(
+            dmr_ds, d_mhc_shard_seq_, byte_off, M, d_mhc_rsqrt_,
+            lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
+            lw.hc_attn_base.data, lw.hc_attn_base.dtype,
+            d_pre_mix_b_, d_hc_post_, d_hc_comb_);
+    };
+    auto arm_attn_mhc = [&](std::function<void(cudaStream_t)> full_fn,
+                            std::function<void(cudaStream_t)> rsqrt_fn) {
+        if (!shard_attn) {
+            arm_mhc_task(attn_mhc_task, ev_mhc_join_attn_, side_attn, side_attn_core, std::move(full_fn));
+            return;
+        }
+        const auto ops = make_mhc_side_ops(ev_mhc_join_attn_);
+        attn_mhc_task.arm_side(
+            [this, full = std::move(full_fn), rsqrt = std::move(rsqrt_fn), &shard_attn_rx, &mark_mhc](cudaStream_t s) {
+                if (!mhc_shard_req_.taken) {
+                    full(s);
+                    return;
+                }
+                mark_mhc(s, p38a::AttnMhcStart);
+                if (rsqrt) rsqrt(s);
+                shard_attn_rx(s);
+                mark_mhc(s, p38a::AttnMhcEnd);
+            },
+            ops);
+        if (side_attn && side_attn_core && (mhc_side_decode_scope_ || mhc_side_prefill_)) {
+            mhc_core_fork_task_ = &attn_mhc_task;
+        }
+        mhc_shard_req_.armed = true;
+        mhc_shard_req_.taken = false;
+        mhc_shard_req_.layer = layer_id;
+        mhc_shard_req_.rows  = M;
+        mhc_shard_req_.h4    = d_h4;
+        mhc_shard_req_.hc_fn = static_cast<const float*>(lw.hc_attn_fn.data);
+        mhc_shard_req_.task  = &attn_mhc_task;
+    };
+    mhc_attn_tx_forked_ = false;
+    mhc_ffn_comm_ok_    = true;
     // Every return joins a pending fork, so stream capture never ends unjoined,
-    // and drops the core-fork pointer before the task leaves scope.
+    // and drops all stack task pointers before they leave scope.
     struct MhcForkJoinGuard {
         Ds41Tp4Runtime* rt;
         mbar::DeferredMhcTask<cudaStream_t>& attn;
         mbar::DeferredMhcTask<cudaStream_t>& ffn;
         ~MhcForkJoinGuard() {
-            rt->mhc_core_fork_task_ = nullptr;
+            rt->mhc_core_fork_task_       = nullptr;
+            rt->mhc_ffn_fork_task_        = nullptr;
+            rt->mhc_ffn_pre_w2_join_task_ = nullptr;
+            rt->mhc_shard_req_            = MhcShardReq{};
+            if (rt->mhc_attn_tx_forked_ && rt->s_mhc_ != nullptr && rt->ev_mhc_shard_tx_done_ != nullptr) {
+                (void)cudaEventRecord(rt->ev_mhc_shard_tx_done_, rt->s_mhc_);
+                (void)cudaStreamWaitEvent(rt->stream_, rt->ev_mhc_shard_tx_done_, 0);
+                rt->mhc_attn_tx_forked_ = false;
+            }
             attn.join_if_forked(rt->stream_);
             ffn.join_if_forked(rt->stream_);
         }
@@ -435,13 +530,13 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             attn_sinkhorn_full_m = true;
         } else if (!attn_carry.attn_mhc_coeff_ready) {
             if (defer_attn_mhc) {
-                arm_mhc_task(attn_mhc_task, ev_mhc_join_attn_, side_attn, side_attn_core, [&](cudaStream_t s) {
+                arm_attn_mhc([&](cudaStream_t s) {
                     mark_mhc(s, p38a::AttnMhcStart);
                     (void)launch_mhc_proj_smallm_split(
                         d_h4, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_, M, s,
                         &lw.hc_attn_scale, &lw.hc_attn_base, d_pre_mix_b_, d_hc_post_, d_hc_comb_);
                     mark_mhc(s, p38a::AttnMhcEnd);
-                });
+                }, /*rsqrt_fn=*/nullptr);
             } else if (M_mhc_q > 0) {
                 (void)launch_mhc_proj_smallm_split(
                     d_h4_q, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_ + delta_q, M_mhc_q, stream_,
@@ -529,8 +624,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 d_act_fp8_, d_act_scale_);
         }
         attn_x_fp8_ready = true;
-        arm_mhc_task(attn_mhc_task, ev_mhc_join_attn_, side_attn, side_attn_core, [&](cudaStream_t s) {
-            mark_mhc(s, p38a::AttnMhcStart);
+        auto run_cold_rsqrt = [&](cudaStream_t s) {
             if (d_glp_rsqrt_part_ != nullptr && glp_prev_layer >= 0 && glp_hc_fold_layer_active(glp_prev_layer) &&
                 M <= ds41::mhc_behind_ar::kMhcSplitScratchMaxM && H4 == kHcMult * kHiddenSize) {
                 // DS41_GLP_FUSED: same FP64 chains and tree as rt_mhc_rsqrt_kernel, one warp per CTA.
@@ -540,11 +634,15 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             } else {
                 rt_mhc_rsqrt_kernel<<<M, 256, 0, s>>>(d_h4, d_mhc_rsqrt_, M, H4, kRmsNormEps);
             }
+        };
+        arm_attn_mhc([&, run_cold_rsqrt](cudaStream_t s) {
+            mark_mhc(s, p38a::AttnMhcStart);
+            run_cold_rsqrt(s);
             (void)launch_mhc_proj_smallm_split(
                 d_h4, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_, M, s,
                 &lw.hc_attn_scale, &lw.hc_attn_base, d_pre_mix_b_, d_hc_post_, d_hc_comb_);
             mark_mhc(s, p38a::AttnMhcEnd);
-        });
+        }, run_cold_rsqrt);
     } else {
         const bool can_fuse_sk1 = (M_mhc_q == M_mhc && M_mhc_q > 0);
         const int sk_used = launch_mhc_proj(
@@ -916,13 +1014,39 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             }
         }
         if (defer_ffn_mhc) {
-            arm_mhc_task(ffn_mhc_task, ev_mhc_join_ffn_, side_ffn, /*at_core=*/false, [&, rsqrt_h4b](cudaStream_t s) {
-                mark_mhc(s, p38a::MoeMhcStart);
-                (void)launch_mhc_proj_smallm_split(
-                    d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], rsqrt_h4b, M, s,
-                    &lw.hc_ffn_scale, &lw.hc_ffn_base, d_pre_mix, d_hc_post_, d_hc_comb_);
-                mark_mhc(s, p38a::MoeMhcEnd);
-            });
+            if (shard_ffn) {
+                const auto ops = make_mhc_side_ops(ev_mhc_join_ffn_);
+                const int rank_ffn = weights_->rank();
+                ffn_mhc_task.arm_side([&, rsqrt_h4b, rank_ffn](cudaStream_t s) {
+                    mark_mhc(s, p38a::MoeMhcStart);
+                    const size_t q_floats = static_cast<size_t>(M) * msh::kPayloadFloatsPerRow;
+                    const size_t q_bytes  = static_cast<size_t>(M) * msh::kPayloadBytesPerRow;
+                    float* self_slice = d_mhc_ffn_rx_ + static_cast<size_t>(rank_ffn) * q_floats;
+                    rt_mhc_shard_split30_buf_kernel<<<dim3(msh::kShardGridX, 1, msh::kShardGridZ), 128, 0, s>>>(
+                        d_h4_b_, static_cast<const float*>(lw.hc_ffn_fn.data),
+                        d_mhc_split_scratch_, d_mhc_shard_grp_ctr_, self_slice, M, H, rank_ffn);
+                    if (!comm_.allgather_decode_bytes(self_slice, d_mhc_ffn_rx_, q_bytes, s)) {
+                        mhc_ffn_comm_ok_ = false;
+                        return;
+                    }
+                    rt_mhc_shard_buf_sinkhorn_kernel<<<1, 128, 0, s>>>(
+                        d_mhc_ffn_rx_, M, rsqrt_h4b,
+                        lw.hc_ffn_scale.data, lw.hc_ffn_scale.dtype,
+                        lw.hc_ffn_base.data, lw.hc_ffn_base.dtype,
+                        d_pre_mix, d_hc_post_, d_hc_comb_);
+                    mark_mhc(s, p38a::MoeMhcEnd);
+                }, ops);
+                mhc_ffn_fork_task_        = &ffn_mhc_task;
+                mhc_ffn_pre_w2_join_task_ = &ffn_mhc_task;
+            } else {
+                arm_mhc_task(ffn_mhc_task, ev_mhc_join_ffn_, side_ffn, /*at_core=*/false, [&, rsqrt_h4b](cudaStream_t s) {
+                    mark_mhc(s, p38a::MoeMhcStart);
+                    (void)launch_mhc_proj_smallm_split(
+                        d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], rsqrt_h4b, M, s,
+                        &lw.hc_ffn_scale, &lw.hc_ffn_base, d_pre_mix, d_hc_post_, d_hc_comb_);
+                    mark_mhc(s, p38a::MoeMhcEnd);
+                });
+            }
         } else {
             (void)launch_mhc_proj_smallm_split(
                 d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], rsqrt_h4b, M, stream_,
@@ -991,6 +1115,10 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                           use_direct_moe_ag, use_skip_h4b ? d_sub_out_band_bf16_ : nullptr,
                           ffn_ar_cb ? &ffn_ar_cb : nullptr,
                           &moe_dmr_armed, &moe_dmr_use_rsag, &moe_wh_2w_armed, moe_first, short_prompt_lpt, router_ready)) {
+        return false;
+    }
+    if (!mhc_ffn_comm_ok_) {
+        if (err_out) *err_out = "TP4 DS41_MHC_SHARDED FFN allgather_bytes failed";
         return false;
     }
 

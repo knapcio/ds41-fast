@@ -863,6 +863,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     &eng->c64_k0_min_slots, sizeof(eng->c64_k0_min_slots));
                 local_agree.binary_digest_u64 = ds41::runtime::prefill_w2_startup_digest(
                     local_agree.binary_digest_u64);
+                local_agree.binary_digest_u64 = ds41::mhc_sharded::fold_startup_agreement(
+                    local_agree.binary_digest_u64, ds41::mhc_sharded::env_shard_agreement());
                 if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &m, sizeof(m));
                 }
