@@ -704,6 +704,21 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
     return th;
 }
 
+bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
+    const auto on = [](const char* name) noexcept {
+        const char* e = std::getenv(name);
+        return !e || e[0] == '\0' || std::atoi(e) != 0;
+    };
+    // Without sequence-parallel prefill a cold run uses other mHC kernels, so require it.
+    const bool sp = prefix_resume_dispatch_thresholds().sp_min_m != std::numeric_limits<int32_t>::max();
+    const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") &&
+                           ds41::cyclic4_ced::env_ced_cyclic4_sp() && cfg_.start_layer == 0 &&
+                           cfg_.end_layer == kNumLayers;
+    return sp && ds41::prefix_resume::micro_cont_supported(
+        /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact,
+        env_prefill_opt_enabled() && env_prefill_cublaslt_enabled());
+}
+
 bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
     int slot_id,
     int32_t position,

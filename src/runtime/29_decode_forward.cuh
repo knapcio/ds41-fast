@@ -411,6 +411,14 @@ bool Ds41Tp4Runtime::forward_tokens(
     pending_grammar_active_ = false;
     staged_grammar_rows_ = 0;
     staged_grammar_words_ = 0u;
+    // DS41_PREFIX_MICRO_CONT one-shot, consumed here for the same reason.
+    const bool force_prefill_class = pending_force_prefill_class_;
+    pending_force_prefill_class_ = false;
+    struct ForcePrefillClassScope {
+        bool& active;
+        ~ForcePrefillClassScope() noexcept { active = false; }
+    } force_prefill_class_scope{force_prefill_class_active_};
+    force_prefill_class_active_ = force_prefill_class;
     if (!initialized_) {
         if (err_out) *err_out = "Ds41Tp4Runtime not initialized";
         return false;
@@ -581,6 +589,13 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (slot_ids[m] != slot_ids[0] || positions[m] != positions[0] + m) {
             contiguous_single_slot = false;
         }
+    }
+    if (force_prefill_class &&
+        !(ds41::prefix_resume::force_prefill_rows_ok(M, positions[0], prompt_total_len) &&
+          (M == 1 || contiguous_single_slot) && !d_init_streams4 && !vis_chunk_active_ &&
+          (!do_head || M == 1 || last_only_head) && micro_cont_runtime_ready())) {
+        if (err_out) *err_out = "forced prefill class: chunk or configuration does not qualify";
+        return false;
     }
     const bool is_prefill_for_win =
         (prompt_total_len > 0u) || last_only_head || slice_tails_head || (M > kDecodeGraphMaxM);
@@ -763,10 +778,10 @@ bool Ds41Tp4Runtime::forward_tokens(
          weights_->rank() == 0 && d_tetris_eids_ != nullptr && h_tetris_eids_ != nullptr)
             ? ds41::moe_tetris::compute_tap_mask(cfg_.start_layer, cfg_.end_layer)
             : 0u;
-    const bool short_prompt_lpt = p36a::prompt_lpt(M, env_batch_invariant_exact() > 0,
+    const bool short_prompt_lpt = !force_prefill_class && p36a::prompt_lpt(M, env_batch_invariant_exact() > 0,
         contiguous_single_slot, last_only_head && do_head, prompt_total_len, positions[M - 1]) &&
         env_flag_default_on("DS41_TTFT_LPT");
-    const bool short_prompt = profile_experts_ && M > 1 && M <= kDecodeGraphMaxM &&
+    const bool short_prompt = !force_prefill_class && profile_experts_ && M > 1 && M <= kDecodeGraphMaxM &&
         last_only_head && prompt_total_len > 0 && contiguous_single_slot &&
         static_cast<uint32_t>(positions[M - 1] + 1) == prompt_total_len && M < env_sp_min_m();
     uint64_t* const prompt_stamps = short_prompt ? reinterpret_cast<uint64_t*>(
@@ -1693,13 +1708,14 @@ bool Ds41Tp4Runtime::forward_tokens(
         single_slot_contig &&
         (cfg_.start_layer <= 20) &&
         (cfg_.end_layer == kNumLayers) &&
-        (!do_head || last_only_head) &&
+        // last_only_head needs M > 1; the head row of a forced one-row chunk is the last row too.
+        (!do_head || last_only_head || (force_prefill_class && M == 1)) &&
         (positions[M - 1] < static_cast<int32_t>(prompt_total_len));
     // Pass 14D (live task-5588 fix): Under BINV=1, M=1..1024 shares one 0-ULP batch-invariant kernel regime
     // (fixed_splits=3 on global FlashAttention + ascending-K MMA). Only force prefill kernels when M > 1024
     // (under BINV=1) or M > 128 (under BINV=0), matching lctx_flash_binv's exact boundary!
     const int ced_prefill_floor = (env_batch_invariant_exact() > 0) ? 1024 : 128;
-    const bool ced_force_prefill = ced_active && ced_exact_trim && (M > ced_prefill_floor);
+    const bool ced_force_prefill = ced_active && ced_exact_trim && (M > ced_prefill_floor || force_prefill_class);
 
     // Pass 6B/7A/14D: Sequence-Parallel Residual Prefill (DS41_SP_PREFILL=1 default for W=4, M >= DS41_SP_MIN_M [default 640]!)
     const bool sp_env_on = []() noexcept -> bool {
@@ -2275,7 +2291,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (raw_off <= cur_off_in) return cur_off_in;
         if (raw_off >= M) return M; // 0 surviving rows -> immediate stop!
         // Never partially crop a <=128 chunk across small-M decode dispatch boundaries!
-        if (M <= 128) return cur_off_in;
+        // (A forced chunk has none: it runs the prefill kernels at every row count.)
+        if (M <= 128 && !force_prefill_class) return cur_off_in;
         return raw_off;
     };
 
@@ -3283,7 +3300,8 @@ bool Ds41Tp4Runtime::forward_tokens(
             // Ping-pong prefill ends after layer 19 and computes the input of layer 20 with
             // unfused BF16 h4_a. The fused layer 19 -> 20 kernel rounds a few elements differently,
             // so CED chunks and single-slot scoring forwards must not fuse layer 19 -> 20 either.
-            ((ced_active || scoring_forward) && sp_active && L == 19);
+            // A forced micro-continuation repeats those chunks without SP: same rule.
+            ((ced_active || scoring_forward) && (sp_active || force_prefill_class) && L == 19);
         if (ced_active && ced_exact_trim) {
             if (cur_M_q == 0) {
                 suppress_next_fusion = true;
@@ -3311,10 +3329,10 @@ bool Ds41Tp4Runtime::forward_tokens(
                 const int next_win_off = compute_ced_win_off(L + 1, off_q_layer);
                 const int next_m_win   = M - next_win_off;
                 const int next_m_q     = M - compute_ced_compute_off(L + 1, next_win_off);
-                const bool cur_prefill_mhc =
+                const bool cur_prefill_mhc = force_prefill_class ||
                     (ced_force_prefill && (L >= 20) && (env_batch_invariant_exact() > 0 || cur_M_q > 96)) ||
                     (cur_M_q > 128 && !(env_batch_invariant_exact() > 0 && cur_M_q <= 1024));
-                const bool next_prefill_mhc =
+                const bool next_prefill_mhc = force_prefill_class ||
                     (ced_force_prefill && (L + 1 >= 20) && (env_batch_invariant_exact() > 0 || next_m_q > 96)) ||
                     (next_m_win > 128 && !(env_batch_invariant_exact() > 0 && next_m_win <= 1024));
                 if ((next_win_off > off_q_layer) ||
@@ -3335,9 +3353,9 @@ bool Ds41Tp4Runtime::forward_tokens(
         ds41::mhc_behind_ar::MhcLayerCarryState next_carry{};
         // Pass 15J: When BINV=0 and CED tail shrinks to M_q <= 96 (e.g. L39 M_q=1), allow fast decode
         // kernels in Attention + mHC too (MoE already uses 0-ULP exact p13c for all M <= DS41_PREFILL_MOE_P13C_MAX_M!).
-        const bool layer_force_prefill =
-            ced_force_prefill && (L >= 20) &&
-            (env_batch_invariant_exact() > 0 || cur_M_q > 96);
+        const bool layer_force_prefill = force_prefill_class ||
+            (ced_force_prefill && (L >= 20) &&
+             (env_batch_invariant_exact() > 0 || cur_M_q > 96));
         if (sp_active && sp_cyclic4 && is_index_source_layer(L) &&
             ds41::prefill_cqsp64::is_decoder_cqsp64_layer(L)) {
             // Pass 24B: Exact lookahead schedule check — skip idx_ag on L20/L24/L28/L32 iff ALL consumers
@@ -3372,7 +3390,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 c4_dec_cqsp64_local_cand_ok_ = cand_ok;
             }
         }
-        const bool last_moe_only = L == kNumLayers - 1 && ds41::p35a::trim_final_moe(
+        const bool last_moe_only = !force_prefill_class && L == kNumLayers - 1 && ds41::p35a::trim_final_moe(
             L, M, env_batch_invariant_exact() > 0,
             ced_active && ced_exact_trim && do_head && last_only_head && cur_M_q == M &&
                 positions[M - 1] + 1 == static_cast<int32_t>(prompt_total_len) && env_l39_prefill_tail_trim(),

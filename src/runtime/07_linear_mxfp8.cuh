@@ -1167,7 +1167,7 @@ cudaError_t launch_linear_fp8_prequant(
         return cudaPeekAtLastError();
     }
     if (aligned_mma && c_fp8_out != nullptr && c_sc_out != nullptr && out_bf16) {
-        if (M >= 1 && M <= 128 && eff_tc_gemv) {
+        if (!force_prefill_kernels && M >= 1 && M <= 128 && eff_tc_gemv) {
             if (M <= 16) {
                 dim3 grid((N + 31) / 32, 1, groups);
                 rt_linear_mxfp8_tc_decode_kernel<true, 1, 4, 8, 1, true><<<grid, 128, 0, stream>>>(

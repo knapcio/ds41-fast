@@ -391,7 +391,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         } else {
             if (!check_cuda(launch_linear_dense<true, 0>(
                                 d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_latent_,
-                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s),
+                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s, force_prefill_class_active_),
                             "kv_source r1 comp_wkv", err_out)) {
                 return false;
             }
@@ -705,11 +705,11 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         } else {
             if (!check_cuda(launch_linear_dense<false, 0>(
                                 d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_ckv_,
-                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s),
+                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s, force_prefill_class_active_),
                             "kv_source comp_wkv", err_out) ||
                 !check_cuda(launch_linear_dense<false, 0>(
                                 d_x_in, lw.comp_wgate.data, lw.comp_wgate.dtype, d_comp_cscore_,
-                                M, wg_rows, kHiddenSize, 1.0f, nullptr, s),
+                                M, wg_rows, kHiddenSize, 1.0f, nullptr, s, force_prefill_class_active_),
                             "kv_source comp_wgate", err_out)) {
                 return false;
             }
