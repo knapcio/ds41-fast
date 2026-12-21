@@ -152,6 +152,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, String> {
 
 fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliConfig, String> {
     let mut cli_slots = None;
+    let mut seen_vision = false;
+    let mut seen_no_vision = false;
     let mut cfg = CliConfig {
         lib_path: default_lib_path().to_string(),
         bind_addr: "127.0.0.1:18899".to_string(),
@@ -167,7 +169,7 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
         worker: false,
         allow_scaffold: false,
         allow_remote_bind: false,
-        vision: false,
+        vision: true,
         vision_pack: None,
     };
 
@@ -190,7 +192,29 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
             continue;
         }
         if arg == "--vision" {
+            if seen_vision {
+                return Err("duplicate --vision flag".to_string());
+            }
+            if seen_no_vision {
+                return Err("cannot combine --vision and --no-vision".to_string());
+            }
+            seen_vision = true;
             cfg.vision = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--no-vision" {
+            if seen_no_vision {
+                return Err("duplicate --no-vision flag".to_string());
+            }
+            if seen_vision {
+                return Err("cannot combine --vision and --no-vision".to_string());
+            }
+            if cfg.vision_pack.is_some() {
+                return Err("cannot combine --no-vision and --vision-pack".to_string());
+            }
+            seen_no_vision = true;
+            cfg.vision = false;
             i += 1;
             continue;
         }
@@ -233,6 +257,9 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
             "--verbs" => cfg.verbs = Some(take_val()?),
             "--tokenizer" => cfg.tokenizer = Some(take_val()?),
             "--vision-pack" => {
+                if seen_no_vision {
+                    return Err("cannot combine --no-vision and --vision-pack".to_string());
+                }
                 let v = take_val()?;
                 if v.is_empty() || v.starts_with("--") {
                     return Err("--vision-pack requires a non-empty file path".to_string());
@@ -715,9 +742,9 @@ fn parse_content_blocks_with_images(
                     }
                     "thinking" | "redacted_thinking" => {}
                     "image" | "image_url" => {
-                        // Reject BEFORE base64 decoding / C stb_image when --vision is OFF!
+                        // Reject BEFORE base64 decoding / C stb_image when vision is disabled (--no-vision).
                         if !vision_enabled {
-                            return Err("vision is disabled; start server with --vision".to_string());
+                            return Err("vision is disabled; restart without --no-vision".to_string());
                         }
                         if images.len() >= vision::MAX_IMAGES_PER_REQUEST {
                             return Err(format!(
@@ -10361,7 +10388,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let disabled_err = prepare_chat_with_vision(&garbage_root, false).unwrap_err();
         assert!(
             disabled_err.starts_with("HTTP/1.1 400 Bad Request")
-                && disabled_err.contains("vision is disabled; start server with --vision"),
+                && disabled_err.contains("vision is disabled; restart without --no-vision"),
             "expected early vision-disabled 400, got: {disabled_err}"
         );
 
@@ -10376,9 +10403,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let st = starts[0] as usize;
         assert!(ids[st..st + 184].iter().all(|&id| id == encoding1214::IMAGE_TOKEN_ID));
 
-        // 4. Opt-in CLI flag parsing: default OFF, --vision enables, --vision-pack implies --vision
+        // 4. CLI flag parsing: vision is default ON; --no-vision disables; --vision remains accepted; conflicts fail
         let cli_default = parse_cli_with_slots(&["ds41-serve".to_string()], None).unwrap();
-        assert!(!cli_default.vision && cli_default.vision_pack.is_none());
+        assert!(cli_default.vision && cli_default.vision_pack.is_none());
+        let cli_no_vis = parse_cli_with_slots(
+            &["ds41-serve".to_string(), "--no-vision".to_string()],
+            None,
+        )
+        .unwrap();
+        assert!(!cli_no_vis.vision && cli_no_vis.vision_pack.is_none());
         let cli_vis = parse_cli_with_slots(
             &["ds41-serve".to_string(), "--vision".to_string()],
             None,
@@ -10395,6 +10428,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         )
         .unwrap();
         assert!(cli_vpack.vision && cli_vpack.vision_pack.as_deref() == Some("/tmp/v.ds41"));
+        for bad_vis in [
+            vec!["ds41-serve", "--vision", "--vision"],
+            vec!["ds41-serve", "--no-vision", "--no-vision"],
+            vec!["ds41-serve", "--vision", "--no-vision"],
+            vec!["ds41-serve", "--no-vision", "--vision"],
+            vec!["ds41-serve", "--no-vision", "--vision-pack", "/tmp/v.ds41"],
+            vec!["ds41-serve", "--vision-pack", "/tmp/v.ds41", "--no-vision"],
+            vec!["ds41-serve", "--vision-pack", "--no-vision"],
+            vec!["ds41-serve", "--vision-pack", "/tmp/a.ds41", "--vision-pack", "/tmp/b.ds41"],
+        ] {
+            let v: Vec<String> = bad_vis.into_iter().map(String::from).collect();
+            assert!(parse_cli_with_slots(&v, None).is_err(), "expected rejection for {v:?}");
+        }
 
         // 5. Text-only mock engine (default enable_vision=false) rejects OpenAI, Anthropic, and count_tokens!
         let lib_path = default_lib_path();

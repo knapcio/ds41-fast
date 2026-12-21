@@ -33,7 +33,9 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.7 TP4", out)
+            self.assertIn("v0.10.1 TP4", out)
+            self.assertIn("vision=on(zero-copy)", out)
+            self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
             self.assertNotIn("--glp", out)
             self.assertEqual(out.count("--bind"), 1)
@@ -279,32 +281,47 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('LOW_STREAK=0', start_src)
         self.assertIn('if [ "$LOW_STREAK" -ge 3 ]; then', start_src)
 
-    def test_opt_in_vision_flags(self):
-        # Default: vision is OFF
-        out_off = self.invoke()
-        self.assertNotIn("--vision", out_off)
-        self.assertNotIn("vision=on", out_off)
+    def test_vision_default_on_and_flags(self):
+        # Default: vision is ON (zero-copy across all 4 ranks)
+        out_default = self.invoke()
+        self.assertIn("vision=on(zero-copy)", out_default)
+        self.assertEqual(out_default.count(" --vision "), 4)
+        self.assertNotIn("--no-vision", out_default)
+        self.assertNotIn("--vision-pack", out_default)
 
-        # --vision enables zero-copy vision across all 4 ranks
+        # --no-vision and DS41_VISION=0 disable vision explicitly on all 4 ranks
+        for out_off in (self.invoke("--no-vision"), self.invoke(config="DS41_VISION=0\n")):
+            self.assertIn("vision=off", out_off)
+            self.assertEqual(out_off.count(" --no-vision "), 4)
+            self.assertNotIn(" --vision ", out_off)
+            self.assertNotIn("--vision-pack", out_off)
+
+        # --vision remains accepted for backwards compatibility
         out_on = self.invoke("--vision")
         self.assertIn("vision=on(zero-copy)", out_on)
-        self.assertEqual(out_on.count("--vision"), 4)
+        self.assertEqual(out_on.count(" --vision "), 4)
         self.assertNotIn("--vision-pack", out_on)
 
-        # --vision-pack implies --vision on all 4 ranks and passes --vision-pack only to rank 0
+        # --vision-pack uses external pack on rank 0 and enables vision across all 4 ranks
         out_pack = self.invoke("--vision-pack", "/tmp/vision_1214.ds41")
         self.assertIn("vision=on(pack=/tmp/vision_1214.ds41)", out_pack)
         self.assertEqual(out_pack.count(" --vision "), 4)
         self.assertEqual(out_pack.count("--vision-pack"), 1)
         self.assertEqual(out_pack.count(" --vision --vision-pack /tmp/vision_1214.ds41"), 1)
 
-        # DS41_EXTRA_ARGS cannot bypass managed --vision / --vision-pack
+        # DS41_EXTRA_ARGS cannot bypass managed --vision / --no-vision / --vision-pack
         self.invoke(config="DS41_EXTRA_ARGS=(--vision)", reject="cannot override")
+        self.invoke(config="DS41_EXTRA_ARGS=(--no-vision)", reject="cannot override")
         self.invoke(config="DS41_EXTRA_ARGS=(--vision-pack=/tmp/v.ds41)", reject="cannot override")
 
-        # Reject duplicate/empty/--flag values on --vision / --vision-pack
+        # Reject duplicate, conflicting, or empty/--flag values on vision flags
         for bad_args, err_sub in (
             (["--vision", "--vision"], "duplicate --vision"),
+            (["--no-vision", "--no-vision"], "duplicate --no-vision"),
+            (["--vision", "--no-vision"], "cannot combine --vision and --no-vision"),
+            (["--no-vision", "--vision"], "cannot combine --vision and --no-vision"),
+            (["--no-vision", "--vision-pack", "/tmp/v.ds41"], "cannot combine --no-vision and --vision-pack"),
+            (["--vision-pack", "/tmp/v.ds41", "--no-vision"], "cannot combine --no-vision and --vision-pack"),
             (["--vision-pack", ""], "--vision-pack requires"),
             (["--vision-pack="], "--vision-pack requires"),
             (["--vision-pack", "--glp"], "--vision-pack requires"),
@@ -315,10 +332,19 @@ class LauncherTests(unittest.TestCase):
             with self.subTest(bad_args=bad_args):
                 self.invoke(*bad_args, reject=err_sub)
 
+        # Reject conflicting config/env/CLI combinations with DS41_VISION=0 + vision-pack, and invalid DS41_VISION_PACK
+        self.invoke(config='DS41_VISION=0\nDS41_VISION_PACK="/tmp/v.ds41"\n', reject="cannot combine")
+        self.invoke("--no-vision", config='DS41_VISION_PACK="/tmp/v.ds41"\n', reject="cannot combine")
+        self.invoke("--vision-pack", "/tmp/v.ds41", config="DS41_VISION=0\n", reject="cannot combine")
+        self.invoke("--vision-pack=/tmp/v.ds41", config="DS41_VISION=0\n", reject="cannot combine")
+        self.invoke("--vision-pack", "/tmp/v.ds41", DS41_VISION="0", reject="cannot combine")
+        self.invoke(config='DS41_VISION_PACK="--no-vision"\n', reject="DS41_VISION_PACK must be a valid file path")
+        self.assertIn("env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK", START.read_text())
+
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.7 TP4", out)
+        self.assertIn("v0.10.1 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)

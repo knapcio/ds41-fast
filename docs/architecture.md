@@ -4,7 +4,7 @@
 
 - **Transport:** 4-rank tensor parallelism (TP4) over 200G ConnectX-7 RoCEv2 — switched full-mesh Direct-4 by default, or an opt-in switchless 4-Spark cable ring via `dgx-spark-networking` ([switchless-ring.md](switchless-ring.md)).
 - **APIs:** OpenAI `/v1/chat/completions`, OpenAI `/v1/responses`, and Anthropic `/v1/messages` (including `/v1/messages/count_tokens`), with official checkpoint prompt encoding and live streaming of thinking, text, and tool calls.
-- **Shipped optional features:** Native Vision (`--vision`, [vision.md](vision.md)), weightless GLP steering (`--glp`, [glp.md](glp.md)), multi-turn prefix caching (`DS41_PREFIX_PARK`, on by default), and optional CUDA 13.5.79 / PTX 9.1+ fast-profile builds ([running.md](running.md), [tuning.md](tuning.md)).
+- **Shipped features:** Native Vision (on by default since v0.10.1; `--no-vision` to disable, [vision.md](vision.md)), weightless GLP steering (`--glp`, [glp.md](glp.md)), multi-turn prefix caching (`DS41_PREFIX_PARK`, on by default), and optional CUDA 13.5.79 / PTX 9.1+ fast-profile builds ([running.md](running.md), [tuning.md](tuning.md)).
 
 ## 1. Hardware & Model Invariants
 

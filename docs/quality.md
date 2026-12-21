@@ -76,18 +76,18 @@ The [changelog](../CHANGELOG.md#documentation) lists the build behind these resu
 | C64 isolation | **PASS&nbsp;(0&nbsp;leaks)** | 64 concurrent slots, 4.81–5.78&nbsp;GiB free RAM post-peak |
 | SSE & disconnect | **PASS** | `[DONE]` + usage, mid-stream abort reaps slot to 0 |
 
-Live checks on four Sparks, with RDMA `delta=0` on 16/16 counters in every mode:
+Live checks on four Sparks (originally qualified on v0.7.0; RDMA `delta=0` on 16/16 counters in every mode):
 
 | Mode | Result | Free RAM per node |
 | :--- | :--- | ---: |
-| Default (Vision and GLP off) | **PASS&nbsp;(6/6)** `qualify`, 0&nbsp;B extra VRAM, 0 extra kernels | 5.33–6.13&nbsp;GiB |
-| `--vision` | **PASS** OpenAI PNG OCR and shapes · Anthropic JPEG in 0.69&nbsp;s · 9.5K-token context with a late PNG in 2.02&nbsp;s | 5.07–6.06&nbsp;GiB |
-| `--vision`, text-only requests | **0-ULP** match vs stock | — |
-| `--glp` | **PASS** alpha 0.0 is a 0-ULP no-op · alpha 1.0 steering active, alone and with `--vision` | 4.99–6.16&nbsp;GiB |
+| Vision and GLP off (`--no-vision`) | **PASS&nbsp;(6/6)** `qualify`, 0&nbsp;B extra VRAM, 0 extra kernels | 5.33–6.13&nbsp;GiB |
+| Vision on (default since v0.10.1) | **PASS** OpenAI PNG OCR and shapes · Anthropic JPEG in 0.69&nbsp;s · 9.5K-token context with a late PNG in 2.02&nbsp;s | 5.07–6.06&nbsp;GiB |
+| Vision on, text-only requests | **0-ULP** match vs stock | — |
+| `--glp` | **PASS** alpha 0.0 is a 0-ULP no-op · alpha 1.0 steering active, alone and with Vision | 4.99–6.16&nbsp;GiB |
 
-## 3. Opt-In Feature Contracts (`v0.7.0`)
+## 3. Vision and GLP Contracts (`v0.7.0+`)
 
-With `--vision` and `--glp` both unset, the engine adds `0 B` of VRAM and `0` kernels. `qualify` passes 6/6 with `delta=0` on 16/16 RDMA counters.
+With `--no-vision` passed and `--glp` unset, the engine adds `0 B` of VRAM and `0` kernels. `qualify` passes 6/6 with `delta=0` on 16/16 RDMA counters. Since v0.10.1, Vision is enabled by default (`--no-vision` disables it).
 
 ### Vision (`--vision`)
 

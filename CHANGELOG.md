@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.10.1 — 2026-12-21
+
+Native Vision is now **enabled by default** in both `ds41-serve` and `scripts/cluster_4x_start.sh`.
+
+**Upgrading from v0.10.0:** no repacking and no protocol change (startup protocol revision stays 18, ABI version stays 3). Update both `scripts/cluster_4x_start.sh` and `ds41-serve` together on all four nodes (running an older `v0.10.0` launcher with `v0.10.1` `ds41-serve` will not pass `--no-vision` when `DS41_VISION=0`). The CUDA engine (`libds41_fast.so`) is unchanged from v0.10.0. Existing `rank0.ds41`..`rank3.ds41` packs already include all 266 vision tensors and bind them zero-copy (`0.00 MiB` extra weight RAM, `211.30 MiB` workspace, `0-ULP` invariance on text-only requests).
+
+### Changes
+
+- **Vision default ON:** `ds41-serve` and `scripts/cluster_4x_start.sh` (`DS41_VISION=1`) enable Native Vision automatically at startup.
+- **Opt-out flag (`--no-vision`):** pass `--no-vision` to `ds41-serve` or `scripts/cluster_4x_start.sh` (or set `DS41_VISION=0` in `cluster.conf` for the launcher) for text-only serving without reserving the `211.30 MiB` vision workspace.
+- **Backwards compatibility & strict conflict checks:** `--vision` remains accepted as an explicit flag; duplicate or conflicting flags (`--vision` + `--no-vision`, `--no-vision` / `DS41_VISION=0` + `--vision-pack` / `DS41_VISION_PACK`) are rejected at startup, and the launcher unsets inherited `DS41_VISION_PACK` on remote ranks.
+
 ## v0.10.0 — 2026-12-21
 
 The fast decode and prefill paths of v0.9.0 are now on by default. New opt-in features for concurrent decode, elastic KV memory and mixed prefill/decode, plus `/v1/completions`, prompt scoring and tokenizer endpoints.
