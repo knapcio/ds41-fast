@@ -41,6 +41,9 @@ int main() {
 
     const uint64_t d_v080 = ds41::startup_runtime_config_digest_u64(
         true, true, true, 32, 1.0,
+        true, true, true, 0, true, 0, true, true, 7, 1, 16ULL);
+    const uint64_t d_base = ds41::startup_runtime_config_digest_u64(
+        true, true, true, 32, 1.0,
         true, true, true, 0, true, 0, true, true, 7, 1, ds41::kStartupProtocolRev);
     const uint64_t d_off = ds41::startup_runtime_config_digest_u64(
         true, true, true, 32, 1.0,
@@ -49,8 +52,9 @@ int main() {
         true, true, true, 32, 1.0,
         true, true, true, 0, true, 0, true, true, 7, 1, rev_on);
     assert(d_v080 == kFrozenV080Digest);
-    assert(d_off == kFrozenV080Digest);
-    assert(d_on != kFrozenV080Digest);
+    assert(d_base != kFrozenV080Digest);
+    assert(d_off == d_base);
+    assert(d_on != d_base);
 
     ds41::StartupAgreement ranks[4]{};
     for (int r = 0; r < 4; ++r) {

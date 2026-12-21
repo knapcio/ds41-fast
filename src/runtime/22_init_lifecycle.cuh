@@ -21,11 +21,46 @@ thread_local bool (*prewarm_prefill_resources)(Ds41Tp4Runtime&, std::string*) = 
 // Keep the CUDA kernel headers in this translation unit.
 uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
     using namespace ds41::ced_w2_p24b;
-    h = (h ^ ds41::prefill_w1w3_p24d::env_w1w3_p43a()) * 1099511628211ULL;
+    auto mix = [&](uint64_t v) noexcept {
+        h = (h ^ v) * 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(ds41::prefill_w1w3_p24d::env_w1w3_p43a()));
     h = ds41::prefill_p24a::fold_w2_decoupled_tx_startup_digest(
         h, ds41::prefill_p24a::env_w2_decoupled_tx_mode());
     h = startup_digest(h, env_ced_w2_p24b(), env_ced_w2_p24b_min_m(), env_ced_w2_p24b_max_m(),
                        cyclic4_ced::env_prefill_moe_p13c_max_m(), env_m1_p24b(), env_pp_fuse_p43b());
+    // Fold all transport-critical prefill W2 overrides so no two ranks can diverge across
+    // PingPong, Mode 1/2/4 staged vs Direct-MR, SingleBatch, or CED layers.
+    const bool sp_w2_ovl_env = []() noexcept -> bool {
+        const char* e = std::getenv("DS41_SP_W2_OVERLAP");
+        return (!e || e[0] == '\0') ? true : (std::atoi(e) != 0);
+    }();
+    const int pp_m1_bands_env = []() noexcept -> int {
+        const char* e = std::getenv("DS41_PP_M1_BANDS");
+        return (e && e[0] != '\0') ? std::atoi(e) : 0;
+    }();
+    uint64_t transport_flags = 0ULL;
+    if (env_prefill_opt_enabled()) transport_flags |= 1ULL << 0;
+    if (env_prefill_w2_p13e()) transport_flags |= 1ULL << 1;
+    if (env_prefill_w2_l2pin()) transport_flags |= 1ULL << 2;
+    if (ds41::prefill_p16b::env_w2_direct_mr_tx()) transport_flags |= 1ULL << 3;
+    if (ds41::prefill_p16b::env_h16_unified_w2()) transport_flags |= 1ULL << 4;
+    if (ds41::prefill_dual_mb::enabled()) transport_flags |= 1ULL << 5;
+    if (ds41::prefill_dual_mb::p24a_enabled()) transport_flags |= 1ULL << 6;
+    if (ds41::prefill_p24a::env_w2_p24a_enabled()) transport_flags |= 1ULL << 7;
+    if (sp_w2_ovl_env) transport_flags |= 1ULL << 8;
+    if (env_flag_with_alias("DS41_PP_M1_STAGED_P24A", nullptr, false)) transport_flags |= 1ULL << 9;
+    if (env_decode_moe_opt()) transport_flags |= 1ULL << 10;
+    if (env_tc_decode_gemv()) transport_flags |= 1ULL << 11;
+    if (env_prefill_mhc_p13e()) transport_flags |= 1ULL << 12;
+    if (env_prefill_mhc64()) transport_flags |= 1ULL << 13;
+    if (env_prefill_mhc_skip_h4b()) transport_flags |= 1ULL << 14;
+    mix(0x50465732454E5631ULL); // "PFW2ENV1"
+    mix(transport_flags);
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_w2_direct_mr_bands())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_h16_w2_bands())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_moe_tma::env_moe_tma_w2_mode())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(pp_m1_bands_env)));
     return ds41::scratch_arena::mix_startup_digest(h, ds41::scratch_arena::env_pf_scratch());
 }
 

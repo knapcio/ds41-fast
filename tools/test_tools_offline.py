@@ -855,6 +855,29 @@ def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
     assert not scan_mod.scan_sass_text(sass_bad, max_hits=0)[0]
     assert not scan_mod.scan_ptx_text(ptx_rev_nc, max_hits=0)[0]
     assert not scan_mod.scan_ptx_dir(scan_mod.Path(ptx_cap_dir), max_hits=0)[0]
+    # 6. Adjacent PTX labels (`L0:ld.global.v4.b64`), qualifiers (`L0:ld.global.L2::256B.v4.b64`),
+    #    and `%`-prefixed function names MUST fail closed!
+    ptx_label_bad = (
+        ptx_hdr
+        + ".visible .entry bad_label() {\n"
+        + "  L0:ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4];\n"
+        + "}\n"
+    )
+    assert not scan_mod.scan_ptx_text(ptx_label_bad)[0]
+    ptx_label_qual_bad = (
+        ptx_hdr
+        + ".visible .entry bad_label_qual() {\n"
+        + "  L0:ld.global.L2::256B.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4];\n"
+        + "}\n"
+    )
+    assert not scan_mod.scan_ptx_text(ptx_label_qual_bad)[0]
+    ptx_pct_fn_bad = (
+        ptx_hdr
+        + f".visible .entry %{rev_fn}() {{\n"
+        + "  ld.global.v8.u32 {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7}, [%rd0];\n"
+        + "}\n"
+    )
+    assert not scan_mod.scan_ptx_text(ptx_pct_fn_bad)[0]
     ptx_clean = (
         ptx_hdr
         + "/* multiline comment:\n   ld.global.v8.u32 {r0,r1,r2,r3,r4,r5,r6,r7}, [rd];\n*/\n"

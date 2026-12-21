@@ -893,9 +893,14 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const size_t q_local_cap_m =
         static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
     const bool ffn_hilo_avail = mhc_onthefly_fp32_ || (d_hc_ffn_hilo_[layer_id] != nullptr);
+    // Keep MHC64 / skip_h4b eligibility rank-uniform across all SP ranks so no tail rank
+    // with M_mhc_q == M_sp_q_stride - 1 diverges on sp_bf16_dst (and W2 staged overlap).
+    const int M_mhc_q_uniform = sp_active
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_stride(M_q) : M_sp_q_stride)
+        : M_mhc_q;
     const bool use_mhc_p13e_s2 =
         sp_active && can_fuse_attn_to_ffn && ffn_hilo_avail &&
-        env_prefill_mhc_p13e() && !(env_prefill_mhc64() && M_mhc_q >= 1024);
+        env_prefill_mhc_p13e() && !(env_prefill_mhc64() && M_mhc_q_uniform >= 1024);
     const bool use_direct_moe_ag =
         use_mhc_p13e_s2 && env_prefill_mhc_direct_moe_ag() &&
         (H == kHiddenSize) && (kTopK == 6) && (4u * moe_ag_q_bytes <= q_local_cap_m);
@@ -910,13 +915,18 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         : (sp_cyclic4
                ? static_cast<size_t>(M_mhc)
                : (static_cast<size_t>((R == 0) ? 1 : 0) * static_cast<size_t>(M_sp_stride)));
+    const size_t alt_hc_ro_max = (sp_cyclic4 && c4_hc_3bank_ok)
+        ? (2u * c4_hc_bank_stride)
+        : (sp_cyclic4
+               ? static_cast<size_t>(ds41::cyclic4_ced::c4_stride(M))
+               : static_cast<size_t>(M_sp_stride));
     const bool next_hilo_ok_for_skip =
         (next_lw_for_fusion == nullptr) || mhc_onthefly_fp32_ ||
         ((layer_id + 1 < kNumLayers) && (d_hc_attn_hilo_[layer_id + 1] != nullptr));
     const bool use_skip_h4b =
         use_mhc_p13e_s2 && env_prefill_mhc_skip_h4b() && next_hilo_ok_for_skip &&
         (d_sub_out_band_bf16_ != nullptr) && (sp_cyclic4 || comm_.w2_direct_mr_enabled) &&
-        (alt_hc_ro + static_cast<size_t>(M_mhc_q) <= static_cast<size_t>(cfg_.max_batch_tokens));
+        (alt_hc_ro_max + static_cast<size_t>(M_mhc_q_uniform) <= static_cast<size_t>(cfg_.max_batch_tokens));
     if (last_prefill_diag_.pp_mode == 0 && sp_active && M_q == last_prefill_diag_.ma) {
         last_prefill_diag_.use_skip_h4b = use_skip_h4b ? 1 : 0;
     }

@@ -34,7 +34,10 @@ bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
     const size_t bmap_b    = plan.bmap_bytes;
     const auto* ring_ds    = static_cast<const ds41::comm::GpuRingDevState*>(comm_.w2_direct_mr_ring_ds);
 
-    (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_);
+    if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                    "p16l CDFP16 work_ctr memset", err_out)) {
+        return false;
+    }
     int ctr_idx = 0;
 
     struct Cdfp16TxPoisonGuard {
@@ -250,6 +253,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 std::min<size_t>(96u, (static_cast<size_t>(M_pad) * static_cast<size_t>(H >> 2) + 255u) / 256u));
             ds41::cyclic4_ced::rt_cyclic4_pack_f32_rows_kernel<<<pb, 256, 0, stream_>>>(
                 d_moe_out, d_shared_out_, c4_trim_off, M, M_sp_stride, H);
+            if (!check_cuda(cudaGetLastError(), "finish_sp_moe_rs cyclic4 pack launch", err_out)) {
+                return false;
+            }
             return run_sp_reducescatter_f32_to_bf16(
                 d_shared_out_, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
         }
@@ -1526,7 +1532,11 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const bool persist_m32 = use_ced_w2_p24b && ds41::ced_w2_p24b::env_p42d_persist_m32();
             const bool pair_m32 = use_ced_w2_p24b &&
                 (persist_m32 || ds41::p37b::enabled("DS41_CED_W2_P24B_PAIR_M32", true));
-            if (!use_ced_w2_p24b) (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_);
+            if (!use_ced_w2_p24b &&
+                !check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                            "sb dmr work_ctr memset", err_out)) {
+                return false;
+            }
             if (use_ced_w2_p24b) {
                 rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     d_expert_offs_, d_num_active_,
@@ -1906,7 +1916,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const int tiles_per_col_band = n_tiles256 / num_sp_bands; // 5 (4x1280), 4 (5x1024 @ 4K), or 2 (10x512 @ 8K)
             const int band_cols = tiles_per_col_band * 256;
             const int overlap_sm_count = std::max(1, sm_count - w2_overlap_sm_reserve);
-            (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_);
+            if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                            "sb staged work_ctr memset", err_out)) {
+                return false;
+            }
             int ctr_idx = 0;
             // Pass 11B/12H: Interleave Band b W2 (Band 0 @ 48 SMs, Bands 1..N-1 @ 44 SMs) and Band b RS
             // inside the same loop so comm_stream_ immediately overlaps Band b RS with Band b+1 W2!
@@ -1939,6 +1952,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 }
                 if (!check_cuda(cudaGetLastError(), "run_moe_sublayer staged W2 producer launch", err_out)) {
                     return false;
+                }
+                if (M_pad > M) {
+                    if (!check_cuda(cudaMemsetAsync(
+                            d_band_f32 + static_cast<size_t>(M) * band_cols, 0,
+                            static_cast<size_t>(M_pad - M) * band_cols * sizeof(float), stream_),
+                            "run_moe_sublayer staged pad memset", err_out)) {
+                        return false;
+                    }
                 }
                 if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "sp_w2_ev record", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[b], 0), "comm_stream wait sp_w2_ev", err_out)) {

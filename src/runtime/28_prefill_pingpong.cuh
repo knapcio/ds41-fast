@@ -164,12 +164,9 @@ ds41::prefill_swa_boundary::ClusterAgreementResult Ds41Tp4Runtime::cluster_agree
         return ds41::prefill_swa_boundary::resolve_prefill_transport_agreement(
             all_pp, all_sb, W, local_pp_ok ? pp_base_wire : 0ULL, sb_wire);
     }
-    // Without allgather_host_small, verify SingleBatch wire via cluster_all_ranks_ok first.
-    if (!cluster_all_ranks_ok(sb_wire != 0ULL, sb_wire)) {
-        res.transport_mismatch = true;
-        return res;
-    }
-    res.pp_ok = cluster_all_ranks_ok(local_pp_ok, pp_base_wire);
+    // Multi-rank transport agreement requires exact 64-bit word comparison across all ranks;
+    // fail closed if allgather_host_small is unavailable.
+    res.collective_failed = true;
     return res;
 }
 
@@ -325,13 +322,18 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     const bool m1_staged_candidate = M >= 3584 && M <= 8192 && use_w2_p13e &&
         !env_prefill_w2_l2pin() && ds41::prefill_p24a::env_w2_p24a_enabled() &&
         env_flag_with_alias("DS41_PP_M1_STAGED_P24A", nullptr, false);
-    const int m1_bands = [&]() noexcept -> int {
-        const char* e = std::getenv("DS41_PP_M1_BANDS");
-        const int v = e ? std::atoi(e) : 0;
-        if (v == 2 || v == 4 || v == 5 || v == 10) return v;
-        if (m1_staged_candidate) return 20 / ds41::prefill_p16b::w2_accumulator_tiles(M);
-        return (M <= 4608) ? 4 : 5;
-    }();
+    const int m1_bands =
+        (pp_agreed_w2_plan_.active &&
+         pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kAttnPingPongUnifiedMoe &&
+         pp_agreed_w2_plan_.m1_staged_bands > 0)
+            ? pp_agreed_w2_plan_.m1_staged_bands
+            : [&]() noexcept -> int {
+                  const char* e = std::getenv("DS41_PP_M1_BANDS");
+                  const int v = e ? std::atoi(e) : 0;
+                  if (v == 2 || v == 4 || v == 5 || v == 10) return v;
+                  if (m1_staged_candidate) return 20 / ds41::prefill_p16b::w2_accumulator_tiles(M);
+                  return (M <= 4608) ? 4 : 5;
+              }();
     const int m1_tiles_per_band = (H / 256) / m1_bands;
     const int m1_band_cols      = m1_tiles_per_band * 256;
     const bool m1_p24b = mode == ds41::pingpong::PingPongMode::kAttnPingPongUnifiedMoe &&
@@ -1834,7 +1836,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         const int I_rank = lw.experts.inter_per_rank;
         const int I_sh = lw.shared_w1.rows;
         const bool run_shared = (!lw.shared_replicated) || (R == 0);
-        const bool use_p13c = (mb.m <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512);
+        const bool use_p13c =
+            (pp_agreed_w2_plan_.active &&
+             pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kFullPingPong)
+                ? ((mb.idx == 0) ? pp_agreed_w2_plan_.m2_use_p13c_a : pp_agreed_w2_plan_.m2_use_p13c_b)
+                : ((mb.m <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512));
         const int a4_mt = 128;
         const bool p15q_ok = (!use_p13c) && env_prefill_opt_enabled() && (env_batch_invariant_exact() == 0 || mb.m > 1024);
         const bool use_m96 = p15q_ok && env_prefill_w1w3_m96() && (mb.m >= 1024) && ((I_rank % 192) == 0) && ((H % 128) == 0);
@@ -1856,7 +1862,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         }
 
         if (use_p13c) {
-            if (mb.m >= 128) (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 2 * sizeof(uint32_t), stream_);
+            if (mb.m >= 128 &&
+                !check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 2 * sizeof(uint32_t), stream_),
+                            "pp M2 p13c work_ctr memset", err_out)) {
+                return false;
+            }
             ds41::decode_moe_opt::launch_decode_w1w3_p13c(
                 mb.act_fp8, mb.act_sc, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
                 lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
@@ -2026,7 +2036,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                            mb.m, H, I_sh, 0, 0, stream_);
                 sh_ptr = d_shared_out_;
             }
-            (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_);
+            if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                            "pp M2 dmr work_ctr memset", err_out)) {
+                return false;
+            }
             int ctr_idx = 0;
             const bool dmr_lag1 =
                 (dmr_bands >= 2) &&
@@ -2297,7 +2310,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         }
 
         if (pp_prof.active()) pp_prof.gates().fallback_w2_calls++;
-        (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 20 * sizeof(uint32_t), stream_);
+        if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 20 * sizeof(uint32_t), stream_),
+                        "pp M2 staged work_ctr memset", err_out)) {
+            return false;
+        }
         int ctr_idx = 0;
         bool used_cyc_band = false;
         size_t cyc_band_bytes = 0u;
@@ -4014,7 +4030,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         g.w2_dmr_discard = m1_discard;
                     }
                     const auto* ring_ds    = static_cast<const ds41::comm::GpuRingDevState*>(comm_.w2_direct_mr_ring_ds);
-                    if (!use_zero_unpack_L && !use_p24b_m1) (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_);
+                    if (!use_zero_unpack_L && !use_p24b_m1 &&
+                        !check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                                    "pp M1 dmr work_ctr memset", err_out)) {
+                        return false;
+                    }
                     int ctr_idx = 0;
                     const bool dmr_lag1 =
                         (dmr_bands >= 2) &&
@@ -4255,7 +4275,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 // m1_bands Split-AB W2 + RS fallback (with L2-hot in-band shared_w2 when DS41_PREFILL_INBAND_SHARED_W2=1!)
                 const int nt_per_sub = (M <= 1024) ? 10 : ((M <= 4096) ? 4 : ((M <= 8192) ? 2 : 1));
                 const float* m1_sh_ptr = (run_shared && !m1_inband_sh) ? d_shared_out_ : nullptr;
-                if (!use_zero_unpack_L) (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_);
+                if (!use_zero_unpack_L &&
+                    !check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                                "pp M1 staged work_ctr memset", err_out)) {
+                    return false;
+                }
                 int ctr_idx = 0;
                 bool m1_used_cyc = false;
                 size_t m1_cyc_bytes = 0u;

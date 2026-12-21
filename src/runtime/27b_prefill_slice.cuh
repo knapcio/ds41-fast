@@ -188,6 +188,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const int   s_p15k_rows    = p15k_phys_topk_rows_;
     const int   s_p15k_src     = p15k_phys_resolved_src_;
     const auto  s_diag         = last_prefill_diag_;
+    const auto  s_agreed_w2    = pp_agreed_w2_plan_;
     const size_t s_l2_pin      = l2_persist_cur_bytes_;
     const bool  s_snapshot     = kv_pool_.has_any_spec_snapshot();
     const bool  s_fork         = kv_pool_.has_active_fork();
@@ -210,6 +211,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     p15k_phys_topk_rows_       = s_p15k_rows;
     p15k_phys_resolved_src_    = s_p15k_src;
     last_prefill_diag_         = s_diag;
+    pp_agreed_w2_plan_         = s_agreed_w2;
     if (!go) {
         if (err_out) *err_out = "prefill chunk abandoned while suspended";
         return false;

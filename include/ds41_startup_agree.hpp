@@ -95,7 +95,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // 16 (v0.8.0): CMD_NVME_KV = 19, CMD_PREFILL_RESUME = 20, CMD_FORWARD bit 21 (vision class) and
 // bit 22 (slice trailer). The feature branches reused 19 and bit 21 with other meanings, so a
 // build of one of them must never join a v0.8.0 cluster.
-inline constexpr uint64_t kStartupProtocolRev = 16ULL;
+// 17 (v0.9.0): unconditional 16-byte prefill transport agreement (PingPong + SingleBatch) and
+// startup folding of transport-critical prefill W2 overrides and hardware capabilities.
+inline constexpr uint64_t kStartupProtocolRev = 17ULL;
 
 // Opt-in DS41_DSPARK_MOE_M3_PDL=1 startup agreement tag (0 when off -> v0.8.0 digest unchanged).
 // Folds requested opt-in flag, effective control flags (PDL, MTP2 demand prune, Direct-MR,

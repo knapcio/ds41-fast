@@ -5288,7 +5288,8 @@ private:
             (num_chunks >= 2u) &&
             (!ring_proxy_.direct_mr_active() || first_chunk_q_bytes > ring_pairwise_min_bytes_);
 
-        auto launch_stage_signal = [&](size_t ci) {
+        bool signalled_any = false;
+        auto launch_stage_signal = [&](size_t ci) -> bool {
             const size_t off = ci * chunk_q_elems;
             const size_t cnt = std::min(chunk_q_elems, q_elems - off);
             const int stage_blocks = std::min(block_cap, ar_grid_blocks(3u * cnt));
@@ -5299,11 +5300,21 @@ private:
             ds41::comm::ds41_ring_stage_prefill_rs_f32_kernel<<<stage_blocks, 256, 0, stream>>>(
                 d_ctrl, d_in, static_cast<uint64_t>(q_elems),
                 static_cast<uint64_t>(off), static_cast<uint64_t>(cnt), d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                if (signalled_any) mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
                 d_ctrl, ds41::comm::GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
                 static_cast<uint64_t>(cnt), static_cast<uint32_t>(sizeof(float)), flags, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
+            signalled_any = true;
+            return true;
         };
-        auto launch_wait_reduce = [&](size_t ci, uint64_t seq_lag) {
+        auto launch_wait_reduce = [&](size_t ci, uint64_t seq_lag) -> bool {
             const size_t off = ci * chunk_q_elems;
             const size_t cnt = std::min(chunk_q_elems, q_elems - off);
             const int red_blocks = std::min(block_cap, ar_grid_blocks(cnt));
@@ -5313,22 +5324,27 @@ private:
                 d_ctrl, d_in, reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
                 static_cast<uint64_t>(q_elems),
                 static_cast<uint64_t>(off), static_cast<uint64_t>(cnt), seq_lag, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
+            return true;
         };
 
         if (pipeline_2stage) {
             // Prolog: stage(0) + signal(0)
-            launch_stage_signal(0u);
+            if (!launch_stage_signal(0u)) return false;
             // Steady-state: stage(i+1)+signal(i+1) while NIC transfers i; wait(i)+reduce(i) while NIC transfers i+1
             for (size_t ci = 0u; ci + 1u < num_chunks; ++ci) {
-                launch_stage_signal(ci + 1u);
-                launch_wait_reduce(ci, 1ull);
+                if (!launch_stage_signal(ci + 1u)) return false;
+                if (!launch_wait_reduce(ci, 1ull)) return false;
             }
             // Epilog: wait(N-1) + reduce(N-1)
-            launch_wait_reduce(num_chunks - 1u, 0ull);
+            if (!launch_wait_reduce(num_chunks - 1u, 0ull)) return false;
         } else {
             for (size_t ci = 0u; ci < num_chunks; ++ci) {
-                launch_stage_signal(ci);
-                launch_wait_reduce(ci, 0ull);
+                if (!launch_stage_signal(ci)) return false;
+                if (!launch_wait_reduce(ci, 0ull)) return false;
             }
         }
 

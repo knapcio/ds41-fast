@@ -56,7 +56,7 @@ PTX_WIDE_256_FULL_RE = re.compile(
     r"(?:ld|st)(?:\.[\w:]+)*\.(?:v8\.[bsuf]32|v4\.[bsuf]64)(?:\.[\w:]+)*"
 )
 PTX_LEX_TOKEN_RE = re.compile(
-    r'"(?:\\.|[^"\\\n])*"|\n|[{}();]|[A-Za-z0-9_$.:]+'
+    r'"(?:\\.|[^"\\\n])*"|\n|[{}();,\[\]@!+=-]|(?:[A-Za-z0-9_$.%]|::)+|:'
 )
 SASS_FUNC_PREFIX_RE = re.compile(r"^\s*Function\s*:")
 SASS_FUNC_RE = re.compile(r"^\s*Function\s*:\s*([A-Za-z0-9_$.<>:,()\[\]\s*&~+-]+?)\s*$")
@@ -375,7 +375,11 @@ def _parse_ptx_decl_name(tokens: Sequence[str]) -> str:
     if i >= n:
         return "<unparsed>"
     name = tokens[i]
-    if name in ("(", ")", "{", "}", ";") or name.startswith('"') or name.startswith("."):
+    if (
+        name in ("(", ")", "{", "}", ";", ":", ",", "[", "]", "@", "!", "+", "-", "=")
+        or name.startswith('"')
+        or name.startswith(".")
+    ):
         return "<unparsed>"
     return name
 

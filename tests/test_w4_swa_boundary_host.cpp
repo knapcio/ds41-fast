@@ -476,6 +476,21 @@ int main() {
         assert(!r_sb_ok.pp_ok && !r_sb_ok.transport_mismatch && !r_sb_ok.collective_failed);
         const auto r_sb_bad = sb::resolve_prefill_transport_agreement(all_zero_pp, sb_bad_arr, 4, 0ULL, sb10);
         assert(!r_sb_bad.pp_ok && r_sb_bad.transport_mismatch);
+
+        // Pass 3 P0-2 regressions: Mode 1 staged bands (4 vs 5) and Mode 2 P13C dispatch MUST diverge on wire!
+        const uint64_t m1_st4 = sb::encode_ordinary_split_w2_wire(
+            4096, 4096, 1, false, 0, 0ULL, false, 0, 0ULL, false, 0, 3u, false, 4, false, false);
+        const uint64_t m1_st5 = sb::encode_ordinary_split_w2_wire(
+            4096, 4096, 1, false, 0, 0ULL, false, 0, 0ULL, false, 0, 3u, false, 5, false, false);
+        assert(m1_st4 != 0ULL && m1_st5 != 0ULL && m1_st4 != m1_st5);
+        const uint64_t m2_p13c_off = sb::encode_ordinary_split_w2_wire(
+            4096, 4096, 2, true, 5, 1048576ULL, true, 5, 1048576ULL, false, 0, 3u, false, 0, false, false);
+        const uint64_t m2_p13c_on = sb::encode_ordinary_split_w2_wire(
+            4096, 4096, 2, false, 0, 0ULL, false, 0, 0ULL, false, 0, 3u, false, 0, true, true);
+        assert(m2_p13c_off != 0ULL && m2_p13c_on != 0ULL && m2_p13c_off != m2_p13c_on);
+        const uint64_t sb_st4 = sb::encode_single_batch_w2_wire(4096, true, false, 0, 0ULL, 4);
+        const uint64_t sb_st5 = sb::encode_single_batch_w2_wire(4096, true, false, 0, 0ULL, 5);
+        assert(sb_st4 != 0ULL && sb_st5 != 0ULL && sb_st4 != sb_st5);
     }
 
     std::printf("[PASS] test_w4_swa_boundary_host: all env, geometry, cluster-agreement, and A->B poison checks passed.\n");

@@ -217,7 +217,10 @@ inline constexpr uint64_t encode_ordinary_split_w2_wire(
     bool decoupled_tx,
     int decoupled_mode,
     uint32_t ring_slots,
-    bool joint_staged
+    bool joint_staged,
+    int m1_staged_bands = 0,
+    bool m2_use_p13c_a = false,
+    bool m2_use_p13c_b = false
 ) noexcept {
     if (ma <= 0 || mb <= 0 || selected_mode < 0 || selected_mode > 15) return 0ULL;
     auto mix = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
@@ -239,7 +242,10 @@ inline constexpr uint64_t encode_ordinary_split_w2_wire(
     h = mix(h, (decoupled_tx ? 1ULL : 0ULL) |
                (static_cast<uint64_t>(static_cast<uint32_t>(decoupled_mode) & 0xFFu) << 1) |
                (static_cast<uint64_t>(ring_slots & 0xFFu) << 9) |
-               (joint_staged ? (1ULL << 17) : 0ULL));
+               (joint_staged ? (1ULL << 17) : 0ULL) |
+               (static_cast<uint64_t>(static_cast<uint32_t>(m1_staged_bands) & 0xFFu) << 18) |
+               (m2_use_p13c_a ? (1ULL << 26) : 0ULL) |
+               (m2_use_p13c_b ? (1ULL << 27) : 0ULL));
     // Clear bits 62..63 (reserved for SWA boundary votes) and force bit 0 = 1 (non-zero, distinct from 1ULL sentinel).
     const uint64_t masked = (h & ~kAgreeBitsMask) | 1ULL;
     return (masked == 1ULL) ? 3ULL : masked;
