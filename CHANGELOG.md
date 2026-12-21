@@ -2,7 +2,7 @@
 
 ## v0.12.0 — unreleased
 
-**Upgrading from v0.11.1:** no repacking and no protocol or ABI bump. Update `ds41-serve` and `libds41_fast.so` together on all four nodes: mixed `v0.11.1` and `v0.12.0` ranks fail closed at startup, because the new defaults are part of the startup agreement. All new settings below must be the same on all four ranks.
+**Upgrading from v0.11.1:** no repacking and no ABI bump (ABI version stays 3). The prefix-resume protocol and the size of a control frame between ranks changed. Update `ds41-serve` and `libds41_fast.so` together on all four nodes: mixed `v0.11.1` and `v0.12.0` ranks fail closed at startup, because all of this is part of the startup agreement. All new settings below must be the same on all four ranks.
 
 ### Performance & Defaults
 
