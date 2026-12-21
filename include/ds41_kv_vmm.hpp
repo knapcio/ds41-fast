@@ -147,10 +147,14 @@ struct Config {
         return static_cast<int>(parsed);
     }
 
+    static bool parse_enabled(const char* en) noexcept {
+        if (!en || !*en) return true;
+        return en[0] == '1' && en[1] == '\0';
+    }
+
     static Config from_env() noexcept {
         Config c{};
-        const char* en = std::getenv("DS41_KV_VMM");
-        c.enabled = (en && *en && std::atoi(en) != 0);
+        c.enabled                 = parse_enabled(std::getenv("DS41_KV_VMM"));
         int sp = parse_int_clamped("DS41_KV_VMM_SLAB_PAGES", kDefaultSlabPages, kMinSlabPages, kMaxSlabPages);
         sp = ((sp + 63) / 64) * 64;
         if (sp > kMaxSlabPages) sp = kMaxSlabPages;

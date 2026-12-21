@@ -110,9 +110,9 @@ void test_env_parsers_and_priorities() {
     namespace mbar = ds41::mhc_behind_ar;
     namespace sh   = ds41::mhc_sharded;
 
-    // DS41_GRAPH_NODE_PRIO parser (default ON = 1, 0 rollback, malformed = off + warning)
-    CHECK(mbar::parse_graph_node_prio(nullptr), "graph prio unset -> on");
-    CHECK(mbar::parse_graph_node_prio(""), "graph prio empty -> on");
+    // DS41_GRAPH_NODE_PRIO parser (default OFF = 0 since v0.11.0, 1 opt-in, malformed = off + warning)
+    CHECK(!mbar::parse_graph_node_prio(nullptr), "graph prio unset -> off");
+    CHECK(!mbar::parse_graph_node_prio(""), "graph prio empty -> off");
     CHECK(mbar::parse_graph_node_prio("1"), "graph prio 1 -> on");
     CHECK(!mbar::parse_graph_node_prio("0"), "graph prio 0 -> off");
     CHECK(!mbar::parse_graph_node_prio("2"), "graph prio 2 -> off");

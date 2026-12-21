@@ -160,6 +160,21 @@ void clear_v2_env() noexcept {
 
 void test_default_off_parity() {
     clear_v2_env();
+    // Promoted v0.11.0 default: enabled when unset/empty, plant_id stays opt-in.
+    {
+        const auto def_on = TreeCostV2Config::from_env();
+        assert(def_on.enabled);
+        assert(!def_on.plant_id);
+        assert(def_on.digest_u64() != 0ULL);
+        setenv("DS41_C1_TREE_COST_V2", "", 1);
+        assert(TreeCostV2Config::from_env().enabled);
+        // Malformed values fall back conservatively to disabled.
+        setenv("DS41_C1_TREE_COST_V2", "2", 1);
+        assert(!TreeCostV2Config::from_env().enabled);
+    }
+
+    // Explicit DS41_C1_TREE_COST_V2=0 restores bit-exact legacy v0.8.0 parity.
+    setenv("DS41_C1_TREE_COST_V2", "0", 1);
     const auto cfg = TreeCostV2Config::from_env();
     assert(!cfg.enabled);
     assert(cfg.digest_u64() == 0ULL);

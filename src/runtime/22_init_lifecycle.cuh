@@ -256,7 +256,7 @@ bool Ds41Tp4Runtime::init(
         const char* prio_env = std::getenv("DS41_GRAPH_NODE_PRIO");
         if (!ds41::mhc_behind_ar::graph_node_prio_value_recognised(prio_env)) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_GRAPH_NODE_PRIO='%s' not recognised "
-                         "(expected 0 or 1; unset = 1); graph node priority off\n", weights_->rank(), prio_env);
+                         "(expected 0 or 1; unset = 0); graph node priority off\n", weights_->rank(), prio_env);
         }
         graph_node_prio_ = ds41::mhc_behind_ar::parse_graph_node_prio(prio_env);
         int least_prio = 0, greatest_prio = 0;

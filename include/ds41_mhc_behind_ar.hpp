@@ -156,7 +156,7 @@ inline bool parse_mhc_side_stream_prefill(const char* v) noexcept {
 }
 
 // DS41_MHC_SIDE_STREAM_PRIO=low creates the side stream at the least priority;
-// anything else (default) at the greatest. With DS41_GRAPH_NODE_PRIO=1 (default),
+// anything else (default) at the greatest. With DS41_GRAPH_NODE_PRIO=1 (opt-in),
 // decode/draft CUDA graphs are instantiated with
 // cudaGraphInstantiateFlagUseNodePriority and `stream_` runs at mid priority so
 // side-stream priority takes effect inside graph replay as well as eager decode.
@@ -164,13 +164,15 @@ inline bool parse_mhc_side_stream_low_prio(const char* v) noexcept {
     return v != nullptr && std::strcmp(v, "low") == 0;
 }
 
-// DS41_GRAPH_NODE_PRIO (default 1): instantiate decode/draft CUDA graphs with
-// cudaGraphInstantiateFlagUseNodePriority and create the main compute stream at
-// mid priority between least and greatest, keeping s_mhc_ and s_aux_ at greatest
-// priority (unless DS41_MHC_SIDE_STREAM_PRIO=low is set for diagnostics).
-// Set 0 to restore default stream priority and graph instantiation without flags.
+// DS41_GRAPH_NODE_PRIO (default 0 since v0.11.0): when set to 1, instantiate
+// decode/draft CUDA graphs with cudaGraphInstantiateFlagUseNodePriority and
+// create the main compute stream at mid priority between least and greatest,
+// keeping s_mhc_ and s_aux_ at greatest priority (unless
+// DS41_MHC_SIDE_STREAM_PRIO=low is set for diagnostics).
+// Unset, empty, or 0 uses default stream priority and graph instantiation
+// without priority flags.
 inline bool parse_graph_node_prio(const char* v) noexcept {
-    if (v == nullptr || v[0] == '\0') return true;
+    if (v == nullptr || v[0] == '\0') return false;
     return v[0] == '1' && v[1] == '\0';
 }
 

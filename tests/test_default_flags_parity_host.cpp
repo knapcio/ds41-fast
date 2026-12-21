@@ -72,6 +72,10 @@ int main() {
         "DS41_LONGCTX_CERT_PRUNE",
         "DS41_ENGRAM_DRAFT_PREFETCH_FORKS",
         "DS41_PROFILED_BUDGET",
+        "DS41_CONC_UNIFY",
+        "DS41_KV_VMM",
+        "DS41_PREFILL_SLICE",
+        "DS41_PREFILL_SLICE_ADAPTIVE",
         "DS41_B18_BUDGET_C4",
         "DS41_B18_BUDGET_C8",
         "DS41_B18_CUTOFF_C4",
@@ -124,8 +128,9 @@ int main() {
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
     assert(ds41::c1_pipe::enabled() == false);
     assert(ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE")) == true);
-    assert(ds41::c1::TreeCostV2Config::from_env().enabled == false);
-    assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() == 0ULL);
+    assert(ds41::c1::TreeCostV2Config::from_env().enabled == true);
+    assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() != 0ULL);
+    assert(ds41::c1::TreeCostV2Config::from_env().plant_id == false);
     assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 1);
     assert(ds41::routing::env_hurdle({}).emit_q24 ==
            ds41::top16_bayes::RenewalRate::from(90.f, 1000000).emit_q24);
@@ -174,7 +179,7 @@ int main() {
     assert(ds41::mhc_behind_ar::env_mhc_behind_ar() == true);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
     assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);
-    assert(ds41::mhc_behind_ar::env_graph_node_prio() == true);
+    assert(ds41::mhc_behind_ar::env_graph_node_prio() == false);
     assert(ds41::mhc_sharded::env_mhc_sharded() == true);
     // v0.7.9: L2 prefetch in all four decode wait windows (four-node A/B). v0.8.0: bit 16, post-arrival.
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 31u);
@@ -187,7 +192,7 @@ int main() {
     assert(ds41::p23b::env_wpr_no_stale_promo() == true);
     {
         const auto dcc = ds41::routing::DualConfCutoffConfig::from_env();
-        assert(dcc.enabled == false);
+        assert(dcc.enabled == true);
         assert(std::fabs(dcc.c_thresh - 0.20) < 1e-9);
         assert(std::fabs(dcc.p_thresh - 0.75) < 1e-9);
         assert(std::fabs(dcc.max_temp - 0.70) < 1e-9);
@@ -227,10 +232,12 @@ int main() {
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreOnly);
     setenv("DS41_MHC_SIDE_STREAM", "on", 1);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kOff);
+    setenv("DS41_GRAPH_NODE_PRIO", "1", 1);
+    assert(ds41::mhc_behind_ar::env_graph_node_prio() == true);
     setenv("DS41_GRAPH_NODE_PRIO", "0", 1);
     assert(ds41::mhc_behind_ar::env_graph_node_prio() == false);
     setenv("DS41_GRAPH_NODE_PRIO", "", 1);
-    assert(ds41::mhc_behind_ar::env_graph_node_prio() == true);
+    assert(ds41::mhc_behind_ar::env_graph_node_prio() == false);
     setenv("DS41_MHC_SHARDED", "0", 1);
     assert(ds41::mhc_sharded::env_mhc_sharded() == false);
     setenv("DS41_MHC_SHARDED", "2", 1);
@@ -253,6 +260,12 @@ int main() {
     assert(ds41::p23b::env_wpr_no_stale_promo() == false);
     setenv("DS41_WPR_NO_STALE_PROMO", "", 1);
     assert(ds41::p23b::env_wpr_no_stale_promo() == true);
+    setenv("DS41_C1_TREE_COST_V2", "0", 1);
+    assert(ds41::c1::TreeCostV2Config::from_env().enabled == false);
+    assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() == 0ULL);
+    unsetenv("DS41_C1_TREE_COST_V2");
+    setenv("DS41_C1_DUAL_CONF_CUTOFF", "0", 1);
+    assert(ds41::routing::DualConfCutoffConfig::from_env().enabled == false);
     setenv("DS41_C1_DUAL_CONF_CUTOFF", "1", 1);
     setenv("DS41_C1_DUAL_CONF_MAX_TEMP", "0", 1);
     {

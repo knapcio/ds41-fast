@@ -325,6 +325,13 @@ static void test_adaptive_policy_and_c1_zero_tax() {
     };
     clear_env();
     {
+        // Promoted v0.11.0 default: adaptive slicing and master switch both default ON.
+        const auto c = ps::Config::from_env();
+        CHECK(c.enabled && c.adaptive);
+    }
+    ::setenv("DS41_PREFILL_SLICE_ADAPTIVE", "0", 1);
+    {
+        // Explicit adaptive=0 with master switch unset disables both.
         const auto c = ps::Config::from_env();
         CHECK(!c.enabled && !c.adaptive);
     }
@@ -335,7 +342,12 @@ static void test_adaptive_policy_and_c1_zero_tax() {
     }
     ::setenv("DS41_PREFILL_SLICE", "0", 1);
     {
-        // Explicit master kill switch disables both.
+        // Explicit master kill switch disables both (even with adaptive=1 or unset).
+        const auto c = ps::Config::from_env();
+        CHECK(!c.enabled && !c.adaptive);
+    }
+    ::unsetenv("DS41_PREFILL_SLICE_ADAPTIVE");
+    {
         const auto c = ps::Config::from_env();
         CHECK(!c.enabled && !c.adaptive);
     }
@@ -359,7 +371,20 @@ static void test_adaptive_policy_and_c1_zero_tax() {
         CHECK(c.enabled && c.adaptive);
     }
     clear_env();
+    ::setenv("DS41_PREFILL_SLICE_ADAPTIVE", "   ", 1);
+    ::setenv("DS41_PREFILL_SLICE", "   ", 1);
+    {
+        const auto c = ps::Config::from_env();
+        CHECK(c.enabled && c.adaptive);
+    }
+    clear_env();
     ::setenv("DS41_PREFILL_SLICE_ADAPTIVE", "08", 1);
+    {
+        const auto c = ps::Config::from_env();
+        CHECK(!c.enabled && !c.adaptive);
+    }
+    clear_env();
+    ::setenv("DS41_PREFILL_SLICE_ADAPTIVE", "bad", 1);
     {
         const auto c = ps::Config::from_env();
         CHECK(!c.enabled && !c.adaptive);
@@ -744,13 +769,14 @@ static void test_startup_agreement_and_ring4_parity() {
     CHECK(r0_cfg.enabled && r0_cfg.adaptive);
     cluster[0] = make_agree(base_caps);
 
-    ::unsetenv("DS41_PREFILL_SLICE_ADAPTIVE");
+    ::setenv("DS41_PREFILL_SLICE_ADAPTIVE", "0", 1);
     ::unsetenv("DS41_PREFILL_SLICE");
     for (int r = 1; r < ds41::kWorldSize; ++r) {
         const auto wr_cfg = ps::Config::from_env();
         CHECK(!wr_cfg.enabled && !wr_cfg.adaptive);
         cluster[size_t(r)] = make_agree(base_caps);
     }
+    ::unsetenv("DS41_PREFILL_SLICE_ADAPTIVE");
     std::string err;
     CHECK(ds41::verify_cluster_agreement(cluster.data(), ds41::kWorldSize, &err));
     CHECK(ds41::startup_agreement_digest_u64(cluster[0]) == ds41::startup_agreement_digest_u64(cluster[3]));

@@ -1,11 +1,11 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_conc_unify.hpp — Opt-In Concurrent Decode C=2..64 Unification
+// include/ds41_conc_unify.hpp — Concurrent Decode C=2..64 Unification
 //   Policy, Env Resolution, and Fail-Closed StartupAgreement Tag
 //
-// Controls `DS41_CONC_UNIFY=0|1` (strict opt-in; default 0 -> 100% v0.9.0 parity,
-// zero change to C=1, zero change to StartupAgreement digest when off!).
+// Controls `DS41_CONC_UNIFY=0|1` (default 1 since v0.11.0; explicit 0 restores
+// legacy v0.9.0 parity with zero change to C=1 and zero StartupAgreement tag).
 //
 // When `DS41_CONC_UNIFY=1` (all sub-knobs independently overridable via env):
 //   1. Keeps `c64_k0_min_slots` at 48 even when `DS41_CONC_UNIFY=1` (Job 188
@@ -49,7 +49,9 @@ inline constexpr bool parse_strict_opt_in(const char* v) noexcept {
     return (v != nullptr) && (v[0] == '1') && (v[1] == '\0');
 }
 
+// Default ON (unset or empty -> true; explicit "1" -> true; "0" or malformed -> false).
 inline bool parse_conc_unify_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return true;
     return parse_strict_opt_in(v);
 }
 

@@ -33,7 +33,7 @@ All other settings are in the [tuning reference](docs/tuning.md).
 
 Measured on four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and no GLP vector. Prefix caching is off, so every prompt is cold, except in the prefix caching table. The [changelog](CHANGELOG.md#documentation) lists the build behind each table.
 
-The `speedbench` quick and `sparkDash` tables were measured with the optional CUDA 13.5.79 build, runtime `libcublasLt` 13.11.0.59, and the default v0.10.1 launcher settings (Vision on, `DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1`, `DS41_GRAPH_NODE_PRIO=0`).
+The `speedbench` quick and `sparkDash` tables were measured with the optional CUDA 13.5.79 build, runtime `libcublasLt` 13.11.0.59, and the built-in default fast profile (Vision on, `DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_PREFILL_SLICE_ADAPTIVE=1`, `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1`, `DS41_GRAPH_NODE_PRIO=0`).
 
 ### speedbench
 

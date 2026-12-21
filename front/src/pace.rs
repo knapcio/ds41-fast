@@ -134,7 +134,7 @@ impl Hub {
     /// non-UTF-8 presence on Unix to match C++ `getenv()`):
     /// `DS41_STREAM_PACE` overrides when valid (malformed falls back as in v0.8.0); otherwise
     /// follows `DS41_PREFILL_SLICE` when present and non-blank (malformed/non-UTF-8 parses as 0),
-    /// falling back to `DS41_PREFILL_SLICE_ADAPTIVE` (default `0`).
+    /// falling back to `DS41_PREFILL_SLICE_ADAPTIVE` (default `1` since v0.11.0).
     fn resolve_enabled_os(mut get_os: impl FnMut(&str) -> Option<std::ffi::OsString>) -> bool {
         let is_nonblank_os = |v: &std::ffi::OsStr| match v.to_str() {
             Some(s) => !Self::trim_ascii(s).is_empty(),
@@ -149,7 +149,7 @@ impl Hub {
         if let Some(v) = get_os("DS41_PREFILL_SLICE_ADAPTIVE").filter(|v| is_nonblank_os(v)) {
             return v.to_str().and_then(Self::parse_base0_i64).unwrap_or(0).clamp(0, 1) != 0;
         }
-        false
+        true // default enabled (DS41_PREFILL_SLICE_ADAPTIVE defaults to 1)
     }
 
     /// `DS41_STREAM_PACE` overrides; by default pacing follows `DS41_PREFILL_SLICE`
@@ -579,16 +579,25 @@ mod tests {
                 _ => None,
             })
         };
-        assert!(!eval(None, None, None), "default off for v0.8.0 parity");
+        assert!(eval(None, None, None), "default on when all unset (adaptive slicing defaults to 1)");
+        assert!(!eval(None, None, Some("0")), "explicit DS41_PREFILL_SLICE_ADAPTIVE=0 disables pacing when slice unset");
         assert!(eval(None, None, Some("1")), "adaptive enables pacing when slice unset");
+        assert!(!eval(None, Some("0"), None), "explicit DS41_PREFILL_SLICE=0 disables pacing even with default adaptive");
         assert!(!eval(None, Some("0"), Some("1")), "explicit DS41_PREFILL_SLICE=0 wins over adaptive");
         assert!(eval(None, Some("1"), Some("0")), "DS41_PREFILL_SLICE=1 enables pacing");
+        assert!(!eval(Some("0"), None, None), "explicit DS41_STREAM_PACE=0 overrides default on");
         assert!(!eval(Some("0"), Some("1"), Some("1")), "explicit DS41_STREAM_PACE=0 overrides all");
         assert!(eval(Some("1"), Some("0"), Some("0")), "explicit DS41_STREAM_PACE=1 overrides all");
         assert!(!eval(None, Some("bad"), Some("1")), "malformed explicit slice fails closed");
+        assert!(!eval(None, None, Some("bad")), "malformed explicit adaptive fails closed");
         assert!(eval(Some("bad"), Some("1"), None), "malformed DS41_STREAM_PACE falls back as in v0.8.0");
+        assert!(!eval(Some("bad"), Some("0"), None), "malformed DS41_STREAM_PACE falls back to explicit slice=0");
+        assert!(eval(Some("bad"), None, None), "malformed DS41_STREAM_PACE falls back to default on");
+        assert!(eval(Some(""), Some(""), Some("")), "empty strings treated as unset -> default on");
         assert!(eval(Some(""), Some(""), Some("1")), "empty strings treated as unset");
+        assert!(!eval(Some(""), Some(""), Some("0")), "empty pace/slice with adaptive=0 disables pacing");
         assert!(eval(None, Some("   "), Some("1")), "whitespace-only master switch treated as unset");
+        assert!(eval(None, Some("   "), Some("   ")), "whitespace-only slice and adaptive treated as unset -> default on");
         assert!(eval(None, None, Some("0x1")), "base-0 hex matches C++ strtol");
         assert!(eval(None, None, Some(" 1 ")), "trimmed decimal matches C++ env_int");
         assert!(!eval(None, None, Some("08")), "invalid base-0 octal matches C++ strtol");

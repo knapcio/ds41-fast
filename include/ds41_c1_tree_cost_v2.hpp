@@ -1,9 +1,9 @@
 #pragma once
 // ============================================================================
-// include/ds41_c1_tree_cost_v2.hpp — Opt-In C1 Tree Cost v2 & Bias-Corrected
+// include/ds41_c1_tree_cost_v2.hpp — C1 Tree Cost v2 & Bias-Corrected
 //   Closed-Loop Renewal-Rate Controller (100% Lossless / TVD=0 / BINV=1 Safe)
 //
-// Strictly opt-in via DS41_C1_TREE_COST_V2=1 (default 0 = bit-exact v0.8.0).
+// Default ON via DS41_C1_TREE_COST_V2 (default 1 since v0.11.0; explicit 0 = bit-exact v0.8.0).
 //
 // Addresses four measured cost/control errors in stock v0.8.0 C1 tree planning:
 //   1. Non-linear measured v0.8.0 T(M=1..8) step curve (21.00..34.87 ms) with
@@ -200,7 +200,7 @@ struct TreeCostV2Config {
 
     static TreeCostV2Config from_env() noexcept {
         TreeCostV2Config cfg{};
-        cfg.enabled         = opt_in(std::getenv("DS41_C1_TREE_COST_V2"));
+        cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
         cfg.bias_correct    = parse_bool("DS41_C1_TREE_V2_BIAS_CORRECT", true);
         cfg.plant_id        = opt_in(std::getenv("DS41_C1_TREE_V2_PLANT_ID"));

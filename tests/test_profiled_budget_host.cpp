@@ -166,10 +166,18 @@ void test_sweep_covers_sizes() {
 }
 
 void test_env() {
-    for (const char* k : {"DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_M", "DS41_PROFILED_BUDGET_TABLE",
+    for (const char* k : {"DS41_CONC_UNIFY", "DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_C",
+                          "DS41_PROFILED_BUDGET_MAX_M", "DS41_PROFILED_BUDGET_TABLE",
                           "DS41_PROFILED_BUDGET_SWEEP"}) unsetenv(k);
+    // Promoted v0.11.0 default (DS41_CONC_UNIFY defaults to 1)
     auto c = pb::Config::from_env();
-    REQUIRE(!c.enabled && !c.applies(8) && !c.sweep && c.max_rows == 64 && !c.table_rejected);
+    REQUIRE(c.enabled && !c.applies(1) && c.applies(2) && c.applies(8) && c.applies(64) &&
+            !c.sweep && c.max_batch == 64 && c.max_rows == 96 && !c.table_rejected);
+
+    // Explicit legacy parity fixture (DS41_CONC_UNIFY=0)
+    setenv("DS41_CONC_UNIFY", "0", 1);
+    c = pb::Config::from_env();
+    REQUIRE(!c.enabled && !c.applies(8) && !c.sweep && c.max_batch == 16 && c.max_rows == 64 && !c.table_rejected);
     setenv("DS41_PROFILED_BUDGET", "1", 1);
     c = pb::Config::from_env();
     REQUIRE(c.enabled && !c.applies(1) && c.applies(2) && c.applies(16) && !c.applies(17));
@@ -178,6 +186,7 @@ void test_env() {
     setenv("DS41_PROFILED_BUDGET_TABLE", "8:1,2", 1);
     c = pb::Config::from_env();
     REQUIRE(!c.enabled && !c.applies(8) && c.max_rows == 64 && c.table_rejected);
+    unsetenv("DS41_CONC_UNIFY");
 }
 
 } // namespace

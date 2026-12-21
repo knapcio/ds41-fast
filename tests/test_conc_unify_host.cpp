@@ -55,9 +55,16 @@ void clear_conc_env() {
 void test_strict_opt_in_and_v090_defaults() {
     clear_conc_env();
 
-    // Strict literal "1" opt-in parser
-    REQUIRE(!parse_conc_unify_env(nullptr));
-    REQUIRE(!parse_conc_unify_env(""));
+    // Shared parse_strict_opt_in stays strict literal "1" for opt-in flags.
+    REQUIRE(!parse_strict_opt_in(nullptr));
+    REQUIRE(!parse_strict_opt_in(""));
+    REQUIRE(!parse_strict_opt_in("0"));
+    REQUIRE( parse_strict_opt_in("1"));
+    REQUIRE(!parse_strict_opt_in("2"));
+
+    // DS41_CONC_UNIFY promoted default-ON parser: unset/empty/"1" -> true; "0"/malformed -> false.
+    REQUIRE( parse_conc_unify_env(nullptr));
+    REQUIRE( parse_conc_unify_env(""));
     REQUIRE(!parse_conc_unify_env("0"));
     REQUIRE( parse_conc_unify_env("1"));
     REQUIRE(!parse_conc_unify_env("2"));
@@ -65,7 +72,30 @@ void test_strict_opt_in_and_v090_defaults() {
     REQUIRE(!parse_conc_unify_env("1 "));
     REQUIRE(!parse_conc_unify_env("true"));
 
-    // Unset => 100% v0.9.0 defaults, startup_tag == 0ULL
+    // Unset => v0.11.0 promoted unified defaults active
+    const auto def_on = EffectiveConfig::from_env();
+    REQUIRE(def_on.conc_unify);
+    REQUIRE(def_on.cert_int8_max_m == 96);
+    REQUIRE(def_on.cert_int8_wide_fused);
+    REQUIRE(def_on.c64_k0_min_slots == 48);
+    REQUIRE(def_on.dspark_c16_blk == 3);
+    REQUIRE(def_on.profiled_budget_enabled);
+    REQUIRE(def_on.profiled_budget_max_c == 64);
+    REQUIRE(def_on.profiled_budget_max_m == 96);
+    REQUIRE(def_on.dspark_m3_allow_m16);
+    REQUIRE(def_on.any_extended_active());
+    REQUIRE(startup_tag(def_on) != 0ULL);
+
+    const auto pb_def_on = pb::Config::from_env();
+    REQUIRE(pb_def_on.enabled);
+    REQUIRE(pb_def_on.max_batch == 64);
+    REQUIRE(pb_def_on.max_rows == 96);
+    REQUIRE(!pb_def_on.applies(1));
+    REQUIRE( pb_def_on.applies(8));
+    REQUIRE( pb_def_on.applies(32));
+
+    // Explicit DS41_CONC_UNIFY=0 => 100% legacy v0.9.0 parity, startup_tag == 0ULL
+    setenv("DS41_CONC_UNIFY", "0", 1);
     const auto def = EffectiveConfig::from_env();
     REQUIRE(!def.conc_unify);
     REQUIRE(def.cert_int8_max_m == 64);
@@ -90,6 +120,7 @@ void test_strict_opt_in_and_v090_defaults() {
     REQUIRE(!pb_def.applies(8));
     REQUIRE(!pb_def.applies(32));
 
+    clear_conc_env();
     std::puts("[PASS] test_strict_opt_in_and_v090_defaults");
 }
 

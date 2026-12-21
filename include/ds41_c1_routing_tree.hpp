@@ -54,7 +54,7 @@ inline bool greedy_adapt_k_enabled() noexcept {
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
-// Wave-4 opt-in (`DS41_C1_DUAL_CONF_CUTOFF`, default 0):
+// Wave-4 (`DS41_C1_DUAL_CONF_CUTOFF`, default 1 since v0.11.0):
 // Dual-confidence speculative prefix cutoff (100% TVD=0 under Shared-Gumbel BINV=1).
 // Computes C_j = prod_{i=0..j} clamp(conf_i, 0, 1) along the primary draft chain and
 // stops extending the speculative tree at the first j >= 1 where BOTH:
@@ -81,6 +81,11 @@ struct DualConfCutoffConfig {
                std::strcmp(v, "yes") == 0 || std::strcmp(v, "on") == 0;
     }
 
+    static bool parse_enabled(const char* v) noexcept {
+        if (!v || !*v) return true;
+        return parse_bool(v);
+    }
+
     static double parse_range(const char* v, double def, double lo, double hi) noexcept {
         if (!v || !*v) return def;
         char* end = nullptr;
@@ -105,7 +110,7 @@ struct DualConfCutoffConfig {
 
     static DualConfCutoffConfig from_env() noexcept {
         DualConfCutoffConfig cfg{};
-        cfg.enabled  = parse_bool(std::getenv("DS41_C1_DUAL_CONF_CUTOFF"));
+        cfg.enabled  = parse_enabled(std::getenv("DS41_C1_DUAL_CONF_CUTOFF"));
         cfg.c_thresh = parse_prob(std::getenv("DS41_C1_DUAL_CONF_C"), kDefaultCThresh);
         cfg.p_thresh = parse_prob(std::getenv("DS41_C1_DUAL_CONF_P"), kDefaultPThresh);
         cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_DUAL_CONF_MAX_TEMP"));
