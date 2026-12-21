@@ -3745,8 +3745,8 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         const int ma = sel_out.split.a_tokens;
         const int mb = sel_out.split.b_tokens;
         if ((ma & 3) != 0 || ma < 4096 || mb < 1024) return false;
-        // Run 130 forensic directive: NEVER run Dual-MB W2 (`run_p24a`) inside Paired 32K
-        // (-108..120 ms/16K regression on live 4-node RoCE from 2-credit/3-slot serialization!).
+        // Dual-MB W2 (`run_p24a`) is unsafe inside Paired-32K (2-credit/3-slot serialization
+        // causes a 108..120 ms/16K regression on 4-node RoCE).
         // Paired 32K always executes production's Split W2 pipeline (`reuse_out` forced empty).
         reuse_out = ds41::prefill_dual_mb::Plan{};
         const bool split_resw2 = resw2_ready_ && !comm_.w2_direct_mr_cdfp16_enabled &&

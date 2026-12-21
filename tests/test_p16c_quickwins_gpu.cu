@@ -1,7 +1,7 @@
 // ============================================================================
-// tests/test_p16c_quickwins_gpu.cu — Pass 16C (Moonshot-3 Coder 3)
-//   GB10 (sm_121a) 0-ULP Bit-Exact Parity + Cold-L2 Silicon Benchmark for
-//   ALL 5 Surgical Prefill Quick Wins across M = 4096, 8192, 16384!
+// tests/test_p16c_quickwins_gpu.cu — Prefill Kernel Parity & Microbenchmark
+//   GB10 (sm_121a) 0-ULP Bit-Exact Parity + Cold-L2 Benchmark for
+//   5 Prefill Optimizations across M = 4096, 8192, 16384.
 //
 //   1. wo_b Persist2CTA (3-stage 2-CTA/SM + 12 MiB scratch) vs Smem2S fallback
 //   2. wo_a L2 eviction hint (A = L2::evict_first vs L2::evict_last)
@@ -621,7 +621,7 @@ int main() {
     CHECK_CUDA(cudaGetDevice(&dev));
     CHECK_CUDA(cudaGetDeviceProperties(&prop, dev));
     std::printf("================================================================================\n");
-    std::printf("Pass 16C QuickWins GB10 0-ULP + Cold-L2 Silicon Benchmark\n");
+    std::printf("Prefill Kernel Parity + Cold-L2 GB10 Benchmark\n");
     std::printf("Device: %s (SM %d.%d, %d SMs, L2=%.1f MiB)\n",
                 prop.name, prop.major, prop.minor, prop.multiProcessorCount,
                 static_cast<double>(prop.l2CacheSize) / (1024.0 * 1024.0));

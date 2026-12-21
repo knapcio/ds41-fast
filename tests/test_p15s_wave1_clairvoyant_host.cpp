@@ -1,7 +1,7 @@
 // ============================================================================
-// tests/test_p15s_wave1_clairvoyant_host.cpp — Pass 15S Wave 1 Verification
+// tests/test_p15s_wave1_clairvoyant_host.cpp — Clairvoyant Speculation Host Verification
 //
-// Verifies all 6 Moonshot-4 Wave 1 lossless (0-ULP / TVD = 0.0) upgrades:
+// Verifies six lossless (0-ULP / TVD = 0.0) speculation and routing-cost upgrades:
 //   1. Top-4/rank + Cancellation-Free Residual LSE (48 B/rank -> 192 B < 256 B
 //      inline RDMA): associative multi-partition merge, exact full-V softmax Z_full,
 //      missing global-#4/#8 elimination, 4-rank bit-exact DsparkTop8Out.
