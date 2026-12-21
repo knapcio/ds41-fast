@@ -69,7 +69,21 @@ uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
     if (ds41::c1::opt_in(std::getenv("DS41_TTFT_LPT_PAIR"))) transport_flags |= 1ULL << 26;
     if (env_flag_default_on("DS41_TTFT_LPT")) transport_flags |= 1ULL << 27;
     if (env_decode_fused()) transport_flags |= 1ULL << 28;
-    mix(0x50465732454E5634ULL); // "PFW2ENV4"
+    if (env_defer_dspark_seed()) transport_flags |= 1ULL << 29;
+    if (env_dspark_mtp2_demand_prune()) transport_flags |= 1ULL << 30;
+    if (ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag()) transport_flags |= 1ULL << 31;
+    if (ds41::dspark_diet_p20a::env_dspark_direct_mr()) transport_flags |= 1ULL << 32;
+    if (ds41::dspark_diet_p20a::env_dspark_dense_fp4()) transport_flags |= 1ULL << 33;
+    if (env_dspark_int8_head()) transport_flags |= 1ULL << 34;
+    if (env_dspark_int4_head()) transport_flags |= 1ULL << 35;
+    if (env_dspark_graph()) transport_flags |= 1ULL << 36;
+    if (env_dspark_ring_graph()) transport_flags |= 1ULL << 37;
+    if (env_prefill_mhc_direct_moe_ag()) transport_flags |= 1ULL << 38;
+    {
+        const char* prof_env = std::getenv("DS41_PROFILE_STEP");
+        if (prof_env && std::atoi(prof_env) != 0) transport_flags |= 1ULL << 39;
+    }
+    mix(0x50465732454E5635ULL); // "PFW2ENV5"
     mix(transport_flags);
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_w2_direct_mr_bands())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_h16_w2_bands())));
@@ -84,6 +98,8 @@ uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
     mix(static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_min_clen())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(ds41::decode_moe_lpt::decode_moe_lpt_env_mode()))));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::decode_moe_lpt::decode_moe_lpt_fused_mode_env_default())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::predraft_p27d::env_dspark_c16_blk())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::dspark_diet_p20a::env_tristate("DS41_DSPARK_MK_INT8"))));
     return ds41::scratch_arena::mix_startup_digest(h, ds41::scratch_arena::env_pf_scratch());
 }
 
@@ -128,6 +144,11 @@ uint64_t Ds41Tp4Runtime::prefill_transport_hw_digest() const noexcept {
     if (comm_.lpt_wormhole_2wave_enabled) flags |= 1ULL << 23;
     if (d_moe_lpt_state_ != nullptr) flags |= 1ULL << 24;
     if (d_wormhole_wave_sync_ != nullptr) flags |= 1ULL << 25;
+    if (cuda_graph_enabled_) flags |= 1ULL << 26;
+    if (d_dspark_mk_i8_w_ != nullptr && d_dspark_mk_i8_sc_ != nullptr) flags |= 1ULL << 27;
+    if (dspark_sl_cap_k_ >= kMaxSpecK) flags |= 1ULL << 28;
+    if (dspark_dense_fp4_ready_) flags |= 1ULL << 29;
+    if (res16_adapter_.valid() && !res16_adapter_.is_global_identity_noop()) flags |= 1ULL << 30;
     h = mix(h, flags);
     // Unconditionally hash exact per-layer CQSP-64 membership and attention-sink width
     // (1 = ready, 4 = pending F32 sink shard, 2 = pending BF16 sink shard, 0 = none),
@@ -1292,8 +1313,11 @@ bool Ds41Tp4Runtime::init(
                 // agreement and never allocate or retry from a queued draft.
                 const bool mk_ready = ensure_dspark_mk_int8_head(
                     eff_mk_h, hw_boot.rows, weights_->head_vocab_offset(), &p20a_err);
-                gumbel_1ag_ready_ = mk_ready && weights_->world_size() == kWorldSize &&
-                    ds41::gumbel_1ag::enabled() && ensure_dspark_shortlist_scratch(kMaxSpecK, &p20a_err);
+                const bool need_sl_boot =
+                    ds41::gumbel_1ag::enabled() || ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag();
+                const bool sl_ready = mk_ready && weights_->world_size() == kWorldSize &&
+                    need_sl_boot && ensure_dspark_shortlist_scratch(kMaxSpecK, &p20a_err);
+                gumbel_1ag_ready_ = sl_ready && ds41::gumbel_1ag::enabled();
             }
         }
     }
@@ -1879,6 +1903,13 @@ bool Ds41Tp4Runtime::load_dspark_overrides_from_env(std::string* err_out) {
             : 0x5031394552313641ULL; // "P19ER16A"
         ov_h = fnv_update(ov_h, &r16_tag, sizeof(r16_tag));
         ov_h = fnv_update(ov_h, &res16_adapter_.digest_u64, sizeof(res16_adapter_.digest_u64));
+        // Fold effective rank-independent lambda_cap & global identity status so mixed DS41_RES16_LAMBDA_CAP fails closed.
+        ov_h = fnv_update(ov_h, &res16_adapter_.lambda_cap, sizeof(res16_adapter_.lambda_cap));
+        const uint8_t r16_global_flags = static_cast<uint8_t>(
+            (res16_adapter_.all_lambdas_zero_global ? 1u : 0u) |
+            (res16_adapter_.has_nonunit_scales ? 2u : 0u) |
+            (res16_adapter_.has_post_head_cond ? 4u : 0u));
+        ov_h = fnv_update(ov_h, &r16_global_flags, sizeof(r16_global_flags));
         if (weights_->rank() == 0) {
             std::fprintf(stderr,
                 "[ds41_tp4] Pass %s Res16 adapter loaded (%s, R=%d): path=%s V_local=%d/%d vram=%.2f MB "

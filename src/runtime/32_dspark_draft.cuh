@@ -568,10 +568,15 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (d_p25b_sp_ctx_ != nullptr) && (d_p25b_sp_ctx_len_ != nullptr) &&
         (B <= p25b_slots_cap_);
     const bool b2_active = use_gumbel_top8 && !use_causal_refiner && b2_adapter_active();
+    // In multi-rank TP4, collective-affecting adapter eligibility must use the rank-independent
+    // global identity check (ignoring rank-local U zeros) so paired rollout & 1-AG never diverge.
+    const bool res16_noop_eff = (weights_->world_size() > 1)
+        ? res16_adapter_.is_global_identity_noop()
+        : res16_adapter_.is_identity_noop();
     const bool res16_active =
         (!use_causal_refiner) &&
         res16_adapter_.valid() &&
-        (!res16_adapter_.is_identity_noop()) &&
+        (!res16_noop_eff) &&
         (res16_adapter_.vocab_local == V_local) &&
         (res16_adapter_.hidden_size == H) &&
         res16_scratch_.valid_for(std::max(std::min(B, B_chunk) * n_base, 1));
@@ -692,11 +697,21 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const float*  mk_i8_sc = nullptr;
     if (use_fused_markov_argmax &&
         ds41::dspark_diet_p20a::should_use_dspark_mk_int8(save_draft_logits, p19c_online_eff)) {
-        std::string mk_i8_err;
-        if (ensure_dspark_mk_int8_head(eff_mk_head, V_local, vocab_off, &mk_i8_err) &&
-            dspark_mk_i8_v_local_ == V_local && dspark_mk_i8_d_mk_ == D_mk) {
-            mk_i8_w  = d_dspark_mk_i8_w_;
-            mk_i8_sc = d_dspark_mk_i8_sc_;
+        if (weights_->world_size() > 1) {
+            // Multi-rank TP4: freeze INT8 Markov head readiness to boot-agreed allocation so
+            // a post-boot lazy OOM on one rank cannot diverge 1-AG collective sequences.
+            if (d_dspark_mk_i8_w_ != nullptr && d_dspark_mk_i8_sc_ != nullptr &&
+                dspark_mk_i8_v_local_ == V_local && dspark_mk_i8_d_mk_ == D_mk) {
+                mk_i8_w  = d_dspark_mk_i8_w_;
+                mk_i8_sc = d_dspark_mk_i8_sc_;
+            }
+        } else {
+            std::string mk_i8_err;
+            if (ensure_dspark_mk_int8_head(eff_mk_head, V_local, vocab_off, &mk_i8_err) &&
+                dspark_mk_i8_v_local_ == V_local && dspark_mk_i8_d_mk_ == D_mk) {
+                mk_i8_w  = d_dspark_mk_i8_w_;
+                mk_i8_sc = d_dspark_mk_i8_sc_;
+            }
         }
     }
     bool use_mk_shortlist_1ag =
@@ -709,9 +724,16 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             use_fused_markov_argmax_eff_r16, use_tp4_ring_graph,
             gcouple, B, K, D_mk, V_local);
     if (use_mk_shortlist_1ag) {
-        std::string sl_err;
-        if (!ensure_dspark_shortlist_scratch(K, &sl_err)) {
-            use_mk_shortlist_1ag = false;
+        if (weights_->world_size() > 1) {
+            // Multi-rank TP4: require boot-agreed shortlist scratch (no rank-local lazy fallback).
+            if (dspark_sl_cap_k_ < K) {
+                use_mk_shortlist_1ag = false;
+            }
+        } else {
+            std::string sl_err;
+            if (!ensure_dspark_shortlist_scratch(K, &sl_err)) {
+                use_mk_shortlist_1ag = false;
+            }
         }
     }
     const bool use_gumbel_1ag = ds41::gumbel_1ag::eligible(

@@ -1391,6 +1391,7 @@ struct Res16DeviceAdapter {
     bool     has_post_head_cond  = false;
     bool     has_nonunit_scales  = false;
     bool     all_lambdas_zero    = true;
+    bool     all_lambdas_zero_global = true;
     uint64_t digest_u64   = 0ULL;
     size_t   vram_bytes   = 0;
 
@@ -1408,6 +1409,11 @@ struct Res16DeviceAdapter {
 
     bool is_identity_noop() const noexcept {
         return all_lambdas_zero && !has_nonunit_scales;
+    }
+
+    // Rank-independent identity check (ignores rank-local U slice) for TP4 collective decisions.
+    bool is_global_identity_noop() const noexcept {
+        return all_lambdas_zero_global && !has_nonunit_scales;
     }
 };
 
@@ -1519,7 +1525,8 @@ inline bool upload_device_adapter(
     dev.lambda_cap         = h.lambda_cap;
     dev.has_post_head_cond = h.has_post_head_cond;
     dev.has_nonunit_scales = h.has_nonunit_scales;
-    dev.all_lambdas_zero   = h.all_lambdas_zero() || h.all_u_zero();
+    dev.all_lambdas_zero_global = h.all_lambdas_zero();
+    dev.all_lambdas_zero   = dev.all_lambdas_zero_global || h.all_u_zero();
     dev.digest_u64         = h.digest_u64;
     return true;
 }

@@ -756,15 +756,16 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 fp.write_x_pre     = false;
                 fp.direct_mr_already_signaled = attn_dmr_armed;
                 fp.direct_mr_use_rsag         = attn_dmr_rsag;
-                fp.after_stage_cb  = [&](cudaStream_t st) {
-                    cudaEventRecord(ev_dspark_mhc_start_, st);
-                    cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0);
+                fp.after_stage_cb  = [&](cudaStream_t st) -> bool {
+                    if (cudaEventRecord(ev_dspark_mhc_start_, st) != cudaSuccess) return false;
+                    if (cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0) != cudaSuccess) return false;
                     launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
                                     d_pre_mix_b_, M_mhc_attn, s_aux_);
-                    cudaEventRecord(ev_dspark_mhc_done_, s_aux_);
+                    if (cudaGetLastError() != cudaSuccess) return false;
+                    return cudaEventRecord(ev_dspark_mhc_done_, s_aux_) == cudaSuccess;
                 };
-                fp.after_wait_cb   = [&](cudaStream_t st) {
-                    cudaStreamWaitEvent(st, ev_dspark_mhc_done_, 0);
+                fp.after_wait_cb   = [&](cudaStream_t st) -> bool {
+                    return cudaStreamWaitEvent(st, ev_dspark_mhc_done_, 0) == cudaSuccess;
                 };
                 bool fused_exec = false;
                 if (!comm_.allreduce_f32_dspark_fused_mhc(fp, stream_, comm_seq_++, &fused_exec)) {
@@ -800,11 +801,18 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             } else {
                 if (use_p17f_w1_attn_mhc_overlap) {
                     // Single-rank overlap: `s_aux_` is idle during Attention, overlap mHC behind Attention!
-                    cudaEventRecord(ev_dspark_mhc_start_, stream_);
-                    cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0);
+                    if (cudaEventRecord(ev_dspark_mhc_start_, stream_) != cudaSuccess ||
+                        cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0) != cudaSuccess) {
+                        if (err_out) *err_out = "DSpark single-rank mHC overlap event start failed";
+                        return false;
+                    }
                     launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
                                     d_pre_mix_b_, M_mhc_attn, s_aux_);
-                    cudaEventRecord(ev_dspark_mhc_done_, s_aux_);
+                    if (cudaGetLastError() != cudaSuccess ||
+                        cudaEventRecord(ev_dspark_mhc_done_, s_aux_) != cudaSuccess) {
+                        if (err_out) *err_out = "DSpark single-rank mHC overlap launch/event record failed";
+                        return false;
+                    }
                 } else {
                     launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
                                     d_pre_mix_b_, M_mhc_attn, stream_);
@@ -814,7 +822,10 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     return false;
                 }
                 if (use_p17f_w1_attn_mhc_overlap) {
-                    cudaStreamWaitEvent(stream_, ev_dspark_mhc_done_, 0);
+                    if (cudaStreamWaitEvent(stream_, ev_dspark_mhc_done_, 0) != cudaSuccess) {
+                        if (err_out) *err_out = "DSpark single-rank mHC overlap event wait failed";
+                        return false;
+                    }
                 }
                 if (is_l0) {
                     ds41::dspark_body_opt::launch_dspark_mhc_post_update_norm_quant<false, true, true, false>(
@@ -875,15 +886,16 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     fp.write_x_pre     = write_x_pre_moe;
                     fp.direct_mr_already_signaled = moe_dmr_armed;
                     fp.direct_mr_use_rsag         = moe_dmr_rsag;
-                    fp.after_stage_cb  = [&](cudaStream_t st) {
-                        cudaEventRecord(ev_dspark_mhc_start_, st);
-                        cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0);
+                    fp.after_stage_cb  = [&](cudaStream_t st) -> bool {
+                        if (cudaEventRecord(ev_dspark_mhc_start_, st) != cudaSuccess) return false;
+                        if (cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0) != cudaSuccess) return false;
                         launch_mhc_proj(h4_moe_in, d_mhc_rsqrt_, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
                                         d_pre_mix_a_, M_cur, s_aux_);
-                        cudaEventRecord(ev_dspark_mhc_done_, s_aux_);
+                        if (cudaGetLastError() != cudaSuccess) return false;
+                        return cudaEventRecord(ev_dspark_mhc_done_, s_aux_) == cudaSuccess;
                     };
-                    fp.after_wait_cb   = [&](cudaStream_t st) {
-                        cudaStreamWaitEvent(st, ev_dspark_mhc_done_, 0);
+                    fp.after_wait_cb   = [&](cudaStream_t st) -> bool {
+                        return cudaStreamWaitEvent(st, ev_dspark_mhc_done_, 0) == cudaSuccess;
                     };
                     if (!comm_.allreduce_f32_dspark_fused_mhc(fp, stream_, comm_seq_++, &fused_exec)) {
                         if (err_out) *err_out = "TP4 allreduce_f32_dspark_fused_mhc (moe) failed";

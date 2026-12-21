@@ -888,8 +888,8 @@ struct Tp4CommHooks {
         bool                 write_x_pre     = false;
         bool                 direct_mr_already_signaled = false; // Pass 20A: wo_b/MoE W2 already wrote TX MR & signaled NIC
         bool                 direct_mr_use_rsag         = false;
-        std::function<void(cudaStream_t)> after_stage_cb;
-        std::function<void(cudaStream_t)> after_wait_cb;
+        std::function<bool(cudaStream_t)> after_stage_cb;
+        std::function<bool(cudaStream_t)> after_wait_cb;
     };
     std::function<bool(
         const DsparkFusedRingMhcParams& params,

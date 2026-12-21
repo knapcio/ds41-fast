@@ -488,7 +488,7 @@ __global__ void cdfp16_bitmap_compact_kernel(
     }
 }
 
-inline void launch_bitmap_to_uncert_idx(
+inline cudaError_t launch_bitmap_to_uncert_idx(
     const uint32_t* d_bitmap,
     size_t n,
     uint32_t* d_scratch_counts,
@@ -500,15 +500,19 @@ inline void launch_bitmap_to_uncert_idx(
     const size_t n_words = bitmap_words(n);
     if (n_words == 0u) {
         cdfp16_zero_u32_kernel<<<1, 1, 0, stream>>>(d_n_uncert);
-        return;
+        return cudaGetLastError();
     }
     const int n_blocks = static_cast<int>(
         std::min<size_t>(static_cast<size_t>(kScanMaxBlocks), (n_words + 255u) / 256u));
+    cudaError_t lerr = cudaSuccess;
     cdfp16_bitmap_count_kernel<<<n_blocks, 256, 0, stream>>>(d_bitmap, n_words, d_scratch_counts);
+    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     cdfp16_scan_cta_counts_kernel<<<1, 256, 0, stream>>>(
         d_scratch_counts, n_blocks, d_scratch_offsets, d_n_uncert);
+    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     cdfp16_bitmap_compact_kernel<<<n_blocks, 256, 0, stream>>>(
         d_bitmap, n_words, d_scratch_offsets, d_uncert_idx);
+    return cudaGetLastError();
 }
 
 // ============================================================================
@@ -590,7 +594,7 @@ __global__ void cdfp16_pack_patch_kernel(
     }
 }
 
-inline void launch_pack_patch(
+inline cudaError_t launch_pack_patch(
     const float* d_src,
     const uint8_t* d_block_emax,
     const uint32_t* d_uncert_idx,
@@ -600,10 +604,13 @@ inline void launch_pack_patch(
     uint32_t* d_n_esc32,
     cudaStream_t stream = nullptr
 ) {
+    cudaError_t lerr = cudaSuccess;
     cdfp16_zero_u32_kernel<<<1, 1, 0, stream>>>(d_n_esc32);
+    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     cdfp16_pack_patch_kernel<<<192, 256, 0, stream>>>(
         d_src, d_block_emax, d_uncert_idx, d_n_uncert,
         d_patch_low11, d_patch_esc32, d_n_esc32);
+    return cudaGetLastError();
 }
 
 // ============================================================================
@@ -746,7 +753,7 @@ __global__ void cdfp16_finalize_any_esc_reduce4_kernel(
     }
 }
 
-inline void launch_apply_patch_reduce4(
+inline cudaError_t launch_apply_patch_reduce4(
     size_t n,
     const UncertStash* d_stash,
     const uint32_t* d_cta_counts,
@@ -768,9 +775,11 @@ inline void launch_apply_patch_reduce4(
     cudaStream_t stream = nullptr
 ) {
     const int n_ctas = certify_num_ctas(n);
-    if (n_ctas == 0) return;
+    if (n_ctas == 0) return cudaSuccess;
     const size_t cap = stash_cap_per_cta(n, n_ctas);
+    cudaError_t lerr = cudaSuccess;
     cdfp16_zero_u32_kernel<<<1, 1, 0, stream>>>(d_n_any_esc);
+    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
     cdfp16_apply_patch_stashed_4r_kernel<<<n_ctas, 256, 0, stream>>>(
         d_stash, cap, d_cta_counts, d_cta_offsets, d_cta_overflow,
@@ -780,6 +789,7 @@ inline void launch_apply_patch_reduce4(
         d_codes[3], d_block_emax[3], d_patch_low11[3],
         d_uncert_idx_fallback, uncert_stride, d_uncert_f32_4r,
         d_any_esc_u_list, d_any_esc_idx_list, d_n_any_esc, d_out_bf16);
+    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
     dim3 esc_grid(48, 4);
     cdfp16_scatter_esc32_4r_kernel<<<esc_grid, 256, 0, stream>>>(
@@ -788,10 +798,12 @@ inline void launch_apply_patch_reduce4(
         d_patch_esc32[2], d_n_esc32[2],
         d_patch_esc32[3], d_n_esc32[3],
         d_n_uncert, uncert_stride, d_uncert_f32_4r);
+    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
     cdfp16_finalize_any_esc_reduce4_kernel<<<96, 256, 0, stream>>>(
         d_uncert_f32_4r, uncert_stride, d_any_esc_u_list, d_any_esc_idx_list,
         d_n_any_esc, d_out_bf16);
+    return cudaGetLastError();
 }
 
 }  // namespace ds41::cdfp16::cuda

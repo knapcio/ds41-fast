@@ -974,16 +974,14 @@ inline cudaError_t launch_cdfp16_ring_reducescatter_f32_to_bf16(
         }
         for (int k = 0; k < 3; ++k) {
             const int peer = ds41::comm::ring_peer_rank(self_rank, k);
-            launch_bitmap_to_uncert_idx(
-                ws.bitmap_ptr(peer), cnt, ws.d_scan_counts, ws.d_scan_offsets,
-                ws.d_uncert_idx, ws.d_peer_n_uncert + k, stream);
-            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
-            launch_pack_patch(
-                d_in + static_cast<size_t>(peer) * q_elems + chunk_off,
-                ws.emax_peer_tx_ptr(k), ws.d_uncert_idx, ws.d_peer_n_uncert + k,
-                ws.d_patch_low11_4r[peer], ws.d_patch_esc32_4r[peer],
-                ws.d_n_esc32_4r + peer, stream);
-            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
+            if ((lerr = launch_bitmap_to_uncert_idx(
+                    ws.bitmap_ptr(peer), cnt, ws.d_scan_counts, ws.d_scan_offsets,
+                    ws.d_uncert_idx, ws.d_peer_n_uncert + k, stream)) != cudaSuccess) return lerr;
+            if ((lerr = launch_pack_patch(
+                    d_in + static_cast<size_t>(peer) * q_elems + chunk_off,
+                    ws.emax_peer_tx_ptr(k), ws.d_uncert_idx, ws.d_peer_n_uncert + k,
+                    ws.d_patch_low11_4r[peer], ws.d_patch_esc32_4r[peer],
+                    ws.d_n_esc32_4r + peer, stream)) != cudaSuccess) return lerr;
         }
         const unsigned int patch_x = std::max<unsigned int>(1u, std::min<unsigned int>(cap_blocks, 16u));
         ds41_cdfp16_stage_var_patch_tx_kernel<<<dim3(patch_x, 3u), 256, 0, stream>>>(
@@ -995,16 +993,14 @@ inline cudaError_t launch_cdfp16_ring_reducescatter_f32_to_bf16(
         if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
         // ---- Step 5: Overlap Self Patch Packing with NIC Round-2b, Wait, Unpack & Apply ----
-        launch_bitmap_to_uncert_idx(
-            ws.bitmap_ptr(self_rank), cnt, ws.d_scan_counts, ws.d_scan_offsets,
-            ws.d_uncert_idx, ws.d_n_uncert_chk, stream);
-        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
-        launch_pack_patch(
-            d_in + static_cast<size_t>(self_rank) * q_elems + chunk_off,
-            ws.d_emax_self, ws.d_uncert_idx, ws.d_n_uncert_self,
-            ws.d_patch_low11_4r[self_rank], ws.d_patch_esc32_4r[self_rank],
-            ws.d_n_esc32_4r + self_rank, stream);
-        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
+        if ((lerr = launch_bitmap_to_uncert_idx(
+                ws.bitmap_ptr(self_rank), cnt, ws.d_scan_counts, ws.d_scan_offsets,
+                ws.d_uncert_idx, ws.d_n_uncert_chk, stream)) != cudaSuccess) return lerr;
+        if ((lerr = launch_pack_patch(
+                d_in + static_cast<size_t>(self_rank) * q_elems + chunk_off,
+                ws.d_emax_self, ws.d_uncert_idx, ws.d_n_uncert_self,
+                ws.d_patch_low11_4r[self_rank], ws.d_patch_esc32_4r[self_rank],
+                ws.d_n_esc32_4r + self_rank, stream)) != cudaSuccess) return lerr;
 
         ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
             d_ctrl, static_cast<uint64_t>(patch_slot_stride), 40000000u, 0ull, d_ds);
@@ -1033,13 +1029,12 @@ inline cudaError_t launch_cdfp16_ring_reducescatter_f32_to_bf16(
             ws.d_n_esc32_4r + 0, ws.d_n_esc32_4r + 1,
             ws.d_n_esc32_4r + 2, ws.d_n_esc32_4r + 3};
 
-        launch_apply_patch_reduce4(
-            cnt, ws.d_stash, ws.d_cta_counts, ws.d_cta_offsets, ws.d_cta_overflow,
-            c_ptrs, em_ptrs, p_ptrs, e_ptrs, ne_ptrs,
-            ws.d_uncert_idx, ws.d_n_uncert_self, ws.cap_elems, ws.d_uncert_f32_4r,
-            ws.d_any_esc_u_list, ws.d_any_esc_idx_list, ws.d_n_any_esc,
-            d_out_bf16 + chunk_off, stream);
-        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
+        if ((lerr = launch_apply_patch_reduce4(
+                cnt, ws.d_stash, ws.d_cta_counts, ws.d_cta_offsets, ws.d_cta_overflow,
+                c_ptrs, em_ptrs, p_ptrs, e_ptrs, ne_ptrs,
+                ws.d_uncert_idx, ws.d_n_uncert_self, ws.cap_elems, ws.d_uncert_f32_4r,
+                ws.d_any_esc_u_list, ws.d_any_esc_idx_list, ws.d_n_any_esc,
+                d_out_bf16 + chunk_off, stream)) != cudaSuccess) return lerr;
     }
 
     return cudaSuccess;
