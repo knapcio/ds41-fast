@@ -589,13 +589,39 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         slice_ced_exact_trim = engine->tp4_runtime.ced_exact_trim_enabled();
         slice_ced_loaded = true;
     };
-    // The long prefill chunk that would run next: the suspended one, else the longest waiting
-    // prompt's. rows = 0 when none is waiting, or when a short prompt goes first.
+    const int32_t pf_short_thresh = ds41::prefill_short_prompt_threshold(engine->batch_prefill_enabled);
+    const int32_t pf_max_short = engine->batch_prefill_enabled
+        ? static_cast<int32_t>(std::max<uint32_t>(16u, engine->cfg.max_slots))
+        : 4;
+    auto prefill_waiting = [](const ActiveReq& r) noexcept {
+        return !r.cancelled && !r.faulted() && !r.exact_prefix_hit_pending_sample &&
+               r.prefill_done < static_cast<int32_t>(r.prompt.size());
+    };
+    // The long prefill chunk that would run next: the suspended one, else the planner's choice
+    // (round-robin: the longest waiting prompt's). rows = 0 when none is waiting, or when a short
+    // prompt goes first.
     auto next_chunk = [&]() -> psl::Chunk {
         if (slice.active()) {
             ensure_slice_ced();
             return {slice.rows(), slice.positions[0] == 0, slice.final_chunk, slice.next_rows,
                     slice_ced_active, slice_ced_exact_trim};
+        }
+        if (engine->prefill_order.srtf) {
+            std::vector<ds41::PrefillQueueItem> q;
+            for (const auto& [id, r] : engine->reqs) {
+                const int32_t total = static_cast<int32_t>(r.prompt.size());
+                if (prefill_waiting(r)) q.push_back({id, total - r.prefill_done, total, r.prefill_wait_turns});
+            }
+            ds41::PrefillFairness fairness = engine->prefill_fairness; // a look ahead, not a turn
+            const auto plan = ds41::plan_interleaved_prefill(
+                q, engine->max_prefill_chunk, pf_short_thresh, pf_max_short, &fairness, engine->prefill_order);
+            if (plan.empty() || plan[0].is_short) return {};
+            ensure_slice_ced();
+            const auto& r = engine->reqs.at(plan[0].request_id);
+            const int left = static_cast<int>(r.prompt.size()) - r.prefill_done;
+            const int rows = r.resume_first_chunk > 0 ? std::min(plan[0].chunk_tokens, r.resume_first_chunk)
+                                                      : plan[0].chunk_tokens;
+            return {rows, r.prefill_done == 0, rows == left, left - rows, slice_ced_active, slice_ced_exact_trim};
         }
         int longest = 0;
         bool first = false;
@@ -629,18 +655,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
         auto& r = it->second;
-        if (!r.cancelled && !r.faulted() && !r.exact_prefix_hit_pending_sample &&
-            r.prefill_done < static_cast<int32_t>(r.prompt.size())) {
+        if (prefill_waiting(r)) {
             pf_q.push_back({id, static_cast<int32_t>(r.prompt.size()) - r.prefill_done,
                             static_cast<int32_t>(r.prompt.size()), r.prefill_wait_turns++});
         }
     }
-    const int32_t pf_short_thresh = ds41::prefill_short_prompt_threshold(engine->batch_prefill_enabled);
-    const int32_t pf_max_short = engine->batch_prefill_enabled
-        ? static_cast<int32_t>(std::max<uint32_t>(16u, engine->cfg.max_slots))
-        : 4;
     auto pf_plan = ds41::plan_interleaved_prefill(
-        pf_q, engine->max_prefill_chunk, pf_short_thresh, pf_max_short, &engine->prefill_fairness);
+        pf_q, engine->max_prefill_chunk, pf_short_thresh, pf_max_short, &engine->prefill_fairness,
+        engine->prefill_order);
     for (const auto& sl : pf_plan) engine->reqs.at(sl.request_id).prefill_wait_turns = 0;
     const int pf_batch_cap = engine->tp4_runtime.has_dspark()
         ? std::min(2048, dspark_batch_tap_row_cap(engine))
@@ -857,7 +879,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         const double slack = dec_counts.newly_active > 0
             ? std::min(slack_ms(), double(slice.cfg.gap_ms))
             : slack_ms();
-        return psl::plan_cut(slice.cfg, slice.cost, layer, k, resident_decoders, slack);
+        // Shortest-first: every cut here also delays the prompts queued behind this one.
+        const bool queued = engine->prefill_order.srtf &&
+            std::any_of(engine->reqs.begin(), engine->reqs.end(), [&](const auto& kv) {
+                return kv.first != id && prefill_waiting(kv.second) &&
+                       static_cast<int>(kv.second.prompt.size()) - kv.second.prefill_done >= slice.cfg.min_rows;
+            });
+        return psl::plan_cut(slice.cfg, slice.cost, layer, k, resident_decoders, slack, queued);
     };
 
     if (slice.active() && !hold_prefill) {
@@ -962,7 +990,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             p32k_in.cdfp16_enabled        = ds41::prefill_p16l::env_w2_direct_mr_cdfp16();
             p32k_in.mode4_allowed         = p32k_mode4_allowed;
             p32k_in.batch_prefill_multi   = false;
-            p32k_in.other_prefill_queued  = (pf_q.size() > 1);
+            p32k_in.other_prefill_queued  = ds41::prefill_must_yield_after_chunk(
+                pf_q, sl.request_id, pf_short_thresh, engine->prefill_order);
             const ds41::paired_32k::Paired32kPlan p32k_plan = ds41::paired_32k::plan_paired_32k(p32k_in);
             const int pf_pp_ma1 = (p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens)
                 ? ExternalEngramStore::prefetch_split(p32k_plan.chunk0_tokens, false)
@@ -982,6 +1011,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int M1 = p32k_plan.chunk0_tokens;
                 const int M2 = p32k_plan.chunk1_tokens;
                 const int M_pair = M1 + M2;
+                // Two chunks ran while the others waited: count both towards their wait bound.
+                for (const auto& q : pf_q) {
+                    if (q.request_id != sl.request_id) ++engine->reqs.at(q.request_id).prefill_wait_turns;
+                }
 
                 std::vector<int32_t> slot_ids(static_cast<size_t>(M_pair), r.slot_id);
                 std::vector<int32_t> token_ids(static_cast<size_t>(M_pair));

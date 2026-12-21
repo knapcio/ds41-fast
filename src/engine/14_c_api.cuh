@@ -228,6 +228,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_XMODAL=%d\n", eng->prefix_xmodal_enabled ? 1 : 0);
             }
         }
+        if (cfg->rank == 0) {
+            std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SRTF=%d\n", eng->prefill_order.srtf ? 1 : 0);
+        }
         eng->end_early_enabled = ds41::parse_end_early_env();
         eng->early_publish_enabled = ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"));
         if (cfg->rank == 0) {

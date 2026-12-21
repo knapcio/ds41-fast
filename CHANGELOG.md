@@ -7,6 +7,7 @@
 ### Performance & Defaults
 
 - **Cached turns from 1,025 new tokens (`DS41_PREFIX_CLASS_MIN_M` `4096 → 1025`):** a conversation turn that adds 1,025 to 4,095 tokens continues from its checkpoint instead of replaying about 5.1K rows or more. On 4× DGX Spark with GLP, 22 of 22 cached runs matched a cold prefill, and time to first token fell by a median of 236.8 ms (at most 443.3 ms). `DS41_PREFIX_CLASS_MIN_M=0` restores the 4,096-row class.
+- **Shortest prompt first (`DS41_PREFILL_SRTF=1`, new, default on):** among prompts above 512 tokens, the one with the fewest tokens left is prefilled first, instead of one chunk each in turn. A prompt passed over for 24 turns gets the next chunk, so none starves. The chosen prompt keeps 32K pairing while others wait, and with a queue adaptive slicing cuts only as often as the 250 ms gap target requires. In the host scheduling model (not yet measured on hardware), four 128K prompts that arrive together get their first token after 7.8 / 22 / 39 s (first / mean / last) instead of 28 / 29 / 31 s: the first and the mean improve, **the last one gets slower**. Staggered 15.5K prompts keep the same schedule. `DS41_PREFILL_SRTF=0` restores round-robin. Outputs do not change, because chunk sizes and boundaries do not.
 
 ## v0.11.1 — 2026-12-21
 

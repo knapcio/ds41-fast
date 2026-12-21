@@ -57,6 +57,7 @@
 #include "ds41_profiled_budget.hpp"
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_scratch_arena.hpp"
+#include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_sync_opt.hpp"
 #include "ds41_vision_roce_bcast.hpp"
@@ -159,6 +160,7 @@ std::vector<Row> table() {
         {"DS41_PP_GLP", "1", kOn, [] { return b(ds41::glp::glp_pingpong_switch_snapshot()); }},
         {"DS41_NVME_KV", "0", kOptIn, [] { return b(ds41::nvme_kv::TierConfig::from_env().enabled); }},
         {"DS41_KV_VMM", "1", kOn, [] { return b(ds41::kv_vmm::Config::from_env().enabled); }},
+        {"DS41_PREFILL_SRTF", "1", kOn, [] { return b(ds41::PrefillOrder::from_env().srtf); }},
         {"DS41_PREFILL_SLICE", "1", kOn, [] { return b(ds41::prefill_slice::Config::from_env().enabled); }},
         {"DS41_PREFILL_SLICE_ADAPTIVE", "1", kOn, [] { return b(ds41::prefill_slice::Config::from_env().adaptive); }},
         {"DS41_STREAM_PACE", "1", kOn, {}, "front/src/pace.rs", "true // default enabled (DS41_PREFILL_SLICE_ADAPTIVE defaults to 1)"},

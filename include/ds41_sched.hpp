@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace ds41 {
@@ -200,6 +202,31 @@ struct PrefillFairness {
     int consecutive_short = 0;
 };
 
+// Order of the long prompts (rank 0 only; chunk sizes and boundaries never depend on it).
+//   srtf = false: longest wait first, i.e. round-robin over all waiting prompts.
+//   srtf = true:  shortest remaining prompt first. A prompt passed over for max_wait_turns planning
+//                 turns goes ahead of every shorter one for one chunk, longest wait first, so with Q
+//                 long prompts waiting each one gets a chunk within max_wait_turns + 4 * Q turns
+//                 (4: short prompts may take three turns out of four).
+// Ties: longer wait, then smaller request id.
+struct PrefillOrder {
+    // Below about 16 turns, eight 100K prompts fall back towards round-robin; without any bound
+    // their mean time to first token is only about 5% better (test_prefill_srtf_host's model).
+    static constexpr uint32_t kMaxWaitTurns = 24;
+    bool     srtf           = false;
+    uint32_t max_wait_turns = kMaxWaitTurns;
+
+    bool aged(const PrefillQueueItem& q) const noexcept { return srtf && q.wait_turns >= max_wait_turns; }
+
+    // DS41_PREFILL_SRTF: unset, empty or "1" -> on, anything else -> round-robin.
+    static PrefillOrder from_env() noexcept {
+        const char* e = std::getenv("DS41_PREFILL_SRTF");
+        PrefillOrder o;
+        o.srtf = !e || !*e || std::strcmp(e, "1") == 0;
+        return o;
+    }
+};
+
 struct PrefillSlicePlan {
     uint64_t request_id   = 0;
     int32_t  chunk_tokens = 0;
@@ -230,7 +257,8 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     int32_t fixed_long_chunk = 2048,
     int32_t short_thresh = 256,
     int32_t max_short_per_step = 4,
-    PrefillFairness* fairness = nullptr
+    PrefillFairness* fairness = nullptr,
+    PrefillOrder order = {}
 ) {
     std::vector<PrefillQueueItem> shorts, longs;
     for (const auto& q : queue) {
@@ -243,13 +271,18 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     };
     std::sort(shorts.begin(), shorts.end(), by_id);
     std::sort(longs.begin(), longs.end(), [&](const auto& a, const auto& b) {
+        if (order.srtf) {
+            const bool aged_a = order.aged(a), aged_b = order.aged(b);
+            if (aged_a != aged_b) return aged_a;
+            if (!aged_a && a.remaining_tokens != b.remaining_tokens) return a.remaining_tokens < b.remaining_tokens;
+        }
         if (a.wait_turns != b.wait_turns) return a.wait_turns > b.wait_turns;
         return by_id(a, b);
     });
 
     std::vector<PrefillSlicePlan> plan;
     // At least one fixed-size long slice every four contested turns.
-    // Oldest waiting slice wins even when newer requests have smaller IDs.
+    // Which long prompt gets it is PrefillOrder's decision; newer requests may have smaller IDs.
     if (fairness && longs.empty()) fairness->consecutive_short = 0;
     if (!shorts.empty() && max_short_per_step > 0 &&
         (!fairness || fairness->consecutive_short < PrefillFairness::kMaxShortTurns)) {
@@ -272,6 +305,23 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
         plan.push_back({longs[0].request_id, take, false});
     }
     return plan;
+}
+
+// Must the chosen long prompt `id` leave the next chunk boundary to other prompts? A paired 32K
+// prefill runs two chunks as one unit. Round-robin always switches. Shortest-first would pick the
+// same prompt again, except when a short prompt waits, `id` runs on its age alone, or another
+// prompt's wait bound expires at that boundary.
+inline bool prefill_must_yield_after_chunk(const std::vector<PrefillQueueItem>& queue, uint64_t id,
+                                           int32_t short_thresh, const PrefillOrder& order) noexcept {
+    for (const auto& q : queue) {
+        if (q.remaining_tokens <= 0) continue;
+        if (q.request_id == id) {
+            if (order.aged(q) && queue.size() > 1u) return true;
+            continue;
+        }
+        if (!order.srtf || q.total_tokens <= short_thresh || q.wait_turns + 1u >= order.max_wait_turns) return true;
+    }
+    return false;
 }
 
 struct RamVoteResult {
