@@ -251,7 +251,7 @@ public:
         // host_ctx_ is driven strictly by roce_host_op() (which calls roce_wake_all()
         // on every collective), so event-driven futex parking stays enabled by default on
         // safe topologies/versions unless SPARKNET_ROCE_HOST_WAKE disables it.
-        (void)apply_host_wake_policy(
+        const HostWakePolicy host_wake_policy = apply_host_wake_policy(
             DS41_SPARKNET_VERSION_NUMBER, cfg_.ring4 == 1, std::getenv("SPARKNET_ROCE_HOST_WAKE"),
             [](int enable) { roce_set_host_wake(enable); },
             [rank](const HostWakePolicy&) {
@@ -292,6 +292,9 @@ public:
             err_out = std::string("roce_mesh_start failed: ") + roce_mesh_error(mesh_);
             shutdown();
             return false;
+        }
+        if (host_wake_policy.forced_off_for_oversleep) {
+            roce_set_host_wake(0);
         }
         ring_mesh_.bind(mesh_, rank, ds41::comm::kRingSlotRxBytes);
 
@@ -340,6 +343,9 @@ public:
             err_out = std::string("host roce_ctx bringup failed: ") + roce_error(host_ctx_);
             shutdown();
             return false;
+        }
+        if (host_wake_policy.forced_off_for_oversleep) {
+            roce_set_host_wake(0);
         }
 
         host_seq_ = 0u;

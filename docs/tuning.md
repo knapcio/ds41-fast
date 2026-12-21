@@ -89,6 +89,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PP_P39E_ROUTER` | `1` | on | Four-row top-6 router blocks in the packed ping-pong encoder path |
 | `DS41_ENGRAM_GATE_PREFILL` | `1` | on | Faster Engram gate kernel in prefill |
 | `DS41_RING_WIDE_COPY` | `2` | on | Bulk byte AllGather copies (eight loads in flight, per-peer unpack) |
+| `DS41_PREFILL_CQSP64_ALL_CHUNKS` | `1` | on | All-chunks HalfRegQQ4 CQSP-64 encoder prefill |
 | `DS41_GLP_FUSED` | `1` | on | Fused GLP kernels (with a GLP vector) |
 | `DS41_PP_GLP` | `1` | on | Ping-pong prefill with a GLP vector |
 | `DS41_NVME_KV` | `0` | opt-in | Conversations on the local NVMe |
@@ -107,6 +108,12 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_DUAL_CONF_MAX_TEMP` | `0.70` | value | Optional upper temperature gate for `DS41_C1_DUAL_CONF_CUTOFF` (`0` = unrestricted) |
 | `DS41_C1_C2T_CALIB` | `0` | opt-in | 30-parameter C2T logistic calibrator for `T > 0` C1 renewal tree probabilities |
 | `DS41_PREFILL_SWA_BOUNDARY_AG` | `0` | opt-in | Boundary-only 128-row SWA KV AllGather in encoder CQSP-64 ping-pong prefill |
+| `DS41_PP_M1_P24B` | `0` | opt-in | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`) |
+| `DS41_C1_MOE_PDL_REDASYNC` | `0` | opt-in | Mid-K2 PDL + `red.async` C1 decode MoE W1/W3 to W2 overlap on `s_w2_` |
+| `DS41_DSPARK_MOE_M3_PDL` | `0` | opt-in | Single-stream Dual-PDL DSpark M3 MoE chain (`M <= 8`) |
+| `DS41_PREFILL_PAIRED_32K_W1W3` | `0` | opt-in | Paired 32K W1/W3 prefill across two adjacent 16K-class chunks |
+| `DS41_PF_SCRATCH` | `0` | opt-in | Typed 4-phase prefill scratch arena aliasing |
+| `DS41_HOST_WFET` | `0` | opt-in | ARM64 `FEAT_WFxT` (`WFET`) hardware-timed waits in host polling loops |
 | `DS41_TEST_FAULT_SEED` | `0` | test only | Injects a numerical fault |
 | `DS41_PREFIX_RESUME_UNSAFE_SHIFT` | `0` | test only | Wrong replay start; validation builds only |
 | `DS41_PREFIX_CLASS_MIN_M` | `0` | test only | Lowers the exactness class |
@@ -181,6 +188,9 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_INLINE_W2_SCALES` | `1` | Inline UE8M0 W2 scale descriptors in decode LPT MoE. Set `0` for legacy offset table. |
 | `DS41_C1_W1W3` | `1` | C1 small-M MoE W1/W3 specialization (`M <= 8`). Set `0` to disable. |
 | `DS41_C1_W2` | `1` | C1 small-M MoE W2 specialization (`M <= 8`). Set `0` to disable. |
+| `DS41_C1_MOE_PDL_REDASYNC` | `0` | Opt-in (`1`) mid-K2 PDL + per-expert `red.async.release.gpu` overlap between C1 decode MoE W1/W3 and W2 on `s_w2_` (keeps Shared-W2 on `s_aux_`; requires CUDA >= 12.3 and 3 CTAs/SM occupancy; strict `"1"` opt-in; folded into startup agreement). |
+| `DS41_DSPARK_MOE_M3_PDL` | `0` | Opt-in (`1`) single-stream Dual-PDL DSpark M3 MoE chain for `M <= 8` (`I_rank == I_shared == 576`, strict `"1"` opt-in; folded into startup agreement). |
+| `DS41_HOST_WFET` | `0` | Opt-in (`1`) ARM64 `FEAT_WFxT` (`WFET`) hardware-timed waits in host polling loops (`DS41_HOST_WFET_MASK`, default `1` = proxy only; `DS41_HOST_WFET_NS`, default `2000`; `DS41_HOST_WFET_SPIN_NS`, default `500000`). Timing only; falls back to spin when `HWCAP2_WFXT` is absent. |
 | `DS41_C1_GPU_PIPELINE` | `0` | C1 GPU-resident draft/verify pipeline (opt-in `1`). Off by default: a queued draft blocks the K5→K7 draft promotion, and on the measured TP4 configuration the host-orchestrated path was faster with identical output. |
 | `DS41_MHC_SIDE_STREAM` | `1` | Runs the deferred mHC projection (`DS41_MHC_BEHIND_AR=1`, default) on its own CUDA stream during decode, joined by event before the AllReduce epilogue. Same kernel, inputs and buffers, so output is bit-identical. `0` = off (projection runs inside the AllReduce window as before), `1` = attention projection forked after the q path and FFN projection at FFN entry, `2` = attention projection only (FFN stays in the MoE AllReduce window), `3` = attention projection forked at layer entry and FFN projection at FFN entry. Unset or empty means `1`; any other value turns it off, with a warning in the init log (which always prints the effective mode). If the stream or its events cannot be created, init logs a warning and falls back to `0`. Note: when `DS41_MHC_SHARDED=1` (default), `DS41_MHC_SIDE_STREAM=0` still creates and uses the side stream for the sharded attention projection; set `DS41_MHC_SHARDED=0` as well to disable all side-stream mHC work. Prefill keeps the single-stream order (`DS41_MHC_SIDE_STREAM_PREFILL=1` also enables it there, diagnostic only). No collective changes, so it is not part of the startup agreement and ranks may differ. While it is on, the P38A profiler's `mhc_inclusive`/`deferred` under-report (the projection starts before the AllReduce window); profile with `0` to measure the projection. |
 | `DS41_MHC_SIDE_STREAM_PRIO` | `high` | Side-stream priority (`s_mhc_`): `low` = least priority, anything else = greatest. Applies to both graph replay (when `DS41_GRAPH_NODE_PRIO=1`, default) and eager decode. |
@@ -253,7 +263,11 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_CED_P42D_FUSE_SHARED` | `1` | Fused shared-expert reduction in tiled Direct-MR CED W2. Set `0` to disable. |
 | `DS41_CED_W2_P24B_MIN_M` | `320` | Minimum CED token count for Direct-MR tiled W2 (`320..INT_MAX`). |
 | `DS41_PP_M1_P24B` | `0` | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`). Set `1` to opt in. |
-| `DS41_PP_W1W3_P43A` | `1` | Mix single-tile and multi-tile experts in W1/W3 prefill waves for `4096 <= M <= 16384` by default. Mixing at `3584 <= M < 4096` requires `DS41_PREFILL_MOE_TMA_W1W3=1` and `DS41_W1W3_P24D=1`. These overrides lower the TMA and P24D thresholds to `129` for all eligible prefills. Set `DS41_PP_W1W3_P43A=0` to disable mixing. |
+| `DS41_PP_W1W3_P43A` | `1` | Mix single-tile and multi-tile experts in W1/W3 prefill waves for `4096 <= M <= 32768` by default. Mixing at `3584 <= M < 4096` requires `DS41_PREFILL_MOE_TMA_W1W3=1` and `DS41_W1W3_P24D=1`. These overrides lower the TMA and P24D thresholds to `129` for all eligible prefills. Set `DS41_PP_W1W3_P43A=0` to disable mixing. |
+| `DS41_PREFILL_CQSP64_ALL_CHUNKS` | `1` | Enables HalfRegQQ4 CQSP-64 encoder prefill across all eligible chunks (requires prewarmed phys-cache; folded into startup agreement). Set `0` to restrict HalfRegQQ4 to the initial chunk. |
+| `DS41_W2_DECOUPLED_TX` | `0` | Opt-in (`1` early RX fence, `2` late RX fence before signal) decoupled stream-side W2 Direct-MR TX overlap in prefill (`DS41_P32K_W2_DECOUPLED_TX=0` disables it inside paired 32K only). |
+| `DS41_PREFILL_PAIRED_32K_W1W3` | `0` | Opt-in (`1`) paired 32K W1/W3 prefill across two adjacent 16K-class chunks so the 384 routed experts are read once per pair (cluster-agreed at boot and per step; ~169 MiB extra scratch per rank). |
+| `DS41_PF_SCRATCH` | `0` | Opt-in (`1`) typed 4-phase prefill scratch arena aliasing disjoint runtime scratch buffers (~992 MiB/rank saved at 16K; strict `"1"` opt-in; folded into startup agreement). |
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
 | `DS41_PREFILL_MHC_PIPE` | `1` | Read-ahead and FP64-light prefill mHC kernels (P21B). Same output bits. Set `0` for the previous kernels. |
 | `DS41_PP_P39E_ROUTER` | `1` | Four-row top-6 router blocks in the packed ping-pong encoder path. Same output bits. Set `0` for one row per block. |

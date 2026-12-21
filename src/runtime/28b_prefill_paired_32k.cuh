@@ -1405,7 +1405,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     h_starts, d_num_active_, 128, 4096,
                     d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_, h_ends);
-                if (!check_cuda(cudaGetLastError(), "p32k build tiles seq", err_out)) return false;
+                if (!check_cuda(cudaGetLastError(), "p32k build tiles seq", err_out)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
+                    return false;
+                }
                 const uint8_t* sh_fp8 = sh_act_fp8 + static_cast<size_t>(sh_tok_off) * I_sh;
                 const uint8_t* sh_sc  = sh_act_sc  + static_cast<size_t>(sh_tok_off) * (I_sh / 32);
                 const bool half_sh_inline = band_sh_inline && !sh_precomputed;

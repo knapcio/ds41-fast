@@ -692,7 +692,7 @@ fn parse_content_blocks_with_images(
     };
     let push_text = |blocks: &mut Vec<encoding1214::ContentBlock>, raw: &str| {
         let cleaned = clean(raw);
-        if !(strip_billing && cleaned.is_empty() && !raw.is_empty()) {
+        if !(strip_billing && cleaned.len() != raw.len() && cleaned.trim().is_empty()) {
             blocks.push(encoding1214::ContentBlock::Text(cleaned));
         }
     };

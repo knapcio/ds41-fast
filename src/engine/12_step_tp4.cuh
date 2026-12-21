@@ -1906,9 +1906,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             double tree_v2_planned_ms = 0.0;
             int64_t tree_v2_kv_delta_us = 0;
 
-            // Preserve the two-slot eviction budget unless a wider C1 tree is requested.
+            // Match the requested C1 fork budget so MAX_FORKS=1 does not evict a second parked prefix.
             const int32_t scratch_limit = c1_bayes_tree_active && use_gumbel_top8_step
-                ? std::max(2, engine->c1_tree_max_forks) : 2;
+                ? std::clamp<int32_t>(engine->c1_tree_max_forks, 1, kMaxWireForkBranches) : 2;
             int32_t free_fork_slots[kMaxWireForkBranches] = {-1, -1, -1, -1};
             int32_t num_free_fork_slots = 0;
             const bool can_try_spec_fork = [&]() -> bool {

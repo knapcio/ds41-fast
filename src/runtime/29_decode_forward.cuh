@@ -4138,6 +4138,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             return fail_after_kv_mutation();
         }
         // Commit seq_len only after full pair completes and syncs cleanly!
+        dspark_last_batch_m_ = 0;
         sync_dspark_slot_state(slot_ids[0]);
         if (positions[M_pair - 1] + 1 > kv_pool_.slot_seq_len(slot_ids[0])) {
             kv_pool_.set_slot_seq_len(slot_ids[0], positions[M_pair - 1] + 1);

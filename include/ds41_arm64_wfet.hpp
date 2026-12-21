@@ -5,7 +5,7 @@
 //
 // Replaces tight CPU `yield` spin-waits in host polling loops with hardware
 // clock-gated ARMv8.7 `WFET` waits (Wait For Event with Timeout) on aarch64
-// Linux hosts that advertise `HWCAP2_WFXT` (such as NVIDIA GB10 Grace cores).
+// Linux hosts that advertise `HWCAP2_WFXT` (such as NVIDIA GB10 ARM64 cores).
 //
 // Design invariants:
 //   - Strictly opt-in (`DS41_HOST_WFET=1`, default OFF = 0).

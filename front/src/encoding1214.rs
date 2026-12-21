@@ -274,7 +274,7 @@ fn is_system_reminder_only(text: &str) -> bool {
 
 /// Last message that starts a user turn. A mid-conversation system message does; a user message
 /// without real user text or top-level images (only tool results, optionally accompanied by
-/// blank text or `<system-reminder>...</system-reminder>` blocks) does not.
+/// `<system-reminder>...</system-reminder>` blocks) does not.
 fn last_user_index(messages: &[ChatMessage]) -> Option<usize> {
     messages.iter().enumerate().rposition(|(i, m)| match m.role.as_str() {
         "system" => i > 0,
@@ -285,7 +285,7 @@ fn last_user_index(messages: &[ChatMessage]) -> Option<usize> {
             let has_tool_result = m.blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. }));
             m.blocks.iter().any(|b| match b {
                 ContentBlock::Image(_) => true,
-                ContentBlock::Text(t) => !(has_tool_result && is_system_reminder_only(t)),
+                ContentBlock::Text(t) => !(has_tool_result && !t.trim().is_empty() && is_system_reminder_only(t)),
                 _ => false,
             })
         }
@@ -301,8 +301,8 @@ fn last_user_index(messages: &[ChatMessage]) -> Option<usize> {
 /// - The official encoder ends a conversation that stops at an assistant message, a reminder, or
 ///   the leading system message without a generation header. The header is appended here because
 ///   the server always generates a new turn.
-/// - A `user` message containing tool results whose accompanying text blocks are exclusively blank
-///   or balanced `<system-reminder>...</system-reminder>` blocks (as injected by Claude Code) does
+/// - A `user` message containing tool results whose accompanying text blocks are exclusively
+///   balanced `<system-reminder>...</system-reminder>` blocks (as injected by Claude Code) does
 ///   not advance `last_user_index`, preserving active tool-loop reasoning and KV prefix continuity.
 ///
 /// `messages` must have gone through [`normalize_messages`].
@@ -525,8 +525,25 @@ mod tests {
             blocks: vec![ContentBlock::Text("ok".to_string())],
         };
 
-        // Tool result + trailing reminder(s) + blank text does not advance past index 0.
+        // Tool result + trailing reminder(s) does not advance past index 0.
         let msgs = vec![
+            user_msg(vec![ContentBlock::Text("start".to_string())]),
+            asst_msg(),
+            user_msg(vec![
+                tr(),
+                ContentBlock::Text("<system-reminder>Keep going.</system-reminder>".to_string()),
+            ]),
+        ];
+        assert_eq!(last_user_index(&msgs), Some(0));
+
+        // Blank or whitespace-only user text after tool_result DOES start a new user turn.
+        let blank_after_tool = vec![
+            user_msg(vec![ContentBlock::Text("start".to_string())]),
+            asst_msg(),
+            user_msg(vec![tr(), ContentBlock::Text("".to_string())]),
+        ];
+        assert_eq!(last_user_index(&blank_after_tool), Some(2));
+        let ws_after_tool = vec![
             user_msg(vec![ContentBlock::Text("start".to_string())]),
             asst_msg(),
             user_msg(vec![
@@ -535,7 +552,7 @@ mod tests {
                 ContentBlock::Text("<system-reminder>Keep going.</system-reminder>".to_string()),
             ]),
         ];
-        assert_eq!(last_user_index(&msgs), Some(0));
+        assert_eq!(last_user_index(&ws_after_tool), Some(2));
 
         // Image nested inside tool_result + trailing reminder does not advance past index 0.
         let nested_img = vec![

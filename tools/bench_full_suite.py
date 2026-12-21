@@ -1369,7 +1369,10 @@ def _wait_stable_idle_metrics(
     last_slots = -1
     last_queue = 0
     while True:
-        m = client.get_metrics()
+        try:
+            m = client.get_metrics()
+        except Exception:
+            m = {}
         if "ds41_active_slots" in m:
             last_slots = int(round(m["ds41_active_slots"]))
             has_q = "ds41_queue_depth" in m
@@ -1402,7 +1405,10 @@ def run_hard_abort_storm_gate(
     prompt_tokens = max(256, int(prompt_tokens))
     recovery_c = max(1, int(recovery_c))
 
-    metrics_before = client.get_metrics()
+    try:
+        metrics_before = client.get_metrics()
+    except Exception:
+        metrics_before = {}
     has_slots_before = "ds41_active_slots" in metrics_before
     slots_before = int(round(metrics_before["ds41_active_slots"])) if has_slots_before else -1
 
@@ -1697,7 +1703,10 @@ def run_qualification_suite(
     }
 
     # Gate 2c: Mid-Stream Client Disconnect / Slot Cleanup
-    metrics_before = client.get_metrics()
+    try:
+        metrics_before = client.get_metrics()
+    except Exception:
+        metrics_before = {}
     has_slots_before = "ds41_active_slots" in metrics_before
     slots_before = int(round(metrics_before["ds41_active_slots"])) if has_slots_before else -1
     aborted_ok, chunks_before_abort, abort_msg = client.abort_mid_stream(

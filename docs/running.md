@@ -261,9 +261,9 @@ The 4,096-row minimum is a precaution. It was set after a 4,077-row continuation
 | Chunk rows | What changes |
 | ---: | :--- |
 | 1,025 | Sequence-parallel prefill instead of the small-batch kernels (outputs differ) |
-| 3,584 | Ping-pong Mode 1 |
 | 4,096 | W1/W3 MoE GEMM (P24D/P43A), packed MoE AllGather, FFN norm fused into the router (P43B) |
 | 4,609 | W2 band count; end of the compact queues |
+| 7,168 | Ping-pong Mode 1 |
 | 8,192 / 8,193 | GEMM row split; ping-pong Mode 4. Above about 8,192 rows, each rank's quarter of a half batch exceeds 1,024 rows and dense GEMMs use cuBLASLt |
 | 9,729 | W2 band count |
 | 12,000 | P24D warp-specialized variant |
@@ -290,6 +290,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | :--- | :--- |
 | `developer` role | Same as `system` at that position |
 | `tool_choice: "none"` | Tools are left out. Reasoning of earlier turns is then dropped, as for any request without tools |
+| `user` message with tool results and `<system-reminder>` text only | Treated as a tool-loop continuation rather than a new user turn, so active reasoning and KV prefix continuity are preserved even when tools are omitted; blank text or any non-reminder user text still starts a new user turn |
 | `tool_choice` `required` / `any` / a named tool | One instruction line after the tool schemas; a named tool also hides the other schemas. This guides the model and is not enforced |
 | Conversation ends with an assistant message (or holds only a system message) | A new assistant turn is opened after it. To continue the message instead, set `"wo_eos": true` on it (OpenAI endpoint) |
 | OpenAI `response_format` at the top level | Ignored. The official format takes `response_format` as a field of a system message, which is supported |
