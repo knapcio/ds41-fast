@@ -26,12 +26,17 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         cfg->rank >= cfg->world_size) {
         return DS41_ERR_INVALID_ARG;
     }
-    if (!ds41::tp::runtime_supports_world(static_cast<int>(cfg->world_size))) {
+    const bool tp3_opt_in = ds41::tp::parse_enable_tp3(std::getenv(ds41::tp::kEnableTp3Env));
+    if (!ds41::tp::runtime_supports_world(static_cast<int>(cfg->world_size), tp3_opt_in)) {
         std::fprintf(stderr,
-                     "[ds41_engine] rank=%u world_size=%u is not supported by this build: the attention, MoE and "
-                     "prefill kernels still assume TP4 shard geometry\n",
-                     cfg->rank, cfg->world_size);
+                     "[ds41_engine] rank=%u world_size=%u is experimental and off by default: it has not passed a "
+                     "3-node smoke test yet. Set %s=1 on every rank to try it\n",
+                     cfg->rank, cfg->world_size, ds41::tp::kEnableTp3Env);
         return DS41_ERR_INVALID_ARG;
+    }
+    if (cfg->world_size == 3u) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u EXPERIMENTAL world_size=3 enabled by %s=1\n",
+                     cfg->rank, ds41::tp::kEnableTp3Env);
     }
     if (cfg->reserved_flags[0] != 0u || cfg->reserved_flags[1] != 0u) {
         std::fprintf(stderr, "[ds41_engine] rank=%u invalid non-zero reserved_flags bytes\n", cfg->rank);
@@ -640,7 +645,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
 
             if (eng->num_bound_layers == ds41::kNumLayers) {
-                eng->engine_name = "ds41-fast-sm121a-v0.6-tp4";
+                eng->engine_name = cfg->world_size == 3u ? "ds41-fast-sm121a-v0.6-tp3" : "ds41-fast-sm121a-v0.6-tp4";
             } else {
                 eng->engine_name = "ds41-fast-sm121a-v0.6-bringup";
             }
