@@ -1501,7 +1501,7 @@ inline void launch_prefill_moe_w1w3_p24d(
     }
 }
 
-inline void launch_prefill_moe_w1w3_p24d_4way(
+inline cudaError_t launch_prefill_moe_w1w3_p24d_4way(
     const ds41::paired_32k::AgSplit4& ag4,
     const int32_t* expert_rows,
     const float*   pair_rw,
@@ -1543,10 +1543,12 @@ inline void launch_prefill_moe_w1w3_p24d_4way(
                          : p43a ? p43a_sized_blocks(M, limit)
                                 : p41h::sized_main_blocks(M, n_tiles, limit);
     auto* witems = static_cast<P24dWorkItem*>(d_work_items_buf);
+    cudaError_t lerr = cudaSuccess;
     if (!work_ready) {
         rt_p24d_build_work_96_kernel<<<1, ds41::kNumRoutedExperts, 0, stream>>>(
             expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
             sized, -1, nullptr, nullptr, nullptr, group, p43a);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     }
 
     const bool use_stack = w1w3_stack_valid && ((I_rank % 96) == 0);
@@ -1559,11 +1561,11 @@ inline void launch_prefill_moe_w1w3_p24d_4way(
     const auto* tm3_dev = static_cast<const CUtensorMap*>(d_w3_tmaps);
 
     if (sized) {
-        auto launch_tail = [&](auto rows, auto stack) {
+        auto launch_tail = [&](auto rows, auto stack) -> cudaError_t {
             constexpr int R = decltype(rows)::value;
             const int stride = p37b::tail_stride(n_tiles);
             const int blocks = p37b::ced_grid_blocks(M, n_tiles, R, -1, stride - 1);
-            if (!blocks) return;
+            if (!blocks) return cudaSuccess;
             const auto* base = witems + work_cap - (R / 32) * stride;
             rt_prefill_moe_w1w3_p24d_384t_kernel<decltype(stack)::value, R, true>
                 <<<blocks, 384, sizeof(Smem384<R>), stream>>>(
@@ -1571,13 +1573,15 @@ inline void launch_prefill_moe_w1w3_p24d_4way(
                     tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
                     act_fp8, act_scale, H, I_rank, base + 1, &base->m_off,
                     ag4.ptr[1], ag4.off[0], ag4.stride, ag4);
+            return cudaGetLastError();
         };
-        auto tails = [&](auto stack) {
-            launch_tail(std::integral_constant<int, 32>{}, stack);
-            launch_tail(std::integral_constant<int, 64>{}, stack);
+        auto tails = [&](auto stack) -> cudaError_t {
+            cudaError_t terr = launch_tail(std::integral_constant<int, 32>{}, stack);
+            if (terr != cudaSuccess) return terr;
+            return launch_tail(std::integral_constant<int, 64>{}, stack);
         };
-        if (use_stack) tails(std::true_type{});
-        else tails(std::false_type{});
+        lerr = use_stack ? tails(std::true_type{}) : tails(std::false_type{});
+        if (lerr != cudaSuccess) return lerr;
     }
     const int ws_mode = (ws_mode_override == -2) ? env_w1w3_p24d_ws_mode() : ws_mode_override;
     const bool use_ws = should_use_ws_variant(M, ws_mode);
@@ -1613,6 +1617,7 @@ inline void launch_prefill_moe_w1w3_p24d_4way(
                 ag4.ptr[1], ag4.off[0], ag4.stride, ag4);
         }
     }
+    return cudaGetLastError();
 }
 
 #endif // __CUDACC__

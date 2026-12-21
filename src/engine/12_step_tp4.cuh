@@ -4628,9 +4628,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 pending_finish_fork_cmd = fc;
                 has_pending_finish_fork = true;
-                if (!exec_finish_fork_locked(engine, fc, "rank0")) {
-                    return DS41_ERR_INTERNAL;
-                }
                 if (!sib_commit_full && win_fi >= 0) {
                     // Request hit EOS/max_tokens right on `alt_tok` (before consuming bonus token):
                     // truncate src_slot back to `base_pos + fork_depths[win_fi] + 1` cleanly.
@@ -4658,15 +4655,32 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         if (rq.exact_prefix_hit_pending_sample) any_exact_hit_left = true;
                         if (rq.prefill_done < static_cast<int32_t>(rq.prompt.size())) any_prefill_left = true;
                     }
-                    bool any_dspark_sync_commit = false;
-                    if (engine->tp4_runtime.has_dspark() && !ds41::dspark_p17f::env_dspark_fast_p17f()) {
+                    // Broadcast before local execution whenever a DSpark window commit (fork win or
+                    // truncate batch) will execute synchronously instead of deferring to draft prologue.
+                    int fork_dspark_rows = 0;
+                    if (has_pending_finish_fork && engine->tp4_runtime.has_dspark() &&
+                        pending_finish_fork_cmd.winner_idx >= 0 &&
+                        pending_finish_fork_cmd.winner_idx < pending_finish_fork_cmd.num_forks) {
+                        const int w_idx = pending_finish_fork_cmd.winner_idx;
+                        fork_dspark_rows = pending_finish_fork_cmd.j_star[w_idx] + 1;
+                        if (pending_finish_fork_cmd.sib_batch_row[w_idx] >= 0) {
+                            fork_dspark_rows += pending_finish_fork_cmd.win_fork_kv_len;
+                        }
+                    }
+                    int trunc_dspark_rows = 0;
+                    if (engine->tp4_runtime.has_dspark()) {
                         for (const auto& item : trunc_items) {
                             if (item.batch_start_row >= 0 && item.base_pos >= 0 && item.new_len > item.base_pos) {
-                                any_dspark_sync_commit = true;
-                                break;
+                                trunc_dspark_rows += (item.new_len - item.base_pos);
                             }
                         }
                     }
+                    const bool fork_sync_commit =
+                        fork_dspark_rows > 0 && !engine->tp4_runtime.can_defer_dspark_window_commit(fork_dspark_rows);
+                    const bool trunc_sync_commit =
+                        trunc_dspark_rows > 0 && !engine->tp4_runtime.can_defer_dspark_window_commit(trunc_dspark_rows);
+                    const bool both_commits_flush = (fork_dspark_rows > 0 && trunc_dspark_rows > 0);
+                    const bool any_dspark_sync_commit = fork_sync_commit || trunc_sync_commit || both_commits_flush;
                     const bool can_defer_trunc = !any_dspark_sync_commit &&
                         ds41::ctrl::should_defer_truncate_broadcast(
                             engine->ctrl_coalesce_trunc_enabled,
@@ -4693,6 +4707,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                         if (dp) dp->ctrl_bcast_ms += StepProfileStats::ms_since(tb);
                     }
+                }
+            }
+            if (has_pending_finish_fork) {
+                if (!exec_finish_fork_locked(engine, pending_finish_fork_cmd, "rank0")) {
+                    return DS41_ERR_INTERNAL;
                 }
             }
             if (!trunc_items.empty()) {

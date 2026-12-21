@@ -1630,6 +1630,7 @@ public:
     // Gathers `d_batch_taps_[batch_rows[i]]`, runs `main_proj` + `main_norm` ONCE on `count` rows,
     // then for each MTP layer `m in 0..num_layers-1` computes `act_quant(RoPE(kv_norm(wkv_m(main_x)), pos))`
     // and scatters into `d_dspark_win_kv_[m][slot_ids[i], positions[i] % 128]`.
+    bool can_defer_dspark_window_commit(int count) const noexcept;
     bool commit_dspark_window_from_batch(
         const int32_t* slot_ids,
         const int32_t* batch_rows,

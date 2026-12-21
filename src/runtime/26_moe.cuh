@@ -409,8 +409,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 ds41::decode_fused::decode_pdl_enabled(M),
                 ds41::decode_fused::decode_tide_enabled())) {
             // Z2B writes the same shared output and joins through ev_shared_done_.
+            return cudaGetLastError();
         } else if (p12_sh_w2_ok) {
-            ds41::decode_fused::launch_shared_w2_p12(
+            return ds41::decode_fused::launch_shared_w2_p12(
                 d_shared_act_fp8_, d_shared_act_sc_,
                 lw.shared_w2.weight, lw.shared_w2.scale,
                 d_shared_out_, M, H, I_shared, 0, lw.shared_w2.cols, sh_stream);
@@ -418,11 +419,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                        M, H, I_shared, 0, 0, sh_stream,
                                        1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels);
+            return cudaGetLastError();
         }
     };
 
     // Helper: Launch Shared Expert on any stream using zero-alias scratch (never clobbers d_act_fp8_!)
-    auto launch_shared_expert_on = [&](cudaStream_t sh_stream) {
+    auto launch_shared_expert_on = [&](cudaStream_t sh_stream) -> cudaError_t {
+        cudaError_t serr = cudaSuccess;
         const bool can_fuse_sh_dec = can_fuse_sh_dec_outer;
         if (can_fuse_sh_dec) {
             const bool p12_sh_w1w3_ok =
@@ -430,12 +433,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 (M <= ds41::decode_fused::kSharedW1W3P12MaxM) && ((H % 512) == 0) &&
                 (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr);
             if (p12_sh_w1w3_ok) {
-                ds41::decode_fused::launch_shared_w1w3_swiglu_quant_p12(
+                serr = ds41::decode_fused::launch_shared_w1w3_swiglu_quant_p12(
                     d_act_fp8_, d_act_scale_,
                     lw.shared_w1.weight, lw.shared_w1.scale,
                     lw.shared_w3.weight, lw.shared_w3.scale,
                     d_sh_p12_scratch_, d_sh_p12_ctr_,
                     d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, sh_stream);
+                if (serr != cudaSuccess) return serr;
             } else if (M <= 16) {
                 rt_shared_w1w3_swiglu_quant_decode_kernel<1><<<dim3((I_shared + 31) / 32, 1), 128, 0, sh_stream>>>(
                     d_act_fp8_, d_act_scale_,
@@ -449,7 +453,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     lw.shared_w3.weight, lw.shared_w3.scale,
                     d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
             }
-            launch_shared_w2_only_on(sh_stream);
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
+            return launch_shared_w2_only_on(sh_stream);
         } else if ((I_shared & 63) == 0 && (H & 63) == 0 &&
                    ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
                    ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u)) {
@@ -483,19 +488,25 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     lw.shared_w3.weight, lw.shared_w3.scale,
                     d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
             }
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                        M, H, I_shared, 0, 0, sh_stream,
                                        1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels);
+            return cudaGetLastError();
         } else {
             launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w1, d_shared_gate_, false,
                                        M, I_shared, H, 0, 0, sh_stream);
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w3, d_shared_up_, false,
                                        M, I_shared, H, 0, 0, sh_stream);
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             const int tot_s = M * I_shared;
             rt_shared_swiglu_clamp_bf16_kernel<<<(tot_s + 255) / 256, 256, 0, sh_stream>>>(
                 d_shared_gate_, d_shared_up_, d_shared_act_, tot_s);
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             launch_linear_fp8(d_shared_act_, d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                               M, H, I_shared, 0, 0, sh_stream);
+            return cudaGetLastError();
         }
     };
 
@@ -503,9 +514,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (!check_cuda(cudaEventRecord(ev_moe_in_ready_, stream_), "record shared input", err_out) ||
             !check_cuda(cudaStreamWaitEvent(s_aux_, ev_moe_in_ready_, 0), "wait shared input", err_out)) return false;
         aux_stream_used_ = true;
-        if (w2_only) launch_shared_w2_only_on(s_aux_);
-        else launch_shared_expert_on(s_aux_);
-        if (!check_cuda(cudaGetLastError(), "launch shared async", err_out)) return false;
+        const cudaError_t serr = w2_only ? launch_shared_w2_only_on(s_aux_) : launch_shared_expert_on(s_aux_);
+        if (!check_cuda(serr, "launch shared async", err_out)) return false;
         return check_cuda(cudaEventRecord(ev_shared_done_, s_aux_), "record shared W2", err_out);
     };
 
@@ -515,7 +525,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (wide_sh) {
             return check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait shared W2", err_out);
         }
-        if (run_shared) launch_shared_expert_on(stream_);
+        if (run_shared) {
+            return check_cuda(launch_shared_expert_on(stream_), "launch shared expert", err_out);
+        }
         return true;
     };
 

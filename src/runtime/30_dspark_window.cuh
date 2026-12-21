@@ -516,6 +516,15 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
     return check_cuda(cudaGetLastError(), "seed_dspark_window_prologue_graphed", err_out);
 }
 
+bool Ds41Tp4Runtime::can_defer_dspark_window_commit(int count) const noexcept {
+    return count > 0 &&
+           ds41::dspark_p17f::env_dspark_fast_p17f() &&
+           count <= kSwaWindow &&
+           ds41::dspark_p17f::select_commit_bucket(count) > 0 &&
+           d_dspark_meta_slab_ != nullptr &&
+           h_dspark_meta_slab_ != nullptr;
+}
+
 bool Ds41Tp4Runtime::commit_dspark_window_from_batch(
     const int32_t* slot_ids,
     const int32_t* batch_rows,
@@ -565,12 +574,7 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch(
     // Pass 17F.2: Defer commit into the next DSpark full CUDA Graph prologue (ZERO ungraphed launches!).
     // Safety: automatically flushed before any intervening `forward_tokens` / `checkpoint_slot_state` /
     // `restore_slot_state` / `flush_pending_dspark_seed`, and slot-predicated on reset/truncate.
-    if (defer_to_draft_prologue &&
-        ds41::dspark_p17f::env_dspark_fast_p17f() &&
-        count <= kSwaWindow &&
-        ds41::dspark_p17f::select_commit_bucket(count) > 0 &&
-        d_dspark_meta_slab_ != nullptr &&
-        h_dspark_meta_slab_ != nullptr) {
+    if (defer_to_draft_prologue && can_defer_dspark_window_commit(count)) {
         for (int i = 0; i < count; ++i) {
             pending_batch_win_slots_[static_cast<size_t>(i)] = slot_ids[i];
             pending_batch_win_rows_[static_cast<size_t>(i)]  = batch_rows[i];
