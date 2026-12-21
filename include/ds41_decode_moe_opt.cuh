@@ -14,13 +14,15 @@
 //   - 100% strict batch-invariance (M=1 vs M=6 vs M=48 token-identical bits).
 //   - 100% CUDA-Graph capture safe (self-resetting ticket buffers, dynamic
 //     `*d_num_active` persistent work-stealing, zero host syncs).
-//   - Supports BOTH `I_rank = 576` (DeepSeek-V4.1-Flash-1214 TP4) and
-//     `I_rank = 512`, and BOTH hybrid `DTYPE_SCALE_HYB` (1-bit/2-bit/raw)
+//   - Supports `I_rank = 576` (DeepSeek-V4.1-Flash-1214 TP4), `I_rank = 768`
+//     (world_size 3, geometry in ds41_moe_w2_geom.hpp, not yet measured on GB10)
+//     and `I_rank = 512`, and BOTH hybrid `DTYPE_SCALE_HYB` (1-bit/2-bit/raw)
 //     and uncompressed `F8_E8M0` (`s*_offs == nullptr`).
 // ============================================================================
 
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
+#include "ds41_moe_w2_geom.hpp"
 #include "ds41_pack.h"
 
 #include <cuda_bf16.h>
@@ -298,6 +300,22 @@ __device__ __forceinline__ void decode_row_scales_k(
             w4 = static_cast<uint32_t>(__ldg(p + 16)) | (static_cast<uint32_t>(__ldg(p + 17)) << 8) | 0x7F7F0000u;
         }
     }
+}
+
+// Same decoding for 24-block rows (I_rank = 768), six words. Rows past N read as scale 1.
+__device__ __forceinline__ void decode_row_scales_24(
+    const uint8_t* s2_e, const uint32_t* o2_e, int gn, int N, uint32_t (&w)[6]
+) {
+    if (gn >= N) {
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) w[i] = 0x7F7F7F7Fu;
+        return;
+    }
+    const uint8_t* sp = (o2_e != nullptr) ? (s2_e + __ldg(o2_e + gn)) : (s2_e + static_cast<size_t>(gn) * 24u);
+    const uint8_t mode = (o2_e != nullptr) ? __ldg(sp) : static_cast<uint8_t>(255u);
+    const uint8_t base = (mode == 1u || mode == 2u) ? __ldg(sp + 1) : static_cast<uint8_t>(0u);
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) w[i] = read_4sc_hoisted(sp, mode, base, i * 4, 24);
 }
 
 } // namespace detail
@@ -1549,7 +1567,7 @@ void rt_moe_prefill_w1w3_p15m_m32_kernel(
 }
 
 // ============================================================================
-// 2. Decode W2 (K == 576 or K == 512): Software-Pipelined Contiguous Burst
+// 2. Decode W2 (K == 576, K == 768 or K == 512): Software-Pipelined Contiguous Burst
 //    + Dynamic m_sub_act Skip + PTX byte_id + Bank-Free 16B-Aligned Epilogue
 //    + Fused Ticket-Ordered In-Place Canonical Combine (`FUSE_COMBINE = true`)!
 //
@@ -1560,7 +1578,7 @@ void rt_moe_prefill_w1w3_p15m_m32_kernel(
 //        40 combine launches/step, with 0-ULP bit-exact parity!
 // ============================================================================
 template <int K_DIM, int M_SUB, int N_LOOPS, bool FUSE_COMBINE, bool USE_PDL = false, bool HALF_M = false>
-__global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3))
+__global__ __launch_bounds__(128, (K_DIM == 768 ? (HALF_M ? 4 : (M_SUB == 1 ? 3 : 2)) : (M_SUB == 1 ? 4 : 3)))
 void rt_moe_decode_w2_fast_p13c_kernel(
     const uint8_t* __restrict__ act_fp8,       // [M*6, K_DIM]
     const uint8_t* __restrict__ act_scale,     // [M*6, K_DIM/32]
@@ -1581,19 +1599,21 @@ void rt_moe_decode_w2_fast_p13c_kernel(
     uint32_t*      __restrict__ w2_arrive_ctr    = nullptr  // Pass 15M: self-resetting grid arrive counter
 ) {
     using namespace detail;
-    static_assert(K_DIM == 512 || K_DIM == 576);
+    static_assert(K_DIM == 512 || K_DIM == 576 || K_DIM == 768);
     static_assert(M_SUB == 1 || M_SUB == 2);
     static_assert(!HALF_M || M_SUB == 1);
     static_assert(N_LOOPS == 1 || N_LOOPS == 2 || N_LOOPS == 4);
+    using W2Geom = ds41::moe_w2::Geom<K_DIM>;
     constexpr int M_TILE       = HALF_M ? 8 : (M_SUB * 16);
     constexpr int N_CTA        = N_LOOPS * 32;
-    constexpr int K_BLKS       = K_DIM >> 5;           // 16 or 18
-    constexpr int U4_ROW       = K_DIM >> 4;           // 32 or 36
-    constexpr int SM_A_STRIDE  = (K_DIM == 512) ? 32 : 40;
-    constexpr int SM_B_STRIDE  = K_BLKS + 1;           // 17 or 19 (0 bank conflicts!)
-    constexpr int BURST_U4     = 32 * K_BLKS;          // 512 (4x128) or 576 (4.5x128)
-    constexpr int BURST_ITERS  = (BURST_U4 + 127) / 128; // 4 or 5
-    constexpr int W2_ROW_BYTES = K_DIM >> 1;           // 256 or 288
+    constexpr int K_BLKS       = W2Geom::kBlks;        // 16, 18 or 24
+    constexpr int U4_ROW       = K_DIM >> 4;           // 32, 36 or 48
+    constexpr int SF_WORDS     = W2Geom::kSfWords;     // 5, or 6 for 24 blocks
+    constexpr int SM_A_STRIDE  = W2Geom::kAStride;     // 32, 40 or 48
+    constexpr int SM_B_STRIDE  = W2Geom::kBStride;     // 17, 19 or 25 (0 bank conflicts!)
+    constexpr int BURST_U4     = W2Geom::kBurstU4;     // 512 (4x128), 576 (4.5x128) or 768 (6x128)
+    constexpr int BURST_ITERS  = W2Geom::kBurstIters;  // 4, 5 or 6
+    constexpr int W2_ROW_BYTES = K_DIM >> 1;           // 256, 288 or 384
 
     // Pre-fetch router metadata (already written BEFORE W1W3/shared_w2!) so PDL
     // overlaps cold DRAM W2 scale + tile-0 weight fetch with predecessor tail wave!
@@ -1637,15 +1657,18 @@ void rt_moe_decode_w2_fast_p13c_kernel(
     const uint64_t el = evict_last_pol();
 
     __shared__ __align__(16) uint4    smA[M_TILE][SM_A_STRIDE];
-    __shared__ __align__(16) uint32_t smSFA[M_TILE][5];
+    __shared__ __align__(16) uint32_t smSFA[M_TILE][SF_WORDS];
     __shared__ __align__(16) union {
         uint4 smB[32][SM_B_STRIDE];
         float smOut[HALF_M ? 8 : 16][36]; // 16B-aligned stride 36 -> 0 bank conflicts!
     } smb;
-    __shared__               uint32_t smSFB[N_CTA][5];
+    __shared__               uint32_t smSFB[N_CTA][SF_WORDS];
     __shared__               int32_t  sm_tok[M_TILE];
     __shared__               uint8_t  sm_slot[M_TILE];
     __shared__               int32_t  sm_task;
+    // The host tests check residency with this formula, so it has to match the arrays above.
+    static_assert(sizeof(smA) + sizeof(smSFA) + sizeof(smb) + sizeof(smSFB) + sizeof(sm_tok) + sizeof(sm_slot) +
+                  sizeof(sm_task) == static_cast<size_t>(W2Geom::smem_bytes(M_TILE, N_CTA)));
 
     const int col_w    = warp_id * 8 + g;
     const int local_c0 = warp_id * 8 + t * 2;
@@ -1695,9 +1718,16 @@ void rt_moe_decode_w2_fast_p13c_kernel(
         const uint32_t* o2_e = s2_offs ? s2_offs[e] : nullptr;
 
         if (tid < N_CTA) {
-            uint32_t w0, w1, w2, w3, w4;
-            decode_row_scales_k<K_BLKS>(s2_e, o2_e, n_cta_base + tid, N, w0, w1, w2, w3, w4);
-            smSFB[tid][0] = w0; smSFB[tid][1] = w1; smSFB[tid][2] = w2; smSFB[tid][3] = w3; smSFB[tid][4] = w4;
+            if constexpr (K_BLKS == 24) {
+                uint32_t w[6];
+                decode_row_scales_24(s2_e, o2_e, n_cta_base + tid, N, w);
+                #pragma unroll
+                for (int i = 0; i < 6; ++i) smSFB[tid][i] = w[i];
+            } else {
+                uint32_t w0, w1, w2, w3, w4;
+                decode_row_scales_k<K_BLKS>(s2_e, o2_e, n_cta_base + tid, N, w0, w1, w2, w3, w4);
+                smSFB[tid][0] = w0; smSFB[tid][1] = w1; smSFB[tid][2] = w2; smSFB[tid][3] = w3; smSFB[tid][4] = w4;
+            }
         }
 
         const int num_nl = min(N_LOOPS, (N - n_cta_base + 31) >> 5);
@@ -1723,7 +1753,7 @@ void rt_moe_decode_w2_fast_p13c_kernel(
                 for (int it = 0; it < BURST_ITERS; ++it) {
                     const int u = it * 128 + tid;
                     if (K_DIM == 512 || it < 4 || u < BURST_U4) {
-                        const int r = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                        const int r = W2Geom::burst_row(u);
                         wreg[it] = (full32 || (n_tile + r < N))
                             ? ld_u4_l1na_pol(w2_tile_u4 + u, w_pol)
                             : make_uint4(0u, 0u, 0u, 0u);
@@ -1735,7 +1765,7 @@ void rt_moe_decode_w2_fast_p13c_kernel(
                 for (int it = 0; it < BURST_ITERS; ++it) {
                     const int u = it * 128 + tid;
                     if (K_DIM == 512 || it < 4 || u < BURST_U4) {
-                        const int r  = (K_DIM == 512) ? (u >> 4) : ((u * 3641) >> 16);
+                        const int r  = W2Geom::burst_row(u);
                         const int kb = u - r * K_BLKS;
                         smb.smB[r][kb] = wreg[it];
                     }
@@ -1779,6 +1809,9 @@ void rt_moe_decode_w2_fast_p13c_kernel(
                     if constexpr (K_BLKS == 18) {
                         smSFA[tid][4] = static_cast<uint32_t>(__ldg(sp + 16))
                                       | (static_cast<uint32_t>(__ldg(sp + 17)) << 8) | 0x7F7F0000u;
+                    } else if constexpr (K_BLKS == 24) {
+                        smSFA[tid][4] = load_u32_unaligned(sp + 16);
+                        smSFA[tid][5] = load_u32_unaligned(sp + 20);
                     } else {
                         smSFA[tid][4] = 0x7F7F7F7Fu;
                     }
@@ -1786,13 +1819,14 @@ void rt_moe_decode_w2_fast_p13c_kernel(
                     smSFA[tid][0] = 0x7F7F7F7Fu; smSFA[tid][1] = 0x7F7F7F7Fu;
                     smSFA[tid][2] = 0x7F7F7F7Fu; smSFA[tid][3] = 0x7F7F7F7Fu;
                     smSFA[tid][4] = 0x7F7F7F7Fu;
+                    if constexpr (K_BLKS == 24) smSFA[tid][5] = 0x7F7F7F7Fu;
                 }
             }
 
             store_nl(wreg);
             __syncthreads();
 
-            uint32_t sfa[M_SUB][5];
+            uint32_t sfa[M_SUB][SF_WORDS];
             #pragma unroll
             for (int ms = 0; ms < M_SUB; ++ms) {
                 if (ms < m_sub_act) {
@@ -1801,6 +1835,7 @@ void rt_moe_decode_w2_fast_p13c_kernel(
                     sfa[ms][0] = smSFA[sr][0]; sfa[ms][1] = smSFA[sr][1];
                     sfa[ms][2] = smSFA[sr][2]; sfa[ms][3] = smSFA[sr][3];
                     sfa[ms][4] = smSFA[sr][4];
+                    if constexpr (K_BLKS == 24) sfa[ms][5] = smSFA[sr][5];
                 }
             }
 
@@ -1858,6 +1893,16 @@ void rt_moe_decode_w2_fast_p13c_kernel(
                 if constexpr (K_BLKS == 18) {
                     step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
                     step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
+                } else if constexpr (K_BLKS == 24) {
+                    const uint32_t sf5 = smSFB[sf_row][5];
+                    step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
+                    step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
+                    step_kb(std::integral_constant<int, 2>{}, 18, sf4, 4);
+                    step_kb(std::integral_constant<int, 3>{}, 19, sf4, 4);
+                    step_kb(std::integral_constant<int, 0>{}, 20, sf5, 5);
+                    step_kb(std::integral_constant<int, 1>{}, 21, sf5, 5);
+                    step_kb(std::integral_constant<int, 2>{}, 22, sf5, 5);
+                    step_kb(std::integral_constant<int, 3>{}, 23, sf5, 5);
                 }
 
                 if constexpr (FUSE_COMBINE) {
@@ -2161,8 +2206,10 @@ inline cudaError_t launch_decode_w2_fused_combine_p13c(
 
     auto dispatch_k = [&](auto k_tag) {
         constexpr int KD = decltype(k_tag)::value;
+        using W2Geom = ds41::moe_w2::Geom<KD>; // resident CTAs per SM: 4/4/3, or 4/3/2 at K = 768
         if (M <= 8) {
-            const int grid = (max_active * ntiles < eff_sm * 4) ? (max_active * ntiles) : (eff_sm * 4);
+            const int cap  = eff_sm * W2Geom::kCtasHalfM;
+            const int grid = (max_active * ntiles < cap) ? (max_active * ntiles) : cap;
             if (use_pdl) {
                 return detail::launch_pdl_kernel<true>(
                     dim3(grid), dim3(128), 0, stream, rt_moe_decode_w2_fast_p13c_kernel<KD, 1, 2, true, true, true>,
@@ -2178,7 +2225,8 @@ inline cudaError_t launch_decode_w2_fused_combine_p13c(
                     d_shared_done_flag, d_w2_arrive_ctr);
             }
         } else if (M <= kPdlMaxM) {
-            const int grid = (max_active * ntiles < eff_sm * 4) ? (max_active * ntiles) : (eff_sm * 4);
+            const int cap  = eff_sm * W2Geom::kCtasSub1;
+            const int grid = (max_active * ntiles < cap) ? (max_active * ntiles) : cap;
             if (use_pdl) {
                 return detail::launch_pdl_kernel<true>(
                     dim3(grid), dim3(128), 0, stream, rt_moe_decode_w2_fast_p13c_kernel<KD, 1, 2, true, true, false>,
@@ -2204,14 +2252,16 @@ inline cudaError_t launch_decode_w2_fused_combine_p13c(
                 return true;
             }();
             (void)c_m48;
-            const int grid = (max_active * ntiles < eff_sm * 4) ? (max_active * ntiles) : (eff_sm * 4);
+            const int cap  = eff_sm * W2Geom::kCtasSub1;
+            const int grid = (max_active * ntiles < cap) ? (max_active * ntiles) : cap;
             rt_moe_decode_w2_fast_p13c_kernel<KD, 1, 2, true, false, false><<<grid, 128, 0, stream>>>(
                 d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_num_active,
                 d_w2_ptrs, d_s2_ptrs, d_s2_offs, d_moe_out, N, d_work_ctr,
                 d_expert_rows, d_pair_slot, d_shared_out, d_ticket,
                 d_shared_done_flag, d_w2_arrive_ctr);
         } else {
-            const int grid = (max_active * ntiles < eff_sm * 3) ? (max_active * ntiles) : (eff_sm * 3);
+            const int cap  = eff_sm * W2Geom::kCtasSub2;
+            const int grid = (max_active * ntiles < cap) ? (max_active * ntiles) : cap;
             rt_moe_decode_w2_fast_p13c_kernel<KD, 2, 2, true, false, false><<<grid, 128, 0, stream>>>(
                 d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_num_active,
                 d_w2_ptrs, d_s2_ptrs, d_s2_offs, d_moe_out, N, d_work_ctr,
@@ -2221,6 +2271,7 @@ inline cudaError_t launch_decode_w2_fused_combine_p13c(
         return cudaPeekAtLastError();
     };
     if (K == 576) return dispatch_k(std::integral_constant<int, 576>{});
+    else if (K == 768) return dispatch_k(std::integral_constant<int, 768>{});
     else if (K == 512) return dispatch_k(std::integral_constant<int, 512>{});
     return cudaErrorInvalidValue;
 }

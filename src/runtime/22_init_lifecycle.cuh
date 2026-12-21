@@ -571,7 +571,7 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_tok_to_pairs_, static_cast<size_t>(max_pairs) * sizeof(int32_t), "d_tok_to_pairs") ||
         !alloc_z(&d_pair_slot_, static_cast<size_t>(max_pairs) * sizeof(uint8_t), "d_pair_slot") ||
         !alloc_z(&d_num_active_, sizeof(int32_t), "d_num_active") ||
-        !alloc_z(&d_moe_ticket_, std::max(static_cast<size_t>(max_M) * 20u, static_cast<size_t>(std::min(max_M, p13c_ticket_max_m)) * static_cast<size_t>((H + 63) / 64)) * sizeof(uint32_t), "d_moe_ticket") ||
+        !alloc_z(&d_moe_ticket_, ds41::moe_w2::ticket_words(inter_rank, static_cast<size_t>(max_M), static_cast<size_t>(p13c_ticket_max_m), static_cast<size_t>(H)) * sizeof(uint32_t), "d_moe_ticket") ||
         !alloc_z(&d_moe_work_ctr_, 64 * sizeof(uint32_t), "d_moe_work_ctr") ||
         !alloc_z(&d_moe_lpt_state_, ds41::decode_moe_lpt::kLptStateU32Count * sizeof(uint32_t), "d_moe_lpt_state") ||
         !alloc_z(&d_moe_tile_ei_, static_cast<size_t>(4096) * sizeof(int32_t), "d_moe_tile_ei") ||
@@ -900,10 +900,9 @@ bool Ds41Tp4Runtime::init(
         sdims.eng_kv_out_dim   = static_cast<size_t>(kEngramKvOutDim);
         sdims.inter_rank       = static_cast<size_t>(inter_rank);
         sdims.shared_inter_max = static_cast<size_t>(shared_inter_max);
-        sdims.moe_pair_out_rows = (inter_rank == 576 && (H % 256) == 0)
-            ? std::max<size_t>(static_cast<size_t>(std::min(max_M, 128)) * kTopK,
-                               static_cast<size_t>(cfg_.max_slots) * kMaxSpecK * 4u)
-            : static_cast<size_t>(max_pairs);
+        moe_pair_out_rows_ = ds41::moe_w2::pair_out_rows(
+            inter_rank, static_cast<size_t>(max_M), static_cast<size_t>(cfg_.max_slots), static_cast<size_t>(H));
+        sdims.moe_pair_out_rows = moe_pair_out_rows_;
 
         sa::RuntimeScratchPtrs<__nv_bfloat16, ds41::longctx::PackedIndexQuery> sptrs{};
         sa::ScratchArena arena{};

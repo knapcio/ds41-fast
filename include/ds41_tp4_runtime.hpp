@@ -57,6 +57,7 @@
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
+#include "ds41_moe_w2_geom.hpp"
 #include "ds41_numeric_guard.hpp"
 #include "ds41_ot_fork_exact.hpp"
 #include "ds41_pack.h"
@@ -3448,9 +3449,10 @@ private:
     bool           profile_experts_ = false; // optional int32_t[40] after both Tetris buffers
     uint8_t*       d_moe_act_fp8_   = nullptr; // [max_M * 6, I_rank]
     uint8_t*       d_moe_act_sc_    = nullptr; // [max_M * 6, I_rank / 32]
-    float*         d_moe_pair_out_  = nullptr; // [max_M * 6, 5120] exact FP32 (decode path)
+    float*         d_moe_pair_out_  = nullptr; // [moe_pair_out_rows_, 5120] exact FP32 (decode path)
+    size_t         moe_pair_out_rows_ = 0;     // ds41::moe_w2::pair_out_rows()
     float*         d_moe_out_band_  = nullptr; // [max_M, 1024] L2-resident FP32 band for C4 prefill W2 (<=16.8 MB)
-    uint32_t*      d_moe_ticket_    = nullptr; // [max_M, 4] self-resetting canonical ticket array
+    uint32_t*      d_moe_ticket_    = nullptr; // [ds41::moe_w2::ticket_words()] self-resetting canonical ticket array
     uint32_t*      d_moe_work_ctr_  = nullptr; // [64] two sets of 32 persistent work counters
     uint32_t*      d_moe_lpt_state_ = nullptr; // Pass 16F: self-resetting persistent LPT MoE state (3.1 KiB)
     int32_t*       d_moe_tile_ei_   = nullptr; // [4096] flat (ei, m_off) work queue for parallel hot-expert A4/C4

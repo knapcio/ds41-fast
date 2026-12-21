@@ -343,17 +343,20 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             p13c_max_m = p18b_min_m - 1;
         }
     }
-    const bool use_p13c_decode_moe_pre =
-        (M >= 1 && M <= p13c_max_m) && tc_dec &&
-        env_decode_moe_opt() && (I_rank == 576 || I_rank == 512) && ((H & 63) == 0);
+    // Width 768 (world_size 3) runs p13c at every M: the LPT, C1, wormhole and prefill band kernels are
+    // built for 576, and p13c is what lets d_moe_pair_out_ stay capped. No routing switch may turn it off.
+    const bool p13c_only_width = (I_rank == ds41::moe_w2::kTp3InterPerRank) && ((H & 63) == 0);
+    const bool use_p13c_decode_moe_pre = p13c_only_width ||
+        ((M >= 1 && M <= p13c_max_m) && tc_dec &&
+         env_decode_moe_opt() && (I_rank == 576 || I_rank == 512) && ((H & 63) == 0));
     // Pass 16F/17D: Persistent LPT-Sorted Hybrid MoE Decode (`DS41_DECODE_MOE_LPT=1`, M = 4..96) +
     // Pass 17D-B Wave-Major LPT-1K + 2-Wave Wormhole (`2560+2560` M=9..32, optional `4096+1024` M=6..8)!
     const bool profile_separately = ds41::decode_moe_lpt::profile_lpt_separately(
         op_prof_ != nullptr, weights_->world_size());
-    const bool extend_lpt = short_prompt_lpt && ds41::decode_moe_lpt::extend_prompt_lpt(
+    const bool extend_lpt = !p13c_only_width && short_prompt_lpt && ds41::decode_moe_lpt::extend_prompt_lpt(
         short_prompt_lpt, M, I_rank, ds41::decode_moe_lpt::decode_moe_lpt_env_mode(), profile_separately);
     const bool use_decode_moe_lpt_pre =
-        use_p13c_decode_moe_pre && (!force_prefill_kernels) && (!sp_active) &&
+        use_p13c_decode_moe_pre && !p13c_only_width && (!force_prefill_kernels) && (!sp_active) &&
         ((H & 1023) == 0) && (extend_lpt || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M)) &&
         (d_moe_lpt_state_ != nullptr);
     const int lpt_wh_w0_cols = ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
@@ -396,7 +399,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // P13C normally owns M=1..3. Honor explicit LPT disable, mode and split
     // overrides when running C1 kernels on short tails (Direct-MR 1-Wave enabled).
     const bool c1_short = M < ds41::decode_moe_lpt::kLptMinM && c1_opts.any() &&
-        use_p13c_decode_moe_pre && !force_prefill_kernels && !sp_active && d_moe_lpt_state_ &&
+        use_p13c_decode_moe_pre && !p13c_only_width && !force_prefill_kernels && !sp_active && d_moe_lpt_state_ &&
         ds41::decode_moe_lpt::decode_moe_lpt_env_default() &&
         ds41::c1::supports(M, H, I_rank, wide_sh && ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled(),
                            ds41::decode_moe_lpt::select_decode_moe_lpt_fused_mode(M), 0);
@@ -589,9 +592,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // `DS41_PREFILL_MOE_P13C_MAX_M` (default 2560) so CED L20..L34 (M_q=763..2414, only 12..37 rows/expert!)
     // sustain high DRAM BW instead of dropping into 1-CTA/SM M_TILE=128!
     prof_start();
-    const bool use_p13c_decode_moe =
-        (M >= 1 && M <= p13c_max_m) && tc_dec &&
-        env_decode_moe_opt() && (I_rank == 576 || I_rank == 512) && ((H & 63) == 0);
+    const bool use_p13c_decode_moe = p13c_only_width ||
+        ((M >= 1 && M <= p13c_max_m) && tc_dec &&
+         env_decode_moe_opt() && (I_rank == 576 || I_rank == 512) && ((H & 63) == 0));
     const bool shape_a4_ok       = ((I_rank % 96) == 0) && (I_rank == 576) && ((H % 256) == 0);
     const bool use_a4_w1w3_dec   = (!use_p13c_decode_moe) && (!force_prefill_kernels) && (M >= 17 && M <= 96) && tc_dec && shape_a4_ok;
     const bool use_a4_c4_prefill = (!use_p13c_decode_moe) && (M >= 17 || force_prefill_kernels) && shape_a4_ok && !use_a4_w1w3_dec;
@@ -2313,6 +2316,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
             &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
         return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true);
+    }
+    // Every kernel below writes one d_moe_pair_out_ row per (token, expert) pair.
+    if (static_cast<size_t>(M) * kTopK > moe_pair_out_rows_) {
+        if (err_out) {
+            *err_out = "run_moe_sublayer: M=" + std::to_string(M) + " needs more than the " +
+                       std::to_string(moe_pair_out_rows_) + " allocated pair rows";
+        }
+        return false;
     }
     if (use_a4_w1w3_dec) {
         // Pass 7A-v3 M=17..96: Dynamic Work-Stealing Hoisted-Scale `dev_ld_u4_pol` Decode W1+W3 + W2!

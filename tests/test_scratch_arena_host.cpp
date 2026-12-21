@@ -180,10 +180,27 @@ static void test_env_and_digest() {
         assert(sa::mix_startup_digest(h0, true) != h0);
     }
 
-    // Verify arena layout invariants across TP1, TP2, and TP4 geometries.
-    for (size_t W : {size_t(1), size_t(2), size_t(4)}) {
+    // Verify arena layout invariants across TP1..TP4 geometries.
+    for (size_t W : {size_t(1), size_t(2), size_t(3), size_t(4)}) {
         verify_layout(sa::make_runtime_scratch_dims(4096u, 16u, ds41::kMaxCtx, W), "world_size_4k");
         verify_layout(sa::make_runtime_scratch_dims(16384u, 16u, ds41::kMaxCtx, W), "world_size_16k");
+        if (W != 3u) {
+            const sa::RuntimeScratchDims d = sa::make_runtime_scratch_dims(16384u, 16u, ds41::kMaxCtx, W);
+            assert(d.heads_local == ds41::kNumHeads / W && d.inter_rank == ds41::kMoeInterSize / W);
+            assert(d.o_mid_local_dim == (ds41::kOGroups / W) * ds41::kOLoraRank);
+        }
+    }
+    // world_size 3: buffers fit 24 heads (64 / 3 = 21 would overflow on ranks 0 and 1), and the pair
+    // rows are capped at width 768 like they are at 576.
+    for (size_t batch : {size_t(1024), size_t(4096), size_t(16384)}) {
+        const sa::RuntimeScratchDims d3 = sa::make_runtime_scratch_dims(batch, 16u, ds41::kMaxCtx, 3u);
+        const sa::RuntimeScratchDims d4 = sa::make_runtime_scratch_dims(batch, 16u, ds41::kMaxCtx, 4u);
+        assert(d3.heads_local == 24u && d3.o_mid_local_dim == 3072u && d3.inter_rank == 768u);
+        for (int r = 0; r < 3; ++r) {
+            const ds41::tp::AttnShard s = ds41::tp::attn_shard(r, 3);
+            assert(static_cast<size_t>(s.heads) <= d3.heads_local && static_cast<size_t>(s.o_mid) <= d3.o_mid_local_dim);
+        }
+        assert(d3.moe_pair_out_rows == d4.moe_pair_out_rows && d3.moe_pair_out_rows < d3.max_pairs);
     }
 }
 

@@ -79,13 +79,18 @@ $(BUILD)/test_tp_layout_host: tests/test_tp_layout_host.cpp include/ds41_tp_layo
 
 $(BUILD)/test_ring3_host: tests/test_ring3_host.cpp src/gpu_direct_ring.cpp include/ds41_ring3.hpp include/ds41_mesh3.hpp include/ds41_tp_layout.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_ring3_host.cpp src/gpu_direct_ring.cpp -o $@
-test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host
+
+$(BUILD)/test_moe_w2_geom_host: tests/test_moe_w2_geom_host.cpp include/ds41_moe_w2_geom.hpp include/ds41_tp_layout.hpp include/ds41_kv_layout.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_moe_w2_geom_host
 
 # TP3 (world_size 3) host tests only; test-host runs them too.
 .PHONY: test-tp3
-test-tp3: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host
+test-tp3: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_scratch_arena_host
 	./$(BUILD)/test_tp_layout_host
 	./$(BUILD)/test_ring3_host
+	./$(BUILD)/test_moe_w2_geom_host
+	./$(BUILD)/test_scratch_arena_host
 
 $(BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_ring3.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp -o $@
@@ -617,7 +622,7 @@ test-host: $(BUILD)/test_c2t_calibrator_host
 $(BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_config.h include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_longctx_decode.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_moe_w2_geom.hpp include/ds41_tp_layout.hpp include/ds41_longctx_decode.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 MULTISLOT_SYNC_HOST_HDRS := include/ds41_multislot_sync.hpp include/ds41_prefix_resume.hpp include/ds41_dspark_fast_body.cuh include/ds41_decode_graph.hpp include/ds41_kv_layout.hpp include/ds41_config.h include/ds41_pack.h include/ds41_cuda_primitives.cuh include/ds41_gumbel_top8_switch.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp include/ds41_c1_dinkelbach.hpp include/ds41_c1_decode.hpp include/ds41_top16_bayes_weights.hpp include/ds41_ytree_cont.hpp include/ds41_joint_survival.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_dspark_b2_adapter.hpp include/ds41_dspark_packed_head.hpp
@@ -645,6 +650,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_conc_unify_host
 	./$(BUILD)/test_tp_layout_host
 	./$(BUILD)/test_ring3_host
+	./$(BUILD)/test_moe_w2_geom_host
 	./$(BUILD)/test_core
 	./$(BUILD)/test_pack
 	./$(BUILD)/test_engram_uring_host
@@ -870,7 +876,7 @@ $(ASAN_BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp i
 $(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_config.h include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_sparknet_config_host.cpp -o $@
 
-$(ASAN_BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_longctx_decode.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_moe_w2_geom.hpp include/ds41_tp_layout.hpp include/ds41_longctx_decode.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_scratch_arena_host.cpp -o $@
 
 $(ASAN_BUILD)/test_multislot_sync_a1_a3_host: tests/test_multislot_sync_a1_a3_host.cpp $(MULTISLOT_SYNC_HOST_HDRS) | $(ASAN_BUILD)
