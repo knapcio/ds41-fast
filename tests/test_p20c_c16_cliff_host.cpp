@@ -16,7 +16,7 @@
 //          m_smem in {8, 16, 32, 48}, off M>=49)
 //        - LPT-1K auto cutoff (`kLptAutoMaxM == 32`, GB10 silicon-verified optimal vs M=36/40)
 //   3. Pass 17I Canonical Bucket Snapping at C16 (`M=36` bucket + 0 dummy rows):
-//        - Exact 21-bucket parity between kCanonicalDecodeBuckets and kCanonicalSnapBuckets.
+//        - Exact 24-bucket parity between kCanonicalDecodeBuckets and kCanonicalSnapBuckets.
 //        - M=33..36 snaps cleanly to M=36 (eliminates forced +7-row jump to M=40!).
 //        - 2,000-trial randomized C16 fuzz proving ZERO dummy rows and strict causality (KL=0).
 //   4. Recalibrated C1StepTimeModel (`T(M) = 19.5 + 2.6*M`, env-overridable):
@@ -199,7 +199,7 @@ void test_p17i_c16_bucket_audit() {
     using namespace ds41;
     using namespace ds41::runtime;
 
-    static_assert(kCanonicalDecodeBuckets.size() == 21u, "21 canonical buckets incl. M=36");
+    static_assert(kCanonicalDecodeBuckets.size() == 24u, "24 canonical buckets incl. M=36");
     static_assert(kCanonicalDecodeBuckets.size() == GlobalScoredPrefixBudget::kCanonicalSnapBuckets.size(),
                   "DecodeGraph and B18 bucket tables must match");
     for (size_t i = 0; i < kCanonicalDecodeBuckets.size(); ++i) {

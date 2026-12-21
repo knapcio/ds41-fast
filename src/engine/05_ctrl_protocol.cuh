@@ -171,6 +171,19 @@ struct WireSampleParams {
 };
 static_assert(sizeof(WireSampleParams) == 24);
 
+// Bound the complete decode command including a deferred truncate and finish-fork.
+constexpr size_t kDecodeTrailerBytes = sizeof(ds41::ctrl::InlineTruncateWireHdr) +
+    sizeof(WireForkCmd) + ds41::kMaxSlots * sizeof(WireTruncateItem);
+constexpr size_t kDecodeRowBytes = 3 * sizeof(int32_t) + sizeof(WireSampleParams);
+static_assert(sizeof(StepCmdHeader) + ds41::kMaxVerifyRows * kDecodeRowBytes +
+    sizeof(uint32_t) + ds41::kMaxSlots * 2 * sizeof(int32_t) + sizeof(WireForkCmd) +
+    kDecodeTrailerBytes <= ds41::ctrl::kRdmaCtrlMaxPayloadBytes);
+static_assert(sizeof(StepCmdHeader) + sizeof(uint64_t) + kDecodeTrailerBytes +
+    ds41::kMaxSlots * (kDecodeRowBytes + sizeof(ds41::propcal_p19c::DevicePropCalTable5x4) +
+        sizeof(ds41::propcal_p19c::DeviceSlotSuffixTable) + sizeof(float) +
+        sizeof(ds41::p25b::DeviceSamSoftPriorTable) + sizeof(int32_t)) <=
+    ds41::ctrl::kRdmaCtrlMaxPayloadBytes);
+
 struct WireDsparkForkContCmd {
     WireSampleParams sp{};
     int32_t          base_pos   = 0;

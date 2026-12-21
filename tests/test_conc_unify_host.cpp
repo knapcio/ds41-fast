@@ -77,11 +77,11 @@ void test_strict_opt_in_and_v090_defaults() {
     REQUIRE(def_on.conc_unify);
     REQUIRE(def_on.cert_int8_max_m == 96);
     REQUIRE(def_on.cert_int8_wide_fused);
-    REQUIRE(def_on.c64_k0_min_slots == 48);
+    REQUIRE(def_on.c64_k0_min_slots == 0);
     REQUIRE(def_on.dspark_c16_blk == 3);
     REQUIRE(def_on.profiled_budget_enabled);
     REQUIRE(def_on.profiled_budget_max_c == 64);
-    REQUIRE(def_on.profiled_budget_max_m == 96);
+    REQUIRE(def_on.profiled_budget_max_m == 192);
     REQUIRE(def_on.dspark_m3_allow_m16);
     REQUIRE(def_on.any_extended_active());
     REQUIRE(startup_tag(def_on) != 0ULL);
@@ -89,7 +89,7 @@ void test_strict_opt_in_and_v090_defaults() {
     const auto pb_def_on = pb::Config::from_env();
     REQUIRE(pb_def_on.enabled);
     REQUIRE(pb_def_on.max_batch == 64);
-    REQUIRE(pb_def_on.max_rows == 96);
+    REQUIRE(pb_def_on.max_rows == 192);
     REQUIRE(!pb_def_on.applies(1));
     REQUIRE( pb_def_on.applies(8));
     REQUIRE( pb_def_on.applies(32));
@@ -100,7 +100,7 @@ void test_strict_opt_in_and_v090_defaults() {
     REQUIRE(!def.conc_unify);
     REQUIRE(def.cert_int8_max_m == 64);
     REQUIRE(!def.cert_int8_wide_fused);
-    REQUIRE(def.c64_k0_min_slots == 48);
+    REQUIRE(def.c64_k0_min_slots == 0);
     REQUIRE(def.dspark_c16_blk == 0);
     REQUIRE(!def.profiled_budget_enabled);
     REQUIRE(def.profiled_budget_max_c == 16);
@@ -132,11 +132,11 @@ void test_conc_unify_enabled_and_overrides() {
     REQUIRE(cu.conc_unify);
     REQUIRE(cu.cert_int8_max_m == 96);
     REQUIRE(cu.cert_int8_wide_fused);
-    REQUIRE(cu.c64_k0_min_slots == 48); // Job 188: B_spec32 (48) beats K0 (32) by +45 tok/s at C=32!
+    REQUIRE(cu.c64_k0_min_slots == 0);
     REQUIRE(cu.dspark_c16_blk == 3);    // Cuts C=16 80->48, C=8 40->24; C=1..7 untouched!
     REQUIRE(cu.profiled_budget_enabled);
     REQUIRE(cu.profiled_budget_max_c == 64);
-    REQUIRE(cu.profiled_budget_max_m == 96);
+    REQUIRE(cu.profiled_budget_max_m == 192);
     REQUIRE(cu.dspark_m3_allow_m16);
     REQUIRE(cu.any_extended_active());
     REQUIRE(startup_tag(cu) != 0ULL);
@@ -145,7 +145,7 @@ void test_conc_unify_enabled_and_overrides() {
     const auto pb_cu = pb::Config::from_env();
     REQUIRE(pb_cu.enabled);
     REQUIRE(pb_cu.max_batch == 64);
-    REQUIRE(pb_cu.max_rows == 96);
+    REQUIRE(pb_cu.max_rows == 192);
     REQUIRE(!pb_cu.applies(1));
     REQUIRE( pb_cu.applies(2));
     REQUIRE( pb_cu.applies(16));
@@ -159,8 +159,8 @@ void test_conc_unify_enabled_and_overrides() {
     REQUIRE(!ds41::GlobalScoredPrefixBudget::target_only(24, cu.c64_k0_min_slots));
     REQUIRE(!ds41::GlobalScoredPrefixBudget::target_only(31, cu.c64_k0_min_slots));
     REQUIRE(!ds41::GlobalScoredPrefixBudget::target_only(32, cu.c64_k0_min_slots));
-    REQUIRE( ds41::GlobalScoredPrefixBudget::target_only(48, cu.c64_k0_min_slots));
-    REQUIRE( ds41::GlobalScoredPrefixBudget::target_only(64, cu.c64_k0_min_slots));
+    REQUIRE(!ds41::GlobalScoredPrefixBudget::target_only(48, cu.c64_k0_min_slots));
+    REQUIRE(!ds41::GlobalScoredPrefixBudget::target_only(64, cu.c64_k0_min_slots));
 
     REQUIRE(ds41::predraft_p27d::resolve_c16_short_blk(1, cu.dspark_c16_blk, false) == 0);
     REQUIRE(ds41::predraft_p27d::resolve_c16_short_blk(7, cu.dspark_c16_blk, false) == 0);
@@ -175,6 +175,11 @@ void test_conc_unify_enabled_and_overrides() {
     REQUIRE(resolve_conc_b18_row_cap(31, true, 96) == 64);
     REQUIRE(resolve_conc_b18_row_cap(32, true, 96) == 96);
     REQUIRE(resolve_conc_b18_row_cap(24, false, 96) == 96);
+
+    REQUIRE(decode_max_m(nullptr) == 192 && decode_max_m("384") == 192);
+    REQUIRE(decode_max_m("96x") == 192 && decode_max_m("96") == 96);
+    REQUIRE(decode_max_m("128") == 128 && decode_max_m("160") == 160);
+    REQUIRE(decode_max_m("192") == 192);
 
     // Explicit env overrides ALWAYS take precedence over DS41_CONC_UNIFY=1!
     setenv("DS41_C64_K0_MIN_SLOTS", "24", 1);
@@ -193,7 +198,7 @@ void test_conc_unify_enabled_and_overrides() {
     REQUIRE(!ov.cert_int8_wide_fused);
     REQUIRE(!ov.profiled_budget_enabled);
     REQUIRE(ov.profiled_budget_max_c == 32);
-    REQUIRE(ov.profiled_budget_max_m == 96); // decoupled from DS41_CERT_INT8_MAX_M=64!
+    REQUIRE(ov.profiled_budget_max_m == 192); // decoupled from DS41_CERT_INT8_MAX_M=64!
     REQUIRE(!ov.dspark_m3_allow_m16);
     setenv("DS41_PROFILED_BUDGET_MAX_M", "48", 1);
     REQUIRE(EffectiveConfig::from_env().profiled_budget_max_m == 48);
@@ -206,7 +211,7 @@ void test_conc_unify_enabled_and_overrides() {
     setenv("DS41_CONC_UNIFY", "1", 1);
     const int eff_c16_blk = env_dspark_c16_blk();
     REQUIRE(eff_c16_blk == 3);
-    for (int B : {8, 16, 24, 31}) {
+    for (int B : {8, 16, 24, 31, 40, 48, 64}) {
         const int sb = ds41::predraft_p27d::resolve_c16_short_blk(B, eff_c16_blk, false);
         REQUIRE(sb == 3);
         // compute_predraft_compaction_plan caps per-slot K to short_blk=3, then resolve_dspark_body_blk runs blk=3!
@@ -312,7 +317,7 @@ void test_conc_unify_enabled_and_overrides() {
     setenv("DS41_CERT_INT8_MAX_M", "128", 1);
     setenv("DS41_DSPARK_MOE_M3_MAX_M", "32", 1);
     const auto inv = EffectiveConfig::from_env();
-    REQUIRE(inv.c64_k0_min_slots == 48);
+    REQUIRE(inv.c64_k0_min_slots == 0);
     REQUIRE(inv.dspark_c16_blk == 3);
     REQUIRE(inv.cert_int8_max_m == 96);
     REQUIRE(inv.dspark_m3_allow_m16);
@@ -377,7 +382,7 @@ void test_startup_agreement_fail_closed() {
         REQUIRE(startup_tag(m) != 0ULL);
         // Verify Round-4 P2-2: extra_conc_ms_per_slot changes both equals() and table_digest()!
         pb::Config pc_extra{};
-        pc_extra.cost.extra_conc_ms_per_slot = 0.0f;
+        pc_extra.cost.extra_conc_ms_per_slot = 0.55f;
         REQUIRE(!pc_extra.cost.equals(pb::CostTable{}));
         REQUIRE(pc_extra.table_digest() != 0ULL);
     }
@@ -403,25 +408,34 @@ void test_startup_agreement_fail_closed() {
 void test_profiled_budget_c2_to_c64_and_m96() {
     const pb::CostTable cost{};
 
-    // Strict monotonicity across full extended range C=2..64 and M=1..96!
+    // Monotone row prices, flat concurrency extrapolation above C=16.
     for (int c : {2, 4, 8, 16, 24, 32, 48, 64}) {
-        for (int m = 1; m < 96; ++m) {
+        for (int m = 1; m < 192; ++m) {
             REQUIRE(cost.forward_ms(m + 1, c) > cost.forward_ms(m, c));
         }
     }
     for (int m : {1, 8, 16, 32, 48, 64, 80, 96}) {
-        for (int c = 2; c < 64; ++c) {
-            REQUIRE(cost.forward_ms(m, c + 1) > cost.forward_ms(m, c));
+        for (int c = 16; c < 64; ++c) {
+            REQUIRE(cost.forward_ms(m, c + 1) == cost.forward_ms(m, c));
         }
     }
 
     // Extended canonical buckets above 64 match kCanonicalDecodeBuckets exactly!
-    for (int m = 65; m <= 96; ++m) {
+    for (int m = 65; m <= 192; ++m) {
         const bool is_canon = ds41::runtime::is_canonical_decode_bucket(m);
-        REQUIRE(pb::feasible_rows_ext(m, 96) == is_canon);
+        REQUIRE(pb::feasible_rows_ext(m, 192) == is_canon);
         REQUIRE(!pb::feasible_rows_ext(m, 64));
     }
 
+    for (int c : {48, 64}) {
+        REQUIRE(cost.forward_ms(64, c) == 119.6f);
+        const std::vector<std::vector<float>> hi(c, {0.99f, 0.98f, 0.97f});
+        for (int limit : {96, 128, 160, 192}) {
+            const auto plan = pb::plan(hi, 3, limit, 0, 0, cost);
+            REQUIRE(plan.rows == limit);
+        }
+        REQUIRE(ds41::predraft_p27d::resolve_dspark_body_blk(c, 2, false, 3, 4096) * c <= ds41::kMaxVerifyRows);
+    }
     // C=32 with high-confidence K=2 drafts can select M=64/80/96 cleanly; low-confidence drops to M=32 (K=0)!
     {
         std::vector<std::vector<float>> hi(32, {0.95f, 0.90f});

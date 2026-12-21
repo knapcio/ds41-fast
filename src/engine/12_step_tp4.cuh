@@ -1733,7 +1733,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     if (any_exact_bv_elig) {
         const int bv_vlim = std::min(
             engine->max_prefill_chunk,
-            std::min(RowBudget::kVerifyRows, engine->tp4_runtime.logits_buf_rows()));
+            std::min(engine->decode_max_m, engine->tp4_runtime.logits_buf_rows()));
         int bv_neural_k = std::min(engine->spec_k, ds41::runtime::kMaxSpecK);
         if (engine->draft_dyn_enabled && engine->spec_k >= 5 && engine->draft_max_k > bv_neural_k) {
             bv_neural_k = std::min(engine->draft_max_k, ds41::runtime::kMaxSpecK);
@@ -2076,7 +2076,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
         // Above C16 reserve one root per slot before any draft is produced.
         // Include exact verification and policy-disabled runs in this bound.
-        int verify_limit = engine->max_prefill_chunk;
+        int verify_limit = std::min(engine->decode_max_m, engine->max_prefill_chunk);
         if (active_decode > 16) {
             verify_limit = std::min(verify_limit, std::min(RowBudget::kVerifyRows,
                 std::max(active_decode, engine->adaptive_max_rows)));
@@ -2213,10 +2213,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             int k_slot = (idx < dsc.predraft_plan.effective_k_cap.size())
                 ? static_cast<int>(dsc.predraft_plan.effective_k_cap[idx])
                 : 0;
-            if (total_verify_rows + 1 > engine->max_prefill_chunk) break;
-            if (total_verify_rows + (k_slot + 1) > engine->max_prefill_chunk) {
-                k_slot = std::max(0, engine->max_prefill_chunk - total_verify_rows - 1);
-            }
+            // Reserve all remaining roots before allocating neural, copy or PLD rows.
+            const int root_rows = static_cast<int>(elig_ids.size() - idx);
+            const int draft_room = verify_limit - total_verify_rows - root_rows;
+            if (draft_room < 0) return DS41_ERR_INTERNAL;
+            k_slot = std::min(k_slot, draft_room);
 
             SpecDecodeSlot sds{};
             sds.req_id = id;
@@ -2261,7 +2262,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         max_k_pos,
                         max_k_gen,
                         ds41::pld::PldResult::kMaxDraft,
-                        std::max<int>(0, engine->max_prefill_chunk - total_verify_rows - 1)
+                        std::max<int>(0, draft_room)
                     });
                     if (pld_cap > 0) {
                         const auto t_pld0 = engine->c1_adapt_cfg.spec_stats
@@ -2296,7 +2297,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (!pld_c1_attempted && k_slot > 0 && engine->copy_draft_enabled && allow_copy_slot) {
                 const int wide_query_cap = (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
                     ? std::min(std::min(max_k_pos, max_k_gen),
-                               std::min(ds41::runtime::kMaxSpecK, engine->max_prefill_chunk - total_verify_rows - 1))
+                               std::min(ds41::runtime::kMaxSpecK, draft_room))
                     : k_slot;
                 if (r.pld_index) {
                     // Compatibility path when DS41_C1_PLD=1 is active on C>=2: zero-alloc lookup from pld_index.
@@ -2617,7 +2618,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int min_fork_k = routing_step ? 1 : 2;
                 if (dec_slots[0].k_slot < min_fork_k || max_k_neural < min_fork_k) return false;
                 if (engine->cfg.max_slots < 2u) return false;
-                if (total_verify_rows + 1 > engine->max_prefill_chunk) return false;
+                if (total_verify_rows + 1 > verify_limit) return false;
                 const auto& r0 = engine->reqs.at(dec_slots[0].req_id);
                 if (r0.grammar.active()) return false;
                 // Pass 19A (BINV=1): Under Block/Token verify, B==1-only fork depends on co-batching &
@@ -4334,7 +4335,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (fork_top2_ready && num_free_fork_slots > 0 && dec_slots.size() == 1u &&
                 !engine->reqs.at(dec_slots[0].req_id).grammar.active() &&
                 dec_slots[0].k_neural >= (c1_dink_planned ? 1 : 2) && sam_fork_compatible &&
-                (total_verify_rows + 1 <= engine->max_prefill_chunk)) {
+                (total_verify_rows + 1 <= verify_limit)) {
                 auto& r0_mut = engine->reqs.at(dec_slots[0].req_id);
                 if (!wpr_applied_this_step) {
                     if (engine->wrong_path_reuse_enabled && !dec_slots[0].use_block_verify &&
@@ -4453,14 +4454,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int32_t max_exec_forks = std::min<int32_t>(
                     verifier_cap,
                     std::min<int32_t>(num_free_fork_slots,
-                                      std::max<int32_t>(0, engine->max_prefill_chunk - total_verify_rows)));
+                                      std::max<int32_t>(0, verify_limit - total_verify_rows)));
                 const int32_t max_logits_forks = need_logits_row
                     ? std::max<int32_t>(0, engine->tp4_runtime.logits_buf_rows() - total_verify_rows)
                     : kMaxWireForkBranches;
                 const int32_t exec_cap = std::min<int32_t>(max_exec_forks, max_logits_forks);
 
                 const int32_t max_row_budget = std::min<int32_t>(
-                    std::max<int32_t>(0, std::min<int32_t>(ds41::ytree_p28a::kMaxVerifyM, engine->max_prefill_chunk) - total_verify_rows),
+                    std::max<int32_t>(0, std::min<int32_t>(ds41::ytree_p28a::kMaxVerifyM, verify_limit) - total_verify_rows),
                     need_logits_row
                         ? std::max<int32_t>(0, engine->tp4_runtime.logits_buf_rows() - total_verify_rows)
                         : ds41::ytree_p28a::kMaxVerifyM);

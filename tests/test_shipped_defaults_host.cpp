@@ -162,6 +162,9 @@ std::vector<Row> table() {
         {"DS41_PREFILL_SLICE_ADAPTIVE", "1", kOn, [] { return b(ds41::prefill_slice::Config::from_env().adaptive); }},
         {"DS41_STREAM_PACE", "1", kOn, {}, "front/src/pace.rs", "true // default enabled (DS41_PREFILL_SLICE_ADAPTIVE defaults to 1)"},
         {"DS41_PROFILED_BUDGET", "1", kOn, [] { return b(ds41::profiled_budget::Config::from_env().enabled); }},
+        {"DS41_C64_K0_MIN_SLOTS", "0", kValue, [] { return n(ds41::conc_unify::env_c64_k0_min_slots()); }},
+        {"DS41_DECODE_MAX_M", "192", kValue, [] {
+            return n(ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M"))); }},
         {"DS41_CONC_UNIFY", "1", kOn, [] { return b(ds41::conc_unify::env_conc_unify()); }},
         {"DS41_SPEC_MEM", "0", kOptIn, [] { return b(ds41::explicit_opt_in("DS41_SPEC_MEM")); }},
         {"DS41_PB_CERT_BV", "0", kOptIn, {}, flags, "env_flag_with_alias(\"DS41_PB_CERT_BV\", nullptr, false)"},

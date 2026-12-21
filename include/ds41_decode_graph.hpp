@@ -26,16 +26,16 @@ namespace ds41::runtime {
 // generation invalidation, and capture-failure fallback without CUDA!
 // ============================================================================
 
-inline constexpr int kDecodeGraphMaxM = 96;
+inline constexpr int kDecodeGraphMaxM = kMaxVerifyRows;
 
-// Pass 17I / 20C: 100%-Graphed Multi-User C2..C16 Canonical Decode Buckets (21 entries):
+// Pass 17I / 20C: 100%-Graphed Multi-User C2..C16 Canonical Decode Buckets (24 entries):
 //   - Single-user / small batches: 1..8
 //   - Multi-user C2..C16 (`M = 9..64`): 11 buckets `{12,16,20,24,28,32,36,40,48,56,64}`
 //     (Pass 20C added M=36 to eliminate the 32->40 forced +7-row snap-up jump at C16!
 //      11 x 3 Engram-split segments = 33 entries, comfortably inside 192-entry LRU -> 1st-hit capture!)
-//   - Wide copy / Graph-96 tail: 80, 96
-inline constexpr std::array<int, 21> kCanonicalDecodeBuckets = {
-    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96
+//   - Wide decode tail through 192
+inline constexpr std::array<int, 24> kCanonicalDecodeBuckets = {
+    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128, 160, 192
 };
 
 inline constexpr bool is_canonical_decode_bucket(int M) noexcept {
@@ -65,8 +65,8 @@ inline constexpr int prev_or_eq_canonical_decode_bucket(int M) noexcept {
 
 // Complete bit-exactness key for a captured 40-layer (or 3-segment Engram-split) TP4 decode
 // (+ optional LM head) graph.
-// Every single host-branch inside `forward_tokens` for `M <= 96` is captured in this key:
-//   - `M`: exact batch token count (`1..96`)
+// Every single host-branch inside `forward_tokens` for `M <= 192` is captured in this key:
+//   - `M`: exact batch token count (`1..192`)
 //   - `short_ctx`: `(max_pos_batch < 32)` -> controls `flash_splits` (1 vs 16/8/4/2) in attention
 //   - `all_same_slot`: `(M >= 64 && all rows share one slot)` -> controls `q4_tc` vs `tc` indexer
 //   - `has_spec_snapshot`: `kv_pool_.has_any_spec_snapshot()` -> controls `rt_csa2_record_spec_even_kernel`
@@ -454,6 +454,7 @@ inline DsparkArgmaxPackHost dspark_reduce4_argmax_host(
 }
 
 struct DecodeGraphGateInput {
+    int max_m = kDecodeGraphMaxM;
     bool   is_prefill            = false;
     int    M                     = 0;
     bool   cuda_graph_enabled    = true;
@@ -552,7 +553,7 @@ struct DecodeGraphGate {
         if (in.is_prefill) return false;
         if (in.profile_step) return false;
         if (in.has_custom_init_state || !in.run_embed || in.has_host_diag_outputs) return false;
-        if (in.M <= 0 || in.M > kDecodeGraphMaxM) return false;
+        if (in.M <= 0 || in.M > kDecodeGraphMaxM || in.M > in.max_m) return false;
         if (in.world_size > 1) {
             if (!in.ring_direct_active) return false;
             const size_t ar_elems = static_cast<size_t>(in.M) * in.hidden_size;
@@ -572,7 +573,7 @@ struct DecodeGraphGate {
 
     static bool parse_env_enabled() noexcept {
         const char* e = std::getenv("DS41_CUDA_GRAPH");
-        if (!e || e[0] == '\0') return true; // default 1 for decode M <= 96
+        if (!e || e[0] == '\0') return true; // default 1 for decode M <= 192
         return std::atoi(e) != 0;
     }
 

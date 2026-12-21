@@ -492,7 +492,7 @@ bool Ds41Tp4Runtime::init(
     }
 
     const int head_rows = weights_->head_weight().valid() ? weights_->head_weight().rows : (kVocabSize / W);
-    logits_buf_rows_ = std::min(max_M, (head_rows > 65536) ? 128 : 512);
+    logits_buf_rows_ = std::min(max_M, (head_rows > 65536) ? kMaxVerifyRows : 512);
     cert_head_rows_ = head_rows;
     {
         const auto cu = ds41::conc_unify::EffectiveConfig::from_env();
@@ -701,7 +701,7 @@ bool Ds41Tp4Runtime::init(
             !alloc_z(&d_dspark_seed_taps_, static_cast<size_t>(kSwaWindow) * tap_dim * sizeof(__nv_bfloat16), "d_dspark_seed_taps") ||
             !alloc_z(&d_dspark_seed_x_, static_cast<size_t>(kSwaWindow) * H * sizeof(__nv_bfloat16), "d_dspark_seed_x") ||
             !alloc_z(&d_dspark_seed_kv_, static_cast<size_t>(kSwaWindow) * kHeadDim * sizeof(__nv_bfloat16), "d_dspark_seed_kv") ||
-            !alloc_z(&d_dspark_seed_pos_, static_cast<size_t>(kSwaWindow) * sizeof(int32_t), "d_dspark_seed_pos") ||
+            !alloc_z(&d_dspark_seed_pos_, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t), "d_dspark_seed_pos") ||
             !alloc_z(&d_dspark_seed_slot_, static_cast<size_t>(kSwaWindow) * sizeof(int32_t), "d_dspark_seed_slot") ||
             !alloc_z(&d_dspark_seed_row_, static_cast<size_t>(kSwaWindow) * sizeof(int32_t), "d_dspark_seed_row") ||
             !alloc_z(&d_dspark_seed_act_fp8_, static_cast<size_t>(kSwaWindow) * tap_dim, "d_dspark_seed_act_fp8") ||

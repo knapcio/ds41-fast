@@ -1946,7 +1946,7 @@ public:
     }
 
     // Pass 16J Target 2: Unified control broadcast over dedicated Rail-0 RDMA Control Channel
-    // (<= 4080 B, parallel IBV_SEND_INLINE for <= 256 B -> ~2 us) with strict-FIFO TCP fallback.
+    // (one control slot, parallel IBV_SEND_INLINE for <= 256 B -> ~2 us) with strict-FIFO TCP fallback.
     bool broadcast_ctrl_packet(
         const void* data,
         size_t len,
