@@ -18,7 +18,8 @@
 //
 // "micro:24097,24367,24637" runs every turn after the first as a DS41_PREFIX_MICRO_CONT
 // continuation of <= 1,024 rows: the checkpoint gate picks the first chunk and its kernel class, as
-// in the engine. A turn the gate refuses is an error.
+// in the engine. A turn the gate refuses is an error. DS41_PREFIX_CLASS_MIN_M works as in the engine:
+// "micro:18000,18270" (a cold final chunk of 1,886 rows) needs its default, 1025.
 //
 // Exit 1 when a run whose chunks all have more than 1,024 rows
 // differs. Smaller chunks run other kernels and are reported only, except in micro mode, where
@@ -364,9 +365,9 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
     constexpr int C = 16384;
     namespace pr = ds41::prefix_resume;
     pr::Provenance prov;
-    // The engine's class (prefix_dispatch_thresholds): 1,025 rows unless DS41_PREFIX_CLASS_MIN_M says otherwise.
-    const pr::DispatchThresholds micro_th = pr::with_class_min(
-        rig.rts[0].prefix_resume_dispatch_thresholds(), pr::class_min_override_from_env());
+    // As prefix_dispatch_thresholds() in the engine: 1,025 rows unless DS41_PREFIX_CLASS_MIN_M moves the class.
+    const pr::DispatchThresholds micro_th =
+        pr::with_class_min(rig.rts[0].prefix_resume_dispatch_thresholds(), pr::class_min_override_from_env());
     if (micro) {
         for (auto& rt : rig.rts) CHECK_TRUE(rt.micro_cont_runtime_ready(), "micro mode needs the default CED/SP prefill, BINV=1 and DS41_PREFILL_CUBLASLT=0");
     }

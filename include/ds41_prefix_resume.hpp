@@ -173,15 +173,8 @@ struct Provenance {
     // DS41_PREFIX_MICRO_CONT: a micro-continuation that ran with forced prefill kernels counts as
     // such a chunk (it runs the kernels of the cold chunk that covers it).
     int32_t relaxed_end   = 0;
-    // Rows [small_start, small_end) of ONE cold chunk (small_start is its first row and is
-    // <= relaxed_end) that single-slot chunks of <= 1024 rows wrote with the BINV small-M kernels.
-    // They equal a cold run only while that cold chunk itself has <= 1024 rows, so they never count
-    // towards relaxed_end. Empty when small_end <= small_start. Not kept by the NVMe tier.
-    int32_t small_start   = 0;
-    int32_t small_end     = 0;
 
     void reset() noexcept { *this = Provenance{}; }
-    void clear_small() noexcept { small_start = small_end = 0; }
 
     // After an existing PREFIX_PARK checkpoint adoption at `len` (or any
     // truncation): entries below len are untouched, the next chunk starts at
@@ -190,8 +183,6 @@ struct Provenance {
         if (len < 0) len = 0;
         strict_end = std::min(strict_end, floor_to(len, std::max(1, strict_chunk)));
         relaxed_end = std::min(relaxed_end, len);
-        small_end = std::min(small_end, len);
-        if (small_end <= small_start) clear_small();
         strict_frozen = true;
     }
 
@@ -217,29 +208,7 @@ struct Provenance {
         if (full_class && pos0 <= relaxed_end && end > relaxed_end) {
             relaxed_end = static_cast<int32_t>(std::min<int64_t>(end, INT32_MAX));
         }
-        observe_small_rows(pos0, m, end, chunk_c, forced_prefill_class);
     }
-
-private:
-    // Small-M rows start at a cold chunk boundary or extend the recorded rows of that chunk.
-    void observe_small_rows(int32_t pos0, int32_t m, int64_t end, int32_t chunk_c, bool forced) noexcept {
-        const int32_t c = (chunk_c / 2) * 2; // long_lane_chunk()
-        const bool small = m <= kBinvSmallMaxM && !forced && c > 0;
-        if (small && pos0 % c == 0) {
-            clear_small();
-            if (pos0 <= relaxed_end) {
-                small_start = pos0;
-                small_end = static_cast<int32_t>(end);
-            }
-        } else if (small && pos0 > small_start && pos0 <= small_end && end - small_start <= kBinvSmallMaxM) {
-            small_end = static_cast<int32_t>(end);
-        } else if (pos0 < small_end) {
-            small_end = pos0; // rewritten by a chunk that no cold run of <= 1024 rows matches
-            if (small_end <= small_start) clear_small();
-        }
-    }
-
-public:
 };
 
 struct Plan {
@@ -470,8 +439,9 @@ inline bool micro_cont_enabled_from_env() noexcept {
     return e && std::strcmp(e, "1") == 0;
 }
 // What the toggle needs: prefix parking, and kernels whose per-row results do not depend on the
-// chunk size (BINV exact math, CED with the exact trim). cuBLASLt prefill GEMMs run only above
-// 1,024 rows, so a forced small chunk could not repeat them.
+// chunk size (BINV exact math, CED with the exact trim). cuBLASLt GEMMs run only above 1,024 rows on
+// one rank and choose their algorithm by (M, N, K), so a forced chunk cannot repeat them. It would be
+// exact only if cuBLASLt rows equal the rows of the native prefill kernels, which is not shown for it.
 inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact, bool cublaslt) noexcept {
     return park && binv_exact && ced_exact && !cublaslt;
 }
@@ -647,16 +617,18 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
 // Let B be the first row of the cold run's last chunk and F = P - B its rows. Every recomputed row
 // must run in the class of the cold chunk that covers it, and every kept row must have been written
 // in that class:
-//   hit <  B:            the continuation crosses B. [hit, B) belongs to a full cold chunk: the first
-//                        chunk is B - hit rows, FORCED. [B, P) is the cold run's own last chunk.
-//   hit >= B, F <= 1024: the cold chunk ran the small-M kernels: NOT forced. The kept rows [B, hit)
-//                        must be small-M rows too (Provenance::small_*; none when hit == B).
-//   hit >= B, F in the full-chunk class: FORCED. All rows below hit must be full-class rows.
-//   hit >= B, F between the two: refused, as for long continuations. With the default
-//                        DS41_PREFIX_CLASS_MIN_M=1025 nothing lies between; with the compiled class
-//                        it is 1,025..4,095.
-// The class follows F, not the rows of the continuation: 16,884 + 270 has F = 770 (not forced),
-// 20,480 + 270 has F = 4,366 (forced).
+//   hit <  B:  the continuation crosses B. [hit, B) belongs to a full cold chunk: the first chunk is
+//              B - hit rows, FORCED. [B, P) is the cold run's own last chunk.
+//   hit == B:  F <= 1024 and the continuation is the cold run's own last chunk (same rows, same M):
+//              NOT forced.
+//   hit >  B, F in the full-chunk class (th.kernel_min_m, i.e. DS41_PREFIX_CLASS_MIN_M, default
+//              1,025): FORCED.
+//   hit >  B, F below that class: refused. For F <= 1024 the cold chunk ran the small-M kernels
+//              with M = F, the continuation would run them with M < F, and the small-M path is not
+//              M-invariant: on one GB10, 616 + 270 rows gave other L38/L39 rings and logits than
+//              886 rows (17,000 -> 17,270).
+// All rows below hit must be full-class rows. The class follows F, not the rows of the continuation:
+// 16,884 + 270 has F = 770 (refused), 20,480 + 270 has F = 4,366 (forced).
 inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
                                               const Provenance& prov, const DispatchThresholds& th) noexcept {
     CkptGateResult r;
@@ -668,24 +640,18 @@ inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int3
         return r;
     }
     const int32_t b = ((prompt_len - 1) / c) * c;
-    const int32_t cold_final = prompt_len - b;
-    const bool crosses = hit < b;
-    const bool small_class = !crosses && cold_final <= kBinvSmallMaxM;
-    if (!crosses && !small_class && dispatch_class(cold_final, th) != dispatch_class(chunk, th)) {
+    if (hit > b && dispatch_class(prompt_len - b, th) != dispatch_class(chunk, th)) {
         r.verdict = CkptGate::kColdFinalClass;
         return r;
     }
-    const bool kept_ok = small_class
-        ? (prov.relaxed_end >= b && (hit == b || (prov.small_start == b && prov.small_end >= hit)))
-        : prov.relaxed_end >= hit;
-    if (!kept_ok) {
+    if (prov.relaxed_end < hit) {
         r.verdict = CkptGate::kProvenance;
         return r;
     }
     r.verdict = CkptGate::kAllow;
-    r.first_chunk = crosses ? b - hit : rows;
+    r.first_chunk = (hit < b) ? b - hit : rows;
     r.micro = true;
-    r.force_prefill_class = !small_class;
+    r.force_prefill_class = hit != b;
     return r;
 }
 

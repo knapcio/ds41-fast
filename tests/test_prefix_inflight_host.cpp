@@ -776,14 +776,18 @@ static void test_choice_prefers_best_donor() {
 // The hold target is what the donor really ends up with, whatever chunk it is at.
 static void test_predicted_provenance_is_exact() {
     std::mt19937 rng(99u);
-    int micro_forced = 0, micro_small = 0;
+    int micro_forced = 0, micro_boundary = 0;
     for (int i = 0; i < 4000; ++i) {
-        const int32_t P = 1 + static_cast<int32_t>(rng() % 120000u);
+        int32_t P = 1 + static_cast<int32_t>(rng() % 120000u);
         int32_t pos = 0, first = 0;
         bool forced = false;
         pr::Provenance pv{};
         if (P > 2000 && rng() % 4u == 0u) { // DS41_PREFIX_MICRO_CONT: 1..1,024 rows after a cold prompt end
-            const int32_t hit = P - 1 - static_cast<int32_t>(rng() % 1024u);
+            int32_t hit = P - 1 - static_cast<int32_t>(rng() % 1024u);
+            if (rng() % 8u == 0u) { // from a chunk boundary: the only micro-continuation that is not forced
+                hit = std::max(1, P / kC) * kC;
+                P = hit + 1 + static_cast<int32_t>(rng() % 1024u);
+            }
             for (int32_t at = 0; at < hit; at += kC) pv.observe_prefill_chunk(at, std::min(kC, hit - at), hit, kC, g_set.th);
             pv.adopt_checkpoint(hit);
             const auto g = pr::checkpoint_gate(0, hit, P, kC, pv, g_set.th, /*micro_cont_enabled=*/true);
@@ -792,7 +796,8 @@ static void test_predicted_provenance_is_exact() {
             pos = hit;
             first = g.first_chunk;
             forced = g.force_prefill_class;
-            ++(forced ? micro_forced : micro_small);
+            REQUIRE(forced == (hit % kC != 0));
+            ++(forced ? micro_forced : micro_boundary);
         } else if (P > 12000 && rng() % 2u) { // a resume child: starts anywhere, first chunk ends on a boundary
             pos = static_cast<int32_t>(rng() % static_cast<uint32_t>(P - 5100)) / 128 * 128;
             first = std::min(P, (pos / kC + 1) * kC) - pos;
@@ -813,7 +818,7 @@ static void test_predicted_provenance_is_exact() {
             REQUIRE(p.relaxed_end == pv.relaxed_end && p.strict_end == pv.strict_end);
         }
     }
-    REQUIRE(micro_forced > 200 && micro_small > 20);
+    REQUIRE(micro_forced > 200 && micro_boundary > 20);
     // A leader that continues a parked prompt of 8,100 tokens by 600 rows: only with that chunk are
     // there 8,192 tokens to share, and only a forced chunk counts for them.
     DonorFixture f;

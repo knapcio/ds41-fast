@@ -1220,24 +1220,27 @@ test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 # DS41_PREFIX_MICRO_CONT (default 0): continuations of 1..1,024 rows against a cold prefill, byte for
 # byte, without and with GLP steering. Same rig and memory need as above.
 .PHONY: test-prefix-micro-cont-gpu test-prefix-micro-cont-band-gpu
-# Cold final chunk >= 4,096 rows: forced prefill kernels.
+# Cold final chunk of at least 4,096 rows: forced prefill kernels.
 MICRO_FORCED = $(foreach h,20480 24097,$(foreach n,1 16 64 128 129 270 512 1024,micro:$(h),$(shell expr $(h) + $(n))))
-# Cold final chunk <= 1,024 rows: small-M kernels. From 17,000 rows that is up to 408 more.
-MICRO_SMALL = micro:17000,17016 micro:17000,17064 micro:17000,17270 micro:17000,17408 \
-	$(foreach n,16 64 270 512 1024,micro:16384,$(shell expr 16384 + $(n)))
+# Cold final chunk <= 1,024 rows: admitted only from its first row, where the continuation is that
+# chunk. The gate refuses 17,000 -> 17,270 and the like (test_prefix_micro_cont_host).
+MICRO_SMALL = $(foreach n,1 16 64 128 129 270 512 1024,micro:16384,$(shell expr 16384 + $(n)))
 # Across a cold chunk boundary, then several turns in a row.
 MICRO_CHAIN = micro:32000,32868 micro:32500,32769 micro:32767,33038 micro:32498,32768 micro:32498,32768,33038 \
-	micro:24097,24367,24637,25661 micro:17000,17100,17270 micro:32000,32270,32540,32810,33080
+	micro:24097,24367,24637,25661 micro:32000,32270,32540,32810
 MICRO_ARGS ?= $(MICRO_FORCED) $(MICRO_SMALL) $(MICRO_CHAIN)
-test-prefix-micro-cont-gpu: $(BUILD)/test_prefill_m_invariance_gpu
+# Cold final chunks of 1,025..4,095 rows (DS41_PREFIX_CLASS_MIN_M=1025, the default): forced too. Even
+# and odd starts, prompts below one chunk, several turns up to the 4,096-row kernel switch and past it.
+MICRO_1025_ARGS ?= $(foreach n,1 16 128 129 270 1024,micro:17409,$(shell expr 17409 + $(n)) micro:18000,$(shell expr 18000 + $(n))) \
+	micro:17679,17743 micro:17679,17949 micro:19000,19001 micro:19000,19270 micro:20100,20228 micro:20100,20612 \
+	micro:19455,20479 micro:20479,20480 micro:20400,20670 micro:1500,1770 micro:3001,4025 \
+	micro:18000,18270,18540,19564,20588 micro:17409,17679,17949 micro:17679,17949,18219,19243
+test-prefix-micro-cont-gpu: $(BUILD)/test_prefill_m_invariance_gpu test-prefix-micro-cont-band-gpu
 	DS41_PREFILL_CUBLASLT=0 ./$< $(MICRO_ARGS)
 	DS41_PREFILL_CUBLASLT=0 MINV_GLP=1 ./$< $(MICRO_ARGS)
-# Cold final chunk of 1,025..4,095 rows: forced too, since DS41_PREFIX_CLASS_MIN_M is 1025.
-MICRO_BAND = micro:17409,17425 micro:17679,17743 micro:17679,17949 micro:19000,19001 micro:19000,19270 \
-	micro:20100,20228 micro:20100,20612 micro:17679,17949,18219,19243
 test-prefix-micro-cont-band-gpu: $(BUILD)/test_prefill_m_invariance_gpu
-	DS41_PREFILL_CUBLASLT=0 ./$< $(MICRO_BAND)
-	DS41_PREFILL_CUBLASLT=0 MINV_GLP=1 ./$< $(MICRO_BAND)
+	DS41_PREFILL_CUBLASLT=0 DS41_PREFIX_CLASS_MIN_M=1025 ./$< $(MICRO_1025_ARGS)
+	DS41_PREFILL_CUBLASLT=0 DS41_PREFIX_CLASS_MIN_M=1025 MINV_GLP=1 ./$< $(MICRO_1025_ARGS)
 
 .PHONY: test-gpu-gate
 test-gpu-gate: $(BUILD)/test_p34a_c1_decode_gpu $(BUILD)/test_dspark_m3_pdl_gpu $(BUILD)/test_w4_swa_boundary_gpu $(BUILD)/test_p42d_ced_tp4 $(BUILD)/test_prefill_m_invariance_gpu
