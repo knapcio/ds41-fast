@@ -8,6 +8,7 @@
 #   --config FILE     Read DS41_* settings from FILE (parsed line by line, never executed).
 #   --timeout SEC     Grace period in seconds between SIGTERM and SIGKILL (default: 10).
 #   --gen ID          Only stop/unlink PID files matching launch generation ID (used by rollback).
+#   --world-size N    4 (default), or 3 for the experimental 3-node ring (scripts/cluster_3x_stop.sh).
 #   --dry-run         Print what would be stopped on each node without running SSH.
 #   -h, --help        Show this help text.
 #
@@ -24,7 +25,7 @@
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
-RANKS="0 1 2 3"
+WORLD_SIZE=4
 SETTINGS="DS41_HOSTS DS41_PEERS DS41_PEERS_RAIL1 DS41_VERBS DS41_SERVE_BIN DS41_LIB
   DS41_PACK_DIR DS41_PACK_MANIFEST DS41_TOKENIZER DS41_GLP_FILE DS41_GLP_ALPHA DS41_MAX_SLOTS
   DS41_KV_PACKED_ONLY DS41_ENGRAM_SAFETY_FLOOR_MIB DS41_VISION DS41_VISION_PACK
@@ -38,9 +39,15 @@ CONFIG_FILE=""
 DRY_RUN=0
 CLI_TIMEOUT=""
 CLI_GEN=""
+SEEN_CLI_WORLD_SIZE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --world-size|--world-size=*)
+      [[ "$SEEN_CLI_WORLD_SIZE" == 0 ]] || die "duplicate --world-size option"
+      SEEN_CLI_WORLD_SIZE=1
+      if [[ "$1" == *=* ]]; then WORLD_SIZE="${1#*=}"; shift
+      else [[ $# -ge 2 ]] || die "--world-size requires 3 or 4"; WORLD_SIZE="$2"; shift 2; fi ;;
     --config)    [[ $# -ge 2 ]] || die "--config requires a file"; CONFIG_FILE="$2"; shift 2 ;;
     --config=*)  CONFIG_FILE="${1#*=}"; shift ;;
     --timeout)   [[ $# -ge 2 ]] || die "--timeout requires seconds"; CLI_TIMEOUT="$2"; shift 2 ;;
@@ -52,6 +59,12 @@ while [[ $# -gt 0 ]]; do
     *)           die "unknown option: '$1' (use --help)" ;;
   esac
 done
+DEF_HOSTS="spark-01 spark-02 spark-03 spark-04"
+case "$WORLD_SIZE" in
+  4) RANKS="0 1 2 3" ;;
+  3) RANKS="0 1 2"; DEF_HOSTS="${DEF_HOSTS% *}" ;;
+  *) die "--world-size must be 3 or 4 (got '$WORLD_SIZE')" ;;
+esac
 
 CFG_SQ="'[^']*'"
 CFG_DQ='"[^"$`\\]*"'
@@ -102,13 +115,13 @@ get_array() {
 DS41_RUN_DIR="${DS41_RUN_DIR:-~/.cache/ds41-fast-cluster}"
 DS41_STOP_TIMEOUT="${DS41_STOP_TIMEOUT:-10}"
 [[ -n "$CLI_TIMEOUT" ]] && DS41_STOP_TIMEOUT="$CLI_TIMEOUT"
-if ! declare -p DS41_HOSTS >/dev/null 2>&1; then DS41_HOSTS="spark-01 spark-02 spark-03 spark-04"; fi
+if ! declare -p DS41_HOSTS >/dev/null 2>&1; then DS41_HOSTS="$DEF_HOSTS"; fi
 if ! declare -p DS41_SSH >/dev/null 2>&1; then DS41_SSH="ssh -o BatchMode=yes -o ConnectTimeout=10"; fi
 
 get_array DS41_HOSTS split; HOSTS=(${REPLY_ARR[@]+"${REPLY_ARR[@]}"})
 get_array DS41_SSH split;   SSH_CMD=(${REPLY_ARR[@]+"${REPLY_ARR[@]}"})
 
-[[ ${#HOSTS[@]} -eq 4 ]] || die "DS41_HOSTS must list exactly 4 hosts (got ${#HOSTS[@]})"
+[[ ${#HOSTS[@]} -eq $WORLD_SIZE ]] || die "DS41_HOSTS must list exactly $WORLD_SIZE hosts (got ${#HOSTS[@]})"
 for idx in $RANKS; do
   [[ "${HOSTS[$idx]}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]] || die "invalid host at rank $idx: '${HOSTS[$idx]}'"
   for ((j = 0; j < idx; j++)); do
@@ -279,7 +292,7 @@ for idx in $RANKS; do
 done
 
 if [[ "$rc" == 0 ]]; then
-  echo "stop: all 4 ranks stopped"
+  echo "stop: all ${WORLD_SIZE} ranks stopped"
 else
   echo "stop: FAILED on at least one rank" >&2
 fi

@@ -137,7 +137,53 @@ All are `/24` networks with MTU 9000 and no IPv6. The map with the entry for ran
 
 **Hosts:** allow unlimited locked memory (`ulimit -l unlimited`). The limit must apply to non-interactive SSH sessions (check with `ssh HOST 'ulimit -l'`), because the launcher starts the ranks that way and neither sets nor checks it. On kernel 7.0 also boot with `kho=off`; without it, registering memory with the NIC can fail. See `sparknet`'s [topology](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/topology.md) and [host](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/host-prerequisites.md) guides.
 
-## Verify
+## Three nodes (experimental)
+
+**Status: never run on hardware.** The offline host tests pass, but there has been no CUDA build and no 3-node run yet. The engine therefore refuses `--world-size 3` unless `DS41_ENABLE_TP3=1` is set on every rank. The launcher below sets it.
+
+With three Sparks and three cables, every node is one hop from both others. This path is part of `ds41-fast` and does not use `sparknet`: leave out `SPARKNET_DIR`, `DS41_SPARKNET_MAP` and the JSON map.
+
+**Cables.** Port 0 goes to the next rank, port 1 to the previous one. Each cable needs two `/24` subnets, one per device pair:
+
+| Cable | First device pair (`rocep1s0f0` → `rocep1s0f1`) | Second device pair (`roceP2p1s0f0` → `roceP2p1s0f1`) |
+| :--- | :--- | :--- |
+| Rank 0 → 1 | `10.12.1.1` → `10.12.1.2` | `10.12.2.1` → `10.12.2.2` |
+| Rank 1 → 2 | `10.23.1.2` → `10.23.1.3` | `10.23.2.2` → `10.23.2.3` |
+| Rank 2 → 0 | `10.13.1.3` → `10.13.1.1` | `10.13.2.3` → `10.13.2.1` |
+
+**Settings that differ from four nodes:**
+
+- `DS41_PEERS` lists the three management-LAN addresses. They carry the handshakes and control traffic. The cable addresses do not work here, because no single one is reachable from both other nodes.
+- `DS41_VERBS` lists four devices in this order: two for the cable to the next rank, two for the cable to the previous rank. Both devices of a cable use the same GID index. If your ports are cabled the other way round, swap the two pairs.
+- The launcher starts with a smaller KV pool (`DS41_KV_TOKENS=2097152`) and Engram cache (`DS41_ENGRAM_CACHE_MIB=2048`), because each node holds a third of the model instead of a quarter. Raise them only after checking `MemAvailable`.
+
+**Pack.** A four-rank pack cannot be reused. The shards are uneven (24, 24 and 16 attention heads), and the engine checks them when it loads:
+
+```bash
+PACK="$HOME/models/ds41-pack-tp3"
+python3 pack/pack_model_1214.py --model-dir "$MODEL" --all-ranks --world-size 3 --out-dir "$PACK"
+python3 pack/export_aux_tables_1214.py --model-dir "$MODEL" --world-size 3 --out-dir "$PACK" --split-engram --cert-int8
+cp "$MODEL/tokenizer.json" "$PACK/tokenizer.json"
+python3 -B pack/export_engram_hash_1214.py --tokenizer "$PACK/tokenizer.json" --out-dir "$PACK"
+```
+
+Copy the files to the nodes as in [running.md](running.md#3-distribute-and-verify-each-rank), with three hosts, ranks `0 1 2` and `ds41-pack-tp3`.
+
+**Launch:**
+
+```bash
+cp scripts/cluster3.conf.example cluster3.conf   # then set hosts, peers and devices
+bash scripts/cluster_3x_start.sh --config cluster3.conf --no-vision --dry-run
+bash scripts/cluster_3x_start.sh --config cluster3.conf --no-vision
+curl -fsS http://127.0.0.1:8199/health_generate
+bash scripts/cluster_3x_stop.sh --config cluster3.conf
+```
+
+Both scripts call the four-node ones with `--world-size 3`, so all other options are the same. Every rank should log `EXPERIMENTAL world_size=3`, and later `READY engine='ds41-fast-sm121a-v0.6-tp3'`.
+
+**Expect it to be slower than four ranks** (not measured yet). Host-side collectives replace the GPU ring, and sequence-parallel prefill, graph capture and the async Engram paths stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
+
+## Verify (four nodes)
 
 **1. Check the map and each node** (changes nothing). Run in the `sparknet` checkout, the second command on every node with its own name:
 

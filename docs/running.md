@@ -187,6 +187,8 @@ Copy the template once. Replace the documentation addresses `198.51.100.11` thro
 
 **Switchless ring:** `DS41_PEERS` takes the management-LAN addresses instead, `DS41_VERBS` stays at its default, and `DS41_SPARKNET_MAP=/abs/path/nodes.json` goes in `DS41_ENV`. See the [ring guide](switchless-ring.md#configure-and-launch).
 
+**Three nodes (experimental, not yet run on hardware):** needs its own pack, config and launcher. See [three nodes](switchless-ring.md#three-nodes-experimental).
+
 ```bash
 if [[ ! -e cluster.conf ]]; then cp scripts/cluster.conf.example cluster.conf; fi
 "${EDITOR:-vi}" cluster.conf

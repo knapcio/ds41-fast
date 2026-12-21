@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Experimental three-node ring (`--world-size 3`), off by default:** three Sparks with one direct cable between each pair, no switch. The packer writes uneven shards (24/24/16 heads, 43104/43104/43072 vocabulary rows), and the engine, loader, Engram gather and launcher (`scripts/cluster_3x_start.sh`) accept three ranks. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank. Only host tests have run so far: there is no CUDA build, 3-node run or benchmark yet. Four-node defaults are unchanged. See [switchless-ring.md](docs/switchless-ring.md#three-nodes-experimental).
+
 ## v0.11.1 — 2026-12-21
 
 Faster long-context prefill (16K asymmetric split aligned to exact 128-row attention tiles), dramatically faster staggered multi-user latency without sacrificing large-prompt slicing, faster `C=1` adaptive speculation ramp-up (`5 → 7` instant promotion + profit-gated `K=8`), and targeted edge-case fixes.

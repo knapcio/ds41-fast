@@ -1,0 +1,17 @@
+# EXPERIMENTAL switchless 3-node ring. Copy to cluster3.conf and use it with scripts/cluster_3x_start.sh.
+# Keep hosts, peers and rank files in the same order. See docs/switchless-ring.md.
+DS41_HOSTS=(spark-01 spark-02 spark-03)
+# Management-LAN addresses: every node must reach every other node on them.
+DS41_PEERS=198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610
+# Two devices of the cable to the next rank, then two of the cable to the previous rank.
+DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3
+DS41_PORT=8199
+DS41_MAX_SLOTS=16
+DS41_KV_TOKENS=2097152
+DS41_MAX_MODEL_LEN=1048576
+DS41_ENGRAM_SAFETY_FLOOR_MIB=4096
+DS41_MIN_FREE_MIB=3072
+DS41_HEALTH_TIMEOUT=300
+
+# Keep the array on one line. The launcher adds DS41_ENABLE_TP3=1.
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=2048)

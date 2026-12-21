@@ -11,6 +11,9 @@ HERE = Path(__file__).resolve().parent
 START = HERE / "cluster_4x_start.sh"
 STOP = HERE / "cluster_4x_stop.sh"
 EXAMPLE = HERE / "cluster.conf.example"
+START3 = HERE / "cluster_3x_start.sh"
+STOP3 = HERE / "cluster_3x_stop.sh"
+EXAMPLE3 = HERE / "cluster3.conf.example"
 
 
 class LauncherTests(unittest.TestCase):
@@ -56,19 +59,19 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn(promoted, out, promoted)
         self.assertEqual(self.invoke(script=STOP, config=EXAMPLE.read_text()).count("acquire "), 4)
 
-    def test_engram_metadata_preflight(self):
+    def check_metadata_preflight(self, start, world):
         # Run the remote preflight locally. A missing manifest stops valid cases before startup.
         with tempfile.TemporaryDirectory() as work:
             pack = Path(work)
             (pack / "fake-ssh").write_text('exec bash -c "$2"\n')
-            for rank in range(4):
+            for rank in range(world):
                 (pack / f"rank{rank}.ds41").touch()
                 for layer in (1, 14):
                     (pack / f"engram_L{layer}_rank{rank}.bin").write_bytes(b"x")
             env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
             env.update(
                 DS41_SSH="bash fake-ssh",
-                DS41_PEERS="10.0.0.1:29610,10.0.0.2:29610,10.0.0.3:29610,10.0.0.4:29610",
+                DS41_PEERS=",".join(f"10.0.0.{rank + 1}:29610" for rank in range(world)),
                 DS41_PACK_DIR=".",
                 DS41_PREBOOT_COMPACT="0",
                 DS41_SERVE_BIN="/bin/bash",
@@ -78,11 +81,86 @@ class LauncherTests(unittest.TestCase):
             for contents in (None, b"", b"x"):
                 if contents is not None:
                     meta.write_bytes(contents)
-                result = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True,
+                result = subprocess.run(["bash", start], cwd=work, env=env, capture_output=True,
                                         text=True, timeout=15)
                 self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"pre-flight on {world} nodes", result.stdout)
                 error = "missing pack manifest" if contents else meta.name
-                self.assertEqual(result.stderr.count(error), 4, result.stderr)
+                self.assertEqual(result.stderr.count(error), world, result.stderr)
+            (pack / "rank1.ds41").unlink()
+            result = subprocess.run(["bash", start], cwd=work, env=env, capture_output=True,
+                                    text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stderr.count(f"missing TP{world} pack"), 1, result.stderr)
+
+    def test_engram_metadata_preflight(self):
+        self.check_metadata_preflight(START, 4)
+
+    def test_engram_metadata_preflight_three_nodes(self):
+        self.check_metadata_preflight(START3, 3)
+
+    def test_three_node_ring(self):
+        for config in ("", EXAMPLE3.read_text()):
+            out = self.invoke("--port", "8200", script=START3, config=config)
+            self.assertIn("v0.11.1 TP3", out)
+            self.assertIn("EXPERIMENTAL 3-node ring", out)
+            self.assertNotIn("TP4", out)
+            self.assertNotIn("rank3", out)
+            self.assertIn("ranks 1..2 bind no HTTP port", out)
+            self.assertIn("across 3 ranks", out)
+            self.assertEqual(out.count("--bind"), 1)
+            self.assertIn("--bind 127.0.0.1:8200", out)
+            self.assertEqual(out.count("--worker"), 2)
+            verbs = "rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3"
+            for text in ("--world-size 3 ", f"--verbs {verbs} ", "DS41_WORLD_SIZE=3 ", "DS41_ENABLE_TP3=1 ",
+                         "DS41_KV_TOKENS=2097152 ", "DS41_ENGRAM_CACHE_MIB=2048 ", "DS41_KV_PACKED_ONLY=1 ",
+                         "DS41_BATCH_INVARIANT_EXACT=1 ", "DS41_PACK_DIR=~/models/ds41-pack-tp3 "):
+                self.assertEqual(out.count(text), 3, text)
+        # The wrapper only adds --world-size 3; the four-node defaults never enable the 3-rank engine.
+        for args in (["--world-size", "3"], ["--world-size=3"]):
+            self.assertIn("v0.11.1 TP3", self.invoke(*args))
+        for out in (self.invoke(), self.invoke("--world-size", "4")):
+            self.assertIn("v0.11.1 TP4", out)
+            self.assertNotIn("DS41_ENABLE_TP3", out)
+
+        for script in (STOP3, STOP):
+            args = ["--world-size=3"] if script == STOP else []
+            out = self.invoke(*args, script=script, config=EXAMPLE3.read_text())
+            self.assertEqual(out.count("acquire "), 3)
+            self.assertNotIn("rank3", out)
+
+    def test_three_node_ring_rejects_bad_settings(self):
+        for script in (START, STOP):
+            for args in (["--world-size", "2"], ["--world-size=5"], ["--world-size="], ["--world-size", "03"]):
+                self.invoke(*args, script=script, reject="--world-size must be 3 or 4")
+            self.invoke("--world-size", script=script, reject="--world-size requires 3 or 4")
+            self.invoke("--world-size=4", "--world-size=3", script=script, reject="duplicate --world-size")
+        four_hosts = "DS41_HOSTS=(a b c d)\n"
+        for script in (START3, STOP3):
+            self.invoke(script=script, config=four_hosts, reject="exactly 3 hosts")
+            self.invoke("--world-size=4", script=script, reject="duplicate --world-size")
+        for script in (START, STOP):
+            self.invoke(script=script, config="DS41_HOSTS=(a b c)\n", reject="exactly 4 hosts")
+        peers4 = "10.0.0.1:1,10.0.0.2:1,10.0.0.3:1,10.0.0.4:1"
+        self.invoke(script=START3, DS41_PEERS=peers4, reject="exactly 3 IPv4:port")
+        self.invoke(DS41_PEERS=peers4.rpartition(",")[0], reject="exactly 4 IPv4:port")
+        self.invoke(script=START3, DS41_VERBS="rocep1s0f0:3,roceP2p1s0f0:3", reject="exactly four")
+        self.invoke(DS41_VERBS="a:3,b:3,c:3,d:3", reject="exactly two")
+        for entry, error in (("DS41_ENABLE_TP3=0", "refuses 3 ranks"), ("DS41_ENABLE_TP3=yes", "must be 0 or 1"),
+                             ("DS41_TRANSPORT=sparknet", "4-node ring transport"),
+                             ("DS41_SPARKNET_MAP=/tmp/map.json", "4-node ring transport")):
+            self.invoke(script=START3, config=f"DS41_ENV=({entry})", reject=error)
+
+        # The example's documentation addresses must stop a live launch before any SSH call.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+        result = subprocess.run(["bash", START3, "--config", EXAMPLE3], env={**env, "DS41_SSH": "false"},
+                                capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("RFC 5737", result.stderr)
+        self.assertIn("management-LAN IPv4", result.stderr)
+
+    def test_rollback_stops_the_same_world_size(self):
+        self.assertIn('stop_args=(--world-size "$WORLD_SIZE" --gen "$LAUNCH_GEN_ID")', START.read_text())
 
     def test_limits(self):
         self.invoke(DS41_PEERS="0.0.0.0:1,192.0.2.2:1,192.0.2.3:1,192.0.2.4:1", reject="DS41_PEERS")
