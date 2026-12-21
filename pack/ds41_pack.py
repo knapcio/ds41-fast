@@ -41,6 +41,31 @@ DTYPE_MAP = {
 }
 
 
+VOCAB_SHARD_BLOCK = 32  # kScaleBlock in include/ds41_tp_layout.hpp
+
+
+def tp_shard_range(total: int, rank: int, world: int, block: int = 0) -> Tuple[int, int]:
+    """Half-open [begin, end) of `total` owned by `rank`.
+
+    Splits evenly when `world` divides `total` (every TP4 tensor). Otherwise `block` must be set and
+    the split follows split_blocks() in include/ds41_tp_layout.hpp: whole blocks, spare blocks to the
+    lowest ranks, a short tail to the last rank. TP3 vocabulary: 43104 / 43104 / 43072 rows.
+    """
+    if world <= 0 or not (0 <= rank < world):
+        raise ValueError(f"Invalid TP rank {rank} for world_size={world}")
+    if total % world == 0:
+        per = total // world
+        return rank * per, (rank + 1) * per
+    if block <= 0:
+        raise ValueError(f"{total} not divisible by world_size={world}")
+    base, spare = divmod(total // block, world)
+    if base == 0:
+        raise ValueError(f"{total} has fewer than {world} blocks of {block}")
+    begin = (rank * base + min(rank, spare)) * block
+    end = total if rank == world - 1 else begin + (base + (1 if rank < spare else 0)) * block
+    return begin, end
+
+
 def classify_section(name: str) -> int:
     if name.startswith("embed.") or name.startswith("head.") or name == "norm.weight":
         return 0  # SEC_EMBED_HEAD

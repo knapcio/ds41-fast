@@ -251,8 +251,12 @@ def rebalance_layer(
     total_rows: int,
     in_place: bool = False,
     verify: bool = False,
+    world_size: int = WORLD_SIZE,
 ) -> List[Path]:
-    in_paths = [input_dir / f"engram_L{layer_id}_rank{r}.bin" for r in range(WORLD_SIZE)]
+    """Input and output have the same world size; the V1 shards must have been split for it."""
+    if not 1 <= world_size <= WORLD_SIZE:
+        raise ValueError(f"Unsupported world_size={world_size}; expected 1..{WORLD_SIZE}")
+    in_paths = [input_dir / f"engram_L{layer_id}_rank{r}.bin" for r in range(world_size)]
     for p in in_paths:
         if not p.is_file():
             raise FileNotFoundError(f"Missing input shard: {p}")
@@ -261,11 +265,11 @@ def rebalance_layer(
             if hdr is not None:
                 raise ValueError(f"Input shard {p} is already DS41ENG2 V2 balanced!")
 
-    part_rows = (total_rows + WORLD_SIZE - 1) // WORLD_SIZE
-    v1_starts = [min(r * part_rows, total_rows) for r in range(WORLD_SIZE)]
-    v1_ends = [min((r + 1) * part_rows, total_rows) for r in range(WORLD_SIZE)]
+    part_rows = (total_rows + world_size - 1) // world_size
+    v1_starts = [min(r * part_rows, total_rows) for r in range(world_size)]
+    v1_ends = [min((r + 1) * part_rows, total_rows) for r in range(world_size)]
 
-    head_owner = [h % WORLD_SIZE for h in range(NUM_HEADS)]
+    head_owner = [h % world_size for h in range(NUM_HEADS)]
     out_paths: List[Path] = []
     tmp_paths: List[Path] = []
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -274,7 +278,7 @@ def rebalance_layer(
     writers: List[Packed4kRowWriter] = []
     rank_headers: List[dict] = []
     try:
-        for r in range(WORLD_SIZE):
+        for r in range(world_size):
             head_local_start: List[int] = []
             local_acc = 0
             for h in range(NUM_HEADS):
@@ -286,7 +290,7 @@ def rebalance_layer(
             hdr_bytes = encode_header_v2(
                 layer_id=layer_id,
                 rank=r,
-                world_size=WORLD_SIZE,
+                world_size=world_size,
                 head_owner=head_owner,
                 head_global_start=head_global_start,
                 head_num_rows=head_num_rows,
@@ -368,8 +372,23 @@ def run_self_test() -> None:
             assert len(owned) == 6
             ords = [h // HEADS_PER_ORDER for h in owned]
             assert ords == [0, 0, 1, 1, 2, 2], f"Rank {r} unbalanced orders: {ords}"
+        # Three ranks: 8 heads each, two or three per n-gram order
+        for r in range(3):
+            ords = [h // HEADS_PER_ORDER for h in range(NUM_HEADS) if h % 3 == r]
+            assert len(ords) == 8 and all(ords.count(o) in (2, 3) for o in range(3)), (r, ords)
 
     # 2. Synthetic V1 -> V2 end-to-end rebalance + 0-byte-diff verification + corruption check
+    for world_size in (WORLD_SIZE, 3):
+        _self_test_rebalance(world_size)
+
+    print(
+        f"[rebalance_engram_shards] SELF-TEST PASS "
+        f"(L1={ENGRAM_TABLE_SIZE[1]}, L14={ENGRAM_TABLE_SIZE[14]}, 2+2+2 balanced, 0-byte diff verified, "
+        "world_size 4 and 3)"
+    )
+
+
+def _self_test_rebalance(world_size: int) -> None:
     synth_layout = compute_layer_head_layout(vocab=32)
     with tempfile.TemporaryDirectory(prefix="ds41_engram_rebal_") as td:
         v1_dir = Path(td) / "v1"
@@ -377,9 +396,9 @@ def run_self_test() -> None:
         v1_dir.mkdir()
         for lid in ENGRAM_LAYERS:
             primes, offsets, tot = synth_layout[lid]
-            part = (tot + WORLD_SIZE - 1) // WORLD_SIZE
+            part = (tot + world_size - 1) // world_size
             # Write synthetic V1 shards with unique deterministic bytes per global row
-            for r in range(WORLD_SIZE):
+            for r in range(world_size):
                 g0 = min(r * part, tot)
                 g1 = min((r + 1) * part, tot)
                 p = v1_dir / f"engram_L{lid}_rank{r}.bin"
@@ -404,22 +423,20 @@ def run_self_test() -> None:
                 total_rows=tot,
                 in_place=False,
                 verify=True,
+                world_size=world_size,
             )
-            assert len(out_files) == WORLD_SIZE
+            assert len(out_files) == world_size
             for r, of in enumerate(out_files):
                 raw_p0 = of.read_bytes()[:PAGE_BYTES]
                 hdr = decode_header_v2(raw_p0)
                 assert hdr is not None
                 assert hdr["layer_id"] == lid and hdr["rank"] == r and hdr["total_rows"] == tot
+                assert hdr["world_size"] == world_size
+                assert hdr["head_owner"] == [h % world_size for h in range(NUM_HEADS)]
                 # Flip 1 bit in header and ensure digest rejects it
                 bad = bytearray(raw_p0)
                 bad[60] ^= 0x01
                 assert decode_header_v2(bytes(bad)) is None
-
-    print(
-        f"[rebalance_engram_shards] SELF-TEST PASS "
-        f"(L1={ENGRAM_TABLE_SIZE[1]}, L14={ENGRAM_TABLE_SIZE[14]}, 2+2+2 balanced, 0-byte diff verified!)"
-    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -429,6 +446,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--in-place", action="store_true", help="Atomically replace V1 shards in --input-dir")
     ap.add_argument("--verify", action="store_true", help="Read back every row and assert 0-byte diff")
     ap.add_argument("--layers", type=int, nargs="+", default=list(ENGRAM_LAYERS), help="Engram layer IDs (default: 1 14)")
+    ap.add_argument("--world-size", type=int, default=WORLD_SIZE,
+                    help="World size the V1 shards were split for (default: 4)")
     ap.add_argument("--self-test", action="store_true", help="Run built-in unit & 0-byte-diff verification test")
     args = ap.parse_args(argv)
 
@@ -447,7 +466,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if lid not in layout:
             raise ValueError(f"Unsupported Engram layer_id={lid}; expected one of {ENGRAM_LAYERS}")
         primes, offsets, tot = layout[lid]
-        print(f"[rebalance_engram_shards] Rebalancing L{lid} ({tot} rows, 24 heads -> 2+2+2 per rank)...")
+        print(f"[rebalance_engram_shards] Rebalancing L{lid} ({tot} rows, 24 heads -> {args.world_size} ranks)...")
         rebalance_layer(
             layer_id=lid,
             input_dir=args.input_dir,
@@ -457,6 +476,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             total_rows=tot,
             in_place=args.in_place,
             verify=args.verify,
+            world_size=args.world_size,
         )
         print(f"[rebalance_engram_shards] L{lid} DONE (verify={args.verify})")
     return 0
