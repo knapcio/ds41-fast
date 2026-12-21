@@ -52,6 +52,8 @@
 #include "ds41_sharded_reads.cuh"
 #include "ds41_c1_dinkelbach.hpp"
 #include "ds41_c1_routing_tree.hpp"
+#include "ds41_prompt_lookup.hpp"
+#include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_prefix_cancel_park.hpp"

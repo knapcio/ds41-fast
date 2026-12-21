@@ -156,6 +156,14 @@ $(BUILD)/test_c1_tree_cost_v2_host: tests/test_c1_tree_cost_v2_host.cpp include/
 	$(CXX) $(CXXFLAGS) tests/test_c1_tree_cost_v2_host.cpp -o $@
 test-host: $(BUILD)/test_c1_tree_cost_v2_host
 
+$(BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include/ds41_prompt_lookup.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_prompt_lookup_host.cpp -o $@
+test-host: $(BUILD)/test_prompt_lookup_host
+
+$(BUILD)/test_c1_adaptive_depth_host: tests/test_c1_adaptive_depth_host.cpp include/ds41_c1_adaptive_depth.hpp include/ds41_prompt_lookup.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_block_verify.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_c1_adaptive_depth_host.cpp -o $@
+test-host: $(BUILD)/test_c1_adaptive_depth_host
+
 $(BUILD)/test_stochastic_sam_host: tests/test_stochastic_sam_host.cpp include/ds41_stochastic_sam.hpp include/ds41_block_verify.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_stochastic_sam_host.cpp -o $@
 
@@ -661,6 +669,8 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_fp4_e2m1_midpoints_host
 	./$(BUILD)/test_c1_dinkelbach_host
 	./$(BUILD)/test_c1_tree_cost_v2_host
+	./$(BUILD)/test_prompt_lookup_host
+	./$(BUILD)/test_c1_adaptive_depth_host
 	./$(BUILD)/test_stochastic_sam_host
 	./$(BUILD)/test_cdfp16_rs_host
 	./$(BUILD)/test_tage_ras_host
@@ -896,6 +906,12 @@ $(ASAN_BUILD)/test_p17b_mhc_host: tests/test_p17b_mhc_host.cpp include/ds41_mhc_
 $(ASAN_BUILD)/test_c1_tree_cost_v2_host: tests/test_c1_tree_cost_v2_host.cpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_routing_tree.hpp include/ds41_request_spec_state.hpp include/ds41_c1_decode.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_c1_tree_cost_v2_host.cpp -o $@
 
+$(ASAN_BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include/ds41_prompt_lookup.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_prompt_lookup_host.cpp -o $@
+
+$(ASAN_BUILD)/test_c1_adaptive_depth_host: tests/test_c1_adaptive_depth_host.cpp include/ds41_c1_adaptive_depth.hpp include/ds41_prompt_lookup.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_block_verify.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_c1_adaptive_depth_host.cpp -o $@
+
 $(ASAN_BUILD)/test_dspark_m3_pdl_host: tests/test_dspark_m3_pdl_host.cpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_gpu_direct_ring.hpp include/ds41_startup_agree.hpp include/ds41_config.h include/ds41_pack.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_dspark_m3_pdl_host.cpp -o $@
 
@@ -954,6 +970,8 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_paired_32k_w1w3_host \
 	$(ASAN_BUILD)/test_p17b_mhc_host \
 	$(ASAN_BUILD)/test_c1_tree_cost_v2_host \
+	$(ASAN_BUILD)/test_prompt_lookup_host \
+	$(ASAN_BUILD)/test_c1_adaptive_depth_host \
 	$(ASAN_BUILD)/test_w4_wpr_dualconf_host \
 	$(ASAN_BUILD)/test_dspark_m3_pdl_host \
 	$(ASAN_BUILD)/test_c2t_calibrator_host \

@@ -151,6 +151,12 @@ struct ds41_engine_t {
     bool c1_routing_tree = true;
     ds41::c1::TreeCostV2Config c1_tree_cost_v2{};
     ds41::c1::TreePlantIdTable c1_tree_plant_id{};
+    ds41::c1::C1AdaptConfig c1_adapt_cfg{}; // Opt-in v0.11.0 C=1 adaptive depth (K5..8) + indexed PLD + spec stats
+    ds41::c1::C1SpecStats   c1_spec_stats{};
+    void log_c1_spec_stats(const char* tag) const noexcept {
+        if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
+        c1_spec_stats.log_summary(tag);
+    }
     ds41::routing::DualConfCutoffConfig c1_dual_conf_cfg{}; // Wave 4 opt-in: DS41_C1_DUAL_CONF_CUTOFF (default 0, TVD=0)
     ds41::routing::C2TCalibratorConfig c1_c2t_calib_cfg{};  // Opt-in: DS41_C1_C2T_CALIB (default 0, 30-param logistic, TVD=0, BINV=1)
     ds41::p36c::TreePolicy tree_policy{};

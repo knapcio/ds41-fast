@@ -128,7 +128,20 @@ struct ActiveReq {
     ds41::CedKvStateMachine kv;
     ds41::SkeletonSamIndex sam;
     ds41::CopyPredictionDrafter copy_drafter;
+    std::unique_ptr<ds41::pld::PromptLookup> pld_index; // Opt-in DS41_C1_PLD=1 allocation-free per-request 4-gram index
+    ds41::c1::C1AdaptiveDepthState c1_adapt_state{};    // Opt-in DS41_C1_ADAPT_DEPTH=1 / DS41_C1_PLD=1 request-local state
     ds41::CensoredAcceptanceTracker accept_tracker{0.90f, 4.0f, 1.0f};
+
+    // Shared committed-token hook: feeds per-request SAM + PLD (or legacy copy_drafter when PLD is off).
+    // Must ONLY be called on real committed tokens (never rejected drafts, discarded forks, or quarantined output).
+    void on_committed_token(int32_t tok) {
+        sam.append_tokens(&tok, 1);
+        if (pld_index) {
+            pld_index->append(tok);
+        } else {
+            copy_drafter.add_source_tokens(&tok, 1);
+        }
+    }
     ds41::BlockVerifySurvivalEstimator ew_estimator;
     ds41::DsparkMarginIrls margin_irls;             // Pass 15B: 6-param online Newton-IRLS margin/conf calibrator
     ds41::AdaptiveWideCopyPolicy wide_copy_policy;  // Pass 15B: Kaplan-Meier right-censored adaptive wide-copy policy
