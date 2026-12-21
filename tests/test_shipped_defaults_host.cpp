@@ -27,6 +27,7 @@
 #include "ds41_conc_unify.hpp"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_decode_ar_overlap.hpp"
+#include "ds41_decode_graph.hpp"
 #include "ds41_decode_fused.cuh"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
@@ -128,6 +129,7 @@ std::vector<Row> table() {
         {"DS41_ENGRAM_LOOKAHEAD", "1", kOn, [] { return b(ds41::engram::engram_lookahead_enabled_from_env()); }},
         {"DS41_ENGRAM_READ_RINGS", "4", kOn, [] { return n(ds41::engram::read_rings_from_env()); }},
         {"DS41_KV_PACKED_ONLY", "1", kOn, [] { return b(ds41::kv_layout::kv_packed_only_from_env()); }},
+        {"DS41_CSA2_SHARED_BIGM", "1", kOn, [] { return b(ds41::runtime::csa2_shared_bigm_enabled()); }},
         {"DS41_LONGCTX_CERT_PRUNE", "1", kOn, {}, flags, "parse_env_tristate(\"DS41_LONGCTX_CERT_PRUNE\") != 0"},
         // Speculation
         {"DS41_SPEC_VERIFY_MODE", "gumbel", kValue, [] {
@@ -165,6 +167,9 @@ std::vector<Row> table() {
         {"DS41_PREFILL_SLICE_ADAPTIVE", "1", kOn, [] { return b(ds41::prefill_slice::Config::from_env().adaptive); }},
         {"DS41_STREAM_PACE", "1", kOn, {}, "front/src/pace.rs", "true // default enabled (DS41_PREFILL_SLICE_ADAPTIVE defaults to 1)"},
         {"DS41_PROFILED_BUDGET", "1", kOn, [] { return b(ds41::profiled_budget::Config::from_env().enabled); }},
+        {"DS41_C64_K0_MIN_SLOTS", "0", kValue, [] { return n(ds41::conc_unify::env_c64_k0_min_slots()); }},
+        {"DS41_DECODE_MAX_M", "192", kValue, [] {
+            return n(ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M"))); }},
         {"DS41_CONC_UNIFY", "1", kOn, [] { return b(ds41::conc_unify::env_conc_unify()); }},
         {"DS41_C64_COPY_ONLY", "1", kOn, [] { return b(ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY"))); }},
         {"DS41_SPEC_MEM", "0", kOptIn, [] { return b(ds41::explicit_opt_in("DS41_SPEC_MEM")); }},

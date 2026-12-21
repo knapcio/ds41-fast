@@ -575,7 +575,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const float dspark_mk_scale   = use_dev_scales ? proposal_mk_scale_   : env_dspark_mk_scale();
     const bool use_fused_markov_argmax_eff = use_fused_markov_argmax && !use_dev_scales;
     const bool will_use_p15d_body =
-        dspark_cfg_.body_opt && (blk >= 2) && (M_d >= 2 && M_d <= 128) &&
+        dspark_cfg_.body_opt && (blk >= 2) && (M_d >= 2 && M_d <= kMaxVerifyRows) &&
         (H == kHiddenSize) && (dsp.num_layers >= 1) &&
         (d_dspark_mhc_split_ != nullptr) && (d_dspark_mhc_arrive_ != nullptr) && (d_dspark_dedup_ids_ != nullptr);
     dspark_conf_x_pre_ptr_ = (will_use_p15d_body && body_needs_conf) ? d_o_local_ : d_h4_b_;

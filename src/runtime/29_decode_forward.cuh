@@ -615,6 +615,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     // comp_pair_even, comp_save_even, fork_meta, sample_seeds/pos/temps, batch_win_prev) into
     // ONE single pinned->device `cudaMemcpyAsync` on fixed CUDA-Graph-invariant addresses!
     DecodeGraphGateInput gin{};
+    gin.max_m = cfg_.decode_max_m;
     gin.is_prefill            = (prompt_total_len > 0u) || last_only_head || slice_tails_head;
     struct ForwardPrefillScopeGuard {
         Ds41Tp4Runtime* rt;
@@ -1236,7 +1237,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 }
             }
 
-            // 4. Build exact 0-ULP base DecodeGraphKey covering every host branch inside M <= kDecodeGraphMaxM (96)
+            // 4. Build exact 0-ULP base DecodeGraphKey covering every host branch inside M <= kDecodeGraphMaxM (192)
             int max_pos_batch = 0;
             int min_pos_batch = (M > 0) ? positions[0] : 0;
             bool all_same_slot = true;
@@ -1280,7 +1281,15 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (lmhead_pdl_enabled_ ? 0x40u : 0x00u));
             gkey_base.longctx_flags = lctx_on ? (env_longctx_shared_idx() ? 1u : 0u) |
                                                 (env_longctx_cert_prune() ? 2u : 0u) : 0u;
-            gkey_base.lctx_runs = lctx_decode_graph_mask(lctx_on, all_same_slot, gkey_base.short_idx_skip);
+            // Captured tile offsets depend on run boundaries, never on physical slot IDs.
+            if (lctx_on && env_longctx_shared_idx() &&
+                csa2_shared_decode(cfg_.csa2_shared_bigm, gin.is_prefill, M) &&
+                (gkey_base.short_idx_skip & 3u) != 3u) {
+                gkey_base.longctx_flags |= 4u;
+                gkey_base.lctx_runs = lctx_run_mask(slot_ids, M);
+            } else {
+                gkey_base.lctx_runs = lctx_decode_graph_mask(lctx_on, all_same_slot, gkey_base.short_idx_skip);
+            }
             gkey_base.generation         = decode_graphs_.generation();
 
             struct PreloadScopeGuard {

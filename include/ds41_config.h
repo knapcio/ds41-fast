@@ -107,6 +107,13 @@ inline constexpr uint64_t resolve_min_free_ram_mib(uint64_t cfg_min_free_ram_mib
 inline constexpr uint64_t kOdirectAlignBytes = 65536; // 64 KiB O_DIRECT alignment
 
 // Batching limits (v0.3 supports C1..C64 slots, up to M=512 decode rows, 12 prose / 256 copy spec rows)
+inline constexpr int kMaxVerifyRows = 192;
+inline constexpr int kDsparkRouterWords = 8;
+inline constexpr int kDsparkRouterRows = 32 * kDsparkRouterWords;
+inline constexpr bool dspark_router_rows_ok(int rows) noexcept {
+    return rows > 0 && rows <= kDsparkRouterRows;
+}
+static_assert(kMaxVerifyRows <= kDsparkRouterRows && kDsparkRouterRows * kDsparkTopK < 65536);
 inline constexpr int kMaxSlots               = 64;
 inline constexpr int kMaxProseSpecRowsPerReq = 12;  // 1 root + variable-length Markov/EAGLE tree
 inline constexpr int kMaxCopySpecRowsPerReq  = 256; // 8 -> 32 -> 64 -> 128 -> 192 -> 256 copy verifier

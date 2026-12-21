@@ -22,6 +22,7 @@
 #include "ds41_longctx_decode.hpp"
 #include "ds41_longctx_radix_cand.hpp"
 #include "ds41_decode_attn_swa.hpp"
+#include "ds41_decode_graph.hpp"
 #include "ds41_pack.h"
 
 #include <cuda_bf16.h>
@@ -5599,7 +5600,8 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
     int num_splits, int score_stride,
     int tp_rank = 0, int tp_world = 1,
     int max_c_len_global = 0,
-    bool seed_only = false, const int32_t* cutoffs = nullptr
+    bool seed_only = false, const int32_t* cutoffs = nullptr,
+    ds41::runtime::LctxQueryGroups groups = {}
 ) {
     static_assert(Q_GRP == 1 || Q_GRP == 2 || Q_GRP == 4 || Q_GRP == 6 || Q_GRP == 8,
                   "Q_GRP must be 1, 2, 4, 6, or 8");
@@ -5607,7 +5609,10 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
     constexpr int WARPS_PER_Q = (Q_GRP == 1) ? 8 : (Q_GRP == 2) ? 4 : (Q_GRP == 4) ? 2 : 1;
 
     const int split_id = static_cast<int>(blockIdx.x);
-    const int m0 = static_cast<int>(blockIdx.y) * Q_GRP;
+    const int group = static_cast<int>(blockIdx.y);
+    const int m0 = groups.count ? groups.offsets[group] : group * Q_GRP;
+    // Predicate every load, short-row write and histogram flush on this run.
+    const int row_end = groups.count ? groups.offsets[group + 1] : M;
     if (m0 >= M || split_id >= num_splits) return;
 
     const int tid  = static_cast<int>(threadIdx.x);
@@ -5621,7 +5626,7 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
     __shared__ int32_t sm_c_len[Q_GRP];
     if (tid < Q_GRP) {
         const int gm = m0 + tid;
-        sm_c_len[tid] = (gm < M) ? ((positions[gm] + 1) / ratio) : 0;
+        sm_c_len[tid] = (gm < row_end) ? ((positions[gm] + 1) / ratio) : 0;
     }
     __syncthreads();
 
@@ -5634,7 +5639,7 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
             #pragma unroll
             for (int q = 0; q < Q_GRP; ++q) {
                 const int gm = m0 + q;
-                if (gm < M) {
+                if (gm < row_end) {
                     const int cl = sm_c_len[q];
                     if (tid == 0) {
                         out_topk_n[gm] = cl;
@@ -5677,7 +5682,7 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
 
     const int my_gm = m0 + my_q;
     const int my_c_len = sm_c_len[my_q];
-    const bool my_active = (my_gm < M) && ((tp_world > 1) ? (my_c_len > key_base) : (my_c_len > TOP_K));
+    const bool my_active = (my_gm < row_end) && ((tp_world > 1) ? (my_c_len > key_base) : (my_c_len > TOP_K));
 
     LctxMxf4QueryRegs qr;
     if (my_active) {
@@ -5689,7 +5694,7 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
     // The usual common prefix takes one iteration. COW pages may require
     // several, including noncontiguous rows sharing a physical page.
     const int row = m0 + lane;
-    const bool live = lane < Q_GRP && row < M;
+    const bool live = lane < Q_GRP && row < row_end;
     const int len = live ? sm_c_len[lane] : 0;
     const int first_slot = slot_ids[m0];
     const int slot = FORKS && live ? slot_ids[row] : first_slot;
@@ -5864,7 +5869,7 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
     #pragma unroll
     for (int q = 0; q < Q_GRP; ++q) {
         const int gm = m0 + q;
-        const bool need_q = (gm < M) && ((tp_world > 1) ? (sm_c_len[q] > key_base) : (sm_c_len[q] > TOP_K));
+        const bool need_q = (gm < row_end) && ((tp_world > 1) ? (sm_c_len[q] > key_base) : (sm_c_len[q] > TOP_K));
         if (need_q) {
             uint32_t* g_hist = d_hist0 + static_cast<size_t>(gm) * kLctxRadixBins0;
             const uint16_t* s_hist = smHist + q * kLctxRadixBins0;
@@ -6226,7 +6231,8 @@ inline void launch_decode_indexer_mxf4_radix(
     bool allow_shared_slot = true,
     bool graph_safe = false,
     int qgrp_override = 0,
-    bool fork_aware = false, bool cert_prune = false
+    bool fork_aware = false, bool cert_prune = false,
+    ds41::runtime::LctxQueryGroups groups = {}
 ) {
     const int total_pages = (max_c_len + 63) >> 6;
     const int pages_per_rank = (total_pages + tp_world - 1) / tp_world;
@@ -6242,7 +6248,7 @@ inline void launch_decode_indexer_mxf4_radix(
             constexpr int QG = decltype(q_tag)::value;
             constexpr int THREADS = (QG == 6) ? 192 : 256;
             constexpr size_t SMEM = 8704 + QG * kLctxRadixBins0 * 2;
-            const int n_qgrp = (M + QG - 1) / QG;
+            const int n_qgrp = groups.count ? groups.count : (M + QG - 1) / QG;
             const int target_ctas = (rank_len >= 16384 || (dyn_graph_tp1 && max_c_len >= 16384)) ? 96 : 48;
             const int eff_pages = dyn_graph_tp1 ? std::max(rank_pages, (ws.max_c_len + 63) >> 6) : rank_pages;
             const int min_splits = std::max(1, (eff_pages + 1022) / 1023);
@@ -6251,7 +6257,7 @@ inline void launch_decode_indexer_mxf4_radix(
                 num_splits = std::min(num_splits, std::max(1, rank_pages));
             }
             // A key cutoff cannot certify exclusion from the best 2048 blocks.
-            const bool certify = cert_prune && layer_id != kCandidateSourceLayer && TOP_K <= kDecodeSeedKeys &&
+            const bool certify = cert_prune && ds41::runtime::csa2_cert_layer(layer_id) && TOP_K <= kDecodeSeedKeys &&
                 (dyn_graph_tp1 || rank_len > kDecodeSeedKeys);
             auto score = [&](auto forks, auto screen, int splits) {
                 lctx_csa2_indexer_mq_mxf4_radix_score_kernel<QG, TOP_K,
@@ -6261,7 +6267,7 @@ inline void launch_decode_indexer_mxf4_radix(
                         ws.d_ord_scores, ws.d_hist0, out_topk, out_topk_n, cand_count,
                         M, layer_id, src_idx, ratio, max_pages_per_slot, splits, score_stride,
                         tp_rank, tp_world, (tp_world > 1) ? max_c_len : 0,
-                        certify && !screen, screen ? ws.d_piv_idx : nullptr);
+                        certify && !screen, screen ? ws.d_piv_idx : nullptr, groups);
             };
             auto run = [&](auto forks) {
                 score(forks, std::false_type{}, certify ? kDecodeSeedKeys / 64 : num_splits);

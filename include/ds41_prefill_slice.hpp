@@ -155,6 +155,7 @@ struct ExecCapabilities {
     bool    enc_cqsp64                 = true;
     bool    longctx_opt                = true;
     bool    longctx_shared_idx         = true;
+    bool    csa2_shared_bigm           = true;
     bool    ced_w2_stream_p18b         = true;
     bool    decode_moe_opt             = true;
     bool    tc_decode_gemv             = true;
@@ -253,7 +254,8 @@ struct ExecCapabilities {
                (dspark_graph              ? (1ULL << 46) : 0ULL) |
                (dspark_ring_graph         ? (1ULL << 47) : 0ULL) |
                (dspark_int8_head          ? (1ULL << 48) : 0ULL) |
-               (cert_split_nibble         ? (1ULL << 49) : 0ULL);
+               (cert_split_nibble         ? (1ULL << 49) : 0ULL) |
+               (csa2_shared_bigm          ? (1ULL << 50) : 0ULL);
     }
 };
 

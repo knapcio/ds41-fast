@@ -171,7 +171,8 @@ struct ds41_engine_t {
     int sam_chain_max = 4;           // Pass 11A: DS41_SAM_CHAIN_MAX (default 4)
     int sam_chain_max_b = 2;         // Pass 17H: DS41_SAM_CHAIN_MAX_B (default 2: enable SAM_CHAIN only for B <= 2!)
     bool adaptive_k_enabled = true;  // Pass 5C/11D/12G: DS41_ADAPTIVE_K (default 1) — Expert-Union E[w_j] auction
-    int adaptive_max_rows = 96;      // Pass 5C Task C2: DS41_ADAPTIVE_MAX_ROWS (default 96)
+    int decode_max_m = ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M"));
+    int adaptive_max_rows = decode_max_m;
     ds41::MeasuredStepCurve step_curve = ds41::MeasuredStepCurve::gb10_default();
     ds41::spec_fork::OnlineProposalScaleController proposal_scale_ctrl; // Pass 15G (audit P1-4): device-staged online proposal scale ctrl
     uint64_t proposal_step_id = 0u;

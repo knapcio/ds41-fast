@@ -114,7 +114,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         }
         if (const char* amr = std::getenv("DS41_ADAPTIVE_MAX_ROWS")) {
             int parsed = std::atoi(amr);
-            if (parsed >= 8 && parsed <= ds41::runtime::kMaxPrefillBatch) eng->adaptive_max_rows = parsed;
+            if (parsed >= 8 && parsed <= ds41::runtime::kMaxPrefillBatch) eng->adaptive_max_rows = std::min(parsed, eng->decode_max_m);
         }
         eng->prop_cal_cfg = parse_proposal_calibrator_config_from_env();
         eng->proposal_scale_ctrl = ds41::spec_fork::OnlineProposalScaleController(eng->prop_cal_cfg);
@@ -477,6 +477,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
             fcfg.min_free_ram_mib = eff_min_free_mib;
+            fcfg.decode_max_m = eng->decode_max_m;
             fcfg.max_batch_tokens = std::min(env_chunk, fcfg.max_model_len);
             if (fcfg.max_batch_tokens < ds41::runtime::kMaxDecodeBatch) {
                 fcfg.max_batch_tokens = ds41::runtime::kMaxDecodeBatch;
@@ -783,7 +784,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.world_size     = cfg->world_size;
                 local_agree.max_slots      = cfg->max_slots;
                 local_agree.kv_pool_tokens = static_cast<uint32_t>(fcfg.kv_pool_tokens);
-                local_agree.max_graph_m    = static_cast<uint32_t>(std::max(1, ds41::runtime::kDecodeGraphMaxM));
+                local_agree.max_graph_m    = static_cast<uint16_t>(eng->decode_max_m);
                 local_agree.max_model_len = static_cast<uint32_t>(fcfg.max_model_len);
                 local_agree.engram_meta_digest = eng->engram_store.hash_digest();
                 local_agree.flags          = ds41::STARTUP_FLAG_NONE;
@@ -997,6 +998,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     &eff_min_free_mib, sizeof(eff_min_free_mib));
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &eng->c64_k0_min_slots, sizeof(eng->c64_k0_min_slots));
+                constexpr uint64_t ctrl_stride = ds41::ctrl::kRdmaCtrlSlotBytes;
+                local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                    &ctrl_stride, sizeof(ctrl_stride));
                 {
                     // Fold effective concurrent-unification settings (0ULL when off -> frozen v0.9.0 digest).
                     auto eff_cu = eng->conc_unify_cfg;

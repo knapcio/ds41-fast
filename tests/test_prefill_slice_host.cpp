@@ -829,6 +829,7 @@ static void test_startup_agreement_and_ring4_parity() {
     mutate_and_reject([](ps::ExecCapabilities& c) { c.enc_cqsp64 = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.longctx_opt = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.longctx_shared_idx = false; });
+    mutate_and_reject([](ps::ExecCapabilities& c) { c.csa2_shared_bigm = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.ced_w2_stream_p18b = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.decode_moe_opt = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.tc_decode_gemv = false; });

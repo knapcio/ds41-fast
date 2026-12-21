@@ -136,6 +136,7 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.enc_cqsp64                = env_enc_cqsp64();
     caps.longctx_opt               = env_longctx_opt();
     caps.longctx_shared_idx        = env_longctx_shared_idx();
+    caps.csa2_shared_bigm          = cfg_.csa2_shared_bigm;
     caps.strided_enc_indexer_mode  = env_strided_enc_indexer_mode();
     caps.strided_enc_indexer_min_clen = env_strided_enc_indexer_min_clen();
     caps.ced_cyclic4_sp            = ds41::cyclic4_ced::env_ced_cyclic4_sp();

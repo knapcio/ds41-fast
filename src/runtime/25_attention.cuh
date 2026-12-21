@@ -1747,7 +1747,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (h_slot_q[i] != h_slot_q[0]) { all_same_slot_q = false; break; }
                 }
                 const bool is_full_scan_layer = (layer_id <= kCandidateSourceLayer || max_c_len_q <= ds41::longctx::cand::max_keys);
-                const bool is_prefill_idx = (M_q >= 64 || force_prefill_kernels);
+                const bool grouped_decode = use_longctx && env_longctx_shared_idx() &&
+                    csa2_shared_decode(cfg_.csa2_shared_bigm, forward_is_prefill_ || force_prefill_kernels, M_q);
+                const bool is_prefill_idx = !grouped_decode && (M_q >= 64 || force_prefill_kernels);
                 bool lctx_dispatched = false;
 
                 if (use_longctx) {
@@ -1811,7 +1813,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                  dec_ag_bytes <= comm_.graph_max_allreduce_elems * sizeof(float));
                             const bool small_decode = !is_prefill_idx && M_q <= 8 && M_q <= lctx_ws_max_m_;
                             const bool shared_idx = small_decode && env_longctx_shared_idx();
-                            const bool cert_prune = small_decode && env_longctx_cert_prune();
+                            const bool cert_prune = (small_decode || grouped_decode) &&
+                                csa2_cert_layer(layer_id) && env_longctx_cert_prune();
                             if (use_tp4_dec_idx) {
                                 ds41::longctx::launch_decode_indexer_mxf4_radix(
                                     d_iq_packed_, d_iw_, d_slot_q, d_pos_q,
@@ -1833,7 +1836,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                     d_topk_q, d_topk_n_q, d_cand_blk_q, d_cand_cnt_q,
                                     M_q, layer_id, ratio, W);
                             } else {
-                                auto launch_rows = [&](int m0, int cm, int qg_eff) {
+                                auto launch_rows = [&](int m0, int cm, int qg_eff, LctxQueryGroups groups = {}) {
                                     ds41::longctx::launch_decode_indexer_mxf4_radix(
                                         d_iq_packed_ + m0, d_iw_ + static_cast<size_t>(m0) * kIndexHeads,
                                         d_slot_q + m0, d_pos_q + m0,
@@ -1846,9 +1849,14 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                         0, 1, nullptr, nullptr, stream_,
                                         /*allow_shared_slot=*/(qg_eff > 1),
                                         /*graph_safe=*/kv_cap_prechecked_,
-                                        /*qgrp_override=*/qg_eff, shared_idx, cert_prune);
+                                        /*qgrp_override=*/qg_eff, /*fork_aware=*/shared_idx, cert_prune, groups);
                                 };
-                                if (small_decode) {
+                                if (grouped_decode) {
+                                    for_each_lctx_grouped_tile(h_slot_q, M_q, lctx_ws_max_m_,
+                                        [&](int first, int count, LctxQueryGroups groups) {
+                                            launch_rows(first, count, groups.width, groups);
+                                        });
+                                } else if (small_decode) {
                                     // One fixed grid even for interleaved forks. Page identity and
                                     // causal ends come from replay-time slot_ids and positions.
                                     launch_rows(0, M_q, shared_idx ? pick_lctx_decode_target_qgrp(M_q) : 1);

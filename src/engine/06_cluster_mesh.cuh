@@ -1946,7 +1946,7 @@ public:
     }
 
     // Pass 16J Target 2: Unified control broadcast over dedicated Rail-0 RDMA Control Channel
-    // (<= 4080 B, parallel IBV_SEND_INLINE for <= 256 B -> ~2 us) with strict-FIFO TCP fallback.
+    // (one control slot, parallel IBV_SEND_INLINE for <= 256 B -> ~2 us) with strict-FIFO TCP fallback.
     bool broadcast_ctrl_packet(
         const void* data,
         size_t len,
@@ -5639,7 +5639,7 @@ private:
         bool* out_executed
     ) {
         if (out_executed) *out_executed = false;
-        if (world_size_ != 4 || p.M < 1 || p.M > ds41::dspark_p17f::kMaxMetaDraftM ||
+        if (world_size_ != 4 || p.M < 1 || p.M > ds41::dspark_p17f::kMaxMhcRingRows ||
             p.H != ds41::kHiddenSize || !p.d_self_f32 || !ring_direct_active() || poisoned_) {
             return true;
         }

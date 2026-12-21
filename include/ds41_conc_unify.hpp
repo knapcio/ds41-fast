@@ -8,13 +8,11 @@
 // legacy v0.9.0 parity with zero change to C=1 and zero StartupAgreement tag).
 //
 // When `DS41_CONC_UNIFY=1` (all sub-knobs independently overridable via env):
-//   1. Keeps `c64_k0_min_slots` at 48 even when `DS41_CONC_UNIFY=1` (Job 188
-//      live silicon: B_spec32 @ 48 beat K0 @ 32 by +45 tok/s; still overridable
-//      via DS41_C64_K0_MIN_SLOTS).
+//   1. Keep speculation enabled through C=64 unless explicitly overridden.
 //   2. Extends 0-ULP Certified INT8 LM Head to M <= 96 with single-read fused
 //      TC-INT8 Pass-1 (`M_TILE = 48/64/96`, zero yhat_f32 DRAM bounce, zero
 //      331 MB BF16 fallback at M=65..96).
-//   3. Enables cost-aware `DS41_PROFILED_BUDGET` across C = 2..64 & M <= 96
+//   3. Enables cost-aware `DS41_PROFILED_BUDGET` across C = 2..64 & M <= 192
 //      (strictly TVD = 0 under Gumbel / greedy verification; never affects C=1).
 //   4. Defaults `DS41_DSPARK_C16_BLK` to 3 for C >= 8 (cutting C=16 DSpark
 //      80 -> 48 rows and C=8 DSpark 40 -> 24 rows; BINV=1 + BlockVerify untouched).
@@ -37,8 +35,8 @@ namespace ds41::conc_unify {
 
 inline constexpr int kCertInt8DefaultMaxM = 64;
 inline constexpr int kCertInt8ExtMaxM     = 96;
-inline constexpr int kDefaultC64K0Slots   = 48;
-inline constexpr int kUnifyC64K0Slots     = 48; // Job 188 live silicon: 48 beats 32 by +45 tok/s at C=32
+inline constexpr int kDefaultC64K0Slots   = 0;
+inline constexpr int kUnifyC64K0Slots     = 0;
 inline constexpr int kDefaultProfiledMaxC = 16;
 inline constexpr int kExtProfiledMaxC     = 64;
 inline constexpr int kUnifyC16ShortBlk    = 3;
@@ -97,7 +95,7 @@ inline bool env_cert_int8_wide_fused() noexcept {
 
 // C64 K=0 target-only slot crossover:
 //   - Explicit valid DS41_C64_K0_MIN_SLOTS (0 or 17..kMaxSlots+1) ALWAYS takes precedence.
-//   - Otherwise 48 even under DS41_CONC_UNIFY=1 (Job 188: B_spec32 @ 48 won C=32 by +45 tok/s).
+//   - Zero disables the crossover.
 inline int resolve_c64_k0_min_slots(bool conc_unify, const char* env_val) noexcept {
     const int def_slots = conc_unify ? kUnifyC64K0Slots : kDefaultC64K0Slots;
     if (!env_val || !*env_val) return def_slots;
@@ -153,8 +151,15 @@ inline int resolve_profiled_budget_max_c(bool conc_unify, const char* env_val) n
     return def_c;
 }
 
+inline int decode_max_m(const char* raw) noexcept {
+    if (raw && std::strcmp(raw, "96") == 0) return 96;
+    if (raw && std::strcmp(raw, "128") == 0) return 128;
+    if (raw && std::strcmp(raw, "160") == 0) return 160;
+    return kMaxVerifyRows;
+}
+
 inline int resolve_profiled_budget_max_m(bool conc_unify, const char* env_val) noexcept {
-    const int cap = conc_unify ? kCertInt8ExtMaxM : kCertInt8DefaultMaxM;
+    const int cap = conc_unify ? kMaxVerifyRows : kCertInt8DefaultMaxM;
     if (!env_val || !*env_val) return cap;
     char* end = nullptr;
     const long m = std::strtol(env_val, &end, 10);
@@ -177,6 +182,7 @@ inline constexpr bool allow_k0_target_only_crossover(
 
 // DS41_C64_COPY_ONLY (unset, empty or "1" -> on, anything else -> off): at the K=0 crossover,
 // requests that are repeating their own earlier text still get prompt-lookup drafts. DSpark stays off.
+// The crossover needs an explicit DS41_C64_K0_MIN_SLOTS > 0; at the default 0 this never acts.
 inline bool parse_c64_copy_only_env(const char* v) noexcept {
     return v == nullptr || v[0] == '\0' || parse_strict_opt_in(v);
 }

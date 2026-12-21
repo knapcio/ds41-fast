@@ -1569,7 +1569,8 @@ __global__ __launch_bounds__(256, 1) void dspark_router_topk3_csr_kernel(
     int M, int E
 ) {
     constexpr int TOPK = kDsparkTopK; // 3
-    constexpr int MAX_M = 128;
+    constexpr int MAX_M = kDsparkRouterRows;
+    static_assert(MAX_M == 32 * kDsparkRouterWords);
     constexpr int MAX_E = kDsparkRoutedExperts; // 128
     const int tid = static_cast<int>(threadIdx.x); // 256 threads = 8 warps
     const int wid = tid >> 5;
@@ -1578,13 +1579,13 @@ __global__ __launch_bounds__(256, 1) void dspark_router_topk3_csr_kernel(
     __shared__ float   sm_bias[MAX_E];
     __shared__ int32_t sm_eids[MAX_M * TOPK];
     __shared__ float   sm_rw[MAX_M * TOPK];
-    __shared__ unsigned sm_members[4][MAX_E];
+    __shared__ unsigned sm_members[kDsparkRouterWords][MAX_E];
     __shared__ int32_t sm_cursor[MAX_E];
 
     if (tid < E) {
         sm_bias[tid] = detail::load_dense_elem(gate_bias, bias_dtype, tid);
         #pragma unroll
-        for (int j = 0; j < 4; ++j) sm_members[j][tid] = 0;
+        for (int j = 0; j < kDsparkRouterWords; ++j) sm_members[j][tid] = 0;
     }
     if (tid < 2 && out_work_ctr != nullptr) out_work_ctr[tid] = 0u;
     __syncthreads();
@@ -1683,7 +1684,7 @@ __global__ __launch_bounds__(256, 1) void dspark_router_topk3_csr_kernel(
     __syncthreads();
 
     // Scan four 32-expert groups in one warp. Pack pair and active
-    // counts in separate 16-bit fields (at most 384 pairs, 128 experts).
+    // counts in separate 16-bit fields (at most 768 pairs, 128 experts).
     if (wid == 0) {
         int carry = 0;
         if (lane == 0) expert_offs[0] = 0;
@@ -1692,7 +1693,7 @@ __global__ __launch_bounds__(256, 1) void dspark_router_topk3_csr_kernel(
             int count = 0;
             if (e < E) {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) count += __popc(sm_members[j][e]);
+                for (int j = 0; j < kDsparkRouterWords; ++j) count += __popc(sm_members[j][e]);
             }
             int sum = count + ((count != 0) << 16);
             #pragma unroll
@@ -1722,7 +1723,7 @@ __global__ __launch_bounds__(256, 1) void dspark_router_topk3_csr_kernel(
         if (unsigned(e) >= unsigned(E)) continue;
         int dst = sm_cursor[e];
         #pragma unroll
-        for (int j = 0; j < 3; ++j)
+        for (int j = 0; j < kDsparkRouterWords - 1; ++j)
             if (j < (m >> 5)) dst += __popc(sm_members[j][e]);
         dst += __popc(sm_members[m >> 5][e] & ((1u << (m & 31))-1u));
         expert_rows[dst] = m;
@@ -3502,6 +3503,8 @@ inline cudaError_t launch_dspark_router_topk3_csr(
     int M, int E, int H, cudaStream_t stream
 ) {
     if (M <= 0) return cudaSuccess;
+    if (!dspark_router_rows_ok(M) || E < kDsparkTopK || E > kDsparkRoutedExperts)
+        return cudaErrorInvalidValue;
     if (M <= 16 && H == 5120 && (E & 7) == 0) {
         dspark_router_warp_kernel<5120><<<E/8, 32, 0, stream>>>(
             d_x_in, d_gate_w, d_raw_scores, M, E);

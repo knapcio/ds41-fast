@@ -140,7 +140,7 @@ int main() {
     assert(ds41::explicit_opt_in("DS41_SPEC_MEM") == false);
     assert(ds41::default_on_unless_zero("DS41_PREFIX_PARK") == true);
     assert(ds41::prefix_resume::class_min_override_from_env() == 1025);
-    assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 48);
+    assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 0);
     assert(ds41::decode_fused::dense_load_mode() == ds41::decode_fused::DenseLoad::Wide);
     assert(ds41::p37d::env_dspark_head_packed5() == true);
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);

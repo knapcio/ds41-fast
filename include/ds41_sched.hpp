@@ -233,6 +233,66 @@ struct PrefillSlicePlan {
     bool     is_short     = false;
 };
 
+// Pass 10C: Deterministic multi-request prefill slice grouper.
+// Packs consecutive short prefill slices (each <= max_slice_tokens, combined <= max_batch_tokens)
+// into a single batched `forward_tokens` call so C16 bursts execute 1x 40-layer pass instead of 16x!
+// Single-slot slices and >max_slice_tokens chunks remain on the exact single-slot CED path.
+struct PrefillBatchGroup {
+    size_t start_idx    = 0;
+    size_t count        = 0;
+    int    total_tokens = 0;
+    bool   is_batched   = false;
+};
+
+inline std::vector<PrefillBatchGroup> group_prefill_slices(
+    const std::vector<ds41::PrefillSlicePlan>& pf_plan,
+    int max_prefill_chunk,
+    bool batch_prefill_enabled,
+    int max_batch_tokens = 2048,
+    int max_slice_tokens = 512,
+    bool batch_invariant = true
+) {
+    std::vector<PrefillBatchGroup> groups;
+    const size_t n = pf_plan.size();
+    if (n == 0u || max_prefill_chunk <= 0) return groups;
+
+    // A mixed group must use the same BINV kernel class as each solo slice.
+    if (batch_invariant) max_batch_tokens = std::min(max_batch_tokens, 1024);
+    const int eff_batch_cap = std::min(max_prefill_chunk, std::max(1, max_batch_tokens));
+    const int eff_slice_cap = std::min(eff_batch_cap, std::max(1, max_slice_tokens));
+
+    size_t i = 0u;
+    while (i < n) {
+        const int c0 = std::min(pf_plan[i].chunk_tokens, max_prefill_chunk);
+        if (c0 <= 0) {
+            ++i;
+            continue;
+        }
+        if (!batch_prefill_enabled || c0 > eff_slice_cap) {
+            groups.push_back({i, 1u, c0, false});
+            ++i;
+            continue;
+        }
+        size_t j = i + 1u;
+        int sum = c0;
+        while (j < n) {
+            const int cj = std::min(pf_plan[j].chunk_tokens, max_prefill_chunk);
+            if (cj <= 0) break;
+            if (cj > eff_slice_cap || cj > eff_batch_cap - sum) break;
+            sum += cj;
+            ++j;
+        }
+        const size_t cnt = j - i;
+        groups.push_back({i, cnt, sum, cnt > 1u});
+        i = j;
+    }
+    return groups;
+}
+
+inline constexpr bool worker_is_prefill(uint32_t prompt_total_len, bool prefill_head) noexcept {
+    return prompt_total_len != 0u || prefill_head;
+}
+
 // Shared short-prompt classification and effective chunk geometry used across
 // interleaved prefill scheduling, Engram lookahead, and prompt-logprob scoring.
 inline int32_t prefill_short_prompt_threshold(bool batch_prefill_enabled) noexcept {

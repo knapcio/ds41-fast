@@ -1358,6 +1358,8 @@ struct EngramRuntimeProvider {
 // ============================================================================
 
 struct ForwardConfig {
+    int decode_max_m = kMaxVerifyRows;
+    bool csa2_shared_bigm = csa2_shared_bigm_enabled();
     int  max_slots       = kMaxSlots;
     int  kv_pool_tokens  = 131072; // Aggregate tokens across slots, 890 B/token per rank plus slot state
     int  max_batch_tokens = 4096;  // supports prefill M = 1..4096 and decode M = 1..64
@@ -3597,7 +3599,7 @@ private:
     __nv_bfloat16* d_dspark_seed_taps_   = nullptr; // [128, dspark_num_taps_ * 5120] BF16
     __nv_bfloat16* d_dspark_seed_x_      = nullptr; // [128, 5120] BF16
     __nv_bfloat16* d_dspark_seed_kv_     = nullptr; // [128, 512] BF16
-    int32_t*       d_dspark_seed_pos_    = nullptr; // [128]
+    int32_t*       d_dspark_seed_pos_    = nullptr; // [kMaxVerifyRows]
     int32_t*       d_dspark_seed_slot_   = nullptr; // [128]
     int32_t*       d_dspark_seed_row_    = nullptr; // [128]
     uint8_t*       d_dspark_seed_act_fp8_= nullptr; // [128, dspark_num_taps_ * 5120]
@@ -3750,8 +3752,8 @@ private:
     DraftFullCache dspark_full_graphs_{{}, DraftFullCache::kCompactCapacity, DraftFullCache::kCompactBatchLimit};
     uint64_t         dspark_scratch_gen_    = 1u;
     // Pass 15D: DSpark 3L Body Opt (Noise-Row Dedup + Split-8 mHC + Fused Shared/MoE) scratch
-    float*           d_dspark_mhc_split_    = nullptr; // [128, 24, 8] FP32
-    uint32_t*        d_dspark_mhc_arrive_   = nullptr; // [128] zero-init, self-resetting
+    float*           d_dspark_mhc_split_    = nullptr; // [kMaxVerifyRows, 24, 8] FP32
+    uint32_t*        d_dspark_mhc_arrive_   = nullptr; // [kMaxVerifyRows] zero-init, self-resetting
     int32_t*         d_dspark_dedup_ids_    = nullptr; // [max_slots + 1]
     int32_t*         h_dspark_dedup_ids_    = nullptr; // pinned [max_slots + 1]
     __nv_bfloat16*   dspark_conf_x_pre_ptr_ = nullptr; // alias to d_o_local_ (P15D) or d_h4_b_ (legacy)

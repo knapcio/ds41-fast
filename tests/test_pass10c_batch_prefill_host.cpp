@@ -24,54 +24,18 @@ namespace {
         }                                                                                 \
     } while (0)
 
-struct PrefillBatchGroup {
-    size_t start_idx    = 0;
-    size_t count        = 0;
-    int    total_tokens = 0;
-    bool   is_batched   = false;
-};
-
-// Exact mirror of `group_prefill_slices` in `src/ds41_engine.cu`.
-std::vector<PrefillBatchGroup> group_prefill_slices(
-    const std::vector<ds41::PrefillSlicePlan>& pf_plan,
-    int max_prefill_chunk,
-    bool batch_prefill_enabled,
-    int max_batch_tokens = 1024,
-    int max_slice_tokens = 512
-) {
-    std::vector<PrefillBatchGroup> groups;
-    const size_t n = pf_plan.size();
-    if (n == 0u || max_prefill_chunk <= 0) return groups;
-
-    const int eff_batch_cap = std::min(max_prefill_chunk, std::max(1, max_batch_tokens));
-    const int eff_slice_cap = std::min(eff_batch_cap, std::max(1, max_slice_tokens));
-
-    size_t i = 0u;
-    while (i < n) {
-        const int c0 = std::min(pf_plan[i].chunk_tokens, max_prefill_chunk);
-        if (c0 <= 0) {
-            ++i;
-            continue;
-        }
-        if (!batch_prefill_enabled || c0 > eff_slice_cap) {
-            groups.push_back({i, 1u, c0, false});
-            ++i;
-            continue;
-        }
-        size_t j = i + 1u;
-        int sum = c0;
-        while (j < n) {
-            const int cj = std::min(pf_plan[j].chunk_tokens, max_prefill_chunk);
-            if (cj <= 0) break;
-            if (cj > eff_slice_cap || sum + cj > eff_batch_cap) break;
-            sum += cj;
-            ++j;
-        }
-        const size_t cnt = j - i;
-        groups.push_back({i, cnt, sum, cnt > 1u});
-        i = j;
+void test_batch_invariant_boundaries() {
+    const std::vector<ds41::PrefillSlicePlan> plan{{1,512,true}, {2,512,true}, {3,1,true}};
+    auto groups = ds41::group_prefill_slices(plan, 4096, true, 2048, 512, true);
+    CHECK(groups.size() == 2 && groups[0].total_tokens == 1024 &&
+          groups[1].total_tokens == 1, "BINV must split before 1025");
+    CHECK(ds41::group_prefill_slices(plan, 4096, true, 2048, 512, false).size() == 1,
+          "relaxed packing preserves configured cap");
+    for (int rows = 128; rows <= 192; ++rows) {
+        CHECK(!ds41::worker_is_prefill(0, false), "decode never depends on row count");
+        CHECK(ds41::worker_is_prefill(rows, false), "explicit prompt");
+        CHECK(ds41::worker_is_prefill(0, true), "mixed prefill head");
     }
-    return groups;
 }
 
 void test_c16_short_burst_packs_into_one_batch() {
@@ -156,6 +120,7 @@ void test_ring_defaults_512_and_50ms_spin() {
 } // namespace
 
 int main() {
+    test_batch_invariant_boundaries();
     test_c16_short_burst_packs_into_one_batch();
     test_large_prompts_stay_on_single_slot_ced();
     test_c16_200tok_splits_at_1024_cap();
