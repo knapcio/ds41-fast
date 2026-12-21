@@ -8,10 +8,15 @@ Single-stream speculative decoding gains lossless request-local adaptive draft d
 
 ### Measured
 
-Four-node A/B qualification (`BINV=1`, `26/26` exact SHA-256 parity across `T=0` and `T=1.0`, `Solo == C=16` `4/4` exact parity, `0` `compute-sanitizer` errors) comparing v0.11.0 default-ON promotions (`DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_PLD=1`, `DS41_C1_PLD_STOCHASTIC=1`, `DS41_LMHEAD_PDL=1`, `DS41_KV_BATCH_SNAPSHOT=1`) against v0.10.1 defaults:
+Four nodes, no GLP vector, Vision on (default), `DS41_PREFIX_PARK=0`, CUDA 13.5.79 build with runtime `libcublasLt` 13.11.0.59, and zero manual performance overrides (pure built-in v0.11.0 defaults; boot `MemAvailable` `24.1–24.9 GiB/node`):
 
-- **Single-stream decode (`C=1`):** +13.1% Code, +19.9% JSON, +7.4% Prose (`T=0`), and +1.8% at `T=1.0`.
-- Full release `speedbench` and `sparkDash` CUDA 13.5 benchmark tables will be added here after the final release build run.
+- **Warmed A/B qualification (`BINV=1`, `26/26` exact SHA-256 parity across `T=0` and `T=1.0`, `Solo == C=16` `4/4` exact parity, `0` `compute-sanitizer` errors):** v0.11.0 default-ON promotions (`DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_PLD=1`, `DS41_C1_PLD_STOCHASTIC=1`, `DS41_LMHEAD_PDL=1`, `DS41_KV_BATCH_SNAPSHOT=1`) vs v0.10.1 defaults: **Code `T=0` `+13.1%` (`133.3 → 150.8 tok/s`)**, **JSON `T=0` `+19.9%` (`147.7 → 177.1 tok/s`)**, **Prose `T=0` `+7.4%` (`93.4 → 100.4 tok/s`)**, **Stochastic `T=1.0` `+1.8%` (`85.7 → 87.2 tok/s`)**.
+- **`speedbench` quick (`T=1.0`, thinking on):** `100.8 tok/s` geomean (`102.7 tok/s` median), median TTFT `118.2 ms`. `90/90` valid, `2/2` sentinels identical (`0.34%` drift).
+- **`sparkDash` concurrent decode:** `157.2 tok/s` at 4 streams, `209.3` at 8, `283.4` at 16, **`407.2 tok/s`** at 32 (TTFT `419 ms`), **`502.4 tok/s`** at 64.
+- **`sparkDash` cold prefill, synthetic prompts:** `12,699 tok/s` at 4K, `15,529` at 8K, `16,176` at 16K, `17,249` at 32K, **`17,626 tok/s`** at 64K (`3.82 s` TTFT), `17,588` at 128K, **`17,234 tok/s`** at 256K (`15.31 s` TTFT).
+- **Abort storm:** 20 raw-TCP requests of 24K tokens aborted mid-flight, followed at once by 16 concurrent requests. `20/20` aborted, drained in `0.10 s`; `16/16` completed at `333.4 tok/s`, `0` leaked slots, `0` errors.
+- **RealMark quick (`T=0`, thinking off, 21K ctx, prefix caching on):** **`1,806.3 · 98.5% (Grade A)`** (`3/3` tasks in `36.29 s`, `96.2 tok/s` decode, `0%` thinking leak).
+- **Vision:** PNG check `PASS` (zero-copy default ON).
 
 ### Defaults
 
@@ -32,6 +37,10 @@ Four-node A/B qualification (`BINV=1`, `26/26` exact SHA-256 parity across `T=0`
 
 - **Prometheus `/metrics`:** exports prompt token counters, completion outcome labels, TTFT histograms, and request duration histograms (`front`).
 - **Switchless `ring4` vision staging:** gates local async vision admission and pinned injection-plan staging on the negotiated effective `vision_roce_bcast` cluster capability (`is_active()`), keeping `ring4` on the stock local vision path while falling back to TCP.
+
+### Documentation
+
+The README `speedbench` quick, `sparkDash` concurrent decode, `sparkDash` prefill, and `RealMark` quick tables were re-measured on v0.11.0 with the settings under Measured (all built-in defaults, zero manual performance overrides). The `speedbench longctx`, prefix-caching, `qeval`, and needle tables remain from the earlier verified releases.
 
 ## v0.10.1 — 2026-12-21
 
