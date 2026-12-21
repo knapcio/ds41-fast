@@ -1,5 +1,6 @@
 #include "ds41_profiled_budget.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -122,6 +123,9 @@ void test_cost_table() {
             REQUIRE(cost.forward_ms(m + 1, c) > cost.forward_ms(m, c));
         }
     REQUIRE(cost.forward_ms(64, 2) == 120.3f);
+    // C=4: the row fitted to traced C=4 steps, not a blend of its neighbours.
+    const std::array<float, pb::kNumKnots> c4 = {27.4f, 43.0f, 47.5f, 63.0f, 67.4f, 79.6f, 93.5f, 112.1f, 129.5f};
+    for (size_t k = 0; k < c4.size(); ++k) REQUIRE(cost.forward_ms(pb::kKnotRows[k], 4) == c4[k]);
     REQUIRE(cost.forward_ms(16, 8) == 56.6f);
     REQUIRE(cost.forward_ms(17, 8) == 60.9f);
     REQUIRE(cost.forward_ms(24, 8) == 70.0f);

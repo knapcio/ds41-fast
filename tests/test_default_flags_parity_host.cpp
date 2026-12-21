@@ -249,7 +249,7 @@ int main() {
     assert(srtf() == true);
     assert(copy_only() == true);
     assert(decode_max_m() == 192);
-    assert(ds41::runtime::csa2_shared_bigm_enabled() == true);
+    assert(ds41::runtime::csa2_shared_bigm_enabled() == false);
     assert(ds41::prefix_resume::inflight_share_enabled_from_env() == true);
     assert(ds41::prefix_resume::micro_cont_enabled_from_env() == false);
 
@@ -373,8 +373,10 @@ int main() {
     assert(srtf() == false);
     setenv("DS41_DECODE_MAX_M", "96", 1);
     assert(decode_max_m() == 96);
-    setenv("DS41_CSA2_SHARED_BIGM", "0", 1);
-    assert(ds41::runtime::csa2_shared_bigm_enabled() == false);
+    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", false}, {"10", false}}) {
+        setenv("DS41_CSA2_SHARED_BIGM", text, 1);
+        assert(ds41::runtime::csa2_shared_bigm_enabled() == want);
+    }
     setenv("DS41_PREFIX_INFLIGHT_SHARE", "0", 1);
     assert(ds41::prefix_resume::inflight_share_enabled_from_env() == false);
     setenv("DS41_PREFIX_MICRO_CONT", "1", 1);

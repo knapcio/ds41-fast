@@ -48,8 +48,9 @@ inline constexpr bool feasible_rows_ext(int m, int max_rows = kMaxRows) noexcept
 }
 
 // Verify-forward milliseconds at fixed row counts, per concurrency. Linear in between.
-// GB10 TP4 medians at C=2,8,16. Interpolate C=4 and hold the last concurrency
-// anchor above C=16. Beyond M=64 the last measured row slope is an estimate.
+// GB10 TP4 medians at C=2,8,16; the last concurrency anchor holds above C=16. The C=4 row is the
+// v0.11.1 fit to traced steps (M <= 24, extrapolated above): C=4 was not part of the later sweep.
+// Beyond M=64 the last row slope is an estimate.
 inline constexpr int kNumKnots   = 9;
 inline constexpr int kNumAnchors = 4;
 inline constexpr std::array<int, kNumKnots>   kKnotRows   = {1, 8, 9, 16, 17, 24, 32, 48, 64};
@@ -58,7 +59,7 @@ inline constexpr std::array<int, kNumAnchors> kAnchorConc = {2, 4, 8, 16};
 struct CostTable {
     std::array<std::array<float, kNumKnots>, kNumAnchors> ms = {{
         {19.4f, 36.7f, 40.1f, 53.8f, 58.2f, 70.4f, 84.3f, 102.9f, 120.3f}, // C=2
-        {21.2333f, 37.9667f, 41.2f, 54.7333f, 59.1f, 70.2667f, 82.7667f, 100.8f, 118.2f}, // C=4
+        {27.4f, 43.0f, 47.5f, 63.0f, 67.4f, 79.6f, 93.5f, 112.1f, 129.5f}, // C=4
         {24.9f, 40.5f, 43.4f, 56.6f, 60.9f, 70.0f, 79.7f, 96.6f, 114.0f}, // C=8
         {21.9f, 37.5f, 41.9f, 57.5f, 61.9f, 72.3f, 82.9f, 99.9f, 119.6f}, // C=16
     }};

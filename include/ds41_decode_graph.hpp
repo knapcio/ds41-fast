@@ -129,9 +129,12 @@ inline void for_each_lctx_launch(const int32_t* slots, int M, int capacity, Laun
     });
 }
 
+// DS41_CSA2_SHARED_BIGM (default 0). Its captured graphs are keyed by the slot run boundaries, one
+// per split of M rows between slots. With several long streams most steps then miss the graph cache
+// and capture again. Off: one key per M, as before v0.12.0.
 inline bool csa2_shared_bigm_enabled() noexcept {
     const char* v = std::getenv("DS41_CSA2_SHARED_BIGM");
-    return !v || !*v || (v[0] == '1' && v[1] == '\0');
+    return v && v[0] == '1' && v[1] == '\0';
 }
 
 inline constexpr bool csa2_shared_decode(bool enabled, bool prefill, int rows) noexcept {
