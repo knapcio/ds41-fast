@@ -45,7 +45,9 @@ class LauncherTests(unittest.TestCase):
             for key in ("MAX_SLOTS=64", "KV_TOKENS=20971520", "MAX_MODEL_LEN=1048576",
                         "BATCH_INVARIANT_EXACT=1", "KV_PACKED_ONLY=1", "CDFP16_RS=0",
                         "W2_DIRECT_MR_CDFP16=0", "ENGRAM_CACHE_MIB=8192", "SPEC_MEM=0",
-                        "ENGRAM_SAFETY_FLOOR_MIB=4096"):
+                        "ENGRAM_SAFETY_FLOOR_MIB=4096", "KV_VMM=1", "CONC_UNIFY=1",
+                        "PREFILL_SLICE_ADAPTIVE=1", "C1_TREE_COST_V2=1",
+                        "C1_DUAL_CONF_CUTOFF=1", "GRAPH_NODE_PRIO=0"):
                 self.assertEqual(out.count("DS41_" + key + " "), 4, key)
         for flag in ("DS41_SPEC_K=5", "DS41_ENGRAM_CACHE_MIB=8192", "DS41_DRIVER_BURST_CAP_US=12000"):
             self.assertEqual(out.count(flag + " "), 4, flag)

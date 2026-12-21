@@ -213,6 +213,8 @@ DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
 # Benchmarks only: add DS41_PREFIX_PARK=0 so every prompt is cold.
 ```
 
+The cluster launcher (`scripts/cluster_4x_start.sh`) enables the full fast profile automatically since v0.10.1 (override any flag with `=0` inside `DS41_ENV`):
+
 - `DS41_KV_VMM=1` maps KV memory on demand instead of at boot. With the full 1M context, about 23.5&nbsp;GiB stay free per node at boot instead of about 5.8&nbsp;GiB.
 - `DS41_CONC_UNIFY=1` tunes scheduling for 2 to 64 concurrent streams.
 - `DS41_PREFILL_SLICE_ADAPTIVE=1` lets running streams decode between the layers of a long prefill.

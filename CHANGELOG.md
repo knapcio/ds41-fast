@@ -9,6 +9,7 @@ Native Vision is now **enabled by default** in both `ds41-serve` and `scripts/cl
 ### Changes
 
 - **Vision default ON:** `ds41-serve` and `scripts/cluster_4x_start.sh` (`DS41_VISION=1`) enable Native Vision automatically at startup.
+- **Full v0.10 fast stack enabled by default in `scripts/cluster_4x_start.sh`:** `DS41_KV_VMM=1` (elastic CUDA VMM KV, ~18 GiB more free RAM/node at boot), `DS41_CONC_UNIFY=1` (unified C=2..64 decode), `DS41_PREFILL_SLICE_ADAPTIVE=1` (mixed prefill/decode), `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1`, and `DS41_GRAPH_NODE_PRIO=0` are now set by `env_default` in the cluster launcher so out-of-the-box deployments match the benchmark numbers immediately. Any individual flag can still be overridden in `DS41_ENV` (e.g. `DS41_KV_VMM=0`).
 - **Opt-out flag (`--no-vision`):** pass `--no-vision` to `ds41-serve` or `scripts/cluster_4x_start.sh` (or set `DS41_VISION=0` in `cluster.conf` for the launcher) for text-only serving without reserving the `211.30 MiB` vision workspace.
 - **Backwards compatibility & strict conflict checks:** `--vision` remains accepted as an explicit flag; duplicate or conflicting flags (`--vision` + `--no-vision`, `--no-vision` / `DS41_VISION=0` + `--vision-pack` / `DS41_VISION_PACK`) are rejected at startup, and the launcher unsets inherited `DS41_VISION_PACK` on remote ranks.
 

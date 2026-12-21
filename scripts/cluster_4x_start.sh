@@ -51,7 +51,8 @@
 #   DS41_EXTRA_ARGS       Bash array (--config only) of extra ds41-serve flags for all 4 ranks
 #   DS41_ENV              One-line array of VAR=value overrides for all ranks (config only)
 #                         Defaults: exact batch invariance, packed KV, 8192 MiB Engram cache,
-#                         both CDFP16 paths off, persistent speculative memory off.
+#                         elastic VMM KV, unified concurrent decode, adaptive prefill slicing,
+#                         C1 fast decode profile, both CDFP16 paths off, persistent spec mem off.
 #
 # Security: rank 0 strictly binds its HTTP listener to 127.0.0.1:<DS41_PORT> (never 0.0.0.0);
 # ranks 1..3 bind no HTTP port. Never hardcode real hostnames, SSH keys, tokens, or secrets here.
@@ -262,6 +263,12 @@ env_default DS41_CDFP16_RS=0
 env_default DS41_W2_DIRECT_MR_CDFP16=0
 env_default DS41_ENGRAM_CACHE_MIB=8192
 env_default DS41_SPEC_MEM=0
+env_default DS41_KV_VMM=1
+env_default DS41_CONC_UNIFY=1
+env_default DS41_PREFILL_SLICE_ADAPTIVE=1
+env_default DS41_C1_TREE_COST_V2=1
+env_default DS41_C1_DUAL_CONF_CUTOFF=1
+env_default DS41_GRAPH_NODE_PRIO=0
 env_default "DS41_KV_PACKED_ONLY=${DS41_KV_PACKED_ONLY:-1}"
 env_default "DS41_ENGRAM_SAFETY_FLOOR_MIB=${DS41_ENGRAM_SAFETY_FLOOR_MIB:-4096}"
 
@@ -373,7 +380,7 @@ validate_config() {
       DS41_ENGRAM_CACHE_MIB=*)
         [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 24576 )); } \
           || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..24576" ;;
-      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*)
+      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "${p%%=*} must be 0 or 1" ;;
       DS41_C1_DUAL_CONF_C=*|DS41_C1_DUAL_CONF_P=*)
         [[ "${p#*=}" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v a="${p#*=}" 'BEGIN { exit !(a >= 0.0 && a <= 1.0) }' \
