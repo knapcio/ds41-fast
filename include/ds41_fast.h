@@ -49,7 +49,7 @@ typedef struct ds41_engine_t ds41_engine_t;
 typedef struct ds41_init_cfg_t {
     uint32_t    abi_version;         // offset  0 (4 B)
     uint32_t    rank;                // offset  4 (4 B)
-    uint32_t    world_size;          // offset  8 (4 B) - must be 4 for TP4 (1 allowed in mock/unit mode)
+    uint32_t    world_size;          // offset  8 (4 B) - 4 for TP4 (1 allowed in mock/unit mode; 3 is refused until the TP3 kernels land)
     uint32_t    max_model_len;       // offset 12 (4 B) - up to 1,048,576
     uint32_t    kv_pool_tokens;      // offset 16 (4 B)
     uint32_t    max_slots;           // offset 20 (4 B) - 1..64
@@ -60,7 +60,7 @@ typedef struct ds41_init_cfg_t {
     uint8_t     enable_prefill_repl; // offset 31 (1 B) - auto-gated by worst-rank MemAvailable
     const char* pack_path;           // offset 32 (8 B) - rank{r}.ds41 (nullable in mock)
     const char* peers;               // offset 40 (8 B) - comma-separated IPv4:port (nullable in mock)
-    const char* verbs;               // offset 48 (8 B) - ConnectX-7 device list (nullable in mock)
+    const char* verbs;               // offset 48 (8 B) - ConnectX-7 <dev>:<gid> list, two entries (four at world_size 3: next r0, r1, prev r0, r1)
     const char* glp_path;            // offset 56 (8 B) - optional Weightless GLP GGUF v3 path (NULL/empty = OFF)
     const char* vision_pack_path;    // offset 64 (8 B) - optional external vision_1214.ds41 override (NULL = zero-copy from rank0.ds41)
     float       glp_alpha;           // offset 72 (4 B) - alpha override when glp_has_alpha != 0 (ignored when 0)

@@ -8813,6 +8813,32 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn three_node_flags_reach_the_engine_unchanged() {
+        // world_size 3 lists four RDMA devices: two rails to the next rank, two to the previous one.
+        const VERBS: &str = "rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3";
+        const PEERS: &str = "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610";
+        let parse = |rank: &str| {
+            let args = ["ds41-serve", "--rank", rank, "--world-size", "3", "--peers", PEERS, "--verbs", VERBS];
+            parse_cli_args(&args.map(String::from))
+        };
+        for rank in 0..3u32 {
+            let cfg = parse(&rank.to_string()).expect("parse three-node flags");
+            assert_eq!((cfg.rank, cfg.world_size), (rank, 3));
+            assert_eq!(cfg.is_worker_mode(), rank != 0);
+            assert_eq!(cfg.verbs.as_deref(), Some(VERBS));
+            let load = ffi::EngineLoadConfig {
+                rank: cfg.rank,
+                world_size: cfg.world_size,
+                peers: cfg.peers,
+                verbs: cfg.verbs,
+                ..ffi::EngineLoadConfig::default()
+            };
+            ffi::LoadedEngine::load_with_cfg(default_lib_path(), &load).expect("mock engine at world_size 3");
+        }
+        assert!(parse("3").is_err(), "rank 3 does not exist at world_size 3");
+    }
+
+    #[test]
     fn test_load_with_cfg_passes_cluster_fields() {
         let lib = default_lib_path();
         let cfg = ffi::EngineLoadConfig {
