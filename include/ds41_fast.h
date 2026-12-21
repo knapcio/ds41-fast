@@ -24,6 +24,7 @@ extern "C" {
 #define DS41_CAP_ENGRAM_DRAFT_PF   (1ULL << 6)
 #define DS41_CAP_VISION_PACK_1214  (1ULL << 7)
 #define DS41_CAP_WEIGHTLESS_GLP    (1ULL << 8)
+#define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)
 
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u
@@ -37,8 +38,10 @@ typedef enum ds41_status_t {
     DS41_ERR_ADMISSION     = -3,
     DS41_ERR_NOT_FOUND     = -4,
     DS41_ERR_OOM_FLOOR     = -5,
-    DS41_ERR_INTERNAL      = -6,
-    DS41_ERR_IMAGE_DATA    = -7   // ds41_engine_submit_images: see ds41_image_ref_t::result
+    DS41_ERR_INTERNAL        = -6,
+    DS41_ERR_IMAGE_DATA      = -7,  // ds41_engine_submit_images: see ds41_image_ref_t::result
+    DS41_ERR_NUMERICAL_FAULT = -8,  // ds41_engine_prompt_logprobs: rank-agreed numerical fault (engine stays healthy)
+    DS41_ERR_CANCELLED       = -9   // ds41_engine_prompt_logprobs_cancellable: caller cancelled cooperatively
 } ds41_status_t;
 
 typedef struct ds41_engine_t ds41_engine_t;
@@ -147,9 +150,9 @@ typedef struct ds41_step_token_t {
     uint64_t request_id;
     int32_t  token_id;
     uint8_t  is_finished;
-    uint8_t  finish_reason;       // 0=none, 1=eos, 2=length, 3=cancelled, 4=numerical fault
+    uint8_t  finish_reason;       // 0=none, 1=eos or grammar completion (retain token_id whenever token_id != EOS), 2=length, 3=cancelled, 4=fault (numerical or grammar)
     uint8_t  from_sam;            // 1 if drafted by Skeleton SAM
-    uint8_t  reserved;            // finish_reason 4: 1=NaN/Inf, 2=uncertified sample; else 0
+    uint8_t  reserved;            // finish_reason 4: 1=NaN/Inf, 2=uncertified sample, 3=grammar callback/mask failure; else 0
 } ds41_step_token_t;
 
 typedef struct ds41_metrics_t {
@@ -184,12 +187,61 @@ typedef struct ds41_image_input_t {
     uint32_t     span_len;
 } ds41_image_input_t;
 
+// Optional extended submission flags for ds41_engine_submit_ex() (zero-initialized = default).
+// `cache_salt_hash` is an exact caller-supplied 64-bit prefix-cache namespace identifier
+// (0 = engine default namespace; non-zero = compared directly alongside the engine's GLP namespace).
+// Callers needing strict string-equality isolation (such as ds41-serve) assign unique monotonic IDs.
+typedef struct ds41_submit_opts_t {
+    uint64_t cache_salt_hash;     // 0 = engine default namespace; non-zero = isolated prefix-cache namespace ID
+    uint8_t  ignore_eos;          // 1 = do not stop on kEosTokenId; generate until max_tokens
+    uint8_t  reserved[7];         // must be 0
+} ds41_submit_opts_t;
+
 // Request admission & execution (rank-invariant lockstep)
 ds41_status_t ds41_engine_submit(
     ds41_engine_t* engine,
     const ds41_req_params_t* params,
     const int32_t* prompt_tokens,
     size_t prompt_len
+);
+// Optional symbol (resolve with dlsym): extended text submission with per-request cache_salt
+// isolation, ignore_eos, and cached_tokens readout.
+ds41_status_t ds41_engine_submit_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+);
+// Optional symbol (resolve with dlsym): exact teacher-forced prompt log-probabilities over the
+// full vocabulary (FP64 distributed log-softmax). `out_logprobs` must have `prompt_len` floats;
+// `out_logprobs[0]` is NaN and `out_logprobs[i]` (i >= 1) is log P(prompt_tokens[i] | prompt[0..i-1]).
+// Optional `out_next_token_id` and `out_next_logprob` receive greedy next token & logprob at the
+// final prompt position when non-NULL.
+ds41_status_t ds41_engine_prompt_logprobs(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob
+);
+// Optional symbol (resolve with dlsym): cooperative chunk-boundary cancellable variant of
+// ds41_engine_prompt_logprobs. `should_cancel(cancel_user)` returns non-zero to abort cleanly
+// before the next chunk (resetting the temporary slot in lockstep and returning DS41_ERR_CANCELLED).
+// `should_cancel` runs on the calling thread while the engine mutex is held: it must be
+// non-blocking and must NOT call any `ds41_engine_*` function (re-entering the engine would deadlock).
+typedef int (*ds41_cancel_check_fn)(void* user);
+ds41_status_t ds41_engine_prompt_logprobs_cancellable(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob,
+    ds41_cancel_check_fn should_cancel,
+    void* cancel_user
 );
 // Multimodal VL submission (delegates directly to ds41_engine_submit when num_images == 0).
 ds41_status_t ds41_engine_submit_vl(
@@ -320,10 +372,74 @@ ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_
 // applies to that step only. A negative value clears it. Scheduling only: output never depends on it.
 ds41_status_t ds41_engine_set_stream_slack(ds41_engine_t* engine, int64_t slack_us);
 
+// Per-request constrained grammar decoding hooks (optional symbol, zero ABI break).
+//
+// `build_verify_masks` builds per-row allowed-token bitmasks `[num_rows * vocab_words]` for
+// non-speculative (`num_drafts == 0`, `num_rows == 1`) or speculative (`num_drafts == K`,
+// `num_rows == K + 1`) verification from the committed grammar state WITHOUT mutating it:
+//   - row 0 continues the last committed token (current committed state),
+//   - row i+1 continues `draft_tokens[0..=i]` via a temporary walk of the grammar state,
+//   - `out_row_active[r] == 1`: bit `(t & 31)` of `out_masks[r * vocab_words + (t >> 5)]` == 1 iff
+//     token `t` is allowed on row `r`;
+//   - `out_row_active[r] == 0`: row `r` is unconstrained (e.g. unarmed inside `<think>...</think>`,
+//     or after a rejected / completing / dead-end draft).
+// Returns 0 on success, non-zero on error.
+//
+// `advance_committed` advances the committed grammar state by `num_tokens` actually emitted tokens
+// (never called for rejected speculative drafts!). Returns:
+//    0 = continue
+//    1 = complete (document finished; engine terminates request cleanly with finish_reason=1 after
+//        this token — callers MUST retain the closing token whenever token_id != EOS!)
+//   -1 = dead-end / invalid token (engine terminates request with finish_reason fault; any return
+//        value other than 0 or 1 is treated as a grammar fault!)
+//
+// `destroy` releases `user_ctx`. Once `ds41_engine_set_request_grammar` returns `DS41_OK`, the
+// engine owns `user_ctx` and invokes `destroy` exactly once on request finish/cancel/abort/destroy.
+// If `ds41_engine_set_request_grammar` fails, the engine does NOT invoke `destroy`.
+// When `user_ctx != NULL`, `destroy` MUST be non-NULL.
+//
+// Threading & exception contract: `build_verify_masks`, `advance_committed`, and `destroy` during
+// step/cancel/abort are invoked synchronously while holding the engine mutex; `destroy` during
+// `ds41_engine_destroy` runs under the caller's exclusive teardown ownership without acquiring the
+// engine mutex (no concurrent API calls may be in flight). Callbacks MUST NOT re-enter any
+// `ds41_engine_*` API and MUST NOT throw C++ exceptions across the C ABI boundary (the engine also
+// guards against foreign C++ exceptions defensively).
+typedef struct ds41_grammar_hooks_t {
+    void* user_ctx;
+    int32_t (*build_verify_masks)(
+        void*          user_ctx,
+        const int32_t* draft_tokens,
+        size_t         num_drafts,
+        uint32_t       vocab_words,
+        uint32_t*      out_masks,
+        uint8_t*       out_row_active
+    );
+    int32_t (*advance_committed)(
+        void*          user_ctx,
+        const int32_t* tokens,
+        size_t         num_tokens
+    );
+    void (*destroy)(void* user_ctx);
+} ds41_grammar_hooks_t;
+
+// Optional symbol (resolve with dlsym): attach constrained-grammar callbacks to a freshly admitted
+// request before it begins decoding (or clear with hooks == NULL).
+ds41_status_t ds41_engine_set_request_grammar(
+    ds41_engine_t*              engine,
+    uint64_t                    request_id,
+    const ds41_grammar_hooks_t* hooks
+);
+
 #ifdef __cplusplus
 static_assert(sizeof(ds41_prefix_info_t) == 16, "ds41_prefix_info_t size");
 static_assert(sizeof(ds41_image_ref_t) == 88, "ds41_image_ref_t size");
 static_assert(sizeof(ds41_prefix_stats_t) == 112, "ds41_prefix_stats_t size");
+static_assert(sizeof(ds41_submit_opts_t) == 16, "ds41_submit_opts_t size");
+static_assert(alignof(ds41_submit_opts_t) == 8, "ds41_submit_opts_t alignment");
+static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0, "submit_opts cache_salt_hash offset");
+static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8, "submit_opts ignore_eos offset");
+static_assert(offsetof(ds41_submit_opts_t, reserved) == 9, "submit_opts reserved offset");
+static_assert(sizeof(ds41_grammar_hooks_t) == 32, "ds41_grammar_hooks_t size");
 #endif
 
 #ifdef __cplusplus

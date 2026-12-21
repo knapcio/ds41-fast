@@ -579,7 +579,7 @@ __global__ __launch_bounds__(128, 8) void rt_linear_bf16_gemv_multi_kernel(
 }
 
 template <bool OUT_BF16, int EPILOGUE = 0>
-void launch_linear_dense(
+cudaError_t launch_linear_dense(
     const __nv_bfloat16* d_x,
     const void* d_w,
     uint32_t w_dtype,
@@ -588,20 +588,31 @@ void launch_linear_dense(
     float scale_out,
     const float* d_row_scale,
     cudaStream_t stream,
-    bool force_prefill_kernels = false
+    bool force_prefill_kernels = false,
+    int batch_inv_override = -1,
+    int tc_decode_gemv_override = -1,
+    int prefill_attn_opt_override = -1
 ) {
     const bool use_tc = (w_dtype == ds41::pack::DTYPE_BF16) && ((K & 31) == 0) && (N >= 8) &&
                         ((reinterpret_cast<uintptr_t>(d_w) & 15u) == 0u);
     if (use_tc) {
         const auto* w_bf16 = static_cast<const __nv_bfloat16*>(d_w);
-        const int batch_inv = env_batch_invariant_exact();
-        const int tc_min_m = (batch_inv > 0) ? 1 : 8;
-        if (!force_prefill_kernels && env_tc_decode_gemv() &&
+        const int batch_inv = (batch_inv_override >= 0)
+            ? batch_inv_override
+            : (g_tl_linear_cfg_override_active ? g_tl_binv_exact_override : env_batch_invariant_exact());
+        const int tc_min_m = (batch_inv != 0) ? 1 : 8;
+        const bool use_tc_gemv = (tc_decode_gemv_override >= 0)
+            ? (tc_decode_gemv_override != 0)
+            : (g_tl_linear_cfg_override_active ? g_tl_lin_tc_decode_gemv_override : env_tc_decode_gemv());
+        const bool use_pf_attn_opt = (prefill_attn_opt_override >= 0)
+            ? (prefill_attn_opt_override != 0)
+            : (g_tl_linear_cfg_override_active ? g_tl_prefill_attn_opt_override : env_prefill_attn_opt());
+        if (!force_prefill_kernels && use_tc_gemv &&
             ((M >= 1 && M <= 16) || (M >= tc_min_m && M <= 128 && N <= 512))) {
             // Pass 7A-v3/12H/13A/16H: 0-ULP batch-invariant ascending-K BF16 TC MMA across M = 1..128!
             // Pass 16H: Closes the M=97..128 1-warp smallm cliff (11.3 ms -> 3.0 ms/40L @ M=108!) and
             // uses 64x128x64 cp.async opt kernel for M=33..128, N>=128 (0-ULP identical ascending-K MMA!).
-            if (M >= 33 && N >= 128 && env_prefill_attn_opt() &&
+            if (M >= 33 && N >= 128 && use_pf_attn_opt &&
                 ((K & 63) == 0) && ((N & 1) == 0) &&
                 (((reinterpret_cast<uintptr_t>(d_x) | reinterpret_cast<uintptr_t>(w_bf16)) & 15u) == 0u)) {
                 ds41::prefill_attn_opt::launch_prefill_bf16_opt<OUT_BF16, EPILOGUE>(
@@ -622,7 +633,7 @@ void launch_linear_dense(
                 rt_linear_bf16_tc_decode_kernel<OUT_BF16, EPILOGUE, 8><<<dim3((N + 7) / 8, 1), 256, 0, stream>>>(
                     d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale);
             }
-            return;
+            return cudaPeekAtLastError();
         }
         if (batch_inv == 0 && !force_prefill_kernels && M <= 8) {
             dim3 block(32, 4);
@@ -653,39 +664,50 @@ void launch_linear_dense(
             dim3 grid((N + 31) / 32, (M + 31) / 32);
             rt_linear_bf16_mma_large_kernel<OUT_BF16, EPILOGUE, 32, 32, 2, 4><<<grid, 256, 0, stream>>>(
                 d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale);
-        } else if (M >= 129 && env_prefill_opt_enabled() && env_prefill_cublaslt_enabled() && EPILOGUE == 0 &&
-                   (batch_inv == 0 || (batch_inv == 1 && M > 1024)) &&
-                   (env_prefill_superbatch()
-                        ? ds41::prefill_sb::launch_prefill_rowsplit_bf16(
-                              d_x, w_bf16, d_y, OUT_BF16, M, N, K, scale_out, stream,
-                              ([]() noexcept -> const ds41::prefill_sb::RowSplitConfig& {
-                                  static const ds41::prefill_sb::RowSplitConfig s_cfg =
-                                      ds41::prefill_sb::RowSplitConfig::from_env();
-                                  return s_cfg;
-                              })())
-                        : ds41_prefill_try_cublaslt_bf16(d_x, w_bf16, d_y, OUT_BF16, M, N, K, scale_out, stream))) {
-            return;
-        } else if (M >= 129 && env_prefill_opt_enabled() && N >= 64 && N <= 512 &&
-                   (batch_inv == 0 || (batch_inv == 1 && M > 1024)) &&
-                   ((K & 63) == 0) && ((N & 1) == 0) &&
-                   (((N + 127) / 128) * ((M + 127) / 128) < 48)) {
-            dim3 grid((N + 63) / 64, (M + 63) / 64);
-            rt_prefill_bf16_gemm_64x64_kernel<OUT_BF16, EPILOGUE><<<grid, 128, 0, stream>>>(
-                d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale);
-        } else if (M > 64 && N >= 128) {
-            dim3 grid((N + 127) / 128, (M + 127) / 128);
-            rt_linear_bf16_mma_large_kernel<OUT_BF16, EPILOGUE, 128, 128, 4, 2><<<grid, 256, 0, stream>>>(
-                d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale);
         } else {
-            dim3 grid((N + 127) / 128, (M + 63) / 64);
-            rt_linear_bf16_mma_large_kernel<OUT_BF16, EPILOGUE, 64, 128, 4, 2><<<grid, 256, 0, stream>>>(
-                d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale);
+            if (M >= 129 && env_prefill_opt_enabled() && env_prefill_cublaslt_enabled() && EPILOGUE == 0 &&
+                (batch_inv == 0 || (batch_inv == 1 && M > 1024))) {
+                bool fatal = false;
+                const bool ok = env_prefill_superbatch()
+                    ? ds41::prefill_sb::launch_prefill_rowsplit_bf16(
+                          d_x, w_bf16, d_y, OUT_BF16, M, N, K, scale_out, stream,
+                          ds41::prefill_sb::frozen_rowsplit_config(), &fatal, /*allow_alloc=*/false)
+                    : ds41_prefill_try_cublaslt_bf16(
+                          d_x, w_bf16, d_y, OUT_BF16, M, N, K, scale_out, stream, &fatal, /*allow_alloc=*/false);
+                if (ok) return cudaPeekAtLastError();
+                if (fatal) {
+                    const cudaError_t perr = cudaPeekAtLastError();
+                    const cudaError_t ferr = (perr != cudaSuccess) ? perr : cudaErrorLaunchFailure;
+                    ds41_record_cublaslt_fatal(ferr);
+                    return ferr;
+                }
+                if (const cudaError_t perr = cudaPeekAtLastError(); perr != cudaSuccess) {
+                    return perr;
+                }
+            }
+            if (M >= 129 && env_prefill_opt_enabled() && N >= 64 && N <= 512 &&
+                (batch_inv == 0 || (batch_inv == 1 && M > 1024)) &&
+                ((K & 63) == 0) && ((N & 1) == 0) &&
+                (((N + 127) / 128) * ((M + 127) / 128) < 48)) {
+                dim3 grid((N + 63) / 64, (M + 63) / 64);
+                rt_prefill_bf16_gemm_64x64_kernel<OUT_BF16, EPILOGUE><<<grid, 128, 0, stream>>>(
+                    d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale);
+            } else if (M > 64 && N >= 128) {
+                dim3 grid((N + 127) / 128, (M + 127) / 128);
+                rt_linear_bf16_mma_large_kernel<OUT_BF16, EPILOGUE, 128, 128, 4, 2><<<grid, 256, 0, stream>>>(
+                    d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale);
+            } else {
+                dim3 grid((N + 127) / 128, (M + 63) / 64);
+                rt_linear_bf16_mma_large_kernel<OUT_BF16, EPILOGUE, 64, 128, 4, 2><<<grid, 256, 0, stream>>>(
+                    d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale);
+            }
         }
-        return;
+        return cudaPeekAtLastError();
     }
     if constexpr (EPILOGUE == 0) {
         rt_linear_dense_kernel<OUT_BF16><<<dim3((N + 3) / 4, M), dim3(32, 4), 0, stream>>>(
             d_x, d_w, w_dtype, d_y, M, N, K, scale_out);
     }
+    return cudaPeekAtLastError();
 }
 

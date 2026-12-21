@@ -29,13 +29,20 @@ namespace {
 using namespace ds41::paired_32k;
 
 void test_env_parsing() {
-    assert(!parse_paired_32k_env(nullptr));
-    assert(!parse_paired_32k_env(""));
-    assert(!parse_paired_32k_env("0"));
-    assert(!parse_paired_32k_env("false"));
-    assert(parse_paired_32k_env("1"));
-    assert(parse_paired_32k_env("true"));
-    assert(parse_paired_32k_env("yes"));
+    assert(!parse_paired_32k_env(nullptr, false));
+    assert(!parse_paired_32k_env("", false));
+    assert(parse_paired_32k_env(nullptr, true));
+    assert(parse_paired_32k_env("", true));
+    assert(!parse_paired_32k_env("0", true));
+    assert(!parse_paired_32k_env("false", true));
+    assert(!parse_paired_32k_env("no", true));
+    assert(!parse_paired_32k_env("off", true));
+    assert(parse_paired_32k_env("1", false));
+    assert(parse_paired_32k_env("true", false));
+    assert(parse_paired_32k_env("yes", false));
+    assert(parse_paired_32k_env("on", false));
+    assert(!parse_paired_32k_env("2", true));
+    assert(!parse_paired_32k_env("truejunk", true));
     std::printf("[PASS] test_env_parsing\n");
 }
 
@@ -146,6 +153,7 @@ void test_planner_and_odd_tail_fallback() {
         check_reject([](auto& x) { x.sp_prefill_enabled = false; }, "sp_prefill_off");
         check_reject([](auto& x) { x.max_prefill_chunk = 8192; }, "chunk_not_16k");
         check_reject([](auto& x) { x.resident_decoders = 1; }, "decoders_active");
+        check_reject([](auto& x) { x.other_prefill_queued = true; }, "prefill_queue_nonempty");
         check_reject([](auto& x) { x.slice_active = true; }, "slice_active");
         check_reject([](auto& x) { x.batch_prefill_multi = true; }, "batched_multi_req");
         check_reject([](auto& x) { x.is_resume_first_chunk = true; }, "resume_first_chunk");
@@ -162,8 +170,11 @@ void test_planner_and_odd_tail_fallback() {
 }
 
 void test_cluster_vote_p0_3_hardening() {
-    const uint64_t tag = step_agreement_tag(8192, 8192, 8192, 8192, 11ULL, 22ULL, 33ULL, 44ULL);
+    const uint64_t tag = step_agreement_tag(8192, 8192, 8192, 8192, 11ULL, 22ULL, 33ULL, 44ULL, 55ULL);
     assert(tag != 0ULL);
+    // Collision-free FNV-1a folding: extra_agree and w2_fallback changes never cancel.
+    assert(step_agreement_tag(8192, 8192, 8192, 8192, 11ULL, 22ULL, 33ULL, 44ULL, 56ULL) != tag);
+    assert(step_agreement_tag(8192, 8192, 8192, 8192, 11ULL, 22ULL, 44ULL, 33ULL, 55ULL) != tag);
 
     // 1. Unanimous acceptance with matching geometry.
     {
@@ -205,6 +216,10 @@ void test_cluster_vote_p0_3_hardening() {
         const auto res = evaluate_cluster_vote(recv, 4, true, tag, false);
         assert(!res.accepted && !res.transport_ok && std::strcmp(res.reason, "transport_fault") == 0);
     }
+
+    // 6. Startup protocol tag bumped to v3 for FNV-1a vote + agreed decoupled W2 TX plan.
+    static_assert(kStartupProtoTag == 0x5033324B00000003ULL, "P32K startup proto tag must be v3");
+    assert(kStartupProtoTag != 0x5033324B00000002ULL);
 
     std::printf("[PASS] test_cluster_vote_p0_3_hardening\n");
 }
@@ -654,6 +669,73 @@ void test_c0_coupled_to_c1_decoupled_25088_case() {
                 c0_a.q_elems * sizeof(float), c1_a.q_elems * sizeof(float));
 }
 
+void test_28b_unblocked_c1_policies() {
+    // 1. Env parser (default ON = 1, explicit 0/false/no/off rolls back, unrecognized fails closed)
+    assert(parse_unblocked_c1_env(nullptr));
+    assert(parse_unblocked_c1_env(""));
+    assert(parse_unblocked_c1_env("1"));
+    assert(parse_unblocked_c1_env("true"));
+    assert(!parse_unblocked_c1_env("0"));
+    assert(!parse_unblocked_c1_env("false"));
+    assert(!parse_unblocked_c1_env("off"));
+
+    // 2. Startup agreement digest: distinct for off vs on
+    const uint64_t seed = 0x123456789ABCDEF0ULL;
+    const uint64_t d0 = mix_28b_unblocked_c1_startup_digest(seed, false);
+    const uint64_t d1 = mix_28b_unblocked_c1_startup_digest(seed, true);
+    assert(d0 == seed);
+    assert(d1 != d0);
+
+    // 3. Disjoint quarter-packed local-Q layout inside d_sub_out_ (0 extra VRAM, <= 8192 rows <= 16384)
+    {
+        const auto l_full = plan_disjoint_local_q_layout(9344, 7040, 9344, 7040, 16384);
+        assert(l_full.valid);
+        assert(l_full.a1_row_off == 0u);
+        assert(l_full.b1_row_off == 2336u);
+        assert(l_full.a2_row_off == 4096u);
+        assert(l_full.b2_row_off == 6432u);
+        assert(l_full.total_rows == 8192u);
+        assert(l_full.total_rows <= 16384u);
+
+        const auto l_odd = plan_disjoint_local_q_layout(9344, 7040, 4096, 4097, 16384);
+        assert(l_odd.valid);
+        assert(l_odd.a2_row_off == 4096u);
+        assert(l_odd.b2_row_off == 5120u);
+        assert(l_odd.total_rows == 6145u);
+
+        // Fail-closed when backing d_sub_out_ capacity is too small
+        assert(!plan_disjoint_local_q_layout(9344, 7040, 9344, 7040, 8191).valid);
+        assert(plan_disjoint_local_q_layout(9344, 7040, 9344, 7040, 8192).valid);
+        assert(!plan_disjoint_local_q_layout(0, 7040, 9344, 7040, 16384).valid);
+    }
+
+    // 4. Continuous 40-band C0+C1 decoupled schedule & P0-1 2 MiB Staged-RS regression
+    {
+        for (bool late : {false, true}) {
+            for (uint32_t sl : {3u, 4u, 5u, 8u}) {
+                assert(ds41::prefill_p24a::verify_w2_decoupled_tx_schedule(20, 20, sl, 0ull, 17ull, late));
+            }
+        }
+
+        // P0-1 regression: at 2 MiB max_q_bytes with M1=16384 (8192+8192), M2=8193 (4096+4097),
+        // wire_a2 is valid while wire_b2 is invalid (Staged RS fallback).
+        // Verify chunk_dmr_eligible / can_use_disjoint_local_q reject packed local-Q!
+        constexpr size_t kMaxQ2MiB = 2ULL << 20;
+        const auto wa2_2m = ds41::prefill_p16b::plan_w2_direct_mr_bands(4096, ds41::kHiddenSize, kMaxQ2MiB, 0, 0, 10);
+        const auto wb2_2m = ds41::prefill_p16b::plan_w2_direct_mr_bands(4097, ds41::kHiddenSize, kMaxQ2MiB, 0, 0, 10);
+        assert(wa2_2m.valid && !wb2_2m.valid);
+        const bool c1_dmr_ok_2m = chunk_dmr_eligible(wa2_2m.valid, wb2_2m.valid);
+        assert(!c1_dmr_ok_2m);
+        const bool layout_ok_2m = plan_disjoint_local_q_layout(8192, 8192, 4096, 4097, 16384).valid;
+        assert(layout_ok_2m);
+        assert(!can_use_disjoint_local_q(true,  layout_ok_2m, true, c1_dmr_ok_2m));
+        assert( can_use_disjoint_local_q(true,  layout_ok_2m, true, true));
+        assert(!can_use_disjoint_local_q(false, layout_ok_2m, true, true));
+    }
+
+    std::printf("[PASS] test_28b_unblocked_c1_policies\n");
+}
+
 } // namespace
 
 int main() {
@@ -668,6 +750,7 @@ int main() {
     test_monotonic_layer_gen_p0_5();
     test_wire_lookahead_validation_p1_5();
     test_c0_coupled_to_c1_decoupled_25088_case();
+    test_28b_unblocked_c1_policies();
     std::printf("ALL paired_32k_w1w3 host tests PASSED!\n");
     return 0;
 }

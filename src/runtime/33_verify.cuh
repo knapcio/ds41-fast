@@ -691,6 +691,7 @@ bool Ds41Tp4Runtime::eval_dspark_token_probs_distributed(
     std::string* err_out
 ) {
     using namespace ds41::bverify;
+    TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
     if (!initialized_ || !weights_ || N <= 0 || !draft_rows || !tok_ids || !draft_temps || !out_probs) {
         if (err_out) *err_out = "eval_dspark_token_probs_distributed: invalid arguments";
         return false;
@@ -759,6 +760,341 @@ bool Ds41Tp4Runtime::eval_dspark_token_probs_distributed(
         } else {
             out_probs[i] = 0.0;
         }
+    }
+    return true;
+}
+
+bool Ds41Tp4Runtime::compute_chunk_prompt_logprobs(
+    int32_t slot_id,
+    const int32_t* target_ids,
+    int M,
+    float* out_logprobs,
+    bool sample_last,
+    bool score_last_row,
+    int32_t* out_last_token_id,
+    float* out_last_logprob,
+    bool* out_numerical_fault,
+    std::string* err_out
+) {
+    using namespace ds41::bverify;
+    if (out_numerical_fault) *out_numerical_fault = false;
+    if (!initialized_ || !weights_ || M <= 0 || M > cfg_.max_batch_tokens || !target_ids) {
+        if (err_out) *err_out = "compute_chunk_prompt_logprobs: invalid arguments";
+        return false;
+    }
+    const auto& fnw = weights_->final_norm();
+    const auto& hw  = weights_->head_weight();
+    const int V_local   = hw.valid() ? hw.rows : 0;
+    const int vocab_off = weights_->head_vocab_offset();
+    const int W         = weights_->world_size();
+    const int step_rows = std::min(logits_buf_rows_, 128);
+
+    // 1. Pre-collective readiness check & final hidden-state norm + row-fault scan on every rank.
+    //    Any rank-local allocation or CUDA setup failure is voted across all ranks BEFORE entering
+    //    tile collectives so no peer can hang waiting in allreduce_argmax / allgather_host_small.
+    //    All host buffers participating in async H2D/D2H transfers use releasable native storage so
+    //    lost GPU stream fences quarantine them in-process instead of freeing active DMA targets.
+    std::unique_ptr<int32_t[]>          dma_row_idx;
+    std::unique_ptr<int32_t[]>          dma_tok_ids;
+    std::unique_ptr<double[]>           dma_inv_t;
+    std::unique_ptr<ShardLogSumExpTok[]> dma_local;
+    std::unique_ptr<double>             dma_score;
+    std::unique_ptr<int32_t>            dma_id;
+    std::vector<ShardLogSumExpTok>      h_all;
+    std::vector<ShardLogSumExpTok>      sh;
+
+    auto quarantine_prompt_lp_dma = [&]() noexcept {
+        mark_teardown_quarantined();
+        (void)dma_row_idx.release();
+        (void)dma_tok_ids.release();
+        (void)dma_inv_t.release();
+        (void)dma_local.release();
+        (void)dma_score.release();
+        (void)dma_id.release();
+    };
+
+    const char* setup_err = nullptr;
+    bool local_ready =
+        !teardown_quarantined() &&
+        has_full_model_for_exact_logprobs() &&
+        d_h4_a_ && d_pre_mix_a_ && d_x_norm_ &&
+        d_logits_local_ && h_row_fault_ && V_local > 0 && step_rows > 0 &&
+        (!sample_last || (d_arg_scores_ && d_arg_ids_)) &&
+        (W <= 1 || (comm_.allgather_host_small != nullptr && (!sample_last || comm_.allreduce_argmax != nullptr)));
+    if (local_ready) {
+        try {
+            dma_row_idx = std::make_unique<int32_t[]>(static_cast<size_t>(step_rows));
+            dma_tok_ids = std::make_unique<int32_t[]>(static_cast<size_t>(step_rows));
+            dma_inv_t   = std::make_unique<double[]>(static_cast<size_t>(step_rows));
+            for (int i = 0; i < step_rows; ++i) dma_inv_t[static_cast<size_t>(i)] = 1.0;
+            dma_local   = std::make_unique<ShardLogSumExpTok[]>(static_cast<size_t>(step_rows));
+            dma_score   = std::make_unique<double>(0.0);
+            dma_id      = std::make_unique<int32_t>(0);
+            h_all.resize(static_cast<size_t>(W) * static_cast<size_t>(step_rows));
+            sh.resize(static_cast<size_t>(W));
+            if (!ensure_block_verify_scratch(0, std::max(step_rows, 8), V_local, err_out)) {
+                local_ready = false;
+            }
+        } catch (...) {
+            // Must remain noexcept before vote_all_ranks so peers never hang waiting for our vote.
+            local_ready = false;
+            setup_err = "compute_chunk_prompt_logprobs: host buffer allocation failed";
+        }
+    }
+    if (local_ready) {
+        rt_mhc_pre_mix_rmsnorm_kernel<<<M, 256, 0, stream_>>>(
+            d_h4_a_, d_pre_mix_a_, fnw.data, fnw.dtype, d_x_norm_, M, kHiddenSize, kRmsNormEps);
+        if (cudaGetLastError() != cudaSuccess) {
+            local_ready = false;
+            setup_err = "compute_chunk_prompt_logprobs: final_norm launch failed";
+        }
+    }
+    if (local_ready) {
+        rt_row_fault_kernel<<<M, 256, 0, stream_>>>(d_x_norm_, h_row_fault_, M, kHiddenSize);
+        if (cudaGetLastError() != cudaSuccess) {
+            local_ready = false;
+            setup_err = "compute_chunk_prompt_logprobs: row_fault launch failed";
+        }
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            local_ready = false;
+            setup_err = "compute_chunk_prompt_logprobs: row_fault sync failed";
+            quarantine_prompt_lp_dma();
+        }
+    }
+
+    bool all_ready = local_ready;
+    if (W > 1 && !vote_all_ranks(local_ready, &all_ready)) {
+        try { if (err_out) *err_out = "TP4 readiness vote failed in compute_chunk_prompt_logprobs"; } catch (...) {}
+        return false;
+    }
+    if (!all_ready) {
+        try {
+            if (err_out && err_out->empty()) {
+                *err_out = setup_err ? setup_err : "compute_chunk_prompt_logprobs: rank-local setup failed";
+            }
+        } catch (...) {}
+        return false;
+    }
+
+    // 2. Rank-wide pre-head numerical quarantine check (slot fault or non-finite/zero hidden row).
+    bool local_fault = (slot_id >= 0 && slot_state_faulted(slot_id));
+    for (int m = 0; m < M && !local_fault; ++m) {
+        if (h_row_fault_[m] != 0u) local_fault = true;
+    }
+    bool all_hidden_clean = !local_fault;
+    if (W > 1 && !vote_all_ranks(!local_fault, &all_hidden_clean)) {
+        if (err_out) *err_out = "TP4 hidden fault vote failed in compute_chunk_prompt_logprobs";
+        return false;
+    }
+    if (!all_hidden_clean) {
+        if (out_numerical_fault) *out_numerical_fault = true;
+        return true;
+    }
+
+    // 3. Chunk dense BF16 LM head + exact distributed FP64 log-softmax (<=128 rows/tile = <=4 KiB allgather).
+    //    All CUDA error checks before `vote_all_ranks` remain strictly noexcept (no std::string/sstream
+    //    allocations) so a rank-local error or OOM can never bypass a collective vote.
+    bool any_fault = false;
+    for (int m0 = 0; m0 < M; m0 += step_rows) {
+        const int mc = std::min(step_rows, M - m0);
+        const bool is_last_tile = sample_last && (m0 + mc == M);
+
+        bool tile_ok = true;
+        const char* tile_err = nullptr;
+        launch_linear_dense<false, 0>(
+            d_x_norm_ + static_cast<size_t>(m0) * kHiddenSize,
+            hw.data, hw.dtype, d_logits_local_, mc, V_local, kHiddenSize, 1.0f, nullptr, stream_);
+        if (cudaGetLastError() != cudaSuccess) {
+            tile_ok = false;
+            tile_err = "compute_chunk_prompt_logprobs: lm_head launch failed";
+        }
+        if (tile_ok) {
+            rt_logits_nonfinite_kernel<<<mc, 256, 0, stream_>>>(d_logits_local_, h_row_fault_, mc, V_local);
+            if (cudaGetLastError() != cudaSuccess) {
+                tile_ok = false;
+                tile_err = "compute_chunk_prompt_logprobs: logits_nonfinite launch failed";
+            }
+        }
+
+        *dma_score = 0.0;
+        *dma_id = 0;
+        if (tile_ok && is_last_tile) {
+            rt_lm_head_local_argmax_kernel<<<1, 256, 0, stream_>>>(
+                d_logits_local_ + static_cast<size_t>(mc - 1) * static_cast<size_t>(V_local),
+                nullptr, nullptr, nullptr, d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off);
+            if (cudaGetLastError() != cudaSuccess ||
+                cudaMemcpyAsync(dma_score.get(), d_arg_scores_, sizeof(double),
+                                cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+                cudaMemcpyAsync(dma_id.get(), d_arg_ids_, sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+                tile_ok = false;
+                tile_err = "compute_chunk_prompt_logprobs: argmax launch/D2H failed";
+            }
+        }
+        // Always synchronize after any partial tile submission so unresolved D2H DMA is fenced or quarantined!
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            tile_ok = false;
+            if (!tile_err) tile_err = "compute_chunk_prompt_logprobs: tile sync failed";
+            quarantine_prompt_lp_dma();
+        }
+        bool all_tile_ok = tile_ok;
+        if (W > 1 && !vote_all_ranks(tile_ok, &all_tile_ok)) {
+            try { if (err_out) *err_out = "TP4 tile readiness vote failed in compute_chunk_prompt_logprobs"; } catch (...) {}
+            return false;
+        }
+        if (!all_tile_ok) {
+            try {
+                if (err_out && err_out->empty()) {
+                    *err_out = tile_err ? tile_err : "compute_chunk_prompt_logprobs: tile CUDA failure";
+                }
+            } catch (...) {}
+            return false;
+        }
+
+        for (int i = 0; i < mc; ++i) {
+            if (h_row_fault_[i] != 0u) local_fault = true;
+        }
+
+        int32_t sampled_last_tok = 0;
+        if (is_last_tile) {
+            double h_score = *dma_score;
+            const int32_t h_id = *dma_id;
+            if (local_fault || !std::isfinite(h_score)) {
+                h_score = ds41::numeric_guard::fault_score();
+            }
+            DistributedArgmaxCandidate cand{h_score, h_id, 0};
+            if (W > 1) {
+                const uint32_t seq = comm_seq_++;
+                if (!comm_.allreduce_argmax(&cand, 1, seq)) {
+                    try { if (err_out) *err_out = "TP4 allreduce_argmax failed in compute_chunk_prompt_logprobs"; } catch (...) {}
+                    return false;
+                }
+            }
+            if (!std::isfinite(cand.score) ||
+                ds41::numeric_guard::score_faulted(cand.score) ||
+                cand.token_id < 0 || cand.token_id >= kVocabSize) {
+                any_fault = true;
+                sampled_last_tok = 0;
+            } else {
+                sampled_last_tok = cand.token_id;
+                if (out_last_token_id) *out_last_token_id = sampled_last_tok;
+            }
+        }
+
+        for (int i = 0; i < mc; ++i) {
+            dma_row_idx[static_cast<size_t>(i)] = i;
+            const int32_t tid = (is_last_tile && i == mc - 1)
+                ? sampled_last_tok
+                : target_ids[m0 + i];
+            dma_tok_ids[static_cast<size_t>(i)] = (tid >= 0 && tid < kVocabSize) ? tid : 0;
+        }
+        const char* lse_err = nullptr;
+        bool lse_submitted = false;
+        bool lse_ok = true;
+        if (cudaMemcpyAsync(d_bv_d_row_, dma_row_idx.get(),
+                            static_cast<size_t>(mc) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream_) == cudaSuccess) {
+            lse_submitted = true;
+        } else {
+            lse_ok = false;
+        }
+        if (lse_ok) {
+            if (cudaMemcpyAsync(d_bv_tok_ids_, dma_tok_ids.get(),
+                                static_cast<size_t>(mc) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream_) == cudaSuccess) {
+                lse_submitted = true;
+            } else {
+                lse_ok = false;
+            }
+        }
+        if (lse_ok) {
+            if (cudaMemcpyAsync(d_bv_inv_tq_, dma_inv_t.get(),
+                                static_cast<size_t>(mc) * sizeof(double),
+                                cudaMemcpyHostToDevice, stream_) == cudaSuccess) {
+                lse_submitted = true;
+            } else {
+                lse_ok = false;
+            }
+        }
+        if (!lse_ok) {
+            lse_err = "compute_chunk_prompt_logprobs: LSE H2D failed";
+        }
+        if (lse_ok) {
+            launch_sharded_logsumexp_and_tok(
+                d_logits_local_, d_bv_d_row_, d_bv_tok_ids_, d_bv_inv_tq_,
+                d_bv_lse_part_, d_bv_lse_out_, mc, V_local, vocab_off, stream_);
+            if (cudaGetLastError() != cudaSuccess ||
+                cudaMemcpyAsync(dma_local.get(), d_bv_lse_out_,
+                                static_cast<size_t>(mc) * sizeof(ShardLogSumExpTok),
+                                cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+                lse_ok = false;
+                lse_err = "compute_chunk_prompt_logprobs: LSE kernel/D2H failed";
+            } else {
+                lse_submitted = true;
+            }
+        }
+        if (lse_submitted && cudaStreamSynchronize(stream_) != cudaSuccess) {
+            lse_ok = false;
+            if (!lse_err) lse_err = "compute_chunk_prompt_logprobs: LSE sync failed";
+            quarantine_prompt_lp_dma();
+        }
+        if (lse_ok && comm_.check_fault && !comm_.check_fault()) {
+            lse_ok = false;
+            lse_err = "TP4 comm fault detected in compute_chunk_prompt_logprobs";
+        }
+        bool all_lse_ok = lse_ok;
+        if (W > 1 && !vote_all_ranks(lse_ok, &all_lse_ok)) {
+            try { if (err_out) *err_out = "TP4 lse readiness vote failed in compute_chunk_prompt_logprobs"; } catch (...) {}
+            return false;
+        }
+        if (!all_lse_ok) {
+            try {
+                if (err_out && err_out->empty()) {
+                    *err_out = lse_err ? lse_err : "compute_chunk_prompt_logprobs: LSE CUDA/comm failure";
+                }
+            } catch (...) {}
+            return false;
+        }
+        if (W <= 1) {
+            std::memcpy(h_all.data(), dma_local.get(), static_cast<size_t>(mc) * sizeof(ShardLogSumExpTok));
+        } else {
+            if (!comm_.allgather_host_small(dma_local.get(), h_all.data(),
+                                            static_cast<size_t>(mc) * sizeof(ShardLogSumExpTok), comm_seq_++)) {
+                try { if (err_out) *err_out = "TP4 allgather_host_small failed in compute_chunk_prompt_logprobs"; } catch (...) {}
+                return false;
+            }
+        }
+
+        for (int i = 0; i < mc; ++i) {
+            for (int r = 0; r < W; ++r) {
+                sh[static_cast<size_t>(r)] = h_all[static_cast<size_t>(r) * static_cast<size_t>(mc) + static_cast<size_t>(i)];
+            }
+            const auto mq = merge_logsumexp_shards_exact_shifted(sh.data(), W, 1.0);
+            const bool is_scored_row = (m0 + i < M - 1) || score_last_row || sample_last;
+            const float lp_f = (mq.valid && std::isfinite(mq.log_prob_tok))
+                ? static_cast<float>(mq.log_prob_tok)
+                : std::numeric_limits<float>::quiet_NaN();
+            const bool finite_lp = std::isfinite(lp_f);
+            if (is_scored_row && !finite_lp) {
+                any_fault = true;
+            }
+            const float lp = finite_lp ? lp_f : std::numeric_limits<float>::quiet_NaN();
+            if (out_logprobs) out_logprobs[m0 + i] = lp;
+            if (is_last_tile && i == mc - 1 && out_last_logprob) {
+                *out_last_logprob = lp;
+            }
+        }
+    }
+
+    // 4. Final rank-wide numerical fault agreement (covers local_fault on any rank's LM-head logits).
+    const bool local_clean = !local_fault && !any_fault && !(slot_id >= 0 && slot_state_faulted(slot_id));
+    bool all_clean = local_clean;
+    if (W > 1 && !vote_all_ranks(local_clean, &all_clean)) {
+        if (err_out) *err_out = "TP4 final fault vote failed in compute_chunk_prompt_logprobs";
+        return false;
+    }
+    if (!all_clean) {
+        if (out_numerical_fault) *out_numerical_fault = true;
     }
     return true;
 }
@@ -1014,8 +1350,9 @@ bool Ds41Tp4Runtime::copy_fork_logits_to_host_w1(
     const int V = weights_->head_weight().rows;
     const int t_rows = K + 1 + extra_rows;
     if (!d_logits_local_ || logits_buf_rows_ < t_rows ||
-        !d_draft_logits_local_ || bv_draft_rows_cap_ < K || bv_draft_v_local_ != V) {
-        if (err_out) *err_out = "copy_fork_logits_to_host_w1: logits buffers missing or too small";
+        !d_draft_logits_local_ || bv_draft_rows_cap_ < K || bv_draft_v_local_ != V ||
+        !d_x_norm_ || !h_row_fault_ || t_rows > cfg_.max_batch_tokens) {
+        if (err_out) *err_out = "copy_fork_logits_to_host_w1: logits or fault buffers missing or too small";
         return false;
     }
     if (pb_cert_zhat_active_ && pb_cert_zhat_M_ > 0 &&
@@ -1029,6 +1366,7 @@ bool Ds41Tp4Runtime::copy_fork_logits_to_host_w1(
         pb_cert_zhat_active_ = false;
         pb_cert_zhat_M_ = 0;
     }
+    rt_row_fault_kernel<<<t_rows, 256, 0, stream_>>>(d_x_norm_, h_row_fault_, t_rows, kHiddenSize);
     out_vocab_size = V;
     out_target_logits.resize(static_cast<size_t>(t_rows) * static_cast<size_t>(V));
     out_draft_logits.resize(static_cast<size_t>(K) * static_cast<size_t>(V));
@@ -1055,7 +1393,8 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
     const ds41::ot_fork::SparseForkSupport* sparse_fork
 ) {
     using ds41::numeric_guard::Fault;
-    if (!initialized_ || !slots || !out_slots || num_slots <= 0 || !d_x_norm_ || !h_row_fault_) {
+    if (!initialized_ || !weights_ || !slots || !out_slots || num_slots <= 0 ||
+        !d_x_norm_ || !d_logits_local_ || !h_row_fault_) {
         if (err_out) *err_out = "Invalid arguments to verify_dspark_block_distributed";
         return false;
     }
@@ -1065,35 +1404,128 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
         rows = std::max({rows, slots[s].verify_row_offset + slots[s].k_slot + 1,
                          slots[s].fork_sib_row + 1, slots[s].fork_sib_row2 + 1});
     }
-    if (rows <= 0 || rows > cfg_.max_batch_tokens) {
+    if (rows <= 0 || rows > cfg_.max_batch_tokens || rows > logits_buf_rows_) {
         if (err_out) *err_out = "Out-of-range verify rows";
         return false;
     }
-    rt_row_fault_kernel<<<rows, 256, 0, stream_>>>(d_x_norm_, h_row_fault_, rows, kHiddenSize);
-    if (!check_cuda(cudaStreamSynchronize(stream_), "sync verify row check", err_out)) return false;
+    if (!verify_dspark_block_impl(mode, slots, num_slots, out_slots, err_out, sparse_fork)) return false;
 
-    std::vector<DistributedArgmaxCandidate> fault(static_cast<size_t>(num_slots));
+    // Validate final hidden rows, finalized target logits (including PB-Cert active/zhat and
+    // BF16 fallback rows), and neural draft logits across all ranks on this stream.
+    const int V_local = weights_->head_weight().rows;
+    rt_row_fault_kernel<<<rows, 256, 0, stream_>>>(d_x_norm_, h_row_fault_, rows, kHiddenSize);
+    rt_logits_fault_or_kernel<<<rows, 256, 0, stream_>>>(d_logits_local_, h_row_fault_, rows, V_local);
+    if (d_draft_logits_local_ != nullptr && V_local == bv_draft_v_local_) {
+        for (int s = 0; s < num_slots; ++s) {
+            const auto& req = slots[s];
+            uint32_t neural_mask = 0u;
+            int max_neural_len = 0;
+            for (int j = 0; j < req.k_slot && j < 32; ++j) {
+                if (req.sam_kind[j] != 2u) {
+                    neural_mask |= (1u << j);
+                    max_neural_len = j + 1;
+                }
+            }
+            if (neural_mask != 0u && max_neural_len > 0 && req.draft_row_offset >= 0 &&
+                req.draft_row_offset + max_neural_len <= bv_draft_rows_cap_) {
+                rt_logits_fault_or_slot_kernel<<<max_neural_len, 256, 0, stream_>>>(
+                    d_draft_logits_local_, h_row_fault_,
+                    req.draft_row_offset, req.verify_row_offset,
+                    max_neural_len, neural_mask, V_local);
+            }
+        }
+    }
+    if (!check_cuda(cudaStreamSynchronize(stream_), "sync verify row/logit check", err_out)) return false;
+
+    const bool has_fork_fault =
+        (num_slots > 0 &&
+         (slots[0].fork_sib_row >= 0 || slots[0].fork_sib_row2 >= 0 ||
+          slots[0].fork_sib_slot >= 0 || slots[0].fork_sib_slot2 >= 0));
+    const int n_fault = num_slots + (has_fork_fault ? 2 : 0);
+    std::vector<DistributedArgmaxCandidate> fault(static_cast<size_t>(n_fault), {0.0, 0x7FFFFFFF, 0});
     for (int s = 0; s < num_slots; ++s) {
         const auto& req = slots[s];
-        bool bad = false;
+        const int kv_slot = (req.kv_slot_id >= 0) ? req.kv_slot_id : req.slot_id;
+        // Track the EARLIEST bad primary position across hidden rows, target/draft logits, and
+        // compressed-KV latents so unconsumed suffix/bonus rows never cause false quarantine.
+        uint64_t min_bad_pos = UINT64_MAX;
         for (int j = 0; j <= req.k_slot; ++j) {
             const int row = req.verify_row_offset + j;
-            bad |= (row >= 0 && h_row_fault_[row] != 0u);
+            if (row >= 0 && h_row_fault_[row] != 0u) {
+                min_bad_pos = std::min<uint64_t>(min_bad_pos, req.base_pos + static_cast<uint64_t>(j));
+                break;
+            }
         }
-        for (const int row : {req.fork_sib_row, req.fork_sib_row2}) bad |= (row >= 0 && h_row_fault_[row] != 0u);
-        fault[static_cast<size_t>(s)] = {bad ? 1.0 : 0.0, 0, 0}; // max over ranks = OR
+        if (slot_state_faulted(kv_slot)) {
+            const uint32_t fpos = __atomic_load_n(h_fault_sink_->slot_fault_pos + kv_slot, __ATOMIC_ACQUIRE);
+            min_bad_pos = std::min<uint64_t>(min_bad_pos, static_cast<uint64_t>(fpos));
+        }
+        if (min_bad_pos != UINT64_MAX) {
+            const uint32_t clamped = static_cast<uint32_t>(std::min<uint64_t>(min_bad_pos, 0x7FFFFFFFULL));
+            const double prio = 1.0 + static_cast<double>(0x7FFFFFFFu - clamped) * 1e-10;
+            fault[static_cast<size_t>(s)] = {prio, static_cast<int32_t>(clamped), 0};
+        }
+    }
+    if (has_fork_fault) {
+        // Keep sibling hidden/logit AND sibling KV faults isolated per sibling so a discarded sibling
+        // never poisons a healthy primary or other winning sibling!
+        const bool sib0_bad =
+            (slots[0].fork_sib_row >= 0 && h_row_fault_[slots[0].fork_sib_row] != 0u) ||
+            (slots[0].fork_sib_slot >= 0 && slot_state_faulted(slots[0].fork_sib_slot));
+        const bool sib1_bad =
+            (slots[0].fork_sib_row2 >= 0 && h_row_fault_[slots[0].fork_sib_row2] != 0u) ||
+            (slots[0].fork_sib_slot2 >= 0 && slot_state_faulted(slots[0].fork_sib_slot2));
+        if (sib0_bad) fault[static_cast<size_t>(num_slots + 0)] = {2.0, 0, 0};
+        if (sib1_bad) fault[static_cast<size_t>(num_slots + 1)] = {2.0, 0, 0};
     }
     if (weights_->world_size() > 1) {
-        if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(fault.data(), num_slots, comm_seq_++)) {
+        if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(fault.data(), n_fault, comm_seq_++)) {
             if (err_out) *err_out = "verify row check all-reduce failed";
             return false;
         }
     }
-    if (!verify_dspark_block_impl(mode, slots, num_slots, out_slots, err_out, sparse_fork)) return false;
+    const bool use_sparse_winner = (sparse_fork != nullptr && sparse_fork->valid());
     for (int s = 0; s < num_slots; ++s) {
         auto& o = out_slots[s];
-        if (fault[static_cast<size_t>(s)].score > 0.5) o.fault = Fault::kNonFinite;
-        else if (o.final_token < 0) o.fault = Fault::kUncertified;
+        const auto& req = slots[s];
+        // Block verification evaluates distributions 0..K-1 to decide stopping depth, and samples
+        // bonus row K ONLY when all K drafts are accepted AND no earlier accepted draft hit EOS.
+        // Sequential Token verification consumes only up to the earliest EOS draft or accepted_drafts.
+        int32_t eos_draft_idx = -1;
+        const int32_t acc_clamped = std::min<int32_t>(std::max<int32_t>(0, o.accepted_drafts), req.k_slot);
+        if (req.ignore_eos == 0u) {
+            for (int32_t j = 0; j < acc_clamped; ++j) {
+                if (req.draft_tokens[j] == ds41::kEosTokenId) {
+                    eos_draft_idx = j;
+                    break;
+                }
+            }
+        }
+        const bool bonus_consumed = (o.accepted_drafts >= req.k_slot) && (eos_draft_idx < 0);
+        const int32_t max_consumed_rel =
+            (mode == ds41::bverify::SpecVerifyMode::Block)
+                ? (bonus_consumed
+                       ? std::max<int32_t>(0, req.k_slot)
+                       : std::max<int32_t>(0, req.k_slot - 1))
+                : ((eos_draft_idx >= 0) ? eos_draft_idx : std::max<int32_t>(0, o.accepted_drafts));
+        const uint64_t max_consumed_pos = req.base_pos + static_cast<uint64_t>(max_consumed_rel);
+        bool sib_bad = false;
+        const bool final_is_eos = (req.ignore_eos == 0u) && (o.final_token == ds41::kEosTokenId);
+        if (s == 0 && has_fork_fault && eos_draft_idx < 0 && !final_is_eos) {
+            const int32_t win_sib = use_sparse_winner
+                ? o.fork_took_sib_idx
+                : ((req.fork_sib_row >= 0 && req.fork_depth >= 0 &&
+                    o.accepted_drafts == req.fork_depth && o.final_token == req.fork_alt_tok &&
+                    o.fork_sib_bonus_tok >= 0) ? 0 : -1);
+            if (win_sib == 0 && fault[static_cast<size_t>(num_slots + 0)].score > 0.5) sib_bad = true;
+            if (win_sib == 1 && fault[static_cast<size_t>(num_slots + 1)].score > 0.5) sib_bad = true;
+        }
+        if (fault[static_cast<size_t>(s)].score > 1.5 || sib_bad) {
+            o.fault = Fault::kNonFinite;
+        } else if (fault[static_cast<size_t>(s)].score > 0.5 &&
+                   static_cast<uint64_t>(std::max<int32_t>(0, fault[static_cast<size_t>(s)].token_id)) <= max_consumed_pos) {
+            o.fault = Fault::kNonFinite;
+        } else if (o.final_token < 0) o.fault = Fault::kUncertified;
         else if (o.fault == Fault::kUncertified) {
             // Rounding alone can cause this in a healthy request, so it must not end the request.
             std::fprintf(stderr, "[ds41_tp4] numerical fault rank=%d slot=%d check=uncertified log-only: no exact residual\n",
@@ -1114,6 +1546,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
     const ds41::ot_fork::SparseForkSupport* sparse_fork
 ) {
     using namespace ds41::bverify;
+    TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
     if (!initialized_ || !weights_ || !d_logits_local_) {
         if (err_out) *err_out = "verify_dspark_block_distributed requires initialized runtime and saved logits";
         return false;

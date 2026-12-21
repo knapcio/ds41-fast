@@ -51,9 +51,17 @@ struct Head {
     int32_t* id = dev<int32_t>(64);
     CertInt8HeadView ch{};
     void cert(int M, cudaStream_t s = nullptr) {
+#ifdef QUARANTINE_BASELINE
         launch_rt_cert_int8_lmhead_pass1(X, ch, xn, seeds, pos, temps, coarse, lb, sv, nsurv, M, V, K, 0, s);
+        CU(cudaPeekAtLastError());
         launch_rt_cert_int8_lmhead_rescore(X, W, ch, xn, sv, seeds, pos, temps, coarse, lb, sids, nsurv,
                                            score, id, M, V, K, 0, s);
+        CU(cudaPeekAtLastError());
+#else
+        CU(launch_rt_cert_int8_lmhead_pass1(X, ch, xn, seeds, pos, temps, coarse, lb, sv, nsurv, M, V, K, 0, s));
+        CU(launch_rt_cert_int8_lmhead_rescore(X, W, ch, xn, sv, seeds, pos, temps, coarse, lb, sids, nsurv,
+                                              score, id, M, V, K, 0, s));
+#endif
     }
     void bf16(int M) {
         launch_linear_dense<false, 0>(X, W, pack::DTYPE_BF16, logits, M, V, K, 1.0f, nullptr, 0);

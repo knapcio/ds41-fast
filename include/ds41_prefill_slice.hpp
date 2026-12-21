@@ -40,6 +40,10 @@ inline constexpr uint32_t kProtocolTag = 0x534C4331u; // "SLC1"
 inline constexpr int kMinCutLayer = 2;
 inline constexpr int kMaxCutLayer = 20;
 inline constexpr uint32_t kCutMaskAll = ((1u << (kMaxCutLayer + 1)) - 1u) & ~((1u << kMinCutLayer) - 1u);
+// Layers whose Engram producer/consumer boundary adaptive slicing skips so an in-flight or
+// unconsumed Engram batch is consumed in place rather than parked and unparked.
+inline constexpr uint32_t kEngramNoYieldMask =
+    (1u << ds41::kEngramLayers[0]) | (1u << ds41::kEngramLayers[1]);
 
 inline constexpr bool valid_mask(uint32_t cuts) noexcept { return (cuts & ~kCutMaskAll) == 0u; }
 inline constexpr bool cut_before(uint32_t cuts, int layer) noexcept {
@@ -48,6 +52,248 @@ inline constexpr bool cut_before(uint32_t cuts, int layer) noexcept {
 // Cuts still ahead of a chunk that is suspended before `layer`.
 inline constexpr uint32_t cuts_after(uint32_t cuts, int layer) noexcept {
     return layer >= kMaxCutLayer ? 0u : (cuts & kCutMaskAll & ~((1u << (std::max(layer, 0) + 1)) - 1u));
+}
+
+// Inverse chunk-width encoder slice step: keeps full GEMM/ping-pong chunk width while bounding
+// per-slice wall time as rows grow (rows <= 585 -> 7, 1024 -> 4, 2048 -> 2, >= 4096 -> 1).
+inline constexpr int adaptive_slice_step(int rows) noexcept {
+    return std::clamp(4096 / std::max(rows, 1), 1, 7);
+}
+
+// Next adaptive cut layer in [kMinCutLayer, kMaxCutLayer], or 0 when the rest of the chunk runs
+// whole. Skips layers in `no_yield_mask` (Engram L1/L14) and omits a cut at kMaxCutLayer only
+// when `has_tail` is false (guaranteed immediate CED exit after the L20 KV source write).
+inline constexpr int adaptive_next_cut_layer(
+    int begin, int rows, bool has_tail, uint32_t no_yield_mask = kEngramNoYieldMask
+) noexcept {
+    if (begin >= kMaxCutLayer) return 0;
+    const int start = std::max(begin, 0);
+    int end = std::min(kMaxCutLayer, start + adaptive_slice_step(rows));
+    if (end < kMinCutLayer) end = kMinCutLayer;
+    while (end < kMaxCutLayer && ((no_yield_mask >> end) & 1u) != 0u) ++end;
+    if (end >= kMaxCutLayer) {
+        return (has_tail && ((no_yield_mask >> kMaxCutLayer) & 1u) == 0u) ? kMaxCutLayer : 0;
+    }
+    return end;
+}
+
+// Rank-uniform single-batch SP and ping-pong mHC-p13e / skip_h4b eligibility. Must use
+// collective strides (`M_sp_stride`), never rank-local valid row counts, so all 4 ranks agree on
+// every chunk width including odd remainders (e.g. 4093..4095 single-batch, 8061..8063 ping-pong
+// with DS41_PREFILL_MHC64=1).
+inline constexpr int kMhc64MinStride = 1024;
+inline constexpr bool sp_use_mhc_p13e(
+    bool mhc_p13e_env, bool mhc64_env, int M_sp_stride
+) noexcept {
+    return mhc_p13e_env && !(mhc64_env && M_sp_stride >= kMhc64MinStride);
+}
+inline constexpr bool pp_use_mhc_p13e(
+    bool mhc_p13e_env, bool mhc64_env, int ma_sp_stride, int mb_sp_stride
+) noexcept {
+    const int M_sp_stride = std::max(ma_sp_stride, mb_sp_stride);
+    return mhc_p13e_env && !(mhc64_env && M_sp_stride >= kMhc64MinStride);
+}
+inline constexpr bool pp_use_skip_h4b(
+    bool mhc_p13e_env, bool mhc64_env, bool skip_h4b_env, bool has_band_buf,
+    int ma, int mb, int ma_sp_stride, int mb_sp_stride
+) noexcept {
+    return pp_use_mhc_p13e(mhc_p13e_env, mhc64_env, ma_sp_stride, mb_sp_stride) &&
+           skip_h4b_env && has_band_buf &&
+           ma_sp_stride > 0 && mb_sp_stride > 0 &&
+           2 * ma_sp_stride <= ma && 2 * mb_sp_stride <= mb;
+}
+inline constexpr bool pp_encoder_cuts_supported(
+    bool mhc_p13e_env, bool mhc64_env, bool skip_h4b_env, bool has_band_buf,
+    int ma, int mb
+) noexcept {
+    const int ma_stride = (ma + 3) / 4;
+    const int mb_stride = (mb + 3) / 4;
+    return pp_use_skip_h4b(mhc_p13e_env, mhc64_env, skip_h4b_env, has_band_buf,
+                           ma, mb, ma_stride, mb_stride);
+}
+
+// Collective vote verdict after every rank has participated in the allgather (so no rank can
+// hang by skipping the collective): returns true ONLY when local_ok is true, agreement != 0,
+// and every rank submitted the identical non-zero agreement word.
+inline constexpr bool all_ranks_agree_nonzero(
+    bool local_ok, uint64_t agreement, const uint64_t* gathered, int world_size
+) noexcept {
+    if (!local_ok || agreement == 0ULL || !gathered || world_size <= 0) return false;
+    for (int r = 0; r < world_size; ++r) {
+        if (gathered[r] != agreement) return false;
+    }
+    return true;
+}
+
+// Execution capabilities that determine whether every rank executes the same prefill geometry,
+// CED continuation/exit, ping-pong split, W2 banding/transport, strided encoder indexing, and
+// wire slice mask. Folded into StartupAgreement::binary_digest_u64; rank-0-only scheduling knobs
+// stay excluded.
+struct ExecCapabilities {
+    bool    mhc_skip_h4b               = true;
+    bool    mhc_p13e                   = true;
+    bool    mhc64                      = false;
+    bool    profile_step               = false;
+    bool    profile_ops                = false;
+    bool    pp_hybrid_16k_w1w3         = true;
+    bool    pp_h16_asym_split          = true;
+    bool    ced_cyclic4_sp             = true;
+    bool    ced_c4_fused_idx_ag        = true;
+    bool    pp_m1_staged_p24a          = false;
+    bool    w2_direct_mr_tx            = true;
+    bool    sp_prefill_env             = true;
+    bool    sp_w2_overlap              = true;
+    bool    h16_unified_w2             = false;
+    bool    w2_dual_mb                 = false;
+    bool    w2_dual_mb_p24a            = false;
+    bool    w2_direct_mr_cdfp16        = false;
+    bool    w2_p24a                    = true;
+    bool    prefill_opt                = true;
+    bool    prefill_w2_p13e            = true;
+    bool    prefill_w2_l2pin           = false;
+    bool    prefill_mhc_direct_moe_ag  = true;
+    bool    enc_cqsp64                 = true;
+    bool    longctx_opt                = true;
+    bool    longctx_shared_idx         = true;
+    bool    ced_w2_stream_p18b         = true;
+    bool    decode_moe_opt             = true;
+    bool    tc_decode_gemv             = true;
+    bool    local_pair_kv_any_m        = true;
+    bool    dec_cqsp64                 = true;
+    bool    l39_prefill_tail_trim      = true;
+    bool    ttft_lpt                   = true;
+    bool    ttft_lpt_pair              = false;
+    bool    wormhole_low_m             = false;
+    bool    decode_fused               = true;
+    bool    prefill_attn_opt           = true;
+    bool    graph_ring_argmax          = true;
+    bool    defer_dspark_seed          = true;
+    bool    dspark_mtp2_demand_prune   = true;
+    bool    dspark_mk_shortlist_1ag    = false;
+    bool    cqsp64_all_chunks          = false;
+    bool    dspark_direct_mr           = true;
+    bool    graph_engram_split         = true;
+    bool    dspark_dense_fp4           = false;
+    bool    dspark_fast_p17f           = true;
+    bool    cuda_graph                 = true;
+    bool    dspark_graph               = true;
+    bool    dspark_ring_graph          = true;
+    bool    dspark_int8_head           = true;
+    bool    cert_split_nibble          = false;
+    int32_t pp_requested_mode          = 3;     // PingPongMode::kAuto
+    int32_t pp_min_tokens              = 3584;
+    int32_t pp_auto_min_tokens         = 7168;
+    int32_t pp_effective_min_rows      = 7168;  // pingpong_min_rows() including active GLP override
+    int32_t pp_hybrid_16k_min_m        = 8193;
+    int32_t pp_h16_ma_tokens           = 0;
+    int32_t pp_m1_bands_override       = 0;     // DS41_PP_M1_BANDS in {2,4,5,10}, else 0 (auto)
+    int32_t w2_direct_mr_bands         = 0;     // DS41_W2_DIRECT_MR_BANDS (0 = auto)
+    int32_t h16_w2_bands               = 0;     // DS41_H16_W2_BANDS (0 = auto)
+    int32_t strided_enc_indexer_mode   = -1;    // DS41_STRIDED_ENC_INDEXER (-1 auto, 0 off, 1 on)
+    int32_t strided_enc_indexer_min_clen = -1;  // DS41_STRIDED_ENC_INDEXER_MIN_CLEN (-1 default)
+    int32_t ced_c4_cont_min_m          = 500;
+    int32_t ced_c4_exit_layer          = 37;
+    int32_t raw_sp_min_m               = 640;
+    int32_t ced_w2_stream_min_m        = 577;
+    int32_t ced_w2_stream_max_m        = 1700;
+    int32_t decode_moe_lpt_mode        = 2;     // LptGateMode: 0=Off, 1=ForceOn, 2=Auto
+    int32_t prefill_moe_tma_w2_mode    = -1;    // DS41_PREFILL_MOE_TMA_W2 (-1=auto, 0=off, 1=on)
+    int32_t dspark_c16_blk             = 0;     // DS41_DSPARK_C16_BLK (0=default 5, or 2|3)
+    int32_t early_work_collective_mask = 0;     // effective initialized early_mask_ & (kEngramL14|kDsparkSeed)
+    int32_t dspark_base_scale_bits     = 0x3F800000; // IEEE-754 bits of DS41_DSPARK_BASE_SCALE (1.0f)
+    int32_t dspark_mk_scale_bits       = 0x3F800000; // IEEE-754 bits of DS41_DSPARK_MK_SCALE (1.0f)
+
+    constexpr uint64_t flags_mask() const noexcept {
+        return (mhc_skip_h4b              ? (1ULL << 0)  : 0ULL) |
+               (mhc_p13e                  ? (1ULL << 1)  : 0ULL) |
+               (mhc64                     ? (1ULL << 2)  : 0ULL) |
+               (profile_step              ? (1ULL << 3)  : 0ULL) |
+               (profile_ops               ? (1ULL << 4)  : 0ULL) |
+               (pp_hybrid_16k_w1w3        ? (1ULL << 5)  : 0ULL) |
+               (pp_h16_asym_split         ? (1ULL << 6)  : 0ULL) |
+               (ced_cyclic4_sp            ? (1ULL << 7)  : 0ULL) |
+               (ced_c4_fused_idx_ag       ? (1ULL << 8)  : 0ULL) |
+               (pp_m1_staged_p24a         ? (1ULL << 9)  : 0ULL) |
+               (w2_direct_mr_tx           ? (1ULL << 10) : 0ULL) |
+               (sp_prefill_env            ? (1ULL << 11) : 0ULL) |
+               (sp_w2_overlap             ? (1ULL << 12) : 0ULL) |
+               (h16_unified_w2            ? (1ULL << 13) : 0ULL) |
+               (w2_dual_mb                ? (1ULL << 14) : 0ULL) |
+               (w2_dual_mb_p24a           ? (1ULL << 15) : 0ULL) |
+               (w2_direct_mr_cdfp16       ? (1ULL << 16) : 0ULL) |
+               (w2_p24a                   ? (1ULL << 17) : 0ULL) |
+               (prefill_opt               ? (1ULL << 18) : 0ULL) |
+               (prefill_w2_p13e           ? (1ULL << 19) : 0ULL) |
+               (prefill_w2_l2pin          ? (1ULL << 20) : 0ULL) |
+               (prefill_mhc_direct_moe_ag ? (1ULL << 21) : 0ULL) |
+               (enc_cqsp64                ? (1ULL << 22) : 0ULL) |
+               (longctx_opt               ? (1ULL << 23) : 0ULL) |
+               (longctx_shared_idx        ? (1ULL << 24) : 0ULL) |
+               (ced_w2_stream_p18b        ? (1ULL << 25) : 0ULL) |
+               (decode_moe_opt            ? (1ULL << 26) : 0ULL) |
+               (tc_decode_gemv            ? (1ULL << 27) : 0ULL) |
+               (local_pair_kv_any_m       ? (1ULL << 28) : 0ULL) |
+               (dec_cqsp64                ? (1ULL << 29) : 0ULL) |
+               (l39_prefill_tail_trim     ? (1ULL << 30) : 0ULL) |
+               (ttft_lpt                  ? (1ULL << 31) : 0ULL) |
+               (ttft_lpt_pair             ? (1ULL << 32) : 0ULL) |
+               (wormhole_low_m            ? (1ULL << 33) : 0ULL) |
+               (decode_fused              ? (1ULL << 34) : 0ULL) |
+               (prefill_attn_opt          ? (1ULL << 35) : 0ULL) |
+               (graph_ring_argmax         ? (1ULL << 36) : 0ULL) |
+               (defer_dspark_seed         ? (1ULL << 37) : 0ULL) |
+               (dspark_mtp2_demand_prune  ? (1ULL << 38) : 0ULL) |
+               (dspark_mk_shortlist_1ag   ? (1ULL << 39) : 0ULL) |
+               (cqsp64_all_chunks         ? (1ULL << 40) : 0ULL) |
+               (dspark_direct_mr          ? (1ULL << 41) : 0ULL) |
+               (graph_engram_split        ? (1ULL << 42) : 0ULL) |
+               (dspark_dense_fp4          ? (1ULL << 43) : 0ULL) |
+               (dspark_fast_p17f          ? (1ULL << 44) : 0ULL) |
+               (cuda_graph                ? (1ULL << 45) : 0ULL) |
+               (dspark_graph              ? (1ULL << 46) : 0ULL) |
+               (dspark_ring_graph         ? (1ULL << 47) : 0ULL) |
+               (dspark_int8_head          ? (1ULL << 48) : 0ULL) |
+               (cert_split_nibble         ? (1ULL << 49) : 0ULL);
+    }
+};
+
+inline uint64_t fold_startup_digest(uint64_t h, const ExecCapabilities& caps) noexcept {
+    auto mix = [&](const void* p, size_t n) noexcept {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(b[i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    mix(&kProtocolTag, sizeof(kProtocolTag));
+    const uint64_t m = caps.flags_mask();
+    mix(&m, sizeof(m));
+    const int32_t vals[] = {
+        caps.pp_requested_mode,
+        caps.pp_min_tokens,
+        caps.pp_auto_min_tokens,
+        caps.pp_effective_min_rows,
+        caps.pp_hybrid_16k_min_m,
+        caps.pp_h16_ma_tokens,
+        caps.pp_m1_bands_override,
+        caps.w2_direct_mr_bands,
+        caps.h16_w2_bands,
+        caps.strided_enc_indexer_mode,
+        caps.strided_enc_indexer_min_clen,
+        caps.ced_c4_cont_min_m,
+        caps.ced_c4_exit_layer,
+        caps.raw_sp_min_m,
+        caps.ced_w2_stream_min_m,
+        caps.ced_w2_stream_max_m,
+        caps.decode_moe_lpt_mode,
+        caps.prefill_moe_tma_w2_mode,
+        caps.dspark_c16_blk,
+        caps.early_work_collective_mask,
+        caps.dspark_base_scale_bits,
+        caps.dspark_mk_scale_bits,
+    };
+    mix(vals, sizeof(vals));
+    return h;
 }
 
 // The suspended state is parked in the tail of d_h4_b_, which is dead between encoder layers.
@@ -64,6 +310,7 @@ inline constexpr size_t overlap_bytes(size_t off, size_t bytes, size_t row_bytes
     return off >= limit ? 0u : std::min(bytes, limit - off);
 }
 inline constexpr size_t kH4RowBytes = size_t(kHcMult) * size_t(kHiddenSize) * 2u;
+inline constexpr size_t kCqsp64TopkPhysRowBytes = size_t(kIndexTopK) * sizeof(int32_t);
 
 // Upper bound of the saved state for an M-row chunk, identical on every rank.
 inline constexpr size_t live_bytes_bound(int rows) noexcept {
@@ -80,13 +327,34 @@ inline constexpr bool parking_fits(int rows, int max_rows) noexcept {
            live_bytes_bound(rows) <= size_t(max_rows - kReservedRows) * kH4RowBytes;
 }
 
-inline int env_int(const char* name, int def, int lo, int hi) noexcept {
-    const char* e = std::getenv(name);
-    if (!e || e[0] == '\0') return def;
+inline constexpr bool is_ascii_space(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+inline bool parse_int_trimmed(const char* e, long& out) noexcept {
+    if (!e) return false;
+    while (is_ascii_space(*e)) ++e;
+    if (*e == '\0') return false;
     char* end = nullptr;
     const long v = std::strtol(e, &end, 0);
-    if (end == e || *end != '\0') return def;
+    if (end == e) return false;
+    while (is_ascii_space(*end)) ++end;
+    if (*end != '\0') return false;
+    out = v;
+    return true;
+}
+
+inline int env_int(const char* name, int def, int lo, int hi) noexcept {
+    long v = 0;
+    if (!parse_int_trimmed(std::getenv(name), v)) return def;
     return int(std::clamp<long>(v, lo, hi));
+}
+
+inline bool env_has_nonblank(const char* name) noexcept {
+    const char* e = std::getenv(name);
+    if (!e) return false;
+    while (is_ascii_space(*e)) ++e;
+    return *e != '\0';
 }
 
 enum TestBits : int {
@@ -96,6 +364,7 @@ enum TestBits : int {
 
 struct Config {
     bool enabled = false;     // DS41_PREFILL_SLICE: off until the TP4 exactness run has passed
+    bool adaptive = false;    // DS41_PREFILL_SLICE_ADAPTIVE: inverse chunk-width layer slicing
     int gap_ms = 250;         // DS41_PREFILL_SLICE_GAP_MS: largest visible pause of a resident stream
     int grace_ms = 600;         // DS41_PREFILL_SLICE_GRACE_MS: a prompt that finishes within this many ms
                               // of its start is never interrupted, whatever the gap target says
@@ -105,7 +374,13 @@ struct Config {
 
     static Config from_env() noexcept {
         Config c{};
-        c.enabled = env_int("DS41_PREFILL_SLICE", 0, 0, 1) != 0;
+        c.adaptive = env_int("DS41_PREFILL_SLICE_ADAPTIVE", 0, 0, 1) != 0;
+        if (env_has_nonblank("DS41_PREFILL_SLICE")) {
+            c.enabled = env_int("DS41_PREFILL_SLICE", 0, 0, 1) != 0;
+        } else {
+            c.enabled = c.adaptive;
+        }
+        if (!c.enabled) c.adaptive = false;
         c.gap_ms = env_int("DS41_PREFILL_SLICE_GAP_MS", 250, 60, 5000);
         c.grace_ms = env_int("DS41_PREFILL_SLICE_GRACE_MS", 600, 0, 5000);
         c.min_rows = env_int("DS41_PREFILL_SLICE_MIN_ROWS", 2048, 1025, 1 << 20);
@@ -159,23 +434,96 @@ struct CostModel {
 
 struct Chunk {
     int rows = 0;
-    bool first = false; // first chunk of its prompt
-    bool last = false;  // samples the prompt's first token
-    int next_rows = 0;  // rows of the prompt after this chunk
+    bool first = false;          // first chunk of its prompt
+    bool last = false;           // samples the prompt's first token
+    int next_rows = 0;           // rows of the prompt after this chunk
+    bool ced_active = true;      // false when DS41_CED_PREFILL=0 (every chunk runs L20..L39)
+    bool ced_exact_trim = true;  // DS41_CED_EXACT_TRIM=1 (2541) vs 0 (2560)
 };
+
+// Prompt tail rows CED retains at L20: exact trim retains 128 + 127 * 19 = 2541; non-exact trim
+// retains 2560 (ced_keep_tail_for_layer(20)). A non-final chunk exits immediately after the L20
+// KV source write only when CED is active AND at least this many prompt rows follow it.
+inline constexpr int kCedL20ExactTail = 2541;
+inline constexpr int kCedL20MaxTail   = 2560;
+inline constexpr int ced_l20_tail_cutoff(bool ced_exact_trim) noexcept {
+    return ced_exact_trim ? kCedL20ExactTail : kCedL20MaxTail;
+}
+inline constexpr bool has_decoder_tail(const Chunk& k) noexcept {
+    return !k.ced_active || k.last || k.next_rows < ced_l20_tail_cutoff(k.ced_exact_trim);
+}
+
+// Separates requests that can decode IN THIS STEP from all live non-terminal decoding streams
+// (including newly sampled exact-prefix hits that will decode starting next step).
+struct DecoderCounts {
+    int step_eligible = 0; // drives hold_for_decode and this step's decode admission
+    int live_streams  = 0; // drives plan_cut so newly active exact-prefix hits are never starved
+    int newly_active  = 0; // non-terminal streams in just_prefilled (not yet in reported slack)
+};
+
+inline constexpr void classify_stream(
+    DecoderCounts& out,
+    bool cancelled,
+    bool faulted,
+    bool prefill_complete,
+    bool just_prefilled_this_step,
+    bool terminal
+) noexcept {
+    if (cancelled || faulted || !prefill_complete || terminal) return;
+    ++out.live_streams;
+    if (just_prefilled_this_step) {
+        ++out.newly_active;
+    } else {
+        ++out.step_eligible;
+    }
+}
+
+// Cost of L20..L39 for chunk `k`: negligible KV-write exit when CED skips the decoder stack,
+// CED trapezoid `tail_ms` when CED is active, or full-width 20-layer stack when CED is disabled.
+inline double decoder_tail_ms(const CostModel& cost, const Chunk& k) noexcept {
+    const double l = cost.layer_ms(k.rows);
+    if (!has_decoder_tail(k)) return 0.1 * l;
+    return k.ced_active ? cost.tail_ms : std::max(cost.tail_ms, double(kNumLayers - kMaxCutLayer) * l);
+}
 
 // Shortest advance of a chunk that is suspended before `layer` (0 = not started).
 inline double piece_ms(const CostModel& cost, int layer, const Chunk& k) noexcept {
+    if (layer >= kMaxCutLayer) return decoder_tail_ms(cost, k);
     const double l = cost.layer_ms(k.rows);
-    if (layer >= kMaxCutLayer) return k.last ? cost.tail_ms : 0.1 * l;
     return layer <= 0 ? kMinCutLayer * l + (k.first ? cost.start_ms : 0.0) : l;
+}
+
+// Shortest legal advance respecting adaptive Engram no-yield boundaries (e.g. L13+L14 runs as 2 layers).
+inline double min_piece_ms(const Config& cfg, const CostModel& cost, int layer, const Chunk& k) noexcept {
+    if (!cfg.adaptive || layer >= kMaxCutLayer) return piece_ms(cost, layer, k);
+    const bool tail = has_decoder_tail(k);
+    const int adapt_end = adaptive_next_cut_layer(layer, k.rows, tail);
+    const int stop = adapt_end > 0 ? adapt_end : (kMaxCutLayer + 1);
+    const int first_next = layer <= 0 ? kMinCutLayer : layer + 1;
+    int min_end = first_next;
+    while (min_end < kMaxCutLayer && ((kEngramNoYieldMask >> min_end) & 1u) != 0u) ++min_end;
+    if (min_end >= kMaxCutLayer && !tail) min_end = kMaxCutLayer + 1;
+    const int eff_end = std::min(stop, min_end);
+    double ms = piece_ms(cost, layer, k);
+    for (int l = first_next; l < eff_end && l <= kMaxCutLayer; ++l) {
+        ms += piece_ms(cost, l, k);
+    }
+    return ms;
 }
 // Everything from `layer` to the prompt's first token.
 inline double remaining_ms(const CostModel& cost, int layer, const Chunk& k) noexcept {
     double ms = layer <= 0 && k.first ? cost.start_ms : 0.0;
     ms += double(std::max(0, kMaxCutLayer - std::max(0, layer))) * cost.layer_ms(k.rows);
-    if (!k.last) ms += 20.0 * cost.layer_ms(k.next_rows);
-    return ms + cost.tail_ms;
+    if (k.last) {
+        return ms + decoder_tail_ms(cost, k);
+    }
+    if (has_decoder_tail(k)) {
+        ms += decoder_tail_ms(cost, k);
+    }
+    ms += k.ced_active
+        ? (double(kMaxCutLayer) * cost.layer_ms(k.next_rows) + cost.tail_ms)
+        : (double(kNumLayers) * cost.layer_ms(k.next_rows));
+    return ms;
 }
 
 // Prefill time available before the decode step that refills the reserve has to start. The last
@@ -198,11 +546,32 @@ inline uint32_t plan_cut(const Config& cfg, const CostModel& cost, int next_laye
     if (!cfg.enabled || decoders <= 0 || k.rows < cfg.min_rows) return 0u;
     const double budget = prefill_budget_ms(cost, slack_ms);
     double acc = piece_ms(cost, next_layer, k);
+    int deadline_cut = 0;
     for (int l = next_layer <= 0 ? kMinCutLayer : next_layer + 1; l <= kMaxCutLayer; ++l) {
         acc += piece_ms(cost, l, k);
-        if (acc > budget) return 1u << l;
+        if (acc > budget) {
+            deadline_cut = l;
+            break;
+        }
     }
-    return 0u;
+    if (!cfg.adaptive) {
+        return deadline_cut > 0 ? (1u << deadline_cut) : 0u;
+    }
+    const bool tail = has_decoder_tail(k);
+    const int adapt_cut = adaptive_next_cut_layer(next_layer, k.rows, tail);
+    // Treat adapt_cut == 0 as unrestricted so an earlier valid deadline_cut is never discarded.
+    int chosen = 0;
+    if (adapt_cut > 0 && deadline_cut > 0) {
+        chosen = std::min(adapt_cut, deadline_cut);
+    } else {
+        chosen = adapt_cut > 0 ? adapt_cut : deadline_cut;
+    }
+    if (chosen == 0) return 0u;
+    while (chosen < kMaxCutLayer && ((kEngramNoYieldMask >> chosen) & 1u) != 0u) ++chosen;
+    if (chosen >= kMaxCutLayer) {
+        chosen = tail ? kMaxCutLayer : 0;
+    }
+    return chosen > 0 ? (1u << chosen) : 0u;
 }
 
 // Decode first when not even one piece fits. Two decode-only steps in a row at most: prefill always
@@ -212,9 +581,31 @@ inline bool hold_for_decode(const CostModel& cost, int next_layer, const Chunk& 
     return held < 2 && prefill_budget_ms(cost, slack_ms) < piece_ms(cost, next_layer, k);
 }
 
+// Adaptive-aware overload: without frontend token-reserve pacing (`has_reserve == false`), extra
+// decode-only steps cannot grow slack beyond gap_ms, so hold at most once and only when overdue.
+// With pacing (`has_reserve == true`), account for mandatory Engram boundary advances (e.g. L13+L14).
+inline bool hold_for_decode(const Config& cfg, const CostModel& cost, int next_layer, const Chunk& k,
+                            double slack_ms, int held, bool has_reserve) noexcept {
+    if (cfg.adaptive && !has_reserve) {
+        return held < 1 && slack_ms <= 0.0;
+    }
+    if (cfg.adaptive) {
+        return held < 2 && prefill_budget_ms(cost, slack_ms) < min_piece_ms(cfg, cost, next_layer, k);
+    }
+    return hold_for_decode(cost, next_layer, k, slack_ms, held);
+}
+
 // After prefill work with more to come: no decode step now if the next piece still fits before it.
 inline bool defer_decode(const CostModel& cost, int next_layer, const Chunk& k, double slack_ms) noexcept {
     return prefill_budget_ms(cost, slack_ms) >= piece_ms(cost, next_layer, k);
+}
+
+// Adaptive-aware overload: adaptive slicing yields specifically to interleave active decoders, so
+// run the resident decode step between prefill slices rather than deferring it.
+inline bool defer_decode(const Config& cfg, const CostModel& cost, int next_layer, const Chunk& k,
+                         double slack_ms) noexcept {
+    if (cfg.adaptive) return false;
+    return defer_decode(cost, next_layer, k, slack_ms);
 }
 
 // One suspendable call on a private stack. Caller and body always run on the same OS thread (the

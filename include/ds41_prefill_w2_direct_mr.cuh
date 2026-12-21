@@ -136,8 +136,10 @@ __global__ __maxnreg__((DIRECT_TX_MODE == 2) ? 128 : 112) void rt_prefill_moe_w2
                 const ds41::comm::GpuRingDirectTxSlot& dslot = ring_ds->direct_tx_slot[di];
                 sm_tx_base   = dslot.tx_base;
                 sm_self_rank = static_cast<int>(dslot.self_rank);
-                // P16L overlaps prior RX. Signal checks its sticky fault after the producer event.
-                sm_tx_ok = dslot.ok && sm_tx_base && (DIRECT_TX_MODE != 0 || !ring_ds->fault_cached);
+                // RX wait on comm_stream_ may concurrently update fault_cached; rely only on the
+                // immutable per-slot reservation descriptor during production. Signal checks the
+                // sticky ctrl->fault and reservation identity after this producer finishes.
+                sm_tx_ok = (dslot.ok != 0u) && (sm_tx_base != nullptr);
             } else {
                 sm_tx_base   = nullptr;
                 sm_self_rank = 0;

@@ -39,16 +39,23 @@ __global__ void rt_embed_mhc_init_kernel(
 
 // v0.7 Native Vision: overwrite image-span rows in d_h4_a_ across all 4 mHC streams.
 // Never launched on text-only prompts (zero overhead, 0-ULP text-only invariance).
+// WH-10 P0-3: When `rx_comp != nullptr` (worker async RoCE receive), verify completion
+// record BEFORE reading any BF16 bytes from `vis_embeds` (fail-closed against stale/partial slab!).
 __global__ void rt_vision_inject_mhc_kernel(
     const __nv_bfloat16* __restrict__ vis_embeds, // [num_embeds, H]
     const uint32_t* __restrict__ chunk_rows,      // [K]
     const uint32_t* __restrict__ embed_indices,   // [K]
     __nv_bfloat16* __restrict__ h4_out,           // [M, 4, H]
-    int K, int H
+    int K, int H,
+    const ds41::vision::VisionRxCompletion* __restrict__ rx_comp = nullptr,
+    uint32_t rx_expected_seq = 0u
 ) {
     const int k = static_cast<int>(blockIdx.y);
     const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (k >= K || d >= H) return;
+    if (rx_comp != nullptr && !ds41::vision::vision_rx_completion_valid(*rx_comp, rx_expected_seq)) {
+        return;
+    }
     const uint32_t row  = chunk_rows[k];
     const uint32_t eidx = embed_indices[k];
     const __nv_bfloat16 bv = vis_embeds[static_cast<size_t>(eidx) * H + d];
@@ -1779,6 +1786,7 @@ __global__ void rt_mhc_split_sinkhorn_kernel(
 
 // Collapse 4 streams via `pre_mix` -> BF16 -> RMSNorm -> BF16 (vectorized uint4!)
 // Optionally fuses exact block-32 MXFP8 activation quantization directly into `act_fp8_out`/`act_sc_out`!
+template <bool USE_PDL = false>
 __global__ void rt_mhc_pre_mix_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ h4,      // [M, 4, H]
     const float* __restrict__ pre_mix,         // [M, 4]
@@ -1791,8 +1799,13 @@ __global__ void rt_mhc_pre_mix_rmsnorm_kernel(
     __nv_bfloat16* __restrict__ x_pre_out = nullptr
 ) {
     const int m = static_cast<int>(blockIdx.x);
-    if (m >= M) return;
+    if (m >= M) {
+        ds41::prim::pdl_wait<USE_PDL>();
+        ds41::prim::pdl_launch_dependents<USE_PDL>();
+        return;
+    }
     const int tid = static_cast<int>(threadIdx.x);
+    ds41::prim::pdl_wait<USE_PDL>();
     const size_t base = static_cast<size_t>(m) * 4 * H;
     const float w0 = pre_mix[m * 4 + 0];
     const float w1 = pre_mix[m * 4 + 1];
@@ -1846,6 +1859,7 @@ __global__ void rt_mhc_pre_mix_rmsnorm_kernel(
     if (norm_w == nullptr) {
         uint4* dst4 = reinterpret_cast<uint4*>(x_out + static_cast<size_t>(m) * H);
         for (int i = tid; i < n8; i += blockDim.x) dst4[i] = sm4[i];
+        ds41::prim::pdl_launch_dependents<USE_PDL>();
         return;
     }
 
@@ -1911,6 +1925,7 @@ __global__ void rt_mhc_pre_mix_rmsnorm_kernel(
             dst[d] = __float2bfloat16(nw * (__bfloat162float(sm_x[d]) * inv_rms));
         }
     }
+    ds41::prim::pdl_launch_dependents<USE_PDL>();
 }
 
 // Post-sublayer 4-stream update (vectorized uint4: 8 BF16s per thread = 128-bit coalesced!)

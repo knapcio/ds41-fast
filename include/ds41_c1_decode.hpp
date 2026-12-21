@@ -11,8 +11,39 @@ inline bool opt_in(const char* value) noexcept {
     return value && value[0] == '1' && value[1] == '\0';
 }
 
-inline constexpr uint64_t pdl_redasync_startup_tag(bool enabled) noexcept {
-    return enabled ? 0x50444C5245444131ULL : 0ULL; // "PDLREDA1"
+enum PdlRedAsyncControlFlags : uint32_t {
+    kPdlCtrlNone               = 0u,
+    kPdlCtrlC1W1W3             = 1u << 0,
+    kPdlCtrlC1W2               = 1u << 1,
+    kPdlCtrlSplitSharedOverlap = 1u << 2,
+    kPdlCtrlWideSh             = 1u << 3,
+    kPdlCtrlDecodePdl          = 1u << 4,
+};
+
+inline constexpr uint32_t pack_pdl_redasync_control_flags(
+    bool c1_w1w3,
+    bool c1_w2,
+    bool split_shared_overlap,
+    bool wide_sh,
+    bool decode_pdl
+) noexcept {
+    uint32_t f = kPdlCtrlNone;
+    if (c1_w1w3)              f |= kPdlCtrlC1W1W3;
+    if (c1_w2)                f |= kPdlCtrlC1W2;
+    if (split_shared_overlap) f |= kPdlCtrlSplitSharedOverlap;
+    if (wide_sh)              f |= kPdlCtrlWideSh;
+    if (decode_pdl)           f |= kPdlCtrlDecodePdl;
+    return f;
+}
+
+inline constexpr uint64_t pdl_redasync_startup_tag(bool enabled, uint32_t ctrl_flags = 0u) noexcept {
+    uint64_t h = 0x50444C5245444133ULL; // "PDLREDA3" (unconditionally folds frozen C1 dispatch controls)
+    const uint64_t word = (static_cast<uint64_t>(ctrl_flags) << 1) | (enabled ? 1ULL : 0ULL);
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h ^= (word >> (i * 8u)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 0x50444C5245444133ULL;
 }
 
 inline bool default_on(const char* value) noexcept {

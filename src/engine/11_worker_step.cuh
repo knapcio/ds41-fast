@@ -16,9 +16,13 @@ inline bool exec_worker_truncate_locked(
     if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
         return false;
     }
+    if (!flush_pending_async_checkpoint_locked(engine)) {
+        return false;
+    }
     auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (finish_fork_cmd != nullptr) {
         if (!exec_finish_fork_locked(engine, *finish_fork_cmd, "worker")) {
+            abort_cluster_fatal_locked(engine);
             return false;
         }
     }
@@ -35,13 +39,16 @@ inline bool exec_worker_truncate_locked(
                     item.slot_id, item.tap_batch_row, &terr)) {
                 std::fprintf(stderr, "[ds41_engine] worker rank=%u commit_slot_tap failed: %s\n",
                              engine->cfg.rank, terr.c_str());
+                abort_cluster_fatal_locked(engine);
                 return false;
             }
         }
         if (!engine->tp4_runtime.kv_pool().truncate_slot(
                 item.slot_id, item.new_len, engine->tp4_runtime.stream())) {
+            abort_cluster_fatal_locked(engine);
             return false;
         }
+        engine->tp4_runtime.clear_rolled_back_slot_fault(item.slot_id, item.new_len);
         engine->tp4_runtime.truncate_dspark_window_slot(item.slot_id, item.new_len);
         if (item.batch_start_row >= 0 && item.base_pos >= 0 && item.new_len > item.base_pos) {
             const int n_valid = item.new_len - item.base_pos;
@@ -62,9 +69,10 @@ inline bool exec_worker_truncate_locked(
         if (!engine->tp4_runtime.commit_dspark_window_from_batch(
                 win_slots.data(), win_rows.data(), win_pos.data(),
                 static_cast<int>(win_slots.size()), &werr,
-                ds41::dspark_p17f::env_dspark_fast_p17f())) {
+                engine->tp4_runtime.dspark_fast_p17f_enabled())) {
             std::fprintf(stderr, "[ds41_engine] worker rank=%u commit_dspark_window failed: %s\n",
                          engine->cfg.rank, werr.c_str());
+            abort_cluster_fatal_locked(engine);
             return false;
         }
     }
@@ -80,11 +88,30 @@ inline bool exec_worker_truncate_locked(
 inline ds41_status_t worker_advance_prefill_slice_locked(ds41_engine_t* engine, bool start) {
     auto& s = engine->slice;
     const SliceStep st = drive_prefill_slice_locked(engine, start);
-    if (st == SliceStep::Failed) return DS41_ERR_INTERNAL;
-    if (st == SliceStep::Suspended) return DS41_OK;
+    if (st == SliceStep::Failed) {
+        if (s.has_vision_roce_tx) {
+            engine->cluster.abort_after_vision_fault();
+            s.has_vision_roce_tx = false;
+            s.vision_tx_is_roce = false;
+        }
+        return DS41_ERR_INTERNAL;
+    }
+    if (st == SliceStep::Suspended) {
+        if (s.has_vision_roce_tx) s.vision_tx_tp = std::chrono::steady_clock::now();
+        return DS41_OK;
+    }
     const int M = s.rows();
     const bool final_chunk = static_cast<uint32_t>(s.positions[0] + M) >= s.prompt_total_len;
-    if (!finish_sliced_engram_locked(engine, final_chunk)) return DS41_ERR_INTERNAL;
+    if (!finish_sliced_engram_locked(engine, final_chunk)) {
+        if (s.has_vision_roce_tx) {
+            engine->cluster.abort_after_vision_fault();
+            s.has_vision_roce_tx = false;
+            s.vision_tx_is_roce = false;
+        }
+        return DS41_ERR_INTERNAL;
+    }
+    s.has_vision_roce_tx = false;
+    s.vision_tx_is_roce = false;
     prime_hfd_after_prefill_forward_locked(
         engine, s.slot_ids.data(), s.positions.data(), M, s.prompt_total_len, s.fout);
     log_prefill_digest_locked(engine, s.slot_ids[0], s.positions[0], M, s.prompt_total_len);
@@ -92,7 +119,7 @@ inline ds41_status_t worker_advance_prefill_slice_locked(ds41_engine_t* engine, 
     return DS41_OK;
 }
 
-ds41_status_t step_worker_locked(ds41_engine_t* engine) {
+inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
     int32_t reset_slot_id = -1;
     int32_t spec_k_cmd = 0;
     auto& ws = engine->worker_scratch;
@@ -137,54 +164,212 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
     WireForkCmd inline_trunc_fork_cmd{};
 
     int32_t draft_k[ds41::kMaxSlots]{};
+    int staged_vis_rem_ms = 0;
+    const bool staged_vis_active = (engine->worker_staged_vis_seq != 0u);
+    // Bound ONLY genuinely incomplete transfers (unconsumed staged CMD_VISION_CHUNK waiting
+    // for CMD_FORWARD, or an orphaned vision flag without a parked slice). Once a sliced vision
+    // prefill has synchronized and parked (slice.active()), its vision payload is already
+    // consumed at layer 0, so decode interleaving or healthy shutdown flushes (up to 60s) must
+    // not trip the 5s staged-transfer watchdog; unexpected EOF still fails closed below.
+    const bool incomplete_vis_tx =
+        staged_vis_active || (engine->slice.has_vision_roce_tx && !engine->slice.active());
+    const bool active_vis_is_roce = staged_vis_active
+        ? engine->worker_staged_vis_is_roce
+        : engine->slice.vision_tx_is_roce;
+    const uint32_t active_vis_deadline_ms = active_vis_is_roce
+        ? ds41::vision_roce::kVisionStagedForwardDeadlineMs
+        : ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs;
+    int poll_ms = 50;
+    if (incomplete_vis_tx) {
+        const auto anchor_tp = staged_vis_active
+            ? engine->worker_staged_vis_tp
+            : engine->slice.vision_tx_tp;
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - anchor_tp).count();
+        const long long rem = static_cast<long long>(active_vis_deadline_ms) - elapsed_ms;
+        // Poll before firing the watchdog so an already-arrived forward/resume command is
+        // consumed even if the deadline elapsed while the worker was busy; when rem <= 0,
+        // poll_ms = 0 performs one nonblocking check (keeping full command-body deadlines if a
+        // command is ready) and WorkerPollStatus::Timeout below enforces the watchdog.
+        staged_vis_rem_ms = (rem > 0LL) ? static_cast<int>(rem) : 0;
+        poll_ms = (rem > 0LL) ? std::min<int>(50, staged_vis_rem_ms) : 0;
+    }
     const WorkerPollStatus ps = engine->cluster.worker_poll_cmd(
-        50 /* ms */, reset_slot_id, spec_k_cmd, slot_ids, token_ids, positions, sample_params, trunc_items,
+        poll_ms, reset_slot_id, spec_k_cmd, slot_ids, token_ids, positions, sample_params, trunc_items,
         has_sp, fwd_flags, prompt_total_len, &bv_reqs, &proposal_scales_u64, &fork_cmd,
         &inline_snap_slots, &inline_snap_ks, &inline_la_hdr, &inline_la_tokens,
         &worker_sparse_fork, &worker_has_sparse_fork,
         &worker_p19c_tables, &worker_p19c_suffix_tbls,
         &worker_p25b_oco_inv_tau, &worker_p25b_sp_tbls, &worker_p25b_hfd_masked_slots,
-        &has_inline_trunc, &has_inline_trunc_fork, &inline_trunc_fork_cmd, draft_k);
+        &has_inline_trunc, &has_inline_trunc_fork, &inline_trunc_fork_cmd, draft_k,
+        staged_vis_rem_ms);
 
     if (engine->nvme_kv && ps != WorkerPollStatus::Timeout) engine->nvme_kv->writer.note_activity();
     switch (ps) {
         case WorkerPollStatus::Timeout:
+            if (!flush_pending_async_checkpoint_locked(engine)) return DS41_ERR_INTERNAL;
+            // P1-1/P1-4/P2-10-R: Bounded transport-specific deadline on incomplete vision transfer.
+            if (incomplete_vis_tx) {
+                const auto anchor_tp = staged_vis_active
+                    ? engine->worker_staged_vis_tp
+                    : engine->slice.vision_tx_tp;
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - anchor_tp).count();
+                if (elapsed_ms >= static_cast<long long>(active_vis_deadline_ms)) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] worker rank=%u FATAL: timed out (%lld ms / limit=%u ms) waiting for %s vision progress (seq=%u sliced=%d)\n",
+                        engine->cfg.rank, static_cast<long long>(elapsed_ms), active_vis_deadline_ms,
+                        active_vis_is_roce ? "RoCE" : "TCP", engine->worker_staged_vis_seq,
+                        engine->slice.has_vision_roce_tx ? 1 : 0);
+                    engine->cluster.abort_after_vision_fault();
+                    engine->worker_staged_vis_seq = 0u;
+                    engine->worker_staged_vis_is_roce = false;
+                    engine->slice.has_vision_roce_tx = false;
+                    engine->slice.vision_tx_is_roce = false;
+                    engine->tp4_runtime.set_next_vision_inject(nullptr);
+                    return DS41_ERR_INTERNAL;
+                }
+            }
             if (engine->nvme_kv) nvme_kv_maintain_locked(engine);
             return DS41_OK;
-        case WorkerPollStatus::CmdShutdown:
-            return DS41_ERR_NOT_FOUND;
+        case WorkerPollStatus::CmdShutdown: {
+            const bool ckpt_ok = flush_pending_async_checkpoint_locked(engine);
+            const bool ckpt_faulted =
+                !ckpt_ok || (engine->use_tp4_runtime && engine->tp4_runtime.async_ckpt_faulted());
+            const bool clean_shutdown = engine->cluster.is_clean_worker_shutdown();
+            // An explicit CMD_SHUTDOWN while a synchronized, already-parked vision slice is
+            // suspended (with no unconsumed staged CMD_VISION_CHUNK waiting for CMD_FORWARD)
+            // retires the suspended slice cleanly without poisoning the mesh. Unexpected EOF or
+            // any unconsumed staged vision transfer remains fatal!
+            if (clean_shutdown && engine->worker_staged_vis_seq == 0u &&
+                engine->slice.has_vision_roce_tx && engine->slice.active()) {
+                abandon_prefill_slice_locked(engine);
+                if (engine->use_tp4_runtime) {
+                    engine->tp4_runtime.set_next_vision_inject(nullptr);
+                    if (ckpt_faulted || engine->tp4_runtime.teardown_quarantined()) {
+                        return DS41_ERR_INTERNAL;
+                    }
+                }
+                return ckpt_faulted ? DS41_ERR_INTERNAL : DS41_ERR_NOT_FOUND;
+            }
+            if (engine->worker_staged_vis_seq != 0u || engine->slice.has_vision_roce_tx) {
+                std::fprintf(stderr,
+                    "[ds41_engine] worker rank=%u FATAL: unexpected control EOF with staged/active vision transfer (seq=%u)\n",
+                    engine->cfg.rank, engine->worker_staged_vis_seq);
+                engine->cluster.abort_after_vision_fault();
+                engine->worker_staged_vis_seq = 0u;
+                engine->worker_staged_vis_is_roce = false;
+                engine->slice.has_vision_roce_tx = false;
+                engine->slice.vision_tx_is_roce = false;
+                if (engine->use_tp4_runtime) engine->tp4_runtime.set_next_vision_inject(nullptr);
+                return DS41_ERR_INTERNAL;
+            }
+            engine->worker_staged_vis_seq = 0u;
+            engine->worker_staged_vis_is_roce = false;
+            if (engine->use_tp4_runtime) engine->tp4_runtime.set_next_vision_inject(nullptr);
+            return ckpt_faulted ? DS41_ERR_INTERNAL : DS41_ERR_NOT_FOUND;
+        }
         case WorkerPollStatus::Error:
+            if (engine->use_tp4_runtime) engine->tp4_runtime.cancel_pending_async_checkpoint(-1);
+            if (engine->worker_staged_vis_seq != 0u) {
+                engine->cluster.abort_after_vision_fault();
+            }
+            engine->worker_staged_vis_seq = 0u;
+            engine->worker_staged_vis_is_roce = false;
+            if (engine->use_tp4_runtime) engine->tp4_runtime.set_next_vision_inject(nullptr);
+            if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "worker poll error");
             return DS41_ERR_INTERNAL;
         case WorkerPollStatus::CmdVisionChunk: {
             if (!engine->vision_enabled) {
                 std::fprintf(stderr, "[ds41_engine] worker rank=%u FATAL: received CmdVisionChunk while --vision is disabled\n",
                              engine->cfg.rank);
+                engine->cluster.abort_after_vision_fault();
                 return DS41_ERR_INTERNAL;
             }
             const auto& vpos = engine->cluster.last_worker_vis_positions();
-            const auto& vemb = engine->cluster.last_worker_vis_embeds();
             const uint32_t vis_seq = engine->cluster.last_worker_vis_chunk_seq();
-            const size_t nbytes = vemb.size() * sizeof(uint16_t);
-            if (vis_seq == 0u || vpos.empty() || nbytes == 0u || !engine->use_tp4_runtime) {
-                std::fprintf(stderr, "[ds41_engine] worker rank=%u FATAL: invalid CmdVisionChunk (seq=%u rows=%zu)\n",
-                             engine->cfg.rank, vis_seq, vpos.size());
-                return DS41_ERR_INTERNAL;
+            const bool is_roce_vis = engine->cluster.last_worker_vis_roce_mode();
+            // Establish RAII vision transaction ownership before any throwing copy or RoCE launch,
+            // transferring it to `worker_staged_vis_seq` only once staging commits cleanly.
+            struct WorkerVisTxGuard {
+                ds41_engine_t* eng = nullptr;
+                bool active = true;
+                ~WorkerVisTxGuard() noexcept {
+                    if (active && eng) {
+                        eng->cluster.abort_after_vision_fault();
+                        eng->worker_staged_vis_seq = 0u;
+                        eng->worker_staged_vis_is_roce = false;
+                        if (eng->use_tp4_runtime) eng->tp4_runtime.set_next_vision_inject(nullptr);
+                    }
+                }
+            } vis_tx_guard{engine, true};
+            if (is_roce_vis) {
+                const ds41::vision_roce::WireVisionRoceHeader whdr = engine->cluster.last_worker_vis_roce_hdr();
+                const size_t nbytes = static_cast<size_t>(whdr.total_bytes);
+                if (vis_seq == 0u || vpos.empty() || nbytes == 0u || !engine->use_tp4_runtime ||
+                    engine->cluster.vision_roce_transport_state() != ds41::vision_roce::VisionTransportState::Ready ||
+                    nbytes != vpos.size() * ds41::vision_roce::kVisionRowBytesBf16) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u FATAL: invalid RoCE CmdVisionChunk (seq=%u rows=%zu bytes=%zu)\n",
+                                 engine->cfg.rank, vis_seq, vpos.size(), nbytes);
+                    return DS41_ERR_INTERNAL;
+                }
+                engine->worker_vis_positions = vpos;
+                if (!engine->worker_vis_slab.alloc(nbytes) ||
+                    !engine->worker_vis_rx_comp.ensure_alloc() ||
+                    !engine->cluster.ring_bcast_root0_bytes(
+                        nullptr, engine->worker_vis_slab.ptr, nbytes,
+                        static_cast<size_t>(whdr.chunk_cap_bytes), engine->tp4_runtime.stream(),
+                        vis_seq, engine->worker_vis_rx_comp.ptr)) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u RoCE CmdVisionChunk receive failed\n", engine->cfg.rank);
+                    return DS41_ERR_INTERNAL;
+                }
+            } else {
+                const auto& vemb = engine->cluster.last_worker_vis_embeds();
+                const size_t nbytes = vemb.size() * sizeof(uint16_t);
+                if (vis_seq == 0u || vpos.empty() || nbytes == 0u || !engine->use_tp4_runtime) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u FATAL: invalid CmdVisionChunk (seq=%u rows=%zu)\n",
+                                 engine->cfg.rank, vis_seq, vpos.size());
+                    return DS41_ERR_INTERNAL;
+                }
+                engine->worker_vis_positions = vpos;
+                if (!engine->worker_vis_slab.alloc(nbytes) ||
+                    cudaMemcpy(engine->worker_vis_slab.ptr, vemb.data(), nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionChunk H2D failed\n", engine->cfg.rank);
+                    return DS41_ERR_INTERNAL;
+                }
             }
-            if (!engine->worker_vis_slab.alloc(nbytes) ||
-                cudaMemcpy(engine->worker_vis_slab.ptr, vemb.data(), nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionChunk H2D failed\n", engine->cfg.rank);
-                engine->worker_staged_vis_seq = 0u;
-                engine->tp4_runtime.set_next_vision_inject(nullptr);
-                return DS41_ERR_INTERNAL;
-            }
-            engine->worker_vis_positions = vpos;
             ds41::vision::VisionInjectDesc desc{};
-            desc.d_embeds_bf16  = engine->worker_vis_slab.ptr;
-            desc.h_positions    = engine->worker_vis_positions.data();
-            desc.num_embeds     = static_cast<uint32_t>(engine->worker_vis_positions.size());
-            desc.placeholder_id = ds41::vision::kVisionPlaceholderId;
+            desc.d_embeds_bf16   = engine->worker_vis_slab.ptr;
+            desc.h_positions     = engine->worker_vis_positions.data();
+            desc.num_embeds      = static_cast<uint32_t>(engine->worker_vis_positions.size());
+            desc.placeholder_id  = ds41::vision::kVisionPlaceholderId;
+            desc.d_rx_completion = is_roce_vis ? engine->worker_vis_rx_comp.ptr : nullptr;
+            desc.rx_expected_seq = is_roce_vis ? vis_seq : 0u;
             engine->tp4_runtime.set_next_vision_inject(&desc);
             engine->worker_staged_vis_seq = vis_seq;
+            engine->worker_staged_vis_is_roce = is_roce_vis;
+            engine->worker_staged_vis_tp  = std::chrono::steady_clock::now();
+            vis_tx_guard.active = false;
+            return DS41_OK;
+        }
+        case WorkerPollStatus::CmdGrammarMask: {
+            if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
+                return DS41_ERR_INTERNAL;
+            }
+            const bool local_ok =
+                engine->cluster.last_worker_grammar_decode_ok() &&
+                engine->tp4_runtime.stage_and_upload_grammar_masks(
+                    &engine->cluster.last_worker_grammar_masks());
+            if (!local_ok) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u grammar mask stage/upload failed\n",
+                             engine->cfg.rank);
+            }
+            bool all_ok = false;
+            const bool vote_ok = engine->tp4_runtime.vote_all_ranks(local_ok, &all_ok);
+            if (!vote_ok || !all_ok) {
+                engine->tp4_runtime.clear_pending_grammar_masks();
+                return DS41_ERR_INTERNAL;
+            }
             return DS41_OK;
         }
         case WorkerPollStatus::CmdPrefillResume: {
@@ -199,10 +384,45 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             return worker_advance_prefill_slice_locked(engine, /*start=*/false);
         }
         case WorkerPollStatus::CmdResetSlot:
-        case WorkerPollStatus::CmdEvictParked:
+            if (fwd_flags == 2u) {
+                bool exact_ok = false;
+                return verify_exact_model_lockstep_locked(engine, &exact_ok) ? DS41_OK : DS41_ERR_INTERNAL;
+            }
             if (reset_slot_id < 0 || static_cast<size_t>(reset_slot_id) >= engine->slot_history.size())
                 return DS41_ERR_INTERNAL;
+            if (fwd_flags == 1u) {
+                return reset_slot_verified_lockstep_locked(engine, reset_slot_id) ? DS41_OK : DS41_ERR_INTERNAL;
+            }
+            if (fwd_flags != 0u) return DS41_ERR_INTERNAL;
             return reset_slot_lockstep_locked(engine, reset_slot_id) ? DS41_OK : DS41_ERR_INTERNAL;
+        case WorkerPollStatus::CmdEvictParked: {
+            const uint32_t evict_tx_id = engine->cluster.last_worker_evict_vmm_tx_id();
+            const auto evict_mode = ds41::ctrl::validate_evict_parked_wire(
+                fwd_flags, evict_tx_id, /*last_vmm_tx_id=*/0u, /*check_monotonic=*/false);
+            if (evict_mode == ds41::ctrl::EvictParkedMode::Invalid) {
+                return DS41_ERR_INTERNAL;
+            }
+            const bool valid_slot = (reset_slot_id >= 0 && static_cast<size_t>(reset_slot_id) < engine->slot_history.size());
+            if (evict_mode == ds41::ctrl::EvictParkedMode::VerifiedVote) {
+                if (!valid_slot) return DS41_ERR_INTERNAL;
+                return evict_parked_slot_verified_lockstep_locked(engine, reset_slot_id) ? DS41_OK : DS41_ERR_INTERNAL;
+            }
+            if (evict_mode == ds41::ctrl::EvictParkedMode::Ordinary) {
+                if (!valid_slot) return DS41_ERR_INTERNAL;
+                return reset_slot_lockstep_locked(engine, reset_slot_id) ? DS41_OK : DS41_ERR_INTERNAL;
+            }
+            bool local_ok = false;
+            if (valid_slot) {
+                try {
+                    local_ok = reset_slot_lockstep_locked(engine, reset_slot_id);
+                } catch (...) {
+                    local_ok = false;
+                }
+            }
+            return kv_vmm_worker_evict_ack_locked(
+                engine, evict_tx_id, local_ok, engine->cluster.last_worker_cmd_deadline())
+                ? DS41_OK : DS41_ERR_INTERNAL;
+        }
         case WorkerPollStatus::CmdNvmeKv: {
             const WireNvmeKvCmd cmd = engine->cluster.last_worker_nvme_kv();
             if (cmd.kind == kNvmeKvSpill) {
@@ -220,6 +440,13 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             bool committed = false; // a failed restore is not an error, a failed vote is
             return nvme_kv_restore_and_vote_locked(engine, cmd, &committed) ? DS41_OK : DS41_ERR_INTERNAL;
         }
+        case WorkerPollStatus::CmdKvVmmSync: {
+            const WireKvVmmCmd cmd = engine->cluster.last_worker_kv_vmm();
+            const auto& slabs = engine->cluster.last_worker_kv_vmm_slabs();
+            return kv_vmm_apply_sync_locked(
+                engine, cmd, slabs, nullptr, engine->cluster.last_worker_cmd_deadline())
+                ? DS41_OK : DS41_ERR_INTERNAL;
+        }
         case WorkerPollStatus::CmdCheckpointSlot: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
                 return DS41_ERR_INTERNAL;
@@ -229,23 +456,9 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
                 return DS41_ERR_INTERNAL;
             }
-            trim_idle_ckpt_buffers_locked(engine);
-            std::string cerr;
-            const bool use_resident =
-                (ckpt_id == 1) && ds41::runtime::ResidentSlotCheckpointMeta::env_enabled();
-            if (!engine->tp4_runtime.checkpoint_slot_state(
-                    reset_slot_id,
-                    engine->slot_checkpoints[static_cast<size_t>(reset_slot_id)][static_cast<size_t>(ckpt_id)],
-                    &cerr,
-                    use_resident)) {
-                std::fprintf(stderr, "[ds41_engine] worker rank=%u checkpoint_slot_state failed: %s\n",
-                             engine->cfg.rank, cerr.c_str());
-                return DS41_ERR_INTERNAL;
-            }
-            if (ckpt_id == 0 && prefix_digest_enabled()) {
-                log_prefix_digest(engine, reset_slot_id, engine->slot_checkpoints[static_cast<size_t>(reset_slot_id)][0]);
-            }
-            return DS41_OK;
+            return checkpoint_slot_apply_and_vote_locked(engine, reset_slot_id, ckpt_id)
+                ? DS41_OK
+                : DS41_ERR_INTERNAL;
         }
         case WorkerPollStatus::CmdAdoptParked: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
@@ -306,6 +519,25 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 return DS41_ERR_INTERNAL;
             }
             engine->metrics.steps_total++;
+            return DS41_OK;
+        }
+        case WorkerPollStatus::CmdSampleFromHiddenBatch: {
+            if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized() ||
+                slot_ids.empty() || slot_ids.size() > engine->slot_history.size() ||
+                slot_ids.size() != positions.size() ||
+                slot_ids.size() != sample_params.size()) {
+                return DS41_ERR_INTERNAL;
+            }
+            const int B = static_cast<int>(slot_ids.size());
+            std::vector<ds41::runtime::TokenSampleOutput> tok_outs(static_cast<size_t>(B));
+            std::string serr;
+            if (!engine->tp4_runtime.sample_from_slots_last_hidden_batch(
+                    slot_ids.data(), positions.data(), sample_params.data(), B, tok_outs.data(), &serr)) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u sample_from_slots_last_hidden_batch failed: %s\n",
+                             engine->cfg.rank, serr.c_str());
+                return DS41_ERR_INTERNAL;
+            }
+            engine->metrics.steps_total += static_cast<uint64_t>(B);
             return DS41_OK;
         }
         case WorkerPollStatus::CmdDraftDspark: {
@@ -405,6 +637,7 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 if (has_prop_scales) (void)engine->proposal_scale_ctrl.end_follower_step(engine->proposal_step_id);
                 std::fprintf(stderr, "[ds41_engine] worker rank=%u draft_dspark_block failed: %s\n",
                              engine->cfg.rank, derr.c_str());
+                abort_cluster_fatal_locked(engine);
                 return DS41_ERR_INTERNAL;
             }
             if (has_prop_scales) {
@@ -459,12 +692,25 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             const bool prof = engine->decode_prof.enabled;
             auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const int B = static_cast<int>(slot_ids.size());
-            for (int b = 0; b < B; ++b) {
-                if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
-                        slot_ids[static_cast<size_t>(b)],
-                        token_ids[static_cast<size_t>(b)],
-                        engine->tp4_runtime.stream())) {
+            if (ds41::multislot_sync::env_kv_batch_snapshot() && B > 1) {
+                if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
+                        slot_ids.data(), token_ids.data(), B, engine->tp4_runtime.stream())) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdSnapshotSpec batch snapshot failed: tearing down mesh\n",
+                                 engine->cfg.rank);
+                    abort_cluster_fatal_locked(engine);
                     return DS41_ERR_INTERNAL;
+                }
+            } else {
+                for (int b = 0; b < B; ++b) {
+                    if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
+                            slot_ids[static_cast<size_t>(b)],
+                            token_ids[static_cast<size_t>(b)],
+                            engine->tp4_runtime.stream())) {
+                        std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdSnapshotSpec snapshot failed: tearing down mesh\n",
+                                     engine->cfg.rank);
+                        abort_cluster_fatal_locked(engine);
+                        return DS41_ERR_INTERNAL;
+                    }
                 }
             }
             if (prof) {
@@ -520,6 +766,18 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             // v0.7 Native Vision: verify staged CMD_VISION_CHUNK sequence ID matches CMD_FORWARD
             // before entering any collective forward (fail-closed against reordering or dropped staging!).
             const uint32_t expected_vis_seq = engine->cluster.last_worker_fwd_vis_seq();
+            struct WorkerVisionTxAbortGuard {
+                ClusterMesh* cluster = nullptr;
+                ds41_engine_t* eng = nullptr;
+                bool armed = false;
+                ~WorkerVisionTxAbortGuard() noexcept {
+                    if (armed) {
+                        if (cluster) cluster->abort_after_vision_fault();
+                        if (eng && eng->use_tp4_runtime) eng->tp4_runtime.set_next_vision_inject(nullptr);
+                    }
+                }
+            } vis_tx_guard{&engine->cluster, engine, false};
+            bool expected_vis_is_roce = false;
             if (expected_vis_seq != 0u) {
                 if (!engine->vision_enabled ||
                     engine->worker_staged_vis_seq != expected_vis_seq ||
@@ -528,16 +786,23 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                         "[ds41_engine] worker rank=%u FATAL: vision_chunk_seq mismatch before CMD_FORWARD (expected=%u staged=%u pending=%d)\n",
                         engine->cfg.rank, expected_vis_seq, engine->worker_staged_vis_seq,
                         engine->tp4_runtime.has_pending_vision_inject() ? 1 : 0);
+                    engine->cluster.abort_after_vision_fault();
                     engine->worker_staged_vis_seq = 0u;
+                    engine->worker_staged_vis_is_roce = false;
                     engine->tp4_runtime.set_next_vision_inject(nullptr);
                     return DS41_ERR_INTERNAL;
                 }
+                expected_vis_is_roce = engine->worker_staged_vis_is_roce;
                 engine->worker_staged_vis_seq = 0u;
+                engine->worker_staged_vis_is_roce = false;
+                vis_tx_guard.armed = true;
             } else if (engine->worker_staged_vis_seq != 0u) {
                 std::fprintf(stderr,
                     "[ds41_engine] worker rank=%u FATAL: stale staged vision_chunk_seq=%u on non-vision CMD_FORWARD\n",
                     engine->cfg.rank, engine->worker_staged_vis_seq);
+                engine->cluster.abort_after_vision_fault();
                 engine->worker_staged_vis_seq = 0u;
+                engine->worker_staged_vis_is_roce = false;
                 engine->tp4_runtime.set_next_vision_inject(nullptr);
                 return DS41_ERR_INTERNAL;
             }
@@ -592,8 +857,11 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                             if (slot_ids[i] != slot_ids[0] || positions[i] != positions[0] + i) contig = false;
                         }
                         if (contig) {
+                            const int32_t pp_min = (prompt_total_len == 0u)
+                                ? engine->tp4_runtime.pingpong_min_rows_noced()
+                                : engine->tp4_runtime.pingpong_min_rows();
                             pp_ma = ExternalEngramStore::prefetch_split(
-                                M, M < engine->tp4_runtime.pingpong_min_rows() || vision_class);
+                                M, M < pp_min || vision_class);
                         }
                     }
                     if (is_prefill && !engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], M)) {
@@ -603,6 +871,9 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                         slot_ids.data(), token_ids.data(), positions.data(), M, pp_ma > 0, pp_ma);
                 }
                 ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
+                if (engine->cluster.is_active()) {
+                    pf_guard.enable_nonblocking_abort();
+                }
                 if ((fwd_flags & kFwdFlagInlineEngramLookahead) != 0u &&
                     inline_la_hdr.next_m > 0 &&
                     static_cast<int>(inline_la_tokens.size()) == inline_la_hdr.next_m) {
@@ -616,10 +887,52 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 }
                 if (!inline_snap_slots.empty() && inline_snap_slots.size() == inline_snap_ks.size()) {
                     auto tsnap = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    for (size_t sb = 0; sb < inline_snap_slots.size(); ++sb) {
-                        if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
-                                inline_snap_slots[sb], inline_snap_ks[sb], engine->tp4_runtime.stream())) {
+                    const int B_snap = static_cast<int>(inline_snap_slots.size());
+                    if (ds41::multislot_sync::env_kv_batch_snapshot() && B_snap > 1) {
+                        if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
+                                inline_snap_slots.data(), inline_snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
+                            std::fprintf(stderr, "[ds41_engine] worker rank=%u inline batch spec snapshot failed: tearing down mesh\n",
+                                         engine->cfg.rank);
+                            engine->tp4_runtime.clear_pending_grammar_masks();
+                            if (vis_tx_guard.armed) {
+                                engine->cluster.abort_after_vision_fault();
+                                vis_tx_guard.armed = false;
+                            } else if (engine->cluster.is_active()) {
+                                engine->cluster.mark_poisoned();
+                            }
+                            abort_cluster_fatal_locked(engine);
+                            if (engine->cluster.is_active()) {
+                                engine->engram_store.request_cancel_nonblocking();
+                            } else {
+                                engine->engram_store.finish_batch(false);
+                            }
+                            pf_guard.release_outer_owner();
                             return DS41_ERR_INTERNAL;
+                        }
+                    } else {
+                        for (int sb = 0; sb < B_snap; ++sb) {
+                            if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
+                                    inline_snap_slots[static_cast<size_t>(sb)],
+                                    inline_snap_ks[static_cast<size_t>(sb)],
+                                    engine->tp4_runtime.stream())) {
+                                std::fprintf(stderr, "[ds41_engine] worker rank=%u inline spec snapshot failed: tearing down mesh\n",
+                                             engine->cfg.rank);
+                                engine->tp4_runtime.clear_pending_grammar_masks();
+                                if (vis_tx_guard.armed) {
+                                    engine->cluster.abort_after_vision_fault();
+                                    vis_tx_guard.armed = false;
+                                } else if (engine->cluster.is_active()) {
+                                    engine->cluster.mark_poisoned();
+                                }
+                                abort_cluster_fatal_locked(engine);
+                                if (engine->cluster.is_active()) {
+                                    engine->engram_store.request_cancel_nonblocking();
+                                } else {
+                                    engine->engram_store.finish_batch(false);
+                                }
+                                pf_guard.release_outer_owner();
+                                return DS41_ERR_INTERNAL;
+                            }
                         }
                     }
                     if (active_prof) active_prof->spec_snapshot_ms += StepProfileStats::ms_since(tsnap);
@@ -650,7 +963,11 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                     s.prompt_total_len = prompt_total_len;
                     s.generation = wire.generation;
                     s.cuts = wire.cuts;
-                    pf_guard.store = nullptr; // owned by the suspended chunk
+                    s.has_vision_roce_tx = (expected_vis_seq != 0u);
+                    s.vision_tx_is_roce = (expected_vis_seq != 0u) && expected_vis_is_roce;
+                    if (s.has_vision_roce_tx) s.vision_tx_tp = std::chrono::steady_clock::now();
+                    pf_guard.release_outer_owner(); // owned by the suspended chunk
+                    vis_tx_guard.armed = false; // ownership transferred to s.has_vision_roce_tx
                     return worker_advance_prefill_slice_locked(engine, /*start=*/true);
                 }
                 ds41::c1_pipe::arm(engine->tp4_runtime.c1_pipeline(), fwd_flags, engine->spec_gcouple);
@@ -684,9 +1001,12 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                                  ferr.c_str());
                     return DS41_ERR_INTERNAL;
                 }
-                if (auto* ps = engine->tp4_runtime.c1_pipeline(); ps && ps->prefetch_started)
-                    pf_guard.store = nullptr; // The next draft already owns the caches.
-                pf_guard.mark_success_preserve_lookahead();
+                vis_tx_guard.armed = false;
+                if (auto* ps = engine->tp4_runtime.c1_pipeline(); ps && ps->prefetch_started) {
+                    pf_guard.release_outer_owner(); // The next draft already owns the caches.
+                } else {
+                    pf_guard.mark_success_preserve_lookahead();
+                }
                 if (is_paired_32k) {
                     prime_hfd_after_prefill_forward_locked(
                         engine, slot_ids.data() + wire_p32k.chunk0_tokens,
@@ -712,7 +1032,8 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                         prompt_total_len,
                         slot_ids.data(),
                         positions.data(),
-                        M);
+                        M,
+                        engine->tp4_runtime.effective_dspark_win_kv());
                     std::string werr;
                     const bool allow_defer = !fout.skip_lm_head && fout.lm_head_slice_tails_only;
                     if (!commit_batched_prefill_dspark_window_locked(
@@ -720,6 +1041,7 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                         std::fprintf(stderr,
                                      "[ds41_engine] worker rank=%u batched prefill commit_dspark_window failed: %s\n",
                                      engine->cfg.rank, werr.c_str());
+                        abort_cluster_fatal_locked(engine);
                         return DS41_ERR_INTERNAL;
                     }
                 }
@@ -805,6 +1127,24 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             }
             return DS41_OK;
         }
+        case WorkerPollStatus::CmdPromptLogprobs: {
+            if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized() || token_ids.empty()) {
+                return DS41_ERR_INTERNAL;
+            }
+            const int M = static_cast<int>(token_ids.size());
+            const bool sample_last = (fwd_flags & 1u) != 0u;
+            const bool score_last_row = (fwd_flags & 2u) != 0u;
+            bool numerical_fault = false;
+            std::string lperr;
+            if (!engine->tp4_runtime.compute_chunk_prompt_logprobs(
+                    reset_slot_id, token_ids.data(), M, nullptr, sample_last, score_last_row,
+                    nullptr, nullptr, &numerical_fault, &lperr)) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u compute_chunk_prompt_logprobs failed: %s\n",
+                             engine->cfg.rank, lperr.c_str());
+                return DS41_ERR_INTERNAL;
+            }
+            return DS41_OK;
+        }
         case WorkerPollStatus::CmdDsparkForkCont: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized() ||
                 token_ids.empty() || positions.empty() || sample_params.empty()) {
@@ -847,5 +1187,35 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
         }
     }
     return DS41_ERR_INTERNAL;
+}
+
+ds41_status_t step_worker_locked(ds41_engine_t* engine) {
+    struct WorkerStepFailGuard {
+        ds41_engine_t* eng = nullptr;
+        bool ok = false;
+        ~WorkerStepFailGuard() noexcept {
+            if (!ok && eng) {
+                if (eng->use_tp4_runtime) {
+                    eng->tp4_runtime.clear_pending_grammar_masks();
+                    if (eng->tp4_runtime.has_pending_async_checkpoint()) {
+                        (void)eng->tp4_runtime.cancel_pending_async_checkpoint(-1);
+                    }
+                }
+                if (eng->worker_staged_vis_seq != 0u || eng->slice.has_vision_roce_tx) {
+                    eng->cluster.abort_after_vision_fault();
+                    eng->worker_staged_vis_seq = 0u;
+                    eng->worker_staged_vis_is_roce = false;
+                    eng->slice.has_vision_roce_tx = false;
+                    eng->slice.vision_tx_is_roce = false;
+                    if (eng->use_tp4_runtime) eng->tp4_runtime.set_next_vision_inject(nullptr);
+                }
+            }
+        }
+    } fail_guard{engine, false};
+    const ds41_status_t st = step_worker_dispatch_locked(engine);
+    if (st == DS41_OK || (st == DS41_ERR_NOT_FOUND && engine->cluster.is_clean_worker_shutdown())) {
+        fail_guard.ok = true;
+    }
+    return st;
 }
 

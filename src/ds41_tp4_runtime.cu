@@ -19,6 +19,7 @@
 #include "ds41_decode_moe_opt.cuh"
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_c1_decode.hpp"
+#include "ds41_conc_unify.hpp"
 #include "ds41_prefill_cdfp16_gate.hpp"
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_decode_ar_overlap.hpp"
@@ -66,6 +67,9 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(__linux__)
+#include <cuda.h>
+#endif
 #include <cublasLt.h>
 #include <math_constants.h>
 #if defined(__linux__)

@@ -3,6 +3,7 @@
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_moe_tetris.hpp"
+#include <cerrno>
 
 namespace ds41::routing {
 
@@ -225,15 +226,62 @@ inline constexpr C2TWeights kDefaultC2TWeights = {
 };
 
 struct C2TCalibratorConfig {
-    bool enabled = false;
+    static constexpr double kDefaultMaxTemp  = 0.70; // 0.0 = unrestricted (no upper temp gate)
+    static constexpr double kMinPositiveTemp = 0.0001; // smallest positive 1e-4 quantum (never collapses to 0.0)
+    static constexpr double kMaxValidTemp    = 10.0;
+
+    bool   enabled  = false;
+    double max_temp = kDefaultMaxTemp;
+
+    // Optional request-local upper temperature gate (`DS41_C1_C2T_MAX_TEMP`, default 0.70):
+    //   unset / empty / invalid / negative -> kDefaultMaxTemp (0.70)
+    //   explicit 0.0 or > kMaxValidTemp    -> 0.0 (unrestricted, enables T=1.0 calibration)
+    //   in (0.0, kMaxValidTemp]            -> active upper temperature cap (floored at kMinPositiveTemp)
+    static double parse_max_temp(const char* v) noexcept {
+        if (!v || !*v) return kDefaultMaxTemp;
+        errno = 0;
+        char* end = nullptr;
+        const double d = std::strtod(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(d) || d < 0.0 || std::signbit(d)) {
+            return kDefaultMaxTemp;
+        }
+        if (d == 0.0) {
+            // Positive numeric underflow (e.g. "1e-400") sets ERANGE: preserve positive cap instead of unrestricted 0.0.
+            return (errno == ERANGE) ? kMinPositiveTemp : 0.0;
+        }
+        if (d > kMaxValidTemp) return 0.0;
+        return (d < kMinPositiveTemp) ? kMinPositiveTemp : d;
+    }
+
+    static double normalized_max_temp(double raw) noexcept {
+        if (!std::isfinite(raw) || raw <= 0.0 || raw > kMaxValidTemp) return 0.0;
+        const double clamped = (raw < kMinPositiveTemp) ? kMinPositiveTemp : raw;
+        const long long q = std::max<long long>(1LL, std::llround(clamped * 10000.0));
+        return static_cast<double>(q) / 10000.0;
+    }
+
+    void canonicalize() noexcept {
+        max_temp = normalized_max_temp(max_temp);
+    }
 
     static C2TCalibratorConfig from_env() noexcept {
         C2TCalibratorConfig cfg{};
-        cfg.enabled = DualConfCutoffConfig::parse_bool(std::getenv("DS41_C1_C2T_CALIB"));
+        cfg.enabled  = DualConfCutoffConfig::parse_bool(std::getenv("DS41_C1_C2T_CALIB"));
+        cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_C2T_MAX_TEMP"));
+        cfg.canonicalize();
         return cfg;
     }
 
-    // FNV-1a digest over enable tag + all 120 bytes of static float32 weights
+    // Greedy T <= 0 is never calibrated. When max_temp > 0, activates only for
+    // 0 < temp <= max_temp (with 1e-6 tolerance for binary32 literals like 0.7f).
+    bool temp_eligible(float temp) const noexcept {
+        if (!enabled || !std::isfinite(temp) || temp <= 0.0f) return false;
+        const double cap = normalized_max_temp(max_temp);
+        if (cap <= 0.0) return true;
+        return static_cast<double>(temp) <= cap + 1e-6;
+    }
+
+    // FNV-1a digest over enable tag + canonical max_temp + all 120 bytes of static float32 weights
     // (returns 0 when disabled so default OFF matches stock startup agreement bit-for-bit).
     uint64_t digest_u64(const C2TWeights& w = kDefaultC2TWeights) const noexcept {
         if (!enabled) return 0ULL;
@@ -245,8 +293,11 @@ struct C2TCalibratorConfig {
                 h *= 1099511628211ULL;
             }
         };
-        constexpr uint64_t kTag = 0x4332543100000001ULL; // "C2T1\x00\x00\x00\x01"
+        constexpr uint64_t kTag = 0x4332543100000002ULL; // "C2T1\x00\x00\x00\x02"
+        const double norm_mt = normalized_max_temp(max_temp);
+        const uint64_t q_max_temp = static_cast<uint64_t>(std::llround(norm_mt * 10000.0));
         mix_bytes(&kTag, sizeof(kTag));
+        mix_bytes(&q_max_temp, sizeof(q_max_temp));
         mix_bytes(&w, sizeof(w));
         return h;
     }

@@ -78,7 +78,8 @@ static uint64_t fnv1a_fold(uint64_t h, const void* ptr, size_t n) noexcept {
 
 static ds41::StartupAgreement make_rank_agreement(
     bool c2t_enabled,
-    const C2TWeights& w = kDefaultC2TWeights
+    const C2TWeights& w = kDefaultC2TWeights,
+    double max_temp = C2TCalibratorConfig::kDefaultMaxTemp
 ) noexcept {
     ds41::StartupAgreement a{};
     a.abi_version        = 1u;
@@ -99,7 +100,8 @@ static ds41::StartupAgreement make_rank_agreement(
     a.binary_digest_u64  = 0x9988776655443322ULL;
     a.engram_digest_u64  = 0x123456789ABCDEF0ULL;
     if (c2t_enabled) {
-        const C2TCalibratorConfig cfg{true};
+        C2TCalibratorConfig cfg{true, max_temp};
+        cfg.canonicalize();
         const uint64_t tag = cfg.digest_u64(w);
         a.binary_digest_u64 = fnv1a_fold(a.binary_digest_u64, &tag, sizeof(tag));
     }
@@ -175,6 +177,60 @@ void test_layout_env_and_startup_agreement() {
               "Rank 3 C2T weight mismatch must fail closed");
     }
 
+    // DS41_C1_C2T_MAX_TEMP parsing, temp_eligible() gating, and startup agreement folding.
+    unsetenv("DS41_C1_C2T_MAX_TEMP");
+    setenv("DS41_C1_C2T_CALIB", "1", 1);
+    {
+        const auto cfg = C2TCalibratorConfig::from_env();
+        CHECK(cfg.enabled, "C2T enabled");
+        CHECK_NEAR(cfg.max_temp, 0.70, 1e-9, "Default DS41_C1_C2T_MAX_TEMP must be 0.70");
+        CHECK(!cfg.temp_eligible(0.0f), "Greedy T=0 must never be C2T-eligible");
+        CHECK(!cfg.temp_eligible(-0.5f), "Negative temp must never be C2T-eligible");
+        CHECK(!cfg.temp_eligible(std::numeric_limits<float>::quiet_NaN()), "NaN temp must never be C2T-eligible");
+        CHECK(cfg.temp_eligible(0.6f), "T=0.6 must pass max_temp=0.70");
+        CHECK(cfg.temp_eligible(0.7f), "T=0.7f must pass max_temp=0.70");
+        CHECK(!cfg.temp_eligible(0.75f), "T=0.75 must bypass max_temp=0.70");
+        CHECK(!cfg.temp_eligible(1.0f), "T=1.0 must bypass max_temp=0.70");
+    }
+    for (const char* uncapped : {"0", "0.0", "10.1", "99"}) {
+        setenv("DS41_C1_C2T_MAX_TEMP", uncapped, 1);
+        const auto cfg = C2TCalibratorConfig::from_env();
+        CHECK_NEAR(cfg.max_temp, 0.0, 1e-9, "0 or >10 must disable C2T temp cap");
+        CHECK(!cfg.temp_eligible(0.0f), "Greedy T=0 remains bypassed when temp cap is disabled");
+        CHECK(cfg.temp_eligible(0.7f), "T=0.7 passes when temp cap disabled");
+        CHECK(cfg.temp_eligible(1.0f), "T=1.0 passes when temp cap disabled");
+    }
+    for (const char* small_pos : {"0.00001", "0.00004", "1e-400", "0.0001"}) {
+        setenv("DS41_C1_C2T_MAX_TEMP", small_pos, 1);
+        const auto cfg = C2TCalibratorConfig::from_env();
+        CHECK_NEAR(cfg.max_temp, C2TCalibratorConfig::kMinPositiveTemp, 1e-9,
+                   "Small positive / underflowing DS41_C1_C2T_MAX_TEMP must floor at kMinPositiveTemp, never 0.0");
+        CHECK(!cfg.temp_eligible(1.0f), "Small positive cap must bypass T=1.0");
+        CHECK(!cfg.temp_eligible(0.7f), "Small positive cap must bypass T=0.7");
+        CHECK(cfg.temp_eligible(0.0001f), "Small positive cap must allow T=0.0001");
+        C2TCalibratorConfig uncap{true, 0.0};
+        uncap.canonicalize();
+        CHECK(cfg.digest_u64() != uncap.digest_u64(),
+              "Small positive cap digest must never collide with unrestricted 0.0");
+    }
+    for (const char* bad_mt : {"-1", "-0.00001", "-1e-400", "-0.0", "abc", "0.7junk", "nan", "inf"}) {
+        setenv("DS41_C1_C2T_MAX_TEMP", bad_mt, 1);
+        const auto cfg = C2TCalibratorConfig::from_env();
+        CHECK_NEAR(cfg.max_temp, 0.70, 1e-9, "Invalid/negative DS41_C1_C2T_MAX_TEMP must fall back to 0.70");
+    }
+    // Rank 3 max_temp mismatch (0.70 vs 0.0 or 0.70 vs 0.75) must fail closed at startup.
+    for (double bad_mt : {0.0, 0.75, 1.0}) {
+        ds41::StartupAgreement ranks_bad_mt[4] = {
+            make_rank_agreement(true, kDefaultC2TWeights, 0.70),
+            make_rank_agreement(true, kDefaultC2TWeights, 0.70),
+            make_rank_agreement(true, kDefaultC2TWeights, 0.70),
+            make_rank_agreement(true, kDefaultC2TWeights, bad_mt)
+        };
+        CHECK(!ds41::verify_cluster_agreement(ranks_bad_mt, 4, &err),
+              "Rank 3 C2T max_temp mismatch must fail closed");
+    }
+
+    unsetenv("DS41_C1_C2T_MAX_TEMP");
     unsetenv("DS41_C1_C2T_CALIB");
 }
 

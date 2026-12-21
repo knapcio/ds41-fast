@@ -172,7 +172,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
 
     const size_t c4_hc_bank_stride = sp_cyclic4 ? static_cast<size_t>(cfg_.max_batch_tokens / 3) : 0u;
     const bool c4_hc_3bank_ok =
-        sp_cyclic4 && (c4_hc_bank_stride > 0u) && (static_cast<size_t>(M_mhc) <= c4_hc_bank_stride) &&
+        sp_cyclic4 && (c4_hc_bank_stride > 0u) && (static_cast<size_t>(M_sp_stride) <= c4_hc_bank_stride) &&
         (3u * c4_hc_bank_stride <= static_cast<size_t>(cfg_.max_batch_tokens));
     const int attn_hc_bank = (attn_carry.attn_mhc_sinkhorn_done && c4_hc_3bank_ok)
         ? (attn_carry.attn_hc_bank & 1) : 0;

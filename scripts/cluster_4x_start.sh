@@ -218,6 +218,8 @@ DS41_VISION_PACK="${DS41_VISION_PACK:-}"
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
+DS41_CUDA_LIB_DIR_EXPLICIT=0
+[[ -n "${DS41_CUDA_LIB_DIR:-}" ]] && DS41_CUDA_LIB_DIR_EXPLICIT=1
 DS41_CUDA_LIB_DIR="${DS41_CUDA_LIB_DIR:-/usr/local/cuda/lib64}"
 DS41_RUN_DIR="${DS41_RUN_DIR:-~/.cache/ds41-fast-cluster}"
 DS41_HEALTH_TIMEOUT="${DS41_HEALTH_TIMEOUT:-180}"
@@ -346,7 +348,7 @@ validate_config() {
       DS41_GLP_FUSED=*|DS41_GLP_FUSED_FFN=*|DS41_GLP_FUSED_AG=*) ;;
       DS41_GLP_*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --glp / --glp-alpha" ;;
       DS41_VISION=*|DS41_VISION_PACK=*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --vision / --vision-pack" ;;
-      DS41_BIND=*|DS41_HTTP_BIND=*|DS41_PORT=*|DS41_RANK=*|DS41_WORLD_SIZE=*|DS41_MAX_SLOTS=*|DS41_KV_TOKENS=*|DS41_MAX_MODEL_LEN=*|DS41_MIN_FREE_MIB=*)
+      DS41_BIND=*|DS41_HTTP_BIND=*|DS41_PORT=*|DS41_RANK=*|DS41_WORLD_SIZE=*|DS41_MAX_SLOTS=*|DS41_KV_TOKENS=*|DS41_MAX_MODEL_LEN=*|DS41_MIN_FREE_MIB=*|DS41_CUDA_LIB_DIR=*)
         die "DS41_ENV cannot override launcher setting ${p%%=*}" ;;
       DS41_ENGRAM_SAFETY_FLOOR_MIB=*)
         valid_uint "${p#*=}" && (( ${p#*=} >= HARD_MEM_FLOOR_MIB )) \
@@ -684,6 +686,13 @@ LIB="$(expand "$LIB_IN")"
 PACK_DIR="$(expand "$PACK_DIR_IN")"
 MANIFEST="$(expand "$MANIFEST_IN")"
 TOKENIZER="$(expand "$TOKENIZER_IN")"
+if [ -n "$CUDA_LIB" ]; then
+  CUDA_LIB_PATH="$(expand "$CUDA_LIB")"
+  CUDA_LIB_PIN=1
+else
+  CUDA_LIB_PATH="/usr/local/cuda/lib64"
+  CUDA_LIB_PIN=0
+fi
 EXTRA_GLP=()
 if [ -n "$GLP_IN" ]; then
   GLP_FILE="$(expand "$GLP_IN")"
@@ -711,7 +720,7 @@ for f in "$PID_FILE" "$WD_FILE"; do
   esac
 done
 RUN_ENV=(
-  "LD_LIBRARY_PATH=${LIB_DIR}:${CUDA_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  "LD_LIBRARY_PATH=${LIB_DIR}:${CUDA_LIB_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   "DS41_RANK=${RANK}"
   "DS41_WORLD_SIZE=4"
   "DS41_PEERS=${PEERS}"
@@ -726,13 +735,16 @@ RUN_ENV=(
   "DS41_MIN_FREE_MIB=${FLOOR_MIB}"
   "DS41_LAUNCH_GEN_ID=${GEN_ID}"
 )
+if [ "$CUDA_LIB_PIN" = "1" ]; then
+  RUN_ENV+=("DS41_CUDA_LIB_DIR=${CUDA_LIB_PATH}")
+fi
 EXTRA_TOK=()
 if [ "$RANK" = "0" ]; then
   EXTRA_TOK=(--tokenizer "$TOKENIZER")
 fi
 RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 [ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"
-setsid env "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size 4 --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >"$LOG" 2>&1 </dev/null 9>&- &
+setsid env -u DS41_CUDA_LIB_DIR "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size 4 --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
 START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
 end=$((SECONDS + 10)); ok=0
@@ -795,8 +807,12 @@ launch_rank() {
     args+=(--worker)
   fi
   args+=(${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
+  local cuda_lib_arg=""
+  if [[ "$DS41_CUDA_LIB_DIR_EXPLICIT" == 1 ]]; then
+    cuda_lib_arg="$DS41_CUDA_LIB_DIR"
+  fi
   remote "${HOSTS[$idx]}" "$LAUNCH_SCRIPT" "$DS41_RUN_DIR" "$idx" "$LAUNCH_GEN_ID" "$DS41_SERVE_BIN" "$DS41_LIB" \
-    "$DS41_PACK_DIR" "$DS41_PACK_MANIFEST" "$DS41_TOKENIZER" "$DS41_CUDA_LIB_DIR" \
+    "$DS41_PACK_DIR" "$DS41_PACK_MANIFEST" "$DS41_TOKENIZER" "$cuda_lib_arg" \
     "$DS41_MIN_FREE_MIB" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" \
     "$DS41_PEERS" "$DS41_PEERS_RAIL1" "$DS41_VERBS" \
     "$DS41_GLP_FILE" "$DS41_GLP_ALPHA" "$DS41_VISION" "$DS41_VISION_PACK" \

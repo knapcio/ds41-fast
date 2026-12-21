@@ -30,6 +30,7 @@ enum class Fault : uint8_t {
     kNone        = 0u,
     kNonFinite   = 1u, // NaN/Inf in the hidden state, logits or KV state of the request
     kUncertified = 2u, // the verifier could not establish the exact target distribution
+    kGrammar     = 3u, // constrained grammar callback error or dead-end (KV state unaffected)
 };
 
 DS41_NG_HD bool finite_f32(float x) noexcept {

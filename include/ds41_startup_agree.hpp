@@ -95,36 +95,38 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // 16 (v0.8.0): CMD_NVME_KV = 19, CMD_PREFILL_RESUME = 20, CMD_FORWARD bit 21 (vision class) and
 // bit 22 (slice trailer). The feature branches reused 19 and bit 21 with other meanings, so a
 // build of one of them must never join a v0.8.0 cluster.
-// 17 (v0.9.0): unconditional 16-byte prefill transport agreement (PingPong + SingleBatch) and
+// 17 (v0.9.0 Stage 1): unconditional 16-byte prefill transport agreement (PingPong + SingleBatch) and
 // startup folding of transport-critical prefill W2 overrides and hardware capabilities.
-inline constexpr uint64_t kStartupProtocolRev = 17ULL;
+// 18 (v0.9.0 Stage 2): unified opcodes CMD_KV_VMM_SYNC=21, CMD_SAMPLE_FROM_HIDDEN_BATCH=22,
+// CMD_PROMPT_LOGPROBS=23, CMD_GRAMMAR_MASK=24, and split CMD_EVICT_PARKED flags.
+inline constexpr uint64_t kStartupProtocolRev = 18ULL;
 
-// Opt-in DS41_DSPARK_MOE_M3_PDL=1 startup agreement tag (0 when off -> v0.8.0 digest unchanged).
-// Folds requested opt-in flag, effective control flags (PDL, MTP2 demand prune, Direct-MR,
-// dense FP4 requested/effective, body opt, fast P17F, C16 short-blk), per-layer M3 eligibility
-// mask, and per-layer expert/gate geometry digest so mixed env or rank-divergent layout,
-// expert count, or collective/PDL state fails closed at boot.
+// DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
+// StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
+// all collective/dispatch-critical frozen DSpark control flags (PDL, MTP2 demand prune,
+// Direct-MR, dense FP4 requested/effective, body opt, fast P17F, C16 short-blk, TC GEMV,
+// prefill attn opt, BINV, decode fused) even when M3 is disabled, and additionally folds
+// per-layer M3 eligibility mask and expert/gate geometry digest when M3 is requested.
 inline constexpr uint64_t dspark_moe_m3_pdl_startup_tag(
     bool requested,
     uint32_t control_flags = 0u,
     uint32_t eligible_layer_mask = 0u,
     uint64_t geometry_digest = 0ULL
 ) noexcept {
-    if (!requested) {
-        return 0ULL;
-    }
-    uint64_t h = 0x44534D3350444C33ULL; // "DSM3PDL3" (raw + DTYPE_SCALE_HYB routed scales)
+    uint64_t h = 0x44534D3350444C34ULL; // "DSM3PDL4" (unconditional frozen DSpark ctrl + M3 geom)
     auto mix = [&](uint64_t v) noexcept {
         for (int i = 0; i < 8; ++i) {
             h ^= (v >> (8 * i)) & 0xFFULL;
             h *= 1099511628211ULL;
         }
     };
-    mix(1ULL);
+    mix(requested ? 1ULL : 0ULL);
     mix(static_cast<uint64_t>(control_flags));
-    mix(static_cast<uint64_t>(eligible_layer_mask));
-    mix(geometry_digest);
-    return h ? h : 0x44534D3350444C33ULL;
+    if (requested) {
+        mix(static_cast<uint64_t>(eligible_layer_mask));
+        mix(geometry_digest);
+    }
+    return h ? h : 0x44534D3350444C34ULL;
 }
 
 inline constexpr int kStartupAgreementMaxWorldSize = 64;
@@ -605,6 +607,21 @@ inline uint64_t fold_vision_startup_agreement(
     uint64_t h = binary_digest_u64;
     for (size_t i = 0u; i < sizeof(tag); ++i) {
         h ^= static_cast<uint64_t>(tag[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// DS41_VISION_ROCE_BCAST: opt-in registered-buffer RoCE broadcast of Vision BF16 features
+// (rank 0 -> ranks 1..3). Off leaves the startup digest completely unchanged.
+inline uint64_t fold_vision_roce_bcast_startup_agreement(
+    uint64_t binary_digest_u64,
+    bool effective
+) noexcept {
+    if (!effective) return binary_digest_u64;
+    uint64_t h = binary_digest_u64;
+    for (const char c : {'V', 'R', 'O', 'C', '1'}) {
+        h ^= static_cast<uint64_t>(static_cast<uint8_t>(c));
         h *= 1099511628211ULL;
     }
     return h;

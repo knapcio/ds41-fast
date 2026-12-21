@@ -76,27 +76,10 @@ inline int parse_pin_cpu_env() noexcept {
 }
 
 inline bool read_proc_memavailable_mib(size_t& out_mib) noexcept {
-    out_mib = 0u;
-#ifdef __linux__
-    FILE* f = std::fopen("/proc/meminfo", "r");
-    if (!f) return false;
-    char line[256];
-    bool found = false;
-    while (std::fgets(line, sizeof(line), f)) {
-        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-            unsigned long long kb = 0ull;
-            if (std::sscanf(line + 13, "%llu", &kb) == 1) {
-                out_mib = static_cast<size_t>(kb / 1024ull);
-                found = true;
-            }
-            break;
-        }
-    }
-    std::fclose(f);
-    return found;
-#else
-    return false;
-#endif
+    uint64_t mib = 0ULL;
+    const bool ok = ds41::kv_vmm::read_proc_memavailable_mib_noalloc(mib);
+    out_mib = static_cast<size_t>(mib);
+    return ok;
 }
 
 inline bool pin_current_thread_to_cpu(int core_id, uint32_t rank) noexcept {

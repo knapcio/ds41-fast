@@ -2888,6 +2888,7 @@ public:
     struct ParkedSlot {
         int32_t slot_id = -1;
         uint64_t namespace_id = 0ULL;
+        uint64_t salt_id = 0ULL; // exact per-request salt identifier (0 = default namespace)
         uint64_t lru_tick = 0;
         uint64_t serial = 0;  // unique per park_slot call
         int32_t kv_tokens = 0;
@@ -3016,6 +3017,20 @@ public:
         bool allow_without_checkpoint = false,
         ShareLink share = ShareLink{}
     ) {
+        return park_slot_in_namespace(
+            slot_id, std::move(tokens), std::move(checkpoints), cache_namespace_id_, 0ULL,
+            allow_without_checkpoint, share);
+    }
+
+    bool park_slot_in_namespace(
+        int32_t slot_id,
+        std::vector<int32_t> tokens,
+        std::vector<CheckpointEntry> checkpoints,
+        uint64_t namespace_id,
+        uint64_t salt_id = 0ULL,
+        bool allow_without_checkpoint = false,
+        ShareLink share = ShareLink{}
+    ) {
         if (slot_id < 0 || tokens.empty()) return false;
         const int32_t tok_sz = static_cast<int32_t>(tokens.size());
         std::vector<CheckpointEntry> valid_ckpts;
@@ -3034,7 +3049,8 @@ public:
 
         ParkedSlot ps;
         ps.slot_id = slot_id;
-        ps.namespace_id = cache_namespace_id_;
+        ps.namespace_id = namespace_id;
+        ps.salt_id = salt_id;
         ps.lru_tick = ++lru_clock_;
         ps.serial = ++serial_clock_;
         ps.kv_tokens = tok_sz;
@@ -3049,7 +3065,17 @@ public:
     // prefix match against `prompt[0..prompt_len)` with `hit_len >= min_prefix_tokens_`.
     // Tie-break: most recently used (higher lru_tick), then smaller slot_id.
     MatchResult find_longest_match(const int32_t* prompt, size_t prompt_len) const {
-        return find_longest_match_if(prompt, prompt_len, [](const MatchResult&) { return true; });
+        return find_longest_match_in_namespace(prompt, prompt_len, cache_namespace_id_, 0ULL);
+    }
+
+    MatchResult find_longest_match_in_namespace(
+        const int32_t* prompt,
+        size_t prompt_len,
+        uint64_t namespace_id,
+        uint64_t salt_id = 0ULL
+    ) const {
+        return find_longest_match_if_in_namespace(
+            prompt, prompt_len, namespace_id, salt_id, [](const MatchResult&) { return true; });
     }
 
     // Same order, but return the first candidate `allow(match)` accepts (the checkpoint exactness
@@ -3059,6 +3085,19 @@ public:
     template <class Allow>
     MatchResult find_longest_match_if(const int32_t* prompt, size_t prompt_len, Allow&& allow,
                                       MatchResult* rejected = nullptr) const {
+        return find_longest_match_if_in_namespace(
+            prompt, prompt_len, cache_namespace_id_, 0ULL, std::forward<Allow>(allow), rejected);
+    }
+
+    template <class Allow>
+    MatchResult find_longest_match_if_in_namespace(
+        const int32_t* prompt,
+        size_t prompt_len,
+        uint64_t namespace_id,
+        uint64_t salt_id,
+        Allow&& allow,
+        MatchResult* rejected = nullptr
+    ) const {
         MatchResult best{};
         if (rejected) *rejected = MatchResult{};
         if (!prompt || prompt_len < static_cast<size_t>(min_prefix_tokens_) || parked_.empty()) {
@@ -3070,7 +3109,7 @@ public:
         std::vector<Cand> cands;
         for (const auto& kv : parked_) {
             const ParkedSlot& ps = kv.second;
-            if (ps.namespace_id != cache_namespace_id_) continue;
+            if (ps.namespace_id != namespace_id || ps.salt_id != salt_id) continue;
             if (ps.checkpoints.empty()) continue;
             int32_t max_possible = 0;
             for (const auto& c : ps.checkpoints) {
@@ -3117,11 +3156,21 @@ public:
         uint64_t lru_tick  = 0;
     };
     std::vector<LcpCandidate> lcp_candidates(const int32_t* prompt, size_t prompt_len, int32_t min_lcp) const {
+        return lcp_candidates_in_namespace(prompt, prompt_len, min_lcp, cache_namespace_id_, 0ULL);
+    }
+
+    std::vector<LcpCandidate> lcp_candidates_in_namespace(
+        const int32_t* prompt,
+        size_t prompt_len,
+        int32_t min_lcp,
+        uint64_t namespace_id,
+        uint64_t salt_id = 0ULL
+    ) const {
         std::vector<LcpCandidate> out;
         if (!prompt || prompt_len == 0u) return out;
         for (const auto& kv : parked_) {
             const ParkedSlot& ps = kv.second;
-            if (ps.namespace_id != cache_namespace_id_) continue;
+            if (ps.namespace_id != namespace_id || ps.salt_id != salt_id) continue;
             const size_t n = std::min(prompt_len, ps.tokens.size());
             size_t i = 0;
             while (i < n && ps.tokens[i] == prompt[i]) ++i;
@@ -3146,6 +3195,82 @@ public:
     // a share chain frees only its unshared pages). Inside the chosen lineage the oldest member
     // goes first. Without share links this is plain LRU by tick, then slot id.
     int32_t select_lru_evict_slot(int32_t exclude_slot_id = -1) const {
+        // Allocation-free fast path covering all production max_slots (<= 128 parked slots):
+        // computes exact same connected-component lineage effective tick without heap allocs!
+        // Note: use literal 128u in std::array<..., 128u> (not a function-local constexpr) so
+        // NVCC cudafe++ never caches a local symbol name for std::array<int32_t, 128>!
+        const size_t n = parked_.size();
+        if (n == 0u) return -1;
+        if (n <= 128u) {
+            std::array<int32_t, 128u> ids{};
+            std::array<uint64_t, 128u> ticks{};
+            std::array<int32_t, 128u> donor_idx{};
+            std::array<uint64_t, 128u> eff{};
+            std::array<uint8_t, 128u> visited{};
+            std::array<size_t, 128u> stack{};
+            std::array<size_t, 128u> comp{};
+
+            size_t idx = 0u;
+            for (const auto& kv : parked_) {
+                ids[idx] = kv.second.slot_id;
+                ticks[idx] = kv.second.lru_tick;
+                donor_idx[idx] = -1;
+                ++idx;
+            }
+            idx = 0u;
+            for (const auto& kv : parked_) {
+                const ParkedSlot& ps = kv.second;
+                if (link_live(ps.share)) {
+                    for (size_t j = 0u; j < n; ++j) {
+                        if (ids[j] == ps.share.donor_slot) {
+                            donor_idx[idx] = static_cast<int32_t>(j);
+                            break;
+                        }
+                    }
+                }
+                ++idx;
+            }
+            for (size_t start = 0u; start < n; ++start) {
+                if (visited[start]) continue;
+                size_t sp = 0u;
+                size_t cp = 0u;
+                uint64_t newest = 0u;
+                stack[sp++] = start;
+                visited[start] = 1u;
+                while (sp > 0u) {
+                    const size_t cur = stack[--sp];
+                    comp[cp++] = cur;
+                    if (ticks[cur] > newest) newest = ticks[cur];
+                    if (donor_idx[cur] >= 0) {
+                        const size_t d = static_cast<size_t>(donor_idx[cur]);
+                        if (!visited[d]) {
+                            visited[d] = 1u;
+                            stack[sp++] = d;
+                        }
+                    }
+                    for (size_t j = 0u; j < n; ++j) {
+                        if (!visited[j] && donor_idx[j] == static_cast<int32_t>(cur)) {
+                            visited[j] = 1u;
+                            stack[sp++] = j;
+                        }
+                    }
+                }
+                for (size_t k = 0u; k < cp; ++k) eff[comp[k]] = newest;
+            }
+            int32_t victim = -1;
+            uint64_t best_eff = 0u, best_tick = 0u;
+            for (size_t i = 0u; i < n; ++i) {
+                if (ids[i] == exclude_slot_id) continue;
+                const bool better = victim < 0 || eff[i] < best_eff ||
+                    (eff[i] == best_eff && (ticks[i] < best_tick || (ticks[i] == best_tick && ids[i] < victim)));
+                if (better) {
+                    victim = ids[i];
+                    best_eff = eff[i];
+                    best_tick = ticks[i];
+                }
+            }
+            return victim;
+        }
         std::unordered_map<int32_t, uint64_t> eff;
         for (const auto& kv : parked_) {
             if (eff.count(kv.first)) continue;

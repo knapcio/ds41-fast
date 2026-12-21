@@ -6,13 +6,13 @@
 //!    without EVER consulting `special_vocab`, making control-token injection impossible.
 
 use crate::dsml_parser::MarkedText;
-use crate::encoding1214::{EncodedPrompt, DSML_TOKEN, THINK_END};
+use crate::encoding1214::{EncodedPrompt, DSML_TOKEN, EOS_TOKEN, THINK_END};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Minimum byte length before enabling multi-worker parallel tokenization.
 pub const PARALLEL_MIN_BYTES: usize = 4096;
@@ -98,6 +98,7 @@ pub struct BpeTokenizer1214 {
     #[allow(dead_code)]
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
+    grammar_vocab: OnceLock<Arc<crate::json_schema::VocabTrie>>,
 }
 
 fn is_cjk_or_kana(c: char) -> bool {
@@ -520,6 +521,7 @@ impl BpeTokenizer1214 {
             sym_fallback_bytes,
             byte_to_char,
             char_to_byte,
+            grammar_vocab: OnceLock::new(),
         }
     }
 
@@ -1139,11 +1141,10 @@ impl BpeTokenizer1214 {
         Ok((out, span_starts))
     }
 
-    #[cfg(test)]
     pub fn decode(&self, ids: &[i32]) -> String {
         let mut bytes = Vec::new();
         let mut out = String::new();
-        self.decode_incremental_step(ids, &mut bytes, true, &mut out);
+        self.decode_step(ids, &mut bytes, true, &mut out, |_| {});
         out
     }
 
@@ -1181,9 +1182,33 @@ impl BpeTokenizer1214 {
         out
     }
 
+    /// Incrementally decodes each token in `ids` using `pending_bytes` so multi-byte UTF-8
+    /// characters split across BPE tokens (including across a prompt/completion boundary) stay
+    /// intact. When `flush_final` is true, trailing incomplete bytes are flushed on the last token.
+    pub fn decode_tokens_incremental_with_pending(
+        &self,
+        ids: &[i32],
+        pending_bytes: &mut Vec<u8>,
+        flush_final: bool,
+    ) -> Vec<String> {
+        let mut out = Vec::with_capacity(ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            let mut piece = String::new();
+            let is_last = flush_final && (i + 1 == ids.len());
+            self.decode_step(&[id], pending_bytes, is_last, &mut piece, |_| {});
+            out.push(piece);
+        }
+        out
+    }
+
     /// Whether both markers the tool parser relies on are single tokens here.
     pub fn has_control_tokens(&self) -> bool {
         [DSML_TOKEN, THINK_END].iter().all(|t| self.special_vocab.contains_key(*t))
+    }
+
+    /// Whether this tokenizer's EOS special token matches the engine's fixed EOS token ID (`1`).
+    pub fn eos_matches_engine(&self) -> bool {
+        self.special_token_id(EOS_TOKEN) == Some(crate::EOS_TOKEN_ID)
     }
 
     fn decode_step(
@@ -1217,9 +1242,62 @@ impl BpeTokenizer1214 {
         flush_utf8_streaming(pending_bytes, is_done, out_delta);
     }
 
+    pub fn bos_token_id(&self) -> i32 {
+        self.special_vocab
+            .get(crate::encoding1214::BOS_TOKEN)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn contains_token_id(&self, id: i32) -> bool {
+        self.id_to_tok.contains_key(&id)
+    }
+
     #[allow(dead_code)]
     pub fn vocab_size(&self) -> usize {
         self.vocab.len() + self.special_vocab.len()
+    }
+
+    /// Look up a special control token ID by literal name (e.g., `</think>` or EOS).
+    pub fn special_token_id(&self, name: &str) -> Option<i32> {
+        self.special_vocab.get(name).copied()
+    }
+
+    /// Lazily build and cache the byte-level vocabulary trie for constrained JSON-schema decoding.
+    /// Excludes all special tokens (BOS/EOS/DSML/think/image/grounding) from regular byte matches
+    /// and passes the EOS token ID separately so documents terminate cleanly.
+    pub fn grammar_vocab(&self) -> Arc<crate::json_schema::VocabTrie> {
+        Arc::clone(self.grammar_vocab.get_or_init(|| {
+            let mut entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(self.vocab.len());
+            let mut max_id = 0usize;
+            for (&id, tok) in &self.id_to_tok {
+                if id < 0 {
+                    continue;
+                }
+                max_id = max_id.max(id as usize + 1);
+                if self.special_vocab.get(tok) == Some(&id) || id == crate::EOS_TOKEN_ID {
+                    continue;
+                }
+                let mut bytes = Vec::with_capacity(tok.len());
+                for ch in tok.chars() {
+                    if let Some(&b) = self.char_to_byte.get(&ch) {
+                        bytes.push(b);
+                    } else {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                if !bytes.is_empty() {
+                    entries.push((id as u32, bytes));
+                }
+            }
+            let eos = Some(crate::EOS_TOKEN_ID as u32);
+            Arc::new(crate::json_schema::VocabTrie::from_tokens(
+                entries,
+                max_id.max(129280),
+                eos,
+            ))
+        }))
     }
 }
 

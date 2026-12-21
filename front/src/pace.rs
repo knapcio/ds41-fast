@@ -45,15 +45,121 @@ impl Hub {
         })
     }
 
-    /// `DS41_STREAM_PACE` overrides; by default pacing follows `DS41_PREFILL_SLICE`.
+    fn is_ascii_ws(b: u8) -> bool {
+        matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    }
+
+    fn trim_ascii(s: &str) -> &str {
+        let bytes = s.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = bytes.len();
+        while lo < hi && Self::is_ascii_ws(bytes[lo]) {
+            lo += 1;
+        }
+        while hi > lo && Self::is_ascii_ws(bytes[hi - 1]) {
+            hi -= 1;
+        }
+        &s[lo..hi]
+    }
+
+    /// Parses a base-0 signed integer string (decimal, `0x`/`0X` hex, or `0` octal) after trimming
+    /// ASCII whitespace, matching C++ `ds41::prefill_slice::parse_int_trimmed` (`strtol(..., 0)`):
+    /// rejects double signs (`++1`, `0x+1`) and saturates on signed 64-bit overflow.
+    fn parse_base0_i64(raw: &str) -> Option<i64> {
+        let s = Self::trim_ascii(raw);
+        if s.is_empty() {
+            return None;
+        }
+        let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = s.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, s)
+        };
+        if body.is_empty() {
+            return None;
+        }
+        let (radix, digits): (u32, &str) =
+            if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+                if hex.is_empty() {
+                    return None;
+                }
+                (16, hex)
+            } else if body.len() > 1 && body.starts_with('0') {
+                (8, &body[1..])
+            } else {
+                (10, body)
+            };
+        let mut acc: u64 = 0;
+        let mut overflow = false;
+        let limit: u64 = if neg { i64::MAX as u64 + 1 } else { i64::MAX as u64 };
+        for b in digits.bytes() {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return None,
+            };
+            if d >= radix {
+                return None;
+            }
+            if !overflow {
+                match acc.checked_mul(u64::from(radix)).and_then(|v| v.checked_add(u64::from(d))) {
+                    Some(v) if v <= limit => acc = v,
+                    _ => overflow = true,
+                }
+            }
+        }
+        if overflow {
+            return Some(if neg { i64::MIN } else { i64::MAX });
+        }
+        if neg {
+            Some(if acc == i64::MAX as u64 + 1 { i64::MIN } else { -(acc as i64) })
+        } else {
+            Some(acc as i64)
+        }
+    }
+
+    fn resolve_env_i64(
+        get_os: &mut impl FnMut(&str) -> Option<std::ffi::OsString>, name: &str, def: i64, lo: i64, hi: i64,
+    ) -> i64 {
+        match get_os(name).and_then(|v| v.to_str().and_then(Self::parse_base0_i64)) {
+            Some(v) => v.clamp(lo, hi),
+            None => def,
+        }
+    }
+
+    /// Resolves whether stream pacing is enabled from an OS-string env lookup (preserving
+    /// non-UTF-8 presence on Unix to match C++ `getenv()`):
+    /// `DS41_STREAM_PACE` overrides when valid (malformed falls back as in v0.8.0); otherwise
+    /// follows `DS41_PREFILL_SLICE` when present and non-blank (malformed/non-UTF-8 parses as 0),
+    /// falling back to `DS41_PREFILL_SLICE_ADAPTIVE` (default `0`).
+    fn resolve_enabled_os(mut get_os: impl FnMut(&str) -> Option<std::ffi::OsString>) -> bool {
+        let is_nonblank_os = |v: &std::ffi::OsStr| match v.to_str() {
+            Some(s) => !Self::trim_ascii(s).is_empty(),
+            None => !v.is_empty(), // non-UTF-8 bytes are nonblank malformed values in C++ getenv()
+        };
+        if let Some(v) = get_os("DS41_STREAM_PACE").and_then(|v| v.to_str().and_then(Self::parse_base0_i64)) {
+            return v.clamp(0, 1) != 0;
+        }
+        if let Some(v) = get_os("DS41_PREFILL_SLICE").filter(|v| is_nonblank_os(v)) {
+            return v.to_str().and_then(Self::parse_base0_i64).unwrap_or(0).clamp(0, 1) != 0;
+        }
+        if let Some(v) = get_os("DS41_PREFILL_SLICE_ADAPTIVE").filter(|v| is_nonblank_os(v)) {
+            return v.to_str().and_then(Self::parse_base0_i64).unwrap_or(0).clamp(0, 1) != 0;
+        }
+        false
+    }
+
+    /// `DS41_STREAM_PACE` overrides; by default pacing follows `DS41_PREFILL_SLICE`
+    /// (or `DS41_PREFILL_SLICE_ADAPTIVE` when `DS41_PREFILL_SLICE` is unset).
     pub fn from_env() -> Arc<Self> {
-        let get = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let enabled = get("DS41_STREAM_PACE").or_else(|| get("DS41_PREFILL_SLICE")).unwrap_or(0) != 0;
-        Self::new(
-            enabled,
-            get("DS41_PREFILL_SLICE_GAP_MS").unwrap_or(250),
-            get("DS41_PREFILL_SLICE_MIN_ROWS").unwrap_or(2048).max(1025) as usize,
-        )
+        let mut get_os = |k: &str| std::env::var_os(k);
+        let enabled = Self::resolve_enabled_os(|k| std::env::var_os(k));
+        let gap_ms = Self::resolve_env_i64(&mut get_os, "DS41_PREFILL_SLICE_GAP_MS", 250, 60, 5_000) as u64;
+        let min_rows = Self::resolve_env_i64(&mut get_os, "DS41_PREFILL_SLICE_MIN_ROWS", 2048, 1025, 1 << 20) as usize;
+        Self::new(enabled, gap_ms, min_rows)
     }
 
     fn now_us(&self) -> u64 {
@@ -461,5 +567,59 @@ mod tests {
         ));
         assert!(t0.elapsed() < Duration::from_millis(60));
         assert_eq!(r.next(), [1]);
+    }
+
+    #[test]
+    fn resolve_enabled_follows_slice_and_adaptive_precedence() {
+        let eval = |pace: Option<&str>, slice: Option<&str>, adaptive: Option<&str>| {
+            Hub::resolve_enabled_os(|k| match k {
+                "DS41_STREAM_PACE" => pace.map(std::ffi::OsString::from),
+                "DS41_PREFILL_SLICE" => slice.map(std::ffi::OsString::from),
+                "DS41_PREFILL_SLICE_ADAPTIVE" => adaptive.map(std::ffi::OsString::from),
+                _ => None,
+            })
+        };
+        assert!(!eval(None, None, None), "default off for v0.8.0 parity");
+        assert!(eval(None, None, Some("1")), "adaptive enables pacing when slice unset");
+        assert!(!eval(None, Some("0"), Some("1")), "explicit DS41_PREFILL_SLICE=0 wins over adaptive");
+        assert!(eval(None, Some("1"), Some("0")), "DS41_PREFILL_SLICE=1 enables pacing");
+        assert!(!eval(Some("0"), Some("1"), Some("1")), "explicit DS41_STREAM_PACE=0 overrides all");
+        assert!(eval(Some("1"), Some("0"), Some("0")), "explicit DS41_STREAM_PACE=1 overrides all");
+        assert!(!eval(None, Some("bad"), Some("1")), "malformed explicit slice fails closed");
+        assert!(eval(Some("bad"), Some("1"), None), "malformed DS41_STREAM_PACE falls back as in v0.8.0");
+        assert!(eval(Some(""), Some(""), Some("1")), "empty strings treated as unset");
+        assert!(eval(None, Some("   "), Some("1")), "whitespace-only master switch treated as unset");
+        assert!(eval(None, None, Some("0x1")), "base-0 hex matches C++ strtol");
+        assert!(eval(None, None, Some(" 1 ")), "trimmed decimal matches C++ env_int");
+        assert!(!eval(None, None, Some("08")), "invalid base-0 octal matches C++ strtol");
+        assert!(!eval(None, Some("++1"), None), "double sign rejected like C++ strtol");
+        assert!(!eval(None, Some("0x+1"), None), "sign after radix rejected like C++ strtol");
+        assert!(eval(None, Some("9223372036854775808"), None), "overflow saturates like C++ strtol");
+        assert_eq!(
+            Hub::resolve_env_i64(&mut |_| Some(std::ffi::OsString::from("-1")), "DS41_PREFILL_SLICE_GAP_MS", 250, 60, 5_000),
+            60,
+            "negative gap_ms clamps to lower bound 60 like C++ env_int"
+        );
+        assert_eq!(
+            Hub::resolve_env_i64(&mut |_| Some(std::ffi::OsString::from("-1")), "DS41_PREFILL_SLICE_MIN_ROWS", 2048, 1025, 1 << 20),
+            1025,
+            "negative min_rows clamps to lower bound 1025 like C++ env_int"
+        );
+        assert_eq!(
+            Hub::resolve_env_i64(&mut |_| Some(std::ffi::OsString::from("99999999")), "DS41_PREFILL_SLICE_MIN_ROWS", 2048, 1025, 1 << 20),
+            1 << 20,
+            "large min_rows clamps to upper bound 1<<20 like C++ env_int"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad_utf8 = std::ffi::OsString::from_vec(vec![0xFF]);
+            let enabled = Hub::resolve_enabled_os(|k| match k {
+                "DS41_PREFILL_SLICE" => Some(bad_utf8.clone()),
+                "DS41_PREFILL_SLICE_ADAPTIVE" => Some(std::ffi::OsString::from("1")),
+                _ => None,
+            });
+            assert!(!enabled, "non-UTF-8 DS41_PREFILL_SLICE fails closed like C++ getenv");
+        }
     }
 }

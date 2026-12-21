@@ -220,6 +220,11 @@ public:
             if (fresh) *fresh = reason;
         }
         load_directory();
+        // If bitmap loading failed or recovered records repaired dirty bits, persist and sync
+        // the repaired bitmap immediately BEFORE any directory entry can be cleared or expired!
+        if (bitmap_sync_pending() && (!persist_dirty_bitmap_and_sync())) {
+            return fail("cannot persist recovered dirty bitmap");
+        }
         if (!write_ttl()) return fail("write error");
         return true;
     }
@@ -233,7 +238,11 @@ public:
         block_dirty_.clear();
         entry_used_.clear();
         reserved_.clear();
+        clear_pending_.fill(0u);
         free_blocks_ = 0;
+        bitmap_gen_ = 0ULL;
+        bitmap_written_gen_.store(0ULL, std::memory_order_relaxed);
+        bitmap_synced_gen_.store(0ULL, std::memory_order_relaxed);
     }
     // A read is stuck in the kernel: never close (and so never reuse) the descriptor.
     void leak_fd() noexcept { leak_fd_ = true; }
@@ -332,7 +341,9 @@ public:
         m.seq = ++seq_;
         r.m = m;
         r.entry = entry;
+        // Complete all throwing vector allocations BEFORE mutating block/entry occupancy!
         r.blocks.reserve(need);
+        r.crc.resize(need);
         // Blocks still waiting for erasure first: the new data overwrites them.
         for (int dirty = 1; dirty >= 0; --dirty) {
             for (uint32_t b = 0; b < n_blocks_ && r.blocks.size() < need; ++b) {
@@ -343,9 +354,13 @@ public:
         next_block_ = (r.blocks.back() + 1u) % n_blocks_;
         free_blocks_ -= need;
         entry_used_[entry] = 1u;
-        r.crc.resize(need);
         r.last_used = m.created_unix;
-        reserved_.insert(m.uid);
+        try {
+            reserved_.insert(m.uid);
+        } catch (...) {
+            free_locked(r);
+            throw;
+        }
         *out = std::move(r);
         return true;
     }
@@ -361,9 +376,48 @@ public:
         if (fd_ < 0) return;
         Record c = r;
         c.lru = ++clock_;
+        // Insert into recs_ BEFORE erasing reserved_ so std::bad_alloc preserves the reservation.
+        recs_.insert_or_assign(r.m.uid, std::move(c));
         reserved_.erase(r.m.uid);
-        recs_[r.m.uid] = std::move(c);
         usage_dirty_ = true;
+    }
+    // Two-phase allocation-free publication for Writer::write_job:
+    //   1. prepare_publish(r, &stage) BEFORE write_entry(r) allocates the map node, copies `r`,
+    //      and reserves 1 slot in `to_clear_` (if anything throws, zero disk entry was written!).
+    //   2. After write_entry(r) + sync(), publish_prepared(stage) splices the node via C++17
+    //      std::map::merge with ZERO heap allocations (noexcept!).
+    //   3. If write_entry(r) or sync() fails / aborts after touching disk, release_written_entry(r)
+    //      enqueues `r.entry` onto the pre-reserved `to_clear_` list and releases the reservation!
+    struct PublishStage {
+        std::map<uint64_t, Record> node;
+        uint64_t uid = 0u;
+        bool valid() const noexcept { return !node.empty(); }
+    };
+    void prepare_publish(const Record& r, PublishStage* out) {
+        PublishStage st;
+        st.uid = r.m.uid;
+        st.node.emplace(r.m.uid, r);
+        *out = std::move(st);
+    }
+    void publish_prepared(PublishStage& stage) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (fd_ < 0 || !stage.valid()) return;
+        stage.node.begin()->second.lru = ++clock_;
+        recs_.erase(stage.uid);
+        recs_.merge(stage.node); // C++17 noexcept node splice — zero allocations!
+        reserved_.erase(stage.uid);
+        usage_dirty_ = true;
+    }
+    // Guaranteed O(1) allocation-free entry-clear scheduling using fixed clear_pending_[kMaxRecords],
+    // immune to concurrent drop()/eviction producers!
+    void release_written_entry(const Record& r) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (fd_ < 0) return;
+        if (r.entry < kMaxRecords) {
+            clear_pending_[r.entry] = 1u;
+        }
+        reserved_.erase(r.m.uid);
+        free_locked(r);
     }
     // Forget a record. Its entry is cleared on disk by the next flush_clears().
     bool drop(uint64_t uid) {
@@ -381,29 +435,69 @@ public:
         return kv_l2::detail::pread_exact(fd_, p, n, data_offset(block) + off);
     }
     bool sync() const noexcept {
+        const uint64_t wg = bitmap_written_gen_.load(std::memory_order_acquire);
 #if defined(__linux__)
         int rc;
         do { rc = ::fdatasync(fd_); } while (rc != 0 && errno == EINTR);
-        return rc == 0;
+        if (rc != 0) return false;
 #else
-        return kv_l2::detail::fsync_fd(fd_);
+        if (!kv_l2::detail::fsync_fd(fd_)) return false;
 #endif
+        uint64_t cur = bitmap_synced_gen_.load(std::memory_order_relaxed);
+        while (cur < wg && !bitmap_synced_gen_.compare_exchange_weak(
+                               cur, wg, std::memory_order_release, std::memory_order_relaxed)) {}
+        return true;
+    }
+    bool bitmap_sync_pending() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return bitmap_gen_ != bitmap_synced_gen_.load(std::memory_order_acquire);
+    }
+    bool persist_dirty_bitmap_and_sync() {
+        uint64_t cur_gen = 0ULL;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_gen = bitmap_gen_;
+            if (cur_gen == bitmap_synced_gen_.load(std::memory_order_acquire)) return true;
+        }
+        if (!write_bitmap()) return false;
+        uint64_t prev = bitmap_written_gen_.load(std::memory_order_relaxed);
+        while (prev < cur_gen && !bitmap_written_gen_.compare_exchange_weak(
+                                     prev, cur_gen, std::memory_order_release, std::memory_order_relaxed)) {}
+        return sync();
     }
     // Clear the directory entries of records dropped since the last call (before their blocks are
     // overwritten). The caller syncs. Tier thread or wipe only.
     bool flush_clears(size_t* cleared = nullptr) {
-        std::vector<uint32_t> todo;
+        // Persist and sync any repaired/unsynced dirty bitmap BEFORE clearing any directory entry
+        // so a crash right after clearing an expired record can NEVER orphan unerased payload!
+        if (bitmap_sync_pending() && !persist_dirty_bitmap_and_sync()) {
+            if (cleared) *cleared = 0u;
+            return false;
+        }
+        std::array<uint8_t, kMaxRecords> todo{};
+        size_t count = 0u;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            todo.swap(to_clear_);
+            todo = clear_pending_;
+            clear_pending_.fill(0u);
         }
-        if (cleared) *cleared = todo.size();
-        if (todo.empty()) return true;
+        for (uint32_t e = 0; e < kMaxRecords; ++e) if (todo[e]) ++count;
+        if (cleared) *cleared = count;
+        if (count == 0u) return true;
         kv_l2::detail::AlignedBuffer z;
-        if (!z.ensure(kSectorBytes)) return false;
+        if (!z.ensure(kSectorBytes)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (uint32_t e = 0; e < kMaxRecords; ++e) if (todo[e]) clear_pending_[e] = 1u;
+            return false;
+        }
         std::memset(z.data(), 0, kSectorBytes);
-        for (uint32_t e : todo) {
-            if (!kv_l2::detail::pwrite_exact(fd_, z.data(), kSectorBytes, entry_offset(e))) return false;
+        for (uint32_t e = 0; e < kMaxRecords; ++e) {
+            if (!todo[e]) continue;
+            if (!kv_l2::detail::pwrite_exact(fd_, z.data(), kSectorBytes, entry_offset(e))) {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (uint32_t rem = e; rem < kMaxRecords; ++rem) if (todo[rem]) clear_pending_[rem] = 1u;
+                return false;
+            }
         }
         return true;
     }
@@ -415,13 +509,30 @@ public:
     }
 
     // Tier thread, before writing a record: its blocks may hold data from now on (caller syncs).
+    // Tracks monotonic bitmap_gen_ vs bitmap_synced_gen_ so a failed write_bitmap() or failed
+    // sync() forces a subsequent job reusing that dirty block to persist the bitmap BEFORE writing!
     bool mark_dirty(const std::vector<uint32_t>& blocks) {
-        bool changed = false;
+        uint64_t cur_gen = 0ULL;
+        bool need_write = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            for (uint32_t b : blocks) if (!block_dirty_[b]) { block_dirty_[b] = 1u; changed = true; }
+            bool flipped = false;
+            for (uint32_t b : blocks) {
+                if (!block_dirty_[b]) {
+                    block_dirty_[b] = 1u;
+                    flipped = true;
+                }
+            }
+            if (flipped) ++bitmap_gen_;
+            cur_gen = bitmap_gen_;
+            need_write = (cur_gen != bitmap_synced_gen_.load(std::memory_order_acquire));
         }
-        return !changed || write_bitmap();
+        if (!need_write) return true;
+        if (!write_bitmap()) return false;
+        uint64_t prev = bitmap_written_gen_.load(std::memory_order_relaxed);
+        while (prev < cur_gen && !bitmap_written_gen_.compare_exchange_weak(
+                                     prev, cur_gen, std::memory_order_release, std::memory_order_relaxed)) {}
+        return true;
     }
     // Tier thread: up to `max` unreferenced blocks that may still hold conversation data.
     std::vector<uint32_t> to_erase(size_t max) const {
@@ -434,11 +545,18 @@ public:
     // Tier thread: these blocks were overwritten with zeros and synced. A block reserved meanwhile
     // is fine: its job runs later on this same thread and marks it again before writing.
     bool mark_erased(const std::vector<uint32_t>& blocks) {
+        uint64_t cur_gen = 0ULL;
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (uint32_t b : blocks) block_dirty_[b] = 0u;
+            ++bitmap_gen_;
+            cur_gen = bitmap_gen_;
         }
-        return write_bitmap();
+        if (!write_bitmap()) return false;
+        uint64_t prev = bitmap_written_gen_.load(std::memory_order_relaxed);
+        while (prev < cur_gen && !bitmap_written_gen_.compare_exchange_weak(
+                                     prev, cur_gen, std::memory_order_release, std::memory_order_relaxed)) {}
+        return true;
     }
     // Tier thread: write changed last-use times.
     bool flush_usage() {
@@ -464,13 +582,16 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (fd_ < 0) return false;
             recs_.clear();
-            to_clear_.clear();
+            clear_pending_.fill(0u);
             reserved_.clear();
             block_used_.assign(n_blocks_, 0u);
             block_dirty_.assign(n_blocks_, 0u);
             entry_used_.assign(kMaxRecords, 0u);
             free_blocks_ = n_blocks_;
             usage_dirty_ = false;
+            bitmap_gen_ = 0ULL;
+            bitmap_written_gen_.store(0ULL, std::memory_order_relaxed);
+            bitmap_synced_gen_.store(0ULL, std::memory_order_relaxed);
         }
         Superblock sb;
         if (!read_super(&sb)) return false;
@@ -556,9 +677,12 @@ private:
         for (uint32_t b : r.blocks) if (b < n_blocks_ && block_used_[b]) { block_used_[b] = 0u; ++free_blocks_; }
         if (r.entry < kMaxRecords) entry_used_[r.entry] = 0u;
     }
-    void erase_locked(Map::iterator it) {
+    void erase_locked(Map::iterator it) noexcept {
+        // Fixed-size clear_pending_[kMaxRecords]: 100% noexcept, zero heap allocations!
+        if (it->second.entry < kMaxRecords) {
+            clear_pending_[it->second.entry] = 1u;
+        }
         free_locked(it->second);
-        to_clear_.push_back(it->second.entry);
         recs_.erase(it);
     }
     bool read_super(Superblock* sb) {
@@ -608,7 +732,7 @@ private:
     void load_directory() {
         std::lock_guard<std::mutex> lk(mu_);
         recs_.clear();
-        to_clear_.clear();
+        clear_pending_.fill(0u);
         reserved_.clear();
         block_used_.assign(n_blocks_, 0u);
         block_dirty_.assign(n_blocks_, 1u); // unreadable bitmap: assume data everywhere
@@ -617,6 +741,7 @@ private:
         seq_ = clock_ = 0;
         next_block_ = 0;
         usage_dirty_ = false;
+        bool bitmap_needs_persist = false;
         std::vector<Record> found;
         std::vector<UsageSlot> usage(kMaxRecords, UsageSlot{});
         if (kv_l2::detail::pread_exact(fd_, buf_.data(), kMaxRecords * sizeof(UsageSlot), kUsageOffset)) {
@@ -627,13 +752,16 @@ private:
             kv_l2::detail::AlignedBuffer b;
             if (b.ensure(n) && kv_l2::detail::pread_exact(fd_, b.data(), n, kBitmapOffset)) {
                 for (uint32_t i = 0; i < n_blocks_; ++i) block_dirty_[i] = (b.data()[i / 8u] >> (i % 8u)) & 1u;
+            } else {
+                // Reconstructed conservative all-dirty bitmap is NOT proven durable on disk!
+                bitmap_needs_persist = true;
             }
         }
         for (uint32_t i = 0; i < kMaxRecords; ++i) {
             if (!kv_l2::detail::pread_exact(fd_, buf_.data(), kEntryBytes, entry_offset(i))) continue;
             Record r;
             if (decode_entry(buf_.data(), i, n_blocks_, &r)) found.push_back(std::move(r));
-            else if (std::memcmp(buf_.data(), kEntryMagic, 8u) == 0) to_clear_.push_back(i);
+            else if (std::memcmp(buf_.data(), kEntryMagic, 8u) == 0) clear_pending_[i] = 1u;
         }
         // Newest first: if two entries claim one block, the newer write owns it.
         std::sort(found.begin(), found.end(), [](const Record& a, const Record& b) { return a.m.seq > b.m.seq; });
@@ -649,17 +777,26 @@ private:
             }
             if (!ok) {
                 for (uint32_t b : mine) block_used_[b] = 0u;
-                to_clear_.push_back(r.entry);
+                clear_pending_[r.entry] = 1u;
                 continue;
             }
             entry_used_[r.entry] = 1u;
             free_blocks_ -= static_cast<uint32_t>(r.blocks.size());
-            for (uint32_t b : r.blocks) block_dirty_[b] = 1u;
+            for (uint32_t b : r.blocks) {
+                if (!block_dirty_[b]) {
+                    block_dirty_[b] = 1u;
+                    bitmap_needs_persist = true;
+                }
+            }
             const UsageSlot& u = usage[r.entry];
             r.last_used = (u.uid == r.m.uid && u.check == UsageSlot::check_of(u.uid, u.last_used_unix))
                               ? u.last_used_unix : r.m.created_unix;
             recs_[r.m.uid] = std::move(r);
         }
+        // Force bitmap persistence before any payload write whenever bitmap loading failed or was repaired!
+        bitmap_gen_ = bitmap_needs_persist ? 1ULL : 0ULL;
+        bitmap_written_gen_.store(0ULL, std::memory_order_relaxed);
+        bitmap_synced_gen_.store(0ULL, std::memory_order_relaxed);
         std::vector<Record*> order; // least recently used first, across restarts
         for (auto& kv : recs_) order.push_back(&kv.second);
         std::sort(order.begin(), order.end(), [](const Record* a, const Record* b) {
@@ -683,7 +820,10 @@ private:
     std::vector<uint8_t> block_dirty_; // mirrors the bitmap: may hold conversation data
     std::set<uint64_t> reserved_;      // being stored
     bool usage_dirty_ = false;
-    std::vector<uint32_t> to_clear_;
+    uint64_t bitmap_gen_ = 0ULL;
+    std::atomic<uint64_t> bitmap_written_gen_{0ULL};
+    mutable std::atomic<uint64_t> bitmap_synced_gen_{0ULL};
+    std::array<uint8_t, kMaxRecords> clear_pending_{};
     uint32_t free_blocks_ = 0, next_block_ = 0;
     uint64_t seq_ = 0, clock_ = 0;
 };

@@ -967,70 +967,6 @@ __device__ __forceinline__ void bitonic_sort_16_desc(
     bitonic_cmp_swap_16(v, id, lane, 1, false);
 }
 
-// Non-Bayes fallback factored out as `__noinline__` so fast-path `bayes_top16` has 0 stack frame!
-__device__ __noinline__ void dspark_reduce_asym_top16_fallback_slow(
-    const ds41::gumbel_top8::RankTop12LseCand* __restrict__ gathered_wxbc,
-    int world_size,
-    uint64_t seed,
-    uint64_t seq_pos,
-    float temp,
-    float top_p,
-    float conf_j,
-    ds41::gumbel_top8::Top8SwitchConfig cfg,
-    int j,
-    ds41::gumbel_top8::DsparkTop8Out* __restrict__ out_all,
-    int32_t* __restrict__ out_prev_toks,
-    int bc,
-    int bi,
-    int pack_offset
-) {
-    using namespace ds41::gumbel_top8;
-    const int w = (world_size > kTop8Ranks) ? kTop8Ranks : ((world_size > 0) ? world_size : 1);
-    const float neg_inf = -static_cast<float>(INFINITY);
-    RankTop12LseCand ranks[kTop8Ranks];
-    for (int r = 0; r < kTop8Ranks; ++r) {
-        if (r < w) {
-            ranks[r] = gathered_wxbc[static_cast<size_t>(r) * bc + bi];
-        } else {
-            for (int k = 0; k < kAsymMaxRankCands; ++k) {
-                ranks[r].v[k]  = neg_inf;
-                ranks[r].id[k] = -1;
-            }
-            ranks[r].res_lse    = neg_inf;
-            ranks[r].res_max    = neg_inf;
-            ranks[r].res_sum    = 0.0f;
-            ranks[r].inv_t_used = 1.0f;
-        }
-    }
-    ds41::SampleParams sp{};
-    sp.seed        = seed;
-    sp.temperature = temp;
-    sp.top_p       = top_p;
-    sp.top_k       = 0;
-    const Top16PickResult pick = pick_top16_lse(
-        ranks, w, sp.seed, seq_pos, sp, cfg, ds41::bverify::SpecVerifyMode::Gumbel, conf_j, j);
-    DsparkTop8Out o{};
-    o.primary_id   = pick.primary_id;
-    o.fork_alt_id  = pick.fork_alt_id;
-    o.conf         = conf_j;
-    o.p_top1       = static_cast<float>(pick.pi_primary);
-    o.p_top2       = static_cast<float>(pick.pi_alt);
-    o.gap_12       = pick.gap_12;
-    o.switched     = pick.switched;
-    o.n_cands      = pick.n_cands;
-    o.pad          = 0u;
-    o.set_gumbel_posterior(pick.is_gumbel_posterior != 0u);
-    o.set_bayes_top16(pick.used_bayes != 0u);
-    o.set_alt_score_gap_f32(static_cast<float>(pick.alt_score_gap));
-    o.fork2_alt_id = pick.fork2_alt_id;
-    o.p_top3       = static_cast<float>(pick.pi_alt2);
-    o.pad2         = 0u;
-    out_all[pack_offset + bi] = o;
-    if (out_prev_toks != nullptr) {
-        out_prev_toks[bi] = pick.primary_id;
-    }
-}
-
 } // namespace detail_p17f
 
 // Wave-Parallel Asym-12 Markov + Exact Top-K_LOCAL + Exact Cancellation-Free Residual LSE!
@@ -2253,10 +2189,10 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     const float    conf_j  = conf_step ? __ldg(conf_step + bi) : -1.0f;
 
     const bool has_pos_t = gt8_isfinite_f32(temp) && (temp > 0.0f);
-    const bool want_greedy_fast = (!has_pos_t || !cfg.enabled) && (w == 4 || w == 1);
     const bool use_b2 = B2 && temp == 1.f && w == 4 && !cfg.hybrid_toprace;
-    const bool want_bayes_fast  = (cfg.bayes_top16 || use_b2) && cfg.enabled && has_pos_t && (w == 4 || w == 1);
-    const bool want_any_fast    = want_bayes_fast || want_greedy_fast;
+    const bool use_bayes = (!use_b2) && cfg.bayes_top16 && !cfg.conditional_top2;
+    const bool shared_gumbel_on = cfg.enabled && has_pos_t;
+    const bool want_any_fast = (w == 4 || w == 1);
 
     // Check fast Asym 12+2+1+1 (or W=1 top-12) invariant across lanes in 1 cycle:
     // Every rank r in 0..w-1 has NO valid entries beyond its Asym quota `{12, 2, 1, 1}`!
@@ -2284,7 +2220,13 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
 
     __shared__ Top8Cand sm_cands[kTop16MaxCands];
     __shared__ int32_t  sm_pool_id[kHybridMaxPoolSize];
-    __shared__ double   sm_evict_exp[kHybridMaxPoolSize];
+    __shared__ union {
+        double evict_exp[kHybridMaxPoolSize];
+        struct {
+            double s_real[kTop16MaxCands];
+            double w[kTop16MaxCands];
+        } anal;
+    } sm_d;
     __shared__ double   sm_g64[kTop16MaxCands];
     __shared__ double   sm_wi[kNumClasses];
     __shared__ double   sm_rlse[kTop8Ranks + 1];
@@ -2294,7 +2236,15 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     __shared__ float    sm_s[kNumCands];
     __shared__ float    sm_p[kNumCands];
     __shared__ float    sm_w_att[kNumCands];
-    __shared__ float    sm_h1_pool[kNumCands][12];
+    __shared__ union {
+        float h1_pool[kNumCands][12];
+        struct {
+            float    pool_logit[kHybridMaxPoolSize];
+            int32_t  pool_id[kHybridMaxPoolSize];
+            float    race_s[kHybridMaxPoolSize];
+            uint8_t  taken[kHybridMaxPoolSize];
+        } fb;
+    } sm_work;
     __shared__ float    sm_p_max[6];
     __shared__ float    sm_p_mean[6];
     __shared__ float    sm_logits[kNumClasses];
@@ -2312,13 +2262,15 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     __shared__ float    sm_second_s;
     __shared__ int32_t  sm_max_s_idx;
     __shared__ float    sm_inv_w;
+    __shared__ int32_t  sm_n_valid;
 
     const double inv_t = has_pos_t ? (1.0 / static_cast<double>(temp)) : 1.0;
 
-    // Parallel 16-lane legacy load OR Pass 23B 0-stack warp-parallel 48->16 Hybrid merge!
+    // Parallel 16-lane legacy load OR Pass 23B 0-stack warp-parallel 48->16 Hybrid merge
+    // OR 0-stack __shared__-backed general gather (0 bytes local stack frame!).
     int32_t n_valid = 0;
     bool has_dup_id = false;
-    bool fast_path_ready = false;
+    bool gather_done = false;
     double extra_tail_lse = neg_inf_d;
 
     if (asym_quota_ok) {
@@ -2363,8 +2315,8 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
         }
         has_dup_id = (__shfl_sync(0xFFFFFFFFu, has_dup_id ? 1 : 0, 0) != 0);
         n_valid    = __shfl_sync(0xFFFFFFFFu, n_valid, 0);
-        fast_path_ready = (!has_dup_id && n_valid > 1);
-    } else if (want_bayes_fast && cfg.hybrid_toprace && w == 4) {
+        gather_done = !has_dup_id;
+    } else if (shared_gumbel_on && cfg.hybrid_toprace && w == 4) {
         // Pass 23B: 0-stack warp-parallel 48->16 Hybrid `Clean-12 U Race-4` merge!
         // Lanes 0..31 hold slot `idx0 = lane` (0..31); lanes 0..15 also hold `idx1 = lane + 32` (32..47).
         float   v0  = neg_inf_f, v1  = neg_inf_f;
@@ -2433,79 +2385,263 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
                 ? hybrid_race_score_f32(v1, inv_t, seed, seq_pos, static_cast<uint32_t>(id1))
                 : neg_inf_f;
 
-            // 3. 4 warp-parallel Race argmax rounds -> `sm_cands[12..15]`
-            #pragma unroll
-            for (int k = kHybridMergeCleanK; k < kTop16MaxCands; ++k) {
-                float   bs  = s0;
-                float   bv  = v0;
-                int32_t bid = id0;
-                if (race_better(s1, id1, bs, bid)) { bs = s1; bv = v1; bid = id1; }
-                detail_p17f::warp_argmax_race_step<Fast>(bs, bv, bid);
-                if (lane == 0) {
-                    sm_cands[k].logit = bv;
-                    sm_cands[k].id    = bid;
-                }
-                if (bid >= 0) {
-                    if (id0 == bid) { s0 = neg_inf_f; v0 = neg_inf_f; id0 = -1; }
-                    if (id1 == bid) { s1 = neg_inf_f; v1 = neg_inf_f; id1 = -1; }
-                }
-            }
-            __syncwarp();
+            // Subnormal temperature can overflow inv_tf to +inf -> 0 * +inf = NaN race scores.
+            // Route nonfinite race scores through the 0-stack __shared__ serial gather below so
+            // GPU matches CPU sequential `race_better` tie-breaking 0-ULP!
+            const bool any_nonfinite_race = (__any_sync(
+                0xFFFFFFFFu,
+                ((id0 >= 0 && !gt8_isfinite_f32(s0)) || (id1 >= 0 && !gt8_isfinite_f32(s1))) ? 1 : 0) != 0);
 
-            // 4. Sort chosen 16 candidates descending by clean logit `v` (exact `v_max` & `gap12`!)
-            if (lane < kNumCands) {
-                float   mv  = sm_cands[lane].logit;
-                int32_t mid = sm_cands[lane].id;
-                detail_p17f::bitonic_sort_16_desc(mv, mid, lane);
-                sm_cands[lane].logit = mv;
-                sm_cands[lane].id    = mid;
-            }
-
-            // 5. Exact two-pass FP64 `extra_tail_lse` over remaining untaken slots (0-ULP == CPU!)
-            const double x0 = (id0 >= 0) ? (static_cast<double>(v0) * inv_t) : neg_inf_d;
-            const double x1 = (id1 >= 0) ? (static_cast<double>(v1) * inv_t) : neg_inf_d;
-            double emax = (x0 > x1) ? x0 : x1;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const double ox = __shfl_xor_sync(0xFFFFFFFFu, emax, off);
-                if (ox > emax) emax = ox;
-            }
-            if (gt8_isfinite_f64(emax)) {
-                double e0 = 0.0;
-                if (id0 >= 0 && gt8_isfinite_f64(x0)) {
-                    const double d0 = x0 - emax;
-                    if (d0 > -745.0) e0 = ds41::bverify::bv_exp(d0);
-                }
-                sm_evict_exp[lane] = e0;
-                if (lane < 16) {
-                    double e1 = 0.0;
-                    if (id1 >= 0 && gt8_isfinite_f64(x1)) {
-                        const double d1 = x1 - emax;
-                        if (d1 > -745.0) e1 = ds41::bverify::bv_exp(d1);
+            if (!any_nonfinite_race) {
+                // 3. 4 warp-parallel Race argmax rounds -> `sm_cands[12..15]`
+                #pragma unroll
+                for (int k = kHybridMergeCleanK; k < kTop16MaxCands; ++k) {
+                    float   bs  = s0;
+                    float   bv  = v0;
+                    int32_t bid = id0;
+                    if (race_better(s1, id1, bs, bid)) { bs = s1; bv = v1; bid = id1; }
+                    detail_p17f::warp_argmax_race_step<Fast>(bs, bv, bid);
+                    if (lane == 0) {
+                        sm_cands[k].logit = bv;
+                        sm_cands[k].id    = bid;
                     }
-                    sm_evict_exp[lane + 32] = e1;
+                    if (bid >= 0) {
+                        if (id0 == bid) { s0 = neg_inf_f; v0 = neg_inf_f; id0 = -1; }
+                        if (id1 == bid) { s1 = neg_inf_f; v1 = neg_inf_f; id1 = -1; }
+                    }
                 }
                 __syncwarp();
-                if (lane == 0) {
-                    double esum = 0.0;
-                    #pragma unroll
-                    for (int i = 0; i < kHybridMaxPoolSize; ++i) esum += sm_evict_exp[i];
-                    if (esum > 0.0 && gt8_isfinite_f64(esum)) {
-                        extra_tail_lse = emax + ds41::bverify::bv_log(esum);
+
+                // 4. Sort chosen 16 candidates descending by clean logit `v` (exact `v_max` & `gap12`!)
+                if (lane < kNumCands) {
+                    float   mv  = sm_cands[lane].logit;
+                    int32_t mid = sm_cands[lane].id;
+                    detail_p17f::bitonic_sort_16_desc(mv, mid, lane);
+                    sm_cands[lane].logit = mv;
+                    sm_cands[lane].id    = mid;
+                }
+
+                // 5. Exact two-pass FP64 `extra_tail_lse` over remaining untaken slots (0-ULP == CPU!)
+                const double x0 = (id0 >= 0) ? (static_cast<double>(v0) * inv_t) : neg_inf_d;
+                const double x1 = (id1 >= 0) ? (static_cast<double>(v1) * inv_t) : neg_inf_d;
+                double emax = (x0 > x1) ? x0 : x1;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const double ox = __shfl_xor_sync(0xFFFFFFFFu, emax, off);
+                    if (ox > emax) emax = ox;
+                }
+                if (gt8_isfinite_f64(emax)) {
+                    double e0 = 0.0;
+                    if (id0 >= 0 && gt8_isfinite_f64(x0)) {
+                        const double d0 = x0 - emax;
+                        if (d0 > -745.0) e0 = ds41::bverify::bv_exp(d0);
+                    }
+                    sm_d.evict_exp[lane] = e0;
+                    if (lane < 16) {
+                        double e1 = 0.0;
+                        if (id1 >= 0 && gt8_isfinite_f64(x1)) {
+                            const double d1 = x1 - emax;
+                            if (d1 > -745.0) e1 = ds41::bverify::bv_exp(d1);
+                        }
+                        sm_d.evict_exp[lane + 32] = e1;
+                    }
+                    __syncwarp();
+                    if (lane == 0) {
+                        double esum = 0.0;
+                        #pragma unroll
+                        for (int i = 0; i < kHybridMaxPoolSize; ++i) esum += sm_d.evict_exp[i];
+                        if (esum > 0.0 && gt8_isfinite_f64(esum)) {
+                            extra_tail_lse = emax + ds41::bverify::bv_log(esum);
+                        }
                     }
                 }
+                n_valid = kTop16MaxCands;
+                gather_done = true;
             }
-            n_valid = kTop16MaxCands;
-            fast_path_ready = true;
         }
     }
 
-    if (!fast_path_ready) {
+    if (!gather_done) {
+        // Order prior lane 0..15 writes to `sm_cands` before lane 0 rebuilds it.
+        __syncwarp();
+        // 0-stack general gather (handles duplicates, w in {2,3}, non-asym >16 clean/hybrid):
+        // bit-identical to `gather_{hybrid_,}top16_lse_from_asym_ranks` using __shared__ only!
         if (lane == 0) {
-            detail_p17f::dspark_reduce_asym_top16_fallback_slow(
-                gathered_wxbc, world_size, seed, seq_pos, temp, top_p, conf_j, cfg, j,
-                out_all, out_prev_toks, bc, bi, pack_offset);
-            publish_top8_step(out_all[pack_offset], j, bc, bi, continuation_row, stream_mb, queued);
+            int32_t n = 0;
+            if (cfg.hybrid_toprace && shared_gumbel_on) {
+                int32_t m = 0;
+                for (int32_t r = 0; r < w; ++r) {
+                    const auto& rk = gathered_wxbc[static_cast<size_t>(r) * bc + bi];
+                    for (int32_t k = 0; k < kAsymMaxRankCands; ++k) {
+                        const float   v  = rk.v[k];
+                        const int32_t id = rk.id[k];
+                        if (id < 0 || !gt8_isfinite_f32(v)) continue;
+                        bool dup = false;
+                        for (int32_t i = 0; i < m; ++i) {
+                            if (sm_work.fb.pool_id[i] == id) {
+                                if (v > sm_work.fb.pool_logit[i]) sm_work.fb.pool_logit[i] = v;
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup && m < kHybridMaxPoolSize) {
+                            sm_work.fb.pool_logit[m] = v;
+                            sm_work.fb.pool_id[m]    = id;
+                            sm_work.fb.taken[m]      = 0u;
+                            ++m;
+                        }
+                    }
+                }
+                if (m <= kTop16MaxCands) {
+                    for (int32_t i = 0; i < m; ++i) sm_cands[n++] = {sm_work.fb.pool_logit[i], sm_work.fb.pool_id[i]};
+                } else {
+                    for (int32_t c = 0; c < kHybridMergeCleanK; ++c) {
+                        int32_t best_i = -1;
+                        for (int32_t i = 0; i < m; ++i) {
+                            if (sm_work.fb.taken[i] != 0u) continue;
+                            if (best_i < 0 || cand_better(sm_work.fb.pool_logit[i], sm_work.fb.pool_id[i],
+                                                          sm_work.fb.pool_logit[best_i], sm_work.fb.pool_id[best_i])) {
+                                best_i = i;
+                            }
+                        }
+                        if (best_i < 0) break;
+                        sm_work.fb.taken[best_i] = 1u;
+                        sm_cands[n++] = {sm_work.fb.pool_logit[best_i], sm_work.fb.pool_id[best_i]};
+                    }
+                    for (int32_t i = 0; i < m; ++i) {
+                        sm_work.fb.race_s[i] = (sm_work.fb.taken[i] == 0u)
+                            ? hybrid_race_score_f32(sm_work.fb.pool_logit[i], inv_t, seed, seq_pos,
+                                                    static_cast<uint32_t>(sm_work.fb.pool_id[i]))
+                            : neg_inf_f;
+                    }
+                    while (n < kTop16MaxCands) {
+                        int32_t best_i = -1;
+                        for (int32_t i = 0; i < m; ++i) {
+                            if (sm_work.fb.taken[i] != 0u) continue;
+                            if (best_i < 0 || race_better(sm_work.fb.race_s[i], sm_work.fb.pool_id[i],
+                                                          sm_work.fb.race_s[best_i], sm_work.fb.pool_id[best_i])) {
+                                best_i = i;
+                            }
+                        }
+                        if (best_i < 0) break;
+                        sm_work.fb.taken[best_i] = 1u;
+                        sm_cands[n++] = {sm_work.fb.pool_logit[best_i], sm_work.fb.pool_id[best_i]};
+                    }
+                    double extra_max = neg_inf_d;
+                    for (int32_t i = 0; i < m; ++i) {
+                        if (sm_work.fb.taken[i] != 0u) continue;
+                        const double x = static_cast<double>(sm_work.fb.pool_logit[i]) * inv_t;
+                        if (gt8_isfinite_f64(x) && x > extra_max) extra_max = x;
+                    }
+                    if (gt8_isfinite_f64(extra_max)) {
+                        double extra_sum = 0.0;
+                        for (int32_t i = 0; i < m; ++i) {
+                            if (sm_work.fb.taken[i] != 0u) continue;
+                            const double x = static_cast<double>(sm_work.fb.pool_logit[i]) * inv_t;
+                            if (gt8_isfinite_f64(x)) {
+                                const double d = x - extra_max;
+                                if (d > -745.0) extra_sum += ds41::bverify::bv_exp(d);
+                            }
+                        }
+                        if (extra_sum > 0.0 && gt8_isfinite_f64(extra_sum)) {
+                            extra_tail_lse = extra_max + ds41::bverify::bv_log(extra_sum);
+                        }
+                    }
+                }
+            } else {
+                double extra_max = neg_inf_d;
+                double extra_sum = 0.0;
+                auto accum_extra_tail = [&](float v) {
+                    const double x = static_cast<double>(v) * inv_t;
+                    if (!gt8_isfinite_f64(x)) return;
+                    if (extra_sum <= 0.0 || !gt8_isfinite_f64(extra_max)) {
+                        extra_max = x;
+                        extra_sum = 1.0;
+                    } else if (x > extra_max) {
+                        const double d = extra_max - x;
+                        extra_sum = ((d > -745.0) ? (extra_sum * ds41::bverify::bv_exp(d)) : 0.0) + 1.0;
+                        extra_max = x;
+                    } else {
+                        const double d = x - extra_max;
+                        if (d > -745.0) extra_sum += ds41::bverify::bv_exp(d);
+                    }
+                };
+                for (int32_t r = 0; r < w; ++r) {
+                    const auto& rk = gathered_wxbc[static_cast<size_t>(r) * bc + bi];
+                    for (int32_t k = 0; k < kAsymMaxRankCands; ++k) {
+                        const float   v  = rk.v[k];
+                        const int32_t id = rk.id[k];
+                        if (id < 0 || !gt8_isfinite_f32(v)) continue;
+                        bool dup = false;
+                        for (int32_t i = 0; i < n; ++i) {
+                            if (sm_cands[i].id == id) {
+                                if (v > sm_cands[i].logit) sm_cands[i].logit = v;
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        if (n < kTop16MaxCands) {
+                            sm_cands[n++] = {v, id};
+                        } else {
+                            int32_t worst = 0;
+                            for (int32_t i = 1; i < n; ++i) {
+                                if (cand_better(sm_cands[worst].logit, sm_cands[worst].id,
+                                                sm_cands[i].logit, sm_cands[i].id)) {
+                                    worst = i;
+                                }
+                            }
+                            if (cand_better(v, id, sm_cands[worst].logit, sm_cands[worst].id)) {
+                                accum_extra_tail(sm_cands[worst].logit);
+                                sm_cands[worst] = {v, id};
+                            } else {
+                                accum_extra_tail(v);
+                            }
+                        }
+                    }
+                }
+                if (extra_sum > 0.0 && gt8_isfinite_f64(extra_max)) {
+                    extra_tail_lse = extra_max + ds41::bverify::bv_log(extra_sum);
+                }
+            }
+            for (int32_t i = 1; i < n; ++i) {
+                const Top8Cand key = sm_cands[i];
+                int32_t pos = i - 1;
+                while (pos >= 0 && cand_better(key.logit, key.id, sm_cands[pos].logit, sm_cands[pos].id)) {
+                    sm_cands[pos + 1] = sm_cands[pos];
+                    --pos;
+                }
+                sm_cands[pos + 1] = key;
+            }
+            sm_n_valid = n;
+        }
+        __syncwarp();
+        n_valid = sm_n_valid;
+    }
+
+    if (n_valid <= 0) {
+        if (lane == 0) {
+            DsparkTop8Out o{};
+            o.primary_id   = -1;
+            o.fork_alt_id  = -1;
+            o.conf         = conf_j;
+            o.p_top1       = 0.0f;
+            o.p_top2       = 0.0f;
+            o.gap_12       = 0.0f;
+            o.switched     = 0u;
+            o.n_cands      = 0u;
+            o.pad          = 0u;
+            o.set_gumbel_posterior(false);
+            o.set_bayes_top16(false);
+            o.set_alt_score_gap_f32(0.0f);
+            o.fork2_alt_id = -1;
+            o.p_top3       = 0.0f;
+            o.pad2         = 0u;
+            out_all[pack_offset + bi] = o;
+            if (out_prev_toks != nullptr) {
+                out_prev_toks[bi] = -1;
+            }
+            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb, queued);
         }
         return;
     }
@@ -2560,6 +2696,9 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     }
     __syncwarp();
 
+    const bool need_gumbel = shared_gumbel_on && (n_valid > 1);
+    const bool need_bayes_or_b2 = need_gumbel && (use_b2 || use_bayes);
+
     // Parallel `full_lse` FP64 `bv_exp` across lanes 0..16 + parallel Philox4x32-10 across lanes 0..15!
     const double tail_lse = sm_tail_lse;
     double m_s = static_cast<double>(sm_cands[0].logit) * inv_t;
@@ -2570,7 +2709,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             const double scaled = static_cast<double>(sm_cands[lane].logit) * inv_t;
             const double dx = scaled - m_s;
             sm_wi[lane] = (dx > -745.0) ? ds41::bverify::bv_exp(dx) : 0.0;
-            if (want_bayes_fast) {
+            if (need_gumbel) {
                 const double gv = philox_ds41_gumbel_f64(
                     seed, seq_pos, static_cast<uint32_t>(sm_cands[lane].id));
                 sm_g64[lane]    = gv;
@@ -2579,7 +2718,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             }
         } else {
             sm_wi[lane] = 0.0;
-            if (want_bayes_fast) {
+            if (need_gumbel) {
                 sm_g64[lane]    = 0.0;
                 sm_vals_b[lane] = static_cast<float>(static_cast<double>(sm_cands[n_valid - 1].logit) * inv_t) - 20.0f;
                 sm_g_b[lane]    = 0.0f;
@@ -2595,7 +2734,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     }
     __syncwarp();
 
-    if (want_greedy_fast) {
+    if (!need_gumbel) {
         if (lane == 0) {
             double sum_c = 0.0;
             for (int32_t i = 0; i < n_valid; ++i) sum_c += sm_wi[i];
@@ -2628,6 +2767,111 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
         return;
     }
 
+    if (!need_bayes_or_b2) {
+        // 0-stack analytical Top-16 / Conditional-Top-2 scorer (`DS41_BAYES_TOP16=0` or `conditional_top2`):
+        // 0-ULP bit-identical to `pick_top16_lse_from_cands` analytical path, using __shared__ only!
+        if (lane == 0) {
+            const float v1 = sm_cands[0].logit;
+            for (int32_t i = 0; i < n_valid; ++i) {
+                sm_d.anal.s_real[i] = static_cast<double>(sm_cands[i].logit) * inv_t + sm_g64[i];
+            }
+            const Top8SwitchParams sw = cfg.select_for_top_p(top_p);
+            double best_margin = 0.0;
+            int32_t best_idx = 0;
+            const int32_t switch_limit = cfg.conditional_top2 ? 2 : n_valid;
+            for (int32_t i = 1; i < switch_limit; ++i) {
+                const double d = static_cast<double>(v1) - static_cast<double>(sm_cands[i].logit);
+                if (d < sw.dmax) {
+                    const double gdiff  = sm_g64[i] - sm_g64[0];
+                    const double thresh = (sw.a * d + sw.b) * inv_t;
+                    const double margin = gdiff - thresh;
+                    if (margin > best_margin ||
+                        (margin == best_margin && margin > 0.0 && sm_cands[i].id < sm_cands[best_idx].id)) {
+                        best_margin = margin;
+                        best_idx    = i;
+                    }
+                }
+            }
+            int32_t best_alt_idx  = -1;
+            int32_t best_alt2_idx = -1;
+            double  best_alt_sc   = neg_inf_d;
+            double  best_alt2_sc  = neg_inf_d;
+            for (int32_t i = 0; i < n_valid; ++i) {
+                if (i == best_idx) continue;
+                const double sc = sm_d.anal.s_real[i];
+                if (best_alt_idx < 0 || sc > best_alt_sc ||
+                    (sc == best_alt_sc && sm_cands[i].id < sm_cands[best_alt_idx].id)) {
+                    best_alt2_sc  = best_alt_sc;
+                    best_alt2_idx = best_alt_idx;
+                    best_alt_sc   = sc;
+                    best_alt_idx  = i;
+                } else if (best_alt2_idx < 0 || sc > best_alt2_sc ||
+                           (sc == best_alt2_sc && sm_cands[i].id < sm_cands[best_alt2_idx].id)) {
+                    best_alt2_sc  = sc;
+                    best_alt2_idx = i;
+                }
+            }
+            const double sigma = (gt8_isfinite_f64(cfg.posterior_sigma) && cfg.posterior_sigma > 0.05)
+                ? cfg.posterior_sigma : 0.85;
+            double tau = sigma * inv_t;
+            if (tau < 0.35) tau = 0.35;
+            if (tau > 4.0)  tau = 4.0;
+            const double inv_tau = 1.0 / tau;
+
+            double s_max = sm_d.anal.s_real[0];
+            for (int32_t i = 1; i < n_valid; ++i) {
+                if (sm_d.anal.s_real[i] > s_max) s_max = sm_d.anal.s_real[i];
+            }
+            double sum_w = 0.0;
+            for (int32_t i = 0; i < n_valid; ++i) {
+                const double dx = (sm_d.anal.s_real[i] - s_max) * inv_tau;
+                const double wi = (dx > -745.0) ? ds41::bverify::bv_exp(dx) : 0.0;
+                sm_d.anal.w[i] = wi;
+                sum_w += wi;
+            }
+            const double inv_sum_w = (sum_w > 0.0 && gt8_isfinite_f64(sum_w)) ? (1.0 / sum_w) : 0.0;
+            auto pi_for = [&](int32_t idx) noexcept -> float {
+                if (idx < 0 || idx >= n_valid) return 0.0f;
+                double p_beat_tail = 1.0;
+                if (gt8_isfinite_f64(tail_lse)) {
+                    const double diff_t = tail_lse - sm_d.anal.s_real[idx];
+                    if (diff_t > 50.0) {
+                        p_beat_tail = 0.0;
+                    } else if (diff_t > -745.0) {
+                        const double lam = ds41::bverify::bv_exp(diff_t);
+                        p_beat_tail = (lam > 745.0) ? 0.0 : ds41::bverify::bv_exp(-lam);
+                    }
+                }
+                return static_cast<float>(ds41::bverify::bv_clamp01((sm_d.anal.w[idx] * inv_sum_w) * p_beat_tail));
+            };
+
+            DsparkTop8Out o{};
+            o.primary_id   = sm_cands[best_idx].id;
+            o.fork_alt_id  = (best_alt_idx >= 0) ? sm_cands[best_alt_idx].id : -1;
+            o.conf         = conf_j;
+            o.p_top1       = pi_for(best_idx);
+            o.p_top2       = pi_for(best_alt_idx);
+            o.gap_12       = v1 - sm_cands[1].logit;
+            o.switched     = (best_idx != 0) ? 1u : 0u;
+            o.n_cands      = static_cast<uint8_t>(n_valid);
+            o.pad          = 0u;
+            o.set_gumbel_posterior(true);
+            o.set_bayes_top16(false);
+            o.set_alt_score_gap_f32((best_alt_idx >= 0)
+                ? static_cast<float>(sm_d.anal.s_real[best_idx] - best_alt_sc) : 1e6f);
+            o.fork2_alt_id = (best_alt2_idx >= 0) ? sm_cands[best_alt2_idx].id : -1;
+            o.p_top3       = pi_for(best_alt2_idx);
+            o.pad2         = 0u;
+
+            out_all[pack_offset + bi] = o;
+            if (out_prev_toks != nullptr) {
+                out_prev_toks[bi] = o.primary_id;
+            }
+            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb, queued);
+        }
+        return;
+    }
+
     if (lane == 0) {
         double sum_c = 0.0;
         for (int32_t i = 0; i < n_valid; ++i) sum_c += sm_wi[i];
@@ -2638,20 +2882,29 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
 
     // Parallel `sm_p[0..15] = expf(lp)` across lanes 0..15!
     const float full_lse_f = static_cast<float>(sm_full_lse);
+    const bool full_lse_ok = gt8_isfinite_f32(full_lse_f);
     if (lane < kNumCands) {
-        const float lp = b16_clamp(sm_vals_b[lane] - full_lse_f, -25.0f, 0.0f);
+        const float vb = sm_vals_b[lane];
+        const float lp = (gt8_isfinite_f32(vb) && full_lse_ok)
+            ? b16_clamp(vb - full_lse_f, -25.0f, 0.0f)
+            : ((lane == 0) ? 0.0f : -25.0f);
         sm_p[lane] = expf(lp);
-        sm_s[lane] = sm_vals_b[lane] + sm_g_b[lane];
+        sm_s[lane] = gt8_isfinite_f32(vb) ? (vb + sm_g_b[lane]) : (-1e30f + sm_g_b[lane]);
     }
     __syncwarp();
 
     const int32_t dj = (j < 0) ? 0 : ((j >= kMaxDepths) ? (kMaxDepths - 1) : j);
     if (lane == 0) {
         const float v_max = sm_vals_b[0];
-        const float res_lse_f = gt8_isfinite_f64(tail_lse) ? static_cast<float>(tail_lse) : (v_max - 30.0f);
+        const bool v_max_ok = gt8_isfinite_f32(v_max);
+        const float tail_f = static_cast<float>(tail_lse);
+        const float res_lse_f = (gt8_isfinite_f64(tail_lse) && gt8_isfinite_f32(tail_f)) ? tail_f
+                              : (v_max_ok ? (v_max - 30.0f) : -30.0f);
         sm_res_lse_f = res_lse_f;
-        sm_gap12     = b16_clamp(v_max - sm_vals_b[1], 0.0f, 15.0f);
-        sm_res_gap   = b16_clamp(res_lse_f - v_max, -20.0f, 15.0f);
+        sm_gap12     = (v_max_ok && gt8_isfinite_f32(sm_vals_b[1]))
+            ? b16_clamp(v_max - sm_vals_b[1], 0.0f, 15.0f) : 15.0f;
+        sm_res_gap   = (v_max_ok && gt8_isfinite_f32(res_lse_f))
+            ? b16_clamp(res_lse_f - v_max, -20.0f, 15.0f) : -20.0f;
         sm_depth_n   = static_cast<float>(dj) * 0.25f;
 
         float g_max = sm_g_b[0];
@@ -2675,7 +2928,10 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
                     second_s = si;
                 }
             }
-            const float lp = b16_clamp(sm_vals_b[i] - full_lse_f, -25.0f, 0.0f);
+            const float vb_i = sm_vals_b[i];
+            const float lp = (gt8_isfinite_f32(vb_i) && full_lse_ok)
+                ? b16_clamp(vb_i - full_lse_f, -25.0f, 0.0f)
+                : ((i == 0) ? 0.0f : -25.0f);
             const float pi_clean = sm_p[i];
             p_sum += pi_clean;
             ent -= pi_clean * lp;
@@ -2718,7 +2974,9 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
         if (lane < kNumCands) {
             const float v_max = sm_vals_b[0];
             const float g0    = sm_g_b[0];
-            dv_i = b16_clamp(sm_vals_b[lane] - v_max, -20.0f, 0.0f);
+            dv_i = (gt8_isfinite_f32(sm_vals_b[lane]) && gt8_isfinite_f32(v_max))
+                ? b16_clamp(sm_vals_b[lane] - v_max, -20.0f, 0.0f)
+                : ((lane == 0) ? 0.0f : -20.0f);
             dg0_i = b16_clamp(sm_g_b[lane] - g0, -15.0f, 15.0f);
             const float dgmax = b16_clamp(sm_g_b[lane] - sm_g_max, -15.0f, 0.0f);
             const float ds    = b16_clamp(sm_s[lane] - sm_max_s, -20.0f, 0.0f);
@@ -2752,7 +3010,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
                 acc += row[8] * x8;  acc += row[9] * x9;  acc += row[10] * x10; acc += row[11] * x11;
                 const float v = b16_silu(acc);
                 h1_i[o] = v;
-                if (o < 12) sm_h1_pool[lane][o] = v;
+                if (o < 12) sm_work.h1_pool[lane][o] = v;
             }
         }
         __syncwarp();
@@ -2762,7 +3020,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             float pm = -1e30f;
             #pragma unroll
             for (int32_t i = 0; i < kNumCands; ++i) {
-                const float v = sm_h1_pool[i][lane];
+                const float v = sm_work.h1_pool[i][lane];
                 if (v > pm) pm = v;
             }
             sm_p_max[lane] = pm;
@@ -2779,7 +3037,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             float pmean = 0.0f;
             #pragma unroll
             for (int32_t i = 0; i < kNumCands; ++i) {
-                pmean += (sm_w_att[i] * inv_w) * sm_h1_pool[i][6 + lane];
+                pmean += (sm_w_att[i] * inv_w) * sm_work.h1_pool[i][6 + lane];
             }
             sm_p_mean[lane] = pmean;
         }

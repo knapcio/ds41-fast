@@ -99,7 +99,8 @@ inline bool nvme_kv_identity(ds41_engine_t* engine, nvk::Digest* out, std::strin
     std::vector<std::string> env;
     for (char** e = ::environ; e && *e; ++e) {
         const std::string s(*e);
-        if (s.rfind("DS41_", 0) == 0 && s.rfind("DS41_NVME_KV", 0) != 0 && s.rfind("DS41_LAUNCH_GEN_ID=", 0) != 0) env.push_back(s);
+        if (s.rfind("DS41_", 0) == 0 && s.rfind("DS41_NVME_KV", 0) != 0 && s.rfind("DS41_LAUNCH_GEN_ID=", 0) != 0 &&
+            (engine->kv_vmm_enabled || s.rfind("DS41_KV_VMM", 0) != 0)) env.push_back(s);
     }
     std::sort(env.begin(), env.end());
     for (const auto& s : env) str(s);
@@ -111,10 +112,12 @@ inline bool nvme_kv_identity(ds41_engine_t* engine, nvk::Digest* out, std::strin
 // agreement). Never fails the boot for a local problem: one vote turns the tier off on all ranks.
 // Returns false only if the vote transport failed.
 inline bool nvme_kv_open(ds41_engine_t* engine) {
-    auto tier = std::make_unique<NvmeKvState>();
-    tier->cfg = nvk::TierConfig::from_env();
+    std::unique_ptr<NvmeKvState> tier;
     std::string err, fresh;
-    const bool ok = [&]() {
+    char err_buf[256]{};
+    const bool ok = [&]() noexcept { try {
+        tier = std::make_unique<NvmeKvState>();
+        tier->cfg = nvk::TierConfig::from_env();
         if (!engine->prefix_park_enabled) { err = "needs DS41_PREFIX_PARK=1"; return false; }
         if (!engine->tp4_runtime.kv_pool().packed_only()) { err = "needs DS41_KV_PACKED_ONLY=1"; return false; }
         if (tier->cfg.dir.empty()) { err = "no directory (DS41_NVME_KV_DIR or HOME)"; return false; }
@@ -172,14 +175,28 @@ inline bool nvme_kv_open(ds41_engine_t* engine) {
                                for (int c : {0, 1, 2, 3, 4, 10, 11, 12, 13, 14}) CPU_SET(c, &cs);
                                if (std::thread::hardware_concurrency() == 20u) (void)sched_setaffinity(0, sizeof(cs), &cs);
 #endif
-                           });
+                           },
+                           {},
+                           tier->gpu_sync_lost);
         tier->writer.kick(); // erase what an earlier run left unreferenced
         return true;
-    }();
+    } catch (const std::bad_alloc&) {
+        // Fixed stack buffer: zero heap allocations and zero dangling pointers after catch exits!
+        std::snprintf(err_buf, sizeof(err_buf), "out of memory during nvme_kv startup");
+        return false;
+    } catch (const std::exception& ex) {
+        std::snprintf(err_buf, sizeof(err_buf), "%s", ex.what() ? ex.what() : "nvme_kv startup std::exception");
+        return false;
+    } catch (...) {
+        std::snprintf(err_buf, sizeof(err_buf), "nvme_kv startup exception");
+        return false;
+    } }();
     bool all = false;
     if (!engine->tp4_runtime.vote_all_ranks(ok, &all)) return false;
     if (!all) {
-        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv OFF: %s\n", engine->cfg.rank, ok ? "another rank cannot use it" : err.c_str());
+        const char* why = ok ? "another rank cannot use it"
+                             : (!err.empty() ? err.c_str() : (err_buf[0] != '\0' ? err_buf : "startup failed"));
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv OFF: %s\n", engine->cfg.rank, why);
         return true; // tier is destroyed here
     }
     std::fprintf(stderr,
@@ -239,6 +256,7 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     m.strict_frozen = c.strict_frozen;
     m.relaxed_end = c.relaxed_end;
     if (c.ckpt_len > 0) {
+        if (!flush_pending_async_checkpoint_locked(engine)) return;
         snap = &engine->slot_checkpoints[s][0];
         if (!snap->valid() || snap->resident_in_place || snap->seq_len != c.ckpt_len) return;
         m.ckpt_hash = nvk::prefix_hash(*chain, hist.data(), c.ckpt_len);
@@ -258,14 +276,29 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return;
     std::shared_ptr<void> ev_owner(static_cast<void*>(ev), [](void* p) { cudaEventDestroy(static_cast<cudaEvent_t>(p)); });
     if (cudaEventRecord(ev, engine->tp4_runtime.stream()) != cudaSuccess) return;
+    if (t->has_gpu_sync_lost()) return;
     nvk::SpillJob job;
     if (!t->store->reserve(m, &job.rec)) return;
+    // Release reserved directory entry & blocks if any setup step BEFORE writer.submit() throws!
+    // Once submit() is entered, Writer::submit() owns release-on-throw of job.rec directly.
+    struct ReserveGuard {
+        std::shared_ptr<nvk::Store> store;
+        const nvk::Record* rec = nullptr;
+        ~ReserveGuard() noexcept {
+            if (store && rec) {
+                try { store->release(*rec); } catch (...) {}
+            }
+        }
+        void disarm() noexcept { rec = nullptr; }
+    } reserve_guard{t->store, &job.rec};
     job.slot = c.slot;
     for (uint32_t i = 0; i < c.n_supersede && i < kNvmeKvMaxSupersede; ++i) job.supersede.push_back(c.supersede[i]);
     const cudaStream_t st = t->spill_stream;
     const auto* rt = &engine->tp4_runtime;
     const int32_t spill_slot = c.slot;
-    job.read = [segs, chain, ev_owner, st, rt, spill_slot](uint64_t off, size_t n, uint8_t* dst) -> bool {
+    auto gpu_sync_lost = t->gpu_sync_lost;
+    job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost](uint64_t off, size_t n, uint8_t* dst) -> bool {
+        if (gpu_sync_lost && gpu_sync_lost->load(std::memory_order_acquire)) return false;
         bool device = false;
         if (off == 0 && cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(ev_owner.get()), 0) != cudaSuccess) return false;
         const bool ok = segs->for_range(off, n, [&](uint8_t* p, size_t at, size_t bytes, bool dev) {
@@ -274,12 +307,19 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
             return cudaMemcpyAsync(dst + at, p, bytes, cudaMemcpyDeviceToHost, st) == cudaSuccess;
         });
         // Always wait, also after a failure: no copy may outlive this call.
-        const bool copied = !device || cudaStreamSynchronize(st) == cudaSuccess;
+        // If synchronization fails after queueing GPU D2H copies, publish terminal GPU fence loss
+        // so the writer immediately halts staging reuse and pages/VMM slabs/staging are quarantined!
+        bool copied = true;
+        if (device && cudaStreamSynchronize(st) != cudaSuccess) {
+            copied = false;
+            if (gpu_sync_lost) gpu_sync_lost->store(true, std::memory_order_release);
+        }
         // The engine stream has finished the slot's writes by now, so its fault word is final.
         return copied && ok && !rt->slot_state_faulted(spill_slot);
     };
     if (chain_out) *chain_out = *chain;
     if (meta_out) *meta_out = job.rec.m;
+    reserve_guard.disarm();
     t->writer.submit(std::move(job));
 }
 // Storing is optional work: running out of host memory here must not end the engine step.
@@ -326,6 +366,7 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
         if (pick < 0 || seen.since < t.seen[static_cast<size_t>(pick)].since) pick = s;
     }
     if (pick < 0 || t.writer.pending() != 0u) return true;
+    if (!flush_pending_async_checkpoint_locked(engine)) return false;
 
     const auto* ps = engine->parked_mgr.parked(pick);
     const auto& prov = engine->slot_resume_prov[static_cast<size_t>(pick)];
@@ -337,12 +378,14 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     const int32_t slot_len = std::min<int32_t>(ps->kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(pick));
     const int32_t len = nvk::stored_len(prov, ckpt, slot_len);
     t.seen[static_cast<size_t>(pick)].done = true; // one attempt per parked state
+    if (ps->namespace_id != engine->cache_namespace_id || ps->salt_id != 0ULL) return true;
     if (nvme_kv_slot_has_images(engine, pick)) return true;
     if (len < t.cfg.min_tokens) return true;
     // A longer parked turn of the same conversation will be stored instead.
     for (int32_t s = 0; s < static_cast<int32_t>(t.seen.size()); ++s) {
         const auto* o = engine->parked_mgr.parked(s);
-        if (s == pick || !o || o->namespace_id != ps->namespace_id || nvme_kv_slot_has_images(engine, s)) continue;
+        if (s == pick || !o || o->namespace_id != ps->namespace_id || o->salt_id != ps->salt_id ||
+            nvme_kv_slot_has_images(engine, s)) continue;
         const auto& op = engine->slot_resume_prov[static_cast<size_t>(s)];
         if (op.relaxed_end >= len && static_cast<int32_t>(o->tokens.size()) >= len &&
             (o->kv_tokens > ps->kv_tokens || o->serial > ps->serial) &&
@@ -368,7 +411,11 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     for (uint64_t uid : t.index.covered_by(chain, len, prov.relaxed_end, engine->cache_namespace_id, kNvmeKvMaxSupersede)) {
         c.supersede[c.n_supersede++] = uid;
     }
-    if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) return false;
+    if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) {
+        if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "nvme_kv spill broadcast failed");
+        abort_cluster_fatal_locked(engine);
+        return false;
+    }
     nvk::RecordMeta m{};
     std::vector<uint64_t> kept;
     nvme_kv_begin_spill_locked(engine, c, &m, &kept);
@@ -399,7 +446,34 @@ inline bool nvme_kv_expire_locked(ds41_engine_t* engine) {
     c.slot = -1;
     c.now_unix = wall;
     c.n_supersede = static_cast<uint32_t>(live.size());
-    return engine->cluster.broadcast_nvme_kv(c, &live);
+    if (!engine->cluster.broadcast_nvme_kv(c, &live)) {
+        if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "nvme_kv retain broadcast failed");
+        abort_cluster_fatal_locked(engine);
+        return false;
+    }
+    if (engine->kv_vmm_enabled && engine->cfg.rank == 0) {
+        // Confirm worker consumption of kNvmeKvRetain and advance ctrl_synced_epoch_ via
+        // the existing bounded 0-slab kKvVmmOpProbe barrier so a subsequent request-local
+        // OOM during admission stays cleanly recoverable (DS41_ERR_OOM_FLOOR)!
+        WireKvVmmCmd probe{};
+        probe.op = kKvVmmOpProbe;
+        probe.n_slabs = 0u;
+        probe.tx_id = engine->alloc_kv_vmm_tx_id();
+        probe.flags = 0u;
+        probe.floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
+        const auto dl = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+        const std::vector<int32_t> empty_slabs;
+        if (!engine->cluster.broadcast_kv_vmm_sync(probe, empty_slabs, dl)) {
+            latch_kv_vmm_fatal_locked(engine, "nvme_kv retain ack probe broadcast failed");
+            abort_cluster_fatal_locked(engine);
+            return false;
+        }
+        if (!kv_vmm_apply_sync_locked(engine, probe, empty_slabs, nullptr, dl)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Rank 0: a request reused in-memory donor `slot`. Its stored record counts as used too.
@@ -407,6 +481,7 @@ inline void nvme_kv_note_hit_locked(ds41_engine_t* engine, int32_t slot) {
     auto& t = *engine->nvme_kv;
     const size_t s = static_cast<size_t>(slot);
     if (slot < 0 || s >= engine->slot_history.size() || t.index.size() == 0u) return;
+    if (!flush_pending_async_checkpoint_locked(engine)) return;
     const auto& hist = engine->slot_history[s];
     const auto& ck = engine->slot_checkpoints[s][0];
     const int32_t len = nvk::stored_len(engine->slot_resume_prov[s], ck.valid() ? ck.seq_len : 0, static_cast<int32_t>(hist.size()));
@@ -452,11 +527,17 @@ inline bool nvme_kv_tick_locked(ds41_engine_t* engine) {
 inline void nvme_kv_close(ds41_engine_t* engine) {
     if (!engine->nvme_kv) return;
     auto& t = *engine->nvme_kv;
+    // Never schedule or drain spills if GPU stream synchronization was lost!
+    if (t.has_gpu_sync_lost()) return;
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(t.cfg.flush_ms);
     auto left = [&]() { return std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()).count(); };
     bool done = t.writer.drain(std::max<int64_t>(0, left()), true);
-    if (engine->cfg.rank == 0 && engine->reqs.empty() && (!engine->cluster.is_active() || engine->cluster.is_healthy())) {
-        while (done && left() > 0) {
+    if (t.has_gpu_sync_lost()) return;
+    const bool cluster_ok_for_spill = (engine->cfg.world_size <= 1u)
+        ? true
+        : (engine->cluster.is_active() && engine->cluster.is_healthy());
+    if (engine->cfg.rank == 0 && !engine->terminal_fault && engine->reqs.empty() && cluster_ok_for_spill) {
+        while (done && !t.has_gpu_sync_lost() && left() > 0) {
             bool began = false;
             if (!nvme_kv_spill_one_locked(engine, /*flush=*/true, &began)) break;
             if (!began) {
@@ -470,7 +551,7 @@ inline void nvme_kv_close(ds41_engine_t* engine) {
             done = t.writer.drain(std::max<int64_t>(0, left()), true);
         }
     }
-    if (done && t.writer.halt_sweep(500)) { // last-use times; an unfinished erase goes on at the next start
+    if (done && !t.has_gpu_sync_lost() && t.writer.halt_sweep(500)) { // last-use times; an unfinished erase goes on at the next start
         (void)t.store->flush_clears();
         (void)t.store->flush_usage();
         (void)t.store->sync();
@@ -484,9 +565,19 @@ inline void nvme_kv_close(ds41_engine_t* engine) {
 // ---------------------------------------------------------------------------- restore
 // Every rank: read, verify and place record `uid` into the empty slot. Nothing uses the slot
 // before all ranks voted yes. On failure the caller resets the slot.
-inline bool nvme_kv_apply_restore_locked(ds41_engine_t* engine, const WireNvmeKvCmd& c) {
+inline bool nvme_kv_apply_restore_locked(
+    ds41_engine_t* engine,
+    const WireNvmeKvCmd& c,
+    bool* stream_sync_failed = nullptr
+) {
+    if (stream_sync_failed) *stream_sync_failed = false;
     if (!engine->nvme_kv) return false;
     auto& t = *engine->nvme_kv;
+    if (t.has_gpu_sync_lost()) {
+        // Unresolved prior NVMe DMA fence: refuse to reuse staging or touch destination pages!
+        if (stream_sync_failed) *stream_sync_failed = true;
+        return false;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     auto& pool = engine->tp4_runtime.kv_pool();
     auto fail = [&](const std::string& why) {
@@ -531,8 +622,16 @@ inline bool nvme_kv_apply_restore_locked(ds41_engine_t* engine, const WireNvmeKv
     for (int src = 0; src < ds41::kNumKvSources; ++src) {
         if (!pool.ensure_compressed_capacity(c.slot, src, m.len / ds41::kKvCompressRatios[src], es)) return fail("no KV pages");
     }
+    auto mark_sync_failed = [&]() noexcept {
+        if (stream_sync_failed) *stream_sync_failed = true;
+        if (t.gpu_sync_lost) t.gpu_sync_lost->store(true, std::memory_order_release);
+        t.writer.mark_gpu_faulted();
+    };
     // Page-table uploads done, and no earlier work still reads the recycled pages.
-    if (cudaStreamSynchronize(es) != cudaSuccess) return fail("stream sync");
+    if (cudaStreamSynchronize(es) != cudaSuccess) {
+        mark_sync_failed();
+        return fail("stream sync");
+    }
     nvk::SegmentList segs;
     if (!nvme_kv_segments(engine, c.slot, m.len, chain, tokens.data(), m.ckpt_len > 0 ? &snap : nullptr, &segs) ||
         segs.bytes() != m.payload_bytes) return fail("payload layout");
@@ -541,9 +640,20 @@ inline bool nvme_kv_apply_restore_locked(ds41_engine_t* engine, const WireNvmeKv
     struct InFlight { // also on an exception: no copy may outlive this call
         nvk::Writer& w;
         cudaStream_t s;
-        InFlight(nvk::Writer& writer, cudaStream_t stream) : w(writer), s(stream) { w.pause(true); }
-        ~InFlight() { (void)cudaStreamSynchronize(s); w.pause(false); }
-    } in_flight(t.writer, rs);
+        bool* sync_fail = nullptr;
+        std::shared_ptr<std::atomic<bool>> gpu_lost;
+        InFlight(nvk::Writer& writer, cudaStream_t stream, bool* sf,
+                 std::shared_ptr<std::atomic<bool>> gl)
+            : w(writer), s(stream), sync_fail(sf), gpu_lost(std::move(gl)) { w.pause(true); }
+        ~InFlight() noexcept {
+            if (cudaStreamSynchronize(s) != cudaSuccess) {
+                if (sync_fail) *sync_fail = true;
+                if (gpu_lost) gpu_lost->store(true, std::memory_order_release);
+                w.mark_gpu_faulted();
+            }
+            w.pause(false);
+        }
+    } in_flight(t.writer, rs, stream_sync_failed, t.gpu_sync_lost);
     std::string err;
     bool ok = t.reader.read(
         r, t0 + std::chrono::milliseconds(t.cfg.deadline_ms),
@@ -553,8 +663,15 @@ inline bool nvme_kv_apply_restore_locked(ds41_engine_t* engine, const WireNvmeKv
                 return cudaMemcpyAsync(dst, p + at, bytes, cudaMemcpyHostToDevice, rs) == cudaSuccess;
             }) && cudaEventRecord(t.half_ev[half], rs) == cudaSuccess;
         },
-        [&](int half) { return cudaEventSynchronize(t.half_ev[half]) == cudaSuccess; }, &err);
+        [&](int half) {
+            if (cudaEventSynchronize(t.half_ev[half]) != cudaSuccess) {
+                mark_sync_failed();
+                return false;
+            }
+            return true;
+        }, &err);
     const bool synced = cudaStreamSynchronize(rs) == cudaSuccess; // also before a rollback frees the pages
+    if (!synced) mark_sync_failed();
     if (!ok || !synced) return fail(ok ? "device copy" : err);
     if (nvk::prefix_hash(chain, tokens.data(), m.len) != m.token_digest ||
         nvk::token_chain(tokens.data(), tokens.size()) != chain) return fail("token digest");
@@ -569,7 +686,9 @@ inline bool nvme_kv_apply_restore_locked(ds41_engine_t* engine, const WireNvmeKv
                 if (!dev) { std::memcpy(buf + at, p, bytes); return true; }
                 return cudaMemcpyAsync(buf + at, p, bytes, cudaMemcpyDeviceToHost, rs) == cudaSuccess;
             });
-            ok = (cudaStreamSynchronize(rs) == cudaSuccess) && ok;
+            const bool verify_synced = (cudaStreamSynchronize(rs) == cudaSuccess);
+            if (!verify_synced) mark_sync_failed();
+            ok = verify_synced && ok;
             if (!ok || nvk::block_crc(buf) != r.crc[b]) return fail("device readback differs in block " + std::to_string(b));
         }
     }
@@ -583,6 +702,12 @@ inline bool nvme_kv_apply_restore_locked(ds41_engine_t* engine, const WireNvmeKv
     clear_slot_checkpoints_locked(engine, c.slot);
     if (m.ckpt_len > 0) engine->slot_checkpoints[s][0] = std::move(snap);
     t.store->touch(c.uid, c.now_unix); // restarts the TTL, rank 0 clock
+    // Explicit final restore-stream fence BEFORE returning true so InFlight::~InFlight() cannot
+    // observe a fresh sync failure after apply_restore has already returned true!
+    if (cudaStreamSynchronize(rs) != cudaSuccess) {
+        mark_sync_failed();
+        return fail("final stream fence");
+    }
     std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv restore uid=%016llx slot=%d len=%d ckpt=%d MiB=%u copies=%zu read_ms=%.1f verified=%s\n",
                  engine->cfg.rank, static_cast<unsigned long long>(c.uid), c.slot, m.len, m.ckpt_len, m.n_blocks, segs.count(),
                  read_ms, t.cfg.verify_device ? "file+device" : "file");
@@ -593,22 +718,51 @@ inline bool nvme_kv_apply_restore_locked(ds41_engine_t* engine, const WireNvmeKv
 // rank. Returns false only when fatal on every rank.
 inline bool nvme_kv_restore_and_vote_locked(ds41_engine_t* engine, const WireNvmeKvCmd& c, bool* committed) {
     if (committed) *committed = false;
+    bool stream_sync_failed = false;
     const auto outcome = ds41::prefix_resume::run_resume_admission(
-        [&]() { return nvme_kv_apply_restore_locked(engine, c); },
+        [&]() {
+            const bool applied = nvme_kv_apply_restore_locked(engine, c, &stream_sync_failed);
+            if (stream_sync_failed && engine->nvme_kv && engine->nvme_kv->gpu_sync_lost) {
+                // Persist unified GPU fence loss in NvmeKvState so shutdown quarantines the
+                // shared pinned staging buffer & restore_stream and halts the writer immediately!
+                engine->nvme_kv->gpu_sync_lost->store(true, std::memory_order_release);
+                engine->nvme_kv->writer.mark_gpu_faulted();
+            }
+            // Incorporate final fence result directly into the vote so a failed fence NEVER votes YES!
+            return applied && !stream_sync_failed;
+        },
         [&](bool mine, bool* all_ok) {
             const bool ok = engine->tp4_runtime.vote_all_ranks(mine, all_ok);
-            if (engine->cluster.is_active() && engine->cfg.rank == 0) engine->cluster.note_collective_sync();
+            if (ok && engine->cluster.is_active() && engine->cfg.rank == 0) engine->cluster.note_collective_sync();
             return ok;
         },
         [&]() {
+            if (stream_sync_failed) {
+                // Restore stream/event completion could not be established (regardless of KV backend):
+                // NEVER recycle pages with unresolved GPU/DMA writes! Quarantine runtime and escalate
+                // to a terminal distributed fault across all ranks!
+                if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
+                    engine->tp4_runtime.mark_teardown_quarantined();
+                }
+                return false;
+            }
             if (engine->nvme_kv) {
                 (void)engine->nvme_kv->store->drop(c.uid);
                 engine->nvme_kv->writer.kick();
             }
-            return reset_slot_local_locked(engine, c.slot);
+            return reset_slot_local_fenced_locked(engine, c.slot);
         });
-    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal) {
-        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv restore FATAL (vote transport or rollback failed)\n", engine->cfg.rank);
+    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal || stream_sync_failed) {
+        if (stream_sync_failed && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
+            engine->tp4_runtime.mark_teardown_quarantined();
+        }
+        if (engine->kv_vmm_enabled || stream_sync_failed) {
+            latch_kv_vmm_fatal_locked(engine, stream_sync_failed
+                ? "nvme_kv restore stream sync failed"
+                : "nvme_kv restore vote/rollback failed");
+        }
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv restore FATAL (vote transport, stream fence, or rollback failed)\n", engine->cfg.rank);
+        abort_cluster_fatal_locked(engine);
         return false;
     }
     if (committed) *committed = outcome == ds41::prefix_resume::ResumeAdmission::kCommitted;
@@ -652,24 +806,61 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     // here, so the normal admission below always fits).
     const auto* pool = &engine->tp4_runtime.kv_pool();
     ds41::KvAdmissionBudget b;
-    for (const auto& [_, q] : engine->reqs) {
-        if (!q.cancelled) b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
-    }
+    reserve_active_kv_budget_locked(engine, pool, b);
     b.reserve(pool, -1, req_prompt, req_max_tok);
     b.reserve(pool, -1, static_cast<uint64_t>(r.m.len), 0);
     if (b.tokens > kv_pool_tokens) return true;
-    while (!b.fits(pool, kv_pool_tokens, engine->parked_mgr.total_parked_kv_tokens())) {
-        const int32_t victim = engine->parked_mgr.select_lru_evict_slot(mem_slot);
-        if (victim < 0) return true;
-        if (!evict_parked_slot_lockstep_locked(engine, victim)) return false;
+    // Unified logical + VMM + free-slot loop: every slot-pressure eviction ALSO re-verifies
+    // b.fits() and VMM mapped capacity so evicting a shared donor can never violate the budget!
+    for (;;) {
+        if (!b.fits(pool, kv_pool_tokens, engine->parked_mgr.total_parked_kv_tokens())) {
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(mem_slot);
+            if (victim < 0) return true;
+            if (!evict_parked_slot_lockstep_locked(engine, victim)) return false;
+            continue;
+        }
+        if (engine->kv_vmm_enabled) {
+            bool vmm_fatal = false;
+            if (!ensure_kv_vmm_pages_lockstep_locked(
+                    engine, b.pages, ds41::kv_vmm::kForkReservePages, mem_slot, /*allow_evict=*/false, &vmm_fatal)) {
+                if (vmm_fatal) return false;
+                const int32_t victim = engine->parked_mgr.select_lru_evict_slot(mem_slot);
+                if (victim < 0) return true; // skip NVMe restore cleanly above floor
+                if (!evict_parked_slot_lockstep_locked(engine, victim)) return false;
+                continue; // ALWAYS re-check logical b.fits() after any VMM-driven eviction!
+            }
+        }
+        if (!has_free_slot_locked(engine)) {
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(mem_slot);
+            if (victim < 0) return true;
+            if (!evict_parked_slot_lockstep_locked(engine, victim)) return false;
+            continue; // Re-verify b.fits() and VMM capacity after slot-pressure eviction!
+        }
+        break;
     }
-    int32_t slot = alloc_slot_locked(engine);
-    if (slot < 0) {
-        const int32_t victim = engine->parked_mgr.select_lru_evict_slot(mem_slot);
-        if (victim < 0) return true;
-        if (!evict_parked_slot_lockstep_locked(engine, victim)) return false;
-        if ((slot = alloc_slot_locked(engine)) < 0) return true;
-    }
+    const int32_t slot = alloc_slot_locked(engine);
+    if (slot < 0) return true;
+    // RAII slot ownership guard: prevents orphaning a live restored slot if host OOM throws
+    // between restore commit and park_slot() completion!
+    struct NvmeRestoreSlotGuard {
+        ds41_engine_t* eng = nullptr;
+        int32_t s = -1;
+        bool committed_on_cluster = false;
+        ~NvmeRestoreSlotGuard() noexcept {
+            if (!eng || s < 0) return;
+            if (committed_on_cluster) {
+                bool ok = false;
+                try { ok = reset_slot_vmm_ack_or_lockstep_locked(eng, s); } catch (...) { ok = false; }
+                if (!ok) {
+                    latch_kv_vmm_fatal_locked(eng, "nvme_kv restore slot guard reset failed");
+                    if (static_cast<size_t>(s) < eng->slot_in_use.size()) eng->slot_in_use[static_cast<size_t>(s)] = 0u;
+                }
+            } else if (static_cast<size_t>(s) < eng->slot_in_use.size()) {
+                eng->slot_in_use[static_cast<size_t>(s)] = 0u;
+            }
+        }
+        void disarm() noexcept { s = -1; }
+    } restore_slot_guard{engine, slot, false};
     WireNvmeKvCmd c{};
     c.kind = kNvmeKvRestore;
     c.slot = slot;
@@ -683,21 +874,31 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     c.relaxed_end = r.m.relaxed_end;
     c.now_unix = static_cast<int64_t>(std::time(nullptr));
     const auto t0 = std::chrono::steady_clock::now();
-    if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) return false;
+    if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) {
+        if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "nvme_kv restore broadcast failed");
+        abort_cluster_fatal_locked(engine);
+        return false;
+    }
     bool committed = false;
     if (!nvme_kv_restore_and_vote_locked(engine, c, &committed)) return false;
     if (!committed) {
+        restore_slot_guard.disarm(); // every rank already reset the slot & cleared slot_in_use
         ++t.restore_failures;
         t.index.erase(c.uid);
         return true; // every rank reset the slot; use memory or prefill cold
     }
+    restore_slot_guard.committed_on_cluster = true;
     engine->slot_resume_prov[static_cast<size_t>(slot)] = nvk::provenance_of(r.m);
     std::vector<ds41::ParkedSlotPrefixManager::CheckpointEntry> ckpts;
     if (r.m.ckpt_len > 0) ckpts.push_back({0, r.m.ckpt_len});
     if (!engine->parked_mgr.park_slot(slot, engine->slot_history[static_cast<size_t>(slot)], std::move(ckpts),
                                       /*allow_without_checkpoint=*/true)) {
-        return reset_slot_lockstep_locked(engine, slot);
+        restore_slot_guard.disarm();
+        const bool ok = reset_slot_vmm_ack_or_lockstep_locked(engine, slot);
+        if (!ok) latch_kv_vmm_fatal_locked(engine, "nvme_kv park_slot fallback reset failed");
+        return ok;
     }
+    restore_slot_guard.disarm();
     const auto* ps = engine->parked_mgr.parked(slot);
     t.seen[static_cast<size_t>(slot)] = {ps->serial, ps->lru_tick, std::chrono::steady_clock::now(), true};
     ++t.restores;

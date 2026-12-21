@@ -781,7 +781,7 @@ __device__ __forceinline__ void store_tile16_rope_bf16(
         const float fr = __ldg(freqs32 + ((dim_in_head - (head_dim - 64u)) >> 1u));
         if (g < m_valid) {
             float sn, cs;
-            sincosf(static_cast<float>(__ldg(positions + m_cta + g)) * fr, &sn, &cs);
+            ds41::prim::sincosf_exact_nostack(static_cast<float>(__ldg(positions + m_cta + g)) * fr, &sn, &cs);
             const float2 v = __bfloat1622float2(b0);
             b0 = __floats2bfloat162_rn(__fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)),
                                        __fmaf_rn(cs, v.y,  __fmul_rn(sn, v.x)));
@@ -789,7 +789,7 @@ __device__ __forceinline__ void store_tile16_rope_bf16(
         if constexpr (!M_LE_8) {
             if (g + 8u < m_valid) {
                 float sn, cs;
-                sincosf(static_cast<float>(__ldg(positions + m_cta + g + 8u)) * fr, &sn, &cs);
+                ds41::prim::sincosf_exact_nostack(static_cast<float>(__ldg(positions + m_cta + g + 8u)) * fr, &sn, &cs);
                 const float2 v = __bfloat1622float2(b1);
                 b1 = __floats2bfloat162_rn(__fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)),
                                            __fmaf_rn(cs, v.y,  __fmul_rn(sn, v.x)));
@@ -1843,7 +1843,7 @@ void z2b_mxfp8_decode_woa_atomic_quant_kernel(
     }
 
     // DRAM weight reads are done. Trigger downstream wo_b across ALL 256 CTAs BEFORE
-    // scratch store + threadfence + atomicAdd + FP8 quant (fixing the old !is_last skip
+    // scratch store + atomicAdd + FP8 quant (fixing the old !is_last skip
     // without contending for DRAM during the K-loop).
     if constexpr (USE_PDL) ptx::pdl_launch_dependents();
 

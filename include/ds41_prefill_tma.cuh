@@ -580,6 +580,9 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_dense_kernel
 ) {
     using SmemT = SmemTmaDense<M_TILE, N_TILE, K_STEP, STAGES>;
     static_assert(sizeof(SmemT) <= (MIN_CTAS_PER_SM >= 2 ? 50176u : 101376u), "SMEM overflow");
+    static_assert(M_TILE == 128, "rt_tma_256t_dense_kernel requires M_TILE == 128");
+    static_assert(!FUSE_ROPE_TAIL64 || (OUT_BF16 && N_TILE == 128),
+                  "FUSE_ROPE_TAIL64 requires OUT_BF16 && N_TILE == 128");
 
     constexpr int WM_SIZE = 64;
     constexpr int WN_SIZE = N_TILE / 4; // 32 (128x128) or 64 (128x256)
@@ -736,39 +739,12 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_dense_kernel
                 tma_compute_kb_dense<M_TILE, N_TILE, K_STEP, STAGES, N_SUB, 3>(sm, cur_st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb0, sfb1, d0, d1, d2, d3);
             }
         }
+        tma_fence_proxy_async_shared();
         __syncthreads();
         if (++cur_st == STAGES) cur_st = 0;
     }
 
     if constexpr (OUT_BF16) {
-        if constexpr (FUSE_ROPE_TAIL64) {
-            if (positions != nullptr && freqs32 != nullptr && ((n_cta & 511) == 384) && (nw >= 2)) {
-                const int pair_base = (nw - 2) * 16;
-                #pragma unroll
-                for (int mi = 0; mi < M_SUB; ++mi) {
-                    const int gr0 = m_cta + wm + mi * 16 + g, gr1 = gr0 + 8;
-                    const float pos0 = (gr0 < M) ? static_cast<float>(__ldg(positions + gr0)) : 0.0f;
-                    const float pos1 = (gr1 < M) ? static_cast<float>(__ldg(positions + gr1)) : 0.0f;
-                    #pragma unroll
-                    for (int ni = 0; ni < 4; ++ni) {
-                        const int pair = pair_base + ni * 4 + t;
-                        const float freq = __ldg(freqs32 + pair);
-                        {
-                            const float2 v = __bfloat1622float2(__floats2bfloat162_rn(d0[mi][ni], d1[mi][ni]));
-                            float sn, cs; sincosf(pos0 * freq, &sn, &cs);
-                            d0[mi][ni] = __fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y));
-                            d1[mi][ni] = __fmaf_rn(cs, v.y,  __fmul_rn(sn, v.x));
-                        }
-                        {
-                            const float2 v = __bfloat1622float2(__floats2bfloat162_rn(d2[mi][ni], d3[mi][ni]));
-                            float sn, cs; sincosf(pos1 * freq, &sn, &cs);
-                            d2[mi][ni] = __fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y));
-                            d3[mi][ni] = __fmaf_rn(cs, v.y,  __fmul_rn(sn, v.x));
-                        }
-                    }
-                }
-            }
-        }
         #pragma unroll
         for (int mi = 0; mi < M_SUB; ++mi) {
             const int lr0 = wm + mi * 16 + g, lr1 = lr0 + 8;
@@ -780,6 +756,29 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_dense_kernel
             }
         }
         __syncthreads();
+
+        if constexpr (FUSE_ROPE_TAIL64) {
+            if (positions != nullptr && freqs32 != nullptr && ((n_cta & 511) == 384)) {
+                const int pair = tid & 31;
+                const float freq = __ldg(freqs32 + pair);
+                const int col_off = 64 + pair * 2;
+                #pragma unroll 1
+                for (int r = (tid >> 5); r < M_TILE; r += 8) {
+                    const int gm = m_cta + r;
+                    if (gm < M) {
+                        const float pos = static_cast<float>(__ldg(positions + gm));
+                        const float2 v = __bfloat1622float2(
+                            *reinterpret_cast<const __nv_bfloat162*>(&sm.u.smC_bf[r][col_off]));
+                        float sn, cs;
+                        ds41::prim::sincosf_exact_nostack(pos * freq, &sn, &cs);
+                        *reinterpret_cast<__nv_bfloat162*>(&sm.u.smC_bf[r][col_off]) = __floats2bfloat162_rn(
+                            __fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)),
+                            __fmaf_rn(cs, v.y,  __fmul_rn(sn, v.x)));
+                    }
+                }
+                __syncthreads();
+            }
+        }
 
         if constexpr (FUSE_QUANT) {
             const int c_k_blocks = c_row_stride >> 5;
@@ -1296,6 +1295,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
             const uint32_t sfb_pk = static_cast<uint32_t>(sm.smSFB[cur_st][nw]);
             tma_wob_zerows_kb<0>(sm, cur_st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb_pk, d0, d1, d2, d3);
             tma_wob_zerows_kb<1>(sm, cur_st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb_pk, d0, d1, d2, d3);
+            tma_fence_proxy_async_shared();
             __syncthreads();
             cur_st = nxt_st;
         }
@@ -1551,6 +1551,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
             tma_compute_kb_dense<128, 128, 128, STAGES, 4, 1>(sm, cur_st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb, sfb, o0, o1, o2, o3);
             tma_compute_kb_dense<128, 128, 128, STAGES, 4, 2>(sm, cur_st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb, sfb, o0, o1, o2, o3);
             tma_compute_kb_dense<128, 128, 128, STAGES, 4, 3>(sm, cur_st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb, sfb, o0, o1, o2, o3);
+            tma_fence_proxy_async_shared();
             __syncthreads();
             cur_st ^= 1;
         }
@@ -1703,6 +1704,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_shared_w1w3_128x128_k128_s
         tma_compute_kb_shared_w1w3<1>(sm, cur_st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb1_pk, sfb3_pk, g0, g1, g2, g3, u0, u1, u2, u3);
         tma_compute_kb_shared_w1w3<2>(sm, cur_st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb1_pk, sfb3_pk, g0, g1, g2, g3, u0, u1, u2, u3);
         tma_compute_kb_shared_w1w3<3>(sm, cur_st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb1_pk, sfb3_pk, g0, g1, g2, g3, u0, u1, u2, u3);
+        tma_fence_proxy_async_shared();
         __syncthreads();
         cur_st = nxt_st;
     }
@@ -1917,6 +1919,7 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_wq_a_wkv_ker
                 tma_compute_kb_dense<M_TILE, N_TILE, K_STEP, STAGES, N_SUB, 3>(sm, cur_st, wm, wn, a_lane_r, a_lane_c, b_lane_r, b_lane_c, sfa_pk, sfb0, sfb1, d0, d1, d2, d3);
             }
         }
+        tma_fence_proxy_async_shared();
         __syncthreads();
         if (++cur_st == STAGES) cur_st = 0;
     }

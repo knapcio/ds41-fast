@@ -336,7 +336,8 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
 // Version 5: a plain (consuming) CMD_ADOPT_PARKED also runs the all-rank vote, so the tag is
 // folded in whenever prefix parking is on (`park`).
 // Version 6: CMD_FORWARD bit 21 (kFwdFlagVisionClass, DS41_PREFIX_XMODAL).
-inline constexpr uint64_t kResumeProtoVersion = 6;
+// Version 7: all-rank CMD_ADOPT_PARKED admission runs a pre-flush boundary vote before run_resume_admission.
+inline constexpr uint64_t kResumeProtoVersion = 7;
 inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false) noexcept {
     return (level <= 0 && !share && !park)
                ? 0ULL

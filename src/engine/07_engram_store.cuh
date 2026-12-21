@@ -382,7 +382,7 @@ public:
                     close();
                     return false;
                 }
-                pf_h2d_ev_recorded_[i] = false;
+                pf_h2d_ev_recorded_[i] = H2dFenceState::NONE;
                 pf_h2d_stream_[i] = nullptr;
             }
             {
@@ -395,7 +395,7 @@ public:
                     close();
                     return false;
                 }
-                sync_h2d_ev_recorded_ = false;
+                sync_h2d_ev_recorded_ = H2dFenceState::NONE;
                 sync_h2d_stream_ = nullptr;
             }
 
@@ -421,7 +421,10 @@ public:
         size_t kv_budget_mib = 0u,
         size_t safety_floor_mib = ds41::engram_pw::kPostRuntimeSafetyFloorMiB,
         size_t resident_kv_mib = 0u,
-        size_t min_hard_floor_mib = 0u
+        size_t min_hard_floor_mib = 0u,
+        size_t hard_cap_mib = std::numeric_limits<size_t>::max(),
+        bool vmm_enforce_floor = false,
+        uint64_t vmm_hard_floor_mib = 0ULL
     ) {
         if (!any_active_) return false;
         wait_prefetch_idle();
@@ -432,13 +435,24 @@ public:
         const bool has_mem_avail = read_proc_memavailable_mib(mem_avail_mib);
         const auto cache_auto_res = ds41::engram_pw::resolve_engram_cache_mib_from_env(
             mem_avail_mib, has_mem_avail, kv_budget_mib, eff_safety_floor, min_hard_floor_mib);
-        const size_t cache_mb = cache_auto_res.cache_mib;
+        size_t eff_cap = hard_cap_mib;
+        if (vmm_enforce_floor) {
+            const size_t fresh_cap = ds41::kv_vmm::compute_vmm_engram_hard_cap_mib(
+                mem_avail_mib, has_mem_avail, vmm_hard_floor_mib, kv_budget_mib);
+            eff_cap = std::min(eff_cap, fresh_cap);
+        }
+        const size_t cache_mb = std::min(cache_auto_res.cache_mib, eff_cap);
+        const bool clamped_by_vmm = (cache_mb < cache_auto_res.cache_mib);
+        const size_t total_sub = cache_mb + kv_budget_mib;
+        const size_t post_free_mib = clamped_by_vmm
+            ? ((has_mem_avail && mem_avail_mib > total_sub) ? (mem_avail_mib - total_sub) : 0u)
+            : cache_auto_res.post_alloc_free_mib;
         std::fprintf(stderr,
             "[ds41_engram] rank=%d cache_mib=%zu (mode=%s, avail=%zu MiB, kv_est=%zu MiB, kv_pending=%zu MiB, safety_floor=%zu MiB, post_free=%zu MiB, hard_clamped=%d)\n",
             rank_, cache_mb, cache_auto_res.used_auto_mode ? "auto" : "explicit",
             mem_avail_mib, resident_kv_mib + kv_budget_mib, kv_budget_mib, eff_safety_floor,
-            cache_auto_res.post_alloc_free_mib,
-            cache_auto_res.clamped_by_hard_floor ? 1 : 0);
+            post_free_mib,
+            (cache_auto_res.clamped_by_hard_floor || clamped_by_vmm) ? 1 : 0);
 
         cache_enabled_ = false;
         if (cache_mb > 0u) {
@@ -647,42 +661,58 @@ public:
         return touched_bytes;
     }
 
-    void close() {
+    bool close(bool preserve_gpu_bufs = false) {
         stop_prefetch_thread();
         engram_pool_l1_.stop();
         engram_pool_l14_.stop();
         apst_keepalive_.stop();
+        bool sync_lost = preserve_gpu_bufs;
         for (int i = 0; i < 2; ++i) {
+            if (!sync_lost &&
+                !wait_h2d_event_safe(pf_h2d_ev_[i], pf_h2d_ev_recorded_[i], pf_h2d_stream_[i], "close_pf")) {
+                sync_lost = true;
+            }
             if (pf_h2d_ev_[i]) {
-                (void)wait_h2d_event_safe(pf_h2d_ev_[i], pf_h2d_ev_recorded_[i], pf_h2d_stream_[i], "close_pf");
-                (void)cudaEventDestroy(pf_h2d_ev_[i]);
+                if (!sync_lost) (void)cudaEventDestroy(pf_h2d_ev_[i]);
                 pf_h2d_ev_[i] = nullptr;
             }
-            pf_h2d_ev_recorded_[i] = false;
-            pf_h2d_stream_[i] = nullptr;
-            pf_buf_[i].free_buf();
-            pf_raw_buf_[i].free_buf();
-            parked_.buf[i].free_buf();
-            parked_.raw_buf[i].free_buf();
+            if (!sync_lost) {
+                pf_h2d_ev_recorded_[i] = H2dFenceState::NONE;
+                pf_h2d_stream_[i] = nullptr;
+                pf_buf_[i].free_buf();
+                pf_raw_buf_[i].free_buf();
+                parked_.buf[i].free_buf();
+                parked_.raw_buf[i].free_buf();
+            }
         }
-        drop_parked_batch();
-        if (d_engram_raw_stage_) {
-            (void)cudaFree(d_engram_raw_stage_);
+        if (!sync_lost &&
+            !wait_h2d_event_safe(sync_h2d_ev_, sync_h2d_ev_recorded_, sync_h2d_stream_, "close_sync")) {
+            sync_lost = true;
+        }
+        if (sync_h2d_ev_) {
+            if (!sync_lost) (void)cudaEventDestroy(sync_h2d_ev_);
+            sync_h2d_ev_ = nullptr;
+        }
+        if (!sync_lost) {
+            sync_h2d_ev_recorded_ = H2dFenceState::NONE;
+            sync_h2d_stream_ = nullptr;
+        }
+        if (!sync_lost) {
+            drop_parked_batch();
+            if (d_engram_raw_stage_) {
+                (void)cudaFree(d_engram_raw_stage_);
+                d_engram_raw_stage_ = nullptr;
+                d_engram_raw_stage_cap_ = 0u;
+            }
+            clear_lookahead_state();
+            pf_fused_buf_.free_buf();
+            h_bf16_rows_.free_buf();
+        } else {
             d_engram_raw_stage_ = nullptr;
             d_engram_raw_stage_cap_ = 0u;
         }
-        clear_lookahead_state();
-        pf_fused_buf_.free_buf();
         pf_fused_decode_ = false;
         pf_fused_alloc_ok_ = false;
-        if (sync_h2d_ev_) {
-            (void)wait_h2d_event_safe(sync_h2d_ev_, sync_h2d_ev_recorded_, sync_h2d_stream_, "close_sync");
-            (void)cudaEventDestroy(sync_h2d_ev_);
-            sync_h2d_ev_ = nullptr;
-        }
-        sync_h2d_ev_recorded_ = false;
-        sync_h2d_stream_ = nullptr;
-        h_bf16_rows_.free_buf();
         for (auto& ls : layers_) {
             if (ls.reader) {
                 ls.reader->close();
@@ -692,9 +722,15 @@ public:
         }
         cache_enabled_ = false;
         any_active_ = false;
+        return !sync_lost;
     }
 
     bool any_active() const noexcept { return any_active_; }
+    // True iff BOTH Engram layers (L1 & L14) are attached AND exact teacher hashing is active
+    // (rejects DS41_ALLOW_NO_ENGRAM=1 and non-teacher-exact legacy fallback hashing).
+    bool is_exact_ready() const noexcept {
+        return any_active_ && layers_[0].active && layers_[1].active && hash_.exact();
+    }
 
     // Pass 16J Target 1: Incremental Draft-Depth L1 Engram NVMe Prefetch!
     // Called at t=0 of speculative decode (BEFORE DSpark finishes!) on all 4 ranks:
@@ -1129,6 +1165,27 @@ public:
         la_toks4_.clear();
     }
 
+    void set_outer_prefetch_owner(bool owned) noexcept {
+        outer_prefetch_owner_ = owned;
+    }
+
+    // Non-blocking cancellation signal for fatal transport/scoring aborts: wakes any waiting
+    // prefetch worker immediately without blocking in wait_prefetch_idle(), leaving prefetch
+    // buffers owned by ExternalEngramStore until ordered teardown in close().
+    void request_cancel_nonblocking() noexcept {
+        clear_lookahead_state();
+        if (!pf_thread_started_) return;
+        {
+            std::lock_guard<std::mutex> lk(pf_mu_);
+            draft_pf_stop_.store(true, std::memory_order_release);
+            pf_cancel_.store(true, std::memory_order_release);
+            if (pf_prefill_roce_mode_ == 0) {
+                pf_prefill_roce_mode_ = -1;
+            }
+        }
+        pf_cv_.notify_all();
+    }
+
     // Drains any remaining background prefetch work at the end of forward_tokens
     // (no-op in ~20 ns on normal completion since L14 finished 25+ layers earlier).
     void finish_batch(bool preserve_launched_lookahead = false) noexcept {
@@ -1257,9 +1314,36 @@ public:
     struct PrefetchScopeGuard {
         ExternalEngramStore* store = nullptr;
         bool preserve_lookahead = false;
-        void mark_success_preserve_lookahead() noexcept { preserve_lookahead = true; }
+        bool abort_nonblocking = false;
+        bool owns_outer_scope = false;
+        void enable_nonblocking_abort() noexcept {
+            abort_nonblocking = true;
+            if (store) {
+                store->set_outer_prefetch_owner(true);
+                owns_outer_scope = true;
+            }
+        }
+        void mark_success_preserve_lookahead() noexcept {
+            abort_nonblocking = false;
+            preserve_lookahead = true;
+        }
+        void release_outer_owner() noexcept {
+            if (owns_outer_scope && store) {
+                store->set_outer_prefetch_owner(false);
+            }
+            owns_outer_scope = false;
+            store = nullptr;
+        }
         ~PrefetchScopeGuard() {
-            if (store) store->finish_batch(preserve_lookahead);
+            if (!store) return;
+            if (abort_nonblocking) {
+                store->request_cancel_nonblocking();
+            } else {
+                store->finish_batch(preserve_lookahead);
+            }
+            if (owns_outer_scope) {
+                store->set_outer_prefetch_owner(false);
+            }
         }
     };
 
@@ -1289,8 +1373,11 @@ public:
             bool pingpong_ab_split,
             int ma_tokens
         ) -> bool {
-            return this->start_prefetch_for_batch(
+            const bool started = this->start_prefetch_for_batch(
                 h_slot_ids, h_token_ids, h_positions, M, pingpong_ab_split, ma_tokens);
+            // When an outer engine scope (e.g. prompt_logprobs non-blocking abort guard) already
+            // owns batch cleanup, keep ownership solely in the outer guard across layout fallbacks!
+            return started && !this->outer_prefetch_owner_;
         };
         prov.start_prefetch_paired = [this](
             const int32_t* h_slot_ids,
@@ -1301,8 +1388,9 @@ public:
             int ma1_tokens,
             int ma2_tokens
         ) -> bool {
-            return this->start_prefetch_paired(
+            const bool started = this->start_prefetch_paired(
                 h_slot_ids, h_token_ids, h_positions, M1, M2, ma1_tokens, ma2_tokens);
+            return started && !this->outer_prefetch_owner_;
         };
         prov.start_c1_prefetch = [this](ds41::c1_pipe::State& pipe, ds41::engram_dpf::DsparkStreamMailbox* mb) {
             // Snapshot history here, before host truncation or sibling promotion.
@@ -3750,24 +3838,34 @@ private:
     }
 
     // Pass 13 audit P1-8: Fail-closed H2D lifetime fencing helpers.
-    // Never clear `recorded` on sync failure and never mark `recorded=true` on failed event record
-    // without synchronous stream fallback proof!
+    // Track EVENT vs STREAM_ONLY explicitly: if cudaEventRecord fails, the event handle
+    // may still hold completion of an *earlier* transfer, so wait_h2d_event_safe must
+    // skip cudaEventSynchronize(ev) and require a successful cudaStreamSynchronize(last_stream).
+    enum class H2dFenceState : uint8_t {
+        NONE = 0,
+        EVENT = 1,
+        STREAM_ONLY = 2,
+    };
+
     bool wait_h2d_event_safe(
         cudaEvent_t ev,
-        bool& recorded,
+        H2dFenceState& fence_state,
         cudaStream_t& last_stream,
         const char* tag
     ) noexcept {
-        if (!recorded) return true;
+        if (fence_state == H2dFenceState::NONE) return true;
         cudaError_t err = cudaErrorInvalidValue;
-        if (ev != nullptr) {
+        if (fence_state == H2dFenceState::EVENT && ev != nullptr) {
             err = cudaEventSynchronize(ev);
-        }
-        if (err != cudaSuccess && last_stream != nullptr) {
-            const cudaError_t serr = cudaStreamSynchronize(last_stream);
-            if (serr == cudaSuccess) {
-                err = cudaSuccess;
+            if (err != cudaSuccess) {
+                const cudaError_t serr = cudaStreamSynchronize(last_stream);
+                if (serr == cudaSuccess) {
+                    err = cudaSuccess;
+                }
             }
+        } else {
+            // STREAM_ONLY (or missing event): never trust a potentially stale event completion.
+            err = cudaStreamSynchronize(last_stream);
         }
         if (err != cudaSuccess) {
             std::fprintf(stderr,
@@ -3777,42 +3875,52 @@ private:
             // caller on the engine owner thread checks `layer_ok == false` and poisons once safely.
             return false;
         }
-        recorded = false;
+        fence_state = H2dFenceState::NONE;
         last_stream = nullptr;
         return true;
     }
 
     bool record_h2d_event_safe(
         cudaEvent_t ev,
-        bool& recorded,
+        H2dFenceState& fence_state,
         cudaStream_t& last_stream,
         cudaStream_t stream,
         const char* tag
     ) noexcept {
-        if (ev != nullptr) {
-            const cudaError_t err = cudaEventRecord(ev, stream);
-            if (err == cudaSuccess) {
-                recorded = true;
-                last_stream = stream;
-                return true;
-            }
+        if (fence_state == H2dFenceState::STREAM_ONLY && last_stream != stream) {
+            // Unwaited stream-only fence on a different stream: do not overwrite it.
             std::fprintf(stderr,
-                "[ds41_engine] rank=%d WARNING: Engram cudaEventRecord failed (%s): %s; falling back to cudaStreamSynchronize\n",
-                rank_, tag, cudaGetErrorString(err));
-        }
-        const cudaError_t serr = cudaStreamSynchronize(stream);
-        if (serr != cudaSuccess) {
-            recorded = true;
-            last_stream = stream;
-            std::fprintf(stderr,
-                "[ds41_engine] rank=%d FATAL: Engram H2D fallback cudaStreamSynchronize failed (%s): %s\n",
-                rank_, tag, cudaGetErrorString(serr));
+                "[ds41_engine] rank=%d FATAL: Engram H2D record rejected while prior stream-only fence pending (%s)\n",
+                rank_, tag);
             if (world_size_ > 1 && cluster_) cluster_->mark_poisoned();
             return false;
         }
-        recorded = false;
-        last_stream = nullptr;
-        return true;
+        if (ev != nullptr) {
+            const cudaError_t err = cudaEventRecord(ev, stream);
+            if (err == cudaSuccess) {
+                fence_state = H2dFenceState::EVENT;
+                last_stream = stream;
+                return true;
+            }
+            // Never call cudaStreamSynchronize(stream) here: callers inside distributed
+            // forward/split-graph paths must unwind into ForwardStreamDrainGuard so
+            // abort_transport() runs before draining the stream. Mark STREAM_ONLY so
+            // wait_h2d_event_safe will never accept a stale earlier event completion.
+            fence_state = H2dFenceState::STREAM_ONLY;
+            last_stream = stream;
+            std::fprintf(stderr,
+                "[ds41_engine] rank=%d FATAL: Engram cudaEventRecord failed (%s): %s\n",
+                rank_, tag, cudaGetErrorString(err));
+            if (world_size_ > 1 && cluster_) cluster_->mark_poisoned();
+            return false;
+        }
+        fence_state = H2dFenceState::STREAM_ONLY;
+        last_stream = stream;
+        std::fprintf(stderr,
+            "[ds41_engine] rank=%d FATAL: Engram H2D event missing (%s)\n",
+            rank_, tag);
+        if (world_size_ > 1 && cluster_) cluster_->mark_poisoned();
+        return false;
     }
 
     // Pass 18B: Launches armed next-chunk Engram lookahead prefetch immediately after L14 H2D!
@@ -3822,10 +3930,10 @@ private:
     void launch_armed_lookahead_now() noexcept {
         if (!la_armed_ || la_launched_ || la_M_ <= 0 || !pf_thread_started_) return;
         wait_prefetch_idle();
-        batch_slots_ = la_slots_;
-        batch_tokens_ = la_tokens_;
-        batch_positions_ = la_positions_;
-        batch_toks4_ = la_toks4_;
+        batch_slots_.swap(la_slots_);
+        batch_tokens_.swap(la_tokens_);
+        batch_positions_.swap(la_positions_);
+        batch_toks4_.swap(la_toks4_);
         batch_has_tokens_ = true;
         const bool la_any_sparse =
             is_sp_sparse_a2a_eligible(0, la_M_, false) || is_sp_sparse_a2a_eligible(1, la_M_, false);
@@ -3934,7 +4042,7 @@ private:
     // Pinned host buffers & H2D completion events
     PinnedHostBuf<__nv_bfloat16> h_bf16_rows_;
     cudaEvent_t sync_h2d_ev_ = nullptr;
-    bool sync_h2d_ev_recorded_ = false;
+    H2dFenceState sync_h2d_ev_recorded_ = H2dFenceState::NONE;
     cudaStream_t sync_h2d_stream_ = nullptr;
 
     std::array<PinnedHostBuf<__nv_bfloat16>, 2> pf_buf_{};
@@ -3943,7 +4051,7 @@ private:
     size_t d_engram_raw_stage_cap_ = 0u;
     PinnedHostBuf<__nv_bfloat16> pf_fused_buf_;
     std::array<cudaEvent_t, 2> pf_h2d_ev_{};
-    std::array<bool, 2> pf_h2d_ev_recorded_{};
+    std::array<H2dFenceState, 2> pf_h2d_ev_recorded_{H2dFenceState::NONE, H2dFenceState::NONE};
     std::array<cudaStream_t, 2> pf_h2d_stream_{};
 
     // Async parallel background prefetch worker state (2 dedicated threads: L1 & L14!)
@@ -3968,6 +4076,7 @@ private:
     std::condition_variable pf_cv_;
     std::array<std::thread, 2> pf_threads_{};
     bool pf_thread_started_ = false;
+    bool outer_prefetch_owner_ = false;
     bool pf_stopping_ = false;
     std::array<bool, 2> pf_layer_active_{{false, false}};
     bool pf_l1_nvme_submitted_ = false;

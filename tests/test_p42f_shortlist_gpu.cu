@@ -2,7 +2,9 @@
 #include "ds41_dspark_fast_body.cuh"
 #include "ds41_dspark_gumbel_1ag.cuh"
 #include <cassert>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace sl = ds41::gumbel_1ag;
 namespace gt = ds41::gumbel_top8;
@@ -95,6 +97,208 @@ int main() {
     }
     check(cudaGraphExecDestroy(exec));
     check(cudaGraphDestroy(graph));
+
+    // P17F 0-stack refactor: 0-ULP GPU-vs-CPU parity across fast asym, hybrid 48->16,
+    // general fallback (duplicates, w=2/3, non-asym >16), analytical Top-16, conditional_top2,
+    // greedy, empty/single-cand, and tiny-temp overflow guard!
+    {
+        auto* pkt = allocate<gt::RankTop12LseCand>(4);
+        auto* gpu_out = allocate<gt::DsparkTop8Out>(1);
+        auto* prev_out = allocate<int32_t>(1);
+        auto* t_buf = allocate<float>(1);
+        auto* s_buf = allocate<uint64_t>(1);
+        auto* p_buf = allocate<uint64_t>(1);
+
+        auto verify_vs_cpu = [&](int world_size, float temperature, gt::Top8SwitchConfig cfg,
+                                 uint64_t sd, uint64_t ps, int depth_j) {
+            *t_buf = temperature;
+            *s_buf = sd;
+            *p_buf = ps;
+            *prev_out = -999;
+            std::memset(gpu_out, 0, sizeof(gt::DsparkTop8Out));
+            ds41::dspark_p17f::dspark_reduce_asym_top16_lse_pack_p17f_kernel<><<<1, 32, 0, stream>>>(
+                pkt, world_size, s_buf, p_buf, t_buf, nullptr, nullptr, cfg, depth_j,
+                gpu_out, prev_out, 1, 0);
+            check(cudaStreamSynchronize(stream));
+
+            ds41::SampleParams sp{};
+            sp.seed = sd;
+            sp.temperature = temperature;
+            sp.top_p = 1.0f;
+            sp.top_k = 0;
+            const gt::Top16PickResult ref = gt::pick_top16_lse(
+                pkt, world_size, sd, ps + static_cast<uint64_t>(depth_j), sp, cfg,
+                ds41::bverify::SpecVerifyMode::Gumbel, -1.0f, depth_j);
+            gt::DsparkTop8Out exp{};
+            exp.primary_id   = ref.primary_id;
+            exp.fork_alt_id  = ref.fork_alt_id;
+            exp.conf         = -1.0f;
+            exp.p_top1       = static_cast<float>(ref.pi_primary);
+            exp.p_top2       = static_cast<float>(ref.pi_alt);
+            exp.gap_12       = ref.gap_12;
+            exp.switched     = ref.switched;
+            exp.n_cands      = ref.n_cands;
+            exp.pad          = 0u;
+            exp.set_gumbel_posterior(ref.is_gumbel_posterior != 0u);
+            exp.set_bayes_top16(ref.used_bayes != 0u);
+            exp.set_alt_score_gap_f32(static_cast<float>(ref.alt_score_gap));
+            exp.fork2_alt_id = ref.fork2_alt_id;
+            exp.p_top3       = static_cast<float>(ref.pi_alt2);
+            exp.pad2         = 0u;
+            assert(*prev_out == exp.primary_id);
+            if (!exp.is_bayes_top16()) {
+                assert(std::memcmp(gpu_out, &exp, sizeof(gt::DsparkTop8Out)) == 0);
+            } else {
+                // Bayes Top-16 uses FP32 expf/logf/fmaf on GPU vs host libm across the hidden MLP
+                // and softmax, so probabilities can differ by a few ULP while all discrete decisions,
+                // gaps, flags, and GPU Fast=true vs Fast=false specializations remain 0-ULP bit-exact.
+                auto f32_to_ordered = [](float x) {
+                    uint32_t u = 0u;
+                    std::memcpy(&u, &x, sizeof(u));
+                    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+                };
+                auto f32_bits_eq = [](float a, float b) {
+                    uint32_t ua = 0u, ub = 0u;
+                    std::memcpy(&ua, &a, sizeof(ua));
+                    std::memcpy(&ub, &b, sizeof(ub));
+                    return ua == ub;
+                };
+                auto f32_ulp_le = [&](float a, float b, uint32_t max_ulps) {
+                    if (!std::isfinite(a) || !std::isfinite(b)) return false;
+                    const uint32_t oa = f32_to_ordered(a);
+                    const uint32_t ob = f32_to_ordered(b);
+                    return (oa >= ob ? (oa - ob) : (ob - oa)) <= max_ulps;
+                };
+                assert(gpu_out->primary_id == exp.primary_id);
+                assert(gpu_out->fork_alt_id == exp.fork_alt_id);
+                assert(gpu_out->fork2_alt_id == exp.fork2_alt_id);
+                assert(f32_bits_eq(gpu_out->conf, exp.conf));
+                assert(f32_bits_eq(gpu_out->gap_12, exp.gap_12));
+                assert(gpu_out->switched == exp.switched);
+                assert(gpu_out->n_cands == exp.n_cands);
+                assert(gpu_out->pad == exp.pad);
+                assert(gpu_out->pad2 == exp.pad2);
+                assert(gpu_out->is_gumbel_posterior() == exp.is_gumbel_posterior());
+                assert(gpu_out->is_bayes_top16() == exp.is_bayes_top16());
+                assert(f32_bits_eq(gpu_out->alt_score_gap_f32(), exp.alt_score_gap_f32()));
+                assert(f32_ulp_le(gpu_out->p_top1, exp.p_top1, 32u));
+                assert(f32_ulp_le(gpu_out->p_top2, exp.p_top2, 32u));
+                assert(f32_ulp_le(gpu_out->p_top3, exp.p_top3, 32u));
+
+                const gt::DsparkTop8Out fast_true_out = *gpu_out;
+                *prev_out = -999;
+                std::memset(gpu_out, 0, sizeof(gt::DsparkTop8Out));
+                ds41::dspark_p17f::dspark_reduce_asym_top16_lse_pack_p17f_kernel<false, false><<<1, 32, 0, stream>>>(
+                    pkt, world_size, s_buf, p_buf, t_buf, nullptr, nullptr, cfg, depth_j,
+                    gpu_out, prev_out, 1, 0);
+                check(cudaStreamSynchronize(stream));
+                assert(*prev_out == exp.primary_id);
+                assert(std::memcmp(gpu_out, &fast_true_out, sizeof(gt::DsparkTop8Out)) == 0);
+            }
+        };
+
+        auto reset_pkts = [&]() {
+            const float ninf = -static_cast<float>(INFINITY);
+            for (int r = 0; r < 4; ++r) {
+                for (int k = 0; k < gt::kAsymMaxRankCands; ++k) {
+                    pkt[r].v[k] = ninf;
+                    pkt[r].id[k] = -1;
+                }
+                pkt[r].res_lse = -12.5f - float(r);
+                pkt[r].res_max = -13.0f - float(r);
+                pkt[r].res_sum = 1.0f;
+                pkt[r].inv_t_used = 1.0f / 0.7f;
+            }
+        };
+
+        // Case 1: Non-asym full 48-cand pool across 4 ranks (both Bayes + Analytical + CondTop2 + Hybrid + Greedy)
+        reset_pkts();
+        for (int r = 0; r < 4; ++r) {
+            for (int k = 0; k < 12; ++k) {
+                pkt[r].v[k] = 10.0f - 0.15f * float(k) - 0.04f * float(r);
+                pkt[r].id[k] = r * 1000 + k * 7 + 3;
+            }
+        }
+        for (int mode = 0; mode < 5; ++mode) {
+            gt::Top8SwitchConfig cfg{};
+            cfg.enabled = (mode != 4);
+            cfg.bayes_top16 = (mode == 0 || mode == 3);
+            cfg.conditional_top2 = (mode == 2);
+            cfg.hybrid_toprace = (mode == 3);
+            verify_vs_cpu(4, (mode == 4) ? 0.0f : 0.7f, cfg, 12345ULL + mode, 900ULL, mode % 4);
+        }
+
+        // Case 2: Duplicate IDs across ranks + world_size=2 and world_size=3 (exercises 0-stack general gather)
+        reset_pkts();
+        for (int r = 0; r < 3; ++r) {
+            for (int k = 0; k < 8; ++k) {
+                pkt[r].v[k] = 5.0f - 0.2f * float(k) + 0.05f * float(r);
+                pkt[r].id[k] = (k < 3) ? (100 + k) : (r * 100 + k);
+            }
+        }
+        for (int w_sz : {2, 3}) {
+            gt::Top8SwitchConfig cfg{};
+            cfg.enabled = true;
+            cfg.bayes_top16 = true;
+            cfg.hybrid_toprace = true;
+            verify_vs_cpu(w_sz, 0.8f, cfg, 777ULL, 42ULL, 1);
+            cfg.bayes_top16 = false;
+            cfg.hybrid_toprace = false;
+            verify_vs_cpu(w_sz, 0.8f, cfg, 778ULL, 43ULL, 2);
+        }
+
+        // Case 3: Empty (n_valid == 0) and single candidate (n_valid == 1)
+        reset_pkts();
+        verify_vs_cpu(4, 0.7f, gt::Top8SwitchConfig{}, 19ULL, 5ULL, 0);
+        pkt[0].v[0] = 3.25f;
+        pkt[0].id[0] = 42;
+        verify_vs_cpu(4, 0.7f, gt::Top8SwitchConfig{}, 19ULL, 5ULL, 0);
+
+        // Case 4: Tiny-temp overflow guard (both negative & positive overflow stay finite AND match CPU 0-ULP!)
+        for (float base : {-1e4f, 1e4f}) {
+            reset_pkts();
+            for (int k = 0; k < 12; ++k) {
+                pkt[0].v[k] = base - float(k);
+                pkt[0].id[k] = k + 1;
+            }
+            for (int r = 0; r < 4; ++r) pkt[r].res_lse = -static_cast<float>(INFINITY);
+            verify_vs_cpu(4, 1e-38f, gt::Top8SwitchConfig{}, 19ULL, 317ULL, 0);
+            assert(gpu_out[0].primary_id >= 0 && std::isfinite(gpu_out[0].p_top1) &&
+                   std::isfinite(gpu_out[0].p_top2) && std::isfinite(gpu_out[0].gap_12));
+        }
+
+        // Case 5: Subnormal temperature (1e-39f) with all-zero logits + analytical hybrid (NaN race score parity)
+        {
+            reset_pkts();
+            for (int r = 0; r < 4; ++r) {
+                for (int k = 0; k < 12; ++k) {
+                    pkt[r].v[k] = 0.0f;
+                    pkt[r].id[k] = r * 12 + k;
+                }
+                pkt[r].res_lse = -static_cast<float>(INFINITY);
+            }
+            gt::Top8SwitchConfig cfg{};
+            cfg.enabled = true;
+            cfg.bayes_top16 = false;
+            cfg.hybrid_toprace = true;
+            verify_vs_cpu(4, 1e-39f, cfg, 0ULL, 0ULL, 0);
+            // Also verify explicit Fast=false specialization matches CPU 0-ULP!
+            *t_buf = 1e-39f;
+            *s_buf = 0ULL;
+            *p_buf = 0ULL;
+            gt::DsparkTop8Out fast_true_out = *gpu_out;
+            *prev_out = -999;
+            std::memset(gpu_out, 0, sizeof(gt::DsparkTop8Out));
+            ds41::dspark_p17f::dspark_reduce_asym_top16_lse_pack_p17f_kernel<false, false><<<1, 32, 0, stream>>>(
+                pkt, 4, s_buf, p_buf, t_buf, nullptr, nullptr, cfg, 0, gpu_out, prev_out, 1, 0);
+            check(cudaStreamSynchronize(stream));
+            assert(*prev_out == fast_true_out.primary_id);
+            assert(std::memcmp(gpu_out, &fast_true_out, sizeof(gt::DsparkTop8Out)) == 0);
+        }
+
+        for (void* p : std::vector<void*>{pkt, gpu_out, prev_out, t_buf, s_buf, p_buf}) check(cudaFree(p));
+    }
+
     check(cudaStreamDestroy(stream));
     for (void* p : std::vector<void*>{logits,weights,scales,emb,prev,temp,seed,pos,scratch,gathered,packets,out})
         check(cudaFree(p));

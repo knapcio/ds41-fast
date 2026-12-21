@@ -348,7 +348,7 @@ fn unsupported_parameters_are_rejected_by_name() {
         (r#""top_logprobs":2"#, "top_logprobs"),
         (r#""include":["message.output_text.logprobs"]"#, "include"),
         (r#""service_tier":"priority""#, "service_tier"),
-        (r#""text":{"format":{"type":"json_schema","name":"n","schema":{}}}"#, "text.format"),
+        (r#""text":{"format":{"type":"json_schema","name":"n","schema":{"type":"string","pattern":"^[a-z]+$"}}}"#, "text.format"),
         (r#""text":{"verbosity":"low"}"#, "text.verbosity"),
         (r#""stream_options":{"include_obfuscation":true}"#, "stream_options.include_obfuscation"),
         (r#""reasoning":{"effort":"extreme"}"#, "reasoning.effort"),
@@ -572,4 +572,167 @@ fn tool_output_with_system_reminder_preserves_interleaved_thinking() {
     assert!(rendered.ends_with(
         "<｜User｜><tool_result>a.py</tool_result>\n\n<system-reminder>Keep going.</system-reminder><｜Assistant｜><think>"
     ));
+}
+
+#[test]
+fn responses_api_enforces_text_format_json_schema_and_json_object_e2e() {
+    let eng = Arc::new(ffi::LoadedEngine::load(crate::default_lib_path(), 4).unwrap());
+    let driver = crate::EngineDriver::new(Arc::clone(&eng));
+    let tok = BpeTokenizer1214::builtin_fallback();
+    let st = new_store();
+
+    // Default off (DS41_JSON_SCHEMA=0): Stage 1 behavior rejects non-text text.format cleanly
+    {
+        let _off_guard = crate::json_schema::TestJsonSchemaGuard::set(false);
+        let obj_body = r#"{"input":"obj","reasoning":{"effort":"none"},"temperature":0,"max_output_tokens":32,"text":{"format":{"type":"json_object"}}}"#;
+        let mut raw_off = Vec::new();
+        let req_off = format!("POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{obj_body}", obj_body.len());
+        assert!(serve(&driver, &tok, &st, true, req_off, &mut raw_off, &|| false).is_none());
+        let resp_off = String::from_utf8(raw_off).unwrap();
+        assert!(resp_off.starts_with("HTTP/1.1 400 Bad Request"), "default off must reject non-text format: {resp_off}");
+        assert!(resp_off.contains("DS41_JSON_SCHEMA=1"), "error must mention opt-in gate: {resp_off}");
+    }
+    let _on_guard = crate::json_schema::TestJsonSchemaGuard::set(true);
+
+    let body = r#"{
+        "input": "classify",
+        "reasoning": {"effort": "none"},
+        "temperature": 0,
+        "max_output_tokens": 64,
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "verdict",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string", "enum": ["yes", "no"]},
+                        "ok": {"type": "boolean"}
+                    },
+                    "required": ["label", "ok"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    }"#;
+    let mut raw = Vec::new();
+    let req = format!("POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    assert!(serve(&driver, &tok, &st, true, req, &mut raw, &|| false).is_none());
+    let resp_str = String::from_utf8(raw).unwrap();
+    assert!(resp_str.starts_with("HTTP/1.1 200 OK"), "unexpected responses reply: {resp_str}");
+    let json_body = resp_str.split("\r\n\r\n").nth(1).unwrap();
+    let v = parse_json(json_body).unwrap();
+    assert_eq!(text(&v, "status"), "completed");
+    assert_eq!(
+        v.get("text").and_then(|t| t.get("format")).and_then(|f| f.get("type")).and_then(JsonVal::as_str),
+        Some("json_schema")
+    );
+    let out_text = v.get("output").unwrap().as_arr().unwrap()[0]
+        .get("content").unwrap().as_arr().unwrap()[0]
+        .get("text").unwrap().as_str().unwrap();
+    let parsed_out = parse_json(out_text).unwrap_or_else(|e| panic!("output_text must be valid JSON: {out_text:?} ({e})"));
+    assert!(matches!(parsed_out.get("label").and_then(JsonVal::as_str), Some("yes" | "no")));
+    assert!(parsed_out.get("ok").and_then(JsonVal::as_bool).is_some());
+
+    // json_object format works too
+    let obj_body = r#"{"input":"obj","reasoning":{"effort":"none"},"temperature":0,"max_output_tokens":32,"text":{"format":{"type":"json_object"}}}"#;
+    let mut raw_obj = Vec::new();
+    let req_obj = format!("POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{obj_body}", obj_body.len());
+    assert!(serve(&driver, &tok, &st, true, req_obj, &mut raw_obj, &|| false).is_none());
+    let resp_obj = String::from_utf8(raw_obj).unwrap();
+    assert!(resp_obj.starts_with("HTTP/1.1 200 OK"), "unexpected json_object reply: {resp_obj}");
+    let v_obj = parse_json(resp_obj.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let txt_obj = v_obj.get("output").unwrap().as_arr().unwrap()[0]
+        .get("content").unwrap().as_arr().unwrap()[0]
+        .get("text").unwrap().as_str().unwrap();
+    assert!(matches!(parse_json(txt_obj), Ok(JsonVal::Obj(_))), "json_object must yield JSON object: {txt_obj:?}");
+
+    // Streaming SSE with text.format: json_schema (P2-15)
+    let stream_body = r#"{
+        "input": "stream verdict",
+        "stream": true,
+        "reasoning": {"effort": "none"},
+        "temperature": 0,
+        "max_output_tokens": 64,
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "stream_verdict",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"v": {"type": "integer", "enum": [9]}},
+                    "required": ["v"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    }"#;
+    let mut raw_sse = Vec::new();
+    let req_sse = format!("POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{stream_body}", stream_body.len());
+    assert!(serve(&driver, &tok, &st, true, req_sse, &mut raw_sse, &|| false).is_none());
+    let sse_str = String::from_utf8(raw_sse).unwrap();
+    assert!(sse_str.starts_with("HTTP/1.1 200 OK"), "unexpected responses SSE: {sse_str}");
+    let mut delta_acc = String::new();
+    let mut completed_text: Option<String> = None;
+    for line in sse_str.lines() {
+        if let Some(payload) = line.strip_prefix("data: ") {
+            if let Ok(ev) = parse_json(payload) {
+                match ev.get("type").and_then(JsonVal::as_str) {
+                    Some("response.output_text.delta") => {
+                        if let Some(d) = ev.get("delta").and_then(JsonVal::as_str) {
+                            delta_acc.push_str(d);
+                        }
+                    }
+                    Some("response.completed") => {
+                        completed_text = ev
+                            .get("response")
+                            .and_then(|r| r.get("output"))
+                            .and_then(JsonVal::as_arr)
+                            .and_then(|a| a.first())
+                            .and_then(|o| o.get("content"))
+                            .and_then(JsonVal::as_arr)
+                            .and_then(|c| c.first())
+                            .and_then(|c| c.get("text"))
+                            .and_then(JsonVal::as_str)
+                            .map(str::to_string);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let final_txt = completed_text.expect("responses SSE must emit response.completed");
+    assert_eq!(delta_acc, final_txt);
+    let parsed_sse = parse_json(&final_txt).unwrap_or_else(|e| panic!("streamed responses JSON invalid: {final_txt:?} ({e})"));
+    assert_eq!(parsed_sse.get("v").and_then(JsonVal::as_f64), Some(9.0));
+
+    // P2-11: Mandatory tool_choice conflicts with text.format json_object -> HTTP 400
+    let tc_body = r#"{
+        "input": "conflict",
+        "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+        "tool_choice": "required",
+        "text": {"format": {"type": "json_object"}}
+    }"#;
+    let mut raw_tc = Vec::new();
+    let req_tc = format!("POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{tc_body}", tc_body.len());
+    assert!(serve(&driver, &tok, &st, true, req_tc, &mut raw_tc, &|| false).is_none());
+    let tc_resp = String::from_utf8(raw_tc).unwrap();
+    assert!(tc_resp.starts_with("HTTP/1.1 400 Bad Request"), "expected 400 for tool_choice+text.format, got: {tc_resp}");
+    assert!(tc_resp.contains("tool_choice"), "got: {tc_resp}");
+
+    // Streaming Responses preserves `grammar_fault` code on cause=3 without misclassifying as server_error
+    let b_gf = Backend::new(&[("a", 4u8)]);
+    if let Ok(StepBatch::Inline { tokens, len }) = b_gf.runs.lock().unwrap()[0].last_mut().unwrap() {
+        tokens[usize::from(*len) - 1].reserved = 3; // Fault::kGrammar
+    }
+    let st_gf = new_store();
+    let ev_gf = events(&b_gf, &st_gf, r#"{"input":"hi","stream":true}"#);
+    let (name_gf, data_gf) = ev_gf.last().unwrap();
+    let resp_gf = data_gf.get("response").unwrap();
+    assert_eq!(name_gf, "response.failed");
+    assert_eq!(text(resp_gf.get("error").unwrap(), "code"), "grammar_fault");
+    assert!(text(resp_gf.get("error").unwrap(), "message").contains("grammar fault"));
+    assert!(st_gf.history(text(resp_gf, "id")).is_none());
 }

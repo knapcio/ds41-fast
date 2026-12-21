@@ -30,6 +30,13 @@ struct FaultSink {
     // Number of the forward that wrote the bad latent, 0 = never. A word counts only if it is newer
     // than the last reset of the slot, so a late kernel cannot blame the slot's next user.
     uint32_t slot_fault[kMaxSlots];
+    // Earliest token position of a bad KV latent recorded for this slot (UINT32_MAX = none).
+    // Prevents an unreachable speculative KV fault on row r+1 from poisoning a completed row r.
+    uint32_t slot_fault_pos[kMaxSlots];
+    // Host-mirrored last-cleared generation per slot (read by replay-safe Segment-C pack kernel).
+    uint32_t slot_cleared[kMaxSlots];
+    // Current forward generation written by host before launch (read by captured CUDA graphs).
+    uint32_t current_fault_seq;
     uint32_t head_row;   // kernel row + 1 of the last report, 0 = none
     uint32_t router_row; // same
 };

@@ -45,12 +45,221 @@ static __global__ void rt_prefill_slice_page_sum_kernel(
     atomicAdd(out, acc);
 }
 
+bool Ds41Tp4Runtime::sp_prefill_eligible_for_rows(int rows) const noexcept {
+    const char* sp_e = std::getenv("DS41_SP_PREFILL");
+    const bool sp_env_on = (!sp_e || sp_e[0] == '\0') ? true : (std::atoi(sp_e) != 0);
+    const int sp_min_m = (env_batch_invariant_exact() > 0)
+        ? std::max(1025, env_sp_min_m())
+        : env_sp_min_m();
+    return sp_env_on && comm_.sp_prefill_enabled &&
+           weights_ != nullptr && weights_->world_size() == kWorldSize &&
+           static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
+           static_cast<bool>(comm_.allgather_bytes) &&
+           rows >= sp_min_m;
+}
+
+bool Ds41Tp4Runtime::pp_transport_eligible() const noexcept {
+    return weights_ != nullptr && weights_->world_size() == kWorldSize &&
+           comm_stream_ != nullptr && env_sp_wo_a2a() &&
+           static_cast<bool>(comm_.alltoall_bytes) &&
+           static_cast<bool>(comm_.allgather_bytes) &&
+           static_cast<bool>(comm_.reducescatter_f32_to_bf16);
+}
+
 bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
     // The queued C1 pipeline keeps a draft in flight across forwards; it is off by default.
-    return initialized_ && weights_ != nullptr && weights_->world_size() == kWorldSize &&
-           cfg_.start_layer == 0 && cfg_.end_layer == kNumLayers && h_c1_ == nullptr && op_prof_ == nullptr &&
-           d_h4_b_ != nullptr && rows <= cfg_.max_batch_tokens && env_prefill_mhc_skip_h4b() &&
-           ds41::prefill_slice::parking_fits(rows, cfg_.max_batch_tokens);
+    if (!initialized_ || weights_ == nullptr || weights_->world_size() != kWorldSize ||
+        cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers || h_c1_ != nullptr || op_prof_ != nullptr ||
+        d_h4_b_ == nullptr || rows > cfg_.max_batch_tokens || !env_prefill_mhc_skip_h4b() ||
+        !sp_prefill_eligible_for_rows(rows) ||
+        !ds41::prefill_slice::parking_fits(rows, cfg_.max_batch_tokens)) {
+        return false;
+    }
+    // If ping-pong can be selected for `rows`, require rank-uniform skip_h4b eligibility so
+    // adaptive/deadline encoder cuts are never sent on chunks that ping-pong cannot suspend.
+    if (pp_transport_eligible() && rows >= pingpong_min_rows()) {
+        auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
+        if (pp_cfg.requested_mode != ds41::pingpong::PingPongMode::kSingleBatch) {
+            pp_cfg.total_tokens = rows;
+            pp_cfg.world_size = kWorldSize;
+            pp_cfg.sp_active = true;
+            pp_cfg.worst_rank_free_mib = pp_cfg.hard_ram_floor_mib + (1ULL << 20);
+            const auto pp_sel = ds41::pingpong::select_pingpong_mode(pp_cfg);
+            if (pp_sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch && pp_sel.split.valid) {
+                if (!ds41::prefill_slice::pp_encoder_cuts_supported(
+                        env_prefill_mhc_p13e(), env_prefill_mhc64(), env_prefill_mhc_skip_h4b(),
+                        d_sub_out_band_bf16_ != nullptr,
+                        pp_sel.split.a_tokens, pp_sel.split.b_tokens)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() const noexcept {
+    ds41::prefill_slice::ExecCapabilities caps{};
+    caps.mhc_skip_h4b              = env_prefill_mhc_skip_h4b();
+    caps.mhc_p13e                  = env_prefill_mhc_p13e();
+    caps.mhc64                     = env_prefill_mhc64();
+    const auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
+    caps.pp_requested_mode         = static_cast<int32_t>(pp_cfg.requested_mode);
+    caps.pp_hybrid_16k_w1w3        = pp_cfg.hybrid_16k_w1w3;
+    caps.pp_h16_asym_split         = pp_cfg.h16_asym_split;
+    caps.pp_min_tokens             = pp_cfg.min_pingpong_tokens;
+    caps.pp_auto_min_tokens        = pp_cfg.auto_min_pingpong_tokens;
+    caps.pp_effective_min_rows     = pingpong_min_rows();
+    caps.pp_hybrid_16k_min_m       = pp_cfg.hybrid_16k_min_tokens;
+    caps.pp_h16_ma_tokens          = pp_cfg.h16_ma_tokens;
+    caps.pp_m1_staged_p24a         = env_flag_with_alias("DS41_PP_M1_STAGED_P24A", nullptr, false);
+    if (const char* eb = std::getenv("DS41_PP_M1_BANDS"); eb && eb[0] != '\0') {
+        const int v = std::atoi(eb);
+        if (v == 2 || v == 4 || v == 5 || v == 10) caps.pp_m1_bands_override = v;
+    }
+    caps.w2_direct_mr_tx           = ds41::prefill_p16b::env_w2_direct_mr_tx();
+    caps.w2_direct_mr_bands        = ds41::prefill_p16b::env_w2_direct_mr_bands();
+    caps.h16_w2_bands              = ds41::prefill_p16b::env_h16_w2_bands();
+    caps.h16_unified_w2            = ds41::prefill_p16b::env_h16_unified_w2();
+    caps.w2_dual_mb                = ds41::prefill_dual_mb::enabled();
+    caps.w2_dual_mb_p24a           = ds41::prefill_dual_mb::p24a_enabled();
+    caps.w2_direct_mr_cdfp16       = ds41::prefill_p16l::env_w2_direct_mr_cdfp16();
+    caps.w2_p24a                   = ds41::prefill_p24a::env_w2_p24a_enabled();
+    const char* sp_e               = std::getenv("DS41_SP_PREFILL");
+    caps.sp_prefill_env            = (!sp_e || sp_e[0] == '\0') ? true : (std::atoi(sp_e) != 0);
+    const char* sp_w2_e            = std::getenv("DS41_SP_W2_OVERLAP");
+    caps.sp_w2_overlap             = (!sp_w2_e || sp_w2_e[0] == '\0') ? true : (std::atoi(sp_w2_e) != 0);
+    caps.prefill_opt               = env_prefill_opt_enabled();
+    caps.prefill_w2_p13e           = env_prefill_w2_p13e();
+    caps.prefill_w2_l2pin          = env_prefill_w2_l2pin();
+    caps.prefill_mhc_direct_moe_ag = env_prefill_mhc_direct_moe_ag();
+    caps.enc_cqsp64                = env_enc_cqsp64();
+    caps.longctx_opt               = env_longctx_opt();
+    caps.longctx_shared_idx        = env_longctx_shared_idx();
+    caps.strided_enc_indexer_mode  = env_strided_enc_indexer_mode();
+    caps.strided_enc_indexer_min_clen = env_strided_enc_indexer_min_clen();
+    caps.ced_cyclic4_sp            = ds41::cyclic4_ced::env_ced_cyclic4_sp();
+    caps.ced_c4_fused_idx_ag       = ds41::cyclic4_ced::env_ced_c4_fused_idx_ag();
+    caps.ced_c4_cont_min_m         = ds41::cyclic4_ced::env_ced_c4_cont_min_m();
+    caps.ced_c4_exit_layer         = ds41::cyclic4_ced::env_ced_c4_exit_layer();
+    caps.raw_sp_min_m              = env_sp_min_m();
+    caps.ced_w2_stream_p18b        = ds41::ced_w2_p18b::env_ced_w2_stream_p18b();
+    caps.ced_w2_stream_min_m       = ds41::ced_w2_p18b::env_ced_w2_stream_min_m();
+    caps.ced_w2_stream_max_m       = ds41::ced_w2_p18b::env_ced_w2_stream_max_m();
+    caps.decode_moe_opt            = env_decode_moe_opt();
+    caps.tc_decode_gemv            = env_tc_decode_gemv();
+    caps.local_pair_kv_any_m       = ds41::prefill_cqsp64::env_local_pair_kv_any_m();
+    caps.dec_cqsp64                = ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
+    caps.l39_prefill_tail_trim     = env_l39_prefill_tail_trim();
+    caps.ttft_lpt                  = env_flag_default_on("DS41_TTFT_LPT");
+    caps.ttft_lpt_pair             = ds41::c1::opt_in(std::getenv("DS41_TTFT_LPT_PAIR"));
+    caps.wormhole_low_m            = env_wormhole_low_m();
+    caps.decode_fused              = env_decode_fused();
+    caps.prefill_attn_opt          = env_prefill_attn_opt();
+    caps.graph_ring_argmax         = env_graph_ring_argmax();
+    caps.defer_dspark_seed         = defer_dspark_seed_enabled();
+    caps.dspark_mtp2_demand_prune  = env_dspark_mtp2_demand_prune();
+    caps.dspark_mk_shortlist_1ag   = ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag();
+    caps.cqsp64_all_chunks          = ds41::prefill_cqsp64::env_cqsp64_all_chunks();
+    caps.dspark_direct_mr           = ds41::dspark_diet_p20a::env_dspark_direct_mr();
+    caps.graph_engram_split         = graph_engram_split_enabled();
+    caps.dspark_dense_fp4           = ds41::dspark_diet_p20a::env_dspark_dense_fp4();
+    caps.dspark_fast_p17f           = ds41::dspark_p17f::env_dspark_fast_p17f();
+    caps.cuda_graph                 = cuda_graph_enabled();
+    caps.dspark_graph               = env_dspark_graph();
+    caps.dspark_ring_graph          = env_dspark_ring_graph();
+    caps.dspark_int8_head           = env_dspark_int8_head();
+    caps.cert_split_nibble          = env_cert_split_nibble();
+    caps.decode_moe_lpt_mode        = static_cast<int32_t>(ds41::decode_moe_lpt::decode_moe_lpt_env_mode());
+    caps.prefill_moe_tma_w2_mode    = static_cast<int32_t>(ds41::prefill_moe_tma::env_moe_tma_w2_mode());
+    caps.early_work_collective_mask = static_cast<int32_t>(
+        early_mask_ & static_cast<unsigned>(ds41::early_work::kEngramL14 | ds41::early_work::kDsparkSeed));
+    const float base_scale = env_dspark_base_scale();
+    const float mk_scale   = env_dspark_mk_scale();
+    std::memcpy(&caps.dspark_base_scale_bits, &base_scale, sizeof(caps.dspark_base_scale_bits));
+    std::memcpy(&caps.dspark_mk_scale_bits, &mk_scale, sizeof(caps.dspark_mk_scale_bits));
+    return caps;
+}
+
+double Ds41Tp4Runtime::consume_prefill_resume_ms() noexcept {
+    double total = std::exchange(prefill_resume_ms_, 0.0);
+    if (prefill_restore_timing_pending_) {
+        prefill_restore_timing_pending_ = false;
+        if (ev_slice_restore_start_ != nullptr && ev_slice_restore_end_ != nullptr &&
+            cudaEventQuery(ev_slice_restore_end_) == cudaSuccess) {
+            float restore_gpu_ms = 0.0f;
+            if (cudaEventElapsedTime(&restore_gpu_ms, ev_slice_restore_start_, ev_slice_restore_end_) == cudaSuccess &&
+                restore_gpu_ms > 0.0f) {
+                total += static_cast<double>(restore_gpu_ms);
+            }
+        }
+    }
+    return total;
+}
+
+bool Ds41Tp4Runtime::prefill_slice_events_ready() const noexcept {
+    return ev_slice_join_comm_ != nullptr &&
+           ev_slice_join_mhc_ != nullptr &&
+           ev_slice_park_start_ != nullptr &&
+           ev_slice_park_end_ != nullptr &&
+           ev_slice_restore_start_ != nullptr &&
+           ev_slice_restore_end_ != nullptr;
+}
+
+void Ds41Tp4Runtime::destroy_prefill_slice_events(bool preserve_gpu_bufs) noexcept {
+    auto destroy_ev = [preserve_gpu_bufs](cudaEvent_t& ev) noexcept {
+        if (ev != nullptr) {
+            if (!preserve_gpu_bufs) (void)cudaEventDestroy(ev);
+            ev = nullptr;
+        }
+    };
+    destroy_ev(ev_slice_join_comm_);
+    destroy_ev(ev_slice_join_mhc_);
+    destroy_ev(ev_slice_park_start_);
+    destroy_ev(ev_slice_park_end_);
+    destroy_ev(ev_slice_restore_start_);
+    destroy_ev(ev_slice_restore_end_);
+    prefill_restore_timing_pending_ = false;
+}
+
+bool Ds41Tp4Runtime::ensure_prefill_slice_events(std::string* err_out) {
+    auto ensure_ev = [&](cudaEvent_t& ev, unsigned int flags, const char* tag) -> bool {
+        if (ev != nullptr) return true;
+        return check_cuda(
+            flags == 0u ? cudaEventCreate(&ev) : cudaEventCreateWithFlags(&ev, flags),
+            tag, err_out);
+    };
+    if (ensure_ev(ev_slice_join_comm_,     cudaEventDisableTiming, "ev_slice_join_comm") &&
+        ensure_ev(ev_slice_join_mhc_,      cudaEventDisableTiming, "ev_slice_join_mhc") &&
+        ensure_ev(ev_slice_park_start_,    0u,                     "ev_slice_park_start") &&
+        ensure_ev(ev_slice_park_end_,      0u,                     "ev_slice_park_end") &&
+        ensure_ev(ev_slice_restore_start_, 0u,                     "ev_slice_restore_start") &&
+        ensure_ev(ev_slice_restore_end_,   0u,                     "ev_slice_restore_end")) {
+        return true;
+    }
+    destroy_prefill_slice_events();
+    return false;
+}
+
+bool Ds41Tp4Runtime::prefill_join_streams_to_main(std::string* err_out) {
+    if (aux_stream_drain_failed_ && !rejoin_aux_stream_checked(err_out, "prefill_join_streams_to_main")) {
+        return false;
+    }
+    auto join = [&](cudaStream_t s, cudaEvent_t ev, const char* tag) -> bool {
+        if (s == nullptr) return true;
+        if (ev == nullptr) {
+            return check_cuda(cudaStreamSynchronize(s), tag, err_out);
+        }
+        return check_cuda(cudaEventRecord(ev, s), tag, err_out) &&
+               check_cuda(cudaStreamWaitEvent(stream_, ev, 0), tag, err_out);
+    };
+    if (!join(comm_stream_, ev_slice_join_comm_, "join comm prefill slice") ||
+        !join(s_aux_,       ev_aux_idle_,        "join aux prefill slice") ||
+        !join(s_mhc_,       ev_slice_join_mhc_,  "join mhc prefill slice")) {
+        return false;
+    }
+    aux_stream_used_ = false;
+    return true;
 }
 
 bool Ds41Tp4Runtime::prefill_drain_streams(std::string* err_out) {
@@ -73,10 +282,13 @@ void Ds41Tp4Runtime::append_prefill_common_live(int M, std::vector<PrefillLiveRe
     }
     live.push_back({d_comp_topk_, m * kIndexTopK * sizeof(int32_t), d_comp_topk_, kIndexTopK * sizeof(int32_t)});
     if (d_cqsp64_topk_phys_ != nullptr) {
-        // Both halves of a ping-pong chunk round up separately: at most one extra row. Decode batches
-        // resolve pages into d_topk_phys_, never here (that path needs more than 128 rows).
+        // Both halves of a ping-pong chunk round up separately: at most one extra row. Interleaved
+        // verify batches with M > 128 (e.g. 16 decoders at K=8 -> 144 rows, bounded by kForeignRows)
+        // also resolve into d_cqsp64_topk_phys_, so park its overlapping prefix like other shared
+        // row buffers.
         const size_t rows = std::min(static_cast<size_t>(cqsp64_topk_phys_cap_), (m + 3u) / 4u + 1u);
-        live.push_back({d_cqsp64_topk_phys_, rows * kIndexTopK * sizeof(int32_t), d_cqsp64_topk_phys_, 0u});
+        live.push_back({d_cqsp64_topk_phys_, rows * ds41::prefill_slice::kCqsp64TopkPhysRowBytes,
+                        d_cqsp64_topk_phys_, ds41::prefill_slice::kCqsp64TopkPhysRowBytes});
     }
     if (inline_win_p0_ < 0) {
         live.push_back({d_batch_win_prev_, m * kSwaWindow * sizeof(int32_t), d_batch_win_prev_, kSwaWindow * sizeof(int32_t)});
@@ -85,54 +297,88 @@ void Ds41Tp4Runtime::append_prefill_common_live(int M, std::vector<PrefillLiveRe
 
 // Test only: whatever the chunk reads after a resume must have been parked. Self-resetting counters
 // keep their idle value and are left alone; integer work lists become zero, never a wild index.
-void Ds41Tp4Runtime::poison_prefill_dead_scratch(int M) noexcept {
+bool Ds41Tp4Runtime::poison_prefill_dead_scratch(int M, std::string* err_out) noexcept {
     const size_t m = static_cast<size_t>(M), h = kHiddenSize;
     const size_t hl = static_cast<size_t>(kNumHeads / kWorldSize) * kHeadDim;
-    auto junk = [&](void* p, size_t bytes) { if (p) (void)cudaMemsetAsync(p, 0x7F, bytes, stream_); };
-    auto zero = [&](void* p, size_t bytes) { if (p) (void)cudaMemsetAsync(p, 0, bytes, stream_); };
-    junk(d_h4_a_, m * kHcMult * h * 2u);
-    junk(d_h4_b_, static_cast<size_t>(ds41::prefill_slice::kReservedRows) * kHcMult * h * 2u);
-    junk(d_pre_mix_a_, m * kHcMult * 4u);
-    junk(d_pre_mix_b_, m * kHcMult * 4u);
-    junk(d_hc_mixes_, m * 24u * 4u);
-    junk(d_hc_post_, m * kHcMult * 4u);
-    junk(d_hc_comb_, m * 16u * 4u);
-    junk(d_mhc_rsqrt_, m * 4u);
-    junk(d_mhc_rsqrt_b_, m * 4u);
-    junk(d_x_norm_, m * h * 2u);
-    junk(d_sub_out_, m * h * 4u);
-    junk(d_sub_out_bf16_, m / 4u * h * 2u);
-    junk(d_sub_out_band_bf16_, m / 4u * h * 2u);
-    junk(d_act_fp8_, m * 8192u);
-    junk(d_act_scale_, m * 256u);
-    junk(d_qr_, m * kQLoraRank * 2u);
-    junk(d_q_local_, m * hl * 2u);
-    junk(d_kv_win_cur_, m * kHeadDim * 2u);
-    junk(d_o_local_, m * hl * 2u);
-    junk(d_comp_ckv_, m * kHeadDim * 4u);
-    junk(d_comp_cscore_, m * kHeadDim * 4u);
-    junk(d_comp_latent_, m * kHeadDim * 2u);
-    junk(d_iq_, m * kIndexHeads * kIndexHeadDim * 2u);
-    junk(d_iw_, m * kIndexHeads * 4u);
-    junk(d_router_raw_, m * kNumRoutedExperts * 4u);
-    junk(d_router_rw_, m * kTopK * 4u);
-    junk(d_pair_rw_, m * kTopK * 4u);
-    junk(d_shared_out_, m * h * 4u);
-    junk(d_hc_fn_hilo_scratch_, d_hc_fn_hilo_scratch_ ? size_t(24) * kHcMult * h * 2u : 0u);
-    zero(d_comp_topk_, m * kIndexTopK * 4u);
-    zero(d_comp_topk_n_, m * 4u);
-    zero(d_router_eids_, m * kTopK * 4u);
-    zero(d_slot_ids_, m * 4u);
-    zero(d_token_ids_, m * 4u);
-    zero(d_positions_, m * 4u);
+    const size_t sub_sp_rows = std::min((m + 3u) / 4u + 1u, static_cast<size_t>((cfg_.max_batch_tokens + 3) / 4));
+    auto junk = [&](void* p, size_t bytes) -> bool {
+        if (!p || bytes == 0u) return true;
+        return check_cuda(cudaMemsetAsync(p, 0x7F, bytes, stream_), "poison prefill scratch", err_out);
+    };
+    auto zero = [&](void* p, size_t bytes) -> bool {
+        if (!p || bytes == 0u) return true;
+        return check_cuda(cudaMemsetAsync(p, 0, bytes, stream_), "zero prefill scratch", err_out);
+    };
+    return junk(d_h4_a_, m * kHcMult * h * 2u) &&
+           junk(d_h4_b_, static_cast<size_t>(ds41::prefill_slice::kReservedRows) * kHcMult * h * 2u) &&
+           junk(d_pre_mix_a_, m * kHcMult * 4u) &&
+           junk(d_pre_mix_b_, m * kHcMult * 4u) &&
+           junk(d_hc_mixes_, m * 24u * 4u) &&
+           junk(d_hc_post_, m * kHcMult * 4u) &&
+           junk(d_hc_comb_, m * 16u * 4u) &&
+           junk(d_mhc_rsqrt_, m * 4u) &&
+           junk(d_mhc_rsqrt_b_, m * 4u) &&
+           junk(d_x_norm_, m * h * 2u) &&
+           junk(d_sub_out_, m * h * 4u) &&
+           junk(d_sub_out_bf16_, sub_sp_rows * h * 2u) &&
+           junk(d_sub_out_band_bf16_, sub_sp_rows * h * 2u) &&
+           junk(d_act_fp8_, m * 8192u) &&
+           junk(d_act_scale_, m * 256u) &&
+           junk(d_qr_, m * kQLoraRank * 2u) &&
+           junk(d_q_local_, m * hl * 2u) &&
+           junk(d_kv_win_cur_, m * kHeadDim * 2u) &&
+           junk(d_o_local_, m * hl * 2u) &&
+           junk(d_comp_ckv_, m * kHeadDim * 4u) &&
+           junk(d_comp_cscore_, m * kHeadDim * 4u) &&
+           junk(d_comp_latent_, m * kHeadDim * 2u) &&
+           junk(d_iq_, m * kIndexHeads * kIndexHeadDim * 2u) &&
+           junk(d_iw_, m * kIndexHeads * 4u) &&
+           junk(d_router_raw_, m * kNumRoutedExperts * 4u) &&
+           junk(d_router_rw_, m * kTopK * 4u) &&
+           junk(d_pair_rw_, m * kTopK * 4u) &&
+           junk(d_shared_out_, m * h * 4u) &&
+           junk(d_hc_fn_hilo_scratch_, d_hc_fn_hilo_scratch_ ? size_t(24) * kHcMult * h * 2u : 0u) &&
+           zero(d_comp_topk_, m * kIndexTopK * 4u) &&
+           zero(d_comp_topk_n_, m * 4u) &&
+           zero(d_router_eids_, m * kTopK * 4u) &&
+           zero(d_slot_ids_, m * 4u) &&
+           zero(d_token_ids_, m * 4u) &&
+           zero(d_positions_, m * 4u);
 }
 
 bool Ds41Tp4Runtime::prefill_slice_point(
     int layer, int M, const std::vector<PrefillLiveRegion>& live, std::string* err_out
 ) {
     namespace ps = ds41::prefill_slice;
-    if (!prefill_drain_streams(err_out)) return false;
-    const auto t_drained = std::chrono::steady_clock::now();
+    // Conservative boundary retirement: if any post-submission CUDA or transport call fails
+    // before the slice boundary completes, synchronize all four streams and retire Direct-MR CQEs
+    // so no prefill work remains in flight during error teardown.
+    struct SliceFailDrainGuard {
+        Ds41Tp4Runtime* rt = nullptr;
+        bool armed = true;
+        ~SliceFailDrainGuard() noexcept {
+            if (!armed || rt == nullptr) return;
+            rt->aux_stream_used_ = false;
+            rt->prefill_restore_timing_pending_ = false;
+            rt->prefill_parked_ = false;
+            // Poison ring and close control sockets BEFORE synchronizing GPU streams on genuine
+            // failures so any active ring wait or Direct-MR receive kernel unblocks immediately.
+            // Skip transport poisoning during intentional abandonment of an already-parked,
+            // synchronized slice (e.g. healthy engine shutdown), while retaining checked fences!
+            if (!rt->prefill_slice_abandoning_) {
+                if (rt->comm_.abort_transport) rt->comm_.abort_transport();
+                else if (rt->comm_.poison_ring) rt->comm_.poison_ring();
+            }
+            for (cudaStream_t s : {rt->stream_, rt->comm_stream_, rt->s_aux_, rt->s_mhc_}) {
+                if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
+                    rt->mark_teardown_quarantined();
+                }
+            }
+            if (!rt->prefill_slice_abandoning_ && rt->comm_.check_fault) (void)rt->comm_.check_fault();
+        }
+    } fail_guard{this, true};
+    if (!ensure_prefill_slice_events(err_out)) return false;
+    if (!prefill_join_streams_to_main(err_out)) return false;
 
     const bool verify = (prefill_slice_test_ & ps::kTestChecksum) != 0;
     const bool poison = (prefill_slice_test_ & ps::kTestPoison) != 0;
@@ -163,7 +409,8 @@ bool Ds41Tp4Runtime::prefill_slice_point(
         sum = 0ULL;
         if (!d_slice_sum_ && !check_cuda(cudaMalloc(&d_slice_sum_, sizeof(*d_slice_sum_)), "slice checksum", err_out))
             return false;
-        (void)cudaMemsetAsync(d_slice_sum_, 0, sizeof(*d_slice_sum_), stream_);
+        if (!check_cuda(cudaMemsetAsync(d_slice_sum_, 0, sizeof(*d_slice_sum_), stream_), "zero slice checksum", err_out))
+            return false;
         uint64_t salt = 1u;
         for (const auto& r : live) {
             rt_prefill_slice_sum_kernel<<<96, 256, 0, stream_>>>(
@@ -175,8 +422,34 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     };
     unsigned long long before = 0ULL, after = 0ULL;
     if (verify && !checksum(before)) return false;
-    // The copies must be complete before decode launches on the aux and side streams.
-    if (!copy_overlap(true) || !check_cuda(cudaStreamSynchronize(stream_), "sync prefill slice", err_out)) return false;
+    // All prefill streams are event-joined onto stream_; queue the parking D2D copies directly
+    // behind the join so one host sync drains the joined streams and completes parking before
+    // decode launches on the main, aux, comm, or mHC streams.
+    const bool time_park = (ev_slice_park_start_ != nullptr && ev_slice_park_end_ != nullptr);
+    if (time_park && !check_cuda(cudaEventRecord(ev_slice_park_start_, stream_), "record park start", err_out)) {
+        return false;
+    }
+    if (!copy_overlap(true)) return false;
+    if (time_park && !check_cuda(cudaEventRecord(ev_slice_park_end_, stream_), "record park end", err_out)) {
+        return false;
+    }
+    if (!check_cuda(cudaStreamSynchronize(stream_), "sync prefill slice", err_out)) return false;
+    const auto t_post_sync = std::chrono::steady_clock::now();
+    // stream_ and comm_stream_ are already completed via event join + sync above; still drain
+    // outstanding Direct-MR NIC send CQEs and check ring faults before yielding.
+    const bool fault_ok = comm_.check_fault_joined
+        ? comm_.check_fault_joined(stream_, comm_stream_)
+        : (!comm_.check_fault || comm_.check_fault());
+    if (!fault_ok) {
+        if (err_out) *err_out = "TP4 comm/ring fault detected at a prefill slice boundary";
+        return false;
+    }
+    float save_gpu_ms = 0.0f;
+    if (time_park && !check_cuda(
+            cudaEventElapsedTime(&save_gpu_ms, ev_slice_park_start_, ev_slice_park_end_),
+            "elapsed park copy", err_out)) {
+        return false;
+    }
 
     // Members that other work overwrites and the remaining encoder layers read.
     const int   s_inline_p0    = inline_win_p0_;
@@ -197,9 +470,16 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     reset_w2_l2_pin_limit();
 
     prefill_parked_ = true;
-    const double park_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_drained).count();
-    const bool go = prefill_slice_yield_(layer);
-    const auto t_resumed = std::chrono::steady_clock::now();
+    const double park_post_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_post_sync).count();
+    // Publish save overhead BEFORE yielding so the caller charges it to the slice that just ran.
+    prefill_save_ms_ = std::max(0.0, static_cast<double>(save_gpu_ms)) + park_post_ms;
+    bool go = false;
+    {
+        // Suspend frozen TLS env overrides while this coroutine yields its OS thread.
+        TcDecodeGemvSuspendGuard suspend_env_guard;
+        go = prefill_slice_yield_(layer);
+    }
     prefill_parked_ = false;
 
     inline_win_p0_             = s_inline_p0;
@@ -217,7 +497,8 @@ bool Ds41Tp4Runtime::prefill_slice_point(
         return false;
     }
     // Same preamble as a fresh forward_tokens(): commit the window rows that the last decode step
-    // deferred before this chunk reuses the taps and scratch they are read from.
+    // deferred before this chunk reuses the taps and scratch they are read from (excluded from park_ms).
+    InflightDsparkWinGuard inflight_win_guard{this, true};
     if (has_pending_dspark_seed() && !flush_pending_dspark_seed(err_out)) return false;
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
         if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
@@ -226,14 +507,26 @@ bool Ds41Tp4Runtime::prefill_slice_point(
         }
         hfd_upd_pending_ = false;
     }
+    // Keep the full 4-stream resume drain intact before restoring parked prefill state.
+    const auto t_resume_drain0 = std::chrono::steady_clock::now();
     if (!prefill_drain_streams(err_out)) return false;
+    inflight_win_guard.retire_synced();
+    const double resume_drain_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_resume_drain0).count();
     // The KV source writer chooses its wire format from these two flags.
     if (kv_pool_.has_any_spec_snapshot() != s_snapshot || kv_pool_.has_active_fork() != s_fork) {
         if (err_out) *err_out = "speculative KV state changed across a prefill slice";
         return false;
     }
-    if (poison) poison_prefill_dead_scratch(M);
+    if (poison && !poison_prefill_dead_scratch(M, err_out)) return false;
+    const bool time_restore = (ev_slice_restore_start_ != nullptr && ev_slice_restore_end_ != nullptr);
+    if (time_restore && !check_cuda(cudaEventRecord(ev_slice_restore_start_, stream_), "record restore start", err_out)) {
+        return false;
+    }
     if (!copy_overlap(false)) return false;
+    if (time_restore && !check_cuda(cudaEventRecord(ev_slice_restore_end_, stream_), "record restore end", err_out)) {
+        return false;
+    }
     if (verify) {
         if (!checksum(after)) return false;
         if (before != after) {
@@ -242,9 +535,13 @@ bool Ds41Tp4Runtime::prefill_slice_point(
         }
     }
     if (s_l2_pin > 0u) ensure_w2_l2_pin_limit(s_l2_pin); // cache hint only
-    prefill_park_ms_ = park_ms +
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_resumed).count();
-    return check_cuda(cudaGetLastError(), "prefill_slice_point", err_out);
+    // Resume drain + async restore GPU copy time are collected without an extra sync by
+    // consume_prefill_resume_ms() once the resumed slice reaches its next cut or finishes.
+    prefill_resume_ms_ = resume_drain_ms;
+    prefill_restore_timing_pending_ = time_restore;
+    if (!check_cuda(cudaGetLastError(), "prefill_slice_point", err_out)) return false;
+    fail_guard.armed = false;
+    return true;
 }
 
 bool Ds41Tp4Runtime::slot_state_digest(int slot, bool final_chunk, uint64_t out[3], std::string* err_out) {

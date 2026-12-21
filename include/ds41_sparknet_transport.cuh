@@ -372,6 +372,23 @@ public:
         }
     }
 
+    // Fatal GPU-fault teardown: deactivate and retain mesh_ MR/QP over the retained
+    // ring slab while still freeing host-only control/collective state.
+    void abandon_mesh_on_gpu_fault() noexcept {
+        active_.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(host_mu_);
+        ring_mesh_.reset();
+        mesh_ = nullptr;
+        if (host_ctx_) {
+            roce_destroy(host_ctx_);
+            host_ctx_ = nullptr;
+        }
+        if (host_region_) {
+            std::free(host_region_);
+            host_region_ = nullptr;
+        }
+    }
+
     bool active() const noexcept { return active_.load(std::memory_order_acquire); }
     bool healthy() const noexcept {
         if (!active_.load(std::memory_order_acquire) || !mesh_ || !host_ctx_) return false;
@@ -385,6 +402,9 @@ public:
             return false;
         }
         return true;
+    }
+    bool host_healthy() const noexcept {
+        return active_.load(std::memory_order_acquire) && host_ctx_ != nullptr && !roce_failed(host_ctx_);
     }
     bool ctrl_ready() const noexcept {
         return active_.load(std::memory_order_acquire) && mesh_ != nullptr && !roce_mesh_failed(mesh_);
@@ -420,11 +440,16 @@ public:
     // Host-Side Collectives (isolated host_ctx_, thread-safe via host_mu_)
     // ========================================================================
 
-    bool host_allgather_bytes(const void* local_in, void* out_all, size_t bytes_per_rank) {
+    bool host_allgather_bytes(
+        const void* local_in,
+        void* out_all,
+        size_t bytes_per_rank,
+        bool allow_mesh_fault = false
+    ) {
         if (bytes_per_rank == 0u) return true;
         if (!local_in || !out_all) return false;
         std::lock_guard<std::mutex> lk(host_mu_);
-        if (!healthy()) return false;
+        if (!(allow_mesh_fault ? host_healthy() : healthy())) return false;
         auto* dst = static_cast<uint8_t*>(out_all);
         std::memcpy(dst + static_cast<size_t>(cfg_.rank) * bytes_per_rank, local_in, bytes_per_rank);
 
@@ -454,8 +479,14 @@ public:
     bool host_allreduce_argmax(ds41::runtime::DistributedArgmaxCandidate* cands, int M) {
         if (M <= 0) return true;
         const size_t nbytes = static_cast<size_t>(M) * sizeof(ds41::runtime::DistributedArgmaxCandidate);
-        std::vector<ds41::runtime::DistributedArgmaxCandidate> all(static_cast<size_t>(kWorld * M));
-        if (!host_allgather_bytes(cands, all.data(), nbytes)) return false;
+        ds41::runtime::DistributedArgmaxCandidate stack_all[kWorld * 64];
+        std::vector<ds41::runtime::DistributedArgmaxCandidate> heap_all;
+        ds41::runtime::DistributedArgmaxCandidate* all = stack_all;
+        if (M > 64) {
+            heap_all.resize(static_cast<size_t>(kWorld * M));
+            all = heap_all.data();
+        }
+        if (!host_allgather_bytes(cands, all, nbytes)) return false;
         for (int m = 0; m < M; ++m) {
             auto best = all[static_cast<size_t>(m)];
             for (int r = 1; r < kWorld; ++r) {

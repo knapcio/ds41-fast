@@ -25,6 +25,7 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
     }
     auto pf_plan = ds41::plan_interleaved_prefill(pf_q, 2048, 256, 4, &engine->prefill_fairness);
     for (const auto& sl : pf_plan) {
+        engine->step_committed_mutation = true;
         auto& r = engine->reqs.at(sl.request_id);
         r.prefill_wait_turns = 0;
         for (int32_t i = 0; i < sl.chunk_tokens; ++i) {
@@ -49,6 +50,7 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
     for (uint64_t id : req_ids) {
         const auto& r = engine->reqs.at(id);
         if (r.cancelled) {
+            engine->step_committed_mutation = true;
             produced.push_back({id, ds41::kEosTokenId, 1, 3, 0, 0});
             finished_ids.push_back(id);
         }
@@ -98,6 +100,7 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
     static constexpr int32_t kDemoVocab = 256;
     float logits[kDemoVocab];
     for (const auto& al : allocs) {
+        engine->step_committed_mutation = true;
         auto& r = engine->reqs.at(al.request_id);
         uint64_t pos = static_cast<uint64_t>(r.kv.committed_len());
         for (int i = 0; i < kDemoVocab; ++i) {
@@ -111,8 +114,9 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
 
         engine->metrics.emitted_tokens_total += 1;
 
-        bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
-        uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1 : 2) : 0;
+        const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
+        bool done = (r.generated >= r.params.max_tokens) || hit_eos;
+        uint8_t reason = done ? (hit_eos ? 1 : 2) : 0;
         produced.push_back({al.request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
         if (done) finished_ids.push_back(al.request_id);
     }

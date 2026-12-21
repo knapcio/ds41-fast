@@ -67,7 +67,7 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
     const char* env = std::getenv("DS41_EARLY_WORK");
     early_mask_ = ew::mask();
     // With these non-default kernels a row's bits are not known to be independent of the batch size.
-    if (!env_tc_decode_gemv() || ds41::dspark_diet_p20a::env_dspark_dense_fp4())
+    if (!tc_decode_gemv_ || dspark_dense_fp4_want_)
         early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed);
     if (!weights_->has_dspark()) early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeamL2);
     early_init_mask_ = early_mask_;
@@ -245,18 +245,21 @@ bool Ds41Tp4Runtime::run_seed_stage_body(int M, std::string* err_out) {
 bool Ds41Tp4Runtime::stage_dspark_seed(const int32_t* positions, int M, std::string* err_out) {
     if (seed_graph_pos_ != d_positions_) { clear_seed_graphs(); seed_graph_pos_ = d_positions_; }
     cudaGraphExec_t& exec = seed_graphs_[static_cast<size_t>(M)];
-    const bool graph_ok = cuda_graph_enabled_ && !seed_graph_failed_ &&
+    const bool ring_graph_mode = cuda_graph_enabled_ &&
         (weights_->world_size() == 1 || comm_.is_graph_capturable);
+    const bool graph_ok = ring_graph_mode && !seed_graph_failed_;
+    const uint32_t seq0 = comm_seq_;
     if (exec == nullptr && graph_ok &&
         cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
         std::string cap_err;
-        const uint32_t seq0 = comm_seq_;
         const bool body = run_seed_stage_body(M, &cap_err);
+        // Captured GPU ring ops do not advance host comm_seq_ on replay; keep capture,
+        // replay, and eager fallback in exact comm_seq_ parity across all ranks.
+        comm_seq_ = seq0;
         cudaGraph_t g = nullptr;
         const bool end = cudaStreamEndCapture(stream_, &g) == cudaSuccess && g != nullptr;
         if (!(body && end && cudaGraphInstantiate(&exec, g, graph_instantiate_flags()) == cudaSuccess)) {
             exec = nullptr;
-            comm_seq_ = seq0; // the eager run below counts the gather again
             seed_graph_failed_ = true; // this rank goes on eagerly: same kernels, same collective
             (void)cudaGetLastError();
             std::fprintf(stderr, "[ds41_tp4] rank=%d staged DSpark seed: graph capture failed (%s), eager\n",
@@ -266,8 +269,10 @@ bool Ds41Tp4Runtime::stage_dspark_seed(const int32_t* positions, int M, std::str
     }
     if (exec != nullptr) {
         if (!check_cuda(cudaGraphLaunch(exec, stream_), "staged DSpark seed graph", err_out)) return false;
-    } else if (!run_seed_stage_body(M, err_out)) {
-        return false;
+    } else {
+        const bool eager_ok = run_seed_stage_body(M, err_out);
+        if (ring_graph_mode) comm_seq_ = seq0;
+        if (!eager_ok) return false;
     }
     staged_seed_.arm(positions, M);
     ++early_stats_.seeds;
@@ -280,7 +285,11 @@ bool Ds41Tp4Runtime::commit_staged_seed(const int32_t* slots, const int32_t* row
     const ew::CommitRows c = ew::make_commit(slots, rows, positions, count, kSwaWindow);
     rt_dspark_commit_staged_kernel<<<dim3(c.n, kDsparkLayers), 128, 0, stream_>>>(
         c, d_seed_stage_, d_dspark_win_kv_[0], d_dspark_win_kv_[1], d_dspark_win_kv_[2]);
+    if (!check_cuda(cudaGetLastError(), "commit_staged_seed", err_out)) {
+        return false;
+    }
     for (int i = 0; i < count; ++i) record_dspark_win_pos(slots[i], positions[i]);
+    mark_inflight_dspark_win_slots(slots, count);
     ++early_stats_.staged_commits;
-    return check_cuda(cudaGetLastError(), "commit_staged_seed", err_out);
+    return true;
 }

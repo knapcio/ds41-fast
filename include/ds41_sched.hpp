@@ -60,10 +60,11 @@ inline int kv_private_fork_pages(const Pool& pool, int slot, int base, int end) 
 // Purge deferred seeds/commits after the KV epoch advances, before reuse.
 template<class Runtime>
 inline bool reset_runtime_slot(Runtime& runtime, int slot) {
-    if (!runtime.kv_pool().reset_slot(slot)) return false;
+    const bool kv_ok = runtime.kv_pool().reset_slot(slot);
     runtime.clear_slot_state_fault(slot);
     runtime.reset_dspark_window_slot(slot);
-    return runtime.reset_hfd_slot(slot);
+    const bool hfd_ok = runtime.reset_hfd_slot(slot);
+    return kv_ok && hfd_ok;
 }
 
 // ============================================================================
@@ -205,6 +206,21 @@ struct PrefillSlicePlan {
     bool     is_short     = false;
 };
 
+// Shared short-prompt classification and effective chunk geometry used across
+// interleaved prefill scheduling, Engram lookahead, and prompt-logprob scoring.
+inline int32_t prefill_short_prompt_threshold(bool batch_prefill_enabled) noexcept {
+    return batch_prefill_enabled ? 512 : 256;
+}
+
+inline bool is_short_prefill_prompt(int32_t total_tokens, bool batch_prefill_enabled) noexcept {
+    return total_tokens <= prefill_short_prompt_threshold(batch_prefill_enabled);
+}
+
+inline int32_t effective_prefill_chunk_cap(int32_t max_chunk, bool is_short) noexcept {
+    if (max_chunk <= 1) return 1;
+    return is_short ? max_chunk : ((max_chunk / 2) * 2);
+}
+
 // Traffic-invariant interleaved prefill scheduler:
 //  - If short prompts wait, they run in their own micro-prefill turn (up to max_short_per_step)
 //    without altering the fixed chunk size (`fixed_long_chunk`, even multiple of 256) of any long prompt!
@@ -251,7 +267,7 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     if (!longs.empty()) {
         if (fairness) fairness->consecutive_short = 0;
         // Strict fixed even chunk size (only final tail can be < fixed_long_chunk)
-        int32_t aligned_chunk = (fixed_long_chunk / 2) * 2;
+        int32_t aligned_chunk = effective_prefill_chunk_cap(fixed_long_chunk, /*is_short=*/false);
         int32_t take = std::min(aligned_chunk, longs[0].remaining_tokens);
         plan.push_back({longs[0].request_id, take, false});
     }

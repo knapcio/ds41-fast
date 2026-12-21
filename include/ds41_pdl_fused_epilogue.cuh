@@ -92,6 +92,36 @@ inline bool fused_epilogue_enabled_for_m(int M, int max_m_override = -1) noexcep
     return M >= 1 && M <= lim;
 }
 
+// Opt-in Blackwell sm_121a Target LM Head PDL chain (M <= 16, 0-ULP bit-exact!).
+// Default OFF (0) so frozen v0.8/v0.9 StartupAgreement digests stay bit-identical;
+// folded into StartupAgreement binary_digest_u64 when DS41_LMHEAD_PDL=1.
+inline bool parse_lmhead_pdl_flag(const char* v) noexcept {
+    if (!v || !*v) return false;
+    return (v[0] == '1' && v[1] == '\0');
+}
+
+inline bool env_lmhead_pdl_enabled() noexcept {
+    return parse_lmhead_pdl_flag(std::getenv("DS41_LMHEAD_PDL"));
+}
+
+inline bool lmhead_pdl_enabled_for_m(int M, bool enabled) noexcept {
+    return enabled && pdl_enabled_for_m(M);
+}
+
+inline bool lmhead_pdl_enabled_for_m(int M) noexcept {
+    return lmhead_pdl_enabled_for_m(M, env_lmhead_pdl_enabled());
+}
+
+inline constexpr uint64_t fold_lmhead_pdl_startup_agreement(
+    uint64_t binary_digest_u64, bool enabled
+) noexcept {
+    if (!enabled) return binary_digest_u64;
+    constexpr uint64_t kTag = 0x4C4D4850444C3031ULL; // "LMHPDL01"
+    uint64_t h = binary_digest_u64 ^ kTag;
+    h *= 1099511628211ULL;
+    return h;
+}
+
 // Self-resetting L2-resident scratch for multi-CTA-per-row fused epilogue (31,872 B total, ~31.1 KiB).
 // Zero-initialize once at allocation (`cudaMemset(scratch, 0, sizeof(PdlEpilogueScratch))`).
 // 100% CUDA-Graph replay safe: the last arriving CTA per row resets `arrive[m] = 0` and

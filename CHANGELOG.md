@@ -1,5 +1,77 @@
 # Changelog
 
+## v0.10.0 — 2026-12-21
+
+The fast decode and prefill paths of v0.9.0 are now on by default. New opt-in features for concurrent decode, elastic KV memory and mixed prefill/decode, plus `/v1/completions`, prompt scoring and tokenizer endpoints.
+
+**Upgrading from v0.9.0:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes (ring users: rebuild with `SPARKNET_DIR`). **The startup protocol revision is now 18: upgrade all four ranks together.** A cluster that mixes v0.9.0 and v0.10.0 ranks refuses to start. The ABI version stays 3. Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
+
+### Measured
+
+Four nodes, no GLP vector, `--vision` loaded, `DS41_PREFIX_PARK=0`, optional CUDA 13.5.79 build with runtime `libcublasLt` 13.11.0.59, default flags plus `DS41_KV_VMM=1 DS41_CONC_UNIFY=1 DS41_C1_TREE_COST_V2=1 DS41_C1_DUAL_CONF_CUTOFF=1 DS41_GRAPH_NODE_PRIO=0`.
+
+- **`speedbench` quick:** 100.8&nbsp;tok/s geomean (median 100.7), median time to first token 119.9&nbsp;ms. 90 of 90 runs valid, `T=1.0`, thinking on; 2 of 2 sentinels identical.
+- **`sparkDash` cold prefill, synthetic prompts:** 12,578&nbsp;tok/s at 4K, 17,575 at 64K, 17,611 at 128K, 17,104 at 256K.
+- **`sparkDash` concurrent decode:** 291.5&nbsp;tok/s at 16 streams (TTFT 372&nbsp;ms), 402.1 at 32, 492.5 at 64.
+- **Abort storm:** 20 raw-TCP requests of 24K tokens aborted mid-flight, then 16 concurrent requests at once. 20 of 20 aborted, drained in 0.10&nbsp;s; 16 of 16 completed at 364.1&nbsp;tok/s in total, no leaked slots, no errors.
+
+### Defaults
+
+The six fast-profile optimizations of v0.9.0 and one new prefill path are on by default. Each was hardened for fault propagation and startup agreement, falls back to the previous path where it cannot run (for example below CUDA 12.3 or at low occupancy), and is turned off with `=0`.
+
+- **Decode:** `DS41_C1_MOE_PDL_REDASYNC=1` (MoE W1/W3 overlaps W2), `DS41_DSPARK_MOE_M3_PDL=1` (single-stream Dual-PDL DSpark MoE chain).
+- **Prefill:** `DS41_PREFILL_SWA_BOUNDARY_AG=1` (boundary-only SWA KV AllGather), `DS41_W2_DECOUPLED_TX=2` (decoupled W2 transmit, late RX fence), `DS41_PREFILL_PAIRED_32K_W1W3=1` (two adjacent 16K chunks read their routed experts once).
+- **Prefill, new:** `DS41_PREFILL_28B_UNBLOCKED_C1=1`. Inside paired 32K, the second chunk's W2 no longer waits for the first chunk's per-layer drains. No extra VRAM.
+- **Memory:** `DS41_PF_SCRATCH=1` (shared prefill scratch buffers).
+
+### Kernels and CUDA 13.5
+
+- **No stack, no spills** in the hot decode and prefill kernels `P17F`, `P24D-WS`, `p12`, `p17c_cert` and `z2b`. `P17F` went from 3,376&nbsp;B of stack to 0&nbsp;B and 55.4% fewer SASS instructions. A stack-free `sincosf_exact_nostack` gives the same bits as CUDA `sincosf` for all 2^32 inputs.
+- **TMA `evict_first` L2 hints** on streaming loads.
+- **Runtime `libcublasLt`:** 13.1.1.3 (CUDA 13.0) and 13.11.0.59 (CUDA 13.5) are both qualified. The library reads the version at startup and uses the GEMM split policy calibrated for it. Select one with `DS41_CUDA_LIB_DIR`. See [running.md](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192).
+- **`DS41_LMHEAD_PDL=1` (opt-in):** PDL chain for the target LM head at up to 16 rows.
+
+### Opt-in (default `0`)
+
+All are described in [tuning.md](docs/tuning.md). The ranks must agree on them at startup.
+
+- **Concurrent decode (`DS41_CONC_UNIFY=1`):** one profile for 2 to 64 streams: a single-read wide `CertINT8` LM head up to 96 rows (0 ULP against the BF16 head), the DSpark M3 MoE chain up to 16 rows, and the profiled verify budget up to 64 streams. Measured: 32 streams 361.7 → 402.1–404.8&nbsp;tok/s (+11%), time to first token at 16 streams 755 → 372&nbsp;ms (−50%), 64 streams 492.5&nbsp;tok/s.
+- **Elastic KV memory (`DS41_KV_VMM=1`):** KV pages are mapped in slabs on demand through CUDA VMM instead of all at boot, and cold slabs are returned. The address range stays fixed, so CUDA graphs stay valid. With the full 1M context, about 23.5&nbsp;GiB stay free per node at boot instead of about 5.8&nbsp;GiB (about 18&nbsp;GiB more). Tunables: `DS41_KV_VMM_*`.
+- **Mixed prefill and decode (`DS41_PREFILL_SLICE_ADAPTIVE=1`):** a long prefill is split into slices of 1 to 7 layers, depending on the chunk width, and running streams decode between them.
+- **Multi-slot decode sync (`DS41_MULTISLOT_SYNC_OPT=1`, or `DS41_DSPARK_PROLOGUE_COMMIT_FIX` and `DS41_KV_BATCH_SNAPSHOT` one by one):** fewer CUDA calls per decode step with several slots.
+- **C2T calibrator:** `DS41_C1_C2T_CALIB=1` now applies only up to `DS41_C1_C2T_MAX_TEMP` (default `0.70`). `0` or a value above 10 removes the cap.
+- **Vision Direct-MR broadcast (`DS41_VISION_ROCE_BCAST=1`):** image features go to the workers over registered RoCE memory instead of TCP. Bit-identical. Withheld automatically on a switchless `ring4`.
+
+### APIs
+
+- **`POST /v1/completions`:** text completion of a raw prompt (string or token IDs), streaming and not. `echo: true` with `logprobs: 1` scores the prompt: it returns the log probability of every prompt token. A scoring request waits until running generations finish, and new requests queue behind it.
+- **`POST /tokenize` and `POST /detokenize`.**
+- **`cache_salt`:** requests with different salts never share a cached prefix. **`ignore_eos`:** generation continues past the end-of-sequence token. Both on the OpenAI endpoints only.
+- **Constrained JSON (`DS41_JSON_SCHEMA=1`, opt-in):** `response_format` and `text.format` of type `json_schema` or `json_object` are enforced during decoding, including drafted tokens. With the default `0`, `response_format` is ignored on chat completions and a non-`text` `text.format` is rejected with HTTP `400`.
+
+See [running.md](docs/running.md#completions-tokenizer-and-request-options).
+
+### Startup Agreement
+
+- **Protocol revision 18.** The digest now also covers the new default-on paths, the C1 dispatch and DSpark control flags, and every opt-in feature above when it is on.
+
+### Fixes
+
+- **Fault propagation:** partial LPT tickets are cleared on a fault, a transport abort is published before GPU drains, step faults latch, and the worker abort order of vision, scoring and grammar steps is fixed.
+- **Control path:** unified TCP deadlines per command type; a worker poll that is interrupted by a signal no longer uses up its zero-timeout probe.
+- **Engram:** the host-to-device fence records whether it waits on an event or on the stream, so a failed event record cannot accept a stale completion.
+- **cuBLASLt:** no allocations during live serving; all MoE and debug CUDA calls are checked.
+- **Vision:** suspended vision slices shut down cleanly; the worker vision watchdog only covers incomplete transfers.
+
+### Tests
+
+- GPU tests: the stack-free `P17F` reducer (0 ULP), `sincosf_exact_nostack` against CUDA `sincosf`, and the Bayes Top-16 probabilities (at most 32 ULP between GPU and libm `expf`/`logf`).
+- Host tests: elastic KV pool, multi-slot sync, sync options, concurrent-decode profile, constrained JSON, Vision Direct-MR broadcast. Rust tests cover the new endpoints and request fields.
+
+### Documentation
+
+The README `speedbench` quick, `sparkDash` concurrent decode and `sparkDash` prefill tables were re-measured on v0.10.0 with the settings under Measured. The concurrent decode table was v0.8.0 on the default build before, so the two are not directly comparable. The `speedbench longctx`, prefix-caching and quality tables were not re-measured and are still the v0.8.0 measurements on the default build. The README figure for the 64K follow-up turn comes from the prefix-caching table.
+
 ## v0.9.0 — 2026-12-21
 
 Faster single-stream decode and cold prefill, less prefill memory, a stricter startup agreement between the four ranks, and transport fixes. The largest gains are opt-in and off by default.

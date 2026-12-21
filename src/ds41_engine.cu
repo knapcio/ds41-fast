@@ -17,7 +17,9 @@
 #include "ds41_arm64_wfet.hpp"
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_decode.hpp"
+#include "ds41_conc_unify.hpp"
 #include "ds41_config.h"
+#include "ds41_grammar_mask.hpp"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_early_publish.hpp"
@@ -55,6 +57,8 @@
 #include "ds41_prefix_cancel_park.hpp"
 #include "ds41_prefix_limits.hpp"
 #include "ds41_prefix_image.hpp"
+#include "ds41_vision_roce_bcast.hpp"
+#include "ds41_sync_opt.hpp"
 #include "../vision/ds41_vision.hpp"
 #include "ds41_spec_fork_exact.hpp"
 #include "ds41_spec_memory.hpp"
@@ -91,6 +95,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #ifdef __linux__
+#include <dlfcn.h>
 #include <sched.h>
 #endif
 #include <sys/socket.h>
@@ -125,7 +130,6 @@
 
 namespace ds41::runtime {
 extern thread_local bool (*prewarm_prefill_resources)(Ds41Tp4Runtime&, std::string*);
-uint64_t prefill_w2_startup_digest(uint64_t h) noexcept;
 }
 #define DS41_ENGINE_TU 1
 #include "engine/01_request_state.cuh"

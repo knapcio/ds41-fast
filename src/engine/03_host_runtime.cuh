@@ -125,6 +125,14 @@ public:
         is_cuda_pinned_ = false;
     }
 
+    void detach_without_free() noexcept {
+        ptr_ = nullptr;
+        dev_ptr_ = nullptr;
+        cap_ = 0u;
+        size_ = 0u;
+        is_cuda_pinned_ = false;
+    }
+
     void swap(PinnedHostBuf& o) noexcept {
         std::swap(ptr_, o.ptr_);
         std::swap(dev_ptr_, o.dev_ptr_);

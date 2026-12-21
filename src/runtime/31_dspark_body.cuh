@@ -37,12 +37,12 @@ inline ds41::dspark_moe_m3::DsparkMoeM3DispatchParams build_dspark_moe_m3_layer_
     bool run_shared,
     bool env_enabled,
     bool use_dense_fp4_or_requested,
-    bool z2b_shared_w2_active,
     bool scratch_ptrs_valid,
     bool dmr_armed,
     bool dmr_sink_valid,
     uint32_t dmr_op,
-    int dmr_M
+    int dmr_M,
+    bool allow_m16 = false
 ) noexcept {
     const int E_mtp    = lw.experts.num_experts;
     const int I_rank   = lw.experts.inter_per_rank;
@@ -62,8 +62,6 @@ inline ds41::dspark_moe_m3::DsparkMoeM3DispatchParams build_dspark_moe_m3_layer_
     p.hybrid_scales_valid        = ((lw.experts.is_hybrid_s1) == (lw.experts.d_s1_offs != nullptr)) &&
                                    ((lw.experts.is_hybrid_s3) == (lw.experts.d_s3_offs != nullptr)) &&
                                    ((lw.experts.is_hybrid_s2) == (lw.experts.d_s2_offs != nullptr));
-    p.z2b_shared_w2_active       = z2b_shared_w2_active;
-    p.allow_bypass_z2b_shared_w2 = lw.shared_w2.valid() && lw.shared_w2.m3_fp8_layout_valid;
     p.gate_weight_bf16_valid     = ds41::dspark_moe_m3::gate_weight_tensor_valid(
                                        lw.ffn_gate_weight.data, lw.ffn_gate_weight.dtype,
                                        lw.ffn_gate_weight.ndim, lw.ffn_gate_weight.rows,
@@ -93,6 +91,7 @@ inline ds41::dspark_moe_m3::DsparkMoeM3DispatchParams build_dspark_moe_m3_layer_
     p.dmr_sink_valid             = dmr_sink_valid;
     p.dmr_op                     = dmr_op;
     p.dmr_M                      = dmr_M;
+    p.allow_m16                  = allow_m16;
     return p;
 }
 } // namespace
@@ -103,6 +102,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     bool has_conf,
     std::string* err_out
 ) {
+    ScopedLinearCfgOverride dspark_lin_cfg(
+        dspark_cfg_.tc_decode_gemv, dspark_cfg_.binv_exact_val, dspark_cfg_.prefill_attn_opt);
     const auto& dsp = weights_->dspark();
     const auto& ew  = weights_->embed_weight();
     const int M_d = B * blk;
@@ -113,7 +114,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     // 192-CTA Split-8 mHC+Sinkhorn, fused post-update+norm+quant, fused Inv-RoPE+quant,
     // fused Shared + 255 GB/s TOPK=3 ticketed in-place Routed MoE -> 0-ULP, CUDA-Graph safe!).
     const bool use_p15d =
-        env_dspark_body_opt() &&
+        dspark_cfg_.body_opt &&
         (blk >= 2) &&
         (M_d >= 2 && M_d <= 128) &&
         (H == kHiddenSize) &&
@@ -132,12 +133,12 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
         const int M_ded = B + 1;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
         const int mtp2_demand_k =
-            (env_dspark_mtp2_demand_prune() && dsp.num_layers >= 2 &&
+            (dspark_cfg_.mtp2_demand_prune && dsp.num_layers >= 2 &&
              g_tl_dspark_mtp2_demand_k > 0 && g_tl_dspark_mtp2_demand_k < blk &&
              d_dspark_seed_pos_ != nullptr)
                 ? g_tl_dspark_mtp2_demand_k
                 : 0;
-        const bool p17f_on = ds41::dspark_p17f::env_dspark_fast_p17f();
+        const bool p17f_on = dspark_cfg_.fast_p17f;
         const bool use_p17f_fused_ar_mhc = ds41::dspark_p17f::can_use_p17f_mhc_behind_ar(
             p17f_on, W, (s_aux_ != nullptr),
             (ev_dspark_mhc_start_ != nullptr && ev_dspark_mhc_done_ != nullptr),
@@ -147,10 +148,9 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             p17f_on && (W == 1) && (s_aux_ != nullptr) &&
             (ev_dspark_mhc_start_ != nullptr && ev_dspark_mhc_done_ != nullptr);
         const bool use_p20a_dense_fp4 =
-            ds41::dspark_diet_p20a::env_dspark_dense_fp4() && dspark_dense_fp4_ready_;
+            dspark_cfg_.dense_fp4 && dspark_dense_fp4_ready_;
         const bool use_p20a_direct_mr =
-            ds41::dspark_diet_p20a::env_dspark_direct_mr() &&
-            comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled();
+            dspark_cfg_.direct_mr && dspark_cfg_.decode_direct_mr;
 
         auto run_dspark_attn_p15d = [&](int mtp_idx, bool is_layer0_dedup, bool prune_mtp2,
                                         int cur_blk, int M_cur, const int32_t* pos_cur,
@@ -169,11 +169,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             //    Pass 20A: MXFP4 dense weights + Direct-MR QKV AllGather (0-ULP bit-exact!).
             //    Pass 27C: When `prune_mtp2` is active on final layer (`mtp.2`), keep ALL `blk`
             //    bidirectional draft K/V slots (`M_d` rows), and prune Q/Attn/wo to `M_cur = B * cur_blk`!
-            const bool use_shard_qkv =
-                d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M_pre <= sharded_max_m_ &&
-                ds41::sharded::should_shard_qkv(
-                    W, M_pre, kQLoraRank, kHeadDim, static_cast<bool>(comm_.allgather_bf16),
-                    comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+            const bool use_shard_qkv = should_shard_dspark_qkv(M_pre);
             if (use_shard_qkv) {
                 const int qr_local = kQLoraRank / 4;
                 const int kv_local = kHeadDim / 4;
@@ -182,7 +178,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     use_p20a_dense_fp4 && fp4_lw.wq_a.valid() && fp4_lw.wkv.valid() &&
                     (fp4_lw.wq_a.cols == H) && (fp4_lw.wkv.cols == H);
                 const bool p12_qkv_ok =
-                    env_decode_fused() && env_tc_decode_gemv() && (M_pre >= 1 && M_pre <= 128) &&
+                    dspark_cfg_.decode_fused && dspark_cfg_.tc_decode_gemv && (M_pre >= 1 && M_pre <= 128) &&
                     ((qr_local & 7) == 0) && ((kv_local & 7) == 0) && ((H & 31) == 0) &&
                     (lw.wq_a.cols == H) && (lw.wkv.cols == H) &&
                     ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
@@ -215,7 +211,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                         d_sharded_ag_tx_, M_pre, qr_local, kv_local, H,
                         R * qr_local, R * kv_local, stream_, -1, qkv_dmr_sink);
                 } else {
-                    const bool fused_ok = env_tc_decode_gemv() &&
+                    const bool fused_ok = dspark_cfg_.tc_decode_gemv &&
                         ds41::sharded::launch_fused_qkv_shard_mxfp8(
                             d_act_fp8_, d_act_scale_,
                             lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
@@ -329,12 +325,12 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                                mtp_idx, d_act_fp8_, d_act_scale_, d_q_local_,
                                M_cur, H_local * kHeadDim, kQLoraRank, wqb_row_off,
                                pos_cur, freqs32,
-                               ds41::decode_fused::decode_pdl_enabled(M_cur),
+                               dspark_pdl_for_m(M_cur),
                                ds41::decode_fused::decode_tide_enabled(), stream_)) {
                     // Pass 27C: 0-ULP Z2B-MXFP8 DSpark wq_b + RoPE (`M_cur <= 48`, zero acceptance loss!)
                 } else {
                     const bool p12_dspark_wqb_ok =
-                        env_decode_fused() && env_tc_decode_gemv() && (M_cur >= 1 && M_cur <= 128) &&
+                        dspark_cfg_.decode_fused && dspark_cfg_.tc_decode_gemv && (M_cur >= 1 && M_cur <= 128) &&
                         (((H_local * kHeadDim) & 31) == 0) && (lw.wq_b.cols == kQLoraRank) &&
                         ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u);
                     if (p12_dspark_wqb_ok) {
@@ -377,7 +373,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 (fp4_lw.wo_a.cols == 4096) && ((kOLoraRank & 31) == 0) &&
                 ((o_mid_local_dim & 31) == 0) && ((H & 15) == 0);
             const bool p12_dspark_wo_ok =
-                env_decode_fused() && env_tc_decode_gemv() && (M_cur >= 1 && M_cur <= p12_wo_max_m) &&
+                dspark_cfg_.decode_fused && dspark_cfg_.tc_decode_gemv && (M_cur >= 1 && M_cur <= p12_wo_max_m) &&
                 (lw.wo_a.cols == 4096) && ((kOLoraRank & 31) == 0) && ((o_mid_local_dim & 31) == 0) &&
                 ((H & 15) == 0) &&
                 ((reinterpret_cast<uintptr_t>(lw.wo_a.weight) & 15u) == 0u) &&
@@ -426,7 +422,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 if (!(z2b_bridge_ && z2b_bridge_->try_launch_dspark_wo_a_fp8(
                         mtp_idx, d_act_fp8_, d_act_scale_, mid_fp8, mid_sc,
                         M_cur, kOLoraRank, 4096, o_groups_local, group_base * kOLoraRank,
-                        ds41::decode_fused::decode_pdl_enabled(M_cur), stream_))) {
+                        dspark_pdl_for_m(M_cur), stream_))) {
                     ds41::decode_fused::launch_wo_a_fp8_p12(
                         d_act_fp8_, d_act_scale_, lw.wo_a.weight, lw.wo_a.scale,
                         mid_fp8, mid_sc, M_cur, kOLoraRank, 4096, o_groups_local, group_base * kOLoraRank, stream_);
@@ -434,7 +430,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 if (!(z2b_bridge_ && z2b_bridge_->try_launch_dspark_wo_b(
                         mtp_idx, mid_fp8, mid_sc, d_sub_out_,
                         M_cur, H, o_mid_local_dim, wob_col_off,
-                        ds41::decode_fused::decode_pdl_enabled(M_cur), stream_, wh_wob_sink))) {
+                        dspark_pdl_for_m(M_cur), stream_, wh_wob_sink))) {
                     ds41::decode_fused::launch_wo_b_p12(
                         mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_sub_out_,
                         M_cur, H, o_mid_local_dim, wob_col_off, lw.wo_b.cols, stream_, -1, wh_wob_sink);
@@ -547,16 +543,17 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             // Freeze M3 off whenever dense FP4 was requested OR became ready so a late
             // ensure_dspark_dense_fp4() retry can never diverge ranks after StartupAgreement.
             const bool m3_dense_fp4_blocked =
-                ds41::dspark_diet_p20a::env_dspark_dense_fp4() || dspark_dense_fp4_ready_;
+                dspark_cfg_.dense_fp4 || dspark_dense_fp4_ready_;
             const auto m3p = build_dspark_moe_m3_layer_params(
                 lw, dsp.topk, M_cur, H, sm_count_, run_shared,
-                ds41::dspark_moe_m3::env_dspark_moe_m3_pdl(),
-                m3_dense_fp4_blocked, use_z2b_sh2, m3_scratch_ok,
+                dspark_cfg_.moe_m3_pdl,
+                m3_dense_fp4_blocked, m3_scratch_ok,
                 dmr_moe_armed, w2_dmr_sink.active(),
-                static_cast<uint32_t>(w2_dmr_sink.op), w2_dmr_sink.M);
+                static_cast<uint32_t>(w2_dmr_sink.op), w2_dmr_sink.M,
+                dspark_m3_allow_m16_);
 
             if (ds41::dspark_moe_m3::can_use_dspark_moe_m3_pdl(m3p)) {
-                const bool use_pdl = ds41::decode_fused::decode_pdl_enabled(M_cur);
+                const bool use_pdl = dspark_pdl_for_m(M_cur);
                 const cudaError_t m3_err = ds41::dspark_body_opt::launch_dspark_moe_m3_pdl(
                     d_x_norm_, d_act_fp8_, d_act_scale_,
                     static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
@@ -591,7 +588,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     if (!z2b_bridge_->try_launch_dspark_shared_w2(
                             mtp_idx, d_shared_act_fp8_, d_shared_act_sc_, d_shared_out_,
                             M_cur, H, I_shared, st,
-                            ds41::decode_fused::decode_pdl_enabled(M_cur),
+                            dspark_pdl_for_m(M_cur),
                             ds41::decode_fused::decode_tide_enabled())) {
                         serr = ds41::dspark_body_opt::launch_dspark_shared_w2(
                             d_shared_act_fp8_, d_shared_act_sc_,
@@ -1072,23 +1069,25 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
 }
 
 bool Ds41Tp4Runtime::dspark_moe_m3_pdl_pdl_enabled() const noexcept {
-    return ds41::decode_fused::decode_pdl_env_enabled();
+    return dspark_cfg_.decode_pdl;
 }
 
 uint32_t Ds41Tp4Runtime::dspark_moe_m3_pdl_control_flags() const noexcept {
     return ds41::dspark_moe_m3::pack_dspark_m3_control_flags(
-        ds41::decode_fused::decode_pdl_env_enabled(),
-        env_dspark_mtp2_demand_prune() && (d_dspark_seed_pos_ != nullptr),
-        ds41::dspark_diet_p20a::env_dspark_direct_mr(),
-        ds41::dspark_diet_p20a::env_dspark_dense_fp4(),
+        dspark_cfg_.decode_pdl,
+        dspark_cfg_.mtp2_demand_prune && (d_dspark_seed_pos_ != nullptr),
+        dspark_cfg_.direct_mr,
+        dspark_cfg_.dense_fp4,
         dspark_dense_fp4_ready_,
-        env_dspark_body_opt(),
-        comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled(),
-        ds41::dspark_p17f::env_dspark_fast_p17f(),
-        ds41::predraft_p27d::env_dspark_c16_blk(),
-        env_tc_decode_gemv(),
-        env_prefill_attn_opt(),
-        env_batch_invariant_exact() > 0);
+        dspark_cfg_.body_opt,
+        dspark_cfg_.decode_direct_mr,
+        dspark_cfg_.fast_p17f,
+        dspark_cfg_.c16_blk,
+        dspark_cfg_.tc_decode_gemv,
+        dspark_cfg_.prefill_attn_opt,
+        dspark_cfg_.binv_exact,
+        dspark_cfg_.decode_fused,
+        dspark_m3_allow_m16_);
 }
 
 uint64_t Ds41Tp4Runtime::dspark_moe_m3_pdl_layer_geometry_digest() const noexcept {
@@ -1114,7 +1113,7 @@ uint64_t Ds41Tp4Runtime::dspark_moe_m3_pdl_layer_geometry_digest() const noexcep
         const int I_rank   = lw.experts.inter_per_rank;
         const int I_shared = lw.shared_w1.rows;
         const bool stock_fast_ok =
-            env_dspark_body_opt() &&
+            dspark_cfg_.body_opt &&
             (dsp.topk == kDsparkTopK) &&
             (E_mtp >= dsp.topk && E_mtp <= 128 && (E_mtp & 7) == 0) &&
             (I_rank == 576 || I_rank == 512) &&
@@ -1140,8 +1139,8 @@ uint64_t Ds41Tp4Runtime::dspark_moe_m3_pdl_layer_geometry_digest() const noexcep
 
 const char* Ds41Tp4Runtime::dspark_moe_m3_pdl_ineligible_reason() const noexcept {
     if (!initialized_ || !weights_ || !weights_->has_dspark()) return "no_dspark";
-    if (!env_dspark_body_opt()) return "body_opt_disabled";
-    if (ds41::dspark_diet_p20a::env_dspark_dense_fp4() || dspark_dense_fp4_ready_) return "dense_fp4_active";
+    if (!dspark_cfg_.body_opt) return "body_opt_disabled";
+    if (dspark_cfg_.dense_fp4 || dspark_dense_fp4_ready_) return "dense_fp4_active";
     const auto& dsp = weights_->dspark();
     if (dsp.num_layers <= 0) return "zero_layers";
     if (dsp.topk != ds41::dspark_moe_m3::kDsparkM3TopK) return "topk_mismatch";
@@ -1166,13 +1165,13 @@ const char* Ds41Tp4Runtime::dspark_moe_m3_pdl_ineligible_reason() const noexcept
 }
 
 uint32_t Ds41Tp4Runtime::dspark_moe_m3_pdl_eligible_layer_mask() const noexcept {
-    if (!initialized_ || !weights_ || !weights_->has_dspark() || !env_dspark_body_opt()) {
+    if (!initialized_ || !weights_ || !weights_->has_dspark() || !dspark_cfg_.body_opt) {
         return 0u;
     }
     const auto& dsp = weights_->dspark();
     const int R = weights_->rank();
     const bool m3_dense_fp4_blocked =
-        ds41::dspark_diet_p20a::env_dspark_dense_fp4() || dspark_dense_fp4_ready_;
+        dspark_cfg_.dense_fp4 || dspark_dense_fp4_ready_;
     const bool scratch_ok =
         (d_dspark_mhc_split_ != nullptr) && (d_dspark_mhc_arrive_ != nullptr) && (d_dspark_dedup_ids_ != nullptr) &&
         (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr) &&
@@ -1195,7 +1194,7 @@ uint32_t Ds41Tp4Runtime::dspark_moe_m3_pdl_eligible_layer_mask() const noexcept 
         const auto p = build_dspark_moe_m3_layer_params(
             lw, dsp.topk, /*M_cur=*/1, kHiddenSize, sm_count_, run_shared,
             /*env_enabled=*/true, m3_dense_fp4_blocked,
-            /*z2b_shared_w2_active=*/false, scratch_ok,
+            scratch_ok,
             /*dmr_armed=*/false, /*dmr_sink_valid=*/false, /*dmr_op=*/0u, /*dmr_M=*/0);
         if (ds41::dspark_moe_m3::can_use_dspark_moe_m3_pdl(p)) {
             mask |= (1u << static_cast<uint32_t>(m));

@@ -490,9 +490,20 @@ DS41_P17C_HD void certified_score_bounds_f32(
     const float err_f = f32_mul_ru(bf, xn_f);
     const float y_hi  = f32_add_ru(yf, err_f);
     const float y_lo  = f32_sub_rd(yf, err_f);
+    // Sound FP32 overflow quarantine guard:
+    // Because row_bound >= 6.5e-4 * ||w||_2 (and +inf on non-finite weights),
+    // err_f < 2.0e35f implies ||w||_2 * ||x||_2 < 3.077e38 < FLT_MAX by Cauchy-Schwarz,
+    // guaranteeing no product or partial sum in the BF16 MMA K-loop can overflow FP32.
+    // Otherwise force ub_out = +inf so the exact BF16 rescore inspects and quarantines the row.
+    if (!std::isfinite(err_f) || err_f >= 2.0e35f || !std::isfinite(y_hi) || !std::isfinite(y_lo)) {
+        lb_out  = -3.4e38f;
+        ub_out  = f32_pos_inf();
+        mid_out = -3.4e38f;
+        return;
+    }
     if (greedy) {
         lb_out  = y_lo;
-        ub_out  = std::isfinite(y_hi) ? y_hi : f32_pos_inf();
+        ub_out  = y_hi;
         mid_out = yf;
         return;
     }

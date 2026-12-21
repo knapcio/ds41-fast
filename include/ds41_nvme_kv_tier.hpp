@@ -211,23 +211,77 @@ public:
 
     // staging: 4 KiB aligned, kBlockBytes, outlives the writer (pinned in the engine).
     void start(std::shared_ptr<Store> store, const TierConfig& cfg, uint8_t* staging,
-               std::function<void()> thread_init = {}, CrashHook crash = {}) {
-        st_ = std::make_shared<State>();
-        st_->store = std::move(store);
-        st_->cfg = cfg;
-        st_->staging = staging;
-        st_->init = std::move(thread_init);
-        st_->crash = std::move(crash);
-        st_->activity_ns.store(0);
-        th_ = std::thread([s = st_] { run(*s); s->exited.store(true); });
+               std::function<void()> thread_init = {}, CrashHook crash = {},
+               std::shared_ptr<std::atomic<bool>> gpu_fault_flag = {}) {
+        // Construct local state and thread BEFORE publishing st_/th_ so any allocation or
+        // thread-creation exception leaves the Writer cleanly unstarted (never detaching an empty thread).
+        auto st = std::make_shared<State>();
+        st->store = std::move(store);
+        st->cfg = cfg;
+        st->staging = staging;
+        st->init = std::move(thread_init);
+        st->crash = std::move(crash);
+        st->gpu_fault = gpu_fault_flag ? std::move(gpu_fault_flag) : std::make_shared<std::atomic<bool>>(false);
+        st->activity_ns.store(0);
+        std::thread th([s = st] {
+            try {
+                run(*s);
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[ds41_engine] nvme_kv writer exception: %s\n", ex.what());
+            } catch (...) {
+                std::fprintf(stderr, "[ds41_engine] nvme_kv writer unknown exception\n");
+            }
+            {
+                std::lock_guard<std::mutex> lk(s->mu);
+                s->sweeping = false;
+                s->housekeeping = false;
+                s->cur.reset();
+                s->stop = true;
+                s->cv.notify_all();
+            }
+            s->exited.store(true, std::memory_order_release);
+        });
+        st_ = std::move(st);
+        th_ = std::move(th);
     }
     bool running() const noexcept { return st_ != nullptr; }
+    bool is_gpu_faulted() const noexcept { return st_ && st_->is_gpu_faulted(); }
+    void mark_gpu_faulted() noexcept {
+        if (!st_) return;
+        st_->gpu_fault->store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(st_->mu);
+        st_->abort_sweep = true;
+        st_->cv.notify_all();
+    }
     // Any lockstep work on this rank: writes drop to the busy rate for the next 200 ms.
     void note_activity() noexcept { if (st_) st_->activity_ns.store(now_ns(), std::memory_order_relaxed); }
+    // Takes ownership of j.rec's store reservation: if GPU fence was lost or queue push throws,
+    // releases j.rec immediately so store blocks/directory entries never leak!
     void submit(SpillJob&& j) {
-        std::lock_guard<std::mutex> lk(st_->mu);
-        st_->q.push_back(std::make_shared<SpillJob>(std::move(j)));
-        st_->cv.notify_all();
+        if (!st_) return;
+        if (st_->is_gpu_faulted()) {
+            st_->store->release(j.rec);
+            return;
+        }
+        std::shared_ptr<SpillJob> sp;
+        try {
+            sp = std::make_shared<SpillJob>(std::move(j));
+        } catch (...) {
+            st_->store->release(j.rec);
+            throw;
+        }
+        try {
+            std::lock_guard<std::mutex> lk(st_->mu);
+            if (st_->is_gpu_faulted()) {
+                st_->store->release(sp->rec);
+                return;
+            }
+            st_->q.push_back(std::move(sp));
+            st_->cv.notify_all();
+        } catch (...) {
+            if (sp) st_->store->release(sp->rec);
+            throw;
+        }
     }
     // In the background: clear directory entries of dropped records, write last-use times, and
     // overwrite unreferenced blocks with zeros. Gives way to spill jobs, paced like them.
@@ -250,21 +304,44 @@ public:
     }
     // The slot's memory is about to be freed or rewritten. On return no copy from it is running or
     // will run. Waits for at most one block copy. slot < 0: every job.
-    void cancel_slot(int32_t slot) {
+    // Allocation-free: extracts matching queued jobs in bounded stack batches so eviction under
+    // memory pressure can never throw std::bad_alloc.
+    void cancel_slot(int32_t slot) noexcept {
         if (!st_) return;
-        std::vector<std::shared_ptr<SpillJob>> dead;
         bool current = false;
-        {
-            std::lock_guard<std::mutex> lk(st_->mu);
-            if (st_->q.empty() && !st_->cur) return;
-            for (auto it = st_->q.begin(); it != st_->q.end();) {
-                if (slot < 0 || (*it)->slot == slot) { dead.push_back(*it); it = st_->q.erase(it); } else ++it;
+        for (;;) {
+            std::array<std::shared_ptr<SpillJob>, 64> batch{};
+            size_t n_batch = 0u;
+            bool more = false;
+            {
+                std::lock_guard<std::mutex> lk(st_->mu);
+                if (st_->q.empty() && !st_->cur) break;
+                for (auto it = st_->q.begin(); it != st_->q.end();) {
+                    if (slot < 0 || (*it)->slot == slot) {
+                        if (n_batch < batch.size()) {
+                            batch[n_batch++] = std::move(*it);
+                            it = st_->q.erase(it);
+                        } else {
+                            more = true;
+                            break;
+                        }
+                    } else {
+                        ++it;
+                    }
+                }
+                if (st_->cur && (slot < 0 || st_->cur->slot == slot)) {
+                    st_->cancel_cur = true;
+                    current = true;
+                }
+                st_->stats.cancelled += n_batch;
+                if (n_batch > 0u || current) st_->cv.notify_all();
             }
-            if (st_->cur && (slot < 0 || st_->cur->slot == slot)) { st_->cancel_cur = true; current = true; }
-            st_->stats.cancelled += dead.size();
-            st_->cv.notify_all();
+            for (size_t i = 0u; i < n_batch; ++i) {
+                st_->store->release(batch[i]->rec);
+                batch[i].reset();
+            }
+            if (!more) break;
         }
-        for (auto& j : dead) st_->store->release(j->rec);
         if (current) std::lock_guard<std::mutex> copy(st_->copy_mu);
     }
     // Restore in progress: hold back writes.
@@ -285,10 +362,14 @@ public:
     bool stop(int64_t timeout_ms = 2000) {
         if (!st_) return true;
         cancel_slot(-1);
+        if (!th_.joinable()) {
+            st_.reset();
+            return true;
+        }
         { std::lock_guard<std::mutex> lk(st_->mu); st_->stop = st_->abort_sweep = true; st_->cv.notify_all(); }
         const auto end = Clock::now() + std::chrono::milliseconds(timeout_ms);
-        while (!st_->exited.load() && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        const bool ok = st_->exited.load();
+        while (!st_->exited.load(std::memory_order_acquire) && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool ok = st_->exited.load(std::memory_order_acquire);
         if (ok) th_.join(); else { st_->store->leak_fd(); th_.detach(); }
         st_.reset();
         return ok;
@@ -310,8 +391,12 @@ private:
         std::shared_ptr<SpillJob> cur;
         bool cancel_cur = false, stop = false, housekeeping = false, sweeping = false, abort_sweep = false;
         std::atomic<bool> exited{false}, paused{false}, fast{false};
+        std::shared_ptr<std::atomic<bool>> gpu_fault;
         std::atomic<int64_t> activity_ns{0};
         Stats stats;
+        bool is_gpu_faulted() const noexcept {
+            return gpu_fault && gpu_fault->load(std::memory_order_acquire);
+        }
     };
     enum class End { kDone, kCancelled, kFailed, kCrashed };
 
@@ -324,7 +409,7 @@ private:
     static size_t pace(State& s, size_t left, Clock::time_point& due, const bool& abort) {
         for (;;) {
             std::unique_lock<std::mutex> lk(s.mu);
-            if (abort) return 0;
+            if (abort || s.is_gpu_faulted()) return 0;
             const bool fast = s.fast.load();
             const bool busy = now_ns() - s.activity_ns.load(std::memory_order_relaxed) < 200000000LL;
             const bool hold = s.paused.load() || (busy && !fast && s.cfg.busy_write_mbps <= 0);
@@ -341,51 +426,112 @@ private:
         }
     }
 
-    static End write_job(State& s, SpillJob& j) {
+    static End write_job(State& s, SpillJob& j, bool& published, bool& released) {
+        published = false;
+        released = false;
+        if (s.is_gpu_faulted()) return End::kFailed;
         auto crash = [&](const char* stage, uint32_t b) { return s.crash && !s.crash(stage, b); };
         size_t cleared = 0;
-        if (!s.store->flush_clears(&cleared) || !s.store->mark_dirty(j.rec.blocks) || !s.store->sync()) return End::kFailed;
+        if (!s.store->flush_clears(&cleared)) return End::kFailed;
+        if (s.is_gpu_faulted()) return End::kFailed;
+        if (!s.store->mark_dirty(j.rec.blocks)) return End::kFailed;
+        if (s.is_gpu_faulted()) return End::kFailed;
+        if (!s.store->sync()) return End::kFailed;
         if (crash("cleared", 0)) return End::kCrashed;
         Record& r = j.rec;
         auto due = Clock::now();
         for (uint32_t b = 0; b < r.m.n_blocks; ++b) {
+            if (s.is_gpu_faulted()) return End::kFailed;
             const uint64_t off = static_cast<uint64_t>(b) * kBlockBytes;
             const size_t n = static_cast<size_t>(std::min<uint64_t>(kBlockBytes, r.m.payload_bytes - off));
             {
                 std::lock_guard<std::mutex> copy(s.copy_mu);
                 if (cancelled(s)) return End::kCancelled; // checked under copy_mu: see cancel_slot
+                if (s.is_gpu_faulted()) return End::kFailed;
                 if (n < kBlockBytes) std::memset(s.staging + n, 0, kBlockBytes - n);
                 if (!j.read(off, n, s.staging)) return End::kFailed;
+                if (s.is_gpu_faulted()) return End::kFailed;
             }
             r.crc[b] = block_crc(s.staging);
             if (crash("data", b)) return End::kCrashed;
             for (size_t done = 0; done < kBlockBytes;) {
                 const size_t piece = pace(s, kBlockBytes - done, due, s.cancel_cur);
-                if (piece == 0) return End::kCancelled;
+                if (piece == 0) return s.is_gpu_faulted() ? End::kFailed : End::kCancelled;
+                if (s.is_gpu_faulted()) return End::kFailed;
                 if (!s.store->write_piece(r.blocks[b], done, s.staging + done, piece)) return End::kFailed;
                 done += piece;
             }
         }
+        if (s.is_gpu_faulted()) return End::kFailed;
         if (!s.store->sync()) return End::kFailed;
         if (crash("entry", 0)) return End::kCrashed;
-        if (!s.store->write_entry(r) || !s.store->sync()) return End::kFailed;
-        s.store->publish(r);
+        if (s.is_gpu_faulted()) return End::kFailed;
+        // Prepare all throwing publication resources BEFORE writing the durable directory entry!
+        Store::PublishStage stage;
+        s.store->prepare_publish(r, &stage);
+        if (s.is_gpu_faulted()) return End::kFailed;
+        if (!s.store->write_entry(r)) {
+            s.store->release_written_entry(r);
+            released = true;
+            return End::kFailed;
+        }
+        if (s.is_gpu_faulted()) {
+            s.store->release_written_entry(r);
+            released = true;
+            return End::kFailed;
+        }
+        if (!s.store->sync()) {
+            s.store->release_written_entry(r);
+            released = true;
+            return End::kFailed;
+        }
+        if (s.is_gpu_faulted()) {
+            s.store->release_written_entry(r);
+            released = true;
+            return End::kFailed;
+        }
+        s.store->publish_prepared(stage); // noexcept, zero allocations!
+        published = true;
         if (crash("supersede", 0)) return End::kCrashed;
-        for (uint64_t uid : j.supersede) if (uid != r.m.uid) (void)s.store->drop(uid);
-        (void)s.store->flush_clears();
-        (void)s.store->flush_usage();
+        try {
+            for (uint64_t uid : j.supersede) {
+                if (s.is_gpu_faulted()) break;
+                if (uid != r.m.uid) (void)s.store->drop(uid);
+            }
+            if (!s.is_gpu_faulted()) {
+                (void)s.store->flush_clears();
+                (void)s.store->flush_usage();
+            }
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[ds41_engine] nvme_kv post-publish housekeeping exception uid=%016llx: %s\n",
+                         static_cast<unsigned long long>(r.m.uid), ex.what());
+        } catch (...) {
+            std::fprintf(stderr, "[ds41_engine] nvme_kv post-publish housekeeping unknown exception uid=%016llx\n",
+                         static_cast<unsigned long long>(r.m.uid));
+        }
         return End::kDone;
     }
 
     // Returns true when done, false when it should go on later (a job came in) or was stopped.
     static bool sweep(State& s) {
-        auto stopped = [&] { std::lock_guard<std::mutex> lk(s.mu); return s.abort_sweep || !s.q.empty(); };
+        if (s.is_gpu_faulted()) return true;
+        auto stopped = [&] {
+            if (s.is_gpu_faulted()) return true;
+            std::lock_guard<std::mutex> lk(s.mu);
+            return s.abort_sweep || !s.q.empty();
+        };
         // Entries first: after a crash their blocks are unreferenced and the bitmap still lists them.
-        if (!s.store->flush_clears() || !s.store->flush_usage() || !s.store->sync()) return true;
+        if (!s.store->flush_clears()) return true;
+        if (s.is_gpu_faulted()) return true;
+        if (!s.store->flush_usage()) return true;
+        if (s.is_gpu_faulted()) return true;
+        if (!s.store->sync()) return true;
         auto due = Clock::now();
         for (;;) {
+            if (s.is_gpu_faulted()) return true;
             const std::vector<uint32_t> todo = s.store->to_erase(64);
             if (todo.empty()) return true;
+            if (s.is_gpu_faulted()) return true;
             std::memset(s.staging, 0, kBlockBytes); // this thread's buffer; no job is running
             std::vector<uint32_t> done;
             bool go_on = true;
@@ -395,6 +541,7 @@ private:
                 while (at < kBlockBytes) {
                     const size_t n = pace(s, kBlockBytes - at, due, s.abort_sweep);
                     if (n == 0) break;
+                    if (s.is_gpu_faulted()) return true;
                     if (!s.store->write_piece(b, at, s.staging + at, n)) return true; // disk error: retried later
                     at += n;
                 }
@@ -402,8 +549,11 @@ private:
                 done.push_back(b);
             }
             if (!done.empty()) {
+                if (s.is_gpu_faulted()) return true;
                 if (!s.store->sync()) return true;
+                if (s.is_gpu_faulted()) return true;
                 if (s.crash && !s.crash("erased", 0)) return true;
+                if (s.is_gpu_faulted()) return true;
                 if (!s.store->mark_erased(done)) return true;
                 std::lock_guard<std::mutex> lk(s.mu);
                 s.stats.erased_blocks += done.size();
@@ -416,21 +566,55 @@ private:
 #if defined(__linux__)
         (void)::setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 15);
 #endif
-        if (s.init) s.init();
+        if (s.init) {
+            try {
+                s.init();
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[ds41_engine] nvme_kv writer init exception: %s\n", ex.what());
+            } catch (...) {
+                std::fprintf(stderr, "[ds41_engine] nvme_kv writer init unknown exception\n");
+            }
+        }
+        auto safe_release = [&](const Record& rec) noexcept {
+            try { s.store->release(rec); } catch (...) {}
+        };
         for (;;) {
             std::shared_ptr<SpillJob> j;
             {
                 std::unique_lock<std::mutex> lk(s.mu);
-                s.cv.wait(lk, [&] { return s.stop || s.housekeeping || !s.q.empty(); });
-                if (s.stop) return;
+                s.cv.wait(lk, [&] { return s.stop || s.is_gpu_faulted() || s.housekeeping || !s.q.empty(); });
+                if (s.stop || s.is_gpu_faulted()) {
+                    // On terminal GPU fence loss, immediately release remaining queued reservations
+                    // and exit WITHOUT touching s.staging, running more jobs, or sweeping!
+                    while (!s.q.empty()) {
+                        auto rem = std::move(s.q.front());
+                        s.q.pop_front();
+                        lk.unlock();
+                        safe_release(rem->rec);
+                        lk.lock();
+                    }
+                    s.housekeeping = false;
+                    s.cur.reset();
+                    s.cv.notify_all();
+                    return;
+                }
                 if (s.q.empty()) {
                     s.housekeeping = s.abort_sweep = false;
                     s.sweeping = true;
                     lk.unlock();
-                    const bool done = sweep(s);
+                    bool done = true;
+                    try {
+                        done = sweep(s);
+                    } catch (const std::exception& ex) {
+                        std::fprintf(stderr, "[ds41_engine] nvme_kv sweep exception: %s\n", ex.what());
+                        done = true;
+                    } catch (...) {
+                        std::fprintf(stderr, "[ds41_engine] nvme_kv sweep unknown exception\n");
+                        done = true;
+                    }
                     lk.lock();
                     s.sweeping = false;
-                    if (!done && !s.abort_sweep) s.housekeeping = true; // after the waiting job
+                    if (!done && !s.abort_sweep && !s.is_gpu_faulted()) s.housekeeping = true; // after the waiting job
                     s.cv.notify_all();
                     continue;
                 }
@@ -440,8 +624,37 @@ private:
                 s.cancel_cur = false;
             }
             const auto t0 = Clock::now();
-            const End e = write_job(s, *j);
-            if (e == End::kCancelled || e == End::kFailed) s.store->release(j->rec);
+            bool published = false;
+            bool released = false;
+            End e = End::kFailed;
+            try {
+                e = write_job(s, *j, published, released);
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[ds41_engine] nvme_kv spill exception uid=%016llx slot=%d published=%d: %s\n",
+                             static_cast<unsigned long long>(j->rec.m.uid), j->slot, published ? 1 : 0, ex.what());
+                e = published ? End::kDone : End::kFailed;
+            } catch (...) {
+                std::fprintf(stderr, "[ds41_engine] nvme_kv spill unknown exception uid=%016llx slot=%d published=%d\n",
+                             static_cast<unsigned long long>(j->rec.m.uid), j->slot, published ? 1 : 0);
+                e = published ? End::kDone : End::kFailed;
+            }
+            if (!published && !released && (e == End::kCancelled || e == End::kFailed)) safe_release(j->rec);
+            if (s.is_gpu_faulted()) {
+                // Immediately stop touching s.staging or scheduling further work!
+                std::unique_lock<std::mutex> lk(s.mu);
+                s.cur.reset();
+                s.housekeeping = false;
+                s.abort_sweep = true;
+                while (!s.q.empty()) {
+                    auto rem = std::move(s.q.front());
+                    s.q.pop_front();
+                    lk.unlock();
+                    safe_release(rem->rec);
+                    lk.lock();
+                }
+                s.cv.notify_all();
+                return;
+            }
             const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
             if (e != End::kCancelled) {
                 std::fprintf(stderr, "[ds41_engine] nvme_kv spill uid=%016llx slot=%d len=%d ckpt=%d MiB=%u sec=%.2f %s\n",
@@ -476,12 +689,26 @@ public:
 
     // staging: kStagingBytes, 4 KiB aligned; must outlive the reader, and forever once dead().
     void start(std::shared_ptr<Store> store, uint8_t* staging, int threads) {
-        st_ = std::make_shared<State>();
-        st_->store = std::move(store);
-        staging_ = staging;
-        for (int i = 0; i < std::max(1, threads); ++i) {
-            th_.emplace_back([s = st_] { run(*s); ++s->exited; });
+        auto st = std::make_shared<State>();
+        st->store = std::move(store);
+        const int n = std::max(1, threads);
+        std::vector<std::thread> started;
+        started.reserve(static_cast<size_t>(n));
+        try {
+            for (int i = 0; i < n; ++i) {
+                started.emplace_back([s = st] {
+                    try { run(*s); } catch (...) {}
+                    ++s->exited;
+                });
+            }
+        } catch (...) {
+            { std::lock_guard<std::mutex> lk(st->mu); st->stop = true; st->cv.notify_all(); }
+            for (auto& t : started) if (t.joinable()) t.join();
+            throw;
         }
+        st_ = std::move(st);
+        staging_ = staging;
+        th_ = std::move(started);
     }
     bool dead() const noexcept { return dead_; }
 
@@ -493,30 +720,36 @@ public:
         auto fail = [&](const char* m) { if (err) *err = m; return false; };
         if (!st_ || dead_) return fail("reader is off");
         const uint32_t n = r.m.n_blocks;
-        bool ok = launch(r, 0, 0);
-        for (uint32_t w = 0; w * kWindow < n; ++w) {
-            const int half = static_cast<int>(w & 1u);
-            if (!wait_window(deadline)) {
-                dead_ = true;
-                st_->store->leak_fd();
-                return fail("deadline exceeded with a read in flight");
+        try {
+            bool ok = launch(r, 0, 0);
+            for (uint32_t w = 0; w * kWindow < n; ++w) {
+                const int half = static_cast<int>(w & 1u);
+                if (!wait_window(deadline)) {
+                    dead_ = true;
+                    st_->store->leak_fd();
+                    return fail("deadline exceeded with a read in flight");
+                }
+                if (st_->io_error.load()) return fail("read error");
+                if (st_->bad_crc.load()) return fail("checksum mismatch");
+                const bool more = (w + 1u) * kWindow < n;
+                if (more && Clock::now() > deadline) return fail("deadline exceeded");
+                if (more) {
+                    if (!wait_half(half ^ 1)) return fail("device copy failed");
+                    ok = ok && launch(r, w + 1u, half ^ 1);
+                }
+                const uint64_t off = static_cast<uint64_t>(w) * kWindow * kBlockBytes;
+                const uint64_t end = std::min<uint64_t>(r.m.payload_bytes, off + kWindow * kBlockBytes);
+                if (!copy_out(half, off, static_cast<size_t>(end - off), window(half))) {
+                    (void)quiesce(deadline);
+                    return fail("device copy failed");
+                }
             }
-            if (st_->io_error.load()) return fail("read error");
-            if (st_->bad_crc.load()) return fail("checksum mismatch");
-            const bool more = (w + 1u) * kWindow < n;
-            if (more && Clock::now() > deadline) return fail("deadline exceeded");
-            if (more) {
-                if (!wait_half(half ^ 1)) return fail("device copy failed");
-                ok = ok && launch(r, w + 1u, half ^ 1);
-            }
-            const uint64_t off = static_cast<uint64_t>(w) * kWindow * kBlockBytes;
-            const uint64_t end = std::min<uint64_t>(r.m.payload_bytes, off + kWindow * kBlockBytes);
-            if (!copy_out(half, off, static_cast<size_t>(end - off), window(half))) {
-                (void)quiesce(deadline);
-                return fail("device copy failed");
-            }
+            return (ok && wait_half(0) && wait_half(1)) ? true : fail("device copy failed");
+        } catch (...) {
+            // Never return with queued/running reads targeting staging_ on host OOM or callback throw!
+            (void)quiesce(deadline);
+            throw;
         }
-        return (ok && wait_half(0) && wait_half(1)) ? true : fail("device copy failed");
     }
 
     // First 256 KiB of a record, checked (the token hash chain). Any thread, own buffer.
@@ -533,7 +766,10 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         const bool ok = st_->exited.load() == static_cast<int>(th_.size());
-        for (auto& t : th_) if (ok) t.join(); else t.detach();
+        for (auto& t : th_) {
+            if (!t.joinable()) continue;
+            if (ok) t.join(); else t.detach();
+        }
         if (!ok) { dead_ = true; st_->store->leak_fd(); }
         th_.clear();
         st_.reset();
@@ -558,10 +794,19 @@ private:
     bool launch(const Record& r, uint32_t w, int half) {
         std::lock_guard<std::mutex> lk(st_->mu);
         if (w == 0) { st_->io_error.store(false); st_->bad_crc.store(false); }
-        for (uint32_t i = 0; i < kWindow && w * kWindow + i < r.m.n_blocks; ++i) {
-            const uint32_t b = w * kWindow + i;
-            st_->q.push_back({r.blocks[b], r.crc[b], window(half) + static_cast<size_t>(i) * kBlockBytes});
-            ++st_->open;
+        const size_t base_q = st_->q.size();
+        const uint32_t base_open = st_->open;
+        try {
+            for (uint32_t i = 0; i < kWindow && w * kWindow + i < r.m.n_blocks; ++i) {
+                const uint32_t b = w * kWindow + i;
+                st_->q.push_back({r.blocks[b], r.crc[b], window(half) + static_cast<size_t>(i) * kBlockBytes});
+                ++st_->open;
+            }
+        } catch (...) {
+            // Atomic window rollback while holding st_->mu before any worker is notified!
+            st_->q.resize(base_q);
+            st_->open = base_open;
+            throw;
         }
         st_->cv.notify_all();
         return true;

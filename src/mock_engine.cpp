@@ -1,6 +1,7 @@
 #include "ds41_fast.h"
 #include "ds41_config.h"
 #include "ds41_glp.hpp"
+#include "ds41_grammar_mask.hpp"
 #include "ds41_kv_state.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_sched.hpp"
@@ -9,9 +10,11 @@
 #include "ds41_prefix_image.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -25,9 +28,19 @@ struct MockReq {
     int32_t generated = 0;
     int32_t prefill_done = 0;
     bool cancelled = false;
+    bool ignore_eos = false;
+    bool stepped = false;
     ds41_prefix_info_t prefix{};
     ds41::CedKvStateMachine kv;
     ds41::SkeletonSamIndex sam;
+    ds41::grammar::GrammarController grammar;
+};
+
+struct MockPrefixEntry {
+    uint64_t namespace_id = 0ULL;
+    uint64_t salt_id = 0ULL;
+    std::vector<int32_t> prompt;
+    ds41::prefix_image::Marks images;
 };
 
 struct ds41_engine_t {
@@ -39,9 +52,8 @@ struct ds41_engine_t {
     std::mutex mu;
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
-    // Mock prefix cache: the previous prompt stands in for a parked slot (LCP reuse).
-    std::vector<int32_t> last_prompt;
-    ds41::prefix_image::Marks last_images;
+    // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
+    std::deque<MockPrefixEntry> parked;
     ds41_prefix_stats_t prefix_stats{};
 };
 
@@ -55,7 +67,9 @@ static size_t mock_feature_elems(const ds41_image_ref_t& im) {
 
 static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t* params,
                                  const int32_t* prompt_tokens, size_t prompt_len,
-                                 ds41_image_ref_t* images, size_t num_images);
+                                 ds41_image_ref_t* images, size_t num_images,
+                                 const ds41_submit_opts_t* opts = nullptr,
+                                 uint32_t* out_cached_tokens = nullptr);
 
 extern "C" {
 
@@ -121,6 +135,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
+                             DS41_CAP_GRAMMAR_MASK |
                              (engine->cfg.enable_vision ? DS41_CAP_VISION_PACK_1214 : 0ULL);
     out_info->startup_digest = engine->startup_digest;
     out_info->cache_namespace_id = engine->cache_namespace_id;
@@ -154,41 +169,149 @@ ds41_status_t ds41_engine_submit(
     const int32_t* prompt_tokens,
     size_t prompt_len
 ) {
-    return mock_submit(engine, params, prompt_tokens, prompt_len, nullptr, 0u);
+    try {
+        return mock_submit(engine, params, prompt_tokens, prompt_len, nullptr, 0u, nullptr, nullptr);
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_submit_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+) {
+    try {
+        return mock_submit(engine, params, prompt_tokens, prompt_len, nullptr, 0u, opts, out_cached_tokens);
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_prompt_logprobs(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob
+) {
+    return ds41_engine_prompt_logprobs_cancellable(
+        engine, prompt_tokens, prompt_len, out_logprobs,
+        out_next_token_id, out_next_logprob, nullptr, nullptr);
+}
+
+ds41_status_t ds41_engine_prompt_logprobs_cancellable(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob,
+    ds41_cancel_check_fn should_cancel,
+    void* cancel_user
+) {
+    if (!engine || !prompt_tokens || prompt_len == 0u || !out_logprobs) return DS41_ERR_INVALID_ARG;
+    const bool want_next = (out_next_token_id != nullptr || out_next_logprob != nullptr);
+    const uint64_t max_len = engine->cfg.max_model_len ? static_cast<uint64_t>(engine->cfg.max_model_len)
+                                                       : static_cast<uint64_t>(ds41::kMaxCtx);
+    const uint64_t limit_len = want_next ? (max_len > 0u ? max_len - 1u : 0u) : max_len;
+    if (prompt_len > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        static_cast<uint64_t>(prompt_len) > limit_len) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0u; i < prompt_len; ++i) {
+        if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ds41::kVocabSize) return DS41_ERR_INVALID_ARG;
+    }
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (!engine->reqs.empty()) return DS41_ERR_ADMISSION;
+        if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
+        out_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
+        for (size_t i = 1u; i < prompt_len; ++i) {
+            if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
+            const float bucket = static_cast<float>((prompt_tokens[i] & 63) + 1) * 0.05f;
+            out_logprobs[i] = -0.75f - bucket;
+        }
+        if (out_next_token_id) *out_next_token_id = 32 + static_cast<int32_t>(prompt_len % 90u);
+        if (out_next_logprob) *out_next_logprob = -0.42f;
+        return DS41_OK;
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
 }
 
 } // extern "C"
 
 static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t* params,
                                  const int32_t* prompt_tokens, size_t prompt_len,
-                                 ds41_image_ref_t* images, size_t num_images) {
+                                 ds41_image_ref_t* images, size_t num_images,
+                                 const ds41_submit_opts_t* opts,
+                                 uint32_t* out_cached_tokens) {
+    if (out_cached_tokens) *out_cached_tokens = 0u;
     if (!engine || !params || (!prompt_tokens && prompt_len > 0)) return DS41_ERR_INVALID_ARG;
+    if (opts) {
+        if (opts->ignore_eos > 1u) return DS41_ERR_INVALID_ARG;
+        for (size_t i = 0u; i < sizeof(opts->reserved); ++i) {
+            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
+        }
+    }
     const char* sample_err = nullptr;
     if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err)) {
         return DS41_ERR_INVALID_ARG;
     }
     if (params->max_tokens <= 0) return DS41_ERR_INVALID_ARG;
+    const uint64_t max_model_len = engine->cfg.max_model_len ? static_cast<uint64_t>(engine->cfg.max_model_len)
+                                                             : static_cast<uint64_t>(ds41::kMaxCtx);
+    const uint64_t req_max_tok = static_cast<uint64_t>(params->max_tokens);
+    if (prompt_len > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        static_cast<uint64_t>(prompt_len) >= max_model_len ||
+        req_max_tok > (max_model_len - static_cast<uint64_t>(prompt_len))) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0u; i < prompt_len; ++i) {
+        if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ds41::kVocabSize) return DS41_ERR_INVALID_ARG;
+    }
     std::lock_guard<std::mutex> lk(engine->mu);
     if (engine->reqs.size() >= engine->cfg.max_slots) return DS41_ERR_ADMISSION;
     if (engine->reqs.count(params->request_id)) return DS41_ERR_INVALID_ARG;
 
+    const uint64_t req_salt_id = opts ? opts->cache_salt_hash : 0ULL;
+
     MockReq r;
     r.params = *params;
+    r.ignore_eos = (opts != nullptr && opts->ignore_eos != 0u);
     if (r.params.top_k < 0) r.params.top_k = 0;
     r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
     r.sam.append_tokens(prompt_tokens, prompt_len);
     {
-        size_t lcp = 0;
-        const size_t n = std::min(prompt_len, engine->last_prompt.size());
-        while (lcp < n && engine->last_prompt[lcp] == prompt_tokens[lcp]) ++lcp;
         ds41::prefix_image::Marks marks(num_images);
         for (size_t i = 0u; i < num_images; ++i) {
             marks[i] = {static_cast<int32_t>(images[i].span_start), static_cast<int32_t>(images[i].span_len),
                         images[i].n_vit_h, images[i].n_vit_w, {}};
             std::memcpy(marks[i].id.data(), images[i].source_id, marks[i].id.size());
         }
-        lcp = static_cast<size_t>(ds41::prefix_image::reuse_cap(
-            engine->last_images, marks, static_cast<int32_t>(lcp), 2048, false).cap);
+        size_t lcp = 0;
+        if (engine->cfg.reuse_exact && prompt_len > 0) {
+            for (const auto& entry : engine->parked) {
+                if (entry.namespace_id != engine->cache_namespace_id || entry.salt_id != req_salt_id) continue;
+                size_t cur = 0;
+                const size_t n = std::min(prompt_len, entry.prompt.size());
+                while (cur < n && entry.prompt[cur] == prompt_tokens[cur]) ++cur;
+                cur = static_cast<size_t>(ds41::prefix_image::reuse_cap(
+                    entry.images, marks, static_cast<int32_t>(cur), 2048, false).cap);
+                if (cur > lcp) lcp = cur;
+            }
+        }
         bool have_data = true;
         for (size_t i = 0u; i < num_images; ++i) {
             auto& im = images[i];
@@ -210,19 +333,48 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
             }
         }
         if (!have_data) return DS41_ERR_IMAGE_DATA;
-        engine->last_images = std::move(marks);
         r.prefix.prompt_tokens = static_cast<uint32_t>(prompt_len);
         r.prefix.reused_tokens = static_cast<uint32_t>(lcp);
         r.prefix.kind = (lcp == 0) ? DS41_PREFIX_KIND_MISS
                       : (lcp == prompt_len ? DS41_PREFIX_KIND_EXACT : DS41_PREFIX_KIND_CKPT);
         switch (r.prefix.kind) {
-            case DS41_PREFIX_KIND_EXACT: engine->prefix_stats.exact_hits++; break;
-            case DS41_PREFIX_KIND_CKPT:  engine->prefix_stats.ckpt_hits++; break;
-            default:                     engine->prefix_stats.misses++; break;
+            case DS41_PREFIX_KIND_EXACT:
+                engine->prefix_stats.exact_hits++;
+                engine->metrics.prefix_cache_hits++;
+                break;
+            case DS41_PREFIX_KIND_CKPT:
+                engine->prefix_stats.ckpt_hits++;
+                engine->metrics.prefix_cache_hits++;
+                break;
+            default:
+                engine->prefix_stats.misses++;
+                break;
         }
         engine->prefix_stats.reused_tokens_total += lcp;
         engine->prefix_stats.prefilled_tokens_total += prompt_len - lcp;
-        engine->last_prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
+        if (lcp > 0) {
+            for (size_t i = 0u; i < lcp; ++i) {
+                const int32_t tok = prompt_tokens[i];
+                r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
+            }
+            r.prefill_done = static_cast<int32_t>(lcp);
+        }
+        if (out_cached_tokens) *out_cached_tokens = static_cast<uint32_t>(lcp);
+        if (engine->cfg.reuse_exact && prompt_len > 0) {
+            for (auto it = engine->parked.begin(); it != engine->parked.end(); ++it) {
+                if (it->namespace_id == engine->cache_namespace_id && it->salt_id == req_salt_id) {
+                    engine->parked.erase(it);
+                    break;
+                }
+            }
+            MockPrefixEntry pe;
+            pe.namespace_id = engine->cache_namespace_id;
+            pe.salt_id = req_salt_id;
+            pe.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
+            pe.images = std::move(marks);
+            engine->parked.push_back(std::move(pe));
+            if (engine->parked.size() > 64u) engine->parked.pop_front();
+        }
     }
     engine->reqs.emplace(params->request_id, std::move(r));
     engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
@@ -301,6 +453,20 @@ ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
     return DS41_OK;
 }
 
+ds41_status_t ds41_engine_set_request_grammar(
+    ds41_engine_t* engine,
+    uint64_t request_id,
+    const ds41_grammar_hooks_t* hooks
+) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    auto it = engine->reqs.find(request_id);
+    if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
+    if (it->second.stepped || it->second.cancelled) return DS41_ERR_INVALID_ARG;
+    if (!it->second.grammar.install(hooks)) return DS41_ERR_INVALID_ARG;
+    return DS41_OK;
+}
+
 ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     try {
@@ -336,6 +502,7 @@ ds41_status_t ds41_engine_step_early(
     void* user
 ) {
     if (!engine || !out_tokens || !out_count) return DS41_ERR_INVALID_ARG;
+    try {
     std::lock_guard<std::mutex> lk(engine->mu);
     *out_count = 0;
     if (engine->reqs.empty()) return DS41_OK;
@@ -351,6 +518,7 @@ ds41_status_t ds41_engine_step_early(
     auto pf_plan = ds41::plan_interleaved_prefill(pf_q, 2048);
     for (const auto& sl : pf_plan) {
         auto& r = engine->reqs.at(sl.request_id);
+        r.stepped = true;
         for (int32_t i = 0; i < sl.chunk_tokens; ++i) {
             int32_t tok = r.prompt[r.prefill_done++];
             r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
@@ -379,24 +547,118 @@ ds41_status_t ds41_engine_step_early(
 
     // 4. Deterministic FP64 Philox4x32 mock decode tokens
     static constexpr int32_t kMockVocab = 256;
+    static constexpr int32_t kMockThinkEndId = 128799; // builtin_fallback </think>
     float logits[kMockVocab];
+    const uint32_t g_words = ds41::grammar::vocab_words(ds41::kVocabSize);
+    ds41::grammar::StagedGrammarMasks g_staged;
     for (const auto& al : allocs) {
         if (*out_count >= max_out_tokens) break;
         auto& r = engine->reqs.at(al.request_id);
-        uint64_t pos = static_cast<uint64_t>(r.kv.committed_len());
-        for (int i = 0; i < kMockVocab; ++i) {
-            logits[i] = -2.0f + ((i == ((static_cast<int>(pos) % 90) + 32)) ? 6.0f : 0.0f);
+        r.stepped = true;
+        const uint64_t pos = static_cast<uint64_t>(r.kv.committed_len());
+        const uint64_t grammar_anchor_pos = (pos > 0ULL) ? (pos - 1ULL) : 0ULL;
+        int32_t tok = ds41::kEosTokenId;
+        bool grammar_complete = false;
+        bool grammar_fault = false;
+
+        if (r.grammar.active()) {
+            g_staged.reset(1, g_words);
+            if (!r.grammar.build_verify_masks(nullptr, 0u, g_words, g_staged.masks.data(), g_staged.row_active.data())) {
+                grammar_fault = true;
+            } else {
+                const bool active = g_staged.row_active[0] != 0u;
+                const uint32_t* mask_row = active ? g_staged.row_ptr(0) : nullptr;
+                const auto allowed_id = [&](int32_t id) -> bool {
+                    return !active || ds41::grammar::bit_allowed(mask_row, g_words, id);
+                };
+                // Unarmed reasoning mode (when </think> is allowed): only emit preferred mock
+                // reasoning tokens if they are ACTUALLY allowed by the active mask (P2-01)!
+                bool picked = false;
+                if (!active || allowed_id(kMockThinkEndId)) {
+                    const int32_t pref = (r.generated < 2)
+                        ? (static_cast<int32_t>('a') + 10 + r.generated)
+                        : kMockThinkEndId;
+                    if (allowed_id(pref)) {
+                        tok = pref;
+                        picked = true;
+                    }
+                }
+                if (!picked) {
+                    // Masked exact Philox4x32 Gumbel-Max over ALL allowed token IDs across [0, ds41::kVocabSize)
+                    const bool greedy = !(r.params.temperature > 0.0f);
+                    const double inv_t = greedy ? 1.0 : (1.0 / static_cast<double>(r.params.temperature));
+                    double best_score = -std::numeric_limits<double>::infinity();
+                    int32_t best_id = -1;
+                    for (uint32_t wi = 0u; wi < g_words; ++wi) {
+                        uint32_t w = active ? mask_row[wi] : 0xFFFFFFFFu;
+                        while (w != 0u) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(w));
+                            w &= (w - 1u);
+                            const int32_t i = static_cast<int32_t>((wi << 5u) | bit);
+                            if (i >= ds41::kVocabSize) break;
+                            float base = -2.0f + ((i < 266 && i == ((static_cast<int>(pos) % 90) + 32)) ? 1.5f : 0.0f);
+                            if (i == (static_cast<int>('}') + 10) || i == (static_cast<int>(']') + 10) ||
+                                i == (static_cast<int>('"') + 10) || i == ds41::kEosTokenId) {
+                                base += 2.5f;
+                            } else if (i == (static_cast<int>('\t') + 10) || i == (static_cast<int>('\n') + 10) ||
+                                       i == (static_cast<int>('\r') + 10) || i == (static_cast<int>(' ') + 10)) {
+                                base -= 1.0f;
+                            } else if (i >= (static_cast<int>('0') + 10) && i <= (static_cast<int>('9') + 10)) {
+                                base += 1.0f;
+                            }
+                            double score = static_cast<double>(base);
+                            if (!greedy) {
+                                score = std::fma(
+                                    score, inv_t,
+                                    ds41::Philox4x32::gumbel_f64(r.params.seed, grammar_anchor_pos, static_cast<uint32_t>(i)));
+                            }
+                            if (best_id < 0 || score > best_score || (score == best_score && i < best_id)) {
+                                best_score = score;
+                                best_id = i;
+                            }
+                        }
+                    }
+                    if (best_id < 0) {
+                        grammar_fault = true;
+                    } else {
+                        tok = best_id;
+                    }
+                }
+            }
+            if (!grammar_fault) {
+                const int32_t g_rc = r.grammar.advance_committed(&tok, 1u);
+                if (g_rc == ds41::grammar::kAdvanceComplete) {
+                    grammar_complete = true;
+                } else if (g_rc != ds41::grammar::kAdvanceContinue) {
+                    grammar_fault = true;
+                }
+            }
+        } else {
+            for (int i = 0; i < kMockVocab; ++i) {
+                logits[i] = -2.0f + ((i == ((static_cast<int>(pos) % 90) + 32)) ? 6.0f : 0.0f);
+            }
+            ds41::SampleParams sp{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k};
+            tok = ds41::sample_token_exact(logits, kMockVocab, pos, sp);
         }
-        ds41::SampleParams sp{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k};
-        int32_t tok = ds41::sample_token_exact(logits, kMockVocab, pos, sp);
+
+        if (grammar_fault) {
+            out_tokens[(*out_count)++] = {
+                al.request_id, ds41::kEosTokenId, 1, ds41::numeric_guard::kFinishReasonFault, 0,
+                static_cast<uint8_t>(ds41::numeric_guard::Fault::kGrammar)
+            };
+            finished_ids.push_back(al.request_id);
+            continue;
+        }
+
         r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
         r.sam.append_tokens(&tok, 1);
         r.generated++;
 
         engine->metrics.emitted_tokens_total += 1;
 
-        bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
-        uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1 : 2) : 0;
+        const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
+        bool done = (r.generated >= r.params.max_tokens) || hit_eos || grammar_complete;
+        uint8_t reason = done ? ((hit_eos || grammar_complete) ? 1 : 2) : 0;
         const ds41_step_token_t st{al.request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0};
         if (on_early && !done && r.generated == 1 && allocs.size() > 1u) {
             on_early(user, &st, 1u);
@@ -413,6 +675,11 @@ ds41_status_t ds41_engine_step_early(
     for (const auto& [_, r] : engine->reqs) kv_sum += static_cast<uint32_t>(r.kv.committed_len());
     engine->metrics.kv_used_tokens = kv_sum;
     return DS41_OK;
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
 }
 
 ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t /*timeout_ms*/) {

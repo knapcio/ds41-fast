@@ -13,7 +13,7 @@ void debug_act_quant_mxfp8(
     launch_act_quant_mxfp8(d_x_bf16, d_act_fp8, d_act_scale, M, K, stream);
 }
 
-void debug_linear_fp8_prequant(
+cudaError_t debug_linear_fp8_prequant(
     const uint8_t* d_act_fp8,
     const uint8_t* d_act_scale,
     const Fp8WeightView& w,
@@ -23,9 +23,11 @@ void debug_linear_fp8_prequant(
     int w_row_off, int w_col_off,
     cudaStream_t stream
 ) {
-    launch_linear_fp8_prequant(
+    const cudaError_t err = launch_linear_fp8_prequant(
         d_act_fp8, d_act_scale, w, d_out, out_bf16,
         M, N, K, w_row_off, w_col_off, stream);
+    const cudaError_t tls_err = ds41_consume_cublaslt_fatal();
+    return (err != cudaSuccess) ? err : tls_err;
 }
 
 bool debug_verify_cert_int8_wide_parity_gpu(
@@ -168,17 +170,30 @@ bool debug_verify_cert_int8_wide_parity_gpu(
     ch.vocab_offset = vocab_off;
     ch.hidden_size  = K;
 
-    launch_rt_cert_int8_lmhead_pass1(
-        d_X, ch, d_xnorm, d_seeds, d_pos, d_temps,
-        d_coarse, d_lb, d_sv, d_nsurv, M, V_local, K, vocab_off, 0);
-    launch_rt_cert_int8_lmhead_rescore(
-        d_X, d_W, ch, d_xnorm, d_sv, d_seeds, d_pos, d_temps,
-        d_coarse, d_lb, d_sids, d_nsurv, d_c_sc, d_c_id, M, V_local, K, vocab_off, 0);
+    if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
+            d_X, ch, d_xnorm, d_seeds, d_pos, d_temps,
+            d_coarse, d_lb, d_sv, d_nsurv, M, V_local, K, vocab_off, 0),
+            "debug cert_int8 pass1", err_out) ||
+        !check_cuda(launch_rt_cert_int8_lmhead_rescore(
+            d_X, d_W, ch, d_xnorm, d_sv, d_seeds, d_pos, d_temps,
+            d_coarse, d_lb, d_sids, d_nsurv, d_c_sc, d_c_id, M, V_local, K, vocab_off, 0),
+            "debug cert_int8 rescore", err_out)) {
+        cleanup();
+        return false;
+    }
 
-    launch_linear_dense<false, 0>(
-        d_X, d_W, ds41::pack::DTYPE_BF16, d_logits, M, V_local, K, 1.0f, nullptr, 0);
+    if (!check_cuda(launch_linear_dense<false, 0>(
+                        d_X, d_W, ds41::pack::DTYPE_BF16, d_logits, M, V_local, K, 1.0f, nullptr, 0),
+                    "debug cert_int8 ref dense", err_out)) {
+        cleanup();
+        return false;
+    }
     rt_lm_head_local_argmax_kernel<<<M, 256>>>(
         d_logits, d_seeds, d_pos, d_temps, d_r_sc, d_r_id, M, V_local, vocab_off);
+    if (!check_cuda(cudaPeekAtLastError(), "debug cert_int8 ref argmax", err_out)) {
+        cleanup();
+        return false;
+    }
 
     if (!check_cuda(cudaDeviceSynchronize(), "sync cert_int8 parity", err_out)) {
         cleanup();
@@ -187,10 +202,13 @@ bool debug_verify_cert_int8_wide_parity_gpu(
 
     std::vector<double> h_c_sc(static_cast<size_t>(M)), h_r_sc(static_cast<size_t>(M));
     std::vector<int32_t> h_c_id(static_cast<size_t>(M)), h_r_id(static_cast<size_t>(M));
-    cudaMemcpy(h_c_sc.data(), d_c_sc, static_cast<size_t>(M) * sizeof(double), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_c_id.data(), d_c_id, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_r_sc.data(), d_r_sc, static_cast<size_t>(M) * sizeof(double), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_r_id.data(), d_r_id, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    if (!check_cuda(cudaMemcpy(h_c_sc.data(), d_c_sc, static_cast<size_t>(M) * sizeof(double), cudaMemcpyDeviceToHost), "D2H c_sc", err_out) ||
+        !check_cuda(cudaMemcpy(h_c_id.data(), d_c_id, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "D2H c_id", err_out) ||
+        !check_cuda(cudaMemcpy(h_r_sc.data(), d_r_sc, static_cast<size_t>(M) * sizeof(double), cudaMemcpyDeviceToHost), "D2H r_sc", err_out) ||
+        !check_cuda(cudaMemcpy(h_r_id.data(), d_r_id, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "D2H r_id", err_out)) {
+        cleanup();
+        return false;
+    }
 
     for (int m = 0; m < M; ++m) {
         if (h_c_id[m] != h_r_id[m] ||
@@ -206,52 +224,113 @@ bool debug_verify_cert_int8_wide_parity_gpu(
     }
 
     if (out_cert_ms != nullptr || out_bf16_ms != nullptr) {
-        cudaEvent_t ev0, ev1;
-        cudaEventCreate(&ev0);
-        cudaEventCreate(&ev1);
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        if (!check_cuda(cudaEventCreate(&ev0), "create ev0", err_out) ||
+            !check_cuda(cudaEventCreate(&ev1), "create ev1", err_out)) {
+            if (ev0) cudaEventDestroy(ev0);
+            if (ev1) cudaEventDestroy(ev1);
+            cleanup();
+            return false;
+        }
         constexpr int kWarm = 4, kIters = 12;
         for (int w = 0; w < kWarm; ++w) {
-            launch_rt_cert_int8_lmhead_pass1(
-                d_X, ch, d_xnorm, d_seeds, d_pos, d_temps,
-                d_coarse, d_lb, d_sv, d_nsurv, M, V_local, K, vocab_off, 0);
-            launch_rt_cert_int8_lmhead_rescore(
-                d_X, d_W, ch, d_xnorm, d_sv, d_seeds, d_pos, d_temps,
-                d_coarse, d_lb, d_sids, d_nsurv, d_c_sc, d_c_id, M, V_local, K, vocab_off, 0);
+            if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
+                    d_X, ch, d_xnorm, d_seeds, d_pos, d_temps,
+                    d_coarse, d_lb, d_sv, d_nsurv, M, V_local, K, vocab_off, 0),
+                    "debug cert_int8 warm pass1", err_out) ||
+                !check_cuda(launch_rt_cert_int8_lmhead_rescore(
+                    d_X, d_W, ch, d_xnorm, d_sv, d_seeds, d_pos, d_temps,
+                    d_coarse, d_lb, d_sids, d_nsurv, d_c_sc, d_c_id, M, V_local, K, vocab_off, 0),
+                    "debug cert_int8 warm rescore", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+                cleanup();
+                return false;
+            }
         }
-        cudaDeviceSynchronize();
-        cudaEventRecord(ev0);
+        if (!check_cuda(cudaDeviceSynchronize(), "debug cert_int8 warm sync", err_out) ||
+            !check_cuda(cudaEventRecord(ev0), "debug cert_int8 ev0", err_out)) {
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            cleanup();
+            return false;
+        }
         for (int it = 0; it < kIters; ++it) {
-            launch_rt_cert_int8_lmhead_pass1(
-                d_X, ch, d_xnorm, d_seeds, d_pos, d_temps,
-                d_coarse, d_lb, d_sv, d_nsurv, M, V_local, K, vocab_off, 0);
-            launch_rt_cert_int8_lmhead_rescore(
-                d_X, d_W, ch, d_xnorm, d_sv, d_seeds, d_pos, d_temps,
-                d_coarse, d_lb, d_sids, d_nsurv, d_c_sc, d_c_id, M, V_local, K, vocab_off, 0);
+            if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
+                    d_X, ch, d_xnorm, d_seeds, d_pos, d_temps,
+                    d_coarse, d_lb, d_sv, d_nsurv, M, V_local, K, vocab_off, 0),
+                    "debug cert_int8 bench pass1", err_out) ||
+                !check_cuda(launch_rt_cert_int8_lmhead_rescore(
+                    d_X, d_W, ch, d_xnorm, d_sv, d_seeds, d_pos, d_temps,
+                    d_coarse, d_lb, d_sids, d_nsurv, d_c_sc, d_c_id, M, V_local, K, vocab_off, 0),
+                    "debug cert_int8 bench rescore", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+                cleanup();
+                return false;
+            }
         }
-        cudaEventRecord(ev1);
-        cudaEventSynchronize(ev1);
+        if (!check_cuda(cudaEventRecord(ev1), "debug cert_int8 ev1", err_out) ||
+            !check_cuda(cudaEventSynchronize(ev1), "debug cert_int8 sync ev1", err_out)) {
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            cleanup();
+            return false;
+        }
         float ms_c = 0.0f;
-        cudaEventElapsedTime(&ms_c, ev0, ev1);
+        if (!check_cuda(cudaEventElapsedTime(&ms_c, ev0, ev1), "debug cert_int8 elapsed", err_out)) {
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            cleanup();
+            return false;
+        }
         if (out_cert_ms) *out_cert_ms = static_cast<double>(ms_c) / kIters;
 
         for (int w = 0; w < kWarm; ++w) {
-            launch_linear_dense<false, 0>(
-                d_X, d_W, ds41::pack::DTYPE_BF16, d_logits, M, V_local, K, 1.0f, nullptr, 0);
+            if (!check_cuda(launch_linear_dense<false, 0>(
+                                d_X, d_W, ds41::pack::DTYPE_BF16, d_logits, M, V_local, K, 1.0f, nullptr, 0),
+                            "debug cert_int8 bf16 warm dense", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+                cleanup();
+                return false;
+            }
             rt_lm_head_local_argmax_kernel<<<M, 256>>>(
                 d_logits, d_seeds, d_pos, d_temps, d_r_sc, d_r_id, M, V_local, vocab_off);
+            if (!check_cuda(cudaPeekAtLastError(), "debug cert_int8 bf16 warm argmax", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+                cleanup();
+                return false;
+            }
         }
-        cudaDeviceSynchronize();
-        cudaEventRecord(ev0);
+        if (!check_cuda(cudaDeviceSynchronize(), "debug cert_int8 bf16 warm sync", err_out) ||
+            !check_cuda(cudaEventRecord(ev0), "debug cert_int8 bf16 ev0", err_out)) {
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            cleanup();
+            return false;
+        }
         for (int it = 0; it < kIters; ++it) {
-            launch_linear_dense<false, 0>(
-                d_X, d_W, ds41::pack::DTYPE_BF16, d_logits, M, V_local, K, 1.0f, nullptr, 0);
+            if (!check_cuda(launch_linear_dense<false, 0>(
+                                d_X, d_W, ds41::pack::DTYPE_BF16, d_logits, M, V_local, K, 1.0f, nullptr, 0),
+                            "debug cert_int8 bf16 bench dense", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+                cleanup();
+                return false;
+            }
             rt_lm_head_local_argmax_kernel<<<M, 256>>>(
                 d_logits, d_seeds, d_pos, d_temps, d_r_sc, d_r_id, M, V_local, vocab_off);
+            if (!check_cuda(cudaPeekAtLastError(), "debug cert_int8 bf16 bench argmax", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+                cleanup();
+                return false;
+            }
         }
-        cudaEventRecord(ev1);
-        cudaEventSynchronize(ev1);
+        if (!check_cuda(cudaEventRecord(ev1), "debug cert_int8 bf16 ev1", err_out) ||
+            !check_cuda(cudaEventSynchronize(ev1), "debug cert_int8 bf16 sync ev1", err_out)) {
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            cleanup();
+            return false;
+        }
         float ms_b = 0.0f;
-        cudaEventElapsedTime(&ms_b, ev0, ev1);
+        if (!check_cuda(cudaEventElapsedTime(&ms_b, ev0, ev1), "debug cert_int8 bf16 elapsed", err_out)) {
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            cleanup();
+            return false;
+        }
         if (out_bf16_ms) *out_bf16_ms = static_cast<double>(ms_b) / kIters;
 
         cudaEventDestroy(ev0);
@@ -282,8 +361,12 @@ bool debug_verify_p17c_cert_head_gpu(
     P17cCertBenchStats* out_stats,
     std::string* err_out
 ) {
-    if (M <= 0 || M > 64 || V_local <= 0 || mode < 0 || mode > 5) {
+    if (M <= 0 || M > ds41::conc_unify::kCertInt8ExtMaxM || V_local <= 0 || mode < 0 || mode > 6) {
         if (err_out) *err_out = "invalid args to debug_verify_p17c_cert_head_gpu";
+        return false;
+    }
+    if ((dist_kind == 4 || dist_kind == 5) && V_local < 2) {
+        if (err_out) *err_out = "quarantine dist_kind requires V_local >= 2";
         return false;
     }
     const int K = kHiddenSize; // 5120
@@ -338,6 +421,48 @@ bool debug_verify_p17c_cert_head_gpu(
                 h_W[static_cast<size_t>(tie_rows[r]) * K + k] = (k < 64) ? __float2bfloat16(0.35f) : __float2bfloat16(0.0f);
             }
         }
+    } else if (dist_kind == 4) {
+        // Numerical quarantine overflow test: finite-norm X, one vocab row whose BF16 dot product
+        // overflows FP32 on rows 0 and M-1 (4.0 * 2^126 -> +inf), while interior rows stay finite!
+        for (auto& x : h_X) x = __float2bfloat16(rand_gauss(rng) * 0.05f);
+        for (auto& w : h_W) w = __float2bfloat16(rand_gauss(rng) * 0.025f);
+        for (int m = 0; m < M; ++m) {
+            const bool make_ov = (m == 0 || m == M - 1);
+            h_X[static_cast<size_t>(m) * K + 0] = __float2bfloat16(make_ov ? 4.0f : 0.0f);
+            for (int k = 1; k < 64; ++k) {
+                h_X[static_cast<size_t>(m) * K + k] = __float2bfloat16(1.0f);
+            }
+        }
+        const int v_ov = (V_local > 37) ? 37 : (V_local - 1);
+        const int v_ok = (v_ov == 0) ? 1 : 0;
+        for (int k = 0; k < K; ++k) {
+            h_W[static_cast<size_t>(v_ov) * K + k] = __float2bfloat16(0.0f);
+            h_W[static_cast<size_t>(v_ok) * K + k] = (k >= 1 && k < 64) ? __float2bfloat16(0.25f) : __float2bfloat16(0.0f);
+        }
+        // 2^126 (~8.507059e37) is exactly representable in BF16; 4.0 * 2^126 overflows FP32!
+        h_W[static_cast<size_t>(v_ov) * K + 0] = __float2bfloat16(8.507059173023462e37f);
+    } else if (dist_kind == 5) {
+        // Cancellation-after-overflow regression: W[0]=-2^126 * X[0]=4 overflows K-step 0 to -inf,
+        // while W[16]=+2^126 * X[16]=2 makes the quantized approximation finite (-1.7014e38, err~3.5e35)!
+        for (auto& x : h_X) x = __float2bfloat16(rand_gauss(rng) * 0.05f);
+        for (auto& w : h_W) w = __float2bfloat16(rand_gauss(rng) * 0.025f);
+        for (int m = 0; m < M; ++m) {
+            const bool make_ov = (m == 0 || m == M - 1);
+            h_X[static_cast<size_t>(m) * K + 0]  = __float2bfloat16(make_ov ? 4.0f : 0.0f);
+            h_X[static_cast<size_t>(m) * K + 16] = __float2bfloat16(make_ov ? 2.0f : 0.0f);
+            for (int k = 1; k < 64; ++k) {
+                if (k == 16) continue;
+                h_X[static_cast<size_t>(m) * K + k] = __float2bfloat16(1.0f);
+            }
+        }
+        const int v_ov = (V_local > 37) ? 37 : (V_local - 1);
+        const int v_ok = (v_ov == 0) ? 1 : 0;
+        for (int k = 0; k < K; ++k) {
+            h_W[static_cast<size_t>(v_ov) * K + k] = __float2bfloat16(0.0f);
+            h_W[static_cast<size_t>(v_ok) * K + k] = (k >= 1 && k < 64 && k != 16) ? __float2bfloat16(0.25f) : __float2bfloat16(0.0f);
+        }
+        h_W[static_cast<size_t>(v_ov) * K + 0]  = __float2bfloat16(-8.507059173023462e37f);
+        h_W[static_cast<size_t>(v_ov) * K + 16] = __float2bfloat16(8.507059173023462e37f);
     } else {
         // Realistic LLM head scale: x ~ N(0, 1.0^2) (||x|| ~ 71), w ~ N(0, 0.03^2) (||w|| ~ 2.15)
         for (auto& x : h_X) x = __float2bfloat16(rand_gauss(rng) * 1.0f);
@@ -435,9 +560,10 @@ bool debug_verify_p17c_cert_head_gpu(
         if (d_r_id) cudaFree(d_r_id);
     };
 
+    constexpr size_t kCertBufM = static_cast<size_t>(ds41::conc_unify::kCertInt8ExtMaxM);
     const size_t coarse_elems = std::max<size_t>(
-        static_cast<size_t>(64) * static_cast<size_t>(V_local),
-        static_cast<size_t>(64) * 48u * 2u);
+        kCertBufM * static_cast<size_t>(V_local),
+        kCertBufM * 48u * 2u);
     const size_t flush_elems = run_bench_cold_l2 ? (48ULL * 1024ULL * 1024ULL / sizeof(uint32_t)) : 256ULL;
     if (!check_cuda(cudaStreamCreate(&stream), "create stream", err_out) ||
         !check_cuda(cudaMalloc(&d_X, h_X.size() * sizeof(__nv_bfloat16)), "malloc d_X", err_out) ||
@@ -446,12 +572,12 @@ bool debug_verify_p17c_cert_head_gpu(
         !check_cuda(cudaMalloc(&d_sc, static_cast<size_t>(V_local) * sizeof(float)), "malloc d_sc", err_out) ||
         !check_cuda(cudaMalloc(&d_wn, static_cast<size_t>(V_local) * sizeof(float)), "malloc d_wn", err_out) ||
         !check_cuda(cudaMalloc(&d_bd, static_cast<size_t>(V_local) * sizeof(float)), "malloc d_bd", err_out) ||
-        !check_cuda(cudaMalloc(&d_xnorm, 64u * sizeof(float)), "malloc d_xnorm", err_out) ||
+        !check_cuda(cudaMalloc(&d_xnorm, kCertBufM * sizeof(float)), "malloc d_xnorm", err_out) ||
         !check_cuda(cudaMalloc(&d_coarse, coarse_elems * sizeof(double)), "malloc d_coarse", err_out) ||
-        !check_cuda(cudaMalloc(&d_lb, 64u * sizeof(unsigned long long)), "malloc d_lb", err_out) ||
-        !check_cuda(cudaMalloc(&d_sv, 64u * sizeof(unsigned long long)), "malloc d_sv", err_out) ||
+        !check_cuda(cudaMalloc(&d_lb, kCertBufM * sizeof(unsigned long long)), "malloc d_lb", err_out) ||
+        !check_cuda(cudaMalloc(&d_sv, kCertBufM * sizeof(unsigned long long)), "malloc d_sv", err_out) ||
         !check_cuda(cudaMalloc(&d_sids, static_cast<size_t>(16) * static_cast<size_t>(V_local) * sizeof(int32_t)), "malloc d_sids", err_out) ||
-        !check_cuda(cudaMalloc(&d_nsurv, 64u * sizeof(int32_t)), "malloc d_nsurv", err_out) ||
+        !check_cuda(cudaMalloc(&d_nsurv, kCertBufM * sizeof(int32_t)), "malloc d_nsurv", err_out) ||
         !check_cuda(cudaMalloc(&d_seeds, static_cast<size_t>(M) * sizeof(uint64_t)), "malloc d_seeds", err_out) ||
         !check_cuda(cudaMalloc(&d_pos, static_cast<size_t>(M) * sizeof(uint64_t)), "malloc d_pos", err_out) ||
         !check_cuda(cudaMalloc(&d_temps, static_cast<size_t>(M) * sizeof(float)), "malloc d_temps", err_out) ||
@@ -474,10 +600,11 @@ bool debug_verify_p17c_cert_head_gpu(
         return false;
     }
 
-    const bool is_split     = (mode == 2 || mode == 3);
-    const bool is_dec_hi4   = (mode == 4 || mode == 5);
-    const bool force_legacy = (mode == 0);
-    const bool split_lo4    = (mode == 3);
+    const bool is_split       = (mode == 2 || mode == 3);
+    const bool is_dec_hi4     = (mode == 4 || mode == 5);
+    const bool use_wide_fused = (mode == 6);
+    const bool force_legacy   = (mode == 0);
+    const bool split_lo4      = (mode == 3);
 
     if (is_split) {
         ds41::cert_p17c::cuda::p17c_cert_split_nibble_build_from_bf16_kernel<<<V_local, 256, 0, stream>>>(
@@ -511,6 +638,7 @@ bool debug_verify_p17c_cert_head_gpu(
             else     unsetenv(name);
         }
     };
+    EnvRestoreGuard eg_p17c("DS41_CERT_P17C", (mode == 0) ? "0" : "1");
     EnvRestoreGuard eg_hi4("DS41_CERT_HI4_LOW_M", is_dec_hi4 ? "1" : "0");
     EnvRestoreGuard eg_max("DS41_CERT_HI4_LOW_M_MAX_M", is_dec_hi4 ? "16" : nullptr);
     EnvRestoreGuard eg_ref("DS41_CERT_HI4_LOW_M_I8_REFINE", (mode == 5) ? "1" : "0");
@@ -525,25 +653,42 @@ bool debug_verify_p17c_cert_head_gpu(
     ch.hidden_size  = K;
     ch.split_nibble = is_split;
 
-    auto run_cert_once = [&](cudaStream_t st) {
-        launch_rt_cert_int8_lmhead_pass1(
-            d_X, ch, d_xnorm, d_seeds, d_pos, d_temps,
-            d_coarse, d_lb, d_sv, d_nsurv, M, V_local, K, vocab_off,
-            st, force_legacy, split_lo4);
-        launch_rt_cert_int8_lmhead_rescore(
-            d_X, d_W, ch, d_xnorm, d_sv, d_seeds, d_pos, d_temps,
-            d_coarse, d_lb, d_sids, d_nsurv, d_c_sc, d_c_id, M, V_local, K, vocab_off,
-            st, force_legacy, split_lo4, surv_cap_override);
+    int recorded_pass1_variant = -1;
+    auto run_cert_once = [&](cudaStream_t st) -> bool {
+        if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
+                d_X, ch, d_xnorm, d_seeds, d_pos, d_temps,
+                d_coarse, d_lb, d_sv, d_nsurv, M, V_local, K, vocab_off,
+                st, force_legacy, split_lo4, use_wide_fused, &recorded_pass1_variant), "debug p17c pass1", err_out)) {
+            return false;
+        }
+        if (!check_cuda(launch_rt_cert_int8_lmhead_rescore(
+                d_X, d_W, ch, d_xnorm, d_sv, d_seeds, d_pos, d_temps,
+                d_coarse, d_lb, d_sids, d_nsurv, d_c_sc, d_c_id, M, V_local, K, vocab_off,
+                st, force_legacy, split_lo4, surv_cap_override, use_wide_fused), "debug p17c rescore", err_out)) {
+            return false;
+        }
+        return true;
     };
 
     // Exact BF16 MMA + full FP64 argmax reference
-    launch_linear_dense<false, 0>(
-        d_X, d_W, ds41::pack::DTYPE_BF16, d_logits, M, V_local, K, 1.0f, nullptr, stream);
+    if (!check_cuda(launch_linear_dense<false, 0>(
+                        d_X, d_W, ds41::pack::DTYPE_BF16, d_logits, M, V_local, K, 1.0f, nullptr, stream),
+                    "debug p17c ref dense", err_out)) {
+        cleanup();
+        return false;
+    }
     rt_lm_head_local_argmax_kernel<<<M, 256, 0, stream>>>(
         d_logits, d_seeds, d_pos, d_temps, d_r_sc, d_r_id, M, V_local, vocab_off);
+    if (!check_cuda(cudaPeekAtLastError(), "debug p17c ref argmax", err_out)) {
+        cleanup();
+        return false;
+    }
 
     // Eager Pass 17C run
-    run_cert_once(stream);
+    if (!run_cert_once(stream)) {
+        cleanup();
+        return false;
+    }
     if (!check_cuda(cudaStreamSynchronize(stream), "sync p17c eager", err_out)) {
         cleanup();
         return false;
@@ -552,15 +697,21 @@ bool debug_verify_p17c_cert_head_gpu(
     std::vector<double> h_c_sc(M), h_r_sc(M);
     std::vector<int32_t> h_c_id(M), h_r_id(M);
     int32_t h_nsurv[4] = {0, 0, 0, 0};
-    cudaMemcpy(h_c_sc.data(), d_c_sc, static_cast<size_t>(M) * sizeof(double), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_c_id.data(), d_c_id, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_r_sc.data(), d_r_sc, static_cast<size_t>(M) * sizeof(double), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_r_id.data(), d_r_id, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_nsurv, d_nsurv, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    if (!check_cuda(cudaMemcpy(h_c_sc.data(), d_c_sc, static_cast<size_t>(M) * sizeof(double), cudaMemcpyDeviceToHost), "D2H p17c c_sc", err_out) ||
+        !check_cuda(cudaMemcpy(h_c_id.data(), d_c_id, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "D2H p17c c_id", err_out) ||
+        !check_cuda(cudaMemcpy(h_r_sc.data(), d_r_sc, static_cast<size_t>(M) * sizeof(double), cudaMemcpyDeviceToHost), "D2H p17c r_sc", err_out) ||
+        !check_cuda(cudaMemcpy(h_r_id.data(), d_r_id, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "D2H p17c r_id", err_out) ||
+        !check_cuda(cudaMemcpy(h_nsurv, d_nsurv, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost), "D2H p17c nsurv", err_out)) {
+        cleanup();
+        return false;
+    }
 
     for (int m = 0; m < M; ++m) {
-        if (h_c_id[m] != h_r_id[m] ||
-            std::memcmp(&h_c_sc[m], &h_r_sc[m], sizeof(double)) != 0) {
+        const bool ref_fault = ds41::numeric_guard::score_faulted(h_r_sc[m]);
+        const bool got_fault = ds41::numeric_guard::score_faulted(h_c_sc[m]);
+        const bool score_eq  = (std::memcmp(&h_c_sc[m], &h_r_sc[m], sizeof(double)) == 0);
+        const bool mismatch  = ref_fault ? !(got_fault && score_eq) : (h_c_id[m] != h_r_id[m] || !score_eq);
+        if (mismatch) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
                           "p17c eager M=%d V=%d mode=%d dist=%d cap=%d row=%d mismatch: got=(id=%d, sc=%.17g) ref=(id=%d, sc=%.17g) nsurv=(%d,%d)",
@@ -570,11 +721,24 @@ bool debug_verify_p17c_cert_head_gpu(
             cleanup();
             return false;
         }
+        if (dist_kind == 4 || dist_kind == 5) {
+            const bool expect_fault = (m == 0 || m == M - 1);
+            if (got_fault != expect_fault) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "p17c quarantine M=%d mode=%d row=%d expected fault=%d got=%d (sc=%.17g)",
+                              M, mode, m, expect_fault ? 1 : 0, got_fault ? 1 : 0, h_c_sc[m]);
+                if (err_out) *err_out = buf;
+                cleanup();
+                return false;
+            }
+        }
     }
 
     P17cCertBenchStats stats{};
     stats.n_surv_stage1 = h_nsurv[0];
     stats.n_surv_stage2 = (mode == 3 || mode == 5) ? h_nsurv[1] : h_nsurv[0];
+    stats.pass1_variant = recorded_pass1_variant;
 
     // CUDA Graph capture + replay parity test
     if (test_cuda_graph) {
@@ -585,25 +749,31 @@ bool debug_verify_p17c_cert_head_gpu(
         if (!check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "begin graph capture", err_out)) {
             cleanup(); return false;
         }
-        run_cert_once(stream);
+        const bool cap_body_ok = run_cert_once(stream);
         if (!check_cuda(cudaStreamEndCapture(stream, &graph), "end graph capture", err_out) ||
+            !cap_body_ok ||
             !check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "graph instantiate", err_out)) {
             if (graph) cudaGraphDestroy(graph);
             cleanup(); return false;
         }
         // Replay twice to verify state reset inside graph (including n_surv[0..1], best_lb, seed_v!)
         for (int rep = 0; rep < 2; ++rep) {
-            cudaMemsetAsync(d_c_sc, 0, static_cast<size_t>(M) * sizeof(double), stream);
-            cudaMemsetAsync(d_c_id, 0, static_cast<size_t>(M) * sizeof(int32_t), stream);
-            if (!check_cuda(cudaGraphLaunch(exec, stream), "graph launch", err_out) ||
-                !check_cuda(cudaStreamSynchronize(stream), "graph sync", err_out)) {
+            std::fill(h_c_sc.begin(), h_c_sc.end(), -1e300);
+            std::fill(h_c_id.begin(), h_c_id.end(), -1);
+            if (!check_cuda(cudaMemsetAsync(d_c_sc, 0, static_cast<size_t>(M) * sizeof(double), stream), "graph reset sc", err_out) ||
+                !check_cuda(cudaMemsetAsync(d_c_id, 0, static_cast<size_t>(M) * sizeof(int32_t), stream), "graph reset id", err_out) ||
+                !check_cuda(cudaGraphLaunch(exec, stream), "graph launch", err_out) ||
+                !check_cuda(cudaStreamSynchronize(stream), "graph sync", err_out) ||
+                !check_cuda(cudaMemcpy(h_c_sc.data(), d_c_sc, static_cast<size_t>(M) * sizeof(double), cudaMemcpyDeviceToHost), "graph D2H sc", err_out) ||
+                !check_cuda(cudaMemcpy(h_c_id.data(), d_c_id, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "graph D2H id", err_out)) {
                 cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cleanup(); return false;
             }
-            cudaMemcpy(h_c_sc.data(), d_c_sc, static_cast<size_t>(M) * sizeof(double), cudaMemcpyDeviceToHost);
-            cudaMemcpy(h_c_id.data(), d_c_id, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost);
             for (int m = 0; m < M; ++m) {
-                if (h_c_id[m] != h_r_id[m] ||
-                    std::memcmp(&h_c_sc[m], &h_r_sc[m], sizeof(double)) != 0) {
+                const bool ref_fault = ds41::numeric_guard::score_faulted(h_r_sc[m]);
+                const bool got_fault = ds41::numeric_guard::score_faulted(h_c_sc[m]);
+                const bool score_eq  = (std::memcmp(&h_c_sc[m], &h_r_sc[m], sizeof(double)) == 0);
+                const bool mismatch  = ref_fault ? !(got_fault && score_eq) : (h_c_id[m] != h_r_id[m] || !score_eq);
+                if (mismatch) {
                     char buf[256];
                     std::snprintf(buf, sizeof(buf),
                                   "p17c GRAPH rep=%d M=%d mode=%d row=%d mismatch: got=(id=%d, sc=%.17g) ref=(id=%d, sc=%.17g)",
@@ -622,25 +792,38 @@ bool debug_verify_p17c_cert_head_gpu(
     if (run_bench_cold_l2) {
         const int kWarm  = (dist_kind == 2) ? 2 : 5;
         const int kIters = (dist_kind == 2) ? 9 : 25;
-        cudaEvent_t ev0, ev1;
-        cudaEventCreate(&ev0);
-        cudaEventCreate(&ev1);
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        if (!check_cuda(cudaEventCreate(&ev0), "bench create ev0", err_out) ||
+            !check_cuda(cudaEventCreate(&ev1), "bench create ev1", err_out)) {
+            if (ev0) cudaEventDestroy(ev0);
+            if (ev1) cudaEventDestroy(ev1);
+            cleanup();
+            return false;
+        }
         for (int w = 0; w < kWarm; ++w) {
             p17c_l2_flush_kernel<<<256, 256, 0, stream>>>(d_flush, flush_elems, static_cast<uint32_t>(w));
-            run_cert_once(stream);
+            if (!run_cert_once(stream)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1); cleanup(); return false;
+            }
         }
-        cudaStreamSynchronize(stream);
+        if (!check_cuda(cudaStreamSynchronize(stream), "bench warm sync", err_out)) {
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1); cleanup(); return false;
+        }
 
         std::vector<double> times_ms;
         times_ms.reserve(kIters);
         for (int it = 0; it < kIters; ++it) {
             p17c_l2_flush_kernel<<<256, 256, 0, stream>>>(d_flush, flush_elems, static_cast<uint32_t>(100 + it));
-            cudaEventRecord(ev0, stream);
-            run_cert_once(stream);
-            cudaEventRecord(ev1, stream);
-            cudaEventSynchronize(ev1);
+            if (!check_cuda(cudaEventRecord(ev0, stream), "bench ev0", err_out) ||
+                !run_cert_once(stream) ||
+                !check_cuda(cudaEventRecord(ev1, stream), "bench ev1", err_out) ||
+                !check_cuda(cudaEventSynchronize(ev1), "bench sync ev1", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1); cleanup(); return false;
+            }
             float ms = 0.0f;
-            cudaEventElapsedTime(&ms, ev0, ev1);
+            if (!check_cuda(cudaEventElapsedTime(&ms, ev0, ev1), "bench elapsed", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1); cleanup(); return false;
+            }
             times_ms.push_back(static_cast<double>(ms));
         }
         std::sort(times_ms.begin(), times_ms.end());
@@ -651,15 +834,23 @@ bool debug_verify_p17c_cert_head_gpu(
         bf16_ms.reserve(11);
         for (int it = 0; it < 11; ++it) {
             p17c_l2_flush_kernel<<<256, 256, 0, stream>>>(d_flush, flush_elems, static_cast<uint32_t>(200 + it));
-            cudaEventRecord(ev0, stream);
-            launch_linear_dense<false, 0>(
-                d_X, d_W, ds41::pack::DTYPE_BF16, d_logits, M, V_local, K, 1.0f, nullptr, stream);
+            if (!check_cuda(cudaEventRecord(ev0, stream), "bench bf16 ev0", err_out) ||
+                !check_cuda(launch_linear_dense<false, 0>(
+                                d_X, d_W, ds41::pack::DTYPE_BF16, d_logits, M, V_local, K, 1.0f, nullptr, stream),
+                            "bench bf16 dense", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1); cleanup(); return false;
+            }
             rt_lm_head_local_argmax_kernel<<<M, 256, 0, stream>>>(
                 d_logits, d_seeds, d_pos, d_temps, d_r_sc, d_r_id, M, V_local, vocab_off);
-            cudaEventRecord(ev1, stream);
-            cudaEventSynchronize(ev1);
+            if (!check_cuda(cudaPeekAtLastError(), "bench bf16 argmax", err_out) ||
+                !check_cuda(cudaEventRecord(ev1, stream), "bench bf16 ev1", err_out) ||
+                !check_cuda(cudaEventSynchronize(ev1), "bench bf16 sync ev1", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1); cleanup(); return false;
+            }
             float ms = 0.0f;
-            cudaEventElapsedTime(&ms, ev0, ev1);
+            if (!check_cuda(cudaEventElapsedTime(&ms, ev0, ev1), "bench bf16 elapsed", err_out)) {
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1); cleanup(); return false;
+            }
             bf16_ms.push_back(static_cast<double>(ms));
         }
         std::sort(bf16_ms.begin(), bf16_ms.end());

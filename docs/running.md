@@ -28,6 +28,8 @@ The default transport uses a **200G RoCE switch** for the full mesh of six rank 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
+**v0.10.0 uses startup protocol revision 18.** Upgrade all four ranks together: a cluster that mixes v0.9.0 and v0.10.0 ranks refuses to start.
+
 **Always update both files together, on all four nodes.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the four nodes.
 
 1. Stop the cluster: `scripts/cluster_4x_stop.sh --config cluster.conf`
@@ -86,7 +88,9 @@ install -m 644 build/libds41_fast.so "$HOME/ds41-run/"
 
 #### Optional side-by-side CUDA 13.5.79 build (PTX 9.1/9.2)
 
-CUDA 13.0.88 (`/usr/local/cuda`) remains the supported default baseline. To enable the PTX 9.1/9.2 Blackwell quant/dequant/reduction fast paths on GB10 (`sm_121a`) while staying compatible with driver R595 (`595.91.07`), extract the `nvcc 13.5.79` toolchain side-by-side without replacing `/usr/local/cuda` and keep runtime `libcublasLt` pinned to `13.1.1.3` (`DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64`). Never install `libcublas-13-5` or put the extracted 13.5 `lib64` directory onto `LD_LIBRARY_PATH`.
+CUDA 13.0.88 (`/usr/local/cuda`) remains the supported default baseline. To enable the PTX 9.1/9.2 Blackwell quant/dequant/reduction fast paths on GB10 (`sm_121a`) while staying compatible with driver R595 (`595.91.07`), extract the `nvcc 13.5.79` toolchain side-by-side without replacing `/usr/local/cuda`.
+
+Two runtime `libcublasLt` versions are qualified: `13.1.1.3` (CUDA 13.0, `/usr/local/cuda-13.0/lib64`) and `13.11.0.59` (CUDA 13.5, from the extracted `libcublas-13-5` package below). Select one with `DS41_CUDA_LIB_DIR`. The library reads the version at startup and uses the GEMM split policy calibrated for it. The README numbers use `13.11.0.59`. Do not install `libcublas-13-5` system-wide or put the extracted 13.5 library directory onto `LD_LIBRARY_PATH`.
 
 ```bash
 # Ubuntu 24.04 ARM64 builder with NVIDIA ubuntu2404/sbsa repository configured
@@ -109,6 +113,7 @@ mkdir -p "$ROOT/debs" "$ROOT/root"
     cuda-cuobjdump-13-5=13.5.76-1 \
     cuda-nvdisasm-13-5=13.5.76-1 \
     cuda-nvtx-13-5=13.5.76-1 \
+    libcublas-13-5=13.11.0.59-1 \
     libcublas-dev-13-5=13.11.0.59-1
   sha256sum ./*.deb > packages.sha256
   for pkg in ./*.deb; do dpkg-deb -x "$pkg" "$ROOT/root"; done
@@ -126,7 +131,7 @@ make -B -j1 lib-cuda \
 
 **Deploy:** either install `build-135/libds41_fast.so` over `~/ds41-run/libds41_fast.so` on all four nodes, or point `DS41_LIB` in `cluster.conf` at it.
 
-The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64` in `cluster.conf` so `dlopen("libcublasLt.so.13")` resolves `libcublasLt 13.1.1.3`, and ensure no `libcublasLt.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
+The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR` in `cluster.conf` to the directory whose `libcublasLt.so.13` you want `dlopen` to resolve: `"$CUDA135/targets/sbsa-linux/lib"` (copied to the same path on all four nodes) for `13.11.0.59`, or `/usr/local/cuda-13.0/lib64` for `13.1.1.3`. Ensure no `libcublasLt.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
 
 ### 2. Pin the checkpoint and pack all four ranks
 
@@ -195,18 +200,25 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
 
 #### Fast profile (the README numbers)
 
-The `speedbench` quick and `sparkDash` prefill tables in the README use the [CUDA 13.5.79 build](#optional-side-by-side-cuda-13579-build-ptx-9192) and six opt-in flags. In `cluster.conf`:
+The `speedbench` quick and `sparkDash` tables in the README use the [CUDA 13.5.79 build](#optional-side-by-side-cuda-13579-build-ptx-9192), runtime `libcublasLt` `13.11.0.59`, `--vision` loaded, and five opt-in settings: `DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1` and `DS41_GRAPH_NODE_PRIO=0`. The fast decode and prefill flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`, `DS41_PREFILL_28B_UNBLOCKED_C1`) are on by default since v0.10.0; set one to `0` in `DS41_ENV` to turn it off. In `cluster.conf`:
 
 ```bash
-# Append the six flags to DS41_ENV. Keep the array on one line.
-DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_C1_MOE_PDL_REDASYNC=1 DS41_DSPARK_MOE_M3_PDL=1 DS41_PF_SCRATCH=1 DS41_PREFILL_SWA_BOUNDARY_AG=1 DS41_W2_DECOUPLED_TX=2 DS41_PREFILL_PAIRED_32K_W1W3=1)
-# With the CUDA 13.5.79 build, also set these two (same library path on all four nodes):
-DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64
+# Keep the array on one line. The last five settings are the opt-in part of the fast profile.
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_KV_VMM=1 DS41_CONC_UNIFY=1 DS41_C1_TREE_COST_V2=1 DS41_C1_DUAL_CONF_CUTOFF=1 DS41_GRAPH_NODE_PRIO=0)
+# With the CUDA 13.5.79 build, also set these two (same paths on all four nodes).
+# DS41_CUDA_LIB_DIR holds libcublasLt 13.11.0.59 or 13.1.1.3 (/usr/local/cuda-13.0/lib64).
+DS41_CUDA_LIB_DIR=/path/to/cuda-13.5/lib64
 DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
-# Benchmarks only: add DS41_PREFIX_PARK=0 to DS41_ENV so every prompt is cold.
+# Optional: add DS41_PREFILL_SLICE_ADAPTIVE=1 so streams keep decoding during long prefills.
+# Benchmarks only: add DS41_PREFIX_PARK=0 so every prompt is cold.
 ```
 
-The flags also run on the default CUDA 13.0 build, without the PTX 9.x kernels and without a warning, so check the build before comparing numbers. [tuning.md](tuning.md) describes each flag.
+- `DS41_KV_VMM=1` maps KV memory on demand instead of at boot. With the full 1M context, about 23.5&nbsp;GiB stay free per node at boot instead of about 5.8&nbsp;GiB.
+- `DS41_CONC_UNIFY=1` tunes scheduling for 2 to 64 concurrent streams.
+- `DS41_PREFILL_SLICE_ADAPTIVE=1` lets running streams decode between the layers of a long prefill.
+- `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1` and `DS41_GRAPH_NODE_PRIO=0` match the measured setup; see [tuning.md](tuning.md).
+
+The default flags also run on the CUDA 13.0 build, without the PTX 9.x kernels and without a warning, so check the build before comparing numbers. [tuning.md](tuning.md) describes each flag.
 
 ## Opt-in features
 
@@ -319,7 +331,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `user` message with tool results and `<system-reminder>` text only | Treated as a tool-loop continuation rather than a new user turn, so active reasoning and KV prefix continuity are preserved even when tools are omitted; blank text or any non-reminder user text still starts a new user turn |
 | `tool_choice` `required` / `any` / a named tool | One instruction line after the tool schemas; a named tool also hides the other schemas. This guides the model and is not enforced |
 | Conversation ends with an assistant message (or holds only a system message) | A new assistant turn is opened after it. To continue the message instead, set `"wo_eos": true` on it (OpenAI endpoint) |
-| OpenAI `response_format` at the top level | Ignored. The official format takes `response_format` as a field of a system message, which is supported |
+| OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding. The official format also takes `response_format` as a field of a system message, which is supported |
 | Anthropic `input_schema` tools | Written as an OpenAI function: `name`, `description`, `parameters`. Other tool fields are dropped |
 | Anthropic text after a `tool_use` block | All text first, then the calls |
 | Anthropic `redacted_thinking`, `is_error`, `cache_control` | Dropped |
@@ -327,6 +339,17 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | Image in a system or assistant message | HTTP 400 |
 | Image placeholder text typed by a user | Encoded as ordinary text. The official encoder refuses it |
 | `x-anthropic-billing-header` lines | Removed, so that they do not break prefix caching |
+
+## Completions, tokenizer and request options
+
+| Endpoint or field | What it does |
+| :--- | :--- |
+| `POST /v1/completions` | OpenAI text completion of a raw `prompt` (string or token IDs), streaming and not. `n` and `best_of` must be `1` |
+| `echo: true, logprobs: 1` | Prompt scoring on `/v1/completions`: returns the log probability of every prompt token. Non-streaming, `max_tokens` `0` or `1`. A scoring request waits until running generations finish, and new requests queue behind it until it has run |
+| `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |
+| `POST /detokenize` | `{"tokens": [...]}` returns the text as `prompt` |
+| `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. OpenAI endpoints only |
+| `ignore_eos` | `true` keeps generating after the end-of-sequence token until `max_tokens` or a stop sequence. OpenAI endpoints only |
 
 ## Numerical faults
 

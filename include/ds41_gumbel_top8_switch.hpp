@@ -2009,9 +2009,10 @@ DS41_GT8_HD Top16PickResult pick_top16_lse_from_cands(
                 g_b[i]    = 0.0f;
             }
         }
-        const float res_lse_f = gt8_isfinite_f64(tail_lse)
-            ? static_cast<float>(tail_lse)
-            : (vals_b[0] - 30.0f);
+        const float tail_f = static_cast<float>(tail_lse);
+        const float res_lse_f = (gt8_isfinite_f64(tail_lse) && gt8_isfinite_f32(tail_f))
+            ? tail_f
+            : (gt8_isfinite_f32(vals_b[0]) ? (vals_b[0] - 30.0f) : -30.0f);
         const float full_lse_f = static_cast<float>(full_lse);
         const auto bres = ds41::top16_bayes::score_top16_bayes(
             vals_b, ids_b, g_b, res_lse_f, full_lse_f, conf_j, depth_j);

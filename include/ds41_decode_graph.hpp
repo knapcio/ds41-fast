@@ -334,6 +334,7 @@ struct DsparkFullGraphKey {
     uint8_t  ring_mode       = 0; // 0 = single-rank zero-sync, 1 = TP4 ring allgather_decode_bytes
     uint8_t  use_gumbel_top8 = 0; // Pass 15R: 1 iff clean local top-2 + exact Top-8 switcher active
     uint8_t  commit_bucket   = 0; // Pass 17F.2: graphed prologue commit bucket {0,8,16,32,64,96,128}
+    uint8_t  prologue_shard_main = 0; // 1 iff graphed prologue uses sharded main_proj + allgather_bf16
     uint8_t  p17f_fast       = 0; // 1 host-seeded, 2 device-seeded, bit 2 paired continuation
     uint8_t  p20a_flags      = 0; // Pass 20A: bit0=mk_int8, bit1=sl_1ag, bit2=dense_fp4, bit3=direct_mr
     uint64_t gcouple_bits    = 0; // exact IEEE-754 double bits of gcouple
@@ -358,6 +359,7 @@ struct DsparkFullGraphKey {
                ring_mode == o.ring_mode &&
                use_gumbel_top8 == o.use_gumbel_top8 &&
                commit_bucket == o.commit_bucket &&
+               prologue_shard_main == o.prologue_shard_main &&
                p17f_fast == o.p17f_fast &&
                p20a_flags == o.p20a_flags &&
                gcouple_bits == o.gcouple_bits &&
@@ -377,22 +379,22 @@ struct DsparkFullGraphKeyHash {
         };
         mix((static_cast<uint64_t>(static_cast<uint32_t>(k.B)) << 32) |
             static_cast<uint64_t>(static_cast<uint32_t>(k.K)));
-        mix(static_cast<uint32_t>(k.blk)); // keep blk disjoint from commit_bucket and flags
-        mix(
-            (static_cast<uint64_t>(k.use_int8)        << 0) |
-            (static_cast<uint64_t>(k.use_int4)        << 1) |
-            (static_cast<uint64_t>(k.save_logits)     << 2) |
-            (static_cast<uint64_t>(k.has_conf)        << 3) |
-            (static_cast<uint64_t>(k.has_markov)      << 4) |
-            (static_cast<uint64_t>(k.use_fused_mk)    << 5) |
-            (static_cast<uint64_t>(k.ring_mode)       << 6) |
-            (static_cast<uint64_t>(k.use_gumbel_top8) << 7) |
-            (static_cast<uint64_t>(k.kflags)          << 8) |
-            (static_cast<uint64_t>(k.use_svd)         << 16) |
-            (static_cast<uint64_t>(k.svd_rescore_k)   << 17) |
-            (static_cast<uint64_t>(k.commit_bucket)   << 33) |
-            (static_cast<uint64_t>(k.p17f_fast)       << 41) |
-            (static_cast<uint64_t>(k.p20a_flags)      << 44));
+        mix((static_cast<uint64_t>(static_cast<uint32_t>(k.blk)) << 32) |
+            (static_cast<uint64_t>(k.svd_rescore_k) << 16) |
+            (static_cast<uint64_t>(k.commit_bucket) << 8) |
+            static_cast<uint64_t>(k.kflags));
+        mix((static_cast<uint64_t>(k.use_int8)     << 0) |
+            (static_cast<uint64_t>(k.use_int4)     << 8) |
+            (static_cast<uint64_t>(k.use_svd)      << 16) |
+            (static_cast<uint64_t>(k.save_logits)  << 24) |
+            (static_cast<uint64_t>(k.has_conf)     << 32) |
+            (static_cast<uint64_t>(k.has_markov)   << 40) |
+            (static_cast<uint64_t>(k.use_fused_mk) << 48) |
+            (static_cast<uint64_t>(k.ring_mode)    << 56));
+        mix((static_cast<uint64_t>(k.use_gumbel_top8)     << 0) |
+            (static_cast<uint64_t>(k.p17f_fast)           << 8) |
+            (static_cast<uint64_t>(k.p20a_flags)          << 16) |
+            (static_cast<uint64_t>(k.prologue_shard_main) << 24));
         mix(k.gcouple_bits);
         mix((static_cast<uint64_t>(k.base_scale_bits) << 32) |
             static_cast<uint64_t>(k.mk_scale_bits));

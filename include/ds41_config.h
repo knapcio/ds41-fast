@@ -128,4 +128,73 @@ inline constexpr bool is_engram_layer(int layer) {
     return layer == 1 || layer == 14;
 }
 
+namespace env_detail {
+inline constexpr char ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+inline constexpr bool eq_ci(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    for (size_t i = 0;; ++i) {
+        const char ca = ascii_lower(a[i]);
+        const char cb = ascii_lower(b[i]);
+        if (ca != cb) return false;
+        if (ca == '\0') return true;
+    }
+}
+} // namespace env_detail
+
+inline constexpr bool env_is_explicitly_set(const char* v) noexcept {
+    return v != nullptr && v[0] != '\0';
+}
+
+inline constexpr bool bool_value_recognised(const char* v) noexcept {
+    if (!env_is_explicitly_set(v)) return true;
+    return env_detail::eq_ci(v, "0") || env_detail::eq_ci(v, "1") ||
+           env_detail::eq_ci(v, "false") || env_detail::eq_ci(v, "true") ||
+           env_detail::eq_ci(v, "no") || env_detail::eq_ci(v, "yes") ||
+           env_detail::eq_ci(v, "off") || env_detail::eq_ci(v, "on");
+}
+
+inline constexpr bool parse_bool_with_default(const char* v, bool default_val) noexcept {
+    if (!env_is_explicitly_set(v)) return default_val;
+    if (env_detail::eq_ci(v, "1") || env_detail::eq_ci(v, "true") ||
+        env_detail::eq_ci(v, "yes") || env_detail::eq_ci(v, "on")) {
+        return true;
+    }
+    if (env_detail::eq_ci(v, "0") || env_detail::eq_ci(v, "false") ||
+        env_detail::eq_ci(v, "no") || env_detail::eq_ci(v, "off")) {
+        return false;
+    }
+    return false;
+}
+
+inline constexpr int parse_mode_012_with_default(const char* v, int default_mode) noexcept {
+    if (!env_is_explicitly_set(v)) return default_mode;
+    if (env_detail::eq_ci(v, "0") || env_detail::eq_ci(v, "false") ||
+        env_detail::eq_ci(v, "no") || env_detail::eq_ci(v, "off")) {
+        return 0;
+    }
+    if (env_detail::eq_ci(v, "1") || env_detail::eq_ci(v, "true") ||
+        env_detail::eq_ci(v, "yes") || env_detail::eq_ci(v, "on")) {
+        return 1;
+    }
+    if (env_detail::eq_ci(v, "2")) return 2;
+    size_t i = 0;
+    bool neg = false;
+    if (v[0] == '-') {
+        neg = true;
+        i = 1;
+    } else if (v[0] == '+') {
+        i = 1;
+    }
+    if (v[i] < '0' || v[i] > '9') return 0;
+    int acc = 0;
+    for (; v[i] != '\0'; ++i) {
+        if (v[i] < '0' || v[i] > '9') return 0;
+        if (acc < 100) acc = acc * 10 + (v[i] - '0');
+    }
+    if (neg || acc <= 0) return 0;
+    return (acc >= 2) ? 2 : 1;
+}
+
 } // namespace ds41
