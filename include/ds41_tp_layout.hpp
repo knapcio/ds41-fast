@@ -1,0 +1,250 @@
+#pragma once
+
+// ============================================================================
+// ds41_tp_layout.hpp: tensor-parallel sharding geometry for world_size 1..4.
+//
+// Single source of truth for "which rank owns which slice". Host + device, no
+// allocation, no CUDA dependency.
+//
+//   world_size == 4: every range equals the historical `rank * (dim / 4)` split
+//                    (static_asserts below), so existing packs and kernels are
+//                    unaffected.
+//   world_size == 3: 64 heads, 8 output groups and 129,280 vocab rows do not divide
+//                    by 3, so ranges are uneven and callers must use begin()/size()
+//                    instead of `rank * local_size`.
+//
+// Rules that keep the sharded result exact:
+//   1. Attention is sharded by output group (8 heads, 4096 -> 1024 in `wo_a`), never
+//      by head. `wo_a` is block-diagonal per group and its output is quantized to
+//      MXFP8 before `wo_b`; splitting a group would need another reduction ahead of
+//      that quantization.
+//   2. Every weight split lands on a multiple of 32 (the UE8M0 scale block).
+//   3. Partial sums are added in a fixed rank order (canonical_sum). That order is
+//      part of the numerics: results are reproducible for a given world_size, but
+//      TP3 and TP4 are different FP32 expressions and are not bit-identical.
+// ============================================================================
+
+#include "ds41_config.h"
+
+#include <cstddef>
+#include <cstdint>
+
+#ifdef __CUDACC__
+#define DS41_TP_HD __host__ __device__
+#else
+#define DS41_TP_HD
+#endif
+
+namespace ds41::tp {
+
+inline constexpr int kMaxWorld       = kWorldSize; // 4
+inline constexpr int kScaleBlock     = 32;         // MXFP8 / MXFP4 UE8M0 block
+inline constexpr int kHeadsPerGroup  = kNumHeads / kOGroups;       // 8
+inline constexpr int kGroupInDim     = kHeadsPerGroup * kHeadDim;  // 4096
+inline constexpr int kOMidDim        = kOGroups * kOLoraRank;      // 8192
+inline constexpr int kEngramWkvRows  = 25600;                      // layers.{1,14}.engram.wkv
+inline constexpr int kEngramHashCols = 24;                         // 3 n-gram orders x 8 heads
+
+static_assert(kNumHeads % kOGroups == 0);
+
+struct Range {
+    int64_t first = 0;
+    int64_t last  = 0; // exclusive
+    DS41_TP_HD constexpr int64_t begin() const noexcept { return first; }
+    DS41_TP_HD constexpr int64_t end() const noexcept { return last; }
+    DS41_TP_HD constexpr int64_t size() const noexcept { return last - first; }
+    DS41_TP_HD constexpr bool operator==(const Range& o) const noexcept {
+        return first == o.first && last == o.last;
+    }
+};
+
+DS41_TP_HD constexpr bool valid_rank(int rank, int world) noexcept {
+    return world >= 1 && world <= kMaxWorld && rank >= 0 && rank < world;
+}
+
+// Splits `total` into `world` contiguous ranges whose boundaries are multiples of
+// `block`. Spare blocks go to the lowest ranks; a tail shorter than one block goes to
+// the last rank. Invalid arguments give an empty range.
+DS41_TP_HD constexpr Range split_blocks(int64_t total, int64_t block, int rank, int world) noexcept {
+    if (!valid_rank(rank, world) || total <= 0 || block <= 0) return {};
+    const int64_t blocks = total / block;
+    const int64_t base   = blocks / world;
+    const int64_t spare  = blocks % world;
+    const int64_t r      = rank;
+    const int64_t lo     = r * base + (r < spare ? r : spare);
+    const int64_t hi     = lo + base + (r < spare ? 1 : 0);
+    return {lo * block, rank == world - 1 ? total : hi * block};
+}
+
+// --- Attention ---------------------------------------------------------------
+DS41_TP_HD constexpr Range group_range(int rank, int world) noexcept {
+    return split_blocks(kOGroups, 1, rank, world);
+}
+DS41_TP_HD constexpr Range head_range(int rank, int world) noexcept {
+    const Range g = group_range(rank, world);
+    return {g.first * kHeadsPerGroup, g.last * kHeadsPerGroup};
+}
+DS41_TP_HD constexpr Range wq_b_rows(int rank, int world) noexcept {
+    const Range h = head_range(rank, world);
+    return {h.first * kHeadDim, h.last * kHeadDim};
+}
+// Rows of `wo_a` and columns of `wo_b`.
+DS41_TP_HD constexpr Range o_mid_range(int rank, int world) noexcept {
+    const Range g = group_range(rank, world);
+    return {g.first * kOLoraRank, g.last * kOLoraRank};
+}
+// Largest per-rank head count: sizes symmetric buffers and wire strides.
+DS41_TP_HD constexpr int max_heads(int world) noexcept {
+    return static_cast<int>(head_range(0, world).size());
+}
+
+// --- MoE, vocabulary, replicated projections computed in shards --------------
+DS41_TP_HD constexpr Range moe_inter_range(int rank, int world) noexcept {
+    return split_blocks(kMoeInterSize, kScaleBlock, rank, world);
+}
+DS41_TP_HD constexpr Range vocab_range(int rank, int world) noexcept {
+    return split_blocks(kVocabSize, kScaleBlock, rank, world);
+}
+DS41_TP_HD constexpr Range hidden_range(int rank, int world) noexcept {
+    return split_blocks(kHiddenSize, kScaleBlock, rank, world);
+}
+DS41_TP_HD constexpr Range q_lora_range(int rank, int world) noexcept {
+    return split_blocks(kQLoraRank, kScaleBlock, rank, world);
+}
+DS41_TP_HD constexpr Range kv_latent_range(int rank, int world) noexcept {
+    return split_blocks(kHeadDim, kScaleBlock, rank, world);
+}
+DS41_TP_HD constexpr Range engram_wkv_range(int rank, int world) noexcept {
+    return split_blocks(kEngramWkvRows, kScaleBlock, rank, world);
+}
+DS41_TP_HD constexpr int vocab_owner(int64_t token, int world) noexcept {
+    for (int r = 0; r < world && r < kMaxWorld; ++r) {
+        const Range v = vocab_range(r, world);
+        if (token >= v.first && token < v.last) return r;
+    }
+    return -1;
+}
+// Engram NVMe shards: hash column h (0..23) lives on rank h % world.
+DS41_TP_HD constexpr int engram_owner(int hash_col, int world) noexcept {
+    return (hash_col < 0 || hash_col >= kEngramHashCols || world < 1) ? -1 : hash_col % world;
+}
+
+// --- Sequence-parallel prefill rows ------------------------------------------
+// TP4 keeps the shipped stride (M + 3) / 4. TP3 rounds up to an even stride so that no
+// 2:1 KV compression pair straddles two ranks. The last ranks may be short or empty.
+DS41_TP_HD constexpr int64_t sp_stride(int64_t rows, int world) noexcept {
+    if (rows <= 0 || world < 1 || world > kMaxWorld) return 0;
+    const int64_t s = (rows + world - 1) / world;
+    return world == 3 ? ((s + 1) & ~int64_t{1}) : s;
+}
+DS41_TP_HD constexpr Range sp_rows(int64_t rows, int rank, int world) noexcept {
+    if (!valid_rank(rank, world) || rows <= 0) return {};
+    const int64_t s  = sp_stride(rows, world);
+    const int64_t lo = rank * s < rows ? rank * s : rows;
+    const int64_t hi = lo + s < rows ? lo + s : rows;
+    return {lo, hi};
+}
+
+// --- Peers -------------------------------------------------------------------
+// TP4: 1-factorization of K4, peer = rank ^ (k + 1).
+// TP3: k = 0 is the next rank (cable on port 0), k = 1 the previous rank (port 1).
+//      A switchless 3-node ring is K3, so both peers are one hop away.
+DS41_TP_HD constexpr int num_peers(int world) noexcept {
+    return (world >= 1 && world <= kMaxWorld) ? world - 1 : 0;
+}
+DS41_TP_HD constexpr int peer_rank(int self, int k, int world) noexcept {
+    if (!valid_rank(self, world) || k < 0 || k >= num_peers(world)) return -1;
+    return world == 3 ? (self + 1 + k) % 3 : (self ^ (k + 1));
+}
+DS41_TP_HD constexpr int peer_index(int self, int peer, int world) noexcept {
+    if (!valid_rank(self, world) || !valid_rank(peer, world) || self == peer) return -1;
+    return world == 3 ? (peer - self + 3) % 3 - 1 : (self ^ peer) - 1;
+}
+
+// --- Canonical FP32 reduction ------------------------------------------------
+DS41_TP_HD constexpr float canonical_sum(float r0, float r1, float r2, float r3, int world) noexcept {
+    switch (world) {
+        case 4:  return (r0 + r1) + (r2 + r3);
+        case 3:  return (r0 + r1) + r2;
+        case 2:  return r0 + r1;
+        default: return r0;
+    }
+}
+
+// --- Engine readiness --------------------------------------------------------
+// The CUDA runtime still hard-codes TP4 geometry in its attention, MoE and
+// sequence-parallel kernels. Until those are ported and verified on three nodes the
+// engine refuses world_size 3 instead of starting with wrong offsets.
+constexpr bool runtime_supports_world(int world) noexcept {
+    return world == 1 || world == 2 || world == 4;
+}
+
+// --- Weight bytes per rank ---------------------------------------------------
+// From the checkpoint tensor shapes. Hybrid scales use the 2-bit row size for every row,
+// the upper bound for the audited 1214 experts (span <= 3).
+struct RankWeightBytes {
+    uint64_t experts        = 0; // 40 x 384 + 3 x 128 routed experts
+    uint64_t shared_experts = 0;
+    uint64_t attn_sharded   = 0; // wq_b + wo_a + wo_b if only the rank's heads are packed
+    uint64_t attn_full      = 0; // the same tensors replicated (current pack format)
+    uint64_t lm_head        = 0; // BF16 rows
+    uint64_t cert_head      = 0; // INT8 rows
+};
+
+constexpr uint64_t hybrid_2bit_row_bytes(uint64_t scale_cols) noexcept {
+    return 2u + (scale_cols + 3u) / 4u;
+}
+
+constexpr uint64_t routed_expert_bytes(int rank, int world) noexcept {
+    const uint64_t inter = static_cast<uint64_t>(moe_inter_range(rank, world).size());
+    const uint64_t h     = kHiddenSize;
+    const uint64_t fp4   = 3u * inter * h / 2u;
+    const uint64_t scale = 2u * inter * hybrid_2bit_row_bytes(h / kScaleBlock) +
+                           h * hybrid_2bit_row_bytes(inter / kScaleBlock);
+    return fp4 + scale;
+}
+
+constexpr uint64_t fp8_bytes(uint64_t rows, uint64_t cols) noexcept {
+    return rows * cols + (rows / kScaleBlock) * (cols / kScaleBlock);
+}
+
+constexpr RankWeightBytes rank_weight_bytes(int rank, int world) noexcept {
+    constexpr uint64_t blocks = kNumLayers + kDsparkLayers; // 43
+    const uint64_t inter = static_cast<uint64_t>(moe_inter_range(rank, world).size());
+    const uint64_t heads = static_cast<uint64_t>(wq_b_rows(rank, world).size());
+    const uint64_t mid   = static_cast<uint64_t>(o_mid_range(rank, world).size());
+    const uint64_t vocab = static_cast<uint64_t>(vocab_range(rank, world).size());
+    RankWeightBytes b{};
+    b.experts = routed_expert_bytes(rank, world) *
+                (uint64_t{kNumLayers} * kNumRoutedExperts + uint64_t{kDsparkLayers} * kDsparkRoutedExperts);
+    b.shared_experts = blocks * 3u * fp8_bytes(inter, kHiddenSize);
+    b.attn_sharded = blocks * (fp8_bytes(heads, kQLoraRank) + fp8_bytes(mid, kGroupInDim) +
+                               fp8_bytes(kHiddenSize, mid));
+    b.attn_full = blocks * (fp8_bytes(uint64_t{kNumHeads} * kHeadDim, kQLoraRank) +
+                            fp8_bytes(kOMidDim, kGroupInDim) + fp8_bytes(kHiddenSize, kOMidDim));
+    b.lm_head   = vocab * kHiddenSize * 2u;
+    b.cert_head = vocab * (kHiddenSize + 12u);
+    return b;
+}
+
+// --- TP4 is unchanged --------------------------------------------------------
+namespace detail {
+constexpr bool tp4_matches_legacy() noexcept {
+    for (int r = 0; r < 4; ++r) {
+        const auto even = [r](int64_t total) { return Range{r * (total / 4), (r + 1) * (total / 4)}; };
+        if (!(head_range(r, 4) == even(kNumHeads)) || !(group_range(r, 4) == even(kOGroups)) ||
+            !(moe_inter_range(r, 4) == even(kMoeInterSize)) || !(vocab_range(r, 4) == even(kVocabSize)) ||
+            !(hidden_range(r, 4) == even(kHiddenSize)) || !(q_lora_range(r, 4) == even(kQLoraRank)) ||
+            !(kv_latent_range(r, 4) == even(kHeadDim)) || !(engram_wkv_range(r, 4) == even(kEngramWkvRows))) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace detail
+static_assert(detail::tp4_matches_legacy(), "TP4 geometry must stay rank * (dim / 4)");
+static_assert(max_heads(4) == kHeadsPerRank);
+static_assert(head_range(0, 3).size() == 24 && head_range(1, 3).size() == 24 && head_range(2, 3).size() == 16);
+static_assert(kMoeInterSize % 3 == 0 && (kMoeInterSize / 3) % kScaleBlock == 0);
+
+} // namespace ds41::tp
