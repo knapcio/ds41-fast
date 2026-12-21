@@ -302,12 +302,7 @@ inline bool exec_finish_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc
     return true;
 }
 
-// Pass 12J: Lockstep CmdForward flag for batched multi-request prefill DSpark SWA-128 seeding.
-constexpr uint32_t kFwdFlagSeedPrefillDsparkWin = 32u;
-// Pass 15L: Lockstep CmdForward flag for batched prefill tail-row-only LM head gather.
-constexpr uint32_t kFwdFlagLmHeadSliceTails     = 64u;
-// Pass 15P: Lockstep CmdForward flag disabling PB-Cert-BV Stage 1 on SAM/Fork/Token steps.
-constexpr uint32_t kFwdFlagDisablePbCert        = 256u;
+// kFwdFlagSeedPrefillDsparkWin, kFwdFlagLmHeadSliceTails, kFwdFlagDisablePbCert live in 05_ctrl_protocol.cuh.
 
 // Pass 15P: Zero-RoCE lockstep HFD-1214 SWR priming after prefill completion (Rank 0 & Workers!).
 inline void prime_hfd_after_prefill_forward_locked(

@@ -639,8 +639,8 @@ void rt_prefill_moe_w1w3_tma_64x96_kernel(
         uint8_t* dst = act_fp8 + static_cast<size_t>(pair_base + r) * I_dim + n0 + wn;
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
-            const uint16_t p = static_cast<uint16_t>(ds41::prefill_tma::tma_float_to_fp8_e4m3(v[ni * 2] * inv))
-                             | (static_cast<uint16_t>(ds41::prefill_tma::tma_float_to_fp8_e4m3(v[ni * 2 + 1] * inv)) << 8);
+            const uint16_t p = ds41::prim::float2_to_fp8_e4m3x2_unclamped(
+                v[ni * 2] * inv, v[ni * 2 + 1] * inv);
             p18c_st_u16_pol(reinterpret_cast<uint16_t*>(dst + ni * 8 + t * 2), p, ef);
         }
         if (t == 0) {

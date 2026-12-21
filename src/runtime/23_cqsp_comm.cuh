@@ -95,12 +95,13 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
 // Stage the whole range locally before entering its first weight collective.
 // A rank-local OOM must never strand peers in the middle of an AllGather.
 // Publish views only after every rank has completed the same ordered batch.
-template<class Layers, class Agree, class Gather>
+template<class Layers, class Vote, class Gather>
 static bool gather_cqsp64_range(
     const Ds41ModelWeights& weights, int begin, int end, Layers& layers,
-    std::vector<void*>& owned, cudaStream_t stream, const Tp4CommHooks& comm, Agree agree, Gather gather,
-    std::string* err_out
+    std::vector<void*>& owned, cudaStream_t stream, const Tp4CommHooks& comm, Vote vote_fn, Gather gather,
+    std::string* err_out, bool* fatal_out
 ) {
+    if (fatal_out) *fatal_out = false;
     struct Shard {
         void* full = nullptr;
         uint8_t* local = nullptr;
@@ -141,12 +142,21 @@ static bool gather_cqsp64_range(
     const bool oom = status == cudaErrorMemoryAllocation;
     if (oom) (void)cudaGetLastError();
     const auto sync = cudaStreamSynchronize(stream);
-    if (!agree((status == cudaSuccess || oom) && sync == cudaSuccess)) {
+    const auto stage_vote = vote_fn((status == cudaSuccess || oom) && sync == cudaSuccess);
+    if (!stage_vote.transport_ok || !stage_vote.accepted) {
         rollback();
+        if (fatal_out) *fatal_out = true;
         if (err_out) *err_out = "CQSP-64 local staging failed";
         return false;
     }
-    if (!agree(!oom)) {
+    const auto oom_vote = vote_fn(!oom);
+    if (!oom_vote.transport_ok) {
+        rollback();
+        if (fatal_out) *fatal_out = true;
+        if (err_out) *err_out = "CQSP-64 OOM agreement transport failed";
+        return false;
+    }
+    if (!oom_vote.accepted) {
         rollback();
         return false; // Optional replication, retain all existing unsharded views.
     }
@@ -154,13 +164,17 @@ static bool gather_cqsp64_range(
         const auto& shard = batch[i];
         if (!gather(shard.local, shard.full, shard.bytes)) {
             rollback();
+            if (fatal_out) *fatal_out = true;
+            if (err_out && err_out->empty()) *err_out = "CQSP-64 weight AllGather failed";
             return false;
         }
     }
     const bool synced = cudaStreamSynchronize(stream) == cudaSuccess;
     const bool healthy = !comm.check_fault || comm.check_fault();
-    if (!agree(synced && healthy)) {
+    const auto done_vote = vote_fn(synced && healthy);
+    if (!done_vote.transport_ok || !done_vote.accepted) {
         rollback();
+        if (fatal_out) *fatal_out = true;
         if (err_out) *err_out = "CQSP-64 gather synchronization or transport failed";
         return false;
     }
@@ -183,7 +197,8 @@ static bool gather_cqsp64_range(
     return true;
 }
 
-bool Ds41Tp4Runtime::ensure_enc_cqsp64_sharded_gathered(std::string* err_out) {
+bool Ds41Tp4Runtime::ensure_enc_cqsp64_sharded_gathered(std::string* err_out, bool* fatal_out) {
+    if (fatal_out) *fatal_out = false;
     if (!enc_cqsp64_needs_lazy_gather_) return enc_cqsp64_enabled_;
     enc_cqsp64_needs_lazy_gather_ = false;
     if (!weights_ || weights_->world_size() != kWorldSize || !env_enc_cqsp64() ||
@@ -200,16 +215,17 @@ bool Ds41Tp4Runtime::ensure_enc_cqsp64_sharded_gathered(std::string* err_out) {
     if (gather_cqsp64_range(
             *weights_, 0, kNumEncoderLayers,
             enc_cqsp64_layers_, enc_cqsp64_owned_allocs_, stream_, comm_,
-            [&](bool ok) { return cluster_all_ranks_ok(ok, 1ULL); },
+            [&](bool ok) { return cluster_vote_ranks(ok, 1ULL); },
             [&](const void* local, void* full, size_t bytes) {
                 return run_sp_allgather_bytes(local, full, bytes, stream_, err_out);
-            }, err_out)) {
+            }, err_out, fatal_out)) {
         enc_cqsp64_enabled_ = true;
     }
     return enc_cqsp64_enabled_;
 }
 
-bool Ds41Tp4Runtime::ensure_dec_cqsp64_sharded_gathered(std::string* err_out) {
+bool Ds41Tp4Runtime::ensure_dec_cqsp64_sharded_gathered(std::string* err_out, bool* fatal_out) {
+    if (fatal_out) *fatal_out = false;
     if (!dec_cqsp64_needs_lazy_gather_) return dec_cqsp64_enabled_;
     dec_cqsp64_needs_lazy_gather_ = false;
     if (!weights_ || weights_->world_size() != kWorldSize || !ds41::prefill_cqsp64::env_dec_cqsp64_enabled() ||
@@ -226,10 +242,10 @@ bool Ds41Tp4Runtime::ensure_dec_cqsp64_sharded_gathered(std::string* err_out) {
     if (gather_cqsp64_range(
             *weights_, prefill_cqsp64::kDecCqsp64StartLayer, prefill_cqsp64::kDecCqsp64EndLayer,
             enc_cqsp64_layers_, enc_cqsp64_owned_allocs_, stream_, comm_,
-            [&](bool ok) { return cluster_all_ranks_ok(ok, 1ULL); },
+            [&](bool ok) { return cluster_vote_ranks(ok, 1ULL); },
             [&](const void* local, void* full, size_t bytes) {
                 return run_sp_allgather_bytes(local, full, bytes, stream_, err_out);
-            }, err_out)) {
+            }, err_out, fatal_out)) {
         dec_cqsp64_enabled_ = true;
     }
     return dec_cqsp64_enabled_;

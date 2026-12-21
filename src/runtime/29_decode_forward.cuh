@@ -15,6 +15,14 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
     bool use_pb_cert_stage1,
     bool use_ring_argmax
 ) {
+    if (c1_moe_pdl_redasync_fatal_) {
+        if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+        return false;
+    }
+    if (mhc_recovery_fatal_) {
+        if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
+        return false;
+    }
     const int l1_lid  = ds41::kEngramLayers[0];
     const int l14_lid = ds41::kEngramLayers[1];
 
@@ -60,13 +68,10 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         ~MhcSideDecodeScope() { flag = false; }
     } mhc_side_decode_scope{mhc_side_decode_scope_};
 
-    auto rejoin_aux_stream = [&]() noexcept {
-        if (aux_stream_used_ && s_aux_ != nullptr) {
-            cudaEventRecord(ev_aux_idle_, s_aux_);
-            cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-            aux_stream_used_ = false;
-        }
+    auto rejoin_aux_stream = [&](const char* ctx) noexcept -> bool {
+        const bool ok = rejoin_aux_stream_checked(err_out, ctx);
         if (comm_.join_l2_post) comm_.join_l2_post(stream_);
+        return ok;
     };
 
     if (run_embed_init) {
@@ -130,7 +135,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                                                  attn_carry, next_lw, &next_carry, err_out, false);
         }
         if (!layer_ok) {
-            rejoin_aux_stream();
+            (void)rejoin_aux_stream("run_decode_graph_segment layer error aux join");
             return false;
         }
         stamp_decode(p36a::offset(L, p36a::LayerEnd));
@@ -223,7 +228,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                         d_lm_arg_local_, d_lm_arg_gather_,
                         static_cast<size_t>(M) * sizeof(DistributedArgmaxCandidate), stream_)) {
                     if (err_out) *err_out = "TP4 allgather_decode_bytes failed during Segment-C argmax";
-                    rejoin_aux_stream();
+                    (void)rejoin_aux_stream("run_decode_graph_segment argmax error aux join");
                     return false;
                 }
                 rt_lm_head_reduce4_argmax_kernel<<<blk_m, 32, 0, stream_>>>(
@@ -237,7 +242,9 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         stamp_decode(p36a::Head + 1);
     }
 
-    rejoin_aux_stream();
+    if (!rejoin_aux_stream("run_decode_graph_segment aux join")) {
+        return false;
+    }
     return check_cuda(cudaGetLastError(), "run_decode_graph_segment", err_out);
 }
 
@@ -315,8 +322,18 @@ bool Ds41Tp4Runtime::forward_tokens(
     std::string* err_out,
     uint32_t prompt_total_len
 ) {
+    const bool p32k_l20_handoff = p32k_handoff_l20_active_;
+    p32k_handoff_l20_active_ = false;
     if (!initialized_) {
         if (err_out) *err_out = "Ds41Tp4Runtime not initialized";
+        return false;
+    }
+    if (c1_moe_pdl_redasync_fatal_) {
+        if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+        return false;
+    }
+    if (mhc_recovery_fatal_) {
+        if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
         return false;
     }
     if (M <= 0 || M > cfg_.max_batch_tokens || !slot_ids || !positions || (!token_ids && !d_init_streams4)) {
@@ -324,6 +341,9 @@ bool Ds41Tp4Runtime::forward_tokens(
         return false;
     }
     if (!prefill_slice_rows_ok(M, err_out)) return false;
+    if (aux_stream_drain_failed_) {
+        if (!rejoin_aux_stream_checked(err_out, "forward_tokens entry")) return false;
+    }
     pb_cert_zhat_active_ = false;
     pb_cert_zhat_M_ = 0;
 
@@ -401,7 +421,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     log_new_faults();
     ++fault_seq_;
 #ifdef DS41_TEST_POISON
-    if (test_poison.on) poison_checked_buffers(/*latents_only=*/false);
+    if (test_poison.on && !p32k_l20_handoff) poison_checked_buffers(/*latents_only=*/false);
 #endif
     const bool cqsp64_might_run =
         (weights_->world_size() == 4) && enc_cqsp64_enabled_ && env_enc_cqsp64() &&
@@ -427,6 +447,17 @@ bool Ds41Tp4Runtime::forward_tokens(
     // ONE single pinned->device `cudaMemcpyAsync` on fixed CUDA-Graph-invariant addresses!
     DecodeGraphGateInput gin{};
     gin.is_prefill            = (prompt_total_len > 0u) || last_only_head || slice_tails_head;
+    struct ForwardPrefillScopeGuard {
+        Ds41Tp4Runtime* rt;
+        bool prev;
+        ForwardPrefillScopeGuard(Ds41Tp4Runtime* r, bool is_prefill) noexcept
+            : rt(r), prev(r->forward_is_prefill_) {
+            rt->forward_is_prefill_ = is_prefill;
+        }
+        ~ForwardPrefillScopeGuard() noexcept {
+            rt->forward_is_prefill_ = prev;
+        }
+    } forward_prefill_scope_guard{this, gin.is_prefill};
     gin.M                     = M;
     gin.cuda_graph_enabled    = cuda_graph_enabled_;
     gin.world_size            = weights_->world_size();
@@ -919,7 +950,10 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
 
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                        "wait HFD before forward_tokens", err_out)) {
+            return false;
+        }
         hfd_upd_pending_ = false;
     }
     pb_cert_zhat_active_   = false;
@@ -1107,7 +1141,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                             if (body_ok && cap_end == cudaSuccess && graph != nullptr) {
                                 cudaGraphExec_t new_exec = nullptr;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-                                cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, 0);
+                                cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, graph_instantiate_flags());
 #else
                                 cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0);
 #endif
@@ -1128,8 +1162,55 @@ bool Ds41Tp4Runtime::forward_tokens(
                             } else {
                                 if (graph != nullptr) (void)cudaGraphDestroy(graph);
                                 (void)cudaGetLastError();
-                                aux_stream_used_ = false;
                                 decode_graphs_.record_capture_failure();
+                                cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
+                                cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
+                                cudaStreamCaptureStatus mhc_cap  = cudaStreamCaptureStatusNone;
+                                cudaStreamCaptureStatus w2_cap   = cudaStreamCaptureStatusNone;
+                                const cudaError_t main_cap_err = cudaStreamIsCapturing(stream_, &main_cap);
+                                const cudaError_t aux_cap_err  = (s_aux_ != nullptr)
+                                    ? cudaStreamIsCapturing(s_aux_, &aux_cap)
+                                    : cudaSuccess;
+                                const cudaError_t mhc_cap_err  = (s_mhc_ != nullptr)
+                                    ? cudaStreamIsCapturing(s_mhc_, &mhc_cap)
+                                    : cudaSuccess;
+                                const cudaError_t w2_cap_err   = (s_w2_ != nullptr)
+                                    ? cudaStreamIsCapturing(s_w2_, &w2_cap)
+                                    : cudaSuccess;
+                                if (main_cap_err != cudaSuccess || main_cap != cudaStreamCaptureStatusNone ||
+                                    aux_cap_err  != cudaSuccess || aux_cap  != cudaStreamCaptureStatusNone ||
+                                    mhc_cap_err  != cudaSuccess || mhc_cap  != cudaStreamCaptureStatusNone ||
+                                    w2_cap_err   != cudaSuccess || w2_cap   != cudaStreamCaptureStatusNone) {
+                                    // Fail closed: do not clear aux_stream_used_ or retry eagerly if
+                                    // any stream is still capturing (or capture query failed).
+                                    std::string msg = "CUDA Graph capture teardown left stream in capture state";
+                                    if (!cap_err.empty()) { msg += " (body="; msg += cap_err; msg += ")"; }
+                                    if (err_out) *err_out = msg;
+                                    std::fprintf(stderr,
+                                        "[ds41_tp4] rank=%d %s (end=%s, main_cap=%d/%s, aux_cap=%d/%s, mhc_cap=%d/%s, w2_cap=%d/%s)\n",
+                                        weights_->rank(), msg.c_str(), cudaGetErrorString(cap_end),
+                                        static_cast<int>(main_cap), cudaGetErrorString(main_cap_err),
+                                        static_cast<int>(aux_cap), cudaGetErrorString(aux_cap_err),
+                                        static_cast<int>(mhc_cap), cudaGetErrorString(mhc_cap_err),
+                                        static_cast<int>(w2_cap), cudaGetErrorString(w2_cap_err));
+                                    return false;
+                                }
+                                if (c1_moe_pdl_redasync_fatal_ || mhc_recovery_fatal_) {
+                                    decode_graphs_.invalidate_all();
+                                    if (err_out) {
+                                        *err_out = c1_moe_pdl_redasync_fatal_
+                                            ? "C1 MoE PDL red.async runtime poisoned during graph capture"
+                                            : "Fatal mHC side-stream/wave recovery state during graph capture";
+                                    }
+                                    return false;
+                                }
+                                if (aux_stream_used_ || aux_stream_drain_failed_) {
+                                    // Both streams exited capture; join/drain s_aux_ before clearing
+                                    // the flag and retrying eagerly.
+                                    if (!rejoin_aux_stream_checked(err_out, "capture fallback aux join")) {
+                                        return false;
+                                    }
+                                }
                                 std::fprintf(stderr,
                                     "[ds41_tp4] rank=%d CUDA Graph capture failed for M=%d seg=%u (end=%s, body=%s); falling back to prestaged eager\n",
                                     weights_->rank(), M, static_cast<unsigned>(segment), cudaGetErrorString(cap_end), cap_err.c_str());
@@ -1447,11 +1528,84 @@ bool Ds41Tp4Runtime::forward_tokens(
     ds41::prefill_p16l::W2DirectMrCdfp16Plan pp_cdf{};
     int pp_end_layer = cfg_.start_layer;
     bool pp_will_run = false;
-    if (sp_active && single_slot_contig && (weights_->world_size() == 4) &&
-        (comm_stream_ != nullptr) && env_sp_wo_a2a() &&
-        static_cast<bool>(comm_.alltoall_bytes) &&
-        static_cast<bool>(comm_.allgather_bytes) &&
-        static_cast<bool>(comm_.reducescatter_f32_to_bf16)) {
+    ds41::prefill_swa_boundary::MicrobatchPlan pp_swa_plan_a{};
+    ds41::prefill_swa_boundary::MicrobatchPlan pp_swa_plan_b{};
+    pp_agreed_w2_plan_ = PrefillAgreedW2Plan{};
+    const bool use_w2_p13e_ag = env_prefill_opt_enabled() && env_prefill_w2_p13e();
+    const bool l2pin_hw_ok = (l2_persist_max_bytes_ > 0u) && (l2_policy_max_win_bytes_ > 0u);
+    const bool sp_w2_overlap_env_ag = []() noexcept -> bool {
+        const char* e = std::getenv("DS41_SP_W2_OVERLAP");
+        if (!e || e[0] == '\0') return true;
+        return std::atoi(e) != 0;
+    }();
+    auto compute_sb_w2_wire = [&]() noexcept -> uint64_t {
+        const bool sb_use_l2pin =
+            env_prefill_opt_enabled() && (env_batch_invariant_exact() == 0 || M > 1024) &&
+            env_prefill_w2_l2pin() && env_prefill_w2_p13e() && (M >= 1024) && l2pin_hw_ok;
+        const bool can_sb_dmr =
+            (M >= 129) && sp_w2_overlap_env_ag && comm_.sp_w2_overlap_enabled &&
+            (comm_stream_ != nullptr) && use_w2_p13e_ag &&
+            !sb_use_l2pin &&
+            ds41::prefill_p16b::env_w2_direct_mr_tx() &&
+            comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
+            static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
+            static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
+            static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
+            d_moe_out_band_ != nullptr;
+        const auto sb_dmr_plan = can_sb_dmr
+            ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                  M, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0,
+                  ds41::prefill_p16b::env_w2_direct_mr_bands(), -1)
+            : ds41::prefill_p16b::W2DirectMrBandPlan{};
+        int sb_staged_bands = 4;
+        if (const int w2_l2_budget_mib = env_w2_l2_budget_mib(); w2_l2_budget_mib > 0) {
+            constexpr int kNTiles256 = kHiddenSize / 256;
+            const size_t budget_bytes = static_cast<size_t>(w2_l2_budget_mib) * 1024u * 1024u;
+            static constexpr int kCandBands[] = {4, 5, 10};
+            sb_staged_bands = 10;
+            for (int cb : kCandBands) {
+                if ((kNTiles256 % cb) == 0) {
+                    const int cols = (kNTiles256 / cb) * 256;
+                    if (static_cast<size_t>(M) * static_cast<size_t>(cols) * sizeof(float) <= budget_bytes) {
+                        sb_staged_bands = cb;
+                        break;
+                    }
+                }
+            }
+            if ((kNTiles256 % sb_staged_bands) != 0) sb_staged_bands = 4;
+        }
+        return ds41::prefill_swa_boundary::encode_single_batch_w2_wire(
+            M, sp_w2_overlap_env_ag && comm_.sp_w2_overlap_enabled && (comm_stream_ != nullptr),
+            sb_dmr_plan.valid, sb_dmr_plan.num_bands, static_cast<uint64_t>(sb_dmr_plan.q_elems),
+            sb_staged_bands);
+    };
+    if (p32k_l20_handoff) {
+        pp_sel = p32k_handoff_pp_sel_;
+        pp_end_layer = 20;
+        pp_will_run = true;
+        if (sp_active && weights_->world_size() > 1) {
+            const uint64_t sb_wire = compute_sb_w2_wire();
+            const auto sb_agree = cluster_agree_prefill_transport(false, 0ULL, sb_wire, false, false);
+            if (sb_agree.collective_failed) {
+                if (err_out) *err_out = "Fatal cluster prefill transport agreement collective failure";
+                return false;
+            }
+            if (sb_agree.transport_mismatch) {
+                if (err_out) *err_out = "Fatal cluster prefill W2 transport/geometry disagreement across ranks";
+                return false;
+            }
+        }
+    } else if (sp_active && (weights_->world_size() > 1)) {
+        const uint64_t sb_wire = compute_sb_w2_wire();
+        bool local_pp_ok = false;
+        uint64_t pp_wire = 0ULL;
+        const bool pp_entry_ok =
+            single_slot_contig && (weights_->world_size() == 4) &&
+            (comm_stream_ != nullptr) && env_sp_wo_a2a() &&
+            static_cast<bool>(comm_.alltoall_bytes) &&
+            static_cast<bool>(comm_.allgather_bytes) &&
+            static_cast<bool>(comm_.reducescatter_f32_to_bf16);
+        if (pp_entry_ok) {
         ds41::pingpong::PingPongConfig pp_cfg = ds41::pingpong::PingPongConfig::from_env();
         pp_cfg.total_tokens = M;
         pp_cfg.world_size = weights_->world_size();
@@ -1504,8 +1658,6 @@ bool Ds41Tp4Runtime::forward_tokens(
             const int ma = pp_sel.split.a_tokens, mb = pp_sel.split.b_tokens;
             const bool dual = ds41::prefill_dual_mb::enabled();
             const bool unified = ds41::prefill_p16b::env_h16_unified_w2();
-            // Reuse the two-credit plan and its cluster agreement. Without
-            // ahead reservations the ordinary split producer stays eligible.
             const bool joint_resw2 = resw2_ready_ && !dual && !unified && !comm_.w2_direct_mr_cdfp16_enabled &&
                 prefill_moe_tma::env_moe_tma_w2_mode() <= 0 &&
                 prefill_p42a::eligible(resw2_ready_, static_cast<int>(pp_sel.selected_mode),
@@ -1532,8 +1684,6 @@ bool Ds41Tp4Runtime::forward_tokens(
                     pp_reuse = ds41::prefill_dual_mb::plan(ma, mb, comm_.w2_direct_mr_max_q_bytes, dual, pref);
                 }
             }
-            // Explicit dual-MB overrides retain precedence. Never suppress
-            // FP32 Direct-MR on a short chunk, even in a forced PP mode.
             if (ds41::p35a::cdfp16_eligible(pp_sel.selected_mode, M) &&
                 !pp_reuse.valid && ma >= 128 && mb >= 128 && d_expert_mid_ && d_moe_out_band_ && d_shared_out_ &&
                 env_prefill_opt_enabled() && env_prefill_w2_p13e() && !env_prefill_w2_l2pin() &&
@@ -1545,10 +1695,139 @@ bool Ds41Tp4Runtime::forward_tokens(
                     M, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, comm_.w2_direct_mr_cdfp16_cap_q_elems,
                     ma, mb, ds41::prefill_p16b::env_w2_direct_mr_bands());
             }
-            const uint64_t wire = pp_cdf.valid ? ds41::p35a::cdfp16_agreement(pp_cdf) : pp_reuse.agreement(ma, mb);
-            if (cluster_all_ranks_ok(local_alloc_ok, wire)) {
-                pp_will_run = true;
+            const bool swa_bnd_en = swa_boundary_ag_enabled_;
+            if (swa_bnd_en && local_alloc_ok) {
+                const size_t qkv_cap_bytes = static_cast<size_t>(pp_scratch_max_mb_) * kSpQkvAgRowBytes;
+                const bool swa_bnd_opt = env_prefill_opt_enabled();
+                const bool swa_bnd_contig_a = ds41::prefill_swa_boundary::is_contiguous_single_slot(
+                    slot_ids, positions, ma, kv_pool_.has_active_fork());
+                const bool swa_bnd_contig_b = ds41::prefill_swa_boundary::is_contiguous_single_slot(
+                    slot_ids + ma, positions + ma, mb, kv_pool_.has_active_fork());
+                pp_swa_plan_a = ds41::prefill_swa_boundary::plan_microbatch(
+                    true, swa_bnd_opt, swa_bnd_contig_a, weights_->world_size(), ma, qkv_cap_bytes);
+                pp_swa_plan_b = ds41::prefill_swa_boundary::plan_microbatch(
+                    true, swa_bnd_opt, swa_bnd_contig_b, weights_->world_size(), mb, qkv_cap_bytes);
             }
+            local_pp_ok = local_alloc_ok;
+            pp_wire = pp_cdf.valid ? ds41::p35a::cdfp16_agreement(pp_cdf) : pp_reuse.agreement(ma, mb);
+            if (!pp_cdf.valid && !pp_reuse.valid) {
+                const bool dmr_hooks_base =
+                    use_w2_p13e_ag &&
+                    ds41::prefill_p16b::env_w2_direct_mr_tx() &&
+                    comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
+                    static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
+                    static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
+                    static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
+                    d_moe_out_band_ != nullptr;
+                PrefillAgreedW2Plan agreed{};
+                agreed.active = true;
+                agreed.mode = pp_sel.selected_mode;
+                agreed.ring_slots = comm_.w2_direct_mr_ring_slots;
+                const bool resw2_eff = resw2_ready_ && use_w2_p13e_ag && !env_prefill_w2_l2pin() &&
+                    prefill_moe_tma::env_moe_tma_w2_mode() <= 0 && !pp_cdf.valid &&
+                    (!pp_reuse.valid || pp_reuse.native_p24a) &&
+                    d_moe_out_band_ && d_moe_ticket_ && d_moe_work_ctr_ &&
+                    prefill_p42a::eligible(resw2_ready_, static_cast<int>(pp_sel.selected_mode),
+                        env_batch_invariant_exact(), M, kHiddenSize, 576,
+                        reinterpret_cast<uintptr_t>(d_moe_act_fp8_), reinterpret_cast<uintptr_t>(d_moe_act_sc_));
+                if (pp_sel.selected_mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3) {
+                    const bool h16_use_l2pin_eff = env_prefill_opt_enabled() &&
+                        (env_batch_invariant_exact() == 0 || ma > 1024) &&
+                        env_prefill_w2_l2pin() && use_w2_p13e_ag && l2pin_hw_ok;
+                    const int half_pref = ds41::prefill_p16b::resolve_h16_preferred_bands(
+                        ds41::prefill_p16b::env_h16_w2_bands(),
+                        ds41::prefill_p16b::env_w2_direct_mr_bands(), false);
+                    if (dmr_hooks_base && !h16_use_l2pin_eff) {
+                        agreed.wire_a = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                            ma, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0, half_pref);
+                        agreed.wire_b = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                            mb, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0, half_pref);
+                    }
+                    agreed.decoupled_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
+                    agreed.decoupled_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_split_ab(
+                        agreed.decoupled_mode, resw2_eff,
+                        agreed.wire_a.valid, agreed.wire_a.num_bands, agreed.wire_a.q_elems * sizeof(float),
+                        agreed.wire_b.valid, agreed.wire_b.num_bands, agreed.wire_b.q_elems * sizeof(float),
+                        comm_.w2_direct_mr_pairwise_min_bytes,
+                        static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
+                            static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
+                        agreed.ring_slots);
+                    agreed.joint_staged = resw2_eff && !agreed.wire_a.valid && !agreed.wire_b.valid;
+                } else if (pp_sel.selected_mode == ds41::pingpong::PingPongMode::kAttnPingPongUnifiedMoe) {
+                    const bool m1_use_l2pin_eff = env_prefill_opt_enabled() &&
+                        (env_batch_invariant_exact() == 0 || M > 1024) && (M >= 1024) &&
+                        env_prefill_w2_l2pin() && use_w2_p13e_ag && l2pin_hw_ok;
+                    agreed.m1_direct = ds41::prefill_p16b::plan_mode1_direct(
+                        ma, mb, comm_.w2_direct_mr_max_q_bytes, ds41::prefill_p16b::env_w2_direct_mr_bands(),
+                        /*p16l_valid=*/false, use_w2_p13e_ag, m1_use_l2pin_eff,
+                        ds41::prefill_p16b::env_w2_direct_mr_tx(), comm_.w2_direct_mr_enabled,
+                        comm_.w2_direct_mr_ring_ds && comm_.w2_direct_mr_reserve_tx &&
+                            comm_.w2_direct_mr_signal_tx && comm_.w2_direct_mr_wait_reduce,
+                        d_moe_out_band_ != nullptr);
+                    agreed.wire_a = agreed.m1_direct.wire;
+                    const bool m1_staged_cand = M >= 3584 && M <= 8192 && use_w2_p13e_ag &&
+                        !env_prefill_w2_l2pin() && ds41::prefill_p24a::env_w2_p24a_enabled() &&
+                        env_flag_with_alias("DS41_PP_M1_STAGED_P24A", nullptr, false);
+                    agreed.m1_staged_bands = [&]() noexcept -> int {
+                        const char* e = std::getenv("DS41_PP_M1_BANDS");
+                        const int v = e ? std::atoi(e) : 0;
+                        if (v == 2 || v == 4 || v == 5 || v == 10) return v;
+                        if (m1_staged_cand) return 20 / ds41::prefill_p16b::w2_accumulator_tiles(M);
+                        return (M <= 4608) ? 4 : 5;
+                    }();
+                } else if (pp_sel.selected_mode == ds41::pingpong::PingPongMode::kFullPingPong) {
+                    const bool p13c_common = env_tc_decode_gemv() && env_decode_moe_opt();
+                    const int p13c_max_m = ds41::cyclic4_ced::env_prefill_moe_p13c_max_m();
+                    agreed.m2_use_p13c_a = p13c_common && (ma <= p13c_max_m);
+                    agreed.m2_use_p13c_b = p13c_common && (mb <= p13c_max_m);
+                    const bool m2_use_l2pin_a = (!agreed.m2_use_p13c_a) && env_prefill_opt_enabled() &&
+                        (env_batch_invariant_exact() == 0 || ma > 1024) && (ma >= 1024) &&
+                        env_prefill_w2_l2pin() && use_w2_p13e_ag && l2pin_hw_ok;
+                    const bool m2_use_l2pin_b = (!agreed.m2_use_p13c_b) && env_prefill_opt_enabled() &&
+                        (env_batch_invariant_exact() == 0 || mb > 1024) && (mb >= 1024) &&
+                        env_prefill_w2_l2pin() && use_w2_p13e_ag && l2pin_hw_ok;
+                    if (dmr_hooks_base && !agreed.m2_use_p13c_a && !m2_use_l2pin_a) {
+                        agreed.wire_a = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                            ma, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0,
+                            ds41::prefill_p16b::env_w2_direct_mr_bands());
+                    }
+                    if (dmr_hooks_base && !agreed.m2_use_p13c_b && !m2_use_l2pin_b) {
+                        agreed.wire_b = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                            mb, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0,
+                            ds41::prefill_p16b::env_w2_direct_mr_bands());
+                    }
+                }
+                pp_agreed_w2_plan_ = agreed;
+                pp_wire = ds41::prefill_swa_boundary::encode_ordinary_split_w2_wire(
+                    ma, mb, static_cast<int>(pp_sel.selected_mode),
+                    agreed.wire_a.valid, agreed.wire_a.num_bands, static_cast<uint64_t>(agreed.wire_a.q_elems),
+                    agreed.wire_b.valid, agreed.wire_b.num_bands, static_cast<uint64_t>(agreed.wire_b.q_elems),
+                    agreed.decoupled_tx, agreed.decoupled_mode, agreed.ring_slots, agreed.joint_staged,
+                    agreed.m1_staged_bands, agreed.m2_use_p13c_a, agreed.m2_use_p13c_b);
+            }
+        }
+        }
+        // Unconditional cluster transport agreement across all 4 ranks (covers both
+        // PingPong ordinary/dual/CDFP16 geometry AND SingleBatch fallback W2 transport).
+        const auto pp_agree = cluster_agree_prefill_transport(
+            local_pp_ok, local_pp_ok ? pp_wire : 0ULL, sb_wire,
+            pp_swa_plan_a.valid, pp_swa_plan_b.valid);
+        if (pp_agree.collective_failed) {
+            if (err_out) *err_out = "Fatal cluster prefill transport agreement collective failure";
+            return false;
+        }
+        if (pp_agree.transport_mismatch) {
+            if (err_out) *err_out = "Fatal cluster prefill W2 transport/geometry disagreement across ranks";
+            return false;
+        }
+        if (pp_agree.pp_ok) {
+            pp_will_run = true;
+            if (!pp_agree.swa_boundary_a) pp_swa_plan_a.valid = false;
+            if (!pp_agree.swa_boundary_b) pp_swa_plan_b.valid = false;
+        } else {
+            pp_agreed_w2_plan_ = PrefillAgreedW2Plan{};
+            pp_swa_plan_a.valid = false;
+            pp_swa_plan_b.valid = false;
         }
     }
     last_prefill_diag_.reset();
@@ -1563,11 +1842,15 @@ bool Ds41Tp4Runtime::forward_tokens(
     // async prefill Engram RoCE (since lazy gather calls `cluster_min_host_mem_available_mib()`
     // on `peer_links_`). Once complete, `peer_links_::qp` is 100% idle across L0..L19!
     if (sp_active && enc_cqsp64_needs_lazy_gather_ && cfg_.start_layer < kNumEncoderLayers && env_enc_cqsp64()) {
-        (void)ensure_enc_cqsp64_sharded_gathered(err_out);
+        bool cq_fatal = false;
+        (void)ensure_enc_cqsp64_sharded_gathered(err_out, &cq_fatal);
+        if (cq_fatal) return false;
     }
     if (sp_active && dec_cqsp64_needs_lazy_gather_ && cfg_.end_layer > kNumEncoderLayers &&
         ds41::prefill_cqsp64::env_dec_cqsp64_enabled()) {
-        (void)ensure_dec_cqsp64_sharded_gathered(err_out);
+        bool cq_fatal = false;
+        (void)ensure_dec_cqsp64_sharded_gathered(err_out, &cq_fatal);
+        if (cq_fatal) return false;
     }
     c4_local_topk_ptr_          = nullptr;
     c4_local_topk_n_ptr_        = nullptr;
@@ -1598,7 +1881,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     };
     EngramPrefetchGuard engram_pf_guard{&engram_, false};
-    if (engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
+    if (!p32k_l20_handoff && engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
         const int pp_ma = pp_will_run ? pp_sel.split.a_tokens : 0;
         engram_pf_guard.active = engram_.start_prefetch(slot_ids, token_ids, positions, M, pp_will_run, pp_ma);
         if (engram_.arm_async_prefill_roce) {
@@ -1619,7 +1902,9 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
 
     // 2. Initialize 4-stream mHC state & pre_mix (eager / prefill path)
-    if (d_init_streams4 != nullptr) {
+    if (p32k_l20_handoff) {
+        // Chunk 1 rank-local A/B h4_a & pre_mix_a already staged at L20 entry by forward_tokens_paired_32k.
+    } else if (d_init_streams4 != nullptr) {
         if (!check_cuda(cudaMemcpyAsync(d_h4_a_, d_init_streams4,
                                         static_cast<size_t>(M) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
                                         cudaMemcpyDeviceToDevice, stream_), "D2D init_streams4", err_out)) {
@@ -1684,7 +1969,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
 
-    if (d_init_streams4 || !cfg_.run_embed) {
+    if (p32k_l20_handoff || d_init_streams4 || !cfg_.run_embed) {
         (void)cudaMemsetAsync(d_comp_topk_n_, 0, static_cast<size_t>(M) * sizeof(int32_t), stream_);
         (void)cudaMemsetAsync(d_cand_count_, 0, static_cast<size_t>(M) * sizeof(int32_t), stream_);
     }
@@ -2259,12 +2544,14 @@ bool Ds41Tp4Runtime::forward_tokens(
     // GLP `hc_fold_pre_engram`: direction[19] folds on entry to Layer 20, before its KV write. With
     // CED that write happens right after the ping-pong range, so the range applies the fold itself.
     // Without CED the next layer's own entry hook applies it (after any DSpark tap capture).
-    const bool pp_glp_l20_folded =
-        pp_will_run && ced_active && pp_end_layer == 20 && cfg_.end_layer > 20 && glp_hc_fold_layer_active(19);
+    const bool pp_glp_l20_folded = p32k_l20_handoff
+        ? p32k_handoff_glp_folded_
+        : (pp_will_run && ced_active && pp_end_layer == 20 && cfg_.end_layer > 20 && glp_hc_fold_layer_active(19));
     if (pp_will_run) {
-        if (!forward_prefill_pingpong_range(
+        if (!p32k_l20_handoff && !forward_prefill_pingpong_range(
                 cfg_.start_layer, pp_end_layer, slot_ids, token_ids, positions, M,
-                pp_sel.selected_mode, pp_sel.split, pp_reuse, pp_cdf, pp_glp_l20_folded, err_out)) {
+                pp_sel.selected_mode, pp_sel.split, pp_reuse, pp_cdf, pp_glp_l20_folded, err_out,
+                pp_swa_plan_a, pp_swa_plan_b)) {
             return false;
         }
         const int Ma = pp_sel.split.a_tokens;
@@ -2835,6 +3122,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                                        cur_M_q, layer_force_prefill, sp_cyclic4, ced_view.cur_off, last_moe_only,
                                        prompt_stamps ? prompt_stamps + 2 * L : nullptr, short_prompt_lpt,
                                        glp_pre_applied_l)) {
+            (void)rejoin_aux_stream_checked(err_out, "forward_tokens layer error aux join");
             return false;
         }
         attn_carry = next_carry;
@@ -2920,11 +3208,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
 
     if (ced_stopped_early) {
-        if (aux_stream_used_ && s_aux_ != nullptr) {
-            cudaEventRecord(ev_aux_idle_, s_aux_);
-            cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-            aux_stream_used_ = false;
-        }
+        if (!rejoin_aux_stream_checked(err_out, "forward_tokens CED aux join")) return false;
         if (!check_cuda(cudaStreamSynchronize(stream_), "sync forward_tokens", err_out)) return false;
         if (comm_.check_fault && !comm_.check_fault()) {
             if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens CED sync";
@@ -3125,11 +3409,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
         }
 
-        if (aux_stream_used_ && s_aux_ != nullptr) {
-            cudaEventRecord(ev_aux_idle_, s_aux_);
-            cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-            aux_stream_used_ = false;
-        }
+        if (!rejoin_aux_stream_checked(err_out, "forward_tokens head aux join")) return false;
         const bool tetris_eager_decode_ok = (!sp_active && !ced_force_prefill && !ced_active);
         if (skip_target_sample_eager) {
             if (!sync_forward(tetris_eager_decode_ok, "sync forward_tokens")) {
@@ -3240,11 +3520,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         return true;
     }
 
-    if (aux_stream_used_ && s_aux_ != nullptr) {
-        cudaEventRecord(ev_aux_idle_, s_aux_);
-        cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-        aux_stream_used_ = false;
-    }
+    if (!rejoin_aux_stream_checked(err_out, "forward_tokens no-head aux join")) return false;
     if (!sync_forward(!sp_active && !ced_force_prefill && !ced_active, "sync forward_tokens", false)) {
         return false;
     }
@@ -3252,6 +3528,667 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens no-head sync";
         return false;
     }
+    return true;
+}
+
+bool Ds41Tp4Runtime::forward_tokens_paired_32k(
+    const int32_t* slot_ids,
+    const int32_t* token_ids,
+    const int32_t* positions,
+    int chunk0_tokens,
+    int chunk1_tokens,
+    const ds41::SampleParams* sample_params,
+    ForwardOutput* out,
+    std::string* err_out,
+    uint32_t prompt_total_len
+) {
+    if (!initialized_) {
+        if (err_out) *err_out = "Ds41Tp4Runtime not initialized";
+        return false;
+    }
+    if (c1_moe_pdl_redasync_fatal_) {
+        if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+        return false;
+    }
+    if (mhc_recovery_fatal_) {
+        if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
+        return false;
+    }
+    if (aux_stream_drain_failed_) {
+        if (!rejoin_aux_stream_checked(err_out, "forward_tokens_paired_32k entry")) return false;
+    }
+    struct ForwardPrefillScopeGuard {
+        bool& flag;
+        bool prev;
+        explicit ForwardPrefillScopeGuard(bool& f) noexcept : flag(f), prev(f) { flag = true; }
+        ~ForwardPrefillScopeGuard() noexcept { flag = prev; }
+    } prefill_scope_guard{forward_is_prefill_};
+    const int M1 = chunk0_tokens;
+    const int M2 = chunk1_tokens;
+    const int M_pair = M1 + M2;
+    if (M1 <= 0 || M2 <= 0 || M1 > cfg_.max_batch_tokens || M2 > cfg_.max_batch_tokens ||
+        !slot_ids || !token_ids || !positions) {
+        if (err_out) *err_out = "Invalid forward_tokens_paired_32k arguments";
+        return false;
+    }
+
+    auto quarantine_and_reset_slot = [&]() noexcept {
+        if (s_mhc_)       (void)cudaStreamSynchronize(s_mhc_);
+        if (s_early_)     (void)cudaStreamSynchronize(s_early_);
+        if (s_aux_)       (void)cudaStreamSynchronize(s_aux_);
+        if (s_w2_)        (void)cudaStreamSynchronize(s_w2_);
+        if (comm_stream_) (void)cudaStreamSynchronize(comm_stream_);
+        if (stream_)      (void)cudaStreamSynchronize(stream_);
+        const int sl = (slot_ids != nullptr && M_pair > 0) ? slot_ids[0] : -1;
+        if (h_fault_sink_ != nullptr && sl >= 0 && sl < kMaxSlots) {
+            // P1-4: Advance fault_seq_ and write exact fault_seq_ so clear_slot_state_fault(sl)
+            // cleanly clears quarantine without leaving stale fault_seq_ + 1 behind!
+            ++fault_seq_;
+            __atomic_store_n(h_fault_sink_->slot_fault + sl, fault_seq_, __ATOMIC_RELEASE);
+        }
+        if (sl >= 0 && sl < cfg_.max_slots) {
+            (void)kv_pool_.reset_slot(sl);
+        }
+        paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kFaulted;
+    };
+
+    auto fallback_sequential = [&]() -> bool {
+        if (engram_.finish_prefetch) {
+            engram_.finish_prefetch();
+        }
+        ForwardOutput c0_out{};
+        c0_out.skip_lm_head = true;
+        if (!forward_tokens(slot_ids, token_ids, positions, M1, nullptr, &c0_out,
+                            nullptr, nullptr, err_out, prompt_total_len)) {
+            return false;
+        }
+        if (!forward_tokens(slot_ids + M1, token_ids + M1, positions + M1, M2,
+                            sample_params ? (sample_params + M1) : nullptr, out,
+                            nullptr, nullptr, err_out, prompt_total_len)) {
+            // P1-4: Chunk 0 already mutated KV; clean up & quarantine slot if Chunk 1 fails!
+            quarantine_and_reset_slot();
+            return false;
+        }
+        return true;
+    };
+
+    const bool has_pending_vis = vision_enabled_ && (pending_vision_inject_.num_embeds > 0u || pending_vision_class_);
+    const bool ced_env_on = []() noexcept -> bool {
+        const char* e = std::getenv("DS41_CED_PREFILL");
+        return (!e || e[0] == '\0' || std::atoi(e) != 0);
+    }();
+    const bool ced_exact_trim = []() noexcept -> bool {
+        const char* e = std::getenv("DS41_CED_EXACT_TRIM");
+        return (!e || e[0] == '\0' || std::atoi(e) != 0);
+    }();
+    const bool sp_env_on = []() noexcept -> bool {
+        const char* e = std::getenv("DS41_SP_PREFILL");
+        return (!e || e[0] == '\0' || std::atoi(e) != 0);
+    }();
+
+    bool contiguous_single_slot = (M_pair > 1);
+    for (int m = 1; m < M_pair && contiguous_single_slot; ++m) {
+        if (slot_ids[m] != slot_ids[0] || positions[m] != positions[0] + m) {
+            contiguous_single_slot = false;
+        }
+    }
+    const auto& fnw = weights_->final_norm();
+    const auto& hw  = weights_->head_weight();
+    const bool skip_head = (out && out->skip_lm_head);
+    const bool do_head = cfg_.run_lm_head && !skip_head && fnw.valid() && hw.valid();
+    const bool last_only_head =
+        (out && out->lm_head_last_row_only && M2 > 1 &&
+         (out->h_local_logits_out == nullptr || out->h_local_logits_rows == 1));
+    const bool has_diag_out = (out != nullptr) &&
+        (out->h_streams4_bf16_out != nullptr || out->h_final_hidden_bf16_out != nullptr ||
+         out->keep_full_logits ||
+         (out->h_local_logits_out != nullptr && (!last_only_head || out->h_local_logits_rows != 1)));
+
+    // Pre-gather CQSP-64 encoder weights once across all ranks before checking readiness / arming RoCE.
+    if (sp_env_on && comm_.sp_prefill_enabled && weights_->world_size() == 4 &&
+        enc_cqsp64_needs_lazy_gather_ && cfg_.start_layer < kNumEncoderLayers && env_enc_cqsp64()) {
+        bool cq_fatal = false;
+        (void)ensure_enc_cqsp64_sharded_gathered(err_out, &cq_fatal);
+        if (cq_fatal) return false;
+    }
+    if (sp_env_on && comm_.sp_prefill_enabled && weights_->world_size() == 4 &&
+        dec_cqsp64_needs_lazy_gather_ && cfg_.end_layer > kNumEncoderLayers &&
+        ds41::prefill_cqsp64::env_dec_cqsp64_enabled()) {
+        bool cq_fatal = false;
+        (void)ensure_dec_cqsp64_sharded_gathered(err_out, &cq_fatal);
+        if (cq_fatal) return false;
+    }
+
+    const bool ced_active =
+        ced_env_on && (prompt_total_len > 0u) && contiguous_single_slot &&
+        (cfg_.start_layer == 0) && (cfg_.end_layer == kNumLayers) &&
+        (!do_head || last_only_head) &&
+        (positions[M_pair - 1] < static_cast<int32_t>(prompt_total_len));
+    const int sp_min_m = (env_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m();
+    const bool sp_active =
+        sp_env_on && comm_.sp_prefill_enabled && (weights_->world_size() == 4) &&
+        static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
+        static_cast<bool>(comm_.allgather_bytes) &&
+        static_cast<bool>(comm_.alltoall_bytes) &&
+        (comm_stream_ != nullptr) && env_sp_wo_a2a() &&
+        (M2 >= sp_min_m);
+
+    const char* local_reject_reason = "none";
+    bool local_ok = true;
+    auto reject_if = [&](bool bad, const char* reason) {
+        if (local_ok && bad) {
+            local_ok = false;
+            local_reject_reason = reason;
+        }
+    };
+    reject_if(!ds41::paired_32k::env_paired_32k_enabled(), "flag_off");
+    reject_if(!p32k_scratch_ready_, "scratch_not_ready");
+    reject_if(!p32k_w2_smem_ready_, "w2_smem_not_ready");
+    reject_if(!static_cast<bool>(comm_.allgather_host_small), "no_host_allgather");
+    reject_if(M1 != ds41::paired_32k::kFullChunkTokens, "chunk0_not_16k");
+    reject_if(M2 < ds41::paired_32k::kMinSecondChunkTokens || M2 > ds41::paired_32k::kFullChunkTokens, "chunk1_out_of_range");
+    reject_if(!contiguous_single_slot, "not_contiguous_single_slot");
+    reject_if((positions[0] % ds41::paired_32k::kFullChunkTokens) != 0, "unaligned_pos0");
+    reject_if(has_pending_vis, "vision_active");
+    reject_if(has_diag_out, "diag_output_requested");
+    reject_if(prefill_slice_cuts_, "slice_active");
+    reject_if(kv_pool_.has_active_fork(), "fork_active");
+    reject_if(kv_pool_.resume_redirect_armed(slot_ids[0]), "resume_redirect_armed");
+    reject_if(!cfg_.run_embed || !ced_active || !sp_active, "ced_or_sp_inactive");
+    reject_if(!env_prefill_mhc_p13e() || !env_prefill_mhc_skip_h4b() || !env_prefill_opt_enabled(), "mhc_or_opt_off");
+    reject_if(ds41::prefill_w1w3_p24d::env_w1w3_p24d_mode() == 0, "p24d_off");
+    reject_if(comm_.w2_direct_mr_cdfp16_enabled, "cdfp16_on");
+    reject_if(!env_enc_cqsp64() || !ds41::prefill_cqsp64::env_cqsp64_all_chunks() ||
+              ds41::prefill_cqsp64::env_prefill_cqsp64_qtiled_mode() <= 0, "cqsp64_off");
+    reject_if(!ds41::cyclic4_ced::env_inline_win_prev(), "inline_win_prev_off");
+    reject_if(d_p16a_work_items_ == nullptr || d_p16a_num_work_ == nullptr ||
+              d_p32k_moe_ag_ == nullptr || d_h4_b_ == nullptr, "missing_device_scratch");
+    reject_if(M1 < pingpong_min_rows() || M2 < pingpong_min_rows(), "below_pingpong_min_rows");
+
+    ds41::pingpong::ModeSelectionResult pp_sel1{};
+    ds41::pingpong::ModeSelectionResult pp_sel2{};
+    ds41::prefill_dual_mb::Plan reuse1{};
+    ds41::prefill_dual_mb::Plan reuse2{};
+    uint64_t w2_fb1 = 0ULL;
+    uint64_t w2_fb2 = 0ULL;
+    uint64_t agree_tag = 0ULL;
+
+    uint64_t agreed_min_free_mib = 0ULL;
+    int32_t  agreed_pp_scratch_mb = 0;
+    cluster_min_free_and_pp_scratch(agreed_min_free_mib, agreed_pp_scratch_mb);
+    // P1-2: Treat zero agreed MemAvailable (collective/probe failure) as hard rejection!
+    reject_if(agreed_min_free_mib == 0ULL, "mem_probe_failed");
+
+    auto select_chunk_pp = [&](int m_c, ds41::pingpong::ModeSelectionResult& sel_out,
+                               ds41::prefill_dual_mb::Plan& reuse_out, uint64_t& fb_geom_out) -> bool {
+        ds41::pingpong::PingPongConfig pp_cfg = ds41::pingpong::PingPongConfig::from_env();
+        pp_cfg.total_tokens = m_c;
+        pp_cfg.world_size = weights_->world_size();
+        pp_cfg.sp_active = true;
+        pp_cfg.worst_rank_free_mib = agreed_min_free_mib;
+        pp_cfg.hard_ram_floor_mib = std::max<uint64_t>(ds41::paired_32k::kHardMinFreeRamMiB, min_free_ram_mib_);
+        pp_cfg.preallocated_scratch_mb = agreed_pp_scratch_mb;
+        if (const char* e_min = std::getenv("DS41_PREFILL_PINGPONG_MIN_M")) {
+            if (e_min[0] != '\0') {
+                const int v = std::max(64, std::atoi(e_min));
+                pp_cfg.min_pingpong_tokens = v;
+                pp_cfg.auto_min_pingpong_tokens = v;
+            }
+        } else if (pp_cfg.requested_mode == ds41::pingpong::PingPongMode::kAuto) {
+            pp_cfg.min_pingpong_tokens = ds41::pingpong::kMinPingPongChunkTokens;
+            pp_cfg.auto_min_pingpong_tokens = ds41::pingpong::kAutoPingPongMinTokens;
+        }
+        sel_out = ds41::pingpong::select_pingpong_mode(pp_cfg);
+        if (sel_out.selected_mode != ds41::pingpong::PingPongMode::kHybrid16kW1W3 || !sel_out.split.valid) {
+            return false;
+        }
+        const int ma = sel_out.split.a_tokens;
+        const int mb = sel_out.split.b_tokens;
+        if ((ma & 3) != 0 || ma < 4096 || mb < 1024) return false;
+        // Run 130 forensic directive: NEVER run Dual-MB W2 (`run_p24a`) inside Paired 32K
+        // (-108..120 ms/16K regression on live 4-node RoCE from 2-credit/3-slot serialization!).
+        // Paired 32K always executes production's Split W2 pipeline (`reuse_out` forced empty).
+        reuse_out = ds41::prefill_dual_mb::Plan{};
+        const bool split_resw2 = resw2_ready_ && !comm_.w2_direct_mr_cdfp16_enabled &&
+            prefill_moe_tma::env_moe_tma_w2_mode() <= 0 &&
+            prefill_p42a::eligible(resw2_ready_, static_cast<int>(sel_out.selected_mode),
+                env_batch_invariant_exact(), m_c, kHiddenSize, 576,
+                reinterpret_cast<uintptr_t>(d_moe_act_fp8_), reinterpret_cast<uintptr_t>(d_moe_act_sc_));
+        // P1-5: Agree on split Direct-MR / staged RS fallback transport geometry too!
+        auto half_dmr = [&](int rows) {
+            const int half_pref = ds41::prefill_p16b::resolve_h16_preferred_bands(
+                ds41::prefill_p16b::env_h16_w2_bands(),
+                ds41::prefill_p16b::env_w2_direct_mr_bands(), false);
+            return (env_prefill_opt_enabled() && env_prefill_w2_p13e() && !env_prefill_w2_l2pin() &&
+                    ds41::prefill_p16b::env_w2_direct_mr_tx() &&
+                    comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
+                    static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
+                    static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
+                    static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
+                    d_moe_out_band_ != nullptr)
+                ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                      rows, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0, half_pref)
+                : ds41::prefill_p16b::W2DirectMrBandPlan{};
+        };
+        const auto wa = half_dmr(ma);
+        const auto wb = half_dmr(mb);
+        const uint64_t ga = ds41::paired_32k::pack_w2_half_transport(
+            wa.valid, wa.num_bands, wa.q_rows, wa.pad_rank_mask, split_resw2);
+        const uint64_t gb = ds41::paired_32k::pack_w2_half_transport(
+            wb.valid, wb.num_bands, wb.q_rows, wb.pad_rank_mask, split_resw2);
+        fb_geom_out = ga ^ (gb * 0x9E3779B97F4A7C15ULL);
+        return true;
+    };
+
+    if (local_ok) {
+        if (!select_chunk_pp(M1, pp_sel1, reuse1, w2_fb1) || !select_chunk_pp(M2, pp_sel2, reuse2, w2_fb2)) {
+            reject_if(true, "mode4_split_rejected");
+        }
+    }
+    if (local_ok) {
+        const int max_half = std::max(std::max(pp_sel1.split.a_tokens, pp_sel1.split.b_tokens),
+                                      std::max(pp_sel2.split.a_tokens, pp_sel2.split.b_tokens));
+        const int c0_phys_need = (pp_sel1.split.a_tokens + 3) / 4 + (pp_sel1.split.b_tokens + 3) / 4;
+        if (!ensure_pingpong_scratch(max_half, err_out, agreed_min_free_mib) ||
+            (d_pp_moe_ag_[0] == nullptr) || (d_pp_moe_ag_[1] == nullptr) ||
+            (d_sub_out_band_bf16_ == nullptr)) {
+            reject_if(true, "pingpong_scratch_failed");
+        }
+        // Physical cache is optional (falls back to logical page tables when startup declined it).
+        (void)ensure_cqsp64_phys_cache(c0_phys_need, err_out);
+        const int ma1 = pp_sel1.split.a_tokens, mb1 = pp_sel1.split.b_tokens;
+        const int ma2 = pp_sel2.split.a_tokens, mb2 = pp_sel2.split.b_tokens;
+        const int ma1_sp_s = (ma1 + 3) / 4, mb1_sp_s = (mb1 + 3) / 4;
+        const int ma2_sp_s = (ma2 + 3) / 4, mb2_sp_s = (mb2 + 3) / 4;
+        if (ma1_sp_s <= 0 || mb1_sp_s <= 0 || ma2_sp_s <= 0 || mb2_sp_s <= 0 ||
+            2 * ma2_sp_s > M2 || 2 * mb2_sp_s > M2 ||
+            (ma2_sp_s + mb2_sp_s) > (cfg_.max_batch_tokens + 3) / 4 ||
+            !ds41::prefill_cqsp64::cqsp64_scratch_fits(ma1_sp_s, ma1_sp_s, cfg_.max_batch_tokens, kWorldSize) ||
+            !ds41::prefill_cqsp64::cqsp64_scratch_fits(mb1_sp_s, mb1_sp_s, cfg_.max_batch_tokens, kWorldSize) ||
+            !ds41::prefill_cqsp64::cqsp64_scratch_fits(ma2_sp_s, ma2_sp_s, cfg_.max_batch_tokens, kWorldSize) ||
+            !ds41::prefill_cqsp64::cqsp64_scratch_fits(mb2_sp_s, mb2_sp_s, cfg_.max_batch_tokens, kWorldSize) ||
+            (env_batch_invariant_exact() > 0 && (ma1 <= 1024 || mb1 <= 1024 || ma2 <= 1024 || mb2 <= 1024))) {
+            reject_if(true, "cqsp64_geometry_rejected");
+        }
+    }
+    if (local_ok) {
+        const uintptr_t ag_align =
+            reinterpret_cast<uintptr_t>(d_pp_moe_ag_[0]) |
+            reinterpret_cast<uintptr_t>(d_pp_moe_ag_[1]) |
+            reinterpret_cast<uintptr_t>(d_p32k_moe_ag_);
+        for (int L = 0; L < kNumEncoderLayers && local_ok; ++L) {
+            // P0-4: enc_cqsp64_index_group_ready(L) only accepts index source layers {2, 8, 14}!
+            if (!weights_->has_layer(L) || !enc_cqsp64_layer_ready(L) ||
+                (is_index_source_layer(L) && !enc_cqsp64_index_group_ready(L))) {
+                reject_if(true, "enc_cqsp64_layer_not_ready");
+                break;
+            }
+            if (kv_pool_.d_comp_kv_fp4_pool() == nullptr && compress_ratio_for_layer(L) != 0) {
+                reject_if(true, "no_comp_kv_fp4_pool");
+                break;
+            }
+            const LayerWeights& lw = weights_->layer(L);
+            if (lw.wo_b.cols != 8192 || lw.experts.inter_per_rank != 576 ||
+                lw.shared_w1.rows > p32k_shared_inter_max_ ||
+                lw.hc_attn_fn.dtype != ds41::pack::DTYPE_F32 ||
+                lw.hc_ffn_fn.dtype != ds41::pack::DTYPE_F32 ||
+                lw.attn_norm.dtype != ds41::pack::DTYPE_BF16 ||
+                lw.ffn_norm.dtype != ds41::pack::DTYPE_BF16 ||
+                (!mhc_onthefly_fp32_ && (d_hc_attn_hilo_[L] == nullptr || d_hc_ffn_hilo_[L] == nullptr)) ||
+                !ds41::prefill_w1w3_p24d::can_use_w1w3_p24d(
+                    M_pair, kHiddenSize, lw.experts.inter_per_rank,
+                    lw.experts.tma_w1w3_valid, /*zipf_interleave=*/false,
+                    ds41::prefill_w1w3_p24d::env_w1w3_p24d_mode(),
+                    ag_align, ag_align,
+                    (d_p16a_work_items_ != nullptr) && (d_p16a_num_work_ != nullptr),
+                    p16a_work_cap_)) {
+                reject_if(true, "layer_weights_or_p24d_ineligible");
+            }
+        }
+    }
+    ds41::prefill_swa_boundary::MicrobatchPlan swa_bnd_a1{};
+    ds41::prefill_swa_boundary::MicrobatchPlan swa_bnd_b1{};
+    ds41::prefill_swa_boundary::MicrobatchPlan swa_bnd_a2{};
+    ds41::prefill_swa_boundary::MicrobatchPlan swa_bnd_b2{};
+    if (local_ok) {
+        const size_t qkv_cap_bytes = static_cast<size_t>(pp_scratch_max_mb_) * kSpQkvAgRowBytes;
+        const bool swa_bnd_en = swa_boundary_ag_enabled_;
+        const bool swa_bnd_opt = env_prefill_opt_enabled();
+        if (swa_bnd_en) {
+            const int ma1 = pp_sel1.split.a_tokens, mb1 = pp_sel1.split.b_tokens;
+            const int ma2 = pp_sel2.split.a_tokens, mb2 = pp_sel2.split.b_tokens;
+            const bool has_fork = kv_pool_.has_active_fork();
+            const bool ca1 = ds41::prefill_swa_boundary::is_contiguous_single_slot(slot_ids, positions, ma1, has_fork);
+            const bool cb1 = ds41::prefill_swa_boundary::is_contiguous_single_slot(slot_ids + ma1, positions + ma1, mb1, has_fork);
+            const bool ca2 = ds41::prefill_swa_boundary::is_contiguous_single_slot(slot_ids + M1, positions + M1, ma2, has_fork);
+            const bool cb2 = ds41::prefill_swa_boundary::is_contiguous_single_slot(slot_ids + M1 + ma2, positions + M1 + ma2, mb2, has_fork);
+            swa_bnd_a1 = ds41::prefill_swa_boundary::plan_microbatch(true, swa_bnd_opt, ca1, weights_->world_size(), ma1, qkv_cap_bytes);
+            swa_bnd_b1 = ds41::prefill_swa_boundary::plan_microbatch(true, swa_bnd_opt, cb1, weights_->world_size(), mb1, qkv_cap_bytes);
+            swa_bnd_a2 = ds41::prefill_swa_boundary::plan_microbatch(true, swa_bnd_opt, ca2, weights_->world_size(), ma2, qkv_cap_bytes);
+            swa_bnd_b2 = ds41::prefill_swa_boundary::plan_microbatch(true, swa_bnd_opt, cb2, weights_->world_size(), mb2, qkv_cap_bytes);
+        }
+        const uint64_t swa_mask =
+            (swa_bnd_a1.valid ? 1ULL : 0ULL) |
+            (swa_bnd_b1.valid ? 2ULL : 0ULL) |
+            (swa_bnd_a2.valid ? 4ULL : 0ULL) |
+            (swa_bnd_b2.valid ? 8ULL : 0ULL);
+        const uint64_t dec_mode_tag = ds41::paired_32k::env_paired_32k_w2_decoupled_tx_allowed()
+            ? static_cast<uint64_t>(ds41::prefill_p24a::env_w2_decoupled_tx_mode())
+            : 0ULL;
+        const bool strided_idx_caps_ok =
+            env_longctx_opt() && (kv_pool_.d_idx_k_packed_pool() != nullptr) && (d_iq_packed_ != nullptr) &&
+            (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
+            (d_c4_pos_sp_ != nullptr) && (d_c4_slot_sp_ != nullptr);
+        const uint64_t strided_idx_tag =
+            (static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_mode() + 2)) & 0x7ULL) |
+            (comm_.ring_direct_a2a_active ? (1ULL << 3) : 0ULL) |
+            (strided_idx_caps_ok ? (1ULL << 4) : 0ULL) |
+            ((static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_min_clen())) & 0xFFFFULL) << 5);
+        const uint64_t extra_agree = (swa_mask << 4) | (dec_mode_tag & 0xFULL) |
+            ((static_cast<uint64_t>(comm_.w2_direct_mr_ring_slots) & 0xFFULL) << 8) |
+            ((comm_.w2_direct_mr_signal_tx_decoupled && comm_.w2_direct_mr_wait_reduce_band) ? (1ULL << 16) : 0ULL) |
+            (strided_idx_tag << 17);
+        const uint64_t w2_tag1 = reuse1.agreement(pp_sel1.split.a_tokens, pp_sel1.split.b_tokens);
+        const uint64_t w2_tag2 = reuse2.agreement(pp_sel2.split.a_tokens, pp_sel2.split.b_tokens);
+        agree_tag = ds41::paired_32k::step_agreement_tag(
+            pp_sel1.split.a_tokens, pp_sel1.split.b_tokens,
+            pp_sel2.split.a_tokens, pp_sel2.split.b_tokens,
+            w2_tag1, w2_tag2, w2_fb1 ^ (extra_agree * 0xBF58476D1CE4E5B9ULL), w2_fb2);
+    }
+
+    // P0-3: Reserve 0ULL exclusively for rejection; every rank participates in the vote before returning.
+    // Fail closed on transport failure so ranks never split between paired execution and sequential fallback.
+    const auto vote = cluster_vote_ranks(
+        local_ok, local_ok ? agree_tag : ds41::paired_32k::kBootAgreeTag);
+    if (!vote.transport_ok) {
+        if (err_out) *err_out = "Fatal cluster paired-32K vote transport failure";
+        return false;
+    }
+    const bool agreed = vote.accepted;
+    if (!local_ok || !agreed) {
+        ++paired_32k_diag_.fallback_invocations;
+        paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kFallbackSequential;
+        paired_32k_diag_.last_fallback_reason = local_ok ? "cluster_vote_rejected" : local_reject_reason;
+        paired_32k_diag_.last_m1 = M1;
+        paired_32k_diag_.last_m2 = M2;
+        return fallback_sequential();
+    }
+
+    ++paired_32k_diag_.paired_invocations;
+    paired_32k_diag_.last_w2_variant_c0   = ds41::paired_32k::W2Variant::kNone;
+    paired_32k_diag_.last_w2_variant_c1   = ds41::paired_32k::W2Variant::kNone;
+    paired_32k_diag_.last_l20_disp        = ds41::paired_32k::L20Disposition::kNone;
+    paired_32k_diag_.last_fallback_reason = "none";
+    paired_32k_diag_.last_m1              = M1;
+    paired_32k_diag_.last_m2              = M2;
+
+    for (int m = 0; m < M_pair; ++m) {
+        if (slot_ids[m] < 0 || slot_ids[m] >= cfg_.max_slots || positions[m] < 0 || positions[m] >= cfg_.max_model_len) {
+            if (err_out) *err_out = "Out-of-range slot_id or position in forward_tokens_paired_32k";
+            return false;
+        }
+    }
+    if (has_pending_dspark_seed()) {
+        if (!flush_pending_dspark_seed(err_out)) return false;
+    }
+    if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                        "wait HFD before forward_tokens_paired_32k", err_out)) {
+            return false;
+        }
+        hfd_upd_pending_ = false;
+    }
+    log_new_faults();
+    ++fault_seq_;
+#ifdef DS41_TEST_POISON
+    if (test_poison.on) poison_checked_buffers(/*latents_only=*/false);
+#endif
+
+    // Pre-arm P24A persisting L2 cap once for the paired prefill step.
+    if (l2_persist_max_bytes_ > 0u) {
+        const size_t p24a_pin = ds41::prefill_p24a::prearm_p24a_l2_pin_bytes(
+            M1, l2_persist_max_bytes_, l2_policy_max_win_bytes_,
+            ds41::prefill_p24a::env_w2_p24a_enabled(),
+            ds41::prefill_p24a::env_w2_p24a_l2pin_mb());
+        if (p24a_pin > 0u) ensure_w2_l2_pin_limit(p24a_pin);
+    }
+    struct W2L2PinResetGuard {
+        Ds41Tp4Runtime* rt;
+        ~W2L2PinResetGuard() noexcept { rt->reset_w2_l2_pin_limit(); }
+    };
+    W2L2PinResetGuard w2_l2_pin_reset_guard{this};
+
+    // Upload Chunk 0 metadata -> (d_slot_ids_, d_positions_, d_token_ids_) and Chunk 1 -> d_p32k_*.
+    const size_t bytes1 = static_cast<size_t>(M1) * sizeof(int32_t);
+    const size_t bytes2 = static_cast<size_t>(M2) * sizeof(int32_t);
+    std::memcpy(h_fwd_slot_ids_, slot_ids, bytes1);
+    std::memcpy(h_fwd_positions_, positions, bytes1);
+    std::memcpy(h_fwd_token_ids_, token_ids, bytes1);
+    if (!check_cuda(cudaMemcpyAsync(d_slot_ids_, h_fwd_slot_ids_, bytes1, cudaMemcpyHostToDevice, stream_), "p32k H2D slot0", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_positions_, h_fwd_positions_, bytes1, cudaMemcpyHostToDevice, stream_), "p32k H2D pos0", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_token_ids_, h_fwd_token_ids_, bytes1, cudaMemcpyHostToDevice, stream_), "p32k H2D tok0", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_p32k_slot_ids_, slot_ids + M1, bytes2, cudaMemcpyHostToDevice, stream_), "p32k H2D slot1", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_p32k_positions_, positions + M1, bytes2, cudaMemcpyHostToDevice, stream_), "p32k H2D pos1", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_p32k_token_ids_, token_ids + M1, bytes2, cudaMemcpyHostToDevice, stream_), "p32k H2D tok1", err_out)) {
+        return false;
+    }
+
+    // Start (idempotent if engine already started) 4-way Engram prefetch + arm async RoCE.
+    struct EngramPrefetchGuard {
+        const EngramRuntimeProvider* prov = nullptr;
+        bool active = false;
+        void finish() noexcept {
+            if (active && prov && prov->finish_prefetch) {
+                prov->finish_prefetch();
+                active = false;
+            }
+        }
+        ~EngramPrefetchGuard() noexcept { finish(); }
+    };
+    EngramPrefetchGuard engram_pf_guard{&engram_, false};
+    if (engram_.start_prefetch_paired) {
+        engram_pf_guard.active = engram_.start_prefetch_paired(
+            slot_ids, token_ids, positions, M1, M2, pp_sel1.split.a_tokens, pp_sel2.split.a_tokens);
+        if (engram_.arm_async_prefill_roce) {
+            const bool l1_needed = weights_->has_layer(ds41::kEngramLayers[0]) &&
+                                   weights_->layer(ds41::kEngramLayers[0]).engram.valid();
+            const bool l14_needed = weights_->has_layer(ds41::kEngramLayers[1]) &&
+                                    weights_->layer(ds41::kEngramLayers[1]).engram.valid();
+            const bool allow_bg_roce = !enc_cqsp64_needs_lazy_gather_ && (l1_needed || l14_needed);
+            engram_.arm_async_prefill_roce(allow_bg_roce, l1_needed, l14_needed);
+        }
+    }
+
+    // Embed Chunk 0 -> (d_h4_a_, d_pre_mix_a_) and Chunk 1 -> (d_h4_b_, d_p32k_pre_mix_a_).
+    const auto& ew = weights_->embed_weight();
+    if (!ew.valid()) {
+        if (err_out) *err_out = "embed.weight not bound";
+        return false;
+    }
+    // P0-2: Chunk 1's d_p32k_comp_topk_n_ holds quarter-sized rank-local counts (<= 4096 int32s).
+    // Explicitly memset only n_sp2 entries and pass nullptr to rt_embed_mhc_init_kernel so it NEVER overruns!
+    const size_t n_sp2 =
+        static_cast<size_t>((pp_sel2.split.a_tokens + 3) / 4 + (pp_sel2.split.b_tokens + 3) / 4);
+    if (!check_cuda(cudaMemsetAsync(d_p32k_comp_topk_n_, 0, n_sp2 * sizeof(int32_t), stream_),
+                    "p32k clear topk counts", err_out)) {
+        return false;
+    }
+    rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M1), 256, 0, stream_>>>(
+        d_token_ids_, ew.data, ew.dtype, d_h4_a_, d_pre_mix_a_, M1, kHiddenSize, ew.rows,
+        d_comp_topk_n_, d_cand_count_);
+    rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M2), 256, 0, stream_>>>(
+        d_p32k_token_ids_, ew.data, ew.dtype, d_h4_b_, d_p32k_pre_mix_a_, M2, kHiddenSize, ew.rows,
+        nullptr, d_cand_count_);
+
+    // P1-4: Once L0..L19 begins mutating KV/index/SWA state, any failure MUST drain streams,
+    // quarantine + reset the slot (prohibiting checkpoint parking), and surface clean failure.
+    auto fail_after_kv_mutation = [&]() -> bool {
+        engram_pf_guard.finish();
+        quarantine_and_reset_slot();
+        return false;
+    };
+
+    // Execute L0..L19 paired 32K W1/W3 encoder!
+    const bool pp_glp_l20_folded = glp_hc_fold_layer_active(19);
+    if (!forward_prefill_pingpong_paired_32k_range(
+            0, kNumEncoderLayers, slot_ids, token_ids, positions, M1, M2,
+            pp_sel1.split, pp_sel2.split, reuse1, reuse2, pp_glp_l20_folded, err_out,
+            swa_bnd_a1, swa_bnd_b1, swa_bnd_a2, swa_bnd_b2)) {
+        return fail_after_kv_mutation();
+    }
+    engram_pf_guard.finish();
+
+    // Write Layer 20 compressed KV + index K for Chunk 0 (A1 then B1).
+    // Because M2 >= 8193 > ced_keep_tail_for_layer(20) (2560), Chunk 0 ALWAYS stops at L20!
+    const LayerWeights& lw20 = weights_->layer(20);
+    const int R = weights_->rank();
+    const int Ma1 = pp_sel1.split.a_tokens;
+    const int Mb1 = pp_sel1.split.b_tokens;
+    const int Ma1_sp_stride = (Ma1 + 3) / 4;
+    const int Mb1_sp_stride = (Mb1 + 3) / 4;
+    const int Ma1_sp = std::max(0, std::min(Ma1_sp_stride, Ma1 - R * Ma1_sp_stride));
+    const int Mb1_sp = std::max(0, std::min(Mb1_sp_stride, Mb1 - R * Mb1_sp_stride));
+    const size_t ro_a1 = static_cast<size_t>(R) * static_cast<size_t>(Ma1_sp_stride);
+    const size_t ro_b1 = static_cast<size_t>(Ma1) + static_cast<size_t>(R) * static_cast<size_t>(Mb1_sp_stride);
+    if (Ma1_sp > 0) {
+        rt_mhc_pre_mix_rmsnorm_kernel<<<Ma1_sp, 256, 0, stream_>>>(
+            d_h4_a_ + ro_a1 * kHcMult * kHiddenSize, d_pre_mix_a_ + ro_a1 * kHcMult,
+            lw20.attn_norm.data, lw20.attn_norm.dtype,
+            d_x_norm_ + ro_a1 * kHiddenSize, Ma1_sp, kHiddenSize, kRmsNormEps);
+    }
+    if (!run_kv_source_write(20, slot_ids, positions, Ma1, d_x_norm_, err_out, /*sp_active=*/true)) {
+        return fail_after_kv_mutation();
+    }
+    if (Mb1_sp > 0) {
+        rt_mhc_pre_mix_rmsnorm_kernel<<<Mb1_sp, 256, 0, stream_>>>(
+            d_h4_a_ + ro_b1 * kHcMult * kHiddenSize, d_pre_mix_a_ + ro_b1 * kHcMult,
+            lw20.attn_norm.data, lw20.attn_norm.dtype,
+            d_x_norm_ + ro_b1 * kHiddenSize, Mb1_sp, kHiddenSize, kRmsNormEps);
+    }
+    {
+        int32_t* saved_slots = d_slot_ids_;
+        int32_t* saved_pos   = d_positions_;
+        d_slot_ids_  = saved_slots + Ma1;
+        d_positions_ = saved_pos + Ma1;
+        const bool kv_b1_ok = run_kv_source_write(
+            20, slot_ids + Ma1, positions + Ma1, Mb1, d_x_norm_ + static_cast<size_t>(Ma1) * kHiddenSize,
+            err_out, /*sp_active=*/true);
+        d_slot_ids_  = saved_slots;
+        d_positions_ = saved_pos;
+        if (!kv_b1_ok) return fail_after_kv_mutation();
+    }
+
+    // Check whether Chunk 1 also exits early at L20 (interior pair of 64K/128K -> zero D2D copy!).
+    const int c1_win_tail = ced_exact_trim ? ced_exact_win_tail_for_layer(20) : ced_keep_tail_for_layer(20);
+    const int c1_min_pos = (c1_win_tail > 0) ? std::max(0, static_cast<int>(prompt_total_len) - c1_win_tail) : 0;
+    const int c1_new_off = c1_min_pos - positions[M1];
+    const int Ma2 = pp_sel2.split.a_tokens;
+    const int Mb2 = pp_sel2.split.b_tokens;
+    const int Ma2_sp_stride = (Ma2 + 3) / 4;
+    const int Mb2_sp_stride = (Mb2 + 3) / 4;
+    const int Ma2_sp = std::max(0, std::min(Ma2_sp_stride, Ma2 - R * Ma2_sp_stride));
+    const int Mb2_sp = std::max(0, std::min(Mb2_sp_stride, Mb2 - R * Mb2_sp_stride));
+    const size_t ro_a2 = static_cast<size_t>(R) * static_cast<size_t>(Ma2_sp_stride);
+    const size_t ro_b2 = static_cast<size_t>(Ma2) + static_cast<size_t>(R) * static_cast<size_t>(Mb2_sp_stride);
+
+    if (!do_head && c1_new_off >= M2) {
+        if (Ma2_sp > 0) {
+            rt_mhc_pre_mix_rmsnorm_kernel<<<Ma2_sp, 256, 0, stream_>>>(
+                d_h4_b_ + ro_a2 * kHcMult * kHiddenSize, d_p32k_pre_mix_a_ + ro_a2 * kHcMult,
+                lw20.attn_norm.data, lw20.attn_norm.dtype,
+                d_x_norm_ + ro_a2 * kHiddenSize, Ma2_sp, kHiddenSize, kRmsNormEps);
+        }
+        {
+            int32_t* saved_slots = d_slot_ids_;
+            int32_t* saved_pos   = d_positions_;
+            d_slot_ids_  = d_p32k_slot_ids_;
+            d_positions_ = d_p32k_positions_;
+            const bool kv_a2_ok = run_kv_source_write(
+                20, slot_ids + M1, positions + M1, Ma2, d_x_norm_, err_out, /*sp_active=*/true);
+            d_slot_ids_  = saved_slots;
+            d_positions_ = saved_pos;
+            if (!kv_a2_ok) return fail_after_kv_mutation();
+        }
+        if (Mb2_sp > 0) {
+            rt_mhc_pre_mix_rmsnorm_kernel<<<Mb2_sp, 256, 0, stream_>>>(
+                d_h4_b_ + ro_b2 * kHcMult * kHiddenSize, d_p32k_pre_mix_a_ + ro_b2 * kHcMult,
+                lw20.attn_norm.data, lw20.attn_norm.dtype,
+                d_x_norm_ + ro_b2 * kHiddenSize, Mb2_sp, kHiddenSize, kRmsNormEps);
+        }
+        {
+            int32_t* saved_slots = d_slot_ids_;
+            int32_t* saved_pos   = d_positions_;
+            d_slot_ids_  = d_p32k_slot_ids_ + Ma2;
+            d_positions_ = d_p32k_positions_ + Ma2;
+            const bool kv_b2_ok = run_kv_source_write(
+                20, slot_ids + M1 + Ma2, positions + M1 + Ma2, Mb2,
+                d_x_norm_ + static_cast<size_t>(Ma2) * kHiddenSize, err_out, /*sp_active=*/true);
+            d_slot_ids_  = saved_slots;
+            d_positions_ = saved_pos;
+            if (!kv_b2_ok) return fail_after_kv_mutation();
+        }
+        if (!rejoin_aux_stream_checked(err_out, "forward_tokens_paired_32k aux join")) {
+            return fail_after_kv_mutation();
+        }
+        if (!check_cuda(cudaStreamSynchronize(stream_), "sync forward_tokens_paired_32k", err_out)) {
+            return fail_after_kv_mutation();
+        }
+        if (comm_.check_fault && !comm_.check_fault()) {
+            if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens_paired_32k sync";
+            return fail_after_kv_mutation();
+        }
+        // Commit seq_len only after full pair completes and syncs cleanly!
+        dspark_last_batch_m_ = 0;
+        sync_dspark_slot_state(slot_ids[0]);
+        if (positions[M_pair - 1] + 1 > kv_pool_.slot_seq_len(slot_ids[0])) {
+            kv_pool_.set_slot_seq_len(slot_ids[0], positions[M_pair - 1] + 1);
+        }
+        kv_pool_.disarm_completed_resume_redirects();
+        paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kBothEarlyExit;
+        return true;
+    }
+
+    // Chunk 1 has surviving decoder rows (or LM head): copy rank-local A2 & B2 shards from
+    // d_h4_b_ -> d_h4_a_ and d_p32k_pre_mix_a_ -> d_pre_mix_a_, then hand off cleanly to stock
+    // forward_tokens at L20 entry (100% shared L20..L39, Cyclic-4 CED, DSpark taps, LM head & sampling)!
+    if (Ma2_sp > 0) {
+        if (!check_cuda(cudaMemcpyAsync(
+                d_h4_a_ + ro_a2 * kHcMult * kHiddenSize,
+                d_h4_b_ + ro_a2 * kHcMult * kHiddenSize,
+                static_cast<size_t>(Ma2_sp) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, stream_), "p32k handoff h4 A2", err_out) ||
+            !check_cuda(cudaMemcpyAsync(
+                d_pre_mix_a_ + ro_a2 * kHcMult,
+                d_p32k_pre_mix_a_ + ro_a2 * kHcMult,
+                static_cast<size_t>(Ma2_sp) * kHcMult * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream_), "p32k handoff pm A2", err_out)) {
+            return fail_after_kv_mutation();
+        }
+    }
+    if (Mb2_sp > 0) {
+        if (!check_cuda(cudaMemcpyAsync(
+                d_h4_a_ + ro_b2 * kHcMult * kHiddenSize,
+                d_h4_b_ + ro_b2 * kHcMult * kHiddenSize,
+                static_cast<size_t>(Mb2_sp) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, stream_), "p32k handoff h4 B2", err_out) ||
+            !check_cuda(cudaMemcpyAsync(
+                d_pre_mix_a_ + ro_b2 * kHcMult,
+                d_p32k_pre_mix_a_ + ro_b2 * kHcMult,
+                static_cast<size_t>(Mb2_sp) * kHcMult * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream_), "p32k handoff pm B2", err_out)) {
+            return fail_after_kv_mutation();
+        }
+    }
+    p32k_handoff_l20_active_ = true;
+    p32k_handoff_pp_sel_     = pp_sel2;
+    p32k_handoff_glp_folded_ = pp_glp_l20_folded;
+    if (!forward_tokens(
+            slot_ids + M1, token_ids + M1, positions + M1, M2,
+            sample_params ? (sample_params + M1) : nullptr, out,
+            nullptr, nullptr, err_out, prompt_total_len)) {
+        return fail_after_kv_mutation();
+    }
+    paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kChunk1Handoff;
     return true;
 }
 

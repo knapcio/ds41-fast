@@ -41,7 +41,7 @@ int g_failures = 0;
 
 namespace mhc = ds41::mhc_behind_ar;
 using Stream = int;
-using Cb = std::function<void(Stream)>;
+using Cb = std::function<bool(Stream)>;
 constexpr Stream kMain = 7;
 constexpr Stream kSide = 9;
 
@@ -117,7 +117,7 @@ struct MockMesh {
         Cb fn = std::move(next_overlap_fn);
         next_overlap_fn = nullptr;
         tl->op(s, rsag ? "ring_signal_rsag" : "ring_signal_1hop");
-        if (fn) fn(s);
+        if (fn && !fn(s)) return false;
         tl->op(s, "ring_wait_l2pf");
         tl->op(s, "consumer_fused_epilogue");
         return true;
@@ -131,7 +131,7 @@ struct MockMesh {
         Cb fn = std::move(next_overlap_fn);
         next_overlap_fn = nullptr;
         tl->op(s, rsag ? "ring_signal_rsag" : "ring_signal_1hop");
-        if (fn) fn(s);
+        if (fn && !fn(s)) return false;
         tl->op(s, "ring_wait_l2pf");
         tl->op(s, rsag ? "ring_unpack_bf16ag" : "ring_reduce4");
         return true;
@@ -143,7 +143,7 @@ struct MockMesh {
         }
         Cb fn = std::move(next_overlap_fn);
         next_overlap_fn = nullptr;
-        if (fn) fn(s);
+        if (fn && !fn(s)) return false;
         tl->op(s, high_m ? "wh_wait_high_m_l2pf" : "wh_wait_low_m_l2pf");
         tl->op(s, fused ? "consumer_fused_epilogue" : "wh_unpack");
         return true;
@@ -211,10 +211,10 @@ SublayerResult run_sublayer(Scenario sc, Fork mode) {
     mhc::SideStreamOps<Stream> ops{};
     int ev_fork = -1, ev_join = -1;
     ops.side = kSide;
-    ops.fork = [&](Stream m, Stream s) { ev_fork = tl.record(m); tl.wait(s, ev_fork); };
-    ops.record_join = [&](Stream s) { ev_join = tl.record(s); };
-    ops.wait_join = [&](Stream c) { tl.wait(c, ev_join); tl.op(c, "join_wait"); };
-    const Cb proj = [&](Stream s) { ++r.runs; tl.op(s, "mhc_proj"); };
+    ops.fork = [&](Stream m, Stream s) { ev_fork = tl.record(m); tl.wait(s, ev_fork); return true; };
+    ops.record_join = [&](Stream s) { ev_join = tl.record(s); return true; };
+    ops.wait_join = [&](Stream c) { tl.wait(c, ev_join); tl.op(c, "join_wait"); return true; };
+    const std::function<void(Stream)> proj = [&](Stream s) { ++r.runs; tl.op(s, "mhc_proj"); };
 
     tl.op(kMain, "pre_producer");  // writes h4 / rsqrt: the projection's inputs
     {
@@ -307,9 +307,9 @@ void test_40_layer_alternation() {
             int ev_join = -1;
             mhc::SideStreamOps<Stream> ops{};
             ops.side = kSide;
-            ops.fork = [&](Stream m, Stream s) { ev_fork = tl.record(m); tl.wait(s, ev_fork); ++live; };
-            ops.record_join = [&](Stream s) { ev_join = tl.record(s); };
-            ops.wait_join = [&](Stream c) { tl.wait(c, ev_join); tl.op(c, "join"); --live; };
+            ops.fork = [&](Stream m, Stream s) { ev_fork = tl.record(m); tl.wait(s, ev_fork); ++live; return true; };
+            ops.record_join = [&](Stream s) { ev_join = tl.record(s); return true; };
+            ops.wait_join = [&](Stream c) { tl.wait(c, ev_join); tl.op(c, "join"); --live; return true; };
             max_live = std::max(max_live, live + 1);
             tl.op(kMain, "input");
             mhc::DeferredMhcTask<Stream> task{};
@@ -341,9 +341,9 @@ void test_invalid_ops_fall_back() {
     // A late hook after the inline run must not issue a second projection.
     int forks = 0;
     ops.side = kSide;
-    ops.fork = [&](Stream, Stream) { ++forks; };
-    ops.record_join = [](Stream) {};
-    ops.wait_join = [](Stream) {};
+    ops.fork = [&](Stream, Stream) { ++forks; return true; };
+    ops.record_join = [](Stream) { return true; };
+    ops.wait_join = [](Stream) { return true; };
     task.arm_side([&](Stream) { ++runs; }, ops);
     task.ensure_ran(kMain);
     CHECK(!task.fork_now(kMain) && forks == 0 && runs == 2, "hook after the inline run is a no-op");

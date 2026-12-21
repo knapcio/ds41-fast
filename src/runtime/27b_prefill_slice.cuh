@@ -54,11 +54,7 @@ bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
 }
 
 bool Ds41Tp4Runtime::prefill_drain_streams(std::string* err_out) {
-    if (aux_stream_used_ && s_aux_ != nullptr) {
-        cudaEventRecord(ev_aux_idle_, s_aux_);
-        cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-        aux_stream_used_ = false;
-    }
+    if (!rejoin_aux_stream_checked(err_out, "prefill_drain_streams")) return false;
     for (cudaStream_t s : {stream_, comm_stream_, s_aux_, s_mhc_}) {
         if (s != nullptr && !check_cuda(cudaStreamSynchronize(s), "drain prefill slice", err_out)) return false;
     }
@@ -192,6 +188,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const int   s_p15k_rows    = p15k_phys_topk_rows_;
     const int   s_p15k_src     = p15k_phys_resolved_src_;
     const auto  s_diag         = last_prefill_diag_;
+    const auto  s_agreed_w2    = pp_agreed_w2_plan_;
     const size_t s_l2_pin      = l2_persist_cur_bytes_;
     const bool  s_snapshot     = kv_pool_.has_any_spec_snapshot();
     const bool  s_fork         = kv_pool_.has_active_fork();
@@ -214,6 +211,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     p15k_phys_topk_rows_       = s_p15k_rows;
     p15k_phys_resolved_src_    = s_p15k_src;
     last_prefill_diag_         = s_diag;
+    pp_agreed_w2_plan_         = s_agreed_w2;
     if (!go) {
         if (err_out) *err_out = "prefill chunk abandoned while suspended";
         return false;
@@ -222,7 +220,10 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     // deferred before this chunk reuses the taps and scratch they are read from.
     if (has_pending_dspark_seed() && !flush_pending_dspark_seed(err_out)) return false;
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                        "wait HFD before prefill slice resume", err_out)) {
+            return false;
+        }
         hfd_upd_pending_ = false;
     }
     if (!prefill_drain_streams(err_out)) return false;

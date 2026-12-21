@@ -11,6 +11,7 @@
 #include "ds41_c1_decode.hpp"
 #include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_c1_routing_tree.hpp"
+#include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_ced_w2_tiled.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_moe_lpt.cuh"
@@ -18,9 +19,11 @@
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
+#include "ds41_hybrid_toprace.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_mhc_sharded.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_prefill_pingpong.hpp"
@@ -51,6 +54,7 @@ int main() {
         "DS41_INLINE_W2_SCALES",
         "DS41_C1_GPU_PIPELINE",
         "DS41_C1_ROUTING_TREE",
+        "DS41_C1_TREE_COST_V2",
         "DS41_C1_TREE_MAX_FORKS",
         "DS41_C1_ROUTING_HURDLE_TPS",
         "DS41_C1_TREE_GLOBAL_TPS",
@@ -90,6 +94,8 @@ int main() {
         "DS41_MHC_BEHIND_AR",
         "DS41_MHC_SIDE_STREAM",
         "DS41_MHC_SIDE_STREAM_PREFILL",
+        "DS41_GRAPH_NODE_PRIO",
+        "DS41_MHC_SHARDED",
         "DS41_L2PF_WINDOWS",
         "DS41_ATTN_WINDOW_L2PF",
         "DS41_ATTN_L2PF_MB",
@@ -97,6 +103,13 @@ int main() {
         "DS41_ATTN_L2PF_PACE_NS",
         "DS41_ATTN_L2PF_MAX_M",
         "DS41_Z2B_BULK_L2_PREFETCH",
+        "DS41_WPR_NO_STALE_PROMO",
+        "DS41_C1_DUAL_CONF_CUTOFF",
+        "DS41_C1_DUAL_CONF_C",
+        "DS41_C1_DUAL_CONF_P",
+        "DS41_C1_DUAL_CONF_MAX_TEMP",
+        "DS41_C1_C2T_CALIB",
+        "DS41_W4_PRUNE_STATS",
     };
     for (const char* k : cleared) unsetenv(k);
 
@@ -111,7 +124,9 @@ int main() {
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
     assert(ds41::c1_pipe::enabled() == false);
     assert(ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE")) == true);
-    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 4);
+    assert(ds41::c1::TreeCostV2Config::from_env().enabled == false);
+    assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() == 0ULL);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 1);
     assert(ds41::routing::env_hurdle({}).emit_q24 ==
            ds41::top16_bayes::RenewalRate::from(90.f, 1000000).emit_q24);
     assert(ds41::ytree_p28a::YTreeForkContConfig::from_env().enabled == true);
@@ -123,7 +138,7 @@ int main() {
     assert(ds41::c1::default_on(std::getenv("DS41_C1_P43D")) == true);
     assert(ds41::ced_w2_p24b::env_p42d_fuse_shared() == true);
     assert(ds41::ced_w2_p24b::env_ced_w2_p24b_min_m() == 320);
-    assert(ds41::ced_w2_p24b::env_m1_p24b() == true);
+    assert(ds41::ced_w2_p24b::env_m1_p24b() == false);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_p43a() == true);
     assert(ds41::p37b::reuse_w2_weights() == true);
     assert(ds41::engram_dpf::draft_forks_enabled(std::getenv("DS41_ENGRAM_DRAFT_PREFETCH_FORKS")) == true);
@@ -159,6 +174,8 @@ int main() {
     assert(ds41::mhc_behind_ar::env_mhc_behind_ar() == true);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
     assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);
+    assert(ds41::mhc_behind_ar::env_graph_node_prio() == true);
+    assert(ds41::mhc_sharded::env_mhc_sharded() == true);
     // v0.7.9: L2 prefetch in all four decode wait windows (four-node A/B). v0.8.0: bit 16, post-arrival.
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 31u);
     assert(ds41::p20bd::env_attn_window_l2pf() == true);
@@ -167,6 +184,16 @@ int main() {
     assert(ds41::p20bd::env_attn_l2pf_pace_ns() == 128u);
     assert(ds41::p20bd::env_attn_l2pf_max_m() == 12);
     assert(ds41::p20bd::env_z2b_bulk_l2_prefetch() == false);
+    assert(ds41::p23b::env_wpr_no_stale_promo() == true);
+    {
+        const auto dcc = ds41::routing::DualConfCutoffConfig::from_env();
+        assert(dcc.enabled == false);
+        assert(std::fabs(dcc.c_thresh - 0.20) < 1e-9);
+        assert(std::fabs(dcc.p_thresh - 0.75) < 1e-9);
+        assert(std::fabs(dcc.max_temp - 0.70) < 1e-9);
+        assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == false);
+        assert(ds41::routing::env_w4_prune_stats_enabled() == false);
+    }
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
     setenv("DS41_C64_K0_MIN_SLOTS", "32", 1);
@@ -185,8 +212,8 @@ int main() {
     assert(ds41::ced_w2_p24b::env_p42d_fuse_shared() == false);
     setenv("DS41_CED_W2_P24B_MIN_M", "577", 1);
     assert(ds41::ced_w2_p24b::env_ced_w2_p24b_min_m() == 577);
-    setenv("DS41_PP_M1_P24B", "0", 1);
-    assert(ds41::ced_w2_p24b::env_m1_p24b() == false);
+    setenv("DS41_PP_M1_P24B", "1", 1);
+    assert(ds41::ced_w2_p24b::env_m1_p24b() == true);
     setenv("DS41_ENGRAM_PRIO_L1", "1", 1);
     assert(ds41::engram::engram_prio_l1_mode_from_env() == 1);
     setenv("DS41_PREFILL_HYBRID_16K_W1W3", "0", 1);
@@ -200,6 +227,16 @@ int main() {
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreOnly);
     setenv("DS41_MHC_SIDE_STREAM", "on", 1);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kOff);
+    setenv("DS41_GRAPH_NODE_PRIO", "0", 1);
+    assert(ds41::mhc_behind_ar::env_graph_node_prio() == false);
+    setenv("DS41_GRAPH_NODE_PRIO", "", 1);
+    assert(ds41::mhc_behind_ar::env_graph_node_prio() == true);
+    setenv("DS41_MHC_SHARDED", "0", 1);
+    assert(ds41::mhc_sharded::env_mhc_sharded() == false);
+    setenv("DS41_MHC_SHARDED", "2", 1);
+    assert(ds41::mhc_sharded::env_mhc_sharded() == false);
+    setenv("DS41_MHC_SHARDED", "", 1);
+    assert(ds41::mhc_sharded::env_mhc_sharded() == true);
     assert(ds41::engram_dpf::draft_forks_enabled("0") == false);
     // v0.7.9 off switches: DS41_L2PF_WINDOWS=0 and DS41_ATTN_WINDOW_L2PF=0 restore v0.7.8.
     setenv("DS41_L2PF_WINDOWS", "", 1);
@@ -212,6 +249,21 @@ int main() {
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
     setenv("DS41_ATTN_WINDOW_L2PF", "0", 1);
     assert(ds41::p20bd::env_attn_window_l2pf() == false);
+    setenv("DS41_WPR_NO_STALE_PROMO", "0", 1);
+    assert(ds41::p23b::env_wpr_no_stale_promo() == false);
+    setenv("DS41_WPR_NO_STALE_PROMO", "", 1);
+    assert(ds41::p23b::env_wpr_no_stale_promo() == true);
+    setenv("DS41_C1_DUAL_CONF_CUTOFF", "1", 1);
+    setenv("DS41_C1_DUAL_CONF_MAX_TEMP", "0", 1);
+    {
+        const auto dcc = ds41::routing::DualConfCutoffConfig::from_env();
+        assert(dcc.enabled == true);
+        assert(dcc.max_temp == 0.0);
+    }
+    setenv("DS41_C1_C2T_CALIB", "1", 1);
+    assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == true);
+    setenv("DS41_C1_C2T_CALIB", "0", 1);
+    assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == false);
     // Strict boolean parsing for DS41_PP_W1W3_P43A: unset/empty/"1" -> true, malformed -> false.
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a(nullptr) == true);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("") == true);

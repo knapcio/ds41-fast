@@ -114,7 +114,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     prep_mark(p38a::SeedDone);
     const bool had_hfd = hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr;
     if (had_hfd) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                        "wait HFD before draft_dspark", err_out)) {
+            return false;
+        }
         hfd_upd_pending_ = false;
     }
     prep_mark(p38a::HfdDone);
@@ -568,10 +571,15 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (d_p25b_sp_ctx_ != nullptr) && (d_p25b_sp_ctx_len_ != nullptr) &&
         (B <= p25b_slots_cap_);
     const bool b2_active = use_gumbel_top8 && !use_causal_refiner && b2_adapter_active();
+    // In multi-rank TP4, collective-affecting adapter eligibility must use the rank-independent
+    // global identity check (ignoring rank-local U zeros) so paired rollout & 1-AG never diverge.
+    const bool res16_noop_eff = (weights_->world_size() > 1)
+        ? res16_adapter_.is_global_identity_noop()
+        : res16_adapter_.is_identity_noop();
     const bool res16_active =
         (!use_causal_refiner) &&
         res16_adapter_.valid() &&
-        (!res16_adapter_.is_identity_noop()) &&
+        (!res16_noop_eff) &&
         (res16_adapter_.vocab_local == V_local) &&
         (res16_adapter_.hidden_size == H) &&
         res16_scratch_.valid_for(std::max(std::min(B, B_chunk) * n_base, 1));
@@ -679,7 +687,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     // Pass 20A: Ensure MXFP4 DSpark dense weights, L2-resident INT8 Markov-256 head, and optional
     // 1-AllGather shortlist scratch are ready before CUDA Graph capture.
     const bool p20a_dense_fp4_want = ds41::dspark_diet_p20a::env_dspark_dense_fp4();
-    if (p20a_dense_fp4_want && !dspark_dense_fp4_ready_) {
+    // Freeze dense-FP4 readiness after StartupAgreement when DS41_DSPARK_MOE_M3_PDL=1
+    // so a post-boot lazy allocation retry cannot diverge FP4 vs FP8 fallback across ranks.
+    if (p20a_dense_fp4_want && !dspark_dense_fp4_ready_ && !dspark_moe_m3_pdl_requested()) {
         std::string p20a_err;
         (void)ensure_dspark_dense_fp4(&p20a_err);
     }
@@ -690,11 +700,21 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const float*  mk_i8_sc = nullptr;
     if (use_fused_markov_argmax &&
         ds41::dspark_diet_p20a::should_use_dspark_mk_int8(save_draft_logits, p19c_online_eff)) {
-        std::string mk_i8_err;
-        if (ensure_dspark_mk_int8_head(eff_mk_head, V_local, vocab_off, &mk_i8_err) &&
-            dspark_mk_i8_v_local_ == V_local && dspark_mk_i8_d_mk_ == D_mk) {
-            mk_i8_w  = d_dspark_mk_i8_w_;
-            mk_i8_sc = d_dspark_mk_i8_sc_;
+        if (weights_->world_size() > 1) {
+            // Multi-rank TP4: freeze INT8 Markov head readiness to boot-agreed allocation so
+            // a post-boot lazy OOM on one rank cannot diverge 1-AG collective sequences.
+            if (d_dspark_mk_i8_w_ != nullptr && d_dspark_mk_i8_sc_ != nullptr &&
+                dspark_mk_i8_v_local_ == V_local && dspark_mk_i8_d_mk_ == D_mk) {
+                mk_i8_w  = d_dspark_mk_i8_w_;
+                mk_i8_sc = d_dspark_mk_i8_sc_;
+            }
+        } else {
+            std::string mk_i8_err;
+            if (ensure_dspark_mk_int8_head(eff_mk_head, V_local, vocab_off, &mk_i8_err) &&
+                dspark_mk_i8_v_local_ == V_local && dspark_mk_i8_d_mk_ == D_mk) {
+                mk_i8_w  = d_dspark_mk_i8_w_;
+                mk_i8_sc = d_dspark_mk_i8_sc_;
+            }
         }
     }
     bool use_mk_shortlist_1ag =
@@ -707,9 +727,16 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             use_fused_markov_argmax_eff_r16, use_tp4_ring_graph,
             gcouple, B, K, D_mk, V_local);
     if (use_mk_shortlist_1ag) {
-        std::string sl_err;
-        if (!ensure_dspark_shortlist_scratch(K, &sl_err)) {
-            use_mk_shortlist_1ag = false;
+        if (weights_->world_size() > 1) {
+            // Multi-rank TP4: require boot-agreed shortlist scratch (no rank-local lazy fallback).
+            if (dspark_sl_cap_k_ < K) {
+                use_mk_shortlist_1ag = false;
+            }
+        } else {
+            std::string sl_err;
+            if (!ensure_dspark_shortlist_scratch(K, &sl_err)) {
+                use_mk_shortlist_1ag = false;
+            }
         }
     }
     const bool use_gumbel_1ag = ds41::gumbel_1ag::eligible(
@@ -753,12 +780,12 @@ bool Ds41Tp4Runtime::draft_dspark_block(
 
     // Two histories share one projection, one Markov weight scan and one
     // (wider) gather per position. Keep the collective shape independent
-    // of graph cache hits and local INT8 packing success.
+    // of graph cache hits, local INT8/INT4 head layouts, and RES16 fusion paths.
     const bool paired_rollout = gumbel_top8_cfg_.ingraph_ycont && B == 1 && K >= 2 &&
         cfg_.max_slots >= 2 && p17f_on && dspark_graph_allowed && use_gumbel_top8 &&
         (use_tp4_ring_graph || (single_rank && env_dspark_ring_graph())) &&
         has_markov && D_mk == 256 && use_fused_markov_argmax_eff_r16 && !use_causal_refiner &&
-        !need_draft_logits_buf && !res16_fuse_in_markov && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
+        !need_draft_logits_buf && !res16_active && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
         !hfd_active && !p25b_sp_eff;
     const int y_count = paired_rollout ? std::min<int>(K - 1, gumbel_top8_cfg_.ingraph_ycont) : 0;
 
@@ -1604,7 +1631,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     if (full_ok && cap_end == cudaSuccess && graph != nullptr) {
                         cudaGraphExec_t new_exec = nullptr;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-                        cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, 0);
+                        cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, graph_instantiate_flags());
 #else
                         cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0);
 #endif
@@ -1785,7 +1812,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 if (body_ok && cap_end == cudaSuccess && graph != nullptr) {
                     cudaGraphExec_t new_exec = nullptr;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-                    cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, 0);
+                    cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, graph_instantiate_flags());
 #else
                     cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0);
 #endif

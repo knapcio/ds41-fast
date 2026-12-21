@@ -378,8 +378,9 @@ struct Harness {
                 }
                 return true;
             };
-            const bool ok = p.native_p24a ? dual::run_p24a(p, reserve, produce, signal, reduce)
-                                           : dual::run(p, reserve, produce, signal, reduce);
+            const bool ok = p.native_p24a
+                ? dual::run_p24a(p, reserve, produce, signal, reduce, ring::kGpuDirectRingPairwiseMinBytes)
+                : dual::run(p, reserve, produce, signal, reduce);
             CHECK_TRUE(ok, "schedule failed");
             CHECK_CUDA(cudaEventRecord(stop, comm));
             watchdog(stop);

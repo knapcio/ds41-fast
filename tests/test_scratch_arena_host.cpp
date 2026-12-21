@@ -1,0 +1,304 @@
+#include "ds41_config.h"
+#include "ds41_longctx_decode.hpp"
+#include "ds41_scratch_arena.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace sa = ds41::scratch_arena;
+
+struct Bf16Stub {
+    uint16_t raw;
+};
+static_assert(sizeof(Bf16Stub) == 2u);
+static_assert(sizeof(ds41::longctx::PackedIndexQuery) == 2176u);
+
+struct Span {
+    const char* name;
+    uintptr_t   lo;
+    uintptr_t   hi;
+};
+
+static bool spans_disjoint(const Span& a, const Span& b) {
+    return a.hi <= b.lo || b.hi <= a.lo;
+}
+
+static void assert_all_disjoint(const std::vector<Span>& spans, const char* phase_tag) {
+    for (size_t i = 0; i < spans.size(); ++i) {
+        assert(spans[i].lo < spans[i].hi);
+        for (size_t j = i + 1; j < spans.size(); ++j) {
+            if (!spans_disjoint(spans[i], spans[j])) {
+                std::fprintf(stderr,
+                             "FAIL [%s]: overlap between %s [%zu, %zu) and %s [%zu, %zu)\n",
+                             phase_tag,
+                             spans[i].name, static_cast<size_t>(spans[i].lo), static_cast<size_t>(spans[i].hi),
+                             spans[j].name, static_cast<size_t>(spans[j].lo), static_cast<size_t>(spans[j].hi));
+                std::abort();
+            }
+        }
+    }
+}
+
+static sa::RuntimeScratchDims make_dims(
+    size_t max_batch,
+    size_t max_slots = 64u,
+    size_t max_model_len = ds41::kMaxCtx,
+    size_t inter_rank = static_cast<size_t>(ds41::kMoeInterPerRank),
+    size_t shared_inter = static_cast<size_t>(ds41::kMoeInterSize),
+    size_t hidden = ds41::kHiddenSize
+) {
+    return sa::make_tp4_scratch_dims(max_batch, max_slots, max_model_len, inter_rank, shared_inter, hidden);
+}
+
+static void verify_layout(const sa::RuntimeScratchDims& d, const char* tag,
+                          double* out_peak_mib = nullptr, double* out_saved_mib = nullptr) {
+    auto never_alloc = [](auto**, size_t, const char*) -> bool {
+        std::abort();
+        return false;
+    };
+
+    sa::ScratchArena arena{};
+    sa::RuntimeScratchPtrs<Bf16Stub, ds41::longctx::PackedIndexQuery> p{};
+    assert(sa::bind_runtime_scratch_arena(arena, d, p, never_alloc));
+    assert(!arena.failed);
+    assert(arena.peak > 0u);
+    assert(arena.separate >= arena.peak);
+    assert((arena.peak % sa::kAlign) == 0u);
+
+    // Use a synthetic 256B-aligned base address (we only inspect address arithmetic, never deref).
+    constexpr uintptr_t kFakeBase = 0x100000000ULL;
+    auto* base_ptr = reinterpret_cast<uint8_t*>(kFakeBase);
+    assert(arena.begin_bind(base_ptr));
+    assert(sa::bind_runtime_scratch_arena(arena, d, p, never_alloc));
+    assert(!arena.failed);
+
+    auto make_span = [&](const char* name, const auto* ptr, size_t elems) -> Span {
+        assert(ptr != nullptr);
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(ptr);
+        const size_t bytes = elems * sizeof(*ptr);
+        const uintptr_t hi = lo + bytes;
+        assert((lo % sa::kAlign) == 0u);
+        assert(lo >= kFakeBase);
+        assert(hi <= kFakeBase + arena.peak);
+        return Span{name, lo, hi};
+    };
+
+    // Build exact spans for all 22 arena members (d_moe_act_fp8_ and d_moe_act_sc_ live outside
+    // the arena so paired-32K 28b can transactionally swap them to 2x slabs via cudaFree).
+    const Span q_local        = make_span("q_local", p.q_local, d.max_m_pad4 * d.heads_local * d.head_dim);
+    const Span o_local        = make_span("o_local", p.o_local, d.max_m_pad4 * d.heads_local * d.head_dim);
+    const Span o_mid_local    = make_span("o_mid_local", p.o_mid_local, d.max_m_pad4 * d.o_mid_local_dim);
+    const Span qr             = make_span("qr", p.qr, d.max_m_pad4 * d.q_lora_rank);
+    const Span kv_win_cur     = make_span("kv_win_cur", p.kv_win_cur, d.max_m_pad4 * d.head_dim);
+
+    const Span comp_ckv       = make_span("comp_ckv", p.comp_ckv, d.max_m_pad4 * d.head_dim);
+    const Span comp_cscore    = make_span("comp_cscore", p.comp_cscore, d.max_m_pad4 * d.head_dim);
+    const Span comp_latent    = make_span("comp_latent", p.comp_latent, d.max_m_pad4 * d.head_dim);
+
+    const Span iq             = make_span("iq", p.iq, d.max_m_pad4 * d.idx_heads * d.idx_head_dim);
+    const Span iq_packed      = make_span("iq_packed", p.iq_packed, d.max_m);
+    const Span iw             = make_span("iw", p.iw, d.max_m * d.idx_heads);
+    const Span lctx_ord       = make_span("lctx_ord", p.lctx_ord, d.lctx_max_m * d.lctx_max_c_len);
+    const Span lctx_blk_max   = make_span("lctx_blk_max", p.lctx_blk_max, d.lctx_max_m * (d.lctx_max_c_len / d.cand_block_size));
+
+    const Span flash_split_o  = make_span("flash_split_o", p.flash_split_o, d.flash_split_rows * d.heads_local * d.head_dim);
+    const Span flash_split_ml = make_span("flash_split_ml", p.flash_split_ml, d.flash_split_rows * d.heads_local * 2u);
+
+    const Span engram_kv      = make_span("engram_kv", p.engram_kv, d.eng_chunk * d.eng_kv_out_dim);
+
+    const Span shared_gate    = make_span("shared_gate", p.shared_gate, d.max_m * d.shared_inter_max);
+    const Span shared_act     = make_span("shared_act", p.shared_act, d.max_m * d.shared_inter_max);
+    const Span shared_out     = make_span("shared_out", p.shared_out, d.max_m_pad4 * d.hidden_size);
+    const Span shared_up      = make_span("shared_up", p.shared_up, d.max_m * d.shared_inter_max);
+    const Span moe_pair_out   = make_span("moe_pair_out", p.moe_pair_out, d.moe_pair_out_rows * d.hidden_size);
+    const Span moe_out_band   = make_span("moe_out_band", p.moe_out_band, d.max_m * 1024u);
+
+    // Every simultaneously-live phase combination MUST be pairwise disjoint:
+    assert_all_disjoint({q_local, o_local, o_mid_local, qr, kv_win_cur, comp_ckv, comp_cscore, comp_latent}, tag);
+    assert_all_disjoint({q_local, o_local, o_mid_local, qr, kv_win_cur, iq, iq_packed, iw, lctx_ord, lctx_blk_max}, tag);
+    assert_all_disjoint({q_local, o_local, o_mid_local, qr, kv_win_cur, flash_split_o, flash_split_ml}, tag);
+    assert_all_disjoint({engram_kv}, tag);
+    // MoE: s_aux_ shared (pre-w2 or w2) concurrent with routed (decode or prefill):
+    assert_all_disjoint({shared_gate, shared_act, shared_up, moe_pair_out}, tag);
+    assert_all_disjoint({shared_gate, shared_act, shared_up, moe_out_band}, tag);
+    assert_all_disjoint({shared_gate, shared_act, shared_out, moe_pair_out}, tag);
+    assert_all_disjoint({shared_gate, shared_act, shared_out, moe_out_band}, tag);
+
+    // Disabled fallback mode: must invoke fallback exactly 22 times with exact unaligned byte sizes.
+    sa::ScratchArena fb{};
+    sa::RuntimeScratchPtrs<Bf16Stub, ds41::longctx::PackedIndexQuery> p_fb{};
+    size_t fb_calls = 0u;
+    size_t fb_total_bytes = 0u;
+    uintptr_t fake_alloc_cursor = 0x200000000ULL;
+    auto fake_alloc = [&](auto** out_ptr, size_t bytes, const char*) -> bool {
+        ++fb_calls;
+        fb_total_bytes += bytes;
+        *out_ptr = reinterpret_cast<std::remove_reference_t<decltype(*out_ptr)>>(fake_alloc_cursor);
+        fake_alloc_cursor += ((bytes + 255u) & ~size_t(255u));
+        return true;
+    };
+    assert(fb.begin_bind(nullptr));
+    assert(sa::bind_runtime_scratch_arena(fb, d, p_fb, fake_alloc));
+    assert(fb_calls == 22u);
+    assert(fb_total_bytes > 0u);
+    assert(fb_total_bytes <= arena.separate);
+
+    if (out_peak_mib)  *out_peak_mib  = static_cast<double>(arena.peak) / (1024.0 * 1024.0);
+    if (out_saved_mib) *out_saved_mib = static_cast<double>(arena.saved_bytes()) / (1024.0 * 1024.0);
+}
+
+static void test_env_and_digest() {
+    assert(sa::pf_scratch_value_recognised(nullptr));
+    assert(sa::pf_scratch_value_recognised(""));
+    assert(sa::pf_scratch_value_recognised("0"));
+    assert(sa::pf_scratch_value_recognised("1"));
+    assert(!sa::pf_scratch_value_recognised("2"));
+    assert(!sa::pf_scratch_value_recognised("true"));
+    assert(!sa::pf_scratch_value_recognised("-1"));
+
+    assert(!sa::parse_pf_scratch_env(nullptr));
+    assert(!sa::parse_pf_scratch_env(""));
+    assert(!sa::parse_pf_scratch_env("0"));
+    assert(sa::parse_pf_scratch_env("1"));
+    assert(!sa::parse_pf_scratch_env("2"));
+
+    for (uint64_t seed = 0; seed < 1000u; ++seed) {
+        const uint64_t h0 = 0xD541121400000100ULL ^ (seed * 0x9E3779B97F4A7C15ULL);
+        assert(sa::mix_startup_digest(h0, false) == h0);
+        assert(sa::mix_startup_digest(h0, true) != h0);
+    }
+
+    // Verify arena layout invariants across TP1, TP2, and TP4 geometries.
+    for (size_t W : {size_t(1), size_t(2), size_t(4)}) {
+        verify_layout(sa::make_runtime_scratch_dims(4096u, 16u, ds41::kMaxCtx, W), "world_size_4k");
+        verify_layout(sa::make_runtime_scratch_dims(16384u, 16u, ds41::kMaxCtx, W), "world_size_16k");
+    }
+}
+
+static void test_cqsp64_cross_layer_topk_regression() {
+    // P0 regression: TP4, 4,096-token chunks, prompt 20,736, CQSP-64, L20->L21.
+    // Phase 4 MoE (`d_shared_out_`) intentionally aliases Phase 1 (`d_o_local_`) in the arena,
+    // so cross-layer retained Cyclic-4 local top-k CANNOT live in `d_o_local_` tail and must
+    // use dedicated persistent `d_c4_local_topk_` / `d_c4_local_topk_n_` outside the arena.
+    const sa::RuntimeScratchDims d = make_dims(4096u, 16u, ds41::kMaxCtx);
+    sa::ScratchArena ar{};
+    sa::RuntimeScratchPtrs<Bf16Stub, ds41::longctx::PackedIndexQuery> p{};
+    auto never_alloc = [](auto**, size_t, const char*) -> bool { std::abort(); return false; };
+    assert(sa::bind_runtime_scratch_arena(ar, d, p, never_alloc));
+    uint8_t* const arena_base = reinterpret_cast<uint8_t*>(0x400000000ULL);
+    assert(ar.begin_bind(arena_base));
+    assert(sa::bind_runtime_scratch_arena(ar, d, p, never_alloc));
+
+    const uintptr_t o_lo = reinterpret_cast<uintptr_t>(p.o_local);
+    const Span o_local{"d_o_local", o_lo, o_lo + d.max_m_pad4 * d.heads_local * d.head_dim * sizeof(Bf16Stub)};
+    const uintptr_t s_lo = reinterpret_cast<uintptr_t>(p.shared_out);
+    const Span sh_out{"d_shared_out", s_lo, s_lo + d.max_m_pad4 * d.hidden_size * sizeof(float)};
+    // Confirm d_o_local_ and d_shared_out_ DO overlap (this is the aliasing that broke L20->L21
+    // when c4_local_topk lived in d_o_local_ tail).
+    assert(!spans_disjoint(o_local, sh_out));
+
+    // Dedicated c4_local_topk capacity covers any M_sp_q <= (max_M + 3) / 4 rows and lives
+    // strictly outside [arena_base, arena_base + ar.peak).
+    const size_t c4_sp_cap = (d.max_m + 3u) / 4u;
+    const size_t m_sp_q = (4096u + 3u) / 4u; // 1024 rows on TP4 for 4096-token chunk
+    assert(m_sp_q <= c4_sp_cap);
+    const size_t ded_bytes = sa::c4_local_topk_bytes(d.max_m);
+    assert(ded_bytes == c4_sp_cap * (static_cast<size_t>(ds41::kIndexTopK) + 1u) * sizeof(int32_t));
+    assert(ded_bytes < 3u * 1024u * 1024u); // ~2.01 MiB at 4K
+    assert(ar.saved_bytes() > ded_bytes);
+}
+
+static void test_fail_closed_guards() {
+    auto never_alloc = [](auto**, size_t, const char*) -> bool { return false; };
+
+    // Misaligned backing pointer rejected.
+    sa::ScratchArena a{};
+    float* p = nullptr;
+    assert(a.bind(p, 64u, "p", never_alloc));
+    alignas(256) uint8_t buf[512] = {};
+    assert(!a.begin_bind(buf + 16));
+    assert(a.failed);
+
+    // Reset/advance past peak rejected.
+    sa::ScratchArena b{};
+    assert(b.bind(p, 64u, "p", never_alloc));
+    assert(!b.reset(b.peak + 256u));
+    assert(b.failed);
+
+    // Multiplication overflow rejected.
+    sa::ScratchArena c{};
+    uint64_t* q = nullptr;
+    assert(!c.bind(q, std::numeric_limits<size_t>::max() / 4u, "overflow", never_alloc));
+    assert(c.failed);
+
+    // Zero cand_block_size rejected.
+    sa::ScratchArena d_ar{};
+    sa::RuntimeScratchDims bad = make_dims(64u);
+    bad.cand_block_size = 0u;
+    sa::RuntimeScratchPtrs<Bf16Stub, ds41::longctx::PackedIndexQuery> sp{};
+    assert(!sa::bind_runtime_scratch_arena(d_ar, bad, sp, never_alloc));
+    assert(d_ar.failed);
+
+    // Fallback allocation failure propagates cleanly.
+    sa::ScratchArena e{};
+    int calls = 0;
+    auto fail_on_5 = [&](auto** out_ptr, size_t, const char*) -> bool {
+        if (++calls == 5) return false;
+        *out_ptr = reinterpret_cast<std::remove_reference_t<decltype(*out_ptr)>>(0x300000000ULL);
+        return true;
+    };
+    assert(e.begin_bind(nullptr));
+    sa::RuntimeScratchDims good = make_dims(64u);
+    assert(!sa::bind_runtime_scratch_arena(e, good, sp, fail_on_5));
+    assert(calls == 5);
+    assert(e.failed);
+}
+
+int main() {
+    test_env_and_digest();
+    test_cqsp64_cross_layer_topk_regression();
+    test_fail_closed_guards();
+
+    double peak16 = 0.0, saved16 = 0.0;
+    double peak12 = 0.0, saved12 = 0.0;
+    double peak8  = 0.0, saved8  = 0.0;
+    // Production TP4 geometry (`max_slots=64`, `kMaxSpecK=8`) + `max_slots=16` (`prod.conf`).
+    verify_layout(make_dims(16384u, 64u), "M=16384_s64", &peak16, &saved16);
+    verify_layout(make_dims(12288u, 64u), "M=12288_s64", &peak12, &saved12);
+    verify_layout(make_dims(8192u,  64u), "M=8192_s64",  &peak8,  &saved8);
+    double peak16_s16 = 0.0, saved16_s16 = 0.0;
+    verify_layout(make_dims(16384u, 16u), "M=16384_s16", &peak16_s16, &saved16_s16);
+    verify_layout(make_dims(4096u,  16u), "M=4096_s16");
+    verify_layout(make_dims(512u,   16u), "M=512_s16");
+    verify_layout(make_dims(64u,    16u), "M=64_s16");
+
+    // Edge cases: shared_up > shared_out, inter_rank != 576, 64K ctx (lctx_max_m=32), max_slots=128.
+    verify_layout(make_dims(1024u, 128u, ds41::kMaxCtx, 576u, 8192u, 5120u), "shared_up>shared_out");
+    verify_layout(make_dims(1024u, 64u, 65536u, 512u, 2304u, 5120u), "inter512_64k");
+
+    const double c4_16 = static_cast<double>(sa::c4_local_topk_bytes(make_dims(16384u, 64u).max_m)) / (1024.0 * 1024.0);
+    const double c4_12 = static_cast<double>(sa::c4_local_topk_bytes(make_dims(12288u, 64u).max_m)) / (1024.0 * 1024.0);
+    const double c4_8  = static_cast<double>(sa::c4_local_topk_bytes(make_dims(8192u,  64u).max_m)) / (1024.0 * 1024.0);
+    const double net16_s64 = saved16 - c4_16;
+    const double net16_s16 = saved16_s16 - c4_16;
+    const double net12_s64 = saved12 - c4_12;
+    const double net8_s64  = saved8  - c4_8;
+
+    std::printf(
+        "test_scratch_arena_host: M=16384 peak=%.2f MiB net_saved=%.2f MiB (s16=%.2f) | "
+        "M=12288 peak=%.2f MiB net_saved=%.2f MiB | M=8192 peak=%.2f MiB net_saved=%.2f MiB\n",
+        peak16, net16_s64, net16_s16, peak12, net12_s64, peak8, net8_s64);
+
+    // 22-buffer layout (d_moe_act_fp8_/sc_ kept independent for paired-32K 2x swaps): ~992 MiB/rank at 16K/64-slot.
+    assert(net16_s16 >= 880.0 && net16_s16 <= 1050.0);
+    assert(net16_s64 >= 900.0 && net16_s64 <= 1070.0);
+    assert(net12_s64 >= 700.0 && net12_s64 <= 870.0);
+    assert(net8_s64  >= 500.0 && net8_s64  <= 670.0);
+    std::printf("test_scratch_arena_host PASS\n");
+    return 0;
+}

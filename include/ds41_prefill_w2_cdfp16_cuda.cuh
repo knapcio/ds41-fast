@@ -1147,7 +1147,7 @@ static __global__ void p16l_set_hdr_ok_kernel(uint32_t* __restrict__ d_scalars) 
 // Host Launch Helpers (100% Async on `comm_stream_`)
 // ============================================================================
 
-inline void launch_p16l_compact_bmap(
+inline cudaError_t launch_p16l_compact_bmap(
     ds41::comm::GpuRingDevState* d_ds,
     const uint32_t* d_bmap_direct,
     uint32_t expected_rx_band,
@@ -1163,15 +1163,19 @@ inline void launch_p16l_compact_bmap(
         static_cast<size_t>(cap), std::max<size_t>(1u, (n_words + 255u) / 256u)));
     const unsigned peers = d_bmap_direct ? 1 : kPatchPeers;
     const dim3 grid(n_blk, peers);
+    cudaError_t lerr = cudaSuccess;
     p16l_bmap_count_kernel<<<grid, 256, 0, stream>>>(
         d_ds, d_bmap_direct, expected_rx_band,
         static_cast<uint64_t>(max_slice_bytes), static_cast<uint64_t>(n_words),
         ws.d_scan_counts);
+    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     p16l_scan_counts_and_reset_scalars_kernel<<<dim3(1, peers), kP16lScanMaxBlocks, 0, stream>>>(
         ws.d_scan_counts, n_blk, ws.d_scan_offsets, ws.d_scalars);
+    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     p16l_bmap_compact_kernel<<<grid, 256, 0, stream>>>(
         d_ds, d_bmap_direct, static_cast<uint64_t>(n_words),
         ws.d_scan_offsets, ws.d_uncert_idx);
+    return cudaGetLastError();
 }
 
 inline cudaError_t launch_p16l_reserve_tx(
@@ -1249,11 +1253,13 @@ inline cudaError_t launch_p16l_wait_process_band(
     const int red_cap = std::max(1, block_cap > 0 ? block_cap : 4);
     const size_t nb32 = ds41::cdfp16::num_blocks(q_elems);
 
+    cudaError_t lerr = cudaSuccess;
     // 1. Wait for Exchange `b` RX flags from all 3 peers
     if (!skip_ring_wait) {
         BandProfile::Timer wait(band_idx + 1 == num_bands ? BandProfile::Drain : BandProfile::Wait, stream);
         ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
             d_ctrl, static_cast<uint64_t>(max_slice_bytes), 40000000u, 0ull, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     }
 
     // 2. Process current Band `b`: either Certify+Reduce4 (CDFP-16) or Exact FP32 Tail Reduce
@@ -1272,6 +1278,7 @@ inline cudaError_t launch_p16l_wait_process_band(
             static_cast<uint64_t>(r1_codes_bytes), static_cast<uint64_t>(max_slice_bytes),
             static_cast<uint64_t>(nxt_bmap_off), static_cast<uint64_t>(bmap_bytes >> 2),
             dst_row_stride, band_cols, band_idx * band_cols, split_ma_sp);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     } else {
         BandProfile::Timer timer(BandProfile::Tail, stream);
         const int fp32_blk = static_cast<int>(std::min<size_t>(
@@ -1282,6 +1289,7 @@ inline cudaError_t launch_p16l_wait_process_band(
             reinterpret_cast<__nv_bfloat16*>(d_out_bf16_b),
             static_cast<uint64_t>(q_elems),
             dst_row_stride, band_cols, band_idx * band_cols, split_ma_sp);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     }
 
     // 3. Apply Band `b-2` exact tagged patches arriving in Exchange `b`
@@ -1289,13 +1297,15 @@ inline cudaError_t launch_p16l_wait_process_band(
         BandProfile::Timer timer(BandProfile::Repair, stream);
         const int b_old = band_idx - 2;
         const int p_old = b_old % kP16lCyclicPlanes;
-        launch_p16l_compact_bmap(
-            d_ds, ws.d_self_bmap[p_old], static_cast<uint32_t>(band_idx),
-            max_slice_bytes, q_elems, ws, red_cap, stream);
+        if ((lerr = launch_p16l_compact_bmap(
+                d_ds, ws.d_self_bmap[p_old], static_cast<uint32_t>(band_idx),
+                max_slice_bytes, q_elems, ws, red_cap, stream)) != cudaSuccess) return lerr;
         p16l_set_hdr_ok_kernel<<<1, 1, 0, stream>>>(ws.d_scalars);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         p16l_validate_and_scatter_sparse_extra_kernel<<<3, 256, 0, stream>>>(
             d_ds, static_cast<uint32_t>(band_idx), static_cast<uint64_t>(max_slice_bytes),
             ws.d_extra_tmp[0], ws.d_extra_tmp[1], ws.d_extra_tmp[2], ws.d_scalars);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         const int pat_blk = std::max(1, std::min(red_cap, 16));
         p16l_apply_patch_reduce4_direct_kernel<<<pat_blk, 256, 0, stream>>>(
             d_ds, d_local_q_old, ws.d_rx_c_stash[p_old], ws.d_rx_em_stash[p_old],
@@ -1303,6 +1313,7 @@ inline cudaError_t launch_p16l_wait_process_band(
             ws.d_scalars, static_cast<uint64_t>(q_elems),
             d_out_bf16, d_out_bf16_b,
             dst_row_stride, band_cols, b_old * band_cols, split_ma_sp);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     }
 
     // 4. Prepare Exchange `b+1` piggyback header & Band `b-1` patches in next reserved TX slot!
@@ -1320,6 +1331,7 @@ inline cudaError_t launch_p16l_wait_process_band(
                 static_cast<uint64_t>(q_elems), static_cast<uint64_t>(max_slice_bytes),
                 static_cast<uint64_t>(nxt_curr), static_cast<uint64_t>(bmap_bytes),
                 nxt_fp32 ? 1u : 0u, nxt_bmap ? 1u : 0u);
+            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         } else {
             const int b_prev = band_idx - 1;
             const int p_prev = b_prev % kP16lCyclicPlanes;
@@ -1327,20 +1339,23 @@ inline cudaError_t launch_p16l_wait_process_band(
             const size_t nxt_patch_off = kP16lHeaderBytes + nxt_curr + nxt_bmap_len;
             const int pack_blk = std::max(1, std::min(red_cap, 16));
             // Five launches for all peers. Each grid.y owns separate scratch and TX slice.
-            launch_p16l_compact_bmap(d_ds, nullptr, static_cast<uint32_t>(band_idx),
-                                     max_slice_bytes, q_elems, ws, red_cap, stream);
+            if ((lerr = launch_p16l_compact_bmap(
+                    d_ds, nullptr, static_cast<uint32_t>(band_idx),
+                    max_slice_bytes, q_elems, ws, red_cap, stream)) != cudaSuccess) return lerr;
             const dim3 grid(pack_blk, kPatchPeers);
             p16l_pack_r16_count_extra_kernel<<<grid, 256, 0, stream>>>(
                 d_ds, b_nxt, q_elems, max_slice_bytes, nxt_patch_off,
                 ws.d_res16[p_prev], ws.d_uncert_idx, ws.d_scalars);
+            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
             p16l_pack_extra_and_hdr_kernel<<<grid, 256, 0, stream>>>(
                 d_ds, b_nxt, num_bands, q_elems, max_slice_bytes, nxt_curr, bmap_bytes,
                 nxt_fp32 ? 1u : 0u, nxt_bmap ? 1u : 0u,
                 ws.d_res16[p_prev], ws.d_extra16[p_prev], ws.d_uncert_idx, ws.d_scalars);
+            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         }
     }
 
-    return cudaGetLastError();
+    return cudaSuccess;
 }
 
 inline void preload_p16l_direct_mr_kernels() noexcept {

@@ -13,6 +13,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -210,10 +211,101 @@ void test_engram_dedup_exact_4gram() {
     }
 }
 
+void test_w1w3_scale_unpack_and_bounds() {
+    using namespace ds41::prefill_w1w3_p24d;
+
+    // 1. Exhaustive Mode-1 packed unpack equivalence across all valid (base, bits4).
+    for (int base = 0; base <= 255; ++base) {
+        const uint32_t brep = replicate_u8x4(static_cast<uint8_t>(base));
+        for (uint32_t bits = 0; bits < 16u; ++bits) {
+            if (base == 255 && bits != 0u) continue;
+            const uint32_t ref =
+                (static_cast<uint32_t>(base) + (bits & 1u))
+                | ((static_cast<uint32_t>(base) + ((bits >> 1) & 1u)) << 8)
+                | ((static_cast<uint32_t>(base) + ((bits >> 2) & 1u)) << 16)
+                | ((static_cast<uint32_t>(base) + ((bits >> 3) & 1u)) << 24);
+            assert(unpack_mode1_4(brep, bits) == ref);
+        }
+    }
+
+    // 2. Exhaustive Mode-2 packed unpack equivalence across all valid (base, bv8).
+    for (int base = 0; base <= 255; ++base) {
+        const uint32_t brep = replicate_u8x4(static_cast<uint8_t>(base));
+        for (uint32_t bv = 0; bv < 256u; ++bv) {
+            const uint32_t d0 = bv & 3u;
+            const uint32_t d1 = (bv >> 2) & 3u;
+            const uint32_t d2 = (bv >> 4) & 3u;
+            const uint32_t d3 = (bv >> 6) & 3u;
+            if (base + static_cast<int>(d0) > 255 ||
+                base + static_cast<int>(d1) > 255 ||
+                base + static_cast<int>(d2) > 255 ||
+                base + static_cast<int>(d3) > 255) {
+                continue;
+            }
+            const uint32_t ref =
+                (static_cast<uint32_t>(base) + d0)
+                | ((static_cast<uint32_t>(base) + d1) << 8)
+                | ((static_cast<uint32_t>(base) + d2) << 16)
+                | ((static_cast<uint32_t>(base) + d3) << 24);
+            assert(unpack_mode2_4(brep, bv) == ref);
+        }
+    }
+
+    // 3. ASan + explicit bounds regression across admitted H <= 5120 (notably H=4096 -> 16B payload).
+    const uintptr_t aligned = 0x10000u;
+    const int cap = 4096 * 6;
+    const int kTestHs[] = {128, 256, 384, 512, 768, 1024, 1152, 2048, 3968, 4096, 4224, 4992, 5120};
+    for (int H : kTestHs) {
+        assert(can_use_w1w3_p24d(4096, H, 576, true, false, -1, aligned, aligned, true, cap));
+        const int k_blks = H >> 5;
+        const int k_steps = H / 128;
+        const int nbytes = mode1_payload_bytes(k_blks);
+        if (H == 4096) assert(nbytes == 16);
+        if (H == 5120) assert(nbytes == 20);
+
+        // Exact-sized heap allocation: ASan places a poisoned redzone at row[2 + nbytes].
+        const size_t total_bytes = static_cast<size_t>(2 + nbytes);
+        auto row = std::make_unique<uint8_t[]>(total_bytes);
+        const uint8_t base = static_cast<uint8_t>(118 + (H / 128) % 13);
+        row[0] = 1u;
+        row[1] = base;
+        std::vector<uint8_t> raw_scales(static_cast<size_t>(k_blks), base);
+        for (int b = 0; b < nbytes; ++b) row[2 + b] = 0u;
+        for (int kb = 0; kb < k_blks; ++kb) {
+            const uint8_t bit = static_cast<uint8_t>(((kb * 7 + H / 128) & 1));
+            raw_scales[static_cast<size_t>(kb)] = static_cast<uint8_t>(base + bit);
+            if (bit) row[2 + (kb >> 3)] |= static_cast<uint8_t>(1u << (kb & 7));
+        }
+
+        const uint8_t* payload = row.get() + 2;
+        uint32_t hw[5] = {0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
+        size_t bytes_read = 0;
+        preload_mode1_words(payload, k_blks, hw, [&](const uint8_t* p) -> uint8_t {
+            assert(p >= payload && p < payload + nbytes);
+            ++bytes_read;
+            return *p;
+        });
+        assert(bytes_read == static_cast<size_t>(nbytes));
+
+        const uint32_t brep = replicate_u8x4(base);
+        for (int ks = 0; ks < k_steps; ++ks) {
+            const uint32_t bits = (hw[ks >> 3] >> ((ks & 7) * 4)) & 0xFu;
+            const uint32_t got = unpack_mode1_4(brep, bits);
+            const uint32_t expected =
+                static_cast<uint32_t>(raw_scales[static_cast<size_t>(ks * 4 + 0)])
+                | (static_cast<uint32_t>(raw_scales[static_cast<size_t>(ks * 4 + 1)]) << 8)
+                | (static_cast<uint32_t>(raw_scales[static_cast<size_t>(ks * 4 + 2)]) << 16)
+                | (static_cast<uint32_t>(raw_scales[static_cast<size_t>(ks * 4 + 3)]) << 24);
+            assert(got == expected);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     test_w1w3_p24d_policy();
+    test_w1w3_scale_unpack_and_bounds();
     test_engram_dedup_exact_4gram();
     std::printf("PASS test_p24d_w1w3_engram_host\n");
     return 0;

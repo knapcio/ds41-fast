@@ -784,10 +784,11 @@ struct SuperbatchCublasLtState {
                            pref, 16, res, &nres) == CUBLAS_STATUS_SUCCESS) {
                     for (int i = 0; i < nres; ++i) {
                         if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
-                        int sk = 1;
+                        uint32_t sk = 0u;
                         size_t ret = 0;
-                        p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret);
-                        if (sk == 1) {
+                        if (p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret) ==
+                                CUBLAS_STATUS_SUCCESS &&
+                            ret == sizeof(sk) && sk == 1u) {
                             plan.algo = res[i].algo;
                             p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &plan.algo_id, sizeof(plan.algo_id), &ret);
                             p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &plan.tile_id, sizeof(plan.tile_id), &ret);
@@ -826,10 +827,11 @@ struct SuperbatchCublasLtState {
                            pref, 16, res, &nres) == CUBLAS_STATUS_SUCCESS) {
                     for (int i = 0; i < nres; ++i) {
                         if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
-                        int sk = 1;
+                        uint32_t sk = 0u;
                         size_t ret = 0;
-                        p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret);
-                        if (sk == 1) {
+                        if (p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret) ==
+                                CUBLAS_STATUS_SUCCESS &&
+                            ret == sizeof(sk) && sk == 1u) {
                             plan.algo = res[i].algo;
                             p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &plan.algo_id, sizeof(plan.algo_id), &ret);
                             p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &plan.tile_id, sizeof(plan.tile_id), &ret);

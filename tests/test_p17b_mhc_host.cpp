@@ -242,7 +242,7 @@ void test_40layer_carry_and_engram_boundaries() {
 //     Ring RSAG, non-ring hypercube), Wormhole low-M, Wormhole high-M, eager, graph, error exit!
 void test_ar_overlap_exactly_once_and_order() {
     using Stream = int;
-    using Cb = std::function<void(Stream)>;
+    using Cb = std::function<bool(Stream)>;
 
     struct MockMesh {
         Cb next_overlap_fn{};
@@ -264,7 +264,7 @@ void test_ar_overlap_exactly_once_and_order() {
             Cb fn = std::move(next_overlap_fn);
             next_overlap_fn = nullptr;
             events.push_back(rsag ? "ring_signal_rsag" : "ring_signal_1hop");
-            if (fn) fn(s);
+            if (fn && !fn(s)) return false;
             events.push_back("ring_wait_l2pf");
             events.push_back("fused_mhc_epilogue");
             return true;
@@ -280,7 +280,7 @@ void test_ar_overlap_exactly_once_and_order() {
             Cb fn = std::move(next_overlap_fn);
             next_overlap_fn = nullptr;
             events.push_back(rsag ? "ring_signal_rsag" : "ring_signal_1hop");
-            if (fn) fn(s);
+            if (fn && !fn(s)) return false;
             events.push_back("ring_wait_l2pf");
             events.push_back(rsag ? "ring_unpack_bf16ag" : "ring_reduce4");
             return true;
@@ -294,7 +294,7 @@ void test_ar_overlap_exactly_once_and_order() {
             }
             Cb fn = std::move(next_overlap_fn);
             next_overlap_fn = nullptr;
-            if (fn) fn(s);
+            if (fn && !fn(s)) return false;
             events.push_back(high_m ? "wh_wait_high_m_l2pf" : "wh_wait_low_m_l2pf");
             events.push_back(fused ? "wh_fused_mhc_epilogue" : "wh_unpack");
             return true;

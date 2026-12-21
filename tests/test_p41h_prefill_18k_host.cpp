@@ -32,13 +32,13 @@ static void dispatch() {
         const bool hybrid = sel.selected_mode == Mode::kHybrid16kW1W3;
         const int cap = p37b::queue_capacity(w::compute_max_work_items(m, 576), 3);
         const bool want = p41h::encoder_sized(m, m1, -1, p41h::kSizedMaxM);
-        assert(want == (m >= 4096 && m <= 4608));
+        assert(want == (m1 && m >= 4096 && m <= 4608));
         assert(p41h::request_encoder_sized(m, m1) ==
                p37b::enabled("DS41_W1W3_P24D_SIZED", m1 && m >= 4096 && m <= maximum));
         assert(!p41h::encoder_sized(m, false, -1, 16384));
         assert(!p41h::encoder_sized(m, m1, 0, 16384));
         assert(p41h::encoder_sized(m, m1, 1, 0));
-        assert(p41h::encoder_sized(m, m1, -1, 4112) == (m >= 4096 && m <= 4112));
+        assert(p41h::encoder_sized(m, true, -1, 4112) == (m >= 4096 && m <= 4112));
         assert(!p41h::encoder_sized(m, m1, -1, 0));
         assert(w::use_sized_queues(m, 576, cap, false, want) == want);
         assert(!w::use_sized_queues(m, 576, cap - 1, false, want));
@@ -48,18 +48,23 @@ static void dispatch() {
         assert(p41h::split_scan(m, hybrid, true, false) == hybrid);
         assert(!p41h::split_scan(m, hybrid, true, true));
         assert(!p41h::split_scan(m, hybrid, false, false));
-        if (m == 4112 || m == 16384) {
+        if (m == 4112) {
+            assert(sel.selected_mode == Mode::kSingleBatch);
+            pp::PingPongConfig cfg_m1 = cfg;
+            cfg_m1.requested_mode = Mode::kAttnPingPongUnifiedMoe;
+            const auto sel_m1 = pp::select_pingpong_mode(cfg_m1);
+            assert(sel_m1.selected_mode == Mode::kAttnPingPongUnifiedMoe);
+            assert(p41h::encoder_sized(m, true, -1, p41h::kSizedMaxM));
+            const int a = sel_m1.split.a_tokens, b = sel_m1.split.b_tokens;
+            assert(a == 2048 && b == 2064);
+            auto plan = prefill_p16b::plan_w2_direct_mr_bands(m, kHiddenSize, 12u << 20, a, b);
+            assert(plan.valid && plan.num_bands == 5 && plan.sub_nt == 4 && plan.q_rows == 1028);
+        } else if (m == 16384) {
             const int a = sel.split.a_tokens, b = sel.split.b_tokens;
-            if (m1) {
-                assert(a == 2048 && b == 2064 && want);
-                auto plan = prefill_p16b::plan_w2_direct_mr_bands(m, kHiddenSize, 12u << 20, a, b);
-                assert(plan.valid && plan.num_bands == 5 && plan.sub_nt == 4 && plan.q_rows == 1028);
-            } else {
-                assert(a == 9344 && b == 7040 && !want && w::should_use_ws_variant(m, -1));
-                for (int rows : {a, b}) {
-                    auto plan = prefill_p16b::plan_w2_direct_mr_bands(rows, kHiddenSize, 12u << 20);
-                    assert(plan.valid && plan.sub_nt == 2 && plan.num_bands == 10);
-                }
+            assert(a == 9344 && b == 7040 && !want && w::should_use_ws_variant(m, -1));
+            for (int rows : {a, b}) {
+                auto plan = prefill_p16b::plan_w2_direct_mr_bands(rows, kHiddenSize, 12u << 20);
+                assert(plan.valid && plan.sub_nt == 2 && plan.num_bands == 10);
             }
         }
     }
@@ -99,7 +104,7 @@ static void queue_bounds() {
 
 static void p43a_queues() {
     assert(!w::use_p43a(3583, 5120, 576, false, 1, -1));
-    assert(!w::use_p43a(16385, 5120, 576, false, 1, -1));
+    assert(!w::use_p43a(w::kP43aMaxM + 1, 5120, 576, false, 1, -1));
     assert(!w::use_p43a(4096, 4096, 576, false, 1, -1));
     // One 16-tile expert and 16 singletons must share two waves evenly.
     w::P24dWorkItem waves[96]{};
@@ -108,7 +113,7 @@ static void p43a_queues() {
     for (int j = 0; j < 16; ++j)
         w::emit_p43a(j + 1, 65, hot + j * one, hot + 16 * one, 96, waves);
     for (int j = 0; j < 96; ++j) assert((waves[j].ei == 0) == (j % 48 < 24));
-    for (int m : {3584, 4095, 4096, 4117, 4608, 4609, 8192, 8212, 11999, 12000, 16383, 16384}) {
+    for (int m : {3584, 4095, 4096, 4117, 4608, 4609, 8192, 8212, 11999, 12000, 16383, 16384, 24577, 32768}) {
         assert(w::use_p43a(m, 5120, 576, false, 1, -1));
         assert(!w::use_p43a(m, 5120, 512, false, 1, -1));
         assert(!w::use_p43a(m, 5120, 576, false, 1, 32));

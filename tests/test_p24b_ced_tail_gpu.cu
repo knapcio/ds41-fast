@@ -23,6 +23,7 @@
 
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_tp4_runtime.hpp"
+#include "prefill_mock_agreement.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -337,6 +338,7 @@ struct InProcTp4DirectMrComm {
     std::array<std::vector<uint8_t>, 4> bufs;
     std::array<std::vector<float>, 4>   f32_bufs;
     std::array<std::vector<ds41::runtime::DistributedArgmaxCandidate>, 4> arg_bufs;
+    prefill_test::HostGather host_gather;
 
     // Direct-MR TX buffers per rank x slot (exact GpuRingDevState layout!)
     std::array<std::array<float*, ds41::comm::kGpuDirectRingSlots>, 4> d_tx{};
@@ -475,9 +477,14 @@ struct InProcTp4DirectMrComm {
             return true;
         };
 
+        h.allgather_host_small = [this, rank](const void* in, void* out, size_t n, uint32_t seq) {
+            return host_gather.gather(rank, in, out, n, seq, [this]() { barrier_run([]() {}); });
+        };
+
         // True 4-Rank Direct-MR W2 Ring Hooks (canonical `((v0 + v1) + (v2 + v3))`!)
         h.w2_direct_mr_enabled = true;
         h.w2_direct_mr_max_q_bytes = kMaxSlotQBytes;
+        h.w2_direct_mr_pairwise_min_bytes = ds41::comm::kGpuDirectRingPairwiseMinBytes;
         h.w2_direct_mr_ring_ds = static_cast<void*>(d_ring_ds[rank]);
 
         h.w2_direct_mr_reserve_tx = [this, rank](

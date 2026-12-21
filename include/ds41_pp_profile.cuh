@@ -146,6 +146,7 @@ struct GateTelemetry {
     bool wob_c4_used        = false;
     int  wob_p2_mode        = -1;
     int  cqsp64_layers      = 0;
+    int  swa_boundary_ag_calls = 0;
     int  strided_idx_calls  = 0;
     int  fallback_w2_calls  = 0;
 };
@@ -245,7 +246,7 @@ public:
             "cqsp64=%d/%d p16a_w1w3=%d dmr_en=%d dmr_used=%d (bands=%d sub=%d smres=%d disc=%d fb=%d) "
             "p24d_layers=%d p24a_layers=%d p24a_fused=%d m1_p16b=%d "
             "m1_direct=%s cap_bytes=%zu staged_p24a=%d packed=%d p24d_scan=%d p24d_ws=%d p24d_stack=%d "
-            "skip_h4b=%d dir_ag=%d phys_cache=%d wob_c4=%d(p2=%d) sidx=%d p24d_sized=%d split_scan=%d resw2_layers=%d w2_one_fence_bands=%d\n",
+            "skip_h4b=%d dir_ag=%d phys_cache=%d wob_c4=%d(p2=%d) sidx=%d swa_bnd=%d p24d_sized=%d split_scan=%d resw2_layers=%d w2_one_fence_bands=%d\n",
             g.rank, g.start_layer, g.end_layer - 1, n_layers, g.M, g.Ma, g.Mb,
             g.mode_id, int(g.is_mode2), int(g.is_hybrid_16k),
             g.cqsp64_layers, n_layers, int(g.p16a_w1w3_used),
@@ -255,7 +256,7 @@ public:
             g.m1_direct, g.m1_cap, g.staged_p24a_layers, g.packed_layers, g.p24d_scan_layers,
             g.p24d_ws_layers, g.p24d_stack_layers,
             int(g.use_skip_h4b), int(g.use_direct_moe_ag), int(g.cqsp64_phys_cache),
-            int(g.wob_c4_used), g.wob_p2_mode, g.strided_idx_calls,
+            int(g.wob_c4_used), g.wob_p2_mode, g.strided_idx_calls, g.swa_boundary_ag_calls,
             g.p24d_sized_layers, g.split_scan_layers, g.resw2_layers,
             g.w2_one_fence_bands);
         std::fprintf(stderr,

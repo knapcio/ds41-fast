@@ -8,6 +8,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
 #include "ds41_cdfp16_rs.hpp"
 #include "ds41_gpu_direct_ring.hpp"

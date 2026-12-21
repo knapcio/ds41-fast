@@ -420,7 +420,8 @@ public:
     bool init_hot_cache(
         size_t kv_budget_mib = 0u,
         size_t safety_floor_mib = ds41::engram_pw::kPostRuntimeSafetyFloorMiB,
-        size_t resident_kv_mib = 0u
+        size_t resident_kv_mib = 0u,
+        size_t min_hard_floor_mib = 0u
     ) {
         if (!any_active_) return false;
         wait_prefetch_idle();
@@ -430,7 +431,7 @@ public:
         size_t mem_avail_mib = 0u;
         const bool has_mem_avail = read_proc_memavailable_mib(mem_avail_mib);
         const auto cache_auto_res = ds41::engram_pw::resolve_engram_cache_mib_from_env(
-            mem_avail_mib, has_mem_avail, kv_budget_mib, eff_safety_floor);
+            mem_avail_mib, has_mem_avail, kv_budget_mib, eff_safety_floor, min_hard_floor_mib);
         const size_t cache_mb = cache_auto_res.cache_mib;
         std::fprintf(stderr,
             "[ds41_engram] rank=%d cache_mib=%zu (mode=%s, avail=%zu MiB, kv_est=%zu MiB, kv_pending=%zu MiB, safety_floor=%zu MiB, post_free=%zu MiB, hard_clamped=%d)\n",
@@ -759,7 +760,11 @@ public:
             pf_layer_active_[1] = run_l14_draft_pf;
             draft_pf_stop_.store(false, std::memory_order_release);
             pf_cancel_.store(false, std::memory_order_release);
-            ++pf_job_gen_;
+            p32k_c1_armed_ = false;
+            p32k_c1_phase_ = {{0, 0}};
+            pf_paired_c1_active_ = false;
+            pf_c1_l1_roce_done_ = false;
+            (void)pf_gen_.publish_both();
         }
         pf_cv_.notify_all();
         return true;
@@ -823,6 +828,18 @@ public:
             (!token_ids ||
              (static_cast<int>(batch_tokens_.size()) == M &&
               std::memcmp(token_ids, batch_tokens_.data(), static_cast<size_t>(M) * sizeof(int32_t)) == 0))) {
+            // If a paired-32K prefetch was armed by the engine and runtime fell back to sequential
+            // Chunk 0, disarm Chunk 1 while preserving Chunk 0's already-running L1/L14 NVMe work!
+            if (p32k_c1_armed_ || pf_paired_c1_active_) {
+                {
+                    std::lock_guard<std::mutex> lk(pf_mu_);
+                    p32k_c1_armed_ = false;
+                    p32k_c1_phase_ = {{0, 0}};
+                    pf_paired_c1_active_ = false;
+                    pf_c1_l1_roce_done_ = true;
+                }
+                pf_cv_.notify_all();
+            }
             return false;
         }
 
@@ -945,10 +962,76 @@ public:
                     pf_layer_active_[li] = true;
                 }
                 pf_cancel_.store(false, std::memory_order_release);
-                ++pf_job_gen_;
+                p32k_c1_armed_ = false;
+                p32k_c1_phase_ = {{0, 0}};
+                pf_paired_c1_active_ = false;
+                pf_c1_l1_roce_done_ = false;
+                (void)pf_gen_.publish_both();
             }
             pf_cv_.notify_all();
             return true;
+    }
+
+    // Streamed 2x16K Engram prefetch for TP4 Paired 32K W1/W3 (P0-5 fix: 0 extra pinned slab bytes!).
+    // Chunk 0 (M1=16384) uses stock 4096-row x 24-head buffers (hitting stock <=16K lookahead!).
+    // Chunk 1 (M2<=16384) is armed in a 0.69 MiB host metadata snapshot and streamed into the SAME
+    // 4096-row buffers per layer immediately after Chunk 0's B1 H2D finishes (strict RoCE order:
+    // C0_L1 -> C1_L1 -> C0_L14 -> C1_L14 across all 4 ranks).
+    bool start_prefetch_paired(
+        const int32_t* slot_ids,
+        const int32_t* token_ids,
+        const int32_t* positions,
+        int M1,
+        int M2,
+        int ma1_tokens,
+        int ma2_tokens
+    ) {
+        if (!any_active_ || !prefetch_enabled_ || !pf_thread_started_ || !slot_ids || !positions) {
+            return false;
+        }
+        const ds41::paired_32k::Paired32kEngramSplit sp{M1, ma1_tokens, M2, ma2_tokens};
+        if (!sp.valid()) return false;
+
+        // Idempotent fast-path if outer engine already armed this exact pair.
+        if (p32k_c1_armed_ && p32k_c1_phase_[0] == 0 && p32k_c1_phase_[1] == 0 &&
+            pf_M_ == M1 && pf_pp_ab_split_ && pf_pp_ma_ == ma1_tokens &&
+            p32k_c1_M_ == M2 && p32k_c1_ma_ == ma2_tokens &&
+            static_cast<int>(batch_slots_.size()) == M1 &&
+            static_cast<int>(p32k_c1_slots_.size()) == M2 &&
+            std::memcmp(slot_ids, batch_slots_.data(), static_cast<size_t>(M1) * sizeof(int32_t)) == 0 &&
+            std::memcmp(positions, batch_positions_.data(), static_cast<size_t>(M1) * sizeof(int32_t)) == 0 &&
+            std::memcmp(slot_ids + M1, p32k_c1_slots_.data(), static_cast<size_t>(M2) * sizeof(int32_t)) == 0 &&
+            std::memcmp(positions + M1, p32k_c1_positions_.data(), static_cast<size_t>(M2) * sizeof(int32_t)) == 0 &&
+            ((token_ids != nullptr) == batch_has_tokens_) &&
+            (!token_ids ||
+             (static_cast<int>(batch_tokens_.size()) == M1 &&
+              static_cast<int>(p32k_c1_tokens_.size()) == M2 &&
+              std::memcmp(token_ids, batch_tokens_.data(), static_cast<size_t>(M1) * sizeof(int32_t)) == 0 &&
+              std::memcmp(token_ids + M1, p32k_c1_tokens_.data(), static_cast<size_t>(M2) * sizeof(int32_t)) == 0))) {
+            return false;
+        }
+
+        (void)start_prefetch_for_batch(slot_ids, token_ids, positions, M1, true, ma1_tokens);
+        p32k_c1_slots_.assign(slot_ids + M1, slot_ids + M1 + M2);
+        p32k_c1_positions_.assign(positions + M1, positions + M1 + M2);
+        if (token_ids) {
+            p32k_c1_tokens_.assign(token_ids + M1, token_ids + M1 + M2);
+            p32k_c1_has_tokens_ = true;
+        } else {
+            p32k_c1_tokens_.clear();
+            p32k_c1_has_tokens_ = false;
+        }
+        snapshot_toks4(slot_ids + M1, token_ids ? (token_ids + M1) : nullptr, positions + M1, M2, p32k_c1_toks4_);
+        {
+            std::lock_guard<std::mutex> lk(pf_mu_);
+            p32k_c1_M_ = M2;
+            p32k_c1_ma_ = ma2_tokens;
+            p32k_c1_phase_ = {{0, 0}};
+            p32k_c1_armed_ = true;
+            pf_paired_c1_active_ = true;
+            pf_c1_l1_roce_done_ = false;
+        }
+        return true;
     }
 
     // Pass 22A: Two-phase arm/disarm for background prefill Engram sparse-A2A RoCE.
@@ -1072,6 +1155,10 @@ public:
         pf_M_ = 0;
         pf_pp_ab_split_ = false;
         pf_pp_ma_ = 0;
+        p32k_c1_armed_ = false;
+        p32k_c1_phase_ = {{0, 0}};
+        pf_paired_c1_active_ = false;
+        pf_c1_l1_roce_done_ = false;
     }
 
     // DS41_PREFILL_SLICE: set the current batch aside so that decode can use the workers, buffers and
@@ -1102,6 +1189,10 @@ public:
         pf_M_ = 0;
         pf_pp_ab_split_ = false;
         pf_pp_ma_ = 0;
+        p32k_c1_armed_ = false;
+        p32k_c1_phase_ = {{0, 0}};
+        pf_paired_c1_active_ = false;
+        pf_c1_l1_roce_done_ = false;
         return true;
     }
 
@@ -1139,7 +1230,7 @@ public:
                 pf_l1_roce_done_ = !pf_rows_ready_[0];
                 pf_prefill_roce_mode_ = 0;
                 pf_prefill_roce_layer_ = {{false, false}};
-                ++pf_job_gen_;
+                (void)pf_gen_.publish_both();
             }
             p.unarmed = false;
         }
@@ -1200,6 +1291,18 @@ public:
         ) -> bool {
             return this->start_prefetch_for_batch(
                 h_slot_ids, h_token_ids, h_positions, M, pingpong_ab_split, ma_tokens);
+        };
+        prov.start_prefetch_paired = [this](
+            const int32_t* h_slot_ids,
+            const int32_t* h_token_ids,
+            const int32_t* h_positions,
+            int M1,
+            int M2,
+            int ma1_tokens,
+            int ma2_tokens
+        ) -> bool {
+            return this->start_prefetch_paired(
+                h_slot_ids, h_token_ids, h_positions, M1, M2, ma1_tokens, ma2_tokens);
         };
         prov.start_c1_prefetch = [this](ds41::c1_pipe::State& pipe, ds41::engram_dpf::DsparkStreamMailbox* mb) {
             // Snapshot history here, before host truncation or sibling promotion.
@@ -2434,7 +2537,7 @@ private:
         pf_stopping_ = false;
         pf_layer_active_[0] = false;
         pf_layer_active_[1] = false;
-        pf_job_gen_ = 0u;
+        pf_gen_.reset();
         for (int li = 0; li < 2; ++li) {
             pf_threads_[li] = std::thread([this, li]() { prefetch_thread_loop(li); });
         }
@@ -2448,7 +2551,7 @@ private:
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
             pf_stopping_ = true;
-            ++pf_job_gen_;
+            (void)pf_gen_.publish_both();
         }
         pf_cv_.notify_all();
         for (int li = 0; li < 2; ++li) {
@@ -2635,15 +2738,29 @@ private:
             if (li == 0) draft_pf_l1_done_phase_.store(cur_K + 1, std::memory_order_release);
             return;
         }
+        const bool wfet_on = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitEngram);
+        const uint64_t wfet_ticks = wfet_on ? ds41::arm64_wfet::wfet_ticks() : 0ull;
+        const uint64_t wfet_spin_ticks = wfet_on ? ds41::arm64_wfet::spin_ticks() : 0ull;
+        uint64_t last_active_ticks = wfet_on ? ds41::arm64_wfet::read_cntvct() : 0ull;
         if (li == 1) {
-            while (draft_pf_l1_done_phase_.load(std::memory_order_acquire) < 0 &&
-                   !draft_pf_stop_.load(std::memory_order_acquire) &&
-                   !pf_cancel_.load(std::memory_order_acquire)) {
-                cpu_pause_hint();
+            for (;;) {
+                const int cur_phase = draft_pf_l1_done_phase_.load(std::memory_order_acquire);
+                if (cur_phase >= 0 ||
+                    draft_pf_stop_.load(std::memory_order_acquire) ||
+                    pf_cancel_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (wfet_on &&
+                    (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
+                    ds41::arm64_wfet::park_eq_atomic_i32_ticks(&draft_pf_l1_done_phase_, cur_phase, wfet_ticks);
+                } else {
+                    cpu_pause_hint();
+                }
             }
             if (draft_pf_stop_.load(std::memory_order_acquire) || pf_cancel_.load(std::memory_order_acquire)) {
                 return;
             }
+            if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
         }
         std::vector<int64_t> toks4_buf;
         std::vector<int64_t> fork_toks4_buf;
@@ -2676,18 +2793,26 @@ private:
         }
         std::vector<int32_t> local_draft(static_cast<size_t>(eff_K) * static_cast<size_t>(cur_B), 0);
         int fetched_j = 0;
+        if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
         while (fetched_j < eff_K &&
                !pf_cancel_.load(std::memory_order_acquire) &&
                !draft_pf_stop_.load(std::memory_order_acquire)) {
             // L1 is the sole bridge to the ordinary mailbox, even while the
             // engine thread is committing taps or waiting for the next command.
-            if (li == 0 && draft_pf_stream_.slot) draft_pf_stream_.pump();
+            uint64_t queued_steps_seen = 0ull;
+            if (li == 0 && draft_pf_stream_.slot) {
+                if (wfet_on) {
+                    queued_steps_seen = __atomic_load_n(&draft_pf_stream_.slot->drafted_steps, __ATOMIC_ACQUIRE);
+                }
+                draft_pf_stream_.pump();
+            }
             const uint32_t raw_pub = mb->load_published_acquire();
             uint32_t avail = std::min<uint32_t>(raw_pub, static_cast<uint32_t>(eff_K));
+            int l1_done_seen = -1;
             if (li == 1) {
-                const int l1_done = draft_pf_l1_done_phase_.load(std::memory_order_acquire);
+                l1_done_seen = draft_pf_l1_done_phase_.load(std::memory_order_acquire);
                 avail = static_cast<uint32_t>(ds41::engram_dpf::ready_l14_depths(
-                    cur_B, static_cast<int>(avail), l1_done));
+                    cur_B, static_cast<int>(avail), l1_done_seen));
             }
             if (avail > static_cast<uint32_t>(fetched_j)) {
                 const int up_to = std::min<int>(eff_K, static_cast<int>(avail));
@@ -2717,13 +2842,31 @@ private:
                     ds41::engram_dpf::stage_c1_forks(*mb, fetched_j, up_to,
                         toks4_buf, fork_toks4_buf, coalesce_forks);
                 }
+                if (pf_cancel_.load(std::memory_order_acquire) ||
+                    draft_pf_stop_.load(std::memory_order_acquire)) {
+                    break;
+                }
                 prefetch_toks4_layer_into_step_cache(li, toks4_buf.data(), static_cast<int>(toks4_buf.size() / 4u));
                 fetched_j = up_to;
+                if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
                 if (li == 0) {
                     draft_pf_l1_done_phase_.store(fetched_j, std::memory_order_release);
                 }
             } else {
-                cpu_pause_hint();
+                if (wfet_on &&
+                    (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
+                    if (li == 0 && draft_pf_stream_.slot) {
+                        ds41::arm64_wfet::park_eq_u64_ticks(
+                            &draft_pf_stream_.slot->drafted_steps, queued_steps_seen, wfet_ticks);
+                    } else if (li == 1 && raw_pub > avail) {
+                        ds41::arm64_wfet::park_eq_atomic_i32_ticks(
+                            &draft_pf_l1_done_phase_, l1_done_seen, wfet_ticks);
+                    } else {
+                        ds41::arm64_wfet::park_eq_u32_ticks(&mb->published_steps, raw_pub, wfet_ticks);
+                    }
+                } else {
+                    cpu_pause_hint();
+                }
             }
         }
         // P43D leaves this deferred list empty on the queued L1 worker.
@@ -2838,28 +2981,30 @@ private:
             bool cur_rows_ready = false; // unpark_batch(): pf_buf_/pf_scratch_ already hold this layer
             PrefetchLayerState cur_ready_state{};
             bool cur_lookahead = false;
+            bool cur_is_c1 = false;
             bool cur_draft_active = false;
             int cur_draft_B = 0;
             int cur_draft_K = 0;
             const ds41::engram_dpf::DsparkStreamMailbox* cur_draft_mb = nullptr;
             {
                 std::unique_lock<std::mutex> lk(pf_mu_);
-                pf_cv_.wait(lk, [&]() { return pf_job_gen_ != seen_gen || pf_stopping_; });
-                seen_gen = pf_job_gen_;
+                pf_cv_.wait(lk, [&]() { return pf_gen_.layer[li] != seen_gen || pf_stopping_; });
+                seen_gen = pf_gen_.layer[li];
                 if (pf_stopping_) return;
                 cur_mode = pf_mode_;
-                cur_M = pf_M_;
-                cur_pp_ab = pf_pp_ab_split_;
-                cur_pp_ma = pf_pp_ma_;
-                cur_fused = pf_fused_decode_;
-                cur_alloc_ok = pf_fused_alloc_ok_;
-                cur_async_roce = pf_async_roce_;
-                cur_decode_compact = pf_decode_compact_;
+                cur_is_c1 = (cur_mode == PfJobMode::Batch) && p32k_c1_armed_ && (p32k_c1_phase_[li] == 1);
+                cur_M = cur_is_c1 ? p32k_c1_M_ : pf_M_;
+                cur_pp_ab = cur_is_c1 ? true : pf_pp_ab_split_;
+                cur_pp_ma = cur_is_c1 ? p32k_c1_ma_ : pf_pp_ma_;
+                cur_fused = cur_is_c1 ? false : pf_fused_decode_;
+                cur_alloc_ok = cur_is_c1 ? false : pf_fused_alloc_ok_;
+                cur_async_roce = cur_is_c1 ? false : pf_async_roce_;
+                cur_decode_compact = cur_is_c1 ? false : pf_decode_compact_;
                 cur_async_prefill_capable = pf_async_prefill_capable_;
-                cur_rows_ready = pf_mode_ == PfJobMode::Batch && pf_rows_ready_[li];
+                cur_rows_ready = !cur_is_c1 && pf_mode_ == PfJobMode::Batch && pf_rows_ready_[li];
                 if (cur_rows_ready) cur_ready_state = pf_layer_[li];
                 pf_rows_ready_[li] = false;
-                cur_lookahead = pf_lookahead_job_;
+                cur_lookahead = cur_is_c1 ? false : pf_lookahead_job_;
                 cur_draft_active = pf_layer_active_[li];
                 cur_draft_B = draft_pf_B_;
                 cur_draft_K = draft_pf_K_;
@@ -2872,8 +3017,8 @@ private:
                     {
                         std::lock_guard<std::mutex> lk(pf_mu_);
                         // Pass 26D: Preserve `pf_layer_active_[li]` if a zero-wait `Batch` handoff
-                        // already bumped `pf_job_gen_` while our last draft NVMe read completed!
-                        if (pf_job_gen_ == seen_gen) {
+                        // already bumped `pf_gen_.layer[li]` while our last draft NVMe read completed!
+                        if (pf_gen_.layer[li] == seen_gen) {
                             pf_layer_active_[li] = false;
                         }
                     }
@@ -2891,7 +3036,7 @@ private:
             //     Grace-CPU contention during the tight 18 ms L0 window on PF_4K while L14 NVMe
             //     still overlaps L1 RoCE + L1..L13 (250-700 ms)!
             bool skip_work = pf_cancel_.load(std::memory_order_acquire);
-            if (!skip_work && li == 1 && !cur_fused && cur_M >= 1 &&
+            if (!skip_work && li == 1 && !cur_is_c1 && !cur_fused && cur_M >= 1 &&
                 (cur_async_roce || cur_async_prefill_capable ||
                  (prio_l1_mode_ > 0 && layers_[0].active && layers_[0].reader))) {
                 const bool wait_strict_ready = (!cur_async_roce && !cur_async_prefill_capable && prio_l1_mode_ >= 2);
@@ -2902,7 +3047,7 @@ private:
                                !pf_layer_active_[0] ||
                                pf_stopping_ ||
                                pf_cancel_.load(std::memory_order_acquire) ||
-                               pf_job_gen_ != seen_gen;
+                               pf_gen_.layer[li] != seen_gen;
                     }
                     return pf_l1_nvme_done_ ||
                            pf_l1_roce_done_ ||
@@ -2910,14 +3055,14 @@ private:
                            !pf_layer_active_[0] ||
                            pf_stopping_ ||
                            pf_cancel_.load(std::memory_order_acquire) ||
-                           pf_job_gen_ != seen_gen;
+                           pf_gen_.layer[li] != seen_gen;
                 });
                 if (pf_stopping_) return;
                 const bool l1_failed =
                     (cur_async_roce || cur_async_prefill_capable) &&
                     layers_[0].active && layers_[0].reader &&
                     pf_layer_[0].ready && !pf_layer_[0].ok;
-                skip_work = l1_failed || pf_cancel_.load(std::memory_order_acquire) || (pf_job_gen_ != seen_gen);
+                skip_work = l1_failed || pf_cancel_.load(std::memory_order_acquire) || (pf_gen_.layer[li] != seen_gen);
             }
 
             bool ok = false;
@@ -2963,6 +3108,7 @@ private:
                                 ? (cur_pp_ma / 4 + mb_sp_cur)
                                 : std::max(0, std::min(m_sp_stride, cur_M - sp_row_off));
                             used_raw_gpu = gpu_dequant_enabled_;
+                            const int64_t* cur_toks4 = cur_is_c1 ? p32k_c1_toks4_.data() : batch_toks4_.data();
                             if (cur_rows_ready) {
                                 ok = true;
                                 local_own_cnt = cur_ready_state.sparse_local_own_count;
@@ -2970,43 +3116,42 @@ private:
                                 misses = cur_ready_state.cache_misses;
                             } else
                             ok = prepare_local_rows_sparse_a2a(
-                                li, batch_toks4_.data(), cur_M, m_sp_stride, sp_row_off, sp_rows,
+                                li, cur_toks4, cur_M, m_sp_stride, sp_row_off, sp_rows,
                                 cur_pp_ab, cur_pp_ma,
                                 pf_buf_[li], used_raw_gpu ? &pf_raw_buf_[li] : nullptr,
                                 pf_scratch_[li], pool_for(li),
                                 hits, misses, local_own_cnt, defer_commit,
                                 l1_submit_cb, l1_submit_ctx);
-                            if (li == 0) {
+                            if (li == 0 && !cur_is_c1) {
                                 {
                                     std::lock_guard<std::mutex> lk(pf_mu_);
                                     pf_l1_nvme_done_ = true;
                                 }
                                 pf_cv_.notify_all();
                             }
-                            // Pass 22A: Two-phase armed async background prefill sparse-A2A RoCE!
-                            // Waits until `forward_tokens` finishes pre-layer `peer_links_` host collectives
-                            // (`arm_async_prefill_roce`), then executes L1 sparse A2A behind L0 and L14 sparse A2A behind L1..L13!
+                            // Pass 22A + Streamed Paired-32K deterministic RoCE order:
+                            // C0_L1 -> (C1_L1 if paired) -> C0_L14 -> (C1_L14 if paired).
                             if (ok && cur_async_prefill_capable && layers_[li].is_packed4k && world_size_ > 1 && cluster_) {
                                 bool do_bg_sparse = false;
                                 {
                                     std::unique_lock<std::mutex> lk(pf_mu_);
                                     pf_cv_.wait(lk, [&]() {
-                                        if (pf_stopping_ || pf_cancel_.load(std::memory_order_acquire) || pf_job_gen_ != seen_gen) {
+                                        if (pf_stopping_ || pf_cancel_.load(std::memory_order_acquire) || pf_gen_.layer[li] != seen_gen) {
                                             return true;
                                         }
                                         if (pf_prefill_roce_mode_ == 0) return false;
-                                        if (li == 1 && pf_prefill_roce_mode_ > 0 && pf_prefill_roce_layer_[1] &&
-                                            layers_[0].active && layers_[0].reader &&
-                                            !pf_l1_roce_done_ && pf_layer_active_[0]) {
-                                            return false;
+                                        if (li == 1 && !cur_is_c1 && pf_prefill_roce_mode_ > 0 && pf_prefill_roce_layer_[1] &&
+                                            layers_[0].active && layers_[0].reader) {
+                                            if (!pf_l1_roce_done_ && pf_layer_active_[0]) return false;
+                                            if (pf_paired_c1_active_ && !pf_c1_l1_roce_done_) return false;
                                         }
                                         return true;
                                     });
                                     if (pf_stopping_) return;
                                     const bool cancelled =
-                                        pf_cancel_.load(std::memory_order_acquire) || (pf_job_gen_ != seen_gen);
+                                        pf_cancel_.load(std::memory_order_acquire) || (pf_gen_.layer[li] != seen_gen);
                                     const bool l1_bad =
-                                        (li == 1) && layers_[0].active && layers_[0].reader &&
+                                        (li == 1 && !cur_is_c1) && layers_[0].active && layers_[0].reader &&
                                         pf_layer_[0].ready && !pf_layer_[0].ok;
                                     if (!cancelled && !l1_bad && pf_prefill_roce_mode_ > 0 && pf_prefill_roce_layer_[li]) {
                                         do_bg_sparse = true;
@@ -3041,11 +3186,11 @@ private:
                                                !pf_layer_active_[0] ||
                                                pf_stopping_ ||
                                                pf_cancel_.load(std::memory_order_acquire) ||
-                                               pf_job_gen_ != seen_gen;
+                                               pf_gen_.layer[li] != seen_gen;
                                     });
                                     if (pf_stopping_) return;
                                     if (!pf_layer_[0].ready || !pf_layer_[0].ok ||
-                                        pf_cancel_.load(std::memory_order_acquire) || pf_job_gen_ != seen_gen) {
+                                        pf_cancel_.load(std::memory_order_acquire) || pf_gen_.layer[li] != seen_gen) {
                                         ok = false;
                                     }
                                 }
@@ -3062,10 +3207,11 @@ private:
                                 }
                             }
                         } else {
+                            const int64_t* cur_toks4 = cur_is_c1 ? p32k_c1_toks4_.data() : batch_toks4_.data();
                             ok = prepare_local_rows_from_toks4(
-                                li, batch_toks4_.data(), cur_M, pf_buf_[li], pf_scratch_[li], pool_for(li),
+                                li, cur_toks4, cur_M, pf_buf_[li], pf_scratch_[li], pool_for(li),
                                 hits, misses, defer_commit, l1_submit_cb, l1_submit_ctx);
-                            if (li == 0) {
+                            if (li == 0 && !cur_is_c1) {
                                 {
                                     std::lock_guard<std::mutex> lk(pf_mu_);
                                     pf_l1_nvme_done_ = true;
@@ -3080,11 +3226,11 @@ private:
                                                !pf_layer_active_[0] ||
                                                pf_stopping_ ||
                                                pf_cancel_.load(std::memory_order_acquire) ||
-                                               pf_job_gen_ != seen_gen;
+                                               pf_gen_.layer[li] != seen_gen;
                                     });
                                     if (pf_stopping_) return;
                                     if (!pf_layer_[0].ready || !pf_layer_[0].ok ||
-                                        pf_cancel_.load(std::memory_order_acquire) || pf_job_gen_ != seen_gen) {
+                                        pf_cancel_.load(std::memory_order_acquire) || pf_gen_.layer[li] != seen_gen) {
                                         ok = false;
                                     }
                                 }
@@ -3120,6 +3266,9 @@ private:
                 if (li == 0) {
                     pf_l1_nvme_done_ = true;
                     pf_l1_roce_done_ = true;
+                    if (cur_is_c1) {
+                        pf_c1_l1_roce_done_ = true;
+                    }
                 }
                 if (!need_deferred_commit) {
                     pf_layer_active_[li] = false;
@@ -3150,21 +3299,27 @@ private:
         const int32_t* h_positions,
         int mc
     ) const noexcept {
-        if (pf_M_ <= 0 || mc <= 0 || !h_slot_ids || !h_positions) return false;
+        const bool use_c1 = p32k_c1_armed_ && (p32k_c1_phase_[li] == 1);
+        const int cur_M = use_c1 ? p32k_c1_M_ : pf_M_;
+        const auto& cur_slots = use_c1 ? p32k_c1_slots_ : batch_slots_;
+        const auto& cur_pos   = use_c1 ? p32k_c1_positions_ : batch_positions_;
+        const auto& cur_toks  = use_c1 ? p32k_c1_tokens_ : batch_tokens_;
+        const bool cur_has_tok = use_c1 ? p32k_c1_has_tokens_ : batch_has_tokens_;
+        if (cur_M <= 0 || mc <= 0 || !h_slot_ids || !h_positions) return false;
         const int m0 = pf_layer_[li].next_m0;
-        if (m0 < 0 || m0 + mc > pf_M_) return false;
-        if (std::memcmp(h_slot_ids, batch_slots_.data() + m0, static_cast<size_t>(mc) * sizeof(int32_t)) != 0) {
+        if (m0 < 0 || m0 + mc > cur_M) return false;
+        if (std::memcmp(h_slot_ids, cur_slots.data() + m0, static_cast<size_t>(mc) * sizeof(int32_t)) != 0) {
             return false;
         }
-        if (std::memcmp(h_positions, batch_positions_.data() + m0, static_cast<size_t>(mc) * sizeof(int32_t)) != 0) {
+        if (std::memcmp(h_positions, cur_pos.data() + m0, static_cast<size_t>(mc) * sizeof(int32_t)) != 0) {
             return false;
         }
         if (h_token_ids) {
-            if (!batch_has_tokens_) return false;
-            if (std::memcmp(h_token_ids, batch_tokens_.data() + m0, static_cast<size_t>(mc) * sizeof(int32_t)) != 0) {
+            if (!cur_has_tok) return false;
+            if (std::memcmp(h_token_ids, cur_toks.data() + m0, static_cast<size_t>(mc) * sizeof(int32_t)) != 0) {
                 return false;
             }
-        } else if (batch_has_tokens_) {
+        } else if (cur_has_tok) {
             return false;
         }
         return true;
@@ -3195,8 +3350,12 @@ private:
         // [L1 | L14] into ONE SINGLE `hypercube_gather_disjoint_bf16` call (halving RoCE round-trips
         // and cross-rank NVMe tail skew!). Prefill (M > 96) stays per-layer so L14 overlaps L2..L13.
         if (pf_thread_started_ && matches_prefetched_chunk(li, h_slot_ids, h_token_ids, h_positions, mc)) {
+            const bool use_c1 = p32k_c1_armed_ && (p32k_c1_phase_[li] == 1);
+            const int cur_M = use_c1 ? p32k_c1_M_ : pf_M_;
+            const bool cur_pp_ab = use_c1 ? true : pf_pp_ab_split_;
+            const int cur_pp_ma = use_c1 ? p32k_c1_ma_ : pf_pp_ma_;
             const int m0 = pf_layer_[li].next_m0;
-            const size_t full_elems = static_cast<size_t>(pf_M_) * ds41::runtime::kEngramFlatDim;
+            const size_t full_elems = static_cast<size_t>(cur_M) * ds41::runtime::kEngramFlatDim;
             const bool sp_quarter_active =
                 ls.is_packed4k &&
                 world_size_ == 4 &&
@@ -3204,16 +3363,16 @@ private:
                 cluster_->is_active() &&
                 cluster_->sp_prefill_enabled() &&
                 !pf_fused_decode_ &&
-                pf_M_ >= sp_min_m_;
-            const int m_sp_stride = sp_quarter_active ? ((pf_M_ + 3) / 4) : pf_M_;
+                cur_M >= sp_min_m_;
+            const int m_sp_stride = sp_quarter_active ? ((cur_M + 3) / 4) : cur_M;
             const int sp_row_off  = sp_quarter_active ? (rank_ * m_sp_stride) : 0;
             const int sp_rows     = sp_quarter_active
-                ? (pf_pp_ab_split_
-                      ? (pf_pp_ma_ / 4 +
-                         std::max(0, std::min(((pf_M_ - pf_pp_ma_) + 3) / 4,
-                                              (pf_M_ - pf_pp_ma_) - rank_ * (((pf_M_ - pf_pp_ma_) + 3) / 4))))
-                      : std::max(0, std::min(m_sp_stride, pf_M_ - sp_row_off)))
-                : pf_M_;
+                ? (cur_pp_ab
+                      ? (cur_pp_ma / 4 +
+                         std::max(0, std::min(((cur_M - cur_pp_ma) + 3) / 4,
+                                              (cur_M - cur_pp_ma) - rank_ * (((cur_M - cur_pp_ma) + 3) / 4))))
+                      : std::max(0, std::min(m_sp_stride, cur_M - sp_row_off)))
+                : cur_M;
 
             if (!pf_layer_[li].consumed) {
                 if (li == 0 && pf_fused_decode_ && !pf_layer_[1].consumed) {
@@ -3368,17 +3527,17 @@ private:
             int eff_sp_row_off = sp_row_off;
             int eff_sp_rows    = sp_rows;
             size_t sparse_buf_row_base = 0u;
-            if (sp_quarter_active && pf_pp_ab_split_) {
-                const int ma_sp = pf_pp_ma_ / 4;
-                const int mb    = pf_M_ - pf_pp_ma_;
+            if (sp_quarter_active && cur_pp_ab) {
+                const int ma_sp = cur_pp_ma / 4;
+                const int mb    = cur_M - cur_pp_ma;
                 const int mb_sp_stride = (mb + 3) / 4;
                 const int mb_sp = std::max(0, std::min(mb_sp_stride, mb - rank_ * mb_sp_stride));
-                if (m0 + mc <= pf_pp_ma_) {
+                if (m0 + mc <= cur_pp_ma) {
                     eff_sp_row_off = rank_ * ma_sp;
                     eff_sp_rows    = ma_sp;
                     sparse_buf_row_base = 0u;
-                } else if (m0 >= pf_pp_ma_) {
-                    eff_sp_row_off = pf_pp_ma_ + rank_ * mb_sp_stride;
+                } else if (m0 >= cur_pp_ma) {
+                    eff_sp_row_off = cur_pp_ma + rank_ * mb_sp_stride;
                     eff_sp_rows    = mb_sp;
                     sparse_buf_row_base = static_cast<size_t>(ma_sp);
                 }
@@ -3503,10 +3662,30 @@ private:
             }
             pf_layer_[li].next_m0 = m0 + mc;
 
+            // Streamed 2x16K Paired Engram: as soon as Chunk 0 finishes B1 H2D on layer `li`,
+            // immediately relaunch layer `li`'s worker for Chunk 1 into the SAME 4096-row slab!
+            if (p32k_c1_armed_ && p32k_c1_phase_[li] == 0 && pf_layer_[li].next_m0 == pf_M_) {
+                {
+                    std::unique_lock<std::mutex> lk(pf_mu_);
+                    pf_cv_.wait(lk, [&]() { return !pf_layer_active_[li] || pf_stopping_; });
+                    if (!pf_stopping_) {
+                        p32k_c1_phase_[li] = 1;
+                        pf_layer_[li] = PrefetchLayerState{};
+                        pf_layer_active_[li] = true;
+                        // P0-5: Single strictly monotonic allocator prevents collision with next joint publication!
+                        (void)pf_gen_.publish_layer(li);
+                    }
+                }
+                pf_cv_.notify_all();
+                return ds41::runtime::EngramFetchStatus::READY;
+            }
+
             // Pass 18B: Multi-Chunk Engram Lookahead Prefetch (32K-128K)!
-            // Once Chunk `c` finishes Layer 14 H2D (`li == 1 && next_m0 == pf_M_`), kick off Chunk `c+1`'s
-            // L1 & L14 NVMe prefetch asynchronously while GPU executes L15..L39 (~250-500 ms)!
-            if (li == 1 && pf_layer_[1].next_m0 == pf_M_ && la_armed_ && !la_launched_ && la_M_ > 0) {
+            // Once final chunk of this step finishes Layer 14 H2D, kick off next chunk's L1+L14 NVMe!
+            if (li == 1 && pf_layer_[1].next_m0 == cur_M &&
+                (!p32k_c1_armed_ || p32k_c1_phase_[1] == 1) &&
+                la_armed_ && !la_launched_ && la_M_ > 0) {
+                p32k_c1_armed_ = false;
                 launch_armed_lookahead_now();
             }
             return ds41::runtime::EngramFetchStatus::READY;
@@ -3689,7 +3868,11 @@ private:
                 pf_layer_active_[li] = true;
             }
             pf_cancel_.store(false, std::memory_order_release);
-            ++pf_job_gen_;
+            p32k_c1_armed_ = false;
+            p32k_c1_phase_ = {{0, 0}};
+            pf_paired_c1_active_ = false;
+            pf_c1_l1_roce_done_ = false;
+            (void)pf_gen_.publish_both();
         }
         la_launched_ = true;
         pf_cv_.notify_all();
@@ -3799,10 +3982,22 @@ private:
     bool pf_fused_decode_ = false;
     bool pf_fused_alloc_ok_ = false;
     std::atomic<bool> pf_cancel_{false};
-    uint64_t pf_job_gen_ = 0u;
+    ds41::paired_32k::MonotonicLayerGen pf_gen_{};
     int pf_M_ = 0;
     bool pf_pp_ab_split_ = false;
     int pf_pp_ma_ = 0;
+    // Streamed 2x16K Paired Engram Chunk 1 metadata snapshot (<= 0.69 MiB; 0 extra pinned slab bytes!).
+    bool p32k_c1_armed_ = false;
+    bool pf_paired_c1_active_ = false;
+    bool pf_c1_l1_roce_done_ = false;
+    std::array<int, 2> p32k_c1_phase_{{0, 0}};
+    int p32k_c1_M_ = 0;
+    int p32k_c1_ma_ = 0;
+    bool p32k_c1_has_tokens_ = false;
+    std::vector<int32_t> p32k_c1_slots_;
+    std::vector<int32_t> p32k_c1_tokens_;
+    std::vector<int32_t> p32k_c1_positions_;
+    std::vector<int64_t> p32k_c1_toks4_;
     enum class PfJobMode { Batch = 0, DraftIncremental = 1 };
     PfJobMode pf_mode_ = PfJobMode::Batch;
     std::atomic<bool> draft_pf_stop_{false};

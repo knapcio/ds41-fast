@@ -26,10 +26,13 @@
 #define main p24b_ced_tail_main
 #include "test_p24b_ced_tail_gpu.cu"
 #undef main
+#include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "prefill_mock_agreement.hpp"
 
+#include <chrono>
 #include <map>
+#include <memory>
 #include <random>
 
 namespace {
@@ -127,22 +130,29 @@ struct Rig {
     std::array<ds41::runtime::Ds41Tp4Runtime, 4> rts;
     std::array<uint32_t*, 4> d_gram{};
     int chunk_start = 0, chunk_rows = 0;
+    bool paired_engram_mode = false;
     const bool sparse = std::getenv("MINV_GLP") ||
                         (std::getenv("DS41_PREFILL_PINGPONG") && std::atoi(std::getenv("DS41_PREFILL_PINGPONG")) == 0);
 
     explicit Rig(int kv_tokens) {
+        const bool tr = (std::getenv("MINV_TRACE") && std::atoi(std::getenv("MINV_TRACE")) != 0);
+        auto trace = [&](const char* s) { if (tr) { std::fprintf(stderr, "[minv-trace] %s\n", s); std::fflush(stderr); } };
         constexpr int total = 16384;
         const char* dir = std::getenv("MINV_PACK");
         if (dir) {
+            trace("load_pack");
             for (int r = 0; r < 4; ++r) {
                 std::string err;
                 CHECK_TRUE(packs[r].load_file(std::string(dir) + "/rank" + std::to_string(r) + ".ds41"), "load pack");
                 CHECK_TRUE(ws[r].bind_from_pack(packs[r], r, 4, true, &err), err.c_str());
             }
         } else {
+            trace("build_sharded_tp4_models");
             build_sharded_tp4_models(arena, ws);
+            trace("synthetic_ranges");
             synthetic_ranges();
         }
+        trace("comm_init");
         comm.init();
         ds41::runtime::ForwardConfig cfg{};
         cfg.max_slots = g_rig_slots;
@@ -175,22 +185,88 @@ struct Rig {
                 std::vector<uint32_t> g(M);
                 for (int m = 0; m < M; ++m) g[m] = gram4(pos[m]);
                 CHECK_CUDA(cudaStreamSynchronize(st));
-                // Like the sparse store: a rank only holds its own quarter, the rest is zero.
-                // Modelled for single-batch prefill (MINV_GLP or DS41_PREFILL_PINGPONG=0).
-                if (sparse && chunk_rows > 1024) {
-                    const int stride = (chunk_rows + 3) / 4;
-                    for (int m = 0; m < M; ++m)
-                        if ((pos[m] - chunk_start) / stride != r) g[m] = 0u;
+                // Like the sparse store: a rank only holds its own SP quarter, the rest is zero.
+                // P1-3: Use production `ds41::pingpong::select_pingpong_mode` (asymmetric 9344+7040 on 16K!)
+                // for single-batch, 2-way ping-pong (A/B), and paired-32K (A1/B1/A2/B2).
+                if (sparse && (paired_engram_mode || chunk_rows > 1024)) {
+                    auto select_pp_split = [&](int total_m) {
+                        ds41::pingpong::PingPongConfig pp_cfg = ds41::pingpong::PingPongConfig::from_env();
+                        pp_cfg.total_tokens = total_m;
+                        pp_cfg.world_size = 4;
+                        pp_cfg.sp_active = true;
+                        pp_cfg.worst_rank_free_mib = 65536ULL;
+                        pp_cfg.preallocated_scratch_mb = 256;
+                        if (const char* e_min = std::getenv("DS41_PREFILL_PINGPONG_MIN_M")) {
+                            if (e_min[0] != '\0') {
+                                const int v = std::max(64, std::atoi(e_min));
+                                pp_cfg.min_pingpong_tokens = v;
+                                pp_cfg.auto_min_pingpong_tokens = v;
+                            }
+                        } else if (pp_cfg.requested_mode == ds41::pingpong::PingPongMode::kAuto) {
+                            pp_cfg.min_pingpong_tokens = ds41::pingpong::kMinPingPongChunkTokens;
+                            pp_cfg.auto_min_pingpong_tokens = ds41::pingpong::kAutoPingPongMinTokens;
+                        }
+                        const auto sel = ds41::pingpong::select_pingpong_mode(pp_cfg);
+                        return sel.split.valid
+                            ? sel.split
+                            : ds41::pingpong::compute_microbatch_split(total_m, true, rts[r].pingpong_min_rows());
+                    };
+                    const char* pp_env = std::getenv("DS41_PREFILL_PINGPONG");
+                    const bool pp_disabled = (pp_env && std::atoi(pp_env) == 0);
+                    const bool pp_active = !pp_disabled && (!std::getenv("MINV_GLP") || ds41::glp::glp_pingpong_switch_snapshot());
+                    if (paired_engram_mode) {
+                        const int m1 = 16384;
+                        const int m2 = chunk_rows - m1;
+                        const auto sp1 = select_pp_split(m1);
+                        const auto sp2 = select_pp_split(m2);
+                        for (int m = 0; m < M; ++m) {
+                            const int rel = pos[m] - chunk_start;
+                            int loc = 0, half_len = 1;
+                            if (rel < sp1.a_tokens)            { loc = rel;                     half_len = sp1.a_tokens; }
+                            else if (rel < m1)                 { loc = rel - sp1.a_tokens;      half_len = sp1.b_tokens; }
+                            else if (rel < m1 + sp2.a_tokens)  { loc = rel - m1;                half_len = sp2.a_tokens; }
+                            else                               { loc = rel - m1 - sp2.a_tokens; half_len = sp2.b_tokens; }
+                            if (loc / ((half_len + 3) / 4) != r) g[m] = 0u;
+                        }
+                    } else if (pp_active && chunk_rows >= rts[r].pingpong_min_rows()) {
+                        const auto sp = select_pp_split(chunk_rows);
+                        for (int m = 0; m < M; ++m) {
+                            const int rel = pos[m] - chunk_start;
+                            const int loc = (rel < sp.a_tokens) ? rel : (rel - sp.a_tokens);
+                            const int half_len = (rel < sp.a_tokens) ? sp.a_tokens : sp.b_tokens;
+                            if (loc / ((half_len + 3) / 4) != r) g[m] = 0u;
+                        }
+                    } else {
+                        const int stride = (chunk_rows + 3) / 4;
+                        for (int m = 0; m < M; ++m)
+                            if ((pos[m] - chunk_start) / stride != r) g[m] = 0u;
+                    }
                 }
                 CHECK_CUDA(cudaMemcpy(d_gram[r], g.data(), size_t(M) * 4, cudaMemcpyHostToDevice));
                 fill_engram_rows_k<<<256, 256, 0, st>>>(dst, d_gram[r], M);
                 CHECK_CUDA(cudaStreamSynchronize(st));
                 return ds41::runtime::EngramFetchStatus::READY;
             };
+            trace("rts_init_rank");
             std::string err;
             CHECK_TRUE(rts[r].init(&ws[r], cfg, h, eng, &err), err.c_str());
             if (std::getenv("MINV_GLP")) CHECK_TRUE(rts[r].set_glp(random_glp(), &err), err.c_str());
         }
+        trace("prewarm_and_paired_init");
+        {
+            std::array<std::thread, 4> wth;
+            for (int r = 0; r < 4; ++r) {
+                wth[r] = std::thread([&, r]() {
+                    std::string perr;
+                    CHECK_TRUE(rts[r].prewarm_prefill_cluster_agreed(&perr), perr.c_str());
+                    if (ds41::paired_32k::env_paired_32k_enabled()) {
+                        CHECK_TRUE(rts[r].init_paired_32k_cluster_agreed(&perr), perr.c_str());
+                    }
+                });
+            }
+            for (auto& t : wth) t.join();
+        }
+        trace("rig_ready");
     }
 
 
@@ -225,6 +301,16 @@ struct Rig {
         fill_bf16_k<<<64, 256>>>(q, ds41::kHiddenSize, 93u, 0.5f);
         fill_bf16_k<<<64, 256>>>(k, ds41::kHiddenSize, 94u, 0.5f);
         for (int r = 0; r < 4; ++r) {
+            // Bind real sm_121a W1/W3/W2 TMA descriptors via Ds41ModelWeights (compiled once in ds41_tp4_runtime.o).
+            auto exp_tma = ws[r].layer(0).experts;
+            CHECK_TRUE(ws[r].build_manual_expert_tma_tables(exp_tma, ds41::kHiddenSize),
+                       "build_manual_expert_tma_tables");
+            CHECK_TRUE(exp_tma.tma_w1w3_valid, "synthetic tma_w1w3_valid");
+            for (int L = 0; L < ds41::kNumLayers; ++L) {
+                auto lw = ws[r].layer(L);
+                lw.experts = exp_tma;
+                ws[r].set_manual_layer(L, lw);
+            }
             for (int L : ds41::kEngramLayers) {
                 auto lw = ws[r].layer(L);
                 lw.engram.q_weight = {q, ds41::pack::DTYPE_BF16, ds41::kHiddenSize, 1};
@@ -238,7 +324,10 @@ struct Rig {
 
 struct EndState {
     std::array<std::vector<uint16_t>, 4> ring; // [layers, 128, 512]
-    std::array<std::array<std::vector<uint8_t>, ds41::kNumKvSources>, 4> comp; // FP4 entries, then index pages
+    std::array<std::array<std::vector<uint8_t>, ds41::kNumKvSources>, 4> comp;  // FP4 KV entries
+    std::array<std::array<std::vector<uint8_t>, ds41::kNumKvSources>, 4> idx_k; // Packed/BF16 index keys
+    std::array<std::vector<float>, 4> last_logits; // Full last-row local vocab logits
+    std::vector<std::array<ds41::runtime::PrefillDiag, 4>> chunk_diags;
     std::array<double, 4> score{};
     std::array<int32_t, 4> tok{};
 };
@@ -254,14 +343,19 @@ bool same_entry(const uint8_t* a, const uint8_t* b, bool* bytes_equal) {
 }
 
 // Prefill prompts ending at ends[0] < ends[1] < ... in one slot, each with its own CED trapezoid.
-EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
+EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bool use_paired_32k = false,
+                   double* elapsed_ms_out = nullptr) {
     constexpr int C = 16384;
     EndState es;
     for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(0), "reset_slot");
     rig.comm.reset_counters();
     for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(1), "reset_slot");
     for (auto& rt : rig.rts) for (int s : {0, 1}) rt.clear_slot_state_fault(s);
+    for (auto& rt : rig.rts) rt.reset_paired_32k_diag();
+    const auto t_start = std::chrono::steady_clock::now();
     int at = 0, slot = 0, prompt_end = 0;
+    const int v_local = rig.ws[0].head_weight().rows;
+    for (int r = 0; r < 4; ++r) es.last_logits[r].assign(size_t(v_local), 0.0f);
     for (const int P : ends) {
         if (P < 0) {
             const int keep = prompt_end / 128 * 128;
@@ -278,8 +372,54 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
         while (at < P) {
             // The first chunk of a resume ends on a cold chunk boundary (plan_cone).
             const int M = std::min(slot == 1 ? C - at % C : C, P - at);
+            const int rem = P - at;
+            const bool do_pair = use_paired_32k && (slot == 0) && (at % C == 0) &&
+                                 (M == C) && (rem >= C + ds41::paired_32k::kMinSecondChunkTokens);
+            if (do_pair) {
+                const int M2 = std::min(C, rem - C);
+                const int M_pair = C + M2;
+                rig.chunk_start = at;
+                rig.chunk_rows = M_pair;
+                rig.paired_engram_mode = true;
+                std::vector<int32_t> s(M_pair, slot), tok(M_pair), pos(M_pair);
+                for (int i = 0; i < M_pair; ++i) { pos[i] = at + i; tok[i] = token_at(at + i); }
+                std::array<std::thread, 4> th;
+                for (int r = 0; r < 4; ++r) th[r] = std::thread([&, r]() {
+                    ds41::runtime::ForwardOutput fo{};
+                    fo.lm_head_last_row_only = true;
+                    fo.skip_lm_head = at + M_pair < P;
+                    if (!fo.skip_lm_head) {
+                        fo.h_local_logits_out  = es.last_logits[r].data();
+                        fo.h_local_logits_rows = 1;
+                    }
+                    std::string err;
+                    CHECK_TRUE(rig.rts[r].forward_tokens_paired_32k(
+                                   s.data(), tok.data(), pos.data(), C, M2, nullptr, &fo,
+                                   &err, static_cast<uint32_t>(P)), err.c_str());
+                    if (at + M_pair == P) {
+                        es.score[r] = fo.sampled[M2 - 1].best_score;
+                        es.tok[r]   = fo.sampled[M2 - 1].token_id;
+                    }
+                });
+                for (auto& t : th) t.join();
+                rig.paired_engram_mode = false;
+                char b[96];
+                const auto& pd = rig.rts[0].paired_32k_diag();
+                std::snprintf(b, sizeof(b), " [%d+%d+%d p32k inv=%llu w13=%llu w2=%u/%u l20=%u fb=%s]",
+                              at, C, M2,
+                              static_cast<unsigned long long>(pd.paired_invocations),
+                              static_cast<unsigned long long>(pd.joint_w1w3_passes),
+                              static_cast<unsigned>(pd.last_w2_variant_c0),
+                              static_cast<unsigned>(pd.last_w2_variant_c1),
+                              static_cast<unsigned>(pd.last_l20_disp),
+                              pd.last_fallback_reason);
+                *diag += b;
+                at += M_pair;
+                continue;
+            }
             rig.chunk_start = at;
             rig.chunk_rows = M;
+            rig.paired_engram_mode = false;
             std::vector<int32_t> s(M, slot), tok(M), pos(M);
             for (int i = 0; i < M; ++i) { pos[i] = at + i; tok[i] = token_at(at + i); }
             std::array<std::thread, 4> th;
@@ -287,15 +427,24 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
                 ds41::runtime::ForwardOutput fo{};
                 fo.lm_head_last_row_only = true;
                 fo.skip_lm_head = at + M < P;
+                if (!fo.skip_lm_head && rig.ws[r].head_weight().valid()) {
+                    fo.h_local_logits_out  = es.last_logits[r].data();
+                    fo.h_local_logits_rows = 1;
+                }
                 std::string err;
                 CHECK_TRUE(rig.rts[r].forward_tokens(s.data(), tok.data(), pos.data(), M, nullptr, &fo, nullptr,
                                                      nullptr, &err, static_cast<uint32_t>(P)), err.c_str());
                 if (at + M == P) { es.score[r] = fo.sampled[M - 1].best_score; es.tok[r] = fo.sampled[M - 1].token_id; }
             });
             for (auto& t : th) t.join();
-            char b[64];
-            const auto& d = rig.rts[0].last_prefill_diag();
-            std::snprintf(b, sizeof(b), " [%d+%d mode=%d]", at, M, d.pp_mode);
+            std::array<ds41::runtime::PrefillDiag, 4> cdiag{};
+            for (int r = 0; r < 4; ++r) cdiag[r] = rig.rts[r].last_prefill_diag();
+            es.chunk_diags.push_back(cdiag);
+            char b[96];
+            const auto& d = cdiag[0];
+            std::snprintf(b, sizeof(b), " [%d+%d mode=%d ma=%d mb=%d cq=%d swab=%d hrq=%d bf16=%d]",
+                          at, M, d.pp_mode, d.ma, d.mb, d.cqsp64_layers,
+                          d.swa_boundary_ag_calls, d.cqsp64_halfregq_calls, d.cqsp64_swa_bf16_calls);
             *diag += b;
             at += M;
         }
@@ -306,6 +455,10 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
             CHECK_TRUE(rt.checkpoint_slot_state(slot, snap, &err), err.c_str());
             CHECK_TRUE(rt.restore_slot_state(slot, snap, &err), err.c_str());
         }
+    }
+    if (elapsed_ms_out) {
+        *elapsed_ms_out = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_start).count();
     }
     for (int r = 0; r < 4; ++r) {
         CHECK_TRUE(!rig.rts[r].slot_state_faulted(slot), "healthy prefill marked as a numerical fault");
@@ -322,27 +475,223 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag) {
             c.assign(size_t(pages) * page, 0);
             for (int p = 0; p < pages; ++p) {
                 const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
+                const size_t valid_n = std::min<size_t>(64, n - p * 64);
                 CHECK_CUDA(cudaMemcpy(c.data() + p * page, kv.d_comp_kv_fp4_pool() + at_page * page,
-                                      std::min<size_t>(64, n - p * 64) * 288u, cudaMemcpyDeviceToHost));
+                                      valid_n * 288u, cudaMemcpyDeviceToHost));
+            }
+            const bool packed_idx = (kv.d_idx_k_packed_pool() != nullptr);
+            auto& ik = es.idx_k[r][src];
+            if (packed_idx) {
+                constexpr size_t pg_bytes = sizeof(ds41::longctx::PackedIndexPage);
+                ik.assign(size_t(pages) * pg_bytes, 0);
+                for (int p = 0; p < pages; ++p) {
+                    const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
+                    ds41::longctx::PackedIndexPage pg{};
+                    CHECK_CUDA(cudaMemcpy(&pg, kv.d_idx_k_packed_pool() + at_page, pg_bytes, cudaMemcpyDeviceToHost));
+                    const int valid = std::min(64, n - p * 64);
+                    // Zero uninitialized tail rows in both SoA arrays (values[valid..63] and scales[valid..63]).
+                    if (valid < 64) {
+                        std::memset(&pg.values[valid][0], 0, size_t(64 - valid) * sizeof(pg.values[0]));
+                        std::memset(&pg.scales[valid][0], 0, size_t(64 - valid) * sizeof(pg.scales[0]));
+                    }
+                    std::memcpy(ik.data() + size_t(p) * pg_bytes, &pg, pg_bytes);
+                }
+            } else if (kv.d_idx_k_pool() != nullptr) {
+                constexpr size_t idx_row_bytes = 128u * 2u;
+                constexpr size_t idx_page_bytes = 64u * idx_row_bytes;
+                ik.assign(size_t(pages) * idx_page_bytes, 0);
+                const uint8_t* idx_src = reinterpret_cast<const uint8_t*>(kv.d_idx_k_pool());
+                for (int p = 0; p < pages; ++p) {
+                    const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
+                    CHECK_CUDA(cudaMemcpy(ik.data() + size_t(p) * idx_page_bytes, idx_src + at_page * idx_page_bytes,
+                                          std::min<size_t>(64, n - p * 64) * idx_row_bytes, cudaMemcpyDeviceToHost));
+                }
             }
         }
     }
     return es;
 }
 
+#if !defined(MINV_RIG_ONLY) && defined(DS41_TEST_HOOKS)
+// Strict 0-byte OFF vs ON comparison for DS41_PREFILL_SWA_BOUNDARY_AG under identical
+// ping-pong geometry: asserts exact activation counts on every chunk & rank, HalfRegQ &
+// BF16-reuse activation when configured, and strict memcmp==0 on SWA rings, compressed
+// FP4 KV, packed index-key pool, full rank-local logits, sampled token & bitwise score!
+int compare_swa_boundary_off_vs_on(Rig& rig, const std::vector<int>& ends) {
+    std::string d_off, d_on;
+    for (auto& rt : rig.rts) rt.set_swa_boundary_ag_enabled(false);
+    const EndState off = run_turns(rig, ends, &d_off, false);
+    for (auto& rt : rig.rts) rt.set_swa_boundary_ag_enabled(true);
+    const EndState on  = run_turns(rig, ends, &d_on,  false);
+    for (auto& rt : rig.rts) rt.set_swa_boundary_ag_enabled(ds41::prefill_swa_boundary::env_enabled());
+
+    std::printf("SWAB_OFF%s\nSWAB_ON %s\n", d_off.c_str(), d_on.c_str());
+
+    CHECK_TRUE(off.chunk_diags.size() == on.chunk_diags.size(), "chunk count mismatch OFF vs ON");
+    const bool expect_halfregq = ds41::prefill_cqsp64::env_cqsp64_all_chunks() &&
+                                 ds41::prefill_cqsp64::env_prefill_cqsp64_qtiled_mode() > 0;
+    const bool expect_bf16_swa = expect_halfregq && ds41::prefill_cqsp64::env_cqsp64_swa_bf16_reuse();
+
+    int total_eligible_chunks = 0;
+    for (size_t ci = 0; ci < off.chunk_diags.size(); ++ci) {
+        for (int r = 0; r < 4; ++r) {
+            const auto& a = off.chunk_diags[ci][r];
+            const auto& b = on.chunk_diags[ci][r];
+            CHECK_TRUE(a.pp_mode == b.pp_mode && a.ma == b.ma && a.mb == b.mb &&
+                       a.cqsp64_layers == b.cqsp64_layers,
+                       "OFF vs ON ping-pong geometry or CQSP-64 layer count diverged!");
+            CHECK_TRUE(a.swa_boundary_ag_calls == 0, "OFF control must have 0 swa_boundary_ag_calls!");
+            if (b.pp_mode != 0 && b.cqsp64_layers > 0) {
+                const size_t cap = static_cast<size_t>((std::max(b.ma, b.mb) + 3) & ~3) * 2352u;
+                const bool ea = ds41::prefill_swa_boundary::plan_microbatch(true, true, true, 4, b.ma, cap).valid;
+                const bool eb = ds41::prefill_swa_boundary::plan_microbatch(true, true, true, 4, b.mb, cap).valid;
+                const int exp_calls = (int(ea) + int(eb)) * b.cqsp64_layers;
+                if (b.swa_boundary_ag_calls != exp_calls) {
+                    std::fprintf(stderr,
+                        "[FAIL] chunk=%zu rank=%d ma=%d mb=%d cqsp64=%d: swa_boundary_ag_calls=%d != expected=%d\n",
+                        ci, r, b.ma, b.mb, b.cqsp64_layers, b.swa_boundary_ag_calls, exp_calls);
+                    return 1;
+                }
+                if (exp_calls > 0 && r == 0) ++total_eligible_chunks;
+                if (expect_halfregq && b.ma > 1024 && b.mb > 1024) {
+                    CHECK_TRUE(b.cqsp64_halfregq_calls == 2 * b.cqsp64_layers,
+                               "ALL_CHUNKS=1 expected HalfRegQ on all CQSP-64 microbatches (check CQSP-64 prewarm!)");
+                }
+                if (expect_bf16_swa && b.pp_mode != 2 && b.ma > 1024 && b.mb > 1024) {
+                    CHECK_TRUE(b.cqsp64_swa_bf16_calls == 2 * b.cqsp64_layers,
+                               "SWA_BF16_REUSE=1 expected prepare_swa_bf16 on all CQSP-64 microbatches!");
+                }
+            }
+        }
+    }
+    CHECK_TRUE(total_eligible_chunks > 0, "expected at least one eligible CQSP-64 ping-pong chunk in swab: test!");
+
+    size_t ring_diffs = 0, comp_byte_diffs = 0, idx_byte_diffs = 0, logit_byte_diffs = 0;
+    for (int r = 0; r < 4; ++r) {
+        CHECK_TRUE(off.ring[r].size() == on.ring[r].size(), "ring size");
+        for (size_t i = 0; i < off.ring[r].size(); ++i) ring_diffs += (off.ring[r][i] != on.ring[r][i]);
+        for (int src = 0; src < ds41::kNumKvSources; ++src) {
+            CHECK_TRUE(off.comp[r][src].size() == on.comp[r][src].size(), "comp size");
+            for (size_t i = 0; i < off.comp[r][src].size(); ++i)
+                comp_byte_diffs += (off.comp[r][src][i] != on.comp[r][src][i]);
+            CHECK_TRUE(off.idx_k[r][src].size() == on.idx_k[r][src].size(), "idx_k size");
+            for (size_t i = 0; i < off.idx_k[r][src].size(); ++i)
+                idx_byte_diffs += (off.idx_k[r][src][i] != on.idx_k[r][src][i]);
+        }
+        CHECK_TRUE(!off.last_logits[r].empty() && off.last_logits[r].size() == on.last_logits[r].size(), "full logits captured");
+        const auto* la = reinterpret_cast<const uint8_t*>(off.last_logits[r].data());
+        const auto* lb = reinterpret_cast<const uint8_t*>(on.last_logits[r].data());
+        for (size_t i = 0; i < off.last_logits[r].size() * sizeof(float); ++i)
+            logit_byte_diffs += (la[i] != lb[i]);
+    }
+    const bool score_bits_eq = (std::memcmp(off.score.data(), on.score.data(), sizeof(off.score)) == 0);
+    const bool head = score_bits_eq && (off.tok == on.tok);
+    const bool exact = (ring_diffs == 0 && comp_byte_diffs == 0 && idx_byte_diffs == 0 &&
+                        logit_byte_diffs == 0 && head);
+    std::printf("swab OFF vs ON %s token %d/%d score %.17g/%.17g strict_bytes(ring=%zu comp=%zu idxk=%zu logits=%zu) chunks=%d\n",
+                exact ? "EXACT" : "DIFF", off.tok[0], on.tok[0], off.score[0], on.score[0],
+                ring_diffs, comp_byte_diffs, idx_byte_diffs, logit_byte_diffs, total_eligible_chunks);
+    std::fflush(stdout);
+    return exact ? 0 : 1;
+}
+#endif
+
 int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode) {
     std::string d0, d1, d2;
+    const bool use_p32k = (turns_mode != nullptr && std::strcmp(turns_mode, "p32k") == 0);
+    double ms_cold = 0.0, ms_got = 0.0;
     static std::map<int, EndState> colds;
     const bool repeat = colds.empty(); // check once that the cold run repeats
-    if (!colds.count(ends.back())) colds[ends.back()] = run_turns(rig, {ends.back()}, &d0);
+    if (!colds.count(ends.back())) colds[ends.back()] = run_turns(rig, {ends.back()}, &d0, false, &ms_cold);
     const EndState& cold = colds[ends.back()];
-    const EndState again = repeat ? run_turns(rig, {ends.back()}, &d1) : cold;
+    const EndState again = repeat ? run_turns(rig, {ends.back()}, &d1, false, &ms_cold) : cold;
     const char* env = std::getenv("DS41_PREFILL_PINGPONG");
     const std::string saved = env ? env : "";
-    if (turns_mode) setenv("DS41_PREFILL_PINGPONG", turns_mode, 1);
-    const EndState got = run_turns(rig, ends, &d2);
-    if (turns_mode) setenv("DS41_PREFILL_PINGPONG", saved.c_str(), 1);
+    if (turns_mode && !use_p32k) setenv("DS41_PREFILL_PINGPONG", turns_mode, 1);
+    const EndState got = run_turns(rig, ends, &d2, use_p32k, &ms_got);
+    if (turns_mode && !use_p32k) setenv("DS41_PREFILL_PINGPONG", saved.c_str(), 1);
     std::printf("%s%sTURNS%s\n", d0.empty() ? "" : "COLD", d0.empty() ? "" : (d0 + "\n").c_str(), d2.c_str());
+    if (use_p32k) {
+        // P1-3: Assert exact paired invocations, joint 32K W1/W3 passes, W2 variant, and L20 disposition on EVERY rank!
+        uint64_t expect_inv = 0;
+        int last_pair_end = 0;
+        int last_pair_p = 0;
+        {
+            int cur = 0;
+            for (const int P : ends) {
+                if (P < 0) break; // prefix resume switches to slot 1 where paired-32K is disabled
+                while (cur < P) {
+                    const int rem = P - cur;
+                    if (cur % 16384 == 0 && rem >= 16384 + ds41::paired_32k::kMinSecondChunkTokens) {
+                        ++expect_inv;
+                        cur += 16384 + std::min(16384, rem - 16384);
+                        last_pair_end = cur;
+                        last_pair_p = P;
+                    } else {
+                        cur += std::min(16384, rem);
+                    }
+                }
+            }
+        }
+        const uint64_t expect_w13 = expect_inv * static_cast<uint64_t>(ds41::kNumEncoderLayers);
+        auto env_bool_def = [](const char* name, bool def) {
+            const char* v = std::getenv(name);
+            return (!v || v[0] == '\0') ? def : (std::atoi(v) != 0);
+        };
+        const bool dmr_tx_on   = env_bool_def("DS41_W2_DIRECT_MR_TX", true);
+        const bool resw2_on    = env_bool_def("DS41_W2_P42A_RESW2", false);
+        const bool p24a_on     = env_bool_def("DS41_W2_P24A", true);
+        const bool ced_exact   = env_bool_def("DS41_CED_EXACT_TRIM", true);
+        const int c1_win_tail  = ced_exact
+            ? ds41::runtime::ced_exact_win_tail_for_layer(20)
+            : ds41::runtime::ced_keep_tail_for_layer(20);
+        const bool last_pair_handoff =
+            (last_pair_end == last_pair_p) || ((last_pair_p - last_pair_end) < c1_win_tail);
+        // Run 130 directive: Paired-32K ALWAYS forces stock Split W2 (even if DS41_W2_P24A_DUAL_MB=1!).
+        const ds41::paired_32k::W2Variant expect_w2 =
+            !dmr_tx_on ? ds41::paired_32k::W2Variant::kStagedRs
+            : (resw2_on ? ds41::paired_32k::W2Variant::kResW2
+            : (p24a_on ? ds41::paired_32k::W2Variant::kSplitP24aDmr
+                       : ds41::paired_32k::W2Variant::kSplitP16bDmr));
+        const ds41::paired_32k::L20Disposition expect_l20 =
+            (expect_inv == 0) ? ds41::paired_32k::L20Disposition::kNone
+            : (last_pair_handoff ? ds41::paired_32k::L20Disposition::kChunk1Handoff
+                                 : ds41::paired_32k::L20Disposition::kBothEarlyExit);
+
+        for (int r = 0; r < 4; ++r) {
+            const auto& pd = rig.rts[r].paired_32k_diag();
+            const bool counts_ok =
+                (pd.paired_invocations == expect_inv) &&
+                (pd.joint_w1w3_passes == expect_w13) &&
+                (pd.fallback_invocations == 0ULL);
+            const bool w2_ok = (expect_inv == 0) ||
+                (pd.last_w2_variant_c0 == expect_w2 && pd.last_w2_variant_c1 == expect_w2);
+            const bool l20_ok = (pd.last_l20_disp == expect_l20);
+            if (!counts_ok || !w2_ok || !l20_ok) {
+                std::fprintf(stderr,
+                    "FAIL P1-3 rank=%d P=%d: inv=%llu/%llu w13=%llu/%llu fb=%llu(%s) w2=%u/%u(expect %u) l20=%u(expect %u)\n",
+                    r, ends.back(),
+                    static_cast<unsigned long long>(pd.paired_invocations),
+                    static_cast<unsigned long long>(expect_inv),
+                    static_cast<unsigned long long>(pd.joint_w1w3_passes),
+                    static_cast<unsigned long long>(expect_w13),
+                    static_cast<unsigned long long>(pd.fallback_invocations),
+                    pd.last_fallback_reason,
+                    static_cast<unsigned>(pd.last_w2_variant_c0),
+                    static_cast<unsigned>(pd.last_w2_variant_c1),
+                    static_cast<unsigned>(expect_w2),
+                    static_cast<unsigned>(pd.last_l20_disp),
+                    static_cast<unsigned>(expect_l20));
+                CHECK_TRUE(false, "paired-32K counter/W2/L20 mismatch");
+            }
+        }
+        std::printf("TIMING P=%d stock_16k_ms=%.2f paired_32k_ms=%.2f delta_ms=%.2f paired_inv=%llu joint_w1w3=%llu w2=%u l20=%u\n",
+                    ends.back(), ms_cold, ms_got, ms_got - ms_cold,
+                    static_cast<unsigned long long>(expect_inv),
+                    static_cast<unsigned long long>(expect_w13),
+                    static_cast<unsigned>(rig.rts[0].paired_32k_diag().last_w2_variant_c0),
+                    static_cast<unsigned>(rig.rts[0].paired_32k_diag().last_l20_disp));
+    }
     int bad = 0;
     for (int pass = repeat ? 0 : 1; pass < 2; ++pass) {
         const EndState& x = pass ? got : again;
@@ -363,7 +712,9 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
                 for (size_t e = 0; e * 288 < a.size(); ++e)
                 {
                     bool bytes = true;
-                    if (!same_entry(&a[e * 288], &b[e * 288], &bytes)) {
+                    const bool ok_entry = same_entry(&a[e * 288], &b[e * 288], &bytes);
+                    // P1-3: Paired-32K requires strict byte-exact equality (even signed zero!).
+                    if (!ok_entry || (use_p32k && !bytes)) {
                         if (n++ == 0) first = int(e);
                         if (r == 0 && where.size() < 160) {
                             int nibbles = 0, scales = 0;
@@ -378,8 +729,34 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
             if (n) std::printf("  source %d: %d entries over 4 ranks, rank 0 (values, scales):%s\n", src, n, where.c_str());
             if (zeros) std::printf("  source %d: %d entries differ only in the sign of zero\n", src, zeros);
             if (n) layers += " comp" + std::to_string(src) + ":" + std::to_string(n) + "@" + std::to_string(first);
+
+            // P1-3: Compare compressed index-key pool bytes verbatim across all 4 ranks!
+            size_t idx_byte_diffs = 0;
+            for (int r = 0; r < 4; ++r) {
+                const auto &ia = cold.idx_k[r][src], &ib = x.idx_k[r][src];
+                CHECK_TRUE(ia.size() == ib.size(), "idx_k length");
+                for (size_t bi = 0; bi < ia.size(); ++bi) idx_byte_diffs += (ia[bi] != ib[bi]);
+            }
+            if (idx_byte_diffs) layers += " idxk" + std::to_string(src) + ":" + std::to_string(idx_byte_diffs);
         }
-        const bool head = cold.score == x.score && cold.tok == x.tok;
+        // P1-3: Compare full last-row local vocab logits byte-for-byte across all 4 ranks!
+        size_t logit_byte_diffs = 0;
+        for (int r = 0; r < 4; ++r) {
+            const auto &la = cold.last_logits[r], &lb = x.last_logits[r];
+            CHECK_TRUE(la.size() == lb.size(), "last_logits length");
+            if (std::memcmp(la.data(), lb.data(), la.size() * sizeof(float)) != 0) {
+                for (size_t i = 0; i < la.size(); ++i) {
+                    uint32_t ua = 0, ub = 0;
+                    std::memcpy(&ua, &la[i], 4); std::memcpy(&ub, &lb[i], 4);
+                    if (ua != ub) ++logit_byte_diffs;
+                }
+            }
+        }
+        if (logit_byte_diffs) layers += " logits:" + std::to_string(logit_byte_diffs);
+        const bool score_eq = use_p32k
+            ? (std::memcmp(cold.score.data(), x.score.data(), cold.score.size() * sizeof(double)) == 0)
+            : (cold.score == x.score);
+        const bool head = score_eq && cold.tok == x.tok;
         const bool same = layers.empty() && head;
         std::printf("%s %s token %d/%d score %.17g/%.17g state diffs%s\n", pass ? "turns vs cold" : "cold repeat  ",
                     same ? "SAME" : "DIFF", cold.tok[0], x.tok[0], cold.score[0], x.score[0],
@@ -393,6 +770,8 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
         if (P < 0) at = -P;
         for (; at < P; at += std::min(16384, P - at)) smallest = std::min(smallest, P - at);
     }
+    // P1-3: Never exempt small-tail mismatches during paired-32K qualification!
+    if (use_p32k) return bad;
     return bad && smallest > ds41::prefix_resume::kBinvSmallMaxM;
 }
 
@@ -406,6 +785,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: %s P1,P2,... [P1,P2,... ...]\n", argv[0]);
         return 2;
     }
+    bool any_p32k_arg = ds41::paired_32k::env_paired_32k_enabled();
+    for (int a = 1; a < argc; ++a) {
+        if (std::strncmp(argv[a], "p32k:", 5) == 0) any_p32k_arg = true;
+    }
+    if (any_p32k_arg) {
+        // P1-3: Explicitly ensure CQSP64 all-chunks is enabled for paired-32K qualification.
+        setenv("DS41_PREFILL_CQSP64_ALL_CHUNKS", "1", 0);
+        setenv("DS41_PREFILL_PAIRED_32K_W1W3", "1", 0);
+    }
     if (const char* f = std::getenv("MINV_TOKENS")) {
         std::ifstream in(f, std::ios::binary | std::ios::ate);
         CHECK_TRUE(in.good(), "MINV_TOKENS");
@@ -413,14 +801,40 @@ int main(int argc, char** argv) {
         in.seekg(0);
         in.read(reinterpret_cast<char*>(g_tokens.data()), std::streamsize(g_tokens.size() * 4));
     }
-    Rig rig(65536);
+    size_t max_kv_tokens = 65536u;
+    for (int a = 1; a < argc; ++a) {
+        const char* colon = std::strchr(argv[a], ':');
+        for (const char* p = colon ? colon + 1 : argv[a]; *p;) {
+            char* endp = nullptr;
+            const long long raw = std::strtoll(p, &endp, 10);
+            CHECK_TRUE(endp != p && (*endp == '\0' || *endp == ','), "invalid test length");
+            const unsigned long long mag = (raw < 0)
+                ? (static_cast<unsigned long long>(-(raw + 1)) + 1ULL)
+                : static_cast<unsigned long long>(raw);
+            CHECK_TRUE(mag <= static_cast<unsigned long long>(ds41::kMaxCtx), "test length exceeds kMaxCtx");
+            const size_t rounded = ((static_cast<size_t>(mag) + 63u) / 64u) * 64u;
+            if (rounded > max_kv_tokens) max_kv_tokens = rounded;
+            p = (*endp == ',') ? (endp + 1) : endp;
+        }
+    }
+    auto rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
+    Rig& rig = *rig_ptr;
     int bad = 0;
     for (int a = 1; a < argc; ++a) {
         std::vector<int> ends;
         const char* colon = std::strchr(argv[a], ':');
         const std::string mode = colon ? std::string(argv[a], size_t(colon - argv[a])) : "";
         for (const char* p = colon ? colon + 1 : argv[a]; *p;) { ends.push_back(std::atoi(p)); while (*p && *p++ != ',') {} }
-        bad += compare_turns(rig, ends, colon ? mode.c_str() : nullptr);
+        if (mode == "swab") {
+#ifdef DS41_TEST_HOOKS
+            bad += compare_swa_boundary_off_vs_on(rig, ends);
+#else
+            std::fprintf(stderr, "swab: mode requires building test_prefill_m_invariance_gpu with -DDS41_TEST_HOOKS=1\n");
+            return 2;
+#endif
+        } else {
+            bad += compare_turns(rig, ends, colon ? mode.c_str() : nullptr);
+        }
     }
     std::printf("%s\n", bad ? "FAILED: a continuation above 1,024 rows differs from a cold prefill" : "PASSED");
     return bad ? 1 : 0;

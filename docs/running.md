@@ -65,7 +65,7 @@ sudo apt-get install -y build-essential clang libibverbs-dev python3-venv \
   rsync curl util-linux rdma-core ibverbs-utils
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install huggingface_hub numpy torch safetensors tokenizers
+python3 -m pip install huggingface_hub numpy torch safetensors 'tokenizers<1'
 mkdir -p receipts "$HOME/ds41-run"
 python3 -m pip freeze > receipts/python.txt
 if [[ -e .git ]]; then git rev-parse HEAD > receipts/source-revision.txt; fi
@@ -78,6 +78,46 @@ install -m 755 front/target/release/ds41-serve "$HOME/ds41-run/"
 install -m 644 build/libds41_fast.so "$HOME/ds41-run/"
 (cd "$HOME/ds41-run" && sha256sum ds41-serve libds41_fast.so) > receipts/runtime.sha256
 ```
+
+#### Optional side-by-side CUDA 13.5.79 build (PTX 9.1/9.2)
+
+CUDA 13.0.88 (`/usr/local/cuda`) remains the supported default baseline. To enable the PTX 9.1/9.2 Blackwell quant/dequant/reduction fast paths on GB10 (`sm_121a`) while staying compatible with driver R595 (`595.91.07`), extract the `nvcc 13.5.79` toolchain side-by-side without replacing `/usr/local/cuda` and keep runtime `libcublasLt` pinned to `13.1.1.3` (`DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64`). Never install `libcublas-13-5` or put the extracted 13.5 `lib64` directory onto `LD_LIBRARY_PATH`.
+
+```bash
+# Ubuntu 24.04 ARM64 builder with NVIDIA ubuntu2404/sbsa repository configured
+set -euo pipefail
+test "$(dpkg --print-architecture)" = arm64
+ROOT="$HOME/toolchains/ds41-cuda135"
+mkdir -p "$ROOT/debs" "$ROOT/root"
+(
+  cd "$ROOT/debs"
+  apt-get download \
+    cuda-nvcc-13-5=13.5.79-1 \
+    cuda-crt-13-5=13.5.79-1 \
+    libnvvm-13-5=13.5.79-1 \
+    libnvptxcompiler-13-5=13.5.79-1 \
+    cuda-cudart-13-5=13.5.76-1 \
+    cuda-cudart-dev-13-5=13.5.76-1 \
+    cuda-culibos-dev-13-5=13.5.76-1 \
+    cuda-driver-dev-13-5=13.5.76-1 \
+    cccl-13-5=13.3.5.0.6-1 \
+    cuda-cuobjdump-13-5=13.5.76-1 \
+    cuda-nvdisasm-13-5=13.5.76-1 \
+    cuda-nvtx-13-5=13.5.76-1 \
+    libcublas-dev-13-5=13.11.0.59-1
+  sha256sum ./*.deb > packages.sha256
+  for pkg in ./*.deb; do dpkg-deb -x "$pkg" "$ROOT/root"; done
+)
+
+CUDA135="$ROOT/root/usr/local/cuda-13.5"
+make cuda-toolchain-check CUDA_HOME="$CUDA135" EXPECTED_NVCC="V13.5.79"
+make -B -j1 lib-cuda \
+  BUILD=build-135 \
+  CUDA_HOME="$CUDA135" \
+  NVCC_FLAGS='-std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a -I. -Iinclude --ftz=false --prec-div=true --prec-sqrt=true --fmad=true -Xptxas=-v,--warn-on-spills'
+```
+
+The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64` in `cluster.conf` so `dlopen("libcublasLt.so.13")` resolves `libcublasLt 13.1.1.3`, and ensure no `libcublasLt.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
 
 ### 2. Pin the checkpoint and pack all four ranks
 
@@ -221,9 +261,9 @@ The 4,096-row minimum is a precaution. It was set after a 4,077-row continuation
 | Chunk rows | What changes |
 | ---: | :--- |
 | 1,025 | Sequence-parallel prefill instead of the small-batch kernels (outputs differ) |
-| 3,584 | Ping-pong Mode 1 |
 | 4,096 | W1/W3 MoE GEMM (P24D/P43A), packed MoE AllGather, FFN norm fused into the router (P43B) |
 | 4,609 | W2 band count; end of the compact queues |
+| 7,168 | Ping-pong Mode 1 |
 | 8,192 / 8,193 | GEMM row split; ping-pong Mode 4. Above about 8,192 rows, each rank's quarter of a half batch exceeds 1,024 rows and dense GEMMs use cuBLASLt |
 | 9,729 | W2 band count |
 | 12,000 | P24D warp-specialized variant |
@@ -250,6 +290,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | :--- | :--- |
 | `developer` role | Same as `system` at that position |
 | `tool_choice: "none"` | Tools are left out. Reasoning of earlier turns is then dropped, as for any request without tools |
+| `user` message with tool results and `<system-reminder>` text only | Treated as a tool-loop continuation rather than a new user turn, so active reasoning and KV prefix continuity are preserved even when tools are omitted; blank text or any non-reminder user text still starts a new user turn |
 | `tool_choice` `required` / `any` / a named tool | One instruction line after the tool schemas; a named tool also hides the other schemas. This guides the model and is not enforced |
 | Conversation ends with an assistant message (or holds only a system message) | A new assistant turn is opened after it. To continue the message instead, set `"wo_eos": true` on it (OpenAI endpoint) |
 | OpenAI `response_format` at the top level | Ignored. The official format takes `response_format` as a field of a system message, which is supported |

@@ -368,7 +368,10 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
         return false;
     }
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                        "wait HFD before sample_from_slot_last_hidden", err_out)) {
+            return false;
+        }
         hfd_upd_pending_ = false;
     }
     pb_cert_zhat_active_   = false;

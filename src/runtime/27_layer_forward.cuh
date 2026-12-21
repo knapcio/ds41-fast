@@ -2,6 +2,76 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/27_layer_forward.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+bool Ds41Tp4Runtime::rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept {
+    if ((!aux_stream_used_ && !aux_stream_drain_failed_) || s_aux_ == nullptr) {
+        return true;
+    }
+    auto append_err = [](std::string* err, const std::string& msg) {
+        if (err != nullptr) {
+            if (err->empty()) *err = msg;
+            else { *err += "; "; *err += msg; }
+        } else {
+            std::fprintf(stderr, "[ds41_tp4] %s\n", msg.c_str());
+        }
+    };
+    auto is_either_capturing = [&]() noexcept -> bool {
+        cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
+        cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
+        const bool main_cap_ok = (cudaStreamIsCapturing(stream_, &main_cap) == cudaSuccess);
+        const bool aux_cap_ok  = (cudaStreamIsCapturing(s_aux_, &aux_cap) == cudaSuccess);
+        return (!main_cap_ok || main_cap != cudaStreamCaptureStatusNone) ||
+               (!aux_cap_ok  || aux_cap  != cudaStreamCaptureStatusNone);
+    };
+    if (aux_stream_drain_failed_) {
+        // A prior eager drain failed on s_aux_; do not retry unchecked event record/wait or clear
+        // aux_stream_used_ until a non-capturing stream synchronize succeeds.
+        if (is_either_capturing()) {
+            append_err(err_out, std::string(ctx) + ": s_aux_ drain previously failed while capturing");
+            return false;
+        }
+        const cudaError_t sync_err = cudaStreamSynchronize(s_aux_);
+        if (sync_err == cudaSuccess) {
+            aux_stream_used_ = false;
+            aux_stream_drain_failed_ = false;
+            return true;
+        }
+        append_err(err_out, std::string(ctx) + ": s_aux_ drain retry failed: " + cudaGetErrorString(sync_err));
+        return false;
+    }
+    if (ev_aux_idle_ == nullptr) {
+        append_err(err_out, std::string(ctx) + ": ev_aux_idle_ is null with aux_stream_used_=true");
+        return false;
+    }
+    const cudaError_t rec_err = cudaEventRecord(ev_aux_idle_, s_aux_);
+    const cudaError_t wait_err = (rec_err == cudaSuccess)
+        ? cudaStreamWaitEvent(stream_, ev_aux_idle_, 0)
+        : cudaSuccess;
+    if (rec_err == cudaSuccess && wait_err == cudaSuccess) {
+        aux_stream_used_ = false;
+        return true;
+    }
+    const cudaError_t fail_err = (rec_err != cudaSuccess) ? rec_err : wait_err;
+    const char* op = (rec_err != cudaSuccess) ? "record" : "wait";
+    const bool capturing = is_either_capturing();
+    cudaError_t sync_err = cudaSuccess;
+    if (!capturing) {
+        sync_err = cudaStreamSynchronize(s_aux_);
+        if (sync_err == cudaSuccess) {
+            aux_stream_used_ = false;
+            aux_stream_drain_failed_ = false;
+        } else {
+            aux_stream_drain_failed_ = true;
+        }
+    }
+    // Fail closed: never clear aux_stream_used_ if neither event join nor eager drain succeeded.
+    std::string msg = std::string(ctx) + " (" + op + "): " + cudaGetErrorString(fail_err);
+    if (!capturing && sync_err != cudaSuccess) {
+        msg += std::string("; s_aux_ sync failed: ") + cudaGetErrorString(sync_err);
+    }
+    append_err(err_out, msg);
+    return false;
+}
+
 bool Ds41Tp4Runtime::forward_single_layer_device(
     int layer_id,
     const int32_t* h_slot_ids,
@@ -12,6 +82,17 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     float* d_pre_mix,
     std::string* err_out
 ) {
+    if (c1_moe_pdl_redasync_fatal_) {
+        if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+        return false;
+    }
+    if (mhc_recovery_fatal_) {
+        if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
+        return false;
+    }
+    if (aux_stream_drain_failed_) {
+        if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device entry")) return false;
+    }
     topk_phys_resolved_src_ = -1;
     cqsp64_phys_resolved_src_ = -1;
     p15k_phys_topk_ptr_ = nullptr;
@@ -20,10 +101,8 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     const bool ok = forward_single_layer_impl(
         layer_id, h_slot_ids, h_token_ids, h_positions, M, d_h4, d_pre_mix,
         ds41::mhc_behind_ar::MhcLayerCarryState::none(), nullptr, &dummy_next, err_out);
-    if (aux_stream_used_ && s_aux_ != nullptr && ev_aux_idle_ != nullptr) {
-        cudaEventRecord(ev_aux_idle_, s_aux_);
-        cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
-        aux_stream_used_ = false;
+    if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device aux join")) {
+        return false;
     }
     return ok;
 }
@@ -52,6 +131,14 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const LayerWeights* glp_fuse_next_lw,
     bool* glp_fused_next_out
 ) {
+    if (c1_moe_pdl_redasync_fatal_) {
+        if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+        return false;
+    }
+    if (mhc_recovery_fatal_) {
+        if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
+        return false;
+    }
     if (next_attn_carry_out) next_attn_carry_out->reset();
     if (glp_fused_next_out) *glp_fused_next_out = false;
     // Structural guarantee: never fuse past an active post-layer GLP hook!
@@ -207,7 +294,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 float* post_c = sk_out_post ? (sk_out_post + static_cast<size_t>(m0) * kHcMult) : nullptr;
                 float* comb_c = sk_out_comb ? (sk_out_comb + static_cast<size_t>(m0) * 16) : nullptr;
                 if (use_onthefly) {
-                    static const bool pair_mhc = env_flag_default_on("DS41_C1_MHC_PAIRED");
+                    const bool pair_mhc = ds41::mhc_sharded::env_c1_mhc_paired();
                     if (m_rows >= 1 && m_rows <= 8 && fuse_sk && pair_mhc) {
                         launch_p41a_or_paired(s, force_hilo_split40,
                             h4_c, w_ptr, sub_c, mc, H,
@@ -355,41 +442,193 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     // attention-core hook in `run_attention_sublayer` (inputs stay final: the
     // q path does not write d_h4, rsqrt or the mHC outputs/scratch).
     namespace mbar = ds41::mhc_behind_ar;
+    namespace msh  = ds41::mhc_sharded;
+    mhc_attn_tx_forked_ = false;
+    mhc_side_err_       = cudaSuccess;
+    mhc_side_err_what_  = nullptr;
+    auto record_mhc_side_err = [this](cudaError_t e, const char* what) {
+        if (e != cudaSuccess && mhc_side_err_ == cudaSuccess) {
+            mhc_side_err_      = e;
+            mhc_side_err_what_ = what;
+        }
+    };
+    auto check_mhc_side_err = [&](const char* fallback_what) -> bool {
+        return check_cuda(mhc_side_err_, mhc_side_err_what_ ? mhc_side_err_what_ : fallback_what, err_out);
+    };
+    auto make_mhc_side_ops = [&](cudaEvent_t ev_join) {
+        mbar::SideStreamOps<cudaStream_t> ops{};
+        ops.side = s_mhc_;
+        ops.fork = [this, record_mhc_side_err](cudaStream_t main_s, cudaStream_t side_s) -> bool {
+            cudaError_t e = cudaEventRecord(ev_mhc_fork_, main_s);
+            if (e != cudaSuccess) {
+                record_mhc_side_err(e, "mHC side fork event record");
+                return false;
+            }
+            e = cudaStreamWaitEvent(side_s, ev_mhc_fork_, 0);
+            if (e != cudaSuccess) {
+                record_mhc_side_err(e, "mHC side fork event wait");
+                return false;
+            }
+            return true;
+        };
+        ops.record_join = [ev_join, record_mhc_side_err](cudaStream_t side_s) -> bool {
+            const cudaError_t e = cudaEventRecord(ev_join, side_s);
+            if (e != cudaSuccess) {
+                record_mhc_side_err(e, "mHC side join event record");
+                return false;
+            }
+            return true;
+        };
+        ops.wait_join = [ev_join, record_mhc_side_err](cudaStream_t consumer) -> bool {
+            const cudaError_t e = cudaStreamWaitEvent(consumer, ev_join, 0);
+            if (e != cudaSuccess) {
+                record_mhc_side_err(e, "mHC side join event wait");
+                return false;
+            }
+            return true;
+        };
+        return ops;
+    };
     auto arm_mhc_task = [&](mbar::DeferredMhcTask<cudaStream_t>& task, cudaEvent_t ev_join, bool side, bool at_core,
-                            std::function<void(cudaStream_t)> fn) {
+                            std::function<void(cudaStream_t)> fn) -> bool {
         if (!side || !(mhc_side_decode_scope_ || mhc_side_prefill_) ||
             s_mhc_ == nullptr || ev_mhc_fork_ == nullptr || ev_join == nullptr) {
             task.arm(std::move(fn));
-            return;
+            return true;
         }
-        mbar::SideStreamOps<cudaStream_t> ops{};
-        ops.side = s_mhc_;
-        ops.fork = [this](cudaStream_t main_s, cudaStream_t side_s) {
-            cudaEventRecord(ev_mhc_fork_, main_s);
-            cudaStreamWaitEvent(side_s, ev_mhc_fork_, 0);
-        };
-        ops.record_join = [ev_join](cudaStream_t side_s) { cudaEventRecord(ev_join, side_s); };
-        ops.wait_join = [ev_join](cudaStream_t consumer) { cudaStreamWaitEvent(consumer, ev_join, 0); };
+        const auto ops = make_mhc_side_ops(ev_join);
         if (at_core) {
             task.arm_side(std::move(fn), ops);
             mhc_core_fork_task_ = &task;
-        } else {
-            task.arm_forked(std::move(fn), stream_, ops);
+            return true;
         }
+        return task.arm_forked(std::move(fn), stream_, ops);
     };
     const bool side_attn = mbar::side_stream_attn(mhc_side_mode_);
     const bool side_attn_core = mbar::side_stream_attn_at_core(mhc_side_mode_);
     const bool side_ffn = mbar::side_stream_ffn(mhc_side_mode_);
+    const bool p41a_terms_env = msh::env_flag_is_one(std::getenv("DS41_P41A_MHC_TERMS"));
+    const bool paired_mhc_env = msh::env_c1_mhc_paired();
+    const bool shard_comm_ready =
+        mhc_side_decode_scope_ && (s_mhc_ != nullptr) && (ev_mhc_fork_ != nullptr) &&
+        (ev_mhc_join_attn_ != nullptr) && (ev_mhc_shard_tx_done_ != nullptr) &&
+        (d_mhc_shard_seq_ != nullptr) && (d_mhc_shard_grp_ctr_ != nullptr) &&
+        comm_.decode_direct_mr_enabled &&
+        (comm_.direct_mr_ring_ctrl_dev != nullptr) && (comm_.direct_mr_ring_dev_state != nullptr);
+    const bool shard_attn = msh::can_shard({
+        mhc_shard_attn_,
+        binv_mhc_smallm,
+        defer_attn_mhc,
+        mhc_onthefly_fp32_,
+        p41a_terms_env,
+        paired_mhc_env,
+        M,
+        H,
+        weights_->world_size(),
+        shard_comm_ready,
+    });
+    auto shard_attn_rx = [&](cudaStream_t s) {
+        const auto* dmr_ds = static_cast<const ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
+        const size_t byte_off = mhc_shard_payload_byte_off(M, kQLoraRank / 4 + kHeadDim / 4);
+        rt_mhc_shard_dmr_rx_sinkhorn_kernel<<<1, 128, 0, s>>>(
+            dmr_ds, d_mhc_shard_seq_, byte_off, M, d_mhc_rsqrt_,
+            lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
+            lw.hc_attn_base.data, lw.hc_attn_base.dtype,
+            d_pre_mix_b_, d_hc_post_, d_hc_comb_);
+        record_mhc_side_err(cudaGetLastError(), "rt_mhc_shard_dmr_rx_sinkhorn_kernel");
+    };
+    auto arm_attn_mhc = [&](std::function<void(cudaStream_t)> full_fn,
+                            std::function<void(cudaStream_t)> rsqrt_fn) -> bool {
+        if (!shard_attn) {
+            return arm_mhc_task(attn_mhc_task, ev_mhc_join_attn_, side_attn, side_attn_core, std::move(full_fn));
+        }
+        const auto ops = make_mhc_side_ops(ev_mhc_join_attn_);
+        attn_mhc_task.arm_side(
+            [this, full = std::move(full_fn), rsqrt = std::move(rsqrt_fn),
+             &shard_attn_rx, &mark_mhc, record_mhc_side_err](cudaStream_t s) {
+                if (!mhc_shard_req_.taken) {
+                    full(s);
+                    return;
+                }
+                mark_mhc(s, p38a::AttnMhcStart);
+                if (rsqrt) {
+                    rsqrt(s);
+                    const cudaError_t re = cudaGetLastError();
+                    if (re != cudaSuccess) {
+                        record_mhc_side_err(re, "DS41_MHC_SHARDED attn rsqrt");
+                        return;
+                    }
+                }
+                shard_attn_rx(s);
+                if (mhc_side_err_ != cudaSuccess) return;
+                mark_mhc(s, p38a::AttnMhcEnd);
+            },
+            ops);
+        if (side_attn && side_attn_core && (mhc_side_decode_scope_ || mhc_side_prefill_)) {
+            mhc_core_fork_task_ = &attn_mhc_task;
+        }
+        mhc_shard_req_.armed = true;
+        mhc_shard_req_.taken = false;
+        mhc_shard_req_.layer = layer_id;
+        mhc_shard_req_.rows  = M;
+        mhc_shard_req_.h4    = d_h4;
+        mhc_shard_req_.hc_fn = static_cast<const float*>(lw.hc_attn_fn.data);
+        mhc_shard_req_.task  = &attn_mhc_task;
+        return true;
+    };
     // Every return joins a pending fork, so stream capture never ends unjoined,
-    // and drops the core-fork pointer before the task leaves scope.
+    // and drops all stack task pointers before they leave scope.
     struct MhcForkJoinGuard {
         Ds41Tp4Runtime* rt;
         mbar::DeferredMhcTask<cudaStream_t>& attn;
         mbar::DeferredMhcTask<cudaStream_t>& ffn;
         ~MhcForkJoinGuard() {
             rt->mhc_core_fork_task_ = nullptr;
-            attn.join_if_forked(rt->stream_);
-            ffn.join_if_forked(rt->stream_);
+            rt->mhc_shard_req_      = MhcShardReq{};
+            bool cleanup_failed = false;
+            if (rt->mhc_attn_tx_forked_ && rt->s_mhc_ != nullptr && rt->ev_mhc_shard_tx_done_ != nullptr) {
+                const cudaError_t rec_err = cudaEventRecord(rt->ev_mhc_shard_tx_done_, rt->s_mhc_);
+                if (rec_err != cudaSuccess) {
+                    cleanup_failed = true;
+                    if (rt->mhc_side_err_ == cudaSuccess) {
+                        rt->mhc_side_err_      = rec_err;
+                        rt->mhc_side_err_what_ = "DS41_MHC_SHARDED attn tx cleanup record";
+                    }
+                } else {
+                    const cudaError_t wait_err = cudaStreamWaitEvent(rt->stream_, rt->ev_mhc_shard_tx_done_, 0);
+                    if (wait_err != cudaSuccess) {
+                        cleanup_failed = true;
+                        if (rt->mhc_side_err_ == cudaSuccess) {
+                            rt->mhc_side_err_      = wait_err;
+                            rt->mhc_side_err_what_ = "DS41_MHC_SHARDED attn tx cleanup wait";
+                        }
+                    } else {
+                        rt->mhc_attn_tx_forked_ = false;
+                    }
+                }
+            }
+            const bool attn_joined = attn.join_if_forked(rt->stream_);
+            const bool ffn_joined  = ffn.join_if_forked(rt->stream_);
+            if (!attn_joined || !ffn_joined || rt->mhc_attn_tx_forked_) {
+                cleanup_failed = true;
+            }
+            if (cleanup_failed) {
+                bool drained_eager = false;
+                if (rt->s_mhc_ != nullptr) {
+                    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                    if (cudaStreamIsCapturing(rt->s_mhc_, &cap_st) == cudaSuccess &&
+                        cap_st == cudaStreamCaptureStatusNone) {
+                        if (cudaStreamSynchronize(rt->s_mhc_) == cudaSuccess) {
+                            drained_eager = true;
+                            rt->mhc_attn_tx_forked_ = false;
+                        }
+                    }
+                }
+                if (!drained_eager || rt->mhc_recovery_fatal_) {
+                    rt->mhc_recovery_fatal_ = true;
+                    if (rt->comm_.poison_ring) rt->comm_.poison_ring();
+                }
+            }
         }
     } mhc_fork_join_guard{this, attn_mhc_task, ffn_mhc_task};
 
@@ -435,13 +674,15 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             attn_sinkhorn_full_m = true;
         } else if (!attn_carry.attn_mhc_coeff_ready) {
             if (defer_attn_mhc) {
-                arm_mhc_task(attn_mhc_task, ev_mhc_join_attn_, side_attn, side_attn_core, [&](cudaStream_t s) {
+                if (!arm_attn_mhc([&](cudaStream_t s) {
                     mark_mhc(s, p38a::AttnMhcStart);
                     (void)launch_mhc_proj_smallm_split(
                         d_h4, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_, M, s,
                         &lw.hc_attn_scale, &lw.hc_attn_base, d_pre_mix_b_, d_hc_post_, d_hc_comb_);
                     mark_mhc(s, p38a::AttnMhcEnd);
-                });
+                }, /*rsqrt_fn=*/nullptr) || !check_mhc_side_err("mHC attention fork")) {
+                    return false;
+                }
             } else if (M_mhc_q > 0) {
                 (void)launch_mhc_proj_smallm_split(
                     d_h4_q, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_ + delta_q, M_mhc_q, stream_,
@@ -529,8 +770,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 d_act_fp8_, d_act_scale_);
         }
         attn_x_fp8_ready = true;
-        arm_mhc_task(attn_mhc_task, ev_mhc_join_attn_, side_attn, side_attn_core, [&](cudaStream_t s) {
-            mark_mhc(s, p38a::AttnMhcStart);
+        auto run_cold_rsqrt = [&](cudaStream_t s) {
             if (d_glp_rsqrt_part_ != nullptr && glp_prev_layer >= 0 && glp_hc_fold_layer_active(glp_prev_layer) &&
                 M <= ds41::mhc_behind_ar::kMhcSplitScratchMaxM && H4 == kHcMult * kHiddenSize) {
                 // DS41_GLP_FUSED: same FP64 chains and tree as rt_mhc_rsqrt_kernel, one warp per CTA.
@@ -540,11 +780,17 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             } else {
                 rt_mhc_rsqrt_kernel<<<M, 256, 0, s>>>(d_h4, d_mhc_rsqrt_, M, H4, kRmsNormEps);
             }
+        };
+        if (!arm_attn_mhc([&, run_cold_rsqrt](cudaStream_t s) {
+            mark_mhc(s, p38a::AttnMhcStart);
+            run_cold_rsqrt(s);
             (void)launch_mhc_proj_smallm_split(
                 d_h4, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_, M, s,
                 &lw.hc_attn_scale, &lw.hc_attn_base, d_pre_mix_b_, d_hc_post_, d_hc_comb_);
             mark_mhc(s, p38a::AttnMhcEnd);
-        });
+        }, run_cold_rsqrt) || !check_mhc_side_err("mHC attention fork")) {
+            return false;
+        }
     } else {
         const bool can_fuse_sk1 = (M_mhc_q == M_mhc && M_mhc_q > 0);
         const int sk_used = launch_mhc_proj(
@@ -589,7 +835,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
 
     bool attn_wh_armed = false;
     bool attn_wh_high_m = false;
-    const std::function<void(cudaStream_t)> attn_ar_cb =
+    const std::function<bool(cudaStream_t)> attn_ar_cb =
         (!want_pdl_attn_to_ffn && attn_mhc_task.is_armed()) ? attn_mhc_task.make_callback() : nullptr;
     bool attn_dmr_armed = false;
     bool attn_dmr_use_rsag = false;
@@ -599,6 +845,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                 &attn_wh_armed, &attn_wh_high_m,
                                 attn_ar_cb ? &attn_ar_cb : nullptr,
                                 &attn_dmr_armed, &attn_dmr_use_rsag)) {
+        return false;
+    }
+    if (!check_mhc_side_err("mHC attention side-stream op")) {
         return false;
     }
     if (M_q == 0) {
@@ -644,9 +893,14 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const size_t q_local_cap_m =
         static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
     const bool ffn_hilo_avail = mhc_onthefly_fp32_ || (d_hc_ffn_hilo_[layer_id] != nullptr);
+    // Keep MHC64 / skip_h4b eligibility rank-uniform across all SP ranks so no tail rank
+    // with M_mhc_q == M_sp_q_stride - 1 diverges on sp_bf16_dst (and W2 staged overlap).
+    const int M_mhc_q_uniform = sp_active
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_stride(M_q) : M_sp_q_stride)
+        : M_mhc_q;
     const bool use_mhc_p13e_s2 =
         sp_active && can_fuse_attn_to_ffn && ffn_hilo_avail &&
-        env_prefill_mhc_p13e() && !(env_prefill_mhc64() && M_mhc_q >= 1024);
+        env_prefill_mhc_p13e() && !(env_prefill_mhc64() && M_mhc_q_uniform >= 1024);
     const bool use_direct_moe_ag =
         use_mhc_p13e_s2 && env_prefill_mhc_direct_moe_ag() &&
         (H == kHiddenSize) && (kTopK == 6) && (4u * moe_ag_q_bytes <= q_local_cap_m);
@@ -661,20 +915,27 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         : (sp_cyclic4
                ? static_cast<size_t>(M_mhc)
                : (static_cast<size_t>((R == 0) ? 1 : 0) * static_cast<size_t>(M_sp_stride)));
+    const size_t alt_hc_ro_max = (sp_cyclic4 && c4_hc_3bank_ok)
+        ? (2u * c4_hc_bank_stride)
+        : (sp_cyclic4
+               ? static_cast<size_t>(ds41::cyclic4_ced::c4_stride(M))
+               : static_cast<size_t>(M_sp_stride));
     const bool next_hilo_ok_for_skip =
         (next_lw_for_fusion == nullptr) || mhc_onthefly_fp32_ ||
         ((layer_id + 1 < kNumLayers) && (d_hc_attn_hilo_[layer_id + 1] != nullptr));
     const bool use_skip_h4b =
         use_mhc_p13e_s2 && env_prefill_mhc_skip_h4b() && next_hilo_ok_for_skip &&
         (d_sub_out_band_bf16_ != nullptr) && (sp_cyclic4 || comm_.w2_direct_mr_enabled) &&
-        (alt_hc_ro + static_cast<size_t>(M_mhc_q) <= static_cast<size_t>(cfg_.max_batch_tokens));
+        (alt_hc_ro_max + static_cast<size_t>(M_mhc_q_uniform) <= static_cast<size_t>(cfg_.max_batch_tokens));
     if (last_prefill_diag_.pp_mode == 0 && sp_active && M_q == last_prefill_diag_.ma) {
         last_prefill_diag_.use_skip_h4b = use_skip_h4b ? 1 : 0;
     }
     float* ffn_post_sp = use_skip_h4b ? (d_hc_post_ + alt_hc_ro * kHcMult) : post_sp_q;
     float* ffn_comb_sp = use_skip_h4b ? (d_hc_comb_ + alt_hc_ro * 16u) : comb_sp_q;
     if (can_fuse_attn_to_ffn) {
-        attn_mhc_task.ensure_ran(stream_);
+        if (!attn_mhc_task.ensure_ran(stream_) || !check_mhc_side_err("mHC attention join")) {
+            return false;
+        }
         prof_start();
         if (ffn_hilo_avail) {
             bool s2_sinkhorn_done = false;
@@ -682,7 +943,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             if (env_prefill_mhc_p13e()) {
                 if (sp_active) {
                     if (M_mhc_q > 0) {
-                        if (env_prefill_mhc64() && M_mhc_q >= 1024) {
+                        if (env_prefill_mhc64() && M_mhc_q_uniform >= 1024) {
                             const int g = ds41_mhc64_grid(M_mhc_q, sm_count_, /*write_x_norm=*/1);
                             if (mhc_onthefly_fp32_) {
                                 rt_mhc_post_update_next_fused_mhc64_kernel<true, true><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
@@ -897,7 +1158,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         }
         // Pass 17B Safety Spec #4: Guarantee deferred Attention mHC ran EXACTLY ONCE before any
         // fallback post-update kernel reads `d_hc_post_`/`d_hc_comb_`/`d_pre_mix_b_`!
-        attn_mhc_task.ensure_ran(stream_);
+        if (!attn_mhc_task.ensure_ran(stream_) || !check_mhc_side_err("mHC attention join")) {
+            return false;
+        }
         if (!pdl_fused_done) {
             if (env_decode_fused() && H == kHiddenSize && d_mhc_x_raw_tmp_ != nullptr &&
                 d_mhc_sq_h4_8_ != nullptr && d_mhc_sq_x_8_ != nullptr) {
@@ -916,13 +1179,15 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             }
         }
         if (defer_ffn_mhc) {
-            arm_mhc_task(ffn_mhc_task, ev_mhc_join_ffn_, side_ffn, /*at_core=*/false, [&, rsqrt_h4b](cudaStream_t s) {
+            if (!arm_mhc_task(ffn_mhc_task, ev_mhc_join_ffn_, side_ffn, /*at_core=*/false, [&, rsqrt_h4b](cudaStream_t s) {
                 mark_mhc(s, p38a::MoeMhcStart);
                 (void)launch_mhc_proj_smallm_split(
                     d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], rsqrt_h4b, M, s,
                     &lw.hc_ffn_scale, &lw.hc_ffn_base, d_pre_mix, d_hc_post_, d_hc_comb_);
                 mark_mhc(s, p38a::MoeMhcEnd);
-            });
+            }) || !check_mhc_side_err("mHC FFN fork")) {
+                return false;
+            }
         } else {
             (void)launch_mhc_proj_smallm_split(
                 d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], rsqrt_h4b, M, stream_,
@@ -931,7 +1196,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         ffn_x_fp8_ready = true;
         if (op_prof_) prof_end(op_prof_->mhc_ffn_ms);
     } else {
-        attn_mhc_task.ensure_ran(stream_);
+        if (!attn_mhc_task.ensure_ran(stream_) || !check_mhc_side_err("mHC attention join")) {
+            return false;
+        }
         prof_start();
         if (sp_active) {
             rt_mhc_post_update_kernel<true><<<dim3((H / 8 + 255) / 256, M_mhc_q), 256, 0, stream_>>>(
@@ -973,7 +1240,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
 
     bool moe_wh_armed = false;
     bool moe_wh_high_m = false;
-    const std::function<void(cudaStream_t)> ffn_ar_cb =
+    const std::function<bool(cudaStream_t)> ffn_ar_cb =
         (!want_pdl_ffn_to_next && ffn_mhc_task.is_armed()) ? ffn_mhc_task.make_callback() : nullptr;
     bool moe_dmr_armed = false;
     bool moe_dmr_use_rsag = false;
@@ -1003,7 +1270,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 63) == 0);
     prof_start();
     if (can_fuse_ffn_to_next) {
-        ffn_mhc_task.ensure_ran(stream_);
+        if (!ffn_mhc_task.ensure_ran(stream_) || !check_mhc_side_err("mHC FFN join")) {
+            return false;
+        }
         bool s3_sinkhorn_done = false;
         int  s3_next_hc_bank  = 0;
         const int next_lid = layer_id + 1;
@@ -1067,7 +1336,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                         M_mhc_q, H, kRmsNormEps, need_x_norm, /*ffn_band_cols=*/0);
                                 }
                             }
-                        } else if (env_prefill_mhc64() && M_mhc_q >= 1024) {
+                        } else if (env_prefill_mhc64() && M_mhc_q_uniform >= 1024) {
                             const int g = ds41_mhc64_grid(M_mhc_q, sm_count_, need_x_norm);
                             if (mhc_onthefly_fp32_) {
                                 rt_mhc_post_update_next_fused_mhc64_kernel<true, true><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
@@ -1260,7 +1529,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             }
         }
         // Pass 17B Safety Spec #4: Guarantee deferred FFN mHC ran EXACTLY ONCE before fallback!
-        ffn_mhc_task.ensure_ran(stream_);
+        if (!ffn_mhc_task.ensure_ran(stream_) || !check_mhc_side_err("mHC FFN join")) {
+            return false;
+        }
         if (!pdl_fused_done) {
             if (env_decode_fused() && H == kHiddenSize && d_mhc_x_raw_tmp_ != nullptr &&
                 d_mhc_sq_h4_8_ != nullptr && d_mhc_sq_x_8_ != nullptr) {
@@ -1309,7 +1580,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     } else {
         // Boundary layers (L=0->1, L=13->14, L=39->final) or non-fused Step 3:
         // Guarantee deferred FFN mHC ran EXACTLY ONCE before `rt_mhc_post_update_kernel` reads `d_hc_post_/d_hc_comb_`!
-        ffn_mhc_task.ensure_ran(stream_);
+        if (!ffn_mhc_task.ensure_ran(stream_) || !check_mhc_side_err("mHC FFN join")) {
+            return false;
+        }
         if (sp_active) {
             if (M_mhc_q > 0) {
                 if (use_skip_h4b) {
@@ -1372,6 +1645,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         op_prof_->layers_profiled += 1;
     }
 
+    if (!check_mhc_side_err("mHC side-stream join")) {
+        return false;
+    }
     return check_cuda(cudaGetLastError(), "forward_single_layer_device", err_out);
 }
 

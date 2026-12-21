@@ -199,6 +199,13 @@ struct Fixture {
     comm::GpuDirectRingControl* ctrl = arena.alloc<comm::GpuDirectRingControl>(L);
     comm::GpuRingDevState* ds = arena.alloc<comm::GpuRingDevState>(L);
     cudaStream_t stream{};
+    cudaStream_t s_aux{};
+    cudaStream_t s_w2{};
+    cudaEvent_t ev_aux_in{};
+    std::array<cudaEvent_t, L> ev_csr_ready{};
+    std::array<cudaEvent_t, L> ev_sh_done{};
+    std::array<cudaEvent_t, L> ev_w1w3_pdl{};
+    std::array<cudaEvent_t, L> ev_w2_done{};
     Fixture() {
         std::vector<uint8_t> v(8 * H);
         std::vector<float> f(v.size());
@@ -214,8 +221,28 @@ struct Fixture {
         CUDA(cudaMemset(state, 0, kLptStateU32Count * sizeof(uint32_t)));
         CUDA(cudaDeviceSynchronize());
         CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        CUDA(cudaStreamCreateWithFlags(&s_aux, cudaStreamNonBlocking));
+        CUDA(cudaStreamCreateWithFlags(&s_w2, cudaStreamNonBlocking));
+        CUDA(cudaEventCreateWithFlags(&ev_aux_in, cudaEventDisableTiming));
+        for (int l = 0; l < L; ++l) {
+            CUDA(cudaEventCreateWithFlags(&ev_csr_ready[l], cudaEventDisableTiming));
+            CUDA(cudaEventCreateWithFlags(&ev_sh_done[l], cudaEventDisableTiming));
+            CUDA(cudaEventCreateWithFlags(&ev_w1w3_pdl[l], cudaEventDisableTiming));
+            CUDA(cudaEventCreateWithFlags(&ev_w2_done[l], cudaEventDisableTiming));
+        }
     }
-    ~Fixture() { CUDA(cudaStreamDestroy(stream)); }
+    ~Fixture() {
+        for (int l = 0; l < L; ++l) {
+            cudaEventDestroy(ev_csr_ready[l]);
+            cudaEventDestroy(ev_sh_done[l]);
+            cudaEventDestroy(ev_w1w3_pdl[l]);
+            cudaEventDestroy(ev_w2_done[l]);
+        }
+        cudaEventDestroy(ev_aux_in);
+        CUDA(cudaStreamDestroy(s_w2));
+        CUDA(cudaStreamDestroy(s_aux));
+        CUDA(cudaStreamDestroy(stream));
+    }
 
     void setup(int m, int layers, int expected) {
         std::vector<Route> rs(layers);
@@ -508,6 +535,115 @@ void bench(Fixture& f, int m, int active) {
                 "both=%.3f saved_ms=%+.3f\n", m, DMR, int(Fused), base, graphs[1].median(), graphs[2].median(),
                 both, base - both);
 }
+template<int DMR>
+void launch_pdl_redasync_layers(Fixture& f, int m, int layers) {
+    const c1::Options c1_both{true, true};
+    for (int l = 0; l < layers; ++l) {
+        auto* r = f.routes + l;
+        auto a = f.w1.slice(l), b = f.w3.slice(l), c = f.w2.slice(l);
+        auto* y = f.act + l * m * kTopK * I;
+        auto* sy = f.sc + l * m * kTopK * (I / 32);
+        auto* dst = f.out + l * m * H;
+        LptDirectMrSink sink{};
+        if constexpr (DMR) {
+            sink.mode = LptDirectMrMode::DIRECT_MR_1WAVE;
+            sink.M = m;
+            sink.op = comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND;
+            sink.ring_ds = f.ds + l;
+            sink.ring_ctrl = f.ctrl + l;
+        }
+        CUDA(cudaEventRecord(f.ev_aux_in, f.stream));
+        CUDA(cudaStreamWaitEvent(f.s_aux, f.ev_aux_in, 0));
+        CUDA(cudaEventRecord(f.ev_sh_done[l], f.s_aux));
+        bool fatal = false;
+        LptPdlRedAsyncCtx ctx{f.s_w2, f.ev_csr_ready[l], f.ev_sh_done[l],
+                              f.ev_w1w3_pdl[l], f.ev_w2_done[l], &fatal};
+        // Reject silent fallback to ordinary split by failing the join callback.
+        const bool ok = launch_decode_moe_lpt_ordered(
+            true, [] { return false; },
+            f.x, f.xs, r->rows, r->rw, r->slots, r->offsets, r->ids, &r->active,
+            a.weights, a.scales, a.offsets, b.weights, b.scales, b.offsets,
+            c.weights, c.scales, c.offsets, y, sy, f.shared, f.pairs, DMR ? nullptr : dst,
+            f.tickets, f.state, m, H, I, SM, f.stream, /*pdl_override=*/1,
+            kLptSharedDoneFlag, /*mode_override=*/0, sink, -1, -1, -1, c1_both, ctx);
+        require(ok && !fatal, "launch_decode_moe_lpt_ordered(pdl_ra) failed");
+    }
+}
+
+void check_pdl_redasync(Fixture& f) {
+    CUDA(prepare_c1_pdl_redasync_kernels());
+    auto assert_res = [](auto kernel, const char* name, int sink) {
+        cudaFuncAttributes attr{};
+        int ctas = 0;
+        CUDA(cudaFuncGetAttributes(&attr, kernel));
+        CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kernel, 128, 0));
+        std::printf("PDL_RedAsync %s tx=%d registers=%d smem=%zu local=%zu CTAs/SM=%d\n",
+                    name, sink, attr.numRegs, attr.sharedSizeBytes, attr.localSizeBytes, ctas);
+        require(attr.localSizeBytes == 0, "PDL_RedAsync kernel spilled local/stack memory");
+        require(ctas >= 3, "PDL_RedAsync kernel dropped below 3 CTAs/SM");
+    };
+    assert_res(rt_moe_decode_w1w3_lpt_redasync_kernel<0>, "W1W3", 0);
+    assert_res(rt_moe_decode_w1w3_lpt_redasync_kernel<1>, "W1W3", 1);
+    assert_res(rt_moe_decode_w2_lpt_redasync_kernel<0>, "W2", 0);
+    assert_res(rt_moe_decode_w2_lpt_redasync_kernel<1>, "W2", 1);
+
+    std::vector<float> binv_tok0;
+    for (int m = 1; m <= 8; ++m) {
+        f.setup(m, L, 0);
+        // Stock reference (DMR=0)
+        poison(f, m, L, 0x55);
+        f.launch<0, true, true, false>(m, L);
+        const Result ref0(f, m, L);
+        if (m == 1) binv_tok0 = ref0.out;
+
+        // Eager + Graph replay for DMR=0 and DMR=1
+        for (int dmr = 0; dmr <= 1; ++dmr) {
+            if (dmr == 1) f.setup(m, L, 0);
+            poison(f, m, L, 0xaa);
+            if (dmr == 0) launch_pdl_redasync_layers<0>(f, m, L);
+            else          launch_pdl_redasync_layers<1>(f, m, L);
+            const Result eager_res(f, m, L);
+            eager_res.check(ref0);
+
+            cudaGraph_t graph{};
+            cudaGraphExec_t exec{};
+            CUDA(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
+            if (dmr == 0) launch_pdl_redasync_layers<0>(f, m, L);
+            else          launch_pdl_redasync_layers<1>(f, m, L);
+            CUDA(cudaGetLastError());
+            CUDA(cudaStreamEndCapture(f.stream, &graph));
+            CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            CUDA(cudaGraphDestroy(graph));
+
+            for (int rep = 0; rep < 3; ++rep) {
+                poison(f, m, L, static_cast<uint8_t>(0xbb + rep));
+                CUDA(cudaGraphLaunch(exec, f.stream));
+                const Result g_res(f, m, L);
+                g_res.check(ref0);
+                for (int l = 0; l < L; ++l) {
+                    require(std::memcmp(g_res.out.data() + l * m * H,
+                                        binv_tok0.data() + l * H, H * sizeof(float)) == 0,
+                            "PDL_RedAsync BINV=1 token 0 mismatch");
+                }
+            }
+            CUDA(cudaGraphExecDestroy(exec));
+
+            if (dmr == 1) {
+                std::vector<comm::GpuDirectRingControl> ctrl(L);
+                CUDA(cudaMemcpy(ctrl.data(), f.ctrl, L * sizeof(ctrl[0]), cudaMemcpyDeviceToHost));
+                for (const auto& c : ctrl) {
+                    constexpr uint64_t seq = 1 + 3; // 1 eager + 3 graph replays
+                    const auto& slot = c.slots[comm::ring_slot_index(seq, 0)];
+                    require(!c.fault && c.gpu_seq_counter == seq && slot.gpu_ready_seq == seq &&
+                            slot.elem_count == uint64_t(m * H),
+                            "PDL_RedAsync Direct-MR doorbell mismatch");
+                }
+            }
+        }
+    }
+    std::puts("PASS PDL_RedAsync 0-ULP + BINV=1 + Graph replay + DMR=0/1 M=1..8 (40L)");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -521,6 +657,7 @@ int main(int argc, char** argv) {
     Fixture f;
     check_short(f);
     std::puts("PASS mixed hybrid scales M=1..8, BINV token 0");
+    check_pdl_redasync(f);
     for (int m : {6,8}) {
         const int n = argc == 3 ? std::atoi(argv[m == 6 ? 1 : 2]) : 0;
         require(argc == 1 || (n >= 6 && n <= 6 * m), "invalid expert count");

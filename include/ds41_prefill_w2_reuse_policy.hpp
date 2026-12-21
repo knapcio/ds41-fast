@@ -2,6 +2,7 @@
 
 #include "ds41_config.h"
 #include <cstdlib>
+#include <cstring>
 
 namespace ds41::p37b {
 
@@ -82,3 +83,48 @@ constexpr SwaSpan swa_span(int first_query, int queries) noexcept {
 
 #undef DS41_P37B_HD
 } // namespace ds41::p37b
+
+// Pure host-side CQSP-64 environment parsers shared by runtime kernels and
+// linked GPU test binaries (avoids pulling CUDA kernel definitions from
+// `ds41_prefill_cqsp64_enc.cuh` into TUs linking `ds41_tp4_runtime.o`).
+namespace ds41::prefill_cqsp64 {
+
+inline int parse_prefill_cqsp64_qtiled_env(const char* v) noexcept {
+    if (!v || !*v) return 1; // Pass 18D: Default ON (silicon-proven faster, 0-ULP exact!)
+    return std::atoi(v);
+}
+
+inline int env_prefill_cqsp64_qtiled_mode() noexcept {
+    static const int s_mode = parse_prefill_cqsp64_qtiled_env(std::getenv("DS41_PREFILL_CQSP64_QTILED"));
+    return s_mode;
+}
+
+inline bool parse_cqsp64_all_chunks_env(const char* v) noexcept {
+    // Default ON: unset, empty, or "1" enable all-chunks HalfRegQQ4; "0" or malformed disable.
+    return !v || !*v || std::strcmp(v, "1") == 0;
+}
+
+inline bool env_cqsp64_all_chunks() noexcept {
+    static const bool enabled = parse_cqsp64_all_chunks_env(
+        std::getenv("DS41_PREFILL_CQSP64_ALL_CHUNKS"));
+    return enabled;
+}
+
+inline constexpr uint64_t fold_cqsp64_all_chunks_startup_digest(
+    uint64_t h,
+    bool all_chunks
+) noexcept {
+    const uint64_t tag = (0x43514143ULL << 32) | (all_chunks ? 1ULL : 0ULL); // "CQAC"
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h ^= (tag >> (i * 8u)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline bool env_cqsp64_swa_bf16_reuse() noexcept {
+    static const bool reuse = p37b::enabled("DS41_CQSP64_SWA_BF16_REUSE");
+    return reuse;
+}
+
+} // namespace ds41::prefill_cqsp64

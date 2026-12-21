@@ -51,6 +51,7 @@
 #include "ds41_pack.h"
 #include "ds41_wormhole_roce.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -126,10 +127,11 @@ DS41_LPT_HD void unpack_w2_descriptor(uint32_t word, uint32_t& w0, uint32_t& w1,
 //   [0]              : w1w3_work_ctr
 //   [1]              : w2_work_ctr
 //   [2]              : ready_tail
-//   [3]              : grid_arrive_ctr
+//   [3]              : grid_arrive_ctr (w2_arrive_ctr in split PDL red.async mode)
 //   [4..5]           : Direct-MR election and credit status
-//   [6..15]          : reserved (aligned to 16 uint32_t = 64 B)
-//   [16 .. 16+383]   : exp_w1w3_done[384]
+//   [6]              : w1w3_arrive_ctr (split PDL red.async mode only)
+//   [7..15]          : reserved (aligned to 16 uint32_t = 64 B)
+//   [16 .. 16+383]   : exp_w1w3_done[384] (per-expert ready_cnt in split PDL red.async mode)
 //   [400 .. 400+383] : ready_exp[384] (stores ei + 1)
 inline constexpr int kLptStateOffDone  = 16;
 inline constexpr int kLptStateOffReady = 16 + kLptMaxExperts;
@@ -325,6 +327,24 @@ inline bool parse_env_default_off(const char* v) noexcept {
 inline bool lpt_split_shared_overlap_enabled() noexcept {
     static const bool enabled = parse_env_default_on(std::getenv("DS41_LPT_SPLIT_SHARED_OVERLAP"));
     return enabled;
+}
+
+// Opt-in mid-K2 PDL + per-expert red.async.release.gpu C1 decode W1/W3 -> W2 overlap
+// (`DS41_C1_MOE_PDL_REDASYNC=0|1`, default 0). Preserves Shared-W2 on s_aux_.
+inline bool parse_c1_moe_pdl_redasync(const char* v) noexcept {
+    return c1::opt_in(v);
+}
+
+inline bool c1_moe_pdl_redasync_enabled() noexcept {
+    static const bool enabled = parse_c1_moe_pdl_redasync(std::getenv("DS41_C1_MOE_PDL_REDASYNC"));
+    return enabled;
+}
+
+inline constexpr bool c1_moe_pdl_redasync_supported(
+    int M, int H, int I_rank, bool split, int mode, int dmr_mode,
+    bool c1_w1w3, bool c1_w2, bool use_pdl = true
+) noexcept {
+    return use_pdl && c1_w1w3 && c1_w2 && c1::supports(M, H, I_rank, split, mode, dmr_mode);
 }
 
 // The join must succeed before any consumer of shared_out can be enqueued.
@@ -779,6 +799,14 @@ __device__ __forceinline__ uint32_t atomic_add_acq_rel_gpu_u32(uint32_t* ptr, ui
 #endif
 }
 
+__device__ __forceinline__ void red_async_release_gpu_add_u32(uint32_t* ptr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile("red.async.release.gpu.global.add.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+#else
+    (void)atomic_add_acq_rel_gpu_u32(ptr, val);
+#endif
+}
+
 __device__ __forceinline__ void discard_l2_128b(void* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(ptr) : "memory");
@@ -934,6 +962,42 @@ __device__ __forceinline__ void build_tile_lpt_order(
     }
 }
 
+// Counted C1 LPT order builder: returns exact live positive-count expert count
+// so nonpositive/invalid CSR buckets can never read uninitialized order slots.
+__device__ __forceinline__ int build_c1_lpt_order_counted(
+    const int32_t* expert_offs, int n_act_clamped, uint16_t* order, int32_t* sm_live_out
+) {
+    static_assert(8 * kTopK <= 64);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (lane < 32) {
+        auto count = [&](int ei) {
+            return ei < n_act_clamped ? __ldg(expert_offs + ei + 1) - __ldg(expert_offs + ei) : 0;
+        };
+        auto masks = [](int m) {
+            return C1LptMasks{__ballot_sync(~0u, m >= 8), __ballot_sync(~0u, m >= 4),
+                              __ballot_sync(~0u, m >= 2), __ballot_sync(~0u, m > 0)};
+        };
+        const uint32_t earlier = (1u << lane) - 1u;
+        const int m = count(lane);
+        const auto lo = masks(m);
+        int rank = __popc(lo.predecessors(m, earlier));
+        int live = __popc(lo.live);
+        if (n_act_clamped > 32) {
+            const int tail = count(lane + 32);
+            const auto hi = masks(tail);
+            rank += __popc(hi.predecessors(m, 0u));
+            live += __popc(hi.live);
+            const int tail_rank = __popc(lo.predecessors(tail, ~0u)) +
+                                  __popc(hi.predecessors(tail, earlier));
+            if (tail > 0) order[tail_rank] = static_cast<uint16_t>(lane + 32);
+        }
+        if (m > 0) order[rank] = static_cast<uint16_t>(lane);
+        if (lane == 0) *sm_live_out = live;
+    }
+    __syncthreads();
+    return *sm_live_out;
+}
+
 using LptUint4 = uint4;
 #else
 // Match CUDA uint4 so host tests exercise the actual shared workspace layout.
@@ -1015,7 +1079,7 @@ __device__ __forceinline__ void load_c1_a(
     a3 = a2;
 }
 
-template <bool W1_FULL16, bool W2_M32, bool C1 = false>
+template <bool W1_FULL16, bool W2_M32, bool C1 = false, int PDL_TRIGGER_KS = -1>
 __device__ __forceinline__ void run_w1w3_tile_hybrid(
     LptComputeUnionT<W1_FULL16, W2_M32>& sm,
     LptMetaSmemT<W2_M32>& meta,
@@ -1032,7 +1096,8 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
     const uint32_t* const* __restrict__ s3_offs,
     uint8_t* __restrict__ act_fp8_out,
     uint8_t* __restrict__ act_sc_out,
-    uint64_t ef, uint64_t el
+    uint64_t ef, uint64_t el,
+    bool* pdl_fired = nullptr
 ) {
     const int tid      = static_cast<int>(threadIdx.x);
     const int warp_id  = tid >> 5;
@@ -1269,9 +1334,7 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
 
             for (int mr = warp_id; mr < m_valid; mr += 4) {
                 const float v = (n_tile + lane < N) ? sm.w1w3.a.smAct[mr][lane] : 0.0f;
-                float amax = fabsf(v);
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                const float amax = ds41::prim::warp_amax_f32_full(v);
                 const uint8_t s = ue8m0_from_amax_fp8(amax);
                 const float inv_s = ue8m0_to_inv_float(s);
                 const uint8_t q = float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
@@ -1367,6 +1430,12 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
                 // strictly ascending, including the mode-2 scale prefetch.
                 #pragma unroll 1
                 for (int ks = 0; ks < k_steps; ++ks) {
+                    if constexpr (PDL_TRIGGER_KS >= 0) {
+                        if (!*pdl_fired && ks == PDL_TRIGGER_KS) {
+                            pdl_launch_dependents<true>();
+                            *pdl_fired = true;
+                        }
+                    }
                     issue_w(w3_warp, ks * 32, ef, wreg);
                     run_32_mma_m8(g0, g1, g2, g3, 0, ks);
                     __syncwarp();
@@ -1426,9 +1495,7 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
 
             for (int mr = warp_id; mr < m_cnt; mr += 4) {
                 const float v = (n_tile + lane < N) ? sm.w1w3.a.smAct[mr][lane] : 0.0f;
-                float amax = fabsf(v);
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                const float amax = ds41::prim::warp_amax_f32_full(v);
                 const uint8_t s = ue8m0_from_amax_fp8(amax);
                 const float inv_s = ue8m0_to_inv_float(s);
                 const uint8_t q = float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
@@ -1580,9 +1647,7 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
 
             for (int mr = warp_id; mr < m_valid; mr += 4) {
                 const float v = (n_tile + lane < N) ? sm.w1w3.a.smAct[mr][lane] : 0.0f;
-                float amax = fabsf(v);
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                const float amax = ds41::prim::warp_amax_f32_full(v);
                 const uint8_t s = ue8m0_from_amax_fp8(amax);
                 const float inv_s = ue8m0_to_inv_float(s);
                 const uint8_t q = float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
@@ -1600,7 +1665,8 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
 //   - Uses PTX `atom.acq_rel.gpu` on `tile_arrive` (ZERO 128T `__threadfence`!)
 //   - Supports stride-36 `smA` (`c16 ^ (mr & 3)`) for 3-CTA/SM M_TILE=32!
 // ============================================================================
-template <int K_DIM, bool W1_FULL16, bool W2_M32, bool ACT_CG, int DMR_MODE = 0, bool C1 = false>
+template <int K_DIM, bool W1_FULL16, bool W2_M32, bool ACT_CG, int DMR_MODE = 0, bool C1 = false,
+          bool WAIT_READY = false>
 __device__ __forceinline__ void run_w2_tile_lockfree(
     LptComputeUnionT<W1_FULL16, W2_M32>& sm,
     LptMetaSmemT<W2_M32>& meta,
@@ -1628,7 +1694,10 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
     ds41::comm::GpuDirectRingControl* dmr_ctrl = nullptr,
     ds41::wormhole::WormholeSharedWaveSync* wave_sync = nullptr,
     uint32_t active_sidx = 0u,
-    uint64_t active_seq = 0ull
+    uint64_t active_seq = 0ull,
+    const uint32_t* __restrict__ ready_cnt = nullptr,
+    int ready_ei = -1,
+    int* last_ready_ei = nullptr
 ) {
     static_assert(K_DIM == 512 || K_DIM == 576);
     constexpr int M_SUB        = W2_M32 ? 2 : 1;
@@ -1713,6 +1782,26 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
         if (tid < m_valid) {
             meta.sm_rids[tid] = __ldg(expert_rows + p0 + m_off + tid);
             meta.sm_slot[tid] = __ldg(pair_slot   + p0 + m_off + tid);
+        }
+
+        if constexpr (WAIT_READY) {
+            if (m_off == 0 && ready_ei != *last_ready_ei) {
+                if (tid == 0) {
+                    uint32_t cur = ld_acquire_gpu_u32(ready_cnt + ready_ei);
+                    if (cur < static_cast<uint32_t>(K_BLKS)) {
+                        uint32_t backoff = 16u;
+                        while (cur < static_cast<uint32_t>(K_BLKS)) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                            __nanosleep(backoff);
+                            if (backoff < 256u) backoff <<= 1;
+#endif
+                            cur = ld_acquire_gpu_u32(ready_cnt + ready_ei);
+                        }
+                    }
+                }
+                __syncthreads();
+                *last_ready_ei = ready_ei;
+            }
         }
 
         const int tot_a_u4 = m_valid * U4_ROW;
@@ -2778,6 +2867,321 @@ void rt_moe_decode_w2_lpt_kernel(
 }
 
 // ============================================================================
+// 2B. C1 Mid-K2 PDL + Per-Expert red.async.release.gpu W1/W3 & W2 Overlap
+//     (`DS41_C1_MOE_PDL_REDASYNC=1`, M=1..8, H=5120, I=576, 3 CTAs/SM, STACK:0B)
+//   - W1/W3 runs on `stream_` with `cudaLaunchAttributeProgrammaticEvent`,
+//     fires `griddepcontrol.launch_dependents` once per CTA at `ks == 2`,
+//     signals per-expert tile completion via `red.async.release.gpu.global.add.u32`,
+//     and self-resets W1/W3-owned `lpt_state[0, 4, 6]` on its last arriving CTA.
+//   - W2 runs on `s_w2_` waiting on BOTH `ev_shared_done_` (preserving Shared-W2
+//     on `s_aux_`) AND `ev_w1w3_pdl_`, acquires `lpt_state[5]` under `DMR_MODE=1`,
+//     pre-streams cold W2 weights BEFORE checking `ready_cnt[ei] == 18`, and
+//     self-resets W2-owned `lpt_state[1, 3, 5]` + `ready_cnt[0..n_act-1]` on its
+//     last arriving CTA. `stream_` waits on `ev_w2_done_` before next layer.
+// ============================================================================
+struct LptPdlRedAsyncCtx {
+    cudaStream_t s_w2         = nullptr;
+    cudaEvent_t  ev_csr_ready = nullptr;
+    cudaEvent_t  ev_sh_done   = nullptr;
+    cudaEvent_t  ev_w1w3_pdl  = nullptr;
+    cudaEvent_t  ev_w2_done   = nullptr;
+    bool*        fatal_out    = nullptr;
+    constexpr bool valid() const noexcept {
+        return s_w2 != nullptr && ev_csr_ready != nullptr && ev_sh_done != nullptr &&
+               ev_w1w3_pdl != nullptr && ev_w2_done != nullptr;
+    }
+};
+
+static __global__ void rt_lpt_poison_direct_mr_kernel(
+    ds41::comm::GpuDirectRingControl* ctrl,
+    ds41::comm::GpuRingDevState* ds
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        if (ds != nullptr) ds->fault_cached = 1u;
+        __threadfence_system();
+        if (ctrl != nullptr) {
+            atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault),
+                            ds41::comm::kRingStatusInvalidBounds);
+        }
+    }
+}
+
+template <int DMR_MODE>
+__global__ __launch_bounds__(128, 3)
+void rt_moe_decode_w1w3_lpt_redasync_kernel(
+    const uint8_t* __restrict__ x_fp8,
+    const uint8_t* __restrict__ x_scale,
+    const int32_t* __restrict__ expert_rows,
+    const float* __restrict__ pair_rw,
+    const int32_t* __restrict__ expert_offs,
+    const int32_t* __restrict__ active_exp,
+    const uint8_t* const* __restrict__ w1_ptrs,
+    const uint8_t* const* __restrict__ s1_ptrs,
+    const uint32_t* const* __restrict__ s1_offs,
+    const uint8_t* const* __restrict__ w3_ptrs,
+    const uint8_t* const* __restrict__ s3_ptrs,
+    const uint32_t* const* __restrict__ s3_offs,
+    uint8_t* __restrict__ act_fp8_out,
+    uint8_t* __restrict__ act_sc_out,
+    int K, int N,
+    const int32_t* __restrict__ d_num_active,
+    uint32_t* __restrict__ lpt_state,
+    LptDirectMrSink dmr_sink = {}
+) {
+    static_assert(DMR_MODE == 0 || DMR_MODE == 1);
+    using namespace detail;
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint64_t ef = evict_first_pol();
+    const uint64_t el = evict_last_pol();
+
+    pdl_wait<true>();
+
+    __shared__ LptComputeUnionT<false, false> sm;
+    __shared__ LptMetaSmemT<false>            meta;
+
+    begin_lpt_direct_mr<DMR_MODE>(meta, lpt_state, K, dmr_sink);
+
+    const int raw_n_act = *d_num_active;
+    const int n_act_clamped = (raw_n_act <= 0) ? 0 : min(raw_n_act, 8 * kTopK);
+    const int live_act = (n_act_clamped > 0)
+        ? build_c1_lpt_order_counted(expert_offs, n_act_clamped, meta.sm_lpt_ei, &sm.sm_offs_init[0])
+        : 0;
+
+    uint32_t* const work_ctr  = lpt_state + 0;
+    uint32_t* const w1_arrive = lpt_state + 6;
+    uint32_t* const ready_cnt = lpt_state + kLptStateOffDone;
+
+    const int n_ntiles    = (N + 31) >> 5;
+    const int total_tasks = live_act * n_ntiles;
+
+    bool pdl_fired = false;
+    int first_iter = 1;
+    while (total_tasks > 0) {
+        int task;
+        if (first_iter) {
+            task = static_cast<int>(blockIdx.x);
+            first_iter = 0;
+        } else {
+            if (tid == 0) {
+                meta.sm_task = static_cast<int>(gridDim.x) + static_cast<int>(atomicAdd(work_ctr, 1u));
+            }
+            __syncthreads();
+            task = meta.sm_task;
+        }
+        if (task >= total_tasks) break;
+
+        const int lpt_idx = task / n_ntiles;
+        const int nb      = task - lpt_idx * n_ntiles;
+        if (nb * 32 >= N) { __syncthreads(); continue; }
+
+        const int ei    = static_cast<int>(meta.sm_lpt_ei[lpt_idx]);
+        const int p0    = expert_offs[ei];
+        const int p1    = expert_offs[ei + 1];
+        const int m_cnt = p1 - p0;
+        if (m_cnt <= 0) { __syncthreads(); continue; }
+
+        const int e = active_exp[ei];
+        run_w1w3_tile_hybrid<false, false, true, 2>(
+            sm, meta, x_fp8, x_scale, expert_rows, pair_rw,
+            p0, m_cnt, e, nb, K, N,
+            w1_ptrs, s1_ptrs, s1_offs, w3_ptrs, s3_ptrs, s3_offs,
+            act_fp8_out, act_sc_out, ef, el, &pdl_fired);
+        __syncthreads();
+        if (tid == 0) {
+            red_async_release_gpu_add_u32(ready_cnt + ei, 1u);
+        }
+    }
+
+    if (!pdl_fired) {
+        pdl_launch_dependents<true>();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        if (atomic_add_acq_rel_gpu_u32(w1_arrive, 1u) + 1u == static_cast<uint32_t>(gridDim.x)) {
+            lpt_state[0] = 0u;
+            if constexpr (DMR_MODE != 0) {
+                lpt_state[4] = 0u;
+            }
+            lpt_state[6] = 0u;
+        }
+    }
+}
+
+template <int DMR_MODE>
+__global__ __launch_bounds__(128, 3)
+void rt_moe_decode_w2_lpt_redasync_kernel(
+    const uint8_t* __restrict__ act_fp8,
+    const uint8_t* __restrict__ act_scale,
+    const int32_t* __restrict__ expert_offs,
+    const int32_t* __restrict__ active_exp,
+    const int32_t* __restrict__ d_num_active,
+    const uint8_t* const* __restrict__ w2_ptrs,
+    const uint8_t* const* __restrict__ s2_ptrs,
+    W2Rows s2_offs,
+    const int32_t* __restrict__ expert_rows,
+    const uint8_t* __restrict__ pair_slot,
+    const float* __restrict__ shared_out,
+    float* __restrict__ pair_out,
+    float* __restrict__ moe_out,
+    uint32_t* __restrict__ tile_arrive,
+    uint32_t* __restrict__ lpt_state,
+    int H,
+    LptDirectMrSink sink
+) {
+    static_assert(DMR_MODE == 0 || DMR_MODE == 1);
+    using namespace detail;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    __shared__ LptComputeUnionT<false, false> sm;
+    __shared__ LptMetaSmemT<false>            meta;
+
+    const int raw_n_act = *d_num_active;
+    const int n_act_clamped = (raw_n_act <= 0) ? 0 : min(raw_n_act, 8 * kTopK);
+    const int live_act = (n_act_clamped > 0)
+        ? build_c1_lpt_order_counted(expert_offs, n_act_clamped, meta.sm_lpt_ei, &sm.sm_offs_init[0])
+        : 0;
+
+    float* tx = nullptr;
+    if constexpr (DMR_MODE == 1) {
+        if (tid == 0) {
+            uint32_t st = ld_acquire_gpu_u32(lpt_state + 5);
+            uint32_t backoff = 16u;
+            while (st == 0u) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                __nanosleep(backoff);
+                if (backoff < 256u) backoff <<= 1;
+#endif
+                st = ld_acquire_gpu_u32(lpt_state + 5);
+            }
+            meta.sm_dmr_status = static_cast<int>(st);
+        }
+        __syncthreads();
+        if (meta.sm_dmr_status == 1 && sink.ring_ds != nullptr) {
+            const uint64_t seq  = sink.ring_ds->gpu_seq_counter + 1ull;
+            const uint32_t sidx = ds41::comm::ring_slot_index(seq, sink.ring_ds->initial_seq);
+            tx = reinterpret_cast<float*>(sink.ring_ds->tx_buf[sidx]);
+        }
+    }
+
+    uint32_t* const w2_ctr    = lpt_state + 1;
+    uint32_t* const w2_arrive = lpt_state + 3;
+    uint32_t* const ready_cnt = lpt_state + kLptStateOffDone;
+
+    const int ntiles    = (H + 63) / 64;
+    const int tot_tasks = live_act * ntiles;
+    const bool discard  = ((reinterpret_cast<uintptr_t>(pair_out) & 127u) == 0u) && ((H & 63) == 0);
+    const uint64_t ef   = evict_first_pol();
+    const uint64_t el   = evict_last_pol();
+    bool shared_ready   = true;
+    int last_ready_ei   = -1;
+
+    while (tot_tasks > 0) {
+        if (tid == 0) meta.sm_task = static_cast<int>(atomicAdd(w2_ctr, 1u));
+        __syncthreads();
+        const int task = meta.sm_task;
+        if (task >= tot_tasks) break;
+
+        const int lpt_idx = task / ntiles;
+        const int nt      = task - lpt_idx * ntiles;
+        const int ei      = static_cast<int>(meta.sm_lpt_ei[lpt_idx]);
+        const int p0      = expert_offs[ei];
+        const int count   = expert_offs[ei + 1] - p0;
+        if (count <= 0) { __syncthreads(); continue; }
+
+        const int e = active_exp[ei];
+        run_w2_tile_lockfree<kMoeInterPerRank, false, false, true, DMR_MODE, true, true>(
+            sm, meta, act_fp8, act_scale, expert_rows, pair_slot,
+            p0, count, e, nt, ntiles, H, w2_ptrs, s2_ptrs, s2_offs,
+            shared_out, pair_out, moe_out, tile_arrive, nullptr, shared_ready, discard, ef, el,
+            tx, sink.M, 0, 0, 0u, sink.ring_ctrl, nullptr, 0u, 0ull,
+            ready_cnt, ei, &last_ready_ei);
+        __syncthreads();
+    }
+
+    // PTX §9.7.13.13 / CUDA §4.6.5: every programmatic dependent grid must execute
+    // griddepcontrol.wait before completion (deferred after all useful W2 tiles).
+    pdl_wait<true>();
+
+    if constexpr (DMR_MODE == 1) {
+        __threadfence();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        meta.sm_task = (atomic_add_acq_rel_gpu_u32(w2_arrive, 1u) + 1u == static_cast<uint32_t>(gridDim.x)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (meta.sm_task != 0) {
+        for (int i = tid; i < n_act_clamped; i += 128) {
+            ready_cnt[i] = 0u;
+        }
+        if (tid == 0) {
+            lpt_state[1] = 0u;
+            lpt_state[3] = 0u;
+            if constexpr (DMR_MODE == 1) {
+                lpt_state[5] = 0u;
+            }
+        }
+        if constexpr (DMR_MODE == 1) {
+            __syncthreads();
+            if (tid == 0 && sink.ring_ctrl != nullptr && sink.ring_ds != nullptr) {
+                if (live_act > 0 && meta.sm_dmr_status == 1) {
+                    (void)ds41::comm::ds41_ring_signal_ready_device(
+                        sink.ring_ctrl, sink.op,
+                        static_cast<uint64_t>(sink.M) * static_cast<uint64_t>(H),
+                        static_cast<uint32_t>(sizeof(float)), sink.flags,
+                        sink.ring_ds, /*skip_ctrl_fault_check=*/true);
+                } else if (live_act <= 0) {
+                    sink.ring_ds->fault_cached = 1u;
+                    __threadfence_system();
+                    atomicOr_system(reinterpret_cast<unsigned int*>(&sink.ring_ctrl->fault),
+                                    ds41::comm::kRingStatusInvalidBounds);
+                }
+            }
+        }
+    }
+}
+
+namespace detail {
+inline std::atomic<uint64_t>& c1_pdl_redasync_prepared_mask() noexcept {
+    static std::atomic<uint64_t> mask{0ull};
+    return mask;
+}
+inline bool c1_pdl_redasync_is_prepared(int dev) noexcept {
+    if (dev < 0 || dev >= 64) return false;
+    return (c1_pdl_redasync_prepared_mask().load(std::memory_order_acquire) & (1ull << dev)) != 0ull;
+}
+} // namespace detail
+
+inline cudaError_t prepare_c1_pdl_redasync_kernels() {
+    int dev = -1;
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+    auto cfg = [](auto fn) -> cudaError_t {
+        cudaError_t err = cudaFuncSetAttribute(
+            fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        if (err != cudaSuccess) return err;
+        int ctas = 0;
+        err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, fn, 128, 0);
+        if (err != cudaSuccess) return err;
+        if (ctas < 3) return cudaErrorInvalidConfiguration;
+        return cudaSuccess;
+    };
+    e = cfg(rt_moe_decode_w1w3_lpt_redasync_kernel<0>);
+    if (e != cudaSuccess) return e;
+    e = cfg(rt_moe_decode_w1w3_lpt_redasync_kernel<1>);
+    if (e != cudaSuccess) return e;
+    e = cfg(rt_moe_decode_w2_lpt_redasync_kernel<0>);
+    if (e != cudaSuccess) return e;
+    e = cfg(rt_moe_decode_w2_lpt_redasync_kernel<1>);
+    if (e != cudaSuccess) return e;
+    if (dev >= 0 && dev < 64) {
+        detail::c1_pdl_redasync_prepared_mask().fetch_or(1ull << dev, std::memory_order_release);
+    }
+    return cudaSuccess;
+}
+
+// ============================================================================
 // 3. SINGLE PERSISTENT LPT-SORTED WORK-STEALING HYBRID MoE DECODE KERNEL
 //    (ONE Launch for BOTH W1W3 + W2 + Canonical Combine!)
 //    - INPLACE_TICKET = false (M <= 26): Lock-free LPT W2 -> pair_out + 6th-arriver
@@ -3376,7 +3780,8 @@ inline bool launch_decode_moe_lpt_ordered(
     int early_w2_override = -1,
     int early_w2_k_ready_override = -1,
     int early_w2_frac_den_override = -1,
-    c1::Options c1_opts = {}
+    c1::Options c1_opts = {},
+    LptPdlRedAsyncCtx pdl_ra = {}
 ) {
     const W2Rows rows = detail::w2_rows(d_s2_ptrs, d_s2_offs, H, I_rank);
     const bool is_wh2w   = (dmr_sink.mode == LptDirectMrMode::WORMHOLE_2WAVE) &&
@@ -3397,21 +3802,143 @@ inline bool launch_decode_moe_lpt_ordered(
         constexpr bool M32 = decltype(m32_tag)::value;
         constexpr bool INP = decltype(inp_tag)::value;
         constexpr int DMR  = decltype(dmr_tag)::value;
-        // Use ordinary launches on both sides of the event. In particular W2
-        // cannot start under PDL before all W1W3 writes and the join complete.
+#if CUDART_VERSION >= 12030
+        if constexpr (KD == kMoeInterPerRank && !F16 && !M32 && !INP &&
+                      (DMR == 0 || DMR == 1) && decltype(w1w3_tag)::value && decltype(w2_tag)::value) {
+            if (pdl_ra.valid() &&
+                c1_moe_pdl_redasync_supported(
+                    M, H, I_rank, split, mode, DMR,
+                    decltype(w1w3_tag)::value, decltype(w2_tag)::value, use_pdl)) {
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess) {
+                    joined = false;
+                    return;
+                }
+                const bool capturing = (cap_status != cudaStreamCaptureStatusNone);
+                int cur_dev = -1;
+                if (cudaGetDevice(&cur_dev) != cudaSuccess ||
+                    !detail::c1_pdl_redasync_is_prepared(cur_dev)) {
+                    if (capturing || prepare_c1_pdl_redasync_kernels() != cudaSuccess) {
+                        joined = false;
+                        return;
+                    }
+                }
+
+                // Order CSR metadata & Shared-W2 visibility onto s_w2_ BEFORE submitting W1/W3
+                // so a failure here leaves zero submitted kernels or dirty lpt_state.
+                if (cudaEventRecord(pdl_ra.ev_csr_ready, stream) != cudaSuccess ||
+                    cudaStreamWaitEvent(pdl_ra.s_w2, pdl_ra.ev_csr_ready, 0) != cudaSuccess ||
+                    cudaStreamWaitEvent(pdl_ra.s_w2, pdl_ra.ev_sh_done, 0) != cudaSuccess) {
+                    joined = false;
+                    return;
+                }
+
+                cudaLaunchAttribute w1_attrs[2]{};
+                w1_attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                w1_attrs[0].val.programmaticStreamSerializationAllowed = 1;
+                w1_attrs[1].id = cudaLaunchAttributeProgrammaticEvent;
+                w1_attrs[1].val.programmaticEvent.event = pdl_ra.ev_w1w3_pdl;
+                w1_attrs[1].val.programmaticEvent.flags = cudaEventRecordDefault;
+                w1_attrs[1].val.programmaticEvent.triggerAtBlockStart = 0;
+
+                cudaLaunchConfig_t w1_cfg{};
+                w1_cfg.gridDim = dim3(grid);
+                w1_cfg.blockDim = dim3(128);
+                w1_cfg.dynamicSmemBytes = 0;
+                w1_cfg.stream = stream;
+                w1_cfg.attrs = w1_attrs;
+                w1_cfg.numAttrs = 2u;
+
+                if (cudaLaunchKernelEx(
+                        &w1_cfg, rt_moe_decode_w1w3_lpt_redasync_kernel<DMR>,
+                        d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+                        d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
+                        d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink) != cudaSuccess) {
+                    joined = false;
+                    return;
+                }
+
+                auto recover_post_w1_failure = [&](bool w2_launched) {
+                    if (!capturing) {
+                        const cudaError_t s1 = cudaStreamSynchronize(stream);
+                        const cudaError_t s2 = cudaStreamSynchronize(pdl_ra.s_w2);
+                        bool clean_ok = (s1 == cudaSuccess && s2 == cudaSuccess);
+                        if (clean_ok) {
+                            cudaError_t s3 = cudaMemsetAsync(
+                                d_lpt_state, 0, kLptStateU32Count * sizeof(uint32_t), stream);
+                            if (s3 == cudaSuccess) s3 = cudaStreamSynchronize(stream);
+                            clean_ok = (s3 == cudaSuccess);
+                        }
+                        if constexpr (DMR == 1) {
+                            if (w2_launched) {
+                                // W2 may have advanced gpu_seq_counter / rung the Direct-MR doorbell;
+                                // poison the ring fail-closed so no subsequent collective can diverge.
+                                if (dmr_sink.ring_ctrl != nullptr || dmr_sink.ring_ds != nullptr) {
+                                    rt_lpt_poison_direct_mr_kernel<<<1, 1, 0, stream>>>(
+                                        dmr_sink.ring_ctrl, dmr_sink.ring_ds);
+                                    (void)cudaStreamSynchronize(stream);
+                                }
+                                clean_ok = false;
+                            }
+                        }
+                        if (!clean_ok && pdl_ra.fatal_out != nullptr) {
+                            *pdl_ra.fatal_out = true;
+                        }
+                    }
+                    joined = false;
+                };
+
+                if (cudaStreamWaitEvent(pdl_ra.s_w2, pdl_ra.ev_w1w3_pdl, 0) != cudaSuccess) {
+                    recover_post_w1_failure(/*w2_launched=*/false);
+                    return;
+                }
+
+                cudaLaunchConfig_t w2_cfg{};
+                w2_cfg.gridDim = dim3(grid);
+                w2_cfg.blockDim = dim3(128);
+                w2_cfg.dynamicSmemBytes = 0;
+                w2_cfg.stream = pdl_ra.s_w2;
+                if (cudaLaunchKernelEx(
+                        &w2_cfg, rt_moe_decode_w2_lpt_redasync_kernel<DMR>,
+                        d_act_fp8, d_act_sc, d_expert_offs, d_active_exp, d_num_active,
+                        d_w2_ptrs, d_s2_ptrs, rows, d_expert_rows, d_pair_slot,
+                        d_shared_out, d_pair_out, d_moe_out, d_tile_arrive, d_lpt_state, H, dmr_sink) != cudaSuccess) {
+                    recover_post_w1_failure(/*w2_launched=*/false);
+                    return;
+                }
+                if (cudaEventRecord(pdl_ra.ev_w2_done, pdl_ra.s_w2) != cudaSuccess ||
+                    cudaStreamWaitEvent(stream, pdl_ra.ev_w2_done, 0) != cudaSuccess) {
+                    recover_post_w1_failure(/*w2_launched=*/true);
+                    return;
+                }
+                joined = true;
+                return;
+            }
+        }
+#endif
+        // Fallback path: W1W3 immediately follows router_shared (before the shared_w2
+        // event join), so input-side PDL on W1W3 cleanly overlaps launch with router_shared.
+        // W2 still sits after the event join and stays non-PDL when RedAsync is not active.
         auto w1w3 = [&] {
             constexpr bool C1 = decltype(w1w3_tag)::value;
-            static const bool c_w1w3 = (
-                cudaFuncSetAttribute(
-                    rt_moe_decode_w1w3_lpt_kernel<F16, false, DMR, C1>,
-                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared),
-                true);
-            (void)c_w1w3;
-            rt_moe_decode_w1w3_lpt_kernel<F16, false, DMR, C1><<<grid, 128, 0, stream>>>(
-                d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
-                d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
-                d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink);
+            auto run_w1w3 = [&](auto pdl_tag) {
+                constexpr bool PDL = decltype(pdl_tag)::value;
+                auto kernel = rt_moe_decode_w1w3_lpt_kernel<F16, PDL, DMR, C1>;
+                static const bool c_w1w3 = (
+                    cudaFuncSetAttribute(
+                        kernel,
+                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                        cudaSharedmemCarveoutMaxShared),
+                    true);
+                (void)c_w1w3;
+                detail::launch_pdl_kernel<PDL>(
+                    dim3(grid), dim3(128), 0, stream, kernel,
+                    d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+                    d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
+                    d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink);
+            };
+            if (use_pdl) run_w1w3(std::true_type{});
+            else         run_w1w3(std::false_type{});
         };
         auto w2 = [&] {
             constexpr bool C1 = decltype(w2_tag)::value;

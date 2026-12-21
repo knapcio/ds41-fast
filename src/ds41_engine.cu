@@ -14,7 +14,9 @@
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_block_verify.hpp"
+#include "ds41_c1_decode.hpp"
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_predraft_compact.hpp"
@@ -30,6 +32,7 @@
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_cdfp16_ring_cuda.cuh"
 #include "ds41_prefill_w2_cdfp16_cuda.cuh"
+#include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_kv_state.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #define DS41_DSPARK_P17F_ENGINE_ONLY 1
@@ -42,6 +45,7 @@
 #include "ds41_sparknet_transport.cuh"
 #include "ds41_sampler.hpp"
 #include "ds41_sched.hpp"
+#include "ds41_mhc_sharded.hpp"
 #include "ds41_sharded_embed.hpp"
 #include "ds41_sharded_reads.cuh"
 #include "ds41_c1_dinkelbach.hpp"

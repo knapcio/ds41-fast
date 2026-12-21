@@ -84,11 +84,61 @@ struct ds41_engine_t {
     bool clairvoyant_b18_weight_explicit = false;
     bool wrong_path_reuse_enabled = true; // Pass 15S Wave 1: DS41_WRONG_PATH_REUSE (default 1) — stale-row target recycling (TVD=0)
     bool wpr_v2_enabled = true;           // Pass 23B Action 4: DS41_WPR_V2 (default 1) — multi-depth stale target recycling (<=4 depths, BINV=1, TVD=0)
+    bool wpr_no_stale_promo = true;       // Wave 4: DS41_WPR_NO_STALE_PROMO (default 1; =0 rollback) — suppress WPR Case 4/5 synthetic stale insertions (TVD=0)
+    bool w4_prune_stats = false;          // Diagnostic-only opt-in: DS41_W4_PRUNE_STATS (default 0) — rank-0 Wave-4 provenance counters & summary log
+    uint64_t wpr_agree_primary = 0;       // WPR provenance: Case 1 primary agreement boosts (candidate-level)
+    uint64_t wpr_agree_fork = 0;          // WPR provenance: Case 2/3 genuine DSpark fork agreement boosts (candidate-level)
+    uint64_t wpr_promo_inserted = 0;      // WPR provenance: Case 4/5 synthetic stale-candidate insertions (candidate-level)
+    uint64_t wpr_promo_suppressed = 0;    // WPR provenance: Case 4/5 synthetic insertions suppressed by DS41_WPR_NO_STALE_PROMO=1
+    uint64_t w4_exec_forks = 0;           // Materialized C1 fork branches executed on rank 0 (after cap/SAM/row/KV filtering)
+    uint64_t w4_exec_promo_forks = 0;     // Materialized C1 fork branches originating from WPR Case 4/5 synthetic promotions
+    uint64_t w4_sib_hits = 0;             // Materialized C1 fork branches that won verification on rank 0
+    uint64_t w4_promo_sib_hits = 0;       // Materialized WPR Case 4/5 synthetic-promo fork branches that won verification
+    uint64_t dual_conf_eligible = 0;      // DualConf steps passing enable + temperature gate + k_neural >= 2
+    uint64_t dual_conf_cut = 0;           // DualConf steps that shortened k_neural
+    uint64_t dual_conf_invalid = 0;       // DualConf eligible steps skipped due to missing/sentinel/non-finite conf or p1
+    uint64_t dual_conf_cut_depth[8]{};    // Histogram of DualConf cut depths [1..7]
+    uint64_t w4_stats_steps = 0;          // C1 Bayes-tree steps observed while DS41_W4_PRUNE_STATS=1
+
+    void log_w4_prune_stats(const char* tag) const noexcept {
+        if (!w4_prune_stats || cfg.rank != 0) return;
+        std::fprintf(stderr,
+            "[ds41_w4_stats] rank=0 tag=%s steps=%llu wpr_agree_primary=%llu wpr_agree_fork=%llu "
+            "wpr_promo_inserted=%llu wpr_promo_suppressed=%llu exec_forks=%llu exec_promo_forks=%llu "
+            "sib_hits=%llu promo_sib_hits=%llu "
+            "dual_conf_eligible=%llu dual_conf_cut=%llu dual_conf_invalid=%llu "
+            "dual_conf_cut_depth=[d1=%llu,d2=%llu,d3=%llu,d4=%llu,d5=%llu,d6=%llu,d7=%llu]\n",
+            tag ? tag : "summary",
+            static_cast<unsigned long long>(w4_stats_steps),
+            static_cast<unsigned long long>(wpr_agree_primary),
+            static_cast<unsigned long long>(wpr_agree_fork),
+            static_cast<unsigned long long>(wpr_promo_inserted),
+            static_cast<unsigned long long>(wpr_promo_suppressed),
+            static_cast<unsigned long long>(w4_exec_forks),
+            static_cast<unsigned long long>(w4_exec_promo_forks),
+            static_cast<unsigned long long>(w4_sib_hits),
+            static_cast<unsigned long long>(w4_promo_sib_hits),
+            static_cast<unsigned long long>(dual_conf_eligible),
+            static_cast<unsigned long long>(dual_conf_cut),
+            static_cast<unsigned long long>(dual_conf_invalid),
+            static_cast<unsigned long long>(dual_conf_cut_depth[1]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[2]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[3]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[4]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[5]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[6]),
+            static_cast<unsigned long long>(dual_conf_cut_depth[7]));
+    }
+
     bool c1_bayes_dynamic_tree_enabled = true; // Pass 23A: DS41_C1_BAYES_DYNAMIC_TREE (default 1) — C1 exact renewal tree K=0..7, F=0..2
-    int32_t c1_tree_max_forks = 4;             // DS41_C1_TREE_MAX_FORKS (default 4 when dynamic tree ON; =1..2 narrower; =0 off)
+    int32_t c1_tree_max_forks = 1;             // DS41_C1_TREE_MAX_FORKS (default 1; =2..4 wider; =0 off)
     int32_t c1_tree_min_k = 1;                 // DS41_C1_TREE_MIN_K (default 1, supports 0..7)
     bool c1_tree_ratio_plan = true;
     bool c1_routing_tree = true;
+    ds41::c1::TreeCostV2Config c1_tree_cost_v2{};
+    ds41::c1::TreePlantIdTable c1_tree_plant_id{};
+    ds41::routing::DualConfCutoffConfig c1_dual_conf_cfg{}; // Wave 4 opt-in: DS41_C1_DUAL_CONF_CUTOFF (default 0, TVD=0)
+    ds41::routing::C2TCalibratorConfig c1_c2t_calib_cfg{};  // Opt-in: DS41_C1_C2T_CALIB (default 0, 30-param logistic, TVD=0, BINV=1)
     ds41::p36c::TreePolicy tree_policy{};
     ds41::StaticSpecCostTable static_spec_cost{}; // Pass 23A: Calibrated GB10 deterministic latency table (env-overridable, BINV=1 exact)
     ds41::gumbel_top8::C1BayesRenewalTreeController c1_bayes_tree_ctrl{}; // Pass 16G/16N/23A: causal EMA lambda_ema + online-calibrated latency curve
@@ -146,6 +196,7 @@ struct ds41_engine_t {
     std::ofstream trace_dump_file;
     uint64_t trace_dump_step = 0u;
     bool batch_prefill_enabled = true; // Pass 10C: DS41_BATCH_PREFILL (default 1) — pack multi-request short prefill!
+    bool paired_32k_ready = false;     // Opt-in DS41_PREFILL_PAIRED_32K_W1W3=1 cluster-agreed 32K W1/W3 scratch ready.
     uint64_t end_early_releases = 0;
     ds41::ParkedSlotPrefixManager parked_mgr{ds41::ParkedSlotPrefixManager::kDefaultMinPrefixTokens};
     // DS41_PREFIX_RESUME (0 off by default, 1 strict, 2 cone): cone resume from parked slots.

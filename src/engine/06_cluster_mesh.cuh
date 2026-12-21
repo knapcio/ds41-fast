@@ -1084,7 +1084,7 @@ public:
 #endif
                 if (world_size_ == 4) {
                     hooks.ar_overlap_supported = true;
-                    hooks.set_next_ar_overlap_fn = [this](std::function<void(cudaStream_t)> fn) {
+                    hooks.set_next_ar_overlap_fn = [this](std::function<bool(cudaStream_t)> fn) {
                         this->next_ar_overlap_fn_ = std::move(fn);
                     };
                 }
@@ -1098,6 +1098,7 @@ public:
         hooks.sp_w2_overlap_enabled     = sp_w2_overlap_enabled_;
         hooks.ring_decode_ag_enabled    = ring_direct_active() && ring_decode_ag_enabled_;
         hooks.dspark_ring_graph_enabled = ring_direct_active() && dspark_ring_graph_enabled_;
+        hooks.poison_ring               = [this]() { this->mark_poisoned(); };
         if (world_size_ == 4) {
             hooks.allgather_bf16 = [this](
                 const __nv_bfloat16* d_in_local, __nv_bfloat16* d_out_all,
@@ -1143,9 +1144,11 @@ public:
                 const size_t max_q_bytes = std::min(
                     roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
                 if (max_q_bytes >= 256u * sizeof(float)) {
-                    hooks.w2_direct_mr_enabled     = true;
-                    hooks.w2_direct_mr_max_q_bytes = max_q_bytes;
-                    hooks.w2_direct_mr_ring_ds     = static_cast<void*>(ring_alloc_.dev_state());
+                    hooks.w2_direct_mr_enabled            = true;
+                    hooks.w2_direct_mr_ring_slots         = ds41::comm::kGpuDirectRingSlots;
+                    hooks.w2_direct_mr_max_q_bytes        = max_q_bytes;
+                    hooks.w2_direct_mr_pairwise_min_bytes = ring_proxy_.pairwise_min_bytes();
+                    hooks.w2_direct_mr_ring_ds            = static_cast<void*>(ring_alloc_.dev_state());
                     hooks.w2_direct_mr_reserve_tx  = [this](
                         uint32_t desc_idx, size_t q_elems, size_t pad_zero_start, size_t pad_zero_count,
                         float* d_local_q_f32, cudaStream_t stream, uint32_t pad_rank_mask
@@ -1174,6 +1177,22 @@ public:
                             d_local_q_f32, d_out_bf16, d_out_bf16_b, q_elems,
                             dst_row_stride, band_cols, band_col_base, split_ma_sp, stream, seq_lag);
                     };
+#if defined(DS41_RING_HAS_W2_DECOUPLED_TX)
+                    hooks.w2_direct_mr_signal_tx_decoupled = [this](
+                        size_t q_elems, cudaStream_t stream, uint32_t desc_idx, uint32_t band_slot
+                    ) -> bool {
+                        return this->ring_w2_direct_mr_signal_tx_decoupled(q_elems, stream, desc_idx, band_slot);
+                    };
+                    hooks.w2_direct_mr_wait_reduce_band = [this](
+                        const float* d_local_q_f32, uint16_t* d_out_bf16, uint16_t* d_out_bf16_b,
+                        size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+                        int split_ma_sp, cudaStream_t stream, uint32_t band_slot
+                    ) -> bool {
+                        return this->ring_w2_direct_mr_wait_reduce_band(
+                            d_local_q_f32, d_out_bf16, d_out_bf16_b, q_elems,
+                            dst_row_stride, band_cols, band_col_base, split_ma_sp, stream, band_slot);
+                    };
+#endif
                     if (w2_direct_mr_cdfp16_enabled_ && p16l_ws_.ready()) {
                         hooks.w2_direct_mr_cdfp16_enabled     = true;
                         hooks.w2_direct_mr_cdfp16_cap_q_elems = p16l_ws_.cap_q_elems;
@@ -1977,11 +1996,13 @@ public:
         const WireEngramLookaheadHdr* inline_lookahead_hdr = nullptr,
         const int32_t* inline_lookahead_tokens = nullptr,
         uint32_t vision_chunk_seq = 0u,
-        const WirePrefillSlice* prefill_slice = nullptr
+        const WirePrefillSlice* prefill_slice = nullptr,
+        const WirePaired32k* paired_32k = nullptr
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (M <= 0 || !slot_ids || !token_ids || !positions) return false;
         if (prefill_slice != nullptr && !prefill_slice->valid()) return false;
+        if (paired_32k != nullptr && !paired_32k->valid(M)) return false;
 
         const bool has_sp = (sample_params != nullptr);
         const bool has_snap = (B_snap > 0 && snap_slot_ids != nullptr && snap_ks != nullptr);
@@ -1998,7 +2019,8 @@ public:
                                    (has_la ? kFwdFlagInlineEngramLookahead : 0u) |
                                    (has_inline_trunc ? kFwdFlagInlineTruncate : 0u) |
                                    (has_vis_seq ? kFwdFlagHasVisionChunk : 0u) |
-                                   (prefill_slice ? kFwdFlagPrefillSlice : 0u);
+                                   (prefill_slice ? kFwdFlagPrefillSlice : 0u) |
+                                   (paired_32k ? kFwdFlagPaired32k : 0u);
         StepCmdHeader hdr{kCtrlMagic, CMD_FORWARD, static_cast<uint32_t>(M),
                           hdr_flags, prompt_total_len};
         const size_t meta_bytes = static_cast<size_t>(M) * sizeof(int32_t);
@@ -2013,7 +2035,8 @@ public:
         const size_t trunc_bytes = has_inline_trunc ? pending_trunc_.inline_payload_bytes() : 0u;
         const size_t vis_seq_bytes = has_vis_seq ? sizeof(uint32_t) : 0u;
         const size_t total = sizeof(hdr) + 3u * meta_bytes + sp_bytes + snap_bytes + fork_bytes + la_bytes + trunc_bytes + vis_seq_bytes +
-                             (prefill_slice ? sizeof(WirePrefillSlice) : 0u);
+                             (prefill_slice ? sizeof(WirePrefillSlice) : 0u) +
+                             (paired_32k ? sizeof(WirePaired32k) : 0u);
 
         tx_cmd_buf_.resize(total);
         uint8_t* p = tx_cmd_buf_.data();
@@ -2072,6 +2095,10 @@ public:
         if (prefill_slice) {
             std::memcpy(p, prefill_slice, sizeof(WirePrefillSlice));
             p += sizeof(WirePrefillSlice);
+        }
+        if (paired_32k) {
+            std::memcpy(p, paired_32k, sizeof(WirePaired32k));
+            p += sizeof(WirePaired32k);
         }
 
         // Vision-bearing forwards MUST travel over the exact same TCP FIFO as CMD_VISION_CHUNK
@@ -2476,6 +2503,7 @@ public:
     uint32_t last_worker_vis_chunk_seq() const noexcept { return worker_vis_chunk_seq_; }
     uint32_t last_worker_fwd_vis_seq() const noexcept { return worker_fwd_vis_seq_; }
     WirePrefillSlice last_worker_prefill_slice() const noexcept { return worker_prefill_slice_; }
+    WirePaired32k last_worker_paired_32k() const noexcept { return worker_paired_32k_; }
 
     // Shared command deserializer used identically by BOTH Rail-0 RDMA ctrl and buffered TCP ctrl!
     template <typename ByteReader>
@@ -2751,7 +2779,11 @@ public:
         }
         if (hdr.op == CMD_FORWARD) {
             const uint32_t M = hdr.count;
-            if (M == 0 || M > static_cast<uint32_t>(ds41::runtime::kMaxPrefillBatch)) {
+            const bool is_paired_32k = (hdr.flags & kFwdFlagPaired32k) != 0u;
+            const uint32_t max_m = is_paired_32k
+                ? static_cast<uint32_t>(2 * ds41::runtime::kMaxPrefillBatch)
+                : static_cast<uint32_t>(ds41::runtime::kMaxPrefillBatch);
+            if (M == 0 || M > max_m) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -2812,8 +2844,13 @@ public:
             if ((hdr.flags & kFwdFlagInlineEngramLookahead) != 0u) {
                 WireEngramLookaheadHdr lah{};
                 if (!reader.read_exact(&lah, sizeof(WireEngramLookaheadHdr)) ||
-                    lah.next_m <= 0 ||
-                    lah.next_m > ds41::runtime::kMaxPrefillBatch) {
+                    !ds41::paired_32k::validate_lookahead_hdr(
+                        lah.slot_id, lah.pos0, lah.next_m,
+                        lah.next_pp_ab, lah.next_pp_ma, lah.reserved,
+                        ds41::kMaxSlots, ds41::runtime::kMaxPrefillBatch, ds41::kMaxCtx,
+                        is_paired_32k, hdr.flags,
+                        out_slots[0], out_positions[0], static_cast<int32_t>(M),
+                        hdr.prompt_total_len)) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -2852,6 +2889,20 @@ public:
                  !worker_prefill_slice_.valid())) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
+            }
+            worker_paired_32k_ = WirePaired32k{};
+            if ((hdr.flags & kFwdFlagPaired32k) != 0u) {
+                constexpr uint32_t kIncompatiblePairedFlags =
+                    kFwdFlagSeedPrefillDsparkWin | kFwdFlagLmHeadSliceTails |
+                    kFwdFlagInlineSnapshotSpec | kFwdFlagInlinePrepareFork |
+                    kFwdFlagHasVisionChunk | kFwdFlagVisionClass |
+                    kFwdFlagPrefillSlice | 8u | 16u;
+                if ((hdr.flags & kIncompatiblePairedFlags) != 0u ||
+                    !reader.read_exact(&worker_paired_32k_, sizeof(worker_paired_32k_)) ||
+                    !worker_paired_32k_.valid(static_cast<int>(M))) {
+                    poisoned_ = true;
+                    return WorkerPollStatus::Error;
+                }
             }
             return WorkerPollStatus::CmdForward;
         }
@@ -3105,6 +3156,14 @@ public:
             if (ctrl_spin_enabled_ && ctrl_spin_active_ && ctrl_spin_us_ > 0) {
                 const auto spin_deadline =
                     std::chrono::steady_clock::now() + std::chrono::microseconds(ctrl_spin_us_);
+                const bool wfet_on = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitCtrl);
+                const uint64_t wfet_ticks = wfet_on ? ds41::arm64_wfet::wfet_ticks() : 0ull;
+                const uint64_t wfet_spin_ticks = wfet_on ? ds41::arm64_wfet::spin_ticks() : 0ull;
+                const uint64_t spin_start_ticks = wfet_on ? ds41::arm64_wfet::read_cntvct() : 0ull;
+                const uint64_t spin_budget_ticks = wfet_on
+                    ? ds41::arm64_wfet::ns_to_ticks(static_cast<uint64_t>(ctrl_spin_us_) * 1000ull)
+                    : 0ull;
+                bool wfet_napping = false;
                 uint32_t iters = 0u;
                 for (;;) {
                     if (use_rdma) {
@@ -3119,7 +3178,8 @@ public:
                             return WorkerPollStatus::Error;
                         }
                     }
-                    if (rdma_ctrl_sync_.can_read_tcp() && (!use_rdma || (iters & 31u) == 0u)) {
+                    if (rdma_ctrl_sync_.can_read_tcp() &&
+                        (!use_rdma || wfet_napping || (iters & 31u) == 0u)) {
                         const int tr = ctrl_rx_buf_.try_fill_nonblocking(rank0_ctrl_fd_);
                         if (tr > 0) {
                             woke = true;
@@ -3128,6 +3188,20 @@ public:
                         if (tr < 0) {
                             worker_shutdown_ = true;
                             return WorkerPollStatus::CmdShutdown;
+                        }
+                    }
+                    if (wfet_on) {
+                        const uint64_t now_ticks = ds41::arm64_wfet::read_cntvct();
+                        const uint64_t elapsed_ticks = now_ticks - spin_start_ticks;
+                        if (elapsed_ticks >= spin_budget_ticks) {
+                            break;
+                        }
+                        if (wfet_napping || elapsed_ticks >= wfet_spin_ticks) {
+                            wfet_napping = true;
+                            const uint64_t rem_ticks = spin_budget_ticks - elapsed_ticks;
+                            const uint64_t step_ticks = (rem_ticks < wfet_ticks) ? rem_ticks : wfet_ticks;
+                            ds41::arm64_wfet::nap_until_ticks(now_ticks + step_ticks);
+                            continue;
                         }
                     }
                     cpu_pause_hint();
@@ -4182,7 +4256,7 @@ private:
         const bool has_pf =
             ring_wait_l2pf_enabled_ &&
             ((pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u));
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
 
         for (size_t off = 0u; off < num_elems; off += slot_cap_elems) {
@@ -4201,23 +4275,43 @@ private:
                 const unsigned int cta_threads = (cnt > 10240u) ? 1024u : 512u;
                 ds41::comm::ds41_ring_stage_and_signal_f32_kernel<<<1, cta_threads, 0, stream>>>(
                     d_ctrl, d_buf + off, op, static_cast<uint64_t>(cnt), flags, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
             } else {
                 const int stage_blocks = std::min<int>(48, ar_grid_blocks(cnt));
                 if (d_ds) {
                     ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                         d_ctrl, d_ds);
+                    if (cudaGetLastError() != cudaSuccess) {
+                        mark_poisoned();
+                        return false;
+                    }
                 }
                 ds41::comm::ds41_ring_stage_tx_f32_kernel<<<stage_blocks, 256, 0, stream>>>(
                     d_ctrl, d_buf + off, static_cast<uint64_t>(cnt), d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
                 ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
                     d_ctrl, op, static_cast<uint64_t>(cnt), static_cast<uint32_t>(sizeof(float)), flags, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
             }
 
             // Pass 17B: Run deferred mHC projection FIRST in the AR window (NIC TX is now in flight!),
             // then let the wait kernel use any remaining slack for L2 prefetch (Safety Spec #5).
             if (off == 0u && ar_overlap_fn) {
-                ar_overlap_fn(stream);
+                const bool overlap_ok = ar_overlap_fn(stream);
                 ar_overlap_fn = nullptr;
+                if (!overlap_ok) {
+                    mark_poisoned();
+                    return false;
+                }
             }
 
             if (chunk_rsag) {
@@ -4228,6 +4322,10 @@ private:
                 ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                     d_ctrl, static_cast<uint64_t>(cnt), 40000000u, 0ull, d_ds,
                     c_pf0, c_pb0, c_pf1, c_pb1);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
                 ds41::comm::ds41_ring_unpack_bf16ag_vec_kernel<<<wait_blocks, 256, 0, stream>>>(
                     d_ctrl, d_buf + off, nullptr, static_cast<uint64_t>(cnt), 0ull, d_ds);
 #else
@@ -4252,6 +4350,10 @@ private:
                     ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                         d_ctrl, static_cast<uint64_t>(cnt) * sizeof(float), 40000000u, 0ull, d_ds,
                         c_pf0, c_pb0, c_pf1, c_pb1);
+                    if (cudaGetLastError() != cudaSuccess) {
+                        mark_poisoned();
+                        return false;
+                    }
                     ds41::comm::ds41_ring_reduce4_f32_vec_kernel<<<wait_blocks, 256, 0, stream>>>(
                         d_ctrl, d_buf + off, nullptr, static_cast<uint64_t>(cnt), 0ull, d_ds, nullptr);
 #else
@@ -4261,10 +4363,14 @@ private:
 #endif
                 }
             }
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
         }
 
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        return true;
     }
 
     // Pass 15C: Blackwell sm_121a PDL + Fused GPU-Direct Ring AllReduce + mHC Post-Update +
@@ -4354,7 +4460,7 @@ private:
             : ds41::comm::GpuDirectRingOp::ALLREDUCE_F32_1HOP;
 
         if (out_executed) *out_executed = true;
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
 
         // 1. Stage local partial FP32 output & signal GPU-Direct Ring proxy
@@ -4362,23 +4468,43 @@ private:
             const unsigned int cta_threads = (num_elems > 10240u) ? 1024u : 512u;
             ds41::comm::ds41_ring_stage_and_signal_f32_kernel<<<1, cta_threads, 0, stream>>>(
                 d_ctrl, d_self_f32, op, static_cast<uint64_t>(num_elems), flags, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
         } else {
             const int stage_blocks = std::min<int>(48, ar_grid_blocks(num_elems));
             if (d_ds) {
                 ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                     d_ctrl, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
             }
             ds41::comm::ds41_ring_stage_tx_f32_kernel<<<stage_blocks, 256, 0, stream>>>(
                 d_ctrl, d_self_f32, static_cast<uint64_t>(num_elems), d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
                 d_ctrl, op, static_cast<uint64_t>(num_elems), static_cast<uint32_t>(sizeof(float)), flags, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
         }
 
         // Pass 17B: Run deferred mHC projection FIRST in the AR window (NIC TX is now in flight!),
         // producing fresh `d_hc_post_`/`d_hc_comb_`/`d_pre_mix_*` before wait + fused epilogue!
         if (ar_overlap_fn) {
-            ar_overlap_fn(stream);
+            const bool overlap_ok = ar_overlap_fn(stream);
             ar_overlap_fn = nullptr;
+            if (!overlap_ok) {
+                mark_poisoned();
+                return false;
+            }
         }
 
         // 2. Wait + Fused Ring-mHC Epilogue (PDL strictly M<=16; USE_PDL=false for M=17..96; ZERO `[M, 5120]` `d_sub_out` round-trip!)
@@ -4389,6 +4515,10 @@ private:
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
                 c_pf0, c_pb0, c_pf1, c_pb1);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ep_err = ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
                 allow_pdl, d_ctrl, d_ds, 0ull,
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
@@ -4408,15 +4538,23 @@ private:
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems) * sizeof(float), 40000000u, 0ull, d_ds,
                 c_pf0, c_pb0, c_pf1, c_pb1);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ep_err = ds41::pdl_epilogue::launch_ring_reduce4_f32_fused_mhc_epilogue(
                 allow_pdl, d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
                 d_pdl_scratch, M, H, eps, stream);
         }
+        if (ep_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
 
         record_ring_pending_stream(stream);
-        return (ep_err == cudaSuccess) && (cudaGetLastError() == cudaSuccess);
+        return true;
     }
 
     // Pass 17F.1: DSpark 3L Body Fused Ring AllReduce + mHC-Behind-AR + Post-Update/Norm/Quant Epilogue.
@@ -4503,22 +4641,41 @@ private:
                 const unsigned int cta_threads = (num_elems > 10240u) ? 1024u : 512u;
                 ds41::comm::ds41_ring_stage_and_signal_f32_kernel<<<1, cta_threads, 0, stream>>>(
                     d_ctrl, p.d_self_f32, op, static_cast<uint64_t>(num_elems), flags, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
             } else {
                 const int stage_blocks = std::min<int>(48, ar_grid_blocks(num_elems));
                 if (d_ds) {
                     ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                         d_ctrl, d_ds);
+                    if (cudaGetLastError() != cudaSuccess) {
+                        mark_poisoned();
+                        return false;
+                    }
                 }
                 ds41::comm::ds41_ring_stage_tx_f32_kernel<<<stage_blocks, 256, 0, stream>>>(
                     d_ctrl, p.d_self_f32, static_cast<uint64_t>(num_elems), d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
                 ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
                     d_ctrl, op, static_cast<uint64_t>(num_elems), static_cast<uint32_t>(sizeof(float)), flags, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
             }
         }
 
         // 2. Launch DSpark mHC projection on `s_aux_` RIGHT AFTER TX signal (100% hidden behind RoCE wire!)
         if (p.after_stage_cb) {
-            p.after_stage_cb(stream);
+            if (!p.after_stage_cb(stream)) {
+                mark_poisoned();
+                return false;
+            }
         }
 
         // 3. 1-CTA NIC wait on `stream` (leaves 47 SMs completely free for `s_aux_` mHC projection!)
@@ -4532,14 +4689,21 @@ private:
                 d_ctrl, static_cast<uint64_t>(num_elems) * sizeof(float), 40000000u, 0ull, d_ds,
                 c_pf0, c_pb0, c_pf1, c_pb1);
         }
+        if (cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
 
         // 4. Sync `s_aux_` mHC completion before consuming `d_hc_post / d_hc_comb / d_next_pre_mix`
         if (p.after_wait_cb) {
-            p.after_wait_cb(stream);
+            if (!p.after_wait_cb(stream)) {
+                mark_poisoned();
+                return false;
+            }
         }
 
         // 5. Fused Ring Reduce4 / BF16-AG Unpack + DSpark mHC Post-Update + RMSNorm + MXFP8 Quant!
-        ds41::dspark_p17f::launch_dspark_ring_fused_mhc_epilogue(
+        const cudaError_t ep_err = ds41::dspark_p17f::launch_dspark_ring_fused_mhc_epilogue(
             use_rsag,
             d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
             p.d_h4_in, p.d_hc_post, p.d_hc_comb, p.d_next_pre_mix,
@@ -4548,9 +4712,13 @@ private:
             p.d_act_fp8_out, p.d_act_sc_out, p.d_x_pre_out,
             p.M, p.B, p.blk, p.H, p.eps,
             p.dedup_in, p.write_fp8, p.write_x_pre, stream);
+        if (ep_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
 
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        return true;
     }
 
     // Pass 15Q: Native 4-Wave Cut-Through Wormhole RoCE Begin/Finish Hooks (0-ULP, CUDA-Graph safe!).
@@ -4578,7 +4746,11 @@ private:
             : ds41::comm::GpuDirectRingOp::WORMHOLE_LOW_M_1HOP_AR;
         ds41::wormhole::launch_ring_wormhole_begin_op(d_ctrl, d_ds, op, M, flags, stream, use_pdl);
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
+        return true;
     }
 
     bool ring_wormhole_finish_allreduce_f32(float* d_out_f32, int M, bool /*high_m_rsag*/, cudaStream_t stream) {
@@ -4613,16 +4785,23 @@ private:
         if (next_ar_overlap_fn_) {
             auto ar_overlap_fn = std::move(next_ar_overlap_fn_);
             next_ar_overlap_fn_ = nullptr;
-            ar_overlap_fn(stream);
+            if (!ar_overlap_fn(stream)) {
+                mark_poisoned();
+                return false;
+            }
         }
 
-        ds41::wormhole::launch_ring_wormhole_wait_and_unpack(
+        const cudaError_t wh_err = ds41::wormhole::launch_ring_wormhole_wait_and_unpack(
             d_ctrl, d_ds, /*out_bf16=*/nullptr, d_out_f32, M, stream, 0ull,
             /*use_pdl=*/(M <= ds41::pdl_epilogue::kPdlMaxM),
             attach_pf ? pf_ptr0 : nullptr, attach_pf ? pf_bytes0 : 0u,
             attach_pf ? pf_ptr1 : nullptr, attach_pf ? pf_bytes1 : 0u);
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (wh_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
+        return true;
     }
 
     bool ring_wormhole_finish_fused_mhc_epilogue(
@@ -4682,21 +4861,29 @@ private:
         if (next_ar_overlap_fn_) {
             auto ar_overlap_fn = std::move(next_ar_overlap_fn_);
             next_ar_overlap_fn_ = nullptr;
-            ar_overlap_fn(stream);
+            if (!ar_overlap_fn(stream)) {
+                mark_poisoned();
+                return false;
+            }
         }
 
         const bool use_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         cudaError_t ep_err = cudaSuccess;
         if (high_m_rsag) {
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
+            cudaError_t werr = cudaSuccess;
             if (use_pdl) {
-                ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+                werr = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
                     dim3(1u), dim3(wait_thr), 0u, stream,
                     ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<true>,
                     d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
             } else {
                 ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<false><<<1u, wait_thr, 0u, stream>>>(
                     d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+            }
+            if (werr != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
             }
             ep_err = ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
                 use_pdl, d_ctrl, d_ds, 0ull,
@@ -4714,14 +4901,19 @@ private:
                 H, eps, 40000000u);
         } else {
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
+            cudaError_t werr = cudaSuccess;
             if (use_pdl) {
-                ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+                werr = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
                     dim3(1u), dim3(wait_thr), 0u, stream,
                     ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<true>,
                     d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
             } else {
                 ds41::wormhole::ds41_ring_wormhole_wait_waves_1warp_kernel<false><<<1u, wait_thr, 0u, stream>>>(
                     d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+            }
+            if (werr != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
             }
             ep_err = ds41::pdl_epilogue::launch_ring_reduce4_f32_fused_mhc_epilogue(
                 use_pdl, d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
@@ -4730,7 +4922,11 @@ private:
                 d_pdl_scratch, M, H, eps, stream, /*wormhole_wave_major=*/true);
         }
         record_ring_pending_stream(stream);
-        return (ep_err == cudaSuccess) && (cudaGetLastError() == cudaSuccess);
+        if ((ep_err != cudaSuccess) || (cudaGetLastError() != cudaSuccess)) {
+            mark_poisoned();
+            return false;
+        }
+        return true;
     }
 
 #if defined(DS41_RING_HAS_DECODE_DIRECT_MR)
@@ -4811,11 +5007,15 @@ private:
         if (prof) ++prof->allreduce_calls;
 
         // Pass 17B+17D: Run deferred mHC projection FIRST in the Direct-MR AR flight window!
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
-            ar_overlap_fn(stream);
+            const bool overlap_ok = ar_overlap_fn(stream);
             ar_overlap_fn = nullptr;
+            if (!overlap_ok) {
+                mark_poisoned();
+                return false;
+            }
         }
 
         if (use_rsag) {
@@ -4825,6 +5025,10 @@ private:
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
                 c_pf0, c_pb0, c_pf1, c_pb1);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_unpack_bf16ag_vec_kernel<<<wait_blocks, 256, 0, stream>>>(
                 d_ctrl, d_out_f32, nullptr, static_cast<uint64_t>(num_elems), 0ull, d_ds);
         } else if (num_elems <= 10240u) {
@@ -4838,11 +5042,19 @@ private:
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems) * sizeof(float), 40000000u, 0ull, d_ds,
                 c_pf0, c_pb0, c_pf1, c_pb1);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_reduce4_f32_vec_kernel<<<wait_blocks, 256, 0, stream>>>(
                 d_ctrl, d_out_f32, nullptr, static_cast<uint64_t>(num_elems), 0ull, d_ds, nullptr);
         }
+        if (cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        return true;
     }
 
     bool ring_direct_mr_finish_fused_mhc_epilogue(
@@ -4898,11 +5110,15 @@ private:
         if (prof) ++prof->allreduce_calls;
 
         // Pass 17B+17D: Run deferred mHC projection FIRST in the Direct-MR fused epilogue AR flight window!
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
-            ar_overlap_fn(stream);
+            const bool overlap_ok = ar_overlap_fn(stream);
             ar_overlap_fn = nullptr;
+            if (!overlap_ok) {
+                mark_poisoned();
+                return false;
+            }
         }
 
         const size_t num_elems = static_cast<size_t>(M) * static_cast<size_t>(H);
@@ -4913,6 +5129,10 @@ private:
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
                 c_pf0, c_pb0, c_pf1, c_pb1);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ep_err = ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
                 allow_pdl, d_ctrl, d_ds, 0ull,
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
@@ -4931,14 +5151,22 @@ private:
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems) * sizeof(float), 40000000u, 0ull, d_ds,
                 c_pf0, c_pb0, c_pf1, c_pb1);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ep_err = ds41::pdl_epilogue::launch_ring_reduce4_f32_fused_mhc_epilogue(
                 allow_pdl, d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
                 d_pdl_scratch, M, H, eps, stream);
         }
+        if (ep_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
         record_ring_pending_stream(stream);
-        return (ep_err == cudaSuccess) && (cudaGetLastError() == cudaSuccess);
+        return true;
     }
 
     bool ring_wormhole_2wave_finish_allreduce_f32(float* d_out_f32, int M, cudaStream_t stream) {
@@ -4971,29 +5199,38 @@ private:
         if (prof) ++prof->allreduce_calls;
 
         // Pass 17B+17D: Run deferred mHC projection FIRST in the 2-Wave Wormhole AR flight window!
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
-            ar_overlap_fn(stream);
+            const bool overlap_ok = ar_overlap_fn(stream);
             ar_overlap_fn = nullptr;
+            if (!overlap_ok) {
+                mark_poisoned();
+                return false;
+            }
         }
 
         const bool use_pdl = M <= ds41::pdl_epilogue::kPdlMaxM;
         uint32_t post_ns = 0u;
         const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, use_pdl, post_ns);
+        cudaError_t wh_err = cudaSuccess;
         if (ds41::l2pf_windows::pf_total_iters(post) > 0u) {
-            ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
+            wh_err = ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
                 d_ctrl, d_ds, /*out_bf16=*/nullptr, d_out_f32, M, stream, 0ull, /*use_pdl=*/false,
                 post.ptr[0], post.bytes[0], post.ptr[1], post.bytes[1], d_l2_post_cursor_,
                 [&] { fork_l2_post(post, post_ns, stream); });
         } else {
-            ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
+            wh_err = ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
                 d_ctrl, d_ds, /*out_bf16=*/nullptr, d_out_f32, M, stream, 0ull, use_pdl,
                 attach_pf ? pf_ptr0 : nullptr, attach_pf ? pf_bytes0 : 0u,
                 attach_pf ? pf_ptr1 : nullptr, attach_pf ? pf_bytes1 : 0u);
         }
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (wh_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
+        return true;
     }
 
     bool ring_wormhole_2wave_finish_fused_mhc_epilogue(
@@ -5048,19 +5285,24 @@ private:
         if (prof) ++prof->allreduce_calls;
 
         // Pass 17B+17D: Run deferred mHC projection FIRST in the 2-Wave Wormhole fused epilogue AR flight window!
-        std::function<void(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
+        std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
-            ar_overlap_fn(stream);
+            const bool overlap_ok = ar_overlap_fn(stream);
             ar_overlap_fn = nullptr;
+            if (!overlap_ok) {
+                mark_poisoned();
+                return false;
+            }
         }
 
         const bool use_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         uint32_t post_ns = 0u;
         const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, use_pdl, post_ns);
         const unsigned int wait_thr = attach_pf ? 256u : 32u;
+        cudaError_t werr = cudaSuccess;
         if (use_pdl) {
-            ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+            werr = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
                 dim3(1u), dim3(wait_thr), 0u, stream,
                 ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
                 d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1,
@@ -5069,10 +5311,17 @@ private:
             ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<false><<<1u, 256u, 0u, stream>>>(
                 d_ctrl, d_ds, 0ull, 40000000u, post.ptr[0], post.bytes[0], post.ptr[1], post.bytes[1],
                 d_l2_post_cursor_);
-            fork_l2_post(post, post_ns, stream);
+            werr = cudaGetLastError();
+            if (werr == cudaSuccess) {
+                fork_l2_post(post, post_ns, stream);
+            }
         } else {
             ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<false><<<1u, wait_thr, 0u, stream>>>(
                 d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+        }
+        if (werr != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
         }
         const cudaError_t ep_err = ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
             use_pdl, d_ctrl, d_ds, 0ull,
@@ -5080,7 +5329,11 @@ private:
             d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
             d_pdl_scratch, M, H, eps, stream, /*wormhole_subq=*/false, /*wormhole_2wave=*/true);
         record_ring_pending_stream(stream);
-        return (ep_err == cudaSuccess) && (cudaGetLastError() == cudaSuccess);
+        if (ep_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
+        return true;
     }
 
     bool ring_direct_mr_wait_allgather_bf16(size_t elems_per_rank, cudaStream_t stream,
@@ -5109,7 +5362,11 @@ private:
             d_ctrl, static_cast<uint64_t>(elems_per_rank) * sizeof(uint16_t), 40000000u, 0ull, d_ds,
             attach_pf ? pf_ptr : nullptr, attach_pf ? pf_bytes : 0u);
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
+        return true;
     }
 
     bool ring_direct_mr_finish_allgather_bf16(
@@ -5146,14 +5403,22 @@ private:
                 std::min<size_t>(48u, std::max<size_t>(1u, (work + 255u) / 256u)));
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(elems_per_rank) * sizeof(uint16_t), 40000000u, 0ull, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_unpack_allgather_bf16_vec_kernel<<<wait_blocks, 256, 0, stream>>>(
                 d_ctrl, d_out_all,
                 static_cast<uint64_t>(elems_per_rank),
                 static_cast<uint64_t>(elems_per_rank),
                 1ull, 0ull, 0ull, d_ds);
         }
+        if (cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        return true;
     }
 #endif
 
@@ -5208,47 +5473,69 @@ private:
             (num_chunks >= 2u) &&
             (!ring_proxy_.direct_mr_active() || first_chunk_q_bytes > ring_pairwise_min_bytes_);
 
-        auto launch_stage_signal = [&](size_t ci) {
+        auto launch_stage_signal = [&](size_t ci) -> bool {
             const size_t off = ci * chunk_q_elems;
             const size_t cnt = std::min(chunk_q_elems, q_elems - off);
             const int stage_blocks = std::min(block_cap, ar_grid_blocks(3u * cnt));
             if (d_ds) {
                 ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                     d_ctrl, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
             }
             ds41::comm::ds41_ring_stage_prefill_rs_f32_kernel<<<stage_blocks, 256, 0, stream>>>(
                 d_ctrl, d_in, static_cast<uint64_t>(q_elems),
                 static_cast<uint64_t>(off), static_cast<uint64_t>(cnt), d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
                 d_ctrl, ds41::comm::GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
                 static_cast<uint64_t>(cnt), static_cast<uint32_t>(sizeof(float)), flags, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
+            return true;
         };
-        auto launch_wait_reduce = [&](size_t ci, uint64_t seq_lag) {
+        auto launch_wait_reduce = [&](size_t ci, uint64_t seq_lag) -> bool {
             const size_t off = ci * chunk_q_elems;
             const size_t cnt = std::min(chunk_q_elems, q_elems - off);
             const int red_blocks = std::min(block_cap, ar_grid_blocks(cnt));
             ds41::comm::ds41_ring_wait_ready_1thread_kernel<<<1, 32, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(cnt), 40000000u, seq_lag, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_kernel<<<red_blocks, 256, 0, stream>>>(
                 d_ctrl, d_in, reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
                 static_cast<uint64_t>(q_elems),
                 static_cast<uint64_t>(off), static_cast<uint64_t>(cnt), seq_lag, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
+            return true;
         };
 
         if (pipeline_2stage) {
             // Prolog: stage(0) + signal(0)
-            launch_stage_signal(0u);
+            if (!launch_stage_signal(0u)) return false;
             // Steady-state: stage(i+1)+signal(i+1) while NIC transfers i; wait(i)+reduce(i) while NIC transfers i+1
             for (size_t ci = 0u; ci + 1u < num_chunks; ++ci) {
-                launch_stage_signal(ci + 1u);
-                launch_wait_reduce(ci, 1ull);
+                if (!launch_stage_signal(ci + 1u)) return false;
+                if (!launch_wait_reduce(ci, 1ull)) return false;
             }
             // Epilog: wait(N-1) + reduce(N-1)
-            launch_wait_reduce(num_chunks - 1u, 0ull);
+            if (!launch_wait_reduce(num_chunks - 1u, 0ull)) return false;
         } else {
             for (size_t ci = 0u; ci < num_chunks; ++ci) {
-                launch_stage_signal(ci);
-                launch_wait_reduce(ci, 0ull);
+                if (!launch_stage_signal(ci)) return false;
+                if (!launch_wait_reduce(ci, 0ull)) return false;
             }
         }
 
@@ -5295,7 +5582,11 @@ private:
             pad_rank_mask,
             seq_offset);
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
 
     bool ring_w2_direct_mr_signal_tx(size_t q_elems, cudaStream_t stream, uint32_t desc_idx) {
@@ -5326,7 +5617,11 @@ private:
             static_cast<uint64_t>(q_elems), static_cast<uint32_t>(sizeof(float)), flags, d_ds,
             static_cast<int>(desc_idx));
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
 
     bool ring_w2_direct_mr_wait_reduce(
@@ -5357,6 +5652,11 @@ private:
 
         ds41::comm::ds41_ring_wait_ready_1thread_kernel<<<1, 32, 0, stream>>>(
             d_ctrl, static_cast<uint64_t>(q_elems), 40000000u, seq_lag, d_ds);
+        record_ring_pending_stream(stream);
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
         ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_kernel<<<red_blocks, 256, 0, stream>>>(
             d_ctrl, d_local_q_f32,
             reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
@@ -5364,8 +5664,97 @@ private:
             static_cast<uint64_t>(q_elems),
             dst_row_stride, band_cols, band_col_base, split_ma_sp, seq_lag, d_ds);
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
     }
+
+#if defined(DS41_RING_HAS_W2_DECOUPLED_TX)
+    bool ring_w2_direct_mr_signal_tx_decoupled(
+        size_t q_elems, cudaStream_t stream, uint32_t desc_idx, uint32_t band_slot
+    ) {
+        if (q_elems == 0u) return true;
+        if (world_size_ != 4 || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (band_slot >= ds41::comm::kGpuDirectRingDecoupledBandSlots) return false;
+        const size_t max_q_bytes = std::min(
+            roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+        if (q_elems * sizeof(float) > max_q_bytes) return false;
+        if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
+        if (prof) ++prof->allreduce_calls;
+
+        ds41::comm::GpuDirectRingControl* d_ctrl = ring_alloc_.control_dev();
+        ds41::comm::GpuRingDevState* d_ds        = ring_alloc_.dev_state();
+        if (!d_ctrl || !d_ds) {
+            poisoned_ = true;
+            return false;
+        }
+        const uint32_t flags =
+            (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
+            ds41::comm::kRingFlagInlineHint |
+            ds41::comm::kRingFlagOutputBf16;
+        ds41::comm::ds41_ring_signal_ready_decoupled_kernel<<<1, 1, 0, stream>>>(
+            d_ctrl, ds41::comm::GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
+            static_cast<uint64_t>(q_elems), static_cast<uint32_t>(sizeof(float)), flags, d_ds,
+            static_cast<int>(desc_idx), band_slot);
+        record_ring_pending_stream(stream);
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
+    }
+
+    bool ring_w2_direct_mr_wait_reduce_band(
+        const float* d_local_q_f32, uint16_t* d_out_bf16, uint16_t* d_out_bf16_b,
+        size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+        int split_ma_sp, cudaStream_t stream, uint32_t band_slot
+    ) {
+        if (q_elems == 0u) return true;
+        if (world_size_ != 4 || !d_local_q_f32 || !d_out_bf16) return false;
+        if (band_slot >= ds41::comm::kGpuDirectRingDecoupledBandSlots) return false;
+        if (poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        ds41::comm::GpuDirectRingControl* d_ctrl = ring_alloc_.control_dev();
+        ds41::comm::GpuRingDevState* d_ds        = ring_alloc_.dev_state();
+        if (!d_ctrl || !d_ds) {
+            poisoned_ = true;
+            return false;
+        }
+        const bool is_secondary_stream = (main_stream_ != nullptr && stream != main_stream_);
+        const int block_cap = ds41::prefill_p16b::direct_mr_comm_blocks(
+            is_secondary_stream, w2_comm_blocks_env_set_, w2_comm_blocks_);
+        const int red_blocks = std::min(block_cap, ar_grid_blocks(q_elems));
+
+        ds41::comm::ds41_ring_wait_ready_band_kernel<<<1, 32, 0, stream>>>(
+            d_ctrl, static_cast<uint64_t>(q_elems), band_slot, 40000000u, d_ds);
+        record_ring_pending_stream(stream);
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel<<<red_blocks, 256, 0, stream>>>(
+            d_local_q_f32,
+            reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
+            reinterpret_cast<__nv_bfloat16*>(d_out_bf16_b),
+            static_cast<uint64_t>(q_elems),
+            dst_row_stride, band_cols, band_col_base, split_ma_sp, d_ds, band_slot);
+        record_ring_pending_stream(stream);
+        if (cudaGetLastError() != cudaSuccess) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        return true;
+    }
+#endif
 
     // Pass 16L: Strict 0-ULP Piggyback Certified Direct-MR CDFP-16 W2 Ring Operations.
     bool ring_w2_direct_mr_cdfp16_reserve_tx(
@@ -5394,7 +5783,11 @@ private:
             d_ctrl, d_ds, p16l_ws_, band_idx, num_bands, q_elems, max_slice_bytes, r1_codes_bytes,
             pad_zero_start, pad_zero_count, d_local_q_f32, stream);
         record_ring_pending_stream(stream);
-        return err == cudaSuccess;
+        if (err != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
+        return true;
     }
 
     bool ring_w2_direct_mr_cdfp16_signal_tx(size_t max_slice_bytes, cudaStream_t stream, uint32_t desc_idx) {
@@ -5420,7 +5813,11 @@ private:
         const cudaError_t err = ds41::prefill_p16l::cuda::launch_p16l_signal_tx(
             d_ctrl, d_ds, max_slice_bytes, rsbal_enabled_, stream, desc_idx);
         record_ring_pending_stream(stream);
-        return err == cudaSuccess;
+        if (err != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
+        return true;
     }
 
     bool ring_w2_direct_mr_cdfp16_wait_process(
@@ -5451,7 +5848,11 @@ private:
             q_elems, r1_codes_bytes, bmap_bytes, max_slice_bytes,
             dst_row_stride, band_cols, split_ma_sp, block_cap, stream);
         record_ring_pending_stream(stream);
-        return err == cudaSuccess;
+        if (err != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
+        return true;
     }
 #endif
 
@@ -5494,8 +5895,12 @@ private:
         const cudaError_t err = ds41::cdfp16::cuda::launch_cdfp16_ring_reducescatter_f32_to_bf16(
             d_ctrl, d_ds, cdfp16_ws_, rank_, d_in, d_out_bf16, total_elems,
             slot_cap_bytes, rsbal_enabled_, block_cap, stream);
+        if (err != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
         record_ring_pending_stream(stream);
-        return err == cudaSuccess;
+        return true;
     }
 
     // Pass 8B: 100% Async, CUDA-Graph-Capturable GPU-Polled 1-Hop Direct-MR Ring BF16 AllGather!
@@ -5540,17 +5945,33 @@ private:
                     d_ctrl, d_in_local + off,
                     ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
                     static_cast<uint64_t>(cnt), flags, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
             } else {
                 const int stage_blocks = std::min<int>(48, ar_grid_blocks((cnt + 1u) >> 1));
                 if (d_ds) {
                     ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                         d_ctrl, d_ds);
+                    if (cudaGetLastError() != cudaSuccess) {
+                        mark_poisoned();
+                        return false;
+                    }
                 }
                 ds41::comm::ds41_ring_stage_tx_bf16_kernel<<<stage_blocks, 256, 0, stream>>>(
                     d_ctrl, d_in_local + off, static_cast<uint64_t>(cnt), d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
                 ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
                     d_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
                     static_cast<uint64_t>(cnt), static_cast<uint32_t>(sizeof(uint16_t)), flags, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
             }
 
 #if defined(DS41_RING_HAS_1CTA_FASTPATH)
@@ -5569,6 +5990,10 @@ private:
 #if defined(DS41_RING_HAS_1THREAD_WAIT)
                 ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
                     d_ctrl, static_cast<uint64_t>(cnt) * sizeof(uint16_t), 40000000u, 0ull, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
                 ds41::comm::ds41_ring_unpack_allgather_bf16_vec_kernel<<<wait_blocks, 256, 0, stream>>>(
                     d_ctrl, d_out_all + off,
                     static_cast<uint64_t>(cnt),
@@ -5581,6 +6006,10 @@ private:
                     static_cast<uint64_t>(elems_per_rank),
                     1ull, 0ull);
 #endif
+            }
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
             }
         }
 
@@ -5643,13 +6072,21 @@ private:
             const unsigned int thr = ds41::comm::ring_1cta_bytes_threads(quarter_bytes);
             ds41::comm::ds41_ring_stage_and_signal_bytes_1cta_kernel<<<1, thr, 0, stream>>>(
                 d_ctrl, d_in_u8, static_cast<uint64_t>(quarter_bytes), flags, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel<<<1, thr, 0, stream>>>(
                 d_ctrl, d_out_u8,
                 static_cast<uint64_t>(quarter_bytes),
                 static_cast<uint64_t>(quarter_bytes),
                 0ull, skip_self, 40000000u, 0ull, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             record_ring_pending_stream(stream);
-            return cudaGetLastError() == cudaSuccess;
+            return true;
         }
 #endif
         const size_t first_chunk_bytes = std::min(slot_cap_bytes, quarter_bytes);
@@ -5664,7 +6101,7 @@ private:
                 reinterpret_cast<uintptr_t>(d_in_u8) | reinterpret_cast<uintptr_t>(d_out_u8)) & 15u) == 0u &&
                 ds41::comm::ring_wide_copy_mode() > 0;
         };
-        auto launch_stage_signal = [&](size_t ci) {
+        auto launch_stage_signal = [&](size_t ci) -> bool {
             const size_t off = ci * slot_cap_bytes;
             const size_t cnt = std::min(slot_cap_bytes, quarter_bytes - off);
             const size_t stage_work = ((cnt & 15u) == 0u) ? (cnt >> 4) : cnt;
@@ -5673,6 +6110,10 @@ private:
             if (d_ds) {
                 ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                     d_ctrl, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
             }
             if (wide_copy_ok(cnt)) {
                 ds41::comm::ds41_ring_stage_tx_bytes_wide_kernel<<<stage_blocks, 256, 0, stream>>>(
@@ -5681,11 +6122,20 @@ private:
                 ds41::comm::ds41_ring_stage_tx_bytes_kernel<<<stage_blocks, 256, 0, stream>>>(
                     d_ctrl, d_in_u8 + off, static_cast<uint64_t>(cnt), d_ds);
             }
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
                 d_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BYTES_1HOP,
                 static_cast<uint64_t>(cnt), 1u, flags, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
+            return true;
         };
-        auto launch_wait_unpack = [&](size_t ci, uint64_t seq_lag) {
+        auto launch_wait_unpack = [&](size_t ci, uint64_t seq_lag) -> bool {
             const size_t off = ci * slot_cap_bytes;
             const size_t cnt = std::min(slot_cap_bytes, quarter_bytes - off);
             const bool wide = wide_copy_ok(cnt);
@@ -5702,12 +6152,24 @@ private:
                 for (int k = 0; k < 3; ++k) {
                     ds41::comm::ds41_ring_wait_one_peer_kernel<<<1, 32, 0, stream>>>(
                         d_ctrl, static_cast<uint64_t>(cnt), k, 40000000u, seq_lag, d_ds);
+                    if (cudaGetLastError() != cudaSuccess) {
+                        mark_poisoned();
+                        return false;
+                    }
                     unpack_wide(k, k + 1, blocks);
+                    if (cudaGetLastError() != cudaSuccess) {
+                        mark_poisoned();
+                        return false;
+                    }
                 }
-                return;
+                return true;
             }
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(cnt), 40000000u, seq_lag, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             const size_t unpack_work =
                 ((cnt & 15u) == 0u && (quarter_bytes & 15u) == 0u)
                     ? ((num_unpack_ranks * cnt) >> 4)
@@ -5716,29 +6178,34 @@ private:
                 std::min<size_t>(block_cap, std::max<size_t>(1u, (unpack_work + 255u) / 256u)));
             if (wide) {
                 unpack_wide(0, skip_self != 0u ? 3 : 4, unpack_blocks);
-                return;
+            } else {
+                ds41::comm::ds41_ring_unpack_allgather_bytes_kernel<<<unpack_blocks, 256, 0, stream>>>(
+                    d_ctrl, d_out_u8,
+                    static_cast<uint64_t>(cnt),
+                    static_cast<uint64_t>(quarter_bytes),
+                    static_cast<uint64_t>(off),
+                    seq_lag,
+                    skip_self,
+                    d_ds);
             }
-            ds41::comm::ds41_ring_unpack_allgather_bytes_kernel<<<unpack_blocks, 256, 0, stream>>>(
-                d_ctrl, d_out_u8,
-                static_cast<uint64_t>(cnt),
-                static_cast<uint64_t>(quarter_bytes),
-                static_cast<uint64_t>(off),
-                seq_lag,
-                skip_self,
-                d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
+            return true;
         };
 
         if (pipeline_2stage) {
-            launch_stage_signal(0u);
+            if (!launch_stage_signal(0u)) return false;
             for (size_t ci = 0u; ci + 1u < num_chunks; ++ci) {
-                launch_stage_signal(ci + 1u);
-                launch_wait_unpack(ci, 1ull);
+                if (!launch_stage_signal(ci + 1u)) return false;
+                if (!launch_wait_unpack(ci, 1ull)) return false;
             }
-            launch_wait_unpack(num_chunks - 1u, 0ull);
+            if (!launch_wait_unpack(num_chunks - 1u, 0ull)) return false;
         } else {
             for (size_t ci = 0u; ci < num_chunks; ++ci) {
-                launch_stage_signal(ci);
-                launch_wait_unpack(ci, 0ull);
+                if (!launch_stage_signal(ci)) return false;
+                if (!launch_wait_unpack(ci, 0ull)) return false;
             }
         }
 
@@ -5792,8 +6259,12 @@ private:
             d_ctrl, d_ds, d_in_4q, d_out_4q, quarter_bytes, stream,
             max_chunk_bytes, flags, quarter_bytes, quarter_bytes,
             block_cap, pipeline_2stage);
+        if (err != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
         record_ring_pending_stream(stream);
-        return err == cudaSuccess;
+        return true;
     }
 #endif
 
@@ -5833,15 +6304,18 @@ private:
         const uint32_t flags =
             (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
             ds41::comm::kRingFlagInlineHint;
-        const size_t quarter_bytes = static_cast<size_t>(m_sp >> 2) * ds41::comm::kRingIdxQRowBytes;
-        const size_t first_chunk   = std::min(max_chunk_bytes, quarter_bytes);
-        const bool pipeline_2stage =
-            (!ring_proxy_.direct_mr_active() || first_chunk > ring_pairwise_min_bytes_);
+        const bool pipeline_2stage = ds41::comm::ring_row_chunk_pipeline_2stage_allowed(
+            static_cast<size_t>(m_sp >> 2), ds41::comm::kRingIdxQRowBytes,
+            max_chunk_bytes, ring_proxy_.direct_mr_active(), ring_pairwise_min_bytes_);
         const cudaError_t err = ds41::comm::launch_gpu_direct_ring_alltoall_idx_q(
             d_ctrl, d_ds, d_iq_in, d_iw_in, d_iq_out, d_iw_out, m_sp, stream,
             max_chunk_bytes, flags, (comm_blocks > 0) ? comm_blocks : 48, pipeline_2stage);
+        if (err != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
         record_ring_pending_stream(stream);
-        return err == cudaSuccess;
+        return true;
     }
 
     // Pass 16E: Zero-Copy Fused Direct-MR 1-Hop Strided Indexer TopK+TopK_n Reverse All-to-All.
@@ -5877,15 +6351,18 @@ private:
         const uint32_t flags =
             (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
             ds41::comm::kRingFlagInlineHint;
-        const size_t quarter_bytes = static_cast<size_t>(m_sp >> 2) * ds41::comm::kRingIdxTopkRowBytes;
-        const size_t first_chunk   = std::min(max_chunk_bytes, quarter_bytes);
-        const bool pipeline_2stage =
-            (!ring_proxy_.direct_mr_active() || first_chunk > ring_pairwise_min_bytes_);
+        const bool pipeline_2stage = ds41::comm::ring_row_chunk_pipeline_2stage_allowed(
+            static_cast<size_t>(m_sp >> 2), ds41::comm::kRingIdxTopkRowBytes,
+            max_chunk_bytes, ring_proxy_.direct_mr_active(), ring_pairwise_min_bytes_);
         const cudaError_t err = ds41::comm::launch_gpu_direct_ring_alltoall_idx_topk(
             d_ctrl, d_ds, d_topk_in, d_topk_n_in, d_topk_out, d_topk_n_out, m_sp, stream,
             max_chunk_bytes, flags, (comm_blocks > 0) ? comm_blocks : 48, pipeline_2stage);
+        if (err != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
         record_ring_pending_stream(stream);
-        return err == cudaSuccess;
+        return true;
     }
 #endif
 
@@ -7624,6 +8101,7 @@ private:
     WireNvmeKvCmd worker_nvme_kv_{};
     std::vector<WireNvmeKvLive> worker_nvme_kv_live_;
     WirePrefillSlice worker_prefill_slice_{};
+    WirePaired32k worker_paired_32k_{};
     PinnedHostBuf<float> h_ar_buf_;
     PinnedHostBuf<float> h_ar_pair_;
     // Pass 6A/6E/11A/14A/14D: Zero-Copy GPU-Polled Direct-4 RoCE Ring (36/12/3 MiB 1-chunk slots!)
@@ -7665,7 +8143,7 @@ private:
     cudaEvent_t                        ev_l2_post_join_         = nullptr;
     ds41::l2pf_windows::PostCursor*    d_l2_post_cursor_        = nullptr;
     bool                               l2_post_pending_         = false;
-    std::function<void(cudaStream_t)>  next_ar_overlap_fn_{};
+    std::function<bool(cudaStream_t)>  next_ar_overlap_fn_{};
     cudaStream_t                       main_stream_             = nullptr;
     bool                               sp_prefill_enabled_      = true;
     bool                               sp_w2_overlap_enabled_   = true;

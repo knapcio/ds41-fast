@@ -156,11 +156,52 @@ inline bool parse_mhc_side_stream_prefill(const char* v) noexcept {
 }
 
 // DS41_MHC_SIDE_STREAM_PRIO=low creates the side stream at the least priority;
-// anything else (default) at the greatest. Decode CUDA graphs are instantiated
-// without cudaGraphInstantiateFlagUseNodePriority, so the priority applies to
-// eager (non-graph) decode only and has no effect on graph replay.
+// anything else (default) at the greatest. With DS41_GRAPH_NODE_PRIO=1 (default),
+// decode/draft CUDA graphs are instantiated with
+// cudaGraphInstantiateFlagUseNodePriority and `stream_` runs at mid priority so
+// side-stream priority takes effect inside graph replay as well as eager decode.
 inline bool parse_mhc_side_stream_low_prio(const char* v) noexcept {
     return v != nullptr && std::strcmp(v, "low") == 0;
+}
+
+// DS41_GRAPH_NODE_PRIO (default 1): instantiate decode/draft CUDA graphs with
+// cudaGraphInstantiateFlagUseNodePriority and create the main compute stream at
+// mid priority between least and greatest, keeping s_mhc_ and s_aux_ at greatest
+// priority (unless DS41_MHC_SIDE_STREAM_PRIO=low is set for diagnostics).
+// Set 0 to restore default stream priority and graph instantiation without flags.
+inline bool parse_graph_node_prio(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return true;
+    return v[0] == '1' && v[1] == '\0';
+}
+
+inline bool env_graph_node_prio() noexcept {
+    return parse_graph_node_prio(std::getenv("DS41_GRAPH_NODE_PRIO"));
+}
+
+inline bool graph_node_prio_value_recognised(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || ((v[0] == '0' || v[0] == '1') && v[1] == '\0');
+}
+
+struct StreamPriorities {
+    int main_prio = 0;
+    int mhc_prio  = 0;
+    int aux_prio  = 0;
+};
+
+// CUDA stream priorities use numerically smaller integers for higher priority
+// (greatest_prio <= least_prio, e.g. -5 <= 0 on GB10). When node_prio is off,
+// main_prio stays 0 (default stream creation). When node_prio is on, main_prio
+// sits strictly between greatest and least whenever the device offers >= 3
+// levels, while s_aux_ stays at greatest priority and s_mhc_ uses greatest
+// priority (or least when DS41_MHC_SIDE_STREAM_PRIO=low).
+inline constexpr StreamPriorities resolve_stream_priorities(
+    int least_prio, int greatest_prio, bool node_prio, bool mhc_low
+) noexcept {
+    StreamPriorities p{};
+    p.main_prio = node_prio ? ((least_prio + greatest_prio) / 2) : 0;
+    p.mhc_prio  = mhc_low ? least_prio : greatest_prio;
+    p.aux_prio  = greatest_prio;
+    return p;
 }
 
 // The paired FP32 path already requires BINV's 40 splits, 1..8 rows and
@@ -300,13 +341,14 @@ inline bool can_defer_mhc_behind_ar(const MhcBehindArPolicyInput& in) noexcept {
 // ============================================================================
 
 // Stream/event primitives for the DS41_MHC_SIDE_STREAM fork/join. The runtime
-// binds them to CUDA events; host tests bind them to a mock.
+// binds them to CUDA events; host tests bind them to a mock. Each op returns
+// false on error so dependency failures suppress dependent launches immediately.
 template <typename StreamT>
 struct SideStreamOps {
     StreamT side{};
-    std::function<void(StreamT main, StreamT side)> fork{};  // record on main, side waits
-    std::function<void(StreamT side)> record_join{};          // record after the projection
-    std::function<void(StreamT consumer)> wait_join{};        // consumer waits for that record
+    std::function<bool(StreamT main, StreamT side)> fork{};  // record on main, side waits; false on error
+    std::function<bool(StreamT side)> record_join{};          // record after the projection; false on error
+    std::function<bool(StreamT consumer)> wait_join{};        // consumer waits for that record; false on error
     bool valid() const noexcept {
         return static_cast<bool>(fork) && static_cast<bool>(record_join) && static_cast<bool>(wait_join);
     }
@@ -318,13 +360,15 @@ public:
     DeferredMhcTask() = default;
 
     void arm(std::function<void(StreamT)> fn) {
-        fn_           = std::move(fn);
-        armed_        = static_cast<bool>(fn_);
-        ran_          = false;
-        calls_        = 0;
-        side_pending_ = false;
-        forked_       = false;
-        ops_          = SideStreamOps<StreamT>{};
+        fn_            = std::move(fn);
+        armed_         = static_cast<bool>(fn_);
+        ran_           = false;
+        calls_         = 0;
+        side_pending_  = false;
+        forked_        = false;
+        join_recorded_ = false;
+        failed_        = false;
+        ops_           = SideStreamOps<StreamT>{};
     }
 
     // DS41_MHC_SIDE_STREAM: arm for a later `fork_now`. Until then the task
@@ -339,79 +383,110 @@ public:
     }
 
     // Issue the projection on the side stream, ordered after all work already
-    // on `main`. Afterwards the AR-window callback and `ensure_ran` only make
-    // the consumer wait for it. Returns true if it forked.
+    // on `main`. Suppresses launching `fn_` if the fork dependency fails.
+    // Returns true iff the fork and its join-event record succeeded.
     bool fork_now(StreamT main) {
-        if (!armed_ || ran_ || !side_pending_) return false;
+        if (!armed_ || ran_ || failed_ || !side_pending_) return false;
         side_pending_ = false;
-        ops_.fork(main, ops_.side);
+        if (!ops_.fork(main, ops_.side)) {
+            failed_ = true;
+            return false;
+        }
         fn_(ops_.side);
-        ops_.record_join(ops_.side);
         forked_ = true;
+        if (!ops_.record_join(ops_.side)) {
+            failed_        = true;
+            join_recorded_ = false;
+            return false;
+        }
+        join_recorded_ = true;
         return true;
     }
 
-    // Fork immediately (inputs are final now).
-    void arm_forked(std::function<void(StreamT)> fn, StreamT main, const SideStreamOps<StreamT>& ops) {
+    // Fork immediately (inputs are final now). Returns false iff side-stream
+    // fork or join-event record failed (invalid ops fall back cleanly to lazy).
+    bool arm_forked(std::function<void(StreamT)> fn, StreamT main, const SideStreamOps<StreamT>& ops) {
         arm_side(std::move(fn), ops);
-        (void)fork_now(main);
+        if (!side_pending_) return true;
+        return fork_now(main);
     }
 
     bool is_armed() const noexcept { return armed_; }
     bool is_forked() const noexcept { return forked_; }
-    bool fork_pending() const noexcept { return armed_ && !ran_ && side_pending_; }
+    bool fork_pending() const noexcept { return armed_ && !ran_ && !failed_ && side_pending_; }
     bool has_run() const noexcept  { return ran_; }
+    bool has_failed() const noexcept { return failed_; }
     int  run_count() const noexcept { return calls_; }
 
     // Error-path safety: a fork must be joined back before stream capture
-    // ends. No-op unless a forked task is still waiting for its join.
-    void join_if_forked(StreamT stream) {
-        if (forked_) ensure_ran(stream);
+    // ends. Preserves unjoined state if record_join/wait_join fails.
+    bool join_if_forked(StreamT stream) {
+        if (!forked_ || ran_) return !failed_;
+        return invoke_once(stream);
     }
 
     // Invoked from inside the AR window (after signal_ready, before wait) OR fallback.
-    void invoke_once(StreamT stream) {
-        if (!armed_ || ran_) return;
+    // Returns false immediately if a fork or join dependency failed, without
+    // marking a failed join as consumed.
+    bool invoke_once(StreamT stream) {
+        if (!armed_ || ran_) return !failed_;
+        if (failed_ && !forked_) return false;
+        if (forked_) {
+            if (!join_recorded_) {
+                if (!ops_.record_join(ops_.side)) {
+                    failed_ = true;
+                    return false;
+                }
+                join_recorded_ = true;
+            }
+            if (!ops_.wait_join(stream)) {
+                failed_ = true;
+                return false;
+            }
+            ran_ = true;
+            ++calls_;
+            return !failed_;
+        }
         ran_ = true;
         ++calls_;
-        if (forked_) {
-            ops_.wait_join(stream);
-            return;
-        }
         side_pending_ = false;
         if (fn_) fn_(stream);
+        return true;
     }
 
     // Must be called strictly BEFORE any consumer reads `d_hc_post_`, `d_hc_comb_`, `d_pre_mix_*`.
-    void ensure_ran(StreamT stream) {
-        if (armed_ && !ran_) {
-            invoke_once(stream);
-        }
+    bool ensure_ran(StreamT stream) {
+        if (!armed_) return true;
+        if (ran_) return !failed_;
+        return invoke_once(stream);
     }
 
     // Returns a lightweight callback suitable for `comm_.set_next_ar_overlap_fn`.
     // Safe only while this `DeferredMhcTask` is alive (enforced by `ArOverlapArmGuard`).
-    std::function<void(StreamT)> make_callback() {
+    std::function<bool(StreamT)> make_callback() {
         if (!armed_ || ran_) return nullptr;
-        return [this](StreamT s) { this->invoke_once(s); };
+        return [this](StreamT s) -> bool { return this->invoke_once(s); };
     }
 
 private:
     std::function<void(StreamT)> fn_{};
     SideStreamOps<StreamT> ops_{};
-    bool armed_        = false;
-    bool ran_          = false;
-    int  calls_        = 0;
-    bool side_pending_ = false;
-    bool forked_       = false;
+    bool armed_         = false;
+    bool ran_           = false;
+    int  calls_         = 0;
+    bool side_pending_  = false;
+    bool forked_        = false;
+    bool join_recorded_ = false;
+    bool failed_        = false;
 };
 
 template <typename StreamT>
 class ArOverlapArmGuard {
 public:
-    using SetterFn = std::function<void(std::function<void(StreamT)>)>;
+    using CallbackFn = std::function<bool(StreamT)>;
+    using SetterFn   = std::function<void(CallbackFn)>;
 
-    ArOverlapArmGuard(const SetterFn* setter, std::function<void(StreamT)> cb)
+    ArOverlapArmGuard(const SetterFn* setter, CallbackFn cb)
         : setter_(setter), armed_(false) {
         if (setter_ && *setter_ && cb) {
             (*setter_)(std::move(cb));

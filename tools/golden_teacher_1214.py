@@ -611,14 +611,45 @@ def _find_next_prime(start: int, seen: set[int]) -> int:
     return cand
 
 
+def _load_compatible_tokenizer(tokenizer_path: str) -> Any:
+    """Load `tokenizers.Tokenizer` while rejecting incompatible tokenizers>=1.0 releases."""
+    import re
+    import tokenizers
+    from tokenizers import Tokenizer
+
+    raw_ver = getattr(tokenizers, "__version__", None)
+    ver_str = str(raw_ver).strip() if raw_ver is not None else ""
+    ver_match = re.match(r"^[vV]?(\d+)\b", ver_str)
+    if ver_match and int(ver_match.group(1)) >= 1:
+        raise RuntimeError(
+            f"Unsupported tokenizers version {ver_str}: "
+            "ds41-fast tooling requires 'tokenizers<1' (tokenizers>=1.0 removed "
+            "Tokenizer.get_vocab_size() and changed Python bindings). "
+            "Install with: python3 -m pip install 'tokenizers<1'"
+        )
+    tok = Tokenizer.from_file(tokenizer_path)
+    missing = [
+        name
+        for name in ("get_vocab_size", "decode", "encode", "id_to_token")
+        if not callable(getattr(tok, name, None))
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Unsupported tokenizers version {ver_str or 'unknown'} "
+            f"(Tokenizer missing callable {', '.join(missing)}): "
+            "install 'tokenizers<1' (python3 -m pip install 'tokenizers<1')."
+        )
+    return tok
+
+
 class NgramHashEngine1214:
     """Bit-exact reimplementation of inference/engram.py using tokenizers.Tokenizer directly."""
 
     def __init__(self, cfg: Config1214, tokenizer_path: str):
-        from tokenizers import Regex, Tokenizer, normalizers
+        tok = _load_compatible_tokenizer(tokenizer_path)
+        from tokenizers import Regex, normalizers
 
         self.cfg = cfg
-        tok = Tokenizer.from_file(tokenizer_path)
         vocab_n = tok.get_vocab_size()
         sentinel = "\ue000"
         normalizer = normalizers.Sequence([
@@ -901,9 +932,7 @@ SANITY_PROMPTS: List[Tuple[str, str]] = [
 
 
 def tokenize_corpus(tokenizer_path: str) -> Tuple[Any, Dict[str, List[List[int]]]]:
-    from tokenizers import Tokenizer
-
-    tok = Tokenizer.from_file(tokenizer_path)
+    tok = _load_compatible_tokenizer(tokenizer_path)
     out: Dict[str, List[List[int]]] = {}
     for dom, texts in PROMPT_CORPUS.items():
         seqs = []

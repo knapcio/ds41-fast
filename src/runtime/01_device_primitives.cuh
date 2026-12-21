@@ -111,6 +111,9 @@ __device__ __forceinline__ float dev_dot32_e4m3_e2m1_exact(
 __device__ __forceinline__ uint8_t dev_float_to_fp8_e4m3(float v) { return ds41::prim::float_to_fp8_e4m3(v); }
 
 __device__ __forceinline__ float dev_quant_fp4_e2m1_scalar(float scaled) {
+#if DS41_HAS_PTX92_DEQUANT
+    return ds41::prim::quant_fp4_e2m1_scalar(scaled);
+#else
     // Exact nearest E2M1 grid value (ties to even), matching golden_teacher_1214.py:384-398
     float s = fmaxf(-6.0f, fminf(6.0f, scaled));
     float sign = (s < 0.0f) ? -1.0f : 1.0f;
@@ -125,6 +128,7 @@ __device__ __forceinline__ float dev_quant_fp4_e2m1_scalar(float scaled) {
     else if (mag <= 5.0f) q = 4.0f;
     else q = 6.0f;
     return sign * q;
+#endif
 }
 
 __device__ __forceinline__ uint64_t dev_evict_first_pol() { return ds41::prim::evict_first_pol(); }

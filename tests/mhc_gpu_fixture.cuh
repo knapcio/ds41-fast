@@ -1,6 +1,7 @@
 #pragma once
 // Shared device primitives for standalone GB10 mHC tests.
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_pack.h"
 

@@ -796,6 +796,55 @@ void test4_engram_cache_autosizer() {
         const auto r_zero = ds41::engram_pw::parse_engram_cache_mib_spec("0", 32768u, true, 0u);
         CHECK(!r_zero.used_auto_mode);
         CHECK(r_zero.cache_mib == 0u);
+
+        // Raised 24 GiB cap (24576 MiB) works when RAM headroom allows, and stays strictly floor-clamped.
+        CHECK(ds41::engram_pw::kMaxAutoCacheMiB == 24576u);
+        const auto r_auto24 = ds41::engram_pw::parse_engram_cache_mib_spec("auto", 40960u, true, 2048u);
+        CHECK(r_auto24.used_auto_mode);
+        CHECK(r_auto24.cache_mib == 24576u);
+        CHECK(r_auto24.post_alloc_free_mib == 14336u);
+
+        const auto r_exp20 = ds41::engram_pw::parse_engram_cache_mib_spec("20480", 32768u, true, 2048u);
+        CHECK(!r_exp20.used_auto_mode);
+        CHECK(r_exp20.cache_mib == 20480u);
+        CHECK(!r_exp20.clamped_by_hard_floor);
+        CHECK(r_exp20.post_alloc_free_mib == 10240u);
+
+        const auto r_over = ds41::engram_pw::parse_engram_cache_mib_spec("32768", 49152u, true, 0u);
+        CHECK(!r_over.used_auto_mode);
+        CHECK(r_over.cache_mib == 24576u);
+        CHECK(!r_over.clamped_by_hard_floor);
+
+        const auto r_clamp24 = ds41::engram_pw::parse_engram_cache_mib_spec("24576", 12288u, true, 0u);
+        CHECK(!r_clamp24.used_auto_mode);
+        CHECK(r_clamp24.clamped_by_hard_floor);
+        CHECK(r_clamp24.cache_mib == 4096u);
+        CHECK(r_clamp24.post_alloc_free_mib == 8192u);
+
+        // Independently configured engine hard floor (e.g. DS41_MIN_FREE_MIB=8192 > DS41_ENGRAM_SAFETY_FLOOR_MIB=4096)
+        // must NEVER be breached by either auto or explicit requests!
+        const auto r_eng_floor_auto =
+            ds41::engram_pw::parse_engram_cache_mib_spec("auto", 28672u, true, 0u, 4096u, 8192u);
+        CHECK(r_eng_floor_auto.used_auto_mode);
+        CHECK(r_eng_floor_auto.cache_mib == 20480u);
+        CHECK(r_eng_floor_auto.post_alloc_free_mib == 8192u);
+
+        const auto r_eng_floor_exp =
+            ds41::engram_pw::parse_engram_cache_mib_spec("24576", 28672u, true, 0u, 4096u, 8192u);
+        CHECK(!r_eng_floor_exp.used_auto_mode);
+        CHECK(r_eng_floor_exp.clamped_by_hard_floor);
+        CHECK(r_eng_floor_exp.cache_mib == 20480u);
+        CHECK(r_eng_floor_exp.post_alloc_free_mib == 8192u);
+
+        // Unavailable MemAvailable telemetry clamps explicit high requests conservatively.
+        const auto r_no_tel = ds41::engram_pw::parse_engram_cache_mib_spec("24576", 0u, false, 0u, 4096u, 8192u);
+        CHECK(!r_no_tel.used_auto_mode);
+        CHECK(r_no_tel.clamped_by_hard_floor);
+        CHECK(r_no_tel.cache_mib == ds41::engram::kDefaultEngineCacheMiB);
+        const auto r_no_tel_zero = ds41::engram_pw::parse_engram_cache_mib_spec("0", 0u, false, 0u, 4096u, 8192u);
+        CHECK(!r_no_tel_zero.used_auto_mode);
+        CHECK(!r_no_tel_zero.clamped_by_hard_floor);
+        CHECK(r_no_tel_zero.cache_mib == 0u);
     }
 
     // 4g. Coverage estimate check: 16 GiB/rank x 4 ranks covers ~25-31% of 203 GB Engram table

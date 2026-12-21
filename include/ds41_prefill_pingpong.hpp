@@ -69,7 +69,7 @@ inline constexpr int32_t kDefaultSmReserveComm    = 4;     // Pass 15R GB10 rece
 inline constexpr int32_t kMaxSmReserveComm        = 16;
 inline constexpr int32_t kDefaultW2Bands          = 4;     // 4 x 1280 cols = 5120
 inline constexpr int32_t kMinPingPongChunkTokens  = 3584;  // Minimum eligible chunk for explicit Mode 1/2/4 & DAG builder
-inline constexpr int32_t kAutoPingPongMinTokens   = 3584;  // Live 4-Spark A/B receipt (task-10158): Mode 1 beats Mode 0 by -69ms @ PF_4K and beats Mode 4 by -18ms @ PF_8K; Mode 4 wins for M >= 8193!
+inline constexpr int32_t kAutoPingPongMinTokens   = 7168;  // Unified with kGlpPingPongMinTokens: Mode 0 beats Mode 1 at 4K by -42..-62ms under CQSP-64 + Direct-MR; Mode 4 wins for M >= 8193!
 // With an active GLP vector. On four nodes, ping-pong loses 9 % at 3.9K rows and gains 5 % at 7.9K and 9-10 % from 16K.
 inline constexpr int32_t kGlpPingPongMinTokens    = 7168;
 inline constexpr int32_t kHybrid16kMinTokens      = 8193;  // Mode 4 Hybrid-16K default threshold (M >= 8193)
@@ -215,13 +215,13 @@ struct PingPongConfig {
     int32_t      sm_reserve_comm        = kDefaultSmReserveComm; // 8
     int32_t      w2_num_bands           = kDefaultW2Bands;   // 4
     int32_t      min_pingpong_tokens    = kMinPingPongChunkTokens; // Minimum eligible chunk for explicit Mode 1/2/4 (lowerable for unit tests)
-    int32_t      auto_min_pingpong_tokens = kAutoPingPongMinTokens; // Mode 1 for 3584 <= M <= 8192, Mode 4 for M >= 8193 (live 4-Spark A/B verified)
+    int32_t      auto_min_pingpong_tokens = kAutoPingPongMinTokens; // Mode 1 for 7168 <= M <= 8192, Mode 4 for M >= 8193 (live 4-Spark A/B verified)
     bool         sp_active              = true;
     uint64_t     worst_rank_free_mib    = 16384;
     uint64_t     hard_ram_floor_mib     = kHardMinFreeRamMiB; // 8192 MiB hard floor
     PingPongMode requested_mode         = PingPongMode::kAuto;
     bool         hybrid_16k_w1w3        = true; // Default ON: DS41_PREFILL_HYBRID_16K_W1W3=0 to disable
-    int32_t      hybrid_16k_min_tokens  = kHybrid16kMinTokens; // Mode 4 beats Mode 0/1 from M >= 8193 (10K..16K), while Mode 1 wins 3584..8192!
+    int32_t      hybrid_16k_min_tokens  = kHybrid16kMinTokens; // Mode 4 beats Mode 0/1 from M >= 8193 (10K..16K), while Mode 1 wins 7168..8192!
     bool         h16_asym_split         = true;  // Pass 21A: Asymmetric (Ma=9344, Mb=7040 @ 16K) to hide WAIT_moe_ag_B!
     int32_t      h16_ma_tokens          = 0;     // Pass 21A: Optional explicit Ma override (DS41_H16_MA_TOKENS, 0=auto)
     bool         runtime_checks_scratch = false;

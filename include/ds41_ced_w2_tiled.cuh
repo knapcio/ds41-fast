@@ -78,7 +78,7 @@ inline bool env_p42d_fuse_shared() noexcept {
 }
 
 inline bool env_m1_p24b() noexcept {
-    return p42d_switch("DS41_PP_M1_P24B", true);
+    return p42d_switch("DS41_PP_M1_P24B", false);
 }
 
 inline uint64_t startup_digest(uint64_t h, bool enabled, int min_m, int max_m,

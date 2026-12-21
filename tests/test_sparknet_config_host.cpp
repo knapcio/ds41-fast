@@ -477,6 +477,74 @@ int main() {
         static_assert(relay_can_oversleep(904, true, true) && relay_can_oversleep(900, true, true));
         static_assert(!relay_can_oversleep(800, true, true) && !relay_can_oversleep(0, true, true));
         static_assert(!relay_can_oversleep(904, false, true) && !relay_can_oversleep(904, true, false));
+
+        // ring4 + sparknet >= v0.9.0 must force host_wake OFF before roce_set_host_wake().
+        constexpr HostWakePolicy p_ring4_904_default = resolve_host_wake_policy(904, true, nullptr);
+        static_assert(p_ring4_904_default.requested && !p_ring4_904_default.enable &&
+                      p_ring4_904_default.forced_off_for_oversleep);
+        constexpr HostWakePolicy p_ring4_900_empty = resolve_host_wake_policy(900, true, "");
+        static_assert(p_ring4_900_empty.requested && !p_ring4_900_empty.enable &&
+                      p_ring4_900_empty.forced_off_for_oversleep);
+        constexpr HostWakePolicy p_ring4_904_one = resolve_host_wake_policy(904, true, "1");
+        static_assert(p_ring4_904_one.requested && !p_ring4_904_one.enable &&
+                      p_ring4_904_one.forced_off_for_oversleep);
+        // Explicit opt-out keeps host_wake OFF without claiming a forced override.
+        constexpr HostWakePolicy p_ring4_904_zero = resolve_host_wake_policy(904, true, "0");
+        static_assert(!p_ring4_904_zero.requested && !p_ring4_904_zero.enable &&
+                      !p_ring4_904_zero.forced_off_for_oversleep);
+        // Safe topologies/versions keep host_wake enabled by default.
+        constexpr HostWakePolicy p_k4_904 = resolve_host_wake_policy(904, false, nullptr);
+        static_assert(p_k4_904.requested && p_k4_904.enable && !p_k4_904.forced_off_for_oversleep);
+        constexpr HostWakePolicy p_ring4_800 = resolve_host_wake_policy(800, true, nullptr);
+        static_assert(p_ring4_800.requested && p_ring4_800.enable && !p_ring4_800.forced_off_for_oversleep);
+        constexpr HostWakePolicy p_ring4_700 = resolve_host_wake_policy(0, true, nullptr);
+        static_assert(p_ring4_700.requested && p_ring4_700.enable && !p_ring4_700.forced_off_for_oversleep);
+        // Non-"1" values disable host_wake consistently with prior env parsing.
+        constexpr HostWakePolicy p_k4_bad = resolve_host_wake_policy(904, false, "2");
+        static_assert(!p_k4_bad.requested && !p_k4_bad.enable && !p_k4_bad.forced_off_for_oversleep);
+
+        // Runtime apply_host_wake_policy callback order & values (including explicit "1").
+        {
+            std::vector<std::string> events;
+            const HostWakePolicy got = apply_host_wake_policy(
+                904, true, "1",
+                [&](int en) { events.push_back(std::string("set:") + std::to_string(en)); },
+                [&](const HostWakePolicy&) { events.push_back("warn"); });
+            assert(!got.enable && got.forced_off_for_oversleep);
+            assert(events.size() == 2u && events[0] == "warn" && events[1] == "set:0");
+
+            events.clear();
+            const HostWakePolicy safe = apply_host_wake_policy(
+                904, false, nullptr,
+                [&](int en) { events.push_back(std::string("set:") + std::to_string(en)); },
+                [&](const HostWakePolicy&) { events.push_back("warn"); });
+            assert(safe.enable && !safe.forced_off_for_oversleep);
+            assert(events.size() == 1u && events[0] == "set:1");
+        }
+
+        // Verify ds41_sparknet_transport.cuh applies host-wake policy strictly BEFORE
+        // roce_mesh_create() / roce_mesh_start() / roce_start() so ring4's relay thread
+        // cannot race with init_host_wake_env() or park on relay_parked.
+        {
+            const std::string this_file = __FILE__;
+            const size_t slash = this_file.rfind("/tests/");
+            const std::string hdr_path = (slash != std::string::npos)
+                ? (this_file.substr(0, slash) + "/include/ds41_sparknet_transport.cuh")
+                : "include/ds41_sparknet_transport.cuh";
+            std::ifstream ifs(hdr_path);
+            assert(ifs.good());
+            const std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            const size_t pos_wire    = src.find("sparknet cross-rank wire config mismatch");
+            const size_t pos_apply   = src.find("apply_host_wake_policy(");
+            const size_t pos_set     = src.find("roce_set_host_wake(");
+            const size_t pos_mcreate = src.find("mesh_ = roce_mesh_create(");
+            const size_t pos_mstart  = src.find("roce_mesh_start(");
+            const size_t pos_hstart  = src.find("roce_start(");
+            assert(pos_wire != std::string::npos && pos_apply != std::string::npos && pos_set != std::string::npos);
+            assert(pos_mcreate != std::string::npos && pos_mstart != std::string::npos && pos_hstart != std::string::npos);
+            assert(pos_wire < pos_apply && pos_apply < pos_set && pos_set < pos_mcreate &&
+                   pos_mcreate < pos_mstart && pos_mstart < pos_hstart);
+        }
     }
 
     std::printf("PASS: test_sparknet_config_host\n");

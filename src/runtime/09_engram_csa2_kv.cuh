@@ -418,21 +418,29 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
     // 3. Quant-dequant index_k (FP4 block-32 UE8M0) into 68B PackedIndexPage and optional shadow.
     if (tid < kIndexHeadDim) {
         float v = sm_ik[tid];
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-        }
+        const float amax = ds41::prim::warp_amax_f32_full(v);
         const uint8_t s = dev_ue8m0_from_amax_fp4(amax);
         const float scaled = v * dev_ue8m0_to_inv_float(s);
-        const float q = dev_quant_fp4_e2m1_scalar(scaled);
         const size_t dst = (static_cast<size_t>(phys_page) * kKvPageTokens + page_off) * kIndexHeadDim + tid;
+#if DS41_HAS_PTX92_DEQUANT
+        const uint8_t nib = ds41::prim::float_to_fp4_e2m1_nibble(scaled);
+        if (idx_k_pool) {
+            const float q = ds41::prim::fp4_e2m1_nibble_to_float(nib);
+            idx_k_pool[dst] = __float2bfloat16(q * dev_ue8m0_to_float(s));
+        }
+        if (idx_k_packed_pool != nullptr) {
+            const uint8_t nib_odd = static_cast<uint8_t>(__shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(nib), 1));
+            kv_layout::store_index_lane(idx_k_packed_pool[phys_page], page_off, tid, nib, nib_odd, s);
+        }
+#else
+        const float q = dev_quant_fp4_e2m1_scalar(scaled);
         if (idx_k_pool) idx_k_pool[dst] = __float2bfloat16(q * dev_ue8m0_to_float(s));
         if (idx_k_packed_pool != nullptr) {
             const uint8_t nib = ds41::longctx::lctx_encode_fp4_e2m1_nibble(scaled);
             const uint8_t nib_odd = static_cast<uint8_t>(__shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(nib), 1));
             kv_layout::store_index_lane(idx_k_packed_pool[phys_page], page_off, tid, nib, nib_odd, s);
         }
+#endif
     }
 
     // 4. Quant-dequant compress_kv (FP4 block-16 FP8-E4M3) into 288B FP4 entries and optional shadow.
@@ -451,8 +459,27 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
         const float clamped = fmaxf(amax, 6.0f * (1.0f / 512.0f));
         const uint8_t sc_u8 = dev_float_to_fp8_e4m3(clamped * (1.0f / 6.0f));
         const float sc = dev_fp8_e4m3_to_float(sc_u8);
-        const float q = dev_quant_fp4_e2m1_scalar(v / sc);
         const size_t dst = (static_cast<size_t>(phys_page) * kKvPageTokens + page_off) * kHeadDim + d;
+#if DS41_HAS_PTX92_DEQUANT
+        // Keep FP32 v/sc (no BF16 underflow drift!); clear nibble 8 (-0.0) -> 0 for packed format
+        // while keeping -0.0 in BF16 QDQ output, matching stock (q < 0.0f) re-encode 0-ULP!
+        const uint8_t raw_nib = ds41::prim::float_to_fp4_e2m1_nibble(v / sc);
+        if (comp_kv_pool) {
+            const float q = ds41::prim::fp4_e2m1_nibble_to_float(raw_nib);
+            comp_kv_pool[dst] = __float2bfloat16(q * sc);
+        }
+        if (fp4_entry != nullptr) {
+            const uint32_t nib = (raw_nib == 8u) ? 0u : static_cast<uint32_t>(raw_nib);
+            const uint32_t nib_odd = __shfl_xor_sync(0xFFFFFFFFu, nib, 1);
+            if ((tid & 1) == 0) {
+                fp4_entry[d >> 1] = static_cast<uint8_t>(nib | (nib_odd << 4));
+            }
+            if ((tid & 15) == 0) {
+                fp4_entry[256 + (d >> 4)] = sc_u8;
+            }
+        }
+#else
+        const float q = dev_quant_fp4_e2m1_scalar(v / sc);
         if (comp_kv_pool) comp_kv_pool[dst] = __float2bfloat16(q * sc);
 
         if (fp4_entry != nullptr) {
@@ -475,6 +502,7 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
                 fp4_entry[256 + (d >> 4)] = sc_u8;
             }
         }
+#endif
     }
 }
 
@@ -486,15 +514,20 @@ struct PrefillIndexWriter {
 
     __device__ __forceinline__ void operator()(int pg, int row, int d, __nv_bfloat16 bf) const {
         const float v = __bfloat162float(bf);
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float amax = ds41::prim::warp_amax_f32_full(v);
+#if DS41_HAS_PTX92_DEQUANT
+        const uint8_t sc = ds41::prim::ue8m0_from_amax_fp4(amax);
+        const float scaled_v = v * ds41::longctx::lctx_ue8m0_to_inv_float(sc);
+        const float scaled_odd = __shfl_xor_sync(0xffffffffu, scaled_v, 1);
+        if ((d & 1) == 0) pages[pg].values[row][d >> 1] = ds41::prim::float2_to_fp4_e2m1x2(scaled_v, scaled_odd);
+        if ((d & 31) == 0) pages[pg].scales[row][d >> 5] = sc;
+#else
         const uint8_t sc = ds41::longctx::lctx_ue8m0_from_amax_fp4(amax);
         const uint32_t nib = ds41::longctx::lctx_encode_fp4_e2m1_nibble(
             v * ds41::longctx::lctx_ue8m0_to_inv_float(sc));
         const uint32_t odd = __shfl_xor_sync(0xffffffffu, nib, 1);
         kv_layout::store_index_lane(pages[pg], row, d, nib, odd, sc);
+#endif
     }
 };
 

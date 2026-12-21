@@ -1669,7 +1669,7 @@ inline void launch_ring_wormhole_begin_op(
     }
 }
 
-inline void launch_ring_wormhole_wait_and_unpack(
+inline cudaError_t launch_ring_wormhole_wait_and_unpack(
     ds41::comm::GpuDirectRingControl* ctrl,
     ds41::comm::GpuRingDevState* ds,
     __nv_bfloat16* out_bf16,
@@ -1686,20 +1686,27 @@ inline void launch_ring_wormhole_wait_and_unpack(
     const bool attach_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u);
     const unsigned int wait_thr = attach_pf ? 256u : 32u;
     const int ctas_per_wave = (M <= 2) ? 2 : ((M <= 8) ? 4 : ((M <= 32) ? 8 : 12));
+    cudaError_t err = cudaSuccess;
     if (use_pdl && M <= ds41::decode_moe_opt::kPdlMaxM) {
-        ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+        err = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
             dim3(1), dim3(wait_thr), 0, stream,
             ds41_ring_wormhole_wait_waves_1warp_kernel<true>,
             ctrl, ds, seq_lag, 40000000u, pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1);
-        ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+        if (err != cudaSuccess) return err;
+        if ((err = cudaGetLastError()) != cudaSuccess) return err;
+        err = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
             dim3(ctas_per_wave, kWormholeNumWaves), dim3(256), 0, stream,
             ds41_ring_wormhole_unpack_reduce_kernel<true>,
             ctrl, ds, out_bf16, out_f32, seq_lag);
+        if (err != cudaSuccess) return err;
+        return cudaGetLastError();
     } else {
         ds41_ring_wormhole_wait_waves_1warp_kernel<false><<<1, wait_thr, 0, stream>>>(
             ctrl, ds, seq_lag, 40000000u, pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1);
+        if ((err = cudaGetLastError()) != cudaSuccess) return err;
         ds41_ring_wormhole_unpack_reduce_kernel<false><<<dim3(ctas_per_wave, kWormholeNumWaves), 256, 0, stream>>>(
             ctrl, ds, out_bf16, out_f32, seq_lag);
+        return cudaGetLastError();
     }
 }
 
@@ -1907,7 +1914,7 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wormhole_2wave_unpack_kernel
 }
 
 template <class AfterWait = std::nullptr_t>
-inline void launch_ring_wormhole_2wave_wait_and_unpack(
+inline cudaError_t launch_ring_wormhole_2wave_wait_and_unpack(
     ds41::comm::GpuDirectRingControl* ctrl,
     ds41::comm::GpuRingDevState* ds,
     __nv_bfloat16* out_bf16,
@@ -1926,22 +1933,32 @@ inline void launch_ring_wormhole_2wave_wait_and_unpack(
     const bool attach_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u);
     const unsigned int wait_thr = attach_pf ? 256u : 32u;
     const int ctas_per_wave = (M <= 4) ? 4 : ((M <= 12) ? 8 : ((M <= 32) ? 16 : 24));
+    cudaError_t err = cudaSuccess;
     if (use_pdl && M <= ds41::decode_moe_opt::kPdlMaxM) {
-        ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+        err = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
             dim3(1), dim3(wait_thr), 0, stream,
             ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
             ctrl, ds, seq_lag, 40000000u, pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1,
             static_cast<ds41::l2pf_windows::PostCursor*>(nullptr));
-        ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
+        if (err != cudaSuccess) return err;
+        if ((err = cudaGetLastError()) != cudaSuccess) return err;
+        err = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
             dim3(ctas_per_wave, 2), dim3(256), 0, stream,
             ds41_ring_wormhole_2wave_unpack_kernel<true>,
             ctrl, ds, out_bf16, out_f32, seq_lag);
+        if (err != cudaSuccess) return err;
+        return cudaGetLastError();
     } else {
         ds41_ring_wormhole_2wave_wait_1warp_kernel<false><<<1, wait_thr, 0, stream>>>(
             ctrl, ds, seq_lag, 40000000u, pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, pf_cursor);
-        if constexpr (!std::is_same_v<AfterWait, std::nullptr_t>) after_wait();
+        if ((err = cudaGetLastError()) != cudaSuccess) return err;
+        if constexpr (!std::is_same_v<AfterWait, std::nullptr_t>) {
+            after_wait();
+            if ((err = cudaGetLastError()) != cudaSuccess) return err;
+        }
         ds41_ring_wormhole_2wave_unpack_kernel<false><<<dim3(ctas_per_wave, 2), 256, 0, stream>>>(
             ctrl, ds, out_bf16, out_f32, seq_lag);
+        return cudaGetLastError();
     }
 }
 

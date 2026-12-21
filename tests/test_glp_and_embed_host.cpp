@@ -786,13 +786,13 @@ static void test_glp_pingpong_class_parity() {
     namespace pr = ds41::prefix_resume;
     constexpr int C = 16384;
     unsetenv("DS41_PREFILL_PINGPONG_MIN_M");
-    REQUIRE(ds41::pingpong::effective_min_rows(false) == 3584);
+    REQUIRE(ds41::pingpong::effective_min_rows(false) == 7168);
     REQUIRE(ds41::pingpong::effective_min_rows(true) == 7168);
     setenv("DS41_PREFILL_PINGPONG_MIN_M", "4096", 1);
     REQUIRE(ds41::pingpong::effective_min_rows(false) == 4096 && ds41::pingpong::effective_min_rows(true) == 4096);
     unsetenv("DS41_PREFILL_PINGPONG_MIN_M");
     struct Case { bool glp; int kernel_min; };
-    for (const Case& c : {Case{false, 4096}, Case{true, 4096}, Case{true, 7168}}) {
+    for (const Case& c : {Case{false, 4096}, Case{false, 7168}, Case{true, 4096}, Case{true, 7168}}) {
         const int lo = ds41::pingpong::effective_min_rows(c.glp);
         const bool same_path = c.kernel_min >= lo; // else a class chunk may be below the ping-pong bound
         pr::DispatchThresholds th; // as Ds41Tp4Runtime::prefix_resume_dispatch_thresholds builds it

@@ -200,9 +200,9 @@ class LauncherTests(unittest.TestCase):
             )
 
     def test_cache_size(self):
-        for value in ("auto", "0", "16384"):
+        for value in ("auto", "0", "16384", "24576"):
             self.invoke(config=f"DS41_ENV=(DS41_ENGRAM_CACHE_MIB={value})")
-        for value in ("-1", "16385", "8GB"):
+        for value in ("-1", "24577", "8GB"):
             self.invoke(config=f"DS41_ENV=(DS41_ENGRAM_CACHE_MIB={value})", reject="CACHE_MIB")
 
     def test_partial_overrides(self):

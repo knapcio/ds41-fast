@@ -500,9 +500,17 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
     out.weight = wp;
     out.rows   = static_cast<int>(ew->shape[0]);
     out.cols   = static_cast<int>(ew->shape[1]);
+    out.fp8_block32_valid   = false;
+    out.m3_fp8_layout_valid = false;
 
     if (es->dtype == ds41::pack::DTYPE_F8_E8M0) {
         out.scale = sp; // Zero-copy directly into unified memory VMM slab!
+        out.fp8_block32_valid = ds41::dspark_moe_m3::shared_fp8_block32_structurally_valid(
+            wp, ew->dtype, ew->ndim, static_cast<int>(ew->shape[0]), static_cast<int>(ew->shape[1]), ew->data_nbytes,
+            sp, es->dtype, es->ndim, static_cast<int>(es->shape[0]), static_cast<int>(es->shape[1]), es->data_nbytes);
+        out.m3_fp8_layout_valid = ds41::dspark_moe_m3::shared_fp8_m3_layout_valid(
+            wp, ew->dtype, ew->ndim, static_cast<int>(ew->shape[0]), static_cast<int>(ew->shape[1]), ew->data_nbytes,
+            sp, es->dtype, es->ndim, static_cast<int>(es->shape[0]), static_cast<int>(es->shape[1]), es->data_nbytes);
         return true;
     }
     if (es->dtype == ds41::pack::DTYPE_SCALE_HYB) {
@@ -531,6 +539,12 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
         }
         owned_gpu_allocs_.push_back(d_sc);
         out.scale = d_sc;
+        out.fp8_block32_valid = ds41::dspark_moe_m3::shared_fp8_block32_structurally_valid(
+            wp, ew->dtype, ew->ndim, static_cast<int>(ew->shape[0]), static_cast<int>(ew->shape[1]), ew->data_nbytes,
+            d_sc, es->dtype, es->ndim, s_rows, s_cols, static_cast<uint64_t>(decoded.size()));
+        out.m3_fp8_layout_valid = ds41::dspark_moe_m3::shared_fp8_m3_layout_valid(
+            wp, ew->dtype, ew->ndim, static_cast<int>(ew->shape[0]), static_cast<int>(ew->shape[1]), ew->data_nbytes,
+            d_sc, es->dtype, es->ndim, s_rows, s_cols, static_cast<uint64_t>(decoded.size()));
         return true;
     }
     if (err_out) *err_out = "Unsupported scale dtype for: " + s_name;
@@ -555,6 +569,7 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
     int inter_rank = 0;
     int hidden_dim = 0;
     bool any_hyb_1 = false, any_hyb_3 = false, any_hyb_2 = false;
+    bool all_raw_m3_valid = true;
     std::vector<uint32_t> flat_o1, flat_o3, flat_o2;
     std::vector<size_t> pos_o1(num_experts, 0), pos_o3(num_experts, 0), pos_o2(num_experts, 0);
     std::vector<uint8_t> is_hyb_1(num_experts, 0u), is_hyb_3(num_experts, 0u), is_hyb_2(num_experts, 0u);
@@ -581,6 +596,38 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
         h_s1[e] = loader.tensor_data(es1);
         h_s3[e] = loader.tensor_data(es3);
         h_s2[e] = loader.tensor_data(es2);
+
+        // Universal bind-time structural check (rejects malformed hidden_dim, dtypes,
+        // shapes, or truncated bytes before reaching EITHER stock OR M3 kernels), plus
+        // stricter M3 raw-layout eligibility (inter_rank==576, raw UE8M0, 16B aligned).
+        auto mk_desc = [](const ds41::pack::TensorEntry* te, const uint8_t* ptr) noexcept {
+            ds41::dspark_moe_m3::RawTensorDesc d{};
+            if (te) {
+                d.data   = ptr;
+                d.dtype  = te->dtype;
+                d.ndim   = te->ndim;
+                d.rows   = static_cast<int>(te->shape[0]);
+                d.cols   = static_cast<int>(te->shape[1]);
+                d.nbytes = te->data_nbytes;
+            }
+            return d;
+        };
+        const auto d_w1 = mk_desc(ew1, h_w1[e]);
+        const auto d_w3 = mk_desc(ew3, h_w3[e]);
+        const auto d_w2 = mk_desc(ew2, h_w2[e]);
+        const auto d_s1 = mk_desc(es1, h_s1[e]);
+        const auto d_s3 = mk_desc(es3, h_s3[e]);
+        const auto d_s2 = mk_desc(es2, h_s2[e]);
+        if (!ds41::dspark_moe_m3::routed_expert_structurally_valid(
+                inter_rank, hidden_dim, d_w1, d_w3, d_w2, d_s1, d_s3, d_s2)) {
+            if (err_out) *err_out = "Malformed routed expert tensor layout at " + ep;
+            return false;
+        }
+        if (all_raw_m3_valid &&
+            !ds41::dspark_moe_m3::routed_expert_m3_layout_valid(
+                inter_rank, hidden_dim, d_w1, d_w3, d_w2, d_s1, d_s3, d_s2)) {
+            all_raw_m3_valid = false;
+        }
 
         auto prep_hyb = [&](const ds41::pack::TensorEntry* es, const uint8_t* sp,
                             std::vector<uint32_t>& flat, size_t& pos, uint8_t& flag, bool& any_flag) -> bool {
@@ -655,6 +702,11 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
     out.is_hybrid_s1 = any_hyb_1;
     out.is_hybrid_s3 = any_hyb_3;
     out.is_hybrid_s2 = any_hyb_2;
+    out.m3_raw_layout_valid =
+        all_raw_m3_valid &&
+        (!any_hyb_1 || out.d_s1_offs != nullptr) &&
+        (!any_hyb_3 || out.d_s3_offs != nullptr) &&
+        (!any_hyb_2 || out.d_s2_offs != nullptr);
 
     // Pass 18C: Pre-encode per-expert Blackwell sm_121a TMA 2D descriptors (zero weight copy!).
     (void)ds41::prefill_moe_tma::build_expert_tma_tables(
@@ -673,6 +725,26 @@ bool Ds41ModelWeights::bind_layer_experts(
 ) {
     const std::string prefix = "layers." + std::to_string(layer_id) + ".ffn.experts.";
     return bind_experts_with_prefix(loader, prefix, kNumRoutedExperts, out, err_out);
+}
+
+bool Ds41ModelWeights::build_manual_expert_tma_tables(Mxfp4ExpertTable& table, int hidden_dim) {
+    if (table.num_experts <= 0 || !table.d_w1_ptrs || !table.d_w3_ptrs || !table.d_w2_ptrs) {
+        return false;
+    }
+    const int E = table.num_experts;
+    std::vector<const uint8_t*> h_w1(static_cast<size_t>(E), nullptr);
+    std::vector<const uint8_t*> h_w3(static_cast<size_t>(E), nullptr);
+    std::vector<const uint8_t*> h_w2(static_cast<size_t>(E), nullptr);
+    if (cudaMemcpy(h_w1.data(), table.d_w1_ptrs, static_cast<size_t>(E) * sizeof(void*), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_w3.data(), table.d_w3_ptrs, static_cast<size_t>(E) * sizeof(void*), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_w2.data(), table.d_w2_ptrs, static_cast<size_t>(E) * sizeof(void*), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+    }
+    return ds41::prefill_moe_tma::build_expert_tma_tables(
+        h_w1, h_w3, h_w2, hidden_dim, table.inter_per_rank, owned_gpu_allocs_,
+        table.d_w1_tmaps, table.d_w3_tmaps, table.d_w2_tmaps,
+        table.w1_stack_tmap, table.w3_stack_tmap, table.w2_stack_tmap,
+        table.tma_w1w3_valid, table.tma_w2_valid, table.w1w3_stack_valid, table.w2_stack_valid);
 }
 
 bool Ds41ModelWeights::build_engram_weight_product(EngramLayerWeights& w, std::string* err_out) {
@@ -792,10 +864,35 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
+        // Reject malformed DSpark shared FP8/scale layouts at bind time so neither
+        // M3 nor stock shared FP8 kernels can index out-of-bounds scale rows/cols.
+        if (!dw.shared_w1.fp8_block32_valid || !dw.shared_w3.fp8_block32_valid || !dw.shared_w2.fp8_block32_valid ||
+            dw.shared_w1.cols != kHiddenSize || dw.shared_w3.cols != kHiddenSize || dw.shared_w2.rows != kHiddenSize ||
+            dw.shared_w1.rows != dw.shared_w3.rows || dw.shared_w2.cols != dw.shared_w1.rows) {
+            if (err_out) *err_out = "Malformed DSpark shared FP8 weight/scale layout at " + fp;
+            dspark_ = Ds41DsparkWeights{};
+            return false;
+        }
         dw.shared_replicated = (world_size_ > 1) && main_shared_replicated;
         const int e_mtp = dw.ffn_gate_weight.rows;
         if (e_mtp <= 0 || e_mtp > kNumRoutedExperts) {
             if (err_out) *err_out = "Invalid DSpark gate.weight rows";
+            dspark_ = Ds41DsparkWeights{};
+            return false;
+        }
+        // Reject malformed DSpark gate weight / bias layouts at bind time so neither
+        // M3 nor stock/legacy routers can read out-of-bounds strides or bad bias dtypes.
+        if (!ds41::dspark_moe_m3::gate_weight_structurally_valid(
+                dw.ffn_gate_weight.data, dw.ffn_gate_weight.dtype,
+                dw.ffn_gate_weight.ndim, dw.ffn_gate_weight.rows,
+                dw.ffn_gate_weight.cols, dw.ffn_gate_weight.nbytes,
+                e_mtp, kHiddenSize) ||
+            !ds41::dspark_moe_m3::gate_bias_tensor_valid(
+                dw.ffn_gate_bias.data, dw.ffn_gate_bias.dtype,
+                dw.ffn_gate_bias.ndim, dw.ffn_gate_bias.rows,
+                dw.ffn_gate_bias.cols, dw.ffn_gate_bias.nbytes,
+                e_mtp)) {
+            if (err_out) *err_out = "Malformed DSpark gate weight/bias tensor layout at " + fp;
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
@@ -823,7 +920,13 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
     (void)bind_dense(loader, p_last + "confidence_head.proj.weight", dspark_.confidence_proj, false, nullptr);
 
     dspark_.num_layers = bound_m;
-    dspark_.topk = std::min(kDsparkTopK, dspark_.num_routed_experts);
+    int min_e_mtp = dspark_.num_routed_experts;
+    for (int m = 0; m < bound_m; ++m) {
+        if (dspark_.layers[m].bound && dspark_.layers[m].experts.num_experts < min_e_mtp) {
+            min_e_mtp = dspark_.layers[m].experts.num_experts;
+        }
+    }
+    dspark_.topk = std::min(kDsparkTopK, min_e_mtp);
     dspark_.bound = true;
     return true;
 }

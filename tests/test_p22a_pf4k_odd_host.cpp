@@ -116,8 +116,8 @@ void test_1_balanced_nearest_128_split() {
 
 void test_2_auto_mode_policy_and_ram_floor() {
     // Production config (DS41_PREFILL_HYBRID_16K_W1W3=1, ample RAM):
-    // M < 3584 -> Mode 0 SingleBatch; 3584 <= M <= 8192 -> Mode 1; M >= 8193 -> Mode 4.
-    const int32_t sb_ms[] = {1024, 2048, 3583};
+    // M < 7168 -> Mode 0 SingleBatch; 7168 <= M <= 8192 -> Mode 1; M >= 8193 -> Mode 4.
+    const int32_t sb_ms[] = {1024, 2048, 3583, 4096, 4165, 6144, 7167};
     for (int32_t M : sb_ms) {
         PingPongConfig cfg;
         cfg.total_tokens = M;
@@ -126,10 +126,10 @@ void test_2_auto_mode_policy_and_ram_floor() {
         cfg.worst_rank_free_mib = 16384;
         const auto sel = select_pingpong_mode(cfg);
         CHECK_TRUE(sel.selected_mode == PingPongMode::kSingleBatch,
-                   "Auto with M<3584 must select Mode 0 SingleBatch");
+                   "Auto with M<7168 must select Mode 0 SingleBatch");
     }
 
-    const int32_t m1_ms[] = {3584, 4096, 4165, 6144, 8179, 8192};
+    const int32_t m1_ms[] = {7168, 7680, 8179, 8192};
     for (int32_t M : m1_ms) {
         PingPongConfig cfg;
         cfg.total_tokens = M;
@@ -138,7 +138,7 @@ void test_2_auto_mode_policy_and_ram_floor() {
         cfg.worst_rank_free_mib = 16384;
         const auto sel = select_pingpong_mode(cfg);
         CHECK_TRUE(sel.selected_mode == PingPongMode::kAttnPingPongUnifiedMoe,
-                   "Auto with 3584<=M<=8192 must select Mode 1 AttnPingPongUnifiedMoe");
+                   "Auto with 7168<=M<=8192 must select Mode 1 AttnPingPongUnifiedMoe");
     }
 
     const int32_t hyb_ms[] = {8193, 9216, 10240, 12288, 16115, 16181, 16380, 16384};

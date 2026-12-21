@@ -254,7 +254,7 @@ bool Ds41Tp4Runtime::stage_dspark_seed(const int32_t* positions, int M, std::str
         const bool body = run_seed_stage_body(M, &cap_err);
         cudaGraph_t g = nullptr;
         const bool end = cudaStreamEndCapture(stream_, &g) == cudaSuccess && g != nullptr;
-        if (!(body && end && cudaGraphInstantiate(&exec, g, 0) == cudaSuccess)) {
+        if (!(body && end && cudaGraphInstantiate(&exec, g, graph_instantiate_flags()) == cudaSuccess)) {
             exec = nullptr;
             comm_seq_ = seq0; // the eager run below counts the gather again
             seed_graph_failed_ = true; // this rank goes on eagerly: same kernels, same collective

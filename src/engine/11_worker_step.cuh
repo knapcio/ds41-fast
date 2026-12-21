@@ -553,24 +553,55 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
 
             record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), M);
             if (engine->use_tp4_runtime) {
-                // Pass 15M: Start worker Engram L1 NVMe prefetch IMMEDIATELY (even BEFORE inline snapshot_slot_for_spec)!
-                int pp_ma = 0;
-                if (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
-                    engine->cluster.sp_prefill_enabled() && M >= 64) {
-                    bool contig = (M > 1);
-                    for (int i = 1; i < M && contig; ++i) {
-                        if (slot_ids[i] != slot_ids[0] || positions[i] != positions[0] + i) contig = false;
+                const bool is_paired_32k = (fwd_flags & kFwdFlagPaired32k) != 0u;
+                const WirePaired32k wire_p32k = is_paired_32k ? engine->cluster.last_worker_paired_32k() : WirePaired32k{};
+                if (is_paired_32k) {
+                    if (!engine->paired_32k_ready || !engine->tp4_runtime.paired_32k_scratch_ready() ||
+                        !wire_p32k.valid(M)) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] worker rank=%u FATAL: paired 32K forward rejected (ready=%d/%d M=%d)\n",
+                            engine->cfg.rank, engine->paired_32k_ready ? 1 : 0,
+                            engine->tp4_runtime.paired_32k_scratch_ready() ? 1 : 0, M);
+                        return DS41_ERR_INTERNAL;
                     }
-                    if (contig) {
-                        pp_ma = ExternalEngramStore::prefetch_split(
-                            M, M < engine->tp4_runtime.pingpong_min_rows() || vision_class);
+                    const int pp_ma1 = ExternalEngramStore::prefetch_split(wire_p32k.chunk0_tokens, false);
+                    const int pp_ma2 = ExternalEngramStore::prefetch_split(wire_p32k.chunk1_tokens, false);
+                    const ds41::paired_32k::Paired32kEngramSplit p4{
+                        wire_p32k.chunk0_tokens, pp_ma1, wire_p32k.chunk1_tokens, pp_ma2};
+                    if (!engine->engram_store.resume_parked_lookahead(
+                            slot_ids[0], positions[0], wire_p32k.chunk0_tokens)) {
+                        return DS41_ERR_INTERNAL;
                     }
+                    if (p4.valid()) {
+                        engine->engram_store.start_prefetch_paired(
+                            slot_ids.data(), token_ids.data(), positions.data(),
+                            wire_p32k.chunk0_tokens, wire_p32k.chunk1_tokens, pp_ma1, pp_ma2);
+                    } else {
+                        std::fprintf(stderr,
+                            "[ds41_engine] worker rank=%u WARNING: skipping paired 32K Engram prefetch "
+                            "(m1=%d ma1=%d m2=%d ma2=%d); deferring to collective fallback vote\n",
+                            engine->cfg.rank, p4.m1, p4.ma1, p4.m2, p4.ma2);
+                    }
+                } else {
+                    // Pass 15M: Start worker Engram L1 NVMe prefetch IMMEDIATELY (even BEFORE inline snapshot_slot_for_spec)!
+                    int pp_ma = 0;
+                    if (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+                        engine->cluster.sp_prefill_enabled() && M >= 64) {
+                        bool contig = (M > 1);
+                        for (int i = 1; i < M && contig; ++i) {
+                            if (slot_ids[i] != slot_ids[0] || positions[i] != positions[0] + i) contig = false;
+                        }
+                        if (contig) {
+                            pp_ma = ExternalEngramStore::prefetch_split(
+                                M, M < engine->tp4_runtime.pingpong_min_rows() || vision_class);
+                        }
+                    }
+                    if (is_prefill && !engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], M)) {
+                        return DS41_ERR_INTERNAL;
+                    }
+                    engine->engram_store.start_prefetch_for_batch(
+                        slot_ids.data(), token_ids.data(), positions.data(), M, pp_ma > 0, pp_ma);
                 }
-                if (is_prefill && !engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], M)) {
-                    return DS41_ERR_INTERNAL;
-                }
-                engine->engram_store.start_prefetch_for_batch(
-                    slot_ids.data(), token_ids.data(), positions.data(), M, pp_ma > 0, pp_ma);
                 ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
                 if ((fwd_flags & kFwdFlagInlineEngramLookahead) != 0u &&
                     inline_la_hdr.next_m > 0 &&
@@ -624,28 +655,54 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                 }
                 ds41::c1_pipe::arm(engine->tp4_runtime.c1_pipeline(), fwd_flags, engine->spec_gcouple);
                 std::string ferr;
-                if (!engine->tp4_runtime.forward_tokens(
-                        slot_ids.data(),
-                        token_ids.data(),
-                        positions.data(),
-                        M,
-                        has_sp ? sample_params.data() : nullptr,
-                        &fout,
-                        nullptr,
-                        nullptr,
-                        &ferr,
-                        prompt_total_len)) {
-                    std::fprintf(stderr, "[ds41_engine] worker rank=%u forward_tokens failed: %s\n",
-                                 engine->cfg.rank, ferr.c_str());
+                const bool fwd_ok = is_paired_32k
+                    ? engine->tp4_runtime.forward_tokens_paired_32k(
+                          slot_ids.data(),
+                          token_ids.data(),
+                          positions.data(),
+                          wire_p32k.chunk0_tokens,
+                          wire_p32k.chunk1_tokens,
+                          has_sp ? sample_params.data() : nullptr,
+                          &fout,
+                          &ferr,
+                          prompt_total_len)
+                    : engine->tp4_runtime.forward_tokens(
+                          slot_ids.data(),
+                          token_ids.data(),
+                          positions.data(),
+                          M,
+                          has_sp ? sample_params.data() : nullptr,
+                          &fout,
+                          nullptr,
+                          nullptr,
+                          &ferr,
+                          prompt_total_len);
+                if (!fwd_ok) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u %s failed: %s\n",
+                                 engine->cfg.rank,
+                                 is_paired_32k ? "forward_tokens_paired_32k" : "forward_tokens",
+                                 ferr.c_str());
                     return DS41_ERR_INTERNAL;
                 }
                 if (auto* ps = engine->tp4_runtime.c1_pipeline(); ps && ps->prefetch_started)
                     pf_guard.store = nullptr; // The next draft already owns the caches.
                 pf_guard.mark_success_preserve_lookahead();
-                prime_hfd_after_prefill_forward_locked(
-                    engine, slot_ids.data(), positions.data(), M, prompt_total_len, fout);
-                if (is_prefill && prompt_total_len > 1u) {
-                    log_prefill_digest_locked(engine, slot_ids[0], positions[0], M, prompt_total_len);
+                if (is_paired_32k) {
+                    prime_hfd_after_prefill_forward_locked(
+                        engine, slot_ids.data() + wire_p32k.chunk0_tokens,
+                        positions.data() + wire_p32k.chunk0_tokens,
+                        wire_p32k.chunk1_tokens, prompt_total_len, fout);
+                    if (is_prefill && prompt_total_len > 1u) {
+                        log_prefill_digest_locked(engine, slot_ids[0], positions[0], wire_p32k.chunk0_tokens, prompt_total_len);
+                        log_prefill_digest_locked(engine, slot_ids[0], positions[0] + wire_p32k.chunk0_tokens,
+                                                  wire_p32k.chunk1_tokens, prompt_total_len);
+                    }
+                } else {
+                    prime_hfd_after_prefill_forward_locked(
+                        engine, slot_ids.data(), positions.data(), M, prompt_total_len, fout);
+                    if (is_prefill && prompt_total_len > 1u) {
+                        log_prefill_digest_locked(engine, slot_ids[0], positions[0], M, prompt_total_len);
+                    }
                 }
                 if ((fwd_flags & kFwdFlagSeedPrefillDsparkWin) != 0u && engine->tp4_runtime.has_dspark()) {
                     const int auto_seeded_start_row = compute_forward_auto_seeded_start_row(

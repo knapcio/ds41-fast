@@ -659,6 +659,13 @@ struct QkvDirectMrSink {
     ds41::comm::GpuRingDevState*            ring_ds   = nullptr;
     ds41::wormhole::WormholeSharedWaveSync* wave_sync = nullptr;
     uint32_t                                flags     = 0u;
+    // DS41_MHC_SHARDED: when > 0, `extra_ctas` concurrent attention mHC shard
+    // CTAs on `s_mhc_` share `wave_sync->qkv_direct_mr_cta_done` and append
+    // their 288 B/row partials behind the QKV rows; whichever CTA finishes last
+    // publishes `elem_count_override` u16 once and records the published seq.
+    uint32_t                                extra_ctas          = 0u;
+    uint64_t                                elem_count_override = 0ull;
+    uint64_t*                               seq_out             = nullptr;
 };
 
 template <int M_WARPS, int LOAD_WARPS = 4, int K_BLKS_STEP = 16, int STAGES = 2,
@@ -699,13 +706,18 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
         if (use_qkv_dmr) {
             __syncthreads();
             if (threadIdx.x == 0) {
-                const uint32_t total_ctas = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y);
+                const uint32_t total_ctas =
+                    static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y) + qkv_dmr.extra_ctas;
                 if (detail::last_arrival(&qkv_dmr.wave_sync->qkv_direct_mr_cta_done, total_ctas)) {
-                    (void)ds41::comm::ds41_ring_signal_ready_device(
+                    const uint64_t elem_cnt = (qkv_dmr.elem_count_override > 0ull)
+                        ? qkv_dmr.elem_count_override
+                        : static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local);
+                    const uint64_t seq = ds41::comm::ds41_ring_signal_ready_device(
                         qkv_dmr.ring_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
-                        static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
+                        elem_cnt,
                         static_cast<uint32_t>(sizeof(uint16_t)), qkv_dmr.flags,
                         qkv_dmr.ring_ds, /*skip_ctrl_fault_check=*/true);
+                    if (qkv_dmr.seq_out != nullptr) *qkv_dmr.seq_out = seq;
                 }
             }
         }
@@ -951,13 +963,18 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
         __threadfence();
         __syncthreads();
         if (tid == 0) {
-            const uint32_t total_ctas = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y);
+            const uint32_t total_ctas =
+                static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y) + qkv_dmr.extra_ctas;
             if (detail::last_arrival(&qkv_dmr.wave_sync->qkv_direct_mr_cta_done, total_ctas)) {
-                (void)ds41::comm::ds41_ring_signal_ready_device(
+                const uint64_t elem_cnt = (qkv_dmr.elem_count_override > 0ull)
+                    ? qkv_dmr.elem_count_override
+                    : static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local);
+                const uint64_t seq = ds41::comm::ds41_ring_signal_ready_device(
                     qkv_dmr.ring_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
-                    static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
+                    elem_cnt,
                     static_cast<uint32_t>(sizeof(uint16_t)), qkv_dmr.flags,
                     qkv_dmr.ring_ds, /*skip_ctrl_fault_check=*/true);
+                if (qkv_dmr.seq_out != nullptr) *qkv_dmr.seq_out = seq;
                 detail::pdl_launch_dependents<USE_PDL>();
             }
         }
@@ -3817,12 +3834,17 @@ static __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_p12_ker
         #pragma unroll
         for (int it = 0; it < 2; ++it) {
             const int col = (it * 8 + wid) * 32 + lane;
-            const float v = __bfloat162float(sm_x[col]); float amax = fabsf(v);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            const __nv_bfloat16 xb = sm_x[col];
+            const float v = __bfloat162float(xb);
+            const float amax = ds41::prim::warp_amax_f32_full(v);
             const uint8_t s = detail::ue8m0_from_amax_fp8(amax);
+#if DS41_HAS_PTX92_DEQUANT
+            const uint8_t q = ds41::prim::bf16_scale_to_fp8_e4m3_clamped(xb, ds41::prim::ue8m0_to_inv_bf16x2_u32(s));
+            sm_x[col] = ds41::prim::fp8_e4m3_ue8m0_to_bf16(q, s);
+#else
             const uint8_t q = detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * detail::ue8m0_to_inv_float(s))));
             sm_x[col] = __float2bfloat16(detail::fp8_e4m3_to_float(q) * detail::ue8m0_to_float(s));
+#endif
         }
         __syncthreads();
         if (tid < 64) reinterpret_cast<uint4*>(kv_cur + static_cast<size_t>(m) * kHeadDim)[tid] = reinterpret_cast<const uint4*>(sm_x)[tid];
@@ -3870,7 +3892,20 @@ static __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_p12_ker
             const float2 fw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
             const __nv_bfloat162 b0 = __floats2bfloat162_rn(fw0.x * (fx0.x * inv_rms), fw0.y * (fx0.y * inv_rms));
             const __nv_bfloat162 b1 = __floats2bfloat162_rn(fw1.x * (fx1.x * inv_rms), fw1.y * (fx1.y * inv_rms));
-            *reinterpret_cast<uint2*>(xm + col) = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+            const uint2 b01 = make_uint2(ds41::prim::bf16x2_to_u32(b0), ds41::prim::bf16x2_to_u32(b1));
+            ds41::prim::st_global_u2(xm + col, b01);
+#if DS41_HAS_PTX92_DEQUANT
+            const __nv_bfloat162 amax_b2 = __hmax2(__habs2(b0), __habs2(b1));
+            const float2 af = __bfloat1622float2(amax_b2);
+            float amax = fmaxf(af.x, af.y);
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+            const uint8_t s = detail::ue8m0_from_amax_fp8(amax);
+            const uint32_t inv_bf2 = ds41::prim::ue8m0_to_inv_bf16x2_u32(s);
+            const uint32_t pk4 = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(b01.x, b01.y, inv_bf2);
+            ds41::prim::st_global_u32(qr_fp8_out + static_cast<size_t>(m) * kQLoraRank + col, pk4);
+#else
             const float2 fy0 = __bfloat1622float2(b0), fy1 = __bfloat1622float2(b1);
             float amax = fmaxf(fmaxf(fabsf(fy0.x), fabsf(fy0.y)), fmaxf(fabsf(fy1.x), fabsf(fy1.y)));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
@@ -3883,6 +3918,7 @@ static __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_p12_ker
             const uint32_t q2 = detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy1.x * inv_s)));
             const uint32_t q3 = detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy1.y * inv_s)));
             *reinterpret_cast<uint32_t*>(qr_fp8_out + static_cast<size_t>(m) * kQLoraRank + col) = q0|(q1<<8)|(q2<<16)|(q3<<24);
+#endif
             if (sub == 0) qr_sc_out[static_cast<size_t>(m) * d_blks + kb] = s;
         }
     }
@@ -3948,11 +3984,13 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         if (REG_NORM ? wid == 7 : wid == 0) {
             sincosf(static_cast<float>(positions[m]) * __ldg(freqs32 + lane), &sn, &cs);
         }
+        // Trigger downstream wq_b early (transitively safe: this kernel waits on q_ag
+        // below, and wq_b waits on this kernel before reading qr_fp8/qr_sc).
+        detail::pdl_launch_dependents<USE_PDL>();
         detail::pdl_wait<USE_PDL>();
 
         const __nv_bfloat16* r_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
         if (!resolve_direct_ring_bf16_ptrs(r_ptr)) {
-            detail::pdl_launch_dependents<USE_PDL>();
             return;
         }
 
@@ -4007,7 +4045,6 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
             };
             auto* out = reinterpret_cast<__nv_bfloat162*>(kv_cur + static_cast<size_t>(m) * kHeadDim);
             out[tid] = __floats2bfloat162_rn(qdq(x), qdq(y));
-            detail::pdl_launch_dependents<USE_PDL>();
             return;
         }
         sm_x[tid]       = __float2bfloat16(kw0 * (__bfloat162float(sm_x[tid])       * inv_rms));
@@ -4022,12 +4059,19 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         #pragma unroll
         for (int it = 0; it < 2; ++it) {
             const int col = (it * 8 + wid) * 32 + lane;
-            const float v = __bfloat162float(sm_x[col]); float amax = fabsf(v);
+            const __nv_bfloat16 xb = sm_x[col];
+            const float v = __bfloat162float(xb);
+            float amax = fabsf(v);
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
             const uint8_t s = detail::ue8m0_from_amax_fp8(amax);
+#if DS41_HAS_PTX92_DEQUANT
+            const uint8_t q = ds41::prim::bf16_scale_to_fp8_e4m3_clamped(xb, ds41::prim::ue8m0_to_inv_bf16x2_u32(s));
+            sm_x[col] = ds41::prim::fp8_e4m3_ue8m0_to_bf16(q, s);
+#else
             const uint8_t q = detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * detail::ue8m0_to_inv_float(s))));
             sm_x[col] = __float2bfloat16(detail::fp8_e4m3_to_float(q) * detail::ue8m0_to_float(s));
+#endif
         }
         __syncthreads();
         if (tid < 64) reinterpret_cast<uint4*>(kv_cur + static_cast<size_t>(m) * kHeadDim)[tid] = reinterpret_cast<const uint4*>(sm_x)[tid];
@@ -4044,11 +4088,11 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         const int wc1 = wc + (REG_NORM ? 4 : 1024);
         const uint2 wv1 = wc1 < kQLoraRank
             ? __ldg(reinterpret_cast<const uint2*>(qw + wc1)) : make_uint2(0u, 0u);
+        detail::pdl_launch_dependents<USE_PDL>();
         detail::pdl_wait<USE_PDL>();
 
         const __nv_bfloat16* r_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
         if (!resolve_direct_ring_bf16_ptrs(r_ptr)) {
-            detail::pdl_launch_dependents<USE_PDL>();
             return;
         }
 
@@ -4089,9 +4133,32 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
             if (tid < 160) {
                 const uint32_t values[] = {v.x, v.y, v.z, v.w};
                 const uint32_t weights[] = {wv0.x, wv0.y, wv1.x, wv1.y};
+                float amax = 0.0f;
+#if DS41_HAS_PTX92_DEQUANT
+                uint32_t nw_u32[4];
+                __nv_bfloat162 amax_b2 = ds41::prim::u32_to_bf16x2(0u);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 x = __bfloat1622float2(ds41::prim::u32_to_bf16x2(values[j]));
+                    const float2 w = __bfloat1622float2(ds41::prim::u32_to_bf16x2(weights[j]));
+                    const auto y = __floats2bfloat162_rn(w.x * (x.x * inv_rms), w.y * (x.y * inv_rms));
+                    nw_u32[j] = ds41::prim::bf16x2_to_u32(y);
+                    amax_b2 = __hmax2(amax_b2, __habs2(y));
+                }
+                ds41::prim::st_global_u4(xm + tid * 8, make_uint4(nw_u32[0], nw_u32[1], nw_u32[2], nw_u32[3]));
+                const float2 af = __bfloat1622float2(amax_b2);
+                amax = fmaxf(af.x, af.y);
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                const uint8_t scale = detail::ue8m0_from_amax_fp8(amax);
+                const uint32_t inv_bf2 = ds41::prim::ue8m0_to_inv_bf16x2_u32(scale);
+                const uint32_t lo = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(nw_u32[0], nw_u32[1], inv_bf2);
+                const uint32_t hi = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(nw_u32[2], nw_u32[3], inv_bf2);
+                ds41::prim::st_global_u2(qr_fp8_out + static_cast<size_t>(m) * kQLoraRank + tid * 8, make_uint2(lo, hi));
+                if ((tid & 3) == 0) qr_sc_out[m * d_blks + tid / 4] = scale;
+#else
                 uint4 normalized;
                 float2 f[4];
-                float amax = 0.0f;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&values[j]));
@@ -4115,8 +4182,8 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
                 }
                 reinterpret_cast<uint64_t*>(qr_fp8_out + static_cast<size_t>(m) * kQLoraRank)[tid] = bits;
                 if ((tid & 3) == 0) qr_sc_out[m * d_blks + tid / 4] = scale;
+#endif
             }
-            detail::pdl_launch_dependents<USE_PDL>();
         } else {
         for (int it = 0; it < 2; ++it) {
             const int kb = grp + it * 32;
@@ -4130,7 +4197,20 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
                 const float2 fw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
                 const __nv_bfloat162 b0 = __floats2bfloat162_rn(fw0.x * (fx0.x * inv_rms), fw0.y * (fx0.y * inv_rms));
                 const __nv_bfloat162 b1 = __floats2bfloat162_rn(fw1.x * (fx1.x * inv_rms), fw1.y * (fx1.y * inv_rms));
-                *reinterpret_cast<uint2*>(xm + col) = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+                const uint2 b01 = make_uint2(ds41::prim::bf16x2_to_u32(b0), ds41::prim::bf16x2_to_u32(b1));
+                ds41::prim::st_global_u2(xm + col, b01);
+#if DS41_HAS_PTX92_DEQUANT
+                const __nv_bfloat162 amax_b2 = __hmax2(__habs2(b0), __habs2(b1));
+                const float2 af = __bfloat1622float2(amax_b2);
+                float amax = fmaxf(af.x, af.y);
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+                const uint8_t s = detail::ue8m0_from_amax_fp8(amax);
+                const uint32_t inv_bf2 = ds41::prim::ue8m0_to_inv_bf16x2_u32(s);
+                const uint32_t pk4 = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(b01.x, b01.y, inv_bf2);
+                ds41::prim::st_global_u32(qr_fp8_out + static_cast<size_t>(m) * kQLoraRank + col, pk4);
+#else
                 const float2 fy0 = __bfloat1622float2(b0), fy1 = __bfloat1622float2(b1);
                 float amax = fmaxf(fmaxf(fabsf(fy0.x), fabsf(fy0.y)), fmaxf(fabsf(fy1.x), fabsf(fy1.y)));
                 amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
@@ -4143,12 +4223,12 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
                 const uint32_t q2 = detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy1.x * inv_s)));
                 const uint32_t q3 = detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy1.y * inv_s)));
                 *reinterpret_cast<uint32_t*>(qr_fp8_out + static_cast<size_t>(m) * kQLoraRank + col) = q0|(q1<<8)|(q2<<16)|(q3<<24);
+#endif
                 if (sub == 0) qr_sc_out[static_cast<size_t>(m) * d_blks + kb] = s;
             }
         }
         }
     }
-    detail::pdl_launch_dependents<USE_PDL>();
 }
 
 // ============================================================================
@@ -4409,6 +4489,15 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
         if (step + 1 < n_steps) __syncthreads();
     }
 
+    // DRAM weight reads are complete. Trigger downstream PDL consumer BEFORE epilogue
+    // (RoPE sincosf / BF16->FP8 quant / store) so the consumer preloads weights during
+    // our epilogue tail without contending for DRAM or SMEM during the K-loop.
+    const bool pre_epilogue_pdl = (EPILOGUE_MODE != 0) ||
+        (wh_sink.wave_sync == nullptr && done_flag == nullptr);
+    if constexpr (USE_PDL) {
+        if (pre_epilogue_pdl) detail::pdl_launch_dependents<true>();
+    }
+
     const int lr0 = mw * 16 + g, lr1 = lr0 + 8, gr0 = m_cta + lr0, gr1 = m_cta + lr1, c0 = n_cta + nw * 8 + t * 2;
     if constexpr (EPILOGUE_MODE == 1) {
         __nv_bfloat162 b0 = __floats2bfloat162_rn(d0, d1), b1 = __floats2bfloat162_rn(d2, d3);
@@ -4424,7 +4513,6 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
         if constexpr (M_SMEM > 8) {
             if (gr1 < M) *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(C_out) + static_cast<size_t>(gr1)*c_row_stride + g_c_col_off + c0) = b1;
         }
-        detail::pdl_launch_dependents<USE_PDL>();
         return;
     }
     if constexpr (EPILOGUE_MODE == 2) {
@@ -4450,7 +4538,6 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
             static_cast<__nv_bfloat16*>(C_out)[static_cast<size_t>(m_cta + r)*c_row_stride + g_c_col_off + n_cta + lane] =
                 __float2bfloat16(detail::quant_fp4_e2m1_scalar(v * detail::ue8m0_to_inv_float(s)) * detail::ue8m0_to_float(s));
         }
-        detail::pdl_launch_dependents<USE_PDL>();
         return;
     }
     if constexpr (EPILOGUE_MODE == 3) {
@@ -4480,7 +4567,6 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
             *reinterpret_cast<uint32_t*>(C_fp8_out + static_cast<size_t>(gm)*c_row_stride + g_c_col_off + n_cta + q_sub*4) = q0|(q1<<8)|(q2<<16)|(q3<<24);
             if (q_sub == 0) C_sc_out[static_cast<size_t>(gm)*c_k_blocks + g_c_kb_off + (n_cta >> 5)] = s;
         }
-        detail::pdl_launch_dependents<USE_PDL>();
         return;
     }
     if constexpr (!OUT_BF16) {
@@ -4610,7 +4696,9 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
             }
         }
     }
-    detail::pdl_launch_dependents<USE_PDL>();
+    if (!pre_epilogue_pdl) {
+        detail::pdl_launch_dependents<USE_PDL>();
+    }
 }
 
 // ============================================================================
@@ -4782,12 +4870,16 @@ void rt_shared_w1w3_swiglu_quant_144cta_p12_kernel(
         const float ga = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(mr) * N + n_blk_col)));
         const float ua = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + mr) * N + n_blk_col)));
         const float g_c = fminf(ga, kSwiGluLimit), u_c = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
-        const float v = __bfloat162float(__float2bfloat16_rn(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const __nv_bfloat16 vb = __float2bfloat16_rn(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c));
+        const float v = __bfloat162float(vb);
+        const float amax = ds41::prim::warp_amax_f32_full(v);
         const uint8_t s = detail::ue8m0_from_amax_fp8(amax);
+#if DS41_HAS_PTX92_DEQUANT
+        out_fp8[static_cast<size_t>(mr) * N + n_blk_col] =
+            ds41::prim::bf16_scale_to_fp8_e4m3_clamped(vb, ds41::prim::ue8m0_to_inv_bf16x2_u32(s));
+#else
         out_fp8[static_cast<size_t>(mr) * N + n_blk_col] = detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * detail::ue8m0_to_inv_float(s))));
+#endif
         if (lane == 0) out_scale[static_cast<size_t>(mr) * n_blocks + nb] = s;
     }
     detail::pdl_launch_dependents<USE_PDL>();
@@ -6228,13 +6320,17 @@ void rt_rides_shared_w1w3_plus_router_kernel(
         const float ga = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(mr) * I_shared + n_blk_col)));
         const float ua = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + mr) * I_shared + n_blk_col)));
         const float g_c = fminf(ga, kSwiGluLimit), u_c = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
-        const float v = __bfloat162float(__float2bfloat16_rn(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const __nv_bfloat16 vb = __float2bfloat16_rn(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c));
+        const float v = __bfloat162float(vb);
+        const float amax = ds41::prim::warp_amax_f32_full(v);
         const uint8_t s = detail::ue8m0_from_amax_fp8(amax);
+#if DS41_HAS_PTX92_DEQUANT
+        sh_out_fp8[static_cast<size_t>(mr) * I_shared + n_blk_col] =
+            ds41::prim::bf16_scale_to_fp8_e4m3_clamped(vb, ds41::prim::ue8m0_to_inv_bf16x2_u32(s));
+#else
         sh_out_fp8[static_cast<size_t>(mr) * I_shared + n_blk_col] =
             detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * detail::ue8m0_to_inv_float(s))));
+#endif
         if (lane == 0) sh_out_scale[static_cast<size_t>(mr) * n_blocks + nb] = s;
     }
     detail::pdl_launch_dependents<USE_PDL>();
@@ -6786,13 +6882,17 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
         const float ua  = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + mr) * I_shared + n_blk_col)));
         const float g_c = fminf(ga, kSwiGluLimit);
         const float u_c = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
-        const float v   = __bfloat162float(__float2bfloat16_rn(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const __nv_bfloat16 vb = __float2bfloat16_rn(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c));
+        const float v   = __bfloat162float(vb);
+        const float amax = ds41::prim::warp_amax_f32_full(v);
         const uint8_t s = detail::ue8m0_from_amax_fp8(amax);
+#if DS41_HAS_PTX92_DEQUANT
+        sh_out_fp8[static_cast<size_t>(mr) * I_shared + n_blk_col] =
+            ds41::prim::bf16_scale_to_fp8_e4m3_clamped(vb, ds41::prim::ue8m0_to_inv_bf16x2_u32(s));
+#else
         sh_out_fp8[static_cast<size_t>(mr) * I_shared + n_blk_col] =
             detail::float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * detail::ue8m0_to_inv_float(s))));
+#endif
         if (lane == 0) sh_out_scale[static_cast<size_t>(mr) * n_blocks + nb] = s;
     }
     detail::pdl_launch_dependents<USE_PDL>();

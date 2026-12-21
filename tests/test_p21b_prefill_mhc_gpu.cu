@@ -353,6 +353,8 @@ __global__ void ref_mhc_standalone_fp64_kernel(
     }
 }
 
+// Independent Sinkhorn-20 reference matching rt_mhc_split_sinkhorn_kernel (explicit fmaf,
+// never delegating to dev_p21b_sinkhorn_hw16 so FMA-contraction mismatches cannot hide).
 __global__ void ref_mhc_split_sinkhorn_kernel(
     const float* __restrict__ mixes,
     const void* __restrict__ hc_scale, uint32_t scale_dtype,
@@ -361,11 +363,61 @@ __global__ void ref_mhc_split_sinkhorn_kernel(
     int M
 ) {
     const int m = static_cast<int>(blockIdx.x);
-    const int lane = static_cast<int>(threadIdx.x);
-    if (m >= M) return;
-    dev_p21b_sinkhorn_hw16(m, lane, mixes + static_cast<size_t>(m) * 24,
-                           hc_scale, scale_dtype, hc_base, base_dtype,
-                           out_pre, out_post, out_comb, 0xFFFFu);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (m >= M || tid >= 16) return;
+
+    const float sc0 = dev_load_dense_elem(hc_scale, scale_dtype, 0);
+    const float sc1 = dev_load_dense_elem(hc_scale, scale_dtype, 1);
+    const float sc2 = dev_load_dense_elem(hc_scale, scale_dtype, 2);
+    const float* mx = mixes + static_cast<size_t>(m) * 24;
+
+    if (tid < 4) {
+        const float b_pre  = dev_load_dense_elem(hc_base, base_dtype, tid);
+        const float b_post = dev_load_dense_elem(hc_base, base_dtype, 4 + tid);
+        const float z_pre  = fmaf(mx[tid], sc0, b_pre);
+        const float z_post = fmaf(mx[4 + tid], sc1, b_post);
+        out_pre[static_cast<size_t>(m) * 4 + tid]  = (1.0f / (1.0f + expf(-z_pre))) + ds41::kHcEps;
+        out_post[static_cast<size_t>(m) * 4 + tid] = 2.0f / (1.0f + expf(-z_post));
+    }
+
+    const int r = tid >> 2;
+    const int c = tid & 3;
+    const int r_base = r << 2;
+    const float b_comb = dev_load_dense_elem(hc_base, base_dtype, 8 + tid);
+    float v = fmaf(mx[8 + tid], sc2, b_comb);
+    {
+        const float r0 = __shfl_sync(0xFFFFu, v, r_base + 0);
+        const float r1 = __shfl_sync(0xFFFFu, v, r_base + 1);
+        const float r2 = __shfl_sync(0xFFFFu, v, r_base + 2);
+        const float r3 = __shfl_sync(0xFFFFu, v, r_base + 3);
+        const float ev = expf(v - fmaxf(fmaxf(r0, r1), fmaxf(r2, r3)));
+        const float e0 = __shfl_sync(0xFFFFu, ev, r_base + 0);
+        const float e1 = __shfl_sync(0xFFFFu, ev, r_base + 1);
+        const float e2 = __shfl_sync(0xFFFFu, ev, r_base + 2);
+        const float e3 = __shfl_sync(0xFFFFu, ev, r_base + 3);
+        v = ev / (e0 + e1 + e2 + e3) + ds41::kHcEps;
+    }
+    {
+        const float c0 = __shfl_sync(0xFFFFu, v, 0 + c);
+        const float c1 = __shfl_sync(0xFFFFu, v, 4 + c);
+        const float c2 = __shfl_sync(0xFFFFu, v, 8 + c);
+        const float c3 = __shfl_sync(0xFFFFu, v, 12 + c);
+        v /= (c0 + c1 + c2 + c3 + ds41::kHcEps);
+    }
+    #pragma unroll 4
+    for (int it = 0; it < ds41::kHcSinkhornIters - 1; ++it) {
+        const float r0 = __shfl_sync(0xFFFFu, v, r_base + 0);
+        const float r1 = __shfl_sync(0xFFFFu, v, r_base + 1);
+        const float r2 = __shfl_sync(0xFFFFu, v, r_base + 2);
+        const float r3 = __shfl_sync(0xFFFFu, v, r_base + 3);
+        v /= (r0 + r1 + r2 + r3 + ds41::kHcEps);
+        const float c0 = __shfl_sync(0xFFFFu, v, 0 + c);
+        const float c1 = __shfl_sync(0xFFFFu, v, 4 + c);
+        const float c2 = __shfl_sync(0xFFFFu, v, 8 + c);
+        const float c3 = __shfl_sync(0xFFFFu, v, 12 + c);
+        v /= (c0 + c1 + c2 + c3 + ds41::kHcEps);
+    }
+    out_comb[static_cast<size_t>(m) * 16 + tid] = v;
 }
 
 __global__ void ref_router_topk6_kernel(
@@ -717,6 +769,40 @@ int main() {
         check0("MODE0 mhc_router moeag", count_byte_diffs(d_ag_ref,   d_ag_new,   static_cast<size_t>(M_sp) * kAgRB));
         check0("MODE0 router eids",      count_byte_diffs(d_eids_ref, d_eids_new, static_cast<size_t>(M_sp) * K_top * 4));
         check0("MODE0 router rw",        count_byte_diffs(d_rw_ref,   d_rw_new,   static_cast<size_t>(M_sp) * K_top * 4));
+
+        // Also cover PIPE=true against the same independent reference (sentinel-fill outputs first
+        // so a missing write cannot silently inherit PIPE=false results).
+        CHECK_CUDA(cudaMemset(d_pre_new,  0xA5, static_cast<size_t>(M_sp) * 4 * 4));
+        CHECK_CUDA(cudaMemset(d_post_new, 0xA5, static_cast<size_t>(M_sp) * 4 * 4));
+        CHECK_CUDA(cudaMemset(d_comb_new, 0xA5, static_cast<size_t>(M_sp) * 16 * 4));
+        CHECK_CUDA(cudaMemset(d_h4o_new,  0xA5, h_h4.size() * 2));
+        CHECK_CUDA(cudaMemset(d_xn_new,   0xA5, static_cast<size_t>(M_sp) * H * 2));
+        CHECK_CUDA(cudaMemset(d_fp8_new,  0xA5, static_cast<size_t>(M_sp) * H));
+        CHECK_CUDA(cudaMemset(d_sc_new,   0xA5, static_cast<size_t>(M_sp) * (H / 32)));
+        CHECK_CUDA(cudaMemset(d_rraw_new, 0xA5, static_cast<size_t>(M_sp) * E * 4));
+        CHECK_CUDA(cudaMemset(d_eids_new, 0xA5, static_cast<size_t>(M_sp) * K_top * 4));
+        CHECK_CUDA(cudaMemset(d_rw_new,   0xA5, static_cast<size_t>(M_sp) * K_top * 4));
+        CHECK_CUDA(cudaMemset(d_ag_new,   0,    static_cast<size_t>(M_sp) * kAgRB));
+        rt_mhc_p21b_128t_kernel<0, false, true><<<g, 128>>>(
+            d_h4_orig, d_asub, d_apost, d_acomb, nullptr, nullptr, nullptr,
+            d_pm, d_hilo, d_hcsc, ds41::pack::DTYPE_F32, d_hcbase, ds41::pack::DTYPE_F32,
+            d_normw, d_h4o_new, d_pre_new, d_post_new, d_comb_new,
+            d_xscr, d_xn_new, d_fp8_new, d_sc_new, d_ag_new, M_sp, H, eps, 1, true);
+        ds41::prefill_attn_opt::launch_prefill_bf16_opt<false, 2>(
+            d_xn_new, d_wgate, d_rraw_new, M_sp, E, H, 1.0f, nullptr, 0);
+        ref_router_topk6_kernel<<<M_sp, 32>>>(d_rraw_new, d_gbias, d_eids_new, d_rw_new, M_sp, d_ag_new);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        check0("MODE0 PIPE=1 full parity",
+               count_byte_diffs(d_pre_ref, d_pre_new, M_sp * 4 * 4)
+             + count_byte_diffs(d_post_ref, d_post_new, M_sp * 4 * 4)
+             + count_byte_diffs(d_comb_ref, d_comb_new, M_sp * 16 * 4)
+             + count_byte_diffs(d_h4o_ref, d_h4o_new, h_h4.size() * 2)
+             + count_byte_diffs(d_xn_ref, d_xn_new, static_cast<size_t>(M_sp) * H * 2)
+             + count_byte_diffs(d_fp8_ref, d_fp8_new, static_cast<size_t>(M_sp) * H)
+             + count_byte_diffs(d_sc_ref, d_sc_new, static_cast<size_t>(M_sp) * (H / 32))
+             + count_byte_diffs(d_ag_ref, d_ag_new, static_cast<size_t>(M_sp) * kAgRB)
+             + count_byte_diffs(d_eids_ref, d_eids_new, static_cast<size_t>(M_sp) * K_top * 4)
+             + count_byte_diffs(d_rw_ref, d_rw_new, static_cast<size_t>(M_sp) * K_top * 4));
     }
 
     // 1B. MODE 1 (`mhc_pre skip_h4b`, wxn=0, wxn=1, AND Mode-1 4-band + odd M=2045!)
@@ -755,6 +841,29 @@ int main() {
                  + count_byte_diffs(d_sc_ref, d_sc_new, static_cast<size_t>(mc) * (H / 32));
         if (wxn) d += count_byte_diffs(d_xn_ref, d_xn_new, static_cast<size_t>(mc) * H * 2);
         check0(lbl, d);
+
+        CHECK_CUDA(cudaMemcpy(d_h4_new, d_h4_orig, h_h4.size() * 2, cudaMemcpyDeviceToDevice));
+        CHECK_CUDA(cudaMemset(d_pre_new,  0xA5, static_cast<size_t>(mc) * 4 * 4));
+        CHECK_CUDA(cudaMemset(d_post_new, 0xA5, static_cast<size_t>(mc) * 4 * 4));
+        CHECK_CUDA(cudaMemset(d_comb_new, 0xA5, static_cast<size_t>(mc) * 16 * 4));
+        CHECK_CUDA(cudaMemset(d_fp8_new,  0xA5, static_cast<size_t>(mc) * H));
+        CHECK_CUDA(cudaMemset(d_sc_new,   0xA5, static_cast<size_t>(mc) * (H / 32)));
+        if (wxn) CHECK_CUDA(cudaMemset(d_xn_new, 0xA5, static_cast<size_t>(mc) * H * 2));
+        rt_mhc_p21b_128t_kernel<1, false, true><<<g, 128>>>(
+            d_h4_new, d_asub, d_apost, d_acomb, fsrc, d_fpost, d_fcomb, d_pm, d_hilo,
+            d_hcsc, ds41::pack::DTYPE_F32, d_hcbase, ds41::pack::DTYPE_F32,
+            d_normw, nullptr, d_pre_new, d_post_new, d_comb_new,
+            d_xscr, d_xn_new, d_fp8_new, d_sc_new, nullptr, mc, H, eps, wxn, false, bcols, bstr);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::snprintf(lbl, sizeof(lbl), "MODE1 PIPE=1 cfg=%d h4+pre+post+comb", cfg);
+        size_t dp = count_byte_diffs(d_h4_ref, d_h4_new, static_cast<size_t>(mc) * 4 * H * 2)
+                  + count_byte_diffs(d_pre_ref, d_pre_new, mc * 4 * 4)
+                  + count_byte_diffs(d_post_ref, d_post_new, mc * 4 * 4)
+                  + count_byte_diffs(d_comb_ref, d_comb_new, mc * 16 * 4)
+                  + count_byte_diffs(d_fp8_ref, d_fp8_new, static_cast<size_t>(mc) * H)
+                  + count_byte_diffs(d_sc_ref, d_sc_new, static_cast<size_t>(mc) * (H / 32));
+        if (wxn) dp += count_byte_diffs(d_xn_ref, d_xn_new, static_cast<size_t>(mc) * H * 2);
+        check0(lbl, dp);
     }
 
     // 1C. MODE 2 (`mhc_pre standalone`, wxn=0, wxn=1, odd M=2045 + extreme row 13!)
@@ -785,6 +894,27 @@ int main() {
                  + count_byte_diffs(d_sc_ref, d_sc_new, static_cast<size_t>(mc) * (H / 32));
         if (wxn) d += count_byte_diffs(d_xn_ref, d_xn_new, static_cast<size_t>(mc) * H * 2);
         check0(lbl, d);
+
+        CHECK_CUDA(cudaMemset(d_pre_new,  0xA5, static_cast<size_t>(mc) * 4 * 4));
+        CHECK_CUDA(cudaMemset(d_post_new, 0xA5, static_cast<size_t>(mc) * 4 * 4));
+        CHECK_CUDA(cudaMemset(d_comb_new, 0xA5, static_cast<size_t>(mc) * 16 * 4));
+        CHECK_CUDA(cudaMemset(d_fp8_new,  0xA5, static_cast<size_t>(mc) * H));
+        CHECK_CUDA(cudaMemset(d_sc_new,   0xA5, static_cast<size_t>(mc) * (H / 32)));
+        if (wxn) CHECK_CUDA(cudaMemset(d_xn_new, 0xA5, static_cast<size_t>(mc) * H * 2));
+        rt_mhc_p21b_128t_kernel<2, false, true><<<g, 128>>>(
+            d_h4_orig, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_pm, d_hilo,
+            d_hcsc, ds41::pack::DTYPE_F32, d_hcbase, ds41::pack::DTYPE_F32,
+            d_normw, nullptr, d_pre_new, d_post_new, d_comb_new,
+            d_xscr, d_xn_new, d_fp8_new, d_sc_new, nullptr, mc, H, eps, wxn, false);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::snprintf(lbl, sizeof(lbl), "MODE2 PIPE=1 cfg=%d (vs FP64)", cfg);
+        size_t dp = count_byte_diffs(d_pre_ref, d_pre_new, mc * 4 * 4)
+                  + count_byte_diffs(d_post_ref, d_post_new, mc * 4 * 4)
+                  + count_byte_diffs(d_comb_ref, d_comb_new, mc * 16 * 4)
+                  + count_byte_diffs(d_fp8_ref, d_fp8_new, static_cast<size_t>(mc) * H)
+                  + count_byte_diffs(d_sc_ref, d_sc_new, static_cast<size_t>(mc) * (H / 32));
+        if (wxn) dp += count_byte_diffs(d_xn_ref, d_xn_new, static_cast<size_t>(mc) * H * 2);
+        check0(lbl, dp);
     }
 
     // 1D. Strict BINV=1 check: row 0 of M=1 == row 0 of M=2048 on MODE 0, 1, 2

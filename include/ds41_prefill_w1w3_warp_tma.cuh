@@ -329,6 +329,108 @@ __global__ void rt_moe_pack_csr_scatter_ab_packed_kernel(
     }
 }
 
+// Paired 32K W1/W3: 4-way Zero-Unpack Direct `moe_ag_buf` Partitioned [A1 | B1 | A2 | B2] CSR Histogram & Scatter.
+__global__ void rt_moe_pack_csr_hist_ab4_packed_kernel(
+    const uint8_t* __restrict__ ag_a1, int n_pairs_a1,
+    const uint8_t* __restrict__ ag_b1, int n_pairs_b1,
+    const uint8_t* __restrict__ ag_a2, int n_pairs_a2,
+    const uint8_t* __restrict__ ag_b2, int n_pairs_b2,
+    int row_bytes,
+    int eids_off,
+    int32_t* __restrict__ blk_cnt_a1, // [48, 384]
+    int32_t* __restrict__ blk_cnt_b1, // [48, 384]
+    int32_t* __restrict__ blk_cnt_a2, // [48, 384]
+    int32_t* __restrict__ blk_cnt_b2  // [48, 384]
+) {
+    const int b = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ int32_t sm_cnt[4][ds41::kNumRoutedExperts];
+    for (int e = tid; e < ds41::kNumRoutedExperts; e += 256) {
+        sm_cnt[0][e] = 0;
+        sm_cnt[1][e] = 0;
+        sm_cnt[2][e] = 0;
+        sm_cnt[3][e] = 0;
+    }
+    __syncthreads();
+
+    auto count_half = [&](int h, const uint8_t* ag, int n_pairs) {
+        const int chunk = (n_pairs + kP16aCsrBlocks - 1) / kP16aCsrBlocks;
+        const int lo = b * chunk;
+        const int hi = min(n_pairs, lo + chunk);
+        for (int i = lo + tid; i < hi; i += 256) {
+            const int tok = i / ds41::kTopK;
+            const int slot = i - tok * ds41::kTopK;
+            const int32_t* ep = reinterpret_cast<const int32_t*>(ag + static_cast<size_t>(tok) * row_bytes + eids_off);
+            const int e = __ldg(ep + slot);
+            if (e >= 0 && e < ds41::kNumRoutedExperts) atomicAdd(&sm_cnt[h][e], 1);
+        }
+    };
+    count_half(0, ag_a1, n_pairs_a1);
+    count_half(1, ag_b1, n_pairs_b1);
+    count_half(2, ag_a2, n_pairs_a2);
+    count_half(3, ag_b2, n_pairs_b2);
+    __syncthreads();
+
+    for (int e = tid; e < ds41::kNumRoutedExperts; e += 256) {
+        const int dst = b * ds41::kNumRoutedExperts + e;
+        blk_cnt_a1[dst] = sm_cnt[0][e];
+        blk_cnt_b1[dst] = sm_cnt[1][e];
+        blk_cnt_a2[dst] = sm_cnt[2][e];
+        blk_cnt_b2[dst] = sm_cnt[3][e];
+    }
+}
+
+__global__ void rt_moe_pack_csr_scatter_ab4_packed_kernel(
+    const uint8_t* __restrict__ ag_a1, int n_pairs_a1, int tok_off_a1,
+    const uint8_t* __restrict__ ag_b1, int n_pairs_b1, int tok_off_b1,
+    const uint8_t* __restrict__ ag_a2, int n_pairs_a2, int tok_off_a2,
+    const uint8_t* __restrict__ ag_b2, int n_pairs_b2, int tok_off_b2,
+    int row_bytes,
+    int eids_off,
+    int rw_off,
+    const int32_t* __restrict__ blk_off_a1, // [48, 384]
+    const int32_t* __restrict__ blk_off_b1, // [48, 384]
+    const int32_t* __restrict__ blk_off_a2, // [48, 384]
+    const int32_t* __restrict__ blk_off_b2, // [48, 384]
+    int32_t* __restrict__ expert_rows,      // [sum n_pairs]
+    float* __restrict__ pair_rw,            // [sum n_pairs]
+    uint8_t* __restrict__ pair_slot         // [sum n_pairs]
+) {
+    const int b = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ int32_t sm_cur[4][ds41::kNumRoutedExperts];
+    for (int e = tid; e < ds41::kNumRoutedExperts; e += 256) {
+        const int src = b * ds41::kNumRoutedExperts + e;
+        sm_cur[0][e] = blk_off_a1[src];
+        sm_cur[1][e] = blk_off_b1[src];
+        sm_cur[2][e] = blk_off_a2[src];
+        sm_cur[3][e] = blk_off_b2[src];
+    }
+    __syncthreads();
+
+    auto scatter_half = [&](int h, const uint8_t* ag, int n_pairs, int tok_off) {
+        const int chunk = (n_pairs + kP16aCsrBlocks - 1) / kP16aCsrBlocks;
+        const int lo = b * chunk;
+        const int hi = min(n_pairs, lo + chunk);
+        for (int i = lo + tid; i < hi; i += 256) {
+            const int tok = i / ds41::kTopK;
+            const int slot = i - tok * ds41::kTopK;
+            const uint8_t* row_p = ag + static_cast<size_t>(tok) * row_bytes;
+            const int e = __ldg(reinterpret_cast<const int32_t*>(row_p + eids_off) + slot);
+            if (e >= 0 && e < ds41::kNumRoutedExperts) {
+                const int dst = atomicAdd(&sm_cur[h][e], 1);
+                expert_rows[dst] = tok_off + tok;
+                pair_rw[dst] = __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot);
+                if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
+            }
+        }
+    };
+    scatter_half(0, ag_a1, n_pairs_a1, tok_off_a1);
+    scatter_half(1, ag_b1, n_pairs_b1, tok_off_b1);
+    scatter_half(2, ag_a2, n_pairs_a2, tok_off_a2);
+    scatter_half(3, ag_b2, n_pairs_b2, tok_off_b2);
+}
+
 // Build ascending-ei M-tile table over per-expert intervals `[starts[ei], ends[ei])`
 // (skips empty experts where `ends[ei] <= starts[ei]`). Used for Partitioned W2 A & B.
 __global__ void rt_moe_build_tiles_range_kernel(

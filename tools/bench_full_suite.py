@@ -27,7 +27,9 @@ import re
 import secrets
 import shlex
 import socket
+import ssl
 import statistics
+import struct
 import subprocess
 import sys
 import threading
@@ -623,6 +625,131 @@ class OpenAIClient:
             except Exception:
                 pass
 
+    def hard_abort_raw_tcp(
+        self,
+        model: str,
+        prompt: str,
+        max_tokens: int = 512,
+        dwell_s: float = 0.25,
+        connect_timeout: float = 15.0,
+    ) -> Tuple[str, Optional[str]]:
+        """Send a streaming chat request over raw TCP, verify HTTP 200 SSE admission, then hard-RST mid-stream.
+
+        Returns `(outcome, detail)` where `outcome` is one of:
+          - `"aborted"`: admitted (HTTP 200 text/event-stream) and hard-closed with SO_LINGER(1,0) before [DONE]
+          - `"rejected"`: non-200 HTTP status or non-SSE response (request was NOT admitted)
+          - `"completed_before_abort"`: stream ended or sent [DONE] before hard close
+          - `"error"`: socket/TLS/SO_LINGER/protocol error
+        """
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "stream": True,
+        }
+        body = json.dumps(payload).encode("utf-8")
+        host_hdr = f"[{self.host}]:{self.port}" if ":" in self.host else f"{self.host}:{self.port}"
+        req = (
+            f"POST {self._path('/v1/chat/completions')} HTTP/1.1\r\n"
+            f"Host: {host_hdr}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + body
+        raw_sock: Optional[socket.socket] = None
+        sock: Optional[socket.socket] = None
+        try:
+            raw_sock = socket.create_connection((self.host, self.port), timeout=connect_timeout)
+            raw_sock.settimeout(connect_timeout)
+            if self.scheme == "https":
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+                raw_sock = None
+            else:
+                sock = raw_sock
+            sock.sendall(req)
+
+            # Read HTTP response headers with a bounded deadline to prove real admission.
+            hdr_deadline = time.monotonic() + min(connect_timeout, 30.0)
+            buf = bytearray()
+            hdr_end = -1
+            while hdr_end < 0:
+                rem = hdr_deadline - time.monotonic()
+                if rem <= 0.0:
+                    return "error", "timed out waiting for HTTP response headers"
+                sock.settimeout(rem)
+                chunk = sock.recv(4096)
+                if not chunk:
+                    return "error", "connection closed before HTTP response headers"
+                buf.extend(chunk)
+                hdr_end = buf.find(b"\r\n\r\n")
+                if len(buf) > 65536 and hdr_end < 0:
+                    return "error", "oversized HTTP response headers (>64 KiB)"
+
+            hdr_text = bytes(buf[:hdr_end]).decode("iso-8859-1", errors="replace")
+            body_tail = bytes(buf[hdr_end + 4 :])
+            lines = hdr_text.split("\r\n")
+            status_line = lines[0] if lines else ""
+            parts = status_line.split(" ", 2)
+            if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+                return "error", f"malformed HTTP status line: {status_line!r}"
+            status_code = int(parts[1])
+            ctype = ""
+            for hline in lines[1:]:
+                if ":" in hline:
+                    hk, hv = hline.split(":", 1)
+                    if hk.strip().lower() == "content-type":
+                        ctype = hv.strip().lower()
+            if status_code != 200:
+                preview = body_tail.decode("utf-8", errors="replace").strip()[:160]
+                return "rejected", f"HTTP {status_code} ({preview or status_line})"
+            if "text/event-stream" not in ctype:
+                return "rejected", f"HTTP 200 with unexpected Content-Type {ctype!r}"
+            if b"data: [DONE]" in body_tail:
+                return "completed_before_abort", "SSE stream reached [DONE] in initial header packet"
+
+            # Stay connected through dwell_s, draining any SSE bytes so we detect premature completion.
+            recent = bytearray(body_tail[-256:])
+            dwell_deadline = time.monotonic() + max(0.0, dwell_s)
+            while True:
+                rem = dwell_deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                sock.settimeout(min(rem, 0.05))
+                try:
+                    chunk = sock.recv(4096)
+                except (socket.timeout, TimeoutError):
+                    continue
+                if not chunk:
+                    return "completed_before_abort", "SSE stream closed by server before abort"
+                recent.extend(chunk)
+                if b"data: [DONE]" in recent:
+                    return "completed_before_abort", "SSE stream reached [DONE] before abort"
+                if len(recent) > 512:
+                    del recent[:-256]
+
+            # Force a hard TCP RST via SO_LINGER(1, 0) on the live socket (including TLS-wrapped sockets).
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            except OSError as exc:
+                return "error", f"failed to configure SO_LINGER(1, 0) for hard abort: {exc}"
+            return "aborted", None
+        except Exception as exc:
+            return "error", f"{type(exc).__name__}: {exc}"
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            elif raw_sock is not None:
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+
 
 # ---------------------------------------------------------------------------
 # Prometheus Metrics Parsing & Deltas
@@ -670,18 +797,57 @@ def metrics_delta(before: Dict[str, float], after: Dict[str, float]) -> Dict[str
 
 
 # ---------------------------------------------------------------------------
-# RDMA Counter Snapshotter (packet_seq_err)
+# RDMA Counter Snapshotter (packet_seq_err or 4-counter RoCE hw_counters)
 # ---------------------------------------------------------------------------
-def read_rdma_packet_seq_err(
+RDMA_HW_COUNTERS_SINGLE: Tuple[str, ...] = ("packet_seq_err",)
+RDMA_HW_COUNTERS_ALL4: Tuple[str, ...] = (
+    "rx_icrc_encapsulated",
+    "packet_seq_err",
+    "rnr_nak_retry_err",
+    "out_of_sequence",
+)
+_RDMA_ALLOWED_COUNTERS = frozenset(RDMA_HW_COUNTERS_ALL4)
+_RDMA_PATH_RE = re.compile(
+    r"^/sys/class/infiniband/([^/]+)/ports/([0-9]+)/hw_counters/([^/]+)$"
+)
+
+
+def resolve_rdma_counter_names(mode: str) -> Tuple[str, ...]:
+    if mode == "all4":
+        return RDMA_HW_COUNTERS_ALL4
+    if mode == "packet_seq_err":
+        return RDMA_HW_COUNTERS_SINGLE
+    raise ValueError(f"Unsupported --rdma-counters mode: {mode!r}")
+
+
+def read_rdma_hw_counters(
     hosts: List[str],
     ssh_cmd: str = "ssh -o BatchMode=yes -o ConnectTimeout=5",
+    counter_names: Tuple[str, ...] = RDMA_HW_COUNTERS_SINGLE,
 ) -> Tuple[Dict[str, Dict[str, int]], List[str]]:
-    """Read /sys/class/infiniband/*/ports/*/hw_counters/packet_seq_err per host."""
+    """Read selected /sys/class/infiniband/*/ports/*/hw_counters/<name> files per host."""
+    names = tuple(counter_names)
+    if not names or any(c not in _RDMA_ALLOWED_COUNTERS for c in names):
+        raise ValueError(f"Invalid RDMA counter list: {names!r}")
+
     readings: Dict[str, Dict[str, int]] = {}
     errors: List[str] = []
+    counter_words = " ".join(names)
+    # Enumerate every numeric IB port directory first so a port missing all requested
+    # counters cannot silently disappear from qualification.
     remote_script = (
-        'for f in /sys/class/infiniband/*/ports/*/hw_counters/packet_seq_err; do '
-        'if [ -r "$f" ]; then printf "%s=%s\\n" "$f" "$(cat "$f")"; fi; done'
+        'found_port=0; '
+        'for pdir in /sys/class/infiniband/*/ports/*; do '
+        'if [ ! -d "$pdir" ]; then continue; fi; '
+        'pnum="${pdir##*/}"; '
+        'case "$pnum" in ""|*[!0-9]*) continue ;; esac; '
+        'found_port=1; '
+        f'for c in {counter_words}; do '
+        'f="$pdir/hw_counters/$c"; '
+        'if [ -r "$f" ]; then printf "%s=%s\\n" "$f" "$(cat "$f")"; '
+        'else printf "MISSING:%s\\n" "$f"; fi; '
+        'done; done; '
+        'if [ "$found_port" -eq 0 ]; then printf "NO_PORTS\\n"; fi'
     )
     ssh_parts = shlex.split(ssh_cmd)
     for host in hosts:
@@ -691,10 +857,22 @@ def read_rdma_packet_seq_err(
         readings[host] = {}
         try:
             if host in ("local", "localhost", "127.0.0.1"):
-                paths = sorted(glob.glob("/sys/class/infiniband/*/ports/*/hw_counters/packet_seq_err"))
-                for p in paths:
-                    with open(p, "r", encoding="utf-8") as fh:
-                        readings[host][p] = int(fh.read().strip())
+                port_dirs = sorted(
+                    p
+                    for p in glob.glob("/sys/class/infiniband/*/ports/*")
+                    if os.path.isdir(p) and os.path.basename(p).isdigit()
+                )
+                if not port_dirs:
+                    errors.append(f"{host}: no /sys/class/infiniband/*/ports/<N> directories found")
+                    continue
+                for pdir in port_dirs:
+                    for cname in names:
+                        p = os.path.join(pdir, "hw_counters", cname)
+                        if not os.access(p, os.R_OK):
+                            errors.append(f"{host}: missing/unreadable RDMA counter {p}")
+                            continue
+                        with open(p, "r", encoding="utf-8") as fh:
+                            readings[host][p] = int(fh.read().strip())
             else:
                 proc = subprocess.run(
                     ssh_parts + [host, remote_script],
@@ -708,7 +886,16 @@ def read_rdma_packet_seq_err(
                     continue
                 for line in proc.stdout.splitlines():
                     line = line.strip()
+                    if not line:
+                        continue
+                    if line == "NO_PORTS":
+                        errors.append(f"{host}: no /sys/class/infiniband/*/ports/<N> directories found")
+                        continue
+                    if line.startswith("MISSING:"):
+                        errors.append(f"{host}: missing/unreadable RDMA counter {line[8:]}")
+                        continue
                     if "=" not in line:
+                        errors.append(f"{host}: malformed RDMA counter line {line!r}")
                         continue
                     k, v = line.split("=", 1)
                     try:
@@ -720,16 +907,45 @@ def read_rdma_packet_seq_err(
     return readings, errors
 
 
+def read_rdma_packet_seq_err(
+    hosts: List[str],
+    ssh_cmd: str = "ssh -o BatchMode=yes -o ConnectTimeout=5",
+) -> Tuple[Dict[str, Dict[str, int]], List[str]]:
+    """Read /sys/class/infiniband/*/ports/*/hw_counters/packet_seq_err per host."""
+    return read_rdma_hw_counters(hosts, ssh_cmd=ssh_cmd, counter_names=RDMA_HW_COUNTERS_SINGLE)
+
+
 def diff_rdma_counters(
     before: Dict[str, Dict[str, int]],
     after: Dict[str, Dict[str, int]],
     errors_before: List[str],
     errors_after: List[str],
+    counter_names: Optional[Tuple[str, ...]] = None,
 ) -> Dict[str, Any]:
     all_errors = list(errors_before) + list(errors_after)
     per_host: Dict[str, Dict[str, Any]] = {}
+    missing_counters: List[str] = []
     total_delta = 0
     counters_found = 0
+
+    all_paths = {
+        p
+        for m in (list(before.values()) + list(after.values()))
+        for p in m.keys()
+    }
+    parsed_basenames: set[str] = set()
+    for p in all_paths:
+        pm = _RDMA_PATH_RE.match(p)
+        if pm:
+            parsed_basenames.add(pm.group(3))
+
+    requested_list = list(counter_names) if counter_names else sorted(parsed_basenames)
+    per_counter_delta: Dict[str, Optional[int]] = {c: 0 for c in requested_list}
+    observed_counter_counts: Dict[str, int] = {c: 0 for c in requested_list}
+    multi_counter = (counter_names is not None and len(counter_names) > 1) or (
+        len(parsed_basenames) > 1
+    )
+
     for host in sorted(set(before.keys()) | set(after.keys())):
         b_map = before.get(host, {})
         a_map = after.get(host, {})
@@ -739,28 +955,72 @@ def diff_rdma_counters(
             all_errors.append(
                 f"{host}: mismatched RDMA counter keys (before={len(b_map)}, after={len(a_map)})"
             )
-        dev_entries: Dict[str, Dict[str, int]] = {}
+        dev_entries: Dict[str, Dict[str, Any]] = {}
+        ports_seen: Dict[Tuple[str, str], set[str]] = {}
+
         for path in sorted(set(b_map.keys()) | set(a_map.keys())):
+            pm = _RDMA_PATH_RE.match(path)
+            if not pm:
+                all_errors.append(f"{host}: invalid RDMA counter path {path!r}")
+                continue
+            dev_name, port_id, cname = pm.group(1), pm.group(2), pm.group(3)
+            if cname not in _RDMA_ALLOWED_COUNTERS:
+                all_errors.append(f"{host}: unexpected RDMA counter {cname!r} at {path}")
+                continue
+            ports_seen.setdefault((dev_name, port_id), set())
             if path not in b_map or path not in a_map:
                 continue
+            ports_seen[(dev_name, port_id)].add(cname)
+
             b_val = b_map[path]
             a_val = a_map[path]
             delta = a_val - b_val
             if delta < 0:
                 all_errors.append(f"{host}: counter reset/decreased on {path} ({b_val} -> {a_val})")
-            # Short display key like rocep1s0f0:p1
-            parts = path.split("/")
-            label = path
-            if len(parts) >= 7:
-                label = f"{parts[4]}:p{parts[6]}"
-            dev_entries[label] = {"before": b_val, "after": a_val, "delta": delta, "path": path}
-            total_delta += max(0, delta)
+            base_label = f"{dev_name}:p{port_id}"
+            label = f"{base_label}/{cname}" if multi_counter else base_label
+            dev_entries[label] = {
+                "before": b_val,
+                "after": a_val,
+                "delta": delta,
+                "counter": cname,
+                "path": path,
+            }
+            pos_delta = max(0, delta)
+            total_delta += pos_delta
+            prev_d = per_counter_delta.get(cname)
+            per_counter_delta[cname] = (prev_d or 0) + pos_delta
+            observed_counter_counts[cname] = observed_counter_counts.get(cname, 0) + 1
             counters_found += 1
+
+        if not ports_seen and (b_map or a_map):
+            all_errors.append(f"{host}: no valid RDMA port counters parsed")
+        if requested_list:
+            for (dev_name, port_id), seen_names in sorted(ports_seen.items()):
+                for req_c in requested_list:
+                    if req_c not in seen_names:
+                        miss = f"{host}:{dev_name}:p{port_id}/{req_c}"
+                        missing_counters.append(miss)
+                        all_errors.append(f"missing requested RDMA counter {miss}")
+
         per_host[host] = dev_entries
-    passed = (len(all_errors) == 0) and (counters_found > 0) and (total_delta == 0)
+
+    for req_c in requested_list:
+        if observed_counter_counts.get(req_c, 0) == 0:
+            per_counter_delta[req_c] = None
+
+    passed = (
+        (len(all_errors) == 0)
+        and (len(missing_counters) == 0)
+        and (counters_found > 0)
+        and (total_delta == 0)
+    )
     return {
         "pass": passed,
+        "counters_requested": requested_list,
         "total_delta": total_delta,
+        "per_counter_delta": per_counter_delta,
+        "missing_counters": missing_counters,
         "counters_found": counters_found,
         "per_host": per_host,
         "errors": all_errors,
@@ -1094,6 +1354,208 @@ def run_t1_determinism_gate(
 
 
 # ---------------------------------------------------------------------------
+# Hard Raw-TCP Abort Storm -> Immediate Concurrent Recovery Gate
+# ---------------------------------------------------------------------------
+def _wait_stable_idle_metrics(
+    client: OpenAIClient,
+    timeout_s: float = 15.0,
+    consecutive_required: int = 2,
+    poll_interval_s: float = 0.1,
+) -> Tuple[bool, int, int, float]:
+    """Poll /metrics until active_slots==0 and queue_depth==0 (when exposed) hold stably."""
+    t0 = time.perf_counter()
+    deadline = t0 + max(0.2, timeout_s)
+    stable_hits = 0
+    last_slots = -1
+    last_queue = 0
+    while True:
+        try:
+            m = client.get_metrics()
+        except Exception:
+            m = {}
+        if "ds41_active_slots" in m:
+            last_slots = int(round(m["ds41_active_slots"]))
+            has_q = "ds41_queue_depth" in m
+            last_queue = int(round(m["ds41_queue_depth"])) if has_q else 0
+            if last_slots == 0 and (not has_q or last_queue == 0):
+                stable_hits += 1
+                if stable_hits >= consecutive_required:
+                    return True, last_slots, last_queue, time.perf_counter() - t0
+            else:
+                stable_hits = 0
+        else:
+            stable_hits = 0
+        if time.perf_counter() >= deadline:
+            return False, last_slots, last_queue, time.perf_counter() - t0
+        time.sleep(poll_interval_s)
+
+
+def run_hard_abort_storm_gate(
+    client: OpenAIClient,
+    model: str,
+    seed: int,
+    reasoning_effort: Optional[int],
+    storm_count: int = 20,
+    prompt_tokens: int = 24000,
+    recovery_c: int = 16,
+    settle_timeout_s: float = 15.0,
+) -> Dict[str, Any]:
+    """Blast `storm_count` staggered raw-TCP hard aborts on ~24K prompts, then immediately verify C=16 recovery."""
+    storm_count = max(1, int(storm_count))
+    prompt_tokens = max(256, int(prompt_tokens))
+    recovery_c = max(1, int(recovery_c))
+
+    try:
+        metrics_before = client.get_metrics()
+    except Exception:
+        metrics_before = {}
+    has_slots_before = "ds41_active_slots" in metrics_before
+    slots_before = int(round(metrics_before["ds41_active_slots"])) if has_slots_before else -1
+
+    base_long_doc = build_cold_long_prompt(
+        prompt_tokens,
+        "abort_storm_doc",
+        "Summarize the primary congestion and thermal anomalies in three bullet points.",
+    )
+
+    def _abort_worker(idx: int) -> Tuple[str, Optional[str]]:
+        prompt = f"{make_salt(f'abort_storm_{idx}')}\n{base_long_doc}"
+        dwell_s = 0.15 + (idx % 5) * 0.12
+        return client.hard_abort_raw_tcp(
+            model=model,
+            prompt=prompt,
+            max_tokens=512,
+            dwell_s=dwell_s,
+        )
+
+    t_storm0 = time.perf_counter()
+    abort_results: List[Tuple[str, Optional[str]]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, storm_count)) as pool:
+        futs = [pool.submit(_abort_worker, i) for i in range(storm_count)]
+        for fut in concurrent.futures.as_completed(futs):
+            abort_results.append(fut.result())
+    storm_wall_s = time.perf_counter() - t_storm0
+
+    aborted_mid_flight = sum(1 for outcome, _ in abort_results if outcome == "aborted")
+    completed_before_abort = sum(1 for outcome, _ in abort_results if outcome == "completed_before_abort")
+    rejected = sum(1 for outcome, _ in abort_results if outcome == "rejected")
+    connect_errors = sum(1 for outcome, _ in abort_results if outcome == "error")
+    admitted = aborted_mid_flight + completed_before_abort
+    abort_errors = [
+        f"{outcome}: {detail}"
+        for outcome, detail in abort_results
+        if outcome != "aborted" and detail
+    ]
+
+    # Immediate C=recovery_c concurrent live recovery check (no artificial multi-second sleep).
+    barrier = threading.Barrier(recovery_c, timeout=30.0)
+    rec_results: List[Optional[RequestResult]] = [None] * recovery_c
+
+    def _recovery_worker(i: int) -> RequestResult:
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError as exc:
+            return RequestResult(
+                ok=False,
+                status_code=0,
+                content_type="",
+                wall_s=0.0,
+                ttft_s=0.0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                usage_present=False,
+                done_received=False,
+                finish_reason=None,
+                reasoning_content="",
+                content="",
+                chunks_received=0,
+                error=f"recovery barrier aborted: {exc}",
+            )
+        prompt = (
+            f"{make_salt(f'abort_recover_{i}')} "
+            f"Reply with RECOVERED_{i} followed by two concise sentences explaining TCP RST cleanup."
+        )
+        return client.chat_completion_stream(
+            model=model,
+            prompt=prompt,
+            max_tokens=96,
+            temperature=0.0,
+            top_p=1.0,
+            seed=seed + i,
+            reasoning_effort=reasoning_effort,
+        )
+
+    t_rec0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=recovery_c) as pool:
+        futs: Dict[concurrent.futures.Future[RequestResult], int] = {}
+        try:
+            for i in range(recovery_c):
+                futs[pool.submit(_recovery_worker, i)] = i
+        except Exception:
+            barrier.abort()
+            raise
+        for fut in concurrent.futures.as_completed(futs):
+            rec_results[futs[fut]] = fut.result()
+    recovery_wall_s = time.perf_counter() - t_rec0
+
+    rec_list = [r for r in rec_results if r is not None]
+    rec_ok = [
+        r
+        for r in rec_list
+        if r.ok
+        and r.done_received
+        and r.completion_tokens > 0
+        and bool(r.content or r.reasoning_content)
+        and r.finish_reason in ("stop", "length")
+    ]
+    rec_tokens_total = sum(r.completion_tokens for r in rec_ok)
+    rec_agg_tok_s = (rec_tokens_total / recovery_wall_s) if recovery_wall_s > 0.0 else 0.0
+
+    # Separately measure post-storm/post-recovery drain to stable zero active slots & queue depth.
+    idle_settled, slots_after_recovery, queue_after_recovery, drain_s = _wait_stable_idle_metrics(
+        client, timeout_s=settle_timeout_s, consecutive_required=2, poll_interval_s=0.1
+    )
+
+    post_health_ok, post_health_msg = client.check_health()
+    passed = (
+        (aborted_mid_flight == storm_count)
+        and (rejected == 0)
+        and (completed_before_abort == 0)
+        and (connect_errors == 0)
+        and (len(rec_ok) == recovery_c)
+        and idle_settled
+        and (slots_after_recovery == 0)
+        and (queue_after_recovery == 0)
+        and post_health_ok
+    )
+    return {
+        "pass": passed,
+        "storm_count": storm_count,
+        "admitted": admitted,
+        "aborted_mid_flight": aborted_mid_flight,
+        "completed_before_abort": completed_before_abort,
+        "rejected": rejected,
+        "connect_errors": connect_errors,
+        "prompt_tokens_target": prompt_tokens,
+        "storm_wall_s": round(storm_wall_s, 4),
+        "drain_s": round(drain_s, 4),
+        "slots_before": slots_before,
+        "recovery_concurrency": recovery_c,
+        "recovery_ok": len(rec_ok),
+        "recovery_wall_s": round(recovery_wall_s, 4),
+        "recovery_agg_tok_s": round(rec_agg_tok_s, 2),
+        "slots_after_recovery": slots_after_recovery,
+        "queue_after_recovery": queue_after_recovery,
+        "idle_settled": idle_settled,
+        "post_health_ok": post_health_ok,
+        "post_health_detail": post_health_msg,
+        "abort_errors": abort_errors[:8],
+        "recovery_errors": [r.error for r in rec_list if r.error][:8],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Qualification Gates (--mode qualify)
 # ---------------------------------------------------------------------------
 def run_qualification_suite(
@@ -1103,13 +1565,20 @@ def run_qualification_suite(
     reasoning_effort: Optional[int],
     rdma_hosts: List[str],
     ssh_cmd: str,
+    rdma_counter_names: Tuple[str, ...] = RDMA_HW_COUNTERS_SINGLE,
+    check_abort_storm: bool = False,
+    abort_storm_count: int = 20,
+    abort_storm_prompt_tokens: int = 24000,
+    abort_storm_recovery_c: int = 16,
 ) -> Dict[str, Any]:
     gates: Dict[str, Any] = {}
 
     rdma_before: Dict[str, Dict[str, int]] = {}
     rdma_err_before: List[str] = []
     if rdma_hosts:
-        rdma_before, rdma_err_before = read_rdma_packet_seq_err(rdma_hosts, ssh_cmd=ssh_cmd)
+        rdma_before, rdma_err_before = read_rdma_hw_counters(
+            rdma_hosts, ssh_cmd=ssh_cmd, counter_names=rdma_counter_names
+        )
 
     # Gate 1: 8/8 Concurrent Determinism (T=0.0, seed=42, max_tokens=128)
     n_det = 8
@@ -1234,7 +1703,10 @@ def run_qualification_suite(
     }
 
     # Gate 2c: Mid-Stream Client Disconnect / Slot Cleanup
-    metrics_before = client.get_metrics()
+    try:
+        metrics_before = client.get_metrics()
+    except Exception:
+        metrics_before = {}
     has_slots_before = "ds41_active_slots" in metrics_before
     slots_before = int(round(metrics_before["ds41_active_slots"])) if has_slots_before else -1
     aborted_ok, chunks_before_abort, abort_msg = client.abort_mid_stream(
@@ -1271,16 +1743,37 @@ def run_qualification_suite(
         "detail": abort_msg if post_health_ok else f"{abort_msg}; post-health={post_health_msg}",
     }
 
-    # Gate 3: Optional RDMA packet_seq_err Counter Check
+    # Gate 2d: Optional 20x Raw-TCP 24K Hard-Abort Storm -> Immediate C=16 Recovery
+    if check_abort_storm:
+        gates["hard_abort_storm_recovery"] = run_hard_abort_storm_gate(
+            client=client,
+            model=model,
+            seed=seed,
+            reasoning_effort=reasoning_effort,
+            storm_count=abort_storm_count,
+            prompt_tokens=abort_storm_prompt_tokens,
+            recovery_c=abort_storm_recovery_c,
+        )
+
+    # Gate 3: Optional RDMA hw_counters Check (packet_seq_err or all4)
     if rdma_hosts:
-        rdma_after, rdma_err_after = read_rdma_packet_seq_err(rdma_hosts, ssh_cmd=ssh_cmd)
-        rdma_report = diff_rdma_counters(rdma_before, rdma_after, rdma_err_before, rdma_err_after)
+        rdma_after, rdma_err_after = read_rdma_hw_counters(
+            rdma_hosts, ssh_cmd=ssh_cmd, counter_names=rdma_counter_names
+        )
+        rdma_report = diff_rdma_counters(
+            rdma_before,
+            rdma_after,
+            rdma_err_before,
+            rdma_err_after,
+            counter_names=rdma_counter_names,
+        )
         rdma_report["skipped"] = False
         gates["rdma_counters"] = rdma_report
     else:
         gates["rdma_counters"] = {
             "pass": True,
             "skipped": True,
+            "counters_requested": list(rdma_counter_names),
             "total_delta": 0,
             "detail": "Skipped (pass --check-rdma-hosts spark-01,spark-02,spark-03,spark-04 to enable)",
         }
@@ -1356,12 +1849,29 @@ def print_qualify_report(qual: Dict[str, Any]) -> None:
         f"slots_before={dc['slots_before']} -> aborted({dc['chunks_before_abort']} chunks) -> "
         f"slots_after={dc['slots_after']}, post_health={dc['post_health_ok']}"
     )
+    if "hard_abort_storm_recovery" in gates:
+        ab = gates["hard_abort_storm_recovery"]
+        print(
+            f"[{'PASS' if ab['pass'] else 'FAIL'}] Raw-TCP Hard-Abort Storm -> C={ab['recovery_concurrency']} Recovery: "
+            f"aborted={ab['aborted_mid_flight']}/{ab['storm_count']} "
+            f"(admitted={ab['admitted']}, rejected={ab['rejected']}, completed_early={ab['completed_before_abort']}, "
+            f"~{ab['prompt_tokens_target']} tok in {ab['storm_wall_s']:.2f}s), "
+            f"recovery={ab['recovery_ok']}/{ab['recovery_concurrency']} "
+            f"({ab['recovery_agg_tok_s']:.1f} tok/s in {ab['recovery_wall_s']:.2f}s), "
+            f"drain={ab['drain_s']:.2f}s, slots_after={ab['slots_after_recovery']}, "
+            f"queue_after={ab['queue_after_recovery']}, post_health={ab['post_health_ok']}"
+        )
     rd = gates["rdma_counters"]
+    rd_label = (
+        "RDMA hw_counters (" + ",".join(rd["counters_requested"]) + ")"
+        if rd.get("counters_requested") and len(rd["counters_requested"]) > 1
+        else "RDMA packet_seq_err Counter"
+    )
     if rd.get("skipped"):
-        print(f"[SKIP] RDMA packet_seq_err Counter Check: {rd['detail']}")
+        print(f"[SKIP] {rd_label} Check: {rd['detail']}")
     else:
         print(
-            f"[{'PASS' if rd['pass'] else 'FAIL'}] RDMA packet_seq_err Counter Check: "
+            f"[{'PASS' if rd['pass'] else 'FAIL'}] {rd_label} Check: "
             f"total_delta={rd['total_delta']}, counters_checked={rd['counters_found']}, errors={len(rd['errors'])}"
         )
         for host, devs in rd.get("per_host", {}).items():
@@ -1416,12 +1926,45 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--check-rdma-hosts",
         default="",
-        help="Comma-separated SSH host list for packet_seq_err delta check (e.g. spark-01,spark-02,spark-03,spark-04)",
+        help="Comma-separated SSH host list for RDMA hw_counters delta check (e.g. spark-01,spark-02,spark-03,spark-04)",
+    )
+    p.add_argument(
+        "--rdma-counters",
+        choices=("packet_seq_err", "all4"),
+        default="packet_seq_err",
+        help=(
+            "RDMA hw_counters set for --check-rdma-hosts: "
+            "'packet_seq_err' (default) or 'all4' "
+            "(rx_icrc_encapsulated, packet_seq_err, rnr_nak_retry_err, out_of_sequence)"
+        ),
     )
     p.add_argument(
         "--check-t1-det",
         action="store_true",
         help="Run Pass 19A T=1.0 thinking-ON 8/8 + solo-vs-C8 determinism gate (also always run in --mode qualify)",
+    )
+    p.add_argument(
+        "--check-abort-storm",
+        action="store_true",
+        help="Run 20x raw-TCP 24K hard-abort storm -> immediate C=16 recovery gate",
+    )
+    p.add_argument(
+        "--abort-storm-count",
+        type=int,
+        default=20,
+        help="Number of raw-TCP hard-abort connections for --check-abort-storm (default: 20)",
+    )
+    p.add_argument(
+        "--abort-storm-prompt-tokens",
+        type=int,
+        default=24000,
+        help="Approximate prompt tokens per aborted request for --check-abort-storm (default: 24000)",
+    )
+    p.add_argument(
+        "--abort-storm-recovery-c",
+        type=int,
+        default=16,
+        help="Immediate concurrent recovery request count after --check-abort-storm (default: 16)",
     )
     p.add_argument(
         "--ssh-cmd",
@@ -1431,6 +1974,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     args = p.parse_args(argv)
     if args.concurrencies is not None and args.mode not in ("quick", "full"):
         p.error("--concurrencies requires --mode quick or full")
+    if args.abort_storm_count < 1:
+        p.error("--abort-storm-count must be >= 1")
+    if args.abort_storm_prompt_tokens < 256:
+        p.error("--abort-storm-prompt-tokens must be >= 256")
+    if args.abort_storm_recovery_c < 1 or args.abort_storm_recovery_c > 64:
+        p.error("--abort-storm-recovery-c must be between 1 and 64")
     return args
 
 
@@ -1445,6 +1994,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     model = args.model or client.detect_model()
     rdma_hosts = [h.strip() for h in args.check_rdma_hosts.split(",") if h.strip()]
+    rdma_counter_names = resolve_rdma_counter_names(args.rdma_counters)
 
     print(f"ds41-fast bench_full_suite | url={args.url} | mode={args.mode} | model={model}")
 
@@ -1468,6 +2018,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             reasoning_effort=args.reasoning_effort,
             rdma_hosts=rdma_hosts,
             ssh_cmd=args.ssh_cmd,
+            rdma_counter_names=rdma_counter_names,
+            check_abort_storm=args.check_abort_storm,
+            abort_storm_count=args.abort_storm_count,
+            abort_storm_prompt_tokens=args.abort_storm_prompt_tokens,
+            abort_storm_recovery_c=args.abort_storm_recovery_c,
         )
         receipt["qualification"] = qual
         print_qualify_report(qual)
@@ -1477,7 +2032,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         rdma_before: Dict[str, Dict[str, int]] = {}
         rdma_err_before: List[str] = []
         if rdma_hosts:
-            rdma_before, rdma_err_before = read_rdma_packet_seq_err(rdma_hosts, ssh_cmd=args.ssh_cmd)
+            rdma_before, rdma_err_before = read_rdma_hw_counters(
+                rdma_hosts, ssh_cmd=args.ssh_cmd, counter_names=rdma_counter_names
+            )
 
         warmup = run_warmup(client, model, args.reasoning_effort)
         receipt["warmup"] = warmup
@@ -1505,17 +2062,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         print_bench_table(rows)
         receipt["results"] = [asdict(r) for r in rows]
 
-        if rdma_hosts:
-            rdma_after, rdma_err_after = read_rdma_packet_seq_err(rdma_hosts, ssh_cmd=args.ssh_cmd)
-            rdma_report = diff_rdma_counters(rdma_before, rdma_after, rdma_err_before, rdma_err_after)
-            receipt["rdma_counters"] = rdma_report
-            print(
-                f"RDMA packet_seq_err delta: total={rdma_report['total_delta']} "
-                f"({'PASS' if rdma_report['pass'] else 'FAIL'})"
-            )
-            if not rdma_report["pass"]:
-                exit_code = 1
-
         # Verify all cold prefill cases had zero prefix reuse
         receipt["cold_prefill_zero_reuse"] = all(
             r.prefix_hits_delta == 0 for r in rows if r.kind == "prefill"
@@ -1538,6 +2084,52 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"(unique={dt1['unique_digests']}, sha256={dt1['sha256'][:16] or 'none'})"
             )
             if not dt1["pass"]:
+                exit_code = 1
+
+        if args.check_abort_storm:
+            ab = run_hard_abort_storm_gate(
+                client=client,
+                model=model,
+                seed=args.seed,
+                reasoning_effort=args.reasoning_effort,
+                storm_count=args.abort_storm_count,
+                prompt_tokens=args.abort_storm_prompt_tokens,
+                recovery_c=args.abort_storm_recovery_c,
+            )
+            receipt["hard_abort_storm_recovery"] = ab
+            print(
+                f"[{'PASS' if ab['pass'] else 'FAIL'}] Raw-TCP Hard-Abort Storm -> C={ab['recovery_concurrency']} Recovery: "
+                f"aborted={ab['aborted_mid_flight']}/{ab['storm_count']} "
+                f"(rejected={ab['rejected']}, completed_early={ab['completed_before_abort']}), "
+                f"recovery={ab['recovery_ok']}/{ab['recovery_concurrency']} "
+                f"({ab['recovery_agg_tok_s']:.1f} tok/s), "
+                f"drain={ab['drain_s']:.2f}s, slots_after={ab['slots_after_recovery']}, post_health={ab['post_health_ok']}"
+            )
+            if not ab["pass"]:
+                exit_code = 1
+
+        if rdma_hosts:
+            rdma_after, rdma_err_after = read_rdma_hw_counters(
+                rdma_hosts, ssh_cmd=args.ssh_cmd, counter_names=rdma_counter_names
+            )
+            rdma_report = diff_rdma_counters(
+                rdma_before,
+                rdma_after,
+                rdma_err_before,
+                rdma_err_after,
+                counter_names=rdma_counter_names,
+            )
+            receipt["rdma_counters"] = rdma_report
+            rd_name = (
+                "hw_counters(" + ",".join(rdma_counter_names) + ")"
+                if len(rdma_counter_names) > 1
+                else "packet_seq_err"
+            )
+            print(
+                f"RDMA {rd_name} delta: total={rdma_report['total_delta']} "
+                f"({'PASS' if rdma_report['pass'] else 'FAIL'})"
+            )
+            if not rdma_report["pass"]:
                 exit_code = 1
 
     if args.output_json:

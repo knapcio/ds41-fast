@@ -34,10 +34,20 @@ bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
     const size_t bmap_b    = plan.bmap_bytes;
     const auto* ring_ds    = static_cast<const ds41::comm::GpuRingDevState*>(comm_.w2_direct_mr_ring_ds);
 
-    (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_);
+    if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                    "p16l CDFP16 work_ctr memset", err_out)) {
+        return false;
+    }
     int ctr_idx = 0;
 
+    struct Cdfp16TxPoisonGuard {
+        const std::function<void()>& poison;
+        bool armed = false;
+        ~Cdfp16TxPoisonGuard() { if (armed && poison) poison(); }
+    } cdf_poison_guard{comm_.poison_ring, false};
+
     ScopeGuard reserve(profile.pp, L, Stage::kCommW2Rs, comm_stream_);
+    cdf_poison_guard.armed = true;
     if (!comm_.w2_direct_mr_cdfp16_reserve_tx(
             0, B, q_el, max_sl, r1_cb,
             plan.pad_zero_start_elem, plan.pad_zero_count, d_local_q_base, comm_stream_) ||
@@ -147,6 +157,9 @@ bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
             }
         }
 
+        if (!check_cuda(cudaGetLastError(), "p16l CDFP16 W2 producer launch", err_out)) {
+            return false;
+        }
         if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "p16l w2_ev", err_out) ||
             !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[b], 0), "p16l comm wait w2_ev", err_out)) {
             return false;
@@ -175,7 +188,11 @@ bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
             return false;
         }
     }
-    return check_cuda(cudaGetLastError(), "run_w2_direct_mr_cdfp16_bands", err_out);
+    if (!check_cuda(cudaGetLastError(), "run_w2_direct_mr_cdfp16_bands", err_out)) {
+        return false;
+    }
+    cdf_poison_guard.armed = false;
+    return true;
 }
 
 bool Ds41Tp4Runtime::run_moe_sublayer(
@@ -194,7 +211,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     bool* wormhole_high_m_out,
     bool direct_moe_ag_ready,
     __nv_bfloat16* sp_sub_out_bf16_dst,
-    const std::function<void(cudaStream_t)>* ar_overlap_fn,
+    const std::function<bool(cudaStream_t)>* ar_overlap_fn,
     bool* direct_mr_armed_out,
     bool* direct_mr_use_rsag_out,
     bool* wormhole_2wave_armed_out,
@@ -236,8 +253,19 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 std::min<size_t>(96u, (static_cast<size_t>(M_pad) * static_cast<size_t>(H >> 2) + 255u) / 256u));
             ds41::cyclic4_ced::rt_cyclic4_pack_f32_rows_kernel<<<pb, 256, 0, stream_>>>(
                 d_moe_out, d_shared_out_, c4_trim_off, M, M_sp_stride, H);
+            if (!check_cuda(cudaGetLastError(), "finish_sp_moe_rs cyclic4 pack launch", err_out)) {
+                return false;
+            }
             return run_sp_reducescatter_f32_to_bf16(
                 d_shared_out_, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
+        }
+        if (M_pad > M) {
+            if (!check_cuda(cudaMemsetAsync(
+                    d_moe_out + static_cast<size_t>(M) * H, 0,
+                    static_cast<size_t>(M_pad - M) * H * sizeof(float), stream_),
+                    "finish_sp_moe_rs pad memset", err_out)) {
+                return false;
+            }
         }
         return run_sp_reducescatter_f32_to_bf16(
             d_moe_out, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
@@ -381,8 +409,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 ds41::decode_fused::decode_pdl_enabled(M),
                 ds41::decode_fused::decode_tide_enabled())) {
             // Z2B writes the same shared output and joins through ev_shared_done_.
+            return cudaGetLastError();
         } else if (p12_sh_w2_ok) {
-            ds41::decode_fused::launch_shared_w2_p12(
+            return ds41::decode_fused::launch_shared_w2_p12(
                 d_shared_act_fp8_, d_shared_act_sc_,
                 lw.shared_w2.weight, lw.shared_w2.scale,
                 d_shared_out_, M, H, I_shared, 0, lw.shared_w2.cols, sh_stream);
@@ -390,11 +419,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                        M, H, I_shared, 0, 0, sh_stream,
                                        1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels);
+            return cudaGetLastError();
         }
     };
 
     // Helper: Launch Shared Expert on any stream using zero-alias scratch (never clobbers d_act_fp8_!)
-    auto launch_shared_expert_on = [&](cudaStream_t sh_stream) {
+    auto launch_shared_expert_on = [&](cudaStream_t sh_stream) -> cudaError_t {
+        cudaError_t serr = cudaSuccess;
         const bool can_fuse_sh_dec = can_fuse_sh_dec_outer;
         if (can_fuse_sh_dec) {
             const bool p12_sh_w1w3_ok =
@@ -402,12 +433,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 (M <= ds41::decode_fused::kSharedW1W3P12MaxM) && ((H % 512) == 0) &&
                 (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr);
             if (p12_sh_w1w3_ok) {
-                ds41::decode_fused::launch_shared_w1w3_swiglu_quant_p12(
+                serr = ds41::decode_fused::launch_shared_w1w3_swiglu_quant_p12(
                     d_act_fp8_, d_act_scale_,
                     lw.shared_w1.weight, lw.shared_w1.scale,
                     lw.shared_w3.weight, lw.shared_w3.scale,
                     d_sh_p12_scratch_, d_sh_p12_ctr_,
                     d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, sh_stream);
+                if (serr != cudaSuccess) return serr;
             } else if (M <= 16) {
                 rt_shared_w1w3_swiglu_quant_decode_kernel<1><<<dim3((I_shared + 31) / 32, 1), 128, 0, sh_stream>>>(
                     d_act_fp8_, d_act_scale_,
@@ -421,7 +453,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     lw.shared_w3.weight, lw.shared_w3.scale,
                     d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
             }
-            launch_shared_w2_only_on(sh_stream);
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
+            return launch_shared_w2_only_on(sh_stream);
         } else if ((I_shared & 63) == 0 && (H & 63) == 0 &&
                    ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
                    ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u)) {
@@ -455,19 +488,25 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     lw.shared_w3.weight, lw.shared_w3.scale,
                     d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
             }
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                        M, H, I_shared, 0, 0, sh_stream,
                                        1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels);
+            return cudaGetLastError();
         } else {
             launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w1, d_shared_gate_, false,
                                        M, I_shared, H, 0, 0, sh_stream);
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w3, d_shared_up_, false,
                                        M, I_shared, H, 0, 0, sh_stream);
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             const int tot_s = M * I_shared;
             rt_shared_swiglu_clamp_bf16_kernel<<<(tot_s + 255) / 256, 256, 0, sh_stream>>>(
                 d_shared_gate_, d_shared_up_, d_shared_act_, tot_s);
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             launch_linear_fp8(d_shared_act_, d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                               M, H, I_shared, 0, 0, sh_stream);
+            return cudaGetLastError();
         }
     };
 
@@ -475,8 +514,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (!check_cuda(cudaEventRecord(ev_moe_in_ready_, stream_), "record shared input", err_out) ||
             !check_cuda(cudaStreamWaitEvent(s_aux_, ev_moe_in_ready_, 0), "wait shared input", err_out)) return false;
         aux_stream_used_ = true;
-        if (w2_only) launch_shared_w2_only_on(s_aux_);
-        else launch_shared_expert_on(s_aux_);
+        const cudaError_t serr = w2_only ? launch_shared_w2_only_on(s_aux_) : launch_shared_expert_on(s_aux_);
+        if (!check_cuda(serr, "launch shared async", err_out)) return false;
         return check_cuda(cudaEventRecord(ev_shared_done_, s_aux_), "record shared W2", err_out);
     };
 
@@ -486,7 +525,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (wide_sh) {
             return check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait shared W2", err_out);
         }
-        if (run_shared) launch_shared_expert_on(stream_);
+        if (run_shared) {
+            return check_cuda(launch_shared_expert_on(stream_), "launch shared expert", err_out);
+        }
         return true;
     };
 
@@ -1223,7 +1264,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         // Finish Shared W2 fallback if not fused above, or wait on s_aux_ if WIDE_SH=1 (M <= 96)
         if (wide_sh) {
             prof_start();
-            cudaStreamWaitEvent(stream_, ev_shared_done_, 0);
+            if (!check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait shared W2 (A4)", err_out)) return false;
             if (op_prof_) prof_end(op_prof_->moe_shared_ms);
         } else if (run_shared && !shared_done) {
             prof_start();
@@ -1494,7 +1535,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const int dmr_c4_off   = direct_mr_plan.c4_trim_off;
             const bool dmr_lag1 =
                 (dmr_bands >= 2) &&
-                (dmr_q_el * sizeof(float) > ds41::comm::kGpuDirectRingPairwiseMinBytes);
+                (dmr_q_el * sizeof(float) > comm_.w2_direct_mr_pairwise_min_bytes);
             const bool use_ced_w2_p18b =
                 (!use_ced_w2_p24b) &&
                 sp_cyclic4 && (dmr_c4_off >= 0) && (d_moe_sparse_ei_ != nullptr) && (d_shared_out_ != nullptr) &&
@@ -1512,7 +1553,11 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const bool persist_m32 = use_ced_w2_p24b && ds41::ced_w2_p24b::env_p42d_persist_m32();
             const bool pair_m32 = use_ced_w2_p24b &&
                 (persist_m32 || ds41::p37b::enabled("DS41_CED_W2_P24B_PAIR_M32", true));
-            if (!use_ced_w2_p24b) (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_);
+            if (!use_ced_w2_p24b &&
+                !check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                            "sb dmr work_ctr memset", err_out)) {
+                return false;
+            }
             if (use_ced_w2_p24b) {
                 rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     d_expert_offs_, d_num_active_,
@@ -1562,6 +1607,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                       ds41::prefill_p24a::env_w2_p24a_l2pin_mb())
                 : ds41::prefill_p24a::P24aL2PinPlan{};
 
+            struct SbDmrTxPoisonGuard {
+                const std::function<void()>& poison;
+                bool armed = false;
+                ~SbDmrTxPoisonGuard() { if (armed && poison) poison(); }
+            } sb_dmr_poison_guard{comm_.poison_ring, false};
+
+            sb_dmr_poison_guard.armed = true;
             if (!comm_.w2_direct_mr_reserve_tx(
                     0u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
                     d_moe_out, comm_stream_, direct_mr_plan.pad_rank_mask) ||
@@ -1660,6 +1712,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                             d_moe_out_band_, H, sub_c0, ced_sub_cols);
                         if (sb == 0) {
                             if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), "stream wait sp_w2_tx_ev p18b", err_out)) {
+                                if (comm_.poison_ring) comm_.poison_ring();
                                 return false;
                             }
                         }
@@ -1690,6 +1743,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                     if (nt0 == nt_begin) {
                         if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), "stream wait sp_w2_tx_ev", err_out)) {
+                            if (comm_.poison_ring) comm_.poison_ring();
                             return false;
                         }
                     }
@@ -1793,12 +1847,18 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                 }
                 }
+                if (!check_cuda(cudaGetLastError(), "run_moe_sublayer W2 producer launch", err_out)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
+                    return false;
+                }
                 if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "sp_w2_ev dmr record", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[b], 0), "comm_stream wait sp_w2_ev dmr", err_out)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
                     return false;
                 }
                 ++comm_seq_;
                 if (!comm_.w2_direct_mr_signal_tx(dmr_q_el, comm_stream_, desc_idx)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
                     if (err_out) *err_out = "Direct-MR W2 signal_tx failed";
                     return false;
                 }
@@ -1810,6 +1870,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
                                 d_local_q_ahead, comm_stream_, direct_mr_plan.pad_rank_mask, 2ull) ||
                             !check_cuda(cudaEventRecord(sp_w2_tx_ev_[b + 2], comm_stream_), "sp_w2_tx_ev ahead", err_out)) {
+                            if (comm_.poison_ring) comm_.poison_ring();
                             if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx_ahead failed";
                             return false;
                         }
@@ -1821,6 +1882,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                             direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
                             d_local_q_next, comm_stream_, direct_mr_plan.pad_rank_mask) ||
                         !check_cuda(cudaEventRecord(sp_w2_tx_ev_[b + 1], comm_stream_), "sp_w2_tx_ev record", err_out)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
                         if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx failed";
                         return false;
                     }
@@ -1829,6 +1891,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     if (!comm_.w2_direct_mr_wait_reduce(
                             d_local_q_b, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
                             dmr_q_el, H, dmr_bcols, b * dmr_bcols, 0, comm_stream_, 0ull)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
                         if (err_out) *err_out = "Direct-MR W2 wait_reduce failed";
                         return false;
                     }
@@ -1837,6 +1900,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     if (!comm_.w2_direct_mr_wait_reduce(
                             d_local_q_prev, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
                             dmr_q_el, H, dmr_bcols, (b - 1) * dmr_bcols, 0, comm_stream_, 1ull)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
                         if (err_out) *err_out = "Direct-MR W2 wait_reduce(lag1) failed";
                         return false;
                     }
@@ -1849,23 +1913,34 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 if (!comm_.w2_direct_mr_wait_reduce(
                         d_local_q_last, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
                         dmr_q_el, H, dmr_bcols, last_b * dmr_bcols, 0, comm_stream_, 0ull)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
                     if (err_out) *err_out = "Direct-MR W2 wait_reduce(drain) failed";
                     return false;
                 }
             }
-            if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr", err_out)) return false;
+            if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr", err_out)) {
+                if (comm_.poison_ring) comm_.poison_ring();
+                return false;
+            }
             if (!check_cuda(cudaEventRecord(sp_comm_done_ev_, comm_stream_), "sp_comm_done_ev dmr record", err_out) ||
                 !check_cuda(cudaStreamWaitEvent(stream_, sp_comm_done_ev_, 0), "stream wait sp_comm_done_ev dmr", err_out)) {
                 return false;
             }
             if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
-            return check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr_done", err_out);
+            if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr_done", err_out)) {
+                return false;
+            }
+            sb_dmr_poison_guard.armed = false;
+            return true;
         }
         if (do_sp_w2_overlap) {
             const int tiles_per_col_band = n_tiles256 / num_sp_bands; // 5 (4x1280), 4 (5x1024 @ 4K), or 2 (10x512 @ 8K)
             const int band_cols = tiles_per_col_band * 256;
             const int overlap_sm_count = std::max(1, sm_count - w2_overlap_sm_reserve);
-            (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_);
+            if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
+                            "sb staged work_ctr memset", err_out)) {
+                return false;
+            }
             int ctr_idx = 0;
             // Pass 11B/12H: Interleave Band b W2 (Band 0 @ 48 SMs, Bands 1..N-1 @ 44 SMs) and Band b RS
             // inside the same loop so comm_stream_ immediately overlaps Band b RS with Band b+1 W2!
@@ -1894,6 +1969,17 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     for (int nt0 = nt_begin; nt0 < nt_end; nt0 += nt_per_band) {
                         const int cur_nt = std::min(nt_per_band, nt_end - nt0);
                         launch_c4_band(nt0, cur_nt, d_band_f32, band_cols, b * band_cols, d_moe_work_ctr_ + (ctr_idx++), band_sm);
+                    }
+                }
+                if (!check_cuda(cudaGetLastError(), "run_moe_sublayer staged W2 producer launch", err_out)) {
+                    return false;
+                }
+                if (M_pad > M) {
+                    if (!check_cuda(cudaMemsetAsync(
+                            d_band_f32 + static_cast<size_t>(M) * band_cols, 0,
+                            static_cast<size_t>(M_pad - M) * band_cols * sizeof(float), stream_),
+                            "run_moe_sublayer staged pad memset", err_out)) {
+                        return false;
                     }
                 }
                 if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "sp_w2_ev record", err_out) ||
@@ -1929,7 +2015,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
             return check_cuda(cudaGetLastError(), "rt_sp_stitch_nbands_bf16_kernel", err_out);
         }
-        (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 20 * sizeof(uint32_t), stream_);
+        if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 20 * sizeof(uint32_t), stream_),
+                        "run_moe_sublayer a4c4 work_ctr memset", err_out)) {
+            return false;
+        }
         int ctr_idx = 0;
         for (int nt0 = 0; nt0 < n_tiles256; nt0 += nt_per_band) {
             const int cur_nt = std::min(nt_per_band, n_tiles256 - nt0);
@@ -1973,7 +2062,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         if (M >= 128) {
             // rt_moe_pack_csr_scan_kernel (M>=128) does not reset d_moe_work_ctr_; zero slots [0, 1] explicitly!
-            (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 2 * sizeof(uint32_t), stream_);
+            if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 2 * sizeof(uint32_t), stream_),
+                            "run_moe_sublayer p13c work_ctr memset", err_out)) {
+                return false;
+            }
         }
         if (use_wormhole_w2) {
             if (!comm_.wormhole_begin_op(M, wh_w2_high_m, /*use_pdl=*/false, stream_)) {
@@ -2018,6 +2110,20 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             // The input event forks s_aux_. Only W2 consumes its result.
             // Keep the fused path when there is no auxiliary work to hide.
             const bool split = wide_sh && ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled();
+            if (c1_moe_pdl_redasync_fatal_) {
+                if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+                return false;
+            }
+            ds41::decode_moe_lpt::LptPdlRedAsyncCtx pdl_ra{};
+            if (split && c1_moe_pdl_redasync_ && s_w2_ != nullptr &&
+                ev_shared_done_ != nullptr && layer_id >= 0 && layer_id < kNumLayers) {
+                pdl_ra.s_w2         = s_w2_;
+                pdl_ra.ev_csr_ready = ev_csr_ready_[static_cast<size_t>(layer_id)];
+                pdl_ra.ev_sh_done   = ev_shared_done_;
+                pdl_ra.ev_w1w3_pdl  = ev_w1w3_pdl_[static_cast<size_t>(layer_id)];
+                pdl_ra.ev_w2_done   = ev_w2_done_[static_cast<size_t>(layer_id)];
+                pdl_ra.fatal_out    = &c1_moe_pdl_redasync_fatal_;
+            }
             if (!ds41::decode_moe_lpt::launch_decode_moe_lpt_ordered(
                 split, finish_shared,
                 d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_pair_slot_,
@@ -2032,7 +2138,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 /*d_shared_done_flag=*/nullptr,
                 ds41::decode_moe_lpt::prompt_mode(extend_lpt,
                     ds41::decode_moe_lpt::decode_moe_lpt_fused_mode_env_default()),
-                lpt_dmr_sink, -1, -1, -1, c1_opts)) return false;
+                lpt_dmr_sink, -1, -1, -1, c1_opts, pdl_ra)) {
+                if (c1_moe_pdl_redasync_fatal_) {
+                    decode_graphs_.invalidate_all();
+                }
+                if (err_out && err_out->empty()) *err_out = "launch_decode_moe_lpt_ordered failed";
+                return false;
+            }
             // Keep the shared join and both projections together in the fused interval.
             if (op_prof_) prof_end(op_prof_->moe_combine_ms);
         } else {
@@ -2311,11 +2423,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
 
     // 5. Shared Expert: wait on s_aux_ if overlapped (WIDE_SH=1), else run serially on stream_!
     prof_start();
-    if (wide_sh) {
-        cudaStreamWaitEvent(stream_, ev_shared_done_, 0);
-    } else if (run_shared) {
-        launch_shared_expert_on(stream_);
-    }
+    if (!finish_shared()) return false;
     if (op_prof_) prof_end(op_prof_->moe_shared_ms);
 
     // 6. Lock-free canonical ascending-expert-ID gather-reduce + shared expert add (float4!)

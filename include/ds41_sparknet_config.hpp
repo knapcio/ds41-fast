@@ -759,5 +759,43 @@ inline constexpr bool relay_can_oversleep(int sparknet_version_number, bool ring
     return ring4 && host_wake && sparknet_version_number >= 900;
 }
 
+struct HostWakePolicy {
+    bool requested = true;
+    bool enable    = true;
+    bool forced_off_for_oversleep = false;
+};
+
+// Resolve effective sparknet host-wake state before creating/starting any sparknet
+// context (`roce_mesh_create` / `roce_start`). Defaults to enabled unless
+// SPARKNET_ROCE_HOST_WAKE disables it, and forces host wake OFF whenever
+// relay_can_oversleep() is true so ring4 on sparknet >= v0.9.0 cannot race with
+// the relay thread or stall indefinitely.
+inline constexpr HostWakePolicy resolve_host_wake_policy(
+    int sparknet_version_number, bool ring4, const char* host_wake_env
+) noexcept {
+    HostWakePolicy p{};
+    p.requested = (host_wake_env == nullptr || host_wake_env[0] == '\0') ||
+                  (host_wake_env[0] == '1' && host_wake_env[1] == '\0');
+    p.forced_off_for_oversleep = relay_can_oversleep(sparknet_version_number, ring4, p.requested);
+    p.enable = p.requested && !p.forced_off_for_oversleep;
+    return p;
+}
+
+template <class SetHostWakeFn, class WarnFn>
+inline HostWakePolicy apply_host_wake_policy(
+    int sparknet_version_number,
+    bool ring4,
+    const char* host_wake_env,
+    SetHostWakeFn&& set_host_wake,
+    WarnFn&& on_forced_off
+) {
+    const HostWakePolicy p = resolve_host_wake_policy(sparknet_version_number, ring4, host_wake_env);
+    if (p.forced_off_for_oversleep) {
+        on_forced_off(p);
+    }
+    set_host_wake(p.enable ? 1 : 0);
+    return p;
+}
+
 }  // namespace sparknet_bridge
 }  // namespace ds41

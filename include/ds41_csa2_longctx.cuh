@@ -75,6 +75,46 @@ __device__ __forceinline__ void lctx_cp_async_wait0() {
 #endif
 }
 
+template <bool USE_PDL>
+__device__ __forceinline__ void lctx_pdl_wait() {
+    if constexpr (USE_PDL) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+    }
+}
+
+template <bool USE_PDL>
+__device__ __forceinline__ void lctx_pdl_launch_dependents() {
+    if constexpr (USE_PDL) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+    }
+}
+
+template <bool USE_PDL, typename KernelFn, typename... Args>
+inline void lctx_launch_pdl_kernel(
+    dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
+    KernelFn kernel, Args... args
+) {
+    if constexpr (USE_PDL) {
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim          = grid;
+        cfg.blockDim         = block;
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream           = stream;
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs    = &attr;
+        cfg.numAttrs = 1;
+        (void)cudaLaunchKernelEx(&cfg, kernel, args...);
+    } else {
+        kernel<<<grid, block, smem, stream>>>(args...);
+    }
+}
+
 __device__ __forceinline__ uint4 lctx_ld_u4_pol(const uint4* ptr, uint64_t pol) { return ds41::prim::ld_u4_pol(ptr, pol); }
 __device__ __forceinline__ uint2 lctx_ld_u2_pol(const uint2* ptr, uint64_t pol) { return ds41::prim::ld_u2_pol(ptr, pol); }
 __device__ __forceinline__ void lctx_st_u4_pol(uint4* ptr, uint4 v, uint64_t pol) { ds41::prim::st_u4_pol(ptr, v, pol); }
@@ -179,6 +219,38 @@ __device__ __forceinline__ uint4 lctx_dequant_fp4x8_ue8m0_to_bf16_u4(uint32_t pk
     return *reinterpret_cast<const uint4*>(b2);
 }
 
+// Type-safe UE8M0-byte specialization (0-ULP exact across all 4,096 E2M1 x UE8M0 pairs,
+// including s=0 -> 2^-127, s=254 -> 2^127, and s=255 -> +0.0).
+__device__ __forceinline__ uint4 lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(uint32_t pk, uint8_t sc_u8) {
+#if DS41_HAS_PTX92_DEQUANT
+    const uint32_t sc_bf_lo = (sc_u8 == 255u) ? 0u : ((sc_u8 == 0u) ? 0x0040u : (static_cast<uint32_t>(sc_u8) << 7));
+    const __nv_bfloat162 sc_b2 = __bfloat162bfloat162(
+        __low2bfloat16(ds41::prim::u32_to_bf16x2(sc_bf_lo)));
+    uint32_t t0, t1, t2, t3;
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3)
+        : "r"(pk)
+    );
+    const __nv_bfloat162 m0 = __hmul2(ds41::prim::u32_to_bf16x2(t0), sc_b2);
+    const __nv_bfloat162 m1 = __hmul2(ds41::prim::u32_to_bf16x2(t1), sc_b2);
+    const __nv_bfloat162 m2 = __hmul2(ds41::prim::u32_to_bf16x2(t2), sc_b2);
+    const __nv_bfloat162 m3 = __hmul2(ds41::prim::u32_to_bf16x2(t3), sc_b2);
+    return make_uint4(
+        ds41::prim::bf16x2_to_u32(m0), ds41::prim::bf16x2_to_u32(m1),
+        ds41::prim::bf16x2_to_u32(m2), ds41::prim::bf16x2_to_u32(m3));
+#else
+    return lctx_dequant_fp4x8_ue8m0_to_bf16_u4(pk, lctx_ue8m0_to_float(sc_u8));
+#endif
+}
+
 // Coalesced loader: loads ONE entire 64-key PackedIndexPage (4,352 B) into swizzled smK_st[64][16] (uint4).
 // Works for THREADS == 256 (1 block-32 per thread!) OR THREADS == 512 (tid < 256 active!).
 template <int THREADS>
@@ -199,11 +271,10 @@ __device__ __forceinline__ void lctx_load_packed_index_page_to_smem(
             const uint4 raw16 = lctx_ld_u4_pol(
                 reinterpret_cast<const uint4*>(&pg_ptr->values[kr][blk * 16]), pol);
             const uint8_t sc_u8 = __ldg(&pg_ptr->scales[kr][blk]);
-            const float sc = lctx_ue8m0_to_float(sc_u8);
-            smK_st[kr * 16 + ((c0 + 0) ^ swz)] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.x, sc);
-            smK_st[kr * 16 + ((c0 + 1) ^ swz)] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.y, sc);
-            smK_st[kr * 16 + ((c0 + 2) ^ swz)] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.z, sc);
-            smK_st[kr * 16 + ((c0 + 3) ^ swz)] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.w, sc);
+            smK_st[kr * 16 + ((c0 + 0) ^ swz)] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.x, sc_u8);
+            smK_st[kr * 16 + ((c0 + 1) ^ swz)] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.y, sc_u8);
+            smK_st[kr * 16 + ((c0 + 2) ^ swz)] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.z, sc_u8);
+            smK_st[kr * 16 + ((c0 + 3) ^ swz)] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.w, sc_u8);
         } else {
             const uint4 z = make_uint4(0u, 0u, 0u, 0u);
             smK_st[kr * 16 + ((c0 + 0) ^ swz)] = z;
@@ -231,6 +302,48 @@ __global__ void lctx_pack_idx_k_pages_kernel(
     const int blk = tid & 3;   // 0..3
 
     const __nv_bfloat16* src = idx_k_bf16_in + (static_cast<size_t>(pg) * 64 + kr) * 128 + blk * 32;
+#if DS41_HAS_PTX92_DEQUANT
+    // Contract: idx_k_bf16_in / idx_k_bf16_qdq_out are 16B-aligned [num_pages, 64, 128] BF16 buffers
+    // (offset blk*32 = 64B multiple); PackedIndexPage is alignas(128) (offset blk*16 = 16B multiple).
+    const uint4 v0 = ds41::prim::ld_global_nc_u4(src + 0);
+    const uint4 v1 = ds41::prim::ld_global_nc_u4(src + 8);
+    const uint4 v2 = ds41::prim::ld_global_nc_u4(src + 16);
+    const uint4 v3 = ds41::prim::ld_global_nc_u4(src + 24);
+    const uint32_t bw[16] = {
+        v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
+        v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w
+    };
+    __nv_bfloat162 amax_b2 = ds41::prim::u32_to_bf16x2(0u);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        amax_b2 = __hmax2(amax_b2, __habs2(ds41::prim::u32_to_bf16x2(bw[i])));
+    }
+    const float2 af = __bfloat1622float2(amax_b2);
+    const uint8_t sc_u8 = ds41::prim::ue8m0_from_amax_fp4(fmaxf(af.x, af.y));
+    const float inv_sc = lctx_ue8m0_to_inv_float(sc_u8);
+    uint32_t pk_w[4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float2 f0 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 0]));
+        const float2 f1 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 1]));
+        const float2 f2 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 2]));
+        const float2 f3 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 3]));
+        pk_w[g] = ds41::prim::float8_to_fp4_e2m1x8_u32(
+            f0.x * inv_sc, f0.y * inv_sc, f1.x * inv_sc, f1.y * inv_sc,
+            f2.x * inv_sc, f2.y * inv_sc, f3.x * inv_sc, f3.y * inv_sc);
+    }
+    ds41::prim::st_global_u4(&packed_pages_out[pg].values[kr][blk * 16],
+                             make_uint4(pk_w[0], pk_w[1], pk_w[2], pk_w[3]));
+    packed_pages_out[pg].scales[kr][blk] = sc_u8;
+
+    if (idx_k_bf16_qdq_out != nullptr) {
+        __nv_bfloat16* dst = idx_k_bf16_qdq_out + (static_cast<size_t>(pg) * 64 + kr) * 128 + blk * 32;
+        ds41::prim::st_global_u4(dst + 0,  lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[0], sc_u8));
+        ds41::prim::st_global_u4(dst + 8,  lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[1], sc_u8));
+        ds41::prim::st_global_u4(dst + 16, lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[2], sc_u8));
+        ds41::prim::st_global_u4(dst + 24, lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[3], sc_u8));
+    }
+#else
     float vals[32];
     float amax = 0.0f;
     #pragma unroll
@@ -264,6 +377,7 @@ __global__ void lctx_pack_idx_k_pages_kernel(
             dst[2 * i + 1] = __float2bfloat16(q1 * sc);
         }
     }
+#endif
 }
 
 // Reconstruct BF16 [num_pages, 64, 128] from SoA PackedIndexPage[num_pages] (for 0-ULP parity test!)
@@ -278,19 +392,68 @@ __global__ void lctx_unpack_idx_k_pages_kernel(
     const int kr  = tid >> 2;
     const int blk = tid & 3;
     const uint4 raw16 = *reinterpret_cast<const uint4*>(&packed_pages_in[pg].values[kr][blk * 16]);
-    const float sc = lctx_ue8m0_to_float(packed_pages_in[pg].scales[kr][blk]);
+    const uint8_t sc_u8 = packed_pages_in[pg].scales[kr][blk];
     uint4* dst = reinterpret_cast<uint4*>(
         idx_k_bf16_out + (static_cast<size_t>(pg) * 64 + kr) * 128 + blk * 32);
-    dst[0] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.x, sc);
-    dst[1] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.y, sc);
-    dst[2] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.z, sc);
-    dst[3] = lctx_dequant_fp4x8_ue8m0_to_bf16_u4(raw16.w, sc);
+    dst[0] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.x, sc_u8);
+    dst[1] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.y, sc_u8);
+    dst[2] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.z, sc_u8);
+    dst[3] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.w, sc_u8);
 }
 
 // Fast exact FP4*FP8_E4M3 -> BF16 dequant to swizzled SMEM (288B KV entry -> 512 BF16)
 __device__ __forceinline__ void lctx_dequant_fp4_kv_to_bf16_smem(
     uint4* smKV_u4, int row, int lane, uint2 raw, uint8_t sc_byte
 ) {
+#if DS41_HAS_PTX92_DEQUANT
+    const uint16_t sc_u16 = static_cast<uint16_t>(sc_byte);
+    uint32_t sc_bf2_lo;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(sc_bf2_lo) : "h"(sc_u16));
+    const __nv_bfloat162 sc_b2 = __bfloat162bfloat162(
+        __low2bfloat16(ds41::prim::u32_to_bf16x2(sc_bf2_lo)));
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3)
+        : "r"(raw.x)
+    );
+    asm(
+        "{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(t4), "=r"(t5), "=r"(t6), "=r"(t7)
+        : "r"(raw.y)
+    );
+    const __nv_bfloat162 m0 = __hmul2(ds41::prim::u32_to_bf16x2(t0), sc_b2);
+    const __nv_bfloat162 m1 = __hmul2(ds41::prim::u32_to_bf16x2(t1), sc_b2);
+    const __nv_bfloat162 m2 = __hmul2(ds41::prim::u32_to_bf16x2(t2), sc_b2);
+    const __nv_bfloat162 m3 = __hmul2(ds41::prim::u32_to_bf16x2(t3), sc_b2);
+    const __nv_bfloat162 m4 = __hmul2(ds41::prim::u32_to_bf16x2(t4), sc_b2);
+    const __nv_bfloat162 m5 = __hmul2(ds41::prim::u32_to_bf16x2(t5), sc_b2);
+    const __nv_bfloat162 m6 = __hmul2(ds41::prim::u32_to_bf16x2(t6), sc_b2);
+    const __nv_bfloat162 m7 = __hmul2(ds41::prim::u32_to_bf16x2(t7), sc_b2);
+    const uint4 out0 = make_uint4(
+        ds41::prim::bf16x2_to_u32(m0), ds41::prim::bf16x2_to_u32(m1),
+        ds41::prim::bf16x2_to_u32(m2), ds41::prim::bf16x2_to_u32(m3));
+    const uint4 out1 = make_uint4(
+        ds41::prim::bf16x2_to_u32(m4), ds41::prim::bf16x2_to_u32(m5),
+        ds41::prim::bf16x2_to_u32(m6), ds41::prim::bf16x2_to_u32(m7));
+    const int swz = row & 7;
+    smKV_u4[row * 64 + ((lane * 2 + 0) ^ swz)] = out0;
+    smKV_u4[row * 64 + ((lane * 2 + 1) ^ swz)] = out1;
+#else
     const __half_raw sc_hr = __nv_cvt_fp8_to_halfraw(sc_byte, __NV_E4M3);
     const __half2 sc_h2 = __half2half2(*reinterpret_cast<const __half*>(&sc_hr));
     const uint32_t words[2] = {raw.x, raw.y};
@@ -310,6 +473,7 @@ __device__ __forceinline__ void lctx_dequant_fp4_kv_to_bf16_smem(
     const int swz = row & 7;
     smKV_u4[row * 64 + ((lane * 2 + 0) ^ swz)] = out[0];
     smKV_u4[row * 64 + ((lane * 2 + 1) ^ swz)] = out[1];
+#endif
 }
 
 // ============================================================================
@@ -479,7 +643,8 @@ __device__ __forceinline__ void lctx_finalize_topk_and_cands(
 //         each KV source group: L2..7, L8..13, L14..19, L20..23, L24..39!)
 // ============================================================================
 
-__global__ void lctx_resolve_topk_phys_rows_kernel(
+template <bool USE_PDL>
+__device__ __forceinline__ void lctx_resolve_topk_phys_rows_body(
     const int32_t* __restrict__ comp_topk,     // [M, 512]
     const int32_t* __restrict__ comp_topk_n,   // [M]
     const int32_t* __restrict__ slot_ids,      // [M]
@@ -488,13 +653,19 @@ __global__ void lctx_resolve_topk_phys_rows_kernel(
     int M, int src_idx, int max_pages_per_slot
 ) {
     const int m = static_cast<int>(blockIdx.x);
-    if (m >= M) return;
+    if (m >= M) {
+        lctx_pdl_launch_dependents<USE_PDL>();
+        lctx_pdl_wait<USE_PDL>();
+        return;
+    }
     const int tid = static_cast<int>(threadIdx.x);
-    const int tk = comp_topk_n[m];
     const int slot = slot_ids[m];
     const int32_t* pt = page_tables + (slot * kNumKvSources + src_idx) * max_pages_per_slot;
     const int32_t* in_row = comp_topk + static_cast<size_t>(m) * kIndexTopK;
     int32_t* out_row = comp_topk_phys_rows + static_cast<size_t>(m) * kIndexTopK;
+    lctx_pdl_launch_dependents<USE_PDL>();
+    lctx_pdl_wait<USE_PDL>();
+    const int tk = comp_topk_n[m];
     for (int i = tid; i < kIndexTopK; i += static_cast<int>(blockDim.x)) {
         int32_t ro = -1;
         if (i < tk) {
@@ -505,6 +676,55 @@ __global__ void lctx_resolve_topk_phys_rows_kernel(
             }
         }
         out_row[i] = ro;
+    }
+}
+
+__global__ void lctx_resolve_topk_phys_rows_kernel(
+    const int32_t* __restrict__ comp_topk,     // [M, 512]
+    const int32_t* __restrict__ comp_topk_n,   // [M]
+    const int32_t* __restrict__ slot_ids,      // [M]
+    const int32_t* __restrict__ page_tables,   // [max_slots, 4, max_pages_per_slot]
+    int32_t* __restrict__ comp_topk_phys_rows, // [M, 512] -> (phys_page << 6) | (c_idx & 63), or -1
+    int M, int src_idx, int max_pages_per_slot
+) {
+    lctx_resolve_topk_phys_rows_body<false>(
+        comp_topk, comp_topk_n, slot_ids, page_tables, comp_topk_phys_rows, M, src_idx, max_pages_per_slot);
+}
+
+template <bool USE_PDL>
+__global__ void lctx_resolve_topk_phys_rows_pdl_kernel(
+    const int32_t* __restrict__ comp_topk,
+    const int32_t* __restrict__ comp_topk_n,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ page_tables,
+    int32_t* __restrict__ comp_topk_phys_rows,
+    int M, int src_idx, int max_pages_per_slot
+) {
+    lctx_resolve_topk_phys_rows_body<USE_PDL>(
+        comp_topk, comp_topk_n, slot_ids, page_tables, comp_topk_phys_rows, M, src_idx, max_pages_per_slot);
+}
+
+inline void launch_resolve_topk_phys_rows(
+    const int32_t* comp_topk,
+    const int32_t* comp_topk_n,
+    const int32_t* slot_ids,
+    const int32_t* page_tables,
+    int32_t* comp_topk_phys_rows,
+    int M, int src_idx, int max_pages_per_slot,
+    cudaStream_t stream,
+    bool enable_pdl = false
+) {
+    if (M <= 0) return;
+    if (enable_pdl && M <= 16) {
+        lctx_launch_pdl_kernel<true>(
+            dim3(M), dim3(256), 0, stream,
+            lctx_resolve_topk_phys_rows_pdl_kernel<true>,
+            comp_topk, comp_topk_n, slot_ids, page_tables, comp_topk_phys_rows,
+            M, src_idx, max_pages_per_slot);
+    } else {
+        lctx_resolve_topk_phys_rows_kernel<<<M, 256, 0, stream>>>(
+            comp_topk, comp_topk_n, slot_ids, page_tables, comp_topk_phys_rows,
+            M, src_idx, max_pages_per_slot);
     }
 }
 
@@ -2222,7 +2442,7 @@ __global__ __launch_bounds__(Q_BLK * 32, (Q_BLK <= 8 ? 2 : 1)) void lctx_csa2_in
 //               Exact Deterministic FP32 Split-K Merge)
 // ============================================================================
 
-template <bool USE_P_HI_LO = true, int HEADS_PER_CTA = 16, bool WARP_ROWS = false>
+template <bool USE_P_HI_LO = true, int HEADS_PER_CTA = 16, bool WARP_ROWS = false, bool USE_PDL = false>
 __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_kernel(
     const __nv_bfloat16* __restrict__ Q_local,           // [M, H_local, 512]
     const __nv_bfloat16* __restrict__ kv_win_cur,        // [M, 512]
@@ -2257,7 +2477,11 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
     const int split_id = static_cast<int>(blockIdx.x);
     const int h_tile   = static_cast<int>(blockIdx.y) * HEADS_PER_CTA;
     const int m        = static_cast<int>(blockIdx.z);
-    if (m >= M || h_tile >= H_local || split_id >= num_splits) return;
+    if (m >= M || h_tile >= H_local || split_id >= num_splits) {
+        lctx_pdl_launch_dependents<USE_PDL>();
+        lctx_pdl_wait<USE_PDL>();
+        return;
+    }
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int wid  = tid >> 5;
@@ -2266,10 +2490,15 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
     const int t    = lane & 3;
     const bool g_valid = (HEADS_PER_CTA >= 8) || (g < HEADS_PER_CTA);
 
+    // Preload immutable step metadata before pdl_wait(); trigger dependents early
+    // (transitively safe because both this kernel and downstream kernels pdl_wait()).
     const int slot = slot_ids[m];
     const int pos  = positions[m];
     const int win_start = max(0, pos - kSwaWindow + 1);
     const int win_len   = pos - win_start + 1;
+    lctx_pdl_launch_dependents<USE_PDL>();
+    lctx_pdl_wait<USE_PDL>();
+
     const int tk        = (ratio > 0 && src_idx >= 0) ? comp_topk_n[m] : 0;
     const int total_kv  = win_len + tk;
 
@@ -3410,36 +3639,59 @@ __global__ __launch_bounds__(128, 1) void lctx_csa2_flash_decode_cqsp_serial3_ke
     }
 }
 
-__global__ void lctx_csa2_flash_split_merge_kernel(
+template <bool USE_PDL>
+__device__ __forceinline__ void lctx_csa2_flash_split_merge_body(
     const float* __restrict__ split_o,  // [M, H_local, num_splits, 512]
     const float* __restrict__ split_ml, // [M, H_local, num_splits, 2]
     __nv_bfloat16* __restrict__ O_local,
     int M, int H_local, int num_splits,
-    const int32_t* __restrict__ positions = nullptr,
-    const float* __restrict__ freqs32     = nullptr,
-    uint8_t* __restrict__ act_fp8_out     = nullptr,
-    uint8_t* __restrict__ act_sc_out      = nullptr,
-    // Pass 27C: Optional fused SWA ring commit (`hd == 0` CTA writes row's 512 BF16 KV!)
-    // Strictly guarded by caller for unsliced non-SP decode (`M_q == M`, `M <= kSwaWindow`).
-    const __nv_bfloat16* __restrict__ kv_win_cur_commit = nullptr,
-    __nv_bfloat16* __restrict__ win_ring_commit         = nullptr,
-    const int32_t* __restrict__ slot_ids_commit         = nullptr,
-    int layer_id_commit                                 = 0,
-    int num_layers_commit                               = 0
+    const int32_t* __restrict__ positions,
+    const float* __restrict__ freqs32,
+    uint8_t* __restrict__ act_fp8_out,
+    uint8_t* __restrict__ act_sc_out,
+    const __nv_bfloat16* __restrict__ kv_win_cur_commit,
+    __nv_bfloat16* __restrict__ win_ring_commit,
+    const int32_t* __restrict__ slot_ids_commit,
+    int layer_id_commit,
+    int num_layers_commit
 ) {
     const int hd = static_cast<int>(blockIdx.x);
     const int m  = static_cast<int>(blockIdx.y);
-    if (m >= M || hd >= H_local) return;
+    if (m >= M || hd >= H_local) {
+        lctx_pdl_launch_dependents<USE_PDL>();
+        lctx_pdl_wait<USE_PDL>();
+        return;
+    }
     const int tid = static_cast<int>(threadIdx.x); // 0..127 (4 dims/thread)
     const int d0  = tid * 4;
 
-    // Pass 27C: Fused KV ring commit on `hd == 0` CTA (all attention CTAs have finished!)
-    if (hd == 0 && kv_win_cur_commit != nullptr && win_ring_commit != nullptr &&
-        slot_ids_commit != nullptr && positions != nullptr) {
+    // Preload immutable positions/slot_ids/freqs32 and hoist inverse RoPE sincosf()
+    // BEFORE pdl_wait()! Also trigger downstream wo_a early so wo_a preloads its
+    // weights onto free SMs while flash_decode tail + split_merge complete.
+    const bool do_rope_tail = (act_fp8_out != nullptr && act_sc_out != nullptr &&
+                               positions != nullptr && freqs32 != nullptr && tid >= 112);
+    float sn0 = 0.0f, cs0 = 1.0f, sn1 = 0.0f, cs1 = 1.0f;
+    if (do_rope_tail) {
+        const int pair0 = (tid - 112) * 2;
+        const float pos_f = static_cast<float>(__ldg(positions + m));
+        sincosf(pos_f * __ldg(freqs32 + pair0 + 0), &sn0, &cs0);
+        sincosf(pos_f * __ldg(freqs32 + pair0 + 1), &sn1, &cs1);
+        sn0 = -sn0; sn1 = -sn1;
+    }
+    const bool do_commit = (hd == 0 && kv_win_cur_commit != nullptr && win_ring_commit != nullptr &&
+                            slot_ids_commit != nullptr && positions != nullptr);
+    size_t c_dst = 0u;
+    if (do_commit) {
         const int c_slot  = __ldg(slot_ids_commit + m);
         const int c_pos   = __ldg(positions + m);
         const int c_rslot = c_pos & (kSwaWindow - 1);
-        const size_t c_dst = (((static_cast<size_t>(c_slot) * num_layers_commit + layer_id_commit) * kSwaWindow) + c_rslot) * kHeadDim + d0;
+        c_dst = (((static_cast<size_t>(c_slot) * num_layers_commit + layer_id_commit) * kSwaWindow) + c_rslot) * kHeadDim + d0;
+    }
+    lctx_pdl_launch_dependents<USE_PDL>();
+    lctx_pdl_wait<USE_PDL>();
+
+    // Pass 27C: Fused KV ring commit on `hd == 0` CTA (all attention CTAs have finished!)
+    if (do_commit) {
         *reinterpret_cast<uint2*>(win_ring_commit + c_dst) =
             __ldg(reinterpret_cast<const uint2*>(kv_win_cur_commit + static_cast<size_t>(m) * kHeadDim + d0));
     }
@@ -3485,13 +3737,7 @@ __global__ void lctx_csa2_flash_split_merge_kernel(
     __nv_bfloat162 b1 = __floats2bfloat162_rn(a2 * inv_g, a3 * inv_g);
 
     if (act_fp8_out != nullptr && act_sc_out != nullptr) {
-        if (positions != nullptr && freqs32 != nullptr && tid >= 112) {
-            const int pair0 = (tid - 112) * 2;
-            const float pos_f = static_cast<float>(__ldg(positions + m));
-            float sn0, cs0, sn1, cs1;
-            sincosf(pos_f * __ldg(freqs32 + pair0 + 0), &sn0, &cs0);
-            sincosf(pos_f * __ldg(freqs32 + pair0 + 1), &sn1, &cs1);
-            sn0 = -sn0; sn1 = -sn1;
+        if (do_rope_tail) {
             const float2 v0 = __bfloat1622float2(b0);
             const float2 v1 = __bfloat1622float2(b1);
             b0 = __floats2bfloat162_rn(v0.x * cs0 - v0.y * sn0, v0.x * sn0 + v0.y * cs0);
@@ -3523,6 +3769,53 @@ __global__ void lctx_csa2_flash_split_merge_kernel(
     }
 }
 
+__global__ void lctx_csa2_flash_split_merge_kernel(
+    const float* __restrict__ split_o,  // [M, H_local, num_splits, 512]
+    const float* __restrict__ split_ml, // [M, H_local, num_splits, 2]
+    __nv_bfloat16* __restrict__ O_local,
+    int M, int H_local, int num_splits,
+    const int32_t* __restrict__ positions = nullptr,
+    const float* __restrict__ freqs32     = nullptr,
+    uint8_t* __restrict__ act_fp8_out     = nullptr,
+    uint8_t* __restrict__ act_sc_out      = nullptr,
+    // Pass 27C: Optional fused SWA ring commit (`hd == 0` CTA writes row's 512 BF16 KV!)
+    // Strictly guarded by caller for unsliced non-SP decode (`M_q == M`, `M <= kSwaWindow`).
+    const __nv_bfloat16* __restrict__ kv_win_cur_commit = nullptr,
+    __nv_bfloat16* __restrict__ win_ring_commit         = nullptr,
+    const int32_t* __restrict__ slot_ids_commit         = nullptr,
+    int layer_id_commit                                 = 0,
+    int num_layers_commit                               = 0
+) {
+    lctx_csa2_flash_split_merge_body<false>(
+        split_o, split_ml, O_local, M, H_local, num_splits,
+        positions, freqs32, act_fp8_out, act_sc_out,
+        kv_win_cur_commit, win_ring_commit, slot_ids_commit,
+        layer_id_commit, num_layers_commit);
+}
+
+template <bool USE_PDL>
+__global__ void lctx_csa2_flash_split_merge_pdl_kernel(
+    const float* __restrict__ split_o,
+    const float* __restrict__ split_ml,
+    __nv_bfloat16* __restrict__ O_local,
+    int M, int H_local, int num_splits,
+    const int32_t* __restrict__ positions,
+    const float* __restrict__ freqs32,
+    uint8_t* __restrict__ act_fp8_out,
+    uint8_t* __restrict__ act_sc_out,
+    const __nv_bfloat16* __restrict__ kv_win_cur_commit,
+    __nv_bfloat16* __restrict__ win_ring_commit,
+    const int32_t* __restrict__ slot_ids_commit,
+    int layer_id_commit,
+    int num_layers_commit
+) {
+    lctx_csa2_flash_split_merge_body<USE_PDL>(
+        split_o, split_ml, O_local, M, H_local, num_splits,
+        positions, freqs32, act_fp8_out, act_sc_out,
+        kv_win_cur_commit, win_ring_commit, slot_ids_commit,
+        layer_id_commit, num_layers_commit);
+}
+
 // ============================================================================
 // Clean Host Dispatch Wrappers (Ready for 1-call integration in ds41_tp4_runtime.cu)
 // ============================================================================
@@ -3542,12 +3835,22 @@ inline void init_longctx_kernel_attributes() {
     (void)cudaFuncSetAttribute(lctx_csa2_indexer_prefill_tc_kernel<8,  128, true>,             cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
     (void)cudaFuncSetAttribute(lctx_csa2_indexer_prefill_tc_kernel<16, 256, false>,            cudaFuncAttributeMaxDynamicSharedMemorySize, 77824);
     (void)cudaFuncSetAttribute(lctx_csa2_indexer_prefill_tc_kernel<16, 256, true>,             cudaFuncAttributeMaxDynamicSharedMemorySize, 77824);
-    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,  16>,           cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
-    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false, 16>,           cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
-    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,   8>,           cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
-    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  8>,           cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
-    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,   4>,           cudaFuncAttributeMaxDynamicSharedMemorySize, 37760);
-    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  4>,           cudaFuncAttributeMaxDynamicSharedMemorySize, 37760);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,  16, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false, 16, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,  16, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false, 16, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,   8, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  8, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  8, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,   8, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  8, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  8, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,   4, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 37760);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  4, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 37760);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  4, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 37760);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,   4, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 37760);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  4, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 37760);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  4, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 37760);
     (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_serial3_kernel<true,  8>,           cudaFuncAttributeMaxDynamicSharedMemorySize, 75776);
     (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_serial3_kernel<false, 8>,           cudaFuncAttributeMaxDynamicSharedMemorySize, 75776);
     (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_serial3_kernel<true,  4>,           cudaFuncAttributeMaxDynamicSharedMemorySize, 55296);
@@ -3783,7 +4086,8 @@ inline void launch_flash_decode_cqsp_splitk(
     int heads_per_cta_override = 0,
     bool allow_serial3_m16 = false,
     __nv_bfloat16* win_ring_commit = nullptr,
-    bool* out_ring_committed = nullptr
+    bool* out_ring_committed = nullptr,
+    bool enable_pdl = false
 ) {
     if (out_ring_committed) *out_ring_committed = false;
     int num_splits = num_splits_override;
@@ -3833,25 +4137,41 @@ inline void launch_flash_decode_cqsp_splitk(
     }
     if ((H_local % heads_per_cta) != 0) heads_per_cta = 16;
 
-    auto launch = [&](auto h_tag, auto warp_rows) {
+    const bool use_pdl = enable_pdl && (M > 0 && M <= 16);
+
+    auto launch = [&](auto h_tag, auto warp_rows, auto pdl_tag) {
         constexpr int HPC = decltype(h_tag)::value;
+        constexpr bool WR = decltype(warp_rows)::value;
+        constexpr bool PDL = decltype(pdl_tag)::value;
         constexpr size_t kSmem = ds41::p17g::decode_attn_smem_bytes(HPC);
-        lctx_csa2_flash_decode_cqsp_splitk_kernel<USE_P_HI_LO, HPC, decltype(warp_rows)::value>
-            <<<dim3(num_splits, H_local / HPC, M), 128, kSmem, stream>>>(
-                Q_local, kv_win_cur, win_ring, batch_win_prev,
-                comp_kv_fp4_pool, comp_kv_pool, page_tables, comp_topk, comp_topk_n, comp_topk_phys_rows,
-                slot_ids, positions, attn_sink, sink_dtype, freqs32,
-                O_local, O_fp8_out, O_sc_out, split_o, split_ml, softmax_scale,
-                M, H_local, head_base_global, layer_id, num_layers, src_idx, ratio, max_pages_per_slot, num_splits,
-                inline_win_p0, slot_swa_src);
+        auto kernel = lctx_csa2_flash_decode_cqsp_splitk_kernel<USE_P_HI_LO, HPC, WR, PDL>;
+        if constexpr (kSmem > 49152u) {
+            static const bool smem_ok = (cudaFuncSetAttribute(
+                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)), true);
+            (void)smem_ok;
+        }
+        lctx_launch_pdl_kernel<PDL>(
+            dim3(num_splits, H_local / HPC, M), dim3(128), kSmem, stream, kernel,
+            Q_local, kv_win_cur, win_ring, batch_win_prev,
+            comp_kv_fp4_pool, comp_kv_pool, page_tables, comp_topk, comp_topk_n, comp_topk_phys_rows,
+            slot_ids, positions, attn_sink, sink_dtype, freqs32,
+            O_local, O_fp8_out, O_sc_out, split_o, split_ml, softmax_scale,
+            M, H_local, head_base_global, layer_id, num_layers, src_idx, ratio, max_pages_per_slot, num_splits,
+            inline_win_p0, slot_swa_src);
     };
 
     auto dispatch = [&](auto h_tag) {
+        auto run_wr = [&](auto wr_tag) {
+            if (use_pdl) launch(h_tag, wr_tag, std::true_type{});
+            else         launch(h_tag, wr_tag, std::false_type{});
+        };
         if constexpr (!USE_P_HI_LO && decltype(h_tag)::value <= 8) {
-            if (M >= 4 && M <= 8 && ratio > 0 && comp_kv_fp4_pool != nullptr)
-                return launch(h_tag, std::true_type{});
+            if (M >= 4 && M <= 8 && ratio > 0 && comp_kv_fp4_pool != nullptr) {
+                run_wr(std::true_type{});
+                return;
+            }
         }
-        launch(h_tag, std::false_type{});
+        run_wr(std::false_type{});
     };
     if (heads_per_cta == 4)      dispatch(std::integral_constant<int, 4>{});
     else if (heads_per_cta == 8) dispatch(std::integral_constant<int, 8>{});
@@ -3860,13 +4180,25 @@ inline void launch_flash_decode_cqsp_splitk(
     if (num_splits > 1) {
         const bool do_commit = (win_ring_commit != nullptr) && (kv_win_cur != nullptr) &&
                                (slot_ids != nullptr) && (positions != nullptr);
-        lctx_csa2_flash_split_merge_kernel<<<dim3(H_local, M), 128, 0, stream>>>(
-            split_o, split_ml, O_local, M, H_local, num_splits,
-            positions, freqs32, O_fp8_out, O_sc_out,
-            do_commit ? kv_win_cur : nullptr,
-            do_commit ? win_ring_commit : nullptr,
-            do_commit ? slot_ids : nullptr,
-            layer_id, num_layers);
+        if (use_pdl) {
+            lctx_launch_pdl_kernel<true>(
+                dim3(H_local, M), dim3(128), 0, stream,
+                lctx_csa2_flash_split_merge_pdl_kernel<true>,
+                split_o, split_ml, O_local, M, H_local, num_splits,
+                positions, freqs32, O_fp8_out, O_sc_out,
+                do_commit ? kv_win_cur : nullptr,
+                do_commit ? win_ring_commit : nullptr,
+                do_commit ? slot_ids : nullptr,
+                layer_id, num_layers);
+        } else {
+            lctx_csa2_flash_split_merge_kernel<<<dim3(H_local, M), 128, 0, stream>>>(
+                split_o, split_ml, O_local, M, H_local, num_splits,
+                positions, freqs32, O_fp8_out, O_sc_out,
+                do_commit ? kv_win_cur : nullptr,
+                do_commit ? win_ring_commit : nullptr,
+                do_commit ? slot_ids : nullptr,
+                layer_id, num_layers);
+        }
         if (do_commit && out_ring_committed) *out_ring_committed = true;
     }
 }
@@ -4043,6 +4375,48 @@ __global__ void lctx_pack_iq_bf16_to_mxf4_kernel(
     const int blk = tid & 3;  // 0..3
 
     const __nv_bfloat16* src = iq_bf16 + (static_cast<size_t>(m) * kIndexHeads + h) * kIndexHeadDim + blk * 32;
+#if DS41_HAS_PTX92_DEQUANT
+    // Contract: iq_bf16 / iq_qdq_out are 16B-aligned [M, 32, 128] BF16 buffers (offset blk*32 = 64B multiple);
+    // PackedIndexQuery is alignas(16) (offset blk*16 = 16B multiple).
+    const uint4 v0 = ds41::prim::ld_global_nc_u4(src + 0);
+    const uint4 v1 = ds41::prim::ld_global_nc_u4(src + 8);
+    const uint4 v2 = ds41::prim::ld_global_nc_u4(src + 16);
+    const uint4 v3 = ds41::prim::ld_global_nc_u4(src + 24);
+    const uint32_t bw[16] = {
+        v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
+        v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w
+    };
+    __nv_bfloat162 amax_b2 = ds41::prim::u32_to_bf16x2(0u);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        amax_b2 = __hmax2(amax_b2, __habs2(ds41::prim::u32_to_bf16x2(bw[i])));
+    }
+    const float2 af = __bfloat1622float2(amax_b2);
+    const uint8_t sc_u8 = ds41::prim::ue8m0_from_amax_fp4(fmaxf(af.x, af.y));
+    const float inv_sc = lctx_ue8m0_to_inv_float(sc_u8);
+    uint32_t pk_w[4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float2 f0 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 0]));
+        const float2 f1 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 1]));
+        const float2 f2 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 2]));
+        const float2 f3 = __bfloat1622float2(ds41::prim::u32_to_bf16x2(bw[g * 4 + 3]));
+        pk_w[g] = ds41::prim::float8_to_fp4_e2m1x8_u32(
+            f0.x * inv_sc, f0.y * inv_sc, f1.x * inv_sc, f1.y * inv_sc,
+            f2.x * inv_sc, f2.y * inv_sc, f3.x * inv_sc, f3.y * inv_sc);
+    }
+    ds41::prim::st_global_u4(&iq_packed[m].values[h][blk * 16],
+                             make_uint4(pk_w[0], pk_w[1], pk_w[2], pk_w[3]));
+    iq_packed[m].scales[h][blk] = sc_u8;
+
+    if (iq_qdq_out != nullptr) {
+        __nv_bfloat16* dst = iq_qdq_out + (static_cast<size_t>(m) * kIndexHeads + h) * kIndexHeadDim + blk * 32;
+        ds41::prim::st_global_u4(dst + 0,  lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[0], sc_u8));
+        ds41::prim::st_global_u4(dst + 8,  lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[1], sc_u8));
+        ds41::prim::st_global_u4(dst + 16, lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[2], sc_u8));
+        ds41::prim::st_global_u4(dst + 24, lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(pk_w[3], sc_u8));
+    }
+#else
     float vals[32];
     float amax = 0.0f;
     #pragma unroll
@@ -4073,6 +4447,7 @@ __global__ void lctx_pack_iq_bf16_to_mxf4_kernel(
             dst[2 * i + 1] = __float2bfloat16(lctx_decode_fp4_e2m1_nibble(pk16[i] >> 4) * sc);
         }
     }
+#endif
 }
 
 // Helper: preload 1 PackedIndexQuery into 20 registers per lane (ZERO SMEM!)

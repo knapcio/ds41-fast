@@ -13,6 +13,15 @@ namespace w = ds41::prefill_w1w3_p24d;
 using Plan = cq::Cqsp64QtiledPlan;
 
 static void check_attention() {
+    // Strict default-ON parser: unset/empty/"1" -> true; "0" or malformed -> false.
+    assert(cq::parse_cqsp64_all_chunks_env(nullptr) == true);
+    assert(cq::parse_cqsp64_all_chunks_env("") == true);
+    assert(cq::parse_cqsp64_all_chunks_env("1") == true);
+    assert(cq::parse_cqsp64_all_chunks_env("0") == false);
+    assert(cq::parse_cqsp64_all_chunks_env("2") == false);
+    assert(cq::parse_cqsp64_all_chunks_env("true") == false);
+    assert(cq::fold_cqsp64_all_chunks_startup_digest(0x1234ULL, false) !=
+           cq::fold_cqsp64_all_chunks_startup_digest(0x1234ULL, true));
     setenv("DS41_PREFILL_CQSP64_ALL_CHUNKS", "1", 1);
     setenv("DS41_CQSP64_SWA_BF16_REUSE", "1", 1);
     assert(cq::env_cqsp64_all_chunks() && cq::env_cqsp64_swa_bf16_reuse());

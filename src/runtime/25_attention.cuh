@@ -83,7 +83,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     int c4_trim_off,
     bool* wormhole_armed_out,
     bool* wormhole_high_m_out,
-    const std::function<void(cudaStream_t)>* ar_overlap_fn,
+    const std::function<bool(cudaStream_t)>* ar_overlap_fn,
     bool* direct_mr_armed_out,
     bool* direct_mr_use_rsag_out
 ) {
@@ -151,9 +151,118 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         }
     };
 
-    // 0. Layer 20 compressed KV + index K source-write runs AHEAD of Q/KV projection
-    //    (reads only d_x_in; Pass 11B: shards comp_wkv + comp_norm on M/4 when sp_active -> 10x smaller AG!).
-    if (layer_id == 20 && !kv_source_already_written) {
+    // 0. Compressed KV + index K source-write:
+    //    - Non-SP decode (L2, L8, L14, L20): fork onto s_aux_ ahead of q_a_kv so its dense
+    //      projections + serial pool/norm/write kernels overlap q_ag + q_norms + wq_b (0-ULP!).
+    //    - Otherwise: Layer 20 runs ahead of Q/KV on stream_; L2/L8/L14 run after q_b.
+    struct KvWriteJoinGuard {
+        cudaStream_t main_s;
+        cudaStream_t aux_s;
+        cudaEvent_t ev_done;
+        bool* aux_used;
+        bool* aux_drain_failed;
+        std::string* err_out;
+        bool forked = false;
+        bool done_recorded = false;
+
+        void handle_join_failure(cudaError_t fail_err, const char* op, const char* ctx, std::string* err) noexcept {
+            forked = false; // Disarm so destructor never retries and discards.
+            cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
+            cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
+            const bool main_cap_ok = (cudaStreamIsCapturing(main_s, &main_cap) == cudaSuccess);
+            const bool aux_cap_ok  = (cudaStreamIsCapturing(aux_s, &aux_cap) == cudaSuccess);
+            const bool capturing =
+                (!main_cap_ok || main_cap != cudaStreamCaptureStatusNone) ||
+                (!aux_cap_ok  || aux_cap  != cudaStreamCaptureStatusNone);
+            cudaError_t sync_err = cudaSuccess;
+            if (!capturing) {
+                // Eager path: drain s_aux_ so caller recovery cannot reuse shared scratch/pool
+                // while partially enqueued KV work is still in flight.
+                sync_err = cudaStreamSynchronize(aux_s);
+                if (sync_err == cudaSuccess) {
+                    *aux_used = false;
+                    *aux_drain_failed = false;
+                } else {
+                    *aux_drain_failed = true;
+                }
+            }
+            // Capture path: cudaStreamSynchronize is invalid during capture; leave *aux_used
+            // set for capture teardown and propagate the explicit error.
+            std::string msg = std::string(ctx) + " (" + op + "): " + cudaGetErrorString(fail_err);
+            if (!capturing && sync_err != cudaSuccess) {
+                msg += std::string("; s_aux_ sync failed: ") + cudaGetErrorString(sync_err);
+            }
+            if (err != nullptr) {
+                if (err->empty()) *err = msg;
+                else { *err += "; "; *err += msg; }
+            } else {
+                std::fprintf(stderr, "[ds41_tp4] %s\n", msg.c_str());
+            }
+        }
+
+        bool join(std::string* err, const char* ctx) noexcept {
+            if (!forked) return true;
+            forked = false;
+            if (!done_recorded) {
+                const cudaError_t rec_err = cudaEventRecord(ev_done, aux_s);
+                if (rec_err != cudaSuccess) {
+                    handle_join_failure(rec_err, "record", ctx, err);
+                    return false;
+                }
+                done_recorded = true;
+            }
+            const cudaError_t wait_err = cudaStreamWaitEvent(main_s, ev_done, 0);
+            if (wait_err != cudaSuccess) {
+                handle_join_failure(wait_err, "wait", ctx, err);
+                return false;
+            }
+            *aux_used = false;
+            *aux_drain_failed = false;
+            return true;
+        }
+
+        ~KvWriteJoinGuard() {
+            if (forked) {
+                (void)join(err_out, "kv_write side cleanup join");
+            }
+        }
+    } kv_write_join_guard{stream_, s_aux_, ev_aux_idle_, &aux_stream_used_, &aux_stream_drain_failed_, err_out};
+
+    bool kv_poison_active = false;
+#ifdef DS41_TEST_POISON
+    kv_poison_active = test_poison.on || (test_poison.layer >= 0);
+#endif
+    const bool can_overlap_kv_write =
+        env_kv_write_side_stream() &&
+        (!forward_is_prefill_) &&
+        (!aux_stream_drain_failed_) &&
+        (!kv_poison_active) &&
+        is_kv_source_layer(layer_id) && !kv_source_already_written &&
+        (!sp_active) && (!force_prefill_kernels) && (M_q == M) &&
+        (M >= 1 && M <= kDecodeGraphMaxM) &&
+        (s_aux_ != nullptr) && (ev_l2pf_trigger_ != nullptr) && (ev_aux_idle_ != nullptr) &&
+        (kv_pool_.resume_redirects_armed() <= 0) && (op_prof_ == nullptr);
+    if (can_overlap_kv_write) {
+        if (!check_cuda(cudaEventRecord(ev_l2pf_trigger_, stream_), "kv_write side fork record", err_out) ||
+            !check_cuda(cudaStreamWaitEvent(s_aux_, ev_l2pf_trigger_, 0), "kv_write side fork wait", err_out)) {
+            return false;
+        }
+        // Arm join guard immediately once the fork succeeds, before any s_aux_ work is queued.
+        aux_stream_used_ = true;
+        kv_write_join_guard.forked = true;
+        if (!run_kv_source_write(layer_id, h_slot_ids, h_positions, M, d_x_in, err_out,
+                                 /*sp_active=*/false, /*comm_s=*/nullptr, /*exec_s=*/s_aux_)) {
+            (void)kv_write_join_guard.join(err_out, "kv_write side error join");
+            return false;
+        }
+        const cudaError_t rec_err = cudaEventRecord(ev_aux_idle_, s_aux_);
+        if (rec_err != cudaSuccess) {
+            kv_write_join_guard.handle_join_failure(rec_err, "record", "kv_write side done", err_out);
+            return false;
+        }
+        kv_write_join_guard.done_recorded = true;
+        kv_source_already_written = true;
+    } else if (layer_id == 20 && !kv_source_already_written) {
         if (!run_kv_source_write(layer_id, h_slot_ids, h_positions, M, sp_active ? d_x_norm_ : d_x_in, err_out, sp_active)) {
             return false;
         }
@@ -511,17 +620,84 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 auto* dmr_ctrl = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev);
                 auto* dmr_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
                 auto* dmr_sync = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
+                namespace msh = ds41::mhc_sharded;
+                const size_t shard_total_elems = elems_per_rank + static_cast<size_t>(M) * msh::kPayloadU16PerRow;
+                const bool take_mhc_shard =
+                    p12_qkv_post_norms_ok && mhc_shard_req_.armed &&
+                    (mhc_shard_req_.layer == layer_id) && (mhc_shard_req_.rows == M) &&
+                    (mhc_shard_req_.h4 != nullptr) && (mhc_shard_req_.hc_fn != nullptr) &&
+                    (mhc_shard_req_.task != nullptr) &&
+                    (s_mhc_ != nullptr) && (ev_mhc_fork_ != nullptr) && (ev_mhc_shard_tx_done_ != nullptr) &&
+                    (d_mhc_split_scratch_ != nullptr) && (d_mhc_shard_grp_ctr_ != nullptr) &&
+                    (d_mhc_shard_seq_ != nullptr) &&
+                    (shard_total_elems * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes);
+                const size_t ag_elems_per_rank = take_mhc_shard ? shard_total_elems : elems_per_rank;
+                const uint32_t qkv_flags = comm_.direct_mr_ring_flags |
+                    p38a::preload_hint(M, p12_qkv_post_norms_ok, ds41::decode_fused::decode_pdl_enabled(M));
                 ds41::decode_fused::QkvDirectMrSink qkv_dmr_sink{};
                 qkv_dmr_sink.ring_ctrl = dmr_ctrl;
                 qkv_dmr_sink.ring_ds   = dmr_ds;
                 qkv_dmr_sink.wave_sync = dmr_sync;
-                qkv_dmr_sink.flags     = comm_.direct_mr_ring_flags |
-                    p38a::preload_hint(M, p12_qkv_post_norms_ok, ds41::decode_fused::decode_pdl_enabled(M));
-                ds41::decode_fused::launch_fused_qkv_shard_mxfp8_p12(
-                    d_act_fp8_, d_act_scale_,
-                    lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
-                    d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
-                    R * qr_local, R * kv_local, stream_, -1, qkv_dmr_sink);
+                qkv_dmr_sink.flags     = qkv_flags;
+                if (take_mhc_shard) {
+                    if (!check_cuda(cudaEventRecord(ev_mhc_fork_, stream_),
+                                    "DS41_MHC_SHARDED attn fork record", err_out) ||
+                        !check_cuda(cudaStreamWaitEvent(s_mhc_, ev_mhc_fork_, 0),
+                                    "DS41_MHC_SHARDED attn fork wait", err_out)) {
+                        return false;
+                    }
+                    // Fork is live on s_mhc_: arm cleanup before launching shard work
+                    // or recording ev_mhc_shard_tx_done_ so any error still joins s_mhc_.
+                    mhc_attn_tx_forked_ = true;
+                    const uint32_t qkv_ctas = static_cast<uint32_t>((qr_local + kv_local + 7) / 8);
+                    const uint32_t total_wave_ctas = qkv_ctas + static_cast<uint32_t>(msh::kShardCtas);
+                    const size_t byte_off = mhc_shard_payload_byte_off(M, qr_local + kv_local);
+                    qkv_dmr_sink.extra_ctas          = static_cast<uint32_t>(msh::kShardCtas);
+                    qkv_dmr_sink.elem_count_override = static_cast<uint64_t>(ag_elems_per_rank);
+                    qkv_dmr_sink.seq_out             = d_mhc_shard_seq_;
+                    rt_mhc_shard_split30_dmr_kernel<<<dim3(msh::kShardGridX, 1, msh::kShardGridZ), 128, 0, s_mhc_>>>(
+                        mhc_shard_req_.h4, mhc_shard_req_.hc_fn,
+                        d_mhc_split_scratch_, d_mhc_shard_grp_ctr_,
+                        M, kHiddenSize, R,
+                        dmr_ctrl, dmr_ds, dmr_sync, byte_off,
+                        total_wave_ctas, static_cast<uint64_t>(ag_elems_per_rank), qkv_flags,
+                        d_mhc_shard_seq_);
+                    if (!check_cuda(cudaGetLastError(), "rt_mhc_shard_split30_dmr_kernel", err_out)) {
+                        return false;
+                    }
+                    // 30 shard CTAs are now queued against the shared 86-CTA Direct-MR wave
+                    // arrival counter (`dmr_sync`). Any failure before the remaining 56 QKV CTAs
+                    // are launched leaves the wave incomplete and non-resetting: poison ring and
+                    // latch sticky fatal recovery state.
+                    if (!check_cuda(cudaEventRecord(ev_mhc_shard_tx_done_, s_mhc_),
+                                    "DS41_MHC_SHARDED attn tx done record", err_out)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
+                        mhc_recovery_fatal_ = true;
+                        return false;
+                    }
+                    mhc_shard_req_.taken = true;
+                }
+                if (!check_cuda(ds41::decode_fused::launch_fused_qkv_shard_mxfp8_p12(
+                        d_act_fp8_, d_act_scale_,
+                        lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
+                        d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
+                        R * qr_local, R * kv_local, stream_, -1, qkv_dmr_sink),
+                        "launch_fused_qkv_shard_mxfp8_p12", err_out)) {
+                    if (take_mhc_shard) {
+                        if (comm_.poison_ring) comm_.poison_ring();
+                        mhc_recovery_fatal_ = true;
+                    }
+                    return false;
+                }
+                if (take_mhc_shard) {
+                    // Ensure all 86 wave CTAs (56 QKV + 30 mHC) have finished so
+                    // ds->gpu_seq_counter and *d_mhc_shard_seq_ are updated before AG wait.
+                    if (!check_cuda(cudaStreamWaitEvent(stream_, ev_mhc_shard_tx_done_, 0),
+                                    "DS41_MHC_SHARDED attn tx done wait", err_out)) {
+                        return false;
+                    }
+                    mhc_attn_tx_forked_ = false;
+                }
                 mark(p38a::QReady);
                 if (p12_qkv_post_norms_ok) {
                     // DS41_L2PF_WINDOWS bit 1 (W2): the AG wait kernel's spare warps prefetch this
@@ -558,9 +734,25 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             p20bd::cuda::launch_attn_window_l2pf(plan, 1, 0, stream_, true);
                         }
                     }
-                    if (!comm_.direct_mr_wait_allgather_bf16(elems_per_rank, stream_, ag_pf_ptr, ag_pf_bytes)) {
+                    if (!comm_.direct_mr_wait_allgather_bf16(ag_elems_per_rank, stream_, ag_pf_ptr, ag_pf_bytes)) {
                         if (err_out) *err_out = "TP4 Pass 17D-C Direct-MR QKV AG wait failed";
                         return false;
+                    }
+                    if (take_mhc_shard) {
+                        // All 4 ranks' 288 B/row partials are in TX/RX: fork the 1-CTA
+                        // RX+Sinkhorn on s_mhc_ so it finishes under q_norms + wq_b,
+                        // completely before attn_kv_idx_flash and W3 L2PF begin.
+                        const bool forked_rx = mhc_shard_req_.task->fork_now(stream_);
+                        mhc_core_fork_task_ = nullptr;
+                        if (!check_cuda(mhc_side_err_,
+                                        mhc_side_err_what_ ? mhc_side_err_what_ : "DS41_MHC_SHARDED attn rx fork",
+                                        err_out)) {
+                            return false;
+                        }
+                        if (!forked_rx) {
+                            if (err_out) *err_out = "DS41_MHC_SHARDED attn rx fork failed";
+                            return false;
+                        }
                     }
                     q_path |= p38a::AgWait;
                     ds41::decode_fused::launch_fused_qkv_post_norms_p12(
@@ -822,11 +1014,23 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     // DS41_MHC_SIDE_STREAM=1/2: the q path is done; fork this layer's deferred
     // attention mHC projection so it overlaps the (DRAM-light) attention core.
     if (mhc_core_fork_task_ != nullptr) {
-        (void)mhc_core_fork_task_->fork_now(stream_);
+        const bool forked_core = mhc_core_fork_task_->fork_now(stream_);
         mhc_core_fork_task_ = nullptr;
+        if (!check_cuda(mhc_side_err_,
+                        mhc_side_err_what_ ? mhc_side_err_what_ : "DS41_MHC_SIDE_STREAM core fork",
+                        err_out)) {
+            return false;
+        }
+        if (!forked_core) {
+            if (err_out) *err_out = "DS41_MHC_SIDE_STREAM core fork failed";
+            return false;
+        }
     }
 
     // 3. CSA2 Compressed KV + Sparse Indexer (L >= 2)
+    if (!kv_write_join_guard.join(err_out, "kv_write side join")) {
+        return false;
+    }
     if (ratio > 0 && src_idx >= 0) {
         if (is_kv_source_layer(layer_id) && layer_id != 20 && !kv_source_already_written) {
             if (!run_kv_source_write(layer_id, h_slot_ids, h_positions, M, sp_active ? d_x_norm_ : d_x_in, err_out, sp_active)) {
@@ -890,10 +1094,18 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     rt_csa2_indexer_fast_small_ctx_kernel<<<M_q, 256, 0, stream_>>>(
                         d_pos_q, d_topk_q, d_topk_n_q, d_cand_cnt_q, M_q, layer_id, ratio);
                     if (use_dec_cqsp64) {
-                        // Also fill rank R's local M_sp_q topk in dead tail of d_o_local_ (after kv_mxfp8_all) for L36 CQSP-64!
-                        int32_t* l36_tk   = reinterpret_cast<int32_t*>(kv_mxfp8_c4_ag);
-                        int32_t* l36_tkn  = l36_tk + static_cast<size_t>(M_sp_q_stride) * kIndexTopK;
-                        int32_t* l36_ccnt = l36_tkn + static_cast<size_t>(M_sp_q_stride);
+                        // Also fill rank R's local M_sp_q topk for downstream CQSP-64 layers.
+                        // When DS41_PF_SCRATCH=1, d_o_local_ aliases Phase 4 MoE, so store retained
+                        // top-k in dedicated persistent d_c4_local_topk_ / d_c4_local_topk_n_.
+                        const bool use_ded_c4_tk =
+                            (d_c4_local_topk_ != nullptr && d_c4_local_topk_n_ != nullptr);
+                        if (use_ded_c4_tk && M_sp_q > c4_cand_sp_cap_) {
+                            if (err_out) *err_out = "c4_local_topk capacity exceeded";
+                            return false;
+                        }
+                        int32_t* l36_tk   = use_ded_c4_tk ? d_c4_local_topk_   : reinterpret_cast<int32_t*>(kv_mxfp8_c4_ag);
+                        int32_t* l36_tkn  = use_ded_c4_tk ? d_c4_local_topk_n_ : (l36_tk + static_cast<size_t>(M_sp_q_stride) * kIndexTopK);
+                        int32_t* l36_ccnt = use_ded_c4_tk ? reinterpret_cast<int32_t*>(kv_mxfp8_c4_ag) : (l36_tkn + static_cast<size_t>(M_sp_q_stride));
                         if (M_sp_q > 0) {
                             rt_csa2_indexer_fast_small_ctx_kernel<<<M_sp_q, 256, 0, stream_>>>(
                                 d_c4_pos_sp_ + delta_sp_r, l36_tk, l36_tkn, l36_ccnt, M_sp_q, layer_id, ratio);
@@ -952,19 +1164,31 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 int32_t* topk_ag_all = c4_idx_fused_ag
                     ? reinterpret_cast<int32_t*>(c4_idx_packed_all + 4u * c4_idx_q_bytes)
                     : reinterpret_cast<int32_t*>(c4_idx_o_base);
+                const bool use_ded_c4_tk =
+                    use_dec_cqsp64 && (!dec_cqsp64_local_idx) &&
+                    (d_c4_local_topk_ != nullptr) && (d_c4_local_topk_n_ != nullptr);
+                if (use_ded_c4_tk && M_sp_q > c4_cand_sp_cap_) {
+                    if (err_out) *err_out = "c4_local_topk capacity exceeded";
+                    return false;
+                }
+                const bool c4_ded_local_topk_direct = use_ded_c4_tk && c4_idx_fused_ag;
                 int32_t* topk_sp_q   = dec_cqsp64_local_idx
                     ? d_topk_q
-                    : (c4_idx_fused_ag
-                           ? topk_ag_all
-                           : (topk_ag_all + static_cast<size_t>(R) * static_cast<size_t>(M_sp_q_stride) * kIndexTopK));
+                    : (c4_ded_local_topk_direct
+                           ? d_c4_local_topk_
+                           : (c4_idx_fused_ag
+                                  ? topk_ag_all
+                                  : (topk_ag_all + static_cast<size_t>(R) * static_cast<size_t>(M_sp_q_stride) * kIndexTopK)));
                 int32_t* topk_n_all  = c4_idx_fused_ag
-                    ? (topk_sp_q + static_cast<size_t>(M_sp_q_stride) * kIndexTopK)
+                    ? (topk_ag_all + static_cast<size_t>(M_sp_q_stride) * kIndexTopK)
                     : (topk_ag_all + static_cast<size_t>(4) * static_cast<size_t>(M_sp_q_stride) * kIndexTopK);
                 int32_t* topk_n_sp_q = dec_cqsp64_local_idx
                     ? d_topk_n_q
-                    : (c4_idx_fused_ag
-                           ? topk_n_all
-                           : (topk_n_all + static_cast<size_t>(R) * static_cast<size_t>(M_sp_q_stride)));
+                    : (c4_ded_local_topk_direct
+                           ? d_c4_local_topk_n_
+                           : (c4_idx_fused_ag
+                                  ? topk_n_all
+                                  : (topk_n_all + static_cast<size_t>(R) * static_cast<size_t>(M_sp_q_stride))));
                 const bool reuse_local_cand =
                     use_dec_cqsp64 && c4_local_cand_valid_ &&
                     (c4_local_cand_blk_ptr_ != nullptr) && (c4_local_cand_cnt_ptr_ != nullptr);
@@ -1104,9 +1328,29 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             !gather_rows(ccnt_sp_q, d_cand_cnt_q, 1)) return false;
                     }
                     if (use_dec_cqsp64) {
-                        // L36 (or any boundary source): topk_sp_q / topk_n_sp_q are still intact in d_o_local_ tail!
-                        c4_local_topk_ptr_       = topk_sp_q;
-                        c4_local_topk_n_ptr_     = topk_n_sp_q;
+                        // L36 (or any boundary source): retain rank R's local top-k across layers.
+                        // When DS41_PF_SCRATCH=1, d_o_local_ aliases Phase 4 MoE, so ensure retained
+                        // pointers live in dedicated persistent d_c4_local_topk_ / d_c4_local_topk_n_.
+                        int32_t* retained_tk  = topk_sp_q;
+                        int32_t* retained_tkn = topk_n_sp_q;
+                        if (use_ded_c4_tk && (retained_tk != d_c4_local_topk_ || retained_tkn != d_c4_local_topk_n_)) {
+                            if (M_sp_q > 0) {
+                                if (!check_cuda(cudaMemcpyAsync(
+                                        d_c4_local_topk_, topk_sp_q,
+                                        static_cast<size_t>(M_sp_q) * kIndexTopK * sizeof(int32_t),
+                                        cudaMemcpyDeviceToDevice, stream_), "c4_local_topk copy", err_out) ||
+                                    !check_cuda(cudaMemcpyAsync(
+                                        d_c4_local_topk_n_, topk_n_sp_q,
+                                        static_cast<size_t>(M_sp_q) * sizeof(int32_t),
+                                        cudaMemcpyDeviceToDevice, stream_), "c4_local_topk_n copy", err_out)) {
+                                    return false;
+                                }
+                            }
+                            retained_tk  = d_c4_local_topk_;
+                            retained_tkn = d_c4_local_topk_n_;
+                        }
+                        c4_local_topk_ptr_       = retained_tk;
+                        c4_local_topk_n_ptr_     = retained_tkn;
                         c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R);
                         c4_local_topk_m_sp_      = M_sp_q;
                         c4_local_topk_src_layer_ = layer_id;
@@ -1548,9 +1792,13 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             p15k_phys_topk_ptr_ = nullptr;
             p15k_phys_resolved_src_ = -1;
             if (use_longctx && !sp_active && M_q == M && M_q > 0 && M_q <= topk_phys_cap_ && d_topk_phys_ != nullptr) {
-                ds41::longctx::lctx_resolve_topk_phys_rows_kernel<<<M_q, 256, 0, stream_>>>(
+                const bool resolve_pdl =
+                    (!forward_is_prefill_) && (!force_prefill_kernels) &&
+                    ds41::decode_fused::decode_pdl_enabled(M);
+                ds41::longctx::launch_resolve_topk_phys_rows(
                     d_topk_q, d_topk_n_q, d_slot_q, kv_pool_.d_page_tables(), d_topk_phys_,
-                    M_q, src_idx, kv_pool_.max_pages_per_slot());
+                    M_q, src_idx, kv_pool_.max_pages_per_slot(), stream_,
+                    resolve_pdl);
                 topk_phys_resolved_src_ = src_idx;
             } else {
                 topk_phys_resolved_src_ = -1;
@@ -1729,6 +1977,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         }
         o_act_fp8_fused = true;
     } else if (use_lctx_flash_decode) {
+        // Strictly decode-only: gate on true decode (!forward_is_prefill_), total batch M <= 16,
+        // and non-prefill/non-SP so small prompts and multi-slice prefill tails stay untouched.
+        const bool flash_decode_pdl =
+            (!forward_is_prefill_) && (!force_prefill_kernels) && (!sp_active) && (M_q == M) &&
+            ds41::decode_fused::decode_pdl_enabled(M);
         if (env_batch_invariant_exact() > 0) {
             // Strict 0-ULP batch-invariant M=1..1024: USE_P_HI_LO=false, fixed num_splits=(ratio>0 ? 3 : 1),
             // sliced in <=384-row chunks (ZERO extra VRAM, 0/5120 & 0/32320 diffs across M=1..1024!).
@@ -1765,7 +2018,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     eff_inline_win_p0, kv_pool_.d_slot_swa_src(), 0,
                     allow_serial3_m16,
                     slice_can_commit ? kv_pool_.d_win_ring() : nullptr,
-                    slice_can_commit ? &ring_committed_in_attn : nullptr);
+                    slice_can_commit ? &ring_committed_in_attn : nullptr,
+                    flash_decode_pdl);
             }
         } else {
             const int32_t* phys_rows =
@@ -1789,7 +2043,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 eff_inline_win_p0, kv_pool_.d_slot_swa_src(), 0,
                 allow_serial3_m16,
                 can_fuse_ring_commit ? kv_pool_.d_win_ring() : nullptr,
-                can_fuse_ring_commit ? &ring_committed_in_attn : nullptr);
+                can_fuse_ring_commit ? &ring_committed_in_attn : nullptr,
+                flash_decode_pdl);
         }
         o_act_fp8_fused = true;
     } else if (use_cqsp_v2) {

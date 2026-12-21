@@ -1,4 +1,5 @@
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_gb10_affinity.hpp"
 
 #include <algorithm>
@@ -540,16 +541,20 @@ bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& c
 
     // Pass 11C: Allocate GPU-HBM `GpuRingDevState` mirror via `cudaMalloc` when CUDA runtime
     // is available so all multi-CTA ring kernels read ONLY GPU-L2-cached HBM (zero HOST_NUMA!).
+    // Fail closed if GPU device-state allocation/sync fails on a GPU-visible slab so no rank
+    // can silently advertise Direct-MR capability while lacking `dev_state_`.
 #if defined(__CUDACC__) || (defined(__linux__) && defined(DS41_RING_HAS_CUDART_H) && defined(DS41_USE_CUDART))
-    {
+    if (!cfg.allow_posix_fallback || slab_.backend != RingAllocBackend::POSIX_MEMALIGN) {
         GpuRingDevState* d_state = nullptr;
-        if (cudaMalloc(reinterpret_cast<void**>(&d_state), sizeof(GpuRingDevState)) == cudaSuccess &&
-            d_state != nullptr) {
-            dev_state_ = d_state;
-            if (!sync_dev_state()) {
-                (void)cudaFree(dev_state_);
-                dev_state_ = nullptr;
-            }
+        if (cudaMalloc(reinterpret_cast<void**>(&d_state), sizeof(GpuRingDevState)) != cudaSuccess ||
+            d_state == nullptr) {
+            release();
+            return false;
+        }
+        dev_state_ = d_state;
+        if (!sync_dev_state()) {
+            release();
+            return false;
         }
     }
 #endif
@@ -865,6 +870,10 @@ class GpuDirectRingProxy::RsagPool {
 
     void run(size_t i) noexcept {
         using Clock = std::chrono::steady_clock;
+        const bool wfet_on = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitProxy);
+        const uint64_t wfet_ticks = wfet_on ? ds41::arm64_wfet::wfet_ticks() : 0ull;
+        const uint64_t wfet_spin_ticks = wfet_on ? ds41::arm64_wfet::spin_ticks() : 0ull;
+        uint64_t last_active_ticks = wfet_on ? ds41::arm64_wfet::read_cntvct() : 0ull;
         auto idle_at = Clock::now() + std::chrono::nanoseconds(kGpuDirectRingEngineIdleSpinNs);
         Worker& worker = workers_[i];
         uint64_t seen = 0;
@@ -872,7 +881,22 @@ class GpuDirectRingProxy::RsagPool {
         for (;;) {
             uint64_t epoch = epoch_.load(std::memory_order_acquire);
             if (epoch == seen) {
-                if (--spins_left == 0) {
+                if (wfet_on &&
+                    (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
+                    if (Clock::now() >= idle_at) {
+                        std::unique_lock<std::mutex> lk(wake_mu_);
+                        parked_count_.fetch_add(1u, std::memory_order_seq_cst);
+                        wake_cv_.wait(lk, [&]() {
+                            epoch = epoch_.load(std::memory_order_seq_cst);
+                            return epoch != seen;
+                        });
+                        parked_count_.fetch_sub(1u, std::memory_order_seq_cst);
+                        lk.unlock();
+                    } else {
+                        ds41::arm64_wfet::park_eq_atomic_u64_ticks(&epoch_, seen, wfet_ticks);
+                        continue;
+                    }
+                } else if (--spins_left == 0) {
                     if (Clock::now() >= idle_at) {
                         std::unique_lock<std::mutex> lk(wake_mu_);
                         parked_count_.fetch_add(1u, std::memory_order_seq_cst);
@@ -899,6 +923,7 @@ class GpuDirectRingProxy::RsagPool {
             seen = epoch;
             spins_left = 256;
             idle_at = Clock::now() + std::chrono::nanoseconds(kGpuDirectRingEngineIdleSpinNs);
+            if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
         }
     }
 
@@ -1261,7 +1286,8 @@ bool GpuDirectRingProxy::reap_single_rail_cq(int pidx, uint32_t rail, uint64_t& 
         slot_pending_sends_[s]         -= 1u;
         total_pending_sends_           -= 1u;
         reaped_out                     += 1u;
-        if (slot_posting_complete_[s] && slot_pending_sends_[s] == 0u) {
+        if (slot_posting_complete_[s] && slot_pending_sends_[s] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&ctrl_->slots[s].send_done_seq, slot_pending_seq_[s]);
         }
     }
@@ -1595,7 +1621,8 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
         slot.last_wire_rounds   = 2u;
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         return kRingStatusOk;
@@ -1713,7 +1740,8 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
     slot.last_wire_rounds   = 3u;
     slot_posting_complete_[slot_idx] = true;
     if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-    if (slot_pending_sends_[slot_idx] == 0u) {
+    if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+        ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
         ring_host_store_release(&slot.send_done_seq, seq);
     }
     return kRingStatusOk;
@@ -1927,7 +1955,8 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
     slot.last_wire_rounds   = 3u;
     slot_posting_complete_[slot_idx] = true;
     if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-    if (slot_pending_sends_[slot_idx] == 0u) {
+    if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+        ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
         ring_host_store_release(&slot.send_done_seq, seq);
     }
     return kRingStatusOk;
@@ -2030,6 +2059,10 @@ void GpuDirectRingProxy::thread_main() {
     auto last_active_tp   = std::chrono::steady_clock::now();
     uint32_t empty_spins  = 0u;
     uint32_t reap_div     = 0u;
+    const bool wfet_on    = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitProxy);
+    const uint64_t wfet_ticks = wfet_on ? ds41::arm64_wfet::wfet_ticks() : 0ull;
+    const uint64_t wfet_spin_ticks = wfet_on ? ds41::arm64_wfet::spin_ticks() : 0ull;
+    uint64_t last_active_ticks = wfet_on ? ds41::arm64_wfet::read_cntvct() : 0ull;
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         // Check GPU doorbell FIRST before polling NIC send CQs so the critical
@@ -2052,7 +2085,9 @@ void GpuDirectRingProxy::thread_main() {
                 ring_host_or_release_u32(&ctrl_->fault, st);
                 ring_host_to_gpu_dma_fence();
                 ring_host_store_release(&slot.cpu_done_seq, expected_seq);
-                ring_host_store_release(&slot.send_done_seq, expected_seq);
+                // Do NOT publish send_done_seq on a failed operation: partial-post DMA
+                // (e.g. rail 0 posted before rail 1 failed) may still be reading slot.tx_buf;
+                // GPU send-credit waiters unblock fail-closed via ctrl_->fault != 0!
             } else if (!direct_peer_flag_done) {
                 // Legacy / fallback path: ensure all RDMA/CPU writes into slot buffers are
                 // visible to GB10 GPU BEFORE releasing cpu_done_seq!
@@ -2069,6 +2104,7 @@ void GpuDirectRingProxy::thread_main() {
             empty_spins = 0u;
             reap_div = 0u;
             last_active_tp = std::chrono::steady_clock::now();
+            if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
             continue;
         }
 
@@ -2079,6 +2115,30 @@ void GpuDirectRingProxy::thread_main() {
             if (slot_pending_sends_[slot_idx] > 0u || ((++reap_div & 3u) == 0u)) {
                 (void)reap_direct_send_cqes();
             }
+        }
+
+        // Opt-in ARM64 FEAT_WFxT cool-wait after hot-burst spin grace (only when all
+        // Direct-MR sends have retired so pending send CQEs are never delayed): arm LDAXR
+        // on slot.gpu_ready_seq so GPU NVLink-C2C stores wake the core in hardware.
+        if (wfet_on && total_pending_sends_ == 0u &&
+            (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t idle_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_active_tp).count()
+            );
+            if (idle_ns >= cfg_.idle_spin_ns) {
+                idle_sleep_count_.fetch_add(1u, std::memory_order_relaxed);
+                const uint32_t sleep_us = (cfg_.idle_sleep_us > 0u && idle_ns >= 2000000000ull)
+                    ? std::max<uint32_t>(cfg_.idle_sleep_us, 1000u)
+                    : cfg_.idle_sleep_us;
+                std::unique_lock<std::mutex> lk(wake_mtx_);
+                wake_cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
+                    return stop_requested_.load(std::memory_order_acquire);
+                });
+                continue;
+            }
+            ds41::arm64_wfet::park_eq_u64_ticks(&slot.gpu_ready_seq, ready_seq, wfet_ticks);
+            continue;
         }
 
         // Active low-latency spin while busy (or while Direct-MR Send CQEs are still draining!);
@@ -2550,7 +2610,8 @@ uint32_t GpuDirectRingProxy::run_prefill_rs_f32_to_bf16(
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         direct_peer_flag_out = true;
@@ -2768,7 +2829,8 @@ uint32_t GpuDirectRingProxy::run_alltoall_fp8_1hop(
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         direct_peer_flag_out = true;
@@ -3099,7 +3161,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_low_m_waves(
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         slot.last_wire_rounds = 1u;
@@ -3323,7 +3386,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         slot.last_wire_rounds = 2u;
@@ -3593,7 +3657,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_posting_complete_[slot_idx] && slot_pending_sends_[slot_idx] == 0u &&
+            ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ring_host_store_release(&slot.send_done_seq, seq);
         }
         slot.last_wire_rounds = 2u;

@@ -19,12 +19,15 @@ constexpr size_t cap = std::min(ring::kRingSlotRxBytes, ring::kRingSlotTxBytes /
 
 // Replay the actual enqueue helper with separate descriptor and physical
 // slot ownership. The initial sequence need not be aligned to descriptor 0.
-static void schedule(const dual::Plan& p) {
+static void schedule(const dual::Plan& p, size_t pairwise_min_bytes, bool expect_lag1) {
+    assert(dual::p24a_lag1_allowed(p, pairwise_min_bytes) == expect_lag1);
     uint64_t seq = 19;
     uint64_t desc[3]{}, rx[3]{};
+    int saw_lag1 = 0;
+    int max_inflight = 0;
     for (int layer = 0; layer < 80; ++layer) {
         const auto start = seq;
-        int produced = 0, reduced = 0;
+        int produced = 0, reduced = 0, inflight = 0;
         auto reserve = [&](int i, int offset) {
             assert(seq + offset == start + i + 1);
             assert(!desc[i % 3] && !rx[ring::ring_slot_index(seq + offset, 7)]);
@@ -44,24 +47,58 @@ static void schedule(const dual::Plan& p) {
             auto& slot = rx[ring::ring_slot_index(seq, 7)];
             assert(!slot);
             slot = seq;
+            ++inflight;
+            if (inflight > max_inflight) max_inflight = inflight;
             return true;
         };
         auto reduce = [&](int i, int lag) {
             assert(i == reduced && seq - lag == start + i + 1);
+            if (lag > 0) ++saw_lag1;
             auto& slot = rx[ring::ring_slot_index(seq - lag, 7)];
             assert(slot == seq - lag);
             slot = 0;
+            --inflight;
             ++reduced;
             return true;
         };
-        assert(dual::run_p24a(p, reserve, produce, signal, reduce));
-        assert(reduced == p.transfers() && produced == reduced);
+        assert(dual::run_p24a(p, reserve, produce, signal, reduce, pairwise_min_bytes));
+        assert(reduced == p.transfers() && produced == reduced && inflight == 0);
         seq += 7;
     }
+    assert(expect_lag1 ? (saw_lag1 == 80 * p.bands && max_inflight == 2)
+                       : (saw_lag1 == 0 && max_inflight == 1));
     for (int fail = 0; fail < 7 * p.bands; ++fail) {
         int n = 0;
         auto op = [&](int, int = 0) { return n++ != fail; };
-        assert(!dual::run_p24a(p, op, op, op, op) && n == fail + 1);
+        assert(!dual::run_p24a(p, op, op, op, op, pairwise_min_bytes) && n == fail + 1);
+    }
+}
+
+static void schedule(const dual::Plan& p) {
+    // Default (omitted pairwise_min_bytes) must fail closed to serial lag=0.
+    {
+        uint64_t seq = 19;
+        int saw_lag1 = 0, inflight = 0, max_inflight = 0;
+        auto reserve = [&](int, int) { return true; };
+        auto produce = [&](int) { return true; };
+        auto signal = [&](int) { ++seq; if (++inflight > max_inflight) max_inflight = inflight; return true; };
+        auto reduce = [&](int, int lag) { if (lag > 0) ++saw_lag1; --inflight; return true; };
+        assert(dual::run_p24a(p, reserve, produce, signal, reduce));
+        assert(saw_lag1 == 0 && max_inflight == 1 && inflight == 0);
+    }
+    const size_t min_q = std::min(p.a.q_bytes, p.b.q_bytes);
+    schedule(p, ring::kGpuDirectRingPairwiseMinBytes, min_q > ring::kGpuDirectRingPairwiseMinBytes);
+    // Exact boundary: min(a, b) == threshold disables lag-1; threshold - 1 enables lag-1.
+    schedule(p, min_q, false);
+    if (min_q > 0u) schedule(p, min_q - 1u, true);
+    // Raised threshold (e.g. DS41_ROCE_PAIRWISE_MIN_BYTES=8 MiB) gates strictly on min_q > 8 MiB.
+    schedule(p, 8u << 20, min_q > (8u << 20));
+    schedule(p, min_q + (1u << 20), false);
+    // Asymmetric halves: if only one half exceeds threshold, lag-1 stays disabled.
+    if (p.a.q_bytes != p.b.q_bytes) {
+        const size_t max_q = std::max(p.a.q_bytes, p.b.q_bytes);
+        schedule(p, min_q, false);
+        assert(max_q > min_q);
     }
 }
 
@@ -132,6 +169,8 @@ int main() {
     assert(pin.active && pin.win_bytes == (16u << 20) && pin.pin_bytes == (13u << 20));
     assert(dual::plan_p24a(9344, 7040, 5u << 20).bands == 10);
     assert(dual::plan_p24a(9344, 7040, 4u << 20).bands == 20);
+    layout(131, 73, 1);
+    layout(2048, 2048, 1);
     for (int bands : {5, 10, 20}) {
         layout(131, 73, bands);
         layout(9344, 7040, bands);

@@ -242,16 +242,18 @@ inline cudaError_t launch_p24a_dual_mb(
     const int32_t* tile_moff, const int32_t* num_tiles, const float* shared,
     float* scratch, uint32_t* tickets, float* local, uint32_t* counters,
     const ds41::comm::GpuRingDevState* ring, bool discard, cudaStream_t stream,
-    bool force_cyclic = false // GPU benchmark control for the width-only comparison
+    bool force_cyclic = false, // GPU benchmark control for the width-only comparison
+    const int32_t* ends = nullptr, int tok_sub = 0, int m_est_override = 0
 ) {
     if (!p.valid || !p.native_p24a || i < 0 || i >= p.transfers() || p.is_b(i) || !ring)
         return cudaErrorInvalidValue;
     const int col = p.band(i) * p.a.band_cols;
-    auto launch = [&](auto tag, auto single) {
+    const bool range_slice = (ends != nullptr) || (tok_sub != 0);
+    auto launch = [&](auto tag, auto single, auto sliced) {
         constexpr bool one = decltype(single)::value;
         const int grids = one ? p.grids_per_pair() : 1;
         for (int j = 0; j < grids; ++j) {
-            rt_prefill_moe_w2_p24a_kernel<decltype(tag)::value, false, true, one>
+            rt_prefill_moe_w2_p24a_kernel<decltype(tag)::value, false, true, one, P24aRawTx, false, false, decltype(sliced)::value>
                 <<<blocks, 512, 65536, stream>>>(
                     input.fp8, input.scale, input.tokens, input.slots,
                     starts, active, tile_ei, tile_moff, num_tiles,
@@ -259,16 +261,19 @@ inline cudaError_t launch_p24a_dual_mb(
                     shared, scratch, tickets, local + p.local_offset(i), counters + p.band(i) * grids + j,
                     kHiddenSize, col / 256 + j, one ? 1 : p.a.tiles_per_band, p.a.band_cols, col, false,
                     p.a_cols / 256, ring, i, p.a.q_rows, ma, 0, p.b.q_rows,
-                    nullptr, 0, 0, -1, 0, nullptr, nullptr, nullptr, nullptr, 0,
+                    ends, tok_sub, m_est_override, -1, 0, nullptr, nullptr, nullptr, nullptr, 0,
                     p.local_offset(i + 1) - p.local_offset(i));
             const auto err = cudaGetLastError();
             if (err != cudaSuccess) return err;
         }
         return cudaSuccess;
     };
+    auto dispatch_slice = [&](auto tag, auto single) {
+        return range_slice ? launch(tag, single, std::true_type{}) : launch(tag, single, std::false_type{});
+    };
     auto dispatch = [&](auto tag) {
         return p.independent_sweeps() && !force_cyclic
-            ? launch(tag, std::true_type{}) : launch(tag, std::false_type{});
+            ? dispatch_slice(tag, std::true_type{}) : dispatch_slice(tag, std::false_type{});
     };
     return discard ? dispatch(std::true_type{}) : dispatch(std::false_type{});
 }

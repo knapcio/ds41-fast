@@ -248,12 +248,47 @@ pub fn image_order(messages: &[ChatMessage]) -> Vec<usize> {
     out
 }
 
+/// Returns `true` when `text` is blank or consists strictly of one or more balanced
+/// `<system-reminder>...</system-reminder>` blocks separated by whitespace.
+///
+/// Fails closed (returns `false`) on any non-whitespace text outside reminder tags,
+/// unclosed tags, or nested `<system-reminder>` tags.
+fn is_system_reminder_only(text: &str) -> bool {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix(OPEN) else {
+            return false;
+        };
+        let Some(close_idx) = after_open.find(CLOSE) else {
+            return false;
+        };
+        if after_open[..close_idx].contains(OPEN) {
+            return false;
+        }
+        rest = after_open[close_idx + CLOSE.len()..].trim_start();
+    }
+    true
+}
+
 /// Last message that starts a user turn. A mid-conversation system message does; a user message
-/// without text or images (only tool results) does not.
+/// without real user text or top-level images (only tool results, optionally accompanied by
+/// `<system-reminder>...</system-reminder>` blocks) does not.
 fn last_user_index(messages: &[ChatMessage]) -> Option<usize> {
     messages.iter().enumerate().rposition(|(i, m)| match m.role.as_str() {
         "system" => i > 0,
-        "user" => m.blocks.is_empty() || m.blocks.iter().any(|b| matches!(b, ContentBlock::Text(_) | ContentBlock::Image(_))),
+        "user" => {
+            if m.blocks.is_empty() {
+                return true;
+            }
+            let has_tool_result = m.blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+            m.blocks.iter().any(|b| match b {
+                ContentBlock::Image(_) => true,
+                ContentBlock::Text(t) => !(has_tool_result && !t.trim().is_empty() && is_system_reminder_only(t)),
+                _ => false,
+            })
+        }
         _ => false,
     })
 }
@@ -262,9 +297,13 @@ fn last_user_index(messages: &[ChatMessage]) -> Option<usize> {
 /// same control-token boundaries. Reasoning of earlier turns is dropped unless the conversation
 /// declares tools.
 ///
-/// One addition: the official encoder ends a conversation that stops at an assistant message, a
-/// reminder or the leading system message without a generation header. The header is appended here,
-/// because the server always generates a new turn.
+/// Intentional additions for serving compatibility:
+/// - The official encoder ends a conversation that stops at an assistant message, a reminder, or
+///   the leading system message without a generation header. The header is appended here because
+///   the server always generates a new turn.
+/// - A `user` message containing tool results whose accompanying text blocks are exclusively
+///   balanced `<system-reminder>...</system-reminder>` blocks (as injected by Claude Code) does
+///   not advance `last_user_index`, preserving active tool-loop reasoning and KV prefix continuity.
 ///
 /// `messages` must have gone through [`normalize_messages`].
 pub fn encode_normalized(
@@ -431,4 +470,144 @@ pub fn encode_messages_1214(
     reasoning_effort: u32,
 ) -> Result<EncodedPrompt, String> {
     encode_normalized(&normalize_messages(messages.to_vec()), thinking_mode, reasoning_effort)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_reminder_only_parser_edge_cases() {
+        // Positive cases: blank / whitespace and one or more balanced reminder blocks.
+        assert!(is_system_reminder_only(""));
+        assert!(is_system_reminder_only("   \n\t\r\n  "));
+        assert!(is_system_reminder_only("<system-reminder>Keep going.</system-reminder>"));
+        assert!(is_system_reminder_only("  <system-reminder>\nŁódź — 天気\n</system-reminder>  "));
+        assert!(is_system_reminder_only(
+            "<system-reminder>First</system-reminder>\n\n<system-reminder>Second</system-reminder>"
+        ));
+        assert!(is_system_reminder_only("<system-reminder></system-reminder>"));
+
+        // Negative cases (fail closed): real user text, sandwiched text, unclosed/nested/malformed tags.
+        assert!(!is_system_reminder_only("What does it return?"));
+        assert!(!is_system_reminder_only("Leading <system-reminder>x</system-reminder>"));
+        assert!(!is_system_reminder_only("<system-reminder>x</system-reminder> trailing"));
+        assert!(!is_system_reminder_only(
+            "<system-reminder>a</system-reminder>\nReal question\n<system-reminder>b</system-reminder>"
+        ));
+        assert!(!is_system_reminder_only("<system-reminder>unclosed"));
+        assert!(!is_system_reminder_only("</system-reminder>"));
+        assert!(!is_system_reminder_only("</system-reminder><system-reminder>x</system-reminder>"));
+        assert!(!is_system_reminder_only(
+            "<system-reminder>outer <system-reminder>inner</system-reminder>"
+        ));
+        assert!(!is_system_reminder_only(
+            "<system-reminder>outer <system-reminder>inner</system-reminder> tail</system-reminder>"
+        ));
+        assert!(!is_system_reminder_only("<SYSTEM-REMINDER>uppercase</SYSTEM-REMINDER>"));
+        assert!(!is_system_reminder_only("<system-reminder id=\"1\">attr</system-reminder>"));
+    }
+
+    #[test]
+    fn last_user_index_ignores_tool_result_reminder_continuations_only() {
+        let user_msg = |blocks: Vec<ContentBlock>| ChatMessage {
+            role: "user".to_string(),
+            blocks,
+            ..Default::default()
+        };
+        let asst_msg = || ChatMessage {
+            role: "assistant".to_string(),
+            reasoning: Some("plan".to_string()),
+            ..Default::default()
+        };
+        let tr = || ContentBlock::ToolResult {
+            id: "c1".to_string(),
+            blocks: vec![ContentBlock::Text("ok".to_string())],
+        };
+
+        // Tool result + trailing reminder(s) does not advance past index 0.
+        let msgs = vec![
+            user_msg(vec![ContentBlock::Text("start".to_string())]),
+            asst_msg(),
+            user_msg(vec![
+                tr(),
+                ContentBlock::Text("<system-reminder>Keep going.</system-reminder>".to_string()),
+            ]),
+        ];
+        assert_eq!(last_user_index(&msgs), Some(0));
+
+        // Blank or whitespace-only user text after tool_result DOES start a new user turn.
+        let blank_after_tool = vec![
+            user_msg(vec![ContentBlock::Text("start".to_string())]),
+            asst_msg(),
+            user_msg(vec![tr(), ContentBlock::Text("".to_string())]),
+        ];
+        assert_eq!(last_user_index(&blank_after_tool), Some(2));
+        let ws_after_tool = vec![
+            user_msg(vec![ContentBlock::Text("start".to_string())]),
+            asst_msg(),
+            user_msg(vec![
+                tr(),
+                ContentBlock::Text("  \n".to_string()),
+                ContentBlock::Text("<system-reminder>Keep going.</system-reminder>".to_string()),
+            ]),
+        ];
+        assert_eq!(last_user_index(&ws_after_tool), Some(2));
+
+        // Image nested inside tool_result + trailing reminder does not advance past index 0.
+        let nested_img = vec![
+            user_msg(vec![ContentBlock::Text("start".to_string())]),
+            asst_msg(),
+            user_msg(vec![
+                ContentBlock::ToolResult {
+                    id: "c1".to_string(),
+                    blocks: vec![ContentBlock::Image(0)],
+                },
+                ContentBlock::Text("<system-reminder>Look closely.</system-reminder>".to_string()),
+            ]),
+        ];
+        assert_eq!(last_user_index(&nested_img), Some(0));
+
+        // Top-level user image alongside tool_result DOES start a new user turn.
+        let top_img = vec![
+            user_msg(vec![ContentBlock::Text("start".to_string())]),
+            asst_msg(),
+            user_msg(vec![
+                tr(),
+                ContentBlock::Image(0),
+                ContentBlock::Text("<system-reminder>note</system-reminder>".to_string()),
+            ]),
+        ];
+        assert_eq!(last_user_index(&top_img), Some(2));
+
+        // Real user text alongside tool_result + reminder DOES start a new user turn.
+        let real_followup = vec![
+            user_msg(vec![ContentBlock::Text("start".to_string())]),
+            asst_msg(),
+            user_msg(vec![
+                tr(),
+                ContentBlock::Text("<system-reminder>note</system-reminder>".to_string()),
+                ContentBlock::Text("Now summarize.".to_string()),
+            ]),
+        ];
+        assert_eq!(last_user_index(&real_followup), Some(2));
+
+        // Standalone user message containing only <system-reminder> (no tool_result) DOES start a turn.
+        let standalone_reminder = vec![
+            user_msg(vec![ContentBlock::Text("start".to_string())]),
+            asst_msg(),
+            user_msg(vec![ContentBlock::Text(
+                "<system-reminder>standalone</system-reminder>".to_string(),
+            )]),
+        ];
+        assert_eq!(last_user_index(&standalone_reminder), Some(2));
+
+        // Empty user message (no tool_result) DOES start a turn.
+        let empty_user = vec![
+            user_msg(vec![ContentBlock::Text("start".to_string())]),
+            asst_msg(),
+            user_msg(Vec::new()),
+        ];
+        assert_eq!(last_user_index(&empty_user), Some(2));
+    }
 }

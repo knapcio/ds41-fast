@@ -4,25 +4,26 @@
 
 There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs.
 
-Version **v0.8.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.9.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## ✨ What you get
 
-- **Fast single stream:** 94.4&nbsp;tok/s on `speedbench` with thinking on, 117&nbsp;ms to the first token
+- **Fast single stream:** 100.1&nbsp;tok/s on `speedbench` with thinking on, 121&nbsp;ms to the first token
 - **Many users at once:** 349.6&nbsp;tok/s in total across 16 streams, 564.7&nbsp;tok/s across 64
-- **Fast prompt reading:** 15,733&nbsp;tok/s on a cold 64K prompt (synthetic text, see [sparkDash](#sparkdash))
+- **Fast prompt reading:** 17,514&nbsp;tok/s on a cold 64K prompt (synthetic text, see [sparkDash](#sparkdash))
 - **Prefix caching:** follow-up turns and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
 - **Long context:** up to 1M tokens per request, 64 request slots
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
 
-Everything above is on by default. There is nothing to tune first.
+Every feature above is on by default. There is nothing to tune first. The single-stream and prefill figures use the optional fast build and flags; see [Performance](#-performance).
 
 | Optional | How | What it does |
 | :--- | :--- | :--- |
 | [Vision](docs/vision.md) | `--vision` | PNG and JPEG input |
 | [GLP steering](docs/glp.md) | `--glp FILE`, `--glp-alpha A` | Steers the model with a vector file you supply. This changes the output by design |
 | [Switchless ring](docs/switchless-ring.md) | Build with `SPARKNET_DIR=...` | Runs four Sparks without a switch. The default build needs a 200G RoCE switch |
+| Fast build and flags | [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192), opt-in flags in [tuning](docs/tuning.md) | Faster decode and prefill kernels. All off by default |
 | Cache off | `DS41_PREFIX_PARK=0` inside `DS41_ENV` in `cluster.conf` | Use it for multi-tenant serving, because cached state is shared across requests, and for cold-prefill benchmarks |
 
 All other settings are in the [tuning reference](docs/tuning.md).
@@ -31,21 +32,23 @@ All other settings are in the [tuning reference](docs/tuning.md).
 
 Measured on four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and no GLP vector. Prefix caching is off, so every prompt is cold, except in the prefix caching table. The [changelog](CHANGELOG.md#documentation) lists the build behind each table.
 
+The `speedbench` quick and `sparkDash` prefill tables were measured with the optional CUDA 13.5.79 build (runtime `libcublasLt` pinned to 13.1.1.3) and these opt-in flags: `DS41_C1_MOE_PDL_REDASYNC=1`, `DS41_DSPARK_MOE_M3_PDL=1`, `DS41_PF_SCRATCH=1`, `DS41_PREFILL_SWA_BOUNDARY_AG=1`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3=1`. The other tables used the default build and settings.
+
 ### speedbench
 
 Single stream, [`speedbench`](https://github.com/knapcio/speedbench) quick mode: 30 prompts × 3 seeds, `T=1.0`, thinking on.
 
 | Category | Decode |
 | :--- | ---: |
-| **All (geomean)** | **94.4&nbsp;tok/s** |
-| Agentic | 113.3&nbsp;tok/s |
-| Code | 104.3&nbsp;tok/s |
-| Structured | 103.9&nbsp;tok/s |
-| Long context | 92.0&nbsp;tok/s |
-| Multilingual | 83.0&nbsp;tok/s |
-| Prose | 82.4&nbsp;tok/s |
+| **All (geomean)** | **100.1&nbsp;tok/s** |
+| Agentic | 120.4&nbsp;tok/s |
+| Code | 111.3&nbsp;tok/s |
+| Structured | 111.2&nbsp;tok/s |
+| Long context | 98.5&nbsp;tok/s |
+| Multilingual | 85.2&nbsp;tok/s |
+| Prose | 87.5&nbsp;tok/s |
 
-Median time to first token: 117&nbsp;ms.
+Median time to first token: 121&nbsp;ms.
 
 Long prompts, `speedbench longctx`, geometric mean of 3 documents per size:
 
@@ -72,13 +75,13 @@ Cold prefill of `sparkDash`'s synthetic, unique prompts. Real text uses the mode
 
 | Context | Prefill | TTFT |
 | :--- | ---: | ---: |
-| 4K | 9,913&nbsp;tok/s | 516&nbsp;ms |
-| 8K | 13,910&nbsp;tok/s | 691&nbsp;ms |
-| 16K | 14,913&nbsp;tok/s | 1.20&nbsp;s |
-| 32K | 15,370&nbsp;tok/s | 2.23&nbsp;s |
-| 64K | 15,733&nbsp;tok/s | 4.27&nbsp;s |
-| 128K | 15,725&nbsp;tok/s | 8.44&nbsp;s |
-| 256K | 15,473&nbsp;tok/s | 17.04&nbsp;s |
+| 4K | 12,703&nbsp;tok/s | 425&nbsp;ms |
+| 8K | 15,528&nbsp;tok/s | 630&nbsp;ms |
+| 16K | 16,076&nbsp;tok/s | 1.12&nbsp;s |
+| 32K | 17,185&nbsp;tok/s | 2.01&nbsp;s |
+| 64K | 17,514&nbsp;tok/s | 3.84&nbsp;s |
+| 128K | 17,534&nbsp;tok/s | 7.58&nbsp;s |
+| 256K | 17,201&nbsp;tok/s | 15.34&nbsp;s |
 
 ### Multi-turn prefix caching
 
@@ -116,7 +119,7 @@ Honest limits:
 | OS | NVIDIA DGX OS 7.5.0 (Ubuntu 24.04.3 LTS, ARM64) |
 | Kernel | `6.17.0-1032-nvidia` |
 | GPU driver | 595.91.07 |
-| CUDA Toolkit | 13.0.88 |
+| CUDA Toolkit | 13.0.88 (default); 13.5.79 as an [optional build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192) |
 | RDMA | rdma-core 50.0, ConnectX-7 200G RoCEv2 |
 | Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
 

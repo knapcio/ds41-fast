@@ -709,17 +709,16 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_dense_kernel
     }
     __syncthreads();
 
-    uint32_t phase[STAGES];
-    #pragma unroll
-    for (int s = 0; s < STAGES; ++s) phase[s] = 0u;
+    static_assert(STAGES >= 2 && STAGES <= 32, "STAGES must fit in uint32_t phase_mask");
+    uint32_t phase_mask = 0u;
 
     int cur_st = 0;
     #pragma unroll 1
     for (int ks = 0; ks < k_steps; ++ks) {
-        const int issue_st = (cur_st + STAGES - 1) % STAGES;
+        const int issue_st = (cur_st == 0) ? (STAGES - 1) : (cur_st - 1);
         if (ks + STAGES - 1 < k_steps) issue_step(issue_st, ks + STAGES - 1);
-        tma_mbar_wait(&sm.mbar[cur_st], phase[cur_st]);
-        phase[cur_st] ^= 1u;
+        tma_mbar_wait(&sm.mbar[cur_st], (phase_mask >> cur_st) & 1u);
+        phase_mask ^= (1u << cur_st);
 
         uint32_t sfa_pk[M_SUB];
         #pragma unroll
@@ -796,6 +795,22 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_dense_kernel
                 const int gm = m_cta + r, gn_blk = n_cta + nb * 32;
                 if (gm < M && gn_blk < N) {
                     const uint2 v2 = *reinterpret_cast<const uint2*>(&sm.u.smC_bf[r][nb * 32 + q_sub * 4]);
+#if DS41_HAS_PTX92_DEQUANT
+                    const __nv_bfloat162 amax_b2 = __hmax2(
+                        __habs2(ds41::prim::u32_to_bf16x2(v2.x)),
+                        __habs2(ds41::prim::u32_to_bf16x2(v2.y)));
+                    const float2 af = __bfloat1622float2(amax_b2);
+                    float amax = fmaxf(af.x, af.y);
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+                    const uint8_t s = tma_ue8m0_from_amax_fp8(amax);
+                    const uint32_t inv_bf2 = ds41::prim::ue8m0_to_inv_bf16x2_u32(s);
+                    const uint32_t pk4 = ds41::prim::bf16x4_scale_to_fp8_e4m3x4_clamped(v2.x, v2.y, inv_bf2);
+                    ds41::prim::st_global_u32(
+                        C_fp8_out + static_cast<size_t>(gm) * c_row_stride + g_c_col_off + gn_blk + q_sub * 4,
+                        pk4);
+#else
                     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v2.x));
                     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v2.y));
                     float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
@@ -811,6 +826,7 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_dense_kernel
                     *reinterpret_cast<uint32_t*>(
                         C_fp8_out + static_cast<size_t>(gm) * c_row_stride + g_c_col_off + gn_blk + q_sub * 4) =
                         q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+#endif
                     if (q_sub == 0) {
                         C_sc_out[static_cast<size_t>(gm) * c_k_blocks + g_c_kb_off + (gn_blk >> 5)] = s;
                     }
@@ -1249,7 +1265,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
     if (total_k_steps > 0) issue_global_ks(0, 0);
     __syncthreads();
 
-    uint32_t phase[2] = {0u, 0u};
+    uint32_t phase_mask = 0u;
     int cur_st = 0;
     float d0[4][4], d1[4][4], d2[4][4], d3[4][4];
     float p2_0[4][4], p2_1[4][4], p2_2[4][4], p2_3[4][4];
@@ -1268,8 +1284,8 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
             const int gks = gks_base + lks;
             const int nxt_st = cur_st ^ 1;
             if (gks + 1 < total_k_steps) issue_global_ks(nxt_st, gks + 1);
-            tma_mbar_wait(&sm.mbar[cur_st], phase[cur_st]);
-            phase[cur_st] ^= 1u;
+            tma_mbar_wait(&sm.mbar[cur_st], (phase_mask >> cur_st) & 1u);
+            phase_mask ^= (1u << cur_st);
 
             uint32_t sfa_pk[4];
             #pragma unroll
@@ -1505,7 +1521,8 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
     }
     __syncthreads();
 
-    uint32_t phase[STAGES] = {0u, 0u};
+    static_assert(STAGES >= 2 && STAGES <= 32, "STAGES must fit in uint32_t phase_mask");
+    uint32_t phase_mask = 0u;
     int cur_st = 0;
 
     float s01_0[4][4], s01_1[4][4], s01_2[4][4], s01_3[4][4];
@@ -1521,8 +1538,8 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
         for (int ks = 0; ks < k_steps_slice; ++ks) {
             const int issue_st = cur_st ^ 1;
             if (next_sl < 4) { issue_sl(issue_st, next_sl, next_ks); advance_next(); }
-            tma_mbar_wait(&sm.mbar[cur_st], phase[cur_st]);
-            phase[cur_st] ^= 1u;
+            tma_mbar_wait(&sm.mbar[cur_st], (phase_mask >> cur_st) & 1u);
+            phase_mask ^= (1u << cur_st);
 
             uint32_t sfa_pk[4];
             #pragma unroll
@@ -1665,14 +1682,14 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_shared_w1w3_128x128_k128_s
     if (k_steps > 0) issue_step(0, 0);
     __syncthreads();
 
-    uint32_t phase[2] = {0u, 0u};
+    uint32_t phase_mask = 0u;
     int cur_st = 0;
     #pragma unroll 1
     for (int ks = 0; ks < k_steps; ++ks) {
         const int nxt_st = cur_st ^ 1;
         if (ks + 1 < k_steps) issue_step(nxt_st, ks + 1);
-        tma_mbar_wait(&sm.mbar[cur_st], phase[cur_st]);
-        phase[cur_st] ^= 1u;
+        tma_mbar_wait(&sm.mbar[cur_st], (phase_mask >> cur_st) & 1u);
+        phase_mask ^= (1u << cur_st);
 
         uint32_t sfa_pk[4];
         #pragma unroll
@@ -1713,9 +1730,9 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_shared_w1w3_128x128_k128_s
         const float inv_s = tma_ue8m0_to_inv_float(s_u8);
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
-            const uint16_t pk = static_cast<uint16_t>(tma_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, h[ni * 2 + 0] * inv_s))))
-                              | (static_cast<uint16_t>(tma_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, h[ni * 2 + 1] * inv_s)))) << 8);
-            *reinterpret_cast<uint16_t*>(&sm.u.smOut[lr][wn + ni * 8 + t * 2]) = pk;
+            const uint16_t pk = ds41::prim::float2_to_fp8_e4m3x2_clamped(
+                h[ni * 2 + 0] * inv_s, h[ni * 2 + 1] * inv_s);
+            std::memcpy(&sm.u.smOut[lr][wn + ni * 8 + t * 2], &pk, sizeof(pk));
         }
         if (t == 0 && gm < M && gn_blk < N) {
             out_scale[static_cast<size_t>(gm) * n_blocks + (gn_blk >> 5)] = s_u8;
@@ -1873,17 +1890,16 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_wq_a_wkv_ker
     }
     __syncthreads();
 
-    uint32_t phase[STAGES];
-    #pragma unroll
-    for (int s = 0; s < STAGES; ++s) phase[s] = 0u;
+    static_assert(STAGES >= 2 && STAGES <= 32, "STAGES must fit in uint32_t phase_mask");
+    uint32_t phase_mask = 0u;
 
     int cur_st = 0;
     #pragma unroll 1
     for (int ks = 0; ks < k_steps; ++ks) {
-        const int issue_st = (cur_st + STAGES - 1) % STAGES;
+        const int issue_st = (cur_st == 0) ? (STAGES - 1) : (cur_st - 1);
         if (ks + STAGES - 1 < k_steps) issue_step(issue_st, ks + STAGES - 1);
-        tma_mbar_wait(&sm.mbar[cur_st], phase[cur_st]);
-        phase[cur_st] ^= 1u;
+        tma_mbar_wait(&sm.mbar[cur_st], (phase_mask >> cur_st) & 1u);
+        phase_mask ^= (1u << cur_st);
 
         uint32_t sfa_pk[M_SUB];
         #pragma unroll
