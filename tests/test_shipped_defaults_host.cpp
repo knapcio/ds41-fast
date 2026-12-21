@@ -194,7 +194,7 @@ std::vector<Row> table() {
         {"DS41_MULTISLOT_SYNC_OPT", "0", kOptIn, [] { return b(ds41::multislot_sync::env_multislot_sync_opt()); }},
         {"DS41_DSPARK_PROLOGUE_COMMIT_FIX", "0", kOptIn, [] { return b(ds41::multislot_sync::env_dspark_prologue_commit_fix()); }},
         {"DS41_C1_ADAPT_DEPTH", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().adapt_depth); }},
-        {"DS41_C1_ADAPT_MAX_K", "7", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
+        {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},
         {"DS41_C1_PLD_STOCHASTIC", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_stochastic); }},
         {"DS41_PREFILL_PAIRED_32K_W1W3", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_enabled()); }},

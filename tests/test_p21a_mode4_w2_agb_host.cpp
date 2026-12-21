@@ -27,8 +27,8 @@ static void test_h16_asymmetric_split() {
     {
         const auto s = compute_h16_asymmetric_split(16384, true, kMinPingPongChunkTokens, 0, k12MiB);
         assert(s.valid);
-        assert(s.a_tokens == 9344);
-        assert(s.b_tokens == 7040);
+        assert(s.a_tokens == 9216);
+        assert(s.b_tokens == 7168);
         assert(s.a_tokens + s.b_tokens == 16384);
         assert((s.a_tokens % 128) == 0);
         assert((s.b_tokens % 128) == 0);
@@ -243,9 +243,9 @@ static void test_mode4_selection_and_dag_invariants() {
         assert(sel.split.valid);
         assert(sel.budget.ram_floor_ok);
         if (M == 16384) {
-            assert(sel.split.a_tokens == 9344);
-            assert(sel.split.b_tokens == 7040);
-            assert(sel.budget.mb_tokens == 9344);
+            assert(sel.split.a_tokens == 9216);
+            assert(sel.split.b_tokens == 7168);
+            assert(sel.budget.mb_tokens == 9216);
         }
 
         const auto dag = build_pingpong_dag(cfg);

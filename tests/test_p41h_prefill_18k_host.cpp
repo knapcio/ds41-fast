@@ -61,7 +61,7 @@ static void dispatch() {
             assert(plan.valid && plan.num_bands == 5 && plan.sub_nt == 4 && plan.q_rows == 1028);
         } else if (m == 16384) {
             const int a = sel.split.a_tokens, b = sel.split.b_tokens;
-            assert(a == 9344 && b == 7040 && !want && w::should_use_ws_variant(m, -1));
+            assert(a == 9216 && b == 7168 && !want && w::should_use_ws_variant(m, -1));
             for (int rows : {a, b}) {
                 auto plan = prefill_p16b::plan_w2_direct_mr_bands(rows, kHiddenSize, 12u << 20);
                 assert(plan.valid && plan.sub_nt == 2 && plan.num_bands == 10);

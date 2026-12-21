@@ -41,7 +41,7 @@ static void pingpong_rows() {
         if (plan.selected_mode == PingPongMode::kSingleBatch || !plan.split.valid) return 0;
         return std::max(plan.split.a_tokens, plan.split.b_tokens);
     };
-    assert(rows() == 9344);
+    assert(rows() == 9216);
     cfg.h16_ma_tokens = 8960;
     assert(rows() == 8960);
     cfg.h16_asym_split = false;

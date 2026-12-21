@@ -35,10 +35,10 @@ void clear_adapt_env() noexcept {
 
 void test_defaults_and_startup_digest() {
     clear_adapt_env();
-    // v0.11.0 shipped defaults: ADAPT_DEPTH=1, ADAPT_MAX_K=7, PLD=1, PLD_STOCHASTIC=1, SPEC_STATS=0.
+    // v0.11.1 shipped defaults: ADAPT_DEPTH=1, ADAPT_MAX_K=8 (M=9 gated), PLD=1, PLD_STOCHASTIC=1, SPEC_STATS=0.
     const C1AdaptConfig def = C1AdaptConfig::from_env();
     assert(def.adapt_depth);
-    assert(def.adapt_max_k == 7);
+    assert(def.adapt_max_k == 8);
     assert(def.pld_enabled);
     assert(def.pld_stochastic);
     assert(def.pld_min_match == 6);
@@ -90,7 +90,7 @@ void test_defaults_and_startup_digest() {
     assert(ds41::fold_c1_adapt_startup_agreement(base_dig, d_ad) != base_dig);
 
     // Changing any policy knob changes the digest.
-    setenv("DS41_C1_ADAPT_MAX_K", "8", 1);
+    setenv("DS41_C1_ADAPT_MAX_K", "7", 1);
     assert(C1AdaptConfig::from_env().digest_u64() != d_ad);
 
     clear_adapt_env();
@@ -238,15 +238,12 @@ void test_stage_a_escalation_fallback_cooldown_and_m9() {
     st.observe_neural_step(5, 3, 4, 31.77, 5, cfg);
     assert(st.select_neural_width(cfg, cost_default, 5, 8) == 5);
 
-    // Previous 5 drafts accepted -> promotes 5 -> 6
+    // Previous 5 drafts accepted -> promotes 5 -> 7 immediately (matching DS41_DRAFT_DYN responsiveness)
     st.observe_neural_step(5, 5, 6, 31.77, 5, cfg);
-    assert(st.select_neural_width(cfg, cost_default, 5, 8) == 6);
-
-    // Second consecutive >=5 with latest accepting 6 -> promotes 6 -> 7
-    st.observe_neural_step(6, 6, 7, 33.59, 5, cfg);
     assert(st.select_neural_width(cfg, cost_default, 5, 8) == 7);
 
-    // Two consecutive K7 full accepts with adapt_max_k=7 -> capped at 7
+    // Three consecutive K7 full accepts with adapt_max_k=7 -> capped at 7
+    st.observe_neural_step(7, 7, 8, 34.87, 5, cfg);
     st.observe_neural_step(7, 7, 8, 34.87, 5, cfg);
     st.observe_neural_step(7, 7, 8, 34.87, 5, cfg);
     assert(st.select_neural_width(cfg, cost_default, 5, 8) == 7);
@@ -271,17 +268,17 @@ void test_stage_a_escalation_fallback_cooldown_and_m9() {
     assert(st.select_neural_width(cfg, cost_fast_m9, 5, 8) == 5);
     assert(st.escalation_cooldown == 0);
 
-    // Second consecutive accept <= 2 triggers 8-step escalation cooldown!
+    // Second consecutive accept <= 2 triggers kCooldownSteps escalation cooldown!
     st.observe_neural_step(5, 1, 2, 31.77, 5, cfg);
     assert(st.escalation_cooldown == C1AdaptiveDepthState::kCooldownSteps);
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < C1AdaptiveDepthState::kCooldownSteps; ++i) {
         assert(st.select_neural_width(cfg, cost_fast_m9, 5, 8) == 5);
         st.observe_neural_step(5, 5, 6, 31.77, 5, cfg);
     }
-    // Cooldown expired: next 5/5 promotes cleanly to 6!
+    // Cooldown expired: next 5/5 promotes immediately to 7!
     assert(st.escalation_cooldown == 0);
     st.observe_neural_step(5, 5, 6, 31.77, 5, cfg);
-    assert(st.select_neural_width(cfg, cost_fast_m9, 5, 8) == 6);
+    assert(st.select_neural_width(cfg, cost_fast_m9, 5, 8) == 7);
 }
 
 void test_stage_b_verify_k_and_linear_k8() {

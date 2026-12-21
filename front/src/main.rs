@@ -1038,8 +1038,8 @@ fn parse_chat_messages_with_images(
         }
         let reasoning = if role == "assistant" {
             item.get("reasoning_content")
-                .or_else(|| item.get("reasoning"))
                 .and_then(JsonVal::as_str)
+                .or_else(|| item.get("reasoning").and_then(JsonVal::as_str))
                 .map(str::to_string)
                 .or_else(|| parse_assistant_thinking_blocks(item))
         } else {
