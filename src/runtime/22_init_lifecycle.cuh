@@ -1166,7 +1166,7 @@ bool Ds41Tp4Runtime::init(
         destroy();
         return false;
     }
-    // P0-6 + Run 130: Paired-32K always runs production Split W2 (Dual-MB W2 is killed by Run 130).
+    // Paired-32K always runs production Split W2; Dual-MB W2 is unsafe inside Paired-32K.
     // Register checked 64 KiB dynamic SMEM for staged P16B W2 fallback used by paired-32K.
     p32k_w2_smem_ready_ = false;
     if (ds41::paired_32k::env_paired_32k_enabled()) {

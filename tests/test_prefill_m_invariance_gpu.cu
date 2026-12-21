@@ -647,7 +647,7 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
             : ds41::runtime::ced_keep_tail_for_layer(20);
         const bool last_pair_handoff =
             (last_pair_end == last_pair_p) || ((last_pair_p - last_pair_end) < c1_win_tail);
-        // Run 130 directive: Paired-32K ALWAYS forces stock Split W2 (even if DS41_W2_P24A_DUAL_MB=1!).
+        // Paired-32K always forces stock Split W2 because Dual-MB W2 is unsafe here (even if DS41_W2_P24A_DUAL_MB=1).
         const ds41::paired_32k::W2Variant expect_w2 =
             !dmr_tx_on ? ds41::paired_32k::W2Variant::kStagedRs
             : (resw2_on ? ds41::paired_32k::W2Variant::kResW2

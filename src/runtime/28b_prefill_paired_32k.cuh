@@ -1281,7 +1281,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         }
 
         // ---- STAGE 3: Production Stock Split W2 Per Chunk (Chunk 0, then Chunk 1) ----
-        // Run 130 directive: NEVER invoke Dual-MB W2 (`run_p24a`) inside Paired 32K.
+        // Dual-MB W2 (`run_p24a`) is unsafe inside Paired-32K; always use production Split W2 here.
         // Restores full production Split W2 overlap: per-half StreamL2PolicyGuard, hoisted
         // shared_w2(A1), early TX credit reservation, and deferred A-reduction drain into B0!
         const bool h16_use_discard = env_prefill_opt_enabled() && env_prefill_discard_l2();
