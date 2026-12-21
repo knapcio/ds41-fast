@@ -76,14 +76,18 @@ $(BUILD)/test_pass5c_spec_and_park: tests/test_pass5c_spec_and_park.cpp include/
 
 $(BUILD)/test_tp_layout_host: tests/test_tp_layout_host.cpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
-test-host: $(BUILD)/test_tp_layout_host
+
+$(BUILD)/test_ring3_host: tests/test_ring3_host.cpp src/gpu_direct_ring.cpp include/ds41_ring3.hpp include/ds41_mesh3.hpp include/ds41_tp_layout.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/test_ring3_host.cpp src/gpu_direct_ring.cpp -o $@
+test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host
 
 # TP3 (world_size 3) host tests only; test-host runs them too.
 .PHONY: test-tp3
-test-tp3: $(BUILD)/test_tp_layout_host
+test-tp3: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host
 	./$(BUILD)/test_tp_layout_host
+	./$(BUILD)/test_ring3_host
 
-$(BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp | $(BUILD)
+$(BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_ring3.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp -o $@
 
 $(BUILD)/test_pass6a_direct_graph_host: tests/test_pass6a_direct_graph_host.cpp src/gpu_direct_ring.cpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_decode_graph.hpp include/ds41_spec.hpp include/ds41_fast.h include/ds41_rdma.hpp | $(BUILD)
@@ -640,6 +644,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p42f_shortlist_cdfp16_host
 	./$(BUILD)/test_conc_unify_host
 	./$(BUILD)/test_tp_layout_host
+	./$(BUILD)/test_ring3_host
 	./$(BUILD)/test_core
 	./$(BUILD)/test_pack
 	./$(BUILD)/test_engram_uring_host

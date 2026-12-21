@@ -1,0 +1,162 @@
+#pragma once
+
+// ============================================================================
+// ds41_mesh3.hpp: world_size 3 host-side mesh pieces used by ClusterMesh.
+//
+// Kept outside src/engine/*.cuh so they compile and run in host tests without CUDA.
+//
+//   1. Cabling. In a 3-node ring each peer is behind a different QSFP port:
+//        rank r port 0 <-> rank (r + 1) % 3 port 1
+//      Each port shows up as two RDMA devices (one per PCIe Gen5 x4 link), so a rank needs
+//      four devices, two per cable. TP4 behind a switch reaches every peer through one port.
+//   2. Two-sided collectives over the two peer links. Both links run at the same time; every
+//      call is one round.
+//
+// `LinkT` is DualRailRoceLink or a test double with the same wire-buffer methods.
+// ============================================================================
+
+#include "ds41_gpu_direct_ring.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace ds41::comm {
+
+struct Ring3Cable {
+    std::string rail0;
+    std::string rail1;
+    int         gid = 3; // one GID index per cable, used by both rails
+};
+
+struct Ring3Cabling {
+    Ring3Cable next{"rocep1s0f0", "roceP2p1s0f0", 3}; // port 0, to (rank + 1) % 3
+    Ring3Cable prev{"rocep1s0f1", "roceP2p1s0f1", 3}; // port 1, to (rank + 2) % 3
+};
+
+// Parses "next0:gid,next1:gid,prev0:gid,prev1:gid". Null or empty keeps the defaults above.
+// Anything else that is not exactly four distinct devices is an error: a TP4 two-device
+// string would silently send both peers through one cable.
+inline bool ring3_parse_verbs(const char* verbs, Ring3Cabling& out, std::string& err) {
+    out = Ring3Cabling{};
+    err.clear();
+    if (!verbs || verbs[0] == '\0') return true;
+    const std::string s(verbs);
+    std::string dev[4];
+    int gid[4] = {0, 0, 0, 0};
+    size_t pos = 0u;
+    for (int i = 0; i < 4; ++i) {
+        const size_t comma = s.find(',', pos);
+        if ((comma == std::string::npos) != (i == 3)) {
+            err = "world_size 3 needs exactly four <dev>:<gid> entries (next rail 0, next rail 1, prev rail 0, "
+                  "prev rail 1), got '" + s + "'";
+            return false;
+        }
+        const std::string item = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        pos = comma + 1u;
+        const size_t colon = item.find(':');
+        const std::string num = colon == std::string::npos ? std::string() : item.substr(colon + 1u);
+        const bool digits = !num.empty() && num.size() <= 3u && num.find_first_not_of("0123456789") == std::string::npos;
+        if (colon == 0u || !digits || std::atoi(num.c_str()) > 255) {
+            err = "bad verbs entry '" + item + "', expected <dev>:<gid>";
+            return false;
+        }
+        dev[i] = item.substr(0, colon);
+        gid[i] = std::atoi(num.c_str());
+        for (int j = 0; j < i; ++j) {
+            if (dev[j] == dev[i]) {
+                err = "verbs device '" + dev[i] + "' is listed twice";
+                return false;
+            }
+        }
+    }
+    if (gid[0] != gid[1] || gid[2] != gid[3]) {
+        err = "both rails of a cable must use the same GID index";
+        return false;
+    }
+    out.next = {dev[0], dev[1], gid[0]};
+    out.prev = {dev[2], dev[3], gid[2]};
+    return true;
+}
+
+inline const Ring3Cable& ring3_cable(const Ring3Cabling& c, int self, int peer) noexcept {
+    return ring_peer_index(self, peer, 3) == 0 ? c.next : c.prev;
+}
+
+// Exchanges `nbytes` already staged in both send buffers. A posted link is always waited for,
+// so a failure on one cable does not leave the other link mid-exchange.
+template <typename LinkT>
+bool ring3_exchange_both(LinkT& next, LinkT& prev, size_t nbytes, uint32_t seq) {
+    if (nbytes == 0u || nbytes > next.direct_wire_capacity_bytes() || nbytes > prev.direct_wire_capacity_bytes()) {
+        return false;
+    }
+    const bool p0 = next.post_exchange_full_duplex(nbytes, seq);
+    const bool p1 = p0 && prev.post_exchange_full_duplex(nbytes, seq);
+    const bool w0 = p0 && next.wait_exchange_full_duplex();
+    const bool w1 = p1 && prev.wait_exchange_full_duplex();
+    return w0 && w1;
+}
+
+// out_all[r * bytes] = rank r's local_in, on every rank.
+template <typename LinkT>
+bool ring3_host_allgather(
+    int rank, LinkT& next, LinkT& prev, const void* local_in, void* out_all, size_t bytes, uint32_t seq
+) {
+    if (bytes == 0u) return true;
+    if (bytes > next.direct_wire_capacity_bytes() || bytes > prev.direct_wire_capacity_bytes()) return false;
+    std::memcpy(next.direct_wire_send_ptr(), local_in, bytes);
+    std::memcpy(prev.direct_wire_send_ptr(), local_in, bytes);
+    if (!ring3_exchange_both(next, prev, bytes, seq)) return false;
+    auto* dst = static_cast<uint8_t*>(out_all);
+    // memmove: local_in may already be this rank's slice of out_all.
+    std::memmove(dst + static_cast<size_t>(rank) * bytes, local_in, bytes);
+    std::memcpy(dst + static_cast<size_t>((rank + 1) % 3) * bytes, next.direct_wire_recv_ptr(), bytes);
+    std::memcpy(dst + static_cast<size_t>((rank + 2) % 3) * bytes, prev.direct_wire_recv_ptr(), bytes);
+    return true;
+}
+
+// buf[i] = (r0[i] + r1[i]) + r2[i] on every rank. Uses one sequence number per chunk.
+template <typename LinkT>
+bool ring3_host_allreduce_f32(int rank, LinkT& next, LinkT& prev, float* buf, size_t n, uint32_t seq) {
+    const size_t cap =
+        std::min<size_t>(next.direct_wire_capacity_bytes(), prev.direct_wire_capacity_bytes()) / sizeof(float);
+    if (cap == 0u) return false;
+    for (size_t off = 0u; off < n; off += cap, ++seq) {
+        const size_t cnt = std::min(cap, n - off);
+        std::memcpy(next.direct_wire_send_ptr(), buf + off, cnt * sizeof(float));
+        std::memcpy(prev.direct_wire_send_ptr(), buf + off, cnt * sizeof(float));
+        if (!ring3_exchange_both(next, prev, cnt * sizeof(float), seq)) return false;
+        const float* r[3]{};
+        r[rank]           = reinterpret_cast<const float*>(next.direct_wire_send_ptr());
+        r[(rank + 1) % 3] = reinterpret_cast<const float*>(next.direct_wire_recv_ptr());
+        r[(rank + 2) % 3] = reinterpret_cast<const float*>(prev.direct_wire_recv_ptr());
+        for (size_t i = 0u; i < cnt; ++i) buf[off + i] = (r[0][i] + r[1][i]) + r[2][i];
+    }
+    return true;
+}
+
+// Best (score, then lowest token_id) candidate per row over the three ranks.
+template <typename LinkT, typename CandidateT>
+bool ring3_host_argmax(LinkT& next, LinkT& prev, CandidateT* cands, int rows, uint32_t seq) {
+    if (rows <= 0) return true;
+    const size_t bytes = static_cast<size_t>(rows) * sizeof(CandidateT);
+    if (bytes > next.direct_wire_capacity_bytes() || bytes > prev.direct_wire_capacity_bytes()) return false;
+    std::memcpy(next.direct_wire_send_ptr(), cands, bytes);
+    std::memcpy(prev.direct_wire_send_ptr(), cands, bytes);
+    if (!ring3_exchange_both(next, prev, bytes, seq)) return false;
+    for (const uint8_t* wire : {static_cast<const uint8_t*>(next.direct_wire_recv_ptr()),
+                                static_cast<const uint8_t*>(prev.direct_wire_recv_ptr())}) {
+        const auto* rem = reinterpret_cast<const CandidateT*>(wire);
+        for (int m = 0; m < rows; ++m) {
+            if (rem[m].score > cands[m].score ||
+                (rem[m].score == cands[m].score && rem[m].token_id < cands[m].token_id)) {
+                cands[m] = rem[m];
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace ds41::comm

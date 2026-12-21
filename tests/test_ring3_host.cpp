@@ -1,0 +1,645 @@
+// Host tests for the world_size 3 ring (ds41_ring3.hpp + GpuDirectRingProxy) and the
+// host-side mesh helpers (ds41_mesh3.hpp).
+//
+// Three proxies run against each other over two transports:
+//   two-sided  RdmaDirect4MeshT::exchange_round over in-process pair channels
+//   direct     RdmaDirect4MeshT Direct-MR writes into the peers' slabs
+// Every result is compared with a reference computed from the inputs, not with another rank.
+
+#include "ds41_mesh3.hpp"
+#include "ds41_ring3.hpp"
+#include "ds41_tp_layout.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+using namespace ds41::comm;
+
+namespace {
+
+#define CHECK(cond, ...)                                                    \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL [%s:%d] %s: ", __FILE__, __LINE__, #cond); \
+            std::fprintf(stderr, __VA_ARGS__);                              \
+            std::fprintf(stderr, "\n");                                     \
+            std::exit(1);                                                   \
+        }                                                                   \
+    } while (0)
+
+uint32_t bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+uint64_t mix(uint64_t seed, int rank, size_t i) {
+    uint64_t x = seed * 0x9E3779B97F4A7C15ull ^ (uint64_t(rank) + 1) * 0xBF58476D1CE4E5B9ull ^
+                 (uint64_t(i) + 1) * 0x94D049BB133111EBull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+// Wide exponent range, so a different summation order changes the result often.
+float value(uint64_t seed, int rank, size_t i) {
+    const uint64_t x = mix(seed, rank, i);
+    if (i % 17 == 0) return (x & 1u) ? -0.0f : 0.0f;
+    const float m = 1.0f + float(x & 0x7FFFFFu) / 8388608.0f;
+    return std::ldexp((x >> 40) & 1u ? -m : m, int((x >> 48) % 25) - 12);
+}
+
+uint8_t byte_value(uint64_t seed, int src, int dst, size_t i) { return uint8_t(mix(seed, src * 4 + dst, i) >> 24); }
+
+float ref_sum(uint64_t seed, size_t i) {
+    const float s01 = value(seed, 0, i) + value(seed, 1, i);
+    return s01 + value(seed, 2, i);
+}
+
+struct DirectFabric {
+    struct Rank {
+        GpuDirectRingControl* ctrl = nullptr;
+        std::mutex mtx;
+        std::deque<uint64_t> cq[3][2]; // [dst][rail]
+    };
+    std::array<Rank, 3> ranks;
+    std::atomic<uint64_t> payload_bytes{0};
+    std::atomic<uint64_t> early_writes{0}; // payload written before the receiver entered that seq
+    std::atomic<bool> drop_rail1{false};
+
+    bool write(int src, int dst, uint32_t rail, size_t loff, size_t roff, size_t n, size_t foff, uint64_t seq,
+               uint64_t wr_id) {
+        auto* s = reinterpret_cast<uint8_t*>(ranks[src].ctrl);
+        auto* d = reinterpret_cast<uint8_t*>(ranks[dst].ctrl);
+        const size_t cap = ranks[dst].ctrl->slab_bytes;
+        if (loff + n > cap || roff + n > cap || foff + 8 > cap || rail > 1u) return false;
+        if (rail == 1u && drop_rail1.load()) return false;
+        if (n > 0) {
+            const GpuDirectRingSlot& slot =
+                ranks[dst].ctrl->slots[ring_slot_index(seq, ranks[dst].ctrl->initial_seq)];
+            if (!ring_seq_reached(ring_host_load_acquire(&slot.gpu_ready_seq), seq)) ++early_writes;
+            payload_bytes += n;
+            std::memcpy(d + roff, s + loff, n);
+        }
+        ring_host_store_release(reinterpret_cast<uint64_t*>(d + foff), seq);
+        std::lock_guard<std::mutex> lk(ranks[src].mtx);
+        ranks[src].cq[dst][rail].push_back(wr_id);
+        return true;
+    }
+    int poll(int src, int dst, uint32_t rail, uint64_t* out, int max) {
+        std::lock_guard<std::mutex> lk(ranks[src].mtx);
+        auto& q = ranks[src].cq[dst][rail];
+        int n = 0;
+        for (; n < max && !q.empty(); ++n) {
+            out[n] = q.front();
+            q.pop_front();
+        }
+        return n;
+    }
+};
+
+// One cable of the triangle, seen from `self`.
+class Link {
+public:
+    Link(DirectFabric& df, InProcessDirect4Fabric& pf, int self, int peer, size_t cap)
+        : df_(df), pf_(pf), self_(self), peer_(peer), tx_(cap), rx_(cap) {}
+    uint8_t* direct_wire_send_ptr() noexcept { return tx_.data(); }
+    uint8_t* direct_wire_recv_ptr() noexcept { return rx_.data(); }
+    size_t direct_wire_capacity_bytes() const noexcept { return tx_.size(); }
+    size_t stripe_threshold_bytes() const noexcept { return kSingleRailThresholdBytes; }
+    bool post_exchange_full_duplex(size_t n, uint32_t seq, bool dual = false) {
+        x_ = RingPeerTransfer{};
+        x_.peer_rank = peer_;
+        x_.tx_ptr = tx_.data();
+        x_.rx_ptr = rx_.data();
+        x_.tx_bytes = x_.rx_bytes = x_.wire_bytes = n;
+        x_.seq = seq;
+        x_.dual_rail = dual;
+        return pf_.post_pair(self_, x_);
+    }
+    bool wait_exchange_full_duplex() { return pf_.wait_pair(self_, x_); }
+    bool direct_slab_ready() const noexcept { return true; }
+    bool post_direct_write_with_flag(uint32_t rail, size_t loff, size_t roff, size_t n, size_t foff, uint64_t seq,
+                                     uint64_t wr_id) {
+        return df_.write(self_, peer_, rail, loff, roff, n, foff, seq, wr_id);
+    }
+    int poll_direct_send_cq(uint32_t rail, uint64_t* out, int max) { return df_.poll(self_, peer_, rail, out, max); }
+
+private:
+    DirectFabric& df_;
+    InProcessDirect4Fabric& pf_;
+    int self_, peer_;
+    std::vector<uint8_t> tx_, rx_;
+    RingPeerTransfer x_{};
+};
+
+struct Cluster3 {
+    DirectFabric direct_fabric;
+    InProcessDirect4Fabric pair_fabric{1u << 20};
+    std::array<GpuDirectRingAllocator, 3> slabs;
+    std::array<std::unique_ptr<Link>, 3> next, prev;
+    std::array<RdmaDirect4MeshT<Link>, 3> mesh;
+    std::array<GpuDirectRingProxy, 3> proxy;
+    bool direct;
+
+    Cluster3(bool direct_mr, size_t tx, size_t rx, size_t aux, uint64_t initial_seq = 0, size_t gate_bytes = 65536)
+        : direct(direct_mr) {
+        for (int r = 0; r < 3; ++r) {
+            GpuDirectRingSlabConfig c{};
+            c.rank = r;
+            c.world_size = 3;
+            c.slot_tx_bytes = tx;
+            c.slot_rx_bytes = rx;
+            c.slot_aux_bytes = aux;
+            c.initial_seq = initial_seq;
+            CHECK(slabs[r].allocate_ring_slab(c), "slab rank %d", r);
+            direct_fabric.ranks[r].ctrl = slabs[r].control_host();
+        }
+        for (int r = 0; r < 3; ++r) {
+            // Small wire buffers force the two-sided path to chunk.
+            next[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, (r + 1) % 3, 100000u);
+            prev[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, (r + 2) % 3, 100000u);
+            CHECK(mesh[r].init_ring3(r, next[r].get(), prev[r].get()), "mesh rank %d", r);
+            GpuDirectRingProxyConfig pc{};
+            pc.rank = r;
+            pc.world_size = 3;
+            pc.initial_seq = initial_seq;
+            pc.enable_direct_mr = direct_mr;
+            pc.pairwise_min_bytes = gate_bytes;
+            pc.idle_spin_ns = kGpuDirectRingIdleSpinNs;
+            CHECK(proxy[r].start(slabs[r].control_host(), &mesh[r], pc), "proxy rank %d", r);
+            CHECK(proxy[r].direct_mr_active() == direct_mr, "direct flag");
+        }
+    }
+    ~Cluster3() {
+        pair_fabric.abort_all();
+        for (auto& p : proxy) p.stop();
+    }
+    GpuDirectRingControl* ctrl(int r) { return slabs[r].control_host(); }
+    GpuDirectRingSlot& next_slot(int r) {
+        return ctrl(r)->slots[ring_slot_index(ctrl(r)->gpu_seq_counter + 1, ctrl(r)->initial_seq)];
+    }
+};
+
+void on_ranks(const std::function<void(int)>& fn) {
+    std::array<std::thread, 3> t;
+    for (int r = 0; r < 3; ++r) t[r] = std::thread(fn, r);
+    for (auto& x : t) x.join();
+}
+
+// Stages `fill(tx_buf)`, submits and waits. Returns the completed slot.
+GpuDirectRingSlot& run_op(Cluster3& c, int r, GpuDirectRingOp op, size_t elems, uint32_t dtype,
+                          const std::function<void(uint8_t*)>& fill) {
+    GpuDirectRingControl* ctrl = c.ctrl(r);
+    CHECK(ring_host_wait_send_credit(ctrl, ctrl->gpu_seq_counter + 1), "send credit rank %d", r);
+    GpuDirectRingSlot& slot = c.next_slot(r);
+    fill(slot.tx_buf);
+    uint64_t seq = 0;
+    CHECK(ring_host_try_submit_slot(ctrl, op, elems, dtype, kRingFlagRsbalDualRail, &seq), "submit rank %d", r);
+    CHECK(ring3_host_wait_slot(ctrl, seq), "wait rank %d op %u fault %u", r, unsigned(op), ctrl->fault);
+    return slot;
+}
+
+void check_allreduce_f32(Cluster3& c, size_t n, uint64_t seed) {
+    on_ranks([&](int r) {
+        auto& slot = run_op(c, r, GpuDirectRingOp::ALLREDUCE_F32_1HOP, n, 4, [&](uint8_t* tx) {
+            for (size_t i = 0; i < n; ++i) reinterpret_cast<float*>(tx)[i] = value(seed, r, i);
+        });
+        std::vector<float> out(n);
+        ring3_host_reduce_f32(slot, r, out.data(), n);
+        for (size_t i = 0; i < n; ++i) {
+            CHECK(bits(out[i]) == bits(ref_sum(seed, i)), "f32 rank %d n %zu i %zu", r, n, i);
+        }
+    });
+}
+
+void check_allreduce_bf16(Cluster3& c, size_t n, uint64_t seed) {
+    const auto in = [&](int r, size_t i) { return float_to_bf16_rn(value(seed, r, i)); };
+    on_ranks([&](int r) {
+        auto& slot = run_op(c, r, GpuDirectRingOp::ALLREDUCE_BF16_1HOP, n, 2, [&](uint8_t* tx) {
+            for (size_t i = 0; i < n; ++i) reinterpret_cast<uint16_t*>(tx)[i] = in(r, i);
+        });
+        std::vector<uint16_t> out(n);
+        ring3_host_reduce_bf16(slot, r, out.data(), n);
+        for (size_t i = 0; i < n; ++i) {
+            const float s = (bf16_to_float(in(0, i)) + bf16_to_float(in(1, i))) + bf16_to_float(in(2, i));
+            CHECK(out[i] == float_to_bf16_rn(s), "bf16 rank %d n %zu i %zu", r, n, i);
+        }
+    });
+}
+
+void check_rsag(Cluster3& c, size_t n, uint64_t seed) {
+    on_ranks([&](int r) {
+        auto& slot = run_op(c, r, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, n, 4, [&](uint8_t* tx) {
+            for (size_t i = 0; i < n; ++i) reinterpret_cast<float*>(tx)[i] = value(seed, r, i);
+        });
+        std::vector<uint16_t> out(n);
+        ring3_host_unpack_rsag(slot, r, out.data(), n);
+        for (size_t i = 0; i < n; ++i) {
+            CHECK(out[i] == float_to_bf16_rn(ref_sum(seed, i)), "rsag rank %d n %zu i %zu", r, n, i);
+        }
+    });
+}
+
+// Each rank owns `third` elements; its slice of rank q's input starts at q * third.
+void check_prefill_rs(Cluster3& c, size_t third, uint64_t seed) {
+    on_ranks([&](int r) {
+        auto& slot = run_op(c, r, GpuDirectRingOp::PREFILL_RS_F32_TO_BF16, third, 4, [&](uint8_t* tx) {
+            for (int k = 0; k < 2; ++k) {
+                const size_t base = size_t(ring_peer_rank(r, k, 3)) * third;
+                for (size_t i = 0; i < third; ++i) {
+                    reinterpret_cast<float*>(tx)[size_t(k) * third + i] = value(seed, r, base + i);
+                }
+            }
+        });
+        const size_t base = size_t(r) * third;
+        std::vector<float> own(third);
+        for (size_t i = 0; i < third; ++i) own[i] = value(seed, r, base + i);
+        std::vector<uint16_t> out(third);
+        ring3_host_reduce_rs(slot, r, own.data(), out.data(), third);
+        for (size_t i = 0; i < third; ++i) {
+            CHECK(out[i] == float_to_bf16_rn(ref_sum(seed, base + i)), "rs rank %d third %zu i %zu", r, third, i);
+        }
+    });
+}
+
+void check_allgather(Cluster3& c, GpuDirectRingOp op, size_t elems, uint32_t dtype, uint64_t seed) {
+    const size_t bytes = elems * dtype;
+    on_ranks([&](int r) {
+        auto& slot = run_op(c, r, op, elems, dtype, [&](uint8_t* tx) {
+            for (size_t i = 0; i < bytes; ++i) tx[i] = byte_value(seed, r, 3, i);
+        });
+        std::vector<uint8_t> out(3 * bytes);
+        ring3_host_unpack_allgather(slot, r, out.data(), bytes, bytes);
+        for (int p = 0; p < 3; ++p) {
+            for (size_t i = 0; i < bytes; ++i) {
+                CHECK(out[size_t(p) * bytes + i] == byte_value(seed, p, 3, i), "ag rank %d from %d i %zu", r, p, i);
+            }
+        }
+    });
+}
+
+void check_alltoall(Cluster3& c, size_t rows, uint32_t row_bytes, uint64_t seed) {
+    const size_t bytes = rows * row_bytes;
+    on_ranks([&](int r) {
+        auto& slot = run_op(c, r, GpuDirectRingOp::ALLTOALL_FP8_1HOP, rows, row_bytes, [&](uint8_t* tx) {
+            for (int d = 0; d < 3; ++d) {
+                for (size_t i = 0; i < bytes; ++i) tx[size_t(d) * bytes + i] = byte_value(seed, r, d, i);
+            }
+        });
+        std::vector<uint8_t> out(3 * bytes);
+        ring3_host_unpack_alltoall(slot, r, out.data(), bytes);
+        for (int p = 0; p < 3; ++p) {
+            for (size_t i = 0; i < bytes; ++i) {
+                CHECK(out[size_t(p) * bytes + i] == byte_value(seed, p, r, i), "a2a rank %d from %d i %zu", r, p, i);
+            }
+        }
+    });
+}
+
+void check_bcast(Cluster3& c, size_t bytes, uint64_t seed) {
+    on_ranks([&](int r) {
+        auto& slot = run_op(c, r, GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP, bytes, 1, [&](uint8_t* tx) {
+            for (size_t i = 0; r == 0 && i < bytes; ++i) tx[i] = byte_value(seed, 0, 3, i);
+        });
+        if (r == 0) return;
+        const uint8_t* rx = slot.rx_buf[ring_peer_index(r, 0, 3)];
+        for (size_t i = 0; i < bytes; ++i) CHECK(rx[i] == byte_value(seed, 0, 3, i), "bcast rank %d i %zu", r, i);
+    });
+}
+
+void test_routing() {
+    for (int world : {3, 4}) {
+        for (int r = 0; r < world; ++r) {
+            for (int k = 0; k < world - 1; ++k) {
+                const int p = ring_peer_rank(r, k, world);
+                CHECK(p == ds41::tp::peer_rank(r, k, world), "layout header disagrees");
+                CHECK(ring_peer_index(r, p, world) == k && ds41::tp::peer_index(r, p, world) == k, "inverse");
+                // Index of this rank on its peer: symmetric for K4, mirrored for K3.
+                CHECK(ring_peer_index(p, r, world) == (world == 3 ? 1 - k : k), "remote index");
+                if (world == 4) CHECK(p == ring_peer_rank(r, k) && p == (r ^ (k + 1)), "TP4 order changed");
+            }
+        }
+    }
+    CHECK(ring_world_supported(3) && ring_world_supported(4) && !ring_world_supported(2) && !ring_world_supported(5),
+          "worlds");
+    std::printf("[PASS] test_routing\n");
+}
+
+void test_third_partition() {
+    for (size_t n = 1; n < 20000; n = n < 70 ? n + 1 : n * 3 / 2 + 1) {
+        const RingThirdPartition p = ring_make_third_partition(n);
+        CHECK(p.off[0] == 0 && p.off[1] == p.len[0] && p.off[2] == p.len[0] + p.len[1], "gap n %zu", n);
+        CHECK(p.off[2] + p.len[2] == n && p.off[1] % 4 == 0 && p.off[2] % 4 == 0, "tiling n %zu", n);
+        CHECK(p.len[2] >= p.len[0] && p.len[2] - p.len[0] < 12, "balance n %zu", n);
+    }
+    std::printf("[PASS] test_third_partition\n");
+}
+
+void test_setup_bounds() {
+    GpuDirectRingAllocator slab;
+    GpuDirectRingSlabConfig c{};
+    c.slot_tx_bytes = c.slot_rx_bytes = c.slot_aux_bytes = 4096;
+    c.world_size = 3;
+    c.rank = 3;
+    CHECK(!slab.allocate_ring_slab(c), "rank 3 of 3");
+    c.rank = 2;
+    c.world_size = 5;
+    CHECK(!slab.allocate_ring_slab(c), "world 5");
+    c.world_size = 4;
+    CHECK(slab.allocate_ring_slab(c), "world 4");
+    const uint64_t bytes4 = slab.control_host()->slab_bytes;
+    CHECK(slab.control_host()->slots[0].rx_buf[2] != nullptr, "TP4 keeps three rx buffers");
+    c.world_size = 3;
+    CHECK(slab.allocate_ring_slab(c), "world 3");
+    for (const auto& s : slab.control_host()->slots) CHECK(s.rx_buf[1] && !s.rx_buf[2], "TP3 has two rx buffers");
+    CHECK(slab.control_host()->slab_bytes == bytes4 - 3u * 4096u, "one rx buffer less per slot");
+
+    // Slab, transport and proxy must agree on the world size.
+    InProcessDirect4Fabric fabric;
+    InProcessDirect4Transport t4(fabric, 2), t3(fabric, 2, 3);
+    CHECK(t4.world_size() == 4 && t3.world_size() == 3, "transport world");
+    GpuDirectRingProxyConfig pc{};
+    pc.rank = 2;
+    pc.world_size = 4;
+    GpuDirectRingProxy proxy;
+    CHECK(!proxy.start(slab.control_host(), &t4, pc), "TP4 proxy on a TP3 slab");
+    pc.world_size = 3;
+    CHECK(!proxy.start(slab.control_host(), &t4, pc), "TP3 proxy on a TP4 transport");
+    CHECK(proxy.start(slab.control_host(), &t3, pc), "matching world 3");
+    proxy.stop();
+
+    DirectFabric df;
+    Link a(df, fabric, 0, 1, 4096), b(df, fabric, 0, 2, 4096);
+    RdmaDirect4MeshT<Link> mesh;
+    CHECK(!mesh.init_ring3(3, &a, &b) && !mesh.init_ring3(0, &a, nullptr) && !mesh.init_ring3(0, &a, &a), "bad ring3");
+    CHECK(mesh.init_ring3(0, &a, &b) && mesh.world_size() == 3 && mesh.supports_direct_mr() && !mesh.is_ring4(),
+          "ring3");
+    CHECK(!mesh.post_direct_write_with_flag(3, 0, 0, 0, 0, 0, 1, 1) && mesh.poll_direct_send_cq(3, 0, nullptr, 0) < 0,
+          "rank 3 does not exist");
+    std::printf("[PASS] test_setup_bounds\n");
+}
+
+void test_all_ops(bool direct) {
+    const uint64_t starts[] = {0ull, std::numeric_limits<uint64_t>::max() - 5ull};
+    for (uint64_t start : starts) { // the second start wraps the 64-bit sequence
+        Cluster3 c(direct, 1u << 21, 1u << 20, 1u << 19, start);
+        uint64_t seed = 1;
+        for (size_t n : {size_t(1), size_t(2), size_t(5), size_t(11), size_t(12), size_t(255), size_t(5120),
+                         size_t(6 * 5120), size_t(16 * 5120 + 3), size_t(48 * 5120)}) {
+            check_allreduce_f32(c, n, seed++);
+            check_allreduce_bf16(c, n, seed++);
+            check_rsag(c, n, seed++);
+        }
+        // 1 and 100 bytes, both sides of the 24 KiB dual-rail and 64 KiB rendezvous thresholds.
+        for (size_t third : {size_t(1), size_t(25), size_t(6143), size_t(6144), size_t(16384), size_t(16385),
+                             size_t(100001)}) {
+            check_prefill_rs(c, third, seed++);
+            check_allgather(c, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, third * 4, 1, seed++);
+            check_bcast(c, third * 4, seed++);
+        }
+        check_allgather(c, GpuDirectRingOp::ALLGATHER_BF16_1HOP, 448 * 7, 2, seed++);
+        check_allgather(c, GpuDirectRingOp::ALLGATHER_FP8_1HOP, 19, 5280, seed++);
+        check_alltoall(c, 1, 2112, seed++);
+        check_alltoall(c, 200, 2112, seed++);
+        for (int r = 0; r < 3; ++r) CHECK(c.ctrl(r)->fault == 0u, "fault rank %d", r);
+        if (!direct) CHECK(c.direct_fabric.payload_bytes == 0u, "two-sided run used Direct-MR");
+    }
+    std::printf("[PASS] test_all_ops (%s)\n", direct ? "Direct-MR" : "two-sided");
+}
+
+void test_back_to_back(bool direct) {
+    Cluster3 c(direct, 1u << 19, 1u << 18, 1u << 17);
+    for (uint64_t i = 0; i < 400; ++i) {
+        check_rsag(c, 5120 * (1 + i % 5), 7000 + i);
+        check_allreduce_f32(c, 5120, 8000 + i);
+        check_allgather(c, GpuDirectRingOp::ALLGATHER_BF16_1HOP, 448, 2, 9000 + i);
+    }
+    CHECK(c.proxy[0].stats().ops_completed == 1200u, "op count");
+    std::printf("[PASS] test_back_to_back (%s, 1200 ops)\n", direct ? "Direct-MR" : "two-sided");
+}
+
+// Bytes sent per rank for an FP32 vector of S bytes: 2 S one-hop, 2/3 S + 1/3 S = S for RS + AG
+// (TP4: 3 S and 1.125 S).
+void test_wire_volume() {
+    Cluster3 c(true, 1u << 20, 1u << 20, 1u << 18);
+    const size_t n = 12 * 5120; // divisible by 12: equal thirds
+    const auto sent = [&](const std::function<void()>& op) {
+        const uint64_t before = c.direct_fabric.payload_bytes;
+        op();
+        return (c.direct_fabric.payload_bytes - before) / 3u;
+    };
+    CHECK(sent([&] { check_allreduce_f32(c, n, 1); }) == 2u * n * 4u, "one-hop volume");
+    // Round 1 sends two FP32 thirds, round 2 sends the own BF16 third twice.
+    CHECK(sent([&] { check_rsag(c, n, 2); }) == 2u * (n / 3u) * 4u + 2u * (n / 3u) * 2u, "rsag volume");
+    CHECK(sent([&] { check_bcast(c, 90000, 3); }) == 2u * 90000u / 3u, "bcast volume");
+    std::printf("[PASS] test_wire_volume\n");
+}
+
+// Ranks 0 and 1 submit as fast as credits allow; rank 2 is slow. Above the rendezvous
+// threshold no payload may reach a rank before it has entered that sequence number.
+void test_rendezvous_with_slow_rank() {
+    Cluster3 c(true, 1u << 19, 1u << 18, 1u << 17);
+    const size_t bytes = 100000;
+    constexpr uint64_t kOps = 12;
+    on_ranks([&](int r) {
+        GpuDirectRingControl* ctrl = c.ctrl(r);
+        for (uint64_t s = 1; s <= kOps; ++s) {
+            CHECK(ring_host_wait_send_credit(ctrl, s), "credit");
+            // The slot's previous payload has to be intact until this rank enters `s`.
+            if (s > kGpuDirectRingSlots) {
+                const uint64_t old = s - kGpuDirectRingSlots;
+                CHECK(ring3_host_wait_slot(ctrl, old), "wait");
+                const GpuDirectRingSlot& slot = c.next_slot(r);
+                for (int k = 0; k < 2; ++k) {
+                    const int p = ring_peer_rank(r, k, 3);
+                    for (size_t i = 0; i < bytes; i += 7) {
+                        CHECK(slot.rx_buf[k][i] == byte_value(old, p, 3, i), "overwritten rank %d seq %llu", r,
+                              static_cast<unsigned long long>(old));
+                    }
+                }
+            }
+            uint8_t* tx = c.next_slot(r).tx_buf;
+            for (size_t i = 0; i < bytes; ++i) tx[i] = byte_value(s, r, 3, i);
+            if (r == 2) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            uint64_t seq = 0;
+            CHECK(ring_host_try_submit_slot(ctrl, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, bytes, 1,
+                                            kRingFlagRsbalDualRail, &seq) && seq == s, "submit");
+        }
+        CHECK(ring3_host_wait_slot(ctrl, kOps), "drain");
+    });
+    CHECK(c.direct_fabric.early_writes == 0u, "%llu early writes",
+          static_cast<unsigned long long>(c.direct_fabric.early_writes.load()));
+
+    // Control: with the rendezvous disabled the same late rank must trip the detector.
+    Cluster3 ungated(true, 1u << 19, 1u << 18, 1u << 17, 0, std::numeric_limits<size_t>::max());
+    on_ranks([&](int r) {
+        if (r == 2) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        run_op(ungated, r, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, bytes, 1, [](uint8_t*) {});
+    });
+    CHECK(ungated.direct_fabric.early_writes > 0u, "early-write detector never fires");
+    std::printf("[PASS] test_rendezvous_with_slow_rank\n");
+}
+
+void test_reduction_semantics() {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float r0[] = {1e8f, -0.0f, inf, 1.0f, nan, 1.0f};
+    const float r1[] = {-1e8f, -0.0f, -inf, 0.00390625f, 1.0f, std::ldexp(1.0f, -8)};
+    const float r2[] = {1.0f, -0.0f, 1.0f, 0.0f, 1.0f, std::ldexp(1.0f, -20)};
+    uint16_t out[6];
+    ring3_add3_f32_to_bf16(r0, r1, r2, out, 6);
+    CHECK(out[0] == 0x3F80u, "(1e8 - 1e8) + 1 must be 1, got %04x", out[0]);
+    CHECK(out[1] == 0x8000u, "three negative zeros stay negative");
+    CHECK(out[2] == 0x7FFFu && out[4] == 0x7FFFu, "canonical NaN");
+    CHECK(out[3] == 0x3F80u, "tie rounds to even");
+    CHECK(out[5] == 0x3F81u, "above the tie rounds up");
+    // The order matters on this data: otherwise the exactness tests prove nothing.
+    size_t differs = 0;
+    for (size_t i = 0; i < 4096; ++i) {
+        const float other = value(3, 0, i) + (value(3, 1, i) + value(3, 2, i));
+        differs += bits(other) != bits(ref_sum(3, i));
+    }
+    CHECK(differs > 100, "inputs do not expose the summation order (%zu)", differs);
+    std::printf("[PASS] test_reduction_semantics (%zu/4096 values depend on the order)\n", differs);
+}
+
+void test_cabling() {
+    Ring3Cabling c;
+    std::string err;
+    CHECK(ring3_parse_verbs(nullptr, c, err) && c.next.rail0 == "rocep1s0f0" && c.prev.rail1 == "roceP2p1s0f1",
+          "defaults");
+    CHECK(ring3_parse_verbs("a:1,b:1,c:5,d:5", c, err), "%s", err.c_str());
+    CHECK(c.next.rail0 == "a" && c.next.rail1 == "b" && c.next.gid == 1, "next cable");
+    CHECK(c.prev.rail0 == "c" && c.prev.rail1 == "d" && c.prev.gid == 5, "prev cable");
+    for (int r = 0; r < 3; ++r) {
+        const int peer = (r + 1) % 3;
+        // One end of a cable is port 0, the other port 1.
+        CHECK(ring3_cable(c, r, peer).rail0 == "a" && ring3_cable(c, peer, r).rail0 == "c", "cable ends");
+    }
+    for (const char* bad : {"rocep1s0f0:3,roceP2p1s0f0:3", "a:1,b:1,c:1", "a:1,b:1,c:1,d:1,e:1", "a:1,b:1,c:1,a:1",
+                            "a:1,b:2,c:3,d:3", "a,b,c,d", ":1,b:1,c:1,d:1", "a:,b:1,c:1,d:1", "a:x,b:1,c:1,d:1",
+                            "a:256,b:256,c:1,d:1", "a:1,b:1,c:1,d:1,", "a:-1,b:-1,c:1,d:1"}) {
+        CHECK(!ring3_parse_verbs(bad, c, err) && !err.empty(), "accepted '%s'", bad);
+    }
+    std::printf("[PASS] test_cabling\n");
+}
+
+void test_mesh_collectives() {
+    struct Cand {
+        double score;
+        int32_t token_id;
+        int32_t pad;
+    };
+    DirectFabric df;
+    InProcessDirect4Fabric fabric;
+    constexpr size_t kCap = 4096;
+    on_ranks([&](int r) {
+        Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
+        uint32_t seq = 100;
+        for (size_t n : {size_t(1), size_t(1024), size_t(1025), size_t(5120 * 3)}) { // 1 to 15 chunks
+            std::vector<float> buf(n);
+            for (size_t i = 0; i < n; ++i) buf[i] = value(n, r, i);
+            CHECK(ring3_host_allreduce_f32(r, next, prev, buf.data(), n, seq), "allreduce");
+            for (size_t i = 0; i < n; ++i) CHECK(bits(buf[i]) == bits(ref_sum(n, i)), "rank %d i %zu", r, i);
+            seq += 64;
+        }
+        uint64_t all[3] = {0, 0, 0};
+        all[r] = 0xA0u + uint64_t(r);
+        CHECK(ring3_host_allgather(r, next, prev, &all[r], all, sizeof(uint64_t), seq++), "allgather in place");
+        for (int p = 0; p < 3; ++p) CHECK(all[p] == 0xA0u + uint64_t(p), "allgather rank %d from %d", r, p);
+
+        Cand c[4] = {{double(r), 10 + r, 0},       // rank 2 wins
+                     {double(-r), 20 + r, 0},      // rank 0 wins
+                     {1.0, 32 - r, 0},             // tie: lowest token id, held by rank 2
+                     {r == 1 ? 5.0 : 4.0, r, 0}};  // rank 1 wins
+        CHECK(ring3_host_argmax(next, prev, c, 4, seq++), "argmax");
+        CHECK(c[0].token_id == 12 && c[1].token_id == 20 && c[2].token_id == 30 && c[3].token_id == 1, "argmax rank %d",
+              r);
+        std::vector<uint8_t> big(kCap + 1), out(3 * (kCap + 1));
+        CHECK(!ring3_host_allgather(r, next, prev, big.data(), out.data(), big.size(), seq), "oversized allgather");
+    });
+
+    // A peer that dies must fail the call, not hang it.
+    on_ranks([&](int r) {
+        if (r == 2) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            fabric.abort_all();
+            return;
+        }
+        Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
+        float x = 1.0f;
+        CHECK(!ring3_host_allreduce_f32(r, next, prev, &x, 1, 9000), "peer loss reported as success");
+    });
+    std::printf("[PASS] test_mesh_collectives\n");
+}
+
+void test_fail_closed() {
+    for (GpuDirectRingOp op : {GpuDirectRingOp::WORMHOLE_LOW_M_1HOP_AR, GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16,
+                               GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16, GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP,
+                               GpuDirectRingOp::NONE}) {
+        Cluster3 c(true, 65536, 65536, 65536);
+        uint64_t seq = 0;
+        CHECK(ring_host_try_submit_slot(c.ctrl(1), op, 64, 0, 0, &seq), "submit");
+        CHECK(!ring3_host_wait_slot(c.ctrl(1), seq), "op %u must fail", unsigned(op));
+        CHECK((ring_host_load_acquire_u32(&c.ctrl(1)->fault) & kRingStatusInvalidOp) != 0u, "op %u fault", unsigned(op));
+        CHECK(c.direct_fabric.payload_bytes == 0u, "op %u reached the wire", unsigned(op));
+    }
+    struct { GpuDirectRingOp op; uint64_t n; uint32_t dtype; } bad[] = {
+        {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 0, 4},          {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 64, 2},
+        {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 16385, 4},      {GpuDirectRingOp::PREFILL_RS_F32_TO_BF16, 8193, 4},
+        {GpuDirectRingOp::ALLTOALL_FP8_1HOP, 21846, 1},       {GpuDirectRingOp::ALLTOALL_FP8_1HOP, 64, 0},
+        {GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 16385, 4},   {GpuDirectRingOp::ALLGATHER_BYTES_1HOP, ~0ull, 1},
+        {GpuDirectRingOp::ALLTOALL_FP8_1HOP, ~0ull / 2, 8},
+    };
+    for (const auto& b : bad) {
+        Cluster3 c(true, 65536, 65536, 65536);
+        uint64_t seq = 0;
+        CHECK(ring_host_try_submit_slot(c.ctrl(0), b.op, b.n, b.dtype, 0, &seq), "submit");
+        CHECK(!ring3_host_wait_slot(c.ctrl(0), seq), "op %u n %llu must fail", unsigned(b.op),
+              static_cast<unsigned long long>(b.n));
+        CHECK((ring_host_load_acquire_u32(&c.ctrl(0)->fault) & kRingStatusInvalidBounds) != 0u, "bounds fault");
+        CHECK(c.direct_fabric.payload_bytes == 0u, "invalid op reached the wire");
+    }
+    // A failed rail-1 post must fault, never report success or release the send credit.
+    Cluster3 c(true, 1u << 19, 1u << 18, 1u << 17);
+    c.direct_fabric.drop_rail1 = true;
+    uint64_t seq = 0;
+    CHECK(ring_host_try_submit_slot(c.ctrl(0), GpuDirectRingOp::ALLREDUCE_F32_1HOP, 32768, 4, kRingFlagRsbalDualRail,
+                                    &seq), "submit");
+    CHECK(!ring3_host_wait_slot(c.ctrl(0), seq), "failed rail");
+    CHECK(c.ctrl(0)->slots[0].send_done_seq == 0u, "send credit released after a failed post");
+    std::printf("[PASS] test_fail_closed\n");
+}
+
+} // namespace
+
+int main() {
+    test_routing();
+    test_third_partition();
+    test_setup_bounds();
+    test_reduction_semantics();
+    for (bool direct : {false, true}) {
+        test_all_ops(direct);
+        test_back_to_back(direct);
+    }
+    test_wire_volume();
+    test_rendezvous_with_slow_rank();
+    test_cabling();
+    test_mesh_collectives();
+    test_fail_closed();
+    std::printf("[ALL PASS] test_ring3_host\n");
+    return 0;
+}

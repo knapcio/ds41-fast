@@ -554,6 +554,22 @@ DS41_RING_HD inline constexpr int ring_peer_index(int self_rank, int peer_rank) 
     return (self_rank ^ peer_rank) - 1;
 }
 
+// World-aware peer order. TP4 is the XOR order above. TP3 is a switchless triangle where every
+// peer is one hop away: k = 0 is the next rank (port 0), k = 1 the previous rank (port 1).
+// Unlike TP4 the order is not symmetric: rank r sits at index 1 - k of its k-th peer, so a TP3
+// sender must address the remote `rx_buf` / flags with ring_peer_index(peer, self, 3).
+DS41_RING_HD inline constexpr bool ring_world_supported(int world) noexcept {
+    return world == 4 || world == 3;
+}
+
+DS41_RING_HD inline constexpr int ring_peer_rank(int self_rank, int peer_idx, int world) noexcept {
+    return world == 3 ? (self_rank + 1 + peer_idx) % 3 : ring_peer_rank(self_rank, peer_idx);
+}
+
+DS41_RING_HD inline constexpr int ring_peer_index(int self_rank, int peer_rank, int world) noexcept {
+    return world == 3 ? (peer_rank - self_rank + 3) % 3 - 1 : ring_peer_index(self_rank, peer_rank);
+}
+
 // Wraparound-safe 64-bit sequence ordering: true iff `observed >= target` in modular 2^64 order.
 DS41_RING_HD inline constexpr bool ring_seq_reached(uint64_t observed, uint64_t target) noexcept {
     return static_cast<int64_t>(observed - target) >= 0;
@@ -1073,6 +1089,7 @@ public:
         if (rank < 0 || rank >= static_cast<int>(kGpuDirectRingWorldSize)) return false;
         if (!peer_xor1 || !peer_xor2 || !peer_xor3) return false;
         rank_ = rank;
+        world_ = static_cast<int>(kGpuDirectRingWorldSize);
         links_[0] = peer_xor1;
         links_[1] = peer_xor2;
         links_[2] = peer_xor3;
@@ -1086,8 +1103,21 @@ public:
         return cap > 0u;
     }
 
+    // Switchless 3-node ring: `next` links to (rank + 1) % 3, `prev` to (rank + 2) % 3.
+    bool init_ring3(int rank, LinkT* next, LinkT* prev) noexcept {
+        if (rank < 0 || rank >= 3 || !next || !prev || next == prev) return false;
+        rank_ = rank;
+        world_ = 3;
+        links_[0] = next;
+        links_[1] = prev;
+        links_[2] = nullptr;
+        max_msg_bytes_ = std::min<size_t>(next->direct_wire_capacity_bytes(), prev->direct_wire_capacity_bytes());
+        stats_ = RingTransportStats{};
+        return max_msg_bytes_ > 0u;
+    }
+
     int    rank() const noexcept override { return rank_; }
-    int    world_size() const noexcept override { return static_cast<int>(kGpuDirectRingWorldSize); }
+    int    world_size() const noexcept override { return world_; }
     size_t max_msg_bytes() const noexcept override { return max_msg_bytes_; }
 
     void set_direct_mr_enabled(bool enabled) noexcept { direct_mr_enabled_ = enabled; }
@@ -1095,10 +1125,10 @@ public:
     bool supports_direct_mr() const noexcept override {
         if constexpr (detail::HasDirectSlabApi<LinkT>::value) {
             return direct_mr_enabled_ &&
-                   links_[0] && links_[1] && links_[2] &&
+                   links_[0] && links_[1] && (links_[2] || world_ == 3) &&
                    links_[0]->direct_slab_ready() &&
                    links_[1]->direct_slab_ready() &&
-                   links_[2]->direct_slab_ready();
+                   (world_ == 3 || links_[2]->direct_slab_ready());
         } else {
             return false;
         }
@@ -1115,11 +1145,10 @@ public:
         uint64_t wr_id
     ) override {
         if constexpr (detail::HasDirectSlabApi<LinkT>::value) {
-            if (peer_rank < 0 || peer_rank >= static_cast<int>(kGpuDirectRingWorldSize) ||
-                peer_rank == rank_) {
+            if (peer_rank < 0 || peer_rank >= world_ || peer_rank == rank_) {
                 return false;
             }
-            LinkT* link = links_[static_cast<size_t>(ring_peer_index(rank_, peer_rank))];
+            LinkT* link = links_[static_cast<size_t>(ring_peer_index(rank_, peer_rank, world_))];
             if (!link) return false;
             return link->post_direct_write_with_flag(
                 rail, local_data_off, remote_data_off, data_bytes, remote_flag_off, flag_val, wr_id);
@@ -1134,11 +1163,10 @@ public:
         int peer_rank, uint32_t rail, uint64_t* wr_ids_out, int max_cqes
     ) override {
         if constexpr (detail::HasDirectSlabApi<LinkT>::value) {
-            if (peer_rank < 0 || peer_rank >= static_cast<int>(kGpuDirectRingWorldSize) ||
-                peer_rank == rank_) {
+            if (peer_rank < 0 || peer_rank >= world_ || peer_rank == rank_) {
                 return -1;
             }
-            LinkT* link = links_[static_cast<size_t>(ring_peer_index(rank_, peer_rank))];
+            LinkT* link = links_[static_cast<size_t>(ring_peer_index(rank_, peer_rank, world_))];
             if (!link) return -1;
             return link->poll_direct_send_cq(rail, wr_ids_out, max_cqes);
         } else {
@@ -1170,11 +1198,10 @@ public:
         for (size_t i = 0u; i < count; ++i) {
             const RingPeerTransfer& x = xfers[i];
             if (x.wire_bytes == 0u) continue;
-            if (x.peer_rank < 0 || x.peer_rank >= static_cast<int>(kGpuDirectRingWorldSize) ||
-                x.peer_rank == rank_) {
+            if (x.peer_rank < 0 || x.peer_rank >= world_ || x.peer_rank == rank_) {
                 return false;
             }
-            const int pidx = ring_peer_index(rank_, x.peer_rank);
+            const int pidx = ring_peer_index(rank_, x.peer_rank, world_);
             LinkT* link = links_[static_cast<size_t>(pidx)];
             if (!link || x.wire_bytes > link->direct_wire_capacity_bytes() ||
                 x.tx_bytes > x.wire_bytes || x.rx_bytes > x.wire_bytes) {
@@ -1231,6 +1258,7 @@ public:
 
 private:
     int rank_ = 0;
+    int world_ = static_cast<int>(kGpuDirectRingWorldSize);
     LinkT* links_[kGpuDirectRingPeers]{nullptr, nullptr, nullptr};
     size_t max_msg_bytes_ = 0;
     bool direct_mr_enabled_ = true;
@@ -1292,10 +1320,11 @@ private:
 
 class InProcessDirect4Transport final : public IRingTransport {
 public:
-    InProcessDirect4Transport(InProcessDirect4Fabric& fabric, int rank) noexcept;
+    InProcessDirect4Transport(InProcessDirect4Fabric& fabric, int rank,
+                              int world = static_cast<int>(kGpuDirectRingWorldSize)) noexcept;
 
     int    rank() const noexcept override { return rank_; }
-    int    world_size() const noexcept override { return static_cast<int>(kGpuDirectRingWorldSize); }
+    int    world_size() const noexcept override { return world_; }
     size_t max_msg_bytes() const noexcept override { return fabric_.max_msg_bytes(); }
 
     bool exchange_round(const RingPeerTransfer* xfers, size_t count) override;
@@ -1304,6 +1333,7 @@ public:
 private:
     InProcessDirect4Fabric& fabric_;
     int                     rank_ = 0;
+    int                     world_ = static_cast<int>(kGpuDirectRingWorldSize);
     mutable std::mutex      stats_mtx_;
     RingTransportStats      stats_{};
 };
@@ -1413,6 +1443,17 @@ private:
     uint32_t run_wormhole_low_m_waves(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
     uint32_t run_wormhole_high_m_waves(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
     uint32_t run_wormhole_2wave_rsag(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
+
+    // world_size 3 (see ds41_ring3.hpp). The TP4 run_* functions above never see world 3.
+    struct Ring3Payload; // what goes to / comes from each of the two peers
+    uint32_t dispatch_slot_ring3(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
+    uint32_t run_ring3_rsag(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
+    bool     ring3_begin_posting(uint32_t slot_idx, uint64_t seq) noexcept;
+    bool     ring3_post_direct(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq,
+                               const Ring3Payload& p, bool round1) noexcept;
+    bool     ring3_finish_posting(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool posted) noexcept;
+    bool     ring3_wait_round1(GpuDirectRingSlot& slot, uint64_t seq, bool dual) noexcept;
+    bool     ring3_exchange(const GpuDirectRingSlot& slot, const Ring3Payload& p, size_t max_bytes, uint32_t& wire_seq);
 
     bool     direct_slab_offset(const void* ptr, size_t& off_out) const noexcept;
     bool     reap_single_rail_cq(int pidx, uint32_t rail, uint64_t& reaped_out) noexcept;
