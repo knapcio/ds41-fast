@@ -16,8 +16,13 @@
 // "0:30243" runs the turns with DS41_PREFILL_PINGPONG=0 and the cold prefill with the mode of the
 // environment, so it compares single-batch with ping-pong prefill of one prompt.
 //
+// "micro:24097,24367,24637" runs every turn after the first as a DS41_PREFIX_MICRO_CONT
+// continuation of <= 1,024 rows: the checkpoint gate picks the first chunk and its kernel class, as
+// in the engine. A turn the gate refuses is an error.
+//
 // Exit 1 when a run whose chunks all have more than 1,024 rows
-// differs. Smaller chunks run other kernels and are reported only.
+// differs. Smaller chunks run other kernels and are reported only, except in micro mode, where
+// every byte must match.
 //
 // Synthetic weights by default. MINV_PACK=<dir> loads rank0..3.ds41 (four full packs do not fit
 // on one node: use packs whose expert entries alias a few layers); MINV_TOKENS=<int32 file> gives
@@ -354,8 +359,17 @@ bool same_entry(const uint8_t* a, const uint8_t* b, bool* bytes_equal) {
 
 // Prefill prompts ending at ends[0] < ends[1] < ... in one slot, each with its own CED trapezoid.
 EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bool use_paired_32k = false,
-                   double* elapsed_ms_out = nullptr, uint64_t* paired_dec_tx_calls_out = nullptr) {
+                   double* elapsed_ms_out = nullptr, uint64_t* paired_dec_tx_calls_out = nullptr,
+                   bool micro = false) {
     constexpr int C = 16384;
+    namespace pr = ds41::prefix_resume;
+    pr::Provenance prov;
+    // The engine's class (prefix_dispatch_thresholds): 1,025 rows unless DS41_PREFIX_CLASS_MIN_M says otherwise.
+    const pr::DispatchThresholds micro_th = pr::with_class_min(
+        rig.rts[0].prefix_resume_dispatch_thresholds(), pr::class_min_override_from_env());
+    if (micro) {
+        for (auto& rt : rig.rts) CHECK_TRUE(rt.micro_cont_runtime_ready(), "micro mode needs the default CED/SP prefill, BINV=1 and DS41_PREFILL_CUBLASLT=0");
+    }
     EndState es;
     uint64_t paired_dec_tx_calls = 0;
     for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(0), "reset_slot");
@@ -380,9 +394,20 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
             *diag += " resume(keep " + std::to_string(keep) + ")";
             continue;
         }
+        pr::CkptGateResult gate{};
+        if (micro && at > 0) {
+            prov.adopt_checkpoint(at); // as the engine does when it takes the checkpoint
+            gate = pr::checkpoint_gate(0, at, P, C, prov, micro_th, /*micro_cont_enabled=*/true);
+            if (!gate.allowed() || !gate.micro) {
+                std::fprintf(stderr, "micro: hit=%d P=%d refused: %s\n", at, P, pr::ckpt_gate_reason(gate.verdict));
+                CHECK_TRUE(false, "micro mode: the gate refused a continuation");
+            }
+        }
         while (at < P) {
             // The first chunk of a resume ends on a cold chunk boundary (plan_cone).
-            const int M = std::min(slot == 1 ? C - at % C : C, P - at);
+            const bool micro_first = gate.micro && at == prompt_end;
+            const bool forced = micro_first && gate.force_prefill_class;
+            const int M = micro_first ? gate.first_chunk : std::min(slot == 1 ? C - at % C : C, P - at);
             const int rem = P - at;
             const bool do_pair = use_paired_32k && (slot == 0) && (at % C == 0) &&
                                  (M == C) && (rem >= C + ds41::paired_32k::kMinSecondChunkTokens);
@@ -445,6 +470,7 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
                     fo.h_local_logits_rows = 1;
                 }
                 std::string err;
+                rig.rts[r].set_next_force_prefill_class(forced);
                 CHECK_TRUE(rig.rts[r].forward_tokens(s.data(), tok.data(), pos.data(), M, nullptr, &fo, nullptr,
                                                      nullptr, &err, static_cast<uint32_t>(P)), err.c_str());
                 if (at + M == P) { es.score[r] = fo.sampled[M - 1].best_score; es.tok[r] = fo.sampled[M - 1].token_id; }
@@ -459,6 +485,8 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
                           at, M, d.pp_mode, d.ma, d.mb, d.cqsp64_layers,
                           d.swa_boundary_ag_calls, d.cqsp64_halfregq_calls, d.cqsp64_swa_bf16_calls);
             *diag += b;
+            if (micro) *diag += forced ? " forced" : "";
+            prov.observe_prefill_chunk(at, M, P, C, micro_th, forced);
             at += M;
         }
         prompt_end = P;
@@ -615,6 +643,8 @@ int compare_swa_boundary_off_vs_on(Rig& rig, const std::vector<int>& ends) {
 int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode) {
     std::string d0, d1, d2;
     const bool use_p32k = (turns_mode != nullptr && std::strcmp(turns_mode, "p32k") == 0);
+    const bool use_micro = (turns_mode != nullptr && std::strcmp(turns_mode, "micro") == 0);
+    const bool set_pp = turns_mode != nullptr && !use_p32k && !use_micro;
     double ms_cold = 0.0, ms_got = 0.0;
     static std::map<int, EndState> colds;
     const bool repeat = colds.empty(); // check once that the cold run repeats
@@ -634,10 +664,10 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
     const EndState again = repeat ? run_coupled_ref(&d1) : cold;
     const char* env = std::getenv("DS41_PREFILL_PINGPONG");
     const std::string saved = env ? env : "";
-    if (turns_mode && !use_p32k) setenv("DS41_PREFILL_PINGPONG", turns_mode, 1);
+    if (set_pp) setenv("DS41_PREFILL_PINGPONG", turns_mode, 1);
     uint64_t paired_dec_tx_calls = 0;
-    const EndState got = run_turns(rig, ends, &d2, use_p32k, &ms_got, &paired_dec_tx_calls);
-    if (turns_mode && !use_p32k) setenv("DS41_PREFILL_PINGPONG", saved.c_str(), 1);
+    const EndState got = run_turns(rig, ends, &d2, use_p32k, &ms_got, &paired_dec_tx_calls, use_micro);
+    if (set_pp) setenv("DS41_PREFILL_PINGPONG", saved.c_str(), 1);
     std::printf("%s%sTURNS%s\n", d0.empty() ? "" : "COLD", d0.empty() ? "" : (d0 + "\n").c_str(), d2.c_str());
     if (use_p32k) {
         // P1-3: Assert exact paired invocations, joint 32K W1/W3 passes, W2 variant,
@@ -831,8 +861,8 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
                 {
                     bool bytes = true;
                     const bool ok_entry = same_entry(&a[e * 288], &b[e * 288], &bytes);
-                    // P1-3: Paired-32K requires strict byte-exact equality (even signed zero!).
-                    if (!ok_entry || (use_p32k && !bytes)) {
+                    // P1-3: Paired-32K requires strict byte-exact equality (even signed zero!). So does micro.
+                    if (!ok_entry || ((use_p32k || use_micro) && !bytes)) {
                         if (n++ == 0) first = int(e);
                         if (r == 0 && where.size() < 160) {
                             int nibbles = 0, scales = 0;
@@ -871,7 +901,7 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
             }
         }
         if (logit_byte_diffs) layers += " logits:" + std::to_string(logit_byte_diffs);
-        const bool score_eq = use_p32k
+        const bool score_eq = (use_p32k || use_micro)
             ? (std::memcmp(cold.score.data(), x.score.data(), cold.score.size() * sizeof(double)) == 0)
             : (cold.score == x.score);
         const bool head = score_eq && cold.tok == x.tok;
@@ -889,7 +919,7 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
         for (; at < P; at += std::min(16384, P - at)) smallest = std::min(smallest, P - at);
     }
     // P1-3: Never exempt small-tail mismatches during paired-32K qualification!
-    if (use_p32k) return bad;
+    if (use_p32k || use_micro) return bad;
     return bad && smallest > ds41::prefix_resume::kBinvSmallMaxM;
 }
 
@@ -907,6 +937,8 @@ int main(int argc, char** argv) {
     bool any_p32k_arg = ds41::paired_32k::env_paired_32k_enabled();
     for (int a = 1; a < argc; ++a) {
         if (std::strncmp(argv[a], "p32k:", 5) == 0) any_p32k_arg = true;
+        // Micro-continuations need prefill GEMMs whose rows do not depend on M (micro_cont_supported).
+        if (std::strncmp(argv[a], "micro:", 6) == 0) setenv("DS41_PREFILL_CUBLASLT", "0", 1);
     }
     if (any_p32k_arg) {
         // P1-3: Explicitly ensure CQSP64 all-chunks is enabled for paired-32K qualification.
@@ -1010,7 +1042,7 @@ int main(int argc, char** argv) {
             bad += compare_turns(*rig_ptr, ends, colon ? mode.c_str() : nullptr);
         }
     }
-    std::printf("%s\n", bad ? "FAILED: a continuation above 1,024 rows differs from a cold prefill" : "PASSED");
+    std::printf("%s\n", bad ? "FAILED: a continuation differs from a cold prefill" : "PASSED");
     return bad ? 1 : 0;
 }
 #endif

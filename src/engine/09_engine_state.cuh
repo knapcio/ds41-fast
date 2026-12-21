@@ -247,6 +247,9 @@ struct ds41_engine_t {
     // donors too, and a request waits for a prefix another one is prefilling right now. Set at init.
     bool prefix_inflight_share_enabled = false;
     uint64_t admit_serial_clock = 0ULL;
+    // DS41_PREFIX_MICRO_CONT (default 0): checkpoint continuations of <= 1024 rows. The environment
+    // asks for it; ds41_engine_create clears it if this configuration cannot run it exactly.
+    bool prefix_micro_cont_enabled = ds41::prefix_resume::micro_cont_enabled_from_env();
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
     // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).
     int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();

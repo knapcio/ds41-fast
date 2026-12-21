@@ -1634,6 +1634,13 @@ public:
     // reused prefix. One-shot, set on every rank (kFwdFlagVisionClass).
     void set_next_vision_class(bool on) noexcept { pending_vision_class_ = on && vision_enabled_; }
 
+    // DS41_PREFIX_MICRO_CONT: run the next forward_tokens() (one slot, <= 1024 contiguous prompt
+    // rows) with the prefill kernels of a cold chunk of > 1024 rows on every layer. One-shot, set on
+    // every rank (kFwdFlagForcePrefillClass). forward_tokens fails if the chunk does not qualify.
+    void set_next_force_prefill_class(bool on) noexcept { pending_force_prefill_class_ = on; }
+    // Can a forced small chunk repeat the kernels of a large one in this configuration?
+    bool micro_cont_runtime_ready() const noexcept;
+
     // Does an image row change the dispatch of the OTHER rows of its prefill chunk? Yes where
     // ping-pong may run (a vision chunk never does). No if a GLP vector blocks ping-pong in a layer
     // every ping-pong span contains: forward_tokens then runs every chunk single-batch. With
@@ -3975,6 +3982,8 @@ private:
     bool                           vision_enabled_ = false;
     ds41::vision::VisionInjectDesc pending_vision_inject_{};
     bool                           pending_vision_class_ = false;
+    bool                           pending_force_prefill_class_ = false; // one-shot for the next forward
+    bool                           force_prefill_class_active_  = false; // true inside such a forward
     uint32_t* d_vis_chunk_rows_ = nullptr;
     uint32_t* d_vis_embed_idx_  = nullptr;
     uint8_t*  d_vis_row_mask_   = nullptr;

@@ -585,7 +585,7 @@ static void test_env_and_startup_agreement() {
     REQUIRE(!pr::inflight_share_enabled_from_env());
     unsetenv("DS41_PREFIX_INFLIGHT_SHARE");
 
-    // Off: the tag of a build without the feature. On: its own bit, only together with resume.
+    // Its own bit, only together with resume.
     for (int level : {0, 1, 2}) {
         for (int bits = 0; bits < 4; ++bits) {
             const bool share = (bits & 1) != 0, park = (bits & 2) != 0;
@@ -594,8 +594,8 @@ static void test_env_and_startup_agreement() {
             REQUIRE((pr::startup_proto_tag(level, share, park, true) != off) == (level > 0));
         }
     }
-    REQUIRE(pr::startup_proto_tag(2, true, true) == 0x5052534D02300700ULL);
-    REQUIRE(pr::startup_proto_tag(2, true, true, true) == 0x5052534D02700700ULL);
+    REQUIRE(pr::startup_proto_tag(2, true, true) == 0x5052534D02300800ULL);
+    REQUIRE(pr::startup_proto_tag(2, true, true, true) == 0x5052534D02700800ULL);
 
     // One rank with another setting: the cluster refuses to start.
     auto cluster_agrees = [](int odd_rank, std::string* err) {
@@ -776,29 +776,62 @@ static void test_choice_prefers_best_donor() {
 // The hold target is what the donor really ends up with, whatever chunk it is at.
 static void test_predicted_provenance_is_exact() {
     std::mt19937 rng(99u);
+    int micro_forced = 0, micro_small = 0;
     for (int i = 0; i < 4000; ++i) {
         const int32_t P = 1 + static_cast<int32_t>(rng() % 120000u);
         int32_t pos = 0, first = 0;
+        bool forced = false;
         pr::Provenance pv{};
-        if (P > 12000 && rng() % 2u) { // a resume child: starts anywhere, first chunk ends on a boundary
+        if (P > 2000 && rng() % 4u == 0u) { // DS41_PREFIX_MICRO_CONT: 1..1,024 rows after a cold prompt end
+            const int32_t hit = P - 1 - static_cast<int32_t>(rng() % 1024u);
+            for (int32_t at = 0; at < hit; at += kC) pv.observe_prefill_chunk(at, std::min(kC, hit - at), hit, kC, g_set.th);
+            pv.adopt_checkpoint(hit);
+            const auto g = pr::checkpoint_gate(0, hit, P, kC, pv, g_set.th, /*micro_cont_enabled=*/true);
+            if (!g.allowed()) continue;
+            REQUIRE(g.micro);
+            pos = hit;
+            first = g.first_chunk;
+            forced = g.force_prefill_class;
+            ++(forced ? micro_forced : micro_small);
+        } else if (P > 12000 && rng() % 2u) { // a resume child: starts anywhere, first chunk ends on a boundary
             pos = static_cast<int32_t>(rng() % static_cast<uint32_t>(P - 5100)) / 128 * 128;
             first = std::min(P, (pos / kC + 1) * kC) - pos;
             pv.relaxed_end = pos;
             pv.strict_frozen = true;
         }
-        std::vector<pr::Provenance> predicted{pr::predict_prompt_provenance(pv, pos, first, P, kC, g_set.th)};
+        std::vector<pr::Provenance> predicted{pr::predict_prompt_provenance(pv, pos, first, P, kC, g_set.th, forced)};
         while (pos < P) {
             const auto plan = plan_interleaved_prefill({{1, P - pos, P, 0}}, kC, 256);
             const int32_t m = first > 0 ? std::min(first, plan[0].chunk_tokens) : plan[0].chunk_tokens;
-            pv.observe_prefill_chunk(pos, m, P, kC, g_set.th);
+            pv.observe_prefill_chunk(pos, m, P, kC, g_set.th, forced);
             pos += m;
             first = 0;
+            forced = false;
             predicted.push_back(pr::predict_prompt_provenance(pv, pos, 0, P, kC, g_set.th));
         }
         for (const pr::Provenance& p : predicted) {
             REQUIRE(p.relaxed_end == pv.relaxed_end && p.strict_end == pv.strict_end);
         }
     }
+    REQUIRE(micro_forced > 200 && micro_small > 20);
+    // A leader that continues a parked prompt of 8,100 tokens by 600 rows: only with that chunk are
+    // there 8,192 tokens to share, and only a forced chunk counts for them.
+    DonorFixture f;
+    f.donor = prompt_of(1, 8700, 0, 1);
+    f.prompt = prompt_of(1, 8700, 20000, 2);
+    f.d.tokens = f.donor.data();
+    f.d.prompt_len = 8700;
+    f.rq.prompt = f.prompt.data();
+    f.rq.prompt_len = static_cast<int32_t>(f.prompt.size());
+    f.d.prov = pr::Provenance{};
+    f.d.prov.observe_prefill_chunk(0, 8100, 8100, kC, g_set.th);
+    f.d.prov.adopt_checkpoint(8100);
+    f.d.prefill_done = f.d.seq_len = 8100;
+    f.d.first_chunk = 600;
+    REQUIRE(f.choose().action == pr::InflightAction::kNone);
+    f.d.first_forced = true;
+    const pr::InflightChoice c = f.choose();
+    REQUIRE(c.action == pr::InflightAction::kHold && c.plan.keep_len == 8576);
 }
 
 // ---------------------------------------------------------------------------

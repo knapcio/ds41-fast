@@ -1425,6 +1425,7 @@ inline bool resume_child_from_parked_lockstep_locked(
             pv.strict_frozen = true;
         }
         pv.relaxed_end = std::min(pv.relaxed_end, plan.keep_len);
+        pv.clear_small(); // the replay chunks rewrite or follow those rows in another class
         engine->slot_resume_prov[static_cast<size_t>(child_slot)] = pv;
     }
     if (committed) *committed = true;
@@ -1473,8 +1474,10 @@ inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(con
         d.prompt_len = static_cast<int32_t>(q.prompt.size());
         d.prefill_done = q.prefill_done;
         // A suspended chunk (DS41_PREFILL_SLICE) is already cut and has cleared resume_first_chunk.
-        d.first_chunk = (engine->slice.active() && engine->slice.request_id == id)
-            ? engine->slice.rows() : q.resume_first_chunk;
+        // A chunk with forced prefill kernels (DS41_PREFIX_MICRO_CONT) is never sliced.
+        const bool suspended = engine->slice.active() && engine->slice.request_id == id;
+        d.first_chunk = suspended ? engine->slice.rows() : q.resume_first_chunk;
+        d.first_forced = !suspended && q.resume_force_class;
         d.seq_len = pool.slot_seq_len(q.slot_id);
         d.redirect_armed = pool.resume_redirect_armed(q.slot_id);
         d.cancelled = q.cancelled;

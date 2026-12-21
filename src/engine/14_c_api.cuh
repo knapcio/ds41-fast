@@ -779,6 +779,17 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     ds41::sharded::env_shard_flag("DS41_SHARD_MAIN_PROJ", ring_dec_ag_def);
                 const int shard_qkv_max_m = ds41::sharded::env_shard_qkv_max_m();
 
+                if (eng->prefix_micro_cont_enabled &&
+                    !(eng->prefix_park_enabled && eng->tp4_runtime.micro_cont_runtime_ready())) {
+                    eng->prefix_micro_cont_enabled = false;
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=%u WARNING: DS41_PREFIX_MICRO_CONT=1 is ignored: it needs DS41_PREFIX_PARK=1, "
+                        "DS41_BATCH_INVARIANT_EXACT=1, DS41_PREFILL_CUBLASLT=0 and the default CED/SP prefill\n", cfg->rank);
+                }
+                if (cfg->rank == 0 && eng->prefix_micro_cont_enabled) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_MICRO_CONT=1\n");
+                }
+
                 uint64_t pack_agree_h = 14695981039346656037ULL;
                 pack_agree_h = fnv1a_update(pack_agree_h, hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
                 pack_agree_h = fnv1a_update(pack_agree_h, &num_tensors, sizeof(num_tensors));
@@ -908,7 +919,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     ds41::early_work::startup_tag(ds41::early_work::mask()),
                     ds41::prefix_resume::startup_proto_tag(
                         eng->prefix_resume_level, eng->prefix_park_enabled && eng->prefix_share_enabled,
-                        eng->prefix_park_enabled, eng->prefix_inflight_share_enabled),
+                        eng->prefix_park_enabled, eng->prefix_inflight_share_enabled,
+                        eng->prefix_micro_cont_enabled),
                     // Allocation-free env check so OOM never bypasses startup agreement or nvme_kv_open().
                     (((std::getenv("DS41_NVME_KV") != nullptr) && (std::strcmp(std::getenv("DS41_NVME_KV"), "1") == 0))
                         ? 1ULL : 0ULL),
@@ -1925,7 +1937,7 @@ static ds41_status_t ds41_engine_submit_internal(
                             : ds41::prefix_resume::Provenance{};
                     const auto g = ds41::prefix_image::checkpoint_gate(
                         m.ckpt_id, m.hit_len, static_cast<int32_t>(prompt_len), engine->max_prefill_chunk,
-                        prov, gate_disp, img_marks);
+                        prov, gate_disp, img_marks, engine->prefix_micro_cont_enabled);
                     if (g.allowed()) {
                         park_gate = g;
                         return true;
@@ -2747,6 +2759,8 @@ static ds41_status_t ds41_engine_submit_internal(
             // full-chunk dispatch class (same mechanism as a resume's lead-in chunk).
             if (!park_match.exact_full_prompt && park_gate.allowed() && park_gate.first_chunk > 0) {
                 r.resume_first_chunk = park_gate.first_chunk;
+                r.resume_force_class = park_gate.force_prefill_class;
+                r.micro_cont = park_gate.micro;
             }
             // A shared child holds no snapshot of its own: the donor keeps the checkpoint.
             r.prompt_ckpt_len = (!shared_parked && park_match.ckpt_id == 0) ? park_match.hit_len : 0;

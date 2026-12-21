@@ -712,7 +712,7 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
             if (!check_cuda(launch_linear_fp8(
                                 d_rows_src, d_act_fp8_, d_act_scale_,
                                 wkv, d_sharded_ag_tx_, true,
-                                M, n_local, kEngramFlatDim, row_off, 0, stream_),
+                                M, n_local, kEngramFlatDim, row_off, 0, stream_, force_prefill_class_active_),
                             "engram_wkv sharded", err_out)) {
                 return false;
             }
@@ -744,7 +744,7 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
         if (!check_cuda(launch_linear_fp8(
                             d_rows_src, d_act_fp8_, d_act_scale_,
                             wkv, d_engram_kv_, true,
-                            M, kEngramKvOutDim, kEngramFlatDim, 0, 0, stream_),
+                            M, kEngramKvOutDim, kEngramFlatDim, 0, 0, stream_, force_prefill_class_active_),
                         "engram_wkv", err_out)) {
             return false;
         }

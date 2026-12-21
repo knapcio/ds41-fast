@@ -2656,6 +2656,8 @@ void Ds41Tp4Runtime::destroy() {
     aux_stream_used_ = false;
     aux_stream_drain_failed_ = false;
     forward_is_prefill_ = false;
+    pending_force_prefill_class_ = false;
+    force_prefill_class_active_ = false;
     if (!preserve_gpu_bufs) unload_eagle3();
     auto freep = [&preserve_gpu_bufs](auto*& p) {
         if (p) {

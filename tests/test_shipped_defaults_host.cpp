@@ -105,6 +105,7 @@ std::vector<Row> table() {
         {"DS41_PREFIX_RESUME", "2", kOn, [] { return n(ds41::prefix_resume::level_from_env()); }},
         {"DS41_PREFIX_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::share_enabled_from_env()); }},
         {"DS41_PREFIX_INFLIGHT_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::inflight_share_enabled_from_env()); }},
+        {"DS41_PREFIX_MICRO_CONT", "0", kOptIn, [] { return b(ds41::prefix_resume::micro_cont_enabled_from_env()); }},
         {"DS41_PREFIX_CANCEL_PARK", "1", kOn, [] { return b(ds41::prefix_cancel_park::enabled_from_env()); }},
         {"DS41_PREFIX_XMODAL", "1", kOn, [] { return b(ds41::prefix_image::enabled_from_env()); }},
         {"DS41_PREFIX_CLASS_MIN_M", "1025", kValue, [] { return n(ds41::prefix_resume::class_min_override_from_env()); }},

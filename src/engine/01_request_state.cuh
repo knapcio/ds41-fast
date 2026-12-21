@@ -101,6 +101,10 @@ struct ActiveReq {
     int32_t prompt_ckpt_len = 0;
     // DS41_PREFIX_RESUME: rows of the first replay chunk (ends on a cold chunk boundary), 0 = none.
     int32_t resume_first_chunk = 0;
+    // DS41_PREFIX_MICRO_CONT: this request continues a checkpoint by <= 1024 rows (its chunks are
+    // never batched with other requests), and its first chunk runs with the prefill kernels.
+    bool micro_cont = false;
+    bool resume_force_class = false;
     // Validation builds only: a deliberately wrong (negative-control) resume never parks its slot.
     bool resume_no_park = false;
     // DS41_PREFIX_CANCEL_PARK: lengths of the copied checkpoint snapshots that were still valid

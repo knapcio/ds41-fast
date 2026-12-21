@@ -170,9 +170,18 @@ struct Provenance {
     bool    strict_frozen = false; // no further extension (state not cold-equivalent)
     // Level 2: [0, relaxed_end) was produced by contiguous single-slot prefill
     // chunks whose dispatch class equals that of a full chunk C (see dispatch_class).
+    // DS41_PREFIX_MICRO_CONT: a micro-continuation that ran with forced prefill kernels counts as
+    // such a chunk (it runs the kernels of the cold chunk that covers it).
     int32_t relaxed_end   = 0;
+    // Rows [small_start, small_end) of ONE cold chunk (small_start is its first row and is
+    // <= relaxed_end) that single-slot chunks of <= 1024 rows wrote with the BINV small-M kernels.
+    // They equal a cold run only while that cold chunk itself has <= 1024 rows, so they never count
+    // towards relaxed_end. Empty when small_end <= small_start. Not kept by the NVMe tier.
+    int32_t small_start   = 0;
+    int32_t small_end     = 0;
 
     void reset() noexcept { *this = Provenance{}; }
+    void clear_small() noexcept { small_start = small_end = 0; }
 
     // After an existing PREFIX_PARK checkpoint adoption at `len` (or any
     // truncation): entries below len are untouched, the next chunk starts at
@@ -181,12 +190,16 @@ struct Provenance {
         if (len < 0) len = 0;
         strict_end = std::min(strict_end, floor_to(len, std::max(1, strict_chunk)));
         relaxed_end = std::min(relaxed_end, len);
+        small_end = std::min(small_end, len);
+        if (small_end <= small_start) clear_small();
         strict_frozen = true;
     }
 
-    // Called on rank 0 after every successful single-slot prefill forward.
+    // Called on rank 0 after every successful single-slot prefill forward. `forced_prefill_class`:
+    // the chunk ran with kFwdFlagForcePrefillClass (m <= 1024, prefill kernels on every layer).
     void observe_prefill_chunk(int32_t pos0, int32_t m, int32_t prompt_total_len, int32_t chunk_c,
-                               const DispatchThresholds& th = DispatchThresholds{}) noexcept {
+                               const DispatchThresholds& th = DispatchThresholds{},
+                               bool forced_prefill_class = false) noexcept {
         if (pos0 < 0 || m <= 0) return;
         const int64_t end = static_cast<int64_t>(pos0) + m;
         // Level 1.
@@ -198,11 +211,35 @@ struct Provenance {
             strict_chunk = chunk_c;
         }
         // Level 2.
-        if (m > kBinvSmallMaxM && chunk_c > 0 && dispatch_class(m, th) == dispatch_class(chunk_c, th) &&
-            pos0 <= relaxed_end && end > relaxed_end) {
+        const bool full_class = (m > kBinvSmallMaxM)
+            ? (chunk_c > 0 && dispatch_class(m, th) == dispatch_class(chunk_c, th))
+            : forced_prefill_class;
+        if (full_class && pos0 <= relaxed_end && end > relaxed_end) {
             relaxed_end = static_cast<int32_t>(std::min<int64_t>(end, INT32_MAX));
         }
+        observe_small_rows(pos0, m, end, chunk_c, forced_prefill_class);
     }
+
+private:
+    // Small-M rows start at a cold chunk boundary or extend the recorded rows of that chunk.
+    void observe_small_rows(int32_t pos0, int32_t m, int64_t end, int32_t chunk_c, bool forced) noexcept {
+        const int32_t c = (chunk_c / 2) * 2; // long_lane_chunk()
+        const bool small = m <= kBinvSmallMaxM && !forced && c > 0;
+        if (small && pos0 % c == 0) {
+            clear_small();
+            if (pos0 <= relaxed_end) {
+                small_start = pos0;
+                small_end = static_cast<int32_t>(end);
+            }
+        } else if (small && pos0 > small_start && pos0 <= small_end && end - small_start <= kBinvSmallMaxM) {
+            small_end = static_cast<int32_t>(end);
+        } else if (pos0 < small_end) {
+            small_end = pos0; // rewritten by a chunk that no cold run of <= 1024 rows matches
+            if (small_end <= small_start) clear_small();
+        }
+    }
+
+public:
 };
 
 struct Plan {
@@ -350,16 +387,21 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
 // folded in whenever prefix parking is on (`park`).
 // Version 6: CMD_FORWARD bit 21 (kFwdFlagVisionClass, DS41_PREFIX_XMODAL).
 // Version 7: all-rank CMD_ADOPT_PARKED admission runs a pre-flush boundary vote before run_resume_admission.
-// `inflight` (DS41_PREFIX_INFLIGHT_SHARE, only with level > 0): a CMD_ADOPT_PARKED resume may name
-// a live donor slot. The wire format is unchanged, so off keeps the tag of a build without it.
-inline constexpr uint64_t kResumeProtoVersion = 7;
+// Version 8: CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass, DS41_PREFIX_MICRO_CONT).
+// Ranks that disagree about one of these toggles fail at boot. Each has its own bit:
+//   0x00100000 share, 0x00200000 park,
+//   0x00400000 inflight (DS41_PREFIX_INFLIGHT_SHARE, only with level > 0): a CMD_ADOPT_PARKED resume
+//              may name a live donor slot; the wire format is the same,
+//   0x00800000 micro (DS41_PREFIX_MICRO_CONT).
+inline constexpr uint64_t kResumeProtoVersion = 8;
 inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false,
-                                            bool inflight = false) noexcept {
-    return (level <= 0 && !share && !park)
+                                            bool inflight = false, bool micro = false) noexcept {
+    return (level <= 0 && !share && !park && !micro)
                ? 0ULL
                : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) |
                   (static_cast<uint64_t>(level < 0 ? 0 : (level & 0xFF)) << 24) | (share ? 0x00100000ULL : 0ULL) |
-                  (park ? 0x00200000ULL : 0ULL) | ((inflight && level > 0) ? 0x00400000ULL : 0ULL));
+                  (park ? 0x00200000ULL : 0ULL) | ((inflight && level > 0) ? 0x00400000ULL : 0ULL) |
+                  (micro ? 0x00800000ULL : 0ULL));
 }
 
 // All-rank admission protocol for a resume (CMD_ADOPT_PARKED + kAdoptFlagResume): every rank
@@ -419,6 +461,34 @@ inline bool share_enabled_from_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_SHARE");
     if (!e || !*e) return true;
     return std::strcmp(e, "0") != 0;
+}
+
+// DS41_PREFIX_MICRO_CONT (default 0; "1" = on): a checkpoint continuation of <= 1024 rows may run
+// from the prompt-end checkpoint in the kernel class of the cold run (micro_continuation_gate).
+inline bool micro_cont_enabled_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
+    return e && std::strcmp(e, "1") == 0;
+}
+// What the toggle needs: prefix parking, and kernels whose per-row results do not depend on the
+// chunk size (BINV exact math, CED with the exact trim). cuBLASLt prefill GEMMs run only above
+// 1,024 rows, so a forced small chunk could not repeat them.
+inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact, bool cublaslt) noexcept {
+    return park && binv_exact && ced_exact && !cublaslt;
+}
+
+// CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass in the engine).
+inline constexpr uint32_t kForwardFlagForcePrefillClass = 1u << 24;
+// Chunks that may carry it: 1..1024 prompt rows inside [0, prompt_total_len).
+inline constexpr bool force_prefill_rows_ok(int64_t rows, int64_t pos0, uint64_t prompt_total_len) noexcept {
+    return rows >= 1 && rows <= kBinvSmallMaxM && pos0 >= 0 && prompt_total_len > 0 &&
+           static_cast<uint64_t>(pos0 + rows) <= prompt_total_len;
+}
+// Worker check of a CMD_FORWARD header, before its arrays are read. `excluded`: the flags that never
+// go with the bit. A frame without the bit always passes.
+inline constexpr bool force_prefill_wire_ok(uint32_t flags, uint32_t excluded, uint32_t rows,
+                                            uint32_t prompt_total_len) noexcept {
+    return (flags & kForwardFlagForcePrefillClass) == 0u ||
+           ((flags & excluded) == 0u && force_prefill_rows_ok(rows, 0, prompt_total_len));
 }
 
 // A checkpoint can be shared only from a copied (host) snapshot of exactly the hit length:
@@ -548,6 +618,8 @@ inline const char* ckpt_gate_reason(CkptGate g) noexcept {
 struct CkptGateResult {
     CkptGate verdict = CkptGate::kBadInputs;
     int32_t first_chunk = 0; // rows of the first continuation chunk (0 for an exact hit)
+    bool micro = false;               // a continuation of <= 1024 rows (DS41_PREFIX_MICRO_CONT)
+    bool force_prefill_class = false; // run the first chunk with the prefill kernels
     bool allowed() const noexcept { return verdict == CkptGate::kAllow; }
 };
 
@@ -570,14 +642,65 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
     return true;
 }
 
+// DS41_PREFIX_MICRO_CONT: continuation of 1..1024 rows from the prompt-end checkpoint.
+//
+// Let B be the first row of the cold run's last chunk and F = P - B its rows. Every recomputed row
+// must run in the class of the cold chunk that covers it, and every kept row must have been written
+// in that class:
+//   hit <  B:            the continuation crosses B. [hit, B) belongs to a full cold chunk: the first
+//                        chunk is B - hit rows, FORCED. [B, P) is the cold run's own last chunk.
+//   hit >= B, F <= 1024: the cold chunk ran the small-M kernels: NOT forced. The kept rows [B, hit)
+//                        must be small-M rows too (Provenance::small_*; none when hit == B).
+//   hit >= B, F in the full-chunk class: FORCED. All rows below hit must be full-class rows.
+//   hit >= B, F between the two: refused, as for long continuations. With the default
+//                        DS41_PREFIX_CLASS_MIN_M=1025 nothing lies between; with the compiled class
+//                        it is 1,025..4,095.
+// The class follows F, not the rows of the continuation: 16,884 + 270 has F = 770 (not forced),
+// 20,480 + 270 has F = 4,366 (forced).
+inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
+                                              const Provenance& prov, const DispatchThresholds& th) noexcept {
+    CkptGateResult r;
+    const int32_t c = long_lane_chunk(chunk);
+    const int32_t rows = prompt_len - hit;
+    if (c <= kBinvSmallMaxM || hit <= 0 || rows <= 0 || rows > kBinvSmallMaxM) return r;
+    if (ckpt_id != 0) { // the finish-end checkpoint holds decode-written rows
+        r.verdict = CkptGate::kNotPromptEnd;
+        return r;
+    }
+    const int32_t b = ((prompt_len - 1) / c) * c;
+    const int32_t cold_final = prompt_len - b;
+    const bool crosses = hit < b;
+    const bool small_class = !crosses && cold_final <= kBinvSmallMaxM;
+    if (!crosses && !small_class && dispatch_class(cold_final, th) != dispatch_class(chunk, th)) {
+        r.verdict = CkptGate::kColdFinalClass;
+        return r;
+    }
+    const bool kept_ok = small_class
+        ? (prov.relaxed_end >= b && (hit == b || (prov.small_start == b && prov.small_end >= hit)))
+        : prov.relaxed_end >= hit;
+    if (!kept_ok) {
+        r.verdict = CkptGate::kProvenance;
+        return r;
+    }
+    r.verdict = CkptGate::kAllow;
+    r.first_chunk = crosses ? b - hit : rows;
+    r.micro = true;
+    r.force_prefill_class = !small_class;
+    return r;
+}
+
 inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
                                       const Provenance& prov,
-                                      const DispatchThresholds& th = DispatchThresholds{}) noexcept {
+                                      const DispatchThresholds& th = DispatchThresholds{},
+                                      bool micro_cont_enabled = false) noexcept {
     CkptGateResult r;
     if (chunk <= kBinvSmallMaxM || hit <= 0 || prompt_len <= 0 || hit > prompt_len) return r;
     if (hit == prompt_len) {
         r.verdict = (ckpt_id == 0) ? CkptGate::kAllow : CkptGate::kNotPromptEnd;
         return r;
+    }
+    if (micro_cont_enabled && prompt_len - hit <= kBinvSmallMaxM) {
+        return micro_continuation_gate(ckpt_id, hit, prompt_len, chunk, prov, th);
     }
     const uint32_t cls = dispatch_class(chunk, th);
     const int32_t cold_c = long_lane_chunk(chunk);
@@ -651,16 +774,18 @@ inline constexpr int32_t kMinInflightShareTokens = 8192;
 inline constexpr int32_t kMinInflightGainTokens  = 4096;
 
 // Provenance of a prompt after the chunks it still has to prefill: `first_chunk` rows (0 = a full
-// chunk), then full chunks, exactly as the long-prefill lane cuts them.
+// chunk), then full chunks, exactly as the long-prefill lane cuts them. `first_forced`: the first
+// chunk runs with the prefill kernels (DS41_PREFIX_MICRO_CONT).
 inline Provenance predict_prompt_provenance(Provenance pv, int32_t prefill_done, int32_t first_chunk,
                                             int32_t prompt_len, int32_t chunk,
-                                            const DispatchThresholds& th = DispatchThresholds{}) noexcept {
+                                            const DispatchThresholds& th = DispatchThresholds{},
+                                            bool first_forced = false) noexcept {
     const int32_t c = long_lane_chunk(chunk);
     if (c <= 0 || prefill_done < 0) return pv;
     int32_t m = first_chunk > 0 ? std::min(first_chunk, c) : c;
-    for (int32_t pos = prefill_done; pos < prompt_len; pos += m, m = c) {
+    for (int32_t pos = prefill_done; pos < prompt_len; pos += m, m = c, first_forced = false) {
         m = std::min(m, prompt_len - pos);
-        pv.observe_prefill_chunk(pos, m, prompt_len, chunk, th);
+        pv.observe_prefill_chunk(pos, m, prompt_len, chunk, th, first_forced);
     }
     return pv;
 }
@@ -677,6 +802,7 @@ struct LiveDonor {
     int32_t  prompt_len = 0;
     int32_t  prefill_done = 0;        // completed prefill chunks only
     int32_t  first_chunk = 0;         // rows of its next chunk if not a full one, else 0
+    bool     first_forced = false;    // that chunk runs with the prefill kernels (DS41_PREFIX_MICRO_CONT)
     int32_t  seq_len = 0;             // positions its slot holds now
     bool     redirect_armed = false;  // first replay chunk pending: seq_len is not the kept length yet
     bool     cancelled = false;
@@ -759,7 +885,8 @@ InflightChoice choose_live_donor(const InflightRequest& rq, const std::vector<Li
         if (d.prefilling()) {
             in.donor_len = d.prompt_len;
             in.lcp = lcp;
-            in.prov = predict_prompt_provenance(d.prov, d.prefill_done, d.first_chunk, d.prompt_len, rq.chunk, rq.disp);
+            in.prov = predict_prompt_provenance(d.prov, d.prefill_done, d.first_chunk, d.prompt_len, rq.chunk, rq.disp,
+                                                d.first_forced);
             const Plan p = plan_best(rq.level, in);
             if (worth(p)) take(later, InflightAction::kHold, p, d);
         }
