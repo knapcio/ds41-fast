@@ -14,7 +14,9 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_ced_w2_tiled.cuh"
+#include "ds41_conc_unify.hpp"
 #include "ds41_decode_fused.cuh"
+#include "ds41_decode_graph.hpp"
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_dspark_packed_head.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
@@ -35,6 +37,7 @@
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_router_l2_prefetch.hpp"
+#include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_ytree_cont.hpp"
 
@@ -131,6 +134,12 @@ int main() {
         "DS41_KV_BATCH_SNAPSHOT",
         "DS41_DSPARK_PROLOGUE_COMMIT_FIX",
         "DS41_MULTISLOT_SYNC_OPT",
+        "DS41_PREFILL_SRTF",
+        "DS41_C64_COPY_ONLY",
+        "DS41_DECODE_MAX_M",
+        "DS41_CSA2_SHARED_BIGM",
+        "DS41_PREFIX_INFLIGHT_SHARE",
+        "DS41_PREFIX_MICRO_CONT",
     };
     for (const char* k : cleared) unsetenv(k);
 
@@ -233,6 +242,16 @@ int main() {
         assert(ds41::multislot_sync::env_dspark_prologue_commit_fix() == false);
         assert(ds41::multislot_sync::env_multislot_sync_opt() == false);
     }
+    // v0.12.0 defaults (the 1,025-row class and K0 = 0 are checked above). The engine reads the same parsers.
+    const auto srtf         = [] { return ds41::PrefillOrder::from_env().srtf; };
+    const auto copy_only    = [] { return ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY")); };
+    const auto decode_max_m = [] { return ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M")); };
+    assert(srtf() == true);
+    assert(copy_only() == true);
+    assert(decode_max_m() == 192);
+    assert(ds41::runtime::csa2_shared_bigm_enabled() == true);
+    assert(ds41::prefix_resume::inflight_share_enabled_from_env() == true);
+    assert(ds41::prefix_resume::micro_cont_enabled_from_env() == false);
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
     for (const auto& [text, want] : {std::pair<const char*, int>{"", 1025}, {"1025", 1025}, {"1", 1025}, {"1024", 1025},
@@ -345,6 +364,21 @@ int main() {
     unsetenv("DS41_C1_PLD_STOCHASTIC");
     unsetenv("DS41_LMHEAD_PDL");
     unsetenv("DS41_KV_BATCH_SNAPSHOT");
+    // v0.12.0 rollback overrides. K0 = 48 brings the crossover back and leaves copy-only drafts on.
+    setenv("DS41_C64_K0_MIN_SLOTS", "48", 1);
+    assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 48 && copy_only() == true);
+    setenv("DS41_C64_COPY_ONLY", "0", 1);
+    assert(copy_only() == false);
+    setenv("DS41_PREFILL_SRTF", "0", 1);
+    assert(srtf() == false);
+    setenv("DS41_DECODE_MAX_M", "96", 1);
+    assert(decode_max_m() == 96);
+    setenv("DS41_CSA2_SHARED_BIGM", "0", 1);
+    assert(ds41::runtime::csa2_shared_bigm_enabled() == false);
+    setenv("DS41_PREFIX_INFLIGHT_SHARE", "0", 1);
+    assert(ds41::prefix_resume::inflight_share_enabled_from_env() == false);
+    setenv("DS41_PREFIX_MICRO_CONT", "1", 1);
+    assert(ds41::prefix_resume::micro_cont_enabled_from_env() == true);
 
     std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults and overrides verified)\n");
     return 0;

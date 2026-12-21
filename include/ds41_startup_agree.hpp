@@ -647,4 +647,24 @@ inline uint64_t fold_c1_adapt_startup_agreement(
     return h;
 }
 
+// DS41_PREFILL_SRTF / DS41_C64_COPY_ONLY: only rank 0 acts on them, when it schedules a step. They are
+// agreed on anyway, so ranks started from different configurations refuse to boot. Always folded.
+inline uint64_t fold_scheduler_startup_agreement(
+    uint64_t binary_digest_u64,
+    bool prefill_srtf,
+    bool c64_copy_only
+) noexcept {
+    const uint8_t tag[6] = {
+        'S', 'C', 'H', '1',
+        static_cast<uint8_t>(prefill_srtf ? 1u : 0u),
+        static_cast<uint8_t>(c64_copy_only ? 1u : 0u),
+    };
+    uint64_t h = binary_digest_u64;
+    for (const uint8_t b : tag) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 } // namespace ds41

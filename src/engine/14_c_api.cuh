@@ -1014,6 +1014,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     &eff_min_free_mib, sizeof(eff_min_free_mib));
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &eng->c64_k0_min_slots, sizeof(eng->c64_k0_min_slots));
+                local_agree.binary_digest_u64 = ds41::fold_scheduler_startup_agreement(
+                    local_agree.binary_digest_u64, eng->prefill_order.srtf, eng->c64_copy_only);
                 constexpr uint64_t ctrl_stride = ds41::ctrl::kRdmaCtrlSlotBytes;
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &ctrl_stride, sizeof(ctrl_stride));
