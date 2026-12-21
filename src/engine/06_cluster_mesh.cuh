@@ -1210,7 +1210,7 @@ public:
         hooks.sp_w2_overlap_enabled     = sp_w2_overlap_enabled_;
         hooks.ring_decode_ag_enabled    = ring_direct_active() && ring_decode_ag_enabled_;
         hooks.dspark_ring_graph_enabled = ring_direct_active() && dspark_ring_graph_enabled_;
-        hooks.cluster_active            = active_;
+        hooks.cluster_active            = is_active();
         hooks.vision_roce_bcast_enabled = vision_roce_bcast_active();
         hooks.poison_ring               = [this]() { this->mark_poisoned(); };
         hooks.abort_transport           = [this]() noexcept { this->abort_after_vision_fault(); };
