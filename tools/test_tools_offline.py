@@ -743,7 +743,45 @@ def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
     s_ok2, _, s_hits2 = scan_mod.scan_sass_text(sass_bad)
     assert not s_ok2 and len(s_hits2) == 1 and s_hits2[0][1] == "bad_kernel"
 
+    # Reviewed manifest: passes reviewed kernel/opcode/count, fails closed on
+    # count increase, unreviewed cache-policy variant, unlisted func, or strict-zero.
+    rev_fn = "_ZN4ds414comm33ds41_ring_unpack_idx_q_a2a_kernelEPNS0_20GpuDirectRingControlEP5uint4S4_mmmmPKNS0_15GpuRingDevStateEPKS3_S9_"
+    sass_rev_ok = f"Function : {rev_fn}\n  /*0010*/ LDG.E.ENL2.256 R4, [R2.64] ;\n"
+    assert scan_mod.scan_sass_text(sass_rev_ok)[0]
+    assert not scan_mod.scan_sass_text(sass_rev_ok, allowed_manifest={})[0]
+    # Count > per-occurrence cap (1) MUST fail
+    sass_rev_over = (
+        f"Function : {rev_fn}\n"
+        "  /*0010*/ LDG.E.ENL2.256 R4, [R2.64] ;\n"
+        "  /*0020*/ LDG.E.ENL2.256 R8, [R2.64+0x20] ;\n"
+    )
+    assert not scan_mod.scan_sass_text(sass_rev_over)[0]
+    # Unreviewed opcode / eviction variant (e.g. .EF or plain LDG.E.256) MUST fail
+    sass_rev_bad_op = f"Function : {rev_fn}\n  /*0010*/ LDG.E.ENL2.EF.256 R4, [R2.64] ;\n"
+    assert not scan_mod.scan_sass_text(sass_rev_bad_op)[0]
+
+    # PTX manifest: reviewed kernel + allowed opcode passes; .nc / L1::evict_first or count+1 fails
     ptx_hdr = ".version 8.8\n.target sm_121a\n.address_size 64\n"
+    ptx_rev_ok = (
+        ptx_hdr
+        + f".visible .entry {rev_fn}() {{\n"
+        + "  ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4];\n}\n"
+    )
+    assert scan_mod.scan_ptx_text(ptx_rev_ok)[0]
+    assert not scan_mod.scan_ptx_text(ptx_rev_ok, allowed_manifest={})[0]
+    ptx_rev_nc = (
+        ptx_hdr
+        + f".visible .entry {rev_fn}() {{\n"
+        + "  ld.global.nc.L1::evict_first.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4];\n}\n"
+    )
+    assert not scan_mod.scan_ptx_text(ptx_rev_nc)[0]
+    ptx_rev_over = (
+        ptx_hdr
+        + f".visible .entry {rev_fn}() {{\n"
+        + "  ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4];\n"
+        + "  ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4+32];\n}\n"
+    )
+    assert not scan_mod.scan_ptx_text(ptx_rev_over)[0]
     ptx_clean = (
         ptx_hdr
         + "/* multiline comment:\n   ld.global.v8.u32 {r0,r1,r2,r3,r4,r5,r6,r7}, [rd];\n*/\n"
