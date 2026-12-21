@@ -316,6 +316,7 @@ Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continua
 - Usage: OpenAI responses report the reused prompt tokens in `usage.prompt_tokens_details.cached_tokens`; Anthropic responses move them from `input_tokens` to `cache_read_input_tokens` (`cache_creation_input_tokens` is 0). `/metrics` counts `ds41_prefix_requests_total{outcome="exact|checkpoint|resume|miss"}`, the reused and prefilled tokens, cancel parks and shared adoptions.
 - Streams send a keepalive while no token has arrived for `DS41_SSE_KEEPALIVE_SECS` (default 10, `0` = off): an Anthropic `ping` event or an SSE comment line for OpenAI clients. A long cold prefill no longer looks idle to client or proxy timeouts.
 - A cancelled request (Esc, disconnect, timeout) keeps its cached prefix (`DS41_PREFIX_CANCEL_PARK`), and a checkpoint hit no longer takes the parked conversation away from other requests (`DS41_PREFIX_SHARE`).
+- Requests that arrive together with a shared uncached prefix of at least 8,192 tokens prefill it once (`DS41_PREFIX_INFLIGHT_SHARE`): the first one computes it, the others wait and resume from it while it keeps running. The engine logs `prefix_inflight hold` for a waiting request, then `prefix_resume ... live=1 held_ms=...` when it resumes, or `prefix_inflight release` when it has to prefill cold. `/metrics` counts the final outcome, but the usage fields of a request that waited report 0 reused tokens, because they are filled in at admission.
 - Any change at the head of the prompt is a full miss: another reasoning-effort bucket, thinking on/off, or a changed tool list (tools render into the system block). The prompt text decides the model's output, so the server does not rewrite it to improve caching.
 - Images (Native Vision, on by default): text and image requests reuse each other's prefix, up to the first image that differs. See [vision.md](vision.md#prefix-reuse-and-feature-cache).
 - The previous answer is normally prefilled again on the next turn: clients send back trimmed or re-rendered text that does not tokenize to the generated tokens, so the match ends at the previous prompt end.
@@ -335,7 +336,8 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding. The official format also takes `response_format` as a field of a system message, which is supported |
 | Anthropic `input_schema` tools | Written as an OpenAI function: `name`, `description`, `parameters`. Other tool fields are dropped |
 | Anthropic text after a `tool_use` block | All text first, then the calls |
-| Anthropic `redacted_thinking`, `is_error`, `cache_control` | Dropped |
+| Anthropic `redacted_thinking`, `is_error` | Dropped |
+| Anthropic `cache_control` | Not part of the prompt, and not needed: shared prefixes are found by comparing tokens. With `DS41_PROFILE_STEP=1` the `[ds41_prof] Anthropic SSE` line counts the markers (`cache_control=tools:1,system:1,messages:2`) |
 | Several `thinking` blocks in one message | Joined with a blank line |
 | Image in a system or assistant message | HTTP 400 |
 | Image placeholder text typed by a user | Encoded as ordinary text. The official encoder refuses it |

@@ -1,5 +1,6 @@
-// Host tests for DS41_PREFILL_SRTF: order of long prompts, wait bound, 32K pairing while other
-// prompts wait, and the cut cadence of adaptive slicing with a prefill queue.
+// Host tests for DS41_PREFILL_SRTF: order of long prompts, priority of a prompt that held requests
+// wait for (DS41_PREFIX_INFLIGHT_SHARE), wait bound, 32K pairing while other prompts wait, and the
+// cut cadence of adaptive slicing with a prefill queue.
 //
 // The last part runs the shipping planners (plan_interleaved_prefill, plan_paired_32k, in_grace,
 // hold_for_decode, plan_cut) through a step loop shaped like step_locked_tp4 with a cost model
@@ -78,6 +79,29 @@ static void test_order() {
     }
 }
 
+// A prompt whose prefix other requests wait for (PrefillQueueItem::unblock_tokens) goes first.
+static void test_leader_priority() {
+    // 100K leader against a shorter prompt nobody waits for.
+    CHECK(pick({{1, 100000, 100000, 0, 60000}, {2, 20000, 20000, 9}}, kSrtf) == 1);
+    CHECK(pick({{1, 100000, 100000, 0, 60000}, {2, 20000, 20000, 9}}, kRr) == 2); // round-robin: longest wait
+    // Its followers are released: back to the shortest prompt.
+    CHECK(pick({{1, 40000, 100000, 0, 0}, {2, 20000, 20000, 9}}, kSrtf) == 2);
+    // Two leaders: the nearest release, whatever their own length; then the usual order.
+    CHECK(pick({{1, 30000, 30000, 0, 25000}, {2, 90000, 90000, 0, 9000}}, kSrtf) == 2);
+    CHECK(pick({{1, 30000, 30000, 0, 9000}, {2, 29000, 29000, 0, 9000}}, kSrtf) == 2);
+    CHECK(pick({{5, 30000, 30000, 0, 9000}, {4, 30000, 30000, 0, 9000}}, kSrtf) == 4);
+    // The wait bound holds against leaders too, and a leader ages like any other prompt.
+    CHECK(pick({{1, 100000, 100000, 0, 60000}, {2, 20000, 20000, N}}, kSrtf) == 2);
+    CHECK(pick({{1, 100000, 100000, N, 60000}, {2, 20000, 20000, N}}, kSrtf) == 1);
+    CHECK(pick({{1, 100000, 100000, N, 60000}, {2, 20000, 20000, N + 1}}, kSrtf) == 2);
+    // Short prompts keep their micro-turns.
+    PrefillFairness f;
+    for (int turn = 0; turn < 8; ++turn) {
+        const auto p = plan({{1, 131072, 131072, 0, 90000}, {3, 100, 100, 0}}, kSrtf, &f);
+        CHECK(p.size() == 1u && p[0].is_short == (turn % 4 != 3));
+    }
+}
+
 // The scheduler before DS41_PREFILL_SRTF, copied.
 static std::vector<PrefillSlicePlan> legacy_plan(const std::vector<PrefillQueueItem>& queue, int32_t fixed_long_chunk,
                                                  int32_t short_thresh, int32_t max_short, PrefillFairness* fairness) {
@@ -117,7 +141,8 @@ static void test_flag_off_is_legacy() {
         const int n = static_cast<int>(rng() % 9);
         for (int i = 0; i < n; ++i) {
             const int32_t total = (rng() % 3) ? 513 + static_cast<int32_t>(rng() % 140000) : 1 + static_cast<int32_t>(rng() % 512);
-            q.push_back({static_cast<uint64_t>(i * 3 + 1), static_cast<int32_t>(rng() % static_cast<uint32_t>(total + 1)), total, rng() % 60u});
+            q.push_back({static_cast<uint64_t>(i * 3 + 1), static_cast<int32_t>(rng() % static_cast<uint32_t>(total + 1)), total, rng() % 60u,
+                         rng() % 4u ? 0 : 1 + static_cast<int32_t>(rng() % 60000u)});
         }
         std::shuffle(q.begin(), q.end(), rng);
         const auto want = legacy_plan(q, kChunk, kShort, 16, &a);
@@ -128,11 +153,14 @@ static void test_flag_off_is_legacy() {
         for (size_t i = 0; i < want.size(); ++i)
             for (const auto& got : {off[i], dflt[i]})
                 CHECK(got.request_id == want[i].request_id && got.chunk_tokens == want[i].chunk_tokens && got.is_short == want[i].is_short);
-        // Pairing without the flag: only when nobody else waits, as before.
+        // Pairing without the flag: only when nobody else waits, as before, and no held request can
+        // resume after the first chunk.
         size_t waiting = 0;
         for (const auto& e : q) waiting += e.remaining_tokens > 0;
         for (const auto& e : q)
-            if (e.remaining_tokens > 0) CHECK(ds41::prefill_must_yield_after_chunk(q, e.request_id, kShort, kRr) == (waiting > 1u));
+            if (e.remaining_tokens > 0)
+                CHECK(ds41::prefill_must_yield_after_chunk(q, e.request_id, kShort, kRr, kChunk) ==
+                      (waiting > 1u || (e.unblock_tokens > 0 && e.unblock_tokens <= kChunk)));
     }
 }
 
@@ -145,7 +173,7 @@ static void test_chunks_do_not_depend_on_order() {
         for (int i = 0; i < n; ++i) total.push_back(600 + static_cast<int32_t>(rng() % 140000));
         for (const PrefillOrder o : {kRr, kSrtf, PrefillOrder{true, 2u}}) {
             std::vector<PrefillQueueItem> q;
-            for (int i = 0; i < n; ++i) q.push_back({static_cast<uint64_t>(i), total[size_t(i)], total[size_t(i)], 0});
+            for (int i = 0; i < n; ++i) q.push_back({static_cast<uint64_t>(i), total[size_t(i)], total[size_t(i)], 0, i % 3 ? 0 : 1 + i});
             std::vector<int32_t> done(static_cast<size_t>(n), 0);
             PrefillFairness f;
             for (;;) {
@@ -176,7 +204,10 @@ static void test_wait_bound() {
         std::map<uint64_t, uint32_t> gap; // turns since the last chunk, counted here
         int big_chunks = 0;
         for (int turn = 0; turn < 3000 && big_chunks < 8; ++turn) {
-            while (q.size() < Q) q.push_back({next_id++, 513 + static_cast<int32_t>(rng() % 3000), 4000, 0});
+            while (q.size() < Q) { // every third trial: the newcomers are all leaders
+                const int32_t left = 513 + static_cast<int32_t>(rng() % 3000);
+                q.push_back({next_id++, left, 4000, 0, trial % 3 ? 0 : left});
+            }
             if (trial % 2) q.push_back({next_id++, 100, 100, 0}); // a micro prompt every turn
             const auto p = plan(q, kSrtf, &f);
             CHECK(!p.empty());
@@ -210,17 +241,25 @@ static void test_wait_bound() {
 
 static void test_pairing_rule() {
     const std::vector<PrefillQueueItem> four{{1, 131072, 131072, 0}, {2, 131072, 131072, 0}, {3, 131072, 131072, 0}, {4, 131072, 131072, 0}};
-    CHECK(!ds41::prefill_must_yield_after_chunk(four, 1, kShort, kSrtf));
-    CHECK(ds41::prefill_must_yield_after_chunk(four, 1, kShort, kRr));
-    CHECK(!ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, 40}}, 1, kShort, kSrtf)); // alone: always
-    CHECK(!ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, 0}}, 1, kShort, kRr));
+    CHECK(!ds41::prefill_must_yield_after_chunk(four, 1, kShort, kSrtf, kChunk));
+    CHECK(ds41::prefill_must_yield_after_chunk(four, 1, kShort, kRr, kChunk));
+    CHECK(!ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, 40}}, 1, kShort, kSrtf, kChunk)); // alone: always
+    CHECK(!ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, 0}}, 1, kShort, kRr, kChunk));
     // A short prompt waits.
-    CHECK(ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, 0}, {2, 100, 100, 0}}, 1, kShort, kSrtf));
+    CHECK(ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, 0}, {2, 100, 100, 0}}, 1, kShort, kSrtf, kChunk));
     // Another prompt's bound expires at the next boundary; one turn earlier it does not.
-    CHECK(ds41::prefill_must_yield_after_chunk({{1, 32768, 131072, 0}, {2, 131072, 131072, N - 1}}, 1, kShort, kSrtf));
-    CHECK(!ds41::prefill_must_yield_after_chunk({{1, 32768, 131072, 0}, {2, 131072, 131072, N - 2}}, 1, kShort, kSrtf));
+    CHECK(ds41::prefill_must_yield_after_chunk({{1, 32768, 131072, 0}, {2, 131072, 131072, N - 1}}, 1, kShort, kSrtf, kChunk));
+    CHECK(!ds41::prefill_must_yield_after_chunk({{1, 32768, 131072, 0}, {2, 131072, 131072, N - 2}}, 1, kShort, kSrtf, kChunk));
     // The chosen prompt runs only because of its age.
-    CHECK(ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, N}, {2, 32768, 32768, 0}}, 1, kShort, kSrtf));
+    CHECK(ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, N}, {2, 32768, 32768, 0}}, 1, kShort, kSrtf, kChunk));
+    // A held request can resume after the first chunk of the pair (alone in the queue, both orders);
+    // one row later it cannot. Another prompt's leader state does not matter.
+    for (const PrefillOrder o : {kRr, kSrtf}) {
+        CHECK(ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, 0, 1}}, 1, kShort, o, kChunk));
+        CHECK(ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, 0, kChunk}}, 1, kShort, o, kChunk));
+        CHECK(!ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, 0, kChunk + 1}}, 1, kShort, o, kChunk));
+    }
+    CHECK(!ds41::prefill_must_yield_after_chunk({{1, 131072, 131072, 0, 60000}, {2, 131072, 131072, 0, 9000}}, 1, kShort, kSrtf, kChunk));
 }
 
 static void test_cut_cadence() {
@@ -346,7 +385,7 @@ static Result simulate(const std::vector<Job>& jobs, const Policy& pol) {
                 in.prefill_done = jobs[size_t(id)].prompt - o.left;
                 in.prompt_len = jobs[size_t(id)].prompt;
                 in.first_chunk_planned = p[0].chunk_tokens;
-                in.other_prefill_queued = ds41::prefill_must_yield_after_chunk(q, p[0].request_id, kShort, pol.order);
+                in.other_prefill_queued = ds41::prefill_must_yield_after_chunk(q, p[0].request_id, kShort, pol.order, p[0].chunk_tokens);
                 const auto pr = ds41::paired_32k::plan_paired_32k(in);
                 if (last_owner != id) prompt_t0 = t;
                 last_owner = owner = id;
@@ -442,6 +481,7 @@ static void test_model() {
 int main() {
     test_env();
     test_order();
+    test_leader_priority();
     test_flag_off_is_legacy();
     test_chunks_do_not_depend_on_order();
     test_wait_bound();

@@ -350,13 +350,16 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
 // folded in whenever prefix parking is on (`park`).
 // Version 6: CMD_FORWARD bit 21 (kFwdFlagVisionClass, DS41_PREFIX_XMODAL).
 // Version 7: all-rank CMD_ADOPT_PARKED admission runs a pre-flush boundary vote before run_resume_admission.
+// `inflight` (DS41_PREFIX_INFLIGHT_SHARE, only with level > 0): a CMD_ADOPT_PARKED resume may name
+// a live donor slot. The wire format is unchanged, so off keeps the tag of a build without it.
 inline constexpr uint64_t kResumeProtoVersion = 7;
-inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false) noexcept {
+inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false,
+                                            bool inflight = false) noexcept {
     return (level <= 0 && !share && !park)
                ? 0ULL
                : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) |
                   (static_cast<uint64_t>(level < 0 ? 0 : (level & 0xFF)) << 24) | (share ? 0x00100000ULL : 0ULL) |
-                  (park ? 0x00200000ULL : 0ULL));
+                  (park ? 0x00200000ULL : 0ULL) | ((inflight && level > 0) ? 0x00400000ULL : 0ULL));
 }
 
 // All-rank admission protocol for a resume (CMD_ADOPT_PARKED + kAdoptFlagResume): every rank
@@ -610,6 +613,210 @@ inline bool resume_beats_checkpoint(const Plan& p, bool ckpt_found, int32_t ckpt
     if (!ckpt_found) return true;
     if (ckpt_exact) return false;
     return prefill_cost_rows(p.prompt_len - p.replay_start) < prefill_cost_rows(p.prompt_len - ckpt_hit);
+}
+
+// ============================================================================
+// Single-flight prefix sharing on live donors (`DS41_PREFIX_INFLIGHT_SHARE`, default 1; 0 = only
+// parked slots are donors). Requests that arrive together with a shared uncached prefix compute it
+// once: the first one (the leader) prefills it, the others (followers) resume from its slot.
+//
+// A live slot is a donor under exactly the rules of a parked one. The follower's plan comes from
+// plan_best() with the donor's own provenance, and the attach is the ordinary CMD_ADOPT_PARKED
+// resume with its all-rank vote and rollback, so its output has the same exactness argument.
+// What makes a donor that keeps running safe:
+//   - Provenance grows only after a whole prefill chunk completed and never covers decode rows, so
+//     keep_len <= relaxed_end <= min(positions prefilled, donor prompt). The donor writes only at
+//     or above its sequence length, and a speculative rollback never goes below its prompt end.
+//     keep_len is page-aligned: no page the follower shares is ever written again.
+//   - Every shared page has its own holder count (PageShareCounts). A donor that finishes, is
+//     cancelled, faults or is evicted later only drops its own references.
+//
+// While the leader still prefills the shared part, a follower is held: it owns a slot and its KV
+// budget, and nothing of it is computed. A held request only ever waits for a request that is
+// itself in the prefill queue (never for another held one), so waits cannot form a cycle. When the
+// leader is gone the follower is planned again in the same step: it attaches to what is available,
+// waits for another running request, or prefills cold.
+//
+// Rank 0 only: workers see the same resume command as for a parked donor.
+// ============================================================================
+inline bool inflight_share_enabled_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_INFLIGHT_SHARE");
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0;
+}
+
+// Smallest shared prefix worth an all-rank attach or a wait, and by how much a live donor must beat
+// the best parked match (also: by how much waiting must beat attaching right now).
+inline constexpr int32_t kMinInflightShareTokens = 8192;
+inline constexpr int32_t kMinInflightGainTokens  = 4096;
+
+// Provenance of a prompt after the chunks it still has to prefill: `first_chunk` rows (0 = a full
+// chunk), then full chunks, exactly as the long-prefill lane cuts them.
+inline Provenance predict_prompt_provenance(Provenance pv, int32_t prefill_done, int32_t first_chunk,
+                                            int32_t prompt_len, int32_t chunk,
+                                            const DispatchThresholds& th = DispatchThresholds{}) noexcept {
+    const int32_t c = long_lane_chunk(chunk);
+    if (c <= 0 || prefill_done < 0) return pv;
+    int32_t m = first_chunk > 0 ? std::min(first_chunk, c) : c;
+    for (int32_t pos = prefill_done; pos < prompt_len; pos += m, m = c) {
+        m = std::min(m, prompt_len - pos);
+        pv.observe_prefill_chunk(pos, m, prompt_len, chunk, th);
+    }
+    return pv;
+}
+
+// A slot that may serve as donor: a running request, or a parked slot (serial 0, all positions
+// prefilled) when a held request is planned again.
+struct LiveDonor {
+    int32_t  slot_id = -1;
+    uint64_t request_id = 0;
+    uint64_t serial = 0;              // admission serial; request ids and slots can be reused
+    uint64_t namespace_id = 0;        // model + GLP vector
+    uint64_t salt_id = 0;             // cache_salt
+    const int32_t* tokens = nullptr;  // the donor's prompt
+    int32_t  prompt_len = 0;
+    int32_t  prefill_done = 0;        // completed prefill chunks only
+    int32_t  first_chunk = 0;         // rows of its next chunk if not a full one, else 0
+    int32_t  seq_len = 0;             // positions its slot holds now
+    bool     redirect_armed = false;  // first replay chunk pending: seq_len is not the kept length yet
+    bool     cancelled = false;
+    bool     faulted = false;
+    bool     waiting = false;         // held itself: nothing of it will be computed soon
+    bool     no_reuse = false;        // state that must not be shared (or a refused earlier attach)
+    Provenance prov{};
+
+    bool prefilling() const noexcept { return prefill_done < prompt_len; }
+};
+
+struct InflightRequest {
+    const int32_t* prompt = nullptr;
+    int32_t  prompt_len = 0;
+    uint64_t namespace_id = 0;
+    uint64_t salt_id = 0;
+    int32_t  level = kLevelOff;
+    int32_t  chunk = 0;
+    DispatchThresholds disp{};
+    // Best reuse the parked slots offer: matched tokens and first recomputed position.
+    int32_t  parked_tokens = 0;
+    int32_t  parked_start = 0;
+};
+
+inline bool live_donor_eligible(const LiveDonor& d, const InflightRequest& rq) noexcept {
+    return d.slot_id >= 0 && d.tokens != nullptr && d.namespace_id == rq.namespace_id && d.salt_id == rq.salt_id &&
+           !d.cancelled && !d.faulted && !d.waiting && !d.no_reuse;
+}
+
+enum class InflightAction : uint8_t {
+    kNone = 0,    // no live donor is worth it: the request takes its parked or cold path
+    kAttach = 1,  // the donor already holds everything `plan` keeps
+    kHold = 2,    // `plan` becomes possible once the donor has prefilled past plan.keep_len
+};
+
+struct InflightChoice {
+    InflightAction action = InflightAction::kNone;
+    Plan     plan{};
+    int32_t  slot_id = -1;
+    uint64_t request_id = 0;
+    uint64_t serial = 0;
+    int32_t  donor_done = 0;  // the donor's prefill_done when this was planned
+};
+
+// Best donor for `rq`. `reuse_cap(donor, lcp)` returns the usable part of a token match (images,
+// ds41_prefix_image.hpp). Deterministic in the order of `donors`: the first of equal plans wins.
+template <class ReuseCap>
+InflightChoice choose_live_donor(const InflightRequest& rq, const std::vector<LiveDonor>& donors,
+                                 ReuseCap&& reuse_cap) {
+    InflightChoice now, later;
+    if (rq.level <= kLevelOff || rq.prompt == nullptr || rq.prompt_len < kMinInflightShareTokens) return now;
+    const int32_t min_tokens = std::max(kMinInflightShareTokens, rq.parked_tokens + kMinInflightGainTokens);
+    auto worth = [&](const Plan& p) {
+        return p.found && p.keep_len >= floor_to(min_tokens, kGranule) && p.replay_start > rq.parked_start;
+    };
+    auto take = [](InflightChoice& best, InflightAction action, const Plan& p, const LiveDonor& d) {
+        if (best.plan.found && (p.replay_start < best.plan.replay_start ||
+                                (p.replay_start == best.plan.replay_start && p.keep_len <= best.plan.keep_len))) {
+            return;
+        }
+        best = InflightChoice{action, p, d.slot_id, d.request_id, d.serial, d.prefill_done};
+    };
+    for (const LiveDonor& d : donors) {
+        if (!live_donor_eligible(d, rq) || d.prompt_len < min_tokens) continue;
+        const int32_t match = common_prefix_len(d.tokens, static_cast<size_t>(d.prompt_len),
+                                                rq.prompt, static_cast<size_t>(rq.prompt_len));
+        const int32_t lcp = std::min(match, static_cast<int32_t>(reuse_cap(d, match)));
+        if (lcp < min_tokens) continue;
+        Inputs in{};
+        in.prompt_len = rq.prompt_len;
+        in.chunk = rq.chunk;
+        in.disp = rq.disp;
+        if (!d.redirect_armed) {
+            in.donor_len = std::min(d.seq_len, d.prompt_len);
+            in.lcp = std::min(lcp, in.donor_len);
+            in.prov = d.prov;
+            const Plan p = plan_best(rq.level, in);
+            if (worth(p)) take(now, InflightAction::kAttach, p, d);
+        }
+        if (d.prefilling()) {
+            in.donor_len = d.prompt_len;
+            in.lcp = lcp;
+            in.prov = predict_prompt_provenance(d.prov, d.prefill_done, d.first_chunk, d.prompt_len, rq.chunk, rq.disp);
+            const Plan p = plan_best(rq.level, in);
+            if (worth(p)) take(later, InflightAction::kHold, p, d);
+        }
+    }
+    if (later.plan.found &&
+        (!now.plan.found || later.plan.replay_start >= now.plan.replay_start + kMinInflightGainTokens)) {
+        return later;
+    }
+    return now;
+}
+
+// State of a held request (inactive by default).
+struct InflightHold {
+    uint64_t leader_id = 0;
+    uint64_t leader_serial = 0;  // 0 = not held
+    int32_t  leader_done = 0;    // the leader's prefill_done when the hold was last planned
+    int32_t  keep_len = 0;       // what the leader has to reach
+    bool active() const noexcept { return leader_serial != 0u; }
+    // Rows the leader still has to prefill for this request (PrefillQueueItem::unblock_tokens).
+    // At least 1: until it is planned again it waits for one more command boundary.
+    int32_t rows_left(int32_t leader_prefill_done) const noexcept { return std::max(1, keep_len - leader_prefill_done); }
+};
+
+// Must a held request be planned again? Yes when its leader completed a chunk or left. A cancelled
+// leader whose suspended chunk still has to finish (DS41_PREFILL_SLICE) keeps the hold for that one
+// step: no other prefill can run in it, and afterwards the leader's parked state is a donor.
+inline constexpr bool hold_needs_plan(const InflightHold& h, bool leader_found, uint64_t leader_serial,
+                                      bool leader_terminal, bool leader_owns_suspended_chunk,
+                                      int32_t leader_prefill_done) noexcept {
+    if (!leader_found || leader_serial != h.leader_serial) return true;
+    if (leader_owns_suspended_chunk) return false;
+    return leader_terminal || leader_prefill_done != h.leader_done;
+}
+
+enum class HoldOutcome : uint8_t { kHeld = 0, kAttached = 1, kReleased = 2, kFatal = 3 };
+
+// Next state of one held request. Requests are resolved in admission order, each seeing the result
+// of the ones before it: after a lost leader the first follower takes over and the rest wait for it.
+//   plan()                  -> InflightChoice for the current donors
+//   hold(choice)               records the (new) leader
+//   attach(choice, &done)   -> false if fatal on every rank; done = false after a clean all-rank rollback
+//   release()                  hands the request to the ordinary cold prefill queue
+template <class PlanFn, class HoldFn, class AttachFn, class ReleaseFn>
+HoldOutcome resolve_hold(bool needs_plan, PlanFn&& plan, HoldFn&& hold, AttachFn&& attach, ReleaseFn&& release) {
+    if (!needs_plan) return HoldOutcome::kHeld;
+    const InflightChoice c = plan();
+    if (c.action == InflightAction::kHold) {
+        hold(c);
+        return HoldOutcome::kHeld;
+    }
+    if (c.action == InflightAction::kAttach) {
+        bool committed = false;
+        if (!attach(c, &committed)) return HoldOutcome::kFatal;
+        if (committed) return HoldOutcome::kAttached;
+    }
+    release();
+    return HoldOutcome::kReleased;
 }
 
 } // namespace ds41::prefix_resume
