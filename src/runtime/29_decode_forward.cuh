@@ -1839,11 +1839,15 @@ bool Ds41Tp4Runtime::forward_tokens(
     // async prefill Engram RoCE (since lazy gather calls `cluster_min_host_mem_available_mib()`
     // on `peer_links_`). Once complete, `peer_links_::qp` is 100% idle across L0..L19!
     if (sp_active && enc_cqsp64_needs_lazy_gather_ && cfg_.start_layer < kNumEncoderLayers && env_enc_cqsp64()) {
-        (void)ensure_enc_cqsp64_sharded_gathered(err_out);
+        bool cq_fatal = false;
+        (void)ensure_enc_cqsp64_sharded_gathered(err_out, &cq_fatal);
+        if (cq_fatal) return false;
     }
     if (sp_active && dec_cqsp64_needs_lazy_gather_ && cfg_.end_layer > kNumEncoderLayers &&
         ds41::prefill_cqsp64::env_dec_cqsp64_enabled()) {
-        (void)ensure_dec_cqsp64_sharded_gathered(err_out);
+        bool cq_fatal = false;
+        (void)ensure_dec_cqsp64_sharded_gathered(err_out, &cq_fatal);
+        if (cq_fatal) return false;
     }
     c4_local_topk_ptr_          = nullptr;
     c4_local_topk_n_ptr_        = nullptr;
@@ -3640,12 +3644,16 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     // Pre-gather CQSP-64 encoder weights once across all ranks before checking readiness / arming RoCE.
     if (sp_env_on && comm_.sp_prefill_enabled && weights_->world_size() == 4 &&
         enc_cqsp64_needs_lazy_gather_ && cfg_.start_layer < kNumEncoderLayers && env_enc_cqsp64()) {
-        (void)ensure_enc_cqsp64_sharded_gathered(err_out);
+        bool cq_fatal = false;
+        (void)ensure_enc_cqsp64_sharded_gathered(err_out, &cq_fatal);
+        if (cq_fatal) return false;
     }
     if (sp_env_on && comm_.sp_prefill_enabled && weights_->world_size() == 4 &&
         dec_cqsp64_needs_lazy_gather_ && cfg_.end_layer > kNumEncoderLayers &&
         ds41::prefill_cqsp64::env_dec_cqsp64_enabled()) {
-        (void)ensure_dec_cqsp64_sharded_gathered(err_out);
+        bool cq_fatal = false;
+        (void)ensure_dec_cqsp64_sharded_gathered(err_out, &cq_fatal);
+        if (cq_fatal) return false;
     }
 
     const bool ced_active =

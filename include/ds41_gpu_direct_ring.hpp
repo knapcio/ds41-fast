@@ -5454,7 +5454,7 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_bytes(
     const bool pipeline_2stage = enable_pipeline_2stage && (num_chunks >= 2u);
     const bool has_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u);
 
-    auto launch_stage_signal = [&](size_t ci) {
+    auto launch_stage_signal = [&](size_t ci) -> cudaError_t {
         const size_t off = ci * chunk_cap;
         const size_t cnt = ((quarter_bytes - off) < chunk_cap) ? (quarter_bytes - off) : chunk_cap;
         const size_t stage_q = (skip_self_stage != 0u) ? 3u : 4u;
@@ -5465,17 +5465,24 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_bytes(
         if (sb > block_cap) sb = block_cap;
         if (d_ds) {
             ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(d_ctrl, d_ds);
+            const cudaError_t cerr = cudaGetLastError();
+            if (cerr != cudaSuccess) return cerr;
         }
         ds41_ring_stage_tx_alltoall_bytes_kernel<<<static_cast<unsigned int>(sb), 256, 0, stream>>>(
             d_ctrl, d_in_u8, static_cast<uint64_t>(cnt),
             static_cast<uint64_t>(in_stride), static_cast<uint64_t>(off),
             skip_self_stage, d_ds);
+        {
+            const cudaError_t serr = cudaGetLastError();
+            if (serr != cudaSuccess) return serr;
+        }
         ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
             d_ctrl, GpuDirectRingOp::ALLTOALL_FP8_1HOP,
             static_cast<uint64_t>(cnt), 1u, flags, d_ds);
+        return cudaGetLastError();
     };
 
-    auto launch_wait_unpack = [&](size_t ci, uint64_t seq_lag, bool attach_pf) {
+    auto launch_wait_unpack = [&](size_t ci, uint64_t seq_lag, bool attach_pf) -> cudaError_t {
         const size_t off = ci * chunk_cap;
         const size_t cnt = ((quarter_bytes - off) < chunk_cap) ? (quarter_bytes - off) : chunk_cap;
         const unsigned int wait_thr = (attach_pf && has_pf) ? 256u : 32u;
@@ -5483,6 +5490,10 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_bytes(
             d_ctrl, static_cast<uint64_t>(cnt), 40000000u, seq_lag, d_ds,
             attach_pf ? pf_ptr0 : nullptr, attach_pf ? pf_bytes0 : 0u,
             attach_pf ? pf_ptr1 : nullptr, attach_pf ? pf_bytes1 : 0u);
+        {
+            const cudaError_t werr = cudaGetLastError();
+            if (werr != cudaSuccess) return werr;
+        }
         const size_t unpack_q = (skip_self != 0u) ? 3u : 4u;
         const size_t unpack_work = ((cnt & 15u) == 0u && (out_stride & 15u) == 0u)
             ? ((unpack_q * cnt) >> 4) : (unpack_q * cnt);
@@ -5493,23 +5504,29 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_bytes(
             d_ctrl, d_out_u8, static_cast<uint64_t>(cnt),
             static_cast<uint64_t>(out_stride), static_cast<uint64_t>(off),
             seq_lag, skip_self, d_ds, self_src_for_unpack, static_cast<uint64_t>(in_stride));
+        return cudaGetLastError();
     };
 
     if (pipeline_2stage) {
-        launch_stage_signal(0u);
+        cudaError_t err = launch_stage_signal(0u);
+        if (err != cudaSuccess) return err;
         for (size_t ci = 0u; ci + 1u < num_chunks; ++ci) {
-            launch_stage_signal(ci + 1u);
-            launch_wait_unpack(ci, 1ull, false);
+            err = launch_stage_signal(ci + 1u);
+            if (err != cudaSuccess) return err;
+            err = launch_wait_unpack(ci, 1ull, false);
+            if (err != cudaSuccess) return err;
         }
-        launch_wait_unpack(num_chunks - 1u, 0ull, true);
+        return launch_wait_unpack(num_chunks - 1u, 0ull, true);
     } else {
         for (size_t ci = 0u; ci < num_chunks; ++ci) {
-            launch_stage_signal(ci);
-            launch_wait_unpack(ci, 0ull, (ci + 1u == num_chunks));
+            cudaError_t err = launch_stage_signal(ci);
+            if (err != cudaSuccess) return err;
+            err = launch_wait_unpack(ci, 0ull, (ci + 1u == num_chunks));
+            if (err != cudaSuccess) return err;
         }
     }
 
-    return cudaGetLastError();
+    return cudaSuccess;
 }
 
 // ============================================================================
@@ -5826,7 +5843,7 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_idx_q(
     const size_t block_cap = static_cast<size_t>((comm_blocks > 0) ? comm_blocks : 48);
     const bool pipeline_2stage = enable_pipeline_2stage && (num_chunks >= 2u);
 
-    auto launch_stage = [&](size_t ci) {
+    auto launch_stage = [&](size_t ci) -> cudaError_t {
         const size_t r0 = ci * rows_cap;
         const size_t cr = ((q_rows - r0) < rows_cap) ? (q_rows - r0) : rows_cap;
         const size_t nbytes = cr * kRingIdxQRowBytes;
@@ -5836,20 +5853,31 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_idx_q(
         if (sb > block_cap) sb = block_cap;
         if (d_ds) {
             ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(d_ctrl, d_ds);
+            const cudaError_t cerr = cudaGetLastError();
+            if (cerr != cudaSuccess) return cerr;
         }
         ds41_ring_stage_tx_idx_q_a2a_kernel<<<static_cast<unsigned int>(sb), 256, 0, stream>>>(
             d_ctrl, reinterpret_cast<const uint4*>(d_iq_in), reinterpret_cast<const uint4*>(d_iw_in),
             static_cast<uint64_t>(r0), static_cast<uint64_t>(cr), skip_self_stage, d_ds);
+        {
+            const cudaError_t serr = cudaGetLastError();
+            if (serr != cudaSuccess) return serr;
+        }
         ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
             d_ctrl, GpuDirectRingOp::ALLTOALL_FP8_1HOP,
             static_cast<uint64_t>(nbytes), 1u, flags, d_ds);
+        return cudaGetLastError();
     };
-    auto launch_unpack = [&](size_t ci, uint64_t seq_lag) {
+    auto launch_unpack = [&](size_t ci, uint64_t seq_lag) -> cudaError_t {
         const size_t r0 = ci * rows_cap;
         const size_t cr = ((q_rows - r0) < rows_cap) ? (q_rows - r0) : rows_cap;
         const size_t nbytes = cr * kRingIdxQRowBytes;
         ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
             d_ctrl, static_cast<uint64_t>(nbytes), 40000000u, seq_lag, d_ds);
+        {
+            const cudaError_t werr = cudaGetLastError();
+            if (werr != cudaSuccess) return werr;
+        }
         size_t ub = (4u * cr * kRingIdxQRowU4 + 255u) / 256u;
         if (ub < 1u) ub = 1u;
         if (ub > block_cap) ub = block_cap;
@@ -5857,22 +5885,28 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_idx_q(
             d_ctrl, reinterpret_cast<uint4*>(d_iq_out), reinterpret_cast<uint4*>(d_iw_out),
             static_cast<uint64_t>(q_rows), static_cast<uint64_t>(r0), static_cast<uint64_t>(cr),
             seq_lag, d_ds, self_iq, self_iw);
+        return cudaGetLastError();
     };
 
     if (pipeline_2stage) {
-        launch_stage(0u);
+        cudaError_t err = launch_stage(0u);
+        if (err != cudaSuccess) return err;
         for (size_t ci = 0u; ci + 1u < num_chunks; ++ci) {
-            launch_stage(ci + 1u);
-            launch_unpack(ci, 1ull);
+            err = launch_stage(ci + 1u);
+            if (err != cudaSuccess) return err;
+            err = launch_unpack(ci, 1ull);
+            if (err != cudaSuccess) return err;
         }
-        launch_unpack(num_chunks - 1u, 0ull);
+        return launch_unpack(num_chunks - 1u, 0ull);
     } else {
         for (size_t ci = 0u; ci < num_chunks; ++ci) {
-            launch_stage(ci);
-            launch_unpack(ci, 0ull);
+            cudaError_t err = launch_stage(ci);
+            if (err != cudaSuccess) return err;
+            err = launch_unpack(ci, 0ull);
+            if (err != cudaSuccess) return err;
         }
     }
-    return cudaGetLastError();
+    return cudaSuccess;
 }
 
 inline cudaError_t launch_gpu_direct_ring_alltoall_idx_topk(
@@ -5907,7 +5941,7 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_idx_topk(
     const size_t block_cap = static_cast<size_t>((comm_blocks > 0) ? comm_blocks : 48);
     const bool pipeline_2stage = enable_pipeline_2stage && (num_chunks >= 2u);
 
-    auto launch_stage = [&](size_t ci) {
+    auto launch_stage = [&](size_t ci) -> cudaError_t {
         const size_t r0 = ci * rows_cap;
         const size_t cr = ((q_rows - r0) < rows_cap) ? (q_rows - r0) : rows_cap;
         const size_t nbytes = cr * kRingIdxTopkRowBytes;
@@ -5917,21 +5951,32 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_idx_topk(
         if (sb > block_cap) sb = block_cap;
         if (d_ds) {
             ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(d_ctrl, d_ds);
+            const cudaError_t cerr = cudaGetLastError();
+            if (cerr != cudaSuccess) return cerr;
         }
         ds41_ring_stage_tx_idx_topk_a2a_kernel<<<static_cast<unsigned int>(sb), 256, 0, stream>>>(
             d_ctrl, reinterpret_cast<const uint4*>(d_topk_in), d_topk_n_in,
             static_cast<uint64_t>(q_rows), static_cast<uint64_t>(r0), static_cast<uint64_t>(cr),
             skip_self_stage, d_ds);
+        {
+            const cudaError_t serr = cudaGetLastError();
+            if (serr != cudaSuccess) return serr;
+        }
         ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
             d_ctrl, GpuDirectRingOp::ALLTOALL_FP8_1HOP,
             static_cast<uint64_t>(nbytes), 1u, flags, d_ds);
+        return cudaGetLastError();
     };
-    auto launch_unpack = [&](size_t ci, uint64_t seq_lag) {
+    auto launch_unpack = [&](size_t ci, uint64_t seq_lag) -> cudaError_t {
         const size_t r0 = ci * rows_cap;
         const size_t cr = ((q_rows - r0) < rows_cap) ? (q_rows - r0) : rows_cap;
         const size_t nbytes = cr * kRingIdxTopkRowBytes;
         ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
             d_ctrl, static_cast<uint64_t>(nbytes), 40000000u, seq_lag, d_ds);
+        {
+            const cudaError_t werr = cudaGetLastError();
+            if (werr != cudaSuccess) return werr;
+        }
         size_t ub = (4u * cr * kRingIdxTopkRowU4 + 255u) / 256u;
         if (ub < 1u) ub = 1u;
         if (ub > block_cap) ub = block_cap;
@@ -5939,22 +5984,28 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_idx_topk(
             d_ctrl, reinterpret_cast<uint4*>(d_topk_out), d_topk_n_out,
             static_cast<uint64_t>(q_rows), static_cast<uint64_t>(r0), static_cast<uint64_t>(cr),
             seq_lag, d_ds, self_tk, self_tkn);
+        return cudaGetLastError();
     };
 
     if (pipeline_2stage) {
-        launch_stage(0u);
+        cudaError_t err = launch_stage(0u);
+        if (err != cudaSuccess) return err;
         for (size_t ci = 0u; ci + 1u < num_chunks; ++ci) {
-            launch_stage(ci + 1u);
-            launch_unpack(ci, 1ull);
+            err = launch_stage(ci + 1u);
+            if (err != cudaSuccess) return err;
+            err = launch_unpack(ci, 1ull);
+            if (err != cudaSuccess) return err;
         }
-        launch_unpack(num_chunks - 1u, 0ull);
+        return launch_unpack(num_chunks - 1u, 0ull);
     } else {
         for (size_t ci = 0u; ci < num_chunks; ++ci) {
-            launch_stage(ci);
-            launch_unpack(ci, 0ull);
+            cudaError_t err = launch_stage(ci);
+            if (err != cudaSuccess) return err;
+            err = launch_unpack(ci, 0ull);
+            if (err != cudaSuccess) return err;
         }
     }
-    return cudaGetLastError();
+    return cudaSuccess;
 }
 
 #endif // __CUDACC__

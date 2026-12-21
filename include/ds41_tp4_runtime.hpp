@@ -1472,57 +1472,7 @@ public:
     void set_op_profiler(RuntimeOpProfile* prof) noexcept { op_prof_ = prof; }
     const PrefillDiag& last_prefill_diag() const noexcept { return last_prefill_diag_; }
     bool swa_boundary_ag_enabled() const noexcept { return swa_boundary_ag_enabled_; }
-    uint64_t prefill_transport_hw_digest() const noexcept {
-        auto mix = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
-            h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-            h ^= (h >> 30);
-            h *= 0xBF58476D1CE4E5B9ULL;
-            h ^= (h >> 27);
-            h *= 0x94D049BB133111EBULL;
-            return h ^ (h >> 31);
-        };
-        const bool l2pin_hw_ok = (l2_persist_max_bytes_ > 0u) && (l2_policy_max_win_bytes_ > 0u);
-        uint64_t h = 0x5046545248573031ULL; // "PFTRHW01"
-        uint64_t flags = 0ULL;
-        if (l2pin_hw_ok) flags |= 1ULL << 0;
-        if (comm_.sp_w2_overlap_enabled) flags |= 1ULL << 1;
-        if (comm_.w2_direct_mr_enabled) flags |= 1ULL << 2;
-        if (comm_.w2_direct_mr_cdfp16_enabled) flags |= 1ULL << 3;
-        if (d_moe_out_band_ != nullptr) flags |= 1ULL << 4;
-        if (d_sub_out_band_bf16_ != nullptr) flags |= 1ULL << 5;
-        if (comm_stream_ != nullptr) flags |= 1ULL << 6;
-        if (static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
-            static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
-            static_cast<bool>(comm_.w2_direct_mr_wait_reduce)) flags |= 1ULL << 7;
-        if (static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
-            static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band)) flags |= 1ULL << 8;
-        if (mhc_onthefly_fp32_) flags |= 1ULL << 9;
-        if (resw2_ready_) flags |= 1ULL << 10;
-        if (comm_.ring_direct_a2a_active) flags |= 1ULL << 11;
-        if (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) flags |= 1ULL << 12;
-        if (d_iq_packed_ != nullptr) flags |= 1ULL << 13;
-        if (kv_pool_.d_idx_k_packed_pool() != nullptr) flags |= 1ULL << 14;
-        if (d_c4_pos_sp_ != nullptr && d_c4_slot_sp_ != nullptr) flags |= 1ULL << 15;
-        if (enc_cqsp64_enabled_) flags |= 1ULL << 16;
-        if (enc_cqsp64_needs_lazy_gather_) flags |= 1ULL << 17;
-        if (dec_cqsp64_enabled_) flags |= 1ULL << 18;
-        if (dec_cqsp64_needs_lazy_gather_) flags |= 1ULL << 19;
-        uint64_t cqsp64_ready_mask = 0ULL;
-        for (int L = 0; L < kNumLayers && L < 64; ++L) {
-            if (enc_cqsp64_layers_[static_cast<size_t>(L)].ready) {
-                cqsp64_ready_mask |= (1ULL << L);
-            }
-        }
-        h = mix(h, flags);
-        h = mix(h, cqsp64_ready_mask);
-        h = mix(h, (static_cast<uint64_t>(static_cast<uint32_t>(enc_cqsp64_num_sharded_)) << 32) |
-                   static_cast<uint64_t>(static_cast<uint32_t>(dec_cqsp64_num_sharded_)));
-        h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_max_q_bytes));
-        h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_cdfp16_cap_q_elems));
-        h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_pairwise_min_bytes));
-        h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_ring_slots));
-        return h;
-    }
+    uint64_t prefill_transport_hw_digest() const noexcept;
 #ifdef DS41_TEST_HOOKS
     void set_swa_boundary_ag_enabled(bool en) noexcept { swa_boundary_ag_enabled_ = en; }
 #endif
@@ -2586,8 +2536,8 @@ private:
         bool            ready = false;
     };
     bool init_enc_cqsp64_weights(std::string* err_out);
-    bool ensure_enc_cqsp64_sharded_gathered(std::string* err_out);
-    bool ensure_dec_cqsp64_sharded_gathered(std::string* err_out);
+    bool ensure_enc_cqsp64_sharded_gathered(std::string* err_out, bool* fatal_out = nullptr);
+    bool ensure_dec_cqsp64_sharded_gathered(std::string* err_out, bool* fatal_out = nullptr);
     void release_enc_cqsp64_weights() noexcept;
     bool enc_cqsp64_layer_ready(int layer_id) const noexcept {
         return enc_cqsp64_enabled_ && layer_id >= 0 && layer_id < kNumEncoderLayers &&

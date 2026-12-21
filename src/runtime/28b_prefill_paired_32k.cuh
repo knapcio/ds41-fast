@@ -178,8 +178,15 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
         if (err_out) *err_out = "paired_32k declined: swappable MoE buffer aliases ScratchArena";
     }
 
-    const bool all_ok = cluster_all_ranks_ok(local_ok, ds41::paired_32k::kBootAgreeTag);
-    if (!local_ok || !all_ok) {
+    const auto boot_vote = cluster_vote_ranks(local_ok, ds41::paired_32k::kBootAgreeTag);
+    if (!boot_vote.transport_ok) {
+        txn.rollback();
+        p32k_scratch_ready_ = false;
+        if (fatal_out) *fatal_out = true;
+        if (err_out) *err_out = "paired_32k boot cluster vote transport failed";
+        return false;
+    }
+    if (!local_ok || !boot_vote.accepted) {
         txn.rollback();
         p32k_scratch_ready_ = false;
         if (err_out && err_out->empty()) *err_out = "paired_32k cluster boot vote rejected";

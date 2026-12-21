@@ -61,7 +61,13 @@ uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
     if (env_longctx_opt()) transport_flags |= 1ULL << 18;
     if (env_enc_cqsp64()) transport_flags |= 1ULL << 19;
     if (ds41::prefill_cqsp64::env_dec_cqsp64_enabled()) transport_flags |= 1ULL << 20;
-    mix(0x50465732454E5632ULL); // "PFW2ENV2"
+    if (ds41::prefill_cqsp64::env_local_pair_kv_any_m()) transport_flags |= 1ULL << 21;
+    if (env_l39_prefill_tail_trim()) transport_flags |= 1ULL << 22;
+    if (env_graph_ring_argmax()) transport_flags |= 1ULL << 23;
+    if (env_wormhole_low_m()) transport_flags |= 1ULL << 24;
+    if (ds41::decode_moe_lpt::lpt_early_w2_env_default()) transport_flags |= 1ULL << 25;
+    if (ds41::c1::opt_in(std::getenv("DS41_TTFT_LPT_PAIR"))) transport_flags |= 1ULL << 26;
+    mix(0x50465732454E5633ULL); // "PFW2ENV3"
     mix(transport_flags);
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_w2_direct_mr_bands())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_h16_w2_bands())));
@@ -71,9 +77,93 @@ uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::ced_w2_p18b::env_ced_w2_stream_max_m())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::cyclic4_ced::env_ced_c4_cont_min_m())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::cyclic4_ced::env_ced_c4_exit_layer())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(env_sp_min_m())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_mode())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_min_clen())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(ds41::decode_moe_lpt::decode_moe_lpt_env_mode()))));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::decode_moe_lpt::decode_moe_lpt_fused_mode_env_default())));
     return ds41::scratch_arena::mix_startup_digest(h, ds41::scratch_arena::env_pf_scratch());
+}
+
+uint64_t Ds41Tp4Runtime::prefill_transport_hw_digest() const noexcept {
+    auto mix = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
+        h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        h ^= (h >> 30);
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= (h >> 27);
+        h *= 0x94D049BB133111EBULL;
+        return h ^ (h >> 31);
+    };
+    const bool l2pin_hw_ok = (l2_persist_max_bytes_ > 0u) && (l2_policy_max_win_bytes_ > 0u);
+    uint64_t h = 0x5046545248573032ULL; // "PFTRHW02"
+    uint64_t flags = 0ULL;
+    if (l2pin_hw_ok) flags |= 1ULL << 0;
+    if (comm_.sp_w2_overlap_enabled) flags |= 1ULL << 1;
+    if (comm_.w2_direct_mr_enabled) flags |= 1ULL << 2;
+    if (comm_.w2_direct_mr_cdfp16_enabled) flags |= 1ULL << 3;
+    if (d_moe_out_band_ != nullptr) flags |= 1ULL << 4;
+    if (d_sub_out_band_bf16_ != nullptr) flags |= 1ULL << 5;
+    if (comm_stream_ != nullptr) flags |= 1ULL << 6;
+    if (static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
+        static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
+        static_cast<bool>(comm_.w2_direct_mr_wait_reduce)) flags |= 1ULL << 7;
+    if (static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
+        static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band)) flags |= 1ULL << 8;
+    if (mhc_onthefly_fp32_) flags |= 1ULL << 9;
+    if (resw2_ready_) flags |= 1ULL << 10;
+    if (comm_.ring_direct_a2a_active) flags |= 1ULL << 11;
+    if (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) flags |= 1ULL << 12;
+    if (d_iq_packed_ != nullptr) flags |= 1ULL << 13;
+    if (kv_pool_.d_idx_k_packed_pool() != nullptr) flags |= 1ULL << 14;
+    if (d_c4_pos_sp_ != nullptr && d_c4_slot_sp_ != nullptr) flags |= 1ULL << 15;
+    if (enc_cqsp64_enabled_) flags |= 1ULL << 16;
+    if (enc_cqsp64_needs_lazy_gather_) flags |= 1ULL << 17;
+    if (dec_cqsp64_enabled_) flags |= 1ULL << 18;
+    if (dec_cqsp64_needs_lazy_gather_) flags |= 1ULL << 19;
+    if (comm_.allgather_decode_bytes_graph_capturable) flags |= 1ULL << 20;
+    if (comm_.wormhole_roce_enabled) flags |= 1ULL << 21;
+    if (comm_.wormhole_high_m_rsag_enabled) flags |= 1ULL << 22;
+    if (comm_.lpt_wormhole_2wave_enabled) flags |= 1ULL << 23;
+    if (d_moe_lpt_state_ != nullptr) flags |= 1ULL << 24;
+    if (d_wormhole_wave_sync_ != nullptr) flags |= 1ULL << 25;
+    h = mix(h, flags);
+    // Unconditionally hash exact per-layer CQSP-64 membership and attention-sink width
+    // (1 = ready, 4 = pending F32 sink shard, 2 = pending BF16 sink shard, 0 = none),
+    // independent of DS41_PREWARM_CQSP64.
+    const int sp_min = env_batch_invariant_exact() > 0 ? std::max(1025, env_sp_min_m()) : env_sp_min_m();
+    const bool sp = comm_.sp_prefill_enabled && static_cast<bool>(comm_.allgather_bytes) &&
+                    static_cast<bool>(comm_.reducescatter_f32_to_bf16) && cfg_.max_batch_tokens >= sp_min;
+    const bool enc = sp && cfg_.start_layer < kNumEncoderLayers &&
+                     env_enc_cqsp64() && enc_cqsp64_needs_lazy_gather_;
+    const bool dec = sp && cfg_.end_layer > kNumEncoderLayers &&
+                     prefill_cqsp64::env_dec_cqsp64_enabled() && dec_cqsp64_needs_lazy_gather_;
+    const bool phys = sp && env_cqsp64_phys_cache() && (kv_pool_.d_comp_kv_fp4_pool() != nullptr);
+    const bool all_chunks = prefill_cqsp64::env_cqsp64_all_chunks();
+    const uint64_t plan_hdr = (enc ? 1ULL : 0ULL) | (dec ? 2ULL : 0ULL) |
+                              (phys ? 4ULL : 0ULL) | (sp ? 8ULL : 0ULL) |
+                              (all_chunks ? 16ULL : 0ULL);
+    h = mix(h, plan_hdr);
+    if (weights_) {
+        for (int l = 0; l < prefill_cqsp64::kDecCqsp64EndLayer; ++l) {
+            uint64_t code = 0ULL;
+            if (enc_cqsp64_layers_[static_cast<size_t>(l)].ready) {
+                code = 1ULL;
+            } else if ((l < kNumEncoderLayers ? enc : dec) && weights_->has_layer(l)) {
+                const auto& lw = weights_->layer(l);
+                if (cqsp64_shard_eligible(lw)) {
+                    code = (lw.attn_sink.dtype == pack::DTYPE_F32) ? 4ULL : 2ULL;
+                }
+            }
+            h = mix(h, (static_cast<uint64_t>(static_cast<uint32_t>(l)) << 8) | code);
+        }
+    }
+    h = mix(h, (static_cast<uint64_t>(static_cast<uint32_t>(enc_cqsp64_num_sharded_)) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(dec_cqsp64_num_sharded_)));
+    h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_max_q_bytes));
+    h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_cdfp16_cap_q_elems));
+    h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_pairwise_min_bytes));
+    h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_ring_slots));
+    return h;
 }
 
 bool Ds41Tp4Runtime::init(
@@ -1413,10 +1503,11 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     // A budget rejection or coordinated OOM is a normal TP4 fallback.
     // A failed collective or stream is fatal before any later phase.
     std::string err;
-    if (enc) (void)rt.ensure_enc_cqsp64_sharded_gathered(&err);
-    if (!err.empty()) return fail(err.c_str());
-    if (dec) (void)rt.ensure_dec_cqsp64_sharded_gathered(&err);
-    if (!err.empty()) return fail(err.c_str());
+    bool cq_fatal = false;
+    if (enc) (void)rt.ensure_enc_cqsp64_sharded_gathered(&err, &cq_fatal);
+    if (cq_fatal || !err.empty()) return fail(!err.empty() ? err.c_str() : "CQSP-64 encoder gather failed");
+    if (dec) (void)rt.ensure_dec_cqsp64_sharded_gathered(&err, &cq_fatal);
+    if (cq_fatal || !err.empty()) return fail(!err.empty() ? err.c_str() : "CQSP-64 decoder gather failed");
     if (phys && (rt.enc_cqsp64_enabled_ || rt.dec_cqsp64_enabled_)) {
         // Independently rounding the two ping-pong halves up to SP4
         // strides can require one more row than rounding their sum.

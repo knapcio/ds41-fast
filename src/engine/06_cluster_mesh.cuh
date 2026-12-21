@@ -5324,6 +5324,10 @@ private:
             const int red_blocks = std::min(block_cap, ar_grid_blocks(cnt));
             ds41::comm::ds41_ring_wait_ready_1thread_kernel<<<1, 32, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(cnt), 40000000u, seq_lag, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_kernel<<<red_blocks, 256, 0, stream>>>(
                 d_ctrl, d_in, reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
                 static_cast<uint64_t>(q_elems),
@@ -5790,6 +5794,10 @@ private:
 #if defined(DS41_RING_HAS_1THREAD_WAIT)
                 ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
                     d_ctrl, static_cast<uint64_t>(cnt) * sizeof(uint16_t), 40000000u, 0ull, d_ds);
+                if (cudaGetLastError() != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
                 ds41::comm::ds41_ring_unpack_allgather_bf16_vec_kernel<<<wait_blocks, 256, 0, stream>>>(
                     d_ctrl, d_out_all + off,
                     static_cast<uint64_t>(cnt),
@@ -5868,13 +5876,21 @@ private:
             const unsigned int thr = ds41::comm::ring_1cta_bytes_threads(quarter_bytes);
             ds41::comm::ds41_ring_stage_and_signal_bytes_1cta_kernel<<<1, thr, 0, stream>>>(
                 d_ctrl, d_in_u8, static_cast<uint64_t>(quarter_bytes), flags, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             ds41::comm::ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel<<<1, thr, 0, stream>>>(
                 d_ctrl, d_out_u8,
                 static_cast<uint64_t>(quarter_bytes),
                 static_cast<uint64_t>(quarter_bytes),
                 0ull, skip_self, 40000000u, 0ull, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             record_ring_pending_stream(stream);
-            return cudaGetLastError() == cudaSuccess;
+            return true;
         }
 #endif
         const size_t first_chunk_bytes = std::min(slot_cap_bytes, quarter_bytes);
@@ -5942,16 +5958,24 @@ private:
                 for (int k = 0; k < 3; ++k) {
                     ds41::comm::ds41_ring_wait_one_peer_kernel<<<1, 32, 0, stream>>>(
                         d_ctrl, static_cast<uint64_t>(cnt), k, 40000000u, seq_lag, d_ds);
+                    if (cudaGetLastError() != cudaSuccess) {
+                        mark_poisoned();
+                        return false;
+                    }
                     unpack_wide(k, k + 1, blocks);
-                }
-                if (cudaGetLastError() != cudaSuccess) {
-                    mark_poisoned();
-                    return false;
+                    if (cudaGetLastError() != cudaSuccess) {
+                        mark_poisoned();
+                        return false;
+                    }
                 }
                 return true;
             }
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(cnt), 40000000u, seq_lag, d_ds);
+            if (cudaGetLastError() != cudaSuccess) {
+                mark_poisoned();
+                return false;
+            }
             const size_t unpack_work =
                 ((cnt & 15u) == 0u && (quarter_bytes & 15u) == 0u)
                     ? ((num_unpack_ranks * cnt) >> 4)
@@ -6041,8 +6065,12 @@ private:
             d_ctrl, d_ds, d_in_4q, d_out_4q, quarter_bytes, stream,
             max_chunk_bytes, flags, quarter_bytes, quarter_bytes,
             block_cap, pipeline_2stage);
+        if (err != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
         record_ring_pending_stream(stream);
-        return err == cudaSuccess;
+        return true;
     }
 #endif
 
@@ -6088,8 +6116,12 @@ private:
         const cudaError_t err = ds41::comm::launch_gpu_direct_ring_alltoall_idx_q(
             d_ctrl, d_ds, d_iq_in, d_iw_in, d_iq_out, d_iw_out, m_sp, stream,
             max_chunk_bytes, flags, (comm_blocks > 0) ? comm_blocks : 48, pipeline_2stage);
+        if (err != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
         record_ring_pending_stream(stream);
-        return err == cudaSuccess;
+        return true;
     }
 
     // Pass 16E: Zero-Copy Fused Direct-MR 1-Hop Strided Indexer TopK+TopK_n Reverse All-to-All.
@@ -6131,8 +6163,12 @@ private:
         const cudaError_t err = ds41::comm::launch_gpu_direct_ring_alltoall_idx_topk(
             d_ctrl, d_ds, d_topk_in, d_topk_n_in, d_topk_out, d_topk_n_out, m_sp, stream,
             max_chunk_bytes, flags, (comm_blocks > 0) ? comm_blocks : 48, pipeline_2stage);
+        if (err != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
         record_ring_pending_stream(stream);
-        return err == cudaSuccess;
+        return true;
     }
 #endif
 
