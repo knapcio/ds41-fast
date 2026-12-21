@@ -1,6 +1,6 @@
 // tests/test_flashoverlap_w2_decoupled_host.cpp
 // Host + ASan/UBSan + TSan verification for FlashOverlap Decoupled W2 TX (`DS41_W2_DECOUPLED_TX`):
-//   1. Opt-in env parser default (`0`) and modes (`1` early RX fence, `2` late RX fence).
+//   1. Env parser default (`2`) and modes (`0` off, `1` early RX fence, `2` late RX fence).
 //   2. P0.1 regression (`DS41_RING_CHUNK_BYTES=4194304`, Ma=9344 / Mb=7040 -> a_bands=0, b_bands=10):
 //      transaction-wide `can_use_w2_decoupled_tx_split_ab` rejects mixed fallback-A / decoupled-B
 //      and fails closed on out-of-range `ring_slots` (no silent coercion).
@@ -307,7 +307,7 @@ struct HostStreamEvent {
 
 void test_env_and_policy_guards() {
     ::unsetenv("DS41_W2_DECOUPLED_TX");
-    CHECK(env_w2_decoupled_tx_mode() == 0 && !env_w2_decoupled_tx(), "default DS41_W2_DECOUPLED_TX must be 0");
+    CHECK(env_w2_decoupled_tx_mode() == 2 && env_w2_decoupled_tx(), "default DS41_W2_DECOUPLED_TX must be 2");
     ::setenv("DS41_W2_DECOUPLED_TX", "1", 1);
     CHECK(env_w2_decoupled_tx_mode() == 1 && env_w2_decoupled_tx(), "DS41_W2_DECOUPLED_TX=1 must be mode 1");
     ::setenv("DS41_W2_DECOUPLED_TX", "2", 1);
@@ -425,14 +425,16 @@ void run_live_4rank_decoupled_w2(
     bool ring4,
     bool late_rx_fence,
     uint64_t initial_seq,
-    bool stress_a8a9_and_nonpairwise_tail
+    bool stress_a8a9_and_nonpairwise_tail,
+    int bands_a_arg = 10,
+    int bands_b_arg = 10
 ) {
     constexpr size_t kQElemsA    = 1024u; // 4096 B (> pairwise_min_bytes=1024 B)
     constexpr size_t kQElemsB    = 768u;  // 3072 B (> pairwise_min_bytes=1024 B)
     constexpr size_t kTailBytes  = 64u;   // 64 B (<= pairwise_min_bytes=1024 B -> NON-PAIRWISE!)
-    constexpr int    kBandsA     = 10;
-    constexpr int    kBandsB     = 10;
-    constexpr int    kTotalBands = kBandsA + kBandsB;
+    const int kBandsA     = bands_a_arg;
+    const int kBandsB     = bands_b_arg;
+    const int kTotalBands = kBandsA + kBandsB;
     constexpr size_t kSlotTx     = 64u * 1024u;
     constexpr size_t kSlotRx     = 32u * 1024u;
     constexpr size_t kSlotAux    = 16u * 1024u;
@@ -599,14 +601,14 @@ void run_live_4rank_decoupled_w2(
 
                 ev_w2[r][bslot].wait(gen);
 
-                // Deliberately stall A8, A9, and (on Rank 0) B7 to stress delayed consumption & tail reuse!
+                // Deliberately stall C0's last 2 bands (seam!) and (on Rank 0) `total - 3` to stress delayed consumption & tail reuse!
                 if (stress_a8a9_and_nonpairwise_tail) {
-                    if (r == 0 && (gbd == 8 || gbd == 9 || gbd == 17)) {
+                    if (r == 0 && (gbd == kBandsA - 2 || gbd == kBandsA - 1 || gbd == kTotalBands - 3)) {
                         std::this_thread::sleep_for(std::chrono::microseconds(600));
-                    } else if (gbd == 8 || gbd == 9) {
+                    } else if (gbd == kBandsA - 2 || gbd == kBandsA - 1) {
                         std::this_thread::sleep_for(std::chrono::microseconds(150));
                     }
-                } else if (gbd == 8 || gbd == 9 || (gbd % 5 == 0)) {
+                } else if (gbd == kBandsA - 2 || gbd == kBandsA - 1 || (gbd % 5 == 0)) {
                     std::this_thread::sleep_for(std::chrono::microseconds(150));
                 }
 
@@ -1306,6 +1308,11 @@ int main() {
     run_live_4rank_decoupled_w2(/*ring4=*/true,  /*late_rx_fence=*/true,  0ull, /*stress_tail=*/true);
     run_live_4rank_decoupled_w2(/*ring4=*/false, /*late_rx_fence=*/true,  std::numeric_limits<uint64_t>::max() - 5ull, /*stress_tail=*/true);
     run_live_4rank_decoupled_w2(/*ring4=*/true,  /*late_rx_fence=*/true,  std::numeric_limits<uint64_t>::max() - 5ull, /*stress_tail=*/true);
+    // 28b Unblocked C0->C1 continuous 40-band (20 C0 + 20 C1) Mode 1 & Mode 2 on K4 & switchless ring4!
+    run_live_4rank_decoupled_w2(/*ring4=*/false, /*late_rx_fence=*/false, 0ull, /*stress_tail=*/true, /*bands_a=*/20, /*bands_b=*/20);
+    run_live_4rank_decoupled_w2(/*ring4=*/true,  /*late_rx_fence=*/false, 0ull, /*stress_tail=*/true, /*bands_a=*/20, /*bands_b=*/20);
+    run_live_4rank_decoupled_w2(/*ring4=*/false, /*late_rx_fence=*/true,  0ull, /*stress_tail=*/true, /*bands_a=*/20, /*bands_b=*/20);
+    run_live_4rank_decoupled_w2(/*ring4=*/true,  /*late_rx_fence=*/true,  0ull, /*stress_tail=*/true, /*bands_a=*/20, /*bands_b=*/20);
 
     // Real live transport fault injection on K4 & ring4!
     test_live_fault_injection_transport_failure(/*ring4=*/false);

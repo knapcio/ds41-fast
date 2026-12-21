@@ -157,15 +157,22 @@ static void test_env_and_digest() {
     assert(sa::pf_scratch_value_recognised(""));
     assert(sa::pf_scratch_value_recognised("0"));
     assert(sa::pf_scratch_value_recognised("1"));
+    assert(sa::pf_scratch_value_recognised("true"));
+    assert(sa::pf_scratch_value_recognised("false"));
+    assert(sa::pf_scratch_value_recognised("on"));
+    assert(sa::pf_scratch_value_recognised("off"));
     assert(!sa::pf_scratch_value_recognised("2"));
-    assert(!sa::pf_scratch_value_recognised("true"));
     assert(!sa::pf_scratch_value_recognised("-1"));
 
-    assert(!sa::parse_pf_scratch_env(nullptr));
-    assert(!sa::parse_pf_scratch_env(""));
-    assert(!sa::parse_pf_scratch_env("0"));
-    assert(sa::parse_pf_scratch_env("1"));
-    assert(!sa::parse_pf_scratch_env("2"));
+    assert(!sa::parse_pf_scratch_env(nullptr, false));
+    assert(!sa::parse_pf_scratch_env("", false));
+    assert(sa::parse_pf_scratch_env(nullptr, true));
+    assert(sa::parse_pf_scratch_env("", true));
+    assert(!sa::parse_pf_scratch_env("0", true));
+    assert(!sa::parse_pf_scratch_env("false", true));
+    assert(sa::parse_pf_scratch_env("1", false));
+    assert(sa::parse_pf_scratch_env("true", false));
+    assert(!sa::parse_pf_scratch_env("2", true));
 
     for (uint64_t seed = 0; seed < 1000u; ++seed) {
         const uint64_t h0 = 0xD541121400000100ULL ^ (seed * 0x9E3779B97F4A7C15ULL);

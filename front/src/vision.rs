@@ -67,24 +67,102 @@ fn decode_semaphore() -> &'static DecodeSemaphore {
 
 struct DecodePermit;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitResolveError {
+    Engine(i32),
+    TimedOut,
+    Disconnected,
+}
+
+#[derive(Debug)]
+enum DecodeWaitError {
+    TimedOut,
+    Disconnected,
+}
+
+impl DecodeSemaphore {
+    fn acquire_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<(), DecodeWaitError> {
+        let check_abort = || -> Result<(), DecodeWaitError> {
+            if disconnected() {
+                return Err(DecodeWaitError::Disconnected);
+            }
+            if let Some(dl) = deadline {
+                if std::time::Instant::now() >= dl {
+                    return Err(DecodeWaitError::TimedOut);
+                }
+            }
+            Ok(())
+        };
+        check_abort()?;
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            // Always recheck disconnect and deadline BEFORE granting a permit, even when
+            // capacity became available concurrently while waiting to reacquire the mutex.
+            if let Err(err) = check_abort() {
+                if *active < MAX_CONCURRENT_IMAGE_DECODES {
+                    self.cv.notify_all();
+                }
+                return Err(err);
+            }
+            if *active < MAX_CONCURRENT_IMAGE_DECODES {
+                *active += 1;
+                return Ok(());
+            }
+            if let Some(dl) = deadline {
+                let now = std::time::Instant::now();
+                if now >= dl {
+                    return Err(DecodeWaitError::TimedOut);
+                }
+                let slice = dl
+                    .saturating_duration_since(now)
+                    .min(std::time::Duration::from_millis(50));
+                let (guard, timeout_res) = self
+                    .cv
+                    .wait_timeout(active, slice)
+                    .unwrap_or_else(|e| e.into_inner());
+                active = guard;
+                if timeout_res.timed_out() && std::time::Instant::now() >= dl {
+                    if *active < MAX_CONCURRENT_IMAGE_DECODES {
+                        self.cv.notify_all();
+                    }
+                    return Err(DecodeWaitError::TimedOut);
+                }
+            } else {
+                active = self.cv.wait(active).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    fn release(&self) {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        // Broadcast so cancelled/expired waiters cannot consume a wakeup and strand eligible waiters.
+        self.cv.notify_all();
+    }
+}
+
 impl DecodePermit {
     fn acquire() -> Self {
-        let sem = decode_semaphore();
-        let mut active = sem.active.lock().unwrap_or_else(|e| e.into_inner());
-        while *active >= MAX_CONCURRENT_IMAGE_DECODES {
-            active = sem.cv.wait(active).unwrap_or_else(|e| e.into_inner());
-        }
-        *active += 1;
-        DecodePermit
+        Self::acquire_until(None, &|| false)
+            .expect("unbounded DecodePermit::acquire cannot time out or disconnect")
+    }
+
+    fn acquire_until(
+        deadline: Option<std::time::Instant>,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<Self, DecodeWaitError> {
+        decode_semaphore().acquire_until(deadline, disconnected)?;
+        Ok(DecodePermit)
     }
 }
 
 impl Drop for DecodePermit {
     fn drop(&mut self) {
-        let sem = decode_semaphore();
-        let mut active = sem.active.lock().unwrap_or_else(|e| e.into_inner());
-        *active = active.saturating_sub(1);
-        sem.cv.notify_one();
+        decode_semaphore().release();
     }
 }
 
@@ -230,6 +308,34 @@ impl PreparedImage {
         Ok(())
     }
 
+    /// Decode and preprocess a deferred image now, honouring an optional deadline and disconnect check.
+    fn materialize_until(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<(), SubmitResolveError> {
+        if !self.patches_f32.is_empty() {
+            return Ok(());
+        }
+        if disconnected() {
+            return Err(SubmitResolveError::Disconnected);
+        }
+        if let Some(dl) = deadline {
+            if std::time::Instant::now() >= dl {
+                return Err(SubmitResolveError::TimedOut);
+            }
+        }
+        let p = prepare_image_from_bytes_until(&self.raw, deadline, disconnected)?;
+        if p.grid() != self.grid() {
+            eprintln!("ds41-serve: deferred image decode failed: image grid changed between decodes");
+            return Err(SubmitResolveError::Engine(ffi::DS41_ERR_INVALID_ARG));
+        }
+        self.patches_f32 = p.patches_f32;
+        self._host_reservation = p._host_reservation;
+        self.raw = Vec::new();
+        Ok(())
+    }
+
     pub fn ffi_ref(&mut self, verify: bool) -> ffi::Ds41ImageRef {
         ffi::Ds41ImageRef {
             patches_f32: if self.patches_f32.is_empty() { std::ptr::null() } else { self.patches_f32.as_ptr() },
@@ -279,10 +385,24 @@ pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage
 /// inside the reused prefix), decode it here, on the HTTP thread, and submit again.
 pub fn submit_resolving<T>(
     cache: &FeatureCache,
+    prompt: Vec<i32>,
+    images: Vec<PreparedImage>,
+    submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
+) -> Result<T, i32> {
+    submit_resolving_until(cache, prompt, images, None, &|| false, submit).map_err(|e| match e {
+        SubmitResolveError::Engine(rc) => rc,
+        SubmitResolveError::TimedOut | SubmitResolveError::Disconnected => ffi::DS41_ERR_CANCELLED,
+    })
+}
+
+pub fn submit_resolving_until<T>(
+    cache: &FeatureCache,
     mut prompt: Vec<i32>,
     mut images: Vec<PreparedImage>,
+    deadline: Option<std::time::Instant>,
+    disconnected: &dyn Fn() -> bool,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
-) -> Result<T, i32> {
+) -> Result<T, SubmitResolveError> {
     for attempt in 0..3 {
         for img in &mut images {
             if !img.patches_f32.is_empty() && img.features.is_none() && img.features_out.is_none() {
@@ -308,19 +428,24 @@ pub fn submit_resolving<T>(
             return Ok(out);
         }
         if rc != ffi::DS41_ERR_IMAGE_DATA {
-            return Err(rc);
+            return Err(SubmitResolveError::Engine(rc));
         }
         // First ask: decode what is needed. A second ask means the reusable prefix shrank in
         // between (the donor was evicted): decode everything.
         for img in images.iter_mut().filter(|i| !i.has_pixels() && (attempt > 0 || i.result == ffi::DS41_IMAGE_NEEDED)) {
+            if disconnected() {
+                return Err(SubmitResolveError::Disconnected);
+            }
+            if let Some(dl) = deadline {
+                if std::time::Instant::now() >= dl {
+                    return Err(SubmitResolveError::TimedOut);
+                }
+            }
             cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
-            img.materialize().map_err(|e| {
-                eprintln!("ds41-serve: deferred image decode failed: {e}");
-                if e.contains("memory budget") { ffi::DS41_ERR_OOM_FLOOR } else { ffi::DS41_ERR_INVALID_ARG }
-            })?;
+            img.materialize_until(deadline, disconnected)?;
         }
     }
-    Err(ffi::DS41_ERR_INTERNAL)
+    Err(SubmitResolveError::Engine(ffi::DS41_ERR_INTERNAL))
 }
 
 #[inline]
@@ -784,6 +909,74 @@ fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w:
 /// Full end-to-end preprocessing from raw PNG/JPEG bytes to `PreparedImage`.
 pub fn prepare_image_from_bytes(raw: &[u8]) -> Result<PreparedImage, String> {
     let decode_permit = DecodePermit::acquire();
+    prepare_image_from_bytes_with_permit(raw, decode_permit)
+}
+
+fn check_resolve_budget(
+    deadline: Option<std::time::Instant>,
+    disconnected: &dyn Fn() -> bool,
+) -> Result<(), SubmitResolveError> {
+    if disconnected() {
+        return Err(SubmitResolveError::Disconnected);
+    }
+    if let Some(dl) = deadline {
+        if std::time::Instant::now() >= dl {
+            return Err(SubmitResolveError::TimedOut);
+        }
+    }
+    Ok(())
+}
+
+fn prepare_image_from_bytes_until(
+    raw: &[u8],
+    deadline: Option<std::time::Instant>,
+    disconnected: &dyn Fn() -> bool,
+) -> Result<PreparedImage, SubmitResolveError> {
+    check_resolve_budget(deadline, disconnected)?;
+    let decode_permit = DecodePermit::acquire_until(deadline, disconnected).map_err(|e| match e {
+        DecodeWaitError::TimedOut => SubmitResolveError::TimedOut,
+        DecodeWaitError::Disconnected => SubmitResolveError::Disconnected,
+    })?;
+    let map_err = |e: String| {
+        eprintln!("ds41-serve: deferred image decode failed: {e}");
+        SubmitResolveError::Engine(if e.contains("memory budget") {
+            ffi::DS41_ERR_OOM_FLOOR
+        } else {
+            ffi::DS41_ERR_INVALID_ARG
+        })
+    };
+    let (w, h, rgb) = decode_png_or_jpeg_rgb(raw).map_err(map_err)?;
+    check_resolve_budget(deadline, disconnected)?;
+    let plan = plan_image_grid_1214(w, h).map_err(map_err)?;
+    let patch_bytes = (plan.n_vit_h as usize)
+        .checked_mul(plan.n_vit_w as usize)
+        .and_then(|p| p.checked_mul(VISION_PATCH_DIM))
+        .and_then(|e| e.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| map_err("patch buffer size overflow".to_string()))?;
+    let host_reservation = VisionHostReservation::try_reserve(patch_bytes).map_err(map_err)?;
+    let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
+    drop(rgb);
+    drop(decode_permit);
+    check_resolve_budget(deadline, disconnected)?;
+    let patches_f32 = pack_patches_f32(&padded, plan.best_width, plan.best_height, plan.n_vit_h, plan.n_vit_w);
+    Ok(PreparedImage {
+        patches_f32,
+        n_vit_h: plan.n_vit_h,
+        n_vit_w: plan.n_vit_w,
+        n_llm_h: plan.n_llm_h,
+        n_llm_w: plan.n_llm_w,
+        span_tokens: plan.span_tokens,
+        span_start: 0,
+        source_id: [0u8; 32],
+        features: None,
+        features_out: None,
+        raw: Vec::new(),
+        result: 0,
+        _host_reservation: host_reservation,
+    })
+}
+
+fn prepare_image_from_bytes_with_permit(raw: &[u8], decode_permit: DecodePermit) -> Result<PreparedImage, String> {
     let (w, h, rgb) = decode_png_or_jpeg_rgb(raw)?;
     let plan = plan_image_grid_1214(w, h)?;
     let patch_bytes = (plan.n_vit_h as usize)
@@ -811,4 +1004,155 @@ pub fn prepare_image_from_bytes(raw: &[u8]) -> Result<PreparedImage, String> {
         result: 0,
         _host_reservation: host_reservation,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn decode_semaphore_acquire_until_honours_deadline_and_disconnect() {
+        let sem = DecodeSemaphore {
+            active: Mutex::new(MAX_CONCURRENT_IMAGE_DECODES),
+            cv: Condvar::new(),
+        };
+        let t0 = Instant::now();
+        let err = sem
+            .acquire_until(Some(t0 + Duration::from_millis(25)), &|| false)
+            .unwrap_err();
+        assert!(matches!(err, DecodeWaitError::TimedOut));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        let err2 = sem
+            .acquire_until(Some(Instant::now() + Duration::from_secs(5)), &|| true)
+            .unwrap_err();
+        assert!(matches!(err2, DecodeWaitError::Disconnected));
+
+        sem.release();
+        assert!(sem
+            .acquire_until(Some(Instant::now() + Duration::from_secs(1)), &|| false)
+            .is_ok());
+        sem.release();
+
+        // Capacity available concurrently with expired deadline or disconnect must STILL fail
+        // and leave the active permit count completely unchanged!
+        let before = *sem.active.lock().unwrap();
+        let err_exp = sem
+            .acquire_until(Some(Instant::now() - Duration::from_millis(1)), &|| false)
+            .unwrap_err();
+        assert!(matches!(err_exp, DecodeWaitError::TimedOut));
+        assert_eq!(*sem.active.lock().unwrap(), before);
+
+        let err_disc = sem
+            .acquire_until(Some(Instant::now() + Duration::from_secs(5)), &|| true)
+            .unwrap_err();
+        assert!(matches!(err_disc, DecodeWaitError::Disconnected));
+        assert_eq!(*sem.active.lock().unwrap(), before);
+
+        // Saturated waiter woken by concurrent release AFTER deadline expires must NOT acquire permit.
+        let sem2 = std::sync::Arc::new(DecodeSemaphore {
+            active: Mutex::new(MAX_CONCURRENT_IMAGE_DECODES),
+            cv: Condvar::new(),
+        });
+        let sem2_bg = std::sync::Arc::clone(&sem2);
+        let dl = Instant::now() + Duration::from_millis(20);
+        let holder = std::thread::spawn(move || {
+            let mut g = sem2_bg.active.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(35));
+            *g -= 1;
+            sem2_bg.cv.notify_one();
+        });
+        // Hold nothing; let waiter block until bg releases past deadline.
+        let err_race = sem2.acquire_until(Some(dl), &|| false).unwrap_err();
+        holder.join().unwrap();
+        assert!(matches!(err_race, DecodeWaitError::TimedOut));
+        assert_eq!(*sem2.active.lock().unwrap(), MAX_CONCURRENT_IMAGE_DECODES - 1);
+
+        // Two disconnecting waiters + one unbounded eligible waiter sharing a saturated semaphore:
+        // releasing both occupied permits MUST wake the unbounded waiter without stranding it!
+        let sem3 = std::sync::Arc::new(DecodeSemaphore {
+            active: Mutex::new(MAX_CONCURRENT_IMAGE_DECODES),
+            cv: Condvar::new(),
+        });
+        let disc_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let (elig_tx, elig_rx) = std::sync::mpsc::channel();
+        let mut cancel_handles = Vec::new();
+        for _ in 0..2 {
+            let s = std::sync::Arc::clone(&sem3);
+            let d = std::sync::Arc::clone(&disc_flag);
+            cancel_handles.push(std::thread::spawn(move || {
+                s.acquire_until(
+                    Some(Instant::now() + Duration::from_secs(5)),
+                    &|| d.load(Ordering::Acquire),
+                )
+            }));
+        }
+        let s_elig = std::sync::Arc::clone(&sem3);
+        let elig_handle = std::thread::spawn(move || {
+            let r = s_elig.acquire_until(None, &|| false);
+            let _ = elig_tx.send(r.is_ok());
+            if r.is_ok() {
+                s_elig.release();
+            }
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        disc_flag.store(true, Ordering::Release);
+        sem3.release();
+        sem3.release();
+        for h in cancel_handles {
+            assert!(matches!(h.join().unwrap(), Err(DecodeWaitError::Disconnected)));
+        }
+        let got_elig = elig_rx.recv_timeout(Duration::from_secs(2)).expect("eligible waiter must not strand");
+        assert!(got_elig);
+        elig_handle.join().unwrap();
+        assert_eq!(*sem3.active.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn submit_resolving_until_aborts_before_deferred_decode_on_timeout_or_disconnect() {
+        let cache = FeatureCache::new(0, 0, false, Box::new(|| None));
+        let mk_deferred = || PreparedImage {
+            patches_f32: Vec::new(),
+            n_vit_h: 2,
+            n_vit_w: 2,
+            n_llm_h: 1,
+            n_llm_w: 1,
+            span_tokens: 4,
+            span_start: 0,
+            source_id: [1u8; 32],
+            features: None,
+            features_out: None,
+            raw: vec![0u8; 16], // intentionally invalid image bytes: must NOT be decoded once expired/disconnected!
+            result: ffi::DS41_IMAGE_NEEDED,
+            _host_reservation: VisionHostReservation::try_reserve(0).unwrap(),
+        };
+
+        // Expired deadline must return TimedOut before attempting deferred decode
+        let res_to: Result<(), SubmitResolveError> = submit_resolving_until(
+            &cache,
+            vec![1, 2],
+            vec![mk_deferred()],
+            Some(Instant::now() - Duration::from_millis(1)),
+            &|| false,
+            |p, imgs| (ffi::DS41_ERR_IMAGE_DATA, (), p, imgs),
+        );
+        assert_eq!(res_to, Err(SubmitResolveError::TimedOut));
+
+        // Client disconnect flipping during attempt 0 must return Disconnected before deferred decode
+        let disc = AtomicBool::new(false);
+        let res_disc: Result<(), SubmitResolveError> = submit_resolving_until(
+            &cache,
+            vec![1, 2],
+            vec![mk_deferred()],
+            Some(Instant::now() + Duration::from_secs(5)),
+            &|| disc.load(Ordering::Acquire),
+            |p, imgs| {
+                disc.store(true, Ordering::Release);
+                (ffi::DS41_ERR_IMAGE_DATA, (), p, imgs)
+            },
+        );
+        assert_eq!(res_disc, Err(SubmitResolveError::Disconnected));
+    }
 }

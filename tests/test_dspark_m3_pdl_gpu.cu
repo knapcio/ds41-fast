@@ -58,7 +58,7 @@ namespace {
 constexpr int kH      = 5120;
 constexpr int kI      = 576;
 constexpr int kMaxE   = 128;
-constexpr int kMaxM   = 8;
+constexpr int kMaxM   = 16;
 constexpr int kTopK   = 3;
 constexpr int kKBlkH  = kH / 32;  // 160
 constexpr int kKBlkI  = kI / 32;  // 18
@@ -554,15 +554,15 @@ struct M3GpuFixture {
             h_gate_b_f32[e]  = b;
             h_gate_b_bf16[e] = float_to_bf16(b);
         }
-        // Columns 0..7: all 8 tokens route to {1, 3, 5} -> n_active == 3.
+        // Columns 0..kMaxM-1: all tokens route to {1, 3, 5} -> n_active == 3.
         for (int m = 0; m < kMaxM; ++m) {
             h_gate_w[static_cast<size_t>(1) * kH + m] = float_to_bf16(6.0f);
             h_gate_w[static_cast<size_t>(3) * kH + m] = float_to_bf16(5.0f);
             h_gate_w[static_cast<size_t>(5) * kH + m] = float_to_bf16(4.0f);
         }
-        // Columns 8..15: token m routes to {m*3, m*3+1, m*3+2} -> 24 distinct experts -> n_active == 24.
+        // Columns kMaxM..2*kMaxM-1: token m routes to {m*3, m*3+1, m*3+2} -> M*3 distinct experts.
         for (int m = 0; m < kMaxM; ++m) {
-            const int col = 8 + m;
+            const int col = kMaxM + m;
             for (int k = 0; k < 3; ++k) {
                 const int e = (m * 3 + k) % E_mtp;
                 h_gate_w[static_cast<size_t>(e) * kH + col] = float_to_bf16(6.0f - 0.5f * k);
@@ -573,11 +573,11 @@ struct M3GpuFixture {
         CUDA_CHECK(cudaMemcpyAsync(d_gate_b_bf16, h_gate_b_bf16, static_cast<size_t>(E_mtp) * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
     }
 
-    // Updates ONLY d_x_bf16, d_x_fp8, d_x_sc (keeping d_gate_w fixed!) to select n_act=3 vs n_act=24.
+    // Updates ONLY d_x_bf16, d_x_fp8, d_x_sc (keeping d_gate_w fixed!) to select n_act=3 vs n_act=M*3.
     void stage_graph_x_only_async(int M, int seed, bool high_active) {
         fill_x_fp8_host(M, seed);
         std::memset(h_x_bf16, 0, static_cast<size_t>(M) * kH * sizeof(__nv_bfloat16));
-        const int col_off = high_active ? 8 : 0;
+        const int col_off = high_active ? kMaxM : 0;
         for (int m = 0; m < M; ++m) {
             h_x_bf16[static_cast<size_t>(m) * kH + col_off + m] = float_to_bf16(1.0f);
         }
@@ -622,9 +622,9 @@ struct M3GpuFixture {
         run_stock(M, E_mtp, bias_dtype, use_hybrid_scales, use_hybrid_scales, use_hybrid_scales);
     }
 
-    void run_m3(int M, int E_mtp, uint32_t bias_dtype, bool use_pdl,
-                bool hyb_s1, bool hyb_s3, bool hyb_s2,
-                ds41::dspark_body_opt::DsparkW2DirectMrSink sink = {}) {
+    cudaError_t launch_m3(int M, int E_mtp, uint32_t bias_dtype, bool use_pdl,
+                          bool hyb_s1, bool hyb_s3, bool hyb_s2,
+                          ds41::dspark_body_opt::DsparkW2DirectMrSink sink = {}) {
         const void* d_bias = (bias_dtype == ds41::pack::DTYPE_BF16)
             ? static_cast<const void*>(d_gate_b_bf16)
             : static_cast<const void*>(d_gate_b_f32);
@@ -634,7 +634,7 @@ struct M3GpuFixture {
         const uint32_t* const* s3o = hyb_s3 ? d_s3_offs     : nullptr;
         const uint8_t* const*  s2p = hyb_s2 ? d_s2_hyb_ptrs : d_s2_ptrs;
         const uint32_t* const* s2o = hyb_s2 ? d_s2_offs     : nullptr;
-        CUDA_CHECK(ds41::dspark_body_opt::launch_dspark_moe_m3_pdl(
+        return ds41::dspark_body_opt::launch_dspark_moe_m3_pdl(
             d_x_bf16, d_x_fp8, d_x_sc,
             d_gate_w, d_bias, bias_dtype,
             d_sh_w1, d_sh_s1, d_sh_w3, d_sh_s3, d_sh_w2, d_sh_s2,
@@ -643,7 +643,13 @@ struct M3GpuFixture {
             m3.d_act_exp, m3.d_exp_off, m3.d_exp_rows,
             m3.d_pair_rw, m3.d_tok_pairs, m3.d_pair_slot, m3.d_nact, m3.d_work_ctr,
             m3.d_sh_act, m3.d_sh_sc, m3.d_r_act, m3.d_r_sc,
-            m3.d_out, M, E_mtp, kI, kH, sm_count, use_pdl, stream, sink));
+            m3.d_out, M, E_mtp, kI, kH, sm_count, use_pdl, stream, sink);
+    }
+
+    void run_m3(int M, int E_mtp, uint32_t bias_dtype, bool use_pdl,
+                bool hyb_s1, bool hyb_s3, bool hyb_s2,
+                ds41::dspark_body_opt::DsparkW2DirectMrSink sink = {}) {
+        CUDA_CHECK(launch_m3(M, E_mtp, bias_dtype, use_pdl, hyb_s1, hyb_s3, hyb_s2, sink));
     }
 
     void run_m3(int M, int E_mtp, uint32_t bias_dtype, bool use_pdl,
@@ -924,14 +930,16 @@ bool run_direct_mr_suite(M3GpuFixture& fx, uint64_t initial_seq, const char* lab
         return true;
     };
 
-    // 1. 5-step full slot rotation (seq = init+1 .. init+5, crossing kGpuDirectRingSlots=3)
-    //    with deterministic poll-entry handshake & withheld-TX-canary verification on steps 4 & 5.
+    // 1. 6-step full slot rotation (seq = init+1 .. init+6, crossing kGpuDirectRingSlots=3)
+    //    covering BOTH M_TILE=8 (M=2, 6) AND M_TILE=16 (M=9, 15, 16) across both Direct-MR ops,
+    //    with deterministic poll-entry handshake & withheld-TX-canary verification on steps 4..6.
     const ds41::comm::GpuDirectRingOp ops[2] = {
         ds41::comm::GpuDirectRingOp::ALLREDUCE_F32_1HOP,
         ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND,
     };
-    for (int step = 1; step <= 5; ++step) {
-        const int M = (step % 2 == 1) ? 2 : 6;
+    const int rot_ms[6] = {2, 6, 9, 15, 16, 16};
+    for (int step = 1; step <= 6; ++step) {
+        const int M = rot_ms[step - 1];
         const auto op = ops[step & 1];
         const uint64_t seq_before   = initial_seq + static_cast<uint64_t>(step - 1);
         const uint64_t expected_seq = initial_seq + static_cast<uint64_t>(step);
@@ -990,18 +998,20 @@ bool run_direct_mr_suite(M3GpuFixture& fx, uint64_t initial_seq, const char* lab
         }
     }
 
-    // 2. Deterministic mid-poll failed credit (step 6): wait for poll-entry ack, verify TX canary,
-    //    then raise ctrl->fault; verify TX canary stays 100% intact, fault_cached==1, seq unchanged, cta_done==0.
+    // 2. Deterministic mid-poll failed credit (step 7, M=16 exercises M_TILE=16 Direct-MR!):
+    //    wait for poll-entry ack, verify TX canary (all 16 rows), then raise ctrl->fault;
+    //    verify TX canary stays 100% intact, fault_cached==1, seq unchanged, cta_done==0.
     {
-        const uint64_t seq_before   = initial_seq + 5ull;
-        const uint64_t seq6         = initial_seq + 6ull;
+        const int M_fail            = 16;
+        const uint64_t seq_before   = initial_seq + 6ull;
+        const uint64_t seq6         = initial_seq + 7ull;
         const uint32_t sidx6        = ds41::comm::ring_slot_index(seq6, initial_seq);
         const uint64_t ready_before = h_ctrl->slots[sidx6].gpu_ready_seq;
-        const size_t   tx_bytes     = static_cast<size_t>(4) * kH * sizeof(float);
+        const size_t   tx_bytes     = static_cast<size_t>(M_fail) * kH * sizeof(float);
         std::memset(h_tx[sidx6], 0x5C, tx_bytes);
         __atomic_store_n(h_poll_entered, seq6 ^ 0x5555555555555555ULL, __ATOMIC_RELEASE);
 
-        fx.stage_inputs_async(4, 128, 801, M3GpuFixture::Pattern::Distinct);
+        fx.stage_inputs_async(M_fail, 128, 801, M3GpuFixture::Pattern::Distinct);
         fx.m3.poison_async(fx.stream, 0xA5);
         CUDA_CHECK(cudaStreamSynchronize(fx.stream));
 
@@ -1017,8 +1027,8 @@ bool run_direct_mr_suite(M3GpuFixture& fx, uint64_t initial_seq, const char* lab
         sink.wave_sync = d_ws;
         sink.op        = ds41::comm::GpuDirectRingOp::ALLREDUCE_F32_1HOP;
         sink.flags     = ds41::comm::kRingFlagInlineHint;
-        sink.M         = 4;
-        const bool step_ok = run_m3_with_watchdog(4, sink, "failed_credit");
+        sink.M         = M_fail;
+        const bool step_ok = run_m3_with_watchdog(M_fail, sink, "failed_credit_m16");
         fault_raiser.join();
         if (!step_ok || !hook_ok.load(std::memory_order_acquire)) return false;
 
@@ -1041,11 +1051,12 @@ bool run_direct_mr_suite(M3GpuFixture& fx, uint64_t initial_seq, const char* lab
         }
     }
 
-    // 3. Pre-granted credit with live ctrl->fault: exercises last-CTA live fault check
+    // 3. Pre-granted credit with live ctrl->fault (M=16): exercises last-CTA live fault check
     //    (`ds41_ring_signal_ready_device(..., skip_ctrl_fault_check=false)`) with fresh poison.
     {
-        const uint64_t seq_before   = initial_seq + 5ull;
-        const uint64_t seq6         = initial_seq + 6ull;
+        const int M_live            = 16;
+        const uint64_t seq_before   = initial_seq + 6ull;
+        const uint64_t seq6         = initial_seq + 7ull;
         const uint32_t sidx6        = ds41::comm::ring_slot_index(seq6, initial_seq);
         const uint64_t ready_before = h_ctrl->slots[sidx6].gpu_ready_seq;
 
@@ -1065,8 +1076,8 @@ bool run_direct_mr_suite(M3GpuFixture& fx, uint64_t initial_seq, const char* lab
         sink.wave_sync = d_ws;
         sink.op        = ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND;
         sink.flags     = ds41::comm::kRingFlagInlineHint;
-        sink.M         = 4;
-        if (!run_m3_with_watchdog(4, sink, "pre_granted_live_fault")) return false;
+        sink.M         = M_live;
+        if (!run_m3_with_watchdog(M_live, sink, "pre_granted_live_fault_m16")) return false;
 
         ds41::comm::GpuRingDevState ds_after{};
         CUDA_CHECK(cudaMemcpy(&ds_after, d_ds, sizeof(ds_after), cudaMemcpyDeviceToHost));
@@ -1078,6 +1089,59 @@ bool run_direct_mr_suite(M3GpuFixture& fx, uint64_t initial_seq, const char* lab
             std::fprintf(stderr, "FAIL [%s]: pre-granted-credit live-fault check failed\n", label);
             return false;
         }
+    }
+
+    // 4. CUDA Graph capture + replay with active Direct-MR sink at M=16 (exercises M_TILE=16 DMR in graph!)
+    {
+        const int M_g = 16;
+        const size_t tx_bytes = static_cast<size_t>(M_g) * kH * sizeof(float);
+        __atomic_store_n(&h_ctrl->fault, 0u, __ATOMIC_RELEASE);
+        ds41::comm::GpuRingDevState ds_rst{};
+        CUDA_CHECK(cudaMemcpy(&ds_rst, d_ds, sizeof(ds_rst), cudaMemcpyDeviceToHost));
+        ds_rst.fault_cached = 0u;
+        CUDA_CHECK(cudaMemcpy(d_ds, &ds_rst, sizeof(ds_rst), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        ds41::dspark_body_opt::DsparkW2DirectMrSink sink{};
+        sink.ring_ctrl = d_ctrl;
+        sink.ring_ds   = d_ds;
+        sink.wave_sync = d_ws;
+        sink.op        = ds41::comm::GpuDirectRingOp::ALLREDUCE_F32_1HOP;
+        sink.flags     = ds41::comm::kRingFlagInlineHint;
+        sink.M         = M_g;
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(fx.stream, cudaStreamCaptureModeThreadLocal));
+        fx.run_m3(M_g, 128, ds41::pack::DTYPE_F32, true, true, true, true, sink);
+        CUDA_CHECK(cudaStreamEndCapture(fx.stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&ge, graph, nullptr, nullptr, 0));
+
+        for (int rep = 1; rep <= 2; ++rep) {
+            const uint64_t exp_seq = initial_seq + 6ull + static_cast<uint64_t>(rep);
+            const uint32_t sidx    = ds41::comm::ring_slot_index(exp_seq, initial_seq);
+            const uint64_t prev_seq = exp_seq - ds41::comm::kGpuDirectRingSlots;
+            __atomic_store_n(&h_ctrl->slots[sidx].send_done_seq, prev_seq, __ATOMIC_RELEASE);
+
+            fx.stage_inputs_async(M_g, 128, 900 + rep, M3GpuFixture::Pattern::Distinct);
+            fx.ref.poison_async(fx.stream, 0x5A);
+            fx.run_stock(M_g, 128, ds41::pack::DTYPE_F32);
+            fx.m3.poison_async(fx.stream, 0xA5);
+            CUDA_CHECK(cudaGraphLaunch(ge, fx.stream));
+            CUDA_CHECK(cudaStreamSynchronize(fx.stream));
+
+            if (!fx.verify_all_bitwise(M_g, 128, /*check_final_out=*/false) ||
+                h_ctrl->slots[sidx].gpu_ready_seq != exp_seq ||
+                h_ctrl->slots[sidx].elem_count != static_cast<uint64_t>(M_g) * kH ||
+                !M3GpuFixture::bytes_equal(fx.ref.d_out, d_tx[sidx], tx_bytes, "direct_mr_m16_graph_tx")) {
+                std::fprintf(stderr, "FAIL [%s]: Direct-MR M=16 graph replay mismatch rep=%d\n", label, rep);
+                cudaGraphExecDestroy(ge);
+                cudaGraphDestroy(graph);
+                return false;
+            }
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(ge));
+        CUDA_CHECK(cudaGraphDestroy(graph));
     }
 
     uint64_t* null_ptr = nullptr;
@@ -1101,6 +1165,16 @@ int main() {
 
     M3GpuFixture fx;
     fx.init();
+
+    // 0. Verify low-level launcher rejects unsupported M=0 and M=17 before any kernel launch!
+    for (int bad_m : {0, -1, 17, 32}) {
+        const cudaError_t e = fx.launch_m3(bad_m, 128, ds41::pack::DTYPE_F32, true, false, false, false);
+        if (e != cudaErrorInvalidValue) {
+            std::fprintf(stderr, "FAIL: launch_dspark_moe_m3_pdl accepted bad M=%d (err=%d)\n",
+                         bad_m, static_cast<int>(e));
+            return 1;
+        }
+    }
 
     // 1. Differential parity across raw UE8M0, full DTYPE_SCALE_HYB, AND asymmetric hybrid
     //    combinations (s1=hyb/s3=raw/s2=hyb and s1=raw/s3=hyb/s2=raw), establishing on IDENTICAL
@@ -1144,59 +1218,61 @@ int main() {
         }
     }
 
-    // 2. CUDA Graph capture/replay for M=8 (on BOTH raw AND DTYPE_SCALE_HYB routed scales!)
-    //    with FIXED gate weights and changing d_x_bf16 driving alternating n_active==3 and n_active==24.
-    for (int hyb = 0; hyb <= 1; ++hyb) {
-        fx.use_hybrid_scales = (hyb != 0);
-        const int M = 8;
-        const int E_mtp = 128;
-        fx.stage_fixed_graph_gate_weights(E_mtp);
-        CUDA_CHECK(cudaStreamSynchronize(fx.stream));
-
-        cudaGraph_t graph = nullptr;
-        cudaGraphExec_t ge = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(fx.stream, cudaStreamCaptureModeThreadLocal));
-        fx.run_m3(M, E_mtp, ds41::pack::DTYPE_BF16, true);
-        CUDA_CHECK(cudaStreamEndCapture(fx.stream, &graph));
-        CUDA_CHECK(cudaGraphInstantiate(&ge, graph, nullptr, nullptr, 0));
-
-        const size_t t_elems = static_cast<size_t>(M) * ((kH + 63) / 64);
-        std::vector<uint32_t> sentinel(t_elems, 0xA5A55A5Au);
-
-        for (int step = 0; step < 4; ++step) {
-            const bool high_active = (step % 2 == 1);
-            const int expected_nact = high_active ? 24 : 3;
-            fx.stage_graph_x_only_async(M, 500 + step + hyb * 17, high_active);
-            fx.ref.poison_async(fx.stream, 0x5A);
-            fx.run_stock(M, E_mtp, ds41::pack::DTYPE_BF16);
+    // 2. CUDA Graph capture/replay for BOTH M=8 (M_TILE=8) AND M=16 (M_TILE=16) on BOTH raw AND
+    //    DTYPE_SCALE_HYB routed scales with FIXED gate weights and changing d_x_bf16 driving
+    //    alternating n_active==3 and n_active==M*3.
+    for (int M : {8, 16}) {
+        for (int hyb = 0; hyb <= 1; ++hyb) {
+            fx.use_hybrid_scales = (hyb != 0);
+            const int E_mtp = 128;
+            fx.stage_fixed_graph_gate_weights(E_mtp);
             CUDA_CHECK(cudaStreamSynchronize(fx.stream));
 
-            CUDA_CHECK(cudaMemcpy(fx.d_ticket, sentinel.data(), t_elems * sizeof(uint32_t), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaDeviceSynchronize());
-            fx.m3.poison_async(fx.stream, 0xA5);
-            CUDA_CHECK(cudaGraphLaunch(ge, fx.stream));
-            CUDA_CHECK(cudaStreamSynchronize(fx.stream));
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(fx.stream, cudaStreamCaptureModeThreadLocal));
+            fx.run_m3(M, E_mtp, ds41::pack::DTYPE_BF16, true);
+            CUDA_CHECK(cudaStreamEndCapture(fx.stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, graph, nullptr, nullptr, 0));
 
-            int32_t got_nact = -1;
-            CUDA_CHECK(cudaMemcpy(&got_nact, fx.m3.d_nact, sizeof(int32_t), cudaMemcpyDeviceToHost));
-            if (got_nact != expected_nact) {
-                std::fprintf(stderr, "FAIL: graph replay hyb=%d step=%d expected n_active=%d got %d\n",
-                             hyb, step, expected_nact, got_nact);
-                return 1;
+            const size_t t_elems = static_cast<size_t>(M) * ((kH + 63) / 64);
+            std::vector<uint32_t> sentinel(t_elems, 0xA5A55A5Au);
+
+            for (int step = 0; step < 4; ++step) {
+                const bool high_active = (step % 2 == 1);
+                const int expected_nact = high_active ? (M * 3) : 3;
+                fx.stage_graph_x_only_async(M, 500 + step + hyb * 17 + M, high_active);
+                fx.ref.poison_async(fx.stream, 0x5A);
+                fx.run_stock(M, E_mtp, ds41::pack::DTYPE_BF16);
+                CUDA_CHECK(cudaStreamSynchronize(fx.stream));
+
+                CUDA_CHECK(cudaMemcpy(fx.d_ticket, sentinel.data(), t_elems * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaDeviceSynchronize());
+                fx.m3.poison_async(fx.stream, 0xA5);
+                CUDA_CHECK(cudaGraphLaunch(ge, fx.stream));
+                CUDA_CHECK(cudaStreamSynchronize(fx.stream));
+
+                int32_t got_nact = -1;
+                CUDA_CHECK(cudaMemcpy(&got_nact, fx.m3.d_nact, sizeof(int32_t), cudaMemcpyDeviceToHost));
+                if (got_nact != expected_nact) {
+                    std::fprintf(stderr, "FAIL: graph replay M=%d hyb=%d step=%d expected n_active=%d got %d\n",
+                                 M, hyb, step, expected_nact, got_nact);
+                    return 1;
+                }
+                if (!fx.verify_all_bitwise(M, E_mtp)) {
+                    std::fprintf(stderr, "FAIL: CUDA Graph replay mismatch M=%d hyb=%d step=%d\n", M, hyb, step);
+                    return 1;
+                }
+                std::vector<uint32_t> got_ticket(t_elems, 0u);
+                CUDA_CHECK(cudaMemcpy(got_ticket.data(), fx.d_ticket, t_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                if (got_ticket != sentinel) {
+                    std::fprintf(stderr, "FAIL: M3 touched stock ticket buffer on graph M=%d hyb=%d step=%d\n", M, hyb, step);
+                    return 1;
+                }
             }
-            if (!fx.verify_all_bitwise(M, E_mtp)) {
-                std::fprintf(stderr, "FAIL: CUDA Graph replay mismatch hyb=%d step=%d\n", hyb, step);
-                return 1;
-            }
-            std::vector<uint32_t> got_ticket(t_elems, 0u);
-            CUDA_CHECK(cudaMemcpy(got_ticket.data(), fx.d_ticket, t_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-            if (got_ticket != sentinel) {
-                std::fprintf(stderr, "FAIL: M3 touched stock ticket buffer on graph hyb=%d step=%d\n", hyb, step);
-                return 1;
-            }
+            CUDA_CHECK(cudaGraphExecDestroy(ge));
+            CUDA_CHECK(cudaGraphDestroy(graph));
         }
-        CUDA_CHECK(cudaGraphExecDestroy(ge));
-        CUDA_CHECK(cudaGraphDestroy(graph));
     }
 
     // 3. Direct-MR 1-Wave protocol on DTYPE_SCALE_HYB scales: zero-based rotation + deterministic

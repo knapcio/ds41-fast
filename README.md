@@ -4,26 +4,29 @@
 
 There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs.
 
-Version **v0.9.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.10.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## ✨ What you get
 
-- **Fast single stream:** 100.1&nbsp;tok/s on `speedbench` with thinking on, 121&nbsp;ms to the first token
-- **Many users at once:** 349.6&nbsp;tok/s in total across 16 streams, 564.7&nbsp;tok/s across 64
-- **Fast prompt reading:** 17,514&nbsp;tok/s on a cold 64K prompt (synthetic text, see [sparkDash](#sparkdash))
+- **Fast single stream:** 100.8&nbsp;tok/s on `speedbench` with thinking on, 120&nbsp;ms to the first token
+- **Many users at once:** 291.5&nbsp;tok/s in total across 16 streams, 492.5&nbsp;tok/s across 64
+- **Fast prompt reading:** 17,575&nbsp;tok/s on a cold 64K prompt (synthetic text, see [sparkDash](#sparkdash))
 - **Prefix caching:** follow-up turns and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
 - **Long context:** up to 1M tokens per request, 64 request slots
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
 
-Every feature above is on by default. There is nothing to tune first. The single-stream and prefill figures use the optional fast build and flags; see [Performance](#-performance).
+Every feature above is on by default, including the fast decode and prefill kernels. There is nothing to tune first. The benchmark figures use the optional CUDA 13.5.79 build and a few opt-in settings; see [Performance](#-performance).
 
 | Optional | How | What it does |
 | :--- | :--- | :--- |
 | [Vision](docs/vision.md) | `--vision` | PNG and JPEG input |
 | [GLP steering](docs/glp.md) | `--glp FILE`, `--glp-alpha A` | Steers the model with a vector file you supply. This changes the output by design |
 | [Switchless ring](docs/switchless-ring.md) | Build with `SPARKNET_DIR=...` | Runs four Sparks without a switch. The default build needs a 200G RoCE switch |
-| Fast build and flags | [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192), opt-in flags in [tuning](docs/tuning.md) | Faster decode and prefill kernels. All off by default |
+| Fast build | [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192) | PTX 9.1/9.2 quantization and reduction kernels |
+| Elastic KV memory | `DS41_KV_VMM=1` | Maps KV memory on demand: about 18&nbsp;GiB more free RAM per node at boot |
+| Concurrent decode | `DS41_CONC_UNIFY=1` | Tuned scheduling for 2 to 64 streams |
+| Mixed prefill and decode | `DS41_PREFILL_SLICE_ADAPTIVE=1` | Running streams keep decoding while a long prompt prefills |
 | Cache off | `DS41_PREFIX_PARK=0` inside `DS41_ENV` in `cluster.conf` | Use it for multi-tenant serving, because cached state is shared across requests, and for cold-prefill benchmarks |
 
 All other settings are in the [tuning reference](docs/tuning.md).
@@ -32,7 +35,7 @@ All other settings are in the [tuning reference](docs/tuning.md).
 
 Measured on four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and no GLP vector. Prefix caching is off, so every prompt is cold, except in the prefix caching table. The [changelog](CHANGELOG.md#documentation) lists the build behind each table.
 
-The `speedbench` quick and `sparkDash` prefill tables were measured with the optional CUDA 13.5.79 build (runtime `libcublasLt` pinned to 13.1.1.3) and these opt-in flags: `DS41_C1_MOE_PDL_REDASYNC=1`, `DS41_DSPARK_MOE_M3_PDL=1`, `DS41_PF_SCRATCH=1`, `DS41_PREFILL_SWA_BOUNDARY_AG=1`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3=1`. The other tables used the default build and settings.
+The `speedbench` quick and `sparkDash` tables were measured with the optional CUDA 13.5.79 build, runtime `libcublasLt` 13.11.0.59, `--vision` loaded, and the [fast profile](#-quick-start): the default flags plus `DS41_KV_VMM=1 DS41_CONC_UNIFY=1 DS41_C1_TREE_COST_V2=1 DS41_C1_DUAL_CONF_CUTOFF=1 DS41_GRAPH_NODE_PRIO=0`.
 
 ### speedbench
 
@@ -40,15 +43,15 @@ Single stream, [`speedbench`](https://github.com/knapcio/speedbench) quick mode:
 
 | Category | Decode |
 | :--- | ---: |
-| **All (geomean)** | **100.1&nbsp;tok/s** |
-| Agentic | 120.4&nbsp;tok/s |
-| Code | 111.3&nbsp;tok/s |
-| Structured | 111.2&nbsp;tok/s |
-| Long context | 98.5&nbsp;tok/s |
-| Multilingual | 85.2&nbsp;tok/s |
-| Prose | 87.5&nbsp;tok/s |
+| **All (geomean)** | **100.8&nbsp;tok/s** |
+| Agentic | 121.8&nbsp;tok/s |
+| Code | 113.2&nbsp;tok/s |
+| Structured | 111.1&nbsp;tok/s |
+| Long context | 98.3&nbsp;tok/s |
+| Prose | 87.7&nbsp;tok/s |
+| Multilingual | 86.0&nbsp;tok/s |
 
-Median time to first token: 121&nbsp;ms.
+Median decode 100.7&nbsp;tok/s, median time to first token 119.9&nbsp;ms. 90 of 90 runs valid, 2 of 2 sentinels identical.
 
 Long prompts, `speedbench longctx`, geometric mean of 3 documents per size:
 
@@ -59,29 +62,28 @@ Long prompts, `speedbench longctx`, geometric mean of 3 documents per size:
 
 ### sparkDash
 
-Concurrent decode, [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash): prose, `T=1.0`, thinking on, 400 tokens per request.
+Concurrent decode, [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash): distinct prompts, 400 tokens per request.
 
 | Streams | Total | Per stream | TTFT |
 | ---: | ---: | ---: | ---: |
-| 1 | 88.9&nbsp;tok/s | 88.9&nbsp;tok/s | 125&nbsp;ms |
-| 2 | 120.5&nbsp;tok/s | 63.5&nbsp;tok/s | 175&nbsp;ms |
-| 4 | 187.8&nbsp;tok/s | 48.3&nbsp;tok/s | 224&nbsp;ms |
-| 8 | 256.4&nbsp;tok/s | 33.2&nbsp;tok/s | 336&nbsp;ms |
-| 16 | 349.6&nbsp;tok/s | 22.5&nbsp;tok/s | 302&nbsp;ms |
-| 32 | 390.0&nbsp;tok/s | 12.4&nbsp;tok/s | 421&nbsp;ms |
-| 64 | 564.7&nbsp;tok/s | 8.9&nbsp;tok/s | 829&nbsp;ms |
+| 1 | 86.5&nbsp;tok/s | 89.0&nbsp;tok/s | 139&nbsp;ms |
+| 4 | 156.2&nbsp;tok/s | 41.3&nbsp;tok/s | 267&nbsp;ms |
+| 8 | 211.6&nbsp;tok/s | 28.1&nbsp;tok/s | 399&nbsp;ms |
+| 16 | 291.5&nbsp;tok/s | 19.0&nbsp;tok/s | 372&nbsp;ms |
+| 32 | 402.1&nbsp;tok/s | 13.3&nbsp;tok/s | 721&nbsp;ms |
+| 64 | 492.5&nbsp;tok/s | 7.8&nbsp;tok/s | 878&nbsp;ms |
 
 Cold prefill of `sparkDash`'s synthetic, unique prompts. Real text uses the model's experts differently, so its rate can differ. The rate leaves out about 0.1&nbsp;s of fixed overhead; TTFT is the full measured time. With a GLP vector loaded, prefill rates differ.
 
 | Context | Prefill | TTFT |
 | :--- | ---: | ---: |
-| 4K | 12,703&nbsp;tok/s | 425&nbsp;ms |
-| 8K | 15,528&nbsp;tok/s | 630&nbsp;ms |
-| 16K | 16,076&nbsp;tok/s | 1.12&nbsp;s |
-| 32K | 17,185&nbsp;tok/s | 2.01&nbsp;s |
-| 64K | 17,514&nbsp;tok/s | 3.84&nbsp;s |
-| 128K | 17,534&nbsp;tok/s | 7.58&nbsp;s |
-| 256K | 17,201&nbsp;tok/s | 15.34&nbsp;s |
+| 4K | 12,578&nbsp;tok/s | 427&nbsp;ms |
+| 8K | 15,554&nbsp;tok/s | 628&nbsp;ms |
+| 16K | 16,162&nbsp;tok/s | 1.11&nbsp;s |
+| 32K | 17,252&nbsp;tok/s | 2.00&nbsp;s |
+| 64K | 17,575&nbsp;tok/s | 3.83&nbsp;s |
+| 128K | 17,611&nbsp;tok/s | 7.54&nbsp;s |
+| 256K | 17,104&nbsp;tok/s | 15.43&nbsp;s |
 
 ### Multi-turn prefix caching
 
@@ -120,6 +122,7 @@ Honest limits:
 | Kernel | `6.17.0-1032-nvidia` |
 | GPU driver | 595.91.07 |
 | CUDA Toolkit | 13.0.88 (default); 13.5.79 as an [optional build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192) |
+| cuBLASLt runtime | 13.1.1.3 (CUDA 13.0) or 13.11.0.59 (CUDA 13.5), detected at startup |
 | RDMA | rdma-core 50.0, ConnectX-7 200G RoCEv2 |
 | Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
 
@@ -154,15 +157,17 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
 ```
 
-**Fast profile** (the README numbers; all six flags are off by default). In `cluster.conf`:
+**Fast profile** (the README numbers). The fast decode and prefill flags are on by default; each can be turned off with `=0` in `DS41_ENV`. In `cluster.conf`:
 
 ```bash
-# Append the six flags to DS41_ENV. Keep the array on one line.
-DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_C1_MOE_PDL_REDASYNC=1 DS41_DSPARK_MOE_M3_PDL=1 DS41_PF_SCRATCH=1 DS41_PREFILL_SWA_BOUNDARY_AG=1 DS41_W2_DECOUPLED_TX=2 DS41_PREFILL_PAIRED_32K_W1W3=1)
-# With the CUDA 13.5.79 build, also set these two (same library path on all four Sparks):
-DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64
+# Keep the array on one line. The last five settings are the opt-in part of the fast profile.
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_KV_VMM=1 DS41_CONC_UNIFY=1 DS41_C1_TREE_COST_V2=1 DS41_C1_DUAL_CONF_CUTOFF=1 DS41_GRAPH_NODE_PRIO=0)
+# With the CUDA 13.5.79 build, also set these two (same paths on all four Sparks).
+# DS41_CUDA_LIB_DIR holds libcublasLt 13.11.0.59 or 13.1.1.3 (/usr/local/cuda-13.0/lib64).
+DS41_CUDA_LIB_DIR=/path/to/cuda-13.5/lib64
 DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
-# Benchmarks only: add DS41_PREFIX_PARK=0 to DS41_ENV so every prompt is cold.
+# Optional: add DS41_PREFILL_SLICE_ADAPTIVE=1 so streams keep decoding during long prefills.
+# Benchmarks only: add DS41_PREFIX_PARK=0 so every prompt is cold.
 ```
 
 The server listens on `127.0.0.1:8199` on rank 0 only. To stop it, run `scripts/cluster_4x_stop.sh --config cluster.conf`. Add `--vision` or `--glp` to the start command if you need them.

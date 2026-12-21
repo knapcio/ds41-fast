@@ -177,6 +177,7 @@ public:
     void release() noexcept;
 
     bool is_ready() const noexcept { return weights_.valid(); }
+    bool last_alloc_oom() const noexcept { return last_alloc_oom_; }
     const VisionWeights1214& weights() const noexcept { return weights_; }
     static size_t workspace_bytes(VisionGrid1214 grid) noexcept;
     static size_t max_workspace_bytes() noexcept;
@@ -218,9 +219,10 @@ private:
     bool ensure_impl(std::string* err_out);
     bool ensure_workspace(VisionGrid1214 grid, std::string* err_out);
 
-    Impl*             impl_         = nullptr;
+    Impl*             impl_           = nullptr;
     VisionWeights1214 weights_{};
-    bool              owns_weights_ = false;
+    bool              owns_weights_   = false;
+    bool              last_alloc_oom_ = false;
 };
 
 namespace kernels {

@@ -30,6 +30,7 @@ namespace ds41::dspark_moe_m3 {
 #endif
 
 inline constexpr int kDsparkM3MaxM          = 8;
+inline constexpr int kDsparkM3ExtMaxM       = 16; // specialized M_TILE=16 opt-in path (3 CTAs/SM, 0 change to M<=8)
 inline constexpr int kDsparkM3Hidden        = ds41::kHiddenSize; // 5120
 inline constexpr int kDsparkM3InterDim      = 576;
 inline constexpr int kDsparkM3NBlocks       = kDsparkM3InterDim / 32; // 18
@@ -60,6 +61,8 @@ enum DsparkM3ControlFlags : uint32_t {
     kCtrlTcDecodeGemv         = 1u << 10, // DS41_TC_DECODE_GEMV (affects legacy BF16 router arithmetic)
     kCtrlPrefillAttnOpt       = 1u << 11, // DS41_PREFILL_ATTN_OPT (affects legacy BF16 router M>=33)
     kCtrlBatchInvariantExact  = 1u << 12, // DS41_BATCH_INVARIANT_EXACT > 0
+    kCtrlDecodeFused          = 1u << 13, // DS41_DECODE_FUSED (affects DSpark QKV/wo Direct-MR eligibility)
+    kCtrlAllowM16             = 1u << 14, // Opt-in M_TILE=16 extension (DS41_CONC_UNIFY=1 / DS41_DSPARK_MOE_M3_MAX_M=16)
 };
 
 // Shared production builder for StartupAgreement control flags (used by both
@@ -76,7 +79,9 @@ inline constexpr uint32_t pack_dspark_m3_control_flags(
     int  c16_blk,
     bool tc_decode_gemv,
     bool prefill_attn_opt,
-    bool batch_invariant_exact
+    bool batch_invariant_exact,
+    bool decode_fused = true,
+    bool allow_m16 = false
 ) noexcept {
     uint32_t f = kCtrlNone;
     if (pdl_enabled)             f |= kCtrlPdlEnabled;
@@ -93,6 +98,8 @@ inline constexpr uint32_t pack_dspark_m3_control_flags(
     if (tc_decode_gemv)          f |= kCtrlTcDecodeGemv;
     if (prefill_attn_opt)        f |= kCtrlPrefillAttnOpt;
     if (batch_invariant_exact)   f |= kCtrlBatchInvariantExact;
+    if (decode_fused)            f |= kCtrlDecodeFused;
+    if (allow_m16)               f |= kCtrlAllowM16;
     return f;
 }
 
@@ -155,15 +162,17 @@ inline uint64_t dspark_m3_layer_geometry_digest(
     return h;
 }
 
-// Strict opt-in parser: ONLY literal "1" enables M3 Dual-PDL MoE.
-// Unset, empty, "0", or any other value returns false (v0.8.0 stock default).
-inline constexpr bool parse_dspark_moe_m3_pdl_env(const char* v) noexcept {
-    return (v != nullptr) && (v[0] == '1') && (v[1] == '\0');
+inline constexpr bool kDefaultDsparkMoeM3Pdl = true;
+
+// Standard boolean kill-switch parser (`DS41_DSPARK_MOE_M3_PDL=0|1`, unset = default).
+inline constexpr bool parse_dspark_moe_m3_pdl_env(
+    const char* v, bool default_val = kDefaultDsparkMoeM3Pdl
+) noexcept {
+    return ds41::parse_bool_with_default(v, default_val);
 }
 
 inline bool env_dspark_moe_m3_pdl() noexcept {
-    static const bool enabled = parse_dspark_moe_m3_pdl_env(std::getenv("DS41_DSPARK_MOE_M3_PDL"));
-    return enabled;
+    return parse_dspark_moe_m3_pdl_env(std::getenv("DS41_DSPARK_MOE_M3_PDL"));
 }
 
 inline constexpr bool dmr_op_supported_for_m3(uint32_t op) noexcept {
@@ -332,8 +341,6 @@ struct DsparkMoeM3DispatchParams {
     bool     shared_replicated          = false;
     bool     use_dense_fp4              = false;
     bool     hybrid_scales_valid        = true;
-    bool     z2b_shared_w2_active       = false;
-    bool     allow_bypass_z2b_shared_w2 = true;
     bool     gate_weight_bf16_valid     = false;
     bool     gate_bias_valid            = false;
     bool     shared_weights_valid       = false;
@@ -343,15 +350,17 @@ struct DsparkMoeM3DispatchParams {
     bool     dmr_sink_valid             = false;
     uint32_t dmr_op                     = 0u;
     int      dmr_M                      = 0;
+    bool     allow_m16                  = false;
 };
 
-// Complete P0 Gate 2 dispatch predicate. Returns true ONLY when every shape,
+// Complete dispatch predicate. Returns true ONLY when every shape,
 // layout, scale (raw UE8M0 or hybrid DTYPE_SCALE_HYB with valid row offsets),
-// shared-ownership, Z2B, and Direct-MR invariant holds.
-// Any failure falls back cleanly to the stock v0.8.0 DSpark MoE path.
+// shared-ownership, and Direct-MR invariant holds.
+// Any failure falls back cleanly to the stock DSpark MoE path.
 inline constexpr bool can_use_dspark_moe_m3_pdl(const DsparkMoeM3DispatchParams& p) noexcept {
     if (!p.env_enabled) return false;
-    if (p.M < 1 || p.M > kDsparkM3MaxM) return false;
+    const int max_m = p.allow_m16 ? kDsparkM3ExtMaxM : kDsparkM3MaxM;
+    if (p.M < 1 || p.M > max_m) return false;
     if (p.H != kDsparkM3Hidden) return false;
     if (p.I_rank != kDsparkM3InterDim || p.I_shared != kDsparkM3InterDim) return false;
     if (p.topk != kDsparkM3TopK) return false;
@@ -360,7 +369,6 @@ inline constexpr bool can_use_dspark_moe_m3_pdl(const DsparkMoeM3DispatchParams&
     if (!p.run_shared || p.shared_replicated) return false;
     if (p.use_dense_fp4) return false;
     if (!p.hybrid_scales_valid) return false;
-    if (p.z2b_shared_w2_active && !p.allow_bypass_z2b_shared_w2) return false;
     if (!p.gate_weight_bf16_valid || !p.gate_bias_valid) return false;
     if (!p.shared_weights_valid || !p.experts_ptrs_valid || !p.scratch_ptrs_valid) return false;
     if (p.dmr_armed) {

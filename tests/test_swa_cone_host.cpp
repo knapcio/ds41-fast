@@ -429,6 +429,21 @@ void test_superbatch_host_helpers() {
                "wq_a+wkv@8192 stays unsplit on cuBLASLt (182 TF)");
     CHECK_TRUE(select_row_split_size(8192, 5120, 4096, 8192, 5120, 1792, true, RowSplitPolicy::kForceMinK) == 4096,
                "kForceMinK splits wq_a+wkv@8192 at 4096");
+    // CUDA 13.5 libcublasLt 13.11.0.59+ (131100) calibrated ROW_SPLIT policy checks
+    CHECK_TRUE(select_row_split_size(16384, 1280, 4096, 8192, 5120, 4096, true, RowSplitPolicy::kGb10CublasLtAuto, 131100u) == 16384,
+               "13.11.0.59: idx_wq_b@16384 stays unsplit (161 TF)");
+    CHECK_TRUE(select_row_split_size(16384, 576, 4096, 8192, 5120, 5120, false, RowSplitPolicy::kGb10CublasLtAuto, 131100u) == 16384,
+               "13.11.0.59: shared_w2@16384 FP32-out stays unsplit");
+    CHECK_TRUE(select_row_split_size(16384, 5120, 4096, 8192, 5120, 1152, true, RowSplitPolicy::kGb10CublasLtAuto, 131100u) == 16384,
+               "13.11.0.59: shared_w1w3@16384 stays unsplit (166 TF)");
+    CHECK_TRUE(select_row_split_size(8192, 5120, 4096, 8192, 5120, 1152, true, RowSplitPolicy::kGb10CublasLtAuto, 131100u) == 4096,
+               "13.11.0.59: shared_w1w3@8192 splits at 4096 (162 TF vs 130 TF)");
+    CHECK_TRUE(select_row_split_size(8192, 5120, 4096, 8192, 5120, 1792, true, RowSplitPolicy::kGb10CublasLtAuto, 131100u) == 4096,
+               "13.11.0.59: wq_a+wkv@8192 splits at 4096");
+    CHECK_TRUE(select_row_split_size(16384, 5120, 4096, 8192, 5120, 1792, true, RowSplitPolicy::kGb10CublasLtAuto, 131100u) == 16384,
+               "13.11.0.59: wq_a+wkv@16384 stays unsplit (181 TF)");
+    CHECK_TRUE(select_row_split_size(8192, 1280, 4096, 8192, 5120, 4096, true, RowSplitPolicy::kGb10CublasLtAuto, 130101u) == 4096,
+               "13.1.1.3 (130101): idx_wq_b@8192 preserves CUDA 13.0 split");
 
     // 128x4 swizzled SFA byte offset check
     // K=5120 -> k_blks=160 -> k_tiles=40 -> 4096 rows = 32 tiles * 40 * 512 = 655,360 B

@@ -45,6 +45,7 @@ bool Ds41Tp4Runtime::try_reuse_c1_draft(int slot, int token, int anchor, int k, 
                              sp, coupling, dspark_win_valid_count_[slot])) return true;
 
     // This path is strictly local. No graph launch, collective, or eager fallback.
+    InflightDsparkWinGuard inflight_win_guard{this, true};
     const auto& result = pipe->current();
     if (!check_cuda(c1_pipe::poll(result.drafted, pipe->sequence, stream_),
                     "C1 queued proposals", err_out)) return false;
@@ -56,6 +57,8 @@ bool Ds41Tp4Runtime::try_reuse_c1_draft(int slot, int token, int anchor, int k, 
         if (err_out) *err_out = "TP4 comm/ring fault after queued DSpark draft";
         return false;
     }
+    clear_inflight_dspark_win_slot(slot);
+    inflight_win_guard.disarm();
     unpack_top8_draft(result.proposals, 1, k, tokens, conf);
     if (last_dspark_cont_ctx_.valid && last_dspark_cont_ctx_.graph_y.count > 0 && last_dspark_cont_ctx_.K == k) {
         last_dspark_cont_ctx_.graph_y.root = result.proposals[0].fork_alt_id;
@@ -90,8 +93,11 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         if (err_out) *err_out = "Invalid draft_dspark_block arguments";
         return false;
     }
+    auto_seed_overlapped_pending_ = false;
     auto* pipe = h_c1_;
     const bool queueing = pipe && pipe->queueing;
+    TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
+    InflightDsparkWinGuard inflight_win_guard{this, true};
     const auto stamp = [&](int index) {
         if (d_dspark_stamps_) p36a::stamp_kernel<<<1, 1, 0, stream_>>>(d_dspark_stamps_ + index);
     };
@@ -99,16 +105,28 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const auto prep_mark = [&](p38a::Prep mark) {
         if (prep_detail) stamp(DsparkStepProfile::kStamps + mark);
     };
-    const bool had_seed = has_pending_dspark_seed();
+    const ds41::multislot_sync::DsparkPendingState pending_state{
+        pending_dspark_seed_,
+        !pending_batch_seed_slots_.empty(),
+        pending_batch_win_commit_,
+    };
+    const auto entry_action = ds41::multislot_sync::decide_dspark_draft_entry(
+        pending_state, a1_prologue_commit_fix_);
+    const bool had_seed = entry_action.reject_c1_queueing;
     if (h_dspark_stamps_) {
         if (prep_detail) std::fill_n(h_dspark_stamps_ + DsparkStepProfile::kStamps, p38a::PrepCount, 0ull);
         dspark_profile_ = {};
         draft_profile_pending_ = d_stage_stamps_ != nullptr;
         stamp(0);
     }
-    // Pass 16J/17H.5: Flush any deferred post-prefill DSpark SWA seed right before first draft!
-    if (had_seed) {
-        if (!flush_pending_dspark_seed(err_out)) return false;
+    // Pass 16J/17H.5: Flush any deferred post-prefill DSpark SWA seed right before first draft.
+    // A1 (`DS41_DSPARK_PROLOGUE_COMMIT_FIX`): Keep `pending_batch_win_commit_` armed so P17F
+    // folds it into the coalesced metadata slab and captured DSpark graph prologue.
+    if (entry_action.flush_all_at_entry) {
+        if (!flush_pending_dspark_seed_with_reason(
+                err_out, ds41::multislot_sync::BatchWinFlushReason::DraftEntry)) {
+            return false;
+        }
     }
 
     prep_mark(p38a::SeedDone);
@@ -175,11 +193,14 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     static_assert(kDsparkBlockSize == ds41::predraft_p27d::kStandardDsparkBlk);
     // C1Block uses Gumbel for all batches large enough for a short block.
     const bool binv_exact_bv_step = spec_verify_mode_ != ds41::bverify::SpecVerifyMode::Gumbel &&
-        env_batch_invariant_exact() != 0;
+        dspark_cfg_.binv_exact;
+    ScopedLinearCfgOverride dspark_lin_cfg(
+        dspark_cfg_.tc_decode_gemv, dspark_cfg_.binv_exact_val, dspark_cfg_.prefill_attn_opt);
     const int short_blk = ds41::predraft_p27d::resolve_c16_short_blk(
-        B, ds41::predraft_p27d::env_dspark_c16_blk(), binv_exact_bv_step);
+        B, dspark_cfg_.c16_blk, binv_exact_bv_step);
     const int blk = ds41::predraft_p27d::resolve_dspark_body_blk(
         B, K, use_causal_refiner, short_blk, cfg_.max_batch_tokens);
+    last_dspark_body_blk_ = blk;
     const int n_base = use_causal_refiner ? kDsparkBlockSize : K;
     const int M_d = B * blk;
     if (!prefill_slice_rows_ok(M_d, err_out)) return false;
@@ -198,7 +219,17 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const int32_t noise_tok = (kDsparkNoiseTokenId < ew.rows) ? kDsparkNoiseTokenId : std::max(0, ew.rows - 1);
 
     // 1. Official 128-token DSpark SWA KV cache check (zero per-call heap allocations):
-    const bool use_win_kv = env_dspark_win_kv();
+    const bool use_win_kv = effective_dspark_win_kv();
+    // P1-3: If DSpark window KV was disabled while a deferred verify commit was armed,
+    // invalidate its advertised positions BEFORE computing cache misses so anchor rows are reseeded.
+    if (!use_win_kv && pending_batch_win_commit_) {
+        if (pending_batch_win_commit_count_ > 0) {
+            invalidate_dspark_win_slots(pending_batch_win_slots_.data(), pending_batch_win_commit_count_);
+        }
+        pending_batch_win_commit_ = false;
+        pending_batch_win_commit_count_ = 0;
+        ++multislot_sync_stats_.a1_invalidated_before_flush;
+    }
     h_dspark_miss_slots_.clear();
     h_dspark_miss_pos_.clear();
     for (int b = 0; b < B; ++b) {
@@ -217,7 +248,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     }
     if (!h_dspark_miss_slots_.empty()) {
         if (pending_batch_win_commit_) {
-            if (!flush_pending_batch_win_commit(err_out)) return false;
+            if (!flush_pending_batch_win_commit(
+                    err_out, ds41::multislot_sync::BatchWinFlushReason::DraftMiss)) {
+                return false;
+            }
         }
         const int n_miss = static_cast<int>(h_dspark_miss_slots_.size());
         const int gather_blocks = ((tap_dim & 7) == 0) ? (((tap_dim >> 3) + 255) / 256) : ((tap_dim + 255) / 256);
@@ -268,7 +302,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
     }
     if (h_dspark_dedup_ids_) h_dspark_dedup_ids_[B] = noise_tok;
-    const bool p17f_on = ds41::dspark_p17f::env_dspark_fast_p17f();
+    const bool p17f_on = dspark_cfg_.fast_p17f;
 
     // 2. Resolve DSpark head/rollout config & preallocate ALL scratch BEFORE any CUDA Graph capture!
     const int conf_proj_len = eff_conf_proj.valid()
@@ -322,7 +356,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         static_cast<bool>(comm_.allgather_decode_bytes) &&
         comm_.allgather_decode_bytes_graph_capturable &&
         comm_.dspark_ring_graph_enabled &&
-        env_dspark_ring_graph() &&
+        effective_dspark_ring_graph() &&
         (d_dspark_gather_pack_ != nullptr) &&
         (d_dspark_out_all_ != nullptr);
     auto* d_pack    = static_cast<dspark_int8::DsparkStepOut*>(d_dspark_step_pack_);
@@ -541,7 +575,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const float dspark_mk_scale   = use_dev_scales ? proposal_mk_scale_   : env_dspark_mk_scale();
     const bool use_fused_markov_argmax_eff = use_fused_markov_argmax && !use_dev_scales;
     const bool will_use_p15d_body =
-        env_dspark_body_opt() && (blk >= 2) && (M_d >= 2 && M_d <= 128) &&
+        dspark_cfg_.body_opt && (blk >= 2) && (M_d >= 2 && M_d <= 128) &&
         (H == kHiddenSize) && (dsp.num_layers >= 1) &&
         (d_dspark_mhc_split_ != nullptr) && (d_dspark_mhc_arrive_ != nullptr) && (d_dspark_dedup_ids_ != nullptr);
     dspark_conf_x_pre_ptr_ = (will_use_p15d_body && body_needs_conf) ? d_o_local_ : d_h4_b_;
@@ -686,29 +720,27 @@ bool Ds41Tp4Runtime::draft_dspark_block(
 
     // Pass 20A: Ensure MXFP4 DSpark dense weights, L2-resident INT8 Markov-256 head, and optional
     // 1-AllGather shortlist scratch are ready before CUDA Graph capture.
-    const bool p20a_dense_fp4_want = ds41::dspark_diet_p20a::env_dspark_dense_fp4();
-    // Freeze dense-FP4 readiness after StartupAgreement when DS41_DSPARK_MOE_M3_PDL=1
-    // so a post-boot lazy allocation retry cannot diverge FP4 vs FP8 fallback across ranks.
-    if (p20a_dense_fp4_want && !dspark_dense_fp4_ready_ && !dspark_moe_m3_pdl_requested()) {
+    const bool p20a_dense_fp4_want = dspark_cfg_.dense_fp4;
+    // Multi-rank TP4 (and A1/M3 PDL) freeze dense-FP4 readiness at StartupAgreement so a post-boot
+    // lazy allocation retry cannot diverge FP4 vs FP8 fallback across ranks.
+    if (p20a_dense_fp4_want && !dspark_dense_fp4_ready_ && !dspark_moe_m3_pdl_requested() &&
+        !a1_prologue_commit_fix_ && weights_->world_size() == 1) {
         std::string p20a_err;
         (void)ensure_dspark_dense_fp4(&p20a_err);
     }
     const bool p20a_dense_fp4_eff = p20a_dense_fp4_want && dspark_dense_fp4_ready_;
-    const bool p20a_direct_mr_eff = ds41::dspark_diet_p20a::env_dspark_direct_mr();
+    const bool p20a_direct_mr_eff = dspark_cfg_.direct_mr;
 
     const int8_t* mk_i8_w  = nullptr;
     const float*  mk_i8_sc = nullptr;
-    if (use_fused_markov_argmax &&
-        ds41::dspark_diet_p20a::should_use_dspark_mk_int8(save_draft_logits, p19c_online_eff)) {
-        if (weights_->world_size() > 1) {
-            // Multi-rank TP4: freeze INT8 Markov head readiness to boot-agreed allocation so
-            // a post-boot lazy OOM on one rank cannot diverge 1-AG collective sequences.
-            if (d_dspark_mk_i8_w_ != nullptr && d_dspark_mk_i8_sc_ != nullptr &&
-                dspark_mk_i8_v_local_ == V_local && dspark_mk_i8_d_mk_ == D_mk) {
-                mk_i8_w  = d_dspark_mk_i8_w_;
-                mk_i8_sc = d_dspark_mk_i8_sc_;
-            }
-        } else {
+    const bool want_mk_i8 = ds41::dspark_diet_p20a::should_use_dspark_mk_int8(
+        save_draft_logits, p19c_online_eff, effective_dspark_mk_int8_tristate());
+    if (use_fused_markov_argmax && want_mk_i8) {
+        if (d_dspark_mk_i8_w_ != nullptr && d_dspark_mk_i8_sc_ != nullptr &&
+            dspark_mk_i8_v_local_ == V_local && dspark_mk_i8_d_mk_ == D_mk) {
+            mk_i8_w  = d_dspark_mk_i8_w_;
+            mk_i8_sc = d_dspark_mk_i8_sc_;
+        } else if (weights_->world_size() == 1) {
             std::string mk_i8_err;
             if (ensure_dspark_mk_int8_head(eff_mk_head, V_local, vocab_off, &mk_i8_err) &&
                 dspark_mk_i8_v_local_ == V_local && dspark_mk_i8_d_mk_ == D_mk) {
@@ -717,35 +749,23 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
         }
     }
-    bool use_mk_shortlist_1ag =
+    const bool use_mk_shortlist_1ag =
+        dspark_mk_shortlist_1ag_ready_ && (dspark_sl_cap_k_ >= K) &&
         (mk_i8_w != nullptr) && (!has_conf) && (!res16_active) && (!capture_trace_draft_logits) &&
         (!p25b_oco_scale_eff) && (!p25b_sp_eff) &&
         ds41::dspark_diet_p20a::can_use_dspark_mk_shortlist_1ag(
-            ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag(),
+            true,
             save_draft_logits, use_gumbel_top8, use_causal_refiner,
             (p19c_5x4_eff || p19c_qmix_eff), hfd_active,
             use_fused_markov_argmax_eff_r16, use_tp4_ring_graph,
             gcouple, B, K, D_mk, V_local);
-    if (use_mk_shortlist_1ag) {
-        if (weights_->world_size() > 1) {
-            // Multi-rank TP4: require boot-agreed shortlist scratch (no rank-local lazy fallback).
-            if (dspark_sl_cap_k_ < K) {
-                use_mk_shortlist_1ag = false;
-            }
-        } else {
-            std::string sl_err;
-            if (!ensure_dspark_shortlist_scratch(K, &sl_err)) {
-                use_mk_shortlist_1ag = false;
-            }
-        }
-    }
     const bool use_gumbel_1ag = ds41::gumbel_1ag::eligible(
         gumbel_1ag_ready_ && mk_i8_w && mk_i8_sc && dspark_sl_cap_k_ >= K,
         use_gumbel_top8, need_draft_logits_buf, use_tp4_ring_graph, use_fused_markov_argmax_eff_r16,
         use_causal_refiner, hfd_active || p25b_oco_scale_eff || p25b_sp_eff,
         res16_active, gumbel_top8_cfg_.hybrid_toprace, B, K, D_mk, V_local);
     const bool mtp2_prune_active =
-        will_use_p15d_body && env_dspark_mtp2_demand_prune() &&
+        will_use_p15d_body && dspark_cfg_.mtp2_demand_prune &&
         (dsp.num_layers >= 2) && (n_base > 0 && n_base < blk) &&
         (d_dspark_seed_pos_ != nullptr);
     const int conf_stride_blk = mtp2_prune_active ? n_base : blk;
@@ -762,8 +782,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (mtp2_prune_active ? 128u : 0u));
 
     const uint8_t kflags = static_cast<uint8_t>(
-        (env_tc_decode_gemv() ? 1u : 0u) |
-        (env_wide_sh() ? 2u : 0u) |
+        (dspark_cfg_.tc_decode_gemv ? 1u : 0u) |
+        (wide_sh_enabled_ ? 2u : 0u) |
         (will_use_p15d_body ? 4u : 0u) |
         (use_dev_scales ? 8u : 0u) |
         (hfd_active ? 16u : 0u) |
@@ -772,7 +792,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (stream_mb_publish ? 128u : 0u));
     const bool dspark_graph_allowed =
         cuda_graph_enabled_ &&
-        env_dspark_graph() &&
+        effective_dspark_graph() &&
         ((weights_->world_size() == 1) ||
          (comm_.is_graph_capturable &&
           (comm_.graph_max_allreduce_elems == 0u ||
@@ -783,7 +803,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     // of graph cache hits, local INT8/INT4 head layouts, and RES16 fusion paths.
     const bool paired_rollout = gumbel_top8_cfg_.ingraph_ycont && B == 1 && K >= 2 &&
         cfg_.max_slots >= 2 && p17f_on && dspark_graph_allowed && use_gumbel_top8 &&
-        (use_tp4_ring_graph || (single_rank && env_dspark_ring_graph())) &&
+        (use_tp4_ring_graph || (single_rank && effective_dspark_ring_graph())) &&
         has_markov && D_mk == 256 && use_fused_markov_argmax_eff_r16 && !use_causal_refiner &&
         !need_draft_logits_buf && !res16_active && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
         !hfd_active && !p25b_sp_eff;
@@ -1368,7 +1388,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     // OR TP4 Direct-MR Ring (`use_tp4_ring_graph == true`).
     const bool use_full_single_graph_path =
         (B <= B_chunk) &&
-        (use_tp4_ring_graph || (single_rank && env_dspark_ring_graph()));
+        (use_tp4_ring_graph || (single_rank && effective_dspark_ring_graph()));
     const bool use_p17f_coalesced_meta =
         p17f_on &&
         use_full_single_graph_path &&
@@ -1410,8 +1430,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         // Both eager and graph drafts can add primary-history biases in place.
         // Leave the context invalid because subtracting rounded deltas is lossy.
         if (!ds41::ytree_p28a::can_reuse_base_logits(p25b_sp_eff, hfd_active)) return;
+        // Continuation requires rank-uniform fused-Markov eligibility across all 4 ranks; a loaded
+        // non-kRank Res16 adapter (e.g. rank-32) can be active on some shards and zero-shard no-op
+        // on rank 0, so disable continuation uniformly whenever a loaded adapter has rank != kRank.
+        const bool res16_cont_rank_ok = !res16_adapter_.valid() || (res16_adapter_.rank == ds41::res16::kRank);
         if (B == 1 && has_markov && !save_draft_logits && use_gumbel_top8 &&
-            use_fused_markov_argmax_eff_r16 && !use_causal_refiner && !use_mk_shortlist_1ag) {
+            use_fused_markov_argmax_eff_r16 && res16_cont_rank_ok &&
+            !use_causal_refiner && !use_mk_shortlist_1ag) {
             DsparkForkContCtx ctx{};
             ctx.valid                = true;
             if (y_count) {
@@ -1460,6 +1485,30 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
 
         int C_pad = 0;
+        // Keep pending_batch_win_commit_ armed until graph/eager submission, sync, and comm
+        // fault checks succeed. On any failure, invalidate affected slot windows so stale KV
+        // is never advertised as valid to a later draft.
+        struct PrologueCommitGuard {
+            Ds41Tp4Runtime* rt = nullptr;
+            bool armed = false;
+            void retire_success() noexcept {
+                if (!armed || !rt) return;
+                rt->pending_batch_win_commit_ = false;
+                rt->pending_batch_win_commit_count_ = 0;
+                ++rt->multislot_sync_stats_.a1_graph_prologue_consumed;
+                armed = false;
+            }
+            ~PrologueCommitGuard() {
+                if (!armed || !rt) return;
+                if (rt->pending_batch_win_commit_) {
+                    rt->invalidate_dspark_win_slots(
+                        rt->pending_batch_win_slots_.data(), rt->pending_batch_win_commit_count_);
+                    rt->pending_batch_win_commit_ = false;
+                    rt->pending_batch_win_commit_count_ = 0;
+                    ++rt->multislot_sync_stats_.a1_invalidated_before_flush;
+                }
+            }
+        } prologue_commit_guard{this, false};
         if (queueing) {
             C_pad = c1_pipe::kTile;
             auto* dev = static_cast<c1_pipe::Device*>(d_dspark_meta_slab_);
@@ -1493,8 +1542,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
             if (pending_batch_win_commit_) {
                 const int raw_cnt = pending_batch_win_commit_count_;
-                pending_batch_win_commit_ = false;
-                pending_batch_win_commit_count_ = 0;
                 int n_valid = 0;
                 for (int i = 0; i < raw_cnt && i < kSwaWindow; ++i) {
                     if (pending_batch_win_slots_[static_cast<size_t>(i)] >= 0) {
@@ -1505,15 +1552,26 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     }
                 }
                 C_pad = ds41::dspark_p17f::select_commit_bucket(n_valid);
-                for (int i = n_valid; i < C_pad; ++i) {
-                    h_slab->commit_rows[i]  = 0;  // safe in-bounds tap gather row 0
-                    h_slab->commit_slots[i] = -1; // predicated skip in scatter!
-                    h_slab->commit_pos[i]   = 0;
+                if (C_pad > 0) {
+                    prologue_commit_guard.armed = true;
+                    const int32_t pad_row = h_slab->commit_rows[0];
+                    for (int i = n_valid; i < C_pad; ++i) {
+                        h_slab->commit_rows[i]  = pad_row; // guaranteed valid in-bounds tap row
+                        h_slab->commit_slots[i] = -1;      // predicated skip in scatter!
+                        h_slab->commit_pos[i]   = 0;
+                    }
+                } else {
+                    pending_batch_win_commit_ = false;
+                    pending_batch_win_commit_count_ = 0;
+                    ++multislot_sync_stats_.a1_invalidated_before_flush;
                 }
             }
         } else {
             if (pending_batch_win_commit_) {
-                if (!flush_pending_batch_win_commit(err_out)) return false;
+                if (!flush_pending_batch_win_commit(
+                        err_out, ds41::multislot_sync::BatchWinFlushReason::DraftNonPrologue)) {
+                    return false;
+                }
             }
             if (!upload_legacy_draft_meta()) return false;
             if (!check_cuda(cudaMemcpyAsync(d_sample_seeds_, h_dspark_seeds_, static_cast<size_t>(B) * sizeof(uint64_t),
@@ -1567,6 +1625,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         };
 
         bool launched_full_graph = false;
+        const uint32_t saved_comm_seq = comm_seq_;
         if (dspark_graph_allowed) {
             DsparkFullGraphKey fkey{};
             fkey.B            = B;
@@ -1584,7 +1643,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             fkey.kflags          = kflags;
             fkey.ring_mode       = use_tp4_ring_graph ? 1u : 0u;
             fkey.use_gumbel_top8 = use_gumbel_top8 ? 1u : 0u;
-            fkey.commit_bucket   = static_cast<uint8_t>(C_pad);
+            fkey.commit_bucket       = static_cast<uint8_t>(C_pad);
+            fkey.prologue_shard_main = (C_pad > 0 && should_shard_dspark_main_proj(C_pad)) ? 1u : 0u;
             // A device-seeded graph must never replay a captured host slab upload.
             fkey.p17f_fast       = (queueing ? 2u : (p17f_on ? 1u : 0u)) | (y_count ? 4u : 0u);
             fkey.p20a_flags      = p20a_flags;
@@ -1626,6 +1686,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 if (cap_begin == cudaSuccess) {
                     std::string cap_err;
                     const bool full_ok = run_full_eager(&cap_err);
+                    // Ring-graph capture uses GPU ring ops that do not advance comm_seq_ on replay;
+                    // restore comm_seq_ so capture, replay, and fallback stay in exact parity across ranks.
+                    comm_seq_ = saved_comm_seq;
                     cudaGraph_t graph = nullptr;
                     cudaError_t cap_end = cudaStreamEndCapture(stream_, &graph);
                     if (full_ok && cap_end == cudaSuccess && graph != nullptr) {
@@ -1663,8 +1726,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         if (!launched_full_graph) {
             if (h_dspark_stamps_) ++dspark_profile_.eager;
             if (!run_full_eager(err_out)) {
+                if (dspark_graph_allowed) comm_seq_ = saved_comm_seq;
                 return false;
             }
+            if (dspark_graph_allowed) comm_seq_ = saved_comm_seq;
         }
 
         const auto finish_profile = [&] {
@@ -1690,7 +1755,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 // Workers may receive a continuation directly, without a draft RPC.
                 record_p28a_cont_ctx();
                 c1_pipe::publish_draft<><<<1, 1, 0, stream_>>>(d_top8_out, K, K + y_count, mapped, pipe->sequence);
-                return check_cuda(cudaGetLastError(), "C1 publish proposals", err_out);
+                if (!check_cuda(cudaGetLastError(), "C1 publish proposals", err_out)) return false;
+                inflight_win_guard.disarm();
+                return true;
             }
             if (!check_cuda(cudaMemcpyAsync(h_top8_out, d_top8_out,
                                             (static_cast<size_t>(B) * K + y_count) * sizeof(*h_top8_out),
@@ -1704,6 +1771,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 if (err_out) *err_out = "TP4 comm/ring fault detected after DSpark Top-8 draft sync";
                 return false;
             }
+            prologue_commit_guard.retire_success();
+            inflight_win_guard.retire_synced();
             finish_profile();
             unpack_top8_draft(h_top8_out, B, K, out_draft_tokens, has_conf ? out_conf : nullptr);
             record_p28a_cont_ctx();
@@ -1741,6 +1810,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             if (err_out) *err_out = "TP4 comm/ring fault detected after DSpark draft sync";
             return false;
         }
+        prologue_commit_guard.retire_success();
+        inflight_win_guard.retire_synced();
         finish_profile();
         if (extract_sparse_support) {
             finalize_last_draft_sparse_support(K, use_tp4_ring_graph ? kWorldSize : 1);
@@ -1782,11 +1853,15 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     // 3-4. Fallback path (`DS41_RING_DIRECT=0`, `DS41_DSPARK_RING_GRAPH=0`, or `B > B_chunk`):
     //      Flush any deferred batch window commit + upload draft metadata, then run body + rollout.
     if (pending_batch_win_commit_) {
-        if (!flush_pending_batch_win_commit(err_out)) return false;
+        if (!flush_pending_batch_win_commit(
+                err_out, ds41::multislot_sync::BatchWinFlushReason::DraftNonPrologue)) {
+            return false;
+        }
     }
     if (!upload_legacy_draft_meta()) return false;
     stamp(1);
     bool launched_body_graph = false;
+    const uint32_t saved_body_comm_seq = comm_seq_;
     if (dspark_graph_allowed) {
         const uint64_t gkey =
             (static_cast<uint64_t>(B) & 0xFFFFu) |
@@ -1807,6 +1882,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             if (cap_begin == cudaSuccess) {
                 std::string cap_err;
                 const bool body_ok = run_dspark_body_eager(B, blk, body_needs_conf, &cap_err);
+                comm_seq_ = saved_body_comm_seq;
                 cudaGraph_t graph = nullptr;
                 cudaError_t cap_end = cudaStreamEndCapture(stream_, &graph);
                 if (body_ok && cap_end == cudaSuccess && graph != nullptr) {
@@ -1841,7 +1917,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     }
     if (h_dspark_stamps_) ++dspark_profile_.eager;
     if (!launched_body_graph) {
-        if (!run_dspark_body_eager(B, blk, body_needs_conf, err_out)) {
+        const bool body_ok = run_dspark_body_eager(B, blk, body_needs_conf, err_out);
+        if (dspark_graph_allowed) comm_seq_ = saved_body_comm_seq;
+        if (!body_ok) {
             return false;
         }
     }
@@ -2432,6 +2510,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         if (h_dspark_stamps_) dspark_profile_.add_chunk(h_dspark_stamps_, b0 == 0, dsp.num_layers);
     }
 
+    inflight_win_guard.retire_synced();
     record_p28a_cont_ctx();
     return true;
 }

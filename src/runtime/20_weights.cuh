@@ -497,14 +497,19 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
         if (err_out) *err_out = "Null FP8 data pointer for: " + w_name;
         return false;
     }
-    out.weight = wp;
-    out.rows   = static_cast<int>(ew->shape[0]);
-    out.cols   = static_cast<int>(ew->shape[1]);
+    out.weight        = wp;
+    out.rows          = static_cast<int>(ew->shape[0]);
+    out.cols          = static_cast<int>(ew->shape[1]);
     out.fp8_block32_valid   = false;
     out.m3_fp8_layout_valid = false;
+    out.weight_dtype  = ew->dtype;
+    out.weight_nbytes = ew->data_nbytes;
 
     if (es->dtype == ds41::pack::DTYPE_F8_E8M0) {
-        out.scale = sp; // Zero-copy directly into unified memory VMM slab!
+        out.scale        = sp; // Zero-copy directly into unified memory VMM slab!
+        out.scale_rows   = (es->ndim >= 1) ? static_cast<int>(es->shape[0]) : 1;
+        out.scale_cols   = (es->ndim >= 2) ? static_cast<int>(es->shape[1]) : 1;
+        out.scale_nbytes = es->data_nbytes;
         out.fp8_block32_valid = ds41::dspark_moe_m3::shared_fp8_block32_structurally_valid(
             wp, ew->dtype, ew->ndim, static_cast<int>(ew->shape[0]), static_cast<int>(ew->shape[1]), ew->data_nbytes,
             sp, es->dtype, es->ndim, static_cast<int>(es->shape[0]), static_cast<int>(es->shape[1]), es->data_nbytes);
@@ -538,7 +543,10 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
             return false;
         }
         owned_gpu_allocs_.push_back(d_sc);
-        out.scale = d_sc;
+        out.scale        = d_sc;
+        out.scale_rows   = s_rows;
+        out.scale_cols   = s_cols;
+        out.scale_nbytes = static_cast<uint64_t>(decoded.size());
         out.fp8_block32_valid = ds41::dspark_moe_m3::shared_fp8_block32_structurally_valid(
             wp, ew->dtype, ew->ndim, static_cast<int>(ew->shape[0]), static_cast<int>(ew->shape[1]), ew->data_nbytes,
             d_sc, es->dtype, es->ndim, s_rows, s_cols, static_cast<uint64_t>(decoded.size()));

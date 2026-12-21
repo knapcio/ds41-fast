@@ -651,7 +651,24 @@ struct alignas(128) SmemW1W3P24dWs {
     float          sm_rw[96];
     uint32_t       sm_m1_hw1[192][5]; // 3.75 KiB: preloaded Mode-1 W1 scale bitmasks (saves 5 regs/thread!)
     uint32_t       sm_m1_hw3[192][5]; // 3.75 KiB: preloaded Mode-1 W3 scale bitmasks (saves 5 regs/thread!)
+    uint32_t       sm_ws1_ptr_lo[192]; // 0.75 KiB: pre-resolved W1 scale ptr low 32b (bank-conflict-free)
+    uint32_t       sm_ws1_ptr_hi[192]; // 0.75 KiB: pre-resolved W1 scale ptr high 32b
+    uint32_t       sm_ws3_ptr_lo[192]; // 0.75 KiB: pre-resolved W3 scale ptr low 32b
+    uint32_t       sm_ws3_ptr_hi[192]; // 0.75 KiB: pre-resolved W3 scale ptr high 32b
+    uint32_t       sm_ws1_meta[192];   // 0.75 KiB: W1 scale mode | pm1
+    uint32_t       sm_ws3_meta[192];   // 0.75 KiB: W3 scale mode | pm1
+    uint32_t       sm_ws1_base[192];   // 0.75 KiB: W1 replicated Mode-1/2 base byte
+    uint32_t       sm_ws3_base[192];   // 0.75 KiB: W3 replicated Mode-1/2 base byte
+    struct {
+        P24dWorkItem it;
+        int32_t e_start;
+        int32_t e_cnt;
+        int32_t n0;
+        int32_t n_valid;
+        int32_t e;
+    } meta; // CTA-uniform metadata: prevents prologue scalars from spilling across setmaxnreg!
 };
+static_assert(sizeof(SmemW1W3P24dWs) <= 99 * 1024, "SmemW1W3P24dWs must fit 99 KiB sm_121a SMEM");
 
 template<int Rows>
 struct alignas(128) Smem384 {
@@ -724,7 +741,6 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
     const int e       = __ldg(active_experts + ei);
     const int tid     = static_cast<int>(threadIdx.x);
     const int k_blks  = H >> 5;
-    const int k_steps = H / K_STEP;
 
     if constexpr (!USE_GRID_CONST) {
         if (tid == 0) {
@@ -736,6 +752,12 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
     extern __shared__ __align__(128) uint8_t sm_raw[];
     auto& sm = *reinterpret_cast<SmemW1W3P24dWs*>(sm_raw);
     if (tid == 0) {
+        sm.meta.it      = it;
+        sm.meta.e_start = e_start;
+        sm.meta.e_cnt   = e_cnt;
+        sm.meta.n0      = n0;
+        sm.meta.n_valid = n_valid;
+        sm.meta.e       = e;
         ds41::prefill_tma::tma_mbar_init(&sm.full_tma[0], 1u);
         ds41::prefill_tma::tma_mbar_init(&sm.full_tma[1], 1u);
         ds41::prefill_tma::tma_mbar_init(&sm.full_cp[0], 128u);
@@ -744,17 +766,29 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
         ds41::prefill_tma::tma_mbar_init(&sm.empty_mbar[1], 384u);
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     }
-    if (tid < 384 && k_blks <= 160) {
+    if (tid < 384) {
         const bool is_s1 = (tid < N_TILE);
         const int col_loc = is_s1 ? tid : (tid - N_TILE);
         const int sc_row  = n0 + col_loc;
+        const uint8_t*  s_e = is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e];
         const uint32_t* o_e = is_s1 ? (w1_o_ptrs ? w1_o_ptrs[e] : nullptr) : (w3_o_ptrs ? w3_o_ptrs[e] : nullptr);
-        if (o_e != nullptr && sc_row < I_dim) {
-            const uint8_t* sp = (is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e]) + __ldg(o_e + sc_row);
-            if (__ldg(sp) == 1u) {
-                auto& dst = is_s1 ? sm.sm_m1_hw1[col_loc] : sm.sm_m1_hw3[col_loc];
-                preload_mode1_words(sp + 2, k_blks, dst, [](const uint8_t* p) { return __ldg(p); });
-            }
+        detail::ScaleRowSmemM1 ws;
+        ws.init(s_e, o_e, sc_row, k_blks, I_dim);
+        const uint64_t ws_addr = reinterpret_cast<uintptr_t>(ws.sp_row);
+        if (is_s1) {
+            sm.sm_ws1_ptr_lo[col_loc] = static_cast<uint32_t>(ws_addr);
+            sm.sm_ws1_ptr_hi[col_loc] = static_cast<uint32_t>(ws_addr >> 32);
+            sm.sm_ws1_meta[col_loc]   = ws.meta;
+            sm.sm_ws1_base[col_loc]   = ws.base_rep;
+        } else {
+            sm.sm_ws3_ptr_lo[col_loc] = static_cast<uint32_t>(ws_addr);
+            sm.sm_ws3_ptr_hi[col_loc] = static_cast<uint32_t>(ws_addr >> 32);
+            sm.sm_ws3_meta[col_loc]   = ws.meta;
+            sm.sm_ws3_base[col_loc]   = ws.base_rep;
+        }
+        if (k_blks <= 160 && (ws.meta & 0xFFu) == 1u && ws.sp_row != nullptr) {
+            auto& dst = is_s1 ? sm.sm_m1_hw1[col_loc] : sm.sm_m1_hw3[col_loc];
+            preload_mode1_words(ws.sp_row + 2, k_blks, dst, [](const uint8_t* p) { return __ldg(p); });
         }
     }
     __syncthreads();
@@ -765,39 +799,50 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
     auto drain = [&](int m_off, int m_valid, bool more) {
         asm volatile("barrier.sync 0, 512;\n" ::: "memory");
         const uint64_t ef   = detail::p24d_evict_first_pol();
-        const int pair_base = e_start + m_off;
-        const int u4_per_row = n_valid >> 4;
+        const int d_n0      = sm.meta.n0;
+        const int pair_base = sm.meta.e_start + m_off;
+        const int u4_per_row = sm.meta.n_valid >> 4;
         const int tot_u4 = m_valid * u4_per_row;
         for (int u = tid; u < tot_u4; u += 512) {
             const int mr = u / u4_per_row, c16 = u - mr * u4_per_row;
             detail::p24d_st_u4_pol(
-                reinterpret_cast<uint4*>(act_fp8 + static_cast<size_t>(pair_base + mr) * static_cast<size_t>(I_dim) + n0) + c16,
+                reinterpret_cast<uint4*>(act_fp8 + static_cast<size_t>(pair_base + mr) * static_cast<size_t>(I_dim) + d_n0) + c16,
                 reinterpret_cast<const uint4*>(sm.u.smOut + mr * N_TILE)[c16], ef);
         }
-        if (more) asm volatile("barrier.sync 0, 512;\n" ::: "memory");
+        if (more) {
+            ds41::prefill_tma::tma_fence_proxy_async_shared();
+            asm volatile("barrier.sync 0, 512;\n" ::: "memory");
+        }
     };
 
     if (tid >= 384) {
         detail::p24d_setmaxnreg_dec<32>();
+        const P24dWorkItem p_it = sm.meta.it;
+        const int p_e_start = sm.meta.e_start;
+        const int p_e_cnt   = sm.meta.e_cnt;
+        const int p_n0      = sm.meta.n0;
+        const int p_e       = sm.meta.e;
+        const int p_k_blks  = H >> 5;
+        const int p_k_steps = H / K_STEP;
         const int pt = tid - 384;
         const int n_tiles = (I_dim + N_TILE - 1) / N_TILE;
-        const uint64_t x_pol = (nt < n_tiles - 1) ? detail::p24d_evict_last_pol() : detail::p24d_evict_first_pol();
+        const uint64_t x_pol = (static_cast<int>(p_it.nt) < n_tiles - 1) ? detail::p24d_evict_last_pol() : detail::p24d_evict_first_pol();
 
         // Each stage keeps its parity across M tiles, including odd K-step counts.
         // On later tiles even the first two issues consume prior empty arrivals.
         uint32_t empty_ph = 0u;
         #pragma unroll 1
-        for (P24dMTiles tile(it, e_cnt); tile.m_off < e_cnt; tile.advance()) {
+        for (P24dMTiles tile(p_it, p_e_cnt); tile.m_off < p_e_cnt; tile.advance()) {
             const int m_off = tile.m_off;
-            const int m_valid = min(M_TILE, e_cnt - m_off);
+            const int m_valid = min(M_TILE, p_e_cnt - m_off);
             const int a_lim = m_valid * 8;
             const uint64_t w_pol = tile.evict_last()
                 ? detail::p24d_evict_last_pol() : detail::p24d_evict_first_pol();
             auto issue_weights = [&](int st, int k0) {
                 if (pt == 0) {
-                    const CUtensorMap* tm1 = USE_GRID_CONST ? &tmW1_all : (d_w1_tmaps + e);
-                    const CUtensorMap* tm3 = USE_GRID_CONST ? &tmW3_all : (d_w3_tmaps + e);
-                    const int y_base = USE_GRID_CONST ? (e * I_dim + n0) : n0;
+                    const CUtensorMap* tm1 = USE_GRID_CONST ? &tmW1_all : (d_w1_tmaps + p_e);
+                    const CUtensorMap* tm3 = USE_GRID_CONST ? &tmW3_all : (d_w3_tmaps + p_e);
+                    const int y_base = USE_GRID_CONST ? (p_e * I_dim + p_n0) : p_n0;
                     ds41::prefill_tma::tma_mbar_arrive_expect_tx(&sm.full_tma[st], kTxBytes);
                     ds41::prefill_tma::tma_load_2d_hint(&sm.u.p.smB1[st][0],      tm1, k0 >> 1, y_base,      &sm.full_tma[st], w_pol);
                     ds41::prefill_tma::tma_load_2d_hint(&sm.u.p.smB1[st][96 * 4], tm1, k0 >> 1, y_base + 96, &sm.full_tma[st], w_pol);
@@ -812,11 +857,11 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
             const bool prime = PRIME_TMA && m_off == tile.first;
             if (prime) {
                 issue_weights(0, 0);
-                if (k_steps > 1) issue_weights(1, K_STEP);
+                if (p_k_steps > 1) issue_weights(1, K_STEP);
             }
             if (pt < M_TILE) {
-                const int32_t rid = (pt < m_valid) ? __ldg(expert_rows + e_start + m_off + pt) : -1;
-                sm.sm_rw[pt] = (pt < m_valid) ? __ldg(pair_rw + e_start + m_off + pt) : 0.0f;
+                const int32_t rid = (pt < m_valid) ? __ldg(expert_rows + p_e_start + m_off + pt) : -1;
+                sm.sm_rw[pt] = (pt < m_valid) ? __ldg(pair_rw + p_e_start + m_off + pt) : 0.0f;
                 if (rid >= 0) {
                     if constexpr (FOUR_WAY) {
                         const uint8_t* xp = ag4.resolve(rid);
@@ -829,7 +874,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
                         sm.sm_xscptr[pt] = xp + H;
                     } else {
                         sm.sm_xptr[pt]   = x_fp8   + static_cast<size_t>(rid) * static_cast<size_t>(H);
-                        sm.sm_xscptr[pt] = x_scale + static_cast<size_t>(rid) * static_cast<size_t>(k_blks);
+                        sm.sm_xscptr[pt] = x_scale + static_cast<size_t>(rid) * static_cast<size_t>(p_k_blks);
                     }
                 } else {
                     sm.sm_xptr[pt]   = nullptr;
@@ -838,7 +883,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
             }
             asm volatile("barrier.sync 1, 128;\n" ::: "memory");
             #pragma unroll 1
-            for (int ks = 0; ks < k_steps; ++ks) {
+            for (int ks = 0; ks < p_k_steps; ++ks) {
                 const int st = ks & 1;
                 if (ks >= 2 || m_off != tile.first) {
                     ds41::prefill_tma::tma_mbar_wait(&sm.empty_mbar[st], (empty_ph >> st) & 1u);
@@ -873,23 +918,21 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
         }
     } else {
         detail::p24d_setmaxnreg_inc<160>();
+        const P24dWorkItem c_it = sm.meta.it;
+        const int c_e_cnt   = sm.meta.e_cnt;
+        const int c_k_steps = H / K_STEP;
+        const int warp_id = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+        const int wm = (warp_id / 6) * 48, wn = (warp_id % 6) * 32;
+        const int a_lane_r = lane & 15, a_lane_c = lane >> 4;
+        const int my_col_loc = wn + t * 8 + g;
         uint32_t full_ph = 0u;
         #pragma unroll 1
-        for (P24dMTiles tile(it, e_cnt); tile.m_off < e_cnt; tile.advance()) {
+        for (P24dMTiles tile(c_it, c_e_cnt); tile.m_off < c_e_cnt; tile.advance()) {
             const int m_off = tile.m_off;
-            const int m_valid = min(M_TILE, e_cnt - m_off);
-            const int warp_id = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-            const int wm = (warp_id / 6) * 48, wn = (warp_id % 6) * 32;
-            const int a_lane_r = lane & 15, a_lane_c = lane >> 4;
+            const int m_valid = min(M_TILE, c_e_cnt - m_off);
             const int m_sub_act = min(3, max(0, (m_valid - wm + 15) >> 4));
-            const bool warp_active = (m_sub_act > 0) && (n0 + wn < I_dim);
+            const bool warp_active = (m_sub_act > 0) && (sm.meta.n0 + wn < I_dim);
             const bool warp_full   = (m_sub_act == 3);
-
-            const int my_col_loc = wn + t * 8 + g;
-            const int my_sc_col  = n0 + my_col_loc;
-            detail::ScaleRowSmemM1 ws1, ws3;
-            ws1.init(w1_s_ptrs[e], w1_o_ptrs ? w1_o_ptrs[e] : nullptr, my_sc_col, k_blks, I_dim);
-            ws3.init(w3_s_ptrs[e], w3_o_ptrs ? w3_o_ptrs[e] : nullptr, my_sc_col, k_blks, I_dim);
 
             float g0[3][4], g1[3][4], g2[3][4], g3[3][4];
             float u0[3][4], u1[3][4], u2[3][4], u3[3][4];
@@ -903,7 +946,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
             }
 
             #pragma unroll 1
-            for (int ks = 0; ks < k_steps; ++ks) {
+            for (int ks = 0; ks < c_k_steps; ++ks) {
                 const int st = ks & 1;
                 const uint32_t ph_bit = (full_ph >> st) & 1u;
                 ds41::prefill_tma::tma_mbar_wait(&sm.full_tma[st], ph_bit);
@@ -917,6 +960,14 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
                     const uint32_t sfa0 = sm.smSFA[st][(t & 1) ? (wm + 0  + g + 8) : (wm + 0  + g)];
                     const uint32_t sfa1 = sm.smSFA[st][(t & 1) ? (wm + 16 + g + 8) : (wm + 16 + g)];
                     const uint32_t sfa2 = sm.smSFA[st][(t & 1) ? (wm + 32 + g + 8) : (wm + 32 + g)];
+                    const auto* ws1_p = reinterpret_cast<const uint8_t*>(
+                        static_cast<uintptr_t>(sm.sm_ws1_ptr_lo[my_col_loc]) |
+                        (static_cast<uintptr_t>(sm.sm_ws1_ptr_hi[my_col_loc]) << 32));
+                    const auto* ws3_p = reinterpret_cast<const uint8_t*>(
+                        static_cast<uintptr_t>(sm.sm_ws3_ptr_lo[my_col_loc]) |
+                        (static_cast<uintptr_t>(sm.sm_ws3_ptr_hi[my_col_loc]) << 32));
+                    const detail::ScaleRowSmemM1 ws1{ws1_p, sm.sm_ws1_meta[my_col_loc], sm.sm_ws1_base[my_col_loc]};
+                    const detail::ScaleRowSmemM1 ws3{ws3_p, sm.sm_ws3_meta[my_col_loc], sm.sm_ws3_base[my_col_loc]};
                     const uint32_t s1_m = ws1.load(ks, sm.sm_m1_hw1[my_col_loc]);
                     const uint32_t s3_m = ws3.load(ks, sm.sm_m1_hw3[my_col_loc]);
                     uint32_t sfb1_pk[4], sfb3_pk[4];
@@ -972,13 +1023,14 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
                     compute_kb(std::integral_constant<int, 2>{});
                     compute_kb(std::integral_constant<int, 3>{});
                 }
+                ds41::prefill_tma::tma_fence_proxy_async_shared();
                 detail::p24d_mbar_arrive(&sm.empty_mbar[st]);
             }
 
             asm volatile("barrier.sync 0, 512;\n" ::: "memory");
             const uint64_t ef   = detail::p24d_evict_first_pol();
-            const int pair_base = e_start + m_off;
-            const int sc_col    = (n0 + wn) >> 5;
+            const int pair_base = sm.meta.e_start + m_off;
+            const int sc_col    = (sm.meta.n0 + wn) >> 5;
             const int sc_stride = I_dim >> 5;
             auto stage_row = [&](int r, float (&v)[8], float am) {
                 am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
@@ -1283,6 +1335,7 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
                 ds41::prefill_moe_tma::p18c_cp_async_wait0();
                 ds41::prefill_tma::tma_mbar_wait(&sm.mbar[1], ph1);
                 ph1 ^= 1u;
+                ds41::prefill_tma::tma_fence_proxy_async_shared();
                 __syncthreads();
                 if (ks + 2 < k_steps) issue_stage(std::integral_constant<int, 0>{}, ks + 2);
                 compute_st(std::integral_constant<int, 1>{});
@@ -1290,6 +1343,7 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
                     ds41::prefill_moe_tma::p18c_cp_async_wait0();
                     ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0);
                     ph0 ^= 1u;
+                    ds41::prefill_tma::tma_fence_proxy_async_shared();
                     __syncthreads();
                 }
             }
@@ -1345,7 +1399,10 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
                 reinterpret_cast<uint4*>(act_fp8 + static_cast<size_t>(pair_base + mr) * static_cast<size_t>(I_dim) + n0) + c16,
                 reinterpret_cast<const uint4*>(sm.u.smOut + mr * N_TILE)[c16], ef);
         }
-        if (tile.has_next()) __syncthreads(); // smOut aliases the next tile's staging buffers.
+        if (tile.has_next()) {
+            ds41::prefill_tma::tma_fence_proxy_async_shared();
+            __syncthreads(); // smOut aliases the next tile's staging buffers.
+        }
     }
 }
 

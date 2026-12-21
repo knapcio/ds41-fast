@@ -347,11 +347,22 @@ DS41_B16_HD Top16BayesResult score_top16_bayes(
     int32_t        depth_j    // 0..4
 ) noexcept {
     Top16BayesResult out{};
+    auto b16_isfinite = [](float x) noexcept -> bool {
+#ifdef __CUDA_ARCH__
+        return isfinite(x);
+#else
+        return std::isfinite(x);
+#endif
+    };
     const int32_t dj = (depth_j < 0) ? 0 : ((depth_j >= kMaxDepths) ? (kMaxDepths - 1) : depth_j);
     const float v_max = vals[0];
+    const bool v_max_ok = b16_isfinite(v_max);
+    const bool full_lse_ok = b16_isfinite(full_lse);
     const float g0 = g[0];
-    const float gap12 = b16_clamp(v_max - vals[1], 0.0f, 15.0f);
-    const float res_gap = b16_clamp(res_lse - v_max, -20.0f, 15.0f);
+    const float gap12 = (v_max_ok && b16_isfinite(vals[1]))
+        ? b16_clamp(v_max - vals[1], 0.0f, 15.0f) : 15.0f;
+    const float res_gap = (v_max_ok && b16_isfinite(res_lse))
+        ? b16_clamp(res_lse - v_max, -20.0f, 15.0f) : -20.0f;
     const float depth_n = static_cast<float>(dj) * 0.25f;
 
     float g_max = g[0];
@@ -366,7 +377,8 @@ DS41_B16_HD Top16BayesResult score_top16_bayes(
 
     for (int32_t i = 0; i < kNumCands; ++i) {
         if (g[i] > g_max) g_max = g[i];
-        const float si = vals[i] + g[i];
+        const float vb = vals[i];
+        const float si = b16_isfinite(vb) ? (vb + g[i]) : (-1e30f + g[i]);
         s[i] = si;
         if (si > max_s) {
             second_s = max_s;
@@ -375,7 +387,9 @@ DS41_B16_HD Top16BayesResult score_top16_bayes(
         } else if (si > second_s) {
             second_s = si;
         }
-        const float lp = b16_clamp(vals[i] - full_lse, -25.0f, 0.0f);
+        const float lp = (b16_isfinite(vb) && full_lse_ok)
+            ? b16_clamp(vb - full_lse, -25.0f, 0.0f)
+            : ((i == 0) ? 0.0f : -25.0f);
         const float pi_clean = expf(lp);
         p[i] = pi_clean;
         p_sum += pi_clean;
@@ -396,7 +410,9 @@ DS41_B16_HD Top16BayesResult score_top16_bayes(
     for (int32_t k = 0; k < 6; ++k) p_max[k] = -1e30f;
 
     for (int32_t i = 0; i < kNumCands; ++i) {
-        const float dv = b16_clamp(vals[i] - v_max, -20.0f, 0.0f);
+        const float dv = (b16_isfinite(vals[i]) && v_max_ok)
+            ? b16_clamp(vals[i] - v_max, -20.0f, 0.0f)
+            : ((i == 0) ? 0.0f : -20.0f);
         const float dg0 = b16_clamp(g[i] - g0, -15.0f, 15.0f);
         const float dgmax = b16_clamp(g[i] - g_max, -15.0f, 0.0f);
         const float ds = b16_clamp(s[i] - max_s, -20.0f, 0.0f);

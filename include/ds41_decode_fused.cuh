@@ -4504,9 +4504,9 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
         const int dim_in_head = c0 & (HEAD_DIM - 1);
         if (dim_in_head >= HEAD_DIM - 64) {
             const float fr = __ldg(freqs32 + ((dim_in_head - (HEAD_DIM - 64)) >> 1));
-            if (gr0 < M) { float sn, cs; sincosf(static_cast<float>(__ldg(positions + gr0)) * fr, &sn, &cs); const float2 v = __bfloat1622float2(b0); b0 = __floats2bfloat162_rn(__fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)), __fmaf_rn(cs, v.y, __fmul_rn(sn, v.x))); }
+            if (gr0 < M) { float sn, cs; ds41::prim::sincosf_exact_nostack(static_cast<float>(__ldg(positions + gr0)) * fr, &sn, &cs); const float2 v = __bfloat1622float2(b0); b0 = __floats2bfloat162_rn(__fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)), __fmaf_rn(cs, v.y, __fmul_rn(sn, v.x))); }
             if constexpr (M_SMEM > 8) {
-                if (gr1 < M) { float sn, cs; sincosf(static_cast<float>(__ldg(positions + gr1)) * fr, &sn, &cs); const float2 v = __bfloat1622float2(b1); b1 = __floats2bfloat162_rn(__fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)), __fmaf_rn(cs, v.y, __fmul_rn(sn, v.x))); }
+                if (gr1 < M) { float sn, cs; ds41::prim::sincosf_exact_nostack(static_cast<float>(__ldg(positions + gr1)) * fr, &sn, &cs); const float2 v = __bfloat1622float2(b1); b1 = __floats2bfloat162_rn(__fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)), __fmaf_rn(cs, v.y, __fmul_rn(sn, v.x))); }
             }
         }
         if (gr0 < M) *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(C_out) + static_cast<size_t>(gr0)*c_row_stride + g_c_col_off + c0) = b0;
@@ -4520,9 +4520,9 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
         const int dim_in_head = c0 & (HEAD_DIM - 1);
         if (dim_in_head >= HEAD_DIM - 64) {
             const float fr = __ldg(freqs32 + ((dim_in_head - (HEAD_DIM - 64)) >> 1));
-            if (gr0 < M) { float sn, cs; sincosf(static_cast<float>(__ldg(positions + gr0)) * fr, &sn, &cs); const float2 v = __bfloat1622float2(b0); b0 = __floats2bfloat162_rn(__fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)), __fmaf_rn(cs, v.y, __fmul_rn(sn, v.x))); }
+            if (gr0 < M) { float sn, cs; ds41::prim::sincosf_exact_nostack(static_cast<float>(__ldg(positions + gr0)) * fr, &sn, &cs); const float2 v = __bfloat1622float2(b0); b0 = __floats2bfloat162_rn(__fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)), __fmaf_rn(cs, v.y, __fmul_rn(sn, v.x))); }
             if constexpr (M_SMEM > 8) {
-                if (gr1 < M) { float sn, cs; sincosf(static_cast<float>(__ldg(positions + gr1)) * fr, &sn, &cs); const float2 v = __bfloat1622float2(b1); b1 = __floats2bfloat162_rn(__fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)), __fmaf_rn(cs, v.y, __fmul_rn(sn, v.x))); }
+                if (gr1 < M) { float sn, cs; ds41::prim::sincosf_exact_nostack(static_cast<float>(__ldg(positions + gr1)) * fr, &sn, &cs); const float2 v = __bfloat1622float2(b1); b1 = __floats2bfloat162_rn(__fmaf_rn(cs, v.x, -__fmul_rn(sn, v.y)), __fmaf_rn(cs, v.y, __fmul_rn(sn, v.x))); }
             }
         }
         __syncthreads();

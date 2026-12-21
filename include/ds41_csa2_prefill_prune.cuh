@@ -1240,7 +1240,7 @@ inline cudaError_t launch_prefill_indexer_mxf4_csa2_pruned(
         ws.d_super_c, ws.d_r_lo, ws.d_r_hi,
         out_topk, out_topk_n, cand_blocks, cand_count,
         M, layer_id, src_idx, ratio, max_pages_per_slot, ws.d_stats);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 #endif // __CUDACC__

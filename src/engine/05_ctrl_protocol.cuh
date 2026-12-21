@@ -32,7 +32,28 @@ enum StepCmdOp : uint32_t {
     CMD_VISION_CHUNK       = 18, // v0.7 Native Vision: rank-0 -> workers VL chunk BF16 embeddings over TCP ctrl
     CMD_NVME_KV            = 19, // DS41_NVME_KV: spill a parked slot to / restore it from the local NVMe file
     CMD_PREFILL_RESUME     = 20, // DS41_PREFILL_SLICE: count = chunk generation, flags = remaining cut mask
+    CMD_KV_VMM_SYNC              = 21, // DS41_KV_VMM: lockstep slab map (with cross-rank vote) or cold-slab unmap
+    CMD_SAMPLE_FROM_HIDDEN_BATCH = 22, // A8 (DS41_SYNC_BATCH_PREFIX_SAMPLE=1): batched exact-prefix hit sampling
+    CMD_PROMPT_LOGPROBS          = 23, // Exact chunked distributed FP64 prompt logprobs from last forward hidden states
+    CMD_GRAMMAR_MASK             = 24, // Constrained JSON-schema per-row vocab bitmasks staged for next forward/sample
 };
+
+constexpr uint32_t kKvVmmOpGrow          = 1u;
+constexpr uint32_t kKvVmmOpShrink        = 2u;
+constexpr uint32_t kKvVmmOpProbe         = 3u;
+// Distinct named CMD_EVICT_PARKED flags (single source of truth in ds41::ctrl):
+constexpr uint32_t kEvictFlagVmmAck       = ds41::ctrl::kEvictFlagVmmAck;
+constexpr uint32_t kEvictFlagVerifiedVote = ds41::ctrl::kEvictFlagVerifiedVote;
+constexpr uint32_t kEvictFlagValidMask    = ds41::ctrl::kEvictFlagValidMask;
+static_assert((kEvictFlagVmmAck & kEvictFlagVerifiedVote) == 0u);
+struct WireKvVmmCmd {
+    uint32_t op;         // kKvVmmOpGrow, kKvVmmOpShrink, or kKvVmmOpProbe
+    uint32_t n_slabs;    // number of int32_t slab IDs following on the wire
+    uint32_t tx_id;      // monotonic transaction ID assigned by Rank 0
+    uint32_t flags;      // reserved (0)
+    uint64_t floor_mib;  // MemAvailable hard floor (MiB) enforced on every rank
+};
+static_assert(sizeof(WireKvVmmCmd) == 24u && std::is_trivially_copyable<WireKvVmmCmd>::value);
 
 // Payload of CMD_NVME_KV. Spill: no collective follows. Restore: every rank votes. Retain: followed
 // by n_supersede WireNvmeKvLive items, the records rank 0 keeps; every other record is dropped and
@@ -178,6 +199,7 @@ enum class WorkerPollStatus {
     CmdAdoptParked,
     CmdEvictParked,
     CmdSampleFromHidden,
+    CmdSampleFromHiddenBatch,
     CmdBlockVerify,
     CmdEvalDsparkProbs,
     CmdVisionChunk,
@@ -187,6 +209,9 @@ enum class WorkerPollStatus {
     CmdPrepareFork,
     CmdFinishFork,
     CmdNvmeKv,
+    CmdKvVmmSync,
+    CmdPromptLogprobs,
+    CmdGrammarMask,
     CmdShutdown,
     Error,
 };

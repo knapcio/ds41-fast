@@ -22,12 +22,15 @@ namespace swa = ds41::prefill_swa_boundary;
 
 static void test_env_and_startup_agreement() {
     unsetenv("DS41_PREFILL_SWA_BOUNDARY_AG");
-    assert(swa::env_enabled() == false);
-    assert(swa::parse_env_flag(nullptr) == false);
-    assert(swa::parse_env_flag("") == false);
-    assert(swa::parse_env_flag("0") == false);
-    assert(swa::parse_env_flag("1") == true);
-    assert(swa::parse_env_flag("2") == true);
+    assert(swa::env_enabled() == swa::kDefaultSwaBoundaryAg);
+    assert(swa::parse_env_flag(nullptr, false) == false);
+    assert(swa::parse_env_flag("", false) == false);
+    assert(swa::parse_env_flag(nullptr, true) == true);
+    assert(swa::parse_env_flag("0", true) == false);
+    assert(swa::parse_env_flag("false", true) == false);
+    assert(swa::parse_env_flag("1", false) == true);
+    assert(swa::parse_env_flag("true", false) == true);
+    assert(swa::parse_env_flag("2", true) == false);
 
     setenv("DS41_PREFILL_SWA_BOUNDARY_AG", "1", 1);
     assert(swa::env_enabled() == true);

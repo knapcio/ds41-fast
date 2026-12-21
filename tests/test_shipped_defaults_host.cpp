@@ -23,6 +23,7 @@
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_conc_unify.hpp"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_decode_ar_overlap.hpp"
 #include "ds41_decode_fused.cuh"
@@ -35,6 +36,7 @@
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_kv_layout.hpp"
+#include "ds41_kv_vmm.hpp"
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_mhc_sharded.hpp"
@@ -53,6 +55,8 @@
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_sync_opt.hpp"
+#include "ds41_vision_roce_bcast.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -148,15 +152,23 @@ std::vector<Row> table() {
         // Off until qualified, or a choice with a cost
         {"DS41_PP_GLP", "1", kOn, [] { return b(ds41::glp::glp_pingpong_switch_snapshot()); }},
         {"DS41_NVME_KV", "0", kOptIn, [] { return b(ds41::nvme_kv::TierConfig::from_env().enabled); }},
+        {"DS41_KV_VMM", "0", kOptIn, [] { return b(ds41::kv_vmm::Config::from_env().enabled); }},
         {"DS41_PREFILL_SLICE", "0", kOptIn, [] { return b(ds41::prefill_slice::Config::from_env().enabled); }},
-        {"DS41_STREAM_PACE", "0", kOptIn, {}, "front/src/pace.rs", "get(\"DS41_STREAM_PACE\").or_else(|| get(\"DS41_PREFILL_SLICE\")).unwrap_or(0) != 0"},
+        {"DS41_PREFILL_SLICE_ADAPTIVE", "0", kOptIn, [] { return b(ds41::prefill_slice::Config::from_env().adaptive); }},
+        {"DS41_STREAM_PACE", "0", kOptIn, {}, "front/src/pace.rs", "let enabled = Self::resolve_enabled_os(|k| std::env::var_os(k));"},
         {"DS41_PROFILED_BUDGET", "0", kOptIn, [] { return b(ds41::profiled_budget::Config::from_env().enabled); }},
+        {"DS41_CONC_UNIFY", "0", kOptIn, [] { return b(ds41::conc_unify::env_conc_unify()); }},
         {"DS41_SPEC_MEM", "0", kOptIn, [] { return b(ds41::explicit_opt_in("DS41_SPEC_MEM")); }},
         {"DS41_PB_CERT_BV", "0", kOptIn, {}, flags, "env_flag_with_alias(\"DS41_PB_CERT_BV\", nullptr, false)"},
         {"DS41_HYBRID_TOPRACE", "0", kOptIn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().hybrid_toprace); }},
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
-        {"DS41_W2_DECOUPLED_TX", "0", kOptIn, [] { return b(ds41::prefill_p24a::env_w2_decoupled_tx()); }},
+        {"DS41_W2_DECOUPLED_TX", "2", kOn, [] { return n(ds41::prefill_p24a::env_w2_decoupled_tx_mode()); }},
+        {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
+        {"DS41_SYNC_OVERLAP_AUTOSEED", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_overlap_autoseed()); }},
+        {"DS41_SYNC_ASYNC_CKPT", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_async_ckpt()); }},
+        {"DS41_SYNC_BATCH_PREFIX_SAMPLE", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_batch_prefix_sample()); }},
+        {"DS41_JSON_SCHEMA", "0", kOptIn, {}, "front/src/json_schema.rs", "std::env::var(\"DS41_JSON_SCHEMA\").ok().as_deref() == Some(\"1\")"},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
         {"DS41_C1_TREE_COST_V2", "0", kOptIn, [] { return b(ds41::c1::TreeCostV2Config::from_env().enabled); }},
@@ -164,13 +176,16 @@ std::vector<Row> table() {
         {"DS41_C1_DUAL_CONF_MAX_TEMP", "0.70", kValue, [] {
             return std::fabs(ds41::routing::DualConfCutoffConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_C1_C2T_CALIB", "0", kOptIn, [] { return b(ds41::routing::C2TCalibratorConfig::from_env().enabled); }},
-        {"DS41_PREFILL_SWA_BOUNDARY_AG", "0", kOptIn, [] {
+        {"DS41_C1_C2T_MAX_TEMP", "0.70", kValue, [] {
+            return std::fabs(ds41::routing::C2TCalibratorConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
+        {"DS41_PREFILL_SWA_BOUNDARY_AG", "1", kOn, [] {
             return b(ds41::prefill_swa_boundary::env_enabled()); }},
         {"DS41_PP_M1_P24B", "0", kOptIn, {}, "include/ds41_ced_w2_tiled.cuh", "return p42d_switch(\"DS41_PP_M1_P24B\", false);"},
-        {"DS41_C1_MOE_PDL_REDASYNC", "0", kOptIn, {}, "include/ds41_decode_moe_lpt.cuh", "inline bool parse_c1_moe_pdl_redasync(const char* v) noexcept {\n    return c1::opt_in(v);\n}"},
-        {"DS41_DSPARK_MOE_M3_PDL", "0", kOptIn, [] { return b(ds41::dspark_moe_m3::env_dspark_moe_m3_pdl()); }},
-        {"DS41_PREFILL_PAIRED_32K_W1W3", "0", kOptIn, [] { return b(ds41::paired_32k::env_paired_32k_enabled()); }},
-        {"DS41_PF_SCRATCH", "0", kOptIn, [] { return b(ds41::scratch_arena::env_pf_scratch()); }},
+        {"DS41_C1_MOE_PDL_REDASYNC", "1", kOn, {}, "include/ds41_decode_moe_lpt.cuh", "inline constexpr bool kDefaultC1MoePdlRedasync = true;"},
+        {"DS41_DSPARK_MOE_M3_PDL", "1", kOn, [] { return b(ds41::dspark_moe_m3::env_dspark_moe_m3_pdl()); }},
+        {"DS41_PREFILL_PAIRED_32K_W1W3", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_enabled()); }},
+        {"DS41_PREFILL_28B_UNBLOCKED_C1", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_unblocked_c1()); }},
+        {"DS41_PF_SCRATCH", "1", kOn, [] { return b(ds41::scratch_arena::env_pf_scratch()); }},
         {"DS41_HOST_WFET", "0", kOptIn, [] { return b(ds41::arm64_wfet::parse_enable_str(std::getenv("DS41_HOST_WFET"))); }},
 
         // Test, debug and profiling switches
@@ -248,8 +263,9 @@ void check_docs(const std::vector<Row>& rows) {
 void check_unlisted_test_switches(const std::vector<Row>& rows) {
     // Names that match the pattern but configure a production feature or are read by tests only.
     const std::set<std::string> not_switches = {
-        "DS41_SPEC_VERIFY_MODE", "DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_M",
-        "DS41_PROFILED_BUDGET_TABLE", "DS41_C1_PIPE_ALLOW_DYNK", "DS41_BENCH_TOKENIZER"};
+        "DS41_SPEC_VERIFY_MODE", "DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_C",
+        "DS41_PROFILED_BUDGET_MAX_M", "DS41_PROFILED_BUDGET_TABLE", "DS41_C1_PIPE_ALLOW_DYNK",
+        "DS41_BENCH_TOKENIZER"};
     std::set<std::string> listed;
     for (const auto& r : rows) listed.insert(r.name);
     const std::regex var("\"(DS41_[A-Z0-9_]+)\"");

@@ -2,6 +2,7 @@
 // Used by ds41_sparknet_transport.cuh and host unit tests (no CUDA dependency).
 #pragma once
 
+#include "ds41_config.h"
 #include "ds41_rdma.hpp"
 
 #include <arpa/inet.h>
@@ -774,8 +775,7 @@ inline constexpr HostWakePolicy resolve_host_wake_policy(
     int sparknet_version_number, bool ring4, const char* host_wake_env
 ) noexcept {
     HostWakePolicy p{};
-    p.requested = (host_wake_env == nullptr || host_wake_env[0] == '\0') ||
-                  (host_wake_env[0] == '1' && host_wake_env[1] == '\0');
+    p.requested = ds41::parse_bool_with_default(host_wake_env, true);
     p.forced_off_for_oversleep = relay_can_oversleep(sparknet_version_number, ring4, p.requested);
     p.enable = p.requested && !p.forced_off_for_oversleep;
     return p;

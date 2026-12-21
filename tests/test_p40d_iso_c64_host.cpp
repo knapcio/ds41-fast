@@ -145,7 +145,7 @@ struct Runtime {
     int epoch[2]{};
     bool kv_ok = true, hfd_ok = true;
     Runtime& kv_pool() { return *this; }
-    bool reset_slot(int s) { if (kv_ok) ++epoch[s]; return kv_ok; }
+    bool reset_slot(int s) { ++epoch[s]; return kv_ok; }
     void clear_slot_state_fault(int) {}
     void reset_dspark_window_slot(int s) { assert(epoch[s] > 0); pending[s] = false; }
     bool reset_hfd_slot(int s) { assert(!pending[s]); return hfd_ok; }
@@ -165,7 +165,7 @@ void test_isolation() {
     assert(reset_runtime_slot(rt, 1));
     assert(rt.pending[0] && !rt.pending[1]);
     rt.kv_ok = false;
-    assert(!reset_runtime_slot(rt, 0) && rt.pending[0]);
+    assert(!reset_runtime_slot(rt, 0) && !rt.pending[0]);
     rt.kv_ok = true;
     rt.hfd_ok = false;
     assert(!reset_runtime_slot(rt, 0) && !rt.pending[0]);

@@ -1,6 +1,7 @@
 mod dsml_parser;
 mod encoding1214;
 mod ffi;
+mod json_schema;
 mod pace;
 mod response_store;
 mod responses;
@@ -16,9 +17,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
-#[cfg(test)]
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1000);
@@ -30,6 +29,8 @@ const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REQ_BYTES: usize = 32 * 1024 * 1024;
 const EOS_TOKEN_ID: i32 = 1;
+const VOCAB_SIZE: i32 = 129_280;
+const MAX_CACHE_SALT_BYTES: usize = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 // Allow a normal 256-step burst without coupling engine progress to HTTP scheduling.
 const MAX_PENDING_BATCHES: usize = 256;
@@ -513,8 +514,10 @@ impl<'a> JsonParser<'a> {
                         };
                         out.push(char::from_u32(cp).ok_or_else(|| "invalid Unicode escape".to_string())?);
                     }
-                    other => out.push(other),
+                    other => return Err(format!("invalid JSON escape '\\{other}'")),
                 }
+            } else if (ch as u32) < 0x20 {
+                return Err(format!("unescaped control character U+{:04X} in JSON string", ch as u32));
             } else {
                 out.push(ch);
             }
@@ -895,6 +898,15 @@ fn tool_schema(tool: &JsonVal) -> Result<(String, String), String> {
     Ok((JsonVal::Obj(fields).to_python_json(), name))
 }
 
+/// Returns true if `tool_choice` forces a tool invocation (required, any, or a specific named tool).
+/// Shared between request validation (constrained `response_format` conflict check) and `parse_tools`.
+fn is_mandatory_tool_choice(root: &JsonVal) -> bool {
+    let choice = root.get("tool_choice").unwrap_or(&JsonVal::Null);
+    let kind = choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str));
+    matches!(kind, Some("required" | "any" | "function" | "tool"))
+        || (matches!(choice, JsonVal::Obj(_)) && !matches!(kind, Some("none" | "auto")))
+}
+
 fn parse_tools(root: &JsonVal) -> Result<Option<encoding1214::ContentBlock>, String> {
     let choice = root.get("tool_choice").unwrap_or(&JsonVal::Null);
     let kind = choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str));
@@ -1146,7 +1158,10 @@ fn json_seed_or(root: &JsonVal, default: u64) -> u64 {
 
 fn sampling_error(param: &str, message: &str, code: &str) -> String {
     let body = format!(
-        r#"{{"error":{{"type":"invalid_request_error","param":"{param}","code":"{code}","message":"{message}"}}}}"#
+        r#"{{"error":{{"type":"invalid_request_error","param":"{}","code":"{}","message":"{}"}}}}"#,
+        json_escape(param),
+        json_escape(code),
+        json_escape(message),
     );
     http_json_error("400 Bad Request", &body)
 }
@@ -1231,6 +1246,96 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
         reasoning_effort,
         thinking_mode: u8::from(reasoning_effort > 0),
     })
+}
+
+const SALT_REGISTRY_MAX_ENTRIES: usize = 16_384;
+
+/// Strictly injective, collision-free salt string -> monotonic non-zero u64 registry.
+/// Bounded FIFO eviction guarantees zero memory growth while monotonic IDs guarantee
+/// two distinct `cache_salt` strings can never alias to the same namespace ID.
+struct SaltRegistryState {
+    next_id: u64,
+    by_salt: HashMap<String, u64>,
+    order: VecDeque<String>,
+}
+
+fn cache_salt_id(salt: &str) -> Option<u64> {
+    static REG: OnceLock<Mutex<SaltRegistryState>> = OnceLock::new();
+    let mu = REG.get_or_init(|| {
+        Mutex::new(SaltRegistryState {
+            next_id: 1,
+            by_salt: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    });
+    let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&id) = g.by_salt.get(salt) {
+        return Some(id);
+    }
+    let next = g.next_id.checked_add(1)?;
+    if g.by_salt.len() >= SALT_REGISTRY_MAX_ENTRIES {
+        if let Some(oldest) = g.order.pop_front() {
+            g.by_salt.remove(&oldest);
+        }
+    }
+    let id = g.next_id;
+    g.next_id = next;
+    let owned = salt.to_string();
+    g.by_salt.insert(owned.clone(), id);
+    g.order.push_back(owned);
+    Some(id)
+}
+
+fn parse_submit_opts(root: &JsonVal) -> Result<ffi::Ds41SubmitOpts, String> {
+    let ignore_eos = match root.get("ignore_eos") {
+        None | Some(JsonVal::Null) => false,
+        Some(JsonVal::Bool(b)) => *b,
+        _ => return Err(sampling_error("ignore_eos", "Expected a boolean", "invalid_parameter")),
+    };
+    let cache_salt_hash = match root.get("cache_salt") {
+        None | Some(JsonVal::Null) => 0u64,
+        Some(JsonVal::Str(s)) => {
+            if s.is_empty() {
+                return Err(sampling_error("cache_salt", "Expected a non-empty string", "invalid_parameter"));
+            }
+            if s.len() > MAX_CACHE_SALT_BYTES {
+                return Err(sampling_error(
+                    "cache_salt",
+                    &format!("cache_salt exceeds maximum length of {MAX_CACHE_SALT_BYTES} bytes"),
+                    "invalid_parameter",
+                ));
+            }
+            cache_salt_id(s).ok_or_else(|| {
+                http_json_error(
+                    "503 Service Unavailable",
+                    r#"{"error":{"message":"cache_salt namespace exhausted","type":"server_error","code":"namespace_exhausted"}}"#,
+                )
+            })?
+        }
+        _ => return Err(sampling_error("cache_salt", "Expected a string", "invalid_parameter")),
+    };
+    Ok(ffi::Ds41SubmitOpts {
+        cache_salt_hash,
+        ignore_eos: u8::from(ignore_eos),
+        reserved: [0u8; 7],
+    })
+}
+
+fn reject_unsupported_anthropic_submit_opts(root: &JsonVal) -> Result<(), String> {
+    if !matches!(root.get("cache_salt"), None | Some(JsonVal::Null)) {
+        return Err(anthropic_invalid_error("cache_salt is not supported on /v1/messages"));
+    }
+    if !matches!(root.get("ignore_eos"), None | Some(JsonVal::Null)) {
+        return Err(anthropic_invalid_error("ignore_eos is not supported on /v1/messages"));
+    }
+    Ok(())
+}
+
+fn parse_completion_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
+    let mut p = parse_chat_req_params(root, req_id)?;
+    p.reasoning_effort = 0;
+    p.thinking_mode = 0;
+    Ok(p)
 }
 
 fn parse_openai_stop_sequences(root: &JsonVal) -> Result<Vec<String>, String> {
@@ -1417,14 +1522,22 @@ impl SubmitReply {
 }
 
 /// One engine submit, text or images (through `ds41_engine_submit_images` if the library has it).
+/// Returns `(status_rc, optional_cached_tokens_from_submit_ex)`.
 fn engine_submit(
     engine: &ffi::LoadedEngine,
     params: &ffi::Ds41ReqParams,
     prompt_ids: &[i32],
     images: &mut [vision::PreparedImage],
-) -> i32 {
+    opts: &ffi::Ds41SubmitOpts,
+) -> (i32, Option<u32>) {
     if images.is_empty() {
-        return engine.submit(params, prompt_ids);
+        return match engine.submit_ex(params, prompt_ids, opts) {
+            Ok(cached) => (ffi::DS41_OK, Some(cached)),
+            Err(rc) => (rc, None),
+        };
+    }
+    if !opts.is_default() {
+        return (ffi::DS41_ERR_INVALID_ARG, None);
     }
     if engine.supports_image_refs() {
         let verify = vision_cache::global().verify();
@@ -1433,7 +1546,7 @@ fn engine_submit(
         for (img, r) in images.iter_mut().zip(&refs) {
             img.result = r.result;
         }
-        return rc;
+        return (rc, None);
     }
     let c_imgs: Vec<ffi::Ds41ImageInput> = images
         .iter()
@@ -1447,17 +1560,75 @@ fn engine_submit(
             span_len: img.span_tokens,
         })
         .collect();
-    engine.submit_vl(params, prompt_ids, &c_imgs)
+    (engine.submit_vl(params, prompt_ids, &c_imgs), None)
+}
+
+fn synthesize_prefix_info(prompt_len: usize, cached: u32) -> ffi::Ds41PrefixInfo {
+    let p_u32 = prompt_len.min(u32::MAX as usize) as u32;
+    let c_u32 = cached.min(p_u32);
+    let kind = if c_u32 == 0 {
+        ffi::DS41_PREFIX_KIND_MISS
+    } else if c_u32 == p_u32 {
+        ffi::DS41_PREFIX_KIND_EXACT
+    } else {
+        ffi::DS41_PREFIX_KIND_CKPT
+    };
+    ffi::Ds41PrefixInfo {
+        kind,
+        reused_tokens: c_u32,
+        prompt_tokens: p_u32,
+        reserved: 0,
+    }
+}
+
+fn engine_submit_with_grammar(
+    engine: &ffi::LoadedEngine,
+    params: &ffi::Ds41ReqParams,
+    prompt_ids: &[i32],
+    images: &mut [vision::PreparedImage],
+    opts: &ffi::Ds41SubmitOpts,
+    grammar: Option<&Arc<json_schema::SchemaMask>>,
+) -> (i32, Option<u32>, Option<i32>) {
+    let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, opts);
+    if rc != ffi::DS41_OK {
+        return (rc, None, None);
+    }
+    if let Some(mask) = grammar {
+        let hooks = json_schema::SchemaSession::new(Arc::clone(mask)).into_c_hooks();
+        let grc = engine.set_request_grammar(params.request_id, Some(hooks));
+        if grc != ffi::DS41_OK {
+            let cancel_rc = engine.cancel(params.request_id);
+            let out_rc = if cancel_rc == ffi::DS41_ERR_INTERNAL {
+                ffi::DS41_ERR_INTERNAL
+            } else {
+                grc
+            };
+            return (out_rc, None, Some(cancel_rc));
+        }
+    }
+    (ffi::DS41_OK, ex_cached, None)
 }
 
 struct SubmitJob {
     params: ffi::Ds41ReqParams,
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
+    opts: ffi::Ds41SubmitOpts,
+    grammar: Option<Arc<json_schema::SchemaMask>>,
+    cancelled: Arc<AtomicBool>,
     reply_rc: SyncSender<SubmitReply>,
     tok_tx: SyncSender<StepResult>,
     reserve: Arc<pace::Reserve>,
     queued_at: Option<Instant>,
+}
+
+type PromptLogprobsResult = Result<ffi::PromptLogprobsOutput, GenerationError>;
+
+struct PromptLogprobsJob {
+    prompt_ids: Vec<i32>,
+    want_next: bool,
+    cancelled: Arc<AtomicBool>,
+    reply: SyncSender<Result<ffi::PromptLogprobsOutput, i32>>,
 }
 
 // Only profile uninterrupted single-request runs. Take timestamps at the
@@ -1525,7 +1696,9 @@ struct DriverQueue {
 struct DriverInbox {
     submits: VecDeque<SubmitJob>,
     cancels: VecDeque<u64>,
+    prompt_logprobs: VecDeque<PromptLogprobsJob>,
     shutdown: bool,
+    faulted_rc: Option<i32>,
 }
 
 fn parse_driver_coalesce_us(driver_env: Option<&str>, batch_env: Option<&str>, max_slots: u32) -> u64 {
@@ -1708,6 +1881,7 @@ impl IncrementalSseDecoder {
 struct EngineDriver {
     max_model_len: usize,
     vision_enabled: bool,
+    grammar_enabled: bool,
     max_slots: u32,
     kv_pool_tokens: u32,
     profile: bool,
@@ -1731,6 +1905,7 @@ impl EngineDriver {
         let info = engine.info();
         let max_model_len = info.max_model_len as usize;
         let vision_enabled = (info.capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0;
+        let grammar_enabled = engine.supports_grammar_mask();
         let initial_metrics = engine.metrics();
         let inbox = Arc::new(DriverQueue::default());
         let cached_metrics = Arc::new(Mutex::new(initial_metrics));
@@ -1764,6 +1939,7 @@ impl EngineDriver {
         Self {
             max_model_len,
             vision_enabled,
+            grammar_enabled,
             max_slots: info.max_slots,
             kv_pool_tokens: info.kv_pool_tokens,
             profile: env_u32("DS41_PROFILE_STEP", 0) != 0,
@@ -1794,7 +1970,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<Receiver<StepResult>, i32> {
-        self.submit_vl_with_prefix(params, prompt_ids, images).map(|(rx, _, _)| rx)
+        self.submit_vl_with_prefix(params, prompt_ids, images, None).map(|(rx, _, _)| rx)
     }
 
     fn submit_vl_with_prefix(
@@ -1802,12 +1978,86 @@ impl EngineDriver {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
+    ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), i32> {
+        self.submit_vl_with_prefix_opts(params, prompt_ids, images, ffi::Ds41SubmitOpts::default(), grammar)
+    }
+
+    fn submit_vl_with_prefix_opts(
+        &self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
     ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), i32> {
         vision::submit_resolving(vision_cache::global(), prompt_ids, images, |prompt_ids, images| {
-            let (rx, reserve, reply) = self.submit_once(params, prompt_ids, images);
+            let (rx, reserve, reply) = self.submit_once(params, prompt_ids, images, opts, grammar.clone());
             let pacer = pace::Pacer::new(Arc::clone(&self.pace), reserve);
             (reply.rc, (rx, reply.prefix, pacer), reply.prompt_ids, reply.images)
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_vl_with_prefix_opts_wait(
+        &self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), GenerationError> {
+        let deadline = Instant::now() + timeout;
+        let mut attempt = 0usize;
+        let mut wait_err: Option<GenerationError> = None;
+        let res = vision::submit_resolving_until(
+            vision_cache::global(),
+            prompt_ids,
+            images,
+            Some(deadline),
+            disconnected,
+            |prompt_ids, images| {
+                let cur_attempt = attempt;
+                attempt += 1;
+                if cur_attempt > 0 && disconnected() {
+                    wait_err = Some(GenerationError::Disconnected);
+                    return (ffi::DS41_ERR_CANCELLED, None, Vec::new(), Vec::new());
+                }
+                if Instant::now() >= deadline {
+                    wait_err = Some(GenerationError::TimedOut);
+                    return (ffi::DS41_ERR_CANCELLED, None, Vec::new(), Vec::new());
+                }
+                match self.submit_once_wait(
+                    params,
+                    prompt_ids,
+                    images,
+                    opts,
+                    grammar.clone(),
+                    Some((deadline, disconnected)),
+                ) {
+                    Ok((rx, reserve, reply)) => {
+                        let pacer = pace::Pacer::new(Arc::clone(&self.pace), reserve);
+                        (reply.rc, Some((rx, reply.prefix, pacer)), reply.prompt_ids, reply.images)
+                    }
+                    Err(err) => {
+                        wait_err = Some(err);
+                        (ffi::DS41_ERR_CANCELLED, None, Vec::new(), Vec::new())
+                    }
+                }
+            },
+        );
+        if let Some(err) = wait_err {
+            return Err(err);
+        }
+        match res {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => Err(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL)),
+            Err(vision::SubmitResolveError::TimedOut) => Err(GenerationError::TimedOut),
+            Err(vision::SubmitResolveError::Disconnected) => Err(GenerationError::Disconnected),
+            Err(vision::SubmitResolveError::Engine(rc)) => Err(GenerationError::EngineError(rc)),
+        }
     }
 
     fn submit_once(
@@ -1815,15 +2065,34 @@ impl EngineDriver {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
     ) -> (Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply) {
+        self.submit_once_wait(params, prompt_ids, images, opts, grammar, None)
+            .expect("unbounded submit_once cannot time out")
+    }
+
+    fn submit_once_wait(
+        &self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
+        wait_opt: Option<(Instant, &dyn Fn() -> bool)>,
+    ) -> Result<(Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply), GenerationError> {
         let lost = || SubmitReply { rc: -6, prefix: None, prompt_ids: Vec::new(), images: Vec::new() };
         let reserve = Arc::new(pace::Reserve::default());
+        let cancelled = Arc::new(AtomicBool::new(false));
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
         let job = SubmitJob {
             params: clone_req_params(params),
             prompt_ids,
             images,
+            opts,
+            grammar,
+            cancelled: Arc::clone(&cancelled),
             reply_rc: reply_tx,
             tok_tx,
             reserve: Arc::clone(&reserve),
@@ -1833,7 +2102,11 @@ impl EngineDriver {
             let queue = &self.inbox;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutdown {
-                return (tok_rx, reserve, lost());
+                return Ok((tok_rx, reserve, lost()));
+            }
+            if let Some(frc) = guard.faulted_rc {
+                let mut job = job;
+                return Ok((tok_rx, reserve, SubmitReply::failed(frc, &mut job)));
             }
             guard.submits.push_back(job);
             self.queued_submits
@@ -1841,8 +2114,79 @@ impl EngineDriver {
             queue.pending.store(true, Ordering::Release);
             queue.wake.notify_one();
         }
-        let reply = reply_rx.recv().unwrap_or_else(|_| lost());
-        (tok_rx, reserve, reply)
+        let Some((deadline, disconnected)) = wait_opt else {
+            let reply = reply_rx.recv().unwrap_or_else(|_| lost());
+            return Ok((tok_rx, reserve, reply));
+        };
+        let mut wait = GenerationWait::with_deadline(deadline, disconnected);
+        loop {
+            let slice = match wait.next_slice() {
+                Ok(d) => d,
+                Err(err) => {
+                    cancelled.store(true, Ordering::SeqCst);
+                    if let Ok(reply) = reply_rx.try_recv() {
+                        if reply.rc == ffi::DS41_OK {
+                            self.cancel(params.request_id);
+                        }
+                    }
+                    drop(reply_rx);
+                    return Err(err);
+                }
+            };
+            match reply_rx.recv_timeout(slice) {
+                Ok(reply) => return Ok((tok_rx, reserve, reply)),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok((tok_rx, reserve, lost())),
+            }
+        }
+    }
+
+    fn eval_prompt_logprobs(
+        &self,
+        prompt_ids: Vec<i32>,
+        want_next: bool,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> PromptLogprobsResult {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let queue = &self.inbox;
+            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL));
+            }
+            if let Some(frc) = guard.faulted_rc {
+                return Err(GenerationError::EngineError(frc));
+            }
+            guard.prompt_logprobs.push_back(PromptLogprobsJob {
+                prompt_ids,
+                want_next,
+                cancelled: Arc::clone(&cancelled),
+                reply: reply_tx,
+            });
+            queue.pending.store(true, Ordering::Release);
+            queue.wake.notify_one();
+        }
+        let mut wait = GenerationWait::new(timeout, disconnected);
+        loop {
+            let slice = match wait.next_slice() {
+                Ok(d) => d,
+                Err(err) => {
+                    cancelled.store(true, Ordering::Release);
+                    return Err(err);
+                }
+            };
+            match reply_rx.recv_timeout(slice) {
+                Ok(Ok(out)) => return Ok(out),
+                Ok(Err(rc)) => return Err(GenerationError::EngineError(rc)),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    cancelled.store(true, Ordering::Release);
+                    return Err(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL));
+                }
+            }
+        }
     }
 
     fn cancel(&self, req_id: u64) {
@@ -1898,33 +2242,40 @@ fn dispatch_step(
     draining: &mut HashSet<u64>,
     req_id: u64,
     batch: StepBatch,
-) {
+) -> Option<i32> {
     if batch.iter().any(|t| t.is_finished != 0) {
         draining.remove(&req_id);
         if let Some(tx) = active.remove(&req_id) {
             let _ = tx.try_send(Ok(batch));
         }
-        return;
+        return None;
     }
     if let Some(tx) = active.get(&req_id) {
         if tx.try_send(Ok(batch)).is_ok() {
-            return;
+            return None;
         }
     }
-    reap_unreachable(engine, active, draining, req_id);
+    reap_unreachable(engine, active, draining, req_id)
 }
 
 // The reader is gone or too slow: drop its sender and cancel the request on the engine.
+// Returns `Some(DS41_ERR_INTERNAL)` if cancellation reports a terminal engine/mesh fault.
 fn reap_unreachable(
     engine: &ffi::LoadedEngine,
     active: &mut HashMap<u64, SyncSender<StepResult>>,
     draining: &mut HashSet<u64>,
     req_id: u64,
-) {
+) -> Option<i32> {
     active.remove(&req_id);
-    if !draining.contains(&req_id) && engine.cancel(req_id) == ffi::DS41_OK {
-        draining.insert(req_id);
+    if !draining.contains(&req_id) {
+        let rc = engine.cancel(req_id);
+        if rc == ffi::DS41_OK {
+            draining.insert(req_id);
+        } else if rc == ffi::DS41_ERR_INTERNAL {
+            return Some(rc);
+        }
     }
+    None
 }
 
 /// Metrics snapshots the driver thread refreshes for HTTP handlers.
@@ -1985,7 +2336,78 @@ fn driver_loop(
     let burst_cap_us = default_driver_burst_cap_us();
     let mut trace: Option<C1Trace> = None;
     let mut last_metrics_refresh = Instant::now();
-    let mut idle_tick = engine.idle_tick();
+    // Split terminal fault publication from potentially blocking native cleanup so `/health`
+    // immediately returns HTTP 503 AND every current, queued, active, and future request
+    // receives its error reply BEFORE `engine.cancel()` / `engine.abort_all()` / `metrics()`!
+    let publish_terminal_fault = |rc: i32,
+                                  active_senders: &mut HashMap<u64, SyncSender<StepResult>>,
+                                  draining_cancels: &mut HashSet<u64>,
+                                  faulted_rc: &mut Option<i32>,
+                                  idle_tick: &mut Option<Duration>,
+                                  zero_drain_streak: &mut usize|
+     -> (Vec<u64>, Vec<u64>) {
+        *faulted_rc = Some(rc);
+        faulted.store(true, Ordering::Release);
+        *idle_tick = None;
+        *zero_drain_streak = 0;
+        let (queued_jobs, queued_logprobs): (VecDeque<SubmitJob>, VecDeque<PromptLogprobsJob>) = {
+            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            guard.faulted_rc = Some(rc);
+            queued_submits.store(0, Ordering::Relaxed);
+            (
+                std::mem::take(&mut guard.submits),
+                std::mem::take(&mut guard.prompt_logprobs),
+            )
+        };
+        for mut qjob in queued_jobs {
+            let reply = SubmitReply::failed(rc, &mut qjob);
+            let _ = qjob.reply_rc.send(reply);
+        }
+        for lp_job in queued_logprobs {
+            let _ = lp_job.reply.send(Err(rc));
+        }
+        let mut cancel_active = Vec::with_capacity(active_senders.len());
+        for (aid, tx) in active_senders.drain() {
+            let _ = tx.try_send(Err(rc));
+            cancel_active.push(aid);
+        }
+        let cancel_draining: Vec<u64> = draining_cancels.drain().collect();
+        (cancel_active, cancel_draining)
+    };
+    let cleanup_terminal_fault = |cancel_active: Vec<u64>, cancel_draining: Vec<u64>| {
+        for aid in cancel_active {
+            let _ = engine.cancel(aid);
+        }
+        for aid in cancel_draining {
+            let _ = engine.cancel(aid);
+        }
+        let _ = engine.abort_all();
+        cached_metrics.refresh(&engine);
+    };
+    let latch_terminal_fault = |rc: i32,
+                                active_senders: &mut HashMap<u64, SyncSender<StepResult>>,
+                                draining_cancels: &mut HashSet<u64>,
+                                faulted_rc: &mut Option<i32>,
+                                idle_tick: &mut Option<Duration>,
+                                zero_drain_streak: &mut usize| {
+        let (ca, cd) = publish_terminal_fault(
+            rc, active_senders, draining_cancels, faulted_rc, idle_tick, zero_drain_streak,
+        );
+        cleanup_terminal_fault(ca, cd);
+    };
+    let mut idle_tick = match engine.idle_tick() {
+        Ok(next) => next,
+        Err(rc) => {
+            if rc == ffi::DS41_ERR_INTERNAL {
+                let mut none_tick = None;
+                latch_terminal_fault(
+                    rc, &mut active_senders, &mut draining_cancels,
+                    &mut faulted_rc, &mut none_tick, &mut zero_drain_streak,
+                );
+            }
+            None
+        }
+    };
 
     loop {
         let was_idle = active_senders.is_empty() && draining_cancels.is_empty();
@@ -1994,20 +2416,47 @@ fn driver_loop(
         } else {
             let cvar = &queue.wake;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
-            while was_idle && guard.submits.is_empty() && guard.cancels.is_empty() && !guard.shutdown {
-                let Some(delay) = idle_tick else {
+            while was_idle
+                && guard.submits.is_empty()
+                && guard.cancels.is_empty()
+                && guard.prompt_logprobs.is_empty()
+                && !guard.shutdown
+            {
+                let Some(delay) = idle_tick.filter(|_| faulted_rc.is_none()) else {
                     guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                     continue;
                 };
                 let (g, waited) = cvar.wait_timeout(guard, delay).unwrap_or_else(|e| e.into_inner());
                 guard = g;
-                if waited.timed_out() && guard.submits.is_empty() && guard.cancels.is_empty() && !guard.shutdown {
+                if waited.timed_out()
+                    && guard.submits.is_empty()
+                    && guard.cancels.is_empty()
+                    && guard.prompt_logprobs.is_empty()
+                    && !guard.shutdown
+                {
                     drop(guard);
-                    idle_tick = engine.idle_tick();
+                    idle_tick = match engine.idle_tick() {
+                        Ok(next) => next,
+                        Err(rc) => {
+                            if rc == ffi::DS41_ERR_INTERNAL {
+                                let mut none_tick = None;
+                                latch_terminal_fault(
+                                    rc, &mut active_senders, &mut draining_cancels,
+                                    &mut faulted_rc, &mut none_tick, &mut zero_drain_streak,
+                                );
+                            }
+                            None
+                        }
+                    };
                     guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
                 }
             }
-            if was_idle && coalesce_us > 0 && !guard.shutdown && !guard.submits.is_empty() {
+            if was_idle
+                && coalesce_us > 0
+                && !guard.shutdown
+                && !guard.submits.is_empty()
+                && guard.prompt_logprobs.is_empty()
+            {
                 let start = Instant::now();
                 let mut deadline = start + Duration::from_micros(coalesce_us);
                 let burst_cap = start + Duration::from_micros(coalesce_us.max(burst_cap_us));
@@ -2041,11 +2490,13 @@ fn driver_loop(
             }
             queue.pending.store(false, Ordering::Release);
             queued_submits.store(0, Ordering::Relaxed);
-            // Preserve `guard.shutdown == true` so late callers never enqueue after shutdown starts.
+            // Preserve `guard.shutdown` and `guard.faulted_rc` so late callers never block after shutdown or fault.
             DriverInbox {
                 submits: std::mem::take(&mut guard.submits),
                 cancels: std::mem::take(&mut guard.cancels),
+                prompt_logprobs: std::mem::take(&mut guard.prompt_logprobs),
                 shutdown: guard.shutdown,
+                faulted_rc: guard.faulted_rc,
             }
         };
 
@@ -2054,6 +2505,9 @@ fn driver_loop(
                 let reply = SubmitReply::failed(-6, &mut job);
                 let _ = job.reply_rc.send(reply);
             }
+            for lp_job in pending.prompt_logprobs {
+                let _ = lp_job.reply.send(Err(-6));
+            }
             for (req_id, tx) in active_senders.drain() {
                 let _ = engine.cancel(req_id);
                 let _ = tx.try_send(Err(-6));
@@ -2061,40 +2515,163 @@ fn driver_loop(
             break;
         }
 
-        if was_idle || !pending.cancels.is_empty() || !pending.submits.is_empty() {
+        if was_idle
+            || !pending.cancels.is_empty()
+            || !pending.submits.is_empty()
+            || !pending.prompt_logprobs.is_empty()
+        {
             trace = None;
         }
-        let solo = was_idle && pending.submits.len() == 1 && pending.cancels.is_empty();
+        let solo = was_idle
+            && pending.submits.len() == 1
+            && pending.cancels.is_empty()
+            && pending.prompt_logprobs.is_empty();
 
         // 1. Drain ALL queued cancels first
         let mut slot_membership_changed = false;
         let mut engine_cancelled = false;
+        let mut cancel_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
         for req_id in pending.cancels {
             if active_senders.remove(&req_id).is_some() {
                 slot_membership_changed = true;
             }
-            if engine.cancel(req_id) == ffi::DS41_OK {
+            let cancel_rc = engine.cancel(req_id);
+            if cancel_rc == ffi::DS41_OK {
                 draining_cancels.insert(req_id);
                 slot_membership_changed = true;
                 engine_cancelled = true;
+            } else if cancel_rc == ffi::DS41_ERR_INTERNAL {
+                cancel_terminal_cleanup = Some(publish_terminal_fault(
+                    cancel_rc, &mut active_senders, &mut draining_cancels,
+                    &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                ));
+                break;
             }
+        }
+        if let Some((ca, cd)) = cancel_terminal_cleanup {
+            let frc = faulted_rc.unwrap_or(ffi::DS41_ERR_INTERNAL);
+            for mut job in pending.submits {
+                let reply = SubmitReply::failed(frc, &mut job);
+                let _ = job.reply_rc.send(reply);
+            }
+            for lp_job in pending.prompt_logprobs {
+                let _ = lp_job.reply.send(Err(frc));
+            }
+            cleanup_terminal_fault(ca, cd);
+            continue;
         }
 
         // A resend that arrives with the cancel of the request it replaces (client Esc + retry)
         // must be admitted after the cancelled slot is finished and parked, so that it hits the
         // cached prefix: step once first and admit these submits in the next iteration.
         let mut pending_submits = pending.submits;
-        if engine_cancelled && !pending_submits.is_empty() && faulted_rc.is_none() {
+        let mut pending_prompt_logprobs = pending.prompt_logprobs;
+        if engine_cancelled
+            && (!pending_submits.is_empty() || !pending_prompt_logprobs.is_empty())
+            && faulted_rc.is_none()
+        {
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
             while let Some(job) = pending_submits.pop_back() {
                 guard.submits.push_front(job);
+            }
+            while let Some(lp_job) = pending_prompt_logprobs.pop_back() {
+                guard.prompt_logprobs.push_front(lp_job);
             }
             queued_submits.store(guard.submits.len() as u64, Ordering::Relaxed);
             queue.pending.store(true, Ordering::Release);
         }
 
-        // 2. Drain ALL queued submits together before stepping
+        // 1b. Run at most ONE queued prompt_logprobs evaluation per turn, and ONLY when no active
+        // generation or cancel-reap is in flight (so live SSE streams are never starved).
+        let mut lp_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
+        let mut scoring_waiting_for_drain = false;
+        while let Some(lp_job) = pending_prompt_logprobs.pop_front() {
+            if lp_job.cancelled.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(frc) = faulted_rc {
+                let _ = lp_job.reply.send(Err(frc));
+                continue;
+            }
+            if !active_senders.is_empty() || !draining_cancels.is_empty() {
+                scoring_waiting_for_drain = true;
+                pending_prompt_logprobs.push_front(lp_job);
+                break;
+            }
+            let res = engine.prompt_logprobs_cancellable(&lp_job.prompt_ids, lp_job.want_next, &lp_job.cancelled);
+            let fatal_rc = matches!(res, Err(ffi::DS41_ERR_INTERNAL)).then_some(ffi::DS41_ERR_INTERNAL);
+            slot_membership_changed = true;
+            if let Some(rc) = fatal_rc {
+                // Publish unhealthy state & drain all shared queued/active waiters BEFORE replying
+                // and BEFORE running potentially blocking native cleanup!
+                lp_terminal_cleanup = Some(publish_terminal_fault(
+                    rc, &mut active_senders, &mut draining_cancels,
+                    &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                ));
+                let _ = lp_job.reply.send(res);
+                for rem_lp in pending_prompt_logprobs.drain(..) {
+                    let _ = rem_lp.reply.send(Err(rc));
+                }
+                for mut rem_sub in pending_submits.drain(..) {
+                    let reply = SubmitReply::failed(rc, &mut rem_sub);
+                    let _ = rem_sub.reply_rc.send(reply);
+                }
+                break;
+            }
+            let _ = lp_job.reply.send(res);
+            break;
+        }
+        if let Some((ca, cd)) = lp_terminal_cleanup {
+            cleanup_terminal_fault(ca, cd);
+            continue;
+        }
+        // Re-queue any remaining scoring jobs so submits/cancels arriving meanwhile get fair service.
+        if !pending_prompt_logprobs.is_empty() && faulted_rc.is_none() {
+            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(frc) = guard.faulted_rc {
+                drop(guard);
+                for lp_job in pending_prompt_logprobs.drain(..) {
+                    let _ = lp_job.reply.send(Err(frc));
+                }
+            } else {
+                while let Some(lp_job) = pending_prompt_logprobs.pop_back() {
+                    guard.prompt_logprobs.push_front(lp_job);
+                }
+                queue.pending.store(true, Ordering::Release);
+            }
+        }
+
+        // 2. Drain ALL queued submits together before stepping, UNLESS a scoring job is currently
+        // waiting for in-flight generations/cancels to drain (prevents indefinite scoring starvation
+        // under staggered traffic; once scoring runs one job, submits resume on the very same turn).
+        if scoring_waiting_for_drain && !pending_submits.is_empty() && faulted_rc.is_none() {
+            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(frc) = guard.faulted_rc {
+                drop(guard);
+                for mut rem_sub in pending_submits.drain(..) {
+                    let reply = SubmitReply::failed(frc, &mut rem_sub);
+                    let _ = rem_sub.reply_rc.send(reply);
+                }
+            } else {
+                while let Some(mut job) = pending_submits.pop_back() {
+                    if job.cancelled.load(Ordering::SeqCst) {
+                        let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
+                        let _ = job.reply_rc.send(reply);
+                    } else {
+                        guard.submits.push_front(job);
+                    }
+                }
+                queued_submits.store(guard.submits.len() as u64, Ordering::Relaxed);
+                queue.pending.store(true, Ordering::Release);
+            }
+        }
+        let mut submit_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
         for mut job in pending_submits {
+            if job.cancelled.load(Ordering::SeqCst) {
+                let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
+                let _ = job.reply_rc.send(reply);
+                continue;
+            }
             if let Some(frc) = faulted_rc {
                 let reply = SubmitReply::failed(frc, &mut job);
                 let _ = job.reply_rc.send(reply);
@@ -2102,17 +2679,81 @@ fn driver_loop(
             }
             let req_id = job.params.request_id;
             let timing = job.queued_at.filter(|_| solo).map(|queued| (queued, Instant::now()));
-            let rc = engine_submit(&engine, &job.params, &job.prompt_ids, &mut job.images);
+            let (rc, ex_cached, cancel_after_admit_rc) = engine_submit_with_grammar(
+                &engine,
+                &job.params,
+                &job.prompt_ids,
+                &mut job.images,
+                &job.opts,
+                job.grammar.as_ref(),
+            );
             let mut prefix = None;
+            let mut fatal_rc: Option<i32> = (rc == ffi::DS41_ERR_INTERNAL).then_some(rc);
             if rc == ffi::DS41_OK {
+                if job.cancelled.load(Ordering::SeqCst) {
+                    let crc = engine.cancel(req_id);
+                    if crc == ffi::DS41_OK {
+                        draining_cancels.insert(req_id);
+                        slot_membership_changed = true;
+                    } else if crc == ffi::DS41_ERR_INTERNAL {
+                        fatal_rc = Some(crc);
+                    }
+                    let reply_rc = fatal_rc.unwrap_or(ffi::DS41_ERR_CANCELLED);
+                    if let Some(frc) = fatal_rc {
+                        if submit_terminal_cleanup.is_none() {
+                            submit_terminal_cleanup = Some(publish_terminal_fault(
+                                frc, &mut active_senders, &mut draining_cancels,
+                                &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                            ));
+                        }
+                    }
+                    let reply = SubmitReply::failed(reply_rc, &mut job);
+                    let _ = job.reply_rc.send(reply);
+                    continue;
+                }
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
-                prefix = engine.prefix_info(req_id);
+                prefix = engine
+                    .prefix_info(req_id)
+                    .or_else(|| ex_cached.map(|c| synthesize_prefix_info(job.prompt_ids.len(), c)));
                 let reused = prefix.map_or(0, |p| p.reused_tokens as usize);
                 ledger.admitted(req_id, job.reserve, job.prompt_ids.len().saturating_sub(reused));
+            } else if let Some(crc) = cancel_after_admit_rc {
+                if crc == ffi::DS41_OK {
+                    draining_cancels.insert(req_id);
+                    slot_membership_changed = true;
+                } else if crc == ffi::DS41_ERR_INTERNAL {
+                    fatal_rc = Some(crc);
+                }
             }
-            let _ = job.reply_rc.send(SubmitReply { rc, prefix, prompt_ids: job.prompt_ids, images: job.images });
+            if let Some(frc) = fatal_rc {
+                if submit_terminal_cleanup.is_none() {
+                    submit_terminal_cleanup = Some(publish_terminal_fault(
+                        frc, &mut active_senders, &mut draining_cancels,
+                        &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                    ));
+                }
+            }
+            let send_err = job
+                .reply_rc
+                .send(SubmitReply { rc, prefix, prompt_ids: job.prompt_ids, images: job.images })
+                .is_err();
+            if rc == ffi::DS41_OK && (send_err || job.cancelled.load(Ordering::SeqCst)) {
+                if let Some(frc) = reap_unreachable(&engine, &mut active_senders, &mut draining_cancels, req_id) {
+                    if submit_terminal_cleanup.is_none() {
+                        submit_terminal_cleanup = Some(publish_terminal_fault(
+                            frc, &mut active_senders, &mut draining_cancels,
+                            &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                        ));
+                    }
+                }
+                slot_membership_changed = true;
+            }
+        }
+        if let Some((ca, cd)) = submit_terminal_cleanup {
+            cleanup_terminal_fault(ca, cd);
+            continue;
         }
 
         // 3. Execute ONE lockstep engine.step() if any request or cancel-reap is active
@@ -2135,8 +2776,19 @@ fn driver_loop(
         });
         match stepped {
             Ok(n) => {
+                let mut auto_cancel_fault: Option<i32> = None;
                 for req_id in early_failed {
-                    reap_unreachable(&engine, &mut active_senders, &mut draining_cancels, req_id);
+                    if let Some(frc) = reap_unreachable(&engine, &mut active_senders, &mut draining_cancels, req_id) {
+                        auto_cancel_fault = Some(frc);
+                        break;
+                    }
+                }
+                if let Some(frc) = auto_cancel_fault {
+                    latch_terminal_fault(
+                        frc, &mut active_senders, &mut draining_cancels,
+                        &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                    );
+                    continue;
                 }
                 if let (Some(t), Some(start)) = (&mut trace, step_start) {
                     t.observe(start, Instant::now(), n);
@@ -2180,7 +2832,15 @@ fn driver_loop(
                 {
                     let batch = StepBatch::from_slice(&out_buf[..n]);
                     ledger.committed(single_req_id, n);
-                    dispatch_step(&engine, &mut active_senders, &mut draining_cancels, single_req_id, batch);
+                    if let Some(frc) = dispatch_step(
+                        &engine, &mut active_senders, &mut draining_cancels, single_req_id, batch,
+                    ) {
+                        latch_terminal_fault(
+                            frc, &mut active_senders, &mut draining_cancels,
+                            &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                        );
+                        continue;
+                    }
                     if active_senders.is_empty() && draining_cancels.is_empty() {
                         if let Some(t) = trace.take() { t.report(); }
                     }
@@ -2205,28 +2865,24 @@ fn driver_loop(
                     ledger.committed(*req_id, batch.len());
                 }
                 for (req_id, batch) in grouped {
-                    dispatch_step(
+                    if let Some(frc) = dispatch_step(
                         &engine, &mut active_senders, &mut draining_cancels, req_id, StepBatch::Wide(batch),
-                    );
+                    ) {
+                        latch_terminal_fault(
+                            frc, &mut active_senders, &mut draining_cancels,
+                            &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                        );
+                        break;
+                    }
                 }
             }
             Err(rc) => {
-                // Cancel every active request on the engine before dropping senders so
-                // admission slots are never leaked, quiesce CUDA + free outstanding vision slabs
-                // immediately via abort_all(), and fail the driver closed because a step() error
-                // indicates a fatal engine/CUDA/RoCE fault.
-                for (req_id, tx) in active_senders.drain() {
-                    let _ = engine.cancel(req_id);
-                    let _ = tx.try_send(Err(rc));
-                }
-                for req_id in draining_cancels.drain() {
-                    let _ = engine.cancel(req_id);
-                }
-                let _ = engine.abort_all();
-                cached_metrics.refresh(&engine);
-                faulted_rc = Some(rc);
-                faulted.store(true, Ordering::Release);
-                zero_drain_streak = 0;
+                // Publish faulted=true immediately, cancel active requests, quiesce CUDA via abort_all(),
+                // and fail the driver closed because a step() error indicates a fatal engine/CUDA/RoCE fault.
+                latch_terminal_fault(
+                    rc, &mut active_senders, &mut draining_cancels,
+                    &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+                );
             }
         }
     }
@@ -2370,6 +3026,9 @@ impl StepRecv<'_> {
                     return Err(GenerationError::Cancelled);
                 }
                 if last.finish_reason == FINISH_REASON_FAULT {
+                    if last.reserved == FAULT_CAUSE_GRAMMAR {
+                        return Err(GenerationError::GrammarFault);
+                    }
                     NUMERICAL_FAULTS.fetch_add(1, Ordering::Relaxed);
                     return Err(GenerationError::NumericalFault(last.reserved));
                 }
@@ -2390,11 +3049,49 @@ trait EngineBackend {
     fn vision_enabled(&self) -> bool {
         false
     }
+    fn grammar_enabled(&self) -> bool {
+        false
+    }
     fn submit_request<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
     ) -> Result<StepRecv<'a>, i32>;
+    fn submit_request_ex<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+    ) -> Result<StepRecv<'a>, i32> {
+        if opts.is_default() {
+            self.submit_request(params, prompt_ids)
+        } else {
+            Err(ffi::DS41_ERR_NOT_FOUND)
+        }
+    }
+    fn submit_request_ex_cancellable<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+        _timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<StepRecv<'a>, GenerationError> {
+        if disconnected() {
+            return Err(GenerationError::Disconnected);
+        }
+        self.submit_request_ex(params, prompt_ids, opts)
+            .map_err(GenerationError::EngineError)
+    }
+    fn eval_prompt_logprobs(
+        &self,
+        _prompt_ids: Vec<i32>,
+        _want_next: bool,
+        _timeout: Duration,
+        _disconnected: &dyn Fn() -> bool,
+    ) -> PromptLogprobsResult {
+        Err(GenerationError::EngineError(ffi::DS41_ERR_NOT_FOUND))
+    }
     fn submit_request_vl<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
@@ -2405,6 +3102,51 @@ trait EngineBackend {
             return self.submit_request(params, prompt_ids);
         }
         Err(ffi::DS41_ERR_INVALID_ARG)
+    }
+    fn submit_request_with_grammar<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
+    ) -> Result<StepRecv<'a>, i32> {
+        if grammar.is_some() {
+            return Err(ffi::DS41_ERR_INVALID_ARG);
+        }
+        if images.is_empty() {
+            self.submit_request(params, prompt_ids)
+        } else {
+            self.submit_request_vl(params, prompt_ids, images)
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn submit_request_full_cancellable<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<StepRecv<'a>, GenerationError> {
+        if disconnected() {
+            return Err(GenerationError::Disconnected);
+        }
+        if grammar.is_some() {
+            if !opts.is_default() {
+                return Err(GenerationError::EngineError(ffi::DS41_ERR_NOT_FOUND));
+            }
+            return self
+                .submit_request_with_grammar(params, prompt_ids, images, grammar)
+                .map_err(GenerationError::EngineError);
+        }
+        if images.is_empty() {
+            self.submit_request_ex_cancellable(params, prompt_ids, opts, timeout, disconnected)
+        } else {
+            self.submit_request_vl(params, prompt_ids, images)
+                .map_err(GenerationError::EngineError)
+        }
     }
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics;
     fn prefix_stats_snapshot(&self) -> Option<ffi::Ds41PrefixStats> {
@@ -2433,12 +3175,25 @@ impl EngineBackend for EngineDriver {
         self.vision_enabled
     }
 
+    fn grammar_enabled(&self) -> bool {
+        self.grammar_enabled
+    }
+
     fn submit_request<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
     ) -> Result<StepRecv<'a>, i32> {
-        let (rx, prefix, pacer) = self.submit_vl_with_prefix(params, prompt_ids, Vec::new())?;
+        self.submit_request_ex(params, prompt_ids, ffi::Ds41SubmitOpts::default())
+    }
+
+    fn submit_request_ex<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+    ) -> Result<StepRecv<'a>, i32> {
+        let (rx, prefix, pacer) = self.submit_vl_with_prefix_opts(params, prompt_ids, Vec::new(), opts, None)?;
         Ok(StepRecv::Driver {
             driver: self,
             req_id: params.request_id,
@@ -2449,13 +3204,75 @@ impl EngineBackend for EngineDriver {
         })
     }
 
+    fn submit_request_ex_cancellable<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<StepRecv<'a>, GenerationError> {
+        let (rx, prefix, pacer) =
+            self.submit_vl_with_prefix_opts_wait(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected)?;
+        Ok(StepRecv::Driver {
+            driver: self,
+            req_id: params.request_id,
+            rx,
+            finished: false,
+            prefix,
+            pacer,
+        })
+    }
+
+    fn eval_prompt_logprobs(
+        &self,
+        prompt_ids: Vec<i32>,
+        want_next: bool,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> PromptLogprobsResult {
+        EngineDriver::eval_prompt_logprobs(self, prompt_ids, want_next, timeout, disconnected)
+    }
+
     fn submit_request_vl<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<StepRecv<'a>, i32> {
-        let (rx, prefix, pacer) = self.submit_vl_with_prefix(params, prompt_ids, images)?;
+        self.submit_request_with_grammar(params, prompt_ids, images, None)
+    }
+
+    fn submit_request_with_grammar<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
+    ) -> Result<StepRecv<'a>, i32> {
+        let (rx, prefix, pacer) = self.submit_vl_with_prefix(params, prompt_ids, images, grammar)?;
+        Ok(StepRecv::Driver {
+            driver: self,
+            req_id: params.request_id,
+            rx,
+            finished: false,
+            prefix,
+            pacer,
+        })
+    }
+
+    fn submit_request_full_cancellable<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<StepRecv<'a>, GenerationError> {
+        let (rx, prefix, pacer) =
+            self.submit_vl_with_prefix_opts_wait(params, prompt_ids, images, opts, grammar, timeout, disconnected)?;
         Ok(StepRecv::Driver {
             driver: self,
             req_id: params.request_id,
@@ -2502,22 +3319,48 @@ impl EngineBackend for ffi::LoadedEngine {
         (self.info().capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0
     }
 
+    fn grammar_enabled(&self) -> bool {
+        self.supports_grammar_mask()
+    }
+
     fn submit_request<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
     ) -> Result<StepRecv<'a>, i32> {
-        let rc = self.submit(params, &prompt_ids);
-        if rc == ffi::DS41_OK {
-            Ok(StepRecv::Direct {
-                engine: self,
-                req_id: params.request_id,
-                finished: false,
-                prefix: self.prefix_info(params.request_id),
-            })
-        } else {
-            Err(rc)
+        self.submit_request_ex(params, prompt_ids, ffi::Ds41SubmitOpts::default())
+    }
+
+    fn submit_request_ex<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+    ) -> Result<StepRecv<'a>, i32> {
+        let cached = self.submit_ex(params, &prompt_ids, &opts)?;
+        let prefix = self
+            .prefix_info(params.request_id)
+            .or_else(|| Some(synthesize_prefix_info(prompt_ids.len(), cached)));
+        Ok(StepRecv::Direct {
+            engine: self,
+            req_id: params.request_id,
+            finished: false,
+            prefix,
+        })
+    }
+
+    fn eval_prompt_logprobs(
+        &self,
+        prompt_ids: Vec<i32>,
+        want_next: bool,
+        _timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> PromptLogprobsResult {
+        if disconnected() {
+            return Err(GenerationError::Disconnected);
         }
+        self.prompt_logprobs(&prompt_ids, want_next)
+            .map_err(GenerationError::EngineError)
     }
 
     fn submit_request_vl<'a>(
@@ -2526,15 +3369,72 @@ impl EngineBackend for ffi::LoadedEngine {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<StepRecv<'a>, i32> {
-        vision::submit_resolving(vision_cache::global(), prompt_ids, images, |prompt_ids, mut images| {
-            let rc = engine_submit(self, params, &prompt_ids, &mut images);
-            (rc, (), prompt_ids, images)
+        self.submit_request_with_grammar(params, prompt_ids, images, None)
+    }
+
+    fn submit_request_with_grammar<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
+    ) -> Result<StepRecv<'a>, i32> {
+        let default_opts = ffi::Ds41SubmitOpts::default();
+        let prompt_len = prompt_ids.len();
+        let ex_cached = vision::submit_resolving(vision_cache::global(), prompt_ids, images, |prompt_ids, mut images| {
+            let (rc, ex_cached, _) = engine_submit_with_grammar(
+                self,
+                params,
+                &prompt_ids,
+                &mut images,
+                &default_opts,
+                grammar.as_ref(),
+            );
+            (rc, ex_cached, prompt_ids, images)
         })?;
         Ok(StepRecv::Direct {
             engine: self,
             req_id: params.request_id,
             finished: false,
-            prefix: self.prefix_info(params.request_id),
+            prefix: self
+                .prefix_info(params.request_id)
+                .or_else(|| ex_cached.map(|c| synthesize_prefix_info(prompt_len, c))),
+        })
+    }
+
+    fn submit_request_full_cancellable<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
+        _timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<StepRecv<'a>, GenerationError> {
+        if disconnected() {
+            return Err(GenerationError::Disconnected);
+        }
+        let prompt_len = prompt_ids.len();
+        let ex_cached = vision::submit_resolving(vision_cache::global(), prompt_ids, images, |prompt_ids, mut images| {
+            let (rc, ex_cached, _) = engine_submit_with_grammar(
+                self,
+                params,
+                &prompt_ids,
+                &mut images,
+                &opts,
+                grammar.as_ref(),
+            );
+            (rc, ex_cached, prompt_ids, images)
+        })
+        .map_err(GenerationError::EngineError)?;
+        Ok(StepRecv::Direct {
+            engine: self,
+            req_id: params.request_id,
+            finished: false,
+            prefix: self
+                .prefix_info(params.request_id)
+                .or_else(|| ex_cached.map(|c| synthesize_prefix_info(prompt_len, c))),
         })
     }
 
@@ -2611,7 +3511,7 @@ fn accumulate_step_tokens(
         if t.is_finished != 0 {
             if t.finish_reason != 3 {
                 *completion_tokens += 1;
-                if t.finish_reason != 1 && t.token_id != EOS_TOKEN_ID {
+                if t.token_id != EOS_TOKEN_ID {
                     rendered_tokens.push(t.token_id);
                 }
             }
@@ -2631,12 +3531,15 @@ enum GenerationError {
     TimedOut,
     Disconnected,
     Cancelled,
-    /// The engine quarantined the request; the code is `Ds41StepToken::reserved`.
+    /// The engine quarantined the request for a numerical fault; the code is `Ds41StepToken::reserved`.
     NumericalFault(u8),
+    /// Constrained grammar callback error or empty allowed-token mask (does not indicate numerical state corruption).
+    GrammarFault,
 }
 
 /// `finish_reason` of a request the engine quarantined (include/ds41_numeric_guard.hpp).
 const FINISH_REASON_FAULT: u8 = 4;
+const FAULT_CAUSE_GRAMMAR: u8 = 3;
 static NUMERICAL_FAULTS: AtomicU64 = AtomicU64::new(0);
 
 impl GenerationError {
@@ -2648,6 +3551,7 @@ impl GenerationError {
             Self::Disconnected => "disconnected",
             Self::Cancelled => "cancelled",
             Self::NumericalFault(_) => "numerical_fault",
+            Self::GrammarFault => "grammar_fault",
         }
     }
 
@@ -2658,6 +3562,9 @@ impl GenerationError {
             }
             Self::NumericalFault(_) => {
                 "numerical fault: non-finite values in this request's state; the request was stopped".to_string()
+            }
+            Self::GrammarFault => {
+                "grammar fault: constrained decoding failed or hit an empty token mask; the request was stopped".to_string()
             }
             Self::EngineError(rc) => format!("engine step failed (rc={rc})"),
             Self::TimedOut => "generation timed out before completion".to_string(),
@@ -2687,6 +3594,10 @@ impl<'a> GenerationWait<'a> {
     fn new(timeout: Duration, disconnected: &'a dyn Fn() -> bool) -> Self {
         let now = Instant::now();
         Self { deadline: now + timeout, next_check: now, disconnected }
+    }
+
+    fn with_deadline(deadline: Instant, disconnected: &'a dyn Fn() -> bool) -> Self {
+        Self { deadline, next_check: Instant::now(), disconnected }
     }
 
     fn next_slice(&mut self) -> Result<Duration, GenerationError> {
@@ -2756,7 +3667,7 @@ fn decode_step_with_stop_filter(
         if t.is_finished != 0 {
             if t.finish_reason != 3 {
                 *completion_tokens += 1;
-                if t.finish_reason != 1 && t.token_id != EOS_TOKEN_ID {
+                if t.token_id != EOS_TOKEN_ID {
                     visible_id = Some(t.token_id);
                 }
             }
@@ -2788,6 +3699,28 @@ fn decode_step_with_stop_filter(
 }
 
 fn run_stream_to_completion_with_stops(
+    stream: StepRecv<'_>,
+    max_steps: usize,
+    timeout: Duration,
+    disconnected: &dyn Fn() -> bool,
+    tokenizer: Option<&tokenizer1214::BpeTokenizer1214>,
+    thinking_on: bool,
+    stop_sequences: &[String],
+) -> Result<(GenerationResult, Option<String>), GenerationError> {
+    run_stream_to_completion_with_stops_and_pending(
+        stream,
+        max_steps,
+        timeout,
+        disconnected,
+        tokenizer,
+        thinking_on,
+        stop_sequences,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stream_to_completion_with_stops_and_pending(
     mut stream: StepRecv<'_>,
     max_steps: usize,
     timeout: Duration,
@@ -2795,6 +3728,7 @@ fn run_stream_to_completion_with_stops(
     tokenizer: Option<&tokenizer1214::BpeTokenizer1214>,
     thinking_on: bool,
     stop_sequences: &[String],
+    initial_pending_bytes: &[u8],
 ) -> Result<(GenerationResult, Option<String>), GenerationError> {
     let mut wait = GenerationWait::new(timeout, disconnected);
     let prefix = stream.prefix();
@@ -2804,9 +3738,11 @@ fn run_stream_to_completion_with_stops(
     let mut wait_steps: usize = 0;
     let max_wait_steps = max_steps.saturating_mul(8).max(512);
     let mut stop_state = if !stop_sequences.is_empty() && tokenizer.is_some() {
+        let mut init_pending = Vec::with_capacity(initial_pending_bytes.len().max(16));
+        init_pending.extend_from_slice(initial_pending_bytes);
         Some((
             dsml_parser::PostThinkStopFilter::new(thinking_on, stop_sequences.to_vec()),
-            Vec::<u8>::with_capacity(16),
+            init_pending,
             Vec::<i32>::with_capacity(16),
             dsml_parser::MarkedText::with_capacity(64),
             dsml_parser::MarkedText::with_capacity(64),
@@ -3340,6 +4276,12 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
             "{\"error\":\"invalid request parameters (check prompt_len + max_tokens <= max_model_len, temperature >= 0, top_p in (0,1], top_k >= 0)\"}",
         );
     }
+    if rc == ffi::DS41_ERR_NOT_FOUND {
+        return http_json_error(
+            "501 Not Implemented",
+            r#"{"error":{"type":"not_implemented","message":"loaded engine does not support requested submission options (cache_salt / ignore_eos)"}}"#,
+        );
+    }
     if rc == ffi::DS41_ERR_ADMISSION || rc == ffi::DS41_ERR_OOM_FLOOR {
         return http_json_error(
             "503 Service Unavailable",
@@ -3366,13 +4308,84 @@ fn handle_chat_completions<B: EngineBackend>(
     handle_parsed_chat(backend, tokenizer, root, disconnected)
 }
 
-fn prepare_chat_with_vision(
+fn build_grammar_mask(
+    compiled: Option<json_schema::CompiledSchema>,
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    thinking_mode: u8,
+    grammar_enabled: bool,
+    param_name: &str,
+) -> Result<Option<Arc<json_schema::SchemaMask>>, String> {
+    let Some(schema) = compiled else {
+        return Ok(None);
+    };
+    if !grammar_enabled {
+        return Err(sampling_error(
+            param_name,
+            "Loaded engine library does not support constrained grammar masks (DS41_CAP_GRAMMAR_MASK)",
+            "unsupported_parameter",
+        ));
+    }
+    if !tokenizer.eos_matches_engine() {
+        return Err(sampling_error(
+            param_name,
+            "Tokenizer EOS special token ID does not match engine EOS token ID (1)",
+            "invalid_request_error",
+        ));
+    }
+    let defer_until = if thinking_mode != 0 {
+        tokenizer
+            .special_token_id(encoding1214::THINK_END)
+            .filter(|&id| id >= 0)
+            .map(|id| id as u32)
+    } else {
+        None
+    };
+    Ok(Some(Arc::new(
+        schema.into_mask(tokenizer.grammar_vocab(), defer_until),
+    )))
+}
+
+fn prepare_chat_with_vision_and_schema(
     root: &JsonVal,
     vision_enabled: bool,
-) -> Result<(ffi::Ds41ReqParams, encoding1214::EncodedPrompt, Vec<vision::PreparedImage>), String> {
+) -> Result<
+    (
+        ffi::Ds41ReqParams,
+        encoding1214::EncodedPrompt,
+        Vec<vision::PreparedImage>,
+        Option<json_schema::CompiledSchema>,
+    ),
+    String,
+> {
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = parse_chat_req_params(root, req_id)?;
-    let (msgs, images) = parse_chat_messages_with_images(root, vision_enabled).map_err(|err| {
+    let compiled_schema = if json_schema::env_json_schema_enabled() {
+        match root.get("response_format").filter(|v| !matches!(v, JsonVal::Null)) {
+            Some(rf) => json_schema::compile_chat_response_format(rf)
+                .map_err(|err| sampling_error("response_format", &err, "invalid_value"))?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    if compiled_schema.is_some() {
+        let stops = parse_openai_stop_sequences(root)?;
+        if !stops.is_empty() {
+            return Err(sampling_error(
+                "stop",
+                "stop sequences are not supported with constrained response_format (json_schema / json_object)",
+                "invalid_value",
+            ));
+        }
+        if is_mandatory_tool_choice(root) {
+            return Err(sampling_error(
+                "tool_choice",
+                "required, any, or named tool_choice conflicts with constrained response_format (json_schema / json_object)",
+                "invalid_value",
+            ));
+        }
+    }
+    let (mut msgs, images) = parse_chat_messages_with_images(root, vision_enabled).map_err(|err| {
         let status = if err.contains("vision host memory budget exceeded") {
             "503 Service Unavailable"
         } else {
@@ -3381,6 +4394,26 @@ fn prepare_chat_with_vision(
         let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
         http_json_error(status, &msg)
     })?;
+    if let Some(schema) = &compiled_schema {
+        for m in &mut msgs {
+            m.blocks
+                .retain(|b| !matches!(b, encoding1214::ContentBlock::ResponseFormat(_)));
+        }
+        if msgs.first().is_none_or(|m| m.role != "system") {
+            msgs.insert(
+                0,
+                encoding1214::ChatMessage {
+                    role: "system".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        msgs[0]
+            .blocks
+            .push(encoding1214::ContentBlock::ResponseFormat(
+                schema.prompt_repr().to_string(),
+            ));
+    }
     let encoded = encoding1214::encode_normalized(
         &msgs,
         params.thinking_mode != 0,
@@ -3392,7 +4425,16 @@ fn prepare_chat_with_vision(
     })?;
     // A task token or an open assistant turn leaves no reasoning to split off.
     params.thinking_mode = u8::from(encoded.opens_thinking());
-    Ok((params, encoded, images))
+    Ok((params, encoded, images, compiled_schema))
+}
+
+#[cfg(test)]
+fn prepare_chat_with_vision(
+    root: &JsonVal,
+    vision_enabled: bool,
+) -> Result<(ffi::Ds41ReqParams, encoding1214::EncodedPrompt, Vec<vision::PreparedImage>), String> {
+    let (p, e, i, _) = prepare_chat_with_vision_and_schema(root, vision_enabled)?;
+    Ok((p, e, i))
 }
 
 #[cfg(test)]
@@ -3402,17 +4444,33 @@ fn prepare_chat(
     prepare_chat_with_vision(root, false)
 }
 
-fn submit_chat<'a, B: EngineBackend>(
+#[allow(clippy::too_many_arguments)]
+fn submit_chat_cancellable<'a, B: EngineBackend>(
     backend: &'a B,
     root: &JsonVal,
     params: &mut ffi::Ds41ReqParams,
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
-) -> Result<StepRecv<'a>, String> {
+    opts: ffi::Ds41SubmitOpts,
+    grammar: Option<Arc<json_schema::SchemaMask>>,
+    timeout: Duration,
+    disconnected: &dyn Fn() -> bool,
+) -> Result<StepRecv<'a>, Option<String>> {
+    if !images.is_empty() && !opts.is_default() {
+        return Err(Some(sampling_error(
+            if opts.cache_salt_hash != 0 { "cache_salt" } else { "ignore_eos" },
+            "cache_salt and ignore_eos are not supported on multimodal requests",
+            "invalid_parameter",
+        )));
+    }
     let prompt_len = prompt_ids.len();
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
     if remaining == 0 {
-        return Err(sampling_error("messages", "No context left for completion", "context_length_exceeded"));
+        return Err(Some(sampling_error(
+            "messages",
+            "No context left for completion",
+            "context_length_exceeded",
+        )));
     }
     if ["max_tokens", "max_completion_tokens"].iter()
         .all(|key| matches!(root.get(key), None | Some(JsonVal::Null)))
@@ -3421,12 +4479,43 @@ fn submit_chat<'a, B: EngineBackend>(
     } else if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(32768) as i32;
     }
-    let res = if images.is_empty() {
-        backend.submit_request(params, prompt_ids)
-    } else {
-        backend.submit_request_vl(params, prompt_ids, images)
-    };
-    res.map_err(|rc| submit_error_openai(rc, params, prompt_len))
+    backend
+        .submit_request_full_cancellable(params, prompt_ids, images, opts, grammar, timeout, disconnected)
+        .map_err(|err| match err {
+            GenerationError::Disconnected => None,
+            GenerationError::EngineError(rc) => Some(submit_error_openai(rc, params, prompt_len)),
+            other => {
+                let msg = format!(
+                    r#"{{"error":{{"message":"{}","type":"server_error","code":"{}"}}}}"#,
+                    json_escape(&other.message()),
+                    other.code()
+                );
+                Some(http_json_error("504 Gateway Timeout", &msg))
+            }
+        })
+}
+
+#[cfg(test)]
+fn submit_chat<'a, B: EngineBackend>(
+    backend: &'a B,
+    root: &JsonVal,
+    params: &mut ffi::Ds41ReqParams,
+    prompt_ids: Vec<i32>,
+    images: Vec<vision::PreparedImage>,
+    opts: ffi::Ds41SubmitOpts,
+) -> Result<StepRecv<'a>, String> {
+    submit_chat_cancellable(
+        backend,
+        root,
+        params,
+        prompt_ids,
+        images,
+        opts,
+        None,
+        generation_timeout(false),
+        &|| false,
+    )
+    .map_err(|opt| opt.unwrap_or_default())
 }
 
 fn handle_parsed_chat<B: EngineBackend>(
@@ -3441,8 +4530,23 @@ fn handle_parsed_chat<B: EngineBackend>(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let (mut params, encoded, mut images) = match prepare_chat_with_vision(&root, backend.vision_enabled()) {
-        Ok(chat) => chat,
+    let opts = match parse_submit_opts(&root) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let (mut params, encoded, mut images, compiled_schema) =
+        match prepare_chat_with_vision_and_schema(&root, backend.vision_enabled()) {
+            Ok(chat) => chat,
+            Err(response) => return response,
+        };
+    let grammar = match build_grammar_mask(
+        compiled_schema,
+        tokenizer,
+        params.thinking_mode,
+        backend.grammar_enabled(),
+        "response_format",
+    ) {
+        Ok(g) => g,
         Err(response) => return response,
     };
 
@@ -3468,9 +4572,20 @@ fn handle_parsed_chat<B: EngineBackend>(
     drop(encoded);
     let prompt_len = prompt_ids.len();
 
-    let stream_rx = match submit_chat(backend, &root, &mut params, prompt_ids, images) {
+    let stream_rx = match submit_chat_cancellable(
+        backend,
+        &root,
+        &mut params,
+        prompt_ids,
+        images,
+        opts,
+        grammar,
+        generation_timeout(stream),
+        disconnected,
+    ) {
         Ok(s) => s,
-        Err(response) => return response,
+        Err(Some(response)) => return response,
+        Err(None) => return String::new(),
     };
     drop(root);
 
@@ -3489,7 +4604,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         Err(GenerationError::Disconnected) => return String::new(),
         Err(error) => {
             let msg = match error {
-                GenerationError::NumericalFault(_) => format!(
+                GenerationError::NumericalFault(_) | GenerationError::GrammarFault => format!(
                     r#"{{"error":{{"type":"server_error","code":"{}","message":"{}"}}}}"#,
                     error.code(),
                     json_escape(&error.message())
@@ -3598,6 +4713,9 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    if let Err(resp) = reject_unsupported_anthropic_submit_opts(&root) {
+        return resp;
+    }
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = match parse_anthropic_req_params(&root, req_id) {
         Ok(p) => p,
@@ -3945,8 +5063,29 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             return;
         }
     };
-    let (mut params, encoded, mut images) = match prepare_chat_with_vision(&root, backend.vision_enabled()) {
-        Ok(chat) => chat,
+    let opts = match parse_submit_opts(&root) {
+        Ok(o) => o,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let (mut params, encoded, mut images, compiled_schema) =
+        match prepare_chat_with_vision_and_schema(&root, backend.vision_enabled()) {
+            Ok(chat) => chat,
+            Err(response) => {
+                let _ = tcp.write_all(response.as_bytes());
+                return;
+            }
+        };
+    let grammar = match build_grammar_mask(
+        compiled_schema,
+        tokenizer,
+        params.thinking_mode,
+        backend.grammar_enabled(),
+        "response_format",
+    ) {
+        Ok(g) => g,
         Err(response) => {
             let _ = tcp.write_all(response.as_bytes());
             return;
@@ -3978,12 +5117,23 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let prompt_len = prompt_ids.len();
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
-    let mut stream = match submit_chat(backend, &root, &mut params, prompt_ids, images) {
+    let mut stream = match submit_chat_cancellable(
+        backend,
+        &root,
+        &mut params,
+        prompt_ids,
+        images,
+        opts,
+        grammar,
+        generation_timeout(true),
+        disconnected,
+    ) {
         Ok(s) => s,
-        Err(resp) => {
+        Err(Some(resp)) => {
             let _ = tcp.write_all(resp.as_bytes());
             return;
         }
+        Err(None) => return,
     };
     drop(root);
     stream.set_streaming();
@@ -4246,6 +5396,10 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             return;
         }
     };
+    if let Err(resp) = reject_unsupported_anthropic_submit_opts(&root) {
+        let _ = tcp.write_all(resp.as_bytes());
+        return;
+    }
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = match parse_anthropic_req_params(&root, req_id) {
         Ok(p) => p,
@@ -4675,6 +5829,857 @@ fn try_serve_anthropic_messages_live<B: EngineBackend>(
     true
 }
 
+fn handle_parsed_tokenize(
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    max_model_len: usize,
+    root: JsonVal,
+) -> String {
+    let add_special = match root.get("add_special_tokens") {
+        None | Some(JsonVal::Null) => true,
+        Some(JsonVal::Bool(b)) => *b,
+        _ => return sampling_error("add_special_tokens", "Expected a boolean", "invalid_parameter"),
+    };
+    let text = match root.get("prompt") {
+        Some(JsonVal::Str(s)) => s.as_str(),
+        _ => return sampling_error("prompt", "Expected a string prompt", "invalid_parameter"),
+    };
+    let mut tokens = Vec::new();
+    if add_special {
+        tokens.push(tokenizer.bos_token_id());
+    }
+    tokens.extend(tokenizer.encode_literal_bpe(text));
+    let mut body = String::with_capacity(64 + tokens.len() * 6);
+    body.push_str(r#"{"tokens":["#);
+    for (i, tid) in tokens.iter().enumerate() {
+        if i > 0 {
+            body.push(',');
+        }
+        let _ = write!(body, "{tid}");
+    }
+    let _ = write!(body, r#"],"count":{},"max_model_len":{max_model_len}}}"#, tokens.len());
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn handle_parsed_detokenize(
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    root: JsonVal,
+) -> String {
+    let arr = match root.get("tokens") {
+        Some(JsonVal::Arr(arr)) => arr,
+        _ => return sampling_error("tokens", "Expected an array of integer token IDs", "invalid_parameter"),
+    };
+    let mut ids = Vec::with_capacity(arr.len());
+    for item in arr {
+        let tid = match item {
+            JsonVal::Num(n) => n.parse::<i32>().ok(),
+            _ => None,
+        };
+        match tid {
+            Some(v) if (0..VOCAB_SIZE).contains(&v) && tokenizer.contains_token_id(v) => ids.push(v),
+            _ => {
+                return sampling_error(
+                    "tokens",
+                    &format!("Token IDs must be valid vocabulary integers in [0, {VOCAB_SIZE})"),
+                    "invalid_parameter",
+                );
+            }
+        }
+    }
+    let decoded = tokenizer.decode(&ids);
+    let mut body = String::with_capacity(16 + decoded.len());
+    body.push_str(r#"{"prompt":""#);
+    push_json_escaped(&mut body, &decoded);
+    body.push_str(r#""}"#);
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn parse_completion_prompt(
+    root: &JsonVal,
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+) -> Result<(Vec<i32>, Option<String>), String> {
+    let add_special_opt = match root.get("add_special_tokens") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Bool(b)) => Some(*b),
+        _ => return Err(sampling_error("add_special_tokens", "Expected a boolean", "invalid_parameter")),
+    };
+    let encode_str = |s: &str| -> Result<(Vec<i32>, Option<String>), String> {
+        let add_bos = add_special_opt.unwrap_or(false);
+        let mut ids = Vec::new();
+        if add_bos {
+            ids.push(tokenizer.bos_token_id());
+        }
+        ids.extend(tokenizer.encode_literal_bpe(s));
+        if ids.is_empty() {
+            return Err(sampling_error("prompt", "prompt must not be empty", "invalid_parameter"));
+        }
+        // When add_bos prepended BOS to prompt_ids, return None so echoed text decodes the
+        // exact token sequence (including BOS) consistently across ordinary and scored paths.
+        Ok((ids, (!add_bos).then(|| s.to_string())))
+    };
+    match root.get("prompt") {
+        Some(JsonVal::Str(s)) => encode_str(s),
+        Some(JsonVal::Arr(arr)) => {
+            if arr.is_empty() {
+                return Err(sampling_error("prompt", "prompt must not be empty", "invalid_parameter"));
+            }
+            if let Some(JsonVal::Str(s)) = arr.first() {
+                if arr.len() != 1 {
+                    return Err(sampling_error(
+                        "prompt",
+                        "Batched string prompts are not supported",
+                        "invalid_parameter",
+                    ));
+                }
+                return encode_str(s);
+            }
+            if matches!(arr.first(), Some(JsonVal::Arr(_))) {
+                return Err(sampling_error(
+                    "prompt",
+                    "Batched token-ID prompts are not supported",
+                    "invalid_parameter",
+                ));
+            }
+            let add_bos = add_special_opt.unwrap_or(false);
+            let mut ids = Vec::with_capacity(arr.len() + usize::from(add_bos));
+            if add_bos {
+                ids.push(tokenizer.bos_token_id());
+            }
+            for item in arr {
+                let tid = match item {
+                    JsonVal::Num(n) => n.parse::<i32>().ok(),
+                    _ => None,
+                };
+                match tid {
+                    Some(v) if (0..VOCAB_SIZE).contains(&v) && tokenizer.contains_token_id(v) => ids.push(v),
+                    _ => {
+                        return Err(sampling_error(
+                            "prompt",
+                            &format!("Token IDs must be valid tokenizer IDs in [0, {VOCAB_SIZE})"),
+                            "invalid_parameter",
+                        ));
+                    }
+                }
+            }
+            Ok((ids, None))
+        }
+        _ => Err(sampling_error(
+            "prompt",
+            "Expected a string or integer token-ID array",
+            "invalid_parameter",
+        )),
+    }
+}
+
+fn parse_prompt_logprobs_max_tokens(root: &JsonVal) -> Result<i32, String> {
+    let parse_key = |key: &str| -> Result<Option<i32>, String> {
+        match root.get(key) {
+            None | Some(JsonVal::Null) => Ok(None),
+            Some(JsonVal::Num(n)) => match n.parse::<i64>() {
+                Ok(v) if (0..=1).contains(&v) => Ok(Some(v as i32)),
+                Ok(v) if v > 1 => Err(sampling_error(
+                    key,
+                    "prompt_logprobs and echo+logprobs only support max_tokens <= 1",
+                    "invalid_parameter",
+                )),
+                _ => Err(sampling_error(key, "Expected an integer in [0, 1]", "invalid_parameter")),
+            },
+            _ => Err(sampling_error(key, "Expected an integer in [0, 1]", "invalid_parameter")),
+        }
+    };
+    let comp_limit = parse_key("max_completion_tokens")?;
+    let max_tok = parse_key("max_tokens")?;
+    Ok(max_tok.or(comp_limit).unwrap_or(1))
+}
+
+fn parse_stream_include_usage(root: &JsonVal) -> Result<bool, String> {
+    match root.get("stream_options") {
+        None | Some(JsonVal::Null) => Ok(false),
+        Some(JsonVal::Obj(_)) => match root.get("stream_options").and_then(|o| o.get("include_usage")) {
+            None | Some(JsonVal::Null) => Ok(false),
+            Some(JsonVal::Bool(b)) => Ok(*b),
+            _ => Err(sampling_error(
+                "stream_options.include_usage",
+                "Expected a boolean",
+                "invalid_parameter",
+            )),
+        },
+        _ => Err(sampling_error("stream_options", "Expected an object", "invalid_parameter")),
+    }
+}
+
+fn validate_prompt_logprobs_sampling(root: &JsonVal, want_next: bool) -> Result<(), String> {
+    let invalid = |key: &str, message: &str| sampling_error(key, message, "invalid_parameter");
+    let number = |key: &str| -> Result<Option<f64>, String> {
+        match root.get(key) {
+            None | Some(JsonVal::Null) => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .map(Some)
+                .ok_or_else(|| invalid(key, "Expected a finite number")),
+        }
+    };
+    let explicit_temp = number("temperature")?;
+    let temperature = explicit_temp.unwrap_or(0.0);
+    if temperature < 0.0
+        || !(temperature as f32).is_finite()
+        || (temperature > 0.0 && temperature as f32 == 0.0)
+    {
+        return Err(invalid("temperature", "Expected a nonnegative finite float"));
+    }
+    if want_next && explicit_temp.is_some_and(|t| t > 0.0) {
+        return Err(invalid(
+            "temperature",
+            "prompt_logprobs and echo+logprobs with max_tokens=1 only support greedy decoding (temperature=0)",
+        ));
+    }
+    let top_p = number("top_p")?.unwrap_or(1.0);
+    if top_p as f32 <= 0.0 || top_p > 1.0 {
+        return Err(invalid("top_p", "Expected top_p in (0, 1]"));
+    }
+    match root.get("top_k") {
+        None | Some(JsonVal::Null) => {}
+        Some(JsonVal::Num(n)) if n.parse::<i32>().is_ok_and(|v| v >= -1) => {}
+        _ => return Err(invalid("top_k", &format!("Expected an integer in [-1, {}]", i32::MAX))),
+    }
+    match root.get("seed") {
+        None | Some(JsonVal::Null) => {}
+        Some(JsonVal::Num(n)) if parse_seed(n).is_some() => {}
+        _ => return Err(invalid("seed", "Expected a signed or unsigned 64-bit integer")),
+    }
+    Ok(())
+}
+
+fn push_json_f32_exact(out: &mut String, val: f32) {
+    let _ = write!(out, "{val}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_completion_prompt_logprobs<B: EngineBackend>(
+    backend: &B,
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    req_id: u64,
+    prompt_ids: Vec<i32>,
+    echo: bool,
+    want_prompt_logprobs_field: bool,
+    want_next: bool,
+    ignore_eos: bool,
+    stop_sequences: &[String],
+    disconnected: &dyn Fn() -> bool,
+) -> Option<String> {
+    let prompt_len = prompt_ids.len();
+    let max_allowed = if want_next {
+        backend.max_model_len().saturating_sub(1)
+    } else {
+        backend.max_model_len()
+    };
+    if prompt_len == 0 || prompt_len > max_allowed {
+        return Some(sampling_error(
+            "prompt",
+            "Prompt length out of context bounds",
+            "context_length_exceeded",
+        ));
+    }
+    let ffi::PromptLogprobsOutput {
+        logprobs: lps,
+        next_token: next_opt,
+    } = match backend.eval_prompt_logprobs(
+        prompt_ids.clone(),
+        want_next,
+        generation_timeout(false),
+        disconnected,
+    ) {
+        Ok(res) => res,
+        Err(GenerationError::Disconnected) => return None,
+        Err(GenerationError::EngineError(ffi::DS41_ERR_CANCELLED)) => {
+            if disconnected() {
+                return None;
+            }
+            return Some(http_json_error(
+                "504 Gateway Timeout",
+                r#"{"error":{"message":"prompt logprobs cancelled","type":"server_error","code":"timeout"}}"#,
+            ));
+        }
+        Err(GenerationError::TimedOut) => {
+            return Some(http_json_error(
+                "504 Gateway Timeout",
+                r#"{"error":{"message":"prompt logprobs timed out","type":"server_error","code":"timeout"}}"#,
+            ));
+        }
+        Err(GenerationError::EngineError(ffi::DS41_ERR_NOT_FOUND)) => {
+            return Some(http_json_error(
+                "501 Not Implemented",
+                r#"{"error":{"type":"not_implemented","message":"loaded engine does not support prompt logprobs"}}"#,
+            ));
+        }
+        Err(GenerationError::EngineError(ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR)) => {
+            return Some(http_json_error("503 Service Unavailable", r#"{"error":"engine busy"}"#));
+        }
+        Err(GenerationError::EngineError(ffi::DS41_ERR_INVALID_ARG)) => {
+            return Some(sampling_error("prompt", "Invalid prompt tokens or length", "invalid_parameter"));
+        }
+        Err(GenerationError::EngineError(ffi::DS41_ERR_NUMERICAL_FAULT))
+        | Err(GenerationError::NumericalFault(_)) => {
+            return Some(http_json_error(
+                "500 Internal Server Error",
+                r#"{"error":{"message":"numerical fault: non-finite values during prompt logprobs evaluation","type":"server_error","code":"numerical_fault"}}"#,
+            ));
+        }
+        Err(error) => {
+            return Some(http_json_error(
+                "500 Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":"{}","type":"server_error","code":"{}"}}}}"#,
+                    json_escape(&error.message()),
+                    error.code()
+                ),
+            ));
+        }
+    };
+
+    // Fail closed if any scored position (i >= 1) or next-token logprob is unexpectedly non-finite.
+    if lps.len() != prompt_len
+        || lps[1..].iter().any(|v| !v.is_finite())
+        || next_opt.is_some_and(|(_, lp)| !lp.is_finite())
+    {
+        return Some(http_json_error(
+            "500 Internal Server Error",
+            r#"{"error":{"message":"numerical fault: non-finite prompt logprob produced","type":"server_error","code":"numerical_fault"}}"#,
+        ));
+    }
+
+    let mut pending_bytes: Vec<u8> = Vec::with_capacity(8);
+    let continue_into_next = echo && matches!(next_opt, Some((next_tok, _)) if next_tok != EOS_TOKEN_ID);
+    let prompt_pieces = if echo {
+        tokenizer.decode_tokens_incremental_with_pending(&prompt_ids, &mut pending_bytes, !continue_into_next)
+    } else {
+        Vec::new()
+    };
+    let (next_text, completion_tokens, finish_reason) = match next_opt {
+        Some((next_tok, _)) => {
+            let hit_eos = !ignore_eos && next_tok == EOS_TOKEN_ID;
+            let mut marked = dsml_parser::MarkedText::default();
+            if next_tok != EOS_TOKEN_ID {
+                tokenizer.decode_marked_step(&[next_tok], &mut pending_bytes, true, &mut marked);
+            }
+            let matched_stop = dsml_parser::truncate_at_stop_sequence(&mut marked, false, stop_sequences);
+            let reason = if matched_stop.is_some() || hit_eos { "stop" } else { "length" };
+            (marked.as_str().to_string(), 1usize, reason)
+        }
+        None => (String::new(), 0usize, "length"),
+    };
+    let mut tok_strings: Vec<String> = Vec::with_capacity(prompt_len + usize::from(next_opt.is_some()));
+    let mut tok_offsets: Vec<usize> = Vec::with_capacity(prompt_len + usize::from(next_opt.is_some()));
+    let mut tok_lps: Vec<Option<f32>> = Vec::with_capacity(prompt_len + usize::from(next_opt.is_some()));
+    let mut full_text = String::new();
+    let mut char_off: usize = 0;
+    if echo {
+        for (idx, piece) in prompt_pieces.into_iter().enumerate() {
+            tok_offsets.push(char_off);
+            char_off += piece.chars().count();
+            full_text.push_str(&piece);
+            tok_strings.push(piece);
+            tok_lps.push(if idx == 0 { None } else { Some(lps[idx]) });
+        }
+    }
+    if let Some((_, next_lp)) = next_opt {
+        tok_offsets.push(char_off);
+        full_text.push_str(&next_text);
+        tok_strings.push(next_text);
+        tok_lps.push(Some(next_lp));
+    }
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cid = format!("cmpl-ds41-{req_id}");
+
+    let mut body = String::with_capacity(256 + prompt_len * 32);
+    let _ = write!(
+        body,
+        r#"{{"id":"{cid}","object":"text_completion","created":{created},"model":"deepseek-v4.1-flash-1214","choices":[{{"index":0,"text":""#
+    );
+    push_json_escaped(&mut body, &full_text);
+    if tok_strings.is_empty() {
+        body.push_str(r#"","logprobs":null"#);
+    } else {
+        body.push_str(r#"","logprobs":{"tokens":["#);
+        for (i, s) in tok_strings.iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push('"');
+            push_json_escaped(&mut body, s);
+            body.push('"');
+        }
+        body.push_str(r#"],"token_logprobs":["#);
+        for (i, lp_opt) in tok_lps.iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            match lp_opt {
+                Some(lp) => push_json_f32_exact(&mut body, *lp),
+                None => body.push_str("null"),
+            }
+        }
+        body.push_str(r#"],"top_logprobs":null,"text_offset":["#);
+        for (i, off) in tok_offsets.iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            let _ = write!(body, "{off}");
+        }
+        body.push_str("]}");
+    }
+    if want_prompt_logprobs_field {
+        body.push_str(r#","prompt_logprobs":[null"#);
+        for (&tid, &lp) in prompt_ids[1..].iter().zip(lps[1..].iter()) {
+            let _ = write!(body, r#",{{"{tid}":{{"logprob":{lp}}}}}"#);
+        }
+        body.push(']');
+    }
+    let _ = write!(
+        body,
+        r#","finish_reason":"{finish_reason}"}}],"usage":{}}}"#,
+        openai_usage_json(prompt_len, completion_tokens, 0)
+    );
+    Some(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    ))
+}
+
+fn serve_parsed_openai_completions_live<B: EngineBackend>(
+    backend: &B,
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    root: JsonVal,
+    tcp: &mut impl Write,
+    disconnected: &dyn Fn() -> bool,
+) {
+    let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let stream_flag = match root.get("stream") {
+        None | Some(JsonVal::Null) => false,
+        Some(JsonVal::Bool(b)) => *b,
+        _ => {
+            let resp = sampling_error("stream", "Expected a boolean", "invalid_parameter");
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let include_usage = match parse_stream_include_usage(&root) {
+        Ok(b) => b,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let echo = match root.get("echo") {
+        None | Some(JsonVal::Null) => false,
+        Some(JsonVal::Bool(b)) => *b,
+        _ => {
+            let resp = sampling_error("echo", "Expected a boolean", "invalid_parameter");
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let logprobs_req = match root.get("logprobs") {
+        None | Some(JsonVal::Null) | Some(JsonVal::Bool(false)) => false,
+        Some(JsonVal::Num(n)) => match n.parse::<i64>() {
+            Ok(0) | Ok(1) => true,
+            Ok(v) if v > 1 => {
+                let resp = sampling_error(
+                    "logprobs",
+                    "Only logprobs=0 or logprobs=1 with echo=true (observed token logprobs without top-k alternatives) is supported",
+                    "invalid_parameter",
+                );
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
+            _ => {
+                let resp = sampling_error("logprobs", "Expected 0, 1, false, or null", "invalid_parameter");
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
+        },
+        _ => {
+            let resp = sampling_error("logprobs", "Expected 0, 1, false, or null", "invalid_parameter");
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let prompt_logprobs_req = match root.get("prompt_logprobs") {
+        None | Some(JsonVal::Null) | Some(JsonVal::Bool(false)) => false,
+        Some(JsonVal::Num(n)) => match n.parse::<i64>() {
+            Ok(0) => true,
+            Ok(v) if v > 0 => {
+                let resp = sampling_error(
+                    "prompt_logprobs",
+                    "Only prompt_logprobs=0 (observed prompt token logprobs without top-k alternatives) is supported",
+                    "invalid_parameter",
+                );
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
+            _ => {
+                let resp = sampling_error(
+                    "prompt_logprobs",
+                    "Expected 0, false, or null",
+                    "invalid_parameter",
+                );
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
+        },
+        _ => {
+            let resp = sampling_error(
+                "prompt_logprobs",
+                "Expected 0, false, or null",
+                "invalid_parameter",
+            );
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let opts = match parse_submit_opts(&root) {
+        Ok(o) => o,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    for key in ["n", "best_of"] {
+        match root.get(key) {
+            None | Some(JsonVal::Null) => {}
+            Some(JsonVal::Num(s)) if s.parse::<i64>() == Ok(1) => {}
+            _ => {
+                let resp = sampling_error(key, &format!("Only {key}=1 is supported"), "invalid_parameter");
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
+        }
+    }
+    let stop_sequences = match parse_openai_stop_sequences(&root) {
+        Ok(s) => s,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+
+    let (prompt_ids, prompt_text) = match parse_completion_prompt(&root, tokenizer) {
+        Ok(p) => p,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+
+    if (echo && logprobs_req) || prompt_logprobs_req {
+        if stream_flag {
+            let resp = sampling_error(
+                "stream",
+                "Streaming is not supported with prompt_logprobs or echo+logprobs",
+                "invalid_parameter",
+            );
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+        let max_tok = match parse_prompt_logprobs_max_tokens(&root) {
+            Ok(n) => n,
+            Err(resp) => {
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
+        };
+        if let Err(resp) = validate_prompt_logprobs_sampling(&root, max_tok > 0) {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+        if let Some(resp) = handle_completion_prompt_logprobs(
+            backend,
+            tokenizer,
+            req_id,
+            prompt_ids,
+            echo,
+            prompt_logprobs_req,
+            max_tok > 0,
+            opts.ignore_eos != 0,
+            &stop_sequences,
+            disconnected,
+        ) {
+            let _ = tcp.write_all(resp.as_bytes());
+        }
+        return;
+    }
+
+    if logprobs_req {
+        let resp = sampling_error(
+            "logprobs",
+            "logprobs requires echo=true or prompt_logprobs (with max_tokens <= 1)",
+            "invalid_parameter",
+        );
+        let _ = tcp.write_all(resp.as_bytes());
+        return;
+    }
+
+    let mut params = match parse_completion_req_params(&root, req_id) {
+        Ok(p) => p,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let prompt_len = prompt_ids.len();
+    let remaining = backend.max_model_len().saturating_sub(prompt_len);
+    if remaining == 0 {
+        let resp = sampling_error("prompt", "No context left for completion", "context_length_exceeded");
+        let _ = tcp.write_all(resp.as_bytes());
+        return;
+    }
+    if ["max_tokens", "max_completion_tokens"]
+        .iter()
+        .all(|key| matches!(root.get(key), None | Some(JsonVal::Null)))
+    {
+        params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
+    } else if (params.max_tokens as usize) > remaining {
+        params.max_tokens = remaining.min(32768) as i32;
+    }
+    drop(root);
+
+    let mut echo_pending_bytes: Vec<u8> = Vec::with_capacity(16);
+    let echo_prefix = if echo {
+        match prompt_text {
+            Some(s) => Some(s),
+            None => {
+                let mut prefix = String::new();
+                for piece in tokenizer.decode_tokens_incremental_with_pending(
+                    &prompt_ids,
+                    &mut echo_pending_bytes,
+                    false,
+                ) {
+                    prefix.push_str(&piece);
+                }
+                Some(prefix)
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut stream = match backend.submit_request_ex_cancellable(
+        &params,
+        prompt_ids,
+        opts,
+        generation_timeout(stream_flag),
+        disconnected,
+    ) {
+        Ok(s) => s,
+        Err(GenerationError::Disconnected) => return,
+        Err(GenerationError::EngineError(rc)) => {
+            let resp = submit_error_openai(rc, &params, prompt_len);
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+        Err(error) => {
+            let msg = format!(
+                r#"{{"error":{{"message":"{}","type":"server_error","code":"{}"}}}}"#,
+                json_escape(&error.message()),
+                error.code()
+            );
+            let _ = tcp.write_all(http_json_error("504 Gateway Timeout", &msg).as_bytes());
+            return;
+        }
+    };
+    let cached_tokens = cached_prompt_tokens(stream.prefix(), prompt_len);
+
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cid = format!("cmpl-ds41-{req_id}");
+    let max_steps = compute_max_steps(prompt_len, params.max_tokens);
+
+    if !stream_flag {
+        let (gen, early_stop) = match run_stream_to_completion_with_stops_and_pending(
+            stream,
+            max_steps,
+            generation_timeout(false),
+            disconnected,
+            Some(tokenizer),
+            false,
+            &stop_sequences,
+            &echo_pending_bytes,
+        ) {
+            Ok(g) => g,
+            Err(GenerationError::Disconnected) => return,
+            Err(error) => {
+                let msg = format!(
+                    r#"{{"error":{{"message":"{}","type":"server_error","code":"{}"}}}}"#,
+                    json_escape(&error.message()),
+                    error.code()
+                );
+                let _ = tcp.write_all(http_json_error("500 Internal Server Error", &msg).as_bytes());
+                return;
+            }
+        };
+        let mut raw_text = dsml_parser::MarkedText::default();
+        tokenizer.decode_marked_step(&gen.tokens, &mut echo_pending_bytes, true, &mut raw_text);
+        let trunc_stop =
+            dsml_parser::truncate_at_stop_sequence(&mut raw_text, false, &stop_sequences);
+        let matched_stop = trunc_stop.or(early_stop);
+        let finish_reason = if matched_stop.is_some() || gen.finish_reason_code == 1 {
+            "stop"
+        } else {
+            "length"
+        };
+        let final_text = match echo_prefix {
+            Some(prefix) => format!("{prefix}{}", raw_text.as_str()),
+            None => raw_text.as_str().to_string(),
+        };
+        let body = format!(
+            "{{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
+             \"choices\":[{{\"index\":0,\"text\":\"{}\",\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}],\
+             \"usage\":{}}}",
+            json_escape(&final_text),
+            openai_usage_json(prompt_len, gen.completion_tokens, cached_tokens),
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = tcp.write_all(resp.as_bytes());
+        return;
+    }
+
+    stream.set_streaming();
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+    if write_sse_frame(tcp, hdr).is_err() {
+        stream.cancel();
+        return;
+    }
+
+    let mut sse_buf = String::with_capacity(512);
+    if let Some(prefix) = echo_prefix.filter(|s| !s.is_empty()) {
+        sse_buf.clear();
+        let _ = write!(
+            sse_buf,
+            "data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\"choices\":[{{\"index\":0,\"text\":\""
+        );
+        push_json_escaped(&mut sse_buf, &prefix);
+        sse_buf.push_str("\",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
+        if write_sse_frame(tcp, &sse_buf).is_err() {
+            stream.cancel();
+            return;
+        }
+    }
+
+    let mut wait = GenerationWait::new(generation_timeout(true), disconnected);
+    let mut step_tok_ids: Vec<i32> = Vec::with_capacity(16);
+    let mut pending_bytes: Vec<u8> = echo_pending_bytes;
+    let mut raw_delta = dsml_parser::MarkedText::with_capacity(64);
+    let mut filtered_delta = dsml_parser::MarkedText::with_capacity(64);
+    let mut stop_filter = dsml_parser::PostThinkStopFilter::new(false, stop_sequences);
+    let mut completion_tokens: usize = 0;
+    let mut progress_steps: usize = 0;
+    let finish_reason_code: u8;
+    let keepalive = sse_keepalive_interval();
+    let mut next_keepalive = keepalive.map(|d| Instant::now() + d);
+
+    loop {
+        let next = if progress_steps >= max_steps {
+            Err(GenerationError::TimedOut)
+        } else {
+            stream.recv_next_until(&mut wait, next_keepalive)
+        };
+        let toks = match next {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                if write_sse_frame(tcp, OPENAI_SSE_KEEPALIVE).is_err() {
+                    stream.cancel();
+                    return;
+                }
+                next_keepalive = keepalive.map(|d| Instant::now() + d);
+                continue;
+            }
+            Err(error) => {
+                stream.cancel();
+                write_sse_error(tcp, error);
+                return;
+            }
+        };
+        next_keepalive = keepalive.map(|d| Instant::now() + d);
+        if toks.is_empty() {
+            continue;
+        }
+        progress_steps += 1;
+        let (done_opt, stop_hit) = decode_step_with_stop_filter(
+            &toks,
+            tokenizer,
+            &mut pending_bytes,
+            &mut stop_filter,
+            None,
+            &mut step_tok_ids,
+            &mut completion_tokens,
+            &mut raw_delta,
+            &mut filtered_delta,
+        );
+        if stop_hit && done_opt.is_none() {
+            stream.cancel();
+        }
+        if !filtered_delta.as_str().is_empty() {
+            sse_buf.clear();
+            let _ = write!(
+                sse_buf,
+                "data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\"choices\":[{{\"index\":0,\"text\":\""
+            );
+            push_json_escaped(&mut sse_buf, filtered_delta.as_str());
+            sse_buf.push_str("\",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
+            if write_sse_frame(tcp, &sse_buf).is_err() {
+                stream.cancel();
+                return;
+            }
+        }
+        if stop_hit {
+            finish_reason_code = 1;
+            break;
+        }
+        if let Some(fc) = done_opt {
+            finish_reason_code = fc;
+            break;
+        }
+    }
+
+    let finish_reason = if stop_filter.matched().is_some() || finish_reason_code == 1 {
+        "stop"
+    } else {
+        "length"
+    };
+    let mut tail = format!(
+        "data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
+         \"choices\":[{{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}]}}\n\n"
+    );
+    if include_usage {
+        let _ = write!(
+            tail,
+            "data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
+             \"choices\":[],\"usage\":{}}}\n\n",
+            openai_usage_json(prompt_len, completion_tokens, cached_tokens)
+        );
+    }
+    tail.push_str("data: [DONE]\n\n");
+    let _ = write_sse_frame(tcp, &tail);
+}
+
 fn serve_owned_http_request(
     driver: &EngineDriver,
     tokenizer: &tokenizer1214::BpeTokenizer1214,
@@ -4700,6 +6705,9 @@ fn serve_owned_http_request(
             ("POST", "/v1/chat/completions") => 1u8,
             ("POST", "/v1/messages") => 2u8,
             ("POST", "/v1/messages/count_tokens") => 3u8,
+            ("POST", "/v1/completions") => 4u8,
+            ("POST", "/tokenize") => 5u8,
+            ("POST", "/detokenize") => 6u8,
             _ => 0u8,
         }
     };
@@ -4751,6 +6759,56 @@ fn serve_owned_http_request(
             let resp = match parsed {
                 Ok(root) => handle_parsed_anthropic_count_tokens(tokenizer, root, driver.vision_enabled),
                 Err(err) => anthropic_invalid_error(&format!("invalid JSON: {err}")),
+            };
+            let _ = writer.write_all(resp.as_bytes());
+            let _ = writer.flush();
+        }
+        4 => {
+            let parsed = {
+                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                parse_json(body)
+            };
+            drop(req);
+            match parsed {
+                Ok(root) => {
+                    serve_parsed_openai_completions_live(driver, tokenizer, root, writer, disconnected);
+                    let _ = writer.flush();
+                }
+                Err(err) => {
+                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
+                    let _ = writer.write_all(http_json_error("400 Bad Request", &msg).as_bytes());
+                    let _ = writer.flush();
+                }
+            }
+        }
+        5 => {
+            let parsed = {
+                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                parse_json(body)
+            };
+            drop(req);
+            let resp = match parsed {
+                Ok(root) => handle_parsed_tokenize(tokenizer, driver.max_model_len(), root),
+                Err(err) => {
+                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
+                    http_json_error("400 Bad Request", &msg)
+                }
+            };
+            let _ = writer.write_all(resp.as_bytes());
+            let _ = writer.flush();
+        }
+        6 => {
+            let parsed = {
+                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                parse_json(body)
+            };
+            drop(req);
+            let resp = match parsed {
+                Ok(root) => handle_parsed_detokenize(tokenizer, root),
+                Err(err) => {
+                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
+                    http_json_error("400 Bad Request", &msg)
+                }
             };
             let _ = writer.write_all(resp.as_bytes());
             let _ = writer.flush();
@@ -4846,6 +6904,40 @@ fn handle_http_with_backend<B: EngineBackend>(
         ("POST", "/v1/chat/completions") => {
             let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
             handle_chat_completions(backend, tokenizer, body, disconnected)
+        }
+        ("POST", "/v1/completions") => {
+            let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            match parse_json(body) {
+                Ok(root) => {
+                    let mut out = Vec::new();
+                    serve_parsed_openai_completions_live(backend, tokenizer, root, &mut out, disconnected);
+                    String::from_utf8_lossy(&out).into_owned()
+                }
+                Err(err) => {
+                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
+                    http_json_error("400 Bad Request", &msg)
+                }
+            }
+        }
+        ("POST", "/tokenize") => {
+            let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            match parse_json(body) {
+                Ok(root) => handle_parsed_tokenize(tokenizer, backend.max_model_len(), root),
+                Err(err) => {
+                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
+                    http_json_error("400 Bad Request", &msg)
+                }
+            }
+        }
+        ("POST", "/detokenize") => {
+            let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            match parse_json(body) {
+                Ok(root) => handle_parsed_detokenize(tokenizer, root),
+                Err(err) => {
+                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
+                    http_json_error("400 Bad Request", &msg)
+                }
+            }
         }
         ("POST", "/v1/messages") => {
             let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
@@ -5164,7 +7256,7 @@ fn read_full_http_request_inner<R: Read>(
     if raw.is_empty() {
         return Err(HttpReadError::EofOrIo);
     }
-    Ok(String::from_utf8(raw).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    String::from_utf8(raw).map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in HTTP request"))
 }
 
 fn read_full_http_request_tcp(stream: &mut TcpStream) -> Result<String, HttpReadError> {
@@ -5479,9 +7571,13 @@ fn main() {
             tokenizer1214::BpeTokenizer1214::builtin_fallback()
         }
     });
-    // Tool calls and the end of thinking are recognised by token ID only.
+    // Tool calls, end-of-thinking, and EOS are recognised by fixed token IDs.
     if !tokenizer.has_control_tokens() {
         eprintln!("ds41-serve: the tokenizer has no single token for the DSML marker or </think>");
+        std::process::exit(1);
+    }
+    if !tokenizer.eos_matches_engine() {
+        eprintln!("ds41-serve: tokenizer EOS special token ID does not match engine EOS token ID ({EOS_TOKEN_ID})");
         std::process::exit(1);
     }
 
@@ -5782,10 +7878,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             if expected == 5 {
                 assert_eq!(params.max_tokens, 8192);
             }
-            let stream = submit_chat(&engine, &root, &mut params, vec![0; 27], Vec::new()).unwrap();
+            let stream = submit_chat(&engine, &root, &mut params, vec![0; 27], Vec::new(), ffi::Ds41SubmitOpts::default()).unwrap();
             assert_eq!(params.max_tokens, expected);
             drop(stream);
-            let err = submit_chat(&engine, &root, &mut params, vec![0; 32], Vec::new()).err().unwrap();
+            let err = submit_chat(&engine, &root, &mut params, vec![0; 32], Vec::new(), ffi::Ds41SubmitOpts::default()).err().unwrap();
             assert!(err.contains("context_length_exceeded"));
         }
     }
@@ -7958,7 +10054,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let tiny_eng = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &tiny_cfg).unwrap();
         let big_root = parse_json(r#"{"max_tokens":64000}"#).unwrap();
         let mut big_params = parse_chat_req_params(&big_root, 606).unwrap();
-        let _stream = submit_chat(&tiny_eng, &big_root, &mut big_params, vec![0; 20], Vec::new()).unwrap();
+        let _stream = submit_chat(&tiny_eng, &big_root, &mut big_params, vec![0; 20], Vec::new(), ffi::Ds41SubmitOpts::default()).unwrap();
         assert_eq!(big_params.max_tokens, 12);
 
         // 5. reasoning_effort standard values: minimal/low->50, medium/high/xhigh->75, max->100, none->off
@@ -8197,7 +10293,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             };
             let rc = vision::submit_resolving(&cache, prompt, vec![img], |p, mut imgs| {
                 *attempts += 1;
-                let rc = engine_submit(&engine, &params, &p, &mut imgs);
+                let (rc, _) = engine_submit(&engine, &params, &p, &mut imgs, &ffi::Ds41SubmitOpts::default());
                 (rc, (), p, imgs)
             });
             assert_eq!(rc, Ok(()));
@@ -10010,6 +12106,9 @@ sys.stdout.buffer.write(out.tobytes())
                 params: clone_req_params(&params),
                 prompt_ids: vec![0, 5, 6, 7],
                 images: Vec::new(),
+                opts: ffi::Ds41SubmitOpts::default(),
+                grammar: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
                 reply_rc: reply_tx,
                 tok_tx,
                 reserve: Arc::default(),
@@ -10715,5 +12814,945 @@ sys.stdout.buffer.write(out.tobytes())
             ]
         }}"#);
         assert!(encode_anth(&nested_tool_img).contains("<｜Assistant｜><think>keep_thought</think>"));
+    }
+
+    fn http_post(path: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn test_tokenize_and_detokenize_roundtrip_and_validation() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let drv = EngineDriver::with_coalesce_us(eng, 0);
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+
+        // /tokenize: add_special_tokens=false vs true vs default(true)
+        let resp_no_bos = handle_http_with_driver(
+            &drv,
+            &tok,
+            &http_post("/tokenize", r#"{"model":"deepseek-v4.1-flash-1214","prompt":"Hello","add_special_tokens":false}"#),
+        );
+        assert!(resp_no_bos.starts_with("HTTP/1.1 200 OK"), "{resp_no_bos}");
+        let j_no_bos = parse_json(resp_no_bos.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j_no_bos.get("count").unwrap().as_f64().unwrap() as usize, 5);
+        assert_eq!(j_no_bos.get("max_model_len").unwrap().as_f64().unwrap() as usize, drv.max_model_len());
+        let toks_arr = j_no_bos.get("tokens").unwrap().as_arr().unwrap();
+        let ids_json: Vec<String> = toks_arr
+            .iter()
+            .map(|v| (v.as_f64().unwrap() as i32).to_string())
+            .collect();
+
+        let resp_default = handle_http_with_driver(
+            &drv,
+            &tok,
+            &http_post("/tokenize", r#"{"prompt":"Hello"}"#),
+        );
+        assert!(resp_default.starts_with("HTTP/1.1 200 OK"), "{resp_default}");
+        let j_default = parse_json(resp_default.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j_default.get("count").unwrap().as_f64().unwrap() as usize, 6);
+        assert_eq!(j_default.get("tokens").unwrap().as_arr().unwrap()[0].as_f64().unwrap() as i32, tok.bos_token_id());
+
+        // /tokenize empty prompt with add_special_tokens=false -> count 0
+        let resp_empty = handle_http_with_driver(
+            &drv,
+            &tok,
+            &http_post("/tokenize", r#"{"prompt":"","add_special_tokens":false}"#),
+        );
+        assert!(resp_empty.starts_with("HTTP/1.1 200 OK"), "{resp_empty}");
+        let j_empty = parse_json(resp_empty.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j_empty.get("count").unwrap().as_f64().unwrap() as usize, 0);
+
+        // /detokenize roundtrip
+        let detok_body = format!(r#"{{"tokens":[{}]}}"#, ids_json.join(","));
+        let resp_detok = handle_http_with_driver(&drv, &tok, &http_post("/detokenize", &detok_body));
+        assert!(resp_detok.starts_with("HTTP/1.1 200 OK"), "{resp_detok}");
+        let j_detok = parse_json(resp_detok.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j_detok.get("prompt").unwrap().as_str().unwrap(), "Hello");
+
+        // /detokenize empty array -> ""
+        let resp_detok_empty = handle_http_with_driver(&drv, &tok, &http_post("/detokenize", r#"{"tokens":[]}"#));
+        assert!(resp_detok_empty.starts_with("HTTP/1.1 200 OK"), "{resp_detok_empty}");
+        let j_detok_empty = parse_json(resp_detok_empty.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j_detok_empty.get("prompt").unwrap().as_str().unwrap(), "");
+
+        // Validation errors on /tokenize and /detokenize
+        for (path, bad) in [
+            ("/tokenize", r#"{"prompt":123}"#),
+            ("/tokenize", r#"{"prompt":"hi","add_special_tokens":"yes"}"#),
+            ("/tokenize", r#"{bad json"#),
+            ("/detokenize", r#"{"tokens":"nope"}"#),
+            ("/detokenize", r#"{"tokens":[-1]}"#),
+            ("/detokenize", r#"{"tokens":[129280]}"#),
+            ("/detokenize", r#"{"tokens":[50000]}"#), // missing from builtin fallback vocab
+            ("/detokenize", r#"{"tokens":[1.5]}"#),
+            ("/detokenize", r#"{bad json"#),
+        ] {
+            let r = handle_http_with_driver(&drv, &tok, &http_post(path, bad));
+            assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "{path} {bad} => {r}");
+        }
+    }
+
+    #[test]
+    fn test_completions_text_token_ids_echo_stops_and_validation() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let drv = EngineDriver::with_coalesce_us(eng, 0);
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+
+        // Raw string prompt defaults to add_special_tokens=false (5 bytes for "Hello")
+        let r_raw = handle_http_with_driver(
+            &drv,
+            &tok,
+            &http_post(
+                "/v1/completions",
+                r#"{"model":"deepseek-v4.1-flash-1214","prompt":"Hello","max_tokens":3,"temperature":0,"echo":true}"#,
+            ),
+        );
+        assert!(r_raw.starts_with("HTTP/1.1 200 OK"), "{r_raw}");
+        let j_raw = parse_json(r_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j_raw.get("object").unwrap().as_str().unwrap(), "text_completion");
+        assert_eq!(j_raw.get("usage").unwrap().get("prompt_tokens").unwrap().as_f64().unwrap() as usize, 5);
+        assert_eq!(j_raw.get("usage").unwrap().get("completion_tokens").unwrap().as_f64().unwrap() as usize, 3);
+        let choice0 = &j_raw.get("choices").unwrap().as_arr().unwrap()[0];
+        let full_text = choice0.get("text").unwrap().as_str().unwrap();
+        assert!(full_text.starts_with("Hello"), "echo=true must prepend prompt: {full_text}");
+        assert!(full_text.len() > 5, "echo=true must include generated completion: {full_text}");
+
+        // Explicit add_special_tokens=true prepends BOS (6 tokens for "Hello")
+        let r_bos = handle_http_with_driver(
+            &drv,
+            &tok,
+            &http_post(
+                "/v1/completions",
+                r#"{"prompt":["Hello"],"add_special_tokens":true,"max_tokens":2,"temperature":0}"#,
+            ),
+        );
+        assert!(r_bos.starts_with("HTTP/1.1 200 OK"), "{r_bos}");
+        let j_bos = parse_json(r_bos.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j_bos.get("usage").unwrap().get("prompt_tokens").unwrap().as_f64().unwrap() as usize, 6);
+
+        // Streaming with echo=true emits prompt chunk first and finishes with [DONE]
+        let r_stream = handle_http_with_driver(
+            &drv,
+            &tok,
+            &http_post(
+                "/v1/completions",
+                r#"{"prompt":"Hi!","max_tokens":3,"temperature":0,"echo":true,"stream":true}"#,
+            ),
+        );
+        assert!(r_stream.starts_with("HTTP/1.1 200 OK"), "{r_stream}");
+        assert!(r_stream.contains("Content-Type: text/event-stream"), "{r_stream}");
+        assert!(r_stream.contains("data: [DONE]"), "{r_stream}");
+        assert!(!r_stream.contains(r#""usage":"#), "stream without include_usage must omit separate usage event");
+        let mut combined = String::new();
+        for line in r_stream.lines() {
+            if let Some(rest) = line.strip_prefix("data: ") {
+                if rest == "[DONE]" {
+                    continue;
+                }
+                let ev = parse_json(rest).unwrap();
+                if let Some(choices) = ev.get("choices").and_then(|c| c.as_arr()) {
+                    if let Some(c0) = choices.first() {
+                        if let Some(t) = c0.get("text").and_then(|t| t.as_str()) {
+                            combined.push_str(t);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(combined.starts_with("Hi!"), "stream echo must prepend prompt: {combined}");
+        assert!(combined.len() > 3, "stream echo must also stream completion: {combined}");
+
+        // Stop sequence matching completion text (does NOT match echoed prompt)
+        // Mock emits token ID (pos % 90) + 32; at prompt len 3 ("Hi!"), pos=3 => 35, pos=4 => 36
+        let first_gen = tok.decode(&[35]);
+        let second_gen = tok.decode(&[36]);
+        let stop_body = format!(
+            r#"{{"prompt":"Hi!","max_tokens":6,"temperature":0,"echo":true,"stop":["{}"]}}"#,
+            json_escape(&second_gen)
+        );
+        let r_stop = handle_http_with_driver(&drv, &tok, &http_post("/v1/completions", &stop_body));
+        assert!(r_stop.starts_with("HTTP/1.1 200 OK"), "{r_stop}");
+        let j_stop = parse_json(r_stop.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let c_stop = &j_stop.get("choices").unwrap().as_arr().unwrap()[0];
+        assert_eq!(c_stop.get("finish_reason").unwrap().as_str().unwrap(), "stop");
+        assert_eq!(c_stop.get("text").unwrap().as_str().unwrap(), format!("Hi!{first_gen}"));
+
+        // Validation errors on /v1/completions
+        for bad in [
+            r#"{"prompt":""}"#,
+            r#"{"prompt":[]}"#,
+            r#"{"prompt":["a","b"]}"#,
+            r#"{"prompt":[[1,2]]}"#,
+            r#"{"prompt":[-5]}"#,
+            r#"{"prompt":[129280]}"#,
+            r#"{"prompt":[1.25]}"#,
+            r#"{"prompt":42}"#,
+            r#"{"prompt":"ok","echo":"yes"}"#,
+            r#"{"prompt":"ok","stream":"yes"}"#,
+            r#"{"prompt":"ok","logprobs":1,"max_tokens":4}"#,
+        ] {
+            let r = handle_http_with_driver(&drv, &tok, &http_post("/v1/completions", bad));
+            assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "{bad} => {r}");
+        }
+    }
+
+    #[test]
+    fn test_completions_prompt_logprobs_and_echo_nll() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let drv = EngineDriver::with_coalesce_us(eng, 0);
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+
+        // 1. echo=true, logprobs=0, max_tokens=1 -> prompt_tokens + 1 logprobs with tokens & text_offset
+        let r1 = handle_http_with_driver(
+            &drv,
+            &tok,
+            &http_post(
+                "/v1/completions",
+                r#"{"prompt":"Hello world","max_tokens":1,"temperature":0,"echo":true,"logprobs":0}"#,
+            ),
+        );
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+        let j1 = parse_json(r1.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let ptoks = j1.get("usage").unwrap().get("prompt_tokens").unwrap().as_f64().unwrap() as usize;
+        assert_eq!(ptoks, 11, "raw string completion defaults to add_special_tokens=false");
+        assert_eq!(j1.get("usage").unwrap().get("completion_tokens").unwrap().as_f64().unwrap() as usize, 1);
+        let c1 = &j1.get("choices").unwrap().as_arr().unwrap()[0];
+        let lp_obj1 = c1.get("logprobs").unwrap();
+        let lps1 = lp_obj1.get("token_logprobs").unwrap().as_arr().unwrap();
+        let toks1 = lp_obj1.get("tokens").unwrap().as_arr().unwrap();
+        let offs1 = lp_obj1.get("text_offset").unwrap().as_arr().unwrap();
+        assert_eq!(lps1.len(), ptoks + 1);
+        assert_eq!(toks1.len(), ptoks + 1);
+        assert_eq!(offs1.len(), ptoks + 1);
+        assert_eq!(offs1[0].as_f64().unwrap() as usize, 0);
+        assert!(matches!(lp_obj1.get("top_logprobs"), Some(JsonVal::Null)));
+        assert!(matches!(lps1[0], JsonVal::Null));
+        for v in &lps1[1..] {
+            let f = v.as_f64().expect("finite float logprob");
+            assert!(f.is_finite() && f < 0.0, "expected negative logprob, got {f}");
+        }
+
+        // 2. echo=true, logprobs=0, max_tokens=0 -> prompt_tokens only, completion_tokens == 0
+        let r0 = handle_http_with_driver(
+            &drv,
+            &tok,
+            &http_post(
+                "/v1/completions",
+                r#"{"prompt":"Hello world","max_tokens":0,"echo":true,"logprobs":0}"#,
+            ),
+        );
+        assert!(r0.starts_with("HTTP/1.1 200 OK"), "{r0}");
+        let j0 = parse_json(r0.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j0.get("usage").unwrap().get("completion_tokens").unwrap().as_f64().unwrap() as usize, 0);
+        let c0 = &j0.get("choices").unwrap().as_arr().unwrap()[0];
+        assert_eq!(c0.get("text").unwrap().as_str().unwrap(), "Hello world");
+        let lps0 = c0.get("logprobs").unwrap().get("token_logprobs").unwrap().as_arr().unwrap();
+        assert_eq!(lps0.len(), 11);
+        assert!(matches!(lps0[0], JsonVal::Null));
+
+        // 3. prompt_logprobs=0 returns vLLM-compatible prompt_logprobs entries
+        let rp = handle_http_with_driver(
+            &drv,
+            &tok,
+            &http_post(
+                "/v1/completions",
+                r#"{"prompt":[10,20,30],"prompt_logprobs":0,"max_tokens":1}"#,
+            ),
+        );
+        assert!(rp.starts_with("HTTP/1.1 200 OK"), "{rp}");
+        let jp = parse_json(rp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let cp = &jp.get("choices").unwrap().as_arr().unwrap()[0];
+        let plps = cp.get("prompt_logprobs").unwrap().as_arr().unwrap();
+        assert_eq!(plps.len(), 3);
+        assert!(matches!(plps[0], JsonVal::Null));
+        assert!(plps[1].get("20").unwrap().get("logprob").unwrap().as_f64().unwrap() < 0.0);
+        assert!(plps[2].get("30").unwrap().get("logprob").unwrap().as_f64().unwrap() < 0.0);
+
+        // 4. Reject invalid prompt_logprobs / logprobs combinations (including unsupported top-k >= 1)
+        for bad in [
+            r#"{"prompt":"Hello","prompt_logprobs":0,"stream":true}"#,
+            r#"{"prompt":"Hello","echo":true,"logprobs":0,"stream":true}"#,
+            r#"{"prompt":"Hello","prompt_logprobs":0,"max_tokens":2}"#,
+            r#"{"prompt":"Hello","prompt_logprobs":-1}"#,
+            r#"{"prompt":"Hello","prompt_logprobs":1}"#,
+            r#"{"prompt":"Hello","prompt_logprobs":2}"#,
+            r#"{"prompt":"Hello","echo":true,"logprobs":2}"#,
+            r#"{"prompt":"Hello","echo":false,"logprobs":1}"#,
+            r#"{"prompt":"Hello","prompt_logprobs":0,"max_tokens":1,"temperature":0.7}"#,
+            r#"{"prompt":"Hello","prompt_logprobs":0,"max_tokens":1,"top_p":2.0}"#,
+            r#"{"prompt":"Hello","prompt_logprobs":0,"max_tokens":1,"stop":123}"#,
+            r#"{"prompt":"Hello","n":2,"max_tokens":1}"#,
+            r#"{"prompt":"Hello","best_of":2,"max_tokens":1}"#,
+            r#"{"prompt":"Hello","n":0,"max_tokens":1}"#,
+        ] {
+            let r = handle_http_with_driver(&drv, &tok, &http_post("/v1/completions", bad));
+            assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "{bad} => {r}");
+        }
+
+        // 4b. Echoed logprobs with add_special_tokens=true, logprobs=1 (sparkmodelbench primary), AND multi-byte UTF-8 split tokens stay aligned with text
+        for body_req in [
+            r#"{"prompt":"Hello","add_special_tokens":true,"echo":true,"logprobs":0,"max_tokens":1,"temperature":0}"#,
+            r#"{"prompt":"Hello","echo":true,"logprobs":1,"max_tokens":0,"temperature":0}"#,
+            r#"{"prompt":"Hi 😀","echo":true,"logprobs":0,"max_tokens":1,"temperature":0}"#,
+        ] {
+            let ra = handle_http_with_driver(&drv, &tok, &http_post("/v1/completions", body_req));
+            assert!(ra.starts_with("HTTP/1.1 200 OK"), "{body_req} => {ra}");
+            let ja = parse_json(ra.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let ca = &ja.get("choices").unwrap().as_arr().unwrap()[0];
+            let full_txt = ca.get("text").unwrap().as_str().unwrap();
+            let lpa = ca.get("logprobs").unwrap();
+            let pieces: Vec<&str> = lpa
+                .get("tokens")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let offsets: Vec<usize> = lpa
+                .get("text_offset")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as usize)
+                .collect();
+            assert_eq!(pieces.concat(), full_txt, "pieces must reconstruct echoed text exactly for {body_req}");
+            assert!(!pieces.last().unwrap().is_empty(), "generated token piece must not be empty for {body_req}");
+            let full_chars: Vec<char> = full_txt.chars().collect();
+            for (p, off) in pieces.iter().zip(offsets.iter()) {
+                let p_chars: Vec<char> = p.chars().collect();
+                assert_eq!(&full_chars[*off..*off + p_chars.len()], p_chars.as_slice());
+            }
+        }
+
+        // 5. Stop sequence applies to the 1 generated token in prompt_logprobs (and not to echoed prompt)
+        // Mock next_token_id for prompt len 5 ("Hello") is 32 + (5 % 90) = 37
+        let next_gen = tok.decode(&[37]);
+        let stop_lp_body = format!(
+            r#"{{"prompt":"Hello","echo":true,"logprobs":0,"max_tokens":1,"temperature":0,"stop":["{}"]}}"#,
+            json_escape(&next_gen)
+        );
+        let r_stop_lp = handle_http_with_driver(&drv, &tok, &http_post("/v1/completions", &stop_lp_body));
+        assert!(r_stop_lp.starts_with("HTTP/1.1 200 OK"), "{r_stop_lp}");
+        let j_stop_lp = parse_json(r_stop_lp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let c_stop_lp = &j_stop_lp.get("choices").unwrap().as_arr().unwrap()[0];
+        assert_eq!(c_stop_lp.get("finish_reason").unwrap().as_str().unwrap(), "stop");
+        assert_eq!(c_stop_lp.get("text").unwrap().as_str().unwrap(), "Hello");
+
+        // 6. Non-finite logprob at position >= 1 fails closed with 500 numerical_fault (never 200 with null)
+        struct BadLpBackend;
+        impl EngineBackend for BadLpBackend {
+            fn max_model_len(&self) -> usize { 1024 }
+            fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, _: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+                Err(ffi::DS41_ERR_INTERNAL)
+            }
+            fn eval_prompt_logprobs(&self, _: Vec<i32>, _: bool, _: Duration, _: &dyn Fn() -> bool) -> PromptLogprobsResult {
+                Ok(ffi::PromptLogprobsOutput {
+                    logprobs: vec![f32::NAN, f32::NAN, -1.0],
+                    next_token: Some((42, -0.5)),
+                })
+            }
+            fn metrics_snapshot(&self) -> ffi::Ds41Metrics { ffi::Ds41Metrics::default() }
+        }
+        let r_nan = handle_http_with_backend(
+            &BadLpBackend,
+            &tok,
+            false,
+            &http_post("/v1/completions", r#"{"prompt":[10,20,30],"prompt_logprobs":0,"max_tokens":1}"#),
+            &|| false,
+        );
+        assert!(r_nan.starts_with("HTTP/1.1 500 Internal Server Error"), "{r_nan}");
+        assert!(r_nan.contains(r#""code":"numerical_fault""#), "{r_nan}");
+    }
+
+    #[test]
+    fn test_cache_salt_isolation_and_validation_across_endpoints() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let drv = EngineDriver::with_coalesce_us(eng, 0);
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+
+        let run_cmpl = |salt_field: &str| -> (usize, usize, usize) {
+            let body = format!(
+                r#"{{"model":"deepseek-v4.1-flash-1214","prompt":[42,43,44,45,46,47],"add_special_tokens":false,"max_tokens":4,"ignore_eos":true,"temperature":0.0,"stream":true,"stream_options":{{"include_usage":true}}{salt_field}}}"#
+            );
+            let resp = handle_http_with_driver(&drv, &tok, &http_post("/v1/completions", &body));
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            assert!(resp.contains("data: [DONE]"), "{resp}");
+            let mut prompt_t = 0usize;
+            let mut comp_t = 0usize;
+            let mut cached_t = 999usize;
+            for line in resp.lines() {
+                if let Some(rest) = line.strip_prefix("data: ") {
+                    if rest == "[DONE]" {
+                        continue;
+                    }
+                    let ev = parse_json(rest).unwrap();
+                    if let Some(u) = ev.get("usage") {
+                        prompt_t = u.get("prompt_tokens").unwrap().as_f64().unwrap() as usize;
+                        comp_t = u.get("completion_tokens").unwrap().as_f64().unwrap() as usize;
+                        cached_t = u
+                            .get("prompt_tokens_details")
+                            .unwrap()
+                            .get("cached_tokens")
+                            .unwrap()
+                            .as_f64()
+                            .unwrap() as usize;
+                    }
+                }
+            }
+            (prompt_t, comp_t, cached_t)
+        };
+
+        assert_eq!(run_cmpl(r#","cache_salt":"salt-a""#), (6, 4, 0), "first cold read in salt-a");
+        assert_eq!(run_cmpl(r#","cache_salt":"salt-a""#), (6, 4, 6), "same salt-a replay must hit");
+        assert_eq!(run_cmpl(r#","cache_salt":"salt-b""#), (6, 4, 0), "fresh salt-b must isolate");
+        assert_eq!(run_cmpl(r#","cache_salt":"salt-a""#), (6, 4, 6), "salt-b must not evict salt-a");
+        assert_eq!(run_cmpl(""), (6, 4, 0), "unsalted default namespace must be isolated from salts");
+        assert_eq!(run_cmpl(""), (6, 4, 6), "second unsalted request hits default namespace");
+
+        // Chat endpoint also honors cache_salt isolation and ignore_eos
+        let run_chat = |salt: &str| -> usize {
+            let body = format!(
+                r#"{{"model":"deepseek-v4.1-flash-1214","messages":[{{"role":"user","content":"List facts."}}],"temperature":0,"top_p":1,"max_tokens":4,"ignore_eos":true,"cache_salt":"{salt}","chat_template_kwargs":{{"enable_thinking":false}}}}"#
+            );
+            let resp = handle_http_with_driver(&drv, &tok, &http_post("/v1/chat/completions", &body));
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            let j = parse_json(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(j.get("usage").unwrap().get("completion_tokens").unwrap().as_f64().unwrap() as usize, 4);
+            j.get("usage")
+                .unwrap()
+                .get("prompt_tokens_details")
+                .unwrap()
+                .get("cached_tokens")
+                .unwrap()
+                .as_f64()
+                .unwrap() as usize
+        };
+        assert_eq!(run_chat("tenant-1"), 0);
+        assert!(run_chat("tenant-1") > 0);
+        assert_eq!(run_chat("tenant-2"), 0);
+
+        // Input validation on cache_salt and ignore_eos
+        let huge_salt = "x".repeat(MAX_CACHE_SALT_BYTES + 1);
+        let huge_body = format!(r#"{{"prompt":"ok","cache_salt":"{huge_salt}"}}"#);
+        for (path, bad) in [
+            ("/v1/completions", r#"{"prompt":"ok","cache_salt":""}"#),
+            ("/v1/completions", r#"{"prompt":"ok","cache_salt":123}"#),
+            ("/v1/completions", huge_body.as_str()),
+            ("/v1/completions", r#"{"prompt":"ok","ignore_eos":"true"}"#),
+            ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"cache_salt":""}"#),
+            ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"ignore_eos":1}"#),
+        ] {
+            let r = handle_http_with_driver(&drv, &tok, &http_post(path, bad));
+            assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "{path} {bad} => {r}");
+        }
+
+        // Anthropic /v1/messages fails closed on unsupported cache_salt / ignore_eos
+        for bad in [
+            r#"{"model":"deepseek-v4.1-flash-1214","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"cache_salt":"t1"}"#,
+            r#"{"model":"deepseek-v4.1-flash-1214","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"ignore_eos":true}"#,
+        ] {
+            let r = handle_http_with_driver(&drv, &tok, &http_post("/v1/messages", bad));
+            assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "{bad} => {r}");
+        }
+
+        // Multimodal chat rejects non-default cache_salt / ignore_eos fail-closed
+        let vl_cfg = ffi::EngineLoadConfig {
+            max_slots: 2,
+            enable_vision: true,
+            ..ffi::EngineLoadConfig::default()
+        };
+        let vl_eng = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &vl_cfg).unwrap());
+        let vl_drv = EngineDriver::with_coalesce_us(vl_eng, 0);
+        let img_b64 = tiny_valid_png_base64();
+        let vl_salt_body = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{img_b64}"}}}},{{"type":"text","text":"hi"}}]}}],"cache_salt":"t1"}}"#
+        );
+        let vl_resp = handle_http_with_driver(&vl_drv, &tok, &http_post("/v1/chat/completions", &vl_salt_body));
+        assert!(vl_resp.starts_with("HTTP/1.1 400 Bad Request"), "{vl_resp}");
+    }
+
+    #[test]
+    fn test_completions_ignore_eos_fault_disconnect_and_ffi_guards() {
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+
+        // 1. Direct C ABI validation on LoadedEngine::submit_ex and prompt_logprobs
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let p = ffi::Ds41ReqParams {
+            request_id: 90001,
+            seed: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_tokens: 2,
+            reasoning_effort: 0,
+            thinking_mode: 0,
+        };
+        let bad_reserved = ffi::Ds41SubmitOpts {
+            cache_salt_hash: 0,
+            ignore_eos: 0,
+            reserved: [1, 0, 0, 0, 0, 0, 0],
+        };
+        assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_reserved).err(), Some(ffi::DS41_ERR_INVALID_ARG));
+        let bad_ignore = ffi::Ds41SubmitOpts {
+            cache_salt_hash: 0,
+            ignore_eos: 2,
+            reserved: [0; 7],
+        };
+        assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_ignore).err(), Some(ffi::DS41_ERR_INVALID_ARG));
+        assert_eq!(eng.prompt_logprobs(&[], true).err(), Some(ffi::DS41_ERR_INVALID_ARG));
+        assert_eq!(eng.prompt_logprobs(&[10, -1], true).err(), Some(ffi::DS41_ERR_INVALID_ARG));
+        assert_eq!(eng.prompt_logprobs(&[10, VOCAB_SIZE], true).err(), Some(ffi::DS41_ERR_INVALID_ARG));
+        let pre_cancelled = AtomicBool::new(true);
+        assert_eq!(
+            eng.prompt_logprobs_cancellable(&[10, 20, 30], true, &pre_cancelled).err(),
+            Some(ffi::DS41_ERR_CANCELLED)
+        );
+        // Active request in engine must cause prompt_logprobs to fail closed with DS41_ERR_ADMISSION
+        assert_eq!(eng.submit(&p, &[10, 20]), ffi::DS41_OK);
+        assert_eq!(eng.prompt_logprobs(&[10, 20, 30], false).err(), Some(ffi::DS41_ERR_ADMISSION));
+        assert_eq!(eng.abort_all(), ffi::DS41_OK);
+        // Token ID in [0, VOCAB_SIZE) but absent from loaded tokenizer vocab must be rejected with 400
+        let r_missing_tok = handle_http_with_backend(
+            eng.as_ref(),
+            &tok,
+            false,
+            &http_post("/v1/completions", r#"{"prompt":[50000],"max_tokens":1}"#),
+            &|| false,
+        );
+        assert!(r_missing_tok.starts_with("HTTP/1.1 400 Bad Request"), "{r_missing_tok}");
+
+        // 2. Streaming /v1/completions write failure cancels request cleanly via serve_owned_http_request
+        struct FailAfterBytes {
+            limit: usize,
+            written: usize,
+        }
+        impl Write for FailAfterBytes {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.written >= self.limit {
+                    return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client gone"));
+                }
+                let take = (self.limit - self.written).min(buf.len());
+                self.written += take;
+                Ok(take)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let drv = EngineDriver::with_coalesce_us(Arc::clone(&eng), 0);
+        let req = http_post(
+            "/v1/completions",
+            r#"{"prompt":"Hello","max_tokens":32,"ignore_eos":true,"temperature":0,"stream":true}"#,
+        );
+        let mut failing_writer = FailAfterBytes { limit: 140, written: 0 };
+        serve_owned_http_request(&drv, &tok, false, req, &mut failing_writer, &|| false);
+        // After broken pipe cancellation, the single slot must drain back to 0 active slots
+        let mut drained = false;
+        for _ in 0..50 {
+            if drv.metrics().active_slots == 0 {
+                drained = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(drained, "cancelled streaming /v1/completions slot must be reaped");
+
+        // 3. Scripted backend: intermediate EOS with ignore_eos=true continues to length;
+        //    FINISH_REASON_FAULT ends SSE with JSON error and no [DONE];
+        //    legacy backend without submit_request_ex fails closed with 501.
+        struct ScriptedCmplBackend {
+            batches: Mutex<VecDeque<StepResult>>,
+            support_ex: bool,
+        }
+        impl EngineBackend for ScriptedCmplBackend {
+            fn max_model_len(&self) -> usize {
+                1024
+            }
+            fn submit_request<'a>(
+                &'a self,
+                _params: &ffi::Ds41ReqParams,
+                _prompt_ids: Vec<i32>,
+            ) -> Result<StepRecv<'a>, i32> {
+                let (tx, rx) = mpsc::sync_channel(8);
+                let mut g = self.batches.lock().unwrap();
+                while let Some(item) = g.pop_front() {
+                    tx.send(item).unwrap();
+                }
+                Ok(StepRecv::Scripted { rx, finished: false, prefix: None })
+            }
+            fn submit_request_ex<'a>(
+                &'a self,
+                params: &ffi::Ds41ReqParams,
+                prompt_ids: Vec<i32>,
+                opts: ffi::Ds41SubmitOpts,
+            ) -> Result<StepRecv<'a>, i32> {
+                if !self.support_ex && !opts.is_default() {
+                    return Err(ffi::DS41_ERR_NOT_FOUND);
+                }
+                self.submit_request(params, prompt_ids)
+            }
+            fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
+                ffi::Ds41Metrics::default()
+            }
+        }
+
+        // 3a. Legacy backend fails closed with 501 on cache_salt / ignore_eos and prompt_logprobs
+        let legacy = ScriptedCmplBackend { batches: Mutex::new(VecDeque::new()), support_ex: false };
+        let r501_salt = handle_http_with_backend(
+            &legacy,
+            &tok,
+            false,
+            &http_post("/v1/completions", r#"{"prompt":"Hi","cache_salt":"s1"}"#),
+            &|| false,
+        );
+        assert!(r501_salt.starts_with("HTTP/1.1 501 Not Implemented"), "{r501_salt}");
+        let r501_lp = handle_http_with_backend(
+            &legacy,
+            &tok,
+            false,
+            &http_post("/v1/completions", r#"{"prompt":"Hi","prompt_logprobs":0}"#),
+            &|| false,
+        );
+        assert!(r501_lp.starts_with("HTTP/1.1 501 Not Implemented"), "{r501_lp}");
+
+        // 3b. Intermediate EOS token (token_id=1, is_finished=0) with ignore_eos=true continues to finish_reason=length
+        let eos_tok = ffi::Ds41StepToken { request_id: 1, token_id: EOS_TOKEN_ID, is_finished: 0, finish_reason: 0, from_sam: 0, reserved: 0 };
+        let a_tok = ffi::Ds41StepToken { request_id: 1, token_id: b'A' as i32, is_finished: 0, finish_reason: 0, from_sam: 0, reserved: 0 };
+        let b_tok = ffi::Ds41StepToken { request_id: 1, token_id: b'B' as i32, is_finished: 1, finish_reason: 2, from_sam: 0, reserved: 0 };
+        let ignore_eos_backend = ScriptedCmplBackend {
+            batches: Mutex::new(VecDeque::from([
+                Ok(StepBatch::Wide(vec![a_tok, eos_tok])),
+                Ok(StepBatch::Wide(vec![b_tok])),
+            ])),
+            support_ex: true,
+        };
+        let r_ieos = handle_http_with_backend(
+            &ignore_eos_backend,
+            &tok,
+            false,
+            &http_post("/v1/completions", r#"{"prompt":"Hi","max_tokens":3,"ignore_eos":true,"stream":true,"stream_options":{"include_usage":true}}"#),
+            &|| false,
+        );
+        assert!(r_ieos.starts_with("HTTP/1.1 200 OK"), "{r_ieos}");
+        assert!(r_ieos.contains(r#""finish_reason":"length""#), "{r_ieos}");
+        assert!(r_ieos.contains(r#""completion_tokens":3"#), "{r_ieos}");
+        assert!(r_ieos.contains("data: [DONE]"), "{r_ieos}");
+
+        // 3c. Numerical fault mid-stream produces SSE error without [DONE]
+        let fault_tok = ffi::Ds41StepToken {
+            request_id: 1,
+            token_id: EOS_TOKEN_ID,
+            is_finished: 1,
+            finish_reason: FINISH_REASON_FAULT,
+            from_sam: 0,
+            reserved: 1,
+        };
+        let fault_backend = ScriptedCmplBackend {
+            batches: Mutex::new(VecDeque::from([
+                Ok(StepBatch::Wide(vec![a_tok])),
+                Ok(StepBatch::Wide(vec![fault_tok])),
+            ])),
+            support_ex: true,
+        };
+        let r_fault = handle_http_with_backend(
+            &fault_backend,
+            &tok,
+            false,
+            &http_post("/v1/completions", r#"{"prompt":"Hi","max_tokens":4,"stream":true}"#),
+            &|| false,
+        );
+        assert!(r_fault.contains(r#""code":"numerical_fault""#), "{r_fault}");
+        assert!(!r_fault.contains("data: [DONE]"), "faulted SSE must not emit [DONE]: {r_fault}");
+
+        // 3d. Strict JSON escapes, control chars, and invalid UTF-8 never alias cache_salt namespaces
+        let r_bad_esc = handle_http_with_backend(
+            &legacy,
+            &tok,
+            false,
+            &http_post("/v1/completions", r#"{"prompt":"Hi","cache_salt":"\q"}"#),
+            &|| false,
+        );
+        assert!(r_bad_esc.starts_with("HTTP/1.1 400 Bad Request"), "invalid escape must 400: {r_bad_esc}");
+        let r_ctrl = handle_http_with_backend(
+            &legacy,
+            &tok,
+            false,
+            &http_post("/v1/completions", "{\"prompt\":\"Hi\",\"cache_salt\":\"a\x01b\"}"),
+            &|| false,
+        );
+        assert!(r_ctrl.starts_with("HTTP/1.1 400 Bad Request"), "unescaped ctrl char must 400: {r_ctrl}");
+        let bad_body: &[u8] = b"{\"prompt\":\"Hi\",\"cache_salt\":\"a\xFFb\"}";
+        let mut bad_utf8_req = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            bad_body.len()
+        )
+        .into_bytes();
+        bad_utf8_req.extend_from_slice(bad_body);
+        let mut cursor = std::io::Cursor::new(bad_utf8_req.as_slice());
+        assert!(
+            matches!(read_full_http_request(&mut cursor), Err(HttpReadError::BadRequest(_))),
+            "invalid UTF-8 HTTP request must fail with BadRequest"
+        );
+
+        // 3e. Queued SSE submit aborts cleanly if client disconnects before admission
+        let disc = Arc::new(AtomicBool::new(true));
+        let mut p_disc = clone_req_params(&p);
+        p_disc.request_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        p_disc.max_tokens = 4;
+        let disc_ref = Arc::clone(&disc);
+        let res = drv.submit_request_ex_cancellable(
+            &p_disc,
+            vec![0, 5, 6],
+            ffi::Ds41SubmitOpts::default(),
+            Duration::from_secs(2),
+            &move || disc_ref.load(Ordering::Acquire),
+        );
+        assert!(matches!(res, Err(GenerationError::Disconnected)), "disconnected submit must abort cleanly");
+        assert!(drv.is_healthy());
+        assert_eq!(drv.metrics_snapshot().active_slots, 0, "aborted queued submit must not leak a slot");
+    }
+
+    #[test]
+    fn chat_completions_json_schema_e2e_chat_think_stream_and_400_errors() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        assert!(eng.supports_grammar_mask(), "mock engine must advertise DS41_CAP_GRAMMAR_MASK");
+        let driver = EngineDriver::new(Arc::clone(&eng));
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+
+        // 0. Default off (DS41_JSON_SCHEMA=0): Stage 1 compatibility ignores top-level response_format
+        {
+            let _off_guard = json_schema::TestJsonSchemaGuard::set(false);
+            let req_ignored = r#"{
+                "messages":[{"role":"user","content":"ignored"}],
+                "response_format":{
+                    "type":"json_schema",
+                    "json_schema":{"name":"exotic","schema":{"type":"string","pattern":"^[a-z]+$"}}
+                }
+            }"#;
+            let resp_ign = handle_chat_completions(&driver, &tok, req_ignored, &|| false);
+            assert!(resp_ign.starts_with("HTTP/1.1 200 OK"), "default off must ignore response_format: {resp_ign}");
+        }
+        let _on_guard = json_schema::TestJsonSchemaGuard::set(true);
+
+        // 1. Non-thinking chat completion with strict json_schema (non-streaming)
+        let req_chat = r#"{
+            "model":"deepseek-v4.1-flash-1214",
+            "thinking":false,
+            "temperature":0,
+            "max_tokens":64,
+            "messages":[{"role":"user","content":"return status"}],
+            "response_format":{
+                "type":"json_schema",
+                "json_schema":{
+                    "name":"status_resp",
+                    "strict":true,
+                    "schema":{
+                        "type":"object",
+                        "properties":{
+                            "status":{"type":"string","enum":["ok","err"]},
+                            "code":{"type":"integer","minimum":1,"maximum":9}
+                        },
+                        "required":["status","code"],
+                        "additionalProperties":false
+                    }
+                }
+            }
+        }"#;
+        let resp = handle_chat_completions(&driver, &tok, req_chat, &|| false);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected response: {resp}");
+        let body = resp.split("\r\n\r\n").nth(1).unwrap();
+        let parsed = parse_json(body).unwrap();
+        let content = parsed
+            .get("choices").unwrap().as_arr().unwrap()[0]
+            .get("message").unwrap().get("content").unwrap().as_str().unwrap();
+        let obj = parse_json(content).unwrap_or_else(|e| panic!("content must be valid JSON: {content:?} ({e})"));
+        let status = obj.get("status").and_then(JsonVal::as_str).unwrap();
+        assert!(matches!(status, "ok" | "err"), "unexpected enum status: {status}");
+        let code = obj.get("code").and_then(JsonVal::as_f64).unwrap();
+        assert!((1.0..=9.0).contains(&code), "code out of bounds: {code}");
+
+        // 2. Thinking mode (`thinking: true`): unconstrained before </think>, constrained after </think>!
+        let req_think = r#"{
+            "model":"deepseek-v4.1-flash-1214",
+            "thinking":true,
+            "temperature":0,
+            "max_tokens":64,
+            "messages":[{"role":"user","content":"think then output"}],
+            "response_format":{
+                "type":"json_schema",
+                "json_schema":{
+                    "name":"flag_resp",
+                    "strict":true,
+                    "schema":{
+                        "type":"object",
+                        "properties":{"ok":{"type":"boolean"}},
+                        "required":["ok"],
+                        "additionalProperties":false
+                    }
+                }
+            }
+        }"#;
+        let resp_t = handle_chat_completions(&driver, &tok, req_think, &|| false);
+        assert!(resp_t.starts_with("HTTP/1.1 200 OK"), "unexpected think response: {resp_t}");
+        let body_t = resp_t.split("\r\n\r\n").nth(1).unwrap();
+        let parsed_t = parse_json(body_t).unwrap();
+        let msg_t = parsed_t.get("choices").unwrap().as_arr().unwrap()[0].get("message").unwrap();
+        let reasoning = msg_t.get("reasoning_content").and_then(JsonVal::as_str).unwrap_or("");
+        assert!(!reasoning.is_empty(), "thinking mode must produce unconstrained reasoning before </think>");
+        let content_t = msg_t.get("content").and_then(JsonVal::as_str).unwrap();
+        let obj_t = parse_json(content_t).unwrap_or_else(|e| panic!("post-think content must be valid JSON: {content_t:?} ({e})"));
+        assert!(obj_t.get("ok").and_then(JsonVal::as_bool).is_some());
+
+        // 3. Streaming SSE with json_schema
+        let req_stream = r#"{
+            "model":"deepseek-v4.1-flash-1214",
+            "thinking":false,
+            "stream":true,
+            "temperature":0,
+            "max_tokens":64,
+            "messages":[{"role":"user","content":"stream json"}],
+            "response_format":{
+                "type":"json_schema",
+                "json_schema":{
+                    "name":"stream_resp",
+                    "strict":true,
+                    "schema":{
+                        "type":"object",
+                        "properties":{"x":{"type":"integer","enum":[7]}},
+                        "required":["x"],
+                        "additionalProperties":false
+                    }
+                }
+            }
+        }"#;
+        let mut sse_out: Vec<u8> = Vec::new();
+        serve_parsed_openai_chat_live(&driver, &tok, parse_json(req_stream).unwrap(), None, &mut sse_out, &|| false);
+        let sse_str = String::from_utf8(sse_out).unwrap();
+        assert!(sse_str.starts_with("HTTP/1.1 200 OK"), "unexpected SSE: {sse_str}");
+        let mut streamed_content = String::new();
+        for line in sse_str.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if payload == "[DONE]" {
+                    continue;
+                }
+                if let Ok(chunk) = parse_json(payload) {
+                    if let Some(choices) = chunk.get("choices").and_then(JsonVal::as_arr) {
+                        if let Some(c0) = choices.first() {
+                            if let Some(d) = c0.get("delta").and_then(|d| d.get("content")).and_then(JsonVal::as_str) {
+                                streamed_content.push_str(d);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let streamed_obj = parse_json(&streamed_content)
+            .unwrap_or_else(|e| panic!("streamed SSE content must be valid JSON: {streamed_content:?} ({e})"));
+        assert_eq!(streamed_obj.get("x").and_then(JsonVal::as_f64), Some(7.0));
+
+        // 4. Unsupported exotic keyword (including quotes in keyword name -> valid escaped JSON error!)
+        let req_bad = r#"{
+            "messages":[{"role":"user","content":"bad"}],
+            "response_format":{
+                "type":"json_schema",
+                "json_schema":{"name":"bad","schema":{"type":"string","pattern":"^[a-z]+$"}}
+            }
+        }"#;
+        let resp_bad = handle_chat_completions(&driver, &tok, req_bad, &|| false);
+        assert!(resp_bad.starts_with("HTTP/1.1 400 Bad Request"), "expected 400, got: {resp_bad}");
+        assert!(resp_bad.contains("pattern"), "error must name offending keyword: {resp_bad}");
+
+        let req_quoted_kw = r#"{
+            "messages":[{"role":"user","content":"bad"}],
+            "response_format":{
+                "type":"json_schema",
+                "json_schema":{"name":"bad","schema":{"type":"string","bad\"kw":1}}
+            }
+        }"#;
+        let resp_qkw = handle_chat_completions(&driver, &tok, req_quoted_kw, &|| false);
+        assert!(resp_qkw.starts_with("HTTP/1.1 400 Bad Request"), "expected 400, got: {resp_qkw}");
+        let qkw_body = resp_qkw.split("\r\n\r\n").nth(1).unwrap();
+        let qkw_json = parse_json(qkw_body).unwrap_or_else(|e| panic!("HTTP 400 error body must be valid JSON: {qkw_body:?} ({e})"));
+        assert!(qkw_json.get("error").and_then(|e| e.get("message")).and_then(JsonVal::as_str).is_some_and(|m| m.contains("bad\"kw")));
+
+        // 5. P1-05: Non-empty stop sequences rejected with HTTP 400 on constrained response_format
+        let req_stop = r#"{
+            "messages":[{"role":"user","content":"obj"}],
+            "stop":["}"],
+            "response_format":{"type":"json_object"}
+        }"#;
+        let resp_stop = handle_chat_completions(&driver, &tok, req_stop, &|| false);
+        assert!(resp_stop.starts_with("HTTP/1.1 400 Bad Request"), "expected 400 for stop+json_object, got: {resp_stop}");
+        assert!(resp_stop.contains("stop"), "error must reference stop: {resp_stop}");
+
+        // 6. P2-11 / P1-07: Mandatory tool_choice ("required", "any", or named) conflicts with constrained response_format -> HTTP 400
+        for tc_val in [r#""required""#, r#""any""#, r#"{"type":"any"}"#, r#"{"type":"function","function":{"name":"f"}}"#] {
+            let req_tc = format!(
+                r#"{{"messages":[{{"role":"user","content":"obj"}}],"tools":[{{"type":"function","function":{{"name":"f","parameters":{{"type":"object"}}}}}}],"tool_choice":{tc_val},"response_format":{{"type":"json_object"}}}}"#
+            );
+            let resp_tc = handle_chat_completions(&driver, &tok, &req_tc, &|| false);
+            assert!(resp_tc.starts_with("HTTP/1.1 400 Bad Request"), "expected 400 for tool_choice={tc_val}+json_object, got: {resp_tc}");
+            assert!(resp_tc.contains("tool_choice"), "error must reference tool_choice: {resp_tc}");
+        }
+
+        // 7. P2-02: Top-level response_format supersedes conflicting system-message response_format field
+        let req_override = parse_json(
+            r#"{
+                "messages":[
+                    {"role":"system","content":"sys","response_format":{"type":"string","x":"stale_rf_marker"}},
+                    {"role":"user","content":"go"}
+                ],
+                "response_format":{
+                    "type":"json_schema",
+                    "json_schema":{
+                        "name":"auth_schema",
+                        "schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let (_params, encoded, _imgs, compiled) =
+            prepare_chat_with_vision_and_schema(&req_override, false).expect("parse should succeed");
+        let schema = compiled.expect("compiled schema present");
+        let prompt_text = &encoded.text;
+        assert!(
+            prompt_text.contains(schema.prompt_repr()),
+            "encoded prompt must contain authoritative response_format schema: {prompt_text}"
+        );
+        assert!(
+            !prompt_text.contains("stale_rf_marker"),
+            "conflicting message-level response_format must be replaced: {prompt_text}"
+        );
+
+        // 8. P2-03: Grammar fault (cause=3) takes the early GrammarFault path (skips NUMERICAL_FAULTS)
+        for stream in [false, true] {
+            let mut b = batches_of(&[100], 1, FINISH_REASON_FAULT);
+            if let Ok(StepBatch::Inline { tokens, .. }) = b.last_mut().unwrap() {
+                tokens[0].reserved = FAULT_CAUSE_GRAMMAR;
+            }
+            let (_, _, _, finish, raw) = serve("openai", stream, b, "");
+            assert_eq!(finish, "", "{raw}");
+            assert!(raw.contains(r#""code":"grammar_fault""#), "expected grammar_fault code: {raw}");
+            assert!(raw.contains("grammar fault"), "expected grammar fault message: {raw}");
+            assert!(!raw.contains("numerical_fault"), "must not report numerical_fault: {raw}");
+        }
+    }
+
+    #[test]
+    fn faulted_driver_rejects_prompt_logprobs_immediately() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let drv = EngineDriver::with_coalesce_us(eng, 0);
+        {
+            let mut g = drv.inbox.inbox.lock().unwrap();
+            g.faulted_rc = Some(ffi::DS41_ERR_INTERNAL);
+        }
+        let res = drv.eval_prompt_logprobs(vec![10, 20], false, Duration::from_secs(2), &|| false);
+        assert!(matches!(res, Err(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL))));
     }
 }

@@ -344,13 +344,14 @@ struct InProcTp4DirectMrComm {
     std::array<std::array<float*, ds41::comm::kGpuDirectRingSlots>, 4> d_tx{};
     std::array<ds41::comm::GpuRingDevState*, 4> d_ring_ds{};
     std::array<uint64_t, 4> tx_seq{};
+    std::array<std::array<uint64_t, ds41::comm::kGpuDirectRingSlots>, 4> dec_band_seq{};
     std::array<std::vector<uint32_t>, 4> reserved_slots; // FIFO of desc_idx % 4 from reserve_tx -> signal_tx!
     std::array<size_t, 4> reserved_head{};
     // Host staging for canonical 4-rank Direct-MR exchange per slot (4 slots in flight!)
     std::array<std::array<std::vector<float>, 4>, ds41::comm::kGpuDirectRingSlots> h_dmr_tx; // [slot][src_rank] -> 3 * q_elems
     std::array<size_t, ds41::comm::kGpuDirectRingSlots> slot_q_elems{};
 
-    uint64_t ag_calls = 0, rs_calls = 0, a2a_calls = 0, dmr_calls = 0, ar_calls = 0;
+    uint64_t ag_calls = 0, rs_calls = 0, a2a_calls = 0, dmr_calls = 0, dmr_decoupled_calls = 0, ar_calls = 0;
 
     void init() {
         for (int r = 0; r < 4; ++r) {
@@ -378,9 +379,13 @@ struct InProcTp4DirectMrComm {
     }
 
     void reset_counters() {
-        ag_calls = rs_calls = a2a_calls = dmr_calls = ar_calls = 0;
+        ag_calls = rs_calls = a2a_calls = dmr_calls = dmr_decoupled_calls = ar_calls = 0;
         tx_seq.fill(0);
-        for (int r = 0; r < 4; ++r) { reserved_slots[r].clear(); reserved_head[r] = 0; }
+        for (int r = 0; r < 4; ++r) {
+            dec_band_seq[r].fill(0);
+            reserved_slots[r].clear();
+            reserved_head[r] = 0;
+        }
     }
 
     void barrier_run(const std::function<void()>& leader_fn) {
@@ -485,6 +490,7 @@ struct InProcTp4DirectMrComm {
         h.w2_direct_mr_enabled = true;
         h.w2_direct_mr_max_q_bytes = kMaxSlotQBytes;
         h.w2_direct_mr_pairwise_min_bytes = ds41::comm::kGpuDirectRingPairwiseMinBytes;
+        h.w2_direct_mr_ring_slots = ds41::comm::kGpuDirectRingSlots;
         h.w2_direct_mr_ring_ds = static_cast<void*>(d_ring_ds[rank]);
 
         h.w2_direct_mr_reserve_tx = [this, rank](
@@ -556,6 +562,69 @@ struct InProcTp4DirectMrComm {
             barrier_run([]() {});
 
             // Scatter strided band into d_out_bf16 (and optional d_out_bf16_b)
+            for (int row = 0; row < q_rows; ++row) {
+                uint16_t* dst_row = nullptr;
+                if (split_ma_sp > 0 && row >= split_ma_sp && d_out_bf16_b != nullptr) {
+                    dst_row = d_out_bf16_b + static_cast<size_t>(row - split_ma_sp) * dst_row_stride + band_col_base;
+                } else {
+                    dst_row = d_out_bf16 + static_cast<size_t>(row) * dst_row_stride + band_col_base;
+                }
+                CHECK_CUDA(cudaMemcpyAsync(
+                    dst_row, out_band.data() + static_cast<size_t>(row) * band_cols,
+                    static_cast<size_t>(band_cols) * sizeof(__nv_bfloat16),
+                    cudaMemcpyHostToDevice, s));
+            }
+            CHECK_CUDA(cudaStreamSynchronize(s));
+            return true;
+        };
+
+        h.w2_direct_mr_signal_tx_decoupled = [this, rank](
+            size_t q_elems, cudaStream_t s, uint32_t, uint32_t band_slot
+        ) -> bool {
+            CHECK_CUDA(cudaStreamSynchronize(s));
+            const uint64_t seq = tx_seq[rank]++;
+            const uint32_t seq_slot = static_cast<uint32_t>(seq % ds41::comm::kGpuDirectRingSlots);
+            const uint32_t dev_slot = reserved_slots[rank][reserved_head[rank]++];
+            dec_band_seq[rank][band_slot % ds41::comm::kGpuDirectRingSlots] = seq;
+            h_dmr_tx[seq_slot][rank].resize(3u * q_elems);
+            CHECK_CUDA(cudaMemcpy(h_dmr_tx[seq_slot][rank].data(), d_tx[rank][dev_slot],
+                                  3u * q_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            barrier_run([&]() {
+                ++dmr_calls;
+                ++dmr_decoupled_calls;
+                slot_q_elems[seq_slot] = q_elems;
+            });
+            return true;
+        };
+
+        h.w2_direct_mr_wait_reduce_band = [this, rank](
+            const float* d_local_q_f32, uint16_t* d_out_bf16, uint16_t* d_out_bf16_b,
+            size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+            int split_ma_sp, cudaStream_t s, uint32_t band_slot
+        ) -> bool {
+            CHECK_CUDA(cudaStreamSynchronize(s));
+            const uint64_t target_seq = dec_band_seq[rank][band_slot % ds41::comm::kGpuDirectRingSlots];
+            const uint32_t slot = static_cast<uint32_t>(target_seq % ds41::comm::kGpuDirectRingSlots);
+            std::vector<float> h_loc(q_elems);
+            CHECK_CUDA(cudaMemcpy(h_loc.data(), d_local_q_f32, q_elems * sizeof(float), cudaMemcpyDeviceToHost));
+
+            const int q_rows = static_cast<int>(q_elems / static_cast<size_t>(band_cols));
+            std::vector<__nv_bfloat16> out_band(q_elems);
+            for (size_t i = 0; i < q_elems; ++i) {
+                float v[4];
+                for (int src = 0; src < 4; ++src) {
+                    if (src == rank) {
+                        v[src] = h_loc[i];
+                    } else {
+                        const int pk = ds41::comm::ring_peer_index(src, rank);
+                        v[src] = h_dmr_tx[slot][src][static_cast<size_t>(pk) * q_elems + i];
+                    }
+                }
+                const float sum = (v[0] + v[1]) + (v[2] + v[3]);
+                out_band[i] = __float2bfloat16(sum);
+            }
+            barrier_run([]() {});
+
             for (int row = 0; row < q_rows; ++row) {
                 uint16_t* dst_row = nullptr;
                 if (split_ma_sp > 0 && row >= split_ma_sp && d_out_bf16_b != nullptr) {
@@ -738,6 +807,60 @@ void compare_results(const char* suite_name, const WorkerResult& base, const Wor
     CHECK_TRUE(diffs == 0 && base.tok == cand.tok, "0-ULP BIT-EXACT PARITY FAILED!");
 }
 
+// Coupled reserved-signal GPU regression: inject a sticky ctrl->fault AFTER
+// ds41_ring_reserve_tx_slot_kernel succeeds and BEFORE coupled
+// ds41_ring_signal_ready_kernel(..., reserved_desc=0) executes.
+// Verify sticky fault suppresses doorbell publication and leaves gpu_seq_counter unchanged!
+void test_coupled_signal_sticky_fault_gpu() {
+    ds41::comm::GpuDirectRingControl* ctrl_h = nullptr;
+    ds41::comm::GpuDirectRingControl* ctrl_d = nullptr;
+    CHECK_CUDA(cudaHostAlloc(&ctrl_h, sizeof(*ctrl_h), cudaHostAllocMapped));
+    CHECK_CUDA(cudaHostGetDevicePointer(&ctrl_d, ctrl_h, 0));
+    std::memset(ctrl_h, 0, sizeof(*ctrl_h));
+    ctrl_h->direct_mr_enabled = 1u;
+
+    uint8_t* tx_d = nullptr;
+    CHECK_CUDA(cudaMalloc(&tx_d, 4096));
+    ds41::comm::GpuRingDevState ds_h{};
+    ds_h.self_rank = 0u;
+    ds_h.direct_mr_enabled = 1u;
+    for (uint32_t s = 0; s < ds41::comm::kGpuDirectRingSlots; ++s) {
+        ds_h.tx_buf[s] = tx_d;
+    }
+    ds41::comm::GpuRingDevState* ds_d = nullptr;
+    CHECK_CUDA(cudaMalloc(&ds_d, sizeof(*ds_d)));
+    CHECK_CUDA(cudaMemcpy(ds_d, &ds_h, sizeof(ds_h), cudaMemcpyHostToDevice));
+
+    ds41::comm::ds41_ring_reserve_tx_slot_kernel<<<1, 32>>>(
+        ctrl_d, ds_d, 0u, 64ull, 0ull, 0ull, nullptr, 10000u, 0u, 1ull);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(&ds_h, ds_d, sizeof(ds_h), cudaMemcpyDeviceToHost));
+    CHECK_TRUE(ds_h.direct_tx_slot[0].ok == 1u && ds_h.direct_tx_slot[0].target_seq == 1ull,
+               "expected initial TX slot reservation to succeed");
+    CHECK_TRUE(ds_h.fault_cached == 0u, "expected fault_cached == 0 after clean reservation");
+
+    // Asynchronous transport fault raised between TX reservation and coupled signal.
+    __atomic_or_fetch(&ctrl_h->fault, ds41::comm::kRingStatusTransportFailed, __ATOMIC_RELEASE);
+
+    ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1>>>(
+        ctrl_d, ds41::comm::GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
+        64ull, static_cast<uint32_t>(sizeof(float)), 0u, ds_d, /*reserved_desc=*/0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(&ds_h, ds_d, sizeof(ds_h), cudaMemcpyDeviceToHost));
+    CHECK_TRUE(ds_h.fault_cached == 1u, "coupled reserved signal must latch fault_cached=1 on sticky ctrl->fault");
+    CHECK_TRUE(ds_h.gpu_seq_counter == 0ull, "coupled reserved signal must NOT advance ds->gpu_seq_counter on fault");
+    CHECK_TRUE(ctrl_h->gpu_seq_counter == 0ull, "coupled reserved signal must NOT advance ctrl->gpu_seq_counter on fault");
+    for (uint32_t s = 0; s < ds41::comm::kGpuDirectRingSlots; ++s) {
+        CHECK_TRUE(ctrl_h->slots[s].gpu_ready_seq == 0ull, "coupled reserved signal must NOT publish doorbell on fault");
+    }
+    CHECK_TRUE(ctrl_h->fault == ds41::comm::kRingStatusTransportFailed, "sticky fault code must be preserved");
+
+    CHECK_CUDA(cudaFree(ds_d));
+    CHECK_CUDA(cudaFree(tx_d));
+    CHECK_CUDA(cudaFreeHost(ctrl_h));
+    std::printf("[PASS] test_coupled_signal_sticky_fault_gpu (reserved coupled signal suppressed on sticky fault)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -748,6 +871,7 @@ int main(int argc, char** argv) {
     }
 
     if (argc == 2 && std::strcmp(argv[1], "--p42d") == 0) {
+        test_coupled_signal_sticky_fault_gpu();
         // Fresh workers ensure cached env switches and graph state are independent.
         const std::string path = "/tmp/ds41_p42d_" + std::to_string(getpid()) + ".bin";
         auto run = [&](bool candidate) {
@@ -779,9 +903,13 @@ int main(int argc, char** argv) {
     const char* f_cand = "/tmp/ds41_p24b_cand.bin";
 
     // Suite A: Full 20-layer CED L20..L39 (M=4096, BINV=0, sharded attention + Direct-MR W2!)
+    // Suite A specifically checks the P24B threshold regime (MIN_M=577 -> L35..L36 stay P13C);
+    // `--p42d` checks the shipped P42D threshold (MIN_M=320 -> L35..L36 switch to Direct-MR).
     std::printf("[Suite A] 4-Rank TP4 CED L20..L39 (M=4096, BINV=0, sharded attn + Direct-MR W2)\n");
+    setenv("DS41_CED_W2_P24B_MIN_M", "577", 1);
     spawn_worker(argv[0], "BASE", f_base, 4096, 20, 40, 0, /*dec_cq=*/0, /*mhc21b=*/0, /*w2_24b=*/0, 0);
     spawn_worker(argv[0], "P24B", f_cand, 4096, 20, 40, 0, /*dec_cq=*/1, /*mhc21b=*/1, /*w2_24b=*/1, 0);
+    unsetenv("DS41_CED_W2_P24B_MIN_M");
     {
         auto b = load_result(f_base);
         auto c = load_result(f_cand);

@@ -56,7 +56,6 @@ impl MarkedText {
         tok == DSML_TOKEN || tok == THINK_END
     }
 
-    #[cfg(test)]
     pub fn as_str(&self) -> &str {
         &self.text
     }

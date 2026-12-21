@@ -134,6 +134,7 @@ __global__ void rt_sp_scatter_taps_kernel(
 }
 
 // Capture collapsed final hidden state `[M, H]` BF16 into per-batch and per-slot buffers
+template <bool USE_PDL = false>
 __global__ void rt_capture_last_hidden_kernel(
     const __nv_bfloat16* __restrict__ h4,
     const float* __restrict__ pre_mix,
@@ -142,27 +143,29 @@ __global__ void rt_capture_last_hidden_kernel(
     __nv_bfloat16* __restrict__ slot_hidden,  // [max_slots, H] (nullable)
     int M, int max_tap_rows, int H
 ) {
+    ds41::prim::pdl_wait<USE_PDL>();
     const int m = static_cast<int>(blockIdx.y);
     const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (m >= M || d >= H) return;
+    if (m < M && d < H) {
+        const size_t base = static_cast<size_t>(m) * 4 * H;
+        const float acc =
+            pre_mix[m * 4 + 0] * __bfloat162float(h4[base + 0 * H + d]) +
+            pre_mix[m * 4 + 1] * __bfloat162float(h4[base + 1 * H + d]) +
+            pre_mix[m * 4 + 2] * __bfloat162float(h4[base + 2 * H + d]) +
+            pre_mix[m * 4 + 3] * __bfloat162float(h4[base + 3 * H + d]);
+        const __nv_bfloat16 bv = __float2bfloat16(acc);
 
-    const size_t base = static_cast<size_t>(m) * 4 * H;
-    const float acc =
-        pre_mix[m * 4 + 0] * __bfloat162float(h4[base + 0 * H + d]) +
-        pre_mix[m * 4 + 1] * __bfloat162float(h4[base + 1 * H + d]) +
-        pre_mix[m * 4 + 2] * __bfloat162float(h4[base + 2 * H + d]) +
-        pre_mix[m * 4 + 3] * __bfloat162float(h4[base + 3 * H + d]);
-    const __nv_bfloat16 bv = __float2bfloat16(acc);
-
-    if (batch_hidden != nullptr && m < max_tap_rows) {
-        batch_hidden[static_cast<size_t>(m) * H + d] = bv;
-    }
-    if (slot_hidden != nullptr && tap_slot_dst != nullptr) {
-        const int dst_slot = tap_slot_dst[m];
-        if (dst_slot >= 0) {
-            slot_hidden[static_cast<size_t>(dst_slot) * H + d] = bv;
+        if (batch_hidden != nullptr && m < max_tap_rows) {
+            batch_hidden[static_cast<size_t>(m) * H + d] = bv;
+        }
+        if (slot_hidden != nullptr && tap_slot_dst != nullptr) {
+            const int dst_slot = tap_slot_dst[m];
+            if (dst_slot >= 0) {
+                slot_hidden[static_cast<size_t>(dst_slot) * H + d] = bv;
+            }
         }
     }
+    ds41::prim::pdl_launch_dependents<USE_PDL>();
 }
 
 // Snapshot SWA ring slots `(base_pos + j) & 127` for `j = 0..snap_cnt-1` before speculative verify
@@ -180,6 +183,78 @@ __global__ void rt_kv_win_ring_snapshot_kernel(
     const size_t src = (((static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWindow) + ring_slot) * kHeadDim + d;
     const size_t dst = (((static_cast<size_t>(slot_id) * num_layers + layer) * kMaxSpecSnapRing) + j) * kHeadDim + d;
     snap_ring[dst] = win_ring[src];
+}
+
+// Batched speculative verify KV snapshot (A3): replaces B_snap * (ring kernel + 3 carry D2Ds +
+// pageable &base_i32 H2D + even_pos memset) with a single fused launch using by-value POD metadata.
+__global__ void rt_kv_spec_snapshot_batch_kernel(
+    const __nv_bfloat16* __restrict__ win_ring,    // [max_slots, num_layers, 128, 512]
+    __nv_bfloat16* __restrict__ snap_ring,         // [max_slots, num_layers, kMaxSpecSnapRing, 512]
+    const float* __restrict__ carry_ckv,           // [max_slots, 3, 512]
+    const float* __restrict__ carry_cscore,        // [max_slots, 3, 512]
+    const int32_t* __restrict__ carry_pos,         // [max_slots, 3]
+    float* __restrict__ snap_carry_ckv,            // [max_slots, 3, 512]
+    float* __restrict__ snap_carry_cscore,         // [max_slots, 3, 512]
+    int32_t* __restrict__ snap_carry_pos,          // [max_slots, 3]
+    int32_t* __restrict__ slot_snap_base,          // [max_slots]
+    int32_t* __restrict__ spec_even_pos,           // [max_slots, 3, kMaxSpecEvenSlots]
+    ds41::multislot_sync::SpecSnapshotBatchMeta meta,
+    int num_layers
+) {
+    static_assert((kHeadDim % 8) == 0 && (kHeadDim / 8) == 64,
+                  "rt_kv_spec_snapshot_batch_kernel requires kHeadDim == 512");
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= meta.count) return;
+    const auto item = meta.items[b];
+    const int slot_id = item.slot_id;
+    const int base_pos = item.base_pos;
+    const int snap_cnt = item.snap_cnt;
+    const int tid = static_cast<int>(threadIdx.x); // 256 threads
+
+    const int blk_x = static_cast<int>(blockIdx.x);
+    if (blk_x < num_layers) {
+        const int layer = blk_x;
+        const int grp = tid >> 6;  // 0..3 (4 ring positions in parallel)
+        const int lane = tid & 63; // 0..63 (64 * 16B = 1024B = 512 BF16)
+        const size_t src_layer_base =
+            (static_cast<size_t>(slot_id) * static_cast<size_t>(num_layers) + static_cast<size_t>(layer)) *
+            static_cast<size_t>(kSwaWindow);
+        const size_t dst_layer_base =
+            (static_cast<size_t>(slot_id) * static_cast<size_t>(num_layers) + static_cast<size_t>(layer)) *
+            static_cast<size_t>(kMaxSpecSnapRing);
+        for (int j = grp; j < snap_cnt; j += 4) {
+            const int ring_slot = (base_pos + j) & (kSwaWindow - 1);
+            const uint4* src4 = reinterpret_cast<const uint4*>(
+                win_ring + (src_layer_base + static_cast<size_t>(ring_slot)) * static_cast<size_t>(kHeadDim));
+            uint4* dst4 = reinterpret_cast<uint4*>(
+                snap_ring + (dst_layer_base + static_cast<size_t>(j)) * static_cast<size_t>(kHeadDim));
+            dst4[lane] = src4[lane];
+        }
+    } else if (blk_x == num_layers) {
+        // Bit-exact copy of pre-verify 2:1 odd-token carry state + arm snap_base / clear spec_even_pos.
+        constexpr int kCarryVec4 = (3 * kHeadDim) / 4; // 3 * 512 / 4 = 384 uint4s (6144 bytes)
+        const size_t carry_slot_vec4 = static_cast<size_t>(slot_id) * static_cast<size_t>(kCarryVec4);
+        const uint4* src_ckv4 = reinterpret_cast<const uint4*>(carry_ckv) + carry_slot_vec4;
+        uint4* dst_ckv4 = reinterpret_cast<uint4*>(snap_carry_ckv) + carry_slot_vec4;
+        const uint4* src_cs4 = reinterpret_cast<const uint4*>(carry_cscore) + carry_slot_vec4;
+        uint4* dst_cs4 = reinterpret_cast<uint4*>(snap_carry_cscore) + carry_slot_vec4;
+        for (int i = tid; i < kCarryVec4; i += 256) {
+            dst_ckv4[i] = src_ckv4[i];
+            dst_cs4[i] = src_cs4[i];
+        }
+        if (tid < 3) {
+            const size_t pos_idx = static_cast<size_t>(slot_id) * 3u + static_cast<size_t>(tid);
+            snap_carry_pos[pos_idx] = carry_pos[pos_idx];
+        }
+        if (tid == 0) {
+            slot_snap_base[slot_id] = base_pos;
+        }
+        constexpr int kEvenPosSlots = 3 * kMaxSpecEvenSlots;
+        if (tid < kEvenPosSlots) {
+            spec_even_pos[static_cast<size_t>(slot_id) * static_cast<size_t>(kEvenPosSlots) +
+                          static_cast<size_t>(tid)] = -1;
+        }
+    }
 }
 
 // Restore SWA ring slots `(new_len + j) & 127` for rejected positions `[new_len .. new_len + restore_cnt - 1]`
@@ -233,6 +308,51 @@ __global__ void rt_csa2_record_spec_even_kernel(
     }
     if (d == 0) {
         spec_even_pos[(static_cast<size_t>(slot) * 3 + src_idx) * kMaxSpecEvenSlots + e_idx] = pos;
+    }
+}
+
+// Validate even-token 2:1 carry inputs (ckv + cscore) at their original even position before
+// saving into carry/spec_even buffers, so a speculative rollback that drops odd position p+1
+// while retaining even position p cannot clear a fault originating in p's saved carry!
+__global__ void rt_csa2_check_even_carry_kernel(
+    const float* __restrict__ ckv,          // [M, kHeadDim]
+    const float* __restrict__ cscore,       // [M, wgate_rows]
+    const int32_t* __restrict__ slot_ids,   // [M] (or nullptr when fixed_slot >= 0)
+    const int32_t* __restrict__ positions,  // [M] (or nullptr when fixed_pos >= 0)
+    int M, int wgate_rows,
+    uint32_t* __restrict__ slot_fault,
+    uint32_t* __restrict__ slot_fault_pos,
+    const uint32_t* __restrict__ fault_seq_ptr,
+    uint32_t fault_seq,
+    int fixed_slot = -1,
+    int fixed_pos = -1
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M || slot_fault == nullptr) return;
+    const int pos = (positions != nullptr) ? positions[m] : fixed_pos;
+    if ((pos & 1) != 0) return; // odd rows are validated by rt_rmsnorm_bf16_inplace_kernel
+    const int tid = static_cast<int>(threadIdx.x); // 256 threads
+    bool bad = false;
+    const float* ckv_row = ckv + static_cast<size_t>(m) * kHeadDim;
+    const float* csc_row = (wgate_rows > 0 && cscore != nullptr)
+        ? (cscore + static_cast<size_t>(m) * static_cast<size_t>(wgate_rows))
+        : nullptr;
+    for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {
+        bad |= !isfinite(ckv_row[d]);
+        if (csc_row != nullptr && d < wgate_rows) {
+            bad |= !isfinite(csc_row[d]);
+        }
+    }
+    if (__syncthreads_or(bad ? 1 : 0) != 0 && tid == 0) {
+        const int slot = (slot_ids != nullptr) ? slot_ids[m] : fixed_slot;
+        if (slot >= 0 && slot < kMaxSlots) {
+            if (slot_fault_pos != nullptr) {
+                const uint32_t fpos = (pos >= 0) ? static_cast<uint32_t>(pos) : 0u;
+                atomicMin_system(slot_fault_pos + slot, fpos);
+                __threadfence_system();
+            }
+            slot_fault[slot] = (fault_seq_ptr != nullptr) ? *fault_seq_ptr : fault_seq;
+        }
     }
 }
 

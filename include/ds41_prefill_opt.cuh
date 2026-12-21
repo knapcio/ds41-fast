@@ -138,6 +138,7 @@ struct PrefillCublasLtState {
                                          cublasLtMatmulPreference_t, int, cublasLtMatmulHeuristicResult_t*, int*);
     using fn_cfg_get_t = cublasStatus_t (*)(const cublasLtMatmulAlgo_t*, cublasLtMatmulAlgoConfigAttributes_t,
                                             void*, size_t, size_t*);
+    using fn_get_version_t = size_t (*)();
     using fn_matmul_t = cublasStatus_t (*)(cublasLtHandle_t, cublasLtMatmulDesc_t, const void*,
                                            const void*, cublasLtMatrixLayout_t,
                                            const void*, cublasLtMatrixLayout_t, const void*,
@@ -161,7 +162,9 @@ struct PrefillCublasLtState {
     fn_pref_set_t p_pref_set = nullptr;
     fn_heur_t p_heur = nullptr;
     fn_cfg_get_t p_cfg_get = nullptr;
+    fn_get_version_t p_get_version = nullptr;
     fn_matmul_t p_matmul = nullptr;
+    size_t cublaslt_version = 0;
 
     struct SfbKey {
         const uint8_t* ptr;
@@ -203,17 +206,118 @@ struct PrefillCublasLtState {
         uint8_t* sfa_buf = nullptr;
         size_t sfa_cap = 0;
         std::unordered_map<AlgoKey, CachedPlan, AlgoHash> plan_cache;
+        std::unordered_map<SfbKey, uint8_t*, SfbHash> sfb_cache;
+    };
+
+    struct SfbStageGuard {
+        cudaStream_t stream = nullptr;
+        std::vector<std::pair<SfbKey, uint8_t*>> staged;
+        bool committed = false;
+        explicit SfbStageGuard(cudaStream_t s) noexcept : stream(s) {}
+        SfbStageGuard(const SfbStageGuard&) = delete;
+        SfbStageGuard& operator=(const SfbStageGuard&) = delete;
+        cudaError_t rollback_sync() noexcept {
+            cudaError_t serr = cudaSuccess;
+            if (!committed && !staged.empty()) {
+                serr = cudaStreamSynchronize(stream);
+                if (serr == cudaSuccess) {
+                    for (auto& kv : staged) {
+                        if (kv.second) (void)cudaFree(kv.second);
+                    }
+                }
+                // Quarantine staged allocations if stream sync failed so in-flight GPU work
+                // can never touch freed memory.
+                staged.clear();
+            }
+            committed = true;
+            return serr;
+        }
+        ~SfbStageGuard() noexcept {
+            (void)rollback_sync();
+        }
+        void commit(std::unordered_map<SfbKey, uint8_t*, SfbHash>& dst_cache) {
+            auto merged = dst_cache;
+            merged.reserve(merged.size() + staged.size());
+            for (auto& kv : staged) {
+                merged.emplace(kv.first, kv.second);
+            }
+            dst_cache.swap(merged);
+            staged.clear();
+            committed = true;
+        }
     };
 
     std::mutex mu;
     bool init_attempted = false;
     bool ready = false;
-    std::unordered_map<SfbKey, uint8_t*, SfbHash> sfb_cache;
     std::unordered_map<cudaStream_t, StreamCtx> stream_ctx;
+
+    bool try_open_candidate(const char* path) {
+        void* cand_dl = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+        if (!cand_dl) return false;
+        auto c_create       = reinterpret_cast<fn_create_t>(dlsym(cand_dl, "cublasLtCreate"));
+        auto c_destroy      = reinterpret_cast<fn_destroy_t>(dlsym(cand_dl, "cublasLtDestroy"));
+        auto c_desc_create  = reinterpret_cast<fn_desc_create_t>(dlsym(cand_dl, "cublasLtMatmulDescCreate"));
+        auto c_desc_destroy = reinterpret_cast<fn_desc_destroy_t>(dlsym(cand_dl, "cublasLtMatmulDescDestroy"));
+        auto c_desc_set     = reinterpret_cast<fn_desc_set_t>(dlsym(cand_dl, "cublasLtMatmulDescSetAttribute"));
+        auto c_lay_create   = reinterpret_cast<fn_lay_create_t>(dlsym(cand_dl, "cublasLtMatrixLayoutCreate"));
+        auto c_lay_destroy  = reinterpret_cast<fn_lay_destroy_t>(dlsym(cand_dl, "cublasLtMatrixLayoutDestroy"));
+        auto c_pref_create  = reinterpret_cast<fn_pref_create_t>(dlsym(cand_dl, "cublasLtMatmulPreferenceCreate"));
+        auto c_pref_destroy = reinterpret_cast<fn_pref_destroy_t>(dlsym(cand_dl, "cublasLtMatmulPreferenceDestroy"));
+        auto c_pref_set     = reinterpret_cast<fn_pref_set_t>(dlsym(cand_dl, "cublasLtMatmulPreferenceSetAttribute"));
+        auto c_heur         = reinterpret_cast<fn_heur_t>(dlsym(cand_dl, "cublasLtMatmulAlgoGetHeuristic"));
+        auto c_cfg_get      = reinterpret_cast<fn_cfg_get_t>(dlsym(cand_dl, "cublasLtMatmulAlgoConfigGetAttribute"));
+        auto c_get_version  = reinterpret_cast<fn_get_version_t>(dlsym(cand_dl, "cublasLtGetVersion"));
+        auto c_matmul       = reinterpret_cast<fn_matmul_t>(dlsym(cand_dl, "cublasLtMatmul"));
+        if (!c_create || !c_destroy || !c_desc_create || !c_desc_destroy || !c_desc_set ||
+            !c_lay_create || !c_lay_destroy || !c_pref_create || !c_pref_destroy ||
+            !c_pref_set || !c_heur || !c_cfg_get || !c_get_version || !c_matmul) {
+            dlclose(cand_dl);
+            return false;
+        }
+        const size_t cand_ver = c_get_version();
+        if (cand_ver == 0u || cand_ver > static_cast<size_t>(UINT32_MAX)) {
+            dlclose(cand_dl);
+            return false;
+        }
+        cublasLtHandle_t cand_handle = nullptr;
+        if (c_create(&cand_handle) != CUBLAS_STATUS_SUCCESS || !cand_handle) {
+            dlclose(cand_dl);
+            return false;
+        }
+        dl             = cand_dl;
+        handle         = cand_handle;
+        p_create       = c_create;
+        p_destroy      = c_destroy;
+        p_desc_create  = c_desc_create;
+        p_desc_destroy = c_desc_destroy;
+        p_desc_set     = c_desc_set;
+        p_lay_create   = c_lay_create;
+        p_lay_destroy  = c_lay_destroy;
+        p_pref_create  = c_pref_create;
+        p_pref_destroy = c_pref_destroy;
+        p_pref_set     = c_pref_set;
+        p_heur         = c_heur;
+        p_cfg_get      = c_cfg_get;
+        p_get_version  = c_get_version;
+        p_matmul       = c_matmul;
+        cublaslt_version = cand_ver;
+        ready = true;
+        return true;
+    }
 
     bool ensure_init() {
         if (init_attempted) return ready;
         init_attempted = true;
+        if (const char* lib_dir = std::getenv("DS41_CUDA_LIB_DIR"); lib_dir && lib_dir[0] != '\0') {
+            std::string dir(lib_dir);
+            while (!dir.empty() && dir.back() == '/') dir.pop_back();
+            const std::string cands[2] = {dir + "/libcublasLt.so.13", dir + "/libcublasLt.so"};
+            for (const auto& p : cands) {
+                if (try_open_candidate(p.c_str())) return true;
+            }
+            return false; // Strict pin: never silently fall back to system libraries when DS41_CUDA_LIB_DIR is set
+        }
         const char* names[] = {
             "libcublasLt.so.13",
             "/usr/local/cuda/lib64/libcublasLt.so.13",
@@ -222,38 +326,46 @@ struct PrefillCublasLtState {
             "libcublasLt.so"
         };
         for (const char* nm : names) {
-            dl = dlopen(nm, RTLD_LAZY | RTLD_LOCAL);
-            if (dl) break;
+            if (try_open_candidate(nm)) return true;
         }
-        if (!dl) return false;
-        p_create       = reinterpret_cast<fn_create_t>(dlsym(dl, "cublasLtCreate"));
-        p_destroy      = reinterpret_cast<fn_destroy_t>(dlsym(dl, "cublasLtDestroy"));
-        p_desc_create  = reinterpret_cast<fn_desc_create_t>(dlsym(dl, "cublasLtMatmulDescCreate"));
-        p_desc_destroy = reinterpret_cast<fn_desc_destroy_t>(dlsym(dl, "cublasLtMatmulDescDestroy"));
-        p_desc_set     = reinterpret_cast<fn_desc_set_t>(dlsym(dl, "cublasLtMatmulDescSetAttribute"));
-        p_lay_create   = reinterpret_cast<fn_lay_create_t>(dlsym(dl, "cublasLtMatrixLayoutCreate"));
-        p_lay_destroy  = reinterpret_cast<fn_lay_destroy_t>(dlsym(dl, "cublasLtMatrixLayoutDestroy"));
-        p_pref_create  = reinterpret_cast<fn_pref_create_t>(dlsym(dl, "cublasLtMatmulPreferenceCreate"));
-        p_pref_destroy = reinterpret_cast<fn_pref_destroy_t>(dlsym(dl, "cublasLtMatmulPreferenceDestroy"));
-        p_pref_set     = reinterpret_cast<fn_pref_set_t>(dlsym(dl, "cublasLtMatmulPreferenceSetAttribute"));
-        p_heur         = reinterpret_cast<fn_heur_t>(dlsym(dl, "cublasLtMatmulAlgoGetHeuristic"));
-        p_cfg_get      = reinterpret_cast<fn_cfg_get_t>(dlsym(dl, "cublasLtMatmulAlgoConfigGetAttribute"));
-        p_matmul       = reinterpret_cast<fn_matmul_t>(dlsym(dl, "cublasLtMatmul"));
-        if (!p_create || !p_destroy || !p_desc_create || !p_desc_destroy || !p_desc_set ||
-            !p_lay_create || !p_lay_destroy || !p_pref_create || !p_pref_destroy ||
-            !p_pref_set || !p_heur || !p_cfg_get || !p_matmul) {
-            return false;
-        }
-        if (p_create(&handle) != CUBLAS_STATUS_SUCCESS) return false;
-        ready = true;
-        return true;
+        return false;
     }
 
-    StreamCtx* get_stream_ctx(cudaStream_t stream) {
+    void destroy_plan(CachedPlan& p) {
+        if (p.layA && p_lay_destroy) p_lay_destroy(p.layA);
+        if (p.layB && p_lay_destroy) p_lay_destroy(p.layB);
+        if (p.layC && p_lay_destroy) p_lay_destroy(p.layC);
+        if (p.desc && p_desc_destroy) p_desc_destroy(p.desc);
+        p = CachedPlan{};
+    }
+
+    bool bind_mxfp8_scales(StreamCtx& ctx, const AlgoKey& key, CachedPlan* plan,
+                           const uint8_t* a_scale, const uint8_t* b_scale) {
+        if (!plan || !plan->valid || !plan->desc) return false;
+        if (p_desc_set(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale, sizeof(a_scale)) == CUBLAS_STATUS_SUCCESS &&
+            p_desc_set(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_scale, sizeof(b_scale)) == CUBLAS_STATUS_SUCCESS) {
+            return true;
+        }
+        destroy_plan(*plan);
+        ctx.plan_cache.erase(key);
+        return false;
+    }
+
+    StreamCtx* get_stream_ctx(cudaStream_t stream, bool allow_alloc = true) {
+        if (!allow_alloc) {
+            auto it = stream_ctx.find(stream);
+            if (it == stream_ctx.end() || !it->second.workspace) return nullptr;
+            return &it->second;
+        }
         auto& ctx = stream_ctx[stream];
         if (!ctx.workspace) {
-            if (cudaMalloc(&ctx.workspace, workspace_bytes) != cudaSuccess) {
-                (void)cudaGetLastError();
+            if (cudaPeekAtLastError() != cudaSuccess) return nullptr;
+            const cudaError_t merr = cudaMalloc(&ctx.workspace, workspace_bytes);
+            if (merr != cudaSuccess) {
+                if (merr == cudaErrorMemoryAllocation &&
+                    cudaPeekAtLastError() == cudaErrorMemoryAllocation) {
+                    (void)cudaGetLastError();
+                }
                 ctx.workspace = nullptr;
                 return nullptr;
             }
@@ -261,49 +373,108 @@ struct PrefillCublasLtState {
         return &ctx;
     }
 
-    bool ensure_sfa_buf(StreamCtx& ctx, size_t bytes) {
+    bool ensure_sfa_buf(StreamCtx& ctx, size_t bytes, bool allow_alloc = true) {
         if (bytes <= ctx.sfa_cap && ctx.sfa_buf != nullptr) return true;
-        if (ctx.sfa_buf) cudaFree(ctx.sfa_buf);
-        ctx.sfa_buf = nullptr;
-        ctx.sfa_cap = 0;
-        if (cudaMalloc(&ctx.sfa_buf, bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
+        if (!allow_alloc) return false;
+        if (cudaPeekAtLastError() != cudaSuccess) return false;
+        if (ctx.sfa_buf) {
+            const cudaError_t ferr = cudaFree(ctx.sfa_buf);
+            ctx.sfa_buf = nullptr;
+            ctx.sfa_cap = 0;
+            if (ferr != cudaSuccess) return false;
+        }
+        const cudaError_t merr = cudaMalloc(&ctx.sfa_buf, bytes);
+        if (merr != cudaSuccess) {
+            if (merr == cudaErrorMemoryAllocation &&
+                cudaPeekAtLastError() == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+            }
+            ctx.sfa_buf = nullptr;
             return false;
         }
         ctx.sfa_cap = bytes;
         return true;
     }
 
-    uint8_t* get_or_swizzle_sfb_async(const uint8_t* src_blk32, int N, int K, cudaStream_t stream, bool* newly_created = nullptr) {
+    uint8_t* stage_or_find_sfb_async(
+        StreamCtx& ctx, const uint8_t* src_blk32, int N, int K, cudaStream_t stream,
+        SfbStageGuard& guard
+    ) {
         SfbKey key{src_blk32, N, K};
-        auto it = sfb_cache.find(key);
-        if (it != sfb_cache.end()) {
-            if (newly_created) *newly_created = false;
-            return it->second;
+        auto it = ctx.sfb_cache.find(key);
+        if (it != ctx.sfb_cache.end()) return it->second;
+        for (const auto& kv : guard.staged) {
+            if (kv.first == key) return kv.second;
         }
+        if (cudaPeekAtLastError() != cudaSuccess) return nullptr;
+        guard.staged.reserve(guard.staged.size() + 1u);
         const int k_blks = K >> 5;
         const int n_pad = ((N + 127) / 128) * 128;
         const int k_tiles = (k_blks + 3) / 4;
         const size_t bytes = static_cast<size_t>(n_pad) * static_cast<size_t>(k_tiles) * 4u;
         uint8_t* dst = nullptr;
-        if (cudaMalloc(&dst, bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
+        const cudaError_t merr = cudaMalloc(&dst, bytes);
+        if (merr != cudaSuccess) {
+            if (merr == cudaErrorMemoryAllocation &&
+                cudaPeekAtLastError() == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+            }
             return nullptr;
         }
         const int total = n_pad * k_tiles;
         rt_prefill_swizzle_sfb_blk32_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
             src_blk32, dst, N, k_blks, n_pad, k_tiles);
-        sfb_cache.emplace(key, dst);
-        if (newly_created) *newly_created = true;
+        guard.staged.emplace_back(key, dst);
+        if (cudaPeekAtLastError() != cudaSuccess) {
+            return nullptr;
+        }
         return dst;
     }
 
-    uint8_t* get_or_swizzle_sfb(const uint8_t* src_blk32, int N, int K, cudaStream_t stream) {
-        bool created = false;
-        uint8_t* dst = get_or_swizzle_sfb_async(src_blk32, N, K, stream, &created);
-        if (dst && created) {
-            // Sync ONCE on lazy first-use cache miss so any concurrent stream sees initialized SFB!
-            (void)cudaStreamSynchronize(stream);
+    uint8_t* get_or_swizzle_sfb(
+        StreamCtx& ctx, const uint8_t* src_blk32, int N, int K, cudaStream_t stream,
+        cudaError_t* fatal_err_out = nullptr,
+        bool allow_alloc = true
+    ) {
+        if (fatal_err_out) *fatal_err_out = cudaSuccess;
+        SfbKey key{src_blk32, N, K};
+        auto it = ctx.sfb_cache.find(key);
+        if (it != ctx.sfb_cache.end()) return it->second;
+        // Live runtime calls pass allow_alloc=false so an uncached SFB cleanly falls back
+        // to the zero-alloc custom MMA kernel instead of invoking cudaMalloc behind an
+        // in-flight distributed collective.
+        if (!allow_alloc) return nullptr;
+        // Live path: NEVER call cudaStreamSynchronize(stream) here (must never block ahead of
+        // outer runtime abort_transport on distributed collectives). ctx.sfb_cache is strictly
+        // per-stream, so subsequent cuBLASLt launches on `stream` are stream-ordered after
+        // the swizzle kernel without any host sync!
+        SfbStageGuard guard(stream);
+        uint8_t* dst = stage_or_find_sfb_async(ctx, src_blk32, N, K, stream, guard);
+        if (!dst) {
+            if (!guard.staged.empty()) {
+                // Swizzle kernel launch failed after allocation: quarantine staged buffer without
+                // synchronizing and propagate exact fatal error to outer runtime guard!
+                const cudaError_t perr = cudaPeekAtLastError();
+                guard.staged.clear();
+                guard.committed = true;
+                if (fatal_err_out) {
+                    *fatal_err_out = (perr != cudaSuccess) ? perr : cudaErrorLaunchFailure;
+                }
+            } else {
+                const cudaError_t perr = cudaPeekAtLastError();
+                if (perr != cudaSuccess && fatal_err_out) *fatal_err_out = perr;
+            }
+            return nullptr;
+        }
+        try {
+            guard.commit(ctx.sfb_cache);
+        } catch (...) {
+            // Host OOM while inserting into per-stream map: quarantine staged GPU buffer
+            // without synchronizing and propagate fatal error.
+            guard.staged.clear();
+            guard.committed = true;
+            if (fatal_err_out) *fatal_err_out = cudaErrorMemoryAllocation;
+            return nullptr;
         }
         return dst;
     }
@@ -321,35 +492,42 @@ struct PrefillCublasLtState {
             p_lay_create(&plan.layC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, N, M, N) == CUBLAS_STATUS_SUCCESS) {
             cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
             cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-            p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-            p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-            p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode));
-            p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode));
-            p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sfb_sw, sizeof(sfb_sw));
-            p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sfa_sw, sizeof(sfa_sw));
+            const bool desc_ok =
+                p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+                p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+                p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)) == CUBLAS_STATUS_SUCCESS &&
+                p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)) == CUBLAS_STATUS_SUCCESS &&
+                p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sfb_sw, sizeof(sfb_sw)) == CUBLAS_STATUS_SUCCESS &&
+                p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sfa_sw, sizeof(sfa_sw)) == CUBLAS_STATUS_SUCCESS;
 
             cublasLtMatmulPreference_t pref = nullptr;
-            if (p_pref_create(&pref) == CUBLAS_STATUS_SUCCESS) {
-                p_pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes));
-                cublasLtMatmulHeuristicResult_t res[16];
-                int nres = 0;
-                if (p_heur(handle, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
-                           pref, 16, res, &nres) == CUBLAS_STATUS_SUCCESS) {
-                    for (int i = 0; i < nres; ++i) {
-                        if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
-                        uint32_t sk = 0u;
-                        size_t ret = 0;
-                        if (p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret) ==
-                                CUBLAS_STATUS_SUCCESS &&
-                            ret == sizeof(sk) && sk == 1u) {
-                            plan.algo = res[i].algo;
-                            plan.valid = true;
-                            break;
+            if (desc_ok && p_pref_create(&pref) == CUBLAS_STATUS_SUCCESS) {
+                if (p_pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes)) ==
+                    CUBLAS_STATUS_SUCCESS) {
+                    cublasLtMatmulHeuristicResult_t res[16];
+                    int nres = 0;
+                    if (p_heur(handle, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
+                               pref, 16, res, &nres) == CUBLAS_STATUS_SUCCESS) {
+                        for (int i = 0; i < nres; ++i) {
+                            if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
+                            uint32_t sk = 0u;
+                            size_t ret = 0;
+                            if (p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret) ==
+                                    CUBLAS_STATUS_SUCCESS &&
+                                ret == sizeof(sk) && sk == 1u) {
+                                plan.algo = res[i].algo;
+                                plan.valid = true;
+                                break;
+                            }
                         }
                     }
                 }
                 p_pref_destroy(pref);
             }
+        }
+        if (!plan.valid) {
+            destroy_plan(plan);
+            return nullptr;
         }
         auto ins = ctx.plan_cache.emplace(key, plan);
         return &ins.first->second;
@@ -366,31 +544,38 @@ struct PrefillCublasLtState {
             p_lay_create(&plan.layB, CUDA_R_16BF, K, M, K) == CUBLAS_STATUS_SUCCESS &&
             p_lay_create(&plan.layC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, N, M, N) == CUBLAS_STATUS_SUCCESS) {
             cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-            p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-            p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            const bool desc_ok =
+                p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+                p_desc_set(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS;
 
             cublasLtMatmulPreference_t pref = nullptr;
-            if (p_pref_create(&pref) == CUBLAS_STATUS_SUCCESS) {
-                p_pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes));
-                cublasLtMatmulHeuristicResult_t res[16];
-                int nres = 0;
-                if (p_heur(handle, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
-                           pref, 16, res, &nres) == CUBLAS_STATUS_SUCCESS) {
-                    for (int i = 0; i < nres; ++i) {
-                        if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
-                        uint32_t sk = 0u;
-                        size_t ret = 0;
-                        if (p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret) ==
-                                CUBLAS_STATUS_SUCCESS &&
-                            ret == sizeof(sk) && sk == 1u) {
-                            plan.algo = res[i].algo;
-                            plan.valid = true;
-                            break;
+            if (desc_ok && p_pref_create(&pref) == CUBLAS_STATUS_SUCCESS) {
+                if (p_pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes)) ==
+                    CUBLAS_STATUS_SUCCESS) {
+                    cublasLtMatmulHeuristicResult_t res[16];
+                    int nres = 0;
+                    if (p_heur(handle, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
+                               pref, 16, res, &nres) == CUBLAS_STATUS_SUCCESS) {
+                        for (int i = 0; i < nres; ++i) {
+                            if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
+                            uint32_t sk = 0u;
+                            size_t ret = 0;
+                            if (p_cfg_get(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &ret) ==
+                                    CUBLAS_STATUS_SUCCESS &&
+                                ret == sizeof(sk) && sk == 1u) {
+                                plan.algo = res[i].algo;
+                                plan.valid = true;
+                                break;
+                            }
                         }
                     }
                 }
                 p_pref_destroy(pref);
             }
+        }
+        if (!plan.valid) {
+            destroy_plan(plan);
+            return nullptr;
         }
         auto ins = ctx.plan_cache.emplace(key, plan);
         return &ins.first->second;
@@ -405,15 +590,31 @@ struct PrefillCublasLtState {
                 if (kv.second.layC && p_lay_destroy) p_lay_destroy(kv.second.layC);
                 if (kv.second.desc && p_desc_destroy) p_desc_destroy(kv.second.desc);
             }
-            if (it->second.sfa_buf) cudaFree(it->second.sfa_buf);
-            if (it->second.workspace) cudaFree(it->second.workspace);
+            for (auto& kv : it->second.sfb_cache) {
+                if (kv.second) (void)cudaFree(kv.second);
+            }
+            it->second.sfb_cache.clear();
+            if (it->second.sfa_buf) (void)cudaFree(it->second.sfa_buf);
+            if (it->second.workspace) (void)cudaFree(it->second.workspace);
             stream_ctx.erase(it);
         }
         if (stream_ctx.empty()) {
-            for (auto& kv : sfb_cache) {
-                if (kv.second) cudaFree(kv.second);
+            if (handle && p_destroy) {
+                (void)p_destroy(handle);
+                handle = nullptr;
             }
-            sfb_cache.clear();
+            if (dl) {
+                dlclose(dl);
+                dl = nullptr;
+            }
+            p_create = nullptr; p_destroy = nullptr;
+            p_desc_create = nullptr; p_desc_destroy = nullptr; p_desc_set = nullptr;
+            p_lay_create = nullptr; p_lay_destroy = nullptr;
+            p_pref_create = nullptr; p_pref_destroy = nullptr; p_pref_set = nullptr;
+            p_heur = nullptr; p_cfg_get = nullptr; p_get_version = nullptr; p_matmul = nullptr;
+            cublaslt_version = 0u;
+            init_attempted = false;
+            ready = false;
         }
     }
 };
@@ -431,7 +632,7 @@ struct PrefillCublasLtWarmEntry {
     int w_row_off;
 };
 
-inline void ds41_prefill_prewarm_cublaslt(
+inline cudaError_t ds41_prefill_prewarm_cublaslt(
     const PrefillCublasLtWarmEntry* entries,
     size_t num_entries,
     const uint8_t* d_dummy_act_fp8,
@@ -444,27 +645,37 @@ inline void ds41_prefill_prewarm_cublaslt(
     int max_M,
     cudaStream_t stream
 ) {
-    if (!env_prefill_opt_enabled() || !env_prefill_cublaslt_enabled()) return;
-    if (max_M < 129 || !d_dummy_act_fp8 || !d_dummy_act_scale || !d_dummy_out_bf16) return;
+    if (!env_prefill_opt_enabled() || !env_prefill_cublaslt_enabled()) return cudaSuccess;
+    if (max_M < 129 || !d_dummy_act_fp8 || !d_dummy_act_scale || !d_dummy_out_bf16) return cudaSuccess;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_st);
+    if (cap_err != cudaSuccess) return cap_err;
+    if (cap_st == cudaStreamCaptureStatusInvalidated) return cudaErrorStreamCaptureInvalidated;
+    if (cap_st != cudaStreamCaptureStatusNone) return cudaSuccess;
 
     auto& st = prefill_cublaslt_state();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (!st.ensure_init()) return;
+    if (!st.ensure_init()) return cudaSuccess;
     auto* ctx = st.get_stream_ctx(stream);
-    if (!ctx) return;
+    if (!ctx) return cudaPeekAtLastError();
 
     // Pre-size sfa_buf for max_M x K=5120 so first prefill never reallocates
     {
         const int m_pad = ((max_M + 127) / 128) * 128;
         const int k_tiles = ((5120 >> 5) + 3) / 4;
-        (void)st.ensure_sfa_buf(*ctx, static_cast<size_t>(m_pad) * static_cast<size_t>(k_tiles) * 4u);
+        if (!st.ensure_sfa_buf(*ctx, static_cast<size_t>(m_pad) * static_cast<size_t>(k_tiles) * 4u)) {
+            return cudaPeekAtLastError();
+        }
     }
 
-    // Batch-swizzle ALL bound layer dense FP8 SFBs asynchronously (0 per-matrix syncs!)
+    // Batch-swizzle ALL bound layer dense FP8 SFBs inside an RAII transaction; publish ONLY after sync succeeds!
     const PrefillCublasLtWarmEntry* first_valid = nullptr;
     uint8_t* first_sfb = nullptr;
     struct ShapeNK { int n, k; };
     std::vector<ShapeNK> uniq_shapes;
+    PrefillCublasLtState::SfbStageGuard guard(stream);
+    guard.staged.reserve(num_entries);
+    if (const cudaError_t pending = cudaPeekAtLastError(); pending != cudaSuccess) return pending;
     for (size_t i = 0; i < num_entries; ++i) {
         const auto& e = entries[i];
         if (!e.w_weight || !e.w_scale || (e.N & 127) != 0 || (e.K & 127) != 0 || (e.w_row_off & 31) != 0) {
@@ -472,8 +683,13 @@ inline void ds41_prefill_prewarm_cublaslt(
         }
         const int k_blks = e.K >> 5;
         const uint8_t* w_sc_ptr = e.w_scale + static_cast<size_t>(e.w_row_off >> 5) * k_blks;
-        uint8_t* sfb_sw = st.get_or_swizzle_sfb_async(w_sc_ptr, e.N, e.K, stream);
-        if (sfb_sw && !first_valid) {
+        uint8_t* sfb_sw = st.stage_or_find_sfb_async(*ctx, w_sc_ptr, e.N, e.K, stream, guard);
+        if (!sfb_sw) {
+            const cudaError_t perr = cudaPeekAtLastError();
+            const cudaError_t rerr = guard.rollback_sync();
+            return (perr != cudaSuccess) ? perr : rerr;
+        }
+        if (!first_valid) {
             first_valid = &e;
             first_sfb = sfb_sw;
         }
@@ -501,15 +717,24 @@ inline void ds41_prefill_prewarm_cublaslt(
             const int k_tiles = (k_blks + 3) / 4;
             rt_prefill_swizzle_sfa_kernel<<<(m_pad * k_tiles + 255) / 256, 256, 0, stream>>>(
                 d_dummy_act_scale, ctx->sfa_buf, wm0, k_blks, m_pad, k_tiles);
-            st.p_desc_set(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &first_sfb, sizeof(first_sfb));
-            st.p_desc_set(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &ctx->sfa_buf, sizeof(ctx->sfa_buf));
-            const float alpha = 1.0f, beta = 0.0f;
-            const uint8_t* w_ptr = first_valid->w_weight + static_cast<size_t>(first_valid->w_row_off) * first_valid->K;
-            (void)st.p_matmul(
-                st.handle, plan->desc,
-                &alpha, w_ptr, plan->layA, d_dummy_act_fp8, plan->layB,
-                &beta, d_dummy_out_bf16, plan->layC, d_dummy_out_bf16, plan->layC,
-                &plan->algo, ctx->workspace, st.workspace_bytes, stream);
+            if (const cudaError_t lerr = cudaPeekAtLastError(); lerr != cudaSuccess) {
+                (void)guard.rollback_sync();
+                return lerr;
+            }
+            const PrefillCublasLtState::AlgoKey wkey{wm0, first_valid->N, first_valid->K, 1, 0};
+            if (st.bind_mxfp8_scales(*ctx, wkey, plan, first_sfb, ctx->sfa_buf)) {
+                const float alpha = 1.0f, beta = 0.0f;
+                const uint8_t* w_ptr = first_valid->w_weight + static_cast<size_t>(first_valid->w_row_off) * first_valid->K;
+                const cublasStatus_t mst = st.p_matmul(
+                    st.handle, plan->desc,
+                    &alpha, w_ptr, plan->layA, d_dummy_act_fp8, plan->layB,
+                    &beta, d_dummy_out_bf16, plan->layC, d_dummy_out_bf16, plan->layC,
+                    &plan->algo, ctx->workspace, st.workspace_bytes, stream);
+                if (mst == CUBLAS_STATUS_EXECUTION_FAILED || mst == CUBLAS_STATUS_INTERNAL_ERROR) {
+                    const cudaError_t rerr = guard.rollback_sync();
+                    return (rerr != cudaSuccess) ? rerr : cudaErrorLaunchFailure;
+                }
+            }
         }
     }
 
@@ -518,14 +743,26 @@ inline void ds41_prefill_prewarm_cublaslt(
         auto* bplan = st.get_or_build_bf16_plan(*ctx, wm0, bf16_n, bf16_k, true);
         if (bplan && bplan->valid) {
             const float alpha = 1.0f, beta = 0.0f;
-            (void)st.p_matmul(
+            const cublasStatus_t mst = st.p_matmul(
                 st.handle, bplan->desc,
                 &alpha, d_dummy_bf16_w, bplan->layA, d_dummy_bf16_x, bplan->layB,
                 &beta, d_dummy_out_bf16, bplan->layC, d_dummy_out_bf16, bplan->layC,
                 &bplan->algo, ctx->workspace, st.workspace_bytes, stream);
+            if (mst == CUBLAS_STATUS_EXECUTION_FAILED || mst == CUBLAS_STATUS_INTERNAL_ERROR) {
+                const cudaError_t rerr = guard.rollback_sync();
+                return (rerr != cudaSuccess) ? rerr : cudaErrorLaunchFailure;
+            }
         }
     }
-    (void)cudaStreamSynchronize(stream);
+    const cudaError_t serr = cudaStreamSynchronize(stream);
+    if (serr != cudaSuccess) {
+        // Fence failed: quarantine staged buffers without freeing and propagate error!
+        guard.staged.clear();
+        guard.committed = true;
+        return serr;
+    }
+    guard.commit(ctx->sfb_cache);
+    return cudaSuccess;
 }
 
 inline void ds41_prefill_cublaslt_clear_stream(cudaStream_t stream) {
@@ -543,43 +780,69 @@ inline bool ds41_prefill_try_cublaslt_mxfp8(
     bool out_bf16,
     int M, int N, int K,
     int w_row_off,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool* fatal_out = nullptr,
+    cudaError_t* fatal_err_out = nullptr,
+    bool allow_alloc = true
 ) {
+    if (fatal_out) *fatal_out = false;
+    if (fatal_err_out) *fatal_err_out = cudaSuccess;
     if (!env_prefill_cublaslt_enabled()) return false;
     if (M < 129 || (N & 127) != 0 || (K & 127) != 0 || (w_row_off & 31) != 0) return false;
     if (!d_act_fp8 || !d_act_scale || !w_weight || !w_scale || !d_out) return false;
 
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+    if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
         return false; // Never capture growable sfa_buf / lazy SFB pointers into a CUDA Graph!
     }
 
     auto& st = prefill_cublaslt_state();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (!st.ensure_init()) return false;
-    auto* ctx = st.get_stream_ctx(stream);
+    if (allow_alloc) {
+        if (!st.ensure_init()) return false;
+    } else if (!st.ready) {
+        return false;
+    }
+    auto* ctx = st.get_stream_ctx(stream, allow_alloc);
     if (!ctx) return false;
 
     const int k_blks = K >> 5;
     const int m_pad = ((M + 127) / 128) * 128;
     const int k_tiles = (k_blks + 3) / 4;
     const size_t sfa_bytes = static_cast<size_t>(m_pad) * static_cast<size_t>(k_tiles) * 4u;
-    if (!st.ensure_sfa_buf(*ctx, sfa_bytes)) return false;
+    if (!st.ensure_sfa_buf(*ctx, sfa_bytes, allow_alloc)) return false;
 
     const uint8_t* w_ptr = w_weight + static_cast<size_t>(w_row_off) * K;
     const uint8_t* w_sc_ptr = w_scale + static_cast<size_t>(w_row_off >> 5) * k_blks;
-    uint8_t* sfb_sw = st.get_or_swizzle_sfb(w_sc_ptr, N, K, stream);
-    if (!sfb_sw) return false;
+    cudaError_t sfb_err = cudaSuccess;
+    uint8_t* sfb_sw = st.get_or_swizzle_sfb(*ctx, w_sc_ptr, N, K, stream, &sfb_err, allow_alloc);
+    if (!sfb_sw) {
+        if (sfb_err != cudaSuccess) {
+            if (fatal_out) *fatal_out = true;
+            if (fatal_err_out) *fatal_err_out = sfb_err;
+        }
+        return false;
+    }
 
+    if (const cudaError_t perr = cudaPeekAtLastError(); perr != cudaSuccess) {
+        if (fatal_out) *fatal_out = true;
+        if (fatal_err_out) *fatal_err_out = perr;
+        return false;
+    }
     const int tot_a = m_pad * k_tiles;
     rt_prefill_swizzle_sfa_kernel<<<(tot_a + 255) / 256, 256, 0, stream>>>(
         d_act_scale, ctx->sfa_buf, M, k_blks, m_pad, k_tiles);
+    if (const cudaError_t lerr = cudaPeekAtLastError(); lerr != cudaSuccess) {
+        if (fatal_out) *fatal_out = true;
+        if (fatal_err_out) *fatal_err_out = lerr;
+        return false;
+    }
 
     auto* plan = st.get_or_build_plan(*ctx, M, N, K, out_bf16, sfb_sw, ctx->sfa_buf);
     if (!plan || !plan->valid) return false;
 
-    st.p_desc_set(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sfb_sw, sizeof(sfb_sw));
-    st.p_desc_set(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &ctx->sfa_buf, sizeof(ctx->sfa_buf));
+    const PrefillCublasLtState::AlgoKey pkey{M, N, K, out_bf16 ? 1 : 0, 0};
+    if (!st.bind_mxfp8_scales(*ctx, pkey, plan, sfb_sw, ctx->sfa_buf)) return false;
 
     const float alpha = 1.0f, beta = 0.0f;
     cublasStatus_t cst = st.p_matmul(
@@ -587,6 +850,9 @@ inline bool ds41_prefill_try_cublaslt_mxfp8(
         &alpha, w_ptr, plan->layA, d_act_fp8, plan->layB,
         &beta, d_out, plan->layC, d_out, plan->layC,
         &plan->algo, ctx->workspace, st.workspace_bytes, stream);
+    if (cst == CUBLAS_STATUS_EXECUTION_FAILED || cst == CUBLAS_STATUS_INTERNAL_ERROR) {
+        if (fatal_out) *fatal_out = true;
+    }
     return (cst == CUBLAS_STATUS_SUCCESS);
 }
 
@@ -597,21 +863,28 @@ inline bool ds41_prefill_try_cublaslt_bf16(
     bool out_bf16,
     int M, int N, int K,
     float scale_out,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool* fatal_out = nullptr,
+    bool allow_alloc = true
 ) {
+    if (fatal_out) *fatal_out = false;
     if (!env_prefill_cublaslt_enabled()) return false;
     if (M < 129 || N < 64 || (K & 31) != 0 || (N & 15) != 0) return false;
     if (!d_x || !d_w || !d_y) return false;
 
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+    if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
         return false; // Never capture growable sfa_buf / lazy SFB pointers into a CUDA Graph!
     }
 
     auto& st = prefill_cublaslt_state();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (!st.ensure_init()) return false;
-    auto* ctx = st.get_stream_ctx(stream);
+    if (allow_alloc) {
+        if (!st.ensure_init()) return false;
+    } else if (!st.ready) {
+        return false;
+    }
+    auto* ctx = st.get_stream_ctx(stream, allow_alloc);
     if (!ctx) return false;
 
     auto* plan = st.get_or_build_bf16_plan(*ctx, M, N, K, out_bf16);
@@ -623,6 +896,9 @@ inline bool ds41_prefill_try_cublaslt_bf16(
         &alpha, d_w, plan->layA, d_x, plan->layB,
         &beta, d_y, plan->layC, d_y, plan->layC,
         &plan->algo, ctx->workspace, st.workspace_bytes, stream);
+    if (cst == CUBLAS_STATUS_EXECUTION_FAILED || cst == CUBLAS_STATUS_INTERNAL_ERROR) {
+        if (fatal_out) *fatal_out = true;
+    }
     return (cst == CUBLAS_STATUS_SUCCESS);
 }
 #else
@@ -633,20 +909,27 @@ struct PrefillCublasLtWarmEntry {
     int K;
     int w_row_off;
 };
-inline void ds41_prefill_prewarm_cublaslt(
+inline cudaError_t ds41_prefill_prewarm_cublaslt(
     const PrefillCublasLtWarmEntry*, size_t,
     const uint8_t*, const uint8_t*, void*,
     const __nv_bfloat16*, const __nv_bfloat16*, int, int, int, cudaStream_t
-) {}
+) {
+    return cudaSuccess;
+}
 inline bool ds41_prefill_try_cublaslt_mxfp8(
     const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*,
-    void*, bool, int, int, int, int, cudaStream_t
+    void*, bool, int, int, int, int, cudaStream_t,
+    bool* fatal_out = nullptr, cudaError_t* fatal_err_out = nullptr, bool = true
 ) {
+    if (fatal_out) *fatal_out = false;
+    if (fatal_err_out) *fatal_err_out = cudaSuccess;
     return false;
 }
 inline bool ds41_prefill_try_cublaslt_bf16(
-    const __nv_bfloat16*, const __nv_bfloat16*, void*, bool, int, int, int, float, cudaStream_t
+    const __nv_bfloat16*, const __nv_bfloat16*, void*, bool, int, int, int, float, cudaStream_t,
+    bool* fatal_out = nullptr, bool = true
 ) {
+    if (fatal_out) *fatal_out = false;
     return false;
 }
 inline void ds41_prefill_cublaslt_clear_stream(cudaStream_t) {}

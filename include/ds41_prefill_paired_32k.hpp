@@ -22,6 +22,7 @@
 
 #include "ds41_config.h"
 #include "ds41_prefill_pingpong.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -49,13 +50,14 @@ inline constexpr int32_t  kMaxPairedTokens          = 2 * kFullChunkTokens;     
 inline constexpr int32_t  kEngramHeadsPerLayer      = 24; // Exact DS-4.1 kEngramRowsPerLayer (3 n-grams x 8 heads)
 inline constexpr uint64_t kHardMinFreeRamMiB        = 3072ULL; // Hard free RAM floor: >= 3,072 MiB/rank
 inline constexpr uint64_t kMaxExtraScratchBudgetMiB = 200ULL;  // Hard upper bound on steady extra scratch per rank
-inline constexpr uint64_t kStartupProtoTag          = 0x5033324B00000002ULL; // "P32K" v2 (streamed 2x16K Engram)
+inline constexpr uint64_t kStartupProtoTag          = 0x5033324B00000003ULL; // "P32K" v3 (FNV-1a vote + agreed decoupled W2 TX plan)
 inline constexpr uint64_t kBootAgreeTag             = 0x5033324B424F4F54ULL; // "P32KBOOT" (never 0)
 inline constexpr uint64_t kStepAgreeSeed            = 0x5033324B53544550ULL; // "P32KSTEP" (never 0)
 
-inline bool parse_paired_32k_env(const char* raw) noexcept {
-    if (!raw || raw[0] == '\0') return false;
-    return raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y';
+inline constexpr bool kDefaultPaired32k = true;
+
+inline constexpr bool parse_paired_32k_env(const char* raw, bool default_val = kDefaultPaired32k) noexcept {
+    return ds41::parse_bool_with_default(raw, default_val);
 }
 
 inline bool env_paired_32k_enabled() noexcept {
@@ -65,9 +67,39 @@ inline bool env_paired_32k_enabled() noexcept {
 // Independent paired-path kill switch for FlashOverlap Decoupled W2 TX inside
 // paired 32K (defaults ON when DS41_W2_DECOUPLED_TX != 0; set =0 to force coupled W2 in 28b).
 inline bool env_paired_32k_w2_decoupled_tx_allowed() noexcept {
-    const char* v = std::getenv("DS41_P32K_W2_DECOUPLED_TX");
-    if (!v || v[0] == '\0') return true;
-    return std::atoi(v) != 0;
+    return ds41::parse_bool_with_default(std::getenv("DS41_P32K_W2_DECOUPLED_TX"), true);
+}
+
+// Part A: Unblocked Cross-Chunk Mode-2 W2 inside Paired 32K (default ON = 1, set =0 to roll back).
+// Eliminates the 20 per-layer C0->C1 Mode-2 RoCE drains by giving C0 and C1 disjoint
+// quarter-packed local-Q slices inside d_sub_out_ (0 extra VRAM!) and running C0+C1
+// as one continuous decoupled TX transaction when both chunks are decoupled-eligible.
+inline constexpr bool kDefaultPaired32kUnblockedC1 = true;
+
+inline constexpr bool parse_unblocked_c1_env(
+    const char* raw, bool default_val = kDefaultPaired32kUnblockedC1
+) noexcept {
+    return ds41::parse_bool_with_default(raw, default_val);
+}
+
+inline bool env_paired_32k_unblocked_c1() noexcept {
+    return parse_unblocked_c1_env(std::getenv("DS41_PREFILL_28B_UNBLOCKED_C1"));
+}
+
+// Startup agreement digest fold for DS41_PREFILL_28B_UNBLOCKED_C1.
+// Always produces distinct digests for unblocked_c1=false vs unblocked_c1=true so
+// mismatched ranks fail closed at startup.
+inline constexpr uint64_t mix_28b_unblocked_c1_startup_digest(
+    uint64_t h,
+    bool unblocked_c1
+) noexcept {
+    if (!unblocked_c1) return h;
+    constexpr uint64_t kTag = (0x50323842ULL << 32) | 1ULL; // "P28B" | unblocked_c1
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h ^= (kTag >> (i * 8u)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 // ============================================================================
@@ -224,9 +256,14 @@ enum class L20Disposition : uint8_t {
 };
 
 struct Paired32kDiag {
-    uint64_t       paired_invocations   = 0; // Calls that actually executed the paired L0..L19 encoder
-    uint64_t       joint_w1w3_passes    = 0; // Joint 32K W1/W3 layers executed (20 per pair)
-    uint64_t       fallback_invocations = 0; // Calls to forward_tokens_paired_32k that fell back to stock 16K
+    uint64_t       paired_invocations    = 0; // Calls that actually executed the paired L0..L19 encoder
+    uint64_t       joint_w1w3_passes     = 0; // Joint 32K W1/W3 layers executed (20 per pair)
+    uint64_t       fallback_invocations  = 0; // Calls to forward_tokens_paired_32k that fell back to stock 16K
+    uint64_t       unblocked_c1_layers   = 0; // Encoder layers that ran C0->C1 without Mode-2 drain
+    uint64_t       decoupled_tx_bands_c0    = 0; // Decoupled W2 TX bands executed for Chunk 0 inside L0..L19
+    uint64_t       decoupled_tx_bands_c1    = 0; // Decoupled W2 TX bands executed for Chunk 1 inside L0..L19
+    uint64_t       decoupled_early_rx_waits = 0; // Mode-1 pre-W2 RX reuse fences across ring-slot wraparound
+    uint64_t       decoupled_late_rx_waits  = 0; // Mode-2 post-W2/pre-signal RX reuse fences across wraparound
     W2Variant      last_w2_variant_c0   = W2Variant::kNone;
     W2Variant      last_w2_variant_c1   = W2Variant::kNone;
     L20Disposition last_l20_disp        = L20Disposition::kNone;
@@ -261,6 +298,7 @@ struct Paired32kPlanInput {
     bool    cdfp16_enabled        = false;
     bool    mode4_allowed         = true; // false if user forced SingleBatch / Mode 1 / Mode 2
     bool    batch_prefill_multi   = false;
+    bool    other_prefill_queued  = false; // true when another prefill request is waiting in the queue
 };
 
 struct Paired32kPlan {
@@ -280,6 +318,7 @@ inline Paired32kPlan plan_paired_32k(const Paired32kPlanInput& in) noexcept {
     if (!in.sp_prefill_enabled)    { out.reject_reason = "sp_prefill_off"; return out; }
     if (in.max_prefill_chunk != kFullChunkTokens) { out.reject_reason = "chunk_not_16k"; return out; }
     if (in.resident_decoders != 0) { out.reject_reason = "decoders_active"; return out; }
+    if (in.other_prefill_queued)   { out.reject_reason = "prefill_queue_nonempty"; return out; }
     if (in.slice_active)           { out.reject_reason = "slice_active"; return out; }
     if (in.batch_prefill_multi)    { out.reject_reason = "batched_multi_req"; return out; }
     if (in.is_resume_first_chunk)  { out.reject_reason = "resume_first_chunk"; return out; }
@@ -503,6 +542,60 @@ inline constexpr bool validate_lookahead_hdr(
 // 7. Cluster Step Agreement Digest (All 4 Ranks Must Agree on Exact Geometry)
 // ============================================================================
 
+// Disjoint quarter-packed local-Q row-slice layout inside d_sub_out_ for
+// Direct-MR W2 across A1, B1, A2, B2 (0 extra VRAM!).
+// Each half writes at most q_rows * H floats, so all 4 halves combined use
+// (ma1_sp + mb1_sp + ma2_sp + mb2_sp) * H <= 8192 * H floats (<= 160 MiB < 320 MiB).
+struct Paired32kLocalQLayout {
+    bool   valid      = false;
+    size_t a1_row_off = 0u;
+    size_t b1_row_off = 0u;
+    size_t a2_row_off = 0u;
+    size_t b2_row_off = 0u;
+    size_t total_rows = 0u;
+};
+
+inline constexpr Paired32kLocalQLayout plan_disjoint_local_q_layout(
+    int32_t ma1, int32_t mb1, int32_t ma2, int32_t mb2, int32_t max_sub_out_rows
+) noexcept {
+    Paired32kLocalQLayout out{};
+    if (ma1 <= 0 || mb1 <= 0 || ma2 <= 0 || mb2 <= 0 || max_sub_out_rows <= 0) return out;
+    const size_t s_a1 = static_cast<size_t>((ma1 + 3) / 4);
+    const size_t s_b1 = static_cast<size_t>((mb1 + 3) / 4);
+    const size_t s_a2 = static_cast<size_t>((ma2 + 3) / 4);
+    const size_t s_b2 = static_cast<size_t>((mb2 + 3) / 4);
+    const size_t tot  = s_a1 + s_b1 + s_a2 + s_b2;
+    if (tot > static_cast<size_t>(max_sub_out_rows)) return out;
+    out.valid      = true;
+    out.a1_row_off = 0u;
+    out.b1_row_off = s_a1;
+    out.a2_row_off = s_a1 + s_b1;
+    out.b2_row_off = s_a1 + s_b1 + s_a2;
+    out.total_rows = tot;
+    return out;
+}
+
+inline constexpr bool chunk_dmr_eligible(bool wire_a_valid, bool wire_b_valid) noexcept {
+    return wire_a_valid && wire_b_valid;
+}
+
+// Quarter-packed disjoint local-Q offsets in d_sub_out_ are ONLY enabled when every W2 half
+// across both chunks uses Direct-MR (never Staged RS, which writes full-chunk mb.sub_out_f32).
+inline constexpr bool can_use_disjoint_local_q(
+    bool unblocked_c1_req, bool layout_valid, bool c0_dmr_ok, bool c1_dmr_ok
+) noexcept {
+    return unblocked_c1_req && layout_valid && c0_dmr_ok && c1_dmr_ok;
+}
+
+struct Paired32kChunkTransportPlan {
+    bool     resw2            = false;
+    bool     use_decoupled_tx = false;
+    int      decoupled_mode   = 0;
+    uint32_t ring_slots       = 0u;
+    ds41::prefill_p16b::W2DirectMrBandPlan wire_a{};
+    ds41::prefill_p16b::W2DirectMrBandPlan wire_b{};
+};
+
 inline constexpr uint64_t pack_w2_half_transport(
     bool dmr_valid, int32_t num_bands, int32_t q_rows, uint32_t pad_mask, bool resw2
 ) noexcept {
@@ -513,21 +606,28 @@ inline constexpr uint64_t pack_w2_half_transport(
            (static_cast<uint64_t>(static_cast<uint32_t>(q_rows)) << 32);
 }
 
+inline constexpr uint64_t fold_u64_fnv1a(uint64_t h, uint64_t v) noexcept {
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h ^= (v >> (i * 8u)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 inline constexpr uint64_t step_agreement_tag(
     int32_t ma1, int32_t mb1, int32_t ma2, int32_t mb2,
     uint64_t w2_agree1, uint64_t w2_agree2,
-    uint64_t w2_fallback1 = 0ULL, uint64_t w2_fallback2 = 0ULL
+    uint64_t w2_fallback1 = 0ULL, uint64_t w2_fallback2 = 0ULL,
+    uint64_t extra_agree = 0ULL
 ) noexcept {
-    uint64_t h = kStepAgreeSeed;
-    auto mix = [&](uint64_t v) noexcept {
-        h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-    };
-    mix((static_cast<uint64_t>(static_cast<uint32_t>(ma1)) << 32) | static_cast<uint32_t>(mb1));
-    mix((static_cast<uint64_t>(static_cast<uint32_t>(ma2)) << 32) | static_cast<uint32_t>(mb2));
-    mix(w2_agree1);
-    mix(w2_agree2);
-    mix(w2_fallback1);
-    mix(w2_fallback2);
+    uint64_t h = fold_u64_fnv1a(14695981039346656037ULL, kStepAgreeSeed);
+    h = fold_u64_fnv1a(h, (static_cast<uint64_t>(static_cast<uint32_t>(ma1)) << 32) | static_cast<uint32_t>(mb1));
+    h = fold_u64_fnv1a(h, (static_cast<uint64_t>(static_cast<uint32_t>(ma2)) << 32) | static_cast<uint32_t>(mb2));
+    h = fold_u64_fnv1a(h, w2_agree1);
+    h = fold_u64_fnv1a(h, w2_agree2);
+    h = fold_u64_fnv1a(h, w2_fallback1);
+    h = fold_u64_fnv1a(h, w2_fallback2);
+    h = fold_u64_fnv1a(h, extra_agree);
     return h == 0ULL ? 1ULL : h;
 }
 

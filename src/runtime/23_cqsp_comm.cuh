@@ -95,11 +95,11 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
 // Stage the whole range locally before entering its first weight collective.
 // A rank-local OOM must never strand peers in the middle of an AllGather.
 // Publish views only after every rank has completed the same ordered batch.
-template<class Layers, class Vote, class Gather>
+template<class Layers, class Vote, class Gather, class OnSyncLost>
 static bool gather_cqsp64_range(
     const Ds41ModelWeights& weights, int begin, int end, Layers& layers,
-    std::vector<void*>& owned, cudaStream_t stream, const Tp4CommHooks& comm, Vote vote_fn, Gather gather,
-    std::string* err_out, bool* fatal_out
+    std::vector<void*>& owned, cudaStream_t stream, const Tp4CommHooks& comm, Vote vote, Gather gather,
+    std::string* err_out, OnSyncLost&& on_sync_lost, bool* fatal_out = nullptr
 ) {
     if (fatal_out) *fatal_out = false;
     struct Shard {
@@ -110,7 +110,13 @@ static bool gather_cqsp64_range(
     std::array<Shard, 5 * kNumEncoderLayers> batch{};
     static_assert(prefill_cqsp64::kDecCqsp64NumLayers <= kNumEncoderLayers);
     size_t count = 0;
-    auto rollback = [&]() {
+    auto rollback = [&](bool sync_ok) noexcept {
+        if (!sync_ok) {
+            // Unresolved GPU synchronization: publish quarantine immediately via non-throwing hook
+            // BEFORE any diagnostic string construction rather than calling cudaFree!
+            on_sync_lost();
+            return;
+        }
         for (size_t i = 0; i < count; ++i) cudaFree(batch[i].full);
     };
     cudaError_t status = cudaSuccess;
@@ -142,38 +148,49 @@ static bool gather_cqsp64_range(
     const bool oom = status == cudaErrorMemoryAllocation;
     if (oom) (void)cudaGetLastError();
     const auto sync = cudaStreamSynchronize(stream);
-    const auto stage_vote = vote_fn((status == cudaSuccess || oom) && sync == cudaSuccess);
-    if (!stage_vote.transport_ok || !stage_vote.accepted) {
-        rollback();
+    const bool stage_sync_ok = (sync == cudaSuccess);
+    if (!stage_sync_ok) on_sync_lost();
+    bool stage_all_ok = false;
+    const bool stage_vote_ok = vote((status == cudaSuccess || oom) && stage_sync_ok, &stage_all_ok);
+    if (!stage_vote_ok || !stage_all_ok) {
+        rollback(stage_sync_ok);
         if (fatal_out) *fatal_out = true;
         if (err_out) *err_out = "CQSP-64 local staging failed";
         return false;
     }
-    const auto oom_vote = vote_fn(!oom);
-    if (!oom_vote.transport_ok) {
-        rollback();
+    // Separate collective transport failure (terminal!) from genuine coordinated OOM (optional fallback).
+    bool oom_all_ok = false;
+    const bool oom_vote_ok = vote(!oom, &oom_all_ok);
+    if (!oom_vote_ok) {
+        rollback(true);
         if (fatal_out) *fatal_out = true;
         if (err_out) *err_out = "CQSP-64 OOM agreement transport failed";
         return false;
     }
-    if (!oom_vote.accepted) {
-        rollback();
-        return false; // Optional replication, retain all existing unsharded views.
+    if (!oom_all_ok) {
+        rollback(true);
+        return false; // Coordinated optional OOM fallback: retain all existing unsharded views.
     }
+    // Run every shard gather allocation-free (no err_out construction inside gather callback!) so
+    // any intermediate gather/sync failure ALWAYS fences, rolls back/quarantines, and sets fatal_out
+    // BEFORE diagnostic string allocation!
     for (size_t i = 0; i < count; ++i) {
         const auto& shard = batch[i];
         if (!gather(shard.local, shard.full, shard.bytes)) {
-            rollback();
+            const bool post_fail_sync_ok = (cudaStreamSynchronize(stream) == cudaSuccess);
+            rollback(post_fail_sync_ok);
             if (fatal_out) *fatal_out = true;
-            if (err_out && err_out->empty()) *err_out = "CQSP-64 weight AllGather failed";
+            if (err_out) *err_out = "CQSP-64 TP4 SP allgather_bytes failed";
             return false;
         }
     }
     const bool synced = cudaStreamSynchronize(stream) == cudaSuccess;
+    if (!synced) on_sync_lost();
     const bool healthy = !comm.check_fault || comm.check_fault();
-    const auto done_vote = vote_fn(synced && healthy);
-    if (!done_vote.transport_ok || !done_vote.accepted) {
-        rollback();
+    bool gather_all_ok = false;
+    const bool gather_vote_ok = vote(synced && healthy, &gather_all_ok);
+    if (!gather_vote_ok || !gather_all_ok) {
+        rollback(synced);
         if (fatal_out) *fatal_out = true;
         if (err_out) *err_out = "CQSP-64 gather synchronization or transport failed";
         return false;
@@ -206,21 +223,31 @@ bool Ds41Tp4Runtime::ensure_enc_cqsp64_sharded_gathered(std::string* err_out, bo
         return enc_cqsp64_enabled_;
     }
 
-    const uint64_t avail_mib = cluster_min_host_mem_available_mib();
+    bool ram_transport_ok = true;
+    const uint64_t avail_mib = cluster_min_host_mem_available_mib(&ram_transport_ok);
+    if (!ram_transport_ok) {
+        if (fatal_out) *fatal_out = true;
+        if (err_out) *err_out = "CQSP-64 encoder RAM budget collective failed";
+        return enc_cqsp64_enabled_;
+    }
     const auto budget = ds41::prefill_cqsp64::compute_enc_cqsp64_budget(
         enc_cqsp64_num_sharded_, avail_mib, min_free_ram_mib_);
     if (!budget.fits_ram_floor) {
         return enc_cqsp64_enabled_; // Fail-closed fallback: honor configured RAM floor!
     }
+    bool fatal = false;
     if (gather_cqsp64_range(
             *weights_, 0, kNumEncoderLayers,
             enc_cqsp64_layers_, enc_cqsp64_owned_allocs_, stream_, comm_,
-            [&](bool ok) { return cluster_vote_ranks(ok, 1ULL); },
-            [&](const void* local, void* full, size_t bytes) {
-                return run_sp_allgather_bytes(local, full, bytes, stream_, err_out);
-            }, err_out, fatal_out)) {
+            [&](bool ok, bool* all_ok) noexcept { return vote_all_ranks(ok, all_ok); },
+            [&](const void* local, void* full, size_t bytes) noexcept {
+                return run_sp_allgather_bytes(local, full, bytes, stream_, nullptr);
+            }, err_out,
+            [&]() noexcept { mark_teardown_quarantined(); },
+            &fatal)) {
         enc_cqsp64_enabled_ = true;
     }
+    if (fatal_out) *fatal_out = fatal;
     return enc_cqsp64_enabled_;
 }
 
@@ -233,21 +260,31 @@ bool Ds41Tp4Runtime::ensure_dec_cqsp64_sharded_gathered(std::string* err_out, bo
         return dec_cqsp64_enabled_;
     }
 
-    const uint64_t avail_mib = cluster_min_host_mem_available_mib();
+    bool ram_transport_ok = true;
+    const uint64_t avail_mib = cluster_min_host_mem_available_mib(&ram_transport_ok);
+    if (!ram_transport_ok) {
+        if (fatal_out) *fatal_out = true;
+        if (err_out) *err_out = "CQSP-64 decoder RAM budget collective failed";
+        return dec_cqsp64_enabled_;
+    }
     const auto budget = ds41::prefill_cqsp64::compute_dec_cqsp64_budget(
         dec_cqsp64_num_sharded_, avail_mib, min_free_ram_mib_);
     if (!budget.fits_ram_floor) {
         return dec_cqsp64_enabled_; // Fail-closed fallback: honor configured RAM floor without touching L0..L19!
     }
+    bool fatal = false;
     if (gather_cqsp64_range(
             *weights_, prefill_cqsp64::kDecCqsp64StartLayer, prefill_cqsp64::kDecCqsp64EndLayer,
             enc_cqsp64_layers_, enc_cqsp64_owned_allocs_, stream_, comm_,
-            [&](bool ok) { return cluster_vote_ranks(ok, 1ULL); },
-            [&](const void* local, void* full, size_t bytes) {
-                return run_sp_allgather_bytes(local, full, bytes, stream_, err_out);
-            }, err_out, fatal_out)) {
+            [&](bool ok, bool* all_ok) noexcept { return vote_all_ranks(ok, all_ok); },
+            [&](const void* local, void* full, size_t bytes) noexcept {
+                return run_sp_allgather_bytes(local, full, bytes, stream_, nullptr);
+            }, err_out,
+            [&]() noexcept { mark_teardown_quarantined(); },
+            &fatal)) {
         dec_cqsp64_enabled_ = true;
     }
+    if (fatal_out) *fatal_out = fatal;
     return dec_cqsp64_enabled_;
 }
 
@@ -291,6 +328,9 @@ bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
         if (err_out) *err_out = "SP ReduceScatter requires comm_.reducescatter_f32_to_bf16";
         return false;
     }
+    if (!check_cuda(cudaPeekAtLastError(), "pre-reducescatter pending CUDA error", err_out)) {
+        return false;
+    }
     const auto t0 = op_prof_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint32_t seq = comm_seq_++;
     if (!comm_.reducescatter_f32_to_bf16(d_in, reinterpret_cast<uint16_t*>(d_out_bf16), total_elems, stream, seq)) {
@@ -313,6 +353,9 @@ bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     if (quarter_bytes == 0u) return true;
     if (!comm_.allgather_bytes) {
         if (err_out) *err_out = "SP AllGather requires comm_.allgather_bytes";
+        return false;
+    }
+    if (!check_cuda(cudaPeekAtLastError(), "pre-allgather pending CUDA error", err_out)) {
         return false;
     }
     const auto t0 = op_prof_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -339,6 +382,9 @@ bool Ds41Tp4Runtime::run_sp_alltoall_bytes(
         if (err_out) *err_out = "SP All-to-All requires comm_.alltoall_bytes";
         return false;
     }
+    if (!check_cuda(cudaPeekAtLastError(), "pre-alltoall pending CUDA error", err_out)) {
+        return false;
+    }
     const auto t0 = op_prof_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint32_t seq = comm_seq_++;
     if (!comm_.alltoall_bytes(d_in_4q, d_out_4q, quarter_bytes, stream, seq)) {
@@ -363,6 +409,9 @@ bool Ds41Tp4Runtime::run_sp_strided_idx_q_a2a(
     std::string* err_out
 ) {
     if (m_sp <= 0) return true;
+    if (!check_cuda(cudaPeekAtLastError(), "pre-strided-idx-q-a2a pending CUDA error", err_out)) {
+        return false;
+    }
     const int q_rows = m_sp >> 2;
     const size_t q_a2a_qbytes = static_cast<size_t>(q_rows) * kP15qIdxQRowBytes;
     const bool aliasing = (d_iq_in == d_iq_out) || (d_iw_in == d_iw_out);
@@ -433,6 +482,9 @@ bool Ds41Tp4Runtime::run_sp_strided_idx_topk_a2a(
     std::string* err_out
 ) {
     if (m_sp <= 0) return true;
+    if (!check_cuda(cudaPeekAtLastError(), "pre-strided-idx-topk-a2a pending CUDA error", err_out)) {
+        return false;
+    }
     const int q_rows = m_sp >> 2;
     const size_t tk_a2a_qbytes = static_cast<size_t>(q_rows) * kP15qIdxTopkRowBytes;
     const bool aliasing = (d_topk_in == d_topk_out) || (d_topk_n_in == d_topk_n_out);
@@ -577,11 +629,12 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
         cws.d_r_hi    = d_csa2_r_hi_;
         cws.max_pages = csa2_cert_max_pages_;
         cws.d_stats   = nullptr;
-        (void)ds41::csa2_prune::launch_prefill_indexer_mxf4_csa2_pruned(
+        const cudaError_t st = ds41::csa2_prune::launch_prefill_indexer_mxf4_csa2_pruned(
             iq_pk, d_iw, d_slot_ids, d_positions,
             kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws,
             d_topk, d_topk_n, d_cblk, d_ccnt,
             m_q, slot_id, max_c_len, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream);
+        if (st != cudaSuccess) ds41_record_cublaslt_fatal(st);
         return;
     }
     if (max_c_len <= 65536) {
@@ -648,15 +701,21 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
         const int n_local = kEngramKvOutDim / 4; // 6400 (6400 % 32 == 0!)
         const int row_off = weights_->rank() * n_local;
         if (d_unique_src != nullptr) {
-            launch_linear_fp8_prequant(
-                d_act_fp8_, d_act_scale_, wkv, d_sharded_ag_tx_, true,
-                M, n_local, kEngramFlatDim, row_off, 0, stream_,
-                1, 0, 0, 0, 0, 0, nullptr, nullptr, false, /*force_prefill_kernels=*/true);
+            if (!check_cuda(launch_linear_fp8_prequant(
+                                d_act_fp8_, d_act_scale_, wkv, d_sharded_ag_tx_, true,
+                                M, n_local, kEngramFlatDim, row_off, 0, stream_,
+                                1, 0, 0, 0, 0, 0, nullptr, nullptr, false, /*force_prefill_kernels=*/true),
+                            "engram_wkv sharded prequant", err_out)) {
+                return false;
+            }
         } else {
-            launch_linear_fp8(
-                d_rows_src, d_act_fp8_, d_act_scale_,
-                wkv, d_sharded_ag_tx_, true,
-                M, n_local, kEngramFlatDim, row_off, 0, stream_);
+            if (!check_cuda(launch_linear_fp8(
+                                d_rows_src, d_act_fp8_, d_act_scale_,
+                                wkv, d_sharded_ag_tx_, true,
+                                M, n_local, kEngramFlatDim, row_off, 0, stream_),
+                            "engram_wkv sharded", err_out)) {
+                return false;
+            }
         }
         const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(n_local);
         if (M == 1) {
@@ -674,15 +733,21 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
         return true;
     }
     if (d_unique_src != nullptr) {
-        launch_linear_fp8_prequant(
-            d_act_fp8_, d_act_scale_, wkv, d_engram_kv_, true,
-            M, kEngramKvOutDim, kEngramFlatDim, 0, 0, stream_,
-            1, 0, 0, 0, 0, 0, nullptr, nullptr, false, /*force_prefill_kernels=*/true);
+        if (!check_cuda(launch_linear_fp8_prequant(
+                            d_act_fp8_, d_act_scale_, wkv, d_engram_kv_, true,
+                            M, kEngramKvOutDim, kEngramFlatDim, 0, 0, stream_,
+                            1, 0, 0, 0, 0, 0, nullptr, nullptr, false, /*force_prefill_kernels=*/true),
+                        "engram_wkv prequant", err_out)) {
+            return false;
+        }
     } else {
-        launch_linear_fp8(
-            d_rows_src, d_act_fp8_, d_act_scale_,
-            wkv, d_engram_kv_, true,
-            M, kEngramKvOutDim, kEngramFlatDim, 0, 0, stream_);
+        if (!check_cuda(launch_linear_fp8(
+                            d_rows_src, d_act_fp8_, d_act_scale_,
+                            wkv, d_engram_kv_, true,
+                            M, kEngramKvOutDim, kEngramFlatDim, 0, 0, stream_),
+                        "engram_wkv", err_out)) {
+            return false;
+        }
     }
     return true;
 }

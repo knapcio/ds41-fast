@@ -414,6 +414,58 @@ DS41_BV_HD MergedLogSumExpTok merge_logsumexp_shards(
     return out;
 }
 
+// Shifted exact log-probability merge for full-vocabulary prompt_logprobs: computes
+// `(tok_logit * inv_temp - m) - log(s)` instead of `tok_logit * inv_temp - (m + log(s))`
+// so extreme finite logits (e.g. 1e20f) never suffer FP64 catastrophic cancellation.
+// Leaves `merge_logsumexp_shards` bitwise unchanged for existing 0-ULP speculative verification.
+DS41_BV_HD MergedLogSumExpTok merge_logsumexp_shards_exact_shifted(
+    const ShardLogSumExpTok* shards,
+    int world_size,
+    double inv_temp
+) noexcept {
+    MergedLogSumExpTok out{};
+    if (!shards || world_size <= 0 || !bv_isfinite(inv_temp) || inv_temp <= 0.0) {
+        return out;
+    }
+    double m = -1e300;
+    double s = 0.0;
+    if (world_size == 4) {
+        merge_logsumexp4(
+            shards[0].max_x, shards[0].sum_exp,
+            shards[1].max_x, shards[1].sum_exp,
+            shards[2].max_x, shards[2].sum_exp,
+            shards[3].max_x, shards[3].sum_exp,
+            m, s);
+    } else {
+        for (int r = 0; r < world_size; ++r) {
+            merge_logsumexp2(m, s, shards[r].max_x, shards[r].sum_exp, m, s);
+        }
+    }
+    if (!(s > 0.0) || !bv_isfinite(m) || !bv_isfinite(s)) {
+        return out;
+    }
+    const double log_s = bv_log(s);
+    out.log_z = m + log_s;
+    out.valid = bv_isfinite(log_s) && bv_isfinite(out.log_z);
+
+    double tok_logit = bv_neg_inf();
+    bool found = false;
+    for (int r = 0; r < world_size; ++r) {
+        if (shards[r].tok_found != 0) {
+            tok_logit = shards[r].tok_logit;
+            found = true;
+            break;
+        }
+    }
+    if (found && bv_isfinite(tok_logit) && out.valid) {
+        const double scaled_tok = tok_logit * inv_temp;
+        out.log_prob_tok = (scaled_tok - m) - log_s;
+    } else {
+        out.log_prob_tok = bv_neg_inf();
+    }
+    return out;
+}
+
 // Canonical merge of per-rank ShardResidualCand across ranks 0..world_size-1.
 // Pairwise sum for `S` (0-ULP rank-invariant), canonical (score desc, token_id asc) argmax!
 DS41_BV_HD void merge_residual_shards(

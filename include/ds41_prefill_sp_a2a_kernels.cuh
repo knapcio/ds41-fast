@@ -442,7 +442,7 @@ inline cudaError_t launch_p15k_wo_a_quant_sp_a2a(
         M, M_pad, N_per_grp, K_per_grp,
         a_row_stride, a_group_off, w_row_off, w_group_row_stride,
         c4_q_off, M_sp_stride);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 
@@ -720,7 +720,7 @@ inline cudaError_t launch_p15k_wo_b_sp_a2a_64x128_reg(
         rt_p15k_wo_b_sp_a2a_64x128_reg_kernel<16><<<grid, 256, 0, stream>>>(
             a2a_rx, W_fp8, W_scale, out_bf16, M_sp, M_sp_stride, H);
     }
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 // ============================================================================
@@ -981,7 +981,7 @@ inline cudaError_t launch_p15k_wo_b_sp_a2a_64x128_k128(
         rt_p15k_wo_b_sp_a2a_64x128_k128_kernel<16><<<grid, 256, 0, stream>>>(
             a2a_rx, W_fp8, W_scale, out_bf16, M_sp, M_sp_stride, H);
     }
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 
@@ -1490,7 +1490,7 @@ inline cudaError_t launch_p15k_csa2_flash_attn_opt(
         O_local, O_fp8_out, O_sc_out, softmax_scale,
         M, H_local, head_base_global, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
         inline_win_p0, comp_topk_phys);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 // ============================================================================
@@ -1707,7 +1707,7 @@ inline cudaError_t launch_p15k_kv_win_norm_rope_qkv_ag_pack(
     if (M_sp <= 0) return cudaSuccess;
     rt_p15k_kv_win_norm_rope_qkv_ag_pack_kernel<<<M_sp, 256, 0, stream>>>(
         kv_sp, w, w_dtype, positions, freqs32, qr_fp8_sp, qr_sc_sp, packed_q, M_sp, eps);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 inline cudaError_t launch_p15k_sp_unpack_qkv_ag_mxfp8(
@@ -1718,7 +1718,7 @@ inline cudaError_t launch_p15k_sp_unpack_qkv_ag_mxfp8(
     if (M <= 0) return cudaSuccess;
     rt_p15k_sp_unpack_qkv_ag_mxfp8_kernel<<<M, 128, 0, stream>>>(
         packed_all, qr_fp8_full, qr_sc_full, kv_full, M, M_sp_stride, self_rank);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 // Pass 16H: Cyclic-4 MXFP8 QKV AllGather Unpack (1,856 B/row vs 2,352 B/row -> -21.1% wire + 0-ULP exact!)
@@ -1786,7 +1786,7 @@ inline cudaError_t launch_p15k_c4_unpack_qkv_ag_mxfp8(
     if (M_win <= 0) return cudaSuccess;
     rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel<<<M_win, 128, 0, stream>>>(
         packed_all, qr_fp8_q, qr_sc_q, kv_full, trim_off, M_win, delta_q, M_sp_stride);
-    return cudaGetLastError();
+    return cudaPeekAtLastError();
 }
 
 } // namespace ds41::prefill_p15k

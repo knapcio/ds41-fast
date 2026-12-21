@@ -499,7 +499,13 @@ int main() {
         static_assert(p_ring4_800.requested && p_ring4_800.enable && !p_ring4_800.forced_off_for_oversleep);
         constexpr HostWakePolicy p_ring4_700 = resolve_host_wake_policy(0, true, nullptr);
         static_assert(p_ring4_700.requested && p_ring4_700.enable && !p_ring4_700.forced_off_for_oversleep);
-        // Non-"1" values disable host_wake consistently with prior env parsing.
+        // Standard boolean values ("true"/"yes"/"on" enable; "false"/"no"/"off"/"2" disable).
+        constexpr HostWakePolicy p_k4_true = resolve_host_wake_policy(904, false, "true");
+        static_assert(p_k4_true.requested && p_k4_true.enable && !p_k4_true.forced_off_for_oversleep);
+        constexpr HostWakePolicy p_ring4_true = resolve_host_wake_policy(904, true, "true");
+        static_assert(p_ring4_true.requested && !p_ring4_true.enable && p_ring4_true.forced_off_for_oversleep);
+        constexpr HostWakePolicy p_k4_false = resolve_host_wake_policy(904, false, "false");
+        static_assert(!p_k4_false.requested && !p_k4_false.enable && !p_k4_false.forced_off_for_oversleep);
         constexpr HostWakePolicy p_k4_bad = resolve_host_wake_policy(904, false, "2");
         static_assert(!p_k4_bad.requested && !p_k4_bad.enable && !p_k4_bad.forced_off_for_oversleep);
 

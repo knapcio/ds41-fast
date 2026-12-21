@@ -7,6 +7,7 @@
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_block_verify.hpp"
 #include "ds41_spec.hpp"
 
 #include <cmath>
@@ -326,11 +327,68 @@ static void test_sampling_contract_and_acceptance_metrics() {
     std::printf("[PASS] test_sampling_contract_and_acceptance_metrics (top_p/top_k guard + exact accepted_drafts verified)\n");
 }
 
+static void test_cache_salt_namespace_isolation() {
+    const uint64_t base_ns = 0x123456789abcdef0ULL;
+    const uint64_t salt_a = 1ULL;
+    const uint64_t salt_b = 2ULL;
+
+    ParkedSlotPrefixManager mgr(/*min_prefix_tokens=*/64);
+    mgr.set_cache_namespace_id(base_ns);
+
+    std::vector<int32_t> prompt(128);
+    for (int i = 0; i < 128; ++i) prompt[static_cast<size_t>(i)] = 1000 + i;
+
+    REQUIRE(mgr.park_slot_in_namespace(0, prompt, {{0, 128}}, base_ns, 0ULL));
+    REQUIRE(mgr.park_slot_in_namespace(1, prompt, {{0, 128}}, base_ns, salt_a));
+    // Same salt_a under a different base GLP namespace must also stay isolated!
+    REQUIRE(mgr.park_slot_in_namespace(2, prompt, {{0, 128}}, base_ns ^ 1ULL, salt_a));
+
+    // Default namespace hits slot 0 only
+    auto m_base = mgr.find_longest_match_in_namespace(prompt.data(), prompt.size(), base_ns, 0ULL);
+    REQUIRE(m_base.found && m_base.slot_id == 0 && m_base.hit_len == 128);
+    auto lcp_base = mgr.lcp_candidates_in_namespace(prompt.data(), prompt.size(), 64, base_ns, 0ULL);
+    REQUIRE(lcp_base.size() == 1u && lcp_base[0].slot_id == 0);
+
+    // Salt A under base_ns hits slot 1 only
+    auto m_a = mgr.find_longest_match_in_namespace(prompt.data(), prompt.size(), base_ns, salt_a);
+    REQUIRE(m_a.found && m_a.slot_id == 1 && m_a.hit_len == 128);
+    auto lcp_a = mgr.lcp_candidates_in_namespace(prompt.data(), prompt.size(), 64, base_ns, salt_a);
+    REQUIRE(lcp_a.size() == 1u && lcp_a[0].slot_id == 1);
+
+    // Salt B misses both checkpoint match AND LCP resume candidates
+    auto m_b = mgr.find_longest_match_in_namespace(prompt.data(), prompt.size(), base_ns, salt_b);
+    REQUIRE(!m_b.found);
+    auto lcp_b = mgr.lcp_candidates_in_namespace(prompt.data(), prompt.size(), 64, base_ns, salt_b);
+    REQUIRE(lcp_b.empty());
+
+    std::printf("[PASS] test_cache_salt_namespace_isolation (exact (base_ns, salt_id) ckpt + lcp_candidates verified)\n");
+}
+
+static void test_exact_shifted_logsumexp_extreme_logits() {
+    // All 129,280 logits equal to 1e20f across 4 shards (32,320 per shard):
+    // true log P = -log(129280) ~= -11.769736, NOT 0.0 from FP64 (m + log_s) cancellation!
+    ds41::bverify::ShardLogSumExpTok sh[4]{};
+    for (int r = 0; r < 4; ++r) {
+        sh[r].max_x = 1e20;
+        sh[r].sum_exp = 32320.0;
+        sh[r].tok_logit = (r == 2) ? 1e20 : 0.0;
+        sh[r].tok_found = (r == 2) ? 1 : 0;
+    }
+    const auto mq = ds41::bverify::merge_logsumexp_shards_exact_shifted(sh, 4, 1.0);
+    REQUIRE(mq.valid);
+    const double expected = -std::log(129280.0);
+    REQUIRE(std::isfinite(mq.log_prob_tok));
+    REQUIRE(std::fabs(mq.log_prob_tok - expected) < 1e-12);
+    std::printf("[PASS] test_exact_shifted_logsumexp_extreme_logits (1e20f -> %.6f exact)\n", mq.log_prob_tok);
+}
+
 int main() {
     test_copy_drafter_self_match_fix();
     test_adaptive_k_measured_curve_c1_to_c16();
     test_parked_slot_prefix_reuse();
     test_sampling_contract_and_acceptance_metrics();
+    test_cache_salt_namespace_isolation();
+    test_exact_shifted_logsumexp_extreme_logits();
     std::printf("ALL PASS 5C SPEC & PARK HOST TESTS PASSED!\n");
     return 0;
 }

@@ -40,8 +40,6 @@ DsparkMoeM3DispatchParams make_valid_params(int M = 5) {
     p.shared_replicated          = false;
     p.use_dense_fp4              = false;
     p.hybrid_scales_valid        = true;
-    p.z2b_shared_w2_active       = true;
-    p.allow_bypass_z2b_shared_w2 = true;
     p.gate_weight_bf16_valid     = true;
     p.gate_bias_valid            = true;
     p.shared_weights_valid       = true;
@@ -55,17 +53,24 @@ DsparkMoeM3DispatchParams make_valid_params(int M = 5) {
 }
 
 void test_env_parsing() {
-    assert(!parse_dspark_moe_m3_pdl_env(nullptr));
-    assert(!parse_dspark_moe_m3_pdl_env(""));
-    assert(!parse_dspark_moe_m3_pdl_env("0"));
-    assert(parse_dspark_moe_m3_pdl_env("1"));
-    assert(!parse_dspark_moe_m3_pdl_env("2"));
-    assert(!parse_dspark_moe_m3_pdl_env("01"));
-    assert(!parse_dspark_moe_m3_pdl_env("10"));
-    assert(!parse_dspark_moe_m3_pdl_env("1 "));
-    assert(!parse_dspark_moe_m3_pdl_env(" 1"));
-    assert(!parse_dspark_moe_m3_pdl_env("true"));
-    assert(!parse_dspark_moe_m3_pdl_env("-1"));
+    assert(!parse_dspark_moe_m3_pdl_env(nullptr, false));
+    assert(!parse_dspark_moe_m3_pdl_env("", false));
+    assert(parse_dspark_moe_m3_pdl_env(nullptr, true));
+    assert(parse_dspark_moe_m3_pdl_env("", true));
+    assert(!parse_dspark_moe_m3_pdl_env("0", true));
+    assert(!parse_dspark_moe_m3_pdl_env("false", true));
+    assert(!parse_dspark_moe_m3_pdl_env("no", true));
+    assert(!parse_dspark_moe_m3_pdl_env("off", true));
+    assert(parse_dspark_moe_m3_pdl_env("1", false));
+    assert(parse_dspark_moe_m3_pdl_env("true", false));
+    assert(parse_dspark_moe_m3_pdl_env("yes", false));
+    assert(parse_dspark_moe_m3_pdl_env("on", false));
+    assert(!parse_dspark_moe_m3_pdl_env("2", true));
+    assert(!parse_dspark_moe_m3_pdl_env("01", true));
+    assert(!parse_dspark_moe_m3_pdl_env("10", true));
+    assert(!parse_dspark_moe_m3_pdl_env("1 ", true));
+    assert(!parse_dspark_moe_m3_pdl_env(" 1", true));
+    assert(!parse_dspark_moe_m3_pdl_env("-1", true));
 }
 
 void test_ring_op_constants() {
@@ -114,12 +119,9 @@ void test_gate_tensor_validators() {
 }
 
 void test_dispatch_guards() {
-    // 1. All M in [1..8] accepted with and without Direct-MR and Z2B shared_w2 bypass.
+    // 1. All M in [1..8] accepted with and without Direct-MR.
     for (int m = 1; m <= 8; ++m) {
         auto p = make_valid_params(m);
-        assert(can_use_dspark_moe_m3_pdl(p));
-
-        p.z2b_shared_w2_active = false;
         assert(can_use_dspark_moe_m3_pdl(p));
 
         p.dmr_armed = true;
@@ -199,12 +201,6 @@ void test_dispatch_guards() {
     }
     {
         auto p = make_valid_params();
-        p.z2b_shared_w2_active = true;
-        p.allow_bypass_z2b_shared_w2 = false;
-        assert(!can_use_dspark_moe_m3_pdl(p));
-    }
-    {
-        auto p = make_valid_params();
         p.gate_weight_bf16_valid = false;
         assert(!can_use_dspark_moe_m3_pdl(p));
     }
@@ -263,7 +259,15 @@ void test_dispatch_guards() {
     assert(!gate_bias_dtype_supported(99u));
 }
 
-ds41::StartupAgreement make_base_agree(uint64_t proto_rev) {
+uint64_t fnv1a_fold_u64(uint64_t h, uint64_t v) noexcept {
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h ^= (v >> (i * 8u)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+ds41::StartupAgreement make_base_agree(uint64_t proto_rev, uint64_t m3_tag = 0ULL) {
     ds41::StartupAgreement a{};
     a.abi_version        = 1u;
     a.world_size         = 4u;
@@ -280,6 +284,8 @@ ds41::StartupAgreement make_base_agree(uint64_t proto_rev) {
     a.glp_digest_u64     = 0ULL;
     a.binary_digest_u64  = ds41::startup_runtime_config_digest_u64(
         true, true, true, 16, 0.0, true, true, true, 16384, true, 0, true, true, 7, 1, proto_rev);
+    // Match production StartupAgreement proto_fields FNV-1a folding in src/engine/14_c_api.cuh.
+    a.binary_digest_u64  = fnv1a_fold_u64(a.binary_digest_u64, m3_tag);
     a.engram_digest_u64  = 0xCAFEBABE12345678ULL;
     return a;
 }
@@ -452,16 +458,18 @@ void test_startup_agreement_parity() {
     const uint64_t geom_2l   = dspark_m3_layer_geometry_digest(3u, 0x3u, g_128);
     const uint64_t geom_bf16 = dspark_m3_layer_geometry_digest(3u, 0x7u, g_bf16);
 
-    // When off (DS41_DSPARK_MOE_M3_PDL=0), tag MUST be 0 so v0.8.0 digest is 100% frozen.
-    assert(ds41::dspark_moe_m3_pdl_startup_tag(false, 0u, 0u, 0ULL) == 0ULL);
-    assert(ds41::dspark_moe_m3_pdl_startup_tag(false, ctrl_full, 0x7u, geom_128) == 0ULL);
-
+    // Even when M3 is off (DS41_DSPARK_MOE_M3_PDL=0), frozen collective-affecting DSpark
+    // control flags are unconditionally folded so mixed P17F / C16_BLK / body_opt / etc.
+    // fail closed at StartupAgreement; mask and geometry are ignored when M3 is off.
     const uint64_t base_proto = ds41::kStartupProtocolRev;
-    const uint64_t off_proto  = base_proto ^ ds41::dspark_moe_m3_pdl_startup_tag(false, ctrl_full, 0x7u, geom_128);
-    assert(off_proto == base_proto);
+    const uint64_t tag_off    = ds41::dspark_moe_m3_pdl_startup_tag(false, ctrl_full, 0x7u, geom_128);
+    const uint64_t tag_off_alt_geom = ds41::dspark_moe_m3_pdl_startup_tag(false, ctrl_full, 0x0u, geom_hyb);
+    assert(tag_off != 0ULL);
+    assert(tag_off == tag_off_alt_geom);
 
     const uint64_t tag_on = ds41::dspark_moe_m3_pdl_startup_tag(true, ctrl_full, 0x7u, geom_128);
     assert(tag_on != 0ULL);
+    assert(tag_on != tag_off);
 
     // Test EVERY individual control flag independently (keeping mask & geometry constant!).
     const uint32_t single_ctrl_variants[] = {
@@ -475,16 +483,34 @@ void test_startup_agreement_parity() {
         pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  false, 0, true,  true,  true),  // fast_p17f
         pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  2, true,  true,  true),  // c16_blk=2
         pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  3, true,  true,  true),  // c16_blk=3
-        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  0, false, true,  true),  // tc_decode_gemv (R5 P1-4)
+        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  0, false, true,  true),  // tc_decode_gemv
         pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  0, true,  false, true),  // prefill_attn_opt
         pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  0, true,  true,  false), // batch_invariant_exact
+        pack_dspark_m3_control_flags(true,  true,  true,  false, false, true,  true,  true,  0, true,  true,  true,  false), // decode_fused
     };
-    const auto a_v080 = make_base_agree(base_proto);
-    const auto a_off  = make_base_agree(off_proto);
-    const auto a_on   = make_base_agree(base_proto ^ tag_on);
+    const auto a_off  = make_base_agree(base_proto, tag_off);
+    const auto a_on   = make_base_agree(base_proto, tag_on);
 
-    assert(ds41::startup_agreement_digest_u64(a_v080) == ds41::startup_agreement_digest_u64(a_off));
-    assert(ds41::startup_agreement_digest_u64(a_v080) != ds41::startup_agreement_digest_u64(a_on));
+    assert(ds41::startup_agreement_digest_u64(a_off) != ds41::startup_agreement_digest_u64(a_on));
+
+    // All 4 ranks agree on M3=0 with matching control flags -> PASS
+    {
+        ds41::StartupAgreement ranks[4] = {a_off, a_off, a_off, a_off};
+        std::string err;
+        assert(ds41::verify_cluster_agreement(ranks, 4, &err));
+        assert(err.empty());
+    }
+
+    // Even with M3=0, every control-flag divergence (including P17F and C16_BLK) must fail closed.
+    for (uint32_t bad_ctrl : single_ctrl_variants) {
+        const uint64_t bad_off_tag = ds41::dspark_moe_m3_pdl_startup_tag(false, bad_ctrl, 0x7u, geom_128);
+        assert(bad_off_tag != tag_off);
+        const auto a_bad_off = make_base_agree(base_proto, bad_off_tag);
+        ds41::StartupAgreement ranks[4] = {a_off, a_off, a_bad_off, a_off};
+        std::string err;
+        assert(!ds41::verify_cluster_agreement(ranks, 4, &err));
+        assert(err.find("binary_digest_u64") != std::string::npos);
+    }
 
     // All 4 ranks agree on M3=1 -> PASS
     {
@@ -506,7 +532,7 @@ void test_startup_agreement_parity() {
     for (uint32_t bad_ctrl : single_ctrl_variants) {
         const uint64_t bad_tag = ds41::dspark_moe_m3_pdl_startup_tag(true, bad_ctrl, 0x7u, geom_128);
         assert(bad_tag != tag_on);
-        const auto a_bad = make_base_agree(base_proto ^ bad_tag);
+        const auto a_bad = make_base_agree(base_proto, bad_tag);
         ds41::StartupAgreement ranks[4] = {a_on, a_bad, a_on, a_on};
         std::string err;
         assert(!ds41::verify_cluster_agreement(ranks, 4, &err));
@@ -515,7 +541,7 @@ void test_startup_agreement_parity() {
 
     // Two individually eligible layouts with identical eligible_layer_mask=0x7u
     // but different per-layer E_mtp (128 vs 64), different bound_layer_count (3 vs 4),
-    // OR different gate-bias precision (F32 vs BF16, R3 P1-2) MUST fail closed.
+    // OR different gate-bias precision (F32 vs BF16) MUST fail closed.
     const uint64_t geom_mismatch_tags[] = {
         ds41::dspark_moe_m3_pdl_startup_tag(true, ctrl_full, 0x7u, geom_hyb),
         ds41::dspark_moe_m3_pdl_startup_tag(true, ctrl_full, 0x7u, geom_mix),
@@ -525,21 +551,21 @@ void test_startup_agreement_parity() {
     };
     for (uint64_t bad_tag : geom_mismatch_tags) {
         assert(bad_tag != tag_on);
-        const auto a_bad = make_base_agree(base_proto ^ bad_tag);
+        const auto a_bad = make_base_agree(base_proto, bad_tag);
         ds41::StartupAgreement ranks[4] = {a_on, a_on, a_bad, a_on};
         std::string err;
         assert(!ds41::verify_cluster_agreement(ranks, 4, &err));
         assert(err.find("binary_digest_u64") != std::string::npos);
     }
 
-    // Fallback-path divergence with IDENTICAL INELIGIBLE masks (0x0u, R4 P1-4):
+    // Fallback-path divergence with IDENTICAL INELIGIBLE masks (0x0u):
     // differing gate_weight_dtype (BF16 vs F32), routed_inter_rank (576 vs 512),
     // shared_inter_dim, shared_replicated, or stock_fast_eligible MUST fail closed.
     const auto FbBase = make_layer(128u, 128u, 576u, 576u, ds41::pack::DTYPE_BF16, ds41::pack::DTYPE_F32, 0u, 1u, 0u, 1u);
     const DsparkM3LayerGeom fb_base[3]  = {FbBase, FbBase, FbBase};
     const uint64_t tag_fb_base = ds41::dspark_moe_m3_pdl_startup_tag(
         true, ctrl_full, 0x0u, dspark_m3_layer_geometry_digest(3u, 0x0u, fb_base));
-    const auto a_fb_base = make_base_agree(base_proto ^ tag_fb_base);
+    const auto a_fb_base = make_base_agree(base_proto, tag_fb_base);
     const DsparkM3LayerGeom fb_variants[][3] = {
         {FbBase, make_layer(128u, 128u, 576u, 576u, ds41::pack::DTYPE_F32,  ds41::pack::DTYPE_F32, 0u, 0u, 0u, 1u), FbBase}, // gate F32 legacy
         {FbBase, make_layer(128u, 128u, 512u, 576u, ds41::pack::DTYPE_BF16, ds41::pack::DTYPE_F32, 0u, 1u, 0u, 1u), FbBase}, // I_rank 512
@@ -551,14 +577,14 @@ void test_startup_agreement_parity() {
         const uint64_t bad_fb = ds41::dspark_moe_m3_pdl_startup_tag(
             true, ctrl_full, 0x0u, dspark_m3_layer_geometry_digest(3u, 0x0u, fv));
         assert(bad_fb != tag_fb_base);
-        const auto a_bad = make_base_agree(base_proto ^ bad_fb);
+        const auto a_bad = make_base_agree(base_proto, bad_fb);
         ds41::StartupAgreement ranks[4] = {a_fb_base, a_bad, a_fb_base, a_fb_base};
         std::string err;
         assert(!ds41::verify_cluster_agreement(ranks, 4, &err));
         assert(err.find("binary_digest_u64") != std::string::npos);
     }
 
-    // Same-geometry, zero-eligibility-mask mismatch on routing arithmetic control (R5 P1-4).
+    // Same-geometry, zero-eligibility-mask mismatch on routing arithmetic control.
     {
         const uint32_t ctrl_no_tc = pack_dspark_m3_control_flags(
             true, true, true, false, false, true, true, true, 0, false, true, false);
@@ -569,10 +595,10 @@ void test_startup_agreement_parity() {
         const uint64_t t_b = ds41::dspark_moe_m3_pdl_startup_tag(true, ctrl_tc, 0x0u, g0);
         assert(t_a != t_b);
         ds41::StartupAgreement ranks[4] = {
-            make_base_agree(base_proto ^ t_a),
-            make_base_agree(base_proto ^ t_b),
-            make_base_agree(base_proto ^ t_a),
-            make_base_agree(base_proto ^ t_a)};
+            make_base_agree(base_proto, t_a),
+            make_base_agree(base_proto, t_b),
+            make_base_agree(base_proto, t_a),
+            make_base_agree(base_proto, t_a)};
         std::string err;
         assert(!ds41::verify_cluster_agreement(ranks, 4, &err));
     }

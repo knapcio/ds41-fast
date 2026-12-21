@@ -15,7 +15,14 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+#ifdef __CUDACC__
+#define DS41_VIS_HD __host__ __device__
+#else
+#define DS41_VIS_HD
+#endif
 
 namespace ds41::vision {
 
@@ -224,14 +231,45 @@ inline bool validate_vl_image_spans(
     return true;
 }
 
+// Worker-local device completion record for asynchronous RoCE Vision BF16 receives
+// (separate from the registered Direct-MR ring layout). Invalidated on the runtime stream
+// before chunk 0 and committed after the final chunk ONLY when the ring remains healthy;
+// rt_vision_inject_mhc_kernel suppresses all reads if status != kVisionRxOk or seq mismatches.
+enum VisionRxCompletionStatus : uint32_t {
+    kVisionRxPending = 0u,
+    kVisionRxOk      = 1u,
+    kVisionRxFault   = 2u,
+};
+
+struct alignas(16) VisionRxCompletion {
+    uint32_t expected_seq  = 0u;
+    uint32_t completed_seq = 0u;
+    uint32_t status        = kVisionRxPending;
+    uint32_t reserved      = 0u;
+};
+static_assert(sizeof(VisionRxCompletion) == 16u, "VisionRxCompletion must be 16 bytes");
+static_assert(std::is_trivially_copyable<VisionRxCompletion>::value,
+              "VisionRxCompletion must be trivially copyable");
+
+DS41_VIS_HD inline constexpr bool vision_rx_completion_valid(
+    const VisionRxCompletion& rec, uint32_t expected_seq
+) noexcept {
+    return expected_seq != 0u &&
+           rec.expected_seq == expected_seq &&
+           rec.completed_seq == expected_seq &&
+           rec.status == kVisionRxOk;
+}
+
 // Passed into Ds41Tp4Runtime::forward_tokens for VL prefill chunks.
 // `d_embeds_bf16` is [num_embeds, 5120] BF16 on this rank's GPU.
 // `h_positions` is [num_embeds] strictly ascending absolute prompt token positions.
 struct VisionInjectDesc {
-    const void*     d_embeds_bf16  = nullptr; // const __nv_bfloat16* [num_embeds, 5120]
-    const uint32_t* h_positions    = nullptr; // [num_embeds] strictly ascending
-    uint32_t        num_embeds     = 0u;
-    uint32_t        placeholder_id = kVisionPlaceholderId;
+    const void*               d_embeds_bf16   = nullptr; // const __nv_bfloat16* [num_embeds, 5120]
+    const uint32_t*           h_positions     = nullptr; // [num_embeds] strictly ascending
+    uint32_t                  num_embeds      = 0u;
+    uint32_t                  placeholder_id  = kVisionPlaceholderId;
+    const VisionRxCompletion* d_rx_completion = nullptr; // non-null ONLY for worker RoCE receive
+    uint32_t                  rx_expected_seq = 0u;      // matching vision_chunk_seq when d_rx_completion != nullptr
 };
 
 struct ChunkVisionPlan {

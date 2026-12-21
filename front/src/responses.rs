@@ -11,7 +11,8 @@
 //! only sees as instructions are listed under `ds41.advisory_parameters`.
 
 use crate::dsml_parser::{MarkedText, PostThinkStopFilter, StreamEvent, StreamingDsmlSseState, ToolCall, ToolParam};
-use crate::encoding1214::{encode_normalized, image_order, normalize_messages, ChatMessage, ContentBlock};
+use crate::encoding1214::{encode_normalized, image_order, normalize_messages, ChatMessage, ContentBlock, THINK_END};
+use crate::json_schema::{self, CompiledSchema};
 use crate::response_store::{History, ResponseStore, StoreLimits};
 use crate::tokenizer1214::BpeTokenizer1214;
 use crate::{ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
@@ -112,6 +113,8 @@ struct Request {
     effort: Option<String>,
     tools: JsonVal,
     tool_choice: JsonVal,
+    text_format: JsonVal,
+    compiled_schema: Option<CompiledSchema>,
     ignored: Vec<String>,
     advisory: Vec<String>,
 }
@@ -158,6 +161,8 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
         effort: None,
         tools: JsonVal::Arr(Vec::new()),
         tool_choice: s("auto"),
+        text_format: obj([("type", s("text"))]),
+        compiled_schema: None,
         ignored: Vec::new(),
         advisory: Vec::new(),
     };
@@ -248,11 +253,17 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
             }
             "text" => {
                 only_fields(&key, &value, &["format", "verbosity"])?;
-                if field(&value, "format").is_some_and(|f| str_field(f, "type") != Some("text")) {
-                    return Err(unsupported(
-                        "text.format",
-                        "Only the 'text' format is supported; this server has no constrained decoder to enforce JSON output",
-                    ));
+                if let Some(fmt) = field(&value, "format") {
+                    if json_schema::env_json_schema_enabled() {
+                        r.compiled_schema = json_schema::compile_responses_text_format(fmt)
+                            .map_err(|msg| invalid("text.format", &msg))?;
+                        r.text_format = fmt.clone();
+                    } else if str_field(fmt, "type") != Some("text") {
+                        return Err(unsupported(
+                            "text.format",
+                            "Only the 'text' format is supported unless DS41_JSON_SCHEMA=1 is enabled",
+                        ));
+                    }
                 }
                 if field(&value, "verbosity").is_some_and(|v| v.as_str() != Some("medium")) {
                     return Err(unsupported("text.verbosity", "Only the default verbosity 'medium' is supported"));
@@ -375,6 +386,12 @@ fn parse_tools(r: &mut Request, chat: &mut Vec<(String, JsonVal)>) -> Result<(),
     let choice = match &r.tool_choice {
         JsonVal::Str(c) if matches!(c.as_str(), "auto" | "none" | "required") => {
             if c == "required" {
+                if r.compiled_schema.is_some() {
+                    return Err(invalid(
+                        "tool_choice",
+                        "required tool_choice conflicts with constrained text.format (json_schema / json_object)",
+                    ));
+                }
                 r.advisory.push("tool_choice".to_string());
             }
             s(c.clone())
@@ -383,6 +400,12 @@ fn parse_tools(r: &mut Request, chat: &mut Vec<(String, JsonVal)>) -> Result<(),
             let kind = str_field(choice, "type").unwrap_or("");
             if !matches!(kind, "function" | "custom") {
                 return Err(unsupported("tool_choice", &format!("tool_choice type '{kind}' is not supported")));
+            }
+            if r.compiled_schema.is_some() {
+                return Err(invalid(
+                    "tool_choice",
+                    "named tool_choice conflicts with constrained text.format (json_schema / json_object)",
+                ));
             }
             let name = str_field(choice, "name").unwrap_or("");
             if !names.contains(name) || r.custom_tools.contains(name) != (kind == "custom") {
@@ -632,6 +655,18 @@ fn build_conversation(
         c.messages[0].blocks.push(tools);
         c.messages[0].has_tools = true;
     }
+    if let Some(schema) = &r.compiled_schema {
+        for m in &mut c.messages {
+            m.blocks
+                .retain(|b| !matches!(b, ContentBlock::ResponseFormat(_)));
+        }
+        if c.messages.first().is_none_or(|m| m.role != "system") {
+            c.messages.insert(0, ChatMessage { role: "system".to_string(), ..Default::default() });
+        }
+        c.messages[0]
+            .blocks
+            .push(ContentBlock::ResponseFormat(schema.prompt_repr().to_string()));
+    }
     let mut unordered: Vec<Option<vision::PreparedImage>> = c.images.drain(..).map(Some).collect();
     c.images = image_order(&c.messages).into_iter().filter_map(|i| unordered[i].take()).collect();
     Ok(c)
@@ -658,7 +693,7 @@ impl Envelope {
             "\"background\":false,\"instructions\":{},\"max_output_tokens\":{},\"max_tool_calls\":null,\"metadata\":{},\
              \"model\":\"{MODEL}\",\"parallel_tool_calls\":{},\"previous_response_id\":{},\
              \"reasoning\":{{\"effort\":{},\"summary\":null}},\"service_tier\":\"default\",\"temperature\":{},\
-             \"text\":{{\"format\":{{\"type\":\"text\"}}}},\"tool_choice\":{},\"tools\":{},\"top_logprobs\":0,\
+             \"text\":{{\"format\":{}}},\"tool_choice\":{},\"tools\":{},\"top_logprobs\":0,\
              \"top_p\":{},\"truncation\":\"disabled\",\"user\":null",
             opt(&r.instructions),
             params.max_tokens,
@@ -667,6 +702,7 @@ impl Envelope {
             opt(&r.previous),
             opt(&r.effort),
             params.temperature,
+            r.text_format.to_json_string(),
             r.tool_choice.to_json_string(),
             r.tools.to_json_string(),
             params.top_p,
@@ -685,7 +721,7 @@ impl Envelope {
     fn render(&self, status: Status, output: &[JsonVal], usage: Option<&Usage>) -> String {
         let list = |v: &[String]| v.iter().map(|x| js(x)).collect::<Vec<_>>().join(",");
         let (error, incomplete) = match &status {
-            Status::Failed(message) => (format!("{{\"code\":\"server_error\",\"message\":{}}}", js(message)), "null"),
+            Status::Failed(code, message) => (format!("{{\"code\":{},\"message\":{}}}", js(code), js(message)), "null"),
             Status::Incomplete => ("null".to_string(), "{\"reason\":\"max_output_tokens\"}"),
             _ => ("null".to_string(), "null"),
         };
@@ -717,7 +753,7 @@ enum Status {
     InProgress,
     Completed,
     Incomplete,
-    Failed(String),
+    Failed(&'static str, String),
 }
 
 impl Status {
@@ -726,7 +762,7 @@ impl Status {
             Status::InProgress => "in_progress",
             Status::Completed => "completed",
             Status::Incomplete => "incomplete",
-            Status::Failed(_) => "failed",
+            Status::Failed(_, _) => "failed",
         }
     }
 }
@@ -1169,7 +1205,7 @@ fn generate(
         let status = match finish {
             _ if out.stopped => Some(Status::Completed),
             Some(code) if code != 1 => Some(Status::Incomplete),
-            _ if malformed => Some(Status::Failed("The model produced a malformed tool call".to_string())),
+            _ if malformed => Some(Status::Failed("server_error", "The model produced a malformed tool call".to_string())),
             Some(_) => Some(Status::Completed),
             None => None,
         };
@@ -1193,19 +1229,55 @@ fn create<B: EngineBackend>(
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len())?;
-    let Prepared { request, params, history, prompt, images } = p;
+    let Prepared { mut request, params, history, prompt, images } = p;
+    let grammar = match request.compiled_schema.take() {
+        Some(schema) => {
+            if !backend.grammar_enabled() {
+                return Err(unsupported(
+                    "text.format",
+                    "Loaded engine library does not support constrained grammar masks (DS41_CAP_GRAMMAR_MASK)",
+                ));
+            }
+            let defer_until = if params.thinking_mode != 0 {
+                tokenizer
+                    .special_token_id(THINK_END)
+                    .filter(|&id| id >= 0)
+                    .map(|id| id as u32)
+            } else {
+                None
+            };
+            Some(Arc::new(schema.into_mask(tokenizer.grammar_vocab(), defer_until)))
+        }
+        None => None,
+    };
     let mut envelope = Envelope::new(&request, &params)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };
-    let submitted = if images.is_empty() {
-        backend.submit_request(&params, prompt)
-    } else {
-        backend.submit_request_vl(&params, prompt, images)
+    let mut stream = match backend.submit_request_full_cancellable(
+        &params,
+        prompt,
+        images,
+        ffi::Ds41SubmitOpts::default(),
+        grammar,
+        crate::generation_timeout(request.stream),
+        disconnected,
+    ) {
+        Ok(s) => s,
+        Err(GenerationError::Disconnected) => return Ok(()),
+        Err(GenerationError::EngineError(rc)) => {
+            eprintln!("ds41-serve submit failed: rc={rc} req={} prompt_len={} (responses)", params.request_id, usage.input);
+            return Err(submit_error(rc));
+        }
+        Err(other) => {
+            return Err(error(
+                "504 Gateway Timeout",
+                "server_error",
+                None,
+                Some(other.code()),
+                &other.message(),
+            ));
+        }
     };
-    let mut stream = submitted.map_err(|rc| {
-        eprintln!("ds41-serve submit failed: rc={rc} req={} prompt_len={} (responses)", params.request_id, usage.input);
-        submit_error(rc)
-    })?;
     usage.cached = crate::cached_prompt_tokens(stream.prefix(), usage.input);
 
     if request.stream {
@@ -1230,7 +1302,8 @@ fn create<B: EngineBackend>(
         Err(e) if !request.stream => {
             return Err(error("500 Internal Server Error", "server_error", None, Some(e.code()), &e.message()));
         }
-        Err(e) => Status::Failed(e.message()),
+        Err(e @ GenerationError::GrammarFault) => Status::Failed(e.code(), e.message()),
+        Err(e) => Status::Failed("server_error", e.message()),
     };
 
     let full = if envelope.store && matches!(status, Status::Completed | Status::Incomplete) {

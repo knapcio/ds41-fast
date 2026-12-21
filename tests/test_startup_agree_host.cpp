@@ -1,6 +1,8 @@
 #include "ds41_ced_w2_tiled.cuh"
 #include "ds41_decode_graph.hpp"
 #include "ds41_dspark_svd_head.cuh"
+#include "ds41_pdl_fused_epilogue.cuh"
+#include "ds41_prefill_superbatch.cuh"
 #include "ds41_startup_agree.hpp"
 
 #include <array>
@@ -289,7 +291,7 @@ int main() {
     // 9. Pass 13/14D/15: bv_gpu_merge, w2_l2_budget_mib, engram_prio_l1, draft_dyn, draft_max_k,
     //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, Pass 15 flags, and proto_rev fail closed!
     {
-        static_assert(ds41::kStartupProtocolRev == 17ULL, "v0.9.0 protocol revision must be 17");
+        static_assert(ds41::kStartupProtocolRev == 18ULL, "v0.9.0 Stage 2 protocol revision must be 18");
         const uint64_t d_ref = ds41::startup_runtime_config_digest_u64(
             true, true, true, 96, 1.0,
             /*ced_prefill=*/true, /*ced_exact_trim=*/true, /*dspark_win_kv=*/true,
@@ -540,6 +542,114 @@ int main() {
         k3.svd_rescore_k = 128;
         CHECK(!(k2 == k3));
         CHECK(hasher(k2) != hasher(k3));
+        ++g_tests_run;
+    }
+
+    // 18. Opt-in Target LM Head PDL StartupAgreement folding, strict flag parser & DecodeGraphKey
+    {
+        CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag(nullptr));
+        CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag(""));
+        CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag("0"));
+        CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag("2"));
+        CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag("10"));
+        CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag("true"));
+        CHECK(ds41::pdl_epilogue::parse_lmhead_pdl_flag("1"));
+
+        constexpr uint64_t base_d = 0x123456789ABCDEF0ULL;
+        CHECK(ds41::pdl_epilogue::fold_lmhead_pdl_startup_agreement(base_d, false) == base_d);
+        const uint64_t on_d = ds41::pdl_epilogue::fold_lmhead_pdl_startup_agreement(base_d, true);
+        CHECK(on_d != base_d);
+        auto c = make_cluster(true);
+        for (auto& r : c) r.binary_digest_u64 = on_d;
+        std::string err;
+        CHECK(ds41::verify_cluster_agreement(c.data(), 4, &err));
+        c[3].binary_digest_u64 = base_d;
+        assert_fails_with(c, "rank 3", "binary_digest_u64");
+
+        // DecodeGraphKey distinguishes LM-head PDL bit (0x40 in short_idx_skip) on Full/SegC, shares SegA/SegB
+        ds41::runtime::DecodeGraphKey g0{}, g1{};
+        g0.M = 6; g0.do_head = 1; g0.generation = 1; g0.short_idx_skip = 0x08u;
+        g1 = g0; g1.short_idx_skip |= 0x40u;
+        CHECK(!(g0 == g1));
+        ds41::runtime::DecodeGraphKeyHash gh{};
+        CHECK(gh(g0) != gh(g1));
+        CHECK(ds41::runtime::make_decode_graph_segment_key(g0, ds41::runtime::kDecodeGraphSegmentA, 0) ==
+              ds41::runtime::make_decode_graph_segment_key(g1, ds41::runtime::kDecodeGraphSegmentA, 0));
+        CHECK(ds41::runtime::make_decode_graph_segment_key(g0, ds41::runtime::kDecodeGraphSegmentB, 0) ==
+              ds41::runtime::make_decode_graph_segment_key(g1, ds41::runtime::kDecodeGraphSegmentB, 0));
+        CHECK(!(ds41::runtime::make_decode_graph_segment_key(g0, ds41::runtime::kDecodeGraphSegmentC, 0) ==
+                ds41::runtime::make_decode_graph_segment_key(g1, ds41::runtime::kDecodeGraphSegmentC, 0)));
+        ++g_tests_run;
+    }
+
+    // 19. cuBLASLt StartupAgreement folding: every field mutation fails closed (including disabled vs unavailable)
+    {
+        auto compose_clt_digest = [](uint64_t base_digest, const ds41::prefill_sb::CublasLtStartupState& st) -> uint64_t {
+            const uint64_t tag = ds41::prefill_sb::fold_cublaslt_startup_agreement(14695981039346656037ULL, st);
+            uint64_t h = base_digest;
+            const auto* p = reinterpret_cast<const uint8_t*>(&tag);
+            for (size_t i = 0; i < sizeof(tag); ++i) {
+                h ^= static_cast<uint64_t>(p[i]);
+                h *= 1099511628211ULL;
+            }
+            return h;
+        };
+
+        constexpr uint64_t base_d = 0xCAFEBABE12345678ULL;
+        ds41::prefill_sb::CublasLtStartupState s130{};
+        s130.requested = 1u;
+        s130.available = 1u;
+        s130.cublaslt_version = 130101u;
+
+        const uint64_t d130 = compose_clt_digest(base_d, s130);
+
+        // Homogeneous 13.11.0.59 cluster passes
+        {
+            auto s135 = s130;
+            s135.cublaslt_version = 131100u;
+            const uint64_t d135 = compose_clt_digest(base_d, s135);
+            CHECK(d135 != d130);
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d135;
+            std::string err;
+            CHECK(ds41::verify_cluster_agreement(c.data(), 4, &err));
+        }
+
+        // Disabled (requested=0, available=0) vs unavailable (requested=1, available=0) must reject!
+        {
+            auto s_dis = s130; s_dis.requested = 0u; s_dis.available = 0u; s_dis.cublaslt_version = 0u;
+            auto s_unav = s130; s_unav.requested = 1u; s_unav.available = 0u; s_unav.cublaslt_version = 0u;
+            const uint64_t d_dis = compose_clt_digest(base_d, s_dis);
+            const uint64_t d_unav = compose_clt_digest(base_d, s_unav);
+            CHECK(d_dis != d_unav);
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_dis;
+            c[2].binary_digest_u64 = d_unav;
+            assert_fails_with(c, "rank 2", "binary_digest_u64");
+        }
+
+        // Independent single-field mutations must ALL reject across 4 ranks
+        auto check_mutation_rejects = [&](auto mutate_fn, int bad_rank) {
+            auto sm = s130;
+            mutate_fn(sm);
+            const uint64_t dm = compose_clt_digest(base_d, sm);
+            CHECK(dm != d130);
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d130;
+            c[bad_rank].binary_digest_u64 = dm;
+            const std::string exp_rank = "rank " + std::to_string(bad_rank);
+            assert_fails_with(c, exp_rank.c_str(), "binary_digest_u64");
+        };
+        check_mutation_rejects([](auto& s) { s.cublaslt_version = 131100u; }, 2);
+        check_mutation_rejects([](auto& s) { s.available = 0u; }, 1);
+        check_mutation_rejects([](auto& s) { s.available = 0u; s.cublaslt_version = 0u; }, 1);
+        check_mutation_rejects([](auto& s) { s.policy = static_cast<uint8_t>(ds41::prefill_sb::RowSplitPolicy::kForceMinK); }, 3);
+        check_mutation_rejects([](auto& s) { s.enable_fp32_out = 0u; }, 1);
+        check_mutation_rejects([](auto& s) { s.allow_k32_align = 0u; }, 2);
+        check_mutation_rejects([](auto& s) { s.row_split_mxfp8 = 2048; }, 3);
+        check_mutation_rejects([](auto& s) { s.row_split_bf16 = 1024; }, 1);
+        check_mutation_rejects([](auto& s) { s.min_m = 4096; }, 2);
+        check_mutation_rejects([](auto& s) { s.min_k = 2048; }, 3);
         ++g_tests_run;
     }
 

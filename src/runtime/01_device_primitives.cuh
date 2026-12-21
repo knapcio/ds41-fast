@@ -3,7 +3,27 @@
 #error "src/runtime/01_device_primitives.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
 
+inline cudaError_t& ds41_tls_cublaslt_fatal() noexcept {
+    static thread_local cudaError_t err = cudaSuccess;
+    return err;
+}
+
+inline void ds41_record_cublaslt_fatal(cudaError_t err) noexcept {
+    if (err != cudaSuccess && ds41_tls_cublaslt_fatal() == cudaSuccess) {
+        ds41_tls_cublaslt_fatal() = err;
+    }
+}
+
+inline cudaError_t ds41_consume_cublaslt_fatal() noexcept {
+    cudaError_t& slot = ds41_tls_cublaslt_fatal();
+    const cudaError_t e = slot;
+    slot = cudaSuccess;
+    return e;
+}
+
 inline bool check_cuda(cudaError_t err, const char* what, std::string* err_out) {
+    const cudaError_t clt_err = ds41_consume_cublaslt_fatal();
+    if (err == cudaSuccess) err = clt_err;
     if (err == cudaSuccess) return true;
     if (err_out) {
         std::ostringstream oss;

@@ -1090,7 +1090,35 @@ __global__ __launch_bounds__(256, 2) void rt_linear_mxfp8_mma_tiled_kernel(
     }
 }
 
-void launch_linear_fp8_prequant(
+thread_local bool g_tl_linear_cfg_override_active = false;
+thread_local bool g_tl_lin_tc_decode_gemv_override = true;
+thread_local int  g_tl_binv_exact_override = 0;
+thread_local bool g_tl_prefill_attn_opt_override = true;
+
+struct ScopedLinearCfgOverride {
+    bool prev_active;
+    bool prev_tc_gemv;
+    int  prev_binv;
+    bool prev_pf_attn;
+    ScopedLinearCfgOverride(bool tc_gemv, int binv_val, bool pf_attn) noexcept
+        : prev_active(g_tl_linear_cfg_override_active),
+          prev_tc_gemv(g_tl_lin_tc_decode_gemv_override),
+          prev_binv(g_tl_binv_exact_override),
+          prev_pf_attn(g_tl_prefill_attn_opt_override) {
+        g_tl_linear_cfg_override_active = true;
+        g_tl_lin_tc_decode_gemv_override = tc_gemv;
+        g_tl_binv_exact_override = binv_val;
+        g_tl_prefill_attn_opt_override = pf_attn;
+    }
+    ~ScopedLinearCfgOverride() noexcept {
+        g_tl_linear_cfg_override_active = prev_active;
+        g_tl_lin_tc_decode_gemv_override = prev_tc_gemv;
+        g_tl_binv_exact_override = prev_binv;
+        g_tl_prefill_attn_opt_override = prev_pf_attn;
+    }
+};
+
+cudaError_t launch_linear_fp8_prequant(
     const uint8_t* d_act_fp8,
     const uint8_t* d_act_scale,
     const Fp8WeightView& w,
@@ -1118,8 +1146,12 @@ void launch_linear_fp8_prequant(
                              ((w.cols & 31) == 0) && ((a_row_stride & 31) == 0) &&
                              ((a_group_off & 31) == 0) && ((w_group_row_stride & 31) == 0) &&
                              ((reinterpret_cast<uintptr_t>(w.weight) & 15u) == 0u);
+    const int eff_binv = g_tl_linear_cfg_override_active
+        ? g_tl_binv_exact_override : env_batch_invariant_exact();
+    const bool eff_tc_gemv = g_tl_linear_cfg_override_active
+        ? g_tl_lin_tc_decode_gemv_override : env_tc_decode_gemv();
     const bool aligned_k128_opt = aligned_mma && (M >= 129) && env_prefill_opt_enabled() &&
-                                  (env_batch_invariant_exact() == 0 || (env_batch_invariant_exact() == 1 && M > 1024)) &&
+                                  (eff_binv == 0 || (eff_binv == 1 && M > 1024)) &&
                                   ((K & 63) == 0) && ((w_col_off & 63) == 0) &&
                                   ((w.cols & 63) == 0) && ((a_row_stride & 63) == 0) &&
                                   ((a_group_off & 63) == 0) &&
@@ -1132,10 +1164,10 @@ void launch_linear_fp8_prequant(
             M, N, K, w_row_off, w_col_off, w.cols,
             a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
             c_fp8_out, c_sc_out, false);
-        return;
+        return cudaPeekAtLastError();
     }
     if (aligned_mma && c_fp8_out != nullptr && c_sc_out != nullptr && out_bf16) {
-        if (M >= 1 && M <= 128 && env_tc_decode_gemv()) {
+        if (M >= 1 && M <= 128 && eff_tc_gemv) {
             if (M <= 16) {
                 dim3 grid((N + 31) / 32, 1, groups);
                 rt_linear_mxfp8_tc_decode_kernel<true, 1, 4, 8, 1, true><<<grid, 128, 0, stream>>>(
@@ -1173,7 +1205,7 @@ void launch_linear_fp8_prequant(
                     a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
                     c_fp8_out, c_sc_out);
             }
-            return;
+            return cudaPeekAtLastError();
         }
         if (M <= 128 || N < 128 || (((N + 127) / 128) * ((M + 127) / 128) * groups < 36)) {
             dim3 grid((N + 63) / 64, (M + 63) / 64, groups);
@@ -1190,10 +1222,10 @@ void launch_linear_fp8_prequant(
                 a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
                 c_fp8_out, c_sc_out);
         }
-        return;
+        return cudaPeekAtLastError();
     }
     if (aligned_mma) {
-        if (!force_prefill_kernels && M >= 1 && M <= 128 && env_tc_decode_gemv()) {
+        if (!force_prefill_kernels && M >= 1 && M <= 128 && eff_tc_gemv) {
             // Pass 7A-v4: Single-Buffered Native dev_ld_u4_pol (261 GB/s on GB10!) 256B-Burst Blackwell MXFP8 Decode MMA!
             if (M <= 16) {
                 if (N <= 1536) {
@@ -1308,7 +1340,7 @@ void launch_linear_fp8_prequant(
                         a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride);
                 }
             }
-            return;
+            return cudaPeekAtLastError();
         }
         if (!force_prefill_kernels && M <= 8) {
             dim3 block(32, 4);
@@ -1383,77 +1415,102 @@ void launch_linear_fp8_prequant(
                     M, N, K, w_row_off, w_col_off, w.cols,
                     a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride);
             }
-        } else if (aligned_mma && (M >= 129) && env_prefill_opt_enabled() && env_prefill_cublaslt_enabled() &&
-                   env_prefill_superbatch() && groups == 1 && w_col_off == 0 &&
-                   a_row_stride == K && c_row_stride == N && w.cols == K && !c_evict_last &&
-                   ((N & 15) == 0) && ((K & 31) == 0) && ((w_row_off & 31) == 0) &&
-                   (env_batch_invariant_exact() == 0 || (env_batch_invariant_exact() == 1 && M > 1024)) &&
-                   ds41::prefill_sb::launch_prefill_rowsplit_mxfp8(
-                       d_act_fp8, d_act_scale, w.weight, w.scale, d_out, out_bf16,
-                       M, N, K, w_row_off, stream,
-                       ([]() noexcept -> const ds41::prefill_sb::RowSplitConfig& {
-                           static const ds41::prefill_sb::RowSplitConfig s_cfg =
-                               ds41::prefill_sb::RowSplitConfig::from_env();
-                           return s_cfg;
-                       })())) {
-            return;
-        } else if (aligned_k128_opt && out_bf16 && groups == 1 && w_col_off == 0 &&
-                   a_row_stride == K && c_row_stride == N && w.cols == K && !c_evict_last &&
-                   (env_batch_invariant_exact() == 0 || (env_batch_invariant_exact() == 1 && M > 1024)) &&
-                   ds41_prefill_try_cublaslt_mxfp8(
-                       d_act_fp8, d_act_scale, w.weight, w.scale, d_out, true,
-                       M, N, K, w_row_off, stream)) {
-            return;
-        } else if (aligned_k128_opt && !out_bf16 && groups == 1 &&
-                   ds41::prefill_tma::try_launch_dense_fp32_tma(
-                       d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
-                       M, N, K, w_row_off, w_col_off, w.cols, a_row_stride, c_row_stride,
-                       c_evict_last, stream)) {
-            return;
-        } else if (aligned_k128_opt && N >= 128 &&
-                   (((N + 127) / 128) * ((M + 63) / 64) * groups >= 32)) {
-            dim3 grid((N + 127) / 128, (M + 63) / 64, groups);
-            if (out_bf16) {
-                rt_prefill_linear_mxfp8_64x128_k128_kernel<true, false><<<grid, 256, 0, stream>>>(
-                    d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
-                    M, N, K, w_row_off, w_col_off, w.cols,
-                    a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
-                    nullptr, nullptr, false);
-            } else {
-                rt_prefill_linear_mxfp8_64x128_k128_kernel<false, false><<<grid, 256, 0, stream>>>(
-                    d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
-                    M, N, K, w_row_off, w_col_off, w.cols,
-                    a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
-                    nullptr, nullptr, c_evict_last);
-            }
-            return;
-        } else if (M <= 128 || N < 128 || (((N + 127) / 128) * ((M + 127) / 128) * groups < 36)) {
-            dim3 grid((N + 63) / 64, (M + 63) / 64, groups);
-            if (out_bf16) {
-                rt_linear_mxfp8_mma_tiled_kernel<true, 64, 64><<<grid, 256, 0, stream>>>(
-                    d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
-                    M, N, K, w_row_off, w_col_off, w.cols,
-                    a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride);
-            } else {
-                rt_linear_mxfp8_mma_tiled_kernel<false, 64, 64><<<grid, 256, 0, stream>>>(
-                    d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
-                    M, N, K, w_row_off, w_col_off, w.cols,
-                    a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
-                    nullptr, nullptr, c_evict_last);
-            }
         } else {
-            dim3 grid((N + 127) / 128, (M + 127) / 128, groups);
-            if (out_bf16) {
-                rt_linear_mxfp8_mma_tiled_kernel<true, 128, 128><<<grid, 256, 0, stream>>>(
+            if (aligned_mma && (M >= 129) && env_prefill_opt_enabled() && env_prefill_cublaslt_enabled() &&
+                env_prefill_superbatch() && groups == 1 && w_col_off == 0 &&
+                a_row_stride == K && c_row_stride == N && w.cols == K && !c_evict_last &&
+                ((N & 15) == 0) && ((K & 31) == 0) && ((w_row_off & 31) == 0) &&
+                (eff_binv == 0 || (eff_binv == 1 && M > 1024))) {
+                bool fatal = false;
+                cudaError_t fatal_err = cudaSuccess;
+                const bool ok = ds41::prefill_sb::launch_prefill_rowsplit_mxfp8(
+                    d_act_fp8, d_act_scale, w.weight, w.scale, d_out, out_bf16,
+                    M, N, K, w_row_off, stream,
+                    ds41::prefill_sb::frozen_rowsplit_config(), false, &fatal, &fatal_err,
+                    /*allow_alloc=*/false);
+                if (ok) return cudaPeekAtLastError();
+                if (fatal) {
+                    const cudaError_t perr = cudaPeekAtLastError();
+                    const cudaError_t ferr = (fatal_err != cudaSuccess) ? fatal_err
+                                           : ((perr != cudaSuccess) ? perr : cudaErrorLaunchFailure);
+                    ds41_record_cublaslt_fatal(ferr);
+                    return ferr;
+                }
+                if (const cudaError_t perr = cudaPeekAtLastError(); perr != cudaSuccess) {
+                    return perr;
+                }
+            } else if (!env_prefill_superbatch() && aligned_k128_opt && out_bf16 && groups == 1 && w_col_off == 0 &&
+                       a_row_stride == K && c_row_stride == N && w.cols == K && !c_evict_last &&
+                       (eff_binv == 0 || (eff_binv == 1 && M > 1024))) {
+                bool fatal = false;
+                cudaError_t fatal_err = cudaSuccess;
+                const bool ok = ds41_prefill_try_cublaslt_mxfp8(
+                    d_act_fp8, d_act_scale, w.weight, w.scale, d_out, true,
+                    M, N, K, w_row_off, stream, &fatal, &fatal_err,
+                    /*allow_alloc=*/false);
+                if (ok) return cudaPeekAtLastError();
+                if (fatal) {
+                    const cudaError_t perr = cudaPeekAtLastError();
+                    const cudaError_t ferr = (fatal_err != cudaSuccess) ? fatal_err
+                                           : ((perr != cudaSuccess) ? perr : cudaErrorLaunchFailure);
+                    ds41_record_cublaslt_fatal(ferr);
+                    return ferr;
+                }
+                if (const cudaError_t perr = cudaPeekAtLastError(); perr != cudaSuccess) {
+                    return perr;
+                }
+            }
+            if (aligned_k128_opt && !out_bf16 && groups == 1 &&
+                ds41::prefill_tma::try_launch_dense_fp32_tma(
                     d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
-                    M, N, K, w_row_off, w_col_off, w.cols,
-                    a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride);
+                    M, N, K, w_row_off, w_col_off, w.cols, a_row_stride, c_row_stride,
+                    c_evict_last, stream)) {
+                return cudaPeekAtLastError();
+            } else if (aligned_k128_opt && N >= 128 &&
+                       (((N + 127) / 128) * ((M + 63) / 64) * groups >= 32)) {
+                dim3 grid((N + 127) / 128, (M + 63) / 64, groups);
+                if (out_bf16) {
+                    rt_prefill_linear_mxfp8_64x128_k128_kernel<true, false><<<grid, 256, 0, stream>>>(
+                        d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
+                        M, N, K, w_row_off, w_col_off, w.cols,
+                        a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
+                        nullptr, nullptr, false);
+                } else {
+                    rt_prefill_linear_mxfp8_64x128_k128_kernel<false, false><<<grid, 256, 0, stream>>>(
+                        d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
+                        M, N, K, w_row_off, w_col_off, w.cols,
+                        a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
+                        nullptr, nullptr, c_evict_last);
+                }
+                return cudaPeekAtLastError();
+            } else if (M <= 128 || N < 128 || (((N + 127) / 128) * ((M + 127) / 128) * groups < 36)) {
+                dim3 grid((N + 63) / 64, (M + 63) / 64, groups);
+                if (out_bf16) {
+                    rt_linear_mxfp8_mma_tiled_kernel<true, 64, 64><<<grid, 256, 0, stream>>>(
+                        d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
+                        M, N, K, w_row_off, w_col_off, w.cols,
+                        a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride);
+                } else {
+                    rt_linear_mxfp8_mma_tiled_kernel<false, 64, 64><<<grid, 256, 0, stream>>>(
+                        d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
+                        M, N, K, w_row_off, w_col_off, w.cols,
+                        a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
+                        nullptr, nullptr, c_evict_last);
+                }
             } else {
-                rt_linear_mxfp8_mma_tiled_kernel<false, 128, 128><<<grid, 256, 0, stream>>>(
-                    d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
-                    M, N, K, w_row_off, w_col_off, w.cols,
-                    a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
-                    nullptr, nullptr, c_evict_last);
+                dim3 grid((N + 127) / 128, (M + 127) / 128, groups);
+                if (out_bf16) {
+                    rt_linear_mxfp8_mma_tiled_kernel<true, 128, 128><<<grid, 256, 0, stream>>>(
+                        d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
+                        M, N, K, w_row_off, w_col_off, w.cols,
+                        a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride);
+                } else {
+                    rt_linear_mxfp8_mma_tiled_kernel<false, 128, 128><<<grid, 256, 0, stream>>>(
+                        d_act_fp8, d_act_scale, w.weight, w.scale, d_out,
+                        M, N, K, w_row_off, w_col_off, w.cols,
+                        a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
+                        nullptr, nullptr, c_evict_last);
+                }
             }
         }
     } else {
@@ -1469,9 +1526,10 @@ void launch_linear_fp8_prequant(
                 M, N, K, w_row_off, w_col_off, w.cols);
         }
     }
+    return cudaPeekAtLastError();
 }
 
-void launch_linear_fp8(
+cudaError_t launch_linear_fp8(
     const __nv_bfloat16* d_x_bf16,
     uint8_t* d_act_fp8,
     uint8_t* d_act_scale,
@@ -1484,7 +1542,7 @@ void launch_linear_fp8(
     bool force_prefill_kernels = false
 ) {
     launch_act_quant_mxfp8(d_x_bf16, d_act_fp8, d_act_scale, M, K, stream);
-    launch_linear_fp8_prequant(
+    return launch_linear_fp8_prequant(
         d_act_fp8, d_act_scale, w, d_out, out_bf16,
         M, N, K, w_row_off, w_col_off, stream,
         1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels);

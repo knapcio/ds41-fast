@@ -10,6 +10,8 @@
 // schedule bijection under `-Wall -Wextra -Werror`.
 // ============================================================================
 
+#include "ds41_config.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -83,12 +85,16 @@ inline bool env_w2_p24a_early_reserve() noexcept {
 //   to `wait_reduce` so neither `signal_tx` nor `reserve_tx` suffers head-of-line
 //   blocking behind `wait_reduce` or cross-stream ping-pong.
 //   0-ULP identical wire bytes & reduction order on both K4 and switchless ring4.
+inline constexpr int kDefaultW2DecoupledTxMode = 2;
+
+inline constexpr int parse_w2_decoupled_tx_mode(
+    const char* v, int default_mode = kDefaultW2DecoupledTxMode
+) noexcept {
+    return ds41::parse_mode_012_with_default(v, default_mode);
+}
+
 inline int env_w2_decoupled_tx_mode() noexcept {
-    const char* v = std::getenv("DS41_W2_DECOUPLED_TX");
-    if (!v || v[0] == '\0') return 0;
-    const int parsed = std::atoi(v);
-    if (parsed <= 0) return 0;
-    return (parsed >= 2) ? 2 : 1;
+    return parse_w2_decoupled_tx_mode(std::getenv("DS41_W2_DECOUPLED_TX"));
 }
 
 inline bool env_w2_decoupled_tx() noexcept {

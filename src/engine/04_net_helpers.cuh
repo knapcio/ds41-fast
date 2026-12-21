@@ -107,6 +107,91 @@ bool recv_all(int fd, void* buf, size_t len) noexcept {
     return true;
 }
 
+bool send_all_deadline(
+    int fd,
+    const void* buf,
+    size_t len,
+    std::chrono::steady_clock::time_point deadline
+) noexcept {
+    if (len == 0u) return true;
+    if (fd < 0 || !buf) return false;
+    const auto* p = static_cast<const uint8_t*>(buf);
+    size_t sent = 0u;
+#ifdef MSG_NOSIGNAL
+    constexpr int kFlags = MSG_NOSIGNAL | MSG_DONTWAIT;
+#else
+    constexpr int kFlags = MSG_DONTWAIT;
+#endif
+    while (sent < len) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        const ssize_t n = ::send(fd, p + sent, len - sent, kFlags);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n == 0) return false;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        if (rem_ms <= 0) rem_ms = 1;
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        const int pr = ::poll(&pfd, 1, rem_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) return false;
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return false;
+    }
+    return true;
+}
+
+bool recv_all_deadline(
+    int fd,
+    void* buf,
+    size_t len,
+    std::chrono::steady_clock::time_point deadline
+) noexcept {
+    if (len == 0u) return true;
+    if (fd < 0 || !buf) return false;
+    auto* p = static_cast<uint8_t*>(buf);
+    size_t got = 0u;
+    while (got < len) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        const ssize_t n = ::recv(fd, p + got, len - got, MSG_DONTWAIT);
+        if (n > 0) {
+            got += static_cast<size_t>(n);
+            continue;
+        }
+        if (n == 0) return false;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        if (rem_ms <= 0) rem_ms = 1;
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int pr = ::poll(&pfd, 1, rem_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) return false;
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return false;
+    }
+    return true;
+}
+
 inline uint64_t fnv1a_update(uint64_t h, const void* data, size_t len) noexcept {
     const auto* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < len; ++i) {

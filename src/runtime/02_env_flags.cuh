@@ -14,7 +14,50 @@ inline bool env_flag_default_on(const char* name) {
 inline bool env_glp_fused_ffn() { return ds41::glp::glp_fused_switches_snapshot().ffn; }
 inline bool env_glp_fused_ag()  { return ds41::glp::glp_fused_switches_snapshot().ag; }
 
-inline bool env_tc_decode_gemv() { return env_flag_default_on("DS41_TC_DECODE_GEMV"); }
+inline thread_local int  g_tl_tc_decode_gemv_override = -1; // -1 = live env, 0/1 = frozen snapshot
+inline thread_local bool g_tl_batch_invariant_exact_active = false;
+inline thread_local int  g_tl_batch_invariant_exact_val = 1;
+struct TcDecodeGemvScopeGuard {
+    int  prev_tc = -1;
+    bool prev_binv_active = false;
+    int  prev_binv_val = 1;
+    TcDecodeGemvScopeGuard(bool active, bool frozen_val, int frozen_binv) noexcept
+        : prev_tc(g_tl_tc_decode_gemv_override),
+          prev_binv_active(g_tl_batch_invariant_exact_active),
+          prev_binv_val(g_tl_batch_invariant_exact_val) {
+        if (active) {
+            g_tl_tc_decode_gemv_override = frozen_val ? 1 : 0;
+            g_tl_batch_invariant_exact_active = true;
+            g_tl_batch_invariant_exact_val = frozen_binv;
+        }
+    }
+    ~TcDecodeGemvScopeGuard() noexcept {
+        g_tl_tc_decode_gemv_override = prev_tc;
+        g_tl_batch_invariant_exact_active = prev_binv_active;
+        g_tl_batch_invariant_exact_val = prev_binv_val;
+    }
+};
+struct TcDecodeGemvSuspendGuard {
+    int  prev_tc = -1;
+    bool prev_binv_active = false;
+    int  prev_binv_val = 1;
+    TcDecodeGemvSuspendGuard() noexcept
+        : prev_tc(g_tl_tc_decode_gemv_override),
+          prev_binv_active(g_tl_batch_invariant_exact_active),
+          prev_binv_val(g_tl_batch_invariant_exact_val) {
+        g_tl_tc_decode_gemv_override = -1;
+        g_tl_batch_invariant_exact_active = false;
+    }
+    ~TcDecodeGemvSuspendGuard() noexcept {
+        g_tl_tc_decode_gemv_override = prev_tc;
+        g_tl_batch_invariant_exact_active = prev_binv_active;
+        g_tl_batch_invariant_exact_val = prev_binv_val;
+    }
+};
+inline bool env_tc_decode_gemv() {
+    if (g_tl_tc_decode_gemv_override >= 0) return g_tl_tc_decode_gemv_override != 0;
+    return env_flag_default_on("DS41_TC_DECODE_GEMV");
+}
 inline bool env_decode_fused()   { return env_flag_default_on("DS41_DECODE_FUSED"); }
 inline bool env_longctx_opt()    { return env_flag_default_on("DS41_LONGCTX_OPT"); }
 inline bool env_longctx_shared_idx() { return env_flag_default_on("DS41_LONGCTX_SHARED_IDX"); }
@@ -117,7 +160,10 @@ inline bool env_bv_gpu_merge()        { return env_flag_default_on("DS41_BV_GPU_
 inline bool env_sp_wo_a2a()           { return env_flag_default_on("DS41_SP_WO_A2A"); }
 inline bool env_enc_cqsp64()          { return ds41::prefill_cqsp64::env_enc_cqsp64_enabled(); }
 inline bool env_prefill_attn_opt()    { return env_flag_default_on("DS41_PREFILL_ATTN_OPT"); }
-inline bool env_prefill_superbatch()  { return env_flag_default_on("DS41_PREFILL_SUPERBATCH"); }
+inline bool env_prefill_superbatch()  {
+    static const bool s_v = env_flag_default_on("DS41_PREFILL_SUPERBATCH");
+    return s_v;
+}
 inline bool env_prefill_mhc_p13e()    { return env_flag_default_on("DS41_PREFILL_MHC_P13E"); }
 inline bool env_prefill_w2_p13e()     { return env_flag_default_on("DS41_PREFILL_W2_P13E"); }
 inline int env_prefill_wob_persist2cta_mode() noexcept {
@@ -400,6 +446,7 @@ __global__ void rt_p25b_combine_scales_kernel(
 }
 
 inline int env_batch_invariant_exact() {
+    if (g_tl_batch_invariant_exact_active) return g_tl_batch_invariant_exact_val;
     const char* v = std::getenv("DS41_BATCH_INVARIANT_EXACT");
     if (!v || !*v) return 1; // Pass 12H: default ON (0-ULP batch-invariant M=1..1024!)
     return std::atoi(v);

@@ -52,10 +52,10 @@ inline constexpr uint64_t kAgreeBitA     = uint64_t{1} << 62;
 inline constexpr uint64_t kAgreeBitB     = uint64_t{1} << 63;
 inline constexpr uint64_t kAgreeBitsMask = kAgreeBitA | kAgreeBitB;
 
-// Opt-in flag (default 0 for isolated A/B; set DS41_PREFILL_SWA_BOUNDARY_AG=1 to enable).
-inline bool parse_env_flag(const char* v) noexcept {
-    if (!v || v[0] == '\0') return false;
-    return std::atoi(v) != 0;
+inline constexpr bool kDefaultSwaBoundaryAg = true;
+
+inline constexpr bool parse_env_flag(const char* v, bool default_val = kDefaultSwaBoundaryAg) noexcept {
+    return ds41::parse_bool_with_default(v, default_val);
 }
 
 inline bool env_enabled() noexcept {

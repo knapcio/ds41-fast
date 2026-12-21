@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #if defined(__linux__) || defined(__APPLE__)
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -91,8 +93,21 @@ public:
         return true;
     }
 
+    bool read_exact_until(void* dst, size_t n, std::chrono::steady_clock::time_point /*deadline*/) noexcept {
+        return read_exact(dst, n);
+    }
+
+    bool read_exact_deadline(void* dst, size_t n, int64_t /*timeout_ms*/) noexcept {
+        return read_exact(dst, n);
+    }
+
     size_t remaining() const noexcept { return len_ - pos_; }
     size_t consumed() const noexcept { return pos_; }
+    bool   exhausted() const noexcept { return pos_ == len_; }
+    void   set_deadline(std::chrono::steady_clock::time_point) noexcept {}
+    void   set_deadline_if_unset(std::chrono::steady_clock::time_point) noexcept {}
+    void   tighten_deadline(std::chrono::steady_clock::time_point) noexcept {}
+    void   clear_deadline() noexcept {}
 
 private:
     const uint8_t* data_ = nullptr;
@@ -111,21 +126,30 @@ public:
     void reset() noexcept {
         head_ = 0u;
         tail_ = 0u;
+        has_buffered_since_ = false;
     }
 
     size_t available() const noexcept { return tail_ - head_; }
     bool has_buffered() const noexcept { return head_ < tail_; }
+    std::chrono::steady_clock::time_point buffered_since_or_now() const noexcept {
+        return (has_buffered() && has_buffered_since_) ? buffered_since_ : std::chrono::steady_clock::now();
+    }
 
     // Inject bytes directly (useful for host unit testing without sockets).
     bool feed_bytes(const void* src, size_t n) noexcept {
         if (n == 0u) return true;
         if (!src) return false;
+        const bool was_empty = !has_buffered();
         compact_if_needed(n);
         if (n > buf_.size() - tail_) {
             buf_.resize(tail_ + n);
         }
         std::memcpy(buf_.data() + tail_, src, n);
         tail_ += n;
+        if (was_empty) {
+            buffered_since_ = std::chrono::steady_clock::now();
+            has_buffered_since_ = true;
+        }
         return true;
     }
 
@@ -136,11 +160,14 @@ public:
         if (has_buffered()) return static_cast<int>(available());
         head_ = 0u;
         tail_ = 0u;
+        has_buffered_since_ = false;
         if (fd < 0) return -1;
         for (;;) {
             ssize_t r = ::recv(fd, buf_.data(), buf_.size(), MSG_DONTWAIT);
             if (r > 0) {
                 tail_ = static_cast<size_t>(r);
+                buffered_since_ = std::chrono::steady_clock::now();
+                has_buffered_since_ = true;
                 return static_cast<int>(r);
             }
             if (r == 0) return -1; // peer closed
@@ -166,6 +193,7 @@ public:
             if (head_ == tail_) {
                 head_ = 0u;
                 tail_ = 0u;
+                has_buffered_since_ = false;
             }
         }
         if (need == 0u) return true;
@@ -191,6 +219,7 @@ public:
         while (need > 0u) {
             head_ = 0u;
             tail_ = 0u;
+            has_buffered_since_ = false;
             ssize_t r = ::recv(fd, buf_.data(), buf_.size(), 0);
             if (r < 0) {
                 if (errno == EINTR) continue;
@@ -206,9 +235,127 @@ public:
             if (head_ == tail_) {
                 head_ = 0u;
                 tail_ = 0u;
+                has_buffered_since_ = false;
+            } else {
+                buffered_since_ = std::chrono::steady_clock::now();
+                has_buffered_since_ = true;
             }
         }
         return true;
+    }
+
+    // Unified deadline-bounded exact read (VMM + A4 Vision): enforces one absolute steady_clock
+    // deadline before every buffered take or I/O attempt, pre-buffers small reads with arrival
+    // timestamps (`buffered_since_`), and reports `*timed_out_out = true` on expiry.
+    bool read_exact_until(
+        int fd,
+        void* dst,
+        size_t n,
+        std::chrono::steady_clock::time_point deadline,
+        bool* timed_out_out = nullptr
+    ) noexcept {
+        if (timed_out_out) *timed_out_out = false;
+        if (n == 0u) return true;
+        if (!dst) return false;
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t need = n;
+
+        if (has_buffered()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                if (timed_out_out) *timed_out_out = true;
+                return false;
+            }
+            const size_t take = (available() < need) ? available() : need;
+            std::memcpy(out, buf_.data() + head_, take);
+            head_ += take;
+            out += take;
+            need -= take;
+            if (head_ == tail_) {
+                head_ = 0u;
+                tail_ = 0u;
+                has_buffered_since_ = false;
+            }
+        }
+        if (need == 0u) return true;
+        if (fd < 0) return false;
+
+        auto wait_readable = [&]() noexcept -> bool {
+            for (;;) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    if (timed_out_out) *timed_out_out = true;
+                    return false;
+                }
+                const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                const int wait_ms = (rem_ms <= 0) ? 1 : ((rem_ms > 60000) ? 60000 : static_cast<int>(rem_ms));
+                struct pollfd pfd{};
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                const int pr = ::poll(&pfd, 1, wait_ms);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (pr == 0) {
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        if (timed_out_out) *timed_out_out = true;
+                        return false;
+                    }
+                    continue;
+                }
+                if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return false;
+                return true;
+            }
+        };
+
+        if (need >= 16384u) {
+            while (need > 0u) {
+                if (!wait_readable()) return false;
+                ssize_t r = ::recv(fd, out, need, MSG_DONTWAIT);
+                if (r < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                    return false;
+                }
+                if (r == 0) return false;
+                out += static_cast<size_t>(r);
+                need -= static_cast<size_t>(r);
+            }
+            return true;
+        }
+
+        while (need > 0u) {
+            if (!wait_readable()) return false;
+            head_ = 0u;
+            tail_ = 0u;
+            has_buffered_since_ = false;
+            ssize_t r = ::recv(fd, buf_.data(), buf_.size(), MSG_DONTWAIT);
+            if (r < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            tail_ = static_cast<size_t>(r);
+            const size_t take = (tail_ < need) ? tail_ : need;
+            std::memcpy(out, buf_.data(), take);
+            head_ = take;
+            out += take;
+            need -= take;
+            if (head_ == tail_) {
+                head_ = 0u;
+                tail_ = 0u;
+                has_buffered_since_ = false;
+            } else {
+                buffered_since_ = std::chrono::steady_clock::now();
+                has_buffered_since_ = true;
+            }
+        }
+        return true;
+    }
+
+    bool read_exact_deadline(int fd, void* dst, size_t n, int64_t timeout_ms) noexcept {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 1);
+        return read_exact_until(fd, dst, n, deadline);
     }
 #endif
 
@@ -221,6 +368,7 @@ public:
         if (head_ == tail_) {
             head_ = 0u;
             tail_ = 0u;
+            has_buffered_since_ = false;
         }
         return true;
     }
@@ -230,6 +378,7 @@ private:
         if (head_ == tail_) {
             head_ = 0u;
             tail_ = 0u;
+            has_buffered_since_ = false;
             return;
         }
         if (incoming > buf_.size() - tail_ && head_ > 0u) {
@@ -243,6 +392,8 @@ private:
     std::vector<uint8_t> buf_;
     size_t head_ = 0u;
     size_t tail_ = 0u;
+    bool has_buffered_since_ = false;
+    std::chrono::steady_clock::time_point buffered_since_{};
 };
 
 // Adapter pairing a `CtrlRxBuffer` + socket fd behind the same `read_exact(dst, n)` interface
@@ -251,12 +402,123 @@ private:
 class TcpBufferedByteReader {
 public:
     TcpBufferedByteReader(CtrlRxBuffer& buf, int fd) noexcept : buf_(buf), fd_(fd) {}
-    bool read_exact(void* dst, size_t n) noexcept { return buf_.read_exact(fd_, dst, n); }
+    TcpBufferedByteReader(
+        CtrlRxBuffer& buf,
+        int fd,
+        std::chrono::steady_clock::time_point deadline
+    ) noexcept
+        : buf_(buf),
+          fd_(fd),
+          has_deadline_(deadline != std::chrono::steady_clock::time_point::max()),
+          deadline_(deadline) {}
+
+    bool read_exact(void* dst, size_t n) noexcept {
+        if (has_deadline_) {
+            return buf_.read_exact_until(fd_, dst, n, deadline_, &timed_out_);
+        }
+        return buf_.read_exact(fd_, dst, n);
+    }
+    bool read_exact_until(void* dst, size_t n, std::chrono::steady_clock::time_point deadline) noexcept {
+        const auto eff_dl = (has_deadline_ && deadline_ < deadline) ? deadline_ : deadline;
+        return buf_.read_exact_until(fd_, dst, n, eff_dl, &timed_out_);
+    }
+    bool read_exact_deadline(void* dst, size_t n, int64_t timeout_ms) noexcept {
+        const auto dl = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 1);
+        return buf_.read_exact_until(fd_, dst, n, dl, &timed_out_);
+    }
+    bool timed_out() const noexcept { return timed_out_; }
+    bool exhausted() const noexcept { return true; }
+    void set_deadline(std::chrono::steady_clock::time_point dl) noexcept {
+        if (dl == std::chrono::steady_clock::time_point::max()) {
+            clear_deadline();
+        } else {
+            has_deadline_ = true;
+            deadline_ = dl;
+        }
+    }
+    void set_deadline_if_unset(std::chrono::steady_clock::time_point dl) noexcept {
+        if (!has_deadline_ && dl != std::chrono::steady_clock::time_point::max()) {
+            has_deadline_ = true;
+            deadline_ = dl;
+        }
+    }
+    void tighten_deadline(std::chrono::steady_clock::time_point dl) noexcept {
+        if (dl == std::chrono::steady_clock::time_point::max()) return;
+        if (!has_deadline_ || dl < deadline_) {
+            has_deadline_ = true;
+            deadline_ = dl;
+        }
+    }
+    void clear_deadline() noexcept {
+        has_deadline_ = false;
+        deadline_ = std::chrono::steady_clock::time_point::max();
+    }
 private:
     CtrlRxBuffer& buf_;
     int fd_ = -1;
+    bool has_deadline_ = false;
+    bool timed_out_ = false;
+    std::chrono::steady_clock::time_point deadline_{};
 };
+
+// Constructs a deadline-bounded reader for a TCP control frame once its first byte is buffered:
+// uses `abs_deadline` when a staged/suspended deadline is active; otherwise, if a full header
+// (`complete_header_bytes`) is already buffered in memory (e.g. a second pipelined command behind
+// a long-running first command), avoids expiring the already-complete header on stale arrival time,
+// while still bounding any partial header awaiting network progress to `default_frame_deadline_ms`.
+inline TcpBufferedByteReader make_framed_tcp_reader(
+    CtrlRxBuffer& buf,
+    int fd,
+    bool has_abs_deadline,
+    std::chrono::steady_clock::time_point abs_deadline,
+    uint32_t default_frame_deadline_ms,
+    size_t complete_header_bytes = 0u
+) noexcept {
+    if (!has_abs_deadline && complete_header_bytes > 0u && buf.available() >= complete_header_bytes) {
+        return TcpBufferedByteReader(buf, fd);
+    }
+    const auto frame_dl = has_abs_deadline
+        ? abs_deadline
+        : (buf.buffered_since_or_now() + std::chrono::milliseconds(default_frame_deadline_ms));
+    return TcpBufferedByteReader(buf, fd, frame_dl);
+}
 #endif
+
+// Distinct named CMD_EVICT_PARKED flags + single shared wire validator used by both the
+// control-plane parser (`06_cluster_mesh.cuh`) and worker dispatcher (`11_worker_step.cuh`).
+inline constexpr uint32_t kEvictFlagVmmAck       = 1u << 0; // forced-TCP VMM eviction requiring nonzero monotonic tx_id + ACK
+inline constexpr uint32_t kEvictFlagVerifiedVote = 1u << 1; // verified eviction followed by cross-rank vote_all_ranks
+inline constexpr uint32_t kEvictFlagValidMask    = kEvictFlagVmmAck | kEvictFlagVerifiedVote;
+static_assert((kEvictFlagVmmAck & kEvictFlagVerifiedVote) == 0u, "CMD_EVICT_PARKED flags must be disjoint");
+
+enum class EvictParkedMode : uint8_t {
+    Invalid      = 0,
+    Ordinary     = 1, // flags == 0, tx_id == 0
+    VmmAck       = 2, // flags == kEvictFlagVmmAck, tx_id != 0 and monotonic wrt last_vmm_tx_id
+    VerifiedVote = 3, // flags == kEvictFlagVerifiedVote, tx_id == 0
+};
+
+inline constexpr EvictParkedMode validate_evict_parked_wire(
+    uint32_t flags,
+    uint32_t tx_id,
+    uint32_t last_vmm_tx_id,
+    bool check_monotonic = true
+) noexcept {
+    if ((flags & ~kEvictFlagValidMask) != 0u) return EvictParkedMode::Invalid;
+    const bool has_vmm  = (flags & kEvictFlagVmmAck) != 0u;
+    const bool has_vote = (flags & kEvictFlagVerifiedVote) != 0u;
+    if (has_vmm && has_vote) return EvictParkedMode::Invalid;
+    if (has_vmm) {
+        if (tx_id == 0u) return EvictParkedMode::Invalid;
+        if (check_monotonic && last_vmm_tx_id != 0u && !seq_is_behind(last_vmm_tx_id, tx_id)) {
+            return EvictParkedMode::Invalid;
+        }
+        return EvictParkedMode::VmmAck;
+    }
+    if (tx_id != 0u) return EvictParkedMode::Invalid;
+    return has_vote ? EvictParkedMode::VerifiedVote : EvictParkedMode::Ordinary;
+}
 
 // Strict FIFO ordering & credit-window sync state between RDMA ctrl and TCP ctrl on workers.
 struct RdmaCtrlSyncState {

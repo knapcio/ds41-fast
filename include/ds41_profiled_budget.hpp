@@ -16,6 +16,8 @@
 // The graph-size objective follows DeepSeek's DeepInfer (MIT), csrc/engine/mtp_varlen.hpp. This is an
 // independent implementation; DeepInfer's online latency correction is deliberately not used.
 
+#include "ds41_conc_unify.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -28,13 +30,21 @@
 
 namespace ds41::profiled_budget {
 
-inline constexpr int kMinBatch = 2;
-inline constexpr int kMaxBatch = 16;
-inline constexpr int kMaxRows  = 64; // certified LM head and single-CTA router limit
+inline constexpr int kMinBatch    = 2;
+inline constexpr int kMaxBatch    = 16;
+inline constexpr int kExtMaxBatch = 64; // extended concurrency ceiling under DS41_CONC_UNIFY=1 / DS41_PROFILED_BUDGET_MAX_C
+inline constexpr int kMaxRows     = 64; // default certified LM head and single-CTA router limit
+inline constexpr int kExtMaxRows  = 96; // extended certified LM head ceiling (matches kDecodeGraphMaxM)
 
 // Graph sizes the planner may choose: every M up to 24, then the canonical decode buckets.
 inline constexpr bool feasible_rows(int m) noexcept {
     return (m >= 1 && m <= 24) || m == 28 || m == 32 || m == 36 || m == 40 || m == 48 || m == 56 || m == 64;
+}
+
+// Extended canonical decode bucket predicate for M <= 96 (adds canonical buckets 80, 96).
+inline constexpr bool feasible_rows_ext(int m, int max_rows = kMaxRows) noexcept {
+    if (m > max_rows) return false;
+    return feasible_rows(m) || (max_rows > kMaxRows && (m == 80 || m == 96));
 }
 
 // Verify-forward milliseconds at fixed row counts, per concurrency. Linear in between.
@@ -60,19 +70,35 @@ struct CostTable {
     float ctx_ms_per_1k  = 0.27f;
     float ctx_max_tokens = 8192.0f;
 
+    // Additional per-slot concurrency cost above the C=16 anchor (calibrated to GB10 TP4 C=32/64).
+    float extra_conc_ms_per_slot = 0.55f;
+
     float forward_ms(int rows, int conc) const noexcept {
-        const int m = std::max(1, std::min(rows, kKnotRows.back()));
+        const int m_clamped = std::max(1, std::min(rows, kKnotRows.back()));
         size_t k = 1;
-        while (k + 1 < kKnotRows.size() && m > kKnotRows[k]) ++k;
-        const float tm = static_cast<float>(m - kKnotRows[k - 1]) /
+        while (k + 1 < kKnotRows.size() && m_clamped > kKnotRows[k]) ++k;
+        const float tm = static_cast<float>(m_clamped - kKnotRows[k - 1]) /
                          static_cast<float>(kKnotRows[k] - kKnotRows[k - 1]);
-        const auto at = [&](size_t a) noexcept { return ms[a][k - 1] + tm * (ms[a][k] - ms[a][k - 1]); };
-        const int c = std::max(kAnchorConc.front(), std::min(conc, kAnchorConc.back()));
+        const auto at = [&](size_t a) noexcept {
+            float v = ms[a][k - 1] + tm * (ms[a][k] - ms[a][k - 1]);
+            if (rows > kKnotRows.back()) {
+                const float tail_slope = (ms[a][kNumKnots - 1] - ms[a][kNumKnots - 2]) /
+                                         static_cast<float>(kKnotRows[kNumKnots - 1] - kKnotRows[kNumKnots - 2]);
+                v += tail_slope * static_cast<float>(std::min(rows, kExtMaxRows) - kKnotRows.back());
+            }
+            return v;
+        };
+        const int c_clamped = std::max(kAnchorConc.front(), std::min(conc, kAnchorConc.back()));
         size_t a = 1;
-        while (a + 1 < kAnchorConc.size() && c > kAnchorConc[a]) ++a;
-        const float tc = static_cast<float>(c - kAnchorConc[a - 1]) /
+        while (a + 1 < kAnchorConc.size() && c_clamped > kAnchorConc[a]) ++a;
+        const float tc = static_cast<float>(c_clamped - kAnchorConc[a - 1]) /
                          static_cast<float>(kAnchorConc[a] - kAnchorConc[a - 1]);
-        return at(a - 1) + tc * (at(a) - at(a - 1));
+        float res = at(a - 1) + tc * (at(a) - at(a - 1));
+        if (conc > kAnchorConc.back()) {
+            const int extra_c = std::min(conc, kExtMaxBatch) - kAnchorConc.back();
+            res += extra_conc_ms_per_slot * static_cast<float>(extra_c);
+        }
+        return res;
     }
 
     float step_ms(int rows, int conc, int drafting, float mean_ctx) const noexcept {
@@ -106,32 +132,62 @@ struct CostTable {
         *this = next;
         return true;
     }
+
+    bool equals(const CostTable& o) const noexcept {
+        return ms == o.ms &&
+               overhead_ms == o.overhead_ms &&
+               overhead_per_draft_ms == o.overhead_per_draft_ms &&
+               ctx_ms_per_1k == o.ctx_ms_per_1k &&
+               ctx_max_tokens == o.ctx_max_tokens &&
+               extra_conc_ms_per_slot == o.extra_conc_ms_per_slot;
+    }
+
+    uint64_t digest() const noexcept {
+        uint64_t h = 0x504254424C303031ULL; // "PBTBL001"
+        auto mix_f = [&](float f) noexcept {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &f, sizeof(bits));
+            for (int i = 0; i < 4; ++i) {
+                h ^= static_cast<uint64_t>((bits >> (8 * i)) & 0xFFu);
+                h *= 1099511628211ULL;
+            }
+        };
+        for (const auto& row : ms) {
+            for (float v : row) mix_f(v);
+        }
+        mix_f(overhead_ms);
+        mix_f(overhead_per_draft_ms);
+        mix_f(ctx_ms_per_1k);
+        mix_f(ctx_max_tokens);
+        mix_f(extra_conc_ms_per_slot);
+        return h ? h : 0x504254424C303031ULL;
+    }
 };
 
 struct Config {
-    bool      enabled  = false; // DS41_PROFILED_BUDGET (off until it is qualified on TP4)
-    bool      sweep    = false; // DS41_PROFILED_BUDGET_SWEEP (calibration only: cycles Q and logs step times)
-    int       max_rows = kMaxRows; // DS41_PROFILED_BUDGET_MAX_M
+    bool      enabled        = false;     // DS41_PROFILED_BUDGET (default off; enabled by DS41_CONC_UNIFY=1)
+    bool      sweep          = false;     // DS41_PROFILED_BUDGET_SWEEP (calibration only: cycles Q and logs step times)
+    int       max_batch      = kMaxBatch; // DS41_PROFILED_BUDGET_MAX_C (default 16; 64 under DS41_CONC_UNIFY=1)
+    int       max_rows       = kMaxRows;  // DS41_PROFILED_BUDGET_MAX_M (default 64; 96 under DS41_CONC_UNIFY=1; independent of CertINT8)
     bool      table_rejected = false;
     CostTable cost{};
 
     static Config from_env() noexcept {
         Config c;
-        const auto flag = [](const char* name, bool def) noexcept {
-            const char* v = std::getenv(name);
-            return (v && *v) ? std::atoi(v) != 0 : def;
-        };
-        c.enabled = flag("DS41_PROFILED_BUDGET", false);
-        c.sweep   = flag("DS41_PROFILED_BUDGET_SWEEP", false);
-        if (const char* v = std::getenv("DS41_PROFILED_BUDGET_MAX_M"); v && *v) {
-            const int m = std::atoi(v);
-            if (m >= kMinBatch && m <= kMaxRows) c.max_rows = m;
-        }
+        const auto cu = ds41::conc_unify::EffectiveConfig::from_env();
+        c.enabled   = cu.profiled_budget_enabled;
+        c.sweep     = cu.profiled_budget_sweep;
+        c.max_batch = cu.profiled_budget_max_c;
+        c.max_rows  = cu.profiled_budget_max_m;
         if (const char* v = std::getenv("DS41_PROFILED_BUDGET_TABLE"); v && *v) c.table_rejected = !c.cost.parse(v);
         return c;
     }
 
-    bool applies(int active) const noexcept { return enabled && active >= kMinBatch && active <= kMaxBatch; }
+    uint64_t table_digest() const noexcept {
+        return cost.equals(CostTable{}) ? 0ULL : cost.digest();
+    }
+
+    bool applies(int active) const noexcept { return enabled && active >= kMinBatch && active <= max_batch; }
 };
 
 // P(draft at `depth` is accepted | its prefix was accepted), from the shortlist posterior `pi`, the
@@ -187,7 +243,17 @@ inline Plan plan(const std::vector<std::vector<float>>& survival, int max_depth,
     best.rows     = B;
     best.expected = static_cast<float>(B);
     best.step_ms  = cost.step_ms(B, B, drafting, mean_ctx);
-    const int target = sweep ? B + static_cast<int>((epoch * 7u) % static_cast<uint64_t>(cap - B + 1)) : 0;
+    int target = 0;
+    if (sweep) {
+        int sweep_buckets[kExtMaxRows + 1];
+        int n_sweep = 0;
+        for (int r = B; r <= cap; ++r) {
+            if (r == B || feasible_rows_ext(r, cap)) {
+                sweep_buckets[n_sweep++] = r;
+            }
+        }
+        target = (n_sweep > 0) ? sweep_buckets[epoch % static_cast<uint64_t>(n_sweep)] : B;
+    }
 
     std::vector<int>   cur(static_cast<size_t>(B), 0);
     std::vector<float> prev(static_cast<size_t>(B), 1.0f);
@@ -212,8 +278,8 @@ inline Plan plan(const std::vector<std::vector<float>>& survival, int max_depth,
         expected += win_p;
         if (sweep) {
             if (rows > target) break;
-            if (!feasible_rows(rows)) continue;
-        } else if (!feasible_rows(rows)) {
+            if (!feasible_rows_ext(rows, cap)) continue;
+        } else if (!feasible_rows_ext(rows, cap)) {
             continue;
         }
         const float ms = cost.step_ms(rows, B, drafting, mean_ctx);

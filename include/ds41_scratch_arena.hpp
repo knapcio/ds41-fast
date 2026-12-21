@@ -84,14 +84,14 @@ inline constexpr bool checked_align_up(size_t bytes, size_t& out) noexcept {
     return true;
 }
 
-inline bool pf_scratch_value_recognised(const char* raw) noexcept {
-    if (!raw || raw[0] == '\0') return true;
-    return (std::strcmp(raw, "0") == 0) || (std::strcmp(raw, "1") == 0);
+inline constexpr bool kDefaultPfScratch = true;
+
+inline constexpr bool pf_scratch_value_recognised(const char* raw) noexcept {
+    return ds41::bool_value_recognised(raw);
 }
 
-inline bool parse_pf_scratch_env(const char* raw) noexcept {
-    if (!raw || raw[0] == '\0') return false;
-    return std::strcmp(raw, "1") == 0;
+inline constexpr bool parse_pf_scratch_env(const char* raw, bool default_val = kDefaultPfScratch) noexcept {
+    return ds41::parse_bool_with_default(raw, default_val);
 }
 
 inline bool env_pf_scratch() noexcept {

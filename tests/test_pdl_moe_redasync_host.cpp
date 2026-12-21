@@ -15,46 +15,47 @@
 int main() {
     namespace lpt = ds41::decode_moe_lpt;
 
-    // 1. Default OFF when unset; strict opt-in ("1" only).
+    // 1. Standard kill-switch parsing ("0"/"1" + boolean aliases; malformed fails safe).
     unsetenv("DS41_C1_MOE_PDL_REDASYNC");
-    assert(lpt::c1_moe_pdl_redasync_enabled() == false);
-    assert(lpt::parse_c1_moe_pdl_redasync(nullptr) == false);
-    assert(lpt::parse_c1_moe_pdl_redasync("") == false);
-    assert(lpt::parse_c1_moe_pdl_redasync("0") == false);
-    assert(lpt::parse_c1_moe_pdl_redasync("false") == false);
-    assert(lpt::parse_c1_moe_pdl_redasync("off") == false);
-    assert(lpt::parse_c1_moe_pdl_redasync("2") == false);
-    assert(lpt::parse_c1_moe_pdl_redasync("10") == false);
-    assert(lpt::parse_c1_moe_pdl_redasync("true") == false);
-    assert(lpt::parse_c1_moe_pdl_redasync("1") == true);
+    assert(lpt::c1_moe_pdl_redasync_enabled() == lpt::kDefaultC1MoePdlRedasync);
+    assert(lpt::parse_c1_moe_pdl_redasync(nullptr, false) == false);
+    assert(lpt::parse_c1_moe_pdl_redasync("", false) == false);
+    assert(lpt::parse_c1_moe_pdl_redasync(nullptr, true) == true);
+    assert(lpt::parse_c1_moe_pdl_redasync("", true) == true);
+    assert(lpt::parse_c1_moe_pdl_redasync("0", true) == false);
+    assert(lpt::parse_c1_moe_pdl_redasync("false", true) == false);
+    assert(lpt::parse_c1_moe_pdl_redasync("off", true) == false);
+    assert(lpt::parse_c1_moe_pdl_redasync("no", true) == false);
+    assert(lpt::parse_c1_moe_pdl_redasync("2", true) == false);
+    assert(lpt::parse_c1_moe_pdl_redasync("10", true) == false);
+    assert(lpt::parse_c1_moe_pdl_redasync("1", false) == true);
+    assert(lpt::parse_c1_moe_pdl_redasync("true", false) == true);
+    assert(lpt::parse_c1_moe_pdl_redasync("yes", false) == true);
+    assert(lpt::parse_c1_moe_pdl_redasync("on", false) == true);
 
-    // 2. StartupAgreement digest identity against frozen v0.8.0 baseline when OFF,
-    //    and fail-closed cross-rank rejection when mixed ON vs OFF.
-    assert(ds41::c1::pdl_redasync_startup_tag(false) == 0ULL);
-    assert(ds41::c1::pdl_redasync_startup_tag(true) == 0x50444C5245444131ULL);
+    // 2. StartupAgreement digest unconditionally folds frozen C1 dispatch controls
+    //    (even when red.async is OFF) and fails closed when ON vs OFF or any
+    //    transport-relevant C1 dispatch control differs across ranks.
+    const uint32_t ctrl_all = ds41::c1::pack_pdl_redasync_control_flags(true, true, true, true, true);
+    const uint64_t tag_off = ds41::c1::pdl_redasync_startup_tag(false, ctrl_all);
+    const uint64_t tag_on  = ds41::c1::pdl_redasync_startup_tag(true, ctrl_all);
+    assert(tag_off != 0ULL);
+    assert(tag_on != 0ULL);
+    assert(tag_on != tag_off);
 
-    constexpr uint64_t kFrozenV080Digest = 0xf5b94a6714cedc69ULL;
-    const uint64_t rev_off = ds41::kStartupProtocolRev ^ ds41::c1::pdl_redasync_startup_tag(false);
-    const uint64_t rev_on  = ds41::kStartupProtocolRev ^ ds41::c1::pdl_redasync_startup_tag(true);
-    assert(rev_off == ds41::kStartupProtocolRev);
-    assert(rev_on != rev_off);
-
-    const uint64_t d_v080 = ds41::startup_runtime_config_digest_u64(
-        true, true, true, 32, 1.0,
-        true, true, true, 0, true, 0, true, true, 7, 1, 16ULL);
+    auto fnv1a_fold = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
+        for (unsigned i = 0u; i < 8u; ++i) {
+            h ^= (v >> (i * 8u)) & 0xFFULL;
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
     const uint64_t d_base = ds41::startup_runtime_config_digest_u64(
         true, true, true, 32, 1.0,
         true, true, true, 0, true, 0, true, true, 7, 1, ds41::kStartupProtocolRev);
-    const uint64_t d_off = ds41::startup_runtime_config_digest_u64(
-        true, true, true, 32, 1.0,
-        true, true, true, 0, true, 0, true, true, 7, 1, rev_off);
-    const uint64_t d_on = ds41::startup_runtime_config_digest_u64(
-        true, true, true, 32, 1.0,
-        true, true, true, 0, true, 0, true, true, 7, 1, rev_on);
-    assert(d_v080 == kFrozenV080Digest);
-    assert(d_base != kFrozenV080Digest);
-    assert(d_off == d_base);
-    assert(d_on != d_base);
+    const uint64_t d_off = fnv1a_fold(d_base, tag_off);
+    const uint64_t d_on  = fnv1a_fold(d_base, tag_on);
+    assert(d_on != d_off);
 
     ds41::StartupAgreement ranks[4]{};
     for (int r = 0; r < 4; ++r) {
@@ -70,6 +71,31 @@ int main() {
     ranks[3].binary_digest_u64 = d_off;
     assert(!ds41::verify_cluster_agreement(ranks, 4, &err));
     assert(err.find("binary_digest_u64") != std::string::npos);
+
+    // Every individual C1 dispatch control bit must fail closed across ranks
+    // both when red.async is ON and when red.async is OFF.
+    const uint32_t ctrl_variants[] = {
+        ds41::c1::pack_pdl_redasync_control_flags(false, true,  true,  true,  true),  // DS41_C1_W1W3
+        ds41::c1::pack_pdl_redasync_control_flags(true,  false, true,  true,  true),  // DS41_C1_W2
+        ds41::c1::pack_pdl_redasync_control_flags(true,  true,  false, true,  true),  // DS41_LPT_SPLIT_SHARED_OVERLAP
+        ds41::c1::pack_pdl_redasync_control_flags(true,  true,  true,  false, true),  // DS41_WIDE_SH
+        ds41::c1::pack_pdl_redasync_control_flags(true,  true,  true,  true,  false), // DS41_DECODE_PDL
+    };
+    for (uint32_t bad_ctrl : ctrl_variants) {
+        const uint64_t bad_tag_on = ds41::c1::pdl_redasync_startup_tag(true, bad_ctrl);
+        assert(bad_tag_on != tag_on);
+        for (int r = 0; r < 4; ++r) ranks[r].binary_digest_u64 = d_on;
+        ranks[3].binary_digest_u64 = fnv1a_fold(d_base, bad_tag_on);
+        assert(!ds41::verify_cluster_agreement(ranks, 4, &err));
+        assert(err.find("binary_digest_u64") != std::string::npos);
+
+        const uint64_t bad_tag_off = ds41::c1::pdl_redasync_startup_tag(false, bad_ctrl);
+        assert(bad_tag_off != tag_off);
+        for (int r = 0; r < 4; ++r) ranks[r].binary_digest_u64 = d_off;
+        ranks[3].binary_digest_u64 = fnv1a_fold(d_base, bad_tag_off);
+        assert(!ds41::verify_cluster_agreement(ranks, 4, &err));
+        assert(err.find("binary_digest_u64") != std::string::npos);
+    }
 
     // 3. Shared production eligibility predicate (exact M=1..8, H=5120, I=576, split, mode=0,
     //    DMR in {0,1}, C1 W1W3 & W2 both on, and use_pdl=true precedence).
@@ -90,11 +116,11 @@ int main() {
     assert(!lpt::c1_moe_pdl_redasync_supported(6, ds41::kHiddenSize, ds41::kMoeInterPerRank, true, 0, 1, true, false, true));
 
     // 4. Disjoint lpt_state slot ownership check:
-    //    W1/W3 resets {0, 4, 6}; W2 resets {1, 3, 5, 16..16+47}.
+    //    W1/W3 resets {0, 4, 6}; W2 resets {1, 3, 5, 7, 16..16+47}.
     static_assert(lpt::kLptStateOffDone == 16);
     static_assert(lpt::kLptStateOffDone + lpt::kLptMaxExperts <= lpt::kLptStateU32Count);
     const std::set<int> w1_reset_slots = {0, 4, 6};
-    std::set<int> w2_reset_slots = {1, 3, 5};
+    std::set<int> w2_reset_slots = {1, 3, 5, 7};
     for (int ei = 0; ei < 8 * ds41::kTopK; ++ei) {
         w2_reset_slots.insert(lpt::kLptStateOffDone + ei);
     }

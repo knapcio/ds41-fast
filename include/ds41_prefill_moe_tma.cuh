@@ -396,7 +396,7 @@ void rt_prefill_moe_w1w3_tma_64x96_kernel(
     bool sp_aligned16 = false;
     uint8_t mode_row = 0u, base_row = 0u;
     uint32_t hw0 = 0u, hw1 = 0u, hw2 = 0u, hw3 = 0u, hw4 = 0u;
-    const bool preload_m1 = (k_blks <= 160);
+    const bool preload_m1 = (k_blks == 160);
     auto ld_u32_ua = [](const uint8_t* p) -> uint32_t {
         return static_cast<uint32_t>(__ldg(p))
              | (static_cast<uint32_t>(__ldg(p + 1)) << 8)
@@ -455,6 +455,8 @@ void rt_prefill_moe_w1w3_tma_64x96_kernel(
     const CUtensorMap* tm3_ptr = USE_GRID_CONST ? &tmW3_all : (d_w3_tmaps + e);
     const uint64_t ef = ds41::prefill_tma::tma_evict_first_pol();
     const uint64_t el = ds41::prefill_tma::tma_evict_last_pol();
+    // Evict single-use / final M-tile streaming MoE weights first so reused x_fp8 stays hot in L2.
+    const uint64_t w_pol = (m_off + M_TILE < e_cnt) ? el : ef;
     uint32_t xb0 = 0x7F7F7F7Fu, xb1 = 0x7F7F7F7Fu, xb2 = 0x7F7F7F7Fu, xb3 = 0x7F7F7F7Fu;
     uint32_t sb0 = 0x7F7F7F7Fu, sb1 = 0x7F7F7F7Fu, sb2 = 0x7F7F7F7Fu, sb3 = 0x7F7F7F7Fu;
 
@@ -464,11 +466,11 @@ void rt_prefill_moe_w1w3_tma_64x96_kernel(
         if (tid == 0) {
             ds41::prefill_tma::tma_mbar_arrive_expect_tx(&sm.mbar[st], kTxBytes);
             if constexpr (USE_GRID_CONST) {
-                p18c_tma_load_2d(&sm.smB1[st][0], &tmW1_all, k0 >> 1, tm_row, &sm.mbar[st]);
-                p18c_tma_load_2d(&sm.smB3[st][0], &tmW3_all, k0 >> 1, tm_row, &sm.mbar[st]);
+                ds41::prefill_tma::tma_load_2d_hint(&sm.smB1[st][0], &tmW1_all, k0 >> 1, tm_row, &sm.mbar[st], w_pol);
+                ds41::prefill_tma::tma_load_2d_hint(&sm.smB3[st][0], &tmW3_all, k0 >> 1, tm_row, &sm.mbar[st], w_pol);
             } else {
-                p18c_tma_load_2d(&sm.smB1[st][0], tm1_ptr, k0 >> 1, tm_row, &sm.mbar[st]);
-                p18c_tma_load_2d(&sm.smB3[st][0], tm3_ptr, k0 >> 1, tm_row, &sm.mbar[st]);
+                ds41::prefill_tma::tma_load_2d_hint(&sm.smB1[st][0], tm1_ptr, k0 >> 1, tm_row, &sm.mbar[st], w_pol);
+                ds41::prefill_tma::tma_load_2d_hint(&sm.smB3[st][0], tm3_ptr, k0 >> 1, tm_row, &sm.mbar[st], w_pol);
             }
         }
         uint4* dstA = &sm.smA[st][0];
@@ -486,11 +488,18 @@ void rt_prefill_moe_w1w3_tma_64x96_kernel(
         const int sub = ks & 3;
         if (tid < M_TILE) {
             if (x_sc_row_ptr != nullptr) {
-                if (sub == 0) {
-                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(x_sc_row_ptr + kb0));
-                    xb0 = v.x; xb1 = v.y; xb2 = v.z; xb3 = v.w;
+                const bool xsc_vec_ok =
+                    ((reinterpret_cast<uintptr_t>(x_sc_row_ptr) & 15u) == 0u) &&
+                    (((kb0 & ~15) + 16) <= k_blks);
+                if (xsc_vec_ok) {
+                    if (sub == 0) {
+                        const uint4 v = __ldg(reinterpret_cast<const uint4*>(x_sc_row_ptr + kb0));
+                        xb0 = v.x; xb1 = v.y; xb2 = v.z; xb3 = v.w;
+                    }
+                    sm.smSFA[st][tid] = p18c_sel4(sub, xb0, xb1, xb2, xb3);
+                } else {
+                    sm.smSFA[st][tid] = ld_u32_ua(x_sc_row_ptr + kb0);
                 }
-                sm.smSFA[st][tid] = p18c_sel4(sub, xb0, xb1, xb2, xb3);
             } else {
                 sm.smSFA[st][tid] = 0x7F7F7F7Fu;
             }
@@ -498,7 +507,7 @@ void rt_prefill_moe_w1w3_tma_64x96_kernel(
         uint32_t pk = 0x7F7F7F7Fu;
         if (mode_row == 0u) {
             const uint8_t* p = sp_row + kb0;
-            if (sp_aligned16) {
+            if (sp_aligned16 && ((kb0 & ~15) + 16 <= k_blks)) {
                 if (sub == 0) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(p));
                     sb0 = v.x; sb1 = v.y; sb2 = v.z; sb3 = v.w;
@@ -615,6 +624,7 @@ void rt_prefill_moe_w1w3_tma_64x96_kernel(
             p18c_cp_async_wait0();
             ds41::prefill_tma::tma_mbar_wait(&sm.mbar[1], ph1);
             ph1 ^= 1u;
+            ds41::prefill_tma::tma_fence_proxy_async_shared();
             __syncthreads();
             if (ks + 2 < k_steps) issue_stage(std::integral_constant<int, 0>{}, ks + 2);
             compute_st(std::integral_constant<int, 1>{});
@@ -622,6 +632,7 @@ void rt_prefill_moe_w1w3_tma_64x96_kernel(
                 p18c_cp_async_wait0();
                 ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0);
                 ph0 ^= 1u;
+                ds41::prefill_tma::tma_fence_proxy_async_shared();
                 __syncthreads();
             }
         }
@@ -980,16 +991,20 @@ void rt_prefill_moe_w2_tma_128_kernel(
         ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0); ph0 ^= 1u; __syncthreads();
         issue_st(std::integral_constant<int, 1>{}, 1);
         compute_st(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
-        ds41::prefill_tma::tma_mbar_wait(&sm.mbar[1], ph1); ph1 ^= 1u; __syncthreads();
+        ds41::prefill_tma::tma_mbar_wait(&sm.mbar[1], ph1); ph1 ^= 1u;
+        ds41::prefill_tma::tma_fence_proxy_async_shared(); __syncthreads();
         issue_st(std::integral_constant<int, 0>{}, 2);
         compute_st(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
-        ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0); ph0 ^= 1u; __syncthreads();
+        ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0); ph0 ^= 1u;
+        ds41::prefill_tma::tma_fence_proxy_async_shared(); __syncthreads();
         issue_st(std::integral_constant<int, 1>{}, 3);
         compute_st(std::integral_constant<int, 0>{}, std::integral_constant<int, 2>{});
-        ds41::prefill_tma::tma_mbar_wait(&sm.mbar[1], ph1); ph1 ^= 1u; __syncthreads();
+        ds41::prefill_tma::tma_mbar_wait(&sm.mbar[1], ph1); ph1 ^= 1u;
+        ds41::prefill_tma::tma_fence_proxy_async_shared(); __syncthreads();
         issue_st(std::integral_constant<int, 0>{}, 4);
         compute_st(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{});
-        ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0); ph0 ^= 1u; __syncthreads();
+        ds41::prefill_tma::tma_mbar_wait(&sm.mbar[0], ph0); ph0 ^= 1u;
+        ds41::prefill_tma::tma_fence_proxy_async_shared(); __syncthreads();
         compute_st(std::integral_constant<int, 0>{}, std::integral_constant<int, 4>{});
         __syncthreads();
 
@@ -1261,6 +1276,7 @@ void rt_prefill_moe_w2_tma_128_kernel(
 #endif
                 }
             }
+            ds41::prefill_tma::tma_fence_proxy_async_shared();
             __syncthreads();
         }
     }

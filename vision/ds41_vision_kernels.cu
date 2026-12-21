@@ -668,6 +668,10 @@ bool VisionEncoder1214::ensure_workspace(VisionGrid1214 grid, std::string* err_o
     }
     const cudaError_t cerr = cudaMalloc(&impl_->d_ws, need);
     if (cerr != cudaSuccess) {
+        if (cerr == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            last_alloc_oom_ = true;
+        }
         return fail_msg(err_out, std::string("cudaMalloc vision workspace failed: ") + cudaGetErrorString(cerr));
     }
     impl_->ws_cap = need;
@@ -853,8 +857,11 @@ bool VisionEncoder1214::encode_span_from_host_patches(
     const VisionConfig1214& cfg,
     std::string* err_out
 ) {
+    last_alloc_oom_ = false;
     if (!h_patches_f32 || !grid.valid()) return fail_msg(err_out, "invalid host patches or grid");
     if (!ensure_impl(err_out)) return false;
+    // Allocate workspace BEFORE queuing any async H2D from caller host memory so OOM is 100% clean!
+    if (!ensure_workspace(grid, err_out)) return false;
     const size_t nbytes = size_t(grid.num_patches()) * VisionConfig1214::kPatchDim * sizeof(float);
     if (impl_->patch_cap < nbytes) {
         if (impl_->d_patch_stage) {
@@ -864,6 +871,10 @@ bool VisionEncoder1214::encode_span_from_host_patches(
         }
         const cudaError_t cerr = cudaMalloc(&impl_->d_patch_stage, nbytes);
         if (cerr != cudaSuccess) {
+            if (cerr == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                last_alloc_oom_ = true;
+            }
             return fail_msg(err_out, std::string("cudaMalloc patch stage failed: ") + cudaGetErrorString(cerr));
         }
         impl_->patch_cap = nbytes;

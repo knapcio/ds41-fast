@@ -222,7 +222,10 @@ __global__ void rt_rmsnorm_bf16_inplace_kernel(
     const int32_t* __restrict__ fault_rows = nullptr,
     int fault_slot = -1,
     const int32_t* __restrict__ pair_positions = nullptr,
-    uint32_t fault_seq = 1u
+    uint32_t fault_seq = 1u,
+    uint32_t* __restrict__ slot_fault_pos = nullptr,
+    const int32_t* __restrict__ fault_positions = nullptr,
+    const uint32_t* __restrict__ fault_seq_ptr = nullptr
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -244,7 +247,16 @@ __global__ void rt_rmsnorm_bf16_inplace_kernel(
     if (slot_fault != nullptr && tid == 0 && !isfinite(sm[0]) &&
         (pair_positions == nullptr || (pair_positions[m] & 1) != 0)) {
         const int slot = (fault_rows != nullptr) ? fault_rows[m] : fault_slot;
-        if (slot >= 0 && slot < kMaxSlots) slot_fault[slot] = fault_seq;
+        if (slot >= 0 && slot < kMaxSlots) {
+            if (slot_fault_pos != nullptr) {
+                const uint32_t fpos = (fault_positions != nullptr && fault_positions[m] >= 0)
+                    ? static_cast<uint32_t>(fault_positions[m])
+                    : 0u;
+                atomicMin_system(slot_fault_pos + slot, fpos);
+                __threadfence_system();
+            }
+            slot_fault[slot] = (fault_seq_ptr != nullptr) ? *fault_seq_ptr : fault_seq;
+        }
     }
     const float inv_rms = static_cast<float>(
         1.0 / sqrt(sm[0] / static_cast<double>(D) + static_cast<double>(eps)));

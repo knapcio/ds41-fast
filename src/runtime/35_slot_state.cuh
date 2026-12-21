@@ -10,15 +10,26 @@ bool Ds41Tp4Runtime::checkpoint_slot_state(
     int slot_id,
     SlotStateCheckpoint& out_snap,
     std::string* err_out,
-    bool resident_in_place
+    bool resident_in_place,
+    bool defer_fault_poison
 ) {
     if (!initialized_ || slot_id < 0 || slot_id >= cfg_.max_slots) {
         if (err_out) *err_out = "Invalid runtime/slot_id in checkpoint_slot_state";
         return false;
     }
+    auto_seed_overlapped_pending_ = false;
+    if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
+        if (!finish_pending_async_checkpoint(err_out)) return false;
+    }
+    InflightDsparkWinGuard inflight_win_guard{this, true};
     // Mandatory Invariant 1 (17H.2): Flush any deferred DSpark SWA seed/commit BEFORE snapshotting/marking resident!
+    // Force local 0-ULP main_proj (zero collectives) so rank-local CUDA errors cannot strand peers in allgather_bf16.
     if (has_pending_dspark_seed()) {
-        if (!flush_pending_dspark_seed(err_out)) return false;
+        if (!flush_pending_dspark_seed_with_reason(
+                err_out, ds41::multislot_sync::BatchWinFlushReason::OutsideDraft,
+                /*force_local_main_proj=*/true)) {
+            return false;
+        }
     }
     const int seq_len = kv_pool_.slot_seq_len(slot_id);
     const int n_layers = kv_pool_.num_layers();
@@ -42,6 +53,21 @@ bool Ds41Tp4Runtime::checkpoint_slot_state(
     // Permanent per-slot buffers (`d_win_ring`, `d_carry_*`, `d_slot_taps_`, `d_slot_last_hidden_`,
     // `d_dspark_win_kv_`) remain intact in GPU memory while the slot is parked -> 0 bytes D2H, 0 sync!
     if (resident_in_place) {
+        if (has_inflight_dspark_win_slots()) {
+            if (!check_cuda(cudaStreamSynchronize(stream_), "sync resident checkpoint_slot_state", err_out)) {
+                return false;
+            }
+            const auto& fault_fn = (defer_fault_poison && comm_.probe_fault)
+                ? comm_.probe_fault
+                : comm_.check_fault;
+            if (fault_fn && !fault_fn()) {
+                if (err_out) *err_out = "TP4 comm/ring fault detected during resident checkpoint_slot_state";
+                return false;
+            }
+            inflight_win_guard.retire_synced();
+        } else {
+            inflight_win_guard.disarm();
+        }
         sync_dspark_slot_state(slot_id);
         out_snap.resident_in_place = true;
         (void)out_snap.resident_meta.mark_resident(
@@ -120,7 +146,307 @@ bool Ds41Tp4Runtime::checkpoint_slot_state(
         out_snap.dspark_win_valid_count = 0;
         out_snap.dspark_win_kv_bf16.clear();
     }
-    return check_cuda(cudaStreamSynchronize(stream_), "sync checkpoint_slot_state", err_out);
+    const bool had_inflight = has_inflight_dspark_win_slots();
+    if (!check_cuda(cudaStreamSynchronize(stream_), "sync checkpoint_slot_state", err_out)) {
+        return false;
+    }
+    const auto& fault_fn = (defer_fault_poison && comm_.probe_fault)
+        ? comm_.probe_fault
+        : comm_.check_fault;
+    if (had_inflight && fault_fn && !fault_fn()) {
+        if (err_out) *err_out = "TP4 comm/ring fault detected during checkpoint_slot_state";
+        return false;
+    }
+    inflight_win_guard.retire_synced();
+    return true;
+}
+
+bool Ds41Tp4Runtime::begin_async_checkpoint_slot_state(
+    int slot_id,
+    SlotStateCheckpoint& out_snap,
+    std::function<void()> on_complete,
+    std::string* err_out
+) {
+    if (!a7_async_ckpt_enabled_ || !s_ckpt_ || !ev_ckpt_ready_ || !ev_ckpt_done_) {
+        if (!checkpoint_slot_state(slot_id, out_snap, err_out, false)) return false;
+        if (on_complete) on_complete();
+        return true;
+    }
+    if (!initialized_ || slot_id < 0 || slot_id >= cfg_.max_slots) {
+        if (err_out) *err_out = "Invalid runtime/slot_id in begin_async_checkpoint_slot_state";
+        return false;
+    }
+    auto_seed_overlapped_pending_ = false;
+    if (async_ckpt_faulted_ || async_ckpt_fsm_.needs_drain_before_begin()) {
+        if (!finish_pending_async_checkpoint(err_out)) return false;
+    }
+    // Mandatory Invariant 1 (17H.2): Flush any deferred DSpark SWA seed/commit BEFORE snapshotting!
+    // Force rank-local main_proj so A7 never issues a cross-rank collective from a rank-local checkpoint.
+    if (has_pending_dspark_seed()) {
+        if (!flush_pending_dspark_seed_with_reason(
+                err_out, ds41::multislot_sync::BatchWinFlushReason::OutsideDraft,
+                /*force_local_main_proj=*/true)) {
+            return false;
+        }
+    }
+    const int seq_len = kv_pool_.slot_seq_len(slot_id);
+    const int n_layers = kv_pool_.num_layers();
+    if (seq_len <= 0 || n_layers <= 0) {
+        if (err_out) *err_out = "Slot has empty seq_len in begin_async_checkpoint_slot_state";
+        return false;
+    }
+
+    const int num_taps = (d_slot_taps_ && dspark_num_taps_ > 0) ? dspark_num_taps_ : 0;
+    sync_dspark_slot_state(slot_id);
+    const bool has_dspark_win = has_dspark() && dspark_win_valid_count_[static_cast<size_t>(slot_id)] > 0;
+    const int dspark_n_mtp = has_dspark_win ? weights_->dspark().num_layers : 0;
+
+    const auto lay = ds41::sync_opt::compute_async_ckpt_layout(
+        n_layers, kSwaWindow, kHeadDim, kHiddenSize, num_taps, dspark_n_mtp);
+    if (!lay.valid) {
+        if (err_out) *err_out = "Invalid async checkpoint staging layout";
+        return false;
+    }
+
+    if (h_ckpt_stage_cap_ < lay.total_bytes) {
+        if (h_ckpt_stage_) {
+            (void)cudaFreeHost(h_ckpt_stage_);
+            h_ckpt_stage_ = nullptr;
+            h_ckpt_stage_cap_ = 0u;
+        }
+        if (!check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_ckpt_stage_),
+                                      lay.total_bytes, cudaHostAllocDefault),
+                        "cudaHostAlloc h_ckpt_stage", err_out)) {
+            return false;
+        }
+        h_ckpt_stage_cap_ = lay.total_bytes;
+    }
+
+    // Protect d_dspark_win_kv_ from Step #1 draft_dspark_block cache-miss repair write race:
+    // serialize its D2D snapshot into private d_ckpt_dspark_stage_ on stream_ BEFORE ev_ckpt_ready_!
+    if (dspark_n_mtp > 0) {
+        if (d_ckpt_dspark_stage_elems_ < lay.dspark_elems) {
+            if (d_ckpt_dspark_stage_) {
+                (void)cudaFree(d_ckpt_dspark_stage_);
+                d_ckpt_dspark_stage_ = nullptr;
+                d_ckpt_dspark_stage_elems_ = 0u;
+            }
+            if (!check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_ckpt_dspark_stage_),
+                                       lay.dspark_elems * sizeof(__nv_bfloat16)),
+                            "cudaMalloc d_ckpt_dspark_stage", err_out)) {
+                return false;
+            }
+            d_ckpt_dspark_stage_elems_ = lay.dspark_elems;
+        }
+        const size_t per_layer_elems = static_cast<size_t>(kSwaWindow) * kHeadDim;
+        for (int m = 0; m < dspark_n_mtp; ++m) {
+            if (!check_cuda(cudaMemcpyAsync(
+                    d_ckpt_dspark_stage_ + static_cast<size_t>(m) * per_layer_elems,
+                    d_dspark_win_kv_[static_cast<size_t>(m)] + static_cast<size_t>(slot_id) * per_layer_elems,
+                    per_layer_elems * sizeof(uint16_t),
+                    cudaMemcpyDeviceToDevice, stream_), "D2D ckpt dspark_win_kv stage", err_out)) {
+                return false;
+            }
+        }
+    }
+
+    // Hand off stream_ -> dedicated s_ckpt_ (NEVER s_aux_, which HFD owns asynchronously).
+    if (!check_cuda(cudaEventRecord(ev_ckpt_ready_, stream_), "record ev_ckpt_ready", err_out) ||
+        !check_cuda(cudaStreamWaitEvent(s_ckpt_, ev_ckpt_ready_, 0), "wait ev_ckpt_ready on s_ckpt", err_out)) {
+        return false;
+    }
+
+    // Exception-safe stream-drain guard: once the first async D2H copy is enqueued on s_ckpt_,
+    // any failure or exception (including error-string formatting) before FSM registration
+    // synchronously drains s_ckpt_ and latches sticky async_ckpt_faulted_.
+    struct CkptSubmitGuard {
+        cudaStream_t stream = nullptr;
+        bool* faulted = nullptr;
+        bool armed = false;
+        ~CkptSubmitGuard() noexcept {
+            if (armed) {
+                if (stream) (void)cudaStreamSynchronize(stream);
+                if (faulted) *faulted = true;
+            }
+        }
+    } submit_guard{s_ckpt_, &async_ckpt_faulted_, true};
+
+    const size_t ring_off = static_cast<size_t>(slot_id) * lay.ring_elems;
+    const size_t carry_off = static_cast<size_t>(slot_id) * lay.carry_elems;
+    if (!check_cuda(cudaMemcpyAsync(h_ckpt_stage_ + lay.off_ring, kv_pool_.d_win_ring() + ring_off,
+                                    lay.ring_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, s_ckpt_),
+                    "D2H async ckpt ring", err_out) ||
+        !check_cuda(cudaMemcpyAsync(h_ckpt_stage_ + lay.off_carry_ckv, kv_pool_.d_carry_ckv() + carry_off,
+                                    lay.carry_elems * sizeof(float), cudaMemcpyDeviceToHost, s_ckpt_),
+                    "D2H async ckpt carry_ckv", err_out) ||
+        !check_cuda(cudaMemcpyAsync(h_ckpt_stage_ + lay.off_carry_cscore, kv_pool_.d_carry_cscore() + carry_off,
+                                    lay.carry_elems * sizeof(float), cudaMemcpyDeviceToHost, s_ckpt_),
+                    "D2H async ckpt carry_cscore", err_out) ||
+        !check_cuda(cudaMemcpyAsync(h_ckpt_stage_ + lay.off_carry_pos,
+                                    kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u,
+                                    3u * sizeof(int32_t), cudaMemcpyDeviceToHost, s_ckpt_),
+                    "D2H async ckpt carry_pos", err_out) ||
+        !check_cuda(cudaMemcpyAsync(h_ckpt_stage_ + lay.off_last_hidden,
+                                    d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize,
+                                    static_cast<size_t>(kHiddenSize) * sizeof(uint16_t),
+                                    cudaMemcpyDeviceToHost, s_ckpt_),
+                    "D2H async ckpt last_hidden", err_out)) {
+        return false;
+    }
+    if (lay.tap_elems > 0u) {
+        if (!check_cuda(cudaMemcpyAsync(h_ckpt_stage_ + lay.off_taps,
+                                        d_slot_taps_ + static_cast<size_t>(slot_id) * lay.tap_elems,
+                                        lay.tap_elems * sizeof(uint16_t),
+                                        cudaMemcpyDeviceToHost, s_ckpt_),
+                        "D2H async ckpt taps", err_out)) {
+            return false;
+        }
+    }
+    if (dspark_n_mtp > 0) {
+        if (!check_cuda(cudaMemcpyAsync(h_ckpt_stage_ + lay.off_dspark_win,
+                                        d_ckpt_dspark_stage_,
+                                        lay.dspark_elems * sizeof(uint16_t),
+                                        cudaMemcpyDeviceToHost, s_ckpt_),
+                        "D2H async ckpt dspark_win_kv", err_out)) {
+            return false;
+        }
+    }
+    if (!check_cuda(cudaEventRecord(ev_ckpt_done_, s_ckpt_), "record ev_ckpt_done", err_out)) {
+        return false;
+    }
+
+    // Freeze scalar metadata; keep out_snap invalidated until finish_pending_async_checkpoint().
+    out_snap.invalidate();
+    async_ckpt_meta_.invalidate();
+    async_ckpt_meta_.seq_len = seq_len;
+    async_ckpt_meta_.num_layers = n_layers;
+    async_ckpt_meta_.num_taps = num_taps;
+    for (int src = 0; src < kNumKvSources; ++src) {
+        async_ckpt_meta_.comp_len[src] = kv_pool_.slot_comp_len(slot_id, src);
+    }
+    async_ckpt_meta_.resident_in_place = false;
+    async_ckpt_meta_.resident_meta.invalidate();
+    if (has_dspark_win) {
+        async_ckpt_meta_.dspark_num_layers = dspark_n_mtp;
+        async_ckpt_meta_.dspark_win_last_pos = dspark_win_last_pos_[static_cast<size_t>(slot_id)];
+        async_ckpt_meta_.dspark_win_valid_count = dspark_win_valid_count_[static_cast<size_t>(slot_id)];
+    } else {
+        async_ckpt_meta_.dspark_num_layers = 0;
+        async_ckpt_meta_.dspark_win_last_pos = -1;
+        async_ckpt_meta_.dspark_win_valid_count = 0;
+    }
+
+    async_ckpt_layout_ = lay;
+    async_ckpt_dst_ = &out_snap;
+    async_ckpt_on_complete_ = std::move(on_complete);
+    if (!async_ckpt_fsm_.begin(slot_id, seq_len, dspark_n_mtp > 0)) {
+        async_ckpt_dst_ = nullptr;
+        async_ckpt_on_complete_ = nullptr;
+        if (err_out) *err_out = "AsyncCkptFsm::begin failed";
+        return false;
+    }
+    submit_guard.armed = false;
+    return true;
+}
+
+bool Ds41Tp4Runtime::finish_pending_async_checkpoint(std::string* err_out) {
+    if (async_ckpt_faulted_) {
+        if (err_out) *err_out = "Async checkpoint previously faulted";
+        return false;
+    }
+    if (!async_ckpt_fsm_.active) return true;
+    const cudaError_t serr = ev_ckpt_done_ ? cudaEventSynchronize(ev_ckpt_done_) : cudaSuccess;
+    SlotStateCheckpoint* dst = async_ckpt_dst_;
+    const auto lay = async_ckpt_layout_;
+    const auto meta = async_ckpt_meta_;
+    auto cb = std::move(async_ckpt_on_complete_);
+    async_ckpt_dst_ = nullptr;
+    async_ckpt_on_complete_ = nullptr;
+    async_ckpt_layout_ = ds41::sync_opt::AsyncCkptLayout{};
+    async_ckpt_meta_.invalidate();
+    (void)async_ckpt_fsm_.finish();
+
+    if (serr != cudaSuccess || !dst || !h_ckpt_stage_ || !lay.valid) {
+        async_ckpt_faulted_ = true;
+        if (dst) dst->invalidate();
+        if (err_out) {
+            *err_out = (serr != cudaSuccess)
+                ? (std::string("sync async checkpoint failed: ") + cudaGetErrorString(serr))
+                : "Invalid pending async checkpoint state";
+        }
+        return false;
+    }
+
+    // Keep destination invalid until all potentially throwing allocations and payload copies
+    // succeed; invalidate on any exceptional exit so partial snapshots can never look valid.
+    dst->invalidate();
+    struct DstInvalidGuard {
+        SlotStateCheckpoint* ptr = nullptr;
+        bool committed = false;
+        ~DstInvalidGuard() noexcept {
+            if (!committed && ptr) ptr->invalidate();
+        }
+    } dst_guard{dst, false};
+
+    dst->win_ring_bf16.resize(lay.ring_elems);
+    dst->carry_ckv.resize(lay.carry_elems);
+    dst->carry_cscore.resize(lay.carry_elems);
+    dst->last_hidden_bf16.resize(lay.hidden_elems);
+    dst->taps_bf16.resize(lay.tap_elems);
+    if (lay.dspark_elems > 0u && meta.dspark_num_layers > 0) {
+        dst->dspark_win_kv_bf16.resize(lay.dspark_elems);
+    } else {
+        dst->dspark_win_kv_bf16.clear();
+    }
+
+    std::memcpy(dst->win_ring_bf16.data(), h_ckpt_stage_ + lay.off_ring, lay.ring_elems * sizeof(uint16_t));
+    std::memcpy(dst->carry_ckv.data(), h_ckpt_stage_ + lay.off_carry_ckv, lay.carry_elems * sizeof(float));
+    std::memcpy(dst->carry_cscore.data(), h_ckpt_stage_ + lay.off_carry_cscore, lay.carry_elems * sizeof(float));
+    std::memcpy(dst->carry_pos.data(), h_ckpt_stage_ + lay.off_carry_pos, 3u * sizeof(int32_t));
+    std::memcpy(dst->last_hidden_bf16.data(), h_ckpt_stage_ + lay.off_last_hidden, lay.hidden_elems * sizeof(uint16_t));
+    if (lay.tap_elems > 0u) {
+        std::memcpy(dst->taps_bf16.data(), h_ckpt_stage_ + lay.off_taps, lay.tap_elems * sizeof(uint16_t));
+    }
+    if (lay.dspark_elems > 0u && meta.dspark_num_layers > 0) {
+        std::memcpy(dst->dspark_win_kv_bf16.data(), h_ckpt_stage_ + lay.off_dspark_win,
+                    lay.dspark_elems * sizeof(uint16_t));
+    }
+
+    dst->seq_len = meta.seq_len;
+    dst->num_layers = meta.num_layers;
+    dst->num_taps = meta.num_taps;
+    dst->comp_len = meta.comp_len;
+    dst->resident_in_place = false;
+    dst->resident_meta.invalidate();
+    dst->dspark_num_layers = meta.dspark_num_layers;
+    dst->dspark_win_last_pos = meta.dspark_win_last_pos;
+    dst->dspark_win_valid_count = meta.dspark_win_valid_count;
+
+    if (cb) cb();
+    dst_guard.committed = true;
+    return true;
+}
+
+bool Ds41Tp4Runtime::cancel_pending_async_checkpoint(int slot_id) noexcept {
+    if (async_ckpt_faulted_) return false;
+    if (!async_ckpt_fsm_.active) return true;
+    if (slot_id >= 0 && async_ckpt_fsm_.slot_id != slot_id) return true;
+    const cudaError_t serr = ev_ckpt_done_ ? cudaEventSynchronize(ev_ckpt_done_) : cudaSuccess;
+    if (async_ckpt_dst_) async_ckpt_dst_->invalidate();
+    async_ckpt_dst_ = nullptr;
+    async_ckpt_on_complete_ = nullptr;
+    async_ckpt_layout_ = ds41::sync_opt::AsyncCkptLayout{};
+    async_ckpt_meta_.invalidate();
+    if (slot_id < 0) {
+        (void)async_ckpt_fsm_.finish();
+    } else {
+        (void)async_ckpt_fsm_.cancel_if_matching(slot_id);
+    }
+    if (serr != cudaSuccess) {
+        async_ckpt_faulted_ = true;
+        return false;
+    }
+    return true;
 }
 
 bool Ds41Tp4Runtime::restore_slot_state(
@@ -132,9 +458,13 @@ bool Ds41Tp4Runtime::restore_slot_state(
         if (err_out) *err_out = "Invalid runtime/slot_id/snapshot in restore_slot_state";
         return false;
     }
-    if (has_pending_dspark_seed()) {
-        if (!flush_pending_dspark_seed(err_out)) return false;
+    auto_seed_overlapped_pending_ = false;
+    if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
+        if (!finish_pending_async_checkpoint(err_out)) return false;
     }
+    // Flush and sync any unrelated pending/inflight DSpark window commits BEFORE recoverable
+    // per-slot validation so a rank-local restore failure never invalidates another active slot.
+    if (!flush_and_sync_pending_dspark_window(err_out)) return false;
     if (auto* ps = h_c1_) ps->discard();
     if (snap.resident_in_place) {
         // Pass 17H.2: Zero-copy adopt of resident in-place parked slot (`ckpt 1`):
@@ -187,27 +517,33 @@ bool Ds41Tp4Runtime::restore_slot_state(
     const size_t ring_off = static_cast<size_t>(slot_id) * ring_elems;
     const size_t carry_off = static_cast<size_t>(slot_id) * carry_elems;
 
-    if (!check_cuda(cudaMemcpyAsync(kv_pool_.d_win_ring() + ring_off, snap.win_ring_bf16.data(),
-                                    ring_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_), "H2D restore ring", err_out) ||
-        !check_cuda(cudaMemcpyAsync(kv_pool_.d_carry_ckv() + carry_off, snap.carry_ckv.data(),
-                                    carry_elems * sizeof(float), cudaMemcpyHostToDevice, stream_), "H2D restore carry_ckv", err_out) ||
-        !check_cuda(cudaMemcpyAsync(kv_pool_.d_carry_cscore() + carry_off, snap.carry_cscore.data(),
-                                    carry_elems * sizeof(float), cudaMemcpyHostToDevice, stream_), "H2D restore carry_cscore", err_out) ||
-        !check_cuda(cudaMemcpyAsync(kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u, snap.carry_pos.data(),
-                                    3u * sizeof(int32_t), cudaMemcpyHostToDevice, stream_), "H2D restore carry_pos", err_out) ||
-        !check_cuda(cudaMemcpyAsync(d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize,
-                                    snap.last_hidden_bf16.data(),
-                                    static_cast<size_t>(kHiddenSize) * sizeof(uint16_t),
-                                    cudaMemcpyHostToDevice, stream_), "H2D restore last_hidden", err_out)) {
+    auto check_vmm_cuda = [&](cudaError_t err, const char* what) -> bool {
+        if (err == cudaSuccess) return true;
+        // Latch terminal GPU fence loss across BOTH VMM and legacy backends BEFORE check_cuda() allocates!
+        mark_teardown_quarantined();
+        return check_cuda(err, what, err_out);
+    };
+    if (!check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_win_ring() + ring_off, snap.win_ring_bf16.data(),
+                                        ring_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_), "H2D restore ring") ||
+        !check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_ckv() + carry_off, snap.carry_ckv.data(),
+                                        carry_elems * sizeof(float), cudaMemcpyHostToDevice, stream_), "H2D restore carry_ckv") ||
+        !check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_cscore() + carry_off, snap.carry_cscore.data(),
+                                        carry_elems * sizeof(float), cudaMemcpyHostToDevice, stream_), "H2D restore carry_cscore") ||
+        !check_vmm_cuda(cudaMemcpyAsync(kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u, snap.carry_pos.data(),
+                                        3u * sizeof(int32_t), cudaMemcpyHostToDevice, stream_), "H2D restore carry_pos") ||
+        !check_vmm_cuda(cudaMemcpyAsync(d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize,
+                                        snap.last_hidden_bf16.data(),
+                                        static_cast<size_t>(kHiddenSize) * sizeof(uint16_t),
+                                        cudaMemcpyHostToDevice, stream_), "H2D restore last_hidden")) {
         return false;
     }
     if (d_slot_taps_ && snap.num_taps > 0 && snap.num_taps == dspark_num_taps_ &&
         snap.taps_bf16.size() == static_cast<size_t>(dspark_num_taps_) * kHiddenSize) {
         const size_t tap_elems = snap.taps_bf16.size();
-        if (!check_cuda(cudaMemcpyAsync(d_slot_taps_ + static_cast<size_t>(slot_id) * tap_elems,
-                                        snap.taps_bf16.data(),
-                                        tap_elems * sizeof(uint16_t),
-                                        cudaMemcpyHostToDevice, stream_), "H2D restore taps", err_out)) {
+        if (!check_vmm_cuda(cudaMemcpyAsync(d_slot_taps_ + static_cast<size_t>(slot_id) * tap_elems,
+                                            snap.taps_bf16.data(),
+                                            tap_elems * sizeof(uint16_t),
+                                            cudaMemcpyHostToDevice, stream_), "H2D restore taps")) {
             return false;
         }
     }
@@ -217,11 +553,11 @@ bool Ds41Tp4Runtime::restore_slot_state(
             static_cast<size_t>(snap.dspark_num_layers) * kSwaWindow * kHeadDim) {
         const size_t per_layer_elems = static_cast<size_t>(kSwaWindow) * kHeadDim;
         for (int m = 0; m < snap.dspark_num_layers; ++m) {
-            if (!check_cuda(cudaMemcpyAsync(
+            if (!check_vmm_cuda(cudaMemcpyAsync(
                     d_dspark_win_kv_[static_cast<size_t>(m)] + static_cast<size_t>(slot_id) * per_layer_elems,
                     snap.dspark_win_kv_bf16.data() + static_cast<size_t>(m) * per_layer_elems,
                     per_layer_elems * sizeof(uint16_t),
-                    cudaMemcpyHostToDevice, stream_), "H2D restore dspark_win_kv", err_out)) {
+                    cudaMemcpyHostToDevice, stream_), "H2D restore dspark_win_kv")) {
                 return false;
             }
         }
@@ -231,7 +567,7 @@ bool Ds41Tp4Runtime::restore_slot_state(
     } else {
         reset_dspark_window_slot(slot_id);
     }
-    return check_cuda(cudaStreamSynchronize(stream_), "sync restore_slot_state", err_out);
+    return check_vmm_cuda(cudaStreamSynchronize(stream_), "sync restore_slot_state");
 }
 
 // DS41_PREFIX_RESUME (include/ds41_prefix_resume.hpp): turn a slot that holds exactly
@@ -253,6 +589,10 @@ bool Ds41Tp4Runtime::arm_prefix_resume(
         if (err_out) *err_out = "Invalid runtime/slot_id in arm_prefix_resume";
         return false;
     }
+    auto_seed_overlapped_pending_ = false;
+    if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
+        if (!finish_pending_async_checkpoint(err_out)) return false;
+    }
     if (replay_start < 128 || keep_len <= replay_start || (replay_start % 128) != 0 || (keep_len % 128) != 0 ||
         keep_len != kv_pool_.slot_seq_len(slot_id)) {
         if (err_out) *err_out = "Invalid replay window in arm_prefix_resume";
@@ -262,9 +602,8 @@ bool Ds41Tp4Runtime::arm_prefix_resume(
         if (err_out) *err_out = "arm_prefix_resume with an active fork";
         return false;
     }
-    if (has_pending_dspark_seed()) {
-        if (!flush_pending_dspark_seed(err_out)) return false;
-    }
+    // Flush and sync any unrelated pending/inflight DSpark window commits BEFORE per-slot resume mutations.
+    if (!flush_and_sync_pending_dspark_window(err_out)) return false;
     if (auto* ps = h_c1_) ps->discard();
 
     // 1. Drop compressed pages past keep_len (comp_len = keep_len / ratio per source).
@@ -281,16 +620,21 @@ bool Ds41Tp4Runtime::arm_prefix_resume(
     kv_pool_.set_slot_seq_len(slot_id, replay_start);
 
     // 2. Zero all 40 SWA rings and the 2:1 carries of this slot (carry_pos = -1).
+    auto check_vmm_cuda = [&](cudaError_t err, const char* what) -> bool {
+        if (err == cudaSuccess) return true;
+        mark_teardown_quarantined();
+        return check_cuda(err, what, err_out);
+    };
     const size_t ring_elems = static_cast<size_t>(kv_pool_.num_layers()) * kSwaWindow * kHeadDim;
     const size_t carry_elems = static_cast<size_t>(3 * kHeadDim);
-    if (!check_cuda(cudaMemsetAsync(kv_pool_.d_win_ring() + static_cast<size_t>(slot_id) * ring_elems, 0,
-                                    ring_elems * sizeof(uint16_t), stream_), "resume zero ring", err_out) ||
-        !check_cuda(cudaMemsetAsync(kv_pool_.d_carry_ckv() + static_cast<size_t>(slot_id) * carry_elems, 0,
-                                    carry_elems * sizeof(float), stream_), "resume zero carry_ckv", err_out) ||
-        !check_cuda(cudaMemsetAsync(kv_pool_.d_carry_cscore() + static_cast<size_t>(slot_id) * carry_elems, 0,
-                                    carry_elems * sizeof(float), stream_), "resume zero carry_cscore", err_out) ||
-        !check_cuda(cudaMemsetAsync(kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u, 0xFF,
-                                    3u * sizeof(int32_t), stream_), "resume reset carry_pos", err_out)) {
+    if (!check_vmm_cuda(cudaMemsetAsync(kv_pool_.d_win_ring() + static_cast<size_t>(slot_id) * ring_elems, 0,
+                                        ring_elems * sizeof(uint16_t), stream_), "resume zero ring") ||
+        !check_vmm_cuda(cudaMemsetAsync(kv_pool_.d_carry_ckv() + static_cast<size_t>(slot_id) * carry_elems, 0,
+                                        carry_elems * sizeof(float), stream_), "resume zero carry_ckv") ||
+        !check_vmm_cuda(cudaMemsetAsync(kv_pool_.d_carry_cscore() + static_cast<size_t>(slot_id) * carry_elems, 0,
+                                        carry_elems * sizeof(float), stream_), "resume zero carry_cscore") ||
+        !check_vmm_cuda(cudaMemsetAsync(kv_pool_.d_carry_pos() + static_cast<size_t>(slot_id) * 3u, 0xFF,
+                                        3u * sizeof(int32_t), stream_), "resume reset carry_pos")) {
         return false;
     }
     reset_dspark_window_slot(slot_id);
@@ -300,7 +644,7 @@ bool Ds41Tp4Runtime::arm_prefix_resume(
         if (err_out) *err_out = "arm_resume_redirect failed";
         return false;
     }
-    return check_cuda(cudaStreamSynchronize(stream_), "sync arm_prefix_resume", err_out);
+    return check_vmm_cuda(cudaStreamSynchronize(stream_), "sync arm_prefix_resume");
 }
 
 bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
@@ -309,6 +653,10 @@ bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
     if (W <= 1) {
         if (all_ok) *all_ok = local_ok;
         return true;
+    }
+    if (comm_.vote_bool) {
+        const uint32_t seq = comm_seq_++;
+        return comm_.vote_bool(local_ok, all_ok, seq);
     }
     if (comm_.allgather_host_small) {
         const uint64_t mine = local_ok ? 1ULL : 2ULL; // 0 never sent: a zeroed slot means "no vote"
@@ -341,7 +689,7 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
                           static_cast<bool>(comm_.allgather_bytes);
     // Mirrors forward_tokens: under BINV the SP threshold is at least 1025.
     th.sp_min_m = sp_avail
-        ? ((env_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m())
+        ? ((effective_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m())
         : std::numeric_limits<int32_t>::max();
     // Ping-pong and single-batch prefill give the same bits from kKernelClassMinRows rows on
     // (test_glp_pingpong_runtime_gpu runs both paths), so the path alone never splits a class:
@@ -363,9 +711,18 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
     TokenSampleOutput* out_tok,
     std::string* err_out
 ) {
+    const bool has_grammar_mask = pending_grammar_active_;
+    const int grammar_rows = staged_grammar_rows_;
+    const uint32_t grammar_words = staged_grammar_words_;
+    clear_pending_grammar_masks();
     if (!initialized_ || slot_id < 0 || slot_id >= cfg_.max_slots || position < 0 || !out_tok) {
         if (err_out) *err_out = "Invalid arguments in sample_from_slot_last_hidden";
         return false;
+    }
+    TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
+    auto_seed_overlapped_pending_ = false;
+    if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
+        if (!finish_pending_async_checkpoint(err_out)) return false;
     }
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
         if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
@@ -386,20 +743,58 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
 
     const auto& fnw = weights_->final_norm();
     const auto& hw  = weights_->head_weight();
+    if (teardown_quarantined()) {
+        if (err_out) *err_out = "Runtime quarantined after lost GPU fence in sample_from_slot_last_hidden";
+        return false;
+    }
     if (!cfg_.run_lm_head || !fnw.valid() || !hw.valid()) {
         if (err_out) *err_out = "LM head not enabled/bound in sample_from_slot_last_hidden";
         return false;
     }
 
+    // Stage all scalar H2D/D2H transfers in releasable native storage so a lost GPU fence
+    // quarantines participating host addresses instead of unwinding stack variables mid-DMA.
+    struct ScalarSampleDma {
+        float pm4[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        uint64_t seed = 0ULL;
+        uint64_t pos = 0ULL;
+        float temp = 0.0f;
+        double score = 0.0;
+        int32_t id = 0;
+    };
+    std::unique_ptr<ScalarSampleDma> dma(new (std::nothrow) ScalarSampleDma{});
+    if (!dma) {
+        if (err_out) *err_out = "Host allocation failed for scalar sample DMA staging";
+        return false;
+    }
+    dma->seed = sample_params ? sample_params->seed : 0ULL;
+    dma->pos  = static_cast<uint64_t>(position);
+    dma->temp = sample_params ? sample_params->temperature : 0.0f;
+    struct ScalarSampleDrainGuard {
+        Ds41Tp4Runtime* rt = nullptr;
+        std::unique_ptr<ScalarSampleDma>* dma_ptr = nullptr;
+        bool armed = false;
+        ~ScalarSampleDrainGuard() noexcept {
+            if (armed && rt && rt->stream_) {
+                if (cudaStreamSynchronize(rt->stream_) != cudaSuccess) {
+                    rt->mark_teardown_quarantined();
+                    if (dma_ptr && *dma_ptr) (void)dma_ptr->release();
+                }
+            }
+        }
+    } scalar_drain{this, &dma, false};
+
     // Place exact collapsed BF16 last_hidden into stream 0 with pre_mix={1,0,0,0} so
     // `rt_mhc_pre_mix_rmsnorm_kernel` executes the 0-ULP identical RMSNorm reduction order!
-    const float pm4[4] = {1.0f, 0.0f, 0.0f, 0.0f};
     if (!check_cuda(cudaMemsetAsync(d_h4_a_, 0, static_cast<size_t>(kHcMult) * kHiddenSize * sizeof(__nv_bfloat16), stream_),
                     "zero h4_a", err_out) ||
         !check_cuda(cudaMemcpyAsync(d_h4_a_, d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize,
                                     static_cast<size_t>(kHiddenSize) * sizeof(__nv_bfloat16),
-                                    cudaMemcpyDeviceToDevice, stream_), "D2D last_hidden->h4", err_out) ||
-        !check_cuda(cudaMemcpyAsync(d_pre_mix_a_, pm4, sizeof(pm4), cudaMemcpyHostToDevice, stream_),
+                                    cudaMemcpyDeviceToDevice, stream_), "D2D last_hidden->h4", err_out)) {
+        return false;
+    }
+    scalar_drain.armed = true;
+    if (!check_cuda(cudaMemcpyAsync(d_pre_mix_a_, dma->pm4, sizeof(dma->pm4), cudaMemcpyHostToDevice, stream_),
                     "H2D unit pre_mix", err_out)) {
         return false;
     }
@@ -409,17 +804,15 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
 
     const int V_local = hw.rows;
     const int vocab_off = weights_->head_vocab_offset();
-    const uint64_t h_seed = sample_params ? sample_params->seed : 0ULL;
-    const uint64_t h_pos  = static_cast<uint64_t>(position);
-    const float    h_temp = sample_params ? sample_params->temperature : 0.0f;
 
-    if (!check_cuda(cudaMemcpyAsync(d_sample_seeds_, &h_seed, sizeof(uint64_t), cudaMemcpyHostToDevice, stream_), "H2D seed", err_out) ||
-        !check_cuda(cudaMemcpyAsync(d_sample_pos_, &h_pos, sizeof(uint64_t), cudaMemcpyHostToDevice, stream_), "H2D pos", err_out) ||
-        !check_cuda(cudaMemcpyAsync(d_sample_temps_, &h_temp, sizeof(float), cudaMemcpyHostToDevice, stream_), "H2D temp", err_out)) {
+    if (!check_cuda(cudaMemcpyAsync(d_sample_seeds_, &dma->seed, sizeof(uint64_t), cudaMemcpyHostToDevice, stream_), "H2D seed", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_sample_pos_, &dma->pos, sizeof(uint64_t), cudaMemcpyHostToDevice, stream_), "H2D pos", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_sample_temps_, &dma->temp, sizeof(float), cudaMemcpyHostToDevice, stream_), "H2D temp", err_out)) {
         return false;
     }
 
     const bool use_cert_int8 =
+        !has_grammar_mask &&
         (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
         weights_->has_cert_int8_head() &&
         hw.dtype == ds41::pack::DTYPE_BF16 &&
@@ -429,34 +822,71 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
     if (use_cert_int8) {
         const auto& ch = weights_->cert_int8_head();
         const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
-        launch_rt_cert_int8_lmhead_pass1(
-            d_x_norm_, ch, d_cert_x_norms_,
-            d_sample_seeds_, d_sample_pos_, d_sample_temps_,
-            d_cert_coarse_, d_cert_best_lb_, d_cert_seed_v_, d_cert_n_surv_,
-            1, V_local, kHiddenSize, vocab_off, stream_, false, use_lo4_ref);
-        launch_rt_cert_int8_lmhead_rescore(
-            d_x_norm_, static_cast<const __nv_bfloat16*>(hw.data), ch, d_cert_x_norms_,
-            d_cert_seed_v_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
-            d_cert_coarse_, d_cert_best_lb_, d_cert_surv_ids_, d_cert_n_surv_,
-            d_arg_scores_, d_arg_ids_, 1, V_local, kHiddenSize, vocab_off, stream_,
-            false, use_lo4_ref);
+        if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
+                d_x_norm_, ch, d_cert_x_norms_,
+                d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+                d_cert_coarse_, d_cert_best_lb_, d_cert_seed_v_, d_cert_n_surv_,
+                1, V_local, kHiddenSize, vocab_off, stream_, false, use_lo4_ref,
+                false, nullptr, lmhead_pdl_enabled_),
+                "launch_rt_cert_int8_lmhead_pass1 (slot_state)", err_out) ||
+            !check_cuda(launch_rt_cert_int8_lmhead_rescore(
+                d_x_norm_, static_cast<const __nv_bfloat16*>(hw.data), ch, d_cert_x_norms_,
+                d_cert_seed_v_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+                d_cert_coarse_, d_cert_best_lb_, d_cert_surv_ids_, d_cert_n_surv_,
+                d_arg_scores_, d_arg_ids_, 1, V_local, kHiddenSize, vocab_off, stream_,
+                false, use_lo4_ref, 0, false, lmhead_pdl_enabled_),
+                "launch_rt_cert_int8_lmhead_rescore (slot_state)", err_out)) {
+            return false;
+        }
     } else {
-        launch_linear_dense<false, 0>(
-            d_x_norm_, hw.data, hw.dtype, d_logits_local_, 1, V_local, kHiddenSize, 1.0f, nullptr, stream_);
-        rt_lm_head_local_argmax_kernel<<<1, 256, 0, stream_>>>(
-            d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
-            d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off);
+        if (has_grammar_mask && h_row_fault_ != nullptr) {
+            rt_row_fault_kernel<<<1, 256, 0, stream_>>>(d_x_norm_, h_row_fault_, 1, kHiddenSize);
+        }
+        if (!check_cuda(launch_linear_dense<false, 0>(
+                            d_x_norm_, hw.data, hw.dtype, d_logits_local_, 1, V_local, kHiddenSize, 1.0f, nullptr, stream_),
+                        "lm_head dense linear (slot_state)", err_out)) {
+            return false;
+        }
+        if (has_grammar_mask) {
+            if (grammar_rows < 1 || grammar_words == 0u || !d_grammar_masks_ || !d_grammar_row_active_) {
+                if (err_out) *err_out = "Invalid pre-staged grammar mask in sample_from_slot_last_hidden";
+                return false;
+            }
+            rt_lm_head_local_argmax_kernel<true><<<1, 256, 0, stream_>>>(
+                d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+                d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off,
+                d_grammar_masks_, d_grammar_row_active_, static_cast<int>(grammar_words));
+        } else {
+            rt_lm_head_local_argmax_kernel<false><<<1, 256, 0, stream_>>>(
+                d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+                d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off);
+        }
+        if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (slot_state)", err_out)) {
+            return false;
+        }
     }
 
-    double h_score = 0.0;
-    int32_t h_id = 0;
-    if (!check_cuda(cudaMemcpyAsync(&h_score, d_arg_scores_, sizeof(double), cudaMemcpyDeviceToHost, stream_), "D2H arg_score", err_out) ||
-        !check_cuda(cudaMemcpyAsync(&h_id, d_arg_ids_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "D2H arg_id", err_out) ||
-        !check_cuda(cudaStreamSynchronize(stream_), "sync sample_from_slot_last_hidden", err_out)) {
+    const bool d2h_ok =
+        check_cuda(cudaGetLastError(), "sample_from_slot_last_hidden kernels", err_out) &&
+        check_cuda(cudaMemcpyAsync(&dma->score, d_arg_scores_, sizeof(double), cudaMemcpyDeviceToHost, stream_), "D2H arg_score", err_out) &&
+        check_cuda(cudaMemcpyAsync(&dma->id, d_arg_ids_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "D2H arg_id", err_out);
+    scalar_drain.armed = false;
+    const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+    if (sync_err != cudaSuccess) {
+        // Latch quarantine and retain scalar DMA storage BEFORE any allocating diagnostic formatting!
+        mark_teardown_quarantined();
+        (void)dma.release();
+        (void)check_cuda(sync_err, "sync sample_from_slot_last_hidden", err_out);
         return false;
     }
+    if (!d2h_ok) {
+        return false;
+    }
+    double h_score = dma->score;
+    const int32_t h_id = dma->id;
 
-    if (slot_state_faulted(slot_id)) h_score = ds41::numeric_guard::fault_score();
+    const bool hidden_bad = has_grammar_mask && h_row_fault_ != nullptr && h_row_fault_[0] != 0u;
+    if (hidden_bad || slot_state_faulted_at(slot_id, position)) h_score = ds41::numeric_guard::fault_score();
     DistributedArgmaxCandidate cand{h_score, h_id, 0};
     if (weights_->world_size() > 1) {
         const uint32_t seq = comm_seq_++;
@@ -467,5 +897,263 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
     }
     out_tok->token_id = cand.token_id;
     out_tok->best_score = cand.score;
+    return true;
+}
+
+namespace {
+// A8 (DS41_SYNC_BATCH_PREFIX_SAMPLE=1): Gather B slots' persistent BF16 last_hidden into
+// d_h4_a_[b, 0, :], zero streams 1..3, and set d_pre_mix_a_[b] = {1, 0, 0, 0} so
+// rt_mhc_pre_mix_rmsnorm_kernel executes the exact 0-ULP identical RMSNorm reduction order.
+__global__ void rt_gather_slots_last_hidden_h4_kernel(
+    const __nv_bfloat16* __restrict__ d_slot_last_hidden, // [max_slots, 5120]
+    const int32_t* __restrict__ d_slot_ids,               // [B]
+    __nv_bfloat16* __restrict__ d_h4_a,                   // [B, 4, 5120]
+    float* __restrict__ d_pre_mix_a,                      // [B, 4]
+    int B,
+    int max_slots
+) {
+    const int b = static_cast<int>(blockIdx.x);
+    if (b >= B) return;
+    const int sid = d_slot_ids[b];
+    if (sid < 0 || sid >= max_slots) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < kHcMult) {
+        d_pre_mix_a[b * kHcMult + tid] = (tid == 0) ? 1.0f : 0.0f;
+    }
+    constexpr int kVec64 =
+        (kHiddenSize * static_cast<int>(sizeof(__nv_bfloat16))) / static_cast<int>(sizeof(uint64_t));
+    static_assert(kVec64 * static_cast<int>(sizeof(uint64_t)) ==
+                  kHiddenSize * static_cast<int>(sizeof(__nv_bfloat16)));
+    const auto* src = reinterpret_cast<const uint64_t*>(
+        d_slot_last_hidden + static_cast<size_t>(sid) * kHiddenSize);
+    auto* dst0 = reinterpret_cast<uint64_t*>(
+        d_h4_a + static_cast<size_t>(b) * kHcMult * kHiddenSize);
+    auto* dst1 = dst0 + kVec64;
+    auto* dst2 = dst1 + kVec64;
+    auto* dst3 = dst2 + kVec64;
+    for (int i = tid; i < kVec64; i += static_cast<int>(blockDim.x)) {
+        dst0[i] = src[i];
+        dst1[i] = 0ull;
+        dst2[i] = 0ull;
+        dst3[i] = 0ull;
+    }
+}
+} // namespace
+
+bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    const ds41::SampleParams* sample_params,
+    int count,
+    TokenSampleOutput* out_toks,
+    std::string* err_out
+) {
+    // A8 batched exact-prefix sampling is unconstrained-only (coordinator falls back to per-slot
+    // grammar-masked sampling whenever any exact-prefix hit has an active grammar). Fail closed
+    // and clear any stray staged mask so it can never be silently ignored or leak into future steps.
+    if (pending_grammar_active_) {
+        clear_pending_grammar_masks();
+        if (err_out) *err_out = "Unexpected pending grammar mask in sample_from_slots_last_hidden_batch";
+        return false;
+    }
+    if (!initialized_ || !slot_ids || !positions || !out_toks || count <= 0) {
+        if (err_out) *err_out = "Invalid arguments in sample_from_slots_last_hidden_batch";
+        return false;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (slot_ids[i] < 0 || slot_ids[i] >= cfg_.max_slots ||
+            positions[i] < 0 || positions[i] >= cfg_.max_model_len) {
+            if (err_out) *err_out = "Out-of-range slot_id or position in sample_from_slots_last_hidden_batch";
+            return false;
+        }
+        if (sample_params &&
+            (!std::isfinite(sample_params[i].temperature) || sample_params[i].temperature < 0.0f)) {
+            if (err_out) *err_out = "Invalid temperature in sample_from_slots_last_hidden_batch";
+            return false;
+        }
+    }
+    auto_seed_overlapped_pending_ = false;
+    if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
+        if (!finish_pending_async_checkpoint(err_out)) return false;
+    }
+    if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
+        if (!check_cuda(
+                cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                "wait HFD before batch hidden sampling",
+                err_out)) {
+            return false;
+        }
+        hfd_upd_pending_ = false;
+    }
+    pb_cert_zhat_active_   = false;
+    pb_cert_zhat_M_        = 0;
+    last_draft_top8_valid_   = false;
+    last_draft_top8_is_pi_   = false;
+    last_draft_top8_K_       = 0;
+    last_draft_top8_B_       = 0;
+    last_draft_sparse_valid_ = false;
+    last_draft_sparse_K_     = 0;
+    last_dspark_cont_ctx_.valid = false;
+
+    const auto& fnw = weights_->final_norm();
+    const auto& hw  = weights_->head_weight();
+    if (!cfg_.run_lm_head || !fnw.valid() || !hw.valid()) {
+        if (err_out) *err_out = "LM head not enabled/bound in sample_from_slots_last_hidden_batch";
+        return false;
+    }
+    if (!h_fwd_slot_ids_ || !h_fwd_seeds_ || !h_fwd_spos_ || !h_fwd_temps_ ||
+        !d_lm_arg_local_ || !h_lm_arg_out_) {
+        if (err_out) *err_out = "Missing pinned/packed buffers in sample_from_slots_last_hidden_batch";
+        return false;
+    }
+
+    const int V_local = hw.rows;
+    const int vocab_off = weights_->head_vocab_offset();
+    const bool cert_int8_avail =
+        (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
+        weights_->has_cert_int8_head() &&
+        hw.dtype == ds41::pack::DTYPE_BF16 &&
+        weights_->cert_int8_head().vocab_local == V_local &&
+        V_local <= cert_head_rows_;
+
+    if (teardown_quarantined()) {
+        if (err_out) *err_out = "Runtime quarantined after lost GPU fence in sample_from_slots_last_hidden_batch";
+        return false;
+    }
+    for (int off = 0; off < count; ) {
+        const int B = ds41::sync_opt::batch_prefix_sample_chunk_size(
+            count - off, cfg_.max_batch_tokens, logits_buf_rows_, kDecodeGraphMaxM);
+        if (B <= 0) {
+            if (err_out) *err_out = "Zero chunk size in sample_from_slots_last_hidden_batch";
+            return false;
+        }
+        for (int b = 0; b < B; ++b) {
+            h_fwd_slot_ids_[b] = slot_ids[off + b];
+            h_fwd_seeds_[b]    = sample_params ? sample_params[off + b].seed : 0ULL;
+            h_fwd_spos_[b]     = static_cast<uint64_t>(positions[off + b]);
+            h_fwd_temps_[b]    = sample_params ? sample_params[off + b].temperature : 0.0f;
+        }
+        struct BatchSampleStreamDrainGuard {
+            Ds41Tp4Runtime* rt = nullptr;
+            bool armed = false;
+            ~BatchSampleStreamDrainGuard() noexcept {
+                if (armed && rt && rt->stream_) {
+                    if (cudaStreamSynchronize(rt->stream_) != cudaSuccess) {
+                        rt->mark_teardown_quarantined();
+                    }
+                }
+            }
+        } drain_guard{this, false};
+        if (!check_cuda(cudaMemcpyAsync(d_slot_ids_, h_fwd_slot_ids_,
+                                        static_cast<size_t>(B) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream_), "H2D batch sample slots", err_out)) {
+            return false;
+        }
+        drain_guard.armed = true;
+        if (!check_cuda(cudaMemcpyAsync(d_sample_seeds_, h_fwd_seeds_,
+                                        static_cast<size_t>(B) * sizeof(uint64_t),
+                                        cudaMemcpyHostToDevice, stream_), "H2D batch sample seeds", err_out) ||
+            !check_cuda(cudaMemcpyAsync(d_sample_pos_, h_fwd_spos_,
+                                        static_cast<size_t>(B) * sizeof(uint64_t),
+                                        cudaMemcpyHostToDevice, stream_), "H2D batch sample pos", err_out) ||
+            !check_cuda(cudaMemcpyAsync(d_sample_temps_, h_fwd_temps_,
+                                        static_cast<size_t>(B) * sizeof(float),
+                                        cudaMemcpyHostToDevice, stream_), "H2D batch sample temps", err_out)) {
+            return false;
+        }
+
+        rt_gather_slots_last_hidden_h4_kernel<<<B, 256, 0, stream_>>>(
+            d_slot_last_hidden_, d_slot_ids_, d_h4_a_, d_pre_mix_a_, B, cfg_.max_slots);
+        rt_mhc_pre_mix_rmsnorm_kernel<<<B, 256, 0, stream_>>>(
+            d_h4_a_, d_pre_mix_a_, fnw.data, fnw.dtype, d_x_norm_, B, kHiddenSize, kRmsNormEps);
+
+        const bool use_cert_int8 = cert_int8_avail && (B <= 64);
+        if (use_cert_int8) {
+            const auto& ch = weights_->cert_int8_head();
+            const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
+            if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
+                    d_x_norm_, ch, d_cert_x_norms_,
+                    d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+                    d_cert_coarse_, d_cert_best_lb_, d_cert_seed_v_, d_cert_n_surv_,
+                    B, V_local, kHiddenSize, vocab_off, stream_, false, use_lo4_ref,
+                    cert_int8_wide_fused_, nullptr, lmhead_pdl_enabled_),
+                    "launch_rt_cert_int8_lmhead_pass1 (batch slot_state)", err_out) ||
+                !check_cuda(launch_rt_cert_int8_lmhead_rescore(
+                    d_x_norm_, static_cast<const __nv_bfloat16*>(hw.data), ch, d_cert_x_norms_,
+                    d_cert_seed_v_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+                    d_cert_coarse_, d_cert_best_lb_, d_cert_surv_ids_, d_cert_n_surv_,
+                    d_arg_scores_, d_arg_ids_, B, V_local, kHiddenSize, vocab_off, stream_,
+                    false, use_lo4_ref, 0, cert_int8_wide_fused_, lmhead_pdl_enabled_),
+                    "launch_rt_cert_int8_lmhead_rescore (batch slot_state)", err_out)) {
+                return false;
+            }
+        } else if (env_batch_invariant_exact() == 0 && !env_tc_decode_gemv() && B > 1) {
+            // Preserve exact scalar M=1 GEMV accumulation order when BINV=0 and TC decode GEMV is off.
+            for (int b = 0; b < B; ++b) {
+                if (!check_cuda(launch_linear_dense<false, 0>(
+                                    d_x_norm_ + static_cast<size_t>(b) * kHiddenSize,
+                                    hw.data, hw.dtype, d_logits_local_, 1, V_local, kHiddenSize, 1.0f, nullptr, stream_),
+                                "lm_head dense linear (batch slot_state scalar)", err_out)) {
+                    return false;
+                }
+                rt_lm_head_local_argmax_kernel<<<1, 256, 0, stream_>>>(
+                    d_logits_local_, d_sample_seeds_ + b, d_sample_pos_ + b, d_sample_temps_ + b,
+                    d_arg_scores_ + b, d_arg_ids_ + b, 1, V_local, vocab_off);
+                if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (batch slot_state scalar)", err_out)) {
+                    return false;
+                }
+            }
+        } else {
+            if (!check_cuda(launch_linear_dense<false, 0>(
+                                d_x_norm_, hw.data, hw.dtype, d_logits_local_, B, V_local, kHiddenSize, 1.0f, nullptr, stream_),
+                            "lm_head dense linear (batch slot_state)", err_out)) {
+                return false;
+            }
+            rt_lm_head_local_argmax_kernel<<<B, 256, 0, stream_>>>(
+                d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+                d_arg_scores_, d_arg_ids_, B, V_local, vocab_off);
+            if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (batch slot_state)", err_out)) {
+                return false;
+            }
+        }
+
+        const int blk_b = (B + 31) / 32;
+        rt_lm_head_pack_arg_cands_kernel<<<blk_b, 32, 0, stream_>>>(
+            d_arg_scores_, d_arg_ids_, d_lm_arg_local_, B);
+        const bool batch_ok =
+            check_cuda(cudaGetLastError(), "sample_from_slots_last_hidden_batch kernels", err_out) &&
+            check_cuda(cudaMemcpyAsync(h_lm_arg_out_, d_lm_arg_local_,
+                                       static_cast<size_t>(B) * sizeof(DistributedArgmaxCandidate),
+                                       cudaMemcpyDeviceToHost, stream_), "D2H batch argmax", err_out);
+        drain_guard.armed = false;
+        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+        if (sync_err != cudaSuccess) {
+            // Latch quarantine BEFORE any allocating diagnostic formatting in check_cuda()!
+            mark_teardown_quarantined();
+            (void)check_cuda(sync_err, "sync sample_from_slots_last_hidden_batch", err_out);
+            return false;
+        }
+        if (!batch_ok) {
+            return false;
+        }
+
+        for (int b = 0; b < B; ++b) {
+            if (slot_state_faulted(slot_ids[off + b])) {
+                h_lm_arg_out_[b].score = ds41::numeric_guard::fault_score();
+            }
+        }
+        if (weights_->world_size() > 1) {
+            const uint32_t seq = comm_seq_++;
+            if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(h_lm_arg_out_, B, seq)) {
+                if (err_out) *err_out = "TP4 allreduce_argmax failed in sample_from_slots_last_hidden_batch";
+                return false;
+            }
+        }
+        for (int b = 0; b < B; ++b) {
+            out_toks[off + b].token_id   = h_lm_arg_out_[b].token_id;
+            out_toks[off + b].best_score = h_lm_arg_out_[b].score;
+        }
+        off += B;
+    }
     return true;
 }
