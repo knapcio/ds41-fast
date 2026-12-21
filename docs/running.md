@@ -6,7 +6,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 - **Already on an earlier version:** follow [Upgrading from an earlier version](#upgrading-from-an-earlier-version).
 - **Want the README benchmark numbers:** use the [fast profile](#fast-profile-the-readme-numbers).
 - **Multi-turn coding agents:** [prefix caching](#multi-turn-prefix-caching) is on by default.
-- **Vision or steering:** see [Opt-in features](#opt-in-features).
+- **Vision or steering:** see [Vision and opt-in features](#vision-and-opt-in-features).
 
 ## Verified NVIDIA DGX Spark stack
 
@@ -43,7 +43,7 @@ done
 scripts/cluster_4x_start.sh --config cluster.conf
 ```
 
-Adding `--vision` does not change this. It binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have.
+Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update `scripts/cluster_4x_start.sh` and `ds41-serve` together on all four nodes (`libds41_fast.so` is unchanged).
 
 ## From Hugging Face to the first request
 
@@ -213,6 +213,8 @@ DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
 # Benchmarks only: add DS41_PREFIX_PARK=0 so every prompt is cold.
 ```
 
+The cluster launcher (`scripts/cluster_4x_start.sh`) enables the full fast profile automatically since v0.10.1 (override any flag with `=0` inside `DS41_ENV`):
+
 - `DS41_KV_VMM=1` maps KV memory on demand instead of at boot. With the full 1M context, about 23.5&nbsp;GiB stay free per node at boot instead of about 5.8&nbsp;GiB.
 - `DS41_CONC_UNIFY=1` tunes scheduling for 2 to 64 concurrent streams.
 - `DS41_PREFILL_SLICE_ADAPTIVE=1` lets running streams decode between the layers of a long prefill.
@@ -220,20 +222,20 @@ DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
 
 The default flags also run on the CUDA 13.0 build, without the PTX 9.x kernels and without a warning, so check the build before comparing numbers. [tuning.md](tuning.md) describes each flag.
 
-## Opt-in features
+## Vision and opt-in features
 
-Both features are off by default and cost nothing while off: `0 B` extra VRAM and `0` extra kernels. Turn them on at launch. They can be combined.
+Since **v0.10.1**, Native Vision is **on by default** (`0.00 MiB` extra weight RAM, `211.30 MiB` workspace, `0-ULP` invariance on text-only requests). Pass `--no-vision` or set `DS41_VISION=0` to disable it. GLP steering remains off by default (`0 B` extra VRAM, `0` extra kernels) and can be combined with Vision.
 
 | Feature | Launcher flag | `cluster.conf` setting | Guide |
 | :--- | :--- | :--- | :--- |
-| Native Vision | `--vision` | `DS41_VISION=1` | [vision.md](vision.md) |
+| Native Vision (default ON) | `--vision` / `--no-vision` | `DS41_VISION=1` (default) or `0` | [vision.md](vision.md) |
 | External vision pack (rarely needed) | `--vision-pack FILE` | `DS41_VISION_PACK` | [vision.md](vision.md#external-vision-pack) |
 | GLP vector file | `--glp FILE` | `DS41_GLP_FILE` | [glp.md](glp.md) |
 | GLP strength, `0.0` to `8.0` | `--glp-alpha A` | `DS41_GLP_ALPHA` | [glp.md](glp.md) |
 
 ```bash
-# Vision
-scripts/cluster_4x_start.sh --config cluster.conf --vision
+# Disable Vision (text-only)
+scripts/cluster_4x_start.sh --config cluster.conf --no-vision
 
 # Steering, starting with the alpha 0 identity control
 scripts/cluster_4x_start.sh --config cluster.conf --glp /path/to/vector.gguf --glp-alpha 0
@@ -241,7 +243,7 @@ scripts/cluster_4x_start.sh --config cluster.conf --glp /path/to/vector.gguf --g
 
 - Vision reserves a 211.30&nbsp;MiB workspace and adds 0.00&nbsp;MiB of weight RAM.
 - The GLP file must exist at the same path on all four nodes. The launcher compares its SHA-256.
-- Without `--vision`, image requests get HTTP `400`.
+- With `--no-vision` / `DS41_VISION=0`, image requests get HTTP `400`.
 - To change either feature, stop the cluster and launch again.
 
 ## Multi-turn prefix caching
@@ -316,7 +318,7 @@ The 4,096-row minimum is a precaution. It was set after a 4,077-row continuation
 - Streams send a keepalive while no token has arrived for `DS41_SSE_KEEPALIVE_SECS` (default 10, `0` = off): an Anthropic `ping` event or an SSE comment line for OpenAI clients. A long cold prefill no longer looks idle to client or proxy timeouts.
 - A cancelled request (Esc, disconnect, timeout) keeps its cached prefix (`DS41_PREFIX_CANCEL_PARK`), and a checkpoint hit no longer takes the parked conversation away from other requests (`DS41_PREFIX_SHARE`).
 - Any change at the head of the prompt is a full miss: another reasoning-effort bucket, thinking on/off, or a changed tool list (tools render into the system block). The prompt text decides the model's output, so the server does not rewrite it to improve caching.
-- Images (`--vision`): text and image requests reuse each other's prefix, up to the first image that differs. See [vision.md](vision.md#prefix-reuse-and-feature-cache).
+- Images (Native Vision, on by default): text and image requests reuse each other's prefix, up to the first image that differs. See [vision.md](vision.md#prefix-reuse-and-feature-cache).
 - The previous answer is normally prefilled again on the next turn: clients send back trimmed or re-rendered text that does not tokenize to the generated tokens, so the match ends at the previous prompt end.
 - Prefix resume (an edit before the last prompt end) reuses KV only up to the end of the last contiguous run of prefill chunks of at least 4,096 rows starting at position 0 (`resume_end=` in the `prefix_park_hit` log line). Turns smaller than that, and decode, do not extend it: KV computed in another kernel regime is not bit-identical to a cold prefill, and every later row depends on it. A long conversation that grew in small turns therefore replays most of the prompt after such an edit. Checkpoint hits (appending to the conversation) are not affected.
 
@@ -394,7 +396,7 @@ As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one reque
 
 ### Input and output
 
-- **Input items:** messages with text and, with `--vision`, `input_image` data URLs; `reasoning`; `function_call` and `custom_tool_call` with their `*_output` items, whose output may hold text and images. Outputs of parallel calls are put in call order. An output without a matching call is rejected.
+- **Input items:** messages with text and (unless `--no-vision` is set) `input_image` data URLs; `reasoning`; `function_call` and `custom_tool_call` with their `*_output` items, whose output may hold text and images. Outputs of parallel calls are put in call order. An output without a matching call is rejected.
 - **Reasoning** is the full trace, as `reasoning_text` content. The server does not write summaries. Reasoning in the history is kept in the prompt on every later turn; a client that drops `content` from the `reasoning` items it sends back loses it, while `previous_response_id` keeps it.
 - **Effort:** `none` turns thinking off; `minimal` and `low` map to 50, `medium`, `high` and `xhigh` to 75, `max` to 100. An integer from 0 to 100 also works. The default is 75.
 - **Tool calls** stream as they are generated. A call cut off by the token limit gets no `done` event, is left out of `output` and is not stored. A malformed call ends the response with `response.failed`. Run a tool only after its `response.output_item.done`.
@@ -481,7 +483,7 @@ Use [the example config](../scripts/cluster.conf.example), and see [the tuning r
 | `DS41_DSPARK_GUMBEL_1AG` | 0 | Experimental C1 Shared-Gumbel rollout. Set to 1 on all four ranks to gather 64 base logits and Markov rows per rank per depth in one collective. Active history biases, dense draft output, refiners and hybrid races use the existing path. Proposal coverage and acceptance can change. |
 | `DS41_PREFILL_CHUNK`, `DS41_PREFILL_HYBRID_16K_W1W3` | 16384, 1 | Enable the large-prompt hybrid prefill path |
 
-The four ranks process the same sequences. Count the aggregate pool once. Launching the Rust binary directly defaults to 64 slots, 2,097,152 KV tokens and port 18899. Use the launcher for this recipe. The launcher reserves the HTTP bind address and worker roles. Set Vision and GLP through the [launcher flags or settings](#opt-in-features). The launcher rejects them inside `DS41_ENV` and `DS41_EXTRA_ARGS`.
+The four ranks process the same sequences. Count the aggregate pool once. Launching the Rust binary directly defaults to 64 slots, 2,097,152 KV tokens and port 18899. Use the launcher for this recipe. The launcher reserves the HTTP bind address and worker roles. Set Vision and GLP through the [launcher flags or settings](#vision-and-opt-in-features). The launcher rejects them inside `DS41_ENV` and `DS41_EXTRA_ARGS`.
 
 Use `ibv_devinfo` to check the devices and port state. Match the GID index to the RoCEv2 interface on every node. The engine reads the ordered `DS41_PEERS` list. The legacy `DS41_PEERS_RAIL1` list does not configure a second set of engine peers. Keep the four endpoints reachable over the fabric.
 

@@ -14,16 +14,18 @@ DS41_ENGRAM_SAFETY_FLOOR_MIB=4096
 DS41_MIN_FREE_MIB=3072
 DS41_PREBOOT_COMPACT=1
 
+# Native Vision is enabled by default (zero-copy weights, 211.3 MiB workspace).
+# Uncomment DS41_VISION=0 (or pass --no-vision) for text-only serving.
+# DS41_VISION=0
+
 # Operational TP4 overrides (see docs/tuning.md for built-in defaults and advanced knobs).
 # Keep the array on one line.
 DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000)
 
-# The v0.10.0 fast decode and prefill features ship enabled by default
-# (DS41_C1_MOE_PDL_REDASYNC=1, DS41_DSPARK_MOE_M3_PDL=1, DS41_PF_SCRATCH=1,
-#  DS41_PREFILL_SWA_BOUNDARY_AG=1, DS41_W2_DECOUPLED_TX=2, DS41_PREFILL_PAIRED_32K_W1W3=1,
-#  DS41_PREFILL_28B_UNBLOCKED_C1=1); any of them can be turned off with =0 in DS41_ENV.
-# Opt-in, add to DS41_ENV: DS41_KV_VMM=1 (more free RAM), DS41_CONC_UNIFY=1 (2 to 64 streams),
-# DS41_PREFILL_SLICE_ADAPTIVE=1 (decode continues during long prefills).
+# The v0.10.1 fast decode, prefill, VMM KV, concurrent decode and mixed prefill/decode
+# features ship enabled by default in the engine and cluster launcher (elastic VMM KV,
+# unified C=2..64 decode, adaptive prefill slicing, and the C1 fast decode profile; see
+# docs/tuning.md and scripts/cluster_4x_start.sh). Override any setting in DS41_ENV.
 # With the optional CUDA 13.5.79 build (docs/running.md), also uncomment these two top-level settings
 # (not inside DS41_ENV; both paths must exist on all four nodes). DS41_CUDA_LIB_DIR holds
 # libcublasLt 13.11.0.59 (CUDA 13.5) or 13.1.1.3 (CUDA 13.0, /usr/local/cuda-13.0/lib64):

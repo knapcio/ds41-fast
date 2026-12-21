@@ -4,7 +4,7 @@
 
 There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs.
 
-Version **v0.10.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.10.1** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## ✨ What you get
 
@@ -14,19 +14,17 @@ Version **v0.10.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 - **Prefix caching:** follow-up turns and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
 - **Long context:** up to 1M tokens per request, 64 request slots
+- **Native Vision:** PNG and JPEG input on by default (zero-copy weights from `rank0.ds41`, 0-ULP match on text-only requests; pass `--no-vision`, or `DS41_VISION=0` in `cluster.conf`, to disable)
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
 
-Every feature above is on by default, including the fast decode and prefill kernels. There is nothing to tune first. The benchmark figures use the optional CUDA 13.5.79 build and a few opt-in settings; see [Performance](#-performance).
+Every feature above is on by default in the cluster launcher, including the fast decode/prefill kernels, elastic VMM KV (`+18 GiB` free RAM/node), unified concurrent decode (`C=2..64`), adaptive prefill slicing, prefix caching and Native Vision. There is nothing to tune first. The benchmark figures use the optional CUDA 13.5.79 build; see [Performance](#-performance).
 
 | Optional | How | What it does |
 | :--- | :--- | :--- |
-| [Vision](docs/vision.md) | `--vision` | PNG and JPEG input |
+| [Vision off](docs/vision.md) | `--no-vision` (or `DS41_VISION=0` in `cluster.conf`) | Disables native PNG/JPEG vision to save the 211.3&nbsp;MiB encoder workspace |
 | [GLP steering](docs/glp.md) | `--glp FILE`, `--glp-alpha A` | Steers the model with a vector file you supply. This changes the output by design |
 | [Switchless ring](docs/switchless-ring.md) | Build with `SPARKNET_DIR=...` | Runs four Sparks without a switch. The default build needs a 200G RoCE switch |
 | Fast build | [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192) | PTX 9.1/9.2 quantization and reduction kernels |
-| Elastic KV memory | `DS41_KV_VMM=1` | Maps KV memory on demand: about 18&nbsp;GiB more free RAM per node at boot |
-| Concurrent decode | `DS41_CONC_UNIFY=1` | Tuned scheduling for 2 to 64 streams |
-| Mixed prefill and decode | `DS41_PREFILL_SLICE_ADAPTIVE=1` | Running streams keep decoding while a long prompt prefills |
 | Cache off | `DS41_PREFIX_PARK=0` inside `DS41_ENV` in `cluster.conf` | Use it for multi-tenant serving, because cached state is shared across requests, and for cold-prefill benchmarks |
 
 All other settings are in the [tuning reference](docs/tuning.md).
@@ -35,7 +33,7 @@ All other settings are in the [tuning reference](docs/tuning.md).
 
 Measured on four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and no GLP vector. Prefix caching is off, so every prompt is cold, except in the prefix caching table. The [changelog](CHANGELOG.md#documentation) lists the build behind each table.
 
-The `speedbench` quick and `sparkDash` tables were measured with the optional CUDA 13.5.79 build, runtime `libcublasLt` 13.11.0.59, `--vision` loaded, and the [fast profile](#-quick-start): the default flags plus `DS41_KV_VMM=1 DS41_CONC_UNIFY=1 DS41_C1_TREE_COST_V2=1 DS41_C1_DUAL_CONF_CUTOFF=1 DS41_GRAPH_NODE_PRIO=0`.
+The `speedbench` quick and `sparkDash` tables were measured with the optional CUDA 13.5.79 build, runtime `libcublasLt` 13.11.0.59, and the default v0.10.1 launcher settings (Vision on, `DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1`, `DS41_GRAPH_NODE_PRIO=0`).
 
 ### speedbench
 
@@ -157,20 +155,16 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
 ```
 
-**Fast profile** (the README numbers). The fast decode and prefill flags are on by default; each can be turned off with `=0` in `DS41_ENV`. In `cluster.conf`:
+**Fast profile (CUDA 13.5.79 build).** All fast decode, prefill, elastic KV VMM, concurrent decode, adaptive prefill slicing and Vision settings are enabled by default in `scripts/cluster_4x_start.sh` (override any of them with `=0` in `DS41_ENV`). To use the optional CUDA 13.5.79 build, add these two lines to `cluster.conf`:
 
 ```bash
-# Keep the array on one line. The last five settings are the opt-in part of the fast profile.
-DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_KV_VMM=1 DS41_CONC_UNIFY=1 DS41_C1_TREE_COST_V2=1 DS41_C1_DUAL_CONF_CUTOFF=1 DS41_GRAPH_NODE_PRIO=0)
-# With the CUDA 13.5.79 build, also set these two (same paths on all four Sparks).
-# DS41_CUDA_LIB_DIR holds libcublasLt 13.11.0.59 or 13.1.1.3 (/usr/local/cuda-13.0/lib64).
+# Same paths on all four Sparks. DS41_CUDA_LIB_DIR holds libcublasLt 13.11.0.59 (or 13.1.1.3).
 DS41_CUDA_LIB_DIR=/path/to/cuda-13.5/lib64
 DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
-# Optional: add DS41_PREFILL_SLICE_ADAPTIVE=1 so streams keep decoding during long prefills.
-# Benchmarks only: add DS41_PREFIX_PARK=0 so every prompt is cold.
+# Benchmarks only: add DS41_PREFIX_PARK=0 inside DS41_ENV=(...) so every prompt is cold.
 ```
 
-The server listens on `127.0.0.1:8199` on rank 0 only. To stop it, run `scripts/cluster_4x_stop.sh --config cluster.conf`. Add `--vision` or `--glp` to the start command if you need them.
+The server listens on `127.0.0.1:8199` on rank 0 only. To stop it, run `scripts/cluster_4x_stop.sh --config cluster.conf`. Native Vision is enabled by default (pass `--no-vision` to disable it); add `--glp` if you need steering.
 
 The [Responses API](docs/running.md#responses-api) keeps the conversation on the server, so a follow-up sends only the new input and the previous response's `id`:
 
