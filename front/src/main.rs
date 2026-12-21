@@ -24,6 +24,7 @@ static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1000);
 static NEXT_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 const DEFAULT_MAX_TOKENS: i32 = 8192;
+const MAX_TOKENS_CAP: i32 = 131_072;
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1249,7 +1250,7 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
             _ => None,
         };
         match n {
-            Some(v) if v >= 1 => Ok(v.min(32768) as i32),
+            Some(v) if v >= 1 => Ok(v.min(MAX_TOKENS_CAP as i64) as i32),
             _ => Err(invalid(key, "Expected an integer >= 1")),
         }
     };
@@ -1441,7 +1442,7 @@ fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41Re
     let max_tokens = match root.get("max_tokens") {
         None | Some(JsonVal::Null) => DEFAULT_MAX_TOKENS,
         Some(JsonVal::Num(n)) => match n.parse::<i64>().ok() {
-            Some(v) if v >= 1 => v.min(32768) as i32,
+            Some(v) if v >= 1 => v.min(MAX_TOKENS_CAP as i64) as i32,
             _ => return Err(anthropic_invalid_error("max_tokens: expected an integer >= 1")),
         },
         _ => return Err(anthropic_invalid_error("max_tokens: expected an integer >= 1")),
@@ -4805,7 +4806,7 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
     {
         params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
     } else if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(32768) as i32;
+        params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
     backend
         .submit_request_full_cancellable(params, prompt_ids, images, opts, grammar, timeout, disconnected)
@@ -5093,7 +5094,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         return anthropic_invalid_error("prompt exceeds max_model_len");
     }
     if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(32768) as i32;
+        params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
     let submit_res = if images.is_empty() {
         backend.submit_request(&params, prompt_ids)
@@ -5856,7 +5857,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         return;
     }
     if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(32768) as i32;
+        params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
 
     let submitted = trace_start.map(|_| Instant::now());
@@ -6850,7 +6851,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
     {
         params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
     } else if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(32768) as i32;
+        params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
     drop(root);
 
@@ -10242,13 +10243,13 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     #[test]
     fn test_pass44b_anthropic_parity_and_thinking_blocks() {
-        // 1. max_tokens ceiling raised to 32768 and invalid params return 400
+        // 1. max_tokens ceiling raised to 131072 and invalid params return 400
         let ok_large = parse_json(
-            r#"{"max_tokens":32768,"temperature":0.0,"top_p":0.95,"top_k":40,"messages":[{"role":"user","content":"hi"}]}"#,
+            r#"{"max_tokens":131072,"temperature":0.0,"top_p":0.95,"top_k":40,"messages":[{"role":"user","content":"hi"}]}"#,
         )
         .unwrap();
         let p_large = parse_anthropic_req_params(&ok_large, 501).unwrap();
-        assert_eq!(p_large.max_tokens, 32768);
+        assert_eq!(p_large.max_tokens, 131072);
         assert_eq!(p_large.top_k, 40);
 
         for bad in [
@@ -10446,13 +10447,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(count_with_think.starts_with("HTTP/1.1 200 OK"), "{count_with_think}");
         assert!(count_with_think.contains("Connection: close\r\n"), "{count_with_think}");
 
-        // 4. max_tokens > 32768 clamps cleanly to 32768 (and then remaining context)
-        let big_oai = parse_chat_req_params(&parse_json(r#"{"max_tokens":64000}"#).unwrap(), 601).unwrap();
-        assert_eq!(big_oai.max_tokens, 32768);
-        let big_comp = parse_chat_req_params(&parse_json(r#"{"max_completion_tokens":64000}"#).unwrap(), 602).unwrap();
-        assert_eq!(big_comp.max_tokens, 32768);
-        let big_anth = parse_anthropic_req_params(&parse_json(r#"{"max_tokens":64000}"#).unwrap(), 603).unwrap();
-        assert_eq!(big_anth.max_tokens, 32768);
+        // 4. max_tokens up to 131072 passes through; > 131072 clamps cleanly to 131072 (and then remaining context)
+        let mid_oai = parse_chat_req_params(&parse_json(r#"{"max_tokens":64000}"#).unwrap(), 600).unwrap();
+        assert_eq!(mid_oai.max_tokens, 64000);
+        let big_oai = parse_chat_req_params(&parse_json(r#"{"max_tokens":200000}"#).unwrap(), 601).unwrap();
+        assert_eq!(big_oai.max_tokens, 131072);
+        let big_comp = parse_chat_req_params(&parse_json(r#"{"max_completion_tokens":200000}"#).unwrap(), 602).unwrap();
+        assert_eq!(big_comp.max_tokens, 131072);
+        let big_anth = parse_anthropic_req_params(&parse_json(r#"{"max_tokens":200000}"#).unwrap(), 603).unwrap();
+        assert_eq!(big_anth.max_tokens, 131072);
         assert!(parse_chat_req_params(&parse_json(r#"{"max_tokens":0}"#).unwrap(), 604).is_err());
         assert!(parse_anthropic_req_params(&parse_json(r#"{"max_tokens":"64000"}"#).unwrap(), 605).is_err());
         // Clamp to remaining context when max_model_len is tight
