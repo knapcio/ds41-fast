@@ -2083,7 +2083,7 @@ inline void launch_res16_project_ctx(
     int M_rows,
     cudaStream_t stream
 ) {
-    if (!dev.valid() || dev.all_lambdas_zero || !sc.valid_for(M_rows)) return;
+    if (!dev.valid() || dev.all_lambdas_zero_global || !sc.valid_for(M_rows)) return;
     res16_project_ctx_kernel<><<<dim3(kDefaultProjDim, (M_rows + 7) / 8), dim3(32, 4), 0, stream>>>(
         d_x_norm, dev.d_w_ctx, dev.d_b_ctx, sc.d_c_proj, M_rows, dev.hidden_size);
 }

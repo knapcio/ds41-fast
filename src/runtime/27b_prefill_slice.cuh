@@ -220,7 +220,10 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     // deferred before this chunk reuses the taps and scratch they are read from.
     if (has_pending_dspark_seed() && !flush_pending_dspark_seed(err_out)) return false;
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                        "wait HFD before prefill slice resume", err_out)) {
+            return false;
+        }
         hfd_upd_pending_ = false;
     }
     if (!prefill_drain_streams(err_out)) return false;

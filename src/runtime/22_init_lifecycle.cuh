@@ -83,7 +83,7 @@ uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
         const char* prof_env = std::getenv("DS41_PROFILE_STEP");
         if (prof_env && std::atoi(prof_env) != 0) transport_flags |= 1ULL << 39;
     }
-    mix(0x50465732454E5635ULL); // "PFW2ENV5"
+    mix(0x50465732454E5636ULL); // "PFW2ENV6"
     mix(transport_flags);
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_w2_direct_mr_bands())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_h16_w2_bands())));
@@ -100,6 +100,14 @@ uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::decode_moe_lpt::decode_moe_lpt_fused_mode_env_default())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::predraft_p27d::env_dspark_c16_blk())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::dspark_diet_p20a::env_tristate("DS41_DSPARK_MK_INT8"))));
+    {
+        const float bsc = env_dspark_base_scale();
+        const float msc = env_dspark_mk_scale();
+        uint32_t bsc_bits = 0u, msc_bits = 0u;
+        std::memcpy(&bsc_bits, &bsc, sizeof(bsc_bits));
+        std::memcpy(&msc_bits, &msc, sizeof(msc_bits));
+        mix((static_cast<uint64_t>(bsc_bits) << 32) | static_cast<uint64_t>(msc_bits));
+    }
     return ds41::scratch_arena::mix_startup_digest(h, ds41::scratch_arena::env_pf_scratch());
 }
 
@@ -332,9 +340,12 @@ bool Ds41Tp4Runtime::init(
     }
     if (weights_->has_dspark()) {
         if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
-        hfd_upd_pending_ = false;
-    }
+            if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                            "wait HFD before DSpark init", err_out)) {
+                return false;
+            }
+            hfd_upd_pending_ = false;
+        }
     pb_cert_zhat_active_   = false;
     pb_cert_zhat_M_        = 0;
     last_draft_top8_valid_   = false;
@@ -2605,7 +2616,9 @@ bool Ds41Tp4Runtime::reset_hfd_slot(int32_t slot_id) {
         return true;
     }
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
+        if (cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0) != cudaSuccess) {
+            return false;
+        }
         hfd_upd_pending_ = false;
     }
     return hfd_bank_->reset_slot(slot_id, stream_) == cudaSuccess;
@@ -2621,7 +2634,9 @@ bool Ds41Tp4Runtime::prime_hfd_slot(int32_t slot_id, const int32_t* h_prompt_tok
         return true;
     }
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
+        if (cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0) != cudaSuccess) {
+            return false;
+        }
         hfd_upd_pending_ = false;
     }
     if (hfd_bank_->reset_slot(slot_id, stream_) != cudaSuccess) {

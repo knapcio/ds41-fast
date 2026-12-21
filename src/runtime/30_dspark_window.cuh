@@ -823,8 +823,10 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
                                 (ev_shared_done_ != nullptr) && (d_shared_act_fp8_ != nullptr) &&
                                 (d_shared_act_sc_ != nullptr);
     if (overlap_shared) {
-        cudaEventRecord(ev_moe_in_ready_, stream_);
-        cudaStreamWaitEvent(s_aux_, ev_moe_in_ready_, 0);
+        if (!check_cuda(cudaEventRecord(ev_moe_in_ready_, stream_), "record dspark moe ready", err_out) ||
+            !check_cuda(cudaStreamWaitEvent(s_aux_, ev_moe_in_ready_, 0), "wait dspark moe ready", err_out)) {
+            return false;
+        }
         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w1, d_shared_gate_, false,
                                    M_d, I_shared, H, 0, 0, s_aux_);
         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w3, d_shared_up_, false,
@@ -834,7 +836,10 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
             d_shared_gate_, d_shared_up_, d_shared_act_, tot_s);
         launch_linear_fp8(d_shared_act_, d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                           M_d, H, I_shared, 0, 0, s_aux_);
-        cudaEventRecord(ev_shared_done_, s_aux_);
+        if (!check_cuda(cudaGetLastError(), "launch dspark shared overlap", err_out) ||
+            !check_cuda(cudaEventRecord(ev_shared_done_, s_aux_), "record dspark shared done", err_out)) {
+            return false;
+        }
         aux_stream_used_ = true;
     }
 
@@ -877,7 +882,9 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
     }
 
     if (overlap_shared) {
-        cudaStreamWaitEvent(stream_, ev_shared_done_, 0);
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait dspark shared done", err_out)) {
+            return false;
+        }
     } else if (run_shared) {
         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w1, d_shared_gate_, false,
                                    M_d, I_shared, H, 0, 0, stream_);

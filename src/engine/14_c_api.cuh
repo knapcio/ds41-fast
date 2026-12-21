@@ -803,32 +803,29 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (lpt_wormhole_eff)              local_agree.flags |= ds41::STARTUP_FLAG_LPT_WORMHOLE;
                 if (lpt_wormhole_asym_eff)         local_agree.flags |= ds41::STARTUP_FLAG_LPT_WORMHOLE_ASYM;
 
-                // Pass 14B/14D/15/15J/15P/15S: Fold all collective/wire/spec knobs + DSpark override digest +
-                // HFD/PB-Cert readiness + fast drafter head mode into startup digest so any mixed env fails closed!
-                // Reject ranks using the old two-branch inline wire layout or mismatched 1-AG mode.
-                const uint64_t proto_rev = ds41::kStartupProtocolRev ^ sizeof(WireForkCmd) ^
-                    (eng->tp4_runtime.gumbel_1ag_ready() ? 0x5034324600010000ULL : 0ULL) ^
-                    (prewarm_cqsp64 ? 0x5033394600010000ULL : 0x5033394600000000ULL) ^
-                    (engram_sparse_a2a ? 0x5031344200000001ULL : 0x5031344200000000ULL) ^
-                    0x5031354A00000000ULL ^
-                    (eng->tp4_runtime.pb_cert_ready() ? 0x5031355000000001ULL : 0ULL) ^
-                    (eng->tp4_runtime.hfd_enabled()   ? 0x5031355000000002ULL : 0ULL) ^
-                    (static_cast<uint64_t>(static_cast<int32_t>(eng->spec_verify_policy)) << 40) ^
-                    ds41::early_work::startup_tag(ds41::early_work::mask()) ^
-                    // DS41_PREFIX_RESUME: resume-capable protocol + level (0 when off -> unchanged digest).
+                // Mix each startup protocol & feature tag independently (never XOR) so distinct
+                // feature combinations cannot cancel each other in binary_digest_u64.
+                const uint64_t proto_rev = ds41::kStartupProtocolRev;
+                const uint64_t proto_fields[] = {
+                    static_cast<uint64_t>(sizeof(WireForkCmd)),
+                    eng->tp4_runtime.gumbel_1ag_ready() ? 1ULL : 0ULL,
+                    prewarm_cqsp64 ? 1ULL : 0ULL,
+                    engram_sparse_a2a ? 1ULL : 0ULL,
+                    eng->tp4_runtime.pb_cert_ready() ? 1ULL : 0ULL,
+                    eng->tp4_runtime.hfd_enabled() ? 1ULL : 0ULL,
+                    static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(eng->spec_verify_policy))),
+                    ds41::early_work::startup_tag(ds41::early_work::mask()),
                     ds41::prefix_resume::startup_proto_tag(
                         eng->prefix_resume_level, eng->prefix_park_enabled && eng->prefix_share_enabled,
-                        eng->prefix_park_enabled) ^
-                    // DS41_NVME_KV adds a boot vote and a command: every rank must have it, or none.
-                    (ds41::nvme_kv::TierConfig::from_env().enabled ? 0x4E564B5600000001ULL : 0ULL) ^
-                    // DS41_C1_MOE_PDL_REDASYNC: mid-K2 PDL + red.async C1 MoE overlap (0 when off -> unchanged digest).
-                    ds41::c1::pdl_redasync_startup_tag(eng->tp4_runtime.c1_moe_pdl_redasync_enabled()) ^
-                    // DS41_DSPARK_MOE_M3_PDL=1: opt-in 1-stream Dual-PDL DSpark MoE (0 when off -> v0.8.0 digest unchanged).
+                        eng->prefix_park_enabled),
+                    ds41::nvme_kv::TierConfig::from_env().enabled ? 1ULL : 0ULL,
+                    ds41::c1::pdl_redasync_startup_tag(eng->tp4_runtime.c1_moe_pdl_redasync_enabled()),
                     ds41::dspark_moe_m3_pdl_startup_tag(
                         eng->tp4_runtime.dspark_moe_m3_pdl_requested(),
                         eng->tp4_runtime.dspark_moe_m3_pdl_control_flags(),
                         eng->tp4_runtime.dspark_moe_m3_pdl_eligible_layer_mask(),
-                        eng->tp4_runtime.dspark_moe_m3_pdl_layer_geometry_digest());
+                        eng->tp4_runtime.dspark_moe_m3_pdl_layer_geometry_digest()),
+                };
                 if (eng->tp4_runtime.dspark_moe_m3_pdl_requested() && cfg->rank == 0u) {
                     const uint32_t elig_mask = eng->tp4_runtime.dspark_moe_m3_pdl_eligible_layer_mask();
                     if (elig_mask != 0u) {
@@ -891,6 +888,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                                 static_cast<float>(eng->static_spec_cost.fork_row_ms))),
                         eng->ytree_fork_cont_cfg.effective_cont_row_ms(
                             static_cast<float>(eng->tree_policy.cost.fork_row_ms))));
+                local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                    proto_fields, sizeof(proto_fields));
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &eff_min_free_mib, sizeof(eff_min_free_mib));
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,

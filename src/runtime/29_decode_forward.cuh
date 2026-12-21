@@ -950,7 +950,10 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
 
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                        "wait HFD before forward_tokens", err_out)) {
+            return false;
+        }
         hfd_upd_pending_ = false;
     }
     pb_cert_zhat_active_   = false;
@@ -3929,7 +3932,10 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         if (!flush_pending_dspark_seed(err_out)) return false;
     }
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                        "wait HFD before forward_tokens_paired_32k", err_out)) {
+            return false;
+        }
         hfd_upd_pending_ = false;
     }
     log_new_faults();

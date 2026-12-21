@@ -5362,7 +5362,11 @@ private:
             d_ctrl, static_cast<uint64_t>(elems_per_rank) * sizeof(uint16_t), 40000000u, 0ull, d_ds,
             attach_pf ? pf_ptr : nullptr, attach_pf ? pf_bytes : 0u);
         record_ring_pending_stream(stream);
-        return cudaGetLastError() == cudaSuccess;
+        if (cudaGetLastError() != cudaSuccess) {
+            mark_poisoned();
+            return false;
+        }
+        return true;
     }
 
     bool ring_direct_mr_finish_allgather_bf16(
@@ -5469,7 +5473,6 @@ private:
             (num_chunks >= 2u) &&
             (!ring_proxy_.direct_mr_active() || first_chunk_q_bytes > ring_pairwise_min_bytes_);
 
-        bool signalled_any = false;
         auto launch_stage_signal = [&](size_t ci) -> bool {
             const size_t off = ci * chunk_q_elems;
             const size_t cnt = std::min(chunk_q_elems, q_elems - off);
@@ -5478,7 +5481,7 @@ private:
                 ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                     d_ctrl, d_ds);
                 if (cudaGetLastError() != cudaSuccess) {
-                    if (signalled_any) mark_poisoned();
+                    mark_poisoned();
                     return false;
                 }
             }
@@ -5486,7 +5489,7 @@ private:
                 d_ctrl, d_in, static_cast<uint64_t>(q_elems),
                 static_cast<uint64_t>(off), static_cast<uint64_t>(cnt), d_ds);
             if (cudaGetLastError() != cudaSuccess) {
-                if (signalled_any) mark_poisoned();
+                mark_poisoned();
                 return false;
             }
             ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
@@ -5496,7 +5499,6 @@ private:
                 mark_poisoned();
                 return false;
             }
-            signalled_any = true;
             return true;
         };
         auto launch_wait_reduce = [&](size_t ci, uint64_t seq_lag) -> bool {
@@ -5936,7 +5938,6 @@ private:
             (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
             ds41::comm::kRingFlagInlineHint;
 
-        bool signalled_any = false;
         for (size_t off = 0u; off < elems_per_rank; off += slot_cap_bf16) {
             const size_t cnt = std::min(slot_cap_bf16, elems_per_rank - off);
             if (cnt <= 20480u) {
@@ -5954,14 +5955,14 @@ private:
                     ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                         d_ctrl, d_ds);
                     if (cudaGetLastError() != cudaSuccess) {
-                        if (signalled_any) mark_poisoned();
+                        mark_poisoned();
                         return false;
                     }
                 }
                 ds41::comm::ds41_ring_stage_tx_bf16_kernel<<<stage_blocks, 256, 0, stream>>>(
                     d_ctrl, d_in_local + off, static_cast<uint64_t>(cnt), d_ds);
                 if (cudaGetLastError() != cudaSuccess) {
-                    if (signalled_any) mark_poisoned();
+                    mark_poisoned();
                     return false;
                 }
                 ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
@@ -5971,7 +5972,6 @@ private:
                     mark_poisoned();
                     return false;
                 }
-                signalled_any = true;
             }
 
 #if defined(DS41_RING_HAS_1CTA_FASTPATH)
@@ -6101,7 +6101,6 @@ private:
                 reinterpret_cast<uintptr_t>(d_in_u8) | reinterpret_cast<uintptr_t>(d_out_u8)) & 15u) == 0u &&
                 ds41::comm::ring_wide_copy_mode() > 0;
         };
-        bool signalled_any = false;
         auto launch_stage_signal = [&](size_t ci) -> bool {
             const size_t off = ci * slot_cap_bytes;
             const size_t cnt = std::min(slot_cap_bytes, quarter_bytes - off);
@@ -6112,7 +6111,7 @@ private:
                 ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                     d_ctrl, d_ds);
                 if (cudaGetLastError() != cudaSuccess) {
-                    if (signalled_any) mark_poisoned();
+                    mark_poisoned();
                     return false;
                 }
             }
@@ -6124,7 +6123,7 @@ private:
                     d_ctrl, d_in_u8 + off, static_cast<uint64_t>(cnt), d_ds);
             }
             if (cudaGetLastError() != cudaSuccess) {
-                if (signalled_any) mark_poisoned();
+                mark_poisoned();
                 return false;
             }
             ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
@@ -6134,7 +6133,6 @@ private:
                 mark_poisoned();
                 return false;
             }
-            signalled_any = true;
             return true;
         };
         auto launch_wait_unpack = [&](size_t ci, uint64_t seq_lag) -> bool {

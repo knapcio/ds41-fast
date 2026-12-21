@@ -598,12 +598,18 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     }
                 };
                 if (overlap_sh) {
-                    cudaEventRecord(ev_moe_in_ready_, stream_);
-                    cudaStreamWaitEvent(s_aux_, ev_moe_in_ready_, 0);
+                    if (!check_cuda(cudaEventRecord(ev_moe_in_ready_, stream_), "record dspark z2b moe ready", err_out) ||
+                        !check_cuda(cudaStreamWaitEvent(s_aux_, ev_moe_in_ready_, 0), "wait dspark z2b moe ready", err_out)) {
+                        return false;
+                    }
                     run_sh_z2b(s_aux_);
-                    cudaEventRecord(ev_shared_done_, s_aux_);
+                    if (!check_cuda(cudaGetLastError(), "launch dspark z2b shared", err_out) ||
+                        !check_cuda(cudaEventRecord(ev_shared_done_, s_aux_), "record dspark z2b shared done", err_out)) {
+                        return false;
+                    }
                 } else {
                     run_sh_z2b(stream_);
+                    if (!check_cuda(cudaGetLastError(), "launch dspark z2b shared", err_out)) return false;
                 }
                 ds41::dspark_body_opt::launch_dspark_router_topk3_csr(
                     d_x_norm_,
@@ -612,14 +618,18 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     d_router_raw_, d_router_eids_, d_router_rw_,
                     d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_,
                     d_pair_slot_, d_num_active_, d_moe_work_ctr_, M_cur, E_mtp, H, stream_);
+                if (!check_cuda(cudaGetLastError(), "launch dspark z2b router", err_out)) return false;
                 ds41::dspark_body_opt::launch_dspark_moe_w1w3(
                     d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
                     lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
                     lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
                     d_moe_act_fp8_, d_moe_act_sc_, M_cur, E_mtp, kDsparkTopK, H, I_rank, sm_count_,
                     d_num_active_, d_moe_work_ctr_ + 0, stream_);
+                if (!check_cuda(cudaGetLastError(), "launch dspark z2b w1w3", err_out)) return false;
                 if (overlap_sh) {
-                    cudaStreamWaitEvent(stream_, ev_shared_done_, 0);
+                    if (!check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait dspark z2b shared done", err_out)) {
+                        return false;
+                    }
                 }
                 ds41::dspark_body_opt::launch_dspark_moe_w2_fused_combine(
                     d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, d_num_active_,
@@ -628,7 +638,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     d_sub_out_, d_moe_ticket_, d_moe_work_ctr_ + 1,
                     M_cur, E_mtp, kDsparkTopK, I_rank, H, sm_count_, stream_, w2_dmr_sink);
             } else {
-                ds41::dspark_body_opt::launch_dspark_moe_sublayer_fast(
+                const cudaError_t moe_err = ds41::dspark_body_opt::launch_dspark_moe_sublayer_fast(
                     d_x_norm_, d_act_fp8_, d_act_scale_,
                     static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
                     lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
@@ -653,6 +663,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     overlap_sh ? ev_shared_done_ : nullptr,
                     sh_fp4,
                     w2_dmr_sink);
+                if (!check_cuda(moe_err, "launch_dspark_moe_sublayer_fast", err_out)) return false;
             }
             if (!check_cuda(cudaGetLastError(), "run_dspark_moe_p15d", err_out)) return false;
             stamp_dspark_body(mtp_idx, DsparkStepProfile::MoeAr);
@@ -681,8 +692,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             float* pre_mix_dst,
             int M_mhc,
             cudaStream_t st
-        ) {
-            ds41::dspark_body_opt::launch_dspark_mhc_project_sinkhorn(
+        ) -> cudaError_t {
+            return ds41::dspark_body_opt::launch_dspark_mhc_project_sinkhorn(
                 h4_src, hc_fn.data, hc_fn.dtype,
                 rsqrt_src, d_dspark_mhc_split_, d_dspark_mhc_arrive_,
                 hc_scale.data, hc_scale.dtype,
@@ -759,9 +770,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 fp.after_stage_cb  = [&](cudaStream_t st) -> bool {
                     if (cudaEventRecord(ev_dspark_mhc_start_, st) != cudaSuccess) return false;
                     if (cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0) != cudaSuccess) return false;
-                    launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
-                                    d_pre_mix_b_, M_mhc_attn, s_aux_);
-                    if (cudaGetLastError() != cudaSuccess) return false;
+                    if (launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
+                                        d_pre_mix_b_, M_mhc_attn, s_aux_) != cudaSuccess) return false;
                     return cudaEventRecord(ev_dspark_mhc_done_, s_aux_) == cudaSuccess;
                 };
                 fp.after_wait_cb   = [&](cudaStream_t st) -> bool {
@@ -773,8 +783,9 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     return false;
                 }
                 if (!fused_exec) {
-                    launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
-                                    d_pre_mix_b_, M_mhc_attn, stream_);
+                    if (!check_cuda(launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
+                                                    d_pre_mix_b_, M_mhc_attn, stream_),
+                                    "DSpark attn mHC projection failed", err_out)) return false;
                     if (attn_dmr_armed) {
                         if (!comm_.direct_mr_finish_allreduce_f32(
                                 d_sub_out_, static_cast<size_t>(M_cur) * H, attn_dmr_rsag, stream_)) {
@@ -806,16 +817,16 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                         if (err_out) *err_out = "DSpark single-rank mHC overlap event start failed";
                         return false;
                     }
-                    launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
-                                    d_pre_mix_b_, M_mhc_attn, s_aux_);
-                    if (cudaGetLastError() != cudaSuccess ||
+                    if (launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
+                                        d_pre_mix_b_, M_mhc_attn, s_aux_) != cudaSuccess ||
                         cudaEventRecord(ev_dspark_mhc_done_, s_aux_) != cudaSuccess) {
                         if (err_out) *err_out = "DSpark single-rank mHC overlap launch/event record failed";
                         return false;
                     }
                 } else {
-                    launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
-                                    d_pre_mix_b_, M_mhc_attn, stream_);
+                    if (!check_cuda(launch_mhc_proj(h4_attn_in, rsqrt_attn, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
+                                                    d_pre_mix_b_, M_mhc_attn, stream_),
+                                    "DSpark attn mHC projection failed", err_out)) return false;
                 }
                 if (!run_dspark_attn_p15d(m, is_l0, prune_mtp2, cur_blk, M_cur, pos_cur,
                                           /*skip_allreduce=*/false, nullptr, nullptr)) {
@@ -889,9 +900,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     fp.after_stage_cb  = [&](cudaStream_t st) -> bool {
                         if (cudaEventRecord(ev_dspark_mhc_start_, st) != cudaSuccess) return false;
                         if (cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0) != cudaSuccess) return false;
-                        launch_mhc_proj(h4_moe_in, d_mhc_rsqrt_, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
-                                        d_pre_mix_a_, M_cur, s_aux_);
-                        if (cudaGetLastError() != cudaSuccess) return false;
+                        if (launch_mhc_proj(h4_moe_in, d_mhc_rsqrt_, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
+                                            d_pre_mix_a_, M_cur, s_aux_) != cudaSuccess) return false;
                         return cudaEventRecord(ev_dspark_mhc_done_, s_aux_) == cudaSuccess;
                     };
                     fp.after_wait_cb   = [&](cudaStream_t st) -> bool {
@@ -903,8 +913,9 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     }
                 }
                 if (!fused_exec) {
-                    launch_mhc_proj(h4_moe_in, d_mhc_rsqrt_, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
-                                    d_pre_mix_a_, M_cur, stream_);
+                    if (!check_cuda(launch_mhc_proj(h4_moe_in, d_mhc_rsqrt_, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
+                                                    d_pre_mix_a_, M_cur, stream_),
+                                    "DSpark moe mHC projection failed", err_out)) return false;
                     if (used_fast_moe) {
                         if (moe_dmr_armed) {
                             if (!comm_.direct_mr_finish_allreduce_f32(
@@ -937,8 +948,9 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     }
                 }
             } else {
-                launch_mhc_proj(h4_moe_in, d_mhc_rsqrt_, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
-                                d_pre_mix_a_, M_cur, stream_);
+                if (!check_cuda(launch_mhc_proj(h4_moe_in, d_mhc_rsqrt_, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
+                                                d_pre_mix_a_, M_cur, stream_),
+                                "DSpark moe mHC projection failed", err_out)) return false;
                 bool used_fast_moe = false;
                 if (!run_dspark_moe_p15d(m, M_cur, /*skip_allreduce=*/false, &used_fast_moe, nullptr, nullptr)) {
                     return false;

@@ -114,7 +114,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     prep_mark(p38a::SeedDone);
     const bool had_hfd = hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr;
     if (had_hfd) {
-        (void)cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0);
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                        "wait HFD before draft_dspark", err_out)) {
+            return false;
+        }
         hfd_upd_pending_ = false;
     }
     prep_mark(p38a::HfdDone);

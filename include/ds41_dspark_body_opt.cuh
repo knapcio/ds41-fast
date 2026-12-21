@@ -3376,7 +3376,7 @@ inline void launch_dspark_dedup_embed_mhc_init_norm_quant(
         M_dedup, H, vocab_size, eps);
 }
 
-inline void launch_dspark_mhc_project_sinkhorn(
+inline cudaError_t launch_dspark_mhc_project_sinkhorn(
     const __nv_bfloat16* d_h4, const void* d_hc_fn, uint32_t fn_dtype,
     const float* d_rsqrt, float* d_split_scratch, uint32_t* d_arrive_ctr,
     const void* d_hc_scale, uint32_t scale_dtype,
@@ -3384,7 +3384,7 @@ inline void launch_dspark_mhc_project_sinkhorn(
     float* d_out_pre, float* d_out_post, float* d_out_comb,
     int M, int H4, cudaStream_t stream, bool parallel_finish = true
 ) {
-    if (M <= 0) return;
+    if (M <= 0) return cudaSuccess;
     const bool tiled = parallel_finish && M > 8;
     if (fn_dtype == ds41::pack::DTYPE_BF16) {
         dspark_mhc_project_sinkhorn_kernel<true, 8><<<dim3(24, 1, 8), 128, 0, stream>>>(
@@ -3397,11 +3397,15 @@ inline void launch_dspark_mhc_project_sinkhorn(
             d_hc_scale, scale_dtype, d_hc_base, base_dtype,
             d_out_pre, d_out_post, d_out_comb, M, H4);
     }
+    cudaError_t lerr = cudaGetLastError();
+    if (lerr != cudaSuccess) return lerr;
     if (tiled) {
         dspark_sinkhorn_tiles_kernel<<<(M + 7) / 8, 128, 0, stream>>>(
             d_split_scratch, d_rsqrt, d_hc_scale, scale_dtype, d_hc_base, base_dtype,
             d_out_pre, d_out_post, d_out_comb, M);
+        lerr = cudaGetLastError();
     }
+    return lerr;
 }
 
 template <bool SubOutIsBf16 = false, bool DEDUP_IN = false, bool WRITE_FP8 = true, bool WRITE_X_PRE = false>
@@ -3578,7 +3582,7 @@ inline void launch_dspark_moe_w2_fused_combine(
 }
 
 // Clean all-in-one DSpark MoE sublayer dispatcher (`E = 128, topk = 3`, fused shared + 255 GB/s routed!)
-inline void launch_dspark_moe_sublayer_fast(
+inline cudaError_t launch_dspark_moe_sublayer_fast(
     const __nv_bfloat16* d_x_in,
     const uint8_t* d_x_fp8, const uint8_t* d_x_sc,
     const __nv_bfloat16* d_gate_w, const void* d_gate_bias, uint32_t bias_dtype,
@@ -3626,13 +3630,16 @@ inline void launch_dspark_moe_sublayer_fast(
     };
     const bool overlap_shared = run_shared && (aux_stream != nullptr) &&
                                 (ev_in_ready != nullptr) && (ev_shared_done != nullptr);
+    cudaError_t lerr = cudaSuccess;
     if (overlap_shared) {
-        cudaEventRecord(ev_in_ready, stream);
-        cudaStreamWaitEvent(aux_stream, ev_in_ready, 0);
+        if ((lerr = cudaEventRecord(ev_in_ready, stream)) != cudaSuccess) return lerr;
+        if ((lerr = cudaStreamWaitEvent(aux_stream, ev_in_ready, 0)) != cudaSuccess) return lerr;
         run_shared_on(aux_stream);
-        cudaEventRecord(ev_shared_done, aux_stream);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
+        if ((lerr = cudaEventRecord(ev_shared_done, aux_stream)) != cudaSuccess) return lerr;
     } else if (run_shared) {
         run_shared_on(stream);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     }
 
     // 2. Router + Canonical Top-3 + Parallel CSR + pair_slot + work_ctr reset
@@ -3641,6 +3648,7 @@ inline void launch_dspark_moe_sublayer_fast(
         d_raw_scores, d_router_eids, d_router_rw,
         d_active_exp, d_expert_offs, d_expert_rows, d_pair_rw, d_tok_to_pairs,
         d_pair_slot, d_num_active, d_work_ctr, M, E_mtp, H, stream);
+    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
     // 3. Fast Routed W1+W3+SwiGLU+Quant (`ds41_decode_moe_opt`, 250+ GB/s!)
     launch_dspark_moe_w1w3(
@@ -3648,10 +3656,11 @@ inline void launch_dspark_moe_sublayer_fast(
         d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
         d_moe_act_fp8, d_moe_act_sc, M, E_mtp, kDsparkTopK, H, I_rank, sm_count,
         d_num_active, d_work_ctr + 0, stream);
+    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
     // Wait for shared_out right before W2's fused combine reads it!
     if (overlap_shared) {
-        cudaStreamWaitEvent(stream, ev_shared_done, 0);
+        if ((lerr = cudaStreamWaitEvent(stream, ev_shared_done, 0)) != cudaSuccess) return lerr;
     }
 
     // 4. Fast Routed W2 + Self-Resetting Ticketed Canonical Combine (`TOPK = 3`, 255+ GB/s, optional Direct-MR 1-Wave!)
@@ -3661,6 +3670,7 @@ inline void launch_dspark_moe_sublayer_fast(
         run_shared ? d_shared_out : nullptr,
         d_moe_out, d_ticket, d_work_ctr + 1,
         M, E_mtp, kDsparkTopK, I_rank, H, sm_count, stream, w2_dmr);
+    return cudaGetLastError();
 }
 
 // Opt-in 1-Stream Dual-PDL M3 DSpark MoE dispatcher (M <= 8, I_rank == I_shared == 576,
