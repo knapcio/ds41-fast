@@ -3378,6 +3378,11 @@ public:
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
+            if (!ds41::prefix_resume::force_prefill_wire_ok(
+                    hdr.flags, kFwdForcePrefillExcludes, M, hdr.prompt_total_len)) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
             out_slots.resize(M);
             out_tokens.resize(M);
             out_positions.resize(M);

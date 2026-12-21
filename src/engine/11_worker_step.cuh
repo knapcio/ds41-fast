@@ -815,6 +815,13 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 }
                 engine->tp4_runtime.set_next_vision_class(true);
             }
+            const bool force_prefill_class = (fwd_flags & kFwdFlagForcePrefillClass) != 0u;
+            if (force_prefill_class && !engine->prefix_micro_cont_enabled) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u FATAL: forced prefill class without DS41_PREFIX_MICRO_CONT\n",
+                             engine->cfg.rank);
+                return DS41_ERR_INTERNAL;
+            }
+            engine->tp4_runtime.set_next_force_prefill_class(force_prefill_class);
 
             record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), M);
             if (engine->use_tp4_runtime) {

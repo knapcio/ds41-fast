@@ -174,8 +174,10 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
     int max_prefill_chunk,
     bool batch_prefill_enabled,
     int max_batch_tokens = 2048,
-    int max_slice_tokens = 512
+    int max_slice_tokens = 512,
+    const std::vector<uint8_t>* solo = nullptr // solo[i] != 0: slice i is never batched
 ) {
+    const auto is_solo = [&](size_t k) { return solo != nullptr && k < solo->size() && (*solo)[k] != 0u; };
     std::vector<PrefillBatchGroup> groups;
     const size_t n = pf_plan.size();
     if (n == 0u || max_prefill_chunk <= 0) return groups;
@@ -190,7 +192,7 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
             ++i;
             continue;
         }
-        if (!batch_prefill_enabled || c0 > eff_slice_cap) {
+        if (!batch_prefill_enabled || c0 > eff_slice_cap || is_solo(i)) {
             groups.push_back({i, 1u, c0, false});
             ++i;
             continue;
@@ -200,7 +202,7 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
         while (j < n) {
             const int cj = std::min(pf_plan[j].chunk_tokens, max_prefill_chunk);
             if (cj <= 0) break;
-            if (cj > eff_slice_cap || sum + cj > eff_batch_cap) break;
+            if (cj > eff_slice_cap || sum + cj > eff_batch_cap || is_solo(j)) break;
             sum += cj;
             ++j;
         }
@@ -655,9 +657,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
         }
     }
+    // A micro-continuation needs the single-slot path: forced kernels and provenance.
+    std::vector<uint8_t> pf_solo;
+    if (engine->prefix_micro_cont_enabled) {
+        for (const auto& sl : pf_plan) {
+            pf_solo.push_back(engine->reqs.at(sl.request_id).micro_cont ? uint8_t{1} : uint8_t{0});
+        }
+    }
     auto pf_groups = group_prefill_slices(
         pf_plan, engine->max_prefill_chunk, engine->batch_prefill_enabled && !any_vl_prefill,
-        /*max_batch_tokens=*/pf_batch_cap, /*max_slice_tokens=*/512);
+        /*max_batch_tokens=*/pf_batch_cap, /*max_slice_tokens=*/512, &pf_solo);
 
     if (!pf_groups.empty() && engine->cluster.has_pending_truncate()) {
         if (!engine->cluster.flush_pending_truncate()) return DS41_ERR_INTERNAL;
@@ -666,7 +675,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // Bookkeeping after a single-slot prefill chunk whose forward has finished, sliced or not.
     auto complete_chunk = [&](uint64_t request_id, const std::vector<int32_t>& token_ids, int chunk,
                               uint32_t prompt_total_len, bool is_cold_first_chunk,
-                              const ds41::runtime::ForwardOutput& fout) -> ds41_status_t {
+                              const ds41::runtime::ForwardOutput& fout,
+                              bool forced_prefill_class = false) -> ds41_status_t {
         auto& r = engine->reqs.at(request_id);
         log_prefill_digest_locked(engine, r.slot_id, r.prefill_done, chunk, prompt_total_len);
         if (!engine->use_tp4_runtime) {
@@ -680,7 +690,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
             engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
                 r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
-                prefix_dispatch_thresholds(engine));
+                prefix_dispatch_thresholds(engine), forced_prefill_class);
         }
         // Pre-reserve completion containers before advancing request prefill state and mark
         // irreversible step mutation so any post-commit OOM escalates to terminal fault!
@@ -909,6 +919,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const int chunk = chunk_sel;
             if (chunk <= 0) continue;
             const bool is_cold_first_chunk = (r.prefill_done == 0);
+            // DS41_PREFIX_MICRO_CONT: the rows before resume_first_chunk ends need the prefill kernels.
+            const bool force_prefill_class = was_resume_first && r.resume_force_class;
+            const int32_t resume_rows_left = force_prefill_class ? r.resume_first_chunk - chunk : 0;
 
             auto vis_overlaps = [&](int32_t lo, int32_t hi) noexcept -> bool {
                 if (!engine->vision_enabled || !r.has_vision || r.vis_positions.empty()) return false;
@@ -1289,6 +1302,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool force_vis_class = cur_vis_class && chunk_vis_desc.num_embeds == 0u;
             engine->tp4_runtime.set_next_vision_class(force_vis_class);
             if (force_vis_class) vis_tx_guard.local_inject_armed = true;
+            const uint32_t class_flags = (force_vis_class ? kFwdFlagVisionClass : 0u) |
+                                         (force_prefill_class ? kFwdFlagForcePrefillClass : 0u);
 
             // DS41_PREFILL_SLICE: no resident stream means no cuts, and then nothing below changes.
             // Keep grammar-masked final prefill chunks unsliced so the one-shot mask stays paired.
@@ -1322,7 +1337,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 auto tb = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (!engine->cluster.broadcast_forward(
                         slot_ids.data(), token_ids.data(), positions.data(), sps.data(), chunk,
-                        prefill_fwd_flags | (force_vis_class ? kFwdFlagVisionClass : 0u), prompt_total_len,
+                        prefill_fwd_flags | class_flags, prompt_total_len,
                         nullptr, nullptr, 0, nullptr,
                         la_tok_ptr ? &la_hdr : nullptr,
                         la_tok_ptr,
@@ -1376,7 +1391,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 engine->tp4_runtime.set_op_profiler(&engine->runtime_op_prof);
             }
             engine->step_committed_mutation = true;
-            r.resume_first_chunk = 0;
+            r.resume_first_chunk = resume_rows_left;
+            r.resume_force_class = resume_rows_left > 0;
+            engine->tp4_runtime.set_next_force_prefill_class(force_prefill_class);
             if (!engine->tp4_runtime.forward_tokens(
                     slot_ids.data(), token_ids.data(), positions.data(), chunk,
                     sps.data(), &fout, nullptr, nullptr, &ferr, prompt_total_len)) {
@@ -1414,7 +1431,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
 
             const ds41_status_t cst = complete_chunk(
-                sl.request_id, token_ids, chunk, prompt_total_len, is_cold_first_chunk, fout);
+                sl.request_id, token_ids, chunk, prompt_total_len, is_cold_first_chunk, fout,
+                force_prefill_class);
             if (cst != DS41_OK) return cst;
             continue;
         }

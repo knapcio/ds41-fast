@@ -37,8 +37,10 @@ std::vector<PrefillBatchGroup> group_prefill_slices(
     int max_prefill_chunk,
     bool batch_prefill_enabled,
     int max_batch_tokens = 1024,
-    int max_slice_tokens = 512
+    int max_slice_tokens = 512,
+    const std::vector<uint8_t>* solo = nullptr
 ) {
+    const auto is_solo = [&](size_t k) { return solo != nullptr && k < solo->size() && (*solo)[k] != 0u; };
     std::vector<PrefillBatchGroup> groups;
     const size_t n = pf_plan.size();
     if (n == 0u || max_prefill_chunk <= 0) return groups;
@@ -53,7 +55,7 @@ std::vector<PrefillBatchGroup> group_prefill_slices(
             ++i;
             continue;
         }
-        if (!batch_prefill_enabled || c0 > eff_slice_cap) {
+        if (!batch_prefill_enabled || c0 > eff_slice_cap || is_solo(i)) {
             groups.push_back({i, 1u, c0, false});
             ++i;
             continue;
@@ -63,7 +65,7 @@ std::vector<PrefillBatchGroup> group_prefill_slices(
         while (j < n) {
             const int cj = std::min(pf_plan[j].chunk_tokens, max_prefill_chunk);
             if (cj <= 0) break;
-            if (cj > eff_slice_cap || sum + cj > eff_batch_cap) break;
+            if (cj > eff_slice_cap || sum + cj > eff_batch_cap || is_solo(j)) break;
             sum += cj;
             ++j;
         }
@@ -72,6 +74,23 @@ std::vector<PrefillBatchGroup> group_prefill_slices(
         i = j;
     }
     return groups;
+}
+
+// DS41_PREFIX_MICRO_CONT: a solo slice is never batched and splits the slices around it.
+void test_solo_slices_stay_single() {
+    std::vector<ds41::PrefillSlicePlan> plan(5);
+    for (size_t i = 0; i < plan.size(); ++i) {
+        plan[i].request_id = i + 1u;
+        plan[i].chunk_tokens = 100;
+    }
+    const std::vector<uint8_t> solo = {0, 0, 1, 0, 0};
+    const auto g = group_prefill_slices(plan, 4096, true, 1024, 512, &solo);
+    CHECK(g.size() == 3u, "a solo slice splits the batch in two");
+    CHECK(g[0].count == 2u && g[0].is_batched, "slices before it stay batched");
+    CHECK(g[1].start_idx == 2u && g[1].count == 1u && !g[1].is_batched, "the solo slice runs alone");
+    CHECK(g[2].start_idx == 3u && g[2].count == 2u && g[2].is_batched, "slices after it stay batched");
+    const std::vector<uint8_t> none;
+    CHECK(group_prefill_slices(plan, 4096, true, 1024, 512, &none).size() == 1u, "an empty list changes nothing");
 }
 
 void test_c16_short_burst_packs_into_one_batch() {
@@ -157,6 +176,7 @@ void test_ring_defaults_512_and_50ms_spin() {
 
 int main() {
     test_c16_short_burst_packs_into_one_batch();
+    test_solo_slices_stay_single();
     test_large_prompts_stay_on_single_slot_ced();
     test_c16_200tok_splits_at_1024_cap();
     test_ring_defaults_512_and_50ms_spin();

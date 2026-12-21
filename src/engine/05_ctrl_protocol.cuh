@@ -108,6 +108,18 @@ constexpr uint32_t kFwdFlagVisionClass           = 1u << 21;
 constexpr uint32_t kFwdFlagPrefillSlice          = 1u << 22;
 // DS41_PREFILL_PAIRED_32K_W1W3: a WirePaired32k trailer ends the frame (two 16K-class chunks paired).
 constexpr uint32_t kFwdFlagPaired32k             = 1u << 23;
+// DS41_PREFIX_MICRO_CONT: run this forward (<= 1024 prompt rows of one slot) with the prefill kernels
+// of a cold chunk of > 1024 rows (Ds41Tp4Runtime::set_next_force_prefill_class). No trailer.
+constexpr uint32_t kFwdFlagForcePrefillClass     = ds41::prefix_resume::kForwardFlagForcePrefillClass;
+// It never goes with these: other chunk kinds, batched prefill, decode extras.
+constexpr uint32_t kFwdForcePrefillExcludes =
+    kFwdFlagHasVisionChunk | kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k |
+    kFwdFlagSeedPrefillDsparkWin | kFwdFlagLmHeadSliceTails | kFwdFlagInlineSnapshotSpec |
+    kFwdFlagInlinePrepareFork;
+static_assert(kFwdFlagForcePrefillClass == (1u << 24) &&
+              (kFwdFlagForcePrefillClass & (kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
+                                            kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
+                                            ds41::c1_pipe::kCommandMask | 31u)) == 0u);
 static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagVisionClass & (kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagPrefillSlice & kFwdFlagPaired32k) == 0u);

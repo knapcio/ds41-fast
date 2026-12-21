@@ -1425,6 +1425,7 @@ inline bool resume_child_from_parked_lockstep_locked(
             pv.strict_frozen = true;
         }
         pv.relaxed_end = std::min(pv.relaxed_end, plan.keep_len);
+        pv.clear_small(); // the replay chunks rewrite or follow those rows in another class
         engine->slot_resume_prov[static_cast<size_t>(child_slot)] = pv;
     }
     if (committed) *committed = true;
