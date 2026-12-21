@@ -217,7 +217,7 @@ int main() {
     {
         const auto c1a = ds41::c1::C1AdaptConfig::from_env();
         assert(c1a.adapt_depth == true);
-        assert(c1a.adapt_max_k == 7);
+        assert(c1a.adapt_max_k == 8);
         assert(c1a.pld_enabled == true);
         assert(c1a.pld_stochastic == true);
         assert(c1a.pld_min_match == 6);

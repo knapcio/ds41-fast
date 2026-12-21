@@ -55,13 +55,13 @@ enum class PldDecisionKind : uint8_t {
 
 struct C1AdaptConfig {
     static constexpr int kMinAdaptK       = 5;
-    static constexpr int kDefaultMaxK     = 7;
+    static constexpr int kDefaultMaxK     = 8;
     static constexpr int kHardMaxK        = 8;
     static constexpr int kDefaultMinMatch = 6;
     static constexpr int kDefaultMinToks  = 3;
 
     bool adapt_depth    = true;  // DS41_C1_ADAPT_DEPTH (default 1 since v0.11.0)
-    int  adapt_max_k    = kDefaultMaxK; // DS41_C1_ADAPT_MAX_K (default 7, [5..8])
+    int  adapt_max_k    = kDefaultMaxK; // DS41_C1_ADAPT_MAX_K (default 8 since v0.11.1, [5..8], M=9 gated)
     bool pld_enabled    = true;  // DS41_C1_PLD (default 1 since v0.11.0)
     bool pld_stochastic = true;  // DS41_C1_PLD_STOCHASTIC (default 1 since v0.11.0)
     int  pld_min_match  = kDefaultMinMatch; // DS41_C1_PLD_MIN_MATCH (default 6, [4..64])
@@ -280,7 +280,7 @@ struct PldSelection {
 // Owned inside ActiveReq; zero heap allocations; 100% BINV=1 deterministic.
 struct C1AdaptiveDepthState {
     static constexpr double kPromotionMargin    = 1.05; // 5% hysteresis / promotion gate
-    static constexpr int    kCooldownSteps      = 8;
+    static constexpr int    kCooldownSteps      = 2;
     static constexpr int    kStrongMatchBypass  = 16;
     static constexpr double kNeuralPriorP       = 0.80;
     static constexpr double kPriorWeight        = 2.0;
@@ -524,7 +524,8 @@ struct C1AdaptiveDepthState {
         }
 
         if (current_k <= 5) {
-            current_k = (accepted >= 5) ? std::min(6, max_k) : bk;
+            // Instant 5 -> 7 promotion on full 5/5 accept (matching DS41_DRAFT_DYN responsiveness).
+            current_k = (accepted >= 5) ? std::min(7, max_k) : bk;
         } else if (current_k == 6) {
             if (consec_accept_ge5 >= 2 && accepted >= 6) {
                 current_k = std::min(7, max_k);

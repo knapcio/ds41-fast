@@ -106,12 +106,16 @@ static void test_policy() {
     cost = {};
     // Grace: a prompt that is over soon enough is left alone; a long one never qualifies.
     const ps::Chunk small{4117, true, true, 0};
-    CHECK(cfg.grace_ms == 600);
+    CHECK(cfg.grace_ms == 1500);
     cfg.grace_ms = 0;
     CHECK(!ps::in_grace(cfg, cost, 0, small, 0.0));
     cfg.grace_ms = 600;
     CHECK(ps::in_grace(cfg, cost, 0, small, 0.0) && !ps::in_grace(cfg, cost, 0, small, 400.0));
     CHECK(!ps::in_grace(cfg, cost, 0, big, 0.0) && !ps::in_grace(cfg, cost, 0, {8192, true, true, 0}, 0.0));
+    // Default 1500 ms grace covers single-chunk <=16K prompts (~1300 ms) while still slicing >=32K bombs (~2400 ms).
+    cfg.grace_ms = 1500;
+    CHECK(ps::in_grace(cfg, cost, 0, {16384, true, true, 0}, 0.0));
+    CHECK(!ps::in_grace(cfg, cost, 0, big, 0.0));
 
     cfg.force_mask = ps::kCutMaskAll;
     CHECK(ps::plan_cut(cfg, cost, 0, small, 0, 1e9) == ps::kCutMaskAll);

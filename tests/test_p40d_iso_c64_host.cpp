@@ -203,7 +203,7 @@ void test_pingpong() {
     auto cfg = PingPongConfig::from_env();
     cfg.total_tokens = 16384;
     const auto boot = select_pingpong_mode(cfg);
-    assert(boot.split.a_tokens == 9344 && boot.split.b_tokens == 7040);
+    assert(boot.split.a_tokens == 9216 && boot.split.b_tokens == 7168);
     // Mode 4 with runtime_checks_scratch still enforces live worst_rank_free_mib >= hard_ram_floor_mib.
     cfg.worst_rank_free_mib = 5700;
     assert(select_pingpong_mode(cfg).selected_mode != PingPongMode::kHybrid16kW1W3);

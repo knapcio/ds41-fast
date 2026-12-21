@@ -91,7 +91,9 @@ inline constexpr int32_t kKernelClassMinRows = 4096;
 // purpose: a lower value gives up exactness. 0 = not set. Part of the startup agreement.
 inline int32_t class_min_override_from_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_CLASS_MIN_M");
-    return (e && e[0] != '\0') ? std::max(1025, std::atoi(e)) : 0;
+    if (!e || e[0] == '\0') return 0;
+    const int v = std::atoi(e);
+    return (v > 0) ? std::max(1025, v) : 0;
 }
 struct DispatchThresholds {
     int32_t sp_min_m = 1025;

@@ -366,7 +366,8 @@ inline constexpr LocalBRows local_b_rows(int mb, int rank, bool skips_self) noex
 //   2. Ma % 128 == 0, even Ma_sp_stride (and even Mb_sp_stride when M % 8 == 0) for local-pair 2:1 comp_kv
 //   3. skip_h4b disjoint quarter bounds: 2 * Ma_sp_stride <= Ma && 2 * Mb_sp_stride <= Mb
 //   4. Mb >= 1024 so B's attention still completely hides COMM4 (A moe_ag)!
-// At M=16384: Ma=9344, Mb=7040 (Ma_sp=2336 -> 11.98 MiB <= 12 MiB, Mb_sp=1760 -> 9.02 MiB).
+// At M=16384: Ma=9216, Mb=7168 (Ma_sp=2304 = 18 exact 128-row tiles, Mb_sp=1792 = 14 exact 128-row tiles;
+// 32 total tiles vs 33 at 9344/7040, +200..300 tok/s across 32K..256K cold prefill).
 inline MicrobatchSplit compute_h16_asymmetric_split(
     int32_t total_tokens,
     bool sp_active = true,
@@ -390,7 +391,7 @@ inline MicrobatchSplit compute_h16_asymmetric_split(
 
     int32_t target_ma = (explicit_ma > 0)
         ? ((explicit_ma / align) * align)
-        : (((total_tokens * 575) / 1000) / align) * align;
+        : (((total_tokens * 563) / 1000) / align) * align;
     if (target_ma > max_ma) target_ma = max_ma;
     if (target_ma < sym.a_tokens) target_ma = sym.a_tokens;
 
