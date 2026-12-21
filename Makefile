@@ -619,7 +619,7 @@ MULTISLOT_SYNC_HOST_HDRS := include/ds41_multislot_sync.hpp include/ds41_prefix_
 $(BUILD)/test_multislot_sync_a1_a3_host: tests/test_multislot_sync_a1_a3_host.cpp $(MULTISLOT_SYNC_HOST_HDRS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_conc_unify_host: tests/test_conc_unify_host.cpp include/ds41_conc_unify.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_predraft_compact.hpp include/ds41_decode_graph.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_conc_unify_host: tests/test_conc_unify_host.cpp include/ds41_conc_unify.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_predraft_compact.hpp include/ds41_decode_graph.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_conc_unify_host

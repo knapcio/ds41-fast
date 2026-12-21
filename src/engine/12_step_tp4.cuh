@@ -1788,9 +1788,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
     } decode_cost_note{active_decode > 0 ? &slice : nullptr};
     const bool use_spec_eagle3 = (engine->spec_k > 0) && engine->tp4_runtime.has_eagle3();
-    const bool use_spec_dspark = (engine->spec_k > 0) && !use_spec_eagle3 && engine->tp4_runtime.has_dspark();
+    const bool dspark_ready = (engine->spec_k > 0) && !use_spec_eagle3 && engine->tp4_runtime.has_dspark();
     const bool use_spec_copy_only =
-        (engine->spec_k > 0) && !use_spec_eagle3 && !use_spec_dspark && engine->copy_draft_enabled;
+        (engine->spec_k > 0) && !use_spec_eagle3 && !dspark_ready && engine->copy_draft_enabled;
     // Pass 19A + Concurrent Unification: resolve verify mode and BINV exact-BV guard BEFORE K=0 crossover
     // so stochastic exact Block/Token requests never switch RNG trajectories across batch sizes.
     const auto step_verify_mode = ds41::bverify::resolve_step_verify_mode(
@@ -1799,7 +1799,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     const bool binv_exact_bv_step =
         binv_exact && (step_verify_mode != ds41::bverify::SpecVerifyMode::Gumbel);
     const bool exact_bv_engine_ok =
-        binv_exact_bv_step && use_spec_dspark && !use_spec_eagle3 && (engine->spec_gcouple > 0.0);
+        binv_exact_bv_step && dspark_ready && (engine->spec_gcouple > 0.0);
     bool any_exact_bv_elig = false;
     if (exact_bv_engine_ok) {
         for (uint64_t id : elig_ids) {
@@ -1864,7 +1864,33 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     const bool k0_crossover =
         ds41::conc_unify::allow_k0_target_only_crossover(exact_bv_engine_ok, any_exact_bv_elig) &&
         RowBudget::target_only(active_decode, engine->c64_k0_min_slots);
-    const bool use_spec = (use_spec_eagle3 || use_spec_dspark || use_spec_copy_only) && !k0_crossover;
+    // DS41_C64_COPY_ONLY: the crossover turns DSpark off because its drafts cost more than they save
+    // here. A prompt-lookup draft costs only its verify row, so requests in the middle of a long
+    // repeat use the rows that the K=0 step leaves free below the 96-row graph limit. Greedy and
+    // Shared-Gumbel requests only: each row's token is the target's own sample with or without drafts.
+    int copy_only_k[ds41::kMaxSlots]{};
+    bool copy_only_step = false;
+    static_assert(ds41::runtime::kMaxDecodeBatch <= ds41::kMaxSlots);
+    if (k0_crossover && engine->c64_copy_only && engine->copy_draft_enabled && (dspark_ready || use_spec_copy_only)) {
+        const int ctx_cap = engine->cfg.max_model_len ? static_cast<int>(engine->cfg.max_model_len) : ds41::kMaxCtx;
+        ds41::conc_unify::CopyOnlySlot cand[ds41::kMaxSlots]{};
+        for (int i = 0; i < active_decode; ++i) {
+            const auto& r = engine->reqs.at(elig_ids[static_cast<size_t>(i)]);
+            const int room = std::min({ctx_cap - 1 - r.next_pos, r.params.max_tokens - r.generated - 1,
+                                       ds41::runtime::kMaxSpecK, ds41::pld::PldResult::kMaxDraft});
+            if (!r.pld_index || room <= 0 ||
+                !(r.params.temperature <= 0.0f || step_verify_mode == ds41::bverify::SpecVerifyMode::Gumbel)) continue;
+            const auto hit = r.pld_index->propose(room);
+            cand[i] = {static_cast<int>(hit.match_len), static_cast<int>(hit.count)};
+        }
+        const int row_cap = std::min({RowBudget::kVerifyRows, engine->max_prefill_chunk,
+                                      std::max(active_decode, engine->adaptive_max_rows)});
+        copy_only_step = ds41::conc_unify::plan_copy_only_drafts(cand, active_decode, row_cap, copy_only_k) > 0;
+    }
+    // Off in a copy-only step: everything below then runs as in an engine without a neural drafter.
+    // Commits of the DSpark context window follow has_dspark() and are not affected.
+    const bool use_spec_dspark = dspark_ready && !copy_only_step;
+    const bool use_spec = (use_spec_eagle3 || dspark_ready || use_spec_copy_only) && (!k0_crossover || copy_only_step);
 
     if (!use_spec) {
         // K=0 enters the ordinary target forward before any draft planning,
@@ -2183,6 +2209,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 max_spec_k_cap = std::max(max_spec_k_cap, cap);
             }
         }
+        if (copy_only_step) { // the plan above already holds the row budget
+            slot_k_caps.assign(copy_only_k, copy_only_k + active_decode);
+            max_spec_k_cap = *std::max_element(slot_k_caps.begin(), slot_k_caps.end());
+        }
 
         // Pass 11D/12G/15B/15L/15P/19A: Per-slot pre-draft Adaptive-K planning
         const char* cg_env_pre = std::getenv("DS41_CONF_GATE");
@@ -2197,7 +2227,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
              conf_gate_on_step);
         auto& target_ks = dsc.target_ks;
         target_ks = slot_k_caps;
-        if (!binv_exact_bv_step && engine->adaptive_k_enabled && !elig_ids.empty() &&
+        if (!binv_exact_bv_step && !copy_only_step && engine->adaptive_k_enabled && !elig_ids.empty() &&
             ds41::GlobalScoredPrefixBudget::should_prune_batch(
                 static_cast<int>(elig_ids.size()), conf_gate_c1_step) &&
             !pb_b18_handles_multi) {
@@ -2237,6 +2267,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
              engine->b18_policy == ds41::GlobalScoredPrefixBudget::kPolicyRoundRobin);
         const bool predraft_straggler_active =
             (!binv_exact_bv_step) &&
+            (!copy_only_step) &&
             (elig_ids.size() >= 2u) &&
             (!smdp_rls_multi_pre) &&
             (engine->b18_policy != ds41::GlobalScoredPrefixBudget::kPolicyDisabled) &&
@@ -2331,6 +2362,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             ds41::tage_ras::TageRasPredictor* slot_tage_ras =
                 r.spec_state.local_tage_ras ? r.spec_state.local_tage_ras.get() : engine->tage_ras.get();
             const int32_t slot_tage_id = r.spec_state.local_tage_ras ? 0 : sds.slot_id;
+
+            if (copy_only_step) {
+                if (k_slot > 0) {
+                    sds.pld_result = r.pld_index->propose(k_slot); // same committed tokens as planned above
+                    sds.k_slot = static_cast<int32_t>(sds.pld_result.count);
+                    sds.used_copy_draft = sds.k_slot > 0;
+                    if (sds.used_copy_draft) sds.draft_source = ds41::c1::DraftSource::PLD;
+                }
+                k_slot = 0; // no other drafter in this step
+            }
 
             // v0.11.0 Pillar 1: Request-local allocation-free indexed PLD (DS41_C1_PLD=1, strictly C=1).
             // Preserves Shared-Gumbel verification (TVD=0, BINV=1) at T=0 and qualified T>0 without
@@ -3189,7 +3230,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             //   - `B >= 2` (C2..C16): `GlobalScoredPrefixBudget::allocate` with causal `remaining_tokens`
             //     straggler weighting + Pass 15F ConfHead (`ECE 1.98%, AUROC 0.888`) and clean fallback to
             //     `ew_estimator` when `draft_confs` is unavailable.
-            const bool conf_gate_on = conf_gate_on_step && !binv_exact_bv_step;
+            const bool conf_gate_on = conf_gate_on_step && !binv_exact_bv_step && !copy_only_step;
             const bool allow_prune_this_batch = ds41::GlobalScoredPrefixBudget::should_prune_batch(
                 static_cast<int>(dec_slots.size()), conf_gate_c1_step);
             const bool use_b18_multi =

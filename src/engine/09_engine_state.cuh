@@ -83,6 +83,7 @@ struct ds41_engine_t {
     ds41::PrefillFairness prefill_fairness{};
     ds41::PrefillOrder prefill_order = ds41::PrefillOrder::from_env(); // DS41_PREFILL_SRTF (default 1), rank 0 only
     int c64_k0_min_slots = ds41::GlobalScoredPrefixBudget::c64_k0_min_slots();
+    bool c64_copy_only = ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY")); // default 1, rank 0 only
     int spec_k = 0;            // Controlled by DS41_SPEC_K=0|3|5|6|8 (default 0 => target-only)
     bool draft_dyn_enabled = true; // Pass 12J: DS41_DRAFT_DYN (default 1 when spec_k>=5 && has_dspark())
     int draft_max_k = 7;           // Pass 12J: DS41_DRAFT_MAX (default 7, clamped [spec_k, kMaxSpecK])

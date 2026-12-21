@@ -175,6 +175,47 @@ inline constexpr bool allow_k0_target_only_crossover(
     return !(binv_exact_bv_step && any_stochastic_req);
 }
 
+// DS41_C64_COPY_ONLY (unset, empty or "1" -> on, anything else -> off): at the K=0 crossover,
+// requests that are repeating their own earlier text still get prompt-lookup drafts. DSpark stays off.
+inline bool parse_c64_copy_only_env(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || parse_strict_opt_in(v);
+}
+
+// Shortest repeated suffix (tokens) that earns verify rows. Far above the 4-gram index key, because
+// at this concurrency a rejected draft costs a row in every stream's step.
+inline constexpr int kCopyOnlyMinMatch = 16;
+
+struct CopyOnlySlot {
+    int match_len = 0; // suffix length matched in the request's own tokens, 0 = none
+    int available = 0; // continuation tokens it could draft now
+};
+
+// Splits the rows between the `slots` root rows and `row_cap` among the slots with a long enough
+// match: one draft per slot and round, longest match first (ties: lower index). Writes every slot's
+// draft count to `k_out` and returns their sum; 0 = run the plain target-only step. Rank 0 only.
+inline int plan_copy_only_drafts(const CopyOnlySlot* in, int slots, int row_cap, int* k_out) noexcept {
+    if (!in || !k_out || slots <= 0 || slots > ds41::kMaxSlots) return 0;
+    int order[ds41::kMaxSlots];
+    int n = 0;
+    for (int i = 0; i < slots; ++i) {
+        k_out[i] = 0;
+        if (in[i].match_len < kCopyOnlyMinMatch || in[i].available <= 0) continue;
+        int at = n++;
+        for (; at > 0 && in[order[at - 1]].match_len < in[i].match_len; --at) order[at] = order[at - 1];
+        order[at] = i;
+    }
+    const int extra = row_cap - slots;
+    int used = 0;
+    for (int before = -1; used < extra && used != before;) {
+        before = used;
+        for (int j = 0; j < n && used < extra; ++j) {
+            const int i = order[j];
+            if (k_out[i] < in[i].available) { ++k_out[i]; ++used; }
+        }
+    }
+    return used;
+}
+
 // Bounded microbatch capacity for BINV=1 exact Block/Token verification when active
 // concurrency exceeds either the single-step verification row budget OR the rectangular
 // DSpark body footprint, so every admitted slot keeps its full independent proposal depth

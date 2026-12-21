@@ -104,6 +104,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_STREAM_PACE` | `1` | on | Paced delivery; follows `DS41_PREFILL_SLICE` / `DS41_PREFILL_SLICE_ADAPTIVE` when unset |
 | `DS41_PROFILED_BUDGET` | `1` | on | Verify budget from a measured cost table (enabled by `DS41_CONC_UNIFY=1`) |
 | `DS41_CONC_UNIFY` | `1` | on | Unified concurrent-decode C=2..64 profile (wide-fused CertINT8 M<=96, K0 crossover kept at 48, blk=3, profiled budget C<=64, DSpark M3 M<=16) |
+| `DS41_C64_COPY_ONLY` | `1` | on | Prompt-lookup drafts for requests in a long repeat at 48 or more concurrent streams |
 | `DS41_SPEC_MEM` | `0` | opt-in | Persistent speculative memory |
 | `DS41_PB_CERT_BV` | `0` | opt-in | Certified block verification |
 | `DS41_HYBRID_TOPRACE` | `0` | opt-in | Hybrid top-race sampling |
@@ -292,6 +293,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_CERT_INT8_MAX_M` | `96` | Maximum decode verify batch `M` eligible for certified INT8 LM-head screening (`96` default under `DS41_CONC_UNIFY=1`; `64` when `DS41_CONC_UNIFY=0` or explicitly set to `64`). `0-ULP` identical to BF16 LM head. |
 | `DS41_CERT_INT8_WIDE_FUSED` | `1` | Default-on under `DS41_CONC_UNIFY=1` (`0` disables): single-read wide-tile fused `CertINT8` Pass-1 (`M_TILE=48/64/96`), reading `W_int8` once from DRAM without an intermediate `yhat_f32` round-trip. |
 | `DS41_C64_K0_MIN_SLOTS` | `48` | High-concurrency slot threshold where drafting switches to `K=0` (`0` disables crossover; `48` default so `C=32` keeps speculation, overridable via env). |
+| `DS41_C64_COPY_ONLY` | `1` | At or above `DS41_C64_K0_MIN_SLOTS`, a request whose last 16 or more tokens repeat its own earlier text drafts the continuation from that text. The drafts use only the verify rows left free below 96, longest match first; DSpark stays off. Applies to greedy and Shared-Gumbel requests, and a step with exact Block/Token requests is unchanged. Needs `DS41_C1_PLD=1` and `DS41_COPY_DRAFT=1`. Read by rank 0 only; outputs do not change. `0` runs every such step without drafts. |
 | `DS41_PROFILED_BUDGET` | `1` | Default-on under `DS41_CONC_UNIFY=1` (`0` restores PB-B18 / MoE-TETRIS): verify budget from a frozen cost table at `2..DS41_PROFILED_BUDGET_MAX_C` concurrent requests (`64` default; `16` when `DS41_CONC_UNIFY=0`). |
 | `DS41_PROFILED_BUDGET_MAX_C` | `64` | Largest concurrency `C` handled by `DS41_PROFILED_BUDGET` (`2..64`; `64` default under `DS41_CONC_UNIFY=1`, `16` when `DS41_CONC_UNIFY=0`). |
 | `DS41_PROFILED_BUDGET_MAX_M` | `96` | Largest verify batch the profiled budget may choose (`2..96` default under `DS41_CONC_UNIFY=1`; `2..64` when `DS41_CONC_UNIFY=0`, independent of `DS41_CERT_INT8_MAX_M`). |
