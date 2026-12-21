@@ -75,6 +75,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_ENGRAM_LOOKAHEAD` | `1` | on | Engram prefetch for the next prefill chunk |
 | `DS41_ENGRAM_READ_RINGS` | `4` | on | Readers that share the first Engram read of a prompt |
 | `DS41_KV_PACKED_ONLY` | `1` | on | Packed KV without a BF16 copy |
+| `DS41_CSA2_SHARED_BIGM` | `1` | on | Share CSA2 page reads within each slot for 9–192 decode rows. The pruning switch applies to L2, L8 and L14 only. |
 | `DS41_LONGCTX_CERT_PRUNE` | `1` | on | Certified index pruning at long context |
 | `DS41_SPEC_VERIFY_MODE` | `gumbel` | value | Verification against the full-vocabulary sample |
 | `DS41_GSAMPLE_TOP8` | `1` | on | Gumbel-coupled draft proposals |

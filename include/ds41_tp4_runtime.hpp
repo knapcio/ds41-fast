@@ -1359,6 +1359,7 @@ struct EngramRuntimeProvider {
 
 struct ForwardConfig {
     int decode_max_m = kMaxVerifyRows;
+    bool csa2_shared_bigm = csa2_shared_bigm_enabled();
     int  max_slots       = kMaxSlots;
     int  kv_pool_tokens  = 131072; // Aggregate tokens across slots, 890 B/token per rank plus slot state
     int  max_batch_tokens = 4096;  // supports prefill M = 1..4096 and decode M = 1..64

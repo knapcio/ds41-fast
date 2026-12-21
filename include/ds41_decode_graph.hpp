@@ -129,6 +129,56 @@ inline void for_each_lctx_launch(const int32_t* slots, int M, int capacity, Laun
     });
 }
 
+inline bool csa2_shared_bigm_enabled() noexcept {
+    const char* v = std::getenv("DS41_CSA2_SHARED_BIGM");
+    return !v || !*v || (v[0] == '1' && v[1] == '\0');
+}
+
+inline constexpr bool csa2_shared_decode(bool enabled, bool prefill, int rows) noexcept {
+    return enabled && !prefill && rows > 8 && rows <= kDecodeGraphMaxM;
+}
+
+inline constexpr bool csa2_cert_layer(int layer) noexcept {
+    return layer == 2 || layer == 8 || layer == 14;
+}
+
+// One score grid per workspace tile, with a separate CTA group per slot
+// run. Offsets are relative to the tile. The radix passes keep row order.
+// A zero count selects the original uniform grid, including small forks.
+struct LctxQueryGroups {
+    static constexpr int capacity = 32;
+    uint8_t offsets[capacity + 1];
+    uint8_t count;
+    uint8_t width;
+};
+
+template<class Launch>
+inline void for_each_lctx_grouped_tile(const int32_t* slots, int rows, int capacity, Launch launch) {
+    if (!slots || capacity <= 0) return;
+    capacity = std::min(capacity, LctxQueryGroups::capacity);
+    for (int first = 0; first < rows;) {
+        int n = std::min(capacity, rows - first);
+        // Keep a short run intact when the next workspace would split it.
+        if (n < rows - first && slots[first+n] == slots[first+n-1]) {
+            int boundary = n;
+            while (boundary && slots[first+boundary-1] == slots[first+n]) --boundary;
+            if (boundary) n = boundary;
+        }
+        LctxQueryGroups groups{};
+        int widest = 1;
+        compute_lctx_slot_runs(slots + first, n, [&](int start, int length) {
+            for (int i = 0; i < length; i += 8) {
+                groups.offsets[groups.count++] = static_cast<uint8_t>(start + i);
+                widest = std::max(widest, std::min(8, length - i));
+            }
+        });
+        groups.offsets[groups.count] = static_cast<uint8_t>(n);
+        groups.width = widest <= 2 ? widest : widest <= 4 ? 4 : 8;
+        launch(first, n, groups);
+        first += n;
+    }
+}
+
 // One bit per run start after row zero. M is already in the key. Physical
 // slot IDs and positions are device inputs and may change at replay.
 using LctxRunMask = std::array<uint64_t, (kDecodeGraphMaxM + 63) / 64>;
@@ -177,7 +227,7 @@ struct DecodeGraphKey {
     uint8_t  keep_full_logits   = 0; // Pass 9C: 1 => full BF16 LM head into d_logits_local_ (verify=block)
     uint8_t  skip_target_sample = 0; // Pass 11B: 1 => skip redundant target argmax when keep_full_logits=1
     uint8_t  segment            = 0; // Pass 12A: 0=full, 1=SegA(embed+L0), 2=SegB(L1..L13), 3=SegC(L14..L39+head)
-    uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning
+    uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles
     uint8_t  short_idx_skip     = 0; // Pass 12B: bit0=ratio2(<=1024), bit1=ratio1(<=511) 0-ULP indexer skip
     uint64_t generation         = 0;
     LctxRunMask lctx_runs{};

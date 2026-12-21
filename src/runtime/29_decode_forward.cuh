@@ -1281,7 +1281,15 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (lmhead_pdl_enabled_ ? 0x40u : 0x00u));
             gkey_base.longctx_flags = lctx_on ? (env_longctx_shared_idx() ? 1u : 0u) |
                                                 (env_longctx_cert_prune() ? 2u : 0u) : 0u;
-            gkey_base.lctx_runs = lctx_decode_graph_mask(lctx_on, all_same_slot, gkey_base.short_idx_skip);
+            // Captured tile offsets depend on run boundaries, never on physical slot IDs.
+            if (lctx_on && env_longctx_shared_idx() &&
+                csa2_shared_decode(cfg_.csa2_shared_bigm, gin.is_prefill, M) &&
+                (gkey_base.short_idx_skip & 3u) != 3u) {
+                gkey_base.longctx_flags |= 4u;
+                gkey_base.lctx_runs = lctx_run_mask(slot_ids, M);
+            } else {
+                gkey_base.lctx_runs = lctx_decode_graph_mask(lctx_on, all_same_slot, gkey_base.short_idx_skip);
+            }
             gkey_base.generation         = decode_graphs_.generation();
 
             struct PreloadScopeGuard {

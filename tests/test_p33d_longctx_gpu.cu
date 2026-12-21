@@ -173,6 +173,76 @@ struct Fixture {
         verify();
     }
 
+    // Compare the actual grouped launch ABI with exhaustive Q=1 on the
+    // same workspace, including short rows, shared prefixes and ragged tails.
+    void check_grouped_decode() {
+        constexpr int m = kMaxVerifyRows;
+        auto* query = buffer<PackedIndexQuery>(m);
+        auto* iw = buffer<float>(m * kIndexHeads);
+        auto* ids = buffer<int>(m);
+        auto* positions = buffer<int>(m);
+        auto* result = buffer<int>(m * kIndexTopK);
+        auto* sizes = buffer<int>(m);
+        auto* cand_ids = buffer<int>(m * kCandidateTopKBlocks);
+        auto* cand_sizes = buffer<int>(m);
+        std::vector<int32_t> layout(m);
+        for (int i = 0; i < m; ++i) {
+            // Exercise both full Q=8 and ragged Q=4 groups in a single capture.
+            layout[i] = i < 32 ? i / 8 % 3 : (i / 3 + i / 11) % 3;
+            query[i] = q[i % rows];
+            std::copy_n(weights + (i % rows) * kIndexHeads, kIndexHeads, iw + i * kIndexHeads);
+        }
+        for (int layer : {2, 8, 14, kCandidateSourceLayer}) {
+            const int src = layer == 2 ? 0 : layer == 8 ? 1 : layer == 14 ? 2 : 3;
+            const int ratio = layer == kCandidateSourceLayer ? 1 : 2;
+            for (int s = 0; s < 3; ++s) {
+                int* pt = table + (s * kNumKvSources + src) * stride;
+                for (int pg = 0; pg < stride; ++pg) pt[pg] = (pg + s * (pg % 5 == 0)) % stride;
+            }
+            auto run = [&](bool grouped) {
+                ds41::runtime::for_each_lctx_grouped_tile(layout.data(), m, ws.max_M,
+                    [&](int first, int n, ds41::runtime::LctxQueryGroups groups) {
+                        if (!grouped) groups = {};
+                        launch_decode_indexer_mxf4_radix(
+                            query + first, iw + first * kIndexHeads, ids + first, positions + first,
+                            table, pages, ws, result + first * kIndexTopK, sizes + first,
+                            cand_ids + first * kCandidateTopKBlocks, cand_sizes + first,
+                            n, kMaxCtx, layer, src, ratio, stride, 0, 1, nullptr, nullptr,
+                            stream, grouped, true, grouped ? groups.width : 1, false, grouped, groups);
+                    });
+            };
+            auto exec = capture([&] { run(true); });
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int i = 0; i < m; ++i) {
+                    ids[i] = (layout[i] + pass) % 3;
+                    positions[i] = (i % 13 == 0 ? 511 : 16385 + 64 * pass + i) * ratio - 1;
+                }
+                run(false);
+                CUDA(cudaStreamSynchronize(stream));
+                std::vector<int> ref(result, result + m * kIndexTopK), counts(sizes, sizes + m);
+                std::vector<int> ref_cand(cand_ids, cand_ids + m * kCandidateTopKBlocks);
+                std::vector<int> ref_sizes(cand_sizes, cand_sizes + m);
+                std::fill_n(result, m * kIndexTopK, -1);
+                std::fill_n(sizes, m, -1);
+                std::fill_n(cand_ids, m * kCandidateTopKBlocks, -1);
+                std::fill_n(cand_sizes, m, -1);
+                CUDA(cudaGraphLaunch(exec, stream));
+                CUDA(cudaStreamSynchronize(stream));
+                for (int i = 0; i < m; ++i) {
+                    assert(sizes[i] == counts[i] && sizes[i] == std::min(kIndexTopK, (positions[i] + 1) / ratio));
+                    int off = i * kIndexTopK;
+                    assert(std::equal(ref.data() + off, ref.data() + off + sizes[i], result + off));
+                    if (layer == kCandidateSourceLayer) {
+                        assert(cand_sizes[i] == ref_sizes[i] && cand_sizes[i] >= 0 && cand_sizes[i] <= kCandidateTopKBlocks);
+                        off = i * kCandidateTopKBlocks;
+                        assert(std::equal(ref_cand.data() + off, ref_cand.data() + off + cand_sizes[i], cand_ids + off));
+                    }
+                }
+            }
+            CUDA(cudaGraphExecDestroy(exec));
+        }
+    }
+
     void check_mixed_chunks() {
         constexpr int n = cand::radix_rows + 1;
         auto* query = buffer<PackedIndexQuery>(n);
@@ -618,6 +688,7 @@ struct Fixture {
 
 int main() {
     Fixture f;
+    f.check_grouped_decode();
     f.check_l20();
     f.check_prefill_l20();
     f.check_mixed_chunks();
