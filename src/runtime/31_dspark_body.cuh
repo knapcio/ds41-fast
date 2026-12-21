@@ -579,46 +579,48 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 if (!check_cuda(m3_err, "run_dspark_moe_p15d_m3", err_out)) return false;
             } else if (use_z2b_sh2) {
                 // Pass 27C: 0-ULP Z2B-MXFP8 DSpark `shared_w2` (no edits needed to ds41_dspark_body_opt.cuh!)
-                auto run_sh_z2b = [&](cudaStream_t st) {
-                    ds41::dspark_body_opt::launch_dspark_shared_w1w3_swiglu_quant(
+                auto run_sh_z2b = [&](cudaStream_t st) -> cudaError_t {
+                    cudaError_t serr = ds41::dspark_body_opt::launch_dspark_shared_w1w3_swiglu_quant(
                         d_act_fp8_, d_act_scale_,
                         lw.shared_w1.weight, lw.shared_w1.scale,
                         lw.shared_w3.weight, lw.shared_w3.scale,
                         d_sh_p12_scratch_, d_sh_p12_ctr_,
                         d_shared_act_fp8_, d_shared_act_sc_, M_cur, I_shared, H, st);
+                    if (serr != cudaSuccess) return serr;
+                    if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
                     if (!z2b_bridge_->try_launch_dspark_shared_w2(
                             mtp_idx, d_shared_act_fp8_, d_shared_act_sc_, d_shared_out_,
                             M_cur, H, I_shared, st,
                             ds41::decode_fused::decode_pdl_enabled(M_cur),
                             ds41::decode_fused::decode_tide_enabled())) {
-                        ds41::dspark_body_opt::launch_dspark_shared_w2(
+                        serr = ds41::dspark_body_opt::launch_dspark_shared_w2(
                             d_shared_act_fp8_, d_shared_act_sc_,
                             lw.shared_w2.weight, lw.shared_w2.scale,
                             d_shared_out_, M_cur, H, I_shared, st);
+                        if (serr != cudaSuccess) return serr;
                     }
+                    return cudaGetLastError();
                 };
                 if (overlap_sh) {
                     if (!check_cuda(cudaEventRecord(ev_moe_in_ready_, stream_), "record dspark z2b moe ready", err_out) ||
                         !check_cuda(cudaStreamWaitEvent(s_aux_, ev_moe_in_ready_, 0), "wait dspark z2b moe ready", err_out)) {
                         return false;
                     }
-                    run_sh_z2b(s_aux_);
-                    if (!check_cuda(cudaGetLastError(), "launch dspark z2b shared", err_out) ||
+                    if (!check_cuda(run_sh_z2b(s_aux_), "launch dspark z2b shared", err_out) ||
                         !check_cuda(cudaEventRecord(ev_shared_done_, s_aux_), "record dspark z2b shared done", err_out)) {
                         return false;
                     }
                 } else {
-                    run_sh_z2b(stream_);
-                    if (!check_cuda(cudaGetLastError(), "launch dspark z2b shared", err_out)) return false;
+                    if (!check_cuda(run_sh_z2b(stream_), "launch dspark z2b shared", err_out)) return false;
                 }
-                ds41::dspark_body_opt::launch_dspark_router_topk3_csr(
-                    d_x_norm_,
-                    static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
-                    lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
-                    d_router_raw_, d_router_eids_, d_router_rw_,
-                    d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_,
-                    d_pair_slot_, d_num_active_, d_moe_work_ctr_, M_cur, E_mtp, H, stream_);
-                if (!check_cuda(cudaGetLastError(), "launch dspark z2b router", err_out)) return false;
+                if (!check_cuda(ds41::dspark_body_opt::launch_dspark_router_topk3_csr(
+                        d_x_norm_,
+                        static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+                        lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+                        d_router_raw_, d_router_eids_, d_router_rw_,
+                        d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_,
+                        d_pair_slot_, d_num_active_, d_moe_work_ctr_, M_cur, E_mtp, H, stream_),
+                        "launch dspark z2b router", err_out)) return false;
                 ds41::dspark_body_opt::launch_dspark_moe_w1w3(
                     d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
                     lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,

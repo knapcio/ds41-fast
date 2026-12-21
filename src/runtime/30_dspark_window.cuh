@@ -805,17 +805,21 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
             d_x_in, lw.ffn_gate_weight.data, lw.ffn_gate_weight.dtype, d_router_raw_,
             M_d, E_mtp, H);
     }
+    if (!check_cuda(cudaGetLastError(), "dspark router scores", err_out)) return false;
     rt_router_topk_generic_canonical_kernel<<<M_d, 32, 0, stream_>>>(
         d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
         d_router_eids_, d_router_rw_, M_d, E_mtp, topk);
+    if (!check_cuda(cudaGetLastError(), "dspark router topk", err_out)) return false;
 
     // 2. Pack active experts into canonical CSR on GPU
     rt_moe_pack_csr_generic_kernel<<<1, 256, 0, stream_>>>(
         d_router_eids_, d_router_rw_, M_d, E_mtp, topk,
         d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_num_active_);
+    if (!check_cuda(cudaGetLastError(), "dspark router csr", err_out)) return false;
 
     // 3. Quantize d_x_in ONCE (reused by shared W1, shared W3, and routed W1W3!)
     launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M_d, H, stream_);
+    if (!check_cuda(cudaGetLastError(), "dspark moe act quant", err_out)) return false;
 
     // 4. Overlap Shared Expert on s_aux_ concurrently with Routed MoE on stream_ (zero buffer alias, 0-ULP exact!)
     const bool run_shared = (!lw.shared_replicated) || (weights_->rank() == 0);
@@ -829,14 +833,17 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
         }
         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w1, d_shared_gate_, false,
                                    M_d, I_shared, H, 0, 0, s_aux_);
+        if (!check_cuda(cudaGetLastError(), "launch dspark shared w1", err_out)) return false;
         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w3, d_shared_up_, false,
                                    M_d, I_shared, H, 0, 0, s_aux_);
+        if (!check_cuda(cudaGetLastError(), "launch dspark shared w3", err_out)) return false;
         const int tot_s = M_d * I_shared;
         rt_shared_swiglu_clamp_bf16_kernel<<<(tot_s + 255) / 256, 256, 0, s_aux_>>>(
             d_shared_gate_, d_shared_up_, d_shared_act_, tot_s);
+        if (!check_cuda(cudaGetLastError(), "launch dspark shared swiglu", err_out)) return false;
         launch_linear_fp8(d_shared_act_, d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                           M_d, H, I_shared, 0, 0, s_aux_);
-        if (!check_cuda(cudaGetLastError(), "launch dspark shared overlap", err_out) ||
+        if (!check_cuda(cudaGetLastError(), "launch dspark shared w2", err_out) ||
             !check_cuda(cudaEventRecord(ev_shared_done_, s_aux_), "record dspark shared done", err_out)) {
             return false;
         }
@@ -851,6 +858,7 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
             lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
             lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
             d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+        if (!check_cuda(cudaGetLastError(), "launch dspark routed w1w3", err_out)) return false;
         if (I_rank <= 576) {
             rt_moe_exact1214_w2_resident_kernel<1, 8><<<dim3((H + 255) / 256, max_active), 128, 0, stream_>>>(
                 d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
@@ -868,6 +876,7 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
             lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
             lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
             d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
+        if (!check_cuda(cudaGetLastError(), "launch dspark routed w1w3", err_out)) return false;
         if (I_rank <= 576) {
             rt_moe_exact1214_w2_resident_kernel<2, 8><<<dim3((H + 255) / 256, max_active), 128, 0, stream_>>>(
                 d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_,
@@ -880,6 +889,7 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
                 d_moe_pair_out_, I_rank, H);
         }
     }
+    if (!check_cuda(cudaGetLastError(), "launch dspark routed w2", err_out)) return false;
 
     if (overlap_shared) {
         if (!check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait dspark shared done", err_out)) {
@@ -888,13 +898,17 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
     } else if (run_shared) {
         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w1, d_shared_gate_, false,
                                    M_d, I_shared, H, 0, 0, stream_);
+        if (!check_cuda(cudaGetLastError(), "launch dspark shared w1", err_out)) return false;
         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.shared_w3, d_shared_up_, false,
                                    M_d, I_shared, H, 0, 0, stream_);
+        if (!check_cuda(cudaGetLastError(), "launch dspark shared w3", err_out)) return false;
         const int tot_s = M_d * I_shared;
         rt_shared_swiglu_clamp_bf16_kernel<<<(tot_s + 255) / 256, 256, 0, stream_>>>(
             d_shared_gate_, d_shared_up_, d_shared_act_, tot_s);
+        if (!check_cuda(cudaGetLastError(), "launch dspark shared swiglu", err_out)) return false;
         launch_linear_fp8(d_shared_act_, d_act_fp8_, d_act_scale_, lw.shared_w2, d_shared_out_, false,
                           M_d, H, I_shared, 0, 0, stream_);
+        if (!check_cuda(cudaGetLastError(), "launch dspark shared w2", err_out)) return false;
     }
 
     // 6. Canonical ascending-expert-ID combine + shared add + TP4 AllReduce

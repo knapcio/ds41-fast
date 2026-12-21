@@ -3427,7 +3427,7 @@ inline void launch_dspark_mhc_post_update_norm_quant(
             M, B, blk, H, eps);
 }
 
-inline void launch_dspark_shared_w1w3_swiglu_quant(
+inline cudaError_t launch_dspark_shared_w1w3_swiglu_quant(
     const uint8_t* d_a_fp8, const uint8_t* d_a_sc,
     const uint8_t* d_w1_fp8, const uint8_t* d_w1_sc,
     const uint8_t* d_w3_fp8, const uint8_t* d_w3_sc,
@@ -3435,31 +3435,31 @@ inline void launch_dspark_shared_w1w3_swiglu_quant(
     uint8_t* d_out_fp8, uint8_t* d_out_sc,
     int M, int I_shared, int H, cudaStream_t stream
 ) {
-    if (M <= 0) return;
+    if (M <= 0) return cudaSuccess;
     if (M <= 16) {
-        ds41::decode_fused::launch_shared_w1w3_swiglu_quant_p12(
+        return ds41::decode_fused::launch_shared_w1w3_swiglu_quant_p12(
             d_a_fp8, d_a_sc, d_w1_fp8, d_w1_sc, d_w3_fp8, d_w3_sc,
             d_scratch_gu, d_blk_arrive, d_out_fp8, d_out_sc, M, I_shared, H, stream);
-    } else {
-        const int m_tiles = (M + 31) / 32;
-        dspark_shared_w1w3_swiglu_quant_m32_kernel<16, 2>
-            <<<dim3((I_shared / 8) * 2, m_tiles), 128, 0, stream>>>(
-                d_a_fp8, d_a_sc, d_w1_fp8, d_w1_sc, d_w3_fp8, d_w3_sc,
-                d_scratch_gu, d_blk_arrive, d_out_fp8, d_out_sc, M, I_shared, H);
     }
+    const int m_tiles = (M + 31) / 32;
+    dspark_shared_w1w3_swiglu_quant_m32_kernel<16, 2>
+        <<<dim3((I_shared / 8) * 2, m_tiles), 128, 0, stream>>>(
+            d_a_fp8, d_a_sc, d_w1_fp8, d_w1_sc, d_w3_fp8, d_w3_sc,
+            d_scratch_gu, d_blk_arrive, d_out_fp8, d_out_sc, M, I_shared, H);
+    return cudaGetLastError();
 }
 
-inline void launch_dspark_shared_w2(
+inline cudaError_t launch_dspark_shared_w2(
     const uint8_t* d_sh_fp8, const uint8_t* d_sh_sc,
     const uint8_t* d_w2_fp8, const uint8_t* d_w2_sc,
     float* d_out_f32, int M, int H, int I_shared, cudaStream_t stream
 ) {
-    if (M <= 0) return;
-    ds41::decode_fused::launch_shared_w2_p12(
+    if (M <= 0) return cudaSuccess;
+    return ds41::decode_fused::launch_shared_w2_p12(
         d_sh_fp8, d_sh_sc, d_w2_fp8, d_w2_sc, d_out_f32, M, H, I_shared, 0, I_shared, stream);
 }
 
-inline void launch_dspark_router_topk3_csr(
+inline cudaError_t launch_dspark_router_topk3_csr(
     const __nv_bfloat16* d_x_in, const __nv_bfloat16* d_gate_w,
     const void* d_gate_bias, uint32_t bias_dtype,
     float* d_raw_scores, int32_t* d_out_ids, float* d_out_weights,
@@ -3468,7 +3468,7 @@ inline void launch_dspark_router_topk3_csr(
     int32_t* d_out_num_active, uint32_t* d_out_work_ctr,
     int M, int E, int H, cudaStream_t stream
 ) {
-    if (M <= 0) return;
+    if (M <= 0) return cudaSuccess;
     if (M <= 16 && H == 5120 && (E & 7) == 0) {
         dspark_router_warp_kernel<5120><<<E/8, 32, 0, stream>>>(
             d_x_in, d_gate_w, d_raw_scores, M, E);
@@ -3483,11 +3483,14 @@ inline void launch_dspark_router_topk3_csr(
         dspark_router_bf16_tc_kernel<2><<<dim3((E + 7) / 8, my), 128, 0, stream>>>(
             d_x_in, d_gate_w, d_raw_scores, M, E, H);
     }
+    cudaError_t lerr = cudaGetLastError();
+    if (lerr != cudaSuccess) return lerr;
     dspark_router_topk3_csr_kernel<<<1, 256, 0, stream>>>(
         d_raw_scores, d_gate_bias, bias_dtype,
         d_out_ids, d_out_weights,
         d_active_exp, d_expert_offs, d_expert_rows, d_pair_rw, d_tok_to_pairs,
         d_pair_slot, d_out_num_active, d_out_work_ctr, M, E);
+    return cudaGetLastError();
 }
 
 inline void launch_dspark_moe_w1w3(
@@ -3613,20 +3616,28 @@ inline cudaError_t launch_dspark_moe_sublayer_fast(
     // uses private scratch. Only routed W2 needs the result.
     // Fused Shared Expert (`w1+w3+SwiGLU+quant -> w2`, MXFP4 when Pass 20A dense FP4 active!)
     const bool use_sh_fp4 = sh_fp4.valid() && (sh_fp4.w1.rows == I_shared) && (sh_fp4.w1.cols == H);
-    auto run_shared_on = [&](cudaStream_t st) {
+    auto run_shared_on = [&](cudaStream_t st) -> cudaError_t {
+        cudaError_t serr = cudaSuccess;
         if (use_sh_fp4) {
             ds41::dspark_diet_p20a::cuda::launch_dspark_shared_w1w3_swiglu_quant_mxfp4_p20a(
                 d_x_fp8, d_x_sc, sh_fp4.w1, sh_fp4.w3,
                 d_sh_scratch_gu, d_sh_arrive, d_sh_act_fp8, d_sh_act_sc, M, I_shared, H, st);
+            if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             ds41::dspark_diet_p20a::cuda::launch_shared_w2_mxfp4_p20a(
                 d_sh_act_fp8, d_sh_act_sc, sh_fp4.w2, d_shared_out, M, H, I_shared, st);
-        } else {
-            launch_dspark_shared_w1w3_swiglu_quant(
-                d_x_fp8, d_x_sc, d_sh_w1_fp8, d_sh_w1_sc, d_sh_w3_fp8, d_sh_w3_sc,
-                d_sh_scratch_gu, d_sh_arrive, d_sh_act_fp8, d_sh_act_sc, M, I_shared, H, st);
-            launch_dspark_shared_w2(
-                d_sh_act_fp8, d_sh_act_sc, d_sh_w2_fp8, d_sh_w2_sc, d_shared_out, M, H, I_shared, st);
+            return cudaGetLastError();
         }
+        if ((serr = launch_dspark_shared_w1w3_swiglu_quant(
+                d_x_fp8, d_x_sc, d_sh_w1_fp8, d_sh_w1_sc, d_sh_w3_fp8, d_sh_w3_sc,
+                d_sh_scratch_gu, d_sh_arrive, d_sh_act_fp8, d_sh_act_sc, M, I_shared, H, st)) != cudaSuccess) {
+            return serr;
+        }
+        if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
+        if ((serr = launch_dspark_shared_w2(
+                d_sh_act_fp8, d_sh_act_sc, d_sh_w2_fp8, d_sh_w2_sc, d_shared_out, M, H, I_shared, st)) != cudaSuccess) {
+            return serr;
+        }
+        return cudaGetLastError();
     };
     const bool overlap_shared = run_shared && (aux_stream != nullptr) &&
                                 (ev_in_ready != nullptr) && (ev_shared_done != nullptr);
@@ -3634,21 +3645,18 @@ inline cudaError_t launch_dspark_moe_sublayer_fast(
     if (overlap_shared) {
         if ((lerr = cudaEventRecord(ev_in_ready, stream)) != cudaSuccess) return lerr;
         if ((lerr = cudaStreamWaitEvent(aux_stream, ev_in_ready, 0)) != cudaSuccess) return lerr;
-        run_shared_on(aux_stream);
-        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
+        if ((lerr = run_shared_on(aux_stream)) != cudaSuccess) return lerr;
         if ((lerr = cudaEventRecord(ev_shared_done, aux_stream)) != cudaSuccess) return lerr;
     } else if (run_shared) {
-        run_shared_on(stream);
-        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
+        if ((lerr = run_shared_on(stream)) != cudaSuccess) return lerr;
     }
 
     // 2. Router + Canonical Top-3 + Parallel CSR + pair_slot + work_ctr reset
-    launch_dspark_router_topk3_csr(
-        d_x_in, d_gate_w, d_gate_bias, bias_dtype,
-        d_raw_scores, d_router_eids, d_router_rw,
-        d_active_exp, d_expert_offs, d_expert_rows, d_pair_rw, d_tok_to_pairs,
-        d_pair_slot, d_num_active, d_work_ctr, M, E_mtp, H, stream);
-    if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
+    if ((lerr = launch_dspark_router_topk3_csr(
+            d_x_in, d_gate_w, d_gate_bias, bias_dtype,
+            d_raw_scores, d_router_eids, d_router_rw,
+            d_active_exp, d_expert_offs, d_expert_rows, d_pair_rw, d_tok_to_pairs,
+            d_pair_slot, d_num_active, d_work_ctr, M, E_mtp, H, stream)) != cudaSuccess) return lerr;
 
     // 3. Fast Routed W1+W3+SwiGLU+Quant (`ds41_decode_moe_opt`, 250+ GB/s!)
     launch_dspark_moe_w1w3(

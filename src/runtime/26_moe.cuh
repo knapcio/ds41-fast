@@ -505,6 +505,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         aux_stream_used_ = true;
         if (w2_only) launch_shared_w2_only_on(s_aux_);
         else launch_shared_expert_on(s_aux_);
+        if (!check_cuda(cudaGetLastError(), "launch shared async", err_out)) return false;
         return check_cuda(cudaEventRecord(ev_shared_done_, s_aux_), "record shared W2", err_out);
     };
 
@@ -1251,7 +1252,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         // Finish Shared W2 fallback if not fused above, or wait on s_aux_ if WIDE_SH=1 (M <= 96)
         if (wide_sh) {
             prof_start();
-            cudaStreamWaitEvent(stream_, ev_shared_done_, 0);
+            if (!check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait shared W2 (A4)", err_out)) return false;
             if (op_prof_) prof_end(op_prof_->moe_shared_ms);
         } else if (run_shared && !shared_done) {
             prof_start();
@@ -2410,11 +2411,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
 
     // 5. Shared Expert: wait on s_aux_ if overlapped (WIDE_SH=1), else run serially on stream_!
     prof_start();
-    if (wide_sh) {
-        cudaStreamWaitEvent(stream_, ev_shared_done_, 0);
-    } else if (run_shared) {
-        launch_shared_expert_on(stream_);
-    }
+    if (!finish_shared()) return false;
     if (op_prof_) prof_end(op_prof_->moe_shared_ms);
 
     // 6. Lock-free canonical ascending-expert-ID gather-reduce + shared expert add (float4!)

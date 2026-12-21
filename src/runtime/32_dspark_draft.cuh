@@ -780,12 +780,12 @@ bool Ds41Tp4Runtime::draft_dspark_block(
 
     // Two histories share one projection, one Markov weight scan and one
     // (wider) gather per position. Keep the collective shape independent
-    // of graph cache hits and local INT8 packing success.
+    // of graph cache hits, local INT8/INT4 head layouts, and RES16 fusion paths.
     const bool paired_rollout = gumbel_top8_cfg_.ingraph_ycont && B == 1 && K >= 2 &&
         cfg_.max_slots >= 2 && p17f_on && dspark_graph_allowed && use_gumbel_top8 &&
         (use_tp4_ring_graph || (single_rank && env_dspark_ring_graph())) &&
         has_markov && D_mk == 256 && use_fused_markov_argmax_eff_r16 && !use_causal_refiner &&
-        !need_draft_logits_buf && !res16_fuse_in_markov && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
+        !need_draft_logits_buf && !res16_active && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
         !hfd_active && !p25b_sp_eff;
     const int y_count = paired_rollout ? std::min<int>(K - 1, gumbel_top8_cfg_.ingraph_ycont) : 0;
 

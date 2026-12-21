@@ -4658,14 +4658,24 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         if (rq.exact_prefix_hit_pending_sample) any_exact_hit_left = true;
                         if (rq.prefill_done < static_cast<int32_t>(rq.prompt.size())) any_prefill_left = true;
                     }
-                    const bool can_defer_trunc = ds41::ctrl::should_defer_truncate_broadcast(
-                        engine->ctrl_coalesce_trunc_enabled,
-                        static_cast<int>(engine->reqs.size()),
-                        step_had_finish,
-                        !finished_ids.empty(),
-                        any_cancelled_left,
-                        any_prefill_left,
-                        any_exact_hit_left);
+                    bool any_dspark_sync_commit = false;
+                    if (engine->tp4_runtime.has_dspark() && !ds41::dspark_p17f::env_dspark_fast_p17f()) {
+                        for (const auto& item : trunc_items) {
+                            if (item.batch_start_row >= 0 && item.base_pos >= 0 && item.new_len > item.base_pos) {
+                                any_dspark_sync_commit = true;
+                                break;
+                            }
+                        }
+                    }
+                    const bool can_defer_trunc = !any_dspark_sync_commit &&
+                        ds41::ctrl::should_defer_truncate_broadcast(
+                            engine->ctrl_coalesce_trunc_enabled,
+                            static_cast<int>(engine->reqs.size()),
+                            step_had_finish,
+                            !finished_ids.empty(),
+                            any_cancelled_left,
+                            any_prefill_left,
+                            any_exact_hit_left);
                     if (can_defer_trunc) {
                         if (!engine->cluster.stage_deferred_truncate(
                                 trunc_items.empty() ? nullptr : trunc_items.data(),

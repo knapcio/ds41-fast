@@ -1241,6 +1241,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 mbB2.moe_ag_buf, Mb2 * kTopK,
                 ds41::prefill_p21b::kMoeAgRowBytes, ds41::prefill_p21b::kMoeAgEidsOffset,
                 d_csr_blk_a1, d_csr_blk_b1, d_csr_blk_a2, d_csr_blk_b2);
+            if (!check_cuda(cudaGetLastError(), "p32k csr hist ab4", err_out)) return false;
 
             const p24d::CsrWork96 work{
                 static_cast<p24d::P24dWorkItem*>(d_p16a_work_items_),
@@ -1250,6 +1251,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 d_csr_blk_a1, d_csr_blk_b1, d_csr_blk_a2, d_csr_blk_b2,
                 d_active_exp_, d_expert_offs_, d_p32k_expert_b1_, d_p32k_expert_a2_, d_p32k_expert_b2_,
                 d_num_active_, d_moe_work_ctr_, work);
+            if (!check_cuda(cudaGetLastError(), "p32k csr scan ab4", err_out)) return false;
 
             rt_moe_pack_csr_scatter_ab4_packed_kernel<<<kP16aCsrBlocks, 256, 0, stream_>>>(
                 mbA1.moe_ag_buf, Ma1 * kTopK, 0,
@@ -1260,6 +1262,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 ds41::prefill_p21b::kMoeAgRwOffset,
                 d_csr_blk_a1, d_csr_blk_b1, d_csr_blk_a2, d_csr_blk_b2,
                 d_expert_rows_, d_pair_rw_, d_pair_slot_);
+            if (!check_cuda(cudaGetLastError(), "p32k csr scatter ab4", err_out)) return false;
 
             const ds41::paired_32k::AgSplit4 ag4{
                 {mbA1.moe_ag_buf, mbB1.moe_ag_buf, mbA2.moe_ag_buf, mbB2.moe_ag_buf},
@@ -1273,6 +1276,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 lw.experts.w1_stack_tmap, lw.experts.w3_stack_tmap, lw.experts.w1w3_stack_valid,
                 d_moe_act_fp8_, d_moe_act_sc_, H, I_rank, stream_,
                 -2, /*work_ready=*/true, sized_32k, prime_tma, p43a_32k);
+            if (!check_cuda(cudaGetLastError(), "p32k joint w1w3 4way", err_out)) return false;
             ++paired_32k_diag_.joint_w1w3_passes;
         }
 
@@ -1401,6 +1405,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     h_starts, d_num_active_, 128, 4096,
                     d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_, h_ends);
+                if (!check_cuda(cudaGetLastError(), "p32k build tiles seq", err_out)) return false;
                 const uint8_t* sh_fp8 = sh_act_fp8 + static_cast<size_t>(sh_tok_off) * I_sh;
                 const uint8_t* sh_sc  = sh_act_sc  + static_cast<size_t>(sh_tok_off) * (I_sh / 32);
                 const bool half_sh_inline = band_sh_inline && !sh_precomputed;
