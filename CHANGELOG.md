@@ -4,7 +4,7 @@
 
 Faster single-stream decode and cold prefill, less prefill memory, a stricter startup agreement between the four ranks, and transport fixes. The largest gains are opt-in and off by default.
 
-**Upgrading from v0.8.0:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. The startup protocol revision is now 17, so a node with another version is refused at startup. The ABI version stays 3. Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
+**Upgrading from v0.8.0:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes (ring users: rebuild with `SPARKNET_DIR`). The startup protocol revision is now 17, so a node with another version is refused at startup. The ABI version stays 3. Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
 
 ### Measured
 
@@ -46,7 +46,7 @@ All are described in [tuning.md](docs/tuning.md). The ranks must agree on them a
 ### Fixes
 
 - **Direct-MR receive:** a receive buffer could be overwritten one step late. The holes are closed.
-- **Switchless ring with `sparknet` v0.9.0 or later:** the relay thread could sleep through data from a neighbor when `host_wake` was on. `ds41-fast` now forces `host_wake=0` on `ring4` for these versions. Idle relay cores stay busy. See [switchless-ring.md](docs/switchless-ring.md).
+- **Switchless ring with `sparknet` v0.9.0 or later:** the relay thread could sleep through data from a neighbor when `host_wake` was on. `ds41-fast` now forces `host_wake=0` on `ring4` for these versions. The relay polls every ≤3&nbsp;ms when idle. See [switchless-ring.md](docs/switchless-ring.md).
 - **Tool loops with `<system-reminder>` text:** a `user` message that holds only tool results and `<system-reminder>` blocks continues the tool loop instead of starting a new user turn, so reasoning and the cached prefix are kept. See [running.md](docs/running.md#prompt-format).
 - Eight prefill kernels no longer spill their phase masks to the local stack.
 

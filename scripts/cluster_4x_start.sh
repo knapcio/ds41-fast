@@ -19,8 +19,10 @@
 # Environment / --config variables (defaults are RFC 5737 documentation placeholders — override them):
 #   DS41_HOSTS            4 distinct SSH targets in rank order 0..3 (default: "spark-01 spark-02 spark-03 spark-04")
 #   DS41_PEERS            4 rank-ordered Rail-0 RoCE IPv4:port endpoints
+#                         (switchless ring: management-LAN addresses, plus DS41_SPARKNET_MAP=/abs/path/nodes.json
+#                         in DS41_ENV; see docs/switchless-ring.md)
 #                         (default: "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610")
-#   DS41_PEERS_RAIL1      Legacy secondary list (unused by the v0.6 engine)
+#   DS41_PEERS_RAIL1      Legacy secondary list (unused by the engine)
 #                         (default: "192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611")
 #   DS41_VERBS            Two devices sharing the first GID index (default: "rocep1s0f0:3,roceP2p1s0f0:3")
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)

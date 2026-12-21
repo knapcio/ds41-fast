@@ -132,9 +132,9 @@ Before you start:
 - Use the same software stack on all four Sparks.
 - Set up passwordless SSH from rank 0 to all four Sparks, including itself. The examples use `spark-01` to `spark-04` in rank order.
 - Free disk space: 510&nbsp;GB for the download and 600&nbsp;GB for the packs on rank 0, and 150&nbsp;GB on each other Spark.
-- [Upgrading from an earlier version?](docs/running.md#upgrading-from-v060-or-v07x) Keep your packs.
+- [Upgrading from an earlier version?](docs/running.md#upgrading-from-an-earlier-version) Keep your packs.
 
-1. **[Build](docs/running.md#1-build-on-gb10)** the engine and the server.
+1. **[Build](docs/running.md#1-build-on-gb10)** the engine and the server. For the README numbers, also make the optional [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192) (switchless ring: append `SPARKNET_DIR=...` to its `make` line).
 2. **[Download and pack](docs/running.md#2-pin-the-checkpoint-and-pack-all-four-ranks)** the model for all four Sparks.
 3. **[Copy](docs/running.md#3-distribute-and-verify-each-rank)** each Spark its share, checked by SHA-256.
 4. **Configure and launch**, as below.
@@ -142,7 +142,7 @@ Before you start:
 Copy the example configuration and set three things in it:
 
 - `DS41_HOSTS`: your SSH aliases, in rank order
-- `DS41_PEERS`: your RoCE addresses, in place of `198.51.100.11` to `.14`
+- `DS41_PEERS`: your RoCE addresses, in place of `198.51.100.11` to `.14` ([switchless ring](docs/switchless-ring.md#configure-and-launch): management-LAN addresses)
 - `DS41_VERBS`: your RDMA device names and GID index (`ibv_devinfo` lists them)
 
 ```bash
@@ -152,6 +152,17 @@ scripts/cluster_4x_start.sh --config cluster.conf
 curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
+```
+
+**Fast profile** (the README numbers; all six flags are off by default). In `cluster.conf`:
+
+```bash
+# Append the six flags to DS41_ENV. Keep the array on one line.
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_C1_MOE_PDL_REDASYNC=1 DS41_DSPARK_MOE_M3_PDL=1 DS41_PF_SCRATCH=1 DS41_PREFILL_SWA_BOUNDARY_AG=1 DS41_W2_DECOUPLED_TX=2 DS41_PREFILL_PAIRED_32K_W1W3=1)
+# With the CUDA 13.5.79 build, also set these two (same library path on all four Sparks):
+DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64
+DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
+# Benchmarks only: add DS41_PREFIX_PARK=0 to DS41_ENV so every prompt is cold.
 ```
 
 The server listens on `127.0.0.1:8199` on rank 0 only. To stop it, run `scripts/cluster_4x_stop.sh --config cluster.conf`. Add `--vision` or `--glp` to the start command if you need them.
