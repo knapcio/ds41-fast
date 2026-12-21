@@ -1,5 +1,65 @@
 # Changelog
 
+## v0.9.0 — 2026-12-21
+
+Faster single-stream decode and cold prefill, less prefill memory, a stricter startup agreement between the four ranks, and transport fixes. The largest gains are opt-in and off by default.
+
+**Upgrading from v0.8.0:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. The startup protocol revision is now 17, so a node with another version is refused at startup. The ABI version stays 3. Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
+
+### Measured
+
+Four nodes, no GLP vector, `DS41_PREFIX_PARK=0`, optional CUDA 13.5.79 build with runtime `libcublasLt` pinned to 13.1.1.3, and the opt-in flags `DS41_C1_MOE_PDL_REDASYNC=1 DS41_DSPARK_MOE_M3_PDL=1 DS41_PF_SCRATCH=1 DS41_PREFILL_SWA_BOUNDARY_AG=1 DS41_W2_DECOUPLED_TX=2 DS41_PREFILL_PAIRED_32K_W1W3=1`. **These are not the numbers of the default build and settings.**
+
+- **`speedbench` quick:** 100.1&nbsp;tok/s geomean (median 101.2, aggregate 98.4, 2.90 tokens per step), median time to first token 121.4&nbsp;ms. 90 of 90 runs valid, `T=1.0`, `top_p=1.0`, thinking on; 2 of 2 sentinels byte-identical, 0.496% drift.
+- **`sparkDash` cold prefill, synthetic prompts:** 12,703&nbsp;tok/s at 4K, 17,514 at 64K, 17,201 at 256K. The README has the full table.
+
+Four-node A/B/B/A runs with a GLP vector (v0.8.0 → v0.9.0):
+
+- **Single-stream decode, 144 prompts:** 87.7 → 93.3&nbsp;tok/s end-to-end wall throughput (+6.4%).
+- **Cold prefill on real text, 4K to 72K, chat, code and prose:** faster in all 12 cells, +1.3% to +6.8% (+5.4% at 32K, +6.4% chat and +6.8% prose at 72K).
+
+### Defaults
+
+- **`DS41_C1_TREE_MAX_FORKS`: `4` → `1`.** At most one fork branch in the C1 renewal tree.
+- **Auto ping-pong prefill starts at 7,168 rows** (was 3,584), and **`DS41_PP_M1_P24B`: `1` → `0`.** This recovers about 61&nbsp;ms at 4K (+18%).
+- **`DS41_PREFILL_CQSP64_ALL_CHUNKS=1`:** the CQSP-64 encoder prefill path runs on all eligible chunks, not only the first. `0` restores the previous behaviour.
+- **`DS41_MHC_SHARDED=1`:** rank-sharded attention mHC projection in decode.
+- **`DS41_KV_WRITE_SIDE_STREAM=1`:** compressed KV source writes in decode run on the side stream. Same kernels, inputs and buffers; output is bit-identical. `0` keeps them on the main stream.
+- **`DS41_GRAPH_NODE_PRIO=1` (new):** decode and draft CUDA graphs use stream node priority. `0` restores default stream priorities.
+- **Engram hot cache:** `DS41_ENGRAM_CACHE_MIB` accepts up to 24,576&nbsp;MiB (24&nbsp;GiB) per rank. The default stays `8192`.
+
+### Opt-in (default `0`)
+
+All are described in [tuning.md](docs/tuning.md). The ranks must agree on them at startup.
+
+- **Decode:** `DS41_C1_MOE_PDL_REDASYNC` (MoE W1/W3 overlaps W2), `DS41_DSPARK_MOE_M3_PDL` (single-stream Dual-PDL MoE chain), `DS41_C1_C2T_CALIB` (30-parameter acceptance calibrator for `T > 0`).
+- **Prefill:** `DS41_PREFILL_SWA_BOUNDARY_AG` (boundary-only KV AllGather), `DS41_W2_DECOUPLED_TX` (`1` or `2`, decoupled W2 transmit), `DS41_PREFILL_PAIRED_32K_W1W3` (two adjacent 16K chunks read their routed experts once; about 169&nbsp;MiB more scratch per rank).
+- **Memory:** `DS41_PF_SCRATCH` shares prefill scratch buffers between phases. Measured on four nodes: about 864&nbsp;MiB less per rank, 3.3 to 3.4&nbsp;GiB across the cluster.
+- **Thermal:** `DS41_HOST_WFET` uses ARM64 `WFET` timed waits in host polling loops. Timing only; falls back to spinning where the CPU lacks the feature.
+- **CUDA 13.5.79 build:** an optional side-by-side toolchain that enables the PTX 9.1/9.2 quantization, dequantization and reduction paths. CUDA 13.0.88 stays the default, and the runtime `libcublasLt` stays 13.1.1.3. See [running.md](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192).
+
+### Startup Agreement
+
+- **Protocol revision 17.** The digest all four ranks compare at startup now covers the new transport, prefill and decode settings, including the opt-in flags above. Ranks that differ refuse to start instead of running mixed paths.
+- Kernel launches, stream joins and collectives on the new paths are checked, and a failure on one rank is reported on all ranks.
+
+### Fixes
+
+- **Direct-MR receive:** a receive buffer could be overwritten one step late. The holes are closed.
+- **Switchless ring with `sparknet` v0.9.0 or later:** the relay thread could sleep through data from a neighbor when `host_wake` was on. `ds41-fast` now forces `host_wake=0` on `ring4` for these versions. Idle relay cores stay busy. See [switchless-ring.md](docs/switchless-ring.md).
+- **Tool loops with `<system-reminder>` text:** a `user` message that holds only tool results and `<system-reminder>` blocks continues the tool loop instead of starting a new user turn, so reasoning and the cached prefix are kept. See [running.md](docs/running.md#prompt-format).
+- Eight prefill kernels no longer spill their phase masks to the local stack.
+
+### Tests
+
+- **Abort storm:** 20 raw-TCP requests of 24K tokens aborted mid-flight, followed at once by 16 concurrent requests. 20 of 20 aborted, drained in 0.10&nbsp;s; 16 of 16 completed at 348.3&nbsp;tok/s in total, no leaked slots, no errors.
+- `tools/scan_sm121_binary.py` checks the built library against the reviewed `sm_121` instruction list.
+- Host tests follow the 7,168-row ping-pong threshold and the new shipped defaults.
+
+### Documentation
+
+The README `speedbench` quick and `sparkDash` prefill tables were re-measured on v0.9.0 with the build and flags listed under Measured. The `speedbench longctx`, `sparkDash` concurrent decode, prefix-caching and quality tables were not re-measured and are still the v0.8.0 measurements on the default build. The README figures for 16 and 64 streams and for the 64K follow-up turn come from those tables.
+
 ## v0.8.0 — 2026-12-19
 
 Prompts that match the official encoder, the OpenAI Responses API, image conversations that stay cached, earlier first tokens, and typed errors instead of output from damaged state.
