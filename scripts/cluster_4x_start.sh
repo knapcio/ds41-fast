@@ -262,6 +262,7 @@ env_default DS41_BATCH_INVARIANT_EXACT=1
 env_default DS41_CDFP16_RS=0
 env_default DS41_W2_DIRECT_MR_CDFP16=0
 env_default DS41_ENGRAM_CACHE_MIB=8192
+env_default DS41_SPEC_K=5
 env_default DS41_SPEC_MEM=0
 env_default DS41_KV_VMM=1
 env_default DS41_CONC_UNIFY=1
