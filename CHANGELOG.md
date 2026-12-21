@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.11.0 — 2026-12-21
+
+Single-stream speculative decoding gains lossless request-local adaptive draft depth (`K=5..7`) and allocation-free indexed Prompt Lookup Decoding (`PLD`), the target LM head PDL chain and batched speculative KV snapshot ship enabled by default, all v0.10.1 fast-stack launcher defaults are promoted into C++ and Rust, and new opt-in host CPU/power tuning knobs and `/metrics` histograms are added.
+
+**Upgrading from v0.10.x:** no repacking and no protocol or ABI bump (startup protocol revision stays 18, ABI version stays 3). Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes (ring users: rebuild with `SPARKNET_DIR`). Because `DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_PLD=1`, and `DS41_LMHEAD_PDL=1` are folded into the startup agreement digest when enabled, mixed v0.10.x and v0.11.0 ranks fail closed at startup. Every default is listed in [tuning.md](docs/tuning.md#shipped-defaults).
+
+### Measured
+
+Four-node A/B qualification (`BINV=1`, `26/26` exact SHA-256 parity across `T=0` and `T=1.0`, `Solo == C=16` `4/4` exact parity, `0` `compute-sanitizer` errors) comparing v0.11.0 default-ON promotions (`DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_PLD=1`, `DS41_C1_PLD_STOCHASTIC=1`, `DS41_LMHEAD_PDL=1`, `DS41_KV_BATCH_SNAPSHOT=1`) against v0.10.1 defaults:
+
+- **Single-stream decode (`C=1`):** +13.1% Code, +19.9% JSON, +7.4% Prose (`T=0`), and +1.8% at `T=1.0`.
+- Full release `speedbench` and `sparkDash` CUDA 13.5 benchmark tables will be added here after the final release build run.
+
+### Defaults
+
+- **C=1 adaptive draft depth (`DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_ADAPT_MAX_K=7`):** request-local two-stage controller (`K=5..7` default; `K=8` opt-in linear-only with `M=9` `TreeCostV2` pricing and a 5% untested promotion gate) driven by right-censored Kaplan-Meier survival and frozen cost tables. Strictly bypassed whenever `live_request_count != 1`; `TVD=0` and `BINV=1` deterministic. Set `DS41_C1_ADAPT_DEPTH=0` to disable.
+- **Indexed Prompt Lookup Decoding (`DS41_C1_PLD=1`, `DS41_C1_PLD_STOCHASTIC=1`):** allocation-free per-request 4-gram suffix ring index (`~640 KiB`, `W=65536`, committed history only) that bypasses DSpark neural drafting on profitable `C=1` matches (`DS41_C1_PLD_MIN_MATCH=6`, `DS41_C1_PLD_MIN_TOKENS=3`), including lossless Shared-Gumbel `T > 0` (`top_p == 1.0 && top_k == 0`). Set `DS41_C1_PLD=0` / `DS41_C1_PLD_STOCHASTIC=0` to disable.
+- **Target LM head PDL (`DS41_LMHEAD_PDL=1`):** Blackwell `sm_121a` PDL chain for the target LM head (`M <= 16`, `0-ULP` bit-exact). Set `=0` to disable.
+- **Batched speculative KV snapshot (`DS41_KV_BATCH_SNAPSHOT=1`):** collapses multi-slot speculative KV snapshots into a single batched kernel (`0-ULP` bit-exact), snapshotted immutably at runtime init and logged at startup. `DS41_DSPARK_PROLOGUE_COMMIT_FIX` (A1) and `DS41_MULTISLOT_SYNC_OPT` remain opt-in (`0`).
+- **v0.10.1 fast-stack launcher defaults promoted into C++ and Rust:** `DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_PREFILL_SLICE_ADAPTIVE=1` (and derived `DS41_PREFILL_SLICE=1` / `DS41_STREAM_PACE=1`), `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1`, and `DS41_GRAPH_NODE_PRIO=0` now match out of the box without launcher env overrides.
+
+### Opt-in & Tuning
+
+- **Independent RSAG helper spin window (`DS41_RING_RSAG_HELPER_SPIN_MS`, default `50` ms, `0..5000`):** tunes the Direct-MR RSAG helper worker pool active-spin window independently of proxy `DS41_RING_IDLE_SPIN_MS`.
+- **Blocking decode completion sync (`DS41_DECODE_BLOCKING_SYNC=0`):** opt-in `1` creates targeted long decode/draft host completion events with `cudaEventBlockingSync` instead of busy-waiting.
+- **Low-CPU / switchless tuning profile:** documented in [switchless-ring.md](docs/switchless-ring.md#opt-in-low-cpu-and-power-tuning).
+- **C=1 speculation telemetry (`DS41_C1_SPEC_STATS=0`, test only):** rank-0 periodic and shutdown summary of `M`/`K` histograms, neural/PLD acceptance, and lookup timings.
+
+### Observability & Fixes
+
+- **Prometheus `/metrics`:** exports prompt token counters, completion outcome labels, TTFT histograms, and request duration histograms (`front`).
+- **Switchless `ring4` vision staging:** gates local async vision admission and pinned injection-plan staging on the negotiated effective `vision_roce_bcast` cluster capability (`is_active()`), keeping `ring4` on the stock local vision path while falling back to TCP.
+
 ## v0.10.1 — 2026-12-21
 
 Native Vision is now **enabled by default** in both `ds41-serve` and `scripts/cluster_4x_start.sh`.

@@ -8,6 +8,7 @@
 // src/engine/.)
 
 #include "ds41_block_verify.hpp"
+#include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_decode.hpp"
 #include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_c1_routing_tree.hpp"
@@ -25,6 +26,8 @@
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_moe_tetris.hpp"
+#include "ds41_multislot_sync.hpp"
+#include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w1w3_tiled.cuh"
@@ -114,6 +117,17 @@ int main() {
         "DS41_C1_DUAL_CONF_MAX_TEMP",
         "DS41_C1_C2T_CALIB",
         "DS41_W4_PRUNE_STATS",
+        "DS41_C1_ADAPT_DEPTH",
+        "DS41_C1_ADAPT_MAX_K",
+        "DS41_C1_PLD",
+        "DS41_C1_PLD_STOCHASTIC",
+        "DS41_C1_PLD_MIN_MATCH",
+        "DS41_C1_PLD_MIN_TOKENS",
+        "DS41_C1_SPEC_STATS",
+        "DS41_LMHEAD_PDL",
+        "DS41_KV_BATCH_SNAPSHOT",
+        "DS41_DSPARK_PROLOGUE_COMMIT_FIX",
+        "DS41_MULTISLOT_SYNC_OPT",
     };
     for (const char* k : cleared) unsetenv(k);
 
@@ -198,6 +212,22 @@ int main() {
         assert(std::fabs(dcc.max_temp - 0.70) < 1e-9);
         assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == false);
         assert(ds41::routing::env_w4_prune_stats_enabled() == false);
+    }
+    // v0.11.0 promoted defaults: C1 adaptive depth/PLD, Target LM Head PDL, and A3 KV batch snapshot.
+    {
+        const auto c1a = ds41::c1::C1AdaptConfig::from_env();
+        assert(c1a.adapt_depth == true);
+        assert(c1a.adapt_max_k == 7);
+        assert(c1a.pld_enabled == true);
+        assert(c1a.pld_stochastic == true);
+        assert(c1a.pld_min_match == 6);
+        assert(c1a.pld_min_tokens == 3);
+        assert(c1a.spec_stats == false);
+        assert(c1a.digest_u64() != 0ULL);
+        assert(ds41::pdl_epilogue::env_lmhead_pdl_enabled() == true);
+        assert(ds41::multislot_sync::env_kv_batch_snapshot() == true);
+        assert(ds41::multislot_sync::env_dspark_prologue_commit_fix() == false);
+        assert(ds41::multislot_sync::env_multislot_sync_opt() == false);
     }
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
@@ -285,6 +315,26 @@ int main() {
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("2") == false);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("-1") == false);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("1junk") == false);
+    // v0.11.0 explicit =0 rollback overrides:
+    setenv("DS41_C1_ADAPT_DEPTH", "0", 1);
+    setenv("DS41_C1_PLD", "0", 1);
+    setenv("DS41_C1_PLD_STOCHASTIC", "0", 1);
+    setenv("DS41_LMHEAD_PDL", "0", 1);
+    setenv("DS41_KV_BATCH_SNAPSHOT", "0", 1);
+    {
+        const auto c1a_off = ds41::c1::C1AdaptConfig::from_env();
+        assert(c1a_off.adapt_depth == false);
+        assert(c1a_off.pld_enabled == false);
+        assert(c1a_off.pld_stochastic == false);
+        assert(c1a_off.digest_u64() == 0ULL);
+        assert(ds41::pdl_epilogue::env_lmhead_pdl_enabled() == false);
+        assert(ds41::multislot_sync::env_kv_batch_snapshot() == false);
+    }
+    unsetenv("DS41_C1_ADAPT_DEPTH");
+    unsetenv("DS41_C1_PLD");
+    unsetenv("DS41_C1_PLD_STOCHASTIC");
+    unsetenv("DS41_LMHEAD_PDL");
+    unsetenv("DS41_KV_BATCH_SNAPSHOT");
 
     std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults and overrides verified)\n");
     return 0;

@@ -41,7 +41,7 @@ Set any variable explicitly in `DS41_ENV=(...)` to override it.
 
 The defaults that matter most to users: prefix caching (`DS41_PREFIX_PARK`), prefix resume (`DS41_PREFIX_RESUME=2`), the fused GLP path (`DS41_GLP_FUSED`, 1–2% faster decode while a GLP vector is loaded), the decode mHC side stream (`DS41_MHC_SIDE_STREAM`), wait-window L2 prefetch (`DS41_L2PF_WINDOWS=31`, `DS41_ATTN_WINDOW_L2PF`), early decode work (`DS41_EARLY_WORK=15`) and equal drafting for concurrent requests (`DS41_B18_LEAD_CUTOFF=0`, `DS41_B18_STRAGGLER_FLOOR=1`). Set a variable to `0` to turn it off. The two drafting settings are the exception: `16` and `0.02` bring back a draft limit for requests that are ahead of the others. The tables below give the details.
 
-Since v0.10.0 the fast decode and prefill paths are on by default too: `DS41_C1_MOE_PDL_REDASYNC=1`, `DS41_DSPARK_MOE_M3_PDL=1`, `DS41_PF_SCRATCH=1`, `DS41_PREFILL_SWA_BOUNDARY_AG=1`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3=1` and `DS41_PREFILL_28B_UNBLOCKED_C1=1`. Each falls back to the previous path where it cannot run, and `=0` turns it off. All are part of the startup agreement.
+Since v0.10.0 the fast decode and prefill paths are on by default too: `DS41_C1_MOE_PDL_REDASYNC=1`, `DS41_DSPARK_MOE_M3_PDL=1`, `DS41_PF_SCRATCH=1`, `DS41_PREFILL_SWA_BOUNDARY_AG=1`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3=1` and `DS41_PREFILL_28B_UNBLOCKED_C1=1`. Since v0.11.0 the C=1 adaptive draft depth (`DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_ADAPT_MAX_K=7`), indexed Prompt Lookup Decoding (`DS41_C1_PLD=1`, `DS41_C1_PLD_STOCHASTIC=1`), target LM head PDL chain (`DS41_LMHEAD_PDL=1`), and batched speculative KV snapshot (`DS41_KV_BATCH_SNAPSHOT=1`) also ship enabled by default. Each falls back to the previous path where it cannot run, and `=0` turns it off. Collective- and policy-affecting flags are part of the startup agreement.
 
 ### Shipped Defaults
 
@@ -124,6 +124,14 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PP_M1_P24B` | `0` | opt-in | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`) |
 | `DS41_C1_MOE_PDL_REDASYNC` | `1` | on | Mid-K2 PDL + `red.async` C1 decode MoE W1/W3 to W2 overlap on `s_w2_` |
 | `DS41_DSPARK_MOE_M3_PDL` | `1` | on | Single-stream Dual-PDL DSpark M3 MoE chain (`M <= 8`) |
+| `DS41_LMHEAD_PDL` | `1` | on | Blackwell sm_121a PDL chain for the target LM head (`M <= 16`, `0-ULP` bit-exact) |
+| `DS41_KV_BATCH_SNAPSHOT` | `1` | on | Batched speculative KV snapshot kernel for multi-slot decode (`0-ULP` bit-exact) |
+| `DS41_MULTISLOT_SYNC_OPT` | `0` | opt-in | Master switch enabling A1 prologue commit folding alongside default-on A3 batched KV snapshot |
+| `DS41_DSPARK_PROLOGUE_COMMIT_FIX` | `0` | opt-in | Folds deferred DSpark window commits into the captured draft prologue instead of a separate flush |
+| `DS41_C1_ADAPT_DEPTH` | `1` | on | Request-local C=1 adaptive draft depth controller (`K=5..DS41_C1_ADAPT_MAX_K`, `TVD=0`, `BINV=1`) |
+| `DS41_C1_ADAPT_MAX_K` | `7` | value | Maximum C=1 adaptive draft width (`5..8`; `8` is opt-in linear-only using `M=9` `TreeCostV2` pricing) |
+| `DS41_C1_PLD` | `1` | on | Allocation-free per-request indexed Prompt Lookup Decoding with neural bypass (`C=1`, `TVD=0`, `BINV=1`) |
+| `DS41_C1_PLD_STOCHASTIC` | `1` | on | Lossless Shared-Gumbel `T > 0` PLD (`top_p == 1.0 && top_k == 0`) |
 | `DS41_PREFILL_PAIRED_32K_W1W3` | `1` | on | Paired 32K W1/W3 prefill across two adjacent 16K-class chunks |
 | `DS41_PREFILL_28B_UNBLOCKED_C1` | `1` | on | Unblocked cross-chunk C0->C1 Direct-MR Mode-2 W2 pipelining in paired 32K |
 | `DS41_PF_SCRATCH` | `1` | on | Typed 4-phase prefill scratch arena aliasing |
@@ -152,6 +160,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_FORCE_HOST_SLAB` | `0` | test only | Loads weights to host memory |
 | `DS41_TRACE_DUMP_PATH` | `0` | test only | Trace capture |
 | `DS41_W4_PRUNE_STATS` | `0` | test only | Rank-0 Wave-4 WPR/DualConf provenance counters and summary log |
+| `DS41_C1_SPEC_STATS` | `0` | test only | Rank-0 periodic and shutdown C=1 adaptive-depth and PLD telemetry |
 <!-- shipped-defaults:end -->
 
 ### Correctness, Batch Invariance & Memory Layout
@@ -216,10 +225,10 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_W2` | `1` | C1 small-M MoE W2 specialization (`M <= 8`). Set `0` to disable. |
 | `DS41_C1_MOE_PDL_REDASYNC` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` requires; unrecognized disables) mid-K2 PDL + per-expert `red.async.release.gpu` overlap between C1 decode MoE W1/W3 and W2 on `s_w2_` (inherits `s_aux_` priority policy under `DS41_GRAPH_NODE_PRIO`; keeps Shared-W2 on `s_aux_`; gracefully falls back to off when defaulted on unsupported CUDA < 12.3 or occupancy < 3 CTAs/SM; folded into startup agreement). |
 | `DS41_DSPARK_MOE_M3_PDL` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` enables; unrecognized disables) single-stream Dual-PDL DSpark M3 MoE chain (`M <= 16` default under `DS41_CONC_UNIFY=1`; `M <= 8` when `DS41_DSPARK_MOE_M3_MAX_M=8` or `DS41_CONC_UNIFY=0`; `I_rank == I_shared == 576`; snapshotted at init and folded into startup agreement). |
-| `DS41_LMHEAD_PDL` | `0` | Opt-in (exactly `1`) PDL chain for the target LM head (`M <= 16`). Output is bit-identical. Part of the startup agreement when on. |
-| `DS41_MULTISLOT_SYNC_OPT` | `0` | Opt-in master switch (`1`) for the two multi-slot decode sync changes below. An explicit per-feature value overrides it. |
-| `DS41_DSPARK_PROLOGUE_COMMIT_FIX` | `0` | Opt-in (`1`): the deferred DSpark window commit of a batch is folded into the captured draft prologue instead of a separate flush. Part of the startup agreement. Follows `DS41_MULTISLOT_SYNC_OPT` when unset. |
-| `DS41_KV_BATCH_SNAPSHOT` | `0` | Opt-in (`1`): speculative KV snapshots of several slots run as one batched kernel instead of per-slot copies. Follows `DS41_MULTISLOT_SYNC_OPT` when unset; snapshotted immutably at runtime init and logged at startup. |
+| `DS41_LMHEAD_PDL` | `1` | Default-on since v0.11.0 (unset, empty, or `1` enables; `0` or malformed disables): Blackwell sm_121a PDL chain for the target LM head (`M <= 16`). Output is `0-ULP` bit-identical. Part of the startup agreement when on. |
+| `DS41_MULTISLOT_SYNC_OPT` | `0` | Opt-in master switch (`1`): enables A1 (`DS41_DSPARK_PROLOGUE_COMMIT_FIX`) alongside default-on A3 (`DS41_KV_BATCH_SNAPSHOT`). Explicit per-feature values (`0` or `1`) override for isolated A/B runs (e.g. `DS41_KV_BATCH_SNAPSHOT=0` disables A3 even when `DS41_MULTISLOT_SYNC_OPT=1`). |
+| `DS41_DSPARK_PROLOGUE_COMMIT_FIX` | `0` | Opt-in (`1`): the deferred DSpark window commit of a batch is folded into the captured draft prologue instead of a separate flush. Part of the startup agreement when on. Follows `DS41_MULTISLOT_SYNC_OPT` when unset. |
+| `DS41_KV_BATCH_SNAPSHOT` | `1` | Default-on since v0.11.0 (unset, empty, or `1` enables; `0` or malformed disables): speculative KV snapshots of several slots run as one batched kernel instead of per-slot copies (`0-ULP` bit-exact). Snapshotted immutably at runtime init and logged at startup. |
 | `DS41_HOST_WFET` | `0` | Opt-in (`1`) ARM64 `FEAT_WFxT` (`WFET`) hardware-timed waits in host polling loops (`DS41_HOST_WFET_MASK`, default `1` = proxy only; `DS41_HOST_WFET_NS`, default `2000`; `DS41_HOST_WFET_SPIN_NS`, default `500000`). Timing only; falls back to spin when `HWCAP2_WFXT` is absent. |
 | `DS41_C1_GPU_PIPELINE` | `0` | C1 GPU-resident draft/verify pipeline (opt-in `1`). Off by default: a queued draft blocks the K5→K7 draft promotion, and on the measured TP4 configuration the host-orchestrated path was faster with identical output. |
 | `DS41_MHC_SIDE_STREAM` | `1` | Runs the deferred mHC projection (`DS41_MHC_BEHIND_AR=1`, default) on its own CUDA stream during decode, joined by event before the AllReduce epilogue. Same kernel, inputs and buffers, so output is bit-identical. `0` = off (projection runs inside the AllReduce window as before), `1` = attention projection forked after the q path and FFN projection at FFN entry, `2` = attention projection only (FFN stays in the MoE AllReduce window), `3` = attention projection forked at layer entry and FFN projection at FFN entry. Unset or empty means `1`; any other value turns it off, with a warning in the init log (which always prints the effective mode). If the stream or its events cannot be created, init logs a warning and falls back to `0`. Note: when `DS41_MHC_SHARDED=1` (default), `DS41_MHC_SIDE_STREAM=0` still creates and uses the side stream for the sharded attention projection; set `DS41_MHC_SHARDED=0` as well to disable all side-stream mHC work. Prefill keeps the single-stream order (`DS41_MHC_SIDE_STREAM_PREFILL=1` also enables it there, diagnostic only). No collective changes, so it is not part of the startup agreement and ranks may differ. While it is on, the P38A profiler's `mhc_inclusive`/`deferred` under-report (the projection starts before the AllReduce window); profile with `0` to measure the projection. |
@@ -253,7 +262,14 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_ROUTING_TREE` | `1` | Expert-routing-aware C1 tree planner. Set `0` to disable. |
 | `DS41_C1_TREE_MAX_FORKS` | `1` | Max simultaneous C1 dynamic renewal tree fork branches (`0..4`). |
 | `DS41_C1_ROUTING_HURDLE_TPS` | `90` | C1 routing tree throughput hurdle in tok/s (or `auto`). |
-| `DS41_C1_TREE_COST_V2` | `1` | Default-on (`0` disables): measured v0.8.0 `T(M)` step curve, calibrated sibling/continuation costs, and bias-corrected closed-loop renewal hurdle (strictly lossless, `BINV=1` deterministic). |
+| `DS41_C1_TREE_COST_V2` | `1` | Default-on (`0` disables): measured v0.8.0 `T(M)` step curve (extended to `M=1..9`), calibrated sibling/continuation costs, and bias-corrected closed-loop renewal hurdle (strictly lossless, `BINV=1` deterministic). |
+| `DS41_C1_ADAPT_DEPTH` | `1` | Default-on since v0.11.0 (unset, empty, or `1` enables; `0` or malformed disables): request-local `C=1` two-stage adaptive draft width controller (`K=5..DS41_C1_ADAPT_MAX_K`) using right-censored Kaplan-Meier survival and frozen `TreeCostV2` pricing. Strictly bypassed when `live_request_count != 1`; `TVD=0` and `BINV=1` deterministic; folded into TP4 startup agreement when on. |
+| `DS41_C1_ADAPT_MAX_K` | `7` | Maximum `C=1` adaptive draft width (`5..8`, default `7`). `8` is opt-in, linear-only, uses `M=9` `TreeCostV2` pricing with a 5% untested promotion gate, and bypasses the 8-row GPU pipeline. Folded into startup agreement when `DS41_C1_ADAPT_DEPTH=1` or `DS41_C1_PLD=1`. |
+| `DS41_C1_PLD` | `1` | Default-on since v0.11.0 (unset, empty, or `1` enables; `0` or malformed disables): allocation-free per-request 4-gram suffix ring index (`~640 KiB`, `W=65536`, committed history only) for `C=1` Prompt Lookup Decoding with neural DSpark bypass on economical hits. Strictly `TVD=0` and `BINV=1` under Shared-Gumbel verification; folded into TP4 startup agreement when on. |
+| `DS41_C1_PLD_STOCHASTIC` | `1` | Default-on since v0.11.0 (unset, empty, or `1` enables; `0` or malformed disables): enables lossless Shared-Gumbel `T > 0` PLD when `top_p == 1.0 && top_k == 0`. Greedy (`T=0`) PLD remains eligible whenever `DS41_C1_PLD=1`. |
+| `DS41_C1_PLD_MIN_MATCH` | `6` | Minimum suffix match length (`4..64`, default `6`) required for a full PLD hit (`partial` hits require `max(min_match + 2, 8)`). |
+| `DS41_C1_PLD_MIN_TOKENS` | `3` | Minimum continuation tokens (`1..8`, default `3`) required for a partial PLD hit. |
+| `DS41_C1_SPEC_STATS` | `0` | Diagnostic only (`1`): records rank-0 `C=1` adaptive-depth and PLD telemetry (verify `M` and `K` histograms, acceptance rates, PLD hit/miss/bypass counts and lookup latency) and logs `[ds41_c1_spec_stats]` periodically and on shutdown. Keep `0` in production. |
 | `DS41_C1_TREE_V2_SIBLING_MS` | `1.78` | Sibling fork marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
 | `DS41_C1_TREE_V2_CONT_MS` | `1.89` | Y-continuation marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
 | `DS41_C1_TREE_V2_CLOSED_LOOP` | `1` | Enable per-request closed-loop renewal hurdle when `DS41_C1_TREE_COST_V2=1` (`0` uses static `DS41_C1_ROUTING_HURDLE_TPS`). |

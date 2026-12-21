@@ -627,8 +627,9 @@ inline uint64_t fold_vision_roce_bcast_startup_agreement(
     return h;
 }
 
-// DS41_C1_ADAPT_DEPTH / DS41_C1_PLD: opt-in request-local C=1 adaptive depth + indexed PLD
-// startup agreement fold. Off (c1_adapt_tag == 0ULL) leaves binary_digest_u64 unchanged.
+// DS41_C1_ADAPT_DEPTH / DS41_C1_PLD: request-local C=1 adaptive depth + indexed PLD
+// startup agreement fold (default ON since v0.11.0). Explicit OFF (c1_adapt_tag == 0ULL)
+// leaves binary_digest_u64 unchanged.
 inline uint64_t fold_c1_adapt_startup_agreement(
     uint64_t binary_digest_u64,
     uint64_t c1_adapt_tag

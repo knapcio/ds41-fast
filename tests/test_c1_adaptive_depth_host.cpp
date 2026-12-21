@@ -35,26 +35,58 @@ void clear_adapt_env() noexcept {
 
 void test_defaults_and_startup_digest() {
     clear_adapt_env();
+    // v0.11.0 shipped defaults: ADAPT_DEPTH=1, ADAPT_MAX_K=7, PLD=1, PLD_STOCHASTIC=1, SPEC_STATS=0.
     const C1AdaptConfig def = C1AdaptConfig::from_env();
-    assert(!def.adapt_depth);
+    assert(def.adapt_depth);
     assert(def.adapt_max_k == 7);
-    assert(!def.pld_enabled);
-    assert(!def.pld_stochastic);
+    assert(def.pld_enabled);
+    assert(def.pld_stochastic);
     assert(def.pld_min_match == 6);
     assert(def.pld_min_tokens == 3);
     assert(!def.spec_stats);
-    assert(def.digest_u64() == 0ULL);
+    const uint64_t d_def = def.digest_u64();
+    assert(d_def != 0ULL);
 
-    // Off leaves startup agreement digest completely untouched.
     const uint64_t base_dig = 0x123456789ABCDEF0ULL;
-    assert(ds41::fold_c1_adapt_startup_agreement(base_dig, def.digest_u64()) == base_dig);
+    assert(ds41::fold_c1_adapt_startup_agreement(base_dig, d_def) != base_dig);
 
-    // Enabling adapt_depth or pld produces non-zero digest and alters startup agreement.
+    // Strict default-ON parsing: unset, empty, and "1" -> true; "0" and malformed -> false.
+    assert(C1AdaptConfig::parse_default_on_val(nullptr));
+    assert(C1AdaptConfig::parse_default_on_val(""));
+    assert(C1AdaptConfig::parse_default_on_val("1"));
+    assert(!C1AdaptConfig::parse_default_on_val("0"));
+    assert(!C1AdaptConfig::parse_default_on_val("2"));
+    assert(!C1AdaptConfig::parse_default_on_val("true"));
+    assert(!C1AdaptConfig::parse_default_on_val("on"));
+    assert(!C1AdaptConfig::parse_default_on_val("off"));
+    assert(!C1AdaptConfig::parse_default_on_val("1junk"));
+
+    setenv("DS41_C1_ADAPT_DEPTH", "", 1);
+    setenv("DS41_C1_PLD", "", 1);
+    setenv("DS41_C1_PLD_STOCHASTIC", "", 1);
+    const C1AdaptConfig empty_cfg = C1AdaptConfig::from_env();
+    assert(empty_cfg.adapt_depth && empty_cfg.pld_enabled && empty_cfg.pld_stochastic);
+    assert(empty_cfg.digest_u64() == d_def);
+
+    // Explicit =0 legacy parity: disabling both adapt_depth and pld produces 0ULL digest
+    // and leaves startup agreement digest completely untouched.
+    clear_adapt_env();
+    setenv("DS41_C1_ADAPT_DEPTH", "0", 1);
+    setenv("DS41_C1_PLD", "0", 1);
+    setenv("DS41_C1_PLD_STOCHASTIC", "0", 1);
+    const C1AdaptConfig off = C1AdaptConfig::from_env();
+    assert(!off.adapt_depth);
+    assert(!off.pld_enabled);
+    assert(!off.pld_stochastic);
+    assert(off.digest_u64() == 0ULL);
+    assert(ds41::fold_c1_adapt_startup_agreement(base_dig, off.digest_u64()) == base_dig);
+
+    // Enabling only adapt_depth produces a non-zero digest distinct from both-ON.
     setenv("DS41_C1_ADAPT_DEPTH", "1", 1);
     const C1AdaptConfig c_ad = C1AdaptConfig::from_env();
-    assert(c_ad.adapt_depth);
+    assert(c_ad.adapt_depth && !c_ad.pld_enabled);
     const uint64_t d_ad = c_ad.digest_u64();
-    assert(d_ad != 0ULL);
+    assert(d_ad != 0ULL && d_ad != d_def);
     assert(ds41::fold_c1_adapt_startup_agreement(base_dig, d_ad) != base_dig);
 
     // Changing any policy knob changes the digest.
@@ -62,20 +94,26 @@ void test_defaults_and_startup_digest() {
     assert(C1AdaptConfig::from_env().digest_u64() != d_ad);
 
     clear_adapt_env();
+    setenv("DS41_C1_ADAPT_DEPTH", "0", 1);
     setenv("DS41_C1_PLD", "1", 1);
+    setenv("DS41_C1_PLD_STOCHASTIC", "0", 1);
     const uint64_t d_pld = C1AdaptConfig::from_env().digest_u64();
-    assert(d_pld != 0ULL && d_pld != d_ad);
+    assert(d_pld != 0ULL && d_pld != d_ad && d_pld != d_def);
 
     setenv("DS41_C1_PLD_STOCHASTIC", "1", 1);
     assert(C1AdaptConfig::from_env().digest_u64() != d_pld);
 
     clear_adapt_env();
+    setenv("DS41_C1_ADAPT_DEPTH", "0", 1);
     setenv("DS41_C1_PLD", "1", 1);
+    setenv("DS41_C1_PLD_STOCHASTIC", "0", 1);
     setenv("DS41_C1_PLD_MIN_MATCH", "8", 1);
     assert(C1AdaptConfig::from_env().digest_u64() != d_pld);
 
     clear_adapt_env();
+    setenv("DS41_C1_ADAPT_DEPTH", "0", 1);
     setenv("DS41_C1_PLD", "1", 1);
+    setenv("DS41_C1_PLD_STOCHASTIC", "0", 1);
     setenv("DS41_C1_PLD_MIN_TOKENS", "4", 1);
     assert(C1AdaptConfig::from_env().digest_u64() != d_pld);
 

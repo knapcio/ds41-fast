@@ -473,7 +473,7 @@ mode_summary() {
   else
     vis_str=" | vision=off"
   fi
-  printf 'ds41-fast v0.10.1 TP4 | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
+  printf 'ds41-fast v0.11.0 TP4 | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
     "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }
 

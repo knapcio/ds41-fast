@@ -128,8 +128,8 @@ struct ActiveReq {
     ds41::CedKvStateMachine kv;
     ds41::SkeletonSamIndex sam;
     ds41::CopyPredictionDrafter copy_drafter;
-    std::unique_ptr<ds41::pld::PromptLookup> pld_index; // Opt-in DS41_C1_PLD=1 allocation-free per-request 4-gram index
-    ds41::c1::C1AdaptiveDepthState c1_adapt_state{};    // Opt-in DS41_C1_ADAPT_DEPTH=1 / DS41_C1_PLD=1 request-local state
+    std::unique_ptr<ds41::pld::PromptLookup> pld_index; // DS41_C1_PLD (default 1) allocation-free per-request 4-gram index
+    ds41::c1::C1AdaptiveDepthState c1_adapt_state{};    // DS41_C1_ADAPT_DEPTH / DS41_C1_PLD (default 1) request-local state
     ds41::CensoredAcceptanceTracker accept_tracker{0.90f, 4.0f, 1.0f};
 
     // Shared committed-token hook: feeds per-request SAM + PLD (or legacy copy_drafter when PLD is off).

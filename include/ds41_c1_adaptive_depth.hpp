@@ -4,14 +4,14 @@
 //   (K=5..8 with M=9 TreeCostV2 Pricing) + Lossless PLD Draft Selection
 //   + Opt-In C1 Spec Instrumentation (100% Lossless / TVD=0 / BINV=1 Safe)
 //
-// All features default OFF (opt-in) for safe A/B falsification:
-//   DS41_C1_ADAPT_DEPTH=0     (enable two-stage C=1 adaptive K=5..8 controller)
-//   DS41_C1_ADAPT_MAX_K=7     (max width in [5..8]; K=8 is linear-only & bypasses 8-row GPU pipeline)
-//   DS41_C1_PLD=0             (enable allocation-free indexed PLD with neural bypass)
-//   DS41_C1_PLD_STOCHASTIC=0  (enable Shared-Gumbel T>0 PLD for top_p==1.0 && top_k==0)
+// Promoted defaults (v0.11.0) with explicit =0 rollback overrides:
+//   DS41_C1_ADAPT_DEPTH=1     (enable two-stage C=1 adaptive K=5..8 controller; default 1)
+//   DS41_C1_ADAPT_MAX_K=7     (max width in [5..8]; default 7; K=8 is opt-in linear-only & bypasses 8-row GPU pipeline)
+//   DS41_C1_PLD=1             (enable allocation-free indexed PLD with neural bypass; default 1)
+//   DS41_C1_PLD_STOCHASTIC=1  (enable Shared-Gumbel T>0 PLD for top_p==1.0 && top_k==0; default 1)
 //   DS41_C1_PLD_MIN_MATCH=6   (minimum suffix match length for full PLD hit, [4..64])
 //   DS41_C1_PLD_MIN_TOKENS=3  (minimum continuation tokens for partial PLD hit, [1..8])
-//   DS41_C1_SPEC_STATS=0      (rank-0 periodic/shutdown C=1 speculation telemetry)
+//   DS41_C1_SPEC_STATS=0      (opt-in rank-0 periodic/shutdown C=1 speculation telemetry; test only)
 //
 // Safety Invariants:
 //   1. BINV=1 determinism: every policy decision uses ONLY frozen cost tables
@@ -60,13 +60,22 @@ struct C1AdaptConfig {
     static constexpr int kDefaultMinMatch = 6;
     static constexpr int kDefaultMinToks  = 3;
 
-    bool adapt_depth    = false; // DS41_C1_ADAPT_DEPTH (default 0)
+    bool adapt_depth    = true;  // DS41_C1_ADAPT_DEPTH (default 1 since v0.11.0)
     int  adapt_max_k    = kDefaultMaxK; // DS41_C1_ADAPT_MAX_K (default 7, [5..8])
-    bool pld_enabled    = false; // DS41_C1_PLD (default 0)
-    bool pld_stochastic = false; // DS41_C1_PLD_STOCHASTIC (default 0)
+    bool pld_enabled    = true;  // DS41_C1_PLD (default 1 since v0.11.0)
+    bool pld_stochastic = true;  // DS41_C1_PLD_STOCHASTIC (default 1 since v0.11.0)
     int  pld_min_match  = kDefaultMinMatch; // DS41_C1_PLD_MIN_MATCH (default 6, [4..64])
     int  pld_min_tokens = kDefaultMinToks;  // DS41_C1_PLD_MIN_TOKENS (default 3, [1..8])
     bool spec_stats     = false; // DS41_C1_SPEC_STATS (default 0)
+
+    static bool parse_default_on_val(const char* v) noexcept {
+        if (!v || !*v) return true;
+        return std::strcmp(v, "1") == 0;
+    }
+
+    static bool parse_default_on(const char* name) noexcept {
+        return parse_default_on_val(std::getenv(name));
+    }
 
     static bool parse_opt_in(const char* name) noexcept {
         const char* v = std::getenv(name);
@@ -95,10 +104,10 @@ struct C1AdaptConfig {
 
     static C1AdaptConfig from_env() noexcept {
         C1AdaptConfig cfg{};
-        cfg.adapt_depth    = parse_opt_in("DS41_C1_ADAPT_DEPTH");
+        cfg.adapt_depth    = parse_default_on("DS41_C1_ADAPT_DEPTH");
         cfg.adapt_max_k    = parse_int_clamped("DS41_C1_ADAPT_MAX_K", kDefaultMaxK, kMinAdaptK, kHardMaxK);
-        cfg.pld_enabled    = parse_opt_in("DS41_C1_PLD");
-        cfg.pld_stochastic = parse_opt_in("DS41_C1_PLD_STOCHASTIC");
+        cfg.pld_enabled    = parse_default_on("DS41_C1_PLD");
+        cfg.pld_stochastic = parse_default_on("DS41_C1_PLD_STOCHASTIC");
         cfg.pld_min_match  = parse_int_clamped("DS41_C1_PLD_MIN_MATCH", kDefaultMinMatch,
                                                static_cast<int>(pld::PromptLookup::kGram),
                                                pld::PromptLookup::kMaxBackward);
@@ -110,8 +119,8 @@ struct C1AdaptConfig {
     }
 
     // Canonical FNV-1a startup agreement digest over collective/policy-affecting knobs.
-    // Returns 0ULL when both adapt_depth and pld_enabled are OFF so default-OFF startup
-    // agreement matches stock binaries bit-for-bit.
+    // Returns 0ULL when both adapt_depth and pld_enabled are explicitly OFF so legacy-OFF
+    // startup agreement stays bit-identical; non-zero at the v0.11.0 default ON config.
     uint64_t digest_u64() const noexcept {
         if (!adapt_depth && !pld_enabled) return 0ULL;
         C1AdaptConfig c = *this;

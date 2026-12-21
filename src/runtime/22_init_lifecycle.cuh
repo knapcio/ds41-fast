@@ -1058,7 +1058,7 @@ bool Ds41Tp4Runtime::init(
     lmhead_pdl_enabled_ = ds41::pdl_epilogue::env_lmhead_pdl_enabled();
     prefill_superbatch_enabled_ = env_prefill_superbatch();
     if (lmhead_pdl_enabled_) {
-        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_PDL=1 (opt-in Blackwell sm_121a Target LM Head PDL chain)\n",
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_PDL=1 (Blackwell sm_121a Target LM Head PDL chain)\n",
                      weights_->rank());
     }
     {

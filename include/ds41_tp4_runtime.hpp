@@ -3245,7 +3245,7 @@ private:
         ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* task = nullptr;
     } mhc_shard_req_{};
     bool           swa_boundary_ag_enabled_ = false; // DS41_PREFILL_SWA_BOUNDARY_AG=1 (startup snapshot)
-    bool           lmhead_pdl_enabled_         = false; // DS41_LMHEAD_PDL=1 (startup snapshot)
+    bool           lmhead_pdl_enabled_         = true;  // DS41_LMHEAD_PDL (default 1 since v0.11.0, startup snapshot)
     bool           prefill_superbatch_enabled_ = true;  // DS41_PREFILL_SUPERBATCH (startup snapshot)
     uint64_t       cublaslt_startup_tag_    = 0ULL;  // Frozen cuBLASLt availability/version/row-split tag
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
@@ -3697,7 +3697,7 @@ private:
     bool             pending_batch_win_commit_       = false;
     int              pending_batch_win_commit_count_ = 0;
     bool             a1_prologue_commit_fix_         = false; // immutable startup snapshot of A1 toggle
-    bool             a3_kv_batch_snapshot_           = false; // immutable startup snapshot of A3 toggle
+    bool             a3_kv_batch_snapshot_           = true;  // immutable startup snapshot of A3 toggle (default 1 since v0.11.0)
     bool             dspark_shard_main_proj_         = false; // immutable startup snapshot of DS41_SHARD_MAIN_PROJ
     bool             defer_dspark_seed_              = true;  // immutable startup snapshot of DS41_DEFER_DSPARK_SEED
     bool             dspark_mtp2_demand_prune_       = true;  // immutable startup snapshot of DS41_DSPARK_MTP2_DEMAND_PRUNE
