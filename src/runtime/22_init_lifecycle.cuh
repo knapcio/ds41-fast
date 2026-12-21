@@ -412,9 +412,11 @@ bool Ds41Tp4Runtime::init(
 
     const int W = weights_->world_size();
     const int H = kHiddenSize;
-    const int H_local = kNumHeads / W;
-    const int o_groups_local = kOGroups / W;
-    const int o_mid_local_dim = o_groups_local * kOLoraRank;
+    // The widest rank sizes the buffers on every rank (24 heads at world_size 3, not 64 / 3 = 21).
+    const auto tp_shard = ds41::tp::max_attn_shard(W);
+    const int H_local = tp_shard.heads;
+    const int o_groups_local = tp_shard.groups;
+    const int o_mid_local_dim = tp_shard.o_mid;
     const int max_M = ((cfg_.max_batch_tokens + 3) & ~3) + 4;
     const int max_pairs = max_M * kTopK;
     int inter_rank = kMoeInterSize / W;
@@ -491,7 +493,7 @@ bool Ds41Tp4Runtime::init(
         return false;
     }
 
-    const int head_rows = weights_->head_weight().valid() ? weights_->head_weight().rows : (kVocabSize / W);
+    const int head_rows = weights_->head_weight().valid() ? weights_->head_weight().rows : static_cast<int>(ds41::tp::vocab_range(0, W).size());
     logits_buf_rows_ = std::min(max_M, (head_rows > 65536) ? 128 : 512);
     cert_head_rows_ = head_rows;
     {
@@ -1965,7 +1967,7 @@ bool Ds41Tp4Runtime::load_dspark_overrides_from_env(std::string* err_out) {
         return (dt == ds41::pack::DTYPE_F32) ? 4u : 2u;
     };
 
-    const int V_local   = weights_->head_weight().valid() ? weights_->head_weight().rows : (kVocabSize / weights_->world_size());
+    const int V_local   = weights_->head_weight().valid() ? weights_->head_weight().rows : static_cast<int>(ds41::tp::vocab_range(weights_->rank(), weights_->world_size()).size());
     const int vocab_off = weights_->head_vocab_offset();
     const int W         = weights_->world_size();
     const int mtp_last  = std::max(0, weights_->dspark().num_layers - 1);
@@ -2314,9 +2316,10 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
     const int W = weights_->world_size();
     const int R = weights_->rank();
     const int H = kHiddenSize;
-    const int H_local = kNumHeads / W;
-    const int o_groups_local = kOGroups / W;
-    const int o_mid_local_dim = o_groups_local * kOLoraRank;
+    const auto tp_shard = ds41::tp::attn_shard(R, W);
+    const int H_local = tp_shard.heads;
+    const int o_groups_local = tp_shard.groups;
+    const int o_mid_local_dim = tp_shard.o_mid;
 
     std::vector<PrefillCublasLtWarmEntry> entries;
     std::vector<ds41::prefill_sb::WarmShapeEntry> sb_entries;
@@ -2337,7 +2340,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
             sb_entries.push_back({lw.wkv.weight, lw.wkv.scale, kHeadDim, H, 0, /*out_bf16=*/true});
         }
         if (lw.wq_b.valid()) {
-            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_row_off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
             entries.push_back({lw.wq_b.weight, lw.wq_b.scale, H_local * kHeadDim, kQLoraRank, wqb_row_off});
             sb_entries.push_back({lw.wq_b.weight, lw.wq_b.scale, H_local * kHeadDim, kQLoraRank, wqb_row_off, /*out_bf16=*/true});
         }

@@ -74,7 +74,7 @@ $(BUILD)/test_roce_bf16ag_exact: tests/test_roce_bf16ag_exact.cpp include/ds41_r
 $(BUILD)/test_pass5c_spec_and_park: tests/test_pass5c_spec_and_park.cpp include/ds41_block_verify.hpp include/ds41_spec.hpp include/ds41_fast.h include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_pass5c_spec_and_park.cpp -o $@
 
-$(BUILD)/test_tp_layout_host: tests/test_tp_layout_host.cpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_tp_layout_host: tests/test_tp_layout_host.cpp include/ds41_tp_layout.hpp include/ds41_tp_weight_check.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_ring3_host: tests/test_ring3_host.cpp src/gpu_direct_ring.cpp include/ds41_ring3.hpp include/ds41_mesh3.hpp include/ds41_tp_layout.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h | $(BUILD)

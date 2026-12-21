@@ -973,7 +973,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         const void*  p1 = nullptr;
         size_t       b1 = 0u;
         const int W = weights_->world_size();
-        const int H_local = kNumHeads / W;
+        const auto tp_shard = ds41::tp::attn_shard(R, W);
         const bool next_shard_qkv =
             d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
             ds41::sharded::should_shard_qkv(
@@ -1004,8 +1004,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
         }
         if (next_lw.wq_b.valid()) {
-            const int wqb_rows = next_lw.attn_sharded_in_pack ? next_lw.wq_b.rows : (H_local * kHeadDim);
-            const int wqb_off  = next_lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_rows = next_lw.attn_sharded_in_pack ? next_lw.wq_b.rows : tp_shard.q_rows;
+            const int wqb_off  = tp_shard.wq_b_off(next_lw.attn_sharded_in_pack);
             if (wqb_off + wqb_rows <= next_lw.wq_b.rows) {
                 const void* z2b_ptr = nullptr;
                 size_t      z2b_bytes = 0u;

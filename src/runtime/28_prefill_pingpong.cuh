@@ -303,9 +303,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     const int W = weights_->world_size();
     const int R = weights_->rank();
     const int H = kHiddenSize;
-    const int H_local = kNumHeads / W;
-    const int o_groups_local = kOGroups / W;
-    const int o_mid_local_dim = o_groups_local * kOLoraRank;
+    const auto tp_shard = ds41::tp::attn_shard(R, W);
+    const int H_local = tp_shard.heads;
+    const int o_groups_local = tp_shard.groups;
+    const int o_mid_local_dim = tp_shard.o_mid;
     const int Ma = split.a_tokens;
     const int Mb = split.b_tokens;
     const int Ma_sp_stride = (Ma + 3) / 4; // Ma % 4 == 0 => exact Ma / 4
@@ -904,7 +905,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 mb.qkv_ag_buf, mb.act_fp8, mb.act_sc, mb.kv_win_cur, mb.m, mb.m_sp_stride, R, stream_),
                 "pp launch_p15k_sp_unpack_qkv_ag_mxfp8", err_out)) return false;
 
-        const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+        const int wqb_row_off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
         const bool p13d_wqb_ok =
             use_p13d_gemm(mb.m, mb.m) &&
             (((H_local * kHeadDim) & 127) == 0) && ((kQLoraRank & 63) == 0) && (kHeadDim == 512) &&
@@ -1137,7 +1138,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         }
 
         // FlashAttention (SWA-128 + CSA2 Top-512) -> mb.act_fp8 / mb.act_sc
-        const int head_base = lw.attn_sharded_in_pack ? 0 : (R * H_local);
+        const int head_base = tp_shard.head_off(lw.attn_sharded_in_pack);
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
         // Match the unsplit forward's reduction order. A large request can
         // still have a half small enough to select decode-style split-K.
@@ -1199,7 +1200,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
 
         // wo_a -> d_o_mid_local_ -> pack into dedicated mb.a2a_tx!
         const int o_flat_k = o_groups_local * 4096;
-        const int group_base = lw.attn_sharded_in_pack ? 0 : (R * o_groups_local);
+        const int group_base = tp_shard.group_off(lw.attn_sharded_in_pack);
         uint8_t* mid_fp8 = reinterpret_cast<uint8_t*>(d_o_mid_local_);
         uint8_t* mid_sc  = mid_fp8 + static_cast<size_t>(mb.m) * o_mid_local_dim;
         const bool p13d_woa_ok =

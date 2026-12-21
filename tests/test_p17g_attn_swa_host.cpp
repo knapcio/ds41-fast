@@ -87,6 +87,22 @@ static void test_head_split_env_and_dispatch() {
     REQUIRE(select_decode_attn_heads_per_cta(6, 16, 1, 0, 2048, HeadSplitMode::Force8)  == 8);
     REQUIRE(select_decode_attn_heads_per_cta(6, 16, 1, 0, 2048, HeadSplitMode::Force4)  == 4);
 
+    // 24 local heads (ranks 0 and 1 at world_size 3): 16-head CTAs never tile them, in any mode.
+    for (int M : ms) {
+        for (int splits : {1, 3, 4, 6}) {
+            for (HeadSplitMode mode : {HeadSplitMode::Auto, HeadSplitMode::Force16, HeadSplitMode::Force8, HeadSplitMode::Force4}) {
+                const int hpc = select_decode_attn_heads_per_cta(M, 24, splits, 1, 2048, mode);
+                REQUIRE((hpc == 4 || hpc == 8) && (24 % hpc) == 0);
+                if (mode == HeadSplitMode::Force8) REQUIRE(hpc == 8);
+                if (mode == HeadSplitMode::Force4) REQUIRE(hpc == 4);
+                if (mode == HeadSplitMode::Auto && hpc == 4) REQUIRE(M <= 4 && splits * 6 * M <= 96);
+            }
+        }
+    }
+    REQUIRE(select_decode_attn_heads_per_cta(1, 24, 3, 1, 2048, HeadSplitMode::Auto) == 4);   // 18 CTAs
+    REQUIRE(select_decode_attn_heads_per_cta(4, 24, 6, 1, 2048, HeadSplitMode::Auto) == 8);   // 6x4 would be 144 CTAs
+    REQUIRE(select_decode_attn_heads_per_cta(8, 24, 3, 1, 2048, HeadSplitMode::Auto) == 8);
+
     // SMEM budgets fit cleanly within GB10 2-CTA/SM (<= 49 KiB = 50,176 B) with disjoint tails for 8 and 4
     REQUIRE(decode_attn_smem_bytes(16) == 50176u);
     REQUIRE(decode_attn_smem_bytes(8)  == 41856u);

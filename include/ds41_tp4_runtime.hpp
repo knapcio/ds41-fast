@@ -71,6 +71,8 @@
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
 #include "ds41_rdma.hpp"
 #include "ds41_sampler.hpp"
+#include "ds41_tp_layout.hpp"
+#include "ds41_tp_weight_check.hpp"
 #include "ds41_vmm_loader.hpp"
 
 #include <cuda_bf16.h>
@@ -2208,8 +2210,7 @@ public:
         if (W <= 0 ||
             !dense_ok(ew, kVocabSize, kHiddenSize) ||
             !dense_ok(fnw, kHiddenSize, 1) ||
-            hw.rows <= 0 || hw.rows * W != kVocabSize ||
-            weights_->head_vocab_offset() != weights_->rank() * hw.rows ||
+            !ds41::tp::head_shard_is_complete(hw.rows, weights_->head_vocab_offset(), weights_->rank(), W) ||
             !dense_ok(hw, hw.rows, kHiddenSize)) {
             return false;
         }

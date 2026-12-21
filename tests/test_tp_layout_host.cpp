@@ -1,9 +1,11 @@
 #include "ds41_tp_layout.hpp"
+#include "ds41_tp_weight_check.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 using namespace ds41;
 
@@ -175,10 +177,164 @@ static void test_weight_bytes() {
     std::printf("[PASS] test_weight_bytes\n");
 }
 
+static void test_attn_shard() {
+    // Full tensors: every rank reads [first, first + size) and the ranks cover all rows once.
+    for (int w = 1; w <= 4; ++w) {
+        int head = 0, group = 0, mid = 0, q = 0;
+        for (int r = 0; r < w; ++r) {
+            const tp::AttnShard s = tp::attn_shard(r, w);
+            CHECK(s.head_first == head && s.group_first == group && s.o_mid_first == mid && s.q_first == q);
+            CHECK(s.heads == s.groups * tp::kHeadsPerGroup && s.o_mid == s.groups * kOLoraRank);
+            CHECK(s.q_rows == s.heads * kHeadDim && s.groups * tp::kGroupInDim == s.q_rows);
+            CHECK((s.heads & 7) == 0 && (s.q_rows & 31) == 0 && (s.o_mid & 31) == 0 && (s.o_mid_first & 31) == 0);
+            // No rank is wider than the scratch buffers.
+            const tp::AttnShard m = tp::max_attn_shard(w);
+            CHECK(s.heads <= m.heads && s.groups <= m.groups && s.o_mid <= m.o_mid && s.q_rows <= m.q_rows);
+            // Replicated tensors use the global offset, presharded ones start at 0.
+            CHECK(s.wq_b_off(false) == s.q_first && s.wq_b_off(true) == 0);
+            CHECK(s.head_off(false) == s.head_first && s.head_off(true) == 0);
+            CHECK(s.group_off(false) == s.group_first && s.group_off(true) == 0);
+            CHECK(s.wo_a_off(false) == s.o_mid_first && s.wo_a_off(true) == 0);
+            CHECK(s.wo_b_col_off(s.o_mid) == 0);
+            if (w > 1) CHECK(s.wo_b_col_off(tp::kOMidDim) == s.o_mid_first);
+            // Sliced reads stay inside the full tensors.
+            CHECK(s.q_first + s.q_rows <= kNumHeads * kHeadDim && s.o_mid_first + s.o_mid <= tp::kOMidDim);
+            head += s.heads; group += s.groups; mid += s.o_mid; q += s.q_rows;
+        }
+        CHECK(head == kNumHeads && group == kOGroups && mid == tp::kOMidDim && q == kNumHeads * kHeadDim);
+    }
+    // world_size 1, 2 and 4 keep the historical `rank * local_size` offsets.
+    for (int w : {1, 2, 4}) {
+        for (int r = 0; r < w; ++r) {
+            const tp::AttnShard s = tp::attn_shard(r, w);
+            CHECK(s.heads == kNumHeads / w && s.head_first == r * (kNumHeads / w));
+            CHECK(s.groups == kOGroups / w && s.group_first == r * (kOGroups / w));
+            CHECK(tp::vocab_range(r, w).size() == kVocabSize / w && tp::vocab_range(r, w).begin() == r * (kVocabSize / w));
+        }
+    }
+    // The bug this replaces: rank 2 has 16 heads, and 2 * 16 is not where its heads start.
+    const tp::AttnShard last = tp::attn_shard(2, 3);
+    CHECK(last.heads == 16 && last.head_first == 48 && last.head_first != 2 * last.heads);
+    CHECK(tp::vocab_range(2, 3).begin() == 86208 && tp::vocab_range(2, 3).begin() != 2 * tp::vocab_range(2, 3).size());
+    CHECK(tp::max_attn_shard(3).heads == 24 && tp::max_attn_shard(3).o_mid == 3072 && kNumHeads / 3 == 21);
+    CHECK(tp::attn_shard(3, 3).heads == 0 && tp::attn_shard(0, 5).heads == 0);
+    std::printf("[PASS] test_attn_shard\n");
+}
+
+static void test_head16_windows() {
+    for (int heads : {16, 24, 32, 64}) {
+        const int n = tp::num_head16_windows(heads);
+        CHECK(n == (heads == 24 ? 2 : 1));
+        std::vector<int> hits(static_cast<size_t>(heads), 0);
+        for (int i = 0; i < n; ++i) {
+            const tp::HeadWindow w = tp::head16_window(heads, i);
+            CHECK(w.first >= 0 && w.tiles > 0 && w.first + w.tiles * 16 <= heads);
+            for (int h = w.first; h < w.first + w.tiles * 16; ++h) ++hits[static_cast<size_t>(h)];
+        }
+        // Every head is produced; only 24 heads overlap, on heads 8..15.
+        for (int h = 0; h < heads; ++h) CHECK(hits[static_cast<size_t>(h)] == (heads == 24 && h >= 8 && h < 16 ? 2 : 1));
+        // Launching with the default arguments must stay one launch at offset 0 for TP1/2/4.
+        if (heads != 24) CHECK(tp::head16_window(heads, 0).first == 0 && tp::head16_window(heads, 0).tiles == heads / 16);
+        CHECK(tp::head16_window(heads, n).tiles == 0 && tp::head16_window(heads, -1).tiles == 0);
+    }
+    CHECK(tp::num_head16_windows(8) == 0 && tp::num_head16_windows(0) == 0);
+    std::printf("[PASS] test_head16_windows\n");
+}
+
 static void test_runtime_gate() {
-    CHECK(tp::runtime_supports_world(1) && tp::runtime_supports_world(2) && tp::runtime_supports_world(4));
-    CHECK(!tp::runtime_supports_world(3) && !tp::runtime_supports_world(0) && !tp::runtime_supports_world(5));
+    for (int w : {1, 2, 4}) CHECK(tp::runtime_supports_world(w) && tp::runtime_supports_world(w, true));
+    CHECK(!tp::runtime_supports_world(3) && tp::runtime_supports_world(3, true));
+    for (int w : {-1, 0, 5}) CHECK(!tp::runtime_supports_world(w) && !tp::runtime_supports_world(w, true));
+    CHECK(tp::parse_enable_tp3("1"));
+    for (const char* v : {"", "0", "2", "10", "true", "yes", " 1", "1 "}) CHECK(!tp::parse_enable_tp3(v));
+    CHECK(!tp::parse_enable_tp3(nullptr));
+    CHECK(std::strcmp(tp::kEnableTp3Env, "DS41_ENABLE_TP3") == 0);
     std::printf("[PASS] test_runtime_gate\n");
+}
+
+static void test_head_vocab_offset() {
+    for (int w = 1; w <= 4; ++w) {
+        for (int r = 0; r < w; ++r) {
+            const tp::Range v = tp::vocab_range(r, w);
+            CHECK(tp::head_vocab_offset(v.size(), r, w) == v.begin());
+            CHECK(tp::head_vocab_offset(kVocabSize, r, w) == 0); // replicated head
+            CHECK(tp::head_shard_is_complete(v.size(), v.begin(), r, w));
+            CHECK(!tp::head_shard_is_complete(v.size() - 32, v.begin(), r, w));
+            if (w > 1) CHECK(!tp::head_shard_is_complete(kVocabSize, 0, r, w));
+        }
+    }
+    CHECK(tp::head_vocab_offset(43072, 2, 3) == 86208); // not 2 * 43072
+    // Another rank's slice, or a TP4 slice, is refused instead of read at a wrong offset.
+    CHECK(tp::head_vocab_offset(43104, 2, 3) == -1 && tp::head_vocab_offset(43072, 0, 3) == -1);
+    CHECK(tp::head_vocab_offset(kVocabSize / 4, 1, 3) == -1);
+    CHECK(tp::head_vocab_offset(0, 0, 3) == -1 && tp::head_vocab_offset(kVocabSize + 32, 0, 4) == -1);
+    CHECK(tp::head_vocab_offset(43104, 3, 3) == -1);
+    CHECK(tp::head_vocab_offset(1024, 3, 4) == 3 * 1024); // partial bring-up packs still bind
+    std::printf("[PASS] test_head_vocab_offset\n");
+}
+
+static tp::LayerShardDims packed_layer(int rank, int world, bool attn_presharded, bool shared_full) {
+    const tp::AttnShard a = tp::attn_shard(rank, world);
+    tp::LayerShardDims d{};
+    d.wq_b_rows    = attn_presharded ? a.q_rows : kNumHeads * kHeadDim;
+    d.wo_a_rows    = attn_presharded ? a.o_mid : tp::kOMidDim;
+    d.wo_b_cols    = attn_presharded ? a.o_mid : tp::kOMidDim;
+    d.sink_elems   = attn_presharded ? a.heads : kNumHeads;
+    d.expert_inter = tp::moe_inter_range(rank, world).size();
+    d.shared_inter = shared_full ? kMoeInterSize : d.expert_inter;
+    return d;
+}
+
+static void test_layer_shards() {
+    for (int r = 0; r < 3; ++r) {
+        for (bool presharded : {false, true}) {
+            for (bool shared_full : {false, true}) {
+                const tp::LayerShardDims ok = packed_layer(r, 3, presharded, shared_full);
+                CHECK(tp::check_layer_shards(ok, r, 3) == nullptr);
+                tp::LayerShardDims d = ok;
+                d.wq_b_rows -= 512;
+                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
+                d = ok;
+                d.wo_a_rows -= 1024;
+                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
+                d = ok;
+                d.wo_b_cols -= 1024;
+                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
+                d = ok;
+                d.sink_elems -= 1;
+                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
+                d = ok;
+                d.expert_inter = 576; // TP4 pack
+                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
+                d = ok;
+                d.shared_inter = 576;
+                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
+            }
+        }
+    }
+    // Rank 0's 24 presharded heads must not be accepted by rank 2, and the reverse.
+    CHECK(tp::check_layer_shards(packed_layer(0, 3, true, false), 2, 3) != nullptr);
+    CHECK(tp::check_layer_shards(packed_layer(2, 3, true, false), 0, 3) != nullptr);
+    CHECK(tp::check_layer_shards(packed_layer(0, 3, true, false), 3, 3) != nullptr);
+    // Other world sizes keep their previous (looser) rules.
+    for (int w : {1, 2, 4}) CHECK(tp::check_layer_shards(tp::LayerShardDims{}, 0, w) == nullptr);
+    std::printf("[PASS] test_layer_shards\n");
+}
+
+static void test_cert_header() {
+    for (int r = 0; r < 3; ++r) {
+        const tp::Range v = tp::vocab_range(r, 3);
+        CHECK(tp::check_cert_header(kVocabSize, v.size(), v.begin(), r, 3, r, 3) == nullptr);
+        CHECK(tp::check_cert_header(kVocabSize, v.size(), v.begin(), (r + 1) % 3, 3, r, 3) != nullptr);
+        CHECK(tp::check_cert_header(kVocabSize, v.size(), v.begin(), r, 4, r, 3) != nullptr);
+        CHECK(tp::check_cert_header(kVocabSize, v.size(), v.begin() + 32, r, 3, r, 3) != nullptr);
+        CHECK(tp::check_cert_header(kVocabSize, v.size() - 32, v.begin(), r, 3, r, 3) != nullptr);
+        CHECK(tp::check_cert_header(kVocabSize - 32, v.size(), v.begin(), r, 3, r, 3) != nullptr);
+    }
+    // The offset the old `rank * rows` formula would have given rank 2.
+    CHECK(tp::check_cert_header(kVocabSize, 43072, 2 * 43072, 2, 3, 2, 3) != nullptr);
+    CHECK(tp::check_cert_header(0, 0, 0, 9, 9, 0, 4) == nullptr);
+    std::printf("[PASS] test_cert_header\n");
 }
 
 int main() {
@@ -190,7 +346,12 @@ int main() {
     test_peers();
     test_canonical_sum();
     test_weight_bytes();
+    test_attn_shard();
+    test_head16_windows();
     test_runtime_gate();
+    test_head_vocab_offset();
+    test_layer_shards();
+    test_cert_header();
     std::printf("[ALL PASS] test_tp_layout_host\n");
     return 0;
 }

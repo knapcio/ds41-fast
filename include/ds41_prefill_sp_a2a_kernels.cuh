@@ -27,6 +27,7 @@
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
 #include "ds41_prefill_attn_opt.cuh"
+#include "ds41_tp_layout.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1482,14 +1483,21 @@ inline cudaError_t launch_p15k_csa2_flash_attn_opt(
         if (err != cudaSuccess) return err;
         s_attr_set = true;
     }
-    const dim3 grid((H_local + 15) / 16, M);
-    rt_p15k_csa2_flash_attn_opt_kernel<<<grid, 128, kP15kFlashOptSmemBytes, stream>>>(
-        Q_local, kv_win_cur, win_ring, batch_win_prev,
-        comp_kv_fp4_pool, page_tables, comp_topk, comp_topk_n,
-        slot_ids, positions, attn_sink, sink_dtype, freqs32,
-        O_local, O_fp8_out, O_sc_out, softmax_scale,
-        M, H_local, head_base_global, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
-        inline_win_p0, comp_topk_phys);
+    const int windows = ds41::tp::num_head16_windows(H_local); // 1, or 2 for 24 local heads
+    if (windows == 0) return cudaErrorInvalidValue;
+    for (int i = 0; i < windows; ++i) {
+        const ds41::tp::HeadWindow w = ds41::tp::head16_window(H_local, i);
+        const size_t d0 = static_cast<size_t>(w.first) * ds41::kHeadDim;
+        rt_p15k_csa2_flash_attn_opt_kernel<<<dim3(w.tiles, M), 128, kP15kFlashOptSmemBytes, stream>>>(
+            Q_local + d0, kv_win_cur, win_ring, batch_win_prev,
+            comp_kv_fp4_pool, page_tables, comp_topk, comp_topk_n,
+            slot_ids, positions, attn_sink, sink_dtype, freqs32,
+            O_local ? O_local + d0 : nullptr,
+            O_fp8_out ? O_fp8_out + d0 : nullptr,
+            O_sc_out ? O_sc_out + d0 / 32 : nullptr, softmax_scale,
+            M, H_local, head_base_global + w.first, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
+            inline_win_p0, comp_topk_phys);
+    }
     return cudaPeekAtLastError();
 }
 

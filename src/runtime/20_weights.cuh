@@ -7,6 +7,19 @@
 // Ds41ModelWeights Implementation
 // ============================================================================
 
+// Works for LayerWeights and DsparkLayerWeights, which name these tensors alike.
+template <class LayerT>
+static ds41::tp::LayerShardDims layer_shard_dims(const LayerT& lw) noexcept {
+    ds41::tp::LayerShardDims d{};
+    d.wq_b_rows    = lw.wq_b.rows;
+    d.wo_a_rows    = lw.wo_a.rows;
+    d.wo_b_cols    = lw.wo_b.cols;
+    d.sink_elems   = static_cast<int64_t>(lw.attn_sink.rows) * lw.attn_sink.cols;
+    d.shared_inter = lw.shared_w1.rows;
+    d.expert_inter = lw.experts.inter_per_rank;
+    return d;
+}
+
 Ds41ModelWeights::~Ds41ModelWeights() {
     release();
 }
@@ -74,6 +87,11 @@ bool Ds41ModelWeights::load_cert_int8_head(const std::string& path, std::string*
     if (head_w_.valid() && (static_cast<int>(hdr.vocab_local) != head_w_.rows ||
                             static_cast<int>(hdr.vocab_offset) != head_vocab_offset_)) {
         if (err_out) *err_out = "DS41CI8H shard dims do not match bound head.weight";
+        return false;
+    }
+    if (const char* why = ds41::tp::check_cert_header(hdr.vocab_total, hdr.vocab_local, hdr.vocab_offset,
+                                                      hdr.rank, hdr.world_size, rank_, world_size_)) {
+        if (err_out) *err_out = std::string("DS41CI8H ") + why + ": " + path;
         return false;
     }
 
@@ -329,8 +347,10 @@ bool Ds41ModelWeights::load_dspark_svd_head(const std::string& path, std::string
     }
     const int V_local = head_w_.valid()
         ? head_w_.rows
-        : static_cast<int>(hdr.vocab_size / std::max<uint32_t>(1u, hdr.world_size));
-    const int vocab_off = head_w_.valid() ? head_vocab_offset_ : (rank_ * V_local);
+        : static_cast<int>(ds41::tp::vocab_range(rank_, world_size_).size());
+    const int vocab_off = head_w_.valid()
+        ? head_vocab_offset_
+        : static_cast<int>(ds41::tp::vocab_range(rank_, world_size_).first);
     if (!dspark_svd::validate_svd256_header(hdr, kHiddenSize, vocab_off, V_local, fsize)) {
         if (err_out) *err_out = "Invalid DS41SVD2 header or shard dims in " + path;
         return false;
@@ -908,6 +928,11 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
+        if (const char* why = ds41::tp::check_layer_shards(layer_shard_dims(dw), rank_, world_size_)) {
+            if (err_out) *err_out = p + why;
+            dspark_ = Ds41DsparkWeights{};
+            return false;
+        }
         dw.bound = true;
         dspark_.num_routed_experts = e_mtp;
         ++bound_m;
@@ -947,7 +972,7 @@ bool Ds41ModelWeights::bind_from_pack(
     std::string* err_out
 ) {
     release();
-    if (world_size <= 0 || rank < 0 || rank >= world_size || (kNumHeads % world_size) != 0 || (kOGroups % world_size) != 0) {
+    if (!ds41::tp::valid_rank(rank, world_size)) {
         if (err_out) *err_out = "Invalid TP rank/world_size configuration";
         return false;
     }
@@ -987,7 +1012,14 @@ bool Ds41ModelWeights::bind_from_pack(
     if (!bind_dense(loader, "head.weight", head_w_, require_all_40, err_out)) return false;
 
     if (head_w_.valid()) {
-        head_vocab_offset_ = (head_w_.rows < kVocabSize) ? (rank_ * head_w_.rows) : 0;
+        head_vocab_offset_ = ds41::tp::head_vocab_offset(head_w_.rows, rank_, world_size_);
+        if (head_vocab_offset_ < 0) {
+            if (err_out) {
+                *err_out = "head.weight has " + std::to_string(head_w_.rows) + " rows, which is not the vocabulary slice of rank " +
+                           std::to_string(rank_) + " at world_size " + std::to_string(world_size_);
+            }
+            return false;
+        }
     }
 
     num_bound_layers_ = 0;
@@ -1101,6 +1133,10 @@ bool Ds41ModelWeights::bind_from_pack(
             }
         }
         if (!bind_layer_experts(loader, L, lw.experts, err_out)) return false;
+        if (const char* why = ds41::tp::check_layer_shards(layer_shard_dims(lw), rank_, world_size_)) {
+            if (err_out) *err_out = p + why;
+            return false;
+        }
 
         // 4. Optional Engram projections (L in {1, 14})
         if (is_engram_layer(L)) {

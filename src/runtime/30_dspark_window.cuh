@@ -1056,9 +1056,10 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
     const DsparkLayerWeights& lw = weights_->dspark().layers[mtp_idx];
     const int W = weights_->world_size();
     const int R = weights_->rank();
-    const int H_local = kNumHeads / W;
-    const int o_groups_local = kOGroups / W;
-    const int o_mid_local_dim = o_groups_local * kOLoraRank;
+    const auto tp_shard = ds41::tp::attn_shard(R, W);
+    const int H_local = tp_shard.heads;
+    const int o_groups_local = tp_shard.groups;
+    const int o_mid_local_dim = tp_shard.o_mid;
     const int M_d = B * blk;
     // Official DSparkAttention uses standard RoPE (theta=10000, NO YaRN) = d_rope_freqs_[0..31]!
     const float* freqs32 = d_rope_freqs_;
@@ -1100,7 +1101,7 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
     // 2. Fused q_norm + MXFP8 quant -> wq_b -> RoPE(draft_pos)
     rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M_d, 256, 0, stream_>>>(
         d_qr_, lw.q_norm.data, lw.q_norm.dtype, d_act_fp8_, d_act_scale_, M_d, kQLoraRank, kRmsNormEps);
-    const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+    const int wqb_row_off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
     launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wq_b, d_q_local_, true,
                                M_d, H_local * kHeadDim, kQLoraRank, wqb_row_off, 0, stream_);
     rt_rope_tail64_bf16_kernel<<<dim3(H_local, M_d), 32, 0, stream_>>>(
@@ -1112,7 +1113,7 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
         d_positions_, freqs32, nullptr, nullptr, M_d, kRmsNormEps);
 
     // 4. Bidirectional Attention over `[window_kv_cache(<=128), draft_kv(blk)]` + `attn_sink`
-    const int head_base = lw.attn_sharded_in_pack ? 0 : (R * H_local);
+    const int head_base = tp_shard.head_off(lw.attn_sharded_in_pack);
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
     const int h_warps = (M_d <= 8) ? 1 : ((M_d <= 16) ? 2 : 4);
     rt_dspark_bidir_attn_kernel<<<dim3((H_local + h_warps - 1) / h_warps, M_d), dim3(32, h_warps), 0, stream_>>>(
@@ -1131,7 +1132,7 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
         const int o_flat_k = o_groups_local * 4096;
         launch_act_quant_mxfp8(d_o_local_, d_act_fp8_, d_act_scale_, M_d, o_flat_k, stream_);
 
-        const int group_base = lw.attn_sharded_in_pack ? 0 : (R * o_groups_local);
+        const int group_base = tp_shard.group_off(lw.attn_sharded_in_pack);
         launch_linear_fp8_prequant(
             d_act_fp8_, d_act_scale_, lw.wo_a, d_o_mid_local_, true,
             M_d, kOLoraRank, 4096,
@@ -1141,7 +1142,7 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
             /*c_row_stride=*/o_mid_local_dim, /*c_group_off=*/kOLoraRank,
             /*w_group_row_stride=*/kOLoraRank);
 
-        const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
+        const int wob_col_off = tp_shard.wo_b_col_off(lw.wo_b.cols);
         launch_linear_fp8(d_o_mid_local_, d_act_fp8_, d_act_scale_, lw.wo_b, d_attn_out, false,
                           M_d, kHiddenSize, o_mid_local_dim, 0, wob_col_off, stream_);
     }

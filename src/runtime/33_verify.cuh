@@ -1108,7 +1108,7 @@ bool Ds41Tp4Runtime::extract_local_top32_logits(
     if (!initialized_ || !weights_ || row_idx < 0) return false;
     const int V_local = weights_->head_weight().valid()
         ? weights_->head_weight().rows
-        : (kVocabSize / std::max(1, weights_->world_size()));
+        : static_cast<int>(ds41::tp::vocab_range(weights_->rank(), std::max(1, weights_->world_size())).size());
     const int vocab_off = weights_->head_vocab_offset();
     const float* d_src = from_draft ? d_draft_logits_local_ : d_logits_local_;
     const int row_cap  = from_draft ? bv_draft_rows_cap_    : logits_buf_rows_;
@@ -1155,7 +1155,7 @@ bool Ds41Tp4Runtime::extract_global_top32_lse_distributed(
     const int W = std::max(1, weights_->world_size());
     const int V_local = weights_->head_weight().valid()
         ? weights_->head_weight().rows
-        : (kVocabSize / W);
+        : static_cast<int>(ds41::tp::vocab_range(weights_->rank(), W).size());
     const int vocab_off = weights_->head_vocab_offset();
     if (!d_draft_logits_local_ || !d_logits_local_ || V_local <= 0) {
         if (err_out) *err_out = "extract_global_top32_lse_distributed: logit buffers unavailable";

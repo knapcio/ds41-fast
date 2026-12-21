@@ -98,6 +98,64 @@ DS41_TP_HD constexpr int max_heads(int world) noexcept {
     return static_cast<int>(head_range(0, world).size());
 }
 
+// Everything the attention call sites need, as ints. `*_first` are global offsets into the
+// replicated (full) tensors. A pack that already stores only the rank's heads uses offset 0,
+// see the *_off() helpers.
+struct AttnShard {
+    int heads       = 0; // 24 / 24 / 16 at world_size 3
+    int head_first  = 0;
+    int groups      = 0; // 3 / 3 / 2
+    int group_first = 0;
+    int o_mid       = 0; // rows of wo_a and columns of wo_b: 3072 / 3072 / 2048
+    int o_mid_first = 0;
+    int q_rows      = 0; // rows of wq_b: 12288 / 12288 / 8192
+    int q_first     = 0;
+
+    DS41_TP_HD constexpr int wq_b_off(bool sharded_in_pack) const noexcept { return sharded_in_pack ? 0 : q_first; }
+    DS41_TP_HD constexpr int head_off(bool sharded_in_pack) const noexcept { return sharded_in_pack ? 0 : head_first; }
+    DS41_TP_HD constexpr int group_off(bool sharded_in_pack) const noexcept { return sharded_in_pack ? 0 : group_first; }
+    DS41_TP_HD constexpr int wo_a_off(bool sharded_in_pack) const noexcept { return sharded_in_pack ? 0 : o_mid_first; }
+    // `wo_b` is column-sharded and its layout is recognised by the column count.
+    DS41_TP_HD constexpr int wo_b_col_off(int wo_b_cols) const noexcept { return wo_b_cols == o_mid ? 0 : o_mid_first; }
+};
+DS41_TP_HD constexpr AttnShard attn_shard(int rank, int world) noexcept {
+    const Range h = head_range(rank, world);
+    const Range g = group_range(rank, world);
+    const Range o = o_mid_range(rank, world);
+    const Range q = wq_b_rows(rank, world);
+    AttnShard s{};
+    s.heads       = static_cast<int>(h.size());
+    s.head_first  = static_cast<int>(h.first);
+    s.groups      = static_cast<int>(g.size());
+    s.group_first = static_cast<int>(g.first);
+    s.o_mid       = static_cast<int>(o.size());
+    s.o_mid_first = static_cast<int>(o.first);
+    s.q_rows      = static_cast<int>(q.size());
+    s.q_first     = static_cast<int>(q.first);
+    return s;
+}
+// Buffer sizes use the widest rank (rank 0) on every rank, so all ranks report the same
+// scratch footprint and the KV/admission agreement at startup cannot diverge.
+DS41_TP_HD constexpr AttnShard max_attn_shard(int world) noexcept { return attn_shard(0, world); }
+
+// Kernels that own 16 heads per CTA tile 16, 32 or 64 local heads exactly. 24 heads take two
+// launches, [0, 16) and [8, 24): heads 8..15 are computed twice with identical results, and no
+// CTA reads or writes past the last head.
+struct HeadWindow {
+    int first = 0;
+    int tiles = 0; // 16-head CTAs per row
+};
+DS41_TP_HD constexpr int num_head16_windows(int heads) noexcept {
+    return heads < 16 ? 0 : ((heads & 15) == 0 ? 1 : 2);
+}
+DS41_TP_HD constexpr HeadWindow head16_window(int heads, int i) noexcept {
+    HeadWindow w{};
+    if (i < 0 || i >= num_head16_windows(heads)) return w;
+    w.first = i == 0 ? 0 : heads - 16;
+    w.tiles = i == 0 ? heads / 16 : 1;
+    return w;
+}
+
 // --- MoE, vocabulary, replicated projections computed in shards --------------
 DS41_TP_HD constexpr Range moe_inter_range(int rank, int world) noexcept {
     return split_blocks(kMoeInterSize, kScaleBlock, rank, world);
@@ -172,11 +230,17 @@ DS41_TP_HD constexpr float canonical_sum(float r0, float r1, float r2, float r3,
 }
 
 // --- Engine readiness --------------------------------------------------------
-// The CUDA runtime still hard-codes TP4 geometry in its attention, MoE and
-// sequence-parallel kernels. Until those are ported and verified on three nodes the
-// engine refuses world_size 3 instead of starting with wrong offsets.
-constexpr bool runtime_supports_world(int world) noexcept {
-    return world == 1 || world == 2 || world == 4;
+// world_size 3 runs on the generic (non sequence-parallel) route with uneven shards. It has
+// not been verified on three nodes yet, so the engine refuses it unless the operator opts in
+// with DS41_ENABLE_TP3=1 on every rank.
+inline constexpr const char* kEnableTp3Env = "DS41_ENABLE_TP3";
+
+// Only the exact value "1" opts in. Anything else, including unset, keeps the refusal.
+constexpr bool parse_enable_tp3(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+constexpr bool runtime_supports_world(int world, bool tp3_opt_in = false) noexcept {
+    return world == 1 || world == 2 || world == 4 || (world == 3 && tp3_opt_in);
 }
 
 // --- Weight bytes per rank ---------------------------------------------------
@@ -245,6 +309,8 @@ constexpr bool tp4_matches_legacy() noexcept {
 static_assert(detail::tp4_matches_legacy(), "TP4 geometry must stay rank * (dim / 4)");
 static_assert(max_heads(4) == kHeadsPerRank);
 static_assert(head_range(0, 3).size() == 24 && head_range(1, 3).size() == 24 && head_range(2, 3).size() == 16);
+static_assert(attn_shard(2, 3).head_first == 48 && attn_shard(2, 3).group_first == 6 &&
+              attn_shard(2, 3).o_mid_first == 6144 && attn_shard(2, 3).q_first == 24576);
 static_assert(kMoeInterSize % 3 == 0 && (kMoeInterSize / 3) % kScaleBlock == 0);
 
 } // namespace ds41::tp

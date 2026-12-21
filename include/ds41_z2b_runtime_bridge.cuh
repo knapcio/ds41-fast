@@ -49,6 +49,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_tp_layout.hpp"
 #include "ds41_z2b_mxfp8.hpp"
 
 #include <cstdint>
@@ -682,10 +683,9 @@ struct RuntimeBridge {
         const int W       = std::max(1, weights.world_size());
         const int start_l = std::max(0, cfg.start_layer);
         const int end_l   = std::max(start_l, cfg.end_layer);
-        const int H_local = ds41::kNumHeads / W;
-        const int wqb_n   = H_local * ds41::kHeadDim;
-        const int o_grp_l = ds41::kOGroups / W;
-        const int woa_n   = o_grp_l * ds41::kOLoraRank;
+        const auto shard  = ds41::tp::attn_shard(R, W);
+        const int wqb_n   = shard.q_rows;
+        const int woa_n   = shard.o_mid;
 
         std::vector<InitSource> sources;
         sources.reserve(static_cast<size_t>(end_l - start_l) * 5u);
@@ -696,7 +696,7 @@ struct RuntimeBridge {
 
             // 1. wo_b: [H, o_mid_local_dim] slice (M = 1..48)
             if (lw.wo_b.valid() && lw.wo_b.rows == H && o_mid_local_dim > 0) {
-                const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
+                const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : shard.o_mid_first;
                 if (wob_col_off >= 0 && wob_col_off + o_mid_local_dim <= lw.wo_b.cols) {
                     InitSource s{};
                     s.layer_id = L;
@@ -715,7 +715,7 @@ struct RuntimeBridge {
             // 2. wq_b: [H_local * 512, 1280] slice (Pass 15S ALL_DENSE, M = 1..48)
             if (projection_enabled(Z2bMatrixKind::WqB, zcfg.all_dense, zcfg.selective) &&
                 lw.wq_b.valid() && lw.wq_b.cols == q_lora_rank && wqb_n > 0) {
-                const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * wqb_n);
+                const int wqb_row_off = shard.wq_b_off(lw.attn_sharded_in_pack);
                 if (wqb_row_off >= 0 && wqb_row_off + wqb_n <= lw.wq_b.rows) {
                     InitSource s{};
                     s.layer_id = L;
@@ -735,7 +735,7 @@ struct RuntimeBridge {
             if (projection_enabled(Z2bMatrixKind::WoA, zcfg.all_dense, zcfg.selective) &&
                 lw.wo_a.valid() && lw.wo_a.cols == 4096 && woa_n > 0 &&
                 static_cast<uint32_t>(woa_n) <= kWoaScratchMaxN) {
-                const int woa_row_off = lw.attn_sharded_in_pack ? 0 : (R * woa_n);
+                const int woa_row_off = shard.wo_a_off(lw.attn_sharded_in_pack);
                 if (woa_row_off >= 0 && woa_row_off + woa_n <= lw.wo_a.rows) {
                     InitSource s{};
                     s.layer_id = L;
@@ -980,17 +980,16 @@ struct RuntimeBridge {
         const auto& dsp   = weights.dspark();
         const int R       = weights.rank();
         const int W       = std::max(1, weights.world_size());
-        const int H_local = ds41::kNumHeads / W;
-        const int wqb_n   = H_local * ds41::kHeadDim;
-        const int o_grp_l = ds41::kOGroups / W;
-        const int woa_n   = o_grp_l * ds41::kOLoraRank;
+        const auto shard  = ds41::tp::attn_shard(R, W);
+        const int wqb_n   = shard.q_rows;
+        const int woa_n   = shard.o_mid;
 
         std::vector<InitSource> sources;
         sources.reserve(static_cast<size_t>(dsp.num_layers) * 4u);
         for (int m = 0; m < dsp.num_layers; ++m) {
             const auto& lw = dsp.layers[static_cast<size_t>(m)];
             if (lw.wq_b.valid() && lw.wq_b.cols == q_lora_rank && wqb_n > 0) {
-                const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * wqb_n);
+                const int wqb_row_off = shard.wq_b_off(lw.attn_sharded_in_pack);
                 if (wqb_row_off >= 0 && wqb_row_off + wqb_n <= lw.wq_b.rows) {
                     InitSource s{};
                     s.layer_id = m; s.kind = Z2bMatrixKind::WqB;
@@ -1003,7 +1002,7 @@ struct RuntimeBridge {
             }
             if (lw.wo_a.valid() && lw.wo_a.cols == 4096 && woa_n > 0 &&
                 static_cast<uint32_t>(woa_n) <= kWoaScratchMaxN) {
-                const int woa_row_off = lw.attn_sharded_in_pack ? 0 : (R * woa_n);
+                const int woa_row_off = shard.wo_a_off(lw.attn_sharded_in_pack);
                 if (woa_row_off >= 0 && woa_row_off + woa_n <= lw.wo_a.rows) {
                     InitSource s{};
                     s.layer_id = m; s.kind = Z2bMatrixKind::WoA;
@@ -1014,7 +1013,7 @@ struct RuntimeBridge {
                 }
             }
             if (lw.wo_b.valid() && lw.wo_b.rows == H && o_mid_local_dim > 0) {
-                const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
+                const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : shard.o_mid_first;
                 if (wob_col_off >= 0 && wob_col_off + o_mid_local_dim <= lw.wo_b.cols) {
                     InitSource s{};
                     s.layer_id = m; s.kind = Z2bMatrixKind::WoB;

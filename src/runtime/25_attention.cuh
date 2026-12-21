@@ -26,7 +26,8 @@ bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int
     if (!l2pf_windows::ag_wqb(M) || !env_ring_wait_l2pf()) return false;
     const int W = weights_->world_size();
     const int R = weights_->rank();
-    const int H_local = kNumHeads / W;
+    const auto tp_shard = ds41::tp::attn_shard(R, W);
+    const int H_local = tp_shard.heads;
     const bool use_shard_qkv =
         d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_qkv(
@@ -54,7 +55,7 @@ bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int
         static_cast<bool>(comm_.direct_mr_wait_allgather_bf16) &&
         (elems_per_rank * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes);
     if (!use_direct_mr_qkv || !p12_qkv_post_norms_ok) return false;
-    const int wqb_off_pf = lw.attn_sharded_in_pack ? 0 : R * H_local * kHeadDim;
+    const int wqb_off_pf = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
     const void* zp = nullptr;
     size_t      zb = 0u;
     if (z2b_bridge_ && z2b_bridge_->wq_b_prefetch_span(
@@ -94,9 +95,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     const LayerWeights& lw = weights_->layer(layer_id);
     const int W = weights_->world_size();
     const int R = weights_->rank();
-    const int H_local = kNumHeads / W;
-    const int o_groups_local = kOGroups / W;
-    const int o_mid_local_dim = o_groups_local * kOLoraRank;
+    const auto tp_shard = ds41::tp::attn_shard(R, W); // uneven at world_size 3
+    const int H_local = tp_shard.heads;
+    const int o_groups_local = tp_shard.groups;
+    const int o_mid_local_dim = tp_shard.o_mid;
     const int ratio = compress_ratio_for_layer(layer_id);
     const int src_idx = kv_source_index_for_layer(layer_id);
     const float* freqs32 = d_rope_freqs_ + ((ratio > 0) ? 32 : 0);
@@ -601,7 +603,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
 
             const int wqb_m = sp_cyclic4 ? M_q : M;
             const int32_t* wqb_pos = sp_cyclic4 ? d_pos_q : d_positions_;
-            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_row_off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
             const bool p13d_wqb_sp_ok =
                 use_p13d_gemm(wqb_m, M) &&
                 (((H_local * kHeadDim) & 127) == 0) && ((kQLoraRank & 63) == 0) && (kHeadDim == 512) &&
@@ -765,7 +767,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     size_t      ag_pf_bytes = 0u;
                     const bool ag_wqb_pf = l2pf_windows::ag_wqb(M) && env_ring_wait_l2pf();
                     if (ag_wqb_pf) {
-                        const int wqb_off_pf = lw.attn_sharded_in_pack ? 0 : R * H_local * kHeadDim;
+                        const int wqb_off_pf = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
                         const void* zp = nullptr;
                         size_t      zb = 0u;
                         if (z2b_bridge_ && z2b_bridge_->wq_b_prefetch_span(
@@ -785,7 +787,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (!ag_wqb_pf && p38a::split_prefetch(M) && z2b_bridge_ && env_ring_wait_l2pf()) {
                         const void* ptr = nullptr;
                         size_t bytes = 0;
-                        const int off = lw.attn_sharded_in_pack ? 0 : R * H_local * kHeadDim;
+                        const int off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
                         if (z2b_bridge_->wq_b_prefetch_span(layer_id, M, H_local * kHeadDim,
                                                           kQLoraRank, off, ptr, bytes)) {
                             auto plan = p20bd::plan_attn_window_l2pf_spans(
@@ -889,7 +891,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     d_stage_stamps_ + p38a::offset(layer_id, p38a::QReady),
                     static_cast<const comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state));
             } else mark(p38a::QNorm);
-            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_row_off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
             const bool p12_wqb_ok =
                 env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= 128) &&
                 (((H_local * kHeadDim) & 31) == 0) && (lw.wq_b.cols == kQLoraRank) &&
@@ -975,7 +977,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     d_qr_, lw.q_norm.data, lw.q_norm.dtype, d_act_fp8_, d_act_scale_, M, kQLoraRank, kRmsNormEps);
             }
             mark(p38a::QNorm);
-            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_row_off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
             const bool p12_wqb_ok =
                 env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= 128) &&
                 (((H_local * kHeadDim) & 31) == 0) && (lw.wq_b.cols == kQLoraRank) &&
@@ -1065,7 +1067,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         // Fused q_norm + block-32 MXFP8 quant on d_qr_ (reused by wq_b & idx_wq_b; 1 launch instead of 2!)
         rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M_q, 256, 0, stream_>>>(
             d_qr_, lw.q_norm.data, lw.q_norm.dtype, d_act_fp8_, d_act_scale_, M_q, kQLoraRank, kRmsNormEps);
-        const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+        const int wqb_row_off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
         const bool p13d_wqb_ok =
             use_p13d_gemm(M_q, M) &&
             (((H_local * kHeadDim) & 127) == 0) && ((kQLoraRank & 63) == 0) && (kHeadDim == 512) &&
@@ -1932,7 +1934,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     // 4. Exact Sparse Blackwell TC FlashAttention over SWA-128 + CSA2 Top-512 + Learned attn_sink
     const bool ring_wait_l2pf_active = env_ring_wait_l2pf() && static_cast<bool>(comm_.set_next_l2_prefetch);
     prof_start();
-    const int head_base = lw.attn_sharded_in_pack ? 0 : (R * H_local);
+    const int head_base = tp_shard.head_off(lw.attn_sharded_in_pack);
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
     bool o_act_fp8_fused = false;
     bool ring_committed_in_attn = false;
@@ -1950,10 +1952,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         (M >= 1 && M <= kDecodeGraphMaxM) && (M_q >= 1 && M_q <= kDecodeGraphMaxM);
     const bool use_lctx_flash_decode =
         (lctx_flash_binv || lctx_flash_fast) &&
-        ((H_local & 15) == 0) && env_longctx_opt() &&
+        ((H_local & 7) == 0) && env_longctx_opt() &&
         (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0);
     const bool use_cqsp_v2 =
-        (!use_lctx_flash_decode) && ((H_local & 15) == 0) &&
+        (!use_lctx_flash_decode) && (ds41::tp::num_head16_windows(H_local) > 0) &&
         (M_q >= 24 || force_prefill_kernels ||
          (env_batch_invariant_exact() > 0 && (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0)));
 
@@ -1971,8 +1973,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         M_q, ds41::p20bd::env_attn_l2pf_max_m(),
         (s_aux_ != nullptr && ev_l2pf_trigger_ != nullptr), attn_l2pf_cap);
     if (run_attn_window_l2pf) {
-        const int group_base_pf  = lw.attn_sharded_in_pack ? 0 : (R * o_groups_local);
-        const int wob_col_off_pf = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
+        const int group_base_pf  = tp_shard.group_off(lw.attn_sharded_in_pack);
+        const int wob_col_off_pf = tp_shard.wo_b_col_off(lw.wo_b.cols);
         const void* woa_pf_ptr   = nullptr;
         size_t      woa_pf_bytes = 0u;
         bool        woa_is_z2b   = false;
@@ -2211,17 +2213,21 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             }
         } else {
             // CQSP-64 v2 Register-Score K_TILE=32 4-Warp TRUE 2-CTA/SM (50,176 B = 49 KiB exact) + Exact 288B FP4 CSA2 KV!
-            rt_csa2_swa_flash_attn_cqsp_v2_kernel<<<dim3(H_local / 16, M_q), 128, 50176, stream_>>>(
-                d_q_local_, d_kv_win_cur_, kv_pool_.d_win_ring(), d_win_prev_q,
-                kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_page_tables(),
-                d_topk_q, d_topk_n_q,
-                d_slot_q, d_pos_q,
-                lw.attn_sink.data, lw.attn_sink.dtype,
-                freqs32,
-                /*O_local=*/nullptr, d_act_fp8_, d_act_scale_,
-                attn_scale,
-                M_q, H_local, head_base, layer_id, kv_pool_.num_layers(), src_idx, ratio,
-                kv_pool_.max_pages_per_slot(), eff_inline_win_p0, kv_pool_.d_slot_swa_src());
+            for (int i = 0; i < ds41::tp::num_head16_windows(H_local); ++i) {
+                const auto hw = ds41::tp::head16_window(H_local, i);
+                const size_t d0 = static_cast<size_t>(hw.first) * kHeadDim;
+                rt_csa2_swa_flash_attn_cqsp_v2_kernel<<<dim3(hw.tiles, M_q), 128, 50176, stream_>>>(
+                    d_q_local_ + d0, d_kv_win_cur_, kv_pool_.d_win_ring(), d_win_prev_q,
+                    kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_page_tables(),
+                    d_topk_q, d_topk_n_q,
+                    d_slot_q, d_pos_q,
+                    lw.attn_sink.data, lw.attn_sink.dtype,
+                    freqs32,
+                    /*O_local=*/nullptr, d_act_fp8_ + d0, d_act_scale_ + d0 / 32,
+                    attn_scale,
+                    M_q, H_local, head_base + hw.first, layer_id, kv_pool_.num_layers(), src_idx, ratio,
+                    kv_pool_.max_pages_per_slot(), eff_inline_win_p0, kv_pool_.d_slot_swa_src());
+            }
         }
         o_act_fp8_fused = true;
     } else if ((H_local & 15) == 0) {
@@ -2394,8 +2400,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             launch_act_quant_mxfp8(d_o_local_, d_act_fp8_, d_act_scale_, M_q, o_flat_k, stream_);
         }
 
-        const int group_base = lw.attn_sharded_in_pack ? 0 : (R * o_groups_local);
-        const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
+        const int group_base = tp_shard.group_off(lw.attn_sharded_in_pack);
+        const int wob_col_off = tp_shard.wo_b_col_off(lw.wo_b.cols);
         const bool fuse_woa_quant = ((M_q > 128) || force_prefill_kernels ||
                                      (!force_prefill_kernels && M_q >= 1 && M_q <= 128 && env_tc_decode_gemv())) &&
                                     ((kOLoraRank & 31) == 0) && ((o_mid_local_dim & 31) == 0) &&
