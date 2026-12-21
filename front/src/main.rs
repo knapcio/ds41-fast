@@ -4536,6 +4536,30 @@ fn format_anthropic_message_response_with_stop(
     }
 }
 
+/// Where an Anthropic request put `cache_control: {"type":"ephemeral"}` markers. For the profile log
+/// only: the engine finds shared prefixes by comparing tokens, and the prompt never depends on them.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct CacheBreakpoints {
+    tools: usize,
+    system: usize,
+    messages: usize,
+}
+
+fn anthropic_cache_breakpoints(root: &JsonVal) -> CacheBreakpoints {
+    fn marked(blocks: Option<&JsonVal>) -> usize {
+        let Some(JsonVal::Arr(blocks)) = blocks else { return 0 };
+        let ephemeral = |b: &&JsonVal| {
+            b.get("cache_control").and_then(|c| c.get("type")).and_then(JsonVal::as_str) == Some("ephemeral")
+        };
+        blocks.iter().filter(ephemeral).count()
+    }
+    let messages = match root.get("messages") {
+        Some(JsonVal::Arr(msgs)) => msgs.iter().map(|m| marked(m.get("content"))).sum(),
+        _ => 0,
+    };
+    CacheBreakpoints { tools: marked(root.get("tools")), system: marked(root.get("system")), messages }
+}
+
 fn anthropic_thinking_config(root: &JsonVal) -> (bool, u32) {
     let thinking_on = thinking_allowed(root) && matches!(
         root.get("thinking")
@@ -5818,6 +5842,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             return;
         }
     };
+    let cache_breakpoints = trace_start.map(|_| anthropic_cache_breakpoints(&root));
     drop(root);
     let encoded = match encoding1214::encode_normalized(&msgs, thinking_on, effort) {
         Ok(e) => e,
@@ -6117,10 +6142,11 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             {
                 let sent = Instant::now();
                 let ms = |t: Instant, from: Instant| t.duration_since(from).as_secs_f64() * 1e3;
+                let marks = cache_breakpoints.unwrap_or_default();
                 eprintln!(
-                    "[ds41_prof] Anthropic SSE req={req_id} prompt={} parse_ms={:.3} tokenize_ms={:.3} submit_to_step_ms={:.3} step_to_text_ms={:.3} total_ms={:.3} steps={progress_steps}",
+                    "[ds41_prof] Anthropic SSE req={req_id} prompt={} parse_ms={:.3} tokenize_ms={:.3} submit_to_step_ms={:.3} step_to_text_ms={:.3} total_ms={:.3} steps={progress_steps} cache_control=tools:{},system:{},messages:{}",
                     prompt_len, ms(enc, start), ms(submit, enc), ms(step, submit),
-                    ms(sent, step), ms(sent, start)
+                    ms(sent, step), ms(sent, start), marks.tools, marks.system, marks.messages
                 );
             }
         }
@@ -8190,6 +8216,33 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let tok = default_fallback_tokenizer();
         let response = handle_anthropic_count_tokens(tok, body, false);
         assert!(response.ends_with(&format!(r#"{{"input_tokens":{}}}"#, tok.encode_prompt(&p).len())));
+    }
+
+    #[test]
+    fn anthropic_cache_control_is_counted_and_never_reaches_the_prompt() {
+        let mark = r#","cache_control":{"type":"ephemeral","ttl":"1h"}"#;
+        let body = r#"{"thinking":{"type":"enabled"},
+            "system":[{"type":"text","text":"Rules"},{"type":"text","text":"Repo"@}],
+            "tools":[{"name":"a","input_schema":{"type":"object"}},{"name":"b","input_schema":{"type":"object"}@}],
+            "messages":[{"role":"user","content":"plain"},
+                {"role":"assistant","content":[{"type":"text","text":"Yes"}]},
+                {"role":"user","content":[{"type":"text","text":"One"@},{"type":"text","text":"Two"@}]}]}"#;
+        let marked = parse_json(&body.replace('@', mark)).unwrap();
+        let plain = parse_json(&body.replace('@', "")).unwrap();
+        assert_eq!(anthropic_cache_breakpoints(&marked), CacheBreakpoints { tools: 1, system: 1, messages: 2 });
+        assert_eq!(anthropic_cache_breakpoints(&plain), CacheBreakpoints::default());
+        let encode = |root: &JsonVal| {
+            let (thinking, effort) = anthropic_thinking_config(root);
+            encode_messages_1214(&parse_chat_messages(root).unwrap(), thinking, effort).unwrap()
+        };
+        let (with, without) = (encode(&marked), encode(&plain));
+        assert_eq!(with.text, without.text);
+        assert_eq!(with.segments(), without.segments());
+        // Other shapes are no markers, and never an error.
+        for odd in [r#"{}"#, r#"{"system":"x","tools":null,"messages":"y"}"#,
+                    r#"{"system":[{"cache_control":null},{"cache_control":{"type":"other"}},7]}"#] {
+            assert_eq!(anthropic_cache_breakpoints(&parse_json(odd).unwrap()), CacheBreakpoints::default());
+        }
     }
 
     #[test]

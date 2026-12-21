@@ -336,7 +336,8 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding. The official format also takes `response_format` as a field of a system message, which is supported |
 | Anthropic `input_schema` tools | Written as an OpenAI function: `name`, `description`, `parameters`. Other tool fields are dropped |
 | Anthropic text after a `tool_use` block | All text first, then the calls |
-| Anthropic `redacted_thinking`, `is_error`, `cache_control` | Dropped |
+| Anthropic `redacted_thinking`, `is_error` | Dropped |
+| Anthropic `cache_control` | Not part of the prompt, and not needed: shared prefixes are found by comparing tokens. With `DS41_PROFILE_STEP=1` the `[ds41_prof] Anthropic SSE` line counts the markers (`cache_control=tools:1,system:1,messages:2`) |
 | Several `thinking` blocks in one message | Joined with a blank line |
 | Image in a system or assistant message | HTTP 400 |
 | Image placeholder text typed by a user | Encoded as ordinary text. The official encoder refuses it |
