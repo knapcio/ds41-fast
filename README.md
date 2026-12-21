@@ -4,7 +4,7 @@
 
 There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs.
 
-Version **v0.10.1** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.11.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## ✨ What you get
 
@@ -17,7 +17,7 @@ Version **v0.10.1** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 - **Native Vision:** PNG and JPEG input on by default (zero-copy weights from `rank0.ds41`, 0-ULP match on text-only requests; pass `--no-vision`, or `DS41_VISION=0` in `cluster.conf`, to disable)
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
 
-Every feature above is on by default in the cluster launcher, including the fast decode/prefill kernels, elastic VMM KV (`+18 GiB` free RAM/node), unified concurrent decode (`C=2..64`), adaptive prefill slicing, prefix caching and Native Vision. There is nothing to tune first. The benchmark figures use the optional CUDA 13.5.79 build; see [Performance](#-performance).
+Every feature above is on by default in the C++/CUDA engine, Rust server, and cluster launcher, including lossless `C=1` adaptive draft depth (`K=5..7`) + zero-allocation Prompt Lookup Decoding (`PLD`), target LM head PDL, batched speculative KV snapshots, elastic VMM KV (`+18 GiB` free RAM/node), unified concurrent decode (`C=2..64`), adaptive prefill slicing, prefix caching, and Native Vision. There is nothing to tune first. **Use the CUDA 13.5.79 build (`cuda135.so`, recommended)** for full GB10 speed — the CUDA 13.0 compatibility build (`cuda130.so`) runs slower on prefill and decode; see [Performance](#-performance).
 
 | Optional | How | What it does |
 | :--- | :--- | :--- |
