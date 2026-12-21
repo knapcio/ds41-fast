@@ -345,10 +345,28 @@ bool Ds41Tp4Runtime::init(
         }
     }
 
+    // Opt-in DS41_DECODE_BLOCKING_SYNC=1 (default 0): use cudaEventBlockingSync on long
+    // decode/draft host output completion events for CPU-power A/B without altering default behavior.
+    decode_blocking_sync_ = ds41::sync_opt::env_decode_blocking_sync();
+    if (decode_blocking_sync_) {
+        if (!check_cuda(cudaEventCreateWithFlags(
+                            &ev_decode_out_blocking_,
+                            ds41::sync_opt::decode_output_event_flags(
+                                true, cudaEventDisableTiming, cudaEventBlockingSync)),
+                        "cudaEventCreate ev_decode_out_blocking", err_out)) {
+            destroy();
+            return false;
+        }
+    }
+    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_BLOCKING_SYNC=%d\n",
+                 weights_->rank(), decode_blocking_sync_ ? 1 : 0);
+
     // A6 (DS41_SYNC_OVERLAP_AUTOSEED=1): dedicated events + pinned slot/pos staging (0 alloc when off)
     a6_overlap_autoseed_enabled_ = ds41::sync_opt::env_sync_overlap_autoseed();
     if (a6_overlap_autoseed_enabled_ && weights_->has_dspark()) {
-        if (!check_cuda(cudaEventCreateWithFlags(&ev_auto_seed_out_, cudaEventDisableTiming),
+        const unsigned auto_seed_out_flags = ds41::sync_opt::decode_output_event_flags(
+            decode_blocking_sync_, cudaEventDisableTiming, cudaEventBlockingSync);
+        if (!check_cuda(cudaEventCreateWithFlags(&ev_auto_seed_out_, auto_seed_out_flags),
                         "cudaEventCreate ev_auto_seed_out", err_out) ||
             !check_cuda(cudaEventCreateWithFlags(&ev_dspark_seed_h2d_done_, cudaEventDisableTiming),
                         "cudaEventCreate ev_dspark_seed_h2d_done", err_out) ||
@@ -777,7 +795,17 @@ bool Ds41Tp4Runtime::init(
     }
 
     // Pass 8B: TP4 Sharded Replicated Reads scratch (<= 5.86 MiB total, fixed pointers for CUDA Graphs)
-    a1_prologue_commit_fix_ = ds41::multislot_sync::env_dspark_prologue_commit_fix();
+    {
+        const auto ms_cfg = ds41::multislot_sync::RuntimeConfig::from_env();
+        a1_prologue_commit_fix_ = ms_cfg.prologue_commit_fix;
+        a3_kv_batch_snapshot_   = ms_cfg.kv_batch_snapshot;
+        std::fprintf(stderr,
+                     "[ds41_tp4] rank=%d DS41_MULTISLOT_SYNC_OPT=%d (A1 prologue_commit_fix=%d A3 kv_batch_snapshot=%d)\n",
+                     weights_->rank(),
+                     ds41::multislot_sync::env_multislot_sync_opt() ? 1 : 0,
+                     a1_prologue_commit_fix_ ? 1 : 0,
+                     a3_kv_batch_snapshot_ ? 1 : 0);
+    }
     dspark_shard_main_proj_ = ds41::sharded::env_shard_flag(
         "DS41_SHARD_MAIN_PROJ", comm_.ring_decode_ag_enabled);
     defer_dspark_seed_ = env_defer_dspark_seed();
@@ -2513,6 +2541,14 @@ bool Ds41Tp4Runtime::sync_all_streams_for_vmm_unmap() noexcept {
     return true;
 }
 
+bool Ds41Tp4Runtime::sync_decode_output_stream(const char* tag, std::string* err_out) const {
+    if (decode_blocking_sync_ && ev_decode_out_blocking_ != nullptr) {
+        return check_cuda(cudaEventRecord(ev_decode_out_blocking_, stream_), tag, err_out) &&
+               check_cuda(cudaEventSynchronize(ev_decode_out_blocking_), tag, err_out);
+    }
+    return check_cuda(cudaStreamSynchronize(stream_), tag, err_out);
+}
+
 void Ds41Tp4Runtime::destroy() {
     if (initialized_ && ds41::multislot_sync::env_multislot_sync_stats()) {
         const auto ms = multislot_sync_stats();
@@ -2525,7 +2561,7 @@ void Ds41Tp4Runtime::destroy() {
             "a3_batch_calls=%llu a3_batch_slots=%llu a3_legacy_calls=%llu\n",
             rank,
             a1_prologue_commit_fix_ ? 1 : 0,
-            ds41::multislot_sync::env_kv_batch_snapshot() ? 1 : 0,
+            a3_kv_batch_snapshot_ ? 1 : 0,
             static_cast<unsigned long long>(ms.a1_deferred_commits_requested),
             static_cast<unsigned long long>(ms.a1_staged_seed_used),
             static_cast<unsigned long long>(ms.a1_graph_prologue_consumed),
@@ -2573,6 +2609,7 @@ void Ds41Tp4Runtime::destroy() {
     async_ckpt_meta_.invalidate();
     async_ckpt_on_complete_ = nullptr;
     if (!preserve_gpu_bufs) {
+        if (ev_decode_out_blocking_) { (void)cudaEventDestroy(ev_decode_out_blocking_); }
         if (ev_auto_seed_out_) { (void)cudaEventDestroy(ev_auto_seed_out_); }
         if (ev_dspark_seed_h2d_done_) { (void)cudaEventDestroy(ev_dspark_seed_h2d_done_); }
         if (h_dspark_seed_slot_) { (void)cudaFreeHost(h_dspark_seed_slot_); }
@@ -2593,6 +2630,8 @@ void Ds41Tp4Runtime::destroy() {
         ds41_prefill_cublaslt_clear_stream(nullptr);
         ds41::prefill_sb::clear_superbatch_cublaslt_stream(nullptr);
     }
+    ev_decode_out_blocking_ = nullptr;
+    decode_blocking_sync_ = false;
     ev_auto_seed_out_ = nullptr;
     ev_dspark_seed_h2d_done_ = nullptr;
     h_dspark_seed_slot_ = nullptr;
@@ -2896,6 +2935,7 @@ void Ds41Tp4Runtime::destroy() {
         pending_batch_win_commit_ = false;
         pending_batch_win_commit_count_ = 0;
         a1_prologue_commit_fix_ = false;
+        a3_kv_batch_snapshot_ = false;
         dspark_shard_main_proj_ = false;
         defer_dspark_seed_ = true;
         dspark_mtp2_demand_prune_ = true;

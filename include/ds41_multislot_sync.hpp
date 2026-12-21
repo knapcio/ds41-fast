@@ -64,6 +64,19 @@ inline bool env_multislot_sync_stats() noexcept {
     return parse_env_bool_default_off(std::getenv("DS41_MULTISLOT_SYNC_STATS"));
 }
 
+// Immutable startup snapshot of A1 + A3 toggles for reproducible qualification.
+struct RuntimeConfig {
+    bool prologue_commit_fix = false;
+    bool kv_batch_snapshot   = false;
+
+    static RuntimeConfig from_env() noexcept {
+        RuntimeConfig cfg{};
+        cfg.prologue_commit_fix = env_dspark_prologue_commit_fix();
+        cfg.kv_batch_snapshot   = env_kv_batch_snapshot();
+        return cfg;
+    }
+};
+
 // ============================================================================
 // A1: Pending DSpark Seed vs Deferred Batch Window Commit Policy & Telemetry
 // ============================================================================

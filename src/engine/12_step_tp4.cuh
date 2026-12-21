@@ -4559,7 +4559,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->step_committed_mutation = true;
             if (B_snap > 0) {
                 auto tsnap = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                if (ds41::multislot_sync::env_kv_batch_snapshot() && B_snap > 1) {
+                if (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1) {
                     if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
                             snap_slot_ids.data(), snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
                         std::fprintf(stderr, "[ds41_engine] rank=0 batch spec snapshot failed: tearing down mesh\n");

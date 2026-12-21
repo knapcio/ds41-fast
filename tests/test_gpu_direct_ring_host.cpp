@@ -4731,6 +4731,83 @@ void test_rsag_pool_park_wake_and_shutdown() {
                 stop_ms);
 }
 
+void test_rsag_helper_spin_ms_control() {
+    // 1. Parser contract: default 50 ms, valid 0..5000 ms, malformed/out-of-range -> fallback.
+    CHECK(parse_rsag_helper_spin_ns_str(nullptr) == 50000000ull, "unset defaults to 50 ms");
+    CHECK(parse_rsag_helper_spin_ns_str("") == 50000000ull, "empty defaults to 50 ms");
+    CHECK(parse_rsag_helper_spin_ns_str("0") == 0ull, "0 ms accepted");
+    CHECK(parse_rsag_helper_spin_ns_str("2") == 2000000ull, "2 ms accepted");
+    CHECK(parse_rsag_helper_spin_ns_str("5000") == 5000000000ull, "5000 ms accepted");
+    for (const char* bad : {"5001", "-1", " 2", "2 ", "2ms", "abc", "99999999999999999999"}) {
+        CHECK(parse_rsag_helper_spin_ns_str(bad, 12000000ull) == 12000000ull,
+              "malformed/out-of-range '%s' must keep fallback", bad);
+    }
+
+    const char* old = std::getenv("DS41_RING_RSAG_HELPER_SPIN_MS");
+    const bool had_old = (old != nullptr);
+    const std::string saved = had_old ? std::string(old) : std::string();
+    auto restore_env = [&]() {
+        if (had_old) setenv("DS41_RING_RSAG_HELPER_SPIN_MS", saved.c_str(), 1);
+        else unsetenv("DS41_RING_RSAG_HELPER_SPIN_MS");
+    };
+
+    // 2. Runtime decoupling: proxy keeps 200 ms spin while RSAG helpers spin only 2 ms and park cleanly.
+    CHECK(setenv("DS41_RING_RSAG_HELPER_SPIN_MS", "2", 1) == 0, "set helper spin 2 ms");
+    {
+        SimulatedCluster4 cl;
+        constexpr size_t kElems = 65536u;
+        CHECK(cl.init(kElems * sizeof(float), kElems * sizeof(float),
+                      (kElems / 4u) * sizeof(uint16_t), kElems * sizeof(float),
+                      0ull, 200000000ull),
+              "rsag helper spin 2 ms init failed");
+        for (int r = 0; r < 4; ++r) {
+            CHECK(cl.proxies[r].stats().rsag_helper_spin_ns == 2000000ull,
+                  "rank=%d expected 2 ms helper spin", r);
+        }
+        verify_step_rs_f32_ag_bf16_2round(cl, kElems, 95000ull, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        for (int r = 0; r < 4; ++r) {
+            const auto st = cl.proxies[r].stats();
+            CHECK(st.rsag_helper_parks >= 3u,
+                  "rank=%d expected >=3 helper parks after 20 ms with 2 ms helper spin, got %llu",
+                  r, static_cast<unsigned long long>(st.rsag_helper_parks));
+            CHECK(st.idle_sleep_count == 0u,
+                  "rank=%d proxy should still be hot inside 200 ms proxy spin", r);
+        }
+        // Wake helpers from parked state and verify exact output.
+        verify_step_rs_f32_ag_bf16_2round(cl, kElems, 95001ull, false);
+        for (int r = 0; r < 4; ++r) {
+            CHECK(cl.proxies[r].stats().rsag_parallel_jobs == 2u, "rank=%d expected 2 jobs", r);
+            cl.proxies[r].stop();
+        }
+    }
+
+    // 3. Immediate park mode (DS41_RING_RSAG_HELPER_SPIN_MS=0): exact wake + clean shutdown.
+    CHECK(setenv("DS41_RING_RSAG_HELPER_SPIN_MS", "0", 1) == 0, "set helper spin 0 ms");
+    {
+        SimulatedCluster4 cl;
+        constexpr size_t kElems = 65536u;
+        CHECK(cl.init(kElems * sizeof(float), kElems * sizeof(float),
+                      (kElems / 4u) * sizeof(uint16_t), kElems * sizeof(float),
+                      0ull, 50000000ull),
+              "rsag helper spin 0 ms init failed");
+        for (int r = 0; r < 4; ++r) {
+            CHECK(cl.proxies[r].stats().rsag_helper_spin_ns == 0ull, "rank=%d expected 0 ms helper spin", r);
+        }
+        for (int s = 0; s < 3; ++s) {
+            verify_step_rs_f32_ag_bf16_2round(cl, kElems, 96000ull + static_cast<uint64_t>(s), false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        for (int r = 0; r < 4; ++r) {
+            CHECK(cl.proxies[r].stats().rsag_helper_parks >= 3u, "rank=%d expected helper parks in 0 ms mode", r);
+            cl.proxies[r].stop();
+        }
+    }
+
+    restore_env();
+    std::printf("[PASS] test_rsag_helper_spin_ms_control (parser + independent 2ms/0ms helper park/wake, 0 BIT DIFFS)\n");
+}
+
 } // namespace
 
 // ============================================================================
@@ -5021,6 +5098,7 @@ int main() {
     test_pass15q_unified_wormhole_4wave_roce();
     test_ring4_native_allgather_and_pairwise_exact();
     test_rsag_pool_park_wake_and_shutdown();
+    test_rsag_helper_spin_ms_control();
     test_glp_ag_canonicalization_across_rsag_threshold();
     test_row_rounded_idx_a2a_pipeline_and_pairwise_sync();
     flush_tl_checks();

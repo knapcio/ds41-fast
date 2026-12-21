@@ -146,6 +146,8 @@ std::vector<Row> table() {
         {"DS41_PP_P39E_ROUTER", "1", kOn, {}, "src/runtime/28_prefill_pingpong.cuh", "env_flag_with_alias(\"DS41_PP_P39E_ROUTER\", nullptr, true)"},
         {"DS41_ENGRAM_GATE_PREFILL", "1", kOn, {}, "src/runtime/09_engram_csa2_kv.cuh", "std::getenv(\"DS41_ENGRAM_GATE_PREFILL\")"},
         {"DS41_RING_WIDE_COPY", "2", kOn, {}, "include/ds41_gpu_direct_ring.hpp", "std::getenv(\"DS41_RING_WIDE_COPY\")"},
+        {"DS41_RING_RSAG_HELPER_SPIN_MS", "50", kValue, [] {
+            return n(static_cast<long long>(ds41::comm::parse_rsag_helper_spin_ns_env() / 1000000ull)); }},
         {"DS41_PREFILL_CQSP64_ALL_CHUNKS", "1", kOn, [] { return b(ds41::prefill_cqsp64::env_cqsp64_all_chunks()); }},
         {"DS41_GLP_FUSED", "1", kOn, [] { const auto s = ds41::glp::glp_fused_switches_from_env(); return b(s.ffn && s.ag); }},
 
@@ -168,6 +170,7 @@ std::vector<Row> table() {
         {"DS41_SYNC_OVERLAP_AUTOSEED", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_overlap_autoseed()); }},
         {"DS41_SYNC_ASYNC_CKPT", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_async_ckpt()); }},
         {"DS41_SYNC_BATCH_PREFIX_SAMPLE", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_batch_prefix_sample()); }},
+        {"DS41_DECODE_BLOCKING_SYNC", "0", kOptIn, [] { return b(ds41::sync_opt::env_decode_blocking_sync()); }},
         {"DS41_JSON_SCHEMA", "0", kOptIn, {}, "front/src/json_schema.rs", "std::env::var(\"DS41_JSON_SCHEMA\").ok().as_deref() == Some(\"1\")"},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},

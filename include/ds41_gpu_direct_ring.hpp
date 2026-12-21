@@ -77,9 +77,28 @@ inline constexpr size_t   kGpuDirectRingPageAlign      = 4096u;
 inline constexpr size_t   kGpuDirectRingInlineMaxBytes   = 256u;
 inline constexpr size_t   kGpuDirectRingRsbalMinBytes    = 24576u;  // 24 KiB: M=1 (20 KiB) stays single-rail, M>=2 (40 KiB+) dual-rail!
 inline constexpr size_t   kGpuDirectRingPairwiseMinBytes = 524288u; // 512 KiB: >512 KiB prefill RS/AG uses 3 conflict-free pairwise phases!
-inline constexpr uint64_t kGpuDirectRingIdleSpinNs       = 2000000ull;  // 2 ms unit-test backoff threshold
-inline constexpr uint64_t kGpuDirectRingEngineIdleSpinNs = 50000000ull; // 50 ms active spin before sleep (stays hot across prefill/decode layers!)
-inline constexpr uint32_t kGpuDirectRingIdleSleepUs    = 50u;
+inline constexpr uint64_t kGpuDirectRingIdleSpinNs        = 2000000ull;  // 2 ms unit-test backoff threshold
+inline constexpr uint64_t kGpuDirectRingEngineIdleSpinNs  = 50000000ull; // 50 ms active spin before sleep (stays hot across prefill/decode layers!)
+inline constexpr uint64_t kGpuDirectRingRsagHelperSpinNs  = kGpuDirectRingEngineIdleSpinNs; // 50 ms default RSAG helper idle spin window
+inline constexpr uint32_t kGpuDirectRingIdleSleepUs       = 50u;
+
+// Parses DS41_RING_RSAG_HELPER_SPIN_MS (0..5000 ms; unset/empty/malformed -> fallback, default 50 ms)
+// so RSAG helper pool idle spin can be tuned independently of proxy DS41_RING_IDLE_SPIN_MS.
+inline uint64_t parse_rsag_helper_spin_ns_str(
+    const char* env, uint64_t fallback = kGpuDirectRingRsagHelperSpinNs
+) noexcept {
+    if (!env || env[0] == '\0' || env[0] < '0' || env[0] > '9') return fallback;
+    char* end = nullptr;
+    unsigned long long ms = std::strtoull(env, &end, 10);
+    if (!end || end == env || *end != '\0' || ms > 5000ull) return fallback;
+    return static_cast<uint64_t>(ms) * 1000000ull;
+}
+
+inline uint64_t parse_rsag_helper_spin_ns_env(
+    uint64_t fallback = kGpuDirectRingRsagHelperSpinNs
+) noexcept {
+    return parse_rsag_helper_spin_ns_str(std::getenv("DS41_RING_RSAG_HELPER_SPIN_MS"), fallback);
+}
 inline constexpr size_t   kGpuDirectRingWoA2aRowBytes     = 2112u; // wo_a FP8 (2048) + UE8M0 scales (64)
 inline constexpr size_t   kGpuDirectRingMoeAgRowBytes     = 5280u; // MoE x_fp8 (5120) + UE8M0 scales (160)
 // Pass 14A: 12 MiB per-slot RX capacity (1-chunk 10 MiB 4-band W2 RS & 10.4 MiB packed MoE AG!),
@@ -1295,7 +1314,7 @@ private:
 //     `sched_setaffinity` on Linux (GB10 Cortex-X925 P-cores are 5..9, 15..19;
 //     cores 0..4 and 10..14 are Cortex-A725)
 //   - Active-spins on `slot.gpu_ready_seq` FIRST for sub-us GPU->NIC wakeup;
-//     sleeps cleanly after `cfg.idle_spin_ns` (default 2 ms) for 0% idle CPU
+//     sleeps cleanly after `cfg.idle_spin_ns` (default 50 ms in engine, 2 ms in unit tests) for 0% idle CPU
 //   - Dispatches all collective ops over `IRingTransport` with 50/50 RSBAL
 //   - Supports clean RAII shutdown and full uint64_t sequence wraparound
 // ============================================================================
@@ -1305,6 +1324,7 @@ struct GpuDirectRingProxyConfig {
     int      pin_cpu            = -1; // < 0 => check DS41_RING_PIN_CPU / DS41_PIN_CPU (GB10 X925: 5..9, 15..19)
     int      sched_fifo_prio    = 50; // Comm proxy prio on Linux (ignores EPERM)
     uint64_t idle_spin_ns       = kGpuDirectRingEngineIdleSpinNs;
+    uint64_t rsag_helper_spin_ns = kGpuDirectRingRsagHelperSpinNs;
     uint32_t idle_sleep_us      = kGpuDirectRingIdleSleepUs;
     bool     rsbal_enabled      = true;
     size_t   rsbal_min_bytes    = kGpuDirectRingRsbalMinBytes;
@@ -1331,6 +1351,8 @@ struct GpuDirectRingProxyStats {
     int      pinned_cpu_id       = -1;
     uint32_t rsag_threads        = 1; // Effective count including the proxy, after startup fallback
     uint64_t rsag_parallel_jobs  = 0; // Counts individual quarters / wave slices
+    uint64_t rsag_helper_spin_ns = kGpuDirectRingRsagHelperSpinNs;
+    uint64_t rsag_helper_parks   = 0; // Number of helper condvar parks after idle spin expiry
 };
 
 class GpuDirectRingProxy {
@@ -1356,9 +1378,12 @@ public:
 
     // Parses DS41_RING_PIN_CPU / DS41_PIN_CPU (GB10 Cortex-X925 cores: 5..9, 15..19),
     // DS41_RING_RSBAL_MIN_BYTES, and DS41_ROCE_PAIRWISE_MIN_BYTES env vars.
-    static int    parse_pin_cpu_env() noexcept;
-    static size_t parse_rsbal_min_bytes_env() noexcept;
-    static size_t parse_pairwise_min_bytes_env() noexcept;
+    static int      parse_pin_cpu_env() noexcept;
+    static size_t   parse_rsbal_min_bytes_env() noexcept;
+    static size_t   parse_pairwise_min_bytes_env() noexcept;
+    static uint64_t parse_rsag_helper_spin_ns_env(uint64_t fallback = kGpuDirectRingRsagHelperSpinNs) noexcept {
+        return ds41::comm::parse_rsag_helper_spin_ns_env(fallback);
+    }
 
 private:
     // Owned by the proxy until join. No atomics or logging on the posting path.
@@ -1473,6 +1498,8 @@ private:
     std::atomic<int>         pinned_cpu_id_{-1};
     std::atomic<uint32_t>    rsag_threads_{1};
     std::atomic<uint64_t>    rsag_parallel_jobs_{0};
+    std::atomic<uint64_t>    rsag_helper_spin_ns_{kGpuDirectRingRsagHelperSpinNs};
+    std::atomic<uint64_t>    rsag_helper_parks_{0};
 };
 
 // ============================================================================

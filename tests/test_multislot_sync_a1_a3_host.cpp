@@ -80,6 +80,27 @@ void test_flag_defaults_and_overrides() {
     setenv("DS41_MULTISLOT_SYNC_STATS", "1", 1);
     assert(env_multislot_sync_stats());
 
+    // Immutable startup snapshot: RuntimeConfig::from_env() captures A1 + A3 at init
+    // and stays immune to later process env mutations.
+    clear_sync_env();
+    setenv("DS41_MULTISLOT_SYNC_OPT", "0", 1);
+    setenv("DS41_DSPARK_PROLOGUE_COMMIT_FIX", "0", 1);
+    setenv("DS41_KV_BATCH_SNAPSHOT", "1", 1);
+    const RuntimeConfig snap_a3_only = RuntimeConfig::from_env();
+    assert(!snap_a3_only.prologue_commit_fix);
+    assert(snap_a3_only.kv_batch_snapshot);
+    setenv("DS41_KV_BATCH_SNAPSHOT", "0", 1);
+    setenv("DS41_DSPARK_PROLOGUE_COMMIT_FIX", "1", 1);
+    assert(!snap_a3_only.prologue_commit_fix);
+    assert(snap_a3_only.kv_batch_snapshot);
+
+    setenv("DS41_MULTISLOT_SYNC_OPT", "1", 1);
+    unsetenv("DS41_DSPARK_PROLOGUE_COMMIT_FIX");
+    unsetenv("DS41_KV_BATCH_SNAPSHOT");
+    const RuntimeConfig snap_both = RuntimeConfig::from_env();
+    assert(snap_both.prologue_commit_fix);
+    assert(snap_both.kv_batch_snapshot);
+
     clear_sync_env();
 }
 

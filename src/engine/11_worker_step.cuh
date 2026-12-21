@@ -692,7 +692,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             const bool prof = engine->decode_prof.enabled;
             auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const int B = static_cast<int>(slot_ids.size());
-            if (ds41::multislot_sync::env_kv_batch_snapshot() && B > 1) {
+            if (engine->tp4_runtime.kv_batch_snapshot_enabled() && B > 1) {
                 if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
                         slot_ids.data(), token_ids.data(), B, engine->tp4_runtime.stream())) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdSnapshotSpec batch snapshot failed: tearing down mesh\n",
@@ -888,7 +888,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 if (!inline_snap_slots.empty() && inline_snap_slots.size() == inline_snap_ks.size()) {
                     auto tsnap = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     const int B_snap = static_cast<int>(inline_snap_slots.size());
-                    if (ds41::multislot_sync::env_kv_batch_snapshot() && B_snap > 1) {
+                    if (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1) {
                         if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
                                 inline_snap_slots.data(), inline_snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
                             std::fprintf(stderr, "[ds41_engine] worker rank=%u inline batch spec snapshot failed: tearing down mesh\n",

@@ -853,6 +853,8 @@ class GpuDirectRingProxy::RsagPool {
     size_t offsets_[5]{};
     std::fenv_t fp_env_{};
     size_t threads_ = 1;
+    uint64_t idle_spin_ns_ = kGpuDirectRingRsagHelperSpinNs;
+    std::atomic<uint64_t>* parks_counter_ = nullptr;
 
     // Cold idle-parking state: untouched on the hot active path (parked_count_ == 0).
     alignas(kGpuDirectRingCacheLine) std::atomic<uint32_t> parked_count_{0};
@@ -874,18 +876,21 @@ class GpuDirectRingProxy::RsagPool {
         const uint64_t wfet_ticks = wfet_on ? ds41::arm64_wfet::wfet_ticks() : 0ull;
         const uint64_t wfet_spin_ticks = wfet_on ? ds41::arm64_wfet::spin_ticks() : 0ull;
         uint64_t last_active_ticks = wfet_on ? ds41::arm64_wfet::read_cntvct() : 0ull;
-        auto idle_at = Clock::now() + std::chrono::nanoseconds(kGpuDirectRingEngineIdleSpinNs);
+        const auto spin_dur = std::chrono::nanoseconds(idle_spin_ns_);
+        auto idle_at = Clock::now() + spin_dur;
         Worker& worker = workers_[i];
         uint64_t seen = 0;
-        uint32_t spins_left = 256;
+        const uint32_t spin_batch = (idle_spin_ns_ == 0ull) ? 1u : 256u;
+        uint32_t spins_left = spin_batch;
         for (;;) {
             uint64_t epoch = epoch_.load(std::memory_order_acquire);
             if (epoch == seen) {
                 if (wfet_on &&
                     (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
-                    if (Clock::now() >= idle_at) {
+                    if (idle_spin_ns_ == 0ull || Clock::now() >= idle_at) {
                         std::unique_lock<std::mutex> lk(wake_mu_);
                         parked_count_.fetch_add(1u, std::memory_order_seq_cst);
+                        if (parks_counter_) parks_counter_->fetch_add(1u, std::memory_order_relaxed);
                         wake_cv_.wait(lk, [&]() {
                             epoch = epoch_.load(std::memory_order_seq_cst);
                             return epoch != seen;
@@ -897,9 +902,10 @@ class GpuDirectRingProxy::RsagPool {
                         continue;
                     }
                 } else if (--spins_left == 0) {
-                    if (Clock::now() >= idle_at) {
+                    if (idle_spin_ns_ == 0ull || Clock::now() >= idle_at) {
                         std::unique_lock<std::mutex> lk(wake_mu_);
                         parked_count_.fetch_add(1u, std::memory_order_seq_cst);
+                        if (parks_counter_) parks_counter_->fetch_add(1u, std::memory_order_relaxed);
                         wake_cv_.wait(lk, [&]() {
                             epoch = epoch_.load(std::memory_order_seq_cst);
                             return epoch != seen;
@@ -907,7 +913,7 @@ class GpuDirectRingProxy::RsagPool {
                         parked_count_.fetch_sub(1u, std::memory_order_seq_cst);
                         lk.unlock();
                     } else {
-                        spins_left = 256;
+                        spins_left = spin_batch;
                         ring_cpu_pause();
                         continue;
                     }
@@ -921,8 +927,8 @@ class GpuDirectRingProxy::RsagPool {
             if (worker.fp_ok) stripe(i + 1);
             worker.done.store(epoch, std::memory_order_release);
             seen = epoch;
-            spins_left = 256;
-            idle_at = Clock::now() + std::chrono::nanoseconds(kGpuDirectRingEngineIdleSpinNs);
+            spins_left = spin_batch;
+            idle_at = Clock::now() + spin_dur;
             if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
         }
     }
@@ -939,8 +945,15 @@ public:
         }
     }
 
-    bool start(size_t threads, int proxy_cpu) noexcept {
+    bool start(
+        size_t threads,
+        int proxy_cpu,
+        uint64_t idle_spin_ns = kGpuDirectRingRsagHelperSpinNs,
+        std::atomic<uint64_t>* parks_counter = nullptr
+    ) noexcept {
         threads_ = threads;
+        idle_spin_ns_ = idle_spin_ns;
+        parks_counter_ = parks_counter;
 #if defined(__linux__) && defined(__aarch64__)
         // Use the engine's GB10 X925 topology, respecting its step core and
         // the original affinity mask. Host tests without a pin use the OS.
@@ -1133,9 +1146,15 @@ bool GpuDirectRingProxy::start(
     for (int i = 0; i <= kProfileMaxM; ++i) rsag_profile_[i] = hop_profile_[i] = qkv_profile_[i] = {};
     const size_t threads = std::min<size_t>(4, rsag_env("DS41_RING_RSAG_THREADS", 4));
     rsag_min_elems_ = rsag_env("DS41_RING_RSAG_PAR_MIN_ELEMS", 16384);
+    cfg_.rsag_helper_spin_ns = parse_rsag_helper_spin_ns_str(
+        std::getenv("DS41_RING_RSAG_HELPER_SPIN_MS"), cfg.rsag_helper_spin_ns);
+    rsag_helper_spin_ns_.store(cfg_.rsag_helper_spin_ns, std::memory_order_relaxed);
+    rsag_helper_parks_.store(0, std::memory_order_relaxed);
     if (threads > 1) {
         rsag_pool_.reset(new (std::nothrow) RsagPool);
-        if (rsag_pool_ && !rsag_pool_->start(threads, cfg_.pin_cpu)) rsag_pool_.reset();
+        if (rsag_pool_ && !rsag_pool_->start(threads, cfg_.pin_cpu, cfg_.rsag_helper_spin_ns, &rsag_helper_parks_)) {
+            rsag_pool_.reset();
+        }
     }
     rsag_threads_.store(rsag_pool_ ? threads : 1, std::memory_order_relaxed);
     rsag_parallel_jobs_.store(0, std::memory_order_relaxed);
@@ -1241,6 +1260,8 @@ GpuDirectRingProxyStats GpuDirectRingProxy::stats() const noexcept {
     s.pinned_cpu_id       = pinned_cpu_id_.load(std::memory_order_acquire);
     s.rsag_threads        = rsag_threads_.load(std::memory_order_relaxed);
     s.rsag_parallel_jobs  = rsag_parallel_jobs_.load(std::memory_order_relaxed);
+    s.rsag_helper_spin_ns = rsag_helper_spin_ns_.load(std::memory_order_relaxed);
+    s.rsag_helper_parks   = rsag_helper_parks_.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -2142,7 +2163,7 @@ void GpuDirectRingProxy::thread_main() {
         }
 
         // Active low-latency spin while busy (or while Direct-MR Send CQEs are still draining!);
-        // back off to 0% CPU sleep after idle_spin_ns (default 2 ms) once all sends have retired.
+        // back off to 0% CPU sleep after idle_spin_ns (default 50 ms in engine, 2 ms in unit tests) once all sends have retired.
         if (total_pending_sends_ == 0u && (++empty_spins & 255u) == 0u) {
             const auto now = std::chrono::steady_clock::now();
             const uint64_t idle_ns = static_cast<uint64_t>(

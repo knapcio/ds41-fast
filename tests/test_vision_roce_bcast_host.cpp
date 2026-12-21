@@ -1306,10 +1306,29 @@ void test_faults_prepost_check_and_abort() {
     std::printf("[PASS] test_faults_prepost_check_and_abort\n");
 }
 
+void test_local_vision_staging_ring4_gate() {
+    // Multi-rank cluster mode: requires negotiated cluster capability (disabled on ring4 / no Direct-MR).
+    CHECK(!effective_local_vision_staging(/*env=*/true,  /*cluster=*/true,  /*agreed=*/false),
+          "ring4 / disabled negotiated vision_roce_bcast MUST gate off local async staging");
+    CHECK( effective_local_vision_staging(/*env=*/true,  /*cluster=*/true,  /*agreed=*/true),
+          "switched negotiated vision_roce_bcast enables local async staging");
+    CHECK(!effective_local_vision_staging(/*env=*/false, /*cluster=*/true,  /*agreed=*/true),
+          "env=0 keeps local staging off even if capability flag were true");
+    CHECK(!effective_local_vision_staging(/*env=*/false, /*cluster=*/true,  /*agreed=*/false),
+          "both off keeps local staging off");
+    // Standalone single-rank mode (no active cluster): follows env request.
+    CHECK( effective_local_vision_staging(/*env=*/true,  /*cluster=*/false, /*agreed=*/false),
+          "standalone single-rank follows env=1");
+    CHECK(!effective_local_vision_staging(/*env=*/false, /*cluster=*/false, /*agreed=*/true),
+          "standalone single-rank follows env=0");
+    std::printf("[PASS] test_local_vision_staging_ring4_gate\n");
+}
+
 } // namespace
 
 int main() {
     test_env_state_matrix_and_wire_header();
+    test_local_vision_staging_ring4_gate();
     test_wire_metadata_parser_and_staged_fsm();
     test_capability_and_startup_agreement();
     test_p0_3_image_a_b_rail1_mid_chunk_fault();
