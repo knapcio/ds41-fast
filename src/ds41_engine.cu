@@ -32,6 +32,8 @@
 #include "ds41_engram_read_rings.hpp"
 #include "ds41_gb10_affinity.hpp"
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_mesh3.hpp"
+#include "ds41_tp_layout.hpp"
 #include "ds41_cdfp16_ring_cuda.cuh"
 #include "ds41_prefill_w2_cdfp16_cuda.cuh"
 #include "ds41_prefill_w2_reuse_policy.hpp"

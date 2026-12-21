@@ -224,7 +224,16 @@ public:
 
         std::string rail0_dev, rail1_dev;
         int gid_idx = 3;
-        parse_verbs_csv(verbs_csv, rail0_dev, rail1_dev, gid_idx);
+        ds41::comm::Ring3Cabling ring3_cabling; // world_size 3: one cable (two rails) per peer
+        if (world_size == 3) {
+            std::string verbs_err;
+            if (!ds41::comm::ring3_parse_verbs(verbs_csv, ring3_cabling, verbs_err)) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d invalid --verbs: %s\n", rank, verbs_err.c_str());
+                return false;
+            }
+        } else {
+            parse_verbs_csv(verbs_csv, rail0_dev, rail1_dev, gid_idx);
+        }
 
         const int base_port = peers[0].port;
 
@@ -449,6 +458,12 @@ public:
                 const bool is_srv = (rank == a);
                 const int peer_r = is_srv ? b : a;
                 const int port = base_port + a * 4 + b;
+                if (world_size == 3) {
+                    const auto& cable = ds41::comm::ring3_cable(ring3_cabling, rank, peer_r);
+                    rail0_dev = cable.rail0;
+                    rail1_dev = cable.rail1;
+                    gid_idx = cable.gid;
+                }
 
                 ds41::comm::DualRailConfig rcfg{};
                 rcfg.rail0_dev = rail0_dev;
@@ -988,7 +1003,7 @@ public:
             ds41::runtime::make_roce_comm_hooks(rank_, world_size_, raw_ptrs);
         if (world_size_ <= 1) return hooks;
 
-        if (world_size_ == 2 || world_size_ == 4) {
+        if (world_size_ >= 2 && world_size_ <= 4) {
             hooks.allreduce_f32 = [this](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
                 return this->hypercube_allreduce_f32(d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/false);
             };
@@ -1384,6 +1399,8 @@ public:
             if (!from_bg_thread) poisoned_ = true;
             return false;
         };
+        // The XOR pairs below would leave ranks 0 and 1 without rank 2's rows.
+        if (world_size_ == 3) return fail_op();
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (sparknet_.active()) {
             return sparknet_.host_gather_disjoint_bf16(h_buf, num_elems) ? true : fail_op();
@@ -8698,9 +8715,35 @@ private:
         return hypercube_allreduce_f32_impl(d_buf, num_elems, stream, seq);
     }
 
+    // world_size 3: both peers are one hop away. Host-synchronous (r0 + r1) + r2; the GPU ring
+    // kernels only know the 4-rank layout.
+    bool ring3_allreduce_f32(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) {
+        auto* next = peer_links_[static_cast<size_t>((rank_ + 1) % 3)].get();
+        auto* prev = peer_links_[static_cast<size_t>((rank_ + 2) % 3)].get();
+        if (!next || !prev) {
+            poisoned_ = true;
+            return false;
+        }
+        const size_t total_bytes = num_elems * sizeof(float);
+        if (!retire_ar_gpu_read_for_stream(stream) || !h_ar_buf_.ensure(num_elems) ||
+            cudaMemcpyAsync(h_ar_buf_.data(), d_buf, total_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            return false;
+        }
+        ar_gpu_read_pending_ = false;
+        ar_gpu_read_stream_ = nullptr;
+        if (!ds41::comm::ring3_host_allreduce_f32(rank_, *next, *prev, h_ar_buf_.data(), num_elems, seq * 64u)) {
+            poisoned_ = true;
+            return false;
+        }
+        return cudaMemcpyAsync(d_buf, h_ar_buf_.data(), total_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+               cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+
     bool hypercube_allreduce_f32_impl(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) {
         if (world_size_ <= 1 || num_elems == 0) return true;
         if (poisoned_) return false;
+        if (world_size_ == 3) return ring3_allreduce_f32(d_buf, num_elems, stream, seq);
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
@@ -8985,6 +9028,16 @@ private:
         }
 #endif
 
+        if (world_size_ == 3) {
+            auto* next = peer_links_[static_cast<size_t>((rank_ + 1) % 3)].get();
+            auto* prev = peer_links_[static_cast<size_t>((rank_ + 2) % 3)].get();
+            if (!next || !prev || !ds41::comm::ring3_host_argmax(*next, *prev, cands, M, seq * 4u)) {
+                poisoned_ = true;
+                return false;
+            }
+            return true;
+        }
+
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         const int hops = (world_size_ == 4) ? 2 : 1;
         const size_t nbytes = static_cast<size_t>(M) * sizeof(ds41::runtime::DistributedArgmaxCandidate);
@@ -9119,6 +9172,17 @@ private:
             return true;
         }
 #endif
+
+        if (world_size_ == 3) {
+            auto* next = peer_links_[static_cast<size_t>((rank_ + 1) % 3)].get();
+            auto* prev = peer_links_[static_cast<size_t>((rank_ + 2) % 3)].get();
+            if (!next || !prev ||
+                !ds41::comm::ring3_host_allgather(rank_, *next, *prev, local_in, out_all, bytes_per_rank, seq * 4u)) {
+                poisoned_ = true;
+                return false;
+            }
+            return true;
+        }
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
 

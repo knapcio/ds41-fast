@@ -26,6 +26,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         cfg->rank >= cfg->world_size) {
         return DS41_ERR_INVALID_ARG;
     }
+    if (!ds41::tp::runtime_supports_world(static_cast<int>(cfg->world_size))) {
+        std::fprintf(stderr,
+                     "[ds41_engine] rank=%u world_size=%u is not supported by this build: the attention, MoE and "
+                     "prefill kernels still assume TP4 shard geometry\n",
+                     cfg->rank, cfg->world_size);
+        return DS41_ERR_INVALID_ARG;
+    }
     if (cfg->reserved_flags[0] != 0u || cfg->reserved_flags[1] != 0u) {
         std::fprintf(stderr, "[ds41_engine] rank=%u invalid non-zero reserved_flags bytes\n", cfg->rank);
         return DS41_ERR_INVALID_ARG;
