@@ -2366,6 +2366,9 @@ private:
     bool cluster_all_ranks_ok(bool local_ok, uint64_t agreement) noexcept;
     ds41::prefill_swa_boundary::ClusterAgreementResult cluster_agree_pingpong(
         bool local_ok, uint64_t base_wire, bool want_swa_boundary_a, bool want_swa_boundary_b) noexcept;
+    ds41::prefill_swa_boundary::ClusterAgreementResult cluster_agree_prefill_transport(
+        bool local_pp_ok, uint64_t pp_base_wire, uint64_t sb_wire,
+        bool want_swa_boundary_a, bool want_swa_boundary_b) noexcept;
     bool ensure_cqsp64_phys_cache(int need_m_sp, std::string* err_out, bool startup = false);
     bool ensure_pingpong_scratch(int need_mb, std::string* err_out, uint64_t agreed_min_free_mib = 0ULL);
     bool ensure_paired_32k_scratch(uint64_t agreed_min_free_mib, std::string* err_out);
@@ -2664,6 +2667,18 @@ private:
     bool           mhc_shard_attn_      = false;
     uint64_t*      d_mhc_shard_seq_     = nullptr; // 8 B: published QKV+mHC Direct-MR seq
     uint32_t*      d_mhc_shard_grp_ctr_ = nullptr; // 128 B: 9 self-resetting group arrive counters
+    struct PrefillAgreedW2Plan {
+        bool active = false;
+        ds41::pingpong::PingPongMode mode = ds41::pingpong::PingPongMode::kSingleBatch;
+        ds41::prefill_p16b::Mode1DirectPlan m1_direct{};
+        ds41::prefill_p16b::W2DirectMrBandPlan wire_a{};
+        ds41::prefill_p16b::W2DirectMrBandPlan wire_b{};
+        bool decoupled_tx = false;
+        int decoupled_mode = 0;
+        uint32_t ring_slots = 0u;
+        bool joint_staged = false;
+    };
+    PrefillAgreedW2Plan pp_agreed_w2_plan_{};
     bool           mhc_attn_tx_forked_  = false;   // ev_mhc_shard_tx_done_ pending join on stream_
     bool           mhc_recovery_fatal_  = false;   // sticky fault when mHC side-stream / 86-CTA wave recovery fails
     cudaError_t    mhc_side_err_        = cudaSuccess; // first CUDA error from mHC side-stream ops/RX launch

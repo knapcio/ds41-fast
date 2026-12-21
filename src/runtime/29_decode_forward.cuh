@@ -15,6 +15,14 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
     bool use_pb_cert_stage1,
     bool use_ring_argmax
 ) {
+    if (c1_moe_pdl_redasync_fatal_) {
+        if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+        return false;
+    }
+    if (mhc_recovery_fatal_) {
+        if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
+        return false;
+    }
     const int l1_lid  = ds41::kEngramLayers[0];
     const int l14_lid = ds41::kEngramLayers[1];
 
@@ -1184,6 +1192,15 @@ bool Ds41Tp4Runtime::forward_tokens(
                                         static_cast<int>(w2_cap), cudaGetErrorString(w2_cap_err));
                                     return false;
                                 }
+                                if (c1_moe_pdl_redasync_fatal_ || mhc_recovery_fatal_) {
+                                    decode_graphs_.clear();
+                                    if (err_out) {
+                                        *err_out = c1_moe_pdl_redasync_fatal_
+                                            ? "C1 MoE PDL red.async runtime poisoned during graph capture"
+                                            : "Fatal mHC side-stream/wave recovery state during graph capture";
+                                    }
+                                    return false;
+                                }
                                 if (aux_stream_used_ || aux_stream_drain_failed_) {
                                     // Both streams exited capture; join/drain s_aux_ before clearing
                                     // the flag and retrying eagerly.
@@ -1510,6 +1527,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     bool pp_will_run = false;
     ds41::prefill_swa_boundary::MicrobatchPlan pp_swa_plan_a{};
     ds41::prefill_swa_boundary::MicrobatchPlan pp_swa_plan_b{};
+    pp_agreed_w2_plan_ = PrefillAgreedW2Plan{};
     if (p32k_l20_handoff) {
         pp_sel = p32k_handoff_pp_sel_;
         pp_end_layer = 20;
@@ -1562,6 +1580,54 @@ bool Ds41Tp4Runtime::forward_tokens(
                 pp_layers_ok = false;
             }
         }
+        const bool use_w2_p13e_ag = env_prefill_opt_enabled() && env_prefill_w2_p13e();
+        const bool l2pin_hw_ok = (l2_persist_max_bytes_ > 0u) && (l2_policy_max_win_bytes_ > 0u);
+        const bool sp_w2_overlap_env_ag = []() noexcept -> bool {
+            const char* e = std::getenv("DS41_SP_W2_OVERLAP");
+            if (!e || e[0] == '\0') return true;
+            return std::atoi(e) != 0;
+        }();
+        const bool sb_use_l2pin =
+            env_prefill_opt_enabled() && (env_batch_invariant_exact() == 0 || M > 1024) &&
+            env_prefill_w2_l2pin() && env_prefill_w2_p13e() && (M >= 1024) && l2pin_hw_ok;
+        const bool can_sb_dmr =
+            (M >= 129) && sp_w2_overlap_env_ag && comm_.sp_w2_overlap_enabled && use_w2_p13e_ag &&
+            !sb_use_l2pin &&
+            ds41::prefill_p16b::env_w2_direct_mr_tx() &&
+            comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
+            static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
+            static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
+            static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
+            d_moe_out_band_ != nullptr;
+        const auto sb_dmr_plan = can_sb_dmr
+            ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                  M, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0,
+                  ds41::prefill_p16b::env_w2_direct_mr_bands(), -1)
+            : ds41::prefill_p16b::W2DirectMrBandPlan{};
+        int sb_staged_bands = 4;
+        if (const int w2_l2_budget_mib = env_w2_l2_budget_mib(); w2_l2_budget_mib > 0) {
+            constexpr int kNTiles256 = kHiddenSize / 256;
+            const size_t budget_bytes = static_cast<size_t>(w2_l2_budget_mib) * 1024u * 1024u;
+            static constexpr int kCandBands[] = {4, 5, 10};
+            sb_staged_bands = 10;
+            for (int cb : kCandBands) {
+                if ((kNTiles256 % cb) == 0) {
+                    const int cols = (kNTiles256 / cb) * 256;
+                    if (static_cast<size_t>(M) * static_cast<size_t>(cols) * sizeof(float) <= budget_bytes) {
+                        sb_staged_bands = cb;
+                        break;
+                    }
+                }
+            }
+            if ((kNTiles256 % sb_staged_bands) != 0) sb_staged_bands = 4;
+        }
+        const uint64_t sb_wire = ds41::prefill_swa_boundary::encode_single_batch_w2_wire(
+            M, sp_w2_overlap_env_ag && comm_.sp_w2_overlap_enabled,
+            sb_dmr_plan.valid, sb_dmr_plan.num_bands, static_cast<uint64_t>(sb_dmr_plan.q_elems),
+            sb_staged_bands);
+
+        bool local_pp_ok = false;
+        uint64_t pp_wire = 0ULL;
         if (pp_layers_ok) {
             const bool local_alloc_ok = ensure_pingpong_scratch(
                 std::max(pp_sel.split.a_tokens, pp_sel.split.b_tokens), err_out, agreed_min_free_mib);
@@ -1571,8 +1637,6 @@ bool Ds41Tp4Runtime::forward_tokens(
             const int ma = pp_sel.split.a_tokens, mb = pp_sel.split.b_tokens;
             const bool dual = ds41::prefill_dual_mb::enabled();
             const bool unified = ds41::prefill_p16b::env_h16_unified_w2();
-            // Reuse the two-credit plan and its cluster agreement. Without
-            // ahead reservations the ordinary split producer stays eligible.
             const bool joint_resw2 = resw2_ready_ && !dual && !unified && !comm_.w2_direct_mr_cdfp16_enabled &&
                 prefill_moe_tma::env_moe_tma_w2_mode() <= 0 &&
                 prefill_p42a::eligible(resw2_ready_, static_cast<int>(pp_sel.selected_mode),
@@ -1599,8 +1663,6 @@ bool Ds41Tp4Runtime::forward_tokens(
                     pp_reuse = ds41::prefill_dual_mb::plan(ma, mb, comm_.w2_direct_mr_max_q_bytes, dual, pref);
                 }
             }
-            // Explicit dual-MB overrides retain precedence. Never suppress
-            // FP32 Direct-MR on a short chunk, even in a forced PP mode.
             if (ds41::p35a::cdfp16_eligible(pp_sel.selected_mode, M) &&
                 !pp_reuse.valid && ma >= 128 && mb >= 128 && d_expert_mid_ && d_moe_out_band_ && d_shared_out_ &&
                 env_prefill_opt_enabled() && env_prefill_w2_p13e() && !env_prefill_w2_l2pin() &&
@@ -1625,80 +1687,110 @@ bool Ds41Tp4Runtime::forward_tokens(
                 pp_swa_plan_b = ds41::prefill_swa_boundary::plan_microbatch(
                     true, swa_bnd_opt, swa_bnd_contig_b, weights_->world_size(), mb, qkv_cap_bytes);
             }
-            uint64_t wire = pp_cdf.valid ? ds41::p35a::cdfp16_agreement(pp_cdf) : pp_reuse.agreement(ma, mb);
+            local_pp_ok = local_alloc_ok;
+            pp_wire = pp_cdf.valid ? ds41::p35a::cdfp16_agreement(pp_cdf) : pp_reuse.agreement(ma, mb);
             if (!pp_cdf.valid && !pp_reuse.valid) {
-                const bool dmr_hooks_ok =
-                    env_prefill_w2_p13e() && !env_prefill_w2_l2pin() &&
+                const bool dmr_hooks_base =
+                    use_w2_p13e_ag &&
                     ds41::prefill_p16b::env_w2_direct_mr_tx() &&
                     comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
                     static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
                     static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
                     static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
                     d_moe_out_band_ != nullptr;
-                ds41::prefill_p16b::W2DirectMrBandPlan wa{}, wb{};
-                bool dec_tx = false;
-                int dec_mode = 0;
-                bool j_staged = false;
+                PrefillAgreedW2Plan agreed{};
+                agreed.active = true;
+                agreed.mode = pp_sel.selected_mode;
+                agreed.ring_slots = comm_.w2_direct_mr_ring_slots;
+                const bool resw2_eff = resw2_ready_ && use_w2_p13e_ag && !env_prefill_w2_l2pin() &&
+                    prefill_moe_tma::env_moe_tma_w2_mode() <= 0 && !pp_cdf.valid &&
+                    (!pp_reuse.valid || pp_reuse.native_p24a) &&
+                    d_moe_out_band_ && d_moe_ticket_ && d_moe_work_ctr_ &&
+                    prefill_p42a::eligible(resw2_ready_, static_cast<int>(pp_sel.selected_mode),
+                        env_batch_invariant_exact(), M, kHiddenSize, 576,
+                        reinterpret_cast<uintptr_t>(d_moe_act_fp8_), reinterpret_cast<uintptr_t>(d_moe_act_sc_));
                 if (pp_sel.selected_mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3) {
+                    const bool h16_use_l2pin_eff = env_prefill_opt_enabled() &&
+                        (env_batch_invariant_exact() == 0 || ma > 1024) &&
+                        env_prefill_w2_l2pin() && use_w2_p13e_ag && l2pin_hw_ok;
                     const int half_pref = ds41::prefill_p16b::resolve_h16_preferred_bands(
                         ds41::prefill_p16b::env_h16_w2_bands(),
                         ds41::prefill_p16b::env_w2_direct_mr_bands(), false);
-                    if (dmr_hooks_ok) {
-                        wa = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                    if (dmr_hooks_base && !h16_use_l2pin_eff) {
+                        agreed.wire_a = ds41::prefill_p16b::plan_w2_direct_mr_bands(
                             ma, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0, half_pref);
-                        wb = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                        agreed.wire_b = ds41::prefill_p16b::plan_w2_direct_mr_bands(
                             mb, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0, half_pref);
                     }
-                    const bool resw2_h16 = resw2_ready_ &&
-                        prefill_p42a::eligible(resw2_ready_, static_cast<int>(pp_sel.selected_mode),
-                            env_batch_invariant_exact(), M, kHiddenSize, 576,
-                            reinterpret_cast<uintptr_t>(d_moe_act_fp8_), reinterpret_cast<uintptr_t>(d_moe_act_sc_));
-                    dec_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
-                    dec_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_split_ab(
-                        dec_mode, resw2_h16,
-                        wa.valid, wa.num_bands, wa.q_elems * sizeof(float),
-                        wb.valid, wb.num_bands, wb.q_elems * sizeof(float),
+                    agreed.decoupled_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
+                    agreed.decoupled_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_split_ab(
+                        agreed.decoupled_mode, resw2_eff,
+                        agreed.wire_a.valid, agreed.wire_a.num_bands, agreed.wire_a.q_elems * sizeof(float),
+                        agreed.wire_b.valid, agreed.wire_b.num_bands, agreed.wire_b.q_elems * sizeof(float),
                         comm_.w2_direct_mr_pairwise_min_bytes,
                         static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
                             static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
-                        comm_.w2_direct_mr_ring_slots);
-                    j_staged = resw2_h16 && !wa.valid && !wb.valid;
+                        agreed.ring_slots);
+                    agreed.joint_staged = resw2_eff && !agreed.wire_a.valid && !agreed.wire_b.valid;
                 } else if (pp_sel.selected_mode == ds41::pingpong::PingPongMode::kAttnPingPongUnifiedMoe) {
-                    if (dmr_hooks_ok) {
-                        wa = ds41::prefill_p16b::plan_w2_direct_mr_bands(
-                            M, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, ma, mb,
-                            ds41::prefill_p16b::env_w2_direct_mr_bands());
-                    }
+                    const bool m1_use_l2pin_eff = env_prefill_opt_enabled() &&
+                        (env_batch_invariant_exact() == 0 || M > 1024) && (M >= 1024) &&
+                        env_prefill_w2_l2pin() && use_w2_p13e_ag && l2pin_hw_ok;
+                    agreed.m1_direct = ds41::prefill_p16b::plan_mode1_direct(
+                        ma, mb, comm_.w2_direct_mr_max_q_bytes, ds41::prefill_p16b::env_w2_direct_mr_bands(),
+                        /*p16l_valid=*/false, use_w2_p13e_ag, m1_use_l2pin_eff,
+                        ds41::prefill_p16b::env_w2_direct_mr_tx(), comm_.w2_direct_mr_enabled,
+                        comm_.w2_direct_mr_ring_ds && comm_.w2_direct_mr_reserve_tx &&
+                            comm_.w2_direct_mr_signal_tx && comm_.w2_direct_mr_wait_reduce,
+                        d_moe_out_band_ != nullptr);
+                    agreed.wire_a = agreed.m1_direct.wire;
                 } else if (pp_sel.selected_mode == ds41::pingpong::PingPongMode::kFullPingPong) {
-                    if (dmr_hooks_ok) {
-                        wa = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                    const bool m2_use_l2pin_a = env_prefill_opt_enabled() &&
+                        (env_batch_invariant_exact() == 0 || ma > 1024) && (ma >= 1024) &&
+                        env_prefill_w2_l2pin() && use_w2_p13e_ag && l2pin_hw_ok;
+                    const bool m2_use_l2pin_b = env_prefill_opt_enabled() &&
+                        (env_batch_invariant_exact() == 0 || mb > 1024) && (mb >= 1024) &&
+                        env_prefill_w2_l2pin() && use_w2_p13e_ag && l2pin_hw_ok;
+                    if (dmr_hooks_base && !m2_use_l2pin_a) {
+                        agreed.wire_a = ds41::prefill_p16b::plan_w2_direct_mr_bands(
                             ma, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0,
                             ds41::prefill_p16b::env_w2_direct_mr_bands());
-                        wb = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                    }
+                    if (dmr_hooks_base && !m2_use_l2pin_b) {
+                        agreed.wire_b = ds41::prefill_p16b::plan_w2_direct_mr_bands(
                             mb, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0,
                             ds41::prefill_p16b::env_w2_direct_mr_bands());
                     }
                 }
-                wire = ds41::prefill_swa_boundary::encode_ordinary_split_w2_wire(
+                pp_agreed_w2_plan_ = agreed;
+                pp_wire = ds41::prefill_swa_boundary::encode_ordinary_split_w2_wire(
                     ma, mb, static_cast<int>(pp_sel.selected_mode),
-                    wa.valid, wa.num_bands, static_cast<uint64_t>(wa.q_elems),
-                    wb.valid, wb.num_bands, static_cast<uint64_t>(wb.q_elems),
-                    dec_tx, dec_mode, comm_.w2_direct_mr_ring_slots, j_staged);
+                    agreed.wire_a.valid, agreed.wire_a.num_bands, static_cast<uint64_t>(agreed.wire_a.q_elems),
+                    agreed.wire_b.valid, agreed.wire_b.num_bands, static_cast<uint64_t>(agreed.wire_b.q_elems),
+                    agreed.decoupled_tx, agreed.decoupled_mode, agreed.ring_slots, agreed.joint_staged);
             }
-            const auto pp_agree = cluster_agree_pingpong(
-                local_alloc_ok, wire, pp_swa_plan_a.valid, pp_swa_plan_b.valid);
-            if (pp_agree.transport_mismatch) {
-                if (err_out) *err_out = "Fatal cluster ping-pong W2 transport/geometry disagreement across ranks";
-                return false;
-            }
-            if (pp_agree.pp_ok) {
-                pp_will_run = true;
-                if (!pp_agree.swa_boundary_a) pp_swa_plan_a.valid = false;
-                if (!pp_agree.swa_boundary_b) pp_swa_plan_b.valid = false;
-            } else {
-                pp_swa_plan_a.valid = false;
-                pp_swa_plan_b.valid = false;
-            }
+        }
+        // Unconditional cluster transport agreement across all 4 ranks (covers both
+        // PingPong ordinary/dual/CDFP16 geometry AND SingleBatch fallback W2 transport).
+        const auto pp_agree = cluster_agree_prefill_transport(
+            local_pp_ok, local_pp_ok ? pp_wire : 0ULL, sb_wire,
+            pp_swa_plan_a.valid, pp_swa_plan_b.valid);
+        if (pp_agree.collective_failed) {
+            if (err_out) *err_out = "Fatal cluster prefill transport agreement collective failure";
+            return false;
+        }
+        if (pp_agree.transport_mismatch) {
+            if (err_out) *err_out = "Fatal cluster prefill W2 transport/geometry disagreement across ranks";
+            return false;
+        }
+        if (pp_agree.pp_ok) {
+            pp_will_run = true;
+            if (!pp_agree.swa_boundary_a) pp_swa_plan_a.valid = false;
+            if (!pp_agree.swa_boundary_b) pp_swa_plan_b.valid = false;
+        } else {
+            pp_agreed_w2_plan_ = PrefillAgreedW2Plan{};
+            pp_swa_plan_a.valid = false;
+            pp_swa_plan_b.valid = false;
         }
     }
     last_prefill_diag_.reset();

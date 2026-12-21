@@ -157,10 +157,12 @@
 1 29_decode_forward.cuh: M <= ds41::moe_tetris::kMaxTetrisM
 3 29_decode_forward.cuh: M <= ds41::pb_cert::kMaxSupportedM
 6 29_decode_forward.cuh: M <= kDecodeGraphMaxM
-2 29_decode_forward.cuh: M > 1024
+4 29_decode_forward.cuh: M > 1024
 1 29_decode_forward.cuh: M > 128
 1 29_decode_forward.cuh: M > kDecodeGraphMaxM
 1 29_decode_forward.cuh: M > kMaxSpecK
+2 29_decode_forward.cuh: M >= 1024
+1 29_decode_forward.cuh: M >= 129
 1 29_decode_forward.cuh: M >= 16
 3 29_decode_forward.cuh: M >= 16384
 1 29_decode_forward.cuh: M >= 64
@@ -170,8 +172,12 @@
 1 29_decode_forward.cuh: m_cur >= sp_ced_cont_min_m
 1 29_decode_forward.cuh: m_cur >= sp_min_m
 1 29_decode_forward.cuh: ma < 4096
+2 29_decode_forward.cuh: ma > 1024
+1 29_decode_forward.cuh: ma >= 1024
 2 29_decode_forward.cuh: ma >= 128
 1 29_decode_forward.cuh: mb < 1024
+1 29_decode_forward.cuh: mb > 1024
+1 29_decode_forward.cuh: mb >= 1024
 2 29_decode_forward.cuh: mb >= 128
 1 ds41_ced_w2_slotbuf.cuh: M < min_m
 1 ds41_ced_w2_slotbuf.cuh: M > max_m

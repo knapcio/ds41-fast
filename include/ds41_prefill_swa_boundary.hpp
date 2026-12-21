@@ -166,8 +166,39 @@ struct ClusterAgreementResult {
     bool pp_ok              = false;
     bool swa_boundary_a     = false;
     bool swa_boundary_b     = false;
-    bool transport_mismatch = false; // All ranks voted local_ok!=0, yet base_wire disagreed
+    bool transport_mismatch = false; // Incompatible non-zero transport/split geometry across ranks
+    bool collective_failed  = false; // Host agreement collective itself failed
 };
+
+// Encode SingleBatch W2 Direct-MR fallback transport geometry into a 62-bit non-zero
+// word so ranks falling back to SingleBatch are verified to agree on band count/size.
+inline constexpr uint64_t encode_single_batch_w2_wire(
+    int M,
+    bool sp_w2_overlap_enabled,
+    bool dmr_valid,
+    int dmr_bands,
+    uint64_t dmr_q_elems,
+    int staged_sp_bands = 4
+) noexcept {
+    if (M <= 0) return 0ULL;
+    auto mix = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
+        h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        h ^= (h >> 30);
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= (h >> 27);
+        h *= 0x94D049BB133111EBULL;
+        return h ^ (h >> 31);
+    };
+    uint64_t h = 0x5342573257495245ULL; // "SBW2WIRE"
+    h = mix(h, static_cast<uint64_t>(static_cast<uint32_t>(M)));
+    h = mix(h, (sp_w2_overlap_enabled ? 1ULL : 0ULL) |
+               (dmr_valid ? 2ULL : 0ULL) |
+               (static_cast<uint64_t>(static_cast<uint32_t>(dmr_bands)) << 2) |
+               (static_cast<uint64_t>(static_cast<uint32_t>(staged_sp_bands)) << 16));
+    h = mix(h, dmr_q_elems);
+    const uint64_t masked = (h & ~kAgreeBitsMask) | 1ULL;
+    return (masked == 1ULL) ? 3ULL : masked;
+}
 
 // Encode ordinary split W2 transport & half-band geometry into a 62-bit non-zero
 // cluster-agreement word (bit 0 = 1, bits 62..63 = 0) so ranks disagreeing on
@@ -258,11 +289,12 @@ inline constexpr ClusterAgreementResult resolve_cluster_agreement(
     uint64_t base_wire
 ) noexcept {
     ClusterAgreementResult out{};
-    if (!all_words || world_size <= 0 || base_wire == 0ULL || (base_wire & kAgreeBitsMask) != 0ULL) {
+    if (!all_words || world_size <= 0 || (base_wire & kAgreeBitsMask) != 0ULL) {
         return out;
     }
     const uint64_t base_mask = ~kAgreeBitsMask;
-    bool any_zero = false;
+    bool any_zero = (base_wire == 0ULL);
+    uint64_t first_nonzero = base_wire;
     bool any_mismatch = false;
     bool all_a = true;
     bool all_b = true;
@@ -272,23 +304,54 @@ inline constexpr ClusterAgreementResult resolve_cluster_agreement(
             any_zero = true;
             continue;
         }
-        if ((w & base_mask) != base_wire) {
+        const uint64_t wb = (w & base_mask);
+        if (wb == 0ULL) {
+            any_mismatch = true;
+            continue;
+        }
+        if (first_nonzero == 0ULL) {
+            first_nonzero = wb;
+        } else if (wb != first_nonzero) {
             any_mismatch = true;
         }
         if ((w & kAgreeBitA) == 0ULL) all_a = false;
         if ((w & kAgreeBitB) == 0ULL) all_b = false;
     }
-    if (any_zero) {
-        return out; // Clean common fallback (at least one rank declined ping-pong).
-    }
+    // Check non-zero transport disagreement BEFORE any_zero so a single decline
+    // never masks mismatched W2 geometry across participating ranks.
     if (any_mismatch) {
         out.transport_mismatch = true;
-        return out; // All ranks opted in but disagreed on W2 transport/split geometry.
+        return out;
+    }
+    if (any_zero) {
+        return out; // Clean common fallback (at least one rank declined ping-pong).
     }
     out.pp_ok          = true;
     out.swa_boundary_a = all_a;
     out.swa_boundary_b = all_b;
     return out;
+}
+
+inline constexpr ClusterAgreementResult resolve_prefill_transport_agreement(
+    const uint64_t* all_pp_words,
+    const uint64_t* all_sb_words,
+    int world_size,
+    uint64_t local_pp_base,
+    uint64_t local_sb_wire
+) noexcept {
+    ClusterAgreementResult out{};
+    if (!all_pp_words || !all_sb_words || world_size <= 0 || local_sb_wire == 0ULL) {
+        out.collective_failed = true;
+        return out;
+    }
+    // Unconditionally verify SingleBatch fallback W2 transport agreement across all ranks.
+    for (int r = 0; r < world_size; ++r) {
+        if (all_sb_words[r] == 0ULL || all_sb_words[r] != local_sb_wire) {
+            out.transport_mismatch = true;
+            return out;
+        }
+    }
+    return resolve_cluster_agreement(all_pp_words, world_size, local_pp_base);
 }
 
 // Exact classification of whether microbatch row `row` in [0, m_pad) MUST be

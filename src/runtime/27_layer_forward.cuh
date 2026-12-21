@@ -131,6 +131,14 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const LayerWeights* glp_fuse_next_lw,
     bool* glp_fused_next_out
 ) {
+    if (c1_moe_pdl_redasync_fatal_) {
+        if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+        return false;
+    }
+    if (mhc_recovery_fatal_) {
+        if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
+        return false;
+    }
     if (next_attn_carry_out) next_attn_carry_out->reset();
     if (glp_fused_next_out) *glp_fused_next_out = false;
     // Structural guarantee: never fuse past an active post-layer GLP hook!

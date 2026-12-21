@@ -132,6 +132,47 @@ ds41::prefill_swa_boundary::ClusterAgreementResult Ds41Tp4Runtime::cluster_agree
     return res;
 }
 
+ds41::prefill_swa_boundary::ClusterAgreementResult Ds41Tp4Runtime::cluster_agree_prefill_transport(
+    bool local_pp_ok,
+    uint64_t pp_base_wire,
+    uint64_t sb_wire,
+    bool want_swa_boundary_a,
+    bool want_swa_boundary_b
+) noexcept {
+    ds41::prefill_swa_boundary::ClusterAgreementResult res{};
+    const int W = weights_ ? weights_->world_size() : 1;
+    if (W <= 1) {
+        res.pp_ok = local_pp_ok;
+        return res;
+    }
+    if (comm_.allgather_host_small) {
+        const uint64_t pp_word = ds41::prefill_swa_boundary::pack_cluster_agreement_word(
+            local_pp_ok, pp_base_wire, want_swa_boundary_a, want_swa_boundary_b);
+        const uint64_t local_pair[2] = {pp_word, sb_wire};
+        uint64_t all_pairs[kWorldSize * 2] = {};
+        const uint32_t seq = comm_seq_++;
+        if (!comm_.allgather_host_small(local_pair, all_pairs, sizeof(local_pair), seq)) {
+            res.collective_failed = true;
+            return res;
+        }
+        uint64_t all_pp[kWorldSize] = {};
+        uint64_t all_sb[kWorldSize] = {};
+        for (int r = 0; r < W; ++r) {
+            all_pp[r] = all_pairs[r * 2 + 0];
+            all_sb[r] = all_pairs[r * 2 + 1];
+        }
+        return ds41::prefill_swa_boundary::resolve_prefill_transport_agreement(
+            all_pp, all_sb, W, local_pp_ok ? pp_base_wire : 0ULL, sb_wire);
+    }
+    // Without allgather_host_small, verify SingleBatch wire via cluster_all_ranks_ok first.
+    if (!cluster_all_ranks_ok(sb_wire != 0ULL, sb_wire)) {
+        res.transport_mismatch = true;
+        return res;
+    }
+    res.pp_ok = cluster_all_ranks_ok(local_pp_ok, pp_base_wire);
+    return res;
+}
+
 bool Ds41Tp4Runtime::ensure_cqsp64_phys_cache(int need_m_sp, std::string* err_out, bool startup) {
     if (need_m_sp <= 0) return false;
     if (cqsp64_topk_phys_cap_ >= need_m_sp && d_cqsp64_topk_phys_ != nullptr) {
@@ -1941,19 +1982,21 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         const bool band_sh_inline = run_shared && ((I_sh & 31) == 0) &&
                                     ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
 
-        // Pass 16B: Mode 2 Direct-MR W2 Slot-5 TX (eliminates 503.3 MB/L stage_prefill_rs copy across A+B!)
+        // Pass 16B: Mode 2 Direct-MR W2 Slot-5 TX (consume cluster-agreed plan when present!)
         const auto m2_dmr_plan =
-            (use_w2_p13e && !use_l2pin &&
-             ds41::prefill_p16b::env_w2_direct_mr_tx() &&
-             comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
-             static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
-             static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
-             static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
-             d_moe_out_band_ != nullptr)
-                ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
-                      mb.m, H, comm_.w2_direct_mr_max_q_bytes, 0, 0,
-                      ds41::prefill_p16b::env_w2_direct_mr_bands())
-                : ds41::prefill_p16b::W2DirectMrBandPlan{};
+            (pp_agreed_w2_plan_.active && pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kFullPingPong)
+                ? ((mb.idx == 0) ? pp_agreed_w2_plan_.wire_a : pp_agreed_w2_plan_.wire_b)
+                : ((use_w2_p13e && !use_l2pin &&
+                    ds41::prefill_p16b::env_w2_direct_mr_tx() &&
+                    comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
+                    static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
+                    static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
+                    static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
+                    d_moe_out_band_ != nullptr)
+                       ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                             mb.m, H, comm_.w2_direct_mr_max_q_bytes, 0, 0,
+                             ds41::prefill_p16b::env_w2_direct_mr_bands())
+                       : ds41::prefill_p16b::W2DirectMrBandPlan{});
         if (mb.idx == 1) {
             last_prefill_diag_.m1_dmr_valid = m2_dmr_plan.valid ? 1 : 0;
         }
@@ -2012,6 +2055,13 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                       ds41::prefill_p24a::env_w2_p24a_l2pin_mb())
                 : ds41::prefill_p24a::P24aL2PinPlan{};
 
+            struct M2DmrTxPoisonGuard {
+                const std::function<void()>& poison;
+                bool armed = false;
+                ~M2DmrTxPoisonGuard() { if (armed && poison) poison(); }
+            } m2_dmr_poison_guard{comm_.poison_ring, false};
+
+            m2_dmr_poison_guard.armed = true;
             if (!comm_.w2_direct_mr_reserve_tx(
                     0u, dmr_q_el, m2_dmr_plan.pad_zero_start_elem, m2_dmr_plan.pad_zero_count,
                     mb.sub_out_f32, comm_stream_, m2_dmr_plan.pad_rank_mask) ||
@@ -2239,9 +2289,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 }
             }
             if (!check_cuda(cudaEventRecord(mb.ev_w2_rs, comm_stream_), "pp M2 dmr w2_rs done", err_out)) {
-                if (comm_.poison_ring) comm_.poison_ring();
                 return false;
             }
+            m2_dmr_poison_guard.armed = false;
             out_rs_launched = true;
             return true;
         }
@@ -2833,7 +2883,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             bool a_rs_done = false;
             if (!run_mb_moe_compute_mode2(mbA, L, /*already_unpacked_and_csr=*/true, a_rs_done)) return false;
             if (!a_rs_done) {
-                if (!check_cuda(cudaEventRecord(mbA.ev_ready, stream_), "pp A w2 done", err_out) ||
+                if (!check_cuda(cudaGetLastError(), "pp M2 A staged W2 producer launch", err_out) ||
+                    !check_cuda(cudaEventRecord(mbA.ev_ready, stream_), "pp A w2 done", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(comm_stream_, mbA.ev_ready, 0), "pp comm wait A w2", err_out)) {
                     return false;
                 }
@@ -2856,10 +2907,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             bool b_rs_done = false;
             if (!run_mb_moe_compute_mode2(mbB, L, /*already_unpacked_and_csr=*/false, b_rs_done)) return false;
             if (!b_rs_done) {
+                if (!check_cuda(cudaGetLastError(), "pp M2 B staged W2 producer launch", err_out)) {
+                    return false;
+                }
                 if (Mb_pad > Mb) {
-                    (void)cudaMemsetAsync(
-                        mbB.sub_out_f32 + static_cast<size_t>(Mb) * H, 0,
-                        static_cast<size_t>(Mb_pad - Mb) * H * sizeof(float), stream_);
+                    if (!check_cuda(cudaMemsetAsync(
+                            mbB.sub_out_f32 + static_cast<size_t>(Mb) * H, 0,
+                            static_cast<size_t>(Mb_pad - Mb) * H * sizeof(float), stream_),
+                            "pp M2 B staged pad memset", err_out)) {
+                        return false;
+                    }
                 }
                 if (!check_cuda(cudaEventRecord(mbB.ev_ready, stream_), "pp B w2 done", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(comm_stream_, mbB.ev_ready, 0), "pp comm wait B w2", err_out)) {
@@ -2996,7 +3053,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         reinterpret_cast<uint16_t*>(use_skip_h4b ? mbB.ffn_sub_out_bf16 : mbB.sub_out_bf16),
                         cdf, err_out) ||
                     !check_cuda(cudaEventRecord(mbA.ev_w2_rs, comm_stream_), "pp H16 CDF A done", err_out) ||
-                    !check_cuda(cudaEventRecord(mbB.ev_w2_rs, comm_stream_), "pp H16 CDF B done", err_out)) return false;
+                    !check_cuda(cudaEventRecord(mbB.ev_w2_rs, comm_stream_), "pp H16 CDF B done", err_out)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
+                    return false;
+                }
             } else if (reuse.valid) {
                 const int sm_res = ds41::prefill_p16b::env_w2_overlap_sm_reserve(true);
                 const bool discard = reuse.native_p24a && ds41::prefill_p16b::env_w2_band_discard_l2();
@@ -3179,26 +3239,34 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                               rows, H, comm_.w2_direct_mr_max_q_bytes, 0, 0, half_pref_bands)
                         : ds41::prefill_p16b::W2DirectMrBandPlan{};
             };
-            const auto wire_a = half_wire(Ma), wire_b = half_wire(Mb);
-            // FlashOverlap Decoupled W2 TX: decide ONCE transaction-wide across Split-AB
-            // (both wire_a and wire_b must be valid, >= 2 bands, and strictly above the
-            // cluster-negotiated pairwise threshold; no mixed fallback-A / decoupled-B!).
-            const int h16_decoupled_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
-            const uint32_t h16_ring_slots = comm_.w2_direct_mr_ring_slots;
-            const bool h16_use_decoupled_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_split_ab(
-                h16_decoupled_mode, resw2,
-                wire_a.valid, wire_a.num_bands, wire_a.q_elems * sizeof(float),
-                wire_b.valid, wire_b.num_bands, wire_b.q_elems * sizeof(float),
-                comm_.w2_direct_mr_pairwise_min_bytes,
-                static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
-                    static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
-                h16_ring_slots);
+            const bool h16_use_agreed = pp_agreed_w2_plan_.active &&
+                pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3;
+            const auto wire_a = h16_use_agreed ? pp_agreed_w2_plan_.wire_a : half_wire(Ma);
+            const auto wire_b = h16_use_agreed ? pp_agreed_w2_plan_.wire_b : half_wire(Mb);
+            // FlashOverlap Decoupled W2 TX: consume cluster-agreed plan when active!
+            const int h16_decoupled_mode = h16_use_agreed
+                ? pp_agreed_w2_plan_.decoupled_mode
+                : ds41::prefill_p24a::env_w2_decoupled_tx_mode();
+            const uint32_t h16_ring_slots = h16_use_agreed
+                ? pp_agreed_w2_plan_.ring_slots
+                : comm_.w2_direct_mr_ring_slots;
+            const bool h16_use_decoupled_tx = h16_use_agreed
+                ? pp_agreed_w2_plan_.decoupled_tx
+                : ds41::prefill_p24a::can_use_w2_decoupled_tx_split_ab(
+                      h16_decoupled_mode, resw2,
+                      wire_a.valid, wire_a.num_bands, wire_a.q_elems * sizeof(float),
+                      wire_b.valid, wire_b.num_bands, wire_b.q_elems * sizeof(float),
+                      comm_.w2_direct_mr_pairwise_min_bytes,
+                      static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
+                          static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
+                      h16_ring_slots);
             const bool h16_decoupled_late_rx = h16_use_decoupled_tx && (h16_decoupled_mode >= 2);
             const int h16_decoupled_total_bands = h16_use_decoupled_tx
                 ? (wire_a.num_bands + wire_b.num_bands) : 0;
             // Without either Direct-MR plan the two FP32 halves are contiguous.
             // Project once into both, then retain the original RS events and padding.
-            const bool joint_staged = resw2 && !wire_a.valid && !wire_b.valid &&
+            const bool joint_staged = (h16_use_agreed ? pp_agreed_w2_plan_.joint_staged
+                                                      : (resw2 && !wire_a.valid && !wire_b.valid)) &&
                                       (!run_shared || d_shared_out_);
             if (joint_staged) {
                 last_prefill_diag_.m1_dmr_valid = 0;
@@ -3708,7 +3776,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 return false;
             }
             if (!h16_a_rs_done) {
-                if (!check_cuda(cudaEventRecord(mbA.ev_ready, stream_), "pp H16 A w2 done", err_out) ||
+                if (!check_cuda(cudaGetLastError(), "pp H16 A staged W2 producer launch", err_out) ||
+                    !check_cuda(cudaEventRecord(mbA.ev_ready, stream_), "pp H16 A w2 done", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(comm_stream_, mbA.ev_ready, 0), "pp H16 comm wait A w2", err_out)) {
                     return false;
                 }
@@ -3738,10 +3807,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     stream_);
             }
             if (!h16_b_rs_done) {
+                if (!check_cuda(cudaGetLastError(), "pp H16 B staged W2 producer launch", err_out)) {
+                    return false;
+                }
                 if (Mb_pad > Mb) {
-                    (void)cudaMemsetAsync(
-                        mbB.sub_out_f32 + static_cast<size_t>(Mb) * H, 0,
-                        static_cast<size_t>(Mb_pad - Mb) * H * sizeof(float), stream_);
+                    if (!check_cuda(cudaMemsetAsync(
+                            mbB.sub_out_f32 + static_cast<size_t>(Mb) * H, 0,
+                            static_cast<size_t>(Mb_pad - Mb) * H * sizeof(float), stream_),
+                            "pp H16 B staged pad memset", err_out)) {
+                        return false;
+                    }
                 }
                 if (!check_cuda(cudaEventRecord(mbB.ev_ready, stream_), "pp H16 B w2 done", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(comm_stream_, mbB.ev_ready, 0), "pp H16 comm wait B w2", err_out)) {
@@ -3842,12 +3917,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
                 }
                 }
-                // Pass 16B: Direct-MR W2 Slot-5 TX + In-Band L2-Hot shared_w2 in Mode 1 (`DS41_PREFILL_INBAND_SHARED_W2=1`)
-                const auto mode1_direct_plan = ds41::prefill_p16b::plan_mode1_direct(
-                    Ma, Mb, comm_.w2_direct_mr_max_q_bytes, ds41::prefill_p16b::env_w2_direct_mr_bands(),
-                    /*p16l_valid=*/false, use_w2_p13e, m1_use_l2pin, ds41::prefill_p16b::env_w2_direct_mr_tx(),
-                    comm_.w2_direct_mr_enabled, comm_.w2_direct_mr_ring_ds && comm_.w2_direct_mr_reserve_tx &&
-                        comm_.w2_direct_mr_signal_tx && comm_.w2_direct_mr_wait_reduce, d_moe_out_band_ != nullptr);
+                // Pass 16B: Direct-MR W2 Slot-5 TX + In-Band L2-Hot shared_w2 in Mode 1 (consume agreed plan!)
+                const auto mode1_direct_plan =
+                    (pp_agreed_w2_plan_.active &&
+                     pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kAttnPingPongUnifiedMoe)
+                        ? pp_agreed_w2_plan_.m1_direct
+                        : ds41::prefill_p16b::plan_mode1_direct(
+                              Ma, Mb, comm_.w2_direct_mr_max_q_bytes, ds41::prefill_p16b::env_w2_direct_mr_bands(),
+                              /*p16l_valid=*/false, use_w2_p13e, m1_use_l2pin, ds41::prefill_p16b::env_w2_direct_mr_tx(),
+                              comm_.w2_direct_mr_enabled, comm_.w2_direct_mr_ring_ds && comm_.w2_direct_mr_reserve_tx &&
+                                  comm_.w2_direct_mr_signal_tx && comm_.w2_direct_mr_wait_reduce, d_moe_out_band_ != nullptr);
                 const auto& m1_dmr_plan = mode1_direct_plan.wire;
                 if (pp_prof.active()) {
                     pp_prof.gates().m1_direct = mode1_direct_plan.reason;
@@ -3958,6 +4037,13 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                               ds41::prefill_p24a::env_w2_p24a_l2pin_mb())
                         : ds41::prefill_p24a::P24aL2PinPlan{};
 
+                    struct M1DmrTxPoisonGuard {
+                        const std::function<void()>& poison;
+                        bool armed = false;
+                        ~M1DmrTxPoisonGuard() { if (armed && poison) poison(); }
+                    } m1_dmr_poison_guard{comm_.poison_ring, false};
+
+                    m1_dmr_poison_guard.armed = true;
                     if (!comm_.w2_direct_mr_reserve_tx(
                             0u, dmr_q_el, m1_dmr_plan.pad_zero_start_elem, m1_dmr_plan.pad_zero_count,
                             d_sub_out_, comm_stream_, m1_dmr_plan.pad_rank_mask) ||
@@ -4152,9 +4238,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     }
                     if (!check_cuda(cudaEventRecord(mbA.ev_w2_rs, comm_stream_), "pp M1 dmr A w2_rs", err_out) ||
                         !check_cuda(cudaEventRecord(mbB.ev_w2_rs, comm_stream_), "pp M1 dmr B w2_rs", err_out)) {
-                        if (comm_.poison_ring) comm_.poison_ring();
                         return false;
                     }
+                    m1_dmr_poison_guard.armed = false;
                     m1_prev_stitch_bands = 0;
                 } else {
                 const bool staged_p24a = m1_staged_candidate && use_p24a_m1 && !m1_use_l2pin &&
@@ -4278,10 +4364,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                 H, nt0, cur_nt, m1_band_cols, bd * m1_band_cols, /*shared_in_band=*/m1_inband_sh);
                         }
                     }
+                    if (!check_cuda(cudaGetLastError(), "pp M1 staged W2 producer launch", err_out)) {
+                        return false;
+                    }
                     if (Mb_pad > Mb) {
-                        (void)cudaMemsetAsync(
-                            d_band_f32 + static_cast<size_t>(M) * m1_band_cols, 0,
-                            static_cast<size_t>(Mb_pad - Mb) * m1_band_cols * sizeof(float), stream_);
+                        if (!check_cuda(cudaMemsetAsync(
+                                d_band_f32 + static_cast<size_t>(M) * m1_band_cols, 0,
+                                static_cast<size_t>(Mb_pad - Mb) * m1_band_cols * sizeof(float), stream_),
+                                "pp M1 staged pad memset", err_out)) {
+                            return false;
+                        }
                     }
                     sg_band.stop();
                     if (!check_cuda(cudaEventRecord(sp_w2_ev_[bd], stream_), "pp M1 w2 band ev", err_out) ||

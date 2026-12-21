@@ -824,6 +824,37 @@ def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
     with open(os.path.join(ptx_cap_dir, "tu2.ptx"), "w", encoding="utf-8") as fh:
         fh.write(ptx_rev_ok)
     assert not scan_mod.scan_ptx_dir(scan_mod.Path(ptx_cap_dir))[0]
+    # Pass 2 P1-4 + P2-5 regressions:
+    # 1. Reviewed PTX function closes on same line that an unlisted entry begins
+    ptx_same_line_close_open = (
+        ptx_hdr
+        + f".visible .entry {rev_fn}() {{\n  ret;\n}} .visible .entry bad() {{\n"
+        + "  ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4];\n  ret;\n}\n"
+    )
+    assert not scan_mod.scan_ptx_text(ptx_same_line_close_open)[0]
+    # 2. Unlisted PTX function whose name is a reviewed name followed by '$'
+    ptx_dollar_suffix = (
+        ptx_hdr
+        + f".visible .entry {rev_fn}$() {{\n"
+        + "  ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4];\n  ret;\n}\n"
+    )
+    assert not scan_mod.scan_ptx_text(ptx_dollar_suffix)[0]
+    # 3. PTX .file string literals containing comment delimiters surrounding an unlisted function
+    ptx_quoted_comment = (
+        ptx_hdr
+        + '.file 1 "a/*b.cu"\n'
+        + ".visible .entry bad_hidden() {\n"
+        + "  ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4];\n  ret;\n}\n"
+        + '.file 2 "c*/d.cu"\n'
+    )
+    assert not scan_mod.scan_ptx_text(ptx_quoted_comment)[0]
+    # 4. Unreviewed SASS op on a Function : header line MUST fail closed
+    sass_hdr_op = f"Function : {rev_fn} ; LDG.E.256 R4, [R2.64] ;\n  /*0010*/ NOP ;\n"
+    assert not scan_mod.scan_sass_text(sass_hdr_op)[0]
+    # 5. API max_hits=0 MUST still return ok=False for violations (SASS, PTX, and ptx_dir)
+    assert not scan_mod.scan_sass_text(sass_bad, max_hits=0)[0]
+    assert not scan_mod.scan_ptx_text(ptx_rev_nc, max_hits=0)[0]
+    assert not scan_mod.scan_ptx_dir(scan_mod.Path(ptx_cap_dir), max_hits=0)[0]
     ptx_clean = (
         ptx_hdr
         + "/* multiline comment:\n   ld.global.v8.u32 {r0,r1,r2,r3,r4,r5,r6,r7}, [rd];\n*/\n"

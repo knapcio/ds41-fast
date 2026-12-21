@@ -52,15 +52,14 @@ PTX_VERSION_DIR_RE = re.compile(r"^\s*\.version\s+\d+\.\d+\b")
 
 SASS_256_RE = re.compile(r"\b((?:LDG|STG|LD|ST)(?:\.[A-Z0-9_]+)*\.256(?:\.[A-Z0-9_]+)*)\b")
 SASS_INSN_RE = re.compile(r"\b[A-Z][A-Z0-9_.]*\b[^;]*;")
-PTX_WIDE_256_RE = re.compile(
-    r"\b((?:ld|st)(?:\.[\w:]+)*\.(?:v8\.[bsuf]32|v4\.[bsuf]64)(?:\.[\w:]+)*)\b"
+PTX_WIDE_256_FULL_RE = re.compile(
+    r"(?:ld|st)(?:\.[\w:]+)*\.(?:v8\.[bsuf]32|v4\.[bsuf]64)(?:\.[\w:]+)*"
 )
-PTX_INSN_RE = re.compile(r"^(?:@!?%?\w+\s+)?[a-z][a-z0-9_.]*\b[^;]*;")
-PTX_FUNC_START_RE = re.compile(r"^(?:\.(?:visible|extern|weak)\s+)*\.(?:entry|func)\b")
-PTX_FUNC_NAME_RE = re.compile(
-    r"^(?:\.(?:visible|extern|weak)\s+)*\.(?:entry|func)\s+(?:\([^)]*\)\s*)?([A-Za-z0-9_$.]+)\b"
+PTX_LEX_TOKEN_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|\n|[{}();]|[A-Za-z0-9_$.:]+'
 )
-SASS_FUNC_RE = re.compile(r"^\s*Function\s*:\s*(.+?)\s*$")
+SASS_FUNC_PREFIX_RE = re.compile(r"^\s*Function\s*:")
+SASS_FUNC_RE = re.compile(r"^\s*Function\s*:\s*([A-Za-z0-9_$.<>:,()\[\]\s*&~+-]+?)\s*$")
 NO_DEVICE_CODE = "does not contain device code"
 
 # Reviewed sm_121a baseline manifest (shipped v0.8.0 CUDA 13.0: 67 ops / 20 funcs;
@@ -151,13 +150,16 @@ def load_manifest_json(path: Path) -> Dict[str, ManifestEntry]:
     return out
 
 
-C_COMMENT_RE = re.compile(r"/\*.*?(?:\*/|\Z)|//[^\n]*", re.DOTALL)
+# Preserve quoted strings (e.g. PTX `.file 1 "foo/*bar*/.cu"`) while stripping C/C++ comments.
+C_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|/\*.*?(?:\*/|\Z)|//[^\n]*', re.DOTALL)
 
 
 def strip_c_comments_preserve_lines(text: str) -> str:
-    """Strip C/C++ `//` and multiline `/* ... */` comments while preserving exact line numbers."""
+    """Strip C/C++ `//` and multiline `/* ... */` comments while preserving quoted strings and line numbers."""
     def _repl(m: re.Match[str]) -> str:
         s = m.group(0)
+        if s.startswith('"'):
+            return s
         if s.startswith("//"):
             return ""
         nl = s.count("\n")
@@ -286,13 +288,25 @@ def scan_sass_text(
     func_count = 0
     insn_count = 0
     cur_occ_count = 0
+    violation_count = 0
     total_counts: Dict[str, int] = collections.defaultdict(int)
     hits: List[Tuple[int, str, str]] = []
 
     for idx, code_line in enumerate(code_lines):
         raw_line = raw_lines[idx] if idx < len(raw_lines) else code_line
-        fm = SASS_FUNC_RE.match(code_line)
-        if fm:
+        if SASS_FUNC_PREFIX_RE.match(code_line):
+            # Reject ambiguous Function header lines that also contain `;` or `.256` ops.
+            if ";" in code_line or SASS_256_RE.search(code_line):
+                violation_count += 1
+                if len(hits) < max_hits:
+                    hits.append((idx + 1, cur_func, f"ambiguous SASS Function header: {raw_line.strip()}"))
+                continue
+            fm = SASS_FUNC_RE.match(code_line)
+            if not fm:
+                violation_count += 1
+                if len(hits) < max_hits:
+                    hits.append((idx + 1, cur_func, f"malformed SASS Function header: {raw_line.strip()}"))
+                continue
             cur_func = fm.group(1)
             func_count += 1
             cur_occ_count = 0
@@ -321,8 +335,10 @@ def scan_sass_text(
                         f"total count {total_counts[cur_func]} > cap {max_tot}: "
                         f"{raw_line.strip()}"
                     )
-            if violation is not None and len(hits) < max_hits:
-                hits.append((idx + 1, cur_func, violation))
+            if violation is not None:
+                violation_count += 1
+                if len(hits) < max_hits:
+                    hits.append((idx + 1, cur_func, violation))
 
     if require_structure and (func_count == 0 or insn_count == 0):
         return (
@@ -330,9 +346,38 @@ def scan_sass_text(
             "empty or incomplete SASS disassembly (missing 'Function :' section or decoded instructions)",
             hits,
         )
-    if hits:
+    if violation_count > 0:
         return False, None, hits
     return True, None, []
+
+
+def _parse_ptx_decl_name(tokens: Sequence[str]) -> str:
+    """Extract the exact complete PTX function identifier from declaration header tokens."""
+    i = 0
+    n = len(tokens)
+    while i < n and tokens[i] in (".visible", ".extern", ".weak"):
+        i += 1
+    if i >= n or tokens[i] not in (".entry", ".func"):
+        return "<unparsed>"
+    i += 1
+    # Optional return-parameter list `(...)` on `.func`
+    if i < n and tokens[i] == "(":
+        depth = 0
+        while i < n:
+            if tokens[i] == "(":
+                depth += 1
+            elif tokens[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+    if i >= n:
+        return "<unparsed>"
+    name = tokens[i]
+    if name in ("(", ")", "{", "}", ";") or name.startswith('"') or name.startswith("."):
+        return "<unparsed>"
+    return name
 
 
 def scan_ptx_text(
@@ -344,7 +389,7 @@ def scan_ptx_text(
     allowed_manifest: Optional[Mapping[str, ManifestEntry]] = DEFAULT_SM121_PTX_256_MANIFEST,
     shared_total_counts: Optional[Dict[str, int]] = None,
 ) -> Tuple[bool, Optional[str], List[Tuple[int, str]]]:
-    """Scan PTX text for unreviewed or regressed 256-bit `.v8.[bsuf]32` / `.v4.[bsuf]64` ops."""
+    """Scan PTX text in lexical order for unreviewed or regressed 256-bit load/store ops."""
     stripped = strip_c_comments_preserve_lines(ptx_text)
     raw_lines = ptx_text.splitlines()
     code_lines = stripped.splitlines()
@@ -352,71 +397,97 @@ def scan_ptx_text(
 
     has_version = False
     targets: List[Tuple[int, str]] = []
-    has_body = False
-    cur_func = "<none>"
-    cur_occ_count = 0
-    in_decl = False
-    decl_buf = ""
-    brace_depth = 0
-    in_func_body = False
-    total_counts: Dict[str, int] = (
-        shared_total_counts if shared_total_counts is not None else collections.defaultdict(int)
-    )
-    hits: List[Tuple[int, str]] = []
-
-    def _finish_decl(buf: str) -> str:
-        collapsed = " ".join(buf.split())
-        nm = PTX_FUNC_NAME_RE.match(collapsed)
-        return nm.group(1) if nm else "<unparsed>"
-
-    for idx, code_line in enumerate(code_lines):
-        raw_line = raw_lines[idx] if idx < len(raw_lines) else code_line
-        sline = code_line.strip()
+    for code_line in code_lines:
         if PTX_VERSION_DIR_RE.match(code_line):
             has_version = True
         tm = PTX_TARGET_DIR_RE.match(code_line)
         if tm:
             targets.append((int(tm.group(1)), tm.group(2)))
-        elif sline and not PTX_VERSION_DIR_RE.match(code_line):
-            if not in_func_body and not in_decl and PTX_FUNC_START_RE.match(sline):
+
+    has_body = False
+    cur_func = "<none>"
+    cur_occ_count = 0
+    in_decl = False
+    decl_tokens: List[str] = []
+    brace_depth = 0
+    in_func_body = False
+    stmt_has_non_dir_token = False
+    violation_count = 0
+    total_counts: Dict[str, int] = (
+        shared_total_counts if shared_total_counts is not None else collections.defaultdict(int)
+    )
+    hits: List[Tuple[int, str]] = []
+
+    line_no = 1
+    for tm in PTX_LEX_TOKEN_RE.finditer(stripped):
+        tok = tm.group(0)
+        if tok == "\n":
+            line_no += 1
+            continue
+        if tok.startswith('"'):
+            continue
+
+        if tok == "{":
+            if brace_depth == 0:
+                if in_decl:
+                    cur_func = _parse_ptx_decl_name(decl_tokens)
+                    in_decl = False
+                    decl_tokens = []
+                    in_func_body = True
+                    cur_occ_count = 0
+                else:
+                    cur_func = "<none>"
+            brace_depth += 1
+            continue
+
+        if tok == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+                if brace_depth == 0:
+                    in_func_body = False
+                    cur_func = "<none>"
+                    cur_occ_count = 0
+            continue
+
+        if tok == ";":
+            if in_decl and brace_depth == 0:
+                in_decl = False
+                decl_tokens = []
+                cur_func = "<none>"
+                cur_occ_count = 0
+            elif stmt_has_non_dir_token:
+                has_body = True
+            stmt_has_non_dir_token = False
+            continue
+
+        if brace_depth == 0:
+            if not in_decl and tok in (".entry", ".func"):
                 in_decl = True
-                decl_buf = ""
+                decl_tokens = [tok]
                 cur_func = "<unparsed>"
                 cur_occ_count = 0
                 has_body = True
+                continue
             if in_decl:
-                # Accumulate comment-stripped declaration header across lines until '{' or ';'.
-                cut_brace = sline.find("{")
-                cut_semi = sline.find(";")
-                if cut_brace >= 0 and (cut_semi < 0 or cut_brace < cut_semi):
-                    decl_buf += " " + sline[:cut_brace]
-                    cur_func = _finish_decl(decl_buf)
-                    in_decl = False
-                    decl_buf = ""
-                    in_func_body = True
-                elif cut_semi >= 0:
-                    decl_buf += " " + sline[:cut_semi]
-                    cur_func = "<none>"
-                    in_decl = False
-                    decl_buf = ""
-                else:
-                    decl_buf += " " + sline
-            elif PTX_INSN_RE.match(sline):
-                has_body = True
+                decl_tokens.append(tok)
+                continue
 
-        # Check every 256-bit PTX op on the comment-stripped line (never stop at first).
-        for m in PTX_WIDE_256_RE.finditer(code_line):
-            opcode = m.group(1)
+        if not tok.startswith(".") and tok not in ("(", ")"):
+            stmt_has_non_dir_token = True
+
+        # Exact complete-token match against 256-bit PTX load/store opcodes.
+        if PTX_WIDE_256_FULL_RE.fullmatch(tok):
             cur_occ_count += 1
             total_counts[cur_func] = total_counts.get(cur_func, 0) + 1
+            raw_line = raw_lines[line_no - 1] if 0 < line_no <= len(raw_lines) else tok
             rule = manifest.get(cur_func)
             violation: Optional[str] = None
             if rule is None:
                 violation = f"[{cur_func}] unlisted function: {raw_line.strip()}"
             else:
                 max_occ, max_tot, allowed_ops = rule
-                if opcode not in allowed_ops:
-                    violation = f"[{cur_func}] unreviewed opcode {opcode}: {raw_line.strip()}"
+                if tok not in allowed_ops:
+                    violation = f"[{cur_func}] unreviewed opcode {tok}: {raw_line.strip()}"
                 elif cur_occ_count > max_occ:
                     violation = (
                         f"[{cur_func}] per-occurrence count {cur_occ_count} > cap {max_occ}: "
@@ -427,16 +498,10 @@ def scan_ptx_text(
                         f"[{cur_func}] total count {total_counts[cur_func]} > cap {max_tot}: "
                         f"{raw_line.strip()}"
                     )
-            if violation is not None and len(hits) < max_hits:
-                hits.append((idx + 1, violation))
-
-        if in_func_body:
-            brace_depth += code_line.count("{") - code_line.count("}")
-            if brace_depth <= 0:
-                brace_depth = 0
-                in_func_body = False
-                cur_func = "<none>"
-                cur_occ_count = 0
+            if violation is not None:
+                violation_count += 1
+                if len(hits) < max_hits:
+                    hits.append((line_no, violation))
 
     if require_structure and (not has_version or not targets or not has_body):
         return (
@@ -446,7 +511,7 @@ def scan_ptx_text(
         )
     if check_targets_loadable and not any(is_loadable_ptx(n, s) for n, s in targets):
         return False, "embedded PTX .target directives are not loadable on sm_121", hits
-    if hits:
+    if violation_count > 0:
         return False, None, hits
     return True, None, []
 
@@ -495,6 +560,8 @@ def scan_ptx_dir(
         )
         if struct_err:
             errors.append(f"{ptx_file}: {struct_err}")
+        elif not ok and not hits:
+            errors.append(f"{ptx_file}: unreviewed or regressed 256-bit PTX op(s) found")
         for line_no, snippet in hits:
             errors.append(f"{ptx_file}:{line_no}: forbidden 256-bit PTX op: {snippet}")
     return len(errors) == 0, len(ptx_files), errors

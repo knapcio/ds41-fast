@@ -37,7 +37,14 @@ bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
     (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_);
     int ctr_idx = 0;
 
+    struct Cdfp16TxPoisonGuard {
+        const std::function<void()>& poison;
+        bool armed = false;
+        ~Cdfp16TxPoisonGuard() { if (armed && poison) poison(); }
+    } cdf_poison_guard{comm_.poison_ring, false};
+
     ScopeGuard reserve(profile.pp, L, Stage::kCommW2Rs, comm_stream_);
+    cdf_poison_guard.armed = true;
     if (!comm_.w2_direct_mr_cdfp16_reserve_tx(
             0, B, q_el, max_sl, r1_cb,
             plan.pad_zero_start_elem, plan.pad_zero_count, d_local_q_base, comm_stream_) ||
@@ -147,6 +154,9 @@ bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
             }
         }
 
+        if (!check_cuda(cudaGetLastError(), "p16l CDFP16 W2 producer launch", err_out)) {
+            return false;
+        }
         if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "p16l w2_ev", err_out) ||
             !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[b], 0), "p16l comm wait w2_ev", err_out)) {
             return false;
@@ -175,7 +185,11 @@ bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
             return false;
         }
     }
-    return check_cuda(cudaGetLastError(), "run_w2_direct_mr_cdfp16_bands", err_out);
+    if (!check_cuda(cudaGetLastError(), "run_w2_direct_mr_cdfp16_bands", err_out)) {
+        return false;
+    }
+    cdf_poison_guard.armed = false;
+    return true;
 }
 
 bool Ds41Tp4Runtime::run_moe_sublayer(
@@ -1562,6 +1576,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                       ds41::prefill_p24a::env_w2_p24a_l2pin_mb())
                 : ds41::prefill_p24a::P24aL2PinPlan{};
 
+            struct SbDmrTxPoisonGuard {
+                const std::function<void()>& poison;
+                bool armed = false;
+                ~SbDmrTxPoisonGuard() { if (armed && poison) poison(); }
+            } sb_dmr_poison_guard{comm_.poison_ring, false};
+
+            sb_dmr_poison_guard.armed = true;
             if (!comm_.w2_direct_mr_reserve_tx(
                     0u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
                     d_moe_out, comm_stream_, direct_mr_plan.pad_rank_mask) ||
@@ -1872,11 +1893,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
             if (!check_cuda(cudaEventRecord(sp_comm_done_ev_, comm_stream_), "sp_comm_done_ev dmr record", err_out) ||
                 !check_cuda(cudaStreamWaitEvent(stream_, sp_comm_done_ev_, 0), "stream wait sp_comm_done_ev dmr", err_out)) {
-                if (comm_.poison_ring) comm_.poison_ring();
                 return false;
             }
             if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
-            return check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr_done", err_out);
+            if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr_done", err_out)) {
+                return false;
+            }
+            sb_dmr_poison_guard.armed = false;
+            return true;
         }
         if (do_sp_w2_overlap) {
             const int tiles_per_col_band = n_tiles256 / num_sp_bands; // 5 (4x1280), 4 (5x1024 @ 4K), or 2 (10x512 @ 8K)
@@ -1912,6 +1936,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         const int cur_nt = std::min(nt_per_band, nt_end - nt0);
                         launch_c4_band(nt0, cur_nt, d_band_f32, band_cols, b * band_cols, d_moe_work_ctr_ + (ctr_idx++), band_sm);
                     }
+                }
+                if (!check_cuda(cudaGetLastError(), "run_moe_sublayer staged W2 producer launch", err_out)) {
+                    return false;
                 }
                 if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "sp_w2_ev record", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[b], 0), "comm_stream wait sp_w2_ev", err_out)) {

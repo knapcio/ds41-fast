@@ -452,6 +452,30 @@ int main() {
         };
         const auto r_dec = sb::resolve_cluster_agreement(all_decline, 4, w_b10);
         assert(!r_dec.pp_ok && !r_dec.transport_mismatch);
+
+        // Pass 2 P0-2 regression: [10 bands, 20 bands, 10 bands, 0 decline] MUST NOT suppress transport_mismatch!
+        const uint64_t mixed_with_zero[4] = {
+            sb::pack_cluster_agreement_word(true, w_b10, false, false),
+            sb::pack_cluster_agreement_word(true, w_b20, false, false),
+            sb::pack_cluster_agreement_word(true, w_b10, false, false),
+            0ULL,
+        };
+        const auto r_mix = sb::resolve_cluster_agreement(mixed_with_zero, 4, w_b10);
+        assert(!r_mix.pp_ok && r_mix.transport_mismatch);
+        const auto r_mix_from_zero = sb::resolve_cluster_agreement(mixed_with_zero, 4, 0ULL);
+        assert(!r_mix_from_zero.pp_ok && r_mix_from_zero.transport_mismatch);
+
+        // Pass 2 P0-2 regression: SingleBatch fallback W2 band mismatch (10 vs 20) MUST fail closed even when all decline PP!
+        const uint64_t sb10 = sb::encode_single_batch_w2_wire(16384, true, true, 10, 2097152ULL);
+        const uint64_t sb20 = sb::encode_single_batch_w2_wire(16384, true, true, 20, 1048576ULL);
+        assert(sb10 != 0ULL && sb20 != 0ULL && sb10 != sb20);
+        const uint64_t all_zero_pp[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+        const uint64_t sb_ok_arr[4] = {sb10, sb10, sb10, sb10};
+        const uint64_t sb_bad_arr[4] = {sb10, sb20, sb10, sb10};
+        const auto r_sb_ok = sb::resolve_prefill_transport_agreement(all_zero_pp, sb_ok_arr, 4, 0ULL, sb10);
+        assert(!r_sb_ok.pp_ok && !r_sb_ok.transport_mismatch && !r_sb_ok.collective_failed);
+        const auto r_sb_bad = sb::resolve_prefill_transport_agreement(all_zero_pp, sb_bad_arr, 4, 0ULL, sb10);
+        assert(!r_sb_bad.pp_ok && r_sb_bad.transport_mismatch);
     }
 
     std::printf("[PASS] test_w4_swa_boundary_host: all env, geometry, cluster-agreement, and A->B poison checks passed.\n");
