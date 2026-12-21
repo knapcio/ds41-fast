@@ -888,10 +888,12 @@ inline cudaError_t launch_cdfp16_ring_reducescatter_f32_to_bf16(
         const size_t r1_bytes = r1_wire_bytes(cnt);
         const size_t bmap_bytes = bitmap_bytes(cnt);
         const size_t patch_slot_stride = r2_max_patch_wire_bytes(cnt);
+        cudaError_t lerr = cudaSuccess;
 
         // ---- Step 1: Round-1 Encode -> Ring TX (`PREFILL_RS_F32_TO_BF16`) ----
         if (d_ds) {
             ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(d_ctrl, d_ds);
+            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         }
         const size_t n_full_blocks = cnt >> 5;
         if (n_full_blocks > 0u) {
@@ -900,18 +902,22 @@ inline cudaError_t launch_cdfp16_ring_reducescatter_f32_to_bf16(
             ds41_cdfp16_encode_4q_ring_tx_kernel<<<dim3(enc_x, 4u), 256, 0, stream>>>(
                 d_ctrl, d_in, q_elems, chunk_off, cnt, codes_bytes, r1_bytes,
                 ws.emax_stride_bytes, ws.d_codes_self, ws.d_emax_self, ws.d_emax_peer_tx, d_ds);
+            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         }
         if ((cnt & 31u) != 0u) {
             ds41_cdfp16_encode_4q_ring_tx_tail_kernel<<<4, 32, 0, stream>>>(
                 d_ctrl, d_in, q_elems, chunk_off, cnt, codes_bytes, r1_bytes,
                 ws.emax_stride_bytes, ws.d_codes_self, ws.d_emax_self, ws.d_emax_peer_tx, d_ds);
+            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         }
         ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
             d_ctrl, ds41::comm::GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
             static_cast<uint64_t>(r1_bytes / sizeof(float)),
             static_cast<uint32_t>(sizeof(float)), r1_flags, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         ds41::comm::ds41_ring_wait_ready_1thread_kernel<<<1, 32, 0, stream>>>(
             d_ctrl, static_cast<uint64_t>(r1_bytes / sizeof(float)), 40000000u, 0ull, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
         // ---- Step 2: Certify + Reduce4 Directly from Ring RX + Conditional Overflow Backup ----
         const int n_ctas = certify_num_ctas(cnt);
@@ -920,17 +926,21 @@ inline cudaError_t launch_cdfp16_ring_reducescatter_f32_to_bf16(
             d_ctrl, ws.d_codes_self, ws.d_emax_self, cnt, codes_bytes,
             d_out_bf16 + chunk_off, ws.bitmap_ptr(self_rank),
             ws.d_stash, stash_cap, ws.d_cta_counts, ws.d_cta_overflow, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         cdfp16_scan_cta_counts_kernel<<<1, 256, 0, stream>>>(
             ws.d_cta_counts, n_ctas, ws.d_cta_offsets, ws.d_n_uncert_self);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         const unsigned int bkp_blocks = static_cast<unsigned int>(
             std::min<size_t>(cap_blocks, std::max<size_t>(1u, ((3u * (r1_bytes >> 4)) + 255u) / 256u)));
         ds41_cdfp16_backup_r1_if_overflow_kernel<<<bkp_blocks, 256, 0, stream>>>(
             d_ctrl, ws.d_cta_overflow, n_ctas, r1_bytes, ws.r1_backup_stride,
             ws.d_r1_rx_backup, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
         // ---- Step 3: Round-2a Bitmap Broadcast (`ALLGATHER_BYTES_1HOP`) ----
         if (d_ds) {
             ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(d_ctrl, d_ds);
+            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         }
         const size_t bm_stage_work = ((bmap_bytes & 15u) == 0u) ? (bmap_bytes >> 4) : bmap_bytes;
         const unsigned int bm_stage_blk = static_cast<unsigned int>(
@@ -938,11 +948,14 @@ inline cudaError_t launch_cdfp16_ring_reducescatter_f32_to_bf16(
         ds41::comm::ds41_ring_stage_tx_bytes_kernel<<<bm_stage_blk, 256, 0, stream>>>(
             d_ctrl, reinterpret_cast<const uint8_t*>(ws.bitmap_ptr(self_rank)),
             static_cast<uint64_t>(bmap_bytes), d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
             d_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BYTES_1HOP,
             static_cast<uint64_t>(bmap_bytes), 1u, r1_flags, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
             d_ctrl, static_cast<uint64_t>(bmap_bytes), 40000000u, 0ull, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         const size_t bm_unpack_work = ((bmap_bytes & 15u) == 0u)
             ? ((3u * bmap_bytes) >> 4) : (3u * bmap_bytes);
         const unsigned int bm_unpack_blk = static_cast<unsigned int>(
@@ -952,43 +965,53 @@ inline cudaError_t launch_cdfp16_ring_reducescatter_f32_to_bf16(
             static_cast<uint64_t>(bmap_bytes),
             static_cast<uint64_t>(ws.bmap_stride_bytes),
             0ull, 0ull, /*skip_self=*/1u, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
         // ---- Step 4: Pack 3 Peer Sparse Patches -> Stage Variable TX -> Signal Round-2b ----
         if (d_ds) {
             ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(d_ctrl, d_ds);
+            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         }
         for (int k = 0; k < 3; ++k) {
             const int peer = ds41::comm::ring_peer_rank(self_rank, k);
             launch_bitmap_to_uncert_idx(
                 ws.bitmap_ptr(peer), cnt, ws.d_scan_counts, ws.d_scan_offsets,
                 ws.d_uncert_idx, ws.d_peer_n_uncert + k, stream);
+            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
             launch_pack_patch(
                 d_in + static_cast<size_t>(peer) * q_elems + chunk_off,
                 ws.emax_peer_tx_ptr(k), ws.d_uncert_idx, ws.d_peer_n_uncert + k,
                 ws.d_patch_low11_4r[peer], ws.d_patch_esc32_4r[peer],
                 ws.d_n_esc32_4r + peer, stream);
+            if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         }
         const unsigned int patch_x = std::max<unsigned int>(1u, std::min<unsigned int>(cap_blocks, 16u));
         ds41_cdfp16_stage_var_patch_tx_kernel<<<dim3(patch_x, 3u), 256, 0, stream>>>(
             d_ctrl, patch_slot_stride, ws.d_peer_n_uncert, ws.d_n_esc32_4r, patch_ptrs, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
             d_ctrl, ds41::comm::GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP,
             static_cast<uint64_t>(patch_slot_stride), 1u, r2_flags, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
         // ---- Step 5: Overlap Self Patch Packing with NIC Round-2b, Wait, Unpack & Apply ----
         launch_bitmap_to_uncert_idx(
             ws.bitmap_ptr(self_rank), cnt, ws.d_scan_counts, ws.d_scan_offsets,
             ws.d_uncert_idx, ws.d_n_uncert_chk, stream);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         launch_pack_patch(
             d_in + static_cast<size_t>(self_rank) * q_elems + chunk_off,
             ws.d_emax_self, ws.d_uncert_idx, ws.d_n_uncert_self,
             ws.d_patch_low11_4r[self_rank], ws.d_patch_esc32_4r[self_rank],
             ws.d_n_esc32_4r + self_rank, stream);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
         ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
             d_ctrl, static_cast<uint64_t>(patch_slot_stride), 40000000u, 0ull, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
         ds41_cdfp16_unpack_var_patch_rx_kernel<<<dim3(patch_x, 3u), 256, 0, stream>>>(
             d_ctrl, cnt, patch_slot_stride, ws.d_n_uncert_self, ws.d_n_esc32_4r, patch_ptrs, d_ds);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
 
         const uint16_t* c_ptrs[4]{nullptr, nullptr, nullptr, nullptr};
         const uint8_t*  em_ptrs[4]{nullptr, nullptr, nullptr, nullptr};
@@ -1016,9 +1039,10 @@ inline cudaError_t launch_cdfp16_ring_reducescatter_f32_to_bf16(
             ws.d_uncert_idx, ws.d_n_uncert_self, ws.cap_elems, ws.d_uncert_f32_4r,
             ws.d_any_esc_u_list, ws.d_any_esc_idx_list, ws.d_n_any_esc,
             d_out_bf16 + chunk_off, stream);
+        if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     }
 
-    return cudaGetLastError();
+    return cudaSuccess;
 }
 
 // Pre-load CDFP-16 + ring CUDA kernels at startup so default CUDA_MODULE_LOADING=LAZY

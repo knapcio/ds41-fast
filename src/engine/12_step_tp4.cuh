@@ -633,8 +633,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             p32k_in.mode4_allowed         = p32k_mode4_allowed;
             p32k_in.batch_prefill_multi   = false;
             const ds41::paired_32k::Paired32kPlan p32k_plan = ds41::paired_32k::plan_paired_32k(p32k_in);
+            const int pf_pp_ma1 = (p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens)
+                ? ExternalEngramStore::prefetch_split(p32k_plan.chunk0_tokens, false)
+                : 0;
+            const int pf_pp_ma2 = (p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens)
+                ? ExternalEngramStore::prefetch_split(p32k_plan.chunk1_tokens, false)
+                : 0;
+            const ds41::paired_32k::Paired32kEngramSplit p32k_engram_split{
+                p32k_plan.chunk0_tokens, pf_pp_ma1, p32k_plan.chunk1_tokens, pf_pp_ma2};
 
-            if (p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens) {
+            if (p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens && p32k_engram_split.valid()) {
                 const int M1 = p32k_plan.chunk0_tokens;
                 const int M2 = p32k_plan.chunk1_tokens;
                 const int M_pair = M1 + M2;
@@ -665,8 +673,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const uint32_t prompt_total_len = static_cast<uint32_t>(r.prompt.size());
 
                 record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), M_pair);
-                const int pf_pp_ma1 = ExternalEngramStore::prefetch_split(M1, false);
-                const int pf_pp_ma2 = ExternalEngramStore::prefetch_split(M2, false);
                 // Streamed 2x16K Engram: Chunk 0 hits stock <=16K lookahead (0 extra pinned slab bytes!).
                 if (!engine->engram_store.resume_parked_lookahead(r.slot_id, r.prefill_done, M1)) {
                     return DS41_ERR_INTERNAL;

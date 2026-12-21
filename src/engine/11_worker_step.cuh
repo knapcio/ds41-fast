@@ -568,19 +568,20 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
                     const int pp_ma2 = ExternalEngramStore::prefetch_split(wire_p32k.chunk1_tokens, false);
                     const ds41::paired_32k::Paired32kEngramSplit p4{
                         wire_p32k.chunk0_tokens, pp_ma1, wire_p32k.chunk1_tokens, pp_ma2};
-                    if (!p4.valid()) {
-                        std::fprintf(stderr,
-                            "[ds41_engine] worker rank=%u FATAL: invalid paired 32K Engram split (m1=%d ma1=%d m2=%d ma2=%d)\n",
-                            engine->cfg.rank, p4.m1, p4.ma1, p4.m2, p4.ma2);
-                        return DS41_ERR_INTERNAL;
-                    }
                     if (!engine->engram_store.resume_parked_lookahead(
                             slot_ids[0], positions[0], wire_p32k.chunk0_tokens)) {
                         return DS41_ERR_INTERNAL;
                     }
-                    engine->engram_store.start_prefetch_paired(
-                        slot_ids.data(), token_ids.data(), positions.data(),
-                        wire_p32k.chunk0_tokens, wire_p32k.chunk1_tokens, pp_ma1, pp_ma2);
+                    if (p4.valid()) {
+                        engine->engram_store.start_prefetch_paired(
+                            slot_ids.data(), token_ids.data(), positions.data(),
+                            wire_p32k.chunk0_tokens, wire_p32k.chunk1_tokens, pp_ma1, pp_ma2);
+                    } else {
+                        std::fprintf(stderr,
+                            "[ds41_engine] worker rank=%u WARNING: skipping paired 32K Engram prefetch "
+                            "(m1=%d ma1=%d m2=%d ma2=%d); deferring to collective fallback vote\n",
+                            engine->cfg.rank, p4.m1, p4.ma1, p4.m2, p4.ma2);
+                    }
                 } else {
                     // Pass 15M: Start worker Engram L1 NVMe prefetch IMMEDIATELY (even BEFORE inline snapshot_slot_for_spec)!
                     int pp_ma = 0;

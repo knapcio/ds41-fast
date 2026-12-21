@@ -67,7 +67,9 @@ uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
     if (env_wormhole_low_m()) transport_flags |= 1ULL << 24;
     if (ds41::decode_moe_lpt::lpt_early_w2_env_default()) transport_flags |= 1ULL << 25;
     if (ds41::c1::opt_in(std::getenv("DS41_TTFT_LPT_PAIR"))) transport_flags |= 1ULL << 26;
-    mix(0x50465732454E5633ULL); // "PFW2ENV3"
+    if (env_flag_default_on("DS41_TTFT_LPT")) transport_flags |= 1ULL << 27;
+    if (env_decode_fused()) transport_flags |= 1ULL << 28;
+    mix(0x50465732454E5634ULL); // "PFW2ENV4"
     mix(transport_flags);
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_w2_direct_mr_bands())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_h16_w2_bands())));
