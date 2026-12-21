@@ -943,7 +943,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             if (env_prefill_mhc_p13e()) {
                 if (sp_active) {
                     if (M_mhc_q > 0) {
-                        if (env_prefill_mhc64() && M_mhc_q >= 1024) {
+                        if (env_prefill_mhc64() && M_mhc_q_uniform >= 1024) {
                             const int g = ds41_mhc64_grid(M_mhc_q, sm_count_, /*write_x_norm=*/1);
                             if (mhc_onthefly_fp32_) {
                                 rt_mhc_post_update_next_fused_mhc64_kernel<true, true><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
@@ -1336,7 +1336,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                         M_mhc_q, H, kRmsNormEps, need_x_norm, /*ffn_band_cols=*/0);
                                 }
                             }
-                        } else if (env_prefill_mhc64() && M_mhc_q >= 1024) {
+                        } else if (env_prefill_mhc64() && M_mhc_q_uniform >= 1024) {
                             const int g = ds41_mhc64_grid(M_mhc_q, sm_count_, need_x_norm);
                             if (mhc_onthefly_fp32_) {
                                 rt_mhc_post_update_next_fused_mhc64_kernel<true, true><<<g, 256, kMhc64DynSmemBytes, stream_>>>(

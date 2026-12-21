@@ -3864,9 +3864,19 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         const uint64_t dec_mode_tag = ds41::paired_32k::env_paired_32k_w2_decoupled_tx_allowed()
             ? static_cast<uint64_t>(ds41::prefill_p24a::env_w2_decoupled_tx_mode())
             : 0ULL;
+        const bool strided_idx_caps_ok =
+            env_longctx_opt() && (kv_pool_.d_idx_k_packed_pool() != nullptr) && (d_iq_packed_ != nullptr) &&
+            (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
+            (d_c4_pos_sp_ != nullptr) && (d_c4_slot_sp_ != nullptr);
+        const uint64_t strided_idx_tag =
+            (static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_mode() + 2)) & 0x7ULL) |
+            (comm_.ring_direct_a2a_active ? (1ULL << 3) : 0ULL) |
+            (strided_idx_caps_ok ? (1ULL << 4) : 0ULL) |
+            ((static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_min_clen())) & 0xFFFFULL) << 5);
         const uint64_t extra_agree = (swa_mask << 4) | (dec_mode_tag & 0xFULL) |
             ((static_cast<uint64_t>(comm_.w2_direct_mr_ring_slots) & 0xFFULL) << 8) |
-            ((comm_.w2_direct_mr_signal_tx_decoupled && comm_.w2_direct_mr_wait_reduce_band) ? (1ULL << 16) : 0ULL);
+            ((comm_.w2_direct_mr_signal_tx_decoupled && comm_.w2_direct_mr_wait_reduce_band) ? (1ULL << 16) : 0ULL) |
+            (strided_idx_tag << 17);
         const uint64_t w2_tag1 = reuse1.agreement(pp_sel1.split.a_tokens, pp_sel1.split.b_tokens);
         const uint64_t w2_tag2 = reuse2.agreement(pp_sel2.split.a_tokens, pp_sel2.split.b_tokens);
         agree_tag = ds41::paired_32k::step_agreement_tag(
@@ -3876,8 +3886,14 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     }
 
     // P0-3: Reserve 0ULL exclusively for rejection; every rank participates in the vote before returning.
-    const bool agreed = cluster_all_ranks_ok(
+    // Fail closed on transport failure so ranks never split between paired execution and sequential fallback.
+    const auto vote = cluster_vote_ranks(
         local_ok, local_ok ? agree_tag : ds41::paired_32k::kBootAgreeTag);
+    if (!vote.transport_ok) {
+        if (err_out) *err_out = "Fatal cluster paired-32K vote transport failure";
+        return false;
+    }
+    const bool agreed = vote.accepted;
     if (!local_ok || !agreed) {
         ++paired_32k_diag_.fallback_invocations;
         paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kFallbackSequential;

@@ -259,6 +259,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             return run_sp_reducescatter_f32_to_bf16(
                 d_shared_out_, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
         }
+        if (M_pad > M) {
+            if (!check_cuda(cudaMemsetAsync(
+                    d_moe_out + static_cast<size_t>(M) * H, 0,
+                    static_cast<size_t>(M_pad - M) * H * sizeof(float), stream_),
+                    "finish_sp_moe_rs pad memset", err_out)) {
+                return false;
+            }
+        }
         return run_sp_reducescatter_f32_to_bf16(
             d_moe_out, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
     };
@@ -1994,7 +2002,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
             return check_cuda(cudaGetLastError(), "rt_sp_stitch_nbands_bf16_kernel", err_out);
         }
-        (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 20 * sizeof(uint32_t), stream_);
+        if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 20 * sizeof(uint32_t), stream_),
+                        "run_moe_sublayer a4c4 work_ctr memset", err_out)) {
+            return false;
+        }
         int ctr_idx = 0;
         for (int nt0 = 0; nt0 < n_tiles256; nt0 += nt_per_band) {
             const int cur_nt = std::min(nt_per_band, n_tiles256 - nt0);
@@ -2038,7 +2049,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         if (M >= 128) {
             // rt_moe_pack_csr_scan_kernel (M>=128) does not reset d_moe_work_ctr_; zero slots [0, 1] explicitly!
-            (void)cudaMemsetAsync(d_moe_work_ctr_, 0, 2 * sizeof(uint32_t), stream_);
+            if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 2 * sizeof(uint32_t), stream_),
+                            "run_moe_sublayer p13c work_ctr memset", err_out)) {
+                return false;
+            }
         }
         if (use_wormhole_w2) {
             if (!comm_.wormhole_begin_op(M, wh_w2_high_m, /*use_pdl=*/false, stream_)) {

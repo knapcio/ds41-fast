@@ -1498,7 +1498,25 @@ public:
             static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band)) flags |= 1ULL << 8;
         if (mhc_onthefly_fp32_) flags |= 1ULL << 9;
         if (resw2_ready_) flags |= 1ULL << 10;
+        if (comm_.ring_direct_a2a_active) flags |= 1ULL << 11;
+        if (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) flags |= 1ULL << 12;
+        if (d_iq_packed_ != nullptr) flags |= 1ULL << 13;
+        if (kv_pool_.d_idx_k_packed_pool() != nullptr) flags |= 1ULL << 14;
+        if (d_c4_pos_sp_ != nullptr && d_c4_slot_sp_ != nullptr) flags |= 1ULL << 15;
+        if (enc_cqsp64_enabled_) flags |= 1ULL << 16;
+        if (enc_cqsp64_needs_lazy_gather_) flags |= 1ULL << 17;
+        if (dec_cqsp64_enabled_) flags |= 1ULL << 18;
+        if (dec_cqsp64_needs_lazy_gather_) flags |= 1ULL << 19;
+        uint64_t cqsp64_ready_mask = 0ULL;
+        for (int L = 0; L < kNumLayers && L < 64; ++L) {
+            if (enc_cqsp64_layers_[static_cast<size_t>(L)].ready) {
+                cqsp64_ready_mask |= (1ULL << L);
+            }
+        }
         h = mix(h, flags);
+        h = mix(h, cqsp64_ready_mask);
+        h = mix(h, (static_cast<uint64_t>(static_cast<uint32_t>(enc_cqsp64_num_sharded_)) << 32) |
+                   static_cast<uint64_t>(static_cast<uint32_t>(dec_cqsp64_num_sharded_)));
         h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_max_q_bytes));
         h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_cdfp16_cap_q_elems));
         h = mix(h, static_cast<uint64_t>(comm_.w2_direct_mr_pairwise_min_bytes));
@@ -2396,6 +2414,7 @@ private:
     }
     uint64_t cluster_min_host_mem_available_mib() noexcept;
     void cluster_min_free_and_pp_scratch(uint64_t& out_min_free_mib, int32_t& out_min_pp_mb) noexcept;
+    ds41::paired_32k::ClusterVoteResult cluster_vote_ranks(bool local_ok, uint64_t agreement) noexcept;
     bool cluster_all_ranks_ok(bool local_ok, uint64_t agreement) noexcept;
     ds41::prefill_swa_boundary::ClusterAgreementResult cluster_agree_pingpong(
         bool local_ok, uint64_t base_wire, bool want_swa_boundary_a, bool want_swa_boundary_b) noexcept;

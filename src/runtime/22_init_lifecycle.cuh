@@ -55,12 +55,24 @@ uint64_t prefill_w2_startup_digest(uint64_t h) noexcept {
     if (env_prefill_mhc_p13e()) transport_flags |= 1ULL << 12;
     if (env_prefill_mhc64()) transport_flags |= 1ULL << 13;
     if (env_prefill_mhc_skip_h4b()) transport_flags |= 1ULL << 14;
-    mix(0x50465732454E5631ULL); // "PFW2ENV1"
+    if (ds41::ced_w2_p18b::env_ced_w2_stream_p18b()) transport_flags |= 1ULL << 15;
+    if (ds41::cyclic4_ced::env_ced_cyclic4_sp()) transport_flags |= 1ULL << 16;
+    if (ds41::cyclic4_ced::env_ced_c4_fused_idx_ag()) transport_flags |= 1ULL << 17;
+    if (env_longctx_opt()) transport_flags |= 1ULL << 18;
+    if (env_enc_cqsp64()) transport_flags |= 1ULL << 19;
+    if (ds41::prefill_cqsp64::env_dec_cqsp64_enabled()) transport_flags |= 1ULL << 20;
+    mix(0x50465732454E5632ULL); // "PFW2ENV2"
     mix(transport_flags);
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_w2_direct_mr_bands())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_h16_w2_bands())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_moe_tma::env_moe_tma_w2_mode())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(pp_m1_bands_env)));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::ced_w2_p18b::env_ced_w2_stream_min_m())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::ced_w2_p18b::env_ced_w2_stream_max_m())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::cyclic4_ced::env_ced_c4_cont_min_m())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::cyclic4_ced::env_ced_c4_exit_layer())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_mode())));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_min_clen())));
     return ds41::scratch_arena::mix_startup_digest(h, ds41::scratch_arena::env_pf_scratch());
 }
 

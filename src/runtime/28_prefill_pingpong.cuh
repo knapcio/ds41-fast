@@ -82,16 +82,30 @@ void Ds41Tp4Runtime::cluster_min_free_and_pp_scratch(uint64_t& out_min_free_mib,
     out_min_pp_mb    = 0;
 }
 
-bool Ds41Tp4Runtime::cluster_all_ranks_ok(bool local_ok, uint64_t agreement) noexcept {
+ds41::paired_32k::ClusterVoteResult Ds41Tp4Runtime::cluster_vote_ranks(
+    bool local_ok, uint64_t agreement
+) noexcept {
     const int W = weights_ ? weights_->world_size() : 1;
-    if (W <= 1) return local_ok && (agreement != 0ULL);
+    if (W <= 1) {
+        const bool ok = local_ok && (agreement != 0ULL);
+        return {ok, true, ok ? "accepted" : "local_rejected"};
+    }
     if (comm_.allgather_host_small) {
         const uint64_t flag = (local_ok && agreement != 0ULL) ? agreement : 0ULL;
         uint64_t all_flags[kWorldSize] = {0ULL, 0ULL, 0ULL, 0ULL};
         const uint32_t seq = comm_seq_++;
         const bool transport_ok = comm_.allgather_host_small(&flag, all_flags, sizeof(uint64_t), seq);
         return ds41::paired_32k::evaluate_cluster_vote(
-            all_flags, W, local_ok, agreement, transport_ok).accepted;
+            all_flags, W, local_ok, agreement, transport_ok);
+    }
+    return {false, false, "transport_fault"};
+}
+
+bool Ds41Tp4Runtime::cluster_all_ranks_ok(bool local_ok, uint64_t agreement) noexcept {
+    const int W = weights_ ? weights_->world_size() : 1;
+    if (W <= 1) return local_ok && (agreement != 0ULL);
+    if (comm_.allgather_host_small) {
+        return cluster_vote_ranks(local_ok, agreement).accepted;
     }
     if (comm_.allreduce_argmax) {
         const bool eff_ok = local_ok && (agreement != 0ULL);
@@ -102,7 +116,7 @@ bool Ds41Tp4Runtime::cluster_all_ranks_ok(bool local_ok, uint64_t agreement) noe
         if (!comm_.allreduce_argmax(&cand, 1, seq)) return false;
         return eff_ok && (cand.score < 0.5);
     }
-    return local_ok && (agreement != 0ULL);
+    return false;
 }
 
 ds41::prefill_swa_boundary::ClusterAgreementResult Ds41Tp4Runtime::cluster_agree_pingpong(
@@ -2755,7 +2769,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         mbA.moe_ag_buf, mbA.act_fp8, mbA.act_sc, mbA.eids, mbA.rw, Ma, Ma_sp_stride, R, kPpMoeAgRowU4);
                     if (is_mode2) {
                         const int I_rank = lw.experts.inter_per_rank;
-                        const bool use_p13c_a = (Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512);
+                        const bool use_p13c_a =
+                            (pp_agreed_w2_plan_.active &&
+                             pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kFullPingPong)
+                                ? pp_agreed_w2_plan_.m2_use_p13c_a
+                                : ((Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512));
                         pp_csr_pack_for(mbA.eids, mbA.rw, Ma, I_rank, use_p13c_a);
                     }
                     if (run_shared) {
@@ -2866,7 +2884,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     mbA.moe_ag_buf, mbA.act_fp8, mbA.act_sc, mbA.eids, mbA.rw, Ma, Ma_sp_stride, R, kPpMoeAgRowU4);
                 if (is_mode2) {
                     const int I_rank = lw.experts.inter_per_rank;
-                    const bool use_p13c_a = (Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512);
+                    const bool use_p13c_a =
+                        (pp_agreed_w2_plan_.active &&
+                         pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kFullPingPong)
+                            ? pp_agreed_w2_plan_.m2_use_p13c_a
+                            : ((Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512));
                     pp_csr_pack_for(mbA.eids, mbA.rw, Ma, I_rank, use_p13c_a);
                 }
                 if (run_shared) {
