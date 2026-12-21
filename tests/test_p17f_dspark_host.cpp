@@ -93,6 +93,15 @@ static void test_meta_slab_and_graph_key() {
         slab.seeds[i]     = 0xABCD0000ULL + static_cast<uint64_t>(i);
         slab.spos[i]      = 10ULL + static_cast<uint64_t>(i);
     }
+    static_assert(!ds41::dspark_router_rows_ok(0) && !ds41::dspark_router_rows_ok(257));
+    static_assert(ds41::dspark_p17f::kMaxMetaDraftM == 256);
+    for (int m = 0; m < 256; ++m) {
+        assert(ds41::dspark_router_rows_ok(m + 1));
+        assert((m >> 5) < ds41::kDsparkRouterWords);
+        slab.draft_ids[m] = m;
+        slab.draft_pos[m] = m + 1;
+    }
+    assert(slab.draft_pos[255] == 256);
     slab.dedup_ids[ds41::dspark_p17f::kMaxMetaBatch] = 128000;
     for (int i = 0; i < 8; ++i) {
         slab.commit_rows[i]  = (i < 5) ? i : 0;

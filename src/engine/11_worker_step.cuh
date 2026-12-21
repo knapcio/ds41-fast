@@ -733,8 +733,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         case WorkerPollStatus::CmdForward: {
             const int M = static_cast<int>(slot_ids.size());
             const bool prof_enabled = engine->prefill_prof.enabled;
-            const bool is_prefill = prompt_total_len != 0u || M >= 128 ||
-                (fwd_flags & (2u | 4u | kFwdFlagLmHeadSliceTails)) != 0u;
+            const bool is_prefill = ds41::worker_is_prefill(prompt_total_len,
+                (fwd_flags & (2u | 4u | kFwdFlagLmHeadSliceTails)) != 0u);
             StepProfileStats* active_prof = prof_enabled
                 ? (is_prefill ? &engine->prefill_prof : &engine->decode_prof)
                 : nullptr;

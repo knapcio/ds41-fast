@@ -584,8 +584,8 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_moe_num_dense_tiles_, sizeof(int32_t), "d_moe_num_dense_tiles") ||
         !alloc_z(&d_shared_act_fp8_, static_cast<size_t>(max_M) * shared_inter_max, "d_shared_act_fp8") ||
         !alloc_z(&d_shared_act_sc_, static_cast<size_t>(max_M) * (shared_inter_max / 32), "d_shared_act_sc") ||
-        !alloc_z(&d_sh_p12_scratch_, static_cast<size_t>(2 * 128) * shared_inter_max * sizeof(float), "d_sh_p12_scratch") ||
-        !alloc_z(&d_sh_p12_ctr_, static_cast<size_t>(4 * std::max(1, shared_inter_max / 32)) * sizeof(uint32_t), "d_sh_p12_ctr") ||
+        !alloc_z(&d_sh_p12_scratch_, static_cast<size_t>(2 * kMaxVerifyRows) * shared_inter_max * sizeof(float), "d_sh_p12_scratch") ||
+        !alloc_z(&d_sh_p12_ctr_, static_cast<size_t>((kMaxVerifyRows / 32) * std::max(1, shared_inter_max / 32)) * sizeof(uint32_t), "d_sh_p12_ctr") ||
         !alloc_z(&d_wormhole_wave_sync_, sizeof(ds41::wormhole::WormholeSharedWaveSync), "d_wormhole_wave_sync") ||
         !alloc_z(&d_logits_local_, static_cast<size_t>(logits_buf_rows_) * head_rows * sizeof(float), "d_logits_local") ||
         !alloc_z(&d_cert_x_norms_, static_cast<size_t>(cert_int8_max_m_) * sizeof(float), "d_cert_x_norms") ||
@@ -709,8 +709,8 @@ bool Ds41Tp4Runtime::init(
             !alloc_z(&d_dspark_step_pack_, static_cast<size_t>(cfg_.max_slots) * std::max<size_t>(static_cast<size_t>(kMaxSpecK) * sizeof(dspark_int8::DsparkStepOut), sizeof(ds41::gumbel_top8::RankTop12LseCand)), "d_dspark_step_pack") ||
             !alloc_z(&d_dspark_gather_pack_, static_cast<size_t>(kWorldSize) * static_cast<size_t>(cfg_.max_slots) * std::max<size_t>(sizeof(dspark_int8::DsparkStepOut), sizeof(ds41::gumbel_top8::RankTop12LseCand)), "d_dspark_gather_pack") ||
             !alloc_z(&d_dspark_out_all_, static_cast<size_t>(cfg_.max_slots) * kMaxSpecK * sizeof(dspark_int8::DsparkStepOut), "d_dspark_out_all") ||
-            !alloc_z(&d_dspark_mhc_split_, static_cast<size_t>(128 * 24 * 8) * sizeof(float), "d_dspark_mhc_split") ||
-            !alloc_z(&d_dspark_mhc_arrive_, static_cast<size_t>(128) * sizeof(uint32_t), "d_dspark_mhc_arrive") ||
+            !alloc_z(&d_dspark_mhc_split_, static_cast<size_t>(kMaxVerifyRows * 24 * 8) * sizeof(float), "d_dspark_mhc_split") ||
+            !alloc_z(&d_dspark_mhc_arrive_, static_cast<size_t>(kMaxVerifyRows) * sizeof(uint32_t), "d_dspark_mhc_arrive") ||
             !alloc_z(&d_dspark_dedup_ids_, static_cast<size_t>(cfg_.max_slots + 1) * sizeof(int32_t), "d_dspark_dedup_ids") ||
             !alloc_z(&d_proposal_scales_, sizeof(ds41::spec_fork::DeviceProposalScales), "d_proposal_scales") ||
             !alloc_z(&d_dspark_meta_slab_, c1_pipe::enabled() ? sizeof(c1_pipe::Device) :
@@ -899,7 +899,7 @@ bool Ds41Tp4Runtime::init(
         sdims.inter_rank       = static_cast<size_t>(inter_rank);
         sdims.shared_inter_max = static_cast<size_t>(shared_inter_max);
         sdims.moe_pair_out_rows = (inter_rank == 576 && (H % 256) == 0)
-            ? std::max<size_t>(static_cast<size_t>(std::min(max_M, 128)) * kTopK,
+            ? std::max<size_t>(static_cast<size_t>(std::min(max_M, kMaxVerifyRows)) * kTopK,
                                static_cast<size_t>(cfg_.max_slots) * kMaxSpecK * 4u)
             : static_cast<size_t>(max_pairs);
 
@@ -1879,8 +1879,9 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     if (phys && (rt.enc_cqsp64_enabled_ || rt.dec_cqsp64_enabled_)) {
         // Independently rounding the two ping-pong halves up to SP4
         // strides can require one more row than rounding their sum.
-        const int rows = (rt.cfg_.max_batch_tokens + kWorldSize - 1) / kWorldSize +
-                         int(prefill_cqsp64::env_cqsp64_all_chunks());
+        const int rows = std::max(std::min(rt.cfg_.max_batch_tokens, kMaxVerifyRows),
+            (rt.cfg_.max_batch_tokens + kWorldSize - 1) / kWorldSize +
+            int(prefill_cqsp64::env_cqsp64_all_chunks()));
         const size_t bytes = size_t(rows) * kIndexTopK * sizeof(int32_t);
         const uint64_t need_mib = (bytes + (1ULL << 20) - 1ULL) >> 20;
         bool phys_ram_ok = true;

@@ -5639,7 +5639,7 @@ private:
         bool* out_executed
     ) {
         if (out_executed) *out_executed = false;
-        if (world_size_ != 4 || p.M < 1 || p.M > ds41::dspark_p17f::kMaxMetaDraftM ||
+        if (world_size_ != 4 || p.M < 1 || p.M > ds41::dspark_p17f::kMaxMhcRingRows ||
             p.H != ds41::kHiddenSize || !p.d_self_f32 || !ring_direct_active() || poisoned_) {
             return true;
         }
