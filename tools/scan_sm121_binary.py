@@ -50,14 +50,15 @@ PTX_TERMINAL_ARCH_RE = re.compile(r"\.(?:compute|sm)_(\d+)([af]?)\.ptx$")
 PTX_TARGET_DIR_RE = re.compile(r"^\s*\.target\s+(?:sm|compute)_(\d+)([af]?)\b")
 PTX_VERSION_DIR_RE = re.compile(r"^\s*\.version\s+\d+\.\d+\b")
 
-SASS_256_RE = re.compile(r"\b((?:LDG|STG|LD|ST)(?:\.[A-Z0-9_]+)*\.256)\b")
+SASS_256_RE = re.compile(r"\b((?:LDG|STG|LD|ST)(?:\.[A-Z0-9_]+)*\.256(?:\.[A-Z0-9_]+)*)\b")
 SASS_INSN_RE = re.compile(r"\b[A-Z][A-Z0-9_.]*\b[^;]*;")
 PTX_WIDE_256_RE = re.compile(
-    r"\b((?:ld|st)(?:\.[\w:]+)*\.(?:v8\.[bsuf]32|v4\.[bsuf]64))\b"
+    r"\b((?:ld|st)(?:\.[\w:]+)*\.(?:v8\.[bsuf]32|v4\.[bsuf]64)(?:\.[\w:]+)*)\b"
 )
 PTX_INSN_RE = re.compile(r"^(?:@!?%?\w+\s+)?[a-z][a-z0-9_.]*\b[^;]*;")
-PTX_FUNC_DECL_RE = re.compile(
-    r"^(?:\.(?:visible|extern|weak)\s+)?\.(?:entry|func)\b(?:\s*\([^)]*\))?\s+([A-Za-z0-9_$.]+)"
+PTX_FUNC_START_RE = re.compile(r"^(?:\.(?:visible|extern|weak)\s+)*\.(?:entry|func)\b")
+PTX_FUNC_NAME_RE = re.compile(
+    r"^(?:\.(?:visible|extern|weak)\s+)*\.(?:entry|func)\s+(?:\([^)]*\)\s*)?([A-Za-z0-9_$.]+)\b"
 )
 SASS_FUNC_RE = re.compile(r"^\s*Function\s*:\s*(.+?)\s*$")
 NO_DEVICE_CODE = "does not contain device code"
@@ -99,26 +100,26 @@ _PTX_VERIFY_SEED = frozenset({"st.global.v4.b64", "st.global.v4.f64", "st.global
 _PTX_PUBLISH_VERIFIED = frozenset({"ld.global.v8.b32", "st.global.v8.b32", "ld.global.v8.u32", "st.global.v8.u32"})
 
 DEFAULT_SM121_PTX_256_MANIFEST: Dict[str, ManifestEntry] = {
-    "_ZN4ds4112decode_fused39rt_fused_qkv_post_norms_pdl_p15i_kernelILb0ELb0EEEvPK13__nv_bfloat16PS2_S5_PKvjS7_jPKiPKfPhSC_ifPKNS_4comm20GpuDirectRingControlEPKNSD_15GpuRingDevStateE": (2, 2, _PTX_LD_V4_64),
-    "_ZN4ds4112decode_fused39rt_fused_qkv_post_norms_pdl_p15i_kernelILb0ELb1EEEvPK13__nv_bfloat16PS2_S5_PKvjS7_jPKiPKfPhSC_ifPKNS_4comm20GpuDirectRingControlEPKNSD_15GpuRingDevStateE": (2, 2, _PTX_LD_V4_64),
-    "_ZN4ds4112decode_fused39rt_fused_qkv_post_norms_pdl_p15i_kernelILb1ELb0EEEvPK13__nv_bfloat16PS2_S5_PKvjS7_jPKiPKfPhSC_ifPKNS_4comm20GpuDirectRingControlEPKNSD_15GpuRingDevStateE": (2, 2, _PTX_LD_V4_64),
-    "_ZN4ds4112decode_fused39rt_fused_qkv_post_norms_pdl_p15i_kernelILb1ELb1EEEvPK13__nv_bfloat16PS2_S5_PKvjS7_jPKiPKfPhSC_ifPKNS_4comm20GpuDirectRingControlEPKNSD_15GpuRingDevStateE": (2, 2, _PTX_LD_V4_64),
-    "_ZN4ds414comm33ds41_ring_unpack_idx_q_a2a_kernelEPNS0_20GpuDirectRingControlEP5uint4S4_mmmmPKNS0_15GpuRingDevStateEPKS3_S9_": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds414comm36ds41_ring_unpack_idx_topk_a2a_kernelEPNS0_20GpuDirectRingControlEP5uint4PimmmmPKNS0_15GpuRingDevStateEPKS3_PKi": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds414comm37ds41_ring_wait_and_reduce4_f32_kernelEPNS0_20GpuDirectRingControlEPfP13__nv_bfloat16mjPKvmS7_m": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds414comm38ds41_ring_unpack_alltoall_bytes_kernelEPNS0_20GpuDirectRingControlEPhmmmmjPKNS0_15GpuRingDevStateEPKhm": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds414comm38ds41_ring_wait_and_reduce4_bf16_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16PfmjPKvmS7_m": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds414comm39ds41_ring_unpack_allgather_bytes_kernelEPNS0_20GpuDirectRingControlEPhmmmmjPKNS0_15GpuRingDevStateE": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds414comm42ds41_ring_unpack_allgather_bf16_vec_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16mmmmmPKNS0_15GpuRingDevStateE": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds414comm47ds41_ring_wait_and_unpack_allgather_bf16_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16mmmmjPKvmS6_m": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds414comm52ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16mmmmjmPNS0_15GpuRingDevStateEPKvmS8_m": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds414comm53ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernelEPNS0_20GpuDirectRingControlEPhmmmjjmPNS0_15GpuRingDevStateEPKvmS7_m": (1, 1, _PTX_LD_V4_64),
+    "_ZN4ds4112decode_fused39rt_fused_qkv_post_norms_pdl_p15i_kernelILb0ELb0EEEvPK13__nv_bfloat16PS2_S5_PKvjS7_jPKiPKfPhSC_ifPKNS_4comm20GpuDirectRingControlEPKNSD_15GpuRingDevStateE": (2, 4, _PTX_LD_V4_64),
+    "_ZN4ds4112decode_fused39rt_fused_qkv_post_norms_pdl_p15i_kernelILb0ELb1EEEvPK13__nv_bfloat16PS2_S5_PKvjS7_jPKiPKfPhSC_ifPKNS_4comm20GpuDirectRingControlEPKNSD_15GpuRingDevStateE": (2, 4, _PTX_LD_V4_64),
+    "_ZN4ds4112decode_fused39rt_fused_qkv_post_norms_pdl_p15i_kernelILb1ELb0EEEvPK13__nv_bfloat16PS2_S5_PKvjS7_jPKiPKfPhSC_ifPKNS_4comm20GpuDirectRingControlEPKNSD_15GpuRingDevStateE": (2, 4, _PTX_LD_V4_64),
+    "_ZN4ds4112decode_fused39rt_fused_qkv_post_norms_pdl_p15i_kernelILb1ELb1EEEvPK13__nv_bfloat16PS2_S5_PKvjS7_jPKiPKfPhSC_ifPKNS_4comm20GpuDirectRingControlEPKNSD_15GpuRingDevStateE": (2, 4, _PTX_LD_V4_64),
+    "_ZN4ds414comm33ds41_ring_unpack_idx_q_a2a_kernelEPNS0_20GpuDirectRingControlEP5uint4S4_mmmmPKNS0_15GpuRingDevStateEPKS3_S9_": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds414comm36ds41_ring_unpack_idx_topk_a2a_kernelEPNS0_20GpuDirectRingControlEP5uint4PimmmmPKNS0_15GpuRingDevStateEPKS3_PKi": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds414comm37ds41_ring_wait_and_reduce4_f32_kernelEPNS0_20GpuDirectRingControlEPfP13__nv_bfloat16mjPKvmS7_m": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds414comm38ds41_ring_unpack_alltoall_bytes_kernelEPNS0_20GpuDirectRingControlEPhmmmmjPKNS0_15GpuRingDevStateEPKhm": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds414comm38ds41_ring_wait_and_reduce4_bf16_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16PfmjPKvmS7_m": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds414comm39ds41_ring_unpack_allgather_bytes_kernelEPNS0_20GpuDirectRingControlEPhmmmmjPKNS0_15GpuRingDevStateE": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds414comm42ds41_ring_unpack_allgather_bf16_vec_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16mmmmmPKNS0_15GpuRingDevStateE": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds414comm47ds41_ring_wait_and_unpack_allgather_bf16_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16mmmmjPKvmS6_m": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds414comm52ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernelEPNS0_20GpuDirectRingControlEP13__nv_bfloat16mmmmjmPNS0_15GpuRingDevStateEPKvmS8_m": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds414comm53ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernelEPNS0_20GpuDirectRingControlEPhmmmjjmPNS0_15GpuRingDevStateEPKvmS7_m": (1, 2, _PTX_LD_V4_64),
     "_ZN4ds417c1_pipe15verify_and_seedINS_7runtime26DistributedArgmaxCandidateEEEvNS0_4PlanEPKT_iiPNS0_6DeviceE": (7, 7, _PTX_VERIFY_SEED),
     "_ZN4ds417c1_pipe16publish_verifiedILi0EEEvPNS0_6DeviceEPNS0_4SlotEm": (16, 16, _PTX_PUBLISH_VERIFIED),
-    "_ZN4ds418wormhole39ds41_ring_wormhole_unpack_reduce_kernelILb0EEEvPKNS_4comm20GpuDirectRingControlEPKNS2_15GpuRingDevStateEP13__nv_bfloat16Pfm": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds418wormhole39ds41_ring_wormhole_unpack_reduce_kernelILb1EEEvPKNS_4comm20GpuDirectRingControlEPKNS2_15GpuRingDevStateEP13__nv_bfloat16Pfm": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds418wormhole39ds41_wormhole_unpack_bf16_reduce_kernelILb0ELb0EEEvPNS0_15WormholeControlEPKNS0_16WormholeDevStateEP13__nv_bfloat16Pfmj": (1, 1, _PTX_LD_V4_64),
-    "_ZN4ds418wormhole39ds41_wormhole_unpack_bf16_reduce_kernelILb1ELb0EEEvPNS0_15WormholeControlEPKNS0_16WormholeDevStateEP13__nv_bfloat16Pfmj": (1, 1, _PTX_LD_V4_64),
+    "_ZN4ds418wormhole39ds41_ring_wormhole_unpack_reduce_kernelILb0EEEvPKNS_4comm20GpuDirectRingControlEPKNS2_15GpuRingDevStateEP13__nv_bfloat16Pfm": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds418wormhole39ds41_ring_wormhole_unpack_reduce_kernelILb1EEEvPKNS_4comm20GpuDirectRingControlEPKNS2_15GpuRingDevStateEP13__nv_bfloat16Pfm": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds418wormhole39ds41_wormhole_unpack_bf16_reduce_kernelILb0ELb0EEEvPNS0_15WormholeControlEPKNS0_16WormholeDevStateEP13__nv_bfloat16Pfmj": (1, 2, _PTX_LD_V4_64),
+    "_ZN4ds418wormhole39ds41_wormhole_unpack_bf16_reduce_kernelILb1ELb0EEEvPNS0_15WormholeControlEPKNS0_16WormholeDevStateEP13__nv_bfloat16Pfmj": (1, 2, _PTX_LD_V4_64),
 }
 
 
@@ -290,7 +291,7 @@ def scan_sass_text(
 
     for idx, code_line in enumerate(code_lines):
         raw_line = raw_lines[idx] if idx < len(raw_lines) else code_line
-        fm = SASS_FUNC_RE.match(raw_line)
+        fm = SASS_FUNC_RE.match(code_line)
         if fm:
             cur_func = fm.group(1)
             func_count += 1
@@ -298,8 +299,7 @@ def scan_sass_text(
             continue
         if func_count > 0 and SASS_INSN_RE.search(code_line):
             insn_count += 1
-        m = SASS_256_RE.search(code_line)
-        if m:
+        for m in SASS_256_RE.finditer(code_line):
             opcode = m.group(1)
             cur_occ_count += 1
             total_counts[cur_func] += 1
@@ -342,6 +342,7 @@ def scan_ptx_text(
     require_structure: bool = True,
     check_targets_loadable: bool = False,
     allowed_manifest: Optional[Mapping[str, ManifestEntry]] = DEFAULT_SM121_PTX_256_MANIFEST,
+    shared_total_counts: Optional[Dict[str, int]] = None,
 ) -> Tuple[bool, Optional[str], List[Tuple[int, str]]]:
     """Scan PTX text for unreviewed or regressed 256-bit `.v8.[bsuf]32` / `.v4.[bsuf]64` ops."""
     stripped = strip_c_comments_preserve_lines(ptx_text)
@@ -354,8 +355,19 @@ def scan_ptx_text(
     has_body = False
     cur_func = "<none>"
     cur_occ_count = 0
-    total_counts: Dict[str, int] = collections.defaultdict(int)
+    in_decl = False
+    decl_buf = ""
+    brace_depth = 0
+    in_func_body = False
+    total_counts: Dict[str, int] = (
+        shared_total_counts if shared_total_counts is not None else collections.defaultdict(int)
+    )
     hits: List[Tuple[int, str]] = []
+
+    def _finish_decl(buf: str) -> str:
+        collapsed = " ".join(buf.split())
+        nm = PTX_FUNC_NAME_RE.match(collapsed)
+        return nm.group(1) if nm else "<unparsed>"
 
     for idx, code_line in enumerate(code_lines):
         raw_line = raw_lines[idx] if idx < len(raw_lines) else code_line
@@ -366,18 +378,37 @@ def scan_ptx_text(
         if tm:
             targets.append((int(tm.group(1)), tm.group(2)))
         elif sline and not PTX_VERSION_DIR_RE.match(code_line):
-            fm = PTX_FUNC_DECL_RE.match(sline)
-            if fm:
-                cur_func = fm.group(1)
+            if not in_func_body and not in_decl and PTX_FUNC_START_RE.match(sline):
+                in_decl = True
+                decl_buf = ""
+                cur_func = "<unparsed>"
                 cur_occ_count = 0
                 has_body = True
+            if in_decl:
+                # Accumulate comment-stripped declaration header across lines until '{' or ';'.
+                cut_brace = sline.find("{")
+                cut_semi = sline.find(";")
+                if cut_brace >= 0 and (cut_semi < 0 or cut_brace < cut_semi):
+                    decl_buf += " " + sline[:cut_brace]
+                    cur_func = _finish_decl(decl_buf)
+                    in_decl = False
+                    decl_buf = ""
+                    in_func_body = True
+                elif cut_semi >= 0:
+                    decl_buf += " " + sline[:cut_semi]
+                    cur_func = "<none>"
+                    in_decl = False
+                    decl_buf = ""
+                else:
+                    decl_buf += " " + sline
             elif PTX_INSN_RE.match(sline):
                 has_body = True
-        m = PTX_WIDE_256_RE.search(code_line)
-        if m:
+
+        # Check every 256-bit PTX op on the comment-stripped line (never stop at first).
+        for m in PTX_WIDE_256_RE.finditer(code_line):
             opcode = m.group(1)
             cur_occ_count += 1
-            total_counts[cur_func] += 1
+            total_counts[cur_func] = total_counts.get(cur_func, 0) + 1
             rule = manifest.get(cur_func)
             violation: Optional[str] = None
             if rule is None:
@@ -399,6 +430,14 @@ def scan_ptx_text(
             if violation is not None and len(hits) < max_hits:
                 hits.append((idx + 1, violation))
 
+        if in_func_body:
+            brace_depth += code_line.count("{") - code_line.count("}")
+            if brace_depth <= 0:
+                brace_depth = 0
+                in_func_body = False
+                cur_func = "<none>"
+                cur_occ_count = 0
+
     if require_structure and (not has_version or not targets or not has_body):
         return (
             False,
@@ -417,6 +456,7 @@ def scan_ptx_file(
     *,
     max_hits: int = 20,
     allowed_manifest: Optional[Mapping[str, ManifestEntry]] = DEFAULT_SM121_PTX_256_MANIFEST,
+    shared_total_counts: Optional[Dict[str, int]] = None,
 ) -> Tuple[bool, Optional[str], List[Tuple[int, str]]]:
     text = ptx_path.read_text(encoding="utf-8", errors="replace")
     return scan_ptx_text(
@@ -424,6 +464,7 @@ def scan_ptx_file(
         max_hits=max_hits,
         require_structure=True,
         allowed_manifest=allowed_manifest,
+        shared_total_counts=shared_total_counts,
     )
 
 
@@ -432,6 +473,7 @@ def scan_ptx_dir(
     *,
     max_hits: int = 20,
     allowed_manifest: Optional[Mapping[str, ManifestEntry]] = DEFAULT_SM121_PTX_256_MANIFEST,
+    shared_total_counts: Optional[Dict[str, int]] = None,
 ) -> Tuple[bool, int, List[str]]:
     """Scan all `*.ptx` files under `ptx_dir`. Fails closed if zero `.ptx` files exist."""
     if not ptx_dir.is_dir():
@@ -440,10 +482,16 @@ def scan_ptx_dir(
     if not ptx_files:
         return False, 0, [f"No .ptx files found in {ptx_dir} (compile with --keep --keep-dir)"]
 
+    totals: Dict[str, int] = (
+        shared_total_counts if shared_total_counts is not None else collections.defaultdict(int)
+    )
     errors: List[str] = []
     for ptx_file in ptx_files:
         ok, struct_err, hits = scan_ptx_file(
-            ptx_file, max_hits=max_hits, allowed_manifest=allowed_manifest
+            ptx_file,
+            max_hits=max_hits,
+            allowed_manifest=allowed_manifest,
+            shared_total_counts=totals,
         )
         if struct_err:
             errors.append(f"{ptx_file}: {struct_err}")
@@ -705,9 +753,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not ok:
             failed = True
 
+    shared_ptx_totals: Dict[str, int] = collections.defaultdict(int)
     for pdir in ptx_dirs:
         ok, n_files, errs = scan_ptx_dir(
-            pdir, max_hits=max_hits, allowed_manifest=ptx_manifest
+            pdir,
+            max_hits=max_hits,
+            allowed_manifest=ptx_manifest,
+            shared_total_counts=shared_ptx_totals,
         )
         print(f"== {pdir} (ptx-dir, {n_files} file(s)): {'PASS' if ok else 'FAIL'}")
         for e in errs:
@@ -721,7 +773,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             failed = True
             continue
         ok, struct_err, hits = scan_ptx_file(
-            pfile, max_hits=max_hits, allowed_manifest=ptx_manifest
+            pfile,
+            max_hits=max_hits,
+            allowed_manifest=ptx_manifest,
+            shared_total_counts=shared_ptx_totals,
         )
         detail = struct_err if struct_err else f"{len(hits)} unreviewed 256-bit hit(s)"
         print(f"== {pfile} (ptx): {'PASS' if ok else 'FAIL'} ({detail})")

@@ -324,6 +324,10 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
         return false;
     }
+    if (mhc_recovery_fatal_) {
+        if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
+        return false;
+    }
     if (M <= 0 || M > cfg_.max_batch_tokens || !slot_ids || !positions || (!token_ids && !d_init_streams4)) {
         if (err_out) *err_out = "Invalid forward_tokens arguments";
         return false;
@@ -1622,11 +1626,71 @@ bool Ds41Tp4Runtime::forward_tokens(
                     true, swa_bnd_opt, swa_bnd_contig_b, weights_->world_size(), mb, qkv_cap_bytes);
             }
             uint64_t wire = pp_cdf.valid ? ds41::p35a::cdfp16_agreement(pp_cdf) : pp_reuse.agreement(ma, mb);
-            wire = ds41::prefill_swa_boundary::encode_fallback_split_wire(
-                wire, swa_bnd_en, pp_cdf.valid || pp_reuse.valid, ma, mb,
-                static_cast<int>(pp_sel.selected_mode));
+            if (!pp_cdf.valid && !pp_reuse.valid) {
+                const bool dmr_hooks_ok =
+                    env_prefill_w2_p13e() && !env_prefill_w2_l2pin() &&
+                    ds41::prefill_p16b::env_w2_direct_mr_tx() &&
+                    comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
+                    static_cast<bool>(comm_.w2_direct_mr_reserve_tx) &&
+                    static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
+                    static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
+                    d_moe_out_band_ != nullptr;
+                ds41::prefill_p16b::W2DirectMrBandPlan wa{}, wb{};
+                bool dec_tx = false;
+                int dec_mode = 0;
+                bool j_staged = false;
+                if (pp_sel.selected_mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3) {
+                    const int half_pref = ds41::prefill_p16b::resolve_h16_preferred_bands(
+                        ds41::prefill_p16b::env_h16_w2_bands(),
+                        ds41::prefill_p16b::env_w2_direct_mr_bands(), false);
+                    if (dmr_hooks_ok) {
+                        wa = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                            ma, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0, half_pref);
+                        wb = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                            mb, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0, half_pref);
+                    }
+                    const bool resw2_h16 = resw2_ready_ &&
+                        prefill_p42a::eligible(resw2_ready_, static_cast<int>(pp_sel.selected_mode),
+                            env_batch_invariant_exact(), M, kHiddenSize, 576,
+                            reinterpret_cast<uintptr_t>(d_moe_act_fp8_), reinterpret_cast<uintptr_t>(d_moe_act_sc_));
+                    dec_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
+                    dec_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_split_ab(
+                        dec_mode, resw2_h16,
+                        wa.valid, wa.num_bands, wa.q_elems * sizeof(float),
+                        wb.valid, wb.num_bands, wb.q_elems * sizeof(float),
+                        comm_.w2_direct_mr_pairwise_min_bytes,
+                        static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
+                            static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
+                        comm_.w2_direct_mr_ring_slots);
+                    j_staged = resw2_h16 && !wa.valid && !wb.valid;
+                } else if (pp_sel.selected_mode == ds41::pingpong::PingPongMode::kAttnPingPongUnifiedMoe) {
+                    if (dmr_hooks_ok) {
+                        wa = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                            M, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, ma, mb,
+                            ds41::prefill_p16b::env_w2_direct_mr_bands());
+                    }
+                } else if (pp_sel.selected_mode == ds41::pingpong::PingPongMode::kFullPingPong) {
+                    if (dmr_hooks_ok) {
+                        wa = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                            ma, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0,
+                            ds41::prefill_p16b::env_w2_direct_mr_bands());
+                        wb = ds41::prefill_p16b::plan_w2_direct_mr_bands(
+                            mb, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0,
+                            ds41::prefill_p16b::env_w2_direct_mr_bands());
+                    }
+                }
+                wire = ds41::prefill_swa_boundary::encode_ordinary_split_w2_wire(
+                    ma, mb, static_cast<int>(pp_sel.selected_mode),
+                    wa.valid, wa.num_bands, static_cast<uint64_t>(wa.q_elems),
+                    wb.valid, wb.num_bands, static_cast<uint64_t>(wb.q_elems),
+                    dec_tx, dec_mode, comm_.w2_direct_mr_ring_slots, j_staged);
+            }
             const auto pp_agree = cluster_agree_pingpong(
                 local_alloc_ok, wire, pp_swa_plan_a.valid, pp_swa_plan_b.valid);
+            if (pp_agree.transport_mismatch) {
+                if (err_out) *err_out = "Fatal cluster ping-pong W2 transport/geometry disagreement across ranks";
+                return false;
+            }
             if (pp_agree.pp_ok) {
                 pp_will_run = true;
                 if (!pp_agree.swa_boundary_a) pp_swa_plan_a.valid = false;
@@ -3351,6 +3415,10 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     }
     if (c1_moe_pdl_redasync_fatal_) {
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
+        return false;
+    }
+    if (mhc_recovery_fatal_) {
+        if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
         return false;
     }
     if (aux_stream_drain_failed_) {

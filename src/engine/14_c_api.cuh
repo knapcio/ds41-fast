@@ -992,7 +992,16 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->max_prefill_chunk == ds41::paired_32k::kFullChunkTokens &&
                     cfg->world_size == ds41::kWorldSize) {
                     std::string p32k_err;
-                    eng->paired_32k_ready = eng->tp4_runtime.init_paired_32k_cluster_agreed(&p32k_err);
+                    bool p32k_fatal = false;
+                    eng->paired_32k_ready = eng->tp4_runtime.init_paired_32k_cluster_agreed(&p32k_err, &p32k_fatal);
+                    if (p32k_fatal) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u FATAL: paired_32k post-admission commit failed: %s\n",
+                            cfg->rank, p32k_err.c_str());
+                        eng->engram_store.close();
+                        eng->cluster.shutdown_and_close(cfg->rank == 0);
+                        return DS41_ERR_INTERNAL;
+                    }
                     if (cfg->rank == 0u) {
                         std::fprintf(stderr,
                             "[ds41_engine] DS41_PREFILL_PAIRED_32K_W1W3=1 cluster_agreed=%d%s%s\n",

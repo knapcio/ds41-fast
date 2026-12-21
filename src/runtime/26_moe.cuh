@@ -1660,6 +1660,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                             d_moe_out_band_, H, sub_c0, ced_sub_cols);
                         if (sb == 0) {
                             if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), "stream wait sp_w2_tx_ev p18b", err_out)) {
+                                if (comm_.poison_ring) comm_.poison_ring();
                                 return false;
                             }
                         }
@@ -1690,6 +1691,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                     if (nt0 == nt_begin) {
                         if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), "stream wait sp_w2_tx_ev", err_out)) {
+                            if (comm_.poison_ring) comm_.poison_ring();
                             return false;
                         }
                     }
@@ -1793,12 +1795,18 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                 }
                 }
+                if (!check_cuda(cudaGetLastError(), "run_moe_sublayer W2 producer launch", err_out)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
+                    return false;
+                }
                 if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "sp_w2_ev dmr record", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[b], 0), "comm_stream wait sp_w2_ev dmr", err_out)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
                     return false;
                 }
                 ++comm_seq_;
                 if (!comm_.w2_direct_mr_signal_tx(dmr_q_el, comm_stream_, desc_idx)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
                     if (err_out) *err_out = "Direct-MR W2 signal_tx failed";
                     return false;
                 }
@@ -1810,6 +1818,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
                                 d_local_q_ahead, comm_stream_, direct_mr_plan.pad_rank_mask, 2ull) ||
                             !check_cuda(cudaEventRecord(sp_w2_tx_ev_[b + 2], comm_stream_), "sp_w2_tx_ev ahead", err_out)) {
+                            if (comm_.poison_ring) comm_.poison_ring();
                             if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx_ahead failed";
                             return false;
                         }
@@ -1821,6 +1830,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                             direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
                             d_local_q_next, comm_stream_, direct_mr_plan.pad_rank_mask) ||
                         !check_cuda(cudaEventRecord(sp_w2_tx_ev_[b + 1], comm_stream_), "sp_w2_tx_ev record", err_out)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
                         if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx failed";
                         return false;
                     }
@@ -1829,6 +1839,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     if (!comm_.w2_direct_mr_wait_reduce(
                             d_local_q_b, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
                             dmr_q_el, H, dmr_bcols, b * dmr_bcols, 0, comm_stream_, 0ull)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
                         if (err_out) *err_out = "Direct-MR W2 wait_reduce failed";
                         return false;
                     }
@@ -1837,6 +1848,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     if (!comm_.w2_direct_mr_wait_reduce(
                             d_local_q_prev, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
                             dmr_q_el, H, dmr_bcols, (b - 1) * dmr_bcols, 0, comm_stream_, 1ull)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
                         if (err_out) *err_out = "Direct-MR W2 wait_reduce(lag1) failed";
                         return false;
                     }
@@ -1849,13 +1861,18 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 if (!comm_.w2_direct_mr_wait_reduce(
                         d_local_q_last, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
                         dmr_q_el, H, dmr_bcols, last_b * dmr_bcols, 0, comm_stream_, 0ull)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
                     if (err_out) *err_out = "Direct-MR W2 wait_reduce(drain) failed";
                     return false;
                 }
             }
-            if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr", err_out)) return false;
+            if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr", err_out)) {
+                if (comm_.poison_ring) comm_.poison_ring();
+                return false;
+            }
             if (!check_cuda(cudaEventRecord(sp_comm_done_ev_, comm_stream_), "sp_comm_done_ev dmr record", err_out) ||
                 !check_cuda(cudaStreamWaitEvent(stream_, sp_comm_done_ev_, 0), "stream wait sp_comm_done_ev dmr", err_out)) {
+                if (comm_.poison_ring) comm_.poison_ring();
                 return false;
             }
             if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);

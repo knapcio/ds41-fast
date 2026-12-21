@@ -410,6 +410,50 @@ int main() {
     test_plan_microbatch_geometry_and_fail_closed();
     test_cluster_agreement_word();
     test_cpu_poison_falsifier_ab();
+    // P0-2 regression: ordinary split W2 transport/half-band geometry wire + fatal transport_mismatch
+    {
+        namespace sb = ds41::prefill_swa_boundary;
+        const uint64_t w_b10 = sb::encode_ordinary_split_w2_wire(
+            9344, 7040, 4, true, 10, 1196032ULL, true, 10, 901120ULL, false, 0, 3u, false);
+        const uint64_t w_b20 = sb::encode_ordinary_split_w2_wire(
+            9344, 7040, 4, true, 20, 598016ULL, true, 20, 450560ULL, false, 0, 3u, false);
+        const uint64_t w_dec = sb::encode_ordinary_split_w2_wire(
+            9344, 7040, 4, true, 10, 1196032ULL, true, 10, 901120ULL, true, 2, 3u, false);
+        assert(w_b10 != 0ULL && w_b10 != 1ULL && (w_b10 & sb::kAgreeBitsMask) == 0ULL);
+        assert(w_b10 != w_b20);
+        assert(w_b10 != w_dec);
+
+        // Unanimous match -> pp_ok=true, transport_mismatch=false
+        const uint64_t all_match[4] = {
+            sb::pack_cluster_agreement_word(true, w_b10, true, true),
+            sb::pack_cluster_agreement_word(true, w_b10, true, true),
+            sb::pack_cluster_agreement_word(true, w_b10, true, true),
+            sb::pack_cluster_agreement_word(true, w_b10, true, true),
+        };
+        const auto r_ok = sb::resolve_cluster_agreement(all_match, 4, w_b10);
+        assert(r_ok.pp_ok && !r_ok.transport_mismatch && r_ok.swa_boundary_a && r_ok.swa_boundary_b);
+
+        // All ranks opted in (nonzero) with mismatched bands (10 vs 20) -> fatal transport_mismatch=true!
+        const uint64_t all_mismatch[4] = {
+            sb::pack_cluster_agreement_word(true, w_b10, false, false),
+            sb::pack_cluster_agreement_word(true, w_b20, false, false),
+            sb::pack_cluster_agreement_word(true, w_b10, false, false),
+            sb::pack_cluster_agreement_word(true, w_b10, false, false),
+        };
+        const auto r_bad = sb::resolve_cluster_agreement(all_mismatch, 4, w_b10);
+        assert(!r_bad.pp_ok && r_bad.transport_mismatch);
+
+        // Clean RAM decline (rank 3 votes 0ULL) -> pp_ok=false, transport_mismatch=false
+        const uint64_t all_decline[4] = {
+            sb::pack_cluster_agreement_word(true, w_b10, true, true),
+            sb::pack_cluster_agreement_word(true, w_b10, true, true),
+            sb::pack_cluster_agreement_word(true, w_b10, true, true),
+            0ULL,
+        };
+        const auto r_dec = sb::resolve_cluster_agreement(all_decline, 4, w_b10);
+        assert(!r_dec.pp_ok && !r_dec.transport_mismatch);
+    }
+
     std::printf("[PASS] test_w4_swa_boundary_host: all env, geometry, cluster-agreement, and A->B poison checks passed.\n");
     return 0;
 }

@@ -86,6 +86,10 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
         return false;
     }
+    if (mhc_recovery_fatal_) {
+        if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
+        return false;
+    }
     if (aux_stream_drain_failed_) {
         if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device entry")) return false;
     }
@@ -573,9 +577,11 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         ~MhcForkJoinGuard() {
             rt->mhc_core_fork_task_ = nullptr;
             rt->mhc_shard_req_      = MhcShardReq{};
+            bool cleanup_failed = false;
             if (rt->mhc_attn_tx_forked_ && rt->s_mhc_ != nullptr && rt->ev_mhc_shard_tx_done_ != nullptr) {
                 const cudaError_t rec_err = cudaEventRecord(rt->ev_mhc_shard_tx_done_, rt->s_mhc_);
                 if (rec_err != cudaSuccess) {
+                    cleanup_failed = true;
                     if (rt->mhc_side_err_ == cudaSuccess) {
                         rt->mhc_side_err_      = rec_err;
                         rt->mhc_side_err_what_ = "DS41_MHC_SHARDED attn tx cleanup record";
@@ -583,6 +589,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 } else {
                     const cudaError_t wait_err = cudaStreamWaitEvent(rt->stream_, rt->ev_mhc_shard_tx_done_, 0);
                     if (wait_err != cudaSuccess) {
+                        cleanup_failed = true;
                         if (rt->mhc_side_err_ == cudaSuccess) {
                             rt->mhc_side_err_      = wait_err;
                             rt->mhc_side_err_what_ = "DS41_MHC_SHARDED attn tx cleanup wait";
@@ -592,8 +599,28 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                     }
                 }
             }
-            (void)attn.join_if_forked(rt->stream_);
-            (void)ffn.join_if_forked(rt->stream_);
+            const bool attn_joined = attn.join_if_forked(rt->stream_);
+            const bool ffn_joined  = ffn.join_if_forked(rt->stream_);
+            if (!attn_joined || !ffn_joined || rt->mhc_attn_tx_forked_) {
+                cleanup_failed = true;
+            }
+            if (cleanup_failed) {
+                bool drained_eager = false;
+                if (rt->s_mhc_ != nullptr) {
+                    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                    if (cudaStreamIsCapturing(rt->s_mhc_, &cap_st) == cudaSuccess &&
+                        cap_st == cudaStreamCaptureStatusNone) {
+                        if (cudaStreamSynchronize(rt->s_mhc_) == cudaSuccess) {
+                            drained_eager = true;
+                            rt->mhc_attn_tx_forked_ = false;
+                        }
+                    }
+                }
+                if (!drained_eager || rt->mhc_recovery_fatal_) {
+                    rt->mhc_recovery_fatal_ = true;
+                    if (rt->comm_.poison_ring) rt->comm_.poison_ring();
+                }
+            }
         }
     } mhc_fork_join_guard{this, attn_mhc_task, ffn_mhc_task};
 

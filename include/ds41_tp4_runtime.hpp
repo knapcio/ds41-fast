@@ -1590,7 +1590,7 @@ public:
     // Opt-in TP4 Paired 32K W1/W3 (DS41_PREFILL_PAIRED_32K_W1W3=1):
     // Cluster-agreed CQSP-64 startup prewarm & paired-32K scratch allocation (fail-closed back to stock 16K).
     bool prewarm_prefill_cluster_agreed(std::string* err_out = nullptr);
-    bool init_paired_32k_cluster_agreed(std::string* err_out = nullptr);
+    bool init_paired_32k_cluster_agreed(std::string* err_out = nullptr, bool* fatal_out = nullptr);
     bool paired_32k_scratch_ready() const noexcept { return p32k_scratch_ready_; }
     bool forward_tokens_paired_32k(
         const int32_t* slot_ids,
@@ -2665,6 +2665,7 @@ private:
     uint64_t*      d_mhc_shard_seq_     = nullptr; // 8 B: published QKV+mHC Direct-MR seq
     uint32_t*      d_mhc_shard_grp_ctr_ = nullptr; // 128 B: 9 self-resetting group arrive counters
     bool           mhc_attn_tx_forked_  = false;   // ev_mhc_shard_tx_done_ pending join on stream_
+    bool           mhc_recovery_fatal_  = false;   // sticky fault when mHC side-stream / 86-CTA wave recovery fails
     cudaError_t    mhc_side_err_        = cudaSuccess; // first CUDA error from mHC side-stream ops/RX launch
     const char*    mhc_side_err_what_   = nullptr;
     struct MhcShardReq {

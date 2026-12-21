@@ -559,9 +559,10 @@ bool Ds41Tp4Runtime::init(
     }
 
     // Typed two-pass 4-phase prefill scratch arena (`DS41_PF_SCRATCH`, default 0).
-    // When enabled, aliases 24 disjoint-phase scratch buffers into one 256B-aligned
-    // backing allocation (~1.15 GiB/rank saved at max_batch_tokens=16384); when disabled,
-    // delegates directly to per-buffer `alloc_z` (identical to v0.8.0).
+    // When enabled, aliases 22 disjoint-phase scratch buffers into one 256B-aligned
+    // backing allocation (~992 MiB/rank net saved at max_batch_tokens=16384);
+    // `d_moe_act_fp8_` and `d_moe_act_sc_` stay independently allocated so paired-32K
+    // can safely swap them to 2x slabs. When disabled, delegates to per-buffer `alloc_z`.
     {
         namespace sa = ds41::scratch_arena;
         const char* scr_env = std::getenv("DS41_PF_SCRATCH");
@@ -742,6 +743,7 @@ bool Ds41Tp4Runtime::init(
     mhc_shard_attn_        = false;
     mhc_shard_req_         = MhcShardReq{};
     mhc_attn_tx_forked_    = false;
+    mhc_recovery_fatal_    = false;
     mhc_side_err_          = cudaSuccess;
     mhc_side_err_what_     = nullptr;
     swa_boundary_ag_enabled_ = ds41::prefill_swa_boundary::env_enabled();
@@ -2320,6 +2322,7 @@ void Ds41Tp4Runtime::destroy() {
     mhc_core_fork_task_  = nullptr;
     mhc_shard_req_       = MhcShardReq{};
     mhc_attn_tx_forked_  = false;
+    mhc_recovery_fatal_  = false;
     mhc_side_err_        = cudaSuccess;
     mhc_side_err_what_   = nullptr;
     graph_node_prio_     = false;

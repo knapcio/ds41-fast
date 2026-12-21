@@ -163,10 +163,56 @@ inline constexpr MicrobatchPlan plan_microbatch(
 //   corresponding bit. Disagreement on a boundary bit cleanly falls back to stock full SWA
 //   KV AG WITHOUT forcing ping-pong back to SingleBatch!
 struct ClusterAgreementResult {
-    bool pp_ok          = false;
-    bool swa_boundary_a = false;
-    bool swa_boundary_b = false;
+    bool pp_ok              = false;
+    bool swa_boundary_a     = false;
+    bool swa_boundary_b     = false;
+    bool transport_mismatch = false; // All ranks voted local_ok!=0, yet base_wire disagreed
 };
+
+// Encode ordinary split W2 transport & half-band geometry into a 62-bit non-zero
+// cluster-agreement word (bit 0 = 1, bits 62..63 = 0) so ranks disagreeing on
+// effective half-band plans, Direct-MR transport, decoupled TX, or ring depth
+// never silently enter incompatible collectives.
+inline constexpr uint64_t encode_ordinary_split_w2_wire(
+    int ma,
+    int mb,
+    int selected_mode,
+    bool wire_a_valid,
+    int wire_a_bands,
+    uint64_t wire_a_q_elems,
+    bool wire_b_valid,
+    int wire_b_bands,
+    uint64_t wire_b_q_elems,
+    bool decoupled_tx,
+    int decoupled_mode,
+    uint32_t ring_slots,
+    bool joint_staged
+) noexcept {
+    if (ma <= 0 || mb <= 0 || selected_mode < 0 || selected_mode > 15) return 0ULL;
+    auto mix = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
+        h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        h ^= (h >> 30);
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= (h >> 27);
+        h *= 0x94D049BB133111EBULL;
+        return h ^ (h >> 31);
+    };
+    uint64_t h = 0x573253504C495431ULL; // "W2SPLIT1"
+    h = mix(h, static_cast<uint64_t>(static_cast<uint32_t>(ma)));
+    h = mix(h, static_cast<uint64_t>(static_cast<uint32_t>(mb)));
+    h = mix(h, static_cast<uint64_t>(static_cast<uint32_t>(selected_mode)));
+    h = mix(h, (wire_a_valid ? 1ULL : 0ULL) | (static_cast<uint64_t>(static_cast<uint32_t>(wire_a_bands)) << 1));
+    h = mix(h, wire_a_q_elems);
+    h = mix(h, (wire_b_valid ? 1ULL : 0ULL) | (static_cast<uint64_t>(static_cast<uint32_t>(wire_b_bands)) << 1));
+    h = mix(h, wire_b_q_elems);
+    h = mix(h, (decoupled_tx ? 1ULL : 0ULL) |
+               (static_cast<uint64_t>(static_cast<uint32_t>(decoupled_mode) & 0xFFu) << 1) |
+               (static_cast<uint64_t>(ring_slots & 0xFFu) << 9) |
+               (joint_staged ? (1ULL << 17) : 0ULL));
+    // Clear bits 62..63 (reserved for SWA boundary votes) and force bit 0 = 1 (non-zero, distinct from 1ULL sentinel).
+    const uint64_t masked = (h & ~kAgreeBitsMask) | 1ULL;
+    return (masked == 1ULL) ? 3ULL : masked;
+}
 
 // Close fallback split-agreement collision when neither CDFP16 nor W2 dual-MB
 // reuse supplied an explicit geometry word (where `pp_reuse.agreement(ma, mb)`
@@ -216,15 +262,28 @@ inline constexpr ClusterAgreementResult resolve_cluster_agreement(
         return out;
     }
     const uint64_t base_mask = ~kAgreeBitsMask;
+    bool any_zero = false;
+    bool any_mismatch = false;
     bool all_a = true;
     bool all_b = true;
     for (int r = 0; r < world_size; ++r) {
         const uint64_t w = all_words[r];
-        if (w == 0ULL || (w & base_mask) != base_wire) {
-            return ClusterAgreementResult{};
+        if (w == 0ULL) {
+            any_zero = true;
+            continue;
+        }
+        if ((w & base_mask) != base_wire) {
+            any_mismatch = true;
         }
         if ((w & kAgreeBitA) == 0ULL) all_a = false;
         if ((w & kAgreeBitB) == 0ULL) all_b = false;
+    }
+    if (any_zero) {
+        return out; // Clean common fallback (at least one rank declined ping-pong).
+    }
+    if (any_mismatch) {
+        out.transport_mismatch = true;
+        return out; // All ranks opted in but disagreed on W2 transport/split geometry.
     }
     out.pp_ok          = true;
     out.swa_boundary_a = all_a;

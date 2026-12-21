@@ -5,6 +5,8 @@
 
 #include "ds41_config.h"
 #include "ds41_prefill_paired_32k.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_prefill_w2_l2reuse_plan.hpp"
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w1w3_tiled.cuh"
 #include "ds41_prefill_w2_reuse_policy.hpp"
@@ -625,6 +627,33 @@ void test_wire_lookahead_validation_p1_5() {
     std::printf("[PASS] test_wire_lookahead_validation_p1_5\n");
 }
 
+void test_c0_coupled_to_c1_decoupled_25088_case() {
+    // P0-1 regression: M=25,088 (C0=16,384 -> 8192+8192, C1=8,704 -> 4352+4352)
+    // with DS41_W2_DECOUPLED_TX=2, symmetric split, and 4 MiB pairwise threshold:
+    // C0 quarter bytes = 4,194,304 (<= 4 MiB -> coupled), C1 quarter bytes = 4,456,448
+    // (> 4 MiB -> decoupled). Confirms C0 and C1 can legitimately take mixed coupled ->
+    // decoupled TX modes, requiring C1 to wait on C0's ev_w2_rs on stream_ whenever
+    // EITHER chunk uses decoupled TX.
+    constexpr size_t kMaxQBytes = 12ULL << 20;
+    constexpr size_t kPairwise4MiB = 4ULL << 20;
+    const auto c0_a = ds41::prefill_p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kMaxQBytes, 0, 0, 0);
+    const auto c0_b = ds41::prefill_p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kMaxQBytes, 0, 0, 0);
+    const auto c1_a = ds41::prefill_p16b::plan_w2_direct_mr_bands(4352, ds41::kHiddenSize, kMaxQBytes, 0, 0, 0);
+    const auto c1_b = ds41::prefill_p16b::plan_w2_direct_mr_bands(4352, ds41::kHiddenSize, kMaxQBytes, 0, 0, 0);
+    assert(c0_a.valid && c0_b.valid && c1_a.valid && c1_b.valid);
+    const bool c0_dec = ds41::prefill_p24a::can_use_w2_decoupled_tx_split_ab(
+        2, false, c0_a.valid, c0_a.num_bands, c0_a.q_elems * sizeof(float),
+        c0_b.valid, c0_b.num_bands, c0_b.q_elems * sizeof(float),
+        kPairwise4MiB, true, 3u);
+    const bool c1_dec = ds41::prefill_p24a::can_use_w2_decoupled_tx_split_ab(
+        2, false, c1_a.valid, c1_a.num_bands, c1_a.q_elems * sizeof(float),
+        c1_b.valid, c1_b.num_bands, c1_b.q_elems * sizeof(float),
+        kPairwise4MiB, true, 3u);
+    assert(!c0_dec && c1_dec);
+    std::printf("[PASS] test_c0_coupled_to_c1_decoupled_25088_case (C0_q=%zu coupled, C1_q=%zu decoupled)\n",
+                c0_a.q_elems * sizeof(float), c1_a.q_elems * sizeof(float));
+}
+
 } // namespace
 
 int main() {
@@ -638,6 +667,7 @@ int main() {
     test_step_agreement_tag_p1_5();
     test_monotonic_layer_gen_p0_5();
     test_wire_lookahead_validation_p1_5();
+    test_c0_coupled_to_c1_decoupled_25088_case();
     std::printf("ALL paired_32k_w1w3 host tests PASSED!\n");
     return 0;
 }

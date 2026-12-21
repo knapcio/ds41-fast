@@ -18,12 +18,15 @@
 //                                    d_lctx_ord_scores_, d_lctx_blk_max_
 //   Phase 2b  (Flash split-K):       d_flash_split_o_, d_flash_split_ml_
 //   Phase 3   (Engram KV proj):      d_engram_kv_
-//   Phase 4   (MoE):                 base: d_shared_gate_, d_shared_act_,
-//                                          d_moe_act_fp8_, d_moe_act_sc_
+//   Phase 4   (MoE):                 base: d_shared_gate_, d_shared_act_
 //                                    seq-shared: d_shared_out_ || d_shared_up_
 //                                    seq-routed: d_moe_pair_out_ || d_moe_out_band_
 //
-// Buffers intentionally kept OUTSIDE the arena:
+// Buffers intentionally kept OUTSIDE the arena (22 buffers aliased inside arena,
+// ~992 MiB/rank net saved = ~3.88 GiB across TP4 at max_batch_tokens=16384):
+//   - Paired-32K swappable MoE activation slabs: d_moe_act_fp8_, d_moe_act_sc_
+//     (independently cudaMalloc/cudaFree'd so paired-32K can upgrade to 2x slabs
+//     without freeing interior arena pointers).
 //   - Persistent/cross-phase state: d_h4_a/b_, d_sub_out*, d_x_norm_, d_act_fp8/scale_,
 //     d_comp_topk*, d_cand_blocks*, d_c4_*, d_batch_win_prev_, d_router_*.
 //   - Cross-layer Cyclic-4 CQSP-64 retained local top-k: dedicated d_c4_local_topk_ /

@@ -662,9 +662,17 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         dmr_ctrl, dmr_ds, dmr_sync, byte_off,
                         total_wave_ctas, static_cast<uint64_t>(ag_elems_per_rank), qkv_flags,
                         d_mhc_shard_seq_);
-                    if (!check_cuda(cudaGetLastError(), "rt_mhc_shard_split30_dmr_kernel", err_out) ||
-                        !check_cuda(cudaEventRecord(ev_mhc_shard_tx_done_, s_mhc_),
+                    if (!check_cuda(cudaGetLastError(), "rt_mhc_shard_split30_dmr_kernel", err_out)) {
+                        return false;
+                    }
+                    // 30 shard CTAs are now queued against the shared 86-CTA Direct-MR wave
+                    // arrival counter (`dmr_sync`). Any failure before the remaining 56 QKV CTAs
+                    // are launched leaves the wave incomplete and non-resetting: poison ring and
+                    // latch sticky fatal recovery state.
+                    if (!check_cuda(cudaEventRecord(ev_mhc_shard_tx_done_, s_mhc_),
                                     "DS41_MHC_SHARDED attn tx done record", err_out)) {
+                        if (comm_.poison_ring) comm_.poison_ring();
+                        mhc_recovery_fatal_ = true;
                         return false;
                     }
                     mhc_shard_req_.taken = true;
@@ -675,6 +683,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
                         R * qr_local, R * kv_local, stream_, -1, qkv_dmr_sink),
                         "launch_fused_qkv_shard_mxfp8_p12", err_out)) {
+                    if (take_mhc_shard) {
+                        if (comm_.poison_ring) comm_.poison_ring();
+                        mhc_recovery_fatal_ = true;
+                    }
                     return false;
                 }
                 if (take_mhc_shard) {

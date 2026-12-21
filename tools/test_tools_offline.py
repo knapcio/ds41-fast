@@ -759,6 +759,16 @@ def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
     # Unreviewed opcode / eviction variant (e.g. .EF or plain LDG.E.256) MUST fail
     sass_rev_bad_op = f"Function : {rev_fn}\n  /*0010*/ LDG.E.ENL2.EF.256 R4, [R2.64] ;\n"
     assert not scan_mod.scan_sass_text(sass_rev_bad_op)[0]
+    # P1-4 bypass #5: trailing qualifier AFTER .256 MUST fail closed
+    sass_rev_trail_op = f"Function : {rev_fn}\n  /*0010*/ LDG.E.ENL2.256.EF R4, [R2.64] ;\n"
+    assert not scan_mod.scan_sass_text(sass_rev_trail_op)[0]
+    # P1-4 bypass #4: SASS Function header inside a block comment MUST NOT change attribution
+    sass_comment_spoof = (
+        "Function : bad_kernel\n"
+        f"  /*\nFunction : {rev_fn}\n  */\n"
+        "  /*0010*/ LDG.E.ENL2.256 R4, [R2.64] ;\n"
+    )
+    assert not scan_mod.scan_sass_text(sass_comment_spoof)[0]
 
     # PTX manifest: reviewed kernel + allowed opcode passes; .nc / L1::evict_first or count+1 fails
     ptx_hdr = ".version 8.8\n.target sm_121a\n.address_size 64\n"
@@ -782,6 +792,38 @@ def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
         + "  ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4+32];\n}\n"
     )
     assert not scan_mod.scan_ptx_text(ptx_rev_over)[0]
+    # P1-4 bypass #1: two reviewed PTX ops on ONE line exceeding cap MUST fail
+    ptx_two_on_one = (
+        ptx_hdr
+        + f".visible .entry {rev_fn}() {{\n"
+        + "  ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4]; ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4+32];\n}\n"
+    )
+    assert not scan_mod.scan_ptx_text(ptx_two_on_one)[0]
+    # P1-4 bypass #2: reviewed PTX op followed by unreviewed .nc op on same line MUST fail
+    ptx_mix_on_one = (
+        ptx_hdr
+        + f".visible .entry {rev_fn}() {{\n"
+        + "  ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4]; ld.global.nc.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4+32];\n}\n"
+    )
+    assert not scan_mod.scan_ptx_text(ptx_mix_on_one)[0]
+    # P1-4 bypass #3: unlisted PTX entry whose declaration spans a multiline comment MUST NOT inherit prior reviewed func
+    ptx_multiline_unlisted = (
+        ptx_hdr
+        + f".visible .entry {rev_fn}() {{\n  ret;\n}}\n"
+        + ".visible .entry /* multiline\ncomment */ unlisted_bad_kernel() {\n"
+        + "  ld.global.v4.b64 {%rd0,%rd1,%rd2,%rd3}, [%rd4];\n}\n"
+    )
+    assert not scan_mod.scan_ptx_text(ptx_multiline_unlisted)[0]
+    # P1-5: cross-file total-count cap enforced across ptx-dir (cap=2 passes 2 files, fails 3 files)
+    ptx_cap_dir = os.path.join(tmpdir, "ptx_cap_dir")
+    os.makedirs(ptx_cap_dir, exist_ok=True)
+    for fi in range(2):
+        with open(os.path.join(ptx_cap_dir, f"tu{fi}.ptx"), "w", encoding="utf-8") as fh:
+            fh.write(ptx_rev_ok)
+    assert scan_mod.scan_ptx_dir(scan_mod.Path(ptx_cap_dir))[0]
+    with open(os.path.join(ptx_cap_dir, "tu2.ptx"), "w", encoding="utf-8") as fh:
+        fh.write(ptx_rev_ok)
+    assert not scan_mod.scan_ptx_dir(scan_mod.Path(ptx_cap_dir))[0]
     ptx_clean = (
         ptx_hdr
         + "/* multiline comment:\n   ld.global.v8.u32 {r0,r1,r2,r3,r4,r5,r6,r7}, [rd];\n*/\n"

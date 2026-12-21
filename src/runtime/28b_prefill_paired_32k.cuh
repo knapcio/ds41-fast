@@ -76,7 +76,8 @@ bool Ds41Tp4Runtime::ensure_paired_32k_scratch(uint64_t agreed_min_free_mib, std
     return false;
 }
 
-bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out) {
+bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* fatal_out) {
+    if (fatal_out) *fatal_out = false;
     if (!initialized_ || !weights_ || weights_->world_size() != kWorldSize) return false;
     if (!ds41::paired_32k::env_paired_32k_enabled()) return false;
     if (p32k_scratch_ready_) return true;
@@ -160,6 +161,23 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out) {
         }
     }
 
+    // Pre-vote ownership validation: verify none of the 5 swappable buffers lie inside
+    // d_pf_scratch_arena_ BEFORE voting so any ownership bug rejects cleanly across all ranks.
+    const uintptr_t arena_lo = reinterpret_cast<uintptr_t>(d_pf_scratch_arena_);
+    const uintptr_t arena_hi = (d_pf_scratch_arena_ != nullptr) ? (arena_lo + pf_scratch_arena_bytes_) : 0u;
+    auto is_interior_arena = [&](const void* ptr) noexcept -> bool {
+        if (!ptr || arena_hi <= arena_lo) return false;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        return p >= arena_lo && p < arena_hi;
+    };
+    if (local_ok &&
+        (is_interior_arena(d_moe_act_fp8_) || is_interior_arena(d_moe_act_sc_) ||
+         is_interior_arena(d_expert_rows_) || is_interior_arena(d_pair_rw_) ||
+         is_interior_arena(d_pair_slot_))) {
+        local_ok = false;
+        if (err_out) *err_out = "paired_32k declined: swappable MoE buffer aliases ScratchArena";
+    }
+
     const bool all_ok = cluster_all_ranks_ok(local_ok, ds41::paired_32k::kBootAgreeTag);
     if (!local_ok || !all_ok) {
         txn.rollback();
@@ -170,13 +188,10 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out) {
 
     // Unanimous agreement: atomically commit pointer swaps and free old 1x buffers!
     // Defense-in-depth: never cudaFree a pointer inside d_pf_scratch_arena_, and check status.
-    const uintptr_t arena_lo = reinterpret_cast<uintptr_t>(d_pf_scratch_arena_);
-    const uintptr_t arena_hi = (d_pf_scratch_arena_ != nullptr) ? (arena_lo + pf_scratch_arena_bytes_) : 0u;
     bool swap_free_ok = true;
     auto swap_old = [&](auto*& dst, auto*& src, const char* tag) {
         if (dst) {
-            const uintptr_t p = reinterpret_cast<uintptr_t>(dst);
-            if (arena_hi > arena_lo && p >= arena_lo && p < arena_hi) {
+            if (is_interior_arena(dst)) {
                 std::fprintf(stderr, "[ds41_tp4] ERROR: paired_32k swap_old(%s) refused interior ScratchArena pointer\n", tag);
                 swap_free_ok = false;
             } else {
@@ -211,9 +226,14 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out) {
     swap_old(d_expert_rows_, txn.exp_rows_2x, "d_expert_rows_");
     swap_old(d_pair_rw_,     txn.pair_rw_2x,  "d_pair_rw_");
     swap_old(d_pair_slot_,   txn.pair_slot_2x, "d_pair_slot_");
-    if (!swap_free_ok) {
+    // Second unanimous commit vote: if any rank experienced a post-admission cudaFree
+    // error, every rank fails engine init collectively rather than diverging readiness.
+    const bool commit_all_ok = cluster_all_ranks_ok(
+        swap_free_ok, ds41::paired_32k::kBootAgreeTag ^ 0x5A5A5A5A5A5A5A5AULL);
+    if (!swap_free_ok || !commit_all_ok) {
         p32k_scratch_ready_ = false;
-        if (err_out) *err_out = "paired_32k swap_old cudaFree failure";
+        if (fatal_out) *fatal_out = true;
+        if (err_out) *err_out = "paired_32k post-admission commit failed across cluster";
         return false;
     }
     p32k_scratch_ready_ = true;
@@ -1352,9 +1372,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 ? (wire_a.num_bands + wire_b.num_bands) : 0;
             if (chunk_idx == 0) {
                 c0_used_decoupled_tx = chunk_use_decoupled_tx;
-            } else if (c0_used_decoupled_tx) {
-                // C0 and C1 alias d_sub_out_ for sub_out_f32: when C0 used decoupled TX,
-                // wait on C0's comm_stream_ reductions before C1 writes d_sub_out_!
+            } else if (c0_used_decoupled_tx || chunk_use_decoupled_tx) {
+                // C0 and C1 alias d_sub_out_ for sub_out_f32, AND when C0 was coupled
+                // (signaling on comm_stream_) while C1 is decoupled (reserving on stream_),
+                // wait on C0's completion events on stream_ before C1 writes d_sub_out_ or
+                // calls reserve_tx on stream_!
                 if (!check_cuda(cudaStreamWaitEvent(stream_, mbA1.ev_w2_rs, 0), "p32k c1 wait A1 dec w2_rs", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(stream_, mbB1.ev_w2_rs, 0), "p32k c1 wait B1 dec w2_rs", err_out)) {
                     if (comm_.poison_ring) comm_.poison_ring();
@@ -1713,10 +1735,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                         H, nt0, cur_nt, H, 0, false, cur_nt,
                         nullptr, 0u, 0, 0, 0, 0, 0u, 0u, nullptr, nullptr, h_ends, h_tok_sub, mb.m);
                 }
+                if (!check_cuda(cudaGetLastError(), "p32k staged W2 producer launch", err_out)) {
+                    return false;
+                }
                 if (mb.m_pad > mb.m) {
-                    (void)cudaMemsetAsync(
-                        mb.sub_out_f32 + static_cast<size_t>(mb.m) * H, 0,
-                        static_cast<size_t>(mb.m_pad - mb.m) * H * sizeof(float), stream_);
+                    if (!check_cuda(cudaMemsetAsync(
+                            mb.sub_out_f32 + static_cast<size_t>(mb.m) * H, 0,
+                            static_cast<size_t>(mb.m_pad - mb.m) * H * sizeof(float), stream_),
+                            "p32k staged w2 pad memset", err_out)) {
+                        return false;
+                    }
                 }
                 if (!check_cuda(cudaEventRecord(mb.ev_ready, stream_), "p32k staged w2 ready", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(comm_stream_, mb.ev_ready, 0), "p32k staged w2 wait", err_out)) {
