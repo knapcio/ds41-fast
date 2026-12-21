@@ -226,6 +226,72 @@ static void test_short_continuation_redirects() {
     }
 }
 
+// The shipped class (DS41_PREFIX_CLASS_MIN_M unset, 1,025 rows) as the engine applies it. The tests
+// above use the compiled 4,096-row class, which DS41_PREFIX_CLASS_MIN_M=0 restores.
+static void test_default_class() {
+    unsetenv("DS41_PREFIX_CLASS_MIN_M");
+    const pr::DispatchThresholds th = pr::with_class_min({}, pr::class_min_override_from_env());
+    REQUIRE(th.kernel_min_m == 1025 && th.pp_min_m == 1025 && pr::class_min_rows(C, th) == 1025);
+    setenv("DS41_PREFIX_CLASS_MIN_M", "0", 1);
+    const pr::DispatchThresholds old = pr::with_class_min({}, pr::class_min_override_from_env());
+    unsetenv("DS41_PREFIX_CLASS_MIN_M");
+    REQUIRE(pr::class_min_rows(C, old) == K && old.pp_min_m == pr::DispatchThresholds{}.pp_min_m);
+    // Exactly the chunks above the BINV small-M regime are in the class of a full chunk.
+    for (int32_t m = 1; m <= C; ++m) REQUIRE((pr::dispatch_class(m, th) == pr::dispatch_class(C, th)) == (m > 1024));
+
+    auto prov = [](int32_t P, const pr::DispatchThresholds& t) {
+        pr::Provenance pv;
+        for (int32_t pos = 0; pos < P; pos += C) pv.observe_prefill_chunk(pos, std::min(C, P - pos), P, C, t);
+        return pv;
+    };
+    const int32_t hit = 3 * C + 8000;
+    for (const int32_t rows : {1025, 1500, 2022, 3584, 4077, K - 1}) {
+        const auto g = pr::checkpoint_gate(0, hit, hit + rows, C, prov(hit, th), th);
+        REQUIRE(g.allowed() && g.first_chunk == rows);
+        REQUIRE(pr::checkpoint_gate(0, hit, hit + rows, C, prov(hit, old), old).verdict == G::kContinuationClass);
+    }
+    for (const int32_t rows : {1, 46, 1024})
+        REQUIRE(pr::checkpoint_gate(0, hit, hit + rows, C, prov(hit, th), th).verdict == G::kContinuationClass);
+    // The cold run's last chunk decides as well, and a small-M chunk still ends the provenance.
+    REQUIRE(pr::checkpoint_gate(0, 3 * C, 3 * C + 1024, C, prov(3 * C, th), th).verdict == G::kColdFinalClass);
+    REQUIRE(pr::checkpoint_gate(0, 3 * C, 3 * C + 1025, C, prov(3 * C, th), th).allowed());
+    REQUIRE(prov(50004, th).relaxed_end == 3 * C && prov(3 * C + 1025, th).relaxed_end == 3 * C + 1025);
+    REQUIRE(pr::checkpoint_gate(0, 50004, 53000, C, prov(50004, th), th).verdict == G::kProvenance);
+
+    // Fuzz: no allowed continuation and no resume plan mixes a small-M chunk with a larger one.
+    std::mt19937 rng(1025u);
+    int allowed = 0, plans = 0;
+    for (int it = 0; it < 20000; ++it) {
+        const int32_t h = 2000 + static_cast<int32_t>(rng() % 100000);
+        const int32_t P = h + 1 + static_cast<int32_t>(rng() % ((it & 1) ? 6000 : 40000));
+        const pr::Provenance pv = prov(h, th);
+        const auto g = pr::checkpoint_gate(0, h, P, C, pv, th);
+        if (g.allowed()) {
+            ++allowed;
+            REQUIRE(pv.relaxed_end >= h && P - (P - 1) / C * C > 1024);
+            for (int32_t pos = h, m = g.first_chunk; pos < P; pos += m, m = std::min(C, P - pos)) REQUIRE(m > 1024 && m <= C);
+        }
+        pr::Inputs in{};
+        in.lcp = h - static_cast<int32_t>(rng() % 1500);
+        in.prompt_len = P;
+        in.donor_len = h;
+        in.chunk = C;
+        in.prov = pv;
+        in.disp = th;
+        const pr::Plan p = pr::plan_best(pr::kLevelCone, in);
+        if (!p.found) continue;
+        ++plans;
+        REQUIRE(pr::plan_invariants_hold(p, in) && p.keep_len <= pv.relaxed_end);
+        for (int32_t pos = p.replay_start, m = p.first_chunk > 0 ? p.first_chunk : std::min(C, P - pos); pos < P;
+             pos += m, m = std::min(C, P - pos)) {
+            const int32_t cold = std::min(C, P - pos / C * C);
+            REQUIRE((m > 1024) == (cold > 1024));
+        }
+    }
+    REQUIRE(allowed > 5000 && plans > 5000);
+    std::printf("  default class: %d continuations allowed, %d resume plans, all class-consistent\n", allowed, plans);
+}
+
 int main() {
     test_short_continuation_shapes();
     test_growing_conversation_shapes();
@@ -233,6 +299,7 @@ int main() {
     test_gate_fuzz();
     test_gated_search();
     test_short_continuation_redirects();
+    test_default_class();
     std::printf("test_prefix_gate_host: OK\n");
     return 0;
 }

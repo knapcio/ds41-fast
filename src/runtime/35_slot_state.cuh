@@ -693,7 +693,8 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
         : std::numeric_limits<int32_t>::max();
     // Ping-pong and single-batch prefill give the same bits from kKernelClassMinRows rows on
     // (test_glp_pingpong_runtime_gpu runs both paths), so the path alone never splits a class:
-    // with GLP the runtime switches path at 7,168 rows, the class stays at 4,096.
+    // with GLP the runtime switches path at 7,168 rows, the compiled class stays at 4,096. The
+    // engine then applies DS41_PREFIX_CLASS_MIN_M (default 1025).
     th.pp_min_m = std::min(pingpong_min_rows(), ds41::prefix_resume::kKernelClassMinRows);
     // Kernel switches inside the ping-pong range. Forcing a kernel on below its automatic
     // threshold (DS41_PREFILL_MOE_TMA_W1W3=1, DS41_W1W3_P24D=1) only makes this conservative.

@@ -9,6 +9,7 @@
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_profiled_budget.hpp"
+#include "ds41_prompt_lookup.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_startup_agree.hpp"
 
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -558,6 +560,129 @@ void test_cert_int8_m96_mask_and_buffer_invariants() {
     std::puts("[PASS] test_cert_int8_m96_mask_and_buffer_invariants");
 }
 
+// DS41_C64_COPY_ONLY: who drafts at the K=0 crossover, and how many rows.
+void test_copy_only_plan() {
+    using RowBudget = ds41::GlobalScoredPrefixBudget;
+    REQUIRE(parse_c64_copy_only_env(nullptr) && parse_c64_copy_only_env("") && parse_c64_copy_only_env("1"));
+    for (const char* off : {"0", "2", "off", "10"}) REQUIRE(!parse_c64_copy_only_env(off));
+
+    // Exact Block/Token requests never reach the crossover, so they never get here either.
+    REQUIRE(!allow_k0_target_only_crossover(true, true));
+    REQUIRE(allow_k0_target_only_crossover(true, false) && allow_k0_target_only_crossover(false, true));
+
+    int k[ds41::kMaxSlots];
+    std::mt19937 rng(64u);
+    int full = 0;
+    for (int it = 0; it < 20000; ++it) {
+        const int slots = 48 + static_cast<int>(rng() % 17u);
+        REQUIRE(RowBudget::target_only(slots, 48));
+        CopyOnlySlot in[ds41::kMaxSlots]{};
+        const uint32_t density = rng() % 100u;
+        int want = 0;
+        for (int i = 0; i < slots; ++i) {
+            if (rng() % 100u < density) in[i] = {static_cast<int>(rng() % 65u), static_cast<int>(rng() % 9u)};
+            if (in[i].match_len >= kCopyOnlyMinMatch) want += in[i].available;
+        }
+        const int cap = (it % 4) ? RowBudget::kVerifyRows : 40 + static_cast<int>(rng() % 57u);
+        const int used = plan_copy_only_drafts(in, slots, cap, k);
+        // Uses every free row that a match can fill, and never one more.
+        REQUIRE(used == std::min(want, std::max(0, cap - slots)));
+        REQUIRE(used == std::accumulate(k, k + slots, 0) && (used == 0 || slots + used <= RowBudget::kVerifyRows));
+        // The verify batch pads to a graph bucket that K=0 steps and C=17..47 already use.
+        REQUIRE(RowBudget::is_canonical_snap_bucket(RowBudget::ceil_canonical_snap_bucket(slots + used)));
+        full += used > 0 && used == cap - slots;
+        for (int i = 0; i < slots; ++i) {
+            REQUIRE(k[i] >= 0 && k[i] <= in[i].available && (k[i] == 0 || in[i].match_len >= kCopyOnlyMinMatch));
+            for (int j = 0; j < slots; ++j) { // breadth first, longest match first, then lower index
+                const bool j_open = in[j].match_len >= kCopyOnlyMinMatch && k[j] < in[j].available;
+                if (j_open) REQUIRE(k[i] <= k[j] + 1);
+                const bool j_first = in[j].match_len > in[i].match_len || (in[j].match_len == in[i].match_len && j < i);
+                if (j_open && j_first) REQUIRE(k[i] <= k[j]);
+            }
+        }
+    }
+    REQUIRE(full > 1000);
+
+    CopyOnlySlot one[ds41::kMaxSlots]{};
+    one[5] = {15, 8};
+    REQUIRE(plan_copy_only_drafts(one, 48, 96, k) == 0); // one token short of a match
+    one[5] = {16, 8};
+    REQUIRE(plan_copy_only_drafts(one, 48, 96, k) == 8 && k[5] == 8 && k[4] == 0);
+    REQUIRE(plan_copy_only_drafts(one, 48, 48, k) == 0 && k[5] == 0); // no free row
+    REQUIRE(plan_copy_only_drafts(one, 48, 40, k) == 0);
+    REQUIRE(plan_copy_only_drafts(nullptr, 48, 96, k) == 0 && plan_copy_only_drafts(one, 0, 96, k) == 0);
+    for (auto& s : one) s = {64, 8};
+    REQUIRE(plan_copy_only_drafts(one, 64, 96, k) == 32 && k[0] == 1 && k[31] == 1 && k[32] == 0);
+    REQUIRE(plan_copy_only_drafts(one, 48, 96, k) == 48 && k[0] == 1 && k[47] == 1);
+    std::puts("[PASS] test_copy_only_plan");
+}
+
+// Token streams of C = 48..64 requests with and without copy-only drafts. The model of the engine
+// step: every verify row yields the target's own sample for its prefix (greedy or Shared-Gumbel, so a
+// function of request, position and preceding tokens only), and a draft counts only if it equals it.
+void test_copy_only_same_tokens() {
+    constexpr int kGen = 160;
+    for (int slots : {48, 57, 64}) {
+        std::vector<std::vector<int32_t>> plain(static_cast<size_t>(slots)), drafted(static_cast<size_t>(slots));
+        int steps[2] = {0, 0}, drafts = 0, accepted = 0;
+        for (const bool copy_only : {false, true}) {
+            auto& out = copy_only ? drafted : plain;
+            std::vector<std::vector<int32_t>> hist(static_cast<size_t>(slots));
+            std::vector<std::unique_ptr<ds41::pld::PromptLookup>> pld;
+            for (int i = 0; i < slots; ++i) {
+                for (int p = 0; p < 300; ++p) hist[size_t(i)].push_back(static_cast<int32_t>((p * 7919 + i * 31) % 5003));
+                for (int p = 40; p < 70; ++p) hist[size_t(i)].push_back(hist[size_t(i)][size_t(p)]); // starts a repeat
+                pld.push_back(std::make_unique<ds41::pld::PromptLookup>());
+                pld.back()->append_batch(hist[size_t(i)].data(), hist[size_t(i)].size());
+            }
+            // Two of three requests go on copying text 330 tokens back, with an own token now and then.
+            auto target = [&](int i, const std::vector<int32_t>& h) -> int32_t {
+                const uint32_t x = (static_cast<uint32_t>(h.size()) * 2654435761u) ^ (static_cast<uint32_t>(h.back()) * 40503u) ^ static_cast<uint32_t>(i * 977);
+                if (i % 3 != 2 && (x >> 8) % 23u != 0u) return h[h.size() - 260u];
+                return static_cast<int32_t>((x >> 7) % 5003u);
+            };
+            for (;;) {
+                std::vector<int> live;
+                for (int i = 0; i < slots; ++i) if (static_cast<int>(out[size_t(i)].size()) < kGen) live.push_back(i);
+                if (live.empty()) break;
+                ++steps[copy_only];
+                const int n = static_cast<int>(live.size());
+                int k[ds41::kMaxSlots]{};
+                if (copy_only && ds41::GlobalScoredPrefixBudget::target_only(n, 48)) {
+                    CopyOnlySlot cand[ds41::kMaxSlots]{};
+                    for (int a = 0; a < n; ++a) {
+                        const int room = std::min(8, kGen - static_cast<int>(out[size_t(live[size_t(a)])].size()) - 1);
+                        const auto hit = pld[size_t(live[size_t(a)])]->propose(room);
+                        cand[a] = {hit.match_len, hit.count};
+                    }
+                    drafts += plan_copy_only_drafts(cand, n, 96, k);
+                }
+                int rows = 0;
+                for (int a = 0; a < n; ++a) {
+                    const size_t i = static_cast<size_t>(live[size_t(a)]);
+                    const auto hit = pld[i]->propose(k[a]);
+                    REQUIRE(static_cast<int>(hit.count) == k[a]); // the planned drafts exist
+                    rows += 1 + k[a];
+                    for (int j = 0; j <= k[a]; ++j) {
+                        const int32_t tok = target(static_cast<int>(i), hist[i]);
+                        hist[i].push_back(tok);
+                        out[i].push_back(tok);
+                        pld[i]->append(tok);
+                        if (j == k[a] || hit.tokens[j] != tok) break;
+                        ++accepted;
+                    }
+                }
+                REQUIRE(rows <= 96);
+            }
+        }
+        REQUIRE(plain == drafted);
+        REQUIRE(steps[0] == kGen && drafts > 0 && accepted > 0 && steps[1] <= steps[0]);
+        std::printf("  C=%d: same tokens, %d steps instead of %d, %d of %d drafts accepted\n",
+                    slots, steps[1], steps[0], accepted, drafts);
+    }
+    std::puts("[PASS] test_copy_only_same_tokens");
+}
+
 } // namespace
 
 int main() {
@@ -567,6 +692,8 @@ int main() {
     test_profiled_budget_c2_to_c64_and_m96();
     test_dspark_m3_allow_m16_guards_and_ctrl_flags();
     test_cert_int8_m96_mask_and_buffer_invariants();
+    test_copy_only_plan();
+    test_copy_only_same_tokens();
     std::puts("ALL CONCURRENT UNIFY HOST TESTS PASSED!");
     return 0;
 }

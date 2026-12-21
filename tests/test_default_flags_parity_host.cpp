@@ -33,6 +33,7 @@
 #include "ds41_prefill_w1w3_tiled.cuh"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_prefill_w2_reuse_policy.hpp"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_ytree_cont.hpp"
@@ -41,6 +42,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 int main() {
     // Clear every promoted/default env var from the legacy 48-flag cluster.conf.example.
@@ -51,6 +53,7 @@ int main() {
         "DS41_W2_DIRECT_MR_CDFP16",
         "DS41_SPEC_MEM",
         "DS41_PREFIX_PARK",
+        "DS41_PREFIX_CLASS_MIN_M",
         "DS41_C64_K0_MIN_SLOTS",
         "DS41_P41B_DENSE",
         "DS41_DSPARK_HEAD_PACKED5",
@@ -136,6 +139,7 @@ int main() {
     assert(ds41::prefill_p16l::env_w2_direct_mr_cdfp16() == false);
     assert(ds41::explicit_opt_in("DS41_SPEC_MEM") == false);
     assert(ds41::default_on_unless_zero("DS41_PREFIX_PARK") == true);
+    assert(ds41::prefix_resume::class_min_override_from_env() == 1025);
     assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 48);
     assert(ds41::decode_fused::dense_load_mode() == ds41::decode_fused::DenseLoad::Wide);
     assert(ds41::p37d::env_dspark_head_packed5() == true);
@@ -231,6 +235,12 @@ int main() {
     }
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
+    for (const auto& [text, want] : {std::pair<const char*, int>{"", 1025}, {"1025", 1025}, {"1", 1025}, {"1024", 1025},
+                                     {"2048", 2048}, {"4096", 4096}, {"7168", 7168}, {"0", 0}, {"-1", 0}, {"off", 0}}) {
+        setenv("DS41_PREFIX_CLASS_MIN_M", text, 1);
+        assert(ds41::prefix_resume::class_min_override_from_env() == want);
+    }
+    unsetenv("DS41_PREFIX_CLASS_MIN_M");
     setenv("DS41_C64_K0_MIN_SLOTS", "32", 1);
     assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 32);
     assert(ds41::decode_fused::parse_dense_load("0") == ds41::decode_fused::DenseLoad::P12);
