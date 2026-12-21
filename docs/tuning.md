@@ -13,7 +13,7 @@ These are the only settings normally configured per cluster:
 | Setting | Default in `cluster.conf.example` | Purpose |
 | :--- | :--- | :--- |
 | `DS41_HOSTS` | `(spark-01 spark-02 spark-03 spark-04)` | Four SSH aliases in rank order `0..3`. |
-| `DS41_PEERS` | `198.51.100.11..14:29610` | Four rank-ordered RoCEv2 IPv4:port endpoints (replace RFC 5737 placeholders before live launch). |
+| `DS41_PEERS` | `198.51.100.11..14:29610` | Four rank-ordered RoCEv2 IPv4:port endpoints (replace RFC 5737 placeholders before live launch). Switchless ring: management-LAN addresses, plus `DS41_SPARKNET_MAP=/abs/path/nodes.json` in `DS41_ENV`; see [switchless-ring.md](switchless-ring.md#configure-and-launch). |
 | `DS41_VERBS` | `rocep1s0f0:3,roceP2p1s0f0:3` | Two RDMA devices sharing the first GID index. |
 | `DS41_PORT` | `8199` | Rank-0 HTTP loopback port (`127.0.0.1:<port>`). |
 | `DS41_MAX_SLOTS` | `64` | Maximum concurrent request slots (`1..64`). |
@@ -148,7 +148,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_KV_PACKED_ONLY` | `1` | Native packed FP4 KV pool without duplicate BF16 shadows. Set `0` to allocate BF16 shadows. |
 | `DS41_CDFP16_RS` | `0` | Certified CDFP-16 ReduceScatter codec (opt-in `1`; raw FP32 RS is faster on 200G switch). |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | Piggyback CDFP-16 W2 Direct-MR codec (opt-in `1`). |
-| `DS41_PREFILL_SWA_BOUNDARY_AG` | `0` | Opt-in (`1`) 0-ULP boundary-only SWA KV AllGather for contiguous single-slot encoder CQSP-64 ping-pong microbatches (`67,584 B/rank` vs `1,081,344 B/rank` at 8,192 rows/half: **−93.75%** logical / K4 per-rank data traffic [`3,244,032 B -> 202,752 B`], **−91.67%** physical switchless `ring4` per-rank data traffic [`3,244,032 B -> 270,336 B`] due to the opposite-rank relay hop; cluster-agreed admission, fails closed to stock full SWA KV AG on small, irregular, multi-slot, forked, or non-contiguous layouts). |
+| `DS41_PREFILL_SWA_BOUNDARY_AG` | `0` | Opt-in (`1`) 0-ULP boundary-only SWA KV AllGather for contiguous single-slot encoder CQSP-64 ping-pong microbatches (`67,584 B/rank` vs `1,081,344 B/rank` at 8,192 rows/half: **−93.75%** logical / K4 per-rank data traffic [`3,244,032 B -> 202,752 B`], **−91.67%** physical switchless `ring4` per-rank data traffic [`3,244,032 B -> 270,336 B`] due to the opposite-rank relay hop; the `ring4` figure is computed, and the v0.9.0 opt-in flags are transport-neutral by code review but not yet benchmarked on a physical ring; cluster-agreed admission, fails closed to stock full SWA KV AG on small, irregular, multi-slot, forked, or non-contiguous layouts). |
 | `DS41_EARLY_PUBLISH` | `1` | Sends a first token to the client as soon as it is sampled when the same step still has other prefills or streams to run. Transport only, output is bit-identical. Set `0` to send it at the end of the step. With `DS41_PROFILE_STEP=1`, rank 0 logs the time gained (`EARLY_PUBLISH ahead_ms`). |
 | `DS41_SPEC_MEM` | `0` | Persistent NVMe speculative memory (opt-in `1`). |
 | `DS41_PREFIX_PARK` | `1` | Prefix KV parking across requests. Set `0` for cold-prefill benchmarks and multi-tenant serving. A checkpoint is reused only under the exactness rule in [running.md](running.md#exactness-rule) (continuations of at least 4,096 rows per chunk, prompt-end checkpoints for identical prompts); other hits go to prefix resume or a cold prefill. |

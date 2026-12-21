@@ -19,11 +19,13 @@ git clone --branch v0.8.0 https://github.com/christopherowen/dgx-spark-networkin
 make -B -j4 lib-cuda SPARKNET_DIR=/path/to/dgx-spark-networking
 ```
 
+**With the optional CUDA 13.5.79 build** (needed for the README numbers): append `SPARKNET_DIR=/path/to/dgx-spark-networking` to the 13.5 `make` line in [running.md](running.md#optional-side-by-side-cuda-13579-build-ptx-9192) and deploy `build-135/libds41_fast.so`. The command above makes a CUDA 13.0 library in `build/`.
+
 | `sparknet` | Use it? |
 | :--- | :--- |
 | Before `v0.7.0` | No, the build stops with an error |
 | `v0.7.0` to `v0.8.0` | Yes. The relay code is the same in all of them, and it is the code the ring reports in [#18](https://github.com/knapcio/ds41-fast/issues/18) were measured with |
-| `v0.9.0` and later | Still recommend `v0.8.0`. In `v0.9.0+`, the relay thread sleeps when idle and data from a neighbor does not wake it when `host_wake` is on. `ds41-fast` forces `host_wake=0` on `ring4` for every `sparknet` version `>= v0.9.0` (before `roce_mesh_create()`, and re-asserted after `roce_mesh_start()` and `roce_start()`) to prevent stalls, at the cost of keeping the relay/host proxy CPU cores busy when idle |
+| `v0.9.0` and later | Still recommend `v0.8.0`. In `v0.9.0+`, the relay thread sleeps when idle and data from a neighbor does not wake it when `host_wake` is on. `ds41-fast` forces `host_wake=0` on `ring4` for every `sparknet` version `>= v0.9.0` (before `roce_mesh_create()`, and re-asserted after `roce_mesh_start()` and `roce_start()`) to prevent stalls. The cost is small: the relay polls every ≤3&nbsp;ms when idle, so the first relayed write after an idle period can wait up to 3&nbsp;ms |
 
 Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code or dependency. If you launch that library with `DS41_SPARKNET_MAP` or `DS41_TRANSPORT=sparknet` set, startup fails with a rebuild message.
 
@@ -31,7 +33,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 
 1. Deploy the rebuilt `libds41_fast.so` to all four nodes.
 2. Keep `DS41_PEERS` set to the four management LAN endpoints (`<mgmt-ip>:29610`) in rank order. They carry only startup handshakes and a little control traffic over TCP. `DS41_VERBS` is not used on the ring; leave it at its default.
-3. Put the `sparknet` node map (JSON) at the same path on all four nodes. See [the address plan](#cable-and-address-plan) below.
+3. Put the `sparknet` node map (JSON) at the same absolute path (no `~`) on all four nodes. See [the address plan](#cable-and-address-plan) below.
 4. Add the Sparknet variables to `DS41_ENV` in `cluster.conf`. Keep the array on one line, because the launcher rejects multi-line arrays:
 
    ```bash
@@ -46,19 +48,19 @@ Only `DS41_SPARKNET_MAP` is required.
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `DS41_SPARKNET_MAP` | — | Path to the four-rank topology JSON |
+| `DS41_SPARKNET_MAP` | — | Absolute path (no `~`) to the four-rank topology JSON |
 | `DS41_SPARKNET_TOPOLOGY` | Auto-detected | `ring4`, or `direct`/`switched` if the map has routes to all three peers. `mesh4` (forwarding by the NIC) is not supported |
 | `DS41_SPARKNET_SINGLE_LANE_MAX_BYTES` | `24576` | Single-lane threshold for host collectives, up to `1048576`. Must match on all ranks |
-| `SPARKNET_ROCE_PROXY_CPU` | Not pinned | Set it to `fast`: the host thread and the relay thread each get their own fast core |
+| `SPARKNET_ROCE_PROXY_CPU` | Host thread not pinned | Set it to `fast`: the host thread gets its own fast core. The relay thread already defaults to `fast` when the variable is unset |
 | `SPARKNET_ROCE_QP_TIMEOUT` | `14` | Queue pair timeout as a power of two. `10` (about 4&nbsp;ms) recovers faster from a lost packet |
-| `SPARKNET_ROCE_HOST_WAKE` | `1` on safe builds; forced `0` on `ring4` with `sparknet >= v0.9.0` | The host thread sleeps after 0.5&nbsp;s without work, which keeps an idle node cool. It stays awake while tokens are generated, so this costs nothing per step. On `ring4` with `sparknet >= v0.9.0`, `ds41-fast` forces `host_wake=0` before `roce_mesh_create()` and re-asserts it after `roce_mesh_start()` and `roce_start()` so the relay thread cannot oversleep |
+| `SPARKNET_ROCE_HOST_WAKE` | `1` on safe builds; forced `0` on `ring4` with `sparknet >= v0.9.0` | The host thread sleeps after 0.5&nbsp;s without work, which keeps an idle node cool. It stays awake while tokens are generated, so this costs nothing per step. On `ring4` with `sparknet >= v0.9.0`, `ds41-fast` forces `host_wake=0` before `roce_mesh_create()` and re-asserts it after `roce_mesh_start()` and `roce_start()` so the relay thread cannot oversleep. The relay then polls every ≤3&nbsp;ms when idle |
 | `DS41_RDMA_TRAFFIC_CLASS`, `SPARKNET_ROCE_TRAFFIC_CLASS` | `0` | Leave at `0`. Direct cables need no PFC or ECN; the value `106` is for switches. The second variable wins if both are set |
 
 ### Startup checks
 
 Startup fails closed in either case:
 
-- **A required ring path is off.** Sparknet needs `DS41_RING_DIRECT`, `DS41_RING_ZERO_COPY`, `DS41_RING_PREFILL_RS` and `DS41_RING_PREFILL_AG`. All four default to `1`.
+- **A required ring path is off.** Sparknet needs `DS41_RING_DIRECT`, `DS41_RING_ZERO_COPY` and `DS41_RING_PREFILL_AG`, and `DS41_RING_PREFILL_RS` only when sequence-parallel prefill is on. All four default to `1`.
 - **The ranks disagree.** Topology, stripe count, single-lane threshold, slab size and slab layout checksum must match on all four ranks.
 
 ## How it integrates
@@ -81,6 +83,8 @@ The GPU fast paths are the same as with a switch, and startup fails if Direct-MR
 - Fused Indexer A2A
 - RDMA step control
 - mHC side stream, L2 prefetch windows and [early decode work](tuning.md#decode-kernel--pipeline-defaults). The early Engram all-gather uses the separate `roce_ctx_t`
+
+The v0.9.0 opt-in flags of the [fast profile](running.md#fast-profile-the-readme-numbers) are transport-neutral by code review, but not yet benchmarked on a physical ring. With `DS41_PREFILL_SWA_BOUNDARY_AG=1` the SWA exchange moves to the small path, whose `rank^2` leg uses the CPU relay.
 
 ## Cable and address plan
 
@@ -117,7 +121,7 @@ All are `/24` networks with MTU 9000 and no IPv6. The map with the entry for ran
 - **No GID index.** `sparknet` finds it from the subnet. `roce_gid_index` and `roce_traffic_class` are old fields that its validator refuses.
 - `sparknet topology discover HOST1 HOST2 HOST3 HOST4 --out DIR` reads your cabling and writes the map and the network files.
 
-**Hosts:** allow unlimited locked memory (`ulimit -l unlimited`). On kernel 7.0 also boot with `kho=off`; without it, registering memory with the NIC can fail. See `sparknet`'s [topology](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/topology.md) and [host](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/host-prerequisites.md) guides.
+**Hosts:** allow unlimited locked memory (`ulimit -l unlimited`). The limit must apply to non-interactive SSH sessions (check with `ssh HOST 'ulimit -l'`), because the launcher starts the ranks that way and neither sets nor checks it. On kernel 7.0 also boot with `kho=off`; without it, registering memory with the NIC can fail. See `sparknet`'s [topology](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/topology.md) and [host](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/host-prerequisites.md) guides.
 
 ## Verify
 
@@ -159,4 +163,4 @@ All four devices should grow by a similar amount. `packet_seq_err` in `ports/1/h
 
 **5. Exactness:** keep `DS41_BATCH_INVARIANT_EXACT=1` and run `tools/bench_full_suite.py --mode qualify`. For `0-ULP` parity, compare the output with a switched run on identical inputs.
 
-**What we tested:** our own cluster has a switch. Host tests and builds are ours; every result on a real ring comes from users ([#6](https://github.com/knapcio/ds41-fast/pull/6), [#18](https://github.com/knapcio/ds41-fast/issues/18)).
+**What we tested:** our own cluster has a switch. Host tests and builds are ours; every result on a real ring comes from users ([#6](https://github.com/knapcio/ds41-fast/pull/6), [#18](https://github.com/knapcio/ds41-fast/issues/18)). The v0.9.0 opt-in flags have not been measured on a ring yet.

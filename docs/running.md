@@ -1,9 +1,10 @@
-# Running ds41-fast v0.7 on four DGX Sparks
+# Running ds41-fast on four DGX Sparks
 
 This guide builds the CUDA library and Rust frontend once, packs the model, and runs a single TP4 server. Only rank 0 listens for HTTP on `127.0.0.1:8199`. Ranks 1–3 run in worker mode.
 
 - **New install:** follow [From Hugging Face to the first request](#from-hugging-face-to-the-first-request).
-- **Already on v0.6.0 or v0.7.x:** follow [Upgrading from v0.6.0 or v0.7.x](#upgrading-from-v060-or-v07x).
+- **Already on an earlier version:** follow [Upgrading from an earlier version](#upgrading-from-an-earlier-version).
+- **Want the README benchmark numbers:** use the [fast profile](#fast-profile-the-readme-numbers).
 - **Multi-turn coding agents:** [prefix caching](#multi-turn-prefix-caching) is on by default.
 - **Vision or steering:** see [Opt-in features](#opt-in-features).
 
@@ -19,16 +20,18 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 | RDMA / RoCE | rdma-core 50.0 / ConnectX-7 200G RoCEv2 |
 | Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
 
-The default transport uses a **200G RoCE switch** for the full mesh of six rank pairs. An opt-in **switchless four-Spark ring** via `dgx-spark-networking` (`SPARKNET_DIR=...`) is supported in v0.7.4 — see the [switchless ring guide](switchless-ring.md).
+The default transport uses a **200G RoCE switch** for the full mesh of six rank pairs. An opt-in **switchless four-Spark ring** via `dgx-spark-networking` (`SPARKNET_DIR=...`) is supported since v0.7.4 — see the [switchless ring guide](switchless-ring.md).
 
-## Upgrading from v0.6.0 or v0.7.x
+<a id="upgrading-from-v060-or-v07x"></a>
+
+## Upgrading from an earlier version
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**Always update both files together, on all four nodes.** Nothing checks that the two match each other: a `ds41-serve` from v0.7.8 starts with the v0.7.9 library without any warning, but then has no SSE keepalive and reports no cached tokens. The launcher only compares each file across the four nodes.
+**Always update both files together, on all four nodes.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the four nodes.
 
 1. Stop the cluster: `scripts/cluster_4x_stop.sh --config cluster.conf`
-2. Check out v0.7.9 and run the [build step](#1-build-on-gb10) on rank 0.
+2. Check out the new release and run the [build step](#1-build-on-gb10) on rank 0 (ring users: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
 3. Copy both files to the workers and relaunch:
 
 ```bash
@@ -56,6 +59,8 @@ Budget about **510 GB** for 48 source shards. Allow another **600 GB** for all f
 ### 1. Build on GB10
 
 Install the CUDA toolkit and Rust toolchain from the table first. Install `rsync`, `curl`, `util-linux`, `rdma-core` and `ibverbs-utils` on every node. The host tests use Clang by default.
+
+This block makes the default CUDA 13.0.88 build. The README benchmark numbers also need the [CUDA 13.5.79 build](#optional-side-by-side-cuda-13579-build-ptx-9192) below and the [fast profile](#fast-profile-the-readme-numbers) in step 4.
 
 ```bash
 set -euo pipefail
@@ -117,6 +122,10 @@ make -B -j1 lib-cuda \
   NVCC_FLAGS='-std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a -I. -Iinclude --ftz=false --prec-div=true --prec-sqrt=true --fmad=true -Xptxas=-v,--warn-on-spills'
 ```
 
+**Switchless ring:** append `SPARKNET_DIR=/path/to/dgx-spark-networking` to that `make` line and deploy `build-135/libds41_fast.so`. A 13.5 build without it has no ring transport, and the rebuild hint in the startup error makes a CUDA 13.0 library in `build/`.
+
+**Deploy:** either install `build-135/libds41_fast.so` over `~/ds41-run/libds41_fast.so` on all four nodes, or point `DS41_LIB` in `cluster.conf` at it.
+
 The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64` in `cluster.conf` so `dlopen("libcublasLt.so.13")` resolves `libcublasLt 13.1.1.3`, and ensure no `libcublasLt.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
 
 ### 2. Pin the checkpoint and pack all four ranks
@@ -171,6 +180,8 @@ done
 
 Copy the template once. Replace the documentation addresses `198.51.100.11` through `198.51.100.14` with the nodes’ RoCE addresses. Match the SSH aliases above and set `DS41_VERBS` to your device names and GID index. The engine uses the first GID index for both devices. Each rank binds its RoCE handshake listeners to its own address in `DS41_PEERS`. Rank 0 also binds the control listeners to its RoCE address.
 
+**Switchless ring:** `DS41_PEERS` takes the management-LAN addresses instead, `DS41_VERBS` stays at its default, and `DS41_SPARKNET_MAP=/abs/path/nodes.json` goes in `DS41_ENV`. See the [ring guide](switchless-ring.md#configure-and-launch).
+
 ```bash
 if [[ ! -e cluster.conf ]]; then cp scripts/cluster.conf.example cluster.conf; fi
 "${EDITOR:-vi}" cluster.conf
@@ -181,6 +192,21 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
 ```
+
+#### Fast profile (the README numbers)
+
+The `speedbench` quick and `sparkDash` prefill tables in the README use the [CUDA 13.5.79 build](#optional-side-by-side-cuda-13579-build-ptx-9192) and six opt-in flags. In `cluster.conf`:
+
+```bash
+# Append the six flags to DS41_ENV. Keep the array on one line.
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_C1_MOE_PDL_REDASYNC=1 DS41_DSPARK_MOE_M3_PDL=1 DS41_PF_SCRATCH=1 DS41_PREFILL_SWA_BOUNDARY_AG=1 DS41_W2_DECOUPLED_TX=2 DS41_PREFILL_PAIRED_32K_W1W3=1)
+# With the CUDA 13.5.79 build, also set these two (same library path on all four nodes):
+DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64
+DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
+# Benchmarks only: add DS41_PREFIX_PARK=0 to DS41_ENV so every prompt is cold.
+```
+
+The flags also run on the default CUDA 13.0 build, without the PTX 9.x kernels and without a warning, so check the build before comparing numbers. [tuning.md](tuning.md) describes each flag.
 
 ## Opt-in features
 
@@ -407,14 +433,14 @@ done
 ```
 
 - Require both `attached Engram L1 ` and `attached Engram L14 ` on **each** rank. A single active table can produce a positive Engram summary. Stop on any missing attachment.
-- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'`. The v0.7.3 engine still logs this v0.6 name, so it does not mean an old build is running.
+- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'`. The current engine still logs this v0.6 name, so it does not mean an old build is running.
 - Check for `kv_tokens=20971520`, `slots=64`, `kv_packed_only=1`, `cert_int8=0ulp-on` and the intended speculative depth. Compare all four startup agreement values. The agreement record covers a subset of runtime settings.
 - Check the effective cache size and prefill chunk. Memory pressure can reduce the requested 8192 MiB cache or 16384-token prefill chunk. Record the effective settings and investigate discrepancies before using the results.
 - If startup fails, inspect the rank logs under `~/.cache/ds41-fast-cluster/` and check `MemAvailable`, pack paths, device names, GIDs and peer reachability. The launcher attempts to roll back the failed generation. Use the same config to stop any remaining ranks.
 
 ## Configuration reference
 
-Use [the example config](../scripts/cluster.conf.example) for the v0.7 release, and see [the tuning reference](tuning.md) for all built-in defaults and advanced `DS41_*` overrides. The parser accepts one assignment per line. Keep each array on a single line. Use absolute paths such as `/path/to/ds41-pack-tp4` for custom locations. The built-in paths resolve under each remote account’s home directory. Put engine options in `DS41_ENV` because exporting arbitrary variables on the launch host does not propagate them to workers.
+Use [the example config](../scripts/cluster.conf.example), and see [the tuning reference](tuning.md) for all built-in defaults and advanced `DS41_*` overrides. The parser accepts one assignment per line. Keep each array on a single line. Use absolute paths such as `/path/to/ds41-pack-tp4` for custom locations. The built-in paths resolve under each remote account’s home directory. Put engine options in `DS41_ENV` because exporting arbitrary variables on the launch host does not propagate them to workers.
 
 | Setting | Release recipe | Meaning |
 | --- | --- | --- |
@@ -434,7 +460,7 @@ Use [the example config](../scripts/cluster.conf.example) for the v0.7 release, 
 
 The four ranks process the same sequences. Count the aggregate pool once. Launching the Rust binary directly defaults to 64 slots, 2,097,152 KV tokens and port 18899. Use the launcher for this recipe. The launcher reserves the HTTP bind address and worker roles. Set Vision and GLP through the [launcher flags or settings](#opt-in-features). The launcher rejects them inside `DS41_ENV` and `DS41_EXTRA_ARGS`.
 
-Use `ibv_devinfo` to check the devices and port state. Match the GID index to the RoCEv2 interface on every node. The v0.7 engine reads the ordered `DS41_PEERS` list. The legacy `DS41_PEERS_RAIL1` list does not configure a second set of engine peers. Keep the four endpoints reachable over the fabric.
+Use `ibv_devinfo` to check the devices and port state. Match the GID index to the RoCEv2 interface on every node. The engine reads the ordered `DS41_PEERS` list. The legacy `DS41_PEERS_RAIL1` list does not configure a second set of engine peers. Keep the four endpoints reachable over the fabric.
 
 The launcher defaults to a preflight and watchdog floor of 3072 MiB available RAM. It also attempts optional memory compaction before launch. Set `DS41_PREBOOT_COMPACT=0` to skip that step.
 

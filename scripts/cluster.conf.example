@@ -1,5 +1,8 @@
-# Copy to cluster.conf and replace the example SSH aliases and RoCE addresses.
-# Keep hosts, IPs and rank files in the same order. Both devices use the first GID index.
+# Copy to cluster.conf and replace the example SSH aliases and addresses.
+# Keep hosts, IPs and rank files in the same order.
+# Switched: DS41_PEERS = RoCE addresses, DS41_VERBS = your two devices (both use the first GID index).
+# Switchless ring (docs/switchless-ring.md): DS41_PEERS = management-LAN addresses, leave DS41_VERBS as is,
+# and add DS41_SPARKNET_MAP=/abs/path/nodes.json to DS41_ENV.
 DS41_HOSTS=(spark-01 spark-02 spark-03 spark-04)
 DS41_PEERS=198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610
 DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3
@@ -14,3 +17,10 @@ DS41_PREBOOT_COMPACT=1
 # Operational TP4 overrides (see docs/tuning.md for built-in defaults and advanced knobs).
 # Keep the array on one line.
 DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000)
+
+# Optional fast profile (used for the README numbers — uncomment/append to DS41_ENV):
+#   DS41_C1_MOE_PDL_REDASYNC=1 DS41_DSPARK_MOE_M3_PDL=1 DS41_PF_SCRATCH=1 DS41_PREFILL_SWA_BOUNDARY_AG=1 DS41_W2_DECOUPLED_TX=2 DS41_PREFILL_PAIRED_32K_W1W3=1
+# With the optional CUDA 13.5.79 build (docs/running.md), also uncomment these two top-level settings
+# (not inside DS41_ENV; the library path must exist on all four nodes):
+# DS41_CUDA_LIB_DIR=/usr/local/cuda-13.0/lib64
+# DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
