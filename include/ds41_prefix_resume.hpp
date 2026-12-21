@@ -83,23 +83,34 @@ inline constexpr int32_t kBinvSmallMaxM = 1024;
 // Level 2 only pairs chunks of the SAME class (see plan_cone / Provenance).
 //   - M >= kernel_min_m: the W1/W3 MoE GEMM, the MoE AllGather layout and the fused FFN norm are
 //     the ones a full chunk runs (they switch at 4,096 rows). The bound was introduced after
-//     a four-node mismatch at 4,077 rows; its cause was the Engram dedup bug (test_engram_sp_dedup_host), not a kernel. It
-//     stays until TP4 runs with a lower DS41_PREFIX_CLASS_MIN_M show that it is not needed.
+//     a four-node mismatch at 4,077 rows; its cause was the Engram dedup bug (test_engram_sp_dedup_host), not a kernel.
 //     tests/test_prefill_thresholds_host.cpp records all thresholds.
+// This is the compiled class, above every automatic kernel switch. Since v0.12.0 the engine lowers
+// it to kDefaultClassMinRows: cached turns of that class matched cold prefills on four nodes (22/22, GLP).
 inline constexpr int32_t kKernelClassMinRows = 4096;
-// DS41_PREFIX_CLASS_MIN_M (debug, default unset) replaces the minimum to reproduce a mismatch on
-// purpose: a lower value gives up exactness. 0 = not set. Part of the startup agreement.
+// First chunk size above the BINV small-M regime; no class may start lower.
+inline constexpr int32_t kDefaultClassMinRows = kBinvSmallMaxM + 1;
+// DS41_PREFIX_CLASS_MIN_M: unset or empty -> 1025; positive -> max(1025, value); anything else -> 0,
+// no override, i.e. the compiled 4,096-row class (rollback). Part of the startup agreement.
 inline int32_t class_min_override_from_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_CLASS_MIN_M");
-    if (!e || e[0] == '\0') return 0;
+    if (!e || e[0] == '\0') return kDefaultClassMinRows;
     const int v = std::atoi(e);
-    return (v > 0) ? std::max(1025, v) : 0;
+    return (v > 0) ? std::max(kDefaultClassMinRows, v) : 0;
 }
 struct DispatchThresholds {
     int32_t sp_min_m = 1025;
     int32_t pp_min_m = 3584;
     int32_t kernel_min_m = kKernelClassMinRows;
 };
+// Applies class_min_override_from_env() to the runtime's thresholds.
+inline constexpr DispatchThresholds with_class_min(DispatchThresholds th, int32_t override_m) noexcept {
+    if (override_m > 0) {
+        th.kernel_min_m = override_m;
+        th.pp_min_m = std::min(th.pp_min_m, override_m); // a value below 3,584 must take effect too
+    }
+    return th;
+}
 inline constexpr uint32_t dispatch_class(int64_t m, const DispatchThresholds& th) noexcept {
     return (m > 1024 ? 1u : 0u) | (m >= th.sp_min_m ? 2u : 0u) | (m >= th.pp_min_m ? 4u : 0u) |
            (m >= th.kernel_min_m ? 8u : 0u);
@@ -502,7 +513,7 @@ inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
 //         (Provenance::relaxed_end >= hit), so rows in the cold chunk holding `hit` match;
 //       * the cold run's final chunk of P is in the full-chunk class (rows of the continuation
 //         and the parked rows of that chunk are computed in one class by both runs);
-//       * every continuation chunk is in the full-chunk class (>= 4,096 rows with defaults): the
+//       * every continuation chunk is in the full-chunk class (>= 1,025 rows with defaults): the
 //         first chunk is sized so that no tail chunk falls below the class (returned as
 //         first_chunk; later chunks are min(rest, C) like every long prefill).
 // Anything else is redirected: the request takes a resume plan if one exists, else a cold prefill.

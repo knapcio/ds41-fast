@@ -825,15 +825,11 @@ inline bool reset_slot_verified_lockstep_locked(ds41_engine_t* engine, int32_t s
     return all_ok;
 }
 
-// Chunk-class thresholds for the gate, the planner and the provenance, with the debug override
-// DS41_PREFIX_CLASS_MIN_M. Read on rank 0; workers execute its decisions.
+// Chunk-class thresholds for the gate, the planner and the provenance, with DS41_PREFIX_CLASS_MIN_M
+// (default 1025) applied. Read on rank 0; workers execute its decisions.
 inline ds41::prefix_resume::DispatchThresholds prefix_dispatch_thresholds(const ds41_engine_t* engine) noexcept {
-    ds41::prefix_resume::DispatchThresholds th = engine->tp4_runtime.prefix_resume_dispatch_thresholds();
-    if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
-        th.kernel_min_m = m;
-        th.pp_min_m = std::min(th.pp_min_m, th.kernel_min_m); // a value below 3,584 must take effect too
-    }
-    return th;
+    return ds41::prefix_resume::with_class_min(engine->tp4_runtime.prefix_resume_dispatch_thresholds(),
+                                               ds41::prefix_resume::class_min_override_from_env());
 }
 
 // DS41_PREFIX_DIGEST=1 (debug, default off): print hashes of the slot state at every prompt end, on

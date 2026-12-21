@@ -215,10 +215,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          eng->prefix_resume_level == 0 ? " (disabled: DS41_CED_PREFILL=0)" : "",
                          eng->prefix_resume_unsafe_shift > 0 ? " UNSAFE_SHIFT set: outputs WILL diverge (test only)" : "");
         }
-        if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
-            std::fprintf(stderr, "[ds41_engine] rank=%u WARNING: DS41_PREFIX_CLASS_MIN_M=%d replaces the %d-row minimum "
-                                 "for cached prefixes. Debug only: %s\n", cfg->rank, m, ds41::prefix_resume::kKernelClassMinRows,
-                         m < ds41::prefix_resume::kKernelClassMinRows ? "outputs may differ from a cold prefill" : "more rows are recomputed");
+        if (const int32_t m = ds41::prefix_resume::class_min_override_from_env();
+            m != ds41::prefix_resume::kDefaultClassMinRows) {
+            std::fprintf(stderr, "[ds41_engine] rank=%u DS41_PREFIX_CLASS_MIN_M: cached prefixes need chunks of %d rows "
+                                 "(default %d); more rows are recomputed\n", cfg->rank,
+                         m > 0 ? m : ds41::prefix_resume::kKernelClassMinRows, ds41::prefix_resume::kDefaultClassMinRows);
         }
         if (cfg->rank == 0 && eng->prefix_park_enabled) {
             std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_CANCEL_PARK=%d DS41_PREFIX_SHARE=%d\n",

@@ -104,6 +104,7 @@ std::vector<Row> table() {
         {"DS41_PREFIX_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::share_enabled_from_env()); }},
         {"DS41_PREFIX_CANCEL_PARK", "1", kOn, [] { return b(ds41::prefix_cancel_park::enabled_from_env()); }},
         {"DS41_PREFIX_XMODAL", "1", kOn, [] { return b(ds41::prefix_image::enabled_from_env()); }},
+        {"DS41_PREFIX_CLASS_MIN_M", "1025", kValue, [] { return n(ds41::prefix_resume::class_min_override_from_env()); }},
         {"DS41_VISION_CACHE_MIB", "256", kOn, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_MIB\", 256)"},
         // Serving
         {"DS41_EARLY_PUBLISH", "1", kOn, [] { return b(ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"))); }},
@@ -205,7 +206,6 @@ std::vector<Row> table() {
         // Test, debug and profiling switches
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},
         {"DS41_PREFIX_RESUME_UNSAFE_SHIFT", "0", kTest, {}, api, "#if defined(DS41_PREFIX_RESUME_VALIDATION)"},
-        {"DS41_PREFIX_CLASS_MIN_M", "0", kTest, [] { return n(ds41::prefix_resume::class_min_override_from_env()); }},
         {"DS41_PREFIX_DIGEST", "0", kTest, {}, step, "const char* e = std::getenv(\"DS41_PREFIX_DIGEST\");\n        return e && std::atoi(e) != 0;"},
         {"DS41_PREFILL_DIGEST", "0", kTest, {}, state, "env_int(\"DS41_PREFILL_DIGEST\", 0, 0, 1) != 0"},
         {"DS41_PREFILL_SLICE_TEST", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "env_int(\"DS41_PREFILL_SLICE_TEST\", 0, 0, 3)"},

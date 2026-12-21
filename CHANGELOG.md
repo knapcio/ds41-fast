@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.12.0 — unreleased
+
+**Upgrading from v0.11.1:** no repacking and no protocol or ABI bump. Update `ds41-serve` and `libds41_fast.so` together on all four nodes: mixed `v0.11.1` and `v0.12.0` ranks fail closed at startup, because the new `DS41_PREFIX_CLASS_MIN_M` default is part of the startup agreement.
+
+### Performance & Defaults
+
+- **Cached turns from 1,025 new tokens (`DS41_PREFIX_CLASS_MIN_M` `4096 → 1025`):** a conversation turn that adds 1,025 to 4,095 tokens continues from its checkpoint instead of replaying about 5.1K rows or more. On 4× DGX Spark with GLP, 22 of 22 cached runs matched a cold prefill, and time to first token fell by a median of 236.8 ms (at most 443.3 ms). `DS41_PREFIX_CLASS_MIN_M=0` restores the 4,096-row class.
+
 ## v0.11.1 — 2026-12-21
 
 Faster long-context prefill (16K asymmetric split aligned to exact 128-row attention tiles), dramatically faster staggered multi-user latency without sacrificing large-prompt slicing, faster `C=1` adaptive speculation ramp-up (`5 → 7` instant promotion + profit-gated `K=8`), and targeted edge-case fixes.
