@@ -752,7 +752,17 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     }
 
     // Write packed MLA and index keys, plus optional BF16 shadows.
-    bool comp_contig = (M >= 129) && env_prefill_opt_enabled() &&
+    // Three writers store equal values in different bytes:
+    //   - rt_prefill_csa2_pack_356b_local_kernel (sharded chunk, above): keeps nibble 8 (-0) in the
+    //     comp entry and encodes the index key once;
+    //   - rt_csa2_write_compressed_pool_kernel: nibble 8 becomes 0, index key encoded once;
+    //   - rt_prefill_csa2_write_compressed_pool_opt_kernel (M >= 129): nibble 8 becomes 0, and the
+    //     index key is encoded a second time with a new scale. It also re-encodes the rows of the
+    //     first page that earlier chunks wrote.
+    // A forced chunk (DS41_PREFIX_MICRO_CONT) stands for rows of a sharded cold chunk, so it must
+    // write the bytes of the first writer and leave the kept rows alone, at every M.
+    const bool as_sharded_chunk = force_prefill_class_active_;
+    bool comp_contig = (M >= 129) && !as_sharded_chunk && env_prefill_opt_enabled() &&
                        (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
                        (ratio == 1 || ratio == 2);
     if (comp_contig) {
@@ -794,7 +804,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             kv_pool_.d_page_tables(), freqs32,
             kv_pool_.d_comp_kv_pool(), kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_idx_k_pool(),
             M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps,
-            kv_pool_.d_idx_k_packed_pool());
+            kv_pool_.d_idx_k_packed_pool(), /*keep_neg_zero=*/as_sharded_chunk);
         if (kv_pool_.has_active_fork() && d_fork_meta_ != nullptr) {
             rt_fork_sync_prefix_comp_kv_kernel<<<8, 256, 0, s>>>(
                 static_cast<const ForkMetaDev*>(d_fork_meta_),
