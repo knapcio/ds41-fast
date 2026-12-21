@@ -86,11 +86,12 @@ test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_m
 
 # TP3 (world_size 3) host tests only; test-host runs them too.
 .PHONY: test-tp3
-test-tp3: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_scratch_arena_host
+test-tp3: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_p18b_ced_engram_hybrid_host
 	./$(BUILD)/test_tp_layout_host
 	./$(BUILD)/test_ring3_host
 	./$(BUILD)/test_moe_w2_geom_host
 	./$(BUILD)/test_scratch_arena_host
+	./$(BUILD)/test_p18b_ced_engram_hybrid_host
 
 $(BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_ring3.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp -o $@

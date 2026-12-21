@@ -137,6 +137,40 @@ bool ring3_host_allreduce_f32(int rank, LinkT& next, LinkT& prev, float* buf, si
     return true;
 }
 
+// Engram gather: every row was filled by exactly one rank and is all zero bits on the other two.
+// buf[i] = (r0[i] | r1[i]) | r2[i], so all ranks end with the owner's exact bits.
+// `par(count, body)` must run body(begin, end) over [0, count) and return when all of it is done.
+// Advances `seq` by one per chunk; all ranks pass the same `n` and `max_chunk_bytes`.
+template <typename LinkT, typename ParFn>
+bool ring3_host_gather_disjoint_u16(
+    int rank, LinkT& next, LinkT& prev, uint16_t* buf, size_t n, size_t max_chunk_bytes, uint32_t& seq, ParFn&& par
+) {
+    const size_t cap = std::min(max_chunk_bytes,
+                                std::min<size_t>(next.direct_wire_capacity_bytes(), prev.direct_wire_capacity_bytes())) /
+                       sizeof(uint16_t);
+    if (cap == 0u) return false;
+    for (size_t off = 0u; off < n; off += cap) {
+        const size_t cnt = std::min(cap, n - off);
+        uint16_t* const mine = buf + off;
+        auto* tx0 = reinterpret_cast<uint16_t*>(next.direct_wire_send_ptr());
+        auto* tx1 = reinterpret_cast<uint16_t*>(prev.direct_wire_send_ptr());
+        par(cnt, [=](size_t b, size_t e) {
+            std::memcpy(tx0 + b, mine + b, (e - b) * sizeof(uint16_t));
+            std::memcpy(tx1 + b, mine + b, (e - b) * sizeof(uint16_t));
+        });
+        if (!ring3_exchange_both(next, prev, cnt * sizeof(uint16_t), seq++)) return false;
+        const uint16_t* r[3]{};
+        r[rank]           = tx0;
+        r[(rank + 1) % 3] = reinterpret_cast<const uint16_t*>(next.direct_wire_recv_ptr());
+        r[(rank + 2) % 3] = reinterpret_cast<const uint16_t*>(prev.direct_wire_recv_ptr());
+        const uint16_t *r0 = r[0], *r1 = r[1], *r2 = r[2];
+        par(cnt, [=](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) mine[i] = static_cast<uint16_t>((r0[i] | r1[i]) | r2[i]);
+        });
+    }
+    return true;
+}
+
 // Best (score, then lowest token_id) candidate per row over the three ranks.
 template <typename LinkT, typename CandidateT>
 bool ring3_host_argmax(LinkT& next, LinkT& prev, CandidateT* cands, int rows, uint32_t seq) {

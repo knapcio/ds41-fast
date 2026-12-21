@@ -586,6 +586,63 @@ void test_mesh_collectives() {
     std::printf("[PASS] test_mesh_collectives\n");
 }
 
+// Every rank fills the Engram heads it owns (h % 3) and must end with all 24 heads of every token.
+void test_engram_gather() {
+    constexpr size_t kHeads = 24, kDim = 256, kCap = 4096;
+    DirectFabric df;
+    InProcessDirect4Fabric fabric;
+    const auto cell = [](size_t i) { // any bit pattern, including -0.0, infinities and NaN payloads
+        constexpr uint16_t kSpecial[] = {0x8000u, 0x7F80u, 0xFF80u, 0x7FC1u, 0x0001u, 0x0000u};
+        return i % 11 < 6 ? kSpecial[i % 11] : static_cast<uint16_t>(mix(77, 0, i));
+    };
+    const auto serial = [](size_t n, auto&& body) { body(size_t(0), n); };
+    const auto threaded = [](size_t n, auto&& body) {
+        std::array<std::thread, 4> t;
+        for (size_t k = 0; k < t.size(); ++k) t[k] = std::thread([&body, n, k] { body(n * k / 4, n * (k + 1) / 4); });
+        for (auto& x : t) x.join();
+    };
+    on_ranks([&](int r) {
+        Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
+        uint32_t seq = 500;
+        for (size_t tokens : {size_t(1), size_t(2), size_t(9)}) {
+            for (size_t max_chunk : {size_t(1) << 23, size_t(1001)}) { // wire capacity or max_chunk limits the chunk
+                for (bool mt : {false, true}) {
+                    const size_t n = tokens * kHeads * kDim;
+                    std::vector<uint16_t> buf(n, 0u);
+                    for (size_t i = 0; i < n; ++i) {
+                        if (int(i / kDim % kHeads % 3) == r) buf[i] = cell(i);
+                    }
+                    const uint32_t seq0 = seq;
+                    const bool ok = mt ? ring3_host_gather_disjoint_u16(r, next, prev, buf.data(), n, max_chunk, seq, threaded)
+                                       : ring3_host_gather_disjoint_u16(r, next, prev, buf.data(), n, max_chunk, seq, serial);
+                    CHECK(ok, "gather rank %d tokens %zu", r, tokens);
+                    const size_t per_chunk = std::min(max_chunk, kCap) / 2;
+                    CHECK(seq - seq0 == (n + per_chunk - 1) / per_chunk, "one sequence number per chunk");
+                    for (size_t i = 0; i < n; ++i) CHECK(buf[i] == cell(i), "rank %d i %zu got %04x", r, i, buf[i]);
+                }
+            }
+        }
+        uint16_t one = 1;
+        const uint32_t before = seq;
+        CHECK(ring3_host_gather_disjoint_u16(r, next, prev, &one, 0, kCap, seq, serial) && seq == before, "empty gather");
+        CHECK(!ring3_host_gather_disjoint_u16(r, next, prev, &one, 1, 1, seq, serial) && seq == before, "no room for a value");
+    });
+
+    on_ranks([&](int r) { // a dead peer fails the gather
+        if (r == 1) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            fabric.abort_all();
+            return;
+        }
+        Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
+        std::vector<uint16_t> buf(kCap, 1u);
+        uint32_t seq = 9500;
+        CHECK(!ring3_host_gather_disjoint_u16(r, next, prev, buf.data(), buf.size(), kCap, seq, serial),
+              "peer loss reported as success");
+    });
+    std::printf("[PASS] test_engram_gather\n");
+}
+
 void test_fail_closed() {
     for (GpuDirectRingOp op : {GpuDirectRingOp::WORMHOLE_LOW_M_1HOP_AR, GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16,
                                GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16, GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP,
@@ -639,6 +696,7 @@ int main() {
     test_rendezvous_with_slow_rank();
     test_cabling();
     test_mesh_collectives();
+    test_engram_gather();
     test_fail_closed();
     std::printf("[ALL PASS] test_ring3_host\n");
     return 0;

@@ -247,6 +247,12 @@ public:
                    (tr_env && std::strcmp(tr_env, "sparknet") == 0);
 #endif
         }();
+        if (world_size == 3 && sparknet_requested) {
+            std::fprintf(stderr,
+                "[ds41_engine] rank=%d world_size=3 has its own ring transport: unset DS41_SPARKNET_MAP and "
+                "DS41_TRANSPORT, and give --verbs one device pair per cable\n", rank);
+            return false;
+        }
         const uint32_t local_transport_mode = sparknet_requested ? 1u : 0u;
 
         // Step 1: Establish Rank-0 <-> Workers TCP control sockets FIRST (with 180s skew tolerance
@@ -1399,8 +1405,20 @@ public:
             if (!from_bg_thread) poisoned_ = true;
             return false;
         };
-        // The XOR pairs below would leave ranks 0 and 1 without rank 2's rows.
-        if (world_size_ == 3) return fail_op();
+        if (world_size_ == 3) {
+            // The host all-reduce uses the same two links, so only the engine thread may gather.
+            auto* next = peer_links_[static_cast<size_t>((rank_ + 1) % 3)].get();
+            auto* prev = peer_links_[static_cast<size_t>((rank_ + 2) % 3)].get();
+            if (from_bg_thread || !next || !prev) return fail_op();
+            auto par = [this](size_t count, auto&& body) {
+                if (count >= 524288u) ar_pool_.parallel_for(count, 65536u, body);
+                else body(size_t(0), count);
+            };
+            const size_t max_chunk = std::min<size_t>(roce_chunk_bytes_, std::min<size_t>(kRoceBufBytes, 8u * 1024u * 1024u));
+            return ds41::comm::ring3_host_gather_disjoint_u16(
+                       rank_, *next, *prev, reinterpret_cast<uint16_t*>(h_buf), num_elems, max_chunk, engram_seq_, par)
+                ? true : fail_op();
+        }
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (sparknet_.active()) {
             return sparknet_.host_gather_disjoint_bf16(h_buf, num_elems) ? true : fail_op();
