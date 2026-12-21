@@ -132,8 +132,29 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
          engine->parked_mgr.is_parked(it->second.share_link.donor_slot) &&
          engine->parked_mgr.parked_serial(it->second.share_link.donor_slot) == it->second.share_link.donor_serial)
             ? it->second.share_link.donor_slot : -1;
+    // DS41_PREFIX_INFLIGHT_SHARE: the same for a donor that was running when this request attached.
+    // Still running: it serves nobody else and never parks. Parked since then: evict it.
+    int32_t suspect_live_donor = -1;
+    if (numerical_fault && it->second.live_donor_serial != 0ULL) {
+        for (auto& [other_id, q] : engine->reqs) {
+            if (other_id != id && q.admit_serial == it->second.live_donor_serial) q.resume_no_park = true;
+        }
+        const auto& dl = it->second.live_donor_parked;
+        if (dl.donor_slot >= 0 && dl.donor_slot != suspect_donor && engine->parked_mgr.is_parked(dl.donor_slot) &&
+            engine->parked_mgr.parked_serial(dl.donor_slot) == dl.donor_serial) {
+            suspect_live_donor = dl.donor_slot;
+        }
+    }
+    if (parked_ok && it->second.admit_serial != 0ULL) {
+        const uint64_t serial = it->second.admit_serial;
+        for (auto& [_, q] : engine->reqs) {
+            if (q.live_donor_serial == serial) q.live_donor_parked = {slot, engine->parked_mgr.parked_serial(slot), 0};
+        }
+    }
+    if (it->second.inflight_hold.active()) note_prefix_outcome_locked(engine, it->second); // cancelled while held
     engine->reqs.erase(it);
     if (suspect_donor >= 0 && !evict_parked_slot_lockstep_locked(engine, suspect_donor)) return DS41_ERR_INTERNAL;
+    if (suspect_live_donor >= 0 && !evict_parked_slot_lockstep_locked(engine, suspect_live_donor)) return DS41_ERR_INTERNAL;
     if (parked_ok && !enforce_parked_limits_locked(engine, slot)) {
         if (fp) {
             fp->finish_req_ms += StepProfileStats::ms_since(t_fin0);
@@ -536,6 +557,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
     }
 
+    // 1c. DS41_PREFIX_INFLIGHT_SHARE: requests held for a prefix another one is prefilling. Runs
+    //     before the prefill queue is built, so whoever leaves the hold is scheduled in this step.
+    if (!resolve_inflight_holds_locked(engine, req_ids)) return DS41_ERR_INTERNAL;
+
     // 2. Interleaved chunked prefill (chunk <= max_prefill_chunk)
     //    Pass 10C/15L: When multiple short prefill slices are pending in the same step
     //    (`DS41_BATCH_PREFILL=1`, each slice <= 512 tokens, packed sum <= min(max_prefill_chunk, 2048)),
@@ -602,6 +627,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         for (const auto& [id, r] : engine->reqs) {
             const int left = static_cast<int>(r.prompt.size()) - r.prefill_done;
             if (r.cancelled || r.faulted() || r.exact_prefix_hit_pending_sample || left <= 0) continue;
+            if (r.inflight_hold.active()) continue; // not in the prefill queue
             if (static_cast<int>(r.prompt.size()) < slice.cfg.min_rows) return {};
             if (left > longest) { longest = left; first = r.prefill_done == 0; }
         }
@@ -629,7 +655,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
         auto& r = it->second;
-        if (!r.cancelled && !r.faulted() && !r.exact_prefix_hit_pending_sample &&
+        if (!r.cancelled && !r.faulted() && !r.exact_prefix_hit_pending_sample && !r.inflight_hold.active() &&
             r.prefill_done < static_cast<int32_t>(r.prompt.size())) {
             pf_q.push_back({id, static_cast<int32_t>(r.prompt.size()) - r.prefill_done,
                             static_cast<int32_t>(r.prompt.size()), r.prefill_wait_turns++});

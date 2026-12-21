@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Requests that arrive together compute a shared prefix once (`DS41_PREFIX_INFLIGHT_SHARE`, default `1`).** Until now only finished or cancelled requests could serve a cached prefix, so several agents started at the same time on one uncached repository prompt each prefilled all of it. A running request is now a donor too: a new request resumes from what it already holds, or waits until it has prefilled the shared part (from 8,192 shared tokens). It uses the exact resume of `DS41_PREFIX_RESUME=2` with its page sharing and all-rank vote, so the output is that of a cold prefill. If the first request is cancelled, fails or ends early, the next one takes over. Host-tested only; not yet measured on four nodes. The setting is part of the startup agreement: update all ranks together, and set `0` on all of them to get the previous behaviour.
+
 ## v0.11.1 — 2026-12-21
 
 Faster long-context prefill (16K asymmetric split aligned to exact 128-row attention tiles), dramatically faster staggered multi-user latency without sacrificing large-prompt slicing, faster `C=1` adaptive speculation ramp-up (`5 → 7` instant promotion + profit-gated `K=8`), and targeted edge-case fixes.

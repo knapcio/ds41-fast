@@ -215,14 +215,18 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          eng->prefix_resume_level == 0 ? " (disabled: DS41_CED_PREFILL=0)" : "",
                          eng->prefix_resume_unsafe_shift > 0 ? " UNSAFE_SHIFT set: outputs WILL diverge (test only)" : "");
         }
+        // Same env on every rank (startup agreement); only rank 0 acts on it.
+        eng->prefix_inflight_share_enabled =
+            eng->prefix_resume_level > 0 && ds41::prefix_resume::inflight_share_enabled_from_env();
         if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
             std::fprintf(stderr, "[ds41_engine] rank=%u WARNING: DS41_PREFIX_CLASS_MIN_M=%d replaces the %d-row minimum "
                                  "for cached prefixes. Debug only: %s\n", cfg->rank, m, ds41::prefix_resume::kKernelClassMinRows,
                          m < ds41::prefix_resume::kKernelClassMinRows ? "outputs may differ from a cold prefill" : "more rows are recomputed");
         }
         if (cfg->rank == 0 && eng->prefix_park_enabled) {
-            std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_CANCEL_PARK=%d DS41_PREFIX_SHARE=%d\n",
-                         eng->prefix_cancel_park_enabled ? 1 : 0, eng->prefix_share_enabled ? 1 : 0);
+            std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_CANCEL_PARK=%d DS41_PREFIX_SHARE=%d DS41_PREFIX_INFLIGHT_SHARE=%d\n",
+                         eng->prefix_cancel_park_enabled ? 1 : 0, eng->prefix_share_enabled ? 1 : 0,
+                         eng->prefix_inflight_share_enabled ? 1 : 0);
             if (cfg->enable_vision != 0u) {
                 std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_XMODAL=%d\n", eng->prefix_xmodal_enabled ? 1 : 0);
             }
@@ -899,7 +903,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     ds41::early_work::startup_tag(ds41::early_work::mask()),
                     ds41::prefix_resume::startup_proto_tag(
                         eng->prefix_resume_level, eng->prefix_park_enabled && eng->prefix_share_enabled,
-                        eng->prefix_park_enabled),
+                        eng->prefix_park_enabled, eng->prefix_inflight_share_enabled),
                     // Allocation-free env check so OOM never bypasses startup agreement or nvme_kv_open().
                     (((std::getenv("DS41_NVME_KV") != nullptr) && (std::strcmp(std::getenv("DS41_NVME_KV"), "1") == 0))
                         ? 1ULL : 0ULL),
@@ -1998,6 +2002,44 @@ static ds41_status_t ds41_engine_submit_internal(
 #endif
             if (resume_plan.found) park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
         }
+        // DS41_PREFIX_INFLIGHT_SHARE: running requests are donors too (choose_live_donor). One that
+        // already holds the shared prefix is resumed from right below, like a parked slot. One that
+        // still prefills it makes this request wait: it is admitted with a slot and a full cold KV
+        // budget, but resolve_inflight_holds_locked keeps it out of the prefill queue. Either choice
+        // first displaces the parked plan and gives it back if it cannot be admitted.
+        const ds41::prefix_resume::Plan parked_resume_plan = resume_plan;
+        const int32_t parked_resume_donor = resume_donor;
+        const bool parked_resume_unsafe = resume_unsafe;
+        ds41::prefix_resume::InflightChoice inflight{};
+        if (prefix_ok && prefix_inflight_active(engine) && !engine->reqs.empty() && prompt_len > 0 &&
+            prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+            !(park_match.found && park_match.exact_full_prompt)) {
+            namespace pr = ds41::prefix_resume;
+            pr::InflightRequest rq{};
+            rq.prompt = prompt_tokens;
+            rq.prompt_len = static_cast<int32_t>(prompt_len);
+            rq.namespace_id = engine->cache_namespace_id;
+            rq.salt_id = req_salt_id;
+            rq.level = engine->prefix_resume_level;
+            rq.chunk = engine->max_prefill_chunk;
+            rq.disp = prefix_dispatch_thresholds(engine);
+            rq.parked_tokens = resume_plan.found ? resume_plan.keep_len : (park_match.found ? park_match.hit_len : 0);
+            rq.parked_start = resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0);
+            inflight = pr::choose_live_donor(rq, live_prefix_donors_locked(engine),
+                [&](const pr::LiveDonor& d, int32_t common) { return image_reuse_cap(d.slot_id, common).cap; });
+            if (inflight.action == pr::InflightAction::kAttach &&
+                !donor_history_matches_locked(engine, inflight.slot_id, prompt_tokens, inflight.plan.keep_len)) {
+                inflight = pr::InflightChoice{};
+            }
+        }
+        bool resume_live = inflight.action == ds41::prefix_resume::InflightAction::kAttach;
+        bool inflight_hold = inflight.action == ds41::prefix_resume::InflightAction::kHold;
+        if (resume_live || inflight_hold) {
+            resume_plan = resume_live ? inflight.plan : ds41::prefix_resume::Plan{};
+            resume_donor = resume_live ? inflight.slot_id : -1;
+            resume_unsafe = false;
+            park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
+        }
         // A7: Ensure any deferred prompt-end async checkpoint is finalized before reading slot_checkpoints.
         if (!flush_pending_async_checkpoint_locked(engine)) return DS41_ERR_INTERNAL;
         // DS41_PREFIX_SHARE: serve a checkpoint hit in a fresh child slot that shares the donor's
@@ -2032,7 +2074,18 @@ static ds41_status_t ds41_engine_submit_internal(
         drop_unsafe_consuming();
         // Drop the resume and restore the checkpoint match (if its slot is still parked); the
         // restored match is served by a share when possible, else by a safe consuming adoption.
+        // A live donor or a hold gives way to the parked resume plan it displaced, if there was one.
         auto abandon_resume = [&]() {
+            const bool parked_plan_left = (resume_live || inflight_hold) && parked_resume_plan.found &&
+                                          engine->parked_mgr.is_parked(parked_resume_donor);
+            resume_live = false;
+            inflight_hold = false;
+            if (parked_plan_left) {
+                resume_plan = parked_resume_plan;
+                resume_donor = parked_resume_donor;
+                resume_unsafe = parked_resume_unsafe;
+                return;
+            }
             resume_plan = ds41::prefix_resume::Plan{};
             resume_donor = -1;
             park_match = (park_match_ckpt.found && engine->parked_mgr.is_parked(park_match_ckpt.slot_id))
@@ -2092,6 +2145,12 @@ static ds41_status_t ds41_engine_submit_internal(
         // eviction (budget, VMM, OR slot-pressure) re-evaluates `other_parked_kv()`, `budget.fits()`,
         // and donor eligibility, and every fallback transition recomputes the donor pin cleanly.
         auto current_keep_slot = [&]() -> int32_t {
+            // A live donor is not in the parked pool, and a hold has none yet: neither may cost the
+            // parked slot that abandon_resume() falls back to.
+            if (resume_live || inflight_hold) {
+                return parked_resume_plan.found ? parked_resume_donor
+                                                : (park_match_ckpt.found ? park_match_ckpt.slot_id : -1);
+            }
             if (resume_plan.found) return resume_donor;
             if (park_match.found) return park_match.slot_id;
             return -1;
@@ -2105,7 +2164,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 if (!budget.fits(pool, kv_pool_tokens, other_parked_kv())) {
                     const int32_t victim = engine->parked_mgr.select_lru_evict_slot(keep);
                     if (victim < 0) {
-                        if (resume_plan.found) {
+                        if (resume_plan.found || inflight_hold) {
                             abandon_resume();
                             budget = make_budget();
                             continue;
@@ -2135,7 +2194,7 @@ static ds41_status_t ds41_engine_submit_internal(
                             // Re-enter outer loop so logical budget.fits() is ALWAYS re-verified!
                             continue;
                         }
-                        if (resume_plan.found) {
+                        if (resume_plan.found || inflight_hold) {
                             abandon_resume();
                             budget = make_budget();
                             continue;
@@ -2168,7 +2227,7 @@ static ds41_status_t ds41_engine_submit_internal(
                         if (!evict_parked_slot_lockstep_locked(engine, victim)) return DS41_ERR_INTERNAL;
                         continue;
                     }
-                    if (resume_plan.found) {
+                    if (resume_plan.found || inflight_hold) {
                         abandon_resume();
                         budget = make_budget();
                         continue;
@@ -2249,12 +2308,21 @@ static ds41_status_t ds41_engine_submit_internal(
 #endif
                 std::fprintf(stderr,
                     "[ds41_engine] prefix_resume req=%llu slot=%d donor=%d level=%d P=%d lcp=%d keep=%d "
-                    "replay_from=%d rows=%d first_chunk=%d\n",
+                    "replay_from=%d rows=%d first_chunk=%d live=%d\n",
                     static_cast<unsigned long long>(params->request_id), child, resume_donor, resume_plan.level,
                     resume_plan.prompt_len, resume_plan.lcp, resume_plan.keep_len, resume_plan.replay_start,
-                    resume_plan.replay_rows(), resume_plan.first_chunk);
+                    resume_plan.replay_rows(), resume_plan.first_chunk, resume_live ? 1 : 0);
             } else {
                 // Fallback through the unified state machine (share -> consuming adoption -> cold).
+                // One resume is tried per submit: a voted-down live donor (which is not asked again)
+                // must not bring the displaced parked plan back, only its checkpoint match.
+                if (resume_live) {
+                    const auto donor = engine->reqs.find(inflight.request_id);
+                    if (donor != engine->reqs.end() && donor->second.admit_serial == inflight.serial) {
+                        donor->second.live_donor_refused = true;
+                    }
+                    resume_live = false;
+                }
                 abandon_resume();
                 const ds41_status_t bst = ensure_admission_budget();
                 if (bst != DS41_OK) return bst;
@@ -2381,7 +2449,7 @@ static ds41_status_t ds41_engine_submit_internal(
         };
         resume_child_guard.release(); // slot_guard owns the resumed child from here on
         // Arm slot_guard BEFORE nvme_kv_note_hit_locked (which may allocate) so host OOM cannot orphan slot_id!
-        if (engine->nvme_kv && adopted_parked && req_salt_id == 0ULL) {
+        if (engine->nvme_kv && adopted_parked && !resume_live && req_salt_id == 0ULL) {
             try {
                 nvme_kv_note_hit_locked(engine, resumed_parked ? resume_donor : park_match.slot_id);
             } catch (...) {
@@ -2606,6 +2674,8 @@ static ds41_status_t ds41_engine_submit_internal(
         r.params = *params;
         r.ignore_eos = (opts != nullptr && opts->ignore_eos != 0u);
         r.cache_salt_id = req_salt_id;
+        r.cache_ns_id = engine->cache_namespace_id;
+        r.admit_serial = ++engine->admit_serial_clock;
         if (engine->c1_routing_tree && engine->moe_tetris_cfg.enabled)
             r.route_history = std::make_unique<ds41::routing::History>();
         if (r.params.top_k < 0) r.params.top_k = 0;
@@ -2653,8 +2723,14 @@ static ds41_status_t ds41_engine_submit_internal(
             r.prompt_ckpt_len = 0;
             r.prefix_kind = DS41_PREFIX_KIND_RESUME;
             r.prefix_reused = resume_plan.replay_start;
-            r.share_link = {resume_donor, engine->parked_mgr.parked_serial(resume_donor),
-                            ds41::prefix_resume::shared_prefix_tokens(resume_plan.keep_len)};
+            if (resume_live) {
+                // No share link: concurrent requests are not one conversation, and as one lineage
+                // DS41_PREFIX_CHAIN_MAX would evict them once they park.
+                r.live_donor_serial = inflight.serial;
+            } else {
+                r.share_link = {resume_donor, engine->parked_mgr.parked_serial(resume_donor),
+                                ds41::prefix_resume::shared_prefix_tokens(resume_plan.keep_len)};
+            }
         } else if (adopted_parked) {
             r.prefill_done = park_match.hit_len;
             r.next_pos = park_match.hit_len;
@@ -2713,19 +2789,9 @@ static ds41_status_t ds41_engine_submit_internal(
                 image_cap_lcp, image_cap.reason != ds41::prefix_image::Cap::kNone ? image_cap.cap : 0,
                 vis_class_matters ? 1 : 0);
         }
-        {
-            auto& ps = engine->prefix_stats;
-            switch (r.prefix_kind) {
-                case DS41_PREFIX_KIND_EXACT:  ps.exact_hits++; break;
-                case DS41_PREFIX_KIND_CKPT:   ps.ckpt_hits++; break;
-                case DS41_PREFIX_KIND_RESUME: ps.resume_hits++; break;
-                default:                      ps.misses++; break;
-            }
-            const uint64_t reused = static_cast<uint64_t>(std::max(0, r.prefix_reused));
-            const uint64_t total = static_cast<uint64_t>(r.prompt.size());
-            ps.reused_tokens_total += reused;
-            ps.prefilled_tokens_total += (total > reused) ? (total - reused) : 0u;
-        }
+        // A held request is counted when it leaves the hold: only then is its reuse known.
+        if (inflight_hold) hold_for_leader_locked(r, params->request_id, inflight);
+        else note_prefix_outcome_locked(engine, r);
         if (out_cached_tokens) {
             *out_cached_tokens = static_cast<uint32_t>(std::max(0, r.prefix_reused));
         }

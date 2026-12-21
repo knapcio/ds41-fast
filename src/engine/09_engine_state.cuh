@@ -240,6 +240,10 @@ struct ds41_engine_t {
     // shares the donor's pages (copy of the partial tail page + the checkpoint snapshot); the
     // donor stays parked for other requests (concurrent turns, side requests, retries).
     bool prefix_share_enabled = ds41::prefix_resume::share_enabled_from_env();
+    // DS41_PREFIX_INFLIGHT_SHARE (default 1, needs DS41_PREFIX_RESUME): running requests are resume
+    // donors too, and a request waits for a prefix another one is prefilling right now. Set at init.
+    bool prefix_inflight_share_enabled = false;
+    uint64_t admit_serial_clock = 0ULL;
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
     // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).
     int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();

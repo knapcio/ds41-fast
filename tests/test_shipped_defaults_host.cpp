@@ -102,6 +102,7 @@ std::vector<Row> table() {
         {"DS41_PREFIX_PARK", "1", kOn, {}, state, "prefix_park_enabled = ds41::default_on_unless_zero(\"DS41_PREFIX_PARK\")"},
         {"DS41_PREFIX_RESUME", "2", kOn, [] { return n(ds41::prefix_resume::level_from_env()); }},
         {"DS41_PREFIX_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::share_enabled_from_env()); }},
+        {"DS41_PREFIX_INFLIGHT_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::inflight_share_enabled_from_env()); }},
         {"DS41_PREFIX_CANCEL_PARK", "1", kOn, [] { return b(ds41::prefix_cancel_park::enabled_from_env()); }},
         {"DS41_PREFIX_XMODAL", "1", kOn, [] { return b(ds41::prefix_image::enabled_from_env()); }},
         {"DS41_VISION_CACHE_MIB", "256", kOn, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_MIB\", 256)"},
