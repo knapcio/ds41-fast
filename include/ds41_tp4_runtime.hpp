@@ -1206,6 +1206,10 @@ struct Tp4CommHooks {
         int dst_row_stride, int band_cols, int split_ma_sp, cudaStream_t stream
     )> w2_direct_mr_cdfp16_wait_process;
 
+    // Negotiated cluster capability flags exposed to Ds41Tp4Runtime (populated by ClusterMesh).
+    bool cluster_active            = false;
+    bool vision_roce_bcast_enabled = false;
+
     // Pass 6A P0-4: Mandatory host-side comm/ring fault check invoked after EVERY forward
     // synchronization (including CUDA Graph replay and no-head execution) before accepting
     // outputs or issuing host collectives. Returns true if healthy, false on fault!
@@ -1860,6 +1864,9 @@ public:
     unsigned early_work_effective_mask() const noexcept { return early_mask_; }
     bool dspark_dense_fp4_ready() const noexcept { return dspark_dense_fp4_ready_; }
     bool dspark_prologue_commit_fix_enabled() const noexcept { return a1_prologue_commit_fix_; }
+    bool kv_batch_snapshot_enabled() const noexcept { return a3_kv_batch_snapshot_; }
+    bool decode_blocking_sync_enabled() const noexcept { return decode_blocking_sync_; }
+    bool sync_decode_output_stream(const char* tag, std::string* err_out) const;
     bool dspark_shard_main_proj_enabled() const noexcept { return dspark_shard_main_proj_; }
     bool dspark_mtp2_demand_prune_enabled() const noexcept { return dspark_mtp2_demand_prune_; }
     bool graph_ring_argmax_enabled() const noexcept { return graph_ring_argmax_; }
@@ -3140,6 +3147,8 @@ private:
     bool                    seed_graph_failed_ = false;
     // A6 (DS41_SYNC_OVERLAP_AUTOSEED): overlap K=0 auto_seed_dspark_win behind ev_auto_seed_out_
     bool                    a6_overlap_autoseed_enabled_ = false;
+    bool                    decode_blocking_sync_ = false; // immutable snapshot of DS41_DECODE_BLOCKING_SYNC
+    cudaEvent_t             ev_decode_out_blocking_ = nullptr; // allocated only when decode_blocking_sync_ == true
     cudaEvent_t             ev_auto_seed_out_ = nullptr;
     cudaEvent_t             ev_dspark_seed_h2d_done_ = nullptr;
     int32_t*                h_dspark_seed_slot_ = nullptr; // pinned [kSwaWindow]
@@ -3236,7 +3245,7 @@ private:
         ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* task = nullptr;
     } mhc_shard_req_{};
     bool           swa_boundary_ag_enabled_ = false; // DS41_PREFILL_SWA_BOUNDARY_AG=1 (startup snapshot)
-    bool           lmhead_pdl_enabled_         = false; // DS41_LMHEAD_PDL=1 (startup snapshot)
+    bool           lmhead_pdl_enabled_         = true;  // DS41_LMHEAD_PDL (default 1 since v0.11.0, startup snapshot)
     bool           prefill_superbatch_enabled_ = true;  // DS41_PREFILL_SUPERBATCH (startup snapshot)
     uint64_t       cublaslt_startup_tag_    = 0ULL;  // Frozen cuBLASLt availability/version/row-split tag
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
@@ -3688,6 +3697,7 @@ private:
     bool             pending_batch_win_commit_       = false;
     int              pending_batch_win_commit_count_ = 0;
     bool             a1_prologue_commit_fix_         = false; // immutable startup snapshot of A1 toggle
+    bool             a3_kv_batch_snapshot_           = true;  // immutable startup snapshot of A3 toggle (default 1 since v0.11.0)
     bool             dspark_shard_main_proj_         = false; // immutable startup snapshot of DS41_SHARD_MAIN_PROJ
     bool             defer_dspark_seed_              = true;  // immutable startup snapshot of DS41_DEFER_DSPARK_SEED
     bool             dspark_mtp2_demand_prune_       = true;  // immutable startup snapshot of DS41_DSPARK_MTP2_DEMAND_PRUNE

@@ -37,12 +37,26 @@ void clear_sync_env() {
 
 void test_flag_defaults_and_overrides() {
     clear_sync_env();
+    // v0.11.0 defaults: A3 (DS41_KV_BATCH_SNAPSHOT) is ON; A1 and master switch remain OFF.
     assert(!env_multislot_sync_opt());
     assert(!env_dspark_prologue_commit_fix());
-    assert(!env_kv_batch_snapshot());
+    assert(env_kv_batch_snapshot());
     assert(!env_multislot_sync_stats());
 
-    // Master switch enables both A1 and A3 when specific flags are unset or empty.
+    // Strict default-ON parsing for A3: unset/empty/"1" -> true; "0" or malformed -> false.
+    setenv("DS41_KV_BATCH_SNAPSHOT", "", 1);
+    assert(env_kv_batch_snapshot());
+    setenv("DS41_KV_BATCH_SNAPSHOT", "1", 1);
+    assert(env_kv_batch_snapshot());
+    setenv("DS41_KV_BATCH_SNAPSHOT", "0", 1);
+    assert(!env_kv_batch_snapshot());
+    setenv("DS41_KV_BATCH_SNAPSHOT", "2", 1);
+    assert(!env_kv_batch_snapshot());
+    setenv("DS41_KV_BATCH_SNAPSHOT", "true", 1);
+    assert(!env_kv_batch_snapshot());
+
+    // Master switch enables A1 alongside default-ON A3 when specific flags are unset or empty.
+    clear_sync_env();
     setenv("DS41_MULTISLOT_SYNC_OPT", "1", 1);
     assert(env_multislot_sync_opt());
     assert(env_dspark_prologue_commit_fix());
@@ -54,7 +68,7 @@ void test_flag_defaults_and_overrides() {
     assert(env_dspark_prologue_commit_fix());
     assert(env_kv_batch_snapshot());
 
-    // Explicit 0 overrides master = 1 for isolated ABBA runs.
+    // Explicit 0 overrides master = 1 for isolated ABBA runs (including A3 off!).
     setenv("DS41_DSPARK_PROLOGUE_COMMIT_FIX", "0", 1);
     assert(!env_dspark_prologue_commit_fix());
     assert(env_kv_batch_snapshot());
@@ -64,8 +78,14 @@ void test_flag_defaults_and_overrides() {
     assert(env_dspark_prologue_commit_fix());
     assert(!env_kv_batch_snapshot());
 
-    // Explicit 1 overrides master = 0 for isolated ABBA runs.
+    // Master = 0 leaves A1 off and keeps A3 at default ON unless DS41_KV_BATCH_SNAPSHOT=0.
+    clear_sync_env();
     setenv("DS41_MULTISLOT_SYNC_OPT", "0", 1);
+    assert(!env_multislot_sync_opt());
+    assert(!env_dspark_prologue_commit_fix());
+    assert(env_kv_batch_snapshot());
+
+    // Explicit per-feature overrides under master = 0 for isolated ABBA runs & legacy =0 parity.
     setenv("DS41_DSPARK_PROLOGUE_COMMIT_FIX", "1", 1);
     setenv("DS41_KV_BATCH_SNAPSHOT", "0", 1);
     assert(!env_multislot_sync_opt());
@@ -77,8 +97,36 @@ void test_flag_defaults_and_overrides() {
     assert(!env_dspark_prologue_commit_fix());
     assert(env_kv_batch_snapshot());
 
+    setenv("DS41_KV_BATCH_SNAPSHOT", "0", 1);
+    assert(!env_dspark_prologue_commit_fix());
+    assert(!env_kv_batch_snapshot());
+
     setenv("DS41_MULTISLOT_SYNC_STATS", "1", 1);
     assert(env_multislot_sync_stats());
+
+    // Immutable startup snapshot: RuntimeConfig::from_env() captures A1 + A3 at init
+    // and stays immune to later process env mutations.
+    clear_sync_env();
+    const RuntimeConfig snap_default = RuntimeConfig::from_env();
+    assert(!snap_default.prologue_commit_fix);
+    assert(snap_default.kv_batch_snapshot);
+    setenv("DS41_KV_BATCH_SNAPSHOT", "0", 1);
+    setenv("DS41_DSPARK_PROLOGUE_COMMIT_FIX", "1", 1);
+    assert(!snap_default.prologue_commit_fix);
+    assert(snap_default.kv_batch_snapshot);
+
+    clear_sync_env();
+    setenv("DS41_KV_BATCH_SNAPSHOT", "0", 1);
+    const RuntimeConfig snap_legacy_off = RuntimeConfig::from_env();
+    assert(!snap_legacy_off.prologue_commit_fix);
+    assert(!snap_legacy_off.kv_batch_snapshot);
+
+    setenv("DS41_MULTISLOT_SYNC_OPT", "1", 1);
+    unsetenv("DS41_DSPARK_PROLOGUE_COMMIT_FIX");
+    unsetenv("DS41_KV_BATCH_SNAPSHOT");
+    const RuntimeConfig snap_both = RuntimeConfig::from_env();
+    assert(snap_both.prologue_commit_fix);
+    assert(snap_both.kv_batch_snapshot);
 
     clear_sync_env();
 }

@@ -200,24 +200,23 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
 
 #### Fast profile (the README numbers)
 
-The `speedbench` quick and `sparkDash` tables in the README use the [CUDA 13.5.79 build](#optional-side-by-side-cuda-13579-build-ptx-9192), runtime `libcublasLt` `13.11.0.59`, `--vision` loaded, and five opt-in settings: `DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1` and `DS41_GRAPH_NODE_PRIO=0`. The fast decode and prefill flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`, `DS41_PREFILL_28B_UNBLOCKED_C1`) are on by default since v0.10.0; set one to `0` in `DS41_ENV` to turn it off. In `cluster.conf`:
+The `speedbench` quick and `sparkDash` tables in the README use the [CUDA 13.5.79 build](#optional-side-by-side-cuda-13579-build-ptx-9192), runtime `libcublasLt` `13.11.0.59`, `--vision` loaded, and the built-in engine defaults (`DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_PREFILL_SLICE_ADAPTIVE=1`, `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1`, `DS41_GRAPH_NODE_PRIO=0`, plus the v0.10.0 fast decode and prefill flags `DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`, `DS41_PREFILL_28B_UNBLOCKED_C1`). Override any flag explicitly in `DS41_ENV` if needed. In `cluster.conf`:
 
 ```bash
-# Keep the array on one line. The last five settings are the opt-in part of the fast profile.
-DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_KV_VMM=1 DS41_CONC_UNIFY=1 DS41_C1_TREE_COST_V2=1 DS41_C1_DUAL_CONF_CUTOFF=1 DS41_GRAPH_NODE_PRIO=0)
+# Keep the array on one line. Fast-stack flags are now built-in C++/Rust defaults.
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000)
 # With the CUDA 13.5.79 build, also set these two (same paths on all four nodes).
 # DS41_CUDA_LIB_DIR holds libcublasLt 13.11.0.59 or 13.1.1.3 (/usr/local/cuda-13.0/lib64).
 DS41_CUDA_LIB_DIR=/path/to/cuda-13.5/lib64
 DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
-# Optional: add DS41_PREFILL_SLICE_ADAPTIVE=1 so streams keep decoding during long prefills.
 # Benchmarks only: add DS41_PREFIX_PARK=0 so every prompt is cold.
 ```
 
-The cluster launcher (`scripts/cluster_4x_start.sh`) enables the full fast profile automatically since v0.10.1 (override any flag with `=0` inside `DS41_ENV`):
+Both the C++/Rust engine and the cluster launcher (`scripts/cluster_4x_start.sh`) enable the full fast profile automatically (the launcher keeps the explicit defaults for compatibility; override any flag inside `DS41_ENV`):
 
-- `DS41_KV_VMM=1` maps KV memory on demand instead of at boot. With the full 1M context, about 23.5&nbsp;GiB stay free per node at boot instead of about 5.8&nbsp;GiB.
-- `DS41_CONC_UNIFY=1` tunes scheduling for 2 to 64 concurrent streams.
-- `DS41_PREFILL_SLICE_ADAPTIVE=1` lets running streams decode between the layers of a long prefill.
+- `DS41_KV_VMM=1` maps KV memory on demand instead of at boot. With the full 1M context, about 23.5&nbsp;GiB stay free per node at boot instead of about 5.8&nbsp;GiB. Set `DS41_KV_VMM=0` to fall back to static `cudaMalloc`.
+- `DS41_CONC_UNIFY=1` tunes scheduling for 2 to 64 concurrent streams (CertINT8 `M<=96` wide-fused, profiled verify budget `C<=64`/`M<=96`, short DSpark block `3`, DSpark M3 `M<=16`).
+- `DS41_PREFILL_SLICE_ADAPTIVE=1` lets running streams decode between the layers of a long prefill (and enables `DS41_STREAM_PACE=1` unless overridden).
 - `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1` and `DS41_GRAPH_NODE_PRIO=0` match the measured setup; see [tuning.md](tuning.md).
 
 The default flags also run on the CUDA 13.0 build, without the PTX 9.x kernels and without a warning, so check the build before comparing numbers. [tuning.md](tuning.md) describes each flag.

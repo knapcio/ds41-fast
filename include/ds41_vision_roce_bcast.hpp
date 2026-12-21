@@ -59,6 +59,20 @@ inline bool env_vision_roce_bcast() noexcept {
     return vision_roce_bcast_enabled_from_str(std::getenv("DS41_VISION_ROCE_BCAST"));
 }
 
+// Local async vision admission & pinned injection-plan staging gate:
+// - When running in a multi-rank cluster, requires the negotiated/effective
+//   `cluster_vision_roce_active` capability (automatically disabled on ring4
+//   or when Direct-MR is unavailable) so ring4 never alters local vision
+//   execution while feature broadcast falls back to TCP.
+// - In standalone single-rank mode (no active cluster), follows `env_requested`.
+inline constexpr bool effective_local_vision_staging(
+    bool env_requested,
+    bool cluster_active,
+    bool cluster_vision_roce_active
+) noexcept {
+    return cluster_active ? (env_requested && cluster_vision_roce_active) : env_requested;
+}
+
 // Separates startup/config availability from runtime transport health (P1-2).
 enum class VisionTransportState : uint32_t {
     Disabled    = 0u, // DS41_VISION_ROCE_BCAST=0 -> Legacy TCP

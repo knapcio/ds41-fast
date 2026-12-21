@@ -166,6 +166,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->c1_routing_tree = ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE"));
         eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env();
         eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
+        eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env();
         eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env();
         eng->c1_c2t_calib_cfg = ds41::routing::C2TCalibratorConfig::from_env();
         eng->tree_policy = ds41::p36c::TreePolicy::from_env();
@@ -1065,6 +1066,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &tv2_digest, sizeof(tv2_digest));
                 }
+                if (const uint64_t c1_adapt_tag = eng->c1_adapt_cfg.digest_u64(); c1_adapt_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = ds41::fold_c1_adapt_startup_agreement(
+                        local_agree.binary_digest_u64, c1_adapt_tag);
+                }
                 if (eng->wpr_no_stale_promo) {
                     constexpr uint32_t wpr_nsp_tag = 0x57505230u; // "WPR0"
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
@@ -1502,6 +1507,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 void ds41_engine_destroy(ds41_engine_t* engine) {
     if (!engine) return;
     engine->log_w4_prune_stats("shutdown");
+    engine->log_c1_spec_stats("shutdown");
     // Pass 16B: Best-effort atomic SpecMemory persistence on rank 0; exceptions MUST NEVER
     // escape the C ABI or bypass mandatory worker shutdown and GPU quarantine logic!
     if (engine->startup_complete && engine->cfg.rank == 0 && engine->spec_mem_enabled &&
@@ -2406,7 +2412,10 @@ static ds41_status_t ds41_engine_submit_internal(
                     return fail_with_rollback(vis_oom ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL);
                 }
                 cudaStream_t vs = engine->tp4_runtime.stream();
-                const bool async_vis_admit = ds41::vision_roce::env_vision_roce_bcast();
+                const bool async_vis_admit = ds41::vision_roce::effective_local_vision_staging(
+                    ds41::vision_roce::env_vision_roce_bcast(),
+                    engine->cluster.is_active(),
+                    engine->cluster.vision_roce_bcast_active());
                 const size_t row_elems = static_cast<size_t>(ds41::kHiddenSize);
                 // Stage ALL host buffers participating in asynchronous GPU DMA (H2D cached features,
                 // H2D FP32 patches, and D2H output/verify features) in engine-owned allocations
@@ -2606,13 +2615,24 @@ static ds41_status_t ds41_engine_submit_internal(
             const size_t tail_len = std::min<size_t>(prompt_len, 65536u);
             const int32_t* tail_ptr = prompt_tokens + (prompt_len - tail_len);
             r.sam.append_tokens(tail_ptr, tail_len);
-            r.copy_drafter.add_source_tokens(tail_ptr, tail_len);
+            if (engine->c1_adapt_cfg.pld_enabled) {
+                r.pld_index = std::make_unique<ds41::pld::PromptLookup>();
+                r.pld_index->append_batch(tail_ptr, tail_len);
+            } else {
+                r.copy_drafter.add_source_tokens(tail_ptr, tail_len);
+            }
         } else if (engine->use_tp4_runtime) {
             r.prompt.push_back(ds41::kBosTokenId);
             const int32_t bos = ds41::kBosTokenId;
             r.sam.append_tokens(&bos, 1);
-            r.copy_drafter.add_source_tokens(&bos, 1);
+            if (engine->c1_adapt_cfg.pld_enabled) {
+                r.pld_index = std::make_unique<ds41::pld::PromptLookup>();
+                r.pld_index->append(bos);
+            } else {
+                r.copy_drafter.add_source_tokens(&bos, 1);
+            }
         }
+        r.c1_adapt_state.reset(engine->spec_k > 0 ? engine->spec_k : 5);
         r.margin_irls.reset(static_cast<uint32_t>(r.prompt.size()), /*warm_start=*/true);
         r.spec_state.reset(
             engine->prop_cal_cfg,
@@ -3181,6 +3201,7 @@ ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
         auto it = engine->reqs.find(request_id);
         if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
         it->second.cancelled = true;
+        it->second.pld_index.reset();
         // Pass 27D: Fail-closed explicit flush of any pending coalesced truncate on cancel!
         if (engine->cluster.is_active() && engine->cfg.rank == 0 && engine->cluster.has_pending_truncate()) {
             if (!engine->cluster.flush_pending_truncate()) {

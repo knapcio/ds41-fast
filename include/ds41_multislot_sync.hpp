@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #include <vector>
 
@@ -20,18 +21,25 @@ namespace ds41::multislot_sync {
 //      preserving full safety flushes on prefill seeds, cache misses,
 //      non-prologue fallbacks, C1 queueing, forward, checkpoint, restore,
 //      prefix resume, and prefill slice resume.
-//   A3 (`DS41_KV_BATCH_SNAPSHOT`): Collapse `B_snap > 1` per-slot speculative
-//      KV snapshots (`6 * B_snap` CUDA calls + `B_snap` pageable stack H2Ds)
-//      into a single fused batch kernel with by-value POD metadata.
+//   A3 (`DS41_KV_BATCH_SNAPSHOT`, default ON since v0.11.0): Collapse
+//      `B_snap > 1` per-slot speculative KV snapshots (`6 * B_snap` CUDA calls
+//      + `B_snap` pageable stack H2Ds) into a single fused batch kernel with
+//      by-value POD metadata.
 //
-// Master opt-in knob: `DS41_MULTISLOT_SYNC_OPT=1` (default 0).
-// Explicit per-feature env vars (`0` or `1`) override the master knob for
-// isolated ABBA validation.
+// Master opt-in knob: `DS41_MULTISLOT_SYNC_OPT=1` (default 0; enables A1 alongside
+// default-ON A3). Explicit per-feature env vars (`0` or `1`) override for
+// isolated ABBA validation (e.g. `DS41_KV_BATCH_SNAPSHOT=0` disables A3 even when
+// `DS41_MULTISLOT_SYNC_OPT=1`).
 // ============================================================================
 
 inline bool parse_env_bool_default_off(const char* val) noexcept {
     if (!val || val[0] == '\0') return false;
     return std::atoi(val) != 0;
+}
+
+inline bool parse_env_bool_default_on(const char* val) noexcept {
+    if (!val || val[0] == '\0') return true;
+    return std::strcmp(val, "1") == 0;
 }
 
 inline bool parse_opt_flag(const char* specific_val, const char* master_val) noexcept {
@@ -55,14 +63,25 @@ inline bool env_dspark_prologue_commit_fix() noexcept {
 }
 
 inline bool env_kv_batch_snapshot() noexcept {
-    return parse_opt_flag(
-        std::getenv("DS41_KV_BATCH_SNAPSHOT"),
-        std::getenv("DS41_MULTISLOT_SYNC_OPT"));
+    return parse_env_bool_default_on(std::getenv("DS41_KV_BATCH_SNAPSHOT"));
 }
 
 inline bool env_multislot_sync_stats() noexcept {
     return parse_env_bool_default_off(std::getenv("DS41_MULTISLOT_SYNC_STATS"));
 }
+
+// Immutable startup snapshot of A1 + A3 toggles for reproducible qualification.
+struct RuntimeConfig {
+    bool prologue_commit_fix = false;
+    bool kv_batch_snapshot   = true;
+
+    static RuntimeConfig from_env() noexcept {
+        RuntimeConfig cfg{};
+        cfg.prologue_commit_fix = env_dspark_prologue_commit_fix();
+        cfg.kv_batch_snapshot   = env_kv_batch_snapshot();
+        return cfg;
+    }
+};
 
 // ============================================================================
 // A1: Pending DSpark Seed vs Deferred Batch Window Commit Policy & Telemetry

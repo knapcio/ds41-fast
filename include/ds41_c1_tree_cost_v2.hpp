@@ -1,9 +1,9 @@
 #pragma once
 // ============================================================================
-// include/ds41_c1_tree_cost_v2.hpp — Opt-In C1 Tree Cost v2 & Bias-Corrected
+// include/ds41_c1_tree_cost_v2.hpp — C1 Tree Cost v2 & Bias-Corrected
 //   Closed-Loop Renewal-Rate Controller (100% Lossless / TVD=0 / BINV=1 Safe)
 //
-// Strictly opt-in via DS41_C1_TREE_COST_V2=1 (default 0 = bit-exact v0.8.0).
+// Default ON via DS41_C1_TREE_COST_V2 (default 1 since v0.11.0; explicit 0 = bit-exact v0.8.0).
 //
 // Addresses four measured cost/control errors in stock v0.8.0 C1 tree planning:
 //   1. Non-linear measured v0.8.0 T(M=1..8) step curve (21.00..34.87 ms) with
@@ -32,10 +32,11 @@
 namespace ds41::c1 {
 
 struct TreeCostV2Config {
-    static constexpr int kMaxM = 8;
-    // Measured v0.8.0 b.rank0.log total step medians (GPU + gaps, ms) for M=1..8.
+    static constexpr int kMaxM = 9;
+    // Measured v0.8.0 b.rank0.log total step medians (GPU + gaps, ms) for M=1..8,
+    // plus a conservative M=9 (K=8) prior (38.50 ms) until live GB10 sweep calibrates it.
     static constexpr double kDefaultStepMs[kMaxM + 1] = {
-        0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87
+        0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50
     };
     static constexpr double kDefaultSiblingMs      = 1.78;
     static constexpr double kDefaultContMs         = 1.89;
@@ -55,7 +56,7 @@ struct TreeCostV2Config {
     bool   bias_correct    = true;
     bool   plant_id        = false;
     double step_ms[kMaxM + 1] = {
-        0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87
+        0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50
     };
     double sibling_ms      = kDefaultSiblingMs;
     double cont_ms         = kDefaultContMs;
@@ -126,7 +127,8 @@ struct TreeCostV2Config {
         return def;
     }
 
-    // Optional "1:21.0,2:23.42,...,8:34.87" override.
+    // Optional override via "1:21.0,2:23.42,...,9:38.50" (key:value pairs, M=1..9)
+    // OR positional CSV "21.0,23.42,...,34.87[,38.50]" (8-entry backward-compat or 9-entry).
     // Validates monotonicity of the ENTIRE resulting step_ms[1..kMaxM] table
     // (including singleton overrides!) and quantizes to exact microseconds.
     bool apply_step_ms_spec(const char* spec) noexcept {
@@ -134,6 +136,46 @@ struct TreeCostV2Config {
         double parsed[kMaxM + 1];
         bool has_val[kMaxM + 1]{};
         for (int i = 0; i <= kMaxM; ++i) parsed[i] = step_ms[i];
+
+        const bool has_colon = (std::strchr(spec, ':') != nullptr);
+        if (!has_colon) {
+            // Positional CSV: accept either 8 entries (M=1..8, backward-compat) or 9 entries (M=1..9).
+            int idx = 0;
+            const char* p = spec;
+            while (*p != '\0') {
+                while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+                if (*p == '\0') break;
+                if (idx >= kMaxM) return false;
+                char* end_ms = nullptr;
+                const double msv = std::strtod(p, &end_ms);
+                if (!end_ms || end_ms == p || !std::isfinite(msv) || msv < 5.0 || msv > 250.0) {
+                    return false;
+                }
+                ++idx;
+                parsed[idx] = static_cast<double>(quant_us(msv)) / 1000.0;
+                has_val[idx] = true;
+                p = end_ms;
+                while (*p == ' ' || *p == '\t') ++p;
+                if (*p != '\0' && *p != ',') return false;
+            }
+            if (idx != 8 && idx != 9) return false;
+            for (int i = 2; i <= idx; ++i) {
+                if (parsed[i] < parsed[i - 1]) return false;
+            }
+            if (idx == 8) {
+                // Backward-compatible 8-entry table: preserve conservative M=9 prior if
+                // monotone, otherwise extrapolate smoothly from M=7..8 slope.
+                const double slope = std::max(0.25, parsed[8] - parsed[7]);
+                const double extrap = static_cast<double>(quant_us(std::min(250.0, parsed[8] + slope))) / 1000.0;
+                parsed[9] = std::max(parsed[9], extrap);
+            }
+            for (int i = 2; i <= kMaxM; ++i) {
+                if (parsed[i] < parsed[i - 1]) return false;
+            }
+            for (int i = 1; i <= kMaxM; ++i) step_ms[i] = parsed[i];
+            return true;
+        }
+
         int count = 0;
         const char* p = spec;
         while (*p != '\0') {
@@ -200,7 +242,7 @@ struct TreeCostV2Config {
 
     static TreeCostV2Config from_env() noexcept {
         TreeCostV2Config cfg{};
-        cfg.enabled         = opt_in(std::getenv("DS41_C1_TREE_COST_V2"));
+        cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
         cfg.bias_correct    = parse_bool("DS41_C1_TREE_V2_BIAS_CORRECT", true);
         cfg.plant_id        = opt_in(std::getenv("DS41_C1_TREE_V2_PLANT_ID"));
@@ -216,6 +258,9 @@ struct TreeCostV2Config {
         cfg.min_tps         = parse_double("DS41_C1_TREE_V2_MIN_TPS", kDefaultMinTps, 5.0, 150.0);
         cfg.max_tps         = parse_double("DS41_C1_TREE_V2_MAX_TPS", kDefaultMaxTps, cfg.min_tps, 400.0);
         cfg.plant_alpha     = parse_double("DS41_C1_TREE_V2_PLANT_ALPHA", kDefaultPlantAlpha, 0.01, 0.50);
+        if (const char* spec = std::getenv("DS41_C1_TREE_COST_V2_MS"); spec && *spec) {
+            (void)cfg.apply_step_ms_spec(spec);
+        }
         if (const char* spec = std::getenv("DS41_C1_TREE_V2_STEP_MS"); spec && *spec) {
             (void)cfg.apply_step_ms_spec(spec);
         }
@@ -256,7 +301,7 @@ struct TreeCostV2Config {
         };
         auto mix_us = [&](double ms) noexcept { mix_u64(static_cast<uint64_t>(quant_us(ms))); };
         auto mix_q4 = [&](double x) noexcept { mix_u64(static_cast<uint64_t>(quant_1e4(x))); };
-        mix_u64(0x5452454556320002ULL); // "TREEV2\x00\x02"
+        mix_u64(0x5452454556320003ULL); // "TREEV2\x00\x03" (M=1..9 table)
         mix_u64((c.enabled ? 1ULL : 0ULL) | (c.closed_loop ? 2ULL : 0ULL) |
                 (c.bias_correct ? 4ULL : 0ULL) | (c.plant_id ? 8ULL : 0ULL));
         for (int i = 1; i <= kMaxM; ++i) mix_us(c.step_ms[i]);
@@ -276,11 +321,11 @@ struct TreeCostV2Config {
     }
 };
 
-// Optional bounded online EWMA plant-ID table for T(M=1..8) (rank-0 only,
+// Optional bounded online EWMA plant-ID table for T(M=1..9) (rank-0 only,
 // updated strictly from pure-primary steps when plant_id=1 && !binv_exact).
 struct TreePlantIdTable {
     static constexpr int kMaxM = TreeCostV2Config::kMaxM;
-    double   t_ms[kMaxM + 1]      = {0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87};
+    double   t_ms[kMaxM + 1]      = {0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50};
     uint64_t obs_count[kMaxM + 1] = {};
 
     void seed(const TreeCostV2Config& cfg) noexcept {

@@ -411,10 +411,32 @@ void test_a4_tcp_read_deadline_on_partial_frame() {
 #endif
 }
 
+void test_decode_blocking_sync_opt_in() {
+    ::unsetenv("DS41_DECODE_BLOCKING_SYNC");
+    CHECK(!ds41::sync_opt::env_decode_blocking_sync());
+    ::setenv("DS41_DECODE_BLOCKING_SYNC", "", 1);
+    CHECK(!ds41::sync_opt::env_decode_blocking_sync());
+    ::setenv("DS41_DECODE_BLOCKING_SYNC", "0", 1);
+    CHECK(!ds41::sync_opt::env_decode_blocking_sync());
+    ::setenv("DS41_DECODE_BLOCKING_SYNC", "true", 1);
+    CHECK(!ds41::sync_opt::env_decode_blocking_sync());
+    ::setenv("DS41_DECODE_BLOCKING_SYNC", "2", 1);
+    CHECK(!ds41::sync_opt::env_decode_blocking_sync());
+    ::setenv("DS41_DECODE_BLOCKING_SYNC", "1", 1);
+    CHECK(ds41::sync_opt::env_decode_blocking_sync());
+    ::unsetenv("DS41_DECODE_BLOCKING_SYNC");
+
+    constexpr unsigned kDisableTiming = 0x2u;
+    constexpr unsigned kBlockingSync  = 0x1u;
+    CHECK(ds41::sync_opt::decode_output_event_flags(false, kDisableTiming, kBlockingSync) == kDisableTiming);
+    CHECK(ds41::sync_opt::decode_output_event_flags(true,  kDisableTiming, kBlockingSync) == (kDisableTiming | kBlockingSync));
+}
+
 } // namespace
 
 int main() {
     test_env_opt_in_defaults();
+    test_decode_blocking_sync_opt_in();
     test_a6_overlap_autoseed_predicate();
     test_a7_async_ckpt_layout_and_fsm();
     test_a8_batch_prefix_sample_bounds_agreement_and_wire();

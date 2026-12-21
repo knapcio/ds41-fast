@@ -1763,7 +1763,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                             (static_cast<size_t>(B) * K + y_count) * sizeof(*h_top8_out),
                                             cudaMemcpyDeviceToHost, stream_), "D2H dspark top8 full", err_out) ||
                 !start_seam_prefetch(err_out) || // layer 0 weights, while the host plans the verify batch
-                !check_cuda(cudaStreamSynchronize(stream_), "sync dspark top8 full block", err_out)) {
+                !sync_decode_output_stream("sync dspark top8 full block", err_out)) {
                 return false;
             }
             const auto& check = comm_.check_fault;
@@ -1803,7 +1803,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
              !check_cuda(cudaMemcpyAsync(h_p19c_h_buckets_, d_p19c_h_buckets_,
                                          static_cast<size_t>(B) * K * sizeof(uint8_t),
                                          cudaMemcpyDeviceToHost, stream_), "D2H p19c h_buckets", err_out)) ||
-            !check_cuda(cudaStreamSynchronize(stream_), "sync dspark full block", err_out)) {
+            !sync_decode_output_stream("sync dspark full block", err_out)) {
             return false;
         }
         if (comm_.check_fault && !comm_.check_fault()) {

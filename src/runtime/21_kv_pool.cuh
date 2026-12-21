@@ -411,7 +411,7 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
         auto vcuda = std::make_unique<CudaVmmState>();
         size_t gran = 0u;
         if (!vcuda->init_driver_and_query(gran)) {
-            std::fprintf(stderr, "[ds41_kv_vmm] FATAL: DS41_KV_VMM=1 requested but CUDA VMM is unavailable on this device/driver\n");
+            std::fprintf(stderr, "[ds41_kv_vmm] FATAL: DS41_KV_VMM=1 requested but CUDA VMM is unavailable on this device/driver (set DS41_KV_VMM=0 to disable VMM)\n");
             destroy();
             return false;
         }

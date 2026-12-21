@@ -44,6 +44,22 @@ inline bool env_sync_batch_prefix_sample() noexcept {
     return parse_opt_in_flag(std::getenv("DS41_SYNC_BATCH_PREFIX_SAMPLE"));
 }
 
+// Opt-in (`DS41_DECODE_BLOCKING_SYNC=1`, default `0`): use `cudaEventBlockingSync`
+// on targeted long decode/draft host output completion events (`ev_fwd_out_`,
+// `ev_auto_seed_out_`, and `ev_decode_out_blocking_`) for A/B CPU-power testing
+// without altering short inter-stream dependency events or default behavior.
+inline bool env_decode_blocking_sync() noexcept {
+    return parse_opt_in_flag(std::getenv("DS41_DECODE_BLOCKING_SYNC"));
+}
+
+inline constexpr unsigned decode_output_event_flags(
+    bool blocking_sync,
+    unsigned disable_timing_flag,
+    unsigned blocking_sync_flag
+) noexcept {
+    return blocking_sync ? (disable_timing_flag | blocking_sync_flag) : disable_timing_flag;
+}
+
 // ----------------------------------------------------------------------------
 // A6: Overlapped K=0 auto_seed_dspark_win eligibility predicate
 // ----------------------------------------------------------------------------

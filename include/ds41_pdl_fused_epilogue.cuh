@@ -92,11 +92,11 @@ inline bool fused_epilogue_enabled_for_m(int M, int max_m_override = -1) noexcep
     return M >= 1 && M <= lim;
 }
 
-// Opt-in Blackwell sm_121a Target LM Head PDL chain (M <= 16, 0-ULP bit-exact!).
-// Default OFF (0) so frozen v0.8/v0.9 StartupAgreement digests stay bit-identical;
-// folded into StartupAgreement binary_digest_u64 when DS41_LMHEAD_PDL=1.
+// Blackwell sm_121a Target LM Head PDL chain (M <= 16, 0-ULP bit-exact!).
+// Default ON (1) since v0.11.0 (unset/empty/"1" -> true; "0" or malformed -> false).
+// Folded into StartupAgreement binary_digest_u64 when enabled.
 inline bool parse_lmhead_pdl_flag(const char* v) noexcept {
-    if (!v || !*v) return false;
+    if (!v || !*v) return true;
     return (v[0] == '1' && v[1] == '\0');
 }
 

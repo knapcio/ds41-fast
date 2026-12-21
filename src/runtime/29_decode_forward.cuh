@@ -503,7 +503,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     } fwd_dma_guard{this, false};
     VisionChunkScopeGuard vis_scope_guard{nullptr, false, {}, {}, {}};
-    const bool pin_vis_plan = ds41::sync_opt::parse_opt_in_flag(std::getenv("DS41_VISION_ROCE_BCAST"));
+    const bool pin_vis_plan = ds41::vision_roce::effective_local_vision_staging(
+        ds41::vision_roce::env_vision_roce_bcast(), comm_.cluster_active, comm_.vision_roce_bcast_enabled);
     if (vision_enabled_) {
         active_vis = pending_vision_inject_;
         pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
@@ -828,7 +829,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (!check_cuda(cudaEventRecord(ev_auto_seed_out_, stream_), tag, err_out) ||
                 !seed_dspark_window_from_taps_dev(d_batch_taps_, slot_ids, positions, M, err_out) ||
                 !check_cuda(cudaEventSynchronize(ev_auto_seed_out_), tag, err_out)) return false;
-        } else if (!check_cuda(cudaStreamSynchronize(stream_), tag, err_out)) return false;
+        } else if (!sync_decode_output_stream(tag, err_out)) return false;
         if (stages) {
             const auto t = p36a::summarize(h_stage_stamps_, cfg_.start_layer, cfg_.end_layer);
             if (t.valid && cfg_.start_layer == 0 && cfg_.end_layer == kNumLayers) {

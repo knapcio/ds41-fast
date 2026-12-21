@@ -86,12 +86,14 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
         // Least priority: the side work yields to whatever the main stream has ready.
         int least = 0, greatest = 0;
         (void)cudaDeviceGetStreamPriorityRange(&least, &greatest);
+        const unsigned fwd_out_flags = ds41::sync_opt::decode_output_event_flags(
+            decode_blocking_sync_, cudaEventDisableTiming, cudaEventBlockingSync);
         const bool ok =
             check_cuda(cudaStreamCreateWithPriority(&s_early_, cudaStreamNonBlocking, least), "s_early", err_out) &&
             check_cuda(cudaEventCreateWithFlags(&ev_early_fork_, cudaEventDisableTiming), "ev_early_fork", err_out) &&
             check_cuda(cudaEventCreateWithFlags(&ev_early_join_, cudaEventDisableTiming), "ev_early_join", err_out) &&
             check_cuda(cudaEventCreateWithFlags(&ev_early_out_, cudaEventDisableTiming), "ev_early_out", err_out) &&
-            check_cuda(cudaEventCreateWithFlags(&ev_fwd_out_, cudaEventDisableTiming), "ev_fwd_out", err_out) &&
+            check_cuda(cudaEventCreateWithFlags(&ev_fwd_out_, fwd_out_flags), "ev_fwd_out", err_out) &&
             dev(reinterpret_cast<void**>(&d_early_act_fp8_), rows * kEngramFlatDim, "d_early_act_fp8") &&
             dev(reinterpret_cast<void**>(&d_early_act_sc_), rows * (kEngramFlatDim / 32), "d_early_act_sc") &&
             dev(reinterpret_cast<void**>(&d_engram_kv_l14_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l14") &&

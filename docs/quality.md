@@ -68,7 +68,7 @@ The [changelog](../CHANGELOG.md#documentation) lists the build behind these resu
 
 | Check | Result | Scope |
 | :--- | :--- | :--- |
-| RealMark (quick) | **1,898.1&nbsp;·&nbsp;98.7%&nbsp;(A)** | 1 lane, 3 tool-calling tasks, 21K ctx, thinking off, 33.4&nbsp;s, 0% leak |
+| RealMark (quick) | **1,806.3&nbsp;·&nbsp;98.5%&nbsp;(A)** | 1 lane, 3 tool-calling tasks, 21K ctx, thinking off, 36.29&nbsp;s, 96.2&nbsp;tok/s, 0% leak |
 | qeval (75 tasks) | **72/75&nbsp;(96.0%)** | code&nbsp;24/25 · format&nbsp;7/7 · json&nbsp;6/8 · math&nbsp;14/14 · prose&nbsp;5/5 · reason&nbsp;16/16 |
 | Determinism | **PASS&nbsp;(8/8&nbsp;+&nbsp;solo=C8)** | T=0 and T=1.0 thinking on, BINV=1, byte-identical |
 | RDMA counters | **PASS&nbsp;(delta=0)** | 16/16 ConnectX-7 `packet_seq_err` counters across 4 nodes |

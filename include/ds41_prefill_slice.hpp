@@ -363,8 +363,8 @@ enum TestBits : int {
 };
 
 struct Config {
-    bool enabled = false;     // DS41_PREFILL_SLICE: off until the TP4 exactness run has passed
-    bool adaptive = false;    // DS41_PREFILL_SLICE_ADAPTIVE: inverse chunk-width layer slicing
+    bool enabled = false;     // DS41_PREFILL_SLICE: follows DS41_PREFILL_SLICE_ADAPTIVE when unset (default 1)
+    bool adaptive = false;    // DS41_PREFILL_SLICE_ADAPTIVE: inverse chunk-width layer slicing (default 1)
     int gap_ms = 250;         // DS41_PREFILL_SLICE_GAP_MS: largest visible pause of a resident stream
     int grace_ms = 600;         // DS41_PREFILL_SLICE_GRACE_MS: a prompt that finishes within this many ms
                               // of its start is never interrupted, whatever the gap target says
@@ -374,7 +374,11 @@ struct Config {
 
     static Config from_env() noexcept {
         Config c{};
-        c.adaptive = env_int("DS41_PREFILL_SLICE_ADAPTIVE", 0, 0, 1) != 0;
+        if (env_has_nonblank("DS41_PREFILL_SLICE_ADAPTIVE")) {
+            c.adaptive = env_int("DS41_PREFILL_SLICE_ADAPTIVE", 0, 0, 1) != 0;
+        } else {
+            c.adaptive = true;
+        }
         if (env_has_nonblank("DS41_PREFILL_SLICE")) {
             c.enabled = env_int("DS41_PREFILL_SLICE", 0, 0, 1) != 0;
         } else {

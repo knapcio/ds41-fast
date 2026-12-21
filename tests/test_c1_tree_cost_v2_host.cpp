@@ -154,12 +154,28 @@ void clear_v2_env() noexcept {
         "DS41_C1_TREE_V2_PLANT_ID",
         "DS41_C1_TREE_V2_PLANT_ALPHA",
         "DS41_C1_TREE_V2_STEP_MS",
+        "DS41_C1_TREE_COST_V2_MS",
     };
     for (const char* k : keys) unsetenv(k);
 }
 
 void test_default_off_parity() {
     clear_v2_env();
+    // Promoted v0.11.0 default: enabled when unset/empty, plant_id stays opt-in.
+    {
+        const auto def_on = TreeCostV2Config::from_env();
+        assert(def_on.enabled);
+        assert(!def_on.plant_id);
+        assert(def_on.digest_u64() != 0ULL);
+        setenv("DS41_C1_TREE_COST_V2", "", 1);
+        assert(TreeCostV2Config::from_env().enabled);
+        // Malformed values fall back conservatively to disabled.
+        setenv("DS41_C1_TREE_COST_V2", "2", 1);
+        assert(!TreeCostV2Config::from_env().enabled);
+    }
+
+    // Explicit DS41_C1_TREE_COST_V2=0 restores bit-exact legacy v0.8.0 parity.
+    setenv("DS41_C1_TREE_COST_V2", "0", 1);
     const auto cfg = TreeCostV2Config::from_env();
     assert(!cfg.enabled);
     assert(cfg.digest_u64() == 0ULL);
@@ -235,6 +251,8 @@ void test_zero_moe_double_counting() {
     assert(cfg.step_us(1, 0, 0) == 23420);
     assert(cfg.step_us(5, 0, 0) == 31770);
     assert(cfg.step_us(7, 0, 0) == 34870);
+    assert(cfg.step_us(8, 0, 0) == 38500);
+    assert(std::fabs(cfg.primary_ms(8) - 38.50) < 1e-9);
     assert(cfg.step_us(3, 1, 0) == 27780 + 1780);
     assert(cfg.step_us(3, 1, 2) == 27780 + 1780 + 2 * 1890);
 }
@@ -475,9 +493,13 @@ void test_plant_id_and_binv_determinism() {
             assert(pt.t_ms[m] >= pt.t_ms[m - 1]);
         }
     }
+    // M=9 plant-ID observation is valid now (kMaxM=9); out-of-range M=10 rejected cleanly.
+    assert(pt.observe_primary_step(9, 40.0, 0.12));
+    assert(pt.obs_count[9] == 1u);
+    assert(pt.t_ms[9] >= pt.t_ms[8]);
     // Invalid inputs rejected cleanly.
     assert(!pt.observe_primary_step(0, 25.0, 0.12));
-    assert(!pt.observe_primary_step(9, 25.0, 0.12));
+    assert(!pt.observe_primary_step(10, 25.0, 0.12));
     assert(!pt.observe_primary_step(3, -5.0, 0.12));
     assert(!pt.observe_primary_step(3, std::nan(""), 0.12));
 
@@ -521,6 +543,31 @@ void test_env_and_startup_digest_sensitivity() {
     check_changes("DS41_C1_TREE_V2_BIAS_PRIOR_SPEC", "0.75");
     check_changes("DS41_C1_TREE_V2_PLANT_ID", "1");
     check_changes("DS41_C1_TREE_V2_STEP_MS", "1:20.0,4:28.0,8:36.0");
+    check_changes("DS41_C1_TREE_V2_STEP_MS", "9:41.25");
+    check_changes("DS41_C1_TREE_COST_V2_MS", "21.0,23.5,26.0,28.0,30.0,32.0,33.8,35.0");
+    check_changes("DS41_C1_TREE_COST_V2_MS", "21.0,23.5,26.0,28.0,30.0,32.0,33.8,35.0,36.8");
+
+    // Verify 8-entry backward-compat and 9-entry positional parsing via DS41_C1_TREE_COST_V2_MS.
+    {
+        clear_v2_env();
+        setenv("DS41_C1_TREE_COST_V2", "1", 1);
+        setenv("DS41_C1_TREE_COST_V2_MS", "21.0,23.5,26.0,28.0,30.0,32.0,33.8,35.0", 1);
+        const auto c8 = TreeCostV2Config::from_env();
+        assert(std::fabs(c8.primary_ms(7) - 35.0) < 1e-9);
+        assert(c8.primary_ms(8) >= c8.primary_ms(7));
+
+        setenv("DS41_C1_TREE_COST_V2_MS", "21.0,23.5,26.0,28.0,30.0,32.0,33.8,35.0,36.8", 1);
+        const auto c9 = TreeCostV2Config::from_env();
+        assert(std::fabs(c9.primary_ms(8) - 36.8) < 1e-9);
+        assert(c9.digest_u64() != c8.digest_u64());
+
+        // Non-monotone or wrong-count positional CSV rejected cleanly.
+        TreeCostV2Config bad = base;
+        assert(!bad.apply_step_ms_spec("21.0,23.0,25.0"));
+        assert(!bad.apply_step_ms_spec("21.0,23.0,22.0,28.0,30.0,32.0,33.8,35.0"));
+        assert(!bad.apply_step_ms_spec("21.0,23.5,26.0,28.0,30.0,32.0,33.8,35.0,34.0"));
+        assert(std::fabs(bad.primary_ms(8) - 38.50) < 1e-9);
+    }
 
     // Canonical microsecond quantization: 1.78049 -> 1780 us, 1.78051 -> 1781 us MUST differ!
     clear_v2_env();

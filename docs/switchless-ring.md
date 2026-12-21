@@ -86,7 +86,19 @@ The GPU fast paths are the same as with a switch, and startup fails if Direct-MR
 
 Since v0.10.0 the six fast-profile flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`) are on by default, also on `ring4`. They were checked for `ring4` by code review, but not yet benchmarked on a physical ring. If you troubleshoot a ring, turn them off one at a time with `=0` in `DS41_ENV`. With `DS41_PREFILL_SWA_BOUNDARY_AG=1` the SWA exchange moves to the small path, whose `rank^2` leg uses the CPU relay.
 
-`DS41_VISION_ROCE_BCAST=1` is withheld automatically on `ring4`: image features go to the workers over TCP.
+`DS41_VISION_ROCE_BCAST=1` is withheld automatically on `ring4`: image features go to the workers over TCP, and local vision staging stays on the stock path.
+
+## Opt-in low-CPU and power tuning
+
+By default, host polling loops spin for lowest latency (`DS41_HOST_WFET=0`, `DS41_RING_RSAG_HELPER_SPIN_MS=50`, `DS41_DECODE_BLOCKING_SYNC=0`). On switchless `ring4` or thermally constrained clusters where lower host CPU utilization and power draw matter more than a small wake-up latency trade-off, add these opt-in variables to `DS41_ENV` (timing-only, `0-ULP` bit-identical output):
+
+```bash
+DS41_HOST_WFET=1 DS41_HOST_WFET_MASK=7 DS41_HOST_WFET_SPIN_NS=20000 DS41_HOST_WFET_NS=1000 DS41_RING_RSAG_HELPER_SPIN_MS=2
+```
+
+- `DS41_HOST_WFET=1` enables ARM64 `FEAT_WFxT` (`WFET`) hardware-timed waits in host polling loops (falls back to spinning automatically if `HWCAP2_WFXT` is absent). `DS41_HOST_WFET_MASK=7` covers the ring proxy / RSAG pool, worker control spin, and Engram draft-prefetch waits, entering `WFET` after `DS41_HOST_WFET_SPIN_NS=20000` (20&nbsp;µs) with a `DS41_HOST_WFET_NS=1000` (1&nbsp;µs) timeout quantum.
+- `DS41_RING_RSAG_HELPER_SPIN_MS=2` shortens the Direct-MR RSAG helper pool active-spin window from `50`&nbsp;ms to `2`&nbsp;ms before parking on its condition variable, independently of proxy `DS41_RING_IDLE_SPIN_MS`.
+- Optionally add `DS41_DECODE_BLOCKING_SYNC=1` to create targeted long decode and DSpark draft host completion events (`ev_fwd_out_`, `ev_auto_seed_out_`, `ev_decode_out_blocking_`) with `cudaEventBlockingSync` instead of busy-waiting. Keep it at `0` when targeting peak single-stream latency.
 
 ## Cable and address plan
 

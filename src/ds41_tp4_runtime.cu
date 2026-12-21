@@ -59,6 +59,7 @@
 #include "ds41_scratch_arena.hpp"
 #include "ds41_sharded_reads.cuh"
 #include "ds41_spec_fork_exact.hpp"
+#include "ds41_vision_roce_bcast.hpp"
 #include "ds41_wormhole_roce.cuh"
 #include "ds41_z2b_runtime_bridge.cuh"
 

@@ -262,6 +262,7 @@ env_default DS41_BATCH_INVARIANT_EXACT=1
 env_default DS41_CDFP16_RS=0
 env_default DS41_W2_DIRECT_MR_CDFP16=0
 env_default DS41_ENGRAM_CACHE_MIB=8192
+env_default DS41_SPEC_K=5
 env_default DS41_SPEC_MEM=0
 env_default DS41_KV_VMM=1
 env_default DS41_CONC_UNIFY=1
@@ -473,9 +474,40 @@ mode_summary() {
   else
     vis_str=" | vision=off"
   fi
-  printf 'ds41-fast v0.10.1 TP4 | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
+  printf 'ds41-fast v0.11.0 TP4 | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
     "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }
+
+warn_legacy_config() {
+  local lib_lc cuda_dir_lc
+  lib_lc="$(printf '%s' "$DS41_LIB" | tr '[:upper:]' '[:lower:]')"
+  cuda_dir_lc="$(printf '%s' "${DS41_CUDA_LIB_DIR:-}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$lib_lc" == *cuda130* || "$lib_lc" == *cu130* || "$cuda_dir_lc" == *cuda-13.0* || "$cuda_dir_lc" == *cuda130* ]]; then
+    echo "WARNING: CUDA 13.0 compatibility build/runtime detected (${DS41_LIB}). Prefill and decode are slower than CUDA 13.5 on GB10; upgrade to CUDA 13.5 and libds41_fast-v0.11.0-sm121a-cuda135.so for full speed." >&2
+  fi
+  local old_bins=() p base
+  for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
+    base="$(basename "$p")"
+    if [[ "$base" =~ (v0\.[6-9]|v0\.10|v0[6-9]0|v010[01]?) ]]; then
+      old_bins+=("$base")
+    fi
+  done
+  if (( ${#old_bins[@]} > 0 )); then
+    echo "WARNING: cluster.conf points to an older ds41-fast binary (${old_bins[*]}); update both ds41-serve and libds41_fast.so to v0.11.0 on all 4 nodes." >&2
+  fi
+  local disabled=() entry
+  for entry in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
+    case "$entry" in
+      DS41_SPEC_K=0|DS41_KV_VMM=0|DS41_CONC_UNIFY=0|DS41_PREFILL_SLICE_ADAPTIVE=0|DS41_C1_TREE_COST_V2=0|DS41_C1_DUAL_CONF_CUTOFF=0|DS41_C1_ADAPT_DEPTH=0|DS41_C1_PLD=0|DS41_LMHEAD_PDL=0|DS41_KV_BATCH_SNAPSHOT=0|DS41_GRAPH_NODE_PRIO=1)
+        disabled+=("$entry")
+        ;;
+    esac
+  done
+  if (( ${#disabled[@]} > 0 )); then
+    echo "WARNING: DS41_ENV overrides fast v0.11.0 default(s) (${disabled[*]}); remove legacy flags from old configs for full speed unless intentionally testing or rolling back." >&2
+  fi
+}
+warn_legacy_config
 
 # ---------------------------------------------------------------------------------------------------------
 # Dry-run preview

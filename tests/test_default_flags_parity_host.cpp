@@ -8,6 +8,7 @@
 // src/engine/.)
 
 #include "ds41_block_verify.hpp"
+#include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_decode.hpp"
 #include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_c1_routing_tree.hpp"
@@ -25,6 +26,8 @@
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_moe_tetris.hpp"
+#include "ds41_multislot_sync.hpp"
+#include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w1w3_tiled.cuh"
@@ -72,6 +75,10 @@ int main() {
         "DS41_LONGCTX_CERT_PRUNE",
         "DS41_ENGRAM_DRAFT_PREFETCH_FORKS",
         "DS41_PROFILED_BUDGET",
+        "DS41_CONC_UNIFY",
+        "DS41_KV_VMM",
+        "DS41_PREFILL_SLICE",
+        "DS41_PREFILL_SLICE_ADAPTIVE",
         "DS41_B18_BUDGET_C4",
         "DS41_B18_BUDGET_C8",
         "DS41_B18_CUTOFF_C4",
@@ -110,6 +117,17 @@ int main() {
         "DS41_C1_DUAL_CONF_MAX_TEMP",
         "DS41_C1_C2T_CALIB",
         "DS41_W4_PRUNE_STATS",
+        "DS41_C1_ADAPT_DEPTH",
+        "DS41_C1_ADAPT_MAX_K",
+        "DS41_C1_PLD",
+        "DS41_C1_PLD_STOCHASTIC",
+        "DS41_C1_PLD_MIN_MATCH",
+        "DS41_C1_PLD_MIN_TOKENS",
+        "DS41_C1_SPEC_STATS",
+        "DS41_LMHEAD_PDL",
+        "DS41_KV_BATCH_SNAPSHOT",
+        "DS41_DSPARK_PROLOGUE_COMMIT_FIX",
+        "DS41_MULTISLOT_SYNC_OPT",
     };
     for (const char* k : cleared) unsetenv(k);
 
@@ -124,8 +142,9 @@ int main() {
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
     assert(ds41::c1_pipe::enabled() == false);
     assert(ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE")) == true);
-    assert(ds41::c1::TreeCostV2Config::from_env().enabled == false);
-    assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() == 0ULL);
+    assert(ds41::c1::TreeCostV2Config::from_env().enabled == true);
+    assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() != 0ULL);
+    assert(ds41::c1::TreeCostV2Config::from_env().plant_id == false);
     assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 1);
     assert(ds41::routing::env_hurdle({}).emit_q24 ==
            ds41::top16_bayes::RenewalRate::from(90.f, 1000000).emit_q24);
@@ -174,7 +193,7 @@ int main() {
     assert(ds41::mhc_behind_ar::env_mhc_behind_ar() == true);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
     assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);
-    assert(ds41::mhc_behind_ar::env_graph_node_prio() == true);
+    assert(ds41::mhc_behind_ar::env_graph_node_prio() == false);
     assert(ds41::mhc_sharded::env_mhc_sharded() == true);
     // v0.7.9: L2 prefetch in all four decode wait windows (four-node A/B). v0.8.0: bit 16, post-arrival.
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 31u);
@@ -187,12 +206,28 @@ int main() {
     assert(ds41::p23b::env_wpr_no_stale_promo() == true);
     {
         const auto dcc = ds41::routing::DualConfCutoffConfig::from_env();
-        assert(dcc.enabled == false);
+        assert(dcc.enabled == true);
         assert(std::fabs(dcc.c_thresh - 0.20) < 1e-9);
         assert(std::fabs(dcc.p_thresh - 0.75) < 1e-9);
         assert(std::fabs(dcc.max_temp - 0.70) < 1e-9);
         assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == false);
         assert(ds41::routing::env_w4_prune_stats_enabled() == false);
+    }
+    // v0.11.0 promoted defaults: C1 adaptive depth/PLD, Target LM Head PDL, and A3 KV batch snapshot.
+    {
+        const auto c1a = ds41::c1::C1AdaptConfig::from_env();
+        assert(c1a.adapt_depth == true);
+        assert(c1a.adapt_max_k == 7);
+        assert(c1a.pld_enabled == true);
+        assert(c1a.pld_stochastic == true);
+        assert(c1a.pld_min_match == 6);
+        assert(c1a.pld_min_tokens == 3);
+        assert(c1a.spec_stats == false);
+        assert(c1a.digest_u64() != 0ULL);
+        assert(ds41::pdl_epilogue::env_lmhead_pdl_enabled() == true);
+        assert(ds41::multislot_sync::env_kv_batch_snapshot() == true);
+        assert(ds41::multislot_sync::env_dspark_prologue_commit_fix() == false);
+        assert(ds41::multislot_sync::env_multislot_sync_opt() == false);
     }
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
@@ -227,10 +262,12 @@ int main() {
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreOnly);
     setenv("DS41_MHC_SIDE_STREAM", "on", 1);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kOff);
+    setenv("DS41_GRAPH_NODE_PRIO", "1", 1);
+    assert(ds41::mhc_behind_ar::env_graph_node_prio() == true);
     setenv("DS41_GRAPH_NODE_PRIO", "0", 1);
     assert(ds41::mhc_behind_ar::env_graph_node_prio() == false);
     setenv("DS41_GRAPH_NODE_PRIO", "", 1);
-    assert(ds41::mhc_behind_ar::env_graph_node_prio() == true);
+    assert(ds41::mhc_behind_ar::env_graph_node_prio() == false);
     setenv("DS41_MHC_SHARDED", "0", 1);
     assert(ds41::mhc_sharded::env_mhc_sharded() == false);
     setenv("DS41_MHC_SHARDED", "2", 1);
@@ -253,6 +290,12 @@ int main() {
     assert(ds41::p23b::env_wpr_no_stale_promo() == false);
     setenv("DS41_WPR_NO_STALE_PROMO", "", 1);
     assert(ds41::p23b::env_wpr_no_stale_promo() == true);
+    setenv("DS41_C1_TREE_COST_V2", "0", 1);
+    assert(ds41::c1::TreeCostV2Config::from_env().enabled == false);
+    assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() == 0ULL);
+    unsetenv("DS41_C1_TREE_COST_V2");
+    setenv("DS41_C1_DUAL_CONF_CUTOFF", "0", 1);
+    assert(ds41::routing::DualConfCutoffConfig::from_env().enabled == false);
     setenv("DS41_C1_DUAL_CONF_CUTOFF", "1", 1);
     setenv("DS41_C1_DUAL_CONF_MAX_TEMP", "0", 1);
     {
@@ -272,6 +315,26 @@ int main() {
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("2") == false);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("-1") == false);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("1junk") == false);
+    // v0.11.0 explicit =0 rollback overrides:
+    setenv("DS41_C1_ADAPT_DEPTH", "0", 1);
+    setenv("DS41_C1_PLD", "0", 1);
+    setenv("DS41_C1_PLD_STOCHASTIC", "0", 1);
+    setenv("DS41_LMHEAD_PDL", "0", 1);
+    setenv("DS41_KV_BATCH_SNAPSHOT", "0", 1);
+    {
+        const auto c1a_off = ds41::c1::C1AdaptConfig::from_env();
+        assert(c1a_off.adapt_depth == false);
+        assert(c1a_off.pld_enabled == false);
+        assert(c1a_off.pld_stochastic == false);
+        assert(c1a_off.digest_u64() == 0ULL);
+        assert(ds41::pdl_epilogue::env_lmhead_pdl_enabled() == false);
+        assert(ds41::multislot_sync::env_kv_batch_snapshot() == false);
+    }
+    unsetenv("DS41_C1_ADAPT_DEPTH");
+    unsetenv("DS41_C1_PLD");
+    unsetenv("DS41_C1_PLD_STOCHASTIC");
+    unsetenv("DS41_LMHEAD_PDL");
+    unsetenv("DS41_KV_BATCH_SNAPSHOT");
 
     std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults and overrides verified)\n");
     return 0;

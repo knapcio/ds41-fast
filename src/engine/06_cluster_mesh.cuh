@@ -364,6 +364,7 @@ public:
                     pcfg.idle_spin_ns = static_cast<uint64_t>(ms) * 1000000ull;
                 }
             }
+            pcfg.rsag_helper_spin_ns = ds41::comm::parse_rsag_helper_spin_ns_env();
             pcfg.enable_direct_mr = true;
             if (!ring_proxy_.start(ring_alloc_.control_host(), sparknet_.ring_mesh(), pcfg) ||
                 !ring_proxy_.direct_mr_active()) {
@@ -604,6 +605,7 @@ public:
                         pcfg.idle_spin_ns = static_cast<uint64_t>(ms) * 1000000ull;
                     }
                 }
+                pcfg.rsag_helper_spin_ns = ds41::comm::parse_rsag_helper_spin_ns_env();
                 pcfg.enable_direct_mr = direct_mr_bound;
                 if (ring_proxy_.start(ring_alloc_.control_host(), &ring_mesh_, pcfg)) {
                     ring_slot_max_elems_ = std::min(kRingSlotTxBytes, kRingSlotRxBytes) / sizeof(float);
@@ -1208,6 +1210,8 @@ public:
         hooks.sp_w2_overlap_enabled     = sp_w2_overlap_enabled_;
         hooks.ring_decode_ag_enabled    = ring_direct_active() && ring_decode_ag_enabled_;
         hooks.dspark_ring_graph_enabled = ring_direct_active() && dspark_ring_graph_enabled_;
+        hooks.cluster_active            = is_active();
+        hooks.vision_roce_bcast_enabled = vision_roce_bcast_active();
         hooks.poison_ring               = [this]() { this->mark_poisoned(); };
         hooks.abort_transport           = [this]() noexcept { this->abort_after_vision_fault(); };
         if (world_size_ == 4) {

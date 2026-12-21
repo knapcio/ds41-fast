@@ -545,15 +545,15 @@ int main() {
         ++g_tests_run;
     }
 
-    // 18. Opt-in Target LM Head PDL StartupAgreement folding, strict flag parser & DecodeGraphKey
+    // 18. Default-ON Target LM Head PDL StartupAgreement folding, strict flag parser & DecodeGraphKey
     {
-        CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag(nullptr));
-        CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag(""));
+        CHECK(ds41::pdl_epilogue::parse_lmhead_pdl_flag(nullptr));
+        CHECK(ds41::pdl_epilogue::parse_lmhead_pdl_flag(""));
+        CHECK(ds41::pdl_epilogue::parse_lmhead_pdl_flag("1"));
         CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag("0"));
         CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag("2"));
         CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag("10"));
         CHECK(!ds41::pdl_epilogue::parse_lmhead_pdl_flag("true"));
-        CHECK(ds41::pdl_epilogue::parse_lmhead_pdl_flag("1"));
 
         constexpr uint64_t base_d = 0x123456789ABCDEF0ULL;
         CHECK(ds41::pdl_epilogue::fold_lmhead_pdl_startup_agreement(base_d, false) == base_d);
@@ -565,6 +565,16 @@ int main() {
         CHECK(ds41::verify_cluster_agreement(c.data(), 4, &err));
         c[3].binary_digest_u64 = base_d;
         assert_fails_with(c, "rank 3", "binary_digest_u64");
+
+        // C=1 adaptive depth + PLD startup agreement folding: 0ULL leaves base untouched, non-zero fails closed.
+        CHECK(ds41::fold_c1_adapt_startup_agreement(base_d, 0ULL) == base_d);
+        const uint64_t c1_on = ds41::fold_c1_adapt_startup_agreement(base_d, 0x4331414450543031ULL);
+        CHECK(c1_on != base_d);
+        auto c_c1 = make_cluster(true);
+        for (auto& r : c_c1) r.binary_digest_u64 = c1_on;
+        CHECK(ds41::verify_cluster_agreement(c_c1.data(), 4, &err));
+        c_c1[1].binary_digest_u64 = base_d;
+        assert_fails_with(c_c1, "rank 1", "binary_digest_u64");
 
         // DecodeGraphKey distinguishes LM-head PDL bit (0x40 in short_idx_skip) on Full/SegC, shares SegA/SegB
         ds41::runtime::DecodeGraphKey g0{}, g1{};

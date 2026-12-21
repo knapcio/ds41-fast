@@ -227,13 +227,28 @@ void test_dual_conf_cutoff_env_prevalidation_and_temp_gate() {
     unsetenv("DS41_C1_DUAL_CONF_P");
     unsetenv("DS41_C1_DUAL_CONF_MAX_TEMP");
     unsetenv("DS41_W4_PRUNE_STATS");
+    unsetenv("DS41_C1_C2T_CALIB");
     {
         const auto cfg = DualConfCutoffConfig::from_env();
-        CHECK(!cfg.enabled, "DS41_C1_DUAL_CONF_CUTOFF must default OFF");
+        CHECK(cfg.enabled, "DS41_C1_DUAL_CONF_CUTOFF defaults ON since v0.11.0");
         CHECK(bit_eq(cfg.c_thresh, 0.20), "default c_thresh=0.20");
         CHECK(bit_eq(cfg.p_thresh, 0.75), "default p_thresh=0.75");
         CHECK(bit_eq(cfg.max_temp, 0.70), "default max_temp=0.70");
-        CHECK(!env_w4_prune_stats_enabled(), "DS41_W4_PRUNE_STATS must default OFF");
+        CHECK(!env_w4_prune_stats_enabled(), "DS41_W4_PRUNE_STATS must stay default OFF");
+        CHECK(!C2TCalibratorConfig::from_env().enabled, "DS41_C1_C2T_CALIB must stay default OFF");
+    }
+    // Explicit rollback and parser edge cases (preserve aliases, conservative fallback on malformed)
+    setenv("DS41_C1_DUAL_CONF_CUTOFF", "0", 1);
+    CHECK(!DualConfCutoffConfig::from_env().enabled, "DS41_C1_DUAL_CONF_CUTOFF=0 disables");
+    setenv("DS41_C1_DUAL_CONF_CUTOFF", "", 1);
+    CHECK(DualConfCutoffConfig::from_env().enabled, "DS41_C1_DUAL_CONF_CUTOFF='' uses default ON");
+    for (const char* on_v : {"1", "true", "yes", "on"}) {
+        setenv("DS41_C1_DUAL_CONF_CUTOFF", on_v, 1);
+        CHECK(DualConfCutoffConfig::from_env().enabled, "valid alias enables DualConfCutoff");
+    }
+    for (const char* off_v : {"0", "false", "no", "off", "2", "bad"}) {
+        setenv("DS41_C1_DUAL_CONF_CUTOFF", off_v, 1);
+        CHECK(!DualConfCutoffConfig::from_env().enabled, "0/malformed disables DualConfCutoff");
     }
 
     // Valid overrides including MAX_TEMP and W4_PRUNE_STATS
@@ -382,7 +397,7 @@ void test_dual_conf_cutoff_env_prevalidation_and_temp_gate() {
 
     // Flag independence
     unsetenv("DS41_WPR_NO_STALE_PROMO");
-    unsetenv("DS41_C1_DUAL_CONF_CUTOFF");
+    setenv("DS41_C1_DUAL_CONF_CUTOFF", "0", 1);
     setenv("DS41_WPR_NO_STALE_PROMO", "1", 1);
     CHECK(ds41::p23b::env_wpr_no_stale_promo() && !DualConfCutoffConfig::from_env().enabled,
           "Flag 1 independent of Flag 2");

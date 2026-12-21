@@ -453,6 +453,66 @@ static void test_zero_heap_allocations_on_hot_tx_path() {
     }
 }
 
+static void test_vmm_env_defaults_and_rollback() {
+    const char* keys[] = {
+        "DS41_KV_VMM",
+        "DS41_KV_VMM_SLAB_PAGES",
+        "DS41_KV_VMM_INIT_SLABS",
+        "DS41_KV_VMM_MIN_SLABS",
+        "DS41_KV_VMM_HEADROOM_SLABS",
+        "DS41_KV_VMM_SHRINK_HYSTERESIS",
+        "DS41_KV_VMM_SHRINK_COOLDOWN_MS",
+        "DS41_KV_VMM_PRESSURE_MARGIN_MIB",
+        "DS41_KV_VMM_ENGRAM_RESERVE_MIB",
+    };
+    for (const char* k : keys) ::unsetenv(k);
+
+    // Unset -> promoted default ON with non-zero startup digest and preserved memory floors.
+    {
+        const Config c = Config::from_env();
+        REQ_CHECK(c.enabled);
+        REQ_CHECK(c.slab_pages == kDefaultSlabPages);
+        REQ_CHECK(c.init_slabs == kDefaultInitSlabs);
+        REQ_CHECK(c.min_slabs == kDefaultMinSlabs);
+        REQ_CHECK(c.pressure_margin_mib == kDefaultPressureMarginMiB);
+        REQ_CHECK(c.engram_reserve_mib == kDefaultEngramReserveMiB);
+        REQ_CHECK(startup_proto_tag(c) != 0ULL);
+    }
+    // Empty string -> promoted default ON
+    ::setenv("DS41_KV_VMM", "", 1);
+    REQ_CHECK(Config::from_env().enabled);
+    // Explicit "1" -> ON
+    ::setenv("DS41_KV_VMM", "1", 1);
+    REQ_CHECK(Config::from_env().enabled);
+    // Explicit "0" rollback -> OFF and exact 0ULL startup tag
+    ::setenv("DS41_KV_VMM", "0", 1);
+    {
+        const Config c = Config::from_env();
+        REQ_CHECK(!c.enabled);
+        REQ_CHECK(startup_proto_tag(c) == 0ULL);
+    }
+    // Malformed values -> conservative fallback OFF and exact 0ULL startup tag
+    for (const char* bad : {"2", "-1", "true", "01", "1 ", "abc"}) {
+        ::setenv("DS41_KV_VMM", bad, 1);
+        const Config c = Config::from_env();
+        REQ_CHECK(!c.enabled);
+        REQ_CHECK(startup_proto_tag(c) == 0ULL);
+    }
+    // Unsupported-driver fail-closed path: map failure during boot init rejects cleanly with 0 mapped bytes
+    {
+        const size_t pbytes[2] = {18432u, 4352u};
+        ElasticKvVmm st;
+        REQ_CHECK(st.init(8192, 2048, 2u << 20, 2, pbytes));
+        FakeVmmBackend be;
+        be.init_from(st);
+        be.fail_map_fatal_clean_after = 0; // immediate driver capability/context failure
+        REQ_CHECK(st.map_slabs({0, 1}, be) == MapResult::kFatal);
+        REQ_CHECK(st.mapped_slabs() == 0);
+        REQ_CHECK(st.physical_mapped_bytes() == 0u);
+    }
+    for (const char* k : keys) ::unsetenv(k);
+}
+
 static void test_meminfo_engram_floor_and_startup_digest() {
     uint64_t mib = 0ULL;
     const char* s1 = "MemTotal: 1024 kB\nMemAvailable:   16384000 kB\n";
@@ -1608,6 +1668,7 @@ int main() {
     test_granule_refcounts_and_interior_unmap();
     test_driver_fault_injection_and_quarantine();
     test_zero_heap_allocations_on_hot_tx_path();
+    test_vmm_env_defaults_and_rollback();
     test_meminfo_engram_floor_and_startup_digest();
     test_four_rank_protocol_real_threads_and_faults();
     test_shrink_policy_pressure_and_active_reserve();
