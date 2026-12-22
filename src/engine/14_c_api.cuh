@@ -1037,7 +1037,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     if (cu_tag != 0ULL && cfg->rank == 0u) {
                         std::fprintf(stderr,
                                      "[ds41_conc_unify] rank=0 ACTIVE (unify=%d, cert_max_m=%d, cert_wide_fused=%d, "
-                                     "k0_min_slots=%d, c16_blk=%d, pb=%d[C<=%d,M<=%d], m3_m16=%d, tag=0x%llx)\n",
+                                     "k0_min_slots=%d, c16_blk=%d, pb=%d[C<=%d,M<=%d], m3_m16=%d, c8_adapt_blk=%d, "
+                                     "c2_adapt_k7=%d, tag=0x%llx)\n",
                                      eff_cu.conc_unify ? 1 : 0,
                                      eff_cu.cert_int8_max_m,
                                      eff_cu.cert_int8_wide_fused ? 1 : 0,
@@ -1047,6 +1048,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                                      eff_cu.profiled_budget_max_c,
                                      eff_cu.profiled_budget_max_m,
                                      eff_cu.dspark_m3_allow_m16 ? 1 : 0,
+                                     eff_cu.dspark_c8_adapt_blk ? 1 : 0,
+                                     eff_cu.dspark_c2_adapt_k7 ? 1 : 0,
                                      static_cast<unsigned long long>(cu_tag));
                     }
                 }
