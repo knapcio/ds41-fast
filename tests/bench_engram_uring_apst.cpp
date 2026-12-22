@@ -11,9 +11,10 @@
 //      - QD=12 x 16 KiB (C1 Engram lookup: 6 draft tokens x layers 1 & 14)
 //      - QD=48 x 16 KiB (C16 Engram lookup)
 //    + MDTS (128 KiB) auto-split verification on 512 KiB read (4 x 128 KiB SQEs).
-// 2. Controlled idle-gap APST probe (0 ms, 5 ms, 25 ms, 120 ms idle sleep
-//    before QD=12 x 16 KiB READ_FIXED):
-//      WITHOUT keepalive vs WITH EngramApstKeepalive (interval_ms = 7).
+// 2. Controlled idle-gap APST probe (0 ms to 2 s idle sleep before QD=12 x 16 KiB READ_FIXED):
+//      no keepalive, EngramApstKeepalive on page 0 (interval_ms = 7), and the same keepalive on a
+//      different page every tick (DS41_ENGRAM_KEEPALIVE_ROTATE). If the page 0 arm is slower than the
+//      rotating one after a long gap, the drive answered the keepalive from its cache.
 //
 // Build on spark-01 (ZERO liburing-dev dependency):
 //   g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iinclude tests/bench_engram_uring_apst.cpp -o build/bench_engram_uring_apst
@@ -289,9 +290,9 @@ int main(int argc, char** argv) {
                 c16_pread.mean_us / std::max(1e-6, c16_fixed.mean_us));
 
     // ------------------------------------------------------------------------
-    // 3. Controlled Idle-Gap APST Probe: WITHOUT keepalive vs WITH bg-APST=7ms
+    // 3. Controlled Idle-Gap APST Probe: no keepalive, page 0 every 7 ms, another page every 7 ms
     // ------------------------------------------------------------------------
-    const int idle_gaps_ms[] = {0, 5, 25, 120};
+    const int idle_gaps_ms[] = {0, 5, 25, 120, 500, 2000};
     constexpr int kProbeReps = 15;
 
     auto run_apst_probe = [&](const char* phase_label, std::vector<BenchStats>& out_stats) {
@@ -343,39 +344,40 @@ int main(int argc, char** argv) {
     };
 
     std::vector<BenchStats> without_ka;
-    std::vector<BenchStats> with_ka;
+    std::vector<BenchStats> with_ka[2]; // page 0, rotating
+    uint64_t ka_errs = 0u;
 
     run_apst_probe("WITHOUT keepalive", without_ka);
 
-    EngramApstKeepalive keepalive;
-    if (!keepalive.start(path, kDefaultApstIntervalMs, false)) {
-        std::fprintf(stderr, "ERROR: Failed to start EngramApstKeepalive(7ms) with O_DIRECT\n");
-        return 1;
+    for (int rotate = 0; rotate < 2; ++rotate) {
+        EngramApstKeepalive keepalive;
+        if (!keepalive.start(path, kDefaultApstIntervalMs, false, -1, rotate != 0, /*record=*/true)) {
+            std::fprintf(stderr, "ERROR: Failed to start EngramApstKeepalive(7ms) with O_DIRECT\n");
+            return 1;
+        }
+        // Allow 2 ticks to confirm PS0 lock before probing
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        run_apst_probe(rotate ? "keepalive every 7 ms, ROTATING page" : "keepalive every 7 ms, page 0",
+                       with_ka[rotate]);
+        const auto     window  = keepalive.clock().take(now_ns());
+        const uint64_t stop_t0 = now_ns();
+        keepalive.stop();
+        ka_errs += keepalive.read_errors();
+        std::printf("  keepalive: ticks=%llu errors=%llu worst_late=%.0f us slowest_read=%.0f us stop=%.3f ms\n\n",
+                    static_cast<unsigned long long>(keepalive.ticks_completed()),
+                    static_cast<unsigned long long>(keepalive.read_errors()),
+                    static_cast<double>(window.late_ns) / 1000.0,
+                    static_cast<double>(window.read_ns) / 1000.0,
+                    static_cast<double>(now_ns() - stop_t0) / 1e6);
     }
-    // Allow 2 ticks to confirm PS0 lock before probing
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-    run_apst_probe("WITH bg-APST=7ms keepalive", with_ka);
-
-    const uint64_t ka_ticks = keepalive.ticks_completed();
-    const uint64_t ka_errs  = keepalive.read_errors();
-    const bool     ka_odir  = keepalive.is_o_direct();
-    const uint64_t stop_t0  = now_ns();
-    keepalive.stop();
-    const double ka_stop_ms = static_cast<double>(now_ns() - stop_t0) / 1e6;
-
-    std::printf("=== APST Keepalive Summary (interval=%dms, O_DIRECT=%s, ticks=%llu, errors=%llu, stop=%.3f ms) ===\n",
-                kDefaultApstIntervalMs,
-                ka_odir ? "YES" : "NO",
-                static_cast<unsigned long long>(ka_ticks),
-                static_cast<unsigned long long>(ka_errs),
-                ka_stop_ms);
-    std::printf("  %-10s | %13s | %13s | %10s\n", "idle_gap", "no-KA p50 us", "KA=7ms p50 us", "reduction");
-    std::printf("  ----------------------------------------------------------\n");
-    for (size_t i = 0; i < 4; ++i) {
-        const double ratio = without_ka[i].p50_us / std::max(1e-6, with_ka[i].p50_us);
-        std::printf("  %4d ms    | %13.1f | %13.1f | %9.2fx\n",
-                    idle_gaps_ms[i], without_ka[i].p50_us, with_ka[i].p50_us, ratio);
+    std::printf("=== APST Keepalive Summary (p50 / max us) ===\n");
+    std::printf("  %-10s | %19s | %19s | %19s\n", "idle_gap", "no keepalive", "page 0", "rotating");
+    std::printf("  -----------------------------------------------------------------------------\n");
+    for (size_t i = 0; i < without_ka.size(); ++i) {
+        std::printf("  %4d ms    | %8.1f / %8.1f | %8.1f / %8.1f | %8.1f / %8.1f\n", idle_gaps_ms[i],
+                    without_ka[i].p50_us, without_ka[i].max_us, with_ka[0][i].p50_us, with_ka[0][i].max_us,
+                    with_ka[1][i].p50_us, with_ka[1][i].max_us);
     }
 
     const ReaderStats final_st = reader.stats();

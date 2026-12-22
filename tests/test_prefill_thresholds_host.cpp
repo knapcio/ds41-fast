@@ -55,7 +55,7 @@ static std::vector<fs::path> sources() {
         const int n = std::atoi(e.path().filename().string().c_str());
         if ((n >= 4 && n <= 15) || (n >= 22 && n <= 29)) out.push_back(e.path());
     }
-    const std::regex inc("ds41_(prefill|prefix_resume|ced|csa2|engram_dedup|cyclic4|l2pf|lmhead_g16_rt).*\\.(cuh|hpp)");
+    const std::regex inc("ds41_(prefill|prefix_resume|ced|csa2|engram_dedup|cyclic4|l2pf|lmhead_g16_rt|decode_m192_fast).*\\.(cuh|hpp)");
     for (const auto& e : fs::directory_iterator("include"))
         if (std::regex_match(e.path().filename().string(), inc)) out.push_back(e.path());
     std::sort(out.begin(), out.end());
@@ -71,7 +71,7 @@ static std::map<std::string, int> scan() {
     // Row-count variables: whole chunk, half batch (Ma/Mb/mb.m) and sequence-parallel quarter (m_sp).
     const std::string var = "((?:mb[AB]?\\.)?(?:M|M_q|M_cur|cur_M|cur_M_q|M_mhc|M_mhc_q|M_sp|M_sp_stride|M_local|"
                             "Ma|Mb|Ma_sp|Mb_sp|m|m_sp|m_cur|m_total|ma|mb|rows|chunk_tokens|total_tokens|M_total|proj_m))";
-    const std::string rhs = "([0-9]{2,5}|(?:\\w+::)*k[A-Z]\\w*|(?:\\w+::)*env_\\w+\\(\\)|(?:\\w+[.])?\\w*(?:min|max)_(?:m|tokens)\\w*)";
+    const std::string rhs = "([0-9]{2,5}|(?:\\w+::)*k[A-Z]\\w*|(?:\\w+::)*env_\\w+\\(\\)|(?:\\w+::)*(?:\\w+[.])?\\w*(?:min|max)_(?:m|tokens)\\w*)";
     const std::regex a("(?:^|[^\\w.>])" + var + " *(<=|>=|<|>) *" + rhs);
     const std::regex b("(?:^|[^\\w.])([0-9]{2,5}) *(<=|<) *" + var + "\\b");
     const std::regex c("constexpr +(?:int|int32_t|size_t|uint32_t) +(k\\w*(?:M|Min\\w*|Max\\w*|Rows|Tokens|Chunk\\w*)) *= *([0-9]+)");

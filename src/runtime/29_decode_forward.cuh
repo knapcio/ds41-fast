@@ -348,10 +348,6 @@ l2pf_windows::Span Ds41Tp4Runtime::lm_head_first_span(int M, bool needs_all_logi
 
 bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) {
     g16rt::Pass p;
-    p.x          = d_x_norm_;
-    p.seeds      = d_sample_seeds_;
-    p.pos        = d_sample_pos_;
-    p.temps      = d_sample_temps_;
     p.head       = static_cast<const __nv_bfloat16*>(weights_->head_weight().data);
     p.planes     = weights_->lmhead_g16();
     p.x_norms    = d_cert_x_norms_;
@@ -360,24 +356,35 @@ bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) 
     p.n_surv     = d_cert_n_surv_;
     p.sms        = sm_count_;
     p.scan_warps = lmhead_g16_warps_;
-    p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_, M);
     p.wire       = d_g16_thresholds_;
     p.gathered   = d_g16_thresholds_ + lmhead_g16_max_rows_;
-    p.out_s      = d_arg_scores_;
-    p.out_id     = d_arg_ids_;
     p.stream     = stream_;
-    if (!exchange) return check_cuda(g16rt::launch(p, M, 1, nullptr), "g16 LM head", err_out);
-
-    bool ring_ok = true;
-    const cudaError_t st = g16rt::launch(p, M, 1, [&](const float* own, float* gathered, size_t bytes) {
-        ring_ok = comm_.allgather_decode_bytes(own, gathered, bytes, stream_);
-        return ring_ok;
-    });
-    if (!ring_ok) {
-        if (err_out) *err_out = "TP4 allgather_decode_bytes failed during g16 LM head threshold exchange";
-        return false;
+    // One part up to DS41_LMHEAD_G16_MAX_M rows. More only with DS41_DECODE_M192_FAST bit 64: the parts run
+    // one after another in the stream and share the scratch, and every rank exchanges once per part.
+    const int part = ds41::m192_fast::head_part_rows(M, lmhead_g16_max_rows_);
+    for (int m0 = 0; m0 < M; m0 += part) {
+        const int rows = std::min(part, M - m0);
+        p.x      = d_x_norm_ + static_cast<size_t>(m0) * kHiddenSize;
+        p.seeds  = d_sample_seeds_ + m0;
+        p.pos    = d_sample_pos_ + m0;
+        p.temps  = d_sample_temps_ + m0;
+        p.out_s  = d_arg_scores_ + m0;
+        p.out_id = d_arg_ids_ + m0;
+        p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_, rows);
+        bool ring_ok = true;
+        const cudaError_t st = exchange
+            ? g16rt::launch(p, rows, 1, [&](const float* own, float* gathered, size_t bytes) {
+                  ring_ok = comm_.allgather_decode_bytes(own, gathered, bytes, stream_);
+                  return ring_ok;
+              })
+            : g16rt::launch(p, rows, 1, nullptr);
+        if (!ring_ok) {
+            if (err_out) *err_out = "TP4 allgather_decode_bytes failed during g16 LM head threshold exchange";
+            return false;
+        }
+        if (!check_cuda(st, "g16 LM head", err_out)) return false;
     }
-    return check_cuda(st, "g16 LM head", err_out);
+    return true;
 }
 
 bool Ds41Tp4Runtime::run_decode_graph_body(
@@ -719,6 +726,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             rt->forward_is_prefill_ = prev;
         }
     } forward_prefill_scope_guard{this, gin.is_prefill};
+    if (engram_.stall_pass) engram_.stall_pass(slot_ids, M, gin.is_prefill);
     gin.M                     = M;
     gin.cuda_graph_enabled    = cuda_graph_enabled_;
     gin.world_size            = weights_->world_size();
