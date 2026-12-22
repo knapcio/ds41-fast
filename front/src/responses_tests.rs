@@ -227,6 +227,25 @@ fn stream_events_follow_the_spec_order_and_match_the_stored_object() {
 }
 
 #[test]
+fn chat_completions_report_the_same_reasoning_tokens() {
+    let st = new_store();
+    for (generated, finish) in [(CALLS, 1), ("Think.</think>Hi", 1), ("</think>Hi", 1), ("Never closed", 1), ("Cut off", 2)] {
+        let b = Backend::new(&[(generated, finish), (generated, finish)]);
+        let response = post(&b, &st, r#"{"input":"hi"}"#);
+        let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let raw = crate::handle_chat_completions(&b, tokenizer(), body, &|| false);
+        let chat = parse_json(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(b.prompt(0), b.prompt(1));
+        assert_eq!(num(&chat, &["usage", "completion_tokens"]), num(&response, &["usage", "output_tokens"]), "{generated}");
+        assert_eq!(
+            num(&chat, &["usage", "completion_tokens_details", "reasoning_tokens"]),
+            num(&response, &["usage", "output_tokens_details", "reasoning_tokens"]),
+            "{generated}"
+        );
+    }
+}
+
+#[test]
 fn tool_round_trip_by_id_equals_sending_everything_and_the_chat_prompt() {
     let b = Backend::new(&[(CALLS, 1), ("ok</think>Done.", 1), ("ok</think>Done.", 1), ("x", 1)]);
     let st = new_store();
