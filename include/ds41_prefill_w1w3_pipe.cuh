@@ -42,9 +42,10 @@ inline bool env_w1w3_pipe() noexcept {
 }
 
 // Takes the unsized P43A queue only. The queue's last slot holds the ticket,
-// so it must stay free. Without the K64 maps the caller keeps P24D.
-inline constexpr bool use_w1w3_pipe(int m, bool p43a, bool sized, bool maps, int cap, int num_sms) noexcept {
-    return p43a && !sized && maps && num_sms > 0 && cap > compute_max_work_items(m, 576);
+// so it must stay free. Without a configured kernel (ready) or the K64 maps of
+// the layer the caller keeps P24D.
+inline constexpr bool use_w1w3_pipe(int m, bool p43a, bool sized, bool ready, bool maps, int cap, int num_sms) noexcept {
+    return p43a && !sized && ready && maps && num_sms > 0 && cap > compute_max_work_items(m, 576);
 }
 
 } // namespace ds41::prefill_w1w3_p24d
@@ -186,9 +187,11 @@ void rt_prefill_moe_w1w3_pipe_kernel(
     __syncthreads();
 
     const int lane = tid & 31;
+    // Scout and loaders share warpgroup 3, and every warp of a warpgroup must
+    // execute the same setmaxnreg instruction. So it stays ahead of their split.
+    if (tid >= 384) detail::p24d_setmaxnreg_dec<kPipeProducerRegs>();
     if (tid >= 384 + 32 * kPipeLoaders) {
         // ------------------------------- scout -------------------------------
-        detail::p24d_setmaxnreg_dec<kPipeProducerRegs>();
         uint32_t runs = 0u;
         #pragma unroll 1
         for (uint32_t jn = 0;; ++jn) {
@@ -300,7 +303,6 @@ void rt_prefill_moe_w1w3_pipe_kernel(
     }
     if (tid >= 384) {
         // ------------------------------ loaders ------------------------------
-        detail::p24d_setmaxnreg_dec<kPipeProducerRegs>();
         const uint64_t ef = detail::p24d_evict_first_pol(), el = detail::p24d_evict_last_pol();
         const uint32_t first = static_cast<uint32_t>(tid - 384) >> 5;
         // Global K64 steps: next to issue and oldest not yet published.
@@ -529,9 +531,10 @@ void rt_prefill_moe_w1w3_pipe_kernel(
     }
 }
 
-inline void init_prefill_w1w3_pipe_kernel_attributes() noexcept {
+// The kernel may only be launched after this returned cudaSuccess.
+inline cudaError_t init_prefill_w1w3_pipe_kernel_attributes() noexcept {
     constexpr int bytes = static_cast<int>(sizeof(SmemW1W3Pipe));
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_pipe_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    return cudaFuncSetAttribute(rt_prefill_moe_w1w3_pipe_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
 }
 
 // Same queue, inputs and outputs as launch_prefill_moe_w1w3_p24d_4way with a

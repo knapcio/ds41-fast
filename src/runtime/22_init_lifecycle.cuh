@@ -1376,7 +1376,8 @@ bool Ds41Tp4Runtime::init(
                     fail_what = "prepare_c1_pdl_redasync_kernels";
                 }
             }
-            if (fail_err == cudaSuccess && c1_opts.redasync) {
+            // The same kernels serve 9..32 rows (redasync) and 33..64 rows (redasync64). A capture cannot prepare them.
+            if (fail_err == cudaSuccess && (c1_opts.redasync || c1_opts.redasync64)) {
                 fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_kernels();
                 if (fail_err != cudaSuccess) {
                     fail_what = "prepare_m32_redasync_kernels";
@@ -1582,7 +1583,19 @@ bool Ds41Tp4Runtime::init(
     ds41::prefill_tma::init_prefill_tma_kernel_attributes();
     ds41::prefill_moe_tma::init_prefill_moe_tma_kernel_attributes();
     ds41::prefill_w1w3_p24d::init_prefill_w1w3_p24d_kernel_attributes();
-    ds41::prefill_w1w3_p24d::init_prefill_w1w3_pipe_kernel_attributes();
+    w1w3_pipe_ready_ = false;
+    if (ds41::prefill_w1w3_p24d::env_w1w3_pipe()) {
+        const cudaError_t st = ds41::prefill_w1w3_p24d::init_prefill_w1w3_pipe_kernel_attributes();
+        w1w3_pipe_ready_ = st == cudaSuccess;
+        if (st == cudaErrorInvalidValue || st == cudaErrorInvalidConfiguration || st == cudaErrorNotSupported ||
+            st == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError(); // handled here: P24D takes over
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_W1W3_PIPE=1: not active, %s\n", weights_->rank(), cudaGetErrorString(st));
+        } else if (!check_cuda(st, "configure W1/W3 pipe kernel", err_out)) {
+            destroy();
+            return false;
+        }
+    }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_csa2_indexer_q4_tc_kernel,          cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);
     (void)cudaFuncSetAttribute(rt_moe_prefill_w1w3_a4_kernel<64>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);

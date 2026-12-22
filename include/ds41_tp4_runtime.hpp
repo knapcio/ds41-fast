@@ -3382,6 +3382,7 @@ private:
     bool           p32k_scratch_ready_      = false;
     bool           p32k_w2_smem_ready_      = false;
     int            p32k_inter_rank_         = 0;
+    bool           w1w3_pipe_ready_         = false; // DS41_PREFILL_W1W3_PIPE=1 and its kernel is configured (startup snapshot)
     int            p32k_shared_inter_max_   = 0;
     ds41::paired_32k::Paired32kDiag paired_32k_diag_{};
     uint8_t*       d_p32k_moe_ag_           = nullptr; // [max_m_pad4, 5376] Chunk 1 A2+B2 packed MoE AG

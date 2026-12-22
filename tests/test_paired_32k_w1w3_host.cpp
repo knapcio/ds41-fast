@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <set>
 #include <string>
@@ -317,17 +319,33 @@ void test_w1w3_pipe_gate() {
     constexpr int kCap = 4096 * 6; // p16a_work_cap_ at I_rank = 576
     for (int m : {24577, 32767, 32768}) {
         assert(use_p43a(m, 5120, 576, false, 1, -1));
-        assert(use_w1w3_pipe(m, true, false, true, kCap, 48));
+        assert(use_w1w3_pipe(m, true, false, true, true, kCap, 48));
         // The ticket needs a slot past the longest queue the scan can emit.
         const int longest = compute_max_work_items(m, 576);
-        assert(!use_w1w3_pipe(m, true, false, true, longest, 48));
-        assert(use_w1w3_pipe(m, true, false, true, longest + 1, 48));
+        assert(!use_w1w3_pipe(m, true, false, true, true, longest, 48));
+        assert(use_w1w3_pipe(m, true, false, true, true, longest + 1, 48));
     }
-    assert(!use_w1w3_pipe(32768, false, false, true, kCap, 48)); // not the P43A queue
-    assert(!use_w1w3_pipe(32768, true, true, true, kCap, 48));   // sized tail queues
-    assert(!use_w1w3_pipe(32768, true, false, false, kCap, 48)); // no K64 maps
-    assert(!use_w1w3_pipe(32768, true, false, true, kCap, 0));
+    assert(!use_w1w3_pipe(32768, false, false, true, true, kCap, 48)); // not the P43A queue
+    assert(!use_w1w3_pipe(32768, true, true, true, true, kCap, 48));   // sized tail queues
+    assert(!use_w1w3_pipe(32768, true, false, true, false, kCap, 48)); // no K64 maps
+    assert(!use_w1w3_pipe(32768, true, false, true, true, kCap, 0));
+    assert(!use_w1w3_pipe(32768, true, false, false, true, kCap, 48)); // kernel not configured
     std::printf("[PASS] test_w1w3_pipe_gate\n");
+}
+
+// All warps of a warpgroup must execute the same setmaxnreg instruction. The
+// scout and the loaders are one warpgroup, so there is one release, ahead of
+// the branch that separates them.
+void test_w1w3_pipe_setmaxnreg() {
+    std::ifstream in("include/ds41_prefill_w1w3_pipe.cuh");
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string dec = "p24d_setmaxnreg_dec<", scout = "if (tid >= 384 + 32 * kPipeLoaders) {";
+    const size_t at = src.find("if (tid >= 384) detail::" + dec), split = src.find(scout);
+    if (at == std::string::npos || split == std::string::npos || at > split || src.find(dec) != src.rfind(dec)) {
+        std::fprintf(stderr, "FAIL: scout and loaders need one common setmaxnreg.dec\n");
+        std::exit(1);
+    }
+    std::printf("[PASS] test_w1w3_pipe_setmaxnreg\n");
 }
 
 void test_engram_4way_bijection_and_validation() {
@@ -808,6 +826,7 @@ int main() {
     test_scratch_budget_and_ram_floor();
     test_ag_split4_resolution();
     test_w1w3_pipe_gate();
+    test_w1w3_pipe_setmaxnreg();
     test_engram_4way_bijection_and_validation();
     test_csr4_and_worklists();
     test_step_agreement_tag_p1_5();

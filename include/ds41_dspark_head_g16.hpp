@@ -17,8 +17,10 @@
 // What is exact. A refined logit has the bits of the stock INT8 head for that batch size (FP32 GEMV
 // order up to 8 rows, tensor-core order above). Every other logit is the 4-bit approximation. The
 // rollout also reads those: they enter the residual mass and can win after the Markov bias. So the
-// proposals equal the stock ones nearly always, not by construction. The target verifies every
-// proposal, so the output of the engine does not depend on this head.
+// proposals equal the stock ones nearly always, not by construction. With the default Shared-Gumbel
+// verification the output does not depend on them. Exact Token/Block verification accepts with
+// min(1, p/q), so there q decides which tokens a seed gives. Drafts that save their logits for it
+// (save_draft_logits) keep the INT8 head: see use_for_draft().
 // ============================================================================
 
 #include "ds41_lmhead_g16_rt.hpp"
@@ -51,6 +53,10 @@ inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_DSPA
 
 inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept {
     return rows >= 1 && rows <= kMaxRows && vocab_local == g16::kVocabLocal && hidden == g16::kHidden;
+}
+
+inline constexpr bool use_for_draft(int rows, int vocab_local, int hidden, bool save_draft_logits) noexcept {
+    return !save_draft_logits && can_launch(rows, vocab_local, hidden);
 }
 
 // Rows of X per CTA of the scan: 8, 16, or a multiple of 16.

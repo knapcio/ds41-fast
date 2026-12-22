@@ -156,7 +156,8 @@ struct Stack {
                            CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B), "P24D map");
         }
         tm = up(maps);
-        tm64 = ds41::prefill_moe_tma::build_w1w3_pipe_maps(h, kH, kI, owned);
+        const void* second = nullptr; // the W3 half, the same weights here
+        CHECK_CUDA(ds41::prefill_moe_tma::build_w1w3_pipe_maps(h, h, kH, kI, owned, tm64, second));
         CHECK_TRUE(tm64 != nullptr, "pipe maps");
         wp = up(h);
     }
@@ -231,7 +232,7 @@ struct World {
     }
     void launch(const Csr& c, bool pipe) {
         if (pipe) {
-            CHECK_TRUE(w::use_w1w3_pipe(c.m, true, false, true, kCap, 48), "pipe gate");
+            CHECK_TRUE(w::use_w1w3_pipe(c.m, true, false, true, true, kCap, 48), "pipe gate");
             CHECK_CUDA(w::launch_prefill_moe_w1w3_pipe(ag4, c.rows, rw, c.offs, c.act, items, jobs, kCap,
                 w1.wp, w3.wp, w1.sp, w1.op, w3.sp, w3.op, w1.tm64, w3.tm64, out, sc, 48, nullptr));
             return;
@@ -462,7 +463,7 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
     CHECK_TRUE(sms == 48, "this benchmark is for GB10 (48 SMs)");
     w::init_prefill_w1w3_p24d_kernel_attributes();
-    w::init_prefill_w1w3_pipe_kernel_attributes();
+    CHECK_CUDA(w::init_prefill_w1w3_pipe_kernel_attributes());
     double saved = 0;
     {
         World W;

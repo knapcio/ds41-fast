@@ -1319,8 +1319,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         const bool sized_32k = p24d::use_sized_queues(
             M_pair, I_rank, p16a_work_cap_, p24d::env_p24d_mtile_reuse(),
             ds41::p41h::request_encoder_sized(M_pair, false));
-        const bool pipe_32k = p24d::env_w1w3_pipe() && p24d::use_w1w3_pipe(
-            M_pair, p43a_32k, sized_32k, lw.experts.d_w1_pipe_tmaps && lw.experts.d_w3_pipe_tmaps,
+        const bool pipe_32k = p24d::use_w1w3_pipe(
+            M_pair, p43a_32k, sized_32k, w1w3_pipe_ready_, lw.experts.d_w1_pipe_tmaps && lw.experts.d_w3_pipe_tmaps,
             p16a_work_cap_, sm_count_);
         {
             int32_t* d_csr_blk_a1 = reinterpret_cast<int32_t*>(d_moe_out_band_);
