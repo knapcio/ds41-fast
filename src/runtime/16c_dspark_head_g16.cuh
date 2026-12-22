@@ -61,15 +61,16 @@ __device__ __forceinline__ void mma_chunk_wide(const Chunk& q, const uint32_t* x
 
 // More than 16 rows of X. As scan_groups: every warp streams its own tiles of 8 vocabulary rows with
 // two chunks in flight, one CTA fills an SM. X does not fit into shared memory, so all warps go through
-// its 1,024-column parts together. The products do not depend on MT.
+// its parts of 1,024 or 512 columns (wide_parts) together. The products do not depend on MT.
 template <int MT>
 __global__ __launch_bounds__(dg::kScanWarps * 32, 1) void g16d_scan_wide_kernel(
     const uint4* __restrict__ X, const uint8_t* __restrict__ coarse, float* __restrict__ Y, int M
 ) {
-    constexpr int TILES = MT / 16, PARTS = dg::kWideParts, CHUNKS = g16::kSupers / PARTS, DEPTH = 2;
+    constexpr int TILES = MT / 16, PARTS = dg::wide_parts(MT), CHUNKS = g16::kSupers / PARTS, DEPTH = 2;
     constexpr int PER_ROW = kXRow / PARTS, GROUPS = V / g16::kTileRows;
     constexpr int BURST = TILES > 4 ? 2 : 4; // loads of X in flight per thread; 4 would spill at 80 and 96 rows
-    static_assert(MT % 16 == 0 && CHUNKS % DEPTH == 0);
+    static_assert(MT % 16 == 0 && g16::kSupers % PARTS == 0 && CHUNKS % DEPTH == 0);
+    static_assert(dg::scan_smem(MT) == static_cast<size_t>(CHUNKS) * 16 * TILES * 32 * 16 && dg::scan_smem(MT) <= dg::kMaxSmem);
     extern __shared__ __align__(16) uint32_t xf[]; // [CHUNKS * 16 steps][TILES][32 lanes][4]
     const int tid = threadIdx.x, lane = tid & 31, c = lane >> 2, t = lane & 3, threads = blockDim.x;
     const int stride = dg::kScanWarps * gridDim.x;
@@ -150,6 +151,7 @@ struct SelectSmem {
     float hi[16], lo[16];
     int n, cut;
 };
+static_assert(sizeof(SelectSmem) <= 48 * 1024); // static: the limit without opt-in
 
 // One CTA per draft row. Writes cap ids, the chosen ones first (in no particular order), then -1.
 // Rows without a finite spread of scores and non-finite scores are left as the scan wrote them.
@@ -244,6 +246,7 @@ struct RefineSmem {
     uint32_t x[K / 2];     // the draft row, BF16 pairs
     int32_t id[8];
 };
+static_assert(sizeof(RefineSmem) <= 48 * 1024);
 
 // More than 8 draft rows. One CTA per draft row and 8 tokens. Warp 0 runs the k16 steps in ascending
 // order from zero with BF16 weights, like the stock tensor-core head, so the bits are the same. The

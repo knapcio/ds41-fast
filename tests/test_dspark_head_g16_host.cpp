@@ -33,9 +33,10 @@ void switch_and_sizes() {
         CHECK(dg::can_launch(m, g16::kVocabLocal, g16::kHidden));
         const int tile = dg::tile_rows(m), cap = dg::refine_cap(m);
         CHECK(tile >= m && (tile == 8 || tile % 16 == 0) && tile - m < 16);
-        CHECK(dg::scan_smem(tile) <= 227 * 1024);
-        // The scan must see every row of X: 16 rows and less in one piece, more in parts of 1,024 columns.
-        CHECK(tile <= 16 || dg::scan_smem(tile) * dg::kWideParts == static_cast<size_t>(tile) * g16::kHidden * 2);
+        CHECK(dg::scan_smem(tile) <= 96 * 1024 && dg::scan_smem(tile) <= dg::kMaxSmem); // GB10 allows 99 KiB per CTA
+        // The scan must see every row of X: 16 rows and less in one piece, more in parts of whole chunk pairs.
+        CHECK(tile <= 16 || g16::kSupers % (2 * dg::wide_parts(tile)) == 0);
+        CHECK(tile <= 16 || dg::scan_smem(tile) * dg::wide_parts(tile) == static_cast<size_t>(tile) * g16::kHidden * 2);
         CHECK(cap % 8 == 0 && cap >= 8 && cap <= dg::kMaxCap);
         CHECK(static_cast<size_t>(m) * cap * sizeof(int32_t) <= dg::kCandBytes);
         CHECK((m <= dg::kGemvRows) == (cap == dg::kCapSmall)); // the caps change with the arithmetic
@@ -44,23 +45,22 @@ void switch_and_sizes() {
 
 // Every BF16 pair of the draft rows lands where lane and k16 step of mma.m16n8k16 read it.
 void wide_layout() {
-    constexpr int kPerRow = g16::kHidden / 8 / dg::kWideParts; // uint4 of one row and part
     for (int tile = 32; tile <= dg::kMaxRows; tile += 16) {
-        const int tiles = tile / 16;
+        const int tiles = tile / 16, per_row = g16::kHidden / 8 / dg::wide_parts(tile); // uint4 of one row and part
         std::vector<int> smem(dg::scan_smem(tile) / 4, -1);
         for (int m = 0; m < tile; ++m)
-            for (int col = 0; col < kPerRow; ++col) // as load_x in g16d_scan_wide_kernel
+            for (int col = 0; col < per_row; ++col) // as load_x in g16d_scan_wide_kernel
                 for (int p = 0; p < 4; ++p) {
                     const int at = g16::xfrag_index(4, m & 15, (col >> 1) * tiles + (m >> 4), col & 1, 0) + 4 * p;
                     CHECK(at >= 0 && at < static_cast<int>(smem.size()) && smem[at] == -1);
-                    smem[at] = m * kPerRow * 4 + col * 4 + p;
+                    smem[at] = m * per_row * 4 + col * 4 + p;
                 }
-        for (int step = 0; step < kPerRow / 2; ++step)
+        for (int step = 0; step < per_row / 2; ++step)
             for (int k = 0; k < tiles; ++k)
                 for (int lane = 0; lane < 32; ++lane)
                     for (int reg = 0; reg < 4; ++reg) { // a0..a3 of the PTX ISA
                         const int row = 16 * k + (lane >> 2) + 8 * (reg & 1), pair = 8 * step + (lane & 3) + 4 * (reg >> 1);
-                        CHECK(smem[static_cast<size_t>((step * tiles + k) * 128 + lane * 4 + reg)] == row * kPerRow * 4 + pair);
+                        CHECK(smem[static_cast<size_t>((step * tiles + k) * 128 + lane * 4 + reg)] == row * per_row * 4 + pair);
                     }
     }
 }

@@ -38,11 +38,10 @@ inline constexpr int kCapWide    = 64;            // above
 inline constexpr int kMaxCap     = 256;           // capacity of the id buffer (benchmark sweeps)
 inline constexpr int kBins       = 2048;          // selection histogram
 inline constexpr int kGemvRows   = 8;             // the stock head changes its arithmetic above this
-inline constexpr int kWideParts  = 5;             // X of a wide scan is staged in parts of 1,024 columns
+inline constexpr size_t kMaxSmem = 99 * 1024;     // shared memory of one CTA on GB10 (sm_121a), static + dynamic
 inline constexpr int kScanWarps  = 16;
 static_assert(kCapSmall <= kMaxCap && kCapMid <= kMaxCap && kCapWide <= kMaxCap);
 static_assert(kCapSmall % 8 == 0 && kCapMid % 8 == 0 && kCapWide % 8 == 0, "one tensor-core CTA takes 8 tokens");
-static_assert(g16::kSupers % kWideParts == 0);
 
 // Only "1" turns it on.
 inline constexpr bool parse_enabled(const char* v) noexcept { return conc_unify::parse_strict_opt_in(v); }
@@ -54,11 +53,16 @@ inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept
 
 // Rows of X per CTA of the scan: 8, 16, or a multiple of 16.
 inline constexpr int tile_rows(int rows) noexcept { return rows <= 8 ? 8 : (rows + 15) / 16 * 16; }
+// Above 16 rows X does not fit into shared memory at once. It is staged in parts of 1,024 columns up to
+// 48 rows and of 512 columns above, so that a part never takes more than 96 KiB.
+inline constexpr int wide_parts(int tile) noexcept { return tile <= 48 ? 5 : 10; }
 inline constexpr size_t scan_smem(int tile) noexcept {
     constexpr size_t row = static_cast<size_t>(g16::kHidden) * 2; // BF16
-    return tile <= 16 ? row * 8 : row / kWideParts * static_cast<size_t>(tile);
+    return tile <= 16 ? row * 8 : row / static_cast<size_t>(wide_parts(tile)) * static_cast<size_t>(tile);
 }
-static_assert(scan_smem(16) == 80 * 1024 && scan_smem(32) == 64 * 1024 && scan_smem(96) == 192 * 1024);
+static_assert(scan_smem(8) == 80 * 1024 && scan_smem(16) == 80 * 1024 && scan_smem(32) == 64 * 1024 && scan_smem(48) == 96 * 1024);
+static_assert(scan_smem(64) == 64 * 1024 && scan_smem(80) == 80 * 1024 && scan_smem(96) == 96 * 1024 && scan_smem(96) <= kMaxSmem);
+static_assert(g16::kSupers % wide_parts(48) == 0 && g16::kSupers % wide_parts(96) == 0);
 
 inline constexpr int refine_cap(int rows) noexcept {
     return rows <= kGemvRows ? kCapSmall : (rows <= 16 ? kCapMid : kCapWide);
