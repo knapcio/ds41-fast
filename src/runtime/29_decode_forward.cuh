@@ -4108,7 +4108,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
               ds41::prefill_cqsp64::env_prefill_cqsp64_qtiled_mode() <= 0, "cqsp64_off");
     reject_if(!ds41::cyclic4_ced::env_inline_win_prev(), "inline_win_prev_off");
     reject_if(d_p16a_work_items_ == nullptr || d_p16a_num_work_ == nullptr ||
-              d_p32k_moe_ag_ == nullptr || d_h4_b_ == nullptr, "missing_device_scratch");
+              (d_p32k_moe_ag_ == nullptr && !p32k_ag_dmr_) || d_h4_b_ == nullptr, "missing_device_scratch");
     reject_if(M1 < pingpong_min_rows() || M2 < pingpong_min_rows(), "below_pingpong_min_rows");
 
     ds41::pingpong::ModeSelectionResult pp_sel1{};
@@ -4251,7 +4251,11 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         const uintptr_t ag_align =
             reinterpret_cast<uintptr_t>(d_pp_moe_ag_[0]) |
             reinterpret_cast<uintptr_t>(d_pp_moe_ag_[1]) |
-            reinterpret_cast<uintptr_t>(d_p32k_moe_ag_);
+            reinterpret_cast<uintptr_t>(p32k_ag_dmr_ ? comm_.prefill_ag_dmr_region : d_p32k_moe_ag_);
+        reject_if(p32k_ag_dmr_ && !ds41::prefill_ag_dmr::plan_layout(
+                      pp_sel1.split.a_tokens, pp_sel1.split.b_tokens, pp_sel2.split.a_tokens, pp_sel2.split.b_tokens,
+                      comm_.prefill_ag_dmr_region_bytes).valid,
+                  "ag_direct_mr_layout");
         for (int L = 0; L < kNumEncoderLayers && local_ok; ++L) {
             // P0-4: enc_cqsp64_index_group_ready(L) only accepts index source layers {2, 8, 14}!
             if (!weights_->has_layer(L) || !enc_cqsp64_layer_ready(L) ||
@@ -4341,7 +4345,8 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             paired_32k_unblocked_c1_, lq_layout_ok, c0_dmr_ok, c1_dmr_ok);
         const uint64_t w2_opt_tag =
             (paired_32k_unblocked_c1_ && disjoint_lq_ok ? 1ULL : 0ULL) |
-            (disjoint_lq_ok ? 4ULL : 0ULL);
+            (disjoint_lq_ok ? 4ULL : 0ULL) |
+            (p32k_ag_dmr_ ? 8ULL : 0ULL);
         extra_agree = ds41::paired_32k::fold_u64_fnv1a(extra_agree, w2_opt_tag);
         const uint64_t w2_tag1 = reuse1.agreement(pp_sel1.split.a_tokens, pp_sel1.split.b_tokens);
         const uint64_t w2_tag2 = reuse2.agreement(pp_sel2.split.a_tokens, pp_sel2.split.b_tokens);

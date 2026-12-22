@@ -68,6 +68,7 @@
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_swa_boundary.hpp"
 #include "ds41_prefill_paired_32k.hpp"
+#include "ds41_prefill_ag_direct_mr.hpp"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
 #include "ds41_rdma.hpp"
 #include "ds41_sampler.hpp"
@@ -1020,6 +1021,18 @@ struct Tp4CommHooks {
     std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream, uint32_t seq)> allgather_bytes;
     bool allgather_skips_inplace_self = false; // local packed quarter remains read-only during AG
 
+    // In-place MoE AllGather of the paired-32K range (DS41_PREFILL_AG_DIRECT_MR=1). The region is
+    // GPU-visible, registered with the NIC and has the same layout on all ranks; null = staged gather.
+    //   - allgather: own quarter at region + region_off + rank * quarter_bytes, fills the other three.
+    //     `buffer` is the microbatch (0..3). Completes on `stream`.
+    //   - wait_tx_credit: holds `stream` until the NIC no longer reads any of the four buffers.
+    //   - fault_flag: device word, non-zero after a transport fault. The buffers may then still change.
+    uint8_t*        prefill_ag_dmr_region       = nullptr;
+    size_t          prefill_ag_dmr_region_bytes = 0;
+    const uint32_t* prefill_ag_dmr_fault_flag   = nullptr;
+    std::function<bool(cudaStream_t stream)> prefill_ag_dmr_wait_tx_credit;
+    std::function<bool(int buffer, size_t region_off, size_t quarter_bytes, cudaStream_t stream)> prefill_ag_dmr_allgather;
+
     // Pass 14D: Sequence-Parallel Prefill 1-Hop Direct-MR All-to-All (`ALLTOALL_FP8_1HOP`, W=4):
     //   `d_in_4q` holds 4 contiguous destination quarters `[dst=0..3]` of `quarter_bytes` each;
     //   `d_out_4q` receives 4 contiguous source quarters `[src=0..3]` of `quarter_bytes` each.
@@ -1809,6 +1822,7 @@ public:
     bool prewarm_prefill_cluster_agreed(std::string* err_out = nullptr);
     bool init_paired_32k_cluster_agreed(std::string* err_out = nullptr, bool* fatal_out = nullptr);
     bool paired_32k_scratch_ready() const noexcept { return p32k_scratch_ready_; }
+    bool paired_32k_ag_direct_mr() const noexcept { return p32k_ag_dmr_; }
     bool forward_tokens_paired_32k(
         const int32_t* slot_ids,
         const int32_t* token_ids,
@@ -3312,6 +3326,7 @@ private:
     // 0 bytes allocated when flag is OFF or cluster boot vote declines.
     bool           p32k_scratch_ready_      = false;
     bool           p32k_w2_smem_ready_      = false;
+    bool           p32k_ag_dmr_             = false; // MoE AG buffers live in comm_.prefill_ag_dmr_region
     int            p32k_inter_rank_         = 0;
     int            p32k_shared_inter_max_   = 0;
     ds41::paired_32k::Paired32kDiag paired_32k_diag_{};

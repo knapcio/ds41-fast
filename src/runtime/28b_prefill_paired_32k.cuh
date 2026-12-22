@@ -32,6 +32,7 @@ void Ds41Tp4Runtime::release_paired_32k_scratch(bool preserve_gpu_bufs) noexcept
     freep(d_p32k_expert_a2_);
     freep(d_p32k_expert_b2_);
     p32k_scratch_ready_ = false;
+    p32k_ag_dmr_        = false;
 }
 
 namespace {
@@ -93,8 +94,15 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
         p32k_w2_smem_ready_ &&
         static_cast<bool>(comm_.allgather_host_small);
 
+    // DS41_PREFILL_AG_DIRECT_MR: all four gather buffers live in the registered ring slab, so the
+    // chunk-1 buffer is not allocated here. The hooks exist only after all ranks agreed on them.
+    const bool ag_dmr =
+        comm_.prefill_ag_dmr_region != nullptr && comm_.prefill_ag_dmr_fault_flag != nullptr &&
+        comm_.prefill_ag_dmr_region_bytes >= ds41::prefill_ag_dmr::kRegionBytes &&
+        static_cast<bool>(comm_.prefill_ag_dmr_allgather) &&
+        static_cast<bool>(comm_.prefill_ag_dmr_wait_tx_credit);
     const auto sb = ds41::paired_32k::compute_scratch_bytes(
-        cfg_.max_batch_tokens, p32k_inter_rank_, p32k_shared_inter_max_);
+        cfg_.max_batch_tokens, p32k_inter_rank_, p32k_shared_inter_max_, ag_dmr);
     // P1-2: Never fall back to local MemAvailable when cluster_min_host_mem_available_mib() returns 0!
     const uint64_t agreed_min_free = cluster_min_host_mem_available_mib();
     const bool budget_ok = shape_ok && sb.within_hard_cap() &&
@@ -126,7 +134,7 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
 
         // P1-1: Allocate ALL new + 2x replacement buffers into txn while keeping original 1x pointers intact.
         local_ok =
-            alloc_z(&txn.moe_ag, sb.moe_ag_bytes, "d_p32k_moe_ag") &&
+            (ag_dmr || alloc_z(&txn.moe_ag, sb.moe_ag_bytes, "d_p32k_moe_ag")) &&
             alloc_z(&txn.sh_fp8, max_m * i_sh, "d_p32k_shared_act_fp8") &&
             alloc_z(&txn.sh_sc, max_m * (i_sh / 32u), "d_p32k_shared_act_sc") &&
             alloc_z(&txn.pm_a, max_m_pad4 * kHcMult * sizeof(float), "d_p32k_pre_mix_a") &&
@@ -183,7 +191,8 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
         if (err_out) *err_out = "paired_32k declined: swappable MoE buffer aliases ScratchArena";
     }
 
-    const auto boot_vote = cluster_vote_ranks(local_ok, ds41::paired_32k::kBootAgreeTag);
+    const auto boot_vote = cluster_vote_ranks(
+        local_ok, ds41::prefill_ag_dmr::fold_startup_agreement(ds41::paired_32k::kBootAgreeTag, ag_dmr));
     if (!boot_vote.transport_ok) {
         txn.rollback();
         p32k_scratch_ready_ = false;
@@ -249,10 +258,11 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
         return false;
     }
     p32k_scratch_ready_ = true;
+    p32k_ag_dmr_        = ag_dmr;
 
     std::fprintf(stderr,
                  "[ds41_tp4] rank=%d DS41_PREFILL_PAIRED_32K_W1W3=1 READY "
-                 "(extra_dev=%.2f MiB, steady_total=%.2f MiB, boot_peak=%llu MiB, enc_sh=%d, agreed_min_free=%llu MiB, floor=%llu MiB, unblocked_c1=%d)\n",
+                 "(extra_dev=%.2f MiB, steady_total=%.2f MiB, boot_peak=%llu MiB, enc_sh=%d, agreed_min_free=%llu MiB, floor=%llu MiB, unblocked_c1=%d%s)\n",
                  weights_->rank(),
                  static_cast<double>(sb.total_device_bytes) / (1024.0 * 1024.0),
                  static_cast<double>(sb.total_with_host_bytes) / (1024.0 * 1024.0),
@@ -261,7 +271,7 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
                  static_cast<unsigned long long>(agreed_min_free),
                  static_cast<unsigned long long>(
                      std::max<uint64_t>(ds41::paired_32k::kHardMinFreeRamMiB, min_free_ram_mib_)),
-                 paired_32k_unblocked_c1_ ? 1 : 0);
+                 paired_32k_unblocked_c1_ ? 1 : 0, p32k_ag_dmr_ ? ", ag_direct_mr=1" : "");
     return true;
 }
 
@@ -322,6 +332,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
     const int sm_count = sm_count_;
     const size_t alt_q = (R == 0) ? 1u : 0u;
 
+    // DS41_PREFILL_AG_DIRECT_MR: the MoE gather buffers A1, B1, A2, B2 inside the ring slab. The step
+    // vote has already checked this layout on every rank.
+    const ds41::prefill_ag_dmr::Layout ag_dmr = p32k_ag_dmr_
+        ? ds41::prefill_ag_dmr::plan_layout(Ma1, Mb1, Ma2, Mb2, comm_.prefill_ag_dmr_region_bytes)
+        : ds41::prefill_ag_dmr::Layout{};
+    if (p32k_ag_dmr_ && !ag_dmr.valid) {
+        if (err_out) *err_out = "p32k in-place MoE gather: invalid layout";
+        return false;
+    }
+
     // X-ray markers (DS41_PROFILE_PREFILL / DS41_PP_PROFILE). At level 0 every guard is one host
     // branch: no event is created or recorded and the streams see the same work.
     using PpStage = ds41::pp_prof::Stage;
@@ -348,6 +368,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         g.w2_decoupled_chunks = int(c0_transport_plan.use_decoupled_tx) + int(c1_transport_plan.use_decoupled_tx);
         g.cqsp64_phys_cache   = env_cqsp64_phys_cache();
         g.wob_p2_mode         = env_prefill_wob_persist2cta_mode();
+        g.ag_direct_mr        = ag_dmr.valid;
     }
 
     auto dispatch_p24a_band = [](bool discard, bool fuse, bool fresh, auto launch) {
@@ -485,6 +506,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             v.ev_comm          = (idx == 0) ? p32k_ev_a2_comm_  : p32k_ev_b2_comm_;
             v.ev_w2_rs         = (idx == 0) ? p32k_ev_a2_w2_rs_ : p32k_ev_b2_w2_rs_;
         }
+
+        if (ag_dmr.valid) v.moe_ag_buf = comm_.prefill_ag_dmr_region + ag_dmr.offset[static_cast<size_t>(v.mb4)];
 
         // Ephemeral per-attention-phase scratch (disjoint across Chunk 0 -> Chunk 1 in stream order).
         v.mix         = d_hc_mixes_ + v.ro_global * 24u;
@@ -1135,6 +1158,23 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             PpScope sg_w(pp_prof, L, mb.idx == 0 ? PpStage::kWaitMoeAgA : PpStage::kWaitMoeAgB, stream_, mb.mb4);
             return check_cuda(cudaStreamWaitEvent(stream_, mb.ev_comm, 0), tag, err_out);
         };
+        // Gathers the packed MoE rows on comm_stream_ and records ev_comm.
+        auto run_moe_ag = [&](const PairedMbView& mb, const char* tag) -> bool {
+            PpScope sg_c(pp_prof, L, PpStage::kCommMoeAg, comm_stream_, mb.mb4);
+            const size_t moe_q = static_cast<size_t>(mb.m_sp_stride) * kPpMoeAgRowBytes;
+            if (ag_dmr.valid) {
+                if (!comm_.prefill_ag_dmr_allgather(
+                        mb.mb4, ag_dmr.offset[static_cast<size_t>(mb.mb4)], moe_q, comm_stream_)) {
+                    if (comm_.poison_ring) comm_.poison_ring();
+                    if (err_out) *err_out = "p32k in-place MoE gather failed";
+                    return false;
+                }
+            } else if (!run_sp_allgather_bytes(mb.moe_ag_buf + static_cast<size_t>(R) * moe_q,
+                                               mb.moe_ag_buf, moe_q, comm_stream_, err_out)) {
+                return false;
+            }
+            return check_cuda(cudaEventRecord(mb.ev_comm, comm_stream_), tag, err_out);
+        };
         auto run_shared_w1w3 = [&](const PairedMbView& mb, uint8_t* out_fp8, uint8_t* out_sc) {
             PpScope sg_sh13(pp_prof, L, PpStage::kSharedW1W3, stream_, mb.mb4);
             launch_shared_w1w3(
@@ -1226,27 +1266,22 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 if (!check_cuda(cudaEventRecord(mbB.ev_comm, comm_stream_), "p32k B kv done", err_out)) return false;
             }
 
+            // The packs below overwrite the four in-place gather buffers. All their readers on this
+            // GPU are behind us on stream_, but the NIC may still be sending the previous layer.
+            if (ag_dmr.valid && mbA.chunk_idx == 0 && !comm_.prefill_ag_dmr_wait_tx_credit(stream_)) {
+                if (comm_.poison_ring) comm_.poison_ring();
+                if (err_out) *err_out = "p32k in-place MoE gather: TX credit wait failed";
+                return false;
+            }
             if (!run_mb_cqsp64_attn_mhc_router_pack(mbA, L, dev_slots, dev_pos, p39e_r)) return false;
             if (!check_cuda(cudaEventRecord(mbA.ev_ready, stream_), "p32k A moe_ag ready", err_out) ||
                 !check_cuda(cudaStreamWaitEvent(comm_stream_, mbA.ev_ready, 0), "p32k comm wait A moe_ag", err_out)) return false;
-            {
-                PpScope sg_c(pp_prof, L, PpStage::kCommMoeAg, comm_stream_, mbA.mb4);
-                const size_t moe_q = static_cast<size_t>(mbA.m_sp_stride) * kPpMoeAgRowBytes;
-                if (!run_sp_allgather_bytes(mbA.moe_ag_buf + static_cast<size_t>(R) * moe_q,
-                                            mbA.moe_ag_buf, moe_q, comm_stream_, err_out) ||
-                    !check_cuda(cudaEventRecord(mbA.ev_comm, comm_stream_), "p32k A moe_ag done", err_out)) return false;
-            }
+            if (!run_moe_ag(mbA, "p32k A moe_ag done")) return false;
 
             if (!run_mb_cqsp64_attn_mhc_router_pack(mbB, L, dev_slots, dev_pos, p39e_r)) return false;
             if (!check_cuda(cudaEventRecord(mbB.ev_ready, stream_), "p32k B moe_ag ready", err_out) ||
                 !check_cuda(cudaStreamWaitEvent(comm_stream_, mbB.ev_ready, 0), "p32k comm wait B moe_ag", err_out)) return false;
-            {
-                PpScope sg_c(pp_prof, L, PpStage::kCommMoeAg, comm_stream_, mbB.mb4);
-                const size_t moe_q = static_cast<size_t>(mbB.m_sp_stride) * kPpMoeAgRowBytes;
-                if (!run_sp_allgather_bytes(mbB.moe_ag_buf + static_cast<size_t>(R) * moe_q,
-                                            mbB.moe_ag_buf, moe_q, comm_stream_, err_out) ||
-                    !check_cuda(cudaEventRecord(mbB.ev_comm, comm_stream_), "p32k B moe_ag done", err_out)) return false;
-            }
+            if (!run_moe_ag(mbB, "p32k B moe_ag done")) return false;
 
             // Overlapped on stream_ with B moe_ag: A shared_w1w3!
             if (!wait_moe_ag(mbA, "p32k wait A moe_ag")) return false;
@@ -1334,6 +1369,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 mbB2.moe_ag_buf, Mb2 * kTopK,
                 ds41::prefill_p21b::kMoeAgRowBytes, ds41::prefill_p21b::kMoeAgEidsOffset,
                 d_csr_blk_a1, d_csr_blk_b1, d_csr_blk_a2, d_csr_blk_b2);
+            if (ag_dmr.valid) {
+                rt_moe_pack_csr_drop_on_fault_kernel<<<kP16aCsrBlocks, 256, 0, stream_>>>(
+                    comm_.prefill_ag_dmr_fault_flag, d_csr_blk_a1, static_cast<int>(4u * blk_stride));
+            }
             if (!check_cuda(cudaGetLastError(), "p32k csr hist ab4", err_out)) return false;
             sg_hist.stop();
 

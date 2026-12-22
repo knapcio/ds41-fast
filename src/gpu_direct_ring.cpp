@@ -440,6 +440,13 @@ bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& c
         !safe_add_size(ctrl_bytes, all_slots, total_bytes)) {
         return false;
     }
+    // The gather region goes last, so the slot layout does not depend on it.
+    const size_t ag_region_off = total_bytes;
+    if (cfg.ag_region_bytes > 0u &&
+        (cfg.ag_region_bytes > SIZE_MAX - kGpuDirectRingPageAlign ||
+         !safe_add_size(total_bytes, align_up(cfg.ag_region_bytes, kGpuDirectRingPageAlign), total_bytes))) {
+        return false;
+    }
 
     if (!allocate_raw(total_bytes, cfg.gpu_device_id, cfg.host_numa_id,
                       cfg.prefer_cu_mem_host_numa, cfg.allow_cuda_mapped_fallback,
@@ -470,6 +477,13 @@ bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& c
     checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(rx_stride));
     checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(aux_stride));
     checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(total_bytes));
+    if (cfg.ag_region_bytes > 0u) {
+        checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(ag_region_off));
+        checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(cfg.ag_region_bytes));
+        ctrl_host_->ag_region       = base_host + ag_region_off;
+        ctrl_host_->dev_ag_region   = base_dev + ag_region_off;
+        ctrl_host_->ag_region_bytes = static_cast<uint64_t>(cfg.ag_region_bytes);
+    }
 
     ctrl_host_->gpu_seq_counter   = cfg.initial_seq;
     ctrl_host_->initial_seq       = cfg.initial_seq;
@@ -1446,7 +1460,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
     GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq,
     const size_t tx_offs[kGpuDirectRingPeers],
     const size_t nbytes_per_peer[kGpuDirectRingPeers],
-    bool dual
+    bool dual, bool in_place
 ) noexcept {
     // Pass 15 P1-1 Global 4-Rank Phase Isolation:
     //   Exact K4 1-factorization:
@@ -1465,7 +1479,16 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
     //      and wait for `rx_ok && tx_ok && peer_phase_ack_ok` before posting phase k+1!
     //   3. Guarantees mathematically 0% 2-to-1 / 3-to-1 CRS812 switch incast across ALL 4
     //      ranks and consecutive seqs, even under arbitrary pair skew!
+    //
+    // in_place: every rank uses the same slab layout and the payload goes to the offset it is
+    // read from, instead of the peer's RX slot.
     if (!wait_slot_sends_free(slot_idx)) return kRingStatusTransportFailed;
+
+    const auto peer_rx_off = [&](int pidx, size_t& off) noexcept {
+        if (!in_place) return direct_slab_offset(slot.rx_buf[pidx], off);
+        off = tx_offs[pidx];
+        return true;
+    };
 
     const bool ring4_sched = is_ring4_;
     const int prev_last_pidx = ring4_sched ? 1 : 2;
@@ -1560,7 +1583,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
             const int peer = nb_peers[ni];
             const int pidx = nb_pidx[ni];
             size_t rx_off = 0u, f0_off = 0u, f1_off = 0u;
-            if (!direct_slab_offset(slot.rx_buf[pidx], rx_off) ||
+            if (!peer_rx_off(pidx, rx_off) ||
                 !direct_slab_offset(&slot.peer_rx_flag[pidx][0].seq, f0_off) ||
                 !direct_slab_offset(&slot.peer_rx_flag[pidx][1].seq, f1_off)) {
                 slot_posting_complete_[slot_idx] = true;
@@ -1620,7 +1643,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
             }
             const int opp_pidx = ring_peer_index(cfg_.rank, opp_peer);
             size_t rx_off = 0u, f0_off = 0u, f1_off = 0u;
-            if (!direct_slab_offset(slot.rx_buf[opp_pidx], rx_off) ||
+            if (!peer_rx_off(opp_pidx, rx_off) ||
                 !direct_slab_offset(&slot.peer_rx_flag[opp_pidx][0].seq, f0_off) ||
                 !direct_slab_offset(&slot.peer_rx_flag[opp_pidx][1].seq, f1_off)) {
                 slot_posting_complete_[slot_idx] = true;
@@ -1690,7 +1713,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
         const int peer = cfg_.rank ^ (k + 1);
         const int pidx = ring_peer_index(cfg_.rank, peer);
         size_t rx_off = 0u, f0_off = 0u, f1_off = 0u;
-        if (!direct_slab_offset(slot.rx_buf[pidx], rx_off) ||
+        if (!peer_rx_off(pidx, rx_off) ||
             !direct_slab_offset(&slot.peer_rx_flag[pidx][0].seq, f0_off) ||
             !direct_slab_offset(&slot.peer_rx_flag[pidx][1].seq, f1_off)) {
             slot_posting_complete_[slot_idx] = true;
@@ -1771,17 +1794,17 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
 uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase(
     GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq,
     size_t tx_off_p0, size_t tx_off_p1, size_t tx_off_p2,
-    size_t nbytes, bool dual, bool inl
+    size_t nbytes, bool dual, bool inl, bool in_place
 ) noexcept {
     (void)inl;
     const size_t tx_offs[kGpuDirectRingPeers]{tx_off_p0, tx_off_p1, tx_off_p2};
     const size_t peer_bytes[kGpuDirectRingPeers]{nbytes, nbytes, nbytes};
-    return run_direct_pairwise_3phase_var(slot, slot_idx, seq, tx_offs, peer_bytes, dual);
+    return run_direct_pairwise_3phase_var(slot, slot_idx, seq, tx_offs, peer_bytes, dual, in_place);
 }
 
 uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
     GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq,
-    size_t tx_off, size_t chunk_bytes
+    size_t tx_off, size_t chunk_bytes, bool in_place
 ) noexcept {
     // Native 3-step 1-hop 400 Gb/s bidirectional ring AllGather for switchless tp4-ring:
     //   - Splits each rank's S bytes into H0=[0..half) (propagated CW at 200G dual-lane)
@@ -1791,6 +1814,8 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
     //   - Uses unused peer_wave_rx_flag[pidx][0][0..1] (H0) and [pidx][1][0..1] (H1) for
     //     strict per-lane RC ordering, then publishes slot.peer_rx_flag[pidx][0..1] = seq
     //     for the GPU (zero GPU kernel or slot-layout changes).
+    //   - in_place: tx_off is this rank's quarter of a 4-quarter buffer that has the same slab
+    //     offset on every rank. Origin r lands at, and is forwarded from, quarter r.
     if (!wait_slot_sends_free(slot_idx)) return kRingStatusTransportFailed;
 
     const bool check_prev_rx =
@@ -1880,11 +1905,18 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
     const size_t half = chunk_bytes / 2u;
     const size_t rem  = chunk_bytes - half;
 
+    // Where the bytes of `origin` live on `at_rank`.
+    const auto origin_rx_off = [&](int at_rank, int origin, size_t& off) noexcept {
+        if (!in_place) return direct_slab_offset(slot.rx_buf[ring_peer_index(at_rank, origin)], off);
+        off = tx_off - static_cast<size_t>(rank) * chunk_bytes + static_cast<size_t>(origin) * chunk_bytes;
+        return true;
+    };
+
     auto post_ring_hop = [&](int dst_peer, int origin_rank, size_t local_off,
                              size_t byte_off_in_rx, size_t nbytes, int wave_idx, bool count_round) noexcept -> bool {
         const int r_pidx = ring_peer_index(dst_peer, origin_rank);
         size_t rx_off = 0u, f0_off = 0u, f1_off = 0u;
-        if (!direct_slab_offset(slot.rx_buf[r_pidx], rx_off) ||
+        if (!origin_rx_off(dst_peer, origin_rank, rx_off) ||
             !direct_slab_offset(&slot.peer_wave_rx_flag[r_pidx][wave_idx][0].seq, f0_off) ||
             !direct_slab_offset(&slot.peer_wave_rx_flag[r_pidx][wave_idx][1].seq, f1_off)) {
             return false;
@@ -1917,7 +1949,7 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
                 ring_seq_reached(ring_host_load_acquire(&slot.peer_wave_rx_flag[lpidx][0][1].seq), seq)) {
                 if (cw_step < 2) {
                     size_t lrx_off = 0u;
-                    if (!direct_slab_offset(slot.rx_buf[lpidx], lrx_off) ||
+                    if (!origin_rx_off(rank, origin, lrx_off) ||
                         !post_ring_hop(cw_peer, origin, lrx_off, 0u, half, 0, /*count_round=*/true)) {
                         slot_posting_complete_[slot_idx] = true;
                         return kRingStatusTransportFailed;
@@ -1936,7 +1968,7 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
                 ring_seq_reached(ring_host_load_acquire(&slot.peer_wave_rx_flag[lpidx][1][1].seq), seq)) {
                 if (ccw_step < 2) {
                     size_t lrx_off = 0u;
-                    if (!direct_slab_offset(slot.rx_buf[lpidx], lrx_off) ||
+                    if (!origin_rx_off(rank, origin, lrx_off) ||
                         !post_ring_hop(ccw_peer, origin, lrx_off + half, half, rem, 1, /*count_round=*/false)) {
                         slot_posting_complete_[slot_idx] = true;
                         return kRingStatusTransportFailed;
@@ -2685,6 +2717,34 @@ uint32_t GpuDirectRingProxy::run_allgather_bytes_1hop(
     }
 
     const size_t chunk_bytes = static_cast<size_t>(slot.elem_count);
+    if ((slot.flags & kRingFlagAgInPlace) != 0u) {
+        // The four quarters are the consumer's own buffer inside the gather region. There is no
+        // staged fallback: anything that cannot go zero-copy is an error on every rank.
+        const uint64_t region = ctrl_->ag_region_bytes;
+        const uint64_t start  = static_cast<uint64_t>(slot.reserved0) * kRingAgDmrUnit;
+        if (!direct_mr_active_ || !ring_slot_uses_direct_peer_flags(ctrl_, &slot) ||
+            ctrl_->ag_region == nullptr || (chunk_bytes % kRingAgDmrUnit) != 0u ||
+            chunk_bytes > region / kGpuDirectRingWorldSize ||
+            start > region - kGpuDirectRingWorldSize * static_cast<uint64_t>(chunk_bytes)) {
+            return kRingStatusInvalidBounds;
+        }
+        const bool dual = use_dual_rail(chunk_bytes, slot.flags);
+        // On ring4 the single-rail schedule sends the opposite rank's data through a relay that
+        // copies via the peer's aux buffer. In-place gathers use the hop-by-hop schedule only.
+        if (is_ring4_ && !dual) return kRingStatusInvalidBounds;
+        size_t base_off = 0u;
+        if (!direct_slab_offset(ctrl_->ag_region + start, base_off)) return kRingStatusTransportFailed;
+        const size_t tx_off = base_off + static_cast<size_t>(cfg_.rank) * chunk_bytes;
+        // Always paced, also below pairwise_min_bytes. The phase tokens prove that the receiving
+        // rank has entered this sequence number, i.e. that its GPU is done with the old contents.
+        // The unpaced path has no such handshake.
+        const uint32_t st = is_ring4_
+            ? run_direct_ring4_allgather(slot, slot_idx, seq, tx_off, chunk_bytes, /*in_place=*/true)
+            : run_direct_pairwise_3phase(slot, slot_idx, seq, tx_off, tx_off, tx_off, chunk_bytes,
+                                         dual, use_inline_hint(chunk_bytes, slot.flags), /*in_place=*/true);
+        if (st == kRingStatusOk) direct_peer_flag_out = true;
+        return st;
+    }
     if (chunk_bytes > slot.tx_capacity_bytes || chunk_bytes > slot.rx_capacity_bytes) {
         return kRingStatusInvalidBounds;
     }

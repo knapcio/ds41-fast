@@ -85,6 +85,7 @@ struct GateTelemetry {
     int  w2_decoupled_chunks = 0;
     int  unblocked_c1_layers = 0;
     int  hoist_shared_layers = 0;
+    bool ag_direct_mr        = false; // DS41_PREFILL_AG_DIRECT_MR in use
 };
 
 class RangeProfiler {
@@ -202,9 +203,9 @@ public:
         if (paired) {
             std::fprintf(stderr,
                 "[ds41_pp_xray] paired_32k M1=%d (A1=%d B1=%d) M2=%d (A2=%d B2=%d) "
-                "w2_decoupled_chunks=%d unblocked_c1_layers=%d hoist_shared_layers=%d\n",
+                "w2_decoupled_chunks=%d unblocked_c1_layers=%d hoist_shared_layers=%d ag_direct_mr=%d\n",
                 g.M1, g.Ma, g.Mb, g.M - g.M1, g.Ma2, g.Mb2,
-                g.w2_decoupled_chunks, g.unblocked_c1_layers, g.hoist_shared_layers);
+                g.w2_decoupled_chunks, g.unblocked_c1_layers, g.hoist_shared_layers, int(g.ag_direct_mr));
         }
         std::fprintf(stderr,
             "[ds41_pp_xray] TOTAL wall=%.2f ms (%.3f ms/L, %.0f tok/s) | "
