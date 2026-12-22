@@ -1203,6 +1203,7 @@ bool Ds41Tp4Runtime::init(
         dspark_cfg_.prefill_attn_opt  = env_prefill_attn_opt();
         dspark_cfg_.binv_exact_val    = env_batch_invariant_exact();
         dspark_cfg_.binv_exact        = (dspark_cfg_.binv_exact_val != 0);
+        dspark_cfg_.k7_protect_mask   = ds41::predraft_p27d::env_dspark_k7_protect_mask();
     }
     // Snapshot DS41_PREFILL_PAIRED_32K_W1W3 once at init so SMEM setup, StartupAgreement,
     // cluster-agreed scratch admission, and runtime dispatch always agree.
