@@ -227,6 +227,7 @@ void test_w1_tail() {
         CHECK(!w1_tail_on(true, kAll & ~kW1Qkv, M));
     }
     const uint8_t* const base = reinterpret_cast<const uint8_t*>(uintptr_t(1) << 30);
+    CHECK(kW1TailBytes == size_t(6) << 20 && kW1TailBytes <= kSpanCapBytes);
     constexpr size_t rows = 8192, cols = 1280, slice = rows * cols;
     for (int rank = 0; rank < 4; ++rank) {
         const Span all = wq_b_raw_span(base, 32768, 1280, rank * 8192, 8192, SIZE_MAX);
@@ -236,7 +237,7 @@ void test_w1_tail() {
         CHECK(tail.bytes % cols == 0u && tail.bytes <= kW1TailBytes && tail.bytes + cols > kW1TailBytes);
         CHECK(static_cast<const uint8_t*>(tail.ptr) + tail.bytes == begin + slice);
         // W2 starts at the head. In its ~7 us it reads about 1.7 MB, far from the tail.
-        CHECK(static_cast<const uint8_t*>(tail.ptr) - begin >= (6 << 20));
+        CHECK(static_cast<const uint8_t*>(tail.ptr) - begin >= (4 << 20));
     }
     // A slice shorter than the cap is taken whole, a short last unit is dropped at the far end only.
     CHECK(span_tail({base, 2560u}, 1280u, kW1TailBytes).ptr == base);

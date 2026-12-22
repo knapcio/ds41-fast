@@ -4,7 +4,7 @@
 
 ### Opt-in (default `0`)
 
-- **Fuller MoE AllReduce wait at 4 to 8 rows (`DS41_L2PF_W1_WQB_TAIL`, new, prototype):** the L2 prefetch in this wait ran out of work after about 10&nbsp;µs of 18–25&nbsp;µs. With `1` it continues with the tail of the next layer's `wq_b` slice. Before layer 1 it starts with the Engram `wkv` shard, and after the last layer it warms the first 5 MB of the active LM head plane. Prefetch hints only: no store, no change to a compute kernel or a collective. Not yet run on a GPU or on four nodes; `make test-l2pf-w1-wqb-gpu` measures it on one.
+- **Fuller MoE AllReduce wait at 4 to 8 rows (`DS41_L2PF_W1_WQB_TAIL`, new, default `0`):** the L2 prefetch in this wait ran out of work after about 10&nbsp;µs of 18–25&nbsp;µs. With `1` it continues with the last 6 MiB of the next layer's `wq_b` slice. Before layer 1 it starts with the Engram `wkv` shard, and after the last layer it warms the first 5 MB of the active LM head plane. Prefetch hints only: no store, no change to a compute kernel or a collective. On one GB10 with CUDA 13.5 every output was bit-identical, and a cold layer took 8.0&nbsp;µs less at 5 rows, 9.4 at 6 and 12.1 at 8. With CUDA 13.0 it was 7.5 at 5 rows and 8.8 at 6. A 4 MiB tail saved less at 5 and 6 rows (7.5 and 8.7&nbsp;µs with CUDA 13.5). Once per step, the layer 1 Engram projection gained 15.4&nbsp;µs and the LM head 19.1&nbsp;µs. The LM head figure is for the INT8 table, not for the default 4-bit head. Not yet measured on four nodes; `make test-l2pf-w1-wqb-gpu` repeats the one-GPU test.
 
 ## v0.13.1 — 2026-12-22
 

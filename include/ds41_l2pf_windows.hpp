@@ -45,8 +45,8 @@
 // `DS41_L2PF_W1_WQB_TAIL=1` (default 0) gives the MoE AllReduce wait more to prefetch at
 // 4..8 decode rows. wq_a + wkv take about 10 us of an 18-25 us wait; after that DRAM idles.
 //
-//   any layer   wq_a, wkv, then the last 4 MiB of this rank's wq_b slice. W2 starts at the
-//               head of the same slice, so the two meet only if W2 reads more than 6 MiB.
+//   any layer   wq_a, wkv, then the last 6 MiB of this rank's wq_b slice (10 MiB). W2 starts at
+//               the head of the same slice, so the two meet only if W2 reads more than 4 MiB.
 //   L0 -> L1    the Engram wkv shard, which L1 reads first, then wq_a and wkv.
 //   last layer  the first 5 MB of the plane the target LM head streams first.
 //
@@ -157,7 +157,7 @@ inline Span wq_b_raw_span(const uint8_t* weight, int rows_total, int cols,
 // ---- DS41_L2PF_W1_WQB_TAIL ----
 inline constexpr int    kW1TailMinM   = 4; // below, wq_a + wkv alone outlast the wait
 inline constexpr int    kW1TailMaxM   = kW1QkvMaxM;
-inline constexpr size_t kW1TailBytes  = 4u * 1024u * 1024u;
+inline constexpr size_t kW1TailBytes  = 6u * 1024u * 1024u; // beat 4 MiB at 5 and 6 rows on one GB10
 inline constexpr size_t kHeadHintBytes = 5u * 1000u * 1000u;
 
 inline bool w1_tail_enabled() noexcept {

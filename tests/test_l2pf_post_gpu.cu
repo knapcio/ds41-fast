@@ -271,7 +271,7 @@ int Bench::bit16(int reps) {
 //
 //   layer    40 cold layers: 24 MiB read (routed MoE) -> wait -> fused epilogue -> wq_a + wkv -> q AllGather
 //            wait (+ wq_b head, W2) -> norms -> wq_b + RoPE -> 18 MiB read. Arms: A stock, B and C the last
-//            4 and 6 MiB of wq_b, E 640 B of each row that W2 does not reach (3.75 MiB), A' stock again.
+//            4 and 6 MiB of wq_b (C is what the runtime does), E 640 B of each row that W2 does not reach (3.75 MiB), A' stock again.
 //   head     last layer -> INT8 LM head (165 MB). Stock hints nothing.
 //   engram   L0 -> layer 1: wait -> gap with its own prefetch -> Engram projection (39 MB, the P12 GEMV with
 //            the shape of the shipped one) -> wq_a + wkv. Stock hints wq_a + wkv.
@@ -374,8 +374,8 @@ int Bench::w1(int reps) {
             const uint8_t *w = W + l * wl, *qb = w + kQa + kKv;
             const Span all = wq_b_raw_span(qb, 8192, 1280, 0, 8192, SIZE_MAX);
             W1Plan plan{{w, kQa}, {w + kQa, kKv}, {}};
-            if (a == 1 || a == 2) plan = w1_tail_plan(plan.s0, plan.s1, span_tail(all, 1280, a == 1 ? kW1TailBytes : size_t(6) << 20), {});
-            if (a == 3) plan.s2 = early_work::pf_span(qb, 2048, 6144, 1280, kW1TailBytes);
+            if (a == 1 || a == 2) plan = w1_tail_plan(plan.s0, plan.s1, span_tail(all, 1280, a == 1 ? size_t(4) << 20 : kW1TailBytes), {});
+            if (a == 3) plan.s2 = early_work::pf_span(qb, 2048, 6144, 1280, 4u << 20);
             bg(size_t(24) << 20);
             moe_wait(M, l, c.wait, plan);
             auto* sc = (pdl_epilogue::PdlEpilogueScratch*)scr;
