@@ -1028,6 +1028,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 // DS41_DECODE_M64_FAST bit 8: two waves instead of four for the MoE AllReduce of 33..64 rows.
                 local_agree.binary_digest_u64 = ds41::m32_fast::fold_startup_agreement(
                     local_agree.binary_digest_u64, ds41::m32_fast::mask());
+                // DS41_DECODE_M192_FAST: more sharded reads, larger shard buffers, one LM head exchange per part.
+                local_agree.binary_digest_u64 = ds41::m192_fast::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->tp4_runtime.decode_m192_mask());
                 if (prefix_digest_enabled()) {
                     const uint64_t pfx_dig_tag = 0x5044475300000007ULL;
                     local_agree.binary_digest_u64 = fnv1a_update(

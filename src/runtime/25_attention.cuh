@@ -644,14 +644,17 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         if (!x_act_fp8_ready) {
             launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M, kHiddenSize, stream_);
         }
+        // Every fused kernel below takes any number of 32- or 64-row tiles.
+        const bool qkv192 = m192_on(ds41::m192_fast::kQkv, M, force_prefill_kernels, sp_active);
+        const int fused_max_m = ds41::m192_fast::max_m(qkv192);
         const bool use_shard_qkv =
             (!force_prefill_kernels) && (M_q == M) &&
             d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
             ds41::sharded::should_shard_qkv(
                 W, M, kQLoraRank, kHeadDim, static_cast<bool>(comm_.allgather_bf16),
-                comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+                comm_.ring_decode_ag_enabled, /*sp_active=*/false, qkv192);
         const bool fuse_qkv_a =
-            (!use_shard_qkv) && (!force_prefill_kernels) && (M_q == M) && (M >= 1 && M <= 128) && env_tc_decode_gemv() &&
+            (!use_shard_qkv) && (!force_prefill_kernels) && (M_q == M) && (M >= 1 && M <= fused_max_m) && env_tc_decode_gemv() &&
             ((kQLoraRank & 31) == 0) && ((kHeadDim & 31) == 0) && ((kHiddenSize & 31) == 0) &&
             (lw.wq_a.cols == kHiddenSize) && (lw.wkv.cols == kHiddenSize) &&
             ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
@@ -662,7 +665,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             const int kv_local = kHeadDim / 4;   // 128 (128 % 32 == 0!)
             const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(qr_local + kv_local);
             const bool p12_shard_qkv_ok =
-                env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= 128) &&
+                env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= fused_max_m) &&
                 ((qr_local & 7) == 0) && ((kv_local & 7) == 0) && ((kHiddenSize & 31) == 0) &&
                 (lw.wq_a.cols == kHiddenSize) && (lw.wkv.cols == kHiddenSize) &&
                 ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
@@ -901,7 +904,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             } else mark(p38a::QNorm);
             const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
             const bool p12_wqb_ok =
-                env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= 128) &&
+                env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= fused_max_m) &&
                 (((H_local * kHeadDim) & 31) == 0) && (lw.wq_b.cols == kQLoraRank) &&
                 ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u);
             if (p12_wqb_ok) {
@@ -987,7 +990,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             mark(p38a::QNorm);
             const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
             const bool p12_wqb_ok =
-                env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= 128) &&
+                env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= fused_max_m) &&
                 (((H_local * kHeadDim) & 31) == 0) && (lw.wq_b.cols == kQLoraRank) &&
                 ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u);
             if (p12_wqb_ok) {

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Off by default. Nothing here was measured on a GPU or on four nodes yet.
+
+- **Decode steps of 129 to 192 rows (`DS41_DECODE_M192_FAST`, new, default `0`):** with many concurrent requests a verify step can have up to 192 rows, but most fast paths ended at 128. On v0.12 the step from 128 to 160 rows cost 39&nbsp;ms, against 23&nbsp;ms from 96 to 128. Bits `2` and `4`: every rank reads only its quarter of wq_a + wkv and of the Engram projection, with the fused norm and RoPE kernels behind them. Bit `8`: the shared expert runs beside the router and W1/W3. Bit `16`: one router kernel instead of four. Bit `32`: W1/W3 is not split into three kernels from 160 rows on. Bit `64`: the 4-bit LM head in two or three parts at 65 to 192 rows, instead of the 331&nbsp;MB BF16 head. All of these run existing kernels in the same accumulation order. Bit `128`: the verify planner has separate prices for 80, 96, 128, 160 and 192 rows, so it can see what 160 rows cost; its built-in prices are the v0.12 sweep, scaled. `1` = all bits. The mask is part of the startup agreement, and `0` leaves the digest, the buffers and every kernel as they were. `make test-m192-fast-gpu` compares every output byte with `0` at 80 to 192 rows and times both.
+
 ## v0.14.0 — 2026-12-22
 
 Faster decode, long-prompt prefill and short prompts, all on by default. Output does not change; `0` turns each part off.

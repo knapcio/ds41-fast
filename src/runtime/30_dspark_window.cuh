@@ -116,6 +116,11 @@ int Ds41Tp4Runtime::effective_batch_invariant_exact() const noexcept {
     return freeze_tc_decode_gemv() ? batch_invariant_exact_ : env_batch_invariant_exact();
 }
 
+bool Ds41Tp4Runtime::m192_on(unsigned bit, int M, bool force_prefill_kernels, bool sp_active) const noexcept {
+    return ds41::m192_fast::kernel_on(decode_m192_mask_, bit, M,
+        /*decode=*/!forward_is_prefill_ && !force_prefill_kernels && !sp_active, env_batch_invariant_exact() > 0);
+}
+
 bool Ds41Tp4Runtime::effective_dspark_win_kv() const noexcept {
     const bool freeze = a1_prologue_commit_fix_ || (weights_ && weights_->world_size() > 1);
     return freeze ? dspark_win_kv_ : env_dspark_win_kv();
@@ -1397,6 +1402,7 @@ ds41::lmhead_g16::HeadCaps Ds41Tp4Runtime::lm_head_caps() const noexcept {
     c.certified     = env_batch_invariant_exact() == 0 || env_cert_int8_in_binv();
     c.g16           = lmhead_g16_enabled_ && weights_->lmhead_g16().vocab_local == hw.rows;
     c.g16_max_rows  = lmhead_g16_max_rows_;
+    c.g16_parts_max = ds41::m192_fast::head_parts_max_rows(decode_m192_mask_, lmhead_g16_max_rows_);
     c.int8          = int8 != nullptr && int8->vocab_local == hw.rows;
     c.int8_max_m    = cert_int8_max_m_;
     return c;

@@ -158,6 +158,7 @@ int main() {
         "DS41_LMHEAD_G16",
         "DS41_LMHEAD_G16_MAX_M",
         "DS41_DECODE_M64_FAST",
+        "DS41_DECODE_M192_FAST",
         "DS41_DSPARK_HEAD_G16",
         "DS41_DSPARK_PREP_FAST",
         "DS41_EARLY_WORK",
@@ -291,6 +292,9 @@ int main() {
     assert(ds41::m32_fast::parse64(std::getenv("DS41_DECODE_M64_FAST")) == 14u);
     assert(ds41::m32_fast::startup_tag(ds41::m32_fast::kDefaultMask) == 0ULL);
     assert(ds41::m32_fast::startup_tag(ds41::m32_fast::mask()) != 0ULL);
+    // Opt-in: 129..192 rows. Off leaves the startup digest and the planner prices of v0.14.0.
+    assert(ds41::m192_fast::mask() == 0u && ds41::m192_fast::startup_tag(ds41::m192_fast::mask()) == 0ULL);
+    assert(!ds41::profiled_budget::Config::from_env().cost.wide);
     assert(ds41::force_prefill_fast::mask() == 15u); // without the opt-in bit 16: BINV=1 would then shard from 256 rows
     assert(ds41::l2pf_windows::w1_tail_enabled() == true);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe() == true);

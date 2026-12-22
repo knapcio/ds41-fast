@@ -294,13 +294,17 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     const bool prefill_fast = ds41::force_prefill_fast::moe_on(
         ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active);
     const bool decode_schedule = !force_prefill_kernels || prefill_fast;
-    const bool wide_sh    = decode_schedule && (M <= 128) && run_shared && wide_sh_enabled_ && (s_aux_ != nullptr);
+    // DS41_DECODE_M192_FAST: decode passes of 129..192 rows keep the kernels and the schedule of 128.
+    namespace m192 = ds41::m192_fast;
+    const int  sh_max_m   = m192::max_m(m192_on(m192::kSharedSide, M, force_prefill_kernels, sp_active));
+    const bool router192  = m192_on(m192::kRouter, M, force_prefill_kernels, sp_active);
+    const bool wide_sh    = decode_schedule && (M <= sh_max_m) && run_shared && wide_sh_enabled_ && (s_aux_ != nullptr);
     const bool can_fuse_sh_dec_outer =
-        (M >= 1 && M <= 128) && tc_dec && ((I_shared & 31) == 0) && ((H & 31) == 0) &&
+        (M >= 1 && M <= sh_max_m) && tc_dec && ((I_shared & 31) == 0) && ((H & 31) == 0) &&
         ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u);
     const bool p12_sh_w2_outer =
-        can_fuse_sh_dec_outer && env_decode_fused() && (!force_prefill_kernels) && (M >= 1 && M <= 128) &&
+        can_fuse_sh_dec_outer && env_decode_fused() && (!force_prefill_kernels) &&
         ((H & 15) == 0) && (lw.shared_w2.cols == I_shared) &&
         ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
     // Decide P24B before scheduling the shared producer. A disabled Direct-MR
@@ -815,9 +819,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     } else {
         const __nv_bfloat16* x_router = sp_active ? (d_x_in + sp_ro * H) : d_x_in;
         const int M_router = sp_active ? M_sp : M;
+        // router192: the kernel that launch_linear_dense takes for 33..128 rows.
         const bool p13d_router_ok =
             env_prefill_attn_opt() && (M_router > 128 || force_prefill_kernels) &&
-            (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
+            (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels || (router192 && tc_dec)) &&
             (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
             ((H & 63) == 0) && ((kNumRoutedExperts & 1) == 0) &&
             (((reinterpret_cast<uintptr_t>(x_router) | reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data)) & 15u) == 0u);
@@ -840,7 +845,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
         }
         if (!vl_bias_active && !sp_active && csr_tile_m == 0 && env_decode_fused() &&
-            (M <= 16 || (!force_prefill_kernels && M <= 128 && env_batch_invariant_exact() > 0))) {
+            (M <= 16 || (!force_prefill_kernels && M <= m192::max_m(router192) && env_batch_invariant_exact() > 0))) {
             // Pass 15M: Wire Pass 15I PDL TopK-6 + CSR kernel (M <= 16, preloads gate_bias before pdl_wait
             // and wakes downstream Decode MoE W1W3 via pdl_launch_dependents, 0-ULP bit-exact!)
             launch_topk_csr();
@@ -2221,6 +2226,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             if (op_prof_) prof_end(op_prof_->moe_combine_ms);
         } else {
             const bool use_p16h_hybrid_p13c =
+                (!m192_on(m192::kOneW1W3, M, force_prefill_kernels, sp_active)) &&
                 (!use_decode_moe_lpt_pre) && env_prefill_moe_hybrid_w1w3() && env_prefill_opt_enabled() &&
                 (M >= 160 && M <= 2560) && shape_a4_ok && ((H & 1023) == 0) && (d_moe_sparse_ei_ != nullptr);
             if (use_decode_moe_lpt_pre) {

@@ -825,6 +825,7 @@ bool Ds41Tp4Runtime::init(
     decode_fused_ = env_decode_fused();
     dspark_body_opt_ = env_dspark_body_opt();
     batch_invariant_exact_ = env_batch_invariant_exact();
+    decode_m192_mask_ = ds41::m192_fast::mask();
     dspark_win_kv_ = env_dspark_win_kv();
     dspark_dense_fp4_want_ = ds41::dspark_diet_p20a::env_dspark_dense_fp4();
     dspark_direct_mr_ = ds41::dspark_diet_p20a::env_dspark_direct_mr();
@@ -835,7 +836,8 @@ bool Ds41Tp4Runtime::init(
     inflight_dspark_win_slots_.fill(0ULL);
     sharded_max_m_ = 0;
     if (weights_->world_size() == 4 && comm_.allgather_bf16) {
-        sharded_max_m_ = std::min(std::max(max_M, 1), ds41::sharded::kShardScratchMaxM);
+        sharded_max_m_ = std::min(std::max(max_M, 1), ds41::m192_fast::shard_scratch_rows(
+            decode_m192_mask_, ds41::sharded::kShardScratchMaxM));
         const size_t shard_cols_max = static_cast<size_t>(kEngramKvOutDim / 4); // 6400 (>= 1280, >= 448)
         const size_t tx_bytes = static_cast<size_t>(sharded_max_m_) * shard_cols_max * sizeof(__nv_bfloat16);
         const size_t ag_bytes = 4u * tx_bytes;
@@ -1516,6 +1518,24 @@ bool Ds41Tp4Runtime::init(
                                                   ds41::decode_moe_lpt::decode_moe_lpt_env_default())
                              ? " WARNING: moe_two_wave needs DS41_DECODE_MOE_LPT, DS41_LPT_WORMHOLE and the two-wave ring, "
                                "inactive" : "");
+        }
+    }
+    {
+        // DS41_DECODE_M192_FAST (default 0): 65..192 rows. Silent while it is off.
+        namespace m192 = ds41::m192_fast;
+        const unsigned m = decode_m192_mask_;
+        const bool known = m192::recognised(std::getenv("DS41_DECODE_M192_FAST"));
+        const auto bit = [m](unsigned b) { return (m & b) ? 1 : 0; };
+        if (m != 0u || !known) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_M192_FAST=%u (qkv=%d engram_wkv=%d shared_side=%d router=%d "
+                         "one_w1w3=%d head_parts=%d cost_knots=%d)%s%s%s\n",
+                         weights_->rank(), m, bit(m192::kQkv), bit(m192::kEngramWkv), bit(m192::kSharedSide),
+                         bit(m192::kRouter), bit(m192::kOneW1W3), bit(m192::kHeadParts), bit(m192::kCostKnots),
+                         known ? "" : " WARNING: value not recognised, off",
+                         (m & m192::kKernels) && env_batch_invariant_exact() <= 0
+                             ? " WARNING: bits 2 to 32 need DS41_BATCH_INVARIANT_EXACT=1, inactive" : "",
+                         (m & m192::kHeadParts) && !(lmhead_g16_enabled_ && lm_head_caps().g16_parts_max > 0)
+                             ? " WARNING: head_parts needs DS41_LMHEAD_G16=1 with 64 rows, inactive" : "");
         }
     }
     // DS41_FORCE_PREFILL_FAST (default 15): scheduling of the small prefill class, BINV=1 only.

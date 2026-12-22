@@ -26,12 +26,13 @@
 1 24_engram_kv_write.cuh: M <= 32
 1 24_engram_kv_write.cuh: M >= 129
 2 25_attention.cuh: M <= 1024
-5 25_attention.cuh: M <= 128
+1 25_attention.cuh: M <= 128
 1 25_attention.cuh: M <= 16
 1 25_attention.cuh: M <= 32
 2 25_attention.cuh: M <= 48
 1 25_attention.cuh: M <= 64
 1 25_attention.cuh: M <= 96
+4 25_attention.cuh: M <= fused_max_m
 2 25_attention.cuh: M <= kDecodeGraphMaxM
 1 25_attention.cuh: M <= kSwaWindow
 2 25_attention.cuh: M <= sharded_max_m_
@@ -60,7 +61,7 @@
 1 25_attention.cuh: m_cur > 128
 1 26_moe.cuh: M < ds41::decode_moe_lpt::kLptMinM
 1 26_moe.cuh: M <= 1024
-5 26_moe.cuh: M <= 128
+1 26_moe.cuh: M <= 128
 3 26_moe.cuh: M <= 16
 1 26_moe.cuh: M <= 2048
 2 26_moe.cuh: M <= 2560
@@ -77,6 +78,7 @@
 1 26_moe.cuh: M <= ds41::p20bd::env_cert_int8_router_max_m()
 1 26_moe.cuh: M <= kDecodeGraphMaxM
 2 26_moe.cuh: M <= p13c_max_m
+2 26_moe.cuh: M <= sh_max_m
 1 26_moe.cuh: M <= sharded_max_m_
 6 26_moe.cuh: M > 1024
 3 26_moe.cuh: M > 128

@@ -34,6 +34,7 @@
 #include "ds41_causal_refiner.cuh"
 #include "ds41_config.h"
 #include "ds41_csa2_cert_tracker.hpp"
+#include "ds41_decode_m192_fast.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_grammar_mask.hpp"
 #include "ds41_prefill_slice.hpp"
@@ -1652,6 +1653,7 @@ public:
     bool lmhead_pdl_enabled() const noexcept { return lmhead_pdl_enabled_; }
     bool lmhead_g16_enabled() const noexcept { return lmhead_g16_enabled_; }
     int  lmhead_g16_max_rows() const noexcept { return lmhead_g16_max_rows_; }
+    unsigned decode_m192_mask() const noexcept { return decode_m192_mask_; }
     bool dspark_head_g16_enabled() const noexcept { return dspark_head_g16_; }
     bool prefill_superbatch_enabled() const noexcept { return prefill_superbatch_enabled_; }
     uint64_t cublaslt_startup_tag() const noexcept { return cublaslt_startup_tag_; }
@@ -2446,8 +2448,8 @@ public:
     ds41::lmhead_g16::HeadPath lm_head_path(int rows, bool needs_all_logits) const noexcept;
     // DS41_LMHEAD_G16=1 and more rows than it takes: brings the INT8 table back. Call before a capture.
     void prepare_lm_head(int rows, bool needs_all_logits);
-    // d_x_norm_[0..M) -> d_arg_scores_ / d_arg_ids_, M <= 16. exchange: thresholds of all four ranks,
-    // only where the ranks run the ring argmax for the same rows.
+    // d_x_norm_[0..M) -> d_arg_scores_ / d_arg_ids_, in parts above DS41_LMHEAD_G16_MAX_M rows. exchange:
+    // thresholds of all four ranks, once per part, only where the ranks run the ring argmax for the same rows.
     bool run_lmhead_g16(int M, bool exchange, std::string* err_out);
     const CertInt8HeadView* active_dspark_int8_head() const noexcept;
     // Pass 9C / 15S: Build per-group-32 symmetric INT4 DSpark proposal head (~88 MB) from INT8 head (all M >= 1!).
@@ -3289,6 +3291,9 @@ private:
     l2pf_windows::Span l2pf_head_span_{}; // DS41_L2PF_W1_WQB_TAIL: LM head behind the running segment, or empty
     bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
     bool           forward_is_prefill_    = false; // true while forward_tokens runs a prefill batch
+    unsigned       decode_m192_mask_      = 0u;    // DS41_DECODE_M192_FAST (default 0, startup snapshot)
+    // One bit of it for this pass. False for every prefill chunk, whatever its size, and for sharded prefill.
+    bool m192_on(unsigned bit, int M, bool force_prefill_kernels = false, bool sp_active = false) const noexcept;
     // DS41_MHC_SHARDED (default 1, attention-only; 0 = off): 30-CTA quarter-sharded
     // attention mHC with 288 B/row 3-group wire partials riding the Direct-MR QKV AG.
     bool           mhc_shard_attn_      = false;
