@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **`reasoning_tokens` in `/v1/chat/completions`:** `usage.completion_tokens_details.reasoning_tokens` was missing, so OpenAI clients and benchmarks showed 0 reasoning tokens. Streamed and plain responses now report the exact count of tokens up to and including `</think>`, the same number as `/v1/responses`. `completion_tokens` does not change and still includes them.
+
+### Tests & Documentation
+
+- **Effort names against the official encoder:** `tools/make_encoding_golden.py` replaced `low`, `high` and `max` by numbers before it called the official encoder, so the golden test could not notice a different mapping. The names and the default now go through the encoder. 11 new cases cover every effort name on both APIs; the prompts of the 54 existing cases are unchanged.
+- **Anthropic `cache_control`:** the [design notes](docs/design-notes.md#5-evaluated-not-built-checkpoints-at-cache_control-markers) explain why the markers do not place checkpoints.
+
 ## v0.12.0 — 2026-12-22
 
 High-concurrency speculation scaling (`M = 192`, `1,063 tok/s` code / `730 tok/s` prose at `C=64` with `54/54` `BINV=1` Solo==Batch parity), unified `BINV=1` prefill kernel class across `M <= 2048` (cutting `C=4` TTFT from `0.40 s → 0.33 s` and restoring `C=8` to `288 tok/s` with `0-ULP` parity), live-donor in-flight prefix sharing (`3.0×` faster simultaneous shared bursts), shortest-remaining-first prefill scheduling (`-40%` median `100K` cold TTFT), cached turns from `1,025` new tokens, `max_tokens` cap raised from `32K` to `128K`, and opt-in `0-ULP` micro-continuations.

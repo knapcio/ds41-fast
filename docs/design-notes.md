@@ -53,3 +53,32 @@ The following approaches were evaluated via GB10 hardware benchmarks, real `1214
 - **Target Weight Entropy Compression:** MXFP4 entropy is 97.4%, leaving no viable decode margin at 235 GB/s.
 - **EP4 / PP4 / DP2×TP2 Topologies:** EP4 binomial straggling costs 1.36× DRAM at C1 and 1.18× at C16 plus 4.6× RDMA traffic; DP2×TP2 exceeds per-rank memory at 144.8 GB/rank; PP4 is 2.27× slower at C16.
 - **Unconditional Top-2 Fork Leaves, Static `M=16` Prose, Grace-CPU Neural Drafter, Non-Causal L20 Pruning at `T>0`:** Rejected by marginal-utility cost model, shared LPDDR5X bus contention, or distribution-exactness requirements.
+
+---
+
+## 5. Evaluated, Not Built: Checkpoints at `cache_control` Markers
+
+Anthropic clients mark cache breakpoints with `cache_control: {"type": "ephemeral"}`. The server finds shared prefixes by comparing tokens and ignores the markers. The question was whether `ds41-serve` could pass their token offsets to the engine as an optional hint, so that a conversation branching at a marker continues from a checkpoint there instead of replaying about 5,100 rows (`DS41_PREFIX_RESUME`).
+
+**The C API is not the obstacle.** A new optional symbol, resolved with `dlsym` like `ds41_engine_set_request_grammar`, keeps ABI 3. The `reserved` bytes of `ds41_submit_opts_t` cannot carry the hint: released libraries refuse a non-zero value.
+
+**The engine is.** A hint alone would change nothing, because no usable state exists at a marker inside a prompt:
+
+- **Decoder layers:** a prefill chunk that is not the last one stops after the layer-20 KV when at least 2,541 rows follow. The SWA rings of the decoder layers, the last hidden state and the DSpark taps are never computed there. Computing them costs about 26,700 more layer-rows per marker, on every cold prompt that has markers.
+- **Chunk boundaries:** a checkpoint holds the state at the end of a chunk, so the prefill has to stop at the marker. That splits a 16K chunk or a 32K pair, and both parts need at least 1,025 rows to stay in the kernel class of a cold prefill.
+- **Rank protocol:** a slot has two checkpoints, prompt end and finish end. Workers fail a `CMD_CHECKPOINT_SLOT` with any other ID, so a third one needs a new `kResumeProtoVersion` and an update of all four nodes together.
+- **Memory:** a snapshot takes about 5.4 MB per rank from the 256 MiB of `DS41_PREFIX_CKPT_HOST_MIB`. Up to four more per request would evict parked conversations earlier.
+
+**Expected gain.** From the resume planner and its cost model (`include/ds41_prefix_resume.hpp`), for a branch exactly at a marker 20K to 60K tokens into the prompt:
+
+| New tokens after the marker | Saved against prefix resume | Condition |
+|---|---:|---|
+| up to 1,024 | none | refused by the checkpoint gate (needs `DS41_PREFIX_MICRO_CONT`) |
+| 1,025 to 2,540 | 52,000 to 133,000 layer-rows | needs the decoder layers at the marker |
+| 2,541 and more | about 52,000 layer-rows | encoder state is enough |
+
+52,000 layer-rows are 2,600 encoder rows, or about 0.15 s at 17,500 tok/s. This is an estimate, not a measurement. It applies to the first token of a branched request only. A marker on the last message gains nothing, because the prompt-end checkpoint is already there.
+
+**For a later version,** the offsets have to be taken at control-token boundaries. Text blocks are joined with a blank line and BPE may merge across it, so the end of a block is not always the end of a token. Tools are written after the system text, so a marker on the last system block and one on the last tool both mean the end of the leading system message.
+
+Build it only if a log of real traffic shows that more than 5% of requests branch at a marker inside an earlier prompt.
