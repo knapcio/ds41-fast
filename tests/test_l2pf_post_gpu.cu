@@ -300,6 +300,8 @@ std::vector<double> Bench::compare(int M, int iters, unsigned seqs, const std::v
         cudaGraph_t g; CHECK_CUDA(cudaStreamBeginCapture(S, cudaStreamCaptureModeThreadLocal));
         bg_off = 0;
         for (int i = 0; i < iters; ++i) body(a, i);
+        // The last arrival was forked onto Sp: join it, or the capture ends with unjoined work.
+        CHECK_CUDA(cudaEventRecord(e[1], Sp)); CHECK_CUDA(cudaStreamWaitEvent(S, e[1], 0));
         CHECK_CUDA(cudaGetLastError());
         CHECK_CUDA(cudaStreamEndCapture(S, &g)); CHECK_CUDA(cudaGraphInstantiate(&ex[a], g, 0)); CHECK_CUDA(cudaGraphDestroy(g));
     }
