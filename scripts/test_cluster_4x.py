@@ -1,22 +1,41 @@
-"""Offline v0.7 launcher checks. No SSH, listeners or model files required."""
+"""Offline checks of cluster_start.sh, cluster_stop.sh and their 3x/4x wrappers. No SSH or model files required."""
 
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 
 HERE = Path(__file__).resolve().parent
-START = HERE / "cluster_4x_start.sh"
-STOP = HERE / "cluster_4x_stop.sh"
+START = HERE / "cluster_start.sh"
+STOP = HERE / "cluster_stop.sh"
+COMMON = HERE / "cluster_common.sh"
+START4 = HERE / "cluster_4x_start.sh"
+STOP4 = HERE / "cluster_4x_stop.sh"
 EXAMPLE = HERE / "cluster.conf.example"
 START3 = HERE / "cluster_3x_start.sh"
 STOP3 = HERE / "cluster_3x_stop.sh"
 EXAMPLE3 = HERE / "cluster3.conf.example"
 # The newest release in the changelog. The launcher banner must name it.
 VERSION = re.search(r"^## (v[0-9.]+)", (HERE.parent / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)[1]
+
+GEN = re.compile(r"\d{8}T\d{6}Z-\d+-[0-9a-f]{16}")
+
+# Stands in for ssh: answers the pre-flight, fails the launch of rank 1 and records every stop request.
+FAKE_SSH = r"""
+host=$1; set -- $2; rank=$5; script=$(cat)
+zeros=$(printf '0%.0s' {1..64})
+case "$script" in
+  *'STOP_TIMEOUT="$3"'*) printf '%s\n' "$host rank=$rank gen=$7" >>stops ;;
+  *'GEN_ID="$3"; BIN_IN'*)
+    [ "$rank" != 1 ] || { echo "FAIL $host: no GPU"; exit 1; }
+    echo "LAUNCHED rank=$rank gen=$6 pid=11 watchdog=12 log=x" ;;
+  *) printf '%s\n' "COMPACT ok" "MEM 99999" "PACK rank$rank.ds41" "SHA $zeros $zeros $zeros $zeros $zeros" ;;
+esac
+"""
 
 
 class LauncherTests(unittest.TestCase):
@@ -120,7 +139,7 @@ class LauncherTests(unittest.TestCase):
                          "DS41_KV_TOKENS=2097152 ", "DS41_ENGRAM_CACHE_MIB=2048 ", "DS41_KV_PACKED_ONLY=1 ",
                          "DS41_BATCH_INVARIANT_EXACT=1 ", "DS41_PACK_DIR=~/models/ds41-pack-tp3 "):
                 self.assertEqual(out.count(text), 3, text)
-        # The wrapper only adds --world-size 3; the four-node defaults never enable the 3-rank engine.
+        # Without hosts, --world-size selects the mode; the four-node defaults never enable the 3-rank engine.
         for args in (["--world-size", "3"], ["--world-size=3"]):
             self.assertIn(f"{VERSION} TP3", self.invoke(*args))
         for out in (self.invoke(), self.invoke("--world-size", "4")):
@@ -152,7 +171,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertNotIn("DS41_TP3_SWITCHED", self.invoke(*args, script=script, **settings))
         plain, off = (re.sub(r"\S+Z-\d+-[0-9a-f]{16}", "GEN", self.invoke(**s)) for s in ({}, {"DS41_TP3_SWITCHED": "0"}))
         self.assertEqual(plain, off)
-        self.invoke(DS41_TP3_SWITCHED="1", reject="DS41_TP3_SWITCHED=1 needs --world-size 3")
+        self.invoke(DS41_TP3_SWITCHED="1", reject="DS41_TP3_SWITCHED=1 needs three nodes")
         for value in ("2", "yes", "01"):
             self.invoke(script=START3, DS41_TP3_SWITCHED=value, reject="DS41_TP3_SWITCHED must be 0 or 1")
 
@@ -182,8 +201,8 @@ class LauncherTests(unittest.TestCase):
         for script in (START3, STOP3):
             self.invoke(script=script, config=four_hosts, reject="exactly 3 hosts")
             self.invoke("--world-size=4", script=script, reject="duplicate --world-size")
-        for script in (START, STOP):
-            self.invoke(script=script, config="DS41_HOSTS=(a b c)\n", reject="exactly 4 hosts")
+        for script, args in ((START4, []), (STOP4, []), (START, ["--world-size=4"]), (STOP, ["--world-size=4"])):
+            self.invoke(*args, script=script, config="DS41_HOSTS=(a b c)\n", reject="exactly 4 hosts")
         peers4 = "10.0.0.1:1,10.0.0.2:1,10.0.0.3:1,10.0.0.4:1"
         self.invoke(script=START3, DS41_PEERS=peers4, reject="exactly 3 IPv4:port")
         self.invoke(DS41_PEERS=peers4.rpartition(",")[0], reject="exactly 4 IPv4:port")
@@ -202,8 +221,71 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("RFC 5737", result.stderr)
         self.assertIn("management-LAN IPv4", result.stderr)
 
-    def test_rollback_stops_the_same_world_size(self):
-        self.assertIn('stop_args=(--world-size "$WORLD_SIZE" --gen "$LAUNCH_GEN_ID")', START.read_text())
+    def test_host_count_selects_world_size(self):
+        peers = [f"10.0.0.{rank + 1}:29610" for rank in range(4)]
+        for world, example in ((4, EXAMPLE), (3, EXAMPLE3)):
+            names = [f"node{rank}" for rank in range(world)]
+            configs = ((example.read_text(), {}), (f"DS41_HOSTS=({' '.join(names)})\n", {}),
+                       ("", {"DS41_HOSTS": " ".join(names)}))
+            for config, settings in configs:
+                out = self.invoke(config=config, **settings)
+                self.assertIn(f"{VERSION} TP{world}", out)
+                self.assertEqual(out.count(f"DS41_WORLD_SIZE={world} "), world)
+                self.assertEqual(out.count(f"DS41_PACK_DIR=~/models/ds41-pack-tp{world} "), world)
+                self.assertEqual("DS41_ENABLE_TP3=1" in out, world == 3)
+                self.assertEqual(self.invoke(script=STOP, config=config, **settings).count("acquire "), world)
+            hosts = f"DS41_HOSTS=({' '.join(names)})\n"
+            # A forgotten host does not silently change the mode: the peer list no longer fits.
+            self.invoke(config=hosts, DS41_PEERS=",".join(peers[:7 - world]), reject=f"exactly {world} IPv4:port")
+            for script in (START, STOP):
+                self.invoke(f"--world-size={7 - world}", script=script, config=hosts,
+                            reject=f"exactly {7 - world} hosts (got {world})")
+        for script in (START, STOP):
+            for hosts in ("", "a", "a b", "a b c d e"):
+                self.invoke(script=script, DS41_HOSTS=hosts, reject="must list 3 or 4 hosts")
+
+    def test_compat_wrappers(self):
+        scripts = sorted(HERE.glob("cluster*.sh"))
+        self.assertEqual(len(scripts), 7)
+        for script in scripts:
+            self.assertTrue(os.access(script, os.X_OK), f"{script.name} is not executable")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+        with tempfile.TemporaryDirectory() as work:
+            for wrapper, script, world, example in ((START4, START, 4, EXAMPLE), (STOP4, STOP, 4, EXAMPLE),
+                                                    (START3, START, 3, EXAMPLE3), (STOP3, STOP, 3, EXAMPLE3)):
+                code = [line for line in wrapper.read_text().splitlines() if line and not line.startswith("#")]
+                self.assertEqual(len(code), 1, wrapper.name)
+                link = Path(work) / wrapper.name
+                link.symlink_to(wrapper)
+                # Run as a command, not through bash, from another directory and through a symlink.
+                runs = [subprocess.run([*cmd, "--config", example, "--dry-run"], cwd=work, env=env,
+                                       capture_output=True, text=True, timeout=15)
+                        for cmd in ([script, "--world-size", str(world)], [script], [wrapper], [link])]
+                for run in runs:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(GEN.sub("GEN", run.stdout), GEN.sub("GEN", runs[0].stdout))
+
+    def test_failed_launch_rolls_back_every_rank(self):
+        for world, start in ((4, START), (3, START), (4, START4), (3, START3)):
+            with self.subTest(start=start.name, world=world), tempfile.TemporaryDirectory() as work:
+                copy = Path(work) / "scripts"
+                shutil.copytree(HERE, copy, ignore=shutil.ignore_patterns("__pycache__"))
+                # A checkout or an archive can lose the executable bit. The rollback must run anyway.
+                (copy / "cluster_stop.sh").chmod(0o644)
+                (Path(work) / "fake-ssh").write_text(FAKE_SSH)
+                hosts = [f"node{rank}" for rank in range(world)]
+                env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+                env.update(DS41_SSH="bash fake-ssh", DS41_HOSTS=" ".join(hosts), DS41_RUN_DIR="/run-dir",
+                           DS41_PEERS=",".join(f"10.0.0.{rank + 1}:29610" for rank in range(world)))
+                result = subprocess.run(["bash", copy / start.name], cwd=work, env=env, capture_output=True,
+                                        text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("rank 1 (node1): launch FAILED", result.stderr)
+                gen = GEN.search(result.stdout)[0]
+                self.assertIn(f"rolling back generation {gen}", result.stderr)
+                self.assertIn(f"stop: all {world} ranks stopped", result.stderr)
+                self.assertEqual(sorted((Path(work) / "stops").read_text().splitlines()),
+                                 [f"{host} rank={rank} gen={gen}" for rank, host in enumerate(hosts)])
 
     def test_limits(self):
         self.invoke(DS41_PEERS="0.0.0.0:1,192.0.2.2:1,192.0.2.3:1,192.0.2.4:1", reject="DS41_PEERS")
@@ -352,13 +434,14 @@ class LauncherTests(unittest.TestCase):
             self.assertIn(f"acquire {custom_dir}/rank{rank}.lock", stop_out)
         self.assertNotIn("/tmp/ds41_cluster_rank", stop_out)
 
+        self.assertIn('LOCK_FILE="$RUN_DIR/rank${RANK}.lock"', COMMON.read_text())
         start_src = START.read_text()
-        self.assertIn('LOCK_FILE="$RUN_DIR/rank${RANK}.lock"', start_src)
+        self.assertIn('\'"$REMOTE_LIB"\'', start_src)
         self.assertNotIn("/tmp/ds41_cluster_rank", start_src)
         self.assertEqual(start_src.count("make_run_dir\nacquire_rank_lock"), 2)
 
         stop_src = STOP.read_text()
-        self.assertIn('LOCK_FILE="$RUN_DIR/rank${RANK}.lock"', stop_src)
+        self.assertIn('\'"$REMOTE_LIB"\'', stop_src)
         self.assertNotIn("/tmp/ds41_cluster_rank", stop_src)
         self.assertLess(
             stop_src.index("mode=\"$(stat -c %a \"$RUN_DIR\")\""),
@@ -531,7 +614,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(out_vp.count(" --vision --vision-pack ~/models/vision 1214.ds41 --glp ~/vec.gguf --glp-alpha 0.5"), 1)
         self.assertEqual(out_vp.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 3)
 
-        # Both cluster_4x_start.sh --dry-run and cluster_4x_stop.sh --dry-run must accept
+        # Both cluster_start.sh --dry-run and cluster_stop.sh --dry-run must accept
         # the exact same combined config file with DS41_VISION, DS41_VISION_PACK, DS41_GLP_FILE, DS41_GLP_ALPHA.
         combined_cfg = (
             "DS41_VISION=1\n"

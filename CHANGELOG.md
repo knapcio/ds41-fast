@@ -7,6 +7,9 @@
 - **Three nodes behind a switch (`DS41_TP3_SWITCHED=1`, new, default `0`):** a first three-node start needs no direct cables. Each node uses one QSFP port through the RoCE switch, with the addresses and the two devices of a four-node setup. Ranks with different cabling refuse each other in the first handshake. The direct ring stays the default for three nodes, and four nodes are unchanged.
 - **Three-rank shards checked on one GPU (`make test-tp3-shard-oracle-gpu`, new):** runs the weight slices of all three ranks one after the other on one GB10, from synthetic weights or a real pack, and compares them with one rank: attention, shared and routed experts, LM head and sampled tokens. It also puts wrong rank-2 offsets in on purpose and must notice them. Builds with CUDA 13.0 and 13.5, not yet run on a GPU.
 
+- **One launcher for three and four nodes (`scripts/cluster_start.sh`, `scripts/cluster_stop.sh`):** the number of `DS41_HOSTS` selects the mode, and `--world-size 3|4` still works. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` stay as one-line wrappers with the same options and the same output. Start and stop now share `scripts/cluster_common.sh`, so copy the whole `scripts/` directory when you update.
+- **Failed starts always roll back:** the launcher skipped the rollback without a message if the stop script had lost its executable bit. It no longer needs that bit, and it reports a rollback that fails.
+
 ## v0.15.0 — 2026-12-22
 
 Exact prefill inverse-RoPE across all FlashAttention epilogues, faster single-chunk 16K/32K prefill and high-concurrency `C=64` decode on by default, rank-aligned 2,304-row Engram prefill projections, plus opt-in TP4 Vision Encoder (PR #49 by Christopher Owen) and opt-in Layer-20 prefix checkpoints.

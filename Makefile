@@ -923,8 +923,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_scratch_arena_host
 	./$(BUILD)/test_multislot_sync_a1_a3_host
 	python3 -B scripts/rebalance_engram_shards.py --self-test
-	bash -n scripts/cluster_4x_start.sh && bash -n scripts/cluster_4x_stop.sh
-	bash -n scripts/cluster_3x_start.sh && bash -n scripts/cluster_3x_stop.sh
+	for s in scripts/cluster*.sh; do bash -n "$$s" || exit 1; done
 	python3 -B scripts/test_cluster_4x.py
 
 test-pack: $(BUILD)/test_pack
