@@ -28,7 +28,7 @@ The default transport uses a **200G RoCE switch** for the full mesh of six rank 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.14.0 uses startup protocol revision 20.** Upgrade all four ranks together: a cluster that mixes it with an older version refuses to start.
+**v0.15.0 keeps startup protocol revision 20 of v0.14.0, and its new defaults change what the ranks exchange.** Upgrade all four ranks together: the launcher checks binary hashes across all nodes, and under default settings a cluster mixing v0.15.0 with an older version refuses to start.
 
 **Always update both files together, on all four nodes.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the four nodes.
 
@@ -290,6 +290,7 @@ A cached prefix is reused only where every recomputed row runs in the same kerne
 - **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed.
 - **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0), also when the cold run's final chunk has at most 1,024 rows. Its rows run in the kernel class of the cold chunk that covers them.
 - **A longer continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
+- **A text prompt that leaves the cached one in its last 2,176 tokens** can continue from a layer-20 checkpoint below that point (`DS41_L20_CKPT=1`, off by default). The rows below it run layers 20 to 39 again in the prefill kernel class, and the rows after it follow the two rules above.
 - **Anything else**, for example a short follow-up turn in a prompt with images, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
 
 Until v0.7.8, a continuation of at most 1,024 rows ran the small-batch kernels and could differ from a cold prefill. Since v0.12.0 text chunks of up to 1,024 rows run the prefill kernels, which is what makes short text turns exact. `DS41_PREFIX_MICRO_CONT=0` sends them to prefix resume again, as before v0.13.0.
@@ -300,6 +301,23 @@ With the default `DS41_PREFILL_CUBLASLT=1`, 78 of 78 such runs matched a cold pr
 make test-prefix-micro-cont-cublaslt-gpu   # DS41_PREFILL_CUBLASLT=1, the default
 make test-prefix-micro-cont-gpu            # DS41_PREFILL_CUBLASLT=0
 ```
+
+`DS41_L20_CKPT=1` against the replay it replaces, on one GB10 (best of 3 or 4 runs). Four ranks share one GPU there and the network is emulated, so only the ratios mean something; four nodes are not measured yet. "Append only" is a turn that adds the same number of tokens to the cached prompt end, which never uses these checkpoints.
+
+| Context | New tokens | Replay | Layer-20 checkpoint | Speedup | Append only |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 20,000 | 100 | 5,132&nbsp;ms | 2,313&nbsp;ms | 2.2× | 973&nbsp;ms |
+| 20,000 | 280 | 5,265&nbsp;ms | 2,595&nbsp;ms | 2.0× | 1,405&nbsp;ms |
+| 20,000 | 512 | 5,196&nbsp;ms | 2,736&nbsp;ms | 1.9× | 1,693&nbsp;ms |
+| 20,000 | 1,024 | 5,995&nbsp;ms | 2,578&nbsp;ms | 2.3× | 2,029&nbsp;ms |
+| 64,000 | 100 | 4,900&nbsp;ms | 2,636&nbsp;ms | 1.9× | 1,009&nbsp;ms |
+| 64,000 | 280 | 4,851&nbsp;ms | 2,816&nbsp;ms | 1.7× | 1,414&nbsp;ms |
+| 64,000 | 512 | 4,520&nbsp;ms | 2,446&nbsp;ms | 1.8× | 1,694&nbsp;ms |
+| 64,000 | 1,024 | 4,536&nbsp;ms | 2,782&nbsp;ms | 1.6× | 1,907&nbsp;ms |
+| 128,000 | 100 | 4,927&nbsp;ms | 2,585&nbsp;ms | 1.9× | 972&nbsp;ms |
+| 128,000 | 280 | 4,787&nbsp;ms | 2,773&nbsp;ms | 1.7× | 1,438&nbsp;ms |
+| 128,000 | 512 | 4,569&nbsp;ms | 2,398&nbsp;ms | 1.9× | 1,729&nbsp;ms |
+| 128,000 | 1,024 | 4,583&nbsp;ms | 2,760&nbsp;ms | 1.7× | 1,949&nbsp;ms |
 
 The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`, and with images `image_mismatch`, `vision_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. With `DS41_PREFIX_MICRO_CONT=0`, a conversation that grows in short turns pays about 0.3–0.6 s more time to first token per turn at 30–100K context.
 
@@ -314,10 +332,11 @@ Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continua
 | 4,096 | W1/W3 MoE GEMM (P24D/P43A), packed MoE AllGather, FFN norm fused into the router (P43B) |
 | 4,609 | W2 band count; end of the compact queues |
 | 7,168 | Ping-pong Mode 1 |
-| 8,192 / 8,193 | GEMM row split; ping-pong Mode 4. Above about 8,192 rows, each rank's quarter of a half batch exceeds 1,024 rows and dense GEMMs use cuBLASLt |
+| 8,192 / 8,193 | GEMM row split; ping-pong Mode 4. Above about 8,192 rows, each rank's quarter of a half batch exceeds 1,024 rows and dense GEMMs, including the Engram projection, use cuBLASLt |
 | 9,729 | W2 band count |
 | 12,000 | P24D warp-specialized variant |
 | 12,288 | Asymmetric A/B split |
+| 14,336 | Pipelined W1/W3 kernel for a single chunk, up to 16,384 rows. Same output (`DS41_PREFILL_W1W3_PIPE_SINGLE`, `make test-w1w3-pipe-single-gpu`) |
 | 16,384 | L2 pinning |
 
 `tests/prefill_thresholds.txt` lists every row-count comparison in the prefill sources. `test_prefill_thresholds_host` fails when one changes.
@@ -499,7 +518,7 @@ The four ranks process the same sequences. Count the aggregate pool once. Launch
 
 Use `ibv_devinfo` to check the devices and port state. Match the GID index to the RoCEv2 interface on every node. The engine reads the ordered `DS41_PEERS` list. The legacy `DS41_PEERS_RAIL1` list does not configure a second set of engine peers. Keep the four endpoints reachable over the fabric.
 
-The launcher defaults to a preflight and watchdog floor of 3072 MiB available RAM. It also attempts optional memory compaction before launch. Set `DS41_PREBOOT_COMPACT=0` to skip that step.
+The launcher defaults to a preflight and watchdog floor of 3072 MiB available RAM. It also attempts optional cache dropping (`drop_caches=3`) and memory compaction (`compact_memory=1`) before launch so more contiguous 2 MiB GPU blocks are available on long-uptime nodes. Set `DS41_PREBOOT_COMPACT=0` to skip that step.
 
 ## Qualify and measure
 

@@ -34,6 +34,7 @@
 #include "ds41_causal_refiner.cuh"
 #include "ds41_config.h"
 #include "ds41_csa2_cert_tracker.hpp"
+#include "ds41_decode_m192_fast.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_grammar_mask.hpp"
 #include "ds41_prefill_slice.hpp"
@@ -70,6 +71,7 @@
 #include "ds41_pb_cert_bv.hpp"
 #include "ds41_propcal.hpp"
 #include "ds41_prefill_pingpong.hpp"
+#include "ds41_l20_ckpt.hpp"
 #include "ds41_prefill_swa_boundary.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
@@ -1387,6 +1389,9 @@ struct EngramRuntimeProvider {
     // have completed and BEFORE embed + L0 execute on the GPU.
     std::function<void(bool allow_async_roce, bool l1_needed, bool l14_needed)> arm_async_prefill_roce;
 
+    // DS41_ENGRAM_STALL_LOG: called at the start of every forward pass. Null when the log is off.
+    std::function<void(const int32_t* h_slot_ids, int M, bool prefill)> stall_pass;
+
     // Optional external NVMe io_uring readers for L1 (`readers[0]`) and L14 (`readers[1]`).
     std::array<ds41::engram::RawUringEngramReader*, kNumEngramLayers> uring_readers{};
 };
@@ -1652,6 +1657,7 @@ public:
     bool lmhead_pdl_enabled() const noexcept { return lmhead_pdl_enabled_; }
     bool lmhead_g16_enabled() const noexcept { return lmhead_g16_enabled_; }
     int  lmhead_g16_max_rows() const noexcept { return lmhead_g16_max_rows_; }
+    unsigned decode_m192_mask() const noexcept { return decode_m192_mask_; }
     bool dspark_head_g16_enabled() const noexcept { return dspark_head_g16_; }
     bool prefill_superbatch_enabled() const noexcept { return prefill_superbatch_enabled_; }
     uint64_t cublaslt_startup_tag() const noexcept { return cublaslt_startup_tag_; }
@@ -2446,8 +2452,8 @@ public:
     ds41::lmhead_g16::HeadPath lm_head_path(int rows, bool needs_all_logits) const noexcept;
     // DS41_LMHEAD_G16=1 and more rows than it takes: brings the INT8 table back. Call before a capture.
     void prepare_lm_head(int rows, bool needs_all_logits);
-    // d_x_norm_[0..M) -> d_arg_scores_ / d_arg_ids_, M <= 16. exchange: thresholds of all four ranks,
-    // only where the ranks run the ring argmax for the same rows.
+    // d_x_norm_[0..M) -> d_arg_scores_ / d_arg_ids_, in parts above DS41_LMHEAD_G16_MAX_M rows. exchange:
+    // thresholds of all four ranks, once per part, only where the ranks run the ring argmax for the same rows.
     bool run_lmhead_g16(int M, bool exchange, std::string* err_out);
     const CertInt8HeadView* active_dspark_int8_head() const noexcept;
     // Pass 9C / 15S: Build per-group-32 symmetric INT4 DSpark proposal head (~88 MB) from INT8 head (all M >= 1!).
@@ -2521,6 +2527,20 @@ public:
         int keep_len,
         std::string* err_out = nullptr
     );
+    // DS41_L20_CKPT (include/ds41_l20_ckpt.hpp). The slot holds [0, boundary) of the donor's pages
+    // (share_prefix_pages). prepare_l20_resume() is rank-local and may fail on one rank: vote, then either
+    // call rollback_l20_resume() and reset the slot everywhere, or call run_l20_resume() everywhere. That one
+    // uses the ring; like a forward, its failure is fatal. Afterwards prefill [boundary, prompt_len) as from a
+    // checkpoint.
+    bool prepare_l20_resume(int slot_id, int donor_slot, int boundary, int prompt_len, std::string* err_out = nullptr);
+    void rollback_l20_resume() noexcept { ds41::l20_ckpt::rollback(l20_store_, l20_resume_); }
+    bool run_l20_resume(int slot_id, std::string* err_out = nullptr);
+    ds41::l20_ckpt::Meta l20_ckpt_meta(int slot_id) const;
+    // `child_slot` was given the first hit_len tokens of `donor_slot` by other means.
+    void l20_ckpt_inherit(int child_slot, int donor_slot, int hit_len);
+    bool l20_ckpt_active() const noexcept { return l20_store_.ready(); }
+    uint64_t l20_ckpt_startup_tag() const noexcept;
+    const ds41::l20_ckpt::Store& l20_ckpt_store() const noexcept { return l20_store_; }
     // One host collective: every rank contributes local_ok. Returns false only if the transport
     // failed; *all_ok tells whether every rank reported success.
     bool vote_all_ranks(bool local_ok, bool* all_ok);
@@ -3289,6 +3309,9 @@ private:
     l2pf_windows::Span l2pf_head_span_{}; // DS41_L2PF_W1_WQB_TAIL: LM head behind the running segment, or empty
     bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
     bool           forward_is_prefill_    = false; // true while forward_tokens runs a prefill batch
+    unsigned       decode_m192_mask_      = 0u;    // DS41_DECODE_M192_FAST (default 94, startup snapshot)
+    // One bit of it for this pass. False for every prefill chunk, whatever its size, and for sharded prefill.
+    bool m192_on(unsigned bit, int M, bool force_prefill_kernels = false, bool sp_active = false) const noexcept;
     // DS41_MHC_SHARDED (default 1, attention-only; 0 = off): 30-CTA quarter-sharded
     // attention mHC with 288 B/row 3-group wire partials riding the Direct-MR QKV AG.
     bool           mhc_shard_attn_      = false;
@@ -3383,6 +3406,7 @@ private:
     bool           p32k_w2_smem_ready_      = false;
     int            p32k_inter_rank_         = 0;
     bool           w1w3_pipe_ready_         = false; // DS41_PREFILL_W1W3_PIPE=1 and its kernel is configured (startup snapshot)
+    bool           w1w3_pipe_single_        = false; // the same kernel for single chunks: DS41_PREFILL_W1W3_PIPE_SINGLE (default 1)
     int            p32k_shared_inter_max_   = 0;
     ds41::paired_32k::Paired32kDiag paired_32k_diag_{};
     uint8_t*       d_p32k_moe_ag_           = nullptr; // [max_m_pad4, 5376] Chunk 1 A2+B2 packed MoE AG
@@ -3410,6 +3434,38 @@ private:
     bool           p32k_handoff_l20_active_ = false;
     ds41::pingpong::ModeSelectionResult p32k_handoff_pp_sel_{};
     bool           p32k_handoff_glp_folded_ = false;
+
+    // DS41_L20_CKPT: one buffer per rank, carved up by l20_store_.
+    struct L20Capture {
+        std::shared_ptr<ds41::l20_ckpt::Piece> piece;
+        int      slot = -1;
+        uint64_t epoch = 0;
+        std::array<uint32_t, ds41::l20_ckpt::kMaxBoundaries> layers{}; // encoder layers copied, one bit each
+        bool     frontier = false;
+        bool     copy_failed = false;
+    };
+    // Every forward has its own capture; a decode step inside a suspended chunk has none.
+    struct L20CaptureScope {
+        Ds41Tp4Runtime* rt;
+        L20Capture*     outer;
+        L20Capture      own{};
+        L20CaptureScope(Ds41Tp4Runtime* r, bool keep_outer) noexcept : rt(r), outer(r->l20_cap_) {
+            if (!keep_outer) rt->l20_cap_ = nullptr;
+        }
+        ~L20CaptureScope() { rt->l20_cap_ = outer; }
+    };
+    bool init_l20_ckpt(std::string* err_out);
+    void l20_begin_capture(L20Capture& cap, int slot, const ds41::l20_ckpt::ChunkShape& shape, uint32_t prompt_total_len);
+    void l20_tap_window(int layer, const int32_t* slot_ids, const int32_t* positions, int m,
+                        const uint8_t* mxfp8, const __nv_bfloat16* bf16);
+    bool l20_capture_frontier(std::string* err_out);
+    void l20_publish_capture();
+    ds41::l20_ckpt::Store l20_store_;
+    uint8_t*       d_l20_ckpt_ = nullptr;
+    L20Capture*    l20_cap_ = nullptr;
+    ds41::l20_ckpt::Resume l20_resume_{};
+    bool           l20_frontier_active_ = false; // one-shot: d_h4_a_ holds the rows on entry to layer 20
+    bool           l20_incomplete_logged_ = false;
 
     // Pass 15M / Pass 24B: Encoder (L0..L19) + Decoder Cyclic-4 (L20..L36) CQSP-64 full-64-head views
     // (0 extra bytes when rank*.ds41 is unsharded; lazy AllGather + independent fail-closed RAM check if sharded!)

@@ -41,6 +41,8 @@
 #include <unistd.h>
 #include <vector>
 
+#include "ds41_engram_stall_log.hpp"
+
 #if defined(__linux__)
 #include <csignal>
 #include <linux/io_uring.h>
@@ -894,6 +896,13 @@ public:
         stats_ = ReaderStats{};
     }
 
+    // Keeps the slowest batch of all readers that share `sink`, in ns from submit to last completion.
+    // Null, the default, takes no timestamps.
+    void set_slowest_batch_sink(std::atomic<uint64_t>* sink) noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        slowest_batch_ns_ = sink;
+    }
+
     // Submit a batch of 1..N read requests.
     // - Auto-splits any request > max_sqe_bytes (default 128 KiB MDTS).
     // - On Linux io_uring: assigns unique monotonic user_data per SQE, drains
@@ -957,6 +966,7 @@ public:
                                          ? static_cast<uint64_t>(total_segs - non_empty_reqs)
                                          : 0u;
 
+        const uint64_t t_submit = slowest_batch_ns_ ? engram_stall::now_ns() : 0u;
         bool ok = false;
         if (mode == ReadMode::Pread) {
             if (on_first_submit) on_first_submit(on_first_submit_ctx);
@@ -986,6 +996,8 @@ public:
             ok = read_segments_pread_locked(segments_scratch_);
 #endif
         }
+
+        if (slowest_batch_ns_) engram_stall::store_max(*slowest_batch_ns_, engram_stall::now_ns() - t_submit);
 
         if (ok) {
             host_to_gpu_dma_fence();
@@ -1730,6 +1742,7 @@ private:
     CpuDmaLatencyGuard       dma_latency_guard_{false};
     uint64_t                 next_user_data_             = 0u;
     ReaderStats              stats_{};
+    std::atomic<uint64_t>*   slowest_batch_ns_           = nullptr;
     std::vector<ReadSegment> segments_scratch_;
 
 #if defined(__linux__)
@@ -1761,6 +1774,9 @@ private:
 // to [5, 10] ms) to keep Samsung MZALC4T0HBL1-00B07 locked in NVMe PS0 and
 // prevent 25 ms (~1.28 ms penalty) and 120 ms (~10.4 ms penalty) APST wakeups.
 // Uses condition_variable wait_for so stop()/destructor wakes immediately.
+// By default every tick reads page 0, which the drive may serve from its own cache while the flash
+// sleeps. `rotate` reads another page of the file each time (DS41_ENGRAM_KEEPALIVE_ROTATE).
+// `record` measures how late the ticks are and how long their reads take (DS41_ENGRAM_STALL_LOG).
 class EngramApstKeepalive {
 public:
     EngramApstKeepalive() = default;
@@ -1778,7 +1794,9 @@ public:
     bool start(const std::string& path,
                int interval_ms = kDefaultApstIntervalMs,
                bool allow_o_direct_fallback = true,
-               int pin_cpu = -1) {
+               int pin_cpu = -1,
+               bool rotate = false,
+               bool record = false) {
         // P0-10: Serialize entire start()/stop() lifecycle transitions under lifecycle_mu_.
         std::lock_guard<std::mutex> life_lk(lifecycle_mu_);
         stop_locked();
@@ -1825,7 +1843,10 @@ public:
             interval_ms_        = clamped_ms;
             pin_cpu_            = pin_cpu;
             o_direct_active_    = o_direct_ok;
+            rotate_             = rotate;
+            record_             = record;
             stop_requested_     = false;
+            last_offset_.store(0u, std::memory_order_release);
             running_.store(true, std::memory_order_release);
             ticks_completed_.store(0u, std::memory_order_release);
             read_errors_.store(0u, std::memory_order_release);
@@ -1860,6 +1881,10 @@ public:
     }
     uint64_t ticks_completed() const noexcept { return ticks_completed_.load(std::memory_order_acquire); }
     uint64_t read_errors() const noexcept { return read_errors_.load(std::memory_order_acquire); }
+    // File offset of the page read last.
+    uint64_t last_offset() const noexcept { return last_offset_.load(std::memory_order_acquire); }
+    // Stays empty unless start() was told to record.
+    engram_stall::KeepaliveClock& clock() noexcept { return clock_; }
 
 private:
     // Requires lifecycle_mu_ held.
@@ -1894,33 +1919,47 @@ private:
 
         const uint64_t num_pages =
             (aligned_file_bytes_ >= kPageBytes) ? (aligned_file_bytes_ / kPageBytes) : 1u;
-        uint64_t tick = 0u;
+        engram_stall::PageRotation rotation(num_pages);
+#if defined(__linux__)
+        // Buffered fallback: no read-ahead around the pages of the rotation.
+        if (rotate_ && !o_direct_active_) (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+#endif
+        auto tick = [&]() { do_keepalive_read(rotate_ ? rotation.next() * kPageBytes : 0u); };
 
         // Issue an immediate initial 4 KiB read so the drive wakes to PS0 right on start().
-        do_keepalive_read(tick++, num_pages);
+        tick();
 
+        const uint64_t interval_ns = static_cast<uint64_t>(interval_ms_) * 1000000u;
         std::unique_lock<std::mutex> lk(state_mu_);
         while (!stop_requested_) {
+            if (record_) clock_.arm(engram_stall::now_ns() + interval_ns);
             if (cv_.wait_for(lk, std::chrono::milliseconds(interval_ms_), [this]() { return stop_requested_; })) {
                 break;
             }
             lk.unlock();
-            do_keepalive_read(tick++, num_pages);
+            if (record_) clock_.fired(engram_stall::now_ns());
+            tick();
             lk.lock();
         }
+        clock_.disarm();
         running_.store(false, std::memory_order_release);
     }
 
-    void do_keepalive_read(uint64_t tick, uint64_t num_pages) noexcept {
-        // Read a fixed 4 KiB page (offset 0) with O_DIRECT: traverses the real
-        // NVMe submission/completion queues to reset the APST idle timer without
-        // churning FTL/NAND cache entries across the 95 GiB shard.
-        (void)tick;
-        (void)num_pages;
+    // One 4 KiB read with O_DIRECT: goes through the drive's queues and so resets its idle timer.
+    void do_keepalive_read(uint64_t offset) noexcept {
+        const uint64_t t0 = record_ ? engram_stall::now_ns() : 0u;
         ssize_t r = 0;
         do {
-            r = ::pread(fd_, buf_, kPageBytes, 0);
+            r = ::pread(fd_, buf_, kPageBytes, static_cast<off_t>(offset));
         } while (r < 0 && errno == EINTR);
+        if (record_) clock_.read_took(engram_stall::now_ns() - t0);
+#if defined(__linux__)
+        // Buffered fallback: drop the page again, or the rotation would slowly fill the page cache.
+        if (rotate_ && !o_direct_active_) {
+            (void)::posix_fadvise(fd_, static_cast<off_t>(offset), static_cast<off_t>(kPageBytes), POSIX_FADV_DONTNEED);
+        }
+#endif
+        last_offset_.store(offset, std::memory_order_release);
 
         if (r == static_cast<ssize_t>(kPageBytes)) {
             ticks_completed_.fetch_add(1u, std::memory_order_release);
@@ -1940,10 +1979,14 @@ private:
     int                     interval_ms_        = kDefaultApstIntervalMs;
     int                     pin_cpu_            = -1;
     bool                    o_direct_active_    = false;
+    bool                    rotate_             = false;
+    bool                    record_             = false;
     bool                    stop_requested_     = true;
     std::atomic<bool>       running_{false};
     std::atomic<uint64_t>   ticks_completed_{0u};
     std::atomic<uint64_t>   read_errors_{0u};
+    std::atomic<uint64_t>   last_offset_{0u};
+    engram_stall::KeepaliveClock clock_;
     CpuDmaLatencyGuard      dma_latency_guard_{false};
 };
 

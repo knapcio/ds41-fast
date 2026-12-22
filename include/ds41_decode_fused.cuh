@@ -2844,9 +2844,9 @@ __global__ void rt_router_topk6_csr_pdl_p15i_kernel(
     static_assert(THREADS == 256 || THREADS == 512);
     constexpr int N_WARPS = THREADS >> 5;
     constexpr int words = ROW_MASK ? (MAX_M + 31) / 32 : 1;
-    static_assert(MAX_M > 0 && MAX_M <= 128);
+    static_assert(MAX_M > 0 && MAX_M <= 192);
     const int tid = static_cast<int>(threadIdx.x), wid = tid >> 5, lane = tid & 31;
-    __shared__ int32_t sm_counts[words * kNumRoutedExperts];
+    __shared__ int32_t sm_counts[words * kNumRoutedExperts]; // 192 rows: 9.2 KB, 17.7 KB with the arrays below
     __shared__ int32_t sm_exp_base[kNumRoutedExperts];
     __shared__ int16_t sm_eids[MAX_M * kTopK];
     __shared__ float   sm_rw[MAX_M * kTopK];
@@ -5492,7 +5492,7 @@ inline cudaError_t launch_router_unsharded_p12(
     return cudaPeekAtLastError();
 }
 
-// Pass 15M/17E: Standalone PDL TopK-6 + CSR launcher (M <= 128) for runtime call site!
+// Pass 15M/17E: Standalone PDL TopK-6 + CSR launcher (M <= 192) for runtime call site!
 // Uses 256T (8 warps) for M <= 8 and 512T (16 warps = 1 pass!) for M = 9..16.
 template <RouterSelect SEL>
 inline cudaError_t launch_router_topk6_csr_p15i_select(
@@ -5503,7 +5503,12 @@ inline cudaError_t launch_router_topk6_csr_p15i_select(
     int M, cudaStream_t stream, int pdl_override, uint16_t* tap
 ) {
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
-    if (M > 64) {
+    if (M > 128) { // DS41_DECODE_M192_FAST bit 16
+        rt_router_topk6_csr_pdl_p15i_kernel<false, 512, 192, true, SEL><<<1, 512, 0, stream>>>(
+            raw_scores, gate_bias, bias_dtype, out_ids, out_weights,
+            active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot,
+            out_num_active, out_work_ctr, M, tap);
+    } else if (M > 64) {
         rt_router_topk6_csr_pdl_p15i_kernel<false, 512, 128, true, SEL><<<1, 512, 0, stream>>>(
             raw_scores, gate_bias, bias_dtype, out_ids, out_weights,
             active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot,

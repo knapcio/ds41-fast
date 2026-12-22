@@ -3,6 +3,7 @@
 #include "ds41_conc_unify.hpp"
 #include "ds41_decode_graph.hpp"
 #include "ds41_dspark_svd_head.cuh"
+#include "ds41_decode_m192_fast.hpp"
 #include "ds41_decode_m32_fast.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
@@ -623,6 +624,25 @@ int main() {
         CHECK(ds41::verify_cluster_agreement(c_m64.data(), 4, &err));
         c_m64[3].binary_digest_u64 = base_d;
         assert_fails_with(c_m64, "rank 3", "binary_digest_u64");
+        // DS41_DECODE_M192_FAST: off is the digest from before the flag. A rank with another mask would
+        // shard other reads and miss exchanges of the LM head.
+        CHECK(ds41::m192_fast::fold_startup_agreement(base_d, 0u) == base_d);
+        CHECK(ds41::m192_fast::fold_startup_agreement(base_d, ds41::m192_fast::parse("0")) == base_d);
+        // Unset, empty, "1" and "94" are one setting, on since v0.15.0: ranks may mix them, but not with "0".
+        CHECK(ds41::m192_fast::fold_startup_agreement(base_d, ds41::m192_fast::parse(nullptr)) != base_d);
+        for (const char* v : {"", "1", "94"})
+            CHECK(ds41::m192_fast::fold_startup_agreement(base_d, ds41::m192_fast::parse(v)) ==
+                  ds41::m192_fast::fold_startup_agreement(base_d, ds41::m192_fast::parse(nullptr)));
+        for (unsigned mask : {2u, 4u, 32u, 64u, 128u, static_cast<unsigned>(ds41::m192_fast::kAll),
+                              static_cast<unsigned>(ds41::m192_fast::kKnown)}) {
+            auto c_m192 = make_cluster(true);
+            for (auto& r : c_m192) r.binary_digest_u64 = ds41::m192_fast::fold_startup_agreement(base_d, mask);
+            CHECK(ds41::verify_cluster_agreement(c_m192.data(), 4, &err));
+            c_m192[2].binary_digest_u64 = base_d;
+            assert_fails_with(c_m192, "rank 2", "binary_digest_u64");
+            c_m192[2].binary_digest_u64 = ds41::m192_fast::fold_startup_agreement(base_d, mask ^ 8u);
+            assert_fails_with(c_m192, "rank 2", "binary_digest_u64");
+        }
         auto c_dense = make_cluster(true);
         for (auto& r : c_dense) r.binary_digest_u64 = g16_d;
         c_dense[2].binary_digest_u64 = g16_dense_d;

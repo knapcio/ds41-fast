@@ -205,6 +205,28 @@ void test_higham_mxf4_soundness_and_pruning() {
     CHECK(!nan_cert.finalized && !std::isfinite(page_ub_host(q_ones.data(), iw_ones.data(), nan_cert)),
           "NaN page must fail closed to +INF");
 
+    // NaN scale (UE8M0 = 255) in any of the 4 blocks -> fail-closed (+INF). With negative head weights such a key
+    // scores 0, the best score possible, while a certificate that reads the block as zeros allows less than that.
+    {
+        std::array<float, ds41::kIndexHeads> iw_neg{};
+        iw_neg.fill(-0.25f);
+        for (int blk = 0; blk < 4; ++blk) {
+            std::vector<float> page = identical_page, as_zeros = identical_page;
+            for (int d = blk * 32; d < blk * 32 + 32; ++d) {
+                page[9u * 128u + static_cast<size_t>(d)]     = decode_fp4_e2m1_nibble(3u) * ue8m0_to_float(255u);
+                as_zeros[9u * 128u + static_cast<size_t>(d)] = 0.0f;
+            }
+            const float score = exact_mxf4_relu_score(q_ones.data(), iw_neg.data(), page.data() + 9u * 128u);
+            CHECK(score == 0.0f, "block %d: a NaN key must score 0, got %.9g", blk, static_cast<double>(score));
+            const auto cert = build_page_cert_host(page.data(), true);
+            CHECK(!cert.finalized && !std::isfinite(cert.r_lo_up) && !std::isfinite(cert.r_hi_up) &&
+                      !std::isfinite(page_ub_host(q_ones.data(), iw_neg.data(), cert)),
+                  "block %d: a page with a NaN scale must fail closed to +INF", blk);
+            const float ub = page_ub_host(q_ones.data(), iw_neg.data(), build_page_cert_host(as_zeros.data(), true));
+            CHECK(ub < score, "block %d: control bound %.9g is not below the score", blk, static_cast<double>(ub));
+        }
+    }
+
     // NaN in iw -> fail-closed (+INF)
     auto iw_nan = iw_ones;
     iw_nan[3] = std::numeric_limits<float>::quiet_NaN();

@@ -53,6 +53,7 @@
 #include "ds41_force_prefill_fast.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -159,6 +160,7 @@ enum : int32_t {
     kLevelOff     = 0,
     kLevelStrict  = 1,
     kLevelCone    = 2,
+    kLevelL20     = 3, // DS41_L20_CKPT (include/ds41_l20_ckpt.hpp); never a DS41_PREFIX_RESUME setting
 };
 
 // DS41_PREFIX_RESUME: unset or empty -> 2 (cone-minimal, default), 0 off, 1 strict,
@@ -247,6 +249,9 @@ struct Plan {
     // Rows of the first replay chunk. It always ends on a cold chunk boundary (a multiple of
     // C) or at P, so every later replay chunk is identical to the cold run's chunk.
     int32_t first_chunk  = 0;
+    // kLevelL20 only: as in CkptGateResult.
+    bool    micro               = false;
+    bool    force_prefill_class = false;
 
     int32_t replay_rows() const noexcept { return found ? (prompt_len - replay_start) : 0; }
 };
@@ -374,6 +379,42 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
     return (b.replay_start > a.replay_start) ? b : a;
 }
 
+// The resume of one submit: a plan and the slot it starts from.
+struct ResumeChoice {
+    Plan    plan{};
+    int32_t donor  = -1;
+    bool    unsafe = false; // DS41_PREFIX_RESUME_VALIDATION only
+};
+// The plans that a submit replaced by a better one, for when it cannot use that one. A Layer-20 plan takes the
+// place of a replay plan, and a running donor or a hold (DS41_PREFIX_INFLIGHT_SHARE) that of either. After the
+// last of them comes the checkpoint match, then a cold prefill.
+class ResumeFallbacks {
+public:
+    void displace(const ResumeChoice& c) noexcept {
+        if (c.plan.found && n_ < left_.size()) left_[n_++] = c;
+    }
+    // Some rank voted `refused` down. A Layer-20 plan is followed by the replay plan it displaced. After any
+    // other plan the submit tries no second resume.
+    void voted_down(const Plan& refused) noexcept {
+        if (refused.level != kLevelL20) n_ = 0;
+    }
+    // Donor of the next plan, -1 if there is none.
+    int32_t donor() const noexcept { return n_ > 0 ? left_[n_ - 1].donor : -1; }
+    // The next plan whose donor is still parked. Not found if there is none.
+    template <class IsParked>
+    ResumeChoice take(IsParked&& is_parked) {
+        while (n_ > 0) {
+            const ResumeChoice c = left_[--n_];
+            if (is_parked(c.donor)) return c;
+        }
+        return {};
+    }
+
+private:
+    std::array<ResumeChoice, 2> left_{};
+    size_t n_ = 0;
+};
+
 // Startup-agreement capability: folded into the startup protocol revision whenever resume is
 // enabled, so a peer without (or with a different) resume protocol fails closed at boot.
 // Version 4: CMD_ADOPT_PARKED also carries kAdoptFlagShare (DS41_PREFIX_SHARE) and truncation
@@ -448,7 +489,10 @@ inline constexpr uint32_t kAdoptFlagResume = 0x00010000u;
 // the donor's whole pages below hit (shared), a private copy of the partial tail page and the
 // donor's checkpoint snapshot; the donor stays parked and unchanged.
 inline constexpr uint32_t kAdoptFlagShare = 0x00020000u;
-inline constexpr uint32_t kAdoptFlagMask = kAdoptFlagResume | kAdoptFlagShare;
+// DS41_L20_CKPT: resume from a Layer-20 checkpoint of the donor. Payload int32 {boundary, prompt_len, donor_slot}.
+// Ranks agree at startup on ds41::l20_ckpt::startup_tag, so only peers that know this flag receive it.
+inline constexpr uint32_t kAdoptFlagL20 = 0x00040000u;
+inline constexpr uint32_t kAdoptFlagMask = kAdoptFlagResume | kAdoptFlagShare | kAdoptFlagL20;
 inline constexpr bool adopt_has_payload(uint32_t flags) noexcept { return (flags & kAdoptFlagMask) != 0u; }
 
 // DS41_PREFIX_SHARE (default 1; "0" = consuming adoption as before).

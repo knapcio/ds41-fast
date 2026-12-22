@@ -714,7 +714,8 @@ l2pf_windows::Span Ds41Tp4Runtime::engram_wkv_head_span(const LayerWeights& lw, 
     const Fp8WeightView& w = lw.engram.wkv;
     const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
-            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
+            m192_on(ds41::m192_fast::kEngramWkv, M));
     if (!sharded || !w.valid() || w.rows != kEngramKvOutDim || w.cols != kEngramFlatDim) return {};
     const size_t shard = static_cast<size_t>(kEngramKvOutDim / 4) * kEngramFlatDim;
     return l2pf_windows::span_head({w.weight + static_cast<size_t>(weights_->rank()) * shard, shard},
@@ -734,7 +735,8 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
         d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_engram_wkv(
             W, M, kEngramKvOutDim, static_cast<bool>(comm_.allgather_bf16),
-            comm_.ring_decode_ag_enabled, sp_active);
+            comm_.ring_decode_ag_enabled, sp_active,
+            m192_on(ds41::m192_fast::kEngramWkv, M, force_prefill_class_active_, sp_active));
     if (d_unique_src != nullptr) {
         ds41::engram_dedup_p24d::launch_engram_gather_quant_mxfp8(
             d_rows_src, d_unique_src, d_act_fp8_, d_act_scale_, M, kEngramFlatDim, stream_);

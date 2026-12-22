@@ -352,6 +352,87 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             vis_tx_guard.active = false;
             return DS41_OK;
         }
+        case WorkerPollStatus::CmdVisionEncode: {
+            if (!engine->vision_enabled || !engine->vision_tp_enabled ||
+                !engine->use_tp4_runtime || !engine->vision_encoder.is_ready()) {
+                std::fprintf(stderr,
+                    "[ds41_engine] worker rank=%u FATAL: received CmdVisionEncode while TP vision is inactive\n",
+                    engine->cfg.rank);
+                engine->cluster.abort_after_vision_fault();
+                return DS41_ERR_INTERNAL;
+            }
+            const ds41::vision_tp::WireVisionEncodeHeader ehdr = engine->cluster.last_worker_vis_encode_hdr();
+            struct WorkerVisEncGuard {
+                ds41_engine_t* eng = nullptr;
+                const ds41::vision_tp::WireVisionEncodeHeader& hdr;
+                bool active = true;
+                ~WorkerVisEncGuard() noexcept {
+                    if (!active || !eng) return;
+                    (void)eng->cluster.send_vision_encode_ack(hdr, /*ok=*/false);
+                    eng->cluster.abort_after_vision_fault();
+                }
+            } vis_enc_guard{engine, ehdr, true};
+
+            const ds41::vision::VisionGrid1214 grid{ehdr.n_vit_h, ehdr.n_vit_w};
+            std::string enc_err;
+            __nv_bfloat16* d_patches = engine->vision_encoder.ensure_bf16_patch_stage(grid, &enc_err);
+            if (!d_patches) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode patch stage failed: %s\n",
+                             engine->cfg.rank, enc_err.c_str());
+                return DS41_ERR_INTERNAL;
+            }
+            cudaStream_t vs = engine->tp4_runtime.stream();
+            const bool is_roce_patches = (ehdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) != 0u;
+            if (is_roce_patches) {
+                const ds41::vision_roce::WireVisionRoceHeader whdr = engine->cluster.last_worker_vis_encode_roce_hdr();
+                if (!engine->cluster.ring_bcast_root0_bytes(
+                        nullptr, d_patches, static_cast<size_t>(ehdr.patch_bytes),
+                        static_cast<size_t>(whdr.chunk_cap_bytes), vs, ehdr.encode_seq, nullptr)) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode RoCE patch rx failed\n",
+                                 engine->cfg.rank);
+                    return DS41_ERR_INTERNAL;
+                }
+            } else {
+                const auto& hp = engine->cluster.last_worker_vis_encode_patches();
+                if (hp.size() * sizeof(uint16_t) != static_cast<size_t>(ehdr.patch_bytes) ||
+                    cudaMemcpyAsync(d_patches, hp.data(), ehdr.patch_bytes, cudaMemcpyHostToDevice, vs) != cudaSuccess) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode H2D patch copy failed\n",
+                                 engine->cfg.rank);
+                    return DS41_ERR_INTERNAL;
+                }
+            }
+            const ds41::vision::VisionAllReduceF32Fn ar_cb =
+                [engine](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
+                    return engine->cluster.vision_allreduce_f32(d_buf, num_elems, stream, seq);
+                };
+            const uint32_t seq_base = ehdr.encode_seq * 128u;
+            if (!engine->vision_encoder.encode_and_assemble_span_tp(
+                    d_patches, grid, /*d_span_out_bf16=*/nullptr, ar_cb, seq_base, vs,
+                    ds41::vision::VisionConfig1214{}, &enc_err)) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode TP4 encode failed: %s\n",
+                             engine->cfg.rank, enc_err.c_str());
+                return DS41_ERR_INTERNAL;
+            }
+            if (cudaStreamSynchronize(vs) != cudaSuccess) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode stream sync failed\n",
+                             engine->cfg.rank);
+                engine->tp4_runtime.mark_teardown_quarantined();
+                return DS41_ERR_INTERNAL;
+            }
+            // A timed-out GPU ring wait only sets the ring fault; the stream still completes.
+            if (!engine->cluster.probe_ring_pending_nonpoisoning()) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode ring fault during encode\n",
+                             engine->cfg.rank);
+                return DS41_ERR_INTERNAL;
+            }
+            if (!engine->cluster.send_vision_encode_ack(ehdr, /*ok=*/true)) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode acknowledgment not sent\n",
+                             engine->cfg.rank);
+                return DS41_ERR_INTERNAL;
+            }
+            vis_enc_guard.active = false;
+            return DS41_OK;
+        }
         case WorkerPollStatus::CmdGrammarMask: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
                 return DS41_ERR_INTERNAL;
@@ -479,18 +560,22 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 }
                 return DS41_OK;
             }
-            if ((static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagResume) != 0u) {
+            if ((static_cast<uint32_t>(spec_k_cmd) &
+                 (ds41::prefix_resume::kAdoptFlagResume | ds41::prefix_resume::kAdoptFlagL20)) != 0u) {
                 // DS41_PREFIX_RESUME: child slot = reset_slot_id, positions = {replay_start, keep_len, donor}.
+                // DS41_L20_CKPT: positions = {boundary, prompt_len, donor}.
                 // Always takes part in the all-rank vote (a malformed command votes "no"); a failed
                 // vote rolls the child back locally and is not an error.
                 const bool well_formed = positions.size() >= 3u;
+                const bool l20 = (static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagL20) != 0u;
                 bool committed = false;
                 if (!prefix_resume_apply_and_vote_locked(
                         engine, reset_slot_id,
                         well_formed ? positions[2] : -1,
                         well_formed ? positions[0] : 0,
-                        well_formed ? positions[1] : 0,
-                        &committed)) {
+                        well_formed ? positions[l20 ? 0 : 1] : 0,
+                        // Never 0 with the flag: a rejected command must roll back the store here too.
+                        &committed, l20 ? std::max(1, well_formed ? positions[1] : 0) : 0)) {
                     return DS41_ERR_INTERNAL;
                 }
                 return DS41_OK;

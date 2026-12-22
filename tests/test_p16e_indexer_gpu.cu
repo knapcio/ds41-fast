@@ -32,15 +32,16 @@
 //       256 rows at 1K..256K tokens, on one rank and split over four: identical indices and counts.
 //     - Large chunk, small chunk, large chunk on ONE certificate workspace: no stale certificates.
 //     - ms/call per row count and the row count from which Q4 is faster.
+//   NaN scales (argument `nan`): a page with a UE8M0 = 255 block gets +INF radii and is never pruned.
 //
 // Build on GB10 (spark-02 / spark-01):
 //   nvcc -std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a -I. -Iinclude \
 //     -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1 \
 //     tests/test_p16e_indexer_gpu.cu src/gpu_direct_ring.cpp -lcuda -lpthread \
 //     -o build/test_p16e_indexer_gpu        (or: make build/test_p16e_indexer_gpu)
-// Run: build/test_p16e_indexer_gpu [1|2|4|5|fallback]
+// Run: build/test_p16e_indexer_gpu [1|2|4|5|fallback|nan]
 //   make test-prefill-indexer-q8-gpu = part 4 (or q8), make test-prefill-indexer-fallback-gpu = fallback,
-//   part 5 belongs to make test-micro-ttft-fast-gpu
+//   make test-prefill-indexer-nan-gpu = nan, part 5 belongs to make test-micro-ttft-fast-gpu
 // ============================================================================
 
 #include "ds41_config.h"
@@ -1834,6 +1835,96 @@ void run_part5_shared_certs(Q8Bench& B) {
                 "         (control: a small Q4 chunk does overwrite them, the tracker has to be reset)\n");
 }
 
+// A block whose scale is the NaN code of UE8M0 (255) decodes to NaN in the tensor cores, and the ReLU turns the
+// NaN dot product into 0. With negative head weights that is the best score there is, so these keys belong in the
+// top 512. Certificates up to v0.14.0 read the block as zeros, gave its page a finite bound and pruned it.
+void run_nan_scale_pages() {
+    std::printf("\n================================================================================\n");
+    std::printf("NaN SCALES: a page with a UE8M0 = 255 block must never be pruned\n");
+    std::printf("================================================================================\n");
+    init_longctx_mxf4_attributes();
+    CHECK_CUDA(init_csa2_prefill_prune_attributes());
+    Q8Bench B;
+    B.init();
+    constexpr int kPages = 512, kNanPage = 300, M = 64, c_len = kPages * 64, layer = 2, src = 0;
+    std::mt19937 rng(255);
+    // Queries near +1 in every dimension and negative head weights. Keys: every 16th page has values near 0.5
+    // (the best ordinary scores), the others are near 1.0 and can be pruned.
+    std::vector<uint16_t> iq(static_cast<size_t>(M) * kIndexHeads * 128u);
+    for (auto& v : iq) v = static_cast<uint16_t>(0x3F80u + (rng() & 0x1Fu)); // BF16 1.0 .. 1.24
+    std::vector<float> iw(static_cast<size_t>(M) * kIndexHeads);
+    for (auto& v : iw) v = -0.25f - static_cast<float>(rng() & 0xFFu) / 512.0f;
+    CHECK_CUDA(cudaMemcpy(B.d_iq_bf16, iq.data(), iq.size() * sizeof(iq[0]), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(B.d_iw, iw.data(), iw.size() * sizeof(iw[0]), cudaMemcpyHostToDevice));
+    lctx_pack_iq_bf16_to_mxf4_kernel<<<M, 128>>>(B.d_iq_bf16, B.d_iq, nullptr, M);
+    std::vector<int32_t> pos(M);
+    for (int i = 0; i < M; ++i) pos[i] = 2 * c_len - M + i;
+    B.set_positions(pos);
+
+    std::vector<PackedIndexPage> keys(kPages);
+    for (int p = 0; p < kPages; ++p) {
+        const bool good = (p % 16) == 3;
+        for (int k = 0; k < 64; ++k) {
+            for (int b = 0; b < 64; ++b) {
+                auto nib = [&] { return (good && (rng() % 10u) != 0u) ? 1u : 2u; }; // E2M1 0.5 or 1.0
+                const uint32_t lo = nib();
+                keys[p].values[k][b] = static_cast<uint8_t>(lo | (nib() << 4));
+            }
+            for (int s = 0; s < 4; ++s) keys[p].scales[k][s] = 127u;
+        }
+    }
+    struct Case { const char* tag; int k0, k1, blk; };
+    const Case cases[] = {{"whole page, block 0", 0, 64, 0}, {"whole page, block 1", 0, 64, 1},
+                          {"whole page, block 2", 0, 64, 2}, {"whole page, block 3", 0, 64, 3},
+                          {"one key, block 0", 17, 18, 0},   {"last key, block 3", 63, 64, 3}};
+    for (const Case& c : cases) {
+        B.h_logical = keys;
+        for (int k = c.k0; k < c.k1; ++k) B.h_logical[kNanPage].scales[k][c.blk] = 255u;
+        B.write_keys(src, 0, c_len);
+
+        B.clear(0, M);
+        B.run_q4(0, M, layer, src);
+        // The premise: the exhaustive scan ranks the NaN keys first.
+        const auto top = B.fetch(B.d_topk[0], static_cast<size_t>(M) * kIndexTopK);
+        for (int m = 0; m < M; ++m)
+            for (int k = c.k0; k < c.k1; ++k) {
+                const int32_t* row = top.data() + static_cast<size_t>(m) * kIndexTopK;
+                CHECK(std::find(row, row + kIndexTopK, kNanPage * 64 + k) != row + kIndexTopK,
+                      "%s: the exhaustive scan does not select NaN key %d in row %d", c.tag, k, m);
+            }
+
+        uint64_t st[2][2]{};
+        CHECK_CUDA(cudaMemset(B.d_stats, 0, sizeof(st[0])));
+        B.clear(1, M);
+        B.run_q4_pruned(1, M, c_len, layer, src, B.d_stats);
+        CHECK_CUDA(cudaMemcpy(st[0], B.d_stats, sizeof(st[0]), cudaMemcpyDeviceToHost));
+        B.expect_same(c.tag, "Q4 pruned", M);
+        float r_lo = 0.0f, r_hi = 0.0f;
+        CHECK_CUDA(cudaMemcpy(&r_lo, B.full.d_r_lo + kNanPage, sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(&r_hi, B.full.d_r_hi + kNanPage, sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK(std::isinf(r_lo) && std::isinf(r_hi), "%s: the certificate radii are %g and %g, expected +INF", c.tag,
+              static_cast<double>(r_lo), static_cast<double>(r_hi));
+
+        CertTracker tr;
+        CHECK_CUDA(cudaMemset(B.d_stats, 0, sizeof(st[1])));
+        B.clear(1, M);
+        B.run_q8_pruned(1, tr, M, c_len, layer, src, B.d_stats);
+        CHECK_CUDA(cudaMemcpy(st[1], B.d_stats, sizeof(st[1]), cudaMemcpyDeviceToHost));
+        B.expect_same(c.tag, "Q8 pruned", M);
+
+        B.clear(1, M);
+        run_small_radix(B, 1, M, c_len, layer, src, true);
+        B.expect_same(c.tag, "radix, pruned", M);
+
+        const double pct[2] = {100.0 * static_cast<double>(st[0][1]) / static_cast<double>(std::max<uint64_t>(1, st[0][0])),
+                               100.0 * static_cast<double>(st[1][1]) / static_cast<double>(std::max<uint64_t>(1, st[1][0]))};
+        CHECK(pct[0] > 50.0 && pct[1] > 50.0, "%s: pruning is not active (%.1f%% and %.1f%%)", c.tag, pct[0], pct[1]);
+        std::printf("  [PASS] %-20s radii +INF, Q4/Q8/radix pruned equal the exhaustive scan (%.1f%% / %.1f%% of the"
+                    " page checks pruned)\n", c.tag, pct[0], pct[1]);
+    }
+    B.destroy();
+}
+
 void run_part5_small_prefill_indexer() {
     std::printf("\n================================================================================\n");
     std::printf("PART 5: DS41_FORCE_PREFILL_FAST bit 2 (radix indexer + page pruning vs Q4)\n");
@@ -1934,8 +2025,8 @@ int main(int argc, char** argv) {
     const char* only = (argc > 1) ? argv[1] : nullptr;
     std::printf("=== Pass 16E Blackwell GB10 GPU 0-ULP Verification & Silicon Benchmark ===\n");
     if (only && std::strcmp(only, "1") != 0 && std::strcmp(only, "2") != 0 && std::strcmp(only, "4") != 0 &&
-        std::strcmp(only, "q8") != 0 && std::strcmp(only, "fallback") != 0 && std::strcmp(only, "5") != 0) {
-        std::fprintf(stderr, "unknown part '%s': use 1, 2, 4 (or q8), 5 or fallback\n", only);
+        std::strcmp(only, "q8") != 0 && std::strcmp(only, "fallback") != 0 && std::strcmp(only, "5") != 0 && std::strcmp(only, "nan") != 0) {
+        std::fprintf(stderr, "unknown part '%s': use 1, 2, 4 (or q8), 5, fallback or nan\n", only);
         return 2;
     }
     if (!only || std::strcmp(only, "1") == 0) run_part1_csa2_prefill_pruner();
@@ -1946,6 +2037,7 @@ int main(int argc, char** argv) {
     }
     if (only && std::strcmp(only, "fallback") == 0) run_part4_q4_fallback_only();
     if (!only || std::strcmp(only, "5") == 0) run_part5_small_prefill_indexer();
+    if (!only || std::strcmp(only, "nan") == 0) run_nan_scale_pages();
     std::printf("\nALL PASS 16E GB10 GPU TESTS PASSED (0/512 DIFFS, 0-ULP EXACT)!\n");
     return 0;
 }

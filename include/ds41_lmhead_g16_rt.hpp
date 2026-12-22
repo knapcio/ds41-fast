@@ -84,6 +84,7 @@ struct HeadCaps {
     bool certified     = false; // allowed by the batch-invariance settings
     bool g16           = false; // both 4-bit planes are resident
     int  g16_max_rows  = kMaxRows; // DS41_LMHEAD_G16_MAX_M
+    int  g16_parts_max = 0;     // DS41_DECODE_M192_FAST bit 64: up to that many rows in parts of g16_max_rows
     bool int8          = false; // the raw INT8 table is resident
     int  int8_max_m    = 0;
 };
@@ -92,7 +93,8 @@ struct HeadCaps {
 // screen skips.
 constexpr HeadPath select_head_path(int rows, bool needs_all_logits, const HeadCaps& c) noexcept {
     if (rows < 1 || needs_all_logits || !c.bf16_head || !c.certified) return HeadPath::kDense;
-    if (c.g16 && rows <= c.g16_max_rows) return HeadPath::kG16;
+    // Before INT8: that table may be resident on some ranks only, and they would miss the exchange.
+    if (c.g16 && (rows <= c.g16_max_rows || rows <= c.g16_parts_max)) return HeadPath::kG16;
     if (c.int8 && rows <= c.int8_max_m) return HeadPath::kInt8;
     return HeadPath::kDense;
 }

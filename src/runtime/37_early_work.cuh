@@ -192,7 +192,8 @@ bool Ds41Tp4Runtime::start_seam_prefetch(std::string* err_out) {
 bool Ds41Tp4Runtime::early_l14_active(int M, bool split_graph) const noexcept {
     const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
-            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
+            m192_on(ds41::m192_fast::kEngramWkv, M, force_prefill_class_active_));
     // Without the Direct-MR ring the host links first wait for the main stream (drain_legacy_qp_gpu_reads),
     // which would hold layer 14 back instead of helping it.
     return ew::engram_l14_on(early_mask_, M, split_graph, sharded,
@@ -205,7 +206,8 @@ bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
     const Fp8WeightView& wkv = weights_->layer(ds41::kEngramLayers[1]).engram.wkv;
     const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
-            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
+            m192_on(ds41::m192_fast::kEngramWkv, M, force_prefill_class_active_));
     if (!sharded) {
         launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, d_engram_kv_l14_, true,
                           M, kEngramKvOutDim, kEngramFlatDim, 0, 0, s_early_);

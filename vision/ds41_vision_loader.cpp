@@ -24,17 +24,20 @@ struct TensorSpec {
     uint32_t    ndim;
     uint64_t    shape[4];
     uint64_t    nbytes;
+    ds41::vision_tp::VisionTensorShardKind shard_kind;
 };
 
-std::vector<TensorSpec> build_expected_specs() {
+std::vector<TensorSpec> build_expected_specs(uint32_t tp_size = 1u) {
     using C = VisionConfig1214;
+    using K = ds41::vision_tp::VisionTensorShardKind;
+    const uint64_t div = (tp_size > 1u) ? static_cast<uint64_t>(tp_size) : 1ULL;
     std::vector<TensorSpec> s;
     s.reserve(C::kExpectedTensors);
-    auto add1 = [&](const std::string& n, uint64_t d0) {
-        s.push_back({n, 1u, {d0, 0, 0, 0}, d0 * 2ULL});
+    auto add1 = [&](const std::string& n, uint64_t d0, K k = K::Replicated) {
+        s.push_back({n, 1u, {d0, 0, 0, 0}, d0 * 2ULL, k});
     };
-    auto add2 = [&](const std::string& n, uint64_t d0, uint64_t d1) {
-        s.push_back({n, 2u, {d0, d1, 0, 0}, d0 * d1 * 2ULL});
+    auto add2 = [&](const std::string& n, uint64_t d0, uint64_t d1, K k = K::Replicated) {
+        s.push_back({n, 2u, {d0, d1, 0, 0}, d0 * d1 * 2ULL, k});
     };
 
     add2("vision.patch_embed.proj.weight", C::kHidden, C::kPatchDim);
@@ -42,18 +45,18 @@ std::vector<TensorSpec> build_expected_specs() {
     for (uint32_t i = 0u; i < C::kNumLayers; ++i) {
         const std::string b = "vision.blocks." + std::to_string(i) + ".";
         add1(b + "norm1.weight", C::kHidden);
-        add2(b + "attn.wqkv.weight", 3ULL * C::kHidden, C::kHidden);
-        add1(b + "attn.wqkv.bias", 3ULL * C::kHidden);
-        add2(b + "attn.wo.weight", C::kHidden, C::kHidden);
+        add2(b + "attn.wqkv.weight", (3ULL * C::kHidden) / div, C::kHidden, K::Row3);
+        add1(b + "attn.wqkv.bias", (3ULL * C::kHidden) / div, K::Row3);
+        add2(b + "attn.wo.weight", C::kHidden, C::kHidden / div, K::Col);
         add1(b + "attn.wo.bias", C::kHidden);
         add1(b + "norm2.weight", C::kHidden);
-        add2(b + "mlp.w1.weight", 2ULL * C::kMlpInter, C::kHidden);
-        add2(b + "mlp.w2.weight", C::kHidden, C::kMlpInter);
+        add2(b + "mlp.w1.weight", (2ULL * C::kMlpInter) / div, C::kHidden, K::Row2);
+        add2(b + "mlp.w2.weight", C::kHidden, C::kMlpInter / div, K::Col);
     }
     add1("vision.norm.weight", C::kHidden);
-    add2("aligner.w1.weight", C::kTextHidden, C::kAlignerInDim);
-    add1("aligner.w1.bias", C::kTextHidden);
-    add2("aligner.w2.weight", C::kTextHidden, C::kTextHidden);
+    add2("aligner.w1.weight", C::kTextHidden / div, C::kAlignerInDim, K::Row);
+    add1("aligner.w1.bias", C::kTextHidden / div, K::Row);
+    add2("aligner.w2.weight", C::kTextHidden, C::kTextHidden / div, K::Col);
     add1("aligner.w2.bias", C::kTextHidden);
     add1("image_start", C::kTextHidden);
     add1("image_newline", C::kTextHidden);
@@ -211,11 +214,12 @@ bool verify_vision_pack_host(
     return true;
 }
 
-bool pack_has_all_vision_tensors(
+static bool pack_matches_vision_specs(
     const ds41::pack::PackVmmLoader& loader,
+    uint32_t tp_size,
     std::string* err_out
 ) {
-    const auto specs = build_expected_specs();
+    const auto specs = build_expected_specs(tp_size);
     for (const auto& sp : specs) {
         const ds41::pack::TensorEntry* e = loader.find(sp.name);
         if (!e) {
@@ -240,6 +244,42 @@ bool pack_has_all_vision_tensors(
         }
     }
     return true;
+}
+
+ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout(
+    const ds41::pack::PackVmmLoader& loader,
+    std::string* err_out
+) {
+    using ds41::vision_tp::VisionWeightLayout;
+    const ds41::pack::TensorEntry* probe = loader.find("vision.blocks.0.attn.wqkv.weight");
+    if (!probe) {
+        (void)set_err(err_out, "pack missing vision tensor: vision.blocks.0.attn.wqkv.weight");
+        return VisionWeightLayout::None;
+    }
+    if (probe->ndim == 2u && probe->shape[0] == 3ULL * VisionConfig1214::kHidden &&
+        probe->shape[1] == VisionConfig1214::kHidden) {
+        if (pack_matches_vision_specs(loader, 1u, err_out)) {
+            return VisionWeightLayout::Replicated;
+        }
+        return VisionWeightLayout::None;
+    }
+    if (probe->ndim == 2u &&
+        probe->shape[0] == (3ULL * VisionConfig1214::kHidden) / ds41::vision_tp::kVisionTpWorldSize &&
+        probe->shape[1] == VisionConfig1214::kHidden) {
+        if (pack_matches_vision_specs(loader, ds41::vision_tp::kVisionTpWorldSize, err_out)) {
+            return VisionWeightLayout::ShardedTp4;
+        }
+        return VisionWeightLayout::None;
+    }
+    (void)set_err(err_out, "pack vision.blocks.0.attn.wqkv.weight has unsupported shape for TP1/TP4");
+    return VisionWeightLayout::None;
+}
+
+bool pack_has_all_vision_tensors(
+    const ds41::pack::PackVmmLoader& loader,
+    std::string* err_out
+) {
+    return pack_matches_vision_specs(loader, 1u, err_out);
 }
 
 bool verify_vision_checkpoint_match(
@@ -289,11 +329,22 @@ void free_vision_weights(VisionWeights1214& w) noexcept {
 bool bind_vision_weights_from_pack(
     const ds41::pack::PackVmmLoader& loader,
     VisionWeights1214& out,
-    std::string* err_out
+    std::string* err_out,
+    uint32_t tp_rank,
+    uint32_t tp_size
 ) {
     free_vision_weights(out);
-    if (!pack_has_all_vision_tensors(loader, err_out)) {
+    ds41::vision_tp::VisionTpGeometry geom{};
+    if (!ds41::vision_tp::make_vision_tp_geometry(tp_rank, tp_size, geom)) {
+        return set_err(err_out, "invalid vision TP geometry");
+    }
+    const ds41::vision_tp::VisionWeightLayout layout = detect_pack_vision_layout(loader, err_out);
+    if (layout == ds41::vision_tp::VisionWeightLayout::None) {
         return false;
+    }
+    const bool pack_sharded = (layout == ds41::vision_tp::VisionWeightLayout::ShardedTp4);
+    if (pack_sharded && tp_size != ds41::vision_tp::kVisionTpWorldSize) {
+        return set_err(err_out, "TP4-sharded vision pack requires tp_size == 4");
     }
 
     auto ptr_of = [&](const std::string& name) -> const __nv_bfloat16* {
@@ -301,27 +352,98 @@ bool bind_vision_weights_from_pack(
         return e ? reinterpret_cast<const __nv_bfloat16*>(loader.tensor_data(e)) : nullptr;
     };
 
+    using C = VisionConfig1214;
     VisionWeights1214 tmp{};
     tmp.d_slab        = nullptr;
     tmp.slab_bytes    = 0u;
     tmp.zero_copy     = true;
+    tmp.tp_rank       = tp_rank;
+    tmp.tp_size       = tp_size;
+    tmp.pack_sharded  = pack_sharded;
     tmp.patch_proj_w  = ptr_of("vision.patch_embed.proj.weight");
     tmp.patch_proj_b  = ptr_of("vision.patch_embed.proj.bias");
-    for (uint32_t i = 0u; i < VisionConfig1214::kNumLayers; ++i) {
+    for (uint32_t i = 0u; i < C::kNumLayers; ++i) {
         const std::string b = "vision.blocks." + std::to_string(i) + ".";
-        tmp.blocks[i].norm1_w = ptr_of(b + "norm1.weight");
-        tmp.blocks[i].wqkv_w  = ptr_of(b + "attn.wqkv.weight");
-        tmp.blocks[i].wqkv_b  = ptr_of(b + "attn.wqkv.bias");
-        tmp.blocks[i].wo_w    = ptr_of(b + "attn.wo.weight");
-        tmp.blocks[i].wo_b    = ptr_of(b + "attn.wo.bias");
-        tmp.blocks[i].norm2_w = ptr_of(b + "norm2.weight");
-        tmp.blocks[i].mlp_w1  = ptr_of(b + "mlp.w1.weight");
-        tmp.blocks[i].mlp_w2  = ptr_of(b + "mlp.w2.weight");
+        auto& dst = tmp.blocks[i];
+        dst.norm1_w = ptr_of(b + "norm1.weight");
+        dst.wo_b    = ptr_of(b + "attn.wo.bias");
+        dst.norm2_w = ptr_of(b + "norm2.weight");
+        const __nv_bfloat16* wqkv_base = ptr_of(b + "attn.wqkv.weight");
+        const __nv_bfloat16* wqkv_b_base = ptr_of(b + "attn.wqkv.bias");
+        const __nv_bfloat16* wo_base = ptr_of(b + "attn.wo.weight");
+        const __nv_bfloat16* mlp_w1_base = ptr_of(b + "mlp.w1.weight");
+        const __nv_bfloat16* mlp_w2_base = ptr_of(b + "mlp.w2.weight");
+        if (!wqkv_base || !wqkv_b_base || !wo_base || !mlp_w1_base || !mlp_w2_base) {
+            return set_err(err_out, "zero-copy vision block tensor pointer null");
+        }
+        if (tp_size == 1u || pack_sharded) {
+            dst.wqkv_contiguous = true;
+            dst.wqkv_w = wqkv_base;
+            dst.wqkv_b = wqkv_b_base;
+            const size_t qkv_step = static_cast<size_t>(geom.local_qkv_dim) * C::kHidden;
+            dst.wqkv_q_w = wqkv_base;
+            dst.wqkv_k_w = wqkv_base + qkv_step;
+            dst.wqkv_v_w = wqkv_base + 2u * qkv_step;
+            dst.wqkv_q_b = wqkv_b_base;
+            dst.wqkv_k_b = wqkv_b_base + geom.local_qkv_dim;
+            dst.wqkv_v_b = wqkv_b_base + 2u * geom.local_qkv_dim;
+
+            dst.wo_w  = wo_base;
+            dst.wo_ld = geom.local_qkv_dim;
+
+            dst.mlp_w1_contiguous = true;
+            dst.mlp_w1      = mlp_w1_base;
+            const size_t mlp_step = static_cast<size_t>(geom.local_mlp_inter) * C::kHidden;
+            dst.mlp_w1_gate = mlp_w1_base;
+            dst.mlp_w1_up   = mlp_w1_base + mlp_step;
+
+            dst.mlp_w2    = mlp_w2_base;
+            dst.mlp_w2_ld = geom.local_mlp_inter;
+        } else {
+            // Zero-copy TP4 slice directly inside an existing replicated rank{r}.ds41 pack!
+            const size_t qkv_col_off = static_cast<size_t>(tp_rank) * geom.local_qkv_dim;
+            dst.wqkv_contiguous = false;
+            dst.wqkv_q_w = wqkv_base + (0ULL * C::kHidden + qkv_col_off) * C::kHidden;
+            dst.wqkv_k_w = wqkv_base + (1ULL * C::kHidden + qkv_col_off) * C::kHidden;
+            dst.wqkv_v_w = wqkv_base + (2ULL * C::kHidden + qkv_col_off) * C::kHidden;
+            dst.wqkv_q_b = wqkv_b_base + (0ULL * C::kHidden + qkv_col_off);
+            dst.wqkv_k_b = wqkv_b_base + (1ULL * C::kHidden + qkv_col_off);
+            dst.wqkv_v_b = wqkv_b_base + (2ULL * C::kHidden + qkv_col_off);
+            dst.wqkv_w   = dst.wqkv_q_w;
+            dst.wqkv_b   = dst.wqkv_q_b;
+
+            dst.wo_w  = wo_base + qkv_col_off;
+            dst.wo_ld = C::kHidden;
+
+            const size_t mlp_col_off = static_cast<size_t>(tp_rank) * geom.local_mlp_inter;
+            dst.mlp_w1_contiguous = false;
+            dst.mlp_w1_gate = mlp_w1_base + (0ULL * C::kMlpInter + mlp_col_off) * C::kHidden;
+            dst.mlp_w1_up   = mlp_w1_base + (1ULL * C::kMlpInter + mlp_col_off) * C::kHidden;
+            dst.mlp_w1      = dst.mlp_w1_gate;
+
+            dst.mlp_w2    = mlp_w2_base + mlp_col_off;
+            dst.mlp_w2_ld = C::kMlpInter;
+        }
     }
     tmp.final_norm_w  = ptr_of("vision.norm.weight");
-    tmp.aligner_w1_w  = ptr_of("aligner.w1.weight");
-    tmp.aligner_w1_b  = ptr_of("aligner.w1.bias");
-    tmp.aligner_w2_w  = ptr_of("aligner.w2.weight");
+    const __nv_bfloat16* al1_w = ptr_of("aligner.w1.weight");
+    const __nv_bfloat16* al1_b = ptr_of("aligner.w1.bias");
+    const __nv_bfloat16* al2_w = ptr_of("aligner.w2.weight");
+    if (!al1_w || !al1_b || !al2_w) {
+        return set_err(err_out, "zero-copy vision aligner tensor pointer null");
+    }
+    if (tp_size == 1u || pack_sharded) {
+        tmp.aligner_w1_w  = al1_w;
+        tmp.aligner_w1_b  = al1_b;
+        tmp.aligner_w2_w  = al2_w;
+        tmp.aligner_w2_ld = geom.local_aligner_dim;
+    } else {
+        const size_t al_off = static_cast<size_t>(tp_rank) * geom.local_aligner_dim;
+        tmp.aligner_w1_w  = al1_w + al_off * C::kAlignerInDim;
+        tmp.aligner_w1_b  = al1_b + al_off;
+        tmp.aligner_w2_w  = al2_w + al_off;
+        tmp.aligner_w2_ld = C::kTextHidden;
+    }
     tmp.aligner_w2_b  = ptr_of("aligner.w2.bias");
     tmp.image_start   = ptr_of("image_start");
     tmp.image_newline = ptr_of("image_newline");
@@ -333,15 +455,67 @@ bool bind_vision_weights_from_pack(
     return true;
 }
 
+static void slice_bf16_for_tp_pack(
+    const std::vector<uint8_t>& full_raw,
+    const TensorSpec& full_spec,
+    uint32_t tp_rank,
+    uint32_t tp_size,
+    std::vector<uint8_t>& out_shard
+) {
+    using K = ds41::vision_tp::VisionTensorShardKind;
+    if (tp_size <= 1u || full_spec.shard_kind == K::Replicated) {
+        out_shard = full_raw;
+        return;
+    }
+    constexpr size_t kElemB = 2u;
+    if (full_spec.shard_kind == K::Row) {
+        const size_t total = full_raw.size();
+        const size_t part = total / tp_size;
+        out_shard.assign(full_raw.begin() + static_cast<std::ptrdiff_t>(tp_rank * part),
+                         full_raw.begin() + static_cast<std::ptrdiff_t>((tp_rank + 1u) * part));
+        return;
+    }
+    if (full_spec.shard_kind == K::Row2 || full_spec.shard_kind == K::Row3) {
+        const size_t parts = (full_spec.shard_kind == K::Row3) ? 3u : 2u;
+        const size_t part_bytes = full_raw.size() / parts;
+        const size_t slice_bytes = part_bytes / tp_size;
+        out_shard.resize(parts * slice_bytes);
+        for (size_t p = 0u; p < parts; ++p) {
+            const size_t src_off = p * part_bytes + static_cast<size_t>(tp_rank) * slice_bytes;
+            std::memcpy(out_shard.data() + p * slice_bytes, full_raw.data() + src_off, slice_bytes);
+        }
+        return;
+    }
+    // K::Col: 2D [rows, cols] -> [rows, cols / tp_size]
+    const size_t rows = static_cast<size_t>(full_spec.shape[0]);
+    const size_t cols = static_cast<size_t>(full_spec.shape[1]);
+    const size_t c_per = cols / tp_size;
+    const size_t src_stride = cols * kElemB;
+    const size_t dst_stride = c_per * kElemB;
+    const size_t col_byte_off = static_cast<size_t>(tp_rank) * dst_stride;
+    out_shard.resize(rows * dst_stride);
+    for (size_t r = 0u; r < rows; ++r) {
+        std::memcpy(out_shard.data() + r * dst_stride,
+                    full_raw.data() + r * src_stride + col_byte_off,
+                    dst_stride);
+    }
+}
+
 bool load_vision_pack_cuda(
     const char* pack_path,
     VisionWeights1214& out,
     cudaStream_t stream,
     std::string* err_out,
     const uint8_t* expected_checkpoint_sha256,
-    bool allow_synthetic
+    bool allow_synthetic,
+    uint32_t tp_rank,
+    uint32_t tp_size
 ) {
     free_vision_weights(out);
+    ds41::vision_tp::VisionTpGeometry geom{};
+    if (!ds41::vision_tp::make_vision_tp_geometry(tp_rank, tp_size, geom)) {
+        return set_err(err_out, "invalid vision TP geometry");
+    }
     ParsedPack parsed;
     if (!parse_and_validate_index(pack_path, parsed, err_out)) return false;
 
@@ -361,12 +535,23 @@ bool load_vision_pack_cuda(
     std::ifstream ifs(pack_path, std::ios::binary);
     if (!ifs) return set_err(err_out, "failed to open vision pack for CUDA upload");
 
-    // Compute single 256B-aligned contiguous slab layout
+    const auto full_specs = build_expected_specs(1u);
+    std::unordered_map<std::string, const TensorSpec*> spec_by_name;
+    spec_by_name.reserve(full_specs.size());
+    for (const auto& sp : full_specs) spec_by_name[sp.name] = &sp;
+
+    // Compute single 256B-aligned contiguous slab layout (TP4 slices to 232.43 MiB/rank!).
     uint64_t slab_bytes = 0ULL;
     std::vector<uint64_t> slab_offs(parsed.entries.size(), 0ULL);
     for (size_t i = 0u; i < parsed.entries.size(); ++i) {
+        const auto& e = parsed.entries[i];
+        const TensorSpec* sp = spec_by_name.at(e.name);
+        const uint64_t upload_bytes =
+            (tp_size > 1u && sp->shard_kind != ds41::vision_tp::VisionTensorShardKind::Replicated)
+            ? (e.data_nbytes / tp_size)
+            : e.data_nbytes;
         slab_offs[i] = slab_bytes;
-        slab_bytes = align256(slab_bytes + parsed.entries[i].data_nbytes);
+        slab_bytes = align256(slab_bytes + upload_bytes);
     }
 
     struct ScopedCudaMem {
@@ -392,6 +577,7 @@ bool load_vision_pack_cuda(
     ScopedCudaMem slab_guard(d_slab_raw);
 
     std::vector<uint8_t> h_buf;
+    std::vector<uint8_t> h_shard;
     for (size_t i = 0u; i < parsed.entries.size(); ++i) {
         const auto& e = parsed.entries[i];
         h_buf.resize(static_cast<size_t>(e.data_nbytes));
@@ -403,12 +589,20 @@ bool load_vision_pack_cuda(
         if (std::memcmp(got.data(), e.sha256, 32) != 0) {
             return set_err(err_out, std::string("SHA-256 mismatch loading vision tensor: ") + e.name);
         }
+        const TensorSpec* sp = spec_by_name.at(e.name);
+        const void* upload_ptr = h_buf.data();
+        size_t upload_len = h_buf.size();
+        if (tp_size > 1u && sp->shard_kind != ds41::vision_tp::VisionTensorShardKind::Replicated) {
+            slice_bf16_for_tp_pack(h_buf, *sp, tp_rank, tp_size, h_shard);
+            upload_ptr = h_shard.data();
+            upload_len = h_shard.size();
+        }
         void* dst = static_cast<uint8_t*>(slab_guard.p) + slab_offs[i];
-        const cudaError_t mc = cudaMemcpyAsync(dst, h_buf.data(), h_buf.size(), cudaMemcpyHostToDevice, stream);
+        const cudaError_t mc = cudaMemcpyAsync(dst, upload_ptr, upload_len, cudaMemcpyHostToDevice, stream);
         if (mc != cudaSuccess) {
             return set_err(err_out, std::string("cudaMemcpyAsync vision tensor failed: ") + cudaGetErrorString(mc));
         }
-        // Sync before reusing h_buf for next tensor (total < 1 GB, takes < 100 ms once at startup)
+        // Sync before reusing h_buf/h_shard for next tensor
         const cudaError_t sc = cudaStreamSynchronize(stream);
         if (sc != cudaSuccess) {
             return set_err(err_out, std::string("cudaStreamSynchronize vision upload failed: ") + cudaGetErrorString(sc));
@@ -420,31 +614,42 @@ bool load_vision_pack_cuda(
         return reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(slab_guard.p) + slab_offs[idx]);
     };
 
+    using C = VisionConfig1214;
     VisionWeights1214 tmp{};
     tmp.d_slab        = slab_guard.p;
     tmp.slab_bytes    = static_cast<size_t>(slab_bytes);
     tmp.zero_copy     = false;
+    tmp.tp_rank       = tp_rank;
+    tmp.tp_size       = tp_size;
+    tmp.pack_sharded  = (tp_size > 1u);
     tmp.patch_proj_w  = ptr_of("vision.patch_embed.proj.weight");
     tmp.patch_proj_b  = ptr_of("vision.patch_embed.proj.bias");
-    for (uint32_t i = 0u; i < VisionConfig1214::kNumLayers; ++i) {
+    for (uint32_t i = 0u; i < C::kNumLayers; ++i) {
         const std::string b = "vision.blocks." + std::to_string(i) + ".";
-        tmp.blocks[i].norm1_w = ptr_of(b + "norm1.weight");
-        tmp.blocks[i].wqkv_w  = ptr_of(b + "attn.wqkv.weight");
-        tmp.blocks[i].wqkv_b  = ptr_of(b + "attn.wqkv.bias");
-        tmp.blocks[i].wo_w    = ptr_of(b + "attn.wo.weight");
-        tmp.blocks[i].wo_b    = ptr_of(b + "attn.wo.bias");
-        tmp.blocks[i].norm2_w = ptr_of(b + "norm2.weight");
-        tmp.blocks[i].mlp_w1  = ptr_of(b + "mlp.w1.weight");
-        tmp.blocks[i].mlp_w2  = ptr_of(b + "mlp.w2.weight");
+        auto& dst = tmp.blocks[i];
+        dst.norm1_w         = ptr_of(b + "norm1.weight");
+        dst.wqkv_contiguous = true;
+        dst.wqkv_w          = ptr_of(b + "attn.wqkv.weight");
+        dst.wqkv_b          = ptr_of(b + "attn.wqkv.bias");
+        dst.wo_w            = ptr_of(b + "attn.wo.weight");
+        dst.wo_ld           = geom.local_qkv_dim;
+        dst.wo_b            = ptr_of(b + "attn.wo.bias");
+        dst.norm2_w         = ptr_of(b + "norm2.weight");
+        dst.mlp_w1_contiguous = true;
+        dst.mlp_w1          = ptr_of(b + "mlp.w1.weight");
+        dst.mlp_w2          = ptr_of(b + "mlp.w2.weight");
+        dst.mlp_w2_ld       = geom.local_mlp_inter;
     }
     tmp.final_norm_w  = ptr_of("vision.norm.weight");
     tmp.aligner_w1_w  = ptr_of("aligner.w1.weight");
     tmp.aligner_w1_b  = ptr_of("aligner.w1.bias");
     tmp.aligner_w2_w  = ptr_of("aligner.w2.weight");
+    tmp.aligner_w2_ld = geom.local_aligner_dim;
     tmp.aligner_w2_b  = ptr_of("aligner.w2.bias");
     tmp.image_start   = ptr_of("image_start");
     tmp.image_newline = ptr_of("image_newline");
     tmp.image_end     = ptr_of("image_end");
+    tmp.populate_part_views();
     if (!tmp.valid()) {
         return set_err(err_out, "vision weights binding incomplete");
     }

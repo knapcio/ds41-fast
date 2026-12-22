@@ -36,6 +36,7 @@ enum StepCmdOp : uint32_t {
     CMD_SAMPLE_FROM_HIDDEN_BATCH = 22, // A8 (DS41_SYNC_BATCH_PREFIX_SAMPLE=1): batched exact-prefix hit sampling
     CMD_PROMPT_LOGPROBS          = 23, // Exact chunked distributed FP64 prompt logprobs from last forward hidden states
     CMD_GRAMMAR_MASK             = 24, // Constrained JSON-schema per-row vocab bitmasks staged for next forward/sample
+    CMD_VISION_ENCODE            = 25, // DS41_VISION_TP: lockstep 4-rank TP4 ViT + 3x3 aligner image encoding
 };
 
 constexpr uint32_t kKvVmmOpGrow          = 1u;
@@ -228,6 +229,7 @@ enum class WorkerPollStatus {
     CmdBlockVerify,
     CmdEvalDsparkProbs,
     CmdVisionChunk,
+    CmdVisionEncode,
     CmdPrefillResume,
     CmdTraceGatherTop32,
     CmdDsparkForkCont,

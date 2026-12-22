@@ -540,9 +540,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             eng->cluster.set_main_stream(eng->tp4_runtime.stream());
 
-            // v0.7 Native Vision: opt-in (--vision / cfg->enable_vision != 0), default OFF.
-            // Bind weights zero-copy from rank0.ds41 (0 extra MiB!) and pre-reserve encoder scratch
-            // (~211.3 MiB) BEFORE Engram cache sizing so Engram budgets accurately!
+            // Native Vision (default ON; --no-vision to disable):
+            //   - Legacy rank-0 mode (DS41_VISION_TP=0 on replicated packs): rank 0 binds 266 BF16
+            //     weights zero-copy from rank0.ds41 (0 extra MiB) and reserves ~211.3 MiB scratch.
+            //   - TP4-shared mode (DS41_VISION_TP=1, or auto-active on --shard-vision packs): all 4
+            //     ranks bind their TP4 slice zero-copy from rank{r}.ds41 (0 extra MiB on replicated
+            //     packs; 232.43 MiB/rank on --shard-vision packs, saving 693.15 MiB/rank) and reserve
+            //     only ~86.58 MiB/rank scratch BEFORE Engram cache auto-sizing.
             eng->vision_enabled = (cfg->enable_vision != 0u);
             eng->has_all_bias_vl = eng->tp4_runtime.has_all_bias_vl();
             eng->tp4_runtime.set_vision_enabled(eng->vision_enabled);
@@ -554,13 +558,33 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         cfg->rank, cfg->pack_path);
                     return DS41_ERR_INVALID_ARG;
                 }
-                if (cfg->rank == 0) {
-                    std::string explicit_vpath;
-                    if (cfg->vision_pack_path && cfg->vision_pack_path[0] != '\0') {
-                        explicit_vpath = cfg->vision_pack_path;
-                    } else if (const char* vp_env = std::getenv("DS41_VISION_PACK"); vp_env && vp_env[0] != '\0') {
-                        explicit_vpath = vp_env;
-                    }
+                std::string explicit_vpath;
+                if (cfg->vision_pack_path && cfg->vision_pack_path[0] != '\0') {
+                    explicit_vpath = cfg->vision_pack_path;
+                } else if (const char* vp_env = std::getenv("DS41_VISION_PACK"); vp_env && vp_env[0] != '\0') {
+                    explicit_vpath = vp_env;
+                }
+                const bool vis_tp_req = ds41::vision_tp::env_vision_tp();
+                std::string layout_err;
+                const ds41::vision_tp::VisionWeightLayout pack_vis_layout =
+                    explicit_vpath.empty()
+                        ? ds41::vision::detect_pack_vision_layout(eng->vmm_loader, &layout_err)
+                        : ds41::vision_tp::VisionWeightLayout::None;
+                const bool pack_is_sharded =
+                    (pack_vis_layout == ds41::vision_tp::VisionWeightLayout::ShardedTp4);
+                if (pack_is_sharded && cfg->world_size != ds41::vision_tp::kVisionTpWorldSize) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=%u FATAL: pack '%s' has TP4-sharded vision weights but world_size=%u != 4\n",
+                        cfg->rank, cfg->pack_path, cfg->world_size);
+                    return DS41_ERR_INVALID_ARG;
+                }
+                eng->vision_pack_sharded = pack_is_sharded;
+                eng->vision_tp_enabled = ds41::vision_tp::effective_vision_tp(
+                    vis_tp_req, pack_is_sharded, cfg->world_size);
+                const uint32_t vis_tp_size = eng->vision_tp_enabled ? cfg->world_size : 1u;
+                const uint32_t vis_tp_rank = eng->vision_tp_enabled ? cfg->rank : 0u;
+
+                if (cfg->rank == 0 || eng->vision_tp_enabled) {
                     const char* synth_env = std::getenv("DS41_ALLOW_SYNTHETIC_VISION_PACK");
                     const bool allow_synth = (synth_env && std::strcmp(synth_env, "1") == 0);
                     std::string verr;
@@ -568,18 +592,19 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     if (!explicit_vpath.empty()) {
                         vis_ok = eng->vision_encoder.init(
                             explicit_vpath.c_str(), eng->tp4_runtime.stream(), &verr,
-                            hdr.checkpoint_sha256, allow_synth);
+                            hdr.checkpoint_sha256, allow_synth, vis_tp_rank, vis_tp_size);
                         if (vis_ok) {
                             std::fprintf(stderr,
-                                "[ds41_engine] rank=0 loaded external native 1214 vision pack '%s' (%.2f MiB VRAM)\n",
-                                explicit_vpath.c_str(),
+                                "[ds41_engine] rank=%u loaded external native 1214 vision pack '%s' (tp=%u/%u, %.2f MiB VRAM)\n",
+                                cfg->rank, explicit_vpath.c_str(), vis_tp_rank, vis_tp_size,
                                 static_cast<double>(eng->vision_encoder.weights().slab_bytes) / (1024.0 * 1024.0));
                         }
-                    } else if (eng->vision_encoder.init_from_pack(eng->vmm_loader, &verr)) {
+                    } else if (eng->vision_encoder.init_from_pack(eng->vmm_loader, &verr, vis_tp_rank, vis_tp_size)) {
                         vis_ok = true;
                         std::fprintf(stderr,
-                            "[ds41_engine] rank=0 bound 266 native 1214 vision tensors ZERO-COPY from '%s' (0.00 MiB extra weights)\n",
-                            cfg->pack_path);
+                            "[ds41_engine] rank=%u bound 266 native 1214 vision tensors ZERO-COPY from '%s' (tp=%u/%u, layout=%s, 0.00 MiB extra weights)\n",
+                            cfg->rank, cfg->pack_path, vis_tp_rank, vis_tp_size,
+                            eng->vision_encoder.weights().pack_sharded ? "sharded-tp4" : "replicated");
                     } else {
                         const std::string fallback = pack_dir + "/vision_1214.ds41";
                         struct stat st{};
@@ -587,11 +612,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             std::string ferr;
                             vis_ok = eng->vision_encoder.init(
                                 fallback.c_str(), eng->tp4_runtime.stream(), &ferr,
-                                hdr.checkpoint_sha256, allow_synth);
+                                hdr.checkpoint_sha256, allow_synth, vis_tp_rank, vis_tp_size);
                             if (vis_ok) {
                                 std::fprintf(stderr,
-                                    "[ds41_engine] rank=0 loaded fallback native 1214 vision pack '%s' (%.2f MiB VRAM)\n",
-                                    fallback.c_str(),
+                                    "[ds41_engine] rank=%u loaded fallback native 1214 vision pack '%s' (tp=%u/%u, %.2f MiB VRAM)\n",
+                                    cfg->rank, fallback.c_str(), vis_tp_rank, vis_tp_size,
                                     static_cast<double>(eng->vision_encoder.weights().slab_bytes) / (1024.0 * 1024.0));
                             } else {
                                 verr = verr + "; fallback '" + fallback + "' failed: " + ferr;
@@ -600,12 +625,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     }
                     if (!vis_ok || !eng->vision_encoder.reserve_max_workspace(&verr)) {
                         std::fprintf(stderr,
-                            "[ds41_engine] rank=0 FATAL: --vision requested but vision tower init/reserve failed: %s\n",
-                            verr.c_str());
+                            "[ds41_engine] rank=%u FATAL: --vision requested but vision tower init/reserve failed: %s\n",
+                            cfg->rank, verr.c_str());
                         return DS41_ERR_INTERNAL;
                     }
                     std::fprintf(stderr,
-                        "[ds41_engine] rank=0 reserved vision encoder workspace+stage (%.2f MiB VRAM) before Engram sizing\n",
+                        "[ds41_engine] rank=%u reserved vision encoder workspace+stage (tp=%u/%u, %.2f MiB VRAM) before Engram sizing\n",
+                        cfg->rank, vis_tp_rank, vis_tp_size,
                         static_cast<double>(eng->vision_encoder.reserved_workspace_bytes()) / (1024.0 * 1024.0));
                 }
             }
@@ -803,6 +829,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
                 if (cfg->rank == 0 && eng->prefix_micro_cont_enabled) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_MICRO_CONT=1\n");
+                }
+                eng->l20_ckpt_enabled = eng->prefix_micro_cont_enabled && eng->tp4_runtime.l20_ckpt_active();
+                if (cfg->rank == 0 && eng->l20_ckpt_enabled) {
+                    const auto& st = eng->tp4_runtime.l20_ckpt_store();
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_L20_CKPT=1 (step %d, %llu MiB per rank)\n", st.step(),
+                                 static_cast<unsigned long long>(st.capacity() >> 20));
                 }
 
                 uint64_t pack_agree_h = 14695981039346656037ULL;
@@ -1025,9 +1057,16 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, &stripe_tag, sizeof(stripe_tag));
                 }
+                // DS41_L20_CKPT: all ranks keep the same checkpoints and know kAdoptFlagL20.
+                if (const uint64_t l20_tag = eng->tp4_runtime.l20_ckpt_startup_tag(); l20_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &l20_tag, sizeof(l20_tag));
+                }
                 // DS41_DECODE_M64_FAST bit 8: two waves instead of four for the MoE AllReduce of 33..64 rows.
                 local_agree.binary_digest_u64 = ds41::m32_fast::fold_startup_agreement(
                     local_agree.binary_digest_u64, ds41::m32_fast::mask());
+                // DS41_DECODE_M192_FAST: more sharded reads, larger shard buffers, one LM head exchange per part.
+                local_agree.binary_digest_u64 = ds41::m192_fast::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->tp4_runtime.decode_m192_mask());
                 if (prefix_digest_enabled()) {
                     const uint64_t pfx_dig_tag = 0x5044475300000007ULL;
                     local_agree.binary_digest_u64 = fnv1a_update(
@@ -1234,6 +1273,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.binary_digest_u64 = ds41::fold_vision_roce_bcast_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->vision_enabled && eng->cluster.vision_roce_bcast_active());
+                local_agree.binary_digest_u64 = ds41::vision_tp::fold_vision_tp_startup_agreement(
+                    local_agree.binary_digest_u64,
+                    eng->vision_enabled && eng->vision_tp_enabled,
+                    static_cast<uint8_t>(eng->vision_tp_enabled ? cfg->world_size : 1u),
+                    eng->vision_enabled && eng->vision_pack_sharded);
                 local_agree.binary_digest_u64 = ds41::sync_opt::fold_batch_prefix_sample_startup_agreement(
                     local_agree.binary_digest_u64,
                     ds41::sync_opt::env_sync_batch_prefix_sample());
@@ -1698,7 +1742,9 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->abi_version = DS41_ABI_VERSION;
     const bool vis_cap = engine->vision_enabled &&
-                         (!engine->use_tp4_runtime || engine->cfg.rank != 0 || engine->vision_encoder.is_ready());
+                         (!engine->use_tp4_runtime ||
+                          (engine->cfg.rank != 0 && !engine->vision_tp_enabled) ||
+                          engine->vision_encoder.is_ready());
     out_info->capabilities = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT |
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
@@ -1723,7 +1769,9 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                : DS41_GLP_HOOK_POST_LAYER_RESIDUAL);
     out_info->vision_active = vis_cap ? 1u : 0u;
     out_info->vision_weights_zero_copy =
-        (vis_cap && engine->use_tp4_runtime && engine->cfg.rank == 0 && engine->vision_encoder.weights().zero_copy)
+        (vis_cap && engine->use_tp4_runtime &&
+         (engine->cfg.rank == 0 || engine->vision_tp_enabled) &&
+         engine->vision_encoder.weights().zero_copy)
             ? 1u
             : 0u;
     std::snprintf(out_info->engine_name, sizeof(out_info->engine_name), "%s", engine->engine_name.c_str());
@@ -2069,14 +2117,31 @@ static ds41_status_t ds41_engine_submit_internal(
 #endif
             if (resume_plan.found) park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
         }
+        // DS41_L20_CKPT: a prompt that leaves a cached one shortly before its end. From here on the plan
+        // is an ordinary resume: same child slot, donor pin, KV budget and vote. If it is given up, the
+        // replay plan it displaced is next.
+        ds41::prefix_resume::ResumeFallbacks resume_fallbacks;
+        if (prefix_ok && img_marks.empty() && engine->l20_ckpt_enabled && prompt_len > 0 &&
+            prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+            !(park_match.found && park_match.exact_full_prompt)) {
+            const int32_t P = static_cast<int32_t>(prompt_len);
+            int32_t donor = -1;
+            const auto p = plan_l20_resume_locked(
+                engine, prompt_tokens, prompt_len, req_salt_id,
+                resume_plan.found ? resume_plan.replay_rows() : (park_match.found ? P - park_match.hit_len : P), &donor);
+            if (p.found) {
+                resume_fallbacks.displace({resume_plan, resume_donor, resume_unsafe});
+                resume_plan = p;
+                resume_donor = donor;
+                resume_unsafe = false;
+                park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
+            }
+        }
         // DS41_PREFIX_INFLIGHT_SHARE: running requests are donors too (choose_live_donor). One that
         // already holds the shared prefix is resumed from right below, like a parked slot. One that
         // still prefills it makes this request wait: it is admitted with a slot and a full cold KV
         // budget, but resolve_inflight_holds_locked keeps it out of the prefill queue. Either choice
         // first displaces the parked plan and gives it back if it cannot be admitted.
-        const ds41::prefix_resume::Plan parked_resume_plan = resume_plan;
-        const int32_t parked_resume_donor = resume_donor;
-        const bool parked_resume_unsafe = resume_unsafe;
         ds41::prefix_resume::InflightChoice inflight{};
         if (prefix_ok && prefix_inflight_active(engine) && !engine->reqs.empty() && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
@@ -2102,6 +2167,7 @@ static ds41_status_t ds41_engine_submit_internal(
         bool resume_live = inflight.action == ds41::prefix_resume::InflightAction::kAttach;
         bool inflight_hold = inflight.action == ds41::prefix_resume::InflightAction::kHold;
         if (resume_live || inflight_hold) {
+            resume_fallbacks.displace({resume_plan, resume_donor, resume_unsafe});
             resume_plan = resume_live ? inflight.plan : ds41::prefix_resume::Plan{};
             resume_donor = resume_live ? inflight.slot_id : -1;
             resume_unsafe = false;
@@ -2139,22 +2205,17 @@ static ds41_status_t ds41_engine_submit_internal(
         };
         compute_share_plan();
         drop_unsafe_consuming();
-        // Drop the resume and restore the checkpoint match (if its slot is still parked); the
-        // restored match is served by a share when possible, else by a safe consuming adoption.
-        // A live donor or a hold gives way to the parked resume plan it displaced, if there was one.
+        // Drop the resume. A live donor, a hold or a Layer-20 plan gives way to the parked resume plan it
+        // displaced, if that donor is still parked. Otherwise restore the checkpoint match (if its slot is
+        // still parked); it is served by a share when possible, else by a safe consuming adoption.
         auto abandon_resume = [&]() {
-            const bool parked_plan_left = (resume_live || inflight_hold) && parked_resume_plan.found &&
-                                          engine->parked_mgr.is_parked(parked_resume_donor);
             resume_live = false;
             inflight_hold = false;
-            if (parked_plan_left) {
-                resume_plan = parked_resume_plan;
-                resume_donor = parked_resume_donor;
-                resume_unsafe = parked_resume_unsafe;
-                return;
-            }
-            resume_plan = ds41::prefix_resume::Plan{};
-            resume_donor = -1;
+            const auto next = resume_fallbacks.take([&](int32_t s) { return engine->parked_mgr.is_parked(s); });
+            resume_plan = next.plan;
+            resume_donor = next.donor;
+            resume_unsafe = next.unsafe;
+            if (resume_plan.found) return;
             park_match = (park_match_ckpt.found && engine->parked_mgr.is_parked(park_match_ckpt.slot_id))
                 ? park_match_ckpt : ds41::ParkedSlotPrefixManager::MatchResult{};
             compute_share_plan();
@@ -2215,8 +2276,8 @@ static ds41_status_t ds41_engine_submit_internal(
             // A live donor is not in the parked pool, and a hold has none yet: neither may cost the
             // parked slot that abandon_resume() falls back to.
             if (resume_live || inflight_hold) {
-                return parked_resume_plan.found ? parked_resume_donor
-                                                : (park_match_ckpt.found ? park_match_ckpt.slot_id : -1);
+                if (resume_fallbacks.donor() >= 0) return resume_fallbacks.donor();
+                return park_match_ckpt.found ? park_match_ckpt.slot_id : -1;
             }
             if (resume_plan.found) return resume_donor;
             if (park_match.found) return park_match.slot_id;
@@ -2346,7 +2407,8 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             void release() noexcept { slot = -1; }
         } resume_child_guard{engine, -1};
-        if (resume_plan.found) {
+        // Runs again only for the replay plan behind a Layer-20 plan that was voted down.
+        while (resume_plan.found && !resumed_parked) {
             const int32_t child = alloc_slot_locked(engine);
             bool committed = false;
             if (child >= 0) {
@@ -2380,9 +2442,10 @@ static ds41_status_t ds41_engine_submit_internal(
                     resume_plan.prompt_len, resume_plan.lcp, resume_plan.keep_len, resume_plan.replay_start,
                     resume_plan.replay_rows(), resume_plan.first_chunk, resume_live ? 1 : 0);
             } else {
-                // Fallback through the unified state machine (share -> consuming adoption -> cold).
-                // One resume is tried per submit: a voted-down live donor (which is not asked again)
-                // must not bring the displaced parked plan back, only its checkpoint match.
+                // Fallback through the unified state machine (share -> consuming adoption -> cold), after
+                // a Layer-20 plan through the replay it displaced. Otherwise one resume is tried per
+                // submit: a voted-down live donor (which is not asked again) must not bring the displaced
+                // parked plan back, only its checkpoint match.
                 if (resume_live) {
                     const auto donor = engine->reqs.find(inflight.request_id);
                     if (donor != engine->reqs.end() && donor->second.admit_serial == inflight.serial) {
@@ -2390,6 +2453,7 @@ static ds41_status_t ds41_engine_submit_internal(
                     }
                     resume_live = false;
                 }
+                resume_fallbacks.voted_down(resume_plan);
                 abandon_resume();
                 const ds41_status_t bst = ensure_admission_budget();
                 if (bst != DS41_OK) return bst;
@@ -2679,7 +2743,99 @@ static ds41_status_t ds41_engine_submit_internal(
                     vs_guard.armed = true;
                     const float* staged_patches = h2d_stages[i].patches_f32
                         ? h2d_stages[i].patches_f32.get() : im.patches_f32;
-                    if (!engine->vision_encoder.encode_span_from_host_patches(
+                    if (engine->vision_tp_enabled) {
+                        // The bound weights are this rank's TP4 slice, so there is no single-rank fallback.
+                        if (!engine->cluster.is_active()) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] submit_vl TP4 encode image[%zu] failed: cluster is not connected\n", i);
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        const size_t patch_elems =
+                            static_cast<size_t>(grid.num_patches()) * ds41::vision::VisionConfig1214::kPatchDim;
+                        const uint32_t patch_bytes = static_cast<uint32_t>(patch_elems * sizeof(uint16_t));
+                        engine->rank0_vis_patch_bf16_host.resize(patch_elems);
+                        for (size_t pi = 0u; pi < patch_elems; ++pi) {
+                            engine->rank0_vis_patch_bf16_host[pi] =
+                                ds41::vision::cpu_ref::f32_to_bf16_rn(staged_patches[pi]);
+                        }
+                        __nv_bfloat16* d_patches = engine->vision_encoder.ensure_bf16_patch_stage(grid, &enc_err);
+                        if (!d_patches) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 patch stage image[%zu] failed: %s\n",
+                                         i, enc_err.c_str());
+                            const ds41_status_t vst = engine->vision_encoder.last_alloc_oom()
+                                ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL;
+                            return sync_vis_before_fail(vst);
+                        }
+                        const ds41::vision_roce::VisionBcastPlan vplan =
+                            ds41::vision_roce::plan_vision_roce_bcast_bytes_state(
+                                patch_bytes,
+                                engine->cluster.vision_roce_chunk_cap_bytes(),
+                                engine->cluster.vision_roce_transport_state());
+                        if (vplan.is_fatal()) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 vision transport faulted\n");
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        if (cudaMemcpyAsync(d_patches, engine->rank0_vis_patch_bf16_host.data(),
+                                            patch_bytes, cudaMemcpyHostToDevice, vs) != cudaSuccess) {
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        const uint32_t enc_seq = engine->alloc_vision_chunk_seq();
+                        bool tx_ok = false;
+                        if (vplan.use_roce()) {
+                            tx_ok = engine->cluster.broadcast_vision_encode_roce_meta(
+                                        grid.n_vit_h, grid.n_vit_w, enc_seq, patch_bytes, vplan) &&
+                                    engine->cluster.ring_bcast_root0_bytes(
+                                        d_patches, nullptr, vplan.total_bytes, vplan.chunk_cap_bytes,
+                                        vs, enc_seq, nullptr);
+                        } else {
+                            tx_ok = engine->cluster.broadcast_vision_encode(
+                                grid.n_vit_h, grid.n_vit_w, enc_seq,
+                                engine->rank0_vis_patch_bf16_host.data(), patch_bytes);
+                        }
+                        if (!tx_ok) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 broadcast_vision_encode image[%zu] failed\n", i);
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        const ds41::vision::VisionAllReduceF32Fn ar_cb =
+                            [engine](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
+                                return engine->cluster.vision_allreduce_f32(d_buf, num_elems, stream, seq);
+                            };
+                        const uint32_t seq_base = enc_seq * 128u;
+                        if (!engine->vision_encoder.encode_and_assemble_span_tp(
+                                d_patches, grid, dst, ar_cb, seq_base, vs,
+                                ds41::vision::VisionConfig1214{}, &enc_err)) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 encode image[%zu] failed: %s\n",
+                                         i, enc_err.c_str());
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        if (cudaStreamSynchronize(vs) != cudaSuccess) {
+                            vs_guard.armed = false;
+                            engine->cluster.abort_after_vision_fault();
+                            quarantine_vis_sync_loss();
+                            return DS41_ERR_INTERNAL;
+                        }
+                        vs_guard.armed = false;
+                        // Ring collectives run on the stream: a GPU wait that times out sets the ring fault
+                        // and lets the stream finish, so a clean sync alone does not prove the features.
+                        if (!engine->cluster.probe_ring_pending_nonpoisoning()) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] submit_vl TP4 encode image[%zu] failed: ring fault during encode\n", i);
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        // Both checks above are local. A worker can still fail after its last AllReduce send.
+                        if (!engine->cluster.wait_vision_encode_acks(
+                                grid.n_vit_h, grid.n_vit_w, enc_seq, &enc_err)) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] submit_vl TP4 encode image[%zu] failed: %s\n", i, enc_err.c_str());
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        engine->cluster.note_collective_sync();
+                    } else if (!engine->vision_encoder.encode_span_from_host_patches(
                             staged_patches, grid, dst, vs, ds41::vision::VisionConfig1214{}, &enc_err)) {
                         std::fprintf(stderr, "[ds41_engine] submit_vl encode image[%zu] failed: %s\n", i, enc_err.c_str());
                         const ds41_status_t vst = engine->vision_encoder.last_alloc_oom()
@@ -2785,6 +2941,8 @@ static ds41_status_t ds41_engine_submit_internal(
             r.prefill_done = resume_plan.replay_start;
             r.next_pos = resume_plan.replay_start;
             r.resume_first_chunk = resume_plan.first_chunk;
+            r.resume_force_class = resume_plan.force_prefill_class;
+            r.micro_cont = resume_plan.micro;
             r.resume_no_park = resume_unsafe;
             r.exact_prefix_hit_pending_sample = false;
             r.prompt_ckpt_len = 0;
@@ -3458,6 +3616,7 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
         engine->worker_vis_rx_comp.reset();
         engine->worker_vis_positions.clear();
         engine->rank0_vis_bcast_host.clear();
+        engine->rank0_vis_patch_bf16_host.clear();
         std::fill(engine->slot_in_use.begin(), engine->slot_in_use.end(), 0u);
         engine->metrics.active_slots = 0u;
         engine->metrics.kv_used_tokens = 0u;

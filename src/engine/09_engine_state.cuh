@@ -251,6 +251,8 @@ struct ds41_engine_t {
     // DS41_PREFIX_MICRO_CONT (default 1): checkpoint continuations of <= 1024 rows.
     // ds41_engine_create clears it if this configuration cannot run them exactly.
     bool prefix_micro_cont_enabled = ds41::prefix_resume::micro_cont_enabled_from_env();
+    // DS41_L20_CKPT (default 0): resume from Layer-20 checkpoints below a prompt end. Set at init.
+    bool l20_ckpt_enabled = false;
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
     // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).
     int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();
@@ -353,12 +355,15 @@ struct ds41_engine_t {
     // Rank-0 binds 266 BF16 weights zero-copy from vmm_loader (0 extra MiB!) and pre-reserves
     // encoder scratch (~211.3 MiB) BEFORE Engram cache sizing.
     bool                            vision_enabled = false;
+    bool                            vision_tp_enabled = false;
+    bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
     ds41::vision::VisionEncoder1214 vision_encoder;
     DeviceVisionSlab                worker_vis_slab;
     DeviceVisionRxCompletion        worker_vis_rx_comp;
     std::vector<uint32_t>           worker_vis_positions;
     std::vector<uint16_t>           rank0_vis_bcast_host;
+    std::vector<uint16_t>           rank0_vis_patch_bf16_host;
     uint32_t                        next_vis_chunk_seq = 1u;
     uint32_t                        worker_staged_vis_seq = 0u;
     bool                            worker_staged_vis_is_roce = false;
