@@ -501,6 +501,10 @@ $(BUILD)/test_p41e_dspark_lmhead_host: tests/test_p41e_dspark_lmhead_host.cpp in
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_p41e_dspark_lmhead_host
+$(BUILD)/test_lmhead_g16_host: tests/test_lmhead_g16_host.cpp include/ds41_lmhead_g16.hpp include/ds41_cert_head_tc.hpp include/ds41_sampler.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_lmhead_g16_host
 P41F_HEADERS := include/ds41_decode_attn_swa.hpp include/ds41_router_l2_prefetch.hpp include/ds41_decode_moe_lpt.cuh include/ds41_inline_w2_scales.hpp include/ds41_c1_decode.hpp include/ds41_decode_graph.hpp include/ds41_config.h
 
 $(BUILD)/test_p41f_attn_router_host: tests/test_p41f_attn_router_host.cpp $(P41F_HEADERS) | $(BUILD)
@@ -789,6 +793,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p42d_ced_host
 	./$(BUILD)/test_p41b_dense_gemv_host
 	./$(BUILD)/test_p41e_dspark_lmhead_host
+	./$(BUILD)/test_lmhead_g16_host
 	./$(BUILD)/test_p41f_attn_router_host
 	./$(BUILD)/test_p41a_ring_wait_host
 	./$(BUILD)/test_l2pf_windows_host
@@ -1301,6 +1306,15 @@ $(BUILD)/test_kernel_micro_gpu: tests/test_kernel_micro_gpu.cu $(wildcard src/ru
 
 test-kernel-micro-gpu: $(BUILD)/test_kernel_micro_gpu
 	./$<
+
+# Two-stage 4-bit certified LM head against the INT8 one. Speed verdict only with
+# LMHEAD_G16_ARGS="--head model-000NN.safetensors --hidden hidden.bf16".
+.PHONY: bench-lmhead-g16-gpu
+$(BUILD)/bench_lmhead_g16_2stage_gpu: tests/bench_lmhead_g16_2stage_gpu.cu $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+
+bench-lmhead-g16-gpu: $(BUILD)/bench_lmhead_g16_2stage_gpu
+	./$< $(LMHEAD_G16_ARGS)
 
 .PHONY: test-p38a-gpu
 $(BUILD)/test_p38a_decode_ar_wo_gpu: tests/test_p38a_decode_ar_wo_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
