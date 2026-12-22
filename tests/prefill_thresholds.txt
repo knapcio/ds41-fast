@@ -315,3 +315,16 @@
 1 ds41_prefill_w2_resw2.cuh: rows <= 16384
 1 ds41_prefill_wob_canon4.cuh: M < 2048
 1 ds41_prefill_wob_canon4.cuh: kPersistMaxCtas = 96
+1 ds41_prefix_resume.hpp: kBinvSmallMaxM = 1024
+1 ds41_prefix_resume.hpp: kKernelClassMinRows = 4096
+1 ds41_prefix_resume.hpp: kMinInflightGainTokens = 4096
+1 ds41_prefix_resume.hpp: kMinInflightShareTokens = 8192
+1 ds41_prefix_resume.hpp: kSpMinRows = 640
+1 ds41_prefix_resume.hpp: kTrapRows = 2560
+1 ds41_prefix_resume.hpp: m > 1024
+1 ds41_prefix_resume.hpp: m > kBinvSmallMaxM
+1 ds41_prefix_resume.hpp: m >= th.kernel_min_m
+1 ds41_prefix_resume.hpp: m >= th.pp_min_m
+1 ds41_prefix_resume.hpp: m >= th.sp_min_m
+1 ds41_prefix_resume.hpp: rows <= kBinvSmallMaxM
+1 ds41_prefix_resume.hpp: rows > kBinvSmallMaxM

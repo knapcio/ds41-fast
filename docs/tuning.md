@@ -102,6 +102,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_NVME_KV` | `0` | opt-in | Conversations on the local NVMe |
 | `DS41_KV_VMM` | `1` | on | Elastic CUDA VMM backing for paged KV pools (zero-RAM VA reservation + on-demand slab map/unmap) |
 | `DS41_PREFILL_SRTF` | `1` | on | The waiting prompt with the least left to prefill goes first |
+| `DS41_SP_MIN_M` | `640` | value | Smallest prefill chunk that is split over the four ranks |
 | `DS41_PREFILL_SLICE` | `1` | on | Long prefill yields to decode between layers |
 | `DS41_PREFILL_SLICE_ADAPTIVE` | `1` | on | Inverse chunk-width layer slicing (target step `clamp(4096/rows, 1, 7)`) |
 | `DS41_STREAM_PACE` | `1` | on | Paced delivery; follows `DS41_PREFILL_SLICE` / `DS41_PREFILL_SLICE_ADAPTIVE` when unset |

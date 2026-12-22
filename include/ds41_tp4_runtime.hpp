@@ -1487,6 +1487,8 @@ struct PrefillDiag {
     int cqsp64_halfregq_calls = 0;  // CQSP-64 HalfRegQ (P48Swa/Q4Csa2) microbatch calls
     int cqsp64_swa_bf16_calls = 0;  // CQSP-64 prepare_swa_bf16 microbatch calls
     int cublaslt_gemms = 0;         // Projections that ran in cuBLASLt (0 for chunks of <= 2,048 rows, BINV=1)
+    int sp_layers = 0;              // Single-batch layers that ran sequence-parallel, Cyclic-4 included
+    int c4_layers = 0;              // Of these, layers in Cyclic-4 SP (CED trapezoid)
 
     void reset() noexcept { *this = PrefillDiag{}; }
 };

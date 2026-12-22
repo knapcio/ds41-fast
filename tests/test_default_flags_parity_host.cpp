@@ -45,6 +45,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <tuple>
 #include <utility>
 
 int main() {
@@ -252,6 +253,16 @@ int main() {
     assert(ds41::runtime::csa2_shared_bigm_enabled() == true); // since v0.13.0
     assert(ds41::prefix_resume::inflight_share_enabled_from_env() == true);
     assert(ds41::prefix_resume::micro_cont_enabled_from_env() == true); // since v0.13.0
+    // Sequence-parallel prefill starts at 640 rows. BINV=1 can raise that, but not lower it.
+    for (const auto& [text, binv0, binv1] : {std::tuple<const char*, int, int>{nullptr, 640, 640}, {"", 640, 640},
+                                             {"1025", 1025, 1025}, {"300", 300, 640}, {"0", 256, 640}, {"8192", 8192, 8192}}) {
+        if (text) setenv("DS41_SP_MIN_M", text, 1);
+        else      unsetenv("DS41_SP_MIN_M");
+        assert(ds41::prefix_resume::sp_min_rows_from_env(false) == binv0);
+        assert(ds41::prefix_resume::sp_min_rows_from_env(true) == binv1);
+    }
+    unsetenv("DS41_SP_MIN_M");
+    assert(ds41::prefix_resume::DispatchThresholds{}.sp_min_m == ds41::prefix_resume::sp_min_rows_from_env(true));
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
     for (const auto& [text, want] : {std::pair<const char*, int>{"", 1025}, {"1025", 1025}, {"1", 1025}, {"1024", 1025},

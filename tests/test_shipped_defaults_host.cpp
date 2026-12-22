@@ -165,6 +165,7 @@ std::vector<Row> table() {
         {"DS41_NVME_KV", "0", kOptIn, [] { return b(ds41::nvme_kv::TierConfig::from_env().enabled); }},
         {"DS41_KV_VMM", "1", kOn, [] { return b(ds41::kv_vmm::Config::from_env().enabled); }},
         {"DS41_PREFILL_SRTF", "1", kOn, [] { return b(ds41::PrefillOrder::from_env().srtf); }},
+        {"DS41_SP_MIN_M", "640", kValue, [] { return n(ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/true)); }},
         {"DS41_PREFILL_SLICE", "1", kOn, [] { return b(ds41::prefill_slice::Config::from_env().enabled); }},
         {"DS41_PREFILL_SLICE_ADAPTIVE", "1", kOn, [] { return b(ds41::prefill_slice::Config::from_env().adaptive); }},
         {"DS41_STREAM_PACE", "1", kOn, {}, "front/src/pace.rs", "true // default enabled (DS41_PREFILL_SLICE_ADAPTIVE defaults to 1)"},

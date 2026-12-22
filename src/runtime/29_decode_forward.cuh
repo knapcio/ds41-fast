@@ -602,16 +602,19 @@ bool Ds41Tp4Runtime::forward_tokens(
     // One kernel class for BINV=1 prefill, so a short prompt gets the same bits alone and in a batch:
     //   - up to 1,024 rows run the prefill kernels at every row count (`force_prefill_class`), for one
     //     slot or many. Decode-style kernels would switch with the row count of the batch;
-    //   - 1,025 rows and more run the same kernels sharded over the ranks (SP);
+    //   - from 640 rows on (sp_min_rows_from_env) the same kernels run sharded over the ranks (SP);
     //   - up to 2,048 rows, the largest batch of short prompts, KV is written in the sharded chunk's
     //     bytes and no projection reaches cuBLASLt.
     // Every input is in the forward command, so all ranks decide alike. Decode never qualifies: it has
     // no prompt length, no single-row or slice-tail head and at most kDecodeGraphMaxM rows. Vision
-    // chunks and handed-over layer states always belong to one slot and keep their path.
+    // chunks and handed-over layer states always belong to one slot and keep their path, with one
+    // exception: the Engram store decides on SP by the row count alone, so a vision chunk of 640 to
+    // 1,024 rows runs SP too, on the prefill kernels like a larger vision chunk.
     const bool binv_prefill = is_prefill_for_win && env_batch_invariant_exact() > 0;
     const bool binv_batch_sized = binv_prefill && M <= ds41::kPrefillBatchMaxRows;
     const bool class_chunk = binv_batch_sized && !d_init_streams4 && !vis_chunk_active_;
-    const bool force_prefill_class = micro_forced_class || (class_chunk && M <= 1024);
+    const bool vision_sp = binv_prefill && vis_chunk_active_ && sp_prefill_eligible_for_rows(M);
+    const bool force_prefill_class = micro_forced_class || ((class_chunk || vision_sp) && M <= 1024);
     force_prefill_class_active_ = micro_forced_class || class_chunk;
     PrefillCublasLtBlockGuard cublaslt_block_guard(binv_batch_sized);
     log_new_faults();
@@ -1758,11 +1761,9 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (!e || e[0] == '\0') return true;
         return std::atoi(e) != 0;
     }();
-    // Under BINV=1, SP starts at 1,025 rows. Smaller chunks run the same prefill kernels on every
-    // rank (force_prefill_class), so one prompt (M=60) and a batch (M=420 or M=1,800) get equal bits.
-    const int sp_min_m = (env_batch_invariant_exact() > 0)
-        ? std::max(1025, env_sp_min_m())
-        : env_sp_min_m();
+    // Under BINV=1, chunks too small for SP run the same prefill kernels on every rank
+    // (force_prefill_class), so one prompt (M=60) and a batch (M=420 or M=1,800) get equal bits.
+    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0);
     const int sp_ced_cont_min_m = ced_cyclic4_env
         ? std::min(env_sp_min_m(), ds41::cyclic4_ced::env_ced_c4_cont_min_m())
         : env_sp_min_m();
@@ -1775,8 +1776,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                static_cast<bool>(comm_.allgather_bytes) &&
                (m_cur >= sp_min_m);
     };
-    // Pass 16H: Once M_initial > 1024 has ALREADY entered SP/Cyclic-4, keep SP active down to
-    // `env_sp_min_m()` (default 640 -> L32..L34 stay in Cyclic-4 SP!) without affecting M<=1024 BINV=1!
+    // Pass 16H: a chunk that already runs Cyclic-4 SP stays in it below the entry threshold, down to
+    // `sp_ced_cont_min_m` rows.
     auto sp_ced_continue_eligible = [&](int m_cur) noexcept -> bool {
         return sp_env_on &&
                comm_.sp_prefill_enabled &&
@@ -3436,6 +3437,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                 positions[M - 1] + 1 == static_cast<int32_t>(prompt_total_len) && env_l39_prefill_tail_trim(),
             sp_active, !out || out->keep_full_logits || out->h_streams4_bf16_out ||
                 out->h_final_hidden_bf16_out || out->h_local_logits_out);
+        last_prefill_diag_.sp_layers += sp_active ? 1 : 0;
+        last_prefill_diag_.c4_layers += (sp_active && sp_cyclic4) ? 1 : 0;
         if (!forward_single_layer_impl(L, cur_slots, cur_toks, cur_pos, cur_M, d_h4_a_, d_pre_mix_a_,
                                        attn_carry, next_lw, &next_carry, err_out, kv_src_written, sp_active,
                                        cur_M_q, layer_force_prefill, sp_cyclic4, ced_view.cur_off, last_moe_only,
@@ -4082,7 +4085,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         (cfg_.start_layer == 0) && (cfg_.end_layer == kNumLayers) &&
         (!do_head || last_only_head) &&
         (positions[M_pair - 1] < static_cast<int32_t>(prompt_total_len));
-    const int sp_min_m = (env_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m();
+    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0);
     const bool sp_active =
         sp_env_on && comm_.sp_prefill_enabled && (weights_->world_size() == 4) &&
         static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&

@@ -71,18 +71,33 @@ inline constexpr int32_t kTrapRows = 2560;
 // Exact minimum replay (no alignment): 5081. Conservative: 5100.
 inline constexpr int32_t kExactMinReplay = kEncoderCone + kCedExactTrapRows;            // 5081
 inline constexpr int32_t kMinReplay = kEncoderCone + kTrapRows;                         // 5100
-// Largest chunk that BINV=1 runs without SP. Since v0.12.0 a text chunk of this size runs the prefill
-// kernels at every row count (29_decode_forward.cuh, force_prefill_class); a vision chunk and a
+// Largest chunk of the small class. Since v0.12.0 a text chunk of this size runs the prefill kernels at
+// every row count (29_decode_forward.cuh, force_prefill_class), and from kSpMinRows rows on it runs
+// them sharded over the ranks, with the same bits. A vision chunk below kSpMinRows rows and a
 // prompt-logprob tail of <= 192 rows still run decode-style kernels. With DS41_PREFIX_MICRO_CONT (the
 // default) the gates below count the rows of a small text chunk as rows of the full class. With 0 they
 // treat all of them as a class of their own.
 inline constexpr int32_t kBinvSmallMaxM = 1024;
 
+// Smallest chunk that runs sequence-parallel prefill (SP), which splits its rows over the four ranks.
+// The runtime and the Engram store must agree on it: the store gives a rank only its own quarter of an
+// SP chunk, and a runtime that read all rows would find zeros. Both use this function, and the value
+// is part of the startup agreement.
+// DS41_SP_MIN_M: unset or empty -> 640, otherwise at least 256. BINV=1 never goes below 640: every
+// rank then has at least 158 rows, and small-batch kernels end at 128. DS41_SP_MIN_M=1025 brings back
+// the threshold used before v0.13.0.
+inline constexpr int32_t kSpMinRows = 640;
+inline int32_t sp_min_rows_from_env(bool binv) noexcept {
+    const char* e = std::getenv("DS41_SP_MIN_M");
+    const int32_t m = (!e || e[0] == '\0') ? kSpMinRows : std::max(256, std::atoi(e));
+    return binv ? std::max(kSpMinRows, m) : m;
+}
+
 // Prefill kernel-dispatch thresholds by chunk rows M (rank-consistent: from env + cluster
 // capabilities, reported by Ds41Tp4Runtime::prefix_resume_dispatch_thresholds()).
-//   - M <= kBinvSmallMaxM: BINV small-M regime (no SP; see above) -- never mixed with the
+//   - M <= kBinvSmallMaxM: BINV small-M regime (see above) -- never mixed with the
 //     larger chunks.
-//   - M >= sp_min_m: sequence-parallel prefill (DS41_SP_MIN_M; under BINV at least 1025).
+//   - M >= sp_min_m: sequence-parallel prefill (sp_min_rows_from_env).
 //   - M >= pp_min_m: dual-microbatch ping-pong eligible (DS41_PREFILL_PINGPONG_MIN_M, 3584).
 // Level 2 only pairs chunks of the SAME class (see plan_cone / Provenance).
 //   - M >= kernel_min_m: the W1/W3 MoE GEMM, the MoE AllGather layout and the fused FFN norm are
@@ -103,7 +118,7 @@ inline int32_t class_min_override_from_env() noexcept {
     return (v > 0) ? std::max(kDefaultClassMinRows, v) : 0;
 }
 struct DispatchThresholds {
-    int32_t sp_min_m = 1025;
+    int32_t sp_min_m = kSpMinRows;
     int32_t pp_min_m = 3584;
     int32_t kernel_min_m = kKernelClassMinRows;
 };

@@ -125,7 +125,7 @@ static void test_class_min_m() {
     setenv("DS41_PREFIX_CLASS_MIN_M", "1025", 1);
     const auto env = pr::with_class_min({}, pr::class_min_override_from_env());
     unsetenv("DS41_PREFIX_CLASS_MIN_M");
-    REQUIRE(env.kernel_min_m == 1025 && env.pp_min_m == 1025 && env.sp_min_m == 1025);
+    REQUIRE(env.kernel_min_m == 1025 && env.pp_min_m == 1025 && env.sp_min_m == pr::kSpMinRows);
     REQUIRE(kTh1025.kernel_min_m == 1025 && kTh1025.pp_min_m == 1025);
     const auto none = pr::with_class_min({}, 0);
     REQUIRE(none.kernel_min_m == pr::kKernelClassMinRows && none.pp_min_m == pr::DispatchThresholds{}.pp_min_m);

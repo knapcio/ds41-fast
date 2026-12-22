@@ -300,7 +300,7 @@ $(BUILD)/test_p18d_policy_host: tests/test_p18d_policy_host.cpp include/ds41_pre
 $(BUILD)/test_p19e_res16_adapter_host: tests/test_p19e_res16_adapter_host.cpp include/ds41_res16_adapter.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p19e_res16_adapter_host.cpp -o $@
 
-$(BUILD)/test_p18e_ced_engram_host: tests/test_p18e_ced_engram_host.cpp include/ds41_prefill_cqsp64_enc.cuh include/ds41_prefill_cyclic4_ced.cuh include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_engram_uring.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_p18e_ced_engram_host: tests/test_p18e_ced_engram_host.cpp include/ds41_prefill_cqsp64_enc.cuh include/ds41_prefill_cyclic4_ced.cuh include/ds41_prefix_resume.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_engram_uring.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_p18e_ced_engram_host.cpp -o $@
 
 $(BUILD)/test_p20c_c16_cliff_host: tests/test_p20c_c16_cliff_host.cpp include/ds41_pdl_fused_epilogue.cuh include/ds41_decode_fused.cuh include/ds41_z2b_runtime_bridge.cuh include/ds41_decode_moe_lpt.cuh include/ds41_c1_dinkelbach.hpp include/ds41_decode_graph.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
@@ -348,7 +348,7 @@ $(BUILD)/test_p25b_oco_sam_hfd_host: tests/test_p25b_oco_sam_hfd_host.cpp includ
 $(BUILD)/test_p24d_w1w3_engram_host: tests/test_p24d_w1w3_engram_host.cpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_engram_dedup.hpp include/ds41_prefill_moe_tma.cuh include/ds41_prefill_tma.cuh include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p24d_w1w3_engram_host.cpp -o $@
 
-$(BUILD)/test_engram_sp_dedup_host: tests/test_engram_sp_dedup_host.cpp include/ds41_decode_graph.hpp include/ds41_engram_dedup.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_engram_sp_dedup_host: tests/test_engram_sp_dedup_host.cpp include/ds41_decode_graph.hpp include/ds41_engram_dedup.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_engram_sp_dedup_host.cpp -o $@
 test-host: $(BUILD)/test_engram_sp_dedup_host
 
@@ -1279,7 +1279,7 @@ test-prefix-micro-cont-cublaslt-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 
 # BINV=1 prefill class: prompts of 1..512 tokens alone against the same prompts in batches of 2..2,048
 # rows, byte for byte, with the default DS41_PREFILL_CUBLASLT=1, without and with GLP steering. The
-# batches of 1,025 rows and more run SP. The last three batches add about 5,000 rows of new text: two
+# batches of 640 rows and more run SP. Three batches of four prompts add about 5,000 rows of new text: two
 # kernels that round differently change roughly one compressed KV entry in 1,000 rows, which a few
 # short prompts can miss. Same rig and memory need as above.
 .PHONY: test-prefill-multislot-binv-gpu
@@ -1289,10 +1289,19 @@ MULTI_ARGS ?= multi:1,1 multi:16,1 multi:16,50,126 multi:150,150,150,150 \
 	multi:39,150,129,128,50,16,1,512 \
 	multi:16,512,150,1,214,129,50,128 \
 	multi:512,1,512,16,50,128,512,129,150,38 \
-	multi:255,254,253,252 multi:511,510,509,508 multi:507,506,505,504
+	multi:255,254,253,252 multi:511,510,509,508 multi:507,506,505,504 \
+	multi:320,320 multi:320,319 multi:511,129 multi:400,16,300 multi:512,511
+# Single prompts around the SP threshold (640 rows) and up to 1,024 rows: SP with the CED trapezoid
+# against the same prompt without SP and in an SP batch. The rows of the trapezoid at layers 32 to 36
+# are 1,017, 890, 763, 636 and 509. The old threshold (1,025) is covered from both sides.
+SP_ARGS ?= sp:639,640,641,642,643,700,722,762,763,764,767,768,769 \
+	sp:889,890,891,896,897,1000,1016,1017,1018,1021,1022,1023,1024,1025,1100
+# Cached turns whose continuation, cold final chunk or both have 640..1,024 rows.
+SP_TURN_ARGS ?= micro:300,1000 micro:384,1024 micro:500,700 micro:200,840,1024 micro:16384,17024 \
+	micro:16384,17151 micro:17100,17300 micro:24097,24737 micro:24097,25000 micro:32500,33500
 test-prefill-multislot-binv-gpu: $(BUILD)/test_prefill_m_invariance_gpu
-	DS41_PREFILL_CUBLASLT=1 ./$< $(MULTI_ARGS)
-	DS41_PREFILL_CUBLASLT=1 MINV_GLP=1 ./$< $(MULTI_ARGS)
+	DS41_PREFILL_CUBLASLT=1 ./$< $(MULTI_ARGS) $(SP_ARGS) $(SP_TURN_ARGS)
+	DS41_PREFILL_CUBLASLT=1 MINV_GLP=1 ./$< $(MULTI_ARGS) $(SP_ARGS) $(SP_TURN_ARGS)
 
 .PHONY: test-gpu-gate
 test-gpu-gate: $(BUILD)/test_p34a_c1_decode_gpu $(BUILD)/test_dspark_m3_pdl_gpu $(BUILD)/test_w4_swa_boundary_gpu $(BUILD)/test_p42d_ced_tp4 $(BUILD)/test_prefill_m_invariance_gpu

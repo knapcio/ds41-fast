@@ -687,9 +687,8 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
     const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled && weights_ && (weights_->world_size() == 4) &&
                           static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                           static_cast<bool>(comm_.allgather_bytes);
-    // Mirrors forward_tokens: under BINV the SP threshold is at least 1025.
     th.sp_min_m = sp_avail
-        ? ((effective_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m())
+        ? ds41::prefix_resume::sp_min_rows_from_env(effective_batch_invariant_exact() > 0)
         : std::numeric_limits<int32_t>::max();
     // Ping-pong and single-batch prefill give the same bits from kKernelClassMinRows rows on
     // (test_glp_pingpong_runtime_gpu runs both paths), so the path alone never splits a class:

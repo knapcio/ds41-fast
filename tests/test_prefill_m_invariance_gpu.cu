@@ -30,8 +30,13 @@
 // prompts. Rings of all layers, compressed KV, index keys, pending 2:1 rows, last hidden state, logits
 // and sampled tokens must match byte for byte (one BINV=1 prefill class, up to 2,048 rows).
 //
+// "sp:640,700,1024" is for the smallest sequence-parallel (SP) chunks. Each prompt runs alone with SP
+// and the CED trapezoid, then with DS41_SP_MIN_M above its length (every rank computes all rows), then
+// as a vision chunk without an image row, then in one batch with two short prompts (SP, no CED). All
+// of it must match byte for byte. The test also checks that SP and Cyclic-4 ran, or did not run.
+//
 // Exit 1 when a run whose chunks all have more than 1,024 rows differs. Runs with smaller chunks are
-// reported only, except in micro and multi mode, where every byte must match.
+// reported only, except in micro, multi and sp mode, where every byte must match.
 //
 // Synthetic weights by default. MINV_PACK=<dir> loads rank0..3.ds41 (four full packs do not fit
 // on one node: use packs whose expert entries alias a few layers); MINV_TOKENS=<int32 file> gives
@@ -148,6 +153,7 @@ struct Rig {
     int chunk_start = 0, chunk_rows = 0;
     bool paired_engram_mode = false;
     bool batch_engram_mode = false; // several slots in one forward (multi mode)
+    bool engram_quarters = false;   // rows of other ranks are zero in SP chunks, also without `sparse`
     std::vector<int> slot_text = std::vector<int>(size_t(g_rig_slots), 0); // gram4 `text` of each slot
     const bool sparse = std::getenv("MINV_GLP") ||
                         (std::getenv("DS41_PREFILL_PINGPONG") && std::atoi(std::getenv("DS41_PREFILL_PINGPONG")) == 0);
@@ -215,13 +221,14 @@ struct Rig {
                 // Like the sparse store: a rank only holds its own SP quarter, the rest is zero.
                 // P1-3: Use production `ds41::pingpong::select_pingpong_mode` (asymmetric 9344+7040 on 16K!)
                 // for single-batch, 2-way ping-pong (A/B), and paired-32K (A1/B1/A2/B2).
-                if (sparse && batch_engram_mode) {
+                const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/true);
+                if ((sparse || engram_quarters) && batch_engram_mode) {
                     // Positions restart in every slot: the quarter goes by batch row, and only with SP.
                     CHECK_TRUE(M == chunk_rows, "a batch is fetched in one call");
-                    if (M > 1024)
+                    if (M >= sp_min)
                         for (int m = 0; m < M; ++m)
                             if (m / ((M + 3) / 4) != r) g[m] = 0u;
-                } else if (sparse && (paired_engram_mode || chunk_rows > 1024)) {
+                } else if ((sparse || engram_quarters) && (paired_engram_mode || chunk_rows >= sp_min)) {
                     auto select_pp_split = [&](int total_m) {
                         ds41::pingpong::PingPongConfig pp_cfg = ds41::pingpong::PingPongConfig::from_env();
                         pp_cfg.total_tokens = total_m;
@@ -1126,6 +1133,73 @@ int compare_multi(Rig& rig, const std::vector<int>& lens) {
     std::fflush(stdout);
     return bad;
 }
+
+int compare_sp(Rig& rig, const std::vector<int>& lens) {
+    namespace pr = ds41::prefix_resume;
+    const char* env = std::getenv("DS41_SP_MIN_M");
+    const std::string saved = env ? env : "";
+    auto set_sp_min = [&](int rows) { // 0: back to the setting of the environment
+        if (rows > 0) setenv("DS41_SP_MIN_M", std::to_string(rows).c_str(), 1);
+        else if (env) setenv("DS41_SP_MIN_M", saved.c_str(), 1);
+        else          unsetenv("DS41_SP_MIN_M");
+    };
+    const int sp_min = pr::sp_min_rows_from_env(/*binv=*/true);
+    rig.engram_quarters = true;
+    // Layers of the last forward that ran SP and Cyclic-4 SP, the same on every rank.
+    auto layers = [&](bool want_sp, bool want_c4) {
+        const auto d = rig.rts[0].last_prefill_diag();
+        for (auto& rt : rig.rts)
+            CHECK_TRUE(rt.last_prefill_diag().sp_layers == d.sp_layers && rt.last_prefill_diag().c4_layers == d.c4_layers,
+                       "sp: ranks took different paths");
+        CHECK_TRUE((d.sp_layers > 0) == want_sp && (d.c4_layers > 0) == want_c4, "sp: a chunk took the wrong path");
+        CHECK_TRUE(cublaslt_gemms({rig.rts[0].last_prefill_diag(), rig.rts[1].last_prefill_diag(),
+                                   rig.rts[2].last_prefill_diag(), rig.rts[3].last_prefill_diag()}) == 0,
+                   "sp: a chunk of <= 2,048 rows used cuBLASLt");
+        return "sp=" + std::to_string(d.sp_layers) + " c4=" + std::to_string(d.c4_layers);
+    };
+    static std::map<Prompt, PromptState> fillers;
+    const std::vector<Prompt> small = {{16, 97 * 16}, {129, 97 * 129}};
+    for (const Prompt& p : small)
+        if (!fillers.count(p)) fillers[p] = std::move(run_prompts(rig, {p})[0]);
+    int bad = 0;
+    for (const int len : lens) {
+        CHECK_TRUE(len >= 1 && len + 145 <= ds41::kPrefillBatchMaxRows, "sp: 1..1,903 tokens");
+        const Prompt p{len, 131 * len};
+        const bool sp = len >= sp_min;
+        const PromptState solo = std::move(run_prompts(rig, {p})[0]);
+        const std::string path = layers(sp, sp);
+        auto report = [&](const char* what, const std::string& how, const PromptState& a, const PromptState& b, int n) {
+            const std::string d = prompt_diffs(a, b, n);
+            std::printf("sp P=%d (%s) against %s (%s) %s token %d/%d state diffs%s\n", len, path.c_str(), what, how.c_str(),
+                        d.empty() ? "SAME" : "DIFF", a.es.tok[0], b.es.tok[0], d.empty() ? " none" : d.c_str());
+            bad += !d.empty();
+        };
+        set_sp_min(std::max(len, pr::kBinvSmallMaxM) + 1);
+        const PromptState replicated = std::move(run_prompts(rig, {p})[0]);
+        const std::string rep_path = layers(false, false);
+        set_sp_min(0);
+        report("replicated", rep_path, solo, replicated, len);
+        if (sp) {
+            // What a turn runs whose image lies in the cached prefix. Below the SP threshold such a
+            // chunk keeps the small-batch kernels and is not comparable.
+            for (auto& rt : rig.rts) { rt.set_vision_enabled(true); rt.set_next_vision_class(true); }
+            const PromptState vision = std::move(run_prompts(rig, {p})[0]);
+            const std::string vis_path = layers(true, true);
+            for (auto& rt : rig.rts) rt.set_vision_enabled(false);
+            report("vision class", vis_path, solo, vision, len);
+        }
+        const std::vector<PromptState> batch = run_prompts(rig, {small[0], p, small[1]});
+        const std::string batch_path = layers(len + 145 >= sp_min, false);
+        report("batch", batch_path, solo, batch[1], len);
+        report("batch, 16-token prompt", batch_path, fillers[small[0]], batch[0], small[0].len);
+        report("batch, 129-token prompt", batch_path, fillers[small[1]], batch[2], small[1].len);
+        std::fflush(stdout);
+    }
+    rig.engram_quarters = false;
+    std::printf("sp: %d differences over %zu prompts\n", bad, lens.size());
+    std::fflush(stdout);
+    return bad;
+}
 #endif
 
 } // namespace
@@ -1145,6 +1219,7 @@ int main(int argc, char** argv) {
         // One slot per prompt of the batch, and one more for the repeated solo run.
         if (std::strncmp(argv[a], "multi:", 6) == 0)
             g_rig_slots = std::max(g_rig_slots, 2 + int(std::count(argv[a], argv[a] + std::strlen(argv[a]), ',')));
+        if (std::strncmp(argv[a], "sp:", 3) == 0) g_rig_slots = std::max(g_rig_slots, 3);
     }
     if (any_p32k_arg) {
         // P1-3: Explicitly ensure CQSP64 all-chunks is enabled for paired-32K qualification.
@@ -1246,6 +1321,9 @@ int main(int argc, char** argv) {
         } else if (mode == "multi") {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_multi(*rig_ptr, ends);
+        } else if (mode == "sp") {
+            if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
+            bad += compare_sp(*rig_ptr, ends);
         } else {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_turns(*rig_ptr, ends, colon ? mode.c_str() : nullptr);
