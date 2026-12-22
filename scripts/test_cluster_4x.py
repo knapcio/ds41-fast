@@ -345,7 +345,7 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK", START.read_text())
 
     def test_legacy_config_warnings(self):
-        older, disabled = "points to an older ds41-fast binary", "overrides fast v0.12.0 default(s)"
+        older, disabled = "points to an older ds41-fast binary", "overrides fast default(s)"
         self.invoke(config=EXAMPLE.read_text())
         self.assertNotIn(older, self.stderr)
         self.assertNotIn(disabled, self.stderr)
@@ -355,7 +355,8 @@ class LauncherTests(unittest.TestCase):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
                 self.assertEqual(f"{older} ({lib})" in self.stderr, old, self.stderr)
-        for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M"):
+        for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M",
+                     "DS41_PREFIX_MICRO_CONT"):
             with self.subTest(flag=flag):
                 self.invoke(config=f"DS41_ENV=({flag}=0)\n")
                 self.assertIn(f"{disabled} ({flag}=0)", self.stderr)

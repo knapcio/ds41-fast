@@ -242,7 +242,7 @@ static void test_provenance_guards() {
 }
 
 static void test_toggle_and_images() {
-    // Off (the default): the same answers as before, and the old signature stays valid.
+    // DS41_PREFIX_MICRO_CONT=0: the same answers as before, and the old signature stays valid.
     for (int32_t hit : {500, 16384, 17000, 20480, 24097, 32000}) {
         for (int32_t n : {1, 16, 64, 270, 512, 1024}) {
             const auto off = gate(hit, hit + n, cold_prov(hit, g_th, false), false);
@@ -270,14 +270,16 @@ static void test_toggle_and_images() {
         REQUIRE(!v.allowed() && !v.micro && !v.force_prefill_class);
     }
 
+    // On by default; only "0" turns it off. Only an explicit request is worth a warning when the
+    // configuration cannot run it.
     unsetenv("DS41_PREFIX_MICRO_CONT");
-    REQUIRE(!pr::micro_cont_enabled_from_env());
-    for (const char* v : {"0", "", "yes", "10"}) {
-        setenv("DS41_PREFIX_MICRO_CONT", v, 1);
-        REQUIRE(!pr::micro_cont_enabled_from_env());
-    }
+    REQUIRE(pr::micro_cont_enabled_from_env() && !pr::micro_cont_requested_in_env());
+    setenv("DS41_PREFIX_MICRO_CONT", "", 1);
+    REQUIRE(pr::micro_cont_enabled_from_env() && !pr::micro_cont_requested_in_env());
     setenv("DS41_PREFIX_MICRO_CONT", "1", 1);
-    REQUIRE(pr::micro_cont_enabled_from_env());
+    REQUIRE(pr::micro_cont_enabled_from_env() && pr::micro_cont_requested_in_env());
+    setenv("DS41_PREFIX_MICRO_CONT", "0", 1);
+    REQUIRE(!pr::micro_cont_enabled_from_env() && !pr::micro_cont_requested_in_env());
     unsetenv("DS41_PREFIX_MICRO_CONT");
     // Parking, BINV exact math and the exact CED trim are needed. DS41_PREFILL_CUBLASLT is not asked.
     REQUIRE(pr::micro_cont_supported(true, true, true));

@@ -499,13 +499,14 @@ warn_legacy_config() {
   for entry in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
     case "$entry" in
       DS41_SPEC_K=0|DS41_KV_VMM=0|DS41_CONC_UNIFY=0|DS41_PREFILL_SLICE_ADAPTIVE=0|DS41_C1_TREE_COST_V2=0|DS41_C1_DUAL_CONF_CUTOFF=0|DS41_C1_ADAPT_DEPTH=0|DS41_C1_PLD=0|DS41_LMHEAD_PDL=0|DS41_KV_BATCH_SNAPSHOT=0|DS41_GRAPH_NODE_PRIO=1|\
-      DS41_PREFILL_SRTF=0|DS41_C64_K0_MIN_SLOTS=48|DS41_C64_COPY_ONLY=0|DS41_DECODE_MAX_M=96|DS41_PREFIX_INFLIGHT_SHARE=0|DS41_PREFIX_CLASS_MIN_M=0|DS41_PREFIX_CLASS_MIN_M=4096)
+      DS41_PREFILL_SRTF=0|DS41_C64_K0_MIN_SLOTS=48|DS41_C64_COPY_ONLY=0|DS41_DECODE_MAX_M=96|DS41_PREFIX_INFLIGHT_SHARE=0|DS41_PREFIX_CLASS_MIN_M=0|DS41_PREFIX_CLASS_MIN_M=4096|\
+      DS41_PREFIX_MICRO_CONT=0)
         disabled+=("$entry")
         ;;
     esac
   done
   if (( ${#disabled[@]} > 0 )); then
-    echo "WARNING: DS41_ENV overrides fast v0.12.0 default(s) (${disabled[*]}); remove legacy flags from old configs for full speed unless intentionally testing or rolling back." >&2
+    echo "WARNING: DS41_ENV overrides fast default(s) (${disabled[*]}); remove legacy flags from old configs for full speed unless intentionally testing or rolling back." >&2
   fi
 }
 warn_legacy_config

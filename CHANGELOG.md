@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Short cached turns are on by default (`DS41_PREFIX_MICRO_CONT` `0 → 1`):** a text turn that adds 1 to 1,024 tokens to a cached conversation continues from its checkpoint instead of replaying about 5.1K rows or more. It works with the default `DS41_PREFILL_CUBLASLT=1` and also inside a cold final chunk of up to 1,024 rows. On one GPU 78 of 78 runs matched a cold prefill byte for byte, without and with GLP (`libcublasLt` 13.11.0.59). On 4× DGX Spark with GLP, 8 of 8 cached turns gave the cold output, and their median time to first token fell from 616.5 to 317.5 ms (87 new tokens at 93K context: 626.7 to 212.5 ms). `DS41_PREFIX_MICRO_CONT=0` restores the replay. The setting is part of the startup agreement, so all four ranks must use the same value.
 - **Shared CSA2 page reads no longer multiply decode graphs (`DS41_CSA2_SHARED_BIGM`, still default `0`):** v0.12.0 captured one decode graph per split of the rows between streams, up to 1,296 splits for four streams, against a cache of 192 graphs. The row groups now travel in the per-step metadata copy and the kernel reads them at replay, so a row count needs one graph, as with the flag off. The kernel also divides its blocks among the groups at replay, so the GPU stays as busy as with a launch sized for them. Not yet measured on four nodes.
 
 ## v0.12.0 — 2026-12-22

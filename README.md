@@ -11,7 +11,7 @@ Version **v0.12.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 - **Fast single stream:** 100.7&nbsp;tok/s geomean (100.4&nbsp;tok/s median) on `speedbench` with thinking on (Prose 88.5&nbsp;tok/s, Structured 116.1&nbsp;tok/s); up to 131.4&nbsp;tok/s Code / 176.5&nbsp;tok/s JSON on RigMark and 150.8&nbsp;tok/s Code / 177.1&nbsp;tok/s JSON at `T=0`
 - **Many users at once:** up to **1,063&nbsp;tok/s** Code and **730&nbsp;tok/s** Prose across 64 concurrent streams (`54/54` byte-identical `Solo == Batch` parity across `C=8..64`), and 538.6&nbsp;tok/s on `sparkDash` `C=64`
 - **Fast prompt reading & multi-agent scheduling:** 17,702&nbsp;tok/s on a cold 64K prompt and 17,210&nbsp;tok/s at 256K (synthetic text, see [sparkDash](#sparkdash)); live-donor in-flight prefix sharing (`3.0×` faster simultaneous shared bursts) and SRTF prefill (`-40%` median `100K` cold TTFT)
-- **Prefix caching:** follow-up turns (from `1,025` new tokens) and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
+- **Prefix caching:** follow-up turns of any length and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
 - **Lossless:** original weights, no lossy quantization, unified `BINV=1` prefill class across `M <= 2048`, and the same output alone or under load
 - **Long context:** up to 1M tokens per request, up to 128K (`131,072`) completion tokens per response, 64 request slots
 - **Native Vision:** PNG and JPEG input on by default (zero-copy weights from `rank0.ds41`, 0-ULP match on text-only requests; pass `--no-vision`, or `DS41_VISION=0` in `cluster.conf`, to disable)

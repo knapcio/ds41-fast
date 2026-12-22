@@ -1227,7 +1227,7 @@ test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	DS41_PF_SCRATCH=0 ./$< $(MINV_ARGS)
 	DS41_PF_SCRATCH=1 ./$< $(MINV_ARGS)
 
-# DS41_PREFIX_MICRO_CONT (default 0): continuations of 1..1,024 rows against a cold prefill, byte for
+# DS41_PREFIX_MICRO_CONT (default 1): continuations of 1..1,024 rows against a cold prefill, byte for
 # byte, without and with GLP steering. Same rig and memory need as above.
 .PHONY: test-prefix-micro-cont-gpu test-prefix-micro-cont-band-gpu
 # Cold final chunk of at least 4,096 rows: forced prefill kernels.

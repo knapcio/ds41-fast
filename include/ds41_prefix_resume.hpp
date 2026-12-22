@@ -73,9 +73,9 @@ inline constexpr int32_t kExactMinReplay = kEncoderCone + kCedExactTrapRows;    
 inline constexpr int32_t kMinReplay = kEncoderCone + kTrapRows;                         // 5100
 // Largest chunk that BINV=1 runs without SP. Since v0.12.0 a text chunk of this size runs the prefill
 // kernels at every row count (29_decode_forward.cuh, force_prefill_class); a vision chunk and a
-// prompt-logprob tail of <= 192 rows still run decode-style kernels. The gates below keep treating
-// all of them as a class of their own unless DS41_PREFIX_MICRO_CONT is on (not yet qualified on four
-// nodes): then the rows of a small text chunk count as rows of the full class.
+// prompt-logprob tail of <= 192 rows still run decode-style kernels. With DS41_PREFIX_MICRO_CONT (the
+// default) the gates below count the rows of a small text chunk as rows of the full class. With 0 they
+// treat all of them as a class of their own.
 inline constexpr int32_t kBinvSmallMaxM = 1024;
 
 // Prefill kernel-dispatch thresholds by chunk rows M (rank-consistent: from env + cluster
@@ -437,11 +437,19 @@ inline bool share_enabled_from_env() noexcept {
     return std::strcmp(e, "0") != 0;
 }
 
-// DS41_PREFIX_MICRO_CONT (default 0; "1" = on): a checkpoint continuation of <= 1024 rows may run
-// from the prompt-end checkpoint in the kernel class of the cold run (micro_continuation_gate).
+// DS41_PREFIX_MICRO_CONT (default 1; "0" = replay as before): a checkpoint continuation of <= 1024
+// rows may run from the prompt-end checkpoint in the kernel class of the cold run
+// (micro_continuation_gate).
 inline bool micro_cont_enabled_from_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
-    return e && std::strcmp(e, "1") == 0;
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0;
+}
+// True if the variable is set to anything but "0". Only then is a configuration that cannot run it
+// worth a warning.
+inline bool micro_cont_requested_in_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
+    return e && *e && std::strcmp(e, "0") != 0;
 }
 // What the toggle needs: prefix parking, and kernels whose per-row results do not depend on the
 // chunk size (BINV exact math, CED with the exact trim).
@@ -557,9 +565,9 @@ inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
 // 1,024 rows ran the small-M kernel set under BINV=1 (no SP, no forced prefill kernels, M-dependent
 // splits) while a cold prefill computed the same rows inside a larger chunk: different bits (four
 // nodes: 20/24 small continuations diverged from DS41_PREFIX_PARK=0, every continuation > 1,024 rows
-// matched). Text chunks now run the prefill kernels, but short continuations and cached rows from
-// short chunks stay behind DS41_PREFIX_MICRO_CONT until they are qualified on four nodes. The gate
-// admits a checkpoint only where the level-2 resume rule holds:
+// matched). Text chunks now run the prefill kernels, and DS41_PREFIX_MICRO_CONT (default 1) admits
+// short continuations and cached rows from short chunks (micro_continuation_gate). For everything
+// else, and with the toggle off, the gate admits a checkpoint only where the level-2 resume rule holds:
 //   - exact full-prompt hit (hit == P): only a prompt-end checkpoint (ckpt 0). A finish-end ckpt 1
 //     holds decode-written rows, which a cold prefill never produces.
 //   - continuation (hit < P):

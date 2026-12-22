@@ -251,7 +251,7 @@ int main() {
     assert(decode_max_m() == 192);
     assert(ds41::runtime::csa2_shared_bigm_enabled() == false);
     assert(ds41::prefix_resume::inflight_share_enabled_from_env() == true);
-    assert(ds41::prefix_resume::micro_cont_enabled_from_env() == false);
+    assert(ds41::prefix_resume::micro_cont_enabled_from_env() == true); // since v0.13.0
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
     for (const auto& [text, want] : {std::pair<const char*, int>{"", 1025}, {"1025", 1025}, {"1", 1025}, {"1024", 1025},
@@ -379,8 +379,10 @@ int main() {
     }
     setenv("DS41_PREFIX_INFLIGHT_SHARE", "0", 1);
     assert(ds41::prefix_resume::inflight_share_enabled_from_env() == false);
-    setenv("DS41_PREFIX_MICRO_CONT", "1", 1);
-    assert(ds41::prefix_resume::micro_cont_enabled_from_env() == true);
+    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", true}}) {
+        setenv("DS41_PREFIX_MICRO_CONT", text, 1);
+        assert(ds41::prefix_resume::micro_cont_enabled_from_env() == want);
+    }
 
     std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults and overrides verified)\n");
     return 0;
