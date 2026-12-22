@@ -108,6 +108,18 @@ constexpr uint32_t kFwdFlagVisionClass           = 1u << 21;
 constexpr uint32_t kFwdFlagPrefillSlice          = 1u << 22;
 // DS41_PREFILL_PAIRED_32K_W1W3: a WirePaired32k trailer ends the frame (two 16K-class chunks paired).
 constexpr uint32_t kFwdFlagPaired32k             = 1u << 23;
+// DS41_PREFIX_MICRO_CONT: run this forward (<= 1024 prompt rows of one slot) with the prefill kernels
+// of a cold chunk of > 1024 rows (Ds41Tp4Runtime::set_next_force_prefill_class). No trailer.
+constexpr uint32_t kFwdFlagForcePrefillClass     = ds41::prefix_resume::kForwardFlagForcePrefillClass;
+// It never goes with these: other chunk kinds, batched prefill, decode extras.
+constexpr uint32_t kFwdForcePrefillExcludes =
+    kFwdFlagHasVisionChunk | kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k |
+    kFwdFlagSeedPrefillDsparkWin | kFwdFlagLmHeadSliceTails | kFwdFlagInlineSnapshotSpec |
+    kFwdFlagInlinePrepareFork;
+static_assert(kFwdFlagForcePrefillClass == (1u << 24) &&
+              (kFwdFlagForcePrefillClass & (kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
+                                            kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
+                                            ds41::c1_pipe::kCommandMask | 31u)) == 0u);
 static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagVisionClass & (kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagPrefillSlice & kFwdFlagPaired32k) == 0u);
@@ -170,6 +182,19 @@ struct WireSampleParams {
     int32_t  draft_k = 0; // Former tail padding, valid only with kDraftFlagSlotDepth.
 };
 static_assert(sizeof(WireSampleParams) == 24);
+
+// Bound the complete decode command including a deferred truncate and finish-fork.
+constexpr size_t kDecodeTrailerBytes = sizeof(ds41::ctrl::InlineTruncateWireHdr) +
+    sizeof(WireForkCmd) + ds41::kMaxSlots * sizeof(WireTruncateItem);
+constexpr size_t kDecodeRowBytes = 3 * sizeof(int32_t) + sizeof(WireSampleParams);
+static_assert(sizeof(StepCmdHeader) + ds41::kMaxVerifyRows * kDecodeRowBytes +
+    sizeof(uint32_t) + ds41::kMaxSlots * 2 * sizeof(int32_t) + sizeof(WireForkCmd) +
+    kDecodeTrailerBytes <= ds41::ctrl::kRdmaCtrlMaxPayloadBytes);
+static_assert(sizeof(StepCmdHeader) + sizeof(uint64_t) + kDecodeTrailerBytes +
+    ds41::kMaxSlots * (kDecodeRowBytes + sizeof(ds41::propcal_p19c::DevicePropCalTable5x4) +
+        sizeof(ds41::propcal_p19c::DeviceSlotSuffixTable) + sizeof(float) +
+        sizeof(ds41::p25b::DeviceSamSoftPriorTable) + sizeof(int32_t)) <=
+    ds41::ctrl::kRdmaCtrlMaxPayloadBytes);
 
 struct WireDsparkForkContCmd {
     WireSampleParams sp{};

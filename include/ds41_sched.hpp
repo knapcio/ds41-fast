@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace ds41 {
@@ -193,6 +195,9 @@ struct PrefillQueueItem {
     int32_t  remaining_tokens = 0;
     int32_t  total_tokens     = 0;
     uint32_t wait_turns       = 0;
+    // DS41_PREFIX_INFLIGHT_SHARE: rows this prompt still has to prefill until the nearest request
+    // held for its prefix can resume, 0 = nobody waits for it. Held requests are never in the queue.
+    int32_t  unblock_tokens   = 0;
 };
 
 struct PrefillFairness {
@@ -200,11 +205,101 @@ struct PrefillFairness {
     int consecutive_short = 0;
 };
 
+// Order of the long prompts (rank 0 only; chunk sizes and boundaries never depend on it).
+//   srtf = false: longest wait first, i.e. round-robin over all waiting prompts.
+//   srtf = true:  shortest remaining prompt first. A prompt that others wait for (unblock_tokens)
+//                 goes ahead of the ones nobody waits for, nearest release first: its chunks count
+//                 for all of them. A prompt passed over for max_wait_turns planning turns goes ahead
+//                 of all of these for one chunk, longest wait first, so with Q long prompts waiting
+//                 each one gets a chunk within max_wait_turns + 4 * Q turns (4: short prompts may
+//                 take three turns out of four).
+// Ties: longer wait, then smaller request id.
+struct PrefillOrder {
+    // Below about 16 turns, eight 100K prompts fall back towards round-robin; without any bound
+    // their mean time to first token is only about 5% better (test_prefill_srtf_host's model).
+    static constexpr uint32_t kMaxWaitTurns = 24;
+    bool     srtf           = false;
+    uint32_t max_wait_turns = kMaxWaitTurns;
+
+    bool aged(const PrefillQueueItem& q) const noexcept { return srtf && q.wait_turns >= max_wait_turns; }
+
+    // DS41_PREFILL_SRTF: unset, empty or "1" -> on, anything else -> round-robin.
+    static PrefillOrder from_env() noexcept {
+        const char* e = std::getenv("DS41_PREFILL_SRTF");
+        PrefillOrder o;
+        o.srtf = !e || !*e || std::strcmp(e, "1") == 0;
+        return o;
+    }
+};
+
 struct PrefillSlicePlan {
     uint64_t request_id   = 0;
     int32_t  chunk_tokens = 0;
     bool     is_short     = false;
 };
+
+// Pass 10C: Deterministic multi-request prefill slice grouper.
+// Packs consecutive short prefill slices (each <= max_slice_tokens, combined <= max_batch_tokens)
+// into a single batched `forward_tokens` call so C16 bursts execute 1x 40-layer pass instead of 16x!
+// Single-slot slices and >max_slice_tokens chunks remain on the exact single-slot CED path.
+struct PrefillBatchGroup {
+    size_t start_idx    = 0;
+    size_t count        = 0;
+    int    total_tokens = 0;
+    bool   is_batched   = false;
+};
+
+inline std::vector<PrefillBatchGroup> group_prefill_slices(
+    const std::vector<ds41::PrefillSlicePlan>& pf_plan,
+    int max_prefill_chunk,
+    bool batch_prefill_enabled,
+    int max_batch_tokens = kPrefillBatchMaxRows,
+    int max_slice_tokens = 512,
+    const std::vector<uint8_t>* solo = nullptr, // solo[i] != 0: slice i is never batched
+    bool batch_invariant = true
+) {
+    const auto is_solo = [&](size_t k) { return solo != nullptr && k < solo->size() && (*solo)[k] != 0u; };
+    std::vector<PrefillBatchGroup> groups;
+    const size_t n = pf_plan.size();
+    if (n == 0u || max_prefill_chunk <= 0) return groups;
+
+    // A mixed group must use the same BINV kernel class as each solo slice: the runtime runs that
+    // class on up to kPrefillBatchMaxRows rows, without SP up to 1,024 rows and with SP above.
+    if (batch_invariant) max_batch_tokens = std::min(max_batch_tokens, kPrefillBatchMaxRows);
+    const int eff_batch_cap = std::min(max_prefill_chunk, std::max(1, max_batch_tokens));
+    const int eff_slice_cap = std::min(eff_batch_cap, std::max(1, max_slice_tokens));
+
+    size_t i = 0u;
+    while (i < n) {
+        const int c0 = std::min(pf_plan[i].chunk_tokens, max_prefill_chunk);
+        if (c0 <= 0) {
+            ++i;
+            continue;
+        }
+        if (!batch_prefill_enabled || c0 > eff_slice_cap || is_solo(i)) {
+            groups.push_back({i, 1u, c0, false});
+            ++i;
+            continue;
+        }
+        size_t j = i + 1u;
+        int sum = c0;
+        while (j < n) {
+            const int cj = std::min(pf_plan[j].chunk_tokens, max_prefill_chunk);
+            if (cj <= 0) break;
+            if (cj > eff_slice_cap || cj > eff_batch_cap - sum || is_solo(j)) break;
+            sum += cj;
+            ++j;
+        }
+        const size_t cnt = j - i;
+        groups.push_back({i, cnt, sum, cnt > 1u});
+        i = j;
+    }
+    return groups;
+}
+
+inline constexpr bool worker_is_prefill(uint32_t prompt_total_len, bool prefill_head) noexcept {
+    return prompt_total_len != 0u || prefill_head;
+}
 
 // Shared short-prompt classification and effective chunk geometry used across
 // interleaved prefill scheduling, Engram lookahead, and prompt-logprob scoring.
@@ -230,7 +325,8 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     int32_t fixed_long_chunk = 2048,
     int32_t short_thresh = 256,
     int32_t max_short_per_step = 4,
-    PrefillFairness* fairness = nullptr
+    PrefillFairness* fairness = nullptr,
+    PrefillOrder order = {}
 ) {
     std::vector<PrefillQueueItem> shorts, longs;
     for (const auto& q : queue) {
@@ -243,13 +339,23 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     };
     std::sort(shorts.begin(), shorts.end(), by_id);
     std::sort(longs.begin(), longs.end(), [&](const auto& a, const auto& b) {
+        if (order.srtf) {
+            const bool aged_a = order.aged(a), aged_b = order.aged(b);
+            if (aged_a != aged_b) return aged_a;
+            if (!aged_a) {
+                const bool lead_a = a.unblock_tokens > 0, lead_b = b.unblock_tokens > 0;
+                if (lead_a != lead_b) return lead_a;
+                if (a.unblock_tokens != b.unblock_tokens) return a.unblock_tokens < b.unblock_tokens;
+                if (a.remaining_tokens != b.remaining_tokens) return a.remaining_tokens < b.remaining_tokens;
+            }
+        }
         if (a.wait_turns != b.wait_turns) return a.wait_turns > b.wait_turns;
         return by_id(a, b);
     });
 
     std::vector<PrefillSlicePlan> plan;
     // At least one fixed-size long slice every four contested turns.
-    // Oldest waiting slice wins even when newer requests have smaller IDs.
+    // Which long prompt gets it is PrefillOrder's decision; newer requests may have smaller IDs.
     if (fairness && longs.empty()) fairness->consecutive_short = 0;
     if (!shorts.empty() && max_short_per_step > 0 &&
         (!fairness || fairness->consecutive_short < PrefillFairness::kMaxShortTurns)) {
@@ -272,6 +378,26 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
         plan.push_back({longs[0].request_id, take, false});
     }
     return plan;
+}
+
+// Must the chosen long prompt `id` leave the next chunk boundary to other prompts? A paired 32K
+// prefill runs two chunks as one unit. Round-robin always switches. Shortest-first would pick the
+// same prompt again, except when a short prompt waits, `id` runs on its age alone, or another
+// prompt's wait bound expires at that boundary. In both orders a request held for `id` that can
+// resume after this chunk of `chunk_tokens` rows gets the boundary.
+inline bool prefill_must_yield_after_chunk(const std::vector<PrefillQueueItem>& queue, uint64_t id,
+                                           int32_t short_thresh, const PrefillOrder& order,
+                                           int32_t chunk_tokens) noexcept {
+    for (const auto& q : queue) {
+        if (q.remaining_tokens <= 0) continue;
+        if (q.request_id == id) {
+            if (order.aged(q) && queue.size() > 1u) return true;
+            if (q.unblock_tokens > 0 && q.unblock_tokens <= chunk_tokens) return true;
+            continue;
+        }
+        if (!order.srtf || q.total_tokens <= short_thresh || q.wait_turns + 1u >= order.max_wait_turns) return true;
+    }
+    return false;
 }
 
 struct RamVoteResult {

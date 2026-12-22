@@ -313,6 +313,9 @@ __global__ void rt_csa2_save_even_carry_kernel(
 
 // Write compressed KV (512 BF16) + index key (128 BF16) into paged pool at c_idx = pos / ratio
 // Applies exact RoPE at position `c_idx * ratio` and FP4 quant-dequant in-place before writing!
+// `keep_neg_zero`: store a comp value that rounds to -0 as nibble 8, as
+// rt_prefill_csa2_pack_356b_local_kernel does (the writer of a sharded prefill chunk), instead of
+// nibble 0. Same value, other byte.
 __global__ void rt_csa2_write_compressed_pool_kernel(
     const __nv_bfloat16* __restrict__ latent, // [M, 512] (already rms_normed)
     const void* __restrict__ idx_wk,          // [128, 512]
@@ -327,7 +330,8 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
     uint8_t* __restrict__ comp_kv_fp4_pool,   // [total_pages, 64, 288] exact FP4+FP8 (nullable)
     __nv_bfloat16* __restrict__ idx_k_pool,   // [total_pages, 64, 128]
     int M, int src_idx, int ratio, int max_pages_per_slot, float eps,
-    ds41::longctx::PackedIndexPage* __restrict__ idx_k_packed_pool = nullptr
+    ds41::longctx::PackedIndexPage* __restrict__ idx_k_packed_pool = nullptr,
+    bool keep_neg_zero = false
 ) {
     // 1 CTA (256 threads) per token m that emits a compressed entry
     const int m = static_cast<int>(blockIdx.x);
@@ -463,13 +467,14 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
 #if DS41_HAS_PTX92_DEQUANT
         // Keep FP32 v/sc (no BF16 underflow drift!); clear nibble 8 (-0.0) -> 0 for packed format
         // while keeping -0.0 in BF16 QDQ output, matching stock (q < 0.0f) re-encode 0-ULP!
+        // keep_neg_zero leaves nibble 8 in the packed format too.
         const uint8_t raw_nib = ds41::prim::float_to_fp4_e2m1_nibble(v / sc);
         if (comp_kv_pool) {
             const float q = ds41::prim::fp4_e2m1_nibble_to_float(raw_nib);
             comp_kv_pool[dst] = __float2bfloat16(q * sc);
         }
         if (fp4_entry != nullptr) {
-            const uint32_t nib = (raw_nib == 8u) ? 0u : static_cast<uint32_t>(raw_nib);
+            const uint32_t nib = (raw_nib == 8u && !keep_neg_zero) ? 0u : static_cast<uint32_t>(raw_nib);
             const uint32_t nib_odd = __shfl_xor_sync(0xFFFFFFFFu, nib, 1);
             if ((tid & 1) == 0) {
                 fp4_entry[d >> 1] = static_cast<uint8_t>(nib | (nib_odd << 4));
@@ -483,7 +488,7 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
         if (comp_kv_pool) comp_kv_pool[dst] = __float2bfloat16(q * sc);
 
         if (fp4_entry != nullptr) {
-            const uint8_t sign = (q < 0.0f) ? 8u : 0u;
+            const uint8_t sign = (q < 0.0f || (keep_neg_zero && (__float_as_uint(q) >> 31) != 0u)) ? 8u : 0u;
             const float a = fabsf(q);
             uint8_t code = 0u;
             if (a == 0.5f)      code = 1u;

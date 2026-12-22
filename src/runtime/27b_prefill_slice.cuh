@@ -136,6 +136,7 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.enc_cqsp64                = env_enc_cqsp64();
     caps.longctx_opt               = env_longctx_opt();
     caps.longctx_shared_idx        = env_longctx_shared_idx();
+    caps.csa2_shared_bigm          = cfg_.csa2_shared_bigm;
     caps.strided_enc_indexer_mode  = env_strided_enc_indexer_mode();
     caps.strided_enc_indexer_min_clen = env_strided_enc_indexer_min_clen();
     caps.ced_cyclic4_sp            = ds41::cyclic4_ced::env_ced_cyclic4_sp();
@@ -454,6 +455,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     // Members that other work overwrites and the remaining encoder layers read.
     const int   s_inline_p0    = inline_win_p0_;
     const bool  s_vis_active   = vis_chunk_active_;
+    const bool  s_force_class  = force_prefill_class_active_;
     const int   s_topk_src     = topk_phys_resolved_src_;
     const int   s_cq_src       = cqsp64_phys_resolved_src_;
     const int   s_cq_rows      = cqsp64_phys_resolved_m_sp_;
@@ -484,6 +486,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
 
     inline_win_p0_             = s_inline_p0;
     vis_chunk_active_          = s_vis_active;
+    force_prefill_class_active_ = s_force_class; // decode steps in between clear it
     topk_phys_resolved_src_    = s_topk_src;
     cqsp64_phys_resolved_src_  = s_cq_src;
     cqsp64_phys_resolved_m_sp_ = s_cq_rows;

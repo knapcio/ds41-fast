@@ -155,6 +155,7 @@ struct ExecCapabilities {
     bool    enc_cqsp64                 = true;
     bool    longctx_opt                = true;
     bool    longctx_shared_idx         = true;
+    bool    csa2_shared_bigm           = false;
     bool    ced_w2_stream_p18b         = true;
     bool    decode_moe_opt             = true;
     bool    tc_decode_gemv             = true;
@@ -253,7 +254,8 @@ struct ExecCapabilities {
                (dspark_graph              ? (1ULL << 46) : 0ULL) |
                (dspark_ring_graph         ? (1ULL << 47) : 0ULL) |
                (dspark_int8_head          ? (1ULL << 48) : 0ULL) |
-               (cert_split_nibble         ? (1ULL << 49) : 0ULL);
+               (cert_split_nibble         ? (1ULL << 49) : 0ULL) |
+               (csa2_shared_bigm          ? (1ULL << 50) : 0ULL);
     }
 };
 
@@ -544,8 +546,10 @@ inline bool in_grace(const Config& cfg, const CostModel& cost, int layer, const 
 
 // The single next cut, or 0 when the rest of the chunk fits the budget. Every resume re-plans, so
 // one cut is enough. The slice holds at least one piece.
+// `queued`: another long prompt waits behind this one. Every cut then delays all waiting prompts, so
+// adaptive mode cuts only where the decoders' deadline requires it, not after every layer.
 inline uint32_t plan_cut(const Config& cfg, const CostModel& cost, int next_layer, const Chunk& k,
-                         int decoders, double slack_ms) noexcept {
+                         int decoders, double slack_ms, bool queued = false) noexcept {
     if (cfg.force_mask != 0u) return cuts_after(cfg.force_mask, next_layer);
     if (!cfg.enabled || decoders <= 0 || k.rows < cfg.min_rows) return 0u;
     const double budget = prefill_budget_ms(cost, slack_ms);
@@ -562,7 +566,7 @@ inline uint32_t plan_cut(const Config& cfg, const CostModel& cost, int next_laye
         return deadline_cut > 0 ? (1u << deadline_cut) : 0u;
     }
     const bool tail = has_decoder_tail(k);
-    const int adapt_cut = adaptive_next_cut_layer(next_layer, k.rows, tail);
+    const int adapt_cut = queued ? 0 : adaptive_next_cut_layer(next_layer, k.rows, tail);
     // Treat adapt_cut == 0 as unrestricted so an earlier valid deadline_cut is never discarded.
     int chosen = 0;
     if (adapt_cut > 0 && deadline_cut > 0) {

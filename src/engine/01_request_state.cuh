@@ -101,6 +101,10 @@ struct ActiveReq {
     int32_t prompt_ckpt_len = 0;
     // DS41_PREFIX_RESUME: rows of the first replay chunk (ends on a cold chunk boundary), 0 = none.
     int32_t resume_first_chunk = 0;
+    // DS41_PREFIX_MICRO_CONT: this request continues a checkpoint by <= 1024 rows (its chunks are
+    // never batched with other requests), and its first chunk runs with the prefill kernels.
+    bool micro_cont = false;
+    bool resume_force_class = false;
     // Validation builds only: a deliberately wrong (negative-control) resume never parks its slot.
     bool resume_no_park = false;
     // DS41_PREFIX_CANCEL_PARK: lengths of the copied checkpoint snapshots that were still valid
@@ -113,6 +117,18 @@ struct ActiveReq {
     // Pages shared with a parked donor (resume child or DS41_PREFIX_SHARE child): passed to
     // park_slot so the shared prefix is counted once in the parked-token budget.
     ds41::ParkedSlotPrefixManager::ShareLink share_link{};
+    // DS41_PREFIX_INFLIGHT_SHARE (rank 0). admit_serial identifies this admission (request ids and
+    // slots are reused). While inflight_hold is active the request waits for its leader's prefill:
+    // it owns its slot, which stays empty, and is left out of the prefill queue.
+    uint64_t admit_serial = 0ULL;
+    ds41::prefix_resume::InflightHold inflight_hold{};
+    std::chrono::steady_clock::time_point inflight_hold_t0{};
+    // Donor of a request that attached to a running one: its admission serial and, once it parked,
+    // its park serial. Used only to drop a suspect donor after a numerical fault.
+    uint64_t live_donor_serial = 0ULL;
+    ds41::ParkedSlotPrefixManager::ShareLink live_donor_parked{};
+    bool live_donor_refused = false; // an attach to this request was voted down: not a donor again
+    uint64_t cache_ns_id = 0ULL;     // model + GLP cache namespace at admission
     bool pending_prompt_ckpt = false; // Pass 16J: Defer 45 MB prompt-end checkpoint off TTFT critical path
     bool cancelled = false;
     bool ignore_eos = false;

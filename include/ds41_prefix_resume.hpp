@@ -71,35 +71,49 @@ inline constexpr int32_t kTrapRows = 2560;
 // Exact minimum replay (no alignment): 5081. Conservative: 5100.
 inline constexpr int32_t kExactMinReplay = kEncoderCone + kCedExactTrapRows;            // 5081
 inline constexpr int32_t kMinReplay = kEncoderCone + kTrapRows;                         // 5100
-// Under BINV=1, M <= 1024 runs the small-M regime (29_decode_forward.cuh ced_prefill_floor).
+// Largest chunk that BINV=1 runs without SP. Since v0.12.0 a text chunk of this size runs the prefill
+// kernels at every row count (29_decode_forward.cuh, force_prefill_class); a vision chunk and a
+// prompt-logprob tail of <= 192 rows still run decode-style kernels. The gates below keep treating
+// all of them as a class of their own: a continuation across this bound is not yet qualified.
 inline constexpr int32_t kBinvSmallMaxM = 1024;
 
 // Prefill kernel-dispatch thresholds by chunk rows M (rank-consistent: from env + cluster
 // capabilities, reported by Ds41Tp4Runtime::prefix_resume_dispatch_thresholds()).
-//   - M <= kBinvSmallMaxM: BINV small-M regime (decode-style kernels, no SP, no forced CED
-//     prefill kernels) -- never mixed with the prefill regime.
+//   - M <= kBinvSmallMaxM: BINV small-M regime (no SP; see above) -- never mixed with the
+//     larger chunks.
 //   - M >= sp_min_m: sequence-parallel prefill (DS41_SP_MIN_M; under BINV at least 1025).
 //   - M >= pp_min_m: dual-microbatch ping-pong eligible (DS41_PREFILL_PINGPONG_MIN_M, 3584).
 // Level 2 only pairs chunks of the SAME class (see plan_cone / Provenance).
 //   - M >= kernel_min_m: the W1/W3 MoE GEMM, the MoE AllGather layout and the fused FFN norm are
 //     the ones a full chunk runs (they switch at 4,096 rows). The bound was introduced after
-//     a four-node mismatch at 4,077 rows; its cause was the Engram dedup bug (test_engram_sp_dedup_host), not a kernel. It
-//     stays until TP4 runs with a lower DS41_PREFIX_CLASS_MIN_M show that it is not needed.
+//     a four-node mismatch at 4,077 rows; its cause was the Engram dedup bug (test_engram_sp_dedup_host), not a kernel.
 //     tests/test_prefill_thresholds_host.cpp records all thresholds.
+// This is the compiled class, above every automatic kernel switch. Since v0.12.0 the engine lowers
+// it to kDefaultClassMinRows: cached turns of that class matched cold prefills on four nodes (22/22, GLP).
 inline constexpr int32_t kKernelClassMinRows = 4096;
-// DS41_PREFIX_CLASS_MIN_M (debug, default unset) replaces the minimum to reproduce a mismatch on
-// purpose: a lower value gives up exactness. 0 = not set. Part of the startup agreement.
+// First chunk size above the BINV small-M regime; no class may start lower.
+inline constexpr int32_t kDefaultClassMinRows = kBinvSmallMaxM + 1;
+// DS41_PREFIX_CLASS_MIN_M: unset or empty -> 1025; positive -> max(1025, value); anything else -> 0,
+// no override, i.e. the compiled 4,096-row class (rollback). Part of the startup agreement.
 inline int32_t class_min_override_from_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_CLASS_MIN_M");
-    if (!e || e[0] == '\0') return 0;
+    if (!e || e[0] == '\0') return kDefaultClassMinRows;
     const int v = std::atoi(e);
-    return (v > 0) ? std::max(1025, v) : 0;
+    return (v > 0) ? std::max(kDefaultClassMinRows, v) : 0;
 }
 struct DispatchThresholds {
     int32_t sp_min_m = 1025;
     int32_t pp_min_m = 3584;
     int32_t kernel_min_m = kKernelClassMinRows;
 };
+// Applies class_min_override_from_env() to the runtime's thresholds.
+inline constexpr DispatchThresholds with_class_min(DispatchThresholds th, int32_t override_m) noexcept {
+    if (override_m > 0) {
+        th.kernel_min_m = override_m;
+        th.pp_min_m = std::min(th.pp_min_m, override_m); // a value below 3,584 must take effect too
+    }
+    return th;
+}
 inline constexpr uint32_t dispatch_class(int64_t m, const DispatchThresholds& th) noexcept {
     return (m > 1024 ? 1u : 0u) | (m >= th.sp_min_m ? 2u : 0u) | (m >= th.pp_min_m ? 4u : 0u) |
            (m >= th.kernel_min_m ? 8u : 0u);
@@ -159,6 +173,8 @@ struct Provenance {
     bool    strict_frozen = false; // no further extension (state not cold-equivalent)
     // Level 2: [0, relaxed_end) was produced by contiguous single-slot prefill
     // chunks whose dispatch class equals that of a full chunk C (see dispatch_class).
+    // DS41_PREFIX_MICRO_CONT: a micro-continuation that ran with forced prefill kernels counts as
+    // such a chunk (it runs the kernels of the cold chunk that covers it).
     int32_t relaxed_end   = 0;
 
     void reset() noexcept { *this = Provenance{}; }
@@ -173,9 +189,11 @@ struct Provenance {
         strict_frozen = true;
     }
 
-    // Called on rank 0 after every successful single-slot prefill forward.
+    // Called on rank 0 after every successful single-slot prefill forward. `forced_prefill_class`:
+    // the chunk ran with kFwdFlagForcePrefillClass (m <= 1024, prefill kernels on every layer).
     void observe_prefill_chunk(int32_t pos0, int32_t m, int32_t prompt_total_len, int32_t chunk_c,
-                               const DispatchThresholds& th = DispatchThresholds{}) noexcept {
+                               const DispatchThresholds& th = DispatchThresholds{},
+                               bool forced_prefill_class = false) noexcept {
         if (pos0 < 0 || m <= 0) return;
         const int64_t end = static_cast<int64_t>(pos0) + m;
         // Level 1.
@@ -187,8 +205,10 @@ struct Provenance {
             strict_chunk = chunk_c;
         }
         // Level 2.
-        if (m > kBinvSmallMaxM && chunk_c > 0 && dispatch_class(m, th) == dispatch_class(chunk_c, th) &&
-            pos0 <= relaxed_end && end > relaxed_end) {
+        const bool full_class = (m > kBinvSmallMaxM)
+            ? (chunk_c > 0 && dispatch_class(m, th) == dispatch_class(chunk_c, th))
+            : forced_prefill_class;
+        if (full_class && pos0 <= relaxed_end && end > relaxed_end) {
             relaxed_end = static_cast<int32_t>(std::min<int64_t>(end, INT32_MAX));
         }
     }
@@ -339,13 +359,21 @@ inline Plan plan_best(int32_t level, const Inputs& in) noexcept {
 // folded in whenever prefix parking is on (`park`).
 // Version 6: CMD_FORWARD bit 21 (kFwdFlagVisionClass, DS41_PREFIX_XMODAL).
 // Version 7: all-rank CMD_ADOPT_PARKED admission runs a pre-flush boundary vote before run_resume_admission.
-inline constexpr uint64_t kResumeProtoVersion = 7;
-inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false) noexcept {
-    return (level <= 0 && !share && !park)
+// Version 8: CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass, DS41_PREFIX_MICRO_CONT).
+// Ranks that disagree about one of these toggles fail at boot. Each has its own bit:
+//   0x00100000 share, 0x00200000 park,
+//   0x00400000 inflight (DS41_PREFIX_INFLIGHT_SHARE, only with level > 0): a CMD_ADOPT_PARKED resume
+//              may name a live donor slot; the wire format is the same,
+//   0x00800000 micro (DS41_PREFIX_MICRO_CONT).
+inline constexpr uint64_t kResumeProtoVersion = 8;
+inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false,
+                                            bool inflight = false, bool micro = false) noexcept {
+    return (level <= 0 && !share && !park && !micro)
                ? 0ULL
                : (0x5052534D00000000ULL | (kResumeProtoVersion << 8) |
                   (static_cast<uint64_t>(level < 0 ? 0 : (level & 0xFF)) << 24) | (share ? 0x00100000ULL : 0ULL) |
-                  (park ? 0x00200000ULL : 0ULL));
+                  (park ? 0x00200000ULL : 0ULL) | ((inflight && level > 0) ? 0x00400000ULL : 0ULL) |
+                  (micro ? 0x00800000ULL : 0ULL));
 }
 
 // All-rank admission protocol for a resume (CMD_ADOPT_PARKED + kAdoptFlagResume): every rank
@@ -405,6 +433,35 @@ inline bool share_enabled_from_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_SHARE");
     if (!e || !*e) return true;
     return std::strcmp(e, "0") != 0;
+}
+
+// DS41_PREFIX_MICRO_CONT (default 0; "1" = on): a checkpoint continuation of <= 1024 rows may run
+// from the prompt-end checkpoint in the kernel class of the cold run (micro_continuation_gate).
+inline bool micro_cont_enabled_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
+    return e && std::strcmp(e, "1") == 0;
+}
+// What the toggle needs: prefix parking, and kernels whose per-row results do not depend on the
+// chunk size (BINV exact math, CED with the exact trim). cuBLASLt GEMMs run only above 1,024 rows on
+// one rank and choose their algorithm by (M, N, K), so a forced chunk cannot repeat them. It would be
+// exact only if cuBLASLt rows equal the rows of the native prefill kernels, which is not shown for it.
+inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact, bool cublaslt) noexcept {
+    return park && binv_exact && ced_exact && !cublaslt;
+}
+
+// CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass in the engine).
+inline constexpr uint32_t kForwardFlagForcePrefillClass = 1u << 24;
+// Chunks that may carry it: 1..1024 prompt rows inside [0, prompt_total_len).
+inline constexpr bool force_prefill_rows_ok(int64_t rows, int64_t pos0, uint64_t prompt_total_len) noexcept {
+    return rows >= 1 && rows <= kBinvSmallMaxM && pos0 >= 0 && prompt_total_len > 0 &&
+           static_cast<uint64_t>(pos0 + rows) <= prompt_total_len;
+}
+// Worker check of a CMD_FORWARD header, before its arrays are read. `excluded`: the flags that never
+// go with the bit. A frame without the bit always passes.
+inline constexpr bool force_prefill_wire_ok(uint32_t flags, uint32_t excluded, uint32_t rows,
+                                            uint32_t prompt_total_len) noexcept {
+    return (flags & kForwardFlagForcePrefillClass) == 0u ||
+           ((flags & excluded) == 0u && force_prefill_rows_ok(rows, 0, prompt_total_len));
 }
 
 // A checkpoint can be shared only from a copied (host) snapshot of exactly the hit length:
@@ -490,11 +547,13 @@ inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
 // ============================================================================
 // Checkpoint exactness gate.
 //
-// A checkpoint continuation prefills [hit, P) in its own chunks. Under BINV=1, a chunk of at most
-// 1,024 rows runs the small-M kernel set (no SP, no forced prefill kernels, M-dependent splits)
-// while a cold prefill computes the same rows inside a larger chunk: different bits (four nodes:
-// 20/24 small continuations diverged from DS41_PREFIX_PARK=0, every continuation > 1,024 rows
-// matched). The gate admits a checkpoint only where the level-2 resume rule holds:
+// A checkpoint continuation prefills [hit, P) in its own chunks. Until v0.12.0 a chunk of at most
+// 1,024 rows ran the small-M kernel set under BINV=1 (no SP, no forced prefill kernels, M-dependent
+// splits) while a cold prefill computed the same rows inside a larger chunk: different bits (four
+// nodes: 20/24 small continuations diverged from DS41_PREFIX_PARK=0, every continuation > 1,024 rows
+// matched). Text chunks now run the prefill kernels, but short continuations stay behind
+// DS41_PREFIX_MICRO_CONT until they are qualified on four nodes. The gate admits a checkpoint only
+// where the level-2 resume rule holds:
 //   - exact full-prompt hit (hit == P): only a prompt-end checkpoint (ckpt 0). A finish-end ckpt 1
 //     holds decode-written rows, which a cold prefill never produces.
 //   - continuation (hit < P):
@@ -502,7 +561,7 @@ inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
 //         (Provenance::relaxed_end >= hit), so rows in the cold chunk holding `hit` match;
 //       * the cold run's final chunk of P is in the full-chunk class (rows of the continuation
 //         and the parked rows of that chunk are computed in one class by both runs);
-//       * every continuation chunk is in the full-chunk class (>= 4,096 rows with defaults): the
+//       * every continuation chunk is in the full-chunk class (>= 1,025 rows with defaults): the
 //         first chunk is sized so that no tail chunk falls below the class (returned as
 //         first_chunk; later chunks are min(rest, C) like every long prefill).
 // Anything else is redirected: the request takes a resume plan if one exists, else a cold prefill.
@@ -534,6 +593,8 @@ inline const char* ckpt_gate_reason(CkptGate g) noexcept {
 struct CkptGateResult {
     CkptGate verdict = CkptGate::kBadInputs;
     int32_t first_chunk = 0; // rows of the first continuation chunk (0 for an exact hit)
+    bool micro = false;               // a continuation of <= 1024 rows (DS41_PREFIX_MICRO_CONT)
+    bool force_prefill_class = false; // run the first chunk with the prefill kernels
     bool allowed() const noexcept { return verdict == CkptGate::kAllow; }
 };
 
@@ -556,14 +617,60 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
     return true;
 }
 
+// DS41_PREFIX_MICRO_CONT: continuation of 1..1024 rows from the prompt-end checkpoint.
+//
+// Let B be the first row of the cold run's last chunk and F = P - B its rows. Every recomputed row
+// must run in the class of the cold chunk that covers it, and every kept row must have been written
+// in that class:
+//   hit <  B:  the continuation crosses B. [hit, B) belongs to a full cold chunk: the first chunk is
+//              B - hit rows, FORCED. [B, P) is the cold run's own last chunk.
+//   hit == B:  F <= 1024 and the continuation is the cold run's own last chunk (same rows, same M):
+//              NOT forced.
+//   hit >  B, F in the full-chunk class (th.kernel_min_m, i.e. DS41_PREFIX_CLASS_MIN_M, default
+//              1,025): FORCED.
+//   hit >  B, F below that class: refused. With the small-M kernels (before the prefill class, and
+//              still for vision chunks) M = F and M < F gave other bits: on one GB10, 616 + 270 rows
+//              gave other L38/L39 rings and logits than 886 rows (17,000 -> 17,270).
+// All rows below hit must be full-class rows. The class follows F, not the rows of the continuation:
+// 16,884 + 270 has F = 770 (refused), 20,480 + 270 has F = 4,366 (forced).
+inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
+                                              const Provenance& prov, const DispatchThresholds& th) noexcept {
+    CkptGateResult r;
+    const int32_t c = long_lane_chunk(chunk);
+    const int32_t rows = prompt_len - hit;
+    if (c <= kBinvSmallMaxM || hit <= 0 || rows <= 0 || rows > kBinvSmallMaxM) return r;
+    if (ckpt_id != 0) { // the finish-end checkpoint holds decode-written rows
+        r.verdict = CkptGate::kNotPromptEnd;
+        return r;
+    }
+    const int32_t b = ((prompt_len - 1) / c) * c;
+    if (hit > b && dispatch_class(prompt_len - b, th) != dispatch_class(chunk, th)) {
+        r.verdict = CkptGate::kColdFinalClass;
+        return r;
+    }
+    if (prov.relaxed_end < hit) {
+        r.verdict = CkptGate::kProvenance;
+        return r;
+    }
+    r.verdict = CkptGate::kAllow;
+    r.first_chunk = (hit < b) ? b - hit : rows;
+    r.micro = true;
+    r.force_prefill_class = hit != b;
+    return r;
+}
+
 inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
                                       const Provenance& prov,
-                                      const DispatchThresholds& th = DispatchThresholds{}) noexcept {
+                                      const DispatchThresholds& th = DispatchThresholds{},
+                                      bool micro_cont_enabled = false) noexcept {
     CkptGateResult r;
     if (chunk <= kBinvSmallMaxM || hit <= 0 || prompt_len <= 0 || hit > prompt_len) return r;
     if (hit == prompt_len) {
         r.verdict = (ckpt_id == 0) ? CkptGate::kAllow : CkptGate::kNotPromptEnd;
         return r;
+    }
+    if (micro_cont_enabled && prompt_len - hit <= kBinvSmallMaxM) {
+        return micro_continuation_gate(ckpt_id, hit, prompt_len, chunk, prov, th);
     }
     const uint32_t cls = dispatch_class(chunk, th);
     const int32_t cold_c = long_lane_chunk(chunk);
@@ -599,6 +706,214 @@ inline bool resume_beats_checkpoint(const Plan& p, bool ckpt_found, int32_t ckpt
     if (!ckpt_found) return true;
     if (ckpt_exact) return false;
     return prefill_cost_rows(p.prompt_len - p.replay_start) < prefill_cost_rows(p.prompt_len - ckpt_hit);
+}
+
+// ============================================================================
+// Single-flight prefix sharing on live donors (`DS41_PREFIX_INFLIGHT_SHARE`, default 1; 0 = only
+// parked slots are donors). Requests that arrive together with a shared uncached prefix compute it
+// once: the first one (the leader) prefills it, the others (followers) resume from its slot.
+//
+// A live slot is a donor under exactly the rules of a parked one. The follower's plan comes from
+// plan_best() with the donor's own provenance, and the attach is the ordinary CMD_ADOPT_PARKED
+// resume with its all-rank vote and rollback, so its output has the same exactness argument.
+// What makes a donor that keeps running safe:
+//   - Provenance grows only after a whole prefill chunk completed and never covers decode rows, so
+//     keep_len <= relaxed_end <= min(positions prefilled, donor prompt). The donor writes only at
+//     or above its sequence length, and a speculative rollback never goes below its prompt end.
+//     keep_len is page-aligned: no page the follower shares is ever written again.
+//   - Every shared page has its own holder count (PageShareCounts). A donor that finishes, is
+//     cancelled, faults or is evicted later only drops its own references.
+//
+// While the leader still prefills the shared part, a follower is held: it owns a slot and its KV
+// budget, and nothing of it is computed. A held request only ever waits for a request that is
+// itself in the prefill queue (never for another held one), so waits cannot form a cycle. When the
+// leader is gone the follower is planned again in the same step: it attaches to what is available,
+// waits for another running request, or prefills cold.
+//
+// Rank 0 only: workers see the same resume command as for a parked donor.
+// ============================================================================
+inline bool inflight_share_enabled_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_INFLIGHT_SHARE");
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0;
+}
+
+// Smallest shared prefix worth an all-rank attach or a wait, and by how much a live donor must beat
+// the best parked match (also: by how much waiting must beat attaching right now).
+inline constexpr int32_t kMinInflightShareTokens = 8192;
+inline constexpr int32_t kMinInflightGainTokens  = 4096;
+
+// Provenance of a prompt after the chunks it still has to prefill: `first_chunk` rows (0 = a full
+// chunk), then full chunks, exactly as the long-prefill lane cuts them. `first_forced`: the first
+// chunk runs with the prefill kernels (DS41_PREFIX_MICRO_CONT).
+inline Provenance predict_prompt_provenance(Provenance pv, int32_t prefill_done, int32_t first_chunk,
+                                            int32_t prompt_len, int32_t chunk,
+                                            const DispatchThresholds& th = DispatchThresholds{},
+                                            bool first_forced = false) noexcept {
+    const int32_t c = long_lane_chunk(chunk);
+    if (c <= 0 || prefill_done < 0) return pv;
+    int32_t m = first_chunk > 0 ? std::min(first_chunk, c) : c;
+    for (int32_t pos = prefill_done; pos < prompt_len; pos += m, m = c, first_forced = false) {
+        m = std::min(m, prompt_len - pos);
+        pv.observe_prefill_chunk(pos, m, prompt_len, chunk, th, first_forced);
+    }
+    return pv;
+}
+
+// A slot that may serve as donor: a running request, or a parked slot (serial 0, all positions
+// prefilled) when a held request is planned again.
+struct LiveDonor {
+    int32_t  slot_id = -1;
+    uint64_t request_id = 0;
+    uint64_t serial = 0;              // admission serial; request ids and slots can be reused
+    uint64_t namespace_id = 0;        // model + GLP vector
+    uint64_t salt_id = 0;             // cache_salt
+    const int32_t* tokens = nullptr;  // the donor's prompt
+    int32_t  prompt_len = 0;
+    int32_t  prefill_done = 0;        // completed prefill chunks only
+    int32_t  first_chunk = 0;         // rows of its next chunk if not a full one, else 0
+    bool     first_forced = false;    // that chunk runs with the prefill kernels (DS41_PREFIX_MICRO_CONT)
+    int32_t  seq_len = 0;             // positions its slot holds now
+    bool     redirect_armed = false;  // first replay chunk pending: seq_len is not the kept length yet
+    bool     cancelled = false;
+    bool     faulted = false;
+    bool     waiting = false;         // held itself: nothing of it will be computed soon
+    bool     no_reuse = false;        // state that must not be shared (or a refused earlier attach)
+    Provenance prov{};
+
+    bool prefilling() const noexcept { return prefill_done < prompt_len; }
+};
+
+struct InflightRequest {
+    const int32_t* prompt = nullptr;
+    int32_t  prompt_len = 0;
+    uint64_t namespace_id = 0;
+    uint64_t salt_id = 0;
+    int32_t  level = kLevelOff;
+    int32_t  chunk = 0;
+    DispatchThresholds disp{};
+    // Best reuse the parked slots offer: matched tokens and first recomputed position.
+    int32_t  parked_tokens = 0;
+    int32_t  parked_start = 0;
+};
+
+inline bool live_donor_eligible(const LiveDonor& d, const InflightRequest& rq) noexcept {
+    return d.slot_id >= 0 && d.tokens != nullptr && d.namespace_id == rq.namespace_id && d.salt_id == rq.salt_id &&
+           !d.cancelled && !d.faulted && !d.waiting && !d.no_reuse;
+}
+
+enum class InflightAction : uint8_t {
+    kNone = 0,    // no live donor is worth it: the request takes its parked or cold path
+    kAttach = 1,  // the donor already holds everything `plan` keeps
+    kHold = 2,    // `plan` becomes possible once the donor has prefilled past plan.keep_len
+};
+
+struct InflightChoice {
+    InflightAction action = InflightAction::kNone;
+    Plan     plan{};
+    int32_t  slot_id = -1;
+    uint64_t request_id = 0;
+    uint64_t serial = 0;
+    int32_t  donor_done = 0;  // the donor's prefill_done when this was planned
+};
+
+// Best donor for `rq`. `reuse_cap(donor, lcp)` returns the usable part of a token match (images,
+// ds41_prefix_image.hpp). Deterministic in the order of `donors`: the first of equal plans wins.
+template <class ReuseCap>
+InflightChoice choose_live_donor(const InflightRequest& rq, const std::vector<LiveDonor>& donors,
+                                 ReuseCap&& reuse_cap) {
+    InflightChoice now, later;
+    if (rq.level <= kLevelOff || rq.prompt == nullptr || rq.prompt_len < kMinInflightShareTokens) return now;
+    const int32_t min_tokens = std::max(kMinInflightShareTokens, rq.parked_tokens + kMinInflightGainTokens);
+    auto worth = [&](const Plan& p) {
+        return p.found && p.keep_len >= floor_to(min_tokens, kGranule) && p.replay_start > rq.parked_start;
+    };
+    auto take = [](InflightChoice& best, InflightAction action, const Plan& p, const LiveDonor& d) {
+        if (best.plan.found && (p.replay_start < best.plan.replay_start ||
+                                (p.replay_start == best.plan.replay_start && p.keep_len <= best.plan.keep_len))) {
+            return;
+        }
+        best = InflightChoice{action, p, d.slot_id, d.request_id, d.serial, d.prefill_done};
+    };
+    for (const LiveDonor& d : donors) {
+        if (!live_donor_eligible(d, rq) || d.prompt_len < min_tokens) continue;
+        const int32_t match = common_prefix_len(d.tokens, static_cast<size_t>(d.prompt_len),
+                                                rq.prompt, static_cast<size_t>(rq.prompt_len));
+        const int32_t lcp = std::min(match, static_cast<int32_t>(reuse_cap(d, match)));
+        if (lcp < min_tokens) continue;
+        Inputs in{};
+        in.prompt_len = rq.prompt_len;
+        in.chunk = rq.chunk;
+        in.disp = rq.disp;
+        if (!d.redirect_armed) {
+            in.donor_len = std::min(d.seq_len, d.prompt_len);
+            in.lcp = std::min(lcp, in.donor_len);
+            in.prov = d.prov;
+            const Plan p = plan_best(rq.level, in);
+            if (worth(p)) take(now, InflightAction::kAttach, p, d);
+        }
+        if (d.prefilling()) {
+            in.donor_len = d.prompt_len;
+            in.lcp = lcp;
+            in.prov = predict_prompt_provenance(d.prov, d.prefill_done, d.first_chunk, d.prompt_len, rq.chunk, rq.disp,
+                                                d.first_forced);
+            const Plan p = plan_best(rq.level, in);
+            if (worth(p)) take(later, InflightAction::kHold, p, d);
+        }
+    }
+    if (later.plan.found &&
+        (!now.plan.found || later.plan.replay_start >= now.plan.replay_start + kMinInflightGainTokens)) {
+        return later;
+    }
+    return now;
+}
+
+// State of a held request (inactive by default).
+struct InflightHold {
+    uint64_t leader_id = 0;
+    uint64_t leader_serial = 0;  // 0 = not held
+    int32_t  leader_done = 0;    // the leader's prefill_done when the hold was last planned
+    int32_t  keep_len = 0;       // what the leader has to reach
+    bool active() const noexcept { return leader_serial != 0u; }
+    // Rows the leader still has to prefill for this request (PrefillQueueItem::unblock_tokens).
+    // At least 1: until it is planned again it waits for one more command boundary.
+    int32_t rows_left(int32_t leader_prefill_done) const noexcept { return std::max(1, keep_len - leader_prefill_done); }
+};
+
+// Must a held request be planned again? Yes when its leader completed a chunk or left. A cancelled
+// leader whose suspended chunk still has to finish (DS41_PREFILL_SLICE) keeps the hold for that one
+// step: no other prefill can run in it, and afterwards the leader's parked state is a donor.
+inline constexpr bool hold_needs_plan(const InflightHold& h, bool leader_found, uint64_t leader_serial,
+                                      bool leader_terminal, bool leader_owns_suspended_chunk,
+                                      int32_t leader_prefill_done) noexcept {
+    if (!leader_found || leader_serial != h.leader_serial) return true;
+    if (leader_owns_suspended_chunk) return false;
+    return leader_terminal || leader_prefill_done != h.leader_done;
+}
+
+enum class HoldOutcome : uint8_t { kHeld = 0, kAttached = 1, kReleased = 2, kFatal = 3 };
+
+// Next state of one held request. Requests are resolved in admission order, each seeing the result
+// of the ones before it: after a lost leader the first follower takes over and the rest wait for it.
+//   plan()                  -> InflightChoice for the current donors
+//   hold(choice)               records the (new) leader
+//   attach(choice, &done)   -> false if fatal on every rank; done = false after a clean all-rank rollback
+//   release()                  hands the request to the ordinary cold prefill queue
+template <class PlanFn, class HoldFn, class AttachFn, class ReleaseFn>
+HoldOutcome resolve_hold(bool needs_plan, PlanFn&& plan, HoldFn&& hold, AttachFn&& attach, ReleaseFn&& release) {
+    if (!needs_plan) return HoldOutcome::kHeld;
+    const InflightChoice c = plan();
+    if (c.action == InflightAction::kHold) {
+        hold(c);
+        return HoldOutcome::kHeld;
+    }
+    if (c.action == InflightAction::kAttach) {
+        bool committed = false;
+        if (!attach(c, &committed)) return HoldOutcome::kFatal;
+        if (committed) return HoldOutcome::kAttached;
+    }
+    release();
+    return HoldOutcome::kReleased;
 }
 
 } // namespace ds41::prefix_resume

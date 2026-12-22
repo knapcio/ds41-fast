@@ -291,7 +291,7 @@ void test_decode_graph_cache_logic() {
         REQUIRE(is_canonical_decode_bucket(b));
         REQUIRE(next_canonical_decode_bucket(b) == b);
     }
-    REQUIRE(kDecodeGraphMaxM == 96);
+    REQUIRE(kDecodeGraphMaxM == 192);
     REQUIRE(!is_canonical_decode_bucket(0));
     REQUIRE(is_canonical_decode_bucket(7));
     REQUIRE(!is_canonical_decode_bucket(9));
@@ -302,7 +302,7 @@ void test_decode_graph_cache_logic() {
     REQUIRE(next_canonical_decode_bucket(9) == 12);
     REQUIRE(next_canonical_decode_bucket(65) == 80);
     REQUIRE(next_canonical_decode_bucket(81) == 96);
-    REQUIRE(next_canonical_decode_bucket(97) == 0);
+    REQUIRE(next_canonical_decode_bucket(97) == 128);
 
     // 3b. Gate predicate checks
     DecodeGraphGateInput gin{};
@@ -315,12 +315,20 @@ void test_decode_graph_cache_logic() {
     gin.profile_step       = false;
     REQUIRE(DecodeGraphGate::should_attempt(gin));
 
-    // Must accept M=65, 80, 96 (Pass 11B Graph-96) and reject prefill, M > 96, DS41_CUDA_GRAPH=0, etc.!
+    for (int m : {96, 128, 160, 192}) {
+        auto g = gin;
+        g.ring_max_elems = 192u * 5120u;
+        g.M = m;
+        g.max_m = m;
+        REQUIRE(is_canonical_decode_bucket(m) && DecodeGraphGate::should_attempt(g));
+        ++g.M;
+        REQUIRE(!DecodeGraphGate::should_attempt(g));
+    }
     { auto g = gin; g.M = 65;                     REQUIRE(DecodeGraphGate::should_attempt(g)); }
     { auto g = gin; g.M = 80;                     REQUIRE(DecodeGraphGate::should_attempt(g)); }
     { auto g = gin; g.M = 96;                     REQUIRE(DecodeGraphGate::should_attempt(g)); }
     { auto g = gin; g.is_prefill = true;          REQUIRE(!DecodeGraphGate::should_attempt(g)); }
-    { auto g = gin; g.M = 97;                     REQUIRE(!DecodeGraphGate::should_attempt(g)); }
+    { auto g = gin; g.M = 193;                     REQUIRE(!DecodeGraphGate::should_attempt(g)); }
     { auto g = gin; g.cuda_graph_enabled = false; REQUIRE(!DecodeGraphGate::should_attempt(g)); }
     { auto g = gin; g.ring_direct_active = false; REQUIRE(!DecodeGraphGate::should_attempt(g)); }
     { auto g = gin; g.profile_step = true;        REQUIRE(!DecodeGraphGate::should_attempt(g)); }
@@ -677,7 +685,7 @@ void test_p0_2_engram_prestaging_decoupled_from_graph_health() {
     // Deterministic batch exclusions still suppress prestaging identically on ALL ranks
     { auto g = gin; g.is_prefill = true; REQUIRE(!DecodeGraphGate::should_prestage_decode(g)); }
     { auto g = gin; g.M = 96; REQUIRE(DecodeGraphGate::should_prestage_decode(g)); }
-    { auto g = gin; g.M = 97; REQUIRE(!DecodeGraphGate::should_prestage_decode(g)); }
+    { auto g = gin; g.M = 193; REQUIRE(!DecodeGraphGate::should_prestage_decode(g)); }
     { auto g = gin; g.ring_direct_active = false; REQUIRE(!DecodeGraphGate::should_prestage_decode(g)); }
 
     std::printf("[PASS] test_p0_2_engram_prestaging_decoupled_from_graph_health (lockstep L1/L14 prestaging on graph disable)\n");

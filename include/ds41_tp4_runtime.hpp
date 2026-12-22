@@ -1358,6 +1358,8 @@ struct EngramRuntimeProvider {
 // ============================================================================
 
 struct ForwardConfig {
+    int decode_max_m = kMaxVerifyRows;
+    bool csa2_shared_bigm = csa2_shared_bigm_enabled();
     int  max_slots       = kMaxSlots;
     int  kv_pool_tokens  = 131072; // Aggregate tokens across slots, 890 B/token per rank plus slot state
     int  max_batch_tokens = 4096;  // supports prefill M = 1..4096 and decode M = 1..64
@@ -1462,6 +1464,9 @@ struct ForwardOutput {
     // (only for rows flagged by `logit_rows` or all M rows if `logit_rows == nullptr`).
     float* h_local_logits_out = nullptr;
     int    h_local_logits_rows = 0;
+    // With lm_head_slice_tails_only: h_local_logits_out takes one row per slice, in batch order, and the
+    // head keeps running on the tail rows only. Without it, h_local_logits_out runs the head on all rows.
+    bool   h_local_logits_slice_tails = false;
 
     // Optional: if non-null, copies final hidden state `[M, 5120]` BF16 (after final collapse,
     // before final norm) or last-layer 4-stream state `[M, 4, 5120]` BF16 for single-layer parity!
@@ -1631,6 +1636,15 @@ public:
     // row (all-zero row mask): a replay chunk whose cold chunk holds an image that lies in the
     // reused prefix. One-shot, set on every rank (kFwdFlagVisionClass).
     void set_next_vision_class(bool on) noexcept { pending_vision_class_ = on && vision_enabled_; }
+
+    // DS41_PREFIX_MICRO_CONT: run the next forward_tokens() (one slot, <= 1024 contiguous prompt
+    // rows) with the prefill kernels of a cold chunk of > 1024 rows on every layer. One-shot, set on
+    // every rank (kFwdFlagForcePrefillClass). forward_tokens fails if the chunk does not qualify.
+    // Under BINV=1 forward_tokens picks the same kernels for every text prefill chunk of <= 1024 rows by
+    // itself; this flag asks for them explicitly and adds the check.
+    void set_next_force_prefill_class(bool on) noexcept { pending_force_prefill_class_ = on; }
+    // Can a forced small chunk repeat the kernels of a large one in this configuration?
+    bool micro_cont_runtime_ready() const noexcept;
 
     // Does an image row change the dispatch of the OTHER rows of its prefill chunk? Yes where
     // ping-pong may run (a vision chunk never does). No if a GLP vector blocks ping-pong in a layer
@@ -3597,7 +3611,7 @@ private:
     __nv_bfloat16* d_dspark_seed_taps_   = nullptr; // [128, dspark_num_taps_ * 5120] BF16
     __nv_bfloat16* d_dspark_seed_x_      = nullptr; // [128, 5120] BF16
     __nv_bfloat16* d_dspark_seed_kv_     = nullptr; // [128, 512] BF16
-    int32_t*       d_dspark_seed_pos_    = nullptr; // [128]
+    int32_t*       d_dspark_seed_pos_    = nullptr; // [kMaxVerifyRows]
     int32_t*       d_dspark_seed_slot_   = nullptr; // [128]
     int32_t*       d_dspark_seed_row_    = nullptr; // [128]
     uint8_t*       d_dspark_seed_act_fp8_= nullptr; // [128, dspark_num_taps_ * 5120]
@@ -3750,8 +3764,8 @@ private:
     DraftFullCache dspark_full_graphs_{{}, DraftFullCache::kCompactCapacity, DraftFullCache::kCompactBatchLimit};
     uint64_t         dspark_scratch_gen_    = 1u;
     // Pass 15D: DSpark 3L Body Opt (Noise-Row Dedup + Split-8 mHC + Fused Shared/MoE) scratch
-    float*           d_dspark_mhc_split_    = nullptr; // [128, 24, 8] FP32
-    uint32_t*        d_dspark_mhc_arrive_   = nullptr; // [128] zero-init, self-resetting
+    float*           d_dspark_mhc_split_    = nullptr; // [kMaxVerifyRows, 24, 8] FP32
+    uint32_t*        d_dspark_mhc_arrive_   = nullptr; // [kMaxVerifyRows] zero-init, self-resetting
     int32_t*         d_dspark_dedup_ids_    = nullptr; // [max_slots + 1]
     int32_t*         h_dspark_dedup_ids_    = nullptr; // pinned [max_slots + 1]
     __nv_bfloat16*   dspark_conf_x_pre_ptr_ = nullptr; // alias to d_o_local_ (P15D) or d_h4_b_ (legacy)
@@ -3973,6 +3987,10 @@ private:
     bool                           vision_enabled_ = false;
     ds41::vision::VisionInjectDesc pending_vision_inject_{};
     bool                           pending_vision_class_ = false;
+    bool                           pending_force_prefill_class_ = false; // one-shot for the next forward
+    // True inside such a forward and inside a BINV=1 prefill chunk of up to 2,048 rows
+    // (forward_tokens: `class_chunk`).
+    bool                           force_prefill_class_active_  = false;
     uint32_t* d_vis_chunk_rows_ = nullptr;
     uint32_t* d_vis_embed_idx_  = nullptr;
     uint8_t*  d_vis_row_mask_   = nullptr;

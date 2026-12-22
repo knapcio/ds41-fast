@@ -428,7 +428,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // Helper: Launch Shared Expert on any stream using zero-alias scratch (never clobbers d_act_fp8_!)
     auto launch_shared_expert_on = [&](cudaStream_t sh_stream) -> cudaError_t {
         cudaError_t serr = cudaSuccess;
-        const bool can_fuse_sh_dec = can_fuse_sh_dec_outer;
+        // The prefill class takes the prefill W1/W3 kernel at every row count. A single prompt is
+        // trimmed to <= 128 rows in the last two layers and a batch is not, so a row-count switch
+        // here would give the same row other bits alone than in a batch.
+        const bool can_fuse_sh_dec = can_fuse_sh_dec_outer && !force_prefill_kernels;
         if (can_fuse_sh_dec) {
             const bool p12_sh_w1w3_ok =
                 env_decode_fused() && (!force_prefill_kernels) &&

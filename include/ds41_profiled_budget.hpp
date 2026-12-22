@@ -1,6 +1,6 @@
 #pragma once
 
-// Profiled verify budget for concurrent speculative decode (2..16 active requests).
+// Profiled verify budget for concurrent speculative decode (2..64 active requests).
 //
 // Each step verifies Q rows: one root per request plus Q - B draft rows. A draft row pays off with
 // the probability that its whole prefix is accepted, so the best Q rows are the B roots and the
@@ -34,23 +34,23 @@ inline constexpr int kMinBatch    = 2;
 inline constexpr int kMaxBatch    = 16;
 inline constexpr int kExtMaxBatch = 64; // extended concurrency ceiling under DS41_CONC_UNIFY=1 / DS41_PROFILED_BUDGET_MAX_C
 inline constexpr int kMaxRows     = 64; // default certified LM head and single-CTA router limit
-inline constexpr int kExtMaxRows  = 96; // extended certified LM head ceiling (matches kDecodeGraphMaxM)
+inline constexpr int kExtMaxRows  = kMaxVerifyRows;
 
 // Graph sizes the planner may choose: every M up to 24, then the canonical decode buckets.
 inline constexpr bool feasible_rows(int m) noexcept {
     return (m >= 1 && m <= 24) || m == 28 || m == 32 || m == 36 || m == 40 || m == 48 || m == 56 || m == 64;
 }
 
-// Extended canonical decode bucket predicate for M <= 96 (adds canonical buckets 80, 96).
+// Extended canonical decode bucket predicate for M <= 192.
 inline constexpr bool feasible_rows_ext(int m, int max_rows = kMaxRows) noexcept {
     if (m > max_rows) return false;
-    return feasible_rows(m) || (max_rows > kMaxRows && (m == 80 || m == 96));
+    return feasible_rows(m) || (max_rows > kMaxRows && (m == 80 || m == 96 || m == 128 || m == 160 || m == 192));
 }
 
 // Verify-forward milliseconds at fixed row counts, per concurrency. Linear in between.
-// M <= 24: fit to 94 (concurrency, M) medians over 84,907 traced steps at C=2..8 (GLP on, DS41TRC3
-// captures of 2026-12-17 and 2026-12-18; weighted RMS 0.73 ms). The steps at M=9 and M=17 are real.
-// The C=16 row and every value above M=24 are EXTRAPOLATED. DS41_PROFILED_BUDGET_SWEEP=1 measures them.
+// GB10 TP4 medians at C=2,8,16; the last concurrency anchor holds above C=16. The C=4 row is the
+// v0.11.1 fit to traced steps (M <= 24, extrapolated above): C=4 was not part of the later sweep.
+// Beyond M=64 the last row slope is an estimate.
 inline constexpr int kNumKnots   = 9;
 inline constexpr int kNumAnchors = 4;
 inline constexpr std::array<int, kNumKnots>   kKnotRows   = {1, 8, 9, 16, 17, 24, 32, 48, 64};
@@ -58,10 +58,10 @@ inline constexpr std::array<int, kNumAnchors> kAnchorConc = {2, 4, 8, 16};
 
 struct CostTable {
     std::array<std::array<float, kNumKnots>, kNumAnchors> ms = {{
-        {24.9f, 40.4f, 44.9f, 60.5f, 64.9f, 77.1f, 91.0f, 109.6f, 127.0f}, // C=2
+        {19.4f, 36.7f, 40.1f, 53.8f, 58.2f, 70.4f, 84.3f, 102.9f, 120.3f}, // C=2
         {27.4f, 43.0f, 47.5f, 63.0f, 67.4f, 79.6f, 93.5f, 112.1f, 129.5f}, // C=4
-        {32.5f, 48.1f, 52.5f, 68.1f, 72.5f, 84.7f, 98.6f, 117.2f, 134.6f}, // C=8
-        {42.7f, 58.3f, 62.7f, 78.3f, 82.7f, 94.9f, 108.8f, 127.4f, 144.8f}, // C=16
+        {24.9f, 40.5f, 43.4f, 56.6f, 60.9f, 70.0f, 79.7f, 96.6f, 114.0f}, // C=8
+        {21.9f, 37.5f, 41.9f, 57.5f, 61.9f, 72.3f, 82.9f, 99.9f, 119.6f}, // C=16
     }};
     // Cost outside the verify forward (draft pass and host work), with `drafting` proposing requests.
     float overhead_ms           = 3.4f;
@@ -70,8 +70,8 @@ struct CostTable {
     float ctx_ms_per_1k  = 0.27f;
     float ctx_max_tokens = 8192.0f;
 
-    // Additional per-slot concurrency cost above the C=16 anchor (calibrated to GB10 TP4 C=32/64).
-    float extra_conc_ms_per_slot = 0.55f;
+    // Additional per-slot concurrency cost above the C=16 anchor (disabled pending per-concurrency sweeps).
+    float extra_conc_ms_per_slot = 0.0f;
 
     float forward_ms(int rows, int conc) const noexcept {
         const int m_clamped = std::max(1, std::min(rows, kKnotRows.back()));
@@ -168,7 +168,7 @@ struct Config {
     bool      enabled        = false;     // DS41_PROFILED_BUDGET (default off; enabled by DS41_CONC_UNIFY=1)
     bool      sweep          = false;     // DS41_PROFILED_BUDGET_SWEEP (calibration only: cycles Q and logs step times)
     int       max_batch      = kMaxBatch; // DS41_PROFILED_BUDGET_MAX_C (default 16; 64 under DS41_CONC_UNIFY=1)
-    int       max_rows       = kMaxRows;  // DS41_PROFILED_BUDGET_MAX_M (default 64; 96 under DS41_CONC_UNIFY=1; independent of CertINT8)
+    int       max_rows       = kMaxRows;  // DS41_PROFILED_BUDGET_MAX_M (default 64; 192 under DS41_CONC_UNIFY=1; independent of CertINT8)
     bool      table_rejected = false;
     CostTable cost{};
 
@@ -237,7 +237,7 @@ inline Plan plan(const std::vector<std::vector<float>>& survival, int max_depth,
         available += n;
         drafting  += n > 0;
     }
-    const int cap   = std::max(B, std::min(available, row_cap));
+    const int cap   = std::max(B, std::min({available, row_cap, kExtMaxRows}));
     const int first = static_cast<int>(epoch % static_cast<uint64_t>(B));
 
     best.rows     = B;

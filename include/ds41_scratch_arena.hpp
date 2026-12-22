@@ -389,7 +389,7 @@ inline RuntimeScratchDims make_runtime_scratch_dims(
     d.inter_rank        = eff_inter;
     d.shared_inter_max  = eff_shared;
     d.moe_pair_out_rows = (eff_inter == static_cast<size_t>(kMoeInterPerRank) && (hidden_size % 256u) == 0u)
-        ? std::max<size_t>(std::min<size_t>(max_m, 128u) * static_cast<size_t>(kTopK),
+        ? std::max<size_t>(std::min<size_t>(max_m, kMaxVerifyRows) * static_cast<size_t>(kTopK),
                            max_slots * static_cast<size_t>(kv_layout::kMaxSpecK) * 4u)
         : d.max_pairs;
     return d;

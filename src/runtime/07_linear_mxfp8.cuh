@@ -1167,7 +1167,7 @@ cudaError_t launch_linear_fp8_prequant(
         return cudaPeekAtLastError();
     }
     if (aligned_mma && c_fp8_out != nullptr && c_sc_out != nullptr && out_bf16) {
-        if (M >= 1 && M <= 128 && eff_tc_gemv) {
+        if (!force_prefill_kernels && M >= 1 && M <= 128 && eff_tc_gemv) {
             if (M <= 16) {
                 dim3 grid((N + 31) / 32, 1, groups);
                 rt_linear_mxfp8_tc_decode_kernel<true, 1, 4, 8, 1, true><<<grid, 128, 0, stream>>>(
@@ -1416,7 +1416,7 @@ cudaError_t launch_linear_fp8_prequant(
                     a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride);
             }
         } else {
-            if (aligned_mma && (M >= 129) && env_prefill_opt_enabled() && env_prefill_cublaslt_enabled() &&
+            if (aligned_mma && (M >= 129) && env_prefill_opt_enabled() && prefill_cublaslt_allowed() &&
                 env_prefill_superbatch() && groups == 1 && w_col_off == 0 &&
                 a_row_stride == K && c_row_stride == N && w.cols == K && !c_evict_last &&
                 ((N & 15) == 0) && ((K & 31) == 0) && ((w_row_off & 31) == 0) &&
@@ -1439,7 +1439,8 @@ cudaError_t launch_linear_fp8_prequant(
                 if (const cudaError_t perr = cudaPeekAtLastError(); perr != cudaSuccess) {
                     return perr;
                 }
-            } else if (!env_prefill_superbatch() && aligned_k128_opt && out_bf16 && groups == 1 && w_col_off == 0 &&
+            } else if (!env_prefill_superbatch() && prefill_cublaslt_allowed() &&
+                       aligned_k128_opt && out_bf16 && groups == 1 && w_col_off == 0 &&
                        a_row_stride == K && c_row_stride == N && w.cols == K && !c_evict_last &&
                        (eff_binv == 0 || (eff_binv == 1 && M > 1024))) {
                 bool fatal = false;

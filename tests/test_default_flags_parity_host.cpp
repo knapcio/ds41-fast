@@ -14,7 +14,9 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_ced_w2_tiled.cuh"
+#include "ds41_conc_unify.hpp"
 #include "ds41_decode_fused.cuh"
+#include "ds41_decode_graph.hpp"
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_dspark_packed_head.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
@@ -33,7 +35,9 @@
 #include "ds41_prefill_w1w3_tiled.cuh"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_prefill_w2_reuse_policy.hpp"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_router_l2_prefetch.hpp"
+#include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_ytree_cont.hpp"
 
@@ -41,6 +45,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 int main() {
     // Clear every promoted/default env var from the legacy 48-flag cluster.conf.example.
@@ -51,6 +56,7 @@ int main() {
         "DS41_W2_DIRECT_MR_CDFP16",
         "DS41_SPEC_MEM",
         "DS41_PREFIX_PARK",
+        "DS41_PREFIX_CLASS_MIN_M",
         "DS41_C64_K0_MIN_SLOTS",
         "DS41_P41B_DENSE",
         "DS41_DSPARK_HEAD_PACKED5",
@@ -128,6 +134,12 @@ int main() {
         "DS41_KV_BATCH_SNAPSHOT",
         "DS41_DSPARK_PROLOGUE_COMMIT_FIX",
         "DS41_MULTISLOT_SYNC_OPT",
+        "DS41_PREFILL_SRTF",
+        "DS41_C64_COPY_ONLY",
+        "DS41_DECODE_MAX_M",
+        "DS41_CSA2_SHARED_BIGM",
+        "DS41_PREFIX_INFLIGHT_SHARE",
+        "DS41_PREFIX_MICRO_CONT",
     };
     for (const char* k : cleared) unsetenv(k);
 
@@ -136,7 +148,8 @@ int main() {
     assert(ds41::prefill_p16l::env_w2_direct_mr_cdfp16() == false);
     assert(ds41::explicit_opt_in("DS41_SPEC_MEM") == false);
     assert(ds41::default_on_unless_zero("DS41_PREFIX_PARK") == true);
-    assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 48);
+    assert(ds41::prefix_resume::class_min_override_from_env() == 1025);
+    assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 0);
     assert(ds41::decode_fused::dense_load_mode() == ds41::decode_fused::DenseLoad::Wide);
     assert(ds41::p37d::env_dspark_head_packed5() == true);
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
@@ -229,8 +242,24 @@ int main() {
         assert(ds41::multislot_sync::env_dspark_prologue_commit_fix() == false);
         assert(ds41::multislot_sync::env_multislot_sync_opt() == false);
     }
+    // v0.12.0 defaults (the 1,025-row class and K0 = 0 are checked above). The engine reads the same parsers.
+    const auto srtf         = [] { return ds41::PrefillOrder::from_env().srtf; };
+    const auto copy_only    = [] { return ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY")); };
+    const auto decode_max_m = [] { return ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M")); };
+    assert(srtf() == true);
+    assert(copy_only() == true);
+    assert(decode_max_m() == 192);
+    assert(ds41::runtime::csa2_shared_bigm_enabled() == false);
+    assert(ds41::prefix_resume::inflight_share_enabled_from_env() == true);
+    assert(ds41::prefix_resume::micro_cont_enabled_from_env() == false);
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
+    for (const auto& [text, want] : {std::pair<const char*, int>{"", 1025}, {"1025", 1025}, {"1", 1025}, {"1024", 1025},
+                                     {"2048", 2048}, {"4096", 4096}, {"7168", 7168}, {"0", 0}, {"-1", 0}, {"off", 0}}) {
+        setenv("DS41_PREFIX_CLASS_MIN_M", text, 1);
+        assert(ds41::prefix_resume::class_min_override_from_env() == want);
+    }
+    unsetenv("DS41_PREFIX_CLASS_MIN_M");
     setenv("DS41_C64_K0_MIN_SLOTS", "32", 1);
     assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 32);
     assert(ds41::decode_fused::parse_dense_load("0") == ds41::decode_fused::DenseLoad::P12);
@@ -335,6 +364,23 @@ int main() {
     unsetenv("DS41_C1_PLD_STOCHASTIC");
     unsetenv("DS41_LMHEAD_PDL");
     unsetenv("DS41_KV_BATCH_SNAPSHOT");
+    // v0.12.0 rollback overrides. K0 = 48 brings the crossover back and leaves copy-only drafts on.
+    setenv("DS41_C64_K0_MIN_SLOTS", "48", 1);
+    assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 48 && copy_only() == true);
+    setenv("DS41_C64_COPY_ONLY", "0", 1);
+    assert(copy_only() == false);
+    setenv("DS41_PREFILL_SRTF", "0", 1);
+    assert(srtf() == false);
+    setenv("DS41_DECODE_MAX_M", "96", 1);
+    assert(decode_max_m() == 96);
+    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", false}, {"10", false}}) {
+        setenv("DS41_CSA2_SHARED_BIGM", text, 1);
+        assert(ds41::runtime::csa2_shared_bigm_enabled() == want);
+    }
+    setenv("DS41_PREFIX_INFLIGHT_SHARE", "0", 1);
+    assert(ds41::prefix_resume::inflight_share_enabled_from_env() == false);
+    setenv("DS41_PREFIX_MICRO_CONT", "1", 1);
+    assert(ds41::prefix_resume::micro_cont_enabled_from_env() == true);
 
     std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults and overrides verified)\n");
     return 0;

@@ -576,6 +576,22 @@ int main() {
         c_c1[1].binary_digest_u64 = base_d;
         assert_fails_with(c_c1, "rank 1", "binary_digest_u64");
 
+        // DS41_PREFILL_SRTF / DS41_C64_COPY_ONLY: each combination has its own digest, and one rank
+        // with another value of either is named.
+        uint64_t sched_d[4];
+        for (int i = 0; i < 4; ++i) {
+            sched_d[i] = ds41::fold_scheduler_startup_agreement(base_d, (i & 1) != 0, (i & 2) != 0);
+            CHECK(sched_d[i] != base_d);
+            for (int j = 0; j < i; ++j) CHECK(sched_d[i] != sched_d[j]);
+        }
+        for (int other = 0; other < 3; ++other) {
+            auto c_sched = make_cluster(true);
+            for (auto& r : c_sched) r.binary_digest_u64 = sched_d[3];
+            CHECK(ds41::verify_cluster_agreement(c_sched.data(), 4, &err));
+            c_sched[2].binary_digest_u64 = sched_d[other];
+            assert_fails_with(c_sched, "rank 2", "binary_digest_u64");
+        }
+
         // DecodeGraphKey distinguishes LM-head PDL bit (0x40 in short_idx_skip) on Full/SegC, shares SegA/SegB
         ds41::runtime::DecodeGraphKey g0{}, g1{};
         g0.M = 6; g0.do_head = 1; g0.generation = 1; g0.short_idx_skip = 0x08u;

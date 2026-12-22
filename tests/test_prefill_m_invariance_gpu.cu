@@ -16,8 +16,18 @@
 // "0:30243" runs the turns with DS41_PREFILL_PINGPONG=0 and the cold prefill with the mode of the
 // environment, so it compares single-batch with ping-pong prefill of one prompt.
 //
-// Exit 1 when a run whose chunks all have more than 1,024 rows
-// differs. Smaller chunks run other kernels and are reported only.
+// "micro:24097,24367,24637" runs every turn after the first as a DS41_PREFIX_MICRO_CONT
+// continuation of <= 1,024 rows: the checkpoint gate picks the first chunk and its kernel class, as
+// in the engine. A turn the gate refuses is an error. DS41_PREFIX_CLASS_MIN_M works as in the engine:
+// "micro:18000,18270" (a cold final chunk of 1,886 rows) needs its default, 1025.
+//
+// "multi:1,16,50,128,129,150,126" prefills each of these prompts alone, then all of them in one batch
+// (600 rows here) with the head and prompt-length arguments the engine uses for batches of short
+// prompts. Rings of all layers, compressed KV, index keys, pending 2:1 rows, last hidden state, logits
+// and sampled tokens must match byte for byte (one BINV=1 prefill class, up to 2,048 rows).
+//
+// Exit 1 when a run whose chunks all have more than 1,024 rows differs. Runs with smaller chunks are
+// reported only, except in micro and multi mode, where every byte must match.
 //
 // Synthetic weights by default. MINV_PACK=<dir> loads rank0..3.ds41 (four full packs do not fit
 // on one node: use packs whose expert entries alias a few layers); MINV_TOKENS=<int32 file> gives
@@ -93,9 +103,10 @@ int token_at(int p) {
     return 100 + int((h >> 12) % 26u);
 }
 
-uint32_t gram4(int p) {
+// `text`: the prompt's first token is token_at(text).
+uint32_t gram4(int p, int text = 0) {
     uint32_t h = 17u;
-    for (int s = 0; s < 4; ++s) h = h * 1000003u + uint32_t(p >= s ? token_at(p - s) : 1025);
+    for (int s = 0; s < 4; ++s) h = h * 1000003u + uint32_t(p >= s ? token_at(text + p - s) : 1025);
     return h;
 }
 
@@ -132,6 +143,8 @@ struct Rig {
     std::array<uint32_t*, 4> d_gram{};
     int chunk_start = 0, chunk_rows = 0;
     bool paired_engram_mode = false;
+    bool batch_engram_mode = false; // several slots in one forward (multi mode)
+    std::vector<int> slot_text = std::vector<int>(size_t(g_rig_slots), 0); // gram4 `text` of each slot
     const bool sparse = std::getenv("MINV_GLP") ||
                         (std::getenv("DS41_PREFILL_PINGPONG") && std::atoi(std::getenv("DS41_PREFILL_PINGPONG")) == 0);
 
@@ -190,15 +203,21 @@ struct Rig {
                 return rs(d, qe, ps, pc, loc, st, mask);
             };
             ds41::runtime::EngramRuntimeProvider eng;
-            eng.fetch_rows = [this, r](int, const int32_t*, const int32_t*, const int32_t* pos, int M,
+            eng.fetch_rows = [this, r](int, const int32_t* slots, const int32_t*, const int32_t* pos, int M,
                                        __nv_bfloat16* dst, cudaStream_t st) {
                 std::vector<uint32_t> g(M);
-                for (int m = 0; m < M; ++m) g[m] = gram4(pos[m]);
+                for (int m = 0; m < M; ++m) g[m] = gram4(pos[m], slot_text[size_t(slots[m])]);
                 CHECK_CUDA(cudaStreamSynchronize(st));
                 // Like the sparse store: a rank only holds its own SP quarter, the rest is zero.
                 // P1-3: Use production `ds41::pingpong::select_pingpong_mode` (asymmetric 9344+7040 on 16K!)
                 // for single-batch, 2-way ping-pong (A/B), and paired-32K (A1/B1/A2/B2).
-                if (sparse && (paired_engram_mode || chunk_rows > 1024)) {
+                if (sparse && batch_engram_mode) {
+                    // Positions restart in every slot: the quarter goes by batch row, and only with SP.
+                    CHECK_TRUE(M == chunk_rows, "a batch is fetched in one call");
+                    if (M > 1024)
+                        for (int m = 0; m < M; ++m)
+                            if (m / ((M + 3) / 4) != r) g[m] = 0u;
+                } else if (sparse && (paired_engram_mode || chunk_rows > 1024)) {
                     auto select_pp_split = [&](int total_m) {
                         ds41::pingpong::PingPongConfig pp_cfg = ds41::pingpong::PingPongConfig::from_env();
                         pp_cfg.total_tokens = total_m;
@@ -352,10 +371,72 @@ bool same_entry(const uint8_t* a, const uint8_t* b, bool* bytes_equal) {
     return std::memcmp(a + 256, b + 256, 32) == 0;
 }
 
+// Rings, compressed KV and index keys of one slot on every rank.
+void capture_slot(Rig& rig, int slot, EndState& es) {
+    for (int r = 0; r < 4; ++r) {
+        CHECK_TRUE(!rig.rts[r].slot_state_faulted(slot), "healthy prefill marked as a numerical fault");
+        auto& kv = rig.rts[r].kv_pool();
+        es.ring[r].resize(size_t(kv.num_layers()) * ds41::kSwaWindow * ds41::kHeadDim);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_CUDA(cudaMemcpy(es.ring[r].data(), kv.d_win_ring() + size_t(slot) * es.ring[r].size(), es.ring[r].size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<int32_t> pt(size_t(ds41::kNumKvSources) * kv.max_pages_per_slot());
+        CHECK_CUDA(cudaMemcpy(pt.data(), kv.d_page_tables() + size_t(slot) * pt.size(), pt.size() * 4, cudaMemcpyDeviceToHost));
+        for (int src = 0; src < ds41::kNumKvSources; ++src) {
+            constexpr size_t page = 64u * 288u;
+            const int n = kv.slot_comp_len(slot, src), pages = (n + 63) / 64;
+            auto& c = es.comp[r][src];
+            c.assign(size_t(pages) * page, 0);
+            for (int p = 0; p < pages; ++p) {
+                const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
+                const size_t valid_n = std::min<size_t>(64, n - p * 64);
+                CHECK_CUDA(cudaMemcpy(c.data() + p * page, kv.d_comp_kv_fp4_pool() + at_page * page,
+                                      valid_n * 288u, cudaMemcpyDeviceToHost));
+            }
+            const bool packed_idx = (kv.d_idx_k_packed_pool() != nullptr);
+            auto& ik = es.idx_k[r][src];
+            if (packed_idx) {
+                constexpr size_t pg_bytes = sizeof(ds41::longctx::PackedIndexPage);
+                ik.assign(size_t(pages) * pg_bytes, 0);
+                for (int p = 0; p < pages; ++p) {
+                    const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
+                    ds41::longctx::PackedIndexPage pg{};
+                    CHECK_CUDA(cudaMemcpy(&pg, kv.d_idx_k_packed_pool() + at_page, pg_bytes, cudaMemcpyDeviceToHost));
+                    const int valid = std::min(64, n - p * 64);
+                    // Zero uninitialized tail rows in both SoA arrays (values[valid..63] and scales[valid..63]).
+                    if (valid < 64) {
+                        std::memset(&pg.values[valid][0], 0, size_t(64 - valid) * sizeof(pg.values[0]));
+                        std::memset(&pg.scales[valid][0], 0, size_t(64 - valid) * sizeof(pg.scales[0]));
+                    }
+                    std::memcpy(ik.data() + size_t(p) * pg_bytes, &pg, pg_bytes);
+                }
+            } else if (kv.d_idx_k_pool() != nullptr) {
+                constexpr size_t idx_row_bytes = 128u * 2u;
+                constexpr size_t idx_page_bytes = 64u * idx_row_bytes;
+                ik.assign(size_t(pages) * idx_page_bytes, 0);
+                const uint8_t* idx_src = reinterpret_cast<const uint8_t*>(kv.d_idx_k_pool());
+                for (int p = 0; p < pages; ++p) {
+                    const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
+                    CHECK_CUDA(cudaMemcpy(ik.data() + size_t(p) * idx_page_bytes, idx_src + at_page * idx_page_bytes,
+                                          std::min<size_t>(64, n - p * 64) * idx_row_bytes, cudaMemcpyDeviceToHost));
+                }
+            }
+        }
+    }
+}
+
 // Prefill prompts ending at ends[0] < ends[1] < ... in one slot, each with its own CED trapezoid.
 EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bool use_paired_32k = false,
-                   double* elapsed_ms_out = nullptr, uint64_t* paired_dec_tx_calls_out = nullptr) {
+                   double* elapsed_ms_out = nullptr, uint64_t* paired_dec_tx_calls_out = nullptr,
+                   bool micro = false) {
     constexpr int C = 16384;
+    namespace pr = ds41::prefix_resume;
+    pr::Provenance prov;
+    // As prefix_dispatch_thresholds() in the engine: 1,025 rows unless DS41_PREFIX_CLASS_MIN_M moves the class.
+    const pr::DispatchThresholds micro_th =
+        pr::with_class_min(rig.rts[0].prefix_resume_dispatch_thresholds(), pr::class_min_override_from_env());
+    if (micro) {
+        for (auto& rt : rig.rts) CHECK_TRUE(rt.micro_cont_runtime_ready(), "micro mode needs the default CED/SP prefill, BINV=1 and DS41_PREFILL_CUBLASLT=0");
+    }
     EndState es;
     uint64_t paired_dec_tx_calls = 0;
     for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(0), "reset_slot");
@@ -380,9 +461,20 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
             *diag += " resume(keep " + std::to_string(keep) + ")";
             continue;
         }
+        pr::CkptGateResult gate{};
+        if (micro && at > 0) {
+            prov.adopt_checkpoint(at); // as the engine does when it takes the checkpoint
+            gate = pr::checkpoint_gate(0, at, P, C, prov, micro_th, /*micro_cont_enabled=*/true);
+            if (!gate.allowed() || !gate.micro) {
+                std::fprintf(stderr, "micro: hit=%d P=%d refused: %s\n", at, P, pr::ckpt_gate_reason(gate.verdict));
+                CHECK_TRUE(false, "micro mode: the gate refused a continuation");
+            }
+        }
         while (at < P) {
             // The first chunk of a resume ends on a cold chunk boundary (plan_cone).
-            const int M = std::min(slot == 1 ? C - at % C : C, P - at);
+            const bool micro_first = gate.micro && at == prompt_end;
+            const bool forced = micro_first && gate.force_prefill_class;
+            const int M = micro_first ? gate.first_chunk : std::min(slot == 1 ? C - at % C : C, P - at);
             const int rem = P - at;
             const bool do_pair = use_paired_32k && (slot == 0) && (at % C == 0) &&
                                  (M == C) && (rem >= C + ds41::paired_32k::kMinSecondChunkTokens);
@@ -445,6 +537,7 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
                     fo.h_local_logits_rows = 1;
                 }
                 std::string err;
+                rig.rts[r].set_next_force_prefill_class(forced);
                 CHECK_TRUE(rig.rts[r].forward_tokens(s.data(), tok.data(), pos.data(), M, nullptr, &fo, nullptr,
                                                      nullptr, &err, static_cast<uint32_t>(P)), err.c_str());
                 if (at + M == P) { es.score[r] = fo.sampled[M - 1].best_score; es.tok[r] = fo.sampled[M - 1].token_id; }
@@ -459,6 +552,8 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
                           at, M, d.pp_mode, d.ma, d.mb, d.cqsp64_layers,
                           d.swa_boundary_ag_calls, d.cqsp64_halfregq_calls, d.cqsp64_swa_bf16_calls);
             *diag += b;
+            if (micro) *diag += forced ? " forced" : "";
+            prov.observe_prefill_chunk(at, M, P, C, micro_th, forced);
             at += M;
         }
         prompt_end = P;
@@ -476,55 +571,7 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
     if (paired_dec_tx_calls_out) {
         *paired_dec_tx_calls_out = paired_dec_tx_calls;
     }
-    for (int r = 0; r < 4; ++r) {
-        CHECK_TRUE(!rig.rts[r].slot_state_faulted(slot), "healthy prefill marked as a numerical fault");
-        auto& kv = rig.rts[r].kv_pool();
-        es.ring[r].resize(size_t(kv.num_layers()) * ds41::kSwaWindow * ds41::kHeadDim);
-        CHECK_CUDA(cudaDeviceSynchronize());
-        CHECK_CUDA(cudaMemcpy(es.ring[r].data(), kv.d_win_ring() + size_t(slot) * es.ring[r].size(), es.ring[r].size() * 2, cudaMemcpyDeviceToHost));
-        std::vector<int32_t> pt(size_t(ds41::kNumKvSources) * kv.max_pages_per_slot());
-        CHECK_CUDA(cudaMemcpy(pt.data(), kv.d_page_tables() + size_t(slot) * pt.size(), pt.size() * 4, cudaMemcpyDeviceToHost));
-        for (int src = 0; src < ds41::kNumKvSources; ++src) {
-            constexpr size_t page = 64u * 288u;
-            const int n = kv.slot_comp_len(slot, src), pages = (n + 63) / 64;
-            auto& c = es.comp[r][src];
-            c.assign(size_t(pages) * page, 0);
-            for (int p = 0; p < pages; ++p) {
-                const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
-                const size_t valid_n = std::min<size_t>(64, n - p * 64);
-                CHECK_CUDA(cudaMemcpy(c.data() + p * page, kv.d_comp_kv_fp4_pool() + at_page * page,
-                                      valid_n * 288u, cudaMemcpyDeviceToHost));
-            }
-            const bool packed_idx = (kv.d_idx_k_packed_pool() != nullptr);
-            auto& ik = es.idx_k[r][src];
-            if (packed_idx) {
-                constexpr size_t pg_bytes = sizeof(ds41::longctx::PackedIndexPage);
-                ik.assign(size_t(pages) * pg_bytes, 0);
-                for (int p = 0; p < pages; ++p) {
-                    const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
-                    ds41::longctx::PackedIndexPage pg{};
-                    CHECK_CUDA(cudaMemcpy(&pg, kv.d_idx_k_packed_pool() + at_page, pg_bytes, cudaMemcpyDeviceToHost));
-                    const int valid = std::min(64, n - p * 64);
-                    // Zero uninitialized tail rows in both SoA arrays (values[valid..63] and scales[valid..63]).
-                    if (valid < 64) {
-                        std::memset(&pg.values[valid][0], 0, size_t(64 - valid) * sizeof(pg.values[0]));
-                        std::memset(&pg.scales[valid][0], 0, size_t(64 - valid) * sizeof(pg.scales[0]));
-                    }
-                    std::memcpy(ik.data() + size_t(p) * pg_bytes, &pg, pg_bytes);
-                }
-            } else if (kv.d_idx_k_pool() != nullptr) {
-                constexpr size_t idx_row_bytes = 128u * 2u;
-                constexpr size_t idx_page_bytes = 64u * idx_row_bytes;
-                ik.assign(size_t(pages) * idx_page_bytes, 0);
-                const uint8_t* idx_src = reinterpret_cast<const uint8_t*>(kv.d_idx_k_pool());
-                for (int p = 0; p < pages; ++p) {
-                    const size_t at_page = size_t(pt[size_t(src) * kv.max_pages_per_slot() + p]);
-                    CHECK_CUDA(cudaMemcpy(ik.data() + size_t(p) * idx_page_bytes, idx_src + at_page * idx_page_bytes,
-                                          std::min<size_t>(64, n - p * 64) * idx_row_bytes, cudaMemcpyDeviceToHost));
-                }
-            }
-        }
-    }
+    capture_slot(rig, slot, es);
     return es;
 }
 
@@ -615,6 +662,8 @@ int compare_swa_boundary_off_vs_on(Rig& rig, const std::vector<int>& ends) {
 int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode) {
     std::string d0, d1, d2;
     const bool use_p32k = (turns_mode != nullptr && std::strcmp(turns_mode, "p32k") == 0);
+    const bool use_micro = (turns_mode != nullptr && std::strcmp(turns_mode, "micro") == 0);
+    const bool set_pp = turns_mode != nullptr && !use_p32k && !use_micro;
     double ms_cold = 0.0, ms_got = 0.0;
     static std::map<int, EndState> colds;
     const bool repeat = colds.empty(); // check once that the cold run repeats
@@ -634,10 +683,10 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
     const EndState again = repeat ? run_coupled_ref(&d1) : cold;
     const char* env = std::getenv("DS41_PREFILL_PINGPONG");
     const std::string saved = env ? env : "";
-    if (turns_mode && !use_p32k) setenv("DS41_PREFILL_PINGPONG", turns_mode, 1);
+    if (set_pp) setenv("DS41_PREFILL_PINGPONG", turns_mode, 1);
     uint64_t paired_dec_tx_calls = 0;
-    const EndState got = run_turns(rig, ends, &d2, use_p32k, &ms_got, &paired_dec_tx_calls);
-    if (turns_mode && !use_p32k) setenv("DS41_PREFILL_PINGPONG", saved.c_str(), 1);
+    const EndState got = run_turns(rig, ends, &d2, use_p32k, &ms_got, &paired_dec_tx_calls, use_micro);
+    if (set_pp) setenv("DS41_PREFILL_PINGPONG", saved.c_str(), 1);
     std::printf("%s%sTURNS%s\n", d0.empty() ? "" : "COLD", d0.empty() ? "" : (d0 + "\n").c_str(), d2.c_str());
     if (use_p32k) {
         // P1-3: Assert exact paired invocations, joint 32K W1/W3 passes, W2 variant,
@@ -831,8 +880,8 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
                 {
                     bool bytes = true;
                     const bool ok_entry = same_entry(&a[e * 288], &b[e * 288], &bytes);
-                    // P1-3: Paired-32K requires strict byte-exact equality (even signed zero!).
-                    if (!ok_entry || (use_p32k && !bytes)) {
+                    // P1-3: Paired-32K requires strict byte-exact equality (even signed zero!). So does micro.
+                    if (!ok_entry || ((use_p32k || use_micro) && !bytes)) {
                         if (n++ == 0) first = int(e);
                         if (r == 0 && where.size() < 160) {
                             int nibbles = 0, scales = 0;
@@ -871,7 +920,7 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
             }
         }
         if (logit_byte_diffs) layers += " logits:" + std::to_string(logit_byte_diffs);
-        const bool score_eq = use_p32k
+        const bool score_eq = (use_p32k || use_micro)
             ? (std::memcmp(cold.score.data(), x.score.data(), cold.score.size() * sizeof(double)) == 0)
             : (cold.score == x.score);
         const bool head = score_eq && cold.tok == x.tok;
@@ -889,9 +938,174 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
         for (; at < P; at += std::min(16384, P - at)) smallest = std::min(smallest, P - at);
     }
     // P1-3: Never exempt small-tail mismatches during paired-32K qualification!
-    if (use_p32k) return bad;
+    if (use_p32k || use_micro) return bad;
     return bad && smallest > ds41::prefix_resume::kBinvSmallMaxM;
 }
+
+#ifndef MINV_RIG_ONLY
+struct Prompt {
+    int len = 0, text = 0; // tokens token_at(text) ... token_at(text + len - 1)
+    bool operator<(const Prompt& o) const { return len != o.len ? len < o.len : text < o.text; }
+};
+struct PromptState {
+    EndState es;
+    std::array<ds41::runtime::SlotStateCheckpoint, 4> snap; // pending 2:1 rows and last hidden state
+};
+
+// One forward over whole prompts in slots first_slot, first_slot + 1, ... with the arguments the engine
+// uses: a single prompt goes through the single-slot CED path, several through the batched path.
+std::vector<PromptState> run_prompts(Rig& rig, const std::vector<Prompt>& prompts, int first_slot = 0) {
+    const int n = int(prompts.size());
+    CHECK_TRUE(n >= 1 && first_slot + n <= g_rig_slots, "multi: not enough slots");
+    std::vector<int32_t> s, tok, pos;
+    std::vector<int> tail;
+    for (int k = 0; k < n; ++k) {
+        const int slot = first_slot + k;
+        for (auto& rt : rig.rts) {
+            CHECK_TRUE(rt.kv_pool().reset_slot(slot), "reset_slot");
+            rt.clear_slot_state_fault(slot);
+        }
+        rig.slot_text[size_t(slot)] = prompts[size_t(k)].text;
+        for (int i = 0; i < prompts[size_t(k)].len; ++i) {
+            s.push_back(slot);
+            tok.push_back(token_at(prompts[size_t(k)].text + i));
+            pos.push_back(i);
+        }
+        tail.push_back(int(s.size()) - 1);
+    }
+    const int M = int(s.size());
+    CHECK_TRUE(M <= ds41::kPrefillBatchMaxRows, "multi: more rows than the engine batches");
+    rig.comm.reset_counters();
+    rig.chunk_start = 0;
+    rig.chunk_rows = M;
+    rig.batch_engram_mode = n > 1;
+    const size_t v_local = size_t(rig.ws[0].head_weight().rows);
+    std::vector<PromptState> out(static_cast<size_t>(n));
+    std::array<std::vector<float>, 4> logits;
+    const uint32_t prompt_total_len = n == 1 ? uint32_t(M) : (M <= ds41::runtime::kDecodeGraphMaxM ? 1u : 0u);
+    std::array<std::thread, 4> th;
+    for (int r = 0; r < 4; ++r) th[r] = std::thread([&, r]() {
+        logits[r].assign(size_t(n) * v_local, 0.f);
+        ds41::runtime::ForwardOutput fo{};
+        fo.lm_head_last_row_only = n == 1;
+        fo.lm_head_slice_tails_only = n > 1 && M > n;
+        fo.h_local_logits_out = logits[r].data();
+        fo.h_local_logits_rows = n;
+        fo.h_local_logits_slice_tails = fo.lm_head_slice_tails_only;
+        std::string err;
+        CHECK_TRUE(rig.rts[r].forward_tokens(s.data(), tok.data(), pos.data(), M, nullptr, &fo, nullptr, nullptr,
+                                             &err, prompt_total_len), err.c_str());
+        CHECK_TRUE(int(fo.sampled.size()) == M, "one sampled entry per batch row");
+        for (int k = 0; k < n; ++k) {
+            EndState& es = out[size_t(k)].es;
+            es.score[r] = fo.sampled[size_t(tail[size_t(k)])].best_score;
+            es.tok[r] = fo.sampled[size_t(tail[size_t(k)])].token_id;
+            es.last_logits[r].assign(logits[r].begin() + long(size_t(k) * v_local),
+                                     logits[r].begin() + long(size_t(k + 1) * v_local));
+        }
+    });
+    for (auto& t : th) t.join();
+    rig.batch_engram_mode = false;
+    for (int k = 0; k < n; ++k) {
+        const int slot = first_slot + k;
+        for (int r = 0; r < 4; ++r) {
+            std::string err;
+            CHECK_TRUE(rig.rts[r].checkpoint_slot_state(slot, out[size_t(k)].snap[size_t(r)], &err), err.c_str());
+        }
+        capture_slot(rig, slot, out[size_t(k)].es);
+        rig.slot_text[size_t(slot)] = 0;
+    }
+    return out;
+}
+
+// Every byte a later step can read. Empty: identical.
+std::string prompt_diffs(const PromptState& a, const PromptState& b, int len) {
+    std::string d;
+    auto add = [&](const std::string& what, size_t n) { if (n) d += " " + what + ":" + std::to_string(n); };
+    auto bytes = [](const auto& x, const auto& y) {
+        CHECK_TRUE(x.size() == y.size(), "multi: state size");
+        const auto* p = reinterpret_cast<const uint8_t*>(x.data());
+        const auto* q = reinterpret_cast<const uint8_t*>(y.data());
+        size_t n = 0;
+        for (size_t i = 0; i < x.size() * sizeof(x[0]); ++i) n += p[i] != q[i];
+        return n;
+    };
+    // reset_slot keeps the ring memory: a prompt below 128 tokens fills only its first rows.
+    const size_t row = ds41::kHeadDim, per = size_t(ds41::kSwaWindow) * row;
+    const size_t used = size_t(std::min(len, ds41::kSwaWindow)) * row;
+    CHECK_TRUE(a.es.ring[0].size() == size_t(ds41::kNumLayers) * per, "multi: rings of all layers");
+    for (size_t L = 0; L < size_t(ds41::kNumLayers); ++L) {
+        size_t n = 0;
+        for (int r = 0; r < 4; ++r)
+            for (size_t i = L * per; i < L * per + used; ++i) n += a.es.ring[r][i] != b.es.ring[r][i];
+        add("L" + std::to_string(L), n);
+    }
+    for (int src = 0; src < ds41::kNumKvSources; ++src) {
+        size_t comp = 0, idx = 0;
+        for (int r = 0; r < 4; ++r) {
+            comp += bytes(a.es.comp[r][src], b.es.comp[r][src]);
+            idx += bytes(a.es.idx_k[r][src], b.es.idx_k[r][src]);
+        }
+        add("comp" + std::to_string(src), comp);
+        add("idxk" + std::to_string(src), idx);
+    }
+    size_t carry = 0, hidden = 0, logits = 0;
+    for (int r = 0; r < 4; ++r) {
+        const auto &x = a.snap[size_t(r)], &y = b.snap[size_t(r)];
+        carry += x.comp_len != y.comp_len || x.carry_pos != y.carry_pos;
+        for (size_t c = 0; c < x.carry_pos.size(); ++c) {
+            if (x.carry_pos[c] < 0) continue; // nothing pending: the arrays hold old values
+            for (size_t i = c * row; i < (c + 1) * row; ++i) {
+                carry += std::memcmp(&x.carry_ckv[i], &y.carry_ckv[i], 4) != 0;
+                carry += std::memcmp(&x.carry_cscore[i], &y.carry_cscore[i], 4) != 0;
+            }
+        }
+        hidden += bytes(x.last_hidden_bf16, y.last_hidden_bf16);
+        logits += bytes(a.es.last_logits[r], b.es.last_logits[r]);
+    }
+    add("pending", carry);
+    add("hidden", hidden);
+    add("logits", logits);
+    add("score", std::memcmp(a.es.score.data(), b.es.score.data(), sizeof(a.es.score)) != 0);
+    add("token", a.es.tok != b.es.tok);
+    return d;
+}
+
+int compare_multi(Rig& rig, const std::vector<int>& lens) {
+    static std::map<Prompt, PromptState> solos;
+    std::vector<Prompt> prompts;
+    std::map<int, int> seen;
+    int M = 0;
+    for (int len : lens) {
+        CHECK_TRUE(len >= 1 && len <= 512, "multi: the engine batches prompts of 1..512 tokens");
+        prompts.push_back({len, 97 * len + 5003 * seen[len]++}); // every slot gets its own text
+        M += len;
+    }
+    for (const Prompt& p : prompts) {
+        if (solos.count(p)) continue;
+        const bool first = solos.empty();
+        solos[p] = std::move(run_prompts(rig, {p})[0]);
+        if (first) { // a solo run must repeat, in any slot
+            const std::string d = prompt_diffs(solos[p], run_prompts(rig, {p}, g_rig_slots - 1)[0], p.len);
+            std::printf("multi solo repeat P=%d %s%s\n", p.len, d.empty() ? "SAME" : "DIFF", d.c_str());
+            CHECK_TRUE(d.empty(), "a solo prefill does not repeat: the harness is not deterministic");
+        }
+    }
+    const std::vector<PromptState> batch = run_prompts(rig, prompts);
+    int bad = 0;
+    for (size_t k = 0; k < prompts.size(); ++k) {
+        const PromptState& solo = solos[prompts[k]];
+        const std::string d = prompt_diffs(solo, batch[k], prompts[k].len);
+        std::printf("multi M=%d slot=%zu P=%d %s token %d/%d score %.17g/%.17g state diffs%s\n",
+                    M, k, prompts[k].len, d.empty() ? "SAME" : "DIFF", solo.es.tok[0], batch[k].es.tok[0],
+                    solo.es.score[0], batch[k].es.score[0], d.empty() ? " none" : d.c_str());
+        bad += !d.empty();
+    }
+    std::printf("multi M=%d: %d of %zu prompts differ from their solo prefill\n", M, bad, prompts.size());
+    std::fflush(stdout);
+    return bad;
+}
+#endif
 
 } // namespace
 
@@ -901,12 +1115,17 @@ int main(int argc, char** argv) {
     setenv("DS41_BATCH_INVARIANT_EXACT", "1", 1);
     setenv("DS41_SKIP_BOOT_SHA256", "1", 0);
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s P1,P2,... [P1,P2,... ...]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [mode:]P1,P2,... [[mode:]P1,P2,... ...]\n", argv[0]);
         return 2;
     }
     bool any_p32k_arg = ds41::paired_32k::env_paired_32k_enabled();
     for (int a = 1; a < argc; ++a) {
         if (std::strncmp(argv[a], "p32k:", 5) == 0) any_p32k_arg = true;
+        // Micro-continuations need prefill GEMMs whose rows do not depend on M (micro_cont_supported).
+        if (std::strncmp(argv[a], "micro:", 6) == 0) setenv("DS41_PREFILL_CUBLASLT", "0", 1);
+        // One slot per prompt of the batch, and one more for the repeated solo run.
+        if (std::strncmp(argv[a], "multi:", 6) == 0)
+            g_rig_slots = std::max(g_rig_slots, 2 + int(std::count(argv[a], argv[a] + std::strlen(argv[a]), ',')));
     }
     if (any_p32k_arg) {
         // P1-3: Explicitly ensure CQSP64 all-chunks is enabled for paired-32K qualification.
@@ -1005,12 +1224,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "swab: mode requires building test_prefill_m_invariance_gpu with -DDS41_TEST_HOOKS=1\n");
             return 2;
 #endif
+        } else if (mode == "multi") {
+            if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
+            bad += compare_multi(*rig_ptr, ends);
         } else {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_turns(*rig_ptr, ends, colon ? mode.c_str() : nullptr);
         }
     }
-    std::printf("%s\n", bad ? "FAILED: a continuation above 1,024 rows differs from a cold prefill" : "PASSED");
+    std::printf("%s\n", bad ? "FAILED: a continuation or a batch differs from a cold prefill" : "PASSED");
     return bad ? 1 : 0;
 }
 #endif

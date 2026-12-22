@@ -1,5 +1,6 @@
 #include "ds41_profiled_budget.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -120,19 +121,20 @@ void test_cost_table() {
     for (int c = 2; c <= 16; ++c)
         for (int m = c; m < 64; ++m) {
             REQUIRE(cost.forward_ms(m + 1, c) > cost.forward_ms(m, c));
-            if (c < 16) REQUIRE(cost.forward_ms(m, c + 1) > cost.forward_ms(m, c));
         }
-    // Trace medians the table was fitted to.
-    REQUIRE(std::fabs(cost.forward_ms(12, 8) - 59.04f) < 0.8f);
-    REQUIRE(std::fabs(cost.forward_ms(16, 8) - 67.35f) < 0.9f);
-    REQUIRE(std::fabs(cost.forward_ms(17, 8) - 72.30f) < 0.8f);
-    REQUIRE(std::fabs(cost.forward_ms(24, 8) - 85.07f) < 0.8f);
-    REQUIRE(std::fabs(cost.forward_ms(12, 4) - 54.47f) < 0.8f);
+    REQUIRE(cost.forward_ms(64, 2) == 120.3f);
+    // C=4: the row fitted to traced C=4 steps, not a blend of its neighbours.
+    const std::array<float, pb::kNumKnots> c4 = {27.4f, 43.0f, 47.5f, 63.0f, 67.4f, 79.6f, 93.5f, 112.1f, 129.5f};
+    for (size_t k = 0; k < c4.size(); ++k) REQUIRE(cost.forward_ms(pb::kKnotRows[k], 4) == c4[k]);
+    REQUIRE(cost.forward_ms(16, 8) == 56.6f);
+    REQUIRE(cost.forward_ms(17, 8) == 60.9f);
+    REQUIRE(cost.forward_ms(24, 8) == 70.0f);
+    REQUIRE(cost.forward_ms(48, 16) == 99.9f);
     REQUIRE(cost.step_ms(12, 8, 8, 1e9f) == cost.step_ms(12, 8, 8, cost.ctx_max_tokens));
 
     REQUIRE(cost.parse("16:40,50,52,60,64,70,80,95,110"));
     REQUIRE(cost.forward_ms(16, 16) == 60.0f);
-    REQUIRE(std::fabs(cost.forward_ms(16, 8) - 68.1f) < 1e-4f);
+    REQUIRE(std::fabs(cost.forward_ms(16, 8) - 56.6f) < 1e-4f);
     const pb::CostTable before = cost;
     for (const char* bad : {"", "3:1,2,3,4,5,6,7,8,9", "8:1,2,3", "8:1,2,3,4,5,6,7,8,7", "8:1,2,3,4,5,6,7,8,nan",
                             "8:1,2,3,4,5,6,7,8,9,10", "8:0,2,3,4,5,6,7,8,9", "4:1,2,3,4,5,6,7,8,9;8:x"}) {
@@ -172,7 +174,7 @@ void test_env() {
     // Promoted v0.11.0 default (DS41_CONC_UNIFY defaults to 1)
     auto c = pb::Config::from_env();
     REQUIRE(c.enabled && !c.applies(1) && c.applies(2) && c.applies(8) && c.applies(64) &&
-            !c.sweep && c.max_batch == 64 && c.max_rows == 96 && !c.table_rejected);
+            !c.sweep && c.max_batch == 64 && c.max_rows == 192 && !c.table_rejected);
 
     // Explicit legacy parity fixture (DS41_CONC_UNIFY=0)
     setenv("DS41_CONC_UNIFY", "0", 1);

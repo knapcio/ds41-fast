@@ -81,7 +81,9 @@ struct ds41_engine_t {
     int num_bound_layers = 0;
     int max_prefill_chunk = 4096;
     ds41::PrefillFairness prefill_fairness{};
+    ds41::PrefillOrder prefill_order = ds41::PrefillOrder::from_env(); // DS41_PREFILL_SRTF (default 1), agreed at startup
     int c64_k0_min_slots = ds41::GlobalScoredPrefixBudget::c64_k0_min_slots();
+    bool c64_copy_only = ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY")); // default 1, agreed at startup
     int spec_k = 0;            // Controlled by DS41_SPEC_K=0|3|5|6|8 (default 0 => target-only)
     bool draft_dyn_enabled = true; // Pass 12J: DS41_DRAFT_DYN (default 1 when spec_k>=5 && has_dspark())
     int draft_max_k = 7;           // Pass 12J: DS41_DRAFT_MAX (default 7, clamped [spec_k, kMaxSpecK])
@@ -169,7 +171,8 @@ struct ds41_engine_t {
     int sam_chain_max = 4;           // Pass 11A: DS41_SAM_CHAIN_MAX (default 4)
     int sam_chain_max_b = 2;         // Pass 17H: DS41_SAM_CHAIN_MAX_B (default 2: enable SAM_CHAIN only for B <= 2!)
     bool adaptive_k_enabled = true;  // Pass 5C/11D/12G: DS41_ADAPTIVE_K (default 1) — Expert-Union E[w_j] auction
-    int adaptive_max_rows = 96;      // Pass 5C Task C2: DS41_ADAPTIVE_MAX_ROWS (default 96)
+    int decode_max_m = ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M"));
+    int adaptive_max_rows = decode_max_m;
     ds41::MeasuredStepCurve step_curve = ds41::MeasuredStepCurve::gb10_default();
     ds41::spec_fork::OnlineProposalScaleController proposal_scale_ctrl; // Pass 15G (audit P1-4): device-staged online proposal scale ctrl
     uint64_t proposal_step_id = 0u;
@@ -240,6 +243,13 @@ struct ds41_engine_t {
     // shares the donor's pages (copy of the partial tail page + the checkpoint snapshot); the
     // donor stays parked for other requests (concurrent turns, side requests, retries).
     bool prefix_share_enabled = ds41::prefix_resume::share_enabled_from_env();
+    // DS41_PREFIX_INFLIGHT_SHARE (default 1, needs DS41_PREFIX_RESUME): running requests are resume
+    // donors too, and a request waits for a prefix another one is prefilling right now. Set at init.
+    bool prefix_inflight_share_enabled = false;
+    uint64_t admit_serial_clock = 0ULL;
+    // DS41_PREFIX_MICRO_CONT (default 0): checkpoint continuations of <= 1024 rows. The environment
+    // asks for it; ds41_engine_create clears it if this configuration cannot run it exactly.
+    bool prefix_micro_cont_enabled = ds41::prefix_resume::micro_cont_enabled_from_env();
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
     // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).
     int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();

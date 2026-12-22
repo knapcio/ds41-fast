@@ -693,7 +693,8 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
         : std::numeric_limits<int32_t>::max();
     // Ping-pong and single-batch prefill give the same bits from kKernelClassMinRows rows on
     // (test_glp_pingpong_runtime_gpu runs both paths), so the path alone never splits a class:
-    // with GLP the runtime switches path at 7,168 rows, the class stays at 4,096.
+    // with GLP the runtime switches path at 7,168 rows, the compiled class stays at 4,096. The
+    // engine then applies DS41_PREFIX_CLASS_MIN_M (default 1025).
     th.pp_min_m = std::min(pingpong_min_rows(), ds41::prefix_resume::kKernelClassMinRows);
     // Kernel switches inside the ping-pong range. Forcing a kernel on below its automatic
     // threshold (DS41_PREFILL_MOE_TMA_W1W3=1, DS41_W1W3_P24D=1) only makes this conservative.
@@ -702,6 +703,21 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
                   "prefix resume: chunk class must lie above the W1/W3 kernel switch");
     th.kernel_min_m = ds41::prefix_resume::kKernelClassMinRows;
     return th;
+}
+
+bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
+    const auto on = [](const char* name) noexcept {
+        const char* e = std::getenv(name);
+        return !e || e[0] == '\0' || std::atoi(e) != 0;
+    };
+    // Without sequence-parallel prefill a cold run uses other mHC kernels, so require it.
+    const bool sp = prefix_resume_dispatch_thresholds().sp_min_m != std::numeric_limits<int32_t>::max();
+    const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") &&
+                           ds41::cyclic4_ced::env_ced_cyclic4_sp() && cfg_.start_layer == 0 &&
+                           cfg_.end_layer == kNumLayers;
+    return sp && ds41::prefix_resume::micro_cont_supported(
+        /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact,
+        env_prefill_opt_enabled() && env_prefill_cublaslt_enabled());
 }
 
 bool Ds41Tp4Runtime::sample_from_slot_last_hidden(

@@ -267,6 +267,7 @@ static void test_fail_closed_guards() {
 }
 
 int main() {
+    assert(make_dims(192u, 1u).moe_pair_out_rows >= 192u * ds41::kTopK);
     test_env_and_digest();
     test_cqsp64_cross_layer_topk_regression();
     test_fail_closed_guards();
