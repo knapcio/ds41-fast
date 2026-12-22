@@ -485,6 +485,12 @@ bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& c
     checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(rx_stride));
     checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(aux_stride));
     checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(total_bytes));
+    // Strides are page-rounded, but the exact capacities decide per op between Direct-MR and two-sided
+    // and place RSAG round 1 in rx_buf. Ranks that differ only there must not bind each other's slab.
+    checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(cfg.slot_tx_bytes));
+    checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(cfg.slot_rx_bytes));
+    checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(cfg.slot_aux_bytes));
+    checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(cfg.world_size));
 
     ctrl_host_->gpu_seq_counter   = cfg.initial_seq;
     ctrl_host_->initial_seq       = cfg.initial_seq;
@@ -1104,6 +1110,10 @@ bool GpuDirectRingProxy::start(
         // A world-3 slab has no third rx buffer, so it must never meet a world-4 proxy (or vice versa).
         static_cast<uint32_t>(cfg.world_size) != ctrl->world_size ||
         cfg.rank < 0 || cfg.rank >= cfg.world_size ||
+        // Producers and reducers read rank and first seq from the slab, the proxy from its config. If they
+        // disagree, the parts of a vector get swapped or every op waits on the wrong slot.
+        static_cast<uint32_t>(cfg.rank) != ctrl->self_rank ||
+        cfg.initial_seq != ctrl->initial_seq ||
         transport->rank() != cfg.rank ||
         transport->world_size() != cfg.world_size ||
         transport->max_msg_bytes() == 0u) {

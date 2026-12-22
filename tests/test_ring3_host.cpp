@@ -397,6 +397,23 @@ void test_setup_bounds() {
     for (const auto& s : slab.control_host()->slots) CHECK(s.rx_buf[1] && !s.rx_buf[2], "TP3 has two rx buffers");
     CHECK(slab.control_host()->slab_bytes == bytes4 - 3u * 4096u, "one rx buffer less per slot");
 
+    // Capacities that round to the same pages still give different op modes and RSAG offsets.
+    const auto checksum = [](size_t tx, size_t rx, size_t aux, int rank) {
+        GpuDirectRingAllocator a;
+        GpuDirectRingSlabConfig s{};
+        s.slot_tx_bytes  = tx;
+        s.slot_rx_bytes  = rx;
+        s.slot_aux_bytes = aux;
+        s.world_size     = 3;
+        s.rank           = rank;
+        CHECK(a.allocate_ring_slab(s) && a.control_host()->slab_bytes != 0u, "checksum slab");
+        return a.layout_checksum();
+    };
+    const uint64_t sum = checksum(4096, 4096, 4096, 0);
+    CHECK(checksum(4096, 4096, 4096, 1) == sum && checksum(4096, 4096, 4096, 2) == sum, "same on every rank");
+    CHECK(checksum(4095, 4096, 4096, 0) != sum && checksum(4096, 4095, 4096, 0) != sum &&
+          checksum(4096, 4096, 4095, 0) != sum, "raw capacities are part of the checksum");
+
     // Slab, transport and proxy must agree on the world size.
     InProcessDirect4Fabric fabric;
     InProcessDirect4Transport t4(fabric, 2), t3(fabric, 2, 3);
@@ -408,6 +425,14 @@ void test_setup_bounds() {
     CHECK(!proxy.start(slab.control_host(), &t4, pc), "TP4 proxy on a TP3 slab");
     pc.world_size = 3;
     CHECK(!proxy.start(slab.control_host(), &t4, pc), "TP3 proxy on a TP4 transport");
+    // Rank and first sequence number must match the slab too.
+    InProcessDirect4Transport other_rank(fabric, 1, 3);
+    pc.rank = 1;
+    CHECK(!proxy.start(slab.control_host(), &other_rank, pc), "rank 1 proxy on the slab of rank 2");
+    pc.rank = 2;
+    pc.initial_seq = 1;
+    CHECK(!proxy.start(slab.control_host(), &t3, pc), "proxy starts at another sequence number");
+    pc.initial_seq = 0;
     CHECK(proxy.start(slab.control_host(), &t3, pc), "matching world 3");
     proxy.stop();
 
