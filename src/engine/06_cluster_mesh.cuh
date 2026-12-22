@@ -6288,10 +6288,12 @@ private:
 
         // The stripe follows RedAsync's join event: its wait takes a full stream dependency, like
         // the one-wave wait. Runtime uses w0_cols = 3840 for exactly these rows.
+        // DS41_DECODE_M32_FAST bit 8 runs RedAsync at 9..32 rows, so the same holds there.
         const bool stripe  = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
-        const bool use_pdl = !stripe && M <= ds41::pdl_epilogue::kPdlMaxM;
+        const bool pdl_row = M <= ds41::pdl_epilogue::kPdlMaxM;
+        const bool use_pdl = !stripe && pdl_row && !ds41::m32_fast::moe_redasync_on(ds41::m32_fast::mask(), M);
         uint32_t post_ns = 0u;
-        const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, use_pdl || stripe, post_ns);
+        const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, pdl_row || stripe, post_ns);
         cudaError_t wh_err = cudaSuccess;
         if (ds41::l2pf_windows::pf_total_iters(post) > 0u) {
             wh_err = ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
@@ -6381,8 +6383,14 @@ private:
         const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, use_pdl, post_ns);
         const unsigned int wait_thr = attach_pf ? 256u : 32u;
         const bool stripe = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
+        // After RedAsync at 9..32 rows (DS41_DECODE_M32_FAST bit 8) as well. The epilogue still
+        // overlaps the wait, so that wait keeps its launch_dependents.
+        const bool after_join = ds41::m32_fast::moe_redasync_on(ds41::m32_fast::mask(), M);
         cudaError_t werr = cudaSuccess;
-        if (use_pdl && !stripe) { // the stripe's wait follows RedAsync's join event: full dependency
+        if (use_pdl && !stripe && after_join) {
+            ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true><<<1u, wait_thr, 0u, stream>>>(
+                d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+        } else if (use_pdl && !stripe) { // the stripe's wait follows RedAsync's join event: full dependency
             werr = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
                 dim3(1u), dim3(wait_thr), 0u, stream,
                 ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,

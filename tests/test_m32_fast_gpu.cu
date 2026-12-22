@@ -1,15 +1,20 @@
 // tests/test_m32_fast_gpu.cu — DS41_DECODE_M32_FAST on one GB10 (no NIC, no model pack)
 //
 //   make test-m32-fast-gpu
+//   build/test_m32_fast_gpu [attn] [moe]      only these parts (default: all)
 //
 // For M = 8, 9, 12, 16, 17, 24 and 32, the v0.12.0 dispatch (mask 0) against the new one:
 //   1. Attention chain: QKV shard, q/kv norm, wq_b + RoPE, top-k resolve, FlashAttention, wo_a.
 //      Each kernel reads what the previous one wrote, and every buffer is poisoned first, so a
 //      dependent kernel that starts too early under PDL changes the bytes.
 //   2. Split LPT MoE, modes 0 and 5, sinks 0 (memory), 1 (Direct-MR) and 2 (two-wave), with
-//      experts that hold 1, 2..8, 9..16 and more than 16 rows. Eager and graph replay.
+//      experts that hold 1, 2..8, 9..16 and more than 16 rows. Eager and graph replay. Bit 8
+//      runs W2 on its own stream. The join callback fails there, so a silent fallback to the
+//      ordinary split is an error.
 // Every byte must match, and each row must not depend on M. Then 40 layers with cold weights
-// are timed as CUDA graphs, interleaved. Weights are synthetic and there is no network.
+// are timed as CUDA graphs, interleaved. A delta is the median of the differences within one
+// rotation, with the quartiles, so slow drift cancels. The last table is the delta per bit and
+// step. Weights are synthetic and there is no network.
 #include "ds41_csa2_longctx.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_moe_lpt.cuh"
@@ -31,7 +36,7 @@ using namespace ds41;
 using BF = __nv_bfloat16;
 using Bytes = std::vector<uint8_t>;
 constexpr int Ms[] = {8, 9, 12, 16, 17, 24, 32};
-constexpr int Mmax = 32, L = kNumLayers, H = kHiddenSize, SM = 48, Samples = 15;
+constexpr int Mmax = 32, L = kNumLayers, H = kHiddenSize, SM = 48, Samples = 31, Warmup = 2;
 
 void require(bool ok, const char* what, int m = 0, int variant = 0) {
     if (ok) return;
@@ -83,9 +88,11 @@ void fill_bytes(uint8_t* p, size_t n, uint32_t seed, int kind) {
     GPU(cudaGetLastError());
 }
 
+struct Timing { double ms, delta, lo, hi; }; // median, then median and quartiles of t - t[variant 0]
+
 // Capture `launch(variant)` as one graph each and time them in rotation.
 template<class F>
-std::vector<double> time_graphs(cudaStream_t stream, int variants, F launch) {
+std::vector<Timing> time_graphs(cudaStream_t stream, int variants, F launch) {
     std::vector<cudaGraphExec_t> exec(variants);
     for (int v = 0; v < variants; ++v) {
         cudaGraph_t graph{};
@@ -94,31 +101,40 @@ std::vector<double> time_graphs(cudaStream_t stream, int variants, F launch) {
         GPU(cudaStreamEndCapture(stream, &graph));
         GPU(cudaGraphInstantiate(&exec[v], graph, 0));
         GPU(cudaGraphDestroy(graph));
-        GPU(cudaGraphLaunch(exec[v], stream));
     }
-    GPU(cudaStreamSynchronize(stream));
     cudaEvent_t a{}, b{};
     GPU(cudaEventCreate(&a));
     GPU(cudaEventCreate(&b));
-    std::vector<std::vector<float>> t(variants, std::vector<float>(Samples));
-    for (int i = 0; i < Samples; ++i) for (int j = 0; j < variants; ++j) {
-        const int v = (i + j) % variants;
+    std::vector<std::vector<double>> t(variants, std::vector<double>(Samples));
+    for (int i = -Warmup; i < Samples; ++i) for (int j = 0; j < variants; ++j) {
+        const int v = (i + Warmup + j) % variants;
+        float ms = 0;
         GPU(cudaEventRecord(a, stream));
         GPU(cudaGraphLaunch(exec[v], stream));
         GPU(cudaEventRecord(b, stream));
         GPU(cudaEventSynchronize(b));
-        GPU(cudaEventElapsedTime(&t[v][i], a, b));
+        GPU(cudaEventElapsedTime(&ms, a, b));
+        if (i >= 0) t[v][i] = ms;
     }
-    std::vector<double> med(variants);
+    const auto sorted = [](std::vector<double> x) { std::sort(x.begin(), x.end()); return x; };
+    std::vector<Timing> r(variants);
     for (int v = 0; v < variants; ++v) {
-        std::sort(t[v].begin(), t[v].end());
-        med[v] = t[v][Samples / 2];
+        std::vector<double> d(Samples);
+        for (int i = 0; i < Samples; ++i) d[i] = t[v][i] - t[0][i];
+        d = sorted(d);
+        r[v] = {sorted(t[v])[Samples / 2], d[Samples / 2], d[Samples / 4], d[Samples - 1 - Samples / 4]};
         GPU(cudaGraphExecDestroy(exec[v]));
     }
     GPU(cudaEventDestroy(a));
     GPU(cudaEventDestroy(b));
-    return med;
+    return r;
 }
+
+void print(const Timing& t) { std::printf(" %8.3f (%+.3f, %+.3f..%+.3f)", t.ms, t.delta, t.lo, t.hi); }
+
+// Delta per step of each bit, for the last table.
+struct Saving { const char* name; int m; double delta; };
+std::vector<Saving> savings;
 
 // ---------------------------------------------------------------- attention
 namespace attn {
@@ -342,14 +358,15 @@ void bench(Fixture& f) {
     describe("wo_a wide M32", rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 3, 512, true, 32, DenseLoad::Wide>, 256);
     const unsigned masks[] = {0, 2, 4, 6};
     std::printf("\nAttention, %d layers, cold weights, median ms (delta against mask 0)\n", L);
-    std::printf("%-8s %3s %9s %17s %17s %17s\n", "op", "M", "mask 0", "mask 2", "mask 4", "mask 6");
+    std::printf("%-8s %3s %9s %34s %34s %34s\n", "op", "M", "mask 0", "mask 2", "mask 4", "mask 6");
     for (int m : Ms) {
         // Three weight regions per layer, 13 layers apart, so no kernel rereads warm lines.
         auto line = [&](const char* name, auto launch) {
             const auto t = time_graphs(f.stream, 4, [&](int v) { for (int l = 0; l < L; ++l) launch(masks[v], l); });
-            std::printf("%-8s %3d %9.3f", name, m, t[0]);
-            for (int v = 1; v < 4; ++v) std::printf(" %8.3f (%+.3f)", t[v], t[v] - t[0]);
+            std::printf("%-8s %3d %9.3f", name, m, t[0].ms);
+            for (int v = 1; v < 4; ++v) print(t[v]);
             std::puts("");
+            if (!std::strcmp(name, "chain")) savings.push_back({"2+4 attention", m, t[3].delta});
         };
         line("qkv", [&](unsigned k, int l) { f.shard(k, m, -1, 0, l); });
         line("norm", [&](unsigned k, int) { f.norm(k, m, -1); });
@@ -459,9 +476,16 @@ struct Fixture {
     comm::GpuDirectRingControl* ctrl = mem.alloc<comm::GpuDirectRingControl>(L);
     comm::GpuRingDevState* ds = mem.alloc<comm::GpuRingDevState>(L);
     wormhole::WormholeSharedWaveSync* wave = mem.alloc<wormhole::WormholeSharedWaveSync>(L);
+    // As in the runtime: shared W2 on s_aux, RedAsync's W2 on s_w2, four events per layer.
+    cudaStream_t s_aux{}, s_w2{};
+    cudaEvent_t aux_in{}, ev[L][4]{};
 
     Fixture() {
-        GPU(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        for (cudaStream_t* q : {&stream, &s_aux, &s_w2}) GPU(cudaStreamCreateWithFlags(q, cudaStreamNonBlocking));
+        GPU(cudaEventCreateWithFlags(&aux_in, cudaEventDisableTiming));
+        for (auto& layer : ev) for (cudaEvent_t& e : layer) GPU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        GPU(prepare_c1_pdl_redasync_kernels());
+        GPU(prepare_m32_redasync_kernels());
         fill_bytes(x, Mmax * H, 41, 1);
         fill_bytes(xs, Mmax * H / 32, 53, 2);
         std::vector<float> s(Mmax * H);
@@ -469,7 +493,11 @@ struct Fixture {
         shared = mem.upload(s);
         GPU(cudaDeviceSynchronize());
     }
-    ~Fixture() { cudaStreamDestroy(stream); }
+    ~Fixture() {
+        for (auto& layer : ev) for (cudaEvent_t e : layer) cudaEventDestroy(e);
+        cudaEventDestroy(aux_in);
+        for (cudaStream_t q : {stream, s_aux, s_w2}) cudaStreamDestroy(q);
+    }
 
     void setup(int m) {
         const Route r = routing(m);
@@ -493,9 +521,22 @@ struct Fixture {
         GPU(cudaDeviceSynchronize());
     }
 
-    // The production entry point, split, with an empty shared-expert join.
-    void launch(int m, int layers, int mode, int dmr, c1::Options opts, int pdl) {
+    // The production entry point, split. The shared expert's stream is forked and joined, but empty.
+    // `ra`: pass the RedAsync context, as the runtime does. Up to eight rows then take the C1 pair.
+    void launch(int m, int layers, int mode, int dmr, c1::Options opts, int pdl, bool ra = false) {
+        const bool overlap = ra && pdl != 0 && (m <= 8 ? opts.w1w3 && opts.w2 && mode <= 0 && dmr < 2 : opts.redasync);
         for (int l = 0; l < layers; ++l) {
+            GPU(cudaEventRecord(aux_in, stream));
+            GPU(cudaStreamWaitEvent(s_aux, aux_in, 0));
+            GPU(cudaEventRecord(ev[l][1], s_aux));
+            bool fatal = false;
+            LptPdlRedAsyncCtx ctx{};
+            if (ra) ctx = {s_w2, ev[l][0], ev[l][1], ev[l][2], ev[l][3], &fatal};
+            const auto join = [&] {
+                if (overlap) return false; // RedAsync joins on s_w2: this would be the fallback
+                GPU(cudaStreamWaitEvent(stream, ev[l][1], 0));
+                return true;
+            };
             LptDirectMrSink sink{};
             if (dmr) {
                 sink.ring_ctrl = ctrl + l;
@@ -507,11 +548,11 @@ struct Fixture {
                 if (dmr == 2) { sink.wave_sync = wave + l; sink.w0_cols = int(comm::kRingWormhole2WaveSymW0Cols); }
             }
             const int e = l * E;
-            require(launch_decode_moe_lpt_ordered(true, [] { return true; }, x, xs, route->rows, route->rw, route->slots,
+            require(launch_decode_moe_lpt_ordered(true, join, x, xs, route->rows, route->rw, route->slots,
                 route->offsets, route->ids, &route->active, w1.w + e, w1.s + e, w1.o + e, w3.w + e, w3.s + e, w3.o + e,
                 w2.w + e, w2.s + e, w2.o + e, act + size_t(l) * m * kTopK * I, sc + size_t(l) * m * kTopK * (I / 32),
                 shared, pairs, dmr ? nullptr : out + size_t(l) * m * H, tickets, state, m, H, I, SM, stream, pdl,
-                kLptSharedDoneFlag, mode, sink, -1, -1, -1, opts), "LPT launch", m);
+                kLptSharedDoneFlag, mode, sink, -1, -1, -1, opts, ctx) && !fatal, "LPT launch", m, dmr);
         }
         GPU(cudaGetLastError());
     }
@@ -549,8 +590,10 @@ struct Fixture {
     }
 };
 
-// 0 = v0.12.0, then W1/W3 only, W2 only, both.
-const c1::Options Variant[] = {{true, true, false}, {true, false, true}, {false, true, true}, {true, true, true}};
+// 0 = v0.12.0, then bit 1 for W1/W3 only, W2 only and both, then bit 8 alone and with bit 1.
+const c1::Options Variant[] = {{true, true}, {true, false, true}, {false, true, true}, {true, true, true},
+                               {true, true, false, true}, {true, true, true, true}};
+constexpr int Variants = 6, RedAsync = 4;
 
 void parity(Fixture& f) {
     constexpr int layers = 3;
@@ -577,27 +620,29 @@ void parity(Fixture& f) {
             if (dmr == 0) for (int l = 0; l < layers; ++l)
                 require(!std::memcmp(ref.out.data() + size_t(l) * m * H * 4, all.out.data() + size_t(l) * Mmax * H * 4,
                                      size_t(m) * H * 4), "baseline row depends on M", m, mode);
-            for (int v = 0; v < 4; ++v) for (int pdl : {0, 1}) {
+            for (int v = 0; v < Variants; ++v) for (int pdl : {0, 1}) {
                 f.poison(m, layers, 0xa0 + v);
-                f.launch(m, layers, mode, dmr, Variant[v], pdl);
+                f.launch(m, layers, mode, dmr, Variant[v], pdl, v >= RedAsync);
                 require(f.take(m, layers, dmr) == ref, "MoE bytes", m, mode * 1000 + dmr * 100 + v * 10 + pdl);
                 f.published(m, layers, dmr, ++seq);
             }
-            // Three replays of one graph.
-            cudaGraph_t graph{};
-            cudaGraphExec_t exec{};
-            GPU(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
-            f.launch(m, layers, mode, dmr, Variant[3], -1);
-            GPU(cudaStreamEndCapture(f.stream, &graph));
-            GPU(cudaGraphInstantiate(&exec, graph, 0));
-            GPU(cudaGraphDestroy(graph));
-            for (int i = 0; i < 3; ++i) {
-                f.poison(m, layers, 0xb0 + i);
-                GPU(cudaGraphLaunch(exec, f.stream));
-                require(f.take(m, layers, dmr) == ref, "MoE graph replay bytes", m, mode * 10 + dmr);
-                f.published(m, layers, dmr, ++seq);
+            // Three replays of one graph, for bit 1 and for bit 8.
+            for (int v : {3, RedAsync}) {
+                cudaGraph_t graph{};
+                cudaGraphExec_t exec{};
+                GPU(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
+                f.launch(m, layers, mode, dmr, Variant[v], -1, v >= RedAsync);
+                GPU(cudaStreamEndCapture(f.stream, &graph));
+                GPU(cudaGraphInstantiate(&exec, graph, 0));
+                GPU(cudaGraphDestroy(graph));
+                for (int i = 0; i < 3; ++i) {
+                    f.poison(m, layers, 0xb0 + i);
+                    GPU(cudaGraphLaunch(exec, f.stream));
+                    require(f.take(m, layers, dmr) == ref, "MoE graph replay bytes", m, v * 100 + mode * 10 + dmr);
+                    f.published(m, layers, dmr, ++seq);
+                }
+                GPU(cudaGraphExecDestroy(exec));
             }
-            GPU(cudaGraphExecDestroy(exec));
         }
         std::printf("PASS MoE M=%-2d: %d experts (%d with <=8 rows, %d with 9..16, %d with more), modes 0/5, sinks 0/1/2\n",
                     m, r.active, kind[0], kind[1], kind[2]);
@@ -623,20 +668,27 @@ void bench(Fixture& f) {
     describe("W2 M16 tile8", rt_moe_decode_w2_lpt_kernel<I, false, false, false, 2, false, true>);
     describe("W2 M32 base", rt_moe_decode_w2_lpt_kernel<I, false, true, false, 2>);
     describe("W2 M32 tile8", rt_moe_decode_w2_lpt_kernel<I, false, true, false, 2, false, true>);
-    std::printf("\nRouted MoE, %d layers, production mode and sink, median ms (delta against mask 0)\n", L);
-    std::printf("%3s %7s %9s %17s %17s %17s\n", "M", "experts", "mask 0", "W1/W3 tile", "W2 tile", "mask 1");
+    describe("W1W3 RedAsync", rt_moe_decode_w1w3_lpt_redasync_kernel<2, true>);
+    describe("W2 M16 RedAsync", rt_moe_decode_w2_lpt_redasync_kernel<2, true, false>);
+    describe("W2 M32 RedAsync", rt_moe_decode_w2_lpt_redasync_kernel<2, true, true>);
+    std::printf("\nRouted MoE, %d layers, production mode and sink, median ms (paired delta against mask 0, quartiles)\n", L);
+    std::printf("M = 8 is the C1 RedAsync pair in every column\n");
+    std::printf("%3s %7s %9s %34s %34s\n", "M", "experts", "mask 0", "bit 1", "bit 8");
+    const int pick[] = {0, 3, RedAsync};
     for (int m : Ms) {
         f.setup(m);
-        const auto t = time_graphs(f.stream, 4, [&](int v) { f.launch(m, L, -1, m <= 8 ? 1 : 2, Variant[v], -1); });
-        std::printf("%3d %7d %9.3f", m, routing(m).active, t[0]);
-        for (int v = 1; v < 4; ++v) std::printf(" %8.3f (%+.3f)", t[v], t[v] - t[0]);
+        const auto t = time_graphs(f.stream, 3, [&](int v) { f.launch(m, L, -1, m <= 8 ? 1 : 2, Variant[pick[v]], -1, true); });
+        std::printf("%3d %7d %9.3f", m, routing(m).active, t[0].ms);
+        for (int v = 1; v < 3; ++v) print(t[v]);
         std::puts("");
+        savings.push_back({"1 MoE tile8", m, t[1].delta});
+        savings.push_back({"8 MoE RedAsync", m, t[2].delta});
     }
 }
 } // namespace moe
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     GPU(cudaGetDeviceProperties(&prop, 0));
     if (prop.major != 12 || prop.minor != 1 || !decode_fused::decode_tide_enabled()) {
@@ -644,15 +696,36 @@ int main() {
         return 2;
     }
     std::printf("%s, %d SMs\n", prop.name, prop.multiProcessorCount);
-    {
+    int ran = 0;
+    const auto want = [&](const char* part) {
+        bool on = argc == 1;
+        for (int i = 1; i < argc; ++i) on |= !std::strcmp(argv[i], part);
+        ran += on;
+        return on;
+    };
+    if (want("attn")) {
         attn::Fixture f;
         attn::parity(f);
         attn::bench(f);
     }
-    {
+    if (want("moe")) {
         moe::Fixture f;
         moe::parity(f);
         moe::bench(f);
     }
-    std::puts("\nPASS DS41_DECODE_M32_FAST: every output byte identical to mask 0");
+    if (argc > 1 && ran != argc - 1) {
+        std::fprintf(stderr, "unknown part: expected attn or moe\n");
+        return 2;
+    }
+    std::printf("\nPaired delta in ms per %d-layer step (negative = faster)\n%-22s", L, "bits");
+    for (int m : Ms) std::printf(" %8s%-2d", "M=", m);
+    for (size_t i = 0; i < savings.size(); ++i) {
+        bool first = true;
+        for (size_t j = 0; j < i; ++j) first &= std::strcmp(savings[j].name, savings[i].name) != 0;
+        if (!first) continue;
+        std::printf("\n%-22s", savings[i].name);
+        for (int m : Ms) for (const Saving& v : savings)
+            if (v.m == m && !std::strcmp(v.name, savings[i].name)) std::printf(" %+10.3f", v.delta);
+    }
+    std::puts("\n\nPASS DS41_DECODE_M32_FAST: every output byte identical to mask 0");
 }

@@ -1347,6 +1347,12 @@ bool Ds41Tp4Runtime::init(
                     fail_what = "prepare_c1_pdl_redasync_kernels";
                 }
             }
+            if (fail_err == cudaSuccess && c1_opts.redasync) {
+                fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_kernels();
+                if (fail_err != cudaSuccess) {
+                    fail_what = "prepare_m32_redasync_kernels";
+                }
+            }
             if (fail_err != cudaSuccess) {
                 if (pdl_ra_explicit || !is_recoverable_pdl_err(fail_err)) {
                     (void)check_cuda(fail_err, fail_what ? fail_what : "c1_moe_pdl_redasync init", err_out);
@@ -1442,13 +1448,16 @@ bool Ds41Tp4Runtime::init(
     }
     // DS41_DECODE_M32_FAST (default 6): decode fast paths for 9..32 rows.
     {
-        const unsigned m = ds41::m32_fast::mask();
-        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_M32_FAST=%u (moe_tile8=%d dense_wide=%d attn_pdl=%d)%s\n",
-                     weights_->rank(), m,
-                     (m & ds41::m32_fast::kMoeTile8) ? 1 : 0, (m & ds41::m32_fast::kDenseWide) ? 1 : 0,
-                     (m & ds41::m32_fast::kAttnPdl) ? 1 : 0,
-                     ds41::m32_fast::recognised(std::getenv("DS41_DECODE_M32_FAST"))
-                         ? "" : " WARNING: DS41_DECODE_M32_FAST value not recognised, off");
+        using namespace ds41::m32_fast;
+        const unsigned m = mask();
+        const auto bit = [m](unsigned b) { return (m & b) ? 1 : 0; };
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_M32_FAST=%u (moe_tile8=%d dense_wide=%d attn_pdl=%d "
+                     "moe_redasync=%d)%s%s\n",
+                     weights_->rank(), m, bit(kMoeTile8), bit(kDenseWide), bit(kAttnPdl), bit(kMoeRedAsync),
+                     recognised(std::getenv("DS41_DECODE_M32_FAST"))
+                         ? "" : " WARNING: DS41_DECODE_M32_FAST value not recognised, off",
+                     bit(kMoeRedAsync) && !(c1_moe_pdl_redasync_ && ds41::decode_moe_opt::decode_pdl_env_default())
+                         ? " WARNING: moe_redasync needs DS41_C1_MOE_PDL_REDASYNC and DS41_DECODE_PDL, inactive" : "");
     }
     if (!init_early_work(err_out)) {
         destroy();

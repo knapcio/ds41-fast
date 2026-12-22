@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.14.0 — unreleased
+
+### Opt-in (default `0`)
+
+- **More fast paths for decode steps of 9 to 32 rows (new bits of `DS41_DECODE_M32_FAST`, default still `6`):** meant to be bit-identical, not yet run on a GPU. `make test-m32-fast-gpu` compares every output byte with the old kernels and times each bit.
+  - Bit `8`: the routed-MoE W2 overlaps W1/W3 per expert, as it already does at up to 8 rows. W2 waits only for the 18 W1/W3 tiles of the expert it works on, not for the whole W1/W3 launch.
+
 ## v0.13.0 — unreleased
 
 **Upgrading from v0.12.0:** no repacking and no ABI bump (ABI version stays 3). The startup protocol revision is now 19, so update `ds41-serve` and `libds41_fast.so` together on all four nodes.

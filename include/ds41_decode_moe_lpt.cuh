@@ -354,6 +354,16 @@ inline constexpr bool c1_moe_pdl_redasync_supported(
     return use_pdl && c1_w1w3 && c1_w2 && c1::supports(M, H, I_rank, split, mode, dmr_mode);
 }
 
+// The same overlap for 9..32 rows with the general tiles (DS41_DECODE_M32_FAST bit 8).
+// Modes 0 and 5 are the lock-free ones. The in-place ticket modes have no per-expert wait.
+// `pdl` is DS41_DECODE_PDL alone: the M <= 16 limit of decode_pdl_enabled() is not wanted here.
+inline constexpr bool m32_moe_redasync_supported(
+    int M, int H, int I_rank, bool split, int mode, bool redasync, bool pdl
+) noexcept {
+    return redasync && pdl && split && H == kHiddenSize && I_rank == kMoeInterPerRank &&
+           M >= m32_fast::kMinM && M <= m32_fast::kMaxM && (mode == 0 || mode == 5);
+}
+
 // The join must succeed before any consumer of shared_out can be enqueued.
 template<class W1W3, class Join, class W2, class Fused>
 inline bool schedule_lpt_shared(bool split, W1W3 w1w3, Join join, W2 w2, Fused fused) {
@@ -1120,6 +1130,17 @@ __device__ __forceinline__ void load_c1_a(
     a3 = a2;
 }
 
+// General tiles: once per CTA, in the W1 pass of its first tile.
+template <int TRIGGER_KS>
+__device__ __forceinline__ void fire_pdl_once(int ks, bool* fired) {
+    if constexpr (TRIGGER_KS >= 0) {
+        if (!*fired && ks == TRIGGER_KS) {
+            pdl_launch_dependents<true>();
+            *fired = true;
+        }
+    }
+}
+
 template <bool W1_FULL16, bool W2_M32, bool C1 = false, int PDL_TRIGGER_KS = -1>
 __device__ __forceinline__ void run_w1w3_tile_hybrid(
     LptComputeUnionT<W1_FULL16, W2_M32>& sm,
@@ -1499,6 +1520,7 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
                 #pragma unroll 1
                 for (int ks = 0; ks < k_steps; ++ks) {
                     const int kb0 = ks * 32;
+                    fire_pdl_once<PDL_TRIGGER_KS>(ks, pdl_fired);
                     if (ks + 1 < k_steps) issue_w(w1_warp, kb0 + 32, ef, wreg);
                     else                  issue_w(w3_warp, 0,        ef, wreg);
                     run_32_mma_m8(g0, g1, g2, g3, 0, ks);
@@ -1638,6 +1660,7 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
             #pragma unroll 1
             for (int ks = 0; ks < k_steps; ++ks) {
                 const int kb0 = ks * 32;
+                fire_pdl_once<PDL_TRIGGER_KS>(ks, pdl_fired);
                 if (ks + 1 < k_steps) issue_w(w1_warp, kb0 + 32, w_pol, wreg);
                 else                  issue_w(w3_warp, 0,        w_pol, wreg);
                 run_16_mma_half(g0, g1, g2, g3, 0, ks, 0);
@@ -2487,6 +2510,23 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
     }
 }
 
+template<bool GENERAL>
+inline constexpr int kLptRedAsyncExperts = GENERAL ? kLptMaxExperts : 8 * kTopK;
+
+// The RedAsync pair skips experts without rows, so it needs the live count: the end of the
+// last bucket. meta.sm_comb_tok (at least 16 ints) holds the bucket bounds until the first tile.
+template<bool GENERAL, bool M32>
+__device__ __forceinline__ int build_redasync_lpt_order(
+    const int32_t* expert_offs, int n_act, int32_t* scratch, LptMetaSmemT<M32>& meta
+) {
+    if constexpr (GENERAL) {
+        build_lpt_order_smem_128t(expert_offs, n_act, scratch, meta.sm_lpt_ei, meta.sm_comb_tok);
+        return meta.sm_comb_tok[4];
+    } else {
+        return build_c1_lpt_order_counted(expert_offs, n_act, meta.sm_lpt_ei, &scratch[0]);
+    }
+}
+
 // The split path obtains credit during W1W3. The next kernel sees the
 // completed status through stream ordering, without a device-side wait.
 template<int DMR_MODE, bool M32>
@@ -3009,7 +3049,9 @@ static __global__ void rt_lpt_poison_direct_mr_kernel(
     }
 }
 
-template <int DMR_MODE>
+// GENERAL (9..32 rows, DS41_DECODE_M32_FAST bit 8): up to 384 experts in the general LPT order,
+// and the M16/M32 tiles of the split kernels instead of the C1 ones. The protocol is the same.
+template <int DMR_MODE, bool GENERAL = false>
 __global__ __launch_bounds__(128, 3)
 void rt_moe_decode_w1w3_lpt_redasync_kernel(
     const uint8_t* __restrict__ x_fp8,
@@ -3045,9 +3087,9 @@ void rt_moe_decode_w1w3_lpt_redasync_kernel(
     begin_lpt_direct_mr<DMR_MODE>(meta, lpt_state, K, dmr_sink);
 
     const int raw_n_act = *d_num_active;
-    const int n_act_clamped = (raw_n_act <= 0) ? 0 : min(raw_n_act, 8 * kTopK);
+    const int n_act_clamped = (raw_n_act <= 0) ? 0 : min(raw_n_act, kLptRedAsyncExperts<GENERAL>);
     const int live_act = (n_act_clamped > 0)
-        ? build_c1_lpt_order_counted(expert_offs, n_act_clamped, meta.sm_lpt_ei, &sm.sm_offs_init[0])
+        ? build_redasync_lpt_order<GENERAL>(expert_offs, n_act_clamped, sm.sm_offs_init, meta)
         : 0;
 
     uint32_t* const work_ctr  = lpt_state + 0;
@@ -3084,7 +3126,7 @@ void rt_moe_decode_w1w3_lpt_redasync_kernel(
         if (m_cnt <= 0) { __syncthreads(); continue; }
 
         const int e = active_exp[ei];
-        run_w1w3_tile_hybrid<false, false, true, 2>(
+        run_w1w3_tile_hybrid<false, false, !GENERAL, 2>(
             sm, meta, x_fp8, x_scale, expert_rows, pair_rw,
             p0, m_cnt, e, nb, K, N,
             w1_ptrs, s1_ptrs, s1_offs, w3_ptrs, s3_ptrs, s3_offs,
@@ -3110,7 +3152,7 @@ void rt_moe_decode_w1w3_lpt_redasync_kernel(
     }
 }
 
-template <int DMR_MODE>
+template <int DMR_MODE, bool GENERAL = false, bool W2_M32 = false>
 __global__ __launch_bounds__(128, 3)
 void rt_moe_decode_w2_lpt_redasync_kernel(
     const uint8_t* __restrict__ act_fp8,
@@ -3133,16 +3175,17 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
     uint32_t max_wait_spins = 200000000u
 ) {
     static_assert(DMR_MODE >= 0 && DMR_MODE <= 2);
+    static_assert(GENERAL || !W2_M32);
     using namespace detail;
     const int tid = static_cast<int>(threadIdx.x);
 
-    __shared__ LptComputeUnionT<false, false> sm;
-    __shared__ LptMetaSmemT<false>            meta;
+    __shared__ LptComputeUnionT<false, W2_M32> sm;
+    __shared__ LptMetaSmemT<W2_M32>            meta;
 
     const int raw_n_act = *d_num_active;
-    const int n_act_clamped = (raw_n_act <= 0) ? 0 : min(raw_n_act, 8 * kTopK);
+    const int n_act_clamped = (raw_n_act <= 0) ? 0 : min(raw_n_act, kLptRedAsyncExperts<GENERAL>);
     const int live_act = (n_act_clamped > 0)
-        ? build_c1_lpt_order_counted(expert_offs, n_act_clamped, meta.sm_lpt_ei, &sm.sm_offs_init[0])
+        ? build_redasync_lpt_order<GENERAL>(expert_offs, n_act_clamped, sm.sm_offs_init, meta)
         : 0;
 
     uint32_t* const w2_ctr        = lpt_state + 1;
@@ -3258,7 +3301,7 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
         if (count <= 0) { __syncthreads(); continue; }
 
         const int e = active_exp[ei];
-        run_w2_tile_lockfree<kMoeInterPerRank, false, false, true, DMR_MODE, true, true>(
+        run_w2_tile_lockfree<kMoeInterPerRank, false, W2_M32, true, DMR_MODE, !GENERAL, true>(
             sm, meta, act_fp8, act_scale, expert_rows, pair_slot,
             p0, count, e, nt, ntiles, H, w2_ptrs, s2_ptrs, s2_offs,
             shared_out, pair_out, moe_out, tile_arrive, nullptr, shared_ready, discard, ef, el,
@@ -3383,23 +3426,33 @@ inline bool c1_pdl_redasync_is_prepared(int dev) noexcept {
     if (dev < 0 || dev >= 64) return false;
     return (c1_pdl_redasync_prepared_mask().load(std::memory_order_acquire) & (1ull << dev)) != 0ull;
 }
+inline std::atomic<uint64_t>& m32_redasync_prepared_mask() noexcept {
+    static std::atomic<uint64_t> mask{0ull};
+    return mask;
+}
+inline bool m32_redasync_is_prepared(int dev) noexcept {
+    if (dev < 0 || dev >= 64) return false;
+    return (m32_redasync_prepared_mask().load(std::memory_order_acquire) & (1ull << dev)) != 0ull;
+}
+// Carveout for one RedAsync kernel. Fewer than three CTAs per SM would leave W1/W3 CTAs
+// waiting for a slot, and W2 is not allowed to start before all of them have run.
+template<class Kernel>
+inline cudaError_t prepare_redasync_kernel(Kernel fn) {
+    cudaError_t err = cudaFuncSetAttribute(
+        fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    if (err != cudaSuccess) return err;
+    int ctas = 0;
+    err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, fn, 128, 0);
+    if (err != cudaSuccess) return err;
+    return ctas < 3 ? cudaErrorInvalidConfiguration : cudaSuccess;
+}
 } // namespace detail
 
 inline cudaError_t prepare_c1_pdl_redasync_kernels(bool stripe = ds41::wormhole::c1_rdma_stripe_env()) {
     int dev = -1;
     cudaError_t e = cudaGetDevice(&dev);
     if (e != cudaSuccess) return e;
-    auto cfg = [](auto fn) -> cudaError_t {
-        cudaError_t err = cudaFuncSetAttribute(
-            fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-            cudaSharedmemCarveoutMaxShared);
-        if (err != cudaSuccess) return err;
-        int ctas = 0;
-        err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, fn, 128, 0);
-        if (err != cudaSuccess) return err;
-        if (ctas < 3) return cudaErrorInvalidConfiguration;
-        return cudaSuccess;
-    };
+    auto cfg = [](auto fn) { return detail::prepare_redasync_kernel(fn); };
     e = cfg(rt_moe_decode_w1w3_lpt_redasync_kernel<0>);
     if (e != cudaSuccess) return e;
     e = cfg(rt_moe_decode_w1w3_lpt_redasync_kernel<1>);
@@ -3418,6 +3471,26 @@ inline cudaError_t prepare_c1_pdl_redasync_kernels(bool stripe = ds41::wormhole:
         detail::c1_pdl_redasync_prepared_mask().fetch_or(1ull << dev, std::memory_order_release);
     }
     return cudaSuccess;
+}
+
+// The 9..32-row pair, every sink. Call it before a graph capture, like the one above.
+inline cudaError_t prepare_m32_redasync_kernels() {
+    int dev = -1;
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+    auto sink = [&](auto dmr) {
+        constexpr int DMR = decltype(dmr)::value;
+        if (e == cudaSuccess) e = detail::prepare_redasync_kernel(rt_moe_decode_w1w3_lpt_redasync_kernel<DMR, true>);
+        if (e == cudaSuccess) e = detail::prepare_redasync_kernel(rt_moe_decode_w2_lpt_redasync_kernel<DMR, true, false>);
+        if (e == cudaSuccess) e = detail::prepare_redasync_kernel(rt_moe_decode_w2_lpt_redasync_kernel<DMR, true, true>);
+    };
+    sink(std::integral_constant<int, 0>{});
+    sink(std::integral_constant<int, 1>{});
+    sink(std::integral_constant<int, 2>{});
+    if (e == cudaSuccess && dev >= 0 && dev < 64) {
+        detail::m32_redasync_prepared_mask().fetch_or(1ull << dev, std::memory_order_release);
+    }
+    return e;
 }
 
 // ============================================================================
@@ -4033,6 +4106,11 @@ inline bool launch_decode_moe_lpt_ordered(
         M, grid, early_w2_override, early_w2_k_ready_override, early_w2_frac_den_override);
     const bool use_pdl   = ds41::decode_moe_opt::decode_pdl_enabled(M, pdl_override);
 
+    // Without a context for the second stream the split launch below stays as it was.
+    const bool m32_redasync = pdl_ra.valid() &&
+        m32_moe_redasync_supported(M, H, I_rank, split, mode, c1_opts.redasync,
+            pdl_override < 0 ? ds41::decode_moe_opt::decode_pdl_env_default() : pdl_override != 0);
+
     bool joined = false;
     auto dispatch = [&](auto k_tag, auto f16_tag, auto m32_tag, auto inp_tag, auto dmr_tag,
                         auto w1w3_tag, auto w2_tag) {
@@ -4044,12 +4122,13 @@ inline bool launch_decode_moe_lpt_ordered(
         constexpr int T13  = decltype(w1w3_tag)::value; // LptTile
         constexpr int T2   = decltype(w2_tag)::value;
 #if CUDART_VERSION >= 12030
-        if constexpr (KD == kMoeInterPerRank && !F16 && !M32 && !INP &&
-                      T13 == kLptTileC1 && T2 == kLptTileC1) {
-            if (pdl_ra.valid() &&
-                c1_moe_pdl_redasync_supported(
-                    M, H, I_rank, split, mode, DMR == 2 ? 1 : DMR, // 2: dispatch_compact_lpt let only the stripe in
-                    true, true, use_pdl)) {
+        constexpr bool RaC1 = !M32 && T13 == kLptTileC1 && T2 == kLptTileC1;
+        constexpr bool RaGeneral = T13 == kLptTileM16 && T2 == kLptTileM16;
+        if constexpr (KD == kMoeInterPerRank && !F16 && !INP && (RaC1 || RaGeneral)) {
+            const bool overlap = RaGeneral ? m32_redasync : c1_moe_pdl_redasync_supported(
+                M, H, I_rank, split, mode, DMR == 2 ? 1 : DMR, // 2: dispatch_compact_lpt let only the stripe in
+                true, true, use_pdl);
+            if (pdl_ra.valid() && overlap) {
                 cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
                 if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess) {
                     joined = false;
@@ -4058,8 +4137,10 @@ inline bool launch_decode_moe_lpt_ordered(
                 const bool capturing = (cap_status != cudaStreamCaptureStatusNone);
                 int cur_dev = -1;
                 if (cudaGetDevice(&cur_dev) != cudaSuccess ||
-                    !detail::c1_pdl_redasync_is_prepared(cur_dev)) {
-                    if (capturing || prepare_c1_pdl_redasync_kernels() != cudaSuccess) {
+                    !(RaGeneral ? detail::m32_redasync_is_prepared(cur_dev)
+                                : detail::c1_pdl_redasync_is_prepared(cur_dev))) {
+                    if (capturing || (RaGeneral ? prepare_m32_redasync_kernels()
+                                                : prepare_c1_pdl_redasync_kernels()) != cudaSuccess) {
                         joined = false;
                         return;
                     }
@@ -4091,7 +4172,7 @@ inline bool launch_decode_moe_lpt_ordered(
                 w1_cfg.numAttrs = 2u;
 
                 if (cudaLaunchKernelEx(
-                        &w1_cfg, rt_moe_decode_w1w3_lpt_redasync_kernel<DMR>,
+                        &w1_cfg, rt_moe_decode_w1w3_lpt_redasync_kernel<DMR, RaGeneral>,
                         d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
                         d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
                         d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink) != cudaSuccess) {
@@ -4149,7 +4230,7 @@ inline bool launch_decode_moe_lpt_ordered(
                 w2_cfg.dynamicSmemBytes = 0;
                 w2_cfg.stream = pdl_ra.s_w2;
                 if (cudaLaunchKernelEx(
-                        &w2_cfg, rt_moe_decode_w2_lpt_redasync_kernel<DMR>,
+                        &w2_cfg, rt_moe_decode_w2_lpt_redasync_kernel<DMR, RaGeneral, M32>,
                         d_act_fp8, d_act_sc, d_expert_offs, d_active_exp, d_num_active,
                         d_w2_ptrs, d_s2_ptrs, rows, d_expert_rows, d_pair_slot,
                         d_shared_out, d_pair_out, d_moe_out, d_tile_arrive, d_lpt_state, H, w2_sink,
@@ -4237,9 +4318,10 @@ inline bool launch_decode_moe_lpt_ordered(
         constexpr std::false_type off{};
         constexpr std::true_type on{};
         // Modes 0 and 5 share the lock-free tiles.
+        // The overlap runs the general tile for every expert.
         auto dispatch_tile8 = [&](auto m32_tag) {
             dispatch_lpt_tile8<decltype(k_tag)::value>(
-                M, H, split, c1_opts, [&](auto w13, auto w2) {
+                M, H, split && !m32_redasync, c1_opts, [&](auto w13, auto w2) {
                     dispatch(k_tag, off, m32_tag, off, dmr_tag, w13, w2);
                 });
         };
