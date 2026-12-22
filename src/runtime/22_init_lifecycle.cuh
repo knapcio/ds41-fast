@@ -1364,6 +1364,8 @@ bool Ds41Tp4Runtime::init(
 #if CUDART_VERSION >= 12030
             const char* fail_what = nullptr;
             cudaError_t fail_err = cudaSuccess;
+            // A width without these kernels never reaches them, so prepare the ones of width 576 as before.
+            const int redasync_width = ds41::moe_w2::c1_width(inter_rank) ? inter_rank : kMoeInterPerRank;
             fail_err = cudaStreamCreateWithFlags(&s_w2_, cudaStreamNonBlocking);
             if (fail_err != cudaSuccess) {
                 fail_what = "cudaStreamCreateWithFlags s_w2";
@@ -1377,14 +1379,15 @@ bool Ds41Tp4Runtime::init(
                 if (fail_err != cudaSuccess) { fail_what = "cudaEventCreateWithFlags ev_w2_done"; break; }
             }
             if (fail_err == cudaSuccess) {
-                fail_err = ds41::decode_moe_lpt::prepare_c1_pdl_redasync_kernels();
+                fail_err = ds41::decode_moe_lpt::prepare_c1_pdl_redasync_kernels(
+                    ds41::wormhole::c1_rdma_stripe_env(), redasync_width);
                 if (fail_err != cudaSuccess) {
                     fail_what = "prepare_c1_pdl_redasync_kernels";
                 }
             }
             // The same kernels serve 9..32 rows (redasync) and 33..64 rows (redasync64). A capture cannot prepare them.
             if (fail_err == cudaSuccess && (c1_opts.redasync || c1_opts.redasync64)) {
-                fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_kernels();
+                fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_kernels(redasync_width);
                 if (fail_err != cudaSuccess) {
                     fail_what = "prepare_m32_redasync_kernels";
                 }
@@ -1629,9 +1632,9 @@ bool Ds41Tp4Runtime::init(
     }
     if (weights_->world_size() == 3) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: "
-                     "sequence-parallel and ping-pong prefill, W1W3 pipe, GPU ring collectives and graph capture, LPT and "
-                     "wormhole MoE, sharded QKV/Engram/DSpark projections, 4-bit LM head, rank-aligned Engram grid, "
-                     "layer 20 checkpoints, TP4 vision\n", weights_->rank());
+                     "sequence-parallel and ping-pong prefill, W1W3 pipe, GPU ring collectives and graph capture, "
+                     "wormhole MoE, %s4-bit LM head, rank-aligned Engram grid, layer 20 checkpoints, TP4 vision\n",
+                     weights_->rank(), sharded_max_m_ > 0 ? "" : "sharded QKV/Engram/DSpark projections, ");
     }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_csa2_indexer_q4_tc_kernel,          cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);

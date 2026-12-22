@@ -89,6 +89,22 @@ static void test_widths() {
     std::printf("[PASS] test_widths\n");
 }
 
+// Width 768 runs LPT mode 0 or 1, whatever is asked, and never writes pair rows it does not have.
+static void test_lpt_mode_768() {
+    for (int M = 1; M <= 1024; ++M) {
+        for (int mode = 0; mode <= 5; ++mode) {
+            const bool ticket = mode == 1 || mode == 3 || mode == 4;
+            CHECK(w2::lpt_mode_768(M, mode, true) == (ticket || M > kMaxVerifyRows ? 1 : 0));
+            CHECK(w2::lpt_mode_768(M, mode, false) == (M <= 64 ? 0 : 1)); // what 576 would run does not matter
+            for (bool forced : {false, true}) {
+                if (w2::lpt_mode_768(M, mode, forced) == 0)
+                    CHECK(size_t(M) * kTopK <= w2::pair_out_rows(768, 16388, 8, kHiddenSize));
+            }
+        }
+    }
+    std::printf("[PASS] test_lpt_mode_768\n");
+}
+
 static void test_scratch_rules() {
     const size_t H = kHiddenSize;
     for (size_t max_m : {size_t(68), size_t(4100), size_t(16388)}) {
@@ -136,6 +152,7 @@ int main() {
     test_geometry();
     test_residency();
     test_widths();
+    test_lpt_mode_768();
     test_scratch_rules();
     test_pair_rows_fit_verify();
     std::printf("[ALL PASS] test_moe_w2_geom_host\n");

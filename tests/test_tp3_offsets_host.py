@@ -2,8 +2,8 @@
 """Source scan: tensor offsets and shard sizes must come from ds41_tp_layout.hpp.
 
 At world_size 3 the attention, vocabulary and hidden shards are uneven (24, 24 and 16 heads), so
-`rank * local_size` and `total / world_size` are wrong. This test rejects both forms in src/runtime
-and src/engine unless ALLOWED names them with a reason, and rejects ALLOWED entries that no longer
+`rank * local_size` and `total / world_size` are wrong. This test rejects both forms in src/runtime,
+src/engine and the sharded-read header unless ALLOWED names them with a reason, and rejects ALLOWED entries that no longer
 match anything. It also checks that src/runtime/26_moe.cuh takes its width rules from
 ds41_moe_w2_geom.hpp, that the LPT and wormhole launchers refuse other widths, and that the pack is
 checked with ds41_tp_weight_check.hpp when it is bound. ClusterMesh must use the cabling helpers of
@@ -110,31 +110,47 @@ ROUTING = {
     "use_p13c_decode_moe": "moe_w2::p13c_pass(",
     "lpt_width_ok": "moe_w2::lpt_width(I_rank)",
     "extend_lpt": "lpt_width_ok",
-    "use_wormhole_w2": "lpt_width_ok",
+    "two_wave_ready": "moe_w2::wormhole_width(I_rank)",
+    "one_wave_rows64": "moe_w2::one_wave_only(I_rank)",
+    "use_wormhole_w2": "moe_w2::wormhole_width(I_rank)",
     "c1_short": "lpt_width_ok",
     "w2_path": "moe_w2::w2_path(use_lpt_pair, use_wormhole_w2)",
 }
+# header -> (width rule, launchers)
 LAUNCHERS = {
     "include/ds41_decode_moe_lpt.cuh":
-        ("launch_decode_w1w3_lpt", "launch_decode_w2_lpt_lockfree", "launch_decode_moe_lpt_ordered"),
-    "include/ds41_wormhole_roce.cuh": ("launch_decode_w2_wormhole_p15o",),
+        ("lpt_width", ("launch_decode_w1w3_lpt", "launch_decode_w2_lpt_lockfree", "launch_decode_moe_lpt_ordered")),
+    "include/ds41_wormhole_roce.cuh": ("wormhole_width", ("launch_decode_w2_wormhole_p15o",)),
 }
+PINGPONG = "src/runtime/28_prefill_pingpong.cuh"
 
 
 def check_moe_width_rules(moe, headers):
-    """Width 768 has no LPT or wormhole kernel. A merge that drops one of these terms would go unnoticed."""
+    """Width 768 has no wormhole kernel and only some of the LPT ones. A merge that drops one of these terms would go
+    unnoticed."""
     errors = [f"src/runtime/26_moe.cuh: `{name}` no longer uses `{term}`"
               for name, term in ROUTING.items() if term not in statement(moe, name)]
     if "if (!ds41::moe_w2::has_w2_kernel(w2_path, I_rank))" not in moe:
         errors.append("src/runtime/26_moe.cuh: the chosen W2 path is not checked with has_w2_kernel()")
-    for header, names in LAUNCHERS.items():
+    for header, (rule, names) in LAUNCHERS.items():
         for name in names:
-            if "if (!ds41::moe_w2::lpt_width(" not in body_start(headers[header], name):
-                errors.append(f"{header}: {name}() does not start with the lpt_width() check")
+            if f"if (!ds41::moe_w2::{rule}(" not in body_start(headers[header], name):
+                errors.append(f"{header}: {name}() does not start with the {rule}() check")
             calls = len(re.findall(r"wormhole::" + name + r"<|decode_moe_lpt::" + name + r"\(", moe))
             checked = len(re.findall(r"(?:launched\(|if \(!)ds41::\w+::" + name + r"\b", moe))
             if calls != checked:
                 errors.append(f"src/runtime/26_moe.cuh: {calls - checked} call(s) of {name}() ignore its result")
+    return errors
+
+
+def check_p13c_results(sources):
+    """W2 after a W1/W3 that was not launched would combine stale activations."""
+    errors = []
+    for path, text in sources.items():
+        calls = len(re.findall(r"decode_moe_opt::launch_decode_w1w3_p13c\(", text))
+        checked = len(re.findall(r"(?:launched|check_cuda)\(ds41::decode_moe_opt::launch_decode_w1w3_p13c\(", text))
+        if not calls or calls != checked:
+            errors.append(f"{path}: {calls - checked} of {calls} call(s) of launch_decode_w1w3_p13c() ignore the result")
     return errors
 
 
@@ -189,6 +205,9 @@ def main():
     moe = strip_comments((ROOT / "src/runtime/26_moe.cuh").read_text(encoding="utf-8"))
     headers = {h: strip_comments((ROOT / h).read_text(encoding="utf-8")) for h in LAUNCHERS}
     errors = check_offsets() + check_moe_width_rules(moe, headers)
+    errors += check_p13c_results({
+        "src/runtime/26_moe.cuh": moe,
+        PINGPONG: strip_comments((ROOT / PINGPONG).read_text(encoding="utf-8"))})
     errors += check_wiring(lambda path: strip_comments((ROOT / path).read_text(encoding="utf-8")))
     for e in errors:
         print(f"[FAIL] {e}", file=sys.stderr)

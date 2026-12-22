@@ -107,9 +107,14 @@ inline Options options() noexcept {
     return flags;
 }
 
+// Expert widths with these tiles: 576 (four ranks) and 768 (three).
+inline constexpr bool supports_width(int intermediate) noexcept {
+    return intermediate == kMoeInterPerRank || intermediate == kMoeInterSize / 3;
+}
+
 inline constexpr bool supports(int rows, int hidden, int intermediate, bool split,
                                int mode, int sink) noexcept {
-    return rows >= 1 && rows <= 8 && hidden == kHiddenSize && intermediate == kMoeInterPerRank &&
+    return rows >= 1 && rows <= 8 && hidden == kHiddenSize && supports_width(intermediate) &&
            split && mode == 0 && (sink == 0 || sink == 1);
 }
 

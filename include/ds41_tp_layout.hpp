@@ -47,6 +47,10 @@ inline constexpr int kEngramHashCols = 24;                         // 3 n-gram o
 
 static_assert(kNumHeads % kOGroups == 0);
 
+// World sizes the Direct-MR paths (W2, wo_b and QKV kernels that write the transmit slot) support. Whether
+// a run has the ring is decided at start-up and shows in the comm hooks.
+constexpr bool direct_mr_world(int world) noexcept { return world == 3 || world == 4; }
+
 struct Range {
     int64_t first = 0;
     int64_t last  = 0; // exclusive
