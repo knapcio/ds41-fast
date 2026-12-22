@@ -128,6 +128,26 @@ inline bool lpt_wormhole_asym_env() noexcept {
     return enabled;
 }
 
+// DS41_C1_RDMA_STRIPE (default 0): the routed-MoE AllReduce at 4..8 rows sends columns 0..3839
+// (FP32 ReduceScatter + BF16 AllGather) while W2 still computes the last 1280, which follow in one
+// FP32 hop. Attention wo_b stays one wave: its wait already prefetches the router weights, and
+// all of its tiles finish together. Needs DS41_C1_MOE_PDL_REDASYNC. Same value on every rank.
+inline constexpr int kC1StripeMinM = 4; // below, one FP32 hop already carries the whole row
+inline constexpr int kC1StripeMaxM = 8;
+inline constexpr bool c1_rdma_stripe_from_str(const char* v) noexcept {
+    return ds41::parse_bool_with_default(v, false);
+}
+inline bool c1_rdma_stripe_env() noexcept {
+    static const bool enabled = c1_rdma_stripe_from_str(std::getenv("DS41_C1_RDMA_STRIPE"));
+    return enabled;
+}
+inline constexpr bool c1_rdma_stripe_rows(int M, bool enabled) noexcept {
+    return enabled && M >= kC1StripeMinM && M <= kC1StripeMaxM;
+}
+inline constexpr uint64_t c1_rdma_stripe_startup_tag(bool enabled) noexcept {
+    return enabled ? 0x5354524950453031ULL : 0ULL; // "STRIPE01"
+}
+
 inline bool wormhole_roce_enabled() noexcept {
     static const bool enabled = wormhole_roce_enabled_from_str(std::getenv("DS41_WORMHOLE_ROCE"));
     return enabled;

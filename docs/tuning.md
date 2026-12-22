@@ -113,6 +113,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_SPEC_MEM` | `0` | opt-in | Persistent speculative memory |
 | `DS41_PB_CERT_BV` | `0` | opt-in | Certified block verification |
 | `DS41_HYBRID_TOPRACE` | `0` | opt-in | Hybrid top-race sampling |
+| `DS41_C1_RDMA_STRIPE` | `0` | opt-in | Routed-MoE AllReduce at 4–8 rows starts sending while W2 still computes |
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_W2_DECOUPLED_TX` | `2` | on | Decoupled stream-side W2 Direct-MR TX (`1` early RX fence, `2` late RX fence before signal; `0` disables) |
@@ -233,6 +234,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_W1W3` | `1` | C1 small-M MoE W1/W3 specialization (`M <= 8`). Set `0` to disable. |
 | `DS41_C1_W2` | `1` | C1 small-M MoE W2 specialization (`M <= 8`). Set `0` to disable. |
 | `DS41_C1_MOE_PDL_REDASYNC` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` requires; unrecognized disables) mid-K2 PDL + per-expert `red.async.release.gpu` overlap between C1 decode MoE W1/W3 and W2 on `s_w2_` (inherits `s_aux_` priority policy under `DS41_GRAPH_NODE_PRIO`; keeps Shared-W2 on `s_aux_`; gracefully falls back to off when defaulted on unsupported CUDA < 12.3 or occupancy < 3 CTAs/SM; folded into startup agreement). |
+| `DS41_C1_RDMA_STRIPE` | `0` | Prototype, not yet measured on four nodes. `1`: at 4–8 rows (`C=1` decode) the routed-MoE AllReduce goes out in two parts. Columns 0–3839 (FP32 ReduceScatter, BF16 AllGather) leave while W2 still computes the last 1,280, which follow in one FP32 hop and are summed on the GPU. Same order of addition and one rounding, so the result is meant to be bit-identical. The attention AllReduce is unchanged. Needs `DS41_C1_MOE_PDL_REDASYNC=1` and its default C1 kernels, the engine refuses to start without them. Same value on all four ranks. |
 | `DS41_DSPARK_MOE_M3_PDL` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` enables; unrecognized disables) single-stream Dual-PDL DSpark M3 MoE chain (`M <= 16` default under `DS41_CONC_UNIFY=1`; `M <= 8` when `DS41_DSPARK_MOE_M3_MAX_M=8` or `DS41_CONC_UNIFY=0`; `I_rank == I_shared == 576`; snapshotted at init and folded into startup agreement). |
 | `DS41_LMHEAD_PDL` | `1` | Default-on since v0.11.0 (unset, empty, or `1` enables; `0` or malformed disables): Blackwell sm_121a PDL chain for the target LM head (`M <= 16`). Output is `0-ULP` bit-identical. Part of the startup agreement when on. |
 | `DS41_MULTISLOT_SYNC_OPT` | `0` | Opt-in master switch (`1`): enables A1 (`DS41_DSPARK_PROLOGUE_COMMIT_FIX`) alongside default-on A3 (`DS41_KV_BATCH_SNAPSHOT`). Explicit per-feature values (`0` or `1`) override for isolated A/B runs (e.g. `DS41_KV_BATCH_SNAPSHOT=0` disables A3 even when `DS41_MULTISLOT_SYNC_OPT=1`). |

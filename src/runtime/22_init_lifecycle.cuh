@@ -1361,6 +1361,33 @@ bool Ds41Tp4Runtime::init(
 #endif
         }
     }
+    // DS41_C1_RDMA_STRIPE (default 0). Without RedAsync, or on another transport, the rows would
+    // silently take slower kernels or the old AllReduce, so an A/B run would measure something else.
+    const char* stripe_env = std::getenv("DS41_C1_RDMA_STRIPE");
+    if (!ds41::bool_value_recognised(stripe_env)) {
+        if (err_out) *err_out = "DS41_C1_RDMA_STRIPE: expected 0/1/true/false/yes/no/on/off";
+        destroy();
+        return false;
+    }
+    if (ds41::wormhole::c1_rdma_stripe_env() && weights_->world_size() == kWorldSize) {
+        const uint32_t all_ctrl = ds41::c1::pack_pdl_redasync_control_flags(true, true, true, true, true);
+        if (!c1_moe_pdl_redasync_ || c1_moe_pdl_redasync_ctrl_flags_ != all_ctrl) {
+            if (err_out) *err_out = "DS41_C1_RDMA_STRIPE=1 needs DS41_C1_MOE_PDL_REDASYNC=1 with its C1 kernels "
+                                    "(DS41_C1_W1W3, DS41_C1_W2, DS41_WIDE_SH, DS41_LPT_SPLIT_SHARED_OVERLAP, decode PDL)";
+            destroy();
+            return false;
+        }
+        if (!comm_.lpt_wormhole_2wave_enabled || !comm_.wormhole_high_m_rsag_enabled) {
+            if (err_out) *err_out = "DS41_C1_RDMA_STRIPE=1 needs the Direct-MR ring with DS41_WORMHOLE_ROCE=1 on every rank";
+            destroy();
+            return false;
+        }
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_C1_RDMA_STRIPE=1 (routed-MoE AllReduce at %d..%d rows: "
+                     "%u columns RS+AG during W2, %u columns in one FP32 hop)\n", weights_->rank(),
+                     ds41::wormhole::kC1StripeMinM, ds41::wormhole::kC1StripeMaxM,
+                     ds41::comm::kRingWormhole2WaveStripeW0Cols,
+                     ds41::comm::kRingWormholeHiddenSize - ds41::comm::kRingWormhole2WaveStripeW0Cols);
+    }
     // DS41_L2PF_WINDOWS (default 31; 0 = off): print the effective mask, whether the
     // wait-kernel prefetch is really armed (env AND the cluster installed the hint hook, i.e.
     // DS41_RING_WAIT_L2PF with the direct ring), and the attention-core budget after the clamp.

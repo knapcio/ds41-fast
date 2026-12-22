@@ -279,6 +279,7 @@ struct LptEarlyW2Policy {
 //   - DS41_DECODE_DIRECT_MR (default 1): Direct-MR 1-Wave LPT-1K & wo_b + Direct-MR QKV AG
 //   - DS41_LPT_WORMHOLE     (default 1 for M=9..32): Wave-Major LPT-1K + 2-Wave 2560+2560 Wormhole
 //   - DS41_LPT_WORMHOLE_ASYM(default 0 for M=6..8): Optional Asymmetric 4096+1024 Wormhole
+//   - DS41_C1_RDMA_STRIPE   (default 0 for M=4..8): 3840 columns early + 1280 in one FP32 hop
 inline bool parse_env_default_on(const char* v) noexcept {
     if (!v || !*v) return true;
     if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
@@ -397,7 +398,11 @@ inline bool lpt_wormhole_asym_enabled(int M, int override_flag = -1) noexcept {
     return lpt_wormhole_asym_env_default();
 }
 
-inline constexpr int lpt_wormhole_w0_cols(int M, bool wh_enabled, bool asym_enabled) noexcept {
+inline constexpr int lpt_wormhole_w0_cols(int M, bool wh_enabled, bool asym_enabled,
+                                          bool stripe_enabled = false) noexcept {
+    if (ds41::wormhole::c1_rdma_stripe_rows(M, stripe_enabled)) {
+        return static_cast<int>(ds41::comm::kRingWormhole2WaveStripeW0Cols); // 3840, one-hop tail
+    }
     if (wh_enabled && M >= 9 && M <= kLptAutoMaxM) {
         return static_cast<int>(ds41::comm::kRingWormhole2WaveSymW0Cols);  // 2560
     }
@@ -408,7 +413,8 @@ inline constexpr int lpt_wormhole_w0_cols(int M, bool wh_enabled, bool asym_enab
 }
 
 inline int lpt_wormhole_w0_cols(int M) noexcept {
-    return lpt_wormhole_w0_cols(M, lpt_wormhole_env_default(), lpt_wormhole_asym_env_default());
+    return lpt_wormhole_w0_cols(M, lpt_wormhole_env_default(), lpt_wormhole_asym_env_default(),
+                                ds41::wormhole::c1_rdma_stripe_env());
 }
 
 // Pass 17D-A/B: Lightweight POD Direct-MR / 2-Wave Wormhole sink for LPT-1K.
@@ -477,8 +483,16 @@ inline void build_lpt_order_host(
 
 // Mode 0 uses the same compact tiles in split and fused launches. Keep
 // independent A/B switches without instantiating C1 for other shapes or sinks.
+// `stripe`: the two-wave sink is DS41_C1_RDMA_STRIPE's. Only the RedAsync pair takes it with
+// the C1 tiles. Every other two-wave launch keeps the general kernels.
 template<int KD, int DMR, class Launch>
-inline void dispatch_compact_lpt(int rows, int hidden, c1::Options opts, Launch launch) {
+inline void dispatch_compact_lpt(int rows, int hidden, c1::Options opts, Launch launch, bool stripe = false) {
+    if constexpr (KD == kMoeInterPerRank && DMR == 2) {
+        if (stripe && opts.w1w3 && opts.w2 && ds41::wormhole::c1_rdma_stripe_rows(rows, true) &&
+            c1::supports(rows, hidden, KD, /*split tile layout=*/true, /*mode=*/0, /*sink=*/1)) {
+            return launch(std::true_type{}, std::true_type{});
+        }
+    }
     if constexpr (KD == kMoeInterPerRank && (DMR == 0 || DMR == 1)) {
         if (c1::supports(rows, hidden, KD, /*split tile layout=*/true, /*mode=*/0, DMR)) {
             if (opts.w1w3 && opts.w2) return launch(std::true_type{}, std::true_type{});
@@ -2968,7 +2982,7 @@ void rt_moe_decode_w1w3_lpt_redasync_kernel(
     uint32_t* __restrict__ lpt_state,
     LptDirectMrSink dmr_sink = {}
 ) {
-    static_assert(DMR_MODE == 0 || DMR_MODE == 1);
+    static_assert(DMR_MODE >= 0 && DMR_MODE <= 2);
     using namespace detail;
     const int tid = static_cast<int>(threadIdx.x);
     const uint64_t ef = evict_first_pol();
@@ -3069,7 +3083,7 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
     LptDirectMrSink sink,
     uint32_t max_wait_spins = 200000000u
 ) {
-    static_assert(DMR_MODE == 0 || DMR_MODE == 1);
+    static_assert(DMR_MODE >= 0 && DMR_MODE <= 2);
     using namespace detail;
     const int tid = static_cast<int>(threadIdx.x);
 
@@ -3086,12 +3100,14 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
     uint32_t* const w2_arrive     = lpt_state + 3;
     uint32_t* const w2_fault_flag = lpt_state + 7;
     uint32_t* const ready_cnt     = lpt_state + kLptStateOffDone;
-    uint32_t* const dmr_fc_ptr    = (DMR_MODE == 1 && sink.ring_ds != nullptr)
+    uint32_t* const dmr_fc_ptr    = (DMR_MODE != 0 && sink.ring_ds != nullptr)
         ? reinterpret_cast<uint32_t*>(&sink.ring_ds->fault_cached) : nullptr;
 
     float* tx = nullptr;
+    uint64_t seq  = 0ull;
+    uint32_t sidx = 0u;
     bool cta_faulted = false;
-    if constexpr (DMR_MODE == 1) {
+    if constexpr (DMR_MODE != 0) {
         if (tid == 0) {
             uint32_t st = ld_acquire_gpu_u32(lpt_state + 5);
             if (ld_acquire_gpu_u32(w2_fault_flag) != 0u) {
@@ -3134,8 +3150,14 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
         }
         __syncthreads();
         if (meta.sm_dmr_status == 1 && sink.ring_ds != nullptr) {
-            const uint64_t seq  = sink.ring_ds->gpu_seq_counter + 1ull;
-            const uint32_t sidx = ds41::comm::ring_slot_index(seq, sink.ring_ds->initial_seq);
+            if constexpr (DMR_MODE == 2) {
+                // W1/W3 armed the slot. lpt_state[5] == 1 was released after these two fields.
+                seq  = sink.ring_ds->active_seq;
+                sidx = sink.ring_ds->active_slot_idx;
+            } else {
+                seq  = sink.ring_ds->gpu_seq_counter + 1ull;
+                sidx = ds41::comm::ring_slot_index(seq, sink.ring_ds->initial_seq);
+            }
             tx = reinterpret_cast<float*>(sink.ring_ds->tx_buf[sidx]);
         } else {
             cta_faulted = true;
@@ -3163,6 +3185,8 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
     const bool discard  = ((reinterpret_cast<uintptr_t>(pair_out) & 127u) == 0u) && ((H & 63) == 0);
     const uint64_t ef   = evict_first_pol();
     const uint64_t el   = evict_last_pol();
+    // Stripe: all experts' tiles of the first columns come before any tile of the tail.
+    const int w0_tiles  = DMR_MODE == 2 ? sink.w0_cols / 64 : 0;
     bool shared_ready   = true;
     int last_ready_ei   = -1;
 
@@ -3172,9 +3196,14 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
         const int task = meta.sm_task;
         if (task >= tot_tasks) break;
 
-        const int lpt_idx = task / ntiles;
-        const int nt      = task - lpt_idx * ntiles;
-        const int ei      = static_cast<int>(meta.sm_lpt_ei[lpt_idx]);
+        LptW2Task tile{task / ntiles, 0, 0, 0};
+        if constexpr (DMR_MODE == 2) {
+            tile = lpt_w2_task(task, live_act, ntiles, w0_tiles);
+        } else {
+            tile.nt = task - tile.expert_index * ntiles;
+        }
+        const int nt      = tile.nt;
+        const int ei      = static_cast<int>(meta.sm_lpt_ei[tile.expert_index]);
         const int p0      = expert_offs[ei];
         const int count   = expert_offs[ei + 1] - p0;
         if (count <= 0) { __syncthreads(); continue; }
@@ -3184,7 +3213,9 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
             sm, meta, act_fp8, act_scale, expert_rows, pair_slot,
             p0, count, e, nt, ntiles, H, w2_ptrs, s2_ptrs, s2_offs,
             shared_out, pair_out, moe_out, tile_arrive, nullptr, shared_ready, discard, ef, el,
-            tx, sink.M, 0, 0, 0u, sink.ring_ctrl, nullptr, 0u, 0ull,
+            tx, sink.M, DMR_MODE == 2 ? sink.w0_cols : 0, tile.wave,
+            DMR_MODE == 2 ? static_cast<uint32_t>(sink.M * tile.wave_tiles) : 0u,
+            sink.ring_ctrl, DMR_MODE == 2 ? sink.wave_sync : nullptr, sidx, seq,
             ready_cnt, ei, &last_ready_ei, w2_fault_flag, dmr_fc_ptr, max_wait_spins, &cta_faulted);
         __syncthreads();
     }
@@ -3204,7 +3235,7 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
     if (meta.sm_task != 0) {
         if (tid == 0) {
             bool gf = (ld_acquire_gpu_u32(w2_fault_flag) != 0u);
-            if constexpr (DMR_MODE == 1) {
+            if constexpr (DMR_MODE != 0) {
                 if (!gf && sink.ring_ctrl != nullptr &&
                     ds41::comm::ds41_ring_load_fault_device(sink.ring_ctrl) != 0u) {
                     gf = true;
@@ -3249,22 +3280,32 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
             if (!grid_faulted) {
                 lpt_state[7] = 0u;
             }
-            if constexpr (DMR_MODE == 1) {
+            if constexpr (DMR_MODE != 0) {
                 lpt_state[5] = 0u;
+            }
+            if constexpr (DMR_MODE == 2) {
+                // Complete waves reset their own count. Drop what a faulted grid left behind.
+                if (grid_faulted && sink.wave_sync != nullptr) {
+                    sink.wave_sync->lpt_wh_wave_done[0] = 0u;
+                    sink.wave_sync->lpt_wh_wave_done[1] = 0u;
+                }
             }
         }
         if (grid_faulted) {
             __threadfence();
         }
-        if constexpr (DMR_MODE == 1) {
+        if constexpr (DMR_MODE != 0) {
             __syncthreads();
             if (tid == 0 && sink.ring_ctrl != nullptr && sink.ring_ds != nullptr) {
                 if (!grid_faulted && live_act > 0 && meta.sm_dmr_status == 1) {
-                    (void)ds41::comm::ds41_ring_signal_ready_device(
-                        sink.ring_ctrl, sink.op,
-                        static_cast<uint64_t>(sink.M) * static_cast<uint64_t>(H),
-                        static_cast<uint32_t>(sizeof(float)), sink.flags,
-                        sink.ring_ds, /*skip_ctrl_fault_check=*/true);
+                    // Two waves: the CTA that finished the last tile of each one has rung for it.
+                    if constexpr (DMR_MODE == 1) {
+                        (void)ds41::comm::ds41_ring_signal_ready_device(
+                            sink.ring_ctrl, sink.op,
+                            static_cast<uint64_t>(sink.M) * static_cast<uint64_t>(H),
+                            static_cast<uint32_t>(sizeof(float)), sink.flags,
+                            sink.ring_ds, /*skip_ctrl_fault_check=*/true);
+                    }
                 } else {
                     atomicOr(dmr_fc_ptr, 1u);
                     if (live_act <= 0) {
@@ -3295,7 +3336,7 @@ inline bool c1_pdl_redasync_is_prepared(int dev) noexcept {
 }
 } // namespace detail
 
-inline cudaError_t prepare_c1_pdl_redasync_kernels() {
+inline cudaError_t prepare_c1_pdl_redasync_kernels(bool stripe = ds41::wormhole::c1_rdma_stripe_env()) {
     int dev = -1;
     cudaError_t e = cudaGetDevice(&dev);
     if (e != cudaSuccess) return e;
@@ -3318,6 +3359,12 @@ inline cudaError_t prepare_c1_pdl_redasync_kernels() {
     if (e != cudaSuccess) return e;
     e = cfg(rt_moe_decode_w2_lpt_redasync_kernel<1>);
     if (e != cudaSuccess) return e;
+    if (stripe) {
+        e = cfg(rt_moe_decode_w1w3_lpt_redasync_kernel<2>);
+        if (e != cudaSuccess) return e;
+        e = cfg(rt_moe_decode_w2_lpt_redasync_kernel<2>);
+        if (e != cudaSuccess) return e;
+    }
     if (dev >= 0 && dev < 64) {
         detail::c1_pdl_redasync_prepared_mask().fetch_or(1ull << dev, std::memory_order_release);
     }
@@ -3947,10 +3994,10 @@ inline bool launch_decode_moe_lpt_ordered(
         constexpr int DMR  = decltype(dmr_tag)::value;
 #if CUDART_VERSION >= 12030
         if constexpr (KD == kMoeInterPerRank && !F16 && !M32 && !INP &&
-                      (DMR == 0 || DMR == 1) && decltype(w1w3_tag)::value && decltype(w2_tag)::value) {
+                      decltype(w1w3_tag)::value && decltype(w2_tag)::value) {
             if (pdl_ra.valid() &&
                 c1_moe_pdl_redasync_supported(
-                    M, H, I_rank, split, mode, DMR,
+                    M, H, I_rank, split, mode, DMR == 2 ? 1 : DMR, // 2: dispatch_compact_lpt let only the stripe in
                     decltype(w1w3_tag)::value, decltype(w2_tag)::value, use_pdl)) {
                 cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
                 if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess) {
@@ -4018,8 +4065,9 @@ inline bool launch_decode_moe_lpt_ordered(
                             if (s3 == cudaSuccess) s3 = cudaStreamSynchronize(stream);
                             clean_ok = (s3 == cudaSuccess);
                         }
-                        if (w2_launched) {
-                            if constexpr (DMR == 1) {
+                        // Two waves: W1/W3 itself has armed the slot, W2 or not.
+                        if (w2_launched || DMR == 2) {
+                            if constexpr (DMR != 0) {
                                 // W2 may have advanced gpu_seq_counter / rung the Direct-MR doorbell;
                                 // poison the ring fail-closed so no subsequent collective can diverge.
                                 if (dmr_sink.ring_ctrl != nullptr || dmr_sink.ring_ds != nullptr) {
@@ -4068,11 +4116,14 @@ inline bool launch_decode_moe_lpt_ordered(
             }
         }
 #endif
+        // No C1 instance of the split and fused kernels exists for two waves.
+        constexpr bool W13_FB = DMR != 2 && decltype(w1w3_tag)::value;
+        constexpr bool W2_FB  = DMR != 2 && decltype(w2_tag)::value;
         // Fallback path: W1W3 immediately follows router_shared (before the shared_w2
         // event join), so input-side PDL on W1W3 cleanly overlaps launch with router_shared.
         // W2 still sits after the event join and stays non-PDL when RedAsync is not active.
         auto w1w3 = [&] {
-            constexpr bool C1 = decltype(w1w3_tag)::value;
+            constexpr bool C1 = W13_FB;
             auto run_w1w3 = [&](auto pdl_tag) {
                 constexpr bool PDL = decltype(pdl_tag)::value;
                 auto kernel = rt_moe_decode_w1w3_lpt_kernel<F16, PDL, DMR, C1>;
@@ -4093,7 +4144,7 @@ inline bool launch_decode_moe_lpt_ordered(
             else         run_w1w3(std::false_type{});
         };
         auto w2 = [&] {
-            constexpr bool C1 = decltype(w2_tag)::value;
+            constexpr bool C1 = W2_FB;
             static const bool c_w2 = (
                 cudaFuncSetAttribute(
                     rt_moe_decode_w2_lpt_kernel<KD, F16, M32, INP, DMR, C1>,
@@ -4108,8 +4159,8 @@ inline bool launch_decode_moe_lpt_ordered(
         };
         auto launch_fused = [&](auto pdl_tag) {
             constexpr bool PDL = decltype(pdl_tag)::value;
-            constexpr bool W13 = decltype(w1w3_tag)::value;
-            constexpr bool W2 = decltype(w2_tag)::value;
+            constexpr bool W13 = W13_FB;
+            constexpr bool W2 = W2_FB;
             auto kernel = rt_moe_decode_lpt_fused_kernel<KD, F16, M32, PDL, INP, DMR, W13, W2>;
             static const bool configured = (
                 cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -4139,7 +4190,7 @@ inline bool launch_decode_moe_lpt_ordered(
             dispatch_compact_lpt<decltype(k_tag)::value, decltype(dmr_tag)::value>(
                 M, H, c1_opts, [&](auto w13, auto w2) {
                     dispatch(k_tag, off, off, off, dmr_tag, w13, w2);
-                });
+                }, is_wh2w && ds41::comm::ring_wormhole_2wave_tail_1hop(static_cast<uint32_t>(dmr_sink.w0_cols)));
         } else if (mode == 1) dispatch(k_tag, off, off, on,  dmr_tag, off, off);
         else if (mode == 2)   dispatch(k_tag, on,  on,  off, dmr_tag, off, off);
         else if (mode == 3)   dispatch(k_tag, on,  on,  on,  dmr_tag, off, off);

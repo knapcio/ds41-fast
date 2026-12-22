@@ -272,16 +272,48 @@ void test_env_and_geometry() {
         CHECK(w0_both == exp_both, "w0_cols sym+asym");
     }
 
+    // DS41_C1_RDMA_STRIPE: off unless asked for, rows 4..8 only, wins over the 4096 split there.
+    using ds41::wormhole::c1_rdma_stripe_from_str;
+    CHECK(!c1_rdma_stripe_from_str(nullptr) && !c1_rdma_stripe_from_str("") && !c1_rdma_stripe_from_str("0"),
+          "stripe default off");
+    CHECK(c1_rdma_stripe_from_str("1") && c1_rdma_stripe_from_str("on") && !c1_rdma_stripe_from_str("2"),
+          "stripe parser");
+    for (int m = 0; m <= 96; ++m) {
+        for (int asym = 0; asym <= 1; ++asym) {
+            const int without = lpt_wormhole_w0_cols(m, true, asym != 0);
+            CHECK(lpt_wormhole_w0_cols(m, true, asym != 0, false) == without, "stripe off changes nothing");
+            CHECK(lpt_wormhole_w0_cols(m, true, asym != 0, true) == ((m >= 4 && m <= 8) ? 3840 : without),
+                  "stripe rows");
+        }
+    }
+    CHECK(ds41::wormhole::c1_rdma_stripe_startup_tag(false) == 0ULL &&
+          ds41::wormhole::c1_rdma_stripe_startup_tag(true) != 0ULL, "stripe startup tag");
+
     // 3. 2-Wave metadata pack/unpack + TX layout bijection & 16B alignment
     CHECK(ring_wormhole_2wave_valid_w0_cols(2560u), "2560 valid");
     CHECK(ring_wormhole_2wave_valid_w0_cols(4096u), "4096 valid");
+    CHECK(ring_wormhole_2wave_valid_w0_cols(3840u), "3840 valid");
+    CHECK(ring_wormhole_2wave_tail_1hop(3840u) && !ring_wormhole_2wave_tail_1hop(2560u) &&
+          !ring_wormhole_2wave_tail_1hop(4096u), "only 3840 has a one-hop tail");
+    for (size_t M : {size_t{4}, size_t{8}, size_t{32}}) {
+        for (uint32_t w0 : {2560u, 4096u}) {
+            // The two older splits keep their exact bound: M * 1280 FP32 above the midpoint.
+            const size_t need = M * 1280u * 4u;
+            CHECK(ring_wormhole_2wave_rx_fits(2u * need, M, w0), "quarter split fits");
+            CHECK(!ring_wormhole_2wave_rx_fits(2u * need - 256u, M, w0), "quarter split bound");
+        }
+        const size_t need = M * (960u + 1280u) * 4u;
+        CHECK(ring_wormhole_2wave_rx_fits(2u * need, M, 3840u), "stripe fits");
+        CHECK(!ring_wormhole_2wave_rx_fits(2u * need - 256u, M, 3840u), "stripe bound");
+        CHECK((ring_wormhole_2wave_w1_f32_rx_offset(2u * need, M, 3840u) & 127u) == 0u, "tail is line aligned");
+    }
     CHECK(!ring_wormhole_2wave_valid_w0_cols(0u), "0 invalid");
     CHECK(!ring_wormhole_2wave_valid_w0_cols(5120u), "5120 invalid");
     CHECK(!ring_wormhole_2wave_valid_w0_cols(1280u), "1280 invalid");
     CHECK(!ring_wormhole_2wave_valid_w0_cols(2500u), "2500 invalid");
 
-    for (uint32_t w0 : {2560u, 4096u}) {
-        for (int M : {4, 6, 7, 8, 9, 12, 16, 24, 32}) {
+    for (uint32_t w0 : {2560u, 3840u, 4096u}) {
+        for (int M : {4, 5, 6, 7, 8, 9, 12, 16, 24, 32}) {
             const uint64_t meta = ring_wormhole_2wave_pack_meta(static_cast<uint32_t>(M), w0);
             CHECK(ring_wormhole_2wave_unpack_M(meta) == static_cast<uint32_t>(M), "unpack M");
             CHECK(ring_wormhole_2wave_unpack_w0_cols(meta) == w0, "unpack w0_cols");
@@ -314,6 +346,25 @@ void test_env_and_geometry() {
                 }
             }
         }
+    }
+}
+
+// Wave-major W2 order of the stripe: every tile once, wave 0 first, and inside a wave the experts
+// in LPT order (the RedAsync W2 waits per expert, so that order is what keeps it from stalling).
+void test_stripe_task_order() {
+    for (int n_act : {1, 6, 17, 28, 48}) {
+        std::vector<int> seen(static_cast<size_t>(n_act) * 80u, 0);
+        int last_wave = 0, last_expert = 0;
+        for (int task = 0; task < n_act * 80; ++task) {
+            const auto t = lpt_w2_task(task, n_act, 80, 3840 / 64);
+            CHECK(t.wave == (t.nt >= 60 ? 1 : 0) && t.wave_tiles == (t.wave ? 20 : 60), "stripe wave of tile");
+            CHECK(t.wave >= last_wave, "wave 0 first");
+            if (t.wave != last_wave) last_expert = 0;
+            CHECK(t.expert_index >= last_expert, "experts ascend inside a wave");
+            last_wave = t.wave; last_expert = t.expert_index;
+            ++seen[static_cast<size_t>(t.expert_index) * 80u + static_cast<size_t>(t.nt)];
+        }
+        for (int c : seen) CHECK(c == 1, "each tile once");
     }
 }
 
@@ -401,6 +452,19 @@ void run_wire_2wave_step(
             host_in[r][i] = dist(rng);
         }
     }
+    const bool hop_tail = ring_wormhole_2wave_tail_1hop(w0_cols);
+    if (hop_tail) {
+        // Sums that depend on the order of addition, and BF16 rounding ties, in both waves.
+        static constexpr float kOrder[][4] = {
+            {1.0e8f, 1.0f, -1.0e8f, 1.0f}, {1.0f, 1.0e8f, 1.0f, -1.0e8f}, {16777216.0f, 1.0f, 1.0f, 1.0f},
+            {1.0f, 0.00390625f, 0.0f, 0.0f}, {1.0f, 0.01171875f, 0.0f, 0.0f}, {-0.0f, -0.0f, -0.0f, -0.0f},
+            {1.0e-40f, 1.0e-41f, 0.0f, 0.0f},
+        };
+        for (size_t i = 0; i < total_elems; i += 3) {
+            const auto& o = kOrder[(i / 3) % (sizeof(kOrder) / sizeof(kOrder[0]))];
+            for (int r = 0; r < 4; ++r) host_in[r][i] = o[r];
+        }
+    }
 
     // Canonical 0-ULP reference: ((r0 + r1) + (r2 + r3)) -> RNE BF16
     std::vector<uint16_t> ref_bf16(total_elems);
@@ -471,6 +535,21 @@ void run_wire_2wave_step(
                     const size_t ag_bytes = subq_elems * sizeof(uint16_t);
                     const bool r2_dual = rsbal_on && (ag_bytes >= rsbal_min);
                     const uint32_t flag_w = static_cast<uint32_t>(w);
+                    if (hop_tail && w == 1) {
+                        const bool dual = rsbal_on &&
+                            (ring_wormhole_2wave_w1_f32_rx_bytes(static_cast<size_t>(M), w0_cols) >= rsbal_min);
+                        for (uint32_t p = 0; p < kGpuDirectRingPeers; ++p) {
+                            for (int rail = 0; rail <= (dual ? 1 : 0); ++rail) {
+                                while (ring_host_load_acquire(&slot->peer_wave_rx_flag[p][1][rail].seq) < seq) {
+                                    CHECK(ring_host_load_acquire_u32(&ctrl->fault) == 0u, "proxy fault waiting tail");
+                                    std::this_thread::yield();
+                                }
+                            }
+                        }
+                        CHECK(ring_host_load_acquire(&slot->local_wave_aux_ready_seq[1].seq) < seq,
+                              "the one-hop tail has no Grace sum");
+                        continue;
+                    }
                     while (ring_host_load_acquire(&slot->local_wave_aux_ready_seq[flag_w].seq) < seq) {
                         CHECK(ring_host_load_acquire_u32(&ctrl->fault) == 0u, "proxy fault waiting aux");
                         std::this_thread::yield();
@@ -511,8 +590,27 @@ void run_wire_2wave_step(
             const size_t wave_subq_cols[2] = {w0_cols / 4u, (static_cast<uint32_t>(H) - w0_cols) / 4u};
             (void)w1_subq;
 
+            // Same formula as `ds41_ring_stripe_tail_ptrs` + `ds41_ring_sum4_f32x8_to_bf16`.
+            const float* tail[4]{};
+            if (hop_tail) {
+                const size_t off = ring_wormhole_2wave_w1_f32_rx_offset(
+                    slot->rx_capacity_bytes, static_cast<size_t>(M), w0_cols);
+                tail[r] = tx_f32 + static_cast<size_t>(M) * w0_cols;
+                for (int p = 0; p < static_cast<int>(kGpuDirectRingPeers); ++p) {
+                    tail[ring_peer_rank(r, p)] = reinterpret_cast<const float*>(slot->rx_buf[p] + off);
+                }
+            }
+            for (int tok = 0; hop_tail && tok < M; ++tok) {
+                for (int col = static_cast<int>(w0_cols); col < H; ++col) {
+                    const size_t i = ring_wormhole_2wave_tx_index(M, tok, col, static_cast<int>(w0_cols)) -
+                                     static_cast<size_t>(M) * w0_cols;
+                    const uint16_t got = host_f32_to_bf16_rne((tail[0][i] + tail[1][i]) + (tail[2][i] + tail[3][i]));
+                    CHECK(got == ref_bf16[static_cast<size_t>(tok) * H + static_cast<size_t>(col)], "striped tail 0 ULP");
+                }
+            }
+
             for (int tok = 0; tok < M; ++tok) {
-                for (int col = 0; col < H; ++col) {
+                for (int col = 0; col < (hop_tail ? static_cast<int>(w0_cols) : H); ++col) {
                     const int w = (col < static_cast<int>(w0_cols)) ? 0 : 1;
                     const int col_in_wave = (w == 0) ? col : (col - static_cast<int>(w0_cols));
                     const int sc = static_cast<int>(wave_subq_cols[w]);
@@ -565,6 +663,22 @@ void test_wire_2wave_protocol() {
         }
     }
 
+    // A2. Striped 3840+1280, every row count, both arrival orders, one and two rails in the tail
+    //     (20 KiB at 4 rows, 25..40 KiB above), mixed with the other two splits on the same slots.
+    {
+        FourRankHarness h;
+        CHECK(h.init(/*direct_mr=*/true, /*rx_bytes=*/512u * 1024u, /*rsbal_min_bytes=*/24576u),
+              "striped harness init");
+        uint64_t seq = h.allocs[0].control_host()->initial_seq;
+        for (int round = 0; round < 6; ++round) {
+            for (int M = 4; M <= 8; ++M) {
+                run_wire_2wave_step(h, ++seq, M, 3840u, /*out_of_order=*/(round & 1) != 0, rng);
+            }
+            run_wire_2wave_step(h, ++seq, 16, 2560u, /*out_of_order=*/false, rng);
+            run_wire_2wave_step(h, ++seq, 8, 4096u, /*out_of_order=*/true, rng);
+        }
+    }
+
     // B. Legacy fallback transport mode (non-Direct-MR path inside run_wormhole_2wave_rsag)
     {
         FourRankHarness h;
@@ -574,6 +688,7 @@ void test_wire_2wave_protocol() {
         run_wire_2wave_step(h, ++seq, 12, 2560u, /*out_of_order=*/true, rng);
         run_wire_2wave_step(h, ++seq, 6, 4096u, /*out_of_order=*/false, rng);
         run_wire_2wave_step(h, ++seq, 24, 2560u, /*out_of_order=*/false, rng);
+        for (int M = 4; M <= 8; ++M) run_wire_2wave_step(h, ++seq, M, 3840u, /*out_of_order=*/false, rng);
     }
 }
 
@@ -581,6 +696,7 @@ void test_wire_2wave_protocol() {
 
 int main() {
     test_env_and_geometry();
+    test_stripe_task_order();
     test_caps_and_startup_agreement();
     test_wire_2wave_protocol();
     std::printf(

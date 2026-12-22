@@ -1005,6 +1005,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, kv_vmm_tagged, sizeof(kv_vmm_tagged));
                 }
+                if (const uint64_t stripe_tag = ds41::wormhole::c1_rdma_stripe_startup_tag(
+                        ds41::wormhole::c1_rdma_stripe_env()); stripe_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &stripe_tag, sizeof(stripe_tag));
+                }
                 if (prefix_digest_enabled()) {
                     const uint64_t pfx_dig_tag = 0x5044475300000007ULL;
                     local_agree.binary_digest_u64 = fnv1a_update(

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Opt-in prototype `DS41_C1_RDMA_STRIPE` (default `0`):** the routed-MoE AllReduce at 4–8 rows starts sending its first 3,840 columns while W2 still computes the last 1,280. Meant to be bit-identical. Not yet run on GPUs or measured on four nodes.
+
 ## v0.12.0 — 2026-12-22
 
 High-concurrency speculation scaling (`M = 192`, `1,063 tok/s` code / `730 tok/s` prose at `C=64` with `54/54` `BINV=1` Solo==Batch parity), unified `BINV=1` prefill kernel class across `M <= 2048` (cutting `C=4` TTFT from `0.40 s → 0.33 s` and restoring `C=8` to `288 tok/s` with `0-ULP` parity), live-donor in-flight prefix sharing (`3.0×` faster simultaneous shared bursts), shortest-remaining-first prefill scheduling (`-40%` median `100K` cold TTFT), cached turns from `1,025` new tokens, `max_tokens` cap raised from `32K` to `128K`, and opt-in `0-ULP` micro-continuations.

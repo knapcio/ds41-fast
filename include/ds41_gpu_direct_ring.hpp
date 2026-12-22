@@ -122,9 +122,41 @@ inline constexpr uint32_t kRingWormholeHighMMaxM          = 96u;
 inline constexpr uint32_t kRingWormhole2WaveNumWaves      = 2u;
 inline constexpr uint32_t kRingWormhole2WaveSymW0Cols     = 2560u;
 inline constexpr uint32_t kRingWormhole2WaveAsymW0Cols    = 4096u;
+//   - Striped 3840 + 1280 (DS41_C1_RDMA_STRIPE, M = 4..8): wave 0 is RS_F32 + AG_BF16 as above
+//     (subq = 960). The last 1280 columns go to all three peers in ONE FP32 hop. Their consumer
+//     sums ((r0+r1)+(r2+r3)) and rounds once to BF16, as Grace does for wave 0. The column count
+//     alone selects the tail protocol, on the wire and in every consumer.
+inline constexpr uint32_t kRingWormhole2WaveStripeW0Cols  = 3840u;
+
+DS41_RING_HD inline constexpr bool ring_wormhole_2wave_tail_1hop(uint32_t w0_cols) noexcept {
+    return w0_cols == kRingWormhole2WaveStripeW0Cols;
+}
 
 DS41_RING_HD inline constexpr bool ring_wormhole_2wave_valid_w0_cols(uint32_t w0_cols) noexcept {
-    return (w0_cols == kRingWormhole2WaveSymW0Cols) || (w0_cols == kRingWormhole2WaveAsymW0Cols);
+    return (w0_cols == kRingWormhole2WaveSymW0Cols) || (w0_cols == kRingWormhole2WaveAsymW0Cols) ||
+           ring_wormhole_2wave_tail_1hop(w0_cols);
+}
+
+// Bytes one peer writes for wave 1 in the FP32 half of `rx_buf`: a quarter of the wave, or all
+// of it when the tail goes in one hop. It follows wave 0's Round-1 quarter.
+DS41_RING_HD inline constexpr size_t ring_wormhole_2wave_w1_f32_rx_bytes(size_t M, uint32_t w0_cols) noexcept {
+    const size_t cols = static_cast<size_t>(kRingWormholeHiddenSize - w0_cols);
+    return M * (ring_wormhole_2wave_tail_1hop(w0_cols) ? cols : (cols >> 2)) * sizeof(float);
+}
+DS41_RING_HD inline constexpr size_t ring_wormhole_2wave_w1_f32_rx_offset(
+    size_t rx_capacity_bytes, size_t M, uint32_t w0_cols
+) noexcept {
+    return ((rx_capacity_bytes / 2u) & ~static_cast<size_t>(127u)) +
+           M * static_cast<size_t>(w0_cols >> 2) * sizeof(float);
+}
+DS41_RING_HD inline constexpr bool ring_wormhole_2wave_rx_fits(
+    size_t rx_capacity_bytes, size_t M, uint32_t w0_cols
+) noexcept {
+    const size_t r1_base = (rx_capacity_bytes / 2u) & ~static_cast<size_t>(127u);
+    // Both BF16 quarters together are at most M * (H / 4) elements.
+    return (ring_wormhole_2wave_w1_f32_rx_offset(rx_capacity_bytes, M, w0_cols) +
+                ring_wormhole_2wave_w1_f32_rx_bytes(M, w0_cols) <= rx_capacity_bytes) &&
+           (M * static_cast<size_t>(kRingWormholeWaveCols) * sizeof(uint16_t) <= r1_base);
 }
 
 DS41_RING_HD inline constexpr uint32_t ring_wormhole_2wave_pack_meta(uint32_t M, uint32_t w0_cols) noexcept {
@@ -244,6 +276,7 @@ enum class GpuDirectRingOp : uint32_t {
     // Pass 17D-B: 2-Wave LPT-1K Cut-Through Wormhole RoCE (0-ULP canonical RS_F32 + AG_BF16):
     //   Supports symmetric 2560+2560 (w0_cols=2560, subq=640+640; M=9..32) and optional
     //   asymmetric 4096+1024 (w0_cols=4096, subq=1024+256; M=6..8, Wave-0 RS >= 24 KiB dual-rail).
+    //   w0_cols=3840 (M=4..8) sends wave 1 as one FP32 hop instead, see kRingWormhole2WaveStripeW0Cols.
     //   `slot.reserved0 = ring_wormhole_2wave_pack_meta(M, w0_cols)`.
     //   Retains full out-of-order proxy state machine over waves {0, 1} without altering 4-wave 1280/320.
     WORMHOLE_2WAVE_RS_F32_AG_BF16  = 12u,
@@ -767,12 +800,7 @@ DS41_RING_HD inline bool ring_slot_uses_direct_peer_flags(
             const size_t M = static_cast<size_t>(ring_wormhole_2wave_unpack_M(slot->reserved0));
             const uint32_t w0_cols = ring_wormhole_2wave_unpack_w0_cols(slot->reserved0);
             if (M == 0u || !ring_wormhole_2wave_valid_w0_cols(w0_cols)) return false;
-            const size_t r1_base = (slot->rx_capacity_bytes / 2u) & ~static_cast<size_t>(127u);
-            // Total per-peer subq across both waves is always M * (H / 4) = M * 1280 elems!
-            const size_t tot_q_f32_bytes  = M * static_cast<size_t>(kRingWormholeWaveCols) * sizeof(float);
-            const size_t tot_q_bf16_bytes = M * static_cast<size_t>(kRingWormholeWaveCols) * sizeof(uint16_t);
-            return (tot_q_f32_bytes <= (slot->rx_capacity_bytes - r1_base)) &&
-                   (tot_q_bf16_bytes <= r1_base);
+            return ring_wormhole_2wave_rx_fits(slot->rx_capacity_bytes, M, w0_cols);
         }
         case GpuDirectRingOp::RS_F32_AG_BF16_2ROUND: {
             const RingQuarterPartition qp = ring_make_quarter_partition(static_cast<size_t>(slot->elem_count));
@@ -2304,12 +2332,7 @@ __device__ __forceinline__ bool ds41_ring_slot_uses_direct_peer_flags_hbm(
             const size_t M = static_cast<size_t>(ds->slot_M[sidx]);
             const uint32_t w0_cols = ds->slot_w0_cols[sidx];
             if (M == 0u || !ring_wormhole_2wave_valid_w0_cols(w0_cols)) return false;
-            const size_t rx_cap = static_cast<size_t>(ds->rx_capacity_bytes);
-            const size_t r1_base = (rx_cap / 2u) & ~static_cast<size_t>(127u);
-            const size_t tot_q_f32_bytes  = M * static_cast<size_t>(kRingWormholeWaveCols) * sizeof(float);
-            const size_t tot_q_bf16_bytes = M * static_cast<size_t>(kRingWormholeWaveCols) * sizeof(uint16_t);
-            return (tot_q_f32_bytes <= (rx_cap - r1_base)) &&
-                   (tot_q_bf16_bytes <= r1_base);
+            return ring_wormhole_2wave_rx_fits(static_cast<size_t>(ds->rx_capacity_bytes), M, w0_cols);
         }
         case GpuDirectRingOp::RS_F32_AG_BF16_2ROUND: {
             const RingQuarterPartition qp = ring_make_quarter_partition(static_cast<size_t>(elem_count));
@@ -3929,6 +3952,79 @@ __device__ __forceinline__ void ds41_ring_reduce4_f32_body(
     ds41_ring_reduce4_f32_ptrs_body(
         slot->dev_tx_buf, slot->dev_rx_buf[0], slot->dev_rx_buf[1], slot->dev_rx_buf[2],
         self_rank, out_f32, out_bf16, elem_count);
+}
+
+// Striped AllReduce (3840 + 1280 columns): rank-ordered FP32 copies of the one-hop tail, each
+// indexed by `ring_wormhole_2wave_tx_index(...) - M * w0_cols`. Valid after the two-wave wait.
+__device__ __forceinline__ bool ds41_ring_stripe_tail_ptrs(
+    const GpuDirectRingControl* __restrict__ ctrl,
+    const GpuRingDevState* __restrict__ ds,
+    uint64_t seq_lag,
+    int M,
+    const float*& t0,
+    const float*& t1,
+    const float*& t2,
+    const float*& t3
+) {
+    int self_rank = 0;
+    size_t rx_cap = 0u;
+    const uint8_t *tx = nullptr, *rx0 = nullptr, *rx1 = nullptr, *rx2 = nullptr;
+    if (ds) {
+        if (ds->fault_cached != 0u) return false;
+        const uint32_t sidx = ring_slot_index(ds->gpu_seq_counter - seq_lag, ds->initial_seq);
+        self_rank = static_cast<int>(ds->self_rank);
+        rx_cap = static_cast<size_t>(ds->rx_capacity_bytes);
+        tx  = ds->tx_buf[sidx];
+        rx0 = ds->rx_buf[sidx][0];
+        rx1 = ds->rx_buf[sidx][1];
+        rx2 = ds->rx_buf[sidx][2];
+    } else {
+        if (!ctrl || *reinterpret_cast<const volatile uint32_t*>(&ctrl->fault) != 0u) return false;
+        const uint64_t seq = (*reinterpret_cast<const volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
+        const GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
+        self_rank = static_cast<int>(ctrl->self_rank);
+        rx_cap = slot->rx_capacity_bytes;
+        tx  = slot->dev_tx_buf;
+        rx0 = slot->dev_rx_buf[0];
+        rx1 = slot->dev_rx_buf[1];
+        rx2 = slot->dev_rx_buf[2];
+    }
+    const size_t m      = static_cast<size_t>(M);
+    const size_t rx_off = ring_wormhole_2wave_w1_f32_rx_offset(rx_cap, m, kRingWormhole2WaveStripeW0Cols);
+    const float* own = reinterpret_cast<const float*>(tx) + m * kRingWormhole2WaveStripeW0Cols;
+    const float* p0  = reinterpret_cast<const float*>(rx0 + rx_off);
+    const float* p1  = reinterpret_cast<const float*>(rx1 + rx_off);
+    const float* p2  = reinterpret_cast<const float*>(rx2 + rx_off);
+    // peer_rank = self_rank ^ (peer_idx + 1)
+    if (self_rank == 0)      { t0 = own; t1 = p0;  t2 = p1;  t3 = p2; }
+    else if (self_rank == 1) { t0 = p0;  t1 = own; t2 = p2;  t3 = p1; }
+    else if (self_rank == 2) { t0 = p1;  t1 = p2;  t2 = own; t3 = p0; }
+    else                     { t0 = p2;  t1 = p1;  t2 = p0;  t3 = own; }
+    return true;
+}
+
+// Canonical ((r0 + r1) + (r2 + r3)) of 8 consecutive FP32, one RNE to BF16. The same
+// arithmetic as Grace's reduce_rsag for wave 0.
+__device__ __forceinline__ uint4 ds41_ring_sum4_f32x8_to_bf16(
+    const float* r0, const float* r1, const float* r2, const float* r3
+) {
+    uint32_t w[4];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const float4 a = __ldcv(reinterpret_cast<const float4*>(r0) + h);
+        const float4 b = __ldcv(reinterpret_cast<const float4*>(r1) + h);
+        const float4 c = __ldcv(reinterpret_cast<const float4*>(r2) + h);
+        const float4 d = __ldcv(reinterpret_cast<const float4*>(r3) + h);
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(
+            __fadd_rn(__fadd_rn(a.x, b.x), __fadd_rn(c.x, d.x)),
+            __fadd_rn(__fadd_rn(a.y, b.y), __fadd_rn(c.y, d.y)));
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(
+            __fadd_rn(__fadd_rn(a.z, b.z), __fadd_rn(c.z, d.z)),
+            __fadd_rn(__fadd_rn(a.w, b.w), __fadd_rn(c.w, d.w)));
+        w[2 * h]     = *reinterpret_cast<const uint32_t*>(&lo);
+        w[2 * h + 1] = *reinterpret_cast<const uint32_t*>(&hi);
+    }
+    return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
 // Pass 9B/11A/11C: Post-wait vectorized 128-bit `float4` 4-way FP32 AllReduce kernel (ZERO polling!).
