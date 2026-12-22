@@ -222,7 +222,7 @@ $(BUILD)/test_p16b_w2_host: tests/test_p16b_w2_host.cpp include/ds41_prefill_w2_
 $(BUILD)/test_p15s_wave1_clairvoyant_host: tests/test_p15s_wave1_clairvoyant_host.cpp include/ds41_gumbel_top8_switch.hpp include/ds41_top16_bayes_weights.hpp include/ds41_spec_fork_exact.hpp include/ds41_spec.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p15s_wave1_clairvoyant_host.cpp -o $@
 
-$(BUILD)/test_p16f_lpt_moe_host: tests/test_p16f_lpt_moe_host.cpp include/ds41_decode_moe_lpt.cuh include/ds41_config.h include/ds41_pack.h | $(BUILD)
+$(BUILD)/test_p16f_lpt_moe_host: tests/test_p16f_lpt_moe_host.cpp include/ds41_decode_moe_lpt.cuh include/ds41_decode_m32_fast.hpp include/ds41_config.h include/ds41_pack.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p16f_lpt_moe_host.cpp -o $@
 
 $(BUILD)/test_p16e_indexer_host: tests/test_p16e_indexer_host.cpp include/ds41_csa2_prefill_prune.cuh include/ds41_csa2_cert_tracker.hpp include/ds41_gpu_direct_ring.hpp include/ds41_config.h | $(BUILD)
