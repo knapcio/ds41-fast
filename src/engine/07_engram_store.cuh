@@ -560,11 +560,13 @@ public:
 
     // Same geometry as the runtime's Mode 4 candidate. The runtime checks
     // resident scratch and agrees across ranks before it starts Engram RoCE.
-    static int prefetch_split(int tokens, bool block_pp = false) {
+    // `world` has no default: three ranks cut the chunk at other rows than four.
+    static int prefetch_split(int tokens, bool block_pp, int world) {
         const char* a2a = std::getenv("DS41_SP_WO_A2A");
         if (block_pp || tokens < parse_sp_min_m() || (a2a && *a2a && std::atoi(a2a) == 0)) return 0;
         auto cfg = ds41::pingpong::PingPongConfig::from_env();
         cfg.total_tokens = tokens;
+        cfg.world_size = world;
         const auto plan = ds41::pingpong::select_pingpong_mode(cfg);
         return plan.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch && plan.split.valid
             ? plan.split.a_tokens : 0;

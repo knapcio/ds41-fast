@@ -189,6 +189,104 @@ bool ring3_host_gather_disjoint_u16(
     return true;
 }
 
+// Sequence-parallel prefill over the host links, for runs without the GPU ring.
+//
+// `Mem` moves bytes between the caller's memory (GPU or host) and host buffers. Copies may be queued;
+// sync() returns after all of them are done. The three functions return false if one of them fails.
+//   bool to_wire(void* wire, const void* src, size_t n);
+//   bool from_wire(void* dst, const void* wire, size_t n);
+//   bool sync();
+// Every rank passes the same sizes. Each chunk is one round on both cables with its own sequence number.
+//
+// stage(off, n) fills both send buffers, take(off, n) reads both receive buffers.
+template <typename LinkT, typename Mem, typename StageFn, typename TakeFn>
+bool ring3_chunked_exchange(
+    LinkT& next, LinkT& prev, size_t bytes, size_t max_chunk_bytes, uint32_t seq, Mem& mem, StageFn&& stage, TakeFn&& take
+) {
+    // 16-byte chunks: a chunk border never splits a float4.
+    const size_t cap = std::min(max_chunk_bytes, std::min<size_t>(next.direct_wire_capacity_bytes(),
+                                                                  prev.direct_wire_capacity_bytes())) & ~size_t(15);
+    if (cap == 0u) return false;
+    for (size_t off = 0u; off < bytes; off += cap, ++seq) {
+        const size_t n = std::min(cap, bytes - off);
+        if (!stage(off, n) || !mem.sync() || !ring3_exchange_both(next, prev, n, seq) || !take(off, n) || !mem.sync()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// out[r * bytes] = rank r's `mine`, on every rank. `mine` may already be this rank's slice of `out`.
+template <typename LinkT, typename Mem>
+bool ring3_chunked_allgather(
+    int rank, LinkT& next, LinkT& prev, const uint8_t* mine, uint8_t* out, size_t bytes, size_t max_chunk_bytes,
+    uint32_t seq, Mem& mem
+) {
+    uint8_t* const self   = out + static_cast<size_t>(rank) * bytes;
+    uint8_t* const from_n = out + static_cast<size_t>((rank + 1) % 3) * bytes;
+    uint8_t* const from_p = out + static_cast<size_t>((rank + 2) % 3) * bytes;
+    if (mine != self && !mem.from_wire(self, mine, bytes)) return false;
+    return ring3_chunked_exchange(
+        next, prev, bytes, max_chunk_bytes, seq, mem,
+        [&](size_t off, size_t n) {
+            return mem.to_wire(next.direct_wire_send_ptr(), mine + off, n) &&
+                   mem.to_wire(prev.direct_wire_send_ptr(), mine + off, n);
+        },
+        [&](size_t off, size_t n) {
+            return mem.from_wire(from_n + off, next.direct_wire_recv_ptr(), n) &&
+                   mem.from_wire(from_p + off, prev.direct_wire_recv_ptr(), n);
+        });
+}
+
+// out[src * bytes] = slice `rank` of rank src's `in`, for the two peers. The caller keeps its own slice.
+// `in` and `out` do not overlap.
+template <typename LinkT, typename Mem>
+bool ring3_chunked_alltoall(
+    int rank, LinkT& next, LinkT& prev, const uint8_t* in, uint8_t* out, size_t bytes, size_t max_chunk_bytes,
+    uint32_t seq, Mem& mem
+) {
+    const size_t n_off = static_cast<size_t>((rank + 1) % 3) * bytes, p_off = static_cast<size_t>((rank + 2) % 3) * bytes;
+    return ring3_chunked_exchange(
+        next, prev, bytes, max_chunk_bytes, seq, mem,
+        [&](size_t off, size_t n) {
+            return mem.to_wire(next.direct_wire_send_ptr(), in + n_off + off, n) &&
+                   mem.to_wire(prev.direct_wire_send_ptr(), in + p_off + off, n);
+        },
+        [&](size_t off, size_t n) {
+            return mem.from_wire(out + n_off + off, next.direct_wire_recv_ptr(), n) &&
+                   mem.from_wire(out + p_off + off, prev.direct_wire_recv_ptr(), n);
+        });
+}
+
+// out[i] = reduce(x0[i], x1[i], x2[i]), where x_r is slice `rank` (of `elems`) of rank r's `in`.
+// `h_own` and `h_out` are host buffers of one chunk (at most `elems`). reduce(x0, x1, x2, h_out, n) forms the
+// canonical (x0 + x1) + x2 and writes n values of type OutT.
+template <typename OutT, typename LinkT, typename Mem, typename ReduceFn>
+bool ring3_chunked_reducescatter(
+    int rank, LinkT& next, LinkT& prev, const float* in, OutT* out, size_t elems, size_t max_chunk_bytes, uint32_t seq,
+    Mem& mem, float* h_own, OutT* h_out, ReduceFn&& reduce
+) {
+    const float* const own  = in + static_cast<size_t>(rank) * elems;
+    const float* const to_n = in + static_cast<size_t>((rank + 1) % 3) * elems;
+    const float* const to_p = in + static_cast<size_t>((rank + 2) % 3) * elems;
+    return ring3_chunked_exchange(
+        next, prev, elems * sizeof(float), max_chunk_bytes, seq, mem,
+        [&](size_t off, size_t n) {
+            const size_t i = off / sizeof(float);
+            return mem.to_wire(next.direct_wire_send_ptr(), to_n + i, n) &&
+                   mem.to_wire(prev.direct_wire_send_ptr(), to_p + i, n) && mem.to_wire(h_own, own + i, n);
+        },
+        [&](size_t off, size_t n) {
+            const float* x[3]{};
+            x[rank]           = h_own;
+            x[(rank + 1) % 3] = reinterpret_cast<const float*>(next.direct_wire_recv_ptr());
+            x[(rank + 2) % 3] = reinterpret_cast<const float*>(prev.direct_wire_recv_ptr());
+            const size_t cnt = n / sizeof(float);
+            reduce(x[0], x[1], x[2], h_out, cnt);
+            return mem.from_wire(out + off / sizeof(float), h_out, cnt * sizeof(OutT));
+        });
+}
+
 // Best (score, then lowest token_id) candidate per row over the three ranks.
 template <typename LinkT, typename CandidateT>
 bool ring3_host_argmax(LinkT& next, LinkT& prev, CandidateT* cands, int rows, uint32_t seq) {

@@ -241,8 +241,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         M <= kDecodeGraphMaxM && layer_id >= 0 && layer_id < kNumLayers
         ? reinterpret_cast<int32_t*>(d_tetris_eids_ + ds41::moe_tetris::kTetrisBufElems) + layer_id
         : d_num_active_;
-    const int M_sp_stride = sp_active ? ((M + 3) / 4) : M;
-    const int M_pad       = sp_active ? (M_sp_stride * 4) : M;
+    const int M_sp_stride = sp_active ? sp_stride(M) : M;
+    const int M_pad       = sp_active ? sp_pad(M) : M;
     const int M_sp        = sp_active
         ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R)
                       : std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)))
@@ -863,7 +863,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const size_t q_local_cap =
                 static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
             const bool sp_packed_moe_ag_ok =
-                sp_active && (H == kHiddenSize) && (kTopK == 6) && (4u * moe_q_bytes <= q_local_cap);
+                sp_active && (H == kHiddenSize) && (kTopK == 6) &&
+                (static_cast<size_t>(sp_ranks()) * moe_q_bytes <= q_local_cap);
             uint8_t* const sp_packed_all = sp_packed_moe_ag_ok ? reinterpret_cast<uint8_t*>(d_q_local_) : nullptr;
             uint8_t* const sp_packed_q   = sp_packed_moe_ag_ok ? (sp_packed_all + static_cast<size_t>(R) * moe_q_bytes) : nullptr;
             const bool use_direct_ag_tail = sp_packed_moe_ag_ok && direct_moe_ag_ready;

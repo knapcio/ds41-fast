@@ -696,7 +696,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (test_poison.on && !from_l20) poison_checked_buffers(/*latents_only=*/false);
 #endif
     const bool cqsp64_might_run =
-        (weights_->world_size() == 4) && enc_cqsp64_enabled_ && env_enc_cqsp64() &&
+        sp_world_ok() && enc_cqsp64_enabled_ && env_enc_cqsp64() &&
         (cfg_.start_layer < kNumEncoderLayers);
     const bool use_inline_win_prev =
         contiguous_single_slot && !kv_pool_.has_active_fork() && is_prefill_for_win &&
@@ -851,7 +851,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             const char* sp_e = std::getenv("DS41_SP_PREFILL");
             const bool sp_on = (!sp_e || sp_e[0] == '\0' || std::atoi(sp_e) != 0);
             // Pre-arm only when hardware L2 pinning will actually be used (M >= 16384 or SP banded overlap!)
-            if (M >= 16384 || (weights_->world_size() == kWorldSize && sp_on)) {
+            if (M >= 16384 || (sp_world_ok() && sp_on)) {
                 want_pin = p15q_pin;
             }
         }
@@ -1812,7 +1812,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (!e || e[0] == '\0') return true;
         return std::atoi(e) != 0;
     }();
-    const bool ced_cyclic4_env = ds41::cyclic4_ced::env_ced_cyclic4_sp();
+    const bool ced_cyclic4_env = ced_cyclic4_on();
     const bool single_slot_contig = (M == 1) || contiguous_single_slot;
     const bool ced_active =
         ced_env_on &&
@@ -1829,7 +1829,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     const int ced_prefill_floor = (env_batch_invariant_exact() > 0) ? 1024 : 128;
     const bool ced_force_prefill = ced_active && ced_exact_trim && (M > ced_prefill_floor || force_prefill_class);
 
-    // Pass 6B/7A/14D: Sequence-Parallel Residual Prefill (DS41_SP_PREFILL=1 default for W=4, M >= DS41_SP_MIN_M [default 640]!)
+    // Pass 6B/7A/14D: Sequence-Parallel Residual Prefill (DS41_SP_PREFILL=1 default, M >= DS41_SP_MIN_M [default 640]!)
     const bool sp_env_on = []() noexcept -> bool {
         const char* e = std::getenv("DS41_SP_PREFILL");
         if (!e || e[0] == '\0') return true;
@@ -1845,7 +1845,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     auto sp_eligible = [&](int m_cur) noexcept -> bool {
         return sp_env_on &&
                comm_.sp_prefill_enabled &&
-               (weights_->world_size() == 4) &&
+               sp_world_ok() &&
                static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                static_cast<bool>(comm_.allgather_bytes) &&
                (m_cur >= sp_min_m);
@@ -1855,7 +1855,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     auto sp_ced_continue_eligible = [&](int m_cur) noexcept -> bool {
         return sp_env_on &&
                comm_.sp_prefill_enabled &&
-               (weights_->world_size() == 4) &&
+               sp_world_ok() &&
                static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                static_cast<bool>(comm_.allgather_bytes) &&
                (m_cur >= sp_ced_cont_min_m);
@@ -2184,7 +2184,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         last_prefill_diag_.pp_mode  = 0;
         last_prefill_diag_.ma       = M;
         last_prefill_diag_.mb       = 0;
-        last_prefill_diag_.pad_rows = ((M + 3) / 4) * 4 - M;
+        last_prefill_diag_.pad_rows = sp_pad(M) - M;
     }
 
     // Pass 22A: Perform one-time lazy CQSP-64 encoder weight gather BEFORE arming background
@@ -2591,12 +2591,13 @@ bool Ds41Tp4Runtime::forward_tokens(
     auto exit_sp_gather_h4 = [&](int m_cur, int drop_rows = 0) -> bool {
         if (!sp_active) return true;
         const int R = weights_->rank();
-        const int m_sp_stride = (m_cur + 3) / 4;
+        const int W = sp_ranks();
+        const int m_sp_stride = sp_stride(m_cur);
         if (drop_rows > 0 && drop_rows < m_cur) {
             // Pass 14D: Surviving-row CED AllGather — skip gathering dead rows `< drop_rows`!
             SpCedRange4 surv{};
             int max_surv = 0;
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < W; ++r) {
                 const int lo = std::min(m_cur, std::max(drop_rows, r * m_sp_stride));
                 const int hi = std::min(m_cur, (r + 1) * m_sp_stride);
                 surv.lo[r]  = lo;
@@ -2610,7 +2611,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             const size_t h4_b_cap =
                 static_cast<size_t>(cfg_.max_batch_tokens) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16);
             const size_t q_bytes = static_cast<size_t>(max_surv) * kSpH4PackRowBytes;
-            if (max_surv < m_sp_stride && (4u * q_bytes <= h4_b_cap)) {
+            if (max_surv < m_sp_stride && (static_cast<size_t>(W) * q_bytes <= h4_b_cap)) {
                 uint8_t* packed_all = reinterpret_cast<uint8_t*>(d_h4_b_);
                 uint8_t* packed_q   = packed_all + static_cast<size_t>(R) * q_bytes;
                 SpCedRange4 self_only{};
@@ -2619,7 +2620,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 if (surv.cnt[R] > 0) {
                     const unsigned int pb = static_cast<unsigned int>(
                         std::min<size_t>(96u, (static_cast<size_t>(surv.cnt[R]) * kSpH4PackRowU4 + 255u) / 256u));
-                    rt_sp_ced_pack_h4_ranges_kernel<<<dim3(pb, 4), 256, 0, stream_>>>(
+                    rt_sp_ced_pack_h4_ranges_kernel<<<dim3(pb, W), 256, 0, stream_>>>(
                         d_h4_a_, d_pre_mix_a_, packed_all, self_only, max_surv);
                 }
                 if (!run_sp_allgather_bytes(packed_q, packed_all, q_bytes, stream_, err_out)) {
@@ -2627,7 +2628,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 }
                 const unsigned int ub = static_cast<unsigned int>(
                     std::min<size_t>(96u, (static_cast<size_t>(max_surv) * kSpH4PackRowU4 + 255u) / 256u));
-                rt_sp_ced_unpack_h4_ranges_kernel<<<dim3(ub, 4), 256, 0, stream_>>>(
+                rt_sp_ced_unpack_h4_ranges_kernel<<<dim3(ub, W), 256, 0, stream_>>>(
                     packed_all, d_h4_a_, d_pre_mix_a_, surv, max_surv, /*dst_row_base=*/0, /*skip_src=*/R);
                 sp_active = false;
                 return true;
@@ -2854,14 +2855,15 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
         if (want_next_sp && static_cast<bool>(comm_.alltoall_bytes) && keep_m > 0) {
             const int R = weights_->rank();
-            const int old_stride = (cur_m_before + 3) / 4;
-            const int new_stride = (keep_m + 3) / 4;
+            const int W = sp_ranks();
+            const int old_stride = sp_stride(cur_m_before);
+            const int new_stride = sp_stride(keep_m);
             SpCedRange4 send_r{}, recv_r{};
             int pair_cap = 0;
-            for (int src = 0; src < 4; ++src) {
+            for (int src = 0; src < W; ++src) {
                 const int s_lo = src * old_stride;
                 const int s_hi = std::min(cur_m_before, (src + 1) * old_stride);
-                for (int dst = 0; dst < 4; ++dst) {
+                for (int dst = 0; dst < W; ++dst) {
                     const int d_lo = drop_rows + dst * new_stride;
                     const int d_hi = std::min(cur_m_before, drop_rows + (dst + 1) * new_stride);
                     const int lo   = std::max(s_lo, d_lo);
@@ -2875,12 +2877,12 @@ bool Ds41Tp4Runtime::forward_tokens(
             const size_t buf_cap =
                 static_cast<size_t>(cfg_.max_batch_tokens) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16);
             const size_t q_bytes = static_cast<size_t>(pair_cap) * kSpH4PackRowBytes;
-            if (pair_cap > 0 && pair_cap < old_stride && (4u * q_bytes <= buf_cap)) {
+            if (pair_cap > 0 && pair_cap < old_stride && (static_cast<size_t>(W) * q_bytes <= buf_cap)) {
                 uint8_t* a2a_tx = reinterpret_cast<uint8_t*>(d_h4_b_);
                 uint8_t* a2a_rx = reinterpret_cast<uint8_t*>(ced_view.base_h4_a);
                 const unsigned int pb = static_cast<unsigned int>(
                     std::min<size_t>(96u, (static_cast<size_t>(pair_cap) * kSpH4PackRowU4 + 255u) / 256u));
-                rt_sp_ced_pack_h4_ranges_kernel<<<dim3(pb, 4), 256, 0, stream_>>>(
+                rt_sp_ced_pack_h4_ranges_kernel<<<dim3(pb, W), 256, 0, stream_>>>(
                     d_h4_a_, d_pre_mix_a_, a2a_tx, send_r, pair_cap);
                 if (!run_sp_alltoall_bytes(a2a_tx, a2a_rx, q_bytes, stream_, err_out)) {
                     return false;
@@ -2888,7 +2890,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 const int new_m_sp = std::max(0, std::min(new_stride, keep_m - R * new_stride));
                 const int dst_row_base = drop_rows + R * new_stride;
                 if (new_m_sp > 0) {
-                    rt_sp_ced_unpack_h4_ranges_kernel<<<dim3(pb, 4), 256, 0, stream_>>>(
+                    rt_sp_ced_unpack_h4_ranges_kernel<<<dim3(pb, W), 256, 0, stream_>>>(
                         a2a_rx, d_h4_b_, d_pre_mix_b_, recv_r, pair_cap, dst_row_base, /*skip_src=*/-1);
                 }
                 ced_view.advance_to(new_off, M, false, stream_);
@@ -2978,11 +2980,11 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
         const int Ma = pp_sel.split.a_tokens;
         const int Mb = pp_sel.split.b_tokens;
-        const int Ma_sp_stride = (Ma + 3) / 4;
-        const int Mb_sp_stride = (Mb + 3) / 4;
+        const int Ma_sp_stride = sp_stride(Ma);
+        const int Mb_sp_stride = sp_stride(Mb);
         const int R = weights_->rank();
-        const int Ma_sp = std::max(0, std::min(Ma_sp_stride, Ma - R * Ma_sp_stride));
-        const int Mb_sp = std::max(0, std::min(Mb_sp_stride, Mb - R * Mb_sp_stride));
+        const int Ma_sp = sp_count(Ma);
+        const int Mb_sp = sp_count(Mb);
         if (pp_end_layer == 20 && cfg_.end_layer > 20 && prefill_slice_due(20)) {
             // DS41_PREFILL_SLICE: both halves are closed; only their residual shards are live.
             const size_t ro_a = static_cast<size_t>(R) * static_cast<size_t>(Ma_sp_stride);
@@ -3161,17 +3163,16 @@ bool Ds41Tp4Runtime::forward_tokens(
         // layer L-1 fused layer L's attention preamble, its outputs are live as well.
         if (!pp_will_run && L > cfg_.start_layer && sp_active && !sp_cyclic4 && ced_view.cur_off == 0 &&
             prefill_slice_due(L)) {
-            const size_t stride = static_cast<size_t>((M + 3) / 4);
-            const size_t ro = static_cast<size_t>(weights_->rank()) * stride;
-            const size_t n = static_cast<size_t>(std::max<int>(0, std::min<int>(int(stride), M - int(ro))));
+            const size_t ro = static_cast<size_t>(sp_first(M));
+            const size_t n = static_cast<size_t>(sp_count(M));
             std::vector<PrefillLiveRegion> live{
                 {d_h4_a_ + ro * kHcMult * kHiddenSize, n * kHcMult * kHiddenSize * sizeof(__nv_bfloat16), d_h4_a_, ds41::prefill_slice::kH4RowBytes},
                 {d_pre_mix_a_ + ro * kHcMult, n * kHcMult * sizeof(float), d_pre_mix_a_, kHcMult * sizeof(float)}};
             if (attn_carry.attn_input_ready || attn_carry.attn_mhc_coeff_ready || attn_carry.attn_mhc_sinkhorn_done) {
-                // The FP8 buffers hold up to 8,192 columns per decode row.
+                // The FP8 buffers hold act_row_bytes() columns per decode row.
                 live.push_back({d_x_norm_ + ro * kHiddenSize, n * kHiddenSize * sizeof(__nv_bfloat16), d_x_norm_, kHiddenSize * sizeof(__nv_bfloat16)});
-                live.push_back({d_act_fp8_ + ro * kHiddenSize, n * kHiddenSize, d_act_fp8_, 8192u});
-                live.push_back({d_act_scale_ + ro * (kHiddenSize / 32), n * (kHiddenSize / 32), d_act_scale_, 256u});
+                live.push_back({d_act_fp8_ + ro * kHiddenSize, n * kHiddenSize, d_act_fp8_, act_row_bytes()});
+                live.push_back({d_act_scale_ + ro * (kHiddenSize / 32), n * (kHiddenSize / 32), d_act_scale_, act_row_bytes() / 32u});
                 live.push_back({d_hc_mixes_ + ro * 24u, n * 24u * sizeof(float), d_hc_mixes_, 24u * sizeof(float)});
                 live.push_back({d_pre_mix_b_ + ro * kHcMult, n * kHcMult * sizeof(float), d_pre_mix_b_, kHcMult * sizeof(float)});
                 live.push_back({d_hc_post_ + ro * kHcMult, n * kHcMult * sizeof(float), d_hc_post_, kHcMult * sizeof(float)});
@@ -3196,9 +3197,9 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (glp_hc_fold_layer_active(19)) {
                 attn_carry.reset();
                 if (sp_active) {
-                    const int m_sp_stride = (cur_M + 3) / 4;
-                    const int m_sp_valid = std::max(0, std::min(m_sp_stride, cur_M - weights_->rank() * m_sp_stride));
-                    const size_t ro = static_cast<size_t>(weights_->rank()) * static_cast<size_t>(m_sp_stride);
+                    const int m_sp_stride = sp_stride(cur_M);
+                    const int m_sp_valid = sp_count(cur_M);
+                    const size_t ro = static_cast<size_t>(sp_first(cur_M));
                     if (m_sp_valid > 0) {
                         if (!check_cuda(
                                 ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
@@ -3219,9 +3220,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                 glp_pre_applied_l = true;
             }
             if (sp_active) {
-                const int m_sp_stride = (cur_M + 3) / 4;
-                const int m_sp_valid = std::max(0, std::min(m_sp_stride, cur_M - weights_->rank() * m_sp_stride));
-                const size_t ro = static_cast<size_t>(weights_->rank()) * static_cast<size_t>(m_sp_stride);
+                const int m_sp_stride = sp_stride(cur_M);
+                const int m_sp_valid = sp_count(cur_M);
+                const size_t ro = static_cast<size_t>(sp_first(cur_M));
                 if (!attn_carry.attn_input_ready && m_sp_valid > 0) {
                     const LayerWeights& lw20 = weights_->layer(20);
                     rt_mhc_pre_mix_rmsnorm_kernel<<<m_sp_valid, 256, 0, stream_>>>(
@@ -3412,9 +3413,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                         cur_M, dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize,
                         d_dspark_seed_taps_, tail_off);
                 } else if (sp_active) {
-                    const int m_sp_stride = (cur_M + 3) / 4;
-                    const int m_sp_valid = std::max(0, std::min(m_sp_stride, cur_M - weights_->rank() * m_sp_stride));
-                    const size_t ro = static_cast<size_t>(weights_->rank()) * static_cast<size_t>(m_sp_stride);
+                    const int m_sp_stride = sp_stride(cur_M);
+                    const int m_sp_valid = sp_count(cur_M);
+                    const size_t ro = static_cast<size_t>(sp_first(cur_M));
                     if (m_sp_valid > 0) {
                         rt_sp_mhc_mean_tap_local_kernel<<<dim3((kHiddenSize + 255) / 256, m_sp_valid), 256, 0, stream_>>>(
                             d_h4_a_ + ro * kHcMult * kHiddenSize,

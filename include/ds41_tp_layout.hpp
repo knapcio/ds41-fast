@@ -93,6 +93,13 @@ DS41_TP_HD constexpr Range o_mid_range(int rank, int world) noexcept {
     const Range g = group_range(rank, world);
     return {g.first * kOLoraRank, g.last * kOLoraRank};
 }
+// Columns of slice `r` when one pass over the whole `wo_b` (`total` columns) forms every rank's partial.
+// `full` is the width of slice 0. Four ranks: equal slices. Three ranks: 3072, 3072 and the last 2048.
+template <int W>
+DS41_TP_HD constexpr int wob_slice_cols(int r, int full, int total) noexcept {
+    if constexpr (W == 3) return r == 2 ? total - 2 * full : full;
+    else return full;
+}
 // Largest per-rank head count: sizes symmetric buffers and wire strides.
 DS41_TP_HD constexpr int max_heads(int world) noexcept {
     return static_cast<int>(head_range(0, world).size());
@@ -205,6 +212,19 @@ DS41_TP_HD constexpr Range sp_rows(int64_t rows, int rank, int world) noexcept {
     const int64_t hi = lo + s < rows ? lo + s : rows;
     return {lo, hi};
 }
+// Sequence-parallel prefill exists for three and four ranks.
+DS41_TP_HD constexpr bool sp_capable(int world) noexcept { return world == 3 || world == 4; }
+// World size that fixes the row strides and buffer capacities of SP prefill. World sizes 1 and
+// 2 never run it and keep the four-rank sizes.
+DS41_TP_HD constexpr int sp_layout_world(int world) noexcept { return world == 3 ? 3 : kMaxWorld; }
+// Rows of an all-gather over `rows`: every rank sends sp_stride() rows. Buffers sized from
+// `max_rows` hold any chunk up to `max_rows`, because the value never decreases with `rows`.
+DS41_TP_HD constexpr int64_t sp_pad_rows(int64_t rows, int world) noexcept {
+    return sp_stride(rows, world) * world;
+}
+// Half A of a two-half chunk must be a multiple of this. Then sp_pad_rows(A) == A, the padded
+// halves never need more rows than the padded chunk, and A splits evenly across the ranks.
+DS41_TP_HD constexpr int sp_half_align(int world) noexcept { return world == 3 ? 6 : 4; }
 
 // --- Peers -------------------------------------------------------------------
 // TP4: 1-factorization of K4, peer = rank ^ (k + 1).
@@ -314,6 +334,27 @@ static_assert(max_heads(4) == kHeadsPerRank);
 static_assert(head_range(0, 3).size() == 24 && head_range(1, 3).size() == 24 && head_range(2, 3).size() == 16);
 static_assert(attn_shard(2, 3).head_first == 48 && attn_shard(2, 3).group_first == 6 &&
               attn_shard(2, 3).o_mid_first == 6144 && attn_shard(2, 3).q_first == 24576);
+static_assert(wob_slice_cols<3>(0, 3072, kOMidDim) == o_mid_range(1, 3).size() &&
+              wob_slice_cols<3>(2, 3072, kOMidDim) == o_mid_range(2, 3).size() &&
+              wob_slice_cols<4>(3, 2048, kOMidDim) == o_mid_range(3, 4).size());
 static_assert(kMoeInterSize % 3 == 0 && (kMoeInterSize / 3) % kScaleBlock == 0);
+namespace detail {
+constexpr bool sp_rows_are_sound() noexcept {
+    for (int64_t m = 1; m <= 96; ++m) {
+        if (sp_stride(m, 4) != (m + 3) / 4 || sp_pad_rows(m, 4) != ((m + 3) / 4) * 4) return false;
+        if (sp_stride(m, 3) % 2 != 0 || sp_pad_rows(m, 3) < m || sp_pad_rows(m, 3) > m + 5) return false;
+        if (sp_pad_rows(m, 3) > sp_pad_rows(m + 1, 3)) return false;
+        for (int w = 3; w <= 4; ++w) {
+            const int64_t a = (m / (2 * sp_half_align(w))) * sp_half_align(w);
+            if (sp_pad_rows(a, w) != a || a + sp_pad_rows(m - a, w) != sp_pad_rows(m, w)) return false;
+            if (sp_stride(a, w) + sp_stride(m - a, w) != sp_stride(m, w)) return false;
+        }
+    }
+    return true;
+}
+} // namespace detail
+static_assert(detail::sp_rows_are_sound(), "SP strides: TP4 unchanged, TP3 even, halves fit the chunk");
+static_assert(sp_stride(16384, 3) == 5462 && sp_rows(16384, 2, 3).size() == 5460);
+static_assert(sp_stride(8192, 3) == 2732 && sp_rows(8192, 2, 3).size() == 2728);
 
 } // namespace ds41::tp

@@ -679,6 +679,107 @@ void test_engram_gather() {
     std::printf("[PASS] test_engram_gather\n");
 }
 
+// Sequence-parallel collectives over the host links. `Mem` queues its copies until sync(), as the GPU
+// stream does: a missing sync() shows up as wrong data.
+struct QueuedMem {
+    struct Copy {
+        void* dst;
+        const void* src;
+        size_t n;
+    };
+    std::vector<Copy> pending;
+    int syncs = 0;
+    int fail_after = -1;
+    bool to_wire(void* wire, const void* src, size_t n) {
+        pending.push_back({wire, src, n});
+        return true;
+    }
+    bool from_wire(void* dst, const void* wire, size_t n) { return to_wire(dst, wire, n); }
+    bool sync() {
+        for (const Copy& c : pending) std::memcpy(c.dst, c.src, c.n);
+        pending.clear();
+        return syncs++ != fail_after;
+    }
+};
+
+void test_sp_collectives() {
+    DirectFabric df;
+    InProcessDirect4Fabric fabric;
+    constexpr size_t kCap = 4096;
+    on_ranks([&](int r) {
+        Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
+        QueuedMem mem;
+        uint32_t seq = 1000;
+        for (size_t bytes : {size_t(4), size_t(4096), size_t(4100), size_t(33000)}) {
+            for (size_t max_chunk : {size_t(1) << 23, size_t(1000)}) { // the wire buffer or max_chunk limits the chunk
+                const size_t chunk = std::min(max_chunk, kCap) & ~size_t(15);
+                for (bool in_place : {true, false}) {
+                    std::vector<uint8_t> all(3 * bytes, 0xEE), mine(bytes);
+                    for (size_t i = 0; i < bytes; ++i) mine[i] = byte_value(1, r, 0, i);
+                    if (in_place) std::memcpy(&all[size_t(r) * bytes], mine.data(), bytes);
+                    CHECK(ring3_chunked_allgather(r, next, prev, in_place ? &all[size_t(r) * bytes] : mine.data(), all.data(),
+                                                  bytes, max_chunk, seq, mem), "allgather");
+                    seq += uint32_t((bytes + chunk - 1) / chunk);
+                    for (int s = 0; s < 3; ++s) {
+                        for (size_t i = 0; i < bytes; ++i) {
+                            CHECK(all[size_t(s) * bytes + i] == byte_value(1, s, 0, i), "allgather rank %d from %d at %zu", r, s, i);
+                        }
+                    }
+                }
+                std::vector<uint8_t> in(3 * bytes), out(3 * bytes, 0xEE);
+                for (int d = 0; d < 3; ++d) {
+                    for (size_t i = 0; i < bytes; ++i) in[size_t(d) * bytes + i] = byte_value(2, r, d, i);
+                }
+                CHECK(ring3_chunked_alltoall(r, next, prev, in.data(), out.data(), bytes, max_chunk, seq, mem), "alltoall");
+                seq += uint32_t((bytes + chunk - 1) / chunk);
+                for (int s = 0; s < 3; ++s) {
+                    for (size_t i = 0; i < bytes; ++i) {
+                        const uint8_t want = s == r ? 0xEE : byte_value(2, s, r, i); // own slice: the caller's job
+                        CHECK(out[size_t(s) * bytes + i] == want, "alltoall rank %d from %d at %zu", r, s, i);
+                    }
+                }
+                // The wire carries FP32, the output has another type.
+                const size_t n = bytes / 4;
+                std::vector<float> f(3 * n), own(n);
+                std::vector<double> res(n, -1.0), h_out(n);
+                for (size_t i = 0; i < 3 * n; ++i) f[i] = value(3, r, i);
+                CHECK(ring3_chunked_reducescatter(
+                          r, next, prev, f.data(), res.data(), n, max_chunk, seq, mem, own.data(), h_out.data(),
+                          [](const float* a, const float* b, const float* c, double* o, size_t m) {
+                              for (size_t i = 0; i < m; ++i) {
+                                  const float s01 = a[i] + b[i];
+                                  o[i] = double(s01 + c[i]);
+                              }
+                          }), "reduce-scatter");
+                seq += uint32_t((bytes + chunk - 1) / chunk);
+                for (size_t i = 0; i < n; ++i) {
+                    CHECK(bits(float(res[i])) == bits(ref_sum(3, size_t(r) * n + i)), "reduce-scatter rank %d at %zu", r, i);
+                }
+            }
+        }
+        uint8_t x[48] = {};
+        CHECK(!ring3_chunked_allgather(r, next, prev, x, x, 16, 15, seq, mem), "no room for a chunk");
+    });
+
+    on_ranks([&](int r) { // a dead peer or a failed copy fails the call
+        if (r == 1) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            fabric.abort_all();
+            return;
+        }
+        Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
+        std::vector<uint8_t> all(3 * kCap);
+        QueuedMem mem;
+        CHECK(!ring3_chunked_allgather(r, next, prev, &all[size_t(r) * kCap], all.data(), kCap, kCap, 9900, mem),
+              "peer loss reported as success");
+        QueuedMem bad;
+        bad.fail_after = 0;
+        CHECK(!ring3_chunked_allgather(r, next, prev, &all[size_t(r) * kCap], all.data(), kCap, kCap, 9910, bad),
+              "failed copy reported as success");
+    });
+    std::printf("[PASS] test_sp_collectives\n");
+}
+
 void test_fail_closed() {
     for (GpuDirectRingOp op : {GpuDirectRingOp::WORMHOLE_LOW_M_1HOP_AR, GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16,
                                GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16, GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP,
@@ -734,6 +835,7 @@ int main() {
     test_switched_cabling();
     test_mesh_collectives();
     test_engram_gather();
+    test_sp_collectives();
     test_fail_closed();
     std::printf("[ALL PASS] test_ring3_host\n");
     return 0;

@@ -121,8 +121,10 @@ __global__ void rt_sp_wo_a2a_unpack_kernel(
     }
 }
 
+// Three ranks (W = 3) store three partials and sum them as (y0 + y1) + y2.
+template <int W = 4>
 __global__ void rt_sp_wo_a2a_reduce4_to_bf16_kernel(
-    const float* __restrict__ y_4q,      // [4, M_sp, H] FP32
+    const float* __restrict__ y_4q,      // [W, M_sp, H] FP32
     __nv_bfloat16* __restrict__ out_bf16,// [M_sp, H] BF16
     size_t elems_per_q
 ) {
@@ -134,15 +136,20 @@ __global__ void rt_sp_wo_a2a_reduce4_to_bf16_kernel(
     const float4* y2 = reinterpret_cast<const float4*>(y_4q + 2u * elems_per_q);
     const float4* y3 = reinterpret_cast<const float4*>(y_4q + 3u * elems_per_q);
     uint2* dst = reinterpret_cast<uint2*>(out_bf16);
+    auto sum = [](float a, float b, float c, float d) -> float {
+        if constexpr (W == 4) return __fadd_rn(__fadd_rn(a, b), __fadd_rn(c, d));
+        else return __fadd_rn(__fadd_rn(a, b), c);
+    };
     for (size_t i = tid; i < n4; i += stride) {
         const float4 a = y0[i];
         const float4 b = y1[i];
         const float4 c = y2[i];
-        const float4 d = y3[i];
-        const float s0 = __fadd_rn(__fadd_rn(a.x, b.x), __fadd_rn(c.x, d.x));
-        const float s1 = __fadd_rn(__fadd_rn(a.y, b.y), __fadd_rn(c.y, d.y));
-        const float s2 = __fadd_rn(__fadd_rn(a.z, b.z), __fadd_rn(c.z, d.z));
-        const float s3 = __fadd_rn(__fadd_rn(a.w, b.w), __fadd_rn(c.w, d.w));
+        float4 d{};
+        if constexpr (W == 4) d = y3[i];
+        const float s0 = sum(a.x, b.x, c.x, d.x);
+        const float s1 = sum(a.y, b.y, c.y, d.y);
+        const float s2 = sum(a.z, b.z, c.z, d.z);
+        const float s3 = sum(a.w, b.w, c.w, d.w);
         const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
         const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
         uint2 pk;
@@ -150,6 +157,13 @@ __global__ void rt_sp_wo_a2a_reduce4_to_bf16_kernel(
         pk.y = *reinterpret_cast<const uint32_t*>(&b23);
         dst[i] = pk;
     }
+}
+
+// Launches the reduction above for `world` partials.
+inline void launch_sp_wob_reduce(int world, unsigned int blocks, const float* y, __nv_bfloat16* out,
+                                 size_t elems_per_q, cudaStream_t stream) {
+    if (world == 3) rt_sp_wo_a2a_reduce4_to_bf16_kernel<3><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
+    else            rt_sp_wo_a2a_reduce4_to_bf16_kernel<><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
 }
 
 // Pass 14D: Packed Attention SP QKV AllGather (qr_fp8[1280B] + qr_sc[40B+8B] + kv_bf16[1024B] = 2352 B/row)

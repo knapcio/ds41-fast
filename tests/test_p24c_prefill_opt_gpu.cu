@@ -291,7 +291,7 @@ int main() {
             constexpr size_t kSmem = sizeof(ds41::prefill_tma::SmemTmaWsWob128x128x128_S3);
             const int total_tiles = ((N + 127) / 128) * ((M + 127) / 128);
             const int n_ctas = std::min(48, total_tiles);
-            ds41::prefill_tma::rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<<<n_ctas, 288, kSmem>>>(
+            ds41::prefill_tma::rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<><<<n_ctas, 288, kSmem>>>(
                 tmapA, tmapB, dAs, dWs, dC, d_scratch_6mb, M, N, K_slice, K_tot / 32, K_slice / 32, K_tot, N);
         };
         auto run_zws = [&](int M, __nv_bfloat16* dC) {
@@ -300,7 +300,7 @@ int main() {
             ds41::prefill_tma::encode_tma_2d_u8_cached(tmapB, dW, K_tot, N, K_tot, 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B);
             constexpr size_t kSmem = sizeof(ds41::prefill_tma::SmemTmaWobZeroWS);
             const dim3 grid((N + 127) / 128, (M + 127) / 128);
-            ds41::prefill_tma::rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<<<grid, 256, kSmem>>>(
+            ds41::prefill_tma::rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<><<<grid, 256, kSmem>>>(
                 tmapA, tmapB, dAs, dWs, dC, M, N, K_slice, K_tot / 32, K_slice / 32, K_tot, N);
         };
         auto run_regckpt = [&](int M, __nv_bfloat16* dC) {

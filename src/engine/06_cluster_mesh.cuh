@@ -107,9 +107,11 @@ public:
                 ring_max_elems_ = static_cast<size_t>(parsed) * 5120u;
             }
         }
-        sp_prefill_enabled_ = (world_size == 4);
+        // Three ranks run it over the host links when the GPU ring is off. That still sends a third of what
+        // two all-reduces of every row per layer would.
+        sp_prefill_enabled_ = ds41::tp::sp_capable(world_size);
         if (const char* esp = std::getenv("DS41_SP_PREFILL")) {
-            sp_prefill_enabled_ = (std::atoi(esp) != 0) && (world_size == 4);
+            sp_prefill_enabled_ = (std::atoi(esp) != 0) && ds41::tp::sp_capable(world_size);
         }
         sp_w2_overlap_enabled_ = sp_prefill_enabled_;
         if (const char* esw = std::getenv("DS41_SP_W2_OVERLAP")) {
@@ -1271,7 +1273,7 @@ public:
             }
 #endif
         }
-        if (world_size_ == 4 && sp_prefill_enabled_) {
+        if (ds41::tp::sp_capable(world_size_) && sp_prefill_enabled_) {
             hooks.reducescatter_f32_to_bf16 = [this](
                 const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream, uint32_t seq
             ) -> bool {
@@ -7680,7 +7682,7 @@ private:
         uint32_t seq
     ) {
         if (quarter_bytes == 0u) return true;
-        if (world_size_ != 4 || !d_in_4q || !d_out_4q) return false;
+        if (!ds41::tp::sp_capable(world_size_) || !d_in_4q || !d_out_4q) return false;
         if (poisoned_) return false;
 #if defined(DS41_RING_HAS_ALLTOALL_DIRECT_MR)
         if (ring_direct_active()) {
@@ -7688,6 +7690,7 @@ private:
         }
 #endif
         if (!drain_pending_gpu_mr_reads()) return false;
+        if (world_size_ == 3) return tp3_host_alltoall_bytes(d_in_4q, d_out_4q, quarter_bytes, stream, seq);
 
         const auto* d_in_u8 = static_cast<const uint8_t*>(d_in_4q);
         auto* d_out_u8      = static_cast<uint8_t*>(d_out_4q);
@@ -8089,7 +8092,8 @@ private:
         const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream, uint32_t seq
     ) {
         if (total_elems == 0u) return true;
-        if (world_size_ != 4 || (total_elems % 4u) != 0u || !d_in || !d_out_bf16) return false;
+        if (!ds41::tp::sp_capable(world_size_) || (total_elems % static_cast<size_t>(world_size_)) != 0u ||
+            !d_in || !d_out_bf16) return false;
         if (poisoned_) return false;
 
         // Pass 6E / 15M: Non-blocking async GPU-polled Direct-MR Ring ReduceScatter!
@@ -8105,6 +8109,7 @@ private:
         }
 
         if (!drain_pending_gpu_mr_reads()) return false;
+        if (world_size_ == 3) return tp3_host_reducescatter_f32_to_bf16(d_in, d_out_bf16, total_elems / 3u, stream, seq);
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
@@ -8338,7 +8343,7 @@ private:
             poison_and_abort_ctrl();
             return false;
         };
-        if (world_size_ != 4 || !d_in_quarter || !d_out_full) return fail_ag();
+        if (!ds41::tp::sp_capable(world_size_) || !d_in_quarter || !d_out_full) return fail_ag();
         if (poisoned_) return fail_ag();
 #if defined(DS41_RING_HAS_ALLGATHER_BYTES)
         if (ring_direct_active() && ring_prefill_ag_enabled_) {
@@ -8349,6 +8354,9 @@ private:
         }
 #endif
         if (!drain_pending_gpu_mr_reads()) return fail_ag();
+        if (world_size_ == 3) {
+            return tp3_host_allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq) || fail_ag();
+        }
 
         const int peer0 = rank_ ^ 1;
         const int peer1 = rank_ ^ 2;
@@ -8954,6 +8962,78 @@ private:
         }
         return cudaMemcpyAsync(d_buf, h_ar_buf_.data(), total_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
                cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+
+    // world_size 3 sequence-parallel collectives over the host links (ds41_mesh3.hpp). All of them wait
+    // for `stream`, and return after their result is in GPU memory.
+    struct Tp3WireCopy {
+        cudaStream_t stream;
+        bool to_wire(void* wire, const void* src, size_t n) const {
+            return cudaMemcpyAsync(wire, src, n, cudaMemcpyDefault, stream) == cudaSuccess;
+        }
+        bool from_wire(void* dst, const void* wire, size_t n) const {
+            return cudaMemcpyAsync(dst, wire, n, cudaMemcpyDefault, stream) == cudaSuccess;
+        }
+        bool sync() const { return cudaStreamSynchronize(stream) == cudaSuccess; }
+    };
+
+    // Runs fn(next, prev, copy) with no GPU read of an older result pending. Any failure poisons the mesh:
+    // the peers may be one chunk further.
+    template <class Fn>
+    bool tp3_host_collective(cudaStream_t stream, Fn&& fn) {
+        auto* next = peer_links_[static_cast<size_t>((rank_ + 1) % 3)].get();
+        auto* prev = peer_links_[static_cast<size_t>((rank_ + 2) % 3)].get();
+        Tp3WireCopy copy{stream};
+        bool ok = next && prev && retire_ar_gpu_read_for_stream(stream) && copy.sync();
+        if (ok) {
+            ar_gpu_read_pending_ = false;
+            ar_gpu_read_stream_ = nullptr;
+            ok = fn(*next, *prev, copy);
+        }
+        if (!ok) poisoned_ = true;
+        return ok;
+    }
+
+    bool tp3_host_allgather_bytes(const void* d_in, void* d_out, size_t bytes_per_rank, cudaStream_t stream, uint32_t seq) {
+        return tp3_host_collective(stream, [&](auto& next, auto& prev, Tp3WireCopy& copy) {
+            return ds41::comm::ring3_chunked_allgather(
+                rank_, next, prev, static_cast<const uint8_t*>(d_in), static_cast<uint8_t*>(d_out), bytes_per_rank,
+                roce_chunk_bytes_, seq * 64u, copy);
+        });
+    }
+
+    bool tp3_host_alltoall_bytes(const void* d_in, void* d_out, size_t bytes_per_rank, cudaStream_t stream, uint32_t seq) {
+        const size_t self = static_cast<size_t>(rank_) * bytes_per_rank;
+        const auto* in = static_cast<const uint8_t*>(d_in);
+        auto* out = static_cast<uint8_t*>(d_out);
+        return tp3_host_collective(stream, [&](auto& next, auto& prev, Tp3WireCopy& copy) {
+            return in != out && copy.from_wire(out + self, in + self, bytes_per_rank) &&
+                   ds41::comm::ring3_chunked_alltoall(rank_, next, prev, in, out, bytes_per_rank, roce_chunk_bytes_,
+                                                      seq * 64u, copy);
+        });
+    }
+
+    bool tp3_host_reducescatter_f32_to_bf16(
+        const float* d_in, uint16_t* d_out_bf16, size_t elems, cudaStream_t stream, uint32_t seq
+    ) {
+        return tp3_host_collective(stream, [&](auto& next, auto& prev, Tp3WireCopy& copy) {
+            const size_t chunk = std::min(elems, roce_chunk_bytes_ / sizeof(float));
+            if (!h_ar_buf_.ensure(chunk) || !h_ar_pair_.ensure(chunk)) return false;
+            return ds41::comm::ring3_chunked_reducescatter(
+                rank_, next, prev, d_in, d_out_bf16, elems, roce_chunk_bytes_, seq * 64u, copy,
+                h_ar_buf_.data(), reinterpret_cast<uint16_t*>(h_ar_pair_.data()),
+                [this](const float* x0, const float* x1, const float* x2, uint16_t* dst, size_t n) {
+                    ar_pool_.parallel_for(n, 16384u, [&](size_t b, size_t e) {
+                        float sum[1024];
+                        for (size_t i = b; i < e; i += 1024u) {
+                            const size_t m = std::min<size_t>(1024u, e - i);
+                            ds41::comm::ds41_add_f32_exact(x0 + i, x1 + i, sum, m);
+                            ds41::comm::ds41_add_f32_exact(sum, x2 + i, sum, m);
+                            ds41::comm::ds41_f32_to_bf16_rn_vec(sum, dst + i, m);
+                        }
+                    });
+                });
+        });
     }
 
     bool hypercube_allreduce_f32_impl(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) {

@@ -45,6 +45,7 @@
 
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -892,6 +893,7 @@ __global__ __launch_bounds__(256, MIN_CTAS_PER_SM) void rt_tma_256t_dense_kernel
 
 // ============================================================================
 // 5. `wo_b canon4` TMA Kernels (Warp-Specialized 6MiB + Zero-Workspace Fallback)
+//    `W = 3`: slices of K_slice, K_slice and the remaining columns, summed as (p0 + p1) + p2.
 // ============================================================================
 struct alignas(128) SmemTmaWsWob128x128x128_S3 {
     struct PipelineBuf {
@@ -910,6 +912,14 @@ struct alignas(128) SmemTmaWsWob128x128x128_S3 {
     alignas(8)   uint64_t  epi_done_mbar; //     8 B
 };
 static_assert(sizeof(SmemTmaWsWob128x128x128_S3) <= 101376u, "SmemTmaWsWob128x128x128_S3 exceeds 99 KiB");
+
+// Last step of the canonical reduction. Three ranks have no fourth partial, and adding +0.0f instead
+// would turn a -0.0f sum into +0.0f.
+template <int W>
+__device__ __forceinline__ float wob_final_sum(float s01, float p2, float last) {
+    if constexpr (W == 4) return __fadd_rn(s01, __fadd_rn(p2, last));
+    else return __fadd_rn(s01, last);
+}
 
 template <int KB_IN>
 __device__ __forceinline__ void tma_ws_wob_kb(
@@ -934,6 +944,7 @@ __device__ __forceinline__ void tma_ws_wob_kb(
     }
 }
 
+template <int W = 4>
 __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kernel(
     const __grid_constant__ CUtensorMap tmapA,
     const __grid_constant__ CUtensorMap tmapB,
@@ -969,7 +980,7 @@ __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kern
     const int grid_n = (N + 127) / 128, grid_m = (M + 127) / 128;
     const int total_tiles = grid_m * grid_n;
     const int cta_id = static_cast<int>(blockIdx.x), num_ctas = static_cast<int>(gridDim.x);
-    const int k_steps_slice = K_slice >> 7;
+    const int k_steps_full = K_slice >> 7;
     const int k_blocks_slice = K_slice >> 5;
     const int w_k_blocks = w_cols_stride >> 5;
     const uint64_t ef = tma_evict_first_pol();
@@ -1001,7 +1012,8 @@ __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kern
             decode_tile(tile_idx, m_cta, n_cta);
 
             #pragma unroll 1
-            for (int slice_r = 0; slice_r < 4; ++slice_r) {
+            for (int slice_r = 0; slice_r < W; ++slice_r) {
+                const int k_steps_slice = W == 4 ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 7;
                 const int k_slice_off = slice_r * K_slice;
                 const uint8_t* AS_sl = A_scale + static_cast<size_t>(slice_r) * a_sc_rank_stride;
                 const uint8_t* WS_sl = W_scale + slice_r * k_blocks_slice;
@@ -1053,7 +1065,8 @@ __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kern
             float d0[4][4], d1[4][4], d2[4][4], d3[4][4];
 
             #pragma unroll 1
-            for (int slice_r = 0; slice_r < 4; ++slice_r) {
+            for (int slice_r = 0; slice_r < W; ++slice_r) {
+                const int k_steps_slice = W == 4 ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 7;
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi)
                     #pragma unroll
@@ -1105,7 +1118,7 @@ __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kern
                             tma_st_f2_el(&slot_base[(idx + 0) * 32], make_float2(__fadd_rn(p0a.x, d0[mi][ni]), __fadd_rn(p0a.y, d1[mi][ni])), el);
                             tma_st_f2_el(&slot_base[(idx + 1) * 32], make_float2(__fadd_rn(p0b.x, d2[mi][ni]), __fadd_rn(p0b.y, d3[mi][ni])), el);
                         }
-                } else if (slice_r == 2) {
+                } else if (W == 4 && slice_r == 2) {
                     float2* slot1 = slot_base + kSlot1F2Off;
                     #pragma unroll
                     for (int mi = 0; mi < 4; ++mi)
@@ -1126,12 +1139,15 @@ __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kern
                             const int idx = (mi * 4 + ni) * 2;
                             const float2 s01a = tma_ld_f2_el(&slot_base[(idx + 0) * 32], ef);
                             const float2 s01b = tma_ld_f2_el(&slot_base[(idx + 1) * 32], ef);
-                            const float2 p2a  = tma_ld_f2_el(&slot1[(idx + 0) * 32], ef);
-                            const float2 p2b  = tma_ld_f2_el(&slot1[(idx + 1) * 32], ef);
-                            const float f0 = __fadd_rn(s01a.x, __fadd_rn(p2a.x, d0[mi][ni]));
-                            const float f1 = __fadd_rn(s01a.y, __fadd_rn(p2a.y, d1[mi][ni]));
-                            const float f2 = __fadd_rn(s01b.x, __fadd_rn(p2b.x, d2[mi][ni]));
-                            const float f3 = __fadd_rn(s01b.y, __fadd_rn(p2b.y, d3[mi][ni]));
+                            float2 p2a{}, p2b{};
+                            if constexpr (W == 4) {
+                                p2a = tma_ld_f2_el(&slot1[(idx + 0) * 32], ef);
+                                p2b = tma_ld_f2_el(&slot1[(idx + 1) * 32], ef);
+                            }
+                            const float f0 = wob_final_sum<W>(s01a.x, p2a.x, d0[mi][ni]);
+                            const float f1 = wob_final_sum<W>(s01a.y, p2a.y, d1[mi][ni]);
+                            const float f2 = wob_final_sum<W>(s01b.x, p2b.x, d2[mi][ni]);
+                            const float f3 = wob_final_sum<W>(s01b.y, p2b.y, d3[mi][ni]);
                             const int lc0 = wn + ni * 8 + t * 2;
                             *reinterpret_cast<__nv_bfloat162*>(&sm.u.smC_bf[lr0][lc0]) = __floats2bfloat162_rn(f0, f1);
                             *reinterpret_cast<__nv_bfloat162*>(&sm.u.smC_bf[lr1][lc0]) = __floats2bfloat162_rn(f2, f3);
@@ -1193,6 +1209,7 @@ __device__ __forceinline__ void tma_wob_zerows_kb(
     }
 }
 
+template <int W = 4>
 __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_kernel(
     const __grid_constant__ CUtensorMap tmapA,
     const __grid_constant__ CUtensorMap tmapB,
@@ -1231,7 +1248,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
     __syncthreads();
 
     const int k_steps_slice = K_slice >> 6;
-    const int total_k_steps = k_steps_slice * 4;
+    const int total_k_steps = W == 4 ? k_steps_slice * 4 : w_cols_stride >> 6;
     const int k_blocks_slice = K_slice >> 5;
     const int w_k_blocks = w_cols_stride >> 5;
     const uint64_t ef = tma_evict_first_pol();
@@ -1270,7 +1287,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
     float p2_0[4][4], p2_1[4][4], p2_2[4][4], p2_3[4][4];
 
     #pragma unroll 1
-    for (int slice_r = 0; slice_r < 4; ++slice_r) {
+    for (int slice_r = 0; slice_r < W; ++slice_r) {
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi)
             #pragma unroll
@@ -1278,8 +1295,9 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
                 d0[mi][ni] = d1[mi][ni] = d2[mi][ni] = d3[mi][ni] = 0.0f;
 
         const int gks_base = slice_r * k_steps_slice;
+        const int k_steps_cur = W == 4 ? k_steps_slice : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 6;
         #pragma unroll 1
-        for (int lks = 0; lks < k_steps_slice; ++lks) {
+        for (int lks = 0; lks < k_steps_cur; ++lks) {
             const int gks = gks_base + lks;
             const int nxt_st = cur_st ^ 1;
             if (gks + 1 < total_k_steps) issue_global_ks(nxt_st, gks + 1);
@@ -1324,7 +1342,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
                     *reinterpret_cast<float2*>(&sm.smS01[lr1][lc]) = make_float2(__fadd_rn(prev1.x, d2[mi][ni]), __fadd_rn(prev1.y, d3[mi][ni]));
                 }
             }
-        } else if (slice_r == 2) {
+        } else if (W == 4 && slice_r == 2) {
             #pragma unroll
             for (int mi = 0; mi < 4; ++mi)
                 #pragma unroll
@@ -1342,10 +1360,10 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
                     const int lc = wn + ni * 8 + t * 2;
                     const float2 s01_0 = *reinterpret_cast<const float2*>(&sm.smS01[lr0][lc]);
                     const float2 s01_1 = *reinterpret_cast<const float2*>(&sm.smS01[lr1][lc]);
-                    bf01[mi][ni] = __floats2bfloat162_rn(__fadd_rn(s01_0.x, __fadd_rn(p2_0[mi][ni], d0[mi][ni])),
-                                                         __fadd_rn(s01_0.y, __fadd_rn(p2_1[mi][ni], d1[mi][ni])));
-                    bf23[mi][ni] = __floats2bfloat162_rn(__fadd_rn(s01_1.x, __fadd_rn(p2_2[mi][ni], d2[mi][ni])),
-                                                         __fadd_rn(s01_1.y, __fadd_rn(p2_3[mi][ni], d3[mi][ni])));
+                    bf01[mi][ni] = __floats2bfloat162_rn(wob_final_sum<W>(s01_0.x, p2_0[mi][ni], d0[mi][ni]),
+                                                         wob_final_sum<W>(s01_0.y, p2_1[mi][ni], d1[mi][ni]));
+                    bf23[mi][ni] = __floats2bfloat162_rn(wob_final_sum<W>(s01_1.x, p2_2[mi][ni], d2[mi][ni]),
+                                                         wob_final_sum<W>(s01_1.y, p2_3[mi][ni], d3[mi][ni]));
                 }
             }
             __syncthreads();
@@ -1439,6 +1457,7 @@ __device__ __forceinline__ void tma_compute_kb_shared_w1w3(
 // SWIZZLE_128B SMEM -> deletes the 6.0 MiB global L2 scratch & ~0.5 GB/L
 // checkpoint traffic while keeping 100% 0-ULP bit-exact `((s0+s1)+(s2+s3))`!
 // ============================================================================
+template <int W = 4>
 __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel(
     const __grid_constant__ CUtensorMap tmapA,
     const __grid_constant__ CUtensorMap tmapB,
@@ -1475,7 +1494,12 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
     const int a_lane_r = lane & 15, a_lane_c = lane >> 4;
     const int b_lane_r = ((lane >> 4) * 8) + (lane & 7), b_lane_c = (lane >> 3) & 1;
 
-    const int k_steps_slice = K_slice >> 7;
+    const int k_steps_full = K_slice >> 7;
+    // Steps of slice `r`. At W = 4 every slice has the same length.
+    auto slice_steps = [&](int r) -> int {
+        if constexpr (W == 4) return k_steps_full;
+        else return tp::wob_slice_cols<W>(r, K_slice, w_cols_stride) >> 7;
+    };
     const int k_blocks_slice = K_slice >> 5;
     const int w_k_blocks = w_cols_stride >> 5;
     const uint64_t ef = tma_evict_first_pol();
@@ -1513,9 +1537,9 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
 
     int next_sl = 0, next_ks = 0;
     auto advance_next = [&]() {
-        if (++next_ks == k_steps_slice) { next_ks = 0; ++next_sl; }
+        if (++next_ks == slice_steps(next_sl)) { next_ks = 0; ++next_sl; }
     };
-    if (k_steps_slice > 0) {
+    if (k_steps_full > 0) {
         issue_sl(0, 0, 0);
         advance_next();
     }
@@ -1529,7 +1553,8 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
     float p2_0[4][4],  p2_1[4][4],  p2_2[4][4],  p2_3[4][4];
     float d0[4][4],    d1[4][4],    d2[4][4],    d3[4][4];
 
-    auto run_slice = [&](float (&o0)[4][4], float (&o1)[4][4], float (&o2)[4][4], float (&o3)[4][4]) {
+    auto run_slice = [&](int slice_r, float (&o0)[4][4], float (&o1)[4][4], float (&o2)[4][4], float (&o3)[4][4]) {
+        const int k_steps_slice = slice_steps(slice_r);
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi)
             #pragma unroll
@@ -1537,7 +1562,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
         #pragma unroll 1
         for (int ks = 0; ks < k_steps_slice; ++ks) {
             const int issue_st = cur_st ^ 1;
-            if (next_sl < 4) { issue_sl(issue_st, next_sl, next_ks); advance_next(); }
+            if (next_sl < W) { issue_sl(issue_st, next_sl, next_ks); advance_next(); }
             tma_mbar_wait(&sm.mbar[cur_st], (phase_mask >> cur_st) & 1u);
             phase_mask ^= (1u << cur_st);
 
@@ -1557,8 +1582,8 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
         }
     };
 
-    run_slice(s01_0, s01_1, s01_2, s01_3);
-    run_slice(d0, d1, d2, d3);
+    run_slice(0, s01_0, s01_1, s01_2, s01_3);
+    run_slice(1, d0, d1, d2, d3);
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi)
         #pragma unroll
@@ -1568,8 +1593,8 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
             s01_2[mi][ni] = __fadd_rn(s01_2[mi][ni], d2[mi][ni]);
             s01_3[mi][ni] = __fadd_rn(s01_3[mi][ni], d3[mi][ni]);
         }
-    run_slice(p2_0, p2_1, p2_2, p2_3);
-    run_slice(d0, d1, d2, d3);
+    if constexpr (W == 4) run_slice(2, p2_0, p2_1, p2_2, p2_3);
+    run_slice(W - 1, d0, d1, d2, d3);
 
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
@@ -1578,11 +1603,11 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
         for (int ni = 0; ni < 4; ++ni) {
             const int lc0 = wn + ni * 8 + t * 2;
             *reinterpret_cast<__nv_bfloat162*>(&sm.u.smC_bf[lr0][lc0]) = __floats2bfloat162_rn(
-                __fadd_rn(s01_0[mi][ni], __fadd_rn(p2_0[mi][ni], d0[mi][ni])),
-                __fadd_rn(s01_1[mi][ni], __fadd_rn(p2_1[mi][ni], d1[mi][ni])));
+                wob_final_sum<W>(s01_0[mi][ni], p2_0[mi][ni], d0[mi][ni]),
+                wob_final_sum<W>(s01_1[mi][ni], p2_1[mi][ni], d1[mi][ni]));
             *reinterpret_cast<__nv_bfloat162*>(&sm.u.smC_bf[lr1][lc0]) = __floats2bfloat162_rn(
-                __fadd_rn(s01_2[mi][ni], __fadd_rn(p2_2[mi][ni], d2[mi][ni])),
-                __fadd_rn(s01_3[mi][ni], __fadd_rn(p2_3[mi][ni], d3[mi][ni])));
+                wob_final_sum<W>(s01_2[mi][ni], p2_2[mi][ni], d2[mi][ni]),
+                wob_final_sum<W>(s01_3[mi][ni], p2_3[mi][ni], d3[mi][ni]));
         }
     }
     __syncthreads();
@@ -1972,13 +1997,13 @@ inline void init_prefill_tma_kernel_attributes() noexcept {
         rt_tma_256t_wq_a_wkv_kernel<256, 128, 2, 1>,
         sizeof(SmemTmaDense<128, 256, 128, 2>));
     ensure_dyn_smem_attr(
-        rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel,
+        rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel<>,
         sizeof(SmemTmaDense<128, 128, 128, 2>));
     ensure_dyn_smem_attr(
-        rt_tma_ws_wob_128x128_k128_s3_6mb_kernel,
+        rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<>,
         sizeof(SmemTmaWsWob128x128x128_S3));
     ensure_dyn_smem_attr(
-        rt_tma_256t_wob_128x128_k64_s2_zerows_kernel,
+        rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<>,
         sizeof(SmemTmaWobZeroWS));
     ensure_dyn_smem_attr(
         rt_tma_256t_shared_w1w3_128x128_k128_s2_kernel,
@@ -2046,6 +2071,8 @@ inline bool try_launch_wo_a_quant_tma(
     return true;
 }
 
+// W = 3 takes contiguous input only: A and `wo_b` both hold all `w_cols_stride` columns per row.
+template <int W = 4>
 inline bool try_launch_wob_canon4_tma(
     const uint8_t* A_fp8, const uint8_t* A_scale,
     const uint8_t* W_fp8, const uint8_t* W_scale,
@@ -2059,7 +2086,8 @@ inline bool try_launch_wob_canon4_tma(
     int mode_override = -999
 ) {
     const int mode = (mode_override == -999) ? env_prefill_tma_mode() : mode_override;
-    const size_t k_tot = static_cast<size_t>(K_slice) * 4u;
+    const size_t k_tot = W == 4 ? static_cast<size_t>(K_slice) * 4u : static_cast<size_t>(w_cols_stride);
+    if (W == 3 && (w_cols_stride <= 2 * K_slice || (w_cols_stride & 127) != 0 || (K_slice & 127) != 0)) return false;
     const bool is_contig = (a_row_stride == k_tot) && (a_rank_stride == static_cast<size_t>(K_slice)) &&
                            (static_cast<size_t>(w_cols_stride) == k_tot);
     if (!should_use_tma_for_shape(TmaShapeKind::WoBCanon4, mode, M, N, K_slice, is_contig)) return false;
@@ -2071,9 +2099,9 @@ inline bool try_launch_wob_canon4_tma(
         if (!encode_tma_2d_u8_cached(tmapA, A_fp8, static_cast<uint64_t>(k_tot), static_cast<uint64_t>(M), static_cast<uint64_t>(k_tot), 128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) return false;
         if (!encode_tma_2d_u8_cached(tmapB, W_fp8, static_cast<uint64_t>(k_tot), static_cast<uint64_t>(N), static_cast<uint64_t>(k_tot), 128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) return false;
         constexpr size_t kSmem = sizeof(SmemTmaDense<128, 128, 128, 2>);
-        ensure_dyn_smem_attr(rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel, kSmem);
+        ensure_dyn_smem_attr(rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel<W>, kSmem);
         const dim3 grid((N + 127) / 128, (M + 127) / 128);
-        rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel<<<grid, 256, kSmem, stream>>>(
+        rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel<W><<<grid, 256, kSmem, stream>>>(
             tmapA, tmapB, A_scale, W_scale, C_bf16,
             M, N, K_slice, static_cast<int>(a_sc_row_stride), a_sc_rank_stride,
             w_cols_stride, c_row_stride);
@@ -2083,10 +2111,10 @@ inline bool try_launch_wob_canon4_tma(
         if (!encode_tma_2d_u8_cached(tmapA, A_fp8, static_cast<uint64_t>(k_tot), static_cast<uint64_t>(M), static_cast<uint64_t>(k_tot), 128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
         if (!encode_tma_2d_u8_cached(tmapB, W_fp8, static_cast<uint64_t>(k_tot), static_cast<uint64_t>(N), static_cast<uint64_t>(k_tot), 128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
         constexpr size_t kSmem = sizeof(SmemTmaWsWob128x128x128_S3);
-        ensure_dyn_smem_attr(rt_tma_ws_wob_128x128_k128_s3_6mb_kernel, kSmem);
+        ensure_dyn_smem_attr(rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<W>, kSmem);
         const int total_tiles = ((N + 127) / 128) * ((M + 127) / 128);
         const int n_ctas = std::min(48, total_tiles);
-        rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<<<n_ctas, 288, kSmem, stream>>>(
+        rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<W><<<n_ctas, 288, kSmem, stream>>>(
             tmapA, tmapB, A_scale, W_scale, C_bf16, d_l2_scratch_6mb,
             M, N, K_slice, static_cast<int>(a_sc_row_stride), a_sc_rank_stride,
             w_cols_stride, c_row_stride);
@@ -2096,9 +2124,9 @@ inline bool try_launch_wob_canon4_tma(
     if (!encode_tma_2d_u8_cached(tmapA, A_fp8, static_cast<uint64_t>(k_tot), static_cast<uint64_t>(M), static_cast<uint64_t>(k_tot), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
     if (!encode_tma_2d_u8_cached(tmapB, W_fp8, static_cast<uint64_t>(k_tot), static_cast<uint64_t>(N), static_cast<uint64_t>(k_tot), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
     constexpr size_t kSmem = sizeof(SmemTmaWobZeroWS);
-    ensure_dyn_smem_attr(rt_tma_256t_wob_128x128_k64_s2_zerows_kernel, kSmem);
+    ensure_dyn_smem_attr(rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<W>, kSmem);
     const dim3 grid((N + 127) / 128, (M + 127) / 128);
-    rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<<<grid, 256, kSmem, stream>>>(
+    rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<W><<<grid, 256, kSmem, stream>>>(
         tmapA, tmapB, A_scale, W_scale, C_bf16,
         M, N, K_slice, static_cast<int>(a_sc_row_stride), a_sc_rank_stride,
         w_cols_stride, c_row_stride);

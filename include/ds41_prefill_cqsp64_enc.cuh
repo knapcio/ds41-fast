@@ -23,6 +23,7 @@
 #include "ds41_config.h"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_pack.h"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -305,15 +306,18 @@ inline constexpr bool dec_cqsp64_scratch_fits(
 inline constexpr bool cqsp64_scratch_fits(
     int M_sp, int M_sp_stride, int max_M, int world_size
 ) noexcept {
-    if (world_size != ds41::kWorldSize || M_sp < 0 || M_sp_stride <= 0 || max_M <= 0) return false;
+    if (!ds41::tp::sp_capable(world_size) || M_sp < 0 || M_sp_stride <= 0 || max_M <= 0) return false;
+    // Every rank allocates for the widest one: 16 heads and 2 o_groups of 4 ranks, 24 and 3 of 3.
+    const auto shard = ds41::tp::max_attn_shard(world_size);
     const size_t q_need_elems   = static_cast<size_t>(M_sp) * kCqsp64OFlatAllDim;
-    const size_t q_cap_elems    = static_cast<size_t>(max_M) * ds41::kHeadsPerRank * ds41::kHeadDim;
+    const size_t q_cap_elems    = static_cast<size_t>(max_M) * static_cast<size_t>(shard.heads) * ds41::kHeadDim;
     const size_t act_need_bytes = static_cast<size_t>(M_sp) * kCqsp64OFlatAllDim;
-    const size_t act_cap_bytes  = static_cast<size_t>(max_M) * 8192u;
+    const size_t act_cap_bytes  = static_cast<size_t>(max_M) *
+                                  static_cast<size_t>(std::max(8192, shard.heads * ds41::kHeadDim));
     const size_t mid_need_bytes = static_cast<size_t>(M_sp) * (kCqsp64OMidAllDim + kCqsp64OMidAllDim / 32u);
-    const size_t mid_cap_bytes  = static_cast<size_t>(max_M) * (ds41::kOGroups / ds41::kWorldSize) *
-                                  ds41::kOLoraRank * 2u; // max_M * 4096 B
-    const size_t kv_ag_bytes    = static_cast<size_t>(4) * static_cast<size_t>(M_sp_stride) * kKvWinMxfp8RowBytes;
+    const size_t mid_cap_bytes  = static_cast<size_t>(max_M) * static_cast<size_t>(shard.o_mid) * 2u; // bf16
+    const size_t kv_ag_bytes    = static_cast<size_t>(world_size) * static_cast<size_t>(M_sp_stride) *
+                                  kKvWinMxfp8RowBytes;
     const size_t o_cap_bytes    = q_cap_elems * 2u; // d_o_local_ bytes
     return (q_need_elems <= q_cap_elems) &&
            (act_need_bytes <= act_cap_bytes) &&
@@ -454,6 +458,8 @@ inline bool can_use_local_pair_comp_kv_any_m(
     bool has_spec_snapshot,
     bool has_active_fork
 ) noexcept {
+    // Four ranks only. The stride of three ranks is even, so they need this for an odd M alone,
+    // which only the last chunk of a prompt can have: it gathers the FP32 rows instead.
     if (!shard_kv || world_size != ds41::kWorldSize || ratio != 2) return false;
     if (M < 16 || M_sp_stride < 4 || (3 * M_sp_stride) >= M) return false;
     if (!h_slot_ids || !h_positions || has_spec_snapshot || has_active_fork) return false;
@@ -478,7 +484,7 @@ inline bool can_use_local_pair_comp_kv(
     bool has_spec_snapshot,
     bool has_active_fork
 ) noexcept {
-    if (!shard_kv || world_size != ds41::kWorldSize || ratio != 2) return false;
+    if (!shard_kv || !ds41::tp::sp_capable(world_size) || ratio != 2) return false;
     if (M < 8 || (M & 1) != 0 || (M_sp_stride & 1) != 0) return false;
     if (!h_slot_ids || !h_positions || has_spec_snapshot || has_active_fork) return false;
     const int s0 = h_slot_ids[0];
@@ -502,7 +508,7 @@ inline bool can_use_local_r1_comp_kv(
     bool has_spec_snapshot,
     bool has_active_fork
 ) noexcept {
-    if (!shard_kv || world_size != ds41::kWorldSize || ratio != 1) return false;
+    if (!shard_kv || !ds41::tp::sp_capable(world_size) || ratio != 1) return false;
     if (M < 4 || M_sp_stride <= 0 || !h_slot_ids || !h_positions || has_spec_snapshot || has_active_fork) return false;
     const int s0 = h_slot_ids[0];
     const int p0 = h_positions[0];

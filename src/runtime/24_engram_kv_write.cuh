@@ -253,8 +253,8 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         }
     }
 
-    const bool shard_kv = sp_active && static_cast<bool>(comm_.allgather_bytes) && (weights_->world_size() == 4);
-    const int M_sp_stride = shard_kv ? ((M + 3) / 4) : M;
+    const bool shard_kv = sp_active && static_cast<bool>(comm_.allgather_bytes) && sp_world_ok();
+    const int M_sp_stride = shard_kv ? sp_stride(M) : M;
     const int R = weights_->rank();
     const int M_sp = shard_kv ? std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)) : M;
     const size_t sp_ro = shard_kv ? (static_cast<size_t>(R) * static_cast<size_t>(M_sp_stride)) : 0u;

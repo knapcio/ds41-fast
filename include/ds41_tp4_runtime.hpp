@@ -3153,6 +3153,24 @@ private:
     int                       prefill_slice_test_ = 0; // ds41::prefill_slice::TestBits
     unsigned long long*       d_slice_sum_ = nullptr;  // [1] test checksums only
 
+    // Sequence-parallel row split of this cluster. World sizes 1 and 2 never run it and use the
+    // four-rank numbers for buffer sizes only.
+    int  sp_ranks() const noexcept {
+        return ds41::tp::sp_layout_world(weights_ ? weights_->world_size() : kWorldSize);
+    }
+    int  sp_stride(int rows) const noexcept { return static_cast<int>(ds41::tp::sp_stride(rows, sp_ranks())); }
+    int  sp_pad(int rows) const noexcept { return static_cast<int>(ds41::tp::sp_pad_rows(rows, sp_ranks())); }
+    bool sp_world_ok() const noexcept { return weights_ && ds41::tp::sp_capable(weights_->world_size()); }
+    // Rows of this rank in a block-split chunk, and the first of them.
+    int  sp_first(int rows) const noexcept { return (weights_ ? weights_->rank() : 0) * sp_stride(rows); }
+    int  sp_count(int rows) const noexcept { return std::max(0, std::min(sp_stride(rows), rows - sp_first(rows))); }
+    // The Cyclic-4 decoder tail owns rows by `m & 3`: four ranks only. Three ranks crop in blocks.
+    bool ced_cyclic4_on() const noexcept;
+    // Bytes per row of d_act_fp8_; d_act_scale_ holds 1/32 of it.
+    size_t act_row_bytes() const noexcept {
+        return static_cast<size_t>(std::max(8192, ds41::tp::max_heads(weights_ ? weights_->world_size() : kWorldSize) * kHeadDim));
+    }
+
     const Ds41ModelWeights* weights_ = nullptr;
     ForwardConfig           cfg_{};
     Tp4CommHooks            comm_{};

@@ -921,8 +921,10 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                             engine->tp4_runtime.paired_32k_scratch_ready() ? 1 : 0, M);
                         return DS41_ERR_INTERNAL;
                     }
-                    const int pp_ma1 = ExternalEngramStore::prefetch_split(wire_p32k.chunk0_tokens, false);
-                    const int pp_ma2 = ExternalEngramStore::prefetch_split(wire_p32k.chunk1_tokens, false);
+                    const int pp_ma1 = ExternalEngramStore::prefetch_split(
+                        wire_p32k.chunk0_tokens, false, static_cast<int>(engine->cfg.world_size));
+                    const int pp_ma2 = ExternalEngramStore::prefetch_split(
+                        wire_p32k.chunk1_tokens, false, static_cast<int>(engine->cfg.world_size));
                     const ds41::paired_32k::Paired32kEngramSplit p4{
                         wire_p32k.chunk0_tokens, pp_ma1, wire_p32k.chunk1_tokens, pp_ma2};
                     if (!engine->engram_store.resume_parked_lookahead(
@@ -953,7 +955,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                                 ? engine->tp4_runtime.pingpong_min_rows_noced()
                                 : engine->tp4_runtime.pingpong_min_rows();
                             pp_ma = ExternalEngramStore::prefetch_split(
-                                M, M < pp_min || vision_class);
+                                M, M < pp_min || vision_class, static_cast<int>(engine->cfg.world_size));
                         }
                     }
                     if (is_prefill && !engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], M)) {

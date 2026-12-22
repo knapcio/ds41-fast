@@ -999,10 +999,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 pf_q, sl.request_id, pf_short_thresh, engine->prefill_order, chunk);
             const ds41::paired_32k::Paired32kPlan p32k_plan = ds41::paired_32k::plan_paired_32k(p32k_in);
             const int pf_pp_ma1 = (p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens)
-                ? ExternalEngramStore::prefetch_split(p32k_plan.chunk0_tokens, false)
+                ? ExternalEngramStore::prefetch_split(
+                    p32k_plan.chunk0_tokens, false, static_cast<int>(engine->cfg.world_size))
                 : 0;
             const int pf_pp_ma2 = (p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens)
-                ? ExternalEngramStore::prefetch_split(p32k_plan.chunk1_tokens, false)
+                ? ExternalEngramStore::prefetch_split(
+                    p32k_plan.chunk1_tokens, false, static_cast<int>(engine->cfg.world_size))
                 : 0;
             const ds41::paired_32k::Paired32kEngramSplit p32k_engram_split{
                 p32k_plan.chunk0_tokens, pf_pp_ma1, p32k_plan.chunk1_tokens, pf_pp_ma2};
@@ -1070,7 +1072,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (nc0 >= 128) {
                         const bool next_vis = vis_class(next_pos0, next_pos0 + nc0);
                         const int next_pp_ma = ExternalEngramStore::prefetch_split(
-                            nc0, nc0 < engine->tp4_runtime.pingpong_min_rows() || next_vis);
+                            nc0, nc0 < engine->tp4_runtime.pingpong_min_rows() || next_vis,
+                            static_cast<int>(engine->cfg.world_size));
                         la_hdr.slot_id    = r.slot_id;
                         la_hdr.pos0       = next_pos0;
                         la_hdr.next_m     = nc0;
@@ -1195,7 +1198,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const int pf_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
                 engine->cluster.sp_prefill_enabled() && chunk >= 64)
                 ? ExternalEngramStore::prefetch_split(
-                    chunk, chunk < engine->tp4_runtime.pingpong_min_rows() || cur_vis_class) : 0;
+                    chunk, chunk < engine->tp4_runtime.pingpong_min_rows() || cur_vis_class,
+                    static_cast<int>(engine->cfg.world_size)) : 0;
             if (!engine->engram_store.resume_parked_lookahead(r.slot_id, r.prefill_done, chunk)) return DS41_ERR_INTERNAL;
             engine->engram_store.start_prefetch_for_batch(
                 slot_ids.data(), token_ids.data(), positions.data(), chunk, pf_pp_ma > 0, pf_pp_ma);
@@ -1219,7 +1223,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const int next_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
                         engine->cluster.sp_prefill_enabled())
                         ? ExternalEngramStore::prefetch_split(
-                            next_chunk, next_chunk < engine->tp4_runtime.pingpong_min_rows() || next_vis_class) : 0;
+                            next_chunk, next_chunk < engine->tp4_runtime.pingpong_min_rows() || next_vis_class,
+                            static_cast<int>(engine->cfg.world_size)) : 0;
                     const bool next_pp_ab = next_pp_ma > 0;
                     la_hdr.slot_id = r.slot_id;
                     la_hdr.pos0 = next_pos0;

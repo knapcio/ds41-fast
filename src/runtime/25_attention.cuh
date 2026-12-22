@@ -117,8 +117,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     const int M_q = (M_q_arg >= 0) ? M_q_arg : M;
     const int delta_q = M - M_q;
     const int c4_q_off = c4_trim_off + delta_q;
-    const int M_sp_stride = sp_active ? ((M + 3) / 4) : M;
-    const int M_pad       = sp_active ? (M_sp_stride * 4) : M;
+    const int M_sp_stride = sp_active ? sp_stride(M) : M;
+    const int M_pad       = sp_active ? sp_pad(M) : M;
     const int M_sp        = sp_active
         ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R)
                       : std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)))
@@ -304,7 +304,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     }
     const int cqsp64_max_m_alloc = ((cfg_.max_batch_tokens + 3) & ~3) + 4;
     const bool use_enc_cqsp64 =
-        sp_active && (!sp_cyclic4) && (M_q == M) && (W == 4) && env_enc_cqsp64() &&
+        sp_active && (!sp_cyclic4) && (M_q == M) && sp_world_ok() && env_enc_cqsp64() &&
         enc_cqsp64_layer_ready(layer_id) &&
         ds41::prefill_cqsp64::cqsp64_scratch_fits(M_sp_stride, M_sp_stride, cqsp64_max_m_alloc, W) &&
         (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0) &&
@@ -2418,26 +2418,26 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     ? ds41::prefill_wob_canon4::TileVariant::T128x128_Persist2CTA
                     : ((p2_mode == 0) ? ds41::prefill_wob_canon4::TileVariant::T128x128_Smem2S
                                       : ds41::prefill_wob_canon4::TileVariant::Auto);
-                ds41::prefill_wob_canon4::launch_prefill_wob_canon4_contig(
-                    mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_sub_out_bf16_,
-                    m_wo_cq, kHiddenSize, 2048, wob_scratch, stream_, wob_var);
+                ds41::prefill_wob_canon4::launch_prefill_wob_contig_for_world(
+                    W, mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_sub_out_bf16_,
+                    m_wo_cq, kHiddenSize, wob_scratch, stream_, wob_var);
                 if (!check_cuda(cudaPeekAtLastError(), "launch_prefill_wob_canon4_contig", err_out)) return false;
             } else {
                 const size_t y_q_elems = static_cast<size_t>(m_wo_cq) * kHiddenSize;
-                for (int k = 0; k < 4; ++k) {
+                for (int k = 0; k < W; ++k) { // the columns each rank owns outside CQSP-64
+                    const auto cols = ds41::tp::o_mid_range(k, W);
                     if (!check_cuda(launch_linear_fp8_prequant(
-                                        mid_fp8 + static_cast<size_t>(k) * 2048u,
-                                        mid_sc  + static_cast<size_t>(k) * 64u,
+                                        mid_fp8 + cols.first, mid_sc + cols.first / 32,
                                         lw.wo_b, d_attn_out + static_cast<size_t>(k) * y_q_elems, false,
-                                        m_wo_cq, kHiddenSize, 2048, 0, k * 2048, stream_,
+                                        m_wo_cq, kHiddenSize, static_cast<int>(cols.size()), 0,
+                                        static_cast<int>(cols.first), stream_,
                                         1, /*a_row_stride=*/o_mid_all, 0, 0, 0, 0, nullptr, nullptr, false,
                                         force_prefill_kernels || (m_wo_cq <= 8)),
                                     "run_attention_sublayer cq wo_b", err_out)) return false;
                 }
                 const unsigned int rb = static_cast<unsigned int>(
                     std::min<size_t>(96u, ((y_q_elems >> 2) + 255u) / 256u));
-                rt_sp_wo_a2a_reduce4_to_bf16_kernel<<<rb, 256, 0, stream_>>>(
-                    d_attn_out, d_sub_out_bf16_, y_q_elems);
+                launch_sp_wob_reduce(W, rb, d_attn_out, d_sub_out_bf16_, y_q_elems, stream_);
             }
         }
         sp_wo_a2a_done = true;
@@ -2657,8 +2657,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             }
                             const unsigned int rb = static_cast<unsigned int>(
                                 std::min<size_t>(96u, ((y_q_elems >> 2) + 255u) / 256u));
-                            rt_sp_wo_a2a_reduce4_to_bf16_kernel<<<rb, 256, 0, stream_>>>(
-                                d_attn_out, d_sub_out_bf16_, y_q_elems);
+                            launch_sp_wob_reduce(4, rb, d_attn_out, d_sub_out_bf16_, y_q_elems, stream_);
                         }
                     }
                     sp_wo_a2a_done = true;

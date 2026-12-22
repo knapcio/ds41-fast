@@ -202,7 +202,9 @@ bash scripts/cluster_3x_stop.sh --config cluster3.conf
 
 Both scripts call the four-node ones with `--world-size 3`, so all other options are the same. Every rank should log `EXPERIMENTAL world_size=3`, and later `READY engine='ds41-fast-sm121a-v0.6-tp3'`.
 
-**Expect it to be slower than four ranks** (not measured yet). Host-side collectives replace the GPU ring, and sequence-parallel prefill, graph capture and the async Engram paths stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
+**Sequence-parallel prefill** is on (`DS41_SP_PREFILL=1`, the default). Each rank keeps a third of the rows of a chunk: 5462, 5462 and 5460 of 16,384. The first two counts are equal and even, so that a pair of compressed KV rows never spans two ranks. The encoder layers use CQSP-64, which needs a pack without attention shards (the default). `DS41_SP_PREFILL=0` on every rank returns to one all-reduce of all rows per sublayer.
+
+**Expect it to be slower than four ranks** (not measured yet). Host-side collectives replace the GPU ring, and ping-pong prefill, graph capture and the async Engram paths stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
 
 ## Verify (four nodes)
 

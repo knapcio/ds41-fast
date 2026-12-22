@@ -409,9 +409,11 @@ inline RuntimeScratchDims make_tp4_scratch_dims(
 }
 
 // Dedicated persistent storage for cross-layer Cyclic-4 CQSP-64 local top-k
-// allocated outside the arena when DS41_PF_SCRATCH=1 (~8.02 MiB at 16K).
-inline constexpr size_t c4_local_topk_bytes(size_t max_m) noexcept {
-    const size_t c4_sp_cap = (max_m + 3u) / 4u;
+// allocated outside the arena when DS41_PF_SCRATCH=1 (~8.02 MiB at 16K on four ranks).
+// Holds one rank's rows, so three ranks need a third of the chunk.
+inline constexpr size_t c4_local_topk_bytes(size_t max_m, int world_size = kWorldSize) noexcept {
+    const size_t c4_sp_cap = static_cast<size_t>(
+        tp::sp_stride(static_cast<int64_t>(max_m), tp::sp_layout_world(world_size)));
     return c4_sp_cap * (static_cast<size_t>(kIndexTopK) + 1u) * sizeof(int32_t);
 }
 
