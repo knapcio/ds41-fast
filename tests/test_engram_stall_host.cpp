@@ -180,6 +180,17 @@ static void slowest_read(const std::string& path) {
     read(timed);
     CHECK(worst.load() == 0);
     rings.set_slowest_batch_sink(nullptr);
+
+    // stamp_now() as submit callback, as the store passes it: the time lies within the call. A batch that
+    // is rejected before it is submitted leaves no time.
+    eg::ReadRequest q{8 * eg::kPageBytes, r.slab_slice(0, eg::kPageBytes), eg::kPageBytes};
+    uint64_t at = 0;
+    const uint64_t before = es::now_ns();
+    CHECK(r.read_batch(&q, 1, eg::ReadMode::Auto, &es::stamp_now, &at));
+    CHECK(at >= before && at <= es::now_ns());
+    at = 0;
+    q.dst_buf = nullptr;
+    CHECK(!r.read_batch(&q, 1, eg::ReadMode::Auto, &es::stamp_now, &at) && at == 0);
 }
 
 static void steps_per_response() {
@@ -264,6 +275,14 @@ static void recorder() {
     CHECK(l.local_ms == 0.0 && l.slowest_read_us == 0 && l.draft_to_submit_us == 0);
     CHECK(l.keepalive_late_us == 0 && l.keepalive_read_us == 0);
 
+    // A read without a submission time is counted, without a delay.
+    r.begin_draft(k, 6200000);
+    r.draft_read(6200000, 0, 5);
+    r.begin_batch(k, 6300000);
+    r.begin_pass(slots, 1, false);
+    CHECK(r.take(k, 6400000, l));
+    CHECK(l.step == 2 && l.draft_misses == 5 && l.draft_to_submit_us == 0);
+
     // A draft phase whose pass never came must not leak into the next one.
     r.begin_draft(k, 7000000);
     r.draft_read(7000000, 9000000, 50);
@@ -271,10 +290,10 @@ static void recorder() {
     r.begin_batch(k, 10000000);
     r.begin_pass(slots, 2, false);
     CHECK(r.take(k, 10000001, l));
-    CHECK(l.step == 2 && l.draft_misses == 0 && l.draft_to_submit_us == 0);
+    CHECK(l.step == 3 && l.draft_misses == 0 && l.draft_to_submit_us == 0);
 
     // Past the first 50 steps nothing is printed.
-    for (int i = 3; i < es::kSteps; ++i) {
+    for (int i = 4; i < es::kSteps; ++i) {
         r.begin_pass(slots, 1, false);
         CHECK(r.take(k, 10000002, l) && l.step == i);
     }
@@ -283,6 +302,38 @@ static void recorder() {
     r.begin_pass(nullptr, 1, false);
     r.begin_pass(slots, 0, true);
     CHECK(!r.take(k, 10000004, l));
+}
+
+static void recorder_synchronous_fetch() {
+    // DS41_ENGRAM_PREFETCH=0: there are no draft or batch reads in the background. Each layer 1 fetch
+    // begins its batch on the engine thread, after begin_pass().
+    es::KeepaliveClock k;
+    es::Recorder r;
+    es::Line l;
+    const int32_t slots[] = {2, 2};
+    const auto fetch = [&](uint64_t at, uint64_t took, uint64_t misses) {
+        r.begin_batch(k, at);
+        es::store_max(*r.read_sink(), took / 2);
+        r.rows_local(at + took, misses);
+        r.waited(took);
+    };
+    r.begin_pass(slots, 2, /*prefill=*/true);
+    for (uint64_t chunk = 0; chunk < 3; ++chunk) {
+        fetch(1000000 + chunk * 90000000, 80000000, 4096);
+        k.read_took(7000000);
+        CHECK(!r.take(k, 85000000 + chunk * 90000000, l));
+    }
+    // Steps 0 and 1 report their own reads, and local_ms is measured.
+    for (int step = 0; step < 2; ++step) {
+        const uint64_t at = 500000000 + static_cast<uint64_t>(step) * 50000000;
+        r.begin_pass(slots, 2, false);
+        fetch(at, 3000000, 6);
+        k.read_took(90000);
+        CHECK(r.take(k, at + 4000000, l));
+        CHECK(l.step == step && l.slot == 2 && l.rows == 2 && l.misses == 6 && l.draft_misses == 0);
+        CHECK(l.wait_ms == 3.0 && l.local_ms == 3.0 && l.slowest_read_us == 1500 && l.draft_to_submit_us == 0);
+        CHECK(l.keepalive_read_us == 90 && l.keepalive_late_us == 0);
+    }
 }
 
 static void recorder_threads() {
@@ -356,6 +407,7 @@ int main() {
     slowest_read(path);
     steps_per_response();
     recorder();
+    recorder_synchronous_fetch();
     recorder_threads();
     line_format();
     ::unlink(path);

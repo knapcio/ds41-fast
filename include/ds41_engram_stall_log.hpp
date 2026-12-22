@@ -26,6 +26,9 @@ inline uint64_t now_ns() noexcept {
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+// For the submit callback of a reader: writes the time into the uint64_t behind `at_ns`.
+inline void stamp_now(void* at_ns) noexcept { *static_cast<uint64_t*>(at_ns) = now_ns(); }
+
 inline void store_max(std::atomic<uint64_t>& a, uint64_t v) noexcept {
     uint64_t cur = a.load(std::memory_order_relaxed);
     while (cur < v && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
@@ -137,7 +140,7 @@ struct Line {
     uint64_t slowest_read_us = 0u; // slowest layer 1 read batch, first submit to last completion
     uint64_t keepalive_late_us = 0u;
     uint64_t keepalive_read_us = 0u;
-    uint64_t draft_to_submit_us = 0u; // longest time from a drafted token to its read, upper bound
+    uint64_t draft_to_submit_us = 0u; // longest time from a drafted token to the submission of its read, upper bound
 };
 
 inline int format_line(char* out, size_t cap, int rank, const Line& l) noexcept {
@@ -162,7 +165,9 @@ public:
         draft_start_ns_ = at_ns;
     }
     // The reads for a whole batch start, straight after a draft phase or without one. In the first
-    // case the worker may still be finishing its last draft read, so nothing is cleared.
+    // case the worker may still be finishing its last draft read, so nothing is cleared. A fetch on the
+    // engine thread (DS41_ENGRAM_PREFETCH=0, or no matching batch) starts here too, after begin_pass().
+    // Otherwise the first decode pass would report the reads of the prefill before it.
     void begin_batch(KeepaliveClock& keepalive, uint64_t at_ns) noexcept {
         if (!drafted_) clear(keepalive, at_ns);
         drafted_ = false;
@@ -170,10 +175,11 @@ public:
     }
 
     uint64_t draft_start_ns() const noexcept { return draft_start_ns_; }
-    // `drafted_ns` is a time at which the token was not there yet; 0 leaves the delay out.
-    void draft_read(uint64_t drafted_ns, uint64_t at_ns, uint64_t misses) noexcept {
+    // A finished draft read of `misses` rows. `drafted_ns` is a time at which the token was not there
+    // yet; 0 leaves the delay out. `submitted_ns`: when the drive got the read, from stamp_now().
+    void draft_read(uint64_t drafted_ns, uint64_t submitted_ns, uint64_t misses) noexcept {
         draft_misses_.fetch_add(misses, std::memory_order_relaxed);
-        if (drafted_ns != 0u && at_ns > drafted_ns) store_max(draft_to_submit_ns_, at_ns - drafted_ns);
+        if (drafted_ns != 0u && submitted_ns > drafted_ns) store_max(draft_to_submit_ns_, submitted_ns - drafted_ns);
     }
     void rows_local(uint64_t at_ns, uint64_t misses) noexcept {
         misses_.fetch_add(misses, std::memory_order_relaxed);

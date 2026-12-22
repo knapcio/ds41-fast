@@ -2758,9 +2758,12 @@ private:
         if (!lease) return;
         const size_t max_slab_pages = lease.bytes() / ds41::engram::kPageBytes;
         if (max_slab_pages == 0u) return;
-        if (stall_log_ && li == 0) {
-            stall_.draft_read(drafted_ns, ds41::engram_stall::now_ns(), sc.miss_indices.size());
-        }
+        // Stall log: the reader stamps the time at which the drive gets the first read. It counts only once
+        // the rows are there; after a failed read the batch reads them again and counts them itself.
+        const bool stall_timed = stall_log_ && li == 0;
+        uint64_t submitted_ns = 0u;
+        const ds41::engram::RawUringEngramReader::SubmitNotifyFn on_submit =
+            stall_timed ? &ds41::engram_stall::stamp_now : nullptr;
 
         if (ls.is_packed4k) {
             auto& tasks = sc.coalesce_plan.mutable_tasks();
@@ -2785,7 +2788,9 @@ private:
                     ds41::engram::kPhysicalRowBytes,
                     static_cast<uint32_t>(ds41::engram::kPhysicalRowBytes),
                     ds41::engram::ReadMode::Auto,
-                    K)) {
+                    K,
+                    on_submit,
+                    &submitted_ns)) {
                 return;
             }
         } else {
@@ -2813,7 +2818,8 @@ private:
                 reqs[j].dst_buf = lease.slice(j * ds41::engram::kPageBytes, ds41::engram::kPageBytes);
                 reqs[j].byte_len = static_cast<uint32_t>(ds41::engram::kPageBytes);
             }
-            if (!ls.reader->read_batch(reqs.data(), static_cast<uint32_t>(reqs.size()))) return;
+            if (!ls.reader->read_batch(reqs.data(), static_cast<uint32_t>(reqs.size()),
+                                       ds41::engram::ReadMode::Auto, on_submit, &submitted_ns)) return;
             const auto* slab_base = static_cast<const uint8_t*>(lease.data());
             auto copy_from = [&](uint64_t abs_off, uint8_t* dst, size_t nbytes) {
                 size_t done = 0;
@@ -2835,6 +2841,8 @@ private:
                           dst264 + ds41::engram::kPhysicalFp8Bytes, ds41::engram::kPhysicalScaleBytes);
             }
         }
+
+        if (stall_timed) stall_.draft_read(drafted_ns, submitted_ns, sc.miss_indices.size());
 
         for (uint32_t raw_i : sc.miss_indices) {
             (void)scache.insert(key_layer, sc.owned_gids[raw_i],
@@ -3822,6 +3830,7 @@ private:
 
         // Synchronous fallback path (e.g. direct call without start_prefetch_for_batch)
         wait_prefetch_idle();
+        if (stall_log_ && li == 0) stall_.begin_batch(apst_keepalive_.clock(), ds41::engram_stall::now_ns());
         if (!wait_h2d_event_safe(sync_h2d_ev_, sync_h2d_ev_recorded_, sync_h2d_stream_, "sync_buf_reuse")) {
             return ds41::runtime::EngramFetchStatus::ERROR;
         }
