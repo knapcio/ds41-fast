@@ -20,6 +20,15 @@
 // admissible (K, forks) pair. tests/test_c1_opt_tree_host.cpp checks this against
 // enumeration.
 //
+// Confident long chains keep the shipped plan: the shipped depth rule verifies
+// kKeepShippedFromK or more drafted tokens and the confidence head expects all of
+// them to be accepted with probability >= kKeepShippedReach. On recorded greedy
+// steps this planner added a sibling to 9-20 % of those chains and gained nothing
+// from it (-0.5..+0.1 % on them, by cohort); below that probability it still gains.
+// Leaving them alone also keeps what follows the depth choice unchanged on repetitive
+// output such as JSON: the copied rows appended after a full draft, and the
+// K = 5 -> 7 width ladder, which needs five accepted tokens.
+//
 // q and s come from two small frozen logistic models of the confidence head and
 // the draft's top-2 probabilities. The raw probabilities are not good enough: in
 // offline replay the same planner loses its whole gain without them.
@@ -57,6 +66,10 @@ struct OptTreeWeights {
 inline constexpr OptTreeWeights kOptTreeWeights{
     {-0.4152, 0.6650, 0.4123}, -1.055, {-0.6747, 0.5876, 0.4436}};
 
+// The shipped plan is kept as is from this shipped depth and full-acceptance probability.
+inline constexpr int    kKeepShippedFromK = 5;
+inline constexpr double kKeepShippedReach = 0.4;
+
 struct OptTreeConfig {
     bool enabled = false; // DS41_C1_OPT_TREE
 
@@ -66,7 +79,7 @@ struct OptTreeConfig {
         return cfg;
     }
 
-    // Startup agreement tag over the weights; 0 when off, so the default digest is unchanged.
+    // Startup agreement tag over the weights and the limits; 0 when off, so the default digest is unchanged.
     uint64_t digest_u64() const noexcept {
         if (!enabled) return 0ULL;
         uint64_t h = 14695981039346656037ULL;
@@ -79,10 +92,12 @@ struct OptTreeConfig {
         const auto mix_w = [&mix](double w) noexcept {
             mix(static_cast<uint64_t>(std::llround(w * 10000.0)));
         };
-        mix(0x4F50545452454531ULL); // "OPTTREE1"
+        mix(0x4F50545452454532ULL); // "OPTTREE2"
         for (const double w : kOptTreeWeights.primary) mix_w(w);
         mix_w(kOptTreeWeights.deep);
         for (const double w : kOptTreeWeights.sibling) mix_w(w);
+        mix(static_cast<uint64_t>(kKeepShippedFromK));
+        mix_w(kKeepShippedReach);
         return h;
     }
 };
@@ -93,7 +108,7 @@ struct OptTreePlan {
     static constexpr int kMaxM     = 8;
     static constexpr int kMaxForks = 4;
 
-    bool   valid = false;          // false: unusable inputs, keep the shipped planner
+    bool   valid = false;          // false: confident long chain or unusable inputs, keep the shipped planner
     int    k = 0;
     int    num_forks = 0;
     int    fork_depth[kMaxForks] = {-1, -1, -1, -1}; // best first, always < k
@@ -114,11 +129,12 @@ inline bool is_prob(double p) noexcept { return std::isfinite(p) && p >= 0.0 && 
 
 // conf, p1, p2: k_avail entries. sibling_ok[d] = the runner-up at d is a usable token.
 // hurdle_tps: TreeRenewalState::current_hurdle_tps().
+// shipped_k: depth the shipped rule picks for this draft (0 = no limit, for tests).
 inline OptTreePlan plan_opt_tree(
     int k_avail, const float* conf, const double* p1, const double* p2, const bool* sibling_ok,
     int max_forks, int max_rows, double hurdle_tps, const TreeCostV2Config& cost,
     double kv_ms = 0.0, const double* plant_t_ms = nullptr,
-    const OptTreeWeights& w = kOptTreeWeights) noexcept {
+    const OptTreeWeights& w = kOptTreeWeights, int shipped_k = 0) noexcept {
     using namespace opt_tree_detail;
     constexpr int kDeepFrom = 5; // zero-based: sixth draft position onwards
     OptTreePlan plan{};
@@ -137,6 +153,12 @@ inline OptTreePlan plan_opt_tree(
             plan.s[d] = (1.0 - plan.q[d]) *
                 sigmoid(w.sibling[0] + w.sibling[1] * logit(share) + w.sibling[2] * lc);
         }
+    }
+
+    if (shipped_k >= kKeepShippedFromK && shipped_k <= n) {
+        double all = 1.0; // P(the whole shipped chain is accepted), by the confidence head
+        for (int d = 0; d < shipped_k; ++d) all *= conf[d];
+        if (all >= kKeepShippedReach) return plan;
     }
 
     const double lambda = hurdle_tps * 0.001;
