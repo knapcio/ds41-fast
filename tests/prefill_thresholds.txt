@@ -170,7 +170,6 @@
 1 29_decode_forward.cuh: M >= 16
 3 29_decode_forward.cuh: M >= 16384
 1 29_decode_forward.cuh: M >= 3584
-1 29_decode_forward.cuh: M >= 64
 1 29_decode_forward.cuh: cur_M_q <= 1024
 1 29_decode_forward.cuh: cur_M_q > 128
 2 29_decode_forward.cuh: cur_M_q > 96

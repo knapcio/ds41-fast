@@ -5582,9 +5582,11 @@ static __global__ void lctx_decode_cutoffs_kernel(
     }
 }
 
-template <int Q_GRP, int TOP_K = kIndexTopK, bool FORKS = false, bool SCREEN = false>
-__global__ __launch_bounds__((Q_GRP == 6 ? 192 : 256), (Q_GRP == 6 ? 3 : 2))
-void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
+// Score rows [m0, row_end) on page split `split_id` of `num_splits`. Every load, short-row write and
+// histogram flush is predicated on these rows. The order of the sums inside a score does not depend
+// on Q_GRP, the split or the neighbouring rows, so any grouping gives the same bits.
+template <int Q_GRP, int TOP_K, bool FORKS, bool SCREEN>
+__device__ __forceinline__ void lctx_mq_radix_score_rows(
     const PackedIndexQuery* __restrict__ iq_packed,
     const float* __restrict__ iw,
     const int32_t* __restrict__ slot_ids,
@@ -5596,24 +5598,15 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
     int32_t* __restrict__ out_topk,
     int32_t* __restrict__ out_topk_n,
     int32_t* __restrict__ cand_count,
-    int M, int layer_id, int src_idx, int ratio, int max_pages_per_slot,
-    int num_splits, int score_stride,
-    int tp_rank = 0, int tp_world = 1,
-    int max_c_len_global = 0,
-    bool seed_only = false, const int32_t* cutoffs = nullptr,
-    ds41::runtime::LctxQueryGroups groups = {}
+    int m0, int row_end, int layer_id, int src_idx, int ratio, int max_pages_per_slot,
+    int split_id, int num_splits, int score_stride,
+    int tp_rank, int tp_world, int max_c_len_global,
+    bool seed_only, const int32_t* cutoffs
 ) {
     static_assert(Q_GRP == 1 || Q_GRP == 2 || Q_GRP == 4 || Q_GRP == 6 || Q_GRP == 8,
                   "Q_GRP must be 1, 2, 4, 6, or 8");
     constexpr int THREADS = (Q_GRP == 6) ? 192 : 256;
     constexpr int WARPS_PER_Q = (Q_GRP == 1) ? 8 : (Q_GRP == 2) ? 4 : (Q_GRP == 4) ? 2 : 1;
-
-    const int split_id = static_cast<int>(blockIdx.x);
-    const int group = static_cast<int>(blockIdx.y);
-    const int m0 = groups.count ? groups.offsets[group] : group * Q_GRP;
-    // Predicate every load, short-row write and histogram flush on this run.
-    const int row_end = groups.count ? groups.offsets[group + 1] : M;
-    if (m0 >= M || split_id >= num_splits) return;
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int wid  = tid >> 5;
@@ -5878,6 +5871,80 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
                 if (c != 0u) atomicAdd(g_hist + b, c);
             }
         }
+    }
+}
+
+template <int Q_GRP, int TOP_K = kIndexTopK, bool FORKS = false, bool SCREEN = false>
+__global__ __launch_bounds__((Q_GRP == 6 ? 192 : 256), (Q_GRP == 6 ? 3 : 2))
+void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
+    const PackedIndexQuery* __restrict__ iq_packed,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ page_tables,
+    const PackedIndexPage* __restrict__ idx_k_packed_pool,
+    uint32_t* __restrict__ d_ord_scores,
+    uint32_t* __restrict__ d_hist0,
+    int32_t* __restrict__ out_topk,
+    int32_t* __restrict__ out_topk_n,
+    int32_t* __restrict__ cand_count,
+    int M, int layer_id, int src_idx, int ratio, int max_pages_per_slot,
+    int num_splits, int score_stride,
+    int tp_rank = 0, int tp_world = 1,
+    int max_c_len_global = 0,
+    bool seed_only = false, const int32_t* cutoffs = nullptr
+) {
+    const int split_id = static_cast<int>(blockIdx.x);
+    const int m0 = static_cast<int>(blockIdx.y) * Q_GRP;
+    if (m0 >= M || split_id >= num_splits) return;
+    lctx_mq_radix_score_rows<Q_GRP, TOP_K, FORKS, SCREEN>(
+        iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
+        d_ord_scores, d_hist0, out_topk, out_topk_n, cand_count,
+        m0, M, layer_id, src_idx, ratio, max_pages_per_slot, split_id, num_splits, score_stride,
+        tp_rank, tp_world, max_c_len_global, seed_only, cutoffs);
+}
+
+// The groups are read at replay (see LctxGroupGrid), and every group runs the variant of its own
+// width: a single row gets all eight warps, also next to a group of eight.
+template <int TOP_K, bool SCREEN>
+__global__ __launch_bounds__(256, 2)
+void lctx_csa2_indexer_grouped_radix_score_kernel(
+    const PackedIndexQuery* __restrict__ iq_packed,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ page_tables,
+    const PackedIndexPage* __restrict__ idx_k_packed_pool,
+    uint32_t* __restrict__ d_ord_scores,
+    uint32_t* __restrict__ d_hist0,
+    int32_t* __restrict__ out_topk,
+    int32_t* __restrict__ out_topk_n,
+    int32_t* __restrict__ cand_count,
+    const ds41::runtime::LctxQueryGroups* __restrict__ groups,
+    ds41::runtime::LctxGroupGrid grid,
+    int layer_id, int src_idx, int ratio, int max_pages_per_slot, int score_stride,
+    bool seed_only, const int32_t* cutoffs
+) {
+    const int count = groups->count;
+    if (count == 0) return;
+    const int splits = grid.splits(count);
+    const int block = static_cast<int>(blockIdx.x);
+    const int group = block / splits;
+    if (group >= count) return;
+    const int m0 = groups->first[group];
+    const int row_end = groups->first[group + 1];
+    auto score = [&](auto width) {
+        lctx_mq_radix_score_rows<decltype(width)::value, TOP_K, false, SCREEN>(
+            iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
+            d_ord_scores, d_hist0, out_topk, out_topk_n, cand_count,
+            m0, row_end, layer_id, src_idx, ratio, max_pages_per_slot, block % splits, splits, score_stride,
+            0, 1, 0, seed_only, cutoffs);
+    };
+    switch (ds41::runtime::lctx_group_width(row_end - m0)) {
+        case 1:  score(std::integral_constant<int, 1>{}); break;
+        case 2:  score(std::integral_constant<int, 2>{}); break;
+        case 4:  score(std::integral_constant<int, 4>{}); break;
+        default: score(std::integral_constant<int, 8>{}); break;
     }
 }
 
@@ -6232,7 +6299,9 @@ inline void launch_decode_indexer_mxf4_radix(
     bool graph_safe = false,
     int qgrp_override = 0,
     bool fork_aware = false, bool cert_prune = false,
-    ds41::runtime::LctxQueryGroups groups = {}
+    // Device address of the row groups of these M rows, read at replay. Replaces the uniform query
+    // groups (tp_world == 1 only).
+    const ds41::runtime::LctxQueryGroups* groups = nullptr
 ) {
     const int total_pages = (max_c_len + 63) >> 6;
     const int pages_per_rank = (total_pages + tp_world - 1) / tp_world;
@@ -6244,46 +6313,75 @@ inline void launch_decode_indexer_mxf4_radix(
     const bool dyn_graph_tp1 = (tp_world == 1 && graph_safe);
 
     if (rank_pages > 0 || dyn_graph_tp1) {
+        const int target_ctas = (rank_len >= 16384 || (dyn_graph_tp1 && max_c_len >= 16384)) ? 96 : 48;
+        const int eff_pages = dyn_graph_tp1 ? std::max(rank_pages, (ws.max_c_len + 63) >> 6) : rank_pages;
+        const int min_splits = std::max(1, (eff_pages + 1022) / 1023);
+        // A key cutoff cannot certify exclusion from the best 2048 blocks.
+        const bool certify = cert_prune && ds41::runtime::csa2_cert_layer(layer_id) && TOP_K <= kDecodeSeedKeys &&
+            (dyn_graph_tp1 || rank_len > kDecodeSeedKeys);
+        constexpr int seed_pages = kDecodeSeedKeys / 64;
+        // score(screen): the whole scan, or its seed pages and then the pages the cutoffs leave.
+        auto run_passes = [&](auto score) {
+            score(std::false_type{});
+            if (certify) {
+                lctx_decode_cutoffs_kernel<TOP_K><<<M, 256, 0, stream>>>(
+                    ws.d_hist0, iq_packed, iw, positions, ratio,
+                    rank_pg0 * 64, dyn_graph_tp1 ? score_stride : rank_len, ws.d_piv_idx);
+                score(std::true_type{});
+            }
+        };
+        auto run_groups = [&] {
+            using ds41::runtime::LctxGroupGrid;
+            using ds41::runtime::LctxQueryGroups;
+            // A captured launch also serves later, longer contexts: do not size it for this length.
+            const int budget = dyn_graph_tp1 ? 96 : target_ctas;
+            const LctxGroupGrid scan{budget, min_splits,
+                                     dyn_graph_tp1 ? std::max(budget, min_splits) : std::max(1, rank_pages)};
+            // One seed page per block up to eight groups. With more groups the blocks take several.
+            const LctxGroupGrid seed{8 * seed_pages, 1, seed_pages};
+            // The width of the groups is unknown here. Reserve the histograms of the widest.
+            const size_t smem = 8704 + static_cast<size_t>(ds41::runtime::lctx_group_width(
+                std::min(M, LctxQueryGroups::max_width))) * kLctxRadixBins0 * 2;
+            run_passes([&](auto screen) {
+                constexpr bool SCREEN = decltype(screen)::value;
+                const LctxGroupGrid grid = (certify && !SCREEN) ? seed : scan;
+                lctx_csa2_indexer_grouped_radix_score_kernel<TOP_K, SCREEN>
+                    <<<grid.blocks(M), 256, smem, stream>>>(
+                        iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
+                        ws.d_ord_scores, ws.d_hist0, out_topk, out_topk_n, cand_count, groups, grid,
+                        layer_id, src_idx, ratio, max_pages_per_slot, score_stride,
+                        certify && !SCREEN, SCREEN ? ws.d_piv_idx : nullptr);
+            });
+        };
         auto run_q = [&](auto q_tag) {
             constexpr int QG = decltype(q_tag)::value;
             constexpr int THREADS = (QG == 6) ? 192 : 256;
             constexpr size_t SMEM = 8704 + QG * kLctxRadixBins0 * 2;
-            const int n_qgrp = groups.count ? groups.count : (M + QG - 1) / QG;
-            const int target_ctas = (rank_len >= 16384 || (dyn_graph_tp1 && max_c_len >= 16384)) ? 96 : 48;
-            const int eff_pages = dyn_graph_tp1 ? std::max(rank_pages, (ws.max_c_len + 63) >> 6) : rank_pages;
-            const int min_splits = std::max(1, (eff_pages + 1022) / 1023);
+            const int n_qgrp = (M + QG - 1) / QG;
             int num_splits = std::max(min_splits, target_ctas / n_qgrp);
             if (!dyn_graph_tp1) {
                 num_splits = std::min(num_splits, std::max(1, rank_pages));
             }
-            // A key cutoff cannot certify exclusion from the best 2048 blocks.
-            const bool certify = cert_prune && ds41::runtime::csa2_cert_layer(layer_id) && TOP_K <= kDecodeSeedKeys &&
-                (dyn_graph_tp1 || rank_len > kDecodeSeedKeys);
-            auto score = [&](auto forks, auto screen, int splits) {
-                lctx_csa2_indexer_mq_mxf4_radix_score_kernel<QG, TOP_K,
-                    decltype(forks)::value, decltype(screen)::value>
-                    <<<dim3(splits, n_qgrp), THREADS, SMEM, stream>>>(
-                        iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
-                        ws.d_ord_scores, ws.d_hist0, out_topk, out_topk_n, cand_count,
-                        M, layer_id, src_idx, ratio, max_pages_per_slot, splits, score_stride,
-                        tp_rank, tp_world, (tp_world > 1) ? max_c_len : 0,
-                        certify && !screen, screen ? ws.d_piv_idx : nullptr, groups);
-            };
             auto run = [&](auto forks) {
-                score(forks, std::false_type{}, certify ? kDecodeSeedKeys / 64 : num_splits);
-                if (certify) {
-                    lctx_decode_cutoffs_kernel<TOP_K><<<M, 256, 0, stream>>>(
-                        ws.d_hist0, iq_packed, iw, positions, ratio,
-                        rank_pg0 * 64, dyn_graph_tp1 ? score_stride : rank_len, ws.d_piv_idx);
-                    score(forks, std::true_type{}, num_splits);
-                }
+                run_passes([&](auto screen) {
+                    constexpr bool SCREEN = decltype(screen)::value;
+                    const int splits = (certify && !SCREEN) ? seed_pages : num_splits;
+                    lctx_csa2_indexer_mq_mxf4_radix_score_kernel<QG, TOP_K, decltype(forks)::value, SCREEN>
+                        <<<dim3(splits, n_qgrp), THREADS, SMEM, stream>>>(
+                            iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
+                            ws.d_ord_scores, ws.d_hist0, out_topk, out_topk_n, cand_count,
+                            M, layer_id, src_idx, ratio, max_pages_per_slot, splits, score_stride,
+                            tp_rank, tp_world, (tp_world > 1) ? max_c_len : 0,
+                            certify && !SCREEN, SCREEN ? ws.d_piv_idx : nullptr);
+                });
             };
             if constexpr (QG > 1) {
                 if (fork_aware) return run(std::true_type{});
             }
             run(std::false_type{});
         };
-        if (qgrp_override == 1)           run_q(std::integral_constant<int, 1>{});
+        if (groups != nullptr && tp_world == 1) run_groups();
+        else if (qgrp_override == 1)      run_q(std::integral_constant<int, 1>{});
         else if (qgrp_override == 2)      run_q(std::integral_constant<int, 2>{});
         else if (qgrp_override == 4)      run_q(std::integral_constant<int, 4>{});
         else if (qgrp_override == 6)      run_q(std::integral_constant<int, 6>{});

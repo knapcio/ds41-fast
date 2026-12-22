@@ -3540,6 +3540,9 @@ private:
     float*         h_fwd_temps_     = nullptr; // Pass 16J: pinned [max_M]
     ds41::p17g::DecodeMetaSlab* d_dec_meta_slab_ = nullptr; // Pass 17G: fixed-address contiguous decode metadata slab (M <= 96)
     ds41::p17g::DecodeMetaSlab* h_dec_meta_slab_ = nullptr; // Pass 17G: pinned host mirror for 1-DMA batched H2D
+    // DS41_CSA2_SHARED_BIGM: row groups of the running decode step in d_dec_meta_slab_, one entry per
+    // indexer tile. Null outside such a step: the indexers then use their uniform query groups.
+    const LctxQueryGroups* d_csa2_groups_ = nullptr;
     uint64_t*      d_sample_seeds_  = nullptr; // [max_M]
     uint64_t*      d_sample_pos_    = nullptr; // [max_M]
     float*         d_sample_temps_  = nullptr; // [max_M]

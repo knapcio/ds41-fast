@@ -218,7 +218,8 @@ struct alignas(64) DecodeMetaSlab {
     uint64_t          sample_seeds[kMaxM];
     uint64_t          sample_pos[kMaxM];
     float             sample_temps[kMaxM];
-    int32_t           batch_win_prev[kMaxM * ds41::kSwaWindow];
+    ds41::runtime::LctxQueryGroups csa2_groups[ds41::runtime::kLctxMaxTiles]; // DS41_CSA2_SHARED_BIGM
+    alignas(64) int32_t batch_win_prev[kMaxM * ds41::kSwaWindow];
 };
 
 static_assert(offsetof(DecodeMetaSlab, slot_ids)       % 64u == 0u, "slot_ids 64B align");
@@ -231,6 +232,7 @@ static_assert(offsetof(DecodeMetaSlab, fork_meta)      % 64u == 0u, "fork_meta 6
 static_assert(offsetof(DecodeMetaSlab, sample_seeds)   % 64u == 0u, "sample_seeds 64B align");
 static_assert(offsetof(DecodeMetaSlab, sample_pos)     % 64u == 0u, "sample_pos 64B align");
 static_assert(offsetof(DecodeMetaSlab, sample_temps)   % 64u == 0u, "sample_temps 64B align");
+static_assert(offsetof(DecodeMetaSlab, csa2_groups)    % 64u == 0u, "csa2_groups 64B align");
 static_assert(offsetof(DecodeMetaSlab, batch_win_prev) % 64u == 0u, "batch_win_prev 64B align");
 
 inline constexpr size_t decode_meta_slab_copy_bytes(int M, bool include_win_prev = true) noexcept {

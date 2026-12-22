@@ -93,7 +93,8 @@ static void check_waves() {
 static rt::DecodeGraphKey key_for(const std::vector<int32_t>& ids) {
     rt::DecodeGraphKey key{};
     key.M = static_cast<int>(ids.size());
-    key.lctx_runs = rt::lctx_run_mask(ids.data(), key.M);
+    const bool same = std::all_of(ids.begin(), ids.end(), [&](int32_t id) { return id == ids[0]; });
+    key.mixed_slots = rt::decode_slot_layout(key.M, same, /*longctx=*/true, /*grouped=*/false, /*skip=*/0).mixed_slots;
     return key;
 }
 
@@ -142,8 +143,10 @@ static void check_graph_keys() {
         for (int mask = 0; mask < (1 << (M - 1)); ++mask) {
             std::vector<int32_t> ids(M);
             for (int i = 1; i < M; ++i) ids[i] = ids[i - 1] + ((mask >> (i - 1)) & 1);
-            assert(keys.insert(key_for(ids)).second);
+            keys.insert(key_for(ids));
         }
+        // One slot or several, never where the runs end.
+        assert(keys.size() == (M == 1 ? 1u : 2u));
     }
     std::vector<int32_t> ids(96);
     const auto flat = key_for(ids);
