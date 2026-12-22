@@ -1119,6 +1119,11 @@ $(BUILD)/test_p16e_indexer_gpu: tests/test_p16e_indexer_gpu.cu src/gpu_direct_ri
 test-prefill-indexer-q8-gpu: $(BUILD)/test_p16e_indexer_gpu
 	./$< 4
 
+# Only the Q8 -> Q4 -> Q8 chunk sequences on one certificate workspace (no speed gate).
+.PHONY: test-prefill-indexer-fallback-gpu
+test-prefill-indexer-fallback-gpu: $(BUILD)/test_p16e_indexer_gpu
+	./$< fallback
+
 .PHONY: test-p37b-gpu
 test-p37b-gpu: $(BUILD)/test_p37b_prefill_17k_gpu
 	./$<

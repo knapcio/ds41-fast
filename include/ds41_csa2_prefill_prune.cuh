@@ -121,6 +121,15 @@ inline bool env_prefill_indexer_q8() noexcept {
     return parse_prefill_indexer_q8(std::getenv("DS41_PREFILL_INDEXER_Q8"));
 }
 
+// One Q8 CTA fills an SM. Below 48 SMs x 8 queries the Q4 kernel spreads over more SMs.
+inline constexpr int kPrefillIndexerQ8MinM = 384;
+
+// Whether a launch takes the Q8 kernels. `rows` are the rows of this rank: when a chunk does not divide by
+// four, the last rank gets fewer than the others and can take the Q4 kernels while they take Q8.
+inline bool prefill_indexer_takes_q8(bool enabled, int rows, int slot, int src_idx) noexcept {
+    return enabled && slot >= 0 && src_idx >= 0 && rows >= kPrefillIndexerQ8MinM;
+}
+
 // Pure decision helper for Ring-Direct Strided Causal Encoder Indexer (unit-testable on host!):
 //   - mode == 0: force OFF
 //   - mode == 1: force ON (down to max_c_len >= 4096, even on mock/non-Direct-MR comm for tests)
@@ -945,33 +954,38 @@ __global__ __launch_bounds__(256, 2) void csa2_prefill_indexer_mxf4_pruned_q4_25
     __syncthreads();
 
     const int n_seed = sm_n_seed;
-    auto flush_if_needed = [&](bool force) {
-        bool flushed = false;
+    // Ends a scoring step: waits for every warp, then merges the candidates of each query whose buffer is
+    // nearly full (`force`: of each query that has any). `want_flush` is the result of score_loaded_page().
+    auto sync_and_flush = [&](bool want_flush, bool force) {
+        // The counters may be read only behind this barrier: before it the query's other warp can still add
+        // to them. Until the flush is over no warp appends again.
+        if (__syncthreads_or(force || want_flush) == 0) return;
+        const int min_cand = force ? 1 : (kPerQCnd - 64);
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            if (force ? (sm_n_cand[q] > 0) : (sm_n_cand[q] >= kPerQCnd - 64)) {
-                const int top_off = q * kIndexTopK;
-                const int cnd_off = q * kPerQCnd;
-                const int nc = sm_n_cand[q];
-                for (int i = nc + tid; i < kPerQCnd; i += 256) {
-                    sm_cnd_v[cnd_off + i] = -CUDART_INF_F;
-                    sm_cnd_i[cnd_off + i] = -1;
-                }
-                __syncthreads();
-                ds41::longctx::lctx_bitonic_merge_top512_nt<256, kPerQCnd>(
-                    sm_top_v + top_off, sm_top_i + top_off, sm_cnd_v + cnd_off, sm_cnd_i + cnd_off, tid);
-                if (tid == 0) sm_n_cand[q] = 0;
-                __syncthreads();
-                flushed = true;
+            const int nc = sm_n_cand[q];
+            if (nc < min_cand) continue;
+            const int top_off = q * kIndexTopK;
+            const int cnd_off = q * kPerQCnd;
+            for (int i = nc + tid; i < kPerQCnd; i += 256) {
+                sm_cnd_v[cnd_off + i] = -CUDART_INF_F;
+                sm_cnd_i[cnd_off + i] = -1;
             }
+            __syncthreads();
+            ds41::longctx::lctx_bitonic_merge_top512_nt<256, kPerQCnd>(
+                sm_top_v + top_off, sm_top_i + top_off, sm_cnd_v + cnd_off, sm_cnd_i + cnd_off, tid);
+            if (tid == 0) sm_n_cand[q] = 0;
+            __syncthreads();
         }
-        if (flushed) {
-            my_tv = sm_top_v[my_q * kIndexTopK + kIndexTopK - 1];
-            my_ti = sm_top_i[my_q * kIndexTopK + kIndexTopK - 1];
-        }
+        my_tv = sm_top_v[my_q * kIndexTopK + kIndexTopK - 1];
+        my_ti = sm_top_i[my_q * kIndexTopK + kIndexTopK - 1];
+        __syncthreads(); // every warp has read all four counters before any warp appends again
     };
 
-    auto score_loaded_page = [&](int pg_i, int st, bool do_score) {
+    // Returns true in the thread whose append left its query without room for another page. The last append
+    // to a query knows the final count from the atomic, so nothing shared is read before the next barrier.
+    auto score_loaded_page = [&](int pg_i, int st, bool do_score) -> bool {
+        bool want_flush = false;
         const int base = pg_i << 6;
         if (do_score && my_active && base < my_c_len) {
             const uint4*    sv = smK_val + st * 256;
@@ -989,7 +1003,10 @@ __global__ __launch_bounds__(256, 2) void csa2_prefill_indexer_mxf4_pruned_q4_25
                     const uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
                     const int cnt_w = __popc(mask);
                     int base_w = 0;
-                    if (lane == 0 && cnt_w > 0) base_w = atomicAdd(&sm_n_cand[my_q], cnt_w);
+                    if (lane == 0 && cnt_w > 0) {
+                        base_w = atomicAdd(&sm_n_cand[my_q], cnt_w);
+                        want_flush |= (base_w + cnt_w >= kPerQCnd - 64);
+                    }
                     base_w = __shfl_sync(0xFFFFFFFFu, base_w, 0);
                     if (pass) {
                         const int pc = base_w + __popc(mask & lmask);
@@ -1001,6 +1018,7 @@ __global__ __launch_bounds__(256, 2) void csa2_prefill_indexer_mxf4_pruned_q4_25
                 }
             }
         }
+        return want_flush;
     };
 
     // ------------------------------------------------------------------------
@@ -1022,13 +1040,12 @@ __global__ __launch_bounds__(256, 2) void csa2_prefill_indexer_mxf4_pruned_q4_25
                 const int phn = __ldg(pt + pn);
                 issue_page((phn >= 0) ? (idx_k_packed_pool + phn) : nullptr, nxt, true, pn);
             }
-            score_loaded_page(sm_seed_pg[si], cur, true);
+            const bool want_flush = score_loaded_page(sm_seed_pg[si], cur, true);
             if (has_nxt) ds41::longctx::lctx_cp_async_wait0();
-            __syncthreads();
-            flush_if_needed(false);
+            sync_and_flush(want_flush, /*force=*/false);
             cur = nxt;
         }
-        flush_if_needed(true); // Unconditional flush so my_tv / my_ti are immediately live!
+        sync_and_flush(false, /*force=*/true); // Unconditional flush so my_tv / my_ti are immediately live!
     }
 
     // ------------------------------------------------------------------------
@@ -1149,10 +1166,9 @@ __global__ __launch_bounds__(256, 2) void csa2_prefill_indexer_mxf4_pruned_q4_25
                 issue_page((phn >= 0) ? (idx_k_packed_pool + phn) : nullptr, nxt, true, pgn);
             }
             const bool my_need = ((my_q_mask >> b_cur) & 1ull) != 0ull;
-            score_loaded_page((sp << 6) + b_cur, cur, my_need);
+            const bool want_flush = score_loaded_page((sp << 6) + b_cur, cur, my_need);
             if (has_nxt) ds41::longctx::lctx_cp_async_wait0();
-            __syncthreads();
-            flush_if_needed(false);
+            sync_and_flush(want_flush, /*force=*/false);
             if (!has_nxt) break;
             b_cur = b_nxt;
             cur = nxt;
@@ -1264,7 +1280,6 @@ __global__ __launch_bounds__(512, 1) void csa2_prefill_indexer_mxf4_pruned_q8_51
 
     __shared__ int32_t  sm_c_len[Q];
     __shared__ int32_t  sm_n_cand[Q];
-    __shared__ int32_t  sm_flush;
     __shared__ int32_t  sm_n_seed;
     __shared__ int32_t  sm_seed_cand_pg[kQ8SeedCands];
     __shared__ int32_t  sm_seed_pg[kSeedMaxPages];
@@ -1276,7 +1291,6 @@ __global__ __launch_bounds__(512, 1) void csa2_prefill_indexer_mxf4_pruned_q8_51
         sm_c_len[tid]  = (m0 + tid < M) ? ((positions[m0 + tid] + 1) / ratio) : 0;
         sm_n_cand[tid] = 0;
     }
-    if (tid == 0) sm_flush = 0;
     __syncthreads();
 
     int max_c_len = 0;
@@ -1530,28 +1544,27 @@ __global__ __launch_bounds__(512, 1) void csa2_prefill_indexer_mxf4_pruned_q8_51
                 const int nxt_b = next_page(phase, need_nb);
                 const bool has_nxt = (nxt_a >= 0);
                 if (has_nxt) issue(stage ^ 1, nxt_a, nxt_b);
+                bool want_flush = false;
                 if (my_active) {
                     #pragma unroll
                     for (int h = 0; h < 2; ++h) {
                         const int pg = h ? cur_b : cur_a;
                         if ((h ? need_b : need_a) && pg >= 0 && (pg << 6) < my_c_len) {
-                            lctx_q8_score_page<kQ8CandCap>(
+                            want_flush |= lctx_q8_score_page<kQ8CandCap>(
                                 qr, smK_val + (stage * 2 + h) * 256, smK_sc + (stage * 2 + h) * 64,
                                 pg << 6, my_c_len, nw, lane, my_tv, my_ti,
-                                cnd_v, cnd_i, &sm_n_cand[my_q], &sm_flush);
+                                cnd_v, cnd_i, &sm_n_cand[my_q]);
                         }
                     }
                 }
                 if (has_nxt) lctx_cp_async_wait0();
                 // Also at the end of a phase: the seeds must set the threshold before screening.
-                // A reducing barrier: a plain read after the barrier could already see the next step's flag.
-                if (__syncthreads_or(sm_flush != 0 || !has_nxt) != 0) {
+                if (__syncthreads_or(want_flush || !has_nxt) != 0) {
                     const int nc = sm_n_cand[my_q];
                     lctx_q8_merge_top512<kQ8CandCap>(top_v, top_i, cnd_v, cnd_i, nc, t64, my_active && nc > 0);
                     my_tv = top_v[kIndexTopK - 1];
                     my_ti = top_i[kIndexTopK - 1];
                     if (t64 == 0) sm_n_cand[my_q] = 0;
-                    if (tid == 0) sm_flush = 0;
                     __syncthreads();
                 }
                 if (!has_nxt) break;
@@ -1674,6 +1687,49 @@ inline cudaError_t launch_prefill_indexer_mxf4_csa2_pruned_q8(
         ws.d_super_c, ws.d_r_lo, ws.d_r_hi,
         out_topk, out_topk_n, M, src_idx, ratio, max_pages_per_slot, ws.d_stats);
     return cudaPeekAtLastError();
+}
+
+// The page-pruned prefill indexer with its certificates. The runtime launches it only through this function,
+// and the GPU test calls the same one. `ws` has one area of ws.max_pages pages per KV source; `certs` says
+// what the areas hold.
+inline cudaError_t launch_prefill_indexer_mxf4_pruned_tracked(
+    const ds41::longctx::PackedIndexQuery* iq_packed,
+    const float* iw,
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    const int32_t* page_tables,
+    const ds41::longctx::PackedIndexPage* idx_k_packed_pool,
+    const Csa2PrefillCertWorkspace& ws,
+    CertTracker& certs,
+    bool q8, // prefill_indexer_takes_q8()
+    int32_t* out_topk,
+    int32_t* out_topk_n,
+    int32_t* cand_blocks,
+    int32_t* cand_count,
+    int M, int slot, int max_c_len, int layer_id, int src_idx, int ratio, int max_pages_per_slot,
+    cudaStream_t stream
+) {
+    if (M <= 0) return cudaSuccess;
+    const CertLaunch cl = begin_cert_launch(certs, q8, slot, src_idx, max_c_len, ws.max_pages);
+    Csa2PrefillCertWorkspace area = ws; // a view, never released
+    area.d_super_c += cl.first_page / kSuperPagePages;
+    area.d_r_lo    += cl.first_page;
+    area.d_r_hi    += cl.first_page;
+    const cudaError_t st = launch_build_page_certs(
+        page_tables, idx_k_packed_pool, area, slot, src_idx, max_pages_per_slot, max_c_len, cl.build, stream);
+    if (st != cudaSuccess) {
+        certs.reset();
+        return st;
+    }
+    if (q8) {
+        return launch_prefill_indexer_mxf4_csa2_pruned_q8(
+            iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool, area,
+            out_topk, out_topk_n, M, max_c_len, layer_id, src_idx, ratio, max_pages_per_slot, stream);
+    }
+    return launch_prefill_indexer_mxf4_csa2_pruned(
+        iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool, area,
+        out_topk, out_topk_n, cand_blocks, cand_count,
+        M, slot, max_c_len, layer_id, src_idx, ratio, max_pages_per_slot, stream, /*certs_already_built=*/true);
 }
 
 #endif // __CUDACC__

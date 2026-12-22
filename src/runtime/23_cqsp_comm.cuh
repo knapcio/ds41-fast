@@ -622,54 +622,29 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
             ds41::csa2_prune::env_prefill_csa2_prune_mode(),
             max_ctx_tokens, max_c_len, num_super_pages_aligned, csa2_cert_max_pages_,
             ds41::csa2_prune::env_prefill_csa2_prune_min_ctx());
-    if (prefill_indexer_q8_ && iq_pk != nullptr && slot_id >= 0 && src_idx >= 0 &&
-        m_q >= ds41::longctx::kPrefillIndexerQ8MinM) {
-        cudaError_t st = cudaSuccess;
-        if (use_csa2_prune) {
-            auto& certs = kv_pool_.csa2_certs();
-            const size_t first = static_cast<size_t>(src_idx) * static_cast<size_t>(csa2_cert_max_pages_);
-            ds41::csa2_prune::Csa2PrefillCertWorkspace cws{};
-            cws.d_super_c = static_cast<ds41::longctx::PackedIndexPage*>(d_csa2_super_c_) +
-                            first / static_cast<size_t>(ds41::csa2_prune::kSuperPagePages);
-            cws.d_r_lo    = d_csa2_r_lo_ + first;
-            cws.d_r_hi    = d_csa2_r_hi_ + first;
-            cws.max_pages = csa2_cert_max_pages_;
-            // Only the pages written since the last call for this slot and source.
-            st = ds41::csa2_prune::launch_build_page_certs(
-                kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws,
-                slot_id, src_idx, kv_pool_.max_pages_per_slot(), max_c_len,
-                certs.plan(slot_id, src_idx, max_c_len), stream);
-            if (st == cudaSuccess) {
-                certs.commit(slot_id, src_idx, max_c_len);
-                st = ds41::csa2_prune::launch_prefill_indexer_mxf4_csa2_pruned_q8(
-                    iq_pk, d_iw, d_slot_ids, d_positions,
-                    kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws,
-                    d_topk, d_topk_n, m_q, max_c_len, layer_id, src_idx, ratio,
-                    kv_pool_.max_pages_per_slot(), stream);
-            } else {
-                certs.reset();
-            }
-        } else {
-            st = ds41::longctx::launch_prefill_indexer_mxf4_q8_512t(
-                iq_pk, d_iw, d_slot_ids, d_positions,
-                kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(),
-                d_topk, d_topk_n, m_q, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream);
-        }
-        if (st != cudaSuccess) ds41_record_cublaslt_fatal(st);
-        return;
-    }
+    const bool q8 = ds41::csa2_prune::prefill_indexer_takes_q8(
+        prefill_indexer_q8_ && iq_pk != nullptr, m_q, slot_id, src_idx);
     if (use_csa2_prune) {
         ds41::csa2_prune::Csa2PrefillCertWorkspace cws{};
         cws.d_super_c = static_cast<ds41::longctx::PackedIndexPage*>(d_csa2_super_c_);
         cws.d_r_lo    = d_csa2_r_lo_;
         cws.d_r_hi    = d_csa2_r_hi_;
-        cws.max_pages = csa2_cert_max_pages_;
-        cws.d_stats   = nullptr;
-        const cudaError_t st = ds41::csa2_prune::launch_prefill_indexer_mxf4_csa2_pruned(
+        cws.max_pages = csa2_cert_max_pages_; // per KV source
+        // Q8 certifies only the pages written since the last call for this slot and source. Q4 certifies
+        // all of them at the start of the workspace and drops what Q8 had kept.
+        const cudaError_t st = ds41::csa2_prune::launch_prefill_indexer_mxf4_pruned_tracked(
             iq_pk, d_iw, d_slot_ids, d_positions,
-            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws,
+            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws, kv_pool_.csa2_certs(), q8,
             d_topk, d_topk_n, d_cblk, d_ccnt,
             m_q, slot_id, max_c_len, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream);
+        if (st != cudaSuccess) ds41_record_cublaslt_fatal(st);
+        return;
+    }
+    if (q8) {
+        const cudaError_t st = ds41::longctx::launch_prefill_indexer_mxf4_q8_512t(
+            iq_pk, d_iw, d_slot_ids, d_positions,
+            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(),
+            d_topk, d_topk_n, m_q, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream);
         if (st != cudaSuccess) ds41_record_cublaslt_fatal(st);
         return;
     }
