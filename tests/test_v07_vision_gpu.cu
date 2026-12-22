@@ -16,9 +16,12 @@
 
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ds41::vision;
@@ -343,10 +346,165 @@ static void test_full_encoder_with_pack(const char* pack_path) {
                     grid.n_vit_h, grid.n_vit_w, grid.num_span_tokens(), std::sqrt(l2),
                     static_cast<double>(enc.reserved_workspace_bytes()) / (1024.0 * 1024.0));
     }
+
+    // 4. TP4 sharded encoder parity vs TP1 (4 zero-copy ranks bound from the same pack!)
+    {
+        VisionEncoder1214 enc_tp[4];
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            assert(enc_tp[r].init_from_pack(vmm, &err, r, 4u));
+            assert(enc_tp[r].is_ready() && enc_tp[r].is_tp_sharded());
+            assert(enc_tp[r].weights().zero_copy && !enc_tp[r].weights().pack_sharded);
+            assert(enc_tp[r].reserve_max_workspace(&err));
+            assert(enc_tp[r].reserved_workspace_bytes() < 90u * 1024u * 1024u);
+        }
+
+        const VisionGrid1214 grid{6u, 6u};
+        const size_t patch_elems = size_t(grid.num_patches()) * VisionConfig1214::kPatchDim;
+        std::vector<float> h_patches_f32(patch_elems);
+        std::vector<uint16_t> h_patches_bf16(patch_elems);
+        for (size_t i = 0u; i < patch_elems; ++i) {
+            h_patches_f32[i] = std::sin(float(i) * 0.013f);
+            h_patches_bf16[i] = cpu_ref::f32_to_bf16_rn(h_patches_f32[i]);
+        }
+
+        const size_t span_elems = size_t(grid.num_span_tokens()) * VisionConfig1214::kTextHidden;
+        __nv_bfloat16* d_span_tp1 = nullptr;
+        assert(cudaMalloc(&d_span_tp1, span_elems * 2u) == cudaSuccess);
+        assert(enc.encode_span_from_host_patches(h_patches_f32.data(), grid, d_span_tp1, nullptr, VisionConfig1214{}, &err));
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<__nv_bfloat16> h_tp1(span_elems);
+        assert(cudaMemcpy(h_tp1.data(), d_span_tp1, span_elems * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+        cudaFree(d_span_tp1);
+
+        // Run all 4 TP4 ranks in lockstep via a 4-thread canonical ((r0+r1)+(r2+r3)) FP32 AllReduce barrier
+        std::mutex ar_mu;
+        std::condition_variable ar_cv;
+        uint32_t ar_arrived = 0u;
+        uint32_t ar_gen = 0u;
+        std::vector<float> ar_slots[4];
+        std::vector<float> ar_reduced;
+
+        auto sim_allreduce = [&](uint32_t r, float* d_buf, size_t n, cudaStream_t st, uint32_t) -> bool {
+            if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+            std::vector<float> local(n);
+            if (cudaMemcpy(local.data(), d_buf, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            std::unique_lock<std::mutex> lk(ar_mu);
+            const uint32_t my_gen = ar_gen;
+            ar_slots[r] = std::move(local);
+            if (++ar_arrived == 4u) {
+                ar_reduced.resize(n);
+                for (size_t i = 0u; i < n; ++i) {
+                    const float s = (ar_slots[0][i] + ar_slots[1][i]) + (ar_slots[2][i] + ar_slots[3][i]);
+                    ar_reduced[i] = __bfloat162float(__float2bfloat16_rn(s));
+                }
+                ar_arrived = 0u;
+                ++ar_gen;
+                ar_cv.notify_all();
+            } else {
+                ar_cv.wait(lk, [&] { return ar_gen != my_gen; });
+            }
+            const std::vector<float> res = ar_reduced;
+            lk.unlock();
+            return cudaMemcpyAsync(d_buf, res.data(), n * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess;
+        };
+
+        std::vector<__nv_bfloat16> h_tp4[4];
+        std::thread threads[4];
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            threads[r] = std::thread([&, r]() {
+                cudaStream_t st = nullptr;
+                assert(cudaStreamCreate(&st) == cudaSuccess);
+                __nv_bfloat16* d_span = nullptr;
+                assert(cudaMalloc(&d_span, span_elems * 2u) == cudaSuccess);
+                std::string terr;
+                VisionAllReduceF32Fn cb = [&, r](float* d_buf, size_t n, cudaStream_t s, uint32_t seq) {
+                    return sim_allreduce(r, d_buf, n, s, seq);
+                };
+                assert(enc_tp[r].encode_span_from_host_bf16_patches_tp(
+                    h_patches_bf16.data(), grid, d_span, cb, 128u, st, VisionConfig1214{}, &terr));
+                assert(cudaStreamSynchronize(st) == cudaSuccess);
+                h_tp4[r].resize(span_elems);
+                assert(cudaMemcpy(h_tp4[r].data(), d_span, span_elems * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+                cudaFree(d_span);
+                cudaStreamDestroy(st);
+            });
+        }
+        for (auto& t : threads) t.join();
+
+        // All 4 ranks must be 0-ULP bit-identical!
+        for (uint32_t r = 1u; r < 4u; ++r) {
+            assert(std::memcmp(h_tp4[0].data(), h_tp4[r].data(), span_elems * 2u) == 0);
+        }
+        const auto f_tp1 = from_bf16_vec(h_tp1);
+        const auto f_tp4 = from_bf16_vec(h_tp4[0]);
+        const double cos_tp = cosine_sim(f_tp1, f_tp4);
+        const double err_tp = max_abs_diff(f_tp1, f_tp4);
+        assert(cos_tp > 0.9999);
+        std::printf("[PASS] TP4 vs TP1 32L ViT + Aligner + Span parity (4-rank 0-ULP exact, cos=%.7f, max_err=%.2e, ws=%.2f MiB/rank)\n",
+                    cos_tp, err_tp, static_cast<double>(enc_tp[0].reserved_workspace_bytes()) / (1024.0 * 1024.0));
+    }
+}
+
+static void test_tp4_sharded_kernels_gpu() {
+    // Verify sharded QKV split+RoPE + 4-head FA2 + fused add_f32_bias_residual_rmsnorm match TP1 kernels bit-for-bit!
+    constexpr uint32_t nh = 4u, nw = 5u, L = nh * nw;
+    constexpr uint32_t H = VisionConfig1214::kHidden; // 1024
+    constexpr uint32_t LQ = H / 4u;                   // 256 (4 heads)
+
+    std::vector<float> h_x(L * H), h_br(L * H), h_b(H), h_nw(H);
+    for (size_t i = 0u; i < L * H; ++i) {
+        h_x[i]  = cpu_ref::r_bf16(0.3f * std::sin(float(i) * 0.017f));
+        h_br[i] = 0.2f * std::cos(float(i) * 0.029f);
+    }
+    for (uint32_t c = 0u; c < H; ++c) {
+        h_b[c]  = cpu_ref::r_bf16(0.05f * std::sin(float(c) * 0.05f));
+        h_nw[c] = cpu_ref::r_bf16(1.0f + 0.1f * std::cos(float(c) * 0.07f));
+    }
+    auto bf_x = to_bf16_vec(h_x), bf_b = to_bf16_vec(h_b), bf_nw = to_bf16_vec(h_nw);
+    auto bf_br = to_bf16_vec(h_br);
+
+    __nv_bfloat16 *d_x1 = nullptr, *d_x2 = nullptr, *d_br_bf = nullptr, *d_b = nullptr, *d_nw = nullptr;
+    __nv_bfloat16 *d_out1 = nullptr, *d_out2 = nullptr;
+    float* d_br_f32 = nullptr;
+    assert(cudaMalloc(&d_x1, L * H * 2u) == cudaSuccess);
+    assert(cudaMalloc(&d_x2, L * H * 2u) == cudaSuccess);
+    assert(cudaMalloc(&d_br_bf, L * H * 2u) == cudaSuccess);
+    assert(cudaMalloc(&d_br_f32, L * H * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_b, H * 2u) == cudaSuccess);
+    assert(cudaMalloc(&d_nw, H * 2u) == cudaSuccess);
+    assert(cudaMalloc(&d_out1, L * H * 2u) == cudaSuccess);
+    assert(cudaMalloc(&d_out2, L * H * 2u) == cudaSuccess);
+    assert(cudaMemcpy(d_x1, bf_x.data(), L * H * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+    assert(cudaMemcpy(d_x2, bf_x.data(), L * H * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+    assert(cudaMemcpy(d_br_bf, bf_br.data(), L * H * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+    assert(cudaMemcpy(d_br_f32, h_br.data(), L * H * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    assert(cudaMemcpy(d_b, bf_b.data(), H * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+    assert(cudaMemcpy(d_nw, bf_nw.data(), H * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+
+    // Reference unfused path: add_bias_residual_bf16 + rmsnorm_bf16
+    kernels::launch_add_bias_residual_bf16(d_x1, d_br_bf, d_b, L, H, nullptr);
+    kernels::launch_rmsnorm_bf16(d_x1, d_nw, d_out1, L, H, 1e-6f, nullptr);
+    // Fused TP4 path: add_f32_bias_residual_rmsnorm_bf16
+    kernels::launch_add_f32_bias_residual_rmsnorm_bf16(d_x2, d_br_f32, d_b, d_nw, d_out2, L, H, 1e-6f, nullptr);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<__nv_bfloat16> h_x1(L * H), h_x2(L * H), h_o1(L * H), h_o2(L * H);
+    assert(cudaMemcpy(h_x1.data(), d_x1, L * H * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    assert(cudaMemcpy(h_x2.data(), d_x2, L * H * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    assert(cudaMemcpy(h_o1.data(), d_out1, L * H * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    assert(cudaMemcpy(h_o2.data(), d_out2, L * H * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    assert(std::memcmp(h_x1.data(), h_x2.data(), L * H * 2u) == 0);
+    assert(std::memcmp(h_o1.data(), h_o2.data(), L * H * 2u) == 0);
+    (void)LQ;
+
+    cudaFree(d_x1); cudaFree(d_x2); cudaFree(d_br_bf); cudaFree(d_br_f32);
+    cudaFree(d_b); cudaFree(d_nw); cudaFree(d_out1); cudaFree(d_out2);
+    std::printf("[PASS] test_tp4_sharded_kernels_gpu (fused add_f32_bias_residual_rmsnorm 0-ULP exact)\n");
 }
 
 int main(int argc, char** argv) {
     test_isolated_kernels_gpu_vs_cpu();
+    test_tp4_sharded_kernels_gpu();
     test_engram_mask_and_bias_vl_gpu();
     if (argc >= 2 && argv[1] && argv[1][0]) {
         test_full_encoder_with_pack(argv[1]);

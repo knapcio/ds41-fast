@@ -12,7 +12,8 @@ Features:
       * Shared experts (.weight & .scale):       row/col-sharded (or replicated when --replicate-shared)
       * head.weight:                             row-sharded [129280 -> 32320]
       * embed.weight:                            replicated by default, or row-sharded with --shard-embed
-      * Attention, mHC, norms, router, ViT, small Engram projections: replicated
+      * ViT + 3x3 aligner:                       replicated by default, or TP4-sharded with --shard-vision (+693 MiB/rank)
+      * Attention, mHC, norms, router, small Engram projections: replicated
   - Excludes the 203 GB Engram tables (kept external on NVMe for QD=12 io_uring prefetch;
     split separately with pack/export_aux_tables_1214.py --split-engram).
   - Supports --dry-run (exact audit from index.json without reading tensor data)
@@ -55,8 +56,9 @@ def tp4_shard_policy(
     name: str,
     replicate_shared: bool = False,
     shard_embed: bool = False,
+    shard_vision: bool = False,
 ) -> str:
-    """Return 'row', 'col', 'skip_engram', or 'rep' for TP sharding."""
+    """Return 'row', 'row2', 'row3', 'col', 'skip_engram', or 'rep' for TP sharding."""
     if is_external_engram_table(name):
         return "skip_engram"
     if ".ffn.experts." in name:
@@ -73,6 +75,20 @@ def tp4_shard_policy(
         return "row"
     if name == "embed.weight" and shard_embed:
         return "row"
+    if shard_vision:
+        if name.startswith("vision.blocks."):
+            if name.endswith(".attn.wqkv.weight") or name.endswith(".attn.wqkv.bias"):
+                return "row3"
+            if name.endswith(".attn.wo.weight"):
+                return "col"
+            if name.endswith(".mlp.w1.weight"):
+                return "row2"
+            if name.endswith(".mlp.w2.weight"):
+                return "col"
+        elif name in ("aligner.w1.weight", "aligner.w1.bias"):
+            return "row"
+        elif name == "aligner.w2.weight":
+            return "col"
     return "rep"
 
 
@@ -92,13 +108,18 @@ def slice_tensor_2d(
     world: int,
     tensor_name: str = "",
 ) -> Tuple[List[int], bytes]:
-    """Slice a row-major tensor according to TP policy ('row', 'col', or 'rep').
+    """Slice a row-major tensor according to TP policy ('row', 'row2', 'row3', 'col', or 'rep').
 
     Applies identically to both packed weights and paired 2D F8_E8M0 scale tensors:
       - Routed w1/w3: weight [2304, 2560] -> [576, 2560], scale [2304, 160] -> [576, 160]
       - Routed w2:    weight [5120, 1152] -> [5120, 288], scale [5120, 72]  -> [5120, 18]
       - Shared w1/w3: weight [2304, 5120] -> [576, 5120], scale [72, 160]   -> [18, 160]
       - Shared w2:    weight [5120, 2304] -> [5120, 576], scale [160, 72]   -> [160, 18]
+      - Vision (--shard-vision):
+          * wqkv.{weight,bias} ('row3'): 3 parts (Q||K||V) each sliced by world along dim 0
+          * mlp.w1.weight      ('row2'): 2 parts (gate||up) each sliced by world along dim 0
+          * aligner.w1.{w,b}   ('row'):  dim 0 sliced by world (supports 1D bias & 2D weight)
+          * wo/mlp.w2/aligner.w2 ('col'): dim 1 sliced by world
     """
     if world <= 0 or not (0 <= rank < world):
         raise ValueError(f"Invalid TP rank {rank} for world_size={world}")
@@ -108,7 +129,35 @@ def slice_tensor_2d(
             f"Incomplete tensor payload for '{tensor_name}': got {len(blob)} bytes, "
             f"expected {expected_nbytes} for shape {shape}"
         )
-    if policy == "rep" or world == 1 or len(shape) != 2:
+    if policy == "rep" or world == 1:
+        return list(shape), blob
+    if len(shape) == 1:
+        length = int(shape[0])
+        if policy == "row":
+            if length % world != 0:
+                raise ValueError(
+                    f"Cannot 1D row-shard '{tensor_name}' shape={shape}: len={length} not divisible by world={world}"
+                )
+            per = length // world
+            s0 = rank * per * elem_bytes
+            s1 = (rank + 1) * per * elem_bytes
+            return [per], blob[s0:s1]
+        if policy in ("row2", "row3"):
+            parts = 3 if policy == "row3" else 2
+            if length % (parts * world) != 0:
+                raise ValueError(
+                    f"Cannot 1D {policy}-shard '{tensor_name}' shape={shape}: len={length} not divisible by {parts * world}"
+                )
+            part_len = length // parts
+            per = part_len // world
+            out = bytearray()
+            for p in range(parts):
+                s0 = (p * part_len + rank * per) * elem_bytes
+                s1 = s0 + per * elem_bytes
+                out.extend(blob[s0:s1])
+            return [parts * per], bytes(out)
+        raise ValueError(f"Unsupported 1D shard policy '{policy}' for '{tensor_name}'")
+    if len(shape) != 2:
         return list(shape), blob
     rows, cols = int(shape[0]), int(shape[1])
     if policy == "row":
@@ -121,6 +170,21 @@ def slice_tensor_2d(
         s0 = rank * r_per * row_b
         s1 = (rank + 1) * r_per * row_b
         return [r_per, cols], blob[s0:s1]
+    if policy in ("row2", "row3"):
+        parts = 3 if policy == "row3" else 2
+        if rows % (parts * world) != 0:
+            raise ValueError(
+                f"Cannot {policy}-shard '{tensor_name}' shape={shape}: rows={rows} not divisible by {parts * world}"
+            )
+        part_rows = rows // parts
+        r_per = part_rows // world
+        row_b = cols * elem_bytes
+        out = bytearray()
+        for p in range(parts):
+            s0 = (p * part_rows + rank * r_per) * row_b
+            s1 = s0 + r_per * row_b
+            out.extend(blob[s0:s1])
+        return [parts * r_per, cols], bytes(out)
     if policy == "col":
         if cols % world != 0:
             raise ValueError(
@@ -194,6 +258,7 @@ def _prescan_shards(
     world_size: int,
     replicate_shared: bool,
     shard_embed: bool,
+    shard_vision: bool = False,
 ) -> Tuple[List[Tuple[str, int, List[Tuple[str, str, List[int], int, int, str]]]], int, int]:
     """Read ONLY JSON headers of selected shards to get exact tensor count and sequential I/O plan."""
     plan: List[Tuple[str, int, List[Tuple[str, str, List[int], int, int, str]]]] = []
@@ -221,16 +286,30 @@ def _prescan_shards(
                 raise ValueError(
                     f"Shard {shard} tensor '{name}' byte length {nbytes} != expected {expected} for {dt} {sh}"
                 )
-            pol = tp4_shard_policy(name, replicate_shared=replicate_shared, shard_embed=shard_embed)
-            if pol == "row" and len(sh) == 2 and sh[0] % world_size != 0:
+            pol = tp4_shard_policy(
+                name,
+                replicate_shared=replicate_shared,
+                shard_embed=shard_embed,
+                shard_vision=shard_vision,
+            )
+            if pol == "row" and len(sh) in (1, 2) and sh[0] % world_size != 0:
                 raise ValueError(
                     f"Tensor '{name}' shape={sh} policy=row not divisible by world_size={world_size}"
                 )
+            if pol in ("row2", "row3") and len(sh) in (1, 2):
+                parts = 3 if pol == "row3" else 2
+                if sh[0] % (parts * world_size) != 0:
+                    raise ValueError(
+                        f"Tensor '{name}' shape={sh} policy={pol} not divisible by {parts * world_size}"
+                    )
             if pol == "col" and len(sh) == 2 and sh[1] % world_size != 0:
                 raise ValueError(
                     f"Tensor '{name}' shape={sh} policy=col not divisible by world_size={world_size}"
                 )
-            rank_nbytes = nbytes // world_size if (pol in ("row", "col") and len(sh) == 2) else nbytes
+            is_sharded_pol = (pol in ("row", "row2", "row3") and len(sh) in (1, 2)) or (
+                pol == "col" and len(sh) == 2
+            )
+            rank_nbytes = nbytes // world_size if is_sharded_pol else nbytes
             est_rank_bytes += rank_nbytes
             items.append((name, dt, sh, b0, b1, pol))
 
@@ -249,6 +328,7 @@ def _stream_pack_ranks(
     world_size: int,
     replicate_shared: bool = False,
     shard_embed: bool = False,
+    shard_vision: bool = False,
     only_layers: Optional[Set[int]] = None,
     use_scale_hybrid: bool = True,
     dry_run: bool = False,
@@ -272,6 +352,7 @@ def _stream_pack_ranks(
             "world_size": world_size,
             "cosharded_vit_1214": cosharded_vit,
             "shard_embed": shard_embed,
+            "shard_vision": shard_vision,
             "replicate_shared": replicate_shared,
             "shards_touched": len(by_shard),
             "tensors_selected": sum(len(v) for v in by_shard.values()),
@@ -280,7 +361,7 @@ def _stream_pack_ranks(
         # If all shards exist locally, include exact pre-scan byte estimate too (still zero payload read!)
         if all(os.path.exists(os.path.join(model_dir, s)) for s in by_shard):
             _, exact_tensors, est_rank_bytes = _prescan_shards(
-                model_dir, by_shard, world_size, replicate_shared, shard_embed
+                model_dir, by_shard, world_size, replicate_shared, shard_embed, shard_vision
             )
             res["tensors_packable"] = exact_tensors
             res["est_logical_bytes_per_rank"] = est_rank_bytes
@@ -288,14 +369,14 @@ def _stream_pack_ranks(
         return res
 
     plan, total_tensors, est_rank_bytes = _prescan_shards(
-        model_dir, by_shard, world_size, replicate_shared, shard_embed
+        model_dir, by_shard, world_size, replicate_shared, shard_embed, shard_vision
     )
     if verbose:
         print(
             f"[PACK] Pre-scan complete: {len(plan)} shards, {total_tensors} tensors/rank, "
             f"~{est_rank_bytes / (1024.0 ** 3):.2f} GiB logical/rank, "
             f"ranks={list(ranks)}/{world_size}, shard_embed={shard_embed}, "
-            f"cosharded_vit={cosharded_vit}, numpy={_HAS_NUMPY}",
+            f"shard_vision={shard_vision}, cosharded_vit={cosharded_vit}, numpy={_HAS_NUMPY}",
             file=sys.stderr,
         )
 
@@ -322,7 +403,7 @@ def _stream_pack_ranks(
                     can_stream_raw = not (use_scale_hybrid and dt == "F8_E8M0" and len(sh) == 2)
 
                     if can_stream_raw and nbytes > STREAM_CHUNK_BYTES and (
-                        pol == "rep" or world_size == 1 or len(sh) != 2
+                        pol == "rep" or world_size == 1
                     ):
                         # Stream huge replicated tensor (e.g. 1.32 GB embed.weight) in 32 MiB chunks
                         for r in sorted_ranks:
@@ -357,7 +438,7 @@ def _stream_pack_ranks(
                         # Standard tensor (<= 32 MiB or 2D scale or col-sharded w2 <= 12 MiB)
                         f.seek(base + b0)
                         raw = _read_exact(f, nbytes, f"{shard}:{name}")
-                        if pol == "rep" or world_size == 1 or len(sh) != 2:
+                        if pol == "rep" or world_size == 1 or len(sh) not in (1, 2):
                             for r in sorted_ranks:
                                 writers[r].add_tensor(name, dt, sh, raw)
                         else:
@@ -394,6 +475,7 @@ def _stream_pack_ranks(
         out_stats["cosharded_vit_1214"] = cosharded_vit
         out_stats["engram_tables_external"] = skipped_engram
         out_stats["shard_embed"] = shard_embed
+        out_stats["shard_vision"] = shard_vision
         out_stats["replicate_shared"] = replicate_shared
         out_stats["elapsed_sec"] = round(elapsed, 2)
         out_stats["peak_rss_mib"] = round(_peak_rss_mib(), 1)
@@ -414,6 +496,7 @@ def _stream_pack_ranks(
         "cosharded_vit_1214": cosharded_vit,
         "use_scale_hybrid": use_scale_hybrid,
         "shard_embed": shard_embed,
+        "shard_vision": shard_vision,
         "replicate_shared": replicate_shared,
         "engram_tables_external": skipped_engram,
         "layers_filter": sorted(only_layers) if only_layers is not None else "all",
@@ -436,6 +519,7 @@ def pack_model(
     only_layers: Optional[Set[int]] = None,
     dry_run: bool = False,
     shard_embed: bool = False,
+    shard_vision: bool = False,
     use_scale_hybrid: bool = True,
     verbose: bool = True,
 ) -> Dict[str, object]:
@@ -447,6 +531,7 @@ def pack_model(
         world_size=world_size,
         replicate_shared=replicate_shared,
         shard_embed=shard_embed,
+        shard_vision=shard_vision,
         only_layers=only_layers,
         use_scale_hybrid=use_scale_hybrid,
         dry_run=dry_run,
@@ -462,6 +547,7 @@ def pack_all_ranks(
     only_layers: Optional[Set[int]] = None,
     dry_run: bool = False,
     shard_embed: bool = False,
+    shard_vision: bool = False,
     use_scale_hybrid: bool = True,
     verbose: bool = True,
 ) -> Dict[str, object]:
@@ -477,6 +563,7 @@ def pack_all_ranks(
         world_size=world_size,
         replicate_shared=replicate_shared,
         shard_embed=shard_embed,
+        shard_vision=shard_vision,
         only_layers=only_layers,
         use_scale_hybrid=use_scale_hybrid,
         dry_run=dry_run,
@@ -506,6 +593,7 @@ def main():
     ap.add_argument("--world-size", type=int, default=4, help="TP world size (default: 4)")
     ap.add_argument("--replicate-shared", action="store_true", help="Replicate shared experts instead of TP sharding")
     ap.add_argument("--shard-embed", action="store_true", help="Row-shard embed.weight across TP ranks (+0.993 GB/rank for ShardedEmbed)")
+    ap.add_argument("--shard-vision", action="store_true", help="TP-shard ViT + 3x3 aligner weights across TP ranks (+693 MiB/rank for DS41_VISION_TP)")
     ap.add_argument("--no-scale-hybrid", action="store_true", help="Disable hybrid 1b/2b UE8M0 scale coding")
     ap.add_argument("--layers", default="", help="Comma-separated layer IDs for partial pack (e.g. 0,1,2)")
     ap.add_argument("--dry-run", action="store_true", help="Audit tensor counts/sizes without writing pack files")
@@ -527,6 +615,7 @@ def main():
             only_layers=only,
             dry_run=args.dry_run,
             shard_embed=args.shard_embed,
+            shard_vision=args.shard_vision,
             use_scale_hybrid=use_scale_hybrid,
             verbose=not args.quiet,
         )
@@ -541,6 +630,7 @@ def main():
             only_layers=only,
             dry_run=args.dry_run,
             shard_embed=args.shard_embed,
+            shard_vision=args.shard_vision,
             use_scale_hybrid=use_scale_hybrid,
             verbose=not args.quiet,
         )

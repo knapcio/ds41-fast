@@ -353,12 +353,15 @@ struct ds41_engine_t {
     // Rank-0 binds 266 BF16 weights zero-copy from vmm_loader (0 extra MiB!) and pre-reserves
     // encoder scratch (~211.3 MiB) BEFORE Engram cache sizing.
     bool                            vision_enabled = false;
+    bool                            vision_tp_enabled = false;
+    bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
     ds41::vision::VisionEncoder1214 vision_encoder;
     DeviceVisionSlab                worker_vis_slab;
     DeviceVisionRxCompletion        worker_vis_rx_comp;
     std::vector<uint32_t>           worker_vis_positions;
     std::vector<uint16_t>           rank0_vis_bcast_host;
+    std::vector<uint16_t>           rank0_vis_patch_bf16_host;
     uint32_t                        next_vis_chunk_seq = 1u;
     uint32_t                        worker_staged_vis_seq = 0u;
     bool                            worker_staged_vis_is_roce = false;

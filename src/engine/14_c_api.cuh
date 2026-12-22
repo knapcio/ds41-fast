@@ -542,7 +542,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             // v0.7 Native Vision: opt-in (--vision / cfg->enable_vision != 0), default OFF.
             // Bind weights zero-copy from rank0.ds41 (0 extra MiB!) and pre-reserve encoder scratch
-            // (~211.3 MiB) BEFORE Engram cache sizing so Engram budgets accurately!
+            // Native Vision (default ON; --no-vision to disable):
+            //   - Legacy rank-0 mode (DS41_VISION_TP=0 on replicated packs): rank 0 binds 266 BF16
+            //     weights zero-copy from rank0.ds41 (0 extra MiB) and reserves ~211.3 MiB scratch.
+            //   - TP4-shared mode (DS41_VISION_TP=1, or auto-active on --shard-vision packs): all 4
+            //     ranks bind their TP4 slice zero-copy from rank{r}.ds41 (0 extra MiB on replicated
+            //     packs; 232.43 MiB/rank on --shard-vision packs, saving 693.15 MiB/rank) and reserve
+            //     only ~86.58 MiB/rank scratch BEFORE Engram cache auto-sizing.
             eng->vision_enabled = (cfg->enable_vision != 0u);
             eng->has_all_bias_vl = eng->tp4_runtime.has_all_bias_vl();
             eng->tp4_runtime.set_vision_enabled(eng->vision_enabled);
@@ -554,13 +560,33 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         cfg->rank, cfg->pack_path);
                     return DS41_ERR_INVALID_ARG;
                 }
-                if (cfg->rank == 0) {
-                    std::string explicit_vpath;
-                    if (cfg->vision_pack_path && cfg->vision_pack_path[0] != '\0') {
-                        explicit_vpath = cfg->vision_pack_path;
-                    } else if (const char* vp_env = std::getenv("DS41_VISION_PACK"); vp_env && vp_env[0] != '\0') {
-                        explicit_vpath = vp_env;
-                    }
+                std::string explicit_vpath;
+                if (cfg->vision_pack_path && cfg->vision_pack_path[0] != '\0') {
+                    explicit_vpath = cfg->vision_pack_path;
+                } else if (const char* vp_env = std::getenv("DS41_VISION_PACK"); vp_env && vp_env[0] != '\0') {
+                    explicit_vpath = vp_env;
+                }
+                const bool vis_tp_req = ds41::vision_tp::env_vision_tp();
+                std::string layout_err;
+                const ds41::vision_tp::VisionWeightLayout pack_vis_layout =
+                    explicit_vpath.empty()
+                        ? ds41::vision::detect_pack_vision_layout(eng->vmm_loader, &layout_err)
+                        : ds41::vision_tp::VisionWeightLayout::None;
+                const bool pack_is_sharded =
+                    (pack_vis_layout == ds41::vision_tp::VisionWeightLayout::ShardedTp4);
+                if (pack_is_sharded && cfg->world_size != ds41::vision_tp::kVisionTpWorldSize) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=%u FATAL: pack '%s' has TP4-sharded vision weights but world_size=%u != 4\n",
+                        cfg->rank, cfg->pack_path, cfg->world_size);
+                    return DS41_ERR_INVALID_ARG;
+                }
+                eng->vision_pack_sharded = pack_is_sharded;
+                eng->vision_tp_enabled = ds41::vision_tp::effective_vision_tp(
+                    vis_tp_req, pack_is_sharded, cfg->world_size);
+                const uint32_t vis_tp_size = eng->vision_tp_enabled ? cfg->world_size : 1u;
+                const uint32_t vis_tp_rank = eng->vision_tp_enabled ? cfg->rank : 0u;
+
+                if (cfg->rank == 0 || eng->vision_tp_enabled) {
                     const char* synth_env = std::getenv("DS41_ALLOW_SYNTHETIC_VISION_PACK");
                     const bool allow_synth = (synth_env && std::strcmp(synth_env, "1") == 0);
                     std::string verr;
@@ -568,18 +594,19 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     if (!explicit_vpath.empty()) {
                         vis_ok = eng->vision_encoder.init(
                             explicit_vpath.c_str(), eng->tp4_runtime.stream(), &verr,
-                            hdr.checkpoint_sha256, allow_synth);
+                            hdr.checkpoint_sha256, allow_synth, vis_tp_rank, vis_tp_size);
                         if (vis_ok) {
                             std::fprintf(stderr,
-                                "[ds41_engine] rank=0 loaded external native 1214 vision pack '%s' (%.2f MiB VRAM)\n",
-                                explicit_vpath.c_str(),
+                                "[ds41_engine] rank=%u loaded external native 1214 vision pack '%s' (tp=%u/%u, %.2f MiB VRAM)\n",
+                                cfg->rank, explicit_vpath.c_str(), vis_tp_rank, vis_tp_size,
                                 static_cast<double>(eng->vision_encoder.weights().slab_bytes) / (1024.0 * 1024.0));
                         }
-                    } else if (eng->vision_encoder.init_from_pack(eng->vmm_loader, &verr)) {
+                    } else if (eng->vision_encoder.init_from_pack(eng->vmm_loader, &verr, vis_tp_rank, vis_tp_size)) {
                         vis_ok = true;
                         std::fprintf(stderr,
-                            "[ds41_engine] rank=0 bound 266 native 1214 vision tensors ZERO-COPY from '%s' (0.00 MiB extra weights)\n",
-                            cfg->pack_path);
+                            "[ds41_engine] rank=%u bound 266 native 1214 vision tensors ZERO-COPY from '%s' (tp=%u/%u, layout=%s, 0.00 MiB extra weights)\n",
+                            cfg->rank, cfg->pack_path, vis_tp_rank, vis_tp_size,
+                            eng->vision_encoder.weights().pack_sharded ? "sharded-tp4" : "replicated");
                     } else {
                         const std::string fallback = pack_dir + "/vision_1214.ds41";
                         struct stat st{};
@@ -587,11 +614,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             std::string ferr;
                             vis_ok = eng->vision_encoder.init(
                                 fallback.c_str(), eng->tp4_runtime.stream(), &ferr,
-                                hdr.checkpoint_sha256, allow_synth);
+                                hdr.checkpoint_sha256, allow_synth, vis_tp_rank, vis_tp_size);
                             if (vis_ok) {
                                 std::fprintf(stderr,
-                                    "[ds41_engine] rank=0 loaded fallback native 1214 vision pack '%s' (%.2f MiB VRAM)\n",
-                                    fallback.c_str(),
+                                    "[ds41_engine] rank=%u loaded fallback native 1214 vision pack '%s' (tp=%u/%u, %.2f MiB VRAM)\n",
+                                    cfg->rank, fallback.c_str(), vis_tp_rank, vis_tp_size,
                                     static_cast<double>(eng->vision_encoder.weights().slab_bytes) / (1024.0 * 1024.0));
                             } else {
                                 verr = verr + "; fallback '" + fallback + "' failed: " + ferr;
@@ -600,12 +627,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     }
                     if (!vis_ok || !eng->vision_encoder.reserve_max_workspace(&verr)) {
                         std::fprintf(stderr,
-                            "[ds41_engine] rank=0 FATAL: --vision requested but vision tower init/reserve failed: %s\n",
-                            verr.c_str());
+                            "[ds41_engine] rank=%u FATAL: --vision requested but vision tower init/reserve failed: %s\n",
+                            cfg->rank, verr.c_str());
                         return DS41_ERR_INTERNAL;
                     }
                     std::fprintf(stderr,
-                        "[ds41_engine] rank=0 reserved vision encoder workspace+stage (%.2f MiB VRAM) before Engram sizing\n",
+                        "[ds41_engine] rank=%u reserved vision encoder workspace+stage (tp=%u/%u, %.2f MiB VRAM) before Engram sizing\n",
+                        cfg->rank, vis_tp_rank, vis_tp_size,
                         static_cast<double>(eng->vision_encoder.reserved_workspace_bytes()) / (1024.0 * 1024.0));
                 }
             }
@@ -1231,6 +1259,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.binary_digest_u64 = ds41::fold_vision_roce_bcast_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->vision_enabled && eng->cluster.vision_roce_bcast_active());
+                local_agree.binary_digest_u64 = ds41::vision_tp::fold_vision_tp_startup_agreement(
+                    local_agree.binary_digest_u64,
+                    eng->vision_enabled && eng->vision_tp_enabled,
+                    static_cast<uint8_t>(eng->vision_tp_enabled ? cfg->world_size : 1u),
+                    eng->vision_enabled && eng->vision_pack_sharded);
                 local_agree.binary_digest_u64 = ds41::sync_opt::fold_batch_prefix_sample_startup_agreement(
                     local_agree.binary_digest_u64,
                     ds41::sync_opt::env_sync_batch_prefix_sample());
@@ -1695,7 +1728,9 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->abi_version = DS41_ABI_VERSION;
     const bool vis_cap = engine->vision_enabled &&
-                         (!engine->use_tp4_runtime || engine->cfg.rank != 0 || engine->vision_encoder.is_ready());
+                         (!engine->use_tp4_runtime ||
+                          (engine->cfg.rank != 0 && !engine->vision_tp_enabled) ||
+                          engine->vision_encoder.is_ready());
     out_info->capabilities = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT |
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
@@ -1720,7 +1755,9 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                : DS41_GLP_HOOK_POST_LAYER_RESIDUAL);
     out_info->vision_active = vis_cap ? 1u : 0u;
     out_info->vision_weights_zero_copy =
-        (vis_cap && engine->use_tp4_runtime && engine->cfg.rank == 0 && engine->vision_encoder.weights().zero_copy)
+        (vis_cap && engine->use_tp4_runtime &&
+         (engine->cfg.rank == 0 || engine->vision_tp_enabled) &&
+         engine->vision_encoder.weights().zero_copy)
             ? 1u
             : 0u;
     std::snprintf(out_info->engine_name, sizeof(out_info->engine_name), "%s", engine->engine_name.c_str());
@@ -2676,7 +2713,78 @@ static ds41_status_t ds41_engine_submit_internal(
                     vs_guard.armed = true;
                     const float* staged_patches = h2d_stages[i].patches_f32
                         ? h2d_stages[i].patches_f32.get() : im.patches_f32;
-                    if (!engine->vision_encoder.encode_span_from_host_patches(
+                    if (engine->vision_tp_enabled && engine->cluster.is_active()) {
+                        const size_t patch_elems =
+                            static_cast<size_t>(grid.num_patches()) * ds41::vision::VisionConfig1214::kPatchDim;
+                        const uint32_t patch_bytes = static_cast<uint32_t>(patch_elems * sizeof(uint16_t));
+                        engine->rank0_vis_patch_bf16_host.resize(patch_elems);
+                        for (size_t pi = 0u; pi < patch_elems; ++pi) {
+                            engine->rank0_vis_patch_bf16_host[pi] =
+                                ds41::vision::cpu_ref::f32_to_bf16_rn(staged_patches[pi]);
+                        }
+                        __nv_bfloat16* d_patches = engine->vision_encoder.ensure_bf16_patch_stage(grid, &enc_err);
+                        if (!d_patches) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 patch stage image[%zu] failed: %s\n",
+                                         i, enc_err.c_str());
+                            const ds41_status_t vst = engine->vision_encoder.last_alloc_oom()
+                                ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL;
+                            return sync_vis_before_fail(vst);
+                        }
+                        const ds41::vision_roce::VisionBcastPlan vplan =
+                            ds41::vision_roce::plan_vision_roce_bcast_bytes_state(
+                                patch_bytes,
+                                engine->cluster.vision_roce_chunk_cap_bytes(),
+                                engine->cluster.vision_roce_transport_state());
+                        if (vplan.is_fatal()) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 vision transport faulted\n");
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        if (cudaMemcpyAsync(d_patches, engine->rank0_vis_patch_bf16_host.data(),
+                                            patch_bytes, cudaMemcpyHostToDevice, vs) != cudaSuccess) {
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        const uint32_t enc_seq = engine->alloc_vision_chunk_seq();
+                        bool tx_ok = false;
+                        if (vplan.use_roce()) {
+                            tx_ok = engine->cluster.broadcast_vision_encode_roce_meta(
+                                        grid.n_vit_h, grid.n_vit_w, enc_seq, patch_bytes, vplan) &&
+                                    engine->cluster.ring_bcast_root0_bytes(
+                                        d_patches, nullptr, vplan.total_bytes, vplan.chunk_cap_bytes,
+                                        vs, enc_seq, nullptr);
+                        } else {
+                            tx_ok = engine->cluster.broadcast_vision_encode(
+                                grid.n_vit_h, grid.n_vit_w, enc_seq,
+                                engine->rank0_vis_patch_bf16_host.data(), patch_bytes);
+                        }
+                        if (!tx_ok) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 broadcast_vision_encode image[%zu] failed\n", i);
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        const ds41::vision::VisionAllReduceF32Fn ar_cb =
+                            [engine](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
+                                return engine->cluster.hypercube_allreduce_f32(
+                                    d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/true);
+                            };
+                        const uint32_t seq_base = enc_seq * 128u;
+                        if (!engine->vision_encoder.encode_and_assemble_span_tp(
+                                d_patches, grid, dst, ar_cb, seq_base, vs,
+                                ds41::vision::VisionConfig1214{}, &enc_err)) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl TP4 encode image[%zu] failed: %s\n",
+                                         i, enc_err.c_str());
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
+                        if (cudaStreamSynchronize(vs) != cudaSuccess) {
+                            vs_guard.armed = false;
+                            engine->cluster.abort_after_vision_fault();
+                            quarantine_vis_sync_loss();
+                            return DS41_ERR_INTERNAL;
+                        }
+                        vs_guard.armed = false;
+                        engine->cluster.note_collective_sync();
+                    } else if (!engine->vision_encoder.encode_span_from_host_patches(
                             staged_patches, grid, dst, vs, ds41::vision::VisionConfig1214{}, &enc_err)) {
                         std::fprintf(stderr, "[ds41_engine] submit_vl encode image[%zu] failed: %s\n", i, enc_err.c_str());
                         const ds41_status_t vst = engine->vision_encoder.last_alloc_oom()

@@ -352,6 +352,74 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             vis_tx_guard.active = false;
             return DS41_OK;
         }
+        case WorkerPollStatus::CmdVisionEncode: {
+            if (!engine->vision_enabled || !engine->vision_tp_enabled ||
+                !engine->use_tp4_runtime || !engine->vision_encoder.is_ready()) {
+                std::fprintf(stderr,
+                    "[ds41_engine] worker rank=%u FATAL: received CmdVisionEncode while TP vision is inactive\n",
+                    engine->cfg.rank);
+                engine->cluster.abort_after_vision_fault();
+                return DS41_ERR_INTERNAL;
+            }
+            struct WorkerVisEncGuard {
+                ds41_engine_t* eng = nullptr;
+                bool active = true;
+                ~WorkerVisEncGuard() noexcept {
+                    if (active && eng) eng->cluster.abort_after_vision_fault();
+                }
+            } vis_enc_guard{engine, true};
+
+            const ds41::vision_tp::WireVisionEncodeHeader ehdr = engine->cluster.last_worker_vis_encode_hdr();
+            const ds41::vision::VisionGrid1214 grid{ehdr.n_vit_h, ehdr.n_vit_w};
+            std::string enc_err;
+            __nv_bfloat16* d_patches = engine->vision_encoder.ensure_bf16_patch_stage(grid, &enc_err);
+            if (!d_patches) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode patch stage failed: %s\n",
+                             engine->cfg.rank, enc_err.c_str());
+                return DS41_ERR_INTERNAL;
+            }
+            cudaStream_t vs = engine->tp4_runtime.stream();
+            const bool is_roce_patches = (ehdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) != 0u;
+            if (is_roce_patches) {
+                const ds41::vision_roce::WireVisionRoceHeader whdr = engine->cluster.last_worker_vis_encode_roce_hdr();
+                if (!engine->cluster.ring_bcast_root0_bytes(
+                        nullptr, d_patches, static_cast<size_t>(ehdr.patch_bytes),
+                        static_cast<size_t>(whdr.chunk_cap_bytes), vs, ehdr.encode_seq, nullptr)) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode RoCE patch rx failed\n",
+                                 engine->cfg.rank);
+                    return DS41_ERR_INTERNAL;
+                }
+            } else {
+                const auto& hp = engine->cluster.last_worker_vis_encode_patches();
+                if (hp.size() * sizeof(uint16_t) != static_cast<size_t>(ehdr.patch_bytes) ||
+                    cudaMemcpyAsync(d_patches, hp.data(), ehdr.patch_bytes, cudaMemcpyHostToDevice, vs) != cudaSuccess) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode H2D patch copy failed\n",
+                                 engine->cfg.rank);
+                    return DS41_ERR_INTERNAL;
+                }
+            }
+            const ds41::vision::VisionAllReduceF32Fn ar_cb =
+                [engine](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
+                    return engine->cluster.hypercube_allreduce_f32(
+                        d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/true);
+                };
+            const uint32_t seq_base = ehdr.encode_seq * 128u;
+            if (!engine->vision_encoder.encode_and_assemble_span_tp(
+                    d_patches, grid, /*d_span_out_bf16=*/nullptr, ar_cb, seq_base, vs,
+                    ds41::vision::VisionConfig1214{}, &enc_err)) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode TP4 encode failed: %s\n",
+                             engine->cfg.rank, enc_err.c_str());
+                return DS41_ERR_INTERNAL;
+            }
+            if (cudaStreamSynchronize(vs) != cudaSuccess) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode stream sync failed\n",
+                             engine->cfg.rank);
+                engine->tp4_runtime.mark_teardown_quarantined();
+                return DS41_ERR_INTERNAL;
+            }
+            vis_enc_guard.active = false;
+            return DS41_OK;
+        }
         case WorkerPollStatus::CmdGrammarMask: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
                 return DS41_ERR_INTERNAL;

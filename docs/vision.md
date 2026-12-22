@@ -46,7 +46,7 @@ When Vision is enabled, at startup:
 
 ### External vision pack
 
-You only need this if your pack had its vision tensors stripped. Rank 0 can load them from a separate file:
+You only need this if your pack had its vision tensors stripped. Rank 0 (or all four ranks when `DS41_VISION_TP=1`) can load them from a separate file:
 
 ```bash
 scripts/cluster_4x_start.sh --config cluster.conf --vision-pack ~/models/ds41-pack-tp4/vision_1214.ds41
@@ -55,6 +55,19 @@ scripts/cluster_4x_start.sh --config cluster.conf --vision-pack ~/models/ds41-pa
 - `--vision-pack` requires Vision to be enabled and conflicts with `--no-vision` or `DS41_VISION=0`. Without it, the engine falls back to `<pack_dir>/vision_1214.ds41` when the main pack has no vision tensors.
 - The file's `checkpoint_sha256` must match the loaded model pack.
 - Synthetic packs are rejected unless `DS41_ALLOW_SYNTHETIC_VISION_PACK=1` is set for unit tests.
+
+### Tensor-Parallel Vision (`DS41_VISION_TP=1` and `--shard-vision`)
+
+By default, Vision runs on rank 0 (`DS41_VISION_TP=0`, `211.30 MiB` workspace on rank 0). To shard the 32-layer ViT and 3×3 aligner across all four TP4 ranks (inspired by `spark-ds41f`'s TP vision sharding):
+
+```bash
+DS41_ENV+=(DS41_VISION_TP=1)
+```
+
+- **Zero repacking required:** On existing `v0.6.0+` replicated `rank{0..3}.ds41` packs, every rank binds its TP4 slice (`4` attention heads, `704` MLP intermediate channels, `1,280` aligner hidden channels) zero-copy directly from its loaded pack (`0.00 MiB` extra weight RAM).
+- **Optional sharded packing (`--shard-vision`):** Passing `--shard-vision` to `pack/pack_model_1214.py` shards `wqkv`, `wo`, `mlp.w1`, `mlp.w2`, `aligner.w1`, and `aligner.w2` across the four rank packs, cutting per-rank vision weights from `925.58 MiB` to `232.43 MiB` (`-693.15 MiB`/rank, `-2.71 GiB` cluster-wide). TP4 vision activates automatically when loading a `--shard-vision` pack.
+- **Smaller workspace:** Lifetime-aliased TP4 scratch + BF16 patch staging reserves `86.58 MiB` per rank (down from `211.30 MiB` on rank 0).
+- **Exact collectives:** Row-parallel projections (`wo`, `mlp.w2`, `aligner.w2`) reduce FP32 partials through `ClusterMesh::hypercube_allreduce_f32` in canonical `((r0 + r1) + (r2 + r3))` order over Direct-MR RoCE (switched or switchless `sparknet` ring4), followed by fused residual + RMSNorm epilogues. Startup agreement folds `(vision_tp_enabled, tp_size, pack_sharded)` so mixed ranks fail closed.
 
 ## Send an Image
 
