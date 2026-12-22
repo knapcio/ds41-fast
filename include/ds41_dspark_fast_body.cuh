@@ -787,13 +787,13 @@ __global__ void pack_draft5_kernel(const int8_t* raw, p37d::Draft5Tile* dst, uns
 // Pack the already quantized bytes once. Do not publish a view until the
 // upload is complete, including for runtimes using a nonblocking stream.
 inline cudaError_t prepare_packed7(DsparkHostState& state, const int8_t* raw,
-                                   const float* scale, int n, int k) {
+                                   const float* scale, int n, int k,
+                                   const bool want_draft5 = p37d::env_dspark_head_packed5()) {
     if (state.packed7.tiles || !raw || !scale || (uintptr_t(raw) & 15u) ||
         !p37d::can_launch_packed7(1,n,k,false,false))
         return cudaErrorInvalidValue;
-    // Snapshot once. A captured proposal graph retains this choice for
+    // want_draft5 is a snapshot. A captured proposal graph retains this choice for
     // the lifetime of the allocation. Packed5 needs the exact copy to rescore.
-    const bool want_draft5 = p37d::env_dspark_head_packed5();
     const size_t bytes = size_t(n)*k;
     p37d::PackedHead h;
     try {

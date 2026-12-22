@@ -924,7 +924,8 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
         return true;
     }
 
-    // DS41_EARLY_WORK bit 2: every row of this verify pass is already seeded in the staging buffer.
+    // DS41_EARLY_WORK bit 2: every row of this verify pass is already seeded in the staging buffer
+    // (up to 16 rows, 64 with DS41_DSPARK_PREP_FAST=1).
     if (staged_seed_.covers(batch_rows, positions, count)) {
         if (!commit_staged_seed(slot_ids, batch_rows, positions, count, err_out)) {
             return false;

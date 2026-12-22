@@ -20,7 +20,9 @@
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_graph.hpp"
 #include "ds41_decode_moe_lpt.cuh"
+#include "ds41_dspark_head_g16.hpp"
 #include "ds41_dspark_packed_head.hpp"
+#include "ds41_early_work.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
@@ -154,6 +156,9 @@ int main() {
         "DS41_LMHEAD_G16",
         "DS41_LMHEAD_G16_MAX_M",
         "DS41_DECODE_M64_FAST",
+        "DS41_DSPARK_HEAD_G16",
+        "DS41_DSPARK_PREP_FAST",
+        "DS41_EARLY_WORK",
         "DS41_MULTISLOT_SYNC_OPT",
         "DS41_PREFILL_SRTF",
         "DS41_C64_COPY_ONLY",
@@ -303,6 +308,8 @@ int main() {
     assert(ds41::wormhole::c1_rdma_stripe_env() == false);
     assert(ds41::lmhead_g16::env_enabled() == true);
     assert(ds41::lmhead_g16::env_max_rows() == 16);
+    assert(ds41::dspark_g16::env_enabled() == false);
+    assert(ds41::early_work::mask() == ds41::early_work::kDefaultMask); // DS41_DSPARK_PREP_FAST off
     // Sequence-parallel prefill starts at 640 rows. BINV=1 can raise that, but not lower it.
     for (const auto& [text, binv0, binv1] : {std::tuple<const char*, int, int>{nullptr, 640, 640}, {"", 640, 640},
                                              {"1025", 1025, 1025}, {"300", 300, 640}, {"0", 256, 640}, {"8192", 8192, 8192}}) {

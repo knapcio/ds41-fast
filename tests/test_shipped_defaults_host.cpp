@@ -31,6 +31,7 @@
 #include "ds41_decode_ar_overlap.hpp"
 #include "ds41_decode_graph.hpp"
 #include "ds41_decode_fused.cuh"
+#include "ds41_dspark_head_g16.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
 #include "ds41_early_work.hpp"
@@ -130,6 +131,7 @@ std::vector<Row> table() {
         {"DS41_MHC_SHARDED", "1", kOn, [] { return b(ds41::mhc_sharded::env_mhc_sharded()); }},
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask()); }},
+        {"DS41_DSPARK_PREP_FAST", "0", kOptIn, [] { return b((ds41::early_work::mask() & ds41::early_work::kSeedWide) != 0u); }},
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
         {"DS41_DECODE_M32_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask()); }},
@@ -218,6 +220,7 @@ std::vector<Row> table() {
         {"DS41_LMHEAD_G16", "1", kOn, [] { return b(ds41::lmhead_g16::env_enabled()); }},
         {"DS41_LMHEAD_G16_MAX_M", "0", kOptIn, [] { const int m = ds41::lmhead_g16::env_max_rows(); return n(m == ds41::lmhead_g16::kMaxRows ? 0 : m); }},
         {"DS41_LMHEAD_G16_WARPS", "16", kValue, [] { return n(ds41::lmhead_g16::env_scan_warps()); }},
+        {"DS41_DSPARK_HEAD_G16", "0", kOptIn, [] { return b(ds41::dspark_g16::env_enabled()); }},
         {"DS41_KV_BATCH_SNAPSHOT", "1", kOn, [] { return b(ds41::multislot_sync::env_kv_batch_snapshot()); }},
         {"DS41_MULTISLOT_SYNC_OPT", "0", kOptIn, [] { return b(ds41::multislot_sync::env_multislot_sync_opt()); }},
         {"DS41_DSPARK_PROLOGUE_COMMIT_FIX", "0", kOptIn, [] { return b(ds41::multislot_sync::env_dspark_prologue_commit_fix()); }},

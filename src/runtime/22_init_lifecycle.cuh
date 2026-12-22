@@ -1090,6 +1090,27 @@ bool Ds41Tp4Runtime::init(
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head up to %d rows, %d warps per scan CTA)\n",
                      weights_->rank(), max_rows, lmhead_g16_warps_);
     }
+    // DS41_DSPARK_HEAD_G16=1: the drafter scans the coarse plane of the target head. Local to a rank:
+    // the packets of the rollout keep their size, and every rank merges the same gathered bytes.
+    dspark_head_g16_ = false;
+    if (ds41::dspark_g16::env_enabled() && weights_->has_dspark()) {
+        const bool have_plane = lmhead_g16_enabled_ && weights_->lmhead_g16().vocab_local == weights_->head_weight().rows;
+        const bool packed = env_dspark_int8_head() && ds41::p37d::env_dspark_head_packed7() && !env_dspark_int4_head() &&
+                            !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) && !env_cert_hi4_low_m();
+        std::string why = !have_plane ? "it needs DS41_LMHEAD_G16=1" : (!packed ? "it needs the Packed7 draft head" : "");
+        if (why.empty()) {
+            const cudaError_t st = g16d::configure();
+            if (st != cudaSuccess) { why = cudaGetErrorString(st); (void)cudaGetLastError(); }
+        }
+        if (why.empty() && !alloc_z(&d_dspark_g16_cand_, ds41::dspark_g16::kCandBytes, "d_dspark_g16_cand")) {
+            destroy();
+            return false;
+        }
+        dspark_head_g16_ = why.empty();
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_HEAD_G16=1: %s%s\n", weights_->rank(),
+                     dspark_head_g16_ ? "draft head scans the 4-bit plane of the target head (up to 96 draft rows, no Packed5 copy)"
+                                      : "not active, ", why.c_str());
+    }
     prefill_superbatch_enabled_ = env_prefill_superbatch();
     if (lmhead_pdl_enabled_) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_PDL=1 (Blackwell sm_121a Target LM Head PDL chain)\n",
@@ -1728,11 +1749,17 @@ bool Ds41Tp4Runtime::init(
                        !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) &&
                        !(head == &owned_dspark_int8_head_ && env_cert_hi4_low_m())) {
                 auto& state = *static_cast<ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+                // The g16 draft head refines from Packed7 and never scans Packed5.
+                const bool want_draft5 = ds41::p37d::env_dspark_head_packed5() && !dspark_head_g16_;
                 if (!check_cuda(ds41::dspark_p17f::prepare_packed7(state, head->w_int8, head->row_scale,
-                                                                  head->vocab_local, head->hidden_size),
+                                                                  head->vocab_local, head->hidden_size, want_draft5),
                                 "initialize DSpark packed7", err_out)) {
                     destroy();
                     return false;
+                }
+                if (dspark_head_g16_ && !state.packed7.tiles) {
+                    dspark_head_g16_ = false; // the raw INT8 head stays, as without the flag
+                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_HEAD_G16=1: not active, no memory for Packed7\n", weights_->rank());
                 }
                 // A shared certified matrix must stay raw for target verification.
                 // For a private proposal head retain only the scales and packed bytes.
@@ -2911,7 +2938,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_bv_sparse_sup_); freep(d_bv_sparse_part_); freep(d_bv_sparse_dec_);
     freeh(h_bv_sparse_dec_);
     freep(d_cert_x_norms_); freep(d_cert_coarse_); freep(d_cert_best_lb_); freep(d_cert_seed_v_);
-    freep(d_cert_surv_ids_); freep(d_cert_n_surv_); freep(d_g16_thresholds_);
+    freep(d_cert_surv_ids_); freep(d_cert_n_surv_); freep(d_g16_thresholds_); freep(d_dspark_g16_cand_);
     cert_head_rows_ = 0;
     freep(d_arg_scores_); freep(d_arg_ids_);
     freep(d_lm_arg_local_); freep(d_lm_arg_gather_);

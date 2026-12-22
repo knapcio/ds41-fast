@@ -868,6 +868,7 @@ static void test_startup_agreement_and_ring4_parity() {
     mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_c16_blk = 2; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.early_work_collective_mask = 1; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.early_work_collective_mask = 2; });
+    mutate_and_reject([](ps::ExecCapabilities& c) { c.early_work_collective_mask = 16; });
     mutate_and_reject([](ps::ExecCapabilities& c) {
         const float s = 0.9f;
         std::memcpy(&c.dspark_base_scale_bits, &s, sizeof(s));
