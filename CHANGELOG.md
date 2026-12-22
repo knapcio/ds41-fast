@@ -1,12 +1,28 @@
 # Changelog
 
-## v0.15.0 — unreleased
+## v0.15.0 — 2026-12-22
+
+Exact prefill inverse-RoPE across all FlashAttention epilogues, faster single-chunk 16K/32K prefill and high-concurrency `C=64` decode on by default, rank-aligned 2,304-row Engram prefill projections, plus opt-in TP4 Vision Encoder (PR #49 by Christopher Owen) and opt-in Layer-20 prefix checkpoints.
+
+**Upgrading from v0.14.0:** no repacking and no ABI bump. Startup protocol revision remains 20, and the new defaults change what the ranks exchange; update `ds41-serve` and `libds41_fast.so` together on all four nodes.
+
+All changes below were verified together on four DGX Sparks with pure built-in defaults (CUDA 13.5.79, `libcublasLt` 13.11.0.59, zero `DS41_ENV` overrides, GLP off, Vision on, GPU clock capped at 2,200 MHz):
+- **SparkModelBench (all 7 lanes, `--effort low`, suite `7db91d665a6b`):**
+  - **Quality:** `10/12` tasks passed (`security-boundary` restored to pass in `6.70 s`).
+  - **Prompt NLL:** `1.29618` (short, 23,527 tokens) / `0.55353` (32K, 31,430 tokens, down `-0.00092` nats from `0.55445`), `0` non-finite.
+  - **2-hop needles (16K–128K):** `24/24` (100%) in `49.07 s` (down from `53.24 s` in v0.14.0).
+  - **Decode (`15/15` gates):** `136.82 tok/s` Code / `84.29 tok/s` Prose / `187.14 tok/s` Structured.
+  - **Concurrency:** `103.77` (C=1) / `135.50` (C=2) / `208.65` (C=4) / `301.02 tok/s` (C=8).
+  - **Staggered C4:** `13.54 s` median wall (`13.44 s` round 3, `1.17 s` max gap, `4/4` full streams — down `-0.48 s` from `14.02 s` in v0.14.0).
+  - **Cold prefill:** `12,318` (8K) / `17,143` (32K) / `17,736` (64K) / `17,986` (128K) / `17,486 tok/s` (256K), warm replay `0.01–0.04 s`.
+- **`sparkDash` (pure defaults):** cold prefill `16,851` (16K) / `17,887` (32K) / `18,339` (64K) / `18,398` (128K) / `17,849 tok/s` (256K); concurrent `213.7` (C=8) / `295.0` (C=16) / `409.2` (C=32) / `547.5 tok/s` (C=64; `563.9 tok/s` in controlled A/B).
+- **Stability & parity:** `speedbench` quick (`30/30` valid, `2/2` sentinels identical, `101.0 tok/s` geomean, `115.7 ms` median TTFT); Vision PNG smoke pass (`0.59 s`); `4/4` `T=0`/`T=1` parity checks pass; `20×24K` TCP abort storm + `C=16` recovery (`364.7 tok/s`, `0.102 s` drain) pass.
 
 ### Fixes
 
 - **Exact inverse RoPE in FlashAttention:** the attention output is rotated back by the position angle in its last 64 dimensions. Seven places did this with CUDA's fast `__sincosf`, whose error grows with the position: up to 0.004 rad at 32K, 0.018 at 128K, 0.035 at 256K and 0.14 at 1M. The forward rotation was already exact, so the two did not cancel. All seven now use the exact sine and cosine (at most 8.7e-8 rad from FP64 at every position below 1,048,576) and one shared rotation with a fixed order of operations. This affects every prefill layer, and decode steps of the layers without compressed keys. No kernel spills more registers than before, and no extra memory is added.
 - **Pages with a NaN scale are no longer pruned:** the prefill indexer certificate now assigns an infinite bound whenever any block has `UE8M0 = 255`, preventing false pruning.
-- **Generation timeouts (`DS41_REQ_TIMEOUT_SECS` / `DS41_STREAM_TIMEOUT_SECS`):** raised defaults from 15m / 30m to 1h (3600 s) / 2h (7200 s) to match the 128K `max_tokens` ceiling, and setting `0` disables the wall-clock cap (client disconnect still cancels immediately).
+- **Generation timeouts (`DS41_REQ_TIMEOUT_SECS` / `DS41_STREAM_TIMEOUT_SECS`):** raised defaults from 15m / 30m to 1h (3600 s) / 2h (7200 s) to match the 128K `max_tokens` ceiling; setting `0` raises the wall-clock deadline to one year (effectively unlimited, while client disconnect still cancels immediately).
 - **Pre-boot compaction (`scripts/cluster_4x_start.sh`):** attempts best-effort `drop_caches=3` before `compact_memory=1` when `DS41_PREBOOT_COMPACT=1`.
 
 ### Performance & Defaults
@@ -15,12 +31,12 @@ Both new defaults keep every output bit. `0` turns each off, and the launcher na
 
 - **Pipelined W1/W3 for single prefill chunks (`DS41_PREFILL_W1W3_PIPE_SINGLE`, new, default `1`):** runs the pipelined W1/W3 kernel of paired 32K prefill on single Mode 4 chunks of 14,336 to 16,384 rows too. Four nodes: `15,931 → 16,620 tok/s` at 16K (+4.3%) and about `+300 tok/s` at 32K, byte-identical on CUDA 13.5 and 13.0, with no change in staggered C4 (`13.82` and `13.81 s`).
 - **Decode steps of 65 to 192 rows (`DS41_DECODE_M192_FAST`, new, default `94`):** sharded attention and Engram reads, the shared expert beside the router and a single router kernel now reach 192 rows instead of 128, and the 4-bit LM head reaches 192 instead of 64. Four nodes at C=64: `548.0 → 563.9 tok/s` (+2.9%) with identical output, and no change at C=1 to C=16. All four ranks need the same value (startup agreement). Bit `128` (planner prices above 64 rows) stays opt-in: `222` reached `558.1 tok/s`. Bit `32` (one W1/W3 kernel from 160 rows) is slower and stays out.
-- **Engram cuBLASLt prewarm & rank-aligned 2,304-row SP grid (`DS41_ENGRAM_SP_GRID`, default `1`):** prewarms `engram.wkv` scale copies at boot and steps SP Engram projections in rank-aligned chunks up to 2,304 rows (one 2,304-row and one 1,792-row cuBLASLt call per rank instead of falling back to K128/small kernels). Verified 0-ULP byte-identical (`5,129/5,129` across `1,025..2,304` rows) on real L1/L14 weights.
+- **Engram cuBLASLt prewarm & rank-aligned 2,304-row SP grid (`DS41_ENGRAM_SP_GRID`, default `1`):** prewarms `engram.wkv` scale copies at boot and steps SP Engram projections in rank-aligned chunks up to 2,304 rows (one 2,304-row and one 1,792-row cuBLASLt call per rank instead of falling back to K128/small kernels). Verified 0-ULP byte-identical (`945/945` on CUDA 13.5, `5,129/5,129` on CUDA 13.0 across `1,025..2,304` rows, `183.9 TF`, `-16.7 ms` per 32K prompt) on real L1/L14 weights.
 
 ### Opt-in
 
-- **TP4 Vision Encoder (`DS41_VISION_TP`, new, opt-in, default `0`):** shards the 1214 Vision Encoder across all 4 ranks (PR #49 by Christopher Owen, with worker completion ACKs and fail-closed ring fault checks).
-- **Layer-20 checkpoints (`DS41_L20_CKPT`, new, opt-in, default `0`):** saves 512 MiB/rank of Layer-20 checkpoints (`DS41_L20_CKPT_MIB`) to skip layers 0–19 on edited/thinking prefix tails that miss full KV checkpoints.
+- **TP4 Vision Encoder (`DS41_VISION_TP`, new, opt-in, default `0`):** shards the 1214 Vision Encoder across all 4 ranks (PR #49 by Christopher Owen, with worker completion ACKs and fail-closed ring fault checks). Verified on four nodes over RoCE: `1.30×–3.10×` faster across 64×64 to 1400×1400 images (`8.75 s → 2.83 s` at 1400×1400), `-124.7 MiB` rank-0 workspace (`211.3 → 86.6 MiB`), `4/4` text parity exact.
+- **Layer-20 checkpoints (`DS41_L20_CKPT`, new, opt-in, default `0`):** saves 512 MiB/rank of Layer-20 checkpoints (`DS41_L20_CKPT_MIB`) to skip layers 0–19 on edited/thinking prefix tails that miss full KV checkpoints. Verified on four nodes: `1.75×` faster 54K edited-tail replay (`0.878 s → 0.503 s`), bit-identical to cold prefill.
 - **Engram NVMe diagnostics (`DS41_ENGRAM_KEEPALIVE_ROTATE`, `DS41_ENGRAM_STALL_LOG`, opt-in, default `0`).**
 
 ### Tests

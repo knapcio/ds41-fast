@@ -28,7 +28,7 @@ The default transport uses a **200G RoCE switch** for the full mesh of six rank 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.15.0 keeps startup protocol revision 20 of v0.14.0, but its defaults change what the ranks exchange.** Upgrade all four ranks together: a cluster that mixes it with an older version refuses to start.
+**v0.15.0 keeps startup protocol revision 20 of v0.14.0, and its new defaults change what the ranks exchange.** Upgrade all four ranks together: the launcher checks binary hashes across all nodes, and under default settings a cluster mixing v0.15.0 with an older version refuses to start.
 
 **Always update both files together, on all four nodes.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the four nodes.
 
