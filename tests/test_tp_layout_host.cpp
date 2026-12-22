@@ -230,16 +230,17 @@ static void test_head16_windows() {
         std::vector<int> hits(static_cast<size_t>(heads), 0);
         for (int i = 0; i < n; ++i) {
             const tp::HeadWindow w = tp::head16_window(heads, i);
-            CHECK(w.first >= 0 && w.tiles > 0 && w.first + w.tiles * 16 <= heads);
-            for (int h = w.first; h < w.first + w.tiles * 16; ++h) ++hits[static_cast<size_t>(h)];
+            CHECK(w.heads == (i == 0 ? 16 : 8)); // the two kernel instances
+            CHECK(w.first >= 0 && w.tiles > 0 && w.first + w.tiles * w.heads <= heads);
+            for (int h = w.first; h < w.first + w.tiles * w.heads; ++h) ++hits[static_cast<size_t>(h)];
         }
-        // Every head is produced; only 24 heads overlap, on heads 8..15.
-        for (int h = 0; h < heads; ++h) CHECK(hits[static_cast<size_t>(h)] == (heads == 24 && h >= 8 && h < 16 ? 2 : 1));
+        // Every head is produced exactly once, also the 24 of ranks 0 and 1 at world_size 3.
+        for (int h = 0; h < heads; ++h) CHECK(hits[static_cast<size_t>(h)] == 1);
         // Launching with the default arguments must stay one launch at offset 0 for TP1/2/4.
         if (heads != 24) CHECK(tp::head16_window(heads, 0).first == 0 && tp::head16_window(heads, 0).tiles == heads / 16);
         CHECK(tp::head16_window(heads, n).tiles == 0 && tp::head16_window(heads, -1).tiles == 0);
     }
-    CHECK(tp::num_head16_windows(8) == 0 && tp::num_head16_windows(0) == 0);
+    CHECK(tp::num_head16_windows(8) == 0 && tp::num_head16_windows(0) == 0 && tp::num_head16_windows(20) == 0);
     std::printf("[PASS] test_head16_windows\n");
 }
 

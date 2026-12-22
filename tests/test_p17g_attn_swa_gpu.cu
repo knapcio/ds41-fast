@@ -5,6 +5,7 @@
 //      - SWA-only (ratio=0) & CSA2 (ratio=1,2), USE_P_HI_LO={false,true},
 //        num_splits={1,3,4,6,12}, BF16 O_local & fused MXFP8+inv-RoPE,
 //        FP4-288B & BF16 KV pools, BINV=1 invariance (M=1 vs M=6/7/12).
+//      - 24 heads (three nodes): 16-head tail window [0,16) + [8,24) vs `3x8` and `6x4`.
 //   2. 0-ULP exact parity for F=2 Zero-Copy Historical SWA Ring (`d_slot_swa_src`)
 //      - F=1, F=2 Topology 2A (distinct depths), F=2 Topology 2B (width-3 same depth),
 //        forcing Fork 0 win, Fork 1 win, and No-Fork win,
@@ -12,6 +13,7 @@
 //   3. 0-ULP exact parity + CUDA Graph replay for Batched DecodeMetaSlab H2D.
 //   4. Cold-L2 GB10 Timing Sweep:
 //      - 1x16 vs 2x8 vs 4x4 across M in {1, 4, 6, 7, 8, 12} & ctx in {256, 2048, 16384, 65536}
+//      - 24 heads: tail window vs 3x8 vs 6x4 across M = 1..16
 //      - Legacy 2x5 MiB D2D SWA ring copy vs Pass 17G zero-copy d_slot_swa_src H2D
 //      - Legacy 10x small H2D vs Pass 17G single-DMA DecodeMetaSlab H2D
 // ============================================================================
@@ -184,6 +186,7 @@ __global__ void consume_meta_slab_kernel(
 struct BenchBufs {
     static constexpr int kMaxM = 16;
     static constexpr int kH    = 16;
+    static constexpr int kMaxH = 24; // ranks 0 and 1 of three nodes; the output buffers hold one more row as a canary
     static constexpr int kSlots = 8;
     static constexpr int kLayers = 4;
     static constexpr int kPages = 2048; // 131,072 compressed tokens capacity
@@ -215,7 +218,7 @@ struct BenchBufs {
     size_t l2_flush_u4 = 0;
 
     void init() {
-        CUDA_CHECK(cudaMalloc(&d_Q, static_cast<size_t>(kMaxM) * kH * kHeadDim * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_Q, static_cast<size_t>(kMaxM + 1) * kMaxH * kHeadDim * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_kv_cur, static_cast<size_t>(kMaxM) * kHeadDim * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_win_ring, static_cast<size_t>(kSlots) * kLayers * kSwaWindow * kHeadDim * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_win_prev, static_cast<size_t>(kMaxM) * kSwaWindow * sizeof(int32_t)));
@@ -229,14 +232,14 @@ struct BenchBufs {
         CUDA_CHECK(cudaMalloc(&d_positions, static_cast<size_t>(kMaxM) * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_sink, 64 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_freqs, 32 * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_O_ref, static_cast<size_t>(kMaxM) * kH * kHeadDim * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_O_tst, static_cast<size_t>(kMaxM) * kH * kHeadDim * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_fp8_ref, static_cast<size_t>(kMaxM) * kH * kHeadDim));
-        CUDA_CHECK(cudaMalloc(&d_sc_ref, static_cast<size_t>(kMaxM) * kH * (kHeadDim / 32)));
-        CUDA_CHECK(cudaMalloc(&d_fp8_tst, static_cast<size_t>(kMaxM) * kH * kHeadDim));
-        CUDA_CHECK(cudaMalloc(&d_sc_tst, static_cast<size_t>(kMaxM) * kH * (kHeadDim / 32)));
-        CUDA_CHECK(cudaMalloc(&d_split_o, static_cast<size_t>(kMaxM) * kH * kLctxMaxFlashSplits * kHeadDim * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_split_ml, static_cast<size_t>(kMaxM) * kH * kLctxMaxFlashSplits * 2 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_O_ref, static_cast<size_t>(kMaxM + 1) * kMaxH * kHeadDim * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_O_tst, static_cast<size_t>(kMaxM + 1) * kMaxH * kHeadDim * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_fp8_ref, static_cast<size_t>(kMaxM + 1) * kMaxH * kHeadDim));
+        CUDA_CHECK(cudaMalloc(&d_sc_ref, static_cast<size_t>(kMaxM + 1) * kMaxH * (kHeadDim / 32)));
+        CUDA_CHECK(cudaMalloc(&d_fp8_tst, static_cast<size_t>(kMaxM + 1) * kMaxH * kHeadDim));
+        CUDA_CHECK(cudaMalloc(&d_sc_tst, static_cast<size_t>(kMaxM + 1) * kMaxH * (kHeadDim / 32)));
+        CUDA_CHECK(cudaMalloc(&d_split_o, static_cast<size_t>(kMaxM + 1) * kMaxH * kLctxMaxFlashSplits * kHeadDim * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_split_ml, static_cast<size_t>(kMaxM + 1) * kMaxH * kLctxMaxFlashSplits * 2 * sizeof(float)));
         l2_flush_u4 = (64u * 1024u * 1024u) / sizeof(uint4); // 64 MiB L2 flush buffer (> GB10 24 MiB L2)
         CUDA_CHECK(cudaMalloc(&d_l2_flush, l2_flush_u4 * sizeof(uint4)));
 
@@ -246,7 +249,7 @@ struct BenchBufs {
             for (size_t i = 0; i < n; ++i) h[i] = __float2bfloat16_rn(rng_f32(s, 0.35f));
             CUDA_CHECK(cudaMemcpy(dst, h.data(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
         };
-        fill_bf16(d_Q, static_cast<size_t>(kMaxM) * kH * kHeadDim);
+        fill_bf16(d_Q, static_cast<size_t>(kMaxM) * kMaxH * kHeadDim);
         fill_bf16(d_kv_cur, static_cast<size_t>(kMaxM) * kHeadDim);
         fill_bf16(d_win_ring, static_cast<size_t>(kSlots) * kLayers * kSwaWindow * kHeadDim);
         fill_bf16(d_comp_bf16, static_cast<size_t>(256) * kLctxKvPageTokens * kHeadDim); // first 256 pages
@@ -480,6 +483,68 @@ static void test_part1_head_split_parity(BenchBufs& B, cudaStream_t stream) {
     }
 
     std::printf("[PASS] Part 1: 0-ULP bit-exact parity for 2x8 & 4x4 vs 1x16 across SWA/CSA2, BINV=1 & Fast, M=1..12, ctx=17..65536\n");
+}
+
+// 24 local heads (ranks 0 and 1 of three nodes): the two tail-window CTAs [0,16) and [8,24) of a 16-head split against
+// 3x8 and 6x4, which own every head once. Outputs start from different bytes, so an element that no CTA writes shows,
+// and the row after the batch must stay as it was.
+template <bool USE_P_HI_LO>
+static void verify_tail_window_case(BenchBufs& B, int M, int ctx_len, int ratio, int num_splits, int head_base, cudaStream_t stream) {
+    constexpr int H = 24;
+    static_assert(H <= BenchBufs::kMaxH && decode_attn_tail_window(H));
+    B.setup_batch(M, ctx_len, ratio, true);
+    const int src_idx = (ratio == 1) ? 3 : ((ratio == 2) ? 0 : -1);
+    const size_t fp8_row = static_cast<size_t>(H) * kHeadDim, sc_row = fp8_row / 32, o_row = fp8_row * sizeof(__nv_bfloat16);
+    auto run = [&](__nv_bfloat16* o, uint8_t* fp8, uint8_t* sc, int fill, int hpc, bool pdl) {
+        CUDA_CHECK(cudaMemsetAsync(o, fill, (M + 1) * o_row, stream));
+        CUDA_CHECK(cudaMemsetAsync(fp8, fill, (M + 1) * fp8_row, stream));
+        CUDA_CHECK(cudaMemsetAsync(sc, fill, (M + 1) * sc_row, stream));
+        CUDA_CHECK(cudaMemsetAsync(B.d_split_o, fill, static_cast<size_t>(M) * H * num_splits * kHeadDim * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(B.d_split_ml, fill, static_cast<size_t>(M) * H * num_splits * 2 * sizeof(float), stream));
+        launch_flash_decode_cqsp_splitk<USE_P_HI_LO>(
+            B.d_Q, B.d_kv_cur, B.d_win_ring, B.d_win_prev,
+            B.d_comp_fp4, B.d_comp_bf16, B.d_page_tables, B.d_topk, B.d_topk_n, B.d_topk_phys,
+            B.d_slot_ids, B.d_positions, B.d_sink, ds41::pack::DTYPE_F32, B.d_freqs,
+            o, fp8, sc, B.d_split_o, B.d_split_ml, 1.0f / std::sqrt(static_cast<float>(kHeadDim)),
+            M, H, head_base, /*layer_id=*/1, B.kLayers, src_idx, ratio, B.kMaxPagesPerSlot,
+            ctx_len, num_splits, stream, -1, nullptr, hpc, false, nullptr, nullptr, pdl);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaGetLastError());
+        std::vector<uint8_t> tail(o_row);
+        auto untouched = [&](const uint8_t* d, size_t n) {
+            CUDA_CHECK(cudaMemcpy(tail.data(), d + M * n, n, cudaMemcpyDeviceToHost));
+            return std::all_of(tail.begin(), tail.begin() + static_cast<ptrdiff_t>(n), [&](uint8_t v) { return v == fill; });
+        };
+        REQUIRE(untouched(fp8, fp8_row) && untouched(sc, sc_row) && untouched(reinterpret_cast<const uint8_t*>(o), o_row));
+    };
+    run(B.d_O_ref, B.d_fp8_ref, B.d_sc_ref, 0xA5, 8, false);
+    const struct { int hpc; bool pdl; } arms[] = {{4, false}, {16, false}, {16, true}};
+    for (const auto& a : arms) {
+        run(B.d_O_tst, B.d_fp8_tst, B.d_sc_tst, 0x5A, a.hpc, a.pdl);
+        const size_t d_o   = (num_splits == 1) ? count_byte_diffs(B.d_O_ref, B.d_O_tst, M * o_row) : 0u; // else FP8 only
+        const size_t d_fp8 = count_byte_diffs(B.d_fp8_ref, B.d_fp8_tst, M * fp8_row);
+        const size_t d_sc  = count_byte_diffs(B.d_sc_ref, B.d_sc_tst, M * sc_row);
+        if (d_o != 0 || d_fp8 != 0 || d_sc != 0) {
+            std::fprintf(stderr, "[FAIL] 24 heads, 0-ULP mismatch: P_HI_LO=%d hpc=%d pdl=%d M=%d ctx=%d ratio=%d splits=%d head_base=%d "
+                         "diffs: O=%zu fp8=%zu sc=%zu\n", USE_P_HI_LO ? 1 : 0, a.hpc, a.pdl ? 1 : 0, M, ctx_len, ratio, num_splits,
+                         head_base, d_o, d_fp8, d_sc);
+            std::exit(1);
+        }
+    }
+}
+
+static void test_part1b_tail_window_24_heads(BenchBufs& B, cudaStream_t stream) {
+    for (int M : {1, 5, 8, 16}) {
+        for (int ctx : {1, 40, 128, 2048, 65536}) { // 1: splits without any KV row
+            const int head_base = (M & 1) ? 24 : 0; // rank 1, rank 0
+            verify_tail_window_case<false>(B, M, ctx, 0, 1, head_base, stream);
+            verify_tail_window_case<false>(B, M, ctx, 1, 3, head_base, stream);
+            verify_tail_window_case<false>(B, M, ctx, 2, 3, head_base, stream);
+            verify_tail_window_case<true> (B, M, ctx, 1, 1, head_base, stream);
+            verify_tail_window_case<true> (B, M, ctx, 1, 4, head_base, stream);
+        }
+    }
+    std::printf("[PASS] Part 1b: 24 heads, 0-ULP parity of the 16-head tail window with 3x8 and 6x4, with and without PDL, M=1..16\n");
 }
 
 static void run_zero_copy_swa_scenario(
@@ -961,7 +1026,7 @@ static void benchmark_gb10_cold_l2(BenchBufs& B, cudaStream_t stream) {
 
     // B. Cold-L2 Sweep: 1x16 vs 2x8 vs 4x4 across M in {1,4,6,7,8,12} and ctx in {256, 2048, 16384, 65536}
     const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
-    auto measure_us = [&](int M, int ctx, int ratio, int splits, int hpc, bool use_p_hilo) -> float {
+    auto measure_us = [&](int M, int ctx, int ratio, int splits, int hpc, bool use_p_hilo, int H = BenchBufs::kH) -> float {
         B.setup_batch(M, ctx, ratio, true);
         const int src_idx = (ratio > 0) ? 3 : -1;
         // Warmup 3
@@ -972,14 +1037,14 @@ static void benchmark_gb10_cold_l2(BenchBufs& B, cudaStream_t stream) {
                     B.d_comp_fp4, B.d_comp_bf16, B.d_page_tables, B.d_topk, B.d_topk_n, B.d_topk_phys,
                     B.d_slot_ids, B.d_positions, B.d_sink, ds41::pack::DTYPE_F32, B.d_freqs,
                     nullptr, B.d_fp8_tst, B.d_sc_tst, B.d_split_o, B.d_split_ml, scale,
-                    M, B.kH, 0, 1, B.kLayers, src_idx, ratio, B.kMaxPagesPerSlot, ctx, splits, stream, -1, nullptr, hpc);
+                    M, H, 0, 1, B.kLayers, src_idx, ratio, B.kMaxPagesPerSlot, ctx, splits, stream, -1, nullptr, hpc);
             } else {
                 launch_flash_decode_cqsp_splitk<false>(
                     B.d_Q, B.d_kv_cur, B.d_win_ring, B.d_win_prev,
                     B.d_comp_fp4, B.d_comp_bf16, B.d_page_tables, B.d_topk, B.d_topk_n, B.d_topk_phys,
                     B.d_slot_ids, B.d_positions, B.d_sink, ds41::pack::DTYPE_F32, B.d_freqs,
                     nullptr, B.d_fp8_tst, B.d_sc_tst, B.d_split_o, B.d_split_ml, scale,
-                    M, B.kH, 0, 1, B.kLayers, src_idx, ratio, B.kMaxPagesPerSlot, ctx, splits, stream, -1, nullptr, hpc);
+                    M, H, 0, 1, B.kLayers, src_idx, ratio, B.kMaxPagesPerSlot, ctx, splits, stream, -1, nullptr, hpc);
             }
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -995,14 +1060,14 @@ static void benchmark_gb10_cold_l2(BenchBufs& B, cudaStream_t stream) {
                     B.d_comp_fp4, B.d_comp_bf16, B.d_page_tables, B.d_topk, B.d_topk_n, B.d_topk_phys,
                     B.d_slot_ids, B.d_positions, B.d_sink, ds41::pack::DTYPE_F32, B.d_freqs,
                     nullptr, B.d_fp8_tst, B.d_sc_tst, B.d_split_o, B.d_split_ml, scale,
-                    M, B.kH, 0, 1, B.kLayers, src_idx, ratio, B.kMaxPagesPerSlot, ctx, splits, stream, -1, nullptr, hpc);
+                    M, H, 0, 1, B.kLayers, src_idx, ratio, B.kMaxPagesPerSlot, ctx, splits, stream, -1, nullptr, hpc);
             } else {
                 launch_flash_decode_cqsp_splitk<false>(
                     B.d_Q, B.d_kv_cur, B.d_win_ring, B.d_win_prev,
                     B.d_comp_fp4, B.d_comp_bf16, B.d_page_tables, B.d_topk, B.d_topk_n, B.d_topk_phys,
                     B.d_slot_ids, B.d_positions, B.d_sink, ds41::pack::DTYPE_F32, B.d_freqs,
                     nullptr, B.d_fp8_tst, B.d_sc_tst, B.d_split_o, B.d_split_ml, scale,
-                    M, B.kH, 0, 1, B.kLayers, src_idx, ratio, B.kMaxPagesPerSlot, ctx, splits, stream, -1, nullptr, hpc);
+                    M, H, 0, 1, B.kLayers, src_idx, ratio, B.kMaxPagesPerSlot, ctx, splits, stream, -1, nullptr, hpc);
             }
             CUDA_CHECK(cudaEventRecord(e1, stream));
             CUDA_CHECK(cudaEventSynchronize(e1));
@@ -1062,6 +1127,20 @@ static void benchmark_gb10_cold_l2(BenchBufs& B, cudaStream_t stream) {
         }
     }
 
+    // Calibrates the 24-head branch of select_decode_attn_heads_per_cta.
+    std::printf("\n=== GB10 Cold-L2 Decode Attention, 24 heads of ranks 0 and 1 at world_size 3 (BINV=1, us) ===\n");
+    std::printf("  %-4s %-6s | SWA  %8s %8s %8s  auto | CSA2 %8s %8s %8s  auto\n", "M", "ctx", "2x16tail", "3x8", "6x4", "2x16tail", "3x8", "6x4");
+    for (int ctx : {2048, 65536}) {
+        for (int M : {1, 4, 5, 6, 7, 8, 10, 12, 16}) {
+            std::printf("  M=%-2d %-6d |", M, ctx);
+            for (int ratio : {0, 1}) {
+                const int splits = ratio ? 3 : 1;
+                for (int hpc : {16, 8, 4}) std::printf(" %8.2f", measure_us(M, ctx, ratio, splits, hpc, false, 24));
+                std::printf("  %4d %s", select_decode_attn_heads_per_cta(M, 24, splits, ratio, ctx), ratio ? "\n" : "|");
+            }
+        }
+    }
+
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
 }
@@ -1081,6 +1160,7 @@ int main() {
     B.init();
 
     test_part1_head_split_parity(B, stream);
+    test_part1b_tail_window_24_heads(B, stream);
     test_part2_zero_copy_swa_ring(B, stream);
     test_part3_meta_slab_and_graph_replay(stream);
     benchmark_gb10_cold_l2(B, stream);

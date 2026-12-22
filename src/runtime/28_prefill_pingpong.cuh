@@ -1177,7 +1177,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     kv_pool_.max_pages_per_slot(), stream_, mb.inline_p0),
                     "pp launch_p15k_csa2_flash_attn_opt", err_out)) return false;
         } else {
-            rt_csa2_swa_flash_attn_cqsp_v2_kernel<<<dim3(H_local / 16, mb.m), 128, 50176, stream_>>>(
+            rt_csa2_swa_flash_attn_cqsp_v2_kernel<16><<<dim3(H_local / 16, mb.m), 128, 50176, stream_>>>(
                 d_q_local_, mb.kv_win_cur, kv_pool_.d_win_ring(), mb.win_prev,
                 kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_page_tables(),
                 mb.topk, mb.topk_n, d_slot_ids_ + mb.off, d_positions_ + mb.off,

@@ -335,10 +335,10 @@ bool Ds41ModelWeights::build_cert_int8_head_from_bf16(std::string* err_out,
 bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
     namespace g16 = ds41::lmhead_g16;
     if (!fits_lmhead_g16()) {
-        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a 4-rank cluster (32320 x 5120)";
+        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a cluster of three or four ranks";
         return false;
     }
-    constexpr size_t V = g16::kVocabLocal, plane = V * g16::kRowBytes, bounds = V * sizeof(float);
+    const size_t V = static_cast<size_t>(head_w_.rows), plane = V * g16::kRowBytes, bounds = V * sizeof(float);
     void* p[4] = {};
     const size_t bytes[4] = {plane, plane, bounds, bounds};
     for (int i = 0; i < 4; ++i) {
@@ -354,9 +354,9 @@ bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
     h.residual     = static_cast<const uint8_t*>(p[1]);
     h.bound1       = static_cast<const float*>(p[2]);
     h.bound2       = static_cast<const float*>(p[3]);
-    h.vocab_local  = g16::kVocabLocal;
+    h.vocab_local  = head_w_.rows;
     h.vocab_offset = head_vocab_offset_;
-    g16rt::g16_build_kernel<<<g16::kVocabLocal, g16::kBlocks>>>(
+    g16rt::g16_build_kernel<<<h.vocab_local, g16::kBlocks>>>(
         static_cast<const __nv_bfloat16*>(head_w_.data), static_cast<uint8_t*>(p[0]), static_cast<uint8_t*>(p[1]),
         static_cast<float*>(p[2]), static_cast<float*>(p[3]));
     if (!check_cuda(cudaPeekAtLastError(), "build g16 LM head", err_out) ||

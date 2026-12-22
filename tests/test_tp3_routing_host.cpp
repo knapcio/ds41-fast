@@ -1,10 +1,12 @@
 // Which kernel runs the routed W2 of a MoE pass, for every row count and expert width.
 // `route` repeats the switches of run_moe_sublayer (src/runtime/26_moe.cuh) on top of the shared width
 // rules, and tests/test_tp3_offsets_host.py checks that the runtime still uses those rules.
+#include "ds41_decode_m192_fast.hpp"
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_moe_w2_geom.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -126,18 +128,41 @@ static void test_width_rules() {
     std::printf("[PASS] test_width_rules\n");
 }
 
-static void test_g16_request() {
-    using lmhead_g16::request_rejected;
-    CHECK(request_rejected("1", 3));
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2"}) CHECK(!request_rejected(v, 3));
-    for (const uint32_t world : {1u, 2u, 4u}) CHECK(!request_rejected("1", world)); // unchanged there
-    std::printf("[PASS] test_g16_request\n");
+// The 4-bit LM head on three ranks: on by default and with "1", for the shard of this rank only, and with
+// DS41_DECODE_M192_FAST bit 64 in parts above 64 rows. No rank depends on what a fourth one would send.
+static void test_g16_head() {
+    namespace g16 = lmhead_g16;
+    namespace m192 = m192_fast;
+    for (int r = 0; r < 3; ++r) {
+        const int rows = static_cast<int>(tp::vocab_range(r, 3).size());
+        const bool fits = g16::shard_fits(r, 3, rows);
+        CHECK(fits && g16::shard_supported(rows));
+        for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) CHECK(g16::wants_planes(v, fits));
+        for (const char* v : {"0", "2"}) CHECK(!g16::wants_planes(v, fits));
+        // Same path on every rank for every pass, with the INT8 table of the pack or without.
+        g16::HeadCaps c;
+        c.bf16_head = c.certified = c.g16 = true;
+        c.g16_max_rows  = g16::parse_max_rows(nullptr);
+        c.g16_parts_max = m192::head_parts_max_rows(m192::parse(nullptr), c.g16_max_rows);
+        c.int8_max_m    = 64;
+        CHECK(c.g16_parts_max == m192::kMaxM);
+        for (const bool int8 : {false, true}) for (int M = 1; M <= m192::kMaxM + 1; ++M) {
+            c.int8 = int8;
+            CHECK(g16::select_head_path(M, false, c) == (M <= m192::kMaxM ? g16::HeadPath::kG16 : g16::HeadPath::kDense));
+            CHECK(M > m192::kMaxM || m192::head_part_rows(M, c.g16_max_rows) <= g16::kMaxWideRows);
+        }
+    }
+    // An explicit "1" without a matching shard still stops the start, unset falls back to the other heads.
+    CHECK(!g16::shard_fits(2, 3, 43104) && g16::wants_planes("1", false) && !g16::wants_planes(nullptr, false));
+    const float gathered[4] = {1.0f, 3.0f, 2.0f, 9.0f};
+    CHECK(g16::merge_threshold<3>(0.0, gathered, 1, 0) == 3.0 && g16::merge_threshold<4>(0.0, gathered, 1, 0) == 9.0);
+    std::printf("[PASS] test_g16_head\n");
 }
 
 int main() {
     test_width_rules();
     test_one_path_per_pass();
-    test_g16_request();
+    test_g16_head();
     std::printf("[ALL PASS] test_tp3_routing_host\n");
     return 0;
 }

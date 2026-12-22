@@ -6,9 +6,11 @@
 //   direct     RdmaDirect4MeshT Direct-MR writes into the peers' slabs
 // Every result is compared with a reference computed from the inputs, not with another rank.
 
+#include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mesh3.hpp"
 #include "ds41_tp_layout.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -688,6 +690,34 @@ void test_release_by_next_wait() {
 }
 
 // No payload may reach a rank before it has entered that sequence number, whatever the size.
+// The 4-bit LM head sends one FP32 threshold per row over the ring and keeps the maximum of the three ranks.
+// The fourth row of the gather buffer holds a value that would win if the merge read it.
+void test_lmhead_threshold_exchange() {
+    namespace g16 = ds41::lmhead_g16;
+    Cluster3 c(true, 65536, 131072, 65536);
+    for (int rows : {1, 16, 17, 64}) {
+        const uint64_t seed = 900 + uint64_t(rows);
+        // Row 0: only rank 2 has a seed. Row 5: no rank has one.
+        const auto score = [&](int r, int m) {
+            if ((m == 0 && r != 2) || m == 5) return g16::kNoScore;
+            return -1.0 - double(mix(seed, r, m) % 100000u) / 1024.0;
+        };
+        const size_t bytes = g16::threshold_bytes(rows);
+        on_ranks([&](int r) {
+            const Held held = run_op(c, r, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, bytes, 1, [&](uint8_t* tx) {
+                for (int m = 0; m < rows; ++m) reinterpret_cast<float*>(tx)[m] = g16::wire_threshold(score(r, m));
+            });
+            std::vector<float> got(size_t(4 * rows), 1e30f);
+            ring_host_unpack_allgather_bytes(held.slot, r, reinterpret_cast<uint8_t*>(got.data()), bytes, bytes);
+            for (int m = 0; m < rows; ++m) {
+                double want = score(r, m);
+                for (int q = 0; q < 3; ++q) want = std::max(want, double(g16::wire_threshold(score(q, m))));
+                CHECK(g16::merge_threshold<3>(score(r, m), got.data(), rows, m) == want, "threshold rank %d row %d of %d", r, m, rows);
+            }
+        });
+    }
+}
+
 void test_rendezvous_with_slow_rank() {
     Cluster3 c(true, 1u << 19, 1u << 18, 1u << 17);
     for (size_t bytes : {size_t(100), size_t(30000), size_t(100000)}) { // the last one is above the bulk threshold
@@ -1012,6 +1042,7 @@ int main() {
     test_slot_reuse_waits_for_consumer();
     for (bool direct : {false, true}) test_pipelined_with_delayed_consumer(direct);
     test_release_by_next_wait();
+    test_lmhead_threshold_exchange();
     test_missing_release_times_out();
     test_cabling();
     test_switched_cabling();

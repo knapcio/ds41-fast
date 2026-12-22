@@ -44,13 +44,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                      "(TP3). Unset it on every rank: vision then runs on rank 0\n", cfg->rank);
         return DS41_ERR_INVALID_ARG;
     }
-    if (ds41::lmhead_g16::request_rejected(std::getenv("DS41_LMHEAD_G16"), cfg->world_size)) {
-        std::fprintf(stderr,
-                     "[ds41_engine] rank=%u FATAL: DS41_LMHEAD_G16=1 needs four ranks and does not work at world_size=3 "
-                     "(TP3), where the vocabulary shards are uneven. Unset it on every rank: the INT8 or BF16 head then runs\n",
-                     cfg->rank);
-        return DS41_ERR_INVALID_ARG;
-    }
     if (cfg->reserved_flags[0] != 0u || cfg->reserved_flags[1] != 0u) {
         std::fprintf(stderr, "[ds41_engine] rank=%u invalid non-zero reserved_flags bytes\n", cfg->rank);
         return DS41_ERR_INVALID_ARG;
@@ -449,9 +442,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: DS41_LMHEAD_G16=1: %s\n", cfg->rank, g16_err.c_str());
                     return DS41_ERR_INTERNAL;
                 }
+                const int head_rows = eng->tp4_weights.lmhead_g16().vocab_local;
                 std::fprintf(stderr, "[ds41_engine] rank=%u built 0-ULP two-stage 4-bit LM head on GPU: %.1f MB, INT8 table (%.1f MB) not loaded\n",
-                             cfg->rank, 1e-6 * static_cast<double>(ds41::lmhead_g16::kTableBytes),
-                             1e-6 * static_cast<double>(ds41::lmhead_g16::kInt8TableBytes));
+                             cfg->rank, 1e-6 * static_cast<double>(ds41::lmhead_g16::table_bytes(head_rows)),
+                             1e-6 * static_cast<double>(ds41::lmhead_g16::int8_table_bytes(head_rows)));
             } else {
                 const std::string cert_path =
                     pack_dir + "/ds41_cert_int8_head_rank" + std::to_string(cfg->rank) + ".bin";

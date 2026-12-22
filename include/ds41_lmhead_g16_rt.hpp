@@ -18,6 +18,7 @@
 #include "ds41_conc_unify.hpp"
 #include "ds41_config.h"
 #include "ds41_lmhead_g16.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -27,9 +28,22 @@
 namespace ds41::lmhead_g16 {
 
 inline constexpr int kRanks      = kWorldSize;
-inline constexpr int kVocabLocal = kVocabSize / kWorldSize;
+inline constexpr int kVocabLocal = kVocabSize / kWorldSize; // head shard of each of four ranks
 inline constexpr double kNoScore = -1e300; // start value of every score reduction of the LM head
 static_assert(kHidden == kHiddenSize && kVocabLocal % kTileRows == 0);
+
+// Rows of the head shard of one of three ranks: 43,104, 43,104 and 43,072.
+constexpr int vocab_rows3(int rank) noexcept { return static_cast<int>(tp::vocab_range(rank, 3).size()); }
+static_assert(vocab_rows3(0) % kTileRows == 0 && vocab_rows3(1) == vocab_rows3(0) && vocab_rows3(2) % kTileRows == 0);
+
+// Shards the head has kernels for: those of a cluster of four or of three ranks.
+constexpr bool shard_supported(int vocab_rows) noexcept {
+    return vocab_rows == kVocabLocal || vocab_rows == vocab_rows3(0) || vocab_rows == vocab_rows3(2);
+}
+// Is this the shard of this rank? One or two ranks have larger shards and keep the INT8 path.
+constexpr bool shard_fits(int rank, int world_size, int vocab_rows) noexcept {
+    return vocab_rows == kVocabLocal || (world_size == 3 && rank >= 0 && rank < 3 && vocab_rows == vocab_rows3(rank));
+}
 
 // DS41_LMHEAD_G16: on by default since v0.13.0. Unset, empty or "1" is on, anything else is off. Same
 // value on all ranks (startup agreement).
@@ -38,16 +52,11 @@ inline constexpr bool parse_enabled(const char* v) noexcept {
 }
 inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_LMHEAD_G16")); }
 
-// The planes exist only for the head shard of a 4-rank cluster. By default any other head (one or two
-// ranks, small test packs) keeps the INT8 path. An explicit "1" is taken literally: startup then fails.
+// The planes exist only for the head shard of a cluster of three or four ranks (shard_fits). By default any
+// other head (one or two ranks, small test packs) keeps the INT8 path. An explicit "1" is taken literally:
+// startup then fails.
 inline constexpr bool wants_planes(const char* v, bool head_fits) noexcept {
     return conc_unify::parse_strict_opt_in(v) || (parse_enabled(v) && head_fits);
-}
-
-// An explicit "1" at world_size 3 stops the start before the pack is read. Unset is fine there: the
-// uneven vocabulary shards do not fit the planes, so the INT8 or BF16 head runs.
-inline constexpr bool request_rejected(const char* v, uint32_t world_size) noexcept {
-    return conc_unify::parse_strict_opt_in(v) && world_size == 3u;
 }
 
 // DS41_LMHEAD_G16_WARPS: shape of the stage-1 scan, 16 (default), 24 or 8 warps per CTA. Speed only.
@@ -121,9 +130,11 @@ DS41_G16_HD float wire_threshold(double score) noexcept {
     return score > static_cast<double>(kMax) ? kMax : cert_p17c::d2f_rd(score);
 }
 
-// gathered = [ranks, rows]. -inf (and NaN) of a rank without a finite seed never wins.
+// gathered = [RANKS, rows]. -inf (and NaN) of a rank without a finite seed never wins. RANKS must be the size of
+// the cluster: nobody writes the fourth row of three ranks, and a stale value there could cut the winner.
+template <int RANKS = kRanks>
 DS41_G16_HD double merge_threshold(double own, const float* gathered, int rows, int m) noexcept {
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < RANKS; ++r) {
         const double t = static_cast<double>(gathered[r * rows + m]);
         if (t > own) own = t;
     }
@@ -131,21 +142,22 @@ DS41_G16_HD double merge_threshold(double own, const float* gathered, int rows, 
 }
 
 // ---------------------------------------------------------------------- memory
-inline constexpr size_t kTableBytes     = static_cast<size_t>(kVocabLocal) * (2 * kRowBytes + 2 * sizeof(float));
-inline constexpr size_t kInt8TableBytes = static_cast<size_t>(kVocabLocal) * (kHidden + 3 * sizeof(float));
+// vocab_rows is the head shard of this rank everywhere below.
+constexpr size_t table_bytes(int vocab_rows) noexcept { return static_cast<size_t>(vocab_rows) * (2 * kRowBytes + 2 * sizeof(float)); }
+constexpr size_t int8_table_bytes(int vocab_rows) noexcept { return static_cast<size_t>(vocab_rows) * (kHidden + 3 * sizeof(float)); }
 // The drafter packs its own INT8 head, but it can no longer borrow the scales and bounds of the table.
-inline constexpr size_t kDraftScaleBytes = static_cast<size_t>(kVocabLocal) * 3 * sizeof(float);
+constexpr size_t draft_scale_bytes(int vocab_rows) noexcept { return static_cast<size_t>(vocab_rows) * 3 * sizeof(float); }
 
 // Intermediate results share the scratch of the INT8 head: at most one head runs per pass.
 struct ScratchLayout { // byte offsets
-    size_t scores = 0; // double   [kVocabLocal][kMaxRows]
+    size_t scores = 0; // double   [vocab_rows][kMaxRows]
     size_t cand   = 0; // uint64_t [kMaxRows][scan warps]
-    size_t y1     = 0; // float    [kMaxRows][kVocabLocal]
-    size_t ub1    = 0; // float    [kMaxRows][kVocabLocal]
+    size_t y1     = 0; // float    [kMaxRows][vocab_rows]
+    size_t ub1    = 0; // float    [kMaxRows][vocab_rows]
     size_t bytes  = 0;
 };
-constexpr ScratchLayout scratch_layout(int sm_count) noexcept {
-    constexpr size_t cells = static_cast<size_t>(kMaxRows) * kVocabLocal;
+constexpr ScratchLayout scratch_layout(int vocab_rows, int sm_count) noexcept {
+    const size_t cells = static_cast<size_t>(kMaxRows) * static_cast<size_t>(vocab_rows);
     ScratchLayout s;
     s.cand  = s.scores + cells * sizeof(double);
     s.y1    = s.cand + static_cast<size_t>(kMaxRows) * static_cast<size_t>(sm_count) * kMaxScanWarps * sizeof(uint64_t);
@@ -153,25 +165,25 @@ constexpr ScratchLayout scratch_layout(int sm_count) noexcept {
     s.bytes = s.ub1 + cells * sizeof(float);
     return s;
 }
-inline constexpr size_t kSurvivorInts = 4u * static_cast<size_t>(kVocabLocal); // ids and masks after both stages
+constexpr size_t survivor_ints(int vocab_rows) noexcept { return 4u * static_cast<size_t>(vocab_rows); } // ids and masks after both stages
 
 // Passes of 17 to 64 rows. 64 rows of y1 and ub1 fill the smallest scratch of the INT8 head to the last byte,
 // so scores lies on top of them: the exact stage writes it after stage 2, their last reader, has finished.
 // cand moves to the survivor buffer, which has 16 int32 per row of the head.
 struct WideLayout { // byte offsets
     // scratch
-    size_t scores = 0;        // double [kVocabLocal][kMaxWideRows]
-    size_t y1     = 0;        // float  [rows][kVocabLocal]
-    size_t ub1    = 0;        // float  [rows][kVocabLocal]
+    size_t scores = 0;        // double [vocab_rows][kMaxWideRows]
+    size_t y1     = 0;        // float  [rows][vocab_rows]
+    size_t ub1    = 0;        // float  [rows][vocab_rows]
     size_t scratch_bytes = 0;
     // survivor buffer
-    size_t masks1 = 0, masks2 = 0; // uint64_t [kVocabLocal]
+    size_t masks1 = 0, masks2 = 0; // uint64_t [vocab_rows]
     size_t cand   = 0;             // uint64_t [kMaxWideRows][scan warps]
-    size_t ids1   = 0, ids2 = 0;   // int32_t  [kVocabLocal]
+    size_t ids1   = 0, ids2 = 0;   // int32_t  [vocab_rows]
     size_t survivor_bytes = 0;
 };
-constexpr WideLayout wide_layout(int sm_count) noexcept {
-    constexpr size_t v = kVocabLocal, cells = v * kMaxWideRows;
+constexpr WideLayout wide_layout(int vocab_rows, int sm_count) noexcept {
+    const size_t v = static_cast<size_t>(vocab_rows), cells = v * kMaxWideRows;
     WideLayout s;
     s.ub1            = cells * sizeof(float);
     s.scratch_bytes  = s.ub1 + cells * sizeof(float);
@@ -185,9 +197,9 @@ constexpr WideLayout wide_layout(int sm_count) noexcept {
 static_assert(sizeof(double) == 2 * sizeof(float)); // scores fits exactly on y1 and ub1
 
 // Do both buffers hold every pass of up to max_rows rows?
-constexpr bool buffers_fit(int sm_count, int max_rows, size_t scratch_bytes, size_t survivor_bytes) noexcept {
-    if (scratch_layout(sm_count).bytes > scratch_bytes || kSurvivorInts * sizeof(int32_t) > survivor_bytes) return false;
-    const WideLayout w = wide_layout(sm_count);
+constexpr bool buffers_fit(int vocab_rows, int sm_count, int max_rows, size_t scratch_bytes, size_t survivor_bytes) noexcept {
+    if (scratch_layout(vocab_rows, sm_count).bytes > scratch_bytes || survivor_ints(vocab_rows) * sizeof(int32_t) > survivor_bytes) return false;
+    const WideLayout w = wide_layout(vocab_rows, sm_count);
     return max_rows <= kMaxRows || (w.scratch_bytes <= scratch_bytes && w.survivor_bytes <= survivor_bytes);
 }
 
