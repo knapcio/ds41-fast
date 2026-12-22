@@ -3931,10 +3931,14 @@ fn generation_timeout(streaming: bool) -> Duration {
         return d;
     }
     let seconds = if streaming {
-        env_u32("DS41_STREAM_TIMEOUT_SECS", 1800)
+        env_u32("DS41_STREAM_TIMEOUT_SECS", 7200)
     } else {
-        env_u32("DS41_REQ_TIMEOUT_SECS", 900)
+        env_u32("DS41_REQ_TIMEOUT_SECS", 3600)
     };
+    if seconds == 0 {
+        // Explicit 0 disables the wall-clock cap (1 year; client disconnect still cancels immediately).
+        return Duration::from_secs(365 * 86_400);
+    }
     Duration::from_secs(u64::from(seconds))
 }
 
