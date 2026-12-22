@@ -3813,6 +3813,8 @@ fn cancel_and_drain_req(engine: &ffi::LoadedEngine, req_id: u64) {
 struct GenerationResult {
     tokens: Vec<i32>,
     completion_tokens: usize,
+    /// Part of `completion_tokens`, see `ReasoningTokens`.
+    reasoning_tokens: usize,
     finish_reason_code: u8,
     prefix: Option<ffi::Ds41PrefixInfo>,
 }
@@ -3838,6 +3840,34 @@ fn accumulate_step_tokens(
         }
     }
     None
+}
+
+/// Counts the completion tokens that are reasoning, by the rule of `/v1/responses`: the tokens up to
+/// and including the `</think>` control token, or all of them if the model never emits it.
+struct ReasoningTokens {
+    count: usize,
+    open: bool,
+    think_end: Option<i32>,
+}
+
+impl ReasoningTokens {
+    fn new(tokenizer: Option<&tokenizer1214::BpeTokenizer1214>, thinking_on: bool) -> Self {
+        let think_end = tokenizer.and_then(|t| t.special_token_id(encoding1214::THINK_END));
+        Self { count: 0, open: thinking_on, think_end }
+    }
+
+    /// Takes the same step batches as `accumulate_step_tokens` and skips the same records. Stop
+    /// sequences only match after the reasoning, so they never shorten this count.
+    fn push(&mut self, toks: &[ffi::Ds41StepToken]) {
+        for t in toks {
+            let cancelled = t.is_finished != 0 && t.finish_reason == 3;
+            if !self.open || cancelled {
+                return;
+            }
+            self.count += 1;
+            self.open = t.is_finished == 0 && Some(t.token_id) != self.think_end;
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4063,6 +4093,7 @@ fn run_stream_to_completion_with_stops_and_pending(
     let prefix = stream.prefix();
     let mut rendered_tokens: Vec<i32> = Vec::new();
     let mut completion_tokens: usize = 0;
+    let mut reasoning = ReasoningTokens::new(tokenizer, thinking_on);
     let mut progress_steps: usize = 0;
     let mut wait_steps: usize = 0;
     let max_wait_steps = max_steps.saturating_mul(8).max(512);
@@ -4092,6 +4123,7 @@ fn run_stream_to_completion_with_stops_and_pending(
         }
         progress_steps += 1;
         wait_steps = 0;
+        reasoning.push(&toks);
         if let (Some(tok_dec), Some((filter, pending_bytes, step_ids, raw_delta, filtered))) =
             (tokenizer, stop_state.as_mut())
         {
@@ -4115,6 +4147,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                     GenerationResult {
                         tokens: rendered_tokens,
                         completion_tokens,
+                        reasoning_tokens: reasoning.count,
                         finish_reason_code: 1,
                         prefix,
                     },
@@ -4126,6 +4159,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                     GenerationResult {
                         tokens: rendered_tokens,
                         completion_tokens,
+                        reasoning_tokens: reasoning.count,
                         finish_reason_code,
                         prefix,
                     },
@@ -4139,6 +4173,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                 GenerationResult {
                     tokens: rendered_tokens,
                     completion_tokens,
+                    reasoning_tokens: reasoning.count,
                     finish_reason_code,
                     prefix,
                 },
@@ -4234,11 +4269,20 @@ fn cached_prompt_tokens(prefix: Option<ffi::Ds41PrefixInfo>, prompt_tokens: usiz
 }
 
 /// OpenAI usage object. `prompt_tokens` stays the full prompt; the cached part is reported in
-/// `prompt_tokens_details.cached_tokens` (OpenAI semantics).
-fn openai_usage_json(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> String {
+/// `prompt_tokens_details.cached_tokens` (OpenAI semantics). `completion_tokens` includes the
+/// reasoning; `reasoning_tokens` is `None` where the server does not separate it (`/v1/completions`).
+fn openai_usage_json(
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_tokens: usize,
+    reasoning_tokens: Option<usize>,
+) -> String {
+    let completion_details = reasoning_tokens.map_or(String::new(), |n| {
+        format!(",\"completion_tokens_details\":{{\"reasoning_tokens\":{n}}}")
+    });
     format!(
         "{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\
-         \"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}",
+         \"prompt_tokens_details\":{{\"cached_tokens\":{}}}{completion_details}}}",
         prompt_tokens + completion_tokens,
         cached_tokens.min(prompt_tokens)
     )
@@ -4263,6 +4307,7 @@ fn format_openai_chat_response_with_stop(
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
+    reasoning_tokens: usize,
     finish_reason_code: u8,
     parsed: &dsml_parser::ParsedCompletion,
     matched_stop: Option<&str>,
@@ -4301,7 +4346,7 @@ fn format_openai_chat_response_with_stop(
         sse.push_str(&format!(
             "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
              \"choices\":[],\"usage\":{}}}\n\n",
-            openai_usage_json(prompt_tokens, completion_tokens, cached_tokens)
+            openai_usage_json(prompt_tokens, completion_tokens, cached_tokens, Some(reasoning_tokens))
         ));
         sse.push_str("data: [DONE]\n\n");
         format!(
@@ -4324,7 +4369,7 @@ fn format_openai_chat_response_with_stop(
              \"usage\":{}}}",
             json_escape(&parsed.content),
             json_escape(&parsed.reasoning),
-            openai_usage_json(prompt_tokens, completion_tokens, cached_tokens),
+            openai_usage_json(prompt_tokens, completion_tokens, cached_tokens, Some(reasoning_tokens)),
         );
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -4350,6 +4395,7 @@ fn format_openai_chat_response(
         prompt_tokens,
         0,
         completion_tokens,
+        0,
         finish_reason_code,
         parsed,
         None,
@@ -4984,6 +5030,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         prompt_len,
         cached_prompt_tokens(gen.prefix, prompt_len),
         gen.completion_tokens,
+        gen.reasoning_tokens,
         gen.finish_reason_code,
         &parsed,
         matched_stop.as_deref(),
@@ -5565,6 +5612,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, has_tools);
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
+    let mut reasoning = ReasoningTokens::new(Some(tokenizer), thinking_on);
     let mut progress_steps: usize = 0;
     let mut sent_role = false;
     let mut sse_buf = String::with_capacity(512);
@@ -5612,6 +5660,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             first_step = Some(Instant::now());
         }
         progress_steps += 1;
+        reasoning.push(&toks);
         let (done_opt, stop_hit) = decode_step_with_stop_filter(
             &toks,
             tokenizer,
@@ -5756,7 +5805,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
          data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
          \"choices\":[],\"usage\":{}}}\n\n\
          data: [DONE]\n\n",
-        openai_usage_json(prompt_len, completion_tokens, cached_tokens)
+        openai_usage_json(prompt_len, completion_tokens, cached_tokens, Some(reasoning.count))
     );
     let _ = write_sse_frame(tcp, &tail);
 }
@@ -6675,7 +6724,7 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
     let _ = write!(
         body,
         r#","finish_reason":"{finish_reason}"}}],"usage":{}}}"#,
-        openai_usage_json(prompt_len, completion_tokens, 0)
+        openai_usage_json(prompt_len, completion_tokens, 0, None)
     );
     Some(format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -6976,7 +7025,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
              \"choices\":[{{\"index\":0,\"text\":\"{}\",\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}],\
              \"usage\":{}}}",
             json_escape(&final_text),
-            openai_usage_json(prompt_len, gen.completion_tokens, cached_tokens),
+            openai_usage_json(prompt_len, gen.completion_tokens, cached_tokens, None),
         );
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -7103,7 +7152,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             tail,
             "data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
              \"choices\":[],\"usage\":{}}}\n\n",
-            openai_usage_json(prompt_len, completion_tokens, cached_tokens)
+            openai_usage_json(prompt_len, completion_tokens, cached_tokens, None)
         );
     }
     tail.push_str("data: [DONE]\n\n");
@@ -12371,10 +12420,12 @@ sys.stdout.buffer.write(out.tobytes())
         assert_eq!(cached_prompt_tokens(None, 100), 0);
         assert_eq!(cached_prompt_tokens(info(40), 100), 40);
         assert_eq!(cached_prompt_tokens(info(400), 100), 100);
-        let o = parse_json(&openai_usage_json(100, 7, 40)).unwrap();
+        let o = parse_json(&openai_usage_json(100, 7, 40, Some(5))).unwrap();
         assert_eq!(usage_num(&o, &["prompt_tokens"]), 100);
         assert_eq!(usage_num(&o, &["total_tokens"]), 107);
         assert_eq!(usage_num(&o, &["prompt_tokens_details", "cached_tokens"]), 40);
+        assert_eq!(usage_num(&o, &["completion_tokens_details", "reasoning_tokens"]), 5);
+        assert!(!openai_usage_json(100, 7, 40, None).contains("completion_tokens_details"));
         let a = parse_json(&format!("{{{}}}", anthropic_input_usage_fields(100, 40))).unwrap();
         assert_eq!(usage_num(&a, &["input_tokens"]), 60);
         assert_eq!(usage_num(&a, &["cache_read_input_tokens"]), 40);
@@ -12382,6 +12433,89 @@ sys.stdout.buffer.write(out.tobytes())
         let a2 = parse_json(&format!("{{{}}}", anthropic_input_usage_fields(10, 40))).unwrap();
         assert_eq!(usage_num(&a2, &["input_tokens"]), 0);
         assert_eq!(usage_num(&a2, &["cache_read_input_tokens"]), 10);
+    }
+
+    /// Usage of a chat request, streamed and not, whose completion arrives `step` tokens at a time
+    /// and ends with finish reason `finish`.
+    fn chat_usage(ids: &[i32], step: usize, finish: u8, extra: &str) -> [JsonVal; 2] {
+        [true, false].map(|stream| {
+            let mut chunks: Vec<(Vec<i32>, Option<u8>)> = ids.chunks(step).map(|c| (c.to_vec(), None)).collect();
+            chunks.last_mut().unwrap().1 = Some(finish);
+            let backend = ScriptedBackend::from_token_chunks(chunks);
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+                 {{\"stream\":{stream},\"max_tokens\":512,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{extra}}}"
+            );
+            let mut out = Vec::new();
+            assert!(try_serve_openai_chat_live(&backend, default_fallback_tokenizer(), &req, &mut out, &|| false));
+            let raw = String::from_utf8(out).unwrap();
+            assert_eq!(raw.contains("text/event-stream"), stream, "{raw}");
+            let json = if stream {
+                sse_payloads(&raw).into_iter().map(|(_, data)| data).rfind(|d| d.contains("\"usage\"")).unwrap()
+            } else {
+                raw.split_once("\r\n\r\n").unwrap().1.to_string()
+            };
+            parse_json(&json).unwrap().get("usage").unwrap().clone()
+        })
+    }
+
+    #[test]
+    fn chat_usage_reports_exact_reasoning_tokens() {
+        let tok = default_fallback_tokenizer();
+        let enc = |text: &str| tok.encode_prompt(&generated(text));
+        let ended = |text: &str| [enc(text), vec![EOS_TOKEN_ID]].concat();
+        // `</think>` spelled out in ordinary tokens does not end the reasoning.
+        let typed = tok.encode_prompt(&encoding1214::EncodedPrompt {
+            text: "I write </think> here".to_string(),
+            special_spans: Vec::new(),
+        });
+        assert!(typed.len() > 8);
+        let call = "Look</think>On it.<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ls\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let tools = r#","tools":[{"type":"function","function":{"name":"ls","parameters":{}}}]"#;
+        let plan = enc("Plan: zażółć 🚀</think>").len();
+        let open = ended("Plan").len();
+        let stopped = enc("Plan END</think>ok END").len();
+        // (case, tokens, finish reason, request fields, reasoning tokens, completion tokens)
+        let cases = [
+            ("closed", ended("Plan: zażółć 🚀</think>Done"), 1, "", plan, plan + "Done".len() + 1),
+            ("empty reasoning", ended("</think>Done"), 1, "", 1, "Done".len() + 2),
+            ("no answer", ended("Plan</think>"), 1, "", open, open + 1),
+            ("limit inside", enc("Plan"), 2, "", "Plan".len(), "Plan".len()),
+            ("limit at the end marker", enc("Plan</think>"), 2, "", open, open),
+            ("EOS inside", ended("Plan"), 1, "", open, open),
+            ("typed marker", [typed.clone(), ended("ok</think>Done")].concat(), 1, "", typed.len() + 3, typed.len() + 8),
+            ("thinking off", ended("Done"), 1, r#","reasoning_effort":"none""#, 0, "Done".len() + 1),
+            ("stop sequence", ended("Plan END</think>ok END tail"), 1, r#","stop":["END"]"#, enc("Plan END</think>").len(), stopped),
+            ("tool call", ended(call), 1, tools, enc("Look</think>").len(), ended(call).len()),
+        ];
+        for (name, ids, finish, extra, reasoning, completion) in &cases {
+            for step in [1, 3, ids.len()] {
+                for usage in chat_usage(ids, step, *finish, extra) {
+                    let got = usage_num(&usage, &["completion_tokens_details", "reasoning_tokens"]);
+                    assert_eq!(got, *reasoning, "{name}, {step} per step: {}", usage.to_json_string());
+                    assert_eq!(usage_num(&usage, &["completion_tokens"]), *completion, "{name}, {step} per step");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reasoning_tokens_skip_what_completion_tokens_skip() {
+        // The final record of a cancelled request (3) carries no token. Nothing after a final record counts.
+        let record = |finish: u8| ffi::Ds41StepToken {
+            token_id: 42,
+            is_finished: u8::from(finish != 0),
+            finish_reason: finish,
+            ..Default::default()
+        };
+        for last in [1u8, 2, 3] {
+            let toks = [record(0), record(0), record(last), record(0)];
+            let (mut rendered, mut completion) = (Vec::new(), 0usize);
+            assert_eq!(accumulate_step_tokens(&toks, &mut rendered, &mut completion), Some(last));
+            let mut reasoning = ReasoningTokens::new(Some(default_fallback_tokenizer()), true);
+            reasoning.push(&toks);
+            assert_eq!(reasoning.count, completion, "finish reason {last}");
+        }
     }
 
     #[test]
@@ -12996,7 +13130,7 @@ sys.stdout.buffer.write(out.tobytes())
             }
             cases += 1;
         }
-        assert!(cases >= 54, "{cases}");
+        assert!(cases >= 65, "{cases}");
         eprintln!("official encoder parity: {cases} prompts, token IDs of {ids_checked}");
     }
 
@@ -14010,6 +14144,7 @@ sys.stdout.buffer.write(out.tobytes())
             let _off_guard = json_schema::TestJsonSchemaGuard::set(false);
             let req_ignored = r#"{
                 "messages":[{"role":"user","content":"ignored"}],
+                "max_tokens":16,
                 "response_format":{
                     "type":"json_schema",
                     "json_schema":{"name":"exotic","schema":{"type":"string","pattern":"^[a-z]+$"}}
