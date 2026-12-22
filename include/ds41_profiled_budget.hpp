@@ -231,14 +231,15 @@ struct Config {
     bool      table_rejected = false;
     CostTable cost{};
 
-    static Config from_env() noexcept {
+    // The M192 mask is the one the kernels use, read once per process (ds41_decode_m192_fast.hpp).
+    static Config from_env(unsigned m192_mask = ds41::m192_fast::mask()) noexcept {
         Config c;
         const auto cu = ds41::conc_unify::EffectiveConfig::from_env();
         c.enabled   = cu.profiled_budget_enabled;
         c.sweep     = cu.profiled_budget_sweep;
         c.max_batch = cu.profiled_budget_max_c;
         c.max_rows  = cu.profiled_budget_max_m;
-        c.cost.wide = (ds41::m192_fast::from_env() & ds41::m192_fast::kCostKnots) != 0u;
+        c.cost.wide = (m192_mask & ds41::m192_fast::kCostKnots) != 0u;
         if (const char* v = std::getenv("DS41_PROFILED_BUDGET_TABLE"); v && *v) c.table_rejected = !c.cost.parse(v);
         return c;
     }

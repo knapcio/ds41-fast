@@ -1598,7 +1598,8 @@ $(BUILD)/test_m32_fast_gpu: tests/test_m32_fast_gpu.cu $(LIB_CUDA_HDRS) | $(BUIL
 test-m32-fast-gpu: $(BUILD)/test_m32_fast_gpu
 	./$<
 
-# DS41_DECODE_M192_FAST: every bit against 0 at M = 80, 96, 128, 144, 160, 192 on one GB10, bytes and time.
+# DS41_DECODE_M192_FAST: every bit against 0 on one GB10. Bytes at M = 65, 80, 96, 128, 129, 144, 160,
+# 191 and 192, time at 80, 96, 128, 144, 160 and 192.
 # About 7 GB of synthetic weights. M192_FAST_ARGS: any of attn engram shared router w1w3 head step.
 .PHONY: test-m192-fast-gpu
 $(BUILD)/test_m192_fast_gpu: tests/test_m192_fast_gpu.cu $(QUARANTINE_GPU_OBJS) $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)

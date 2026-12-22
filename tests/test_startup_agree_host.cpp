@@ -627,7 +627,8 @@ int main() {
         // DS41_DECODE_M192_FAST: off is the digest from before the flag. A rank with another mask would
         // shard other reads and miss exchanges of the LM head.
         CHECK(ds41::m192_fast::fold_startup_agreement(base_d, 0u) == base_d);
-        for (unsigned mask : {2u, 4u, 64u, 128u, static_cast<unsigned>(ds41::m192_fast::kAll)}) {
+        for (unsigned mask : {2u, 4u, 32u, 64u, 128u, static_cast<unsigned>(ds41::m192_fast::kAll),
+                              static_cast<unsigned>(ds41::m192_fast::kKnown)}) {
             auto c_m192 = make_cluster(true);
             for (auto& r : c_m192) r.binary_digest_u64 = ds41::m192_fast::fold_startup_agreement(base_d, mask);
             CHECK(ds41::verify_cluster_agreement(c_m192.data(), 4, &err));

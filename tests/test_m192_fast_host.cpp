@@ -19,15 +19,20 @@ namespace pb = ds41::profiled_budget;
 #define CHECK(x) do { if (!(x)) { \
     std::fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 
-static_assert(m192::kMaxM == pb::kExtMaxRows);
+static_assert(m192::kMaxM == pb::kExtMaxRows && m192::kMinM == m192::kBaseMaxM + 1);
+// "1" is the set that was faster on a GB10. One W1/W3 kernel was 10 to 12 ms slower from 160 rows on, and
+// the planner prices were measured without the other bits, so both need their own bit.
+static_assert(m192::kAll == (2 | 4 | 8 | 16 | 64) && (m192::kAll & (m192::kOneW1W3 | m192::kCostKnots)) == 0);
 
 static void parser() {
     CHECK(m192::parse(nullptr) == 0u && m192::parse("") == 0u && m192::parse("0") == 0u);
     CHECK(m192::recognised(nullptr) && m192::recognised("") && m192::recognised("0"));
-    CHECK(m192::parse("1") == m192::kAll && m192::recognised("1"));
+    CHECK(m192::parse("1") == 94u && m192::parse("94") == 94u && m192::recognised("1"));
+    CHECK(!m192::kernel_on(m192::parse("1"), m192::kOneW1W3, 160, true, true));
+    CHECK(m192::kernel_on(m192::parse("32"), m192::kOneW1W3, 160, true, true));
     for (unsigned m = 2; m <= 300; ++m) {
         const std::string v = std::to_string(m);
-        const bool ok = m <= m192::kAll && m % 2 == 0;
+        const bool ok = m <= m192::kKnown && m % 2 == 0;
         CHECK(m192::parse(v.c_str()) == (ok ? m : 0u) && m192::recognised(v.c_str()) == ok);
     }
     for (const char* v : {"-2", "+2", " 2", "2 ", "02", "00", "2,4", "0x2", "on", "4294967298", "18446744073709551618"})
@@ -39,8 +44,8 @@ static void gates() {
                              m192::kHeadParts, m192::kCostKnots};
     unsigned all = 0;
     for (unsigned b : bits) { CHECK((all & b) == 0u); all |= b; }
-    CHECK(all == m192::kAll);
-    for (unsigned m = 0; m <= m192::kAll; m += 2) for (unsigned b : bits) for (int M = 0; M <= 260; ++M) {
+    CHECK(all == m192::kKnown);
+    for (unsigned m = 0; m <= m192::kKnown; m += 2) for (unsigned b : bits) for (int M = 0; M <= 260; ++M) {
         // Head parts and planner prices are not kernel gates: they do not depend on BINV or on the pass.
         const bool want = (m & b) && b < m192::kHeadParts && M >= 129 && M <= 192;
         CHECK(m192::kernel_on(m, b, M, true, true) == want);
@@ -50,11 +55,11 @@ static void gates() {
     CHECK(m192::max_m(false) == 128 && m192::max_m(true) == 192);
 
     // Off, or only bits without a sharded read: the buffers of v0.14.0.
-    for (unsigned m = 0; m <= m192::kAll; m += 2)
+    for (unsigned m = 0; m <= m192::kKnown; m += 2)
         CHECK(m192::shard_scratch_rows(m, 128) == ((m & 6u) ? 192 : 128));
     CHECK(m192::shard_scratch_rows(6, 256) == 256);
 
-    for (unsigned m = 0; m <= m192::kAll; m += 2) {
+    for (unsigned m = 0; m <= m192::kKnown; m += 2) {
         const auto d = m192::fold_startup_agreement(12345u, m);
         CHECK((d == 12345u) == (m == 0u));
         for (unsigned o = 0; o < m; o += 2) CHECK(m192::fold_startup_agreement(12345u, o) != d);
@@ -167,19 +172,25 @@ static void prices() {
 
     for (const char* k : {"DS41_CONC_UNIFY", "DS41_PROFILED_BUDGET_TABLE", "DS41_DECODE_M192_FAST"}) unsetenv(k);
     CHECK(!pb::Config::from_env().cost.wide && pb::Config::from_env().table_digest() == 0u);
-    for (const char* v : {"0", "2", "126", "129", "on"}) {
-        setenv("DS41_DECODE_M192_FAST", v, 1);
-        CHECK(!pb::Config::from_env().cost.wide && pb::Config::from_env().table_digest() == 0u);
+    for (const char* v : {"0", "1", "2", "94", "126", "129", "on"}) {
+        const auto c = pb::Config::from_env(m192::parse(v));
+        CHECK(!c.cost.wide && c.table_digest() == 0u);
     }
-    for (const char* v : {"1", "128", "254"}) {
-        setenv("DS41_DECODE_M192_FAST", v, 1);
-        CHECK(pb::Config::from_env().cost.wide && pb::Config::from_env().table_digest() != 0u);
+    for (const char* v : {"128", "222", "254"}) {
+        const auto c = pb::Config::from_env(m192::parse(v));
+        CHECK(c.cost.wide && c.table_digest() != 0u);
     }
     setenv("DS41_PROFILED_BUDGET_TABLE", "wide:10,20,40,60,70", 1);
-    CHECK(!pb::Config::from_env().table_rejected && pb::Config::from_env().cost.wide_ms[2] == 40.0f);
-    unsetenv("DS41_DECODE_M192_FAST");
-    CHECK(pb::Config::from_env().table_rejected && pb::Config::from_env().table_digest() == 0u);
+    CHECK(!pb::Config::from_env(128u).table_rejected && pb::Config::from_env(128u).cost.wide_ms[2] == 40.0f);
+    CHECK(pb::Config::from_env(0u).table_rejected && pb::Config::from_env(0u).table_digest() == 0u);
     unsetenv("DS41_PROFILED_BUDGET_TABLE");
+
+    // main() has read the mask as 0. A later change must reach neither the kernels nor the planner: a second
+    // engine would otherwise price rows for kernels it does not run.
+    setenv("DS41_DECODE_M192_FAST", "254", 1);
+    CHECK(m192::from_env() == 254u && m192::mask() == 0u && m192::snapshot().known);
+    CHECK(!pb::Config::from_env().cost.wide && pb::Config::from_env().table_digest() == 0u);
+    unsetenv("DS41_DECODE_M192_FAST");
 }
 
 int main() {

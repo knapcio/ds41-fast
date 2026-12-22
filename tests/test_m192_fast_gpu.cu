@@ -3,8 +3,8 @@
 //   make test-m192-fast-gpu
 //   build/test_m192_fast_gpu [attn] [engram] [shared] [router] [w1w3] [head] [step]    default: all
 //
-// For M = 80, 96, 128, 144, 160 and 192, what a decode pass launches with mask 0 against what it
-// launches with each bit. Up to 128 rows both are the same kernels, except for the LM head. The
+// For M = 65, 80, 96, 128, 129, 144, 160, 191 and 192, what a decode pass launches with mask 0 against
+// what it launches with each bit. Up to 128 rows both are the same kernels, except for the LM head. The
 // runtime TU is compiled into the test, so the launchers and the fallbacks are the shipped ones. The
 // conditions that choose between them are repeated here and use the gates of the flag's header.
 //
@@ -13,7 +13,8 @@
 //   engram  bit 4    the 25,600 columns of the Engram projection
 //   shared  bit 8    quantised W1/W3 output and the FP32 output of W2
 //   router  bit 16   raw scores, expert ids, weights and every CSR array
-//   w1w3    bit 32   quantised output of all pairs, two routings
+//   w1w3    bit 32   quantised output of all pairs, two routings. Not part of DS41_DECODE_M192_FAST=1:
+//                    slower with skewed routing (w1w3-s), so it is timed on its own.
 //   head    bit 64   score bits and token ids, T = 0, 0.7 and 1, planted and random rows
 //
 // Every byte must match, and each row must not depend on M: row r of a pass on the kernels of
@@ -22,7 +23,11 @@
 // in the order of the runtime, with the shared expert beside the router and W1/W3. A delta is the
 // median of the differences within one rotation, with the quartiles, so slow drift cancels.
 //
-// Not covered: all-gathers and AllReduce, attention itself, wo_a/wo_b, routed W2, mHC. Weights are
+// All setup, uploads and readbacks run on the stream of the kernels (S). It is nonblocking, so work on
+// the default stream, like cudaMemset, would not be ordered with it.
+//
+// Not covered: all-gathers and AllReduce, attention itself, wo_a/wo_b, routed W2, mHC, the exchange of
+// the head's thresholds between ranks, and the INT8 head that mask 0 may use up to 96 rows. Weights are
 // synthetic. The head scan reads the same bytes with any weights, but the number of survivors, and
 // so a part of its time, is that of the planted rows. Whole steps need the four-node run.
 //
@@ -48,7 +53,8 @@ namespace df = ds41::decode_fused;
 using BF = __nv_bfloat16;
 using Bytes = std::vector<uint8_t>;
 constexpr int H = kHiddenSize, L = kNumLayers, Mmax = 192, Samples = 31, Warmup = 2;
-constexpr int Ms[] = {80, 96, 128, 144, 160, 192};
+constexpr int ParityMs[] = {65, 80, 96, 128, 129, 144, 160, 191, 192}; // with both sides of every limit
+constexpr int BenchMs[] = {80, 96, 128, 144, 160, 192};                // the graph sizes of the planner, and 144
 int g_sms = 48;
 cudaStream_t S{}, Aux{};
 
@@ -61,18 +67,28 @@ void require(bool ok, const char* what, int m = 0, int variant = 0) {
 // The kernels of <= 128 rows, or the fallback of 129 rows and more.
 bool fused(unsigned mask, unsigned bit, int m) { return m <= m192::max_m(m192::kernel_on(mask, bit, m, true, true)); }
 
+// Return only when S is done, so the host memory may be freed or read.
+template <class T> void to_device(T* dst, const T* src, size_t n) {
+    GPU(cudaMemcpyAsync(dst, src, n * sizeof(T), cudaMemcpyHostToDevice, S));
+    GPU(cudaStreamSynchronize(S));
+}
+template <class T> void to_host(T* dst, const T* src, size_t n) {
+    GPU(cudaMemcpyAsync(dst, src, n * sizeof(T), cudaMemcpyDeviceToHost, S));
+    GPU(cudaStreamSynchronize(S));
+}
+
 struct Arena {
     std::vector<void*> all;
     template <class T> T* alloc(size_t n) {
         void* p{};
         GPU(cudaMalloc(&p, n * sizeof(T)));
-        GPU(cudaMemset(p, 0, n * sizeof(T)));
+        GPU(cudaMemsetAsync(p, 0, n * sizeof(T), S));
         all.push_back(p);
         return static_cast<T*>(p);
     }
     template <class T> T* upload(const std::vector<T>& v) {
         T* p = alloc<T>(v.size());
-        GPU(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        to_device(p, v.data(), v.size());
         return p;
     }
     ~Arena() { for (void* p : all) cudaFree(p); }
@@ -80,7 +96,7 @@ struct Arena {
 
 template <class T> Bytes host(const T* p, size_t n) {
     Bytes b(n * sizeof(T));
-    GPU(cudaMemcpy(b.data(), p, b.size(), cudaMemcpyDeviceToHost));
+    to_host(b.data(), reinterpret_cast<const uint8_t*>(p), b.size());
     return b;
 }
 
@@ -201,31 +217,33 @@ template <class F> std::vector<Timing> time_graphs(int variants, F launch) {
 struct Line { std::string name; int m; double off, on; };
 std::vector<Line> g_lines;
 
-// prepare(m) runs before the capture.
-template <class F, class P> void bench(const char* name, F launch, P prepare) {
-    for (int m : Ms) {
+// Mask 0 against `mask`. prepare(m) runs before the capture.
+template <class F, class P> void bench(const char* name, unsigned mask, F launch, P prepare) {
+    for (int m : BenchMs) {
         prepare(m);
-        const auto t = time_graphs(2, [&](int v) { launch(v ? unsigned(m192::kAll) : 0u, m); });
-        std::printf("  %-7s M=%-3d  mask 0 %8.3f ms   all bits %8.3f ms   %+7.3f (%+.3f..%+.3f)\n", name, m, t[0].ms, t[1].ms,
+        const auto t = time_graphs(2, [&](int v) { launch(v ? mask : 0u, m); });
+        std::printf("  %-7s M=%-3d  mask 0 %8.3f ms   mask %-2u %8.3f ms   %+7.3f (%+.3f..%+.3f)\n", name, m, t[0].ms, mask, t[1].ms,
                     t[1].delta, t[1].lo, t[1].hi);
         g_lines.push_back({name, m, t[0].ms, t[1].ms});
     }
 }
-template <class F> void bench(const char* name, F launch) { bench(name, launch, [](int) {}); }
+// What DS41_DECODE_M192_FAST=1 changes.
+template <class F> void bench(const char* name, F launch) { bench(name, unsigned(m192::kAll), launch, [](int) {}); }
 
 // run(mask, m) -> Out, with every output poisoned first. All masks are compared at each M, then each
 // M with the fallback at 192 rows.
 template <class F> void parity(const char* name, unsigned bit, F run) {
     const Out wide = run(0u, Mmax, 0);
     require(wide.nonzero(), "empty output", Mmax);
-    for (int m : Ms) {
+    for (int m : ParityMs) {
         const Out ref = run(0u, m, 1);
         require(ref.prefix_of(wide), (std::string(name) + ": mask 0 row depends on M").c_str(), m);
         for (unsigned mask : {bit, unsigned(m192::kAll)}) {
             require(run(mask, m, 2) == ref, (std::string(name) + ": bytes differ from mask 0").c_str(), m, int(mask));
         }
     }
-    std::printf("PASS %-7s bit %-2u: M = 80, 96, 128, 144, 160, 192 byte-identical to mask 0, rows independent of M\n", name, bit);
+    std::printf("PASS %-7s bit %-2u: M = 65, 80, 96, 128, 129, 144, 160, 191, 192 byte-identical to mask 0, rows independent of M\n",
+                name, bit);
 }
 
 template <class Kernel> void describe(const char* name, Kernel fn, int threads) {
@@ -298,9 +316,9 @@ struct Attention {
             const auto packet = [&](int rank) { return reinterpret_cast<uint8_t*>(ag + size_t(rank) * m * Packet); };
             st.tx_buf[s] = packet(local);
             for (int j = 0; j < 3; ++j) st.rx_buf[s][j] = packet(comm::ring_peer_rank(local, j));
-            GPU(cudaMemcpy(rds, &st, sizeof(st), cudaMemcpyHostToDevice));
-            GPU(cudaMemset(ctrl, 0, sizeof(*ctrl)));
-            GPU(cudaMemset(wave, 0, sizeof(*wave)));
+            to_device(rds, &st, 1);
+            GPU(cudaMemsetAsync(ctrl, 0, sizeof(*ctrl), S));
+            GPU(cudaMemsetAsync(wave, 0, sizeof(*wave), S));
         }
         GPU(cudaMemsetAsync(ag, poison, size_t(4) * Mmax * Packet * 2, S));
         GPU(cudaMemsetAsync(qr, poison, size_t(Mmax) * Q * 2, S));
@@ -312,7 +330,7 @@ struct Attention {
         GPU(cudaStreamSynchronize(S));
         if (direct) {
             comm::GpuRingDevState st{};
-            GPU(cudaMemcpy(&st, rds, sizeof(st), cudaMemcpyDeviceToHost));
+            to_host(&st, rds, 1);
             require(st.gpu_seq_counter == 1 && !st.fault_cached, "QKV packet not published once", m, int(mask));
         }
         Out o;
@@ -321,7 +339,7 @@ struct Attention {
     }
     void check() {
         parity("attn", m192::kQkv, [&](unsigned mask, int m, int salt) { return run(mask, m, salt, false); });
-        for (int m : Ms) require(run(m192::kQkv, m, 3, true) == run(0u, m, 4, false), "attn: Direct-MR packet bytes", m);
+        for (int m : ParityMs) require(run(m192::kQkv, m, 3, true) == run(0u, m, 4, false), "attn: Direct-MR packet bytes", m);
         std::puts("PASS attn    bit 2 : the same with the packet in the Direct-MR send slot");
     }
 };
@@ -429,7 +447,7 @@ struct Router {
             launch(mask, m, 1);
             GPU(cudaStreamSynchronize(S));
             int n = 0;
-            GPU(cudaMemcpy(&n, n_act, sizeof(n), cudaMemcpyDeviceToHost));
+            to_host(&n, n_act, 1);
             require(n > 0 && n <= E, "active experts", m, int(mask));
             Out o;
             o.rows(raw, m, E); o.rows(ids, m, kTopK); o.rows(weights, m, kTopK);
@@ -514,7 +532,7 @@ struct Experts {
         }
         r->offsets[r->active] = n;
         require(n == m * kTopK, "CSR size", m);
-        GPU(cudaMemcpy(route, r.get(), sizeof(Route), cudaMemcpyHostToDevice));
+        to_device(route, r.get(), 1);
     }
     void launch(unsigned mask, int m, int l) {
         const int e = l * E;
@@ -534,7 +552,7 @@ struct Experts {
         GPU(cudaGetLastError());
     }
     void check() {
-        for (bool uniform : {false, true}) for (int m : Ms) {
+        for (bool uniform : {false, true}) for (int m : ParityMs) {
             setup(m, uniform);
             const auto run = [&](unsigned mask, int salt) {
                 GPU(cudaMemsetAsync(act, 0x41 + salt, size_t(Pairs) * I, S));
@@ -547,10 +565,10 @@ struct Experts {
             };
             const Out ref = run(0u, 1);
             require(ref.nonzero(), "empty W1/W3 output", m);
-            for (unsigned mask : {unsigned(m192::kOneW1W3), unsigned(m192::kAll)})
+            for (unsigned mask : {unsigned(m192::kOneW1W3), unsigned(m192::kAll), unsigned(m192::kKnown)})
                 require(run(mask, 2) == ref, "w1w3: bytes differ from mask 0", m, int(mask) + uniform);
         }
-        std::puts("PASS w1w3    bit 32: M = 80, 96, 128, 144, 160, 192 byte-identical to mask 0, skewed and uniform routing");
+        std::puts("PASS w1w3    bit 32: M = 65, 80, 96, 128, 129, 144, 160, 191, 192 byte-identical to mask 0, skewed and uniform routing");
     }
 };
 
@@ -694,7 +712,7 @@ int run(int argc, char** argv) {
     if (want("shared")) bench("shared", [&](unsigned k, int m) { for (int l = 0; l < L; ++l) shared->launch(k, m, l, S); });
     if (want("router")) bench("router", [&](unsigned k, int m) { for (int l = 0; l < L; ++l) router->launch(k, m, l); });
     if (want("w1w3")) for (bool uniform : {false, true})
-        bench(uniform ? "w1w3-u" : "w1w3-s", [&](unsigned k, int m) { for (int l = 0; l < L; ++l) experts->launch(k, m, l); },
+        bench(uniform ? "w1w3-u" : "w1w3-s", unsigned(m192::kOneW1W3), [&](unsigned k, int m) { for (int l = 0; l < L; ++l) experts->launch(k, m, l); },
               [&](int m) { experts->setup(m, uniform); });
     if (want("head")) bench("head", [&](unsigned k, int m) { head->launch(k, m); });
     if (step) {
@@ -703,7 +721,7 @@ int run(int argc, char** argv) {
             GPU(cudaEventCreateWithFlags(&in[l], cudaEventDisableTiming));
             GPU(cudaEventCreateWithFlags(&done[l], cudaEventDisableTiming));
         }
-        bench("step", [&](unsigned k, int m) {
+        bench("step", unsigned(m192::kAll), [&](unsigned k, int m) {
             for (int l = 0; l < L; ++l) {
                 if (l == 1 || l == 14) engram->launch(k, m, 1);
                 attn->launch(k, m, l, 1);
@@ -725,7 +743,7 @@ int run(int argc, char** argv) {
 
         std::puts("\nFrom 128 rows, in ms (these kernels only)");
         for (int m : {144, 160, 192})
-            std::printf("  128 -> %d rows: mask 0 %+7.3f, all bits %+7.3f\n", m, at("step", m, false) - at("step", 128, false),
+            std::printf("  128 -> %d rows: mask 0 %+7.3f, DS41_DECODE_M192_FAST=1 %+7.3f\n", m, at("step", m, false) - at("step", 128, false),
                         at("step", m, true) - at("step", 128, true));
         const double gain = at("step", 160, false) - at("step", 160, true);
         std::printf("Gate G1, at least 8 ms at 160 rows: %.3f ms, %s\n", gain, gain >= 8.0 ? "met" : "NOT met");

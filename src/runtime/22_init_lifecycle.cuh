@@ -1524,18 +1524,20 @@ bool Ds41Tp4Runtime::init(
         // DS41_DECODE_M192_FAST (default 0): 65..192 rows. Silent while it is off.
         namespace m192 = ds41::m192_fast;
         const unsigned m = decode_m192_mask_;
-        const bool known = m192::recognised(std::getenv("DS41_DECODE_M192_FAST"));
+        const bool known = m192::snapshot().known;
         const auto bit = [m](unsigned b) { return (m & b) ? 1 : 0; };
         if (m != 0u || !known) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_M192_FAST=%u (qkv=%d engram_wkv=%d shared_side=%d router=%d "
-                         "one_w1w3=%d head_parts=%d cost_knots=%d)%s%s%s\n",
+                         "one_w1w3=%d head_parts=%d cost_knots=%d)%s%s%s%s\n",
                          weights_->rank(), m, bit(m192::kQkv), bit(m192::kEngramWkv), bit(m192::kSharedSide),
                          bit(m192::kRouter), bit(m192::kOneW1W3), bit(m192::kHeadParts), bit(m192::kCostKnots),
                          known ? "" : " WARNING: value not recognised, off",
                          (m & m192::kKernels) && env_batch_invariant_exact() <= 0
                              ? " WARNING: bits 2 to 32 need DS41_BATCH_INVARIANT_EXACT=1, inactive" : "",
                          (m & m192::kHeadParts) && !(lmhead_g16_enabled_ && lm_head_caps().g16_parts_max > 0)
-                             ? " WARNING: head_parts needs DS41_LMHEAD_G16=1 with 64 rows, inactive" : "");
+                             ? " WARNING: head_parts needs DS41_LMHEAD_G16=1 with 64 rows, inactive" : "",
+                         (m & m192::kOneW1W3)
+                             ? " WARNING: one_w1w3 (bit 32) is slower from 160 rows on, for comparisons only" : "");
         }
     }
     // DS41_FORCE_PREFILL_FAST (default 15): scheduling of the small prefill class, BINV=1 only.
