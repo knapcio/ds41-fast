@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Opt-in
+
+- **Layer-20 checkpoints (`DS41_L20_CKPT`, new, default `0`):** for a text prompt that leaves a cached one in its last 2,176 tokens, before the prompt end, for example in a thinking chat without tools or after an edit of the last message. It has no usable checkpoint and replays at least about 5.1K rows. With `1` it runs layers 20 to 39 on at most 2,540 old rows and prefills only the rows after the checkpoint. On one GB10 with four emulated ranks this took 1.6 to 2.3 times less time than the replay (20K to 128K tokens of context, 100 to 1,024 new ones), and all 67 compared runs equal a cold prefill byte for byte, with and without GLP. Turns that only extend a cached prompt do not use it: `DS41_PREFIX_MICRO_CONT` is faster for them. Takes 512 MiB of GPU memory per node (`DS41_L20_CKPT_MIB`). Not yet measured on four nodes, so it stays off. All four ranks need the same values (startup agreement). No ABI or protocol revision change.
+
+### Tests
+
+- `make test-l20-ckpt-gpu` compares Layer-20 resumes with a cold prefill, `make bench-l20-ckpt-gpu` measures them against the replay.
+
 ## v0.14.0 — 2026-12-22
 
 Faster decode, long-prompt prefill and short prompts, all on by default. Output does not change; `0` turns each part off.

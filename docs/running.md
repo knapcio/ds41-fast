@@ -302,6 +302,23 @@ make test-prefix-micro-cont-cublaslt-gpu   # DS41_PREFILL_CUBLASLT=1, the defaul
 make test-prefix-micro-cont-gpu            # DS41_PREFILL_CUBLASLT=0
 ```
 
+`DS41_L20_CKPT=1` against the replay it replaces, on one GB10 (best of 3 or 4 runs). Four ranks share one GPU there and the network is emulated, so only the ratios mean something; four nodes are not measured yet. "Append only" is a turn that adds the same number of tokens to the cached prompt end, which never uses these checkpoints.
+
+| Context | New tokens | Replay | Layer-20 checkpoint | Speedup | Append only |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 20,000 | 100 | 5,132&nbsp;ms | 2,313&nbsp;ms | 2.2× | 973&nbsp;ms |
+| 20,000 | 280 | 5,265&nbsp;ms | 2,595&nbsp;ms | 2.0× | 1,405&nbsp;ms |
+| 20,000 | 512 | 5,196&nbsp;ms | 2,736&nbsp;ms | 1.9× | 1,693&nbsp;ms |
+| 20,000 | 1,024 | 5,995&nbsp;ms | 2,578&nbsp;ms | 2.3× | 2,029&nbsp;ms |
+| 64,000 | 100 | 4,900&nbsp;ms | 2,636&nbsp;ms | 1.9× | 1,009&nbsp;ms |
+| 64,000 | 280 | 4,851&nbsp;ms | 2,816&nbsp;ms | 1.7× | 1,414&nbsp;ms |
+| 64,000 | 512 | 4,520&nbsp;ms | 2,446&nbsp;ms | 1.8× | 1,694&nbsp;ms |
+| 64,000 | 1,024 | 4,536&nbsp;ms | 2,782&nbsp;ms | 1.6× | 1,907&nbsp;ms |
+| 128,000 | 100 | 4,927&nbsp;ms | 2,585&nbsp;ms | 1.9× | 972&nbsp;ms |
+| 128,000 | 280 | 4,787&nbsp;ms | 2,773&nbsp;ms | 1.7× | 1,438&nbsp;ms |
+| 128,000 | 512 | 4,569&nbsp;ms | 2,398&nbsp;ms | 1.9× | 1,729&nbsp;ms |
+| 128,000 | 1,024 | 4,583&nbsp;ms | 2,760&nbsp;ms | 1.7× | 1,949&nbsp;ms |
+
 The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`, and with images `image_mismatch`, `vision_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. With `DS41_PREFIX_MICRO_CONT=0`, a conversation that grows in short turns pays about 0.3–0.6 s more time to first token per turn at 30–100K context.
 
 Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continuation differed from a cold prefill on four nodes. The cause was an Engram deduplication bug that depended on the chunk size and is fixed, not one of the kernels below. With the minimum at 1,025, 22 of 22 cached runs matched a cold prefill on four nodes with GLP. `DS41_PREFIX_CLASS_MIN_M=0` restores 4,096. Kernels change at these sizes:
