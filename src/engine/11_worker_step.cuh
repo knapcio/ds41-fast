@@ -400,8 +400,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             }
             const ds41::vision::VisionAllReduceF32Fn ar_cb =
                 [engine](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
-                    return engine->cluster.hypercube_allreduce_f32(
-                        d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/true);
+                    return engine->cluster.vision_allreduce_f32(d_buf, num_elems, stream, seq);
                 };
             const uint32_t seq_base = ehdr.encode_seq * 128u;
             if (!engine->vision_encoder.encode_and_assemble_span_tp(
@@ -415,6 +414,12 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode stream sync failed\n",
                              engine->cfg.rank);
                 engine->tp4_runtime.mark_teardown_quarantined();
+                return DS41_ERR_INTERNAL;
+            }
+            // A timed-out GPU ring wait only sets the ring fault; the stream still completes.
+            if (!engine->cluster.probe_ring_pending_nonpoisoning()) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode ring fault during encode\n",
+                             engine->cfg.rank);
                 return DS41_ERR_INTERNAL;
             }
             vis_enc_guard.active = false;

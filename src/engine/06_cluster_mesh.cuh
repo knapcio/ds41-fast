@@ -2903,6 +2903,13 @@ public:
         return std::min(roce_chunk_bytes_, std::min(kRingSlotTxBytes, kRingSlotRxBytes));
     }
 
+    // AllReduce for the TP4 vision encoder: canonical ((r0 + r1) + (r2 + r3)) FP32 sum, rounded to BF16.
+    // Fails without a connected cluster, where the plain collective would return the partial sum as success.
+    bool vision_allreduce_f32(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) {
+        if (!is_active()) return false;
+        return hypercube_allreduce_f32(d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/true);
+    }
+
     // P1-1: Coordinated abort after Vision RoCE metadata publication or unrecoverable fault.
     // Poisons the local ring (unblocking GPU waits & proxy) and closes TCP control sockets
     // so peers observe immediate EOF/reset instead of stalling in poll()/recv_all().

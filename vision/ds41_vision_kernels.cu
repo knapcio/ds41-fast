@@ -1145,6 +1145,7 @@ bool VisionEncoder1214::encode_image(
 ) {
     using C = VisionConfig1214;
     if (!weights_.valid()) return fail_msg(err_out, "vision weights not initialized");
+    if (is_tp_sharded()) return fail_msg(err_out, "single-rank encode called with TP4-sliced vision weights");
     if (!grid.valid()) return fail_msg(err_out, "invalid VisionGrid1214");
     if (!d_patches_f32 || !d_aligner_out_bf16) return fail_msg(err_out, "null patch/output pointer");
     if (!ensure_workspace(grid, err_out)) return false;
@@ -1241,6 +1242,7 @@ bool VisionEncoder1214::encode_and_assemble_span(
     std::string* err_out
 ) {
     if (!grid.valid() || !d_span_out_bf16) return fail_msg(err_out, "invalid grid or span output pointer");
+    if (is_tp_sharded()) return fail_msg(err_out, "single-rank encode called with TP4-sliced vision weights");
     if (!ensure_workspace(grid, err_out)) return false;
 
     using C = VisionConfig1214;
@@ -1276,6 +1278,7 @@ bool VisionEncoder1214::encode_span_from_host_patches(
 ) {
     last_alloc_oom_ = false;
     if (!h_patches_f32 || !grid.valid()) return fail_msg(err_out, "invalid host patches or grid");
+    if (is_tp_sharded()) return fail_msg(err_out, "single-rank encode called with TP4-sliced vision weights");
     if (!ensure_impl(err_out)) return false;
     // Allocate workspace BEFORE queuing any async H2D from caller host memory so OOM is 100% clean!
     if (!ensure_workspace(grid, err_out)) return false;

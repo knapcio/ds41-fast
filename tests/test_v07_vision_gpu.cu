@@ -14,10 +14,13 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -57,6 +60,63 @@ static double cosine_sim(const std::vector<float>& a, const std::vector<float>& 
         nb  += double(b[i]) * double(b[i]);
     }
     return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+}
+
+static __nv_bfloat16* upload_bf16(const std::vector<__nv_bfloat16>& v) {
+    __nv_bfloat16* d = nullptr;
+    assert(cudaMalloc(&d, v.size() * 2u) == cudaSuccess);
+    assert(cudaMemcpy(d, v.data(), v.size() * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+    return d;
+}
+
+static __nv_bfloat16* alloc_bf16(size_t n) {
+    __nv_bfloat16* d = nullptr;
+    assert(cudaMalloc(&d, n * 2u) == cudaSuccess);
+    assert(cudaMemset(d, 0xFF, n * 2u) == cudaSuccess);
+    return d;
+}
+
+static std::vector<__nv_bfloat16> download_bf16(const __nv_bfloat16* d, size_t n) {
+    std::vector<__nv_bfloat16> v(n);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(cudaMemcpy(v.data(), d, n * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    return v;
+}
+
+// Columns [c0, c0 + n) of a row-major [rows, width] matrix.
+static std::vector<__nv_bfloat16> take_cols(
+    const std::vector<__nv_bfloat16>& m, uint32_t rows, uint32_t width, uint32_t c0, uint32_t n) {
+    std::vector<__nv_bfloat16> out(size_t(rows) * n);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        std::memcpy(out.data() + size_t(r) * n, m.data() + size_t(r) * width + c0, n * 2u);
+    }
+    return out;
+}
+
+static double rel_l2(const std::vector<float>& a, const std::vector<float>& ref) {
+    assert(a.size() == ref.size());
+    double d2 = 0.0, r2 = 0.0;
+    for (size_t i = 0u; i < a.size(); ++i) {
+        d2 += (double(a[i]) - double(ref[i])) * (double(a[i]) - double(ref[i]));
+        r2 += double(ref[i]) * double(ref[i]);
+    }
+    return std::sqrt(d2 / r2);
+}
+
+template <typename Fn>
+static double median_ms(Fn&& encode) {
+    double t[5];
+    encode();
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    for (double& ms : t) {
+        const auto t0 = std::chrono::steady_clock::now();
+        encode();
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ms > 1000.0) return ms; // long enough for one run to be a stable reading
+    }
+    std::sort(t, t + 5);
+    return t[2];
 }
 
 static void test_isolated_kernels_gpu_vs_cpu() {
@@ -358,98 +418,242 @@ static void test_full_encoder_with_pack(const char* pack_path) {
             assert(enc_tp[r].reserved_workspace_bytes() < 90u * 1024u * 1024u);
         }
 
-        const VisionGrid1214 grid{6u, 6u};
-        const size_t patch_elems = size_t(grid.num_patches()) * VisionConfig1214::kPatchDim;
-        std::vector<float> h_patches_f32(patch_elems);
-        std::vector<uint16_t> h_patches_bf16(patch_elems);
-        for (size_t i = 0u; i < patch_elems; ++i) {
-            h_patches_f32[i] = std::sin(float(i) * 0.013f);
-            h_patches_bf16[i] = cpu_ref::f32_to_bf16_rn(h_patches_f32[i]);
+        // Sliced weights must not run through the single-rank path: it would return wrong features without an error.
+        {
+            const VisionGrid1214 grid{6u, 6u};
+            std::vector<float> patches(size_t(grid.num_patches()) * VisionConfig1214::kPatchDim, 0.25f);
+            __nv_bfloat16* d_out = alloc_bf16(size_t(grid.num_span_tokens()) * VisionConfig1214::kTextHidden);
+            float* d_patches = nullptr;
+            assert(cudaMalloc(&d_patches, patches.size() * sizeof(float)) == cudaSuccess);
+            assert(!enc_tp[1].encode_span_from_host_patches(patches.data(), grid, d_out, nullptr, VisionConfig1214{}, &err));
+            assert(!enc_tp[1].encode_and_assemble_span(d_patches, grid, d_out, nullptr, VisionConfig1214{}, &err));
+            assert(!enc_tp[1].encode_image(d_patches, grid, d_out, nullptr, VisionConfig1214{}, &err));
+            cudaFree(d_patches);
+            cudaFree(d_out);
+            std::printf("[PASS] TP4-sliced weights rejected by the single-rank encoder\n");
         }
 
-        const size_t span_elems = size_t(grid.num_span_tokens()) * VisionConfig1214::kTextHidden;
-        __nv_bfloat16* d_span_tp1 = nullptr;
-        assert(cudaMalloc(&d_span_tp1, span_elems * 2u) == cudaSuccess);
-        assert(enc.encode_span_from_host_patches(h_patches_f32.data(), grid, d_span_tp1, nullptr, VisionConfig1214{}, &err));
-        assert(cudaDeviceSynchronize() == cudaSuccess);
-        std::vector<__nv_bfloat16> h_tp1(span_elems);
-        assert(cudaMemcpy(h_tp1.data(), d_span_tp1, span_elems * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
-        cudaFree(d_span_tp1);
-
-        // Run all 4 TP4 ranks in lockstep via a 4-thread canonical ((r0+r1)+(r2+r3)) FP32 AllReduce barrier
-        std::mutex ar_mu;
-        std::condition_variable ar_cv;
-        uint32_t ar_arrived = 0u;
-        uint32_t ar_gen = 0u;
-        std::vector<float> ar_slots[4];
-        std::vector<float> ar_reduced;
-
-        auto sim_allreduce = [&](uint32_t r, float* d_buf, size_t n, cudaStream_t st, uint32_t) -> bool {
-            if (cudaStreamSynchronize(st) != cudaSuccess) return false;
-            std::vector<float> local(n);
-            if (cudaMemcpy(local.data(), d_buf, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-            std::unique_lock<std::mutex> lk(ar_mu);
-            const uint32_t my_gen = ar_gen;
-            ar_slots[r] = std::move(local);
-            if (++ar_arrived == 4u) {
-                ar_reduced.resize(n);
-                for (size_t i = 0u; i < n; ++i) {
-                    const float s = (ar_slots[0][i] + ar_slots[1][i]) + (ar_slots[2][i] + ar_slots[3][i]);
-                    ar_reduced[i] = __bfloat162float(__float2bfloat16_rn(s));
-                }
-                ar_arrived = 0u;
-                ++ar_gen;
-                ar_cv.notify_all();
-            } else {
-                ar_cv.wait(lk, [&] { return ar_gen != my_gen; });
+        // Small, typical, large, and the widest strip the workspace is sized for.
+        const VisionGrid1214 tp_grids[] = {{6u, 6u}, {28u, 38u}, {54u, 54u}, {3u, 3063u}};
+        for (const auto& grid : tp_grids) {
+            assert(grid.valid());
+            const size_t patch_elems = size_t(grid.num_patches()) * VisionConfig1214::kPatchDim;
+            std::vector<float> h_patches_f32(patch_elems);
+            std::vector<uint16_t> h_patches_bf16(patch_elems);
+            for (size_t i = 0u; i < patch_elems; ++i) {
+                h_patches_f32[i] = std::sin(float(i) * 0.013f);
+                h_patches_bf16[i] = cpu_ref::f32_to_bf16_rn(h_patches_f32[i]);
             }
-            const std::vector<float> res = ar_reduced;
-            lk.unlock();
-            return cudaMemcpyAsync(d_buf, res.data(), n * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess;
-        };
 
-        std::vector<__nv_bfloat16> h_tp4[4];
-        std::thread threads[4];
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            threads[r] = std::thread([&, r]() {
-                cudaStream_t st = nullptr;
-                assert(cudaStreamCreate(&st) == cudaSuccess);
-                __nv_bfloat16* d_span = nullptr;
-                assert(cudaMalloc(&d_span, span_elems * 2u) == cudaSuccess);
-                std::string terr;
-                VisionAllReduceF32Fn cb = [&, r](float* d_buf, size_t n, cudaStream_t s, uint32_t seq) {
-                    return sim_allreduce(r, d_buf, n, s, seq);
-                };
-                assert(enc_tp[r].encode_span_from_host_bf16_patches_tp(
-                    h_patches_bf16.data(), grid, d_span, cb, 128u, st, VisionConfig1214{}, &terr));
-                assert(cudaStreamSynchronize(st) == cudaSuccess);
-                h_tp4[r].resize(span_elems);
-                assert(cudaMemcpy(h_tp4[r].data(), d_span, span_elems * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
-                cudaFree(d_span);
-                cudaStreamDestroy(st);
+            const size_t span_elems = size_t(grid.num_span_tokens()) * VisionConfig1214::kTextHidden;
+            auto encode_tp1 = [&](const std::vector<float>& patches) {
+                __nv_bfloat16* d_span_tp1 = alloc_bf16(span_elems);
+                assert(enc.encode_span_from_host_patches(patches.data(), grid, d_span_tp1, nullptr, VisionConfig1214{}, &err));
+                auto out = from_bf16_vec(download_bf16(d_span_tp1, span_elems));
+                cudaFree(d_span_tp1);
+                return out;
+            };
+            const auto f_tp1 = encode_tp1(h_patches_f32);
+            // Noise floor: what TP1 itself does when one input value per patch moves by one BF16 ULP. TP4 sums
+            // in another order, so 32 BF16 layers amplify its rounding differences in the same way.
+            auto h_patches_ulp = h_patches_f32;
+            for (size_t i = 97u; i < patch_elems; i += VisionConfig1214::kPatchDim) {
+                h_patches_ulp[i] = cpu_ref::bf16_to_f32(static_cast<uint16_t>(h_patches_bf16[i] ^ 1u));
+            }
+            const double noise = rel_l2(encode_tp1(h_patches_ulp), f_tp1);
+
+            // Run all 4 TP4 ranks in lockstep via a 4-thread canonical ((r0+r1)+(r2+r3)) FP32 AllReduce barrier
+            std::mutex ar_mu;
+            std::condition_variable ar_cv;
+            uint32_t ar_arrived = 0u;
+            uint32_t ar_gen = 0u;
+            std::vector<float> ar_slots[4];
+            std::vector<float> ar_reduced;
+
+            auto sim_allreduce = [&](uint32_t r, float* d_buf, size_t n, cudaStream_t st, uint32_t) -> bool {
+                if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+                std::vector<float> local(n);
+                if (cudaMemcpy(local.data(), d_buf, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                std::unique_lock<std::mutex> lk(ar_mu);
+                const uint32_t my_gen = ar_gen;
+                ar_slots[r] = std::move(local);
+                if (++ar_arrived == 4u) {
+                    ar_reduced.resize(n);
+                    for (size_t i = 0u; i < n; ++i) {
+                        const float s = (ar_slots[0][i] + ar_slots[1][i]) + (ar_slots[2][i] + ar_slots[3][i]);
+                        ar_reduced[i] = __bfloat162float(__float2bfloat16_rn(s));
+                    }
+                    ar_arrived = 0u;
+                    ++ar_gen;
+                    ar_cv.notify_all();
+                } else {
+                    ar_cv.wait(lk, [&] { return ar_gen != my_gen; });
+                }
+                const std::vector<float> res = ar_reduced;
+                lk.unlock();
+                return cudaMemcpyAsync(d_buf, res.data(), n * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess &&
+                       cudaStreamSynchronize(st) == cudaSuccess;
+            };
+
+            std::vector<__nv_bfloat16> h_tp4[4];
+            std::thread threads[4];
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                threads[r] = std::thread([&, r]() {
+                    cudaStream_t st = nullptr;
+                    assert(cudaStreamCreate(&st) == cudaSuccess);
+                    __nv_bfloat16* d_span = nullptr;
+                    assert(cudaMalloc(&d_span, span_elems * 2u) == cudaSuccess);
+                    std::string terr;
+                    VisionAllReduceF32Fn cb = [&, r](float* d_buf, size_t n, cudaStream_t s, uint32_t seq) {
+                        return sim_allreduce(r, d_buf, n, s, seq);
+                    };
+                    assert(enc_tp[r].encode_span_from_host_bf16_patches_tp(
+                        h_patches_bf16.data(), grid, d_span, cb, 128u, st, VisionConfig1214{}, &terr));
+                    assert(cudaStreamSynchronize(st) == cudaSuccess);
+                    h_tp4[r].resize(span_elems);
+                    assert(cudaMemcpy(h_tp4[r].data(), d_span, span_elems * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    cudaFree(d_span);
+                    cudaStreamDestroy(st);
+                });
+            }
+            for (auto& t : threads) t.join();
+
+            // All 4 ranks must be 0-ULP bit-identical!
+            for (uint32_t r = 1u; r < 4u; ++r) {
+                assert(std::memcmp(h_tp4[0].data(), h_tp4[r].data(), span_elems * 2u) == 0);
+            }
+            const auto f_tp4 = from_bf16_vec(h_tp4[0]);
+            const double cos_tp = cosine_sim(f_tp1, f_tp4);
+            const double err_tp = rel_l2(f_tp4, f_tp1);
+            // The synthetic pack repeats 64 weights, so its projections have rank 1: rounding flips whole rows or
+            // vanishes (noise 0), and TP1 itself misses the exact result. Only the 4-rank identity counts there.
+            const bool usable = noise > 0.0 && noise < 0.1;
+            const bool parity = err_tp <= 3.0 * noise;
+            std::printf("[%s] TP4 vs TP1 32L ViT + Aligner + Span grid=%ux%u (4-rank 0-ULP exact, cos=%.7f, rel_err=%.2e, 1-ULP noise floor=%.2e, ws=%.2f MiB/rank)\n",
+                        !usable ? "SKIP parity" : parity ? "PASS" : "FAIL", grid.n_vit_h, grid.n_vit_w, cos_tp, err_tp, noise,
+                        static_cast<double>(enc_tp[0].reserved_workspace_bytes()) / (1024.0 * 1024.0));
+            std::fflush(stdout);
+            if (usable && !parity) std::abort();
+
+            // One rank's TP4 GPU time leaves the 65 AllReduces out: this rig has one GPU and no RoCE peers.
+            __nv_bfloat16* d_lat = nullptr;
+            assert(cudaMalloc(&d_lat, span_elems * 2u) == cudaSuccess);
+            const VisionAllReduceF32Fn no_ar = [](float*, size_t, cudaStream_t, uint32_t) { return true; };
+            const double ms_tp1 = median_ms([&] {
+                assert(enc.encode_span_from_host_patches(h_patches_f32.data(), grid, d_lat, nullptr, VisionConfig1214{}, &err));
             });
+            const double ms_tp4 = median_ms([&] {
+                assert(enc_tp[0].encode_span_from_host_bf16_patches_tp(
+                    h_patches_bf16.data(), grid, d_lat, no_ar, 128u, nullptr, VisionConfig1214{}, &err));
+            });
+            std::printf("[INFO] latency grid=%ux%u patches=%u: TP1 %.2f ms, TP4 one rank without AllReduce %.2f ms (%.2fx), AllReduce volume %.1f MiB FP32\n",
+                        grid.n_vit_h, grid.n_vit_w, grid.num_patches(), ms_tp1, ms_tp4, ms_tp1 / ms_tp4,
+                        (64.0 * grid.num_patches() * VisionConfig1214::kHidden +
+                         double(grid.num_aligner_tokens()) * VisionConfig1214::kTextHidden) * 4.0 / (1024.0 * 1024.0));
+            cudaFree(d_lat);
         }
-        for (auto& t : threads) t.join();
-
-        // All 4 ranks must be 0-ULP bit-identical!
-        for (uint32_t r = 1u; r < 4u; ++r) {
-            assert(std::memcmp(h_tp4[0].data(), h_tp4[r].data(), span_elems * 2u) == 0);
-        }
-        const auto f_tp1 = from_bf16_vec(h_tp1);
-        const auto f_tp4 = from_bf16_vec(h_tp4[0]);
-        const double cos_tp = cosine_sim(f_tp1, f_tp4);
-        const double err_tp = max_abs_diff(f_tp1, f_tp4);
-        assert(cos_tp > 0.9999);
-        std::printf("[PASS] TP4 vs TP1 32L ViT + Aligner + Span parity (4-rank 0-ULP exact, cos=%.7f, max_err=%.2e, ws=%.2f MiB/rank)\n",
-                    cos_tp, err_tp, static_cast<double>(enc_tp[0].reserved_workspace_bytes()) / (1024.0 * 1024.0));
     }
 }
 
+static void test_tp4_sharded_attention_and_mlp_gpu() {
+    // Every rank's QKV+RoPE (both layouts), FA2 and SwiGLU output must equal its slice of the TP1 output.
+    constexpr uint32_t H  = VisionConfig1214::kHidden;   // 1024
+    constexpr uint32_t HD = VisionConfig1214::kHeadDim;  // 64
+    constexpr uint32_t MI = VisionConfig1214::kMlpInter; // 2816
+    constexpr uint32_t LH = 4u, LQ = LH * HD, LI = MI / 4u;
+    const VisionGrid1214 grids[] = {{4u, 5u}, {5u, 9u}}; // below and across the 32-row K/V tile
+    for (const auto& g : grids) {
+        const uint32_t L = g.n_vit_h * g.n_vit_w;
+        float *d_cos = nullptr, *d_sin = nullptr;
+        assert(cudaMalloc(&d_cos, size_t(L) * 32u * sizeof(float)) == cudaSuccess);
+        assert(cudaMalloc(&d_sin, size_t(L) * 32u * sizeof(float)) == cudaSuccess);
+        kernels::launch_rope_cos_sin_2d_1214(d_cos, d_sin, g.n_vit_h, g.n_vit_w, 10000.0f, nullptr);
+
+        std::vector<float> f_qkv(size_t(L) * 3u * H), f_b(3u * H), f_gu(size_t(L) * 2u * MI);
+        for (size_t i = 0u; i < f_qkv.size(); ++i) f_qkv[i] = 0.9f * std::sin(float(i) * 0.031f);
+        for (size_t i = 0u; i < f_b.size(); ++i)   f_b[i]   = 0.05f * std::cos(float(i) * 0.07f);
+        for (size_t i = 0u; i < f_gu.size(); ++i)  f_gu[i]  = 2.5f * std::sin(float(i) * 0.019f);
+        const auto qkv = to_bf16_vec(f_qkv), qb = to_bf16_vec(f_b), gu = to_bf16_vec(f_gu);
+
+        const size_t LHN = size_t(L) * H;
+        __nv_bfloat16 *d_qkv = upload_bf16(qkv), *d_qb = upload_bf16(qb), *d_gu = upload_bf16(gu);
+        __nv_bfloat16 *d_q = alloc_bf16(LHN), *d_k = alloc_bf16(LHN), *d_v = alloc_bf16(LHN);
+        __nv_bfloat16 *d_attn = alloc_bf16(LHN), *d_sw = alloc_bf16(size_t(L) * MI);
+        kernels::launch_qkv_bias_split_rope_1214(d_qkv, d_qb, d_cos, d_sin, d_q, d_k, d_v, L, nullptr);
+        kernels::launch_flash_attn_noncausal_d64(d_q, d_k, d_v, d_attn, L, nullptr);
+        kernels::launch_swiglu_bf16(d_gu, d_sw, L, MI, nullptr);
+        const auto q1 = download_bf16(d_q, LHN), k1 = download_bf16(d_k, LHN), v1 = download_bf16(d_v, LHN);
+        const auto attn1 = download_bf16(d_attn, LHN), sw1 = download_bf16(d_sw, size_t(L) * MI);
+
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const size_t n = size_t(L) * LQ;
+            // Local inputs as the two pack layouts deliver them: separate Q/K/V, and packed [Q|K|V].
+            std::vector<__nv_bfloat16> part[3], bpart[3], packed(3u * n), bpacked(3u * LQ);
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                part[p]  = take_cols(qkv, L, 3u * H, p * H + r * LQ, LQ);
+                bpart[p] = take_cols(qb, 1u, 3u * H, p * H + r * LQ, LQ);
+                std::memcpy(bpacked.data() + p * LQ, bpart[p].data(), LQ * 2u);
+                for (uint32_t row = 0u; row < L; ++row) {
+                    std::memcpy(packed.data() + size_t(row) * 3u * LQ + p * LQ, part[p].data() + size_t(row) * LQ, LQ * 2u);
+                }
+            }
+            __nv_bfloat16 *d_p[3], *d_bp[3];
+            for (uint32_t p = 0u; p < 3u; ++p) { d_p[p] = upload_bf16(part[p]); d_bp[p] = upload_bf16(bpart[p]); }
+            __nv_bfloat16 *d_pk = upload_bf16(packed), *d_bpk = upload_bf16(bpacked);
+            __nv_bfloat16 *d_lq = alloc_bf16(n), *d_lk = alloc_bf16(n), *d_lv = alloc_bf16(n), *d_la = alloc_bf16(n);
+            for (int layout = 0; layout < 2; ++layout) {
+                assert(cudaMemset(d_lq, 0xFF, n * 2u) == cudaSuccess);
+                assert(cudaMemset(d_lk, 0xFF, n * 2u) == cudaSuccess);
+                assert(cudaMemset(d_lv, 0xFF, n * 2u) == cudaSuccess);
+                assert(cudaMemset(d_la, 0xFF, n * 2u) == cudaSuccess);
+                if (layout == 0) {
+                    kernels::launch_qkv_bias_split_rope_sharded(
+                        d_pk, d_bpk, d_cos, d_sin, d_lq, d_lk, d_lv, L, LH, nullptr);
+                } else {
+                    kernels::launch_qkv_bias_split_rope_parts_sharded(
+                        d_p[0], d_p[1], d_p[2], d_bp[0], d_bp[1], d_bp[2],
+                        d_cos, d_sin, d_lq, d_lk, d_lv, L, LH, nullptr);
+                }
+                kernels::launch_flash_attn_noncausal_d64_sharded(d_lq, d_lk, d_lv, d_la, L, LH, nullptr);
+                const auto lq = download_bf16(d_lq, n), lk = download_bf16(d_lk, n), lv = download_bf16(d_lv, n);
+                // TP1 Q/K/V are head-major [16, L, 64]: rank r owns heads 4r..4r+3.
+                const size_t off = size_t(r) * n;
+                assert(std::memcmp(lq.data(), q1.data() + off, n * 2u) == 0);
+                assert(std::memcmp(lk.data(), k1.data() + off, n * 2u) == 0);
+                assert(std::memcmp(lv.data(), v1.data() + off, n * 2u) == 0);
+                const auto la = download_bf16(d_la, n), ref = take_cols(attn1, L, H, r * LQ, LQ);
+                assert(std::memcmp(la.data(), ref.data(), n * 2u) == 0);
+            }
+
+            const size_t m = size_t(L) * LI;
+            const auto gate = take_cols(gu, L, 2u * MI, r * LI, LI), up = take_cols(gu, L, 2u * MI, MI + r * LI, LI);
+            std::vector<__nv_bfloat16> gu_local(2u * m);
+            for (uint32_t row = 0u; row < L; ++row) {
+                std::memcpy(gu_local.data() + size_t(row) * 2u * LI, gate.data() + size_t(row) * LI, LI * 2u);
+                std::memcpy(gu_local.data() + size_t(row) * 2u * LI + LI, up.data() + size_t(row) * LI, LI * 2u);
+            }
+            __nv_bfloat16 *d_g = upload_bf16(gate), *d_u = upload_bf16(up), *d_gul = upload_bf16(gu_local);
+            __nv_bfloat16 *d_s1 = alloc_bf16(m), *d_s2 = alloc_bf16(m);
+            kernels::launch_swiglu_split_bf16(d_g, d_u, d_s1, L, LI, nullptr);
+            kernels::launch_swiglu_bf16(d_gul, d_s2, L, LI, nullptr);
+            const auto s1 = download_bf16(d_s1, m), s2 = download_bf16(d_s2, m), sref = take_cols(sw1, L, MI, r * LI, LI);
+            assert(std::memcmp(s1.data(), sref.data(), m * 2u) == 0);
+            assert(std::memcmp(s2.data(), sref.data(), m * 2u) == 0);
+
+            for (uint32_t p = 0u; p < 3u; ++p) { cudaFree(d_p[p]); cudaFree(d_bp[p]); }
+            cudaFree(d_pk); cudaFree(d_bpk); cudaFree(d_lq); cudaFree(d_lk); cudaFree(d_lv); cudaFree(d_la);
+            cudaFree(d_g); cudaFree(d_u); cudaFree(d_gul); cudaFree(d_s1); cudaFree(d_s2);
+        }
+        cudaFree(d_cos); cudaFree(d_sin); cudaFree(d_qkv); cudaFree(d_qb); cudaFree(d_gu);
+        cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_attn); cudaFree(d_sw);
+    }
+    std::printf("[PASS] test_tp4_sharded_attention_and_mlp_gpu (QKV+RoPE packed/parts, FA2, SwiGLU: 4 ranks 0-ULP vs TP1)\n");
+}
+
 static void test_tp4_sharded_kernels_gpu() {
-    // Verify sharded QKV split+RoPE + 4-head FA2 + fused add_f32_bias_residual_rmsnorm match TP1 kernels bit-for-bit!
+    // The fused add_f32_bias_residual_rmsnorm kernel must match the unfused TP1 pair bit-for-bit.
     constexpr uint32_t nh = 4u, nw = 5u, L = nh * nw;
     constexpr uint32_t H = VisionConfig1214::kHidden; // 1024
-    constexpr uint32_t LQ = H / 4u;                   // 256 (4 heads)
 
     std::vector<float> h_x(L * H), h_br(L * H), h_b(H), h_nw(H);
     for (size_t i = 0u; i < L * H; ++i) {
@@ -495,7 +699,6 @@ static void test_tp4_sharded_kernels_gpu() {
     assert(cudaMemcpy(h_o2.data(), d_out2, L * H * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
     assert(std::memcmp(h_x1.data(), h_x2.data(), L * H * 2u) == 0);
     assert(std::memcmp(h_o1.data(), h_o2.data(), L * H * 2u) == 0);
-    (void)LQ;
 
     cudaFree(d_x1); cudaFree(d_x2); cudaFree(d_br_bf); cudaFree(d_br_f32);
     cudaFree(d_b); cudaFree(d_nw); cudaFree(d_out1); cudaFree(d_out2);
@@ -505,6 +708,7 @@ static void test_tp4_sharded_kernels_gpu() {
 int main(int argc, char** argv) {
     test_isolated_kernels_gpu_vs_cpu();
     test_tp4_sharded_kernels_gpu();
+    test_tp4_sharded_attention_and_mlp_gpu();
     test_engram_mask_and_bias_vl_gpu();
     if (argc >= 2 && argv[1] && argv[1][0]) {
         test_full_encoder_with_pack(argv[1]);

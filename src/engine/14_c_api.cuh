@@ -540,8 +540,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             eng->cluster.set_main_stream(eng->tp4_runtime.stream());
 
-            // v0.7 Native Vision: opt-in (--vision / cfg->enable_vision != 0), default OFF.
-            // Bind weights zero-copy from rank0.ds41 (0 extra MiB!) and pre-reserve encoder scratch
             // Native Vision (default ON; --no-vision to disable):
             //   - Legacy rank-0 mode (DS41_VISION_TP=0 on replicated packs): rank 0 binds 266 BF16
             //     weights zero-copy from rank0.ds41 (0 extra MiB) and reserves ~211.3 MiB scratch.
@@ -2716,7 +2714,13 @@ static ds41_status_t ds41_engine_submit_internal(
                     vs_guard.armed = true;
                     const float* staged_patches = h2d_stages[i].patches_f32
                         ? h2d_stages[i].patches_f32.get() : im.patches_f32;
-                    if (engine->vision_tp_enabled && engine->cluster.is_active()) {
+                    if (engine->vision_tp_enabled) {
+                        // The bound weights are this rank's TP4 slice, so there is no single-rank fallback.
+                        if (!engine->cluster.is_active()) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] submit_vl TP4 encode image[%zu] failed: cluster is not connected\n", i);
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
                         const size_t patch_elems =
                             static_cast<size_t>(grid.num_patches()) * ds41::vision::VisionConfig1214::kPatchDim;
                         const uint32_t patch_bytes = static_cast<uint32_t>(patch_elems * sizeof(uint16_t));
@@ -2767,8 +2771,7 @@ static ds41_status_t ds41_engine_submit_internal(
                         }
                         const ds41::vision::VisionAllReduceF32Fn ar_cb =
                             [engine](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
-                                return engine->cluster.hypercube_allreduce_f32(
-                                    d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/true);
+                                return engine->cluster.vision_allreduce_f32(d_buf, num_elems, stream, seq);
                             };
                         const uint32_t seq_base = enc_seq * 128u;
                         if (!engine->vision_encoder.encode_and_assemble_span_tp(
@@ -2786,6 +2789,14 @@ static ds41_status_t ds41_engine_submit_internal(
                             return DS41_ERR_INTERNAL;
                         }
                         vs_guard.armed = false;
+                        // Ring collectives run on the stream: a GPU wait that times out sets the ring fault
+                        // and lets the stream finish, so a clean sync alone does not prove the features.
+                        if (!engine->cluster.probe_ring_pending_nonpoisoning()) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] submit_vl TP4 encode image[%zu] failed: ring fault during encode\n", i);
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
                         engine->cluster.note_collective_sync();
                     } else if (!engine->vision_encoder.encode_span_from_host_patches(
                             staged_patches, grid, dst, vs, ds41::vision::VisionConfig1214{}, &enc_err)) {
@@ -3566,6 +3577,7 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
         engine->worker_vis_rx_comp.reset();
         engine->worker_vis_positions.clear();
         engine->rank0_vis_bcast_host.clear();
+        engine->rank0_vis_patch_bf16_host.clear();
         std::fill(engine->slot_in_use.begin(), engine->slot_in_use.end(), 0u);
         engine->metrics.active_slots = 0u;
         engine->metrics.kv_used_tokens = 0u;
