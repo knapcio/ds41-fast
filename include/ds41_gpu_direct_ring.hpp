@@ -604,6 +604,16 @@ DS41_RING_HD inline constexpr int ring_peer_index(int self_rank, int peer_rank, 
     return world == 3 ? (peer_rank - self_rank + 3) % 3 - 1 : ring_peer_index(self_rank, peer_rank);
 }
 
+// Receive credit. A slot is reused every kGpuDirectRingSlots ops, and a peer's RDMA write for seq + 3
+// lands in the rx_buf that holds seq. Local send completion says nothing about that peer's reader, so
+// with three ranks the reader publishes `rx_consumed_seq` when it is done, its proxy then grants the
+// slot to both peers (phase_ready_flag), and no payload is posted without the grant.
+//
+// Four ranks keep their wire protocol: only bulk ops and BCAST wait for the receiver. The small ops
+// rely on every rank consuming seq before it submits seq + 1, which keeps all peers within one op of
+// each other. A four-rank producer that submits further ahead needs this credit too.
+DS41_RING_HD inline constexpr bool ring_uses_rx_credit(int world) noexcept { return world == 3; }
+
 // Wraparound-safe 64-bit sequence ordering: true iff `observed >= target` in modular 2^64 order.
 DS41_RING_HD inline constexpr bool ring_seq_reached(uint64_t observed, uint64_t target) noexcept {
     return static_cast<int64_t>(observed - target) >= 0;
@@ -723,6 +733,10 @@ static_assert(sizeof(RingPeerRxFlag) == kGpuDirectRingCacheLine,
 struct alignas(kGpuDirectRingCacheLine) GpuDirectRingSlot {
     // Cache line 0: GPU -> CPU proxy doorbell (isolated to prevent false sharing)
     alignas(kGpuDirectRingCacheLine) uint64_t gpu_ready_seq;
+    // GPU -> CPU proxy as well: the last seq whose payload (rx_buf, aux_buf, own operand in tx_buf)
+    // will not be read again. Required if ring_uses_rx_credit(world_size), unused otherwise.
+    // Publish with release semantics after the last read (ring_host_release_slot).
+    uint64_t rx_consumed_seq;
 
     // Cache line 1: CPU proxy -> GPU completion doorbell & status (legacy / fallback)
     alignas(kGpuDirectRingCacheLine) uint64_t cpu_done_seq;
@@ -765,7 +779,8 @@ struct alignas(kGpuDirectRingCacheLine) GpuDirectRingSlot {
     // inline IBV_WR_RDMA_WRITE of 8-byte `seq`:
     //   - peer_rx_flag[k][r]:    1-hop AR/AG, Round-2 BF16-AG, PREFILL_RS_F32_TO_BF16, ALLGATHER_BYTES_1HOP
     //   - peer_rx_flag_r1[k][r]: Round-1 FP32-RS inside RS_F32_AG_BF16_2ROUND
-    //   - phase_ready_flag[k]:   Pass 15 P1-1 Global 4-Rank Phase Isolation 8-byte inline phase_ack
+    //   - phase_ready_flag[k]:   receive credit from peer k (see ring_uses_rx_credit), and with four ranks
+    //                            Pass 15 P1-1 Global 4-Rank Phase Isolation 8-byte inline phase_ack
     //                            written by phase-k peer `rank ^ (k + 1)` once its prior-phase RX
     //                            (and pre-Phase-0 drain) completes -> 0% CRS812 2-to-1 switch incast!
     alignas(kGpuDirectRingCacheLine) RingPeerRxFlag peer_rx_flag[kGpuDirectRingPeers][2];
@@ -787,6 +802,8 @@ static_assert(alignof(GpuDirectRingSlot) == kGpuDirectRingCacheLine,
               "GpuDirectRingSlot must be 128-byte cache-line aligned");
 static_assert(offsetof(GpuDirectRingSlot, cpu_done_seq) >= kGpuDirectRingCacheLine,
               "cpu_done_seq must not share cache line with gpu_ready_seq");
+static_assert(offsetof(GpuDirectRingSlot, rx_consumed_seq) < kGpuDirectRingCacheLine,
+              "rx_consumed_seq must not move the fields that peers address");
 static_assert(offsetof(GpuDirectRingSlot, op) >= 2u * kGpuDirectRingCacheLine,
               "op descriptor must not share cache line with cpu_done_seq");
 static_assert(std::is_standard_layout<GpuDirectRingSlot>::value,
@@ -1485,6 +1502,7 @@ private:
     // Building blocks shared by every op and both world sizes.
     struct PeerPlan; // what goes to and comes from each peer
     bool     stopped() const noexcept;
+    uint32_t wait_slot_consumed(const GpuDirectRingSlot& slot, uint64_t seq) noexcept;
     bool     begin_posting(uint32_t slot_idx, uint64_t seq) noexcept;
     bool     finish_posting(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool posted) noexcept;
     uint32_t post_peers(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, const PeerPlan& p, bool round1) noexcept;
@@ -1608,6 +1626,25 @@ inline bool ring_host_try_submit_slot(
     return true;
 }
 
+// Spins until `done()`. False on a fault, or after `timeout_ms`, which raises kRingStatusTimeout.
+template <typename Pred>
+inline bool ring_host_spin_until(GpuDirectRingControl* ctrl, uint32_t timeout_ms, Pred&& done) noexcept {
+    std::chrono::steady_clock::time_point deadline{};
+    for (uint32_t spins = 0u;; ++spins) {
+        if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
+        if (done()) return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
+        if (spins == 0u) {
+            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        } else if ((spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
+            ring_host_or_release_u32(&ctrl->fault, kRingStatusTimeout);
+            return false;
+        }
+        ring_cpu_pause();
+    }
+}
+
+// Waits until the slot of `next_seq` may be staged again: its previous payload has left the NIC and,
+// with receive credits, has been released by the local consumer.
 inline bool ring_host_wait_send_credit(
     GpuDirectRingControl* ctrl,
     uint64_t next_seq,
@@ -1615,27 +1652,22 @@ inline bool ring_host_wait_send_credit(
 ) noexcept {
     if (!ctrl) return false;
     if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
-    if (ctrl->direct_mr_enabled == 0u) return true;
+    const bool rx_credit = ring_uses_rx_credit(static_cast<int>(ctrl->world_size));
+    if (ctrl->direct_mr_enabled == 0u && !rx_credit) return true;
     const uint64_t elapsed = next_seq - ctrl->initial_seq;
     if (elapsed <= static_cast<uint64_t>(kGpuDirectRingSlots)) return true;
     const uint64_t prev_seq = next_seq - static_cast<uint64_t>(kGpuDirectRingSlots);
     GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
-    if (ring_seq_reached(ring_host_load_acquire(&slot.send_done_seq), prev_seq)) {
-        return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
-    }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    uint32_t spins = 0u;
-    while (!ring_seq_reached(ring_host_load_acquire(&slot.send_done_seq), prev_seq)) {
-        if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
-        if ((++spins & 4095u) == 0u) {
-            if (std::chrono::steady_clock::now() > deadline) {
-                ring_host_or_release_u32(&ctrl->fault, kRingStatusTimeout);
-                return false;
-            }
-        }
-        ring_cpu_pause();
-    }
-    return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
+    return ring_host_spin_until(ctrl, timeout_ms, [&] {
+        return ring_seq_reached(ring_host_load_acquire(&slot.send_done_seq), prev_seq) &&
+               (!rx_credit || ring_seq_reached(ring_host_load_acquire(&slot.rx_consumed_seq), prev_seq));
+    });
+}
+
+// The consumer of `seq` calls this after its last read of the slot. Until then neither the local
+// producer nor a peer reuses the slot. Every rank releases every op, also the root of a broadcast.
+inline void ring_host_release_slot(GpuDirectRingControl* ctrl, uint64_t seq) noexcept {
+    ring_host_store_release(&ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)].rx_consumed_seq, seq);
 }
 
 inline bool ring_host_try_stage_and_submit_f32(
@@ -1811,21 +1843,6 @@ inline size_t ring_host_payload_bytes(const GpuDirectRingSlot& slot, int from_ra
             return ring_make_partition(n, world).q_len[from_rank] * sizeof(uint16_t);
         default:
             return n * sizeof(float);
-    }
-}
-
-// Spins until `done()`. False on a fault, or after `timeout_ms`, which raises kRingStatusTimeout.
-template <typename Pred>
-inline bool ring_host_spin_until(GpuDirectRingControl* ctrl, uint32_t timeout_ms, Pred&& done) noexcept {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    for (uint32_t spins = 1u;; ++spins) {
-        if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
-        if (done()) return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
-        if ((spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
-            ring_host_or_release_u32(&ctrl->fault, kRingStatusTimeout);
-            return false;
-        }
-        ring_cpu_pause();
     }
 }
 

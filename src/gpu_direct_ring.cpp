@@ -502,6 +502,7 @@ bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& c
     for (uint32_t s = 0u; s < kGpuDirectRingSlots; ++s) {
         GpuDirectRingSlot& slot = ctrl_host_->slots[s];
         slot.gpu_ready_seq       = cfg.initial_seq;
+        slot.rx_consumed_seq     = cfg.initial_seq;
         slot.cpu_done_seq        = cfg.initial_seq;
         slot.send_done_seq       = cfg.initial_seq;
         slot.local_aux_ready_seq = cfg.initial_seq;
@@ -2221,6 +2222,11 @@ uint32_t GpuDirectRingProxy::dispatch_slot(
     slot.last_wire_rounds = 0u;
     direct_peer_flag_out = false;
     if (cfg_.world_size == 3 && ring_op_needs_four_ranks(slot.op)) return kRingStatusInvalidOp;
+    if (ring_uses_rx_credit(cfg_.world_size)) {
+        // Everything below overwrites the slot: peers once they have our grant, or our own two-sided receive.
+        const uint32_t st = wait_slot_consumed(slot, seq);
+        if (st != kRingStatusOk) return st;
+    }
     switch (slot.op) {
         case GpuDirectRingOp::RS_F32_AG_BF16_2ROUND:
             return run_rs_f32_ag_bf16_2round(slot, slot_idx, seq, direct_peer_flag_out);
@@ -2245,8 +2251,9 @@ struct GpuDirectRingProxy::PeerPlan {
     size_t         rx_bytes[kGpuDirectRingPeers]{}; // exchange_round path only
     size_t         remote_rx_off = 0u;              // Direct-MR: offset inside the peer's rx_buf
     bool           send[kGpuDirectRingPeers]{true, true, true};
-    // Rendezvous: a rank that enters `seq` on a slot has finished reading that slot's previous
-    // payload, so its token makes the following RDMA write safe however far the ranks drift.
+    // Rendezvous: `send_ready` grants this rank's slot to a peer, `wait_ready` holds every write until
+    // that peer's grant for `seq` is here. See ring_uses_rx_credit. In a four-rank BCAST entering `seq`
+    // is the proof that the slot's previous payload has been read.
     bool           send_ready[kGpuDirectRingPeers]{};
     bool           wait_ready = false;
     // Shared port: the token to the next rank waits until the previous rank's payload has landed, so
@@ -2257,6 +2264,23 @@ struct GpuDirectRingProxy::PeerPlan {
 
 bool GpuDirectRingProxy::stopped() const noexcept {
     return stop_requested_.load(std::memory_order_acquire) || ring_host_load_acquire_u32(&ctrl_->fault) != 0u;
+}
+
+// Until the local consumer has released what this slot held before `seq`. A producer that takes its
+// send credit has seen that already, so this is one load. Other slots' completions are still reaped.
+uint32_t GpuDirectRingProxy::wait_slot_consumed(const GpuDirectRingSlot& slot, uint64_t seq) noexcept {
+    const uint64_t prev = seq - static_cast<uint64_t>(kGpuDirectRingSlots);
+    std::chrono::steady_clock::time_point deadline{};
+    for (uint32_t spins = 0u; !ring_seq_reached(ring_host_load_acquire(&slot.rx_consumed_seq), prev); ++spins) {
+        if (stopped() || !reap_direct_send_cqes()) return kRingStatusTransportFailed;
+        if (spins == 0u) {
+            deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        } else if ((spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
+            return kRingStatusTimeout;
+        }
+        ring_cpu_pause();
+    }
+    return kRingStatusOk;
 }
 
 bool GpuDirectRingProxy::begin_posting(uint32_t slot_idx, uint64_t seq) noexcept {
@@ -2404,7 +2428,8 @@ bool ring_op_shape(GpuDirectRingOp op, RingOpShape& s) noexcept {
 
 // Every one-round op, both world sizes. Payloads above pairwise_min_bytes are paced: four ranks
 // behind a switch run conflict-free pairwise phases (one sender per receiver) or the switchless
-// 4-ring schedule; three ranks have one cable per peer and only need the per-peer rendezvous.
+// 4-ring schedule; three ranks have one cable per peer and only need the receive credit, which they
+// take for every op.
 uint32_t GpuDirectRingProxy::run_peer_exchange(
     GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out
 ) {
@@ -2424,24 +2449,24 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
 
     const bool bcast = slot.op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP;
     const bool paced = shape.bulk && nbytes > cfg_.pairwise_min_bytes;
-    const bool gated = paced && world == 3;
+    const bool credit = ring_uses_rx_credit(world);
     PeerPlan p{};
-    p.wait_ready = gated || bcast;
-    p.one_sender = gated && transport_->shared_port();
+    p.wait_ready = credit || bcast;
+    p.one_sender = credit && paced && transport_->shared_port();
     p.far_first  = shape.far_first && is_ring4_;
     for (int k = 0; k < peers; ++k) {
         const int peer = ring_peer_rank(cfg_.rank, k, world);
         const int part = shape.tx == RingOpShape::kSame ? 0 : (shape.tx == RingOpShape::kByPeerRank ? peer : k);
         p.send[k]       = !bcast || cfg_.rank == 0;
-        p.send_ready[k] = gated || (bcast && peer == 0);
         p.tx[k]         = slot.tx_buf + static_cast<size_t>(part) * nbytes;
         p.tx_bytes[k]   = p.send[k] ? nbytes : 0u;
         p.rx[k]         = slot.rx_buf[k];
         p.rx_bytes[k]   = (!bcast || peer == 0) ? nbytes : 0u;
+        p.send_ready[k] = p.wait_ready && p.rx_bytes[k] > 0u;
     }
 
     if (direct_mr_active_ && ring_host_uses_direct_peer_flags(ctrl_, &slot)) {
-        if (paced && !gated) {
+        if (paced && !credit) {
             size_t tx_off[kGpuDirectRingPeers]{};
             for (int k = 0; k < peers; ++k) {
                 if (!direct_slab_offset(p.tx[k], tx_off[k])) return kRingStatusTransportFailed;
@@ -2485,6 +2510,7 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
 // FP32 reduce-scatter, canonical sum, BF16 all-gather. Each rank owns one part of the vector.
 //   Direct-MR round 1 writes into the upper half of the peer's rx_buf, round 2 sends aux_buf into the
 //   lower half. The CPU waits for round 1 only; the GPU waits for round 2 and local_aux_ready_seq.
+//   With three ranks the receive credit taken before round 1 covers both halves of the peer's rx_buf.
 uint32_t GpuDirectRingProxy::run_rs_f32_ag_bf16_2round(
     GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out
 ) {
@@ -2512,28 +2538,32 @@ uint32_t GpuDirectRingProxy::run_rs_f32_ag_bf16_2round(
         PeerPlan r1{}, r2{};
         r1.far_first = r2.far_first = is_ring4_;
         r1.remote_rx_off = r1_rx_off;
+        r1.wait_ready    = ring_uses_rx_credit(world);
         for (int k = 0; k < world - 1; ++k) {
             const int peer = ring_peer_rank(cfg_.rank, k, world);
             r1.tx[k]       = reinterpret_cast<const uint8_t*>(tx_f32 + part.q_off[peer]);
             r1.tx_bytes[k] = part.q_len[peer] * sizeof(float);
+            r1.send_ready[k] = r1.wait_ready;
             r2.tx[k]       = slot.aux_buf;
             r2.tx_bytes[k] = own_len * sizeof(uint16_t);
         }
         const bool sample = profile_decode_ && n <= kProfileMaxM * 5120 && n % 5120 == 0;
         const auto start = sample ? proxy_ns() : 0;
         if (!begin_posting(slot_idx, seq)) return kRingStatusTransportFailed;
-        bool ok = post_peers(slot, slot_idx, seq, r1, /*round1=*/true) == kRingStatusOk;
+        uint32_t st = post_peers(slot, slot_idx, seq, r1, /*round1=*/true);
         const auto posted = sample ? proxy_ns() : 0;
         uint64_t recv_ns = 0, reduced = 0;
-        ok = ok && receive_and_reduce_rsag(slot, seq, part, r1_rx_off, posted, recv_ns);
-        if (ok) {
+        if (st == kRingStatusOk && !receive_and_reduce_rsag(slot, seq, part, r1_rx_off, posted, recv_ns)) {
+            st = kRingStatusTransportFailed;
+        }
+        if (st == kRingStatusOk) {
             ring_host_to_gpu_dma_fence();
             // Publish local aux_buf readiness BEFORE the GPU can unpack its own part.
             ring_host_store_release(&slot.local_aux_ready_seq, seq);
             reduced = sample ? proxy_ns() : 0;
-            ok = post_peers(slot, slot_idx, seq, r2, /*round1=*/false) == kRingStatusOk;
+            st = post_peers(slot, slot_idx, seq, r2, /*round1=*/false);
         }
-        if (sample && ok) {
+        if (sample && st == kRingStatusOk) {
             auto& prof = rsag_profile_[n / 5120];
             ++prof.count;
             prof.post_ns += posted - start;
@@ -2541,7 +2571,7 @@ uint32_t GpuDirectRingProxy::run_rs_f32_ag_bf16_2round(
             prof.reduce_ns += reduced - posted - recv_ns;
             prof.gather_ns += proxy_ns() - reduced;
         }
-        if (!finish_posting(slot, slot_idx, seq, ok)) return kRingStatusTransportFailed;
+        if (!finish_posting(slot, slot_idx, seq, st == kRingStatusOk)) return st != kRingStatusOk ? st : kRingStatusTransportFailed;
         slot.last_wire_rounds = 2u;
         direct_peer_flag_out  = true;
         return kRingStatusOk;

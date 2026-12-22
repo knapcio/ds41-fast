@@ -252,6 +252,7 @@ void trace_ops(Trace& t, int world, bool direct, bool ring4) {
                     tr.log.clear();
                     t.line(text("  hash %016llx stats %llu %llu %llu %llu %llu\n", Ull(h), Ull(tr.stats[0]), Ull(tr.stats[1]),
                                 Ull(tr.stats[2]), Ull(tr.stats[3]), Ull(tr.stats[4])));
+                    ring_host_release_slot(c, seq); // three ranks: the slot is free for the peers again
                 }
                 ++t.ops;
             }
