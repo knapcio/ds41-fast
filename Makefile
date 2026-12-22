@@ -207,7 +207,7 @@ $(BUILD)/test_fp4_e2m1_midpoints_host: tests/test_fp4_e2m1_midpoints_host.cpp sr
 $(BUILD)/test_c1_dinkelbach_host: tests/test_c1_dinkelbach_host.cpp include/ds41_c1_dinkelbach.hpp include/ds41_c1_decode.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_c1_dinkelbach_host.cpp -o $@
 
-$(BUILD)/test_c1_tree_cost_v2_host: tests/test_c1_tree_cost_v2_host.cpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_routing_tree.hpp include/ds41_request_spec_state.hpp include/ds41_c1_decode.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_c1_tree_cost_v2_host: tests/test_c1_tree_cost_v2_host.cpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_routing_tree.hpp include/ds41_request_spec_state.hpp include/ds41_c1_decode.hpp include/ds41_tp3_cost_scale.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_c1_tree_cost_v2_host.cpp -o $@
 test-host: $(BUILD)/test_c1_tree_cost_v2_host
 
@@ -261,7 +261,7 @@ $(BUILD)/test_causal_refiner_host: tests/test_causal_refiner_host.cpp include/ds
 $(BUILD)/test_p15r_straggler_sync_host: tests/test_p15r_straggler_sync_host.cpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p15r_straggler_sync_host.cpp -o $@
 
-$(BUILD)/test_profiled_budget_host: tests/test_profiled_budget_host.cpp include/ds41_profiled_budget.hpp include/ds41_decode_m192_fast.hpp include/ds41_conc_unify.hpp | $(BUILD)
+$(BUILD)/test_profiled_budget_host: tests/test_profiled_budget_host.cpp include/ds41_profiled_budget.hpp include/ds41_tp3_cost_scale.hpp include/ds41_decode_m192_fast.hpp include/ds41_conc_unify.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_p16b_w2_host: tests/test_p16b_w2_host.cpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_gpu_direct_ring.hpp include/ds41_config.h | $(BUILD)
@@ -1065,7 +1065,7 @@ $(ASAN_BUILD)/test_mhc_sharded_host: tests/test_mhc_sharded_host.cpp include/ds4
 $(ASAN_BUILD)/test_p17b_mhc_host: tests/test_p17b_mhc_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_p17b_mhc_host.cpp -o $@
 
-$(ASAN_BUILD)/test_c1_tree_cost_v2_host: tests/test_c1_tree_cost_v2_host.cpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_routing_tree.hpp include/ds41_request_spec_state.hpp include/ds41_c1_decode.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_c1_tree_cost_v2_host: tests/test_c1_tree_cost_v2_host.cpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_routing_tree.hpp include/ds41_request_spec_state.hpp include/ds41_c1_decode.hpp include/ds41_tp3_cost_scale.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_c1_tree_cost_v2_host.cpp -o $@
 
 $(ASAN_BUILD)/test_dspark_adapt_blk_host: tests/test_dspark_adapt_blk_host.cpp tests/dspark_accept_replay.inc include/ds41_dspark_adapt_blk.hpp include/ds41_conc_unify.hpp include/ds41_decode_graph.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_prompt_lookup.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)

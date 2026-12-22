@@ -2748,7 +2748,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 engine->tp4_runtime.gumbel_top8_active() &&
                 !any_block_verify_draft;
             const bool routing_step = ds41::routing::eligible(engine->c1_routing_tree, binv_exact, step_verify_mode) &&
-                engine->cfg.world_size == 4u && use_gumbel_top8_step && engine->c1_bayes_dynamic_tree_enabled &&
+                ds41::routing::eligible_ranks(static_cast<int>(engine->cfg.world_size)) &&
+                use_gumbel_top8_step && engine->c1_bayes_dynamic_tree_enabled &&
                 dec_slots.size() == 1u && !dec_slots[0].use_block_verify && !smdp_rls_step;
             const bool c1_dink_active =
                 !routing_step && !binv_exact_bv_step && (!smdp_rls_step) &&
@@ -3617,6 +3618,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     routing.prepare(k_tree_avail, plan_p1, plan_p2, plan_p3, engine->c1_bayes_tree_ctrl.joint);
                     routing.budget = {m_max, f_max, k_min_eff};
                     routing.prices = prices;
+                    routing.us_per_expert *= engine->tp3_cost.expert;
                     if (engine->c1_tree_cost_v2.enabled) {
                         routing.cost_v2 = engine->c1_tree_cost_v2;
                         const int64_t f0 = static_cost.floor_us(0);

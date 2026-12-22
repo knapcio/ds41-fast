@@ -151,6 +151,7 @@ struct ds41_engine_t {
     int32_t c1_tree_min_k = 1;                 // DS41_C1_TREE_MIN_K (default 1, supports 0..7)
     bool c1_tree_ratio_plan = true;
     bool c1_routing_tree = true;
+    ds41::tp3_cost::Scale tp3_cost{};           // DS41_TP3_COST_SCALE (default 0): planner prices at three ranks
     ds41::c1::TreeCostV2Config c1_tree_cost_v2{};
     ds41::c1::TreePlantIdTable c1_tree_plant_id{};
     ds41::c1::C1AdaptConfig c1_adapt_cfg{}; // v0.11.0 C=1 adaptive depth (K5..8) + indexed PLD (default ON) + spec stats

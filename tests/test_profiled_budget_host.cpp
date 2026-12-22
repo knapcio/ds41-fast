@@ -282,6 +282,28 @@ void test_env() {
     unsetenv("DS41_PROFILED_BUDGET_TABLE");
 }
 
+// DS41_TP3_COST_SCALE: every anchor keeps its shape, and a listed measured row replaces the scaled one.
+void test_three_rank_prices() {
+    const auto s = ds41::tp3_cost::kThreeRanks;
+    const pb::CostTable four{};
+    REQUIRE(pb::Config::from_env(0u, ds41::tp3_cost::Scale{}).cost.equals(four));
+    auto c = pb::Config::from_env(0u, s);
+    REQUIRE(c.table_digest() != 0u);
+    for (int conc : {2, 4, 8, 16}) {
+        const float one = four.forward_ms(1, conc);
+        for (int rows : {1, 8, 17, 48, 64, 96}) {
+            const double want = one * s.first_row + (four.forward_ms(rows, conc) - one) * s.more_rows;
+            REQUIRE(std::abs(c.cost.forward_ms(rows, conc) - want) < 1e-3);
+        }
+    }
+    REQUIRE(c.cost.overhead_ms == four.overhead_ms && c.cost.ctx_ms_per_1k > four.ctx_ms_per_1k);
+    setenv("DS41_PROFILED_BUDGET_TABLE", "8:30,50,60,70,80,90,100,120,140", 1);
+    c = pb::Config::from_env(0u, s);
+    REQUIRE(!c.table_rejected && c.cost.forward_ms(1, 8) == 30.0f && c.cost.forward_ms(64, 8) == 140.0f);
+    REQUIRE(c.cost.forward_ms(64, 4) > four.forward_ms(64, 4));
+    unsetenv("DS41_PROFILED_BUDGET_TABLE");
+}
+
 } // namespace
 
 int main() {
@@ -295,6 +317,7 @@ int main() {
     test_accept_probability();
     test_sweep_covers_sizes();
     test_env();
+    test_three_rank_prices();
     std::puts("test_profiled_budget_host: OK");
     return 0;
 }

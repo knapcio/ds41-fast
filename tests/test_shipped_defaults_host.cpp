@@ -256,6 +256,7 @@ std::vector<Row> table() {
         {"DS41_PREFILL_SLICE_FORCE", "0", kTest, [] { return n(ds41::prefill_slice::Config::from_env().force_mask); }},
         {"DS41_PREFILL_SLICE_LOG", "0", kTest, [] { return b(ds41::prefill_slice::Config::from_env().log); }},
         {"DS41_PROFILED_BUDGET_SWEEP", "0", kTest, [] { return b(ds41::profiled_budget::Config::from_env().sweep); }},
+        {"DS41_TP3_COST_SCALE", "0", kOptIn, [] { return b(ds41::tp3_cost::from_env(3).on()); }},
         {"DS41_NVME_KV_VERIFY", "0", kTest, [] { return b(ds41::nvme_kv::TierConfig::from_env().verify_device); }},
         {"DS41_VISION_CACHE_VERIFY", "0", kTest, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_VERIFY\", 0) != 0"},
         {"DS41_ENGRAM_STALL_LOG", "0", kTest, {}, "src/engine/07_engram_store.cuh", "stall_log_ = ds41::explicit_opt_in(\"DS41_ENGRAM_STALL_LOG\")"},
