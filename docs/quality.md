@@ -51,6 +51,8 @@ The reference is DeepSeek's official `inference/model.py` and `inference/kernel.
 | Layer 2 top-6 router and CSR packer | `0/48` ID differences, `rw_err = 0` |
 | `norm.weight` → certified INT8 LM head, vs the full BF16 head | `0/8` token differences at `T=0` and `T=1.0` |
 
+**Position angles** — `make test-prefill-inv-rope-gpu` compares the inverse RoPE of the FlashAttention output with FP64 on one GB10. The sine and cosine are at most `8.7e-08` rad off at every position below 1,048,576. Up to v0.14.0 this step used a fast approximation that was up to `0.018` rad off at 128K and `0.14` rad at 1M. The angle itself is the FP32 product of position and frequency, as in `model.py`; both rotations use the same one.
+
 **Known difference: index scores are ranked in FP32, not BF16.** Sparse attention picks the 512 best keys per query (and, in layer 20, the best blocks) by index score. The checkpoint's `inference/model.py` computes and ranks these scores in BF16, which turns close scores into ties whose order `torch.topk` does not define. We rank the same scores in FP32 and break ties by the lower index, as Hugging Face Transformers does for DeepSeek V3.2 and V4 (which compute them in FP32 too).
 
 - On one 8K-token prompt with the real weights, 63–98% of the queries selected a different set, but only 0.2–1% of their 512 keys differed.

@@ -718,6 +718,32 @@ DS41_PRIM void sincosf_exact_nostack(float x, float* sn_out, float* cs_out) {
     *cs_out = c_res;
 }
 
+// Inverse tail-64 RoPE (d = 448..511) of the FlashAttention epilogues: exact (sin, cos) of one of the 32 pairs.
+// Do not inline this at each of the 8 unrolled uses: that costs 1.4-3% of the kernel. The 4-warp kernels let
+// lane `pair` of the rotating warp compute it once and read the others with inv_rope_shfl. In the 8-warp
+// cqsp64 kernels both forms spill or slow the kernel down, so their launcher precomputes a table.
+DS41_PRIM float2 inv_rope_sincos(int pos, const float* freqs32, int pair) {
+    float sn, cs;
+    sincosf_exact_nostack(static_cast<float>(pos) * __ldg(freqs32 + pair), &sn, &cs);
+    return make_float2(sn, cs);
+}
+
+// All 32 lanes must call this.
+DS41_PRIM float2 inv_rope_shfl(float2 lane_sc, int pair) {
+    return make_float2(__shfl_sync(0xFFFFFFFFu, lane_sc.x, pair), __shfl_sync(0xFFFFFFFFu, lane_sc.y, pair));
+}
+
+// Rotates the BF16-rounded pairs (x0, x1) and (y0, y1) by minus the angle of `sc` = (sin, cos). The FMA order
+// is spelled out, because implicit contraction may differ between kernels. It is that of the forward RoPE.
+DS41_PRIM void inv_rope_pair(float2 sc, float& x0, float& x1, float& y0, float& y1) {
+    const float2 x = __bfloat1622float2(__floats2bfloat162_rn(x0, x1));
+    const float2 y = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
+    x0 = __fmaf_rn(sc.y, x.x,  __fmul_rn(sc.x, x.y));
+    x1 = __fmaf_rn(sc.y, x.y, -__fmul_rn(sc.x, x.x));
+    y0 = __fmaf_rn(sc.y, y.x,  __fmul_rn(sc.x, y.y));
+    y1 = __fmaf_rn(sc.y, y.y, -__fmul_rn(sc.x, y.x));
+}
+
 // ----------------------------------------------------------------------------
 // Blackwell sm_121a / Hopper sm_90+ PDL Primitives (compiled OUT when !USE_PDL)
 // ----------------------------------------------------------------------------
