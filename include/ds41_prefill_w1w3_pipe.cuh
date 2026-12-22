@@ -24,10 +24,10 @@
 //   early on the comm stream; it then runs right after the pass. W2 needs it
 //   no sooner.
 //
-//   DS41_PREFILL_W1W3_PIPE_SINGLE=1 (opt-in) also runs it on one ping-pong chunk
-//   of 7,168 to 16,384 rows. Mode 1 always reserves band 0 on the comm stream, and
-//   so do the coupled Mode 4 paths. There the caller makes the comm stream wait for
-//   the end of the pass, so no high-priority kernel is ever queued behind it.
+//   DS41_PREFILL_W1W3_PIPE_SINGLE=1 (opt-in) also runs it on one Mode 4 chunk
+//   of 12,288 to 16,384 rows. Coupled Mode 4 reserves band 0 on the comm stream
+//   right after W1/W3, so the caller makes the comm stream wait for the end of
+//   the pass and no high-priority kernel is ever queued behind it.
 //
 //   Arithmetic is P24D's: the same ascending K32 MMA chain per output, the
 //   same exact-1214 SwiGLU, UE8M0 amax and E4M3 pack, and the same output

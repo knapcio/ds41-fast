@@ -10,11 +10,11 @@
 //   bench_prefill_w1w3_fa_gpu [--routes FILE] [--reps N] [--skip-parity] [--skip-fa]
 //   bench_prefill_w1w3_fa_gpu --single [--routes FILE] [--reps N] [--skip-parity]
 //
-//   --single: DS41_PREFILL_W1W3_PIPE_SINGLE instead. The same kernel on one chunk of 7,168, 8,192,
-//   11,417, 15,463 and 16,384 rows, split into halves A and B as the runtime does, against the
-//   two-way P24D launch of 28_prefill_pingpong.cuh. Parity over the same routings, then paired
-//   times over 20 layers with the captured counts scaled to the chunk. GO needs 8 ms per chunk at
-//   15,463 rows and no size that is slower; else KILL (exit code 3).
+//   --single: DS41_PREFILL_W1W3_PIPE_SINGLE instead. The same kernel on one chunk of 12,288,
+//   14,336, 15,463 and 16,384 rows (plus odd tails 12,289 and 16,383 in parity), split into halves
+//   A and B as the runtime does, against the two-way P24D launch of 28_prefill_pingpong.cuh.
+//   Parity over the same routings, then paired times over 20 layers with the captured counts scaled
+//   to the chunk. GO needs 8 ms per chunk at 15,463 rows and no size that is slower; else KILL (exit code 3).
 //
 // The verdict uses the smallest saving over the texts, per 16K rows and 20 layers:
 //   GO at 10 ms or more, GAIN BELOW TARGET from 3 ms, else KILL.
@@ -405,6 +405,7 @@ double time_w1w3(World& W, const std::string& path, int reps) {
 
 // --------------------------------- single chunks -------------------------------
 
+constexpr int kSingleParityRows[] = {12288, 12289, 14336, 15463, 16383, 16384};
 constexpr int kSingleRows[] = {12288, 14336, 15463, 16384};   // silicon-verified crossover: P24D wins/flat <= 11417
 constexpr int kSingleGateRows = 15463;
 constexpr double kSingleTargetMs = 8.0;
@@ -423,7 +424,7 @@ int parity_single(World& W) {
     for (double raw : {0.0, 0.01}) {
         W.w1.synth(1, raw > 0 ? 0.5 : 0.18, raw);
         W.w3.synth(2, raw > 0 ? 0.5 : 0.18, raw);
-        for (int m : kSingleRows) {
+        for (int m : kSingleParityRows) {
             // The second weight set also gets a very uneven split.
             W.split_single(raw > 0 ? 128 : single_ma(m), m);
             cases += parity_routes(W, m, seed);
@@ -457,6 +458,7 @@ bool time_single(World& W, const std::string& path, int reps) {
     CHECK_CUDA(cudaEventCreate(&a));
     CHECK_CUDA(cudaEventCreate(&b));
     const auto routes = load_routes(path);
+    CHECK_TRUE(!routes.empty(), "routes file must not be empty");
     double gate = 1e9, worst = 1e9;
     for (int m : kSingleRows) {
         const int ma = single_ma(m);
