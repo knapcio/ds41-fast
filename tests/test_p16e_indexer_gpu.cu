@@ -23,8 +23,9 @@
 //     - Q8 kernels (all pages, and pruned with certificates kept across chunks) against the
 //       Q4 kernels and the radix indexer at 32K..256K: identical top-512 indices and counts.
 //     - Kept certificates equal a full rebuild byte for byte after appends, rewinds and resets.
-//     - Q8 -> Q4 -> Q8 on one workspace, as in the runtime (same slot, and two slots in turns):
-//       0 differing top-512 indices against DS41_PREFILL_INDEXER_Q8=0. Alone: argument `fallback`.
+//     - Q8 -> Q4 -> Q8 on one workspace, through the runtime's own launcher and certificate tracker (same
+//       slot, two slots in turns, and a chunk whose rows do not divide by four, so that only the last rank
+//       takes Q4): 0 differing top-512 indices against DS41_PREFILL_INDEXER_Q8=0. Alone: argument `fallback`.
 //     - ms/call old vs new. Exit code 1: a mismatch; 3: exact, but below the 1.40x speed gate.
 //
 // Build on GB10 (spark-02 / spark-01):
@@ -32,7 +33,8 @@
 //     -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1 \
 //     tests/test_p16e_indexer_gpu.cu src/gpu_direct_ring.cpp -lcuda -lpthread \
 //     -o build/test_p16e_indexer_gpu        (or: make build/test_p16e_indexer_gpu)
-// Run: build/test_p16e_indexer_gpu [1|2|4]   (make test-prefill-indexer-q8-gpu = part 4)
+// Run: build/test_p16e_indexer_gpu [1|2|4|fallback]
+//   make test-prefill-indexer-q8-gpu = part 4 (or q8), make test-prefill-indexer-fallback-gpu = fallback
 // ============================================================================
 
 #include "ds41_config.h"
@@ -1438,12 +1440,14 @@ void run_part4_edge_shapes(Q8Bench& B) {
 
 // Q8 -> Q4 -> Q8. Chunks with fewer than kPrefillIndexerQ8MinM rows per rank run the pruned Q4 kernel, which
 // writes its certificates to offset 0 of the workspace: the area where the Q8 path keeps those of source 0.
-// Both paths share one workspace here, as in launch_prefill_mxf4_full_indexer(); the reference is what
+// The launches under test are those of launch_prefill_mxf4_full_indexer(): prefill_indexer_takes_q8() picks
+// the kernel, and launch_prefill_indexer_mxf4_pruned_tracked() does the whole certificate bookkeeping. This
+// test has no reset of its own, so it fails when the runtime's is removed. The reference is what
 // DS41_PREFILL_INDEXER_Q8=0 launches, with every certificate rebuilt in a workspace of its own.
 struct FallbackScene {
     static constexpr int kSlots = 2, kSources = 3; // layers 2, 8 and 14
     static constexpr int kPages = 512;             // per slot and source: 64K tokens at ratio 2
-    static constexpr int kTp = 4, kRank = 1;
+    static constexpr int kTp = 4;
     static constexpr int kLayers[kSources] = {2, 8, 14};
 
     Q8Bench&         B;
@@ -1481,7 +1485,19 @@ struct FallbackScene {
         Q8Bench::write_key_rows(d_pool, h_pt.data() + static_cast<size_t>(slot * kNumKvSources + src) * kPages,
                                 keys[slot][src], k0, k1);
     }
-    Csa2PrefillCertWorkspace area(int src) const { // not an owner: never released
+    // Rows of `rank` in a chunk split into contiguous parts, as M_sp in 25_attention.cuh.
+    static int rank_rows(int rows, int rank) {
+        const int stride = (rows + kTp - 1) / kTp;
+        return std::max(0, std::min(stride, rows - rank * stride));
+    }
+    static int rank_first_row(int rows, int rank) { return rank * ((rows + kTp - 1) / kTp); }
+
+    Csa2PrefillCertWorkspace runtime_workspace() const { // max_pages is per KV source; never released
+        Csa2PrefillCertWorkspace w = shared;
+        w.max_pages = kPages;
+        return w;
+    }
+    Csa2PrefillCertWorkspace area(int src) const { // of one KV source; never released
         Csa2PrefillCertWorkspace w{};
         w.d_super_c = shared.d_super_c + src * (kPages / kSuperPagePages);
         w.d_r_lo    = shared.d_r_lo + src * kPages;
@@ -1494,31 +1510,30 @@ struct FallbackScene {
         return should_use_prefill_csa2_prune(-1, 2 * c_len, c_len, aligned, kPages);
     }
 
-    void launch_q4(int which, const Csa2PrefillCertWorkspace& ws, int M, int slot, int c_len, int src) {
-        if (prunes(c_len)) {
-            CHECK_CUDA(launch_prefill_indexer_mxf4_csa2_pruned(
-                B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, ws, B.d_topk[which], B.d_topk_n[which], B.d_cblk, B.d_ccnt,
-                M, slot, c_len, kLayers[src], src, 2, kPages, 0));
-        } else {
-            launch_prefill_indexer_mxf4_q4_256t(B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, B.d_topk[which],
-                                                B.d_topk_n[which], B.d_cblk, B.d_ccnt, M, kLayers[src], src, 2, kPages, 0);
-        }
+    void launch_q4_exhaustive(int which, int M, int src) {
+        launch_prefill_indexer_mxf4_q4_256t(B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, B.d_topk[which],
+                                            B.d_topk_n[which], B.d_cblk, B.d_ccnt, M, kLayers[src], src, 2, kPages, 0);
     }
-    // The launches of the runtime with DS41_PREFILL_INDEXER_Q8=1. `q4_resets` = false is v0.13.0.
-    void launch_default(int which, CertTracker& tr, bool q4_resets, int M, int slot, int c_len, int src) {
-        if (M < kPrefillIndexerQ8MinM) {
-            if (prunes(c_len) && q4_resets) tr.reset();
-            launch_q4(which, area(0), M, slot, c_len, src);
-        } else if (prunes(c_len)) {
-            const Csa2PrefillCertWorkspace ws = area(src);
-            CHECK_CUDA(launch_build_page_certs(d_pt, d_pool, ws, slot, src, kPages, c_len, tr.plan(slot, src, c_len), 0));
-            tr.commit(slot, src, c_len);
-            CHECK_CUDA(launch_prefill_indexer_mxf4_csa2_pruned_q8(
-                B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, ws, B.d_topk[which], B.d_topk_n[which], M, c_len, kLayers[src],
-                src, 2, kPages, 0));
-        } else {
+    // DS41_PREFILL_INDEXER_Q8=0
+    void launch_reference(int which, int M, int slot, int c_len, int src) {
+        if (!prunes(c_len)) return launch_q4_exhaustive(which, M, src);
+        CHECK_CUDA(launch_prefill_indexer_mxf4_csa2_pruned(
+            B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, ref, B.d_topk[which], B.d_topk_n[which], B.d_cblk, B.d_ccnt,
+            M, slot, c_len, kLayers[src], src, 2, kPages, 0));
+    }
+    // DS41_PREFILL_INDEXER_Q8=1. `v0130` hides the Q4 launches from the tracker, as v0.13.0 did.
+    void launch_default(int which, CertTracker& tr, bool v0130, int M, int slot, int c_len, int src) {
+        const bool q8 = prefill_indexer_takes_q8(true, M, slot, src);
+        if (prunes(c_len)) {
+            CertTracker not_told;
+            CHECK_CUDA(launch_prefill_indexer_mxf4_pruned_tracked(
+                B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, runtime_workspace(), (v0130 && !q8) ? not_told : tr, q8,
+                B.d_topk[which], B.d_topk_n[which], B.d_cblk, B.d_ccnt, M, slot, c_len, kLayers[src], src, 2, kPages, 0));
+        } else if (q8) {
             CHECK_CUDA(launch_prefill_indexer_mxf4_q8_512t(B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, B.d_topk[which],
                                                            B.d_topk_n[which], M, kLayers[src], src, 2, kPages, 0));
+        } else {
+            launch_q4_exhaustive(which, M, src);
         }
     }
 
@@ -1553,34 +1568,37 @@ struct FallbackScene {
     struct Chunk { int slot, rows; };
     struct Result { long compared = 0, diffs[kSources]{}, stale[kSources]{}; int q8 = 0, q4 = 0; };
 
-    // Runs the chunks in order. Slot 1 starts with `cached` positions, like a restored conversation.
-    Result run(const char* tag, const std::vector<Chunk>& chunks, int cached, bool q4_resets) {
+    // Runs one rank's launches of the chunks in order. Slot 1 starts with `cached` positions, like a restored
+    // conversation.
+    Result run(const char* tag, const std::vector<Chunk>& chunks, int cached, int rank, bool v0130) {
         CertTracker tr;
         Result r;
         int len[kSlots] = {0, cached};
         for (int src = 0; src < kSources; ++src) write(1, src, 0, cached / 2);
         uint32_t seed = 0xF00u;
         for (const Chunk& ch : chunks) {
-            const int before = len[ch.slot], after = before + ch.rows, M = ch.rows / kTp, c_len = after / 2;
+            const int before = len[ch.slot], after = before + ch.rows, c_len = after / 2;
+            const int M = rank_rows(ch.rows, rank), first = before + rank_first_row(ch.rows, rank);
+            const bool q8 = prefill_indexer_takes_q8(true, M, ch.slot, 0);
             CHECK(c_len <= kPages * 64 && M <= Q8Bench::kMaxM, "%s: the scene is too small", tag);
             const std::vector<int32_t> slots(static_cast<size_t>(M), ch.slot);
             CHECK_CUDA(cudaMemcpy(d_slot, slots.data(), slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
             std::vector<int32_t> pos(static_cast<size_t>(M));
-            for (int i = 0; i < M; ++i) pos[static_cast<size_t>(i)] = before + kTp * i + kRank;
+            for (int i = 0; i < M; ++i) pos[static_cast<size_t>(i)] = first + i;
             B.set_positions(pos);
             for (int src = 0; src < kSources; ++src) {
                 tr.note_write(ch.slot, src, before / 2);
                 write(ch.slot, src, before / 2, c_len);
                 B.gen_queries(M, KeyDist::kClusteredRope, false, ++seed);
                 B.clear(0, M);
-                launch_q4(0, ref, M, ch.slot, c_len, src);
+                launch_reference(0, M, ch.slot, c_len, src);
                 B.clear(1, M);
-                launch_default(1, tr, q4_resets, M, ch.slot, c_len, src);
+                launch_default(1, tr, v0130, M, ch.slot, c_len, src);
                 CHECK_CUDA(cudaDeviceSynchronize());
                 r.diffs[src] += count_diffs(M);
                 r.compared += static_cast<long>(M) * kIndexTopK;
-                if (M >= kPrefillIndexerQ8MinM && prunes(c_len)) r.stale[src] += certs_equal(c_len, src) ? 0 : 1;
-                ++(M >= kPrefillIndexerQ8MinM ? r.q8 : r.q4);
+                if (q8 && prunes(c_len)) r.stale[src] += certs_equal(c_len, src) ? 0 : 1;
+                ++(q8 ? r.q8 : r.q4);
             }
             len[ch.slot] = after;
         }
@@ -1590,25 +1608,34 @@ struct FallbackScene {
 
 void run_part4_q4_fallback(Q8Bench& B) {
     FallbackScene S(B);
-    struct Scenario { const char* tag; std::vector<FallbackScene::Chunk> chunks; int cached; };
+    // `q4_launches`: how many launches of this rank take Q4, over the three layers.
+    struct Scenario { const char* tag; std::vector<FallbackScene::Chunk> chunks; int cached, rank, q4_launches; };
+    // 1,537 rows are 385 on ranks 0 to 2 (Q8) and 382 on rank 3 (Q4).
+    const std::vector<FallbackScene::Chunk> uneven = {{0, 16384}, {0, 16384}, {0, 1537}, {0, 8192}, {0, 2047}};
     const Scenario scenarios[] = {
-        {"same slot", {{0, 16384}, {0, 16384}, {0, 16384}, {0, 1000}, {0, 8192}, {0, 2048}}, 0},
-        {"second slot in between", {{0, 16384}, {0, 16384}, {1, 1200}, {0, 16384}, {1, 8192}, {0, 700}, {1, 2048}}, 40000},
+        {"same slot", {{0, 16384}, {0, 16384}, {0, 16384}, {0, 1000}, {0, 8192}, {0, 2048}}, 0, 1, 3},
+        {"second slot in between", {{0, 16384}, {0, 16384}, {1, 1200}, {0, 16384}, {1, 8192}, {0, 700}, {1, 2048}}, 40000, 1, 6},
+        {"uneven chunk, rank 3", uneven, 0, 3, 3},
+        {"uneven chunk, rank 0", uneven, 0, 0, 0},
     };
     for (const Scenario& s : scenarios) {
-        const FallbackScene::Result r = S.run(s.tag, s.chunks, s.cached, true);
-        CHECK(r.q8 > 0 && r.q4 > 0, "%s: %d Q8 and %d Q4 launches", s.tag, r.q8, r.q4);
+        const FallbackScene::Result r = S.run(s.tag, s.chunks, s.cached, s.rank, false);
+        CHECK(r.q8 > 0 && r.q4 == s.q4_launches, "%s: %d Q8 and %d Q4 launches", s.tag, r.q8, r.q4);
         for (int src = 0; src < FallbackScene::kSources; ++src) {
             CHECK(r.diffs[src] == 0, "Q8 -> Q4 -> Q8, %s: %ld top-512 indices of layer %d differ", s.tag, r.diffs[src],
                   FallbackScene::kLayers[src]);
             CHECK(r.stale[src] == 0, "Q8 -> Q4 -> Q8, %s: layer %d used stale certificates", s.tag, FallbackScene::kLayers[src]);
         }
-        // Control: without the reset (v0.13.0) the same chunks must give wrong indices, in layer 2 only.
-        const FallbackScene::Result c = S.run(s.tag, s.chunks, s.cached, false);
+        if (s.q4_launches == 0) {
+            std::printf("  [PASS] Q8 only, %s: 0 of %ld top-512 indices differ (%d launches)\n", s.tag, r.compared, r.q8);
+            continue;
+        }
+        // Control: with v0.13.0's bookkeeping the same chunks must give wrong indices, in layer 2 only.
+        const FallbackScene::Result c = S.run(s.tag, s.chunks, s.cached, s.rank, true);
         CHECK(c.stale[0] > 0 && c.diffs[0] > 0, "%s: the control does not detect stale certificates", s.tag);
         CHECK(c.stale[1] == 0 && c.stale[2] == 0 && c.diffs[1] == 0 && c.diffs[2] == 0, "%s: unexpected control result", s.tag);
         std::printf("  [PASS] Q8 -> Q4 -> Q8, %s: 0 of %ld top-512 indices differ (%d Q8 + %d Q4 launches);"
-                    " control without the reset: %ld differ\n", s.tag, r.compared, r.q8, r.q4, c.diffs[0]);
+                    " control with v0.13.0's bookkeeping: %ld differ\n", s.tag, r.compared, r.q8, r.q4, c.diffs[0]);
     }
 }
 

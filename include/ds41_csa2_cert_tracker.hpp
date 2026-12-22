@@ -17,6 +17,9 @@
 //   reset()           the workspace or the whole pool is gone.
 // A call for another slot, or for a shorter context, is handled by plan() itself.
 //
+// begin_cert_launch() is the bookkeeping of one launch of the page-pruned indexer. The runtime and the
+// tests both go through it.
+//
 // Host state only, in stream order: call it where the matching GPU work is enqueued.
 // ============================================================================
 
@@ -91,5 +94,27 @@ private:
     static constexpr bool valid_source(int src) noexcept { return src >= 0 && src < kNumKvSources; }
     std::array<Entry, kNumKvSources> entries_{};
 };
+
+// Certificates of one launch: `build` is what to certify before the indexer runs, in the part of the
+// workspace that starts at page `first_page`.
+struct CertLaunch {
+    int            first_page = 0;
+    CertBuildRange build;
+};
+
+// The workspace has one area of `pages_per_source` pages per KV source. A Q8 launch uses the area of its
+// source and keeps the certificates for the next chunk. A Q4 launch certifies its whole context at the
+// start of the workspace, where the area of source 0 is, so nothing kept there may be trusted afterwards.
+// Call reset() if the build is not enqueued.
+inline CertLaunch begin_cert_launch(CertTracker& certs, bool q8, int slot, int src, int max_entries,
+                                    int pages_per_source) noexcept {
+    if (!q8) {
+        certs.reset();
+        return CertLaunch{0, CertTracker{}.plan(slot, src, max_entries)};
+    }
+    const CertLaunch l{src * pages_per_source, certs.plan(slot, src, max_entries)};
+    certs.commit(slot, src, max_entries);
+    return l;
+}
 
 } // namespace ds41::csa2_prune

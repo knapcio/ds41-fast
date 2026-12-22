@@ -9,7 +9,8 @@
 //      TopK-A2A, and 1-Call Packed TopK+TopK_n AllGather + Unperm!
 //   4. DS41_PREFILL_INDEXER_Q8: page certificates kept across prefill chunks
 //      (append, partial tail, rewind, reset, shared pages) equal a full rebuild,
-//      also when small chunks fall back to the Q4 path on the same workspace.
+//      also when small chunks, or the short last rank of an uneven chunk, fall
+//      back to the Q4 path on the same workspace.
 // ============================================================================
 
 #include "ds41_config.h"
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -385,12 +387,11 @@ struct SlotKeys {
     }
 };
 
-// The certificate workspace of DS41_PREFILL_INDEXER_Q8=1 and the way launch_prefill_mxf4_full_indexer()
-// uses it: one area per KV source for the Q8 launches, while a Q4 launch writes a full set to offset 0,
-// which is the area of source 0, for whichever slot and source it runs.
+// The certificate workspace of DS41_PREFILL_INDEXER_Q8=1. The bookkeeping is begin_cert_launch(), as in the
+// runtime; only the certificates are a model.
 struct SharedCertWorkspace {
     int  pages; // per source
-    bool q4_resets = true; // false: v0.13.0
+    bool v0130 = false; // hide the Q4 launches from the tracker, as v0.13.0 did
     std::vector<PageKeys> ws;
     ds41::csa2_prune::CertTracker tracker;
 
@@ -408,26 +409,24 @@ struct SharedCertWorkspace {
         s.len += rows;
     }
 
-    struct Q8Call {
+    struct Call {
         ds41::csa2_prune::CertBuildRange built;
         int stale = 0; // pages the pruned kernel would judge by a wrong certificate
     };
-    Q8Call run_q8(const SlotKeys& s, int slot, int src, int entries) {
-        Q8Call c;
-        c.built = tracker.plan(slot, src, entries);
-        CHECK(c.built.first_page >= 0 && c.built.pages() >= 0 && c.built.end_page % 64 == 0 &&
-              c.built.end_page <= pages, "bad range");
-        PageKeys* area = ws.data() + src * pages;
-        for (int pg = c.built.first_page; pg < c.built.end_page; ++pg) area[pg] = s.cert(src, pg, entries);
-        tracker.commit(slot, src, entries);
-        for (int pg = 0; pg < c.built.end_page; ++pg) c.stale += (area[pg] != s.cert(src, pg, entries)) ? 1 : 0;
+    Call run(bool q8, const SlotKeys& s, int slot, int src, int entries) {
+        ds41::csa2_prune::CertTracker not_told;
+        const ds41::csa2_prune::CertLaunch l = ds41::csa2_prune::begin_cert_launch(
+            (v0130 && !q8) ? not_told : tracker, q8, slot, src, entries, pages);
+        CHECK(l.build.first_page >= 0 && l.build.pages() >= 0 && l.build.end_page % 64 == 0 &&
+              l.build.end_page <= pages, "bad range");
+        CHECK(l.first_page == (q8 ? src * pages : 0), "source %d uses page %d", src, l.first_page);
+        CHECK(q8 || l.build.first_page == 0, "a Q4 launch must certify its whole context");
+        Call c;
+        c.built = l.build;
+        PageKeys* area = ws.data() + l.first_page;
+        for (int pg = l.build.first_page; pg < l.build.end_page; ++pg) area[pg] = s.cert(src, pg, entries);
+        for (int pg = 0; pg < l.build.end_page; ++pg) c.stale += (area[pg] != s.cert(src, pg, entries)) ? 1 : 0;
         return c;
-    }
-    void run_q4(const SlotKeys& s, int src, int entries) {
-        if (q4_resets) tracker.reset();
-        const int end = ds41::csa2_prune::CertTracker{}.plan(0, src, entries).end_page;
-        CHECK(end <= pages, "a Q4 launch must stay inside one area");
-        for (int pg = 0; pg < end; ++pg) ws[static_cast<size_t>(pg)] = s.cert(src, pg, entries);
     }
 };
 
@@ -458,13 +457,12 @@ void test_cert_tracker_random_histories() {
                 if (pick(4) == 0) continue;
                 // Sometimes the first micro-batch of a chunk asks for fewer keys.
                 const int entries = (s.len - (pick(3) == 0 ? pick(n) : 0)) / ds41::kKvCompressRatios[src];
+                const SharedCertWorkspace::Call c = w.run(!q4, s, sl, src, entries);
+                CHECK(c.stale == 0, "%d stale certificates: step=%d slot=%d src=%d entries=%d", c.stale, step, sl, src, entries);
                 if (q4) {
-                    w.run_q4(s, src, entries);
                     ++q4_calls;
                     continue;
                 }
-                const SharedCertWorkspace::Q8Call c = w.run_q8(s, sl, src, entries);
-                CHECK(c.stale == 0, "%d stale certificates: step=%d slot=%d src=%d entries=%d", c.stale, step, sl, src, entries);
                 built += c.built.pages();
                 full += c.built.end_page;
                 ++calls;
@@ -491,34 +489,68 @@ void test_cert_tracker_random_histories() {
                 calls, q4_calls, 100.0 * static_cast<double>(built) / static_cast<double>(full));
 }
 
-// Q8 -> Q4 -> Q8. A chunk of 640 to 1,535 rows gives each of four ranks fewer rows than the Q8 kernels
-// take, so layers 2, 8 and 14 run the Q4 kernels, and the last of them leaves its certificates in the area
-// of source 0. The next large chunk must rebuild every source.
+constexpr int kTp = 4;
+
+// Rows of `rank` in a chunk split into contiguous parts, as M_sp in 25_attention.cuh.
+int rank_rows(int rows, int rank) {
+    const int stride = (rows + kTp - 1) / kTp;
+    return std::max(0, std::min(stride, rows - rank * stride));
+}
+
+// The kernel follows the rows of the rank. Around the limit the last rank can take Q4 alone.
+void test_q8_choice_per_rank() {
+    using ds41::csa2_prune::prefill_indexer_takes_q8;
+    static_assert(ds41::csa2_prune::kPrefillIndexerQ8MinM == 384, "update the table below and docs/tuning.md");
+    struct Split { int rows, first_ranks, last_rank; };
+    const Split splits[] = {{1532, 383, 383}, {1533, 384, 381}, {1535, 384, 383}, {1536, 384, 384},
+                            {1537, 385, 382}, {1538, 385, 383}, {1539, 385, 384}, {1540, 385, 385}};
+    for (const Split& sp : splits) {
+        for (int rank = 0; rank < kTp; ++rank) {
+            const int m = rank_rows(sp.rows, rank), want = (rank < kTp - 1) ? sp.first_ranks : sp.last_rank;
+            CHECK(m == want, "%d rows: rank %d gets %d, expected %d", sp.rows, rank, m, want);
+            CHECK(prefill_indexer_takes_q8(true, m, 0, 0) == (want >= 384), "%d rows, rank %d", sp.rows, rank);
+        }
+    }
+    CHECK(!prefill_indexer_takes_q8(false, 4096, 0, 0), "DS41_PREFILL_INDEXER_Q8=0 must keep Q4");
+    CHECK(!prefill_indexer_takes_q8(true, 4096, -1, 0) && !prefill_indexer_takes_q8(true, 4096, 0, -1),
+          "rows of several slots, or a layer without a KV source, must keep Q4");
+    std::printf("  [PASS] Q8 or Q4 is chosen per rank: 1533-1535, 1537 and 1538 rows send only the last rank to Q4\n");
+}
+
+// Q8 -> Q4 -> Q8. On a rank with fewer rows than the Q8 kernels take, layers 2, 8 and 14 run the Q4 kernels,
+// and the last of them leaves its certificates in the area of source 0. The next large chunk must rebuild
+// every source on that rank, and only there.
 void test_q4_fallback_drops_kept_certs() {
-    constexpr int kTp = 4, kQ8MinRows = 384; // rows per rank from which the runtime takes the Q8 kernels
-    constexpr int kSources = 3;              // layers 2, 8 and 14
+    constexpr int kSources = 3; // layers 2, 8 and 14
     constexpr int kMaxLen = 65536, kPages = kMaxLen / 2 / 64;
     struct Chunk { int slot, rows; };
     struct Scenario {
         const char* tag;
         std::vector<Chunk> chunks; // the last one is checked
         int cached;                // positions slot 1 starts with (a restored conversation)
-        int v0130_stale;           // wrong certificates of source 0 in the last chunk of v0.13.0
+        int q4_ranks;              // bit r: rank r takes Q4 at least once
+        int v0130_stale;           // on those ranks: wrong certificates of source 0 in the last chunk of v0.13.0
     };
     const Scenario scenarios[] = {
-        {"same slot", {{0, 16384}, {0, 16384}, {0, 16384}, {0, 1000}, {0, 8192}}, 0, 384},
-        {"second slot in between", {{0, 16384}, {0, 16384}, {1, 1200}, {0, 16384}}, 40000, 256},
-        {"two Q4 chunks of both slots", {{0, 16384}, {0, 16384}, {1, 700}, {0, 1535}, {0, 1536}}, 40000, 256},
+        {"same slot", {{0, 16384}, {0, 16384}, {0, 16384}, {0, 1000}, {0, 8192}}, 0, 15, 384},
+        {"second slot in between", {{0, 16384}, {0, 16384}, {1, 1200}, {0, 16384}}, 40000, 15, 256},
+        {"two Q4 chunks of both slots", {{0, 16384}, {0, 16384}, {1, 700}, {0, 1532}, {0, 1536}}, 40000, 15, 256},
+        {"uneven chunk of 1537 rows", {{0, 16384}, {0, 16384}, {0, 1537}, {0, 8192}}, 0, 8, 256},
+        {"uneven chunk of 1533 rows", {{0, 16384}, {0, 16384}, {1, 1533}, {0, 8192}}, 40000, 8, 256},
+        {"uneven chunk of 1539 rows", {{0, 16384}, {0, 16384}, {0, 1539}, {0, 8192}}, 0, 0, 0},
     };
     for (const Scenario& sc : scenarios) {
-        for (const bool fixed : {true, false}) {
+        for (int run = 0; run < 2 * kTp; ++run) {
+            const int rank = run % kTp;
+            const bool fixed = run < kTp, falls_back = ((sc.q4_ranks >> rank) & 1) != 0;
             std::vector<SlotKeys> slots(2, SlotKeys(kMaxLen));
-            SharedCertWorkspace w(kPages);
-            w.q4_resets = fixed;
+            SharedCertWorkspace w(kPages); // every rank has its own
+            w.v0130 = !fixed;
             uint32_t version = 0;
             if (sc.cached > 0) w.append(slots[1], 1, sc.cached, version);
             std::array<int, kSources> stale{};
-            bool kept = false; // certificates of this chunk's slot are in the workspace
+            int kept_slot = -1; // whose certificates are in the workspace
+            bool took_q4 = false;
             for (const Chunk& ch : sc.chunks) {
                 SlotKeys& s = slots[static_cast<size_t>(ch.slot)];
                 const int before = s.len / 2;
@@ -527,71 +559,69 @@ void test_q4_fallback_drops_kept_certs() {
                 if (!ds41::csa2_prune::should_use_prefill_csa2_prune(-1, s.len, entries, (entries + 4095) / 4096 * 64, kPages)) {
                     continue; // short contexts are scanned in full, without certificates
                 }
-                const bool q8 = ch.rows / kTp >= kQ8MinRows;
+                const bool q8 = ds41::csa2_prune::prefill_indexer_takes_q8(true, rank_rows(ch.rows, rank), ch.slot, 0);
                 for (int src = 0; src < kSources; ++src) {
                     CHECK(ds41::kKvCompressRatios[src] == 2, "source %d", src);
-                    if (!q8) {
-                        w.run_q4(s, src, entries);
-                        if (fixed) {
-                            for (int slot = 0; slot < 2; ++slot)
-                                for (int k = 0; k < ds41::kNumKvSources; ++k)
-                                    CHECK(w.tracker.valid_pages(slot, k) == 0, "%s: slot %d source %d is still trusted",
-                                          sc.tag, slot, k);
-                        }
-                        continue;
-                    }
-                    const SharedCertWorkspace::Q8Call c = w.run_q8(s, ch.slot, src, entries);
-                    stale[static_cast<size_t>(src)] = c.stale;
+                    const SharedCertWorkspace::Call c = w.run(q8, s, ch.slot, src, entries);
+                    if (q8) stale[static_cast<size_t>(src)] = c.stale;
                     if (!fixed) continue;
-                    CHECK(c.stale == 0, "%s: %d stale certificates in source %d at key %d", sc.tag, c.stale, src, entries);
-                    CHECK(c.built.first_page == (kept ? before / 64 : 0), "%s: source %d was built from page %d",
-                          sc.tag, src, c.built.first_page);
+                    CHECK(c.stale == 0, "%s, rank %d: %d stale certificates in source %d at key %d", sc.tag, rank, c.stale,
+                          src, entries);
+                    CHECK(c.built.first_page == ((q8 && kept_slot == ch.slot) ? before / 64 : 0),
+                          "%s, rank %d: source %d was built from page %d", sc.tag, rank, src, c.built.first_page);
+                    if (q8) continue;
+                    for (int slot = 0; slot < 2; ++slot)
+                        for (int k = 0; k < ds41::kNumKvSources; ++k)
+                            CHECK(w.tracker.valid_pages(slot, k) == 0, "%s, rank %d: slot %d source %d is still trusted",
+                                  sc.tag, rank, slot, k);
                 }
-                kept = q8;
+                kept_slot = q8 ? ch.slot : -1;
+                took_q4 = took_q4 || !q8;
             }
+            CHECK(took_q4 == falls_back, "%s: rank %d %s Q4", sc.tag, rank, took_q4 ? "took" : "did not take");
             if (!fixed) {
-                CHECK(stale[0] == sc.v0130_stale && stale[1] == 0 && stale[2] == 0,
-                      "%s: the control found %d/%d/%d stale certificates", sc.tag, stale[0], stale[1], stale[2]);
+                CHECK(stale[0] == (falls_back ? sc.v0130_stale : 0) && stale[1] == 0 && stale[2] == 0,
+                      "%s, rank %d: the control found %d/%d/%d stale certificates", sc.tag, rank, stale[0], stale[1], stale[2]);
+                continue;
             }
             // The rebuild is complete: another large chunk builds its own pages only.
-            if (fixed) {
-                SlotKeys& s = slots[0];
-                const int before = s.len / 2;
-                w.append(s, 0, 2048, version);
-                for (int src = 0; src < kSources; ++src) {
-                    const SharedCertWorkspace::Q8Call c = w.run_q8(s, 0, src, s.len / 2);
-                    CHECK(c.stale == 0 && c.built.first_page == before / 64, "%s: the chunk after the rebuild", sc.tag);
-                }
+            SlotKeys& s = slots[0];
+            const int before = s.len / 2;
+            w.append(s, 0, 2048, version);
+            for (int src = 0; src < kSources; ++src) {
+                const SharedCertWorkspace::Call c = w.run(true, s, 0, src, s.len / 2);
+                CHECK(c.stale == 0 && c.built.first_page == before / 64, "%s, rank %d: the chunk after the rebuild", sc.tag, rank);
             }
         }
-        std::printf("  [PASS] Q8 -> Q4 -> Q8, %s: everything rebuilt, no stale certificate (%d without the reset)\n",
-                    sc.tag, sc.v0130_stale);
+        std::printf("  [PASS] Q8 and Q4 launches, %s: no stale certificate on any rank (v0.13.0: %d)\n", sc.tag, sc.v0130_stale);
     }
 }
 
-// The model above is only as good as the runtime it copies: the launch of the pruned Q4 kernel, which has
-// no host build, must drop the kept certificates first.
-void test_runtime_resets_certs_before_q4_launch() {
-    const std::string self = __FILE__;
-    const size_t slash = self.find_last_of('/');
-    const std::string path = (slash == std::string::npos ? std::string(".") : self.substr(0, slash)) +
-                             "/../src/runtime/23_cqsp_comm.cuh";
-    std::ifstream in(path);
-    CHECK(in.good(), "cannot read %s", path.c_str());
-    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const std::string launch = "csa2_prune::launch_prefill_indexer_mxf4_csa2_pruned(";
-    const std::string branch = "if (use_csa2_prune) {";
-    const std::string reset  = "\n        if (prefill_indexer_q8_) kv_pool_.csa2_certs().reset();\n";
-    int launches = 0;
-    for (size_t at = text.find(launch); at != std::string::npos; at = text.find(launch, at + 1)) {
-        const size_t open = text.rfind(branch, at);
-        CHECK(open != std::string::npos, "the pruned Q4 launch has moved: update this check");
-        const size_t r = text.find(reset, open);
-        CHECK(r != std::string::npos && r < at, "a pruned Q4 launch keeps the certificates it overwrites");
-        ++launches;
+// The tests share the runtime's bookkeeping only as long as the runtime has no launch of its own: every
+// pruned launch and certificate build must go through launch_prefill_indexer_mxf4_pruned_tracked().
+void test_runtime_uses_the_tracked_launcher() {
+    namespace fs = std::filesystem;
+    const fs::path src = fs::path(__FILE__).parent_path() / ".." / "src";
+    const std::string tracked = "launch_prefill_indexer_mxf4_pruned_tracked(";
+    int files = 0, launches = 0;
+    for (const fs::directory_entry& f : fs::recursive_directory_iterator(src)) {
+        if (!f.is_regular_file()) continue;
+        std::ifstream in(f.path());
+        const std::string name = f.path().filename().string();
+        CHECK(in.good(), "cannot read %s", name.c_str());
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        for (const char* direct : {"launch_prefill_indexer_mxf4_csa2_pruned", "launch_build_page_certs", "begin_cert_launch"}) {
+            CHECK(text.find(direct) == std::string::npos, "%s calls %s directly", name.c_str(), direct);
+        }
+        for (size_t at = text.find(tracked); at != std::string::npos; at = text.find(tracked, at + 1)) {
+            const std::string call = text.substr(at, text.find(';', at) - at);
+            CHECK(call.find("kv_pool_.csa2_certs()") != std::string::npos, "%s does not pass the pool's tracker", name.c_str());
+            ++launches;
+        }
+        ++files;
     }
-    CHECK(launches == 1, "%d pruned Q4 launches in %s, expected 1", launches, path.c_str());
-    std::printf("  [PASS] the runtime drops the kept certificates before the pruned Q4 launch\n");
+    CHECK(files > 10 && launches == 1, "%d tracked launches in %d files, expected 1", launches, files);
+    std::printf("  [PASS] the runtime launches the pruned indexer only through the tested bookkeeping\n");
 }
 
 // Real certificates: chunked growth with partial tails against a full rebuild, bit for bit.
@@ -656,8 +686,9 @@ int main() {
     test_fused_ring_a2a_and_packed_ag_bijection();
     test_cert_tracker_rules();
     test_cert_tracker_random_histories();
+    test_q8_choice_per_rank();
     test_q4_fallback_drops_kept_certs();
-    test_runtime_resets_certs_before_q4_launch();
+    test_runtime_uses_the_tracked_launcher();
     test_incremental_certs_match_full_rebuild();
     std::printf("ALL PASS 16E HOST TESTS PASSED!\n");
     return 0;

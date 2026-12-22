@@ -6109,6 +6109,7 @@ __global__ __launch_bounds__(256, 2) void lctx_csa2_indexer_prefill_mxf4_q4_256t
         const bool has_nxt = (pg_i + 1 < rank_pg1);
         if (has_nxt) issue_k64(pg_i + 1, nxt);
 
+        bool want_flush = false; // this thread's append left its query without room for another page
         const int base = pg_i << 6;
         if (my_active && base < my_c_len) {
             const uint4*    sv = smK_val + cur * 256;
@@ -6128,7 +6129,10 @@ __global__ __launch_bounds__(256, 2) void lctx_csa2_indexer_prefill_mxf4_q4_256t
                     const uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
                     const int cnt_w = __popc(mask);
                     int base_w = 0;
-                    if (lane == 0 && cnt_w > 0) base_w = atomicAdd(&sm_n_cand[my_q], cnt_w);
+                    if (lane == 0 && cnt_w > 0) {
+                        base_w = atomicAdd(&sm_n_cand[my_q], cnt_w);
+                        want_flush |= (base_w + cnt_w >= kIndexTopK - 64);
+                    }
                     base_w = __shfl_sync(0xFFFFFFFFu, base_w, 0);
                     if (pass) {
                         const int pc = base_w + __popc(mask & lmask);
@@ -6143,9 +6147,10 @@ __global__ __launch_bounds__(256, 2) void lctx_csa2_indexer_prefill_mxf4_q4_256t
 
         if (has_nxt) lctx_cp_async_wait0();
         // Only ~6 flushes across ALL 65,536 keys!
-        // A reducing barrier: a plain read after the barrier could already see the next page's candidates,
-        // and the warps would then disagree on the flush. The last warp to append sees the full count here.
-        if (__syncthreads_or(sm_n_cand[my_q] >= kIndexTopK - 64) != 0) {
+        // The last append to a query knows its final count from the atomic, so the flush is decided without
+        // reading the counters. They may be read only behind this barrier: before it the query's other warp
+        // can still add to them. Until the flush is over no warp appends again.
+        if (__syncthreads_or(want_flush) != 0) {
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 if (sm_n_cand[q] < kIndexTopK - 64) continue;
@@ -6239,8 +6244,6 @@ inline constexpr int kLctxQ8CandCap    = 512;
 inline constexpr size_t kLctxQ8SmemBytes = 82944u;
 static_assert(kLctxQ8SmemBytes == kLctxQ8PageBufs * sizeof(PackedIndexPage) +
               2u * kLctxQ8Queries * (kIndexTopK + kLctxQ8CandCap) * sizeof(float));
-// One Q8 CTA fills an SM. Below 48 SMs x 8 queries the Q4 kernel spreads over more SMs.
-inline constexpr int kPrefillIndexerQ8MinM = 384;
 
 // Starts the copy of one page into buffer `buf`; 256 threads, t256 = 0..255. Rows from `live_rows`
 // on, and every row of a missing page, read as zero. Same swizzled layout as the Q4 kernel.
@@ -6378,13 +6381,15 @@ __device__ __forceinline__ void lctx_q8_finalize(
 }
 
 // Scores the 32 keys of one page that belong to this warp and appends those that beat the query's
-// current 512th best key. `flush` is raised when a query has less than one step of room left.
+// current 512th best key. Returns true in the thread whose append left the query with less than one
+// step of room. The count comes from the atomic, so nothing shared is read before the next barrier.
 template <int CND_CAP>
-__device__ __forceinline__ void lctx_q8_score_page(
+__device__ __forceinline__ bool lctx_q8_score_page(
     const LctxMxf4QueryRegs& qr, const uint4* sv, const uint32_t* ss,
     int base, int c_len, int nw, int lane, float tv, int32_t ti,
-    float* cnd_v, int32_t* cnd_i, int32_t* n_cand, int32_t* flush
+    float* cnd_v, int32_t* cnd_i, int32_t* n_cand
 ) {
+    bool want_flush = false;
     const int  g = lane >> 2;
     const int  t = lane & 3;
     const bool is_even_g = ((g & 1) == 0);
@@ -6401,7 +6406,7 @@ __device__ __forceinline__ void lctx_q8_score_page(
             int at = 0;
             if (lane == 0 && cnt > 0) {
                 at = atomicAdd(n_cand, cnt);
-                if (at + cnt > CND_CAP - kLctxQ8StepKeys) *flush = 1;
+                want_flush |= (at + cnt > CND_CAP - kLctxQ8StepKeys);
             }
             at = __shfl_sync(0xFFFFFFFFu, at, 0) + __popc(mask & ((1u << lane) - 1u));
             if (pass && at < CND_CAP) {
@@ -6410,6 +6415,7 @@ __device__ __forceinline__ void lctx_q8_score_page(
             }
         }
     }
+    return want_flush;
 }
 
 // All rows of the launch must be in one slot, as for the Q4 kernel.
@@ -6437,12 +6443,10 @@ __global__ __launch_bounds__(512, 1) void lctx_csa2_indexer_prefill_mxf4_q8_512t
 
     __shared__ int32_t sm_c_len[kLctxQ8Queries];
     __shared__ int32_t sm_n_cand[kLctxQ8Queries];
-    __shared__ int32_t sm_flush;
     if (tid < kLctxQ8Queries) {
         sm_c_len[tid]  = (m0 + tid < M) ? ((positions[m0 + tid] + 1) / ratio) : 0;
         sm_n_cand[tid] = 0;
     }
-    if (tid == 0) sm_flush = 0;
     __syncthreads();
 
     int max_c_len = 0;
@@ -6518,28 +6522,27 @@ __global__ __launch_bounds__(512, 1) void lctx_csa2_indexer_prefill_mxf4_q8_512t
                 fut_b = next_page();
                 phys_fut = phys_of(fut_a, fut_b);
             }
+            bool want_flush = false;
             if (my_active) {
                 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int pg = h ? cur_b : cur_a;
                     if (pg >= 0 && (pg << 6) < my_c_len) {
-                        lctx_q8_score_page<kLctxQ8CandCap>(
+                        want_flush |= lctx_q8_score_page<kLctxQ8CandCap>(
                             qr, smK_val + (stage * 2 + h) * 256, smK_sc + (stage * 2 + h) * 64,
                             pg << 6, my_c_len, nw, lane, my_tv, my_ti,
-                            cnd_v, cnd_i, &sm_n_cand[my_q], &sm_flush);
+                            cnd_v, cnd_i, &sm_n_cand[my_q]);
                     }
                 }
             }
             if (has_nxt) lctx_cp_async_wait0();
-            // A reducing barrier: a plain read after the barrier could already see the next step's flag.
-            if (__syncthreads_or(sm_flush != 0 || !has_nxt) != 0) {
+            if (__syncthreads_or(want_flush || !has_nxt) != 0) {
                 // Every query merges what it has: the others would only wait for the full one.
                 const int nc = sm_n_cand[my_q];
                 lctx_q8_merge_top512<kLctxQ8CandCap>(top_v, top_i, cnd_v, cnd_i, nc, t64, my_active && nc > 0);
                 my_tv = top_v[kIndexTopK - 1];
                 my_ti = top_i[kIndexTopK - 1];
                 if (t64 == 0) sm_n_cand[my_q] = 0;
-                if (tid == 0) sm_flush = 0;
                 __syncthreads();
             }
             if (!has_nxt) break;
