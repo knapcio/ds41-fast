@@ -791,6 +791,14 @@ void test_switched_cabling() {
     std::printf("[PASS] test_switched_cabling\n");
 }
 
+// The `par` argument of the host collectives: on the calling thread, or split like the engine's pool does.
+constexpr auto kSerial = [](size_t n, auto&& body) { body(size_t(0), n); };
+constexpr auto kThreaded = [](size_t n, auto&& body) {
+    std::array<std::thread, 4> t;
+    for (size_t k = 0; k < t.size(); ++k) t[k] = std::thread([&body, n, k] { body(n * k / 4, n * (k + 1) / 4); });
+    for (auto& x : t) x.join();
+};
+
 void test_mesh_collectives() {
     struct Cand {
         double score;
@@ -804,22 +812,39 @@ void test_mesh_collectives() {
         Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
         uint32_t seq = 100;
         for (size_t n : {size_t(1), size_t(1024), size_t(1025), size_t(5120 * 3)}) { // 1 to 15 chunks
-            std::vector<float> buf(n);
-            for (size_t i = 0; i < n; ++i) buf[i] = value(n, r, i);
-            CHECK(ring3_host_allreduce_f32(r, next, prev, buf.data(), n, seq), "allreduce");
-            for (size_t i = 0; i < n; ++i) CHECK(bits(buf[i]) == bits(ref_sum(n, i)), "rank %d i %zu", r, i);
-            seq += 64;
+            for (bool mt : {false, true}) {
+                std::vector<float> buf(n);
+                for (size_t i = 0; i < n; ++i) buf[i] = value(n, r, i);
+                // The engine measures the wire through this argument, so every chunk must go through it once.
+                size_t chunks = 0, wire = 0;
+                const auto counted = [&](auto& a, auto& b, size_t bytes, uint32_t s) {
+                    CHECK(&a == &next && &b == &prev && s == seq + chunks, "exchange arguments");
+                    ++chunks;
+                    wire += bytes;
+                    return Ring3Exchange{}(a, b, bytes, s);
+                };
+                CHECK(mt ? ring3_host_allreduce_f32(r, next, prev, buf.data(), n, seq, kThreaded, counted)
+                         : ring3_host_allreduce_f32(r, next, prev, buf.data(), n, seq, kSerial, counted), "allreduce");
+                for (size_t i = 0; i < n; ++i) CHECK(bits(buf[i]) == bits(ref_sum(n, i)), "rank %d i %zu", r, i);
+                CHECK(wire == n * sizeof(float) && chunks == (wire + kCap - 1) / kCap, "%zu chunks, %zu bytes", chunks, wire);
+                seq += 64;
+            }
         }
         uint64_t all[3] = {0, 0, 0};
         all[r] = 0xA0u + uint64_t(r);
-        CHECK(ring3_host_allgather(r, next, prev, &all[r], all, sizeof(uint64_t), seq++), "allgather in place");
+        int exchanges = 0;
+        const auto counted = [&](auto& a, auto& b, size_t bytes, uint32_t s) {
+            ++exchanges;
+            return Ring3Exchange{}(a, b, bytes, s);
+        };
+        CHECK(ring3_host_allgather(r, next, prev, &all[r], all, sizeof(uint64_t), seq++, counted), "allgather in place");
         for (int p = 0; p < 3; ++p) CHECK(all[p] == 0xA0u + uint64_t(p), "allgather rank %d from %d", r, p);
 
         Cand c[4] = {{double(r), 10 + r, 0},       // rank 2 wins
                      {double(-r), 20 + r, 0},      // rank 0 wins
                      {1.0, 32 - r, 0},             // tie: lowest token id, held by rank 2
                      {r == 1 ? 5.0 : 4.0, r, 0}};  // rank 1 wins
-        CHECK(ring3_host_argmax(next, prev, c, 4, seq++), "argmax");
+        CHECK(ring3_host_argmax(next, prev, c, 4, seq++, counted) && exchanges == 2, "argmax");
         CHECK(c[0].token_id == 12 && c[1].token_id == 20 && c[2].token_id == 30 && c[3].token_id == 1, "argmax rank %d",
               r);
         std::vector<uint8_t> big(kCap + 1), out(3 * (kCap + 1));
@@ -835,7 +860,7 @@ void test_mesh_collectives() {
         }
         Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
         float x = 1.0f;
-        CHECK(!ring3_host_allreduce_f32(r, next, prev, &x, 1, 9000), "peer loss reported as success");
+        CHECK(!ring3_host_allreduce_f32(r, next, prev, &x, 1, 9000, kSerial), "peer loss reported as success");
     });
     std::printf("[PASS] test_mesh_collectives\n");
 }
@@ -849,12 +874,6 @@ void test_engram_gather() {
         constexpr uint16_t kSpecial[] = {0x8000u, 0x7F80u, 0xFF80u, 0x7FC1u, 0x0001u, 0x0000u};
         return i % 11 < 6 ? kSpecial[i % 11] : static_cast<uint16_t>(mix(77, 0, i));
     };
-    const auto serial = [](size_t n, auto&& body) { body(size_t(0), n); };
-    const auto threaded = [](size_t n, auto&& body) {
-        std::array<std::thread, 4> t;
-        for (size_t k = 0; k < t.size(); ++k) t[k] = std::thread([&body, n, k] { body(n * k / 4, n * (k + 1) / 4); });
-        for (auto& x : t) x.join();
-    };
     on_ranks([&](int r) {
         Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
         uint32_t seq = 500;
@@ -867,8 +886,8 @@ void test_engram_gather() {
                         if (int(i / kDim % kHeads % 3) == r) buf[i] = cell(i);
                     }
                     const uint32_t seq0 = seq;
-                    const bool ok = mt ? ring3_host_gather_disjoint_u16(r, next, prev, buf.data(), n, max_chunk, seq, threaded)
-                                       : ring3_host_gather_disjoint_u16(r, next, prev, buf.data(), n, max_chunk, seq, serial);
+                    const bool ok = mt ? ring3_host_gather_disjoint_u16(r, next, prev, buf.data(), n, max_chunk, seq, kThreaded)
+                                       : ring3_host_gather_disjoint_u16(r, next, prev, buf.data(), n, max_chunk, seq, kSerial);
                     CHECK(ok, "gather rank %d tokens %zu", r, tokens);
                     const size_t per_chunk = std::min(max_chunk, kCap) / 2;
                     CHECK(seq - seq0 == (n + per_chunk - 1) / per_chunk, "one sequence number per chunk");
@@ -878,8 +897,8 @@ void test_engram_gather() {
         }
         uint16_t one = 1;
         const uint32_t before = seq;
-        CHECK(ring3_host_gather_disjoint_u16(r, next, prev, &one, 0, kCap, seq, serial) && seq == before, "empty gather");
-        CHECK(!ring3_host_gather_disjoint_u16(r, next, prev, &one, 1, 1, seq, serial) && seq == before, "no room for a value");
+        CHECK(ring3_host_gather_disjoint_u16(r, next, prev, &one, 0, kCap, seq, kSerial) && seq == before, "empty gather");
+        CHECK(!ring3_host_gather_disjoint_u16(r, next, prev, &one, 1, 1, seq, kSerial) && seq == before, "no room for a value");
     });
 
     on_ranks([&](int r) { // a dead peer fails the gather
@@ -891,7 +910,7 @@ void test_engram_gather() {
         Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
         std::vector<uint16_t> buf(kCap, 1u);
         uint32_t seq = 9500;
-        CHECK(!ring3_host_gather_disjoint_u16(r, next, prev, buf.data(), buf.size(), kCap, seq, serial),
+        CHECK(!ring3_host_gather_disjoint_u16(r, next, prev, buf.data(), buf.size(), kCap, seq, kSerial),
               "peer loss reported as success");
     });
     std::printf("[PASS] test_engram_gather\n");

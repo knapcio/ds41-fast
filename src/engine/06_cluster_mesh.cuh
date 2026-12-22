@@ -1405,6 +1405,24 @@ public:
         return hooks;
     }
 
+    // world_size 3: the links to rank + 1 and rank + 2. Null if a link is missing.
+    std::pair<ds41::comm::DualRailRoceLink*, ds41::comm::DualRailRoceLink*> ring3_links() const noexcept {
+        return {peer_links_[static_cast<size_t>((rank_ + 1) % 3)].get(),
+                peer_links_[static_cast<size_t>((rank_ + 2) % 3)].get()};
+    }
+
+    // Exchange step of the ds41_mesh3.hpp collectives. The time goes to allreduce_roce_ms, like every
+    // four-rank hop of the same collectives.
+    bool ring3_exchange(
+        ds41::comm::DualRailRoceLink& next, ds41::comm::DualRailRoceLink& prev, size_t nbytes, uint32_t seq
+    ) {
+        StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
+        const auto tr = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (!ds41::comm::Ring3Exchange{}(next, prev, nbytes, seq)) return false;
+        if (prof) prof->allreduce_roce_ms += StepProfileStats::ms_since(tr);
+        return true;
+    }
+
     // Disjoint-owner BF16 gather across ranks via hypercube RoCE (used by split TP4 Engram shards).
     // Pass 13B: Uses up to 8 MiB wire chunks (4 MiB/rail dual-rail RSBAL, bounded fail-closed by
     // `roce_chunk_bytes_`, `kRoceBufBytes`, and `link->direct_wire_capacity_bytes()`)
@@ -1423,8 +1441,7 @@ public:
         };
         if (world_size_ == 3) {
             // The host all-reduce uses the same two links, so only the engine thread may gather.
-            auto* next = peer_links_[static_cast<size_t>((rank_ + 1) % 3)].get();
-            auto* prev = peer_links_[static_cast<size_t>((rank_ + 2) % 3)].get();
+            const auto [next, prev] = ring3_links();
             if (from_bg_thread || !next || !prev) return fail_op();
             auto par = [this](size_t count, auto&& body) {
                 if (count >= 524288u) ar_pool_.parallel_for(count, 65536u, body);
@@ -8934,26 +8951,61 @@ private:
     // world_size 3: both peers are one hop away. Host-synchronous (r0 + r1) + r2; the GPU ring
     // kernels only know the 4-rank layout.
     bool ring3_allreduce_f32(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) {
-        auto* next = peer_links_[static_cast<size_t>((rank_ + 1) % 3)].get();
-        auto* prev = peer_links_[static_cast<size_t>((rank_ + 2) % 3)].get();
+        using Clock = std::chrono::steady_clock;
+        StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
+        if (prof) ++prof->allreduce_calls;
+
+        const auto [next, prev] = ring3_links();
         if (!next || !prev) {
             poisoned_ = true;
             return false;
         }
         const size_t total_bytes = num_elems * sizeof(float);
-        if (!retire_ar_gpu_read_for_stream(stream) || !h_ar_buf_.ensure(num_elems) ||
-            cudaMemcpyAsync(h_ar_buf_.data(), d_buf, total_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        if (!retire_ar_gpu_read_for_stream(stream) || !h_ar_buf_.ensure(num_elems)) return false;
+        if (prof) { // separate the wait for earlier GPU work from the copy; the copy syncs anyway
+            const auto ts = Clock::now();
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            prof->allreduce_sync_ms += StepProfileStats::ms_since(ts);
+        }
+        const auto td = prof ? Clock::now() : Clock::time_point{};
+        if (cudaMemcpyAsync(h_ar_buf_.data(), d_buf, total_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
             cudaStreamSynchronize(stream) != cudaSuccess) {
             return false;
         }
         ar_gpu_read_pending_ = false;
         ar_gpu_read_stream_ = nullptr;
-        if (!ds41::comm::ring3_host_allreduce_f32(rank_, *next, *prev, h_ar_buf_.data(), num_elems, seq * 64u)) {
+        if (prof) prof->allreduce_d2h_ms += StepProfileStats::ms_since(td);
+
+        // Same split as the four-rank host add.
+        const auto par = [this](size_t count, auto&& body) {
+            if (count >= 65536u) ar_pool_.parallel_for(count, 16384u, body);
+            else body(size_t(0), count);
+        };
+        const auto exchange = [this](auto& to_next, auto& to_prev, size_t nbytes, uint32_t chunk_seq) {
+            if (!ring3_exchange(to_next, to_prev, nbytes, chunk_seq)) return false;
+            // `prev` is polled after `next` is done, so its receive time is an upper bound.
+            record_hop_skew((rank_ + 1) % 3, &to_next);
+            record_hop_skew((rank_ + 2) % 3, &to_prev);
+            return true;
+        };
+        const auto ta = prof ? Clock::now() : Clock::time_point{};
+        const double roce_before = prof ? prof->allreduce_roce_ms : 0.0;
+        if (!ds41::comm::ring3_host_allreduce_f32(
+                rank_, *next, *prev, h_ar_buf_.data(), num_elems, seq * 64u, par, exchange)) {
             poisoned_ = true;
             return false;
         }
-        return cudaMemcpyAsync(d_buf, h_ar_buf_.data(), total_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
-               cudaStreamSynchronize(stream) == cudaSuccess;
+        // Everything but the wire: staging into both send buffers and the sum.
+        if (prof) prof->allreduce_cpu_add_ms += StepProfileStats::ms_since(ta) - (prof->allreduce_roce_ms - roce_before);
+        maybe_flush_skew();
+
+        const auto th = prof ? Clock::now() : Clock::time_point{};
+        if (cudaMemcpyAsync(d_buf, h_ar_buf_.data(), total_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            return false;
+        }
+        if (prof) prof->allreduce_h2d_ms += StepProfileStats::ms_since(th);
+        return true;
     }
 
     bool hypercube_allreduce_f32_impl(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) {
@@ -9245,9 +9297,9 @@ private:
 #endif
 
         if (world_size_ == 3) {
-            auto* next = peer_links_[static_cast<size_t>((rank_ + 1) % 3)].get();
-            auto* prev = peer_links_[static_cast<size_t>((rank_ + 2) % 3)].get();
-            if (!next || !prev || !ds41::comm::ring3_host_argmax(*next, *prev, cands, M, seq * 4u)) {
+            const auto [next, prev] = ring3_links();
+            const auto exchange = [this](auto& a, auto& b, size_t n, uint32_t s) { return ring3_exchange(a, b, n, s); };
+            if (!next || !prev || !ds41::comm::ring3_host_argmax(*next, *prev, cands, M, seq * 4u, exchange)) {
                 poisoned_ = true;
                 return false;
             }
@@ -9390,10 +9442,11 @@ private:
 #endif
 
         if (world_size_ == 3) {
-            auto* next = peer_links_[static_cast<size_t>((rank_ + 1) % 3)].get();
-            auto* prev = peer_links_[static_cast<size_t>((rank_ + 2) % 3)].get();
+            const auto [next, prev] = ring3_links();
+            const auto exchange = [this](auto& a, auto& b, size_t n, uint32_t s) { return ring3_exchange(a, b, n, s); };
             if (!next || !prev ||
-                !ds41::comm::ring3_host_allgather(rank_, *next, *prev, local_in, out_all, bytes_per_rank, seq * 4u)) {
+                !ds41::comm::ring3_host_allgather(
+                    rank_, *next, *prev, local_in, out_all, bytes_per_rank, seq * 4u, exchange)) {
                 poisoned_ = true;
                 return false;
             }
