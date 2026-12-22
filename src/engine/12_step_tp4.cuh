@@ -3829,7 +3829,66 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     draft_confs[base_off] >= 0.0f) {
                     const int k_orig = dec_slots[0].k_slot;
                     int k_star = 0;
-                    if (c1_adapt_depth_step) {
+                    // Opt-in: choose the depth and its siblings together (ds41_c1_opt_tree.hpp).
+                    ds41::c1::OptTreePlan opt_tree{};
+                    if (engine->c1_opt_tree_cfg.enabled && engine->c1_tree_cost_v2.enabled &&
+                        engine->c1_tree_cost_v2.closed_loop && use_gumbel_top8_step && fork_top2_ready &&
+                        !dec_slots[0].use_block_verify && k_orig <= ds41::c1::OptTreePlan::kMaxK) {
+                        const auto& r0_o = engine->reqs.at(dec_slots[0].req_id);
+                        const auto& cost = engine->c1_tree_cost_v2;
+                        const double* pt = (cost.plant_id && !binv_exact) ? engine->c1_tree_plant_id.t_ms : nullptr;
+                        const auto& st_cost = r0_o.spec_state.static_cost;
+                        const int64_t f0 = st_cost.floor_us(0);
+                        const int64_t fp = st_cost.floor_us(dec_slots[0].base_pos);
+                        tree_v2_kv_delta_us = (fp > f0) ? (fp - f0) : 0;
+                        const double kv_ms = static_cast<double>(tree_v2_kv_delta_us) * 0.001;
+                        bool same_draft = true;
+                        bool sibling_ok[ds41::c1::OptTreePlan::kMaxK]{};
+                        for (int j = 0; j < k_orig; ++j) {
+                            const int32_t prim = draft_toks[base_off + static_cast<size_t>(j)];
+                            same_draft = same_draft && fork_prim_toks[j] == prim;
+                            sibling_ok[j] = fork_sib_toks[j] >= 0 && fork_sib_toks[j] != prim &&
+                                dec_slots[0].sam_specs[j].kind == ds41::stoch_sam::SamProposalKind::PureNeural;
+                        }
+                        const int f_max = can_try_spec_fork
+                            ? std::min<int>(engine->c1_tree_max_forks, num_free_fork_slots) : 0;
+                        if (same_draft) {
+                            opt_tree = ds41::c1::plan_opt_tree(
+                                k_orig, draft_confs.data() + base_off, fork_p1, fork_p2, sibling_ok,
+                                f_max, verify_limit, r0_o.spec_state.tree_v2_state.current_hurdle_tps(cost),
+                                cost, kv_ms, pt);
+                        }
+                        // K=8 (M=9) stays a separate linear candidate, as for T > 0.
+                        double k8_emit = 0.0, k8_ms = 0.0;
+                        if (opt_tree.valid && c1_adapt_depth_step && engine->c1_adapt_cfg.adapt_max_k >= 8 &&
+                            k_orig >= 8 && verify_limit >= 9 && engine->max_prefill_chunk >= 9 &&
+                            ds41::c1::should_choose_linear_k8(
+                                opt_tree.q, k_orig, opt_tree.expected_emit, opt_tree.expected_ms, cost, kv_ms, pt,
+                                r0_o.c1_adapt_state.m9_tested, &k8_emit, &k8_ms)) {
+                            opt_tree.k = 8;
+                            opt_tree.num_forks = 0;
+                            opt_tree.expected_emit = k8_emit;
+                            opt_tree.expected_ms = k8_ms;
+                            dec_slots[0].c1_k8_linear_selected = true;
+                        }
+                    }
+                    if (opt_tree.valid) {
+                        k_star = opt_tree.k;
+                        for (int f = 0; f < opt_tree.num_forks; ++f) {
+                            const int32_t d = opt_tree.fork_depth[f];
+                            planned_forks[planned_num_forks++] = {d, fork_sib_toks[d], 1};
+                        }
+                        c1_dink_planned = true; // the fork step takes planned_forks, not the fixed gate
+                        // Siblings were priced at this depth: later SAM rows must not take their place.
+                        if (planned_num_forks > 0) b2_k_limit = std::min(b2_k_limit, k_star);
+                        tree_v2_step_planned      = true;
+                        tree_v2_step_sampled      = false;
+                        tree_v2_planned_k         = k_star;
+                        tree_v2_planned_f         = planned_num_forks;
+                        tree_v2_planned_fork_rows = planned_num_forks;
+                        tree_v2_pred_emit         = opt_tree.expected_emit;
+                        tree_v2_planned_ms        = opt_tree.expected_ms;
+                    } else if (c1_adapt_depth_step) {
                         const auto& r0_g = engine->reqs.at(dec_slots[0].req_id);
                         const double* pt = (engine->c1_tree_cost_v2.enabled && engine->c1_tree_cost_v2.plant_id && !binv_exact)
                             ? engine->c1_tree_plant_id.t_ms : nullptr;
