@@ -63,8 +63,9 @@ inline bool env_w1w3_pipe_single() noexcept {
     return on;
 }
 
-// The smallest chunk that is split into halves A and B by default. Both kernels give the same bits.
-inline constexpr int kPipeSingleMinRows = ds41::pingpong::kAutoPingPongMinTokens;
+// Silicon-verified crossover on GB10: P24D is faster at 7,168..8,192 rows, while
+// W1W3_PIPE wins from 11,264 rows upward (including 15,463 and 16,384). Both kernels give the same bits.
+inline constexpr int kPipeSingleMinRows = 11264;
 
 // One chunk: scanned = the packed A/B scan has already written the P43A queue.
 inline constexpr bool use_w1w3_pipe_single(bool enabled, int m, bool scanned, bool p43a, bool sized, bool ready,

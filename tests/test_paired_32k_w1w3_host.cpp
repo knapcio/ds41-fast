@@ -333,8 +333,8 @@ void test_w1w3_pipe_gate() {
     std::printf("[PASS] test_w1w3_pipe_gate\n");
 }
 
-// The four chunk sizes of the GPU test, the smallest eligible chunk and odd tails.
-constexpr int kSingleRows[] = {7168, 7169, 8191, 8192, 8193, 11417, 12288, 15463, 16383, 16384};
+// Eligible single-chunk sizes (M >= kPipeSingleMinRows = 11,264) and odd tails.
+constexpr int kSingleRows[] = {11264, 11265, 11417, 12288, 15463, 16383, 16384};
 
 void test_w1w3_pipe_single_gate() {
     using namespace ds41::prefill_w1w3_p24d;
@@ -363,16 +363,15 @@ void test_w1w3_pipe_single_gate() {
         assert(use_w1w3_pipe_single(true, m, true, true, false, true, true, longest + 1, 48));
     }
     assert(compute_max_work_items(16384, 576) == 4224);
-    for (int m : {128, 4096, 4608, 7167}) assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
+    for (int m : {128, 4096, 7168, 8192, 11263}) assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
 
-    // The gate starts where the automatic policy starts to split a chunk into A and B.
+    // Every eligible single-chunk size runs under Mode 4 (Hybrid16kW1W3).
     ds41::pingpong::PingPongConfig cfg;
     cfg.worst_rank_free_mib = 65536;
-    for (int m : {7167, 7168, 8192, 8193, 11417, 15463, 16384}) {
+    for (int m : {11264, 11417, 15463, 16384}) {
         cfg.total_tokens = m;
         const auto mode = ds41::pingpong::select_pingpong_mode(cfg).selected_mode;
-        using Mode = ds41::pingpong::PingPongMode;
-        assert(mode == (m < kPipeSingleMinRows ? Mode::kSingleBatch : m <= 8192 ? Mode::kAttnPingPongUnifiedMoe : Mode::kHybrid16kW1W3));
+        assert(mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3);
     }
     std::printf("[PASS] test_w1w3_pipe_single_gate\n");
 }
