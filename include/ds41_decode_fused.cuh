@@ -58,7 +58,7 @@
 namespace ds41::decode_fused {
 
 // Pass 15I: Blackwell sm_121a Programmatic Dependent Launch (PDL) control.
-// Strictly compiled IN only for M <= 16 (and compiled completely OUT for M >= 17!).
+// Used only for M <= 16, except the attention kernels under attn_pdl_enabled().
 // Default ON for M <= 16; disable at runtime via `DS41_DECODE_PDL=0`.
 constexpr int kPdlMaxM = 16;
 
@@ -76,6 +76,14 @@ inline bool decode_pdl_enabled(int M, int pdl_override = -1) {
     if (pdl_override == 0) return false;
     if (pdl_override > 0) return true;
     return decode_pdl_env_enabled();
+}
+
+// PDL for the attention kernels. M <= 16 is decode_pdl_enabled(); M = 17..32 also needs
+// DS41_DECODE_M32_FAST bit 4. MoE, Z2B, epilogue and LM head keep the kPdlMaxM cap.
+inline bool attn_pdl_enabled(int M, int pdl_override = -1, unsigned m32 = m32_fast::mask()) {
+    if (M <= kPdlMaxM) return decode_pdl_enabled(M, pdl_override);
+    if (!m32_fast::attn_pdl_on(m32, M) || pdl_override == 0) return false;
+    return pdl_override > 0 || decode_pdl_env_enabled();
 }
 
 // Router top-6 selection: sorted groups + integer keys (default) or the original scan
@@ -5125,7 +5133,7 @@ inline cudaError_t launch_fused_qkv_shard_mxfp8_p12(
     unsigned m32 = m32_fast::mask()
 ) {
     const int n_tiles = (qr_local + kv_local + 7) / 8;
-    const bool use_pdl = decode_pdl_enabled(M, pdl_override);
+    const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
     const auto mode = ((qr_local | kv_local | qr_row_off | kv_row_off) & 7)
         ? DenseLoad::P12 : dense_load_for_buffers(load, M, K, 16, A_fp8, A_scale, Wq_fp8, Wq_scale,
                                                  Wkv_fp8, Wkv_scale, dense_max_m(m32));
@@ -5165,6 +5173,12 @@ inline cudaError_t launch_fused_qkv_shard_mxfp8_p12(
                 A_fp8, A_scale, Wq_fp8, Wq_scale, Wkv_fp8, Wkv_scale, packed_tx,
                 M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
         }
+    } else if (M <= 32 && use_pdl) {
+        return detail::launch_pdl_kernel<true>(
+            dim3(n_tiles, 1), dim3(128), 0, stream,
+            rt_fused_qkv_shard_mxfp8_p12_kernel<2, 4, 8, 2, true>,
+            A_fp8, A_scale, Wq_fp8, Wq_scale, Wkv_fp8, Wkv_scale, packed_tx,
+            M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
     } else if (M <= 32) {
         rt_fused_qkv_shard_mxfp8_p12_kernel<2, 4, 8, 2, false><<<dim3(n_tiles, 1), 128, 0, stream>>>(
             A_fp8, A_scale, Wq_fp8, Wq_scale, Wkv_fp8, Wkv_scale, packed_tx,
@@ -5619,7 +5633,7 @@ inline cudaError_t launch_fused_qkv_post_norms_p12(
         !(reinterpret_cast<uintptr_t>(qr_fp8_out) & 7u);
     auto run = [&](auto tag) {
         constexpr bool use_reg = decltype(tag)::value;
-        if (decode_pdl_enabled(M, pdl_override)) {
+        if (attn_pdl_enabled(M, pdl_override, m32)) {
             return detail::launch_pdl_kernel<true>(
                 dim3(2, M), dim3(256), 0, stream,
                 rt_fused_qkv_post_norms_pdl_p15i_kernel<true, use_reg>,
@@ -5643,7 +5657,7 @@ inline cudaError_t launch_wq_b_rope_p12(
     DenseLoad load = dense_load_mode(),
     unsigned m32 = m32_fast::mask()
 ) {
-    const bool use_pdl = decode_pdl_enabled(M, pdl_override);
+    const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
     const auto mode = ((N | w_row_off) & 31) ? DenseLoad::P12 :
         dense_load_for_buffers(load, M, K, 8, qr_fp8, qr_sc, W_fp8, W_sc,
                                nullptr, nullptr, dense_max_m(m32));
@@ -5690,6 +5704,15 @@ inline cudaError_t launch_wq_b_rope_p12(
             rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, 3, 1, kHeadDim, false, 16><<<dim3(N / 32, 1, 1), 128, 0, stream>>>(
                 qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32);
         }
+    } else if (M <= 32 && use_pdl) {
+        return detail::launch_pdl_kernel<true>(
+            dim3(N / 32, 1, 1), dim3(256), 0, stream,
+            rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 1, kHeadDim, true>,
+            qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
+            w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+            static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
+            static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+            ds41::wormhole::WormholeEpilogueSink{});
     } else if (M <= 32) {
         rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 1, kHeadDim, false><<<dim3(N / 32, 1, 1), 256, 0, stream>>>(
             qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32);
@@ -5754,7 +5777,7 @@ inline cudaError_t launch_wo_a_fp8_p12(
     DenseLoad load = dense_load_mode(),
     unsigned m32 = m32_fast::mask()
 ) {
-    const bool use_pdl = decode_pdl_enabled(M, pdl_override);
+    const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
     const auto mode = ((o_rank | w_row_off) & 31) ? DenseLoad::P12 :
         dense_load_for_buffers(load, M, k_per_grp, 16, O_fp8, O_sc, W_fp8, W_sc,
                                nullptr, nullptr, dense_max_m(m32));
@@ -5806,6 +5829,15 @@ inline cudaError_t launch_wo_a_fp8_p12(
                 w_row_off, 0, k_per_grp, o_grp * k_per_grp, k_per_grp, o_grp * o_rank, o_rank, o_rank,
                 nullptr, nullptr, mid_fp8, mid_sc);
         }
+    } else if (M <= 32 && use_pdl) {
+        return detail::launch_pdl_kernel<true>(
+            dim3(o_rank / 32, 1, o_grp), dim3(256), 0, stream,
+            rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 3, 512, true>,
+            O_fp8, O_sc, W_fp8, W_sc, static_cast<void*>(nullptr), M, o_rank, k_per_grp,
+            w_row_off, 0, k_per_grp, o_grp * k_per_grp, k_per_grp, o_grp * o_rank, o_rank, o_rank,
+            static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr), mid_fp8, mid_sc,
+            static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+            ds41::wormhole::WormholeEpilogueSink{});
     } else if (M <= 32) {
         rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 3, 512, false><<<dim3(o_rank / 32, 1, o_grp), 256, 0, stream>>>(
             O_fp8, O_sc, W_fp8, W_sc, nullptr, M, o_rank, k_per_grp,

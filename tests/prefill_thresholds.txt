@@ -194,12 +194,14 @@
 1 ds41_ced_w2_tiled.cuh: kLegacyMinM = 577
 1 ds41_ced_w2_tiled.cuh: kP42dMinM = 320
 1 ds41_ced_w2_tiled.cuh: kSharedRows = 64
-3 ds41_csa2_longctx.cuh: M <= 16
+1 ds41_csa2_longctx.cuh: M <= 16
 1 ds41_csa2_longctx.cuh: M <= 24
 1 ds41_csa2_longctx.cuh: M <= 32
+2 ds41_csa2_longctx.cuh: M <= kLctxPdlMaxM
 1 ds41_csa2_longctx.cuh: M >= 16
 1 ds41_csa2_longctx.cuh: kLctxMaxFlashSplits = 32
 1 ds41_csa2_longctx.cuh: kLctxMaxPivCand = 4096
+1 ds41_csa2_longctx.cuh: kLctxPdlMaxM = 32
 1 ds41_csa2_prefill_prune.cuh: kCachedUbMaxPages = 1024
 1 ds41_csa2_prefill_prune.cuh: kDefaultMinCompressedLen = 16384
 1 ds41_csa2_prefill_prune.cuh: kDefaultMinContext = 16384

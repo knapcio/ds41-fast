@@ -94,6 +94,10 @@ __device__ __forceinline__ void lctx_pdl_launch_dependents() {
     }
 }
 
+// Largest M for the PDL forms of the decode attention kernels. Callers decide:
+// the runtime asks decode_fused::attn_pdl_enabled(), which stops at 16 by default.
+inline constexpr int kLctxPdlMaxM = 32;
+
 template <bool USE_PDL, typename KernelFn, typename... Args>
 inline void lctx_launch_pdl_kernel(
     dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
@@ -716,7 +720,7 @@ inline void launch_resolve_topk_phys_rows(
     bool enable_pdl = false
 ) {
     if (M <= 0) return;
-    if (enable_pdl && M <= 16) {
+    if (enable_pdl && M <= kLctxPdlMaxM) {
         lctx_launch_pdl_kernel<true>(
             dim3(M), dim3(256), 0, stream,
             lctx_resolve_topk_phys_rows_pdl_kernel<true>,
@@ -4138,7 +4142,7 @@ inline void launch_flash_decode_cqsp_splitk(
     }
     if ((H_local % heads_per_cta) != 0) heads_per_cta = 16;
 
-    const bool use_pdl = enable_pdl && (M > 0 && M <= 16);
+    const bool use_pdl = enable_pdl && (M > 0 && M <= kLctxPdlMaxM);
 
     auto launch = [&](auto h_tag, auto warp_rows, auto pdl_tag) {
         constexpr int HPC = decltype(h_tag)::value;

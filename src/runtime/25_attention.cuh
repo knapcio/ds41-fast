@@ -1923,7 +1923,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             if (use_longctx && !sp_active && M_q == M && M_q > 0 && M_q <= topk_phys_cap_ && d_topk_phys_ != nullptr) {
                 const bool resolve_pdl =
                     (!forward_is_prefill_) && (!force_prefill_kernels) &&
-                    ds41::decode_fused::decode_pdl_enabled(M);
+                    ds41::decode_fused::attn_pdl_enabled(M);
                 ds41::longctx::launch_resolve_topk_phys_rows(
                     d_topk_q, d_topk_n_q, d_slot_q, kv_pool_.d_page_tables(), d_topk_phys_,
                     M_q, src_idx, kv_pool_.max_pages_per_slot(), stream_,
@@ -2106,11 +2106,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         }
         o_act_fp8_fused = true;
     } else if (use_lctx_flash_decode) {
-        // Strictly decode-only: gate on true decode (!forward_is_prefill_), total batch M <= 16,
-        // and non-prefill/non-SP so small prompts and multi-slice prefill tails stay untouched.
+        // Strictly decode-only: gate on true decode (!forward_is_prefill_), total batch M <= 16
+        // (<= 32 with DS41_DECODE_M32_FAST bit 4), and non-prefill/non-SP so small prompts and
+        // multi-slice prefill tails stay untouched.
         const bool flash_decode_pdl =
             (!forward_is_prefill_) && (!force_prefill_kernels) && (!sp_active) && (M_q == M) &&
-            ds41::decode_fused::decode_pdl_enabled(M);
+            ds41::decode_fused::attn_pdl_enabled(M);
         if (env_batch_invariant_exact() > 0) {
             // Strict 0-ULP batch-invariant M=1..1024: USE_P_HI_LO=false, fixed num_splits=(ratio>0 ? 3 : 1),
             // sliced in <=384-row chunks (ZERO extra VRAM, 0/5120 & 0/32320 diffs across M=1..1024!).
