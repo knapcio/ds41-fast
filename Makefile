@@ -1739,6 +1739,15 @@ $(BUILD)/test_tp3_shard_oracle_gpu: tests/test_tp3_shard_oracle_gpu.cu tests/tp3
 test-tp3-shard-oracle-gpu: $(BUILD)/test_tp3_shard_oracle_gpu
 	./$< $(TP3_ORACLE_ARGS)
 
+# Three ranks: `wo_b` cut by rows instead of columns, on one GB10. Prints PASS, PARTLY or STOP against 10 us
+# per layer, runs for a few seconds. WOB_ROWS_ARGS="--wait-us 7 --reps 200 --rows 1,5,8"
+.PHONY: bench-tp3-wob-rowslices-gpu
+$(BUILD)/bench_tp3_wob_rowslices_gpu: tests/bench_tp3_wob_rowslices_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -o $@
+
+bench-tp3-wob-rowslices-gpu: $(BUILD)/bench_tp3_wob_rowslices_gpu
+	./$< $(WOB_ROWS_ARGS)
+
 .PHONY: test-p41f-gpu
 $(BUILD)/test_p41f_attn_router_gpu: tests/test_p41f_attn_router_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@

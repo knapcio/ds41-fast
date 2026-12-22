@@ -190,6 +190,8 @@ make test-tp3-shard-oracle-gpu TP3_ORACLE_ARGS="$PACK"     # layers 0 and 20 of 
 
 Projections, attention, W1/W3, logits and sampled tokens must match bit for bit. The three-way sums after `wo_b` and W2 are compared with an exact FP64 sum, and their error may be at most 1.35 times that of four ranks (1.15 is expected, because three ranks round longer partial sums). `--tp4-pack DIR` also checks that a TP4 pack of the same checkpoint holds the same weights. The test ends with the times of the expert kernels at width 768 and 576. Stop the engine on that Spark first: the test needs about 5 GB.
 
+**Optional measurement on one Spark:** `make bench-tp3-wob-rowslices-gpu` runs for a few seconds and tells whether cutting `wo_b` by rows, with part of it computed during the network wait, would save more than 10 µs per layer. The engine does not do this yet.
+
 **Launch:**
 
 ```bash
