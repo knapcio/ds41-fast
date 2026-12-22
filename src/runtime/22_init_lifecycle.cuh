@@ -97,6 +97,7 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     if (env_prefill_attn_opt()) transport_flags |= 1ULL << 46;
     if (ds41::prefill_p21b::env_prefill_mhc_p21b()) transport_flags |= 1ULL << 47;
     if (env_prefill_cublaslt_enabled()) transport_flags |= 1ULL << 48;
+    if (env_engram_sp_grid()) transport_flags |= 1ULL << 49; // block grid of the lockstep fetch_rows
     mix(0x50465732454E5637ULL); // "PFW2ENV7"
     mix(transport_flags);
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_w2_direct_mr_bands())));
@@ -788,7 +789,10 @@ bool Ds41Tp4Runtime::init(
         h_dspark_top4_all_.resize(static_cast<size_t>(kWorldSize) * static_cast<size_t>(cfg_.max_slots));
     }
 
-    // Pass 14D: Engram chunk scratch raised 256 -> 2048 (~124 MiB out of 31 GiB free — stops reading 162 MB engram.wkv 8x/L!)
+    // Pass 14D: Engram chunk scratch raised 256 -> 2048 (stops reading 162 MB engram.wkv 8x/L!), then
+    // to 2304 so that a rank's quarter of a 9,216-row microbatch is one projection.
+    static_assert(ds41::scratch_arena::kEngramChunkCap ==
+                  static_cast<size_t>(ds41::engram_dedup_p24d::kMaxEngramDedupChunk));
     const int eng_chunk = std::min(max_M, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
     const int eng_graph_rows = std::min(max_M, kDecodeGraphMaxM);
     if (!alloc_z(&d_engram_rows_, static_cast<size_t>(eng_chunk) * kEngramFlatDim * sizeof(__nv_bfloat16), "d_engram_rows") ||
@@ -2487,7 +2491,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
     std::vector<PrefillCublasLtWarmEntry> entries;
     std::vector<ds41::prefill_sb::WarmShapeEntry> sb_entries;
     entries.reserve(static_cast<size_t>(kNumLayers) * 4u);
-    sb_entries.reserve(static_cast<size_t>(kNumLayers) * 7u);
+    sb_entries.reserve(static_cast<size_t>(kNumLayers) * 7u + 2u);
     const __nv_bfloat16* bf16_w = nullptr;
     int bf16_n = 0, bf16_k = 0;
 
@@ -2519,6 +2523,11 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
         }
         if (lw.shared_w1.valid() && (lw.shared_w1.rows & 15) == 0 && lw.shared_w1.cols == H) {
             sb_entries.push_back({lw.shared_w1.weight, lw.shared_w1.scale, lw.shared_w1.rows, H, 0, /*out_bf16=*/true});
+        }
+        if (is_engram_layer(L) && lw.engram.wkv.valid() && lw.engram.wkv.rows == kEngramKvOutDim &&
+            lw.engram.wkv.cols == kEngramFlatDim) {
+            // Without its scale copy (4.7 MiB) every live call falls back to the K128 kernel.
+            sb_entries.push_back({lw.engram.wkv.weight, lw.engram.wkv.scale, kEngramKvOutDim, kEngramFlatDim, 0, /*out_bf16=*/true});
         }
         if (!bf16_w && lw.comp_wkv.valid() && lw.comp_wkv.dtype == ds41::pack::DTYPE_BF16) {
             bf16_w = static_cast<const __nv_bfloat16*>(lw.comp_wkv.data);
@@ -2554,6 +2563,28 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
             }
             if (found) continue;
             warmed.push_back({e.N, e.K, e.out_bf16});
+            if (e.N == kEngramKvOutDim && e.K == kEngramFlatDim) {
+                // 51,200 output bytes per row: 4,096 rows would overrun d_q_local_. Engram blocks have at
+                // most kMaxEngramDedupChunk rows and their own output buffer. Both halves of a 16K chunk
+                // and the common shorter prompts are warmed at their exact row counts.
+                const int cap = std::min(cfg_.max_batch_tokens, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
+                for (const int rows : kEngramWkvWarmRows) {
+                    if (rows > cap) continue;
+                    bool fatal = false;
+                    cudaError_t err = cudaSuccess;
+                    (void)ds41::prefill_sb::launch_prefill_rowsplit_mxfp8(
+                        d_act_fp8_, d_act_scale_, e.w_weight, e.w_scale, d_engram_kv_, true,
+                        rows, e.N, e.K, e.w_row_off, stream_, sb_cfg, false, &fatal, &err,
+                        /*allow_alloc=*/false);
+                    const cudaError_t perr = cudaPeekAtLastError();
+                    if (fatal || perr != cudaSuccess) {
+                        mark_teardown_quarantined();
+                        return check_cuda(err != cudaSuccess ? err : (perr != cudaSuccess ? perr : cudaErrorLaunchFailure),
+                                          "prewarm_superbatch engram_wkv", err_out);
+                    }
+                }
+                continue;
+            }
             void* dummy_out = e.out_bf16 ? static_cast<void*>(d_q_local_) : static_cast<void*>(d_sub_out_);
             bool clt_fatal = false;
             cudaError_t clt_err = cudaSuccess;

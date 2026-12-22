@@ -649,6 +649,45 @@ inline SpEngramChunkPlan plan_sp_engram_chunk(
     return p;
 }
 
+// Engram rows per block when no rank-aligned grid applies.
+inline constexpr int kEngramFixedBlockRows = 2048;
+
+inline bool parse_engram_sp_grid(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+}
+
+// DS41_ENGRAM_SP_GRID (default 1): 0 = blocks of 2,048 rows in sharded prefill too. Read once; every
+// rank needs the same value (prefill_w2_startup_digest).
+inline bool env_engram_sp_grid() noexcept {
+    static const bool on = parse_engram_sp_grid(std::getenv("DS41_ENGRAM_SP_GRID"));
+    return on;
+}
+
+// Rows of the Engram block that starts at row m0 of a microbatch of M rows.
+//
+// Blocks of 2,048 rows cut across the rank quarters of a sharded microbatch: with 9,216 rows rank 3 got
+// 1,280 + 1,024 rows, and calls of up to 1,024 rows never reach the fast projection kernels. The
+// rank-aligned grid restarts at every quarter, so a block belongs to one rank. A quarter of more than
+// `cap` rows is split evenly, which keeps every part above cap / 2.
+//
+// The result must not depend on the rank: all ranks call fetch_rows for every block, in lockstep.
+inline constexpr int engram_block_rows(int m0, int M, int cap, bool rank_aligned) noexcept {
+    const int fixed = cap < kEngramFixedBlockRows ? cap : kEngramFixedBlockRows;
+    const int left  = M - m0;
+    if (!rank_aligned || M <= fixed) return left < fixed ? left : fixed;
+    const int quarter = (M + 3) / 4; // the rank stride of every sharded prefill path
+    const int parts   = (quarter + cap - 1) / cap;
+    const int step    = (quarter + parts - 1) / parts;
+    const int edge    = quarter - m0 % quarter;
+    const int rows    = step < edge ? step : edge;
+    return rows < left ? rows : left;
+}
+
+// Row counts at which boot runs `engram.wkv` through cuBLASLt once: the quarters of a full 16K chunk
+// (2,304 and 1,792), the cap of the fixed grid (2,048), and quarters of chunks of 4.6K to 11.5K rows.
+// Other row counts occur too (odd chunk tails, 4-gram dedup) and build their plan on first use.
+inline constexpr int kEngramWkvWarmRows[] = {1152, 1280, 1440, 1536, 1792, 2048, 2304};
+
 struct DecodeGraphGate {
     // Pass 6A P0-2: Deterministic cluster-wide prestaging gate — NEVER conditioned on
     // rank-local `graph_disabled_fault` or `cuda_graph_enabled` so ALL 4 ranks ALWAYS
