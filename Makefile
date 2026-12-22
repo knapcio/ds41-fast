@@ -1050,6 +1050,15 @@ $(BUILD)/test_w4_swa_boundary_gpu: tests/test_w4_swa_boundary_gpu.cu include/ds4
 test-w4-swa-boundary-gpu: $(BUILD)/test_w4_swa_boundary_gpu
 	./$<
 
+# Pass 16E indexer checks on GB10. Part 4 compares DS41_PREFILL_INDEXER_Q8 with the Q4 kernels:
+# exit code 1 = an index differs, 3 = exact but below the 1.40x speed gate.
+$(BUILD)/test_p16e_indexer_gpu: tests/test_p16e_indexer_gpu.cu src/gpu_direct_ring.cpp include/ds41_csa2_longctx.cuh include/ds41_csa2_prefill_prune.cuh include/ds41_csa2_cert_tracker.hpp include/ds41_decode_graph.hpp include/ds41_gpu_direct_ring.hpp include/ds41_prefill_discard_stride.cuh include/ds41_config.h | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1 tests/test_p16e_indexer_gpu.cu src/gpu_direct_ring.cpp -lcuda -lpthread -o $@
+
+.PHONY: test-prefill-indexer-q8-gpu
+test-prefill-indexer-q8-gpu: $(BUILD)/test_p16e_indexer_gpu
+	./$< 4
+
 .PHONY: test-p37b-gpu
 test-p37b-gpu: $(BUILD)/test_p37b_prefill_17k_gpu
 	./$<
