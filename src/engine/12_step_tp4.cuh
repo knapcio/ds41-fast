@@ -3900,10 +3900,17 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         const int f_max = can_try_spec_fork
                             ? std::min<int>(engine->c1_tree_max_forks, num_free_fork_slots) : 0;
                         if (same_draft) {
+                            // Same call as the fallback below: a confident long chain keeps the shipped plan.
+                            const int shipped_k = c1_adapt_depth_step
+                                ? ds41::c1::select_verify_k_linear(
+                                      k_orig, draft_confs.data() + base_off, cost, c1_kv_delta_ms, pt,
+                                      r0_o.c1_adapt_state.m9_tested, engine->c1_adapt_cfg.adapt_max_k)
+                                : ds41::routing::plan_greedy_adapt_k_v2(
+                                      k_orig, draft_confs.data() + base_off, cost, kv_ms, pt);
                             opt_tree = ds41::c1::plan_opt_tree(
                                 k_orig, draft_confs.data() + base_off, fork_p1, fork_p2, sibling_ok,
                                 f_max, verify_limit, r0_o.spec_state.tree_v2_state.current_hurdle_tps(cost),
-                                cost, kv_ms, pt);
+                                cost, kv_ms, pt, ds41::c1::kOptTreeWeights, shipped_k);
                         }
                         // K=8 (M=9) stays a separate linear candidate, as for T > 0.
                         double k8_emit = 0.0, k8_ms = 0.0;

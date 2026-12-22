@@ -11,6 +11,8 @@
 //      same tokens as plain decoding.
 //   6. Monte Carlo: when outcomes follow the frozen model, the planner is faster
 //      than the shipped depth rule + fixed fork gate.
+//   7. Structured output: chains with p = 0.95..0.99 and K = 5..7 keep the shipped
+//      plan, so they are never slower, and prose keeps its gain.
 // ============================================================================
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_opt_tree.hpp"
@@ -335,6 +337,129 @@ void test_monte_carlo_gain() {
     CHECK(gain > 0.005, "the joint plan beats depth-then-gate when its model holds");
 }
 
+// One greedy step under the shipped depth rule and the fixed fork gate.
+struct Shipped { int k = 0, fork = -1; double ms = 0.0; };
+Shipped shipped_plan(const Draft& d, const TreeCostV2Config& cost, const ds41::MeasuredStepCurve& curve) {
+    Shipped s{};
+    s.k = ds41::c1::select_verify_k_linear(d.k, d.conf, cost);
+    if (s.k >= 2 && s.k + 2 <= OptTreePlan::kMaxM) {
+        ds41::spec_fork::SelectiveForkConfig gate{};
+        gate.max_extra_rows = 1;
+        gate.base_step_ms = curve.total_step_ms_for_batch(1 + s.k, 1, s.k);
+        gate.extra_row1_ms = std::clamp(static_cast<double>(curve.marginal_row_ms(1 + s.k)) * 0.72, 0.80, 2.20);
+        const auto fp = ds41::spec_fork::plan_selective_fork(s.k, d.p1, d.p2, nullptr, gate);
+        if (fp.should_fork) s.fork = fp.fork_depth;
+    }
+    s.ms = cost.step_ms[1 + s.k] + (s.fork >= 0 ? cost.sibling_ms : 0.0);
+    return s;
+}
+
+struct Rate { double emit = 0, ms = 0; double tps() const { return 1e3 * emit / ms; } };
+
+// structured: draft width 5..7, every token accepted with p = 0.95..0.99 except, in some
+// drafts, one uncertain value (a number) with a strong runner-up.
+// prose: width 5, drafts and outcomes as in test_monte_carlo_gain (the frozen model holds).
+void run_mix(bool structured, bool keep_long, Rate& shipped, Rate& joint, int& kept, int& long_chains) {
+    const TreeCostV2Config cost = cost_on();
+    const auto curve = ds41::MeasuredStepCurve::gb10_default(2.0f);
+    std::mt19937_64 g(structured ? 41u : 43u);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    TreeRenewalState st{};
+    st.reset(cost);
+    for (int step = 0; step < 100000; ++step) {
+        Draft d{};
+        d.k = structured ? 5 + static_cast<int>(g() % 3u) : 5;
+        double hit[kN]{};
+        const int number = structured && u(g) < 0.4 ? static_cast<int>(g() % static_cast<unsigned>(d.k)) : -1;
+        for (int j = 0; j < d.k; ++j) {
+            if (structured) hit[j] = j == number ? 0.55 : 0.95 + 0.04 * u(g);
+            else hit[j] = u(g) < 0.45 ? 0.90 + 0.099 * u(g) : 0.20 + 0.60 * u(g);
+            d.p1[j] = hit[j];
+            d.p2[j] = (1.0 - hit[j]) * (structured ? 0.8 : 0.3 + 0.6 * u(g));
+            d.conf[j] = static_cast<float>(
+                structured ? hit[j] : std::clamp(hit[j] + 0.2 * (u(g) - 0.5), 0.01, 0.999));
+            d.ok[j] = true;
+        }
+        double sib[kN];
+        std::fill(sib, sib + kN, 0.5);
+        if (!structured) {
+            const OptTreePlan model = plan_opt_tree(d.k, d.conf, d.p1, d.p2, d.ok, 1, 8, 90.0, cost);
+            for (int j = 0; j < d.k; ++j) {
+                hit[j] = model.q[j];
+                sib[j] = model.s[j] / std::max(1e-12, 1.0 - model.q[j]);
+            }
+        }
+        int acc = 0;
+        while (acc < d.k && u(g) < hit[acc]) ++acc;
+        const bool runner_up = acc < d.k && u(g) < sib[acc];
+        const auto yield = [&](int k, int fork) {
+            return 1 + std::min(acc, k) + (runner_up && fork == acc && acc < k ? 1 : 0);
+        };
+        const Shipped s = shipped_plan(d, cost, curve);
+        shipped.emit += yield(s.k, s.fork);
+        shipped.ms += s.ms;
+        const OptTreePlan p = plan_opt_tree(d.k, d.conf, d.p1, d.p2, d.ok, 1, 8, st.current_hurdle_tps(cost), cost,
+                                            0.0, nullptr, ds41::c1::kOptTreeWeights, keep_long ? s.k : 0);
+        double all = 1.0;
+        for (int j = 0; j < s.k; ++j) all *= d.conf[j];
+        const bool long_chain = s.k >= ds41::c1::kKeepShippedFromK && all >= ds41::c1::kKeepShippedReach;
+        long_chains += long_chain;
+        kept += !p.valid;
+        CHECK(!keep_long || p.valid != long_chain, "the shipped plan is kept on confident long chains and only there");
+        const int k = p.valid ? p.k : s.k;
+        const int fork = p.valid ? (p.num_forks ? p.fork_depth[0] : -1) : s.fork;
+        const double ms = p.valid ? p.expected_ms : s.ms;
+        const int got = yield(k, fork);
+        joint.emit += got;
+        joint.ms += ms;
+        st.observe_step(cost, got, p.valid ? p.expected_emit : 1.0, ms, false);
+    }
+}
+
+void test_structured_keeps_shipped_plan() {
+    const TreeCostV2Config cost = cost_on();
+    // Uniform chains: the shipped rule verifies the whole draft, and it stays that way at any rate.
+    for (int k = 5; k <= 7; ++k) {
+        for (const double q : {0.95, 0.97, 0.99}) {
+            Draft d{};
+            d.k = k;
+            for (int j = 0; j < k; ++j) {
+                d.conf[j] = static_cast<float>(q);
+                d.p1[j] = q;
+                d.p2[j] = 0.5 * (1.0 - q);
+                d.ok[j] = true;
+            }
+            const int shipped_k = ds41::c1::select_verify_k_linear(k, d.conf, cost);
+            CHECK(shipped_k == k, "a confident chain is verified in full");
+            for (double tps = 20.0; tps <= 180.0; tps += 5.0) {
+                CHECK(!plan_opt_tree(k, d.conf, d.p1, d.p2, d.ok, 4, 8, tps, cost, 0.0, nullptr,
+                                     ds41::c1::kOptTreeWeights, shipped_k).valid,
+                      "a confident chain keeps the shipped plan");
+            }
+        }
+    }
+    CHECK(plan_opt_tree(1, std::vector<float>{0.5f}.data(), std::vector<double>{0.5}.data(),
+                        std::vector<double>{0.3}.data(), nullptr, 1, 8, 90.0, cost, 0.0, nullptr,
+                        ds41::c1::kOptTreeWeights, ds41::c1::kKeepShippedFromK - 1).valid,
+          "below the limit the joint plan is used");
+
+    Rate js, jn, js0, jn0, ps, pn, ps0, pn0;
+    int jk = 0, jl = 0, jk0 = 0, jl0 = 0, pk = 0, pl = 0, pk0 = 0, pl0 = 0;
+    run_mix(true, false, js0, jn0, jk0, jl0);
+    run_mix(true, true, js, jn, jk, jl);
+    run_mix(false, true, ps, pn, pk, pl);
+    run_mix(false, false, ps0, pn0, pk0, pl0);
+    const double structured = jn.tps() / js.tps() - 1.0;
+    const double prose = pn.tps() / ps.tps() - 1.0, prose_free = pn0.tps() / ps0.tps() - 1.0;
+    std::printf("  structured: shipped %.2f, joint %.2f tok/s (%+.3f%%; %+.3f%% without the limit), %.1f%% kept\n",
+                js.tps(), jn.tps(), 100.0 * structured, 100.0 * (jn0.tps() / js0.tps() - 1.0), jl / 1000.0);
+    std::printf("  prose: joint %+.2f%% with the limit, %+.2f%% without, %.1f%% kept\n",
+                100.0 * prose, 100.0 * prose_free, pl / 1000.0);
+    CHECK(jl > 90000 && jk == jl, "structured chains keep the shipped plan");
+    CHECK(structured >= 0.0, "structured output is never slower than the shipped plan");
+    CHECK(prose > 0.02 && prose > 0.9 * prose_free, "prose keeps at least 90% of its gain");
+}
+
 } // namespace
 
 int main() {
@@ -343,6 +468,7 @@ int main() {
     test_limits_and_invalid_inputs();
     test_lossless_and_request_local();
     test_monte_carlo_gain();
+    test_structured_keeps_shipped_plan();
     if (g_failures) {
         std::fprintf(stderr, "test_c1_opt_tree_host: %d FAILED\n", g_failures);
         return 1;
