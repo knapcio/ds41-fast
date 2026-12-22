@@ -1339,6 +1339,15 @@ $(BUILD)/test_p41a_ring_wait_gpu: tests/test_p41a_ring_wait_host.cpp tests/mhc_g
 test-p41a-gpu: $(BUILD)/test_p41a_ring_wait_gpu
 	./$<
 
+# Narrow prefill tiles for chunks of up to 128 rows against the 128-row reference kernels, byte for byte
+# for M = 1..128, and the time of both. Synthetic weights, one GPU. Arguments: seeds, timing repeats.
+.PHONY: test-prefill-narrow-gpu
+$(BUILD)/test_prefill_narrow_gpu: tests/test_prefill_narrow_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+
+test-prefill-narrow-gpu: $(BUILD)/test_prefill_narrow_gpu
+	./$<
+
 .PHONY: test-kernel-micro-gpu
 $(BUILD)/test_kernel_micro_gpu: tests/test_kernel_micro_gpu.cu $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@

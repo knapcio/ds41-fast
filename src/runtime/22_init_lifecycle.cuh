@@ -586,6 +586,8 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_shared_act_sc_, static_cast<size_t>(max_M) * (shared_inter_max / 32), "d_shared_act_sc") ||
         !alloc_z(&d_sh_p12_scratch_, static_cast<size_t>(2 * kMaxVerifyRows) * shared_inter_max * sizeof(float), "d_sh_p12_scratch") ||
         !alloc_z(&d_sh_p12_ctr_, static_cast<size_t>((kMaxVerifyRows / 32) * std::max(1, shared_inter_max / 32)) * sizeof(uint32_t), "d_sh_p12_ctr") ||
+        !alloc_z(&d_sh_pair_buf_, static_cast<size_t>(ds41::prefill_attn_opt::kNarrowMaxRows) * shared_inter_max * sizeof(__nv_bfloat16), "d_sh_pair_buf") ||
+        !alloc_z(&d_sh_pair_ctr_, static_cast<size_t>(std::max(1, shared_inter_max / 32)) * sizeof(uint32_t), "d_sh_pair_ctr") ||
         !alloc_z(&d_wormhole_wave_sync_, sizeof(ds41::wormhole::WormholeSharedWaveSync), "d_wormhole_wave_sync") ||
         !alloc_z(&d_logits_local_, static_cast<size_t>(logits_buf_rows_) * head_rows * sizeof(float), "d_logits_local") ||
         !alloc_z(&d_cert_x_norms_, static_cast<size_t>(cert_int8_max_m_) * sizeof(float), "d_cert_x_norms") ||
@@ -2744,6 +2746,7 @@ void Ds41Tp4Runtime::destroy() {
     free_arena_member(d_shared_gate_); free_arena_member(d_shared_up_); free_arena_member(d_shared_act_);
     freep(d_shared_act_fp8_); freep(d_shared_act_sc_);
     freep(d_sh_p12_scratch_); freep(d_sh_p12_ctr_);
+    freep(d_sh_pair_buf_); freep(d_sh_pair_ctr_);
     freep(d_wormhole_wave_sync_);
     free_arena_member(d_shared_out_);
     freep(d_engram_rows_); freep(d_engram_rows_l14_); free_arena_member(d_engram_kv_);

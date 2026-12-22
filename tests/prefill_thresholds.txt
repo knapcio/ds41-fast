@@ -218,6 +218,8 @@
 1 ds41_l2pf_windows.hpp: kW1PostMaxM = 32
 1 ds41_l2pf_windows.hpp: kW1PostMinM = 17
 1 ds41_l2pf_windows.hpp: kW1QkvMaxM = 8
+1 ds41_prefill_attn_opt.cuh: kNarrowMaxRows = 128
+1 ds41_prefill_attn_opt.cuh: rows <= kNarrowMaxRows
 1 ds41_prefill_cdfp16_gate.hpp: M >= 12288
 1 ds41_prefill_cdfp16_gate.hpp: rows <= 96
 1 ds41_prefill_compact_queues.hpp: kSizedMaxM = 4608

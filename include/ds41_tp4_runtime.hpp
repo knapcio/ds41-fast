@@ -3488,6 +3488,8 @@ private:
     uint8_t*       d_shared_act_sc_ = nullptr; // [max_M, I_shared_max / 32]
     float*         d_sh_p12_scratch_= nullptr; // [2 * 16, I_shared_max] Pass 13A: 144-CTA W1+W3 decode scratch
     uint32_t*      d_sh_p12_ctr_    = nullptr; // [I_shared_max / 32]    Pass 13A: self-resetting arrive counters
+    __nv_bfloat16* d_sh_pair_buf_   = nullptr; // [128, I_shared_max] narrow prefill W1+W3: values of both block halves
+    uint32_t*      d_sh_pair_ctr_   = nullptr; // [I_shared_max / 32] narrow prefill W1+W3: self-resetting arrivals
     float*         d_shared_out_    = nullptr; // [max_M, 5120]
 
     // Engram scratch buffers (allocated lazily on demand if any layer has Engram weights)

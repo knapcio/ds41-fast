@@ -473,7 +473,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     d_act_fp8_, d_act_scale_,
                     lw.shared_w1.weight, lw.shared_w1.scale,
                     lw.shared_w3.weight, lw.shared_w3.scale,
-                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, sh_stream);
+                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, sh_stream,
+                    /*allow_tma=*/true, 0, 0, d_sh_pair_buf_, d_sh_pair_ctr_);
             } else if (M >= 129 && env_prefill_opt_enabled() && ((H & 127) == 0) &&
                        (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
                        ((reinterpret_cast<uintptr_t>(d_act_scale_) & 3u) == 0u) &&
