@@ -12996,7 +12996,7 @@ sys.stdout.buffer.write(out.tobytes())
             }
             cases += 1;
         }
-        assert!(cases >= 54, "{cases}");
+        assert!(cases >= 65, "{cases}");
         eprintln!("official encoder parity: {cases} prompts, token IDs of {ids_checked}");
     }
 
