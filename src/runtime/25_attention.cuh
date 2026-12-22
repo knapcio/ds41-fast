@@ -1844,7 +1844,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             const size_t dec_ag_bytes = static_cast<size_t>(M_q) * kIndexTopK * sizeof(float);
                             const bool use_tp4_dec_idx =
                                 layer_id != kCandidateSourceLayer &&
-                                (!kv_cap_prechecked_) && (!sp_active) && (W == 4) &&
+                                (!kv_cap_prechecked_) && (!sp_active) && (W > 1) &&
                                 static_cast<bool>(comm_.allgather_decode_bytes) &&
                                 (max_c_len_q >= 16384) && (M_q <= 8) && all_same_slot_q &&
                                 (M_q <= lctx_ws_max_m_) && (M_q <= tp4_idx_max_m_) &&

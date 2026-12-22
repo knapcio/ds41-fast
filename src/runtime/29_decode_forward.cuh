@@ -304,8 +304,10 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                     (void)rejoin_aux_stream("run_decode_graph_segment argmax error aux join");
                     return false;
                 }
-                rt_lm_head_reduce4_argmax_kernel<<<blk_m, 32, 0, stream_>>>(
-                    d_lm_arg_gather_, d_lm_arg_local_, M);
+                ds41::comm::ring_dispatch_world(weights_->world_size(), [&](auto w) {
+                    rt_lm_head_reduce4_argmax_kernel<decltype(w)::value><<<blk_m, 32, 0, stream_>>>(
+                        d_lm_arg_gather_, d_lm_arg_local_, M);
+                });
             } else if (did_local_argmax && d_lm_arg_local_ != nullptr && M <= kDecodeGraphMaxM) {
                 const int blk_m = (M + 31) / 32;
                 rt_lm_head_pack_arg_cands_kernel<<<blk_m, 32, 0, stream_>>>(
@@ -1387,9 +1389,9 @@ bool Ds41Tp4Runtime::forward_tokens(
             gkey_base.segment            = kDecodeGraphSegmentFull;
             const bool use_graph_ring_argmax =
                 do_head && !skip_target_sample_eff &&
-                (weights_->world_size() == kWorldSize) &&
-                static_cast<bool>(comm_.allgather_decode_bytes) &&
-                comm_.allgather_decode_bytes_graph_capturable &&
+                (weights_->world_size() > 1) &&
+                gpu_merge_comm_ready(weights_->world_size(), static_cast<bool>(comm_.allgather_decode_bytes),
+                                     comm_.allgather_decode_bytes_graph_capturable) &&
                 (d_lm_arg_local_ != nullptr) && (d_lm_arg_gather_ != nullptr) &&
                 graph_ring_argmax_;
             gkey_base.short_idx_skip     = static_cast<uint8_t>(
@@ -3952,8 +3954,9 @@ bool Ds41Tp4Runtime::forward_tokens(
         // hypercube comparisons after the existing sync. M>=16 ensures
         // room for four candidates in the pinned max_M staging buffer.
         const bool ring_prompt = last_only && !has_grammar_mask && M >= 16 && M <= 128 && prompt_total_len &&
-            weights_->world_size() == kWorldSize && comm_.allgather_decode_bytes &&
-            comm_.allgather_decode_bytes_graph_capturable &&
+            weights_->world_size() > 1 &&
+            gpu_merge_comm_ready(weights_->world_size(), static_cast<bool>(comm_.allgather_decode_bytes),
+                                 comm_.allgather_decode_bytes_graph_capturable) &&
             graph_ring_argmax_;
         const bool packed = M_head <= kDecodeGraphMaxM;
         if (packed) {
@@ -3972,7 +3975,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 return false;
             }
             if (!check_cuda(cudaMemcpyAsync(h_lm_arg_out_, ring_prompt ? d_lm_arg_gather_ : d_lm_arg_local_,
-                    (ring_prompt ? kWorldSize : M_head) * sizeof(DistributedArgmaxCandidate),
+                    (ring_prompt ? weights_->world_size() : M_head) * sizeof(DistributedArgmaxCandidate),
                     cudaMemcpyDeviceToHost, stream_), "D2H eager candidates", err_out)) return false;
         } else {
             h_scores.resize(M_head);
@@ -3996,7 +3999,7 @@ bool Ds41Tp4Runtime::forward_tokens(
 
         auto* cands = h_lm_arg_out_;
         if (ring_prompt) {
-            cands[0] = p36a::prompt_winner(cands, weights_->rank());
+            cands[0] = p36a::prompt_winner(cands, weights_->rank(), weights_->world_size());
         } else if (!packed) {
             for (int i = 0; i < M_head; ++i) cands[i] = {h_scores[i], h_ids[i], 0};
         }

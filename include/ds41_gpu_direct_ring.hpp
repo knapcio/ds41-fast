@@ -3141,6 +3141,10 @@ static __global__ void ds41_ring_stage_prefill_rs_f32_kernel(
 // order, so the readers of the previous op have finished by now. An op that is read on a second stream
 // has to be joined before the wait for the op after it. Relaxed is enough: those readers were earlier
 // kernels. Call from one thread. No code at W == 4, where the proxy does not use the field.
+//
+// Only the slot right before is released, so every op has to be read on the GPU. A rank that reads op s
+// on the GPU and op s + 1 on the host must first sync the stream and release s itself. Otherwise nobody
+// does, and op s + 3 times out. No engine path mixes the two: host collectives use the peer links.
 template <int W>
 __device__ __forceinline__ void ds41_ring_release_prev_slot(
     GpuDirectRingControl* __restrict__ ctrl, const GpuDirectRingSlot* __restrict__ slot, uint64_t target_seq

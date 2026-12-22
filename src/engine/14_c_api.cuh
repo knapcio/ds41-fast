@@ -904,10 +904,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 const bool ced_exact_trim = env_def_on("DS41_CED_EXACT_TRIM");
                 const bool dspark_win_kv  = env_def_on("DS41_DSPARK_WIN_KV");
                 const bool can_comm_gpu_merge =
-                    (cfg->world_size == 1u) ||
-                    (cfg->world_size == 4u &&
-                     static_cast<bool>(comm_hooks.allgather_decode_bytes) &&
-                     comm_hooks.allgather_decode_bytes_graph_capturable);
+                    ds41::runtime::gpu_merge_comm_ready(
+                        static_cast<int>(cfg->world_size), static_cast<bool>(comm_hooks.allgather_decode_bytes),
+                        comm_hooks.allgather_decode_bytes_graph_capturable);
                 const bool bv_gpu_merge_eff = env_def_on("DS41_BV_GPU_MERGE") && can_comm_gpu_merge;
                 int32_t w2_l2_budget_mib = 0; // Pass 13 live A/B default: 0 (4 bands; set =16 for 16 MiB bands)
                 if (const char* w2b = std::getenv("DS41_W2_L2_BUDGET_MIB"); w2b && *w2b) {
