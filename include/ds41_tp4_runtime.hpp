@@ -427,12 +427,12 @@ struct LmHeadG16View {
     const uint8_t* residual = nullptr; // [vocab_local] rows of 2,880 B
     const float*   bound1   = nullptr; // [vocab_local] certified error of the coarse plane / |x|
     const float*   bound2   = nullptr; // [vocab_local] the same for both planes
-    int            vocab_local  = 0;
+    int            vocab_local  = 0;       // 32,320 on four ranks; 43,104, 43,104, 43,072 on three
     int            vocab_offset = 0;
 
     bool valid() const noexcept {
         return coarse != nullptr && residual != nullptr && bound1 != nullptr && bound2 != nullptr &&
-               vocab_local == ds41::lmhead_g16::kVocabLocal;
+               ds41::lmhead_g16::shard_supported(vocab_local);
     }
 };
 
@@ -581,10 +581,10 @@ public:
     bool has_cert_int8_head() const noexcept { return cert_int8_head_.valid(); }
     const LmHeadG16View& lmhead_g16() const noexcept { return lmhead_g16_; }
     bool has_lmhead_g16() const noexcept { return lmhead_g16_.valid(); }
-    // The planes need the BF16 head shard of a 4-rank cluster.
+    // The planes need the BF16 head shard of a cluster of three or four ranks.
     bool fits_lmhead_g16() const noexcept {
         return head_w_.valid() && head_w_.dtype == ds41::pack::DTYPE_BF16 &&
-               head_w_.cols == ds41::lmhead_g16::kHidden && head_w_.rows == ds41::lmhead_g16::kVocabLocal;
+               head_w_.cols == ds41::lmhead_g16::kHidden && ds41::lmhead_g16::shard_fits(rank_, world_size_, head_w_.rows);
     }
     const dspark_svd::DsparkSvdHeadView& dspark_svd_head() const noexcept { return dspark_svd_head_; }
     bool has_dspark_svd_head() const noexcept { return dspark_svd_head_.valid(); }

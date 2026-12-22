@@ -7,17 +7,19 @@
 //               of 16 rows holds consecutive tokens. The first 1,024 rows are used.
 //   Without arguments: synthetic weights. Exactness only, because survivor counts and hence times
 //   depend on the real weights and hidden states.
+//     --ranks 3 the shards of three ranks (43,104, 43,104 and 43,072 tokens) instead of four times 32,320
 //     --wide    M = 17, 24, 32, 36, 40, 48, 56, 64 (DS41_LMHEAD_G16_MAX_M=64) instead of M = 1..16. Here
 //               synthetic runs are timed too, for the scan, which reads all planes whatever the data.
 //
 // Kernels, launch order and threshold merge are the shipped ones: src/runtime/16b_lm_head_g16.cuh.
 //
 // Gates. Exactness: score bits and ids equal the dense BF16 head for M = 1..16, top-1 and top-8,
-// T = 0, T = 1 and mixed temperatures, thresholds of one rank and of four ranks. Speed: below
-// 0.70 ms at M = 4, worst of four ranks. The four ranks' shards run one after another on this GPU.
-// A small kernel fills in what the ring would gather, so the NETWORK part of the threshold exchange
-// is NOT in the time: the report prints what is left for it. With --wide the g16 head must beat the
-// INT8 head at every M.
+// T = 0, T = 1 and mixed temperatures, thresholds of one rank and of the cluster. Speed: below
+// 0.70 ms at M = 4, worst of four ranks; the limit grows with the largest shard, so 0.93 ms with three.
+// The shards run one after another on this GPU. A small kernel fills in what the ring would gather, so the
+// NETWORK part of the threshold exchange is NOT in the time: the report prints what is left for it. With three
+// ranks it also writes a huge threshold where a fourth rank would be: a merge that reads it loses every row.
+// With --wide the g16 head must beat the INT8 head at every M.
 // Exit code: 0 pass, 1 inexact or error, 3 exact but too slow.
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_cert_head_tc_cuda.cuh"
@@ -92,7 +94,8 @@ using g16rt::Upto;
     std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #call, cudaGetErrorString(ec)); \
     std::exit(1); } } while (0)
 
-constexpr int K = g16rt::K, V = g16rt::V, kVocab = kVocabSize, kRanks = g16::kRanks;
+constexpr int K = g16rt::K, kVocab = kVocabSize, kMaxRanks = g16::kRanks;
+constexpr int kMaxV = g16::vocab_rows3(0); // tokens of the largest shard
 constexpr int kXRow = g16rt::kXRow;       // uint4 per BF16 row
 constexpr double kNone = g16rt::kNone;
 constexpr float kGateMs = 0.70f;
@@ -102,7 +105,7 @@ constexpr int kWideM[] = {17, 24, 32, 36, 40, 48, 56, 64};
 // ================================================================================ test kernels
 // Reference: the dense BF16 head. One accumulator per logit, k16 steps in ascending order from zero,
 // as in rt_linear_bf16_tc_decode_kernel; no staging, no code shared with the screen.
-__global__ void dense_kernel(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ head, float* __restrict__ logits) {
+__global__ void dense_kernel(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ head, float* __restrict__ logits, int V) {
     const int tid = threadIdx.x, g = (tid & 31) >> 2, t = tid & 3, tile = blockIdx.x * (blockDim.x / 32) + (tid >> 5);
     if (tile >= V / 8) return;
     const __nv_bfloat16 *x0 = X + g * K + 2 * t, *x1 = x0 + 8 * K, *w = head + static_cast<size_t>(tile * 8 + g) * K + 2 * t;
@@ -114,7 +117,7 @@ __global__ void dense_kernel(const __nv_bfloat16* __restrict__ X, const __nv_bfl
     }
     for (int i = 0; i < 4; ++i) logits[static_cast<size_t>(g + 8 * (i >> 1)) * V + tile * 8 + 2 * t + (i & 1)] = d[i];
 }
-__global__ void dense_topk_kernel(const float* __restrict__ logits, Rows rows, double* __restrict__ out_s, int32_t* __restrict__ out_id) {
+__global__ void dense_topk_kernel(const float* __restrict__ logits, Rows rows, double* __restrict__ out_s, int32_t* __restrict__ out_id, int V) {
     __shared__ Cand sm[8];
     const int m = blockIdx.x;
     const Row row(rows, m);
@@ -126,13 +129,13 @@ __global__ void dense_topk_kernel(const float* __restrict__ logits, Rows rows, d
     }
 }
 // Stands in for the ring all-gather: the own thresholds in the slot of this rank, the best threshold of
-// the cluster (or nothing) in the slot of another one.
-__global__ void fake_gather_kernel(const float* own, const double* remote, float* gathered, int rank, int M) {
+// the cluster (or nothing) in the slot of another one. Slots of ranks that do not exist get a poison value.
+__global__ void fake_gather_kernel(const float* own, const double* remote, float* gathered, int rank, int ranks, int M) {
     const int m = threadIdx.x; // kCap threads
     if (m >= M) return;
-    for (int r = 0; r < kRanks; ++r) gathered[r * M + m] = -CUDART_INF_F;
+    for (int r = 0; r < kMaxRanks; ++r) gathered[r * M + m] = r < ranks ? -CUDART_INF_F : 1e38f;
     gathered[rank * M + m] = own[m];
-    gathered[((rank + 1) % kRanks) * M + m] = g16::wire_threshold(remote[m]);
+    gathered[((rank + 1) % ranks) * M + m] = g16::wire_threshold(remote[m]);
 }
 
 // -------------------------------------------------------------------- synthetic data and harness
@@ -142,8 +145,8 @@ __device__ float noise(uint64_t stream, uint64_t a, uint32_t b) { // unit varian
                     static_cast<int>((u >> 26) & 8191u) + static_cast<int>((u >> 39) & 8191u);
     return (static_cast<float>(sum) / 8192.0f - 2.0f) * 1.7320508f;
 }
-__device__ float synth_weight(int gid, int k) { // row 40000 (rank 1) repeats row 7 (rank 0): exact ties
-    return __bfloat162float(__float2bfloat16_rn(0.01f * noise(1u, gid == 40000 ? 7u : static_cast<uint64_t>(gid), k)));
+__device__ float synth_weight(int gid, int k) { // rows 40000 and 90000 (rank 2) repeat row 7 (rank 0): exact ties
+    return __bfloat162float(__float2bfloat16_rn(0.01f * noise(1u, gid == 40000 || gid == 90000 ? 7u : static_cast<uint64_t>(gid), k)));
 }
 __global__ void synth_head_kernel(__nv_bfloat16* head, int vocab_off) {
     const int v = blockIdx.x;
@@ -184,7 +187,7 @@ __global__ void flush_l2_kernel(uint4* buf) {
 
 // ======================================================================================== host
 cudaStream_t S;
-int g_sms = 48;
+int g_sms = 48, g_ranks = kMaxRanks; // --ranks
 
 template <class T> T* dev(size_t n) {
     void* p = nullptr;
@@ -219,7 +222,7 @@ struct Shard {
     float *bound1, *bound2;
     int8_t* w8;
     float *scale8, *wnorm8, *bound8;
-    int off;
+    int rank, off, V; // V tokens from off on
 
     void build() const {
         g16rt::g16_build_kernel<<<V, g16::kBlocks, 0, S>>>(head, coarse, residual, bound1, bound2);
@@ -241,9 +244,11 @@ struct Shard {
     }
 };
 Shard make_shard(int rank) {
-    const size_t n = V;
+    const auto range = tp::vocab_range(rank, g_ranks);
+    const int V = static_cast<int>(range.size());
+    const size_t n = static_cast<size_t>(V);
     return {dev<__nv_bfloat16>(n * K), dev<uint8_t>(n * g16::kRowBytes), dev<uint8_t>(n * g16::kRowBytes), dev<float>(n), dev<float>(n),
-            dev<int8_t>(n * K), dev<float>(n), dev<float>(n), dev<float>(n), rank * V};
+            dev<int8_t>(n * K), dev<float>(n), dev<float>(n), dev<float>(n), rank, static_cast<int>(range.first), V};
 }
 
 struct Work {
@@ -251,15 +256,15 @@ struct Work {
     float* x_norms = dev<float>(kCap);
     unsigned long long *best_lb = dev<unsigned long long>(kCap), *seed_v = dev<unsigned long long>(kCap);
     int32_t* n_surv = dev<int32_t>(kCap);
-    double* scratch = dev<double>(64 * static_cast<size_t>(V)); // sizes of the runtime: shared by both heads
-    int32_t* survivors = dev<int32_t>(16 * V);
-    float *wire = dev<float>(kCap), *gathered = dev<float>(kRanks * kCap);
+    double* scratch = dev<double>(64 * static_cast<size_t>(kMaxV)); // sizes of the runtime: shared by both heads
+    int32_t* survivors = dev<int32_t>(16 * kMaxV);
+    float *wire = dev<float>(kCap), *gathered = dev<float>(kMaxRanks * kCap);
     double* seed_scores = dev<double>(kCap * kSeeds);
     double* out_s = dev<double>(kCap * kSeeds);
     int32_t* out_id = dev<int32_t>(kCap * kSeeds);
     double* arg_s = dev<double>(kCap);
     int32_t* arg_id = dev<int32_t>(kCap);
-    float* logits = dev<float>(kCap * static_cast<size_t>(V));
+    float* logits = dev<float>(kCap * static_cast<size_t>(kMaxV));
     uint4* flush = dev<uint4>(kFlushU4);
 
     Rows rows(const Shard& s) const { return {x_norms, in.seeds, in.pos, in.temps, s.off}; }
@@ -272,7 +277,7 @@ int g_warps8 = 16, g_warps16 = 16;       // for M <= 8 and above
 g16rt::Pass Work::pass(const Shard& s, int M) const {
     g16rt::Pass p;
     p.x = in.x; p.seeds = in.seeds; p.pos = in.pos; p.temps = in.temps;
-    p.head = s.head; p.planes = s.g16_view();
+    p.head = s.head; p.planes = s.g16_view(); p.ranks = g_ranks;
     p.x_norms = x_norms; p.best_lb = best_lb; p.seed_v = seed_v; p.n_surv = n_surv;
     p.sms = g_sms;
     p.bind_scratch(scratch, survivors, M);
@@ -287,16 +292,16 @@ void launch_g16(const Work& w, const Shard& s, int M, int topk, Upto upto = Upto
     p.y2 = y2;
     CUDA(g16rt::launch(p, M, topk, [&](const float* own, float* gathered, size_t bytes) {
         if (bytes != static_cast<size_t>(M) * sizeof(float)) return false;
-        fake_gather_kernel<<<1, kCap, 0, S>>>(own, w.in.remote, gathered, s.off / V, M);
+        fake_gather_kernel<<<1, kCap, 0, S>>>(own, w.in.remote, gathered, s.rank, g_ranks, M);
         return cudaPeekAtLastError() == cudaSuccess;
     }, upto));
 }
 // Production with DS41_CONC_UNIFY=1: above 32 rows stage 1 is the single-read fused kernel.
 void launch_int8(const Work& w, const Shard& s, int M) {
     CUDA(launch_rt_cert_int8_lmhead_pass1(w.in.x, s.int8_view(), w.x_norms, w.in.seeds, w.in.pos, w.in.temps, w.scratch, w.best_lb,
-                                          w.seed_v, w.n_surv, M, V, K, s.off, S, false, true, /*use_wide_fused=*/true));
+                                          w.seed_v, w.n_surv, M, s.V, K, s.off, S, false, true, /*use_wide_fused=*/true));
     CUDA(launch_rt_cert_int8_lmhead_rescore(w.in.x, s.head, s.int8_view(), w.x_norms, w.seed_v, w.in.seeds, w.in.pos, w.in.temps, w.scratch,
-                                            w.best_lb, w.survivors, w.n_surv, w.arg_s, w.arg_id, M, V, K, s.off, S, false, true, 0,
+                                            w.best_lb, w.survivors, w.n_surv, w.arg_s, w.arg_id, M, s.V, K, s.off, S, false, true, 0,
                                             /*use_wide_fused=*/true));
 }
 
@@ -319,9 +324,9 @@ bool same(const TopK& a, const TopK& b, int k) {
     for (int i = 0; i < k; ++i) if (!same_bits(a.c[i].s, b.c[i].s) || a.c[i].id != b.c[i].id) return false;
     return true;
 }
-TopK merge(const TopK* t) { // over the four ranks
+TopK merge(const TopK* t) { // over the ranks
     std::vector<Cand> all;
-    for (int r = 0; r < kRanks; ++r) all.insert(all.end(), t[r].c.begin(), t[r].c.end());
+    for (int r = 0; r < g_ranks; ++r) all.insert(all.end(), t[r].c.begin(), t[r].c.end());
     std::sort(all.begin(), all.end(), better);
     TopK out;
     std::copy_n(all.begin(), kSeeds, out.c.begin());
@@ -338,7 +343,7 @@ struct Bench {
     const uint64_t *seeds = nullptr, *pos = nullptr;
     std::array<const float*, 3> temps{};
     std::array<std::array<const double*, 2>, 3> remote{};  // [temperature][k = 1, 8]
-    std::array<std::vector<std::array<TopK, kRanks>>, 3> ref; // [temperature][row][rank]
+    std::array<std::vector<std::array<TopK, kMaxRanks>>, 3> ref; // [temperature][row][rank]
     Work w;
     cudaEvent_t ev[2];
 
@@ -385,28 +390,28 @@ struct Bench {
 };
 
 void dense_logits(const Work& w, const Shard& s) {
-    dense_kernel<<<(V / 8 + 7) / 8, 256, 0, S>>>(w.in.x, s.head, w.logits);
+    dense_kernel<<<(s.V / 8 + 7) / 8, 256, 0, S>>>(w.in.x, s.head, w.logits, s.V);
     CUDA(cudaPeekAtLastError());
 }
 
 void Bench::reference() {
     long rows = 0;
     for (auto& r : ref) r.resize(n_rows);
-    for (int r = 0; r < kRanks; ++r) for (int first = 0; first < n_rows; first += 16) for (int cfg = 0; cfg < 3; ++cfg) {
+    for (int r = 0; r < g_ranks; ++r) for (int first = 0; first < n_rows; first += 16) for (int cfg = 0; cfg < 3; ++cfg) {
         load_batch(first, 16, cfg, nullptr);
         if (cfg == 0) dense_logits(w, shards[r]);
-        dense_topk_kernel<<<16, 256, 0, S>>>(w.logits, w.rows(shards[r]), w.out_s, w.out_id);
+        dense_topk_kernel<<<16, 256, 0, S>>>(w.logits, w.rows(shards[r]), w.out_s, w.out_id, shards[r].V);
         launch_int8(w, shards[r], 16);
         sync();
         const auto top = results(16, kSeeds);
         for (int m = 0; m < 16; ++m, ++rows) ref[cfg][first + m][r] = top[m];
         check_int8(first, 16, cfg, r);
     }
-    std::printf("reference: top-8 of the dense BF16 head, %d rows x 4 ranks x 3 temperature sets; the production INT8 head agrees on all %ld\n",
-                n_rows, rows);
+    std::printf("reference: top-8 of the dense BF16 head, %d rows x %d ranks x 3 temperature sets; the production INT8 head agrees on all %ld\n",
+                n_rows, g_ranks, rows);
 }
 
-// Every rank runs up to its exact seeds, the best k of all 32 give the common threshold.
+// Every rank runs up to its exact seeds, the best k of all of them give the common threshold.
 void Bench::thresholds() {
     for (int cfg = 0; cfg < 3; ++cfg) {
         std::vector<std::vector<double>> seen(n_rows);
@@ -432,7 +437,7 @@ void Bench::thresholds() {
 
 void Bench::screen_exactness(const std::vector<int>& Ms) {
     long checked = 0;
-    std::printf("exactness: mean survivors per rank, T=1, stage 1 -> stage 2 (of %d)\n    M  own threshold, top-1   four ranks, top-1       four ranks, top-8\n", V);
+    std::printf("exactness: mean survivors per rank, T=1, stage 1 -> stage 2 (of %d)\n    M  own threshold, top-1   all ranks, top-1        all ranks, top-8\n", shards[0].V);
     for (const int M : Ms) {
         const bool main_m = M > 16 || (M & (M - 1)) == 0;
         const int step = main_m && M <= 16 ? 16 : 64;
@@ -441,8 +446,8 @@ void Bench::screen_exactness(const std::vector<int>& Ms) {
             long runs = 0;
             double s1 = 0.0, s2 = 0.0;
             for (int first = 0; first < n_rows; first += step) {
-                std::vector<std::array<TopK, kRanks>> got(M);
-                for (int r = 0; r < kRanks; ++r, ++runs) {
+                std::vector<std::array<TopK, kMaxRanks>> got(M);
+                for (int r = 0; r < g_ranks; ++r, ++runs) {
                     load_batch(first, M, cfg, common ? remote[cfg][topk > 1] : nullptr);
                     launch_g16(w, shards[r], M, topk);
                     sync();
@@ -460,7 +465,7 @@ void Bench::screen_exactness(const std::vector<int>& Ms) {
                 }
                 for (int m = 0; m < M; ++m, ++checked) {
                     if (!same(merge(got[m].data()), merge(ref[cfg][first + m].data()), topk)) {
-                        fail("four ranks: M=" + std::to_string(M) + " " + kTempNames[cfg] + " top-" + std::to_string(topk) + " row " + std::to_string(first + m));
+                        fail("all ranks: M=" + std::to_string(M) + " " + kTempNames[cfg] + " top-" + std::to_string(topk) + " row " + std::to_string(first + m));
                     }
                 }
             }
@@ -474,13 +479,14 @@ void Bench::screen_exactness(const std::vector<int>& Ms) {
 
 // Open threshold: every row passes both stages. Checks both bounds and all exact products.
 void Bench::audit(int M) {
-    const size_t cells = static_cast<size_t>(M) * V;
     const int score_row = M <= 16 ? 16 : 64;
-    float* y2 = dev<float>(cells);
+    float* y2 = dev<float>(static_cast<size_t>(M) * kMaxV);
     double use1 = 0.0, use2 = 0.0;
     long n = 0;
-    std::vector<float> y(cells);
     for (const Shard& s : shards) {
+        const int V = s.V;
+        const size_t cells = static_cast<size_t>(M) * V;
+        std::vector<float> y(cells);
         const auto b1 = download(s.bound1, V), b2 = download(s.bound2, V);
         const g16rt::Pass p = w.pass(s, M);
         for (int first = 0; first < n_rows; first += std::max(kCap, n_rows / 4)) {
@@ -557,7 +563,7 @@ void Bench::pick_variant() {
             std::vector<double> t;
             for (int rep = 0; rep < 24; ++rep) t.push_back(timed(g, (rep * 16) % n_rows, M, 1));
             const double ms = quantile(t, 0.5);
-            std::printf("stage 1, M=%-2d DS41_LMHEAD_G16_WARPS=%-2d: %.4f ms = %.0f GB/s\n", M, warps, ms, static_cast<double>(V) * g16::kRowBytes / ms * 1e-6);
+            std::printf("stage 1, M=%-2d DS41_LMHEAD_G16_WARPS=%-2d: %.4f ms = %.0f GB/s\n", M, warps, ms, static_cast<double>(shards[0].V) * g16::kRowBytes / ms * 1e-6);
             if (ms < best) { best = ms; winner = warps; }
         }
         chosen = winner;
@@ -568,7 +574,7 @@ bool Bench::timing() {
     pick_variant();
     const char* names[2] = {"INT8 production", "g16 two-stage"};
     double gate_g16 = 0.0;
-    std::printf("\nlatency of the slowest of four ranks, ms: median (p95) of %d batches\n   M       %-20s%-20s\n", n_rows / 16, names[0], names[1]);
+    std::printf("\nlatency of the slowest of %d ranks, ms: median (p95) of %d batches\n   M       %-20s%-20s\n", g_ranks, n_rows / 16, names[0], names[1]);
     for (int M : {1, 2, 4, 8, 16}) {
         std::vector<std::unique_ptr<Graph>> graphs; // [rank * 2 + arm]
         for (const Shard& s : shards) {
@@ -580,8 +586,8 @@ bool Bench::timing() {
             for (int first = -32; first < n_rows; first += 16) { // two warm-up batches
                 const int row = std::max(first, 0);
                 double worst[2] = {};
-                std::vector<std::array<TopK, kRanks>> got(M);
-                for (int r = 0; r < kRanks; ++r) {
+                std::vector<std::array<TopK, kMaxRanks>> got(M);
+                for (int r = 0; r < g_ranks; ++r) {
                     double ms[2] = {};
                     for (int arm : {0, 1, 1, 0}) {
                         ms[arm] += 0.5 * timed(*graphs[r * 2 + arm], row, M, cfg);
@@ -614,9 +620,10 @@ bool Bench::timing() {
         }
         std::printf("%s %s %.4f", upto ? "," : "", stage_names[upto], quantile(t, 0.5));
     }
-    const bool ok = gate_g16 < kGateMs;
-    std::printf("\n\nSPEED %s: g16 M=4 %.4f ms (worse of T=0 and T=1), limit %.2f ms.\n", ok ? "PASS" : "KILL", gate_g16, kGateMs);
-    std::printf("The network part of the threshold exchange is not included: %.4f ms remain for it.\n", std::max(0.0, kGateMs - gate_g16));
+    const double limit = kGateMs * static_cast<double>(shards[0].V) / g16::kVocabLocal;
+    const bool ok = gate_g16 < limit;
+    std::printf("\n\nSPEED %s: g16 M=4 %.4f ms (worse of T=0 and T=1), limit %.2f ms.\n", ok ? "PASS" : "KILL", gate_g16, limit);
+    std::printf("The network part of the threshold exchange is not included: %.4f ms remain for it.\n", std::max(0.0, limit - gate_g16));
     return ok;
 }
 
@@ -625,8 +632,8 @@ bool Bench::timing() {
 bool Bench::timing_wide() {
     constexpr int kBatches = 16;
     bool ok = true;
-    std::printf("\nlatency of the slowest of four ranks, %s data, ms: median (p95) of %d batches\n   M          INT8 production     g16 stage 1 only    g16 two-stage       g16 - INT8\n",
-                real ? "real" : "SYNTHETIC", kBatches);
+    std::printf("\nlatency of the slowest of %d ranks, %s data, ms: median (p95) of %d batches\n   M          INT8 production     g16 stage 1 only    g16 two-stage       g16 - INT8\n",
+                g_ranks, real ? "real" : "SYNTHETIC", kBatches);
     for (const int M : kWideM) {
         std::vector<std::unique_ptr<Graph>> graphs; // [rank * 3 + arm]
         for (const Shard& s : shards) {
@@ -639,8 +646,8 @@ bool Bench::timing_wide() {
             for (int batch = -1; batch < kBatches; ++batch) { // one warm-up batch
                 const int row = (std::max(batch, 0) * kCap) % n_rows;
                 double worst[3] = {};
-                std::vector<std::array<TopK, kRanks>> got(M);
-                for (int r = 0; r < kRanks; ++r) {
+                std::vector<std::array<TopK, kMaxRanks>> got(M);
+                for (int r = 0; r < g_ranks; ++r) {
                     double ms[3] = {};
                     for (int arm : {0, 1, 2, 2, 1, 0}) {
                         ms[arm] += 0.5 * timed(*graphs[r * 3 + arm], row, M, cfg);
@@ -711,7 +718,8 @@ int bench_main(int argc, char** argv) {
         if (a == "--wide") { wide = true; --i; continue; }
         if (i + 1 < argc && a == "--head") head_path = argv[i + 1];
         else if (i + 1 < argc && a == "--hidden") hidden_path = argv[i + 1];
-        else fail("usage: bench_lmhead_g16_2stage_gpu [--wide] [--head FILE --hidden FILE]");
+        else if (i + 1 < argc && a == "--ranks" && (!std::strcmp(argv[i + 1], "3") || !std::strcmp(argv[i + 1], "4"))) g_ranks = argv[i + 1][0] - '0';
+        else fail("usage: bench_lmhead_g16_2stage_gpu [--ranks 3|4] [--wide] [--head FILE --hidden FILE]");
     }
     if (!head_path != !hidden_path) fail("--head and --hidden go together");
 
@@ -719,19 +727,23 @@ int bench_main(int argc, char** argv) {
     CUDA(cudaGetDeviceProperties(&prop, 0));
     g_sms = prop.multiProcessorCount;
     CUDA(cudaStreamCreate(&S));
-    CUDA(g16rt::configure(kCap));
-    if (!g16::buffers_fit(g_sms, kCap, 64 * static_cast<size_t>(V) * sizeof(double), 16 * static_cast<size_t>(V) * sizeof(int32_t))) fail("scratch too small for this GPU");
 
     Bench b;
     b.real = head_path != nullptr;
     CUDA(cudaEventCreate(&b.ev[0]));
     CUDA(cudaEventCreate(&b.ev[1]));
-    for (int r = 0; r < kRanks; ++r) b.shards.push_back(make_shard(r));
+    for (int r = 0; r < g_ranks; ++r) {
+        b.shards.push_back(make_shard(r));
+        const int V = b.shards[r].V; // as the runtime of this rank: its own row count, buffers of the same size
+        CUDA(g16rt::configure(kCap, V));
+        if (!g16::shard_fits(r, g_ranks, V) || !b.shards[r].g16_view().valid()) fail("no kernels for this shard");
+        if (!g16::buffers_fit(V, g_sms, kCap, 64 * static_cast<size_t>(V) * sizeof(double), 16 * static_cast<size_t>(V) * sizeof(int32_t))) fail("scratch too small for this GPU");
+    }
     if (b.real) {
         const File head(head_path), hidden(hidden_path);
         const uint8_t* src = find_head(head);
-        const size_t bytes = static_cast<size_t>(V) * K * 2;
-        for (int r = 0; r < kRanks; ++r) CUDA(cudaMemcpy(b.shards[r].head, src + r * bytes, bytes, cudaMemcpyHostToDevice));
+        constexpr size_t row = static_cast<size_t>(K) * 2;
+        for (const Shard& s : b.shards) CUDA(cudaMemcpy(s.head, src + s.off * row, s.V * row, cudaMemcpyHostToDevice));
         if (hidden.size % (K * 2) != 0 || hidden.size < static_cast<size_t>(kCap) * K * 2) fail("--hidden must be raw BF16 [N, 5120], N >= 64");
         b.n_rows = static_cast<int>(std::min<size_t>(hidden.size / (K * 2), 1024)) & ~(kCap - 1);
         auto* x = dev<__nv_bfloat16>(static_cast<size_t>(b.n_rows) * K);
@@ -740,7 +752,7 @@ int bench_main(int argc, char** argv) {
     } else {
         b.n_rows = 256;
         auto* x = dev<__nv_bfloat16>(static_cast<size_t>(b.n_rows) * K);
-        for (const Shard& s : b.shards) synth_head_kernel<<<V, 256, 0, S>>>(s.head, s.off);
+        for (const Shard& s : b.shards) synth_head_kernel<<<s.V, 256, 0, S>>>(s.head, s.off);
         synth_hidden_kernel<<<b.n_rows, 256, 0, S>>>(x);
         b.hidden = reinterpret_cast<const uint4*>(x);
     }
@@ -760,8 +772,8 @@ int bench_main(int argc, char** argv) {
     b.pos = upload(pos);
     for (int cfg = 0; cfg < 3; ++cfg) b.temps[cfg] = upload(temps[cfg]);
 
-    std::printf("%s, %d SMs, %s data, %d rows of X, planes 2 x %.1f MB per rank\n", prop.name, g_sms, b.real ? "real" : "SYNTHETIC", b.n_rows,
-                static_cast<double>(V) * g16::kRowBytes * 1e-6);
+    std::printf("%s, %d SMs, %s data, %d rows of X, %d ranks, planes 2 x %.1f MB on rank 0\n", prop.name, g_sms, b.real ? "real" : "SYNTHETIC",
+                b.n_rows, g_ranks, static_cast<double>(b.shards[0].V) * g16::kRowBytes * 1e-6);
     b.reference();
     b.thresholds();
     std::vector<int> Ms(kWideM, kWideM + sizeof(kWideM) / sizeof(kWideM[0]));

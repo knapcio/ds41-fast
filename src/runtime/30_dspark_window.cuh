@@ -1415,7 +1415,7 @@ ds41::lmhead_g16::HeadPath Ds41Tp4Runtime::lm_head_path(int rows, bool needs_all
 
 void Ds41Tp4Runtime::prepare_lm_head(int rows, bool needs_all_logits) {
     if (lmhead_int8_refused_ || !ds41::lmhead_g16::wants_int8_fallback(rows, needs_all_logits, lm_head_caps())) return;
-    constexpr uint64_t need_mib = (ds41::lmhead_g16::kInt8TableBytes + (1ULL << 20) - 1ULL) >> 20;
+    const uint64_t need_mib = (ds41::lmhead_g16::int8_table_bytes(weights_->head_weight().rows) + (1ULL << 20) - 1ULL) >> 20;
     const uint64_t avail_mib = ds41::z2b::read_mem_available_mib();
     std::string err;
     bool ok = ds41::z2b::ram_budget_allows(avail_mib, need_mib, min_free_ram_mib_, 256ULL);

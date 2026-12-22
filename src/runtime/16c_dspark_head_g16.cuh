@@ -14,7 +14,7 @@ namespace g16 = ds41::lmhead_g16;
 namespace dg  = ds41::dspark_g16;
 using g16rt::Chunk;
 
-constexpr int K = g16::kHidden, V = g16::kVocabLocal, kXRow = K / 8;
+constexpr int K = g16::kHidden, V = g16::kVocabLocal, kXRow = K / 8; // four ranks only, see dg::can_launch
 
 // ---------------------------------------------------------------------------------------- scan
 template <int MT>

@@ -1077,24 +1077,24 @@ bool Ds41Tp4Runtime::init(
     lmhead_int8_refused_ = false;
     if (weights_->has_lmhead_g16()) {
         namespace g16 = ds41::lmhead_g16;
-        const int max_rows = g16::env_max_rows();
+        const int max_rows = g16::env_max_rows(), vocab_rows = weights_->lmhead_g16().vocab_local;
         const size_t scratch   = static_cast<size_t>(cert_int8_max_m_) * cert_head_rows_ * sizeof(double);
         const size_t survivors = static_cast<size_t>(16) * cert_head_rows_ * sizeof(int32_t);
-        if (max_rows > cert_int8_max_m_ || !g16::buffers_fit(sm_count_, max_rows, scratch, survivors)) {
+        if (max_rows > cert_int8_max_m_ || !g16::buffers_fit(vocab_rows, sm_count_, max_rows, scratch, survivors)) {
             if (err_out) *err_out = "DS41_LMHEAD_G16=1: LM head scratch too small for this GPU";
             destroy();
             return false;
         }
-        if (!check_cuda(g16rt::configure(max_rows), "g16 LM head shared memory", err_out) ||
-            !alloc_z(&d_g16_thresholds_, static_cast<size_t>(1 + g16::kRanks) * max_rows * sizeof(float), "d_g16_thresholds")) {
+        if (!check_cuda(g16rt::configure(max_rows, vocab_rows), "g16 LM head shared memory", err_out) ||
+            !alloc_z(&d_g16_thresholds_, static_cast<size_t>(1 + W) * max_rows * sizeof(float), "d_g16_thresholds")) {
             destroy();
             return false;
         }
         lmhead_g16_warps_    = g16::env_scan_warps();
         lmhead_g16_max_rows_ = max_rows;
         lmhead_g16_enabled_  = true;
-        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head up to %d rows, %d warps per scan CTA)\n",
-                     weights_->rank(), max_rows, lmhead_g16_warps_);
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head, %d tokens, up to %d rows, %d warps per scan CTA)\n",
+                     weights_->rank(), vocab_rows, max_rows, lmhead_g16_warps_);
     }
     // DS41_DSPARK_HEAD_G16 (default 1): the drafter scans the coarse plane of the target head. Local to a rank:
     // the packets of the rollout keep their size, and every rank merges the same gathered bytes.
@@ -1103,7 +1103,9 @@ bool Ds41Tp4Runtime::init(
         const bool have_plane = lmhead_g16_enabled_ && weights_->lmhead_g16().vocab_local == weights_->head_weight().rows;
         const bool packed = env_dspark_int8_head() && ds41::p37d::env_dspark_head_packed7() && !env_dspark_int4_head() &&
                             !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) && !env_cert_hi4_low_m();
-        std::string why = !have_plane ? "it needs DS41_LMHEAD_G16=1" : (!packed ? "it needs the Packed7 draft head" : "");
+        const bool four_ranks = weights_->lmhead_g16().vocab_local == ds41::lmhead_g16::kVocabLocal; // its kernels know no other shard
+        std::string why = !have_plane ? "it needs DS41_LMHEAD_G16=1" : !four_ranks ? "it needs four ranks"
+                        : !packed ? "it needs the Packed7 draft head" : "";
         if (why.empty()) {
             const cudaError_t st = g16d::configure();
             if (st != cudaSuccess) { why = cudaGetErrorString(st); (void)cudaGetLastError(); }
@@ -1631,7 +1633,7 @@ bool Ds41Tp4Runtime::init(
     if (weights_->world_size() == 3) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: "
                      "sequence-parallel and ping-pong prefill, W1W3 pipe, GPU ring collectives and graph capture, LPT and "
-                     "wormhole MoE, sharded QKV/Engram/DSpark projections, 4-bit LM head, rank-aligned Engram grid, "
+                     "wormhole MoE, sharded QKV/Engram/DSpark projections, 4-bit draft head, rank-aligned Engram grid, "
                      "layer 20 checkpoints, TP4 vision\n", weights_->rank());
     }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);

@@ -350,6 +350,7 @@ bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) 
     g16rt::Pass p;
     p.head       = static_cast<const __nv_bfloat16*>(weights_->head_weight().data);
     p.planes     = weights_->lmhead_g16();
+    p.ranks      = weights_->world_size(); // the exchange fills one row of thresholds per rank, the merge reads as many
     p.x_norms    = d_cert_x_norms_;
     p.best_lb    = d_cert_best_lb_;
     p.seed_v     = d_cert_seed_v_;
@@ -379,7 +380,7 @@ bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) 
               })
             : g16rt::launch(p, rows, 1, nullptr);
         if (!ring_ok) {
-            if (err_out) *err_out = "TP4 allgather_decode_bytes failed during g16 LM head threshold exchange";
+            if (err_out) *err_out = "allgather_decode_bytes failed during g16 LM head threshold exchange";
             return false;
         }
         if (!check_cuda(st, "g16 LM head", err_out)) return false;

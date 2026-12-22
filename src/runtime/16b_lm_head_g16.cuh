@@ -4,13 +4,16 @@
 // tests/bench_lmhead_g16_2stage_gpu.cu checks and times exactly these kernels.
 //
 //   norm      |x| per row                                         kernel of the INT8 head
-//   stage 1   coarse plane, all rows       93.1 MB per rank       upper bounds + best tile rows
+//   stage 1   coarse plane, all rows       93.1 MB (4 ranks)      upper bounds + best tile rows
 //   seeds     exact BF16 scores of the 8 best stage-1 rows        lower threshold per row of X
 //   exchange  4 bytes per row and rank, only inside the ring argmax path: largest threshold wins
 //   filter    upper bound >= threshold                            kernel of the INT8 head
 //   stage 2   residual plane of survivors  2,880 B/row            tighter upper bounds
 //   exact     BF16 rows of survivors       10,240 B/row           same bits as the dense head
 //   final     best row by (score, smaller id)
+//
+// The shard of four ranks has 32,320 rows, known to the kernels at compile time. The shards of three ranks have
+// 43,104, 43,104 and 43,072 rows: the same kernels then take their row count as one more argument (ShardRows).
 //
 // Every launch may be captured in a CUDA graph: fixed addresses and grids, no host round trip. The
 // chain is a PDL chain. Its members wait for their predecessor before they touch anything mutable.
@@ -20,7 +23,7 @@ namespace g16  = ds41::lmhead_g16;
 namespace cert = ds41::cert_p17c;
 using g16::kSeeds;
 
-constexpr int K = g16::kHidden, V = g16::kVocabLocal;
+constexpr int K = g16::kHidden;
 constexpr int kXRow = K / 8;              // uint4 per BF16 row
 constexpr double kNone = g16::kNoScore;   // "no score", as in the INT8 head
 
@@ -29,6 +32,12 @@ template <int MT> inline constexpr int kTiles = MT <= 16 ? 1 : MT / 16;  // tens
 template <int MT> inline constexpr int kFragWords = MT == 8 ? 2 : 4;     // see g16::xfrag_index
 template <int MT> inline constexpr int kScoreRow = MT <= 16 ? g16::kMaxRows : g16::kMaxWideRows; // scores per survivor
 template <int MT> using RowMask = std::conditional_t<(MT <= 16), int32_t, uint64_t>;
+
+// Rows of the head shard, V in the kernels: also the stride of y1, ub1 and y2. N... is the last argument pack of a
+// kernel. Empty: the constant of four ranks, without an argument. int: the argument.
+template <class... N> struct ShardRows;
+template <> struct ShardRows<> { __device__ constexpr operator int() const { return g16::kVocabLocal; } };
+template <> struct ShardRows<int> { int n; __device__ constexpr operator int() const { return n; } };
 
 struct Rows { // sampling inputs of the M rows of X
     const float* x_norms;
@@ -211,11 +220,12 @@ __device__ __forceinline__ void scan_groups(Plane plane, const uint4* X, int M, 
 }
 
 // Rows of X without data (m >= M) leave garbage in their own rows of the product only.
-template <int MT, int WARPS, int DEPTH>
+template <int MT, int WARPS, int DEPTH, class... N>
 __global__ __launch_bounds__(WARPS * 32, 1) void g16_stage1_kernel(
     const uint4* __restrict__ X, const uint8_t* __restrict__ coarse, const float* __restrict__ bound1, Rows rows,
-    float* __restrict__ y1, float* __restrict__ ub1, uint64_t* __restrict__ cand, int M
+    float* __restrict__ y1, float* __restrict__ ub1, uint64_t* __restrict__ cand, int M, N... vocab_rows
 ) {
+    const ShardRows<N...> V{vocab_rows...};
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     uint64_t best[MT / 8] = {};
     scan_groups<MT, DEPTH, true>(CoarsePlane{coarse}, X, M, V / g16::kTileRows, [&](int tile, const float (&d)[kTiles<MT>][4]) {
@@ -265,13 +275,14 @@ struct Keep16 {
 template <> struct Keep<8> : Keep16 {};
 template <> struct Keep<16> : Keep16 {};
 
-template <int MT>
+template <int MT, class... N>
 __global__ __launch_bounds__(512, 1) void g16_stage2_kernel(
     const uint4* __restrict__ X, const uint8_t* __restrict__ residual, const float* __restrict__ bound2, Rows rows,
     const float* __restrict__ y1, const unsigned long long* __restrict__ best_lb,
     const int32_t* __restrict__ ids1, const RowMask<MT>* __restrict__ masks1, int32_t* __restrict__ n_surv,
-    int32_t* __restrict__ ids2, RowMask<MT>* __restrict__ masks2, float* __restrict__ y2_out, int M
+    int32_t* __restrict__ ids2, RowMask<MT>* __restrict__ masks2, float* __restrict__ y2_out, int M, N... vocab_rows
 ) {
+    const ShardRows<N...> V{vocab_rows...};
     prim::pdl_wait<true>();
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, n = n_surv[0];
     scan_groups<MT, 2, false>(ResidualPlane{residual, ids1, n}, X, M, (n + 7) / 8, [&](int group, const float (&d)[kTiles<MT>][4]) {
@@ -309,10 +320,12 @@ __global__ __launch_bounds__(512, 1) void g16_stage2_kernel(
 }
 
 // Filter for more than 16 rows: the kernel of the INT8 head with 64-bit masks, as a member of the PDL chain.
+template <class... N>
 __global__ __launch_bounds__(256) void g16_filter_wide_kernel(
     const float* __restrict__ ub1, const unsigned long long* __restrict__ best_lb, int32_t* __restrict__ ids,
-    uint64_t* __restrict__ masks, int32_t* __restrict__ n_surv, int M
+    uint64_t* __restrict__ masks, int32_t* __restrict__ n_surv, int M, N... vocab_rows
 ) {
+    const ShardRows<N...> V{vocab_rows...};
     __shared__ float threshold[g16::kMaxWideRows];
     prim::pdl_wait<true>();
     const int tid = threadIdx.x, lane = tid & 31, v = blockIdx.x * 256 + tid;
@@ -483,13 +496,14 @@ __global__ __launch_bounds__(256) void g16_seed_kernel(
     prim::pdl_launch_dependents<true>();
 }
 
-// Raises the own thresholds to the maximum over the ranks. One thread per row of X.
+// Raises the own thresholds to the maximum over the RANKS ranks of the cluster. One thread per row of X.
+template <int RANKS>
 __global__ void g16_merge_kernel(const float* __restrict__ gathered, unsigned long long* __restrict__ best_lb, int M) {
     prim::pdl_wait<true>();
     const int m = threadIdx.x;
     if (m < M) {
         const double own = cert::cuda::p17c_ordered_u64_to_f64(best_lb[m]);
-        best_lb[m] = cert::cuda::p17c_f64_to_ordered_u64(g16::merge_threshold(own, gathered, M, m));
+        best_lb[m] = cert::cuda::p17c_f64_to_ordered_u64(g16::merge_threshold<RANKS>(own, gathered, M, m));
     }
     prim::pdl_launch_dependents<true>();
 }
@@ -601,7 +615,8 @@ struct Pass { // everything one pass reads and writes, all on the device
     const uint64_t *seeds = nullptr, *pos = nullptr;
     const float* temps = nullptr;
     const __nv_bfloat16* head = nullptr;  // [V, K]
-    LmHeadG16View planes{};
+    LmHeadG16View planes{};               // planes.vocab_local is V
+    int ranks = g16::kRanks;              // cluster size, for the threshold exchange: 4 or 3
 
     float* x_norms = nullptr;             // [M]
     unsigned long long *best_lb = nullptr, *seed_v = nullptr; // [M]
@@ -621,13 +636,14 @@ struct Pass { // everything one pass reads and writes, all on the device
     int sms = 48, scan_warps = 16;
     cudaStream_t stream = nullptr;
 
-    // Places the intermediate results of a pass of M rows. Sizes: g16::buffers_fit.
+    // Places the intermediate results of a pass of M rows. Sizes: g16::buffers_fit. Set planes first.
     void bind_scratch(void* scratch, int32_t* survivors, int M) {
+        const int V = planes.vocab_local;
         const auto place = [](auto*& p, void* base, size_t offset) {
             p = reinterpret_cast<std::decay_t<decltype(p)>>(static_cast<uint8_t*>(base) + offset);
         };
         if (M > g16::kMaxRows) {
-            const g16::WideLayout at = g16::wide_layout(sms);
+            const g16::WideLayout at = g16::wide_layout(V, sms);
             place(scores, scratch, at.scores);
             place(y1, scratch, at.y1);
             place(ub1, scratch, at.ub1);
@@ -638,7 +654,7 @@ struct Pass { // everything one pass reads and writes, all on the device
             place(masks2, survivors, at.masks2);
             return;
         }
-        const g16::ScratchLayout at = g16::scratch_layout(sms);
+        const g16::ScratchLayout at = g16::scratch_layout(V, sms);
         place(scores, scratch, at.scores);
         place(cand, scratch, at.cand);
         place(y1, scratch, at.y1);
@@ -650,41 +666,46 @@ struct Pass { // everything one pass reads and writes, all on the device
     const uint4* head4() const { return reinterpret_cast<const uint4*>(head); }
 };
 
-using ScanKernel = void (*)(const uint4*, const uint8_t*, const float*, Rows, float*, float*, uint64_t*, int);
-template <int MT>
-inline ScanKernel scan_kernel(int warps) {
-    if constexpr (MT > 16) return g16_stage1_kernel<MT, 16, 2>; // see scan_warps_for
+template <class... N>
+using ScanKernel = void (*)(const uint4*, const uint8_t*, const float*, Rows, float*, float*, uint64_t*, int, N...);
+template <int MT, class... N>
+inline ScanKernel<N...> scan_kernel(int warps) {
+    if constexpr (MT > 16) return g16_stage1_kernel<MT, 16, 2, N...>; // see scan_warps_for
     else switch (warps) {
-        case 24: return g16_stage1_kernel<MT, 24, 2>;
-        case 8:  return g16_stage1_kernel<MT, 8, 5>;
-        default: return g16_stage1_kernel<MT, 16, 2>;
+        case 24: return g16_stage1_kernel<MT, 24, 2, N...>;
+        case 8:  return g16_stage1_kernel<MT, 8, 5, N...>;
+        default: return g16_stage1_kernel<MT, 16, 2, N...>;
     }
 }
 // Wide passes always use 16 warps: 24 leave too few registers for four tiles, 8 too few loads in flight.
 template <int MT> constexpr int scan_warps_for(int warps) { return MT > 16 ? 16 : warps; }
 
-// Once per process, before the first launch or capture.
-inline cudaError_t configure(int max_rows = g16::kMaxRows) {
+template <class... N>
+inline cudaError_t configure_shard(int max_rows) {
     cudaError_t first = cudaSuccess;
     const auto set = [&](auto* kernel, size_t bytes) {
         const cudaError_t st = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
         if (first == cudaSuccess) first = st;
     };
-    for (int warps : {8, 16, 24}) { set(scan_kernel<8>(warps), kXSmem<8>); set(scan_kernel<16>(warps), kXSmem<16>); }
-    set(g16_stage2_kernel<8>, kXSmem<8>);
-    set(g16_stage2_kernel<16>, kXSmem<16>);
+    for (int warps : {8, 16, 24}) { set(scan_kernel<8, N...>(warps), kXSmem<8>); set(scan_kernel<16, N...>(warps), kXSmem<16>); }
+    set(g16_stage2_kernel<8, N...>, kXSmem<8>);
+    set(g16_stage2_kernel<16, N...>, kXSmem<16>);
     set(g16_seed_kernel, sizeof(ExactSmem<1>));
     set(g16_exact_kernel<16>, sizeof(ExactSmem<1>));
     const auto wide = [&](auto rows) {
         constexpr int MT = decltype(rows)::value;
-        set(scan_kernel<MT>(16), kXSmem<MT>);
-        set(g16_stage2_kernel<MT>, kXSmem<MT>);
+        set(scan_kernel<MT, N...>(16), kXSmem<MT>);
+        set(g16_stage2_kernel<MT, N...>, kXSmem<MT>);
         set(g16_exact_kernel<MT>, sizeof(ExactSmem<kTiles<MT>>));
     };
     if (max_rows > 16) wide(std::integral_constant<int, 32>{});
     if (max_rows > 32) wide(std::integral_constant<int, 48>{});
     if (max_rows > 48) wide(std::integral_constant<int, 64>{});
     return first;
+}
+// Once per process and shard size, before the first launch or capture.
+inline cudaError_t configure(int max_rows = g16::kMaxRows, int vocab_rows = g16::kVocabLocal) {
+    return vocab_rows == g16::kVocabLocal ? configure_shard<>(max_rows) : configure_shard<int>(max_rows);
 }
 
 template <class... E, class... A>
@@ -696,31 +717,34 @@ inline cudaError_t pdl(cudaStream_t stream, int grid, int threads, size_t smem, 
 
 enum class Upto { kScan, kSeeds, kStage2, kAll };
 
-template <int MT, class Exchange>
-inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchange, Upto upto) {
+template <int MT, class Exchange, class... N>
+inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchange, Upto upto, N... vocab_rows) {
     constexpr bool WIDE = MT > 16;
+    const int V = p.planes.vocab_local;
     using Mask = RowMask<MT>;
     auto *masks1 = static_cast<Mask*>(p.masks1), *masks2 = static_cast<Mask*>(p.masks2);
     const int warps = scan_warps_for<MT>(p.scan_warps);
     DS41_G16_TRY(pdl(p.stream, M, 256, 0, rt_cert_int8_xnorm_init_kernel<true>, p.x, p.x_norms, p.best_lb, p.seed_v, p.n_surv, M, K));
-    DS41_G16_TRY(pdl(p.stream, p.sms, warps * 32, kXSmem<MT>, scan_kernel<MT>(warps), p.x4(), p.planes.coarse, p.planes.bound1,
-                     p.rows(), p.y1, p.ub1, p.cand, M));
+    DS41_G16_TRY(pdl(p.stream, p.sms, warps * 32, kXSmem<MT>, scan_kernel<MT, N...>(warps), p.x4(), p.planes.coarse, p.planes.bound1,
+                     p.rows(), p.y1, p.ub1, p.cand, M, vocab_rows...));
     if (upto == Upto::kScan) return cudaSuccess;
     DS41_G16_TRY(pdl(p.stream, M, 256, sizeof(ExactSmem<1>), g16_seed_kernel, p.x4(), p.head4(), p.rows(), p.cand, p.sms * warps,
                      p.best_lb, p.wire, p.seed_scores, topk));
     if (upto == Upto::kSeeds) return cudaSuccess;
     if constexpr (!std::is_same_v<std::decay_t<Exchange>, std::nullptr_t>) {
         if (!exchange(static_cast<const float*>(p.wire), p.gathered, g16::threshold_bytes(M))) return cudaErrorUnknown;
-        DS41_G16_TRY(pdl(p.stream, 1, WIDE ? g16::kMaxWideRows : g16::kMaxRows, 0, g16_merge_kernel, p.gathered, p.best_lb, M));
+        DS41_G16_TRY(pdl(p.stream, 1, WIDE ? g16::kMaxWideRows : g16::kMaxRows, 0, p.ranks == 3 ? g16_merge_kernel<3> : g16_merge_kernel<4>,
+                         p.gathered, p.best_lb, M));
     }
     if constexpr (WIDE) {
-        DS41_G16_TRY(pdl(p.stream, (V + 255) / 256, 256, 0, g16_filter_wide_kernel, p.ub1, p.best_lb, p.ids1, masks1, p.n_surv, M));
+        DS41_G16_TRY(pdl(p.stream, (V + 255) / 256, 256, 0, g16_filter_wide_kernel<N...>, p.ub1, p.best_lb, p.ids1, masks1, p.n_surv, M,
+                         vocab_rows...));
     } else {
         DS41_G16_TRY(pdl(p.stream, (V + 255) / 256, 256, 0, cert::cuda::p17c_cert_filter_f32_m16_kernel<true>, p.ub1, p.best_lb, p.ids1,
                          masks1, p.n_surv, M, V, V));
     }
-    DS41_G16_TRY(pdl(p.stream, p.sms, 512, kXSmem<MT>, g16_stage2_kernel<MT>, p.x4(), p.planes.residual, p.planes.bound2, p.rows(), p.y1,
-                     p.best_lb, p.ids1, masks1, p.n_surv, p.ids2, masks2, p.y2, M));
+    DS41_G16_TRY(pdl(p.stream, p.sms, 512, kXSmem<MT>, g16_stage2_kernel<MT, N...>, p.x4(), p.planes.residual, p.planes.bound2, p.rows(),
+                     p.y1, p.best_lb, p.ids1, masks1, p.n_surv, p.ids2, masks2, p.y2, M, vocab_rows...));
     if (upto == Upto::kStage2) return cudaSuccess;
     // Exact scores of the survivors, then the best topk of them.
     constexpr int ET = WIDE ? MT : 16;
@@ -731,16 +755,23 @@ inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchan
                p.out_stride);
 }
 
-// exchange(own, all_ranks, bytes_per_rank) -> bool gathers the thresholds in the stream, nullptr keeps
-// the own ones. A failed exchange returns cudaErrorUnknown; the caller knows its own transport.
+template <class Exchange, class... N>
+inline cudaError_t launch_shard(const Pass& p, int M, int topk, Exchange&& exchange, Upto upto, N... vocab_rows) {
+    if (M <= 8)  return launch_rows<8>(p, M, topk, exchange, upto, vocab_rows...);
+    if (M <= 16) return launch_rows<16>(p, M, topk, exchange, upto, vocab_rows...);
+    if (M <= 32) return launch_rows<32>(p, M, topk, exchange, upto, vocab_rows...);
+    if (M <= 48) return launch_rows<48>(p, M, topk, exchange, upto, vocab_rows...);
+    return launch_rows<64>(p, M, topk, exchange, upto, vocab_rows...);
+}
+
+// exchange(own, all_ranks, bytes_per_rank) -> bool gathers the thresholds of p.ranks ranks in the stream, nullptr
+// keeps the own ones. A failed exchange returns cudaErrorUnknown; the caller knows its own transport.
 template <class Exchange>
 inline cudaError_t launch(const Pass& p, int M, int topk, Exchange&& exchange, Upto upto = Upto::kAll) {
     if (M < 1 || M > g16::kMaxWideRows || topk < 0 || topk > g16::kMaxTopK || !p.planes.valid()) return cudaErrorInvalidValue;
-    if (M <= 8)  return launch_rows<8>(p, M, topk, exchange, upto);
-    if (M <= 16) return launch_rows<16>(p, M, topk, exchange, upto);
-    if (M <= 32) return launch_rows<32>(p, M, topk, exchange, upto);
-    if (M <= 48) return launch_rows<48>(p, M, topk, exchange, upto);
-    return launch_rows<64>(p, M, topk, exchange, upto);
+    if (!std::is_same_v<std::decay_t<Exchange>, std::nullptr_t> && p.ranks != 4 && p.ranks != 3) return cudaErrorInvalidValue;
+    const int V = p.planes.vocab_local;
+    return V == g16::kVocabLocal ? launch_shard(p, M, topk, exchange, upto) : launch_shard(p, M, topk, exchange, upto, V);
 }
 #undef DS41_G16_TRY
 

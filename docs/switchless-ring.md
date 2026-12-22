@@ -157,7 +157,9 @@ With three Sparks and three cables, every node is one hop from both others. This
 - `DS41_VERBS` lists four devices in this order: two for the cable to the next rank, two for the cable to the previous rank. Both devices of a cable use the same GID index. If your ports are cabled the other way round, swap the two pairs.
 - The launcher starts with a smaller KV pool (`DS41_KV_TOKENS=2097152`) and Engram cache (`DS41_ENGRAM_CACHE_MIB=2048`), because each node holds a third of the model instead of a quarter. Raise them only after checking `MemAvailable`.
 - Every rank needs the same `DS41_PREFILL_CHUNK`. The example config sets `8192`; without it each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start.
-- Do not set `DS41_LMHEAD_G16=1` or `DS41_VISION_TP=1`: both need four ranks, and startup stops with an error. The packer rejects `--shard-vision` for the same reason. Leave the two variables unset, and the INT8 or BF16 LM head runs. The log lists the other features that stay off (`world_size=3 (TP3) keeps these off`).
+- Do not set `DS41_VISION_TP=1`: it needs four ranks, and startup stops with an error. The packer rejects `--shard-vision` for the same reason. The log lists the other features that stay off (`world_size=3 (TP3) keeps these off`).
+- The 4-bit LM head (`DS41_LMHEAD_G16`) is on by default, as on four nodes. Its planes take 248.6 MB per node, and the INT8 table is not loaded. `DS41_LMHEAD_G16=0` on every rank goes back to the INT8 or BF16 head.
+- Ranks 0 and 1 hold 24 attention heads. From 8 rows on, decode runs them as two overlapping blocks of 16 heads instead of three of 8. This choice is not timed yet. `DS41_DECODE_ATTN_HEAD_SPLIT=8` goes back to blocks of 8; ranks may differ in it.
 
 **Behind a switch (`DS41_TP3_SWITCHED=1`).** For a first start on three nodes of a switched four-node cluster, without recabling. Each node uses one port, as with four nodes:
 
@@ -189,6 +191,8 @@ make test-tp3-shard-oracle-gpu TP3_ORACLE_ARGS="$PACK"     # layers 0 and 20 of 
 ```
 
 Projections, attention, W1/W3, logits and sampled tokens must match bit for bit. The three-way sums after `wo_b` and W2 are compared with an exact FP64 sum, and their error may be at most 1.35 times that of four ranks (1.15 is expected, because three ranks round longer partial sums). `--tp4-pack DIR` also checks that a TP4 pack of the same checkpoint holds the same weights. The test ends with the times of the expert kernels at width 768 and 576. Stop the engine on that Spark first: the test needs about 5 GB.
+
+Two more tests cover single parts with three-rank sizes: `make test-p17g-attn-swa-gpu` compares the attention blocks for 24 heads, and `make test-tp3-lmhead-g16-gpu` compares the 4-bit LM head with the BF16 head on all three vocabulary shards.
 
 **Launch:**
 

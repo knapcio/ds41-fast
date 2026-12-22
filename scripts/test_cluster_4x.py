@@ -120,6 +120,12 @@ class LauncherTests(unittest.TestCase):
                          "DS41_KV_TOKENS=2097152 ", "DS41_ENGRAM_CACHE_MIB=2048 ", "DS41_KV_PACKED_ONLY=1 ",
                          "DS41_BATCH_INVARIANT_EXACT=1 ", "DS41_PACK_DIR=~/models/ds41-pack-tp3 "):
                 self.assertEqual(out.count(text), 3, text)
+        # The 4-bit LM head has kernels for three ranks. An explicit setting reaches all of them, unset is the default.
+        for value in ("1", "0"):
+            out = self.invoke(script=START3, config=f"DS41_ENV=(DS41_LMHEAD_G16={value} DS41_DECODE_M192_FAST=94)\n")
+            self.assertEqual(out.count(f"DS41_LMHEAD_G16={value} "), 3)
+            self.assertEqual("overrides fast default(s) (DS41_LMHEAD_G16=0)" in self.stderr, value == "0", self.stderr)
+        self.assertNotIn("DS41_LMHEAD_G16", self.invoke(script=START3))
         # The wrapper only adds --world-size 3; the four-node defaults never enable the 3-rank engine.
         for args in (["--world-size", "3"], ["--world-size=3"]):
             self.assertIn(f"{VERSION} TP3", self.invoke(*args))
