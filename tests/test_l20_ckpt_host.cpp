@@ -99,6 +99,72 @@ static void test_rank_rows() {
     REQUIRE(l20::rank_rows(5, 5, 0, 4).rows() == 0 && l20::rank_rows(0, 8, 4, 4).rows() == 0);
 }
 
+static void check_coverage(const l20::Meta& m, const l20::Plan& p);
+
+static void test_shapes() {
+    std::mt19937 rng(3);
+    for (int i = 0; i < 20000; ++i) {
+        l20::ChunkShape s;
+        s.start = 128 * int32_t(rng() % 500);
+        s.sharded = rng() % 4 != 0;
+        s.a_rows = s.sharded ? 640 + int32_t(rng() % 9000) : 1 + int32_t(rng() % 639);
+        s.b_rows = s.sharded && rng() % 2 ? 640 + int32_t(rng() % 7000) : 0;
+        const int32_t lo = s.start + int32_t(rng() % (s.end() - s.start)), hi = lo + 1 + int32_t(rng() % (s.end() - lo));
+        // Each row of [lo, hi) is kept by exactly one rank.
+        std::vector<int> kept(size_t(hi - lo), 0);
+        for (int r = 0; r < 4; ++r)
+            for (int half = 0; half < 2; ++half) {
+                const auto q = l20::shard_rows(s, half, r, lo, hi);
+                for (int32_t x = q.lo; x < q.hi; ++x) { REQUIRE(x >= lo && x < hi); ++kept[size_t(x - lo)]; }
+            }
+        REQUIRE(std::all_of(kept.begin(), kept.end(), [](int k) { return k == 1; }));
+        // The owner has every row of the window: own shard, 128 rows before it, or the tail of half A.
+        for (int32_t c = (s.start / 128 + 1) * 128; c <= s.end(); c += 128) {
+            const int o = l20::window_owner(s, c);
+            REQUIRE(o >= 0 && o < 4);
+            if (!s.sharded) continue;
+            const int half = c - 1 >= s.start + s.a_rows ? 1 : 0;
+            const auto own = l20::shard_rows(s, half, o, s.start, s.end());
+            for (int32_t x = c - 128; x < c; ++x) {
+                const bool before = x >= own.lo - 128 && x < own.hi;
+                const bool tail_a = half == 1 && x >= s.start + s.a_rows - 128 && x < s.start + s.a_rows;
+                REQUIRE(before || tail_a);
+            }
+        }
+        REQUIRE(l20::window_owner(s, s.start) == -1 && l20::window_owner(s, s.end() + 128) == -1);
+    }
+}
+
+// Five short turns after a long prompt: each must find a boundary near its end and all frontier rows.
+static void test_chain() {
+    int32_t P = 20000;
+    std::vector<l20::PieceRange> have{{l20::ChunkShape{16384, 3616, 0, true}, 16384, 20000}};
+    auto m = captured(P);
+    auto pv = cold_prov(P);
+    for (int turn = 0; turn < 5; ++turn) {
+        const int32_t next = P + 300;
+        const auto p = l20::plan(m, P - 1, next, C, pv, kTh);
+        REQUIRE(p.found && P - p.boundary <= 128);
+        check_coverage(m, p);
+        REQUIRE(l20::covered_from(l20::inherited(have, 0, p.boundary), p.boundary) <= p.frontier_from);
+        // The turn prefills [boundary, next) and inherits the rest.
+        const int32_t c = p.boundary;
+        auto b = l20::capture_boundaries(c, next - c, next, l20::kDefaultStep);
+        REQUIRE(!b.empty() && next - b[0] <= 128);
+        const auto own_only = l20::covered_from({{l20::ChunkShape{c, next - c, 0, false}, c, next}}, next);
+        REQUIRE(own_only > next + 300 - l20::kTrapRows); // without inheritance the next turn would fail
+        have = l20::inherited(have, l20::frontier_start(b.back(), 0), c);
+        have.push_back({l20::ChunkShape{c, next - c, 0, false}, c, next});
+        m.boundaries = b;
+        m.prompt_len = next;
+        m.frontier_lo = l20::covered_from(have, next);
+        pv.adopt_checkpoint(c);
+        pv.observe_prefill_chunk(c, next - c, next, C, kTh, true);
+        P = next;
+    }
+    REQUIRE(l20::covered_from({{{}, 0, 100}, {{}, 200, 300}}, 300) == 200); // a gap ends the coverage
+}
+
 // Every row that the resumed run reads is restored, shared or computed by it.
 static void check_coverage(const l20::Meta& m, const l20::Plan& p) {
     const int32_t c = p.boundary, P = p.prompt_len;
@@ -190,7 +256,9 @@ int main() {
     test_env();
     test_boundaries();
     test_rank_rows();
+    test_shapes();
     test_plan();
+    test_chain();
     test_fuzz();
     test_cost_and_memory();
     std::printf("PASS l20 ckpt host\n");

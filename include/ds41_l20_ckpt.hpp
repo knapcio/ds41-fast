@@ -120,6 +120,68 @@ inline constexpr RowRange rank_rows(int32_t lo, int32_t hi, int32_t rank, int32_
     return {a, std::min(hi, a + stride)};
 }
 
+// Which rank holds which rows of a prefill chunk when it enters layer 20. Every rank derives this from the
+// chunk alone, so a capture needs no exchange: each rank keeps the rows it has, and a resume gathers them.
+//   sharded: two halves (ping-pong, b_rows > 0) or one block, each split into contiguous quarters;
+//   not sharded (chunks below the SP limit): all ranks have all rows, and each keeps a quarter.
+struct ChunkShape {
+    int32_t start = 0;
+    int32_t a_rows = 0;
+    int32_t b_rows = 0;
+    bool sharded = false;
+
+    int32_t end() const noexcept { return start + a_rows + b_rows; }
+    bool operator==(const ChunkShape& o) const noexcept {
+        return start == o.start && a_rows == o.a_rows && b_rows == o.b_rows && sharded == o.sharded;
+    }
+};
+// Rows of half 0 or 1 that `rank` keeps, cut to [lo, hi).
+inline constexpr RowRange shard_rows(const ChunkShape& s, int32_t half, int32_t rank, int32_t lo, int32_t hi,
+                                     int32_t world = ds41::kWorldSize) noexcept {
+    const int32_t h0 = half == 0 ? s.start : s.start + s.a_rows;
+    const int32_t h1 = half == 0 ? s.start + s.a_rows : s.end();
+    if (!s.sharded) return half == 0 ? rank_rows(std::max(lo, s.start), std::min(hi, s.end()), rank, world) : RowRange{};
+    const RowRange q = rank_rows(h0, h1, rank, world);
+    const RowRange c{std::max(q.lo, lo), std::min(q.hi, hi)};
+    return c.rows() > 0 ? c : RowRange{};
+}
+// The rank that has all of window(c) after the chunk: the one whose shard holds row c - 1. It got the rows
+// before its shard with the boundary exchange, and those before half B with the ring commit of half A.
+inline constexpr int32_t window_owner(const ChunkShape& s, int32_t c, int32_t world = ds41::kWorldSize) noexcept {
+    if (c - ds41::kSwaWindow < s.start || c > s.end()) return -1;
+    if (!s.sharded) return 0;
+    for (int32_t half = 0; half < 2; ++half) {
+        for (int32_t r = 0; r < world; ++r) {
+            if (shard_rows(s, half, r, c - 1, c, world).rows() == 1) return r;
+        }
+    }
+    return -1;
+}
+
+// Frontier rows [lo, hi) of one chunk. A slot has a list of them, oldest first and without gaps: a short
+// turn adds its own rows to those it takes over from the slot it continued.
+struct PieceRange {
+    ChunkShape shape{};
+    int32_t lo = 0;
+    int32_t hi = 0;
+};
+// First row covered without a gap up to `end`, or `end` if none.
+inline int32_t covered_from(const std::vector<PieceRange>& pieces, int32_t end) noexcept {
+    int32_t at = end;
+    for (auto it = pieces.rbegin(); it != pieces.rend() && it->hi >= at && it->lo < at; ++it) at = it->lo;
+    return at;
+}
+// What a slot that continues at `hit` keeps of its donor: pieces cut to [lo, hit).
+inline std::vector<PieceRange> inherited(const std::vector<PieceRange>& donor, int32_t lo, int32_t hit) {
+    std::vector<PieceRange> out;
+    for (PieceRange p : donor) {
+        p.lo = std::max(p.lo, lo);
+        p.hi = std::min(p.hi, hit);
+        if (p.lo < p.hi) out.push_back(p);
+    }
+    return out;
+}
+
 // What a slot offers. Rank 0 keeps one per slot next to the data.
 struct Meta {
     int32_t prompt_len = 0;
