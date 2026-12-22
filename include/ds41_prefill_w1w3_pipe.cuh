@@ -24,7 +24,7 @@
 //   early on the comm stream; it then runs right after the pass. W2 needs it
 //   no sooner.
 //
-//   DS41_PREFILL_W1W3_PIPE_SINGLE=1 (opt-in) also runs it on one Mode 4 chunk
+//   DS41_PREFILL_W1W3_PIPE_SINGLE (default 1) also runs it on one Mode 4 chunk
 //   of 14,336 to 16,384 rows. Coupled Mode 4 reserves band 0 on the comm stream
 //   right after W1/W3, so the caller makes the comm stream wait for the end of
 //   the pass and no high-priority kernel is ever queued behind it.
@@ -54,9 +54,10 @@ inline constexpr bool use_w1w3_pipe(int m, bool p43a, bool sized, bool ready, bo
     return p43a && !sized && ready && maps && num_sms > 0 && cap > compute_max_work_items(m, 576);
 }
 
-// DS41_PREFILL_W1W3_PIPE_SINGLE: off by default, only "1" turns it on. It needs
-// DS41_PREFILL_W1W3_PIPE=1 as well, which configures the kernel and builds the maps.
-inline bool parse_w1w3_pipe_single(const char* v) noexcept { return v && std::strcmp(v, "1") == 0; }
+// DS41_PREFILL_W1W3_PIPE_SINGLE: on by default since v0.15.0. Unset, empty or "1" = on, anything else
+// keeps P24D for single chunks. It needs DS41_PREFILL_W1W3_PIPE=1 as well, which configures the kernel
+// and builds the maps.
+inline bool parse_w1w3_pipe_single(const char* v) noexcept { return !v || v[0] == '\0' || std::strcmp(v, "1") == 0; }
 
 inline bool env_w1w3_pipe_single() noexcept {
     static const bool on = parse_w1w3_pipe_single(std::getenv("DS41_PREFILL_W1W3_PIPE_SINGLE"));

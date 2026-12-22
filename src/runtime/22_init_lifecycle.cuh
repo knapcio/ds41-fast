@@ -1525,7 +1525,7 @@ bool Ds41Tp4Runtime::init(
         }
     }
     {
-        // DS41_DECODE_M192_FAST (default 0): 65..192 rows. Silent while it is off.
+        // DS41_DECODE_M192_FAST (default 94): 65..192 rows. Silent while it is off.
         namespace m192 = ds41::m192_fast;
         const unsigned m = decode_m192_mask_;
         const bool known = m192::snapshot().known;

@@ -3309,7 +3309,7 @@ private:
     l2pf_windows::Span l2pf_head_span_{}; // DS41_L2PF_W1_WQB_TAIL: LM head behind the running segment, or empty
     bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
     bool           forward_is_prefill_    = false; // true while forward_tokens runs a prefill batch
-    unsigned       decode_m192_mask_      = 0u;    // DS41_DECODE_M192_FAST (default 0, startup snapshot)
+    unsigned       decode_m192_mask_      = 0u;    // DS41_DECODE_M192_FAST (default 94, startup snapshot)
     // One bit of it for this pass. False for every prefill chunk, whatever its size, and for sharded prefill.
     bool m192_on(unsigned bit, int M, bool force_prefill_kernels = false, bool sp_active = false) const noexcept;
     // DS41_MHC_SHARDED (default 1, attention-only; 0 = off): 30-CTA quarter-sharded
@@ -3406,7 +3406,7 @@ private:
     bool           p32k_w2_smem_ready_      = false;
     int            p32k_inter_rank_         = 0;
     bool           w1w3_pipe_ready_         = false; // DS41_PREFILL_W1W3_PIPE=1 and its kernel is configured (startup snapshot)
-    bool           w1w3_pipe_single_        = false; // the same kernel for single chunks: DS41_PREFILL_W1W3_PIPE_SINGLE=1
+    bool           w1w3_pipe_single_        = false; // the same kernel for single chunks: DS41_PREFILL_W1W3_PIPE_SINGLE (default 1)
     int            p32k_shared_inter_max_   = 0;
     ds41::paired_32k::Paired32kDiag paired_32k_diag_{};
     uint8_t*       d_p32k_moe_ag_           = nullptr; // [max_m_pad4, 5376] Chunk 1 A2+B2 packed MoE AG

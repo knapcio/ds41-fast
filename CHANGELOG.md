@@ -9,12 +9,17 @@
 - **Generation timeouts (`DS41_REQ_TIMEOUT_SECS` / `DS41_STREAM_TIMEOUT_SECS`):** raised defaults from 15m / 30m to 1h (3600 s) / 2h (7200 s) to match the 128K `max_tokens` ceiling, and setting `0` disables the wall-clock cap (client disconnect still cancels immediately).
 - **Pre-boot compaction (`scripts/cluster_4x_start.sh`):** attempts best-effort `drop_caches=3` before `compact_memory=1` when `DS41_PREBOOT_COMPACT=1`.
 
-### Performance & Opt-in
+### Performance & Defaults
 
+Both new defaults keep every output bit. `0` turns each off, and the launcher names them if an older config still sets them to `0`.
+
+- **Pipelined W1/W3 for single prefill chunks (`DS41_PREFILL_W1W3_PIPE_SINGLE`, new, default `1`):** runs the pipelined W1/W3 kernel of paired 32K prefill on single Mode 4 chunks of 14,336 to 16,384 rows too. Four nodes: `15,931 → 16,620 tok/s` at 16K (+4.3%) and about `+300 tok/s` at 32K, byte-identical on CUDA 13.5 and 13.0, with no change in staggered C4 (`13.82` and `13.81 s`).
+- **Decode steps of 65 to 192 rows (`DS41_DECODE_M192_FAST`, new, default `94`):** sharded attention and Engram reads, the shared expert beside the router and a single router kernel now reach 192 rows instead of 128, and the 4-bit LM head reaches 192 instead of 64. Four nodes at C=64: `548.0 → 563.9 tok/s` (+2.9%) with identical output, and no change at C=1 to C=16. All four ranks need the same value (startup agreement). Bit `128` (planner prices above 64 rows) stays opt-in: `222` reached `558.1 tok/s`. Bit `32` (one W1/W3 kernel from 160 rows) is slower and stays out.
 - **Engram cuBLASLt prewarm & rank-aligned 2,304-row SP grid (`DS41_ENGRAM_SP_GRID`, default `1`):** prewarms `engram.wkv` scale copies at boot and steps SP Engram projections in rank-aligned chunks up to 2,304 rows (one 2,304-row and one 1,792-row cuBLASLt call per rank instead of falling back to K128/small kernels). Verified 0-ULP byte-identical (`5,129/5,129` across `1,025..2,304` rows) on real L1/L14 weights.
+
+### Opt-in
+
 - **TP4 Vision Encoder (`DS41_VISION_TP`, new, opt-in, default `0`):** shards the 1214 Vision Encoder across all 4 ranks (PR #49 by Christopher Owen, with worker completion ACKs and fail-closed ring fault checks).
-- **Pipelined W1/W3 for single prefill chunks (`DS41_PREFILL_W1W3_PIPE_SINGLE`, new, opt-in, default `0`):** runs the pipelined W1/W3 kernel on single Mode 4 chunks of 14,336 to 16,384 rows.
-- **Decode steps of 129 to 192 rows (`DS41_DECODE_M192_FAST`, new, opt-in, default `0`):** extends sharded reads, shared/router overlap, single-kernel router, and 4-bit LM head to `M=65..192` (`1` = mask `94`, `222` adds cliff-aware `CostTable`).
 - **Layer-20 checkpoints (`DS41_L20_CKPT`, new, opt-in, default `0`):** saves 512 MiB/rank of Layer-20 checkpoints (`DS41_L20_CKPT_MIB`) to skip layers 0–19 on edited/thinking prefix tails that miss full KV checkpoints.
 - **Engram NVMe diagnostics (`DS41_ENGRAM_KEEPALIVE_ROTATE`, `DS41_ENGRAM_STALL_LOG`, opt-in, default `0`).**
 

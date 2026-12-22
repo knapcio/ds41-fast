@@ -338,9 +338,9 @@ constexpr int kSingleRows[] = {14336, 14337, 15463, 16383, 16384};
 
 void test_w1w3_pipe_single_gate() {
     using namespace ds41::prefill_w1w3_p24d;
-    // Off by default. Only "1" turns it on.
-    assert(parse_w1w3_pipe_single("1"));
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "1x", "true"}) assert(!parse_w1w3_pipe_single(v));
+    // On by default since v0.15.0. Anything but "1" turns it off.
+    for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) assert(parse_w1w3_pipe_single(v));
+    for (const char* v : {"0", "2", "1x", "true"}) assert(!parse_w1w3_pipe_single(v));
     // The switch of the paired path keeps its meaning.
     assert(!parse_w1w3_pipe("2"));
 

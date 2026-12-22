@@ -20,12 +20,13 @@ namespace pb = ds41::profiled_budget;
     std::fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 
 static_assert(m192::kMaxM == pb::kExtMaxRows && m192::kMinM == m192::kBaseMaxM + 1);
-// "1" is the set that was faster on a GB10. One W1/W3 kernel was 10 to 12 ms slower from 160 rows on, and
-// the planner prices were measured without the other bits, so both need their own bit.
+// The default (and "1") is the set that was faster on a GB10. One W1/W3 kernel was 10 to 12 ms slower from
+// 160 rows on, and the planner prices were measured without the other bits, so both need their own bit.
 static_assert(m192::kAll == (2 | 4 | 8 | 16 | 64) && (m192::kAll & (m192::kOneW1W3 | m192::kCostKnots)) == 0);
+static_assert(m192::kDefaultMask == m192::kAll); // since v0.15.0
 
 static void parser() {
-    CHECK(m192::parse(nullptr) == 0u && m192::parse("") == 0u && m192::parse("0") == 0u);
+    CHECK(m192::parse(nullptr) == 94u && m192::parse("") == 94u && m192::parse("0") == 0u);
     CHECK(m192::recognised(nullptr) && m192::recognised("") && m192::recognised("0"));
     CHECK(m192::parse("1") == 94u && m192::parse("94") == 94u && m192::recognised("1"));
     CHECK(!m192::kernel_on(m192::parse("1"), m192::kOneW1W3, 160, true, true));
@@ -37,6 +38,19 @@ static void parser() {
     }
     for (const char* v : {"-2", "+2", " 2", "2 ", "02", "00", "2,4", "0x2", "on", "4294967298", "18446744073709551618"})
         CHECK(m192::parse(v) == 0u && !m192::recognised(v));
+}
+
+// "0" is the way back to v0.14.0: no gate opens, the buffers and the startup digest are the old ones.
+static void off_path() {
+    setenv("DS41_DECODE_M192_FAST", "0", 1);
+    const unsigned off = m192::from_env();
+    unsetenv("DS41_DECODE_M192_FAST");
+    CHECK(off == 0u && m192::from_env() == m192::kDefaultMask);
+    for (unsigned b = 2; b <= m192::kCostKnots; b *= 2) for (int M = 0; M <= 260; ++M)
+        CHECK(!m192::kernel_on(off, b, M, true, true));
+    CHECK(m192::shard_scratch_rows(off, 128) == 128 && m192::head_parts_max_rows(off, 64) == 0);
+    CHECK(m192::startup_tag(off) == 0u && m192::fold_startup_agreement(12345u, off) == 12345u);
+    CHECK(!pb::Config::from_env(off).cost.wide && pb::Config::from_env(off).table_digest() == 0u);
 }
 
 static void gates() {
@@ -185,19 +199,20 @@ static void prices() {
     CHECK(pb::Config::from_env(0u).table_rejected && pb::Config::from_env(0u).table_digest() == 0u);
     unsetenv("DS41_PROFILED_BUDGET_TABLE");
 
-    // main() has read the mask as 0. A later change must reach neither the kernels nor the planner: a second
-    // engine would otherwise price rows for kernels it does not run.
+    // main() has read the default mask. A later change must reach neither the kernels nor the planner: a
+    // second engine would otherwise price rows for kernels it does not run.
     setenv("DS41_DECODE_M192_FAST", "254", 1);
-    CHECK(m192::from_env() == 254u && m192::mask() == 0u && m192::snapshot().known);
+    CHECK(m192::from_env() == 254u && m192::mask() == m192::kDefaultMask && m192::snapshot().known);
     CHECK(!pb::Config::from_env().cost.wide && pb::Config::from_env().table_digest() == 0u);
     unsetenv("DS41_DECODE_M192_FAST");
 }
 
 int main() {
     unsetenv("DS41_DECODE_M192_FAST");
-    CHECK(m192::from_env() == 0u && m192::mask() == 0u);
+    CHECK(m192::from_env() == 94u && m192::mask() == 94u && m192::snapshot().known);
     CHECK(ds41::conc_unify::decode_max_m(nullptr) == m192::kMaxM);
     parser();
+    off_path();
     gates();
     sharded_reads();
     head_parts();

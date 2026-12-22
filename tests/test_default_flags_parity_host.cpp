@@ -293,13 +293,19 @@ int main() {
     assert(ds41::m32_fast::parse64(std::getenv("DS41_DECODE_M64_FAST")) == 14u);
     assert(ds41::m32_fast::startup_tag(ds41::m32_fast::kDefaultMask) == 0ULL);
     assert(ds41::m32_fast::startup_tag(ds41::m32_fast::mask()) != 0ULL);
-    // Opt-in: 129..192 rows. Off leaves the startup digest and the planner prices of v0.14.0.
-    assert(ds41::m192_fast::mask() == 0u && ds41::m192_fast::startup_tag(ds41::m192_fast::mask()) == 0ULL);
+    // v0.15.0: 65..192 rows, without the slower single W1/W3 kernel (32) and the planner prices (128).
+    // Sharded reads and head parts change collectives, so the mask is part of the startup digest.
+    assert(ds41::m192_fast::mask() == 94u && ds41::m192_fast::kDefaultMask == 94u);
+    assert(ds41::m192_fast::startup_tag(ds41::m192_fast::mask()) != 0ULL);
     assert(!ds41::profiled_budget::Config::from_env().cost.wide);
+    // "0" is the way back: no kernel bit, and the startup digest of v0.14.0.
+    setenv("DS41_DECODE_M192_FAST", "0", 1);
+    assert(ds41::m192_fast::from_env() == 0u && ds41::m192_fast::startup_tag(ds41::m192_fast::from_env()) == 0ULL);
+    unsetenv("DS41_DECODE_M192_FAST");
     assert(ds41::force_prefill_fast::mask() == 15u); // without the opt-in bit 16: BINV=1 would then shard from 256 rows
     assert(ds41::l2pf_windows::w1_tail_enabled() == true);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe() == true);
-    assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe_single() == false); // opt-in
+    assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe_single() == true); // since v0.15.0
     assert(ds41::csa2_prune::env_prefill_indexer_q8() == true);
     assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == false);
     {

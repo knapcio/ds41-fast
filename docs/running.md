@@ -28,7 +28,7 @@ The default transport uses a **200G RoCE switch** for the full mesh of six rank 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.14.0 uses startup protocol revision 20.** Upgrade all four ranks together: a cluster that mixes it with an older version refuses to start.
+**v0.15.0 keeps startup protocol revision 20 of v0.14.0, but its defaults change what the ranks exchange.** Upgrade all four ranks together: a cluster that mixes it with an older version refuses to start.
 
 **Always update both files together, on all four nodes.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the four nodes.
 
@@ -336,6 +336,7 @@ Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continua
 | 9,729 | W2 band count |
 | 12,000 | P24D warp-specialized variant |
 | 12,288 | Asymmetric A/B split |
+| 14,336 | Pipelined W1/W3 kernel for a single chunk, up to 16,384 rows. Same output (`DS41_PREFILL_W1W3_PIPE_SINGLE`, `make test-w1w3-pipe-single-gpu`) |
 | 16,384 | L2 pinning |
 
 `tests/prefill_thresholds.txt` lists every row-count comparison in the prefill sources. `test_prefill_thresholds_host` fails when one changes.

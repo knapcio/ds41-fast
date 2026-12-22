@@ -627,6 +627,12 @@ int main() {
         // DS41_DECODE_M192_FAST: off is the digest from before the flag. A rank with another mask would
         // shard other reads and miss exchanges of the LM head.
         CHECK(ds41::m192_fast::fold_startup_agreement(base_d, 0u) == base_d);
+        CHECK(ds41::m192_fast::fold_startup_agreement(base_d, ds41::m192_fast::parse("0")) == base_d);
+        // Unset, empty, "1" and "94" are one setting, on since v0.15.0: ranks may mix them, but not with "0".
+        CHECK(ds41::m192_fast::fold_startup_agreement(base_d, ds41::m192_fast::parse(nullptr)) != base_d);
+        for (const char* v : {"", "1", "94"})
+            CHECK(ds41::m192_fast::fold_startup_agreement(base_d, ds41::m192_fast::parse(v)) ==
+                  ds41::m192_fast::fold_startup_agreement(base_d, ds41::m192_fast::parse(nullptr)));
         for (unsigned mask : {2u, 4u, 32u, 64u, 128u, static_cast<unsigned>(ds41::m192_fast::kAll),
                               static_cast<unsigned>(ds41::m192_fast::kKnown)}) {
             auto c_m192 = make_cluster(true);

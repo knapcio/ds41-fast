@@ -7,9 +7,9 @@
 // falls back to unsharded reads, more kernels per layer and a serial shared
 // expert, so 160 rows cost far more than the slope from 64 to 128 predicts.
 // `DS41_DECODE_M192_FAST` is a decimal bit mask that lifts these limits with
-// kernels that already exist. Default 0 = off, the dispatch of v0.14.0.
-// "1" = 94 = bits 2, 4, 8, 16 and 64, the ones that were faster on a GB10. Any
-// other value is the sum of the bits below.
+// kernels that already exist. Default 94 = bits 2, 4, 8, 16 and 64 since
+// v0.15.0, the ones that were faster on a GB10; "1" means the same. 0 = off, the
+// dispatch of v0.14.0. Any other value is the sum of the bits below.
 //
 //   2   M = 129..192  attention: wq_a + wkv are read by row shard and gathered,
 //           with the fused q/kv norm + RoPE and the fused wq_b + RoPE behind
@@ -21,13 +21,14 @@
 //           top-6 + CSR kernel instead of four.
 //   32  M = 129..192  routed W1/W3 stay one kernel. Without it, passes from 160
 //           rows on split the experts by size into three kernels. SLOWER, so not
-//           part of "1": with skewed routing one GB10 took 10.5 ms more per step
-//           at 160 rows and 11.7 ms more at 192. Kept for comparisons.
+//           part of the default: with skewed routing one GB10 took 10.5 ms more
+//           per step at 160 rows and 11.7 ms more at 192. Kept for comparisons.
 //   64  M = 65..192   LM head: the 4-bit head (at most 64 rows) runs in 2 or 3
 //           parts, instead of the INT8 or the BF16 head.
 //   128 planner only: the profiled budget prices 80, 96, 128, 160 and 192 rows
-//           one by one instead of with a flat price per row above 64. Not part of
-//           "1": its built-in prices were measured without the other bits.
+//           one by one instead of with a flat price per row above 64. Opt-in: its
+//           built-in prices were measured without the other bits, and on four nodes
+//           222 (the default plus this bit) was slower at C=64 than 94.
 //
 // Bits 2 to 32 need DS41_BATCH_INVARIANT_EXACT=1. There every kernel on either
 // side of the switch accumulates in ascending K, so outputs are bit-identical
@@ -60,16 +61,19 @@ enum Bits : unsigned {
 };
 static_assert(kAll == 94u && kKnown == 254u);
 
+inline constexpr unsigned kDefaultMask = kAll; // since v0.15.0
+
 inline constexpr int kBaseMaxM = 128; // where these paths end without their bit
 inline constexpr int kMinM     = 129;
 inline constexpr int kMaxM     = 192;
 inline constexpr int kMinHeadM = 65;
 
-// Unset, empty or "0": off. "1": kAll. An even decimal number up to kKnown, without sign, space
-// or leading zero: that mask. Anything else is off, and init prints a warning.
+// Unset or empty: kDefaultMask. "0": off. "1": kAll. An even decimal number up to kKnown, without
+// sign, space or leading zero: that mask. Anything else is off, and init prints a warning.
 inline constexpr bool parse_into(const char* v, unsigned& out) noexcept {
-    out = 0u;
+    out = kDefaultMask;
     if (v == nullptr || v[0] == '\0') return true;
+    out = 0u;
     if (v[0] == '1' && v[1] == '\0') { out = kAll; return true; }
     unsigned bits = 0u;
     for (const char* p = v; *p != '\0'; ++p) {
@@ -98,7 +102,7 @@ inline unsigned from_env() noexcept { return parse(std::getenv("DS41_DECODE_M192
 // Read once per process. The kernels, the planner prices and the startup agreement of every engine use
 // this value, also when the variable changes before a second engine is created.
 struct Snapshot {
-    unsigned mask  = 0u;
+    unsigned mask  = kDefaultMask;
     bool     known = true; // false: not a valid value, so off
 };
 inline const Snapshot& snapshot() noexcept {
