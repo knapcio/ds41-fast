@@ -18,6 +18,8 @@
 #                         With 3: three DS41_HOSTS and DS41_PEERS, four DS41_VERBS devices, and the defaults
 #                         DS41_PACK_DIR=~/models/ds41-pack-tp3, DS41_KV_TOKENS=2097152, DS41_ENGRAM_CACHE_MIB=2048,
 #                         DS41_ENABLE_TP3=1. See docs/switchless-ring.md.
+#                         DS41_TP3_SWITCHED=1 uses one port per node behind a RoCE switch instead of the ring:
+#                         RoCE addresses in DS41_PEERS and two DS41_VERBS devices, as with four nodes.
 #   --dry-run             Validate settings and print the exact 4 remote commands without running SSH.
 #   -h, --help            Show this help text.
 #
@@ -30,6 +32,7 @@
 #   DS41_PEERS_RAIL1      Legacy secondary list (unused by the engine)
 #                         (default: "192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611")
 #   DS41_VERBS            Two devices sharing the first GID index (default: "rocep1s0f0:3,roceP2p1s0f0:3")
+#   DS41_TP3_SWITCHED     Three nodes behind a RoCE switch, one port each (0|1; default: 0, --world-size 3 only)
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)
 #   DS41_LIB              Path to libds41_fast.so on each node  (default: ~/ds41-run/libds41_fast.so)
 #   DS41_PACK_DIR         Directory holding rank{0..3}.ds41     (default: ~/models/ds41-pack-tp4)
@@ -73,7 +76,7 @@ SETTINGS="DS41_HOSTS DS41_PEERS DS41_PEERS_RAIL1 DS41_VERBS DS41_SERVE_BIN DS41_
   DS41_PACK_DIR DS41_PACK_MANIFEST DS41_TOKENIZER DS41_GLP_FILE DS41_GLP_ALPHA DS41_MAX_SLOTS
   DS41_KV_PACKED_ONLY DS41_ENGRAM_SAFETY_FLOOR_MIB DS41_VISION DS41_VISION_PACK
   DS41_KV_TOKENS DS41_MAX_MODEL_LEN DS41_PORT DS41_MIN_FREE_MIB DS41_PREBOOT_COMPACT DS41_CUDA_LIB_DIR
-  DS41_RUN_DIR DS41_HEALTH_TIMEOUT DS41_STOP_TIMEOUT DS41_SSH DS41_EXTRA_ARGS DS41_ENV"
+  DS41_RUN_DIR DS41_HEALTH_TIMEOUT DS41_STOP_TIMEOUT DS41_SSH DS41_EXTRA_ARGS DS41_ENV DS41_TP3_SWITCHED"
 
 usage() { awk 'NR == 1 { next } /^$/ { exit } { sub(/^# ?/, ""); print }' "$0"; }
 die()   { echo "$SCRIPT_NAME: $*" >&2; exit 1; }
@@ -221,13 +224,15 @@ DEF_PEERS_RAIL1="192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611
 DEF_VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 DEF_KV_TOKENS=20971520
 DEF_ENGRAM_CACHE_MIB=8192
+DS41_TP3_SWITCHED="${DS41_TP3_SWITCHED:-0}"
 if [[ "$WORLD_SIZE" == 3 ]]; then
-  # Port 0 goes to the next rank, port 1 to the previous one. A third of the model per node leaves less
-  # memory than a quarter, so the KV pool and the Engram cache start smaller.
+  # Direct cables: port 0 goes to the next rank, port 1 to the previous one. Behind a switch port 0 serves both.
+  # A third of the model per node leaves less memory than a quarter, so the KV pool and the Engram cache
+  # start smaller.
   DEF_HOSTS="${DEF_HOSTS% *}"
   DEF_PEERS="${DEF_PEERS%,*}"
   DEF_PEERS_RAIL1="${DEF_PEERS_RAIL1%,*}"
-  DEF_VERBS="rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3"
+  [[ "$DS41_TP3_SWITCHED" == 1 ]] || DEF_VERBS="${DEF_VERBS},rocep1s0f1:3,roceP2p1s0f1:3"
   DEF_KV_TOKENS=2097152
   DEF_ENGRAM_CACHE_MIB=2048
 fi
@@ -305,6 +310,7 @@ env_default DS41_GRAPH_NODE_PRIO=0
 env_default "DS41_KV_PACKED_ONLY=${DS41_KV_PACKED_ONLY:-1}"
 env_default "DS41_ENGRAM_SAFETY_FLOOR_MIB=${DS41_ENGRAM_SAFETY_FLOOR_MIB:-4096}"
 if [[ "$WORLD_SIZE" == 3 ]]; then env_default DS41_ENABLE_TP3=1; fi # the engine refuses 3 ranks without it
+if [[ "$DS41_TP3_SWITCHED" == 1 ]]; then env_default DS41_TP3_SWITCHED=1; fi
 
 # ---------------------------------------------------------------------------------------------------------
 # Validation (fail closed)
@@ -343,6 +349,8 @@ validate_peer_list() {
 
 validate_config() {
   local i j n p nl=$'\n'
+  [[ "$DS41_TP3_SWITCHED" =~ ^[01]$ ]] || die "DS41_TP3_SWITCHED must be 0 or 1 (got '$DS41_TP3_SWITCHED')"
+  [[ "$WORLD_SIZE" == 3 || "$DS41_TP3_SWITCHED" == 0 ]] || die "DS41_TP3_SWITCHED=1 needs --world-size 3"
   [[ ${#HOSTS[@]} -eq $WORLD_SIZE ]] || die "DS41_HOSTS must list exactly $WORLD_SIZE hosts (got ${#HOSTS[@]})"
   for i in $RANKS; do
     [[ "${HOSTS[$i]}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]] || die "invalid host at rank $i: '${HOSTS[$i]}'"
@@ -353,7 +361,7 @@ validate_config() {
   validate_peer_list DS41_PEERS "${PEER_LIST[@]}"
   if [[ "$DRY_RUN" == 0 ]]; then
     local addr_kind="RoCE IPv4"
-    [[ "$WORLD_SIZE" == 3 ]] && addr_kind="management-LAN IPv4"
+    [[ "$WORLD_SIZE" == 3 && "$DS41_TP3_SWITCHED" == 0 ]] && addr_kind="management-LAN IPv4"
     for i in $RANKS; do
       p="${PEER_LIST[$i]}"
       if is_rfc5737_ip "${p%:*}"; then
@@ -362,9 +370,9 @@ validate_config() {
     done
   fi
   validate_peer_list DS41_PEERS_RAIL1 "${PEER_LIST_R1[@]}"
-  if [[ "$WORLD_SIZE" == 3 ]]; then
+  if [[ "$WORLD_SIZE" == 3 && "$DS41_TP3_SWITCHED" == 0 ]]; then
     [[ "$DS41_VERBS" =~ ^([A-Za-z0-9_]+:[0-9]+,){3}[A-Za-z0-9_]+:[0-9]+$ ]] \
-      || die "DS41_VERBS must be exactly four <ib_dev>:<gid_idx> pairs with 3 ranks: two for the cable to the next rank, two for the previous one (got '$DS41_VERBS')"
+      || die "DS41_VERBS must be exactly four <ib_dev>:<gid_idx> pairs with 3 ranks: two for the cable to the next rank, two for the previous one; behind a switch set DS41_TP3_SWITCHED=1 (got '$DS41_VERBS')"
   else
     [[ "$DS41_VERBS" =~ ^[A-Za-z0-9_]+:[0-9]+,[A-Za-z0-9_]+:[0-9]+$ ]] \
       || die "DS41_VERBS must be exactly two <ib_dev>:<gid_idx> pairs (got '$DS41_VERBS')"
@@ -413,6 +421,9 @@ validate_config() {
       DS41_ENABLE_TP3=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "DS41_ENABLE_TP3 must be 0 or 1"
         [[ "$WORLD_SIZE" == 4 || "$p" == DS41_ENABLE_TP3=1 ]] || die "the engine refuses 3 ranks with DS41_ENABLE_TP3=0" ;;
+      DS41_TP3_SWITCHED=*)
+        [[ "$p" == "DS41_TP3_SWITCHED=$DS41_TP3_SWITCHED" && "$DS41_TP3_SWITCHED" == 1 ]] \
+          || die "DS41_ENV cannot override launcher setting DS41_TP3_SWITCHED; set it on its own line or in the environment" ;;
       DS41_SPARKNET_MAP=?*|DS41_TRANSPORT=sparknet)
         [[ "$WORLD_SIZE" == 4 ]] || die "${p%%=*} selects the 4-node ring transport; remove it from DS41_ENV for 3 ranks" ;;
       DS41_GLP_FUSED=*|DS41_GLP_FUSED_FFN=*|DS41_GLP_FUSED_AG=*) ;;
@@ -519,7 +530,8 @@ mode_summary() {
   else
     vis_str=" | vision=off"
   fi
-  [[ "$WORLD_SIZE" == 3 ]] && vis_str="${vis_str} | EXPERIMENTAL 3-node ring"
+  if [[ "$DS41_TP3_SWITCHED" == 1 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3 nodes behind a switch"
+  elif [[ "$WORLD_SIZE" == 3 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3-node ring"; fi
   printf 'ds41-fast v0.15.0 TP%d | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
     "$WORLD_SIZE" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }

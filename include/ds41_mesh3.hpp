@@ -8,7 +8,8 @@
 //   1. Cabling. In a 3-node ring each peer is behind a different QSFP port:
 //        rank r port 0 <-> rank (r + 1) % 3 port 1
 //      Each port shows up as two RDMA devices (one per PCIe Gen5 x4 link), so a rank needs
-//      four devices, two per cable. TP4 behind a switch reaches every peer through one port.
+//      four devices, two per cable. TP4 behind a switch reaches every peer through one port,
+//      and so do three ranks with DS41_TP3_SWITCHED=1: two devices, shared by both links.
 //   2. Two-sided collectives over the two peer links. Both links run at the same time; every
 //      call is one round.
 //
@@ -36,22 +37,39 @@ struct Ring3Cabling {
     Ring3Cable prev{"rocep1s0f1", "roceP2p1s0f1", 3}; // port 1, to (rank + 2) % 3
 };
 
-// Parses "next0:gid,next1:gid,prev0:gid,prev1:gid". Null or empty keeps the defaults above.
-// Anything else that is not exactly four distinct devices is an error: a TP4 two-device
-// string would silently send both peers through one cable.
-inline bool ring3_parse_verbs(const char* verbs, Ring3Cabling& out, std::string& err) {
+// "1" selects one switched port per node, for bring-up behind the switch of a four-node cluster.
+// Unset, empty or "0" keeps the direct cables. All ranks must agree (ctrl_handshake_magic).
+inline constexpr const char* kTp3SwitchedEnv = "DS41_TP3_SWITCHED";
+
+inline bool ring3_parse_switched(const char* value, bool& switched, std::string& err) {
+    const std::string v(value ? value : "");
+    switched = v == "1";
+    err.clear();
+    if (switched || v.empty() || v == "0") return true;
+    err = std::string(kTp3SwitchedEnv) + " must be 0 or 1, got '" + v + "'";
+    return false;
+}
+
+// Parses "next0:gid,next1:gid,prev0:gid,prev1:gid", or "rail0:gid,rail1:gid" if `switched`. Null or
+// empty keeps the defaults: the four devices above, or the two of port 0. Any other number of
+// devices is an error: two devices for direct cables would send both peers through one of them.
+inline bool ring3_parse_verbs(const char* verbs, bool switched, Ring3Cabling& out, std::string& err) {
     out = Ring3Cabling{};
     err.clear();
+    if (switched) out.prev = out.next;
     if (!verbs || verbs[0] == '\0') return true;
     const std::string s(verbs);
+    const int count = switched ? 2 : 4;
     std::string dev[4];
     int gid[4] = {0, 0, 0, 0};
     size_t pos = 0u;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < count; ++i) {
         const size_t comma = s.find(',', pos);
-        if ((comma == std::string::npos) != (i == 3)) {
-            err = "world_size 3 needs exactly four <dev>:<gid> entries (next rail 0, next rail 1, prev rail 0, "
-                  "prev rail 1), got '" + s + "'";
+        if ((comma == std::string::npos) != (i == count - 1)) {
+            err = switched ? "DS41_TP3_SWITCHED=1 needs exactly two <dev>:<gid> entries, the devices of the switched port"
+                           : "world_size 3 needs exactly four <dev>:<gid> entries (next rail 0, next rail 1, prev rail 0, "
+                             "prev rail 1), or DS41_TP3_SWITCHED=1 and two entries behind a switch";
+            err += ", got '" + s + "'";
             return false;
         }
         const std::string item = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
@@ -77,7 +95,7 @@ inline bool ring3_parse_verbs(const char* verbs, Ring3Cabling& out, std::string&
         return false;
     }
     out.next = {dev[0], dev[1], gid[0]};
-    out.prev = {dev[2], dev[3], gid[2]};
+    out.prev = switched ? out.next : Ring3Cable{dev[2], dev[3], gid[2]};
     return true;
 }
 

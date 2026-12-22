@@ -90,16 +90,23 @@ $(BUILD)/test_moe_w2_geom_host: tests/test_moe_w2_geom_host.cpp include/ds41_moe
 TP3_ROUTING_HOST_DEPS := tests/test_tp3_routing_host.cpp include/ds41_moe_w2_geom.hpp include/ds41_decode_moe_lpt.cuh include/ds41_decode_moe_opt.cuh include/ds41_c1_decode.hpp include/ds41_decode_m32_fast.hpp include/ds41_decode_stage_telemetry.hpp include/ds41_gpu_direct_ring.hpp include/ds41_wormhole_roce.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_conc_unify.hpp include/ds41_config.h include/ds41_pack.h
 $(BUILD)/test_tp3_routing_host: $(TP3_ROUTING_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
-test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host
+
+# Host half of tests/test_tp3_shard_oracle_gpu.cu: slices, pack reader, exact references, tolerance.
+TP3_ORACLE_HOST_DEPS := tests/test_tp3_shard_oracle_host.cpp tests/tp3_shard_oracle.hpp include/ds41_tp_layout.hpp include/ds41_z2b_mxfp8.hpp include/ds41_pack.h include/ds41_config.h
+$(BUILD)/test_tp3_shard_oracle_host: $(TP3_ORACLE_HOST_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host
 
 # TP3 (world_size 3) host tests only; test-host runs them too.
 .PHONY: test-tp3
-test-tp3: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_p18b_ced_engram_hybrid_host
+test-tp3: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_p18b_ced_engram_hybrid_host
 	./$(BUILD)/test_tp_layout_host
 	./$(BUILD)/test_ring3_host
 	./$(BUILD)/test_moe_w2_geom_host
 	./$(BUILD)/test_tp3_routing_host
 	python3 -B tests/test_tp3_offsets_host.py
+	./$(BUILD)/test_tp3_shard_oracle_host
+	python3 -B tests/test_tp3_oracle_packs_host.py $(BUILD)/test_tp3_shard_oracle_host
 	./$(BUILD)/test_scratch_arena_host
 	./$(BUILD)/test_p18b_ced_engram_hybrid_host
 
@@ -734,6 +741,8 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_moe_w2_geom_host
 	./$(BUILD)/test_tp3_routing_host
 	python3 -B tests/test_tp3_offsets_host.py
+	./$(BUILD)/test_tp3_shard_oracle_host
+	python3 -B tests/test_tp3_oracle_packs_host.py $(BUILD)/test_tp3_shard_oracle_host
 	./$(BUILD)/test_dspark_k7_protect_host
 	./$(BUILD)/test_core
 	./$(BUILD)/test_pack
@@ -1116,8 +1125,12 @@ $(ASAN_BUILD)/test_dspark_head_g16_host: tests/test_dspark_head_g16_host.cpp inc
 $(ASAN_BUILD)/test_tp3_routing_host: $(TP3_ROUTING_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
+$(ASAN_BUILD)/test_tp3_shard_oracle_host: $(TP3_ORACLE_HOST_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread $< -o $@
+
 ASAN_BINS := \
 	$(ASAN_BUILD)/test_tp3_routing_host \
+	$(ASAN_BUILD)/test_tp3_shard_oracle_host \
 	$(ASAN_BUILD)/test_lmhead_g16_host \
 	$(ASAN_BUILD)/test_dspark_head_g16_host \
 	$(ASAN_BUILD)/test_kv_database_host \
@@ -1707,6 +1720,15 @@ $(BUILD)/test_m192_fast_gpu: tests/test_m192_fast_gpu.cu $(QUARANTINE_GPU_OBJS) 
 
 test-m192-fast-gpu: $(BUILD)/test_m192_fast_gpu
 	./$< $(M192_FAST_ARGS)
+
+# The three ranks of world_size 3 one after the other on one GB10, against world_size 1. No network, no
+# engine, about 5 GB. TP3_ORACLE_ARGS="PACK_DIR [--layers 0,20] [--tp4-pack DIR]": real weights.
+.PHONY: test-tp3-shard-oracle-gpu
+$(BUILD)/test_tp3_shard_oracle_gpu: tests/test_tp3_shard_oracle_gpu.cu tests/tp3_shard_oracle.hpp $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xptxas=--warn-on-spills $< -lpthread -ldl -o $@
+
+test-tp3-shard-oracle-gpu: $(BUILD)/test_tp3_shard_oracle_gpu
+	./$< $(TP3_ORACLE_ARGS)
 
 .PHONY: test-p41f-gpu
 $(BUILD)/test_p41f_attn_router_gpu: tests/test_p41f_attn_router_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)

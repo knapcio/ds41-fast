@@ -133,6 +133,45 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(out.count("acquire "), 3)
             self.assertNotIn("rank3", out)
 
+    def test_three_nodes_behind_a_switch(self):
+        # The example documents the mode: uncommenting its two lines must be enough.
+        example = re.sub(r"^#(DS41_(?:TP3_SWITCHED|VERBS)=)", r"\1", EXAMPLE3.read_text(), flags=re.M)
+        self.assertNotEqual(example, EXAMPLE3.read_text())
+        for config, settings in ((example, {}), ("DS41_TP3_SWITCHED=1\n", {}), ("", {"DS41_TP3_SWITCHED": "1"})):
+            out = self.invoke(script=START3, config=config, **settings)
+            self.assertIn("EXPERIMENTAL 3 nodes behind a switch", out)
+            self.assertNotIn("3-node ring", out)
+            for text in ("--world-size 3 ", "--verbs rocep1s0f0:3,roceP2p1s0f0:3 ", "DS41_TP3_SWITCHED=1 ",
+                         "DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3 ", "DS41_ENABLE_TP3=1 ", "DS41_KV_TOKENS=2097152 "):
+                self.assertEqual(out.count(text), 3, text)
+        self.assertEqual(self.invoke(script=STOP3, config=example).count("acquire "), 3)
+
+        # Only three ranks have the mode, and neither the ring nor four nodes ever pass it on.
+        for script, args in ((START3, []), (START, []), (START, ["--world-size", "3"])):
+            for settings in ({}, {"DS41_TP3_SWITCHED": "0"}, {"DS41_TP3_SWITCHED": ""}):
+                self.assertNotIn("DS41_TP3_SWITCHED", self.invoke(*args, script=script, **settings))
+        plain, off = (re.sub(r"\S+Z-\d+-[0-9a-f]{16}", "GEN", self.invoke(**s)) for s in ({}, {"DS41_TP3_SWITCHED": "0"}))
+        self.assertEqual(plain, off)
+        self.invoke(DS41_TP3_SWITCHED="1", reject="DS41_TP3_SWITCHED=1 needs --world-size 3")
+        for value in ("2", "yes", "01"):
+            self.invoke(script=START3, DS41_TP3_SWITCHED=value, reject="DS41_TP3_SWITCHED must be 0 or 1")
+
+        # The device count must fit the cabling.
+        four = "a:3,b:3,c:3,d:3"
+        self.invoke(script=START3, DS41_TP3_SWITCHED="1", DS41_VERBS=four, reject="exactly two")
+        self.invoke(script=START3, DS41_TP3_SWITCHED="1", DS41_VERBS="a:3", reject="exactly two")
+        self.invoke(script=START3, DS41_VERBS="a:3,b:3", reject="behind a switch set DS41_TP3_SWITCHED=1")
+        # DS41_ENV would reach the engine without changing the launcher's own checks.
+        for script, entry, settings in ((START3, "DS41_TP3_SWITCHED=1", {}), (START, "DS41_TP3_SWITCHED=1", {}),
+                                        (START3, "DS41_TP3_SWITCHED=0", {"DS41_TP3_SWITCHED": "1"})):
+            self.invoke(script=script, config=f"DS41_ENV=({entry})", reject="cannot override", **settings)
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+        result = subprocess.run(["bash", START3], env={**env, "DS41_SSH": "false", "DS41_TP3_SWITCHED": "1"},
+                                capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("set real RoCE IPv4 addresses", result.stderr)
+
     def test_three_node_ring_rejects_bad_settings(self):
         for script in (START, STOP):
             for args in (["--world-size", "2"], ["--world-size=5"], ["--world-size="], ["--world-size", "03"]):

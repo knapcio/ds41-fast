@@ -224,10 +224,12 @@ public:
 
         std::string rail0_dev, rail1_dev;
         int gid_idx = 3;
-        ds41::comm::Ring3Cabling ring3_cabling; // world_size 3: one cable (two rails) per peer
+        ds41::comm::Ring3Cabling ring3_cabling; // world_size 3: two devices (rails) per peer
+        bool tp3_switched = false;              // both peers behind one switched port
         if (world_size == 3) {
             std::string verbs_err;
-            if (!ds41::comm::ring3_parse_verbs(verbs_csv, ring3_cabling, verbs_err)) {
+            if (!ds41::comm::ring3_parse_switched(std::getenv(ds41::comm::kTp3SwitchedEnv), tp3_switched, verbs_err) ||
+                !ds41::comm::ring3_parse_verbs(verbs_csv, tp3_switched, ring3_cabling, verbs_err)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%d invalid --verbs: %s\n", rank, verbs_err.c_str());
                 return false;
             }
@@ -253,12 +255,13 @@ public:
                 "DS41_TRANSPORT, and give --verbs one device pair per cable\n", rank);
             return false;
         }
-        const uint32_t local_transport_mode = sparknet_requested ? 1u : 0u;
+        const CtrlTransport transport = sparknet_requested ? CtrlTransport::Sparknet
+                                      : tp3_switched       ? CtrlTransport::Tp3Switched : CtrlTransport::Roce;
 
         // Step 1: Establish Rank-0 <-> Workers TCP control sockets FIRST (with 180s skew tolerance
         // so 81 GiB O_DIRECT pack-load skew across 4 Sparks never trips DualRailRoceLink's 5s TCP retry!)
-        // and verify all ranks agree on transport_mode before entering either backend.
-        if (!connect_control_sockets(rank, world_size, peers, base_port, num_bound_layers, local_transport_mode)) {
+        // and verify all ranks agree on the transport before entering either backend.
+        if (!connect_control_sockets(rank, world_size, peers, base_port, num_bound_layers, transport)) {
             shutdown_and_close(false);
             return false;
         }
@@ -514,6 +517,13 @@ public:
                 link->set_profile_skew(profile_skew_);
                 peer_links_[static_cast<size_t>(peer_r)] = std::move(link);
             }
+        }
+
+        if (world_size == 3) {
+            std::fprintf(stderr, "[ds41_engine] rank=%d world_size=3 %s: next rank through %s,%s, previous rank through %s,%s\n",
+                         rank, tp3_switched ? "behind a switch (one port)" : "on direct cables",
+                         ring3_cabling.next.rail0.c_str(), ring3_cabling.next.rail1.c_str(),
+                         ring3_cabling.prev.rail0.c_str(), ring3_cabling.prev.rail1.c_str());
         }
 
         // Dedicated non-blocking D2H stream & completion events for pipelined multi-chunk mapped AllReduce
@@ -4554,7 +4564,7 @@ private:
         const std::vector<PeerEndpoint>& peers,
         int base_port,
         int num_bound_layers,
-        uint32_t transport_mode
+        CtrlTransport transport
     ) {
         constexpr int kCtrlTimeoutSec = 180;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kCtrlTimeoutSec);
@@ -4636,8 +4646,7 @@ private:
             close_listeners();
 
             // Handshake + pre-RoCE barrier across all workers (transport-specific 16B magic avoids mixed-version deadlocks)
-            const uint32_t expected_magic =
-                (transport_mode == 1u) ? kCtrlHandshakeSparknetMagic : kCtrlHandshakeMagic;
+            const uint32_t expected_magic = ctrl_handshake_magic(transport);
             HandshakePacket local_hs{
                 expected_magic,
                 static_cast<uint32_t>(rank),
@@ -4656,6 +4665,10 @@ private:
                         "[ds41_engine] rank=0 handshake mismatch from worker %d (got magic=0x%08x world=%u layers=%u, want magic=0x%08x world=%d layers=%d)\n",
                         r, rem.magic, rem.world_size, rem.num_bound_layers,
                         expected_magic, world_size, num_bound_layers);
+                    if (world_size == 3 && rem.magic != expected_magic) {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 %s must be the same on every rank\n",
+                                     ds41::comm::kTp3SwitchedEnv);
+                    }
                     return false;
                 }
             }
@@ -4695,8 +4708,7 @@ private:
             return false;
         }
 
-        const uint32_t expected_magic =
-            (transport_mode == 1u) ? kCtrlHandshakeSparknetMagic : kCtrlHandshakeMagic;
+        const uint32_t expected_magic = ctrl_handshake_magic(transport);
         HandshakePacket local_hs{
             expected_magic,
             static_cast<uint32_t>(rank),

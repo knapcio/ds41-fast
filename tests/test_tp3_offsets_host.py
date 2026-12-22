@@ -6,7 +6,8 @@ At world_size 3 the attention, vocabulary and hidden shards are uneven (24, 24 a
 and src/engine unless ALLOWED names them with a reason, and rejects ALLOWED entries that no longer
 match anything. It also checks that src/runtime/26_moe.cuh takes its width rules from
 ds41_moe_w2_geom.hpp, that the LPT and wormhole launchers refuse other widths, and that the pack is
-checked with ds41_tp_weight_check.hpp when it is bound.
+checked with ds41_tp_weight_check.hpp when it is bound. ClusterMesh must use the cabling helpers of
+ds41_mesh3.hpp and tell the other ranks which links it uses.
 
 It reads one expression at a time: an offset built from a renamed rank variable gets past it.
 """
@@ -139,6 +140,7 @@ def check_moe_width_rules(moe, headers):
 
 WEIGHTS = "src/runtime/20_weights.cuh"
 Z2B = "include/ds41_z2b_runtime_bridge.cuh"
+MESH = "src/engine/06_cluster_mesh.cuh"
 # (file, code, how often). DSpark must take its shared-expert layout from its own weights.
 WIRING = (
     (WEIGHTS, "lw.shared_replicated = ds41::tp::shared_is_replicated(lw.shared_w1.rows, world_size_);", 1),
@@ -150,6 +152,11 @@ WIRING = (
     (Z2B, "shard.has_wo_b(lw.wo_b.cols)", 2),
     (Z2B, "const auto shard  = ds41::tp::attn_shard(R, W);", 2),
     (Z2B, "max_attn_shard", 0),
+    (MESH, "ds41::comm::ring3_parse_switched(std::getenv(ds41::comm::kTp3SwitchedEnv), tp3_switched, verbs_err)", 1),
+    (MESH, "ds41::comm::ring3_parse_verbs(verbs_csv, tp3_switched, ring3_cabling, verbs_err)", 1),
+    (MESH, "ds41::comm::ring3_cable(ring3_cabling, rank, peer_r)", 1),
+    (MESH, ": tp3_switched       ? CtrlTransport::Tp3Switched : CtrlTransport::Roce;", 1),
+    (MESH, "expected_magic = ctrl_handshake_magic(transport);", 2),
 )
 
 

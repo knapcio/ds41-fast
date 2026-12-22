@@ -519,9 +519,9 @@ void test_reduction_semantics() {
 void test_cabling() {
     Ring3Cabling c;
     std::string err;
-    CHECK(ring3_parse_verbs(nullptr, c, err) && c.next.rail0 == "rocep1s0f0" && c.prev.rail1 == "roceP2p1s0f1",
+    CHECK(ring3_parse_verbs(nullptr, false, c, err) && c.next.rail0 == "rocep1s0f0" && c.prev.rail1 == "roceP2p1s0f1",
           "defaults");
-    CHECK(ring3_parse_verbs("a:1,b:1,c:5,d:5", c, err), "%s", err.c_str());
+    CHECK(ring3_parse_verbs("a:1,b:1,c:5,d:5", false, c, err), "%s", err.c_str());
     CHECK(c.next.rail0 == "a" && c.next.rail1 == "b" && c.next.gid == 1, "next cable");
     CHECK(c.prev.rail0 == "c" && c.prev.rail1 == "d" && c.prev.gid == 5, "prev cable");
     for (int r = 0; r < 3; ++r) {
@@ -532,9 +532,45 @@ void test_cabling() {
     for (const char* bad : {"rocep1s0f0:3,roceP2p1s0f0:3", "a:1,b:1,c:1", "a:1,b:1,c:1,d:1,e:1", "a:1,b:1,c:1,a:1",
                             "a:1,b:2,c:3,d:3", "a,b,c,d", ":1,b:1,c:1,d:1", "a:,b:1,c:1,d:1", "a:x,b:1,c:1,d:1",
                             "a:256,b:256,c:1,d:1", "a:1,b:1,c:1,d:1,", "a:-1,b:-1,c:1,d:1"}) {
-        CHECK(!ring3_parse_verbs(bad, c, err) && !err.empty(), "accepted '%s'", bad);
+        CHECK(!ring3_parse_verbs(bad, false, c, err) && !err.empty(), "accepted '%s'", bad);
     }
+    CHECK(!ring3_parse_verbs("a:3,b:3", false, c, err) && err.find(kTp3SwitchedEnv) != std::string::npos,
+          "two devices without the switched mode must name it: %s", err.c_str());
     std::printf("[PASS] test_cabling\n");
+}
+
+// DS41_TP3_SWITCHED=1: one port per node behind a switch, so both peers use the same two devices.
+void test_switched_cabling() {
+    std::string err;
+    bool on = true;
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0"}) {
+        CHECK(ring3_parse_switched(v, on, err) && !on && err.empty(), "'%s' must keep the direct cables", v ? v : "unset");
+    }
+    CHECK(ring3_parse_switched("1", on, err) && on, "1 must select the switch");
+    for (const char* v : {"2", "01", "1 ", "true", "on", "-1"}) {
+        CHECK(!ring3_parse_switched(v, on, err) && !on && !err.empty(), "accepted '%s'", v);
+    }
+    CHECK(std::strcmp(kTp3SwitchedEnv, "DS41_TP3_SWITCHED") == 0, "name used by the launcher");
+
+    Ring3Cabling c;
+    for (const char* v : {static_cast<const char*>(nullptr), "", "rocep1s0f0:3,roceP2p1s0f0:3"}) { // the four-node default
+        CHECK(ring3_parse_verbs(v, true, c, err), "%s", err.c_str());
+        for (int r = 0; r < 3; ++r) {
+            for (int peer = 0; peer < 3; ++peer) {
+                if (peer == r) continue;
+                const Ring3Cable& cable = ring3_cable(c, r, peer);
+                CHECK(cable.rail0 == "rocep1s0f0" && cable.rail1 == "roceP2p1s0f0" && cable.gid == 3, "rank %d peer %d", r, peer);
+            }
+        }
+    }
+    CHECK(ring3_parse_verbs("x:5,y:5", true, c, err) && c.next.rail0 == "x" && c.prev.rail0 == "x" && c.next.rail1 == "y" &&
+              c.prev.rail1 == "y" && c.next.gid == 5 && c.prev.gid == 5, "own devices");
+    for (const char* bad : {"a:3", "a:3,a:3", "a:3,b:4", "a:3,b:3,c:3", "a:3,b:3,c:3,d:3", "a:3,b:3,", "a,b", ":3,b:3", "a:3,b:256"}) {
+        CHECK(!ring3_parse_verbs(bad, true, c, err) && !err.empty(), "accepted '%s'", bad);
+    }
+    // A failed or switched parse must not leak into the next direct one.
+    CHECK(ring3_parse_verbs(nullptr, false, c, err) && c.next.rail0 == "rocep1s0f0" && c.prev.rail0 == "rocep1s0f1", "defaults again");
+    std::printf("[PASS] test_switched_cabling\n");
 }
 
 void test_mesh_collectives() {
@@ -695,6 +731,7 @@ int main() {
     test_wire_volume();
     test_rendezvous_with_slow_rank();
     test_cabling();
+    test_switched_cabling();
     test_mesh_collectives();
     test_engram_gather();
     test_fail_closed();

@@ -139,7 +139,7 @@ All are `/24` networks with MTU 9000 and no IPv6. The map with the entry for ran
 
 ## Three nodes (experimental)
 
-**Status: never run on hardware.** The offline host tests pass, but there has been no CUDA build and no 3-node run yet. The engine therefore refuses `--world-size 3` unless `DS41_ENABLE_TP3=1` is set on every rank. The launcher below sets it.
+**Status: never run on hardware.** The host tests pass and the library builds with CUDA 13.0, but nothing has run on a GPU or on three nodes yet. The engine therefore refuses `--world-size 3` unless `DS41_ENABLE_TP3=1` is set on every rank. The launcher below sets it.
 
 With three Sparks and three cables, every node is one hop from both others. This path is part of `ds41-fast` and does not use `sparknet`: leave out `SPARKNET_DIR`, `DS41_SPARKNET_MAP` and the JSON map.
 
@@ -156,7 +156,18 @@ With three Sparks and three cables, every node is one hop from both others. This
 - `DS41_PEERS` lists the three management-LAN addresses. They carry the handshakes and control traffic. The cable addresses do not work here, because no single one is reachable from both other nodes.
 - `DS41_VERBS` lists four devices in this order: two for the cable to the next rank, two for the cable to the previous rank. Both devices of a cable use the same GID index. If your ports are cabled the other way round, swap the two pairs.
 - The launcher starts with a smaller KV pool (`DS41_KV_TOKENS=2097152`) and Engram cache (`DS41_ENGRAM_CACHE_MIB=2048`), because each node holds a third of the model instead of a quarter. Raise them only after checking `MemAvailable`.
+- Every rank needs the same `DS41_PREFILL_CHUNK`. The example config sets `8192`; without it each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start.
 - Do not set `DS41_LMHEAD_G16=1` or `DS41_VISION_TP=1`: both need four ranks, and startup stops with an error. The packer rejects `--shard-vision` for the same reason. Leave the two variables unset, and the INT8 or BF16 LM head runs. The log lists the other features that stay off (`world_size=3 (TP3) keeps these off`).
+
+**Behind a switch (`DS41_TP3_SWITCHED=1`).** For a first start on three nodes of a switched four-node cluster, without recabling. Each node uses one port, as with four nodes:
+
+```bash
+DS41_TP3_SWITCHED=1
+DS41_PEERS=RANK0_ROCE_IP:29610,RANK1_ROCE_IP:29610,RANK2_ROCE_IP:29610
+DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3
+```
+
+`DS41_PEERS` takes the RoCE addresses and `DS41_VERBS` the two devices of the connected port. Both links of a node share that port, so the all-gathers and AllReduces have half the bandwidth of the ring. Everything else, including the sums, is the same as on direct cables. All ranks must use the same value: ranks that differ refuse each other in the first handshake, before any RDMA setup. The default (unset or `0`) is the ring.
 
 **Pack.** A four-rank pack cannot be reused. The shards are uneven (24, 24 and 16 attention heads), and the engine checks them when it loads:
 
@@ -169,6 +180,15 @@ python3 -B pack/export_engram_hash_1214.py --tokenizer "$PACK/tokenizer.json" --
 ```
 
 Copy the files to the nodes as in [running.md](running.md#3-distribute-and-verify-each-rank), with three hosts, ranks `0 1 2` and `ds41-pack-tp3`.
+
+**Check the shards on one Spark first.** This runs all three ranks one after the other on a single GPU, without network or engine, and compares them with one rank:
+
+```bash
+make test-tp3-shard-oracle-gpu                             # synthetic weights
+make test-tp3-shard-oracle-gpu TP3_ORACLE_ARGS="$PACK"     # layers 0 and 20 of the pack; needs all three rank files
+```
+
+Projections, attention, W1/W3, logits and sampled tokens must match bit for bit. The three-way sums after `wo_b` and W2 are compared with an exact FP64 sum, and their error may be at most 1.35 times that of four ranks (1.15 is expected, because three ranks round longer partial sums). `--tp4-pack DIR` also checks that a TP4 pack of the same checkpoint holds the same weights. The test ends with the times of the expert kernels at width 768 and 576. Stop the engine on that Spark first: the test needs about 5 GB.
 
 **Launch:**
 
