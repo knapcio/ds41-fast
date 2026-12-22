@@ -42,7 +42,7 @@
 #   DS41_VISION           Enable native 1214 Vision across all 4 ranks (0|1; default: 1)
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
 #   DS41_KV_PACKED_ONLY   Packed KV (default 1). Set 0 to allocate BF16 shadows too.
-#   DS41_PREBOOT_COMPACT  Pre-boot `sync && echo 1 > /proc/sys/vm/compact_memory` (0|1; default: 1, non-fatal, skips if no passwordless sudo)
+#   DS41_PREBOOT_COMPACT  Pre-boot `sync`, drop caches, and `compact_memory` (0|1; default: 1, non-fatal, skips if no passwordless sudo)
 #   DS41_CUDA_LIB_DIR     CUDA shared library dir               (default: /usr/local/cuda/lib64)
 #   DS41_RUN_DIR          Private remote dir (mode 700)         (default: ~/.cache/ds41-fast-cluster)
 #   DS41_HEALTH_TIMEOUT   Readiness deadline in seconds         (default: 180)
@@ -544,7 +544,7 @@ if [[ "$DRY_RUN" == 1 ]]; then
     echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size 4 --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS} --peers ${DS41_PEERS} --verbs ${DS41_VERBS} ${role_arg}${vis_arg}${glp_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
   done
   if [[ "$DS41_PREBOOT_COMPACT" == 1 ]]; then
-    echo "pre-boot compact: sync && echo 1 > /proc/sys/vm/compact_memory (DS41_PREBOOT_COMPACT=1; non-fatal, skipped if passwordless sudo unavailable)"
+    echo "pre-boot compact: sync, drop_caches (3), and compact_memory (1) (DS41_PREBOOT_COMPACT=1; non-fatal, skipped if passwordless sudo unavailable)"
   else
     echo "pre-boot compact: disabled (DS41_PREBOOT_COMPACT=0)"
   fi
@@ -683,16 +683,28 @@ done
 COMPACT_STATUS="disabled"
 if [ "$PREBOOT_COMPACT" = "1" ]; then
   if [ -w /proc/sys/vm/compact_memory ]; then
-    if sync && printf "1\n" >/proc/sys/vm/compact_memory 2>/dev/null; then
-      COMPACT_STATUS="ok"
+    sync || true
+    DROP_OK=0
+    if [ -w /proc/sys/vm/drop_caches ] && printf "3\n" >/proc/sys/vm/drop_caches 2>/dev/null; then
+      DROP_OK=1
+    fi
+    if printf "1\n" >/proc/sys/vm/compact_memory 2>/dev/null; then
+      if [ "$DROP_OK" = "1" ]; then COMPACT_STATUS="ok(drop_caches+compact)"; else COMPACT_STATUS="ok"; fi
     else
       COMPACT_STATUS="skipped(write-failed)"
     fi
   elif command -v sudo >/dev/null 2>&1; then
-    if sync && printf "1\n" | sudo -n tee /proc/sys/vm/compact_memory >/dev/null 2>&1; then
-      COMPACT_STATUS="ok"
+    sync || true
+    DROP_OK=0
+    if printf "3\n" | sudo -n tee /proc/sys/vm/drop_caches >/dev/null 2>&1; then
+      DROP_OK=1
+    elif sudo -n sh -c "echo 3 > /proc/sys/vm/drop_caches" 2>/dev/null; then
+      DROP_OK=1
+    fi
+    if printf "1\n" | sudo -n tee /proc/sys/vm/compact_memory >/dev/null 2>&1; then
+      if [ "$DROP_OK" = "1" ]; then COMPACT_STATUS="ok(drop_caches+compact)"; else COMPACT_STATUS="ok"; fi
     elif sudo -n sh -c "echo 1 > /proc/sys/vm/compact_memory" 2>/dev/null; then
-      COMPACT_STATUS="ok"
+      if [ "$DROP_OK" = "1" ]; then COMPACT_STATUS="ok(drop_caches+compact)"; else COMPACT_STATUS="ok"; fi
     else
       COMPACT_STATUS="skipped(no-passwordless-sudo)"
     fi
