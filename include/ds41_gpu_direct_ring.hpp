@@ -6440,6 +6440,25 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_idx_topk(
     return cudaSuccess;
 }
 
+// Puts the four-rank kernels into every object that includes this header, launched there or not, as when
+// they were plain functions. nvcc's code for a kernel can depend on which others the object holds: without
+// this table ds41_ring_wormhole_wait_waves_1warp_kernel changes in ds41_tp4_runtime.o.
+[[maybe_unused]] static const void* const kRingKernelsW4[] = {
+    reinterpret_cast<const void*>(ds41_ring_wait_bf16ag_1thread_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_reduce4_f32_vec_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_reduce4_f32_1cta_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_reduce4_f32_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_reduce4_bf16_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_unpack_bf16ag_vec_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_unpack_bf16ag_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_unpack_allgather_bf16_vec_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_unpack_allgather_bf16_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_unpack_allgather_bytes_wide_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_one_peer_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_unpack_allgather_bytes_kernel<4>),
+};
+
 #endif // __CUDACC__
 
 } // namespace ds41::comm
