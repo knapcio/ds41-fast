@@ -55,8 +55,8 @@ inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept
 inline constexpr int tile_rows(int rows) noexcept { return rows <= 8 ? 8 : (rows + 15) / 16 * 16; }
 // Above 16 rows X does not fit into shared memory at once. It is staged in parts of 1,024 columns up to
 // 48 rows and of 512 columns above, so that a part never takes more than 96 KiB.
-inline constexpr int wide_parts(int tile) noexcept { return tile <= 48 ? 5 : 10; }
-inline constexpr size_t scan_smem(int tile) noexcept {
+DS41_G16_HD constexpr int wide_parts(int tile) noexcept { return tile <= 48 ? 5 : 10; }
+DS41_G16_HD constexpr size_t scan_smem(int tile) noexcept {
     constexpr size_t row = static_cast<size_t>(g16::kHidden) * 2; // BF16
     return tile <= 16 ? row * 8 : row / static_cast<size_t>(wide_parts(tile)) * static_cast<size_t>(tile);
 }
