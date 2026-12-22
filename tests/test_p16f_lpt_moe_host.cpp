@@ -65,10 +65,13 @@ int main() {
     assert(decode_moe_lpt_fused_mode_env_default() == -1);
     for (int M = 1; M <= 96; ++M) {
         const int exp_std  = (M <= 12) ? 0 : ((M <= 48) ? 4 : 3);
-        const int exp_wh2w = (M <= 12) ? 0 : ((M <= 32) ? 5 : ((M <= 48) ? 4 : 3));
+        // Two waves up to 64 rows (DS41_DECODE_M64_FAST bit 8, default since v0.14.0), else up to 32.
+        const int exp_wh2w = (M <= 12) ? 0 : ((M <= 64) ? 5 : 3);
+        const int exp_wh2w_m64_off = (M <= 12) ? 0 : ((M <= 32) ? 5 : ((M <= 48) ? 4 : 3));
         assert(select_decode_moe_lpt_fused_mode(M) == exp_std);
         assert(select_decode_moe_lpt_fused_mode(M, -1, false) == exp_std);
         assert(select_decode_moe_lpt_fused_mode(M, -1, true)  == exp_wh2w);
+        assert(select_decode_moe_lpt_fused_mode(M, -1, true, ds41::m32_fast::kDefaultMask) == exp_wh2w_m64_off);
         for (int ov = 0; ov <= kLptFusedModeMax; ++ov) {
             assert(select_decode_moe_lpt_fused_mode(M, ov, false) == ov);
             assert(select_decode_moe_lpt_fused_mode(M, ov, true)  == ov);
