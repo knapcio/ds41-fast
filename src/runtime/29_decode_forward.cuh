@@ -726,6 +726,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             rt->forward_is_prefill_ = prev;
         }
     } forward_prefill_scope_guard{this, gin.is_prefill};
+    if (engram_.stall_pass) engram_.stall_pass(slot_ids, M, gin.is_prefill);
     gin.M                     = M;
     gin.cuda_graph_enabled    = cuda_graph_enabled_;
     gin.world_size            = weights_->world_size();

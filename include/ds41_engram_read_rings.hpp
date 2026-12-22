@@ -45,6 +45,10 @@ public:
         }
         plans_.resize(extra_.size() + 1u);
     }
+    // The caller's primary reader is not included.
+    void set_slowest_batch_sink(std::atomic<uint64_t>* sink) noexcept {
+        for (auto& r : extra_) r->set_slowest_batch_sink(sink);
+    }
     int size() const noexcept { return 1 + static_cast<int>(extra_.size()); }
     bool use_for(size_t rows) const noexcept { return !extra_.empty() && rows >= kReadRingsMinRows; }
 

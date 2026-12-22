@@ -1388,6 +1388,9 @@ struct EngramRuntimeProvider {
     // have completed and BEFORE embed + L0 execute on the GPU.
     std::function<void(bool allow_async_roce, bool l1_needed, bool l14_needed)> arm_async_prefill_roce;
 
+    // DS41_ENGRAM_STALL_LOG: called at the start of every forward pass. Null when the log is off.
+    std::function<void(const int32_t* h_slot_ids, int M, bool prefill)> stall_pass;
+
     // Optional external NVMe io_uring readers for L1 (`readers[0]`) and L14 (`readers[1]`).
     std::array<ds41::engram::RawUringEngramReader*, kNumEngramLayers> uring_readers{};
 };

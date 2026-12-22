@@ -80,6 +80,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_DECODE_M192_FAST` | `0` | opt-in | Fast paths for decode steps of 129 to 192 rows, 4-bit LM head and planner prices above 64 rows |
 | `DS41_FORCE_PREFILL_FAST` | `15` | on | Faster scheduling for text chunks of 1 to 1,024 rows (`0-ULP` bit-exact); opt-in bit `16` shards prefill from 256 rows |
 | `DS41_ENGRAM_GATE_FAST` | `1` | on | Shorter Engram gate |
+| `DS41_ENGRAM_KEEPALIVE_ROTATE` | `0` | opt-in | NVMe keepalive reads a different page every time |
 | `DS41_ENGRAM_LOOKAHEAD` | `1` | on | Engram prefetch for the next prefill chunk |
 | `DS41_ENGRAM_READ_RINGS` | `4` | on | Readers that share the first Engram read of a prompt |
 | `DS41_KV_PACKED_ONLY` | `1` | on | Packed KV without a BF16 copy |
@@ -173,6 +174,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILED_BUDGET_SWEEP` | `0` | test only | Calibration run |
 | `DS41_NVME_KV_VERIFY` | `0` | test only | GPU readback after a restore |
 | `DS41_VISION_CACHE_VERIFY` | `0` | test only | Re-encodes cached images |
+| `DS41_ENGRAM_STALL_LOG` | `0` | test only | One log line per rank for each of the first 50 decode steps of a response |
 | `DS41_ALLOW_NO_ENGRAM` | `0` | test only | Starts without Engram data |
 | `DS41_ALLOW_SYNTHETIC_VISION_PACK` | `0` | test only | Starts without vision weights |
 | `DS41_PROFILE_STEP` | `0` | test only | Step profile |
@@ -289,6 +291,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_H16_HOIST_SHARED_W2_A` | `0` | `1` = in 16K and 32K prefill, computes the shared expert's W2 of the first half while the MoE inputs of the second half are still on the network (default until v0.12.0). `0` computes it later, together with the routed W2. Same bits. On four nodes `0` is faster by 1.54% at 32K, 1.52% at 64K and 1.36% at 128K. |
 | `DS41_ENGRAM_PRIO_L1` | `2` | L1→L14 Engram NVMe pipeline serialization (`0` = parallel, `1` = submit-pipelined, `2` = strict serialize). |
 | `DS41_ENGRAM_READ_RINGS` | `4` | io_uring readers that share one L1 Engram read of at least 4,096 rows in a first (non-lookahead) prefill chunk. `1` = single reader, at most `6`. Local I/O only, output is identical. |
+| `DS41_ENGRAM_KEEPALIVE_ROTATE` | `0` | Every 7&nbsp;ms the engine reads 4&nbsp;KB of the Engram shard so that the NVMe drive does not enter a sleep state. That read is always page 0, which the drive may serve from its own cache while the flash behind it sleeps. `1` = a different page every time, in an order that covers the whole file before it repeats (about 12 hours for a 24&nbsp;GiB shard). I/O timing only, output is identical. Not measured yet: `make bench-engram-apst ENGRAM_SHARD=<file>` compares both on one drive. |
 | `DS41_ENGRAM_DRAFT_PREFETCH_FORKS` | `1` | Prefetch Engram L1 rows for chosen fork branches during draft rollout. Set `0` to disable. |
 | `DS41_C1_P43D` | `1` | Queued C1 L1 Engram publication path. Set `0` to disable. Takes effect only with a queued draft from `DS41_C1_GPU_PIPELINE=1`. |
 
@@ -429,6 +432,7 @@ Keep these unset (`0`) in production; enable selectively during profiling or res
 | `DS41_PROFILE_STEP` | `0` | Per-step latency breakdown logging (allocates GPU timestamp buffers when `1`). |
 | `DS41_PROFILE_OPS` | `0` | Detailed per-operator timing on rank 0. For paired LPT kernels, `comb` includes W1W3, the shared expert join, W2 and any send-credit wait and signaling. It excludes collective completion. Profiling synchronizes the head and can delay peers. |
 | `DS41_PROFILE_SKEW` | `0` | Per-hop RoCE rank-skew sampling. |
+| `DS41_ENGRAM_STALL_LOG` | `0` | `1` = one `[ds41_engram] rank=.. stall step=..` line per rank for each of the first 50 decode steps of a response, to find out why some of them wait for the Engram rows of layer 1. `wait_ms`: how long the engine waited for the rows, part of it while layer 0 still ran. `local_ms`: until this rank had its own rows, before the exchange; if it is much shorter than `wait_ms`, the wait was for another rank. `misses` / `draft_misses`: rows read from NVMe after and during drafting. `slowest_read_us`: slowest read batch of layer 1. `keepalive_late_us` / `keepalive_read_us`: latest tick and slowest read of the NVMe keepalive during the step. `draft_to_submit_us`: longest time from a drafted token to its read (upper bound). With several requests in a step, `step` and `slot` are those of the newest response. Steps are counted from the last prefill of the slot. Adds a few timestamps per step and one line on stderr; output is identical. |
 | `DS41_DSPARK_K7_PROTECT_MASK` | `1` | Default-on since v0.13.0 (`0` disables), same value on all four ranks (startup agreement). DSpark was trained on blocks of five. In a block of 6 to 8 every slot attends to every noise key, which changes the context of slots 0..4. With `1`, slots 0..4 see draft keys 0..4 only, and slots 5..7 still see the whole block. Blocks of five are not affected. Only draft proposals change, so output tokens stay the same with the default `gumbel` verifier. Offline replay at a fixed `K=7`: `+0.063` accepted drafts per step on thinking (90% CI `0.047..0.079`), `+0.040` on code (`-0.012..0.093`). On four nodes it ran only together with `DS41_DSPARK_C8_ADAPT_BLK` and `DS41_DSPARK_C2_ADAPT_K7`. |
 | `DS41_PROFILE_PREFILL` | `0` | Prefill encoder stage times per rank, for the single-chunk ping-pong path and for the paired-32K path (`DS41_PP_PROFILE` is the same switch, the higher level wins). `1` prints one table per L0..L19 range with total, per-layer and share-of-wall times; paired ranges add A1/B1/A2/B2/pair columns. `2` adds one line per layer, `3` a timeline. `WAIT_*` is compute-stream time blocked on a collective or a send credit, `COMM_*` is comm-stream time that overlaps compute and is not part of the wall. `0` creates no events. The report synchronizes both streams after the last layer, so take tok/s from a run without it. |
 | `DS41_DSPARK_GUMBEL_1AG` | `0` | Experimental single-AllGather C1 Shared-Gumbel rollout (set identically on all 4 ranks). |
