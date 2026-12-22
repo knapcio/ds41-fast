@@ -578,8 +578,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         (out && out->lm_head_last_row_only && M > 1 &&
          (out->h_local_logits_out == nullptr || out->h_local_logits_rows == 1));
     const bool slice_tails_head =
-        (out && out->lm_head_slice_tails_only && !last_only_head && M > 1 &&
-         !(out->h_local_logits_out != nullptr || out->keep_full_logits));
+        (out && out->lm_head_slice_tails_only && !last_only_head && M > 1 && !out->keep_full_logits &&
+         (out->h_local_logits_out == nullptr || out->h_local_logits_slice_tails));
 
     // Pass 15M (#5B): Zero-host inline `win_prev` for contiguous single-slot non-graph batches.
     // Keeps CUDA-graph decode fast-path (M <= 96, non-prefill) on `d_batch_win_prev_` so captured graphs

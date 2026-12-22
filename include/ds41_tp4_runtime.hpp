@@ -1464,6 +1464,9 @@ struct ForwardOutput {
     // (only for rows flagged by `logit_rows` or all M rows if `logit_rows == nullptr`).
     float* h_local_logits_out = nullptr;
     int    h_local_logits_rows = 0;
+    // With lm_head_slice_tails_only: h_local_logits_out takes one row per slice, in batch order, and the
+    // head keeps running on the tail rows only. Without it, h_local_logits_out runs the head on all rows.
+    bool   h_local_logits_slice_tails = false;
 
     // Optional: if non-null, copies final hidden state `[M, 5120]` BF16 (after final collapse,
     // before final norm) or last-layer 4-stream state `[M, 4, 5120]` BF16 for single-layer parity!

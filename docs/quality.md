@@ -15,7 +15,7 @@ Passing one does not imply the other. A deterministic engine can still be consis
 
 With `DS41_BATCH_INVARIANT_EXACT=1` (`BINV=1`), a request produces the same bits alone or in a batch. Live check: `8/8` repeats plus `solo == C8`, at `T=0` and `T=1.0` with thinking on.
 
-Prefill uses one kernel class for this. A text chunk of up to 2,048 rows, whether one prompt or a batch of short prompts, runs the prefill kernels at every row count: on every rank up to 1,024 rows, sharded over the ranks above. It never enters `cuBLASLt`, which picks its algorithm from the row count (`DS41_PREFILL_CUBLASLT` still applies to larger chunks).
+Prefill uses one kernel class for this. A text chunk of up to 2,048 rows, whether one prompt or a batch of short prompts, runs the prefill kernels at every row count: on every rank up to 1,024 rows, sharded over the ranks above. It never enters `cuBLASLt`, which picks its algorithm from the row count (`DS41_PREFILL_CUBLASLT` still applies to larger chunks). `make test-prefill-multislot-binv-gpu` compares prompts of 1 to 512 tokens alone and in batches of up to 2,048 rows byte for byte: KV rings of all 40 layers, compressed KV and logits.
 
 1. **Canonical Top-K ordering.** The `sqrt(softplus)` MoE router (384 experts, top-6, `routed_scaling_factor = 1.5`) and the CSA2 sparse indexer (top-512) break ties by **ascending index**.
 2. **Batch- and rank-independent reductions.**

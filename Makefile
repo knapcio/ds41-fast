@@ -1242,6 +1242,20 @@ test-prefix-micro-cont-band-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	DS41_PREFILL_CUBLASLT=0 DS41_PREFIX_CLASS_MIN_M=1025 ./$< $(MICRO_1025_ARGS)
 	DS41_PREFILL_CUBLASLT=0 DS41_PREFIX_CLASS_MIN_M=1025 MINV_GLP=1 ./$< $(MICRO_1025_ARGS)
 
+# BINV=1 prefill class: prompts of 1..512 tokens alone against the same prompts in batches of 2..2,048
+# rows, byte for byte, with the default DS41_PREFILL_CUBLASLT=1, without and with GLP steering. The
+# batches of 1,025 rows and more run SP. Same rig and memory need as above.
+.PHONY: test-prefill-multislot-binv-gpu
+MULTI_ARGS ?= multi:1,1 multi:16,1 multi:16,50,126 multi:150,150,150,150 \
+	multi:1,16,50,128,129,150,126 \
+	multi:512,1,16,50,128,129,150,38 \
+	multi:39,150,129,128,50,16,1,512 \
+	multi:16,512,150,1,214,129,50,128 \
+	multi:512,1,512,16,50,128,512,129,150,38
+test-prefill-multislot-binv-gpu: $(BUILD)/test_prefill_m_invariance_gpu
+	DS41_PREFILL_CUBLASLT=1 ./$< $(MULTI_ARGS)
+	DS41_PREFILL_CUBLASLT=1 MINV_GLP=1 ./$< $(MULTI_ARGS)
+
 .PHONY: test-gpu-gate
 test-gpu-gate: $(BUILD)/test_p34a_c1_decode_gpu $(BUILD)/test_dspark_m3_pdl_gpu $(BUILD)/test_w4_swa_boundary_gpu $(BUILD)/test_p42d_ced_tp4 $(BUILD)/test_prefill_m_invariance_gpu
 	./$(BUILD)/test_p34a_c1_decode_gpu
