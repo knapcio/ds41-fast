@@ -197,16 +197,17 @@ struct LptDispatch {
     bool extended;
     bool shared_replicated;
     bool profile_separately;
+    bool rows64 = false; // M = 33..64 under DS41_DECODE_M64_FAST bit 8, only with the two-wave ring
 
     constexpr bool allow_two_wave(int w0_cols) const noexcept {
-        return lpt && rows <= kLptAutoMaxM && w0_cols > 0 && !profile_separately;
+        return lpt && (rows <= kLptAutoMaxM || rows64) && w0_cols > 0 && !profile_separately;
     }
 
     constexpr bool use_pair(bool c1_short, bool four_wave) const noexcept {
         // At M=1..3 the C1 split requires local shared work. Only rank 0
         // has it for replicated weights, so all ranks retain P13C there.
         return (lpt || (c1_short && !shared_replicated)) && !four_wave &&
-               (rows <= 48 || extended) && !profile_separately;
+               (rows <= 48 || extended || rows64) && !profile_separately;
     }
 };
 
@@ -246,7 +247,8 @@ inline int decode_moe_lpt_fused_mode_env_default() noexcept {
     return mode;
 }
 
-inline int select_decode_moe_lpt_fused_mode(int M, int mode_override = -1, bool is_wormhole_2wave = false) noexcept {
+inline int select_decode_moe_lpt_fused_mode(int M, int mode_override = -1, bool is_wormhole_2wave = false,
+                                            unsigned m32 = m32_fast::mask()) noexcept {
     if (mode_override >= 0 && mode_override <= kLptFusedModeMax) return mode_override;
     const int env_m = decode_moe_lpt_fused_mode_env_default();
     if (env_m >= 0 && env_m <= kLptFusedModeMax) return env_m;
@@ -256,6 +258,8 @@ inline int select_decode_moe_lpt_fused_mode(int M, int mode_override = -1, bool 
     //               mode 4 (M32_3CTA 3-CTA/SM In-Place Ticket, 30.5 KiB SMEM, 0 B pair_out) otherwise
     //   M 33..48  : mode 4 (M32_3CTA 3-CTA/SM In-Place Ticket, beats Heavy 2-CTA mode 3 by -0.24..-0.70 ms/40L!)
     //   M >= 49   : mode 3 (Heavy 2-CTA/SM In-Place Ticket, full M16 W1W3 + M32 W2)
+    //   M 33..64 with two waves (DS41_DECODE_M64_FAST bit 8): mode 5, as for 13..32
+    if (is_wormhole_2wave && m32_fast::moe_two_wave64_on(m32, M)) return 5;
     if (M <= 12) return 0;
     if (M <= 32) return is_wormhole_2wave ? 5 : 4;
     if (M <= 48) return 4;
@@ -357,11 +361,14 @@ inline constexpr bool c1_moe_pdl_redasync_supported(
 // The same overlap for 9..32 rows with the general tiles (DS41_DECODE_M32_FAST bit 8).
 // Modes 0 and 5 are the lock-free ones. The in-place ticket modes have no per-expert wait.
 // `pdl` is DS41_DECODE_PDL alone: the M <= 16 limit of decode_pdl_enabled() is not wanted here.
+// `redasync64` is the switch for 33..64 rows. The tiles walk the rows of an expert 16 or 32 at a
+// time and the state has a counter for each of the 384 experts, so more rows need nothing new.
 inline constexpr bool m32_moe_redasync_supported(
-    int M, int H, int I_rank, bool split, int mode, bool redasync, bool pdl
+    int M, int H, int I_rank, bool split, int mode, bool redasync, bool pdl, bool redasync64 = false
 ) noexcept {
-    return redasync && pdl && split && H == kHiddenSize && I_rank == kMoeInterPerRank &&
-           M >= m32_fast::kMinM && M <= m32_fast::kMaxM && (mode == 0 || mode == 5);
+    return (M <= m32_fast::kMaxM ? redasync : redasync64) && pdl && split &&
+           H == kHiddenSize && I_rank == kMoeInterPerRank &&
+           M >= m32_fast::kMinM && M <= m32_fast::kMaxM64 && (mode == 0 || mode == 5);
 }
 
 // The join must succeed before any consumer of shared_out can be enqueued.
@@ -422,7 +429,10 @@ inline constexpr int lpt_wormhole_w0_cols(int M, bool wh_enabled, bool asym_enab
     return 0;
 }
 
-inline int lpt_wormhole_w0_cols(int M) noexcept {
+inline int lpt_wormhole_w0_cols(int M, unsigned m32 = m32_fast::mask()) noexcept {
+    if (m32_fast::moe_two_wave64_on(m32, M)) {
+        return lpt_wormhole_env_default() ? static_cast<int>(ds41::comm::kRingWormhole2WaveSymW0Cols) : 0;
+    }
     return lpt_wormhole_w0_cols(M, lpt_wormhole_env_default(), lpt_wormhole_asym_env_default(),
                                 ds41::wormhole::c1_rdma_stripe_env());
 }
@@ -3049,8 +3059,9 @@ static __global__ void rt_lpt_poison_direct_mr_kernel(
     }
 }
 
-// GENERAL (9..32 rows, DS41_DECODE_M32_FAST bit 8): up to 384 experts in the general LPT order,
-// and the M16/M32 tiles of the split kernels instead of the C1 ones. The protocol is the same.
+// GENERAL (bit 8 of DS41_DECODE_M32_FAST for 9..32 rows, of DS41_DECODE_M64_FAST for 33..64): up to
+// 384 experts in the general LPT order, and the M16/M32 tiles of the split kernels instead of the
+// C1 ones. The protocol is the same.
 template <int DMR_MODE, bool GENERAL = false>
 __global__ __launch_bounds__(128, 3)
 void rt_moe_decode_w1w3_lpt_redasync_kernel(
@@ -4109,7 +4120,8 @@ inline bool launch_decode_moe_lpt_ordered(
     // Without a context for the second stream the split launch below stays as it was.
     const bool m32_redasync = pdl_ra.valid() &&
         m32_moe_redasync_supported(M, H, I_rank, split, mode, c1_opts.redasync,
-            pdl_override < 0 ? ds41::decode_moe_opt::decode_pdl_env_default() : pdl_override != 0);
+            pdl_override < 0 ? ds41::decode_moe_opt::decode_pdl_env_default() : pdl_override != 0,
+            c1_opts.redasync64);
 
     bool joined = false;
     auto dispatch = [&](auto k_tag, auto f16_tag, auto m32_tag, auto inp_tag, auto dmr_tag,

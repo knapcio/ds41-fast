@@ -1341,6 +1341,39 @@ inline bool encode_tma_2d_u8_raw(
               swizzle, l2_promo, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
+// K64 descriptors, one per expert, for ds41_prefill_w1w3_pipe.cuh. W1 and W3
+// share one allocation, so a layer has both tables or none. cudaSuccess with
+// null tables means that the caller keeps P24D: a weight cannot be encoded or
+// there is no memory. Any other error is a real CUDA failure.
+inline cudaError_t build_w1w3_pipe_maps(const std::vector<const uint8_t*>& w1, const std::vector<const uint8_t*>& w3,
+                                        int H, int I_rank, std::vector<void*>& owned_gpu_allocs,
+                                        const void*& out_w1, const void*& out_w3) {
+    out_w1 = out_w3 = nullptr;
+    const size_t n = w1.size();
+    if (n == 0 || w3.size() != n) return cudaSuccess;
+    std::vector<CUtensorMap> maps(2 * n);
+    for (size_t e = 0; e < 2 * n; ++e)
+        if (!encode_tma_2d_u8_raw(maps[e], e < n ? w1[e] : w3[e - n], static_cast<uint64_t>(H / 2),
+                                  static_cast<uint64_t>(I_rank), static_cast<uint64_t>(H / 2), 32u, 96u,
+                                  CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) return cudaSuccess;
+    CUtensorMap* d = nullptr;
+    const size_t bytes = maps.size() * sizeof(CUtensorMap);
+    cudaError_t err = cudaMalloc(reinterpret_cast<void**>(&d), bytes);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError(); // or the next checked launch would report it
+        return err == cudaErrorMemoryAllocation ? cudaSuccess : err;
+    }
+    err = cudaMemcpy(d, maps.data(), bytes, cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) {
+        (void)cudaFree(d);
+        return err;
+    }
+    owned_gpu_allocs.push_back(d);
+    out_w1 = d;
+    out_w3 = d + n;
+    return cudaSuccess;
+}
+
 inline bool build_expert_tma_tables(
     const std::vector<const uint8_t*>& h_w1,
     const std::vector<const uint8_t*>& h_w3,

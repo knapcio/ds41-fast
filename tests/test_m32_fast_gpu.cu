@@ -1,7 +1,9 @@
-// tests/test_m32_fast_gpu.cu — DS41_DECODE_M32_FAST on one GB10 (no NIC, no model pack)
+// tests/test_m32_fast_gpu.cu — DS41_DECODE_M32_FAST and DS41_DECODE_M64_FAST on one GB10
+// (no NIC, no model pack)
 //
 //   make test-m32-fast-gpu
-//   build/test_m32_fast_gpu [attn] [moe]      only these parts (default: all)
+//   make test-m64-fast-g16-gpu                      --m64, after the LM head of the same rows
+//   build/test_m32_fast_gpu [--m64] [attn] [moe]    only these parts (default: all)
 //
 // For M = 8, 9, 12, 16, 17, 24 and 32, the v0.12.0 dispatch (mask 0) against the new one:
 //   1. Attention chain: QKV shard, q/kv norm, wq_b + RoPE, top-k resolve, FlashAttention, wo_a.
@@ -15,9 +17,16 @@
 // are timed as CUDA graphs, interleaved. A delta is the median of the differences within one
 // rotation, with the quartiles, so slow drift cancels. The last table is the delta per bit and
 // step. Weights are synthetic and there is no network.
+//
+// --m64 does this for M = 17, 24, 32, 36, 40, 48, 56 and 64. Up to 32 rows the bits are those of
+// DS41_DECODE_M32_FAST, above those of DS41_DECODE_M64_FAST. There the MoE baseline is the path
+// without bit 8: P13C W1/W3, then W2 into the four-wave send buffer. Its bytes and those of the
+// two-wave buffer are put in row order and compared. Timed with two routings, because the gain of
+// LPT depends on them. What four or two waves cost on the wire is not part of this test.
 #include "ds41_csa2_longctx.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_moe_lpt.cuh"
+#include "ds41_wormhole_roce.cuh"
 
 #include <algorithm>
 #include <array>
@@ -35,8 +44,12 @@ namespace {
 using namespace ds41;
 using BF = __nv_bfloat16;
 using Bytes = std::vector<uint8_t>;
-constexpr int Ms[] = {8, 9, 12, 16, 17, 24, 32};
-constexpr int Mmax = 32, L = kNumLayers, H = kHiddenSize, SM = 48, Samples = 31, Warmup = 2;
+std::vector<int> Ms{8, 9, 12, 16, 17, 24, 32};
+bool M64 = false; // --m64
+constexpr int Mmax = 64, L = kNumLayers, H = kHiddenSize, SM = 48, Samples = 31, Warmup = 2;
+
+// The same bits for both ranges of rows.
+unsigned both(unsigned bits) { return m32_fast::join(bits, bits); }
 
 void require(bool ok, const char* what, int m = 0, int variant = 0) {
     if (ok) return;
@@ -142,7 +155,8 @@ using namespace ds41::decode_fused;
 constexpr int Q = kQLoraRank, D = kHeadDim, Heads = kHeadsPerRank, N = Heads * D, O = kOLoraRank;
 constexpr int G = kOGroups / kWorldSize, K = N / G, R = Q / 4, V = D / 4, Packet = R + V;
 constexpr int Wqb = N * Q, Woa = G * O * K, Qkv = Packet * H;
-constexpr int Slots = 4, Pages = 128, Splits = 3;
+constexpr int Slots = 8, Pages = 128, Splits = 3;
+static_assert(Slots * 8 == Mmax);
 static_assert(G == 2 && K == 4096 && N == 8192 && Qkv * 4 <= Wqb && Woa <= Wqb);
 
 struct Fixture {
@@ -227,19 +241,19 @@ struct Fixture {
         if (direct) s = {ctrl, rds, wave, comm::kRingFlagDefault};
         GPU(launch_fused_qkv_shard_mxfp8_p12(a, sa, w + base, sw + base / 1024, w + kvbase, sw + kvbase / 1024,
             direct ? scratch : ag + rank * m * Packet, m, R, V, H, rank * R, rank * V, stream, pdl, s,
-            DenseLoad::Wide, mask));
+            DenseLoad::Wide, both(mask)));
     }
     void norm(unsigned mask, int m, int pdl, bool direct = false) {
         GPU(launch_fused_qkv_post_norms_p12(direct ? nullptr : ag, qr, kv, qw, pack::DTYPE_BF16, kw, pack::DTYPE_BF16,
-            pos, freq, qa, qs, m, kRmsNormEps, stream, pdl, nullptr, direct ? rds : nullptr, DenseLoad::Wide, mask));
+            pos, freq, qa, qs, m, kRmsNormEps, stream, pdl, nullptr, direct ? rds : nullptr, DenseLoad::Wide, both(mask)));
     }
     void query(unsigned mask, int m, int pdl, int layer) {
         const size_t base = size_t(layer) * Wqb;
         GPU(launch_wq_b_rope_p12(qa, qs, w + base, sw + base / 1024, out, m, N, Q, 0, pos, freq, stream, pdl,
-                                 DenseLoad::Wide, mask));
+                                 DenseLoad::Wide, both(mask)));
     }
     void flash(unsigned mask, int m, int pdl, int ratio) {
-        const bool dep = attn_pdl_enabled(m, pdl, mask);
+        const bool dep = attn_pdl_enabled(m, pdl, both(mask));
         const int src = ratio ? 0 : -1;
         if (ratio) longctx::launch_resolve_topk_phys_rows(topk, topk_n, slot, pt, phys, m, src, Pages, stream, dep);
         bool committed = false;
@@ -253,7 +267,7 @@ struct Fixture {
     void output(unsigned mask, int m, int pdl, int layer) {
         const size_t base = size_t(layer) * Wqb;
         GPU(launch_wo_a_fp8_p12(act, asc, w + base, sw + base / 1024, mid, ms, m, O, K, G, 0, stream, pdl,
-                                DenseLoad::Wide, mask));
+                                DenseLoad::Wide, both(mask)));
     }
 
     // proj: rows that must not depend on M either. rest: compared at the same M only, because the
@@ -315,11 +329,11 @@ void parity(Fixture& f) {
     // The candidate must really be another kernel, not a silent fallback.
     for (int m : Ms) {
         const auto pick = [&](unsigned mask, int k, int step) {
-            return dense_load_for_buffers(DenseLoad::Wide, m, k, step, f.a, f.sa, f.w, f.sw, nullptr, nullptr, dense_max_m(mask));
+            return dense_load_for_buffers(DenseLoad::Wide, m, k, step, f.a, f.sa, f.w, f.sw, nullptr, nullptr, dense_max_m(both(mask), m));
         };
         for (auto [k, step] : {std::pair{H, 16}, {Q, 8}, {K, 16}})
             require((pick(0, k, step) == DenseLoad::Wide) == (m <= 8) && pick(2, k, step) == DenseLoad::Wide, "dense path", m);
-        require(attn_pdl_enabled(m, 1, 4) && attn_pdl_enabled(m, 1, 0) == (m <= 16), "PDL path", m);
+        require(attn_pdl_enabled(m, 1, both(4)) && attn_pdl_enabled(m, 1, 0) == (m <= 16), "PDL path", m);
     }
     for (int ratio : {0, 2}) {
         const auto wide = f.run(0, Mmax, 0, ratio);
@@ -356,6 +370,14 @@ void bench(Fixture& f) {
     describe("wq_b wide M32", rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 1, D, true, 32, DenseLoad::Wide>, 256);
     describe("wo_a wide M16", rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 16, 2, 3, 512, true, 16, DenseLoad::Wide>, 128);
     describe("wo_a wide M32", rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 3, 512, true, 32, DenseLoad::Wide>, 256);
+    if (M64) {
+        describe("QKV wide M48", rt_fused_qkv_shard_mxfp8_p12_kernel<3, 4, 16, 2, true, 48, DenseLoad::Wide>, 128);
+        describe("QKV wide M64", rt_fused_qkv_shard_mxfp8_p12_kernel<4, 4, 16, 2, true, 64, DenseLoad::Wide>, 128);
+        describe("wq_b wide M48", rt_linear_mxfp8_tc_decode_p12_kernel<true, 3, 2, 8, 2, 1, D, true, 48, DenseLoad::Wide>, 192);
+        describe("wq_b wide M64", rt_linear_mxfp8_tc_decode_p12_kernel<true, 4, 2, 8, 2, 1, D, true, 64, DenseLoad::Wide>, 256);
+        describe("wo_a wide M48", rt_linear_mxfp8_tc_decode_p12_kernel<true, 3, 4, 8, 2, 3, 512, true, 48, DenseLoad::Wide>, 384);
+        describe("wo_a wide M64", rt_linear_mxfp8_tc_decode_p12_kernel<true, 4, 4, 8, 2, 3, 512, true, 64, DenseLoad::Wide>, 512);
+    }
     const unsigned masks[] = {0, 2, 4, 6};
     std::printf("\nAttention, %d layers, cold weights, median ms (delta against mask 0)\n", L);
     std::printf("%-8s %3s %9s %34s %34s %34s\n", "op", "M", "mask 0", "mask 2", "mask 4", "mask 6");
@@ -437,10 +459,15 @@ Matrix make_matrix(Arena& mem, uint32_t seed) {
 struct Route { int active, ids[E], offsets[E + 1], rows[Pairs]; float rw[Pairs]; uint8_t slots[Pairs]; };
 
 // The experts of a row do not depend on M. Slots ascend with the expert ID.
-// Expert 5 holds every row; 20..22 a third of them; 60..66 up to five; the rest one or two.
-Route routing(int m) {
+// Skewed: expert 5 holds every row; 20..22 a third of them; 60..66 a seventh; the rest a few.
+// Uniform: six random experts per row, about 240 active ones at M = 64.
+Route routing(int m, bool uniform = false) {
     std::vector<std::array<int, kTopK>> pick(m);
-    for (int r = 0; r < m; ++r) pick[r] = {5, 20 + r % 3, 60 + r % 7, 100 + r * 5 % 16, 200 + r, 300 + r * 7 % 64};
+    for (int r = 0; r < m; ++r) {
+        pick[r] = {5, 20 + r % 3, 60 + r % 7, 100 + r * 5 % 16, 200 + r, 300 + r * 7 % 64};
+        for (int s = 0; uniform && s < kTopK; ++s)
+            pick[r][s] = s * (E / kTopK) + int(mix(uint32_t(r * kTopK + s) + 1234567u) % (E / kTopK));
+    }
     Route t{};
     int n = 0;
     for (int e = 0; e < E; ++e) {
@@ -472,6 +499,8 @@ struct Fixture {
     float* pairs = mem.alloc<float>(size_t(Pairs) * H);
     uint32_t* tickets = mem.alloc<uint32_t>(Mmax * H / 64);
     uint32_t* state = mem.alloc<uint32_t>(kLptStateU32Count);
+    float* combine = mem.alloc<float>(size_t(Mmax) * H);     // four-wave W2 adds up here, then sends
+    uint32_t* work = mem.alloc<uint32_t>(size_t(L) * 2);     // P13C task counters
     Route* route = mem.alloc<Route>(1);
     comm::GpuDirectRingControl* ctrl = mem.alloc<comm::GpuDirectRingControl>(L);
     comm::GpuRingDevState* ds = mem.alloc<comm::GpuRingDevState>(L);
@@ -499,8 +528,8 @@ struct Fixture {
         for (cudaStream_t q : {stream, s_aux, s_w2}) cudaStreamDestroy(q);
     }
 
-    void setup(int m) {
-        const Route r = routing(m);
+    void setup(int m, bool uniform = false) {
+        const Route r = routing(m, uniform);
         GPU(cudaMemcpy(route, &r, sizeof(r), cudaMemcpyHostToDevice));
         reset(m);
     }
@@ -524,7 +553,8 @@ struct Fixture {
     // The production entry point, split. The shared expert's stream is forked and joined, but empty.
     // `ra`: pass the RedAsync context, as the runtime does. Up to eight rows then take the C1 pair.
     void launch(int m, int layers, int mode, int dmr, c1::Options opts, int pdl, bool ra = false) {
-        const bool overlap = ra && pdl != 0 && (m <= 8 ? opts.w1w3 && opts.w2 && mode <= 0 && dmr < 2 : opts.redasync);
+        const bool overlap = ra && pdl != 0 && (m <= 8 ? opts.w1w3 && opts.w2 && mode <= 0 && dmr < 2
+                                                   : m <= m32_fast::kMaxM ? opts.redasync : opts.redasync64);
         for (int l = 0; l < layers; ++l) {
             GPU(cudaEventRecord(aux_in, stream));
             GPU(cudaStreamWaitEvent(s_aux, aux_in, 0));
@@ -557,6 +587,37 @@ struct Fixture {
         GPU(cudaGetLastError());
     }
 
+    // What the runtime launches for 33..64 rows without bit 8. `ring`: the four-wave send buffer,
+    // otherwise plain memory. The counters are cleared once here, by the router in the runtime.
+    void stock(int m, int layers, bool ring) {
+        GPU(cudaMemsetAsync(work, 0, size_t(layers) * 2 * sizeof(*work), stream));
+        for (int l = 0; l < layers; ++l) {
+            GPU(cudaEventRecord(aux_in, stream));
+            GPU(cudaStreamWaitEvent(s_aux, aux_in, 0));
+            GPU(cudaEventRecord(ev[l][1], s_aux));
+            if (ring) wormhole::launch_ring_wormhole_begin_op(ctrl + l, ds + l,
+                comm::GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16, m, comm::kRingFlagInlineHint, stream);
+            const int e = l * E;
+            uint8_t* const a = act + size_t(l) * m * kTopK * I;
+            uint8_t* const as = sc + size_t(l) * m * kTopK * (I / 32);
+            GPU(decode_moe_opt::launch_decode_w1w3_p13c(x, xs, route->rows, route->rw, route->offsets, route->ids,
+                w1.w + e, w1.s + e, w1.o + e, w3.w + e, w3.s + e, w3.o + e, a, as, m, H, I, SM, &route->active,
+                work + 2 * l, stream));
+            GPU(cudaStreamWaitEvent(stream, ev[l][1], 0));
+            if (ring) {
+                wormhole::launch_decode_w2_wormhole_p15o<wormhole::WormholeTxLayout::WAVE_SUBQ_MAJOR>(
+                    a, as, route->offsets, route->ids, &route->active, w2.w + e, w2.s + e, w2.o + e, route->rows,
+                    route->slots, shared, combine, tickets, work + 2 * l + 1, m, I, H, SM, stream, ctrl + l,
+                    static_cast<const comm::GpuRingDevState*>(ds + l), wave + l);
+            } else {
+                GPU(decode_moe_opt::launch_decode_w2_fused_combine_p13c(a, as, route->offsets, route->ids, &route->active,
+                    w2.w + e, w2.s + e, w2.o + e, route->rows, route->slots, shared, out + size_t(l) * m * H, tickets,
+                    work + 2 * l + 1, m, I, H, SM, stream));
+            }
+        }
+        GPU(cudaGetLastError());
+    }
+
     void poison(int m, int layers, int byte) {
         GPU(cudaMemsetAsync(act, byte, size_t(layers) * m * kTopK * I, stream));
         GPU(cudaMemsetAsync(sc, byte, size_t(layers) * m * kTopK * I / 32, stream));
@@ -584,7 +645,7 @@ struct Fixture {
         for (const auto& k : c) {
             const auto& s = k.slots[comm::ring_slot_index(seq, 0)];
             bool ok = !k.fault && k.gpu_seq_counter == seq && s.gpu_ready_seq == seq && s.elem_count == uint64_t(m) * H;
-            if (dmr == 2) ok = ok && s.gpu_wave_ready_seq[0].seq == seq && s.gpu_wave_ready_seq[1].seq == seq;
+            for (int w = 0; w < (dmr == 4 ? 4 : dmr == 2 ? 2 : 0); ++w) ok = ok && s.gpu_wave_ready_seq[w].seq == seq;
             require(ok, "Direct-MR publication", m, dmr);
         }
     }
@@ -592,8 +653,54 @@ struct Fixture {
 
 // 0 = v0.12.0, then bit 1 for W1/W3 only, W2 only and both, then bit 8 alone and with bit 1.
 const c1::Options Variant[] = {{true, true}, {true, false, true}, {false, true, true}, {true, true, true},
-                               {true, true, false, true}, {true, true, true, true}};
+                               {true, true, false, true, true}, {true, true, true, true, true}};
 constexpr int Variants = 6, RedAsync = 4;
+
+// Send buffer in row order. waves: 0 = memory, already so.
+Bytes by_row(const Bytes& b, int m, int layers, int waves) {
+    if (!waves) return b;
+    Bytes r(b.size());
+    for (int l = 0; l < layers; ++l) for (int t = 0; t < m; ++t) for (int c = 0; c < H; ++c) {
+        const size_t at = waves == 2 ? comm::ring_wormhole_2wave_tx_index(m, t, c, int(comm::kRingWormhole2WaveSymW0Cols))
+                                     : (size_t(c / 320) * m + t) * 320 + c % 320;
+        std::memcpy(&r[((size_t(l) * m + t) * H + c) * 4], &b[(size_t(l) * m * H + at) * 4], 4);
+    }
+    return r;
+}
+
+// 33..64 rows: the path without bit 8 against LPT with two waves, for both routings.
+void against_stock(Fixture& f) {
+    static_assert(wormhole::kWormholeSubQuarterCols == 320);
+    constexpr int layers = 3;
+    const unsigned on = m32_fast::join(0, m32_fast::kAll64);
+    for (int m : Ms) if (m > m32_fast::kMaxM) for (bool uniform : {false, true}) {
+        f.setup(m, uniform);
+        const int mode = select_decode_moe_lpt_fused_mode(m, -1, true, on);
+        const LptDispatch path{m, true, false, false, false, true};
+        require(mode == 5 && lpt_wormhole_w0_cols(m, on) == 2560 && path.allow_two_wave(2560) && path.use_pair(false, false),
+                "bit 8 does not select LPT mode 5 with two waves", m);
+        uint64_t seq = 0;
+        f.poison(m, layers, 0x55);
+        f.stock(m, layers, false);
+        auto ref = f.take(m, layers, 0);
+        const auto same = [&](const char* what, int waves, int variant) {
+            auto got = f.take(m, layers, waves);
+            got.out = by_row(got.out, m, layers, waves);
+            require(got == ref, what, m, variant);
+            f.published(m, layers, waves, ++seq);
+        };
+        f.poison(m, layers, 0xa1);
+        f.stock(m, layers, true);
+        same("four-wave send buffer against memory", 4, uniform);
+        for (int v : {0, RedAsync}) for (int pdl : {0, 1}) {
+            f.poison(m, layers, 0xa2 + v);
+            f.launch(m, layers, mode, 2, Variant[v], pdl, v >= RedAsync);
+            same("two-wave LPT against the four-wave path", 2, v * 10 + pdl);
+        }
+        std::printf("PASS MoE M=%-2d %s: LPT mode 5 with two waves, split and overlapped, equals P13C with four\n",
+                    m, uniform ? "uniform" : "skewed ");
+    }
+}
 
 void parity(Fixture& f) {
     constexpr int layers = 3;
@@ -685,6 +792,25 @@ void bench(Fixture& f) {
         savings.push_back({"8 MoE RedAsync", m, t[2].delta});
     }
 }
+
+// "off" is what runs without bit 8: LPT with two waves up to 32 rows, P13C with four above.
+void bench64(Fixture& f) {
+    describe("W1W3 RedAsync", rt_moe_decode_w1w3_lpt_redasync_kernel<2, true>);
+    describe("W2 M32 RedAsync", rt_moe_decode_w2_lpt_redasync_kernel<2, true, true>);
+    std::printf("\nRouted MoE, %d layers, producers only (no network), median ms (paired delta against off, quartiles)\n", L);
+    std::printf("%-8s %3s %7s %9s %34s %34s\n", "routing", "M", "experts", "off", "LPT, two waves, no overlap", "bit 8");
+    for (bool uniform : {false, true}) for (int m : Ms) {
+        f.setup(m, uniform);
+        const auto t = time_graphs(f.stream, 3, [&](int v) {
+            if (v == 0 && m > m32_fast::kMaxM) f.stock(m, L, true);
+            else f.launch(m, L, 5, 2, Variant[v == 2 ? RedAsync : 0], -1, true);
+        });
+        std::printf("%-8s %3d %7d %9.3f", uniform ? "uniform" : "skewed", m, routing(m, uniform).active, t[0].ms);
+        for (int v = 1; v < 3; ++v) print(t[v]);
+        std::puts("");
+        savings.push_back({uniform ? "8 MoE, uniform" : "8 MoE, skewed", m, t[2].delta});
+    }
+}
 } // namespace moe
 } // namespace
 
@@ -696,6 +822,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::printf("%s, %d SMs\n", prop.name, prop.multiProcessorCount);
+    if (argc > 1 && !std::strcmp(argv[1], "--m64")) {
+        M64 = true;
+        Ms = {17, 24, 32, 36, 40, 48, 56, 64};
+        --argc;
+        ++argv;
+    }
     int ran = 0;
     const auto want = [&](const char* part) {
         bool on = argc == 1;
@@ -711,7 +843,12 @@ int main(int argc, char** argv) {
     if (want("moe")) {
         moe::Fixture f;
         moe::parity(f);
-        moe::bench(f);
+        if (M64) {
+            moe::against_stock(f);
+            moe::bench64(f);
+        } else {
+            moe::bench(f);
+        }
     }
     if (argc > 1 && ran != argc - 1) {
         std::fprintf(stderr, "unknown part: expected attn or moe\n");
@@ -727,5 +864,5 @@ int main(int argc, char** argv) {
         for (int m : Ms) for (const Saving& v : savings)
             if (v.m == m && !std::strcmp(v.name, savings[i].name)) std::printf(" %+10.3f", v.delta);
     }
-    std::puts("\n\nPASS DS41_DECODE_M32_FAST: every output byte identical to mask 0");
+    std::printf("\n\nPASS %s: every output byte identical to mask 0\n", M64 ? "DS41_DECODE_M64_FAST" : "DS41_DECODE_M32_FAST");
 }

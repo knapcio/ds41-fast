@@ -172,7 +172,7 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.decode_moe_lpt_mode        = static_cast<int32_t>(ds41::decode_moe_lpt::decode_moe_lpt_env_mode());
     caps.prefill_moe_tma_w2_mode    = static_cast<int32_t>(ds41::prefill_moe_tma::env_moe_tma_w2_mode());
     caps.early_work_collective_mask = static_cast<int32_t>(
-        early_mask_ & static_cast<unsigned>(ds41::early_work::kEngramL14 | ds41::early_work::kDsparkSeed));
+        early_mask_ & ds41::early_work::kCollectiveBits);
     const float base_scale = env_dspark_base_scale();
     const float mk_scale   = env_dspark_mk_scale();
     std::memcpy(&caps.dspark_base_scale_bits, &base_scale, sizeof(caps.dspark_base_scale_bits));

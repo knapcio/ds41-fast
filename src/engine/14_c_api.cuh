@@ -1025,6 +1025,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, &stripe_tag, sizeof(stripe_tag));
                 }
+                // DS41_DECODE_M64_FAST bit 8: two waves instead of four for the MoE AllReduce of 33..64 rows.
+                local_agree.binary_digest_u64 = ds41::m32_fast::fold_startup_agreement(
+                    local_agree.binary_digest_u64, ds41::m32_fast::mask());
                 if (prefix_digest_enabled()) {
                     const uint64_t pfx_dig_tag = 0x5044475300000007ULL;
                     local_agree.binary_digest_u64 = fnv1a_update(
@@ -1088,7 +1091,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_pdl_enabled());
                 local_agree.binary_digest_u64 = ds41::lmhead_g16::fold_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_g16_enabled(),
-                    eng->tp4_runtime.lm_head_caps().certified);
+                    eng->tp4_runtime.lm_head_caps().certified, eng->tp4_runtime.lmhead_g16_max_rows());
                 const uint64_t clt_startup_tag = eng->tp4_runtime.cublaslt_startup_tag();
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &clt_startup_tag, sizeof(clt_startup_tag));

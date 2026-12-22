@@ -758,6 +758,16 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
         out.d_w1_tmaps, out.d_w3_tmaps, out.d_w2_tmaps,
         out.w1_stack_tmap, out.w3_stack_tmap, out.w2_stack_tmap,
         out.tma_w1w3_valid, out.tma_w2_valid, out.w1w3_stack_valid, out.w2_stack_valid);
+    // The pipelined W1/W3 kernel takes row-coded scales only (all experts).
+    auto all = [](const std::vector<uint8_t>& v) { return std::all_of(v.begin(), v.end(), [](uint8_t b) { return b != 0u; }); };
+    if (ds41::prefill_w1w3_p24d::env_w1w3_pipe() && out.tma_w1w3_valid && hidden_dim == 5120 && inter_rank == 576 &&
+        all(is_hyb_1) && all(is_hyb_3)) {
+        if (!check_cuda(ds41::prefill_moe_tma::build_w1w3_pipe_maps(
+                            h_w1, h_w3, hidden_dim, inter_rank, owned_gpu_allocs_, out.d_w1_pipe_tmaps, out.d_w3_pipe_tmaps),
+                        "W1/W3 pipe descriptors", err_out)) {
+            return false;
+        }
+    }
     return true;
 }
 

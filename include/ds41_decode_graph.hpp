@@ -120,16 +120,20 @@ inline constexpr int pick_lctx_decode_target_qgrp(int rows) noexcept {
 // A workspace boundary should not leave a single-query tail in a long
 // run. Runtime workspaces hold 16 or 32 rows (or the entire smaller batch).
 template<class Launch>
-inline void for_each_lctx_launch(const int32_t* slots, int M, int capacity, Launch launch) {
+inline void for_each_lctx_tile(int rows, int capacity, Launch launch) {
     if (capacity <= 0) return;
+    for (int first = 0; rows > 0;) {
+        int count = std::min(capacity, rows);
+        if (count > 2 && rows - count == 1) --count;
+        launch(first, count, pick_lctx_decode_target_qgrp(count));
+        first += count;
+        rows -= count;
+    }
+}
+template<class Launch>
+inline void for_each_lctx_launch(const int32_t* slots, int M, int capacity, Launch launch) {
     compute_lctx_slot_runs(slots, M, [&](int first, int rows) {
-        while (rows > 0) {
-            int count = std::min(capacity, rows);
-            if (count > 2 && rows - count == 1) --count;
-            launch(first, count, pick_lctx_decode_target_qgrp(count));
-            first += count;
-            rows -= count;
-        }
+        for_each_lctx_tile(rows, capacity, [&](int off, int count, int qgrp) { launch(first + off, count, qgrp); });
     });
 }
 

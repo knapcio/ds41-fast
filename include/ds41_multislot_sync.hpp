@@ -213,9 +213,9 @@ inline uint64_t fold_a1_startup_agreement(
         (cfg.dspark_mtp2_demand_prune_on ? (1u << 9) : 0u) |
         (cfg.graph_ring_argmax_on ? (1u << 10) : 0u);
     mix_u32(flags);
-    // Only bits 0..1 (kEngramL14 | kDsparkSeed) affect collective schedules;
+    // Only bits 0, 1 and 4 (kEngramL14 | kDsparkSeed | kSeedWide) affect collective schedules;
     // bits 2..3 (kL1GapL2 | kSeamL2) are local prefetch hints.
-    mix_u32(cfg.early_work_effective_mask & 0x3u);
+    mix_u32(cfg.early_work_effective_mask & 0x13u);
     mix_u32(static_cast<uint32_t>(cfg.c16_short_blk));
     return digest;
 }
@@ -310,9 +310,9 @@ inline uint64_t fold_runtime_collective_agreement(
         (cfg.tc_decode_gemv_on ? (1u << 13) : 0u) |
         (cfg.decode_fused_on ? (1u << 14) : 0u);
     mix_u32(flags);
-    // Only bits 0..1 (kEngramL14 | kDsparkSeed) affect collective schedules;
+    // Only bits 0, 1 and 4 (kEngramL14 | kDsparkSeed | kSeedWide) affect collective schedules;
     // bits 2..3 (kL1GapL2 | kSeamL2) are local prefetch hints.
-    mix_u32(cfg.early_work_effective_mask & 0x3u);
+    mix_u32(cfg.early_work_effective_mask & 0x13u);
     mix_u32(static_cast<uint32_t>(cfg.c16_short_blk));
     return digest;
 }

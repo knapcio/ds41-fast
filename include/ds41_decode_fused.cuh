@@ -79,7 +79,8 @@ inline bool decode_pdl_enabled(int M, int pdl_override = -1) {
 }
 
 // PDL for the attention kernels. M <= 16 is decode_pdl_enabled(); M = 17..32 also needs
-// DS41_DECODE_M32_FAST bit 4. MoE, Z2B, epilogue and LM head keep the kPdlMaxM cap.
+// DS41_DECODE_M32_FAST bit 4, M = 33..64 the same bit of DS41_DECODE_M64_FAST. MoE, Z2B,
+// epilogue and LM head keep the kPdlMaxM cap.
 inline bool attn_pdl_enabled(int M, int pdl_override = -1, unsigned m32 = m32_fast::mask()) {
     if (M <= kPdlMaxM) return decode_pdl_enabled(M, pdl_override);
     if (!m32_fast::attn_pdl_on(m32, M) || pdl_override == 0) return false;
@@ -127,9 +128,9 @@ inline constexpr DenseLoad dense_load_for(DenseLoad mode, int m, int k, int step
     return m <= 8 || mode == DenseLoad::Wide ? mode : DenseLoad::P12;
 }
 
-// Largest M for the dense decode loads and the register post-norm.
-inline constexpr int dense_max_m(unsigned m32) noexcept {
-    return m32_fast::dense_wide_on(m32, m32_fast::kMaxM) ? m32_fast::kMaxM : 8;
+// Largest M for the dense decode loads and the register post-norm, for a launch of M rows.
+inline constexpr int dense_max_m(unsigned m32, int M) noexcept {
+    return m32_fast::dense_wide_on(m32, M) ? M : 8;
 }
 
 inline DenseLoad dense_load_for_buffers(DenseLoad mode, int m, int k, int step,
@@ -583,7 +584,10 @@ struct DenseWeightPipe {
     uint4 lo[count], hi[count];
 
     __device__ __forceinline__ void prefetch(const uint8_t* src, int stride) {
-        static_assert(Rows * Step % Threads == 0);
+        static_assert(Rows * Step % Threads == 0 || Rows * Step < Threads);
+        if constexpr (Rows * Step < Threads) { // more threads than pairs: the rest have none
+            if (threadIdx.x >= Rows * Step) return;
+        }
         #pragma unroll
         for (int i = 0; i < count; ++i) {
             const int u = i * Threads + threadIdx.x;
@@ -593,6 +597,9 @@ struct DenseWeightPipe {
     }
 
     __device__ __forceinline__ void publish(uint4 (&tile)[Rows][Step * 2]) const {
+        if constexpr (Rows * Step < Threads) {
+            if (threadIdx.x >= Rows * Step) return;
+        }
         #pragma unroll
         for (int i = 0; i < count; ++i) {
             const int u = i * Threads + threadIdx.x, row = u / Step, col = 2 * (u % Step);
@@ -652,15 +659,17 @@ __device__ __forceinline__ void dense_mma8(
     }
 }
 
-// M = 9..32: the P12 A fragments (x4 = rows g and g + 8 of both K halves) with the
+// M = 9..64: the P12 A fragments (x4 = rows g and g + 8 of both K halves) with the
 // dense_mma8 weight fragments. `mw` selects the 16-row group, `nw` the 8 columns.
-template <int Step, int ARows, int Rows>
+// The W tile may hold two A steps: `sb` and `b_col` (0 or Step * 2) then select one.
+template <int Step, int ARows, int Rows, int BStep = Step>
 __device__ __forceinline__ void dense_mma16(
-    const uint4 (&a)[ARows][Step * 2], const uint4 (&b)[Rows][Step * 2],
+    const uint4 (&a)[ARows][Step * 2], const uint4 (&b)[Rows][BStep * 2],
     const uint8_t* sa, const uint8_t* sb, int mw, int nw,
-    float& d0, float& d1, float& d2, float& d3
+    float& d0, float& d1, float& d2, float& d3, int b_col = 0
 ) {
-    static_assert(ARows == 16 || ARows == 32);
+    static_assert(ARows >= 16 && ARows <= 64 && ARows % 16 == 0);
+    static_assert(BStep == Step || (Step == 8 && BStep == 16)); // dense_vector_col keeps halves of 8
     const int lane = threadIdx.x & 31;
     const int ar = mw * 16 + (lane & 15), br = nw * 8 + (lane & 7);
     const int sr = mw * 16 + (lane >> 2) + ((lane & 1) ? 8 : 0);
@@ -670,19 +679,22 @@ __device__ __forceinline__ void dense_mma16(
         ldmatrix_x4(a0, a1, a2, a3,
                     &a[ar][sharded::dense_vector_col(ar, i * 2 + (lane >> 4), false)]);
         ldmatrix_x2(b0, b1,
-                    &b[br][sharded::dense_vector_col(br, i * 2 + ((lane >> 3) & 1), true)]);
+                    &b[br][sharded::dense_vector_col(br, i * 2 + ((lane >> 3) & 1), true) + b_col]);
         mma_m16n8k32_e4m3_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1,
                                 sa[sr * Step + i], sb[i]);
     }
 }
 
-// M = 9..32: one 16-row MMA group up to M = 16, two above.
+// M = 9..64: one MMA group per 16 rows, one launch.
 template<class Launch>
-inline cudaError_t dispatch_rows32(int M, bool pdl, Launch launch) {
+inline cudaError_t dispatch_rows64(int M, bool pdl, Launch launch) {
     auto run = [&](auto rows16) {
         return pdl ? launch(rows16, std::true_type{}) : launch(rows16, std::false_type{});
     };
-    return M <= 16 ? run(std::integral_constant<int, 1>{}) : run(std::integral_constant<int, 2>{});
+    if (M <= 16) return run(std::integral_constant<int, 1>{});
+    if (M <= 32) return run(std::integral_constant<int, 2>{});
+    if (M <= 48) return run(std::integral_constant<int, 3>{});
+    return run(std::integral_constant<int, 4>{});
 }
 
 template<class Launch>
@@ -743,6 +755,12 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
     constexpr int K_U4_SH = (K_BLKS_STEP == 16) ? 5 : 4;
     constexpr int K_SC_SH = (K_BLKS_STEP == 16) ? 4 : 3;
     constexpr int THREADS = LOAD_WARPS * 32;
+    // Above 32 rows A comes in two halves of the 16-block weight step, so the tiles stay at
+    // 37 KiB (three CTAs per SM) and the weights keep their 512-byte bursts.
+    constexpr bool SPLIT_A = LOAD == DenseLoad::Wide && M_TILE > 32;
+    constexpr int A_BLKS   = SPLIT_A ? K_BLKS_STEP / 2 : K_BLKS_STEP;
+    constexpr int A_U4     = A_BLKS * 2;
+    static_assert(!SPLIT_A || K_BLKS_STEP == 16);
 
     const bool use_qkv_dmr =
         (qkv_dmr.ring_ctrl != nullptr) && (qkv_dmr.ring_ds != nullptr) && (qkv_dmr.wave_sync != nullptr);
@@ -793,12 +811,24 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
     const uint64_t ef  = detail::evict_first_pol();
     const uint64_t el  = detail::evict_last_pol();
 
-    __shared__ __align__(16) uint4   smA[STAGES][M_TILE][K_U4];
+    __shared__ __align__(16) uint4   smA[STAGES][M_TILE][A_U4];
     __shared__ __align__(16) uint4   smB[LOAD == DenseLoad::Wide ? 1 : STAGES][N_TILE][K_U4];
-    __shared__ __align__(8) uint8_t smSFA[STAGES][M_TILE][K_BLKS_STEP];
+    __shared__ __align__(8) uint8_t smSFA[STAGES][M_TILE][A_BLKS];
     __shared__ __align__(8) uint8_t smSFB[STAGES][K_BLKS_STEP];
 
-    if (m_valid < M_TILE) {
+    if constexpr (SPLIT_A) {
+        if (m_valid < M_TILE) {
+            for (int u = tid; u < (M_TILE - m_valid) * A_U4; u += THREADS) {
+                #pragma unroll
+                for (int st = 0; st < STAGES; ++st)
+                    smA[st][m_valid + u / A_U4][u % A_U4] = make_uint4(0u, 0u, 0u, 0u);
+            }
+            for (int u = tid; u < (M_TILE - m_valid) * A_BLKS; u += THREADS) {
+                #pragma unroll
+                for (int st = 0; st < STAGES; ++st) smSFA[st][m_valid + u / A_BLKS][u % A_BLKS] = 127u;
+            }
+        }
+    } else if (m_valid < M_TILE) {
         const int pad_u4 = (M_TILE - m_valid) * K_U4;
         for (int u = tid; u < pad_u4; u += THREADS) {
             const int r = m_valid + (u >> K_U4_SH);
@@ -819,7 +849,7 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
     const int tot_b_u4 = N_TILE * K_U4;
 
     constexpr bool fast = LOAD != DenseLoad::P12, wide = LOAD == DenseLoad::Wide;
-    static_assert(!fast || ((M_TILE == 8 || (wide && M_TILE <= 32)) && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
+    static_assert(!fast || ((M_TILE == 8 || (wide && M_TILE <= 64)) && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
     static_assert(!wide || STAGES == 2);
     detail::DenseWeightPipe<THREADS, N_TILE, K_BLKS_STEP> pipe;
     auto issue_b = [&](int kb0, int st) {
@@ -852,7 +882,7 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
     };
     auto issue_a = [&](int kb0, int st) {
         if constexpr (fast) {
-            detail::dense_stage<false, false, THREADS, M_TILE, K_BLKS_STEP>(
+            detail::dense_stage<false, false, THREADS, M_TILE, A_BLKS>(
                 smA[st], &smSFA[st][0][0], A_fp8 + kb0 * 32,
                 A_scale + kb0, K, m_valid, el);
             return;
@@ -889,6 +919,36 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
     };
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    if constexpr (SPLIT_A) {
+        // K is a multiple of the weight step (dense_load_for). Weight step w feeds A steps 2w and
+        // 2w + 1; its successor waits in registers and in the other scale row.
+        const int a_steps = k_blocks / A_BLKS;
+        issue_b(0, 0);
+        detail::cp_async_commit();
+        detail::pdl_wait<USE_PDL>();
+        issue_a(0, 0);
+        detail::cp_async_commit();
+        for (int step = 0; step < a_steps; ++step) {
+            const int half = step & 1, w = step >> 1;
+            if (half == 0) {
+                pipe.publish(smB[0]);
+                if (step + 2 < a_steps) issue_b((w + 1) * K_BLKS_STEP, (w + 1) & 1);
+            }
+            if (step + 1 < a_steps) {
+                issue_a((step + 1) * A_BLKS, half ^ 1);
+                detail::cp_async_commit();
+                detail::cp_async_wait_n<1>();
+            } else {
+                detail::cp_async_wait0();
+            }
+            __syncthreads();
+            if (warp_id < M_WARPS) {
+                detail::dense_mma16<A_BLKS, M_TILE, N_TILE, K_BLKS_STEP>(smA[half], smB[0],
+                    &smSFA[half][0][0], smSFB[w & 1] + half * A_BLKS, warp_id, 0, d0, d1, d2, d3, half * A_U4);
+            }
+            if (step + 1 < a_steps) __syncthreads();
+        }
+    } else {
     const int n_steps = (k_blocks + K_BLKS_STEP - 1) / K_BLKS_STEP;
     const int preload = min(STAGES - 1, n_steps);
     if constexpr (USE_PDL) {
@@ -977,6 +1037,7 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
         }
         if (step + 1 < n_steps) __syncthreads();
     }
+    } // !SPLIT_A
 
     if (use_qkv_dmr) {
         __shared__ int sm_dmr_ok;
@@ -4291,7 +4352,9 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
 template <bool OUT_BF16, int M_WARPS, int N_WARPS, int K_BLKS_STEP, int STAGES,
           int EPILOGUE_MODE, int HEAD_DIM = 512, bool USE_PDL = false, int M_SMEM = M_WARPS * 16,
           DenseLoad LOAD = DenseLoad::P12, bool M_FIRST = false>
-__global__ __launch_bounds__(M_WARPS * N_WARPS * 32, (K_BLKS_STEP <= 8 && STAGES == 2 ? 4 : (M_SMEM == 8 ? 3 : 2)))
+__global__ __launch_bounds__(M_WARPS * N_WARPS * 32,
+    (LOAD == DenseLoad::Wide && M_SMEM > 32 ? (M_WARPS * N_WARPS > 8 ? 2 : 3)
+     : K_BLKS_STEP <= 8 && STAGES == 2 ? 4 : (M_SMEM == 8 ? 3 : 2)))
 void rt_linear_mxfp8_tc_decode_p12_kernel(
     const uint8_t* __restrict__ A_fp8, const uint8_t* __restrict__ A_scale,
     const uint8_t* __restrict__ W_fp8, const uint8_t* __restrict__ W_scale,
@@ -4407,7 +4470,7 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
     const int tot_b_full = N_TILE * K_U4;
 
     constexpr bool fast = LOAD != DenseLoad::P12, wide = LOAD == DenseLoad::Wide;
-    static_assert(!fast || ((M_TILE == 8 || (wide && M_TILE <= 32)) && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
+    static_assert(!fast || ((M_TILE == 8 || (wide && M_TILE <= 64)) && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
     static_assert(!wide || STAGES == 2);
     detail::DenseWeightPipe<THREADS, N_TILE, K_BLKS_STEP> pipe;
     auto issue_b = [&](int kb0, int st) {
@@ -5134,7 +5197,7 @@ inline cudaError_t launch_fused_qkv_shard_mxfp8_p12(
     const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
     const auto mode = ((qr_local | kv_local | qr_row_off | kv_row_off) & 7)
         ? DenseLoad::P12 : dense_load_for_buffers(load, M, K, 16, A_fp8, A_scale, Wq_fp8, Wq_scale,
-                                                 Wkv_fp8, Wkv_scale, dense_max_m(m32));
+                                                 Wkv_fp8, Wkv_scale, dense_max_m(m32, M));
     if (M <= 8) {
         return detail::dispatch_dense_load(mode, use_pdl, [&](auto tag, auto pdl) {
             constexpr auto path = decltype(tag)::value;
@@ -5149,8 +5212,8 @@ inline cudaError_t launch_fused_qkv_shard_mxfp8_p12(
                 M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
         });
     } else if (mode == DenseLoad::Wide) {
-        // M = 9..32, same 56 CTAs of four warps.
-        return detail::dispatch_rows32(M, use_pdl, [&](auto rows16, auto pdl) {
+        // M = 9..64, same 56 CTAs of four warps.
+        return detail::dispatch_rows64(M, use_pdl, [&](auto rows16, auto pdl) {
             constexpr int mw = decltype(rows16)::value;
             constexpr bool dep = decltype(pdl)::value;
             return detail::launch_pdl_kernel<dep>(
@@ -5626,7 +5689,7 @@ inline cudaError_t launch_fused_qkv_post_norms_p12(
     DenseLoad load = dense_load_mode(),
     unsigned m32 = m32_fast::mask()
 ) {
-    const bool reg = load != DenseLoad::P12 && M >= 1 && M <= dense_max_m(m32) &&
+    const bool reg = load != DenseLoad::P12 && M >= 1 && M <= dense_max_m(m32, M) &&
         q_w_dtype == ds41::pack::DTYPE_BF16 && !(reinterpret_cast<uintptr_t>(qr) & 15u) &&
         !(reinterpret_cast<uintptr_t>(qr_fp8_out) & 7u);
     auto run = [&](auto tag) {
@@ -5658,7 +5721,7 @@ inline cudaError_t launch_wq_b_rope_p12(
     const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
     const auto mode = ((N | w_row_off) & 31) ? DenseLoad::P12 :
         dense_load_for_buffers(load, M, K, 8, qr_fp8, qr_sc, W_fp8, W_sc,
-                               nullptr, nullptr, dense_max_m(m32));
+                               nullptr, nullptr, dense_max_m(m32, M));
     if (M <= 8 && decode_tide_enabled()) {
         return detail::dispatch_dense_load(mode, use_pdl, [&](auto tag, auto pdl) {
             constexpr auto path = decltype(tag)::value;
@@ -5675,13 +5738,15 @@ inline cudaError_t launch_wq_b_rope_p12(
                 ds41::wormhole::WormholeEpilogueSink{});
         });
     } else if (M > 8 && mode == DenseLoad::Wide) {
-        // M = 9..32: 16 (M <= 16) or 24 KiB of tiles per CTA.
-        return detail::dispatch_rows32(M, use_pdl, [&](auto rows16, auto pdl) {
+        // M = 9..32: 16 (M <= 16) or 24 KiB of tiles per CTA. Above, 16 columns per CTA as in the
+        // P12 form (28 or 36 KiB, three CTAs per SM).
+        return detail::dispatch_rows64(M, use_pdl, [&](auto rows16, auto pdl) {
             constexpr int mw = decltype(rows16)::value;
+            constexpr int nw = mw <= 2 ? 4 : 2;
             constexpr bool dep = decltype(pdl)::value;
             return detail::launch_pdl_kernel<dep>(
-                dim3(N / 32), dim3(mw * 128), 0, stream,
-                rt_linear_mxfp8_tc_decode_p12_kernel<true, mw, 4, 8, 2, 1, kHeadDim, dep, mw * 16, DenseLoad::Wide>,
+                dim3(N / (nw * 8)), dim3(mw * nw * 32), 0, stream,
+                rt_linear_mxfp8_tc_decode_p12_kernel<true, mw, nw, 8, 2, 1, kHeadDim, dep, mw * 16, DenseLoad::Wide>,
                 qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
                 w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
                 static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
@@ -5778,7 +5843,7 @@ inline cudaError_t launch_wo_a_fp8_p12(
     const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
     const auto mode = ((o_rank | w_row_off) & 31) ? DenseLoad::P12 :
         dense_load_for_buffers(load, M, k_per_grp, 16, O_fp8, O_sc, W_fp8, W_sc,
-                               nullptr, nullptr, dense_max_m(m32));
+                               nullptr, nullptr, dense_max_m(m32, M));
     if (M <= 8 && decode_tide_enabled()) {
         return detail::dispatch_dense_load(mode, use_pdl, [&](auto tag, auto pdl) {
             constexpr auto path = decltype(tag)::value;
@@ -5797,14 +5862,14 @@ inline cudaError_t launch_wo_a_fp8_p12(
                 ds41::wormhole::WormholeEpilogueSink{});
         });
     } else if (M > 8 && mode == DenseLoad::Wide) {
-        // M = 9..32, still one CTA per 32-column scale group. The 32-row form keeps
-        // the P12 K step of eight so 256 threads hold one weight pair each.
-        return detail::dispatch_rows32(M, use_pdl, [&](auto rows16, auto pdl) {
+        // M = 9..64, still one CTA per 32-column scale group. From 17 rows on the K step is
+        // the eight of P12, so 256 threads hold one weight pair each.
+        return detail::dispatch_rows64(M, use_pdl, [&](auto rows16, auto pdl) {
             constexpr int mw = decltype(rows16)::value;
             constexpr bool dep = decltype(pdl)::value;
             return detail::launch_pdl_kernel<dep>(
                 dim3(o_rank / 32, 1, o_grp), dim3(mw * 128), 0, stream,
-                rt_linear_mxfp8_tc_decode_p12_kernel<true, mw, 4, 16 / mw, 2, 3, 512, dep, mw * 16, DenseLoad::Wide>,
+                rt_linear_mxfp8_tc_decode_p12_kernel<true, mw, 4, mw == 1 ? 16 : 8, 2, 3, 512, dep, mw * 16, DenseLoad::Wide>,
                 O_fp8, O_sc, W_fp8, W_sc, static_cast<void*>(nullptr), M, o_rank, k_per_grp,
                 w_row_off, 0, k_per_grp, o_grp * k_per_grp, k_per_grp, o_grp * o_rank, o_rank, o_rank,
                 static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr), mid_fp8, mid_sc,

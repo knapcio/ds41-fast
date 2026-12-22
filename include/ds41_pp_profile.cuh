@@ -62,6 +62,7 @@ struct GateTelemetry {
     int p24d_scan_layers = 0;
     int p24d_ws_layers = 0;
     int p24d_stack_layers = 0;
+    int w1w3_pipe_layers = 0;
     int packed_layers = 0;
     int staged_p24a_layers = 0;
     int resw2_layers = 0;
@@ -184,7 +185,7 @@ public:
             "\n[ds41_pp_xray] rank=%d L=%d..%d (%dL) M=%d (Ma=%d Mb=%d) mode=%d (m2=%d h16=%d) | "
             "cqsp64=%d/%d p16a_w1w3=%d dmr_en=%d dmr_used=%d (bands=%d sub=%d smres=%d disc=%d fb=%d) "
             "p24d_layers=%d p24a_layers=%d p24a_fused=%d m1_p16b=%d "
-            "m1_direct=%s cap_bytes=%zu staged_p24a=%d packed=%d p24d_scan=%d p24d_ws=%d p24d_stack=%d "
+            "m1_direct=%s cap_bytes=%zu staged_p24a=%d packed=%d p24d_scan=%d p24d_ws=%d p24d_stack=%d w1w3_pipe=%d "
             "skip_h4b=%d dir_ag=%d phys_cache=%d wob_c4=%d(p2=%d) sidx=%d swa_bnd=%d p24d_sized=%d split_scan=%d resw2_layers=%d w2_one_fence_bands=%d\n",
             g.rank, g.start_layer, g.end_layer - 1, n_layers, g.M, g.Ma, g.Mb,
             g.mode_id, int(g.is_mode2), int(g.is_hybrid_16k),
@@ -193,7 +194,7 @@ public:
             g.w2_dmr_sm_res, int(g.w2_dmr_discard), g.fallback_w2_calls,
             g.p24d_layers, g.p24a_layers, g.p24a_fused_layers, g.m1_p16b_layers,
             g.m1_direct, g.m1_cap, g.staged_p24a_layers, g.packed_layers, g.p24d_scan_layers,
-            g.p24d_ws_layers, g.p24d_stack_layers,
+            g.p24d_ws_layers, g.p24d_stack_layers, g.w1w3_pipe_layers,
             int(g.use_skip_h4b), int(g.use_direct_moe_ag), int(g.cqsp64_phys_cache),
             int(g.wob_c4_used), g.wob_p2_mode, g.strided_idx_calls, g.swa_boundary_ag_calls,
             g.p24d_sized_layers, g.split_scan_layers, g.resw2_layers,

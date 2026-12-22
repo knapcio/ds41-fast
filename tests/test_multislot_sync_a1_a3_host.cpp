@@ -656,6 +656,7 @@ void test_a1_startup_agreement_digest() {
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.p17f_fast_on = false; });
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.early_work_effective_mask = 0x1u; });
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.early_work_effective_mask = 0x2u; });
+    check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.early_work_effective_mask = 0x10u; }); // DS41_DSPARK_PREP_FAST
     {
         // Local L2 prefetch hints (bits 4 & 8) must NOT break startup agreement!
         RuntimeCollectiveAgreeConfig c_pf = rc_ref;
@@ -737,6 +738,7 @@ void test_a1_startup_agreement_digest() {
     check_flip([](A1StartupAgreementConfig& c) { c.graph_ring_argmax_on = false; });
     check_flip([](A1StartupAgreementConfig& c) { c.early_work_effective_mask = 0x1u; });
     check_flip([](A1StartupAgreementConfig& c) { c.early_work_effective_mask = 0x2u; });
+    check_flip([](A1StartupAgreementConfig& c) { c.early_work_effective_mask = 0x17u; }); // DS41_DSPARK_PREP_FAST
     {
         // Local L2 prefetch hint bits (4 | 8) must NOT break A1 startup agreement!
         A1StartupAgreementConfig c3 = ref;
