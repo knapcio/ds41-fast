@@ -111,11 +111,11 @@ inline bool should_use_prefill_csa2_prune(
     return (max_context_tokens >= min_ctx) && (max_c_len >= kDefaultMinCompressedLen);
 }
 
-// DS41_PREFILL_INDEXER_Q8 (default 0, opt-in): 1 runs the Q8 prefill indexer kernels and keeps page
+// DS41_PREFILL_INDEXER_Q8 (default 1 since v0.13.0): 1 runs the Q8 prefill indexer kernels and keeps page
 // certificates across prefill chunks; 0 runs the Q4 kernels and rebuilds every certificate per call.
 // Top-512 indices are identical, so ranks may differ. Read once, when the runtime is initialized.
 inline bool parse_prefill_indexer_q8(const char* value) noexcept {
-    return value != nullptr && std::atoi(value) != 0;
+    return value == nullptr || value[0] == '\0' || std::atoi(value) != 0;
 }
 inline bool env_prefill_indexer_q8() noexcept {
     return parse_prefill_indexer_q8(std::getenv("DS41_PREFILL_INDEXER_Q8"));

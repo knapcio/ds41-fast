@@ -1420,7 +1420,7 @@ bool Ds41Tp4Runtime::init(
                      ds41::l2pf_windows::recognised(l2pf_env) ? "" : " WARNING: DS41_L2PF_WINDOWS value not recognised, off",
                      cap != cap_env ? " WARNING: DS41_ATTN_L2PF_MB clamped to the 48 us window budget" : "");
     }
-    // DS41_DECODE_M32_FAST (default 0): decode fast paths for 9..32 rows.
+    // DS41_DECODE_M32_FAST (default 6): decode fast paths for 9..32 rows.
     {
         const unsigned m = ds41::m32_fast::mask();
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_M32_FAST=%u (moe_tile8=%d dense_wide=%d attn_pdl=%d)%s\n",

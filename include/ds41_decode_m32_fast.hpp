@@ -1,12 +1,14 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_decode_m32_fast.hpp — opt-in decode fast paths for M = 9..32 rows
+// include/ds41_decode_m32_fast.hpp — decode fast paths for M = 9..32 rows
 //
 // Several decode kernels have a tuned form that was only dispatched for
 // M <= 8 (single-stream verify) or M <= 16, although nothing in the kernel
 // needs the whole batch to be that small. `DS41_DECODE_M32_FAST` is a decimal
-// bit mask that extends them. Default 0 = the v0.12.0 dispatch.
+// bit mask that extends them. Default 6 (bits 2 and 4) since v0.13.0; 0 = the
+// v0.12.0 dispatch. On one GB10, 6 saves 0.49 to 2.19 ms per step. Bit 1 was
+// mixed or slower there and stays off.
 //
 //   1  M = 9..32   routed MoE, split LPT launches (modes 0 and 5, any sink):
 //          choose the W1/W3 and W2 tile per expert. An expert with at most
@@ -41,7 +43,7 @@ inline constexpr int kMinM    = 9;
 inline constexpr int kPdlMinM = 17;
 inline constexpr int kMaxM    = 32;
 
-inline constexpr unsigned kDefaultMask = 0u;
+inline constexpr unsigned kDefaultMask = kDenseWide | kAttnPdl;
 
 // Unset or empty: the default. Decimal 0..7: that mask. Anything else is 0,
 // and init prints a warning.

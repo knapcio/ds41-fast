@@ -16,8 +16,13 @@ using decode_fused::DenseLoad;
 
 static void policy() {
     using namespace m32_fast;
-    static_assert(kDefaultMask == 0u);
-    CHECK(parse(nullptr) == 0u && parse("") == 0u);
+    static_assert(kDefaultMask == 6u); // since v0.13.0: every bit except the per-expert MoE tile
+    CHECK(parse(nullptr) == 6u && parse("") == 6u);
+    for (int M = 1; M <= 64; ++M) {
+        CHECK(!moe_tile8_on(kDefaultMask, M));
+        CHECK(dense_wide_on(kDefaultMask, M) == (M >= 9 && M <= 32));
+        CHECK(attn_pdl_on(kDefaultMask, M) == (M >= 17 && M <= 32));
+    }
     for (char c = '0'; c <= '7'; ++c) {
         const char v[2] = {c, '\0'};
         CHECK(parse(v) == static_cast<unsigned>(c - '0') && recognised(v));

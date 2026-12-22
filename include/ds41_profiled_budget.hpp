@@ -49,8 +49,9 @@ inline constexpr bool feasible_rows_ext(int m, int max_rows = kMaxRows) noexcept
 }
 
 // Verify-forward milliseconds at fixed row counts, per concurrency. Linear in between.
-// GB10 TP4 medians at C=2,8,16; the last concurrency anchor holds above C=16. The C=4 row is the
-// v0.11.1 fit to traced steps (M <= 24, extrapolated above): C=4 was not part of the later sweep.
+// GB10 TP4 medians; the last concurrency anchor holds above C=16. The C=4 and C=8 rows were measured
+// again on four nodes for v0.13.0, C=2 and C=16 are from the earlier sweep. The new C=8 row lies above
+// the C=16 row, so between 8 and 16 streams the price of a batch falls with C.
 // Rows above the last knot cost `tail_ms_per_row` each at every concurrency.
 inline constexpr int kNumKnots   = 9;
 inline constexpr int kNumAnchors = 4;
@@ -60,8 +61,8 @@ inline constexpr std::array<int, kNumAnchors> kAnchorConc = {2, 4, 8, 16};
 struct CostTable {
     std::array<std::array<float, kNumKnots>, kNumAnchors> ms = {{
         {19.4f, 36.7f, 40.1f, 53.8f, 58.2f, 70.4f, 84.3f, 102.9f, 120.3f}, // C=2
-        {27.4f, 43.0f, 47.5f, 63.0f, 67.4f, 79.6f, 93.5f, 112.1f, 129.5f}, // C=4
-        {24.9f, 40.5f, 43.4f, 56.6f, 60.9f, 70.0f, 79.7f, 96.6f, 114.0f}, // C=8
+        {21.2f, 40.0f, 44.7f, 60.8f, 65.5f, 78.5f, 88.2f, 105.1f, 122.5f}, // C=4
+        {28.6f, 44.2f, 48.7f, 65.0f, 69.3f, 83.7f, 98.0f, 114.9f, 132.3f}, // C=8
         {21.9f, 37.5f, 41.9f, 57.5f, 61.9f, 72.3f, 82.9f, 99.9f, 119.6f}, // C=16
     }};
     // Cost outside the verify forward (draft pass and host work), with `drafting` proposing requests.
@@ -74,10 +75,10 @@ struct CostTable {
     // Additional per-slot concurrency cost above the C=16 anchor (disabled pending per-concurrency sweeps).
     float extra_conc_ms_per_slot = 0.0f;
 
-    // Marginal cost of one verify row above M=64. An estimate, not a sweep: traced steps give 0.4 to
-    // 0.8 ms. The M=48..64 slope (1.23 ms at C=16) does not carry over. It puts the M=192 forward at
-    // 277 ms, at most 693 tok/s, while v0.12.0 measured 1,063 tok/s at C=64.
-    float tail_ms_per_row = 0.5f;
+    // Marginal cost of one verify row above M=64. Four nodes measured 0.91 ms before the M=192 fast
+    // paths (fused epilogue, mHC behind the AllReduce, 4-wave Wormhole); 0.80 allows for them and is
+    // to be measured again. The M=48..64 slope (1.23 ms at C=16) does not carry over.
+    float tail_ms_per_row = 0.8f;
 
     float forward_ms(int rows, int conc) const noexcept {
         const int m_clamped = std::max(1, std::min(rows, kKnotRows.back()));

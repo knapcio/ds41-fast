@@ -355,9 +355,9 @@ void test_cert_tracker_rules() {
     t.note_write(0, ds41::kNumKvSources, 0);
     CHECK(t.valid_pages(-1, 0) == 0 && t.valid_pages(0, 0) == 0, "invalid arguments must be ignored");
 
-    CHECK(!ds41::csa2_prune::parse_prefill_indexer_q8(nullptr) && !ds41::csa2_prune::parse_prefill_indexer_q8("0") &&
-          !ds41::csa2_prune::parse_prefill_indexer_q8("") && ds41::csa2_prune::parse_prefill_indexer_q8("1"),
-          "DS41_PREFILL_INDEXER_Q8 must be opt-in");
+    CHECK(ds41::csa2_prune::parse_prefill_indexer_q8(nullptr) && !ds41::csa2_prune::parse_prefill_indexer_q8("0") &&
+          ds41::csa2_prune::parse_prefill_indexer_q8("") && ds41::csa2_prune::parse_prefill_indexer_q8("1"),
+          "DS41_PREFILL_INDEXER_Q8 must be on unless it is 0");
     std::printf("  [PASS] certificate tracker: append, partial tail, shrink, rewind, slot change, invalidate, reset\n");
 }
 
