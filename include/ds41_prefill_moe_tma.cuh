@@ -1341,6 +1341,22 @@ inline bool encode_tma_2d_u8_raw(
               swizzle, l2_promo, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
+// K64 descriptors, one per expert, for ds41_prefill_w1w3_pipe.cuh. Returns
+// nullptr (the caller keeps P24D) if any of them cannot be encoded.
+inline const void* build_w1w3_pipe_maps(const std::vector<const uint8_t*>& w, int H, int I_rank,
+                                        std::vector<void*>& owned_gpu_allocs) noexcept {
+    std::vector<CUtensorMap> maps(w.size());
+    for (size_t e = 0; e < w.size(); ++e)
+        if (!encode_tma_2d_u8_raw(maps[e], w[e], static_cast<uint64_t>(H / 2), static_cast<uint64_t>(I_rank),
+                                  static_cast<uint64_t>(H / 2), 32u, 96u,
+                                  CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) return nullptr;
+    CUtensorMap* d = nullptr;
+    const size_t bytes = maps.size() * sizeof(CUtensorMap);
+    if (maps.empty() || cudaMalloc(&d, bytes) != cudaSuccess) return nullptr;
+    owned_gpu_allocs.push_back(d);
+    return cudaMemcpy(d, maps.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess ? d : nullptr;
+}
+
 inline bool build_expert_tma_tables(
     const std::vector<const uint8_t*>& h_w1,
     const std::vector<const uint8_t*>& h_w3,

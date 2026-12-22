@@ -153,6 +153,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_PLD` | `1` | on | Allocation-free per-request indexed Prompt Lookup Decoding with neural bypass (`C=1`, `TVD=0`, `BINV=1`) |
 | `DS41_C1_PLD_STOCHASTIC` | `1` | on | Lossless Shared-Gumbel `T > 0` PLD (`top_p == 1.0 && top_k == 0`) |
 | `DS41_PREFILL_PAIRED_32K_W1W3` | `1` | on | Paired 32K W1/W3 prefill across two adjacent 16K-class chunks |
+| `DS41_PREFILL_W1W3_PIPE` | `0` | opt-in | Pipelined W1/W3 kernel for the joint pass of paired 32K prefill |
 | `DS41_PREFILL_28B_UNBLOCKED_C1` | `1` | on | Unblocked cross-chunk C0->C1 Direct-MR Mode-2 W2 pipelining in paired 32K |
 | `DS41_PF_SCRATCH` | `1` | on | Typed 4-phase prefill scratch arena aliasing |
 | `DS41_HOST_WFET` | `0` | opt-in | ARM64 `FEAT_WFxT` (`WFET`) hardware-timed waits in host polling loops |
@@ -353,6 +354,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PREFILL_CQSP64_ALL_CHUNKS` | `1` | Enables HalfRegQQ4 CQSP-64 encoder prefill across all eligible chunks (requires prewarmed phys-cache; folded into startup agreement). Set `0` to restrict HalfRegQQ4 to the initial chunk. |
 | `DS41_W2_DECOUPLED_TX` | `2` | Default-on Mode `2` (`0` disables, `1` early RX fence, `2` late RX fence before signal) decoupled stream-side W2 Direct-MR TX overlap in prefill (`DS41_P32K_W2_DECOUPLED_TX=0` disables it inside paired 32K only). |
 | `DS41_PREFILL_PAIRED_32K_W1W3` | `1` | Default-on (`0` disables) paired 32K W1/W3 prefill across two adjacent 16K-class chunks so the 384 routed experts are read once per pair (cluster-agreed at boot and per step; requires empty prefill queue at admission; ~169 MiB extra scratch per rank). |
+| `DS41_PREFILL_W1W3_PIPE` | `0` | Set `1` to run the joint W1/W3 pass of paired 32K prefill with one persistent, pipelined CTA per SM instead of one CTA per tile. Same output bytes, so ranks need not agree. Adds 96 KiB of TMA descriptors per MoE layer. Needs `DS41_PP_W1W3_P43A=1` and row-coded weight scales; otherwise the P24D kernel runs. Check a machine with `make bench-prefill-w1w3-fa-gpu` first. |
 | `DS41_PREFILL_28B_UNBLOCKED_C1` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` enables; unrecognized disables) unblocked cross-chunk C0->C1 Direct-MR W2 pipelining inside paired 32K using disjoint quarter-packed slices of `d_sub_out_` (0 extra VRAM; removes 20 per-layer C0->C1 Mode-2 drains; snapshotted at init and folded into startup and step agreement). |
 | `DS41_PF_SCRATCH` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` enables; unrecognized disables) typed 4-phase prefill scratch arena aliasing disjoint runtime scratch buffers (~992 MiB/rank saved at 16K; snapshotted and folded into startup agreement). |
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |

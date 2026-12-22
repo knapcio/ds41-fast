@@ -50,6 +50,7 @@
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_pp_profile_stages.hpp"
 #include "ds41_prefill_paired_32k.hpp"
+#include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_prefill_swa_boundary.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
@@ -225,6 +226,7 @@ std::vector<Row> table() {
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},
         {"DS41_C1_PLD_STOCHASTIC", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_stochastic); }},
         {"DS41_PREFILL_PAIRED_32K_W1W3", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_enabled()); }},
+        {"DS41_PREFILL_W1W3_PIPE", "0", kOptIn, [] { return b(ds41::prefill_w1w3_p24d::env_w1w3_pipe()); }},
         {"DS41_PREFILL_28B_UNBLOCKED_C1", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_unblocked_c1()); }},
         {"DS41_PF_SCRATCH", "1", kOn, [] { return b(ds41::scratch_arena::env_pf_scratch()); }},
         {"DS41_HOST_WFET", "0", kOptIn, [] { return b(ds41::arm64_wfet::parse_enable_str(std::getenv("DS41_HOST_WFET"))); }},

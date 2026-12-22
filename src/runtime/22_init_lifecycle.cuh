@@ -1524,6 +1524,7 @@ bool Ds41Tp4Runtime::init(
     ds41::prefill_tma::init_prefill_tma_kernel_attributes();
     ds41::prefill_moe_tma::init_prefill_moe_tma_kernel_attributes();
     ds41::prefill_w1w3_p24d::init_prefill_w1w3_p24d_kernel_attributes();
+    ds41::prefill_w1w3_p24d::init_prefill_w1w3_pipe_kernel_attributes();
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_csa2_indexer_q4_tc_kernel,          cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);
     (void)cudaFuncSetAttribute(rt_moe_prefill_w1w3_a4_kernel<64>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);

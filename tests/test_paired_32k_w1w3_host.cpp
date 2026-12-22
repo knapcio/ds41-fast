@@ -9,7 +9,7 @@
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_prefill_w2_l2reuse_plan.hpp"
 #include "ds41_prefill_pingpong.hpp"
-#include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 
 #include <algorithm>
@@ -306,6 +306,28 @@ void test_ag_split4_resolution() {
         assert(static_cast<int32_t>(seen.size()) == m1 + m2);
     }
     std::printf("[PASS] test_ag_split4_resolution\n");
+}
+
+void test_w1w3_pipe_gate() {
+    using namespace ds41::prefill_w1w3_p24d;
+    // Opt-in: only "1" turns it on.
+    assert(parse_w1w3_pipe("1"));
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "1x", "true"}) assert(!parse_w1w3_pipe(v));
+
+    constexpr int kCap = 4096 * 6; // p16a_work_cap_ at I_rank = 576
+    for (int m : {24577, 32767, 32768}) {
+        assert(use_p43a(m, 5120, 576, false, 1, -1));
+        assert(use_w1w3_pipe(m, true, false, true, kCap, 48));
+        // The ticket needs a slot past the longest queue the scan can emit.
+        const int longest = compute_max_work_items(m, 576);
+        assert(!use_w1w3_pipe(m, true, false, true, longest, 48));
+        assert(use_w1w3_pipe(m, true, false, true, longest + 1, 48));
+    }
+    assert(!use_w1w3_pipe(32768, false, false, true, kCap, 48)); // not the P43A queue
+    assert(!use_w1w3_pipe(32768, true, true, true, kCap, 48));   // sized tail queues
+    assert(!use_w1w3_pipe(32768, true, false, false, kCap, 48)); // no K64 maps
+    assert(!use_w1w3_pipe(32768, true, false, true, kCap, 0));
+    std::printf("[PASS] test_w1w3_pipe_gate\n");
 }
 
 void test_engram_4way_bijection_and_validation() {
@@ -785,6 +807,7 @@ int main() {
     test_cluster_vote_p0_3_hardening();
     test_scratch_budget_and_ram_floor();
     test_ag_split4_resolution();
+    test_w1w3_pipe_gate();
     test_engram_4way_bijection_and_validation();
     test_csr4_and_worklists();
     test_step_agreement_tag_p1_5();

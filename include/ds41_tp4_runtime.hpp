@@ -245,6 +245,8 @@ struct Mxfp4ExpertTable {
     const void*      d_w1_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 96)
     const void*      d_w3_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 96)
     const void*      d_w2_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 256)
+    const void*      d_w1_pipe_tmaps = nullptr; // CUtensorMap[num_experts], box=(32B, 96), only with DS41_PREFILL_W1W3_PIPE=1
+    const void*      d_w3_pipe_tmaps = nullptr; // CUtensorMap[num_experts], box=(32B, 96)
     alignas(64) uint8_t w1_stack_tmap[128] = {};
     alignas(64) uint8_t w3_stack_tmap[128] = {};
     alignas(64) uint8_t w2_stack_tmap[128] = {};
