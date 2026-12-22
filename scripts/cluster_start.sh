@@ -47,6 +47,9 @@
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
 #   DS41_KV_PACKED_ONLY   Packed KV (default 1). Set 0 to allocate BF16 shadows too.
 #   DS41_PREBOOT_COMPACT  Pre-boot `sync`, drop caches, and `compact_memory` (0|1; default: 1, non-fatal, skips if no passwordless sudo)
+#   DS41_VERIFY_ENGRAM    Check each rank's Engram tables against the SHA-256 in <DS41_PACK_DIR>/engram_manifest.json
+#                         (0|1; default: 1, skipped without that file). The result is kept in DS41_RUN_DIR,
+#                         so only the first start and changed files are read in full
 #   DS41_CUDA_LIB_DIR     CUDA shared library dir               (default: /usr/local/cuda/lib64)
 #   DS41_RUN_DIR          Private remote dir (mode 700)         (default: ~/.cache/ds41-fast-cluster)
 #   DS41_HEALTH_TIMEOUT   Readiness deadline in seconds         (default: 180)
@@ -209,6 +212,7 @@ fi
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
+DS41_VERIFY_ENGRAM="${DS41_VERIFY_ENGRAM:-1}"
 DS41_CUDA_LIB_DIR_EXPLICIT=0
 [[ -n "${DS41_CUDA_LIB_DIR:-}" ]] && DS41_CUDA_LIB_DIR_EXPLICIT=1
 DS41_CUDA_LIB_DIR="${DS41_CUDA_LIB_DIR:-/usr/local/cuda/lib64}"
@@ -322,6 +326,8 @@ validate_config() {
     || die "DS41_MIN_FREE_MIB ($DS41_MIN_FREE_MIB) must be >= hard floor ${HARD_MEM_FLOOR_MIB} MiB"
   [[ "$DS41_PREBOOT_COMPACT" =~ ^[01]$ ]] \
     || die "DS41_PREBOOT_COMPACT must be 0 or 1 (got '$DS41_PREBOOT_COMPACT')"
+  [[ "$DS41_VERIFY_ENGRAM" =~ ^[01]$ ]] \
+    || die "DS41_VERIFY_ENGRAM must be 0 or 1 (got '$DS41_VERIFY_ENGRAM')"
   [[ "$DS41_VISION" =~ ^[01]$ ]] \
     || die "DS41_VISION must be 0 or 1 (got '$DS41_VISION')"
   [[ "$DS41_VISION_PACK" != *"$nl"* ]] \
@@ -358,7 +364,7 @@ validate_config() {
       DS41_GLP_FUSED=*|DS41_GLP_FUSED_FFN=*|DS41_GLP_FUSED_AG=*) ;;
       DS41_GLP_*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --glp / --glp-alpha" ;;
       DS41_VISION=*|DS41_VISION_PACK=*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --vision / --no-vision / --vision-pack" ;;
-      DS41_BIND=*|DS41_HTTP_BIND=*|DS41_PORT=*|DS41_RANK=*|DS41_WORLD_SIZE=*|DS41_MAX_SLOTS=*|DS41_KV_TOKENS=*|DS41_MAX_MODEL_LEN=*|DS41_MIN_FREE_MIB=*|DS41_CUDA_LIB_DIR=*)
+      DS41_BIND=*|DS41_HTTP_BIND=*|DS41_PORT=*|DS41_RANK=*|DS41_WORLD_SIZE=*|DS41_MAX_SLOTS=*|DS41_KV_TOKENS=*|DS41_MAX_MODEL_LEN=*|DS41_MIN_FREE_MIB=*|DS41_CUDA_LIB_DIR=*|DS41_VERIFY_ENGRAM=*)
         die "DS41_ENV cannot override launcher setting ${p%%=*}" ;;
       DS41_ENGRAM_SAFETY_FLOOR_MIB=*)
         valid_uint "${p#*=}" && (( ${p#*=} >= HARD_MEM_FLOOR_MIB )) \
@@ -525,7 +531,9 @@ if [[ "$DRY_RUN" == 1 ]]; then
   else
     echo "pre-boot compact: disabled (DS41_PREBOOT_COMPACT=0)"
   fi
-  echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer${DS41_GLP_FILE:+, glp}) across ${WORLD_SIZE} ranks + rank packs + L1/L14 Engram + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
+  engram_check=""
+  [[ "$DS41_VERIFY_ENGRAM" == 1 ]] && engram_check=" (SHA-256 if engram_manifest.json exists)"
+  echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer${DS41_GLP_FILE:+, glp}) across ${WORLD_SIZE} ranks + rank packs + L1/L14 Engram${engram_check} + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
   exit 0
 fi
 
@@ -587,7 +595,7 @@ pid_state() {
 }
 '
 
-PREFLIGHT_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; BIN_IN="$3"; LIB_IN="$4"; PACK_DIR_IN="$5"; MANIFEST_IN="$6"; TOKENIZER_IN="$7"; MIN_FREE_MIB="$8"; PREBOOT_COMPACT="${9:-1}"; GLP_IN="${10:-}"; VIS_PACK_IN="${11:-}"
+PREFLIGHT_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; BIN_IN="$3"; LIB_IN="$4"; PACK_DIR_IN="$5"; MANIFEST_IN="$6"; TOKENIZER_IN="$7"; MIN_FREE_MIB="$8"; PREBOOT_COMPACT="${9:-1}"; GLP_IN="${10:-}"; VIS_PACK_IN="${11:-}"; VERIFY_ENGRAM="${12:-1}"
 '"$PRELUDE"'
 BIN="$(expand "$BIN_IN")"
 LIB="$(expand "$LIB_IN")"
@@ -627,6 +635,56 @@ for f in "$PID_FILE" "$WD_FILE"; do
     invalid) fail "malformed pid file $f; inspect and remove it first" ;;
   esac
 done
+# Two swapped Engram tables have the same size, and headerless ones do not say which rank they belong to: the
+# engine would load them and compute wrong logits. The manifest of the export has their SHA-256.
+json_value() { printf "%s\n" "$1" | sed -n "s/.*\"$2\":\"\{0,1\}\([^,\"]*\).*/\1/p" | head -n 1; }
+engram_entry() { printf "%s\n" "$ENGRAM_OBJECTS" | grep -F "\"$1\":\"$2\"" | head -n 1; }
+ENGRAM_DIGEST="-"
+check_engram() {
+  local man="$PACK_DIR/engram_manifest.json" stamp="$RUN_DIR/engram-rank$RANK.sha256"
+  local layer name entry want have sums id tmp balanced=0 todo=() stamps=()
+  if [ "$VERIFY_ENGRAM" != 1 ]; then ENGRAM_STATUS="unchecked(DS41_VERIFY_ENGRAM=0)"; return 0; fi
+  if [ ! -e "$man" ] && [ ! -L "$man" ]; then ENGRAM_STATUS="unchecked(no-manifest)"; return 0; fi
+  [ -f "$man" ] && [ -r "$man" ] || fail "cannot read $man"
+  ENGRAM_OBJECTS="$(tr -d "[:space:]" <"$man" | tr "{}" "\n\n")" # one JSON object per line
+  want="$(json_value "$ENGRAM_OBJECTS" world_size)"
+  [ "$want" = "$WORLD_SIZE" ] || fail "$man is for ${want:-an unknown number of} ranks, not $WORLD_SIZE"
+  for layer in 1 14; do
+    name="engram_L${layer}_rank${RANK}.bin"
+    # rebalance_engram_shards.py rewrites the tables but not the manifest. Its header names layer, rank and
+    # world size, and the engine refuses a file that does not fit.
+    if [ "$(head -c 8 "$PACK_DIR/$name" | LC_ALL=C tr -dc "A-Z0-9")" = DS41ENG2 ]; then balanced=1; continue; fi
+    entry="$(engram_entry filename "$name")"
+    want="$(json_value "$entry" sha256)"
+    [[ "$want" =~ ^[0-9a-f]{64}$ ]] || fail "$man has no SHA-256 for $name"
+    have="$(stat -L -c %s "$PACK_DIR/$name")" || fail "cannot stat $PACK_DIR/$name"
+    [ "$have" = "$(json_value "$entry" file_bytes)" ] \
+      || fail "Engram table $PACK_DIR/$name has $have bytes, $man lists $(json_value "$entry" file_bytes)"
+    id="$want $(stat -L -c "%d:%i:%s:%y:%z" "$PACK_DIR/$name") $PACK_DIR/$name"
+    stamps+=("$id")
+    grep -Fxq -- "$id" "$stamp" 2>/dev/null || todo+=("$name")
+  done
+  if [ "${#todo[@]}" -gt 0 ]; then
+    sums="$(cd "$PACK_DIR" && printf "%s\0" "${todo[@]}" | xargs -0 -n 1 -P 2 sha256sum)" \
+      || fail "sha256sum failed on the Engram tables in $PACK_DIR"
+    for name in "${todo[@]}"; do
+      dd if="$PACK_DIR/$name" iflag=nocache count=0 2>/dev/null || true # leave the page cache to the engine
+      want="$(json_value "$(engram_entry filename "$name")" sha256)"
+      have="$(printf "%s\n" "$sums" | sed -n "s/^\([0-9a-f]\{64\}\)  $name\$/\1/p")"
+      [ "$have" = "$want" ] && continue
+      entry="$(json_value "$(engram_entry sha256 "${have:--}")" filename)"
+      fail "Engram table $PACK_DIR/$name does not match $man: ${entry:+it holds the data of $entry, }SHA-256 ${have:-unknown}, expected $want. Copy the right file again, or set DS41_VERIFY_ENGRAM=0 if the manifest is outdated"
+    done
+    tmp="$(mktemp "$RUN_DIR/.engram.XXXXXX")" && printf "%s\n" "${stamps[@]}" >"$tmp" && mv -f "$tmp" "$stamp" || rm -f "$tmp"
+    ENGRAM_STATUS="ok(sha256)"
+  else
+    ENGRAM_STATUS="ok(unchanged)"
+  fi
+  if [ "$balanced" = 1 ]; then ENGRAM_STATUS="balanced-v2(checked-by-engine)"; return 0; fi
+  ENGRAM_DIGEST="$(json_value "$ENGRAM_OBJECTS" engram_digest_u64)"
+  ENGRAM_DIGEST="${ENGRAM_DIGEST:--}"
+}
+check_engram
 COMPACT_STATUS="disabled"
 if [ "$PREBOOT_COMPACT" = "1" ]; then
   if [ -w /proc/sys/vm/compact_memory ]; then
@@ -670,6 +728,7 @@ if [ -n "$GLP_FILE" ]; then
   SHA_GLP="$(sha256sum "$GLP_FILE" | awk "{print \$1}")" || fail "sha256sum failed on $GLP_FILE"
 fi
 echo "COMPACT $COMPACT_STATUS"
+echo "ENGRAM $ENGRAM_DIGEST $ENGRAM_STATUS"
 echo "MEM $A"
 echo "PACK $PACK_DIR/rank$RANK.ds41"
 echo "SHA $SHA_BIN $SHA_LIB $SHA_MAN $SHA_TOK $SHA_GLP"
@@ -821,7 +880,7 @@ echo "OK MemAvailable=$(avail_mib) MiB"
 preflight_rank() {
   remote "${HOSTS[$1]}" "$PREFLIGHT_SCRIPT" "$DS41_RUN_DIR" "$1" "$DS41_SERVE_BIN" "$DS41_LIB" \
     "$DS41_PACK_DIR" "$DS41_PACK_MANIFEST" "$DS41_TOKENIZER" "$DS41_MIN_FREE_MIB" \
-    "$DS41_PREBOOT_COMPACT" "$DS41_GLP_FILE" "$DS41_VISION_PACK"
+    "$DS41_PREBOOT_COMPACT" "$DS41_GLP_FILE" "$DS41_VISION_PACK" "$DS41_VERIFY_ENGRAM"
 }
 
 launch_rank() {
@@ -868,8 +927,11 @@ abort_start() {
 # ---------------------------------------------------------------------------------------------------------
 echo "mode: $(mode_summary)"
 echo "pre-flight on ${WORLD_SIZE} nodes ..."
+if [[ "$DS41_VERIFY_ENGRAM" == 1 ]]; then
+  echo "  (first start: reads the Engram tables in full if engram_manifest.json exists; later starts skip unchanged ones)"
+fi
 fanout preflight_rank
-ref=""; rc=0
+ref=""; ref_engram=""; rc=0
 for idx in $RANKS; do
   out="$WORK/preflight_rank.$idx"
   if [[ "${FAN_RC[$idx]}" != 0 ]]; then show_rank_output preflight_rank "$idx"; rc=1; continue; fi
@@ -877,13 +939,21 @@ for idx in $RANKS; do
   pack="$(sed -n 's/^PACK //p' "$out" | tail -n 1)"
   mem="$(sed -n 's/^MEM //p' "$out" | tail -n 1)"
   compact="$(sed -n 's/^COMPACT //p' "$out" | tail -n 1)"
+  engram="$(sed -n 's/^ENGRAM //p' "$out" | tail -n 1)"
   if [[ ! "$sha" =~ ^[0-9a-f]{64}\ [0-9a-f]{64}\ [0-9a-f]{64}\ [0-9a-f]{64}\ [0-9a-f]{64}$ ]]; then
     echo "$(rank_label "$idx"): missing or malformed SHA-256 pre-flight report" >&2
     show_rank_output preflight_rank "$idx"
     rc=1
     continue
   fi
-  echo "$(rank_label "$idx"): pack=$pack compact=${compact:-unknown} MemAvailable=${mem} MiB"
+  echo "$(rank_label "$idx"): pack=$pack compact=${compact:-unknown} engram=${engram#* } MemAvailable=${mem} MiB"
+  if [[ "$engram" == 0x* ]]; then
+    ref_engram="${ref_engram:-${engram%% *}}"
+    if [[ "${engram%% *}" != "$ref_engram" ]]; then
+      echo "$(rank_label "$idx"): engram_manifest.json is from another export (digest ${engram%% *}, other ranks ${ref_engram})" >&2
+      rc=1
+    fi
+  fi
   if [[ -z "$ref" ]]; then
     ref="$sha"
   elif [[ "$sha" != "$ref" ]]; then

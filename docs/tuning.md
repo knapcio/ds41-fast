@@ -22,6 +22,7 @@ These are the only settings normally configured per cluster:
 | `DS41_ENGRAM_SAFETY_FLOOR_MIB` | `4096` | Post-runtime RAM reserve before sizing the Engram hot cache (`>= 3072`). |
 | `DS41_MIN_FREE_MIB` | `3072` | Preflight and watchdog `MemAvailable` floor in MiB (`>= 3072`). |
 | `DS41_PREBOOT_COMPACT` | `1` | Non-fatal pre-launch `compact_memory` pass (`0` to skip). |
+| `DS41_VERIFY_ENGRAM` | `1` (not in the example) | Before a start, each node compares its two Engram tables with the SHA-256 in `engram_manifest.json` in the pack directory. The engine cannot notice two swapped tables of the same size, and they would change the output. The first start reads both tables in full (about 52 GB per node with four ranks, 70 GB with three), later starts only a table that changed. Skipped without a manifest, with `0`, and for tables from `scripts/rebalance_engram_shards.py`, whose header the engine checks itself. |
 
 ### Operational `DS41_ENV` overrides in `cluster.conf.example`
 

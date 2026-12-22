@@ -9,6 +9,7 @@
 
 - **One launcher for three and four nodes (`scripts/cluster_start.sh`, `scripts/cluster_stop.sh`):** the number of `DS41_HOSTS` selects the mode, and `--world-size 3|4` still works. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` stay as one-line wrappers with the same options and the same output. Start and stop now share `scripts/cluster_common.sh`, so copy the whole `scripts/` directory when you update.
 - **Failed starts always roll back:** the launcher skipped the rollback without a message if the stop script had lost its executable bit. It no longer needs that bit, and it reports a rollback that fails.
+- **Swapped Engram tables stop the start (`DS41_VERIFY_ENGRAM`, new, default `1`):** the tables of two ranks have the same size, so the engine loaded swapped ones without a message and computed wrong logits. The launcher now compares each node's tables with the SHA-256 in `engram_manifest.json`, names the file whose data it found, and refuses manifests of another rank count or another export. The first start after this update reads both tables in full (about 52 GB per node with four ranks); later starts read only a table that changed. Nothing changes without a manifest and for rebalanced tables. `0` skips the check.
 
 ## v0.15.0 — 2026-12-22
 
