@@ -370,7 +370,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         (!skip_allreduce || static_cast<bool>(comm_.wormhole_2wave_finish_fused_mhc_epilogue)) &&
         (d_wormhole_wave_sync_ != nullptr) &&
         (static_cast<size_t>(M) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems);
-    // Pass 15Q: Native 4-wave cut-through Wormhole RoCE for decode MoE W2 (M = 1..96, 0-ULP, CUDA-Graph safe!).
+    // Pass 15Q: Native 4-wave cut-through Wormhole RoCE for decode MoE W2 (M = 1..192, 0-ULP, CUDA-Graph safe!).
     // Pass 17D-B: Yields to Wave-Major LPT-1K + 2-Wave Wormhole when `use_lpt_wormhole_2w` is active!
     const bool wh_w2_high_m = (M > ds41::comm::kRingWormholeLowMMaxM);
     static const bool ttft_lpt_pair = ds41::c1::opt_in(std::getenv("DS41_TTFT_LPT_PAIR"));
