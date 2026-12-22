@@ -285,8 +285,12 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             return fuse_sk ? -8 : 8;
         } else if (has_split40_w) {
             const void* w_ptr = use_onthefly ? fn.data : static_cast<const void*>(hilo_ptr);
-            for (int m0 = 0; m0 < m_rows; m0 += 128) {
-                const int mc = std::min(128, m_rows - m0);
+            // One launch per split-scratch-sized chunk. Chunks run in order on `s` and reuse
+            // split_buf and ctr, so rows above the chunk size need no extra scratch.
+            constexpr int kChunkRows = ds41::mhc_behind_ar::kMhcSplitScratchMaxM;
+            static_assert(kChunkRows <= 8 * 16, "the largest split40 kernel below takes 8 x 16 rows");
+            for (int m0 = 0; m0 < m_rows; m0 += kChunkRows) {
+                const int mc = std::min(kChunkRows, m_rows - m0);
                 const __nv_bfloat16* h4_c = h4_src + static_cast<size_t>(m0) * H4;
                 float* sub_c = fuse_sk ? split_buf : (d_sub_out_ + static_cast<size_t>(m0) * 24u * 40u);
                 const float* rs_c = rsqrt_src ? (rsqrt_src + m0) : nullptr;

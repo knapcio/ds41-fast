@@ -21,10 +21,11 @@
 //     - -235.93 MB (-225.0 MiB) RAM saved per Spark (skips pre-split allocation)
 //
 //   Part 2 (`DS41_MHC_BEHIND_AR=1`, default ON):
-//     Defers all 80 decode mHC projections (`M = 1..128`) into the single-stream
+//     Defers all 80 decode mHC projections (`M = 1..192`) into the single-stream
 //     RoCE AllReduce window (RIGHT AFTER Ring `signal_ready` / Wormhole TX waves
 //     in flight, and RIGHT BEFORE Ring `wait` + L2PF + fused mHC epilogue):
 //       1. Dedicated 512 KiB `d_mhc_split_scratch_` (`128 x 24 x 40 x 4 B = 480 KiB`)
+//          (`M > 128` runs in 128-row chunks that reuse it, one after another)
 //          + 128 B cache-line-aligned self-resetting `d_mhc_arrive_ctr_`
 //          + independent `d_mhc_rsqrt_` (`h4_a`) / `d_mhc_rsqrt_b_` (`h4_b`).
 //       2. Splits `attn_precomputed` into `MhcLayerCarryState { attn_input_ready,
@@ -52,6 +53,11 @@ namespace ds41::mhc_behind_ar {
 // Memory & Bandwidth Accounting Constants (H = 5120, 40 layers = 80 sublayers)
 // ============================================================================
 
+// Largest decode batch whose projections are deferred. Separate from the scratch size:
+// the split40 launcher walks M in chunks of kMhcSplitScratchMaxM rows on one stream, and
+// its kernel resets the arrive counter before it ends, so one scratch serves any M.
+inline constexpr int    kMhcBehindArMaxM      = ds41::kMaxVerifyRows;
+// Rows per split40 launch, and the row capacity of the split scratch.
 inline constexpr int    kMhcSplitScratchMaxM  = 128;
 inline constexpr int    kMhcSplitScratchCols  = 24;
 inline constexpr int    kMhcSplitScratchK     = 40;
@@ -323,7 +329,7 @@ struct MhcBehindArPolicyInput {
 inline bool can_defer_mhc_behind_ar(const MhcBehindArPolicyInput& in) noexcept {
     if (!in.env_enabled) return false;
     if (in.force_prefill_kernels || in.sp_active) return false;
-    if (in.M <= 0 || in.M > kMhcSplitScratchMaxM || in.M_q != in.M) return false;
+    if (in.M <= 0 || in.M > kMhcBehindArMaxM || in.M_q != in.M) return false;
     if ((in.H & 63) != 0 || in.H < 2560) return false;
     if (in.world_size != ds41::kWorldSize) return false;
     if (!in.ar_overlap_supported) return false;

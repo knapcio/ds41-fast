@@ -164,13 +164,13 @@ void test_memory_and_policy_invariants() {
     ok.has_dedicated_scratch = true;
 
     CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(ok), "Standard TP4 decode M=16 must be eligible");
-    for (int m : {1, 4, 6, 8, 16, 32, 64, 96, 128}) {
+    for (int m = 1; m <= ds41::kMaxVerifyRows; ++m) {
         auto p = ok;
         p.M = m;
         p.M_q = m;
-        CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "M in 1..128 must be eligible");
+        CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "M in 1..192 must be eligible");
     }
-    { auto p = ok; p.M = 129; p.M_q = 129; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "M=129 ineligible"); }
+    { auto p = ok; p.M = 193; p.M_q = 193; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "M=193 ineligible"); }
     { auto p = ok; p.M = 16; p.M_q = 1; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "M_q < M ineligible"); }
     { auto p = ok; p.sp_active = true; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "SP prefill ineligible"); }
     { auto p = ok; p.force_prefill_kernels = true; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "force_prefill ineligible"); }
