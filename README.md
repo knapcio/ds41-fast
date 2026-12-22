@@ -9,20 +9,20 @@ Version **v0.13.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 ## ✨ What you get
 
 - **Fast single stream:** 100.7&nbsp;tok/s geomean (100.4&nbsp;tok/s median) on `speedbench` with thinking on (Prose 88.5&nbsp;tok/s, Structured 116.1&nbsp;tok/s); up to 131.4&nbsp;tok/s Code / 176.5&nbsp;tok/s JSON on RigMark and 150.8&nbsp;tok/s Code / 177.1&nbsp;tok/s JSON at `T=0`
-- **Many users at once:** up to **1,063&nbsp;tok/s** Code and **730&nbsp;tok/s** Prose across 64 concurrent streams (`54/54` byte-identical `Solo == Batch` parity across `C=8..64`), and 538.6&nbsp;tok/s on `sparkDash` `C=64`
-- **Fast prompt reading & multi-agent scheduling:** 17,702&nbsp;tok/s on a cold 64K prompt and 17,210&nbsp;tok/s at 256K (synthetic text, see [sparkDash](#sparkdash)); live-donor in-flight prefix sharing (`3.0×` faster simultaneous shared bursts) and SRTF prefill (`-40%` median `100K` cold TTFT)
+- **Many users at once:** up to **1,063&nbsp;tok/s** Code and **730&nbsp;tok/s** Prose across 64 concurrent streams, and 538.6&nbsp;tok/s on `sparkDash` with 64 streams. In 54 of 54 checks at 8 to 64 streams, the output was byte-identical to the same request running alone
+- **Fast prompt reading:** 17,702&nbsp;tok/s on a cold 64K prompt and 17,210&nbsp;tok/s at 256K (synthetic text, see [sparkDash](#sparkdash)). Agents that start together on the same long prompt compute it once (3.0× faster), and short prompts go first (40% lower median time to first token at 100K)
 - **Prefix caching:** follow-up turns of any length and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
-- **Lossless:** original weights, no lossy quantization, unified `BINV=1` prefill class across `M <= 2048`, and the same output alone or under load
+- **Lossless:** original weights, no lossy quantization, and the same output alone or under load
 - **Long context:** up to 1M tokens per request, up to 128K (`131,072`) completion tokens per response, 64 request slots
-- **Native Vision:** PNG and JPEG input on by default (zero-copy weights from `rank0.ds41`, 0-ULP match on text-only requests; pass `--no-vision`, or `DS41_VISION=0` in `cluster.conf`, to disable)
+- **Native Vision:** PNG and JPEG input on by default, with nothing extra to download. Text-only requests give the same output bit for bit. Turn it off with `--no-vision`
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
 
-Every feature above is on by default in the C++/CUDA engine, Rust server, and cluster launcher, including lossless `C=1` adaptive draft depth (`K=5..8`) + zero-allocation Prompt Lookup Decoding (`PLD`), 192-row concurrent speculation up to 64 streams (`DS41_C64_K0_MIN_SLOTS=0`), unified `BINV=1` prefill (`M <= 2048`), live-donor in-flight prefix sharing (`DS41_PREFIX_INFLIGHT_SHARE=1`), SRTF prefill (`DS41_PREFILL_SRTF=1`), `1,025`-token prefix continuations (`DS41_PREFIX_CLASS_MIN_M=1025`), elastic VMM KV (`+18 GiB` free RAM/node), adaptive prefill slicing, and Native Vision. There is nothing to tune first. **Use the CUDA 13.5.79 build (`cuda135.so`, recommended)** for full GB10 speed — the CUDA 13.0 compatibility build (`cuda130.so`) runs slower on prefill and decode; see [Performance](#-performance).
+Everything above is **on by default** — nothing to tune first. **Use the CUDA 13.5.79 build (`cuda135.so`, recommended)** for full GB10 speed; the CUDA 13.0 compatibility build (`cuda130.so`) runs slower on prefill and decode (see [Performance](#-performance)), and the full setting list lives in [Tuning](docs/tuning.md).
 
 | Optional | How | What it does |
 | :--- | :--- | :--- |
 | [Vision off](docs/vision.md) | `--no-vision` (or `DS41_VISION=0` in `cluster.conf`) | Disables native PNG/JPEG vision to save the 211.3&nbsp;MiB encoder workspace |
-| [GLP steering](docs/glp.md) | `--glp FILE`, `--glp-alpha A` | Steers the model with a vector file you supply. This changes the output by design |
+| [GLP steering / abliteration](docs/glp.md) | `--glp FILE`, `--glp-alpha A` | Runtime activation steering (abliteration): removes or dampens a direction in the model's activations, read from a GGUF vector file you supply. No weight edits. Off by default, and it changes the output by design |
 | [Switchless ring](docs/switchless-ring.md) | Build with `SPARKNET_DIR=...` | Runs four Sparks without a switch. The default build needs a 200G RoCE switch |
 | Fast build | [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192) | PTX 9.1/9.2 quantization and reduction kernels |
 | Cache off | `DS41_PREFIX_PARK=0` inside `DS41_ENV` in `cluster.conf` | Use it for multi-tenant serving, because cached state is shared across requests, and for cold-prefill benchmarks |
@@ -173,7 +173,7 @@ DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
 # Benchmarks only: add DS41_PREFIX_PARK=0 inside DS41_ENV=(...) so every prompt is cold.
 ```
 
-The server listens on `127.0.0.1:8199` on rank 0 only. To stop it, run `scripts/cluster_4x_stop.sh --config cluster.conf`. Native Vision is enabled by default (pass `--no-vision` to disable it); add `--glp` if you need steering.
+The server listens on `127.0.0.1:8199` on rank 0 only. To stop it, run `scripts/cluster_4x_stop.sh --config cluster.conf`. Native Vision is enabled by default (pass `--no-vision` to disable it). `--glp FILE` adds [runtime activation steering / abliteration](docs/glp.md) from a GGUF vector file. It edits no weights, is off by default and changes the output by design.
 
 The [Responses API](docs/running.md#responses-api) keeps the conversation on the server, so a follow-up sends only the new input and the previous response's `id`:
 
