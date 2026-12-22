@@ -827,16 +827,12 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
         return false;
     }
 
-    const bool use_cert_int8 =
-        !has_grammar_mask &&
-        (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
-        weights_->has_cert_int8_head() &&
-        hw.dtype == ds41::pack::DTYPE_BF16 &&
-        weights_->cert_int8_head().vocab_local == V_local &&
-        V_local <= cert_head_rows_;
+    const auto head_path = lm_head_path(1, has_grammar_mask);
 
-    if (use_cert_int8) {
-        const auto& ch = weights_->cert_int8_head();
+    if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
+        if (!run_lmhead_g16(1, /*exchange=*/false, err_out)) return false;
+    } else if (head_path == ds41::lmhead_g16::HeadPath::kInt8) {
+        const auto& ch = *target_int8_head();
         const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
         if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
                 d_x_norm_, ch, d_cert_x_norms_,
@@ -1025,12 +1021,6 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
 
     const int V_local = hw.rows;
     const int vocab_off = weights_->head_vocab_offset();
-    const bool cert_int8_avail =
-        (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
-        weights_->has_cert_int8_head() &&
-        hw.dtype == ds41::pack::DTYPE_BF16 &&
-        weights_->cert_int8_head().vocab_local == V_local &&
-        V_local <= cert_head_rows_;
 
     if (teardown_quarantined()) {
         if (err_out) *err_out = "Runtime quarantined after lost GPU fence in sample_from_slots_last_hidden_batch";
@@ -1043,6 +1033,8 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
             if (err_out) *err_out = "Zero chunk size in sample_from_slots_last_hidden_batch";
             return false;
         }
+        if (B <= 64) prepare_lm_head(B, /*needs_all_logits=*/false);
+        const auto head_path = lm_head_path(B, /*needs_all_logits=*/false);
         for (int b = 0; b < B; ++b) {
             h_fwd_slot_ids_[b] = slot_ids[off + b];
             h_fwd_seeds_[b]    = sample_params ? sample_params[off + b].seed : 0ULL;
@@ -1083,9 +1075,10 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
         rt_mhc_pre_mix_rmsnorm_kernel<<<B, 256, 0, stream_>>>(
             d_h4_a_, d_pre_mix_a_, fnw.data, fnw.dtype, d_x_norm_, B, kHiddenSize, kRmsNormEps);
 
-        const bool use_cert_int8 = cert_int8_avail && (B <= 64);
-        if (use_cert_int8) {
-            const auto& ch = weights_->cert_int8_head();
+        if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
+            if (!run_lmhead_g16(B, /*exchange=*/false, err_out)) return false;
+        } else if (head_path == ds41::lmhead_g16::HeadPath::kInt8 && B <= 64) {
+            const auto& ch = *target_int8_head();
             const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
             if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
                     d_x_norm_, ch, d_cert_x_norms_,

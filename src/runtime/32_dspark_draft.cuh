@@ -514,11 +514,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const int n_ctas = (V_local >= 4096) ? std::min(64, std::max(1, sm_count_)) : std::max(1, (V_local + 255) / 256);
 
     // Restore once for a raw-only consumer, before any capture. Retire graphs
-    // referring to the old allocation before freeing it.
+    // referring to the old allocation before freeing it. Behind the g16 target head both forms stay,
+    // as they do next to the INT8 table of the pack.
     auto ensure_raw_proposal = [&]() {
         if (int8_head->w_int8) return true;
         if (!check_cuda(ds41::dspark_p17f::restore_raw_head(head_state->packed7,
                         owned_dspark_int8_head_.w_int8, stream_), "restore DSpark INT8", err_out)) return false;
+        if (lmhead_g16_enabled_) return true;
         invalidate_dspark_full_graphs();
         head_state->release_packed7();
         return true;

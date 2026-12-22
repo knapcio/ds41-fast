@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Opt-in (default `0`)
+
+- **Two-stage 4-bit LM head (`DS41_LMHEAD_G16`, new, default `0`):** with `1`, target passes of up to 16 rows screen the vocabulary with a coarse 4-bit plane (93 MB per rank instead of the 165 MB INT8 table), refine the survivors with a residual plane and score the rest exactly from BF16. The four ranks share their score thresholds over the Direct-MR ring inside the decode graph (4 bytes per row and rank). Tokens and score bits equal the dense head at `T=0` and `T>0`. Measured with the standalone benchmark before the runtime integration, on one GB10 with the real head and 1,024 real hidden states: 43,968 row results bit-identical for `M = 1..16`, slowest of four shards `0.756 → 0.488 ms` (`M=4`, `T=0`) and `0.762 → 0.498 ms` (`M=4`, `T=1`), both without the network time of the exchange. The integrated kernels have not run on a GPU yet, neither on one node nor on four. Memory per rank: `+20.9 MB` while the INT8 table stays unloaded, `+186.4 MB` once a pass of more than 16 rows or a draft batch of more than 8 rows brings it back. All four ranks need the same value (startup agreement).
+
 ## v0.12.0 — 2026-12-22
 
 High-concurrency speculation scaling (`M = 192`, `1,063 tok/s` code / `730 tok/s` prose at `C=64` with `54/54` `BINV=1` Solo==Batch parity), unified `BINV=1` prefill kernel class across `M <= 2048` (cutting `C=4` TTFT from `0.40 s → 0.33 s` and restoring `C=8` to `288 tok/s` with `0-ULP` parity), live-donor in-flight prefix sharing (`3.0×` faster simultaneous shared bursts), shortest-remaining-first prefill scheduling (`-40%` median `100K` cold TTFT), cached turns from `1,025` new tokens, `max_tokens` cap raised from `32K` to `128K`, and opt-in `0-ULP` micro-continuations.

@@ -1,7 +1,11 @@
 // Host checks of include/ds41_lmhead_g16.hpp: codec, layout, bounds and the complete
 // three-stage screen. The scan below walks the packed planes lane by lane with the
 // mma.m16n8k16 fragment map of the PTX ISA, i.e. the way the CUDA kernels read them.
+// Then include/ds41_lmhead_g16_rt.hpp: which head the runtime takes, the threshold exchange
+// of four ranks, the shared scratch and the sizes.
 #include "ds41_lmhead_g16.hpp"
+#include "ds41_lmhead_g16_rt.hpp"
+#include "ds41_numeric_guard.hpp"
 #include "ds41_sampler.hpp"
 
 #include <algorithm>
@@ -355,6 +359,192 @@ void test_screen(const Problem& p, int shards, float temp, int topk) {
                 static_cast<double>(temp), topk, static_cast<double>(n1) / 16.0, static_cast<double>(n2) / 16.0, h.v);
 }
 
+// ------------------------------------------------------------------------- runtime integration
+
+constexpr float kInf = std::numeric_limits<float>::infinity();
+
+void test_wire_thresholds() {
+    // Rounded down, by less than one FP32 step, and monotone.
+    for (int n = 0; n < 200000; ++n) {
+        const double s = static_cast<double>(gauss()) * std::pow(10.0, static_cast<double>(rng() % 60) - 25.0);
+        const float w = g16::wire_threshold(s);
+        CHECK(static_cast<double>(w) <= s && static_cast<double>(std::nextafter(w, kInf)) > s);
+        CHECK(g16::wire_threshold(std::nextafter(s, 1e300)) >= w);
+    }
+    for (float f : {0.0f, 1.0f, -3.5f, 1e-40f, -1e-40f, 3e38f}) CHECK(g16::wire_threshold(static_cast<double>(f)) == f);
+    CHECK(g16::wire_threshold(g16::kNoScore) == -kInf); // no finite seed on this rank
+    CHECK(g16::wire_threshold(std::nan("")) == -kInf);
+    CHECK(g16::wire_threshold(1e39) == std::numeric_limits<float>::max());
+    CHECK(static_cast<double>(g16::wire_threshold(-3e38)) <= -3e38);
+
+    // Every rank merges the same gathered bytes. All get the maximum, wherever it was sent from.
+    for (int rows = 1; rows <= g16::kMaxRows; ++rows) {
+        CHECK(g16::threshold_bytes(rows) == static_cast<size_t>(rows) * 4u);
+        std::vector<std::vector<double>> own(g16::kRanks, std::vector<double>(static_cast<size_t>(rows)));
+        std::vector<float> gathered(static_cast<size_t>(g16::kRanks * rows), std::nanf(""));
+        for (int r = 0; r < g16::kRanks; ++r) for (int m = 0; m < rows; ++m) {
+            const bool none = rng() % 5 == 0;
+            own[static_cast<size_t>(r)][static_cast<size_t>(m)] = none ? g16::kNoScore : 20.0 * static_cast<double>(gauss());
+        }
+        for (int r = 0; r < g16::kRanks; ++r) for (int m = 0; m < rows; ++m) { // layout of the ring all-gather
+            const float w = g16::wire_threshold(own[static_cast<size_t>(r)][static_cast<size_t>(m)]);
+            std::memcpy(reinterpret_cast<char*>(gathered.data()) + static_cast<size_t>(r) * g16::threshold_bytes(rows) + 4 * m, &w, 4);
+        }
+        for (int m = 0; m < rows; ++m) {
+            double best = g16::kNoScore;
+            for (const auto& o : own) best = std::max(best, o[static_cast<size_t>(m)]);
+            float cut[g16::kRanks];
+            for (int r = 0; r < g16::kRanks; ++r) {
+                const double t = g16::merge_threshold(own[static_cast<size_t>(r)][static_cast<size_t>(m)], gathered.data(), rows, m);
+                CHECK(t <= best && t >= own[static_cast<size_t>(r)][static_cast<size_t>(m)]);
+                cut[r] = cert::d2f_rd(std::max(t, -3e38)); // the filter compares in FP32, rounded down
+                CHECK(cut[r] == cut[0]);
+            }
+            if (best > g16::kNoScore) CHECK(cut[0] == g16::wire_threshold(best));
+        }
+    }
+    const float bad[g16::kRanks] = {std::nanf(""), -kInf, 2.0f, -kInf};
+    CHECK(g16::merge_threshold(g16::kNoScore, bad, 1, 0) == 2.0 && g16::merge_threshold(5.0, bad, 1, 0) == 5.0);
+    std::puts("thresholds: rounded down, all four ranks merge to the same cut for M = 1..16");
+}
+
+// Four ranks as the runtime runs them: own seeds, exchange, own screen, own best row, then the
+// (score, smaller id) reduction of the ring argmax. Rows, seeds and temperatures differ per row of X.
+void test_four_ranks(const Problem& p, int rows, const char* name, const std::vector<float>& temps, bool exchange) {
+    const Head& h = p.head;
+    const int per = h.v / g16::kRanks;
+    const auto xf = fragments(p.x, rows);
+    std::vector<Out> y1, y2;
+    for (int tile = 0; tile < h.v / 8; ++tile) {
+        std::array<const uint8_t*, 8> a, b;
+        for (int c = 0; c < 8; ++c) {
+            a[static_cast<size_t>(c)] = h.coarse.data() + static_cast<size_t>(tile) * g16::kTileBytes;
+            b[static_cast<size_t>(c)] = h.residual.data() + static_cast<size_t>(tile * 8 + c) * g16::kRowBytes;
+        }
+        y1.push_back(scan(xf, a, true));
+        y2.push_back(scan(xf, b, false));
+    }
+    struct RowOf {
+        double inv_t; bool greedy; uint64_t seed, pos; const float* x; float xn;
+    };
+    std::vector<RowOf> row;
+    for (int m = 0; m < rows; ++m) {
+        const float t = temps[static_cast<size_t>(m) % temps.size()];
+        const float* x = p.x.data() + static_cast<size_t>(m) * K;
+        row.push_back({t <= 0.0f ? 1.0 : 1.0 / static_cast<double>(t), t <= 0.0f, 31u + static_cast<uint64_t>(m / 4), 500u + static_cast<uint64_t>(m), x,
+                       cert::f32_next_up(static_cast<float>(norm(x)))});
+    }
+    const auto exact = [&](int m, int v) {
+        const RowOf& q = row[static_cast<size_t>(m)];
+        const double l = exact_dot(q.x, h.w.data() + static_cast<size_t>(v) * K);
+        return q.greedy ? l : std::fma(l, q.inv_t, cert::gumbel_exact_from_bits52(cert::philox_bits52(q.seed, q.pos, static_cast<uint32_t>(v))));
+    };
+    const auto upper = [&](int m, int v, bool both, float& mid) {
+        const RowOf& q = row[static_cast<size_t>(m)];
+        const size_t t = static_cast<size_t>(v / 8), c = static_cast<size_t>(v % 8), r = static_cast<size_t>(m);
+        const float y = both ? y1[t][r][c] + y2[t][r][c] : y1[t][r][c];
+        float glb = 0.0f, gub = 0.0f, lb = 0.0f, ub = 0.0f;
+        if (!q.greedy) cert::gumbel_bounds_from_bits52(cert::philox_bits52(q.seed, q.pos, static_cast<uint32_t>(v)), glb, gub);
+        cert::certified_score_bounds_f32(y, (both ? h.bound2 : h.bound1)[static_cast<size_t>(v)], q.xn, q.greedy,
+                                         q.greedy ? 1.0f : cert::d2f_rd(q.inv_t), q.greedy ? 1.0f : cert::d2f_ru(q.inv_t), glb, gub, lb, ub, mid);
+        return ub;
+    };
+
+    std::vector<double> own(static_cast<size_t>(g16::kRanks * rows), g16::kNoScore);
+    std::vector<float> gathered(own.size());
+    for (int r = 0; r < g16::kRanks; ++r) for (int m = 0; m < rows; ++m) {
+        std::vector<Scored> mids;
+        for (int v = r * per; v < (r + 1) * per; ++v) {
+            float mid = 0.0f;
+            upper(m, v, false, mid);
+            mids.push_back({mid, v});
+        }
+        std::partial_sort(mids.begin(), mids.begin() + g16::kSeeds, mids.end(), better);
+        double& best = own[static_cast<size_t>(r * rows + m)];
+        for (int i = 0; i < g16::kSeeds; ++i) best = std::max(best, exact(m, mids[static_cast<size_t>(i)].second));
+        gathered[static_cast<size_t>(r * rows + m)] = g16::wire_threshold(best);
+    }
+
+    int survivors = 0, empty = 0;
+    for (int m = 0; m < rows; ++m) {
+        Scored dense{g16::kNoScore, 0}, got = dense;
+        for (int v = 0; v < h.v; ++v) if (const Scored s{exact(m, v), v}; v == 0 || better(s, dense)) dense = s;
+        for (int r = 0; r < g16::kRanks; ++r) {
+            const double mine = own[static_cast<size_t>(r * rows + m)];
+            const float cut = cert::d2f_rd(exchange ? g16::merge_threshold(mine, gathered.data(), rows, m) : mine);
+            Scored local{g16::kNoScore, r * per}; // what the final kernel writes without a survivor
+            for (int v = r * per; v < (r + 1) * per; ++v) {
+                float mid = 0.0f;
+                if (!(upper(m, v, false, mid) >= cut) || !(upper(m, v, true, mid) >= cut)) continue;
+                ++survivors;
+                if (const Scored s{exact(m, v), v}; better(s, local)) local = s;
+            }
+            if (local.first == g16::kNoScore) ++empty;
+            if (!exchange) { // then the result of every single rank is exact too
+                Scored want{g16::kNoScore, 0};
+                for (int v = r * per; v < (r + 1) * per; ++v) if (const Scored s{exact(m, v), v}; better(s, want)) want = s;
+                CHECK(local == want);
+            }
+            if (r == 0 || better(local, got)) got = local;
+        }
+        CHECK(std::memcmp(&got.first, &dense.first, sizeof(double)) == 0 && got.second == dense.second);
+        CHECK(!ds41::numeric_guard::score_faulted(got.first));
+    }
+    CHECK(exchange || empty == 0);
+    std::printf("ranks: M=%-2d %-7s %s: exact, %.1f survivors per row, %d of %d rank rows without one\n", rows, name,
+                exchange ? "common threshold" : "own thresholds  ", static_cast<double>(survivors) / rows, empty, rows * g16::kRanks);
+}
+
+void test_head_choice() {
+    using g16::HeadPath;
+    g16::HeadCaps on; // DS41_LMHEAD_G16=1 after startup: no INT8 table
+    on.bf16_head = on.certified = on.g16 = true;
+    on.int8_max_m = 64;
+    g16::HeadCaps on8 = on;
+    on8.int8 = true;
+    g16::HeadCaps off = on8;
+    off.g16 = false;
+    for (int rows = 0; rows <= 200; ++rows) {
+        const bool g = rows >= 1 && rows <= 16, wide = rows > 16 && rows <= 64;
+        CHECK(g16::select_head_path(rows, false, on) == (g ? HeadPath::kG16 : HeadPath::kDense));
+        CHECK(g16::select_head_path(rows, false, on8) == (g ? HeadPath::kG16 : wide ? HeadPath::kInt8 : HeadPath::kDense));
+        CHECK(g16::select_head_path(rows, false, off) == (g || wide ? HeadPath::kInt8 : HeadPath::kDense));
+        // The INT8 table is fetched exactly for the passes that then use it.
+        CHECK(g16::wants_int8_fallback(rows, false, on) == wide);
+        CHECK(!g16::wants_int8_fallback(rows, false, on8) && !g16::wants_int8_fallback(rows, false, off));
+        // logprobs, block verification, grammar masks: dense logits, whatever is resident
+        for (const auto& c : {on, on8, off}) {
+            CHECK(g16::select_head_path(rows, true, c) == HeadPath::kDense && !g16::wants_int8_fallback(rows, true, c));
+            g16::HeadCaps no_bf16 = c, not_certified = c;
+            no_bf16.bf16_head = false;
+            not_certified.certified = false;
+            for (const auto& d : {no_bf16, not_certified}) {
+                CHECK(g16::select_head_path(rows, false, d) == HeadPath::kDense && !g16::wants_int8_fallback(rows, false, d));
+            }
+        }
+    }
+    CHECK(g16::parse_scan_warps(nullptr) == 16 && g16::parse_scan_warps("") == 16 && g16::parse_scan_warps("16") == 16);
+    CHECK(g16::parse_scan_warps("24") == 24 && g16::parse_scan_warps("8") == 8 && g16::parse_scan_warps("12") == 16);
+    for (int warps : {8, 16, 24}) CHECK(warps <= g16::kMaxScanWarps);
+    std::puts("head choice: g16 for M <= 16, INT8 above, dense for logits, off = unchanged");
+}
+
+void test_memory() {
+    CHECK(g16::kVocabLocal == 32320 && g16::kSurvivorInts <= 16u * 32320u);
+    CHECK(g16::kTableBytes == 186421760u && g16::kInt8TableBytes == 165866240u);
+    CHECK(g16::kTableBytes - g16::kInt8TableBytes + g16::kDraftScaleBytes == 20943360u); // net per rank without the INT8 table
+    CHECK(g16::kTableBytes == 20943360u + static_cast<size_t>(g16::kVocabLocal) * g16::kHidden); // net once it is back
+    for (int sms : {1, 20, 48, 132}) {
+        const g16::ScratchLayout s = g16::scratch_layout(sms);
+        const size_t cells = 16u * 32320u, ends[] = {s.cand, s.y1, s.ub1, s.bytes};
+        const size_t begins[] = {s.scores, s.cand, s.y1, s.ub1};
+        const size_t need[] = {cells * 8, 16u * static_cast<size_t>(sms) * 24u * 8u, cells * 4, cells * 4};
+        for (int i = 0; i < 4; ++i) CHECK(begins[i] % 16 == 0 && ends[i] - begins[i] >= need[i]); // disjoint, in order
+        CHECK(s.bytes <= 64u * 32320u * 8u); // smallest scratch of the INT8 head
+    }
+    std::puts("memory: +20,943,360 B per rank without the INT8 table, +186,421,760 B with it, shared scratch");
+}
+
 } // namespace
 
 int main() {
@@ -369,5 +559,14 @@ int main() {
         test_screen(plain, 4, t, 8);
         test_screen(spiky, 1, t, 1);
     }
+    test_wire_thresholds();
+    test_head_choice();
+    test_memory();
+    for (int rows : {1, 4, 16}) for (bool exchange : {false, true}) {
+        test_four_ranks(plain, rows, "T=0", {0.0f}, exchange);
+        test_four_ranks(plain, rows, "T=1", {1.0f}, exchange);
+        test_four_ranks(plain, rows, "mixed T", {0.0f, 1.0f, 0.3f, 2.0f}, exchange);
+    }
+    test_four_ranks(spiky, 16, "T=1", {1.0f}, true);
     std::puts("test_lmhead_g16_host: PASS");
 }

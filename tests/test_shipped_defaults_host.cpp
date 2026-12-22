@@ -40,6 +40,7 @@
 #include "ds41_kv_layout.hpp"
 #include "ds41_kv_vmm.hpp"
 #include "ds41_l2pf_windows.hpp"
+#include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
@@ -201,6 +202,8 @@ std::vector<Row> table() {
         {"DS41_C1_MOE_PDL_REDASYNC", "1", kOn, {}, "include/ds41_decode_moe_lpt.cuh", "inline constexpr bool kDefaultC1MoePdlRedasync = true;"},
         {"DS41_DSPARK_MOE_M3_PDL", "1", kOn, [] { return b(ds41::dspark_moe_m3::env_dspark_moe_m3_pdl()); }},
         {"DS41_LMHEAD_PDL", "1", kOn, [] { return b(ds41::pdl_epilogue::env_lmhead_pdl_enabled()); }},
+        {"DS41_LMHEAD_G16", "0", kOptIn, [] { return b(ds41::lmhead_g16::env_enabled()); }},
+        {"DS41_LMHEAD_G16_WARPS", "16", kValue, [] { return n(ds41::lmhead_g16::env_scan_warps()); }},
         {"DS41_KV_BATCH_SNAPSHOT", "1", kOn, [] { return b(ds41::multislot_sync::env_kv_batch_snapshot()); }},
         {"DS41_MULTISLOT_SYNC_OPT", "0", kOptIn, [] { return b(ds41::multislot_sync::env_multislot_sync_opt()); }},
         {"DS41_DSPARK_PROLOGUE_COMMIT_FIX", "0", kOptIn, [] { return b(ds41::multislot_sync::env_dspark_prologue_commit_fix()); }},
