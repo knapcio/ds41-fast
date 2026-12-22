@@ -621,6 +621,65 @@ void test_startup_agreement_parity() {
     assert(ds41::comm::ring_seq_gt(5ull, UINT64_MAX - 2ull));
 }
 
+// Three ranks have experts 768 wide: 24 scale blocks where four ranks have 18.
+void test_width_768() {
+    for (int M = 1; M <= 16; ++M) {
+        auto p = make_valid_params(M);
+        p.allow_m16 = true;
+        p.I_rank = p.I_shared = 768;
+        assert(can_use_dspark_moe_m3_pdl(p));
+        p.I_shared = 576;
+        assert(!can_use_dspark_moe_m3_pdl(p));
+        p.I_rank = 576;
+        p.I_shared = 768;
+        assert(!can_use_dspark_moe_m3_pdl(p));
+    }
+
+    alignas(16) static const uint8_t buf[32] = {};
+    const auto desc = [&](uint32_t dt, int r, int c) {
+        return RawTensorDesc{buf, dt, 2u, r, c, static_cast<uint64_t>(r) * static_cast<uint64_t>(c)};
+    };
+    constexpr uint32_t W = ds41::pack::DTYPE_MXFP4_I8, S = ds41::pack::DTYPE_F8_E8M0;
+    const auto valid = [&](int k, int cols) { // experts of width `cols` in a layer that says `k`
+        return routed_expert_m3_layout_valid(k, 5120, desc(W, cols, 2560), desc(W, cols, 2560), desc(W, 5120, cols / 2),
+                                             desc(S, cols, 160), desc(S, cols, 160), desc(S, 5120, cols / 32));
+    };
+    assert(valid(768, 768) && valid(576, 576));
+    assert(!valid(768, 576) && !valid(576, 768) && !valid(1152, 1152));
+
+    // W1/W3: every block of the shared and the routed experts is one task, and the first CTAs cover
+    // the shared expert.
+    for (int blocks : {18, 24}) {
+        for (int sms : {0, 1, 8, 9, 12, 48}) {
+            const int grid = fused_w1w3_grid_ctas(sms, blocks);
+            assert(grid >= blocks && grid >= 2 * sms && (grid == blocks || grid == 2 * sms));
+        }
+        for (int n_act : {0, 3, 24}) {
+            const int total = fused_w1w3_total_tasks(n_act, blocks);
+            std::vector<int> hits(static_cast<size_t>(total), 0);
+            for (int task = 0; task < total; ++task) {
+                const auto tc = fused_w1w3_decode_task(task, blocks);
+                assert(tc.is_shared == (task < blocks) && tc.nb >= 0 && tc.nb < blocks);
+                assert(tc.is_shared ? tc.ei == -1 : (tc.ei >= 0 && tc.ei < n_act));
+                ++hits[static_cast<size_t>((tc.ei + 1) * blocks + tc.nb)];
+            }
+            for (int h : hits) assert(h == 1);
+        }
+    }
+
+    // W2: the CTAs the kernel is built for fit in one SM.
+    for (int k : {576, 768}) {
+        for (int m_tile : {8, 16}) {
+            assert(compact_w2_ctas_per_sm(m_tile, k) * compact_w2_smem_bytes(m_tile, k) <= ds41::moe_w2::kSmemPerSm);
+        }
+    }
+    assert(compact_w2_ctas_per_sm(8, 576) == 4 && compact_w2_ctas_per_sm(16, 576) == 3); // as before
+    assert(compact_w2_ctas_per_sm(8, 768) == 4 && compact_w2_ctas_per_sm(16, 768) == 2);
+    assert(3 * compact_w2_smem_bytes(16, 768) > ds41::moe_w2::kSmemPerSm);
+    // 56 bytes are left per CTA. The compiled size is what counts, so a new array may cost the fourth CTA.
+    assert(compact_w2_smem_bytes(8, 768) == ds41::moe_w2::kSmemPerSm / 4 - 56);
+}
+
 void test_index_offset_and_task_math() {
     // 1. Exhaustive verification of fast division by 18 across all 576 uint4 chunks.
     for (int u = 0; u < kDsparkM3BurstU4; ++u) {
@@ -726,6 +785,7 @@ int main() {
     test_bind_time_layout_validators();
     test_dispatch_guards();
     test_startup_agreement_parity();
+    test_width_768();
     test_index_offset_and_task_math();
     test_fp32_ascending_slot_contract();
     std::printf("test_dspark_m3_pdl_host: ALL PASSED\n");

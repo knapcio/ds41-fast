@@ -38,6 +38,9 @@ constexpr bool wormhole_width(int inter_rank) noexcept {
     return inter_rank == 512 || inter_rank == kMoeInterPerRank;
 }
 
+// Widths with the DSpark router, W1/W3 and W2 kernels of the fast draft body. The M3 chain needs c1_width.
+constexpr bool dspark_width(int inter_rank) noexcept { return p13c_width(inter_rank); }
+
 // LPT without a two-wave sink.
 constexpr bool one_wave_only(int inter_rank) noexcept { return lpt_width(inter_rank) && !wormhole_width(inter_rank); }
 

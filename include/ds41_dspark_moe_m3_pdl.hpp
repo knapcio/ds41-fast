@@ -5,7 +5,9 @@
 //   Strict Env Gating, Complete Dispatch Guards, and Pure Index/Offset Math
 //
 // Controls `DS41_DSPARK_MOE_M3_PDL=0|1` (default 0 -> 100% v0.8.0 parity):
-//   1-stream Dual-PDL DSpark MoE chain for M <= 8, I_rank == I_shared == 576:
+//   1-stream Dual-PDL DSpark MoE chain for M <= 8, I_rank == I_shared == 576 (four ranks)
+//   or 768 (three ranks). The constants below are those of 576, the 768 ones come from
+//   moe_w2::Geom<768>:
 //     dspark_router_warp_pdl -> dspark_router_topk3_csr_pdl ->
 //     dspark_moe_w1w3_fused_pdl (shared + routed) ->
 //     dspark_moe_w2_compact_pdl (FP32 SMEM fold + optional Direct-MR 1-Wave)
@@ -15,6 +17,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_moe_w2_geom.hpp"
 #include "ds41_pack.h"
 
 #include <cstddef>
@@ -312,7 +315,7 @@ inline bool routed_expert_structurally_valid(
 }
 
 // Complete M3-eligibility validator for one routed expert: structural validity PLUS
-// exact M3 inter_rank (576). Supports BOTH raw DTYPE_F8_E8M0 AND DTYPE_SCALE_HYB
+// an M3 inter_rank (576 or 768). Supports BOTH raw DTYPE_F8_E8M0 AND DTYPE_SCALE_HYB
 // routed scales (hybrid row-offset streams are additionally validated at bind time).
 inline bool routed_expert_m3_layout_valid(
     int inter_rank,
@@ -324,7 +327,7 @@ inline bool routed_expert_m3_layout_valid(
     const RawTensorDesc& s3,
     const RawTensorDesc& s2
 ) noexcept {
-    if (inter_rank != kDsparkM3InterDim) return false;
+    if (!ds41::moe_w2::c1_width(inter_rank)) return false;
     return routed_expert_structurally_valid(inter_rank, hidden_dim, w1, w3, w2, s1, s3, s2);
 }
 
@@ -362,7 +365,7 @@ inline constexpr bool can_use_dspark_moe_m3_pdl(const DsparkMoeM3DispatchParams&
     const int max_m = p.allow_m16 ? kDsparkM3ExtMaxM : kDsparkM3MaxM;
     if (p.M < 1 || p.M > max_m) return false;
     if (p.H != kDsparkM3Hidden) return false;
-    if (p.I_rank != kDsparkM3InterDim || p.I_shared != kDsparkM3InterDim) return false;
+    if (!ds41::moe_w2::c1_width(p.I_rank) || p.I_shared != p.I_rank) return false;
     if (p.topk != kDsparkM3TopK) return false;
     if (p.E_mtp <= 0 || p.E_mtp > kDsparkM3MaxExperts || (p.E_mtp & 7) != 0) return false;
     if (p.sm_count <= 0) return false;
@@ -381,16 +384,16 @@ inline constexpr bool can_use_dspark_moe_m3_pdl(const DsparkMoeM3DispatchParams&
 
 // Persistent CTA count for Fused Shared+Routed W1W3:
 // 2 CTAs/SM on GB10 (96 CTAs on 48 SMs), leaving 2 CTAs/SM free for Compact W2
-// PDL weight preload while guaranteeing >= 18 CTAs so CTAs 0..17 cover all 18
-// shared-expert N-tiles on their initial preloaded iteration.
-inline constexpr int fused_w1w3_grid_ctas(int sm_count) noexcept {
-    const int two_per_sm = (sm_count > 0) ? (sm_count * 2) : kDsparkM3NBlocks;
-    return (two_per_sm > kDsparkM3NBlocks) ? two_per_sm : kDsparkM3NBlocks;
+// PDL weight preload while guaranteeing >= n_blocks CTAs (18, or 24 at width 768) so
+// the first n_blocks CTAs cover all shared-expert N-tiles on their initial preloaded iteration.
+inline constexpr int fused_w1w3_grid_ctas(int sm_count, int n_blocks = kDsparkM3NBlocks) noexcept {
+    const int two_per_sm = (sm_count > 0) ? (sm_count * 2) : n_blocks;
+    return (two_per_sm > n_blocks) ? two_per_sm : n_blocks;
 }
 
-inline constexpr int fused_w1w3_total_tasks(int n_active) noexcept {
+inline constexpr int fused_w1w3_total_tasks(int n_active, int n_blocks = kDsparkM3NBlocks) noexcept {
     const int n = (n_active > 0) ? n_active : 0;
-    return (1 + n) * kDsparkM3NBlocks;
+    return (1 + n) * n_blocks;
 }
 
 struct FusedW1W3TaskCoord {
@@ -399,18 +402,36 @@ struct FusedW1W3TaskCoord {
     int  nb        = 0;
 };
 
-inline constexpr FusedW1W3TaskCoord fused_w1w3_decode_task(int task) noexcept {
-    if (task < kDsparkM3NBlocks) {
+inline constexpr FusedW1W3TaskCoord fused_w1w3_decode_task(int task, int n_blocks = kDsparkM3NBlocks) noexcept {
+    if (task < n_blocks) {
         return {true, -1, task};
     }
-    const int rtask = task - kDsparkM3NBlocks;
-    const int ei    = rtask / kDsparkM3NBlocks;
-    const int nb    = rtask - ei * kDsparkM3NBlocks;
+    const int rtask = task - n_blocks;
+    const int ei    = rtask / n_blocks;
+    const int nb    = rtask - ei * n_blocks;
     return {false, ei, nb};
 }
 
 inline constexpr int compact_w2_grid_ctas(int H) noexcept {
     return (H > 0) ? ((H + 31) / 32) : 0;
+}
+
+// CTAs per SM the W2 kernel is built for. No CTA waits for another one, so a larger grid is safe.
+// The 16-row tile at width 768 has 34.6 KiB of shared memory, too much for three.
+inline constexpr int compact_w2_ctas_per_sm(int m_tile, int inter_rank) noexcept {
+    return m_tile <= kDsparkM3MaxM ? 4 : (inter_rank == ds41::moe_w2::kTp3InterPerRank ? 2 : 3);
+}
+
+// Static shared memory of one W2 CTA, without the padding between the arrays.
+inline constexpr int compact_w2_smem_bytes(int m_tile, int inter_rank) noexcept {
+    const bool w768 = inter_rank == ds41::moe_w2::kTp3InterPerRank;
+    const int blks = inter_rank / 32, a_stride = w768 ? 48 : 40, sf_bytes = w768 ? 24 : 20;
+    return (m_tile * a_stride + 32 * (blks + 1)) * 16 // activations and one weight tile
+         + (m_tile + 32) * sf_bytes                   // routed scales
+         + (m_tile + 1) * blks                        // shared scales
+         + m_tile * 5                                 // token and slot
+         + m_tile * 4 * 34 * 4                        // FP32 fold
+         + 8;                                         // output pointer
 }
 
 // Exact integer division by 18 for u in [0, 575]: floor(u * 3641 / 65536) == u / 18.

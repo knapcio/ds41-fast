@@ -86,6 +86,16 @@ static void test_widths() {
     for (int r = 0; r < 3; ++r) CHECK(tp::moe_inter_range(r, 3).size() == w2::kTp3InterPerRank);
     for (int k : {512, 576, 768}) CHECK(w2::p13c_width(k));
     for (int k : {0, 21, 1152, 2304}) CHECK(!w2::p13c_width(k));
+    for (int k : {0, 21, 384, 512, 576, 768, 1152, 2304}) {
+        const bool tp3 = k == 768, tp4 = k == 576;
+        CHECK(w2::lpt_width(k) == (tp3 || tp4 || k == 512));
+        CHECK(w2::c1_width(k) == (tp3 || tp4));
+        CHECK(w2::dspark_width(k) == (tp3 || tp4 || k == 512));
+        CHECK(w2::wormhole_width(k) == (tp4 || k == 512)); // two and four waves need four ranks
+        CHECK(w2::one_wave_only(k) == tp3);
+        CHECK(w2::has_w2_kernel(w2::W2Path::Lpt, k) == w2::lpt_width(k));
+        CHECK(w2::has_w2_kernel(w2::W2Path::Wormhole, k) == w2::wormhole_width(k));
+    }
     std::printf("[PASS] test_widths\n");
 }
 

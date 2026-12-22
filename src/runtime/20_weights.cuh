@@ -669,7 +669,7 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
 
         // Universal bind-time structural check (rejects malformed hidden_dim, dtypes,
         // shapes, or truncated bytes before reaching EITHER stock OR M3 kernels), plus
-        // stricter M3 raw-layout eligibility (inter_rank==576, raw UE8M0, 16B aligned).
+        // stricter M3 raw-layout eligibility (inter_rank 576 or 768, raw UE8M0, 16B aligned).
         auto mk_desc = [](const ds41::pack::TensorEntry* te, const uint8_t* ptr) noexcept {
             ds41::dspark_moe_m3::RawTensorDesc d{};
             if (te) {

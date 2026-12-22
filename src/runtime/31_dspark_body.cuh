@@ -480,7 +480,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const bool fast_ok =
                 (dsp.topk == kDsparkTopK) &&
                 (E_mtp >= dsp.topk && E_mtp <= 128 && (E_mtp & 7) == 0) &&
-                (I_rank == 576 || I_rank == 512) &&
+                ds41::moe_w2::dspark_width(I_rank) &&
                 (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
                 ((I_shared & 31) == 0) &&
                 (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr) &&
@@ -631,12 +631,13 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                         return false;
                     }
                 }
-                ds41::dspark_body_opt::launch_dspark_moe_w2_fused_combine(
-                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, d_num_active_,
-                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                    d_expert_rows_, d_pair_slot_, d_shared_out_,
-                    d_sub_out_, d_moe_ticket_, d_moe_work_ctr_ + 1,
-                    M_cur, E_mtp, kDsparkTopK, I_rank, H, sm_count_, stream_, w2_dmr_sink);
+                if (!check_cuda(ds41::dspark_body_opt::launch_dspark_moe_w2_fused_combine(
+                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, d_num_active_,
+                        lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                        d_expert_rows_, d_pair_slot_, d_shared_out_,
+                        d_sub_out_, d_moe_ticket_, d_moe_work_ctr_ + 1,
+                        M_cur, E_mtp, kDsparkTopK, I_rank, H, sm_count_, stream_, w2_dmr_sink),
+                        "launch dspark z2b w2", err_out)) return false;
             } else {
                 const cudaError_t moe_err = ds41::dspark_body_opt::launch_dspark_moe_sublayer_fast(
                     d_x_norm_, d_act_fp8_, d_act_scale_,
@@ -1117,7 +1118,7 @@ uint64_t Ds41Tp4Runtime::dspark_moe_m3_pdl_layer_geometry_digest() const noexcep
             dspark_cfg_.body_opt &&
             (dsp.topk == kDsparkTopK) &&
             (E_mtp >= dsp.topk && E_mtp <= 128 && (E_mtp & 7) == 0) &&
-            (I_rank == 576 || I_rank == 512) &&
+            ds41::moe_w2::dspark_width(I_rank) &&
             (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
             ((I_shared & 31) == 0) &&
             stock_scratch_ok;
@@ -1150,8 +1151,8 @@ const char* Ds41Tp4Runtime::dspark_moe_m3_pdl_ineligible_reason() const noexcept
         const DsparkLayerWeights& lw = dsp.layers[m];
         if (!lw.bound) continue;
         if (lw.shared_replicated) return "shared_replicated";
-        if (lw.experts.inter_per_rank != ds41::dspark_moe_m3::kDsparkM3InterDim ||
-            lw.shared_w1.rows != ds41::dspark_moe_m3::kDsparkM3InterDim) return "inter_dim_mismatch";
+        if (!ds41::moe_w2::c1_width(lw.experts.inter_per_rank) ||
+            lw.shared_w1.rows != lw.experts.inter_per_rank) return "inter_dim_mismatch";
         if (((lw.experts.is_hybrid_s1) != (lw.experts.d_s1_offs != nullptr)) ||
             ((lw.experts.is_hybrid_s3) != (lw.experts.d_s3_offs != nullptr)) ||
             ((lw.experts.is_hybrid_s2) != (lw.experts.d_s2_offs != nullptr))) {
