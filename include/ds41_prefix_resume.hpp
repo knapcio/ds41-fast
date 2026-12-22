@@ -442,11 +442,15 @@ inline bool micro_cont_enabled_from_env() noexcept {
     return e && std::strcmp(e, "1") == 0;
 }
 // What the toggle needs: prefix parking, and kernels whose per-row results do not depend on the
-// chunk size (BINV exact math, CED with the exact trim). cuBLASLt GEMMs run only above 1,024 rows on
-// one rank and choose their algorithm by (M, N, K), so a forced chunk cannot repeat them. It would be
-// exact only if cuBLASLt rows equal the rows of the native prefill kernels, which is not shown for it.
-inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact, bool cublaslt) noexcept {
-    return park && binv_exact && ced_exact && !cublaslt;
+// chunk size (BINV exact math, CED with the exact trim).
+//
+// DS41_PREFILL_CUBLASLT may be on. A chunk of up to 2,048 rows never enters cuBLASLt
+// (PrefillCublasLtBlockGuard), so a continuation chunk of <= 1,024 rows runs the native prefill
+// kernels. The cold chunk that covers its rows may have used cuBLASLt (more than 1,024 rows on one
+// rank), so both must round alike. The default 1,025-row class already relies on this for longer
+// continuations. make test-prefix-micro-cont-cublaslt-gpu compares the bytes.
+inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact) noexcept {
+    return park && binv_exact && ced_exact;
 }
 
 // CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass in the engine).

@@ -1486,6 +1486,7 @@ struct PrefillDiag {
     int swa_boundary_ag_calls = 0;  // Wave-4 opt-in SWA boundary-only AG microbatch calls
     int cqsp64_halfregq_calls = 0;  // CQSP-64 HalfRegQ (P48Swa/Q4Csa2) microbatch calls
     int cqsp64_swa_bf16_calls = 0;  // CQSP-64 prepare_swa_bf16 microbatch calls
+    int cublaslt_gemms = 0;         // Projections that ran in cuBLASLt (0 for chunks of <= 2,048 rows, BINV=1)
 
     void reset() noexcept { *this = PrefillDiag{}; }
 };

@@ -23,6 +23,16 @@ inline thread_local int  g_tl_batch_invariant_exact_val = 1;
 // of short ones, and both must give the same bits. Such a chunk keeps every projection on the in-tree
 // kernels; larger chunks always hold one prompt and keep DS41_PREFILL_CUBLASLT.
 inline thread_local bool g_tl_prefill_cublaslt_blocked = false;
+// Projections this thread ran through cuBLASLt (PrefillDiag::cublaslt_gemms).
+inline thread_local uint32_t g_tl_prefill_cublaslt_gemms = 0u;
+struct PrefillCublasLtCountScope {
+    int& out;
+    uint32_t start = g_tl_prefill_cublaslt_gemms;
+    explicit PrefillCublasLtCountScope(int& o) noexcept : out(o) {}
+    ~PrefillCublasLtCountScope() noexcept { out = static_cast<int>(g_tl_prefill_cublaslt_gemms - start); }
+    PrefillCublasLtCountScope(const PrefillCublasLtCountScope&) = delete;
+    PrefillCublasLtCountScope& operator=(const PrefillCublasLtCountScope&) = delete;
+};
 struct PrefillCublasLtBlockGuard {
     bool prev;
     explicit PrefillCublasLtBlockGuard(bool block) noexcept : prev(g_tl_prefill_cublaslt_blocked) {

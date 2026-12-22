@@ -716,8 +716,7 @@ bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
                            ds41::cyclic4_ced::env_ced_cyclic4_sp() && cfg_.start_layer == 0 &&
                            cfg_.end_layer == kNumLayers;
     return sp && ds41::prefix_resume::micro_cont_supported(
-        /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact,
-        env_prefill_opt_enabled() && env_prefill_cublaslt_enabled());
+        /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact);
 }
 
 bool Ds41Tp4Runtime::sample_from_slot_last_hidden(

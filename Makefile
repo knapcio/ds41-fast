@@ -1242,6 +1242,24 @@ test-prefix-micro-cont-band-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	DS41_PREFILL_CUBLASLT=0 DS41_PREFIX_CLASS_MIN_M=1025 ./$< $(MICRO_1025_ARGS)
 	DS41_PREFILL_CUBLASLT=0 DS41_PREFIX_CLASS_MIN_M=1025 MINV_GLP=1 ./$< $(MICRO_1025_ARGS)
 
+# The same with production's DS41_PREFILL_CUBLASLT=1. The continuation never uses cuBLASLt; the cold
+# chunk that covers its rows does when a rank gets more than 1,024 rows at once, that is with 4,097 to
+# 7,167 rows or more than 8,192. The target fails if cuBLASLt never ran (library missing).
+.PHONY: test-prefix-micro-cont-cublaslt-gpu
+# Cold final chunks of 8,225 and 13,859 rows, as the last turn's end and as its start.
+MICRO_CLT_COLD = micro:24339,24609 micro:24609,24879 micro:29973,30243 \
+	$(foreach n,1 16 128 129 270 1024,micro:30243,$(shell expr 30243 + $(n)))
+# Other row counts per rank: 5,000, 10,007, 11,777, 12,289, 15,000 and 16,384 rows.
+MICRO_CLT_SIZES = micro:21114,21384 micro:26121,26391 micro:27891,28161 micro:28403,28673 micro:31114,31384 micro:32498,32768
+# Turns of 270 rows, also across the chunk boundary at 32,768 and several in a row.
+MICRO_CLT_TURNS = micro:24097,24367 micro:32000,32270 micro:32498,32768,33038 micro:32000,32868 \
+	micro:24097,24367,24637,25661 micro:32000,32270,32540,32810
+MICRO_CLT_ARGS ?= $(MICRO_CLT_COLD) $(MICRO_CLT_SIZES) $(MICRO_CLT_TURNS)
+MICRO_CLT_ENV = DS41_PREFILL_CUBLASLT=1 MINV_REQUIRE_CUBLASLT=1 DS41_PREFIX_CLASS_MIN_M=1025
+test-prefix-micro-cont-cublaslt-gpu: $(BUILD)/test_prefill_m_invariance_gpu
+	$(MICRO_CLT_ENV) ./$< $(MICRO_CLT_ARGS)
+	$(MICRO_CLT_ENV) MINV_GLP=1 ./$< $(MICRO_CLT_ARGS)
+
 # BINV=1 prefill class: prompts of 1..512 tokens alone against the same prompts in batches of 2..2,048
 # rows, byte for byte, with the default DS41_PREFILL_CUBLASLT=1, without and with GLP steering. The
 # batches of 1,025 rows and more run SP. The last three batches add about 5,000 rows of new text: two

@@ -2091,6 +2091,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
     last_prefill_diag_.reset();
+    PrefillCublasLtCountScope cublaslt_count_scope(last_prefill_diag_.cublaslt_gemms);
     if (!pp_will_run) {
         last_prefill_diag_.pp_mode  = 0;
         last_prefill_diag_.ma       = M;

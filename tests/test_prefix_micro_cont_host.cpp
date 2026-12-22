@@ -5,7 +5,7 @@
 // Rows of a chunk of <= 1,024 rows match only a chunk of the same size. The fuzz checks the rule with
 // a model that remembers the class of each row. Everything runs with the compiled 4,096-row class and
 // with the shipped DS41_PREFIX_CLASS_MIN_M=1025. Bit-exactness of the forced kernels themselves needs
-// a GPU: make test-prefix-micro-cont-gpu.
+// a GPU: make test-prefix-micro-cont-gpu test-prefix-micro-cont-cublaslt-gpu.
 #include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_startup_agree.hpp"
@@ -256,9 +256,10 @@ static void test_toggle_and_images() {
     setenv("DS41_PREFIX_MICRO_CONT", "1", 1);
     REQUIRE(pr::micro_cont_enabled_from_env());
     unsetenv("DS41_PREFIX_MICRO_CONT");
-    REQUIRE(pr::micro_cont_supported(true, true, true, false));
-    REQUIRE(!pr::micro_cont_supported(false, true, true, false) && !pr::micro_cont_supported(true, false, true, false));
-    REQUIRE(!pr::micro_cont_supported(true, true, false, false) && !pr::micro_cont_supported(true, true, true, true));
+    // Parking, BINV exact math and the exact CED trim are needed. DS41_PREFILL_CUBLASLT is not asked.
+    REQUIRE(pr::micro_cont_supported(true, true, true));
+    REQUIRE(!pr::micro_cont_supported(false, true, true) && !pr::micro_cont_supported(true, false, true));
+    REQUIRE(!pr::micro_cont_supported(true, true, false));
 }
 
 static void test_wire_flag_and_startup() {

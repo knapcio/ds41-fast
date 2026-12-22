@@ -674,7 +674,10 @@ cudaError_t launch_linear_dense(
                           ds41::prefill_sb::frozen_rowsplit_config(), &fatal, /*allow_alloc=*/false)
                     : ds41_prefill_try_cublaslt_bf16(
                           d_x, w_bf16, d_y, OUT_BF16, M, N, K, scale_out, stream, &fatal, /*allow_alloc=*/false);
-                if (ok) return cudaPeekAtLastError();
+                if (ok) {
+                    ++g_tl_prefill_cublaslt_gemms;
+                    return cudaPeekAtLastError();
+                }
                 if (fatal) {
                     const cudaError_t perr = cudaPeekAtLastError();
                     const cudaError_t ferr = (perr != cudaSuccess) ? perr : cudaErrorLaunchFailure;

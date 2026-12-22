@@ -784,7 +784,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->prefix_micro_cont_enabled = false;
                     std::fprintf(stderr,
                         "[ds41_engine] rank=%u WARNING: DS41_PREFIX_MICRO_CONT=1 is ignored: it needs DS41_PREFIX_PARK=1, "
-                        "DS41_BATCH_INVARIANT_EXACT=1, DS41_PREFILL_CUBLASLT=0 and the default CED/SP prefill\n", cfg->rank);
+                        "DS41_BATCH_INVARIANT_EXACT=1 and the default CED/SP prefill\n", cfg->rank);
                 }
                 if (cfg->rank == 0 && eng->prefix_micro_cont_enabled) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_MICRO_CONT=1\n");

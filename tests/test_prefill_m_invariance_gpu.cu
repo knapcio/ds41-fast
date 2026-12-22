@@ -20,6 +20,9 @@
 // continuation of <= 1,024 rows: the checkpoint gate picks the first chunk and its kernel class, as
 // in the engine. A turn the gate refuses is an error. DS41_PREFIX_CLASS_MIN_M works as in the engine:
 // "micro:18000,18270" (a cold final chunk of 1,886 rows) needs its default, 1025.
+// DS41_PREFILL_CUBLASLT keeps its value. The output gives the cuBLASLt GEMMs of each chunk ("clt="); a
+// chunk of <= 1,024 rows that has any is an error. With MINV_REQUIRE_CUBLASLT=1 the run also fails
+// unless some continuation was compared with a cold chunk that used cuBLASLt.
 //
 // "multi:1,16,50,128,129,150,126" prefills each of these prompts alone, then all of them in one batch
 // (600 rows here) with the head and prompt-length arguments the engine uses for batches of short
@@ -424,6 +427,14 @@ void capture_slot(Rig& rig, int slot, EndState& es) {
     }
 }
 
+// cuBLASLt GEMMs of one chunk, over all ranks.
+int cublaslt_gemms(const std::array<ds41::runtime::PrefillDiag, 4>& d) {
+    int n = 0;
+    for (const auto& r : d) n += r.cublaslt_gemms;
+    return n;
+}
+int g_micro_vs_cublaslt = 0; // micro runs with a recomputed row whose cold chunk used cuBLASLt
+
 // Prefill prompts ending at ends[0] < ends[1] < ... in one slot, each with its own CED trapezoid.
 EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bool use_paired_32k = false,
                    double* elapsed_ms_out = nullptr, uint64_t* paired_dec_tx_calls_out = nullptr,
@@ -435,7 +446,7 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
     const pr::DispatchThresholds micro_th =
         pr::with_class_min(rig.rts[0].prefix_resume_dispatch_thresholds(), pr::class_min_override_from_env());
     if (micro) {
-        for (auto& rt : rig.rts) CHECK_TRUE(rt.micro_cont_runtime_ready(), "micro mode needs the default CED/SP prefill, BINV=1 and DS41_PREFILL_CUBLASLT=0");
+        for (auto& rt : rig.rts) CHECK_TRUE(rt.micro_cont_runtime_ready(), "micro mode needs the default CED/SP prefill and BINV=1");
     }
     EndState es;
     uint64_t paired_dec_tx_calls = 0;
@@ -548,11 +559,14 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
             es.chunk_diags.push_back(cdiag);
             char b[96];
             const auto& d = cdiag[0];
-            std::snprintf(b, sizeof(b), " [%d+%d mode=%d ma=%d mb=%d cq=%d swab=%d hrq=%d bf16=%d]",
+            std::snprintf(b, sizeof(b), " [%d+%d mode=%d ma=%d mb=%d cq=%d swab=%d hrq=%d bf16=%d clt=%d]",
                           at, M, d.pp_mode, d.ma, d.mb, d.cqsp64_layers,
-                          d.swa_boundary_ag_calls, d.cqsp64_halfregq_calls, d.cqsp64_swa_bf16_calls);
+                          d.swa_boundary_ag_calls, d.cqsp64_halfregq_calls, d.cqsp64_swa_bf16_calls, cublaslt_gemms(cdiag));
             *diag += b;
-            if (micro) *diag += forced ? " forced" : "";
+            if (micro) {
+                *diag += forced ? " forced" : "";
+                CHECK_TRUE(M > pr::kBinvSmallMaxM || cublaslt_gemms(cdiag) == 0, "a chunk of <= 1,024 rows used cuBLASLt");
+            }
             prov.observe_prefill_chunk(at, M, P, C, micro_th, forced);
             at += M;
         }
@@ -859,6 +873,12 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
                     static_cast<unsigned long long>(rig.rts[0].paired_32k_diag().decoupled_tx_bands_c0),
                     static_cast<unsigned long long>(rig.rts[0].paired_32k_diag().decoupled_tx_bands_c1));
     }
+    if (use_micro) {
+        CHECK_TRUE(cold.chunk_diags.size() == size_t((ends.back() + 16383) / 16384), "one cold chunk per 16,384 rows");
+        bool used = false;
+        for (size_t k = size_t(ends.front() / 16384); k < cold.chunk_diags.size(); ++k) used |= cublaslt_gemms(cold.chunk_diags[k]) > 0;
+        g_micro_vs_cublaslt += used;
+    }
     int bad = 0;
     for (int pass = repeat ? 0 : 1; pass < 2; ++pass) {
         const EndState& x = pass ? got : again;
@@ -1121,8 +1141,6 @@ int main(int argc, char** argv) {
     bool any_p32k_arg = ds41::paired_32k::env_paired_32k_enabled();
     for (int a = 1; a < argc; ++a) {
         if (std::strncmp(argv[a], "p32k:", 5) == 0) any_p32k_arg = true;
-        // Micro-continuations need prefill GEMMs whose rows do not depend on M (micro_cont_supported).
-        if (std::strncmp(argv[a], "micro:", 6) == 0) setenv("DS41_PREFILL_CUBLASLT", "0", 1);
         // One slot per prompt of the batch, and one more for the repeated solo run.
         if (std::strncmp(argv[a], "multi:", 6) == 0)
             g_rig_slots = std::max(g_rig_slots, 2 + int(std::count(argv[a], argv[a] + std::strlen(argv[a]), ',')));
@@ -1230,6 +1248,14 @@ int main(int argc, char** argv) {
         } else {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_turns(*rig_ptr, ends, colon ? mode.c_str() : nullptr);
+        }
+    }
+    const char* need = std::getenv("MINV_REQUIRE_CUBLASLT");
+    if (need && std::atoi(need) != 0) {
+        std::printf("micro: %d runs compared with a cold chunk that used cuBLASLt\n", g_micro_vs_cublaslt);
+        if (g_micro_vs_cublaslt == 0) {
+            std::printf("FAILED: no cold chunk used cuBLASLt, so the run says nothing about it\n");
+            return 1;
         }
     }
     std::printf("%s\n", bad ? "FAILED: a continuation or a batch differs from a cold prefill" : "PASSED");
