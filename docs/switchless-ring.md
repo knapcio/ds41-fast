@@ -206,6 +206,8 @@ Both scripts call the four-node ones with `--world-size 3`, so all other options
 
 **Split prefill** cuts a chunk of more than 8,192 rows in two, so that one half computes while the other is on the wire: 9216 + 7168 rows of 16,384. Two chunks can run as a pair (paired 32K). With three ranks it needs the Direct-MR GPU ring and the prefill MoE kernels for 768 expert columns, and every rank logs `split prefill (...): on` or `off` at startup. Without them a chunk runs as one batch.
 
+**Engram rows in sharded prefill.** Each rank gets only the rows of its own third, as packed 268-byte entries: about 11 MiB per peer and layer for 16,384 rows, instead of 192 MiB for the full BF16 rows. The rows travel over the host links, so the engine thread sends them, and `DS41_ENGRAM_ASYNC_ROCE_PREFILL` has no effect. `DS41_ENGRAM_SPARSE_A2A=0` on every rank returns to the full rows. The Engram blocks follow the thirds (`DS41_ENGRAM_SP_GRID=1`, the default).
+
 **Expect it to be slower than four ranks** (not measured yet). Host-side collectives replace the GPU ring, and graph capture and the async Engram paths stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
 
 ## Verify (four nodes)

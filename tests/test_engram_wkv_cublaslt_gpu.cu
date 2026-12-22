@@ -385,8 +385,9 @@ int run(int argc, char** argv) {
     same(out, ref, kRows, "L14 without a scale copy (k128)");
     CUDA(sb::prewarm_superbatch_cublaslt(entry, 2, g_fp8, g_sc, out, 16384, S, &warmed));
     SETUP(warmed, "prewarm failed");
-    std::printf("first call, host + GPU ms, then the same call again:");
-    for (const int rows : kEngramWkvWarmRows) { // the boot loop of prewarm_prefill_cublaslt
+    for (const int world : {4, 3}) { // the boot loop of prewarm_prefill_cublaslt
+    std::printf("%d ranks, first call, host + GPU ms, then the same call again:", world);
+    for (const int rows : engram_wkv_warm_rows(world)) {
         double ms[2];
         for (double& v : ms) {
             t0 = now_ms();
@@ -397,10 +398,14 @@ int run(int argc, char** argv) {
         std::printf("  %d: %.2f / %.2f", rows, ms[0], ms[1]);
     }
     std::printf("\n");
+    }
 
     // 2. Bytes.
     std::vector<int> sweep = {1440, 1792, 2048, 2304};
-    sweep.insert(sweep.end(), std::begin(kEngramWkvWarmRows), std::end(kEngramWkvWarmRows));
+    for (const int world : {4, 3}) {
+        const auto warm = engram_wkv_warm_rows(world);
+        sweep.insert(sweep.end(), warm.begin(), warm.end());
+    }
     for (const int m : {1025, 1056, 1250, 1344, 1415, 1666, 1728, 1919, 2001, 2047, 2049, 2176, 2303}) sweep.push_back(m);
     for (int m = kSmall + 1; m <= kRows; m += all_rows ? 1 : 13) sweep.push_back(m);
     std::sort(sweep.begin(), sweep.end());

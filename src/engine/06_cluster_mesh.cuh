@@ -1685,6 +1685,8 @@ public:
     //   - Zero 2-hop forwarding, zero 100 MB BF16 zero-fill, zero bitwise-OR pass, zero RX copy!
     //   - Invokes `on_rx_entries(rx_ptr, valid_rx_entries)` directly on `link->direct_wire_recv_ptr()`
     //     so the caller dequantizes each peer's incoming 268 B rows straight into rank r's quarter.
+    // Three ranks exchange with both peers at once (ring3_host_exchange_entries): 11.2 MiB per peer for the
+    // 16,384 rows of a full chunk, where the dense gather sends 192 MiB.
     template <typename OnRxFn>
     bool exchange_engram_sparse_a2a_268b(
         const std::array<std::vector<uint8_t>, 4>& tx_by_dst,
@@ -1699,13 +1701,37 @@ public:
             if (!from_bg_thread) poisoned_ = true;
             return false;
         };
-        if (world_size_ != 4 || poisoned_) {
+        if (!ds41::tp::sp_capable(world_size_) || poisoned_) {
             return fail_op();
         }
         if (!from_bg_thread) {
             if (!drain_legacy_qp_gpu_reads()) return false;
         } else if (!check_ring_fault(/*from_bg_thread=*/true)) {
             return false;
+        }
+        if (world_size_ == 3) {
+            // The host all-reduce uses the same two links, so only the engine thread may exchange rows.
+            const size_t n = static_cast<size_t>((rank_ + 1) % 3), p = static_cast<size_t>((rank_ + 2) % 3);
+            auto* next = peer_links_[n].get();
+            auto* prev = peer_links_[p].get();
+            constexpr size_t kEntry = ds41::engram::kSparseA2aEntryBytes;
+            if (from_bg_thread || !next || !prev || tx_by_dst[n].size() % kEntry != 0u || tx_by_dst[p].size() % kEntry != 0u) {
+                return fail_op();
+            }
+            auto par = [this](size_t bytes, auto&& body) {
+                if (bytes >= 1048576u) ar_pool_.parallel_for(bytes, 65536u, body);
+                else body(size_t(0), bytes);
+            };
+            if (!ds41::comm::ring3_host_exchange_entries(
+                    *next, *prev, {tx_by_dst[n].data(), tx_by_dst[n].size() / kEntry},
+                    {tx_by_dst[p].data(), tx_by_dst[p].size() / kEntry}, kEntry, max_rx_entries_per_peer,
+                    std::min<size_t>(roce_chunk_bytes_, kRoceBufBytes), engram_seq_, par, on_rx_entries,
+                    out_total_rx_entries)) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d FATAL: sparse Engram exchange failed (at most %zu rows per peer)\n",
+                             rank_, max_rx_entries_per_peer);
+                return fail_op();
+            }
+            return true;
         }
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (sparknet_.active()) {

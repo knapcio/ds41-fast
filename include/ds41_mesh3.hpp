@@ -189,6 +189,65 @@ bool ring3_host_gather_disjoint_u16(
     return true;
 }
 
+// Sparse Engram exchange: every rank has one list of `entry_bytes` entries for each peer.
+//
+// Three ranks cannot be paired up, so both links run in every round. ring3_exchange_both() sends the same
+// size over both, so all ranks run the same rounds, as long as the longest of the six lists. The first
+// round gives every rank all six lengths. Shorter lists are padded with zero bytes, which on_rx never sees.
+//
+// `on_rx(entries, n)` gets each received part, straight from the wire buffer, and returns false to fail the
+// call. A peer that announces more than `max_rx` entries fails it before any entry is read. `par` and `seq`
+// as in ring3_host_gather_disjoint_u16.
+struct Ring3Entries {
+    const uint8_t* data = nullptr;
+    size_t         n    = 0;
+};
+template <typename LinkT, typename ParFn, typename OnRxFn>
+bool ring3_host_exchange_entries(
+    LinkT& next, LinkT& prev, Ring3Entries to_next, Ring3Entries to_prev, size_t entry_bytes, size_t max_rx,
+    size_t max_chunk_bytes, uint32_t& seq, ParFn&& par, OnRxFn&& on_rx, size_t* rx_total = nullptr
+) {
+    if (rx_total) *rx_total = 0u;
+    const size_t wire = std::min<size_t>(next.direct_wire_capacity_bytes(), prev.direct_wire_capacity_bytes());
+    const size_t cap  = entry_bytes == 0u ? 0u : std::min(max_chunk_bytes, wire) / entry_bytes;
+    const uint64_t mine[2] = {to_next.n, to_prev.n}; // {to the next rank, to the previous rank}
+    if (cap == 0u || wire < sizeof(mine)) return false;
+
+    LinkT* const link[2]  = {&next, &prev};
+    const Ring3Entries tx[2] = {to_next, to_prev};
+    uint64_t theirs[2][2] = {};
+    for (LinkT* l : link) std::memcpy(l->direct_wire_send_ptr(), mine, sizeof(mine));
+    if (!ring3_exchange_both(next, prev, sizeof(mine), seq++)) return false;
+    for (int k = 0; k < 2; ++k) std::memcpy(theirs[k], link[k]->direct_wire_recv_ptr(), sizeof(theirs[k]));
+    // This rank is the previous one of `next` and the next one of `prev`.
+    const uint64_t rx[2] = {theirs[0][1], theirs[1][0]};
+    if (rx[0] > max_rx || rx[1] > max_rx) return false;
+    uint64_t longest = std::max(mine[0], mine[1]);
+    for (const auto& t : theirs) longest = std::max(longest, std::max(t[0], t[1]));
+
+    for (uint64_t off = 0u; off < longest; off += cap) {
+        const size_t cnt = static_cast<size_t>(std::min<uint64_t>(cap, longest - off));
+        const auto part = [&](uint64_t n) { return off < n ? static_cast<size_t>(std::min<uint64_t>(cnt, n - off)) : size_t(0); };
+        for (int k = 0; k < 2; ++k) {
+            uint8_t* const dst = link[k]->direct_wire_send_ptr();
+            const size_t bytes = part(tx[k].n) * entry_bytes;
+            if (bytes > 0u) {
+                const uint8_t* const src = tx[k].data + static_cast<size_t>(off) * entry_bytes;
+                par(bytes, [=](size_t b, size_t e) { std::memcpy(dst + b, src + b, e - b); });
+            }
+            std::memset(dst + bytes, 0, cnt * entry_bytes - bytes);
+        }
+        if (!ring3_exchange_both(next, prev, cnt * entry_bytes, seq++)) return false;
+        for (int k = 0; k < 2; ++k) {
+            const size_t n = part(rx[k]);
+            if (n == 0u) continue;
+            if (!on_rx(static_cast<const uint8_t*>(link[k]->direct_wire_recv_ptr()), n)) return false;
+            if (rx_total) *rx_total += n;
+        }
+    }
+    return true;
+}
+
 // Sequence-parallel prefill over the host links, for runs without the GPU ring.
 //
 // `Mem` moves bytes between the caller's memory (GPU or host) and host buffers. Copies may be queued;

@@ -1630,7 +1630,7 @@ bool Ds41Tp4Runtime::init(
     if (weights_->world_size() == 3) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: "
                      "the Cyclic-4 prefill tail, W1W3 pipe, GPU ring collectives and graph capture, LPT and "
-                     "wormhole MoE, sharded QKV/Engram/DSpark projections, 4-bit LM head, rank-aligned Engram grid, "
+                     "wormhole MoE, sharded QKV/Engram/DSpark projections, 4-bit LM head, "
                      "layer 20 checkpoints, TP4 vision\n", weights_->rank());
     }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
@@ -2608,7 +2608,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
                 // most kMaxEngramDedupChunk rows and their own output buffer. Both halves of a 16K chunk
                 // and the common shorter prompts are warmed at their exact row counts.
                 const int cap = std::min(cfg_.max_batch_tokens, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
-                for (const int rows : kEngramWkvWarmRows) {
+                for (const int rows : engram_wkv_warm_rows(weights_->world_size())) {
                     if (rows > cap) continue;
                     bool fatal = false;
                     cudaError_t err = cudaSuccess;

@@ -61,7 +61,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
     const bool rank_aligned = sp_active && env_engram_sp_grid();
 
     for (int m0 = 0, mc = 0; m0 < M; m0 += mc) {
-        mc = engram_block_rows(m0, M, block_cap, rank_aligned);
+        mc = engram_block_rows(m0, M, block_cap, rank_aligned, sp_ranks());
         // Always call fetch_rows in full-batch lockstep so TP4 prefetch + RoCE gather stay synchronized!
         // Pass 6A P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
         const EngramFetchStatus est = engram_.fetch_rows(

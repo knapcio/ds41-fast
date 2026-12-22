@@ -10,6 +10,7 @@
 #include "ds41_ring3.hpp"
 #include "ds41_tp_layout.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -679,6 +680,98 @@ void test_engram_gather() {
     std::printf("[PASS] test_engram_gather\n");
 }
 
+// Sparse Engram exchange: uneven, empty and long lists. Each rank must get exactly the entries the peers
+// meant for it, and all ranks must use the same number of rounds.
+void test_engram_sparse_exchange() {
+    constexpr size_t kEntry = 268, kCap = 4096; // 15 entries per wire buffer
+    DirectFabric df;
+    InProcessDirect4Fabric fabric;
+    const auto serial = [](size_t n, auto&& body) { body(size_t(0), n); };
+    const auto halves = [](size_t n, auto&& body) {
+        std::thread t([&] { body(size_t(0), n / 2); });
+        body(n / 2, n);
+        t.join();
+    };
+    // n[src][dst] entries
+    using Counts = std::array<std::array<size_t, 3>, 3>;
+    const std::vector<Counts> cases = {
+        {{{0, 7, 3}, {15, 0, 1}, {2, 9, 0}}},    // one round
+        {{{0, 16, 0}, {0, 0, 0}, {31, 1, 0}}},   // rank 1 has nothing to send
+        {{{0, 0, 0}, {0, 0, 100}, {0, 0, 0}}},   // rank 0 only takes part: its lists are empty in both directions
+        {{{0, 45, 30}, {30, 0, 45}, {45, 30, 0}}}, // whole buffers
+        {{{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},     // only the count round
+    };
+    std::array<std::atomic<uint32_t>, 3> end_seq{};
+    on_ranks([&](int r) {
+        Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
+        uint32_t seq = 700;
+        for (size_t c = 0; c < cases.size(); ++c) {
+            for (size_t max_chunk : {size_t(12) << 20, size_t(4 * kEntry + 17)}) {
+                const size_t per_round = std::min(max_chunk, kCap) / kEntry;
+                const Counts& n = cases[c];
+                std::array<std::vector<uint8_t>, 3> tx;
+                for (int d = 0; d < 3; ++d) {
+                    tx[size_t(d)].resize(n[size_t(r)][size_t(d)] * kEntry);
+                    for (size_t i = 0; i < tx[size_t(d)].size(); ++i) tx[size_t(d)][i] = byte_value(40 + c, r, d, i);
+                }
+                const int nx = (r + 1) % 3, pv = (r + 2) % 3;
+                std::array<std::vector<uint8_t>, 3> got;
+                size_t total = 99;
+                const auto on_rx = [&](const uint8_t* e, size_t cnt) {
+                    const int src = e == next.direct_wire_recv_ptr() ? nx : pv;
+                    CHECK(cnt > 0 && cnt <= per_round, "part of %zu entries", cnt);
+                    got[size_t(src)].insert(got[size_t(src)].end(), e, e + cnt * kEntry);
+                    return true;
+                };
+                const size_t want_n = n[size_t(nx)][size_t(r)], want_p = n[size_t(pv)][size_t(r)];
+                const uint32_t seq0 = seq;
+                const Ring3Entries a{tx[size_t(nx)].data(), n[size_t(r)][size_t(nx)]}, b{tx[size_t(pv)].data(), n[size_t(r)][size_t(pv)]};
+                const size_t max_rx = std::max(want_n, want_p); // the exact limit must pass
+                const bool ok = c % 2 ? ring3_host_exchange_entries(next, prev, a, b, kEntry, max_rx, max_chunk, seq, halves, on_rx, &total)
+                                      : ring3_host_exchange_entries(next, prev, a, b, kEntry, max_rx, max_chunk, seq, serial, on_rx, &total);
+                CHECK(ok, "case %zu rank %d", c, r);
+                CHECK(total == want_n + want_p, "case %zu rank %d got %zu entries", c, r, total);
+                for (int s : {nx, pv}) {
+                    CHECK(got[size_t(s)].size() == n[size_t(s)][size_t(r)] * kEntry, "case %zu rank %d from %d", c, r, s);
+                    for (size_t i = 0; i < got[size_t(s)].size(); ++i) {
+                        CHECK(got[size_t(s)][i] == byte_value(40 + c, s, r, i), "case %zu rank %d from %d at %zu", c, r, s, i);
+                    }
+                }
+                size_t longest = 0;
+                for (const auto& row : n) longest = std::max(longest, *std::max_element(row.begin(), row.end()));
+                CHECK(seq - seq0 == 1 + (longest + per_round - 1) / per_round, "case %zu rank %d used %u rounds", c, r, seq - seq0);
+            }
+        }
+        end_seq[size_t(r)] = seq;
+        const auto ignore = [](const uint8_t*, size_t) { return true; };
+        CHECK(!ring3_host_exchange_entries(next, prev, {}, {}, kEntry, 0, kEntry - 1, seq, serial, ignore), "no room for an entry");
+    });
+    CHECK(end_seq[0] == end_seq[1] && end_seq[1] == end_seq[2], "sequence numbers differ");
+
+    // A peer that announces one entry too many, a receiver that refuses its rows and a dead peer all fail the call.
+    for (int mode = 0; mode < 3; ++mode) {
+        InProcessDirect4Fabric f2;
+        std::atomic<int> failed{0}, seen{0};
+        on_ranks([&](int r) {
+            if (mode == 2 && r == 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                f2.abort_all();
+                return;
+            }
+            Link next(df, f2, r, (r + 1) % 3, kCap), prev(df, f2, r, (r + 2) % 3, kCap);
+            const std::vector<uint8_t> tx(5 * kEntry, 7);
+            uint32_t seq = 9700;
+            const auto on_rx = [&](const uint8_t*, size_t) { ++seen; return mode != 1; };
+            const bool ok = ring3_host_exchange_entries(next, prev, {tx.data(), 5}, {tx.data(), 5}, kEntry,
+                                                        mode == 0 ? 4 : 5, kCap, seq, serial, on_rx);
+            failed += !ok;
+        });
+        CHECK(failed == (mode == 2 ? 2 : 3), "mode %d: %d ranks failed", mode, failed.load());
+        CHECK(mode == 1 || seen == 0, "mode %d: rows were delivered", mode);
+    }
+    std::printf("[PASS] test_engram_sparse_exchange\n");
+}
+
 // Sequence-parallel collectives over the host links. `Mem` queues its copies until sync(), as the GPU
 // stream does: a missing sync() shows up as wrong data.
 struct QueuedMem {
@@ -835,6 +928,7 @@ int main() {
     test_switched_cabling();
     test_mesh_collectives();
     test_engram_gather();
+    test_engram_sparse_exchange();
     test_sp_collectives();
     test_fail_closed();
     std::printf("[ALL PASS] test_ring3_host\n");

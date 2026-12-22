@@ -43,7 +43,7 @@ ALLOWED = (
     (r"24_engram_kv_write\.cuh", r"(any_plan\.)?(pairs_stride|q_bytes)", SP),
     (r"29_decode_forward\.cuh", r"new_stride|stride", SP),
     (r"35b_l20_ckpt\.cuh", r"l20::kWindowBytes|qb|cfg_\.max_batch_tokens/", SP),
-    (r"07_engram_store\.cuh", r"m_sp_stride|ma_sp|mb_sp_stride|cur_M", SP),
+    (r"07_engram_store\.cuh", r"est_k/", "how many entries to pre-touch for one peer; the vectors grow when more are needed"),
     (r"06_cluster_mesh\.cuh", r"quarter_bytes", SP),
     (r"06_cluster_mesh\.cuh", r"bytes_per_rank", "host all-gather: every rank sends the same number of bytes"),
     (r"06_cluster_mesh\.cuh", r"total_elems/", "reduce-scatter of padded rows: equal parts"),
