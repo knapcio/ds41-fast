@@ -356,7 +356,7 @@ class LauncherTests(unittest.TestCase):
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
                 self.assertEqual(f"{older} ({lib})" in self.stderr, old, self.stderr)
         for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M",
-                     "DS41_PREFIX_MICRO_CONT"):
+                     "DS41_PREFIX_MICRO_CONT", "DS41_CSA2_SHARED_BIGM"):
             with self.subTest(flag=flag):
                 self.invoke(config=f"DS41_ENV=({flag}=0)\n")
                 self.assertIn(f"{disabled} ({flag}=0)", self.stderr)
@@ -364,7 +364,7 @@ class LauncherTests(unittest.TestCase):
         self.invoke(config=f"DS41_ENV=({legacy})\n")
         self.assertIn(f"{disabled} ({legacy})", self.stderr)
         for env in ("DS41_C64_K0_MIN_SLOTS=0 DS41_PREFIX_CLASS_MIN_M=7168 DS41_PREFIX_MICRO_CONT=1",
-                    "DS41_CSA2_SHARED_BIGM=0", "DS41_CSA2_SHARED_BIGM=1"):
+                    "DS41_CSA2_SHARED_BIGM=1"):
             with self.subTest(env=env):
                 self.invoke(config=f"DS41_ENV=({env})\n")
                 self.assertNotIn(disabled, self.stderr)

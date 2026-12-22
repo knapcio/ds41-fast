@@ -5552,13 +5552,24 @@ __device__ __forceinline__ int lctx_scale_word_max(uint32_t word) {
 
 // One CTA per row. The pivot workspace is idle until the radix filter.
 // A rank-local seed is sufficient even when TP4 partitions the scan.
+// With `groups`, a row that is not pruned has no seed scores and needs no cutoff.
 template<int TOP_K>
 static __global__ void lctx_decode_cutoffs_kernel(
     const uint32_t* hist, const PackedIndexQuery* iq, const float* iw,
     const int32_t* positions, int ratio, int key_base,
-    int rank_len, int32_t* cutoffs
+    int rank_len, int32_t* cutoffs, const ds41::runtime::LctxQueryGroups* groups
 ) {
     const int m = blockIdx.x, tid = threadIdx.x;
+    if (groups) {
+        // One thread per group looks for row m.
+        static_assert(ds41::runtime::LctxQueryGroups::max_rows <= 256);
+        bool unpruned = false;
+        if (tid < groups->count) {
+            const int first = groups->first[tid], end = groups->first[tid + 1];
+            unpruned = first <= m && m < end && !ds41::runtime::lctx_group_prunes(end - first);
+        }
+        if (__syncthreads_or(unpruned)) return;
+    }
     if (rank_len <= kDecodeSeedKeys || (positions[m] + 1) / ratio - key_base <= kDecodeSeedKeys) {
         if (tid == 0) cutoffs[m] = 0;
         return;
@@ -5905,7 +5916,8 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
 }
 
 // The groups are read at replay (see LctxGroupGrid), and every group runs the variant of its own
-// width: a single row gets all eight warps, also next to a group of eight.
+// width: a single row gets all eight warps, also next to a group of eight. A group that is not worth
+// pruning skips the seed pass, and the screened pass scores all of its pages without screening.
 template <int TOP_K, bool SCREEN>
 __global__ __launch_bounds__(256, 2)
 void lctx_csa2_indexer_grouped_radix_score_kernel(
@@ -5933,8 +5945,12 @@ void lctx_csa2_indexer_grouped_radix_score_kernel(
     if (group >= count) return;
     const int m0 = groups->first[group];
     const int row_end = groups->first[group + 1];
+    const bool prunes = ds41::runtime::lctx_group_prunes(row_end - m0);
+    if (seed_only && !prunes) return;
     auto score = [&](auto width) {
-        lctx_mq_radix_score_rows<decltype(width)::value, TOP_K, false, SCREEN>(
+        constexpr int Q_GRP = decltype(width)::value;
+        // All groups of one width decide alike.
+        lctx_mq_radix_score_rows<Q_GRP, TOP_K, false, SCREEN && ds41::runtime::lctx_group_prunes(Q_GRP)>(
             iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
             d_ord_scores, d_hist0, out_topk, out_topk_n, cand_count,
             m0, row_end, layer_id, src_idx, ratio, max_pages_per_slot, block % splits, splits, score_stride,
@@ -6326,7 +6342,8 @@ inline void launch_decode_indexer_mxf4_radix(
             if (certify) {
                 lctx_decode_cutoffs_kernel<TOP_K><<<M, 256, 0, stream>>>(
                     ws.d_hist0, iq_packed, iw, positions, ratio,
-                    rank_pg0 * 64, dyn_graph_tp1 ? score_stride : rank_len, ws.d_piv_idx);
+                    rank_pg0 * 64, dyn_graph_tp1 ? score_stride : rank_len, ws.d_piv_idx,
+                    tp_world == 1 ? groups : nullptr);
                 score(std::true_type{});
             }
         };

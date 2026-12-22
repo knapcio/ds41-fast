@@ -155,7 +155,7 @@ struct ExecCapabilities {
     bool    enc_cqsp64                 = true;
     bool    longctx_opt                = true;
     bool    longctx_shared_idx         = true;
-    bool    csa2_shared_bigm           = false;
+    bool    csa2_shared_bigm           = true;
     bool    ced_w2_stream_p18b         = true;
     bool    decode_moe_opt             = true;
     bool    tc_decode_gemv             = true;

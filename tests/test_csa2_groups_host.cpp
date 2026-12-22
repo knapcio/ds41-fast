@@ -14,6 +14,7 @@
 #include <random>
 #include <set>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace ds41::runtime;
@@ -61,7 +62,12 @@ void test_gate() {
     static_assert(csa2_cert_layer(2) && csa2_cert_layer(8) && csa2_cert_layer(14));
     static_assert(!csa2_cert_layer(20) && !csa2_cert_layer(24));
     unsetenv("DS41_CSA2_SHARED_BIGM");
-    REQUIRE(!csa2_shared_bigm_enabled());
+    REQUIRE(csa2_shared_bigm_enabled());
+    for (const char* v : {"0", "1", "", "00", "x"}) {
+        setenv("DS41_CSA2_SHARED_BIGM", v, 1);
+        REQUIRE(csa2_shared_bigm_enabled() == (std::strcmp(v, "0") != 0));
+    }
+    unsetenv("DS41_CSA2_SHARED_BIGM");
     // Every reachable tile fits the table: the workspace holds 16 or 32 rows, or the whole batch.
     for (int m = 1; m <= kDecodeGraphMaxM; ++m)
         for (int cap : {16, 32}) REQUIRE(lctx_group_tiles(m, std::min(m, cap)) <= kLctxMaxTiles);
@@ -168,15 +174,22 @@ void test_grid() {
     REQUIRE(kSeedGrid.blocks(32) == 256 && kSeedGrid.splits(32) == 8);
     for (int rows = 1; rows <= 8; ++rows)
         REQUIRE(lctx_group_width(rows) >= rows && (rows == 1 || lctx_group_width(rows) < 2 * rows));
+    // Only rows without neighbours are not pruned. The kernel picks its variant by width.
+    for (int rows = 1; rows <= LctxQueryGroups::max_width; ++rows)
+        REQUIRE(lctx_group_prunes(rows) == (rows > 1) &&
+                lctx_group_prunes(rows) == lctx_group_prunes(lctx_group_width(rows)));
 }
 
 // The page ranges of lctx_mq_radix_score_rows. Each row scores each of its pages exactly once, for
-// every number of groups: seed pages first, then the rest, or everything in one pass.
+// every number of groups: seed pages first, then the rest, or everything in one pass. In a certified
+// launch, a group that is not pruned (every third one here, or all) leaves everything to the last pass.
 void test_pages() {
-    auto visit = [](const LctxGroupGrid& grid, int rows, int groups, int begin, int end, std::vector<int>& seen, int pages) {
+    auto visit = [](const LctxGroupGrid& grid, int rows, int groups, auto range, std::vector<int>& seen, int pages) {
         for (int b = 0; b < grid.blocks(rows); ++b) {
             const int splits = grid.splits(groups), group = b / splits, split = b % splits;
-            if (group >= groups || end <= begin) continue;
+            if (group >= groups) continue;
+            const auto [begin, end] = range(group);
+            if (end <= begin) continue;
             const int per_split = (end - begin + splits - 1) / splits;
             REQUIRE(per_split * 64 <= 65535); // 16-bit histogram bins
             const int lo = begin + split * per_split, hi = std::min(end, lo + per_split);
@@ -188,12 +201,19 @@ void test_pages() {
         for (int groups : {1, 2, 3, 4, 7, 8, 9, 16, 31, 32}) {
             for (int pages : {9, 31, 32, 33, 97, 800, 1600, capacity}) {
                 const int seed_end = std::min(pages, kSeedPages);
-                std::vector<int> cert(static_cast<size_t>(groups) * pages), full = cert;
-                visit(kSeedGrid, 32, groups, 0, seed_end, cert, pages);
-                visit(scan, 32, groups, seed_end, pages, cert, pages);
-                visit(scan, 32, groups, 0, pages, full, pages);
-                REQUIRE(std::all_of(cert.begin(), cert.end(), [](int n) { return n == 1; }));
-                REQUIRE(cert == full);
+                const std::vector<int> once(static_cast<size_t>(groups) * pages, 1);
+                std::vector<int> full(once.size());
+                visit(scan, 32, groups, [&](int) { return std::pair(0, pages); }, full, pages);
+                REQUIRE(full == once);
+                for (int every : {0, 1, 3}) {
+                    auto prunes = [&](int g) { return lctx_group_prunes(every != 0 && g % every == 0 ? 1 : 2); };
+                    std::vector<int> cert(once.size());
+                    visit(kSeedGrid, 32, groups, [&](int g) { return std::pair(0, prunes(g) ? seed_end : 0); }, cert, pages);
+                    for (int g = 0; g < groups; ++g)
+                        REQUIRE(cert[static_cast<size_t>(g) * pages] == (prunes(g) ? 1 : 0));
+                    visit(scan, 32, groups, [&](int g) { return std::pair(prunes(g) ? seed_end : 0, pages); }, cert, pages);
+                    REQUIRE(cert == once);
+                }
             }
         }
     }

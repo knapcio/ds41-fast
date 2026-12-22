@@ -268,11 +268,17 @@ struct Fixture {
                             assert(std::equal(ref_cand.data() + off, ref_cand.data() + off + cand_sizes[i], cand_ids + off));
                         }
                         if (i < last || len <= kIndexTopK) continue;
-                        // Only certified layers may skip a page. A skipped key holds ordinal zero.
+                        // Only rows with neighbours of their slot, on certified layers, may skip a
+                        // page. A skipped key holds ordinal zero.
+                        const LctxQueryGroups& tile = groups[last / cap];
+                        int g = 0;
+                        while (tile.first[g + 1] <= i - last) ++g;
+                        const bool prunes = layer != kCandidateSourceLayer &&
+                            ds41::runtime::lctx_group_prunes(tile.first[g + 1] - tile.first[g]);
                         const uint32_t* sc = wide.d_ord_scores + size_t(i - last) * kMaxCtx;
                         const auto& want = scores[i - last];
                         for (int k = 0; k < len; ++k)
-                            assert(sc[k] == want[k] || (layer != kCandidateSourceLayer && k >= kDecodeSeedKeys && sc[k] == 0u));
+                            assert(sc[k] == want[k] || (prunes && k >= kDecodeSeedKeys && sc[k] == 0u));
                     }
                 }
                 CUDA(cudaGraphExecDestroy(exec));

@@ -133,12 +133,13 @@ inline void for_each_lctx_launch(const int32_t* slots, int M, int capacity, Laun
     });
 }
 
-// DS41_CSA2_SHARED_BIGM (default 0): decode steps of 9 to 192 rows read each index page once per
-// group of rows of one slot, not once per row. The groups are a device input (LctxQueryGroups), so
-// one captured graph per row count serves every split of the rows between streams.
+// DS41_CSA2_SHARED_BIGM (default 1, 0 disables): decode steps of 9 to 192 rows read each index page
+// once per group of rows of one slot, not once per row. The groups are a device input
+// (LctxQueryGroups), so one captured graph per row count serves every split of the rows between
+// streams.
 inline bool csa2_shared_bigm_enabled() noexcept {
     const char* v = std::getenv("DS41_CSA2_SHARED_BIGM");
-    return v && v[0] == '1' && v[1] == '\0';
+    return !(v && v[0] == '0' && v[1] == '\0');
 }
 
 inline constexpr bool csa2_shared_decode(bool enabled, bool prefill, int rows) noexcept {
@@ -198,6 +199,14 @@ inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
 // Queries per CTA of the score kernel variant that fits a group.
 DS41_GRAPH_HD inline constexpr int lctx_group_width(int rows) noexcept {
     return rows <= 2 ? rows : rows <= 4 ? 4 : 8;
+}
+
+// Pruning costs a seed pass, a cutoff per row and a check of the scales before every page read. That
+// pays off when a page read serves several rows. A row without neighbours of its slot takes the scan
+// of the ungrouped launch instead: all pages in the last pass, nothing in the seed and cutoff passes.
+// Both ways give the same top keys, so the choice can follow the groups of the replayed step.
+DS41_GRAPH_HD inline constexpr bool lctx_group_prunes(int rows) noexcept {
+    return rows > 1;
 }
 
 // Block grid of a grouped launch. A captured grid cannot follow the number of groups. A grid of one
