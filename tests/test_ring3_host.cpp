@@ -347,10 +347,20 @@ void test_third_partition() {
     for (size_t n = 1; n < 20000; n = n < 70 ? n + 1 : n * 3 / 2 + 1) {
         const RingQuarterPartition p = ring_make_partition(n, 3);
         CHECK(p.q_off[0] == 0 && p.q_off[1] == p.q_len[0] && p.q_off[2] == p.q_len[0] + p.q_len[1], "gap n %zu", n);
-        CHECK(p.q_off[2] + p.q_len[2] == n && p.q_off[1] % 4 == 0 && p.q_off[2] % 4 == 0, "tiling n %zu", n);
-        CHECK(p.q_len[2] >= p.q_len[0] && p.q_len[2] - p.q_len[0] < 12, "balance n %zu", n);
+        CHECK(p.q_off[2] + p.q_len[2] == n && p.q_off[1] % 64 == 0 && p.q_off[2] % 64 == 0, "tiling n %zu", n);
+        CHECK(p.q_len[2] >= p.q_len[0] && p.q_len[2] - p.q_len[0] < 192, "balance n %zu", n);
         const RingQuarterPartition a = ring_make_partition(n, 4), b = ring_make_quarter_partition(n);
         CHECK(std::memcmp(&a, &b, sizeof(a)) == 0, "four parts must match the device partition, n %zu", n);
+    }
+    // M hidden rows: every part, and each rail's half of it, is a whole number of cache lines. Rounding
+    // to 4 elements put the second part of M = 2 at 3412, which traps a 16-byte load of BF16 values.
+    CHECK(ring_make_partition(2 * 5120, 3).q_off[1] == 3392, "M = 2");
+    for (size_t m = 1; m <= 1024; ++m) {
+        const RingQuarterPartition p = ring_make_partition(m * 5120, 3);
+        for (int q = 0; q < 3; ++q) {
+            CHECK(p.q_len[q] > 0 && p.q_len[q] / 2 * sizeof(uint16_t) % 64 == 0 && p.q_off[q] * sizeof(uint16_t) % 128 == 0,
+                  "M %zu part %d: offset %zu length %zu", m, q, p.q_off[q], p.q_len[q]);
+        }
     }
     std::printf("[PASS] test_third_partition\n");
 }
@@ -408,8 +418,8 @@ void test_all_ops(bool direct) {
     for (uint64_t start : starts) { // the second start wraps the 64-bit sequence
         Cluster3 c(direct, 1u << 21, 1u << 20, 1u << 19, start);
         uint64_t seed = 1;
-        for (size_t n : {size_t(1), size_t(2), size_t(5), size_t(11), size_t(12), size_t(255), size_t(5120),
-                         size_t(6 * 5120), size_t(16 * 5120 + 3), size_t(48 * 5120)}) {
+        for (size_t n : {size_t(1), size_t(2), size_t(5), size_t(11), size_t(12), size_t(191), size_t(192), size_t(255), size_t(5120),
+                         size_t(2 * 5120), size_t(5 * 5120), size_t(6 * 5120), size_t(16 * 5120 + 3), size_t(48 * 5120)}) {
             check_allreduce_f32(c, n, seed++);
             check_allreduce_bf16(c, n, seed++);
             check_rsag(c, n, seed++);

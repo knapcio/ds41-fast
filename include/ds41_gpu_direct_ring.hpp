@@ -651,10 +651,17 @@ DS41_RING_HD inline RingQuarterPartition ring_make_quarter_partition(size_t num_
     return p;
 }
 
-// The same rule for any supported world: parts are multiples of 4 elements, the last takes the rest.
-// `q_len[world - 1]` is therefore the longest part.
+// Parts of a three-rank vector start on multiples of 64 elements: a whole number of cache lines in
+// BF16 and FP32, and half a part (one rail) is one too. A third of M * 5120 rounded down to 4 is only
+// 4 mod 8 for M = 2, 5, 8, ..., where a kernel that loads 8 BF16 values at once would trap. Quarters
+// of M * 5120 are multiples of 1280, so four ranks keep the original rule and wire layout.
+inline constexpr size_t kRingThirdAlignElems = 64u;
+
+// The partition for any supported world. Every part but the last is rounded down, the last takes the
+// rest, so `q_len[world - 1]` is the longest. Three ranks: fewer than 192 elements all go to rank 2.
 inline RingQuarterPartition ring_make_partition(size_t num_elems, int world) noexcept {
-    const size_t base = (num_elems / static_cast<size_t>(world)) & ~static_cast<size_t>(3u);
+    const size_t align = world == 3 ? kRingThirdAlignElems : 4u;
+    const size_t base = (num_elems / static_cast<size_t>(world)) & ~(align - 1u);
     RingQuarterPartition p{};
     for (int q = 0; q < world; ++q) {
         p.q_off[q] = static_cast<size_t>(q) * base;

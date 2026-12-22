@@ -2008,9 +2008,10 @@ bool GpuDirectRingProxy::receive_and_reduce_rsag(
     const uint32_t peers = static_cast<uint32_t>(cfg_.world_size) - 1u;
     const size_t count = part.q_len[cfg_.rank];
     const bool dual = use_dual_rail(count * sizeof(float), slot.flags);
-    // Each sender splits this owner's quarter at the same byte offset.
-    // Decode rows give two whole, cache-line-aligned ranges of 640*M floats.
-    // Keep uneven quarters and helper-pool jobs as a single reduction.
+    // Each sender splits this owner's part at the same byte offset. Decode
+    // rows give two whole, cache-line-aligned ranges: 640*M floats each for
+    // four ranks, a multiple of 32 for three (kRingThirdAlignElems).
+    // Keep uneven parts and helper-pool jobs as a single reduction.
     const bool can_split = dual && slot.elem_count <= 16u * kRingWormholeHiddenSize &&
         slot.elem_count % kRingWormholeHiddenSize == 0 && (!rsag_pool_ || count < rsag_min_elems_);
     const float* src[4]{};
