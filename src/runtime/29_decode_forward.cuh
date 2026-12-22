@@ -412,13 +412,13 @@ bool Ds41Tp4Runtime::forward_tokens(
     staged_grammar_rows_ = 0;
     staged_grammar_words_ = 0u;
     // DS41_PREFIX_MICRO_CONT one-shot, consumed here for the same reason.
-    const bool force_prefill_class = pending_force_prefill_class_;
+    const bool micro_forced_class = pending_force_prefill_class_;
     pending_force_prefill_class_ = false;
     struct ForcePrefillClassScope {
         bool& active;
         ~ForcePrefillClassScope() noexcept { active = false; }
     } force_prefill_class_scope{force_prefill_class_active_};
-    force_prefill_class_active_ = force_prefill_class;
+    force_prefill_class_active_ = micro_forced_class;
     if (!initialized_) {
         if (err_out) *err_out = "Ds41Tp4Runtime not initialized";
         return false;
@@ -590,7 +590,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             contiguous_single_slot = false;
         }
     }
-    if (force_prefill_class &&
+    if (micro_forced_class &&
         !(ds41::prefix_resume::force_prefill_rows_ok(M, positions[0], prompt_total_len) &&
           (M == 1 || contiguous_single_slot) && !d_init_streams4 && !vis_chunk_active_ &&
           (!do_head || M == 1 || last_only_head) && micro_cont_runtime_ready())) {
@@ -599,6 +599,21 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
     const bool is_prefill_for_win =
         (prompt_total_len > 0u) || last_only_head || slice_tails_head || (M > kDecodeGraphMaxM);
+    // One kernel class for BINV=1 prefill, so a short prompt gets the same bits alone and in a batch:
+    //   - up to 1,024 rows run the prefill kernels at every row count (`force_prefill_class`), for one
+    //     slot or many. Decode-style kernels would switch with the row count of the batch;
+    //   - 1,025 rows and more run the same kernels sharded over the ranks (SP);
+    //   - up to 2,048 rows, the largest batch of short prompts, KV is written in the sharded chunk's
+    //     bytes and no projection reaches cuBLASLt.
+    // Every input is in the forward command, so all ranks decide alike. Decode never qualifies: it has
+    // no prompt length, no single-row or slice-tail head and at most kDecodeGraphMaxM rows. Vision
+    // chunks and handed-over layer states always belong to one slot and keep their path.
+    const bool binv_prefill = is_prefill_for_win && env_batch_invariant_exact() > 0;
+    const bool binv_batch_sized = binv_prefill && M <= ds41::kPrefillBatchMaxRows;
+    const bool class_chunk = binv_batch_sized && !d_init_streams4 && !vis_chunk_active_;
+    const bool force_prefill_class = micro_forced_class || (class_chunk && M <= 1024);
+    force_prefill_class_active_ = micro_forced_class || class_chunk;
+    PrefillCublasLtBlockGuard cublaslt_block_guard(binv_batch_sized);
     log_new_faults();
     ++fault_seq_;
     if (h_fault_sink_ != nullptr) {
@@ -775,7 +790,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     tetris_last_m_ = 0;
     tetris_last_tap_mask_ = 0u;
     const uint8_t tetris_step_tap_mask =
-        (moe_tetris_capture_enabled_ && M >= 1 && M <= ds41::moe_tetris::kMaxTetrisM &&
+        (moe_tetris_capture_enabled_ && !force_prefill_class && M >= 1 && M <= ds41::moe_tetris::kMaxTetrisM &&
          weights_->rank() == 0 && d_tetris_eids_ != nullptr && h_tetris_eids_ != nullptr)
             ? ds41::moe_tetris::compute_tap_mask(cfg_.start_layer, cfg_.end_layer)
             : 0u;
@@ -1720,9 +1735,9 @@ bool Ds41Tp4Runtime::forward_tokens(
         // last_only_head needs M > 1; the head row of a forced one-row chunk is the last row too.
         (!do_head || last_only_head || (force_prefill_class && M == 1)) &&
         (positions[M - 1] < static_cast<int32_t>(prompt_total_len));
-    // Pass 14D (live task-5588 fix): Under BINV=1, M=1..1024 shares one 0-ULP batch-invariant kernel regime
-    // (fixed_splits=3 on global FlashAttention + ascending-K MMA). Only force prefill kernels when M > 1024
-    // (under BINV=1) or M > 128 (under BINV=0), matching lctx_flash_binv's exact boundary!
+    // The prefill class forces the prefill kernels at every row count. Without it (vision chunks and
+    // scoring tails under BINV=1, everything under BINV=0) they start above 1,024 rows (BINV=1, the
+    // bound of lctx_flash_binv) or 128 rows (BINV=0).
     const int ced_prefill_floor = (env_batch_invariant_exact() > 0) ? 1024 : 128;
     const bool ced_force_prefill = ced_active && ced_exact_trim && (M > ced_prefill_floor || force_prefill_class);
 
@@ -1732,9 +1747,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (!e || e[0] == '\0') return true;
         return std::atoi(e) != 0;
     }();
-    // Pass 15Q: Under BINV=1, keep M=1..1024 on the unified 0-ULP non-SP regime so solo (M=60)
-    // and concurrent batched prefill (M=420) never diverge across SP vs non-SP (8/8 determinism!),
-    // with zero impact on M>=4K prefill throughput!
+    // Under BINV=1, SP starts at 1,025 rows. Smaller chunks run the same prefill kernels on every
+    // rank (force_prefill_class), so one prompt (M=60) and a batch (M=420 or M=1,800) get equal bits.
     const int sp_min_m = (env_batch_invariant_exact() > 0)
         ? std::max(1025, env_sp_min_m())
         : env_sp_min_m();
@@ -3308,9 +3322,9 @@ bool Ds41Tp4Runtime::forward_tokens(
             (L + 1 < cfg_.end_layer && glp_hc_fold_layer_active(L)) ||
             // Ping-pong prefill ends after layer 19 and computes the input of layer 20 with
             // unfused BF16 h4_a. The fused layer 19 -> 20 kernel rounds a few elements differently,
-            // so CED chunks and single-slot scoring forwards must not fuse layer 19 -> 20 either.
-            // A forced micro-continuation repeats those chunks without SP: same rule.
-            ((ced_active || scoring_forward) && (sp_active || force_prefill_class) && L == 19);
+            // so no prefill chunk fuses layer 19 -> 20: not a CED chunk, a scoring forward, a batch of
+            // short prompts, or a chunk of the prefill class without SP.
+            ((sp_active || force_prefill_class) && L == 19);
         if (ced_active && ced_exact_trim) {
             if (cur_M_q == 0) {
                 suppress_next_fusion = true;
@@ -3775,7 +3789,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
 
         if (!rejoin_aux_stream_checked(err_out, "forward_tokens head aux join")) return false;
-        const bool tetris_eager_decode_ok = (!sp_active && !ced_force_prefill && !ced_active);
+        const bool tetris_eager_decode_ok =
+            (!sp_active && !ced_force_prefill && !ced_active && !force_prefill_class);
         if (skip_target_sample_eager) {
             if (!sync_forward(tetris_eager_decode_ok, "sync forward_tokens")) {
                 return false;
@@ -3899,7 +3914,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
 
     if (!rejoin_aux_stream_checked(err_out, "forward_tokens no-head aux join")) return false;
-    if (!sync_forward(!sp_active && !ced_force_prefill && !ced_active, "sync forward_tokens", false)) {
+    if (!sync_forward(!sp_active && !ced_force_prefill && !ced_active && !force_prefill_class,
+                      "sync forward_tokens", false)) {
         return false;
     }
     if (comm_.check_fault && !comm_.check_fault()) {

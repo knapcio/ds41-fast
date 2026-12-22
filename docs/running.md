@@ -291,7 +291,7 @@ A cached prefix is reused only where every recomputed row runs in the same kerne
 - **A continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
 - **Anything else**, for example a follow-up turn of at most 1,024 new tokens, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
 
-Until v0.7.8, a continuation of at most 1,024 rows ran the small-batch kernels and could differ from a cold prefill.
+Until v0.7.8, a continuation of at most 1,024 rows ran the small-batch kernels and could differ from a cold prefill. Since v0.12.0 text chunks of up to 1,024 rows run the prefill kernels. The rule stays as it is until short continuations are qualified on four nodes (`DS41_PREFIX_MICRO_CONT`).
 
 The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`, and with images `image_mismatch`, `vision_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. For a conversation that grows in short turns this costs about 0.3–0.6 s more time to first token per turn at 30–100K context than the old checkpoint continuation.
 
@@ -299,7 +299,8 @@ Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continua
 
 | Chunk rows | What changes |
 | ---: | :--- |
-| 1,025 | Sequence-parallel prefill instead of the small-batch kernels (outputs differ) |
+| 1,025 | Sequence-parallel prefill. Smaller text chunks run the same kernels on every rank; before v0.12.0 they ran the small-batch kernels and outputs differed |
+| 2,049 | `cuBLASLt` may run the shared-expert projection (`DS41_PREFILL_CUBLASLT`) |
 | 4,096 | W1/W3 MoE GEMM (P24D/P43A), packed MoE AllGather, FFN norm fused into the router (P43B) |
 | 4,609 | W2 band count; end of the compact queues |
 | 7,168 | Ping-pong Mode 1 |

@@ -1637,6 +1637,8 @@ public:
     // DS41_PREFIX_MICRO_CONT: run the next forward_tokens() (one slot, <= 1024 contiguous prompt
     // rows) with the prefill kernels of a cold chunk of > 1024 rows on every layer. One-shot, set on
     // every rank (kFwdFlagForcePrefillClass). forward_tokens fails if the chunk does not qualify.
+    // Under BINV=1 forward_tokens picks the same kernels for every text prefill chunk of <= 1024 rows by
+    // itself; this flag asks for them explicitly and adds the check.
     void set_next_force_prefill_class(bool on) noexcept { pending_force_prefill_class_ = on; }
     // Can a forced small chunk repeat the kernels of a large one in this configuration?
     bool micro_cont_runtime_ready() const noexcept;
@@ -3983,7 +3985,9 @@ private:
     ds41::vision::VisionInjectDesc pending_vision_inject_{};
     bool                           pending_vision_class_ = false;
     bool                           pending_force_prefill_class_ = false; // one-shot for the next forward
-    bool                           force_prefill_class_active_  = false; // true inside such a forward
+    // True inside such a forward and inside a BINV=1 prefill chunk of up to 2,048 rows
+    // (forward_tokens: `class_chunk`).
+    bool                           force_prefill_class_active_  = false;
     uint32_t* d_vis_chunk_rows_ = nullptr;
     uint32_t* d_vis_embed_idx_  = nullptr;
     uint8_t*  d_vis_row_mask_   = nullptr;

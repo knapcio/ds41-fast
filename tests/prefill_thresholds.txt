@@ -152,10 +152,12 @@
 2 28b_prefill_paired_32k.cuh: mb.m_sp >= 129
 1 28b_prefill_paired_32k.cuh: mb.m_sp >= 16
 1 29_decode_forward.cuh: M < env_sp_min_m()
+1 29_decode_forward.cuh: M <= 1024
 4 29_decode_forward.cuh: M <= 128
 1 29_decode_forward.cuh: M <= 4608
 1 29_decode_forward.cuh: M <= 8192
 1 29_decode_forward.cuh: M <= cert_int8_max_m_
+1 29_decode_forward.cuh: M <= ds41::kPrefillBatchMaxRows
 1 29_decode_forward.cuh: M <= ds41::moe_tetris::kMaxTetrisM
 3 29_decode_forward.cuh: M <= ds41::pb_cert::kMaxSupportedM
 6 29_decode_forward.cuh: M <= kDecodeGraphMaxM

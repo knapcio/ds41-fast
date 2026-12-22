@@ -27,10 +27,20 @@ namespace {
 void test_batch_invariant_boundaries() {
     const std::vector<ds41::PrefillSlicePlan> plan{{1,512,true}, {2,512,true}, {3,1,true}};
     auto groups = ds41::group_prefill_slices(plan, 4096, true, 2048, 512, nullptr, true);
-    CHECK(groups.size() == 2 && groups[0].total_tokens == 1024 &&
-          groups[1].total_tokens == 1, "BINV must split before 1025");
-    CHECK(ds41::group_prefill_slices(plan, 4096, true, 2048, 512, nullptr, false).size() == 1,
+    // BINV runs one kernel class up to kPrefillBatchMaxRows rows, so 1,025 is no boundary.
+    CHECK(groups.size() == 1 && groups[0].count == 3 && groups[0].total_tokens == 1025 && groups[0].is_batched,
+          "BINV must pack across 1,024 rows");
+    const std::vector<ds41::PrefillSlicePlan> full{
+        {1,512,true}, {2,512,true}, {3,512,true}, {4,512,true}, {5,1,true}};
+    for (int cap : {2048, 4096}) {
+        const auto g = ds41::group_prefill_slices(full, 4096, true, cap, 512, nullptr, true);
+        CHECK(g.size() == 2 && g[0].total_tokens == ds41::kPrefillBatchMaxRows && g[1].total_tokens == 1,
+              "BINV must split before 2,049 whatever the configured cap");
+    }
+    CHECK(ds41::group_prefill_slices(full, 4096, true, 4096, 512, nullptr, false).size() == 1,
           "relaxed packing preserves configured cap");
+    CHECK(ds41::group_prefill_slices(plan, 4096, true, 1024, 512, nullptr, true).size() == 2,
+          "a lower configured cap (DSpark tap rows) still holds under BINV");
     for (int rows = 128; rows <= 192; ++rows) {
         CHECK(!ds41::worker_is_prefill(0, false), "decode never depends on row count");
         CHECK(ds41::worker_is_prefill(rows, false), "explicit prompt");
@@ -53,14 +63,16 @@ void test_solo_slices_stay_single() {
     CHECK(g[2].start_idx == 3u && g[2].count == 2u && g[2].is_batched, "slices after it stay batched");
     const std::vector<uint8_t> none;
     CHECK(group_prefill_slices(plan, 4096, true, 1024, 512, &none).size() == 1u, "an empty list changes nothing");
-    // Together with the batch-invariant cap of 1,024 rows, whatever the configured cap.
+    // Together with the row cap: slices of 512 tokens around a solo slice.
     for (auto& s : plan) s.chunk_tokens = 512;
-    const auto capped = group_prefill_slices(plan, 4096, true, 2048, 512, &solo, true);
-    CHECK(capped.size() == 3u && capped[0].total_tokens == 1024 && capped[1].count == 1u && capped[2].total_tokens == 1024,
-          "solo slices and the 1,024-row cap hold together");
+    const auto split = group_prefill_slices(plan, 4096, true, 2048, 512, &solo, true);
+    CHECK(split.size() == 3u && split[0].total_tokens == 1024 && split[1].count == 1u && split[2].total_tokens == 1024,
+          "a solo slice splits full slices too");
     const std::vector<uint8_t> last = {0, 0, 0, 0, 1};
-    CHECK(group_prefill_slices(plan, 4096, true, 2048, 512, &last, true).size() == 3u, "2 + 2 + solo under the cap");
-    CHECK(group_prefill_slices(plan, 4096, true, 2048, 512, &last, false).size() == 2u, "4 + solo without it");
+    const auto four = group_prefill_slices(plan, 4096, true, 2048, 512, &last, true);
+    CHECK(four.size() == 2u && four[0].count == 4u && four[0].total_tokens == 2048 && !four[1].is_batched,
+          "4 + solo under the batch-invariant cap");
+    CHECK(group_prefill_slices(plan, 4096, true, 1024, 512, &last, true).size() == 3u, "2 + 2 + solo under 1,024 rows");
 }
 
 void test_c16_short_burst_packs_into_one_batch() {

@@ -253,7 +253,7 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
     const std::vector<ds41::PrefillSlicePlan>& pf_plan,
     int max_prefill_chunk,
     bool batch_prefill_enabled,
-    int max_batch_tokens = 2048,
+    int max_batch_tokens = kPrefillBatchMaxRows,
     int max_slice_tokens = 512,
     const std::vector<uint8_t>* solo = nullptr, // solo[i] != 0: slice i is never batched
     bool batch_invariant = true
@@ -263,8 +263,9 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
     const size_t n = pf_plan.size();
     if (n == 0u || max_prefill_chunk <= 0) return groups;
 
-    // A mixed group must use the same BINV kernel class as each solo slice.
-    if (batch_invariant) max_batch_tokens = std::min(max_batch_tokens, 1024);
+    // A mixed group must use the same BINV kernel class as each solo slice: the runtime runs that
+    // class on up to kPrefillBatchMaxRows rows, without SP up to 1,024 rows and with SP above.
+    if (batch_invariant) max_batch_tokens = std::min(max_batch_tokens, kPrefillBatchMaxRows);
     const int eff_batch_cap = std::min(max_prefill_chunk, std::max(1, max_batch_tokens));
     const int eff_slice_cap = std::min(eff_batch_cap, std::max(1, max_slice_tokens));
 

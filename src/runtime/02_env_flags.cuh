@@ -17,6 +17,22 @@ inline bool env_glp_fused_ag()  { return ds41::glp::glp_fused_switches_snapshot(
 inline thread_local int  g_tl_tc_decode_gemv_override = -1; // -1 = live env, 0/1 = frozen snapshot
 inline thread_local bool g_tl_batch_invariant_exact_active = false;
 inline thread_local int  g_tl_batch_invariant_exact_val = 1;
+
+// cuBLASLt picks its algorithm from (M, N, K), so the bits of a row depend on how many rows share the
+// call. Under BINV=1 a prefill chunk of up to kPrefillBatchMaxRows rows can be one prompt or a batch
+// of short ones, and both must give the same bits. Such a chunk keeps every projection on the in-tree
+// kernels; larger chunks always hold one prompt and keep DS41_PREFILL_CUBLASLT.
+inline thread_local bool g_tl_prefill_cublaslt_blocked = false;
+struct PrefillCublasLtBlockGuard {
+    bool prev;
+    explicit PrefillCublasLtBlockGuard(bool block) noexcept : prev(g_tl_prefill_cublaslt_blocked) {
+        g_tl_prefill_cublaslt_blocked = block;
+    }
+    ~PrefillCublasLtBlockGuard() noexcept { g_tl_prefill_cublaslt_blocked = prev; }
+    PrefillCublasLtBlockGuard(const PrefillCublasLtBlockGuard&) = delete;
+    PrefillCublasLtBlockGuard& operator=(const PrefillCublasLtBlockGuard&) = delete;
+};
+
 struct TcDecodeGemvScopeGuard {
     int  prev_tc = -1;
     bool prev_binv_active = false;
@@ -41,14 +57,18 @@ struct TcDecodeGemvSuspendGuard {
     int  prev_tc = -1;
     bool prev_binv_active = false;
     int  prev_binv_val = 1;
+    bool prev_cublaslt_blocked = false;
     TcDecodeGemvSuspendGuard() noexcept
         : prev_tc(g_tl_tc_decode_gemv_override),
           prev_binv_active(g_tl_batch_invariant_exact_active),
-          prev_binv_val(g_tl_batch_invariant_exact_val) {
+          prev_binv_val(g_tl_batch_invariant_exact_val),
+          prev_cublaslt_blocked(g_tl_prefill_cublaslt_blocked) {
         g_tl_tc_decode_gemv_override = -1;
         g_tl_batch_invariant_exact_active = false;
+        g_tl_prefill_cublaslt_blocked = false;
     }
     ~TcDecodeGemvSuspendGuard() noexcept {
+        g_tl_prefill_cublaslt_blocked = prev_cublaslt_blocked;
         g_tl_tc_decode_gemv_override = prev_tc;
         g_tl_batch_invariant_exact_active = prev_binv_active;
         g_tl_batch_invariant_exact_val = prev_binv_val;

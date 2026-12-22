@@ -27,6 +27,10 @@ inline constexpr int kQLoraRank              = 1280;
 inline constexpr int kOLoraRank              = 1024;
 inline constexpr int kOGroups                = 8;
 inline constexpr int kSwaWindow              = 128;
+// Most rows a batch of short prompts may hold. Under BINV=1 every text prefill chunk up to this size
+// runs one M-invariant kernel class (forward_tokens in src/runtime/29_decode_forward.cuh), so the
+// scheduler and the runtime must use the same number.
+inline constexpr int kPrefillBatchMaxRows    = 2048;
 inline constexpr float kSwiGluLimit          = 10.0f;
 inline constexpr float kRmsNormEps           = 1e-20f;
 

@@ -71,13 +71,16 @@ inline constexpr int32_t kTrapRows = 2560;
 // Exact minimum replay (no alignment): 5081. Conservative: 5100.
 inline constexpr int32_t kExactMinReplay = kEncoderCone + kCedExactTrapRows;            // 5081
 inline constexpr int32_t kMinReplay = kEncoderCone + kTrapRows;                         // 5100
-// Under BINV=1, M <= 1024 runs the small-M regime (29_decode_forward.cuh ced_prefill_floor).
+// Largest chunk that BINV=1 runs without SP. Since v0.12.0 a text chunk of this size runs the prefill
+// kernels at every row count (29_decode_forward.cuh, force_prefill_class); a vision chunk and a
+// prompt-logprob tail of <= 192 rows still run decode-style kernels. The gates below keep treating
+// all of them as a class of their own: a continuation across this bound is not yet qualified.
 inline constexpr int32_t kBinvSmallMaxM = 1024;
 
 // Prefill kernel-dispatch thresholds by chunk rows M (rank-consistent: from env + cluster
 // capabilities, reported by Ds41Tp4Runtime::prefix_resume_dispatch_thresholds()).
-//   - M <= kBinvSmallMaxM: BINV small-M regime (decode-style kernels, no SP, no forced CED
-//     prefill kernels) -- never mixed with the prefill regime.
+//   - M <= kBinvSmallMaxM: BINV small-M regime (no SP; see above) -- never mixed with the
+//     larger chunks.
 //   - M >= sp_min_m: sequence-parallel prefill (DS41_SP_MIN_M; under BINV at least 1025).
 //   - M >= pp_min_m: dual-microbatch ping-pong eligible (DS41_PREFILL_PINGPONG_MIN_M, 3584).
 // Level 2 only pairs chunks of the SAME class (see plan_cone / Provenance).
@@ -544,11 +547,13 @@ inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
 // ============================================================================
 // Checkpoint exactness gate.
 //
-// A checkpoint continuation prefills [hit, P) in its own chunks. Under BINV=1, a chunk of at most
-// 1,024 rows runs the small-M kernel set (no SP, no forced prefill kernels, M-dependent splits)
-// while a cold prefill computes the same rows inside a larger chunk: different bits (four nodes:
-// 20/24 small continuations diverged from DS41_PREFIX_PARK=0, every continuation > 1,024 rows
-// matched). The gate admits a checkpoint only where the level-2 resume rule holds:
+// A checkpoint continuation prefills [hit, P) in its own chunks. Until v0.12.0 a chunk of at most
+// 1,024 rows ran the small-M kernel set under BINV=1 (no SP, no forced prefill kernels, M-dependent
+// splits) while a cold prefill computed the same rows inside a larger chunk: different bits (four
+// nodes: 20/24 small continuations diverged from DS41_PREFIX_PARK=0, every continuation > 1,024 rows
+// matched). Text chunks now run the prefill kernels, but short continuations stay behind
+// DS41_PREFIX_MICRO_CONT until they are qualified on four nodes. The gate admits a checkpoint only
+// where the level-2 resume rule holds:
 //   - exact full-prompt hit (hit == P): only a prompt-end checkpoint (ckpt 0). A finish-end ckpt 1
 //     holds decode-written rows, which a cold prefill never produces.
 //   - continuation (hit < P):
@@ -623,10 +628,9 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
 //              NOT forced.
 //   hit >  B, F in the full-chunk class (th.kernel_min_m, i.e. DS41_PREFIX_CLASS_MIN_M, default
 //              1,025): FORCED.
-//   hit >  B, F below that class: refused. For F <= 1024 the cold chunk ran the small-M kernels
-//              with M = F, the continuation would run them with M < F, and the small-M path is not
-//              M-invariant: on one GB10, 616 + 270 rows gave other L38/L39 rings and logits than
-//              886 rows (17,000 -> 17,270).
+//   hit >  B, F below that class: refused. With the small-M kernels (before the prefill class, and
+//              still for vision chunks) M = F and M < F gave other bits: on one GB10, 616 + 270 rows
+//              gave other L38/L39 rings and logits than 886 rows (17,000 -> 17,270).
 // All rows below hit must be full-class rows. The class follows F, not the rows of the continuation:
 // 16,884 + 270 has F = 770 (refused), 20,480 + 270 has F = 4,366 (forced).
 inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,

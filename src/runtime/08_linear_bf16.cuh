@@ -665,7 +665,7 @@ cudaError_t launch_linear_dense(
             rt_linear_bf16_mma_large_kernel<OUT_BF16, EPILOGUE, 32, 32, 2, 4><<<grid, 256, 0, stream>>>(
                 d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale);
         } else {
-            if (M >= 129 && env_prefill_opt_enabled() && env_prefill_cublaslt_enabled() && EPILOGUE == 0 &&
+            if (M >= 129 && env_prefill_opt_enabled() && prefill_cublaslt_allowed() && EPILOGUE == 0 &&
                 (batch_inv == 0 || (batch_inv == 1 && M > 1024))) {
                 bool fatal = false;
                 const bool ok = env_prefill_superbatch()

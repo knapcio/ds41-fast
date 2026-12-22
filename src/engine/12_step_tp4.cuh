@@ -654,8 +654,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         engine->prefill_order);
     for (const auto& sl : pf_plan) engine->reqs.at(sl.request_id).prefill_wait_turns = 0;
     const int pf_batch_cap = engine->tp4_runtime.has_dspark()
-        ? std::min(2048, dspark_batch_tap_row_cap(engine))
-        : 2048;
+        ? std::min(ds41::kPrefillBatchMaxRows, dspark_batch_tap_row_cap(engine))
+        : ds41::kPrefillBatchMaxRows;
     bool any_vl_prefill = false;
     if (engine->vision_enabled) {
         for (const auto& sl : pf_plan) {

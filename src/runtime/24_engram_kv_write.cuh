@@ -84,7 +84,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
         ds41::engram_dedup_p24d::EngramDedupPlan dedup;
         if (plan.dedup_sources_owned() && d_engram_dedup_src_ != nullptr && d_engram_dedup_map_ != nullptr) {
             const bool preserve_binv_cublas =
-                (env_batch_invariant_exact() == 1) && env_prefill_cublaslt_enabled();
+                (env_batch_invariant_exact() == 1) && prefill_cublaslt_allowed();
             ds41::engram_dedup_p24d::build_exact_4gram_dedup_plan(
                 h_slot_ids, h_token_ids, h_positions, M,
                 m0 + plan.proj_row_off, plan.proj_m,
@@ -759,8 +759,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     //   - rt_prefill_csa2_write_compressed_pool_opt_kernel (M >= 129): nibble 8 becomes 0, and the
     //     index key is encoded a second time with a new scale. It also re-encodes the rows of the
     //     first page that earlier chunks wrote.
-    // A forced chunk (DS41_PREFIX_MICRO_CONT) stands for rows of a sharded cold chunk, so it must
-    // write the bytes of the first writer and leave the kept rows alone, at every M.
+    // Chunks of the prefill class (BINV=1 prefill of up to 2,048 rows, or DS41_PREFIX_MICRO_CONT) must
+    // write the bytes of the first writer and leave the kept rows alone, at every M: a batch of
+    // short prompts and a continuation equal the sharded chunk or the single prompt they stand for.
     const bool as_sharded_chunk = force_prefill_class_active_;
     bool comp_contig = (M >= 129) && !as_sharded_chunk && env_prefill_opt_enabled() &&
                        (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
