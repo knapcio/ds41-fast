@@ -433,6 +433,71 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             vis_enc_guard.active = false;
             return DS41_OK;
         }
+        case WorkerPollStatus::CmdVisionEncodeDp: {
+            if (!engine->vision_enabled || !engine->vision_dp_enabled ||
+                !engine->use_tp4_runtime || !engine->vision_encoder.is_ready()) {
+                std::fprintf(stderr,
+                    "[ds41_engine] worker rank=%u FATAL: received CmdVisionEncodeDp while data-parallel vision is inactive\n",
+                    engine->cfg.rank);
+                engine->cluster.abort_after_vision_fault();
+                return DS41_ERR_INTERNAL;
+            }
+            // Rank 0 reads the reports in batch order, so the first failure ends the exchange for all ranks.
+            struct WorkerVisDpGuard {
+                ds41_engine_t* eng = nullptr;
+                ds41::vision_dp::WireVisionEncodeHeader hdr{};
+                bool active = true;
+                ~WorkerVisDpGuard() noexcept {
+                    if (!active) return;
+                    (void)eng->cluster.send_vision_dp_report(hdr, /*span=*/nullptr);
+                    eng->cluster.abort_after_vision_fault();
+                }
+            } vis_dp_guard{engine};
+            const auto fail = [&](const char* what, const std::string& why = {}) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncodeDp %s failed%s%s\n",
+                             engine->cfg.rank, what, why.empty() ? "" : ": ", why.c_str());
+                return DS41_ERR_INTERNAL;
+            };
+            const auto& batch   = engine->cluster.last_worker_vis_dp_batch();
+            const auto& patches = engine->cluster.last_worker_vis_encode_patches();
+            const ds41::vision_dp::Plan plan{engine->cfg.world_size, static_cast<uint32_t>(batch.size())};
+            cudaStream_t vs = engine->tp4_runtime.stream();
+            std::vector<uint16_t> span;
+            size_t patch_off = 0u;
+            for (uint32_t k = 0u; k < plan.count; ++k) {
+                if (plan.owner(k) != engine->cfg.rank) continue;
+                const auto& ehdr = vis_dp_guard.hdr = batch[k];
+                const ds41::vision::VisionGrid1214 grid{ehdr.n_vit_h, ehdr.n_vit_w};
+                const size_t nbytes = ds41::vision_dp::span_bytes(ehdr.n_vit_h, ehdr.n_vit_w);
+                span.resize(nbytes / sizeof(uint16_t));
+                std::string enc_err;
+                __nv_bfloat16* d_patches = nullptr;
+                __nv_bfloat16* d_span = nullptr;
+                if (!engine->vision_encoder.ensure_bf16_patch_and_span_stage(grid, d_patches, d_span, &enc_err)) {
+                    return fail("patch stage", enc_err);
+                }
+                if (cudaMemcpyAsync(d_patches, patches.data() + patch_off, ehdr.patch_bytes,
+                                    cudaMemcpyHostToDevice, vs) != cudaSuccess) {
+                    return fail("H2D patch copy");
+                }
+                patch_off += ehdr.patch_bytes / sizeof(uint16_t);
+                if (!engine->vision_encoder.encode_and_assemble_span_bf16(
+                        d_patches, grid, d_span, vs, ds41::vision::VisionConfig1214{}, &enc_err)) {
+                    return fail("encode", enc_err);
+                }
+                if (cudaStreamSynchronize(vs) != cudaSuccess) {
+                    engine->tp4_runtime.mark_teardown_quarantined();
+                    return fail("stream sync");
+                }
+                if (cudaMemcpy(span.data(), d_span, nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    return fail("D2H feature copy");
+                }
+                if (!engine->cluster.send_vision_dp_report(ehdr, span.data())) return fail("feature send");
+            }
+            vis_dp_guard.active = false;
+            engine->cluster.release_worker_vis_encode_patches();
+            return DS41_OK;
+        }
         case WorkerPollStatus::CmdGrammarMask: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
                 return DS41_ERR_INTERNAL;

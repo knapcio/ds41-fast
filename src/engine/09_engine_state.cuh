@@ -356,6 +356,7 @@ struct ds41_engine_t {
     // encoder scratch (~211.3 MiB) BEFORE Engram cache sizing.
     bool                            vision_enabled = false;
     bool                            vision_tp_enabled = false;
+    bool                            vision_dp_enabled = false;
     bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
     ds41::vision::VisionEncoder1214 vision_encoder;

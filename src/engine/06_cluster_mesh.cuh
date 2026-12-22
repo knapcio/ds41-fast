@@ -2908,6 +2908,61 @@ public:
             std::chrono::milliseconds(ds41::vision_roce::kVisionStagedForwardDeadlineMs);
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
     }
+
+    // DS41_VISION_DP: announce the image batch to all workers, then send each worker the BF16 patches of its own
+    // images. `patches(k)` returns those of image k. From here until every report is read, a failure must abort
+    // the mesh: the control sockets carry features, not only acknowledgments.
+    template <typename PatchesFn>
+    bool scatter_vision_dp(const std::vector<ds41::vision_dp::WireVisionEncodeHeader>& batch, PatchesFn&& patches) {
+        if (!is_active() || rank_ != 0 || !ds41::vision_dp::validate_batch(batch.data(), batch.size())) return false;
+        if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
+        const size_t table_bytes = batch.size() * sizeof(batch[0]);
+        const StepCmdHeader hdr{kCtrlMagic, CMD_VISION_ENCODE_DP, static_cast<uint32_t>(batch.size()),
+                                static_cast<uint32_t>(world_size_), 0u};
+        tx_cmd_buf_.resize(sizeof(hdr) + table_bytes);
+        std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
+        std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), batch.data(), table_bytes);
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs);
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &deadline) &&
+               ds41::vision_dp::scatter_patches(
+                   static_cast<uint32_t>(world_size_), batch, patches,
+                   [&](uint32_t r, const void* data, size_t bytes) noexcept {
+                       return send_all_deadline(worker_ctrl_fds_[static_cast<size_t>(r)], data, bytes, deadline);
+                   });
+    }
+
+    // DS41_VISION_DP, rank 0: the features of one image from the rank that encoded it.
+    bool recv_vision_dp_report(
+        const ds41::vision_dp::WireVisionEncodeHeader& ehdr,
+        uint32_t owner,
+        void* span,
+        std::chrono::steady_clock::time_point deadline,
+        std::string* err_out
+    ) {
+        if (!is_active() || rank_ != 0 || owner == 0u || owner >= static_cast<uint32_t>(world_size_) ||
+            poisoned_.load(std::memory_order_acquire)) {
+            if (err_out) *err_out = "cluster is not connected";
+            return false;
+        }
+        return ds41::vision_dp::recv_report(ehdr, owner, span, [&](void* data, size_t bytes) noexcept {
+            return recv_all_deadline(worker_ctrl_fds_[static_cast<size_t>(owner)], data, bytes, deadline);
+        }, err_out);
+    }
+
+    // DS41_VISION_DP, worker: the features of one image, or with span == nullptr a failure (best effort).
+    bool send_vision_dp_report(const ds41::vision_dp::WireVisionEncodeHeader& ehdr, const void* span) noexcept {
+        if (rank_ <= 0 || rank0_ctrl_fd_ < 0) return false;
+        if (span && poisoned_.load(std::memory_order_acquire)) return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
+            span ? static_cast<int64_t>(ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs)
+                 : static_cast<int64_t>(ds41::kv_vmm::kDefaultTxTimeoutMs));
+        return ds41::vision_dp::send_report(ehdr, static_cast<uint32_t>(rank_), span,
+            [&](const void* data, size_t bytes) noexcept {
+                return send_all_deadline(rank0_ctrl_fd_, data, bytes, deadline);
+            });
+    }
+
     // Separates startup/config availability from runtime transport health (P1-2):
     //   - Disabled / Unavailable / Over-budget -> Legacy TCP fallback
     //   - Ready                                -> Direct-MR RoCE broadcast
@@ -3177,6 +3232,8 @@ public:
     ds41::vision_tp::WireVisionEncodeHeader last_worker_vis_encode_hdr() const noexcept { return worker_vis_encode_hdr_; }
     ds41::vision_roce::WireVisionRoceHeader last_worker_vis_encode_roce_hdr() const noexcept { return worker_vis_encode_roce_hdr_; }
     const std::vector<uint16_t>& last_worker_vis_encode_patches() const noexcept { return worker_vis_encode_patches_bf16_; }
+    const std::vector<ds41::vision_dp::WireVisionEncodeHeader>& last_worker_vis_dp_batch() const noexcept { return worker_vis_dp_batch_; }
+    void release_worker_vis_encode_patches() noexcept { std::vector<uint16_t>().swap(worker_vis_encode_patches_bf16_); }
     uint32_t last_worker_fwd_vis_seq() const noexcept { return worker_fwd_vis_seq_; }
     WirePrefillSlice last_worker_prefill_slice() const noexcept { return worker_prefill_slice_; }
     WirePaired32k last_worker_paired_32k() const noexcept { return worker_paired_32k_; }
@@ -3870,6 +3927,30 @@ public:
             vis_enc_guard.committed = true;
             return WorkerPollStatus::CmdVisionEncode;
         }
+        if (hdr.op == CMD_VISION_ENCODE_DP) {
+            struct ParseVisDpAbortGuard {
+                ClusterMesh* self = nullptr;
+                bool committed = false;
+                ~ParseVisDpAbortGuard() noexcept {
+                    if (!committed && self) self->abort_after_vision_fault();
+                }
+            } vis_dp_guard{this, false};
+            if (hdr.flags != static_cast<uint32_t>(world_size_) || hdr.prompt_total_len != 0u ||
+                !ds41::vision_dp::valid_batch_size(hdr.count)) {
+                return WorkerPollStatus::Error;
+            }
+            worker_vis_dp_batch_.resize(hdr.count);
+            if (!reader.read_exact(worker_vis_dp_batch_.data(), worker_vis_dp_batch_.size() * sizeof(worker_vis_dp_batch_[0])) ||
+                !ds41::vision_dp::validate_batch(worker_vis_dp_batch_.data(), worker_vis_dp_batch_.size()) ||
+                !ds41::vision_dp::read_own_patches(
+                    static_cast<uint32_t>(rank_), static_cast<uint32_t>(world_size_), worker_vis_dp_batch_,
+                    worker_vis_encode_patches_bf16_,
+                    [&](void* data, size_t bytes) { return reader.read_exact(data, bytes); })) {
+                return WorkerPollStatus::Error;
+            }
+            vis_dp_guard.committed = true;
+            return WorkerPollStatus::CmdVisionEncodeDp;
+        }
         if (hdr.op == CMD_GRAMMAR_MASK) {
             worker_grammar_decode_ok_ = false;
             const uint32_t num_rows   = hdr.count;
@@ -4089,8 +4170,11 @@ public:
                 // Once the 20-byte header is intact, select a bounded opcode-specific body deadline
                 // (60s for legacy TCP vision payloads even when VMM is enabled, 5s for RoCE vision
                 // metadata, 15s for all other control commands) tightened against any genuinely
-                // earlier active transaction deadline (`has_abs_deadline`).
+                // earlier active transaction deadline (`has_abs_deadline`). A DS41_VISION_DP worker
+                // gets the full fanout budget: rank 0 sends the patches to one worker after another.
                 const int64_t body_timeout_ms =
+                    hdr.op == CMD_VISION_ENCODE_DP
+                        ? static_cast<int64_t>(ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs) :
                     ((hdr.op == CMD_VISION_CHUNK && hdr.prompt_total_len == 0u) ||
                      (hdr.op == CMD_VISION_ENCODE && hdr.flags == ds41::vision_tp::kVisionEncodeFlagNone))
                         ? static_cast<int64_t>(ds41::vision_roce::kVisionLegacyPayloadDeadlineMs)
@@ -9576,6 +9660,7 @@ private:
     ds41::vision_tp::WireVisionEncodeHeader worker_vis_encode_hdr_{};
     ds41::vision_roce::WireVisionRoceHeader worker_vis_encode_roce_hdr_{};
     std::vector<uint16_t> worker_vis_encode_patches_bf16_;
+    std::vector<ds41::vision_dp::WireVisionEncodeHeader> worker_vis_dp_batch_;
     uint32_t worker_vis_chunk_seq_ = 0u;
     uint32_t worker_fwd_vis_seq_   = 0u;
     WireNvmeKvCmd worker_nvme_kv_{};

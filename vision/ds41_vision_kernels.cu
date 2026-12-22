@@ -1066,24 +1066,46 @@ __nv_bfloat16* VisionEncoder1214::ensure_bf16_patch_stage(VisionGrid1214 grid, s
     }
     if (!ensure_impl(err_out)) return nullptr;
     const size_t nbytes = size_t(grid.num_patches()) * VisionConfig1214::kPatchDim * sizeof(uint16_t);
-    if (impl_->patch_cap < nbytes) {
-        if (impl_->d_patch_stage) {
-            cudaFree(impl_->d_patch_stage);
-            impl_->d_patch_stage = nullptr;
-            impl_->patch_cap = 0u;
-        }
-        const cudaError_t cerr = cudaMalloc(&impl_->d_patch_stage, nbytes);
-        if (cerr != cudaSuccess) {
-            if (cerr == cudaErrorMemoryAllocation) {
-                (void)cudaGetLastError();
-                last_alloc_oom_ = true;
-            }
-            (void)fail_msg(err_out, std::string("cudaMalloc BF16 patch stage failed: ") + cudaGetErrorString(cerr));
-            return nullptr;
-        }
-        impl_->patch_cap = nbytes;
-    }
+    if (!grow_patch_stage(nbytes, err_out)) return nullptr;
     return reinterpret_cast<__nv_bfloat16*>(impl_->d_patch_stage);
+}
+
+bool VisionEncoder1214::ensure_bf16_patch_and_span_stage(
+    VisionGrid1214 grid,
+    __nv_bfloat16*& d_patches,
+    __nv_bfloat16*& d_span,
+    std::string* err_out
+) {
+    d_patches = d_span = nullptr;
+    last_alloc_oom_ = false;
+    if (!grid.valid()) return fail_msg(err_out, "invalid VisionGrid1214 for BF16 patch and span stage");
+    if (!ensure_impl(err_out) ||
+        !grow_patch_stage(ds41::vision_dp::stage_bytes(grid.n_vit_h, grid.n_vit_w), err_out)) {
+        return false;
+    }
+    auto* base = reinterpret_cast<uint8_t*>(impl_->d_patch_stage);
+    d_patches = reinterpret_cast<__nv_bfloat16*>(base);
+    d_span    = reinterpret_cast<__nv_bfloat16*>(base + ds41::vision_dp::span_offset_in_stage(grid.n_vit_h, grid.n_vit_w));
+    return true;
+}
+
+bool VisionEncoder1214::grow_patch_stage(size_t nbytes, std::string* err_out) {
+    if (impl_->patch_cap >= nbytes) return true;
+    if (impl_->d_patch_stage) {
+        cudaFree(impl_->d_patch_stage);
+        impl_->d_patch_stage = nullptr;
+        impl_->patch_cap = 0u;
+    }
+    const cudaError_t cerr = cudaMalloc(&impl_->d_patch_stage, nbytes);
+    if (cerr != cudaSuccess) {
+        if (cerr == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            last_alloc_oom_ = true;
+        }
+        return fail_msg(err_out, std::string("cudaMalloc patch stage failed: ") + cudaGetErrorString(cerr));
+    }
+    impl_->patch_cap = nbytes;
+    return true;
 }
 
 bool VisionEncoder1214::init(
@@ -1145,11 +1167,23 @@ bool VisionEncoder1214::encode_image(
     const VisionConfig1214& cfg,
     std::string* err_out
 ) {
+    return encode_image_any(d_patches_f32, nullptr, grid, d_aligner_out_bf16, stream, cfg, err_out);
+}
+
+bool VisionEncoder1214::encode_image_any(
+    const float* d_patches_f32,
+    const __nv_bfloat16* d_patches_bf16,
+    VisionGrid1214 grid,
+    __nv_bfloat16* d_aligner_out_bf16,
+    cudaStream_t stream,
+    const VisionConfig1214& cfg,
+    std::string* err_out
+) {
     using C = VisionConfig1214;
     if (!weights_.valid()) return fail_msg(err_out, "vision weights not initialized");
     if (is_tp_sharded()) return fail_msg(err_out, "single-rank encode called with TP4-sliced vision weights");
     if (!grid.valid()) return fail_msg(err_out, "invalid VisionGrid1214");
-    if (!d_patches_f32 || !d_aligner_out_bf16) return fail_msg(err_out, "null patch/output pointer");
+    if ((!d_patches_f32 && !d_patches_bf16) || !d_aligner_out_bf16) return fail_msg(err_out, "null patch/output pointer");
     if (!ensure_workspace(grid, err_out)) return false;
 
     const cublasStatus_t ss = impl_->cublas_api.set_stream(impl_->cublas, stream);
@@ -1182,8 +1216,11 @@ bool VisionEncoder1214::encode_image(
     auto* swiglu_buf = reinterpret_cast<__nv_bfloat16*>(aux_base);
 
     // 1. Patch embedding: [L, 588] -> BF16 -> Linear(588->1024) + bias
-    kernels::launch_cast_f32_to_bf16(d_patches_f32, h_buf, uint64_t(L) * C::kPatchDim, stream);
-    if (!gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, h_buf, weights_.patch_proj_w, x_buf, L, C::kHidden, C::kPatchDim, 0.0f, err_out)) {
+    if (!d_patches_bf16) {
+        kernels::launch_cast_f32_to_bf16(d_patches_f32, h_buf, uint64_t(L) * C::kPatchDim, stream);
+        d_patches_bf16 = h_buf;
+    }
+    if (!gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, d_patches_bf16, weights_.patch_proj_w, x_buf, L, C::kHidden, C::kPatchDim, 0.0f, err_out)) {
         return false;
     }
     kernels::launch_add_bias_bf16(x_buf, weights_.patch_proj_b, L, C::kHidden, stream);
@@ -1243,6 +1280,29 @@ bool VisionEncoder1214::encode_and_assemble_span(
     const VisionConfig1214& cfg,
     std::string* err_out
 ) {
+    return encode_and_assemble_span_any(d_patches_f32, nullptr, grid, d_span_out_bf16, stream, cfg, err_out);
+}
+
+bool VisionEncoder1214::encode_and_assemble_span_bf16(
+    const __nv_bfloat16* d_patches_bf16,
+    VisionGrid1214 grid,
+    __nv_bfloat16* d_span_out_bf16,
+    cudaStream_t stream,
+    const VisionConfig1214& cfg,
+    std::string* err_out
+) {
+    return encode_and_assemble_span_any(nullptr, d_patches_bf16, grid, d_span_out_bf16, stream, cfg, err_out);
+}
+
+bool VisionEncoder1214::encode_and_assemble_span_any(
+    const float* d_patches_f32,
+    const __nv_bfloat16* d_patches_bf16,
+    VisionGrid1214 grid,
+    __nv_bfloat16* d_span_out_bf16,
+    cudaStream_t stream,
+    const VisionConfig1214& cfg,
+    std::string* err_out
+) {
     if (!grid.valid() || !d_span_out_bf16) return fail_msg(err_out, "invalid grid or span output pointer");
     if (is_tp_sharded()) return fail_msg(err_out, "single-rank encode called with TP4-sliced vision weights");
     if (!ensure_workspace(grid, err_out)) return false;
@@ -1259,7 +1319,7 @@ bool VisionEncoder1214::encode_and_assemble_span(
     // Place aligner output in second half of aux_base (non-overlapping with align1_buf at aux_base!)
     auto* d_aligner_tmp = reinterpret_cast<__nv_bfloat16*>(aux_base + align_slot_bytes);
 
-    if (!encode_image(d_patches_f32, grid, d_aligner_tmp, stream, cfg, err_out)) return false;
+    if (!encode_image_any(d_patches_f32, d_patches_bf16, grid, d_aligner_tmp, stream, cfg, err_out)) return false;
     kernels::launch_assemble_image_span(
         d_aligner_tmp, weights_.image_start, weights_.image_newline, weights_.image_end,
         d_span_out_bf16, grid.n_llm_h(), grid.n_llm_w(), stream);
@@ -1285,22 +1345,7 @@ bool VisionEncoder1214::encode_span_from_host_patches(
     // Allocate workspace BEFORE queuing any async H2D from caller host memory so OOM is 100% clean!
     if (!ensure_workspace(grid, err_out)) return false;
     const size_t nbytes = size_t(grid.num_patches()) * VisionConfig1214::kPatchDim * sizeof(float);
-    if (impl_->patch_cap < nbytes) {
-        if (impl_->d_patch_stage) {
-            cudaFree(impl_->d_patch_stage);
-            impl_->d_patch_stage = nullptr;
-            impl_->patch_cap = 0u;
-        }
-        const cudaError_t cerr = cudaMalloc(&impl_->d_patch_stage, nbytes);
-        if (cerr != cudaSuccess) {
-            if (cerr == cudaErrorMemoryAllocation) {
-                (void)cudaGetLastError();
-                last_alloc_oom_ = true;
-            }
-            return fail_msg(err_out, std::string("cudaMalloc patch stage failed: ") + cudaGetErrorString(cerr));
-        }
-        impl_->patch_cap = nbytes;
-    }
+    if (!grow_patch_stage(nbytes, err_out)) return false;
     const cudaError_t mc = cudaMemcpyAsync(impl_->d_patch_stage, h_patches_f32, nbytes, cudaMemcpyHostToDevice, stream);
     if (mc != cudaSuccess) {
         return fail_msg(err_out, std::string("H2D patch copy failed: ") + cudaGetErrorString(mc));

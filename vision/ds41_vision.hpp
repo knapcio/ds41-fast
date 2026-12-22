@@ -3,10 +3,12 @@
 // vision/ds41_vision.hpp — Clean-Room DeepSeek-V4.1-Flash-1214 Native Vision
 //                          Encoder (32-Layer ViT + 3x3 Aligner + Span Builder)
 //
-// Resident on rank 0 (~925.6 MiB BF16 weights in a single 256B-aligned GPU slab).
+// Runs on rank 0, or on every rank with DS41_VISION_TP=1 (sliced weights) or
+// DS41_VISION_DP=1 (whole images). Full weights: ~925.6 MiB BF16.
 // Host-safe verification API (`verify_vision_pack_host`) compiles without CUDA.
 // ============================================================================
 
+#include "../include/ds41_vision_dp.hpp"
 #include "../include/ds41_vision_inject.hpp"
 #include "../include/ds41_vision_tp.hpp"
 #include "../include/ds41_vmm_loader.hpp"
@@ -272,6 +274,15 @@ public:
     // after reserve_max_workspace(), or dynamically grown for grid).
     __nv_bfloat16* ensure_bf16_patch_stage(VisionGrid1214 grid, std::string* err_out = nullptr);
 
+    // BF16 patches of one image and the span they encode to, side by side in the patch stage (DS41_VISION_DP
+    // workers). After reserve_max_workspace() on full weights this allocates nothing for any valid grid.
+    bool ensure_bf16_patch_and_span_stage(
+        VisionGrid1214 grid,
+        __nv_bfloat16*& d_patches,
+        __nv_bfloat16*& d_span,
+        std::string* err_out = nullptr
+    );
+
     // Encode normalized FP32 patches [n_vit_h * n_vit_w, 588] -> aligner features [n_llm_h * n_llm_w, 5120] BF16.
     bool encode_image(
         const float* d_patches_f32,
@@ -301,6 +312,17 @@ public:
     //   [image_start] + ([aligner_row] * n_llm_w + [image_newline]) * n_llm_h + [image_end]
     bool encode_and_assemble_span(
         const float* d_patches_f32,
+        VisionGrid1214 grid,
+        __nv_bfloat16* d_span_out_bf16,
+        cudaStream_t stream = nullptr,
+        const VisionConfig1214& cfg = VisionConfig1214{},
+        std::string* err_out = nullptr
+    );
+
+    // Same from BF16 patches. encode_and_assemble_span rounds its FP32 patches to BF16 first and then runs
+    // this code, so both give the same bytes.
+    bool encode_and_assemble_span_bf16(
+        const __nv_bfloat16* d_patches_bf16,
         VisionGrid1214 grid,
         __nv_bfloat16* d_span_out_bf16,
         cudaStream_t stream = nullptr,
@@ -347,6 +369,14 @@ private:
     struct Impl;
     bool ensure_impl(std::string* err_out);
     bool ensure_workspace(VisionGrid1214 grid, std::string* err_out);
+    bool grow_patch_stage(size_t nbytes, std::string* err_out);
+    // Single-rank encoder bodies. The patches are FP32 or, if d_patches_bf16 is set, BF16.
+    bool encode_image_any(
+        const float* d_patches_f32, const __nv_bfloat16* d_patches_bf16, VisionGrid1214 grid,
+        __nv_bfloat16* d_aligner_out_bf16, cudaStream_t stream, const VisionConfig1214& cfg, std::string* err_out);
+    bool encode_and_assemble_span_any(
+        const float* d_patches_f32, const __nv_bfloat16* d_patches_bf16, VisionGrid1214 grid,
+        __nv_bfloat16* d_span_out_bf16, cudaStream_t stream, const VisionConfig1214& cfg, std::string* err_out);
 
     Impl*             impl_           = nullptr;
     VisionWeights1214 weights_{};

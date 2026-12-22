@@ -65,6 +65,7 @@
 #include "ds41_prefix_image.hpp"
 #include "ds41_vision_roce_bcast.hpp"
 #include "ds41_vision_tp.hpp"
+#include "ds41_vision_dp.hpp"
 #include "ds41_sync_opt.hpp"
 #include "../vision/ds41_vision.hpp"
 #include "../vision/ds41_vision_cpu_ref.hpp"

@@ -69,6 +69,18 @@ Under TP4 sharding (`DS41_VISION_TP=1`, or packed with `pack/pack_model_1214.py 
 
 Sharded per-rank weight size: `243,718,656` bytes (`~232.43 MiB`, saving `693.15 MiB`/rank = `2.71 GiB` cluster-wide). On existing replicated packs, `DS41_VISION_TP=1` binds each rank's slice zero-copy via strided leading dimensions (`0.00 MiB` extra weight RAM).
 
+### Three ranks
+
+None of these dimensions divides by `3`:
+
+| Dimension | Size | mod 3 | mod 4 | Best uneven split |
+| :--- | ---: | ---: | ---: | :--- |
+| Attention heads (Q/K/V channels) | `16` (`1024`) | `1` | `0` | `6/5/5` heads (`384/320/320`) |
+| MLP intermediate | `2816` | `2` | `0` | `960/960/896` (blocks of 64) |
+| Aligner intermediate | `5120` | `2` | `0` | `1728/1728/1664` (blocks of 64) |
+
+An uneven split would be possible, but it is not worth it. Rank 0 would keep 6 of 16 heads, so the attention gets at most `2.67x` faster. Each image also needs 65 FP32 AllReduces (two per layer and one in the aligner). For a `54x54` grid that is about `735 MiB` per image, and with three ranks this sum runs on the host. So `DS41_VISION_TP=1` and `--shard-vision` need four ranks. Three ranks share work by whole images instead: [`DS41_VISION_DP=1`](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1), which exchanges nothing while the ranks encode.
+
 ## 3. Exact Forward Math
 
 1. **Image preprocessing** (Rust frontend, `front/src/vision.rs`):

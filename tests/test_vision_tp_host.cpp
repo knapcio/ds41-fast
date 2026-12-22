@@ -19,12 +19,19 @@
 //   6. Full TP4 vs TP1 CPU reference parity (4-rank split QKV/Attn/Wo + MLP
 //      W1/SwiGLU/W2 + Aligner W1/GELU/W2 + canonical ((r0+r1)+(r2+r3)) FP32
 //      AllReduce), proving 0-ULP rank-0..3 identity and tight TP1 parity.
+//   7. Three ranks: why the ViT has no TP3 split, and that the default path (rank 0
+//      encodes, TCP fan-out) needs no switch.
+//   8. `DS41_VISION_DP` (whole images per rank) for 2, 3 and 4 ranks: gate, plan, patch
+//      stage size, wire checks, startup digest, and the exchange itself over real
+//      sockets with a stand-in encoder. The real encoder needs a GPU.
 // ============================================================================
 
 #include "ds41_fast.h"
 #include "ds41_engram_prewarm.hpp"
 #include "ds41_vision_tp.hpp"
+#include "ds41_vision_dp.hpp"
 #include "ds41_vision_inject.hpp"
+#include "ds41_vision_roce_bcast.hpp"
 #include "ds41_pack.h"
 #include "ds41_startup_agree.hpp"
 #include "ds41_vmm_loader.hpp"
@@ -32,6 +39,7 @@
 #include "../vision/ds41_vision_cpu_ref.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -314,6 +322,8 @@ struct AckMesh {
         for (int r = 1; r < 4; ++r) {
             int sv[2];
             assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+            // macOS ignores MSG_DONTWAIT on send, and a blocked send would never see its deadline.
+            for (const int fd : sv) assert(::fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
             rank0[r] = sv[0];
             worker[r] = sv[1];
         }
@@ -425,6 +435,25 @@ static void test_worker_ack_collection() {
     std::printf("[PASS] test_worker_ack_collection (3 matching reports required; 18 bad reports, disconnect, timeout rejected)\n");
 }
 
+static std::vector<ds41::StartupAgreement> agreeing_cluster(uint32_t world, uint64_t binary_digest) {
+    std::vector<ds41::StartupAgreement> cluster(world);
+    for (auto& a : cluster) {
+        std::memset(&a, 0, sizeof(a));
+        a.abi_version = DS41_ABI_VERSION;
+        a.world_size = world;
+        a.max_slots = 64u;
+        a.max_graph_m = 96u;
+        a.max_model_len = 1048576u;
+        a.kv_pool_tokens = 1048576u;
+        a.flags = ds41::STARTUP_FLAG_EMBED_REPLICATED;
+        a.engram_meta_digest = 0x5566778899AABBCCULL;
+        a.pack_digest_u64 = 0x1122334455667788ULL;
+        a.engram_digest_u64 = 0x9988776655443322ULL;
+        a.binary_digest_u64 = binary_digest;
+    }
+    return cluster;
+}
+
 static void test_startup_agreement_folding() {
     constexpr uint64_t base = 0x123456789ABCDEF0ULL;
     // Off + replicated leaves binary_digest_u64 100% unchanged!
@@ -445,21 +474,7 @@ static void test_startup_agreement_folding() {
     static_assert(ds41::kStartupProtocolRev == 20ULL, "TP vision changes no startup protocol revision");
 
     // 4-rank cluster agreement passes when homogeneous and rejects any mismatch
-    std::vector<ds41::StartupAgreement> cluster(4);
-    for (auto& a : cluster) {
-        std::memset(&a, 0, sizeof(a));
-        a.abi_version = DS41_ABI_VERSION;
-        a.world_size = 4u;
-        a.max_slots = 64u;
-        a.max_graph_m = 96u;
-        a.max_model_len = 1048576u;
-        a.kv_pool_tokens = 1048576u;
-        a.flags = ds41::STARTUP_FLAG_EMBED_REPLICATED;
-        a.engram_meta_digest = 0x5566778899AABBCCULL;
-        a.pack_digest_u64 = 0x1122334455667788ULL;
-        a.engram_digest_u64 = 0x9988776655443322ULL;
-        a.binary_digest_u64 = d_tp4_rep;
-    }
+    auto cluster = agreeing_cluster(4u, d_tp4_rep);
     std::string err;
     assert(ds41::verify_cluster_agreement(cluster.data(), 4, &err));
 
@@ -674,6 +689,304 @@ static void test_tp4_vs_tp1_cpu_ref_parity() {
     std::printf("[PASS] test_tp4_vs_tp1_cpu_ref_parity (max_diff=%.2e, cos=%.7f)\n", max_diff, cos_sim);
 }
 
+// ---- Three ranks ------------------------------------------------------------------------------------------
+
+static void test_three_ranks_vit_split() {
+    // 4 divides every split dimension, 3 divides none. The best uneven split leaves rank 0 with 6 of 16 heads.
+    for (const uint32_t dim : {kVisionNumHeads, kVisionHidden, kVisionMlpInter, kVisionTextHidden}) {
+        assert(dim % 4u == 0u && dim % 3u != 0u);
+    }
+    static_assert(kVisionNumHeads % 3u == 1u && kVisionMlpInter % 3u == 2u && kVisionTextHidden % 3u == 2u);
+    static_assert(kVisionMlpInter / 64u % 3u == 2u && kVisionTextHidden / 64u % 3u == 2u); // nor in blocks of 64
+    VisionTpGeometry g{};
+    for (uint32_t r = 0u; r < 3u; ++r) assert(!make_vision_tp_geometry(r, 3u, g));
+
+    // Default start with three ranks: accepted, no TP, no DP, full weights on rank 0, features over TCP. The
+    // registered-buffer broadcast is four-rank only and reports Unavailable here.
+    assert(!vision_tp_request_rejected(false, 3u) && !effective_vision_tp(false, false, 3u));
+    assert(!ds41::vision_dp::effective(false, false, 3u));
+    using ds41::vision_roce::VisionTransportState;
+    for (const auto st : {VisionTransportState::Disabled, VisionTransportState::Unavailable}) {
+        const auto plan = ds41::vision_roce::plan_vision_roce_bcast_bytes_state(10u << 20, 4u << 20, st);
+        assert(!plan.use_roce() && !plan.is_fatal());
+    }
+    std::printf("[PASS] test_three_ranks_vit_split (no split by 3; default = rank 0 + TCP)\n");
+}
+
+// ---- DS41_VISION_DP ---------------------------------------------------------------------------------------
+
+namespace dp = ds41::vision_dp;
+using DpBatch = std::vector<WireVisionEncodeHeader>;
+
+static void test_dp_gate_and_plan() {
+    for (const char* off : {"", "0", "true", "2", "11", " 1"}) assert(!dp::enabled_from_str(off));
+    assert(!dp::enabled_from_str(nullptr) && dp::enabled_from_str("1"));
+    ::unsetenv("DS41_VISION_DP");
+    assert(!dp::env_enabled());
+    ::setenv("DS41_VISION_DP", "1", 1);
+    assert(dp::env_enabled());
+    ::unsetenv("DS41_VISION_DP");
+
+    for (uint32_t world = 0u; world <= 6u; ++world) {
+        assert(dp::effective(true, false, world) == (world >= 2u && world <= 4u));
+        assert(!dp::effective(false, false, world) && !dp::effective(true, true, world));
+    }
+    assert(dp::conflicts_with_tp(true, true) && !dp::conflicts_with_tp(true, false) && !dp::conflicts_with_tp(false, true));
+
+    for (uint32_t world = 1u; world <= 4u; ++world) {
+        for (uint32_t count = 0u; count <= kVisionMaxImagesPerReq; ++count) {
+            const dp::Plan plan{world, count};
+            assert(plan.active() == (world > 1u && count > 1u));
+            uint32_t seen[4] = {};
+            for (uint32_t k = 0u; k < count; ++k) {
+                assert(plan.owner(k) == (plan.active() ? k % world : 0u));
+                ++seen[plan.owner(k)];
+            }
+            bool all_workers = plan.active();
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                assert(plan.images_of(r) == seen[r]);
+                if (plan.active() && r < world) {
+                    assert(seen[r] <= seen[0] && seen[r] + 1u >= seen[0]);
+                    all_workers = all_workers && seen[r] > 0u;
+                }
+            }
+            assert(plan.all_workers_report() == all_workers);
+        }
+    }
+    std::printf("[PASS] test_dp_gate_and_plan (opt-in, 2..4 ranks, round robin)\n");
+}
+
+// Patches and span of one image share the FP32 patch stage that a single-rank encoder reserves at startup.
+static void test_dp_stage_fits_reserved_memory() {
+    const size_t reserved = 2u * max_patch_stage_bf16_bytes();
+    size_t grids = 0u, worst = 0u;
+    for (uint32_t h = 1u; h <= kVisionMaxVitDim; ++h) {
+        for (uint32_t w = 1u; w <= kVisionMaxVitDim && h * w <= kVisionMaxPatches; ++w) {
+            const VisionGrid1214 g{h, w};
+            const bool valid = validate_wire_vision_encode_header(dp::make_header(h, w, 1u));
+            assert(valid == g.valid());
+            if (!valid) continue;
+            ++grids;
+            assert(dp::span_bytes(h, w) == size_t(g.num_span_tokens()) * kVisionTextHidden * 2u);
+            assert(dp::span_offset_in_stage(h, w) % 256u == 0u);
+            assert(dp::span_offset_in_stage(h, w) >= dp::patch_elems(h, w) * 2u);
+            worst = std::max(worst, dp::stage_bytes(h, w));
+        }
+    }
+    assert(grids > 10000u && worst <= reserved);
+    std::printf("[PASS] test_dp_stage_fits_reserved_memory (%zu grids, worst %.2f of %.2f MiB)\n",
+                grids, double(worst) / 1048576.0, double(reserved) / 1048576.0);
+}
+
+static void test_dp_batch_validation() {
+    std::string err;
+    const DpBatch good{dp::make_header(39u, 39u, 5u), dp::make_header(6u, 9u, 6u), dp::make_header(39u, 39u, 7u)};
+    assert(dp::validate_batch(good.data(), good.size(), &err));
+    assert(!dp::validate_batch(nullptr, 3u, &err) && !dp::validate_batch(good.data(), 0u) && !dp::validate_batch(good.data(), 1u));
+    const auto rejects = [&](auto&& mutate, const char* text) {
+        DpBatch b = good;
+        mutate(b);
+        err.clear();
+        assert(!dp::validate_batch(b.data(), b.size(), &err));
+        assert(err.find(text) != std::string::npos);
+    };
+    rejects([](DpBatch& b) { b[1].magic ^= 1u; }, "magic");
+    rejects([](DpBatch& b) { b[2].encode_seq = 5u; }, "repeated");
+    rejects([](DpBatch& b) { b[1].encode_seq = 0u; }, "");
+    rejects([](DpBatch& b) { b[1].flags = kVisionEncodeFlagRoce; }, "flags");
+    rejects([](DpBatch& b) { b[0].n_vit_h = 0u; }, "grid");
+    rejects([](DpBatch& b) { b[2].patch_bytes += 2u; }, "patch_bytes");
+    rejects([](DpBatch& b) { while (b.size() < 17u) b.push_back(dp::make_header(6u, 6u, 100u + uint32_t(b.size()))); }, "image count");
+    rejects([](DpBatch& b) { // 16 images of 992 tokens: each valid, together over the request limit
+        b.clear();
+        for (uint32_t k = 0u; k < 16u; ++k) b.push_back(dp::make_header(90u, 90u, k + 1u));
+    }, "too many image tokens");
+    std::printf("[PASS] test_dp_batch_validation (8 bad batches rejected)\n");
+}
+
+static void test_dp_startup_agreement() {
+    constexpr uint64_t base = 0x123456789ABCDEF0ULL;
+    for (uint32_t world = 3u; world <= 4u; ++world) {
+        assert(dp::fold_startup_agreement(base, false, world) == base); // off: the digest of earlier builds
+        const uint64_t on = dp::fold_startup_agreement(base, true, world);
+        assert(on != base && on != fold_vision_tp_startup_agreement(base, true, 4u, false));
+        assert(on != dp::fold_startup_agreement(base, true, 7u - world));
+        auto cluster = agreeing_cluster(world, on);
+        std::string err;
+        assert(ds41::verify_cluster_agreement(cluster.data(), static_cast<int>(world), &err));
+        for (uint32_t r = 0u; r < world; ++r) { // the switch must be the same on every rank
+            cluster[r].binary_digest_u64 = base;
+            assert(!ds41::verify_cluster_agreement(cluster.data(), static_cast<int>(world), &err));
+            cluster[r].binary_digest_u64 = on;
+        }
+    }
+    std::printf("[PASS] test_dp_startup_agreement (off unchanged; one differing rank rejected at 3 and 4 ranks)\n");
+}
+
+// Stand-in for the GPU encoder: every output word depends on every patch word and on the grid.
+static std::vector<uint16_t> fake_encode(const WireVisionEncodeHeader& h, const uint16_t* patches) {
+    uint64_t x = 1469598103934665603ULL ^ (uint64_t(h.n_vit_h) << 32 | h.n_vit_w);
+    for (size_t i = 0u; i < h.patch_bytes / 2u; ++i) x = (x ^ patches[i]) * 1099511628211ULL;
+    std::vector<uint16_t> span(dp::span_bytes(h.n_vit_h, h.n_vit_w) / 2u);
+    for (size_t i = 0u; i < span.size(); ++i) {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        span[i] = static_cast<uint16_t>(x >> 48);
+    }
+    return span;
+}
+
+struct DpImages {
+    DpBatch batch;
+    std::vector<std::vector<uint16_t>> patches;
+    explicit DpImages(uint32_t count) {
+        for (uint32_t k = 0u; k < count; ++k) {
+            const uint32_t h = 5u + 7u * (k % 5u), w = 40u - 3u * (k % 7u);
+            batch.push_back(dp::make_header(h, w, 900u + k));
+            std::vector<uint16_t> p(dp::patch_elems(h, w));
+            for (size_t i = 0u; i < p.size(); ++i) {
+                p[i] = cpu_ref::f32_to_bf16_rn(std::sin(float(i) * 0.013f + float(k)));
+            }
+            patches.push_back(std::move(p));
+        }
+        assert(dp::validate_batch(batch.data(), batch.size()));
+    }
+};
+
+static auto in_seconds(int s) { return std::chrono::steady_clock::now() + std::chrono::seconds(s); }
+
+// The worker side of CMD_VISION_ENCODE_DP after the header table. `fail_at` is a batch index.
+static bool dp_worker(int fd, uint32_t rank, uint32_t world, const DpBatch& batch, uint32_t fail_at = ~0u) {
+    const auto dl = in_seconds(30);
+    std::vector<uint16_t> mine;
+    if (!dp::read_own_patches(rank, world, batch, mine, [&](void* d, size_t n) {
+            return engine_net::recv_all_deadline(fd, d, n, dl);
+        })) return false;
+    const auto send = [&](const void* d, size_t n) { return engine_net::send_all_deadline(fd, d, n, dl); };
+    const dp::Plan plan{world, static_cast<uint32_t>(batch.size())};
+    size_t off = 0u;
+    for (uint32_t k = 0u; k < plan.count; ++k) {
+        if (plan.owner(k) != rank) continue;
+        if (k == fail_at) {
+            (void)dp::send_report(batch[k], rank, nullptr, send);
+            return false;
+        }
+        const auto span = fake_encode(batch[k], mine.data() + off);
+        off += batch[k].patch_bytes / 2u;
+        if (!dp::send_report(batch[k], rank, span.data(), send)) return false;
+    }
+    return off == mine.size();
+}
+
+static void test_dp_exchange_matches_single_rank() {
+    size_t exchanges = 0u;
+    for (uint32_t world = 2u; world <= 4u; ++world) {
+        for (uint32_t count = 2u; count <= kVisionMaxImagesPerReq; ++count) {
+            const DpImages in(count);
+            const dp::Plan plan{world, count};
+            AckMesh m;
+            bool worker_ok[4] = {true, false, false, false};
+            std::vector<std::thread> workers;
+            for (uint32_t r = 1u; r < world; ++r) {
+                workers.emplace_back([&, r] { worker_ok[r] = dp_worker(m.worker[r], r, world, in.batch); });
+            }
+            const auto dl = in_seconds(30);
+            uint64_t sent[4] = {};
+            assert(dp::scatter_patches(world, in.batch, [&](uint32_t k) { return in.patches[k].data(); },
+                                       [&](uint32_t r, const void* d, size_t n) {
+                                           sent[r] += n;
+                                           return engine_net::send_all_deadline(m.rank0[r], d, n, dl);
+                                       }));
+            uint64_t want[4] = {};
+            for (uint32_t k = 0u; k < count; ++k) {
+                if (plan.owner(k) != 0u) want[plan.owner(k)] += in.batch[k].patch_bytes;
+            }
+            assert(std::memcmp(sent, want, sizeof(sent)) == 0); // no rank gets patches it does not encode
+            for (uint32_t k = 0u; k < count; ++k) {
+                const auto single = fake_encode(in.batch[k], in.patches[k].data());
+                std::vector<uint16_t> got(single.size() + 1u, 0xA5A5u);
+                std::string err;
+                const uint32_t r = plan.owner(k);
+                if (r == 0u) continue;
+                assert(dp::recv_report(in.batch[k], r, got.data(), [&](void* d, size_t n) {
+                    return engine_net::recv_all_deadline(m.rank0[r], d, n, dl);
+                }, &err));
+                assert(got.back() == 0xA5A5u);
+                assert(std::memcmp(got.data(), single.data(), single.size() * 2u) == 0);
+            }
+            for (auto& t : workers) t.join();
+            for (uint32_t r = 1u; r < world; ++r) {
+                assert(worker_ok[r]);
+                m.drop_worker(static_cast<int>(r)); // nothing may be left on the wire for the next command
+                uint8_t extra;
+                assert(::recv(m.rank0[r], &extra, 1u, 0) == 0);
+            }
+            ++exchanges;
+        }
+    }
+    std::printf("[PASS] test_dp_exchange_matches_single_rank (%zu exchanges, 2..4 ranks x 2..16 images)\n", exchanges);
+}
+
+static void test_dp_exchange_failures() {
+    const DpImages in(7u);
+    for (uint32_t world = 3u; world <= 4u; ++world) {
+        const dp::Plan plan{world, 7u};
+        for (uint32_t bad = 0u; bad < 7u; ++bad) {
+            if (plan.owner(bad) == 0u) continue;
+            enum { kReport, kDisconnect, kShortSpan, kWrongImage, kSilence };
+            for (const int mode : {kReport, kDisconnect, kShortSpan, kWrongImage, kSilence}) {
+                AckMesh m;
+                const uint32_t r = plan.owner(bad);
+                std::thread worker([&] {
+                    const auto send = [&](const void* d, size_t n) {
+                        return engine_net::send_all_deadline(m.worker[r], d, n, in_seconds(5));
+                    };
+                    const auto span = fake_encode(in.batch[bad], in.patches[bad].data());
+                    if (mode == kReport) assert(dp::send_report(in.batch[bad], r, nullptr, send));
+                    if (mode == kShortSpan) {
+                        const auto ack = make_wire_vision_encode_ack(in.batch[bad], r, true);
+                        assert(send(&ack, sizeof(ack)) && send(span.data(), 100u));
+                    }
+                    if (mode == kWrongImage) {
+                        auto other = in.batch[bad];
+                        other.encode_seq += world;
+                        const auto ack = make_wire_vision_encode_ack(other, r, true);
+                        assert(send(&ack, sizeof(ack)));
+                    }
+                    if (mode == kDisconnect || mode == kShortSpan) m.drop_worker(static_cast<int>(r));
+                });
+                std::vector<uint16_t> got(dp::span_bytes(in.batch[bad].n_vit_h, in.batch[bad].n_vit_w) / 2u);
+                std::string err;
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto dl = t0 + (mode == kSilence ? std::chrono::milliseconds(20) : std::chrono::milliseconds(30000));
+                assert(!dp::recv_report(in.batch[bad], r, got.data(), [&](void* d, size_t n) {
+                    return engine_net::recv_all_deadline(m.rank0[r], d, n, dl);
+                }, &err));
+                assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(15));
+                assert(err.find("rank " + std::to_string(r)) != std::string::npos);
+                worker.join();
+            }
+        }
+        // A worker that is gone fails the scatter, and a lost rank 0 ends the worker.
+        for (uint32_t dead = 1u; dead < world; ++dead) {
+            AckMesh m;
+            m.drop_worker(static_cast<int>(dead));
+            std::vector<std::thread> workers;
+            for (uint32_t r = 1u; r < world; ++r) {
+                if (r != dead) workers.emplace_back([&, r] { (void)dp_worker(m.worker[r], r, world, in.batch, r); });
+            }
+            assert(!dp::scatter_patches(world, in.batch, [&](uint32_t k) { return in.patches[k].data(); },
+                                        [&](uint32_t r, const void* d, size_t n) {
+                                            return engine_net::send_all_deadline(m.rank0[r], d, n, in_seconds(10));
+                                        }));
+            for (uint32_t r = 1u; r < world; ++r) ::shutdown(m.rank0[r], SHUT_RDWR);
+            for (auto& t : workers) t.join();
+        }
+    }
+    assert(!dp::scatter_patches(3u, in.batch, [](uint32_t) -> const void* { return nullptr; },
+                                [](uint32_t, const void*, size_t) { return true; }));
+    std::printf("[PASS] test_dp_exchange_failures (failed encode, disconnect, short span, wrong image, silence)\n");
+}
+
 } // namespace
 
 int main() {
@@ -683,6 +996,13 @@ int main() {
     test_startup_agreement_folding();
     test_pack_layout_detection();
     test_tp4_vs_tp1_cpu_ref_parity();
-    std::printf("ALL TP4 Vision host tests PASSED!\n");
+    test_three_ranks_vit_split();
+    test_dp_gate_and_plan();
+    test_dp_stage_fits_reserved_memory();
+    test_dp_batch_validation();
+    test_dp_startup_agreement();
+    test_dp_exchange_matches_single_rank();
+    test_dp_exchange_failures();
+    std::printf("ALL multi-rank Vision host tests PASSED!\n");
     return 0;
 }
