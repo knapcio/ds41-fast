@@ -2248,6 +2248,9 @@ struct GpuDirectRingProxy::PeerPlan {
     // payload, so its token makes the following RDMA write safe however far the ranks drift.
     bool           send_ready[kGpuDirectRingPeers]{};
     bool           wait_ready = false;
+    // Shared port: the token to the next rank waits until the previous rank's payload has landed, so
+    // a cyclic shift runs (all to next, then all to previous) and no receiver has two senders.
+    bool           one_sender = false;
     bool           far_first  = false; // switchless 4-ring: the two-hop peer goes first
 };
 
@@ -2290,14 +2293,22 @@ uint32_t GpuDirectRingProxy::post_peers(
     uint32_t todo = 0u;
     for (int k = 0; k < peers; ++k) {
         if (p.send[k]) todo |= 1u << k;
-        if (p.send_ready[k] && !send_token(k)) return kRingStatusTransportFailed;
+        if (p.send_ready[k] && !(p.one_sender && k == 0) && !send_token(k)) return kRingStatusTransportFailed;
     }
+    bool token_due = p.one_sender;
+    const bool rx_dual = use_dual_rail(p.rx_bytes[1], slot.flags);
 
     bool first = true;
     std::chrono::steady_clock::time_point deadline{};
-    for (uint32_t spins = 0u; todo != 0u;) {
+    for (uint32_t spins = 0u; todo != 0u || token_due;) {
         if (p.wait_ready && stopped()) return kRingStatusTransportFailed;
         bool progress = false;
+        if (token_due && ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[1][0].seq), seq) &&
+            (!rx_dual || ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[1][1].seq), seq))) {
+            if (!send_token(0)) return kRingStatusTransportFailed;
+            token_due = false;
+            progress = true;
+        }
         for (int i = 0; i < peers; ++i) {
             const int step = p.far_first && i < 2 ? 2 - i : i + 1;
             const int peer = (cfg_.rank + step) % world;
@@ -2415,6 +2426,7 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
     const bool gated = paced && world == 3;
     PeerPlan p{};
     p.wait_ready = gated || bcast;
+    p.one_sender = gated && transport_->shared_port();
     p.far_first  = shape.far_first && is_ring4_;
     for (int k = 0; k < peers; ++k) {
         const int peer = ring_peer_rank(cfg_.rank, k, world);

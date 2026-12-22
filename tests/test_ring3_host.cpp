@@ -77,6 +77,8 @@ struct DirectFabric {
     std::atomic<uint64_t> payload_bytes{0};
     std::atomic<uint64_t> early_writes{0}; // payload written before the receiver entered that seq
     std::atomic<bool> drop_rail1{false};
+    std::atomic<uint64_t> second_sender{0}; // payload from `next` before the one from `prev` had landed
+    size_t bulk_bytes = SIZE_MAX;
 
     bool write(int src, int dst, uint32_t rail, size_t loff, size_t roff, size_t n, size_t foff, uint64_t seq,
                uint64_t wr_id) {
@@ -89,6 +91,9 @@ struct DirectFabric {
             const GpuDirectRingSlot& slot =
                 ranks[dst].ctrl->slots[ring_slot_index(seq, ranks[dst].ctrl->initial_seq)];
             if (!ring_seq_reached(ring_host_load_acquire(&slot.gpu_ready_seq), seq)) ++early_writes;
+            if (n >= bulk_bytes && src == (dst + 1) % 3 &&
+                (!ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[1][0].seq), seq) ||
+                 !ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[1][1].seq), seq))) ++second_sender;
             payload_bytes += n;
             std::memcpy(d + roff, s + loff, n);
         }
@@ -153,7 +158,8 @@ struct Cluster3 {
     std::array<GpuDirectRingProxy, 3> proxy;
     bool direct;
 
-    Cluster3(bool direct_mr, size_t tx, size_t rx, size_t aux, uint64_t initial_seq = 0, size_t gate_bytes = 65536)
+    Cluster3(bool direct_mr, size_t tx, size_t rx, size_t aux, uint64_t initial_seq = 0, size_t gate_bytes = 65536,
+             bool shared_port = false)
         : direct(direct_mr) {
         for (int r = 0; r < 3; ++r) {
             GpuDirectRingSlabConfig c{};
@@ -170,7 +176,7 @@ struct Cluster3 {
             // Small wire buffers force the two-sided path to chunk.
             next[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, (r + 1) % 3, 100000u);
             prev[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, (r + 2) % 3, 100000u);
-            CHECK(mesh[r].init(r, 3, std::array<Link*, 2>{next[r].get(), prev[r].get()}.data()), "mesh rank %d", r);
+            CHECK(mesh[r].init(r, 3, std::array<Link*, 2>{next[r].get(), prev[r].get()}.data(), shared_port), "mesh rank %d", r);
             GpuDirectRingProxyConfig pc{};
             pc.rank = r;
             pc.world_size = 3;
@@ -498,6 +504,23 @@ void test_rendezvous_with_slow_rank() {
     std::printf("[PASS] test_rendezvous_with_slow_rank\n");
 }
 
+void test_shared_port_has_one_sender() {
+    uint64_t seen[2]{};
+    for (bool shared : {false, true}) {
+        Cluster3 c(true, 1u << 20, 1u << 19, 4096, ~0ull - 5, 65536, shared);
+        c.direct_fabric.bulk_bytes = 65536; // per rail
+        for (uint64_t i = 0; i < 200; ++i) {
+            check_allgather(c, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, 200000 + i, 1, 77 + i);
+            check_prefill_rs(c, 40000, 177 + i);
+            check_alltoall(c, 50000, 3, 277 + i);
+        }
+        seen[shared] = c.direct_fabric.second_sender.load();
+    }
+    CHECK(seen[0] > 0u && seen[1] == 0u, "second sender: direct cables %llu, shared port %llu", (unsigned long long)seen[0],
+          (unsigned long long)seen[1]);
+    std::printf("[PASS] test_shared_port_has_one_sender (direct cables overlap %llu times, shared port 0)\n", (unsigned long long)seen[0]);
+}
+
 void test_reduction_semantics() {
     const float inf = std::numeric_limits<float>::infinity();
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -729,6 +752,7 @@ int main() {
     test_routing();
     test_third_partition();
     test_setup_bounds();
+    test_shared_port_has_one_sender();
     test_reduction_semantics();
     for (bool direct : {false, true}) {
         test_all_ops(direct);

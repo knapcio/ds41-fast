@@ -1070,6 +1070,9 @@ public:
     // True for 4-node switchless rings (0-1-2-3-0) where rank^1 and rank^3 are
     // disjoint 1-hop physical neighbors and rank^2 is the 2-hop opposite rank.
     virtual bool is_ring4() const noexcept { return false; }
+    // True for three ranks behind a switch: both peers arrive through one port, so bulk writes to a
+    // receiver must come from one sender at a time. False for direct cables (one port per peer).
+    virtual bool shared_port() const noexcept { return false; }
     virtual bool post_direct_write_with_flag(
         int peer_rank,
         uint32_t rail,
@@ -1128,7 +1131,7 @@ public:
     RdmaDirect4MeshT() = default;
 
     // `links[k]` leads to ring_peer_rank(rank, k, world), k = 0 .. world - 2.
-    bool init(int rank, int world, LinkT* const* links) noexcept {
+    bool init(int rank, int world, LinkT* const* links, bool shared_port = false) noexcept {
         if (!ring_world_supported(world) || rank < 0 || rank >= world) return false;
         size_t cap = std::numeric_limits<size_t>::max();
         for (int k = 0; k < world - 1; ++k) {
@@ -1137,6 +1140,7 @@ public:
         }
         rank_ = rank;
         world_ = world;
+        shared_port_ = shared_port;
         for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) links_[k] = k < world - 1 ? links[k] : nullptr;
         max_msg_bytes_ = cap;
         stats_ = RingTransportStats{};
@@ -1150,6 +1154,7 @@ public:
     int    rank() const noexcept override { return rank_; }
     int    world_size() const noexcept override { return world_; }
     size_t max_msg_bytes() const noexcept override { return max_msg_bytes_; }
+    bool   shared_port() const noexcept override { return shared_port_; }
 
     void set_direct_mr_enabled(bool enabled) noexcept { direct_mr_enabled_ = enabled; }
 
@@ -1292,6 +1297,7 @@ private:
     LinkT* links_[kGpuDirectRingPeers]{nullptr, nullptr, nullptr};
     size_t max_msg_bytes_ = 0;
     bool direct_mr_enabled_ = true;
+    bool shared_port_ = false;
     RingTransportStats stats_{};
 };
 
