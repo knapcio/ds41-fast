@@ -11,6 +11,7 @@
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_decode.hpp"
 #include "ds41_c1_gpu_pipeline.cuh"
+#include "ds41_c1_opt_tree.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_ced_w2_tiled.cuh"
@@ -124,6 +125,7 @@ int main() {
         "DS41_C1_DUAL_CONF_P",
         "DS41_C1_DUAL_CONF_MAX_TEMP",
         "DS41_C1_C2T_CALIB",
+        "DS41_C1_OPT_TREE",
         "DS41_W4_PRUNE_STATS",
         "DS41_C1_ADAPT_DEPTH",
         "DS41_C1_ADAPT_MAX_K",
@@ -355,6 +357,10 @@ int main() {
     assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == true);
     setenv("DS41_C1_C2T_CALIB", "0", 1);
     assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == false);
+    setenv("DS41_C1_OPT_TREE", "1", 1);
+    assert(ds41::c1::OptTreeConfig::from_env().enabled == true);
+    setenv("DS41_C1_OPT_TREE", "0", 1);
+    assert(ds41::c1::OptTreeConfig::from_env().enabled == false);
     // Strict boolean parsing for DS41_PP_W1W3_P43A: unset/empty/"1" -> true, malformed -> false.
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a(nullptr) == true);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("") == true);
