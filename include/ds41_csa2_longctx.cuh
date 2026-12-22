@@ -6142,13 +6142,13 @@ __global__ __launch_bounds__(256, 2) void lctx_csa2_indexer_prefill_mxf4_q4_256t
         }
 
         if (has_nxt) lctx_cp_async_wait0();
-        __syncthreads();
-
         // Only ~6 flushes across ALL 65,536 keys!
-        bool flushed = false;
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            if (sm_n_cand[q] >= kIndexTopK - 64) {
+        // A reducing barrier: a plain read after the barrier could already see the next page's candidates,
+        // and the warps would then disagree on the flush. The last warp to append sees the full count here.
+        if (__syncthreads_or(sm_n_cand[my_q] >= kIndexTopK - 64) != 0) {
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (sm_n_cand[q] < kIndexTopK - 64) continue;
                 const int q_off = q * kIndexTopK;
                 const int nc = sm_n_cand[q];
                 for (int i = nc + tid; i < kIndexTopK; i += 256) {
@@ -6160,12 +6160,10 @@ __global__ __launch_bounds__(256, 2) void lctx_csa2_indexer_prefill_mxf4_q4_256t
                     sm_top_v + q_off, sm_top_i + q_off, sm_cnd_v + q_off, sm_cnd_i + q_off, tid);
                 if (tid == 0) sm_n_cand[q] = 0;
                 __syncthreads();
-                flushed = true;
             }
-        }
-        if (flushed) {
             my_tv = sm_top_v[my_q * kIndexTopK + kIndexTopK - 1];
             my_ti = sm_top_i[my_q * kIndexTopK + kIndexTopK - 1];
+            __syncthreads(); // every warp has read all four counters before any warp appends again
         }
         cur = nxt;
     }

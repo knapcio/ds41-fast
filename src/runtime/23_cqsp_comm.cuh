@@ -659,6 +659,9 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
         return;
     }
     if (use_csa2_prune) {
+        // This launch writes the certificates of its own slot and source to the start of the workspace,
+        // where the Q8 path keeps those of source 0. Nothing kept there may be trusted afterwards.
+        if (prefill_indexer_q8_) kv_pool_.csa2_certs().reset();
         ds41::csa2_prune::Csa2PrefillCertWorkspace cws{};
         cws.d_super_c = static_cast<ds41::longctx::PackedIndexPage*>(d_csa2_super_c_);
         cws.d_r_lo    = d_csa2_r_lo_;

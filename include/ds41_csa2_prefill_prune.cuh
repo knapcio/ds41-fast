@@ -945,30 +945,32 @@ __global__ __launch_bounds__(256, 2) void csa2_prefill_indexer_mxf4_pruned_q4_25
     __syncthreads();
 
     const int n_seed = sm_n_seed;
-    auto flush_if_needed = [&](bool force) {
-        bool flushed = false;
+    // Ends a scoring step: waits for every warp, then merges the candidates of each query whose buffer is
+    // nearly full (`force`: of each query that has any).
+    auto sync_and_flush = [&](bool force) {
+        // A reducing barrier: a plain read after the barrier could already see the next page's candidates,
+        // and the warps would then disagree on the flush. The last warp to append sees the full count here.
+        if (__syncthreads_or(force || sm_n_cand[my_q] >= kPerQCnd - 64) == 0) return;
+        const int min_cand = force ? 1 : (kPerQCnd - 64);
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            if (force ? (sm_n_cand[q] > 0) : (sm_n_cand[q] >= kPerQCnd - 64)) {
-                const int top_off = q * kIndexTopK;
-                const int cnd_off = q * kPerQCnd;
-                const int nc = sm_n_cand[q];
-                for (int i = nc + tid; i < kPerQCnd; i += 256) {
-                    sm_cnd_v[cnd_off + i] = -CUDART_INF_F;
-                    sm_cnd_i[cnd_off + i] = -1;
-                }
-                __syncthreads();
-                ds41::longctx::lctx_bitonic_merge_top512_nt<256, kPerQCnd>(
-                    sm_top_v + top_off, sm_top_i + top_off, sm_cnd_v + cnd_off, sm_cnd_i + cnd_off, tid);
-                if (tid == 0) sm_n_cand[q] = 0;
-                __syncthreads();
-                flushed = true;
+            const int nc = sm_n_cand[q];
+            if (nc < min_cand) continue;
+            const int top_off = q * kIndexTopK;
+            const int cnd_off = q * kPerQCnd;
+            for (int i = nc + tid; i < kPerQCnd; i += 256) {
+                sm_cnd_v[cnd_off + i] = -CUDART_INF_F;
+                sm_cnd_i[cnd_off + i] = -1;
             }
+            __syncthreads();
+            ds41::longctx::lctx_bitonic_merge_top512_nt<256, kPerQCnd>(
+                sm_top_v + top_off, sm_top_i + top_off, sm_cnd_v + cnd_off, sm_cnd_i + cnd_off, tid);
+            if (tid == 0) sm_n_cand[q] = 0;
+            __syncthreads();
         }
-        if (flushed) {
-            my_tv = sm_top_v[my_q * kIndexTopK + kIndexTopK - 1];
-            my_ti = sm_top_i[my_q * kIndexTopK + kIndexTopK - 1];
-        }
+        my_tv = sm_top_v[my_q * kIndexTopK + kIndexTopK - 1];
+        my_ti = sm_top_i[my_q * kIndexTopK + kIndexTopK - 1];
+        __syncthreads(); // every warp has read all four counters before any warp appends again
     };
 
     auto score_loaded_page = [&](int pg_i, int st, bool do_score) {
@@ -1024,11 +1026,10 @@ __global__ __launch_bounds__(256, 2) void csa2_prefill_indexer_mxf4_pruned_q4_25
             }
             score_loaded_page(sm_seed_pg[si], cur, true);
             if (has_nxt) ds41::longctx::lctx_cp_async_wait0();
-            __syncthreads();
-            flush_if_needed(false);
+            sync_and_flush(false);
             cur = nxt;
         }
-        flush_if_needed(true); // Unconditional flush so my_tv / my_ti are immediately live!
+        sync_and_flush(true); // Unconditional flush so my_tv / my_ti are immediately live!
     }
 
     // ------------------------------------------------------------------------
@@ -1151,8 +1152,7 @@ __global__ __launch_bounds__(256, 2) void csa2_prefill_indexer_mxf4_pruned_q4_25
             const bool my_need = ((my_q_mask >> b_cur) & 1ull) != 0ull;
             score_loaded_page((sp << 6) + b_cur, cur, my_need);
             if (has_nxt) ds41::longctx::lctx_cp_async_wait0();
-            __syncthreads();
-            flush_if_needed(false);
+            sync_and_flush(false);
             if (!has_nxt) break;
             b_cur = b_nxt;
             cur = nxt;

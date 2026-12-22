@@ -23,6 +23,8 @@
 //     - Q8 kernels (all pages, and pruned with certificates kept across chunks) against the
 //       Q4 kernels and the radix indexer at 32K..256K: identical top-512 indices and counts.
 //     - Kept certificates equal a full rebuild byte for byte after appends, rewinds and resets.
+//     - Q8 -> Q4 -> Q8 on one workspace, as in the runtime (same slot, and two slots in turns):
+//       0 differing top-512 indices against DS41_PREFILL_INDEXER_Q8=0. Alone: argument `fallback`.
 //     - ms/call old vs new. Exit code 1: a mismatch; 3: exact, but below the 1.40x speed gate.
 //
 // Build on GB10 (spark-02 / spark-01):
@@ -1227,10 +1229,15 @@ struct Q8Bench {
 
     // Writes keys [k0, k1) of h_logical to the pages of source `src`, like a prefill chunk.
     void write_keys(int src, int k0, int k1) {
+        write_key_rows(d_pool, h_pt.data() + static_cast<size_t>(src) * kMaxPages, h_logical, k0, k1);
+    }
+    // Keys [k0, k1) of `keys` (logical page order) to the pool pages listed in `page_row`.
+    static void write_key_rows(PackedIndexPage* pool, const int32_t* page_row, const std::vector<PackedIndexPage>& keys,
+                               int k0, int k1) {
         for (int k = k0; k < k1;) {
             const int pg = k >> 6, r0 = k & 63, n = std::min(64 - r0, k1 - k);
-            const PackedIndexPage& h = h_logical[static_cast<size_t>(pg)];
-            PackedIndexPage* d = d_pool + h_pt[static_cast<size_t>(src) * kMaxPages + pg];
+            const PackedIndexPage& h = keys[static_cast<size_t>(pg)];
+            PackedIndexPage* d = pool + page_row[pg];
             CHECK_CUDA(cudaMemcpyAsync(&d->values[r0][0], &h.values[r0][0], n * sizeof(h.values[0]), cudaMemcpyHostToDevice, 0));
             CHECK_CUDA(cudaMemcpyAsync(&d->scales[r0][0], &h.scales[r0][0], n * sizeof(h.scales[0]), cudaMemcpyHostToDevice, 0));
             k += n;
@@ -1429,6 +1436,192 @@ void run_part4_edge_shapes(Q8Bench& B) {
     std::printf("  [PASS] %zu edge shapes: Q8 and Q8 pruned equal Q4\n", sizeof(shapes) / sizeof(shapes[0]));
 }
 
+// Q8 -> Q4 -> Q8. Chunks with fewer than kPrefillIndexerQ8MinM rows per rank run the pruned Q4 kernel, which
+// writes its certificates to offset 0 of the workspace: the area where the Q8 path keeps those of source 0.
+// Both paths share one workspace here, as in launch_prefill_mxf4_full_indexer(); the reference is what
+// DS41_PREFILL_INDEXER_Q8=0 launches, with every certificate rebuilt in a workspace of its own.
+struct FallbackScene {
+    static constexpr int kSlots = 2, kSources = 3; // layers 2, 8 and 14
+    static constexpr int kPages = 512;             // per slot and source: 64K tokens at ratio 2
+    static constexpr int kTp = 4, kRank = 1;
+    static constexpr int kLayers[kSources] = {2, 8, 14};
+
+    Q8Bench&         B;
+    PackedIndexPage* d_pool = nullptr;
+    int32_t*         d_pt   = nullptr;
+    int32_t*         d_slot = nullptr;
+    Csa2PrefillCertWorkspace ref;    // DS41_PREFILL_INDEXER_Q8=0
+    Csa2PrefillCertWorkspace shared; // DS41_PREFILL_INDEXER_Q8=1: one area per KV source
+    std::vector<int32_t> h_pt;
+    std::vector<PackedIndexPage> keys[kSlots][kSources];
+
+    explicit FallbackScene(Q8Bench& bench) : B(bench) {
+        const int n = kSlots * kNumKvSources * kPages;
+        CHECK_CUDA(cudaMalloc(&d_pool, static_cast<size_t>(n) * sizeof(PackedIndexPage)));
+        CHECK_CUDA(cudaMalloc(&d_pt, static_cast<size_t>(n) * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_slot, Q8Bench::kMaxM * sizeof(int32_t)));
+        CHECK(ref.alloc(kPages) && shared.alloc(kNumKvSources * kPages), "certificate workspace allocation failed");
+        h_pt.resize(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) h_pt[static_cast<size_t>(i)] = static_cast<int32_t>((i * 1237ll + 11) % n);
+        CHECK_CUDA(cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        // Every slot and source has hot pages of its own, so foreign certificates rule out pages that matter.
+        for (int slot = 0; slot < kSlots; ++slot) {
+            for (int src = 0; src < kSources; ++src) {
+                B.gen_keys(kPages, src == 0 ? KeyDist::kClusteredRope : KeyDist::kNeedle, 0xFA11u + 16u * slot + src);
+                keys[slot][src] = B.h_logical;
+            }
+        }
+    }
+    ~FallbackScene() {
+        ref.release(); shared.release();
+        cudaFree(d_pool); cudaFree(d_pt); cudaFree(d_slot);
+    }
+
+    void write(int slot, int src, int k0, int k1) {
+        Q8Bench::write_key_rows(d_pool, h_pt.data() + static_cast<size_t>(slot * kNumKvSources + src) * kPages,
+                                keys[slot][src], k0, k1);
+    }
+    Csa2PrefillCertWorkspace area(int src) const { // not an owner: never released
+        Csa2PrefillCertWorkspace w{};
+        w.d_super_c = shared.d_super_c + src * (kPages / kSuperPagePages);
+        w.d_r_lo    = shared.d_r_lo + src * kPages;
+        w.d_r_hi    = shared.d_r_hi + src * kPages;
+        w.max_pages = kPages;
+        return w;
+    }
+    static bool prunes(int c_len) {
+        const int aligned = ((c_len + 63) / 64 + kSuperPagePages - 1) / kSuperPagePages * kSuperPagePages;
+        return should_use_prefill_csa2_prune(-1, 2 * c_len, c_len, aligned, kPages);
+    }
+
+    void launch_q4(int which, const Csa2PrefillCertWorkspace& ws, int M, int slot, int c_len, int src) {
+        if (prunes(c_len)) {
+            CHECK_CUDA(launch_prefill_indexer_mxf4_csa2_pruned(
+                B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, ws, B.d_topk[which], B.d_topk_n[which], B.d_cblk, B.d_ccnt,
+                M, slot, c_len, kLayers[src], src, 2, kPages, 0));
+        } else {
+            launch_prefill_indexer_mxf4_q4_256t(B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, B.d_topk[which],
+                                                B.d_topk_n[which], B.d_cblk, B.d_ccnt, M, kLayers[src], src, 2, kPages, 0);
+        }
+    }
+    // The launches of the runtime with DS41_PREFILL_INDEXER_Q8=1. `q4_resets` = false is v0.13.0.
+    void launch_default(int which, CertTracker& tr, bool q4_resets, int M, int slot, int c_len, int src) {
+        if (M < kPrefillIndexerQ8MinM) {
+            if (prunes(c_len) && q4_resets) tr.reset();
+            launch_q4(which, area(0), M, slot, c_len, src);
+        } else if (prunes(c_len)) {
+            const Csa2PrefillCertWorkspace ws = area(src);
+            CHECK_CUDA(launch_build_page_certs(d_pt, d_pool, ws, slot, src, kPages, c_len, tr.plan(slot, src, c_len), 0));
+            tr.commit(slot, src, c_len);
+            CHECK_CUDA(launch_prefill_indexer_mxf4_csa2_pruned_q8(
+                B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, ws, B.d_topk[which], B.d_topk_n[which], M, c_len, kLayers[src],
+                src, 2, kPages, 0));
+        } else {
+            CHECK_CUDA(launch_prefill_indexer_mxf4_q8_512t(B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, B.d_topk[which],
+                                                           B.d_topk_n[which], M, kLayers[src], src, 2, kPages, 0));
+        }
+    }
+
+    long count_diffs(int M) const {
+        const auto na = B.fetch(B.d_topk_n[0], M), nb = B.fetch(B.d_topk_n[1], M);
+        const auto a = B.fetch(B.d_topk[0], static_cast<size_t>(M) * kIndexTopK);
+        const auto b = B.fetch(B.d_topk[1], static_cast<size_t>(M) * kIndexTopK);
+        long diffs = 0;
+        for (int m = 0; m < M; ++m) {
+            CHECK(na[m] >= 0 && na[m] <= kIndexTopK, "topk_n of row %d is %d", m, na[m]);
+            if (na[m] != nb[m]) { diffs += kIndexTopK; continue; }
+            for (int k = 0; k < na[m]; ++k) {
+                const size_t i = static_cast<size_t>(m) * kIndexTopK + k;
+                diffs += (a[i] != b[i]) ? 1 : 0;
+            }
+        }
+        return diffs;
+    }
+    bool certs_equal(int c_len, int src) const {
+        const Csa2PrefillCertWorkspace w = area(src);
+        const size_t pages = static_cast<size_t>(CertTracker{}.plan(0, src, c_len).end_page);
+        auto same = [](const void* x, const void* y, size_t bytes) {
+            std::vector<uint8_t> a(bytes), b(bytes);
+            CHECK_CUDA(cudaMemcpy(a.data(), x, bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(b.data(), y, bytes, cudaMemcpyDeviceToHost));
+            return std::memcmp(a.data(), b.data(), bytes) == 0;
+        };
+        return same(ref.d_super_c, w.d_super_c, pages / kSuperPagePages * sizeof(PackedIndexPage)) &&
+               same(ref.d_r_lo, w.d_r_lo, pages * sizeof(float)) && same(ref.d_r_hi, w.d_r_hi, pages * sizeof(float));
+    }
+
+    struct Chunk { int slot, rows; };
+    struct Result { long compared = 0, diffs[kSources]{}, stale[kSources]{}; int q8 = 0, q4 = 0; };
+
+    // Runs the chunks in order. Slot 1 starts with `cached` positions, like a restored conversation.
+    Result run(const char* tag, const std::vector<Chunk>& chunks, int cached, bool q4_resets) {
+        CertTracker tr;
+        Result r;
+        int len[kSlots] = {0, cached};
+        for (int src = 0; src < kSources; ++src) write(1, src, 0, cached / 2);
+        uint32_t seed = 0xF00u;
+        for (const Chunk& ch : chunks) {
+            const int before = len[ch.slot], after = before + ch.rows, M = ch.rows / kTp, c_len = after / 2;
+            CHECK(c_len <= kPages * 64 && M <= Q8Bench::kMaxM, "%s: the scene is too small", tag);
+            const std::vector<int32_t> slots(static_cast<size_t>(M), ch.slot);
+            CHECK_CUDA(cudaMemcpy(d_slot, slots.data(), slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            std::vector<int32_t> pos(static_cast<size_t>(M));
+            for (int i = 0; i < M; ++i) pos[static_cast<size_t>(i)] = before + kTp * i + kRank;
+            B.set_positions(pos);
+            for (int src = 0; src < kSources; ++src) {
+                tr.note_write(ch.slot, src, before / 2);
+                write(ch.slot, src, before / 2, c_len);
+                B.gen_queries(M, KeyDist::kClusteredRope, false, ++seed);
+                B.clear(0, M);
+                launch_q4(0, ref, M, ch.slot, c_len, src);
+                B.clear(1, M);
+                launch_default(1, tr, q4_resets, M, ch.slot, c_len, src);
+                CHECK_CUDA(cudaDeviceSynchronize());
+                r.diffs[src] += count_diffs(M);
+                r.compared += static_cast<long>(M) * kIndexTopK;
+                if (M >= kPrefillIndexerQ8MinM && prunes(c_len)) r.stale[src] += certs_equal(c_len, src) ? 0 : 1;
+                ++(M >= kPrefillIndexerQ8MinM ? r.q8 : r.q4);
+            }
+            len[ch.slot] = after;
+        }
+        return r;
+    }
+};
+
+void run_part4_q4_fallback(Q8Bench& B) {
+    FallbackScene S(B);
+    struct Scenario { const char* tag; std::vector<FallbackScene::Chunk> chunks; int cached; };
+    const Scenario scenarios[] = {
+        {"same slot", {{0, 16384}, {0, 16384}, {0, 16384}, {0, 1000}, {0, 8192}, {0, 2048}}, 0},
+        {"second slot in between", {{0, 16384}, {0, 16384}, {1, 1200}, {0, 16384}, {1, 8192}, {0, 700}, {1, 2048}}, 40000},
+    };
+    for (const Scenario& s : scenarios) {
+        const FallbackScene::Result r = S.run(s.tag, s.chunks, s.cached, true);
+        CHECK(r.q8 > 0 && r.q4 > 0, "%s: %d Q8 and %d Q4 launches", s.tag, r.q8, r.q4);
+        for (int src = 0; src < FallbackScene::kSources; ++src) {
+            CHECK(r.diffs[src] == 0, "Q8 -> Q4 -> Q8, %s: %ld top-512 indices of layer %d differ", s.tag, r.diffs[src],
+                  FallbackScene::kLayers[src]);
+            CHECK(r.stale[src] == 0, "Q8 -> Q4 -> Q8, %s: layer %d used stale certificates", s.tag, FallbackScene::kLayers[src]);
+        }
+        // Control: without the reset (v0.13.0) the same chunks must give wrong indices, in layer 2 only.
+        const FallbackScene::Result c = S.run(s.tag, s.chunks, s.cached, false);
+        CHECK(c.stale[0] > 0 && c.diffs[0] > 0, "%s: the control does not detect stale certificates", s.tag);
+        CHECK(c.stale[1] == 0 && c.stale[2] == 0 && c.diffs[1] == 0 && c.diffs[2] == 0, "%s: unexpected control result", s.tag);
+        std::printf("  [PASS] Q8 -> Q4 -> Q8, %s: 0 of %ld top-512 indices differ (%d Q8 + %d Q4 launches);"
+                    " control without the reset: %ld differ\n", s.tag, r.compared, r.q8, r.q4, c.diffs[0]);
+    }
+}
+
+// Exactness of mixed chunk sizes only, without the benchmark and its speed gate.
+void run_part4_q4_fallback_only() {
+    init_longctx_mxf4_attributes();
+    CHECK_CUDA(init_csa2_prefill_prune_attributes());
+    Q8Bench B;
+    B.init();
+    run_part4_q4_fallback(B);
+    B.destroy();
+}
+
 bool run_part4_prefill_indexer_q8() {
     std::printf("\n================================================================================\n");
     std::printf("PART 4: DS41_PREFILL_INDEXER_Q8 (Q8 kernels + incremental certificates vs Q4)\n");
@@ -1439,6 +1632,7 @@ bool run_part4_prefill_indexer_q8() {
     B.init();
     run_part4_incremental_certs(B);
     run_part4_edge_shapes(B);
+    run_part4_q4_fallback(B);
 
     // One rank's rows of a 16K-token chunk at the end of the context: every 4th position.
     constexpr int M = 4096, kChunk = 4 * M, kRank = 1;
@@ -1521,12 +1715,18 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* only = (argc > 1) ? argv[1] : nullptr;
     std::printf("=== Pass 16E Blackwell GB10 GPU 0-ULP Verification & Silicon Benchmark ===\n");
+    if (only && std::strcmp(only, "1") != 0 && std::strcmp(only, "2") != 0 && std::strcmp(only, "4") != 0 &&
+        std::strcmp(only, "q8") != 0 && std::strcmp(only, "fallback") != 0) {
+        std::fprintf(stderr, "unknown part '%s': use 1, 2, 4 (or q8) or fallback\n", only);
+        return 2;
+    }
     if (!only || std::strcmp(only, "1") == 0) run_part1_csa2_prefill_pruner();
     if (!only || std::strcmp(only, "2") == 0) run_part2_and_part3_ring_direct_strided_and_combined();
     if (!only || std::strcmp(only, "4") == 0 || std::strcmp(only, "q8") == 0) {
         // Exactness failures exit with 1 at once; a missed speed gate alone is exit code 3.
         if (!run_part4_prefill_indexer_q8()) return 3;
     }
+    if (only && std::strcmp(only, "fallback") == 0) run_part4_q4_fallback_only();
     std::printf("\nALL PASS 16E GB10 GPU TESTS PASSED (0/512 DIFFS, 0-ULP EXACT)!\n");
     return 0;
 }
