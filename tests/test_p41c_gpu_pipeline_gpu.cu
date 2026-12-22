@@ -77,7 +77,7 @@ int main() {
         expected.prepare(p);
         expected.reference(c, step%2);
         check_cuda(cudaMemcpyAsync(kv, &host->kv, sizeof(KvImage), cudaMemcpyHostToDevice, stream));
-        verify_and_seed<<<1, 1, 0, stream>>>(p, winners, c.blk, kDsparkNoiseTokenId, dev);
+        verify_and_seed<<<1, 1, 0, stream>>>(p, winners, c.blk, kDsparkNoiseTokenId, false, dev);
         auto view = KvImage::view(kv, step%2);
         rollback<<<p.primary*view.layers+3+kNumKvSources, 256, 0, stream>>>(p, dev, view);
         publish_verified<><<<1, 1, 0, stream>>>(dev, out, seq);

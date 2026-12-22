@@ -673,9 +673,11 @@ __global__ void rt_dspark_bidir_attn_kernel(
         }
     }
 
-    // The physical stride is rectangular. Only the solo KV extent is visible.
+    // The physical stride is rectangular. Only the solo KV extent is visible, and
+    // with protected slots queries 0..4 see only draft keys 0..4.
     const __nv_bfloat16* draft_base = draft_kv + static_cast<size_t>(b * blk) * kHeadDim;
-    for (int j = 0; j < window.extent; ++j) {
+    const int n_visible = window.visible(m_d - b * q_stride);
+    for (int j = 0; j < n_visible; ++j) {
         attend_vec(draft_base + static_cast<size_t>(j) * kHeadDim);
     }
 

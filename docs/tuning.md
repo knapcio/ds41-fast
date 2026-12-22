@@ -141,6 +141,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_KV_BATCH_SNAPSHOT` | `1` | on | Batched speculative KV snapshot kernel for multi-slot decode (`0-ULP` bit-exact) |
 | `DS41_MULTISLOT_SYNC_OPT` | `0` | opt-in | Master switch enabling A1 prologue commit folding alongside default-on A3 batched KV snapshot |
 | `DS41_DSPARK_PROLOGUE_COMMIT_FIX` | `0` | opt-in | Folds deferred DSpark window commits into the captured draft prologue instead of a separate flush |
+| `DS41_DSPARK_K7_PROTECT_MASK` | `0` | opt-in | In draft blocks of 6 to 8, slots 0..4 attend only to draft keys 0..4 (their trained K=5 context) |
 | `DS41_C1_ADAPT_DEPTH` | `1` | on | Request-local C=1 adaptive draft depth controller (`K=5..DS41_C1_ADAPT_MAX_K`, `TVD=0`, `BINV=1`) |
 | `DS41_C1_ADAPT_MAX_K` | `8` | value | Maximum C=1 adaptive draft width (`5..8`; `K=8` is linear-only and gated by `M=9` `TreeCostV2` pricing + 5% promotion gate) |
 | `DS41_C1_PLD` | `1` | on | Allocation-free per-request indexed Prompt Lookup Decoding with neural bypass (`C=1`, `TVD=0`, `BINV=1`) |
@@ -399,6 +400,7 @@ Keep these unset (`0`) in production; enable selectively during profiling or res
 | `DS41_PROFILE_STEP` | `0` | Per-step latency breakdown logging (allocates GPU timestamp buffers when `1`). |
 | `DS41_PROFILE_OPS` | `0` | Detailed per-operator timing on rank 0. For paired LPT kernels, `comb` includes W1W3, the shared expert join, W2 and any send-credit wait and signaling. It excludes collective completion. Profiling synchronizes the head and can delay peers. |
 | `DS41_PROFILE_SKEW` | `0` | Per-hop RoCE rank-skew sampling. |
+| `DS41_DSPARK_K7_PROTECT_MASK` | `0` | Opt-in (`1`), same value on all four ranks (part of the startup agreement when on). DSpark was trained on blocks of five. In a block of 6 to 8 every slot attends to every noise key, which changes the context of slots 0..4. With `1`, slots 0..4 see draft keys 0..4 only, and slots 5..7 still see the whole block. Blocks of five are not affected. Only draft proposals change, so output tokens stay the same with the default `gumbel` verifier. Offline replay at a fixed `K=7`: `+0.063` accepted drafts per step on thinking (90% CI `0.047..0.079`), `+0.040` on code (`-0.012..0.093`). Not measured on four nodes yet. |
 | `DS41_DSPARK_GUMBEL_1AG` | `0` | Experimental single-AllGather C1 Shared-Gumbel rollout (set identically on all 4 ranks). |
 | `DS41_GATE_SEP` | `0` | Separate router gate stream (empirically slower on GB10; kept for A/B only). |
 | `DS41_CERT_HI4_LOW_M` | `0` | Decoupled low-M 4-bit certified head plane (empirically slower than INT8 at `M >= 4`). |

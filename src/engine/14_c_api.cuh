@@ -1128,6 +1128,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &opt_tree_tag, sizeof(opt_tree_tag));
                 }
+                local_agree.binary_digest_u64 = ds41::predraft_p27d::fold_dspark_k7_protect_agreement(
+                    local_agree.binary_digest_u64, eng->tp4_runtime.dspark_k7_protect_mask_enabled());
                 // A queued draft adds collectives to CMD_FORWARD. Reject mixed
                 // binaries or incompatible graph modes before any request runs.
                 if (eng->tp4_runtime.c1_pipeline() || eng->gumbel_top8_cfg.ingraph_ycont) {
@@ -1507,6 +1509,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (eng->c1_opt_tree_cfg.enabled) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u/%u c1_opt_tree=1 (T=0 joint depth + sibling plan)\n",
                     cfg->rank, cfg->world_size);
+            }
+            if (eng->tp4_runtime.gumbel_1ag_ready() || eng->tp4_runtime.dspark_k7_protect_mask_enabled()) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u/%u dspark_draft gumbel_1ag=%d k7_protect_mask=%d\n",
+                    cfg->rank, cfg->world_size,
+                    eng->tp4_runtime.gumbel_1ag_ready() ? 1 : 0,
+                    eng->tp4_runtime.dspark_k7_protect_mask_enabled() ? 1 : 0);
             }
         } else {
             // No-pack bringup fallback (keeps test_so_gpu_e2e 100% compatible!)

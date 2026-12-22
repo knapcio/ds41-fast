@@ -1908,6 +1908,7 @@ public:
     bool effective_dspark_direct_mr() const noexcept;
     int  effective_dspark_mk_int8_tristate() const noexcept;
     int  effective_dspark_c16_blk() const noexcept;
+    bool dspark_k7_protect_mask_enabled() const noexcept { return dspark_cfg_.k7_protect_mask; }
     bool has_inflight_dspark_win_slots() const noexcept;
     bool flush_and_sync_pending_dspark_window(
         std::string* err_out = nullptr,
@@ -3128,6 +3129,7 @@ private:
         bool prefill_attn_opt  = false;
         bool binv_exact        = false;
         int  binv_exact_val    = 0;
+        bool k7_protect_mask   = false; // DS41_DSPARK_K7_PROTECT_MASK
     };
     bool dspark_pdl_for_m(int M) const noexcept {
         return dspark_cfg_.decode_pdl && M > 0 && M <= 16;

@@ -137,6 +137,7 @@ int main() {
         "DS41_LMHEAD_PDL",
         "DS41_KV_BATCH_SNAPSHOT",
         "DS41_DSPARK_PROLOGUE_COMMIT_FIX",
+        "DS41_DSPARK_K7_PROTECT_MASK",
         "DS41_MULTISLOT_SYNC_OPT",
         "DS41_PREFILL_SRTF",
         "DS41_C64_COPY_ONLY",
@@ -228,6 +229,7 @@ int main() {
         assert(std::fabs(dcc.p_thresh - 0.75) < 1e-9);
         assert(std::fabs(dcc.max_temp - 0.70) < 1e-9);
         assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == false);
+        assert(ds41::predraft_p27d::env_dspark_k7_protect_mask() == false);
         assert(ds41::routing::env_w4_prune_stats_enabled() == false);
     }
     // v0.11.0 promoted defaults: C1 adaptive depth/PLD, Target LM Head PDL, and A3 KV batch snapshot.
