@@ -11,6 +11,9 @@
 //   EARLY_WORK_BREAK=1 ...              positive control: masks 1 and 15 must fail, the others pass
 //   test_early_work_gpu PACK bench M LATE_US [REPS]   ms/step per mask only, interleaved A..F F..A
 //
+// With DS41_DSPARK_PREP_FAST=1 the comparison also covers passes of 17 to 63 rows in up to seven slots,
+// and `bench` times the wide staged seed (masks +16) as well.
+//
 // PACK: a rank 0 pack with DSpark (`MINI` packs whose layers alias a few experts are enough).
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_early_work.hpp"
@@ -147,7 +150,10 @@ struct Rig {
     }
 
     // Decode steps after a 40-token prompt. rows[i] verify rows: up to 9 (K = 8) in slot 0, of which
-    // acc[i] are kept, the rest in slot 1, of which about half are kept. Only slot 0 is drafted.
+    // acc[i] are kept, the rest in the side slots, up to 9 each, of which about half are kept. Only
+    // slot 0 is drafted. Slot 2 is left to the fork siblings.
+    static constexpr int kSideSlots[6] = {1, 3, 4, 5, 6, 7};
+    static constexpr int kMaxTestRows = 9 * 7;
     std::vector<Step> run(unsigned mask, const std::vector<int>& rows, const std::vector<int>& acc, const std::vector<int>& events,
                           bool state, double* ms) {
         std::string err;
@@ -164,12 +170,14 @@ struct Rig {
         // A slot reset leaves old entries in the window rings. The drafter never reads them, but the hash does.
         for (int l = 0; l < ds41::kDsparkLayers; ++l)
             CU(cudaMemset(const_cast<__nv_bfloat16*>(rt.d_dspark_win_kv(l)), 0, 2 * size_t(ds41::kSwaWindow) * ds41::kHeadDim * 2));
-        prefill(1, 40, 0);
+        const int n_side = std::max(1, (*std::max_element(rows.begin(), rows.end()) - 9 + 8) / 9);
+        if (n_side > 6) DIE("at most %d rows", kMaxTestRows);
+        for (int i = 0; i < n_side; ++i) prefill(kSideSlots[i], 40, 0);
         prefill(0, 40, 0);
-        int32_t last = 17, base = 40, base1 = 40;
+        int32_t last = 17, base = 40, base1[6] = {40, 40, 40, 40, 40, 40};
         // Live window entries per slot, as Ds41Tp4Runtime counts them: the last `live` positions. A rolled-back
         // row leaves the window, and with it the 128 positions older entry its ring slot held before.
-        int live = 40, live1 = 40;
+        int live = 40, live1[6] = {40, 40, 40, 40, 40, 40};
         constexpr int K = 5;
         int32_t draft[16]{}; float conf[16]{};
         ds41::SampleParams sp{1234u, 0.0f, 1.0f, 0};
@@ -183,12 +191,14 @@ struct Rig {
             st.draft.assign(draft, draft + K); st.conf.assign(conf, conf + K);
             CU(cudaDeviceSynchronize());
             constexpr int W = ds41::kSwaWindow, H = ds41::kHeadDim;
-            std::vector<uint16_t> win(2 * size_t(W) * H); // slots 0 and 1
+            std::vector<uint16_t> win(8 * size_t(W) * H); // all slots
             for (int l = 0; l < ds41::kDsparkLayers; ++l) {
                 CU(cudaMemcpy(win.data(), rt.d_dspark_win_kv(l), win.size() * 2, cudaMemcpyDeviceToHost));
-                for (int slot = 0; slot < 2; ++slot)
-                    for (int q = (slot ? base1 - live1 : base - live); q < (slot ? base1 : base); ++q)
+                for (int i = -1; i < n_side; ++i) {
+                    const int slot = i < 0 ? 0 : kSideSlots[i], end = i < 0 ? base : base1[i];
+                    for (int q = end - (i < 0 ? live : live1[i]); q < end; ++q)
                         st.window = fnv(win.data() + (size_t(slot) * W + q % W) * H, H * 2, st.window + 1);
+                }
             }
             return st;
         };
@@ -197,14 +207,16 @@ struct Rig {
         auto t0 = Clock::now();
         int timed = 0;
         for (size_t i = 0; i < rows.size(); ++i) {
-            const int M = rows[i], m0 = std::min(M, 9), m1 = M - m0, keep = std::min(acc[i], m0), keep1 = (m1 + 1) / 2;
+            const int M = rows[i], m0 = std::min(M, 9), keep = std::min(acc[i], m0), n_used = (M - m0 + 8) / 9;
+            const auto side_rows = [&](int j) { return std::min(9, M - m0 - 9 * j); }; // j < n_used
             if (ms && i == 2) { CU(cudaDeviceSynchronize()); t0 = Clock::now(); }
             if (ms && i >= 2) ++timed;
             std::vector<int32_t> vs(M, 0), vt(M), vp(M);
             std::vector<ds41::SampleParams> vsp(M, sp);
             for (int m = 0; m < M; ++m) {
-                vs[m] = m < m0 ? 0 : 1;
-                vp[m] = m < m0 ? base + m : base1 + m - m0;
+                const int j = (m - m0) / 9;
+                vs[m] = m < m0 ? 0 : kSideSlots[j];
+                vp[m] = m < m0 ? base + m : base1[j] + (m - m0) % 9;
                 vt[m] = m == 0 ? last : (m <= std::min(K, m0 - 1) ? draft[m - 1] : (vp[m] * 31 + m * 977) % 120000);
             }
             const int ev = events.empty() ? kNone : events[i];
@@ -221,8 +233,9 @@ struct Rig {
                 if (!rt.kv_pool().prepare_fork_slots(0, 1, &fslot, base, &j, rt.stream(), &len)) DIE("prepare fork");
             }
             spin_us(seam_plan_us);
-            if (!rt.kv_pool().snapshot_slot_for_spec(0, m0 - 1 - int(fork), rt.stream()) ||
-                (m1 && !rt.kv_pool().snapshot_slot_for_spec(1, m1 - 1, rt.stream()))) DIE("snapshot");
+            if (!rt.kv_pool().snapshot_slot_for_spec(0, m0 - 1 - int(fork), rt.stream())) DIE("snapshot");
+            for (int j = 0; j < n_used; ++j)
+                if (!rt.kv_pool().snapshot_slot_for_spec(kSideSlots[j], side_rows(j) - 1, rt.stream())) DIE("snapshot");
             ForwardOutput f{};
             fwd_t0 = Clock::now();
             if (!rt.forward_tokens(vs.data(), vt.data(), vp.data(), M, vsp.data(), &f, nullptr, nullptr, &err)) DIE("verify M=%d: %s", M, err.c_str());
@@ -243,7 +256,7 @@ struct Rig {
             if (ev == kCancelAfterVerify) { // nothing is committed: the staged seed must not leak into the next request
                 prefill(0, 41, 9 + int(i));
                 base = live = 41; last = 33;
-                if (m1) prefill(1, 40, 3), base1 = live1 = 40;
+                for (int j = 0; j < n_used; ++j) prefill(kSideSlots[j], 40, 3), base1[j] = live1[j] = 40;
                 do_draft();
                 if (state) out.push_back(observe(f));
                 continue;
@@ -256,9 +269,12 @@ struct Rig {
                 for (int k = 0; k < n; ++k) { cs.push_back(slot); cr.push_back(first + k); cp.push_back(b0 + k); }
             };
             finish(0, 0, base, keep);
-            if (m1) finish(1, m0, base1, keep1);
+            for (int j = 0; j < n_used; ++j) finish(kSideSlots[j], m0 + 9 * j, base1[j], (side_rows(j) + 1) / 2);
             if (!rt.commit_dspark_window_from_batch(cs.data(), cr.data(), cp.data(), int(cs.size()), &err, true)) DIE("commit: %s", err.c_str());
-            if (m1) base1 += keep1, live1 = std::min(live1 + keep1, ds41::kSwaWindow);
+            for (int j = 0; j < n_used; ++j) {
+                const int n = (side_rows(j) + 1) / 2;
+                base1[j] += n; live1[j] = std::min(live1[j] + n, ds41::kSwaWindow);
+            }
             base += keep; live = std::min(live + keep, ds41::kSwaWindow);
             last = f.sampled[keep - 1].token_id;
             if (ev == kRollback && keep >= 2) {
@@ -289,6 +305,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::printf("usage: %s PACK [bench M LATE_US [REPS]]\n", argv[0]); return 2; }
     Rig rig(argv[1]);
     int bad = 0;
+    const bool wide = (ds41::early_work::mask() & ds41::early_work::kSeedWide) != 0u; // DS41_DSPARK_PREP_FAST=1
     const bool bench = argc > 4 && !std::strcmp(argv[2], "bench");
     if (!bench) {
     const bool poison_only = argc > 2 && !std::strcmp(argv[2], "poison");
@@ -305,6 +322,15 @@ int main(int argc, char** argv) {
     // Then one long request without a cancel: rollbacks with a full 128-entry window.
     rows.push_back(9); acc.push_back(9); events.push_back(kCancelAfterVerify);
     for (int i = 0; i < 60; ++i) { rows.push_back(3 + i % 7); acc.push_back(3 + i % 7); events.push_back(i % 3 == 2 ? kRollback : kNone); }
+    if (wide) { // every bucket of the draft prologue above 16 rows, with and without events
+        int i = 0;
+        for (int pass = 0; pass < 2; ++pass)
+            for (int M : {17, 20, 24, 28, 31, 32, 33, 40, 48, 56, 63})
+                for (int keep : {1, 5, 9}) {
+                    rows.push_back(M); acc.push_back(keep);
+                    events.push_back(pass && ++i % 3 == 0 ? (i % 2 ? kCancelAfterVerify : kInvalidate) : kNone);
+                }
+    }
     const auto ref = rig.run(0u, rows, acc, events, true, nullptr);
     std::printf("%d rollbacks with a full window\n", rig.full_rollbacks);
     if (rig.full_rollbacks < 5) { std::printf("too few rollbacks with a full window\n"); ++bad; }
@@ -325,7 +351,9 @@ int main(int argc, char** argv) {
     for (int t : ref[5].tok) std::printf(" %d", t);
     std::printf("\n"); std::fflush(stdout);
     // Mask 0 comes first: it is the control. If it differs, the loop itself does not repeat.
-    for (unsigned mask : {0u, 1u, 2u, 4u, 8u, 15u}) {
+    std::vector<unsigned> masks = {0u, 1u, 2u, 4u, 8u, 15u};
+    if (wide) masks.insert(masks.end(), {18u, 31u});
+    for (unsigned mask : masks) {
         if (poison_only) break;
         for (double late : {0.0, 900.0}) {
             rig.host_gathers = 0; rig.l1_ready_us = late;
@@ -336,10 +364,10 @@ int main(int argc, char** argv) {
             const auto& s1 = rig.rt.early_work_stats();
             uint64_t l14 = 0, seeds = 0, commits = 0;
             for (size_t i = 0; i < rows.size(); ++i) {
-                const bool in = rows[i] <= ds41::early_work::kMaxRows;
-                l14 += (mask & 1u) && in;
-                seeds += (mask & 2u) && in && rows[i] >= 2;
-                commits += (mask & 2u) && in && rows[i] >= 2 && events[i] != kCancelAfterVerify;
+                const bool seed = rows[i] >= 2 && rows[i] <= ds41::early_work::seed_row_limit(mask);
+                l14 += (mask & 1u) && rows[i] <= ds41::early_work::kMaxRows;
+                seeds += seed;
+                commits += seed && events[i] != kCancelAfterVerify;
             }
             const bool path = s1.l14 - s0.l14 >= l14 && s1.seeds - s0.seeds == seeds && s1.staged_commits - s0.staged_commits == commits &&
                               ((s1.prefetches != s0.prefetches) == ((mask & 12u) != 0u)) && (rig.host_gathers != 0) == ((mask & 1u) != 0u);
@@ -355,8 +383,9 @@ int main(int argc, char** argv) {
     }
     }
     if (bench) {
-        const unsigned masks[] = {0, 1, 2, 4, 8, 15};
-        constexpr size_t N = sizeof(masks) / sizeof(masks[0]);
+        std::vector<unsigned> masks = {0, 1, 2, 4, 8, 15};
+        if (wide) masks.insert(masks.end(), {18, 31});
+        const size_t N = masks.size();
         const int M = std::atoi(argv[3]), reps = argc > 5 ? std::atoi(argv[5]) : 8;
         rig.l1_ready_us = std::atof(argv[4]); rig.seam_accept_us = 60; rig.seam_plan_us = 60;
         const std::vector<int> r(40, M), a(40, std::max(1, M / 2));

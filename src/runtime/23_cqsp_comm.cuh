@@ -560,7 +560,8 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
     int layer_id,
     int src_idx,
     int ratio,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool small_class
 ) {
     if (m_q <= 0) return;
     const auto* iq_pk = static_cast<const ds41::longctx::PackedIndexQuery*>(d_iq_packed);
@@ -611,6 +612,24 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
         }
         return;
     }
+    if (small_class && iq_pk != nullptr && slot_id >= 0 && lctx_ws_max_m_ > 0 && max_c_len <= lctx_ws_max_c_len_) {
+        // DS41_FORCE_PREFILL_FAST bit 2. All rows belong to one slot. The page cutoffs live in the
+        // radix workspace, so the kept certificates of the eight-query path stay valid.
+        const auto ws = workspace();
+        const bool cert_prune = csa2_cert_layer(layer_id) && env_longctx_cert_prune();
+        for_each_lctx_tile(m_q, lctx_ws_max_m_, [&](int m0, int cm, int qgrp) {
+            ds41::longctx::launch_decode_indexer_mxf4_radix(
+                iq_pk + m0, d_iw + static_cast<size_t>(m0) * kIndexHeads, d_slot_ids + m0, d_positions + m0,
+                kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), ws,
+                d_topk + static_cast<size_t>(m0) * kIndexTopK, d_topk_n + m0,
+                d_cblk ? d_cblk + static_cast<size_t>(m0) * kCandidateTopKBlocks : nullptr,
+                d_ccnt ? d_ccnt + m0 : nullptr,
+                cm, max_c_len, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(),
+                0, 1, nullptr, nullptr, stream, /*allow_shared_slot=*/qgrp > 1, /*graph_safe=*/false,
+                qgrp, /*fork_aware=*/false, cert_prune);
+        });
+        return;
+    }
     const int total_pages = (max_c_len + 63) >> 6;
     const int num_super_pages_aligned =
         ((total_pages + ds41::csa2_prune::kSuperPagePages - 1) / ds41::csa2_prune::kSuperPagePages) *
@@ -622,54 +641,29 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
             ds41::csa2_prune::env_prefill_csa2_prune_mode(),
             max_ctx_tokens, max_c_len, num_super_pages_aligned, csa2_cert_max_pages_,
             ds41::csa2_prune::env_prefill_csa2_prune_min_ctx());
-    if (prefill_indexer_q8_ && iq_pk != nullptr && slot_id >= 0 && src_idx >= 0 &&
-        m_q >= ds41::longctx::kPrefillIndexerQ8MinM) {
-        cudaError_t st = cudaSuccess;
-        if (use_csa2_prune) {
-            auto& certs = kv_pool_.csa2_certs();
-            const size_t first = static_cast<size_t>(src_idx) * static_cast<size_t>(csa2_cert_max_pages_);
-            ds41::csa2_prune::Csa2PrefillCertWorkspace cws{};
-            cws.d_super_c = static_cast<ds41::longctx::PackedIndexPage*>(d_csa2_super_c_) +
-                            first / static_cast<size_t>(ds41::csa2_prune::kSuperPagePages);
-            cws.d_r_lo    = d_csa2_r_lo_ + first;
-            cws.d_r_hi    = d_csa2_r_hi_ + first;
-            cws.max_pages = csa2_cert_max_pages_;
-            // Only the pages written since the last call for this slot and source.
-            st = ds41::csa2_prune::launch_build_page_certs(
-                kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws,
-                slot_id, src_idx, kv_pool_.max_pages_per_slot(), max_c_len,
-                certs.plan(slot_id, src_idx, max_c_len), stream);
-            if (st == cudaSuccess) {
-                certs.commit(slot_id, src_idx, max_c_len);
-                st = ds41::csa2_prune::launch_prefill_indexer_mxf4_csa2_pruned_q8(
-                    iq_pk, d_iw, d_slot_ids, d_positions,
-                    kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws,
-                    d_topk, d_topk_n, m_q, max_c_len, layer_id, src_idx, ratio,
-                    kv_pool_.max_pages_per_slot(), stream);
-            } else {
-                certs.reset();
-            }
-        } else {
-            st = ds41::longctx::launch_prefill_indexer_mxf4_q8_512t(
-                iq_pk, d_iw, d_slot_ids, d_positions,
-                kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(),
-                d_topk, d_topk_n, m_q, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream);
-        }
-        if (st != cudaSuccess) ds41_record_cublaslt_fatal(st);
-        return;
-    }
+    const bool q8 = ds41::csa2_prune::prefill_indexer_takes_q8(
+        prefill_indexer_q8_ && iq_pk != nullptr, m_q, slot_id, src_idx);
     if (use_csa2_prune) {
         ds41::csa2_prune::Csa2PrefillCertWorkspace cws{};
         cws.d_super_c = static_cast<ds41::longctx::PackedIndexPage*>(d_csa2_super_c_);
         cws.d_r_lo    = d_csa2_r_lo_;
         cws.d_r_hi    = d_csa2_r_hi_;
-        cws.max_pages = csa2_cert_max_pages_;
-        cws.d_stats   = nullptr;
-        const cudaError_t st = ds41::csa2_prune::launch_prefill_indexer_mxf4_csa2_pruned(
+        cws.max_pages = csa2_cert_max_pages_; // per KV source
+        // Q8 certifies only the pages written since the last call for this slot and source. Q4 certifies
+        // all of them at the start of the workspace and drops what Q8 had kept.
+        const cudaError_t st = ds41::csa2_prune::launch_prefill_indexer_mxf4_pruned_tracked(
             iq_pk, d_iw, d_slot_ids, d_positions,
-            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws,
+            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), cws, kv_pool_.csa2_certs(), q8,
             d_topk, d_topk_n, d_cblk, d_ccnt,
             m_q, slot_id, max_c_len, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream);
+        if (st != cudaSuccess) ds41_record_cublaslt_fatal(st);
+        return;
+    }
+    if (q8) {
+        const cudaError_t st = ds41::longctx::launch_prefill_indexer_mxf4_q8_512t(
+            iq_pk, d_iw, d_slot_ids, d_positions,
+            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(),
+            d_topk, d_topk_n, m_q, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream);
         if (st != cudaSuccess) ds41_record_cublaslt_fatal(st);
         return;
     }
@@ -713,6 +707,18 @@ bool Ds41Tp4Runtime::run_allgather_bf16(
         return false;
     }
     return true;
+}
+
+// Whole rows from the start of what `run_engram_wkv_proj` reads for `lw` when it is sharded.
+l2pf_windows::Span Ds41Tp4Runtime::engram_wkv_head_span(const LayerWeights& lw, int M) const {
+    const Fp8WeightView& w = lw.engram.wkv;
+    const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
+        ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+    if (!sharded || !w.valid() || w.rows != kEngramKvOutDim || w.cols != kEngramFlatDim) return {};
+    const size_t shard = static_cast<size_t>(kEngramKvOutDim / 4) * kEngramFlatDim;
+    return l2pf_windows::span_head({w.weight + static_cast<size_t>(weights_->rank()) * shard, shard},
+                                   kEngramFlatDim, l2pf_windows::kSpanCapBytes);
 }
 
 bool Ds41Tp4Runtime::run_engram_wkv_proj(

@@ -67,6 +67,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         explicit MhcSideDecodeScope(bool& f) : flag(f) { flag = true; }
         ~MhcSideDecodeScope() { flag = false; }
     } mhc_side_decode_scope{mhc_side_decode_scope_};
+    l2pf_head_span_ = run_epilogue && do_head ? lm_head_first_span(M, keep_full_logits) : l2pf_windows::Span{};
 
     auto rejoin_aux_stream = [&](const char* ctx) noexcept -> bool {
         const bool ok = rejoin_aux_stream_checked(err_out, ctx);
@@ -325,6 +326,26 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
     return check_cuda(cudaGetLastError(), "run_decode_graph_segment", err_out);
 }
 
+l2pf_windows::Span Ds41Tp4Runtime::lm_head_first_span(int M, bool needs_all_logits) const {
+    if (!l2pf_windows::w1_tail(M)) return {};
+    using ds41::lmhead_g16::HeadPath;
+    const int V_local = weights_->head_weight().rows;
+    switch (lm_head_path(M, needs_all_logits)) {
+        case HeadPath::kG16: {
+            constexpr size_t tile = ds41::lmhead_g16::kTileBytes;
+            const auto& planes = weights_->lmhead_g16();
+            return l2pf_windows::span_head({planes.coarse, static_cast<size_t>(planes.vocab_local / 8) * tile},
+                                           tile, l2pf_windows::kHeadHintBytes);
+        }
+        case HeadPath::kInt8: {
+            size_t row = 0u;
+            const void* plane = rt_cert_int8_pass1_plane(*target_int8_head(), M, V_local, kHiddenSize, row);
+            return l2pf_windows::span_head({plane, static_cast<size_t>(V_local) * row}, row, l2pf_windows::kHeadHintBytes);
+        }
+        default: return {};
+    }
+}
+
 bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) {
     g16rt::Pass p;
     p.x          = d_x_norm_;
@@ -339,9 +360,9 @@ bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) 
     p.n_surv     = d_cert_n_surv_;
     p.sms        = sm_count_;
     p.scan_warps = lmhead_g16_warps_;
-    p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_);
+    p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_, M);
     p.wire       = d_g16_thresholds_;
-    p.gathered   = d_g16_thresholds_ + ds41::lmhead_g16::kMaxRows;
+    p.gathered   = d_g16_thresholds_ + lmhead_g16_max_rows_;
     p.out_s      = d_arg_scores_;
     p.out_id     = d_arg_ids_;
     p.stream     = stream_;
@@ -638,14 +659,15 @@ bool Ds41Tp4Runtime::forward_tokens(
     // One kernel class for BINV=1 prefill, so a short prompt gets the same bits alone and in a batch:
     //   - up to 1,024 rows run the prefill kernels at every row count (`force_prefill_class`), for one
     //     slot or many. Decode-style kernels would switch with the row count of the batch;
-    //   - from 640 rows on (sp_min_rows_from_env) the same kernels run sharded over the ranks (SP);
+    //   - from 640 rows on (sp_min_rows_from_env, 256 with DS41_FORCE_PREFILL_FAST bit 16) the same
+    //     kernels run sharded over the ranks (SP);
     //   - up to 2,048 rows, the largest batch of short prompts, KV is written in the sharded chunk's
     //     bytes and no projection reaches cuBLASLt.
     // Every input is in the forward command, so all ranks decide alike. Decode never qualifies: it has
     // no prompt length, no single-row or slice-tail head and at most kDecodeGraphMaxM rows. Vision
     // chunks and handed-over layer states always belong to one slot and keep their path, with one
-    // exception: the Engram store decides on SP by the row count alone, so a vision chunk of 640 to
-    // 1,024 rows runs SP too, on the prefill kernels like a larger vision chunk.
+    // exception: the Engram store decides on SP by the row count alone, so a vision chunk from that
+    // limit to 1,024 rows runs SP too, on the prefill kernels like a larger vision chunk.
     const bool binv_prefill = is_prefill_for_win && env_batch_invariant_exact() > 0;
     const bool binv_batch_sized = binv_prefill && M <= ds41::kPrefillBatchMaxRows;
     const bool class_chunk = binv_batch_sized && !d_init_streams4 && !vis_chunk_active_;

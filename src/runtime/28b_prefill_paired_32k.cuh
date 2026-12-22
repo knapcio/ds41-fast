@@ -1319,6 +1319,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         const bool sized_32k = p24d::use_sized_queues(
             M_pair, I_rank, p16a_work_cap_, p24d::env_p24d_mtile_reuse(),
             ds41::p41h::request_encoder_sized(M_pair, false));
+        const bool pipe_32k = p24d::use_w1w3_pipe(
+            M_pair, p43a_32k, sized_32k, w1w3_pipe_ready_, lw.experts.d_w1_pipe_tmaps && lw.experts.d_w3_pipe_tmaps,
+            p16a_work_cap_, sm_count_);
         {
             int32_t* d_csr_blk_a1 = reinterpret_cast<int32_t*>(d_moe_out_band_);
             const size_t blk_stride = static_cast<size_t>(kP16aCsrBlocks) * kNumRoutedExperts;
@@ -1373,8 +1376,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 ++g.p24d_scan_layers;
                 g.p24d_sized_layers += sized_32k;
                 g.p24d_stack_layers += lw.experts.w1w3_stack_valid;
+                g.w1w3_pipe_layers += pipe_32k;
             }
-            const cudaError_t w1w3_err = p24d::launch_prefill_moe_w1w3_p24d_4way(
+            const cudaError_t w1w3_err = pipe_32k ? p24d::launch_prefill_moe_w1w3_pipe(
+                ag4, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                d_p16a_work_items_, d_p16a_num_work_, p16a_work_cap_,
+                lw.experts.d_w1_ptrs, lw.experts.d_w3_ptrs,
+                lw.experts.d_s1_ptrs, lw.experts.d_s1_offs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                lw.experts.d_w1_pipe_tmaps, lw.experts.d_w3_pipe_tmaps,
+                d_moe_act_fp8_, d_moe_act_sc_, sm_count_, stream_)
+            : p24d::launch_prefill_moe_w1w3_p24d_4way(
                 ag4, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
                 d_num_active_, d_p16a_work_items_, d_p16a_num_work_, p16a_work_cap_, M_pair,
                 lw.experts.d_w1_tmaps, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,

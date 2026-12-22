@@ -744,7 +744,7 @@ static void test_startup_agreement_and_ring4_parity() {
     // on workers MUST pass StartupAgreement, while any execution-capability mismatch on any rank
     // (mhc_skip_h4b, mhc_p13e, mhc64, profile_step, profile_ops) MUST fail closed.
     CHECK(ps::kProtocolTag == 0x534C4331u);
-    CHECK(ds41::kStartupProtocolRev == 19ULL);
+    CHECK(ds41::kStartupProtocolRev == 20ULL);
     static_assert(sizeof(ds41::StartupAgreement) == 64);
 
     auto make_agree = [](const ps::ExecCapabilities& caps) {
@@ -868,6 +868,7 @@ static void test_startup_agreement_and_ring4_parity() {
     mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_c16_blk = 2; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.early_work_collective_mask = 1; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.early_work_collective_mask = 2; });
+    mutate_and_reject([](ps::ExecCapabilities& c) { c.early_work_collective_mask = 16; });
     mutate_and_reject([](ps::ExecCapabilities& c) {
         const float s = 0.9f;
         std::memcpy(&c.dspark_base_scale_bits, &s, sizeof(s));

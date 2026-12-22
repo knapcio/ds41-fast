@@ -120,11 +120,11 @@ Out scan(const std::vector<uint32_t>& xf, const std::array<const uint8_t*, 8>& c
     return d;
 }
 
-std::vector<uint32_t> fragments(const std::vector<float>& x, int m_rows) {
+std::vector<uint32_t> fragments(const std::vector<float>& x, int m_rows, int first = 0) {
     std::vector<uint32_t> xf(static_cast<size_t>(K / 16) * 32 * 4, 0u);
     for (int m = 0; m < m_rows; ++m) for (int step = 0; step < K / 16; ++step) {
         for (int h = 0; h < 2; ++h) for (int t = 0; t < 4; ++t) {
-            const float* p = x.data() + static_cast<size_t>(m) * K + step * 16 + h * 8 + t * 2;
+            const float* p = x.data() + static_cast<size_t>(first + m) * K + step * 16 + h * 8 + t * 2;
             xf[static_cast<size_t>(g16::xfrag_index(4, m, step, h, t))] =
                 to_bf16(p[0]) | (static_cast<uint32_t>(to_bf16(p[1])) << 16);
         }
@@ -203,15 +203,24 @@ void test_layout() {
         }
     }
     for (const auto* cover : {&tile, &row, &xf8, &xf16}) for (int n : *cover) CHECK(n == 1);
+    for (int tiles : {2, 3, 4}) { // more than 16 rows: [k16 step][tile][lane][4]
+        std::vector<int> xf(static_cast<size_t>(K / 16 * tiles * 32 * 4), 0);
+        for (int m = 0; m < 16 * tiles; ++m) for (int step = 0; step < K / 16; ++step) for (int h = 0; h < 2; ++h) for (int t = 0; t < 4; ++t) {
+            const int at = g16::xfrag_index(4, m & 15, step * tiles + (m >> 4), h, t);
+            CHECK(at / 128 == step * tiles + (m >> 4)); // one tile reads one block of 32 lanes
+            xf[static_cast<size_t>(at)]++;
+        }
+        for (int n : xf) CHECK(n == 1);
+    }
     std::puts("layout: every byte of both planes and of X addressed exactly once");
 }
 
 struct Problem {
     Head head;
-    std::vector<float> x; // [16, K]
+    std::vector<float> x; // [rows, K]
 };
 
-Problem make_problem(int v, bool outliers) {
+Problem make_problem(int v, bool outliers, int rows = 16) {
     Problem p;
     p.head.v = v;
     p.head.w.resize(static_cast<size_t>(v) * K);
@@ -224,8 +233,8 @@ Problem make_problem(int v, bool outliers) {
     std::copy_n(p.head.w.begin() + 5 * K, K, p.head.w.begin() + static_cast<ptrdiff_t>(v - 3) * K);
     std::fill_n(p.head.w.begin() + 9 * K, K, 0.0f);
     p.head.encode();
-    p.x.resize(16u * static_cast<size_t>(K));
-    for (int m = 0; m < 16; ++m) {
+    p.x.resize(static_cast<size_t>(rows) * static_cast<size_t>(K));
+    for (int m = 0; m < rows; ++m) {
         const int hot = m == 0 ? 5 : static_cast<int>(rng() % static_cast<uint64_t>(v));
         const int next = static_cast<int>(rng() % static_cast<uint64_t>(v));
         for (int k = 0; k < K; ++k) {
@@ -378,7 +387,7 @@ void test_wire_thresholds() {
     CHECK(static_cast<double>(g16::wire_threshold(-3e38)) <= -3e38);
 
     // Every rank merges the same gathered bytes. All get the maximum, wherever it was sent from.
-    for (int rows = 1; rows <= g16::kMaxRows; ++rows) {
+    for (int rows = 1; rows <= g16::kMaxWideRows; ++rows) {
         CHECK(g16::threshold_bytes(rows) == static_cast<size_t>(rows) * 4u);
         std::vector<std::vector<double>> own(g16::kRanks, std::vector<double>(static_cast<size_t>(rows)));
         std::vector<float> gathered(static_cast<size_t>(g16::kRanks * rows), std::nanf(""));
@@ -405,7 +414,7 @@ void test_wire_thresholds() {
     }
     const float bad[g16::kRanks] = {std::nanf(""), -kInf, 2.0f, -kInf};
     CHECK(g16::merge_threshold(g16::kNoScore, bad, 1, 0) == 2.0 && g16::merge_threshold(5.0, bad, 1, 0) == 5.0);
-    std::puts("thresholds: rounded down, all four ranks merge to the same cut for M = 1..16");
+    std::puts("thresholds: rounded down, all four ranks merge to the same cut for M = 1..64");
 }
 
 // Four ranks as the runtime runs them: own seeds, exchange, own screen, own best row, then the
@@ -413,16 +422,19 @@ void test_wire_thresholds() {
 void test_four_ranks(const Problem& p, int rows, const char* name, const std::vector<float>& temps, bool exchange) {
     const Head& h = p.head;
     const int per = h.v / g16::kRanks;
-    const auto xf = fragments(p.x, rows);
-    std::vector<Out> y1, y2;
+    const int tiles = (rows + 15) / 16;
+    std::vector<Out> y1, y2; // [vocabulary tile][tile of X]
     for (int tile = 0; tile < h.v / 8; ++tile) {
         std::array<const uint8_t*, 8> a, b;
         for (int c = 0; c < 8; ++c) {
             a[static_cast<size_t>(c)] = h.coarse.data() + static_cast<size_t>(tile) * g16::kTileBytes;
             b[static_cast<size_t>(c)] = h.residual.data() + static_cast<size_t>(tile * 8 + c) * g16::kRowBytes;
         }
-        y1.push_back(scan(xf, a, true));
-        y2.push_back(scan(xf, b, false));
+        for (int j = 0; j < tiles; ++j) {
+            const auto xf = fragments(p.x, std::min(16, rows - 16 * j), 16 * j);
+            y1.push_back(scan(xf, a, true));
+            y2.push_back(scan(xf, b, false));
+        }
     }
     struct RowOf {
         double inv_t; bool greedy; uint64_t seed, pos; const float* x; float xn;
@@ -441,7 +453,7 @@ void test_four_ranks(const Problem& p, int rows, const char* name, const std::ve
     };
     const auto upper = [&](int m, int v, bool both, float& mid) {
         const RowOf& q = row[static_cast<size_t>(m)];
-        const size_t t = static_cast<size_t>(v / 8), c = static_cast<size_t>(v % 8), r = static_cast<size_t>(m);
+        const size_t t = static_cast<size_t>(v / 8 * tiles + m / 16), c = static_cast<size_t>(v % 8), r = static_cast<size_t>(m % 16);
         const float y = both ? y1[t][r][c] + y2[t][r][c] : y1[t][r][c];
         float glb = 0.0f, gub = 0.0f, lb = 0.0f, ub = 0.0f;
         if (!q.greedy) cert::gumbel_bounds_from_bits52(cert::philox_bits52(q.seed, q.pos, static_cast<uint32_t>(v)), glb, gub);
@@ -523,6 +535,21 @@ void test_head_choice() {
             }
         }
     }
+    // DS41_LMHEAD_G16_MAX_M: 64 by default, 16 unless it is a number from 17 to 64. Up to the limit the
+    // INT8 table is not fetched.
+    CHECK(g16::parse_max_rows(nullptr) == g16::kMaxWideRows && g16::parse_max_rows("") == g16::kMaxWideRows && g16::kMaxWideRows == 64);
+    for (const char* v : {"0", "1", "15", "16", "65", "128", "-32", "+32", " 32", "32 ", "32x", "on"}) {
+        CHECK(g16::parse_max_rows(v) == g16::kMaxRows);
+    }
+    CHECK(g16::parse_max_rows("17") == 17 && g16::parse_max_rows("32") == 32 && g16::parse_max_rows("64") == 64);
+    for (int cap : {17, 32, 48, 64}) for (int rows = 1; rows <= 200; ++rows) {
+        g16::HeadCaps c = on;
+        c.int8_max_m = 96;
+        c.g16_max_rows = cap;
+        CHECK(g16::select_head_path(rows, false, c) == (rows <= cap ? HeadPath::kG16 : HeadPath::kDense));
+        CHECK(g16::wants_int8_fallback(rows, false, c) == (rows > cap && rows <= 96));
+        CHECK(g16::select_head_path(rows, true, c) == HeadPath::kDense);
+    }
     CHECK(g16::parse_scan_warps(nullptr) == 16 && g16::parse_scan_warps("") == 16 && g16::parse_scan_warps("16") == 16);
     CHECK(g16::parse_scan_warps("24") == 24 && g16::parse_scan_warps("8") == 8 && g16::parse_scan_warps("12") == 16);
     for (int warps : {8, 16, 24}) CHECK(warps <= g16::kMaxScanWarps);
@@ -550,6 +577,20 @@ void test_memory() {
         for (int i = 0; i < 4; ++i) CHECK(begins[i] % 16 == 0 && ends[i] - begins[i] >= need[i]); // disjoint, in order
         CHECK(s.bytes <= 64u * 32320u * 8u); // smallest scratch of the INT8 head
     }
+    // 17 to 64 rows: y1 and ub1 fill the smallest scratch, the exact scores overlay both.
+    for (int sms : {1, 20, 48, 100}) {
+        const g16::WideLayout s = g16::wide_layout(sms);
+        const size_t v = 32320u, cells = 64u * v;
+        CHECK(s.y1 == 0 && s.ub1 == cells * 4 && s.scratch_bytes == cells * 8 && s.scores == 0);
+        const size_t begins[] = {s.masks1, s.masks2, s.cand, s.ids1, s.ids2}, ends[] = {s.masks2, s.cand, s.ids1, s.ids2, s.survivor_bytes};
+        const size_t need[] = {v * 8, v * 8, 64u * static_cast<size_t>(sms) * 24u * 8u, v * 4, v * 4};
+        for (int i = 0; i < 5; ++i) CHECK(begins[i] % 8 == 0 && ends[i] - begins[i] >= need[i]);
+        CHECK(g16::buffers_fit(sms, 64, cells * 8, 16u * v * 4) && !g16::buffers_fit(sms, 64, cells * 8 - 1, 16u * v * 4));
+        CHECK(!g16::buffers_fit(sms, 17, cells * 8, s.survivor_bytes - 1));
+        CHECK(g16::buffers_fit(sms, 16, g16::scratch_layout(sms).bytes, g16::kSurvivorInts * 4));
+        CHECK(!g16::buffers_fit(sms, 16, g16::scratch_layout(sms).bytes - 1, g16::kSurvivorInts * 4));
+    }
+    CHECK(!g16::buffers_fit(132, 64, 64u * 32320u * 8u, 16u * 32320u * 4u)); // a larger GPU is refused, not overrun
     std::puts("memory: +20,943,360 B per rank without the INT8 table, +186,421,760 B with it, shared scratch");
 }
 
@@ -576,5 +617,7 @@ int main() {
         test_four_ranks(plain, rows, "mixed T", {0.0f, 1.0f, 0.3f, 2.0f}, exchange);
     }
     test_four_ranks(spiky, 16, "T=1", {1.0f}, true);
+    const Problem wide = make_problem(64, false, 64);
+    for (int rows : {17, 33, 64}) test_four_ranks(wide, rows, "mixed T", {0.0f, 1.0f, 0.3f, 2.0f}, true);
     std::puts("test_lmhead_g16_host: PASS");
 }

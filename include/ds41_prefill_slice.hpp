@@ -200,7 +200,7 @@ struct ExecCapabilities {
     int32_t decode_moe_lpt_mode        = 2;     // LptGateMode: 0=Off, 1=ForceOn, 2=Auto
     int32_t prefill_moe_tma_w2_mode    = -1;    // DS41_PREFILL_MOE_TMA_W2 (-1=auto, 0=off, 1=on)
     int32_t dspark_c16_blk             = 0;     // DS41_DSPARK_C16_BLK (0=default 5, or 2|3)
-    int32_t early_work_collective_mask = 0;     // effective initialized early_mask_ & (kEngramL14|kDsparkSeed)
+    int32_t early_work_collective_mask = 0;     // effective initialized early_mask_ & kCollectiveBits
     int32_t dspark_base_scale_bits     = 0x3F800000; // IEEE-754 bits of DS41_DSPARK_BASE_SCALE (1.0f)
     int32_t dspark_mk_scale_bits       = 0x3F800000; // IEEE-754 bits of DS41_DSPARK_MK_SCALE (1.0f)
 

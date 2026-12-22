@@ -23,18 +23,29 @@
 //     - Q8 kernels (all pages, and pruned with certificates kept across chunks) against the
 //       Q4 kernels and the radix indexer at 32K..256K: identical top-512 indices and counts.
 //     - Kept certificates equal a full rebuild byte for byte after appends, rewinds and resets.
+//     - Q8 -> Q4 -> Q8 on one workspace, through the runtime's own launcher and certificate tracker (same
+//       slot, two slots in turns, and a chunk whose rows do not divide by four, so that only the last rank
+//       takes Q4): 0 differing top-512 indices against DS41_PREFILL_INDEXER_Q8=0. Alone: argument `fallback`.
 //     - ms/call old vs new. Exit code 1: a mismatch; 3: exact, but below the 1.40x speed gate.
+//   Part 5: DS41_FORCE_PREFILL_FAST bit 2 (indexer of small prefill chunks)
+//     - Radix indexer with page pruning, in the tiles the runtime uses, against the Q4 kernels for 1 to
+//       256 rows at 1K..256K tokens, on one rank and split over four: identical indices and counts.
+//     - Large chunk, small chunk, large chunk on ONE certificate workspace: no stale certificates.
+//     - ms/call per row count and the row count from which Q4 is faster.
 //
 // Build on GB10 (spark-02 / spark-01):
 //   nvcc -std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a -I. -Iinclude \
 //     -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1 \
 //     tests/test_p16e_indexer_gpu.cu src/gpu_direct_ring.cpp -lcuda -lpthread \
 //     -o build/test_p16e_indexer_gpu        (or: make build/test_p16e_indexer_gpu)
-// Run: build/test_p16e_indexer_gpu [1|2|4]   (make test-prefill-indexer-q8-gpu = part 4)
+// Run: build/test_p16e_indexer_gpu [1|2|4|5|fallback]
+//   make test-prefill-indexer-q8-gpu = part 4 (or q8), make test-prefill-indexer-fallback-gpu = fallback,
+//   part 5 belongs to make test-micro-ttft-fast-gpu
 // ============================================================================
 
 #include "ds41_config.h"
 #include "ds41_decode_graph.hpp"
+#include "ds41_force_prefill_fast.hpp"
 #include "ds41_csa2_longctx.cuh"
 #include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_gpu_direct_ring.hpp"
@@ -1227,10 +1238,15 @@ struct Q8Bench {
 
     // Writes keys [k0, k1) of h_logical to the pages of source `src`, like a prefill chunk.
     void write_keys(int src, int k0, int k1) {
+        write_key_rows(d_pool, h_pt.data() + static_cast<size_t>(src) * kMaxPages, h_logical, k0, k1);
+    }
+    // Keys [k0, k1) of `keys` (logical page order) to the pool pages listed in `page_row`.
+    static void write_key_rows(PackedIndexPage* pool, const int32_t* page_row, const std::vector<PackedIndexPage>& keys,
+                               int k0, int k1) {
         for (int k = k0; k < k1;) {
             const int pg = k >> 6, r0 = k & 63, n = std::min(64 - r0, k1 - k);
-            const PackedIndexPage& h = h_logical[static_cast<size_t>(pg)];
-            PackedIndexPage* d = d_pool + h_pt[static_cast<size_t>(src) * kMaxPages + pg];
+            const PackedIndexPage& h = keys[static_cast<size_t>(pg)];
+            PackedIndexPage* d = pool + page_row[pg];
             CHECK_CUDA(cudaMemcpyAsync(&d->values[r0][0], &h.values[r0][0], n * sizeof(h.values[0]), cudaMemcpyHostToDevice, 0));
             CHECK_CUDA(cudaMemcpyAsync(&d->scales[r0][0], &h.scales[r0][0], n * sizeof(h.scales[0]), cudaMemcpyHostToDevice, 0));
             k += n;
@@ -1429,6 +1445,217 @@ void run_part4_edge_shapes(Q8Bench& B) {
     std::printf("  [PASS] %zu edge shapes: Q8 and Q8 pruned equal Q4\n", sizeof(shapes) / sizeof(shapes[0]));
 }
 
+// Q8 -> Q4 -> Q8. Chunks with fewer than kPrefillIndexerQ8MinM rows per rank run the pruned Q4 kernel, which
+// writes its certificates to offset 0 of the workspace: the area where the Q8 path keeps those of source 0.
+// The launches under test are those of launch_prefill_mxf4_full_indexer(): prefill_indexer_takes_q8() picks
+// the kernel, and launch_prefill_indexer_mxf4_pruned_tracked() does the whole certificate bookkeeping. This
+// test has no reset of its own, so it fails when the runtime's is removed. The reference is what
+// DS41_PREFILL_INDEXER_Q8=0 launches, with every certificate rebuilt in a workspace of its own.
+struct FallbackScene {
+    static constexpr int kSlots = 2, kSources = 3; // layers 2, 8 and 14
+    static constexpr int kPages = 512;             // per slot and source: 64K tokens at ratio 2
+    static constexpr int kTp = 4;
+    static constexpr int kLayers[kSources] = {2, 8, 14};
+
+    Q8Bench&         B;
+    PackedIndexPage* d_pool = nullptr;
+    int32_t*         d_pt   = nullptr;
+    int32_t*         d_slot = nullptr;
+    Csa2PrefillCertWorkspace ref;    // DS41_PREFILL_INDEXER_Q8=0
+    Csa2PrefillCertWorkspace shared; // DS41_PREFILL_INDEXER_Q8=1: one area per KV source
+    std::vector<int32_t> h_pt;
+    std::vector<PackedIndexPage> keys[kSlots][kSources];
+
+    explicit FallbackScene(Q8Bench& bench) : B(bench) {
+        const int n = kSlots * kNumKvSources * kPages;
+        CHECK_CUDA(cudaMalloc(&d_pool, static_cast<size_t>(n) * sizeof(PackedIndexPage)));
+        CHECK_CUDA(cudaMalloc(&d_pt, static_cast<size_t>(n) * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_slot, Q8Bench::kMaxM * sizeof(int32_t)));
+        CHECK(ref.alloc(kPages) && shared.alloc(kNumKvSources * kPages), "certificate workspace allocation failed");
+        h_pt.resize(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) h_pt[static_cast<size_t>(i)] = static_cast<int32_t>((i * 1237ll + 11) % n);
+        CHECK_CUDA(cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        // Every slot and source has hot pages of its own, so foreign certificates rule out pages that matter.
+        for (int slot = 0; slot < kSlots; ++slot) {
+            for (int src = 0; src < kSources; ++src) {
+                B.gen_keys(kPages, src == 0 ? KeyDist::kClusteredRope : KeyDist::kNeedle, 0xFA11u + 16u * slot + src);
+                keys[slot][src] = B.h_logical;
+            }
+        }
+    }
+    ~FallbackScene() {
+        ref.release(); shared.release();
+        cudaFree(d_pool); cudaFree(d_pt); cudaFree(d_slot);
+    }
+
+    void write(int slot, int src, int k0, int k1) {
+        Q8Bench::write_key_rows(d_pool, h_pt.data() + static_cast<size_t>(slot * kNumKvSources + src) * kPages,
+                                keys[slot][src], k0, k1);
+    }
+    // Rows of `rank` in a chunk split into contiguous parts, as M_sp in 25_attention.cuh.
+    static int rank_rows(int rows, int rank) {
+        const int stride = (rows + kTp - 1) / kTp;
+        return std::max(0, std::min(stride, rows - rank * stride));
+    }
+    static int rank_first_row(int rows, int rank) { return rank * ((rows + kTp - 1) / kTp); }
+
+    Csa2PrefillCertWorkspace runtime_workspace() const { // max_pages is per KV source; never released
+        Csa2PrefillCertWorkspace w = shared;
+        w.max_pages = kPages;
+        return w;
+    }
+    Csa2PrefillCertWorkspace area(int src) const { // of one KV source; never released
+        Csa2PrefillCertWorkspace w{};
+        w.d_super_c = shared.d_super_c + src * (kPages / kSuperPagePages);
+        w.d_r_lo    = shared.d_r_lo + src * kPages;
+        w.d_r_hi    = shared.d_r_hi + src * kPages;
+        w.max_pages = kPages;
+        return w;
+    }
+    static bool prunes(int c_len) {
+        const int aligned = ((c_len + 63) / 64 + kSuperPagePages - 1) / kSuperPagePages * kSuperPagePages;
+        return should_use_prefill_csa2_prune(-1, 2 * c_len, c_len, aligned, kPages);
+    }
+
+    void launch_q4_exhaustive(int which, int M, int src) {
+        launch_prefill_indexer_mxf4_q4_256t(B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, B.d_topk[which],
+                                            B.d_topk_n[which], B.d_cblk, B.d_ccnt, M, kLayers[src], src, 2, kPages, 0);
+    }
+    // DS41_PREFILL_INDEXER_Q8=0
+    void launch_reference(int which, int M, int slot, int c_len, int src) {
+        if (!prunes(c_len)) return launch_q4_exhaustive(which, M, src);
+        CHECK_CUDA(launch_prefill_indexer_mxf4_csa2_pruned(
+            B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, ref, B.d_topk[which], B.d_topk_n[which], B.d_cblk, B.d_ccnt,
+            M, slot, c_len, kLayers[src], src, 2, kPages, 0));
+    }
+    // DS41_PREFILL_INDEXER_Q8=1. `v0130` hides the Q4 launches from the tracker, as v0.13.0 did.
+    void launch_default(int which, CertTracker& tr, bool v0130, int M, int slot, int c_len, int src) {
+        const bool q8 = prefill_indexer_takes_q8(true, M, slot, src);
+        if (prunes(c_len)) {
+            CertTracker not_told;
+            CHECK_CUDA(launch_prefill_indexer_mxf4_pruned_tracked(
+                B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, runtime_workspace(), (v0130 && !q8) ? not_told : tr, q8,
+                B.d_topk[which], B.d_topk_n[which], B.d_cblk, B.d_ccnt, M, slot, c_len, kLayers[src], src, 2, kPages, 0));
+        } else if (q8) {
+            CHECK_CUDA(launch_prefill_indexer_mxf4_q8_512t(B.d_iq, B.d_iw, d_slot, B.d_pos, d_pt, d_pool, B.d_topk[which],
+                                                           B.d_topk_n[which], M, kLayers[src], src, 2, kPages, 0));
+        } else {
+            launch_q4_exhaustive(which, M, src);
+        }
+    }
+
+    long count_diffs(int M) const {
+        const auto na = B.fetch(B.d_topk_n[0], M), nb = B.fetch(B.d_topk_n[1], M);
+        const auto a = B.fetch(B.d_topk[0], static_cast<size_t>(M) * kIndexTopK);
+        const auto b = B.fetch(B.d_topk[1], static_cast<size_t>(M) * kIndexTopK);
+        long diffs = 0;
+        for (int m = 0; m < M; ++m) {
+            CHECK(na[m] >= 0 && na[m] <= kIndexTopK, "topk_n of row %d is %d", m, na[m]);
+            if (na[m] != nb[m]) { diffs += kIndexTopK; continue; }
+            for (int k = 0; k < na[m]; ++k) {
+                const size_t i = static_cast<size_t>(m) * kIndexTopK + k;
+                diffs += (a[i] != b[i]) ? 1 : 0;
+            }
+        }
+        return diffs;
+    }
+    bool certs_equal(int c_len, int src) const {
+        const Csa2PrefillCertWorkspace w = area(src);
+        const size_t pages = static_cast<size_t>(CertTracker{}.plan(0, src, c_len).end_page);
+        auto same = [](const void* x, const void* y, size_t bytes) {
+            std::vector<uint8_t> a(bytes), b(bytes);
+            CHECK_CUDA(cudaMemcpy(a.data(), x, bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(b.data(), y, bytes, cudaMemcpyDeviceToHost));
+            return std::memcmp(a.data(), b.data(), bytes) == 0;
+        };
+        return same(ref.d_super_c, w.d_super_c, pages / kSuperPagePages * sizeof(PackedIndexPage)) &&
+               same(ref.d_r_lo, w.d_r_lo, pages * sizeof(float)) && same(ref.d_r_hi, w.d_r_hi, pages * sizeof(float));
+    }
+
+    struct Chunk { int slot, rows; };
+    struct Result { long compared = 0, diffs[kSources]{}, stale[kSources]{}; int q8 = 0, q4 = 0; };
+
+    // Runs one rank's launches of the chunks in order. Slot 1 starts with `cached` positions, like a restored
+    // conversation.
+    Result run(const char* tag, const std::vector<Chunk>& chunks, int cached, int rank, bool v0130) {
+        CertTracker tr;
+        Result r;
+        int len[kSlots] = {0, cached};
+        for (int src = 0; src < kSources; ++src) write(1, src, 0, cached / 2);
+        uint32_t seed = 0xF00u;
+        for (const Chunk& ch : chunks) {
+            const int before = len[ch.slot], after = before + ch.rows, c_len = after / 2;
+            const int M = rank_rows(ch.rows, rank), first = before + rank_first_row(ch.rows, rank);
+            const bool q8 = prefill_indexer_takes_q8(true, M, ch.slot, 0);
+            CHECK(c_len <= kPages * 64 && M <= Q8Bench::kMaxM, "%s: the scene is too small", tag);
+            const std::vector<int32_t> slots(static_cast<size_t>(M), ch.slot);
+            CHECK_CUDA(cudaMemcpy(d_slot, slots.data(), slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            std::vector<int32_t> pos(static_cast<size_t>(M));
+            for (int i = 0; i < M; ++i) pos[static_cast<size_t>(i)] = first + i;
+            B.set_positions(pos);
+            for (int src = 0; src < kSources; ++src) {
+                tr.note_write(ch.slot, src, before / 2);
+                write(ch.slot, src, before / 2, c_len);
+                B.gen_queries(M, KeyDist::kClusteredRope, false, ++seed);
+                B.clear(0, M);
+                launch_reference(0, M, ch.slot, c_len, src);
+                B.clear(1, M);
+                launch_default(1, tr, v0130, M, ch.slot, c_len, src);
+                CHECK_CUDA(cudaDeviceSynchronize());
+                r.diffs[src] += count_diffs(M);
+                r.compared += static_cast<long>(M) * kIndexTopK;
+                if (q8 && prunes(c_len)) r.stale[src] += certs_equal(c_len, src) ? 0 : 1;
+                ++(q8 ? r.q8 : r.q4);
+            }
+            len[ch.slot] = after;
+        }
+        return r;
+    }
+};
+
+void run_part4_q4_fallback(Q8Bench& B) {
+    FallbackScene S(B);
+    // `q4_launches`: how many launches of this rank take Q4, over the three layers.
+    struct Scenario { const char* tag; std::vector<FallbackScene::Chunk> chunks; int cached, rank, q4_launches; };
+    // 1,537 rows are 385 on ranks 0 to 2 (Q8) and 382 on rank 3 (Q4).
+    const std::vector<FallbackScene::Chunk> uneven = {{0, 16384}, {0, 16384}, {0, 1537}, {0, 8192}, {0, 2047}};
+    const Scenario scenarios[] = {
+        {"same slot", {{0, 16384}, {0, 16384}, {0, 16384}, {0, 1000}, {0, 8192}, {0, 2048}}, 0, 1, 3},
+        {"second slot in between", {{0, 16384}, {0, 16384}, {1, 1200}, {0, 16384}, {1, 8192}, {0, 700}, {1, 2048}}, 40000, 1, 6},
+        {"uneven chunk, rank 3", uneven, 0, 3, 3},
+        {"uneven chunk, rank 0", uneven, 0, 0, 0},
+    };
+    for (const Scenario& s : scenarios) {
+        const FallbackScene::Result r = S.run(s.tag, s.chunks, s.cached, s.rank, false);
+        CHECK(r.q8 > 0 && r.q4 == s.q4_launches, "%s: %d Q8 and %d Q4 launches", s.tag, r.q8, r.q4);
+        for (int src = 0; src < FallbackScene::kSources; ++src) {
+            CHECK(r.diffs[src] == 0, "Q8 -> Q4 -> Q8, %s: %ld top-512 indices of layer %d differ", s.tag, r.diffs[src],
+                  FallbackScene::kLayers[src]);
+            CHECK(r.stale[src] == 0, "Q8 -> Q4 -> Q8, %s: layer %d used stale certificates", s.tag, FallbackScene::kLayers[src]);
+        }
+        if (s.q4_launches == 0) {
+            std::printf("  [PASS] Q8 only, %s: 0 of %ld top-512 indices differ (%d launches)\n", s.tag, r.compared, r.q8);
+            continue;
+        }
+        // Control: with v0.13.0's bookkeeping the same chunks must give wrong indices, in layer 2 only.
+        const FallbackScene::Result c = S.run(s.tag, s.chunks, s.cached, s.rank, true);
+        CHECK(c.stale[0] > 0 && c.diffs[0] > 0, "%s: the control does not detect stale certificates", s.tag);
+        CHECK(c.stale[1] == 0 && c.stale[2] == 0 && c.diffs[1] == 0 && c.diffs[2] == 0, "%s: unexpected control result", s.tag);
+        std::printf("  [PASS] Q8 -> Q4 -> Q8, %s: 0 of %ld top-512 indices differ (%d Q8 + %d Q4 launches);"
+                    " control with v0.13.0's bookkeeping: %ld differ\n", s.tag, r.compared, r.q8, r.q4, c.diffs[0]);
+    }
+}
+
+// Exactness of mixed chunk sizes only, without the benchmark and its speed gate.
+void run_part4_q4_fallback_only() {
+    init_longctx_mxf4_attributes();
+    CHECK_CUDA(init_csa2_prefill_prune_attributes());
+    Q8Bench B;
+    B.init();
+    run_part4_q4_fallback(B);
+    B.destroy();
+}
+
 bool run_part4_prefill_indexer_q8() {
     std::printf("\n================================================================================\n");
     std::printf("PART 4: DS41_PREFILL_INDEXER_Q8 (Q8 kernels + incremental certificates vs Q4)\n");
@@ -1439,6 +1666,7 @@ bool run_part4_prefill_indexer_q8() {
     B.init();
     run_part4_incremental_certs(B);
     run_part4_edge_shapes(B);
+    run_part4_q4_fallback(B);
 
     // One rank's rows of a 16K-token chunk at the end of the context: every 4th position.
     constexpr int M = 4096, kChunk = 4 * M, kRank = 1;
@@ -1515,18 +1743,209 @@ bool run_part4_prefill_indexer_q8() {
     return gate_ok;
 }
 
+// ============================================================================
+// PART 5: DS41_FORCE_PREFILL_FAST bit 2. Radix indexer + page pruning for small prefill chunks
+// ============================================================================
+
+// The launches of the runtime for one slot (launch_prefill_mxf4_full_indexer, small_class).
+void run_small_radix(Q8Bench& B, int which, int M, int c_len, int layer, int src, bool prune) {
+    ds41::runtime::for_each_lctx_tile(M, B.rws.max_M, [&](int m0, int cm, int qgrp) {
+        launch_decode_indexer_mxf4_radix(
+            B.d_iq + m0, B.d_iw + static_cast<size_t>(m0) * kIndexHeads, B.d_slots + m0, B.d_pos + m0, B.d_pt, B.d_pool,
+            B.rws, B.d_topk[which] + static_cast<size_t>(m0) * kIndexTopK, B.d_topk_n[which] + m0, B.d_cblk, B.d_ccnt,
+            cm, c_len, layer, src, 2, Q8Bench::kMaxPages, 0, 1, nullptr, nullptr, 0, qgrp > 1, false, qgrp, false, prune);
+    });
+}
+
+// Four ranks scan a quarter of the pages each. The lists are merged as after the AllGather.
+struct Tp4Lists {
+    static constexpr int kRows = 128; // a chunk of the runtime (tp4_idx_max_m_) is not larger
+    float* val = nullptr;
+    int32_t* idx = nullptr;
+    void init() {
+        CHECK_CUDA(cudaMalloc(&val, 4u * kRows * kIndexTopK * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&idx, 4u * kRows * kIndexTopK * sizeof(int32_t)));
+    }
+    void destroy() { cudaFree(val); cudaFree(idx); }
+    size_t at(int rank, int M) const { return static_cast<size_t>(rank) * M * kIndexTopK; }
+    void q4(Q8Bench& B, int rank, int M, int layer, int src) {
+        launch_prefill_indexer_mxf4_q4_256t(B.d_iq, B.d_iw, B.d_slots, B.d_pos, B.d_pt, B.d_pool, nullptr, nullptr,
+                                            nullptr, nullptr, M, layer, src, 2, Q8Bench::kMaxPages, 0, rank, 4,
+                                            val + at(rank, M), idx + at(rank, M));
+    }
+    void radix(Q8Bench& B, int rank, int M, int c_len, int layer, int src) {
+        ds41::runtime::for_each_lctx_tile(M, B.rws.max_M, [&](int m0, int cm, int qgrp) {
+            const size_t o = at(rank, M) + static_cast<size_t>(m0) * kIndexTopK;
+            launch_decode_indexer_mxf4_radix(
+                B.d_iq + m0, B.d_iw + static_cast<size_t>(m0) * kIndexHeads, B.d_slots + m0, B.d_pos + m0, B.d_pt,
+                B.d_pool, B.rws, B.d_topk[1] + static_cast<size_t>(m0) * kIndexTopK, B.d_topk_n[1] + m0, B.d_cblk,
+                B.d_ccnt, cm, c_len, layer, src, 2, Q8Bench::kMaxPages, rank, 4, val + o, idx + o, 0, qgrp > 1, false,
+                qgrp, false, true);
+        });
+    }
+    void merge(Q8Bench& B, int which, int M, int layer) {
+        lctx_csa2_tp4_merge_top512_kernel<true><<<M, 256>>>(val, idx, B.d_pos, B.d_topk[which], B.d_topk_n[which],
+                                                            B.d_cblk, B.d_ccnt, M, layer, 2, 4);
+    }
+};
+
+// Certificates of source 0 kept for the Q8 path, with a small chunk in between, on one workspace.
+void run_part5_shared_certs(Q8Bench& B) {
+    constexpr int kBig = 1024, kSmall = 200, layer = 2, src = 0, other_layer = 8, other_src = 1;
+    const int cap = Q8Bench::kMaxPages * 64;
+    B.gen_keys(Q8Bench::kMaxPages, KeyDist::kClusteredRope, 0x51CEu);
+    B.write_keys(src, 0, cap);
+    CertTracker tr;
+    int tokens = 65536;
+    const auto positions = [&](int M) {
+        std::vector<int32_t> pos(M);
+        for (int i = 0; i < M; ++i) pos[i] = tokens - M + i;
+        B.set_positions(pos);
+    };
+    const auto big_chunk = [&](const char* tag) {
+        tr.note_write(0, src, tokens / 2);
+        tokens += kBig;
+        B.gen_queries(kBig, KeyDist::kClusteredRope, false, 0x51CFu + tokens);
+        positions(kBig);
+        B.clear(0, kBig); B.clear(1, kBig);
+        B.run_q8(0, kBig, layer, src);
+        B.run_q8_pruned(1, tr, kBig, tokens / 2, layer, src);
+        B.expect_same(tag, "Q8 pruned", kBig);
+        CHECK(B.kept_equals_full(tokens / 2, src), "%s: kept certificates differ from a full rebuild", tag);
+    };
+    // The small chunk of layer 8 as the runtime runs it without the radix route: certificates at the
+    // start of the workspace.
+    const auto small_q4 = [&] {
+        positions(kSmall);
+        CHECK_CUDA(launch_prefill_indexer_mxf4_csa2_pruned(
+            B.d_iq, B.d_iw, B.d_slots, B.d_pos, B.d_pt, B.d_pool, B.kept, B.d_topk[1], B.d_topk_n[1], B.d_cblk, B.d_ccnt,
+            kSmall, 0, tokens / 2, other_layer, other_src, 2, Q8Bench::kMaxPages, 0));
+    };
+    big_chunk("first large chunk");
+    positions(128);
+    run_small_radix(B, 1, 128, tokens / 2, other_layer, other_src, true);
+    CHECK(B.kept_equals_full(tokens / 2, src), "the radix route changed the kept certificates");
+    big_chunk("large chunk after a small radix chunk");
+    small_q4();
+    CHECK(!B.kept_equals_full(tokens / 2, src), "control: the Q4 chunk was expected to overwrite the certificates");
+    tr.reset(); // what the runtime does before that launch
+    big_chunk("large chunk after a small Q4 chunk");
+    std::printf("  [PASS] large, small, large chunk on one certificate workspace: exact, no stale certificates\n"
+                "         (control: a small Q4 chunk does overwrite them, the tracker has to be reset)\n");
+}
+
+void run_part5_small_prefill_indexer() {
+    std::printf("\n================================================================================\n");
+    std::printf("PART 5: DS41_FORCE_PREFILL_FAST bit 2 (radix indexer + page pruning vs Q4)\n");
+    std::printf("================================================================================\n");
+    init_longctx_mxf4_attributes();
+    CHECK_CUDA(init_csa2_prefill_prune_attributes());
+    Q8Bench B;
+    B.init();
+    Tp4Lists T;
+    T.init();
+    run_part5_shared_certs(B);
+
+    struct Dist { const char* tag; KeyDist dist; bool signed_iw; };
+    const Dist dists[] = {
+        {"clustered+RoPE", KeyDist::kClusteredRope, false}, {"needle", KeyDist::kNeedle, true},
+        {"rising score", KeyDist::kRising, false},          {"exact ties", KeyDist::kExactTies, true},
+        {"uniform iid", KeyDist::kUniformIid, true},
+    };
+    const int rows[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 62, 63, 64, 65, 96, 97, 127, 128, 160, 192, 256};
+    int checks = 0;
+    // Token counts off a page and off the ratio, and rows with fewer than 512 visible keys.
+    for (const Dist& d : dists) {
+        for (int tokens : {300, 1024, 1090, 4097, 16384, 32771, 65600, 131072, 262144}) {
+            const int c_len = tokens / 2, pages = (c_len + 63) / 64;
+            B.gen_keys(pages, d.dist, 0xA000u + tokens);
+            B.write_keys(0, 0, pages * 64);
+            B.gen_queries(256, d.dist, d.signed_iw, 0xA001u + tokens);
+            for (int M : rows) {
+                if (M > tokens) continue;
+                char tag[96];
+                std::snprintf(tag, sizeof(tag), "%s, %d tokens, M=%d", d.tag, tokens, M);
+                std::vector<int32_t> pos(M);
+                for (int i = 0; i < M; ++i) pos[i] = tokens - M + i;
+                B.set_positions(pos);
+                B.clear(0, M);
+                B.run_q4(0, M, 2, 0);
+                for (bool prune : {false, true}) {
+                    B.clear(1, M);
+                    run_small_radix(B, 1, M, c_len, 2, 0, prune);
+                    B.expect_same(tag, prune ? "radix, pruned" : "radix", M);
+                }
+                if (tokens >= 32768 && M <= Tp4Lists::kRows) { // the runtime splits from 16,384 keys on
+                    for (int r = 0; r < 4; ++r) T.radix(B, r, M, c_len, 2, 0);
+                    B.clear(1, M);
+                    T.merge(B, 1, M, 2);
+                    B.expect_same(tag, "radix over four ranks", M);
+                    for (int r = 0; r < 4; ++r) T.q4(B, r, M, 2, 0);
+                    B.clear(1, M);
+                    T.merge(B, 1, M, 2);
+                    B.expect_same(tag, "Q4 over four ranks", M);
+                }
+                ++checks;
+            }
+        }
+    }
+    std::printf("  [PASS] %d combinations of keys, context and rows: identical indices and counts\n\n", checks);
+
+    std::printf("  Median GPU ms per call, clustered keys, ratio 2, layer 2. 'one rank' is a sharded chunk or a context\n"
+                "  below 32K tokens, 'four ranks' the scan of rank 0 without the exchange.\n\n");
+    const int timed[] = {1, 8, 16, 32, 64, 96, 128, 160, 192, 256};
+    for (int tokens : {16384, 32768, 65536, 131072}) {
+        const int c_len = tokens / 2;
+        B.gen_keys(c_len / 64, KeyDist::kClusteredRope, 0xB000u + tokens);
+        B.write_keys(0, 0, c_len);
+        B.gen_queries(256, KeyDist::kClusteredRope, false, 0xB001u + tokens);
+        int slower_from[2] = {0, 0};
+        for (int M : timed) {
+            std::vector<int32_t> pos(M);
+            for (int i = 0; i < M; ++i) pos[i] = tokens - M + i;
+            B.set_positions(pos);
+            const auto one = B.time_pair([&] { B.run_q4_pruned(0, M, c_len, 2, 0); },
+                                         [&] { run_small_radix(B, 1, M, c_len, 2, 0, true); }, 9);
+            std::printf("  %4dK tokens M=%-3d | one rank   Q4 pruned %7.3f   radix %7.3f   %5.2fx", tokens / 1024, M, one[0],
+                        one[1], one[0] / one[1]);
+            if (one[1] > one[0] && !slower_from[0]) slower_from[0] = M;
+            if (tokens >= 32768 && M <= Tp4Lists::kRows) {
+                const auto four = B.time_pair([&] { T.q4(B, 0, M, 2, 0); }, [&] { T.radix(B, 0, M, c_len, 2, 0); }, 9);
+                std::printf(" | four ranks   Q4 %7.3f   radix %7.3f   %5.2fx", four[0], four[1], four[0] / four[1]);
+                if (four[1] > four[0] && !slower_from[1]) slower_from[1] = M;
+            }
+            std::printf("\n");
+        }
+        for (int k = 0; k < 2; ++k) {
+            const char* what = k ? "four ranks" : "one rank";
+            if (slower_from[k] && slower_from[k] <= ds41::force_prefill_fast::kIndexerMaxRows)
+                std::printf("  NOTE %dK, %s: Q4 is faster from M=%d on, below kIndexerMaxRows=%d\n", tokens / 1024, what,
+                            slower_from[k], ds41::force_prefill_fast::kIndexerMaxRows);
+        }
+    }
+    T.destroy();
+    B.destroy();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* only = (argc > 1) ? argv[1] : nullptr;
     std::printf("=== Pass 16E Blackwell GB10 GPU 0-ULP Verification & Silicon Benchmark ===\n");
+    if (only && std::strcmp(only, "1") != 0 && std::strcmp(only, "2") != 0 && std::strcmp(only, "4") != 0 &&
+        std::strcmp(only, "q8") != 0 && std::strcmp(only, "fallback") != 0 && std::strcmp(only, "5") != 0) {
+        std::fprintf(stderr, "unknown part '%s': use 1, 2, 4 (or q8), 5 or fallback\n", only);
+        return 2;
+    }
     if (!only || std::strcmp(only, "1") == 0) run_part1_csa2_prefill_pruner();
     if (!only || std::strcmp(only, "2") == 0) run_part2_and_part3_ring_direct_strided_and_combined();
     if (!only || std::strcmp(only, "4") == 0 || std::strcmp(only, "q8") == 0) {
         // Exactness failures exit with 1 at once; a missed speed gate alone is exit code 3.
         if (!run_part4_prefill_indexer_q8()) return 3;
     }
+    if (only && std::strcmp(only, "fallback") == 0) run_part4_q4_fallback_only();
+    if (!only || std::strcmp(only, "5") == 0) run_part5_small_prefill_indexer();
     std::printf("\nALL PASS 16E GB10 GPU TESTS PASSED (0/512 DIFFS, 0-ULP EXACT)!\n");
     return 0;
 }

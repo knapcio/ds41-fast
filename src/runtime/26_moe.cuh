@@ -289,7 +289,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
 
     const bool run_shared = (!lw.shared_replicated) || (weights_->rank() == 0);
     const bool tc_dec     = env_tc_decode_gemv();
-    const bool wide_sh    = (!force_prefill_kernels) && (M <= 128) && run_shared && wide_sh_enabled_ && (s_aux_ != nullptr);
+    // DS41_FORCE_PREFILL_FAST: the prefill class keeps its shared expert and router kernels, and takes
+    // the decode schedule around them. The routed P13C, LPT and Wormhole kernels give the same bits.
+    const bool prefill_fast = ds41::force_prefill_fast::moe_on(
+        ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active);
+    const bool decode_schedule = !force_prefill_kernels || prefill_fast;
+    const bool wide_sh    = decode_schedule && (M <= 128) && run_shared && wide_sh_enabled_ && (s_aux_ != nullptr);
     const bool can_fuse_sh_dec_outer =
         (M >= 1 && M <= 128) && tc_dec && ((I_shared & 31) == 0) && ((H & 31) == 0) &&
         ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
@@ -352,20 +357,17 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         op_prof_ != nullptr, weights_->world_size());
     const bool extend_lpt = short_prompt_lpt && ds41::decode_moe_lpt::extend_prompt_lpt(
         short_prompt_lpt, M, I_rank, ds41::decode_moe_lpt::decode_moe_lpt_env_mode(), profile_separately);
-    const bool use_decode_moe_lpt_pre =
-        use_p13c_decode_moe_pre && (!force_prefill_kernels) && (!sp_active) &&
-        ((H & 1023) == 0) && (extend_lpt || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M)) &&
-        (d_moe_lpt_state_ != nullptr);
+    const bool lpt_shape_ok =
+        use_p13c_decode_moe_pre && decode_schedule && (!sp_active) &&
+        ((H & 1023) == 0) && (d_moe_lpt_state_ != nullptr);
     // DS41_C1_RDMA_STRIPE takes 4..8 rows, together with RedAsync only (init checks that). With a
     // replicated shared expert just one rank could split W1W3 from W2, so all ranks stay on one wave.
     // Every term here must be the same on all ranks: it picks the wire protocol.
     const bool stripe_rows = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
     const int lpt_wh_w0_cols = (stripe_rows && (!c1_moe_pdl_redasync_ || lw.shared_replicated))
         ? 0 : ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
-    const ds41::decode_moe_lpt::LptDispatch lpt_dispatch{
-        M, use_decode_moe_lpt_pre, extend_lpt, lw.shared_replicated, profile_separately};
-    const bool use_lpt_wormhole_2w =
-        lpt_dispatch.allow_two_wave(lpt_wh_w0_cols) && (H == ds41::comm::kRingWormholeHiddenSize) &&
+    const bool two_wave_ready =
+        (lpt_wh_w0_cols > 0) && (H == ds41::comm::kRingWormholeHiddenSize) &&
         (weights_->world_size() == kWorldSize) &&
         comm_.lpt_wormhole_2wave_enabled &&
         comm_.wormhole_high_m_rsag_enabled &&
@@ -375,6 +377,16 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         (!skip_allreduce || static_cast<bool>(comm_.wormhole_2wave_finish_fused_mhc_epilogue)) &&
         (d_wormhole_wave_sync_ != nullptr) &&
         (static_cast<size_t>(M) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems);
+    // DS41_DECODE_M64_FAST bit 8: 33..64 decode rows take LPT too, but only with two waves. Without
+    // them, for extended prompts and for the prefill class, the path is the one of the bit being off.
+    const bool lpt_rows64 = lpt_shape_ok && two_wave_ready && !extend_lpt && !force_prefill_kernels &&
+        ds41::m32_fast::moe_two_wave64_on(ds41::m32_fast::mask(), M) &&
+        ds41::decode_moe_lpt::decode_moe_lpt_env_default();
+    const bool use_decode_moe_lpt_pre =
+        lpt_shape_ok && (extend_lpt || lpt_rows64 || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M));
+    const ds41::decode_moe_lpt::LptDispatch lpt_dispatch{
+        M, use_decode_moe_lpt_pre, extend_lpt, lw.shared_replicated, profile_separately, lpt_rows64};
+    const bool use_lpt_wormhole_2w = two_wave_ready && lpt_dispatch.allow_two_wave(lpt_wh_w0_cols);
     // Pass 15Q: Native 4-wave cut-through Wormhole RoCE for decode MoE W2 (M = 1..192, 0-ULP, CUDA-Graph safe!).
     // Pass 17D-B: Yields to Wave-Major LPT-1K + 2-Wave Wormhole when `use_lpt_wormhole_2w` is active!
     const bool wh_w2_high_m = (M > ds41::comm::kRingWormholeLowMMaxM);
@@ -382,7 +394,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     const bool use_wormhole_w2 =
         !p36a::prefer_prompt_lpt_pair(extend_lpt, use_decode_moe_lpt_pre, ttft_lpt_pair) &&
         (!use_lpt_wormhole_2w) &&
-        (!force_prefill_kernels) && (!sp_active) &&
+        decode_schedule && (!sp_active) &&
         use_p13c_decode_moe_pre && (H == ds41::comm::kRingWormholeHiddenSize) &&
         (weights_->world_size() == kWorldSize) &&
         comm_.wormhole_roce_enabled &&
@@ -975,6 +987,11 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 ds41::mhc_behind_ar::side_stream_ffn(mhc_side_mode_) && (mhc_side_decode_scope_ || mhc_side_prefill_))) return;
         if (!env_ring_wait_l2pf() || !comm_.set_next_l2_prefetch) return;
         const int next_lid = layer_id + 1;
+        const bool w1_tail = comm_.set_next_l2_prefetch_third && mhc_side_decode_scope_ && l2pf_windows::w1_tail(M);
+        if (w1_tail && next_lid == cfg_.end_layer && l2pf_head_span_.valid()) {
+            comm_.set_next_l2_prefetch(l2pf_head_span_.ptr, l2pf_head_span_.bytes, nullptr, 0u);
+            return;
+        }
         if (next_lid >= cfg_.end_layer || !weights_->has_layer(next_lid)) return;
         const LayerWeights& next_lw = weights_->layer(next_lid);
         const void*  p0 = nullptr;
@@ -997,8 +1014,19 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank);
             const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim);
             if (qa.bytes && kv.bytes) {
-                comm_.set_next_l2_prefetch(next_lw.wq_a.weight + qa.offset, qa.bytes,
-                                           next_lw.wkv.weight + kv.offset, kv.bytes);
+                l2pf_windows::W1Plan plan{{next_lw.wq_a.weight + qa.offset, qa.bytes},
+                                          {next_lw.wkv.weight + kv.offset, kv.bytes}, {}};
+                if (w1_tail) {
+                    // Layer 14's Engram projection normally ran beside L1..L13, so only layer 1 starts with one.
+                    const auto engram = next_lid == ds41::kEngramLayers[0] ? engram_wkv_head_span(next_lw, M)
+                                                                           : l2pf_windows::Span{};
+                    size_t unit = 0u;
+                    const auto wqb = wq_b_slice_span(next_lid, next_lw, M, unit);
+                    plan = l2pf_windows::w1_tail_plan(
+                        plan.s0, plan.s1, l2pf_windows::span_tail(wqb, unit, l2pf_windows::kW1TailBytes), engram);
+                }
+                comm_.set_next_l2_prefetch(plan.s0.ptr, plan.s0.bytes, plan.s1.ptr, plan.s1.bytes);
+                if (plan.s2.ptr != nullptr) comm_.set_next_l2_prefetch_third(plan.s2);
                 return;
             }
         }

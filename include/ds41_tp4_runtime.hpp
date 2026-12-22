@@ -55,7 +55,9 @@
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hfd_fastweights.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_l2pf_windows.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
+#include "ds41_dspark_head_g16.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
@@ -244,6 +246,8 @@ struct Mxfp4ExpertTable {
     const void*      d_w1_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 96)
     const void*      d_w3_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 96)
     const void*      d_w2_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 256)
+    const void*      d_w1_pipe_tmaps = nullptr; // CUtensorMap[num_experts], box=(32B, 96), only with DS41_PREFILL_W1W3_PIPE
+    const void*      d_w3_pipe_tmaps = nullptr; // CUtensorMap[num_experts], box=(32B, 96)
     alignas(64) uint8_t w1_stack_tmap[128] = {};
     alignas(64) uint8_t w3_stack_tmap[128] = {};
     alignas(64) uint8_t w2_stack_tmap[128] = {};
@@ -1067,6 +1071,9 @@ struct Tp4CommHooks {
     // Consumed and cleared by the very next `allreduce_f32` / `allreduce_f32_bf16ag` call on this rank
     // (pure read-only hardware `prefetch.global.L2` hints, 0-ULP, CUDA-Graph-capturable).
     std::function<void(const void* ptr0, size_t bytes0, const void* ptr1, size_t bytes1)> set_next_l2_prefetch;
+    // DS41_L2PF_W1_WQB_TAIL: after `set_next_l2_prefetch`, a third span behind those two. Only the
+    // one-wave Direct-MR AllReduce finishes take it; the next `set_next_l2_prefetch` clears it.
+    std::function<void(const ds41::early_work::PfSpan& span)> set_next_l2_prefetch_third;
     // DS41_L2PF_WINDOWS bit 16: after `set_next_l2_prefetch`, asks a 2-wave MoE AllReduce finish to go
     // on with those spans on a side stream for `budget_ns` after the arrival (cleared by the next
     // `set_next_l2_prefetch`). `join_l2_post` makes `stream` wait for an outstanding one.
@@ -1644,6 +1651,8 @@ public:
     uint64_t prefill_w2_startup_digest(uint64_t h) const noexcept;
     bool lmhead_pdl_enabled() const noexcept { return lmhead_pdl_enabled_; }
     bool lmhead_g16_enabled() const noexcept { return lmhead_g16_enabled_; }
+    int  lmhead_g16_max_rows() const noexcept { return lmhead_g16_max_rows_; }
+    bool dspark_head_g16_enabled() const noexcept { return dspark_head_g16_; }
     bool prefill_superbatch_enabled() const noexcept { return prefill_superbatch_enabled_; }
     uint64_t cublaslt_startup_tag() const noexcept { return cublaslt_startup_tag_; }
     uint64_t prefill_transport_hw_digest() const noexcept;
@@ -2435,7 +2444,7 @@ public:
     const CertInt8HeadView* target_int8_head() const noexcept;
     ds41::lmhead_g16::HeadCaps lm_head_caps() const noexcept;
     ds41::lmhead_g16::HeadPath lm_head_path(int rows, bool needs_all_logits) const noexcept;
-    // DS41_LMHEAD_G16=1 and more than 16 rows: brings the INT8 table back. Call before a capture.
+    // DS41_LMHEAD_G16=1 and more rows than it takes: brings the INT8 table back. Call before a capture.
     void prepare_lm_head(int rows, bool needs_all_logits);
     // d_x_norm_[0..M) -> d_arg_scores_ / d_arg_ids_, M <= 16. exchange: thresholds of all four ranks,
     // only where the ranks run the ring argmax for the same rows.
@@ -2765,7 +2774,8 @@ private:
         int layer_id,
         int src_idx,
         int ratio,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool small_class = false
     );
     bool run_allgather_bf16(
         const __nv_bfloat16* d_in_local,
@@ -2938,6 +2948,12 @@ private:
     // will take the Direct-MR post-norm q AllGather and attach the bit-1 wq_b prefetch (W2).
     // Mirrors that branch's predicate; used by W1 (bit 8) to keep the wq_b span otherwise.
     bool l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int M) const;
+    // DS41_L2PF_W1_WQB_TAIL, all empty when there is nothing to hint: this rank's whole wq_b slice in
+    // the form the next layer reads it (whole `unit`s), the Engram wkv shard of `lw`, and the head of
+    // the plane that `run_decode_graph_segment` streams first for these rows.
+    l2pf_windows::Span wq_b_slice_span(int layer_id, const LayerWeights& lw, int M, size_t& unit) const;
+    l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
+    l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
     bool run_moe_sublayer(
         int layer_id,
         int M,
@@ -3196,14 +3212,14 @@ private:
     uint8_t*                d_early_act_fp8_ = nullptr; // [16, 6144]
     uint8_t*                d_early_act_sc_ = nullptr;  // [16, 192]
     __nv_bfloat16*          d_engram_kv_l14_ = nullptr; // [16, 25600]
-    __nv_bfloat16*          d_seed_stage_ = nullptr;    // [3, 16, 512]
+    __nv_bfloat16*          d_seed_stage_ = nullptr;    // [3, 64, 512]
     __nv_bfloat16*          h_early_tx_ = nullptr;      // pinned [16, 6400]
     __nv_bfloat16*          h_early_rx_ = nullptr;      // pinned [4, 16, 6400]
     uint32_t*               h_early_stop_ = nullptr;    // pinned: prefetch generation to stop
     uint32_t                early_gen_ = 0u;
     ds41::early_work::StagedSeed staged_seed_{};
     ds41::early_work::Stats early_stats_{};
-    std::array<cudaGraphExec_t, ds41::early_work::kMaxRows + 1> seed_graphs_{};
+    std::array<cudaGraphExec_t, ds41::early_work::kSeedMaxRows + 1> seed_graphs_{};
     const int32_t*          seed_graph_pos_ = nullptr;
     bool                    seed_graph_failed_ = false;
     // A6 (DS41_SYNC_OVERLAP_AUTOSEED): overlap K=0 auto_seed_dspark_win behind ev_auto_seed_out_
@@ -3270,6 +3286,7 @@ private:
     ds41::mhc_behind_ar::MhcSideStreamMode mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_core_fork_task_ = nullptr;
     bool           mhc_side_decode_scope_ = false; // inside run_decode_graph_segment's layer loop
+    l2pf_windows::Span l2pf_head_span_{}; // DS41_L2PF_W1_WQB_TAIL: LM head behind the running segment, or empty
     bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
     bool           forward_is_prefill_    = false; // true while forward_tokens runs a prefill batch
     // DS41_MHC_SHARDED (default 1, attention-only; 0 = off): 30-CTA quarter-sharded
@@ -3309,7 +3326,9 @@ private:
     bool           lmhead_pdl_enabled_         = true;  // DS41_LMHEAD_PDL (default 1 since v0.11.0, startup snapshot)
     bool           lmhead_g16_enabled_         = false; // DS41_LMHEAD_G16=1 and both planes built (startup snapshot)
     int            lmhead_g16_warps_           = 16;    // DS41_LMHEAD_G16_WARPS (startup snapshot)
-    bool           lmhead_int8_refused_        = false; // no memory for the INT8 table behind g16: dense head above 16 rows
+    int            lmhead_g16_max_rows_        = ds41::lmhead_g16::kMaxRows; // DS41_LMHEAD_G16_MAX_M (startup snapshot)
+    bool           dspark_head_g16_            = false; // DS41_DSPARK_HEAD_G16=1 and usable on this rank (startup snapshot)
+    bool           lmhead_int8_refused_        = false; // no memory for the INT8 table behind g16: dense head above its rows
     bool           prefill_superbatch_enabled_ = true;  // DS41_PREFILL_SUPERBATCH (startup snapshot)
     uint64_t       cublaslt_startup_tag_    = 0ULL;  // Frozen cuBLASLt availability/version/row-split tag
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
@@ -3363,6 +3382,7 @@ private:
     bool           p32k_scratch_ready_      = false;
     bool           p32k_w2_smem_ready_      = false;
     int            p32k_inter_rank_         = 0;
+    bool           w1w3_pipe_ready_         = false; // DS41_PREFILL_W1W3_PIPE=1 and its kernel is configured (startup snapshot)
     int            p32k_shared_inter_max_   = 0;
     ds41::paired_32k::Paired32kDiag paired_32k_diag_{};
     uint8_t*       d_p32k_moe_ag_           = nullptr; // [max_m_pad4, 5376] Chunk 1 A2+B2 packed MoE AG
@@ -3609,7 +3629,8 @@ private:
     unsigned long long* d_cert_seed_v_        = nullptr; // [96] packed (ordered_f32_lb, v_idx) for 1-row exact seed!
     int32_t*            d_cert_surv_ids_      = nullptr; // [16, head_rows] ([0..V) ids, [V_al..5V) u64/u128 masks for M<=96!)
     int32_t*            d_cert_n_surv_        = nullptr; // [96] ([0] = union survivor count)
-    float*              d_g16_thresholds_     = nullptr; // [1 + 4, 16] DS41_LMHEAD_G16=1: own thresholds, then those of all ranks
+    float*              d_g16_thresholds_     = nullptr; // [1 + 4, lmhead_g16_max_rows_] DS41_LMHEAD_G16=1: own thresholds, then those of all ranks
+    int32_t*            d_dspark_g16_cand_    = nullptr; // [56, 256] DS41_DSPARK_HEAD_G16: refined tokens per draft row
     int                 cert_head_rows_       = 0;
     int                 cert_int8_max_m_      = 64;
     bool                cert_int8_wide_fused_ = false;

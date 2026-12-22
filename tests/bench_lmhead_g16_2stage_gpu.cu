@@ -7,6 +7,8 @@
 //               of 16 rows holds consecutive tokens. The first 1,024 rows are used.
 //   Without arguments: synthetic weights. Exactness only, because survivor counts and hence times
 //   depend on the real weights and hidden states.
+//     --wide    M = 17, 24, 32, 36, 40, 48, 56, 64 (DS41_LMHEAD_G16_MAX_M=64) instead of M = 1..16. Here
+//               synthetic runs are timed too, for the scan, which reads all planes whatever the data.
 //
 // Kernels, launch order and threshold merge are the shipped ones: src/runtime/16b_lm_head_g16.cuh.
 //
@@ -14,7 +16,8 @@
 // T = 0, T = 1 and mixed temperatures, thresholds of one rank and of four ranks. Speed: below
 // 0.70 ms at M = 4, worst of four ranks. The four ranks' shards run one after another on this GPU.
 // A small kernel fills in what the ring would gather, so the NETWORK part of the threshold exchange
-// is NOT in the time: the report prints what is left for it.
+// is NOT in the time: the report prints what is left for it. With --wide the g16 head must beat the
+// INT8 head at every M.
 // Exit code: 0 pass, 1 inexact or error, 3 exact but too slow.
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_cert_head_tc_cuda.cuh"
@@ -93,6 +96,8 @@ constexpr int K = g16rt::K, V = g16rt::V, kVocab = kVocabSize, kRanks = g16::kRa
 constexpr int kXRow = g16rt::kXRow;       // uint4 per BF16 row
 constexpr double kNone = g16rt::kNone;
 constexpr float kGateMs = 0.70f;
+constexpr int kCap = g16::kMaxWideRows;   // rows of every buffer
+constexpr int kWideM[] = {17, 24, 32, 36, 40, 48, 56, 64};
 
 // ================================================================================ test kernels
 // Reference: the dense BF16 head. One accumulator per logit, k16 steps in ascending order from zero,
@@ -123,7 +128,7 @@ __global__ void dense_topk_kernel(const float* __restrict__ logits, Rows rows, d
 // Stands in for the ring all-gather: the own thresholds in the slot of this rank, the best threshold of
 // the cluster (or nothing) in the slot of another one.
 __global__ void fake_gather_kernel(const float* own, const double* remote, float* gathered, int rank, int M) {
-    const int m = threadIdx.x; // 16 threads
+    const int m = threadIdx.x; // kCap threads
     if (m >= M) return;
     for (int r = 0; r < kRanks; ++r) gathered[r * M + m] = -CUDART_INF_F;
     gathered[rank * M + m] = own[m];
@@ -242,58 +247,57 @@ Shard make_shard(int rank) {
 }
 
 struct Work {
-    Batch in{dev<__nv_bfloat16>(16 * K), dev<uint64_t>(16), dev<uint64_t>(16), dev<float>(16), dev<double>(16)};
-    float* x_norms = dev<float>(16);
-    unsigned long long *best_lb = dev<unsigned long long>(16), *seed_v = dev<unsigned long long>(16);
-    int32_t* n_surv = dev<int32_t>(16);
+    Batch in{dev<__nv_bfloat16>(kCap * K), dev<uint64_t>(kCap), dev<uint64_t>(kCap), dev<float>(kCap), dev<double>(kCap)};
+    float* x_norms = dev<float>(kCap);
+    unsigned long long *best_lb = dev<unsigned long long>(kCap), *seed_v = dev<unsigned long long>(kCap);
+    int32_t* n_surv = dev<int32_t>(kCap);
     double* scratch = dev<double>(64 * static_cast<size_t>(V)); // sizes of the runtime: shared by both heads
     int32_t* survivors = dev<int32_t>(16 * V);
-    float *wire = dev<float>(16), *gathered = dev<float>(kRanks * 16);
-    double* seed_scores = dev<double>(16 * kSeeds);
-    double* out_s = dev<double>(16 * kSeeds);
-    int32_t* out_id = dev<int32_t>(16 * kSeeds);
-    double* arg_s = dev<double>(16);
-    int32_t* arg_id = dev<int32_t>(16);
-    float* logits = dev<float>(16 * V);
+    float *wire = dev<float>(kCap), *gathered = dev<float>(kRanks * kCap);
+    double* seed_scores = dev<double>(kCap * kSeeds);
+    double* out_s = dev<double>(kCap * kSeeds);
+    int32_t* out_id = dev<int32_t>(kCap * kSeeds);
+    double* arg_s = dev<double>(kCap);
+    int32_t* arg_id = dev<int32_t>(kCap);
+    float* logits = dev<float>(kCap * static_cast<size_t>(V));
     uint4* flush = dev<uint4>(kFlushU4);
 
     Rows rows(const Shard& s) const { return {x_norms, in.seeds, in.pos, in.temps, s.off}; }
-    g16rt::Pass pass(const Shard& s) const;
+    g16rt::Pass pass(const Shard& s, int M) const;
 };
 
 constexpr int kVariants[] = {16, 24, 8}; // DS41_LMHEAD_G16_WARPS
 int g_warps8 = 16, g_warps16 = 16;       // for M <= 8 and above
 
-g16rt::Pass Work::pass(const Shard& s) const {
+g16rt::Pass Work::pass(const Shard& s, int M) const {
     g16rt::Pass p;
     p.x = in.x; p.seeds = in.seeds; p.pos = in.pos; p.temps = in.temps;
     p.head = s.head; p.planes = s.g16_view();
     p.x_norms = x_norms; p.best_lb = best_lb; p.seed_v = seed_v; p.n_surv = n_surv;
     p.sms = g_sms;
-    p.bind_scratch(scratch, survivors);
+    p.bind_scratch(scratch, survivors, M);
     p.wire = wire; p.gathered = gathered; p.seed_scores = seed_scores;
     p.out_s = out_s; p.out_id = out_id; p.out_stride = kSeeds;
     p.stream = S;
     return p;
 }
 void launch_g16(const Work& w, const Shard& s, int M, int topk, Upto upto = Upto::kAll, float* y2 = nullptr) {
-    g16rt::Pass p = w.pass(s);
+    g16rt::Pass p = w.pass(s, M);
     p.scan_warps = M <= 8 ? g_warps8 : g_warps16;
     p.y2 = y2;
     CUDA(g16rt::launch(p, M, topk, [&](const float* own, float* gathered, size_t bytes) {
         if (bytes != static_cast<size_t>(M) * sizeof(float)) return false;
-        fake_gather_kernel<<<1, 16, 0, S>>>(own, w.in.remote, gathered, s.off / V, M);
+        fake_gather_kernel<<<1, kCap, 0, S>>>(own, w.in.remote, gathered, s.off / V, M);
         return cudaPeekAtLastError() == cudaSuccess;
     }, upto));
 }
-void launch_int8_pass1(const Work& w, const Shard& s, int M) {
+// Production with DS41_CONC_UNIFY=1: above 32 rows stage 1 is the single-read fused kernel.
+void launch_int8(const Work& w, const Shard& s, int M) {
     CUDA(launch_rt_cert_int8_lmhead_pass1(w.in.x, s.int8_view(), w.x_norms, w.in.seeds, w.in.pos, w.in.temps, w.scratch, w.best_lb,
-                                          w.seed_v, w.n_surv, M, V, K, s.off, S));
-}
-void launch_int8(const Work& w, const Shard& s, int M) { // production
-    launch_int8_pass1(w, s, M);
+                                          w.seed_v, w.n_surv, M, V, K, s.off, S, false, true, /*use_wide_fused=*/true));
     CUDA(launch_rt_cert_int8_lmhead_rescore(w.in.x, s.head, s.int8_view(), w.x_norms, w.seed_v, w.in.seeds, w.in.pos, w.in.temps, w.scratch,
-                                            w.best_lb, w.survivors, w.n_surv, w.arg_s, w.arg_id, M, V, K, s.off, S));
+                                            w.best_lb, w.survivors, w.n_surv, w.arg_s, w.arg_id, M, V, K, s.off, S, false, true, 0,
+                                            /*use_wide_fused=*/true));
 }
 
 struct Graph {
@@ -343,8 +347,8 @@ struct Bench {
                                               thresholds ? thresholds + first : nullptr, w.in);
     }
     std::vector<TopK> results(int M, int topk) const {
-        const auto s = download(w.out_s, 16 * kSeeds);
-        const auto id = download(w.out_id, 16 * kSeeds);
+        const auto s = download(w.out_s, kCap * kSeeds);
+        const auto id = download(w.out_id, kCap * kSeeds);
         std::vector<TopK> out(M);
         for (int m = 0; m < M; ++m) for (int i = 0; i < kSeeds; ++i) out[m].c[i] = i < topk ? Cand{s[m * kSeeds + i], id[m * kSeeds + i]} : Cand{kNone, INT_MAX};
         return out;
@@ -362,8 +366,8 @@ struct Bench {
     }
 
     void check_int8(int first, int M, int cfg, int r) const {
-        const auto s = download(w.arg_s, 16);
-        const auto id = download(w.arg_id, 16);
+        const auto s = download(w.arg_s, kCap);
+        const auto id = download(w.arg_id, kCap);
         for (int m = 0; m < M; ++m) {
             const Cand& want = ref[cfg][first + m][r].c[0];
             if (!same_bits(s[m], want.s) || id[m] != want.id) fail("the production INT8 head differs from the dense reference, row " + std::to_string(first + m));
@@ -372,11 +376,12 @@ struct Bench {
 
     void reference();
     void thresholds();
-    void screen_exactness();
-    void audit();
-    void poison();
+    void screen_exactness(const std::vector<int>& Ms);
+    void audit(int M);
+    void poison(int M);
     void pick_variant();
     bool timing();
+    bool timing_wide();
 };
 
 void dense_logits(const Work& w, const Shard& s) {
@@ -425,12 +430,12 @@ void Bench::thresholds() {
     }
 }
 
-void Bench::screen_exactness() {
+void Bench::screen_exactness(const std::vector<int>& Ms) {
     long checked = 0;
     std::printf("exactness: mean survivors per rank, T=1, stage 1 -> stage 2 (of %d)\n    M  own threshold, top-1   four ranks, top-1       four ranks, top-8\n", V);
-    for (int M = 1; M <= 16; ++M) {
-        const bool main_m = (M & (M - 1)) == 0;
-        const int step = main_m ? 16 : 64;
+    for (const int M : Ms) {
+        const bool main_m = M > 16 || (M & (M - 1)) == 0;
+        const int step = main_m && M <= 16 ? 16 : 64;
         double n1[3] = {}, n2[3] = {};
         for (int cfg = 0; cfg < 3; ++cfg) for (int topk : {1, kSeeds}) for (int common = 0; common < 2; ++common) {
             long runs = 0;
@@ -464,65 +469,77 @@ void Bench::screen_exactness() {
         }
         if (main_m) std::printf("   %2d  %8.0f -> %6.1f   %8.0f -> %6.1f   %8.0f -> %6.1f\n", M, n1[0], n2[0], n1[1], n2[1], n1[2], n2[2]);
     }
-    std::printf("exactness: PASS, %ld row results bit-identical to the dense BF16 head (scores and ids), M = 1..16\n", checked);
+    std::printf("exactness: PASS, %ld row results bit-identical to the dense BF16 head (scores and ids), M = %d..%d\n", checked, Ms.front(), Ms.back());
 }
 
 // Open threshold: every row passes both stages. Checks both bounds and all exact products.
-void Bench::audit() {
-    float* y2 = dev<float>(16 * V);
+void Bench::audit(int M) {
+    const size_t cells = static_cast<size_t>(M) * V;
+    const int score_row = M <= 16 ? 16 : 64;
+    float* y2 = dev<float>(cells);
     double use1 = 0.0, use2 = 0.0;
     long n = 0;
+    std::vector<float> y(cells);
     for (const Shard& s : shards) {
         const auto b1 = download(s.bound1, V), b2 = download(s.bound2, V);
-        const g16rt::Pass p = w.pass(s);
-        for (int first = 0; first < n_rows; first += std::max(16, n_rows / 4)) {
-            load_batch(first, 16, 0, nullptr);
-            dense_logits(w, s);
-            launch_g16(w, s, 16, 0, Upto::kAll, y2);
+        const g16rt::Pass p = w.pass(s, M);
+        for (int first = 0; first < n_rows; first += std::max(kCap, n_rows / 4)) {
+            for (int tile = 0; tile < M; tile += 16) { // the reference knows 16 rows
+                load_batch(first + tile, 16, 0, nullptr);
+                dense_logits(w, s);
+                sync();
+                const auto part = download(w.logits, 16 * V);
+                std::copy_n(part.begin(), static_cast<size_t>(std::min(16, M - tile)) * V, y.begin() + static_cast<ptrdiff_t>(tile) * V);
+            }
+            load_batch(first, M, 0, nullptr);
+            launch_g16(w, s, M, 0, Upto::kStage2, y2);
             sync();
-            const auto y = download(w.logits, 16 * V), a = download(p.y1, 16 * V), b = download(y2, 16 * V);
-            const auto xn = download(w.x_norms, 16);
+            const auto a = download(p.y1, cells), b = download(y2, cells); // above 16 rows the exact scores overwrite y1
+            launch_g16(w, s, M, 0);
+            sync();
+            const auto xn = download(w.x_norms, M);
             const auto ids = download(p.ids2, V);
-            const auto exact = download(p.scores, 16 * static_cast<size_t>(V));
+            const auto exact = download(p.scores, score_row * static_cast<size_t>(V));
             if (download(w.n_surv, 2)[1] != V) fail("audit: an open threshold must keep every row");
-            for (int m = 0; m < 16; ++m) for (int v = 0; v < V; ++v, ++n) {
+            for (int m = 0; m < M; ++m) for (int v = 0; v < V; ++v, ++n) {
                 const size_t i = static_cast<size_t>(m) * V + v;
                 use1 = std::max(use1, std::fabs(static_cast<double>(y[i]) - a[i]) / (static_cast<double>(b1[v]) * xn[m]));
                 use2 = std::max(use2, std::fabs(static_cast<double>(y[i]) - b[i]) / (static_cast<double>(b2[v]) * xn[m]));
-                if (!same_bits(exact[static_cast<size_t>(v) * 16 + m], y[static_cast<size_t>(m) * V + ids[v]])) fail("audit: exact product differs from the dense head");
+                if (!same_bits(exact[static_cast<size_t>(v) * score_row + m], y[static_cast<size_t>(m) * V + ids[v]])) fail("audit: exact product differs from the dense head");
             }
         }
     }
     CUDA(cudaFree(y2));
     if (!(use1 <= 1.0 && use2 <= 1.0)) fail("audit: an error exceeds its certified bound");
-    std::printf("audit: %ld products; largest error / certified bound: stage 1 %.3f, stage 2 %.3f; exact stage bit-identical on all\n", n, use1, use2);
+    std::printf("audit: M=%d, %ld products; largest error / certified bound: stage 1 %.3f, stage 2 %.3f; exact stage bit-identical on all\n", M, n, use1, use2);
 }
 
 // A NaN in X must fault its own row only, a NaN in the head every row. A rank whose rows all lose
 // against the threshold of another rank reports "no score", not a fault.
-void Bench::poison() {
+void Bench::poison(int M) {
     const auto faulted = [](const TopK& t) { return ds41::numeric_guard::score_faulted(t.c[0].s); };
     const __nv_bfloat16 nan = __float2bfloat16_rn(std::numeric_limits<float>::quiet_NaN());
-    load_batch(0, 16, 1, nullptr);
-    CUDA(cudaMemcpyAsync(w.in.x + 5 * K + 77, &nan, sizeof(nan), cudaMemcpyHostToDevice, S));
-    launch_g16(w, shards[0], 16, 1);
+    load_batch(0, M, 1, nullptr);
+    const int bad = M - 11, few = M <= 16 ? 4 : M;
+    CUDA(cudaMemcpyAsync(w.in.x + bad * K + 77, &nan, sizeof(nan), cudaMemcpyHostToDevice, S));
+    launch_g16(w, shards[0], M, 1);
     sync();
-    auto top = results(16, 1);
-    for (int m = 0; m < 16; ++m) if (m == 5 ? !faulted(top[m]) : !same(top[m], ref[1][m][0], 1)) fail("NaN in one row of X");
-    double* unbeatable = upload(std::vector<double>(16, 1e30));
-    load_batch(0, 16, 1, unbeatable);
-    launch_g16(w, shards[0], 16, 1);
+    auto top = results(M, 1);
+    for (int m = 0; m < M; ++m) if (m == bad ? !faulted(top[m]) : !same(top[m], ref[1][m][0], 1)) fail("NaN in one row of X");
+    double* unbeatable = upload(std::vector<double>(M, 1e30));
+    load_batch(0, M, 1, unbeatable);
+    launch_g16(w, shards[0], M, 1);
     sync();
-    for (const TopK& t : results(16, 1)) if (!same_bits(t.c[0].s, kNone) || t.c[0].id != shards[0].off) fail("rank without survivors");
+    for (const TopK& t : results(M, 1)) if (!same_bits(t.c[0].s, kNone) || t.c[0].id != shards[0].off) fail("rank without survivors");
     CUDA(cudaFree(unbeatable));
     __nv_bfloat16* cell = shards[0].head + static_cast<size_t>(1234) * K + 77;
     const auto saved = download(cell, 1);
     CUDA(cudaMemcpy(cell, &nan, sizeof(nan), cudaMemcpyHostToDevice));
     shards[0].build();
-    load_batch(0, 4, 1, remote[1][0]);
-    launch_g16(w, shards[0], 4, 1);
+    load_batch(0, few, 1, remote[1][0]);
+    launch_g16(w, shards[0], few, 1);
     sync();
-    top = results(4, 1);
+    top = results(few, 1);
     for (const TopK& t : top) if (!faulted(t)) fail("NaN in the head");
     CUDA(cudaMemcpy(cell, saved.data(), sizeof(nan), cudaMemcpyHostToDevice));
     shards[0].build();
@@ -603,6 +620,54 @@ bool Bench::timing() {
     return ok;
 }
 
+// Both heads at 17 to 64 rows. The survivors of synthetic data are not those of the model, but stage 1,
+// most of the time, reads the same bytes for any data.
+bool Bench::timing_wide() {
+    constexpr int kBatches = 16;
+    bool ok = true;
+    std::printf("\nlatency of the slowest of four ranks, %s data, ms: median (p95) of %d batches\n   M          INT8 production     g16 stage 1 only    g16 two-stage       g16 - INT8\n",
+                real ? "real" : "SYNTHETIC", kBatches);
+    for (const int M : kWideM) {
+        std::vector<std::unique_ptr<Graph>> graphs; // [rank * 3 + arm]
+        for (const Shard& s : shards) {
+            graphs.push_back(std::make_unique<Graph>([&] { launch_int8(w, s, M); }));
+            graphs.push_back(std::make_unique<Graph>([&] { launch_g16(w, s, M, 1, Upto::kScan); }));
+            graphs.push_back(std::make_unique<Graph>([&] { launch_g16(w, s, M, 1); }));
+        }
+        for (int cfg = 0; cfg < 2; ++cfg) {
+            std::vector<double> t[3], delta;
+            for (int batch = -1; batch < kBatches; ++batch) { // one warm-up batch
+                const int row = (std::max(batch, 0) * kCap) % n_rows;
+                double worst[3] = {};
+                std::vector<std::array<TopK, kRanks>> got(M);
+                for (int r = 0; r < kRanks; ++r) {
+                    double ms[3] = {};
+                    for (int arm : {0, 1, 2, 2, 1, 0}) {
+                        ms[arm] += 0.5 * timed(*graphs[r * 3 + arm], row, M, cfg);
+                        if (arm == 0) check_int8(row, M, cfg, r);
+                        if (arm != 2) continue;
+                        const auto top = results(M, 1);
+                        for (int m = 0; m < M; ++m) got[m][r] = top[m];
+                    }
+                    for (int arm = 0; arm < 3; ++arm) worst[arm] = std::max(worst[arm], ms[arm]);
+                }
+                for (int m = 0; m < M; ++m) if (!same(merge(got[m].data()), merge(ref[cfg][row + m].data()), 1)) fail("timed g16 result");
+                if (batch < 0) continue;
+                for (int arm = 0; arm < 3; ++arm) t[arm].push_back(worst[arm]);
+                delta.push_back(worst[2] - worst[0]);
+            }
+            std::printf("  %2d %s", M, kTempNames[cfg]);
+            for (const auto& v : t) std::printf("   %.4f (%.4f)  ", quantile(v, 0.5), quantile(v, 0.95));
+            const double d = quantile(delta, 0.5);
+            std::printf("   %+.4f\n", d);
+            ok = ok && d < 0.0;
+        }
+    }
+    std::printf("\nSPEED %s: g16 %s the INT8 head at every M. The network part of the threshold exchange is not included.\n",
+                ok ? "PASS" : "KILL", ok ? "beats" : "does not beat");
+    return ok;
+}
+
 // ---------------------------------------------------------------------------------------- input
 struct File {
     const uint8_t* data = nullptr;
@@ -640,11 +705,13 @@ const uint8_t* find_head(const File& f) {
 int bench_main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0); // progress is visible in a log file
     const char *head_path = nullptr, *hidden_path = nullptr;
+    bool wide = false;
     for (int i = 1; i < argc; i += 2) {
         const std::string a = argv[i];
+        if (a == "--wide") { wide = true; --i; continue; }
         if (i + 1 < argc && a == "--head") head_path = argv[i + 1];
         else if (i + 1 < argc && a == "--hidden") hidden_path = argv[i + 1];
-        else fail("usage: bench_lmhead_g16_2stage_gpu [--head FILE --hidden FILE]");
+        else fail("usage: bench_lmhead_g16_2stage_gpu [--wide] [--head FILE --hidden FILE]");
     }
     if (!head_path != !hidden_path) fail("--head and --hidden go together");
 
@@ -652,8 +719,8 @@ int bench_main(int argc, char** argv) {
     CUDA(cudaGetDeviceProperties(&prop, 0));
     g_sms = prop.multiProcessorCount;
     CUDA(cudaStreamCreate(&S));
-    CUDA(g16rt::configure());
-    if (g16::scratch_layout(g_sms).bytes > 64 * static_cast<size_t>(V) * sizeof(double)) fail("scratch too small for this GPU");
+    CUDA(g16rt::configure(kCap));
+    if (!g16::buffers_fit(g_sms, kCap, 64 * static_cast<size_t>(V) * sizeof(double), 16 * static_cast<size_t>(V) * sizeof(int32_t))) fail("scratch too small for this GPU");
 
     Bench b;
     b.real = head_path != nullptr;
@@ -665,8 +732,8 @@ int bench_main(int argc, char** argv) {
         const uint8_t* src = find_head(head);
         const size_t bytes = static_cast<size_t>(V) * K * 2;
         for (int r = 0; r < kRanks; ++r) CUDA(cudaMemcpy(b.shards[r].head, src + r * bytes, bytes, cudaMemcpyHostToDevice));
-        if (hidden.size % (K * 2) != 0 || hidden.size < 16u * K * 2) fail("--hidden must be raw BF16 [N, 5120], N >= 16");
-        b.n_rows = static_cast<int>(std::min<size_t>(hidden.size / (K * 2), 1024)) & ~15;
+        if (hidden.size % (K * 2) != 0 || hidden.size < static_cast<size_t>(kCap) * K * 2) fail("--hidden must be raw BF16 [N, 5120], N >= 64");
+        b.n_rows = static_cast<int>(std::min<size_t>(hidden.size / (K * 2), 1024)) & ~(kCap - 1);
         auto* x = dev<__nv_bfloat16>(static_cast<size_t>(b.n_rows) * K);
         CUDA(cudaMemcpy(x, hidden.data, static_cast<size_t>(b.n_rows) * K * 2, cudaMemcpyHostToDevice));
         b.hidden = reinterpret_cast<const uint4*>(x);
@@ -697,9 +764,16 @@ int bench_main(int argc, char** argv) {
                 static_cast<double>(V) * g16::kRowBytes * 1e-6);
     b.reference();
     b.thresholds();
-    b.screen_exactness();
-    b.audit();
-    b.poison();
+    std::vector<int> Ms(kWideM, kWideM + sizeof(kWideM) / sizeof(kWideM[0]));
+    if (!wide) { Ms.resize(16); for (int i = 0; i < 16; ++i) Ms[i] = i + 1; }
+    b.screen_exactness(Ms);
+    for (int M : wide ? std::vector<int>{17, 32, 48, 64} : std::vector<int>{16}) b.audit(M); // every tile count
+    b.poison(Ms.back());
+    if (wide) {
+        const bool fast = b.timing_wide();
+        std::printf("EXACTNESS PASS, SPEED %s (%s data, M = 17..64)\n", fast ? "PASS" : "KILL", b.real ? "real" : "synthetic");
+        return fast ? 0 : 3;
+    }
     if (!b.real) {
         std::puts("EXACTNESS PASS (synthetic). No speed verdict: it needs --head and --hidden.");
         return 0;

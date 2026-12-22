@@ -51,7 +51,7 @@ inline constexpr int kSuperBytes = 8 * 16 + 2 * 512;  // one step of a coarse ti
 inline constexpr int kTileBytes  = kSupers * kSuperBytes;
 inline constexpr int kRowBytes   = kGroups + kHidden / 2;
 inline constexpr int kBlocks     = kHidden / 32;      // encoder unit: 32 columns, 4 words
-inline constexpr int kMaxRows    = 16;                // rows of X per pass
+inline constexpr int kMaxRows    = 16;                // rows of X in one tile of the tensor core
 inline constexpr int kSeeds      = 8;                 // exact seeds per row of X
 inline constexpr int kMaxTopK    = kSeeds;
 static_assert(kTileBytes == kTileRows * kRowBytes);

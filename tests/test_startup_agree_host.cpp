@@ -3,6 +3,7 @@
 #include "ds41_conc_unify.hpp"
 #include "ds41_decode_graph.hpp"
 #include "ds41_dspark_svd_head.cuh"
+#include "ds41_decode_m32_fast.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_predraft_compact.hpp"
@@ -295,7 +296,7 @@ int main() {
     // 9. Pass 13/14D/15: bv_gpu_merge, w2_l2_budget_mib, engram_prio_l1, draft_dyn, draft_max_k,
     //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, Pass 15 flags, and proto_rev fail closed!
     {
-        static_assert(ds41::kStartupProtocolRev == 19ULL, "Wormhole up to 192 rows needs protocol revision 19");
+        static_assert(ds41::kStartupProtocolRev == 20ULL, "the default collectives of v0.14.0 need protocol revision 20");
         const uint64_t d_ref = ds41::startup_runtime_config_digest_u64(
             true, true, true, 96, 1.0,
             /*ced_prefill=*/true, /*ced_exact_trim=*/true, /*dspark_win_kv=*/true,
@@ -598,6 +599,30 @@ int main() {
         // DS41_CERT_INT8_IN_BINV=0 on one rank only: it would take the dense head and skip the exchange.
         const uint64_t g16_dense_d = ds41::lmhead_g16::fold_startup_agreement(base_d, true, false);
         CHECK(g16_dense_d != g16_d && g16_dense_d != base_d);
+        // DS41_LMHEAD_G16_MAX_M: 16 rows are the digest from before the flag, every other limit is its own.
+        CHECK(ds41::lmhead_g16::fold_startup_agreement(base_d, true, true, 16) == g16_d);
+        CHECK(ds41::lmhead_g16::fold_startup_agreement(base_d, false, true, 64) == base_d);
+        for (int rows : {17, 32, 48, 64}) {
+            const uint64_t d = ds41::lmhead_g16::fold_startup_agreement(base_d, true, true, rows);
+            CHECK(d != g16_d && d != base_d && d != ds41::lmhead_g16::fold_startup_agreement(base_d, true, true, rows - 1));
+            auto c_rows = make_cluster(true);
+            for (auto& r : c_rows) r.binary_digest_u64 = d;
+            CHECK(ds41::verify_cluster_agreement(c_rows.data(), 4, &err));
+            c_rows[1].binary_digest_u64 = g16_d; // would miss the exchange of a wide pass
+            assert_fails_with(c_rows, "rank 1", "binary_digest_u64");
+        }
+        // DS41_DECODE_M64_FAST: only bit 8 (two waves instead of four at 33..64 rows) has a tag. A rank
+        // without it would post the other protocol.
+        const auto m64_d = [&](unsigned m32, unsigned m64) {
+            return ds41::m32_fast::fold_startup_agreement(base_d, ds41::m32_fast::join(m32, m64));
+        };
+        for (unsigned bits : {0u, 2u, 4u, 6u}) CHECK(m64_d(14, bits) == base_d);
+        CHECK(m64_d(14, 8) != base_d && m64_d(14, 8) == m64_d(0, 14));
+        auto c_m64 = make_cluster(true);
+        for (auto& r : c_m64) r.binary_digest_u64 = m64_d(14, 14);
+        CHECK(ds41::verify_cluster_agreement(c_m64.data(), 4, &err));
+        c_m64[3].binary_digest_u64 = base_d;
+        assert_fails_with(c_m64, "rank 3", "binary_digest_u64");
         auto c_dense = make_cluster(true);
         for (auto& r : c_dense) r.binary_digest_u64 = g16_d;
         c_dense[2].binary_digest_u64 = g16_dense_d;

@@ -101,7 +101,10 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // CMD_PROMPT_LOGPROBS=23, CMD_GRAMMAR_MASK=24, and split CMD_EVICT_PARKED flags.
 // 19: decode batches of 97..192 rows use the Wormhole ring op instead of the RSAG op, so an
 // older rank would wait for a different transfer.
-inline constexpr uint64_t kStartupProtocolRev = 19ULL;
+// 20 (v0.14.0): by default passes of 17..64 rows exchange LM head thresholds, the MoE AllReduce of
+// 33..64 rows takes two waves instead of four, small prefill chunks start W2 while it still computes,
+// and the staged window seed gathers up to 64 rows.
+inline constexpr uint64_t kStartupProtocolRev = 20ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and

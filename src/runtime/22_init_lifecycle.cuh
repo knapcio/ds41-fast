@@ -108,6 +108,11 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::cyclic4_ced::env_ced_c4_cont_min_m())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::cyclic4_ced::env_ced_c4_exit_layer())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(env_sp_min_m())));
+    // Picks the MoE wire protocol of small prefill chunks and the row count from which they are sharded.
+    if (const unsigned fast = ds41::force_prefill_fast::startup_mask(ds41::force_prefill_fast::mask())) {
+        mix(0x4650464153543031ULL); // "FPFAST01"
+        mix(static_cast<uint64_t>(fast));
+    }
     mix(static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_mode())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_min_clen())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(ds41::decode_moe_lpt::decode_moe_lpt_env_mode()))));
@@ -1066,21 +1071,45 @@ bool Ds41Tp4Runtime::init(
     lmhead_int8_refused_ = false;
     if (weights_->has_lmhead_g16()) {
         namespace g16 = ds41::lmhead_g16;
-        const size_t have = static_cast<size_t>(cert_int8_max_m_) * cert_head_rows_ * sizeof(double);
-        if (g16::scratch_layout(sm_count_).bytes > have || g16::kSurvivorInts > static_cast<size_t>(16) * cert_head_rows_) {
+        const int max_rows = g16::env_max_rows();
+        const size_t scratch   = static_cast<size_t>(cert_int8_max_m_) * cert_head_rows_ * sizeof(double);
+        const size_t survivors = static_cast<size_t>(16) * cert_head_rows_ * sizeof(int32_t);
+        if (max_rows > cert_int8_max_m_ || !g16::buffers_fit(sm_count_, max_rows, scratch, survivors)) {
             if (err_out) *err_out = "DS41_LMHEAD_G16=1: LM head scratch too small for this GPU";
             destroy();
             return false;
         }
-        if (!check_cuda(g16rt::configure(), "g16 LM head shared memory", err_out) ||
-            !alloc_z(&d_g16_thresholds_, static_cast<size_t>(1 + g16::kRanks) * g16::kMaxRows * sizeof(float), "d_g16_thresholds")) {
+        if (!check_cuda(g16rt::configure(max_rows), "g16 LM head shared memory", err_out) ||
+            !alloc_z(&d_g16_thresholds_, static_cast<size_t>(1 + g16::kRanks) * max_rows * sizeof(float), "d_g16_thresholds")) {
             destroy();
             return false;
         }
-        lmhead_g16_warps_   = g16::env_scan_warps();
-        lmhead_g16_enabled_ = true;
+        lmhead_g16_warps_    = g16::env_scan_warps();
+        lmhead_g16_max_rows_ = max_rows;
+        lmhead_g16_enabled_  = true;
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head up to %d rows, %d warps per scan CTA)\n",
-                     weights_->rank(), g16::kMaxRows, lmhead_g16_warps_);
+                     weights_->rank(), max_rows, lmhead_g16_warps_);
+    }
+    // DS41_DSPARK_HEAD_G16 (default 1): the drafter scans the coarse plane of the target head. Local to a rank:
+    // the packets of the rollout keep their size, and every rank merges the same gathered bytes.
+    dspark_head_g16_ = false;
+    if (ds41::dspark_g16::env_enabled() && weights_->has_dspark()) {
+        const bool have_plane = lmhead_g16_enabled_ && weights_->lmhead_g16().vocab_local == weights_->head_weight().rows;
+        const bool packed = env_dspark_int8_head() && ds41::p37d::env_dspark_head_packed7() && !env_dspark_int4_head() &&
+                            !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) && !env_cert_hi4_low_m();
+        std::string why = !have_plane ? "it needs DS41_LMHEAD_G16=1" : (!packed ? "it needs the Packed7 draft head" : "");
+        if (why.empty()) {
+            const cudaError_t st = g16d::configure();
+            if (st != cudaSuccess) { why = cudaGetErrorString(st); (void)cudaGetLastError(); }
+        }
+        if (why.empty() && !alloc_z(&d_dspark_g16_cand_, ds41::dspark_g16::kCandBytes, "d_dspark_g16_cand")) {
+            destroy();
+            return false;
+        }
+        dspark_head_g16_ = why.empty();
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_HEAD_G16=1: %s%s\n", weights_->rank(),
+                     dspark_head_g16_ ? "draft head scans the 4-bit plane of the target head (up to 56 draft rows, no Packed5 copy)"
+                                      : "not active, ", why.c_str());
     }
     prefill_superbatch_enabled_ = env_prefill_superbatch();
     if (lmhead_pdl_enabled_) {
@@ -1347,7 +1376,8 @@ bool Ds41Tp4Runtime::init(
                     fail_what = "prepare_c1_pdl_redasync_kernels";
                 }
             }
-            if (fail_err == cudaSuccess && c1_opts.redasync) {
+            // The same kernels serve 9..32 rows (redasync) and 33..64 rows (redasync64). A capture cannot prepare them.
+            if (fail_err == cudaSuccess && (c1_opts.redasync || c1_opts.redasync64)) {
                 fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_kernels();
                 if (fail_err != cudaSuccess) {
                     fail_what = "prepare_m32_redasync_kernels";
@@ -1445,11 +1475,25 @@ bool Ds41Tp4Runtime::init(
                      ds41::p20bd::env_attn_l2pf_max_m(),
                      ds41::l2pf_windows::recognised(l2pf_env) ? "" : " WARNING: DS41_L2PF_WINDOWS value not recognised, off",
                      cap != cap_env ? " WARNING: DS41_ATTN_L2PF_MB clamped to the 48 us window budget" : "");
+        // DS41_L2PF_W1_WQB_TAIL (default 1): silent when off, unless the value is malformed.
+        const char* tail_env = std::getenv("DS41_L2PF_W1_WQB_TAIL");
+        if (!ds41::bool_value_recognised(tail_env)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_L2PF_W1_WQB_TAIL must be 0 or 1, off\n", weights_->rank());
+        } else if (ds41::l2pf_windows::w1_tail_enabled()) {
+            const bool on = ring_pf && comm_.set_next_l2_prefetch_third &&
+                            ds41::l2pf_windows::w1_tail(ds41::l2pf_windows::kW1TailMinM);
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_W1_WQB_TAIL=1: %s\n", weights_->rank(), !on
+                         ? "INACTIVE, needs the ring wait L2PF and DS41_L2PF_WINDOWS bits 1 and 8"
+                         : "MoE AllReduce wait at 4..8 rows also prefetches the last 6 MiB of wq_b, the L1 Engram shard and the LM head");
+            if (on && ds41::wormhole::c1_rdma_stripe_env())
+                std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_C1_RDMA_STRIPE=1 takes the same AllReduce and "
+                             "ignores the third span (no wq_b tail)\n", weights_->rank());
+        }
     }
     // DS41_DECODE_M32_FAST (default 14): decode fast paths for 9..32 rows.
     {
         using namespace ds41::m32_fast;
-        const unsigned m = mask();
+        const unsigned m = mask() & kAll;
         const auto bit = [m](unsigned b) { return (m & b) ? 1 : 0; };
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_M32_FAST=%u (moe_tile8=%d dense_wide=%d attn_pdl=%d "
                      "moe_redasync=%d)%s%s\n",
@@ -1458,6 +1502,35 @@ bool Ds41Tp4Runtime::init(
                          ? "" : " WARNING: DS41_DECODE_M32_FAST value not recognised, off",
                      bit(kMoeRedAsync) && !(c1_moe_pdl_redasync_ && ds41::decode_moe_opt::decode_pdl_env_default())
                          ? " WARNING: moe_redasync needs DS41_C1_MOE_PDL_REDASYNC and DS41_DECODE_PDL, inactive" : "");
+        // DS41_DECODE_M64_FAST (default 14): the same for 33..64 rows.
+        const char* const env64 = std::getenv("DS41_DECODE_M64_FAST");
+        const unsigned m64 = mask() >> kM64Shift;
+        if (m64 != 0u || !recognised64(env64)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_M64_FAST=%u (dense_wide=%d attn_pdl=%d "
+                         "moe_two_wave=%d)%s%s\n",
+                         weights_->rank(), m64, (m64 & kDenseWide) ? 1 : 0, (m64 & kAttnPdl) ? 1 : 0,
+                         (m64 & kMoeRedAsync) ? 1 : 0,
+                         recognised64(env64) ? "" : " WARNING: DS41_DECODE_M64_FAST value not recognised, off",
+                         (m64 & kMoeRedAsync) && !(comm_.lpt_wormhole_2wave_enabled && comm_.wormhole_high_m_rsag_enabled &&
+                                                  ds41::decode_moe_lpt::lpt_wormhole_w0_cols(kMinM64) > 0 &&
+                                                  ds41::decode_moe_lpt::decode_moe_lpt_env_default())
+                             ? " WARNING: moe_two_wave needs DS41_DECODE_MOE_LPT, DS41_LPT_WORMHOLE and the two-wave ring, "
+                               "inactive" : "");
+        }
+    }
+    // DS41_FORCE_PREFILL_FAST (default 15): scheduling of the small prefill class, BINV=1 only.
+    {
+        using namespace ds41::force_prefill_fast;
+        const unsigned m = mask();
+        const auto bit = [m](unsigned b) { return (m & b) ? 1 : 0; };
+        const bool binv = env_batch_invariant_exact() > 0;
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_FORCE_PREFILL_FAST=%u (indexer=%d moe=%d mhc=%d sp256=%d) "
+                     "sp_min_rows=%d%s%s\n",
+                     weights_->rank(), m, bit(kIndexer), bit(kMoe), bit(kMhc), bit(kSp256),
+                     static_cast<int>(ds41::prefix_resume::sp_min_rows_from_env(binv)),
+                     recognised(std::getenv("DS41_FORCE_PREFILL_FAST"))
+                         ? "" : " WARNING: DS41_FORCE_PREFILL_FAST value not recognised, off",
+                     m != 0u && !binv ? " WARNING: needs DS41_BATCH_INVARIANT_EXACT=1, inactive" : "");
     }
     if (!init_early_work(err_out)) {
         destroy();
@@ -1510,6 +1583,19 @@ bool Ds41Tp4Runtime::init(
     ds41::prefill_tma::init_prefill_tma_kernel_attributes();
     ds41::prefill_moe_tma::init_prefill_moe_tma_kernel_attributes();
     ds41::prefill_w1w3_p24d::init_prefill_w1w3_p24d_kernel_attributes();
+    w1w3_pipe_ready_ = false;
+    if (ds41::prefill_w1w3_p24d::env_w1w3_pipe()) {
+        const cudaError_t st = ds41::prefill_w1w3_p24d::init_prefill_w1w3_pipe_kernel_attributes();
+        w1w3_pipe_ready_ = st == cudaSuccess;
+        if (st == cudaErrorInvalidValue || st == cudaErrorInvalidConfiguration || st == cudaErrorNotSupported ||
+            st == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError(); // handled here: P24D takes over
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_W1W3_PIPE=1: not active, %s\n", weights_->rank(), cudaGetErrorString(st));
+        } else if (!check_cuda(st, "configure W1/W3 pipe kernel", err_out)) {
+            destroy();
+            return false;
+        }
+    }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_csa2_indexer_q4_tc_kernel,          cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);
     (void)cudaFuncSetAttribute(rt_moe_prefill_w1w3_a4_kernel<64>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
@@ -1676,11 +1762,17 @@ bool Ds41Tp4Runtime::init(
                        !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) &&
                        !(head == &owned_dspark_int8_head_ && env_cert_hi4_low_m())) {
                 auto& state = *static_cast<ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+                // The g16 draft head refines from Packed7 and never scans Packed5.
+                const bool want_draft5 = ds41::p37d::env_dspark_head_packed5() && !dspark_head_g16_;
                 if (!check_cuda(ds41::dspark_p17f::prepare_packed7(state, head->w_int8, head->row_scale,
-                                                                  head->vocab_local, head->hidden_size),
+                                                                  head->vocab_local, head->hidden_size, want_draft5),
                                 "initialize DSpark packed7", err_out)) {
                     destroy();
                     return false;
+                }
+                if (dspark_head_g16_ && !state.packed7.tiles) {
+                    dspark_head_g16_ = false; // the raw INT8 head stays, as without the flag
+                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_HEAD_G16=1: not active, no memory for Packed7\n", weights_->rank());
                 }
                 // A shared certified matrix must stay raw for target verification.
                 // For a private proposal head retain only the scales and packed bytes.
@@ -2859,7 +2951,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_bv_sparse_sup_); freep(d_bv_sparse_part_); freep(d_bv_sparse_dec_);
     freeh(h_bv_sparse_dec_);
     freep(d_cert_x_norms_); freep(d_cert_coarse_); freep(d_cert_best_lb_); freep(d_cert_seed_v_);
-    freep(d_cert_surv_ids_); freep(d_cert_n_surv_); freep(d_g16_thresholds_);
+    freep(d_cert_surv_ids_); freep(d_cert_n_surv_); freep(d_g16_thresholds_); freep(d_dspark_g16_cand_);
     cert_head_rows_ = 0;
     freep(d_arg_scores_); freep(d_arg_ids_);
     freep(d_lm_arg_local_); freep(d_lm_arg_gather_);
