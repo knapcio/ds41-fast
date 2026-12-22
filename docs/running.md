@@ -291,7 +291,14 @@ A cached prefix is reused only where every recomputed row runs in the same kerne
 - **A continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
 - **Anything else**, for example a follow-up turn of at most 1,024 new tokens, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
 
-Until v0.7.8, a continuation of at most 1,024 rows ran the small-batch kernels and could differ from a cold prefill. Since v0.12.0 text chunks of up to 1,024 rows run the prefill kernels. The rule stays as it is until short continuations are qualified on four nodes (`DS41_PREFIX_MICRO_CONT`).
+Until v0.7.8, a continuation of at most 1,024 rows ran the small-batch kernels and could differ from a cold prefill. Since v0.12.0 text chunks of up to 1,024 rows run the prefill kernels. The rule stays as it is until short continuations are qualified on four nodes.
+
+`DS41_PREFIX_MICRO_CONT=1` (default `0`) lifts it for text: a turn of 1 to 1,024 new tokens continues from its checkpoint, also when the cold run's final chunk has at most 1,024 rows. It works with the default `DS41_PREFILL_CUBLASLT=1`. These targets compare such turns with a cold prefill byte for byte on one GPU (rings of all 40 layers, compressed KV, index keys and logits), without and with GLP:
+
+```bash
+make test-prefix-micro-cont-cublaslt-gpu   # DS41_PREFILL_CUBLASLT=1, the default
+make test-prefix-micro-cont-gpu            # DS41_PREFILL_CUBLASLT=0
+```
 
 The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`, and with images `image_mismatch`, `vision_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. For a conversation that grows in short turns this costs about 0.3–0.6 s more time to first token per turn at 30–100K context than the old checkpoint continuation.
 

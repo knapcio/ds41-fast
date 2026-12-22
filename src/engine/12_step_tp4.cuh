@@ -695,11 +695,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
         }
         // Provenance also drives the checkpoint exactness gate: track it whenever parking is on.
+        // With DS41_PREFIX_MICRO_CONT (which needs BINV=1) a text chunk of <= 1024 rows counts: it ran
+        // the prefill kernels, forced or not. A vision chunk that small did not.
         if ((engine->prefix_resume_level > 0 || engine->prefix_park_enabled) && !r.vision_no_park && r.slot_id >= 0 &&
             static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
             engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
                 r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
-                prefix_dispatch_thresholds(engine), forced_prefill_class);
+                prefix_dispatch_thresholds(engine),
+                forced_prefill_class ||
+                    (engine->prefix_micro_cont_enabled && !r.has_vision && r.images.empty()));
         }
         // Pre-reserve completion containers before advancing request prefill state and mark
         // irreversible step mutation so any post-commit OOM escalates to terminal fault!

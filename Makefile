@@ -1222,13 +1222,16 @@ test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 .PHONY: test-prefix-micro-cont-gpu test-prefix-micro-cont-band-gpu
 # Cold final chunk of at least 4,096 rows: forced prefill kernels.
 MICRO_FORCED = $(foreach h,20480 24097,$(foreach n,1 16 64 128 129 270 512 1024,micro:$(h),$(shell expr $(h) + $(n))))
-# Cold final chunk <= 1,024 rows: admitted only from its first row, where the continuation is that
-# chunk. The gate refuses 17,000 -> 17,270 and the like (test_prefix_micro_cont_host).
+# Cold final chunk <= 1,024 rows, continued from its first row: the continuation is that chunk.
 MICRO_SMALL = $(foreach n,1 16 64 128 129 270 512 1024,micro:16384,$(shell expr 16384 + $(n)))
 # Across a cold chunk boundary, then several turns in a row.
 MICRO_CHAIN = micro:32000,32868 micro:32500,32769 micro:32767,33038 micro:32498,32768 micro:32498,32768,33038 \
 	micro:24097,24367,24637,25661 micro:32000,32270,32540,32810
-MICRO_ARGS ?= $(MICRO_FORCED) $(MICRO_SMALL) $(MICRO_CHAIN)
+# Cold final chunk <= 1,024 rows, continued from inside: kept and new rows ran in smaller chunks than
+# the cold run's. Needs the unified BINV=1 prefill class of v0.12.0.
+MICRO_INSIDE = $(foreach n,1 16 64 129 270 408,micro:17000,$(shell expr 17000 + $(n))) micro:16385,16386 micro:16400,17408 \
+	micro:17100,17270 micro:500,770 micro:300,570,840,1110 micro:32500,32868,33138
+MICRO_ARGS ?= $(MICRO_FORCED) $(MICRO_SMALL) $(MICRO_INSIDE) $(MICRO_CHAIN)
 # Cold final chunks of 1,025..4,095 rows (DS41_PREFIX_CLASS_MIN_M=1025, the default): forced too. Even
 # and odd starts, prompts below one chunk, several turns up to the 4,096-row kernel switch and past it.
 MICRO_1025_ARGS ?= $(foreach n,1 16 128 129 270 1024,micro:17409,$(shell expr 17409 + $(n)) micro:18000,$(shell expr 18000 + $(n))) \
@@ -1254,7 +1257,11 @@ MICRO_CLT_SIZES = micro:21114,21384 micro:26121,26391 micro:27891,28161 micro:28
 # Turns of 270 rows, also across the chunk boundary at 32,768 and several in a row.
 MICRO_CLT_TURNS = micro:24097,24367 micro:32000,32270 micro:32498,32768,33038 micro:32000,32868 \
 	micro:24097,24367,24637,25661 micro:32000,32270,32540,32810
-MICRO_CLT_ARGS ?= $(MICRO_CLT_COLD) $(MICRO_CLT_SIZES) $(MICRO_CLT_TURNS)
+# Cold final chunks of <= 1,024 rows, and later turns on top of rows from such a chunk: up to a cold
+# chunk of 1,186 and 1,426 rows, past the next boundary, and a turn of 2,000 rows (ordinary rule).
+MICRO_CLT_SMALL = micro:16384,16654 $(MICRO_INSIDE) micro:17300,17570 micro:17000,17270,17540,17810 \
+	micro:32500,32868,33138,34162 micro:17000,19000 micro:17000,17270,19270
+MICRO_CLT_ARGS ?= $(MICRO_CLT_COLD) $(MICRO_CLT_SIZES) $(MICRO_CLT_TURNS) $(MICRO_CLT_SMALL)
 MICRO_CLT_ENV = DS41_PREFILL_CUBLASLT=1 MINV_REQUIRE_CUBLASLT=1 DS41_PREFIX_CLASS_MIN_M=1025
 test-prefix-micro-cont-cublaslt-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	$(MICRO_CLT_ENV) ./$< $(MICRO_CLT_ARGS)

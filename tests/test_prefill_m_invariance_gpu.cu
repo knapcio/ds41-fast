@@ -18,7 +18,8 @@
 //
 // "micro:24097,24367,24637" runs every turn after the first as a DS41_PREFIX_MICRO_CONT
 // continuation of <= 1,024 rows: the checkpoint gate picks the first chunk and its kernel class, as
-// in the engine. A turn the gate refuses is an error. DS41_PREFIX_CLASS_MIN_M works as in the engine:
+// in the engine. A turn the gate refuses is an error. A longer turn in the list takes the ordinary
+// checkpoint rule, still with byte comparison. DS41_PREFIX_CLASS_MIN_M works as in the engine:
 // "micro:18000,18270" (a cold final chunk of 1,886 rows) needs its default, 1025.
 // DS41_PREFILL_CUBLASLT keeps its value. The output gives the cuBLASLt GEMMs of each chunk ("clt="); a
 // chunk of <= 1,024 rows that has any is an error. With MINV_REQUIRE_CUBLASLT=1 the run also fails
@@ -476,14 +477,14 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
         if (micro && at > 0) {
             prov.adopt_checkpoint(at); // as the engine does when it takes the checkpoint
             gate = pr::checkpoint_gate(0, at, P, C, prov, micro_th, /*micro_cont_enabled=*/true);
-            if (!gate.allowed() || !gate.micro) {
+            if (!gate.allowed() || gate.micro != (P - at <= pr::kBinvSmallMaxM)) {
                 std::fprintf(stderr, "micro: hit=%d P=%d refused: %s\n", at, P, pr::ckpt_gate_reason(gate.verdict));
                 CHECK_TRUE(false, "micro mode: the gate refused a continuation");
             }
         }
         while (at < P) {
             // The first chunk of a resume ends on a cold chunk boundary (plan_cone).
-            const bool micro_first = gate.micro && at == prompt_end;
+            const bool micro_first = gate.allowed() && at == prompt_end;
             const bool forced = micro_first && gate.force_prefill_class;
             const int M = micro_first ? gate.first_chunk : std::min(slot == 1 ? C - at % C : C, P - at);
             const int rem = P - at;
@@ -567,7 +568,7 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
                 *diag += forced ? " forced" : "";
                 CHECK_TRUE(M > pr::kBinvSmallMaxM || cublaslt_gemms(cdiag) == 0, "a chunk of <= 1,024 rows used cuBLASLt");
             }
-            prov.observe_prefill_chunk(at, M, P, C, micro_th, forced);
+            prov.observe_prefill_chunk(at, M, P, C, micro_th, /*small_prefill_class=*/micro); // text only
             at += M;
         }
         prompt_end = P;

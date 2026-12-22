@@ -2,8 +2,9 @@
 // a prompt-end checkpoint (ds41::prefix_resume::micro_continuation_gate).
 //
 // The rule: every row, kept or recomputed, has the kernel class of the cold chunk that covers it.
-// Rows of a chunk of <= 1,024 rows match only a chunk of the same size. The fuzz checks the rule with
-// a model that remembers the class of each row. Everything runs with the compiled 4,096-row class and
+// A text chunk of <= 1,024 rows has the class of a full chunk (one prefill class since v0.12.0), a
+// vision chunk that small has not. The fuzz checks the rule with a model that remembers the class of
+// each row. Everything runs with the compiled 4,096-row class and
 // with the shipped DS41_PREFIX_CLASS_MIN_M=1025. Bit-exactness of the forced kernels themselves needs
 // a GPU: make test-prefix-micro-cont-gpu test-prefix-micro-cont-cublaslt-gpu.
 #include "ds41_prefix_image.hpp"
@@ -36,9 +37,10 @@ static const pr::DispatchThresholds kTh1025 = pr::with_class_min({}, 1025);   //
 static pr::DispatchThresholds g_th{}; // main() runs the tests for each class
 static bool shipped_class() { return g_th.kernel_min_m == pr::kDefaultClassMinRows; }
 
-static pr::Provenance cold_prov(int32_t P, const pr::DispatchThresholds& th = g_th) {
+// text = false: a last chunk of <= 1,024 rows did not run the prefill kernels, or the toggle is off.
+static pr::Provenance cold_prov(int32_t P, const pr::DispatchThresholds& th = g_th, bool text = true) {
     pr::Provenance pv;
-    for (int32_t pos = 0; pos < P; pos += C) pv.observe_prefill_chunk(pos, std::min(C, P - pos), P, C, th);
+    for (int32_t pos = 0; pos < P; pos += C) pv.observe_prefill_chunk(pos, std::min(C, P - pos), P, C, th, text);
     return pv;
 }
 static pr::CkptGateResult gate(int32_t hit, int32_t P, const pr::Provenance& pv, bool on = true, int32_t ckpt = 0,
@@ -53,14 +55,15 @@ static pr::CkptGateResult take(pr::Provenance& pv, int32_t hit, int32_t P, const
     pv.adopt_checkpoint(hit);
     const auto g = gate(hit, P, pv, true, 0, th);
     REQUIRE(g.allowed() && g.micro && g.first_chunk >= 1 && g.first_chunk <= pr::kBinvSmallMaxM);
-    pv.observe_prefill_chunk(hit, g.first_chunk, P, C, th, g.force_prefill_class);
-    for (int32_t at = hit + g.first_chunk; at < P; at += C) pv.observe_prefill_chunk(at, std::min(C, P - at), P, C, th);
+    pv.observe_prefill_chunk(hit, g.first_chunk, P, C, th, true);
+    for (int32_t at = hit + g.first_chunk; at < P; at += C) pv.observe_prefill_chunk(at, std::min(C, P - at), P, C, th, true);
     return g;
 }
 
 static void test_class_rule() {
     // The class follows the cold run's last chunk, not the rows of the continuation.
-    REQUIRE(gate(16384 + 500, 16384 + 770, cold_prov(16384 + 500)).verdict == G::kColdFinalClass);
+    const auto a = gate(16384 + 500, 16384 + 770, cold_prov(16384 + 500));
+    REQUIRE(a.allowed() && a.micro && a.force_prefill_class && a.first_chunk == 270);
     const auto b = gate(20480, 20480 + 270, cold_prov(20480));
     REQUIRE(b.allowed() && b.micro && b.force_prefill_class && b.first_chunk == 270);
     for (int32_t n : {1, 16, 64, 270, 512, 1024}) {
@@ -71,10 +74,11 @@ static void test_class_rule() {
         // Exact chunk boundary: the continuation is the cold run's own last chunk.
         const auto e = gate(C, C + n, cold_prov(C));
         REQUIRE(e.allowed() && e.micro && !e.force_prefill_class && e.first_chunk == n);
-        // 17,000 = 16,384 + 616: the cold final chunk has 617..1,640 rows. Above 1,024 rows it is the
-        // full class with 1,025, but the 616 kept rows are not.
-        REQUIRE(gate(17000, 17000 + n, cold_prov(17000)).verdict ==
-                (shipped_class() && n > 408 ? G::kProvenance : G::kColdFinalClass));
+        // 17,000 = 16,384 + 616: the cold final chunk has 617..1,640 rows. Only the 4,096-row class
+        // refuses it, above 1,024 rows.
+        const auto s = gate(17000, 17000 + n, cold_prov(17000));
+        if (shipped_class() || n <= 408) REQUIRE(s.allowed() && s.force_prefill_class && s.first_chunk == n);
+        else                             REQUIRE(s.verdict == G::kColdFinalClass);
     }
     for (int32_t f : {1025, 1295, 2600, 4000}) { // rows of the parked prompt's last chunk
         const auto x = gate(C + f, C + f + 90, cold_prov(C + f));
@@ -84,35 +88,39 @@ static void test_class_rule() {
     REQUIRE(gate(C + 4000, C + 4095, cold_prov(C + 4000)).verdict == (shipped_class() ? G::kAllow : G::kColdFinalClass));
     // The cold final chunk grew into the full class. Were the kept rows written in it too?
     REQUIRE(gate(C + 4000, C + 4096, cold_prov(C + 4000)).verdict == (shipped_class() ? G::kAllow : G::kProvenance));
-    REQUIRE(gate(C + 1024, C + 1025, cold_prov(C + 1024)).verdict == (shipped_class() ? G::kProvenance : G::kColdFinalClass));
+    REQUIRE(gate(C + 1024, C + 1025, cold_prov(C + 1024)).verdict == (shipped_class() ? G::kAllow : G::kColdFinalClass));
     REQUIRE(gate(C + 4096, C + 4097, cold_prov(C + 4096)).force_prefill_class);
     // 1,025 rows are not a micro-continuation: the ordinary rule decides, by the class.
     const auto over = gate(24097, 24097 + 1025, cold_prov(24097));
     REQUIRE(!over.micro && !over.force_prefill_class && over.allowed() == shipped_class());
     // Prompts shorter than one chunk follow the same rule with B = 0.
-    REQUIRE(gate(500, 770, cold_prov(500)).verdict == G::kColdFinalClass);
+    REQUIRE(gate(500, 770, cold_prov(500)).force_prefill_class);
     REQUIRE(gate(8000, 8270, cold_prov(8000)).force_prefill_class);
 }
 
-// The turns that differed on one GB10 (17,000 -> 17,016 / 17,064 / 17,270 and 17,100 -> 17,270): a cold
-// final chunk of F <= 1,024 rows admits a continuation only from its first row, where M == F.
+// A cold final chunk of F <= 1,024 rows: admitted from every row of it, if its kept rows ran the
+// prefill kernels. With the decode-style kernels of v0.11 such turns differed on one GB10 (17,000 ->
+// 17,016 / 17,064 / 17,270 and 17,100 -> 17,270).
 static void test_small_final_chunk() {
     for (const auto& th : {kTh, kTh1025}) {
         for (const int32_t b : {0, C, 3 * C}) {
             for (int32_t F = 2; F <= pr::kBinvSmallMaxM; F += (F < 40 || F > 1000) ? 1 : 37) {
-                for (int32_t kept = 1; kept < F; kept += (kept < 20 || kept > F - 20) ? 1 : 41)
-                    REQUIRE(gate_at(b + kept, b + F, th).verdict == G::kColdFinalClass);
+                for (int32_t kept = 1; kept < F; kept += (kept < 20 || kept > F - 20) ? 1 : 41) {
+                    const auto k = gate_at(b + kept, b + F, th);
+                    REQUIRE(k.allowed() && k.micro && k.force_prefill_class && k.first_chunk == F - kept);
+                    REQUIRE(gate(b + kept, b + F, cold_prov(b + kept, th, false), true, 0, th).verdict == G::kProvenance);
+                }
                 if (b == 0) continue;
                 const auto g = gate_at(b, b + F, th);
                 REQUIRE(g.allowed() && g.micro && !g.force_prefill_class && g.first_chunk == F);
             }
         }
-        for (int32_t P : {17016, 17064, 17270, 17408}) REQUIRE(!gate_at(17000, P, th).allowed());
-        REQUIRE(!gate_at(17100, 17270, th).allowed() && !gate_at(32810, 33080, th).allowed());
+        for (int32_t P : {17016, 17064, 17270, 17408}) REQUIRE(gate_at(17000, P, th).force_prefill_class);
+        REQUIRE(gate_at(17100, 17270, th).allowed() && gate_at(32810, 33080, th).allowed());
     }
 }
 
-// DS41_PREFIX_CLASS_MIN_M reaches the gate: with 1,025 only final chunks of <= 1,024 rows stay refused.
+// DS41_PREFIX_CLASS_MIN_M reaches the gate: with 1,025 no text turn of 1..1,024 rows is refused.
 static void test_class_min_m() {
     setenv("DS41_PREFIX_CLASS_MIN_M", "1025", 1);
     const auto env = pr::with_class_min({}, pr::class_min_override_from_env());
@@ -131,10 +139,16 @@ static void test_class_min_m() {
         }
     }
     REQUIRE(gate_at(18000, 18270, kTh1025).force_prefill_class);
-    // The final chunk is large enough, but its kept rows came from a chunk of <= 1,024 rows.
-    REQUIRE(gate_at(17000, 18000, kTh1025).verdict == G::kProvenance);
-    REQUIRE(gate_at(C + 1024, C + 1025, kTh1025).verdict == G::kProvenance);
+    // The kept rows came from a chunk of <= 1,024 rows: fine for text only.
+    for (const int32_t hit : {17000, C + 1024}) {
+        const int32_t P = std::max(hit + 1, 18000);
+        REQUIRE(gate_at(hit, P, kTh1025).force_prefill_class);
+        REQUIRE(gate(hit, P, cold_prov(hit, kTh1025, false), true, 0, kTh1025).verdict == G::kProvenance);
+    }
     REQUIRE(gate_at(C + 1025, C + 1026, kTh1025).allowed());
+    // A longer turn on top of them follows the ordinary rule.
+    const auto longer = gate_at(17000, 19000, kTh1025);
+    REQUIRE(longer.allowed() && !longer.micro && !longer.force_prefill_class && longer.first_chunk == 2000);
     // Any other minimum works the same way.
     const auto th = pr::with_class_min({}, 2048);
     REQUIRE(gate_at(C + 2048, C + 2049, th).allowed() && !gate_at(C + 1900, C + 2047, th).allowed());
@@ -145,7 +159,7 @@ static void test_class_min_m() {
         refused_1025 += !gate_at(hit, hit + 270, kTh1025).allowed();
         refused_4096 += !gate_at(hit, hit + 270, kTh).allowed();
     }
-    REQUIRE(refused_1025 == 1024 && refused_4096 == 4095); // 93.75% and 75% admitted
+    REQUIRE(refused_1025 == 0 && refused_4096 == 4095 - 754); // 100% and about 80% admitted
 
     // Turns from the first full-class prompt end of a chunk up to and across the next boundary.
     pr::Provenance pv = cold_prov(C + 1025, kTh1025);
@@ -153,7 +167,7 @@ static void test_class_min_m() {
     for (; hit + 270 <= 2 * C; hit += 270) {
         REQUIRE(take(pv, hit, hit + 270, kTh1025).force_prefill_class && pv.relaxed_end == hit + 270);
     }
-    REQUIRE(hit < 2 * C && take(pv, hit, hit + 270, kTh1025).first_chunk == 2 * C - hit && pv.relaxed_end == 2 * C);
+    REQUIRE(hit < 2 * C && take(pv, hit, hit + 270, kTh1025).first_chunk == 2 * C - hit && pv.relaxed_end == hit + 270);
 }
 
 static void test_boundary_crossing() {
@@ -161,10 +175,10 @@ static void test_boundary_crossing() {
     pr::Provenance pv = cold_prov(32000);
     const auto g = take(pv, 32000, 32868);
     REQUIRE(g.force_prefill_class && g.first_chunk == 768);
-    REQUIRE(pv.relaxed_end == 2 * C);
-    // The next turn starts inside that small chunk.
-    pv.adopt_checkpoint(32868);
-    REQUIRE(gate(32868, 33138, pv).verdict == G::kColdFinalClass);
+    REQUIRE(pv.relaxed_end == 32868);
+    // The next turn starts inside that small chunk, and so does the one after it.
+    REQUIRE(take(pv, 32868, 33138).force_prefill_class && take(pv, 33138, 33408).force_prefill_class);
+    REQUIRE(pv.relaxed_end == 33408);
     // A prompt that ends on the boundary does not cross it, and the next turn starts a chunk.
     pv = cold_prov(32498);
     const auto on = take(pv, 32498, 2 * C);
@@ -210,8 +224,8 @@ static void test_provenance_guards() {
     pr::Provenance none;
     REQUIRE(gate(24097, 24367, none).verdict == G::kProvenance);
     REQUIRE(gate(C, C + 270, none).verdict == G::kProvenance && gate(8000, 8270, none).verdict == G::kProvenance);
-    REQUIRE(cold_prov(17000).relaxed_end == C);
-    // Without the force flag a small chunk never extends relaxed_end; above 1,024 rows the flag is moot.
+    REQUIRE(cold_prov(17000).relaxed_end == 17000 && cold_prov(17000, g_th, false).relaxed_end == C);
+    // Without the flag a small chunk never extends relaxed_end; above 1,024 rows the flag is moot.
     pr::Provenance pv = cold_prov(24097);
     pv.observe_prefill_chunk(24097, 270, 24367, C, g_th, false);
     REQUIRE(pv.relaxed_end == 24097);
@@ -231,8 +245,8 @@ static void test_toggle_and_images() {
     // Off (the default): the same answers as before, and the old signature stays valid.
     for (int32_t hit : {500, 16384, 17000, 20480, 24097, 32000}) {
         for (int32_t n : {1, 16, 64, 270, 512, 1024}) {
-            const auto off = gate(hit, hit + n, cold_prov(hit), false);
-            const auto old = pr::checkpoint_gate(0, hit, hit + n, C, cold_prov(hit), g_th);
+            const auto off = gate(hit, hit + n, cold_prov(hit, g_th, false), false);
+            const auto old = pr::checkpoint_gate(0, hit, hit + n, C, cold_prov(hit, g_th, false), g_th);
             REQUIRE(!off.allowed() && off.verdict == old.verdict && !off.micro && !off.force_prefill_class);
         }
     }
@@ -246,6 +260,15 @@ static void test_toggle_and_images() {
     const ds41::prefix_image::Marks none;
     REQUIRE(ds41::prefix_image::checkpoint_gate(0, 24097, 24367, C, cold_prov(24097), g_th, none, true).micro);
     REQUIRE(!ds41::prefix_image::checkpoint_gate(0, 24097, 24367, C, cold_prov(24097), g_th, none).allowed());
+    // A prompt with an image never takes a micro-continuation, whatever the size of its last chunk.
+    ds41::prefix_image::ImageMark mark{};
+    mark.start = 17100;
+    mark.len = 100;
+    const ds41::prefix_image::Marks image{mark};
+    for (int32_t hit : {17000, 24097}) {
+        const auto v = ds41::prefix_image::checkpoint_gate(0, hit, hit + 270, C, cold_prov(hit), g_th, image, true);
+        REQUIRE(!v.allowed() && !v.micro && !v.force_prefill_class);
+    }
 
     unsetenv("DS41_PREFIX_MICRO_CONT");
     REQUIRE(!pr::micro_cont_enabled_from_env());
@@ -308,25 +331,21 @@ static void test_wire_flag_and_startup() {
     REQUIRE(!ds41::verify_cluster_agreement(r, 4, &err) && err.find("binary_digest_u64") != std::string::npos);
 }
 
-// Row model. A chunk of m > 1,024 rows, or a forced one, writes rows of its dispatch class. A chunk of
-// m <= 1,024 rows writes rows that equal only those of another m-row chunk.
-static uint32_t chunk_class(int32_t m, bool forced, const pr::DispatchThresholds& th) {
-    if (forced) return pr::dispatch_class(C, th);
-    return m <= pr::kBinvSmallMaxM ? 1000u + static_cast<uint32_t>(m) : pr::dispatch_class(m, th);
-}
-static void write_rows(std::vector<uint32_t>& rows, int32_t at, int32_t m, bool forced, const pr::DispatchThresholds& th) {
+// Row model for text. A chunk of m > 1,024 rows writes rows of its dispatch class, a smaller one rows
+// of a full chunk's class (that these kernels agree is what the GPU tests show).
+static void write_rows(std::vector<uint32_t>& rows, int32_t at, int32_t m, const pr::DispatchThresholds& th) {
     rows.resize(static_cast<size_t>(at + m));
-    std::fill(rows.begin() + at, rows.end(), chunk_class(m, forced, th));
+    std::fill(rows.begin() + at, rows.end(), pr::dispatch_class(m <= pr::kBinvSmallMaxM ? C : m, th));
 }
 static std::vector<uint32_t> cold_rows(int32_t P, const pr::DispatchThresholds& th) {
     std::vector<uint32_t> rows;
-    for (int32_t at = 0; at < P; at += C) write_rows(rows, at, std::min(C, P - at), false, th);
+    for (int32_t at = 0; at < P; at += C) write_rows(rows, at, std::min(C, P - at), th);
     return rows;
 }
 
 static void test_fuzz(const pr::DispatchThresholds& th) {
     std::mt19937 rng(20261221u);
-    int forced = 0, boundary = 0, crossing = 0, refused = 0, long_ok = 0;
+    int forced = 0, boundary = 0, crossing = 0, inside = 0, refused = 0, long_refused = 0, long_ok = 0;
     for (int it = 0; it < 4000; ++it) {
         int32_t hit = 1 + static_cast<int32_t>(rng() % 70000);
         if (rng() % 3 == 0) hit = C * (1 + static_cast<int32_t>(rng() % 3)) + static_cast<int32_t>(rng() % 1100);
@@ -346,15 +365,13 @@ static void test_fuzz(const pr::DispatchThresholds& th) {
             pv.adopt_checkpoint(hit);
             const auto g = gate(hit, P, pv, true, 0, th);
             if (!g.allowed()) {
-                ++refused;
-                if (n <= pr::kBinvSmallMaxM) { // the refusal was needed: neither kernel class gives the cold rows
+                ++(n <= pr::kBinvSmallMaxM ? refused : long_refused);
+                if (n <= pr::kBinvSmallMaxM) { // the refusal was needed: the rows would differ from the cold ones
                     const int32_t b = ((P - 1) / C) * C;
-                    for (const bool f : {false, true}) {
-                        std::vector<uint32_t> x = rows;
-                        write_rows(x, hit, hit < b ? b - hit : n, f, th);
-                        if (hit < b) write_rows(x, b, P - b, false, th);
-                        REQUIRE(x != cold);
-                    }
+                    std::vector<uint32_t> x = rows;
+                    write_rows(x, hit, hit < b ? b - hit : n, th);
+                    if (hit < b) write_rows(x, b, P - b, th);
+                    REQUIRE(x != cold);
                 }
                 pv = cold_prov(P, th);
                 rows = cold;
@@ -364,23 +381,39 @@ static void test_fuzz(const pr::DispatchThresholds& th) {
             REQUIRE(g.micro == (n <= pr::kBinvSmallMaxM));
             REQUIRE(!g.force_prefill_class || (g.micro && pr::force_prefill_rows_ok(g.first_chunk, hit, static_cast<uint64_t>(P))));
             int32_t at = hit, m = g.first_chunk;
-            bool f = g.force_prefill_class;
             if (g.micro && at + m < P) ++crossing;
-            if (g.micro) ++(f ? forced : boundary); else ++long_ok;
+            if (g.force_prefill_class && P - (P - 1) / C * C <= pr::kBinvSmallMaxM && at + m == P) ++inside;
+            if (g.micro) ++(g.force_prefill_class ? forced : boundary); else ++long_ok;
             while (at < P) {
-                write_rows(rows, at, m, f, th);
-                pv.observe_prefill_chunk(at, m, P, C, th, f);
+                write_rows(rows, at, m, th);
+                pv.observe_prefill_chunk(at, m, P, C, th, true);
                 at += m;
                 m = std::min(C, P - at);
-                f = false;
             }
             REQUIRE(rows == cold);
             hit = P;
         }
     }
-    REQUIRE(forced > 1000 && boundary > 100 && crossing > 100 && refused > 1000 && long_ok > 100);
-    std::printf("  micro fuzz, class from %d rows: %d forced, %d at a boundary, %d crossing, %d long, %d refused\n",
-                th.kernel_min_m, forced, boundary, crossing, long_ok, refused);
+    REQUIRE(forced > 1000 && boundary > 100 && crossing > 100 && inside > 100 && long_ok > 100 && long_refused > 100);
+    REQUIRE(th.kernel_min_m == pr::kDefaultClassMinRows ? refused == 0 : refused > 1000);
+    std::printf("  micro fuzz, class from %d rows: %d forced (%d inside a small last chunk), %d at a boundary, %d crossing, "
+                "%d refused; long: %d taken, %d refused\n",
+                th.kernel_min_m, forced, inside, boundary, crossing, refused, long_ok, long_refused);
+}
+
+// Waiting for a live donor uses a prediction that knows forced chunks only: low by at most one small
+// last chunk, never high.
+static void test_prediction_is_never_high() {
+    std::mt19937 rng(7u);
+    int low = 0;
+    for (int it = 0; it < 4000; ++it) {
+        const int32_t P = 1 + static_cast<int32_t>(rng() % ((it & 1) ? 70000 : 1500)) + ((it & 1) ? 0 : 2 * C - 200);
+        const pr::Provenance real = cold_prov(P, kTh1025);
+        const int32_t predicted = pr::predict_prompt_provenance({}, 0, 0, P, C, kTh1025).relaxed_end;
+        REQUIRE(predicted <= real.relaxed_end && real.relaxed_end == P && P - predicted <= pr::kBinvSmallMaxM);
+        low += predicted < P;
+    }
+    REQUIRE(low > 100);
 }
 
 int main() {
@@ -389,6 +422,7 @@ int main() {
     REQUIRE(pr::with_class_min({}, pr::class_min_override_from_env()).kernel_min_m == kTh1025.kernel_min_m);
     test_small_final_chunk();
     test_class_min_m();
+    test_prediction_is_never_high();
     for (const pr::DispatchThresholds& th : {kTh, kTh1025}) {
         g_th = th;
         test_class_rule();
