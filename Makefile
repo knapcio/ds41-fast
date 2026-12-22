@@ -1730,6 +1730,15 @@ $(BUILD)/test_tp3_shard_oracle_gpu: tests/test_tp3_shard_oracle_gpu.cu tests/tp3
 test-tp3-shard-oracle-gpu: $(BUILD)/test_tp3_shard_oracle_gpu
 	./$< $(TP3_ORACLE_ARGS)
 
+# The Direct-MR ring of world_size 3 on one GB10: three slabs, proxies and streams, memcpy instead of a
+# NIC. Reductions, all-gathers, GPU merges, block verify, fused mHC, graph replay, slow and dead ranks.
+.PHONY: test-ring3-gpu
+$(BUILD)/test_ring3_gpu: tests/test_ring3_gpu.cu src/gpu_direct_ring.cpp src/runtime/16a_argmax_merge.cuh $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xptxas=--warn-on-spills $< src/gpu_direct_ring.cpp -lcuda -lpthread -o $@
+
+test-ring3-gpu: $(BUILD)/test_ring3_gpu
+	./$<
+
 .PHONY: test-p41f-gpu
 $(BUILD)/test_p41f_attn_router_gpu: tests/test_p41f_attn_router_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@

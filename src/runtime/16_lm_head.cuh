@@ -236,26 +236,7 @@ __global__ void rt_logits_fault_or_slot_kernel(
     }
 }
 
-// `W` ranks. Three ranks never write row 3, so reading it would let a zero beat negative scores.
-template <int W = 4>
-__global__ void rt_lm_head_reduce4_argmax_kernel(
-    const DistributedArgmaxCandidate* __restrict__ gathered_4xM,
-    DistributedArgmaxCandidate* __restrict__ out_cands,
-    int M
-) {
-    const int m = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (m >= M) return;
-    DistributedArgmaxCandidate best = gathered_4xM[m];
-    #pragma unroll
-    for (int r = 1; r < W; ++r) {
-        const DistributedArgmaxCandidate cand = gathered_4xM[static_cast<size_t>(r) * M + m];
-        if (cand.score > best.score || (cand.score == best.score && cand.token_id < best.token_id)) {
-            best = cand;
-        }
-    }
-    best.pad = 0;
-    out_cands[m] = best;
-}
+#include "16a_argmax_merge.cuh"
 
 // Pass 16J Target 1: Publish step-j DSpark draft tokens directly to mapped host mailbox
 // inside the captured DSpark CUDA Graph so Grace-CPU Engram L1 io_uring prefetch overlaps
