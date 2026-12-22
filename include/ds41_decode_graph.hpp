@@ -535,16 +535,20 @@ inline void dspark_reduce4_argmax_pick(
     if (s3 > best_s || (s3 == best_s && id3 < best_id)) { best_s = s3; best_id = id3; }
 }
 
+// Host twin of dspark_reduce4_argmax_pack_kernel<W>. `gathered` holds W rows of `bc` packets.
+template <int W = 4>
 inline DsparkArgmaxPackHost dspark_reduce4_argmax_host(
-    const DsparkArgmaxPackHost* gathered_4xbc,
+    const DsparkArgmaxPackHost* gathered,
     int bc,
     int bi,
     int self_rank
 ) noexcept {
-    const DsparkArgmaxPackHost& p0 = gathered_4xbc[0 * bc + bi];
-    const DsparkArgmaxPackHost& p1 = gathered_4xbc[1 * bc + bi];
-    const DsparkArgmaxPackHost& p2 = gathered_4xbc[2 * bc + bi];
-    const DsparkArgmaxPackHost& p3 = gathered_4xbc[3 * bc + bi];
+    static_assert(W == 4 || W == 3);
+    const DsparkArgmaxPackHost& p0 = gathered[0 * bc + bi];
+    const DsparkArgmaxPackHost& p1 = gathered[1 * bc + bi];
+    const DsparkArgmaxPackHost& p2 = gathered[2 * bc + bi];
+    // Three ranks: repeating the third packet never wins, and row 3 is not read.
+    const DsparkArgmaxPackHost& p3 = gathered[(W - 1) * bc + bi];
     DsparkArgmaxPackHost out{};
     dspark_reduce4_argmax_pick(
         p0.score, p0.token_id,
@@ -552,9 +556,17 @@ inline DsparkArgmaxPackHost dspark_reduce4_argmax_host(
         p2.score, p2.token_id,
         p3.score, p3.token_id,
         out.score, out.token_id);
-    const int sr = (self_rank >= 0 && self_rank < 4) ? self_rank : 0;
-    out.conf = gathered_4xbc[sr * bc + bi].conf;
+    const int sr = (self_rank >= 0 && self_rank < W) ? self_rank : 0;
+    out.conf = gathered[sr * bc + bi].conf;
     return out;
+}
+
+// True if the ranks can merge their results on the GPU: a single rank always, three and four ranks
+// through the ring's byte all-gather, which CUDA graphs can capture. Block verify, its startup
+// digest, the LM head argmax and the DSpark draft all ask this one function. If they disagreed, some
+// step would skip its all-gather and merge a rank's own result alone.
+inline constexpr bool gpu_merge_comm_ready(int world, bool has_allgather, bool graph_capturable) noexcept {
+    return world == 1 || ((world == 3 || world == 4) && has_allgather && graph_capturable);
 }
 
 struct DecodeGraphGateInput {

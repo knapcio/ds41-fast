@@ -1017,7 +1017,7 @@ bool Ds41Tp4Runtime::init(
         }
     }
     tp4_idx_max_m_ = 0;
-    if (W == 4 && (comm_.allgather_decode_bytes || comm_.allgather_bytes)) {
+    if (W > 1 && (comm_.allgather_decode_bytes || comm_.allgather_bytes)) {
         tp4_idx_max_m_ = std::min(max_M, 256);
         const size_t loc_elems = static_cast<size_t>(tp4_idx_max_m_) * kIndexTopK;
         if (!alloc_z(&d_tp4_idx_local_val_, loc_elems * sizeof(float), "d_tp4_idx_local_val") ||
@@ -1629,8 +1629,8 @@ bool Ds41Tp4Runtime::init(
     }
     if (weights_->world_size() == 3) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: "
-                     "sequence-parallel and ping-pong prefill, W1W3 pipe, GPU ring collectives and graph capture, LPT and "
-                     "wormhole MoE, sharded QKV/Engram/DSpark projections, 4-bit LM head, rank-aligned Engram grid, "
+                     "sequence-parallel and ping-pong prefill, W1W3 pipe, LPT and wormhole MoE, Direct-MR wo_b, "
+                     "sharded QKV/Engram/DSpark projections, 4-bit LM head, rank-aligned Engram grid, "
                      "layer 20 checkpoints, TP4 vision\n", weights_->rank());
     }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);

@@ -364,6 +364,11 @@ void test_third_partition() {
         CHECK(p.q_len[2] >= p.q_len[0] && p.q_len[2] - p.q_len[0] < 192, "balance n %zu", n);
         const RingQuarterPartition a = ring_make_partition(n, 4), b = ring_make_quarter_partition(n);
         CHECK(std::memcmp(&a, &b, sizeof(a)) == 0, "four parts must match the device partition, n %zu", n);
+        const RingRankPartition<3> w3(n); // what the CUDA kernels use
+        const RingRankPartition<4> w4(n);
+        for (int q = 0; q < 3; ++q) CHECK(w3.off(q) == p.q_off[q] && w3.len(q) == p.q_len[q], "device thirds, n %zu", n);
+        for (int q = 0; q < 4; ++q) CHECK(w4.off(q) == a.q_off[q] && w4.len(q) == a.q_len[q], "device quarters, n %zu", n);
+        CHECK((p.q_len[0] == 0) == (n < ring_rsag_floor(3)), "RSAG floor, n %zu", n);
     }
     // M hidden rows: every part, and each rail's half of it, is a whole number of cache lines. Rounding
     // to 4 elements put the second part of M = 2 at 3412, which traps a 16-byte load of BF16 values.
@@ -375,6 +380,11 @@ void test_third_partition() {
                   "M %zu part %d: offset %zu length %zu", m, q, p.q_off[q], p.q_len[q]);
         }
     }
+    // Proxy and GPU decide from this one function whether an op completes through peer flags.
+    const size_t rx = size_t(12) << 20;
+    CHECK(ring3_op_uses_direct_peer_flags(GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 192 * 5120, rx), "RSAG fits");
+    CHECK(!ring3_op_uses_direct_peer_flags(GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 1024 * 5120, rx), "RSAG too big");
+    CHECK(!ring3_op_uses_direct_peer_flags(GpuDirectRingOp::ALLGATHER_FP8_1HOP, 64, rx), "FP8 AG is two-sided");
     std::printf("[PASS] test_third_partition\n");
 }
 
@@ -647,6 +657,34 @@ void test_pipelined_with_delayed_consumer(bool direct) {
           static_cast<unsigned long long>(c.direct_fabric.overwrites.load()));
     std::printf("[PASS] test_pipelined_with_delayed_consumer (%s, %d ops, %llu with all slots in flight)\n",
                 direct ? "Direct-MR" : "two-sided", int(kOps), static_cast<unsigned long long>(full.load()));
+}
+
+// The release rule of the GPU (ds41_ring_release_prev_slot): a wait for `s` first publishes `s - 1`, and
+// nothing publishes the last op. Two ops in flight, each rank reads late in turn. Must neither stall nor
+// lose a payload.
+void test_release_by_next_wait() {
+    constexpr uint64_t kOps = 60;
+    for (int slow = 0; slow < 3; ++slow) {
+        Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
+        const auto kind = [](uint64_t s) -> const PipeOp& { return kPipeOps[s % std::size(kPipeOps)]; };
+        on_ranks([&](int r) {
+            GpuDirectRingControl* ctrl = c.ctrl(r);
+            const auto read = [&](uint64_t s) {
+                ring_host_release_slot(ctrl, s - 1);
+                CHECK(ring_host_wait_slot(ctrl, s), "rank %d op %d fault %u", r, int(s), ctrl->fault);
+                if (r == slow) std::this_thread::sleep_for(std::chrono::microseconds(300));
+                const size_t bad = pipe_errors(kind(s), s, r, ctrl->slots[ring_slot_index(s, 0)]);
+                CHECK(bad == 0, "%s: rank %d op %d: %zu wrong values", kind(s).name, r, int(s), bad);
+            };
+            for (uint64_t s = 1; s <= kOps; ++s) {
+                pipe_submit(c, r, kind(s), s);
+                if (s > 1) read(s - 1);
+            }
+            read(kOps);
+        });
+        CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
+    }
+    std::printf("[PASS] test_release_by_next_wait\n");
 }
 
 // No payload may reach a rank before it has entered that sequence number, whatever the size.
@@ -973,6 +1011,7 @@ int main() {
     test_rendezvous_with_slow_rank();
     test_slot_reuse_waits_for_consumer();
     for (bool direct : {false, true}) test_pipelined_with_delayed_consumer(direct);
+    test_release_by_next_wait();
     test_missing_release_times_out();
     test_cabling();
     test_switched_cabling();

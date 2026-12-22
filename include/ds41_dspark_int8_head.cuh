@@ -2645,8 +2645,8 @@ __device__ __forceinline__ void publish_single(
 #endif
 }
 
-// Pass 12B: Device-side 4-rank DSpark argmax reducer after `allgather_decode_bytes`.
-template <int = 0>
+// Pass 12B: Device-side W-rank DSpark argmax reducer after `allgather_decode_bytes`.
+template <int W = 4>
 __global__ void dspark_reduce4_argmax_pack_kernel(
     const DsparkStepOut* __restrict__ gathered_4xbc,
     DsparkStepOut* __restrict__ out_all,
@@ -2656,13 +2656,15 @@ __global__ void dspark_reduce4_argmax_pack_kernel(
     int pack_offset,
     ds41::engram_dpf::DsparkStreamMailbox* mb = nullptr
 ) {
+    static_assert(W == 4 || W == 3);
     const int bi = static_cast<int>(blockIdx.x);
     if (bi >= bc || threadIdx.x != 0) return;
 
     const DsparkStepOut p0 = gathered_4xbc[0 * bc + bi];
     const DsparkStepOut p1 = gathered_4xbc[1 * bc + bi];
     const DsparkStepOut p2 = gathered_4xbc[2 * bc + bi];
-    const DsparkStepOut p3 = gathered_4xbc[3 * bc + bi];
+    DsparkStepOut p3;
+    if constexpr (W == 4) p3 = gathered_4xbc[3 * bc + bi]; // three ranks never write this row
 
     double  best_s  = p0.score;
     int32_t best_id = p0.token_id;
@@ -2674,15 +2676,17 @@ __global__ void dspark_reduce4_argmax_pack_kernel(
         best_s  = p2.score;
         best_id = p2.token_id;
     }
-    if (p3.score > best_s || (p3.score == best_s && p3.token_id < best_id)) {
-        best_s  = p3.score;
-        best_id = p3.token_id;
+    if constexpr (W == 4) {
+        if (p3.score > best_s || (p3.score == best_s && p3.token_id < best_id)) {
+            best_s  = p3.score;
+            best_id = p3.token_id;
+        }
     }
 
     DsparkStepOut winner;
     winner.score    = best_s;
     winner.token_id = best_id;
-    const int sr = (self_rank >= 0 && self_rank < 4) ? self_rank : 0;
+    const int sr = (self_rank >= 0 && self_rank < W) ? self_rank : 0;
     winner.conf = gathered_4xbc[sr * bc + bi].conf;
 
     out_all[pack_offset + bi] = winner;

@@ -207,6 +207,15 @@ static void argmax() {
             assert(got.token_id == ranks[r].token_id);
             assert(!std::memcmp(&got.score, &ranks[r].score, sizeof(double)));
         }
+        // Three ranks: every rank finds the same winner, also with NaN, and nobody reads a fourth candidate.
+        const Candidate poisoned[] = {input[0], input[1], input[2], {INFINITY, -1}};
+        Candidate want = input[0];
+        for (int r = 1; r < 3; ++r)
+            if (input[r].score > want.score || (input[r].score == want.score && input[r].token_id < want.token_id)) want = input[r];
+        for (int r = 0; r < 3; ++r) {
+            const auto got = p36a::prompt_winner(poisoned, r, 3);
+            assert(got.token_id == want.token_id && !std::memcmp(&got.score, &want.score, sizeof(double)));
+        }
     }
 }
 
