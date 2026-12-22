@@ -5,7 +5,8 @@ At world_size 3 the attention, vocabulary and hidden shards are uneven (24, 24 a
 `rank * local_size` and `total / world_size` are wrong. This test rejects both forms in src/runtime
 and src/engine unless ALLOWED names them with a reason, and rejects ALLOWED entries that no longer
 match anything. It also checks that src/runtime/26_moe.cuh takes its width rules from
-ds41_moe_w2_geom.hpp and that the LPT and wormhole launchers refuse other widths.
+ds41_moe_w2_geom.hpp, that the LPT and wormhole launchers refuse other widths, and that the pack is
+checked with ds41_tp_weight_check.hpp when it is bound.
 
 It reads one expression at a time: an offset built from a renamed rank variable gets past it.
 """
@@ -136,6 +137,27 @@ def check_moe_width_rules(moe, headers):
     return errors
 
 
+WEIGHTS = "src/runtime/20_weights.cuh"
+Z2B = "include/ds41_z2b_runtime_bridge.cuh"
+# (file, code, how often). DSpark must take its shared-expert layout from its own weights.
+WIRING = (
+    (WEIGHTS, "lw.shared_replicated = ds41::tp::shared_is_replicated(lw.shared_w1.rows, world_size_);", 1),
+    (WEIGHTS, "dw.shared_replicated = ds41::tp::shared_is_replicated(dw.shared_w1.rows, world_size_);", 1),
+    (WEIGHTS, "shared_replicated =", 2),
+    (WEIGHTS, "ds41::tp::check_layer_shards(layer_shard_dims(lw), rank_, world_size_);", 1),
+    (WEIGHTS, "ds41::tp::check_layer_shards(layer_shard_dims(dw), rank_, world_size_);", 1),
+    (WEIGHTS, "if (!why) why = ds41::tp::check_same_shared_layout(", 2),
+    (Z2B, "shard.has_wo_b(lw.wo_b.cols)", 2),
+    (Z2B, "const auto shard  = ds41::tp::attn_shard(R, W);", 2),
+    (Z2B, "max_attn_shard", 0),
+)
+
+
+def check_wiring(read):
+    return [f"{path}: expected {want} x `{code}`, found {got}"
+            for path, code, want in WIRING if (got := read(path).count(code)) != want]
+
+
 def self_test():
     """The scan must see the forms it is for, and nothing else."""
     for code, want in (
@@ -160,6 +182,7 @@ def main():
     moe = strip_comments((ROOT / "src/runtime/26_moe.cuh").read_text(encoding="utf-8"))
     headers = {h: strip_comments((ROOT / h).read_text(encoding="utf-8")) for h in LAUNCHERS}
     errors = check_offsets() + check_moe_width_rules(moe, headers)
+    errors += check_wiring(lambda path: strip_comments((ROOT / path).read_text(encoding="utf-8")))
     for e in errors:
         print(f"[FAIL] {e}", file=sys.stderr)
     if errors:

@@ -666,7 +666,6 @@ struct RuntimeBridge {
         const WeightsT& weights,
         const CfgT& cfg,
         int H,
-        int o_mid_local_dim,
         int idx_out_dim,
         int q_lora_rank,
         IsIdxFn&& is_idx_layer,
@@ -694,22 +693,19 @@ struct RuntimeBridge {
             if (!weights.has_layer(L)) continue;
             const auto& lw = weights.layer(L);
 
-            // 1. wo_b: [H, o_mid_local_dim] slice (M = 1..48)
-            if (lw.wo_b.valid() && lw.wo_b.rows == H && o_mid_local_dim > 0) {
-                const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : shard.o_mid_first;
-                if (wob_col_off >= 0 && wob_col_off + o_mid_local_dim <= lw.wo_b.cols) {
-                    InitSource s{};
-                    s.layer_id = L;
-                    s.kind     = Z2bMatrixKind::WoB;
-                    s.d_weight = lw.wo_b.weight;
-                    s.d_scale  = lw.wo_b.scale;
-                    s.N        = static_cast<uint32_t>(H);
-                    s.K        = static_cast<uint32_t>(o_mid_local_dim);
-                    s.src_cols = static_cast<uint32_t>(lw.wo_b.cols);
-                    s.row_off  = 0u;
-                    s.col_off  = static_cast<uint32_t>(wob_col_off);
-                    sources.push_back(s);
-                }
+            // 1. wo_b: [H, o_groups_local * 1024] slice (M = 1..48)
+            if (lw.wo_b.valid() && lw.wo_b.rows == H && shard.has_wo_b(lw.wo_b.cols)) {
+                InitSource s{};
+                s.layer_id = L;
+                s.kind     = Z2bMatrixKind::WoB;
+                s.d_weight = lw.wo_b.weight;
+                s.d_scale  = lw.wo_b.scale;
+                s.N        = static_cast<uint32_t>(H);
+                s.K        = static_cast<uint32_t>(shard.o_mid);
+                s.src_cols = static_cast<uint32_t>(lw.wo_b.cols);
+                s.row_off  = 0u;
+                s.col_off  = static_cast<uint32_t>(shard.wo_b_col_off(lw.wo_b.cols));
+                sources.push_back(s);
             }
 
             // 2. wq_b: [H_local * 512, 1280] slice (Pass 15S ALL_DENSE, M = 1..48)
@@ -786,7 +782,7 @@ struct RuntimeBridge {
         }
         const bool main_ok = init_from_sources(sources, end_l, R, stream, zcfg);
         if (zcfg.dspark_enabled && weights.has_dspark()) {
-            (void)init_dspark_from_runtime_weights(weights, H, o_mid_local_dim, q_lora_rank, stream, zcfg);
+            (void)init_dspark_from_runtime_weights(weights, H, q_lora_rank, stream, zcfg);
         }
         return main_ok || dspark_active_;
     }
@@ -971,7 +967,6 @@ struct RuntimeBridge {
     bool init_dspark_from_runtime_weights(
         const WeightsT& weights,
         int H,
-        int o_mid_local_dim,
         int q_lora_rank,
         cudaStream_t stream,
         const Z2bRuntimeConfig& zcfg = Z2bRuntimeConfig::from_env()
@@ -1012,17 +1007,14 @@ struct RuntimeBridge {
                     sources.push_back(s);
                 }
             }
-            if (lw.wo_b.valid() && lw.wo_b.rows == H && o_mid_local_dim > 0) {
-                const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : shard.o_mid_first;
-                if (wob_col_off >= 0 && wob_col_off + o_mid_local_dim <= lw.wo_b.cols) {
-                    InitSource s{};
-                    s.layer_id = m; s.kind = Z2bMatrixKind::WoB;
-                    s.d_weight = lw.wo_b.weight; s.d_scale = lw.wo_b.scale;
-                    s.N = static_cast<uint32_t>(H); s.K = static_cast<uint32_t>(o_mid_local_dim);
-                    s.src_cols = static_cast<uint32_t>(lw.wo_b.cols);
-                    s.row_off = 0u; s.col_off = static_cast<uint32_t>(wob_col_off);
-                    sources.push_back(s);
-                }
+            if (lw.wo_b.valid() && lw.wo_b.rows == H && shard.has_wo_b(lw.wo_b.cols)) {
+                InitSource s{};
+                s.layer_id = m; s.kind = Z2bMatrixKind::WoB;
+                s.d_weight = lw.wo_b.weight; s.d_scale = lw.wo_b.scale;
+                s.N = static_cast<uint32_t>(H); s.K = static_cast<uint32_t>(shard.o_mid);
+                s.src_cols = static_cast<uint32_t>(lw.wo_b.cols);
+                s.row_off = 0u; s.col_off = static_cast<uint32_t>(shard.wo_b_col_off(lw.wo_b.cols));
+                sources.push_back(s);
             }
             const bool run_shared = (!lw.shared_replicated) || (R == 0);
             if (run_shared && lw.shared_w2.valid() && lw.shared_w2.rows == H &&

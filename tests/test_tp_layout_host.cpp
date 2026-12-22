@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <utility>
 #include <vector>
 
 using namespace ds41;
@@ -274,6 +275,13 @@ static void test_head_vocab_offset() {
     std::printf("[PASS] test_head_vocab_offset\n");
 }
 
+static tp::Fp8Dims fp8(int64_t rows, int64_t cols) { return {rows, cols, rows / 32, cols / 32, true}; }
+
+static void set_shared(tp::LayerShardDims& d, int64_t inter) {
+    d.shared_w1 = d.shared_w3 = fp8(inter, kHiddenSize);
+    d.shared_w2 = fp8(kHiddenSize, inter);
+}
+
 static tp::LayerShardDims packed_layer(int rank, int world, bool attn_presharded, bool shared_full) {
     const tp::AttnShard a = tp::attn_shard(rank, world);
     tp::LayerShardDims d{};
@@ -282,34 +290,28 @@ static tp::LayerShardDims packed_layer(int rank, int world, bool attn_presharded
     d.wo_b_cols    = attn_presharded ? a.o_mid : tp::kOMidDim;
     d.sink_elems   = attn_presharded ? a.heads : kNumHeads;
     d.expert_inter = tp::moe_inter_range(rank, world).size();
-    d.shared_inter = shared_full ? kMoeInterSize : d.expert_inter;
+    set_shared(d, shared_full ? kMoeInterSize : d.expert_inter);
     return d;
 }
 
+template <class Edit>
+static bool rejected(tp::LayerShardDims d, int rank, int world, Edit&& edit) {
+    edit(d);
+    return tp::check_layer_shards(d, rank, world) != nullptr;
+}
+
 static void test_layer_shards() {
+    using D = tp::LayerShardDims;
     for (int r = 0; r < 3; ++r) {
         for (bool presharded : {false, true}) {
             for (bool shared_full : {false, true}) {
-                const tp::LayerShardDims ok = packed_layer(r, 3, presharded, shared_full);
+                const D ok = packed_layer(r, 3, presharded, shared_full);
                 CHECK(tp::check_layer_shards(ok, r, 3) == nullptr);
-                tp::LayerShardDims d = ok;
-                d.wq_b_rows -= 512;
-                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
-                d = ok;
-                d.wo_a_rows -= 1024;
-                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
-                d = ok;
-                d.wo_b_cols -= 1024;
-                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
-                d = ok;
-                d.sink_elems -= 1;
-                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
-                d = ok;
-                d.expert_inter = 576; // TP4 pack
-                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
-                d = ok;
-                d.shared_inter = 576;
-                CHECK(tp::check_layer_shards(d, r, 3) != nullptr);
+                CHECK(rejected(ok, r, 3, [](D& d) { d.wq_b_rows -= 512; }));
+                CHECK(rejected(ok, r, 3, [](D& d) { d.wo_a_rows -= 1024; }));
+                CHECK(rejected(ok, r, 3, [](D& d) { d.wo_b_cols -= 1024; }));
+                CHECK(rejected(ok, r, 3, [](D& d) { d.sink_elems -= 1; }));
+                CHECK(rejected(ok, r, 3, [](D& d) { d.expert_inter = 576; })); // TP4 pack
             }
         }
     }
@@ -318,8 +320,98 @@ static void test_layer_shards() {
     CHECK(tp::check_layer_shards(packed_layer(2, 3, true, false), 0, 3) != nullptr);
     CHECK(tp::check_layer_shards(packed_layer(0, 3, true, false), 3, 3) != nullptr);
     // Other world sizes keep their previous (looser) rules.
-    for (int w : {1, 2, 4}) CHECK(tp::check_layer_shards(tp::LayerShardDims{}, 0, w) == nullptr);
+    for (int w : {1, 2, 4}) CHECK(tp::check_layer_shards(D{}, 0, w) == nullptr);
     std::printf("[PASS] test_layer_shards\n");
+}
+
+// The sink is indexed with the head offset of wq_b, so both must be full or both must be sharded.
+static void test_sink_layout() {
+    CHECK(tp::attn_shard(2, 3).head_off(false) == 48 && tp::attn_shard(2, 3).head_off(true) == 0);
+    for (int r = 0; r < 3; ++r) {
+        const int heads = tp::attn_shard(r, 3).heads;
+        const auto sink = [](int n) { return [n](tp::LayerShardDims& d) { d.sink_elems = n; }; };
+        const auto sharded = packed_layer(r, 3, true, false), full = packed_layer(r, 3, false, false);
+        CHECK(!rejected(sharded, r, 3, sink(heads)) && !rejected(full, r, 3, sink(kNumHeads)));
+        CHECK(rejected(sharded, r, 3, sink(kNumHeads))); // offset 0 into a full sink: heads 0..15 on rank 2
+        CHECK(rejected(full, r, 3, sink(heads)));        // offset 48 into 16 elements
+        CHECK(rejected(sharded, r, 3, sink(heads + 1)) && rejected(sharded, r, 3, sink(0)));
+    }
+    std::printf("[PASS] test_sink_layout\n");
+}
+
+static void test_shared_experts() {
+    using D = tp::LayerShardDims;
+    for (int r = 0; r < 3; ++r) {
+        for (int64_t inter : {int64_t{768}, int64_t{kMoeInterSize}}) {
+            const D ok = packed_layer(r, 3, false, inter == kMoeInterSize);
+            CHECK(ok.shared_w1.rows == inter && tp::check_layer_shards(ok, r, 3) == nullptr);
+            const int64_t other = inter == 768 ? kMoeInterSize : 768;
+            // One matrix of the other layout, or a width that no rank owns.
+            CHECK(rejected(ok, r, 3, [&](D& d) { d.shared_w1 = fp8(other, kHiddenSize); }));
+            CHECK(rejected(ok, r, 3, [&](D& d) { d.shared_w3 = fp8(other, kHiddenSize); }));
+            CHECK(rejected(ok, r, 3, [&](D& d) { d.shared_w2 = fp8(kHiddenSize, other); }));
+            for (int64_t bad : {0, 576, 1152, 736, 800}) CHECK(rejected(ok, r, 3, [&](D& d) { set_shared(d, bad); }));
+            for (tp::Fp8Dims D::*m : {&D::shared_w1, &D::shared_w3, &D::shared_w2}) {
+                CHECK(rejected(ok, r, 3, [&](D& d) { d.*m = tp::Fp8Dims{}; }));
+                CHECK(rejected(ok, r, 3, [&](D& d) { std::swap((d.*m).rows, (d.*m).cols); }));
+                CHECK(rejected(ok, r, 3, [&](D& d) { (d.*m).scale_rows += 1; }));
+                CHECK(rejected(ok, r, 3, [&](D& d) { (d.*m).scale_cols -= 1; }));
+                CHECK(rejected(ok, r, 3, [&](D& d) { (d.*m).scale_rows = (d.*m).rows; })); // one scale per row, as in MXFP4
+                CHECK(rejected(ok, r, 3, [&](D& d) { (d.*m).bytes_ok = false; }));
+            }
+        }
+    }
+    // Layers of one model must agree with each other.
+    CHECK(tp::check_same_shared_layout(768, 768, 3) == nullptr && tp::check_same_shared_layout(2304, 2304, 3) == nullptr);
+    CHECK(tp::check_same_shared_layout(768, 2304, 3) != nullptr && tp::check_same_shared_layout(2304, 768, 3) != nullptr);
+    for (int w : {1, 2, 4}) CHECK(tp::check_same_shared_layout(576, 2304, w) == nullptr);
+    std::printf("[PASS] test_shared_experts\n");
+}
+
+// Sum over ranks of the shared-expert parts that run. It must be the full width, whatever the main model does.
+static void test_dspark_shared_layout() {
+    for (int w = 2; w <= 4; ++w) {
+        for (bool dspark_full : {false, true}) {
+            int64_t covered = 0;
+            for (int r = 0; r < w; ++r) {
+                const int64_t rows = dspark_full ? int64_t{kMoeInterSize} : tp::moe_inter_range(r, w).size();
+                CHECK(tp::shared_is_replicated(rows, w) == dspark_full);
+                if (!tp::shared_is_replicated(rows, w) || r == 0) covered += rows;
+            }
+            CHECK(covered == kMoeInterSize);
+        }
+    }
+    CHECK(!tp::shared_is_replicated(kMoeInterSize, 1));
+    // A DSpark layer goes through the same check as a main layer: a TP4 slice is refused.
+    CHECK(rejected(packed_layer(0, 3, false, false), 0, 3, [](tp::LayerShardDims& d) { set_shared(d, 576); }));
+    std::printf("[PASS] test_dspark_shared_layout\n");
+}
+
+// world_size 4 must not take the 768-wide kernels, routing and scratch sizes of world_size 3.
+static void test_tp4_expert_width() {
+    for (int r = 0; r < 4; ++r) {
+        CHECK(tp::check_layer_shards(packed_layer(r, 4, false, false), r, 4) == nullptr);
+        CHECK(rejected(packed_layer(r, 4, false, false), r, 4, [](tp::LayerShardDims& d) { d.expert_inter = 768; }));
+        CHECK(!rejected(packed_layer(r, 4, false, false), r, 4, [](tp::LayerShardDims& d) { d.expert_inter = 512; }));
+    }
+    std::printf("[PASS] test_tp4_expert_width\n");
+}
+
+// Columns of wo_b that Z2B encodes: this rank's own, not the widest rank's.
+static void test_wo_b_slice() {
+    for (int w = 1; w <= 4; ++w) {
+        for (int r = 0; r < w; ++r) {
+            const tp::AttnShard a = tp::attn_shard(r, w);
+            CHECK(a.has_wo_b(tp::kOMidDim) && a.wo_b_col_off(tp::kOMidDim) == a.o_mid_first);
+            CHECK(a.has_wo_b(a.o_mid) && a.wo_b_col_off(a.o_mid) == 0);
+            if (w > 1) CHECK(!a.has_wo_b(a.o_mid - 1024));
+        }
+    }
+    const tp::AttnShard a = tp::attn_shard(2, 3);
+    CHECK(a.o_mid == 2048 && a.wo_b_col_off(8192) == 6144 && a.has_wo_b(8192));
+    CHECK(6144 + tp::max_attn_shard(3).o_mid > 8192); // the old width, which left rank 2 without Z2B
+    CHECK(!a.has_wo_b(3072) && !tp::AttnShard{}.has_wo_b(0));
+    std::printf("[PASS] test_wo_b_slice\n");
 }
 
 static void test_cert_header() {
@@ -380,6 +472,11 @@ int main() {
     test_runtime_gate();
     test_head_vocab_offset();
     test_layer_shards();
+    test_sink_layout();
+    test_shared_experts();
+    test_dspark_shared_layout();
+    test_tp4_expert_width();
+    test_wo_b_slice();
     test_cert_header();
     test_wq_b_prefetch_span();
     std::printf("[ALL PASS] test_tp_layout_host\n");

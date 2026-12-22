@@ -421,7 +421,6 @@ bool Ds41Tp4Runtime::init(
     // The widest rank sizes the buffers on every rank (24 heads at world_size 3, not 64 / 3 = 21).
     const auto tp_shard = ds41::tp::max_attn_shard(W);
     const int H_local = tp_shard.heads;
-    const int o_groups_local = tp_shard.groups;
     const int o_mid_local_dim = tp_shard.o_mid;
     const int max_M = ((cfg_.max_batch_tokens + 3) & ~3) + 4;
     const int max_pairs = max_M * kTopK;
@@ -1923,7 +1922,7 @@ bool Ds41Tp4Runtime::init(
         const auto zcfg = ds41::z2b::Z2bRuntimeConfig::from_env(min_free_ram_mib_);
         auto* zb = new ds41::z2b::RuntimeBridge();
         if (zb->init_from_runtime_weights(
-                *weights_, cfg_, H, o_mid_local_dim,
+                *weights_, cfg_, H,
                 kIndexHeads * kIndexHeadDim, kQLoraRank,
                 [](int L) noexcept { return is_index_source_layer(L); },
                 stream_, zcfg)) {
@@ -2521,7 +2520,6 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
     const int H = kHiddenSize;
     const auto tp_shard = ds41::tp::attn_shard(R, W);
     const int H_local = tp_shard.heads;
-    const int o_groups_local = tp_shard.groups;
     const int o_mid_local_dim = tp_shard.o_mid;
 
     std::vector<PrefillCublasLtWarmEntry> entries;

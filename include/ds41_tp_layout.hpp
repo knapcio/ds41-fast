@@ -117,6 +117,9 @@ struct AttnShard {
     DS41_TP_HD constexpr int wo_a_off(bool sharded_in_pack) const noexcept { return sharded_in_pack ? 0 : o_mid_first; }
     // `wo_b` is column-sharded and its layout is recognised by the column count.
     DS41_TP_HD constexpr int wo_b_col_off(int wo_b_cols) const noexcept { return wo_b_cols == o_mid ? 0 : o_mid_first; }
+    DS41_TP_HD constexpr bool has_wo_b(int wo_b_cols) const noexcept {
+        return o_mid > 0 && wo_b_col_off(wo_b_cols) + o_mid <= wo_b_cols;
+    }
 };
 DS41_TP_HD constexpr AttnShard attn_shard(int rank, int world) noexcept {
     const Range h = head_range(rank, world);

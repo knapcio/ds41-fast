@@ -7,6 +7,10 @@
 // Ds41ModelWeights Implementation
 // ============================================================================
 
+static ds41::tp::Fp8Dims fp8_dims(const Fp8WeightView& t) noexcept {
+    return {t.rows, t.cols, t.scale_rows, t.scale_cols, t.fp8_block32_valid};
+}
+
 // Works for LayerWeights and DsparkLayerWeights, which name these tensors alike.
 template <class LayerT>
 static ds41::tp::LayerShardDims layer_shard_dims(const LayerT& lw) noexcept {
@@ -15,8 +19,10 @@ static ds41::tp::LayerShardDims layer_shard_dims(const LayerT& lw) noexcept {
     d.wo_a_rows    = lw.wo_a.rows;
     d.wo_b_cols    = lw.wo_b.cols;
     d.sink_elems   = static_cast<int64_t>(lw.attn_sink.rows) * lw.attn_sink.cols;
-    d.shared_inter = lw.shared_w1.rows;
     d.expert_inter = lw.experts.inter_per_rank;
+    d.shared_w1    = fp8_dims(lw.shared_w1);
+    d.shared_w3    = fp8_dims(lw.shared_w3);
+    d.shared_w2    = fp8_dims(lw.shared_w2);
     return d;
 }
 
@@ -885,14 +891,6 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
         return false;
     }
 
-    bool main_shared_replicated = false;
-    for (int L = 0; L < kNumLayers; ++L) {
-        if (layers_[L].bound) {
-            main_shared_replicated = layers_[L].shared_replicated;
-            break;
-        }
-    }
-
     int bound_m = 0;
     for (int m = 0; m < kDsparkLayers; ++m) {
         const std::string p = "mtp." + std::to_string(m) + ".";
@@ -947,7 +945,7 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
-        dw.shared_replicated = (world_size_ > 1) && main_shared_replicated;
+        dw.shared_replicated = ds41::tp::shared_is_replicated(dw.shared_w1.rows, world_size_);
         const int e_mtp = dw.ffn_gate_weight.rows;
         if (e_mtp <= 0 || e_mtp > kNumRoutedExperts) {
             if (err_out) *err_out = "Invalid DSpark gate.weight rows";
@@ -974,7 +972,9 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
-        if (const char* why = ds41::tp::check_layer_shards(layer_shard_dims(dw), rank_, world_size_)) {
+        const char* why = ds41::tp::check_layer_shards(layer_shard_dims(dw), rank_, world_size_);
+        if (!why) why = ds41::tp::check_same_shared_layout(dspark_.layers[0].shared_w1.rows, dw.shared_w1.rows, world_size_);
+        if (why) {
             if (err_out) *err_out = p + why;
             dspark_ = Ds41DsparkWeights{};
             return false;
@@ -1069,6 +1069,7 @@ bool Ds41ModelWeights::bind_from_pack(
     }
 
     num_bound_layers_ = 0;
+    int first_shared_w1_rows = 0;
     for (int L = 0; L < kNumLayers; ++L) {
         const std::string p = "layers." + std::to_string(L) + ".";
         if (!loader.find(p + "attn_norm.weight")) {
@@ -1144,7 +1145,7 @@ bool Ds41ModelWeights::bind_from_pack(
                                 lw.shared_w2, true, err_out)) {
             return false;
         }
-        lw.shared_replicated = (world_size_ > 1) && (lw.shared_w1.rows == kMoeInterSize);
+        lw.shared_replicated = ds41::tp::shared_is_replicated(lw.shared_w1.rows, world_size_);
         // Pass 20D-1: Build per-row symmetric INT8 router + exact FP64 Cauchy-Schwarz bound
         // (~1.88 MiB/layer, 0-ULP fail-closed on OOM or non-BF16 shape)
         if (ds41::p20bd::env_cert_int8_router() &&
@@ -1179,7 +1180,10 @@ bool Ds41ModelWeights::bind_from_pack(
             }
         }
         if (!bind_layer_experts(loader, L, lw.experts, err_out)) return false;
-        if (const char* why = ds41::tp::check_layer_shards(layer_shard_dims(lw), rank_, world_size_)) {
+        if (num_bound_layers_ == 0) first_shared_w1_rows = lw.shared_w1.rows;
+        const char* why = ds41::tp::check_layer_shards(layer_shard_dims(lw), rank_, world_size_);
+        if (!why) why = ds41::tp::check_same_shared_layout(first_shared_w1_rows, lw.shared_w1.rows, world_size_);
+        if (why) {
             if (err_out) *err_out = p + why;
             return false;
         }
