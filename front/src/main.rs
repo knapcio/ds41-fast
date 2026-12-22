@@ -14010,6 +14010,7 @@ sys.stdout.buffer.write(out.tobytes())
             let _off_guard = json_schema::TestJsonSchemaGuard::set(false);
             let req_ignored = r#"{
                 "messages":[{"role":"user","content":"ignored"}],
+                "max_tokens":16,
                 "response_format":{
                     "type":"json_schema",
                     "json_schema":{"name":"exotic","schema":{"type":"string","pattern":"^[a-z]+$"}}
