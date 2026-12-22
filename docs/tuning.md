@@ -1,6 +1,6 @@
 # Runtime Configuration & Tuning Reference (`DS41_*`)
 
-`ds41-fast` ships with its empirically verified 4× DGX Spark (GB10, `sm_121a`) lossless TP4 profile built in as the C++/CUDA default. You do not need a long list of environment variables in `cluster.conf` to reach release performance or `0-ULP` / `BINV=1` parity.
+`ds41-fast` ships with its empirically verified 4× DGX Spark (GB10, `sm_121a`) lossless TP4 profile built in as the C++/CUDA default. [Three Sparks](tp3.md) read the same settings, but several fast paths stay off there for now. You do not need a long list of environment variables in `cluster.conf` to reach release performance or `0-ULP` / `BINV=1` parity.
 
 Every promoted default remains overridable via its `DS41_*` environment variable for A/B experiments, debugging, or non-standard topologies.
 
@@ -8,16 +8,17 @@ Every promoted default remains overridable via its `DS41_*` environment variable
 
 ## 1. Operational Settings (`scripts/cluster.conf.example`)
 
-These are the only settings normally configured per cluster:
+These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41_PEERS` and `DS41_VERBS` depend on your cables: see [TP=4 switched](tp4.md#network-settings), [TP=4 ring](switchless-ring.md#configure-and-launch) or [TP=3](tp3.md#settings).
 
 | Setting | Default in `cluster.conf.example` | Purpose |
 | :--- | :--- | :--- |
-| `DS41_HOSTS` | `(spark-01 spark-02 spark-03 spark-04)` | Four SSH aliases in rank order `0..3`. |
-| `DS41_PEERS` | `198.51.100.11..14:29610` | Four rank-ordered RoCEv2 IPv4:port endpoints (replace RFC 5737 placeholders before live launch). Switchless ring: management-LAN addresses, plus `DS41_SPARKNET_MAP=/abs/path/nodes.json` in `DS41_ENV`; see [switchless-ring.md](switchless-ring.md#configure-and-launch). |
-| `DS41_VERBS` | `rocep1s0f0:3,roceP2p1s0f0:3` | Two RDMA devices sharing the first GID index. |
+| `DS41_HOSTS` | `(spark-01 spark-02 spark-03 spark-04)` | Three or four SSH aliases in rank order. Their number selects TP=3 or TP=4. |
+| `DS41_PEERS` | `198.51.100.11..14:29610` | One IPv4:port per rank, in the same order (replace the RFC 5737 placeholders before a live launch). RoCE addresses behind a switch, management-LAN addresses on direct cables. |
+| `DS41_VERBS` | `rocep1s0f0:3,roceP2p1s0f0:3` | Two RDMA devices sharing the first GID index. Three Sparks in a ring: four devices. |
+| `DS41_TP3_SWITCHED` | `0` (not in the example) | `1` runs three Sparks [behind a switch](tp3.md#behind-a-switch), with one port per Spark. Must match on all ranks; the launcher takes care of that. |
 | `DS41_PORT` | `8199` | Rank-0 HTTP loopback port (`127.0.0.1:<port>`). |
 | `DS41_MAX_SLOTS` | `64` | Maximum concurrent request slots (`1..64`). |
-| `DS41_KV_TOKENS` | `20971520` | Aggregate lossless KV pool tokens per rank (`1024..33554432`). |
+| `DS41_KV_TOKENS` | `20971520` (three Sparks: `2097152`) | Aggregate lossless KV pool tokens per rank (`1024..33554432`). |
 | `DS41_MAX_MODEL_LEN` | `1048576` | Maximum prompt + generation length (`1024..1048576`, `<= DS41_KV_TOKENS`). |
 | `DS41_ENGRAM_SAFETY_FLOOR_MIB` | `4096` | Post-runtime RAM reserve before sizing the Engram hot cache (`>= 3072`). |
 | `DS41_MIN_FREE_MIB` | `3072` | Preflight and watchdog `MemAvailable` floor in MiB (`>= 3072`). |
@@ -29,7 +30,7 @@ These are the only settings normally configured per cluster:
 | Variable | Value in `cluster.conf.example` | Library default (when unset) | Purpose |
 | :--- | :--- | :--- | :--- |
 | `DS41_SPEC_K` | `5` | `0` (target-only) | Enables 5-token DSpark speculative decoding in TP4 serving while keeping direct C-API / unit-test callers target-only unless opted in. |
-| `DS41_ENGRAM_CACHE_MIB` | `8192` | `auto` (launcher sets `8192`) | Requested per-rank Engram hot cache size in MiB (`auto` or `0..24576`), clamped by `DS41_ENGRAM_SAFETY_FLOOR_MIB`. |
+| `DS41_ENGRAM_CACHE_MIB` | `8192` (three Sparks: `2048`) | `auto` (launcher sets the same) | Requested per-rank Engram hot cache size in MiB (`auto` or `0..24576`), clamped by `DS41_ENGRAM_SAFETY_FLOOR_MIB`. |
 | `DS41_DRIVER_BURST_CAP_US` | `12000` | `5000` | Frontend request-arrival burst coalescing window in microseconds (`front/src/main.rs`). |
 
 ---
@@ -431,6 +432,7 @@ Read by `ds41-serve` on rank 0. Set it in `DS41_ENV`.
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
 | `DS41_RDMA_TRAFFIC_CLASS` | `0` | RoCEv2 GRH `traffic_class` (`0..255`) applied to switched RDMA QPs and used as fallback for `sparknet` when `SPARKNET_ROCE_TRAFFIC_CLASS` is unset. Keep `0` on non-PFC fabrics; set `106` for standard RoCEv2 DSCP 26 / ECN / TC3 lossless PFC fabrics. |
+| `DS41_ENABLE_TP3` | `0` | The engine refuses `--world-size 3` unless this is `1` on every rank. The launcher sets it for three hosts. |
 | `DS41_RING_RSAG_HELPER_SPIN_MS` | `50` | Active-spin window in milliseconds (`0..5000`, default `50`) for the Direct-MR RSAG helper worker pool before parking on its condition variable. Tunable independently of proxy `DS41_RING_IDLE_SPIN_MS` (also `50` ms default in engine). |
 
 ---
@@ -447,7 +449,7 @@ Keep these unset (`0`) in production; enable selectively during profiling or res
 | `DS41_ENGRAM_STALL_LOG` | `0` | `1` = one `[ds41_engram] rank=.. stall step=..` line per rank for each of the first 50 decode steps of a response, to find out why some of them wait for the Engram rows of layer 1. `wait_ms`: how long the engine waited for the rows, part of it while layer 0 still ran. `local_ms`: until this rank had its own rows, before the exchange; if it is much shorter than `wait_ms`, the wait was for another rank. `misses` / `draft_misses`: rows read from NVMe after and during drafting. `slowest_read_us`: slowest read batch of layer 1. `keepalive_late_us` / `keepalive_read_us`: latest tick and slowest read of the NVMe keepalive during the step. `draft_to_submit_us`: longest time from a drafted token until the drive got its read (upper bound); failed reads are left out. With `DS41_ENGRAM_PREFETCH=0` there are no draft reads, and `local_ms` starts with the fetch. With several requests in a step, `step` and `slot` are those of the newest response. Steps are counted from the last prefill of the slot. Adds a few timestamps per step, one more `io_uring` call per draft read and one line on stderr; output is identical. |
 | `DS41_DSPARK_K7_PROTECT_MASK` | `1` | Default-on since v0.13.0 (`0` disables), same value on all four ranks (startup agreement). DSpark was trained on blocks of five. In a block of 6 to 8 every slot attends to every noise key, which changes the context of slots 0..4. With `1`, slots 0..4 see draft keys 0..4 only, and slots 5..7 still see the whole block. Blocks of five are not affected. Only draft proposals change, so output tokens stay the same with the default `gumbel` verifier. Offline replay at a fixed `K=7`: `+0.063` accepted drafts per step on thinking (90% CI `0.047..0.079`), `+0.040` on code (`-0.012..0.093`). On four nodes it ran only together with `DS41_DSPARK_C8_ADAPT_BLK` and `DS41_DSPARK_C2_ADAPT_K7`. |
 | `DS41_PROFILE_PREFILL` | `0` | Prefill encoder stage times per rank, for the single-chunk ping-pong path and for the paired-32K path (`DS41_PP_PROFILE` is the same switch, the higher level wins). `1` prints one table per L0..L19 range with total, per-layer and share-of-wall times; paired ranges add A1/B1/A2/B2/pair columns. `2` adds one line per layer, `3` a timeline. `WAIT_*` is compute-stream time blocked on a collective or a send credit, `COMM_*` is comm-stream time that overlaps compute and is not part of the wall. `0` creates no events. The report synchronizes both streams after the last layer, so take tok/s from a run without it. |
-| `DS41_DSPARK_GUMBEL_1AG` | `0` | Experimental single-AllGather C1 Shared-Gumbel rollout (set identically on all 4 ranks). |
+| `DS41_DSPARK_GUMBEL_1AG` | `0` | Experimental single-AllGather C1 Shared-Gumbel rollout (set identically on all ranks). Gathers 64 base logits and Markov rows per rank per depth in one collective. Active history biases, dense draft output, refiners and hybrid races use the existing path. Proposal coverage and acceptance can change. |
 | `DS41_GATE_SEP` | `0` | Separate router gate stream (empirically slower on GB10; kept for A/B only). |
 | `DS41_CERT_HI4_LOW_M` | `0` | Decoupled low-M 4-bit certified head plane (empirically slower than INT8 at `M >= 4`). |
 | `DS41_CED_P42D_PERSIST_M32` | `0` | Persistent M32 CED W2 mode (empirically slower on GB10 cold prefill). |

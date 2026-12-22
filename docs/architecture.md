@@ -1,8 +1,8 @@
 # ds41-fast Architecture
 
-`ds41-fast` (v0.9.0) is a standalone C++/CUDA inference engine (`libds41_fast.so`) and Rust HTTP frontend (`ds41-serve`) for **DeepSeek-V4.1-Flash-1214** on **4× NVIDIA DGX Spark (GB10, `sm_121a`, 2200 MHz clock cap)**.
+`ds41-fast` (v0.15.0) is a standalone C++/CUDA inference engine (`libds41_fast.so`) and Rust HTTP frontend (`ds41-serve`) for **DeepSeek-V4.1-Flash-1214** on **four NVIDIA DGX Sparks (GB10, `sm_121a`, 2200 MHz clock cap)**, or experimentally on [three](tp3.md).
 
-- **Transport:** 4-rank tensor parallelism (TP4) over 200G ConnectX-7 RoCEv2 — switched full-mesh Direct-4 by default, or an opt-in switchless 4-Spark cable ring via `dgx-spark-networking` ([switchless-ring.md](switchless-ring.md)).
+- **Transport:** 4-rank tensor parallelism (TP4) over 200G ConnectX-7 RoCEv2: switched full-mesh Direct-4 by default ([tp4.md](tp4.md)), or an opt-in switchless 4-Spark cable ring via `dgx-spark-networking` ([switchless-ring.md](switchless-ring.md)). Three ranks (TP3) use a built-in switchless ring or a switch ([tp3.md](tp3.md)).
 - **APIs:** OpenAI `/v1/chat/completions`, OpenAI `/v1/responses`, and Anthropic `/v1/messages` (including `/v1/messages/count_tokens`), with official checkpoint prompt encoding and live streaming of thinking, text, and tool calls.
 - **Shipped features:** Native Vision (on by default since v0.10.1; `--no-vision` to disable, [vision.md](vision.md)), weightless GLP steering (`--glp`, [glp.md](glp.md)), multi-turn prefix caching (`DS41_PREFIX_PARK`, on by default), and optional CUDA 13.5.79 / PTX 9.1+ fast-profile builds ([running.md](running.md), [tuning.md](tuning.md)).
 
@@ -10,7 +10,7 @@
 
 | Parameter | Value | Impact on Engine Design |
 | :--- | ---: | :--- |
-| Nodes / TP | `4` (TP4) | Default: single-hop full-mesh 200G RoCE Direct-4 over a switch. Opt-in: switchless 4-node ring with 3-tier cut-through relay to opposite rank `r^2` ([switchless-ring.md](switchless-ring.md)). |
+| Nodes / TP | `4` (TP4), `3` experimental | Default: single-hop full-mesh 200G RoCE Direct-4 over a switch. Opt-in: switchless 4-node ring with 3-tier cut-through relay to opposite rank `r^2` ([switchless-ring.md](switchless-ring.md)). |
 | Sustained / Peak DRAM BW | `235` / `273 GB/s` per rank | Single-stream decode is memory-bandwidth bound (~6.2–7.4 GB/rank at 6 rows). |
 | GPU Clock Cap | `2200 MHz` | All roofline models and simulator anchors are calibrated at 2200 MHz. |
 | Layers | `40` (`20` CED enc + `20` dec) | Prefill activates 8B; decode activates 16B. |
@@ -21,11 +21,25 @@
 | DSpark (`mtp.0/1/2`) | `3` layers, `128` experts (top-3), `block=5` | Bidirectional intra-block attention; paired with a Rank-256 Int8 SVD drafter head, Dinkelbach Adaptive-K, routing-aware renewal tree, and Grace-CPU O(1) Skeleton SAM. |
 | Vision (`--vision`) | `32`-layer BF16 ViT + `3×3` aligner | Zero-copy binding of all 266 BF16 vision tensors from `rank0.ds41` (`0 MiB` extra weight RAM, `211.3 MiB` workspace), learned span delimiters, Engram image-boundary masking, and `bias_vl` MoE routing ([vision.md](vision.md)). |
 
+### Four ranks and three ranks
+
+The table above describes TP4. One code base serves both. What changes with the number of ranks:
+
+| Per rank | TP4 | TP3 (experimental) |
+| :--- | :--- | :--- |
+| Attention heads | 16 on every rank | 24, 24 and 16 |
+| Vocabulary rows | 32,320 on every rank | 43,104, 43,104 and 43,072 |
+| Expert width `I/rank` | 576 | 768 |
+| Order of partial sums (FP32) | `(r0 + r1) + (r2 + r3)` | `(r0 + r1) + r2` |
+| Peers | One switched port for all three, or the four-node ring | One direct cable per peer, or one switched port for both |
+
+[`ds41_tp_layout.hpp`](../include/ds41_tp_layout.hpp) computes these shares in the engine. The packer cuts the weights the same way, and a pack for another number of ranks is refused.
+
 ## 2. Zero-ULP Determinism & Safety Contract
 
 1. **Canonical Top-K:** Both the MoE router (`sqrt(softplus)`, `routed_scaling=1.5`, top-6) and CSA2 sparse indexer break equal-value ties strictly by ascending index.
-2. **Row- & Rank-Independent Reduction:** MoE expert combine sums routed experts in ascending expert-ID order (never atomic race order), and TP4 collectives sum partials in fixed rank `0 -> 1 -> 2 -> 3` FP32 order using CUDA-graph-safe segmented steps with host-coordinated RDMA boundaries. Wide (`M > 1`) and narrow (`M = 1`) decode paths execute identical per-row reduction trees.
-3. **Rank-Invariant Scheduler & Startup Agreement:** Every batch plan, row allocation, fixed even long-prompt prefill chunking, KV page reclaim, and LRU eviction is computed identically across all 4 ranks using deterministic `(request_id, slot_id, node_id)` tie-breakers. At launch, all ranks exchange a protocol digest (revision 18) covering runtime, transport, vision, and opt-in kernel flags and refuse to start on mismatch.
+2. **Row- & Rank-Independent Reduction:** MoE expert combine sums routed experts in ascending expert-ID order (never atomic race order), and TP4 collectives sum partials in a fixed rank order, `(r0 + r1) + (r2 + r3)` in FP32, using CUDA-graph-safe segmented steps with host-coordinated RDMA boundaries. Wide (`M > 1`) and narrow (`M = 1`) decode paths execute identical per-row reduction trees.
+3. **Rank-Invariant Scheduler & Startup Agreement:** Every batch plan, row allocation, fixed even long-prompt prefill chunking, KV page reclaim, and LRU eviction is computed identically across all 4 ranks using deterministic `(request_id, slot_id, node_id)` tie-breakers. At launch, all ranks exchange a protocol digest (revision 20) covering runtime, transport, vision, and opt-in kernel flags and refuse to start on mismatch.
 4. **Exact FP64 Philox4x32 Gumbel-Max Sampler:** Uses 52-bit `u in [2^-53, 1 - 2^-53]` clamped strictly away from `0` and `1` so `-log(-log(u))` never overflows at `top_p = 1.0`, with deterministic `O(V)` `top_k` selection across ARM64 and x86_64.
 5. **KV 2:1 Compression Pending-Carry Rollback & Prefix Reuse:**
    - Layers `2, 8, 14` emit one compressed KV slot per 2 committed tokens (`ratio = 2`).

@@ -37,7 +37,7 @@ Measured directly on real `DeepSeek-V4.1-Flash-1214` tensors:
 - **Strictly-Causal CED Layer-20 Suffix Pruning:** Prunes draft rows at the layer-20 boundary using only causal prefix states `H_20(x_0..x_{j-1})`, preserving exact target distribution without replay.
 - **Segmented CUDA Graphs & Dual-Rail 200G RoCE Direct-4:** Captures compute segments between RoCE boundaries without GPU-side RoCE polling, using peer-sharded 1-rail-per-peer transfers and 2-hop Direct-4 collectives.
 
-For live end-to-end 4× DGX Spark measurements, see [README.md](../README.md) and [docs/benchmarks.md](benchmarks.md).
+For live end-to-end 4× DGX Spark measurements, see [tp4.md](tp4.md#results) and [benchmarks.md](benchmarks.md).
 
 ---
 

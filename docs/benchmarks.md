@@ -4,39 +4,81 @@ We strictly separate **live hardware measurements** (executed on real Blackwell 
 
 ---
 
-## Release measurements: method and details
+## Where the numbers are
 
-These are the details behind the [README tables](../README.md#-performance). The appendix below summarizes historical kernel microbenchmarks and offline simulator calibration.
+| Topology | Results |
+| :--- | :--- |
+| TP=4 Switched, v0.15.0 | [SparkModelBench and `sparkDash`](tp4.md#results). Everything below that names no other topology was measured on this one too |
+| TP=4 Switchless Ring | Not measured by us, see [what we tested](switchless-ring.md#verify-four-nodes) |
+| TP=3 | [In progress](tp3.md#benchmarks) |
 
-Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example configuration](../scripts/cluster.conf.example), no GLP vector and profiling off, on 2026-12-18. The [changelog](../CHANGELOG.md#documentation) lists the build behind each table. `speedbench`, `sparkDash` and cold long-context figures use `DS41_PREFIX_PARK=0`, so every prompt is a cold prefill.
+The tables on this page were not measured again for v0.15.0, so each one names its release. They use the [example configuration](../scripts/cluster.conf.example) with no GLP vector, and prefix caching is off (`DS41_PREFIX_PARK=0`) except in the prefix caching table.
 
-**speedbench quick** (`speedbench run --mode quick`, 30 prompts × 3 seeds, `T=1.0`, `top_p=1.0`, thinking on):
+To run them yourself, see [Qualify and measure](running.md#qualify-and-measure).
 
-| Category | Prompts | Geomean | tok/step |
+## speedbench (v0.14.0)
+
+Single stream, [`speedbench`](https://github.com/knapcio/speedbench) quick mode: 30 prompts × 3 seeds, `T=1.0`, thinking on. A shorter run on v0.15.0 (30 runs) gave 101.0&nbsp;tok/s geomean and 115.7&nbsp;ms median TTFT.
+
+| Category | Decode |
+| :--- | ---: |
+| **All (geomean)** | **103.1&nbsp;tok/s** |
+| Agentic | 122.4&nbsp;tok/s |
+| Structured | 118.1&nbsp;tok/s |
+| Code | 113.1&nbsp;tok/s |
+| Long context | 101.8&nbsp;tok/s |
+| Prose | 89.7&nbsp;tok/s |
+| Multilingual | 88.5&nbsp;tok/s |
+
+Median decode 103.4&nbsp;tok/s, median time to first token **113.7&nbsp;ms**. 90 of 90 runs valid, 2 of 2 sentinels identical.
+
+Long prompts (`speedbench longctx`, v0.8.0), geometric mean of 3 documents per size:
+
+| Context | Decode | TTFT | Tokens |
 | :--- | ---: | ---: | ---: |
-| **ALL** | **30** | **94.4&nbsp;tok/s** | **2.89** |
-| Agentic | 4 | 113.3&nbsp;tok/s | 3.84 |
-| Structured | 4 | 103.9&nbsp;tok/s | 3.46 |
-| Code | 6 | 104.3&nbsp;tok/s | 3.57 |
-| Long context | 4 | 92.0&nbsp;tok/s | 2.89 |
-| Multilingual | 4 | 83.0&nbsp;tok/s | 2.39 |
-| Prose | 8 | 82.4&nbsp;tok/s | 2.41 |
+| 16K | 85.4&nbsp;tok/s | 1.50&nbsp;s | 18,670 |
+| 64K | 92.9&nbsp;tok/s | 5.15&nbsp;s | 74,654 |
 
-All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-call spikes). Median is 92.2&nbsp;tok/s, aggregate 92.6&nbsp;tok/s and median TTFT 117.0&nbsp;ms. Both sentinels were byte-identical, with -0.436% drift. Tool calls stream live: `agentic-01` runs at 136–189&nbsp;tok/s with about 500&nbsp;ms TTFT.
+## Many streams
 
-**sparkDash decode** uses prose, `temperature=1.0`, thinking on and `max_tokens=400`. A 10-run `×1` stability check with the same settings gave 89.3&nbsp;tok/s median (89.8&nbsp;tok/s mean, range `85.6–95.2`) and 126&nbsp;ms median TTFT.
+`sparkDash` with 1 and 4 streams (v0.13.0); 8 to 64 streams are [measured on v0.15.0](tp4.md#sparkdash):
 
-**sparkDash prefill** uses cold, unique prompts and no GLP vector. The prompts are synthetic: real text uses the model's experts differently, so its rate can differ. The rate is tokens / (TTFT − overhead): `sparkDash` subtracts the time to first token of a 16-token prompt (100.9&nbsp;ms in this run). The TTFT column is the full measured time. With a GLP vector, prefill usually takes another path and the rates differ. The README rounds these rates to whole tok/s.
+| Streams | Total | Per stream | TTFT |
+| ---: | ---: | ---: | ---: |
+| 1 | 84.0&nbsp;tok/s | 86.7&nbsp;tok/s | 157&nbsp;ms |
+| 4 | 157.2&nbsp;tok/s | 43.3&nbsp;tok/s | 244&nbsp;ms |
 
-| Context | Prefill | TTFT | Tokens |
-| :--- | ---: | ---: | ---: |
-| 4K | 9,913.3&nbsp;tok/s | 516&nbsp;ms | 4,117 |
-| 8K | 13,910.2&nbsp;tok/s | 691&nbsp;ms | 8,212 |
-| 16K | 14,912.5&nbsp;tok/s | 1.20&nbsp;s | 16,406 |
-| 32K | 15,370.2&nbsp;tok/s | 2.23&nbsp;s | 32,787 |
-| 64K | 15,732.8&nbsp;tok/s | 4.27&nbsp;s | 65,552 |
-| 128K | 15,724.9&nbsp;tok/s | 8.44&nbsp;s | 131,092 |
-| 256K | 15,473.3&nbsp;tok/s | 17.04&nbsp;s | 262,163 |
+Short prompts, 256 output tokens each, `T=0` (v0.12.0). The last column compares each answer with the same request running alone, byte by byte. With 8 streams, 8 of 8 matched, so 54 of 54 in total.
+
+| Streams | Code total | Prose total | Same as alone |
+| ---: | ---: | ---: | :---: |
+| 16 | 616.9&nbsp;tok/s | 381.3&nbsp;tok/s | 6/6 |
+| 32 | 849.1&nbsp;tok/s | 521.3&nbsp;tok/s | 10/10 |
+| 48 | 970.6&nbsp;tok/s | 630.8&nbsp;tok/s | 14/14 |
+| 64 | **1,063.3&nbsp;tok/s** | **730.0&nbsp;tok/s** | 16/16 |
+
+## Prefix caching
+
+Time to first token, against a cold prefill of the same prompt. The document rows are one run, the others the median of 3.
+
+| Prompt | Cold | Cached | Release |
+| :--- | ---: | ---: | :--- |
+| 18K, same prompt again | 1,442&nbsp;ms | 10.2&nbsp;ms | v0.7.9 |
+| 57.5K, same prompt again | 3,824&nbsp;ms | 18.7&nbsp;ms | v0.8.0 |
+| 20K + 282 new tokens | 1,631&nbsp;ms | 997&nbsp;ms | v0.7.9 |
+| 64K + 286 new tokens | 4,229&nbsp;ms | 628&nbsp;ms | v0.8.0 |
+| 64K + 6,021 new tokens | 4,733&nbsp;ms | 651&nbsp;ms | v0.7.9 |
+| 17K document, new question | 1.40&nbsp;s | 0.77&nbsp;s | v0.7.9 |
+| 40K document, new question | 2.78&nbsp;s | 0.58&nbsp;s | v0.8.0 |
+| 128K document, last 200 tokens edited | 8.79&nbsp;s | 0.64&nbsp;s | v0.8.0 |
+| 128K document, edit at 64.5K | 5.77&nbsp;s | 2.13&nbsp;s | v0.8.0 |
+
+How it works, and when a prefix is reused: [prefix caching](running.md#multi-turn-prefix-caching). Quality results (RealMark, `qeval`, needles) are in [Quality](quality.md).
+
+## How `sparkDash` measures
+
+- **Decode** uses prose, `temperature=1.0`, thinking on and `max_tokens=400`.
+- **Prefill** uses cold, unique, synthetic prompts. The rate is tokens / (TTFT − overhead), where the overhead is the time to first token of a 16-token prompt, about 0.1&nbsp;s. The TTFT column is the full measured time.
 
 ---
 

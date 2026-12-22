@@ -1,5 +1,5 @@
-# EXPERIMENTAL 3-node cluster. Copy to cluster3.conf and use it with scripts/cluster_3x_start.sh.
-# Keep hosts, peers and rank files in the same order. See docs/switchless-ring.md.
+# Three Sparks (experimental, docs/tp3.md). Copy to cluster.conf and start with scripts/cluster_start.sh.
+# Keep hosts, peers and rank files in the same order.
 DS41_HOSTS=(spark-01 spark-02 spark-03)
 # Management-LAN addresses: every node must reach every other node on them.
 DS41_PEERS=198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610
@@ -16,6 +16,8 @@ DS41_MAX_MODEL_LEN=1048576
 DS41_ENGRAM_SAFETY_FLOOR_MIB=4096
 DS41_MIN_FREE_MIB=3072
 DS41_HEALTH_TIMEOUT=300
+# The three-node runs so far had vision off.
+DS41_VISION=0
 
 # Keep the array on one line. The launcher adds DS41_ENABLE_TP3=1.
 # DS41_PREFILL_CHUNK: without it every node picks 16384 or 8192 from its own free memory, and nodes that differ do not start.
