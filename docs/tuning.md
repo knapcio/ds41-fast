@@ -74,6 +74,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_EARLY_WORK` | `15` | on | Engram, draft-window and prefetch work before a decode step needs it |
 | `DS41_ATTN_WINDOW_L2PF` | `1` | on | L2 prefetch during the attention core |
 | `DS41_ROUTER_SORT4` | `1` | on | Sorted router selection |
+| `DS41_DECODE_M32_FAST` | `0` | opt-in | MoE, dense-load and PDL fast paths for decode steps of 9 to 32 rows |
 | `DS41_ENGRAM_GATE_FAST` | `1` | on | Shorter Engram gate |
 | `DS41_ENGRAM_LOOKAHEAD` | `1` | on | Engram prefetch for the next prefill chunk |
 | `DS41_ENGRAM_READ_RINGS` | `4` | on | Readers that share the first Engram read of a prompt |
@@ -253,6 +254,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_RING_WAIT_L2PF` | `1` | The AllReduce (and, with `DS41_L2PF_WINDOWS` bit 1, the q AllGather) wait kernel uses its spare warps to prefetch the next weights until the collective lands. `0` = off; on a 4-node A/B against v0.7.8, turning it off made single-stream decode 2.8–6.6% slower. |
 | `DS41_ROUTER_SHARED_LDG256` | `1` | Fused router + shared expert LDG.256 kernel (`M <= 8`). Set `0` to disable. |
 | `DS41_ROUTER_SORT4` | `1` | Router top-6 selection with integer keys and sorted groups of four (decode, and prefill batches that use the decode router). Bit-identical to the original scan, so ranks may differ. `0` = original scan. |
+| `DS41_DECODE_M32_FAST` | `0` | Decimal bit mask that extends kernels tuned for at most 8 or 16 rows to decode steps of up to 32: `1` = 9–32 rows: in the split LPT MoE, an expert with at most eight rows runs the C1 W1/W3 and W2 tiles (`DS41_C1_W1W3` and `DS41_C1_W2` still switch each half); `2` = 9–32 rows: the wide weight loads (`DS41_P41B_DENSE=2`) for the sharded wq_a + wkv, wq_b and wo_a, and the register form of the q/kv norm; `4` = 17–32 rows: programmatic dependent launch for those kernels and FlashAttention (`DS41_DECODE_PDL=0` still turns it off). `7` = all. Same inputs, accumulation order and collectives, so output is meant to be bit-identical; off until `make test-m32-fast-gpu` and a four-node A/B have passed. Any other value is `0` with a warning. Not part of the startup agreement. |
 | `DS41_ENGRAM_GATE_FAST` | `1` | Engram gate with precomputed `q_weight * k_weight` (only when every product is exact in FP32) and a shorter FP64 reduction in the same tree order. Bit-identical. Adds 80&nbsp;KB per Engram layer. `0` = original kernel. |
 | `DS41_LONGCTX_CERT_PRUNE` | `1` | Certified `0-ULP` long-context CSA2 candidate pruning. Set `0` to disable. |
 | `DS41_ENGRAM_PRIO_L1` | `2` | L1→L14 Engram NVMe pipeline serialization (`0` = parallel, `1` = submit-pipelined, `2` = strict serialize). |

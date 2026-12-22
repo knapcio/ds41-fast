@@ -489,6 +489,27 @@ inline void dispatch_compact_lpt(int rows, int hidden, c1::Options opts, Launch 
     launch(std::false_type{}, std::false_type{});
 }
 
+// Row tile of a split LPT launch: M16/M32 for every expert, the C1 tile for
+// every expert (M <= 8), or the C1 tile only for experts with at most eight rows.
+enum LptTile : int { kLptTileM16 = 0, kLptTileC1 = 1, kLptTileM8 = 2 };
+
+// M = 9..32 (DS41_DECODE_M32_FAST bit 1). DS41_C1_W1W3 and DS41_C1_W2 still
+// switch the two halves.
+template<int KD, class Launch>
+inline void dispatch_lpt_tile8(int rows, int hidden, bool split, c1::Options opts, Launch launch) {
+    constexpr std::integral_constant<int, kLptTileM16> m16{};
+    constexpr std::integral_constant<int, kLptTileM8> m8{};
+    if constexpr (KD == kMoeInterPerRank) {
+        if (opts.tile8 && split && hidden == kHiddenSize &&
+            rows >= m32_fast::kMinM && rows <= m32_fast::kMaxM) {
+            if (opts.w1w3 && opts.w2) return launch(m8, m8);
+            if (opts.w1w3) return launch(m8, m16);
+            if (opts.w2) return launch(m16, m8);
+        }
+    }
+    launch(m16, m16);
+}
+
 // Production callers order shared W2 by event. Only low-level tests supply
 // an already-signaled flag explicitly. No environment switch enables polling.
 inline constexpr uint32_t* kLptSharedDoneFlag = nullptr;
@@ -1710,7 +1731,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
     bool* aborted_out = nullptr
 ) {
     static_assert(K_DIM == 512 || K_DIM == 576);
-    constexpr int M_SUB        = W2_M32 ? 2 : 1;
+    constexpr int M_SUB        = (W2_M32 && !C1) ? 2 : 1; // C1: at most eight rows
     constexpr int M_TILE       = M_SUB * 16;
     constexpr int N_LOOPS      = 2;
     constexpr int N_CTA        = 64;
@@ -2615,7 +2636,9 @@ static __global__ void rt_moe_build_lpt_order_kernel(
 // ============================================================================
 // 1. Standalone Persistent LPT Hybrid W1W3 Kernel (Usable with Wormhole W2!)
 // ============================================================================
-template <bool W1_FULL16 = true, bool USE_PDL = false, int DMR_MODE = 0, bool C1 = false>
+// TILE8 keeps the general order and picks the C1 tile per expert, for m_cnt <= 8.
+template <bool W1_FULL16 = true, bool USE_PDL = false, int DMR_MODE = 0, bool C1 = false,
+          bool TILE8 = false>
 __global__ __launch_bounds__(128, W1_FULL16 ? 2 : 3)
 void rt_moe_decode_w1w3_lpt_kernel(
     const uint8_t* __restrict__ x_fp8,
@@ -2637,6 +2660,7 @@ void rt_moe_decode_w1w3_lpt_kernel(
     uint32_t* __restrict__ work_ctr,
     LptDirectMrSink dmr_sink = {}
 ) {
+    static_assert(!TILE8 || (!C1 && !W1_FULL16));
     using namespace detail;
     const int tid = static_cast<int>(threadIdx.x);
     const uint64_t ef = evict_first_pol();
@@ -2691,11 +2715,22 @@ void rt_moe_decode_w1w3_lpt_kernel(
         if (m_cnt <= 0) { __syncthreads(); continue; }
 
         const int e = active_exp[ei];
-        run_w1w3_tile_hybrid<W1_FULL16, false, C1>(
-            sm, meta, x_fp8, x_scale, expert_rows, pair_rw,
-            p0, m_cnt, e, nb, K, N,
-            w1_ptrs, s1_ptrs, s1_offs, w3_ptrs, s3_ptrs, s3_offs,
-            act_fp8_out, act_sc_out, ef, el);
+        bool small = false;
+        if constexpr (TILE8) {
+            small = m_cnt <= 8;
+            if (small)
+                run_w1w3_tile_hybrid<W1_FULL16, false, true>(
+                    sm, meta, x_fp8, x_scale, expert_rows, pair_rw,
+                    p0, m_cnt, e, nb, K, N,
+                    w1_ptrs, s1_ptrs, s1_offs, w3_ptrs, s3_ptrs, s3_offs,
+                    act_fp8_out, act_sc_out, ef, el);
+        }
+        if (!small)
+            run_w1w3_tile_hybrid<W1_FULL16, false, C1>(
+                sm, meta, x_fp8, x_scale, expert_rows, pair_rw,
+                p0, m_cnt, e, nb, K, N,
+                w1_ptrs, s1_ptrs, s1_offs, w3_ptrs, s3_ptrs, s3_offs,
+                act_fp8_out, act_sc_out, ef, el);
         __syncthreads();
     }
     pdl_launch_dependents<USE_PDL>();
@@ -2821,7 +2856,9 @@ void rt_moe_decode_w2_lpt_lockfree_kernel(
 // Pass 30A. A normal stream edge from W1W3 publishes all routed activations
 // and the Direct-MR credit result. The event join publishes shared_out.
 // No producer queue, shared flag or programmatic launch dependency is needed.
-template<int K_DIM, bool W1_FULL16, bool W2_M32, bool INPLACE_TICKET, int DMR_MODE, bool C1 = false>
+// TILE8 as in rt_moe_decode_w1w3_lpt_kernel.
+template<int K_DIM, bool W1_FULL16, bool W2_M32, bool INPLACE_TICKET, int DMR_MODE, bool C1 = false,
+         bool TILE8 = false>
 __global__ __launch_bounds__(128, W1_FULL16 ? 2 : 3)
 void rt_moe_decode_w2_lpt_kernel(
     const uint8_t* __restrict__ act_fp8,
@@ -2840,6 +2877,7 @@ void rt_moe_decode_w2_lpt_kernel(
     uint32_t* __restrict__ tile_arrive,
     uint32_t* __restrict__ lpt_state, int H, LptDirectMrSink sink
 ) {
+    static_assert(!TILE8 || (!C1 && !INPLACE_TICKET && !W1_FULL16));
     using namespace detail;
     const int tid = static_cast<int>(threadIdx.x);
     const int n_act = *d_num_active;
@@ -2894,11 +2932,22 @@ void rt_moe_decode_w2_lpt_kernel(
                 shared_out, moe_out, tile_arrive, nullptr, shared_ready, ef, el,
                 tx, sink.M, sink.w0_cols, tile.wave, expected, sink.ring_ctrl, sink.wave_sync, sidx, seq);
         } else {
-            run_w2_tile_lockfree<K_DIM, W1_FULL16, W2_M32, true, DMR_MODE, C1>(
-                sm, meta, act_fp8, act_scale, expert_rows, pair_slot,
-                p0, count, e, tile.nt, ntiles, H, w2_ptrs, s2_ptrs, s2_offs,
-                shared_out, pair_out, moe_out, tile_arrive, nullptr, shared_ready, discard, ef, el,
-                tx, sink.M, sink.w0_cols, tile.wave, expected, sink.ring_ctrl, sink.wave_sync, sidx, seq);
+            bool small = false;
+            if constexpr (TILE8) {
+                small = count <= 8;
+                if (small)
+                    run_w2_tile_lockfree<K_DIM, W1_FULL16, W2_M32, true, DMR_MODE, true>(
+                        sm, meta, act_fp8, act_scale, expert_rows, pair_slot,
+                        p0, count, e, tile.nt, ntiles, H, w2_ptrs, s2_ptrs, s2_offs,
+                        shared_out, pair_out, moe_out, tile_arrive, nullptr, shared_ready, discard, ef, el,
+                        tx, sink.M, sink.w0_cols, tile.wave, expected, sink.ring_ctrl, sink.wave_sync, sidx, seq);
+            }
+            if (!small)
+                run_w2_tile_lockfree<K_DIM, W1_FULL16, W2_M32, true, DMR_MODE, C1>(
+                    sm, meta, act_fp8, act_scale, expert_rows, pair_slot,
+                    p0, count, e, tile.nt, ntiles, H, w2_ptrs, s2_ptrs, s2_offs,
+                    shared_out, pair_out, moe_out, tile_arrive, nullptr, shared_ready, discard, ef, el,
+                    tx, sink.M, sink.w0_cols, tile.wave, expected, sink.ring_ctrl, sink.wave_sync, sidx, seq);
         }
         __syncthreads();
     }
@@ -3945,13 +3994,14 @@ inline bool launch_decode_moe_lpt_ordered(
         constexpr bool M32 = decltype(m32_tag)::value;
         constexpr bool INP = decltype(inp_tag)::value;
         constexpr int DMR  = decltype(dmr_tag)::value;
+        constexpr int T13  = decltype(w1w3_tag)::value; // LptTile
+        constexpr int T2   = decltype(w2_tag)::value;
 #if CUDART_VERSION >= 12030
         if constexpr (KD == kMoeInterPerRank && !F16 && !M32 && !INP &&
-                      (DMR == 0 || DMR == 1) && decltype(w1w3_tag)::value && decltype(w2_tag)::value) {
+                      (DMR == 0 || DMR == 1) && T13 == kLptTileC1 && T2 == kLptTileC1) {
             if (pdl_ra.valid() &&
                 c1_moe_pdl_redasync_supported(
-                    M, H, I_rank, split, mode, DMR,
-                    decltype(w1w3_tag)::value, decltype(w2_tag)::value, use_pdl)) {
+                    M, H, I_rank, split, mode, DMR, true, true, use_pdl)) {
                 cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
                 if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess) {
                     joined = false;
@@ -4072,10 +4122,9 @@ inline bool launch_decode_moe_lpt_ordered(
         // event join), so input-side PDL on W1W3 cleanly overlaps launch with router_shared.
         // W2 still sits after the event join and stays non-PDL when RedAsync is not active.
         auto w1w3 = [&] {
-            constexpr bool C1 = decltype(w1w3_tag)::value;
             auto run_w1w3 = [&](auto pdl_tag) {
                 constexpr bool PDL = decltype(pdl_tag)::value;
-                auto kernel = rt_moe_decode_w1w3_lpt_kernel<F16, PDL, DMR, C1>;
+                auto kernel = rt_moe_decode_w1w3_lpt_kernel<F16, PDL, DMR, T13 == kLptTileC1, T13 == kLptTileM8>;
                 static const bool c_w1w3 = (
                     cudaFuncSetAttribute(
                         kernel,
@@ -4093,23 +4142,23 @@ inline bool launch_decode_moe_lpt_ordered(
             else         run_w1w3(std::false_type{});
         };
         auto w2 = [&] {
-            constexpr bool C1 = decltype(w2_tag)::value;
+            constexpr bool C1 = T2 == kLptTileC1, T8 = T2 == kLptTileM8;
             static const bool c_w2 = (
                 cudaFuncSetAttribute(
-                    rt_moe_decode_w2_lpt_kernel<KD, F16, M32, INP, DMR, C1>,
+                    rt_moe_decode_w2_lpt_kernel<KD, F16, M32, INP, DMR, C1, T8>,
                     cudaFuncAttributePreferredSharedMemoryCarveout,
                     cudaSharedmemCarveoutMaxShared),
                 true);
             (void)c_w2;
-            rt_moe_decode_w2_lpt_kernel<KD, F16, M32, INP, DMR, C1><<<grid, 128, 0, stream>>>(
+            rt_moe_decode_w2_lpt_kernel<KD, F16, M32, INP, DMR, C1, T8><<<grid, 128, 0, stream>>>(
                 d_act_fp8, d_act_sc, d_expert_offs, d_active_exp, d_num_active,
                 d_w2_ptrs, d_s2_ptrs, rows, d_expert_rows, d_pair_slot,
                 d_shared_out, d_pair_out, d_moe_out, d_tile_arrive, d_lpt_state, H, dmr_sink);
         };
         auto launch_fused = [&](auto pdl_tag) {
             constexpr bool PDL = decltype(pdl_tag)::value;
-            constexpr bool W13 = decltype(w1w3_tag)::value;
-            constexpr bool W2 = decltype(w2_tag)::value;
+            constexpr bool W13 = T13 == kLptTileC1;
+            constexpr bool W2 = T2 == kLptTileC1;
             auto kernel = rt_moe_decode_lpt_fused_kernel<KD, F16, M32, PDL, INP, DMR, W13, W2>;
             static const bool configured = (
                 cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -4135,16 +4184,25 @@ inline bool launch_decode_moe_lpt_ordered(
     auto dispatch_mode = [&](auto k_tag, auto dmr_tag) {
         constexpr std::false_type off{};
         constexpr std::true_type on{};
+        // Modes 0 and 5 share the lock-free tiles.
+        auto dispatch_tile8 = [&](auto m32_tag) {
+            dispatch_lpt_tile8<decltype(k_tag)::value>(
+                M, H, split, c1_opts, [&](auto w13, auto w2) {
+                    dispatch(k_tag, off, m32_tag, off, dmr_tag, w13, w2);
+                });
+        };
         if (mode == 0) {
             dispatch_compact_lpt<decltype(k_tag)::value, decltype(dmr_tag)::value>(
                 M, H, c1_opts, [&](auto w13, auto w2) {
-                    dispatch(k_tag, off, off, off, dmr_tag, w13, w2);
+                    if constexpr (decltype(w13)::value || decltype(w2)::value)
+                        dispatch(k_tag, off, off, off, dmr_tag, w13, w2);
+                    else dispatch_tile8(off);
                 });
         } else if (mode == 1) dispatch(k_tag, off, off, on,  dmr_tag, off, off);
         else if (mode == 2)   dispatch(k_tag, on,  on,  off, dmr_tag, off, off);
         else if (mode == 3)   dispatch(k_tag, on,  on,  on,  dmr_tag, off, off);
         else if (mode == 4)   dispatch(k_tag, off, on,  on,  dmr_tag, off, off);
-        else                  dispatch(k_tag, off, on,  off, dmr_tag, off, off);
+        else                  dispatch_tile8(on);
     };
     auto dispatch_dmr = [&](auto k_tag) {
         if (dmr_sink.mode == LptDirectMrMode::DIRECT_MR_1WAVE &&
