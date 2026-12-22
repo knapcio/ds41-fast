@@ -113,11 +113,31 @@ static void test_scratch_rules() {
     std::printf("[PASS] test_scratch_rules\n");
 }
 
+// The largest verify pass must fit the pair rows for every slot count, at world_size 3 and 4.
+static void test_pair_rows_fit_verify() {
+    for (size_t slots : {size_t(8), size_t(16), size_t(35), size_t(36), size_t(64)}) {
+        for (int width : {int(kMoeInterPerRank), w2::kTp3InterPerRank}) {
+            const size_t spec = slots * kv_layout::kMaxSpecK * 4u;
+            for (size_t max_m : {size_t(kMaxVerifyRows), size_t(4100), size_t(16388)}) {
+                const size_t rows = w2::pair_out_rows(width, max_m, slots, kHiddenSize);
+                CHECK(rows >= size_t(kMaxVerifyRows) * kTopK && rows >= spec);
+                CHECK(rows == std::max(size_t(kMaxVerifyRows) * kTopK, spec)); // and no more than that
+            }
+        }
+    }
+    CHECK(kMaxVerifyRows == 192);
+    // From 37 slots the draft rows are the larger term, so a cap of 128 verify rows would only show below.
+    CHECK(size_t(36) * kv_layout::kMaxSpecK * 4u == size_t(192) * kTopK);
+    CHECK(w2::pair_out_rows(768, 16388, 16, kHiddenSize) > size_t(128) * kTopK);
+    std::printf("[PASS] test_pair_rows_fit_verify\n");
+}
+
 int main() {
     test_geometry();
     test_residency();
     test_widths();
     test_scratch_rules();
+    test_pair_rows_fit_verify();
     std::printf("[ALL PASS] test_moe_w2_geom_host\n");
     return 0;
 }

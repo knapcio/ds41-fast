@@ -298,7 +298,7 @@ void Ds41Tp4Runtime::append_prefill_common_live(int M, std::vector<PrefillLiveRe
 // keep their idle value and are left alone; integer work lists become zero, never a wild index.
 bool Ds41Tp4Runtime::poison_prefill_dead_scratch(int M, std::string* err_out) noexcept {
     const size_t m = static_cast<size_t>(M), h = kHiddenSize;
-    const size_t hl = static_cast<size_t>(kNumHeads / kWorldSize) * kHeadDim;
+    const size_t hl = static_cast<size_t>(ds41::tp::max_heads(weights_->world_size())) * kHeadDim;
     const size_t sub_sp_rows = std::min((m + 3u) / 4u + 1u, static_cast<size_t>((cfg_.max_batch_tokens + 3) / 4));
     auto junk = [&](void* p, size_t bytes) -> bool {
         if (!p || bytes == 0u) return true;

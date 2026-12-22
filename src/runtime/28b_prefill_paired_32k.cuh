@@ -296,7 +296,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
     const int W = weights_->world_size();
     const int R = weights_->rank();
     const int H = kHiddenSize;
-    const int H_local = kNumHeads / W;
+    const int H_local = ds41::tp::attn_shard(R, W).heads;
     const int M_pair = M1 + M2;
 
     const int Ma1 = split1.a_tokens, Mb1 = split1.b_tokens;

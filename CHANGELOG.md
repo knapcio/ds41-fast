@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Experimental three-node ring (`--world-size 3`), off by default:** three Sparks with one direct cable between each pair, no switch. The packer writes uneven shards (24/24/16 heads, 43104/43104/43072 vocabulary rows), and the engine, loader, Engram gather and launcher (`scripts/cluster_3x_start.sh`) accept three ranks. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank. Only host tests have run so far: there is no CUDA build, 3-node run or benchmark yet. Four-node defaults are unchanged. See [switchless-ring.md](docs/switchless-ring.md#three-nodes-experimental).
+- **Three nodes fail loudly instead of silently:** `DS41_LMHEAD_G16=1` and `DS41_VISION_TP=1` stop the start with an error that names the three-node mode, a MoE kernel launcher without a kernel for the expert width returns an error instead of launching nothing, and the log lists the features that stay off. Four nodes are unchanged.
 
 ## v0.15.0 — 2026-12-22
 

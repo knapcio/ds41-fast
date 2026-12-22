@@ -673,7 +673,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const bool p21b_mhc_on =
         env_prefill_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b() && (H == kHiddenSize);
     const size_t p21b_o_local_bytes =
-        static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
+        static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
     auto get_p21b_hilo = [&](const DenseTensorView& hc_fn, const __nv_bfloat16* pre_hilo) -> const uint4* {
         if (!p21b_mhc_on) return nullptr;
         if (!mhc_onthefly_fp32_ && pre_hilo != nullptr) {
@@ -942,7 +942,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const int M_sp_q_stride = sp_active ? ((M_q + 3) / 4) : M_q;
     const size_t moe_ag_q_bytes = static_cast<size_t>(M_sp_q_stride) * kSpMoeAgRowBytes;
     const size_t q_local_cap_m =
-        static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
+        static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
     const bool ffn_hilo_avail = mhc_onthefly_fp32_ || (d_hc_ffn_hilo_[layer_id] != nullptr);
     // Keep MHC64 / skip_h4b eligibility rank-uniform across all SP ranks so no tail rank
     // with M_mhc_q == M_sp_q_stride - 1 diverges on sp_bf16_dst (and W2 staged overlap).

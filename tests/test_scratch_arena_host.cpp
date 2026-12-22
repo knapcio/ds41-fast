@@ -205,6 +205,22 @@ static void test_env_and_digest() {
     }
 }
 
+// A 192-row verify pass writes one pair row per token and expert, with any slot count.
+static void test_verify_pair_rows() {
+    const size_t need = static_cast<size_t>(ds41::kMaxVerifyRows) * ds41::kTopK;
+    assert(need == 1152u);
+    for (const size_t W : {size_t(3), size_t(4)}) {
+        for (const size_t slots : {size_t(8), size_t(16), size_t(35), size_t(36), size_t(64)}) {
+            for (const size_t batch : {size_t(192), size_t(4096), size_t(16384)}) {
+                const sa::RuntimeScratchDims d = sa::make_runtime_scratch_dims(batch, slots, ds41::kMaxCtx, W);
+                assert(d.moe_pair_out_rows >= need);
+                assert(d.moe_pair_out_rows >= slots * ds41::kv_layout::kMaxSpecK * 4u);
+                verify_layout(d, W == 3u ? "verify_rows_tp3" : "verify_rows_tp4");
+            }
+        }
+    }
+}
+
 static void test_cqsp64_cross_layer_topk_regression() {
     // P0 regression: TP4, 4,096-token chunks, prompt 20,736, CQSP-64, L20->L21.
     // Phase 4 MoE (`d_shared_out_`) intentionally aliases Phase 1 (`d_o_local_`) in the arena,
@@ -321,6 +337,7 @@ static void test_engram_block_capacity() {
 int main() {
     assert(make_dims(192u, 1u).moe_pair_out_rows >= 192u * ds41::kTopK);
     test_env_and_digest();
+    test_verify_pair_rows();
     test_engram_block_capacity();
     test_cqsp64_cross_layer_topk_regression();
     test_fail_closed_guards();

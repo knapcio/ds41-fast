@@ -167,9 +167,12 @@ void Ds41Tp4Runtime::stop_early_prefetch() noexcept {
 bool Ds41Tp4Runtime::start_l1_gap_prefetch(std::string* err_out) {
     if (!(early_mask_ & ew::kL1GapL2)) return true;
     const auto& w = weights_->layer(ds41::kEngramLayers[0]).engram.wkv;
-    const int W = weights_->world_size(), n = kEngramKvOutDim / (W == 4 ? 4 : 1);
     if (!w.valid() || w.rows != kEngramKvOutDim) return true;
-    const ew::PfSpan s[3] = {ew::pf_span(w.weight, (W == 4) ? weights_->rank() * n : 0, n, w.cols, ew::kL1GapBytes), {}, {}};
+    // Only four ranks shard this projection. The others read all of it.
+    const auto rows = (weights_->world_size() == 4) ? ds41::tp::engram_wkv_range(weights_->rank(), 4)
+                                                    : ds41::tp::Range{0, kEngramKvOutDim};
+    const ew::PfSpan s[3] = {ew::pf_span(w.weight, static_cast<int>(rows.begin()), static_cast<int>(rows.size()), w.cols,
+                                         ew::kL1GapBytes), {}, {}};
     return start_early_prefetch(s, err_out);
 }
 
@@ -177,13 +180,15 @@ bool Ds41Tp4Runtime::start_seam_prefetch(std::string* err_out) {
     if (!(early_mask_ & ew::kSeamL2) || weights_->world_size() != 4 || cfg_.start_layer != 0 || !weights_->has_layer(0))
         return true;
     const LayerWeights& lw = weights_->layer(0);
-    const int R = weights_->rank(), rows_b = (kNumHeads / 4) * kHeadDim;
-    const int off_b = lw.attn_sharded_in_pack ? 0 : R * rows_b;
+    const int R = weights_->rank(), W = weights_->world_size();
+    const auto tp_shard = ds41::tp::attn_shard(R, W);
+    const int rows_b = tp_shard.q_rows, off_b = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
+    auto shard_span = [](const Fp8WeightView& w, const ds41::tp::Range& r) {
+        return ew::pf_span(w.weight, static_cast<int>(r.begin()), static_cast<int>(r.size()), w.cols, SIZE_MAX);
+    };
     ew::PfSpan s[3];
-    if (lw.wq_a.valid() && lw.wq_a.rows == kQLoraRank)
-        s[0] = ew::pf_span(lw.wq_a.weight, R * (kQLoraRank / 4), kQLoraRank / 4, lw.wq_a.cols, SIZE_MAX);
-    if (lw.wkv.valid() && lw.wkv.rows == kHeadDim)
-        s[1] = ew::pf_span(lw.wkv.weight, R * (kHeadDim / 4), kHeadDim / 4, lw.wkv.cols, SIZE_MAX);
+    if (lw.wq_a.valid() && lw.wq_a.rows == kQLoraRank) s[0] = shard_span(lw.wq_a, ds41::tp::q_lora_range(R, W));
+    if (lw.wkv.valid() && lw.wkv.rows == kHeadDim) s[1] = shard_span(lw.wkv, ds41::tp::kv_latent_range(R, W));
     if (lw.wq_b.valid() && off_b + rows_b <= lw.wq_b.rows)
         s[2] = ew::pf_span(lw.wq_b.weight, off_b, rows_b, lw.wq_b.cols, SIZE_MAX);
     return start_early_prefetch(s, err_out);
@@ -212,9 +217,10 @@ bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
         launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, d_engram_kv_l14_, true,
                           M, kEngramKvOutDim, kEngramFlatDim, 0, 0, s_early_);
     } else {
-        constexpr int n_local = kEngramKvOutDim / 4;
+        const auto rows = ds41::tp::engram_wkv_range(weights_->rank(), weights_->world_size());
+        const int n_local = static_cast<int>(rows.size());
         launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, h_early_tx_, true,
-                          M, n_local, kEngramFlatDim, weights_->rank() * n_local, 0, s_early_);
+                          M, n_local, kEngramFlatDim, static_cast<int>(rows.begin()), 0, s_early_);
         if (!check_cuda(cudaEventRecord(ev_early_out_, s_early_), "early L14 out", err_out) ||
             !check_cuda(cudaEventSynchronize(ev_early_out_), "early L14 sync", err_out)) return false;
         // Main thread, host links: same place in every rank's host-collective order (right after the

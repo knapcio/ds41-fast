@@ -44,6 +44,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                      "(TP3). Unset it on every rank: vision then runs on rank 0\n", cfg->rank);
         return DS41_ERR_INVALID_ARG;
     }
+    if (ds41::lmhead_g16::request_rejected(std::getenv("DS41_LMHEAD_G16"), cfg->world_size)) {
+        std::fprintf(stderr,
+                     "[ds41_engine] rank=%u FATAL: DS41_LMHEAD_G16=1 needs four ranks and does not work at world_size=3 "
+                     "(TP3), where the vocabulary shards are uneven. Unset it on every rank: the INT8 or BF16 head then runs\n",
+                     cfg->rank);
+        return DS41_ERR_INVALID_ARG;
+    }
     if (cfg->reserved_flags[0] != 0u || cfg->reserved_flags[1] != 0u) {
         std::fprintf(stderr, "[ds41_engine] rank=%u invalid non-zero reserved_flags bytes\n", cfg->rank);
         return DS41_ERR_INVALID_ARG;

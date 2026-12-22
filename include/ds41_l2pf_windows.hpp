@@ -56,6 +56,7 @@
 
 #include "ds41_config.h"
 #include "ds41_early_work.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -152,6 +153,14 @@ inline Span wq_b_raw_span(const uint8_t* weight, int rows_total, int cols,
     }
     const size_t bytes = static_cast<size_t>(rows_local) * static_cast<size_t>(cols);
     return {weight + static_cast<size_t>(row_off) * static_cast<size_t>(cols), std::min(bytes, cap)};
+}
+
+// The wq_b rows that `rank` reads. A full matrix is entered at the rank's first head, which is not
+// rank * heads at world_size 3. A pack with only the rank's rows starts at 0.
+inline Span wq_b_shard_span(const uint8_t* weight, int rows_total, int cols, int rank, int world,
+                            bool sharded_in_pack, size_t cap = kSpanCapBytes) noexcept {
+    const auto s = tp::attn_shard(rank, world);
+    return wq_b_raw_span(weight, rows_total, cols, s.wq_b_off(sharded_in_pack), s.q_rows, cap);
 }
 
 // ---- DS41_L2PF_W1_WQB_TAIL ----

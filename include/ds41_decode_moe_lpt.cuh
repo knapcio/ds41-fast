@@ -48,6 +48,7 @@
 #include "ds41_c1_decode.hpp"
 #include "ds41_inline_w2_scales.hpp"
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_moe_w2_geom.hpp"
 #include "ds41_pack.h"
 #include "ds41_wormhole_roce.hpp"
 
@@ -3816,6 +3817,8 @@ void rt_moe_decode_lpt_fused_kernel(
 
 // ============================================================================
 // 4. Clean Drop-In Launchers
+//    Widths 512 and 576 only. At any other width they launch nothing and say so:
+//    cudaErrorInvalidValue, or false from the bool ones.
 // ============================================================================
 
 inline void launch_build_lpt_order(
@@ -3830,7 +3833,7 @@ inline void launch_build_lpt_order(
         d_expert_offs, d_num_active, d_out_lpt_ei, d_out_bucket_offs, d_out_work_ctr);
 }
 
-inline void launch_decode_w1w3_lpt(
+inline cudaError_t launch_decode_w1w3_lpt(
     const uint8_t* d_x_fp8, const uint8_t* d_x_scale,
     const int32_t* d_expert_rows, const float* d_pair_rw,
     const int32_t* d_expert_offs, const int32_t* d_active_exp,
@@ -3842,6 +3845,7 @@ inline void launch_decode_w1w3_lpt(
     cudaStream_t stream,
     int pdl_override = -1, bool compact = false
 ) {
+    if (!ds41::moe_w2::lpt_width(N)) return cudaErrorInvalidValue;
     const int max_active = (M * kTopK < kNumRoutedExperts) ? (M * kTopK) : kNumRoutedExperts;
     const int ntiles     = (N + 31) / 32;
     const bool use_full16 = !compact && (M >= 7);
@@ -3866,6 +3870,7 @@ inline void launch_decode_w1w3_lpt(
     };
     if (use_full16) launch_fn(std::true_type{});
     else            launch_fn(std::false_type{});
+    return cudaPeekAtLastError();
 }
 
 namespace detail {
@@ -4027,7 +4032,7 @@ inline W2Rows w2_rows(const uint8_t* const* scales, const uint32_t* const* offse
 }
 } // namespace detail
 
-inline void launch_decode_w2_lpt_lockfree(
+inline cudaError_t launch_decode_w2_lpt_lockfree(
     const uint8_t* d_act_fp8, const uint8_t* d_act_scale,
     const int32_t* d_expert_offs, const int32_t* d_active_exp, const int32_t* d_num_active,
     const uint8_t* const* d_w2_ptrs, const uint8_t* const* d_s2_ptrs, const uint32_t* const* d_s2_offs,
@@ -4040,6 +4045,7 @@ inline void launch_decode_w2_lpt_lockfree(
     uint32_t* d_shared_done_flag = kLptSharedDoneFlag,
     uint32_t* d_w2_arrive_ctr    = nullptr
 ) {
+    if (!ds41::moe_w2::lpt_width(K)) return cudaErrorInvalidValue;
     const W2Rows rows = detail::w2_rows(d_s2_ptrs, d_s2_offs, N, K);
     const int max_active = (M * kTopK < kNumRoutedExperts) ? (M * kTopK) : kNumRoutedExperts;
     const int ntiles     = (N + 63) / 64;
@@ -4072,6 +4078,7 @@ inline void launch_decode_w2_lpt_lockfree(
         if (use_m32) dispatch(std::integral_constant<int, 512>{}, std::true_type{});
         else         dispatch(std::integral_constant<int, 512>{}, std::false_type{});
     }
+    return cudaPeekAtLastError();
 }
 
 // mode_override:
@@ -4106,6 +4113,7 @@ inline bool launch_decode_moe_lpt_ordered(
     c1::Options c1_opts = {},
     LptPdlRedAsyncCtx pdl_ra = {}
 ) {
+    if (!ds41::moe_w2::lpt_width(I_rank)) return false;
     const W2Rows rows = detail::w2_rows(d_s2_ptrs, d_s2_offs, H, I_rank);
     const bool is_wh2w   = (dmr_sink.mode == LptDirectMrMode::WORMHOLE_2WAVE) &&
                            (dmr_sink.ring_ctrl != nullptr) && (dmr_sink.ring_ds != nullptr) &&
@@ -4369,7 +4377,7 @@ inline bool launch_decode_moe_lpt_ordered(
 }
 
 // Low-level callers and benchmarks explicitly request the original fused kernel.
-inline void launch_decode_moe_lpt_fused(
+inline bool launch_decode_moe_lpt_fused(
     const uint8_t* d_x_fp8, const uint8_t* d_x_scale,
     const int32_t* d_expert_rows, const float* d_pair_rw, const uint8_t* d_pair_slot,
     const int32_t* d_expert_offs, const int32_t* d_active_exp, const int32_t* d_num_active,
@@ -4389,7 +4397,7 @@ inline void launch_decode_moe_lpt_fused(
     int early_w2_k_ready_override = -1,
     int early_w2_frac_den_override = -1
 ) {
-    (void)launch_decode_moe_lpt_ordered(false, [] { return true; },
+    return launch_decode_moe_lpt_ordered(false, [] { return true; },
         d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_pair_slot, d_expert_offs, d_active_exp, d_num_active,
         d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs, d_w2_ptrs, d_s2_ptrs, d_s2_offs,
         d_act_fp8, d_act_sc, d_shared_out, d_pair_out, d_moe_out, d_tile_arrive, d_lpt_state,
@@ -4401,7 +4409,7 @@ inline void launch_decode_moe_lpt_fused(
 //   - M <= 12 : Single-Launch Persistent LPT Fused Lock-Free (3 CTAs/SM, 0 spin-waits)
 //   - M 13..32: Single-Launch Persistent LPT Fused In-Place Ticket (3 CTAs/SM, 0 B pair_out)
 //   - M 33..96: Persistent LPT Full-M16 W1W3 (2 CTAs/SM) + In-Place Ticket M_TILE=32 W2 (3 CTAs/SM)
-inline void launch_decode_moe_lpt_auto(
+inline bool launch_decode_moe_lpt_auto(
     const uint8_t* d_x_fp8, const uint8_t* d_x_scale,
     const int32_t* d_expert_rows, const float* d_pair_rw, const uint8_t* d_pair_slot,
     const int32_t* d_expert_offs, const int32_t* d_active_exp, const int32_t* d_num_active,
@@ -4418,7 +4426,7 @@ inline void launch_decode_moe_lpt_auto(
     uint32_t* d_w2_arrive_ctr    = nullptr
 ) {
     if (M <= 32) {
-        launch_decode_moe_lpt_fused(
+        return launch_decode_moe_lpt_fused(
             d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_pair_slot,
             d_expert_offs, d_active_exp, d_num_active,
             d_w1_ptrs, d_s1_ptrs, d_s1_offs,
@@ -4428,18 +4436,18 @@ inline void launch_decode_moe_lpt_auto(
             d_tile_arrive, d_lpt_state, M, H, I_rank, sm_count, stream,
             pdl_override, d_shared_done_flag, -1);
     } else {
-        launch_decode_w1w3_lpt(
+        if (launch_decode_w1w3_lpt(
             d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
             d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
             d_act_fp8, d_act_sc, M, H, I_rank, sm_count,
-            d_num_active, d_work_ctr_pair + 0, stream, pdl_override);
-        ds41::decode_moe_opt::launch_decode_w2_fused_combine_p13c(
+            d_num_active, d_work_ctr_pair + 0, stream, pdl_override) != cudaSuccess) return false;
+        return ds41::decode_moe_opt::launch_decode_w2_fused_combine_p13c(
             d_act_fp8, d_act_sc, d_expert_offs, d_active_exp, d_num_active,
             d_w2_ptrs, d_s2_ptrs, d_s2_offs,
             d_expert_rows, d_pair_slot, d_shared_out,
             d_moe_out, d_tile_arrive, d_work_ctr_pair + 1,
             M, I_rank, H, sm_count, stream, pdl_override,
-            d_shared_done_flag, d_w2_arrive_ctr);
+            d_shared_done_flag, d_w2_arrive_ctr) == cudaSuccess;
     }
 }
 

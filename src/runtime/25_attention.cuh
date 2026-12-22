@@ -69,7 +69,8 @@ l2pf_windows::Span Ds41Tp4Runtime::wq_b_slice_span(int layer_id, const LayerWeig
     }
     unit = static_cast<size_t>(kQLoraRank);
     if (!lw.wq_b.valid() || lw.wq_b.cols != kQLoraRank) return {};
-    return l2pf_windows::wq_b_raw_span(lw.wq_b.weight, lw.wq_b.rows, lw.wq_b.cols, off, rows, SIZE_MAX);
+    return l2pf_windows::wq_b_shard_span(lw.wq_b.weight, lw.wq_b.rows, lw.wq_b.cols, weights_->rank(),
+                                         weights_->world_size(), lw.attn_sharded_in_pack, SIZE_MAX);
 }
 
 bool Ds41Tp4Runtime::run_attention_sublayer(

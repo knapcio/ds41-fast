@@ -1,3 +1,4 @@
+#include "ds41_l2pf_windows.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_tp_weight_check.hpp"
 
@@ -337,6 +338,34 @@ static void test_cert_header() {
     std::printf("[PASS] test_cert_header\n");
 }
 
+// The L2 prefetch of wq_b must warm the rows that the rank reads.
+static void test_wq_b_prefetch_span() {
+    constexpr int rows = kNumHeads * kHeadDim, cols = kQLoraRank;
+    static uint8_t base[1]; // only its address is used
+    const auto first_row = [&](const l2pf_windows::Span& s) {
+        return (reinterpret_cast<uintptr_t>(s.ptr) - reinterpret_cast<uintptr_t>(base)) / static_cast<uintptr_t>(cols);
+    };
+    for (int w = 1; w <= 4; ++w) {
+        for (int r = 0; r < w; ++r) {
+            const tp::AttnShard a = tp::attn_shard(r, w);
+            const auto full = l2pf_windows::wq_b_shard_span(base, rows, cols, r, w, false, SIZE_MAX);
+            CHECK(full.valid() && first_row(full) == static_cast<uintptr_t>(a.head_first) * kHeadDim);
+            CHECK(full.bytes == static_cast<size_t>(a.q_rows) * cols);
+            // A pack with only the rank's rows starts at row 0.
+            const auto own = l2pf_windows::wq_b_shard_span(base, a.q_rows, cols, r, w, true, SIZE_MAX);
+            CHECK(own.valid() && first_row(own) == 0 && own.bytes == full.bytes);
+        }
+    }
+    // Rank 2 of 3 starts at head 48, not at 2 * 16 = 32. Four ranks keep rank * 8192.
+    CHECK(first_row(l2pf_windows::wq_b_shard_span(base, rows, cols, 2, 3, false)) == 48u * kHeadDim);
+    for (int r = 0; r < 4; ++r) {
+        CHECK(first_row(l2pf_windows::wq_b_shard_span(base, rows, cols, r, 4, false)) == static_cast<uintptr_t>(r) * 8192u);
+    }
+    CHECK(!l2pf_windows::wq_b_shard_span(nullptr, rows, cols, 2, 3, false).valid());
+    CHECK(!l2pf_windows::wq_b_shard_span(base, rows / 2, cols, 2, 3, false).valid()); // rows missing
+    std::printf("[PASS] test_wq_b_prefetch_span\n");
+}
+
 int main() {
     test_tiling();
     test_tp3_sizes();
@@ -352,6 +381,7 @@ int main() {
     test_head_vocab_offset();
     test_layer_shards();
     test_cert_header();
+    test_wq_b_prefetch_span();
     std::printf("[ALL PASS] test_tp_layout_host\n");
     return 0;
 }

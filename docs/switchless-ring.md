@@ -156,6 +156,7 @@ With three Sparks and three cables, every node is one hop from both others. This
 - `DS41_PEERS` lists the three management-LAN addresses. They carry the handshakes and control traffic. The cable addresses do not work here, because no single one is reachable from both other nodes.
 - `DS41_VERBS` lists four devices in this order: two for the cable to the next rank, two for the cable to the previous rank. Both devices of a cable use the same GID index. If your ports are cabled the other way round, swap the two pairs.
 - The launcher starts with a smaller KV pool (`DS41_KV_TOKENS=2097152`) and Engram cache (`DS41_ENGRAM_CACHE_MIB=2048`), because each node holds a third of the model instead of a quarter. Raise them only after checking `MemAvailable`.
+- Do not set `DS41_LMHEAD_G16=1` or `DS41_VISION_TP=1`: both need four ranks, and startup stops with an error. The packer rejects `--shard-vision` for the same reason. Leave the two variables unset, and the INT8 or BF16 LM head runs. The log lists the other features that stay off (`world_size=3 (TP3) keeps these off`).
 
 **Pack.** A four-rank pack cannot be reused. The shards are uneven (24, 24 and 16 attention heads), and the engine checks them when it loads:
 

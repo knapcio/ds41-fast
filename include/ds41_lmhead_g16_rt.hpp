@@ -44,6 +44,12 @@ inline constexpr bool wants_planes(const char* v, bool head_fits) noexcept {
     return conc_unify::parse_strict_opt_in(v) || (parse_enabled(v) && head_fits);
 }
 
+// An explicit "1" at world_size 3 stops the start before the pack is read. Unset is fine there: the
+// uneven vocabulary shards do not fit the planes, so the INT8 or BF16 head runs.
+inline constexpr bool request_rejected(const char* v, uint32_t world_size) noexcept {
+    return conc_unify::parse_strict_opt_in(v) && world_size == 3u;
+}
+
 // DS41_LMHEAD_G16_WARPS: shape of the stage-1 scan, 16 (default), 24 or 8 warps per CTA. Speed only.
 inline constexpr int kMaxScanWarps = 24;
 inline int parse_scan_warps(const char* v) noexcept {

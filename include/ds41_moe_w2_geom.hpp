@@ -1,6 +1,6 @@
 #pragma once
 // Geometry of the p13c routed-expert W2 kernel (ds41_decode_moe_opt.cuh) by expert width, plus the
-// scratch rules that depend on it. Host-only arithmetic, so tests can check it without a GPU.
+// routing and scratch rules that depend on it. Host-only arithmetic, so tests can check it without a GPU.
 //   512: legacy, 576: world_size 4, 768: world_size 3
 
 #include "ds41_config.h"
@@ -23,6 +23,39 @@ inline constexpr int kOutColsPerCta   = 64;                // two 32-column loop
 
 constexpr bool p13c_width(int inter_rank) noexcept {
     return inter_rank == 512 || inter_rank == 576 || inter_rank == kTp3InterPerRank;
+}
+
+// Widths with LPT and wormhole kernels. 768 has neither: their W2 launchers have no such instance.
+constexpr bool lpt_width(int inter_rank) noexcept {
+    return inter_rank == 512 || inter_rank == kMoeInterPerRank;
+}
+
+// Width 768 runs p13c at every M: no other W2 kernel is built for it, and only p13c lets the pair buffer
+// stay capped (pair_out_rows below). So no routing switch may turn it off.
+constexpr bool p13c_only(int inter_rank, int hidden) noexcept {
+    return inter_rank == kTp3InterPerRank && (hidden & 63) == 0;
+}
+
+// Does this pass run the p13c schedule? `wanted`: the decode-MoE switches are on and the row count is in range.
+constexpr bool p13c_pass(int inter_rank, int hidden, bool wanted) noexcept {
+    return p13c_only(inter_rank, hidden) || (wanted && lpt_width(inter_rank) && (hidden & 63) == 0);
+}
+
+// May LPT take over a p13c pass?
+constexpr bool lpt_pass(int inter_rank, int hidden, bool p13c, bool decode_schedule, bool sp_active) noexcept {
+    return p13c && lpt_width(inter_rank) && decode_schedule && !sp_active && (hidden & 1023) == 0;
+}
+
+// The one launcher that runs the routed W2 of a p13c pass.
+enum class W2Path { P13c, Lpt, Wormhole };
+constexpr W2Path w2_path(bool lpt_pair, bool wormhole) noexcept {
+    return lpt_pair ? W2Path::Lpt : (wormhole ? W2Path::Wormhole : W2Path::P13c);
+}
+constexpr const char* w2_path_name(W2Path p) noexcept {
+    return p == W2Path::Lpt ? "LPT" : (p == W2Path::Wormhole ? "wormhole" : "p13c");
+}
+constexpr bool has_w2_kernel(W2Path p, int inter_rank) noexcept {
+    return p == W2Path::P13c ? p13c_width(inter_rank) : lpt_width(inter_rank);
 }
 
 template <int K_DIM>

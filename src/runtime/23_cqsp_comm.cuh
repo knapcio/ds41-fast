@@ -717,8 +717,9 @@ l2pf_windows::Span Ds41Tp4Runtime::engram_wkv_head_span(const LayerWeights& lw, 
             static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
             m192_on(ds41::m192_fast::kEngramWkv, M));
     if (!sharded || !w.valid() || w.rows != kEngramKvOutDim || w.cols != kEngramFlatDim) return {};
-    const size_t shard = static_cast<size_t>(kEngramKvOutDim / 4) * kEngramFlatDim;
-    return l2pf_windows::span_head({w.weight + static_cast<size_t>(weights_->rank()) * shard, shard},
+    const auto rows = ds41::tp::engram_wkv_range(weights_->rank(), weights_->world_size());
+    return l2pf_windows::span_head({w.weight + static_cast<size_t>(rows.begin()) * kEngramFlatDim,
+                                    static_cast<size_t>(rows.size()) * kEngramFlatDim},
                                    kEngramFlatDim, l2pf_windows::kSpanCapBytes);
 }
 
@@ -742,8 +743,9 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
             d_rows_src, d_unique_src, d_act_fp8_, d_act_scale_, M, kEngramFlatDim, stream_);
     }
     if (use_shard) {
-        const int n_local = kEngramKvOutDim / 4; // 6400 (6400 % 32 == 0!)
-        const int row_off = weights_->rank() * n_local;
+        const auto rows = ds41::tp::engram_wkv_range(weights_->rank(), W);
+        const int n_local = static_cast<int>(rows.size()); // 6400 (6400 % 32 == 0!)
+        const int row_off = static_cast<int>(rows.begin());
         if (d_unique_src != nullptr) {
             if (!check_cuda(launch_linear_fp8_prequant(
                                 d_act_fp8_, d_act_scale_, wkv, d_sharded_ag_tx_, true,
