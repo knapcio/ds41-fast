@@ -2447,7 +2447,10 @@ __global__ __launch_bounds__(Q_BLK * 32, (Q_BLK <= 8 ? 2 : 1)) void lctx_csa2_in
 //               Exact Deterministic FP32 Split-K Merge)
 // ============================================================================
 
-template <bool USE_P_HI_LO = true, int HEADS_PER_CTA = 16, bool WARP_ROWS = false, bool USE_PDL = false>
+// TAIL_WINDOW (24 local heads, ranks 0 and 1 of three nodes): two 16-head CTAs own the windows [0,16) and
+// [8,24). The second one stores its upper eight heads only, so no two CTAs write the same bytes.
+template <bool USE_P_HI_LO = true, int HEADS_PER_CTA = 16, bool WARP_ROWS = false, bool USE_PDL = false,
+          bool TAIL_WINDOW = false>
 __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_kernel(
     const __nv_bfloat16* __restrict__ Q_local,           // [M, H_local, 512]
     const __nv_bfloat16* __restrict__ kv_win_cur,        // [M, 512]
@@ -2477,10 +2480,12 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
 ) {
     static_assert(HEADS_PER_CTA == 16 || HEADS_PER_CTA == 8 || HEADS_PER_CTA == 4,
                   "HEADS_PER_CTA must be 16, 8, or 4");
+    static_assert(!TAIL_WINDOW || HEADS_PER_CTA == 16, "TAIL_WINDOW needs 16-head CTAs");
     constexpr bool kTwoRows = (HEADS_PER_CTA == 16);
 
     const int split_id = static_cast<int>(blockIdx.x);
-    const int h_tile   = static_cast<int>(blockIdx.y) * HEADS_PER_CTA;
+    const int h_tile   = TAIL_WINDOW ? min(static_cast<int>(blockIdx.y) * HEADS_PER_CTA, H_local - HEADS_PER_CTA)
+                                     : static_cast<int>(blockIdx.y) * HEADS_PER_CTA;
     const int m        = static_cast<int>(blockIdx.z);
     if (m >= M || h_tile >= H_local || split_id >= num_splits) {
         lctx_pdl_launch_dependents<USE_PDL>();
@@ -2494,6 +2499,7 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
     const int g    = lane >> 2;
     const int t    = lane & 3;
     const bool g_valid = (HEADS_PER_CTA >= 8) || (g < HEADS_PER_CTA);
+    const bool store_r0 = !TAIL_WINDOW || blockIdx.y == 0; // heads 8..15 belong to the first CTA
 
     // Preload immutable step metadata before pdl_wait(); trigger dependents early
     // (transitively safe because both this kernel and downstream kernels pdl_wait()).
@@ -2515,7 +2521,7 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
     const int kv_end   = min(total_kv, kv_start + kv_per_split);
 
     if (kv_start >= kv_end && num_splits > 1) {
-        if (tid < HEADS_PER_CTA) {
+        if (tid < HEADS_PER_CTA && (store_r0 || tid >= 8)) {
             const size_t ml_idx = ((static_cast<size_t>(m) * H_local + h_tile + tid) * num_splits + split_id) * 2;
             if (split_id == 0) {
                 split_ml[ml_idx + 0] = lctx_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + tid);
@@ -2975,8 +2981,10 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
         if (g_valid) {
             if (wid == 0 && t == 0) {
                 const size_t ml0 = ((h_base + g) * num_splits + split_id) * 2;
-                split_ml[ml0 + 0] = (row_m0 == -CUDART_INF_F) ? -CUDART_INF_F : (row_m0 * kLn2);
-                split_ml[ml0 + 1] = sum_l0;
+                if (store_r0) {
+                    split_ml[ml0 + 0] = (row_m0 == -CUDART_INF_F) ? -CUDART_INF_F : (row_m0 * kLn2);
+                    split_ml[ml0 + 1] = sum_l0;
+                }
                 if constexpr (kTwoRows) {
                     const size_t ml1 = ((h_base + g + 8) * num_splits + split_id) * 2;
                     split_ml[ml1 + 0] = (row_m1 == -CUDART_INF_F) ? -CUDART_INF_F : (row_m1 * kLn2);
@@ -2991,7 +2999,7 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 const int c0 = j * 8 + t * 2;
-                *reinterpret_cast<float2*>(so_r0 + c0) = make_float2(o0[j], o1[j]);
+                if (store_r0) *reinterpret_cast<float2*>(so_r0 + c0) = make_float2(o0[j], o1[j]);
                 if constexpr (kTwoRows) {
                     *reinterpret_cast<float2*>(so_r1 + c0) = make_float2(o2[j], o3[j]);
                 }
@@ -3046,7 +3054,7 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int c0 = (bh * 4 + k) * 8 + t * 2;
-                *reinterpret_cast<__nv_bfloat162*>(o_r0 + c0) = bf0[k];
+                if (store_r0) *reinterpret_cast<__nv_bfloat162*>(o_r0 + c0) = bf0[k];
                 if constexpr (kTwoRows) {
                     *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
                 }
@@ -3096,9 +3104,9 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
         constexpr int kOutFp8Vecs = HEADS_PER_CTA * (kHeadDim / 16);
         #pragma unroll
         for (int u = tid; u < kOutFp8Vecs; u += 128) {
-            lctx_st_u4_pol(dst_fp8_u4 + u, src_fp8_u4[u], ef);
+            if (store_r0 || u >= 8 * (kHeadDim / 16)) lctx_st_u4_pol(dst_fp8_u4 + u, src_fp8_u4[u], ef);
         }
-        if (tid < HEADS_PER_CTA) {
+        if (tid < HEADS_PER_CTA && (store_r0 || tid >= 8)) {
             lctx_st_u4_pol(reinterpret_cast<uint4*>(O_sc_out + h_base * (kHeadDim >> 5)) + tid,
                            reinterpret_cast<const uint4*>(smOut_sc)[tid], ef);
         }
@@ -3834,6 +3842,10 @@ inline void init_longctx_kernel_attributes() {
     (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false, 16, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
     (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,  16, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
     (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false, 16, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,  16, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false, 16, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,  16, false, true,  true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false, 16, false, true,  true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
     (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<true,   8, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
     (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  8, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
     (void)cudaFuncSetAttribute(lctx_csa2_flash_decode_cqsp_splitk_kernel<false,  8, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 41856);
@@ -4130,23 +4142,26 @@ inline void launch_flash_decode_cqsp_splitk(
         heads_per_cta = ds41::p17g::select_decode_attn_heads_per_cta(
             M, H_local, num_splits, ratio, max_pos, ds41::p17g::parse_head_split_env());
     }
-    if ((H_local % heads_per_cta) != 0) heads_per_cta = ((H_local & 15) == 0) ? 16 : 8;
+    // 24 heads take 16-head CTAs as the windows [0,16) and [8,24).
+    const bool tail_window = heads_per_cta == 16 && ds41::p17g::decode_attn_tail_window(H_local);
+    if (!tail_window && (H_local % heads_per_cta) != 0) heads_per_cta = ((H_local & 15) == 0) ? 16 : 8;
 
     const bool use_pdl = enable_pdl && (M > 0 && M <= kLctxPdlMaxM);
 
-    auto launch = [&](auto h_tag, auto warp_rows, auto pdl_tag) {
+    auto launch = [&](auto h_tag, auto warp_rows, auto pdl_tag, auto tail_tag) {
         constexpr int HPC = decltype(h_tag)::value;
         constexpr bool WR = decltype(warp_rows)::value;
         constexpr bool PDL = decltype(pdl_tag)::value;
+        constexpr bool TW = decltype(tail_tag)::value;
         constexpr size_t kSmem = ds41::p17g::decode_attn_smem_bytes(HPC);
-        auto kernel = lctx_csa2_flash_decode_cqsp_splitk_kernel<USE_P_HI_LO, HPC, WR, PDL>;
+        auto kernel = lctx_csa2_flash_decode_cqsp_splitk_kernel<USE_P_HI_LO, HPC, WR, PDL, TW>;
         if constexpr (kSmem > 49152u) {
             static const bool smem_ok = (cudaFuncSetAttribute(
                 kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)), true);
             (void)smem_ok;
         }
         lctx_launch_pdl_kernel<PDL>(
-            dim3(num_splits, H_local / HPC, M), dim3(128), kSmem, stream, kernel,
+            dim3(num_splits, TW ? 2 : H_local / HPC, M), dim3(128), kSmem, stream, kernel,
             Q_local, kv_win_cur, win_ring, batch_win_prev,
             comp_kv_fp4_pool, comp_kv_pool, page_tables, comp_topk, comp_topk_n, comp_topk_phys_rows,
             slot_ids, positions, attn_sink, sink_dtype, freqs32,
@@ -4157,8 +4172,14 @@ inline void launch_flash_decode_cqsp_splitk(
 
     auto dispatch = [&](auto h_tag) {
         auto run_wr = [&](auto wr_tag) {
-            if (use_pdl) launch(h_tag, wr_tag, std::true_type{});
-            else         launch(h_tag, wr_tag, std::false_type{});
+            auto run_tail = [&](auto tail_tag) {
+                if (use_pdl) launch(h_tag, wr_tag, std::true_type{}, tail_tag);
+                else         launch(h_tag, wr_tag, std::false_type{}, tail_tag);
+            };
+            if constexpr (decltype(h_tag)::value == 16) {
+                if (tail_window) { run_tail(std::true_type{}); return; }
+            }
+            run_tail(std::false_type{});
         };
         if constexpr (!USE_P_HI_LO && decltype(h_tag)::value <= 8) {
             if (M >= 4 && M <= 8 && ratio > 0 && comp_kv_fp4_pool != nullptr) {

@@ -2262,7 +2262,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             for (int i = 0; i < ds41::tp::num_head16_windows(H_local); ++i) {
                 const auto hw = ds41::tp::head16_window(H_local, i);
                 const size_t d0 = static_cast<size_t>(hw.first) * kHeadDim;
-                rt_csa2_swa_flash_attn_cqsp_v2_kernel<<<dim3(hw.tiles, M_q), 128, 50176, stream_>>>(
+                auto kernel = hw.heads == 16 ? rt_csa2_swa_flash_attn_cqsp_v2_kernel<16> : rt_csa2_swa_flash_attn_cqsp_v2_kernel<8>;
+                kernel<<<dim3(hw.tiles, M_q), 128, 50176, stream_>>>(
                     d_q_local_ + d0, d_kv_win_cur_, kv_pool_.d_win_ring(), d_win_prev_q,
                     kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_page_tables(),
                     d_topk_q, d_topk_n_q,

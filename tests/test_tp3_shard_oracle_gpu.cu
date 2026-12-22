@@ -250,13 +250,15 @@ void launch_attention(int route, const Kv& kv, const void* sink, uint32_t sink_d
             kv.freqs, nullptr, b.act, b.act_sc, b.split_o, b.split_ml, scale, m, heads, head_base, 0, 1, KvSource, ratio, LayerPages,
             kv.max_pos >= 16384 ? 16384 : 64, ratio > 0 ? 3 : 1, S);
     } else if (route == 1) {
-        GPU(cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176));
+        GPU(cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176));
+        GPU(cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176));
         for (int i = 0; i < tp::num_head16_windows(heads); ++i) {
             const auto hw = tp::head16_window(heads, i);
             const size_t d0 = size_t(hw.first) * D;
-            rt_csa2_swa_flash_attn_cqsp_v2_kernel<<<dim3(hw.tiles, m), 128, 50176, S>>>(
+            auto kernel = hw.heads == 16 ? rt_csa2_swa_flash_attn_cqsp_v2_kernel<16> : rt_csa2_swa_flash_attn_cqsp_v2_kernel<8>;
+            kernel<<<dim3(hw.tiles, m), 128, 50176, S>>>(
                 b.q + d0, kv.cur, kv.ring, kv.win_prev, kv.pool, kv.pages, kv.topk, kv.topk_n, kv.slot, kv.pos, sink, sink_dt, kv.freqs,
-                nullptr, b.act + d0, b.act_sc + d0 / 32, scale, m, heads, head_base + hw.first, 0, 1, KvSource, ratio, LayerPages);
+                nullptr, b.act + d0, b.act_sc + d0 / 32, scale, m, heads, head_base + hw.first, 0, 1, KvSource, ratio, LayerPages, -1, nullptr);
         }
     } else {
         GPU(prefill_p15k::launch_p15k_csa2_flash_attn_opt(

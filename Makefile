@@ -1736,6 +1736,14 @@ $(BUILD)/test_p41f_attn_router_gpu: tests/test_p41f_attn_router_gpu.cu $(LIB_CUD
 
 test-p41f-gpu: $(BUILD)/test_p41f_attn_router_gpu
 	./$<
+
+# Decode attention kernels against each other, 16 heads (four ranks) and 24 (ranks 0 and 1 of three).
+.PHONY: test-p17g-attn-swa-gpu
+$(BUILD)/test_p17g_attn_swa_gpu: tests/test_p17g_attn_swa_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -o $@
+
+test-p17g-attn-swa-gpu: $(BUILD)/test_p17g_attn_swa_gpu
+	./$<
 .PHONY: test-p41c-gpu
 $(BUILD)/test_p41c_gpu_pipeline_gpu: tests/test_p41c_gpu_pipeline_gpu.cu $(P41C_HEADERS) $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@

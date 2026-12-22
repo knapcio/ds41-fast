@@ -142,20 +142,22 @@ DS41_TP_HD constexpr AttnShard attn_shard(int rank, int world) noexcept {
 DS41_TP_HD constexpr AttnShard max_attn_shard(int world) noexcept { return attn_shard(0, world); }
 
 // Kernels that own 16 heads per CTA tile 16, 32 or 64 local heads exactly. 24 heads take two
-// launches, [0, 16) and [8, 24): heads 8..15 are computed twice with identical results, and no
-// CTA reads or writes past the last head.
+// launches, a 16-head tile [0, 16) and an 8-head tail tile [16, 24): every head is computed once,
+// and no CTA reads or writes past the last head.
 struct HeadWindow {
     int first = 0;
-    int tiles = 0; // 16-head CTAs per row
+    int tiles = 0; // CTAs per row
+    int heads = 0; // heads per CTA: 16, or 8 for the tail tile
 };
 DS41_TP_HD constexpr int num_head16_windows(int heads) noexcept {
-    return heads < 16 ? 0 : ((heads & 15) == 0 ? 1 : 2);
+    return heads < 16 || (heads & 7) != 0 ? 0 : ((heads & 15) == 0 ? 1 : 2);
 }
 DS41_TP_HD constexpr HeadWindow head16_window(int heads, int i) noexcept {
     HeadWindow w{};
     if (i < 0 || i >= num_head16_windows(heads)) return w;
-    w.first = i == 0 ? 0 : heads - 16;
+    w.first = i == 0 ? 0 : heads & ~15;
     w.tiles = i == 0 ? heads / 16 : 1;
+    w.heads = i == 0 ? 16 : heads & 15;
     return w;
 }
 

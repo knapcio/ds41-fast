@@ -1015,6 +1015,10 @@ __device__ __forceinline__ uint16_t p15k_f2_to_e4m3x2(float a, float b) {
 
 inline constexpr size_t kP15kFlashOptSmemBytes = 50176u; // 49 KiB -> TRUE 2 CTAs/SM (0 static SMEM!)
 
+// HEADS_PER_CTA = 8: the tail tile of 24 local heads (tp::head16_window). It loads and stores eight heads only.
+// mma.m16n8k16 has 16 rows either way, so the instructions stay the same: rows 8..15 of Q hold leftover shared
+// memory, which reaches rows 8..15 of the products only, and those are not stored.
+template <int HEADS_PER_CTA = 16>
 __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
     const __nv_bfloat16* __restrict__ Q_local,
     const __nv_bfloat16* __restrict__ kv_win_cur,
@@ -1038,8 +1042,9 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
     int inline_win_p0 = -1,
     const int32_t* comp_topk_phys = nullptr
 ) {
+    static_assert(HEADS_PER_CTA == 16 || HEADS_PER_CTA == 8, "a full tile or the tail tile");
     const int m = static_cast<int>(blockIdx.y);
-    const int h_tile = static_cast<int>(blockIdx.x) * 16;
+    const int h_tile = static_cast<int>(blockIdx.x) * HEADS_PER_CTA;
     if (m >= M || h_tile >= H_local) return;
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -1066,7 +1071,7 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
     const uint4* q_src = reinterpret_cast<const uint4*>(
         Q_local + (static_cast<size_t>(m) * H_local + h_tile) * ds41::kHeadDim);
     #pragma unroll
-    for (int u = tid; u < 1024; u += 128) {
+    for (int u = tid; u < HEADS_PER_CTA * 64; u += 128) {
         const int r = u >> 6;
         const int c = u & 63;
         const int half = c >> 5;
@@ -1399,7 +1404,7 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
             for (int k = 0; k < 4; ++k) {
                 const int c0 = (bh * 4 + k) * 8 + t * 2;
                 *reinterpret_cast<__nv_bfloat162*>(o_r0 + c0) = bf0[k];
-                *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
+                if constexpr (HEADS_PER_CTA == 16) *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
             }
         }
         if (O_fp8_out != nullptr && O_sc_out != nullptr) {
@@ -1430,10 +1435,10 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
         uint4* dst_fp8_u4 = reinterpret_cast<uint4*>(O_fp8_out + h_base * ds41::kHeadDim);
         const uint4* src_fp8_u4 = reinterpret_cast<const uint4*>(smOut_fp8);
         #pragma unroll
-        for (int u = tid; u < 512; u += 128) {
+        for (int u = tid; u < HEADS_PER_CTA * (ds41::kHeadDim / 16); u += 128) {
             pa_st_u4_pol(dst_fp8_u4 + u, src_fp8_u4[u], ef);
         }
-        if (tid < 16) {
+        if (tid < HEADS_PER_CTA) {
             pa_st_u4_pol(reinterpret_cast<uint4*>(O_sc_out + h_base * 16) + tid,
                          reinterpret_cast<const uint4*>(smOut_sc)[tid], ef);
         }
@@ -1441,8 +1446,13 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
 }
 
 inline cudaError_t init_p15k_kernel_attributes() {
+    const cudaError_t err = cudaFuncSetAttribute(
+        rt_p15k_csa2_flash_attn_opt_kernel<16>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kP15kFlashOptSmemBytes));
+    if (err != cudaSuccess) return err;
     return cudaFuncSetAttribute(
-        rt_p15k_csa2_flash_attn_opt_kernel,
+        rt_p15k_csa2_flash_attn_opt_kernel<8>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kP15kFlashOptSmemBytes));
 }
@@ -1477,12 +1487,13 @@ inline cudaError_t launch_p15k_csa2_flash_attn_opt(
         if (err != cudaSuccess) return err;
         s_attr_set = true;
     }
-    const int windows = ds41::tp::num_head16_windows(H_local); // 1, or 2 for 24 local heads
+    const int windows = ds41::tp::num_head16_windows(H_local); // 1, or 2 for 24 local heads: 16 + 8
     if (windows == 0) return cudaErrorInvalidValue;
     for (int i = 0; i < windows; ++i) {
         const ds41::tp::HeadWindow w = ds41::tp::head16_window(H_local, i);
         const size_t d0 = static_cast<size_t>(w.first) * ds41::kHeadDim;
-        rt_p15k_csa2_flash_attn_opt_kernel<<<dim3(w.tiles, M), 128, kP15kFlashOptSmemBytes, stream>>>(
+        auto kernel = w.heads == 16 ? rt_p15k_csa2_flash_attn_opt_kernel<16> : rt_p15k_csa2_flash_attn_opt_kernel<8>;
+        kernel<<<dim3(w.tiles, M), 128, kP15kFlashOptSmemBytes, stream>>>(
             Q_local + d0, kv_win_cur, win_ring, batch_win_prev,
             comp_kv_fp4_pool, page_tables, comp_topk, comp_topk_n,
             slot_ids, positions, attn_sink, sink_dtype, freqs32,

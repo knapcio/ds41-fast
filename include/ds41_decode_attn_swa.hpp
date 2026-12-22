@@ -66,11 +66,16 @@ inline HeadSplitMode parse_head_split_env() noexcept {
     return parse_head_split_mode_str(std::getenv("DS41_DECODE_ATTN_HEAD_SPLIT"));
 }
 
+// 24 local heads (ranks 0 and 1 of three nodes) as two 16-head CTAs per split: [0,16) and [8,24), the
+// second one storing its upper eight heads only. KV loads per row: 2x of one 16-head CTA, against 3x
+// with 8-head CTAs, which cost about as much each.
+inline constexpr bool decode_attn_tail_window(int H_local) noexcept { return H_local == 24; }
+
 // Returns HEADS_PER_CTA in {4, 8, 16}.
 // `H_local` must be a multiple of 8 for split-K CQSP decode attention.
 // Guaranteed:
 //   - M > 12 -> always 16 (unless explicitly forced via Force8 / Force4, or H_local == 24)
-//   - Always divides H_local evenly (H_local % ret == 0)
+//   - Always divides H_local evenly (H_local % ret == 0), except 16 for 24 heads (decode_attn_tail_window)
 //   - Only changes head ownership, never the number of softmax partials.
 inline constexpr int select_decode_attn_heads_per_cta(
     int M,
@@ -82,11 +87,16 @@ inline constexpr int select_decode_attn_heads_per_cta(
 ) noexcept {
     if (H_local <= 0 || (H_local & 7) != 0) return 16;
     if ((H_local & 15) != 0) {
-        // 24 heads (ranks 0 and 1 at world_size 3): 16-head CTAs do not tile them. Use 6x4 while
-        // it fits one wave (96 CTAs) at low M, else 3x8. Not calibrated on hardware yet.
+        // 24 heads: 16-head CTAs (tail window) from 8 rows, once they fill the 48 SMs (8 rows at three
+        // splits). Below that more, smaller CTAs: 6x4 while it fits one wave (96 CTAs) at low M, else 3x8.
+        // Not calibrated on hardware yet; DS41_DECODE_ATTN_HEAD_SPLIT=8 keeps the 8-head CTAs.
+        const bool tail = decode_attn_tail_window(H_local);
+        const int64_t row_splits = int64_t(num_splits > 0 ? num_splits : 1) * M;
         if (mode == HeadSplitMode::Force4) return 4;
-        const int64_t ctas4 = int64_t(num_splits > 0 ? num_splits : 1) * (H_local / 4) * M;
-        return (mode == HeadSplitMode::Auto && M >= 1 && M <= 4 && ctas4 <= 96) ? 4 : 8;
+        if (mode == HeadSplitMode::Force16) return tail ? 16 : 8;
+        if (mode == HeadSplitMode::Force8) return 8;
+        if (M >= 1 && M <= 4 && row_splits * (H_local / 4) <= 96) return 4;
+        return (tail && M >= 8 && row_splits * 2 >= 48) ? 16 : 8;
     }
     if (mode == HeadSplitMode::Force16) return 16;
     if (mode == HeadSplitMode::Force8)  return 8;

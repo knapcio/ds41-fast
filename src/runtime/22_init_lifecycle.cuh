@@ -1601,7 +1601,8 @@ bool Ds41Tp4Runtime::init(
     }
 
     // Opt-in extended dynamic SMEM for CQSP-v2 (49 KiB -> 2 CTAs/SM!), Indexer Q4/Q1 (2 CTAs/SM!), A4 W1+W3, C4 W2
-    (void)cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
     (void)cudaFuncSetAttribute(ds41::prefill_attn_opt::rt_prefill_csa2_flash_attn_opt_kernel,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                static_cast<int>(ds41::prefill_attn_opt::kPrefillFlashOptSmemBytes));
