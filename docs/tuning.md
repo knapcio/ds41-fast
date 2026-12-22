@@ -304,7 +304,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILED_BUDGET` | `1` | Default-on under `DS41_CONC_UNIFY=1` (`0` restores PB-B18 / MoE-TETRIS): verify budget from a frozen cost table at `2..DS41_PROFILED_BUDGET_MAX_C` concurrent requests (`64` default; `16` when `DS41_CONC_UNIFY=0`). |
 | `DS41_PROFILED_BUDGET_MAX_C` | `64` | Largest concurrency `C` handled by `DS41_PROFILED_BUDGET` (`2..64`; `64` default under `DS41_CONC_UNIFY=1`, `16` when `DS41_CONC_UNIFY=0`). |
 | `DS41_PROFILED_BUDGET_MAX_M` | `192` | Largest verify batch the profiled budget may choose (`2..192` default under `DS41_CONC_UNIFY=1`; `2..64` when `DS41_CONC_UNIFY=0`, independent of `DS41_CERT_INT8_MAX_M`). |
-| `DS41_PROFILED_BUDGET_TABLE` | unset | Replaces cost-table rows: `C:ms,...;C:...` with `C` in `2,4,8,16` and nine values for `M = 1,8,9,16,17,24,32,48,64`. |
+| `DS41_PROFILED_BUDGET_TABLE` | unset | Replaces cost-table entries: `C:ms,...;C:...;tail:ms` with `C` in `2,4,8,16` and nine values for `M = 1,8,9,16,17,24,32,48,64`. `tail` is the cost in ms of each verify row above `M=64`, at every `C` (built-in `0.5`, an estimate). Entries that are not listed keep their built-in values, so `tail:0.7` alone is valid. A malformed string is rejected as a whole and logged. |
 | `DS41_PROFILED_BUDGET_SWEEP` | `0` | Calibration only: cycles the verify batch size and logs each step time on rank 0. |
 | `DS41_B18_LEAD_CUTOFF` | `0` | Drafting stops for a request more than this many tokens ahead of a peer with a similar `max_tokens`. `0` = no limit (default since v0.7.9; was `16`). |
 | `DS41_B18_STRAGGLER_FLOOR` | `1` | Smallest draft priority of a request ahead of its peers. `1` = equal priority (default since v0.7.9; was `0.02`). |

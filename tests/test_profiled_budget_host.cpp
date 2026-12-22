@@ -1,5 +1,6 @@
 #include "ds41_profiled_budget.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -143,6 +144,84 @@ void test_cost_table() {
     }
 }
 
+// Reference above M=64: survivals never rise within a request, so the best Q rows are the B roots and
+// the Q - B largest survivals of the whole batch.
+double best_rate_wide(const Surv& s, const pb::CostTable& cost, int cap) {
+    int drafting = 0;
+    std::vector<float> all;
+    for (const auto& r : s) {
+        drafting += !r.empty();
+        all.insert(all.end(), r.begin(), r.end());
+    }
+    std::sort(all.rbegin(), all.rend());
+    const int B = static_cast<int>(s.size());
+    double expected = B, best = expected / cost.step_ms(B, B, drafting, 0.0f);
+    for (int rows = B + 1; rows <= std::min(cap, B + static_cast<int>(all.size())); ++rows) {
+        expected += all[static_cast<size_t>(rows - B - 1)];
+        if (pb::feasible_rows_ext(rows, cap)) best = std::max(best, expected / cost.step_ms(rows, B, drafting, 0.0f));
+    }
+    return best;
+}
+
+void test_tail_slope() {
+    const pb::CostTable cost;
+    REQUIRE(cost.tail_ms_per_row == 0.5f);
+    for (int c : {2, 4, 8, 16, 32, 48, 64}) {
+        // The tail starts at the last knot, costs the same per row at every concurrency and stops at 192.
+        for (int m : {65, 80, 96, 128, 160, 192}) {
+            const float want = cost.forward_ms(64, c) + 0.5f * static_cast<float>(m - 64);
+            REQUIRE(std::fabs(cost.forward_ms(m, c) - want) < 1e-3f);
+        }
+        REQUIRE(cost.forward_ms(193, c) == cost.forward_ms(192, c));
+    }
+    // 277 ms with the M=48..64 slope: at most 693 tok/s, below the measured 1,063 tok/s.
+    REQUIRE(std::fabs(cost.forward_ms(192, 64) - 183.6f) < 1e-2f);
+
+    // "tail" alone, before and after an anchor, and absent.
+    pb::CostTable t;
+    REQUIRE(t.parse("tail:1.23125") && t.tail_ms_per_row == 1.23125f && t.ms == cost.ms);
+    REQUIRE(std::fabs(t.forward_ms(192, 16) - 277.2f) < 1e-2f);
+    REQUIRE(!t.equals(cost) && t.digest() != cost.digest());
+    REQUIRE(t.parse("tail:0.5") && t.equals(cost) && t.digest() == cost.digest());
+    REQUIRE(t.parse("tail:0.7;16:40,50,52,60,64,70,80,95,110"));
+    REQUIRE(t.tail_ms_per_row == 0.7f && t.forward_ms(64, 16) == 110.0f);
+    REQUIRE(t.parse("16:21.9,37.5,41.9,57.5,61.9,72.3,82.9,111.6,119.6;tail:0.6"));
+    REQUIRE(t.tail_ms_per_row == 0.6f && t.forward_ms(48, 16) == 111.6f);
+    pb::CostTable kept;
+    REQUIRE(kept.parse("16:40,50,52,60,64,70,80,95,110") && kept.tail_ms_per_row == 0.5f);
+    const pb::CostTable before = t;
+    for (const char* bad : {"tail:", "tail:0", "tail:-0.5", "tail:nan", "tail:inf", "tail:0.5,0.6", "tail:0.5x",
+                            "tail", "tai:0.5", "tail:0.9;8:1,2", "8:1,2,3,4,5,6,7,8,9;tail:x"}) {
+        REQUIRE(!t.parse(bad));
+        REQUIRE(t.equals(before));
+    }
+}
+
+void test_wide_batches() {
+    pb::CostTable steep;
+    REQUIRE(steep.parse("tail:1.23125"));
+    const pb::CostTable cost;
+    std::mt19937_64 rng(64);
+    int wider = 0;
+    for (int it = 0; it < 300; ++it) {
+        const int B = std::array<int, 3>{32, 48, 64}[static_cast<size_t>(it % 3)];
+        const int cap = std::array<int, 4>{96, 128, 160, 192}[static_cast<size_t>(it % 4)];
+        const Surv s = random_batch(rng, B, 7);
+        const auto p = pb::plan(s, 7, cap, 0.0f, rng(), cost);
+        REQUIRE(p.rows == B + std::accumulate(p.drafts.begin(), p.drafts.end(), 0));
+        REQUIRE(p.rows <= cap && (p.rows == B || pb::feasible_rows_ext(p.rows, cap)));
+        REQUIRE(double(p.expected) / p.step_ms >= best_rate_wide(s, cost, cap) * (1.0 - 1e-5));
+        // A cheaper tail never shrinks the batch.
+        const auto q = pb::plan(s, 7, cap, 0.0f, 0, steep);
+        REQUIRE(p.rows >= q.rows);
+        wider += p.rows > q.rows;
+    }
+    REQUIRE(wider > 0);
+    // Prose-like drafts at C=48: the M=48..64 slope refused rows that pay at 0.5 ms.
+    const Surv prose(48, std::vector<float>{0.72f, 0.50f, 0.34f});
+    REQUIRE(pb::plan(prose, 3, 192, 0.0f, 0, cost).rows > pb::plan(prose, 3, 192, 0.0f, 0, steep).rows);
+}
+
 void test_accept_probability() {
     for (float t : {0.0f, 0.7f, 1.0f})
         for (int d : {0, 3}) {
@@ -188,7 +267,19 @@ void test_env() {
     setenv("DS41_PROFILED_BUDGET_TABLE", "8:1,2", 1);
     c = pb::Config::from_env();
     REQUIRE(!c.enabled && !c.applies(8) && c.max_rows == 64 && c.table_rejected);
-    unsetenv("DS41_CONC_UNIFY");
+    for (const char* k : {"DS41_CONC_UNIFY", "DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_M"}) unsetenv(k);
+
+    // The built-in table keeps digest 0; an override of the tail alone changes it.
+    setenv("DS41_PROFILED_BUDGET_TABLE", "tail:0.5", 1);
+    c = pb::Config::from_env();
+    REQUIRE(!c.table_rejected && c.table_digest() == 0u);
+    setenv("DS41_PROFILED_BUDGET_TABLE", "tail:0.8", 1);
+    c = pb::Config::from_env();
+    REQUIRE(!c.table_rejected && c.cost.tail_ms_per_row == 0.8f && c.table_digest() != 0u);
+    setenv("DS41_PROFILED_BUDGET_TABLE", "tail:0", 1);
+    c = pb::Config::from_env();
+    REQUIRE(c.table_rejected && c.table_digest() == 0u);
+    unsetenv("DS41_PROFILED_BUDGET_TABLE");
 }
 
 } // namespace
@@ -199,6 +290,8 @@ int main() {
     test_edges();
     test_step_at_17_rows();
     test_cost_table();
+    test_tail_slope();
+    test_wide_batches();
     test_accept_probability();
     test_sweep_covers_sizes();
     test_env();

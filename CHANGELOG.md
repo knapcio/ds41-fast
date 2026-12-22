@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Performance & Defaults
+
+- **Verify rows above `M=64` are priced at `0.5 ms` (was `1.09–1.23 ms`):** the cost table of `DS41_PROFILED_BUDGET` extended its last measured slope to 192 rows. That put the `M=192` forward at 277 ms, at most 693 tok/s, while v0.12.0 measured 1,063 tok/s at `C=64`, so the planner refused drafts that pay off at `C=32..64`. The slope is now its own parameter. `0.5 ms` is an estimate from traced steps (`0.4–0.8 ms`), not a sweep, and the effect on tok/s is not measured yet. `DS41_PROFILED_BUDGET_TABLE` accepts it as `tail:ms`; `tail:1.23` is close to the old behaviour. Outputs do not change.
+
 ## v0.12.0 — 2026-12-22
 
 High-concurrency speculation scaling (`M = 192`, `1,063 tok/s` code / `730 tok/s` prose at `C=64` with `54/54` `BINV=1` Solo==Batch parity), unified `BINV=1` prefill kernel class across `M <= 2048` (cutting `C=4` TTFT from `0.40 s → 0.33 s` and restoring `C=8` to `288 tok/s` with `0-ULP` parity), live-donor in-flight prefix sharing (`3.0×` faster simultaneous shared bursts), shortest-remaining-first prefill scheduling (`-40%` median `100K` cold TTFT), cached turns from `1,025` new tokens, `max_tokens` cap raised from `32K` to `128K`, and opt-in `0-ULP` micro-continuations.
