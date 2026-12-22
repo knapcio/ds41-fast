@@ -28,6 +28,9 @@
 ### Opt-in (default `0`)
 
 - **Eight-query prefill indexer (`DS41_PREFILL_INDEXER_Q8`, new, default `0`):** with `1`, the CSA2 indexer of layers 2, 8 and 14 scores 8 queries per block against 2 key pages while the next 2 are in flight (was 4 queries, 1 page), in both the exhaustive and the page-pruned kernel. Page certificates are kept between prefill chunks, one slot at a time, and only pages with new keys are certified; reset, rollback, prefix sharing and NVMe restore invalidate them. Launches below 384 rows and layer 20 keep their current kernels. The top-512 indices are the same as with `0`, so ranks may differ. Not yet measured on GB10: `make test-prefill-indexer-q8-gpu` compares every index with the Q4 kernels at 32K to 256K and checks for a `1.40x` speedup on synthetic keys.
+- **Draft depth from recent acceptance at 8 to 16 streams (`DS41_DSPARK_C8_ADAPT_BLK`, new):** each step drafts a block of 3, 5 or 7 tokens instead of the fixed 3, chosen from what the running requests recently accepted. History copies are no longer cut to 3 tokens from 8 streams up. Simulated on recorded acceptance and the built-in cost table, against the fixed block 3: code `+17%`, thinking `+3%`, prose `0%` at `C=8`; code `+7%`, thinking `+1%`, prose `0%` at `C=16`. Not measured on hardware yet.
+- **7-token drafts at 2 to 7 streams (`DS41_DSPARK_C2_ADAPT_K7`, new):** a request that keeps accepting whole blocks drafts 7 tokens. Simulated: code `+2%` at `C=2` and `+3%` at `C=4`, prose `0%`. Not measured on hardware yet.
+With both at `0`, decoding and the startup agreement are the same as in v0.12.0.
 
 ## v0.12.0 — 2026-12-22
 

@@ -294,6 +294,16 @@ inline constexpr int resolve_conc_b18_row_cap(int active_slots, bool conc_unify,
     return (b18_rows > kUnifyMidConcRowCap) ? kUnifyMidConcRowCap : b18_rows;
 }
 
+// Draft depth from recent acceptance (ds41_dspark_adapt_blk.hpp). Both default 0; only "1" enables them,
+// with or without DS41_CONC_UNIFY. They act only on steps planned by DS41_PROFILED_BUDGET.
+inline bool env_dspark_c8_adapt_blk() noexcept {
+    return parse_strict_opt_in(std::getenv("DS41_DSPARK_C8_ADAPT_BLK"));
+}
+
+inline bool env_dspark_c2_adapt_k7() noexcept {
+    return parse_strict_opt_in(std::getenv("DS41_DSPARK_C2_ADAPT_K7"));
+}
+
 struct EffectiveConfig {
     bool     conc_unify                   = false;
     int      cert_int8_max_m              = kCertInt8DefaultMaxM;
@@ -306,6 +316,8 @@ struct EffectiveConfig {
     int      profiled_budget_max_m        = kCertInt8DefaultMaxM;
     uint64_t profiled_budget_table_digest = 0ULL;
     bool     dspark_m3_allow_m16          = false;
+    bool     dspark_c8_adapt_blk          = false; // DS41_DSPARK_C8_ADAPT_BLK
+    bool     dspark_c2_adapt_k7           = false; // DS41_DSPARK_C2_ADAPT_K7
 
     static EffectiveConfig from_env() noexcept {
         EffectiveConfig c{};
@@ -321,6 +333,8 @@ struct EffectiveConfig {
         c.profiled_budget_max_c   = resolve_profiled_budget_max_c(c.conc_unify, std::getenv("DS41_PROFILED_BUDGET_MAX_C"));
         c.profiled_budget_max_m   = resolve_profiled_budget_max_m(c.conc_unify, std::getenv("DS41_PROFILED_BUDGET_MAX_M"));
         c.dspark_m3_allow_m16     = resolve_dspark_m3_allow_m16(c.conc_unify, std::getenv("DS41_DSPARK_MOE_M3_MAX_M"));
+        c.dspark_c8_adapt_blk     = env_dspark_c8_adapt_blk();
+        c.dspark_c2_adapt_k7      = env_dspark_c2_adapt_k7();
         return c;
     }
 
@@ -333,7 +347,9 @@ struct EffectiveConfig {
                (profiled_budget_max_c != kDefaultProfiledMaxC) ||
                (profiled_budget_max_m != kCertInt8DefaultMaxM) ||
                (profiled_budget_table_digest != 0ULL) ||
-               dspark_m3_allow_m16;
+               dspark_m3_allow_m16 ||
+               dspark_c8_adapt_blk ||
+               dspark_c2_adapt_k7;
     }
 };
 
@@ -364,6 +380,9 @@ inline constexpr uint64_t startup_tag(const EffectiveConfig& c) noexcept {
         static_cast<uint64_t>(static_cast<uint32_t>(c.profiled_budget_max_m)));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(c.dspark_c16_blk)));
     mix(c.profiled_budget_table_digest);
+    // Mixed only when set, so the digest of every earlier configuration stays the same.
+    const uint64_t adapt = (c.dspark_c8_adapt_blk ? 1ULL : 0ULL) | (c.dspark_c2_adapt_k7 ? 2ULL : 0ULL);
+    if (adapt != 0ULL) mix(0x4144415054ULL << 8 | adapt); // "ADAPT"
     return h ? h : 0x434F4E43554E4931ULL;
 }
 

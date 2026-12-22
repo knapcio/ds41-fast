@@ -141,6 +141,7 @@ struct ActiveReq {
     bool exact_prefix_hit_pending_sample = false;
     uint64_t spec_verify_step = 0; // Pass 8C: monotonic per-request counter for independent verify Philox seeds
     int32_t last_accepted_drafts = 0; // Pass 12J: strictly-causal prior-step accepted count for DS41_DRAFT_DYN
+    ds41::adapt_blk::RunScore run_score{}; // DS41_DSPARK_C8_ADAPT_BLK / DS41_DSPARK_C2_ADAPT_K7
     ds41::CedKvStateMachine kv;
     ds41::SkeletonSamIndex sam;
     ds41::CopyPredictionDrafter copy_drafter;
