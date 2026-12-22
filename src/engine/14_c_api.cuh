@@ -2080,7 +2080,9 @@ static ds41_status_t ds41_engine_submit_internal(
             if (resume_plan.found) park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
         }
         // DS41_L20_CKPT: a prompt that leaves a cached one shortly before its end. From here on the plan
-        // is an ordinary resume: same child slot, donor pin, KV budget, vote and fallback.
+        // is an ordinary resume: same child slot, donor pin, KV budget and vote. If it is given up, the
+        // replay plan it displaced is next.
+        ds41::prefix_resume::ResumeFallbacks resume_fallbacks;
         if (prefix_ok && img_marks.empty() && engine->l20_ckpt_enabled && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
             !(park_match.found && park_match.exact_full_prompt)) {
@@ -2090,6 +2092,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 engine, prompt_tokens, prompt_len, req_salt_id,
                 resume_plan.found ? resume_plan.replay_rows() : (park_match.found ? P - park_match.hit_len : P), &donor);
             if (p.found) {
+                resume_fallbacks.displace({resume_plan, resume_donor, resume_unsafe});
                 resume_plan = p;
                 resume_donor = donor;
                 resume_unsafe = false;
@@ -2101,9 +2104,6 @@ static ds41_status_t ds41_engine_submit_internal(
         // still prefills it makes this request wait: it is admitted with a slot and a full cold KV
         // budget, but resolve_inflight_holds_locked keeps it out of the prefill queue. Either choice
         // first displaces the parked plan and gives it back if it cannot be admitted.
-        const ds41::prefix_resume::Plan parked_resume_plan = resume_plan;
-        const int32_t parked_resume_donor = resume_donor;
-        const bool parked_resume_unsafe = resume_unsafe;
         ds41::prefix_resume::InflightChoice inflight{};
         if (prefix_ok && prefix_inflight_active(engine) && !engine->reqs.empty() && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
@@ -2129,6 +2129,7 @@ static ds41_status_t ds41_engine_submit_internal(
         bool resume_live = inflight.action == ds41::prefix_resume::InflightAction::kAttach;
         bool inflight_hold = inflight.action == ds41::prefix_resume::InflightAction::kHold;
         if (resume_live || inflight_hold) {
+            resume_fallbacks.displace({resume_plan, resume_donor, resume_unsafe});
             resume_plan = resume_live ? inflight.plan : ds41::prefix_resume::Plan{};
             resume_donor = resume_live ? inflight.slot_id : -1;
             resume_unsafe = false;
@@ -2166,22 +2167,17 @@ static ds41_status_t ds41_engine_submit_internal(
         };
         compute_share_plan();
         drop_unsafe_consuming();
-        // Drop the resume and restore the checkpoint match (if its slot is still parked); the
-        // restored match is served by a share when possible, else by a safe consuming adoption.
-        // A live donor or a hold gives way to the parked resume plan it displaced, if there was one.
+        // Drop the resume. A live donor, a hold or a Layer-20 plan gives way to the parked resume plan it
+        // displaced, if that donor is still parked. Otherwise restore the checkpoint match (if its slot is
+        // still parked); it is served by a share when possible, else by a safe consuming adoption.
         auto abandon_resume = [&]() {
-            const bool parked_plan_left = (resume_live || inflight_hold) && parked_resume_plan.found &&
-                                          engine->parked_mgr.is_parked(parked_resume_donor);
             resume_live = false;
             inflight_hold = false;
-            if (parked_plan_left) {
-                resume_plan = parked_resume_plan;
-                resume_donor = parked_resume_donor;
-                resume_unsafe = parked_resume_unsafe;
-                return;
-            }
-            resume_plan = ds41::prefix_resume::Plan{};
-            resume_donor = -1;
+            const auto next = resume_fallbacks.take([&](int32_t s) { return engine->parked_mgr.is_parked(s); });
+            resume_plan = next.plan;
+            resume_donor = next.donor;
+            resume_unsafe = next.unsafe;
+            if (resume_plan.found) return;
             park_match = (park_match_ckpt.found && engine->parked_mgr.is_parked(park_match_ckpt.slot_id))
                 ? park_match_ckpt : ds41::ParkedSlotPrefixManager::MatchResult{};
             compute_share_plan();
@@ -2242,8 +2238,8 @@ static ds41_status_t ds41_engine_submit_internal(
             // A live donor is not in the parked pool, and a hold has none yet: neither may cost the
             // parked slot that abandon_resume() falls back to.
             if (resume_live || inflight_hold) {
-                return parked_resume_plan.found ? parked_resume_donor
-                                                : (park_match_ckpt.found ? park_match_ckpt.slot_id : -1);
+                if (resume_fallbacks.donor() >= 0) return resume_fallbacks.donor();
+                return park_match_ckpt.found ? park_match_ckpt.slot_id : -1;
             }
             if (resume_plan.found) return resume_donor;
             if (park_match.found) return park_match.slot_id;
@@ -2373,7 +2369,8 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             void release() noexcept { slot = -1; }
         } resume_child_guard{engine, -1};
-        if (resume_plan.found) {
+        // Runs again only for the replay plan behind a Layer-20 plan that was voted down.
+        while (resume_plan.found && !resumed_parked) {
             const int32_t child = alloc_slot_locked(engine);
             bool committed = false;
             if (child >= 0) {
@@ -2407,9 +2404,10 @@ static ds41_status_t ds41_engine_submit_internal(
                     resume_plan.prompt_len, resume_plan.lcp, resume_plan.keep_len, resume_plan.replay_start,
                     resume_plan.replay_rows(), resume_plan.first_chunk, resume_live ? 1 : 0);
             } else {
-                // Fallback through the unified state machine (share -> consuming adoption -> cold).
-                // One resume is tried per submit: a voted-down live donor (which is not asked again)
-                // must not bring the displaced parked plan back, only its checkpoint match.
+                // Fallback through the unified state machine (share -> consuming adoption -> cold), after
+                // a Layer-20 plan through the replay it displaced. Otherwise one resume is tried per
+                // submit: a voted-down live donor (which is not asked again) must not bring the displaced
+                // parked plan back, only its checkpoint match.
                 if (resume_live) {
                     const auto donor = engine->reqs.find(inflight.request_id);
                     if (donor != engine->reqs.end() && donor->second.admit_serial == inflight.serial) {
@@ -2417,6 +2415,7 @@ static ds41_status_t ds41_engine_submit_internal(
                     }
                     resume_live = false;
                 }
+                resume_fallbacks.voted_down(resume_plan);
                 abandon_resume();
                 const ds41_status_t bst = ensure_admission_budget();
                 if (bst != DS41_OK) return bst;

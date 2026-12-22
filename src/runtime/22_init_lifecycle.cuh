@@ -2847,7 +2847,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_batch_win_prev_); freep(d_slot_base_pos_);
     freep(d_h4_a_); freep(d_h4_b_);
     freep(d_slice_sum_);
-    l20_resume_ = L20Resume{};
+    l20_resume_ = ds41::l20_ckpt::Resume{};
     l20_cap_ = nullptr;
     l20_store_ = ds41::l20_ckpt::Store{};
     freep(d_l20_ckpt_);

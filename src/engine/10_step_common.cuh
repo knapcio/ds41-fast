@@ -1375,6 +1375,8 @@ inline bool prefix_resume_apply_and_vote_locked(
         [&]() {
             std::fprintf(stderr, "[ds41_engine] rank=%u prefix_resume vote failed (local_ok=%d): rolling back child %d\n",
                          engine->cfg.rank, local_ok ? 1 : 0, child_slot);
+            // On every rank, also on those that voted yes: the stores must stay equal.
+            if (l20_prompt_len > 0) engine->tp4_runtime.rollback_l20_resume();
             return reset_slot_local_fenced_locked(engine, child_slot);
         },
         [&]() noexcept {

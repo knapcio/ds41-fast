@@ -10,9 +10,10 @@
 // streams once layer 20 has written its KV (l20_capture_frontier). The data becomes visible to a resume
 // only after the chunk completed without a fault (l20_publish_capture).
 //
-// Resume has a rank-local part before the admission vote (prepare_l20_resume) and a collective part after
-// it (run_l20_resume): gather the window and the frontier rows, then run layers 20..39 on the frontier
-// rows with forward_tokens. From there the slot is in the state of an ordinary checkpoint at the boundary.
+// Resume has a rank-local part before the admission vote (prepare_l20_resume; rollback_l20_resume if a rank
+// voted no) and a collective part after it (run_l20_resume): gather the window and the frontier rows, then
+// run layers 20..39 on the frontier rows with forward_tokens. From there the slot is in the state of an
+// ordinary checkpoint at the boundary.
 // ============================================================================
 
 bool Ds41Tp4Runtime::init_l20_ckpt(std::string* err_out) {
@@ -139,7 +140,7 @@ void Ds41Tp4Runtime::l20_publish_capture() {
 
 bool Ds41Tp4Runtime::prepare_l20_resume(int slot_id, int donor_slot, int boundary, int prompt_len, std::string* err_out) {
     namespace l20 = ds41::l20_ckpt;
-    l20_resume_ = L20Resume{};
+    l20_resume_ = l20::Resume{};
     auto refuse = [&](const char* why) {
         if (err_out) *err_out = why;
         return false;
@@ -199,8 +200,8 @@ bool Ds41Tp4Runtime::prepare_l20_resume(int slot_id, int donor_slot, int boundar
 
 bool Ds41Tp4Runtime::run_l20_resume(int slot_id, std::string* err_out) {
     namespace l20 = ds41::l20_ckpt;
-    L20Resume rs = std::move(l20_resume_);
-    l20_resume_ = L20Resume{};
+    l20::Resume rs = std::move(l20_resume_);
+    l20_resume_ = l20::Resume{};
     if (rs.slot != slot_id || !rs.window) {
         if (err_out) *err_out = "run_l20_resume without prepare_l20_resume";
         return false;

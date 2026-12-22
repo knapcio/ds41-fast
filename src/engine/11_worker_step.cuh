@@ -493,7 +493,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                         well_formed ? positions[2] : -1,
                         well_formed ? positions[0] : 0,
                         well_formed ? positions[l20 ? 0 : 1] : 0,
-                        &committed, well_formed && l20 ? positions[1] : 0)) {
+                        // Never 0 with the flag: a rejected command must roll back the store here too.
+                        &committed, l20 ? std::max(1, well_formed ? positions[1] : 0) : 0)) {
                     return DS41_ERR_INTERNAL;
                 }
                 return DS41_OK;

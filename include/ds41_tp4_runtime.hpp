@@ -2524,9 +2524,11 @@ public:
     );
     // DS41_L20_CKPT (include/ds41_l20_ckpt.hpp). The slot holds [0, boundary) of the donor's pages
     // (share_prefix_pages). prepare_l20_resume() is rank-local and may fail on one rank: vote, then either
-    // reset the slot everywhere or call run_l20_resume() everywhere. That one uses the ring; like a forward,
-    // its failure is fatal. Afterwards prefill [boundary, prompt_len) as from a checkpoint.
+    // call rollback_l20_resume() and reset the slot everywhere, or call run_l20_resume() everywhere. That one
+    // uses the ring; like a forward, its failure is fatal. Afterwards prefill [boundary, prompt_len) as from a
+    // checkpoint.
     bool prepare_l20_resume(int slot_id, int donor_slot, int boundary, int prompt_len, std::string* err_out = nullptr);
+    void rollback_l20_resume() noexcept { ds41::l20_ckpt::rollback(l20_store_, l20_resume_); }
     bool run_l20_resume(int slot_id, std::string* err_out = nullptr);
     ds41::l20_ckpt::Meta l20_ckpt_meta(int slot_id) const;
     // `child_slot` was given the first hit_len tokens of `donor_slot` by other means.
@@ -3443,11 +3445,6 @@ private:
         }
         ~L20CaptureScope() { rt->l20_cap_ = outer; }
     };
-    struct L20Resume {
-        int slot = -1, boundary = 0, from = 0, prompt_len = 0;
-        ds41::l20_ckpt::PieceRef window;
-        std::vector<ds41::l20_ckpt::Store::Part> rows;
-    };
     bool init_l20_ckpt(std::string* err_out);
     void l20_begin_capture(L20Capture& cap, int slot, const ds41::l20_ckpt::ChunkShape& shape, uint32_t prompt_total_len);
     void l20_tap_window(int layer, const int32_t* slot_ids, const int32_t* positions, int m,
@@ -3457,7 +3454,7 @@ private:
     ds41::l20_ckpt::Store l20_store_;
     uint8_t*       d_l20_ckpt_ = nullptr;
     L20Capture*    l20_cap_ = nullptr;
-    L20Resume      l20_resume_{};
+    ds41::l20_ckpt::Resume l20_resume_{};
     bool           l20_frontier_active_ = false; // one-shot: d_h4_a_ holds the rows on entry to layer 20
     bool           l20_incomplete_logged_ = false;
 

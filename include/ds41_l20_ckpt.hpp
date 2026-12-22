@@ -86,7 +86,8 @@ inline uint64_t budget_from_env() noexcept {
 }
 
 // Startup agreement: ranks with another setting or format refuse to start. 0 when off.
-inline constexpr uint64_t kFormatVersion = 1; // layout, capture rule and resume protocol
+// Version 2: a refused resume empties the store on every rank.
+inline constexpr uint64_t kFormatVersion = 2; // layout, capture rule and resume protocol
 inline constexpr uint64_t startup_tag(bool enabled, int32_t step, uint64_t budget) noexcept {
     return !enabled ? 0ULL
                     : (0x4C3230ULL << 40) | (kFormatVersion << 32) |
@@ -220,7 +221,8 @@ struct Plan {
     int32_t new_rows() const noexcept { return found ? prompt_len - boundary : 0; }
 };
 
-// Latest boundary of `m` that a prompt sharing `lcp` tokens can start from.
+// Latest boundary of `m` that a prompt sharing `lcp` tokens can start from. `chunk` is the engine's prefill
+// chunk, which is also the runtime's max_batch_tokens: step 3 is one forward and cannot have more rows.
 inline Plan plan(const Meta& m, int32_t lcp, int32_t prompt_len, int32_t chunk,
                  const ds41::prefix_resume::Provenance& prov,
                  const ds41::prefix_resume::DispatchThresholds& th) noexcept {
@@ -231,6 +233,7 @@ inline Plan plan(const Meta& m, int32_t lcp, int32_t prompt_len, int32_t chunk,
         if (c <= best.boundary || c < kGranule || c % kGranule != 0 || c > lcp || c >= prompt_len) continue;
         const int32_t from = std::min(c, std::max(0, prompt_len - kTrapRows));
         if (from < c && from < b.frontier_lo) continue;
+        if (c - from > chunk) continue;  // every rank would refuse it; an earlier boundary needs fewer rows
         const auto g = ds41::prefix_resume::checkpoint_gate(0, c, prompt_len, chunk, prov, th, /*micro_cont_enabled=*/true);
         if (!g.allowed()) continue;
         best.found = true;
@@ -289,7 +292,7 @@ public:
     uint64_t used() const noexcept { return used_; }
     // First fit; kNone if there is no gap of that size.
     uint64_t alloc(uint64_t bytes) {
-        const uint64_t n = (bytes + kAlign - 1) / kAlign * kAlign;
+        const uint64_t n = aligned(bytes);
         if (n == 0 || n > capacity_) return kNone;
         uint64_t at = 0;
         for (const auto& [off, len] : blocks_) {
@@ -301,6 +304,18 @@ public:
         used_ += n;
         return at;
     }
+    // Would alloc(bytes) succeed if only the blocks at the offsets `kept` were left?
+    bool fits_beside(uint64_t bytes, const std::vector<uint64_t>& kept) const noexcept {
+        const uint64_t n = aligned(bytes);
+        if (n == 0 || n > capacity_) return false;
+        uint64_t at = 0;
+        for (const auto& [off, len] : blocks_) {
+            if (std::find(kept.begin(), kept.end(), off) == kept.end()) continue;
+            if (off - at >= n) return true;
+            at = off + len;
+        }
+        return capacity_ - at >= n;
+    }
     void free(uint64_t off) noexcept {
         const auto it = blocks_.find(off);
         if (it == blocks_.end()) return;
@@ -309,6 +324,8 @@ public:
     }
 
 private:
+    static constexpr uint64_t aligned(uint64_t bytes) noexcept { return (bytes + kAlign - 1) / kAlign * kAlign; }
+
     uint64_t capacity_ = 0;
     uint64_t used_ = 0;
     std::map<uint64_t, uint64_t> blocks_;  // offset -> length
@@ -406,6 +423,12 @@ public:
             p.window_slots = std::max(p.window_slots, ++n[static_cast<size_t>(o)]);
         }
         for (int32_t r = 0; r < ds41::kWorldSize; ++r) p.max_rows = std::max(p.max_rows, p.rows_on(r));
+        // Evict only if that makes room: the slot's own pieces stay, and a chunk that ran unsplit can need
+        // more than the whole buffer.
+        std::vector<uint64_t> own;
+        for (const Part& q : slots_[static_cast<size_t>(slot)].parts) own.push_back(q.piece->off);
+        for (const Window& w : slots_[static_cast<size_t>(slot)].windows) own.push_back(w.piece->off);
+        if (!arena_->fits_beside(p.bytes(), own)) return nullptr;
         slots_[static_cast<size_t>(slot)].lru = ++tick_; // the prompt's earlier chunks go last
         for (;;) {
             p.off = arena_->alloc(p.bytes());
@@ -438,6 +461,18 @@ public:
     }
     void drop(int32_t slot) {
         if (valid(slot)) slots_[static_cast<size_t>(slot)] = Entry{};
+    }
+    // Forget all checkpoints and their eviction order.
+    void clear() noexcept {
+        for (Entry& e : slots_) e = Entry{};
+        tick_ = 0;
+    }
+    // Slots with checkpoints, the next one to evict first. Equal on all ranks.
+    std::vector<int32_t> eviction_order() const {
+        std::vector<int32_t> s;
+        for (size_t i = 0; i < slots_.size(); ++i) if (slots_[i].used()) s.push_back(static_cast<int32_t>(i));
+        std::sort(s.begin(), s.end(), [&](int32_t a, int32_t b) { return slots_[static_cast<size_t>(a)].lru < slots_[static_cast<size_t>(b)].lru; });
+        return s;
     }
     // `child` took over the first `hit` tokens of `donor`: it gets the donor's checkpoints for them.
     void inherit(int32_t child, uint64_t child_epoch, int32_t donor, uint64_t donor_epoch, int32_t hit) {
@@ -529,5 +564,19 @@ private:
     uint64_t tick_ = 0;
     uint64_t evictions_ = 0;
 };
+
+// A resume between its rank-local part and the collective one. It holds the pieces it is going to read.
+struct Resume {
+    int32_t slot = -1, boundary = 0, from = 0, prompt_len = 0;
+    PieceRef window;
+    std::vector<Store::Part> rows;
+};
+// A rank voted no. The ranks that voted yes hold pieces and have moved the donor in their eviction order, the
+// others have not, and from there on they would evict different checkpoints. Every rank runs this and starts
+// over with an empty store: a refusal is rare, and the next prompts fill it again.
+inline void rollback(Store& store, Resume& resume) noexcept {
+    resume = Resume{};
+    store.clear();
+}
 
 } // namespace ds41::l20_ckpt

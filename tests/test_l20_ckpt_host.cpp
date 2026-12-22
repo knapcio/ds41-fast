@@ -29,9 +29,9 @@ namespace pr = ds41::prefix_resume;
 static constexpr int32_t C = 16384;
 static const pr::DispatchThresholds kTh = pr::with_class_min({}, 1025);
 
-static pr::Provenance cold_prov(int32_t P) {
+static pr::Provenance cold_prov(int32_t P, int32_t chunk = C) {
     pr::Provenance pv;
-    for (int32_t pos = 0; pos < P; pos += C) pv.observe_prefill_chunk(pos, std::min(C, P - pos), P, C, kTh, true);
+    for (int32_t pos = 0; pos < P; pos += chunk) pv.observe_prefill_chunk(pos, std::min(chunk, P - pos), P, chunk, kTh, true);
     return pv;
 }
 
@@ -103,6 +103,17 @@ static void test_boundaries() {
     REQUIRE((l20::prompt_boundaries(129, 2048) == V{128}));
     REQUIRE((l20::prompt_boundaries(16384, 2048) == V{16256, 14336}));
     REQUIRE(l20::prompt_boundaries(16384, 128).size() == 8);               // capped
+    // The cap shortens the reach of steps 128 and 256 only (docs/tuning.md).
+    for (int32_t step = 128; step <= 8192; step += 128) {
+        int32_t reach = 0;
+        bool capped = false;
+        for (int32_t P = 20000; P < 20000 + 2 * step; ++P) {
+            const auto b = l20::prompt_boundaries(P, step);
+            reach = std::max(reach, P - b.back());
+            capped = capped || b.size() < l20::prompt_boundaries(P, step, 1000).size();
+        }
+        REQUIRE(capped == (step <= 256) && reach == (step == 128 ? 1024 : step == 256 ? 1920 : l20::kMaxReach));
+    }
     REQUIRE(l20::prompt_boundaries(1000, 100).empty() && l20::capture_boundaries(0, 16384, 1000, 128).empty());
     std::mt19937 rng(1);
     for (int i = 0; i < 20000; ++i) {
@@ -440,6 +451,224 @@ static void test_resume_plan() {
     unsetenv("DS41_PREFIX_RESUME");
 }
 
+// A submit as in ds41_engine_submit_internal: try `cur`, and after a refusal what `left` gives.
+struct Submit {
+    std::vector<int32_t> tried;  // plan levels
+    pr::ResumeChoice used{};     // not found: checkpoint match or cold prefill
+};
+static Submit submit(pr::ResumeChoice cur, pr::ResumeFallbacks left, const std::set<int32_t>& refused, const std::set<int32_t>& parked) {
+    Submit s;
+    while (cur.plan.found) {
+        s.tried.push_back(cur.plan.level);
+        if (refused.count(cur.plan.level) == 0) { s.used = cur; break; }
+        left.voted_down(cur.plan);
+        cur = left.take([&](int32_t d) { return parked.count(d) != 0; });
+    }
+    return s;
+}
+
+// A Layer-20 plan that is voted down gives way to the replay plan it displaced, not to a cold prefill.
+static void test_refused_plan_falls_back_to_replay() {
+    using V = std::vector<int32_t>;
+    const int32_t P0 = 128000, P = P0 + 280;
+    pr::Inputs in{};
+    in.lcp = P0 - 1; in.prompt_len = P; in.donor_len = P0; in.chunk = C; in.prov = cold_prov(P0); in.disp = kTh;
+    const pr::ResumeChoice replay{pr::plan_best(pr::kLevelCone, in), 3, true};
+    const pr::ResumeChoice ckpt20{l20::as_resume_plan(l20::plan(captured(P0), P0 - 1, P, C, in.prov, kTh), P0 - 1), 5, false};
+    REQUIRE(replay.plan.found && replay.plan.level != pr::kLevelL20 && ckpt20.plan.found && ckpt20.plan.level == pr::kLevelL20);
+    const int32_t R = replay.plan.level, L = pr::kLevelL20;
+
+    pr::ResumeFallbacks left;
+    REQUIRE(left.donor() == -1);
+    left.displace(pr::ResumeChoice{}); // there was no plan to displace
+    REQUIRE(left.donor() == -1 && !submit(ckpt20, left, {L}, {3, 5}).used.plan.found);
+    left.displace(replay);
+    REQUIRE(left.donor() == 3);
+    REQUIRE((submit(ckpt20, left, {}, {3, 5}).tried == V{L}));
+
+    const auto s = submit(ckpt20, left, {L}, {3, 5});
+    REQUIRE((s.tried == V{L, R}) && s.used.plan.found && s.used.donor == 3 && s.used.unsafe);
+    const auto& a = s.used.plan;
+    const auto& b = replay.plan;
+    REQUIRE(a.level == b.level && a.replay_start == b.replay_start && a.keep_len == b.keep_len && a.prompt_len == b.prompt_len &&
+            a.lcp == b.lcp && a.first_chunk == b.first_chunk && a.micro == b.micro && a.force_prefill_class == b.force_prefill_class);
+    REQUIRE(pr::plan_invariants_hold(a, in) && a.replay_rows() < P / 10); // a cold prefill has P rows
+
+    // The replay is refused too, or its donor was evicted meanwhile: nothing is left, and nothing repeats.
+    const auto both = submit(ckpt20, left, {L, R}, {3, 5});
+    REQUIRE((both.tried == V{L, R}) && !both.used.plan.found && both.used.donor == -1);
+    const auto evicted = submit(ckpt20, left, {L}, {5});
+    REQUIRE((evicted.tried == V{L}) && !evicted.used.plan.found);
+
+    // A running donor in front of both. No room for it (no vote): the Layer-20 plan, then the replay.
+    left.displace(ckpt20);
+    REQUIRE(left.donor() == 5);
+    auto no_room = left;
+    const auto next = no_room.take([](int32_t) { return true; });
+    REQUIRE(next.plan.level == L && next.donor == 5 && no_room.donor() == 3);
+    REQUIRE((submit(next, no_room, {L}, {3, 5}).tried == V{L, R}));
+    auto donor_gone = left;
+    REQUIRE(donor_gone.take([](int32_t d) { return d == 3; }).plan.level == R);
+    // The running donor itself was voted down: no second resume, as before.
+    pr::ResumeChoice live = replay;
+    live.donor = 1;
+    const auto refused_live = submit(live, left, {R}, {3, 5});
+    REQUIRE((refused_live.tried == V{R}) && !refused_live.used.plan.found);
+}
+
+// Four ranks, and one resume that a worker refuses although the others can run it. `roll_back` false is a
+// rollback that resets only the child slot. True if the ranks still offer the same checkpoints and, after a
+// full rollback, also evict in the same order.
+static bool ranks_stay_equal(uint32_t seed, bool roll_back) {
+    constexpr int kSlots = 6, kSteps = 120;
+    struct Rank { l20::Store st; l20::Resume resume; };
+    std::array<Rank, 4> ranks;
+    for (auto& r : ranks) r.st.init(kSlots, 160ull << 20, 1024);
+    std::array<uint64_t, kSlots> epoch;
+    std::array<int32_t, kSlots> len{};
+    epoch.fill(1);
+    auto epoch_of = [&](int32_t s) { return epoch[size_t(s)]; };
+    std::mt19937 rng(seed);
+    auto prefill = [&](int32_t s, int32_t from, int32_t P) {
+        for (int32_t at = from; at < P; at += std::min(C, P - at)) {
+            const auto sh = shape_of(at, std::min(C, P - at));
+            for (auto& r : ranks) r.st.publish(s, epoch_of(s), r.st.begin(s, sh, P, 0, epoch_of));
+        }
+        len[size_t(s)] = P;
+    };
+    auto equal = [&] {
+        const auto& a = ranks[0].st;
+        for (const auto& r : ranks) {
+            if (roll_back && (r.st.eviction_order() != a.eviction_order() || r.st.used() != a.used() || r.st.evictions() != a.evictions())) return false;
+            for (int32_t s = 0; s < kSlots; ++s) {
+                const auto x = a.meta(s, epoch_of(s)), y = r.st.meta(s, epoch_of(s));
+                if (!std::equal(x.begin(), x.end(), y.begin(), y.end(), [](auto& u, auto& v) { return u.c == v.c && u.frontier_lo == v.frontier_lo; })) return false;
+            }
+        }
+        return true;
+    };
+    bool refused = false;
+    int resumed_after = 0;
+    for (int step = 0; step < kSteps || resumed_after == 0; ++step) {
+        const int32_t d = int32_t(rng() % kSlots), c = int32_t(rng() % kSlots);
+        if (len[size_t(d)] == 0 || c == d || rng() % 4 == 0) { // a new conversation
+            ++epoch[size_t(d)];
+            prefill(d, 0, 200 + int32_t(rng() % 40000));
+        } else {
+            const auto m = ranks[0].st.meta(d, epoch_of(d));
+            if (m.empty()) continue;
+            const int32_t b = m[rng() % m.size()].c, P = b + 1 + int32_t(rng() % 1200);
+            const int32_t from = std::min(b, std::max(0, P - l20::kTrapRows));
+            if (from < b && from < lo_of(m, b)) continue;
+            ++epoch[size_t(c)];
+            len[size_t(c)] = 0;
+            const int no = !refused && step >= 10 ? 1 + int(rng() % 3) : -1; // this worker says no
+            bool all = true;
+            for (int r = 0; r < 4; ++r) {
+                auto& R = ranks[size_t(r)];
+                R.resume = l20::Resume{};
+                const bool yes = r != no && R.st.lookup(d, epoch_of(d), b, from, &R.resume.window, &R.resume.rows);
+                if (yes) R.st.inherit(c, epoch_of(c), d, epoch_of(d), b);
+                all = all && yes;
+            }
+            if (!all) {
+                if (no < 0) return false; // the stores differ already
+                refused = true;
+                ++epoch[size_t(c)]; // every rank resets the child
+                for (auto& r : ranks) {
+                    if (!roll_back) continue;
+                    l20::rollback(r.st, r.resume);
+                    REQUIRE(!r.resume.window && r.resume.rows.empty() && r.resume.slot == -1 && r.resume.boundary == 0);
+                    REQUIRE(r.st.used() == 0 && r.st.eviction_order().empty() && r.st.ready());
+                }
+            } else {
+                for (auto& r : ranks) r.resume = l20::Resume{}; // run_l20_resume
+                resumed_after += refused;
+                prefill(c, b, P);
+            }
+        }
+        if (!equal()) return false;
+    }
+    return ranks[0].st.evictions() > 0;
+}
+
+static void test_refusal_keeps_ranks_equal() {
+    int drifted = 0;
+    for (uint32_t seed = 1; seed <= 200; ++seed) {
+        REQUIRE(ranks_stay_equal(seed, true));
+        drifted += !ranks_stay_equal(seed, false);
+    }
+    std::printf("refusal: 200 of 200 runs equal on all ranks; %d drift without the rollback\n", drifted);
+    REQUIRE(drifted > 50); // the simulation sees the drift
+}
+
+// A piece that can never fit must not cost the other conversations their checkpoints.
+static void test_piece_without_room_evicts_nothing() {
+    l20::Store st;
+    st.init(4, 128ull << 20, l20::kDefaultStep);
+    capture(st, 1, 0, 1000);
+    capture(st, 2, 0, 600);
+    const uint64_t used = st.used();
+    REQUIRE(used > 0 && (st.eviction_order() == std::vector<int32_t>{1, 2}));
+    // 16K rows in one block: one rank has 4,096 of the frontier rows, 160 MiB.
+    const l20::ChunkShape unsplit{0, C, 0, true};
+    REQUIRE(st.begin(0, unsplit, C, 0, epoch0) == nullptr);
+    REQUIRE(st.evictions() == 0 && st.used() == used && (st.eviction_order() == std::vector<int32_t>{1, 2}));
+    REQUIRE(!st.meta(1, 1).empty() && !st.meta(2, 1).empty());
+
+    // It fits alone, but not next to the slot's own earlier piece.
+    st.publish(0, 1, st.begin(0, {0, 8192, 0, true}, 8192, 0, epoch0));
+    const uint64_t with_own = st.used();
+    REQUIRE(with_own > used + (64ull << 20) && st.evictions() == 0);
+    const l20::ChunkShape next{8192, 8000, 0, true};
+    REQUIRE(st.begin(0, next, 16192, 0, epoch0) == nullptr);
+    REQUIRE(st.evictions() == 0 && st.used() == with_own && !st.meta(1, 1).empty() && !st.meta(2, 1).empty());
+    // The same piece for another slot has room once slot 0 goes: evict as many as needed, oldest first.
+    const auto p = st.begin(3, next, 16192, 0, epoch0);
+    REQUIRE(p && st.evictions() == 3);
+
+    l20::Arena a;
+    a.init(10 * 4096);
+    const auto x = a.alloc(4096 * 4), y = a.alloc(4096 * 2), z = a.alloc(4096 * 4);
+    REQUIRE(!a.fits_beside(0, {}) && a.fits_beside(4096 * 10, {}) && !a.fits_beside(4096 * 10 + 1, {}));
+    REQUIRE(a.fits_beside(4096 * 4, {y}) && !a.fits_beside(4096 * 4 + 1, {y})); // two gaps, not one of 8
+    REQUIRE(a.fits_beside(4096 * 6, {x}) && a.fits_beside(4096 * 6, {z, z}) && !a.fits_beside(1, {z, y, x}));
+}
+
+// The frontier rows run in one forward, so a plan has at most max_batch_tokens (DS41_PREFILL_CHUNK) of them.
+static void test_plan_fits_the_chunk() {
+    int found = 0, over = 0, moved = 0;
+    for (const int32_t chunk : {1024, 2048, 2560, C}) {
+        for (const int32_t step : {128, 1024, 2048}) {
+            for (int32_t P0 = 20000; P0 < 24096; P0 += 61) {
+                const auto m = captured(P0, step);
+                const auto pv = cold_prov(P0, chunk);
+                for (const int32_t add : {1, 100, 500, 1024, 1500, 3000}) {
+                    const int32_t P = P0 + add;
+                    // The latest boundary that is admissible except for the number of its frontier rows.
+                    int32_t latest = 0;
+                    for (const auto& b : m) {
+                        const int32_t from = std::min(b.c, std::max(0, P - l20::kTrapRows));
+                        if (b.c < P0 && (from == b.c || from >= b.frontier_lo) &&
+                            pr::checkpoint_gate(0, b.c, P, chunk, pv, kTh, true).allowed()) latest = std::max(latest, b.c);
+                    }
+                    const auto p = l20::plan(m, P0 - 1, P, chunk, pv, kTh);
+                    const bool too_many = latest - (P - l20::kTrapRows) > chunk; // every rank would refuse it
+                    REQUIRE(too_many ? p.boundary < latest : p.boundary == latest);
+                    over += too_many;
+                    moved += too_many && p.found;
+                    if (!p.found) continue;
+                    ++found;
+                    REQUIRE(p.frontier_rows() <= chunk);
+                    check_coverage(m, p);
+                }
+            }
+        }
+    }
+    std::printf("chunk cap: %d plans, %d had too many frontier rows, %d of those moved to an earlier boundary\n", found, over, moved);
+    REQUIRE(found > 1000 && over > 100 && moved > 100);
+}
+
 static void test_cost_and_memory() {
     REQUIRE(l20::kWindowBytes == 2621440u && l20::kFrontierRowBytes == 40976u);
     // At least the whole trapezoid in the decoder; equal to a plain prefill once the new rows cover it.
@@ -470,6 +699,10 @@ int main() {
     test_store_contents();
     test_valid_from();
     test_resume_plan();
+    test_refused_plan_falls_back_to_replay();
+    test_refusal_keeps_ranks_equal();
+    test_piece_without_room_evicts_nothing();
+    test_plan_fits_the_chunk();
     test_cost_and_memory();
     std::printf("PASS l20 ckpt host\n");
     return 0;
