@@ -3061,7 +3061,12 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
         bool kv_src_written = (L == 20 && l20_kv_prewritten);
         bool glp_pre_applied_l = (L == 20 && pp_glp_l20_folded);
-        if (ced_active && L == 20 && !l20_kv_prewritten) {
+        // The compressed KV and index keys of layer 20 come from the norm of rt_mhc_pre_mix_rmsnorm_kernel,
+        // as after ping-pong prefill. The fused pre-mix inside the layer adds the four streams in another
+        // order and rounds a few BF16 elements differently. A batch of short prompts has no CED, so
+        // without this branch it would write other KV bytes here than each prompt alone. The whole prefill
+        // class takes it; the CED offsets below stay 0 without CED, so nothing is cropped.
+        if (L == 20 && !l20_kv_prewritten && (ced_active || force_prefill_class_active_)) {
             // Layer 20 MUST write compressed KV + index K for ALL M rows BEFORE cropping!
             const int cur_M = M - ced_view.cur_off;
             const int32_t* cur_slots = slot_ids + ced_view.cur_off;

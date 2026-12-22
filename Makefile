@@ -1244,14 +1244,17 @@ test-prefix-micro-cont-band-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 
 # BINV=1 prefill class: prompts of 1..512 tokens alone against the same prompts in batches of 2..2,048
 # rows, byte for byte, with the default DS41_PREFILL_CUBLASLT=1, without and with GLP steering. The
-# batches of 1,025 rows and more run SP. Same rig and memory need as above.
+# batches of 1,025 rows and more run SP. The last three batches add about 5,000 rows of new text: two
+# kernels that round differently change roughly one compressed KV entry in 1,000 rows, which a few
+# short prompts can miss. Same rig and memory need as above.
 .PHONY: test-prefill-multislot-binv-gpu
 MULTI_ARGS ?= multi:1,1 multi:16,1 multi:16,50,126 multi:150,150,150,150 \
 	multi:1,16,50,128,129,150,126 \
 	multi:512,1,16,50,128,129,150,38 \
 	multi:39,150,129,128,50,16,1,512 \
 	multi:16,512,150,1,214,129,50,128 \
-	multi:512,1,512,16,50,128,512,129,150,38
+	multi:512,1,512,16,50,128,512,129,150,38 \
+	multi:255,254,253,252 multi:511,510,509,508 multi:507,506,505,504
 test-prefill-multislot-binv-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	DS41_PREFILL_CUBLASLT=1 ./$< $(MULTI_ARGS)
 	DS41_PREFILL_CUBLASLT=1 MINV_GLP=1 ./$< $(MULTI_ARGS)
