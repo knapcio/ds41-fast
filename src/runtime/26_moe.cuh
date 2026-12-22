@@ -356,7 +356,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         use_p13c_decode_moe_pre && (!force_prefill_kernels) && (!sp_active) &&
         ((H & 1023) == 0) && (extend_lpt || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M)) &&
         (d_moe_lpt_state_ != nullptr);
-    const int lpt_wh_w0_cols = ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
+    // DS41_C1_RDMA_STRIPE takes 4..8 rows, together with RedAsync only (init checks that). With a
+    // replicated shared expert just one rank could split W1W3 from W2, so all ranks stay on one wave.
+    // Every term here must be the same on all ranks: it picks the wire protocol.
+    const bool stripe_rows = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
+    const int lpt_wh_w0_cols = (stripe_rows && (!c1_moe_pdl_redasync_ || lw.shared_replicated))
+        ? 0 : ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
     const ds41::decode_moe_lpt::LptDispatch lpt_dispatch{
         M, use_decode_moe_lpt_pre, extend_lpt, lw.shared_replicated, profile_separately};
     const bool use_lpt_wormhole_2w =
