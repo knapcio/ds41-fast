@@ -1466,7 +1466,7 @@ bool Ds41Tp4Runtime::init(
     // DS41_DECODE_M32_FAST (default 14): decode fast paths for 9..32 rows.
     {
         using namespace ds41::m32_fast;
-        const unsigned m = mask();
+        const unsigned m = mask() & kAll;
         const auto bit = [m](unsigned b) { return (m & b) ? 1 : 0; };
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_M32_FAST=%u (moe_tile8=%d dense_wide=%d attn_pdl=%d "
                      "moe_redasync=%d)%s%s\n",
@@ -1475,6 +1475,21 @@ bool Ds41Tp4Runtime::init(
                          ? "" : " WARNING: DS41_DECODE_M32_FAST value not recognised, off",
                      bit(kMoeRedAsync) && !(c1_moe_pdl_redasync_ && ds41::decode_moe_opt::decode_pdl_env_default())
                          ? " WARNING: moe_redasync needs DS41_C1_MOE_PDL_REDASYNC and DS41_DECODE_PDL, inactive" : "");
+        // DS41_DECODE_M64_FAST (default 0): the same for 33..64 rows.
+        const char* const env64 = std::getenv("DS41_DECODE_M64_FAST");
+        const unsigned m64 = mask() >> kM64Shift;
+        if (m64 != 0u || !recognised64(env64)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_M64_FAST=%u (dense_wide=%d attn_pdl=%d "
+                         "moe_two_wave=%d)%s%s\n",
+                         weights_->rank(), m64, (m64 & kDenseWide) ? 1 : 0, (m64 & kAttnPdl) ? 1 : 0,
+                         (m64 & kMoeRedAsync) ? 1 : 0,
+                         recognised64(env64) ? "" : " WARNING: DS41_DECODE_M64_FAST value not recognised, off",
+                         (m64 & kMoeRedAsync) && !(comm_.lpt_wormhole_2wave_enabled && comm_.wormhole_high_m_rsag_enabled &&
+                                                  ds41::decode_moe_lpt::lpt_wormhole_w0_cols(kMinM64) > 0 &&
+                                                  ds41::decode_moe_lpt::decode_moe_lpt_env_default())
+                             ? " WARNING: moe_two_wave needs DS41_DECODE_MOE_LPT, DS41_LPT_WORMHOLE and the two-wave ring, "
+                               "inactive" : "");
+        }
     }
     if (!init_early_work(err_out)) {
         destroy();

@@ -352,20 +352,17 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         op_prof_ != nullptr, weights_->world_size());
     const bool extend_lpt = short_prompt_lpt && ds41::decode_moe_lpt::extend_prompt_lpt(
         short_prompt_lpt, M, I_rank, ds41::decode_moe_lpt::decode_moe_lpt_env_mode(), profile_separately);
-    const bool use_decode_moe_lpt_pre =
+    const bool lpt_shape_ok =
         use_p13c_decode_moe_pre && (!force_prefill_kernels) && (!sp_active) &&
-        ((H & 1023) == 0) && (extend_lpt || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M)) &&
-        (d_moe_lpt_state_ != nullptr);
+        ((H & 1023) == 0) && (d_moe_lpt_state_ != nullptr);
     // DS41_C1_RDMA_STRIPE takes 4..8 rows, together with RedAsync only (init checks that). With a
     // replicated shared expert just one rank could split W1W3 from W2, so all ranks stay on one wave.
     // Every term here must be the same on all ranks: it picks the wire protocol.
     const bool stripe_rows = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
     const int lpt_wh_w0_cols = (stripe_rows && (!c1_moe_pdl_redasync_ || lw.shared_replicated))
         ? 0 : ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
-    const ds41::decode_moe_lpt::LptDispatch lpt_dispatch{
-        M, use_decode_moe_lpt_pre, extend_lpt, lw.shared_replicated, profile_separately};
-    const bool use_lpt_wormhole_2w =
-        lpt_dispatch.allow_two_wave(lpt_wh_w0_cols) && (H == ds41::comm::kRingWormholeHiddenSize) &&
+    const bool two_wave_ready =
+        (lpt_wh_w0_cols > 0) && (H == ds41::comm::kRingWormholeHiddenSize) &&
         (weights_->world_size() == kWorldSize) &&
         comm_.lpt_wormhole_2wave_enabled &&
         comm_.wormhole_high_m_rsag_enabled &&
@@ -375,6 +372,16 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         (!skip_allreduce || static_cast<bool>(comm_.wormhole_2wave_finish_fused_mhc_epilogue)) &&
         (d_wormhole_wave_sync_ != nullptr) &&
         (static_cast<size_t>(M) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems);
+    // DS41_DECODE_M64_FAST bit 8: 33..64 decode rows take LPT too, but only with two waves. Without
+    // them, and for extended prompts, the path is the one of the bit being off.
+    const bool lpt_rows64 = lpt_shape_ok && two_wave_ready && !extend_lpt &&
+        ds41::m32_fast::moe_two_wave64_on(ds41::m32_fast::mask(), M) &&
+        ds41::decode_moe_lpt::decode_moe_lpt_env_default();
+    const bool use_decode_moe_lpt_pre =
+        lpt_shape_ok && (extend_lpt || lpt_rows64 || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M));
+    const ds41::decode_moe_lpt::LptDispatch lpt_dispatch{
+        M, use_decode_moe_lpt_pre, extend_lpt, lw.shared_replicated, profile_separately, lpt_rows64};
+    const bool use_lpt_wormhole_2w = two_wave_ready && lpt_dispatch.allow_two_wave(lpt_wh_w0_cols);
     // Pass 15Q: Native 4-wave cut-through Wormhole RoCE for decode MoE W2 (M = 1..192, 0-ULP, CUDA-Graph safe!).
     // Pass 17D-B: Yields to Wave-Major LPT-1K + 2-Wave Wormhole when `use_lpt_wormhole_2w` is active!
     const bool wh_w2_high_m = (M > ds41::comm::kRingWormholeLowMMaxM);

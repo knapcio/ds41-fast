@@ -95,8 +95,8 @@ __device__ __forceinline__ void lctx_pdl_launch_dependents() {
 }
 
 // Largest M for the PDL forms of the decode attention kernels. Callers decide:
-// the runtime asks decode_fused::attn_pdl_enabled(), which stops at 16 by default.
-inline constexpr int kLctxPdlMaxM = 32;
+// the runtime asks decode_fused::attn_pdl_enabled(), which stops at 32 by default.
+inline constexpr int kLctxPdlMaxM = 64;
 
 template <bool USE_PDL, typename KernelFn, typename... Args>
 inline void lctx_launch_pdl_kernel(

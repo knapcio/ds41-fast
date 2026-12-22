@@ -3,6 +3,7 @@
 #include "ds41_conc_unify.hpp"
 #include "ds41_decode_graph.hpp"
 #include "ds41_dspark_svd_head.cuh"
+#include "ds41_decode_m32_fast.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_predraft_compact.hpp"
@@ -610,6 +611,18 @@ int main() {
             c_rows[1].binary_digest_u64 = g16_d; // would miss the exchange of a wide pass
             assert_fails_with(c_rows, "rank 1", "binary_digest_u64");
         }
+        // DS41_DECODE_M64_FAST: only bit 8 (two waves instead of four at 33..64 rows) has a tag. A rank
+        // without it would post the other protocol.
+        const auto m64_d = [&](unsigned m32, unsigned m64) {
+            return ds41::m32_fast::fold_startup_agreement(base_d, ds41::m32_fast::join(m32, m64));
+        };
+        for (unsigned bits : {0u, 2u, 4u, 6u}) CHECK(m64_d(14, bits) == base_d);
+        CHECK(m64_d(14, 8) != base_d && m64_d(14, 8) == m64_d(0, 14));
+        auto c_m64 = make_cluster(true);
+        for (auto& r : c_m64) r.binary_digest_u64 = m64_d(14, 14);
+        CHECK(ds41::verify_cluster_agreement(c_m64.data(), 4, &err));
+        c_m64[3].binary_digest_u64 = base_d;
+        assert_fails_with(c_m64, "rank 3", "binary_digest_u64");
         auto c_dense = make_cluster(true);
         for (auto& r : c_dense) r.binary_digest_u64 = g16_d;
         c_dense[2].binary_digest_u64 = g16_dense_d;

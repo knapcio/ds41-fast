@@ -152,6 +152,7 @@ int main() {
         "DS41_C1_RDMA_STRIPE",
         "DS41_LMHEAD_G16",
         "DS41_LMHEAD_G16_MAX_M",
+        "DS41_DECODE_M64_FAST",
         "DS41_MULTISLOT_SYNC_OPT",
         "DS41_PREFILL_SRTF",
         "DS41_C64_COPY_ONLY",
@@ -279,6 +280,9 @@ int main() {
     assert(ds41::m32_fast::dense_wide_on(ds41::m32_fast::kDefaultMask, 9));
     assert(ds41::m32_fast::attn_pdl_on(ds41::m32_fast::kDefaultMask, 17));
     assert(ds41::m32_fast::moe_redasync_on(ds41::m32_fast::kDefaultMask, 9));
+    // v0.14.0: the same for 33..64 rows is opt-in and leaves the startup digest alone.
+    assert(ds41::m32_fast::parse64(std::getenv("DS41_DECODE_M64_FAST")) == 0u);
+    assert(ds41::m32_fast::startup_tag(ds41::m32_fast::kDefaultMask) == 0ULL);
     assert(ds41::csa2_prune::env_prefill_indexer_q8() == true);
     assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == false);
     {
@@ -384,6 +388,11 @@ int main() {
     assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 7u);
     setenv("DS41_DECODE_M32_FAST", "on", 1);
     assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 0u);
+    // DS41_DECODE_M64_FAST: 1 = every bit it has, otherwise an even mask.
+    for (const auto& [value, bits] : {std::pair{"", 0u}, {"0", 0u}, {"1", 14u}, {"6", 6u}, {"3", 0u}, {"on", 0u}}) {
+        setenv("DS41_DECODE_M64_FAST", value, 1);
+        assert(ds41::m32_fast::parse64(std::getenv("DS41_DECODE_M64_FAST")) == bits);
+    }
     setenv("DS41_ATTN_WINDOW_L2PF", "0", 1);
     assert(ds41::p20bd::env_attn_window_l2pf() == false);
     setenv("DS41_WPR_NO_STALE_PROMO", "0", 1);

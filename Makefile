@@ -51,7 +51,7 @@ $(BUILD)/test_engram_hot_cache: tests/test_engram_hot_cache.cpp include/ds41_eng
 $(BUILD)/test_glp_and_embed_host: tests/test_glp_and_embed_host.cpp src/ds41_glp.cpp include/ds41_glp.hpp include/ds41_sharded_embed.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_glp_and_embed_host.cpp src/ds41_glp.cpp -o $@
 
-$(BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include/ds41_startup_agree.hpp include/ds41_c1_decode.hpp include/ds41_c1_opt_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_conc_unify.hpp include/ds41_predraft_compact.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_graph.hpp include/ds41_dspark_svd_head.cuh include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_pdl_fused_epilogue.cuh include/ds41_prefill_superbatch.cuh | $(BUILD)
+$(BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include/ds41_startup_agree.hpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_c1_opt_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_conc_unify.hpp include/ds41_predraft_compact.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_graph.hpp include/ds41_dspark_svd_head.cuh include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_pdl_fused_epilogue.cuh include/ds41_prefill_superbatch.cuh | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_startup_agree_host.cpp -o $@
 
 $(BUILD)/test_spec_oracle_host: tests/test_spec_oracle_host.cpp include/ds41_config.h include/ds41_spec.hpp include/ds41_spec_oracle.hpp | $(BUILD)
@@ -893,7 +893,7 @@ $(ASAN_BUILD)/test_spec_oracle_host: tests/test_spec_oracle_host.cpp include/ds4
 $(ASAN_BUILD)/test_spec_fork_exact: tests/test_spec_fork_exact.cpp include/ds41_spec_fork_exact.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_spec_fork_exact.cpp -o $@
 
-$(ASAN_BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include/ds41_startup_agree.hpp include/ds41_c1_decode.hpp include/ds41_c1_opt_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_conc_unify.hpp include/ds41_predraft_compact.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_graph.hpp include/ds41_dspark_svd_head.cuh include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_pdl_fused_epilogue.cuh include/ds41_prefill_superbatch.cuh | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include/ds41_startup_agree.hpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_c1_opt_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_conc_unify.hpp include/ds41_predraft_compact.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_graph.hpp include/ds41_dspark_svd_head.cuh include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_pdl_fused_epilogue.cuh include/ds41_prefill_superbatch.cuh | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_startup_agree_host.cpp -o $@
 
 $(ASAN_BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp include/ds41_config.h $(PARITY_HEADERS) | $(ASAN_BUILD)
@@ -1446,11 +1446,13 @@ $(BUILD)/bench_lmhead_g16_2stage_gpu: tests/bench_lmhead_g16_2stage_gpu.cu $(wil
 bench-lmhead-g16-gpu: $(BUILD)/bench_lmhead_g16_2stage_gpu
 	./$< $(LMHEAD_G16_ARGS)
 
-# DS41_LMHEAD_G16_MAX_M=64: the same head at M = 17, 24, 32, 36, 40, 48, 56, 64, exactness and time. Takes
-# LMHEAD_G16_ARGS too; synthetic weights without them.
+# DS41_LMHEAD_G16_MAX_M=64 and DS41_DECODE_M64_FAST=1 at M = 17, 24, 32, 36, 40, 48, 56, 64: exactness and
+# time of the LM head (LMHEAD_G16_ARGS as above, synthetic weights without them), then of attention and MoE.
+# Both always run. The head exits with 3 when it is exact but not faster everywhere.
 .PHONY: test-m64-fast-g16-gpu
-test-m64-fast-g16-gpu: $(BUILD)/bench_lmhead_g16_2stage_gpu
-	./$(BUILD)/bench_lmhead_g16_2stage_gpu --wide $(LMHEAD_G16_ARGS)
+test-m64-fast-g16-gpu: $(BUILD)/bench_lmhead_g16_2stage_gpu $(BUILD)/test_m32_fast_gpu
+	@rc=0; ./$(BUILD)/bench_lmhead_g16_2stage_gpu --wide $(LMHEAD_G16_ARGS) || rc=$$?; \
+	./$(BUILD)/test_m32_fast_gpu --m64 $(M64_FAST_ARGS) || rc=$$?; exit $$rc
 
 .PHONY: test-p38a-gpu
 $(BUILD)/test_p38a_decode_ar_wo_gpu: tests/test_p38a_decode_ar_wo_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)

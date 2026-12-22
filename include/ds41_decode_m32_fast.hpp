@@ -33,8 +33,27 @@
 // decision depends only on the env value and M: it is the same on every rank
 // and fixed for a captured graph, and no collective changes. Not part of the
 // startup agreement, like the other output-neutral kernel switches.
+//
+// `DS41_DECODE_M64_FAST` does the same for M = 33..64. Unset, empty or 0: off.
+// 1: everything below. An even number from 2 to 14: only those bits.
+//
+//   2  sharded QKV and wo_a read each weight once (two passes over them
+//          before: QKV above 32 rows, wo_a above 48), wq_b keeps its single
+//          pass. All three take the 32-byte pairs and one shared W tile, and
+//          the q/kv post-norm its register form.
+//   4  programmatic dependent launch for the same four kernels, FlashAttention
+//          and the top-k row lookup. QKV, wq_b and wo_a have it only in the
+//          form of bit 2.
+//   8  the routed MoE goes the way of 13..32 rows: LPT mode 5, W2 overlapping
+//          W1/W3 per expert, and the AllReduce in two waves of 2560 columns
+//          instead of four of 1280. Same sums, other packets: this bit is part
+//          of the startup agreement. Without the two-wave ring it does nothing.
+//
+// Rows 1..32 never look at it. `make test-m64-fast-g16-gpu` compares and times
+// all of it on a GB10.
 // ============================================================================
 
+#include <cstdint>
 #include <cstdlib>
 
 namespace ds41::m32_fast {
@@ -51,7 +70,15 @@ inline constexpr int kMinM    = 9;
 inline constexpr int kPdlMinM = 17;
 inline constexpr int kMaxM    = 32;
 
+inline constexpr int kMinM64  = 33;
+inline constexpr int kMaxM64  = 64;
+
 inline constexpr unsigned kDefaultMask = kDenseWide | kAttnPdl | kMoeRedAsync;
+
+// mask() carries the bits of DS41_DECODE_M64_FAST one byte up, so every gate
+// below takes one word for both ranges.
+inline constexpr unsigned kAll64    = kDenseWide | kAttnPdl | kMoeRedAsync;
+inline constexpr unsigned kM64Shift = 8u;
 
 // Unset or empty: the default. Plain decimal 0..kAll, no sign, space or leading
 // zero: that mask. Anything else is 0, and init prints a warning.
@@ -80,22 +107,73 @@ inline constexpr bool recognised(const char* v) noexcept {
     return parse_into(v, m);
 }
 
-inline unsigned mask() noexcept {
-    static const unsigned m = parse(std::getenv("DS41_DECODE_M32_FAST"));
+// Unset, empty or "0": off. "1": every bit. Plain decimal 2..14 without bit 1:
+// that mask. Anything else is 0, and init prints a warning.
+inline constexpr bool parse64_into(const char* v, unsigned& out) noexcept {
+    out = 0u;
+    if (v == nullptr || v[0] == '\0') return true;
+    if (v[0] == '1' && v[1] == '\0') {
+        out = kAll64;
+        return true;
+    }
+    unsigned m = 0u;
+    if (!parse_into(v, m) || (m & ~kAll64) != 0u) return false;
+    out = m;
+    return true;
+}
+
+inline constexpr unsigned parse64(const char* v) noexcept {
+    unsigned m = 0u;
+    (void)parse64_into(v, m);
     return m;
 }
 
+inline constexpr bool recognised64(const char* v) noexcept {
+    unsigned m = 0u;
+    return parse64_into(v, m);
+}
+
+inline constexpr unsigned join(unsigned m32, unsigned m64) noexcept {
+    return (m32 & kAll) | ((m64 & kAll64) << kM64Shift);
+}
+
+inline unsigned mask() noexcept {
+    static const unsigned m = join(parse(std::getenv("DS41_DECODE_M32_FAST")),
+                                   parse64(std::getenv("DS41_DECODE_M64_FAST")));
+    return m;
+}
+
+// The bits that apply to M rows.
+inline constexpr unsigned bits_at(unsigned m, int M) noexcept {
+    if (M < kMinM || M > kMaxM64) return 0u;
+    return M <= kMaxM ? (m & kAll) : ((m >> kM64Shift) & kAll64);
+}
+
 inline constexpr bool moe_tile8_on(unsigned m, int M) noexcept {
-    return (m & kMoeTile8) != 0u && M >= kMinM && M <= kMaxM;
+    return (bits_at(m, M) & kMoeTile8) != 0u;
 }
 inline constexpr bool dense_wide_on(unsigned m, int M) noexcept {
-    return (m & kDenseWide) != 0u && M >= kMinM && M <= kMaxM;
+    return (bits_at(m, M) & kDenseWide) != 0u;
 }
 inline constexpr bool attn_pdl_on(unsigned m, int M) noexcept {
-    return (m & kAttnPdl) != 0u && M >= kPdlMinM && M <= kMaxM;
+    return (bits_at(m, M) & kAttnPdl) != 0u && M >= kPdlMinM;
 }
 inline constexpr bool moe_redasync_on(unsigned m, int M) noexcept {
-    return (m & kMoeRedAsync) != 0u && M >= kMinM && M <= kMaxM;
+    return (bits_at(m, M) & kMoeRedAsync) != 0u;
+}
+// M = 33..64: LPT and the two-wave AllReduce instead of the four-wave path.
+inline constexpr bool moe_two_wave64_on(unsigned m, int M) noexcept {
+    return M >= kMinM64 && moe_redasync_on(m, M);
+}
+
+// Only the bit that changes the AllReduce of 33..64 rows. Off keeps the digest of v0.13.0.
+inline constexpr std::uint64_t startup_tag(unsigned m) noexcept {
+    return moe_two_wave64_on(m, kMinM64) ? 0x4D363457415645ULL : 0ULL; // "M64WAVE"
+}
+
+inline constexpr std::uint64_t fold_startup_agreement(std::uint64_t digest, unsigned m) noexcept {
+    const std::uint64_t tag = startup_tag(m);
+    return tag == 0ULL ? digest : (digest ^ tag) * 1099511628211ULL;
 }
 
 } // namespace ds41::m32_fast
