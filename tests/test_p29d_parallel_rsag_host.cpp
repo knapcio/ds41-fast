@@ -100,6 +100,7 @@ struct Fixture {
         proxy.stop();
         ctrl = {};
         ctrl.self_rank = 3;
+        ctrl.world_size = 4;
         peers.owner = {};
         if (threads < 0) CHECK(unsetenv("DS41_RING_RSAG_THREADS") == 0);
         else CHECK(setenv("DS41_RING_RSAG_THREADS", std::to_string(threads).c_str(), 1) == 0);

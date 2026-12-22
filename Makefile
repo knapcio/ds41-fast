@@ -81,11 +81,11 @@ $(BUILD)/test_pass5c_spec_and_park: tests/test_pass5c_spec_and_park.cpp include/
 $(BUILD)/test_tp_layout_host: tests/test_tp_layout_host.cpp include/ds41_l2pf_windows.hpp include/ds41_early_work.hpp include/ds41_tp_layout.hpp include/ds41_tp_weight_check.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_ring3_host: tests/test_ring3_host.cpp src/gpu_direct_ring.cpp include/ds41_ring3.hpp include/ds41_mesh3.hpp include/ds41_tp_layout.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_ring3_host: tests/test_ring3_host.cpp src/gpu_direct_ring.cpp include/ds41_mesh3.hpp include/ds41_tp_layout.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_ring3_host.cpp src/gpu_direct_ring.cpp -o $@
 
 # Four-rank wire trace against recorded digests. `--dump` prints it for a comparison of two trees.
-$(BUILD)/test_ring_wire_trace_host: tests/test_ring_wire_trace_host.cpp src/gpu_direct_ring.cpp include/ds41_ring3.hpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp | $(BUILD)
+$(BUILD)/test_ring_wire_trace_host: tests/test_ring_wire_trace_host.cpp src/gpu_direct_ring.cpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_ring_wire_trace_host.cpp src/gpu_direct_ring.cpp -o $@
 test-host: $(BUILD)/test_ring_wire_trace_host
 
@@ -116,7 +116,7 @@ test-tp3: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_ri
 	./$(BUILD)/test_scratch_arena_host
 	./$(BUILD)/test_p18b_ced_engram_hybrid_host
 
-$(BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_ring3.hpp include/ds41_rdma.hpp | $(BUILD)
+$(BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp -o $@
 
 $(BUILD)/test_pass6a_direct_graph_host: tests/test_pass6a_direct_graph_host.cpp src/gpu_direct_ring.cpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_decode_graph.hpp include/ds41_spec.hpp include/ds41_fast.h include/ds41_rdma.hpp | $(BUILD)

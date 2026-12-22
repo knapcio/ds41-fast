@@ -1,4 +1,4 @@
-// Host tests for the world_size 3 ring (ds41_ring3.hpp + GpuDirectRingProxy) and the
+// Host tests for the world_size 3 ring (ds41_gpu_direct_ring.hpp, GpuDirectRingProxy) and the
 // host-side mesh helpers (ds41_mesh3.hpp).
 //
 // Three proxies run against each other over two transports:
@@ -7,7 +7,6 @@
 // Every result is compared with a reference computed from the inputs, not with another rank.
 
 #include "ds41_mesh3.hpp"
-#include "ds41_ring3.hpp"
 #include "ds41_tp_layout.hpp"
 
 #include <array>
@@ -171,7 +170,7 @@ struct Cluster3 {
             // Small wire buffers force the two-sided path to chunk.
             next[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, (r + 1) % 3, 100000u);
             prev[r] = std::make_unique<Link>(direct_fabric, pair_fabric, r, (r + 2) % 3, 100000u);
-            CHECK(mesh[r].init_ring3(r, next[r].get(), prev[r].get()), "mesh rank %d", r);
+            CHECK(mesh[r].init(r, 3, std::array<Link*, 2>{next[r].get(), prev[r].get()}.data()), "mesh rank %d", r);
             GpuDirectRingProxyConfig pc{};
             pc.rank = r;
             pc.world_size = 3;
@@ -208,7 +207,7 @@ GpuDirectRingSlot& run_op(Cluster3& c, int r, GpuDirectRingOp op, size_t elems, 
     fill(slot.tx_buf);
     uint64_t seq = 0;
     CHECK(ring_host_try_submit_slot(ctrl, op, elems, dtype, kRingFlagRsbalDualRail, &seq), "submit rank %d", r);
-    CHECK(ring3_host_wait_slot(ctrl, seq), "wait rank %d op %u fault %u", r, unsigned(op), ctrl->fault);
+    CHECK(ring_host_wait_slot(ctrl, seq), "wait rank %d op %u fault %u", r, unsigned(op), ctrl->fault);
     return slot;
 }
 
@@ -218,7 +217,7 @@ void check_allreduce_f32(Cluster3& c, size_t n, uint64_t seed) {
             for (size_t i = 0; i < n; ++i) reinterpret_cast<float*>(tx)[i] = value(seed, r, i);
         });
         std::vector<float> out(n);
-        ring3_host_reduce_f32(slot, r, out.data(), n);
+        ring_host_reduce4_f32(slot, r, out.data(), nullptr, n);
         for (size_t i = 0; i < n; ++i) {
             CHECK(bits(out[i]) == bits(ref_sum(seed, i)), "f32 rank %d n %zu i %zu", r, n, i);
         }
@@ -232,7 +231,7 @@ void check_allreduce_bf16(Cluster3& c, size_t n, uint64_t seed) {
             for (size_t i = 0; i < n; ++i) reinterpret_cast<uint16_t*>(tx)[i] = in(r, i);
         });
         std::vector<uint16_t> out(n);
-        ring3_host_reduce_bf16(slot, r, out.data(), n);
+        ring_host_reduce4_bf16(slot, r, out.data(), nullptr, n);
         for (size_t i = 0; i < n; ++i) {
             const float s = (bf16_to_float(in(0, i)) + bf16_to_float(in(1, i))) + bf16_to_float(in(2, i));
             CHECK(out[i] == float_to_bf16_rn(s), "bf16 rank %d n %zu i %zu", r, n, i);
@@ -246,7 +245,7 @@ void check_rsag(Cluster3& c, size_t n, uint64_t seed) {
             for (size_t i = 0; i < n; ++i) reinterpret_cast<float*>(tx)[i] = value(seed, r, i);
         });
         std::vector<uint16_t> out(n);
-        ring3_host_unpack_rsag(slot, r, out.data(), n);
+        ring_host_unpack_bf16ag(slot, r, nullptr, out.data(), n);
         for (size_t i = 0; i < n; ++i) {
             CHECK(out[i] == float_to_bf16_rn(ref_sum(seed, i)), "rsag rank %d n %zu i %zu", r, n, i);
         }
@@ -268,7 +267,7 @@ void check_prefill_rs(Cluster3& c, size_t third, uint64_t seed) {
         std::vector<float> own(third);
         for (size_t i = 0; i < third; ++i) own[i] = value(seed, r, base + i);
         std::vector<uint16_t> out(third);
-        ring3_host_reduce_rs(slot, r, own.data(), out.data(), third);
+        ring_host_reduce_rs_f32_to_bf16(slot, r, own.data(), out.data(), third);
         for (size_t i = 0; i < third; ++i) {
             CHECK(out[i] == float_to_bf16_rn(ref_sum(seed, base + i)), "rs rank %d third %zu i %zu", r, third, i);
         }
@@ -282,7 +281,7 @@ void check_allgather(Cluster3& c, GpuDirectRingOp op, size_t elems, uint32_t dty
             for (size_t i = 0; i < bytes; ++i) tx[i] = byte_value(seed, r, 3, i);
         });
         std::vector<uint8_t> out(3 * bytes);
-        ring3_host_unpack_allgather(slot, r, out.data(), bytes, bytes);
+        ring_host_unpack_allgather_bytes(slot, r, out.data(), bytes, bytes);
         for (int p = 0; p < 3; ++p) {
             for (size_t i = 0; i < bytes; ++i) {
                 CHECK(out[size_t(p) * bytes + i] == byte_value(seed, p, 3, i), "ag rank %d from %d i %zu", r, p, i);
@@ -300,7 +299,7 @@ void check_alltoall(Cluster3& c, size_t rows, uint32_t row_bytes, uint64_t seed)
             }
         });
         std::vector<uint8_t> out(3 * bytes);
-        ring3_host_unpack_alltoall(slot, r, out.data(), bytes);
+        ring_host_unpack_alltoall_bytes(slot, r, out.data(), bytes);
         for (int p = 0; p < 3; ++p) {
             for (size_t i = 0; i < bytes; ++i) {
                 CHECK(out[size_t(p) * bytes + i] == byte_value(seed, p, r, i), "a2a rank %d from %d i %zu", r, p, i);
@@ -340,10 +339,12 @@ void test_routing() {
 
 void test_third_partition() {
     for (size_t n = 1; n < 20000; n = n < 70 ? n + 1 : n * 3 / 2 + 1) {
-        const RingThirdPartition p = ring_make_third_partition(n);
-        CHECK(p.off[0] == 0 && p.off[1] == p.len[0] && p.off[2] == p.len[0] + p.len[1], "gap n %zu", n);
-        CHECK(p.off[2] + p.len[2] == n && p.off[1] % 4 == 0 && p.off[2] % 4 == 0, "tiling n %zu", n);
-        CHECK(p.len[2] >= p.len[0] && p.len[2] - p.len[0] < 12, "balance n %zu", n);
+        const RingQuarterPartition p = ring_make_partition(n, 3);
+        CHECK(p.q_off[0] == 0 && p.q_off[1] == p.q_len[0] && p.q_off[2] == p.q_len[0] + p.q_len[1], "gap n %zu", n);
+        CHECK(p.q_off[2] + p.q_len[2] == n && p.q_off[1] % 4 == 0 && p.q_off[2] % 4 == 0, "tiling n %zu", n);
+        CHECK(p.q_len[2] >= p.q_len[0] && p.q_len[2] - p.q_len[0] < 12, "balance n %zu", n);
+        const RingQuarterPartition a = ring_make_partition(n, 4), b = ring_make_quarter_partition(n);
+        CHECK(std::memcmp(&a, &b, sizeof(a)) == 0, "four parts must match the device partition, n %zu", n);
     }
     std::printf("[PASS] test_third_partition\n");
 }
@@ -384,8 +385,12 @@ void test_setup_bounds() {
     DirectFabric df;
     Link a(df, fabric, 0, 1, 4096), b(df, fabric, 0, 2, 4096);
     RdmaDirect4MeshT<Link> mesh;
-    CHECK(!mesh.init_ring3(3, &a, &b) && !mesh.init_ring3(0, &a, nullptr) && !mesh.init_ring3(0, &a, &a), "bad ring3");
-    CHECK(mesh.init_ring3(0, &a, &b) && mesh.world_size() == 3 && mesh.supports_direct_mr() && !mesh.is_ring4(),
+    const auto init3 = [&](int r, Link* next, Link* prev) {
+        Link* const links[]{next, prev};
+        return mesh.init(r, 3, links);
+    };
+    CHECK(!init3(3, &a, &b) && !init3(0, &a, nullptr) && !init3(0, &a, &a), "bad ring3");
+    CHECK(init3(0, &a, &b) && mesh.world_size() == 3 && mesh.supports_direct_mr() && !mesh.is_ring4(),
           "ring3");
     CHECK(!mesh.post_direct_write_with_flag(3, 0, 0, 0, 0, 0, 1, 1) && mesh.poll_direct_send_cq(3, 0, nullptr, 0) < 0,
           "rank 3 does not exist");
@@ -461,7 +466,7 @@ void test_rendezvous_with_slow_rank() {
             // The slot's previous payload has to be intact until this rank enters `s`.
             if (s > kGpuDirectRingSlots) {
                 const uint64_t old = s - kGpuDirectRingSlots;
-                CHECK(ring3_host_wait_slot(ctrl, old), "wait");
+                CHECK(ring_host_wait_slot(ctrl, old), "wait");
                 const GpuDirectRingSlot& slot = c.next_slot(r);
                 for (int k = 0; k < 2; ++k) {
                     const int p = ring_peer_rank(r, k, 3);
@@ -478,7 +483,7 @@ void test_rendezvous_with_slow_rank() {
             CHECK(ring_host_try_submit_slot(ctrl, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, bytes, 1,
                                             kRingFlagRsbalDualRail, &seq) && seq == s, "submit");
         }
-        CHECK(ring3_host_wait_slot(ctrl, kOps), "drain");
+        CHECK(ring_host_wait_slot(ctrl, kOps), "drain");
     });
     CHECK(c.direct_fabric.early_writes == 0u, "%llu early writes",
           static_cast<unsigned long long>(c.direct_fabric.early_writes.load()));
@@ -500,7 +505,8 @@ void test_reduction_semantics() {
     const float r1[] = {-1e8f, -0.0f, -inf, 0.00390625f, 1.0f, std::ldexp(1.0f, -8)};
     const float r2[] = {1.0f, -0.0f, 1.0f, 0.0f, 1.0f, std::ldexp(1.0f, -20)};
     uint16_t out[6];
-    ring3_add3_f32_to_bf16(r0, r1, r2, out, 6);
+    const float* const r[4]{r0, r1, r2, nullptr};
+    ds41_ring_add_ranks_f32_to_bf16_rn(r, 3, 0, out, 6);
     CHECK(out[0] == 0x3F80u, "(1e8 - 1e8) + 1 must be 1, got %04x", out[0]);
     CHECK(out[1] == 0x8000u, "three negative zeros stay negative");
     CHECK(out[2] == 0x7FFFu && out[4] == 0x7FFFu, "canonical NaN");
@@ -686,7 +692,7 @@ void test_fail_closed() {
         Cluster3 c(true, 65536, 65536, 65536);
         uint64_t seq = 0;
         CHECK(ring_host_try_submit_slot(c.ctrl(1), op, 64, 0, 0, &seq), "submit");
-        CHECK(!ring3_host_wait_slot(c.ctrl(1), seq), "op %u must fail", unsigned(op));
+        CHECK(!ring_host_wait_slot(c.ctrl(1), seq), "op %u must fail", unsigned(op));
         CHECK((ring_host_load_acquire_u32(&c.ctrl(1)->fault) & kRingStatusInvalidOp) != 0u, "op %u fault", unsigned(op));
         CHECK(c.direct_fabric.payload_bytes == 0u, "op %u reached the wire", unsigned(op));
     }
@@ -701,7 +707,7 @@ void test_fail_closed() {
         Cluster3 c(true, 65536, 65536, 65536);
         uint64_t seq = 0;
         CHECK(ring_host_try_submit_slot(c.ctrl(0), b.op, b.n, b.dtype, 0, &seq), "submit");
-        CHECK(!ring3_host_wait_slot(c.ctrl(0), seq), "op %u n %llu must fail", unsigned(b.op),
+        CHECK(!ring_host_wait_slot(c.ctrl(0), seq), "op %u n %llu must fail", unsigned(b.op),
               static_cast<unsigned long long>(b.n));
         CHECK((ring_host_load_acquire_u32(&c.ctrl(0)->fault) & kRingStatusInvalidBounds) != 0u, "bounds fault");
         CHECK(c.direct_fabric.payload_bytes == 0u, "invalid op reached the wire");
@@ -712,7 +718,7 @@ void test_fail_closed() {
     uint64_t seq = 0;
     CHECK(ring_host_try_submit_slot(c.ctrl(0), GpuDirectRingOp::ALLREDUCE_F32_1HOP, 32768, 4, kRingFlagRsbalDualRail,
                                     &seq), "submit");
-    CHECK(!ring3_host_wait_slot(c.ctrl(0), seq), "failed rail");
+    CHECK(!ring_host_wait_slot(c.ctrl(0), seq), "failed rail");
     CHECK(c.ctrl(0)->slots[0].send_done_seq == 0u, "send credit released after a failed post");
     std::printf("[PASS] test_fail_closed\n");
 }
