@@ -381,7 +381,7 @@ validate_config() {
       DS41_ENGRAM_CACHE_MIB=*)
         [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 24576 )); } \
           || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..24576" ;;
-      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*)
+      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_PREFILL_W1W3_PIPE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "${p%%=*} must be 0 or 1" ;;
       DS41_C1_DUAL_CONF_C=*|DS41_C1_DUAL_CONF_P=*)
         [[ "${p#*=}" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v a="${p#*=}" 'BEGIN { exit !(a >= 0.0 && a <= 1.0) }' \
@@ -474,7 +474,7 @@ mode_summary() {
   else
     vis_str=" | vision=off"
   fi
-  printf 'ds41-fast v0.13.1 TP4 | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
+  printf 'ds41-fast v0.14.0 TP4 | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
     "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }
 
@@ -483,17 +483,17 @@ warn_legacy_config() {
   lib_lc="$(printf '%s' "$DS41_LIB" | tr '[:upper:]' '[:lower:]')"
   cuda_dir_lc="$(printf '%s' "${DS41_CUDA_LIB_DIR:-}" | tr '[:upper:]' '[:lower:]')"
   if [[ "$lib_lc" == *cuda130* || "$lib_lc" == *cu130* || "$cuda_dir_lc" == *cuda-13.0* || "$cuda_dir_lc" == *cuda130* ]]; then
-    echo "WARNING: CUDA 13.0 compatibility build/runtime detected (${DS41_LIB}). Prefill and decode are slower than CUDA 13.5 on GB10; upgrade to CUDA 13.5 and libds41_fast-v0.13.1-sm121a-cuda135.so for full speed." >&2
+    echo "WARNING: CUDA 13.0 compatibility build/runtime detected (${DS41_LIB}). Prefill and decode are slower than CUDA 13.5 on GB10; upgrade to CUDA 13.5 and libds41_fast-v0.14.0-sm121a-cuda135.so for full speed." >&2
   fi
   local old_bins=() p base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    if [[ "$base" =~ (v0\.[6-9]|v0\.1[0-2]|v0\.13\.0|v0[6-9]0|v01[0-2]|v0130) ]]; then
+    if [[ "$base" =~ (v0\.[6-9]|v0\.1[0-3]|v0[6-9]0|v01[0-3]) ]]; then
       old_bins+=("$base")
     fi
   done
   if (( ${#old_bins[@]} > 0 )); then
-    echo "WARNING: cluster.conf points to an older ds41-fast binary (${old_bins[*]}); update both ds41-serve and libds41_fast.so to v0.13.1 on all 4 nodes." >&2
+    echo "WARNING: cluster.conf points to an older ds41-fast binary (${old_bins[*]}); update both ds41-serve and libds41_fast.so to v0.14.0 on all 4 nodes." >&2
   fi
   local disabled=() entry
   for entry in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
@@ -501,7 +501,9 @@ warn_legacy_config() {
       DS41_SPEC_K=0|DS41_KV_VMM=0|DS41_CONC_UNIFY=0|DS41_PREFILL_SLICE_ADAPTIVE=0|DS41_C1_TREE_COST_V2=0|DS41_C1_DUAL_CONF_CUTOFF=0|DS41_C1_ADAPT_DEPTH=0|DS41_C1_PLD=0|DS41_LMHEAD_PDL=0|DS41_KV_BATCH_SNAPSHOT=0|DS41_GRAPH_NODE_PRIO=1|\
       DS41_PREFILL_SRTF=0|DS41_C64_K0_MIN_SLOTS=48|DS41_C64_COPY_ONLY=0|DS41_DECODE_MAX_M=96|DS41_PREFIX_INFLIGHT_SHARE=0|DS41_PREFIX_CLASS_MIN_M=0|DS41_PREFIX_CLASS_MIN_M=4096|\
       DS41_PREFIX_MICRO_CONT=0|DS41_CSA2_SHARED_BIGM=0|DS41_DECODE_M32_FAST=0|DS41_PREFILL_INDEXER_Q8=0|DS41_H16_HOIST_SHARED_W2_A=1|\
-      DS41_C1_OPT_TREE=0|DS41_DSPARK_C8_ADAPT_BLK=0|DS41_DSPARK_C2_ADAPT_K7=0|DS41_DSPARK_K7_PROTECT_MASK=0|DS41_LMHEAD_G16=0)
+      DS41_C1_OPT_TREE=0|DS41_DSPARK_C8_ADAPT_BLK=0|DS41_DSPARK_C2_ADAPT_K7=0|DS41_DSPARK_K7_PROTECT_MASK=0|DS41_LMHEAD_G16=0|\
+      DS41_L2PF_W1_WQB_TAIL=0|DS41_PREFILL_W1W3_PIPE=0|DS41_LMHEAD_G16_MAX_M=0|DS41_LMHEAD_G16_MAX_M=16|DS41_DECODE_M64_FAST=0|\
+      DS41_FORCE_PREFILL_FAST=0|DS41_DSPARK_PREP_FAST=0|DS41_DSPARK_HEAD_G16=0)
         disabled+=("$entry")
         ;;
     esac

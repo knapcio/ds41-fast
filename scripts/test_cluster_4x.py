@@ -34,7 +34,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.13.1 TP4", out)
+            self.assertIn("v0.14.0 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -351,7 +351,8 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn(disabled, self.stderr)
         for version, old in (("v0.9.0", True), ("v0.10.1", True), ("v0.11.0", True), ("v0.11.1", True),
                              ("v0110", True), ("v0.12.0", True), ("v0120", True), ("v0.13.0", True), ("v0130", True),
-                             ("v0.13.1", False), ("v0131", False)):
+                             ("v0.13.1", True), ("v0131", True),
+                             ("v0.14.0", False), ("v0140", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
@@ -359,19 +360,22 @@ class LauncherTests(unittest.TestCase):
         for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M",
                      "DS41_PREFIX_MICRO_CONT", "DS41_CSA2_SHARED_BIGM", "DS41_DECODE_M32_FAST",
                      "DS41_PREFILL_INDEXER_Q8", "DS41_C1_OPT_TREE", "DS41_DSPARK_C8_ADAPT_BLK",
-                     "DS41_DSPARK_C2_ADAPT_K7", "DS41_DSPARK_K7_PROTECT_MASK", "DS41_LMHEAD_G16"):
+                     "DS41_DSPARK_C2_ADAPT_K7", "DS41_DSPARK_K7_PROTECT_MASK", "DS41_LMHEAD_G16",
+                     "DS41_L2PF_W1_WQB_TAIL", "DS41_PREFILL_W1W3_PIPE", "DS41_LMHEAD_G16_MAX_M", "DS41_DECODE_M64_FAST",
+                     "DS41_FORCE_PREFILL_FAST", "DS41_DSPARK_PREP_FAST", "DS41_DSPARK_HEAD_G16"):
             with self.subTest(flag=flag):
                 self.invoke(config=f"DS41_ENV=({flag}=0)\n")
                 self.assertIn(f"{disabled} ({flag}=0)", self.stderr)
         legacy = ("DS41_C64_K0_MIN_SLOTS=48 DS41_DECODE_MAX_M=96 DS41_PREFIX_CLASS_MIN_M=4096 "
-                  "DS41_H16_HOIST_SHARED_W2_A=1")
+                  "DS41_H16_HOIST_SHARED_W2_A=1 DS41_LMHEAD_G16_MAX_M=16")
         self.invoke(config=f"DS41_ENV=({legacy})\n")
         self.assertIn(f"{disabled} ({legacy})", self.stderr)
         for env in ("DS41_C64_K0_MIN_SLOTS=0 DS41_PREFIX_CLASS_MIN_M=7168 DS41_PREFIX_MICRO_CONT=1",
                     "DS41_CSA2_SHARED_BIGM=1",
                     "DS41_DECODE_M32_FAST=14 DS41_PREFILL_INDEXER_Q8=1 DS41_H16_HOIST_SHARED_W2_A=0",
                     "DS41_C1_OPT_TREE=1 DS41_DSPARK_C8_ADAPT_BLK=1 DS41_DSPARK_C2_ADAPT_K7=1 DS41_DSPARK_K7_PROTECT_MASK=1",
-                    "DS41_C1_RDMA_STRIPE=0 DS41_LMHEAD_G16=1 DS41_L2PF_W1_WQB_TAIL=0"):
+                    "DS41_C1_RDMA_STRIPE=0 DS41_LMHEAD_G16=1 DS41_LMHEAD_G16_MAX_M=64 DS41_L2PF_W1_WQB_TAIL=1",
+                    "DS41_PREFILL_W1W3_PIPE=1 DS41_DECODE_M64_FAST=14 DS41_FORCE_PREFILL_FAST=15 DS41_DSPARK_PREP_FAST=1 DS41_DSPARK_HEAD_G16=1"):
             with self.subTest(env=env):
                 self.invoke(config=f"DS41_ENV=({env})\n")
                 self.assertNotIn(disabled, self.stderr)
@@ -379,7 +383,7 @@ class LauncherTests(unittest.TestCase):
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.13.1 TP4", out)
+        self.assertIn("v0.14.0 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)
