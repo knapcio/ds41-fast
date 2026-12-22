@@ -37,7 +37,7 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     release_enc_cqsp64_weights();
     const bool enc_want = env_enc_cqsp64();
     const bool dec_want = ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
-    if (!weights_ || weights_->world_size() != kWorldSize || (!enc_want && !dec_want)) {
+    if (!weights_ || !tp_policy_.sp_prefill || (!enc_want && !dec_want)) {
         return false;
     }
 
@@ -218,7 +218,7 @@ bool Ds41Tp4Runtime::ensure_enc_cqsp64_sharded_gathered(std::string* err_out, bo
     if (fatal_out) *fatal_out = false;
     if (!enc_cqsp64_needs_lazy_gather_) return enc_cqsp64_enabled_;
     enc_cqsp64_needs_lazy_gather_ = false;
-    if (!weights_ || weights_->world_size() != kWorldSize || !env_enc_cqsp64() ||
+    if (!weights_ || !tp_policy_.sp_prefill || !env_enc_cqsp64() ||
         !static_cast<bool>(comm_.allgather_bytes) || enc_cqsp64_num_sharded_ <= 0) {
         return enc_cqsp64_enabled_;
     }
@@ -255,7 +255,7 @@ bool Ds41Tp4Runtime::ensure_dec_cqsp64_sharded_gathered(std::string* err_out, bo
     if (fatal_out) *fatal_out = false;
     if (!dec_cqsp64_needs_lazy_gather_) return dec_cqsp64_enabled_;
     dec_cqsp64_needs_lazy_gather_ = false;
-    if (!weights_ || weights_->world_size() != kWorldSize || !ds41::prefill_cqsp64::env_dec_cqsp64_enabled() ||
+    if (!weights_ || !tp_policy_.sp_prefill || !ds41::prefill_cqsp64::env_dec_cqsp64_enabled() ||
         !static_cast<bool>(comm_.allgather_bytes) || dec_cqsp64_num_sharded_ <= 0) {
         return dec_cqsp64_enabled_;
     }

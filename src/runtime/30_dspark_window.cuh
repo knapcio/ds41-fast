@@ -301,7 +301,7 @@ bool Ds41Tp4Runtime::should_shard_dspark_main_proj(int count) const noexcept {
     return d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr &&
            count >= 1 && count <= sharded_max_m_ &&
            count <= ds41::sharded::kShardMainProjMaxM &&
-           weights_->world_size() == kWorldSize &&
+           tp_policy_.sharded_main_proj &&
            static_cast<bool>(comm_.allgather_bf16) &&
            (kHiddenSize % 128) == 0 &&
            dspark_shard_main_proj_;
@@ -316,7 +316,7 @@ bool Ds41Tp4Runtime::should_shard_dspark_qkv(int count) const noexcept {
     const int W = weights_->world_size();
     const bool freeze = a1_prologue_commit_fix_ || (W > 1);
     if (freeze) {
-        return W == kWorldSize &&
+        return tp_policy_.sharded_qkv &&
                static_cast<bool>(comm_.allgather_bf16) &&
                dspark_shard_qkv_ &&
                count <= dspark_shard_qkv_max_m_ &&

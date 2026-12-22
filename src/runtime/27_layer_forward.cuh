@@ -880,7 +880,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const bool want_pdl_attn_to_ffn =
         can_fuse_smallm_attn_to_ffn && !glp_hc_fold_layer_active(layer_id) &&
         (M_q > 0) && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
-        (H == kHiddenSize) && (weights_->world_size() == kWorldSize) &&
+        (H == kHiddenSize) && tp_policy_.fused_mhc_epilogue &&
         env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
         static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
 
@@ -1294,7 +1294,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
     const bool want_pdl_ffn_to_next =
         can_fuse_smallm_ffn_to_next && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
-        (H == kHiddenSize) && (weights_->world_size() == kWorldSize) &&
+        (H == kHiddenSize) && tp_policy_.fused_mhc_epilogue &&
         env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
         static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
 

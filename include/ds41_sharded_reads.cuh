@@ -16,6 +16,8 @@
 // stays minimal and merge-friendly.
 // ============================================================================
 
+#include "ds41_tp_policy.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -74,7 +76,7 @@ inline bool should_shard_engram_wkv(
     bool sp_active,
     bool rows192 = false
 ) noexcept {
-    return world_size == 4 &&
+    return ds41::tp::tp_feature_policy(world_size).sharded_engram &&
            has_allgather_bf16 &&
            !sp_active &&
            M >= 1 && M <= (rows192 ? kShardRows192MaxM : kShardEngramWkvMaxM) &&
@@ -94,7 +96,7 @@ inline bool should_shard_qkv(
     bool rows192 = false
 ) noexcept {
     const int limit = env_shard_qkv_max_m();
-    return world_size == 4 &&
+    return ds41::tp::tp_feature_policy(world_size).sharded_qkv &&
            has_allgather_bf16 &&
            !sp_active &&
            M >= 1 && M <= (rows192 && limit == kShardQkvHardMaxM ? kShardRows192MaxM : limit) &&
@@ -123,7 +125,7 @@ inline bool should_shard_main_proj(
     bool has_allgather_bf16,
     bool ring_decode_ag_default
 ) noexcept {
-    return world_size == 4 &&
+    return ds41::tp::tp_feature_policy(world_size).sharded_main_proj &&
            has_allgather_bf16 &&
            count >= 1 && count <= kShardMainProjMaxM &&
            N > 0 && (N % 128) == 0 &&

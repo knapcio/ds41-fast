@@ -43,6 +43,7 @@
 #include "ds41_pack.h"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -115,7 +116,7 @@ inline bool can_use_p17f_mhc_behind_ar(
     int H
 ) noexcept {
     return p17f_on &&
-           (world_size == ds41::kWorldSize) &&
+           ds41::tp::tp_feature_policy(world_size).mhc_behind_ar &&
            has_aux_stream &&
            has_mhc_events &&
            has_fused_ring_hook &&

@@ -30,6 +30,14 @@ constexpr bool lpt_width(int inter_rank) noexcept {
     return inter_rank == 512 || inter_rank == kMoeInterPerRank;
 }
 
+// Widths of the fast DSpark MoE body. Others take run_dspark_moe_sublayer().
+constexpr bool dspark_fast_width(int inter_rank) noexcept {
+    return inter_rank == 512 || inter_rank == kMoeInterPerRank;
+}
+
+// Width of the pipelined prefill W1/W3 kernel.
+constexpr bool w1w3_pipe_width(int inter_rank) noexcept { return inter_rank == kMoeInterPerRank; }
+
 // Width 768 runs p13c at every M: no other W2 kernel is built for it, and only p13c lets the pair buffer
 // stay capped (pair_out_rows below). So no routing switch may turn it off.
 constexpr bool p13c_only(int inter_rank, int hidden) noexcept {

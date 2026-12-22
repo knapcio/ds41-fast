@@ -7,7 +7,9 @@ and src/engine unless ALLOWED names them with a reason, and rejects ALLOWED entr
 match anything. It also checks that src/runtime/26_moe.cuh takes its width rules from
 ds41_moe_w2_geom.hpp, that the LPT and wormhole launchers refuse other widths, and that the pack is
 checked with ds41_tp_weight_check.hpp when it is bound. ClusterMesh must use the cabling helpers of
-ds41_mesh3.hpp and tell the other ranks which links it uses.
+ds41_mesh3.hpp and tell the other ranks which links it uses. ds41_tp_policy.hpp decides which features
+run at which world size, so a comparison of the world size with 3 or 4 is rejected unless WORLD_ALLOWED
+names it, and the peer order of ds41_tp_layout.hpp must not be written out again.
 
 It reads one expression at a time: an offset built from a renamed rank variable gets past it.
 """
@@ -59,6 +61,28 @@ ALLOWED = (
 )
 
 
+# A comparison of the world size with a number other than 1 or 2, and the three-rank peer order by hand.
+WORLD_LITERAL = re.compile(r"(?<![\w.])(?:[A-Za-z_]\w*(?:\.|->))*(?:world_size\(\)|world_size_?|world_?|W)\s*(?:==|!=|<|>=)\s*"
+                           r"(?:static_cast<\w+>\(\s*)?(?:[34]u?\b|(?:\w+::)*k\w*WorldSize\b)")
+PEER_ORDER = re.compile(r"\brank_?\s*\+\s*[12]\w*\s*\)\s*%\s*3\b")
+# (file, code on the same line, how often, reason)
+WORLD_ALLOWED = (
+    ("22_init_lifecycle.cuh", "if (weights_->world_size() == 3) {", 1, "prints the policy"),
+    ("22_init_lifecycle.cuh", "if (W != kWorldSize || V_local * W != ds41::b2::V) {", 1, "adapter file of four vocabulary shards"),
+    ("06_cluster_mesh.cuh", "world_size_ != 4", 36, "precondition of a four-rank algorithm"),
+    ("06_cluster_mesh.cuh", "if (world_size_ != static_cast<int>(ds41::comm::kGpuDirectRingWorldSize)) ", 2,
+     "precondition of the slab exchange and the vision broadcast"),
+    ("06_cluster_mesh.cuh", "const int hops = (world_size_ == 4) ? 2 : 1;", 3, "rounds of the host hypercube"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 4 && num_elems >= 16u) {", 1, "split of the host all-reduce"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 4) {", 1, "second round of the host all-gather"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 3)", 4, "host collectives of the triangle"),
+    ("06_cluster_mesh.cuh", "if (world_size == 3", 5, "cabling and handshake of the triangle"),
+    ("07_engram_store.cuh", "world_size == 3", 2, "Engram owner map of three ranks"),
+    ("14_c_api.cuh", "cfg->world_size == 3u", 2, "experimental notice and engine name"),
+    ("14_c_api.cuh", "if (pack_is_sharded && cfg->world_size != ds41::vision_tp::kVisionTpWorldSize) {", 1, "vision pack cut for four ranks"),
+)
+
+
 def strip_comments(text):
     """Blank out comments and string literals but keep the line numbers."""
     pat = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.S)
@@ -89,6 +113,27 @@ def check_offsets():
                 errors.append(f"{path.relative_to(ROOT)}:{line}: `{what}` is wrong for uneven shards. Use "
                               "ds41_tp_layout.hpp, or add it to ALLOWED with the reason it is safe")
     errors += [f"ALLOWED entry matches nothing, remove it: {ALLOWED[i][:2]}" for i in range(len(ALLOWED)) if i not in used]
+    return errors
+
+
+def check_world_literals():
+    """Every other comparison belongs in ds41_tp_policy.hpp, where the boot log sees it."""
+    errors, used = [], [0] * len(WORLD_ALLOWED)
+    for path in sorted(p for d in SCANNED for p in (ROOT / d).iterdir() if p.is_file()):
+        where = path.relative_to(ROOT)
+        for n, line in enumerate(strip_comments(path.read_text(encoding="utf-8")).split("\n"), 1):
+            if PEER_ORDER.search(line):
+                errors.append(f"{where}:{n}: use ds41::tp::peer_rank() for the peer order")
+            if not WORLD_LITERAL.search(line):
+                continue
+            hit = next((i for i, (f, code, _, _) in enumerate(WORLD_ALLOWED) if f == path.name and code in line), None)
+            if hit is None:
+                errors.append(f"{where}:{n}: `{line.strip()[:90]}` compares the world size with a number. "
+                              "Add the feature to ds41_tp_policy.hpp and use its field")
+            else:
+                used[hit] += 1
+    errors += [f"WORLD_ALLOWED {f}: `{code}` matches {got} lines, expected {want}"
+               for (f, code, want, _), got in zip(WORLD_ALLOWED, used) if got != want]
     return errors
 
 
@@ -182,6 +227,13 @@ def self_test():
     ):
         got = [x for _, x in scan(code)]
         assert got == want, (code, got, want)
+    for code, want in (
+        ("if (weights_->world_size() == 4) {", True), ("(W == kWorldSize) &&", True), ("cfg->world_size == 4u", True),
+        ("world_size_ != static_cast<int>(ds41::comm::kGpuDirectRingWorldSize)", True), ("rt.weights_->world_size() != 4", True),
+        ("engine->cfg.world_size == 4 &&", True), ("if (W > 1)", False), ("world_size_ <= 1", False), ("W == 1", False),
+        ("TOTAL_W == 4", False),
+    ):
+        assert bool(WORLD_LITERAL.search(code)) == want, code
 
 
 def main():
@@ -189,6 +241,7 @@ def main():
     moe = strip_comments((ROOT / "src/runtime/26_moe.cuh").read_text(encoding="utf-8"))
     headers = {h: strip_comments((ROOT / h).read_text(encoding="utf-8")) for h in LAUNCHERS}
     errors = check_offsets() + check_moe_width_rules(moe, headers)
+    errors += check_world_literals()
     errors += check_wiring(lambda path: strip_comments((ROOT / path).read_text(encoding="utf-8")))
     for e in errors:
         print(f"[FAIL] {e}", file=sys.stderr)

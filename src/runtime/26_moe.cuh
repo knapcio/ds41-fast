@@ -374,7 +374,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         ? 0 : ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
     const bool two_wave_ready =
         (lpt_wh_w0_cols > 0) && (H == ds41::comm::kRingWormholeHiddenSize) &&
-        (weights_->world_size() == kWorldSize) &&
+        tp_policy_.direct_mr &&
         comm_.lpt_wormhole_2wave_enabled &&
         comm_.wormhole_high_m_rsag_enabled &&
         (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
@@ -402,7 +402,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         (!use_lpt_wormhole_2w) &&
         decode_schedule && (!sp_active) &&
         use_p13c_decode_moe_pre && lpt_width_ok && (H == ds41::comm::kRingWormholeHiddenSize) &&
-        (weights_->world_size() == kWorldSize) &&
+        tp_policy_.direct_mr &&
         comm_.wormhole_roce_enabled &&
         (comm_.wormhole_ring_ctrl_dev != nullptr) &&
         (comm_.wormhole_ring_dev_state != nullptr) &&
@@ -2175,7 +2175,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 lpt_dmr_sink.M         = M;
                 lpt_dmr_sink.w0_cols   = lpt_wh_w0_cols;
             } else if (comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
-                       (H == ds41::comm::kRingWormholeHiddenSize) && (weights_->world_size() == kWorldSize) &&
+                       (H == ds41::comm::kRingWormholeHiddenSize) && tp_policy_.direct_mr &&
                        (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
                        (comm_.direct_mr_ring_dev_state != nullptr) &&
                        static_cast<bool>(comm_.direct_mr_select_op) &&

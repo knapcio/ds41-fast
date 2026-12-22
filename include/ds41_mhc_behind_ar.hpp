@@ -39,6 +39,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_tp_policy.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -331,7 +332,7 @@ inline bool can_defer_mhc_behind_ar(const MhcBehindArPolicyInput& in) noexcept {
     if (in.force_prefill_kernels || in.sp_active) return false;
     if (in.M <= 0 || in.M > kMhcBehindArMaxM || in.M_q != in.M) return false;
     if ((in.H & 63) != 0 || in.H < 2560) return false;
-    if (in.world_size != ds41::kWorldSize) return false;
+    if (!ds41::tp::tp_feature_policy(in.world_size).mhc_behind_ar) return false;
     if (!in.ar_overlap_supported) return false;
     if (!in.hc_fn_is_f32 || !in.norm_is_bf16) return false;
     if (!in.has_dedicated_scratch) return false;

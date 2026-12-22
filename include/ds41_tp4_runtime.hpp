@@ -79,6 +79,7 @@
 #include "ds41_rdma.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_tp_layout.hpp"
+#include "ds41_tp_policy.hpp"
 #include "ds41_tp_weight_check.hpp"
 #include "ds41_vmm_loader.hpp"
 
@@ -3154,6 +3155,7 @@ private:
     unsigned long long*       d_slice_sum_ = nullptr;  // [1] test checksums only
 
     const Ds41ModelWeights* weights_ = nullptr;
+    ds41::tp::TpFeaturePolicy tp_policy_{}; // what exists at this world size, set by init()
     ForwardConfig           cfg_{};
     Tp4CommHooks            comm_{};
     EngramRuntimeProvider   engram_{};

@@ -1061,7 +1061,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                             /*is_cqsp_local_only=*/false,
                             mb.m, max_c_len, env_strided_enc_indexer_min_clen()) &&
                         (env_batch_invariant_exact() == 0 || mb.m > 1024) &&
-                        (W == 4) && use_longctx && (L < kCandidateSourceLayer) &&
+                        tp_policy_.sp_prefill && use_longctx && (L < kCandidateSourceLayer) &&
                         ((mb.m & 15) == 0) && ((mb.m_sp_stride & 3) == 0) && (mb.m_sp_stride >= 4) &&
                         (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
                         (d_c4_pos_sp_ != nullptr) && (d_c4_slot_sp_ != nullptr);
@@ -1546,7 +1546,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                             cq_local_only,
                             mb.m, max_c_len, env_strided_enc_indexer_min_clen()) &&
                         (env_batch_invariant_exact() == 0 || mb.m > 1024) &&
-                        (W == 4) && use_longctx && (L < kCandidateSourceLayer) &&
+                        tp_policy_.sp_prefill && use_longctx && (L < kCandidateSourceLayer) &&
                         ((mb.m & 15) == 0) && ((mb.m_sp_stride & 3) == 0) && (mb.m_sp_stride >= 4) &&
                         (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
                         (d_c4_pos_sp_ != nullptr) && (d_c4_slot_sp_ != nullptr);
@@ -2560,7 +2560,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             if (cqsp_fatal) return false;
         }
         const bool use_enc_cqsp64_L =
-            (W == 4) && env_enc_cqsp64() && enc_cqsp64_layer_ready(L) &&
+            tp_policy_.sp_prefill && env_enc_cqsp64() && enc_cqsp64_layer_ready(L) &&
             ds41::prefill_cqsp64::cqsp64_scratch_fits(Ma_sp_stride, Ma_sp_stride, cfg_.max_batch_tokens, W) &&
             ds41::prefill_cqsp64::cqsp64_scratch_fits(Mb_sp_stride, Mb_sp_stride, cfg_.max_batch_tokens, W) &&
             (kv_pool_.d_comp_kv_fp4_pool() != nullptr || compress_ratio_for_layer(L) == 0) &&

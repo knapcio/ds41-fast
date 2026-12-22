@@ -34,6 +34,7 @@
 
 #include "ds41_config.h"
 #include "ds41_fp4_e2m1.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -143,7 +144,7 @@ inline bool can_use_dspark_direct_mr_qkv(
     size_t slot_rx_bytes
 ) noexcept {
     return env_enabled &&
-           (world_size == ds41::kWorldSize) &&
+           ds41::tp::tp_feature_policy(world_size).direct_mr &&
            decode_direct_mr_enabled &&
            ring_ctrl_ready &&
            ring_ds_ready &&
@@ -166,7 +167,7 @@ inline bool can_use_dspark_direct_mr_1wave(
     int H
 ) noexcept {
     return env_enabled &&
-           (world_size == ds41::kWorldSize) &&
+           ds41::tp::tp_feature_policy(world_size).direct_mr &&
            decode_direct_mr_enabled &&
            ring_ctrl_ready &&
            ring_ds_ready &&

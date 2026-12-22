@@ -23,6 +23,7 @@
 #include "ds41_config.h"
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -314,7 +315,7 @@ inline Paired32kPlan plan_paired_32k(const Paired32kPlanInput& in) noexcept {
     Paired32kPlan out{};
     if (!in.feature_enabled)       { out.reject_reason = "flag_off"; return out; }
     if (!in.cluster_agreed_ready)  { out.reject_reason = "scratch_not_ready"; return out; }
-    if (in.world_size != kWorldSize) { out.reject_reason = "not_tp4"; return out; }
+    if (!ds41::tp::tp_feature_policy(in.world_size).sp_prefill) { out.reject_reason = "not_tp4"; return out; }
     if (!in.sp_prefill_enabled)    { out.reject_reason = "sp_prefill_off"; return out; }
     if (in.max_prefill_chunk != kFullChunkTokens) { out.reject_reason = "chunk_not_16k"; return out; }
     if (in.resident_decoders != 0) { out.reject_reason = "decoders_active"; return out; }

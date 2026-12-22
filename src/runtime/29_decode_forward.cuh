@@ -696,7 +696,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (test_poison.on && !from_l20) poison_checked_buffers(/*latents_only=*/false);
 #endif
     const bool cqsp64_might_run =
-        (weights_->world_size() == 4) && enc_cqsp64_enabled_ && env_enc_cqsp64() &&
+        tp_policy_.sp_prefill && enc_cqsp64_enabled_ && env_enc_cqsp64() &&
         (cfg_.start_layer < kNumEncoderLayers);
     const bool use_inline_win_prev =
         contiguous_single_slot && !kv_pool_.has_active_fork() && is_prefill_for_win &&
@@ -851,7 +851,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             const char* sp_e = std::getenv("DS41_SP_PREFILL");
             const bool sp_on = (!sp_e || sp_e[0] == '\0' || std::atoi(sp_e) != 0);
             // Pre-arm only when hardware L2 pinning will actually be used (M >= 16384 or SP banded overlap!)
-            if (M >= 16384 || (weights_->world_size() == kWorldSize && sp_on)) {
+            if (M >= 16384 || (tp_policy_.sp_prefill && sp_on)) {
                 want_pin = p15q_pin;
             }
         }
@@ -1387,7 +1387,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             gkey_base.segment            = kDecodeGraphSegmentFull;
             const bool use_graph_ring_argmax =
                 do_head && !skip_target_sample_eff &&
-                (weights_->world_size() == kWorldSize) &&
+                tp_policy_.gpu_merge &&
                 static_cast<bool>(comm_.allgather_decode_bytes) &&
                 comm_.allgather_decode_bytes_graph_capturable &&
                 (d_lm_arg_local_ != nullptr) && (d_lm_arg_gather_ != nullptr) &&
@@ -1845,7 +1845,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     auto sp_eligible = [&](int m_cur) noexcept -> bool {
         return sp_env_on &&
                comm_.sp_prefill_enabled &&
-               (weights_->world_size() == 4) &&
+               tp_policy_.sp_prefill &&
                static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                static_cast<bool>(comm_.allgather_bytes) &&
                (m_cur >= sp_min_m);
@@ -1855,7 +1855,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     auto sp_ced_continue_eligible = [&](int m_cur) noexcept -> bool {
         return sp_env_on &&
                comm_.sp_prefill_enabled &&
-               (weights_->world_size() == 4) &&
+               tp_policy_.sp_prefill &&
                static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                static_cast<bool>(comm_.allgather_bytes) &&
                (m_cur >= sp_ced_cont_min_m);
@@ -1943,7 +1943,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         bool local_pp_ok = false;
         uint64_t pp_wire = 0ULL;
         const bool pp_entry_ok =
-            single_slot_contig && (weights_->world_size() == 4) &&
+            single_slot_contig && tp_policy_.sp_prefill &&
             (comm_stream_ != nullptr) && env_sp_wo_a2a() &&
             static_cast<bool>(comm_.alltoall_bytes) &&
             static_cast<bool>(comm_.allgather_bytes) &&
@@ -3952,7 +3952,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         // hypercube comparisons after the existing sync. M>=16 ensures
         // room for four candidates in the pinned max_M staging buffer.
         const bool ring_prompt = last_only && !has_grammar_mask && M >= 16 && M <= 128 && prompt_total_len &&
-            weights_->world_size() == kWorldSize && comm_.allgather_decode_bytes &&
+            tp_policy_.gpu_merge && comm_.allgather_decode_bytes &&
             comm_.allgather_decode_bytes_graph_capturable &&
             graph_ring_argmax_;
         const bool packed = M_head <= kDecodeGraphMaxM;
@@ -4185,13 +4185,13 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
          (out->h_local_logits_out != nullptr && (!last_only_head || out->h_local_logits_rows != 1)));
 
     // Pre-gather CQSP-64 encoder weights once across all ranks before checking readiness / arming RoCE.
-    if (sp_env_on && comm_.sp_prefill_enabled && weights_->world_size() == 4 &&
+    if (sp_env_on && comm_.sp_prefill_enabled && tp_policy_.sp_prefill &&
         enc_cqsp64_needs_lazy_gather_ && cfg_.start_layer < kNumEncoderLayers && env_enc_cqsp64()) {
         bool cq_fatal = false;
         (void)ensure_enc_cqsp64_sharded_gathered(err_out, &cq_fatal);
         if (cq_fatal) return false;
     }
-    if (sp_env_on && comm_.sp_prefill_enabled && weights_->world_size() == 4 &&
+    if (sp_env_on && comm_.sp_prefill_enabled && tp_policy_.sp_prefill &&
         dec_cqsp64_needs_lazy_gather_ && cfg_.end_layer > kNumEncoderLayers &&
         ds41::prefill_cqsp64::env_dec_cqsp64_enabled()) {
         bool cq_fatal = false;
@@ -4206,7 +4206,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         (positions[M_pair - 1] < static_cast<int32_t>(prompt_total_len));
     const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0);
     const bool sp_active =
-        sp_env_on && comm_.sp_prefill_enabled && (weights_->world_size() == 4) &&
+        sp_env_on && comm_.sp_prefill_enabled && tp_policy_.sp_prefill &&
         static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
         static_cast<bool>(comm_.allgather_bytes) &&
         static_cast<bool>(comm_.alltoall_bytes) &&

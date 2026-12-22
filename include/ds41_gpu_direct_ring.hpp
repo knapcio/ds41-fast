@@ -2,6 +2,7 @@
 
 #include "ds41_early_work.hpp"
 #include "ds41_rdma.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -579,16 +580,17 @@ inline RingDispatchMode select_ring_direct_mode(
     return RingDispatchMode::RING_ALLREDUCE_F32;
 }
 
-// Conflict-free 1-factorization of K4: peer_idx in {0, 1, 2} <-> peer_rank = self_rank ^ (peer_idx + 1).
+// Peer order. ds41_tp_layout.hpp owns it, these are the names the ring code uses. Without a world
+// argument: four ranks, the conflict-free 1-factorization of K4, no range checks.
 DS41_RING_HD inline constexpr int ring_peer_rank(int self_rank, int peer_idx) noexcept {
-    return self_rank ^ (peer_idx + 1);
+    return ds41::tp::tp4_peer_rank(self_rank, peer_idx);
 }
 
 DS41_RING_HD inline constexpr int ring_peer_index(int self_rank, int peer_rank) noexcept {
-    return (self_rank ^ peer_rank) - 1;
+    return ds41::tp::tp4_peer_index(self_rank, peer_rank);
 }
 
-// World-aware peer order. TP4 is the XOR order above. TP3 is a switchless triangle where every
+// With a world argument: -1 for a rank or index outside it. TP3 is a switchless triangle where every
 // peer is one hop away: k = 0 is the next rank (port 0), k = 1 the previous rank (port 1).
 // Unlike TP4 the order is not symmetric: rank r sits at index 1 - k of its k-th peer, so a TP3
 // sender must address the remote `rx_buf` / flags with ring_peer_index(peer, self, 3).
@@ -597,11 +599,11 @@ DS41_RING_HD inline constexpr bool ring_world_supported(int world) noexcept {
 }
 
 DS41_RING_HD inline constexpr int ring_peer_rank(int self_rank, int peer_idx, int world) noexcept {
-    return world == 3 ? (self_rank + 1 + peer_idx) % 3 : ring_peer_rank(self_rank, peer_idx);
+    return ds41::tp::peer_rank(self_rank, peer_idx, world);
 }
 
 DS41_RING_HD inline constexpr int ring_peer_index(int self_rank, int peer_rank, int world) noexcept {
-    return world == 3 ? (peer_rank - self_rank + 3) % 3 - 1 : ring_peer_index(self_rank, peer_rank);
+    return ds41::tp::peer_index(self_rank, peer_rank, world);
 }
 
 // Wraparound-safe 64-bit sequence ordering: true iff `observed >= target` in modular 2^64 order.

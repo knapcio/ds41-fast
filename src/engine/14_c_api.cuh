@@ -34,6 +34,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                      cfg->rank, cfg->world_size, ds41::tp::kEnableTp3Env);
         return DS41_ERR_INVALID_ARG;
     }
+    const auto tp_policy = ds41::tp::tp_feature_policy(static_cast<int>(cfg->world_size));
     if (cfg->world_size == 3u) {
         std::fprintf(stderr, "[ds41_engine] rank=%u EXPERIMENTAL world_size=3 enabled by %s=1\n",
                      cfg->rank, ds41::tp::kEnableTp3Env);
@@ -203,7 +204,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             static_cast<float>(eng->static_spec_cost.fork_row_ms));
         eng->ytree_fork_cont_cfg = ds41::ytree_p28a::YTreeForkContConfig::from_env();
         eng->c1_dink_ctrl = ds41::c1_dink::C1DinkelbachController::from_env(
-            cfg->world_size == 4u && eng->tree_policy.prose);
+            tp_policy.sampled_tree && eng->tree_policy.prose);
         eng->stoch_sam_cfg = ds41::stoch_sam::StochasticSamConfig::from_env();
         eng->propcal_p19c_cfg = ds41::propcal_p19c::PropCalP19cConfig::from_env();
         eng->oco_gumbel_cfg = ds41::p25b::OcoGumbelConfig::from_env();
@@ -827,7 +828,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
 
-            const bool prewarm_cqsp64 = cfg->world_size == ds41::kWorldSize &&
+            const bool prewarm_cqsp64 = tp_policy.sp_prefill &&
                 ds41::sharded::env_shard_flag("DS41_PREWARM_CQSP64", true);
             // Fail-closed cross-rank StartupAgreement verification (audit Pass 7A+8B P1):
             // ensures DS41_SHARD_ENGRAM_WKV, DS41_SHARD_QKV, DS41_SHARD_MAIN_PROJ,
@@ -905,7 +906,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 const bool dspark_win_kv  = env_def_on("DS41_DSPARK_WIN_KV");
                 const bool can_comm_gpu_merge =
                     (cfg->world_size == 1u) ||
-                    (cfg->world_size == 4u &&
+                    (tp_policy.gpu_merge &&
                      static_cast<bool>(comm_hooks.allgather_decode_bytes) &&
                      comm_hooks.allgather_decode_bytes_graph_capturable);
                 const bool bv_gpu_merge_eff = env_def_on("DS41_BV_GPU_MERGE") && can_comm_gpu_merge;
@@ -1321,7 +1322,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->startup_digest = fnv1a_update(eng->startup_digest, &agree_digest, sizeof(agree_digest));
                 if (eng->tp4_runtime.paired_32k_enabled() &&
                     eng->max_prefill_chunk == ds41::paired_32k::kFullChunkTokens &&
-                    cfg->world_size == ds41::kWorldSize) {
+                    tp_policy.sp_prefill) {
                     std::string p32k_err;
                     bool p32k_fatal = false;
                     eng->paired_32k_ready = eng->tp4_runtime.init_paired_32k_cluster_agreed(&p32k_err, &p32k_fatal);
@@ -3337,7 +3338,7 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                 }
 
                 record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), chunk);
-                const int pf_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+                const int pf_pp_ma = (engine->cluster.is_active() &&
                     engine->cluster.sp_prefill_enabled() && chunk >= 64)
                     ? ExternalEngramStore::prefetch_split(
                         chunk, chunk < engine->tp4_runtime.pingpong_min_rows_noced()) : 0;

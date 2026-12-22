@@ -253,6 +253,11 @@ bool Ds41Tp4Runtime::init(
 
     weights_ = weights;
     cfg_ = cfg;
+    ds41::tp::TpCapabilities tp_caps{weights_->world_size(), 0};
+    for (int L = cfg_.start_layer; L < cfg_.end_layer && tp_caps.inter_per_rank == 0; ++L) {
+        if (weights_->has_layer(L)) tp_caps.inter_per_rank = weights_->layer(L).experts.inter_per_rank;
+    }
+    tp_policy_ = ds41::tp::tp_feature_policy(tp_caps);
     min_free_ram_mib_ = ds41::resolve_min_free_ram_mib(cfg.min_free_ram_mib);
     comm_ = comm;
     engram_ = engram;
@@ -840,7 +845,7 @@ bool Ds41Tp4Runtime::init(
     // dspark_c16_blk_ was already snapshotted from ds41::conc_unify::EffectiveConfig::from_env() above.
     inflight_dspark_win_slots_.fill(0ULL);
     sharded_max_m_ = 0;
-    if (weights_->world_size() == 4 && comm_.allgather_bf16) {
+    if (tp_policy_.sharded_reads() && comm_.allgather_bf16) {
         sharded_max_m_ = std::min(std::max(max_M, 1), ds41::m192_fast::shard_scratch_rows(
             decode_m192_mask_, ds41::sharded::kShardScratchMaxM));
         const size_t shard_cols_max = static_cast<size_t>(kEngramKvOutDim / 4); // 6400 (>= 1280, >= 448)
@@ -1017,7 +1022,7 @@ bool Ds41Tp4Runtime::init(
         }
     }
     tp4_idx_max_m_ = 0;
-    if (W == 4 && (comm_.allgather_decode_bytes || comm_.allgather_bytes)) {
+    if (tp_policy_.sharded_indexer && (comm_.allgather_decode_bytes || comm_.allgather_bytes)) {
         tp4_idx_max_m_ = std::min(max_M, 256);
         const size_t loc_elems = static_cast<size_t>(tp4_idx_max_m_) * kIndexTopK;
         if (!alloc_z(&d_tp4_idx_local_val_, loc_elems * sizeof(float), "d_tp4_idx_local_val") ||
@@ -1438,7 +1443,7 @@ bool Ds41Tp4Runtime::init(
         destroy();
         return false;
     }
-    if (ds41::wormhole::c1_rdma_stripe_env() && weights_->world_size() == kWorldSize) {
+    if (ds41::wormhole::c1_rdma_stripe_env() && tp_policy_.direct_mr) {
         const uint32_t all_ctrl = ds41::c1::pack_pdl_redasync_control_flags(true, true, true, true, true);
         if (!c1_moe_pdl_redasync_ || c1_moe_pdl_redasync_ctrl_flags_ != all_ctrl) {
             if (err_out) *err_out = "DS41_C1_RDMA_STRIPE=1 needs DS41_C1_MOE_PDL_REDASYNC=1 with its C1 kernels "
@@ -1628,10 +1633,8 @@ bool Ds41Tp4Runtime::init(
                      w1w3_pipe_single_ ? "on" : "not active, needs DS41_PREFILL_W1W3_PIPE=1 and its kernel");
     }
     if (weights_->world_size() == 3) {
-        std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: "
-                     "sequence-parallel and ping-pong prefill, W1W3 pipe, GPU ring collectives and graph capture, LPT and "
-                     "wormhole MoE, sharded QKV/Engram/DSpark projections, 4-bit LM head, rank-aligned Engram grid, "
-                     "layer 20 checkpoints, TP4 vision\n", weights_->rank());
+        std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: %s\n",
+                     weights_->rank(), ds41::tp::features_off(tp_policy_).c_str());
     }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_csa2_indexer_q4_tc_kernel,          cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);
@@ -1852,7 +1855,7 @@ bool Ds41Tp4Runtime::init(
                 dspark_mk_int8_ready_ = mk_ready;
                 const bool g1ag_want = ds41::gumbel_1ag::enabled();
                 const bool sl1ag_want = ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag();
-                const bool sl_ready = mk_ready && weights_->world_size() == kWorldSize &&
+                const bool sl_ready = mk_ready && tp_policy_.shortlist_1ag &&
                     (g1ag_want || sl1ag_want) && ensure_dspark_shortlist_scratch(kMaxSpecK, &p20a_err);
                 gumbel_1ag_ready_ = sl_ready && g1ag_want;
                 dspark_mk_shortlist_1ag_ready_ = sl_ready && sl1ag_want;
@@ -1888,7 +1891,7 @@ bool Ds41Tp4Runtime::init(
     }
     // Pass 15L: Pre-allocate Ping-Pong staging buffers once at boot (when W==4 && M>=8192)
     // so the very first PF_16K/PF_32K call never pays a ~900 ms cold lazy-cudaMalloc stall!
-    if (weights_->world_size() == kWorldSize && cfg_.max_batch_tokens >= 8192) {
+    if (tp_policy_.sp_prefill && cfg_.max_batch_tokens >= 8192) {
         auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
         pp_cfg.total_tokens = cfg_.max_batch_tokens;
         pp_cfg.worst_rank_free_mib = read_host_mem_available_mib_cqsp64();
@@ -2036,7 +2039,7 @@ bool Ds41Tp4Runtime::init(
 bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     Ds41Tp4Runtime& rt = *this;
     if (!rt.is_initialized() || !rt.weights_) return false;
-    if (rt.weights_->world_size() != kWorldSize) return true;
+    if (!rt.tp_policy_.sp_prefill) return true;
     auto fail = [&](const char* reason) {
         if (error) *error = reason;
         return false;

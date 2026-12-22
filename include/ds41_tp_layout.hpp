@@ -213,13 +213,17 @@ DS41_TP_HD constexpr Range sp_rows(int64_t rows, int rank, int world) noexcept {
 DS41_TP_HD constexpr int num_peers(int world) noexcept {
     return (world >= 1 && world <= kMaxWorld) ? world - 1 : 0;
 }
+// The four-rank order without range checks, for device code that already knows its peers.
+DS41_TP_HD constexpr int tp4_peer_rank(int self, int k) noexcept { return self ^ (k + 1); }
+DS41_TP_HD constexpr int tp4_peer_index(int self, int peer) noexcept { return (self ^ peer) - 1; }
+
 DS41_TP_HD constexpr int peer_rank(int self, int k, int world) noexcept {
     if (!valid_rank(self, world) || k < 0 || k >= num_peers(world)) return -1;
-    return world == 3 ? (self + 1 + k) % 3 : (self ^ (k + 1));
+    return world == 3 ? (self + 1 + k) % 3 : tp4_peer_rank(self, k);
 }
 DS41_TP_HD constexpr int peer_index(int self, int peer, int world) noexcept {
     if (!valid_rank(self, world) || !valid_rank(peer, world) || self == peer) return -1;
-    return world == 3 ? (peer - self + 3) % 3 - 1 : (self ^ peer) - 1;
+    return world == 3 ? (peer - self + 3) % 3 - 1 : tp4_peer_index(self, peer);
 }
 
 // --- Canonical FP32 reduction ------------------------------------------------

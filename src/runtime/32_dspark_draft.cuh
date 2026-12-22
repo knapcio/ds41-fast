@@ -350,7 +350,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const bool single_rank = (weights_->world_size() <= 1);
     const bool use_tp4_ring_graph =
         (!single_rank) &&
-        (weights_->world_size() == kWorldSize) &&
+        tp_policy_.gpu_merge &&
         static_cast<bool>(comm_.allgather_decode_bytes) &&
         comm_.allgather_decode_bytes_graph_capturable &&
         comm_.dspark_ring_graph_enabled &&

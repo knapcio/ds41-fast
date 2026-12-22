@@ -50,14 +50,14 @@ bool Ds41Tp4Runtime::sp_prefill_eligible_for_rows(int rows) const noexcept {
     const bool sp_env_on = (!sp_e || sp_e[0] == '\0') ? true : (std::atoi(sp_e) != 0);
     const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0);
     return sp_env_on && comm_.sp_prefill_enabled &&
-           weights_ != nullptr && weights_->world_size() == kWorldSize &&
+           weights_ != nullptr && tp_policy_.sp_prefill &&
            static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
            static_cast<bool>(comm_.allgather_bytes) &&
            rows >= sp_min_m;
 }
 
 bool Ds41Tp4Runtime::pp_transport_eligible() const noexcept {
-    return weights_ != nullptr && weights_->world_size() == kWorldSize &&
+    return weights_ != nullptr && tp_policy_.sp_prefill &&
            comm_stream_ != nullptr && env_sp_wo_a2a() &&
            static_cast<bool>(comm_.alltoall_bytes) &&
            static_cast<bool>(comm_.allgather_bytes) &&
@@ -66,7 +66,7 @@ bool Ds41Tp4Runtime::pp_transport_eligible() const noexcept {
 
 bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
     // The queued C1 pipeline keeps a draft in flight across forwards; it is off by default.
-    if (!initialized_ || weights_ == nullptr || weights_->world_size() != kWorldSize ||
+    if (!initialized_ || weights_ == nullptr || !tp_policy_.sp_prefill ||
         cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers || h_c1_ != nullptr || op_prof_ != nullptr ||
         d_h4_b_ == nullptr || rows > cfg_.max_batch_tokens || !env_prefill_mhc_skip_h4b() ||
         !sp_prefill_eligible_for_rows(rows) ||

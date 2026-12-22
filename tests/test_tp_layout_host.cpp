@@ -1,11 +1,15 @@
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_tp_layout.hpp"
+#include "ds41_tp_policy.hpp"
 #include "ds41_tp_weight_check.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -458,6 +462,65 @@ static void test_wq_b_prefetch_span() {
     std::printf("[PASS] test_wq_b_prefetch_span\n");
 }
 
+static std::vector<std::string> split_names(const std::string& list) {
+    std::vector<std::string> out;
+    for (size_t at = 0; at < list.size();) {
+        const size_t end = std::min(list.find(", ", at), list.size());
+        out.push_back(list.substr(at, end - at));
+        at = end + 2;
+    }
+    return out;
+}
+
+// The boot log lists exactly the fields that are off, whatever the policy is.
+static void check_log_matches(const tp::TpFeaturePolicy& p) {
+    const auto names = split_names(tp::features_off(p));
+    CHECK(static_cast<int>(names.size()) == tp::num_features_off(p));
+    const std::set<std::string> listed(names.begin(), names.end());
+    CHECK(listed.size() == names.size());
+#define CHECK_FIELD(field, runs, name) CHECK((listed.count(name) == 1) == !p.field);
+    DS41_TP_FEATURES(CHECK_FIELD)
+#undef CHECK_FIELD
+}
+
+static void test_feature_policy() {
+    using P = tp::TpFeaturePolicy;
+    const P four = tp::tp_feature_policy(4), three = tp::tp_feature_policy(3);
+    CHECK(tp::num_features_off(four) == 0 && tp::features_off(four).empty() && four.sharded_reads());
+    for (int w = 0; w <= 5; ++w) check_log_matches(tp::tp_feature_policy(w));
+
+    // Turning a field on removes its name from the log and nothing else.
+    const int off3 = tp::num_features_off(three);
+#define FLIP_FIELD(field, runs, name) \
+    if (!three.field) {                \
+        P p     = three;               \
+        p.field = true;                \
+        CHECK(tp::num_features_off(p) == off3 - 1); \
+        check_log_matches(p);          \
+    }
+    DS41_TP_FEATURES(FLIP_FIELD)
+#undef FLIP_FIELD
+
+    // Width rules follow the loaded pack, not only the world size.
+    CHECK(tp::tp_feature_policy({4, 512}).lpt_moe && !tp::tp_feature_policy({4, 512}).w1w3_pipe);
+    CHECK(tp::tp_feature_policy({4, 576}).w1w3_pipe && tp::tp_feature_policy({4, 576}).dspark_fast_moe);
+    for (const int width : {0, 768}) {
+        const P p = tp::tp_feature_policy({3, width});
+        CHECK(p.lpt_moe == moe_w2::lpt_width(768) && p.dspark_fast_moe == moe_w2::dspark_fast_width(768) &&
+              p.w1w3_pipe == moe_w2::w1w3_pipe_width(768));
+    }
+    // One and two ranks never had the four-rank features, and still start when one is requested.
+    for (const int w : {1, 2}) {
+        const P p = tp::tp_feature_policy(w);
+        CHECK(!p.sp_prefill && !p.gpu_ring && !p.direct_mr && !p.gpu_merge && !p.sharded_reads() && !p.vision_tp);
+        CHECK(!p.lpt_moe && !p.dspark_fast_moe && !p.w1w3_pipe);
+        CHECK(!tp::request_rejected(true, &P::vision_tp, w) && !tp::request_rejected(true, &P::lmhead_g16, w));
+    }
+    CHECK(tp::request_rejected(true, &P::vision_tp, 3) == !three.vision_tp && !tp::request_rejected(false, &P::vision_tp, 3));
+    CHECK(!tp::request_rejected(true, &P::vision_tp, 4));
+    std::printf("[PASS] test_feature_policy (three ranks: %d of %d off)\n", off3, tp::num_features_off(P{}));
+}
+
 int main() {
     test_tiling();
     test_tp3_sizes();
@@ -479,6 +542,7 @@ int main() {
     test_wo_b_slice();
     test_cert_header();
     test_wq_b_prefetch_span();
+    test_feature_policy();
     std::printf("[ALL PASS] test_tp_layout_host\n");
     return 0;
 }

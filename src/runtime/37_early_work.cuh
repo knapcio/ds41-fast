@@ -168,16 +168,16 @@ bool Ds41Tp4Runtime::start_l1_gap_prefetch(std::string* err_out) {
     if (!(early_mask_ & ew::kL1GapL2)) return true;
     const auto& w = weights_->layer(ds41::kEngramLayers[0]).engram.wkv;
     if (!w.valid() || w.rows != kEngramKvOutDim) return true;
-    // Only four ranks shard this projection. The others read all of it.
-    const auto rows = (weights_->world_size() == 4) ? ds41::tp::engram_wkv_range(weights_->rank(), 4)
-                                                    : ds41::tp::Range{0, kEngramKvOutDim};
+    // Without sharding a rank reads all of this projection.
+    const auto rows = tp_policy_.sharded_engram ? ds41::tp::engram_wkv_range(weights_->rank(), weights_->world_size())
+                                                : ds41::tp::Range{0, kEngramKvOutDim};
     const ew::PfSpan s[3] = {ew::pf_span(w.weight, static_cast<int>(rows.begin()), static_cast<int>(rows.size()), w.cols,
                                          ew::kL1GapBytes), {}, {}};
     return start_early_prefetch(s, err_out);
 }
 
 bool Ds41Tp4Runtime::start_seam_prefetch(std::string* err_out) {
-    if (!(early_mask_ & ew::kSeamL2) || weights_->world_size() != 4 || cfg_.start_layer != 0 || !weights_->has_layer(0))
+    if (!(early_mask_ & ew::kSeamL2) || !tp_policy_.sharded_qkv || cfg_.start_layer != 0 || !weights_->has_layer(0))
         return true;
     const LayerWeights& lw = weights_->layer(0);
     const int R = weights_->rank(), W = weights_->world_size();

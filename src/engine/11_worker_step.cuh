@@ -942,7 +942,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 } else {
                     // Pass 15M: Start worker Engram L1 NVMe prefetch IMMEDIATELY (even BEFORE inline snapshot_slot_for_spec)!
                     int pp_ma = 0;
-                    if (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+                    if (engine->cluster.is_active() &&
                         engine->cluster.sp_prefill_enabled() && M >= 64) {
                         bool contig = (M > 1);
                         for (int i = 1; i < M && contig; ++i) {

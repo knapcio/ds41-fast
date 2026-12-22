@@ -1192,7 +1192,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             // BEFORE broadcast_forward so NVMe/cache lookup overlaps RoCE broadcast + embed + L0!
             record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), chunk);
             const bool cur_vis_class = vis_class(r.prefill_done, r.prefill_done + chunk);
-            const int pf_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+            const int pf_pp_ma = (engine->cluster.is_active() &&
                 engine->cluster.sp_prefill_enabled() && chunk >= 64)
                 ? ExternalEngramStore::prefetch_split(
                     chunk, chunk < engine->tp4_runtime.pingpong_min_rows() || cur_vis_class) : 0;
@@ -1216,7 +1216,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int next_chunk = std::min(rem_after, next_max_chunk);
                 if (next_chunk >= 128) {
                     const bool next_vis_class = vis_class(next_pos0, next_pos0 + next_chunk);
-                    const int next_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+                    const int next_pp_ma = (engine->cluster.is_active() &&
                         engine->cluster.sp_prefill_enabled())
                         ? ExternalEngramStore::prefetch_split(
                             next_chunk, next_chunk < engine->tp4_runtime.pingpong_min_rows() || next_vis_class) : 0;
@@ -2747,8 +2747,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 use_spec_dspark && !use_spec_eagle3 &&
                 engine->tp4_runtime.gumbel_top8_active() &&
                 !any_block_verify_draft;
+            const bool sampled_tree_ranks =
+                ds41::tp::tp_feature_policy(static_cast<int>(engine->cfg.world_size)).sampled_tree;
             const bool routing_step = ds41::routing::eligible(engine->c1_routing_tree, binv_exact, step_verify_mode) &&
-                engine->cfg.world_size == 4u && use_gumbel_top8_step && engine->c1_bayes_dynamic_tree_enabled &&
+                sampled_tree_ranks && use_gumbel_top8_step && engine->c1_bayes_dynamic_tree_enabled &&
                 dec_slots.size() == 1u && !dec_slots[0].use_block_verify && !smdp_rls_step;
             const bool c1_dink_active =
                 !routing_step && !binv_exact_bv_step && (!smdp_rls_step) &&
@@ -2759,7 +2761,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 (dec_slots.size() == 1u) && engine->c1_bayes_dynamic_tree_enabled &&
                 use_gumbel_top8_step;
             const auto& policy = engine->tree_policy;
-            const bool c1_t1 = c1_bayes_tree_active && engine->cfg.world_size == 4u &&
+            const bool c1_t1 = c1_bayes_tree_active && sampled_tree_ranks &&
                 step_verify_mode == ds41::bverify::SpecVerifyMode::Gumbel &&
                 engine->reqs.at(dec_slots[0].req_id).params.temperature == 1.f;
             const bool prose_step = c1_t1 && policy.prose && engine->c1_tree_ratio_plan &&

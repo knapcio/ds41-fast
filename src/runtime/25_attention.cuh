@@ -44,7 +44,7 @@ bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int
         env_decode_fused() && qr_local == 320 && kv_local == 128 &&
         lw.q_norm.dtype == ds41::pack::DTYPE_BF16;
     const bool use_direct_mr_qkv =
-        p12_shard_qkv_ok && (W == kWorldSize) &&
+        p12_shard_qkv_ok && tp_policy_.direct_mr &&
         comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
         (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
         (comm_.direct_mr_ring_dev_state != nullptr) &&
@@ -304,7 +304,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     }
     const int cqsp64_max_m_alloc = ((cfg_.max_batch_tokens + 3) & ~3) + 4;
     const bool use_enc_cqsp64 =
-        sp_active && (!sp_cyclic4) && (M_q == M) && (W == 4) && env_enc_cqsp64() &&
+        sp_active && (!sp_cyclic4) && (M_q == M) && tp_policy_.sp_prefill && env_enc_cqsp64() &&
         enc_cqsp64_layer_ready(layer_id) &&
         ds41::prefill_cqsp64::cqsp64_scratch_fits(M_sp_stride, M_sp_stride, cqsp64_max_m_alloc, W) &&
         (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0) &&
@@ -325,7 +325,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         if (c_ok) dec_cq_win_p0 = h_positions[0];
     }
     const bool use_dec_cqsp64 =
-        sp_active && sp_cyclic4 && (W == 4) &&
+        sp_active && sp_cyclic4 && tp_policy_.sp_prefill &&
         ds41::prefill_cqsp64::env_dec_cqsp64_enabled() &&
         dec_cqsp64_layer_ready(layer_id) &&
         c4_local_idx_ready_for_layer &&
@@ -677,7 +677,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 env_decode_fused() && qr_local == 320 && kv_local == 128 &&
                 lw.q_norm.dtype == ds41::pack::DTYPE_BF16;
             const bool use_direct_mr_qkv =
-                p12_shard_qkv_ok && (W == kWorldSize) &&
+                p12_shard_qkv_ok && tp_policy_.direct_mr &&
                 comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
                 (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
                 (comm_.direct_mr_ring_dev_state != nullptr) &&
@@ -1518,7 +1518,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         cqsp64_local_idx,
                         M, max_c_len, env_strided_enc_indexer_min_clen()) &&
                     (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
-                    (W == 4) && use_longctx && idx_same_slot && is_full_scan_layer &&
+                    tp_policy_.sp_prefill && use_longctx && idx_same_slot && is_full_scan_layer &&
                     (layer_id < kCandidateSourceLayer) &&
                     ((M & 15) == 0) && ((M_sp_stride & 3) == 0) && (M_sp_stride >= 4) &&
                     (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
@@ -1780,7 +1780,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             const bool use_tp4_prefill_idx =
                                 layer_id != kCandidateSourceLayer &&
                                 (!kv_cap_prechecked_) && (!sp_active) &&
-                                (W == 4) && static_cast<bool>(comm_.allgather_bytes) &&
+                                tp_policy_.sharded_indexer && static_cast<bool>(comm_.allgather_bytes) &&
                                 (max_c_len_q >= 16384) && (tp4_idx_max_m_ > 0) &&
                                 (d_tp4_idx_local_val_ != nullptr) && (d_tp4_idx_gather_val_ != nullptr);
                             if (use_tp4_prefill_idx) {
@@ -1844,7 +1844,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             const size_t dec_ag_bytes = static_cast<size_t>(M_q) * kIndexTopK * sizeof(float);
                             const bool use_tp4_dec_idx =
                                 layer_id != kCandidateSourceLayer &&
-                                (!kv_cap_prechecked_) && (!sp_active) && (W == 4) &&
+                                (!kv_cap_prechecked_) && (!sp_active) && tp_policy_.sharded_indexer &&
                                 static_cast<bool>(comm_.allgather_decode_bytes) &&
                                 (max_c_len_q >= 16384) && (M_q <= 8) && all_same_slot_q &&
                                 (M_q <= lctx_ws_max_m_) && (M_q <= tp4_idx_max_m_) &&
@@ -2457,7 +2457,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         const int a2a_m_sp   = sp_cyclic4 ? M_sp_q : M_sp;
         const int a2a_m_pad  = a2a_stride * 4;
         const bool use_sp_wo_a2a =
-            fuse_woa_quant && sp_active && (M_q == M || sp_cyclic4) && (W == 4) && env_sp_wo_a2a() &&
+            fuse_woa_quant && sp_active && (M_q == M || sp_cyclic4) && tp_policy_.sp_prefill && env_sp_wo_a2a() &&
             static_cast<bool>(comm_.alltoall_bytes) &&
             (o_mid_local_dim == 2048) && (lw.wo_b.cols == 8192) &&
             (static_cast<size_t>(a2a_m_pad) * kSpWoA2aRowBytes <=
@@ -2520,7 +2520,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     p12_wob_shape_ok && (!wob_wide || env_batch_invariant_exact() > 0) &&
                     (!use_sp_wo_a2a) && (!sp_active) && (!force_prefill_kernels) &&
                     (kHiddenSize == ds41::comm::kRingWormholeHiddenSize) &&
-                    (W == kWorldSize) &&
+                    tp_policy_.direct_mr &&
                     comm_.wormhole_roce_enabled &&
                     (comm_.wormhole_ring_ctrl_dev != nullptr) &&
                     (comm_.wormhole_ring_dev_state != nullptr) &&
@@ -2548,7 +2548,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         ? ds41::wormhole::WormholeTxLayout::WAVE_SUBQ_MAJOR
                         : ds41::wormhole::WormholeTxLayout::WAVE_MAJOR;
                 } else if (p12_wob_ok && (!use_sp_wo_a2a) && (!sp_active) && (!force_prefill_kernels) &&
-                           (kHiddenSize == ds41::comm::kRingWormholeHiddenSize) && (W == kWorldSize) &&
+                           (kHiddenSize == ds41::comm::kRingWormholeHiddenSize) && tp_policy_.direct_mr &&
                            comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
                            (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
                            (comm_.direct_mr_ring_dev_state != nullptr) &&

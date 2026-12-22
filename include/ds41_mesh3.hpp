@@ -100,7 +100,7 @@ inline bool ring3_parse_verbs(const char* verbs, bool switched, Ring3Cabling& ou
 }
 
 inline const Ring3Cable& ring3_cable(const Ring3Cabling& c, int self, int peer) noexcept {
-    return ring_peer_index(self, peer, 3) == 0 ? c.next : c.prev;
+    return ds41::tp::peer_index(self, peer, 3) == 0 ? c.next : c.prev;
 }
 
 // Exchanges `nbytes` already staged in both send buffers. A posted link is always waited for,
@@ -130,8 +130,8 @@ bool ring3_host_allgather(
     auto* dst = static_cast<uint8_t*>(out_all);
     // memmove: local_in may already be this rank's slice of out_all.
     std::memmove(dst + static_cast<size_t>(rank) * bytes, local_in, bytes);
-    std::memcpy(dst + static_cast<size_t>((rank + 1) % 3) * bytes, next.direct_wire_recv_ptr(), bytes);
-    std::memcpy(dst + static_cast<size_t>((rank + 2) % 3) * bytes, prev.direct_wire_recv_ptr(), bytes);
+    std::memcpy(dst + static_cast<size_t>(ds41::tp::peer_rank(rank, 0, 3)) * bytes, next.direct_wire_recv_ptr(), bytes);
+    std::memcpy(dst + static_cast<size_t>(ds41::tp::peer_rank(rank, 1, 3)) * bytes, prev.direct_wire_recv_ptr(), bytes);
     return true;
 }
 
@@ -148,8 +148,8 @@ bool ring3_host_allreduce_f32(int rank, LinkT& next, LinkT& prev, float* buf, si
         if (!ring3_exchange_both(next, prev, cnt * sizeof(float), seq)) return false;
         const float* r[3]{};
         r[rank]           = reinterpret_cast<const float*>(next.direct_wire_send_ptr());
-        r[(rank + 1) % 3] = reinterpret_cast<const float*>(next.direct_wire_recv_ptr());
-        r[(rank + 2) % 3] = reinterpret_cast<const float*>(prev.direct_wire_recv_ptr());
+        r[ds41::tp::peer_rank(rank, 0, 3)] = reinterpret_cast<const float*>(next.direct_wire_recv_ptr());
+        r[ds41::tp::peer_rank(rank, 1, 3)] = reinterpret_cast<const float*>(prev.direct_wire_recv_ptr());
         for (size_t i = 0u; i < cnt; ++i) buf[off + i] = (r[0][i] + r[1][i]) + r[2][i];
     }
     return true;
@@ -179,8 +179,8 @@ bool ring3_host_gather_disjoint_u16(
         if (!ring3_exchange_both(next, prev, cnt * sizeof(uint16_t), seq++)) return false;
         const uint16_t* r[3]{};
         r[rank]           = tx0;
-        r[(rank + 1) % 3] = reinterpret_cast<const uint16_t*>(next.direct_wire_recv_ptr());
-        r[(rank + 2) % 3] = reinterpret_cast<const uint16_t*>(prev.direct_wire_recv_ptr());
+        r[ds41::tp::peer_rank(rank, 0, 3)] = reinterpret_cast<const uint16_t*>(next.direct_wire_recv_ptr());
+        r[ds41::tp::peer_rank(rank, 1, 3)] = reinterpret_cast<const uint16_t*>(prev.direct_wire_recv_ptr());
         const uint16_t *r0 = r[0], *r1 = r[1], *r2 = r[2];
         par(cnt, [=](size_t b, size_t e) {
             for (size_t i = b; i < e; ++i) mine[i] = static_cast<uint16_t>((r0[i] | r1[i]) | r2[i]);

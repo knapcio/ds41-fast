@@ -685,7 +685,7 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
     ds41::prefix_resume::DispatchThresholds th{};
     const char* sp_env = std::getenv("DS41_SP_PREFILL");
     const bool sp_env_on = !sp_env || sp_env[0] == '\0' || std::atoi(sp_env) != 0;
-    const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled && weights_ && (weights_->world_size() == 4) &&
+    const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled && weights_ && tp_policy_.sp_prefill &&
                           static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                           static_cast<bool>(comm_.allgather_bytes);
     th.sp_min_m = sp_avail

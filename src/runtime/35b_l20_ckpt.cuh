@@ -20,7 +20,7 @@ bool Ds41Tp4Runtime::init_l20_ckpt(std::string* err_out) {
     namespace l20 = ds41::l20_ckpt;
     l20_store_ = l20::Store{};
     if (!l20::enabled_from_env()) return true;
-    if (weights_->world_size() != kWorldSize || !micro_cont_runtime_ready() || !l20::requirements_in_env()) {
+    if (!tp_policy_.l20_ckpt || !micro_cont_runtime_ready() || !l20::requirements_in_env()) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L20_CKPT=1: not active, it needs four ranks, DS41_PREFIX_PARK=1, "
                      "DS41_PREFIX_MICRO_CONT=1, DS41_BATCH_INVARIANT_EXACT=1 and the default CED/SP prefill\n", weights_->rank());
         return true;
