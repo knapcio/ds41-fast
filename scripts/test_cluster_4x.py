@@ -34,7 +34,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.13.0 TP4", out)
+            self.assertIn("v0.13.1 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -350,7 +350,8 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn(older, self.stderr)
         self.assertNotIn(disabled, self.stderr)
         for version, old in (("v0.9.0", True), ("v0.10.1", True), ("v0.11.0", True), ("v0.11.1", True),
-                             ("v0110", True), ("v0.12.0", True), ("v0120", True), ("v0.13.0", False), ("v0130", False)):
+                             ("v0110", True), ("v0.12.0", True), ("v0120", True), ("v0.13.0", True), ("v0130", True),
+                             ("v0.13.1", False), ("v0131", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
@@ -378,7 +379,7 @@ class LauncherTests(unittest.TestCase):
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.13.0 TP4", out)
+        self.assertIn("v0.13.1 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)
