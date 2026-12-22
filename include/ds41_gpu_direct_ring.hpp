@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ds41_early_work.hpp"
 #include "ds41_rdma.hpp"
 
 #include <atomic>
@@ -3139,15 +3140,42 @@ __device__ __forceinline__ bool ds41_ring_wait_l2_prefetch_span_warps(
     return false;
 }
 
-__device__ __forceinline__ void ds41_ring_wait_l2_prefetch_warps(
+__device__ __forceinline__ bool ds41_ring_wait_l2_prefetch_warps(
     const void* pf_ptr0,
     size_t pf_bytes0,
     const void* pf_ptr1,
     size_t pf_bytes1,
     const uint32_t* s_wait_done
 ) {
-    if (ds41_ring_wait_l2_prefetch_span_warps(pf_ptr0, pf_bytes0, s_wait_done)) return;
-    (void)ds41_ring_wait_l2_prefetch_span_warps(pf_ptr1, pf_bytes1, s_wait_done);
+    return ds41_ring_wait_l2_prefetch_span_warps(pf_ptr0, pf_bytes0, s_wait_done) ||
+           ds41_ring_wait_l2_prefetch_span_warps(pf_ptr1, pf_bytes1, s_wait_done);
+}
+
+// The same loop over the first `head` bytes of each row, one CTA only (the one-wave waits).
+// At most 8 MiB of lines. A span that is one row is contiguous.
+__device__ __forceinline__ void ds41_ring_wait_l2_prefetch_rows_warps(
+    const ds41::early_work::PfSpan& s,
+    const uint32_t* s_wait_done
+) {
+    if (s.ptr == nullptr || s.head == 0u || blockDim.x < 64u || threadIdx.x < 32u) return;
+    const uint32_t per_row   = (s.head + 127u) >> 7;
+    const uint64_t all_lines = static_cast<uint64_t>(s.rows) * per_row;
+    const uint64_t max_lines = kGpuDirectRingWaitL2PfMaxBytes >> 7;
+    const uint32_t lines     = static_cast<uint32_t>(all_lines < max_lines ? all_lines : max_lines);
+    const uint32_t lane      = threadIdx.x & 31u;
+    uint32_t iter = 0u;
+    for (uint32_t base = threadIdx.x - 32u - lane; base < lines; base += blockDim.x - 32u, ++iter) {
+        if ((iter & 1u) == 0u) {
+            const uint32_t stop = (lane == 0u) ? ds41_ring_cta_flag_load(s_wait_done) : 0u;
+            if (__shfl_sync(0xFFFFFFFFu, stop, 0) != 0u) return;
+        }
+        const uint32_t line = base + lane;
+        if (line < lines) {
+            const uint32_t row = line / per_row;
+            ds41_ring_prefetch_l2_128b(s.ptr + static_cast<size_t>(row) * s.stride +
+                                       static_cast<size_t>(line - row * per_row) * 128u);
+        }
+    }
 }
 
 // Pass 11C/14A: Warp-0 parallel Direct-MR peer-flag wait!
@@ -3381,6 +3409,8 @@ __device__ __forceinline__ void ring_start_pdl_consumer(uint32_t flags) {
 // `ALLGATHER_BF16_1HOP`, `ALLGATHER_BYTES_1HOP`, `PREFILL_RS_F32_TO_BF16`, AND handles
 // legacy fallback `cpu_done_seq`! Supports `seq_lag`, `GpuRingDevState`, and optional
 // Kimi-Fast wait-warp L2 prefetch `(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1)` (0-ULP!).
+// `pf2` is prefetched after both spans, by warps 1..7 only: it needs span 0 or 1 and more than one
+// warp, and the compact wait (`DS41_P41A_COMPACT_WAIT=1`) ignores it.
 static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     uint64_t wire_bytes_per_peer,
@@ -3390,7 +3420,8 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
     const void* pf_ptr0 = nullptr,
     size_t pf_bytes0 = 0u,
     const void* pf_ptr1 = nullptr,
-    size_t pf_bytes1 = 0u
+    size_t pf_bytes1 = 0u,
+    const ds41::early_work::PfSpan pf2 = {}
 ) {
     if (blockIdx.x != 0) return;
     const bool has_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u);
@@ -3447,7 +3478,8 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
                 ds41_ring_cta_flag_store(&s_wait_done, 1u);
             }
         } else {
-            ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done);
+            if (!ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done))
+                ds41_ring_wait_l2_prefetch_rows_warps(pf2, &s_wait_done);
         }
         if (multi_warp_pf) {
             __syncthreads();
@@ -3489,7 +3521,8 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
     const void* pf_ptr0 = nullptr,
     size_t pf_bytes0 = 0u,
     const void* pf_ptr1 = nullptr,
-    size_t pf_bytes1 = 0u
+    size_t pf_bytes1 = 0u,
+    const ds41::early_work::PfSpan pf2 = {}
 ) {
     if (blockIdx.x != 0) return;
     const bool has_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u);
@@ -3545,7 +3578,8 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
                 ds41_ring_cta_flag_store(&s_wait_done, 1u);
             }
         } else {
-            ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done);
+            if (!ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done))
+                ds41_ring_wait_l2_prefetch_rows_warps(pf2, &s_wait_done);
         }
         if (multi_warp_pf) {
             __syncthreads();

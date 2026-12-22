@@ -67,6 +67,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         explicit MhcSideDecodeScope(bool& f) : flag(f) { flag = true; }
         ~MhcSideDecodeScope() { flag = false; }
     } mhc_side_decode_scope{mhc_side_decode_scope_};
+    l2pf_head_span_ = run_epilogue && do_head ? lm_head_first_span(M, keep_full_logits) : l2pf_windows::Span{};
 
     auto rejoin_aux_stream = [&](const char* ctx) noexcept -> bool {
         const bool ok = rejoin_aux_stream_checked(err_out, ctx);
@@ -323,6 +324,26 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         return false;
     }
     return check_cuda(cudaGetLastError(), "run_decode_graph_segment", err_out);
+}
+
+l2pf_windows::Span Ds41Tp4Runtime::lm_head_first_span(int M, bool needs_all_logits) const {
+    if (!l2pf_windows::w1_tail(M)) return {};
+    using ds41::lmhead_g16::HeadPath;
+    const int V_local = weights_->head_weight().rows;
+    switch (lm_head_path(M, needs_all_logits)) {
+        case HeadPath::kG16: {
+            constexpr size_t tile = ds41::lmhead_g16::kTileBytes;
+            const auto& planes = weights_->lmhead_g16();
+            return l2pf_windows::span_head({planes.coarse, static_cast<size_t>(planes.vocab_local / 8) * tile},
+                                           tile, l2pf_windows::kHeadHintBytes);
+        }
+        case HeadPath::kInt8: {
+            size_t row = 0u;
+            const void* plane = rt_cert_int8_pass1_plane(*target_int8_head(), M, V_local, kHiddenSize, row);
+            return l2pf_windows::span_head({plane, static_cast<size_t>(V_local) * row}, row, l2pf_windows::kHeadHintBytes);
+        }
+        default: return {};
+    }
 }
 
 bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) {

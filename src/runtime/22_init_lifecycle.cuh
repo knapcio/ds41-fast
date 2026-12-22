@@ -1445,6 +1445,20 @@ bool Ds41Tp4Runtime::init(
                      ds41::p20bd::env_attn_l2pf_max_m(),
                      ds41::l2pf_windows::recognised(l2pf_env) ? "" : " WARNING: DS41_L2PF_WINDOWS value not recognised, off",
                      cap != cap_env ? " WARNING: DS41_ATTN_L2PF_MB clamped to the 48 us window budget" : "");
+        // DS41_L2PF_W1_WQB_TAIL (default 0): silent when off, unless the value is malformed.
+        const char* tail_env = std::getenv("DS41_L2PF_W1_WQB_TAIL");
+        if (!ds41::bool_value_recognised(tail_env)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_L2PF_W1_WQB_TAIL must be 0 or 1, off\n", weights_->rank());
+        } else if (ds41::l2pf_windows::w1_tail_enabled()) {
+            const bool on = ring_pf && comm_.set_next_l2_prefetch_third &&
+                            ds41::l2pf_windows::w1_tail(ds41::l2pf_windows::kW1TailMinM);
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_W1_WQB_TAIL=1: %s\n", weights_->rank(), !on
+                         ? "INACTIVE, needs the ring wait L2PF and DS41_L2PF_WINDOWS bits 1 and 8"
+                         : "MoE AllReduce wait at 4..8 rows also prefetches the wq_b tail, the L1 Engram shard and the LM head");
+            if (on && ds41::wormhole::c1_rdma_stripe_env())
+                std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_C1_RDMA_STRIPE=1 takes the same AllReduce and "
+                             "ignores the third span (no wq_b tail)\n", weights_->rank());
+        }
     }
     // DS41_DECODE_M32_FAST (default 14): decode fast paths for 9..32 rows.
     {

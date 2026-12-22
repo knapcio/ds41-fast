@@ -371,7 +371,7 @@ class LauncherTests(unittest.TestCase):
                     "DS41_CSA2_SHARED_BIGM=1",
                     "DS41_DECODE_M32_FAST=14 DS41_PREFILL_INDEXER_Q8=1 DS41_H16_HOIST_SHARED_W2_A=0",
                     "DS41_C1_OPT_TREE=1 DS41_DSPARK_C8_ADAPT_BLK=1 DS41_DSPARK_C2_ADAPT_K7=1 DS41_DSPARK_K7_PROTECT_MASK=1",
-                    "DS41_C1_RDMA_STRIPE=0 DS41_LMHEAD_G16=1"):
+                    "DS41_C1_RDMA_STRIPE=0 DS41_LMHEAD_G16=1 DS41_L2PF_W1_WQB_TAIL=0"):
             with self.subTest(env=env):
                 self.invoke(config=f"DS41_ENV=({env})\n")
                 self.assertNotIn(disabled, self.stderr)

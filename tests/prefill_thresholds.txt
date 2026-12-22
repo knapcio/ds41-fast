@@ -22,7 +22,7 @@
 1 08_linear_bf16.cuh: M >= tc_min_m
 1 09_engram_csa2_kv.cuh: M > kSwaWindow
 2 22_init_lifecycle.cuh: m < kDsparkLayers
-1 23_cqsp_comm.cuh: M <= sharded_max_m_
+2 23_cqsp_comm.cuh: M <= sharded_max_m_
 1 24_engram_kv_write.cuh: M <= 32
 1 24_engram_kv_write.cuh: M >= 129
 2 25_attention.cuh: M <= 1024
@@ -215,12 +215,15 @@
 1 ds41_l2pf_windows.hpp: M <= kAttnArMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1PostMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1QkvMaxM
+1 ds41_l2pf_windows.hpp: M <= kW1TailMaxM
 1 ds41_l2pf_windows.hpp: M >= kW1PostMinM
+1 ds41_l2pf_windows.hpp: M >= kW1TailMinM
 1 ds41_l2pf_windows.hpp: kAgWqbMaxM = 16
 1 ds41_l2pf_windows.hpp: kAttnArMaxM = 42
 1 ds41_l2pf_windows.hpp: kW1PostMaxM = 32
 1 ds41_l2pf_windows.hpp: kW1PostMinM = 17
 1 ds41_l2pf_windows.hpp: kW1QkvMaxM = 8
+1 ds41_l2pf_windows.hpp: kW1TailMinM = 4
 1 ds41_lmhead_g16_rt.hpp: kMaxScanWarps = 24
 1 ds41_lmhead_g16_rt.hpp: rows <= c.int8_max_m
 1 ds41_lmhead_g16_rt.hpp: rows <= kMaxRows

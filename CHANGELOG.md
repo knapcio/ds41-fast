@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.14.0 — unreleased
+
+### Opt-in (default `0`)
+
+- **Fuller MoE AllReduce wait at 4 to 8 rows (`DS41_L2PF_W1_WQB_TAIL`, new, prototype):** the L2 prefetch in this wait ran out of work after about 10&nbsp;µs of 18–25&nbsp;µs. With `1` it continues with the tail of the next layer's `wq_b` slice. Before layer 1 it starts with the Engram `wkv` shard, and after the last layer it warms the first 5 MB of the active LM head plane. Prefetch hints only: no store, no change to a compute kernel or a collective. Not yet run on a GPU or on four nodes; `make test-l2pf-w1-wqb-gpu` measures it on one.
+
 ## v0.13.1 — 2026-12-22
 
 Fixes silently wrong attention context in v0.13.0. **Update all four nodes.** Until then, add `DS41_PREFILL_INDEXER_Q8=0` to `DS41_ENV` on v0.13.0 and restart. v0.12.0 and older are not affected.

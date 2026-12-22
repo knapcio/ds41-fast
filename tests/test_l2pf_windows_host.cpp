@@ -218,7 +218,53 @@ void test_post_cursor() {
     }
 }
 
+// DS41_L2PF_W1_WQB_TAIL: gate, spans and their order, on the TP4 shapes.
+void test_w1_tail() {
+    for (int M = -1; M <= 64; ++M) {
+        CHECK(!w1_tail_on(false, kAll, M));
+        CHECK(w1_tail_on(true, kAll, M) == (M >= 4 && M <= 8));
+        CHECK(!w1_tail_on(true, kAll & ~kAgWqb, M));  // without W2 the wq_b head stays in this window
+        CHECK(!w1_tail_on(true, kAll & ~kW1Qkv, M));
+    }
+    const uint8_t* const base = reinterpret_cast<const uint8_t*>(uintptr_t(1) << 30);
+    constexpr size_t rows = 8192, cols = 1280, slice = rows * cols;
+    for (int rank = 0; rank < 4; ++rank) {
+        const Span all = wq_b_raw_span(base, 32768, 1280, rank * 8192, 8192, SIZE_MAX);
+        const uint8_t* const begin = base + rank * slice;
+        CHECK(all.ptr == begin && all.bytes == slice);
+        const Span tail = span_tail(all, cols, kW1TailBytes);
+        CHECK(tail.bytes % cols == 0u && tail.bytes <= kW1TailBytes && tail.bytes + cols > kW1TailBytes);
+        CHECK(static_cast<const uint8_t*>(tail.ptr) + tail.bytes == begin + slice);
+        // W2 starts at the head. In its ~7 us it reads about 1.7 MB, far from the tail.
+        CHECK(static_cast<const uint8_t*>(tail.ptr) - begin >= (6 << 20));
+    }
+    // A slice shorter than the cap is taken whole, a short last unit is dropped at the far end only.
+    CHECK(span_tail({base, 2560u}, 1280u, kW1TailBytes).ptr == base);
+    CHECK(span_tail({base, 1000u}, 128u, 512u).bytes == 512u);
+    CHECK(span_tail({base, 1000u}, 128u, 512u).ptr == base + 488);
+    CHECK(span_head({base, 1000u}, 128u, 4096u).bytes == 896u);
+    CHECK(!span_head({base, 100u}, 128u, 4096u).valid() && !span_tail({base, 100u}, 128u, 4096u).valid());
+    CHECK(!span_head({nullptr, 4096u}, 128u, 4096u).valid() && !span_head({base, 4096u}, 0u, 4096u).valid());
+    // LM head: INT8 rows of 5,120 B, g16 tiles of 23,040 B, both within 5 MB.
+    for (size_t unit : {size_t(5120), size_t(2560), size_t(23040)}) {
+        const Span h = span_head({base, size_t(90) << 20}, unit, kHeadHintBytes);
+        CHECK(h.ptr == base && h.bytes % unit == 0u && h.bytes <= 5000000u && h.bytes + unit > 5000000u);
+    }
+    // One contiguous row; nothing the wait kernel would clamp.
+    const auto r = as_rows({base, 4096u});
+    CHECK(r.ptr == base && r.rows == 1u && r.head == 4096u && r.stride == 4096u);
+    CHECK(as_rows({}).ptr == nullptr && as_rows({base, kSpanCapBytes + 1u}).ptr == nullptr);
+
+    const Span qa{base, 1638400u}, kv{base + 8192, 655360u}, tail{base + 65536, 4096u}, engram{base + 131072, 8192u};
+    const W1Plan layer = w1_tail_plan(qa, kv, tail, {});
+    CHECK(layer.s0.ptr == qa.ptr && layer.s1.ptr == kv.ptr && layer.s2.ptr == tail.ptr && layer.s2.head == tail.bytes);
+    const W1Plan l1 = w1_tail_plan(qa, kv, tail, engram);
+    CHECK(l1.s0.ptr == engram.ptr && l1.s1.ptr == qa.ptr && l1.s2.ptr == kv.ptr && l1.s2.head == kv.bytes);
+    CHECK(w1_tail_plan(qa, kv, {}, {}).s2.ptr == nullptr);
+}
+
 void test_env_cached() {
+    CHECK(w1_tail_enabled() == ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), false));
     // mask() is read once; it must agree with parse() of the process env.
     CHECK(mask() == parse(std::getenv("DS41_L2PF_WINDOWS")));
 }
@@ -233,11 +279,12 @@ int main() {
     test_bulk_chunks();
     test_attn_l2pf_clamp();
     test_post_cursor();
+    test_w1_tail();
     test_env_cached();
     if (g_fail) {
         std::fprintf(stderr, "test_l2pf_windows_host: %d failure(s)\n", g_fail);
         return 1;
     }
-    std::puts("PASS DS41_L2PF_WINDOWS parser, gates, wq_b slice, W4 order, stale-skip fix, bulk chunks, W3 clamp, post cursor");
+    std::puts("PASS DS41_L2PF_WINDOWS parser, gates, wq_b slice, W4 order, stale-skip fix, bulk chunks, W3 clamp, post cursor, W1 tail");
     return 0;
 }

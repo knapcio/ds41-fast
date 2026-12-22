@@ -975,6 +975,11 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 ds41::mhc_behind_ar::side_stream_ffn(mhc_side_mode_) && (mhc_side_decode_scope_ || mhc_side_prefill_))) return;
         if (!env_ring_wait_l2pf() || !comm_.set_next_l2_prefetch) return;
         const int next_lid = layer_id + 1;
+        const bool w1_tail = comm_.set_next_l2_prefetch_third && mhc_side_decode_scope_ && l2pf_windows::w1_tail(M);
+        if (w1_tail && next_lid == cfg_.end_layer && l2pf_head_span_.valid()) {
+            comm_.set_next_l2_prefetch(l2pf_head_span_.ptr, l2pf_head_span_.bytes, nullptr, 0u);
+            return;
+        }
         if (next_lid >= cfg_.end_layer || !weights_->has_layer(next_lid)) return;
         const LayerWeights& next_lw = weights_->layer(next_lid);
         const void*  p0 = nullptr;
@@ -997,8 +1002,19 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank);
             const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim);
             if (qa.bytes && kv.bytes) {
-                comm_.set_next_l2_prefetch(next_lw.wq_a.weight + qa.offset, qa.bytes,
-                                           next_lw.wkv.weight + kv.offset, kv.bytes);
+                l2pf_windows::W1Plan plan{{next_lw.wq_a.weight + qa.offset, qa.bytes},
+                                          {next_lw.wkv.weight + kv.offset, kv.bytes}, {}};
+                if (w1_tail) {
+                    // Layer 14's Engram projection normally ran beside L1..L13, so only layer 1 starts with one.
+                    const auto engram = next_lid == ds41::kEngramLayers[0] ? engram_wkv_head_span(next_lw, M)
+                                                                           : l2pf_windows::Span{};
+                    size_t unit = 0u;
+                    const auto wqb = wq_b_slice_span(next_lid, next_lw, M, unit);
+                    plan = l2pf_windows::w1_tail_plan(
+                        plan.s0, plan.s1, l2pf_windows::span_tail(wqb, unit, l2pf_windows::kW1TailBytes), engram);
+                }
+                comm_.set_next_l2_prefetch(plan.s0.ptr, plan.s0.bytes, plan.s1.ptr, plan.s1.bytes);
+                if (plan.s2.ptr != nullptr) comm_.set_next_l2_prefetch_third(plan.s2);
                 return;
             }
         }

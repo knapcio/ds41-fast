@@ -55,6 +55,7 @@
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hfd_fastweights.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_l2pf_windows.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
@@ -1067,6 +1068,9 @@ struct Tp4CommHooks {
     // Consumed and cleared by the very next `allreduce_f32` / `allreduce_f32_bf16ag` call on this rank
     // (pure read-only hardware `prefetch.global.L2` hints, 0-ULP, CUDA-Graph-capturable).
     std::function<void(const void* ptr0, size_t bytes0, const void* ptr1, size_t bytes1)> set_next_l2_prefetch;
+    // DS41_L2PF_W1_WQB_TAIL: after `set_next_l2_prefetch`, a third span behind those two. Only the
+    // one-wave Direct-MR AllReduce finishes take it; the next `set_next_l2_prefetch` clears it.
+    std::function<void(const ds41::early_work::PfSpan& span)> set_next_l2_prefetch_third;
     // DS41_L2PF_WINDOWS bit 16: after `set_next_l2_prefetch`, asks a 2-wave MoE AllReduce finish to go
     // on with those spans on a side stream for `budget_ns` after the arrival (cleared by the next
     // `set_next_l2_prefetch`). `join_l2_post` makes `stream` wait for an outstanding one.
@@ -2938,6 +2942,12 @@ private:
     // will take the Direct-MR post-norm q AllGather and attach the bit-1 wq_b prefetch (W2).
     // Mirrors that branch's predicate; used by W1 (bit 8) to keep the wq_b span otherwise.
     bool l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int M) const;
+    // DS41_L2PF_W1_WQB_TAIL, all empty when there is nothing to hint: this rank's whole wq_b slice in
+    // the form the next layer reads it (whole `unit`s), the Engram wkv shard of `lw`, and the head of
+    // the plane that `run_decode_graph_segment` streams first for these rows.
+    l2pf_windows::Span wq_b_slice_span(int layer_id, const LayerWeights& lw, int M, size_t& unit) const;
+    l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
+    l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
     bool run_moe_sublayer(
         int layer_id,
         int M,
@@ -3270,6 +3280,7 @@ private:
     ds41::mhc_behind_ar::MhcSideStreamMode mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_core_fork_task_ = nullptr;
     bool           mhc_side_decode_scope_ = false; // inside run_decode_graph_segment's layer loop
+    l2pf_windows::Span l2pf_head_span_{}; // DS41_L2PF_W1_WQB_TAIL: LM head behind the running segment, or empty
     bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
     bool           forward_is_prefill_    = false; // true while forward_tokens runs a prefill batch
     // DS41_MHC_SHARDED (default 1, attention-only; 0 = off): 30-CTA quarter-sharded

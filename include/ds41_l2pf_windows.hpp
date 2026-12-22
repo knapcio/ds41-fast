@@ -41,7 +41,21 @@
 // AR-window prefetch whenever Pass 17B deferral was active. With the side
 // stream the projection no longer runs in that window, so the skip is stale;
 // `skip_ring_l2pf_for_deferred_mhc` now keeps the prefetch armed there.
+//
+// `DS41_L2PF_W1_WQB_TAIL=1` (default 0) gives the MoE AllReduce wait more to prefetch at
+// 4..8 decode rows. wq_a + wkv take about 10 us of an 18-25 us wait; after that DRAM idles.
+//
+//   any layer   wq_a, wkv, then the last 4 MiB of this rank's wq_b slice. W2 starts at the
+//               head of the same slice, so the two meet only if W2 reads more than 6 MiB.
+//   L0 -> L1    the Engram wkv shard, which L1 reads first, then wq_a and wkv.
+//   last layer  the first 5 MB of the plane the target LM head streams first.
+//
+// Needs bits 1 and 8 above. Hints only, and decided from the env value, the row count and the
+// layer, so like the mask it is not part of the startup agreement.
 // ============================================================================
+
+#include "ds41_config.h"
+#include "ds41_early_work.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -138,6 +152,54 @@ inline Span wq_b_raw_span(const uint8_t* weight, int rows_total, int cols,
     }
     const size_t bytes = static_cast<size_t>(rows_local) * static_cast<size_t>(cols);
     return {weight + static_cast<size_t>(row_off) * static_cast<size_t>(cols), std::min(bytes, cap)};
+}
+
+// ---- DS41_L2PF_W1_WQB_TAIL ----
+inline constexpr int    kW1TailMinM   = 4; // below, wq_a + wkv alone outlast the wait
+inline constexpr int    kW1TailMaxM   = kW1QkvMaxM;
+inline constexpr size_t kW1TailBytes  = 4u * 1024u * 1024u;
+inline constexpr size_t kHeadHintBytes = 5u * 1000u * 1000u;
+
+inline bool w1_tail_enabled() noexcept {
+    static const bool on = ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), false);
+    return on;
+}
+inline constexpr bool w1_tail_on(bool enabled, unsigned m, int M) noexcept {
+    return enabled && ag_wqb_on(m, M) && w1_qkv_on(m, M) && M >= kW1TailMinM && M <= kW1TailMaxM;
+}
+inline bool w1_tail(int M) noexcept { return w1_tail_on(w1_tail_enabled(), mask(), M); }
+
+// The first / last whole units (weight rows, head tiles) of `s` that fit in `cap` bytes.
+inline Span span_head(Span s, size_t unit, size_t cap) noexcept {
+    if (!s.valid() || unit == 0u) return {};
+    return {s.ptr, std::min(s.bytes, cap) / unit * unit};
+}
+inline Span span_tail(Span s, size_t unit, size_t cap) noexcept {
+    const Span h = span_head(s, unit, cap);
+    if (!h.valid()) return {};
+    return {static_cast<const uint8_t*>(s.ptr) + (s.bytes - h.bytes), h.bytes};
+}
+
+// The wait kernels take their third span as rows with a stride, so it can also be a prefix of
+// every row (early_work::pf_span). A contiguous span is one row.
+inline early_work::PfSpan as_rows(Span s) noexcept {
+    early_work::PfSpan r;
+    if (!s.valid() || s.bytes > kSpanCapBytes) return r;
+    r.ptr    = static_cast<const uint8_t*>(s.ptr);
+    r.rows   = 1u;
+    r.stride = r.head = static_cast<uint32_t>(s.bytes);
+    return r;
+}
+
+// What the wait prefetches, in this order.
+struct W1Plan {
+    Span s0, s1;
+    early_work::PfSpan s2;
+};
+// `engram` is valid only in front of the layer whose Engram projection runs first.
+inline W1Plan w1_tail_plan(Span qa, Span kv, Span wqb_tail, Span engram) noexcept {
+    if (engram.valid()) return {engram, qa, as_rows(kv)};
+    return {qa, kv, as_rows(wqb_tail)};
 }
 
 // W4 order: gate first (bf16 [384, H]), then shared_w1. Falls back to the

@@ -1433,6 +1433,22 @@ inline cudaError_t launch_rt_cert_int8_lmhead_pass1(
     return cudaPeekAtLastError();
 }
 
+// The weight plane pass 1 (default arguments) streams for M <= 16 rows, and its bytes per vocabulary
+// row. Same choice as in `launch_rt_cert_int8_lmhead_pass1`; for L2 hints.
+inline const void* rt_cert_int8_pass1_plane(const CertInt8HeadView& ch, int M, int V_local, int K, size_t& row_bytes) {
+    const bool k64 = (K & 63) == 0;
+    ds41::cert_p17c::cuda::DecoupledHi4Plane hi4{};
+    row_bytes = static_cast<size_t>(K) / 2u;
+    if (ch.split_nibble && k64) return ch.hi4_plane();
+    if (!ch.split_nibble && env_cert_p17c_enabled() && k64 && env_cert_hi4_low_m() &&
+        M >= 1 && M <= env_cert_hi4_low_m_max_m() &&
+        ds41::cert_p17c::cuda::lookup_decoupled_hi4_plane(ch.w_int8, V_local, K, hi4)) {
+        return hi4.hi4_plane;
+    }
+    row_bytes = static_cast<size_t>(K);
+    return ch.w_int8;
+}
+
 inline cudaError_t launch_rt_cert_int8_lmhead_rescore(
     const __nv_bfloat16* d_x_norm,
     const __nv_bfloat16* d_head_bf16,

@@ -120,6 +120,7 @@ int main() {
         "DS41_GRAPH_NODE_PRIO",
         "DS41_MHC_SHARDED",
         "DS41_L2PF_WINDOWS",
+        "DS41_L2PF_W1_WQB_TAIL",
         "DS41_ATTN_WINDOW_L2PF",
         "DS41_ATTN_L2PF_MB",
         "DS41_ATTN_L2PF_CTAS",
@@ -227,6 +228,7 @@ int main() {
     assert(ds41::mhc_sharded::env_mhc_sharded() == true);
     // v0.7.9: L2 prefetch in all four decode wait windows (four-node A/B). v0.8.0: bit 16, post-arrival.
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 31u);
+    assert(ds41::l2pf_windows::w1_tail_enabled() == false);
     assert(ds41::p20bd::env_attn_window_l2pf() == true);
     assert(ds41::p20bd::env_attn_l2pf_cap_bytes() == 2ull * 1024 * 1024);
     assert(ds41::p20bd::env_attn_l2pf_ctas() == 1);
@@ -365,6 +367,12 @@ int main() {
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 9u);
     setenv("DS41_L2PF_WINDOWS", "on", 1);
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
+    // DS41_L2PF_W1_WQB_TAIL is opt-in, for 4..8 rows, and needs mask bits 1 and 8.
+    for (int M = 1; M <= 16; ++M) {
+        assert(!ds41::l2pf_windows::w1_tail_on(false, 31u, M));
+        assert(ds41::l2pf_windows::w1_tail_on(true, 31u, M) == (M >= 4 && M <= 8));
+        assert(!ds41::l2pf_windows::w1_tail_on(true, 31u & ~1u, M) && !ds41::l2pf_windows::w1_tail_on(true, 31u & ~8u, M));
+    }
     // DS41_DECODE_M32_FAST: bit mask, default 14 since v0.13.0. 0 restores v0.12.0.
     setenv("DS41_DECODE_M32_FAST", "", 1);
     assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 14u);

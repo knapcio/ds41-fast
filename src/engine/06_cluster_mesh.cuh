@@ -1176,7 +1176,13 @@ public:
                         this->next_l2_pf_ptr1_   = ptr1;
                         this->next_l2_pf_bytes1_ = bytes1;
                         this->next_l2_post_ns_   = 0u;
+                        this->next_l2_pf_third_  = {};
                     };
+                    if (ds41::l2pf_windows::w1_tail_enabled()) {
+                        hooks.set_next_l2_prefetch_third = [this](const ds41::early_work::PfSpan& span) {
+                            this->next_l2_pf_third_ = span;
+                        };
+                    }
                     if (ds41::l2pf_windows::mask() & ds41::l2pf_windows::kW1Post) {
                         if (this->ensure_l2_post_resources()) {
                             hooks.set_next_l2_post = [this](uint32_t budget_ns) { this->next_l2_post_ns_ = budget_ns; };
@@ -6070,6 +6076,7 @@ private:
         next_l2_pf_bytes0_ = 0u;
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
+        const ds41::early_work::PfSpan pf_third = std::exchange(next_l2_pf_third_, {});
 
         const bool attach_pf =
             ring_wait_l2pf_enabled_ &&
@@ -6078,6 +6085,7 @@ private:
         const size_t c_pb0 = attach_pf ? pf_bytes0 : 0u;
         const void*  c_pf1 = attach_pf ? pf_ptr1   : nullptr;
         const size_t c_pb1 = attach_pf ? pf_bytes1 : 0u;
+        const ds41::early_work::PfSpan c_pf2 = attach_pf ? pf_third : ds41::early_work::PfSpan{};
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
@@ -6100,7 +6108,7 @@ private:
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6117,7 +6125,7 @@ private:
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems) * sizeof(float), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6173,6 +6181,7 @@ private:
         next_l2_pf_bytes0_ = 0u;
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
+        const ds41::early_work::PfSpan pf_third = std::exchange(next_l2_pf_third_, {});
 
         const bool attach_pf =
             ring_wait_l2pf_enabled_ &&
@@ -6181,6 +6190,7 @@ private:
         const size_t c_pb0 = attach_pf ? pf_bytes0 : 0u;
         const void*  c_pf1 = attach_pf ? pf_ptr1   : nullptr;
         const size_t c_pb1 = attach_pf ? pf_bytes1 : 0u;
+        const ds41::early_work::PfSpan c_pf2 = attach_pf ? pf_third : ds41::early_work::PfSpan{};
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
@@ -6204,7 +6214,7 @@ private:
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6226,7 +6236,7 @@ private:
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems) * sizeof(float), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -9362,6 +9372,7 @@ private:
     const void*                        next_l2_pf_ptr1_         = nullptr;
     size_t                             next_l2_pf_bytes1_       = 0u;
     uint32_t                           next_l2_post_ns_         = 0u;
+    ds41::early_work::PfSpan           next_l2_pf_third_{};
     cudaStream_t                       s_l2_post_               = nullptr;
     cudaEvent_t                        ev_l2_post_fork_         = nullptr;
     cudaEvent_t                        ev_l2_post_join_         = nullptr;

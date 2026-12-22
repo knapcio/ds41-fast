@@ -186,6 +186,7 @@ std::vector<Row> table() {
         {"DS41_PREFILL_INDEXER_Q8", "1", kOn, [] { return b(ds41::csa2_prune::env_prefill_indexer_q8()); }},
         {"DS41_HYBRID_TOPRACE", "0", kOptIn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().hybrid_toprace); }},
         {"DS41_C1_RDMA_STRIPE", "0", kOptIn, [] { return b(ds41::wormhole::c1_rdma_stripe_env()); }},
+        {"DS41_L2PF_W1_WQB_TAIL", "0", kOptIn, [] { return b(ds41::l2pf_windows::w1_tail_enabled()); }},
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_W2_DECOUPLED_TX", "2", kOn, [] { return n(ds41::prefill_p24a::env_w2_decoupled_tx_mode()); }},

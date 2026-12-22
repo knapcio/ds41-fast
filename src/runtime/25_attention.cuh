@@ -25,8 +25,6 @@ bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int
     // `use_direct_mr_qkv` and the W2 span choice in run_attention_sublayer below.
     if (!l2pf_windows::ag_wqb(M) || !env_ring_wait_l2pf()) return false;
     const int W = weights_->world_size();
-    const int R = weights_->rank();
-    const int H_local = kNumHeads / W;
     const bool use_shard_qkv =
         d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_qkv(
@@ -54,15 +52,23 @@ bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int
         static_cast<bool>(comm_.direct_mr_wait_allgather_bf16) &&
         (elems_per_rank * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes);
     if (!use_direct_mr_qkv || !p12_qkv_post_norms_ok) return false;
-    const int wqb_off_pf = lw.attn_sharded_in_pack ? 0 : R * H_local * kHeadDim;
+    size_t unit = 0u;
+    return wq_b_slice_span(layer_id, lw, M, unit).valid();
+}
+
+l2pf_windows::Span Ds41Tp4Runtime::wq_b_slice_span(int layer_id, const LayerWeights& lw, int M, size_t& unit) const {
+    const int rows = (kNumHeads / weights_->world_size()) * kHeadDim;
+    const int off  = lw.attn_sharded_in_pack ? 0 : weights_->rank() * rows;
     const void* zp = nullptr;
     size_t      zb = 0u;
-    if (z2b_bridge_ && z2b_bridge_->wq_b_prefetch_span(
-            layer_id, M, H_local * kHeadDim, kQLoraRank, wqb_off_pf, zp, zb) && zp != nullptr && zb > 0u) {
-        return true;
+    unit = 128u; // the Z2B blob has no byte-addressable rows
+    if (z2b_bridge_ && z2b_bridge_->wq_b_prefetch_span(layer_id, M, rows, kQLoraRank, off, zp, zb) &&
+        zp != nullptr && zb > 0u) {
+        return {zp, zb};
     }
-    return lw.wq_b.valid() && lw.wq_b.cols == kQLoraRank &&
-        l2pf_windows::wq_b_raw_span(lw.wq_b.weight, lw.wq_b.rows, lw.wq_b.cols, wqb_off_pf, H_local * kHeadDim).valid();
+    unit = static_cast<size_t>(kQLoraRank);
+    if (!lw.wq_b.valid() || lw.wq_b.cols != kQLoraRank) return {};
+    return l2pf_windows::wq_b_raw_span(lw.wq_b.weight, lw.wq_b.rows, lw.wq_b.cols, off, rows, SIZE_MAX);
 }
 
 bool Ds41Tp4Runtime::run_attention_sublayer(

@@ -690,6 +690,18 @@ bool Ds41Tp4Runtime::run_allgather_bf16(
     return true;
 }
 
+// Whole rows from the start of what `run_engram_wkv_proj` reads for `lw` when it is sharded.
+l2pf_windows::Span Ds41Tp4Runtime::engram_wkv_head_span(const LayerWeights& lw, int M) const {
+    const Fp8WeightView& w = lw.engram.wkv;
+    const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
+        ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+    if (!sharded || !w.valid() || w.rows != kEngramKvOutDim || w.cols != kEngramFlatDim) return {};
+    const size_t shard = static_cast<size_t>(kEngramKvOutDim / 4) * kEngramFlatDim;
+    return l2pf_windows::span_head({w.weight + static_cast<size_t>(weights_->rank()) * shard, shard},
+                                   kEngramFlatDim, l2pf_windows::kSpanCapBytes);
+}
+
 bool Ds41Tp4Runtime::run_engram_wkv_proj(
     const __nv_bfloat16* d_rows_src,
     const Fp8WeightView& wkv,
