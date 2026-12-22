@@ -1550,7 +1550,7 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
                 }
             } else {
                 int done_ok = 0;
-                if (tid == 0) done_ok = ds41::comm::ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                if (tid == 0) done_ok = ds41::comm::ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
             if (tid == 0 && ok) {

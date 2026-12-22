@@ -497,6 +497,7 @@ bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& c
     for (uint32_t s = 0u; s < kGpuDirectRingSlots; ++s) {
         GpuDirectRingSlot& slot = ctrl_host_->slots[s];
         slot.gpu_ready_seq       = cfg.initial_seq;
+        slot.rx_consumed_seq     = cfg.initial_seq;
         slot.cpu_done_seq        = cfg.initial_seq;
         slot.send_done_seq       = cfg.initial_seq;
         slot.local_aux_ready_seq = cfg.initial_seq;

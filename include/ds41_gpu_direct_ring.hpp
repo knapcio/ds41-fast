@@ -712,13 +712,12 @@ struct RingRankPartition {
 // Three-rank RSAG slot layout: round-1 FP32 lands in the upper half of rx_buf, round-2 BF16 in
 // the lower half.
 DS41_RING_HD inline constexpr size_t ring3_round1_rx_off(size_t rx_capacity_bytes) noexcept {
-    return (rx_capacity_bytes / 2u) & ~static_cast<size_t>(15u);
+    return rx_capacity_bytes / 2u;
 }
 
+// Round 2 needs half the bytes of round 1, so it fits whenever round 1 does.
 DS41_RING_HD inline bool ring3_rsag_fits(size_t num_elems, size_t rx_capacity_bytes) noexcept {
-    const size_t max_len = ring_make_third_partition(num_elems).len[2];
-    const size_t r1_off  = ring3_round1_rx_off(rx_capacity_bytes);
-    return max_len * sizeof(float) <= rx_capacity_bytes - r1_off && max_len * sizeof(uint16_t) <= r1_off;
+    return ring_make_third_partition(num_elems).len[2] * sizeof(float) <= ring3_round1_rx_off(rx_capacity_bytes);
 }
 
 // Outer-shareable DMA barrier for ARM64 Grace/GB10 host->GPU visibility.
@@ -773,6 +772,9 @@ static_assert(sizeof(RingPeerRxFlag) == kGpuDirectRingCacheLine,
 struct alignas(kGpuDirectRingCacheLine) GpuDirectRingSlot {
     // Cache line 0: GPU -> CPU proxy doorbell (isolated to prevent false sharing)
     alignas(kGpuDirectRingCacheLine) uint64_t gpu_ready_seq;
+    // GPU -> CPU proxy as well: the last seq whose payload (rx_buf, aux_buf, own operand in tx_buf)
+    // will not be read again. Written with three ranks only, see ds41_ring_release_prev_slot.
+    uint64_t rx_consumed_seq;
 
     // Cache line 1: CPU proxy -> GPU completion doorbell & status (legacy / fallback)
     alignas(kGpuDirectRingCacheLine) uint64_t cpu_done_seq;
@@ -837,6 +839,8 @@ static_assert(alignof(GpuDirectRingSlot) == kGpuDirectRingCacheLine,
               "GpuDirectRingSlot must be 128-byte cache-line aligned");
 static_assert(offsetof(GpuDirectRingSlot, cpu_done_seq) >= kGpuDirectRingCacheLine,
               "cpu_done_seq must not share cache line with gpu_ready_seq");
+static_assert(offsetof(GpuDirectRingSlot, rx_consumed_seq) < kGpuDirectRingCacheLine,
+              "rx_consumed_seq must not move the fields that peers address");
 static_assert(offsetof(GpuDirectRingSlot, op) >= 2u * kGpuDirectRingCacheLine,
               "op descriptor must not share cache line with cpu_done_seq");
 static_assert(std::is_standard_layout<GpuDirectRingSlot>::value,
@@ -3132,13 +3136,35 @@ static __global__ void ds41_ring_stage_prefill_rs_f32_kernel(
     }
 }
 
+// Three ranks: tells the proxy that nobody will read the slot of `target_seq - 1` again, so peers may
+// write its next payload. Every consumer starts with a wait on its op, and ops are read in stream
+// order, so the readers of the previous op have finished by now. An op that is read on a second stream
+// has to be joined before the wait for the op after it. Relaxed is enough: those readers were earlier
+// kernels. Call from one thread. No code at W == 4, where the proxy does not use the field.
+template <int W>
+__device__ __forceinline__ void ds41_ring_release_prev_slot(
+    GpuDirectRingControl* __restrict__ ctrl, const GpuDirectRingSlot* __restrict__ slot, uint64_t target_seq
+) {
+    if constexpr (W == 3) {
+        const uint32_t sidx = static_cast<uint32_t>(slot - ctrl->slots);
+        uint64_t* const p = &ctrl->slots[sidx == 0u ? kGpuDirectRingSlots - 1u : sidx - 1u].rx_consumed_seq;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(p), "l"(target_seq - 1ull) : "memory");
+#else
+        *reinterpret_cast<volatile uint64_t*>(p) = target_seq - 1ull;
+#endif
+    }
+}
+
 // Device helper: polls `slot->cpu_done_seq >= target_seq` (legacy / fallback path).
+template <int W = 4>
 __device__ __forceinline__ bool ds41_ring_wait_done_device(
     GpuDirectRingControl* __restrict__ ctrl,
     GpuDirectRingSlot* __restrict__ slot,
     uint64_t target_seq,
     uint32_t max_spin_iters
 ) {
+    ds41_ring_release_prev_slot<W>(ctrl, slot, target_seq);
     if (ds41_ring_load_fault_device(ctrl) != 0u) {
         return false;
     }
@@ -3184,6 +3210,7 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_device(
     uint32_t min_sleep_ns = 16u,
     bool require_local_aux = false
 ) {
+    ds41_ring_release_prev_slot<W>(ctrl, slot, target_seq);
     if (ds41_ring_load_fault_device(ctrl) != 0u) {
         return false;
     }
@@ -3367,6 +3394,7 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_warp_device(
     size_t pf_bytes1 = 0u
 ) {
     const unsigned lane = threadIdx.x & 31u;
+    if (W == 3 && lane == 0u) ds41_ring_release_prev_slot<W>(ctrl, slot, target_seq);
     const uint64_t* flag_ptr = nullptr;
     if (lane == 0u)      flag_ptr = &slot->peer_rx_flag[0][0].seq;
     else if (lane == 1u) flag_ptr = dual_p0 ? &slot->peer_rx_flag[0][1].seq : nullptr;
@@ -3632,7 +3660,7 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
                         multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
                 } else {
                     int done_ok = 0;
-                    if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                    if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                     ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
                 }
                 if (trace && ok) {
@@ -3671,7 +3699,7 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
         ok = ds41_ring_wait_peer_flags_device<W>(
             ctrl, slot, seq, dual, dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false);
     } else {
-        ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters);
+        ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters);
     }
     if (ds) ds->fault_cached = ok ? 0u : 1u;
 }
@@ -3733,7 +3761,7 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
                         multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
                 } else {
                     int done_ok = 0;
-                    if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                    if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                     ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
                 }
                 if (trace && ok) {
@@ -3775,7 +3803,7 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
         ok = ds41_ring_wait_peer_flags_device<W>(
             ctrl, slot, seq, d0, d1, d2, max_spin_iters, 16u, /*require_local_aux=*/true);
     } else {
-        ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters);
+        ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters);
     }
     if (ds) ds->fault_cached = ok ? 0u : 1u;
 }
@@ -4339,7 +4367,7 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_1cta_kernel(
                     multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
             } else {
                 int done_ok = 0;
-                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
             if (threadIdx.x == 0 && ok) {
@@ -4407,7 +4435,7 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_kernel(
             s_ok = ds41_ring_wait_peer_flags_device<W>(
                 ctrl, slot, seq, dual, dual, dual, max_spin_iters, 64u) ? 1 : 0;
         } else {
-            s_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+            s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
         if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
     } else if (multi_warp_pf && threadIdx.x >= 32) {
@@ -4454,7 +4482,7 @@ static __global__ void ds41_ring_wait_and_reduce4_bf16_kernel(
             s_ok = ds41_ring_wait_peer_flags_device<W>(
                 ctrl, slot, seq, dual, dual, dual, max_spin_iters, 32u) ? 1 : 0;
         } else {
-            s_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+            s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
         if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
     } else if (multi_warp_pf && threadIdx.x >= 32) {
@@ -4671,7 +4699,7 @@ static __global__ void ds41_ring_wait_and_unpack_bf16ag_kernel(
             s_ok = ds41_ring_wait_peer_flags_device<W>(
                 ctrl, slot, seq, d0, d1, d2, max_spin_iters, 64u, /*require_local_aux=*/true) ? 1 : 0;
         } else {
-            s_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+            s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
         if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
     } else if (multi_warp_pf && threadIdx.x >= 32) {
@@ -5012,7 +5040,7 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
                     multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
             } else {
                 int done_ok = 0;
-                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
             if (threadIdx.x == 0 && ok) {
@@ -5085,7 +5113,7 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_kernel(
             s_ok = ds41_ring_wait_peer_flags_device<W>(
                 ctrl, slot, seq, dual, dual, dual, max_spin_iters, 64u) ? 1 : 0;
         } else {
-            s_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+            s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
         if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
     } else if (multi_warp_pf && threadIdx.x >= 32) {
@@ -5193,6 +5221,7 @@ static __global__ void ds41_ring_wait_one_peer_kernel(
     const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
     GpuDirectRingSlot* slot = &ctrl->slots[sidx];
     bool ok = true;
+    if (W == 3 && lane == 0u) ds41_ring_release_prev_slot<W>(ctrl, slot, seq);
     if (ds41_ring_slot_uses_direct_peer_flags_hbm<W>(ds, sidx, wire_bytes_per_peer)) {
         const bool dual = ring_use_dual_rail(
             static_cast<size_t>(wire_bytes_per_peer), ds->slot_flags[sidx],
@@ -5218,7 +5247,7 @@ static __global__ void ds41_ring_wait_one_peer_kernel(
         }
     } else {
         int done = 0;
-        if (lane == 0u) done = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+        if (lane == 0u) done = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         ok = __shfl_sync(0xFFFFFFFFu, done, 0) != 0;
     }
     if (!ok && lane == 0u) ds->fault_cached = 1u;
@@ -5572,7 +5601,7 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel(
                     multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
             } else {
                 int done_ok = 0;
-                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
             if (threadIdx.x == 0 && ok) {
