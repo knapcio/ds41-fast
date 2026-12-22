@@ -506,6 +506,7 @@ bool Ds41Tp4Runtime::restore_slot_state(
         if (err_out) *err_out = "truncate_slot failed in restore_slot_state";
         return false;
     }
+    l20_store_.cut(slot_id, snap.seq_len); // other tokens may follow from here
     for (int src = 0; src < kNumKvSources; ++src) {
         kv_pool_.set_slot_comp_len(slot_id, src, snap.comp_len[src]);
     }

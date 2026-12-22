@@ -1186,6 +1186,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 kv_pool_.max_pages_per_slot(), mb.inline_p0);
         }
 
+        l20_tap_window(L, slot_ids + mb.off, positions + mb.off, mb.m, nullptr, mb.kv_win_cur);
         // Commit sliding-window KV into ring buffer (MUST precede B's FlashAttn!)
         if (mb.m > kSwaWindow && env_prefill_opt_enabled()) {
             rt_prefill_kv_win_ring_commit_contig_kernel<<<dim3(1, kSwaWindow), 64, 0, stream_>>>(
@@ -1682,6 +1683,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 -999, contiguous ? mb.kv_win_cur : nullptr), "pp CQSP64 flash", err_out)) return false;
         }
 
+        l20_tap_window(L, slot_ids + mb.off, positions + mb.off, mb.m, mb.qkv_ag_buf, nullptr);
         // 4. Commit sliding-window KV into win_ring (MUST precede B FlashAttn!)
         if (mb.m > kSwaWindow && env_prefill_opt_enabled()) {
             ds41::prefill_cqsp64::rt_prefill_kv_win_ring_commit_mxfp8_contig_kernel<<<dim3(1, kSwaWindow), 32, 0, stream_>>>(

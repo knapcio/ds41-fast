@@ -954,6 +954,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 -999, contiguous ? mb.kv_win_cur : nullptr), "p32k CQSP64 flash", err_out)) return false;
         }
 
+        l20_tap_window(L, slot_ids + mb.global_off, positions + mb.global_off, mb.m, mb.qkv_ag_buf, nullptr);
         PpScope sg_wc(pp_prof, L, PpStage::kWinCommit, stream_, mb.mb4);
         if (mb.m > kSwaWindow && env_prefill_opt_enabled()) {
             ds41::prefill_cqsp64::rt_prefill_kv_win_ring_commit_mxfp8_contig_kernel<<<dim3(1, kSwaWindow), 32, 0, stream_>>>(

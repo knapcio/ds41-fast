@@ -460,6 +460,11 @@ bool Ds41Tp4Runtime::forward_tokens(
 ) {
     const bool p32k_l20_handoff = p32k_handoff_l20_active_;
     p32k_handoff_l20_active_ = false;
+    // DS41_L20_CKPT resume: replicated rows on entry to layer 20 are in d_h4_a_, their KV is written.
+    const bool l20_frontier = l20_frontier_active_;
+    l20_frontier_active_ = false;
+    const bool from_l20 = p32k_l20_handoff || l20_frontier;
+    L20CaptureScope l20_capture(this, /*keep_outer=*/p32k_l20_handoff);
     // One-shot per-row grammar bitmasks: consume and clear immediately at the very top of
     // forward_tokens (BEFORE any early error return) so a staged mask can never leak across steps.
     const bool has_grammar_mask = pending_grammar_active_;
@@ -681,7 +686,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         __atomic_store_n(&h_fault_sink_->current_fault_seq, fault_seq_, __ATOMIC_RELEASE);
     }
 #ifdef DS41_TEST_POISON
-    if (test_poison.on && !p32k_l20_handoff) poison_checked_buffers(/*latents_only=*/false);
+    if (test_poison.on && !from_l20) poison_checked_buffers(/*latents_only=*/false);
 #endif
     const bool cqsp64_might_run =
         (weights_->world_size() == 4) && enc_cqsp64_enabled_ && env_enc_cqsp64() &&
@@ -1907,10 +1912,12 @@ bool Ds41Tp4Runtime::forward_tokens(
             sb_dmr_plan.valid, sb_dmr_plan.num_bands, static_cast<uint64_t>(sb_dmr_plan.q_elems),
             sb_staged_bands);
     };
-    if (p32k_l20_handoff) {
-        pp_sel = p32k_handoff_pp_sel_;
-        pp_end_layer = 20;
-        pp_will_run = true;
+    if (from_l20) {
+        if (p32k_l20_handoff) {
+            pp_sel = p32k_handoff_pp_sel_;
+            pp_end_layer = 20;
+            pp_will_run = true;
+        }
         if (sp_active && weights_->world_size() > 1) {
             const uint64_t sb_wire = compute_sb_w2_wire();
             const auto sb_agree = cluster_agree_prefill_transport(false, 0ULL, sb_wire, false, false);
@@ -2215,7 +2222,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     };
     EngramPrefetchGuard engram_pf_guard{&engram_, false};
-    if (!p32k_l20_handoff && engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
+    if (!from_l20 && engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
         const int pp_ma = pp_will_run ? pp_sel.split.a_tokens : 0;
         engram_pf_guard.active = engram_.start_prefetch(slot_ids, token_ids, positions, M, pp_will_run, pp_ma);
         if (engram_.arm_async_prefill_roce) {
@@ -2238,6 +2245,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     // 2. Initialize 4-stream mHC state & pre_mix (eager / prefill path)
     if (p32k_l20_handoff) {
         // Chunk 1 rank-local A/B h4_a & pre_mix_a already staged at L20 entry by forward_tokens_paired_32k.
+    } else if (l20_frontier) {
+        // Staged by run_l20_resume.
     } else if (d_init_streams4 != nullptr) {
         if (!check_cuda(cudaMemcpyAsync(d_h4_a_, d_init_streams4,
                                         static_cast<size_t>(M) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
@@ -2342,7 +2351,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
 
-    if (p32k_l20_handoff || d_init_streams4 || !cfg_.run_embed) {
+    if (from_l20 || d_init_streams4 || !cfg_.run_embed) {
         (void)cudaMemsetAsync(d_comp_topk_n_, 0, static_cast<size_t>(M) * sizeof(int32_t), stream_);
         (void)cudaMemsetAsync(d_cand_count_, 0, static_cast<size_t>(M) * sizeof(int32_t), stream_);
     }
@@ -2922,6 +2931,36 @@ bool Ds41Tp4Runtime::forward_tokens(
         ? p32k_handoff_glp_folded_
         : (pp_will_run && ced_active && pp_end_layer == 20 && cfg_.end_layer > 20 && glp_hc_fold_layer_active(19));
     const bool scoring_forward = (prompt_total_len == 0u) && single_slot_contig && skip_head;
+    if (!from_l20 && l20_store_.ready() && ced_active && ced_exact_trim && contiguous_single_slot &&
+        !vis_chunk_active_ && !d_init_streams4 && env_batch_invariant_exact() > 0) {
+        l20_begin_capture(l20_capture.own, slot_ids[0],
+                          pp_will_run ? ds41::l20_ckpt::ChunkShape{positions[0], pp_sel.split.a_tokens, pp_sel.split.b_tokens, true}
+                                      : ds41::l20_ckpt::ChunkShape{positions[0], M, 0, sp_active},
+                          prompt_total_len);
+    }
+    if (l20_frontier) {
+        if (!ced_active || !ced_exact_trim || pp_will_run) {
+            if (err_out) *err_out = "Layer-20 resume needs the exact CED prefill";
+            return false;
+        }
+        // The rows are on every rank, as after gather_ab_h4_replicated() below.
+        l20_kv_prewritten = true;
+        const int new_off = compute_ced_win_off(20, 0);
+        if (new_off >= M) {
+            ced_stopped_early = true;
+            loop_start_layer = cfg_.end_layer;
+        } else {
+            const bool want_next_sp = sp_eligible(M - new_off);
+            sp_active = false;
+            if (ced_cyclic4_env && want_next_sp && (new_off > 0 || compute_ced_compute_off(20, new_off) > new_off)) {
+                if (!ced_enter_cyclic4_sp_h4(M, new_off, true, /*from_replicated=*/true)) return false;
+            } else {
+                if (new_off > 0) ced_view.advance_to(new_off, M, false, stream_);
+                sp_active = want_next_sp;
+            }
+            loop_start_layer = 20;
+        }
+    }
     if (pp_will_run) {
         if (!p32k_l20_handoff && !forward_prefill_pingpong_range(
                 cfg_.start_layer, pp_end_layer, slot_ids, token_ids, positions, M,
@@ -2999,6 +3038,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 if (!kv_b_ok) return false;
             }
             l20_kv_prewritten = true;
+            if (!l20_capture_frontier(err_out)) return false;
 
             const int new_off = compute_ced_win_off(20, 0);
             if (new_off >= M) {
@@ -3134,7 +3174,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (!prefill_slice_point(L, M, live, err_out)) return false;
         }
         bool kv_src_written = (L == 20 && l20_kv_prewritten);
-        bool glp_pre_applied_l = (L == 20 && pp_glp_l20_folded);
+        bool glp_pre_applied_l = (L == 20 && (pp_glp_l20_folded || (l20_frontier && glp_hc_fold_layer_active(19))));
         // The compressed KV and index keys of layer 20 come from the norm of rt_mhc_pre_mix_rmsnorm_kernel,
         // as after ping-pong prefill. The fused pre-mix inside the layer adds the four streams in another
         // order and rounds a few BF16 elements differently. A batch of short prompts has no CED, so
@@ -3192,6 +3232,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 return false;
             }
             kv_src_written = true;
+            if (!l20_capture_frontier(err_out)) return false;
 
             const int new_off = compute_ced_win_off(20, ced_view.cur_off);
             if (new_off >= M) {
@@ -3612,6 +3653,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         inflight_win_guard.retire_synced();
         if (!validate_vision_rx_completion()) return false;
         fwd_dma_guard.armed = false;
+        l20_publish_capture();
         return true;
     }
 
@@ -3997,6 +4039,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
         inflight_win_guard.retire_synced();
         fwd_dma_guard.armed = false;
+        l20_publish_capture();
         return true;
     }
 
@@ -4012,6 +4055,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     inflight_win_guard.retire_synced();
     if (!validate_vision_rx_completion()) return false;
     fwd_dma_guard.armed = false;
+    l20_publish_capture();
     return true;
 }
 
@@ -4570,6 +4614,14 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         quarantine_and_reset_slot();
         return false;
     };
+
+    // DS41_L20_CKPT: chunk 1 may end a prompt; chunk 0 ends too far below it. If chunk 1 has no decoder
+    // rows either, the capture is dropped with this scope: the next chunk has all rows a resume needs.
+    L20CaptureScope l20_capture(this, /*keep_outer=*/false);
+    if (l20_store_.ready() && ced_exact_trim && env_batch_invariant_exact() > 0) {
+        l20_begin_capture(l20_capture.own, slot_ids[0],
+                          {positions[M1], pp_sel2.split.a_tokens, pp_sel2.split.b_tokens, true}, prompt_total_len);
+    }
 
     // Execute L0..L19 paired 32K W1/W3 encoder!
     const bool pp_glp_l20_folded = glp_hc_fold_layer_active(19);
