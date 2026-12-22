@@ -1150,6 +1150,11 @@ test-prefill-indexer-q8-gpu: $(BUILD)/test_p16e_indexer_gpu
 test-prefill-indexer-fallback-gpu: $(BUILD)/test_p16e_indexer_gpu
 	./$< fallback
 
+# A page with a NaN scale (UE8M0 = 255) must never be pruned.
+.PHONY: test-prefill-indexer-nan-gpu
+test-prefill-indexer-nan-gpu: $(BUILD)/test_p16e_indexer_gpu
+	./$< nan
+
 .PHONY: test-p37b-gpu
 test-p37b-gpu: $(BUILD)/test_p37b_prefill_17k_gpu
 	./$<

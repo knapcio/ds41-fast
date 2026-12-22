@@ -172,8 +172,10 @@ inline bool should_use_strided_enc_indexer(
 // ============================================================================
 namespace host_ref {
 
+// 255 is the NaN code of UE8M0, and the MXFP4 tensor cores score it as NaN. Decoding it as 0 would certify the
+// block as zeros and let a bound prune keys whose score it does not cover.
 inline float ue8m0_to_float(uint8_t s) noexcept {
-    if (s == 255u) return 0.0f;
+    if (s == 255u) return std::numeric_limits<float>::quiet_NaN();
     if (s == 0u) return std::ldexp(1.0f, -127);
     return std::ldexp(1.0f, static_cast<int>(s) - 127);
 }
@@ -454,16 +456,20 @@ __global__ __launch_bounds__(128, 4) void csa2_build_page_certs_kernel(
     const int byte_idx = tid >> 1;
     const int hi_nib   = tid & 1;
     const int blk_idx  = tid >> 5;
+    // A NaN scale (UE8M0 = 255) or an overflowing value makes the page unprunable: both radii become +INF.
+    // The scale needs its own test, because lctx_ue8m0_to_float(255) is 0, not NaN.
     double sum_d = 0.0;
+    bool   bad   = false;
     #pragma unroll 4
     for (int k = 0; k < 64; ++k) {
-        const uint8_t pk  = sm_val[k][byte_idx];
-        const uint8_t nib = hi_nib ? (pk >> 4) : (pk & 0x0Fu);
-        const float sc    = ds41::longctx::lctx_ue8m0_to_float(sm_sc[k][blk_idx]);
-        const float v     = ds41::longctx::lctx_decode_fp4_e2m1_nibble(nib) * sc;
-        if (!isfinite(v)) atomicOr(&sm_bad, 1);
+        const uint8_t pk    = sm_val[k][byte_idx];
+        const uint8_t nib   = hi_nib ? (pk >> 4) : (pk & 0x0Fu);
+        const uint8_t sc_u8 = sm_sc[k][blk_idx];
+        const float v       = ds41::longctx::lctx_decode_fp4_e2m1_nibble(nib) * ds41::longctx::lctx_ue8m0_to_float(sc_u8);
+        bad |= (sc_u8 == 255u) || !isfinite(v);
         sum_d += static_cast<double>(v);
     }
+    if (bad) atomicOr(&sm_bad, 1);
     const float mean_f = static_cast<float>(sum_d * (1.0 / 64.0));
 
     // Step 2: 1 warp per 32-dim block quantizes centroid to exact MXFP4 and writes d_super_c!

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.15.0 — unreleased
+
+Two exactness fixes. **Output changes**, most at long context: do not expect the bits of v0.14.0.
+
+**Upgrading from v0.14.0:** no repacking, no ABI bump and no protocol change. Update `ds41-serve` and `libds41_fast.so` together on all four nodes, because a node with the old library computes its share of the attention with the old error. Restarting clears the prefix cache, and the optional NVMe store empties itself when the library changes.
+
+### Fixes
+
+- **Exact inverse RoPE in FlashAttention:** the attention output is rotated back by the position angle in its last 64 dimensions. Seven places did this with CUDA's fast `__sincosf`, whose error grows with the position: up to 0.004 rad at 32K, 0.018 at 128K, 0.035 at 256K and 0.14 at 1M. The forward rotation was already exact, so the two did not cancel. All seven now use the exact sine and cosine (at most 8.7e-8 rad from FP64 at every position below 1,048,576) and one shared rotation with a fixed order of operations. This affects every prefill layer, and decode steps of the layers without compressed keys. In a test with synthetic data, 8 to 42% of the rotated BF16 values differed from an FP64 rotation before, and 0.003% do now. The effect on real answers has not been measured. No kernel spills more registers than before. On one GB10 (CUDA 13.5.79), with 16K and 32K chunks up to 128K, the attention kernel of the default prefill path takes between 0.05% less and 0.31% more time in layers with compressed keys, and between 0.5% less and 1.5% more in the few without. The `cqsp64` kernels read the 32 angles of a row from a small table that their launcher writes into the output buffer first, so no memory is added.
+- **Pages with a NaN scale are no longer pruned:** the prefill indexer skips index pages whose certificate, an upper bound on the page's score, is too low. The certificate read a block whose scale is the NaN code (`UE8M0 = 255`) as zeros and gave its page a finite bound, but the kernels score such a key as 0. With negative head weights that is the best score possible, so a page that belonged in the top 512 could be skipped. Such a page now gets an infinite bound and is always scored. Only non-finite activations produce this code, so healthy runs do not change.
+
+### Tests
+
+- `make test-prefill-inv-rope-gpu` checks the angle at every position below 1M, compares all eight kernel variants with an FP64 rotation at 32K, 128K, 256K and 1M, requires identical bytes from all of them, and prints their times.
+- `make test-prefill-indexer-nan-gpu` puts a NaN scale into each block of a page and compares the pruned indexers with the exhaustive scan. `tests/test_p16e_indexer_host.cpp` covers the certificate on the CPU. Both fail without the fix.
+
 ## v0.14.0 — 2026-12-22
 
 Faster decode, long-prompt prefill and short prompts, all on by default. Output does not change; `0` turns each part off.
