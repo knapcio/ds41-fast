@@ -7,9 +7,9 @@
 // every row count (29_decode_forward.cuh, force_prefill_class), so a row gets the same bits alone,
 // in a batch and after a cached prefix. That class also switched off everything that was tied to
 // the decode kernels, including parts that do not change a single bit. DS41_FORCE_PREFILL_FAST
-// brings those parts back. Decimal bit mask, default 0 (off):
+// brings those parts back. Decimal bit mask, default 15, 0 = off:
 //
-//    1  all parts below
+//    1  the three bit-identical parts: 2, 4 and 8
 //    2  indexer: layers 2, 8 and 14 at up to kIndexerMaxRows rows use the radix indexer with
 //       certified page pruning on all SMs. The four-query kernel starts one block per four rows,
 //       16 blocks for a turn of 64 tokens.
@@ -20,10 +20,12 @@
 //       of the next sublayer with the arithmetic of the prefill kernel, one row per block. The
 //       projection runs as split-40 behind the AllReduce. The decode kernels for this step sum the
 //       pre-mix in another order and are not used.
-//   16  sequence-parallel prefill from 256 rows (640 without it), see sp_min_rows_from_env.
+//   16  opt-in: sequence-parallel prefill from 256 rows (640 without it), see sp_min_rows_from_env.
+//       Not part of bit 1: a chunk of 256 to 639 rows with an image would leave the small-batch
+//       kernels for the prefill kernels, and its output could change.
 //
 // Bits 4 and 16 pick the wire protocol and the rows a rank computes. All four ranks need the same
-// value, so the mask is part of the startup agreement.
+// parts, so startup_mask() is folded into the startup agreement.
 // ============================================================================
 
 #include <cstdlib>
@@ -31,13 +33,15 @@
 namespace ds41::force_prefill_fast {
 
 enum Bits : unsigned {
-    kAllParts = 1u,
-    kIndexer  = 2u,
-    kMoe      = 4u,
-    kMhc      = 8u,
-    kSp256    = 16u,
-    kEvery    = kIndexer | kMoe | kMhc | kSp256,
+    kExact      = 1u,
+    kIndexer    = 2u,
+    kMoe        = 4u,
+    kMhc        = 8u,
+    kSp256      = 16u,
+    kExactParts = kIndexer | kMoe | kMhc,
+    kAll        = kExact | kExactParts | kSp256,
 };
+inline constexpr unsigned kDefaultMask = kExact | kExactParts;
 
 // The four-query kernel keeps all 48 SMs busy from 189 rows on. Below that the radix indexer has
 // more blocks, but its cost grows with every tile of 16 or 32 rows. 128 is an estimate from the
@@ -47,19 +51,20 @@ inline constexpr int kIndexerMaxRows = 128;
 inline constexpr int kMhcMaxRows = 128;
 inline constexpr int kSp256MinRows = 256;
 
-// Unset or empty: 0. Plain decimal, no sign, space or leading zero: that mask, with bit 1 standing
-// for all parts. Anything else is 0, and init prints a warning.
+// Unset or empty: the default. Plain decimal, no sign, space or leading zero: that mask, and bit 1
+// turns on bits 2, 4 and 8. Anything else is 0, and init prints a warning.
 inline constexpr bool parse_into(const char* v, unsigned& out) noexcept {
-    out = 0u;
+    out = kDefaultMask;
     if (v == nullptr || v[0] == '\0') return true;
+    out = 0u;
     if (v[0] == '0') return v[1] == '\0';
     unsigned m = 0u;
     for (const char* p = v; *p != '\0'; ++p) {
         if (*p < '0' || *p > '9') return false;
         m = m * 10u + static_cast<unsigned>(*p - '0');
-        if (m > (kEvery | kAllParts)) return false;
+        if (m > kAll) return false;
     }
-    out = (m & kAllParts) ? kEvery : m;
+    out = (m & kExact) ? (m | kExactParts) : m;
     return true;
 }
 
@@ -76,6 +81,9 @@ inline constexpr bool recognised(const char* v) noexcept {
 
 // Read at every use, like DS41_SP_MIN_M: tests compare both settings in one process.
 inline unsigned mask() noexcept { return parse(std::getenv("DS41_FORCE_PREFILL_FAST")); }
+
+// What the ranks must agree on. Bit 1 is only a short form, so 14 and 15 are the same setting.
+inline constexpr unsigned startup_mask(unsigned m) noexcept { return m & (kExactParts | kSp256); }
 
 // `forced`: the layer runs the small prefill class.
 inline constexpr bool indexer_on(unsigned m, bool forced, int rows) noexcept {

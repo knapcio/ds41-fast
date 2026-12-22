@@ -109,7 +109,7 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::cyclic4_ced::env_ced_c4_exit_layer())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(env_sp_min_m())));
     // Picks the MoE wire protocol of small prefill chunks and the row count from which they are sharded.
-    if (const unsigned fast = ds41::force_prefill_fast::mask()) {
+    if (const unsigned fast = ds41::force_prefill_fast::startup_mask(ds41::force_prefill_fast::mask())) {
         mix(0x4650464153543031ULL); // "FPFAST01"
         mix(static_cast<uint64_t>(fast));
     }
@@ -1090,7 +1090,7 @@ bool Ds41Tp4Runtime::init(
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head up to %d rows, %d warps per scan CTA)\n",
                      weights_->rank(), max_rows, lmhead_g16_warps_);
     }
-    // DS41_DSPARK_HEAD_G16=1: the drafter scans the coarse plane of the target head. Local to a rank:
+    // DS41_DSPARK_HEAD_G16 (default 1): the drafter scans the coarse plane of the target head. Local to a rank:
     // the packets of the rollout keep their size, and every rank merges the same gathered bytes.
     dspark_head_g16_ = false;
     if (ds41::dspark_g16::env_enabled() && weights_->has_dspark()) {
@@ -1108,7 +1108,7 @@ bool Ds41Tp4Runtime::init(
         }
         dspark_head_g16_ = why.empty();
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_HEAD_G16=1: %s%s\n", weights_->rank(),
-                     dspark_head_g16_ ? "draft head scans the 4-bit plane of the target head (up to 96 draft rows, no Packed5 copy)"
+                     dspark_head_g16_ ? "draft head scans the 4-bit plane of the target head (up to 56 draft rows, no Packed5 copy)"
                                       : "not active, ", why.c_str());
     }
     prefill_superbatch_enabled_ = env_prefill_superbatch();
@@ -1474,7 +1474,7 @@ bool Ds41Tp4Runtime::init(
                      ds41::p20bd::env_attn_l2pf_max_m(),
                      ds41::l2pf_windows::recognised(l2pf_env) ? "" : " WARNING: DS41_L2PF_WINDOWS value not recognised, off",
                      cap != cap_env ? " WARNING: DS41_ATTN_L2PF_MB clamped to the 48 us window budget" : "");
-        // DS41_L2PF_W1_WQB_TAIL (default 0): silent when off, unless the value is malformed.
+        // DS41_L2PF_W1_WQB_TAIL (default 1): silent when off, unless the value is malformed.
         const char* tail_env = std::getenv("DS41_L2PF_W1_WQB_TAIL");
         if (!ds41::bool_value_recognised(tail_env)) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_L2PF_W1_WQB_TAIL must be 0 or 1, off\n", weights_->rank());
@@ -1501,7 +1501,7 @@ bool Ds41Tp4Runtime::init(
                          ? "" : " WARNING: DS41_DECODE_M32_FAST value not recognised, off",
                      bit(kMoeRedAsync) && !(c1_moe_pdl_redasync_ && ds41::decode_moe_opt::decode_pdl_env_default())
                          ? " WARNING: moe_redasync needs DS41_C1_MOE_PDL_REDASYNC and DS41_DECODE_PDL, inactive" : "");
-        // DS41_DECODE_M64_FAST (default 0): the same for 33..64 rows.
+        // DS41_DECODE_M64_FAST (default 14): the same for 33..64 rows.
         const char* const env64 = std::getenv("DS41_DECODE_M64_FAST");
         const unsigned m64 = mask() >> kM64Shift;
         if (m64 != 0u || !recognised64(env64)) {
@@ -1517,7 +1517,7 @@ bool Ds41Tp4Runtime::init(
                                "inactive" : "");
         }
     }
-    // DS41_FORCE_PREFILL_FAST (default 0): scheduling of the small prefill class, BINV=1 only.
+    // DS41_FORCE_PREFILL_FAST (default 15): scheduling of the small prefill class, BINV=1 only.
     {
         using namespace ds41::force_prefill_fast;
         const unsigned m = mask();

@@ -246,7 +246,7 @@ struct Mxfp4ExpertTable {
     const void*      d_w1_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 96)
     const void*      d_w3_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 96)
     const void*      d_w2_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 256)
-    const void*      d_w1_pipe_tmaps = nullptr; // CUtensorMap[num_experts], box=(32B, 96), only with DS41_PREFILL_W1W3_PIPE=1
+    const void*      d_w1_pipe_tmaps = nullptr; // CUtensorMap[num_experts], box=(32B, 96), only with DS41_PREFILL_W1W3_PIPE
     const void*      d_w3_pipe_tmaps = nullptr; // CUtensorMap[num_experts], box=(32B, 96)
     alignas(64) uint8_t w1_stack_tmap[128] = {};
     alignas(64) uint8_t w3_stack_tmap[128] = {};
@@ -3629,7 +3629,7 @@ private:
     int32_t*            d_cert_surv_ids_      = nullptr; // [16, head_rows] ([0..V) ids, [V_al..5V) u64/u128 masks for M<=96!)
     int32_t*            d_cert_n_surv_        = nullptr; // [96] ([0] = union survivor count)
     float*              d_g16_thresholds_     = nullptr; // [1 + 4, lmhead_g16_max_rows_] DS41_LMHEAD_G16=1: own thresholds, then those of all ranks
-    int32_t*            d_dspark_g16_cand_    = nullptr; // [96, 256] DS41_DSPARK_HEAD_G16=1: refined tokens per draft row
+    int32_t*            d_dspark_g16_cand_    = nullptr; // [56, 256] DS41_DSPARK_HEAD_G16: refined tokens per draft row
     int                 cert_head_rows_       = 0;
     int                 cert_int8_max_m_      = 64;
     bool                cert_int8_wide_fused_ = false;

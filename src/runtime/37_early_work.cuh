@@ -105,10 +105,10 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
         if (!ok) return false;
     }
     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_EARLY_WORK=%u (L14 Engram hoist=%d DSpark staged seed=%d "
-                 "L1-gap L2PF=%d draft-verify seam L2PF=%d, up to %d rows)%s\n",
+                 "L1-gap L2PF=%d draft-verify seam L2PF=%d, up to %d rows, staged seed %d)%s\n",
                  weights_->rank(), early_mask_, (early_mask_ & ew::kEngramL14) ? 1 : 0,
                  (early_mask_ & ew::kDsparkSeed) ? 1 : 0, (early_mask_ & ew::kL1GapL2) ? 1 : 0,
-                 (early_mask_ & ew::kSeamL2) ? 1 : 0, ew::kMaxRows,
+                 (early_mask_ & ew::kSeamL2) ? 1 : 0, ew::kMaxRows, ew::seed_row_limit(early_mask_),
                  ew::recognised(env) ? "" : " WARNING: DS41_EARLY_WORK value not recognised, off");
     const char* wide = std::getenv("DS41_DSPARK_PREP_FAST");
     if (wide != nullptr && wide[0] != '\0' && std::strcmp(wide, "0") != 0) {

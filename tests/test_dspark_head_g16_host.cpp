@@ -19,14 +19,15 @@ namespace g16 = ds41::lmhead_g16;
 namespace {
 
 void switch_and_sizes() {
-    CHECK(dg::parse_enabled("1"));
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "01", "1 ", "on", "true"}) CHECK(!dg::parse_enabled(v));
+    for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) CHECK(dg::parse_enabled(v)); // on by default
+    for (const char* v : {"0", "2", "01", "1 ", "on", "true"}) CHECK(!dg::parse_enabled(v));
     unsetenv("DS41_DSPARK_HEAD_G16");
-    CHECK(!dg::env_enabled());
-    setenv("DS41_DSPARK_HEAD_G16", "1", 1);
     CHECK(dg::env_enabled());
+    setenv("DS41_DSPARK_HEAD_G16", "0", 1);
+    CHECK(!dg::env_enabled());
     unsetenv("DS41_DSPARK_HEAD_G16");
 
+    static_assert(dg::kMaxRows == 56, "64 rows and more did not pay on a GB10");
     CHECK(!dg::can_launch(0, g16::kVocabLocal, g16::kHidden) && !dg::can_launch(dg::kMaxRows + 1, g16::kVocabLocal, g16::kHidden));
     CHECK(!dg::can_launch(5, g16::kVocabLocal * 4, g16::kHidden) && !dg::can_launch(5, g16::kVocabLocal, 4096));
     for (int m = 1; m <= dg::kMaxRows; ++m) {
@@ -45,7 +46,7 @@ void switch_and_sizes() {
 
 // Every BF16 pair of the draft rows lands where lane and k16 step of mma.m16n8k16 read it.
 void wide_layout() {
-    for (int tile = 32; tile <= dg::kMaxRows; tile += 16) {
+    for (int tile = 32; tile <= dg::tile_rows(dg::kMaxRows); tile += 16) {
         const int tiles = tile / 16, per_row = g16::kHidden / 8 / dg::wide_parts(tile); // uint4 of one row and part
         std::vector<int> smem(dg::scan_smem(tile) / 4, -1);
         for (int m = 0; m < tile; ++m)

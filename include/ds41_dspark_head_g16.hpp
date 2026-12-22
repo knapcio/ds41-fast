@@ -2,7 +2,7 @@
 
 // ============================================================================
 // include/ds41_dspark_head_g16.hpp - DSpark proposal head on the coarse 4-bit plane of the
-// target LM head (DS41_DSPARK_HEAD_G16=1, default 0). Policy and arithmetic shared by host and
+// target LM head (DS41_DSPARK_HEAD_G16, default 1). Policy and arithmetic shared by host and
 // device; kernels in src/runtime/16c_dspark_head_g16.cuh. No CUDA types, so
 // tests/test_dspark_head_g16_host.cpp covers every decision made here.
 //
@@ -31,7 +31,9 @@ namespace ds41::dspark_g16 {
 
 namespace g16 = ds41::lmhead_g16;
 
-inline constexpr int kMaxRows    = 96;            // draft rows (slots x depth) per scan
+// Draft rows (slots x depth) per scan. On one GB10 the scan beat the stock head at every measured row
+// count up to 56 (by 0.09 ms there), gained almost nothing at 64 and lost 0.05 ms at 80.
+inline constexpr int kMaxRows    = 56;
 inline constexpr int kCapSmall   = 128;           // refined tokens per row, up to 8 rows
 inline constexpr int kCapMid     = 96;            // up to 16 rows
 inline constexpr int kCapWide    = 64;            // above
@@ -43,8 +45,8 @@ inline constexpr int kScanWarps  = 16;
 static_assert(kCapSmall <= kMaxCap && kCapMid <= kMaxCap && kCapWide <= kMaxCap);
 static_assert(kCapSmall % 8 == 0 && kCapMid % 8 == 0 && kCapWide % 8 == 0, "one tensor-core CTA takes 8 tokens");
 
-// Only "1" turns it on.
-inline constexpr bool parse_enabled(const char* v) noexcept { return conc_unify::parse_strict_opt_in(v); }
+// On by default: unset, empty or "1" is on, anything else is off.
+inline constexpr bool parse_enabled(const char* v) noexcept { return g16::parse_enabled(v); }
 inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_DSPARK_HEAD_G16")); }
 
 inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept {
@@ -54,15 +56,15 @@ inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept
 // Rows of X per CTA of the scan: 8, 16, or a multiple of 16.
 inline constexpr int tile_rows(int rows) noexcept { return rows <= 8 ? 8 : (rows + 15) / 16 * 16; }
 // Above 16 rows X does not fit into shared memory at once. It is staged in parts of 1,024 columns up to
-// 48 rows and of 512 columns above, so that a part never takes more than 96 KiB.
+// 48 rows and of 512 columns at 64, so that a part never takes more than 96 KiB.
 DS41_G16_HD constexpr int wide_parts(int tile) noexcept { return tile <= 48 ? 5 : 10; }
 DS41_G16_HD constexpr size_t scan_smem(int tile) noexcept {
     constexpr size_t row = static_cast<size_t>(g16::kHidden) * 2; // BF16
     return tile <= 16 ? row * 8 : row / static_cast<size_t>(wide_parts(tile)) * static_cast<size_t>(tile);
 }
 static_assert(scan_smem(8) == 80 * 1024 && scan_smem(16) == 80 * 1024 && scan_smem(32) == 64 * 1024 && scan_smem(48) == 96 * 1024);
-static_assert(scan_smem(64) == 64 * 1024 && scan_smem(80) == 80 * 1024 && scan_smem(96) == 96 * 1024 && scan_smem(96) <= kMaxSmem);
-static_assert(g16::kSupers % wide_parts(48) == 0 && g16::kSupers % wide_parts(96) == 0);
+static_assert(tile_rows(kMaxRows) == 64 && scan_smem(64) == 64 * 1024 && scan_smem(48) <= kMaxSmem);
+static_assert(g16::kSupers % wide_parts(48) == 0 && g16::kSupers % wide_parts(64) == 0);
 
 inline constexpr int refine_cap(int rows) noexcept {
     return rows <= kGemvRows ? kCapSmall : (rows <= 16 ? kCapMid : kCapWide);

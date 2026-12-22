@@ -35,7 +35,7 @@
 // as a vision chunk without an image row, then in one batch with two short prompts (SP, no CED). All
 // of it must match byte for byte. The test also checks that SP and Cyclic-4 ran, or did not run.
 //
-// "fast:64,270" compares DS41_FORCE_PREFILL_FAST=0 with bits 2, 4, 8, 16 and with all of them, in one
+// "fast:64,270" compares DS41_FORCE_PREFILL_FAST=0 with bits 2, 4, 8, 16, the default 15 and 31, in one
 // process: prompts of these lengths alone, byte for byte. "fast:65536,65600,65870" with a first number
 // above 1,024 prefills that many tokens and continues with one turn per following number. Both print
 // the time of the last forward. The four ranks share one GPU and the network is emulated, so the times
@@ -1238,13 +1238,13 @@ int compare_sp(Rig& rig, const std::vector<int>& lens) {
     return bad;
 }
 
-// DS41_FORCE_PREFILL_FAST: every bit and all together against 0, in one process.
+// DS41_FORCE_PREFILL_FAST: every bit, the default 15 and all together against 0, in one process.
 int compare_fast(Rig& rig, const std::vector<int>& nums) {
     const char* env = std::getenv("DS41_FORCE_PREFILL_FAST");
     const std::string saved = env ? env : "";
     const bool turns = nums[0] > ds41::prefix_resume::kBinvSmallMaxM;
     CHECK_TRUE(!turns || nums.size() > 1, "fast: a long prompt needs at least one turn");
-    constexpr int kSettings[] = {0, 2, 4, 8, 16, 1};
+    constexpr int kSettings[] = {0, 2, 4, 8, 16, 15, 31};
     constexpr int kRuns = 5; // the first warms up, the median of the others counts
     rig.engram_quarters = true;
     int bad = 0;

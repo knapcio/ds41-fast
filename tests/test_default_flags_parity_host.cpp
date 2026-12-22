@@ -25,6 +25,7 @@
 #include "ds41_early_work.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
+#include "ds41_force_prefill_fast.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_kv_layout.hpp"
@@ -37,7 +38,7 @@
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_prefill_pingpong.hpp"
-#include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_prefill_w2_reuse_policy.hpp"
@@ -115,6 +116,7 @@ int main() {
         "DS41_ROUTER_SORT4",
         "DS41_DECODE_M32_FAST",
         "DS41_FORCE_PREFILL_FAST",
+        "DS41_PREFILL_W1W3_PIPE",
         "DS41_PREFILL_INDEXER_Q8",
         "DS41_H16_HOIST_SHARED_W2_A",
         "DS41_MHC_BEHIND_AR",
@@ -236,7 +238,6 @@ int main() {
     assert(ds41::mhc_sharded::env_mhc_sharded() == true);
     // v0.7.9: L2 prefetch in all four decode wait windows (four-node A/B). v0.8.0: bit 16, post-arrival.
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 31u);
-    assert(ds41::l2pf_windows::w1_tail_enabled() == false);
     assert(ds41::p20bd::env_attn_window_l2pf() == true);
     assert(ds41::p20bd::env_attn_l2pf_cap_bytes() == 2ull * 1024 * 1024);
     assert(ds41::p20bd::env_attn_l2pf_ctas() == 1);
@@ -286,9 +287,13 @@ int main() {
     assert(ds41::m32_fast::dense_wide_on(ds41::m32_fast::kDefaultMask, 9));
     assert(ds41::m32_fast::attn_pdl_on(ds41::m32_fast::kDefaultMask, 17));
     assert(ds41::m32_fast::moe_redasync_on(ds41::m32_fast::kDefaultMask, 9));
-    // v0.14.0: the same for 33..64 rows is opt-in and leaves the startup digest alone.
-    assert(ds41::m32_fast::parse64(std::getenv("DS41_DECODE_M64_FAST")) == 0u);
+    // v0.14.0: the same for 33..64 rows. Its two-wave AllReduce is part of the startup digest.
+    assert(ds41::m32_fast::parse64(std::getenv("DS41_DECODE_M64_FAST")) == 14u);
     assert(ds41::m32_fast::startup_tag(ds41::m32_fast::kDefaultMask) == 0ULL);
+    assert(ds41::m32_fast::startup_tag(ds41::m32_fast::mask()) != 0ULL);
+    assert(ds41::force_prefill_fast::mask() == 15u); // without the opt-in bit 16: BINV=1 would then shard from 256 rows
+    assert(ds41::l2pf_windows::w1_tail_enabled() == true);
+    assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe() == true);
     assert(ds41::csa2_prune::env_prefill_indexer_q8() == true);
     assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == false);
     {
@@ -307,9 +312,9 @@ int main() {
     assert(ds41::predraft_p27d::env_dspark_k7_protect_mask() == true);
     assert(ds41::wormhole::c1_rdma_stripe_env() == false);
     assert(ds41::lmhead_g16::env_enabled() == true);
-    assert(ds41::lmhead_g16::env_max_rows() == 16);
-    assert(ds41::dspark_g16::env_enabled() == false);
-    assert(ds41::early_work::mask() == ds41::early_work::kDefaultMask); // DS41_DSPARK_PREP_FAST off
+    assert(ds41::lmhead_g16::env_max_rows() == 64);
+    assert(ds41::dspark_g16::env_enabled() == true);
+    assert(ds41::early_work::mask() == (ds41::early_work::kDefaultMask | ds41::early_work::kSeedWide)); // DS41_DSPARK_PREP_FAST=1
     // Sequence-parallel prefill starts at 640 rows. BINV=1 can raise that, but not lower it.
     for (const auto& [text, binv0, binv1] : {std::tuple<const char*, int, int>{nullptr, 640, 640}, {"", 640, 640},
                                              {"1025", 1025, 1025}, {"300", 300, 640}, {"0", 256, 640}, {"8192", 8192, 8192}}) {
@@ -319,7 +324,6 @@ int main() {
         assert(ds41::prefix_resume::sp_min_rows_from_env(true) == binv1);
     }
     unsetenv("DS41_SP_MIN_M");
-    assert(ds41::force_prefill_fast::mask() == 0u); // opt-in; with bit 16 BINV=1 goes down to 256 rows
     assert(ds41::prefix_resume::DispatchThresholds{}.sp_min_m == ds41::prefix_resume::sp_min_rows_from_env(true));
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
@@ -382,7 +386,7 @@ int main() {
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 9u);
     setenv("DS41_L2PF_WINDOWS", "on", 1);
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
-    // DS41_L2PF_W1_WQB_TAIL is opt-in, for 4..8 rows, and needs mask bits 1 and 8.
+    // DS41_L2PF_W1_WQB_TAIL: for 4..8 rows, and needs mask bits 1 and 8.
     for (int M = 1; M <= 16; ++M) {
         assert(!ds41::l2pf_windows::w1_tail_on(false, 31u, M));
         assert(ds41::l2pf_windows::w1_tail_on(true, 31u, M) == (M >= 4 && M <= 8));
@@ -398,7 +402,7 @@ int main() {
     setenv("DS41_DECODE_M32_FAST", "on", 1);
     assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 0u);
     // DS41_DECODE_M64_FAST: 1 = every bit it has, otherwise an even mask.
-    for (const auto& [value, bits] : {std::pair{"", 0u}, {"0", 0u}, {"1", 14u}, {"6", 6u}, {"3", 0u}, {"on", 0u}}) {
+    for (const auto& [value, bits] : {std::pair{"", 14u}, {"0", 0u}, {"1", 14u}, {"6", 6u}, {"3", 0u}, {"on", 0u}}) {
         setenv("DS41_DECODE_M64_FAST", value, 1);
         assert(ds41::m32_fast::parse64(std::getenv("DS41_DECODE_M64_FAST")) == bits);
     }

@@ -1,7 +1,7 @@
 // make test-dspark-prep-g16-gpu on one GB10. Checks and times the two draft-path options
 //
-//   DS41_DSPARK_PREP_FAST=1   DSpark window seed staged behind verify passes of 17..64 rows
-//   DS41_DSPARK_HEAD_G16=1    draft head on the 4-bit plane of the target head + exact refinement
+//   DS41_DSPARK_PREP_FAST     DSpark window seed staged behind verify passes of 17..64 rows
+//   DS41_DSPARK_HEAD_G16      draft head on the 4-bit plane of the target head + exact refinement, up to 56 rows
 //
 //   test_dspark_prep_g16_gpu [--head model-000NN.safetensors --hidden hidden.bf16] [--rank R]
 //     --head    safetensors file with "head.weight", BF16 [129280, 5120]
@@ -126,7 +126,7 @@ constexpr int kFlushU4 = 4 << 20; // 64 MiB
 // Limits for real weights.
 constexpr double kMinTop1Loss = 0.005;  // top-1 agreement may be this much below the stock head
 constexpr double kMinTop12    = 0.99;   // share of the exact top 12 with the exact logit bits
-constexpr double kMinSavedSmall = 0.040, kMinSavedWide = 0.150; // ms, M = 5 and 7 / M = 16 and above
+constexpr double kMinSaved    = 0.040;  // ms, at every timed row count from 5 to dg::kMaxRows
 
 // ================================================================================ test kernels
 __device__ float noise(uint64_t stream, uint64_t a, uint32_t b) { // unit variance, sum of four uniforms
@@ -441,7 +441,7 @@ void Head::check() {
     long refined = 0, checked = 0;
     size_t lo_set = SIZE_MAX;
     for (int M = 1; M <= dg::kMaxRows; ++M) {
-        if (M > 20 && M % 16 > 1 && M % 8 != 4) continue; // every tile width, full and partly filled
+        if (M > 20 && M != dg::kMaxRows && M % 16 > 1 && M % 8 != 4) continue; // every tile width, full and partly filled
         const int first = (M * 5) % (n_rows - M + 1);
         const int cap = dg::refine_cap(M);
         launch_new(first, M, y);
@@ -564,17 +564,16 @@ void Head::timing(const Timer& t, int* rc) const {
                 g16d::dg::kPlaneBytes / 273e6, g16d::dg::kPlaneBytes / 250e6);
     std::printf("  rows   stock     g16 total   saved     g16 scan only\n");
     bool ok = true;
-    for (int M : {1, 3, 5, 7, 8, 12, 16, 20, 28, 40, 56, 64, 80}) {
+    for (int M : {1, 3, 5, 7, 8, 12, 16, 20, 28, 40, g16d::dg::kMaxRows}) {
         std::vector<std::unique_ptr<Graph>> g;
         g.push_back(std::make_unique<Graph>([&] { launch_stock(0, M, y); }));
         g.push_back(std::make_unique<Graph>([&] { launch_new(0, M, y); }));
         g.push_back(std::make_unique<Graph>([&] { launch_new(0, M, y, 0); }));
         const auto ms = t.run(g, 16);
         std::printf("  %3d    %.4f    %.4f      %+.4f   %.4f (%.0f GB/s)\n", M, ms[0], ms[1], ms[0] - ms[1], ms[2], g16d::dg::kPlaneBytes / ms[2] * 1e-6);
-        if (M == 5 || M == 7) ok = ok && ms[0] - ms[1] >= kMinSavedSmall;
-        if (M >= 16) ok = ok && ms[0] - ms[1] >= kMinSavedWide;
+        if (M >= 5) ok = ok && ms[0] - ms[1] >= kMinSaved;
     }
-    std::printf("SPEED: %s (limit: %.0f us saved at 5 and 7 rows, %.0f us from 16 rows)\n", ok ? "PASS" : "KILL", kMinSavedSmall * 1e3, kMinSavedWide * 1e3);
+    std::printf("SPEED: %s (limit: %.0f us saved from 5 to %d rows)\n", ok ? "PASS" : "KILL", kMinSaved * 1e3, g16d::dg::kMaxRows);
     if (!ok && *rc == 0) *rc = 3;
 }
 

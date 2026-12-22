@@ -535,8 +535,10 @@ void test_head_choice() {
             }
         }
     }
-    // DS41_LMHEAD_G16_MAX_M: off unless it is a number from 17 to 64. The INT8 table is then not fetched.
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "1", "15", "16", "65", "128", "-32", "+32", " 32", "32 ", "32x", "on"}) {
+    // DS41_LMHEAD_G16_MAX_M: 64 by default, 16 unless it is a number from 17 to 64. Up to the limit the
+    // INT8 table is not fetched.
+    CHECK(g16::parse_max_rows(nullptr) == g16::kMaxWideRows && g16::parse_max_rows("") == g16::kMaxWideRows && g16::kMaxWideRows == 64);
+    for (const char* v : {"0", "1", "15", "16", "65", "128", "-32", "+32", " 32", "32 ", "32x", "on"}) {
         CHECK(g16::parse_max_rows(v) == g16::kMaxRows);
     }
     CHECK(g16::parse_max_rows("17") == 17 && g16::parse_max_rows("32") == 32 && g16::parse_max_rows("64") == 64);

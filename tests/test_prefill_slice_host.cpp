@@ -744,7 +744,7 @@ static void test_startup_agreement_and_ring4_parity() {
     // on workers MUST pass StartupAgreement, while any execution-capability mismatch on any rank
     // (mhc_skip_h4b, mhc_p13e, mhc64, profile_step, profile_ops) MUST fail closed.
     CHECK(ps::kProtocolTag == 0x534C4331u);
-    CHECK(ds41::kStartupProtocolRev == 19ULL);
+    CHECK(ds41::kStartupProtocolRev == 20ULL);
     static_assert(sizeof(ds41::StartupAgreement) == 64);
 
     auto make_agree = [](const ps::ExecCapabilities& caps) {

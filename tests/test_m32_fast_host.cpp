@@ -49,7 +49,8 @@ static void policy() {
 // DS41_DECODE_M64_FAST: its own parser, 33..64 rows only, and no effect on the bits below.
 static void policy64() {
     using namespace m32_fast;
-    CHECK(parse64(nullptr) == 0u && parse64("") == 0u && parse64("0") == 0u && parse64("1") == 14u);
+    static_assert(kDefaultMask64 == 14u); // since v0.14.0
+    CHECK(parse64(nullptr) == 14u && parse64("") == 14u && parse64("0") == 0u && parse64("1") == 14u);
     for (const char* v : {"", "0", "1", "2", "4", "6", "8", "10", "12", "14"}) CHECK(recognised64(v));
     CHECK(recognised64(nullptr));
     for (unsigned m = 2; m <= 14; m += 2) CHECK(parse64(std::to_string(m).c_str()) == m);
@@ -70,7 +71,7 @@ static void policy64() {
     }
 }
 
-// M <= 16 must not depend on the mask, and M >= 33 stays off without DS41_DECODE_M64_FAST.
+// M <= 16 must not depend on the mask, and M >= 33 stays off with DS41_DECODE_M64_FAST=0.
 static void pdl() {
     using namespace decode_fused;
     for (unsigned m = 0; m <= m32_fast::kAll; ++m) {

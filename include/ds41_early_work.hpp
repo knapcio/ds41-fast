@@ -22,7 +22,7 @@
 // Bits 1 and 2 change the order or the carrier of a collective, so they are part of
 // the startup agreement. Bits 4 and 8 only issue prefetch hints.
 //
-// `DS41_DSPARK_PREP_FAST=1` (default 0) lets bit 2 act on verify passes of up to 64 rows
+// `DS41_DSPARK_PREP_FAST` (default 1) lets bit 2 act on verify passes of up to 64 rows
 // instead of 16. Above the limit the accepted rows are seeded inside the next draft:
 // main_proj, its all-gather and three wkv projections, 27.5 MB of weights that show up
 // as dspark_prep. It is carried as the internal mask bit kSeedWide.
@@ -71,8 +71,10 @@ inline unsigned parse(const char* v) noexcept {
     if (v == nullptr || v[0] == '\0') return kDefaultMask;
     return recognised(v) ? static_cast<unsigned>(std::atoi(v)) : 0u;
 }
-// DS41_DSPARK_PREP_FAST: only "1" turns it on.
-inline bool parse_prep_fast(const char* v) noexcept { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+// DS41_DSPARK_PREP_FAST: unset, empty or "1" is on, anything else is off.
+inline bool parse_prep_fast(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || (v[0] == '1' && v[1] == '\0');
+}
 inline constexpr unsigned with_wide_seed(unsigned m, bool wide) noexcept {
     return (wide && (m & kDsparkSeed) != 0u) ? (m | kSeedWide) : (m & ~static_cast<unsigned>(kSeedWide));
 }

@@ -310,9 +310,9 @@ void test_ag_split4_resolution() {
 
 void test_w1w3_pipe_gate() {
     using namespace ds41::prefill_w1w3_p24d;
-    // Opt-in: only "1" turns it on.
-    assert(parse_w1w3_pipe("1"));
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "1x", "true"}) assert(!parse_w1w3_pipe(v));
+    // On by default since v0.14.0. Anything but "1" turns it off.
+    for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) assert(parse_w1w3_pipe(v));
+    for (const char* v : {"0", "2", "1x", "true"}) assert(!parse_w1w3_pipe(v));
 
     constexpr int kCap = 4096 * 6; // p16a_work_cap_ at I_rank = 576
     for (int m : {24577, 32767, 32768}) {

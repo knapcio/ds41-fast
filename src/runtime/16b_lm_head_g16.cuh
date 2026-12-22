@@ -1,4 +1,4 @@
-// Two-stage 4-bit certified LM head (DS41_LMHEAD_G16=1), M <= 16, with DS41_LMHEAD_G16_MAX_M up to 64 rows.
+// Two-stage 4-bit certified LM head (DS41_LMHEAD_G16=1), for up to DS41_LMHEAD_G16_MAX_M = 64 rows.
 // More than 16 rows are 2 to 4 tiles of 16 that share every load of the planes. Codec, layout and bounds:
 // include/ds41_lmhead_g16.hpp. Policy, threshold exchange and scratch: include/ds41_lmhead_g16_rt.hpp.
 // tests/bench_lmhead_g16_2stage_gpu.cu checks and times exactly these kernels.

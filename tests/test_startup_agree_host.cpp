@@ -296,7 +296,7 @@ int main() {
     // 9. Pass 13/14D/15: bv_gpu_merge, w2_l2_budget_mib, engram_prio_l1, draft_dyn, draft_max_k,
     //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, Pass 15 flags, and proto_rev fail closed!
     {
-        static_assert(ds41::kStartupProtocolRev == 19ULL, "Wormhole up to 192 rows needs protocol revision 19");
+        static_assert(ds41::kStartupProtocolRev == 20ULL, "the default collectives of v0.14.0 need protocol revision 20");
         const uint64_t d_ref = ds41::startup_runtime_config_digest_u64(
             true, true, true, 96, 1.0,
             /*ced_prefill=*/true, /*ced_exact_trim=*/true, /*dspark_win_kv=*/true,

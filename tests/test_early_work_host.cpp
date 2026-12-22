@@ -26,10 +26,9 @@ int main() {
     CHECK(ew::startup_tag(ew::with_wide_seed(15, true)) != ew::startup_tag(15) &&
           ew::startup_tag(ew::with_wide_seed(15, false)) == ew::startup_tag(15));
 
-    // DS41_DSPARK_PREP_FAST: only "1", and only on top of the staged seed.
-    CHECK(ew::parse_prep_fast("1"));
-    for (const char* off : {"0", "", "2", "on", "11", " 1"}) CHECK(!ew::parse_prep_fast(off));
-    CHECK(!ew::parse_prep_fast(nullptr));
+    // DS41_DSPARK_PREP_FAST: on by default, and only on top of the staged seed.
+    CHECK(ew::parse_prep_fast(nullptr) && ew::parse_prep_fast("") && ew::parse_prep_fast("1"));
+    for (const char* off : {"0", "2", "on", "11", " 1"}) CHECK(!ew::parse_prep_fast(off));
     CHECK(ew::with_wide_seed(15, false) == 15u && ew::with_wide_seed(15, true) == 31u);
     CHECK(ew::with_wide_seed(13, true) == 13u && ew::with_wide_seed(0, true) == 0u && ew::with_wide_seed(31, false) == 15u);
     CHECK(ew::seed_row_limit(13) == 0 && ew::seed_row_limit(15) == 16 && ew::seed_row_limit(31) == 64);

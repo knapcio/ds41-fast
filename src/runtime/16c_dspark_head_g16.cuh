@@ -1,4 +1,4 @@
-// DSpark proposal head on the coarse plane of the g16 target head (DS41_DSPARK_HEAD_G16=1).
+// DSpark proposal head on the coarse plane of the g16 target head (DS41_DSPARK_HEAD_G16).
 // Idea, policy and limits: include/ds41_dspark_head_g16.hpp. Codec: include/ds41_lmhead_g16.hpp.
 // tests/test_dspark_prep_g16_gpu.cu checks and times exactly these kernels.
 //
@@ -68,7 +68,7 @@ __global__ __launch_bounds__(dg::kScanWarps * 32, 1) void g16d_scan_wide_kernel(
 ) {
     constexpr int TILES = MT / 16, PARTS = dg::wide_parts(MT), CHUNKS = g16::kSupers / PARTS, DEPTH = 2;
     constexpr int PER_ROW = kXRow / PARTS, GROUPS = V / g16::kTileRows;
-    constexpr int BURST = TILES > 4 ? 2 : 4; // loads of X in flight per thread; 4 would spill at 80 and 96 rows
+    constexpr int BURST = 4; // loads of X in flight per thread
     static_assert(MT % 16 == 0 && g16::kSupers % PARTS == 0 && CHUNKS % DEPTH == 0);
     static_assert(dg::scan_smem(MT) == static_cast<size_t>(CHUNKS) * 16 * TILES * 32 * 16 && dg::scan_smem(MT) <= dg::kMaxSmem);
     extern __shared__ __align__(16) uint32_t xf[]; // [CHUNKS * 16 steps][TILES][32 lanes][4]
@@ -309,17 +309,15 @@ inline ScanKernel scan_kernel(int rows) {
         case 16: return g16d_scan_kernel<16>;
         case 32: return g16d_scan_wide_kernel<32>;
         case 48: return g16d_scan_wide_kernel<48>;
-        case 64: return g16d_scan_wide_kernel<64>;
-        case 80: return g16d_scan_wide_kernel<80>;
-        default: return g16d_scan_wide_kernel<96>;
+        default: return g16d_scan_wide_kernel<64>; // kMaxRows = 56
     }
 }
 
 // Once per process, before the first launch or capture.
 inline cudaError_t configure() {
-    for (int tile : {8, 16, 32, 48, 64, 80, 96}) {
-        const cudaError_t st = cudaFuncSetAttribute(scan_kernel(tile), cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                    static_cast<int>(dg::scan_smem(tile)));
+    for (int rows : {8, 16, 32, 48, dg::kMaxRows}) {
+        const cudaError_t st = cudaFuncSetAttribute(scan_kernel(rows), cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                    static_cast<int>(dg::scan_smem(dg::tile_rows(rows))));
         if (st != cudaSuccess) return st;
     }
     return cudaSuccess;

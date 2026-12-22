@@ -630,7 +630,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const bool packed7_ready = int8_head && head_state && head_state->packed7.tiles &&
         head_state->packed_scale == int8_head->row_scale && !svd_head && !int4_head.valid() &&
         ds41::p37d::env_dspark_head_packed7();
-    // DS41_DSPARK_HEAD_G16=1: 4-bit scan plus exact refinement from Packed7, for any batch up to 96 rows.
+    // DS41_DSPARK_HEAD_G16: 4-bit scan plus exact refinement from Packed7, for batches of up to 56 rows.
     const bool use_g16_head = dspark_head_g16_ && packed7_ready && !int8_head->split_nibble && !res16_fuse_in_head &&
         ds41::dspark_g16::can_launch(std::min(B, B_chunk) * n_base, V_local, H);
     const bool use_packed7 = !use_g16_head && packed7_ready &&

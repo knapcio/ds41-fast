@@ -42,7 +42,7 @@
 // stream the projection no longer runs in that window, so the skip is stale;
 // `skip_ring_l2pf_for_deferred_mhc` now keeps the prefetch armed there.
 //
-// `DS41_L2PF_W1_WQB_TAIL=1` (default 0) gives the MoE AllReduce wait more to prefetch at
+// `DS41_L2PF_W1_WQB_TAIL` (default 1) gives the MoE AllReduce wait more to prefetch at
 // 4..8 decode rows. wq_a + wkv take about 10 us of an 18-25 us wait; after that DRAM idles.
 //
 //   any layer   wq_a, wkv, then the last 6 MiB of this rank's wq_b slice (10 MiB). W2 starts at
@@ -161,7 +161,7 @@ inline constexpr size_t kW1TailBytes  = 6u * 1024u * 1024u; // beat 4 MiB at 5 a
 inline constexpr size_t kHeadHintBytes = 5u * 1000u * 1000u;
 
 inline bool w1_tail_enabled() noexcept {
-    static const bool on = ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), false);
+    static const bool on = ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), true);
     return on;
 }
 inline constexpr bool w1_tail_on(bool enabled, unsigned m, int M) noexcept {

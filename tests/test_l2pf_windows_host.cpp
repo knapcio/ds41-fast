@@ -265,7 +265,7 @@ void test_w1_tail() {
 }
 
 void test_env_cached() {
-    CHECK(w1_tail_enabled() == ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), false));
+    CHECK(w1_tail_enabled() == ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), true));
     // mask() is read once; it must agree with parse() of the process env.
     CHECK(mask() == parse(std::getenv("DS41_L2PF_WINDOWS")));
 }

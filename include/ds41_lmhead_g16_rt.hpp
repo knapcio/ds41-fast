@@ -53,11 +53,13 @@ inline int parse_scan_warps(const char* v) noexcept {
 }
 inline int env_scan_warps() noexcept { return parse_scan_warps(std::getenv("DS41_LMHEAD_G16_WARPS")); }
 
-// DS41_LMHEAD_G16_MAX_M: largest pass that takes the g16 head. Unset, empty, "0" or anything but a number
-// from 17 to 64 means 16, the rows of one tile. Wider passes read each plane once for 2 to 4 tiles of X.
+// DS41_LMHEAD_G16_MAX_M: largest pass that takes the g16 head. Unset or empty: 64, the default. A number
+// from 17 to 64: that many rows. "0" or anything else: 16, the rows of one tile. Wider passes read each
+// plane once for 2 to 4 tiles of X.
 inline constexpr int kMaxWideRows = 64;
 inline int parse_max_rows(const char* v) noexcept {
-    if (v == nullptr || v[0] < '0' || v[0] > '9') return kMaxRows;
+    if (v == nullptr || v[0] == '\0') return kMaxWideRows;
+    if (v[0] < '0' || v[0] > '9') return kMaxRows;
     char* end = nullptr;
     const long n = std::strtol(v, &end, 10);
     return (*end == '\0' && n > kMaxRows && n <= kMaxWideRows) ? static_cast<int>(n) : kMaxRows;

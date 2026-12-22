@@ -34,8 +34,8 @@
 // and fixed for a captured graph, and no collective changes. Not part of the
 // startup agreement, like the other output-neutral kernel switches.
 //
-// `DS41_DECODE_M64_FAST` does the same for M = 33..64. Unset, empty or 0: off.
-// 1: everything below. An even number from 2 to 14: only those bits.
+// `DS41_DECODE_M64_FAST` does the same for M = 33..64. Default 14, everything below
+// (1 means the same). An even number from 2 to 12: only those bits. 0: off.
 //
 //   2  sharded QKV and wo_a read each weight once (two passes over them
 //          before: QKV above 32 rows, wo_a above 48), wq_b keeps its single
@@ -79,6 +79,7 @@ inline constexpr unsigned kDefaultMask = kDenseWide | kAttnPdl | kMoeRedAsync;
 // below takes one word for both ranges.
 inline constexpr unsigned kAll64    = kDenseWide | kAttnPdl | kMoeRedAsync;
 inline constexpr unsigned kM64Shift = 8u;
+inline constexpr unsigned kDefaultMask64 = kAll64;
 
 // Unset or empty: the default. Plain decimal 0..kAll, no sign, space or leading
 // zero: that mask. Anything else is 0, and init prints a warning.
@@ -107,15 +108,12 @@ inline constexpr bool recognised(const char* v) noexcept {
     return parse_into(v, m);
 }
 
-// Unset, empty or "0": off. "1": every bit. Plain decimal 2..14 without bit 1:
-// that mask. Anything else is 0, and init prints a warning.
+// Unset, empty or "1": every bit. Plain decimal 0..14 without bit 1: that mask.
+// Anything else is 0, and init prints a warning.
 inline constexpr bool parse64_into(const char* v, unsigned& out) noexcept {
+    out = kDefaultMask64;
+    if (v == nullptr || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) return true;
     out = 0u;
-    if (v == nullptr || v[0] == '\0') return true;
-    if (v[0] == '1' && v[1] == '\0') {
-        out = kAll64;
-        return true;
-    }
     unsigned m = 0u;
     if (!parse_into(v, m) || (m & ~kAll64) != 0u) return false;
     out = m;

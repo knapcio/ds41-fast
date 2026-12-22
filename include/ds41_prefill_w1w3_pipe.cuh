@@ -33,8 +33,8 @@
 
 namespace ds41::prefill_w1w3_p24d {
 
-// DS41_PREFILL_W1W3_PIPE: "1" = on. Unset or anything else keeps P24D.
-inline bool parse_w1w3_pipe(const char* v) noexcept { return v && std::strcmp(v, "1") == 0; }
+// DS41_PREFILL_W1W3_PIPE: on by default. Unset, empty or "1" = on, anything else keeps P24D.
+inline bool parse_w1w3_pipe(const char* v) noexcept { return !v || v[0] == '\0' || std::strcmp(v, "1") == 0; }
 
 inline bool env_w1w3_pipe() noexcept {
     static const bool on = parse_w1w3_pipe(std::getenv("DS41_PREFILL_W1W3_PIPE"));

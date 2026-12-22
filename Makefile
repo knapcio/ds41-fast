@@ -1401,7 +1401,7 @@ test-prefill-multislot-binv-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 #   1. indexer: radix with page pruning against the four-query kernels, single node and TP4 lists, and
 #      the page certificates that large and small chunks share;
 #   2. mHC: split pre-mix, split-40 projection and Sinkhorn against the fused prefill kernel;
-#   3. all 40 layers on four in-process ranks: every bit of the flag against 0, then with the flag on
+#   3. all 40 layers on four in-process ranks: every bit of the flag against 0, then with all bits on (31)
 #      solo against batch (2 to 2,048 rows), SP from 256 rows, and cached turns against a cold prefill.
 # The network is emulated in 3: the Wormhole start of W2 and the times of a real AllReduce need four
 # nodes. Part 3 has the memory need of test-prefix-micro-cont-gpu.
@@ -1422,8 +1422,8 @@ test-micro-ttft-fast-kernels-gpu: $(BUILD)/test_p16e_indexer_gpu $(BUILD)/test_m
 test-micro-ttft-fast-layers-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	DS41_PREFILL_CUBLASLT=1 ./$< $(FPF_FAST_ARGS)
 	DS41_PREFILL_CUBLASLT=1 MINV_GLP=1 ./$< $(FPF_FAST_ARGS)
-	DS41_FORCE_PREFILL_FAST=1 DS41_PREFILL_CUBLASLT=1 ./$< $(FPF_MULTI_ARGS) $(MULTI_ARGS) $(FPF_SP_ARGS) $(SP_ARGS) $(FPF_TURN_ARGS) $(SP_TURN_ARGS)
-	DS41_FORCE_PREFILL_FAST=1 DS41_PREFILL_CUBLASLT=1 MINV_GLP=1 ./$< $(FPF_MULTI_ARGS) $(MULTI_ARGS) $(FPF_SP_ARGS) $(SP_ARGS) $(FPF_TURN_ARGS) $(SP_TURN_ARGS)
+	DS41_FORCE_PREFILL_FAST=31 DS41_PREFILL_CUBLASLT=1 ./$< $(FPF_MULTI_ARGS) $(MULTI_ARGS) $(FPF_SP_ARGS) $(SP_ARGS) $(FPF_TURN_ARGS) $(SP_TURN_ARGS)
+	DS41_FORCE_PREFILL_FAST=31 DS41_PREFILL_CUBLASLT=1 MINV_GLP=1 ./$< $(FPF_MULTI_ARGS) $(MULTI_ARGS) $(FPF_SP_ARGS) $(SP_ARGS) $(FPF_TURN_ARGS) $(SP_TURN_ARGS)
 
 .PHONY: test-gpu-gate
 test-gpu-gate: $(BUILD)/test_p34a_c1_decode_gpu $(BUILD)/test_dspark_m3_pdl_gpu $(BUILD)/test_w4_swa_boundary_gpu $(BUILD)/test_p42d_ced_tp4 $(BUILD)/test_prefill_m_invariance_gpu
