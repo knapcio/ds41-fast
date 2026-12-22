@@ -111,6 +111,7 @@ namespace {
 #include "runtime/14_moe_prefill.cuh"
 #include "runtime/15_moe_exact_shared.cuh"
 #include "runtime/16_lm_head.cuh"
+#include "runtime/16b_lm_head_g16.cuh"
 #include "runtime/17_eagle3_kernels.cuh"
 #include "runtime/18_dspark_kernels.cuh"
 } // namespace

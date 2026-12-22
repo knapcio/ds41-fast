@@ -185,17 +185,19 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
 
             const int V_local = hw.rows;
             const int vocab_off = weights_->head_vocab_offset();
-            const bool use_cert_int8 =
-                !keep_full_logits &&
-                (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
-                weights_->has_cert_int8_head() &&
-                hw.dtype == ds41::pack::DTYPE_BF16 &&
-                weights_->cert_int8_head().vocab_local == V_local &&
-                V_local <= cert_head_rows_ &&
-                M <= cert_int8_max_m_;
+            const auto head_path = lm_head_path(M, keep_full_logits);
+            const bool use_g16 = head_path == ds41::lmhead_g16::HeadPath::kG16;
+            const bool use_cert_int8 = head_path == ds41::lmhead_g16::HeadPath::kInt8;
 
-            if (use_cert_int8) {
-                const auto& ch = weights_->cert_int8_head();
+            if (use_g16) {
+                // The ring argmax below runs for the same rows on all ranks, so the threshold exchange may too.
+                const bool exchange = use_ring_argmax && static_cast<bool>(comm_.allgather_decode_bytes);
+                if (!run_lmhead_g16(M, exchange, err_out)) {
+                    (void)rejoin_aux_stream("run_decode_graph_segment g16 head error aux join");
+                    return false;
+                }
+            } else if (use_cert_int8) {
+                const auto& ch = *target_int8_head();
                 const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
                 if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
                         d_x_norm_, ch, d_cert_x_norms_,
@@ -258,7 +260,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
             // Pass 16J Target 2: In-graph TP4 Direct-MR Ring Argmax (eliminates host 2-hop legacy-QP
             // hypercube_allreduce_argmax + 2 pageable D2H copies on every decode step, 0-ULP exact!)
             const bool did_local_argmax =
-                use_cert_int8 ||
+                use_g16 || use_cert_int8 ||
                 (!(use_pb_cert_stage1 && pb_cert_ready_ && hw.dtype == ds41::pack::DTYPE_BF16 &&
                    V_local == pb_cert_head_.layout.V_local && M <= ds41::pb_cert::kMaxSupportedM) &&
                  !(keep_full_logits && skip_target_sample));
@@ -321,6 +323,40 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         return false;
     }
     return check_cuda(cudaGetLastError(), "run_decode_graph_segment", err_out);
+}
+
+bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) {
+    g16rt::Pass p;
+    p.x          = d_x_norm_;
+    p.seeds      = d_sample_seeds_;
+    p.pos        = d_sample_pos_;
+    p.temps      = d_sample_temps_;
+    p.head       = static_cast<const __nv_bfloat16*>(weights_->head_weight().data);
+    p.planes     = weights_->lmhead_g16();
+    p.x_norms    = d_cert_x_norms_;
+    p.best_lb    = d_cert_best_lb_;
+    p.seed_v     = d_cert_seed_v_;
+    p.n_surv     = d_cert_n_surv_;
+    p.sms        = sm_count_;
+    p.scan_warps = lmhead_g16_warps_;
+    p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_);
+    p.wire       = d_g16_thresholds_;
+    p.gathered   = d_g16_thresholds_ + ds41::lmhead_g16::kMaxRows;
+    p.out_s      = d_arg_scores_;
+    p.out_id     = d_arg_ids_;
+    p.stream     = stream_;
+    if (!exchange) return check_cuda(g16rt::launch(p, M, 1, nullptr), "g16 LM head", err_out);
+
+    bool ring_ok = true;
+    const cudaError_t st = g16rt::launch(p, M, 1, [&](const float* own, float* gathered, size_t bytes) {
+        ring_ok = comm_.allgather_decode_bytes(own, gathered, bytes, stream_);
+        return ring_ok;
+    });
+    if (!ring_ok) {
+        if (err_out) *err_out = "TP4 allgather_decode_bytes failed during g16 LM head threshold exchange";
+        return false;
+    }
+    return check_cuda(st, "g16 LM head", err_out);
 }
 
 bool Ds41Tp4Runtime::run_decode_graph_body(
@@ -1326,7 +1362,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (use_pb_cert_stage1_graph ? 0x04u : 0x00u) |
                 (use_graph_ring_argmax ? 0x08u : 0x00u) |
                 (static_cast<uint8_t>(ds41::p17g::parse_head_split_env()) << 4) |
-                (lmhead_pdl_enabled_ ? 0x40u : 0x00u));
+                (lmhead_pdl_enabled_ ? 0x40u : 0x00u) |
+                ((do_head && lm_head_path(M, keep_full_logits_graph_ok) == ds41::lmhead_g16::HeadPath::kG16) ? 0x80u : 0x00u));
             gkey_base.longctx_flags = lctx_on ? (env_longctx_shared_idx() ? 1u : 0u) |
                                                 (env_longctx_cert_prune() ? 2u : 0u) : 0u;
             // Grouped tiles read the row layout from the slab: one graph per M for every split between slots.
@@ -1354,6 +1391,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             // when disabled or capture fails, still execute the exact same prestaged segment
             // `run_decode_graph_segment(...)` eagerly so all 4 ranks stay in lockstep!
             const bool allow_graph_cache = DecodeGraphGate::should_attempt(gin);
+            if (do_head) prepare_lm_head(M, keep_full_logits_graph_ok); // may allocate: not inside a capture
             auto exec_decode_segment = [&](uint8_t segment, uint8_t cur_engram_bits) -> bool {
                 const DecodeGraphKey skey = make_decode_graph_segment_key(gkey_base, segment, cur_engram_bits);
                 cudaGraphExec_t exec = nullptr;
@@ -3654,15 +3692,10 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
         }
 
-        const bool use_cert_int8 =
-            !has_grammar_mask &&
-            (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
-            weights_->has_cert_int8_head() &&
-            hw.dtype == ds41::pack::DTYPE_BF16 &&
-            weights_->cert_int8_head().vocab_local == V_local &&
-            V_local <= cert_head_rows_ &&
-            M_head <= cert_int8_max_m_ &&
-            !(out && (out->h_local_logits_out != nullptr || out->keep_full_logits));
+        const bool needs_all_logits =
+            has_grammar_mask || (out && (out->h_local_logits_out != nullptr || out->keep_full_logits));
+        prepare_lm_head(M_head, needs_all_logits);
+        const auto head_path = lm_head_path(M_head, needs_all_logits);
 
         const bool use_pb_cert_eager =
             !has_grammar_mask &&
@@ -3675,8 +3708,19 @@ bool Ds41Tp4Runtime::forward_tokens(
             (hw.dtype == ds41::pack::DTYPE_BF16) &&
             (V_local == pb_cert_head_.layout.V_local);
 
-        if (use_cert_int8) {
-            const auto& ch = weights_->cert_int8_head();
+        if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
+            // Own threshold only: the ranks meet later, on the host, so there is no collective to join here.
+            if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
+            if (!run_lmhead_g16(M_head, /*exchange=*/false, err_out)) return false;
+            if (op_prof_) {
+                cudaEventRecord(prof_ev1_, stream_);
+                cudaEventSynchronize(prof_ev1_);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, prof_ev0_, prof_ev1_);
+                op_prof_->lm_head_gemm_ms += static_cast<double>(ms);
+            }
+        } else if (head_path == ds41::lmhead_g16::HeadPath::kInt8) {
+            const auto& ch = *target_int8_head();
             const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
             if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
             if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(

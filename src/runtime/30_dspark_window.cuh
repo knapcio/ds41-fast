@@ -1382,6 +1382,58 @@ bool Ds41Tp4Runtime::ensure_cert_int8_head(std::string* err_out) {
     return true;
 }
 
+const CertInt8HeadView* Ds41Tp4Runtime::target_int8_head() const noexcept {
+    if (weights_->has_cert_int8_head()) return &weights_->cert_int8_head();
+    // The g16 planes replaced the table of the pack. The drafter's one has the same format and bounds.
+    return (lmhead_g16_enabled_ && owned_dspark_int8_head_.valid()) ? &owned_dspark_int8_head_ : nullptr;
+}
+
+ds41::lmhead_g16::HeadCaps Ds41Tp4Runtime::lm_head_caps() const noexcept {
+    const auto& hw = weights_->head_weight();
+    const CertInt8HeadView* int8 = target_int8_head();
+    ds41::lmhead_g16::HeadCaps c;
+    c.bf16_head     = hw.dtype == ds41::pack::DTYPE_BF16 && hw.rows <= cert_head_rows_;
+    c.certified     = env_batch_invariant_exact() == 0 || env_cert_int8_in_binv();
+    c.g16           = lmhead_g16_enabled_ && weights_->lmhead_g16().vocab_local == hw.rows;
+    c.int8          = int8 != nullptr && int8->vocab_local == hw.rows;
+    c.int8_max_m    = cert_int8_max_m_;
+    return c;
+}
+
+ds41::lmhead_g16::HeadPath Ds41Tp4Runtime::lm_head_path(int rows, bool needs_all_logits) const noexcept {
+    return ds41::lmhead_g16::select_head_path(rows, needs_all_logits, lm_head_caps());
+}
+
+void Ds41Tp4Runtime::prepare_lm_head(int rows, bool needs_all_logits) {
+    if (lmhead_int8_refused_ || !ds41::lmhead_g16::wants_int8_fallback(rows, needs_all_logits, lm_head_caps())) return;
+    constexpr uint64_t need_mib = (ds41::lmhead_g16::kInt8TableBytes + (1ULL << 20) - 1ULL) >> 20;
+    const uint64_t avail_mib = ds41::z2b::read_mem_available_mib();
+    std::string err;
+    bool ok = ds41::z2b::ram_budget_allows(avail_mib, need_mib, min_free_ram_mib_, 256ULL);
+    if (!ok) {
+        err = "MemAvailable " + std::to_string(avail_mib) + " MiB";
+    } else if (owned_dspark_int8_head_.row_scale == nullptr) {
+        ok = ensure_cert_int8_head(&err);
+    } else {
+        // The drafter keeps its table packed. Unpacking restores the same bytes.
+        const auto* state = static_cast<const ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+        ok = state != nullptr && state->packed7.tiles != nullptr && state->packed_scale == owned_dspark_int8_head_.row_scale &&
+             check_cuda(ds41::dspark_p17f::restore_raw_head(state->packed7, owned_dspark_int8_head_.w_int8, stream_),
+                        "restore INT8 LM head", &err);
+    }
+    if (!ok) {
+        // Not an error and no matter for the other ranks: the dense head gives the same bits. One try,
+        // because this runs before every wide pass.
+        (void)cudaGetLastError();
+        lmhead_int8_refused_ = true;
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1: no INT8 LM head above %d rows (%s), using the BF16 head there\n",
+                     weights_->rank(), ds41::lmhead_g16::kMaxRows, err.empty() ? "packed table missing" : err.c_str());
+        return;
+    }
+    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1: INT8 LM head resident for passes above %d rows (+%llu MiB)\n",
+                 weights_->rank(), ds41::lmhead_g16::kMaxRows, static_cast<unsigned long long>(need_mib));
+}
+
 const CertInt8HeadView* Ds41Tp4Runtime::active_dspark_int8_head() const noexcept {
     if (weights_ && weights_->has_cert_int8_head()) {
         return &weights_->cert_int8_head();

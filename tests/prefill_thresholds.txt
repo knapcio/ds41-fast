@@ -156,7 +156,6 @@
 4 29_decode_forward.cuh: M <= 128
 1 29_decode_forward.cuh: M <= 4608
 1 29_decode_forward.cuh: M <= 8192
-1 29_decode_forward.cuh: M <= cert_int8_max_m_
 1 29_decode_forward.cuh: M <= ds41::kPrefillBatchMaxRows
 1 29_decode_forward.cuh: M <= ds41::moe_tetris::kMaxTetrisM
 3 29_decode_forward.cuh: M <= ds41::pb_cert::kMaxSupportedM
@@ -221,6 +220,9 @@
 1 ds41_l2pf_windows.hpp: kW1PostMaxM = 32
 1 ds41_l2pf_windows.hpp: kW1PostMinM = 17
 1 ds41_l2pf_windows.hpp: kW1QkvMaxM = 8
+1 ds41_lmhead_g16_rt.hpp: kMaxScanWarps = 24
+1 ds41_lmhead_g16_rt.hpp: rows <= c.int8_max_m
+1 ds41_lmhead_g16_rt.hpp: rows <= kMaxRows
 1 ds41_prefill_attn_opt.cuh: kNarrowMaxRows = 128
 1 ds41_prefill_attn_opt.cuh: rows <= kNarrowMaxRows
 1 ds41_prefill_cdfp16_gate.hpp: M >= 12288

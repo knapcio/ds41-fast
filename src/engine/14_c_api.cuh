@@ -415,7 +415,18 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             const uint64_t eff_min_free_mib = ds41::resolve_min_free_ram_mib(cfg->min_free_ram_mib);
             // Auto-attach 0-ULP Certified Per-Row INT8 LM Head (`ds41_cert_int8_head_rank{r}.bin`) if present
-            {
+            // DS41_LMHEAD_G16=1 builds its two 4-bit planes instead. No fallback: the planes decide whether
+            // this rank takes part in the threshold exchange, so a rank without them must not start.
+            if (ds41::lmhead_g16::env_enabled()) {
+                std::string g16_err;
+                if (!eng->tp4_weights.build_lmhead_g16_from_bf16(&g16_err)) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: DS41_LMHEAD_G16=1: %s\n", cfg->rank, g16_err.c_str());
+                    return DS41_ERR_INTERNAL;
+                }
+                std::fprintf(stderr, "[ds41_engine] rank=%u built 0-ULP two-stage 4-bit LM head on GPU: %.1f MB, INT8 table (%.1f MB) not loaded\n",
+                             cfg->rank, 1e-6 * static_cast<double>(ds41::lmhead_g16::kTableBytes),
+                             1e-6 * static_cast<double>(ds41::lmhead_g16::kInt8TableBytes));
+            } else {
                 const std::string cert_path =
                     pack_dir + "/ds41_cert_int8_head_rank" + std::to_string(cfg->rank) + ".bin";
                 std::string cert_err;
@@ -1074,6 +1085,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64, eng->tp4_runtime.swa_boundary_ag_enabled());
                 local_agree.binary_digest_u64 = ds41::pdl_epilogue::fold_lmhead_pdl_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_pdl_enabled());
+                local_agree.binary_digest_u64 = ds41::lmhead_g16::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_g16_enabled(),
+                    eng->tp4_runtime.lm_head_caps().certified);
                 const uint64_t clt_startup_tag = eng->tp4_runtime.cublaslt_startup_tag();
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &clt_startup_tag, sizeof(clt_startup_tag));
@@ -1470,7 +1484,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 start_layer, end_layer, eng->num_bound_layers,
                 fcfg.kv_pool_tokens, cfg->max_slots, kv_mib, kv_pool.packed_only() ? 1 : 0,
                 eng->engram_store.any_active() ? "nvme-uring-7ms" : "skipped",
-                eng->tp4_weights.has_cert_int8_head() ? "0ulp-on" : "bf16",
+                eng->tp4_runtime.lmhead_g16_enabled() ? "0ulp-g16" : eng->tp4_weights.has_cert_int8_head() ? "0ulp-on" : "bf16",
                 dspark_head_str,
                 spec_mode_str,
                 eng->spec_k,

@@ -1062,6 +1062,26 @@ bool Ds41Tp4Runtime::init(
                      weights_->rank());
     }
     lmhead_pdl_enabled_ = ds41::pdl_epilogue::env_lmhead_pdl_enabled();
+    lmhead_g16_enabled_  = false;
+    lmhead_int8_refused_ = false;
+    if (weights_->has_lmhead_g16()) {
+        namespace g16 = ds41::lmhead_g16;
+        const size_t have = static_cast<size_t>(cert_int8_max_m_) * cert_head_rows_ * sizeof(double);
+        if (g16::scratch_layout(sm_count_).bytes > have || g16::kSurvivorInts > static_cast<size_t>(16) * cert_head_rows_) {
+            if (err_out) *err_out = "DS41_LMHEAD_G16=1: LM head scratch too small for this GPU";
+            destroy();
+            return false;
+        }
+        if (!check_cuda(g16rt::configure(), "g16 LM head shared memory", err_out) ||
+            !alloc_z(&d_g16_thresholds_, static_cast<size_t>(1 + g16::kRanks) * g16::kMaxRows * sizeof(float), "d_g16_thresholds")) {
+            destroy();
+            return false;
+        }
+        lmhead_g16_warps_   = g16::env_scan_warps();
+        lmhead_g16_enabled_ = true;
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head up to %d rows, %d warps per scan CTA)\n",
+                     weights_->rank(), g16::kMaxRows, lmhead_g16_warps_);
+    }
     prefill_superbatch_enabled_ = env_prefill_superbatch();
     if (lmhead_pdl_enabled_) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_PDL=1 (Blackwell sm_121a Target LM Head PDL chain)\n",
@@ -2830,7 +2850,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_bv_sparse_sup_); freep(d_bv_sparse_part_); freep(d_bv_sparse_dec_);
     freeh(h_bv_sparse_dec_);
     freep(d_cert_x_norms_); freep(d_cert_coarse_); freep(d_cert_best_lb_); freep(d_cert_seed_v_);
-    freep(d_cert_surv_ids_); freep(d_cert_n_surv_);
+    freep(d_cert_surv_ids_); freep(d_cert_n_surv_); freep(d_g16_thresholds_);
     cert_head_rows_ = 0;
     freep(d_arg_scores_); freep(d_arg_ids_);
     freep(d_lm_arg_local_); freep(d_lm_arg_gather_);

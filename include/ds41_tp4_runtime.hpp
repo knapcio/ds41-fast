@@ -55,6 +55,7 @@
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hfd_fastweights.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
@@ -411,6 +412,21 @@ struct CertInt8HeadView {
     }
 };
 
+// Two 4-bit planes of the target LM head (DS41_LMHEAD_G16=1, codec in ds41_lmhead_g16.hpp).
+struct LmHeadG16View {
+    const uint8_t* coarse   = nullptr; // [vocab_local / 8] tiles of 23,040 B
+    const uint8_t* residual = nullptr; // [vocab_local] rows of 2,880 B
+    const float*   bound1   = nullptr; // [vocab_local] certified error of the coarse plane / |x|
+    const float*   bound2   = nullptr; // [vocab_local] the same for both planes
+    int            vocab_local  = 0;
+    int            vocab_offset = 0;
+
+    bool valid() const noexcept {
+        return coarse != nullptr && residual != nullptr && bound1 != nullptr && bound2 != nullptr &&
+               vocab_local == ds41::lmhead_g16::kVocabLocal;
+    }
+};
+
 // ============================================================================
 // L2-Resident EAGLE-3 Drafter Weights (`.ds41_eagle3`, 19.43-19.61 MB < 24 MB L2)
 // ============================================================================
@@ -530,6 +546,9 @@ public:
     // Build Per-Row INT8 Certified LM Head on GPU directly from bound BF16 `head.weight` (0-ULP exact!).
     bool build_cert_int8_head_from_bf16(std::string* err_out = nullptr,
                                         uint64_t min_free_ram_mib = 0ULL);
+    // DS41_LMHEAD_G16=1: build both 4-bit planes on the GPU from the bound BF16 `head.weight`. Takes
+    // the place of the INT8 table.
+    bool build_lmhead_g16_from_bf16(std::string* err_out = nullptr);
     // Pass 15S: Load pre-exported Rank-256 INT8 SVD Drafter Head (`ds41_dspark_svd256.bin`, DS41SVD2, 11 MB/rank L2-resident!)
     bool load_dspark_svd_head(const std::string& path, std::string* err_out = nullptr);
 
@@ -551,6 +570,8 @@ public:
     bool has_dspark() const noexcept { return dspark_.valid(); }
     const CertInt8HeadView& cert_int8_head() const noexcept { return cert_int8_head_; }
     bool has_cert_int8_head() const noexcept { return cert_int8_head_.valid(); }
+    const LmHeadG16View& lmhead_g16() const noexcept { return lmhead_g16_; }
+    bool has_lmhead_g16() const noexcept { return lmhead_g16_.valid(); }
     const dspark_svd::DsparkSvdHeadView& dspark_svd_head() const noexcept { return dspark_svd_head_; }
     bool has_dspark_svd_head() const noexcept { return dspark_svd_head_.valid(); }
 
@@ -601,6 +622,7 @@ private:
     DenseTensorView final_norm_w_{};
     DenseTensorView head_w_{};
     CertInt8HeadView cert_int8_head_{};
+    LmHeadG16View lmhead_g16_{};
     dspark_svd::DsparkSvdHeadView dspark_svd_head_{};
     std::array<LayerWeights, kNumLayers> layers_{};
     Ds41DsparkWeights dspark_{};
@@ -1616,6 +1638,7 @@ public:
     bool swa_boundary_ag_enabled() const noexcept { return swa_boundary_ag_enabled_; }
     uint64_t prefill_w2_startup_digest(uint64_t h) const noexcept;
     bool lmhead_pdl_enabled() const noexcept { return lmhead_pdl_enabled_; }
+    bool lmhead_g16_enabled() const noexcept { return lmhead_g16_enabled_; }
     bool prefill_superbatch_enabled() const noexcept { return prefill_superbatch_enabled_; }
     uint64_t cublaslt_startup_tag() const noexcept { return cublaslt_startup_tag_; }
     uint64_t prefill_transport_hw_digest() const noexcept;
@@ -2402,6 +2425,16 @@ public:
     // Reuses `weights_->cert_int8_head()` with ZERO extra VRAM when already attached;
     // otherwise builds an owned compact INT8 copy from BF16 `head.weight` once on GPU.
     bool ensure_cert_int8_head(std::string* err_out = nullptr);
+    // Target LM head. All of it only depends on settings that the startup agreement covers and on the
+    // row count, except whether the INT8 table is resident, which no other rank needs to know.
+    const CertInt8HeadView* target_int8_head() const noexcept;
+    ds41::lmhead_g16::HeadCaps lm_head_caps() const noexcept;
+    ds41::lmhead_g16::HeadPath lm_head_path(int rows, bool needs_all_logits) const noexcept;
+    // DS41_LMHEAD_G16=1 and more than 16 rows: brings the INT8 table back. Call before a capture.
+    void prepare_lm_head(int rows, bool needs_all_logits);
+    // d_x_norm_[0..M) -> d_arg_scores_ / d_arg_ids_, M <= 16. exchange: thresholds of all four ranks,
+    // only where the ranks run the ring argmax for the same rows.
+    bool run_lmhead_g16(int M, bool exchange, std::string* err_out);
     const CertInt8HeadView* active_dspark_int8_head() const noexcept;
     // Pass 9C / 15S: Build per-group-32 symmetric INT4 DSpark proposal head (~88 MB) from INT8 head (all M >= 1!).
     bool ensure_dspark_int4_head(std::string* err_out = nullptr);
@@ -3269,6 +3302,9 @@ private:
     } mhc_shard_req_{};
     bool           swa_boundary_ag_enabled_ = false; // DS41_PREFILL_SWA_BOUNDARY_AG=1 (startup snapshot)
     bool           lmhead_pdl_enabled_         = true;  // DS41_LMHEAD_PDL (default 1 since v0.11.0, startup snapshot)
+    bool           lmhead_g16_enabled_         = false; // DS41_LMHEAD_G16=1 and both planes built (startup snapshot)
+    int            lmhead_g16_warps_           = 16;    // DS41_LMHEAD_G16_WARPS (startup snapshot)
+    bool           lmhead_int8_refused_        = false; // no memory for the INT8 table behind g16: dense head above 16 rows
     bool           prefill_superbatch_enabled_ = true;  // DS41_PREFILL_SUPERBATCH (startup snapshot)
     uint64_t       cublaslt_startup_tag_    = 0ULL;  // Frozen cuBLASLt availability/version/row-split tag
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
@@ -3568,6 +3604,7 @@ private:
     unsigned long long* d_cert_seed_v_        = nullptr; // [96] packed (ordered_f32_lb, v_idx) for 1-row exact seed!
     int32_t*            d_cert_surv_ids_      = nullptr; // [16, head_rows] ([0..V) ids, [V_al..5V) u64/u128 masks for M<=96!)
     int32_t*            d_cert_n_surv_        = nullptr; // [96] ([0] = union survivor count)
+    float*              d_g16_thresholds_     = nullptr; // [1 + 4, 16] DS41_LMHEAD_G16=1: own thresholds, then those of all ranks
     int                 cert_head_rows_       = 0;
     int                 cert_int8_max_m_      = 64;
     bool                cert_int8_wide_fused_ = false;
