@@ -2430,8 +2430,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 (!p12_woa_ok) && use_p13d_gemm(M_q, M) &&
                 ((kOLoraRank & 127) == 0) && (lw.wo_a.cols == 4096) &&
                 (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.wo_a.scale)) & 1u) == 0u);
-            const bool p12_wob_ok =
-                (!force_prefill_kernels) && (!use_sp_wo_a2a) && (M_q >= 1 && M_q <= 128) &&
+            const bool p12_wob_shape_ok =
+                (!force_prefill_kernels) && (!use_sp_wo_a2a) && (M_q >= 1) &&
                 env_decode_fused() && env_tc_decode_gemv() &&
                 ((kHiddenSize & 15) == 0) &&
                 ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u);
@@ -2469,8 +2469,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 sp_wo_a2a_done = true;
             } else {
                 const bool wh_wob_high_m = (M_q > ds41::comm::kRingWormholeLowMMaxM);
+                // Above 128 rows the P12 wo_b runs only as the Wormhole producer, and only with
+                // BINV=1, where launch_linear_fp8_prequant takes the kernel with the same bits.
+                const bool wob_wide = (M_q > 128);
                 const bool use_wormhole_wob =
-                    p12_wob_ok && (!use_sp_wo_a2a) && (!sp_active) && (!force_prefill_kernels) &&
+                    p12_wob_shape_ok && (!wob_wide || env_batch_invariant_exact() > 0) &&
+                    (!use_sp_wo_a2a) && (!sp_active) && (!force_prefill_kernels) &&
                     (kHiddenSize == ds41::comm::kRingWormholeHiddenSize) &&
                     (W == kWorldSize) &&
                     comm_.wormhole_roce_enabled &&
@@ -2484,6 +2488,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     (static_cast<size_t>(M_q) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems) &&
                     ((!wh_wob_high_m && env_wormhole_low_m()) ||
                      (wh_wob_high_m && !require_fp32 && comm_.wormhole_high_m_rsag_enabled && M_q <= ds41::comm::kRingWormholeHighMMaxM));
+                const bool p12_wob_ok = p12_wob_shape_ok && (!wob_wide || use_wormhole_wob);
                 ds41::wormhole::WormholeEpilogueSink wh_wob_sink{};
                 if (use_wormhole_wob) {
                     if (!comm_.wormhole_begin_op(M_q, wh_wob_high_m, /*use_pdl=*/false, stream_)) {

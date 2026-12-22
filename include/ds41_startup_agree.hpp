@@ -99,7 +99,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // startup folding of transport-critical prefill W2 overrides and hardware capabilities.
 // 18 (v0.9.0 Stage 2): unified opcodes CMD_KV_VMM_SYNC=21, CMD_SAMPLE_FROM_HIDDEN_BATCH=22,
 // CMD_PROMPT_LOGPROBS=23, CMD_GRAMMAR_MASK=24, and split CMD_EVICT_PARKED flags.
-inline constexpr uint64_t kStartupProtocolRev = 18ULL;
+// 19: decode batches of 97..192 rows use the Wormhole ring op instead of the RSAG op, so an
+// older rank would wait for a different transfer.
+inline constexpr uint64_t kStartupProtocolRev = 19ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and

@@ -88,7 +88,7 @@ inline constexpr int      kWormholeWobCtasPerWave  = kWormholeWaveCols / 16;    
 inline constexpr int      kWormholeWobCtasPerSubQ  = kWormholeSubQuarterCols / 16;       // 20
 
 inline constexpr int      kWormholeLowMMaxM       = 8;                                   // M <= 8 -> 1-Hop AR per wave (<= 40 KiB/wave)
-inline constexpr int      kWormholeHighMMaxM      = 96;                                  // Primary decode High-M target (supports up to slot cap)
+inline constexpr int      kWormholeHighMMaxM      = static_cast<int>(ds41::comm::kRingWormholeHighMMaxM); // Largest decode batch (192)
 
 static_assert(kWormholeHiddenSize == kWormholeNumWaves * kWormholeWaveCols,
               "Hidden size must divide evenly into 4 waves");
@@ -100,6 +100,19 @@ static_assert((kWormholeSubQuarterCols % 16) == 0,
               "320-col sub-quarter must be an exact multiple of wo_b 16-col CTA");
 static_assert((kWormholeSubQuarterCols % 8) == 0,
               "320-col sub-quarter must be an exact multiple of 8 for 128-bit BF16 vector loads");
+
+// High-M bytes per slot at the largest batch: all of TX, then the FP32 ReduceScatter and BF16
+// AllGather halves of each peer RX buffer, and the BF16 quarter this rank keeps in AUX.
+static_assert(kWormholeHighMMaxM == ds41::kMaxVerifyRows,
+              "Wormhole must cover every verify batch");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeHiddenSize * sizeof(float) <= ds41::comm::kRingSlotTxBytes,
+              "High-M TX exceeds the ring slot");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(float) <= ds41::comm::kRingSlotRxBytes / 2u,
+              "High-M ReduceScatter rows exceed their half of the peer RX buffer");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes / 2u,
+              "High-M AllGather rows exceed their half of the peer RX buffer");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) <= ds41::comm::kRingSlotAuxBytes,
+              "High-M BF16 quarter exceeds the AUX buffer");
 
 // ============================================================================
 // Env Gate (`DS41_WORMHOLE_ROCE=1`) & Dual-Regime Mode Selection

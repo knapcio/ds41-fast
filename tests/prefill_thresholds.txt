@@ -39,7 +39,7 @@
 8 25_attention.cuh: M > kSwaWindow
 1 25_attention.cuh: M >= 64
 1 25_attention.cuh: M_q <= 1024
-2 25_attention.cuh: M_q <= 128
+1 25_attention.cuh: M_q <= 128
 5 25_attention.cuh: M_q <= 16
 3 25_attention.cuh: M_q <= 32
 1 25_attention.cuh: M_q <= 42
@@ -49,7 +49,7 @@
 1 25_attention.cuh: M_q <= kDecodeGraphMaxM
 2 25_attention.cuh: M_q <= lctx_ws_max_m_
 1 25_attention.cuh: M_q <= tp4_idx_max_m_
-2 25_attention.cuh: M_q > 128
+3 25_attention.cuh: M_q > 128
 1 25_attention.cuh: M_q > ds41::comm::kRingWormholeLowMMaxM
 2 25_attention.cuh: M_q >= 129
 1 25_attention.cuh: M_q >= 24

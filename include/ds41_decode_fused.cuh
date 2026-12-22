@@ -4290,7 +4290,7 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
 // ============================================================================
 template <bool OUT_BF16, int M_WARPS, int N_WARPS, int K_BLKS_STEP, int STAGES,
           int EPILOGUE_MODE, int HEAD_DIM = 512, bool USE_PDL = false, int M_SMEM = M_WARPS * 16,
-          DenseLoad LOAD = DenseLoad::P12>
+          DenseLoad LOAD = DenseLoad::P12, bool M_FIRST = false>
 __global__ __launch_bounds__(M_WARPS * N_WARPS * 32, (K_BLKS_STEP <= 8 && STAGES == 2 ? 4 : (M_SMEM == 8 ? 3 : 2)))
 void rt_linear_mxfp8_tc_decode_p12_kernel(
     const uint8_t* __restrict__ A_fp8, const uint8_t* __restrict__ A_scale,
@@ -4310,7 +4310,11 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
     constexpr int SWZ_MASK = ((K_U4 & 7) == 0) ? 7 : 3; // K_U4=12 (K_BLKS_STEP=6) must swizzle within 4-wide chunks!
     constexpr int TOTAL_W = M_WARPS * N_WARPS, THREADS = TOTAL_W * 32;
 
-    const int gl = static_cast<int>(blockIdx.z), m_cta = static_cast<int>(blockIdx.y) * M_TILE, n_cta = static_cast<int>(blockIdx.x) * N_TILE;
+    // Grid is (columns, rows), or (rows, columns) with M_FIRST: x runs first, so all row tiles
+    // of a column block share one weight read and Wormhole waves complete one after another.
+    const uint32_t bm = M_FIRST ? blockIdx.x : blockIdx.y, bn = M_FIRST ? blockIdx.y : blockIdx.x;
+    const uint32_t wave_ctas = ((M_FIRST ? gridDim.y : gridDim.x) >> 2) * (M_FIRST ? gridDim.x : gridDim.y);
+    const int gl = static_cast<int>(blockIdx.z), m_cta = static_cast<int>(bm) * M_TILE, n_cta = static_cast<int>(bn) * N_TILE;
     const int m_valid = min(M_TILE, max(0, M - m_cta));
     if (m_valid <= 0 || n_cta >= N) {
         detail::pdl_wait<USE_PDL>();
@@ -4346,11 +4350,9 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
                     }
                 } else {
                     const int wave = n_cta / ds41::wormhole::kWormholeWaveCols;
-                    const uint32_t expected_wave_ctas =
-                        (static_cast<uint32_t>(gridDim.x) >> 2) * static_cast<uint32_t>(gridDim.y);
                     if (wh_sink.ring_ctrl != nullptr && wh_sink.ring_ds != nullptr) {
                         if (wh_sink.ring_ds->fault_cached == 0u) {
-                            if (detail::last_arrival(&wh_sink.wave_sync->wob_wave_done[wave], expected_wave_ctas)) {
+                            if (detail::last_arrival(&wh_sink.wave_sync->wob_wave_done[wave], wave_ctas)) {
                                 __threadfence_system();
                                 ds41::comm::ds41_st_rel_sys_u64(
                                     &wh_sink.ring_ctrl->slots[wh_sink.ring_ds->active_slot_idx].gpu_wave_ready_seq[wave].seq,
@@ -4358,7 +4360,7 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
                             }
                         }
                     } else {
-                        if (detail::last_arrival(&wh_sink.wave_sync->shared_wave_ctas[wave], expected_wave_ctas)) {
+                        if (detail::last_arrival(&wh_sink.wave_sync->shared_wave_ctas[wave], wave_ctas)) {
                             const uint32_t next_ep = wh_sink.wave_sync->shared_wave_ready[wave] + 1u;
                             #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
                             asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(&wh_sink.wave_sync->shared_wave_ready[wave]), "r"(next_ep) : "memory");
@@ -4692,9 +4694,7 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
                 __syncthreads();
                 if (tid == 0) {
                     const int wave = n_cta / ds41::wormhole::kWormholeWaveCols;
-                    const uint32_t expected_wave_ctas =
-                        (static_cast<uint32_t>(gridDim.x) >> 2) * static_cast<uint32_t>(gridDim.y);
-                    if (detail::last_arrival(&wh_sink.wave_sync->wob_wave_done[wave], expected_wave_ctas)) {
+                    if (detail::last_arrival(&wh_sink.wave_sync->wob_wave_done[wave], wave_ctas)) {
                         __threadfence_system();
                         ds41::comm::ds41_st_rel_sys_u64(
                             &wh_sink.ring_ctrl->slots[wh_sink.ring_ds->active_slot_idx].gpu_wave_ready_seq[wave].seq,
@@ -4721,9 +4721,7 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
         __syncthreads();
         if (tid == 0) {
             const int wave = n_cta / ds41::wormhole::kWormholeWaveCols;
-            const uint32_t expected_wave_ctas =
-                (static_cast<uint32_t>(gridDim.x) >> 2) * static_cast<uint32_t>(gridDim.y);
-            if (detail::last_arrival(&wh_sink.wave_sync->shared_wave_ctas[wave], expected_wave_ctas)) {
+            if (detail::last_arrival(&wh_sink.wave_sync->shared_wave_ctas[wave], wave_ctas)) {
                 const uint32_t next_ep = wh_sink.wave_sync->shared_wave_ready[wave] + 1u;
                 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
                 asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(&wh_sink.wave_sync->shared_wave_ready[wave]), "r"(next_ep) : "memory");
@@ -5901,6 +5899,13 @@ inline cudaError_t launch_wo_b_p12(
         }
     } else if (M <= 32) {
         rt_linear_mxfp8_tc_decode_p12_kernel<false, 2, 2, 16, 2, 0, 512, false><<<dim3(H / 16, 1, 1), 128, 0, stream>>>(
+            mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
+    } else if (M > 128 && wh_sink.wave_sync != nullptr) {
+        // Three row tiles: with columns first, wave 0 would complete only after two full passes
+        // over the 10 MiB weight. Rows first releases the waves in order. Same bits.
+        rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 8, 2, 0, 512, false, 64, DenseLoad::P12, true><<<
+            dim3((M + 63) / 64, H / 16, 1), 256, 0, stream>>>(
             mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
     } else {
