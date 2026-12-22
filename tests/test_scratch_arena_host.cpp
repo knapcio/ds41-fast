@@ -1,4 +1,5 @@
 #include "ds41_config.h"
+#include "ds41_engram_dedup.hpp"
 #include "ds41_longctx_decode.hpp"
 #include "ds41_scratch_arena.hpp"
 
@@ -266,9 +267,44 @@ static void test_fail_closed_guards() {
     assert(e.failed);
 }
 
+static sa::ScratchArena measure_arena(const sa::RuntimeScratchDims& d) {
+    sa::ScratchArena arena{};
+    sa::RuntimeScratchPtrs<Bf16Stub, ds41::longctx::PackedIndexQuery> p{};
+    auto never_alloc = [](auto**, size_t, const char*) -> bool { std::abort(); return false; };
+    assert(sa::bind_runtime_scratch_arena(arena, d, p, never_alloc));
+    return arena;
+}
+
+static void test_engram_block_capacity() {
+    // d_engram_kv_ (arena) and the Engram rows and dedup buffers (outside) are sized from two constants.
+    static_assert(sa::kEngramChunkCap == static_cast<size_t>(ds41::engram_dedup_p24d::kMaxEngramDedupChunk));
+    static_assert(sa::kEngramChunkCap == 2304u);
+    static_assert(sa::kEngramKvOutDim == 25600u);
+    for (const size_t M : {size_t(64), size_t(2048), size_t(2304), size_t(4096), size_t(16384)}) {
+        const sa::RuntimeScratchDims d = make_dims(M);
+        assert(d.eng_chunk == std::min(d.max_m, sa::kEngramChunkCap));
+        assert(d.eng_chunk >= std::min(M, sa::kEngramChunkCap)); // the block cap of run_engram_layer
+    }
+    // Raising the cap from 2,048 rows adds 12.5 MiB to d_engram_kv_. With the arena that is free: the
+    // buffer is alone in its phase, and the attention and MoE phases are larger.
+    const size_t kv_added = (sa::kEngramChunkCap - 2048u) * sa::kEngramKvOutDim * sizeof(Bf16Stub);
+    assert(kv_added == 13107200u);
+    for (const size_t slots : {size_t(16), size_t(64)}) {
+        for (const size_t M : {size_t(4096), size_t(8192), size_t(12288), size_t(16384)}) {
+            const sa::RuntimeScratchDims now = make_dims(M, slots);
+            sa::RuntimeScratchDims before = now;
+            before.eng_chunk = 2048u;
+            const sa::ScratchArena a = measure_arena(now), b = measure_arena(before);
+            assert(a.peak == b.peak);
+            assert(a.separate == b.separate + kv_added);
+        }
+    }
+}
+
 int main() {
     assert(make_dims(192u, 1u).moe_pair_out_rows >= 192u * ds41::kTopK);
     test_env_and_digest();
+    test_engram_block_capacity();
     test_cqsp64_cross_layer_topk_regression();
     test_fail_closed_guards();
 

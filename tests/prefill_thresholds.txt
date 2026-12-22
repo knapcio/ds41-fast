@@ -207,7 +207,7 @@
 1 ds41_csa2_prefill_prune.cuh: kPrefillIndexerQ8MinM = 384
 1 ds41_csa2_prefill_prune.cuh: kSeedMaxPages = 16
 1 ds41_csa2_prefill_prune.cuh: rows >= kPrefillIndexerQ8MinM
-1 ds41_engram_dedup.hpp: kMaxEngramDedupChunk = 2048
+1 ds41_engram_dedup.hpp: kMaxEngramDedupChunk = 2304
 1 ds41_engram_dedup.hpp: proj_m <= 16
 1 ds41_engram_dedup.hpp: proj_m > 1024
 1 ds41_engram_dedup.hpp: proj_m > kMaxEngramDedupChunk

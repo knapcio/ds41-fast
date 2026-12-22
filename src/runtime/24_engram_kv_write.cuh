@@ -56,11 +56,12 @@ bool Ds41Tp4Runtime::run_engram_layer(
         return check_cuda(cudaGetLastError(), "run_engram_layer_prestaged", err_out);
     }
 
-    // Match the allocated rows, KV and dedup scratch even for a short odd-M tail.
-    const int chunk_max = std::min(cfg_.max_batch_tokens, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
+    // Rows, KV and dedup scratch hold block_cap rows.
+    const int block_cap = std::min(cfg_.max_batch_tokens, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
+    const bool rank_aligned = sp_active && env_engram_sp_grid();
 
-    for (int m0 = 0; m0 < M; m0 += chunk_max) {
-        const int mc = std::min(chunk_max, M - m0);
+    for (int m0 = 0, mc = 0; m0 < M; m0 += mc) {
+        mc = engram_block_rows(m0, M, block_cap, rank_aligned);
         // Always call fetch_rows in full-batch lockstep so TP4 prefetch + RoCE gather stay synchronized!
         // Pass 6A P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
         const EngramFetchStatus est = engram_.fetch_rows(

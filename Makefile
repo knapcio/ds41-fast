@@ -390,6 +390,7 @@ $(BUILD)/test_pdl_moe_redasync_host: tests/test_pdl_moe_redasync_host.cpp includ
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_p30b_rescue_zerounpack_host: tests/test_p30b_rescue_zerounpack_host.cpp \
+    include/ds41_decode_graph.hpp \
     include/ds41_ytree_cont.hpp include/ds41_oco_sam_hfd.hpp \
     include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_cdfp16_plan.hpp \
     include/ds41_prefill_pingpong.hpp include/ds41_prefill_mhc_direct_ag.cuh \
@@ -651,7 +652,7 @@ test-host: $(BUILD)/test_c1_opt_tree_host
 $(BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_config.h include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_longctx_decode.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_longctx_decode.hpp include/ds41_config.h include/ds41_engram_dedup.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 MULTISLOT_SYNC_HOST_HDRS := include/ds41_multislot_sync.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_dspark_fast_body.cuh include/ds41_decode_graph.hpp include/ds41_kv_layout.hpp include/ds41_config.h include/ds41_pack.h include/ds41_cuda_primitives.cuh include/ds41_gumbel_top8_switch.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp include/ds41_c1_dinkelbach.hpp include/ds41_c1_decode.hpp include/ds41_top16_bayes_weights.hpp include/ds41_ytree_cont.hpp include/ds41_joint_survival.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_dspark_b2_adapter.hpp include/ds41_dspark_packed_head.hpp
@@ -923,8 +924,11 @@ $(ASAN_BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp i
 $(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_config.h include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_sparknet_config_host.cpp -o $@
 
-$(ASAN_BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_longctx_decode.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_longctx_decode.hpp include/ds41_config.h include/ds41_engram_dedup.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_scratch_arena_host.cpp -o $@
+
+$(ASAN_BUILD)/test_engram_sp_dedup_host: tests/test_engram_sp_dedup_host.cpp include/ds41_decode_graph.hpp include/ds41_engram_dedup.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_engram_sp_dedup_host.cpp -o $@
 
 $(ASAN_BUILD)/test_multislot_sync_a1_a3_host: tests/test_multislot_sync_a1_a3_host.cpp $(MULTISLOT_SYNC_HOST_HDRS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_multislot_sync_a1_a3_host.cpp -o $@
@@ -1064,6 +1068,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_shipped_defaults_host \
 	$(ASAN_BUILD)/test_sparknet_config_host \
 	$(ASAN_BUILD)/test_scratch_arena_host \
+	$(ASAN_BUILD)/test_engram_sp_dedup_host \
 	$(ASAN_BUILD)/test_multislot_sync_a1_a3_host \
 	$(ASAN_BUILD)/test_gpu_direct_ring_host \
 	$(ASAN_BUILD)/test_p17d_direct_mr_lpt_host \
@@ -1417,6 +1422,15 @@ test-prefill-multislot-binv-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 .PHONY: test-micro-ttft-fast-gpu test-micro-ttft-fast-kernels-gpu test-micro-ttft-fast-layers-gpu
 $(BUILD)/test_micro_ttft_fast_gpu: tests/test_micro_ttft_fast_gpu.cu src/runtime/01_device_primitives.cuh src/runtime/03_device_mem_mma.cuh src/runtime/05_embed_mhc.cuh src/ds41_glp.cpp $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xptxas=--warn-on-spills tests/test_micro_ttft_fast_gpu.cu src/ds41_glp.cpp -libverbs -lcuda -ldl -o $@
+
+# The Engram projection with the real weights of layers 1 and 14: cuBLASLt, the K128 kernel and calls of up to
+# 1,024 rows give the same bytes, and how fast each is. DS41_MODEL_DIR (or DS41_PACK_DIR) holds rank{0..3}.ds41.
+.PHONY: test-engram-wkv-cublaslt-gpu
+$(BUILD)/test_engram_wkv_cublaslt_gpu: tests/test_engram_wkv_cublaslt_gpu.cu $(wildcard src/runtime/*.cuh) src/ds41_glp.cpp $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) tests/test_engram_wkv_cublaslt_gpu.cu src/ds41_glp.cpp -libverbs -lcuda -lpthread -ldl -o $@
+
+test-engram-wkv-cublaslt-gpu: $(BUILD)/test_engram_wkv_cublaslt_gpu
+	./$< $(DS41_MODEL_DIR) $(ENGRAM_WKV_ARGS)
 
 FPF_FAST_ARGS ?= fast:1,16,64,128,129,255,256,270,509,510,639,640,1024 fast:16384,16448,16718 fast:65536,65600,65870,65871
 FPF_MULTI_ARGS = multi:128,127 multi:128,128 multi:255,1 multi:129,126,2 multi:64,64,64,64 multi:270,50 multi:1,2,3,253 \
