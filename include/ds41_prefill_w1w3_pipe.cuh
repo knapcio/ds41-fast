@@ -25,7 +25,7 @@
 //   no sooner.
 //
 //   DS41_PREFILL_W1W3_PIPE_SINGLE=1 (opt-in) also runs it on one Mode 4 chunk
-//   of 12,288 to 16,384 rows. Coupled Mode 4 reserves band 0 on the comm stream
+//   of 14,336 to 16,384 rows. Coupled Mode 4 reserves band 0 on the comm stream
 //   right after W1/W3, so the caller makes the comm stream wait for the end of
 //   the pass and no high-priority kernel is ever queued behind it.
 //
@@ -63,9 +63,10 @@ inline bool env_w1w3_pipe_single() noexcept {
     return on;
 }
 
-// Silicon-verified crossover on GB10: P24D is faster or flat through 11,417 prose rows, while
-// W1W3_PIPE wins cleanly from 12,288 rows upward (+8.7..+12.5 ms at 15,463..16,384). Same bits.
-inline constexpr int kPipeSingleMinRows = 12288;
+// Silicon-verified crossover on GB10 across BOTH CUDA 13.5 and CUDA 13.0:
+// P24D is faster on prose through 12,288 rows under CUDA 13.5, while W1W3_PIPE
+// wins cleanly on both code and prose from 14,336 rows upward (15,463 and 16,384).
+inline constexpr int kPipeSingleMinRows = 14336;
 
 // One chunk: scanned = the packed A/B scan has already written the P43A queue.
 inline constexpr bool use_w1w3_pipe_single(bool enabled, int m, bool scanned, bool p43a, bool sized, bool ready,

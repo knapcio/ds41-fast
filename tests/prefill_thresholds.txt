@@ -295,7 +295,7 @@
 1 ds41_prefill_tma.cuh: M >= 1024
 2 ds41_prefill_tma.cuh: M >= 2048
 5 ds41_prefill_tma.cuh: M >= 512
-1 ds41_prefill_w1w3_pipe.cuh: kPipeSingleMinRows = 12288
+1 ds41_prefill_w1w3_pipe.cuh: kPipeSingleMinRows = 14336
 1 ds41_prefill_w1w3_pipe.cuh: m >= kPipeSingleMinRows
 1 ds41_prefill_w1w3_tiled.cuh: M > 128
 1 ds41_prefill_w1w3_tiled.cuh: M >= kW1W3P24dWsMinMAuto

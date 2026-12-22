@@ -1129,7 +1129,7 @@ $(BUILD)/bench_prefill_w1w3_fa_gpu: tests/bench_prefill_w1w3_fa_gpu.cu tests/w2_
 bench-prefill-w1w3-fa-gpu: $(BUILD)/bench_prefill_w1w3_fa_gpu
 	./$<
 
-# The same kernel on one Mode 4 chunk of 12,288 to 16,384 rows (DS41_PREFILL_W1W3_PIPE_SINGLE). Same exit codes.
+# The same kernel on one Mode 4 chunk of 14,336 to 16,384 rows (DS41_PREFILL_W1W3_PIPE_SINGLE). Same exit codes.
 .PHONY: test-w1w3-pipe-single-gpu
 test-w1w3-pipe-single-gpu: $(BUILD)/bench_prefill_w1w3_fa_gpu
 	./$< --single
