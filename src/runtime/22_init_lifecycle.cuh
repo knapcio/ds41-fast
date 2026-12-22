@@ -1600,6 +1600,11 @@ bool Ds41Tp4Runtime::init(
             return false;
         }
     }
+    w1w3_pipe_single_ = w1w3_pipe_ready_ && ds41::prefill_w1w3_p24d::env_w1w3_pipe_single();
+    if (ds41::prefill_w1w3_p24d::env_w1w3_pipe_single()) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_W1W3_PIPE_SINGLE=1: %s\n", weights_->rank(),
+                     w1w3_pipe_single_ ? "on" : "not active, needs DS41_PREFILL_W1W3_PIPE=1 and its kernel");
+    }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_csa2_indexer_q4_tc_kernel,          cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);
     (void)cudaFuncSetAttribute(rt_moe_prefill_w1w3_a4_kernel<64>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);

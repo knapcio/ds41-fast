@@ -2625,6 +2625,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             env_flag_with_alias("DS41_PP_P24D_SCAN", nullptr, true);
         const bool p43a = unified_p24d && p24d::env_w1w3_p43a() &&
             p24d::use_p43a(M, H, I_rank_L, p24d::env_p24d_mtile_reuse(), p24d::env_w1w3_p24d_grp(), -1);
+        const bool pipe_single = p24d::use_w1w3_pipe_single(
+            w1w3_pipe_single_, M, scan_p24d, p43a, sized_p24d, w1w3_pipe_ready_,
+            lw.experts.d_w1_pipe_tmaps && lw.experts.d_w3_pipe_tmaps, p16a_work_cap_, sm_count_);
         // P24D consumes its own queues. Only split W2 can dispense with
         // the joint M128 table. B borrows the idle CED dense table.
         const bool split_scan = ds41::p41h::split_scan(
@@ -2707,7 +2710,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         };
 
         // P24D and its TMA fallback both accept split, strided input.
-        auto launch_unified_tma_w1w3 = [&](int max_tiles, int a4_mt) {
+        // Called after stream_ has waited for mbB.ev_comm, the last entry of comm_stream_ so far.
+        auto launch_unified_tma_w1w3 = [&](int max_tiles, int a4_mt) -> bool {
             const uint8_t* x_fp8 = unified_x;
             const uint8_t* x_sc = unified_sc;
             const uint8_t* x_b = use_zero_unpack_L ? mbB.moe_ag_buf : nullptr;
@@ -2720,8 +2724,24 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     g.p24d_scan_layers += scan_p24d;
                     g.p24d_sized_layers += sized_p24d;
                     g.split_scan_layers += split_scan;
-                    g.p24d_ws_layers += p24d::should_use_ws_variant(M, p24d::env_w1w3_p24d_ws_mode());
+                    g.p24d_ws_layers += !pipe_single && p24d::should_use_ws_variant(M, p24d::env_w1w3_p24d_ws_mode());
+                    g.w1w3_pipe_layers += pipe_single;
                     g.p24d_stack_layers += lw.experts.w1w3_stack_valid && (I_rank_L % 96 == 0);
+                }
+                if (pipe_single) {
+                    // The kernel holds all SMs until its queue is empty. Every AllGather has finished, and
+                    // later work on comm_stream_ (Mode 1 and coupled Mode 4 reserve TX band 0 there at once)
+                    // waits for the end of the pass: no high-priority kernel may get stuck behind it.
+                    return check_cuda(p24d::launch_prefill_moe_w1w3_pipe(
+                               p24d::single_chunk_split(mbA.moe_ag_buf, mbB.moe_ag_buf, Ma, M, kPpMoeAgRowBytes),
+                               d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                               d_p16a_work_items_, d_p16a_num_work_, p16a_work_cap_,
+                               lw.experts.d_w1_ptrs, lw.experts.d_w3_ptrs,
+                               lw.experts.d_s1_ptrs, lw.experts.d_s1_offs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                               lw.experts.d_w1_pipe_tmaps, lw.experts.d_w3_pipe_tmaps,
+                               d_moe_act_fp8_, d_moe_act_sc_, sm_count_, stream_), "pp W1/W3 pipe", err_out) &&
+                           check_cuda(cudaEventRecord(mbB.ev_ready, stream_), "pp W1/W3 pipe done", err_out) &&
+                           check_cuda(cudaStreamWaitEvent(comm_stream_, mbB.ev_ready, 0), "pp comm wait W1/W3 pipe", err_out);
                 }
                 ds41::prefill_w1w3_p24d::launch_prefill_moe_w1w3_p24d(
                     x_fp8, x_sc, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
@@ -2740,6 +2760,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     lw.experts.w1_stack_tmap, lw.experts.w3_stack_tmap, lw.experts.w1w3_stack_valid,
                     d_moe_act_fp8_, d_moe_act_sc_, H, I_rank_L, stream_, x_b, split_m, stride);
             }
+            return true;
         };
 
         if (use_enc_cqsp64_L) {
@@ -3113,7 +3134,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             {
             ds41::pp_prof::ScopeGuard sg_w13(pp_prof, L, ds41::pp_prof::Stage::kW1W3, stream_);
             if (h16_use_tma_w1w3) {
-                launch_unified_tma_w1w3(max_tiles, a4_mt);
+                if (!launch_unified_tma_w1w3(max_tiles, a4_mt)) return false;
             } else if (h16_use_p16a) {
                 if (pp_prof.active()) pp_prof.gates().p16a_w1w3_used = true;
                 const int n_tiles = I_rank / 96;
@@ -4037,7 +4058,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                              ((H & 127) == 0) && ((I_rank % 96) == 0) &&
                                              (d_p16a_work_items_ != nullptr) && (d_p16a_num_work_ != nullptr);
                     if (use_tma_w1w3_m1) {
-                        launch_unified_tma_w1w3(max_tiles, a4_mt);
+                        if (!launch_unified_tma_w1w3(max_tiles, a4_mt)) return false;
                     } else if (use_p16a_m1) {
                         if (pp_prof.active()) pp_prof.gates().p16a_w1w3_used = true;
                         const int n_tiles = I_rank / 96;

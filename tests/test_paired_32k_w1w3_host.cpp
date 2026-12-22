@@ -333,6 +333,107 @@ void test_w1w3_pipe_gate() {
     std::printf("[PASS] test_w1w3_pipe_gate\n");
 }
 
+// Eligible single-chunk sizes (M >= kPipeSingleMinRows = 14,336) and odd tails.
+constexpr int kSingleRows[] = {14336, 14337, 15463, 16383, 16384};
+
+void test_w1w3_pipe_single_gate() {
+    using namespace ds41::prefill_w1w3_p24d;
+    // Off by default. Only "1" turns it on.
+    assert(parse_w1w3_pipe_single("1"));
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "1x", "true"}) assert(!parse_w1w3_pipe_single(v));
+    // The switch of the paired path keeps its meaning.
+    assert(!parse_w1w3_pipe("2"));
+
+    constexpr int kCap = 4096 * 6;
+    for (int m : kSingleRows) {
+        assert(use_p43a(m, 5120, 576, false, 1, -1));
+        // Unsized queues only: sized ones end far below the smallest chunk.
+        assert(!ds41::p41h::encoder_sized(m, true, -1, ds41::p41h::sized_max_m(nullptr)));
+        assert(use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
+        assert(!use_w1w3_pipe_single(false, m, true, true, false, true, true, kCap, 48)); // not requested
+        assert(!use_w1w3_pipe_single(true, m, false, true, false, true, true, kCap, 48)); // no ready queue
+        assert(!use_w1w3_pipe_single(true, m, true, false, false, true, true, kCap, 48)); // not the P43A queue
+        assert(!use_w1w3_pipe_single(true, m, true, true, true, true, true, kCap, 48));   // sized tail queues
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, false, true, kCap, 48)); // kernel not configured
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, true, false, kCap, 48)); // no K64 maps
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 0));
+        // The ticket needs a slot past the longest queue.
+        const int longest = compute_max_work_items(m, 576);
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, longest, 48));
+        assert(use_w1w3_pipe_single(true, m, true, true, false, true, true, longest + 1, 48));
+    }
+    assert(compute_max_work_items(16384, 576) == 4224);
+    for (int m : {128, 4096, 7168, 8192, 12288, 14335}) assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
+
+    // Every eligible single-chunk size runs under Mode 4 (Hybrid16kW1W3).
+    ds41::pingpong::PingPongConfig cfg;
+    cfg.worst_rank_free_mib = 65536;
+    for (int m : {14336, 15463, 16384}) {
+        cfg.total_tokens = m;
+        const auto mode = ds41::pingpong::select_pingpong_mode(cfg).selected_mode;
+        assert(mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3);
+    }
+    std::printf("[PASS] test_w1w3_pipe_single_gate\n");
+}
+
+// One chunk through AgSplit4: every row resolves to the address that P24D reads, once, inside its half.
+void test_single_chunk_split() {
+    using ds41::prefill_w1w3_p24d::single_chunk_split;
+    constexpr int kStride = 5376;
+    const auto* a = reinterpret_cast<const uint8_t*>(uintptr_t{1} << 32);
+    const auto* b = reinterpret_cast<const uint8_t*>(uintptr_t{1} << 36);
+    for (int m : kSingleRows) {
+        const auto sym = ds41::pingpong::compute_microbatch_split(m), asym = ds41::pingpong::compute_h16_asymmetric_split(m);
+        assert(sym.valid && asym.valid);
+        for (int ma : {sym.a_tokens, asym.a_tokens, 128, m - 128}) {
+            const AgSplit4 s = single_chunk_split(a, b, ma, m, kStride);
+            assert(s.stride == kStride && s.off[0] == ma && s.off[1] == m && s.off[2] == m);
+            for (int r = 0; r < m; ++r) {
+                const uint8_t* p = s.resolve(r);
+                assert(p == ds41::prefill_moe_tma::split_ag_row(a, b, r, ma, kStride));
+                assert(p == (r < ma ? a + size_t(r) * kStride : b + size_t(r - ma) * kStride)); // so each row once
+            }
+            assert(s.resolve(ma - 1) + kStride == a + size_t(ma) * kStride);
+            assert(s.resolve(m - 1) + kStride == b + size_t(m - ma) * kStride);
+        }
+    }
+    std::printf("[PASS] test_single_chunk_split\n");
+}
+
+// The kernel holds all SMs, so nothing of comm_stream_ may run beside it. Before the pass, stream_
+// waits for the last AllGather. After the launch, comm_stream_ waits for the pass, ahead of the TX
+// reservation that Mode 1 and the coupled Mode 4 paths queue next.
+void test_w1w3_pipe_single_comm_fence() {
+    std::ifstream in("src/runtime/28_prefill_pingpong.cuh");
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto need = [&](const std::string& what, size_t from, size_t to) {
+        const size_t at = src.find(what, from);
+        if (at == std::string::npos || at >= to) {
+            std::fprintf(stderr, "FAIL: 28_prefill_pingpong.cuh: '%s' is missing or out of order\n", what.c_str());
+            std::exit(1);
+        }
+        return at;
+    };
+    const std::string launch = "p24d::launch_prefill_moe_w1w3_pipe(", call = "launch_unified_tma_w1w3(max_tiles, a4_mt)";
+    const size_t at = need(launch, 0, src.size());
+    assert(src.find(launch, at + 1) == std::string::npos); // the only launch in this file
+    const size_t end = need("launch_prefill_moe_w1w3_p24d(", at, src.size());
+    const size_t rec = need("cudaEventRecord(mbB.ev_ready, stream_)", at, end);
+    need("cudaStreamWaitEvent(comm_stream_, mbB.ev_ready, 0)", rec, end);
+    int calls = 0;
+    for (size_t c = src.find(call); c != std::string::npos; c = src.find(call, c + 1), ++calls) {
+        // Nothing enters comm_stream_ between the wait for AllGather B and the launch.
+        const size_t wait = src.rfind("cudaStreamWaitEvent(stream_, mbB.ev_comm, 0)", c);
+        assert(wait != std::string::npos && wait > end);
+        const size_t comm = src.find("comm_stream_", wait);
+        assert(comm == std::string::npos || comm > c);
+        need("w2_direct_mr_reserve_tx(", c, src.size());
+        assert(src.compare(c - 5, 5, "if (!") == 0); // a failed launch or fence ends the prefill
+    }
+    assert(calls == 2);
+    std::printf("[PASS] test_w1w3_pipe_single_comm_fence\n");
+}
+
 // All warps of a warpgroup must execute the same setmaxnreg instruction. The
 // scout and the loaders are one warpgroup, so there is one release, ahead of
 // the branch that separates them.
@@ -826,6 +927,9 @@ int main() {
     test_scratch_budget_and_ram_floor();
     test_ag_split4_resolution();
     test_w1w3_pipe_gate();
+    test_w1w3_pipe_single_gate();
+    test_single_chunk_split();
+    test_w1w3_pipe_single_comm_fence();
     test_w1w3_pipe_setmaxnreg();
     test_engram_4way_bijection_and_validation();
     test_csr4_and_worklists();

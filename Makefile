@@ -1136,12 +1136,17 @@ $(BUILD)/test_p37b_prefill_17k_gpu: tests/test_p37b_prefill_17k_gpu.cu tests/pre
 
 # W1/W3 pipe kernel against P24D (every byte, then 20 layers of captured routings at 32K) and
 # the production FlashAttention stage. Exit code 0 = exact and faster, 1 = a byte differs, 3 = too slow.
-$(BUILD)/bench_prefill_w1w3_fa_gpu: tests/bench_prefill_w1w3_fa_gpu.cu tests/w2_gpu_fixture.cuh include/ds41_prefill_w1w3_pipe.cuh include/ds41_prefill_paired_32k.hpp $(P37B_HEADERS) include/ds41_cuda_primitives.cuh | $(BUILD)
+$(BUILD)/bench_prefill_w1w3_fa_gpu: tests/bench_prefill_w1w3_fa_gpu.cu tests/w2_gpu_fixture.cuh include/ds41_prefill_w1w3_pipe.cuh include/ds41_prefill_paired_32k.hpp include/ds41_prefill_pingpong.hpp $(P37B_HEADERS) include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -lcuda -o $@
 
 .PHONY: bench-prefill-w1w3-fa-gpu
 bench-prefill-w1w3-fa-gpu: $(BUILD)/bench_prefill_w1w3_fa_gpu
 	./$<
+
+# The same kernel on one Mode 4 chunk of 14,336 to 16,384 rows (DS41_PREFILL_W1W3_PIPE_SINGLE). Same exit codes.
+.PHONY: test-w1w3-pipe-single-gpu
+test-w1w3-pipe-single-gpu: $(BUILD)/bench_prefill_w1w3_fa_gpu
+	./$< --single
 
 $(BUILD)/test_w4_swa_boundary_gpu: tests/test_w4_swa_boundary_gpu.cu include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_cqsp64_enc.cuh include/ds41_cuda_primitives.cuh include/ds41_csa2_longctx.cuh include/ds41_config.h include/ds41_pack.h | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@

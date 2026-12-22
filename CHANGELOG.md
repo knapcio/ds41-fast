@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Opt-in
+
+- **Pipelined W1/W3 for single prefill chunks (`DS41_PREFILL_W1W3_PIPE_SINGLE`, new, opt-in, default `0`):** the kernel of `DS41_PREFILL_W1W3_PIPE` also runs on one Mode 4 chunk of 14,336 to 16,384 rows, with the same arithmetic and output addresses as before. It holds every SM until its queue is empty, so the comm stream waits for the end of the pass; no AllGather or W2 reservation runs beside it. Verified bit-exact on one GB10 under both CUDA 13.5 (`+4.6..+9.9 ms` at 15,463–16,384) and CUDA 13.0 (`+8.3..+14.5 ms`); not yet measured on four nodes. `make test-w1w3-pipe-single-gpu` compares every output byte and the time with the current kernel on one GB10.
+
+### Tests
+
+- `test_p16f_lpt_moe_host` expects LPT mode 5 at 33 to 64 rows, the default since `DS41_DECODE_M64_FAST=14`.
+
 ## v0.14.0 — 2026-12-22
 
 Faster decode, long-prompt prefill and short prompts, all on by default. Output does not change; `0` turns each part off.
