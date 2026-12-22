@@ -361,15 +361,18 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 engine->cluster.abort_after_vision_fault();
                 return DS41_ERR_INTERNAL;
             }
+            const ds41::vision_tp::WireVisionEncodeHeader ehdr = engine->cluster.last_worker_vis_encode_hdr();
             struct WorkerVisEncGuard {
                 ds41_engine_t* eng = nullptr;
+                const ds41::vision_tp::WireVisionEncodeHeader& hdr;
                 bool active = true;
                 ~WorkerVisEncGuard() noexcept {
-                    if (active && eng) eng->cluster.abort_after_vision_fault();
+                    if (!active || !eng) return;
+                    (void)eng->cluster.send_vision_encode_ack(hdr, /*ok=*/false);
+                    eng->cluster.abort_after_vision_fault();
                 }
-            } vis_enc_guard{engine, true};
+            } vis_enc_guard{engine, ehdr, true};
 
-            const ds41::vision_tp::WireVisionEncodeHeader ehdr = engine->cluster.last_worker_vis_encode_hdr();
             const ds41::vision::VisionGrid1214 grid{ehdr.n_vit_h, ehdr.n_vit_w};
             std::string enc_err;
             __nv_bfloat16* d_patches = engine->vision_encoder.ensure_bf16_patch_stage(grid, &enc_err);
@@ -419,6 +422,11 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             // A timed-out GPU ring wait only sets the ring fault; the stream still completes.
             if (!engine->cluster.probe_ring_pending_nonpoisoning()) {
                 std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode ring fault during encode\n",
+                             engine->cfg.rank);
+                return DS41_ERR_INTERNAL;
+            }
+            if (!engine->cluster.send_vision_encode_ack(ehdr, /*ok=*/true)) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionEncode acknowledgment not sent\n",
                              engine->cfg.rank);
                 return DS41_ERR_INTERNAL;
             }

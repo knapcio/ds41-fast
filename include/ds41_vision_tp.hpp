@@ -133,6 +133,24 @@ inline constexpr bool make_vision_tp_geometry(
     return true;
 }
 
+// Geometry for the TP encoder entry points, which accept TP4 weights only. Full TP1 weights are valid for
+// VisionWeights1214, but the TP scratch layout is sized for quarter-width activations: at 6x6 a TP1 SwiGLU
+// would write 36 * 2816 values into an h_buf of 36 * 1024.
+inline bool make_vision_tp4_encode_geometry(
+    uint32_t tp_rank,
+    uint32_t tp_size,
+    VisionTpGeometry& out,
+    std::string* err_out = nullptr
+) {
+    if (tp_size == kVisionTpWorldSize && make_vision_tp_geometry(tp_rank, tp_size, out)) return true;
+    out = VisionTpGeometry{};
+    if (err_out) {
+        *err_out = "TP vision encoder needs TP4 weights (tp_rank=" + std::to_string(tp_rank) +
+                   " tp_size=" + std::to_string(tp_size) + ")";
+    }
+    return false;
+}
+
 inline constexpr size_t align256_sz(size_t v) noexcept {
     return (v + 255u) & ~size_t(255u);
 }
@@ -249,9 +267,88 @@ inline bool validate_wire_vision_encode_header(
     return true;
 }
 
+// 24-byte POD completion report, worker -> rank 0 over the TCP ctrl socket, once per CMD_VISION_ENCODE.
+// `ok == 1` means that the worker's stream has synchronized and its ring shows no fault. A worker can fail
+// after its last AllReduce contribution, when rank 0 already has everything it needs to finish, so rank 0
+// publishes no image before it holds this from every worker.
+inline constexpr uint32_t kVisionTpAckMagic = 0x56544131u; // "VTA1"
+struct WireVisionEncodeAck {
+    uint32_t magic      = kVisionTpAckMagic;
+    uint32_t rank       = 0u;
+    uint32_t encode_seq = 0u;
+    uint32_t n_vit_h    = 0u;
+    uint32_t n_vit_w    = 0u;
+    uint32_t ok         = 0u;
+};
+static_assert(sizeof(WireVisionEncodeAck) == 24u, "WireVisionEncodeAck must be 24 bytes");
+static_assert(std::is_trivially_copyable<WireVisionEncodeAck>::value,
+              "WireVisionEncodeAck must be trivially copyable");
+
+inline WireVisionEncodeAck make_wire_vision_encode_ack(
+    const WireVisionEncodeHeader& h,
+    uint32_t rank,
+    bool ok
+) noexcept {
+    WireVisionEncodeAck a{};
+    a.rank       = rank;
+    a.encode_seq = h.encode_seq;
+    a.n_vit_h    = h.n_vit_h;
+    a.n_vit_w    = h.n_vit_w;
+    a.ok         = ok ? 1u : 0u;
+    return a;
+}
+
+inline bool validate_wire_vision_encode_ack(
+    const WireVisionEncodeAck& a,
+    uint32_t expected_rank,
+    uint32_t encode_seq,
+    uint32_t n_vit_h,
+    uint32_t n_vit_w,
+    std::string* err_out = nullptr
+) {
+    const char* why = nullptr;
+    if (a.magic != kVisionTpAckMagic)                        why = "bad acknowledgment magic";
+    else if (a.rank != expected_rank)                        why = "acknowledgment from another rank";
+    else if (encode_seq == 0u || a.encode_seq != encode_seq) why = "acknowledgment for another encode_seq";
+    else if (a.n_vit_h != n_vit_h || a.n_vit_w != n_vit_w)   why = "acknowledgment for another grid";
+    else if (a.ok != 1u)                                     why = "worker reported a failed encode";
+    if (!why) return true;
+    if (err_out) *err_out = "rank " + std::to_string(expected_rank) + ": " + why;
+    return false;
+}
+
+// Rank 0: true only when all three workers acknowledged this image. `recv_ack(rank, ack)` receives one report
+// and returns false on timeout or disconnect. Stops at the first failure; the caller must abort the mesh then,
+// because later reports may still be on the wire.
+template <typename RecvAckFn>
+bool collect_vision_encode_acks(
+    uint32_t world_size,
+    uint32_t encode_seq,
+    uint32_t n_vit_h,
+    uint32_t n_vit_w,
+    RecvAckFn&& recv_ack,
+    std::string* err_out = nullptr
+) {
+    if (world_size != kVisionTpWorldSize) {
+        if (err_out) *err_out = "world_size=" + std::to_string(world_size) + " is not TP4";
+        return false;
+    }
+    for (uint32_t r = 1u; r < world_size; ++r) {
+        WireVisionEncodeAck ack{};
+        if (!recv_ack(r, ack)) {
+            if (err_out) *err_out = "rank " + std::to_string(r) + ": no acknowledgment (timeout or disconnect)";
+            return false;
+        }
+        if (!validate_wire_vision_encode_ack(ack, r, encode_seq, n_vit_h, n_vit_w, err_out)) return false;
+    }
+    return true;
+}
+
 // Startup agreement digest fold for TP4 vision.
 // Leaving DS41_VISION_TP=0 on a replicated pack returns `binary_digest_u64`
 // completely unchanged so existing deployments stay bit-compatible.
+// The tag digit is the revision of the TP encode exchange (2: workers send WireVisionEncodeAck), so builds
+// that disagree about it cannot run TP vision together.
 inline uint64_t fold_vision_tp_startup_agreement(
     uint64_t binary_digest_u64,
     bool vision_tp_active,
@@ -260,7 +357,7 @@ inline uint64_t fold_vision_tp_startup_agreement(
 ) noexcept {
     if (!vision_tp_active && !pack_sharded) return binary_digest_u64;
     const uint8_t tag[7] = {
-        'V', 'T', 'P', '1',
+        'V', 'T', 'P', '2',
         static_cast<uint8_t>(vision_tp_active ? 1u : 0u),
         tp_size,
         static_cast<uint8_t>(pack_sharded ? 1u : 0u),

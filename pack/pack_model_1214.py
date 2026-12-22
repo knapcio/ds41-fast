@@ -328,11 +328,12 @@ def _stream_pack_ranks(
     world_size: int,
     replicate_shared: bool = False,
     shard_embed: bool = False,
-    shard_vision: bool = False,
     only_layers: Optional[Set[int]] = None,
     use_scale_hybrid: bool = True,
     dry_run: bool = False,
     verbose: bool = True,
+    *,
+    shard_vision: bool = False,
 ) -> Dict[str, object]:
     t0 = time.perf_counter()
     idx_path = os.path.join(model_dir, "model.safetensors.index.json")
@@ -519,9 +520,10 @@ def pack_model(
     only_layers: Optional[Set[int]] = None,
     dry_run: bool = False,
     shard_embed: bool = False,
-    shard_vision: bool = False,
     use_scale_hybrid: bool = True,
     verbose: bool = True,
+    *,
+    shard_vision: bool = False,
 ) -> Dict[str, object]:
     """Pack a single rank's .ds41 file in constant RAM via StreamingPackWriter."""
     return _stream_pack_ranks(
@@ -547,9 +549,10 @@ def pack_all_ranks(
     only_layers: Optional[Set[int]] = None,
     dry_run: bool = False,
     shard_embed: bool = False,
-    shard_vision: bool = False,
     use_scale_hybrid: bool = True,
     verbose: bool = True,
+    *,
+    shard_vision: bool = False,
 ) -> Dict[str, object]:
     """Pack rank0.ds41 .. rank{world_size-1}.ds41 + pack_manifest.json in ONE sequential pass."""
     ranks = list(range(world_size))

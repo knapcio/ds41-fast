@@ -59,17 +59,20 @@ scripts/cluster_4x_start.sh --config cluster.conf --vision-pack ~/models/ds41-pa
 
 ### Tensor-Parallel Vision (`DS41_VISION_TP=1` and `--shard-vision`)
 
-By default, Vision runs on rank 0 (`DS41_VISION_TP=0`, `211.30 MiB` workspace on rank 0). To shard the 32-layer ViT and 3×3 aligner across all four TP4 ranks (inspired by `spark-ds41f`'s TP vision sharding):
+By default, Vision runs on rank 0 (`DS41_VISION_TP=0`, `211.30 MiB` workspace on rank 0). To shard the 32-layer ViT and 3×3 aligner across all four TP4 ranks (inspired by `spark-ds41f`'s TP vision sharding), add `DS41_VISION_TP=1` to the `DS41_ENV=(...)` list in `cluster.conf`:
 
 ```bash
-DS41_ENV+=(DS41_VISION_TP=1)
+DS41_ENV=(DS41_VISION_TP=1)
 ```
+
+Keep the entries that are already in the list. The launcher rejects `DS41_ENV+=(...)`.
 
 - **Zero repacking required:** On existing `v0.6.0+` replicated `rank{0..3}.ds41` packs, every rank binds its TP4 slice (`4` attention heads, `704` MLP intermediate channels, `1,280` aligner hidden channels) zero-copy directly from its loaded pack (`0.00 MiB` extra weight RAM).
 - **Optional sharded packing (`--shard-vision`):** Passing `--shard-vision` to `pack/pack_model_1214.py` shards `wqkv`, `wo`, `mlp.w1`, `mlp.w2`, `aligner.w1`, and `aligner.w2` across the four rank packs, cutting per-rank vision weights from `925.58 MiB` to `232.43 MiB` (`-693.15 MiB`/rank, `-2.71 GiB` cluster-wide). TP4 vision activates automatically when loading a `--shard-vision` pack.
 - **Smaller workspace:** Lifetime-aliased TP4 scratch + BF16 patch staging reserves `86.58 MiB` per rank (down from `211.30 MiB` on rank 0).
 - **Not bit-identical to the rank-0 encoder:** TP4 adds the same terms in another order, so image features differ by BF16 rounding, about as much as moving one input value per patch by one BF16 ULP. Against an FP64 reference both encoders have the same error. Text-only requests do not change.
 - **Exact collectives:** Row-parallel projections (`wo`, `mlp.w2`, `aligner.w2`) reduce FP32 partials through `ClusterMesh::hypercube_allreduce_f32` in canonical `((r0 + r1) + (r2 + r3))` order over Direct-MR RoCE (switched or switchless `sparknet` ring4), followed by fused residual + RMSNorm epilogues. Startup agreement folds `(vision_tp_enabled, tp_size, pack_sharded)` so mixed ranks fail closed.
+- **Worker acknowledgment:** After each image every worker reports to rank 0 that its GPU stream and ring finished without a fault. Rank 0 uses the features only when all three reports match the image; otherwise the request fails and the cluster connection is closed.
 
 ## Send an Image
 

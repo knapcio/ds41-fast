@@ -247,8 +247,41 @@ def test_shard_vision_tp4_roundtrip():
         pv.TEXT_HIDDEN = orig_th
 
 
+def test_packer_positional_calls_unchanged():
+    # Parameter order of v0.14.0. shard_vision came later and must not shift it: a sharded pack turns TP4 vision on.
+    import inspect
+
+    import pack_model_1214 as pm
+
+    v014 = {
+        pm.pack_model: ["model_dir", "out_path", "rank", "world_size", "replicate_shared", "only_layers",
+                        "dry_run", "shard_embed", "use_scale_hybrid", "verbose"],
+        pm.pack_all_ranks: ["model_dir", "out_dir", "world_size", "replicate_shared", "only_layers",
+                            "dry_run", "shard_embed", "use_scale_hybrid", "verbose"],
+        pm._stream_pack_ranks: ["model_dir", "ranks", "out_paths", "world_size", "replicate_shared", "shard_embed",
+                                "only_layers", "use_scale_hybrid", "dry_run", "verbose"],
+    }
+    for fn, expected in v014.items():
+        params = inspect.signature(fn).parameters
+        positional = [n for n, p in params.items() if p.kind is p.POSITIONAL_OR_KEYWORD]
+        assert positional == expected, f"{fn.__name__}: {positional}"
+        assert params["shard_vision"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert params["shard_vision"].default is False
+
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+            json.dump({"weight_map": {"image_start": "model-00001-of-00001.safetensors"}}, f)
+        # Every argument positional, use_scale_hybrid=True last but one, dry_run=True.
+        res = pm.pack_all_ranks(td, td, 4, False, None, True, False, True, False)
+        assert res["shard_vision"] is False
+        res = pm.pack_model(td, os.path.join(td, "r0.ds41"), 0, 4, False, None, True, False, True, False)
+        assert res["shard_vision"] is False
+        assert pm.pack_all_ranks(td, td, dry_run=True, shard_vision=True, verbose=False)["shard_vision"] is True
+
+
 if __name__ == "__main__":
     test_expected_specs_inventory()
     test_synthetic_pack_and_corrupt_detection()
     test_shard_vision_tp4_roundtrip()
+    test_packer_positional_calls_unchanged()
     print("[PASS] test_pack_vision_1214: 266-tensor inventory, co-sharded pack/verify, TP4 --shard-vision roundtrip")

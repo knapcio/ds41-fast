@@ -285,6 +285,7 @@ public:
     // TP-sharded forward over BF16 patches [L, 588] -> aligner features [N, 5120] BF16.
     // Runs column-parallel wqkv/mlp.w1/aligner.w1 and row-parallel wo/mlp.w2/aligner.w2
     // with canonical 4-rank FP32 AllReduce (`allreduce_f32`, 65 collectives per image).
+    // All `*_tp` encode functions need TP4 weights (tp_size == 4) and return false for TP1 weights.
     bool encode_image_tp(
         const __nv_bfloat16* d_patches_bf16,
         VisionGrid1214 grid,

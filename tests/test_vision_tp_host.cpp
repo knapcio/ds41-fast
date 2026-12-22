@@ -8,7 +8,9 @@
 //   2. `VisionTpGeometry` exact dimensions and lifetime-aliased workspace sizing
 //      (86.58 MiB/rank TP4 vs 211.30 MiB rank-0 TP1).
 //   3. `WireVisionEncodeHeader` fail-closed validation (magic, seq, grid, flags,
-//      exact BF16 patch_bytes).
+//      exact BF16 patch_bytes), and `WireVisionEncodeAck` collection over real
+//      sockets: rank 0 needs a matching success report from all three workers
+//      within the deadline.
 //   4. `fold_vision_tp_startup_agreement` off-invariance and 4-rank mismatch
 //      rejection across `(enabled, tp_size, pack_sharded)`.
 //   5. `detect_pack_vision_layout` on synthetic `DS41PACK` files loaded via
@@ -29,17 +31,34 @@
 #include "../vision/ds41_vision.hpp"
 #include "../vision/ds41_vision_cpu_ref.hpp"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+
 #include <cassert>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+// The engine's own socket helpers, so that the acknowledgment test runs the code that ships.
+#define DS41_ENGINE_TU 1
+namespace engine_net {
+#include "../src/engine/04_net_helpers.cuh"
+}
 
 using namespace ds41::vision;
 using namespace ds41::vision_tp;
@@ -204,6 +223,24 @@ static void test_env_and_geometry() {
     assert(!make_vision_tp_geometry(0u, 2u, gbad));
     assert(!make_vision_tp_geometry(0u, 0u, gbad));
 
+    // The TP encoder entry points take TP4 weights only. TP1 geometry is valid elsewhere, but in the TP scratch
+    // layout its SwiGLU output would run past h_buf into the buffer it reads from.
+    std::string gerr;
+    VisionTpGeometry genc{};
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        assert(make_vision_tp4_encode_geometry(r, 4u, genc, &gerr) && genc.tp_rank == r && genc.is_sharded());
+        const auto lo = compute_tp_workspace_layout(6u, 6u, genc);
+        assert(lo.h_bytes >= size_t(36u) * genc.local_mlp_inter * 2u);
+    }
+    assert(compute_tp_workspace_layout(6u, 6u, g1).h_bytes < size_t(36u) * g1.local_mlp_inter * 2u);
+    const uint32_t bad_geoms[][2] = {{0u, 1u}, {0u, 0u}, {0u, 2u}, {0u, 8u}, {4u, 4u}};
+    for (const auto& b : bad_geoms) {
+        gerr.clear();
+        assert(!make_vision_tp4_encode_geometry(b[0], b[1], genc, &gerr));
+        assert(gerr.find("tp_size=" + std::to_string(b[1])) != std::string::npos);
+    }
+    assert(!make_vision_tp4_encode_geometry(0u, 1u, genc)); // err_out is optional
+
     // Workspace budget: worst-case (3, 3063) -> L=9189, N=1021
     const auto ws4 = compute_tp_workspace_layout(3u, 3063u, g4);
     const size_t total_tp4 = ws4.total_bytes + max_patch_stage_bf16_bytes();
@@ -263,6 +300,125 @@ static void test_wire_header_validation() {
     std::printf("[PASS] test_wire_header_validation (valid TCP/RoCE + 6 fail-closed mutations)\n");
 }
 
+// Rank 0 with one connected socket per worker, as in the engine's TCP control mesh.
+struct AckMesh {
+    int rank0[4] = {-1, -1, -1, -1};
+    int worker[4] = {-1, -1, -1, -1};
+    AckMesh() {
+        for (int r = 1; r < 4; ++r) {
+            int sv[2];
+            assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+            rank0[r] = sv[0];
+            worker[r] = sv[1];
+        }
+    }
+    ~AckMesh() {
+        for (int r = 1; r < 4; ++r) {
+            ::close(rank0[r]);
+            drop_worker(r);
+        }
+    }
+    void drop_worker(int r) {
+        if (worker[r] >= 0) ::close(worker[r]);
+        worker[r] = -1;
+    }
+    void send(int r, const WireVisionEncodeAck& a) {
+        assert(engine_net::send_all_deadline(worker[r], &a, sizeof(a),
+                                             std::chrono::steady_clock::now() + std::chrono::seconds(5)));
+    }
+    bool collect(const WireVisionEncodeHeader& h, int timeout_ms, std::string* err) {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        return collect_vision_encode_acks(
+            4u, h.encode_seq, h.n_vit_h, h.n_vit_w,
+            [&](uint32_t r, WireVisionEncodeAck& a) {
+                return engine_net::recv_all_deadline(rank0[r], &a, sizeof(a), dl);
+            }, err);
+    }
+};
+
+static void test_worker_ack_collection() {
+    ::signal(SIGPIPE, SIG_IGN);
+    WireVisionEncodeHeader h{};
+    h.encode_seq = 7u;
+    h.n_vit_h = 28u;
+    h.n_vit_w = 38u;
+    h.patch_bytes = 28u * 38u * kVisionPatchDim * 2u;
+    assert(validate_wire_vision_encode_header(h));
+    constexpr int kLongMs = 60000; // failures other than a timeout must not wait for this
+    std::string err;
+
+    { // Two images in order; rank 2's first report arrives late and in two pieces.
+        AckMesh m;
+        auto h2 = h;
+        h2.encode_seq = 8u;
+        h2.n_vit_w = 39u;
+        m.send(1, make_wire_vision_encode_ack(h, 1u, true));
+        m.send(1, make_wire_vision_encode_ack(h2, 1u, true));
+        m.send(3, make_wire_vision_encode_ack(h, 3u, true));
+        std::thread late([&] {
+            const auto a = make_wire_vision_encode_ack(h, 2u, true);
+            const auto* p = reinterpret_cast<const uint8_t*>(&a);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            assert(::send(m.worker[2], p, 10u, 0) == 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            assert(::send(m.worker[2], p + 10, sizeof(a) - 10u, 0) == static_cast<ssize_t>(sizeof(a) - 10u));
+            m.send(2, make_wire_vision_encode_ack(h2, 2u, true));
+            m.send(3, make_wire_vision_encode_ack(h2, 3u, true));
+        });
+        assert(m.collect(h, kLongMs, &err));
+        assert(m.collect(h2, kLongMs, &err));
+        late.join();
+    }
+    // Every single bad report from any worker fails the image and names the rank.
+    struct Bad { const char* text; void (*mutate)(WireVisionEncodeAck&); };
+    const Bad bads[] = {
+        {"failed encode", [](WireVisionEncodeAck& a) { a.ok = 0u; }},
+        {"failed encode", [](WireVisionEncodeAck& a) { a.ok = 2u; }},
+        {"encode_seq",    [](WireVisionEncodeAck& a) { a.encode_seq -= 1u; }},
+        {"grid",          [](WireVisionEncodeAck& a) { std::swap(a.n_vit_h, a.n_vit_w); }},
+        {"another rank",  [](WireVisionEncodeAck& a) { a.rank = a.rank % 3u + 1u; }},
+        {"magic",         [](WireVisionEncodeAck& a) { a.magic = kVisionTpEncodeMagic; }},
+    };
+    for (const Bad& b : bads) {
+        for (int bad_rank = 1; bad_rank < 4; ++bad_rank) {
+            AckMesh m;
+            for (int r = 1; r < 4; ++r) {
+                auto a = make_wire_vision_encode_ack(h, static_cast<uint32_t>(r), true);
+                if (r == bad_rank) b.mutate(a);
+                m.send(r, a);
+            }
+            err.clear();
+            assert(!m.collect(h, kLongMs, &err));
+            assert(err.find(b.text) != std::string::npos);
+            assert(err.find("rank " + std::to_string(bad_rank)) != std::string::npos);
+        }
+    }
+    for (int dead = 1; dead < 4; ++dead) { // disconnect: fails at once; silence: fails at the deadline
+        for (const bool disconnect : {true, false}) {
+            AckMesh m;
+            for (int r = 1; r < 4; ++r) {
+                if (r != dead) m.send(r, make_wire_vision_encode_ack(h, static_cast<uint32_t>(r), true));
+            }
+            if (disconnect) m.drop_worker(dead);
+            const auto t0 = std::chrono::steady_clock::now();
+            err.clear();
+            assert(!m.collect(h, disconnect ? kLongMs : 60, &err));
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            assert(ms < kLongMs / 2 && (disconnect || ms >= 50));
+            assert(err.find("rank " + std::to_string(dead) + ": no acknowledgment") != std::string::npos);
+        }
+    }
+    // No workers must never count as "all workers acknowledged".
+    for (const uint32_t ws : {0u, 1u, 2u, 3u, 5u}) {
+        assert(!collect_vision_encode_acks(ws, 7u, 28u, 38u, [](uint32_t, WireVisionEncodeAck&) -> bool {
+            assert(false);
+            return true;
+        }, &err));
+    }
+    std::printf("[PASS] test_worker_ack_collection (3 matching reports required; 18 bad reports, disconnect, timeout rejected)\n");
+}
+
 static void test_startup_agreement_folding() {
     constexpr uint64_t base = 0x123456789ABCDEF0ULL;
     // Off + replicated leaves binary_digest_u64 100% unchanged!
@@ -274,6 +430,13 @@ static void test_startup_agreement_folding() {
     assert(d_tp4_rep != base);
     assert(d_tp4_shd != base);
     assert(d_tp4_rep != d_tp4_shd);
+    // A build from before the worker acknowledgment folds the tag "VTP1": the two must not agree on TP vision.
+    uint64_t d_no_ack = base;
+    for (const uint8_t b : {uint8_t('V'), uint8_t('T'), uint8_t('P'), uint8_t('1'), uint8_t(1), uint8_t(4), uint8_t(0)}) {
+        d_no_ack = (d_no_ack ^ b) * 1099511628211ULL;
+    }
+    assert(d_no_ack != d_tp4_rep);
+    static_assert(ds41::kStartupProtocolRev == 20ULL, "TP vision changes no startup protocol revision");
 
     // 4-rank cluster agreement passes when homogeneous and rejects any mismatch
     std::vector<ds41::StartupAgreement> cluster(4);
@@ -510,6 +673,7 @@ static void test_tp4_vs_tp1_cpu_ref_parity() {
 int main() {
     test_env_and_geometry();
     test_wire_header_validation();
+    test_worker_ack_collection();
     test_startup_agreement_folding();
     test_pack_layout_detection();
     test_tp4_vs_tp1_cpu_ref_parity();

@@ -344,6 +344,15 @@ class LauncherTests(unittest.TestCase):
         self.invoke(config='DS41_VISION_PACK="--no-vision"\n', reject="DS41_VISION_PACK must be a valid file path")
         self.assertIn("env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK", START.read_text())
 
+    def test_vision_tp_doc_snippet(self):
+        # docs/vision.md shows a cluster.conf line. The launcher must accept it and pass it to all four ranks.
+        doc = (HERE.parent / "docs" / "vision.md").read_text(encoding="utf-8")
+        lines = [line for line in doc.splitlines() if line.startswith("DS41_ENV")]
+        self.assertEqual(lines, ["DS41_ENV=(DS41_VISION_TP=1)"])
+        self.assertEqual(self.invoke(config=lines[0] + "\n").count("DS41_VISION_TP=1 "), 4)
+        self.assertNotIn("DS41_VISION_TP=", self.invoke())
+        self.invoke(config="DS41_ENV+=(DS41_VISION_TP=1)\n", reject="expected DS41_NAME=value")
+
     def test_legacy_config_warnings(self):
         older, disabled = "points to an older ds41-fast binary", "overrides fast default(s)"
         self.invoke(config=EXAMPLE.read_text())

@@ -522,11 +522,13 @@ void flash_attn_noncausal_d64_sharded_kernel(
         __syncthreads();
     }
 
-    if (qi < L && l_i > 0.0f) {
-        const float inv_l = 1.0f / l_i;
+    if (qi < L) {
+        // `out` is reused scratch. A NaN or Inf score leaves l_i NaN: write zeros instead of skipping the row.
+        const bool  has_sum = l_i > 0.0f;
+        const float inv_l   = has_sum ? 1.0f / l_i : 0.0f;
         __nv_bfloat16* dst = out + size_t(qi) * (local_heads * HD) + size_t(head) * HD;
-        dst[lane]       = __float2bfloat16_rn(o0 * inv_l);
-        dst[lane + 32u] = __float2bfloat16_rn(o1 * inv_l);
+        dst[lane]       = __float2bfloat16_rn(has_sum ? o0 * inv_l : 0.0f);
+        dst[lane + 32u] = __float2bfloat16_rn(has_sum ? o1 * inv_l : 0.0f);
     }
 }
 
@@ -1321,8 +1323,8 @@ bool VisionEncoder1214::encode_image_tp(
     if (!grid.valid()) return fail_msg(err_out, "invalid VisionGrid1214");
     if (!d_patches_bf16 || !d_aligner_out_bf16) return fail_msg(err_out, "null patch/output pointer");
     ds41::vision_tp::VisionTpGeometry geom{};
-    if (!ds41::vision_tp::make_vision_tp_geometry(weights_.tp_rank, weights_.tp_size, geom)) {
-        return fail_msg(err_out, "invalid vision TP geometry");
+    if (!ds41::vision_tp::make_vision_tp4_encode_geometry(weights_.tp_rank, weights_.tp_size, geom, err_out)) {
+        return false;
     }
     if (geom.is_sharded() && !allreduce_f32) {
         return fail_msg(err_out, "TP-sharded vision encode requires allreduce_f32 callback");
@@ -1485,8 +1487,8 @@ bool VisionEncoder1214::encode_and_assemble_span_tp(
 ) {
     if (!grid.valid()) return fail_msg(err_out, "invalid grid for TP span encode");
     ds41::vision_tp::VisionTpGeometry geom{};
-    if (!ds41::vision_tp::make_vision_tp_geometry(weights_.tp_rank, weights_.tp_size, geom)) {
-        return fail_msg(err_out, "invalid vision TP geometry");
+    if (!ds41::vision_tp::make_vision_tp4_encode_geometry(weights_.tp_rank, weights_.tp_size, geom, err_out)) {
+        return false;
     }
     if (!ensure_workspace(grid, err_out)) return false;
     const auto lo = ds41::vision_tp::compute_tp_workspace_layout(grid.n_vit_h, grid.n_vit_w, geom);
@@ -1519,6 +1521,10 @@ bool VisionEncoder1214::encode_span_from_host_bf16_patches_tp(
 ) {
     last_alloc_oom_ = false;
     if (!h_patches_bf16 || !grid.valid()) return fail_msg(err_out, "invalid host BF16 patches or grid");
+    ds41::vision_tp::VisionTpGeometry geom{};
+    if (!ds41::vision_tp::make_vision_tp4_encode_geometry(weights_.tp_rank, weights_.tp_size, geom, err_out)) {
+        return false;
+    }
     if (!ensure_workspace(grid, err_out)) return false;
     __nv_bfloat16* d_stage = ensure_bf16_patch_stage(grid, err_out);
     if (!d_stage) return false;

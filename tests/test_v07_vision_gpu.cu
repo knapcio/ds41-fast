@@ -650,6 +650,91 @@ static void test_tp4_sharded_attention_and_mlp_gpu() {
     std::printf("[PASS] test_tp4_sharded_attention_and_mlp_gpu (QKV+RoPE packed/parts, FA2, SwiGLU: 4 ranks 0-ULP vs TP1)\n");
 }
 
+static void test_tp4_attention_nonfinite_rows_gpu() {
+    // The attention output is reused scratch. A row whose softmax sum is NaN must be overwritten with zeros.
+    constexpr uint32_t HD = VisionConfig1214::kHeadDim, LH = 4u, LQ = LH * HD;
+    constexpr uint32_t L = 45u; // across the 32-row K/V tile
+    constexpr uint32_t kBadHead = 2u, kBadRow = 33u;
+    const size_t n = size_t(L) * LQ;
+    std::vector<float> f_q(n), f_k(n), f_v(n);
+    for (size_t i = 0u; i < n; ++i) {
+        f_q[i] = 0.7f * std::sin(float(i) * 0.031f);
+        f_k[i] = 0.6f * std::cos(float(i) * 0.017f);
+        f_v[i] = 0.5f * std::sin(float(i) * 0.023f);
+    }
+    const auto q = to_bf16_vec(f_q), k = to_bf16_vec(f_k), v = to_bf16_vec(f_v);
+    auto run = [&](const std::vector<__nv_bfloat16>& qi, const std::vector<__nv_bfloat16>& ki) {
+        __nv_bfloat16 *d_q = upload_bf16(qi), *d_k = upload_bf16(ki), *d_v = upload_bf16(v), *d_o = alloc_bf16(n);
+        assert(cudaMemset(d_o, 0x5A, n * 2u) == cudaSuccess); // stale contents: a finite BF16 value
+        kernels::launch_flash_attn_noncausal_d64_sharded(d_q, d_k, d_v, d_o, L, LH, nullptr);
+        const auto o = download_bf16(d_o, n);
+        cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
+        return o;
+    };
+    auto cell = [&](const std::vector<__nv_bfloat16>& o, uint32_t row, uint32_t head) {
+        return o.data() + size_t(row) * LQ + size_t(head) * HD; // [L, heads * 64]
+    };
+    const std::vector<__nv_bfloat16> zeros = to_bf16_vec(std::vector<float>(HD, 0.0f));
+    const auto clean = run(q, k);
+    const size_t head_off = size_t(kBadHead) * L * HD; // Q/K/V are [heads, L, 64]
+
+    for (const float bad : {NAN, INFINITY, -INFINITY}) {
+        // A bad query spoils its own row in its own head. Everything else keeps its bits.
+        auto q_bad = q;
+        q_bad[head_off + size_t(kBadRow) * HD + 5u] = __float2bfloat16_rn(bad);
+        const auto oq = run(q_bad, k);
+        for (uint32_t row = 0u; row < L; ++row) {
+            for (uint32_t h = 0u; h < LH; ++h) {
+                const bool spoiled = row == kBadRow && h == kBadHead;
+                assert(std::memcmp(cell(oq, row, h), spoiled ? zeros.data() : cell(clean, row, h), HD * 2u) == 0);
+            }
+        }
+    }
+    // A NaN key spoils every row of its head.
+    auto k_bad = k;
+    k_bad[head_off + 7u * HD] = __float2bfloat16_rn(NAN);
+    const auto ok = run(q, k_bad);
+    for (uint32_t row = 0u; row < L; ++row) {
+        for (uint32_t h = 0u; h < LH; ++h) {
+            assert(std::memcmp(cell(ok, row, h), h == kBadHead ? zeros.data() : cell(clean, row, h), HD * 2u) == 0);
+        }
+    }
+    std::printf("[PASS] test_tp4_attention_nonfinite_rows_gpu (NaN/Inf rows zeroed, all other rows 0-ULP)\n");
+}
+
+static void test_tp_entry_points_reject_tp1_weights_gpu() {
+    // Full TP1 weights are valid weights, but the TP scratch layout is too small for them. The placeholder
+    // pointer is never read: each entry point must refuse before it allocates or launches anything.
+    static __nv_bfloat16 dummy;
+    VisionWeights1214 w{};
+    w.patch_proj_w = w.patch_proj_b = w.final_norm_w = &dummy;
+    w.aligner_w1_w = w.aligner_w1_b = w.aligner_w2_w = w.aligner_w2_b = &dummy;
+    w.image_start = w.image_newline = w.image_end = &dummy;
+    for (auto& b : w.blocks) {
+        b.norm1_w = b.wqkv_w = b.wqkv_b = b.wo_w = b.wo_b = b.norm2_w = b.mlp_w1 = b.mlp_w2 = &dummy;
+    }
+    std::string err;
+    VisionEncoder1214 enc;
+    assert(enc.init_with_weights(w, &err));
+    assert(enc.is_ready() && enc.tp_size() == 1u);
+
+    const VisionGrid1214 grid{6u, 6u};
+    const std::vector<uint16_t> h_patches(size_t(grid.num_patches()) * VisionConfig1214::kPatchDim, 0u);
+    uint32_t reduces = 0u;
+    const VisionAllReduceF32Fn ar = [&](float*, size_t, cudaStream_t, uint32_t) { ++reduces; return true; };
+    auto rejected = [&](bool ok) {
+        const bool r = !ok && err.find("needs TP4 weights") != std::string::npos;
+        err.clear();
+        return r;
+    };
+    assert(rejected(enc.encode_image_tp(&dummy, grid, &dummy, ar, 128u, nullptr, VisionConfig1214{}, &err)));
+    assert(rejected(enc.encode_and_assemble_span_tp(&dummy, grid, &dummy, ar, 128u, nullptr, VisionConfig1214{}, &err)));
+    assert(rejected(enc.encode_span_from_host_bf16_patches_tp(
+        h_patches.data(), grid, &dummy, ar, 128u, nullptr, VisionConfig1214{}, &err)));
+    assert(reduces == 0u && enc.reserved_workspace_bytes() == 0u);
+    std::printf("[PASS] test_tp_entry_points_reject_tp1_weights_gpu (3 entry points, nothing allocated)\n");
+}
+
 static void test_tp4_sharded_kernels_gpu() {
     // The fused add_f32_bias_residual_rmsnorm kernel must match the unfused TP1 pair bit-for-bit.
     constexpr uint32_t nh = 4u, nw = 5u, L = nh * nw;
@@ -709,6 +794,8 @@ int main(int argc, char** argv) {
     test_isolated_kernels_gpu_vs_cpu();
     test_tp4_sharded_kernels_gpu();
     test_tp4_sharded_attention_and_mlp_gpu();
+    test_tp4_attention_nonfinite_rows_gpu();
+    test_tp_entry_points_reject_tp1_weights_gpu();
     test_engram_mask_and_bias_vl_gpu();
     if (argc >= 2 && argv[1] && argv[1][0]) {
         test_full_encoder_with_pack(argv[1]);

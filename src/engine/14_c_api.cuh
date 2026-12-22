@@ -2797,6 +2797,14 @@ static ds41_status_t ds41_engine_submit_internal(
                             engine->cluster.abort_after_vision_fault();
                             return sync_vis_before_fail(DS41_ERR_INTERNAL);
                         }
+                        // Both checks above are local. A worker can still fail after its last AllReduce send.
+                        if (!engine->cluster.wait_vision_encode_acks(
+                                grid.n_vit_h, grid.n_vit_w, enc_seq, &enc_err)) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] submit_vl TP4 encode image[%zu] failed: %s\n", i, enc_err.c_str());
+                            engine->cluster.abort_after_vision_fault();
+                            return sync_vis_before_fail(DS41_ERR_INTERNAL);
+                        }
                         engine->cluster.note_collective_sync();
                     } else if (!engine->vision_encoder.encode_span_from_host_patches(
                             staged_patches, grid, dst, vs, ds41::vision::VisionConfig1214{}, &enc_err)) {

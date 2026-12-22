@@ -2910,6 +2910,41 @@ public:
         return hypercube_allreduce_f32(d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/true);
     }
 
+    // Worker: report one finished CMD_VISION_ENCODE to rank 0. A failure report is best effort, because the
+    // abort that follows it closes the socket and rank 0 treats that as a failure too.
+    bool send_vision_encode_ack(const ds41::vision_tp::WireVisionEncodeHeader& ehdr, bool ok) noexcept {
+        if (rank_ <= 0 || rank0_ctrl_fd_ < 0) return false;
+        if (ok && poisoned_.load(std::memory_order_acquire)) return false;
+        const ds41::vision_tp::WireVisionEncodeAck ack =
+            ds41::vision_tp::make_wire_vision_encode_ack(ehdr, static_cast<uint32_t>(rank_), ok);
+        return send_all_deadline(rank0_ctrl_fd_, &ack, sizeof(ack),
+                                 std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs));
+    }
+
+    // Rank 0: wait until all workers have reported this image as finished, at most the default control
+    // deadline in total. The workers share every collective with rank 0, so a healthy one is at most the
+    // epilogue of the last collective behind. The caller must abort the mesh on failure.
+    bool wait_vision_encode_acks(
+        uint32_t n_vit_h,
+        uint32_t n_vit_w,
+        uint32_t encode_seq,
+        std::string* err_out
+    ) {
+        if (!is_active() || rank_ != 0 || poisoned_.load(std::memory_order_acquire)) {
+            if (err_out) *err_out = "cluster is not connected";
+            return false;
+        }
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+        return ds41::vision_tp::collect_vision_encode_acks(
+            static_cast<uint32_t>(world_size_), encode_seq, n_vit_h, n_vit_w,
+            [&](uint32_t r, ds41::vision_tp::WireVisionEncodeAck& ack) noexcept {
+                return recv_all_deadline(worker_ctrl_fds_[static_cast<size_t>(r)], &ack, sizeof(ack), deadline);
+            },
+            err_out);
+    }
+
     // P1-1: Coordinated abort after Vision RoCE metadata publication or unrecoverable fault.
     // Poisons the local ring (unblocking GPU waits & proxy) and closes TCP control sockets
     // so peers observe immediate EOF/reset instead of stalling in poll()/recv_all().
