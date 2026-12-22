@@ -104,6 +104,7 @@ int main() {
         "DS41_C1_W2",
         "DS41_ROUTER_SHARED_LDG256",
         "DS41_ROUTER_SORT4",
+        "DS41_DECODE_M32_FAST",
         "DS41_MHC_BEHIND_AR",
         "DS41_MHC_SIDE_STREAM",
         "DS41_MHC_SIDE_STREAM_PREFILL",
@@ -313,6 +314,13 @@ int main() {
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 9u);
     setenv("DS41_L2PF_WINDOWS", "on", 1);
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
+    // DS41_DECODE_M32_FAST: opt-in mask.
+    setenv("DS41_DECODE_M32_FAST", "", 1);
+    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 0u);
+    setenv("DS41_DECODE_M32_FAST", "7", 1);
+    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 7u);
+    setenv("DS41_DECODE_M32_FAST", "on", 1);
+    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 0u);
     setenv("DS41_ATTN_WINDOW_L2PF", "0", 1);
     assert(ds41::p20bd::env_attn_window_l2pf() == false);
     setenv("DS41_WPR_NO_STALE_PROMO", "0", 1);
