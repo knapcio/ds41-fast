@@ -289,7 +289,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
 
     const bool run_shared = (!lw.shared_replicated) || (weights_->rank() == 0);
     const bool tc_dec     = env_tc_decode_gemv();
-    const bool wide_sh    = (!force_prefill_kernels) && (M <= 128) && run_shared && wide_sh_enabled_ && (s_aux_ != nullptr);
+    // DS41_FORCE_PREFILL_FAST: the prefill class keeps its shared expert and router kernels, and takes
+    // the decode schedule around them. The routed P13C, LPT and Wormhole kernels give the same bits.
+    const bool prefill_fast = ds41::force_prefill_fast::moe_on(
+        ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active);
+    const bool decode_schedule = !force_prefill_kernels || prefill_fast;
+    const bool wide_sh    = decode_schedule && (M <= 128) && run_shared && wide_sh_enabled_ && (s_aux_ != nullptr);
     const bool can_fuse_sh_dec_outer =
         (M >= 1 && M <= 128) && tc_dec && ((I_shared & 31) == 0) && ((H & 31) == 0) &&
         ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
@@ -353,7 +358,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     const bool extend_lpt = short_prompt_lpt && ds41::decode_moe_lpt::extend_prompt_lpt(
         short_prompt_lpt, M, I_rank, ds41::decode_moe_lpt::decode_moe_lpt_env_mode(), profile_separately);
     const bool lpt_shape_ok =
-        use_p13c_decode_moe_pre && (!force_prefill_kernels) && (!sp_active) &&
+        use_p13c_decode_moe_pre && decode_schedule && (!sp_active) &&
         ((H & 1023) == 0) && (d_moe_lpt_state_ != nullptr);
     // DS41_C1_RDMA_STRIPE takes 4..8 rows, together with RedAsync only (init checks that). With a
     // replicated shared expert just one rank could split W1W3 from W2, so all ranks stay on one wave.
@@ -373,8 +378,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         (d_wormhole_wave_sync_ != nullptr) &&
         (static_cast<size_t>(M) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems);
     // DS41_DECODE_M64_FAST bit 8: 33..64 decode rows take LPT too, but only with two waves. Without
-    // them, and for extended prompts, the path is the one of the bit being off.
-    const bool lpt_rows64 = lpt_shape_ok && two_wave_ready && !extend_lpt &&
+    // them, for extended prompts and for the prefill class, the path is the one of the bit being off.
+    const bool lpt_rows64 = lpt_shape_ok && two_wave_ready && !extend_lpt && !force_prefill_kernels &&
         ds41::m32_fast::moe_two_wave64_on(ds41::m32_fast::mask(), M) &&
         ds41::decode_moe_lpt::decode_moe_lpt_env_default();
     const bool use_decode_moe_lpt_pre =
@@ -389,7 +394,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     const bool use_wormhole_w2 =
         !p36a::prefer_prompt_lpt_pair(extend_lpt, use_decode_moe_lpt_pre, ttft_lpt_pair) &&
         (!use_lpt_wormhole_2w) &&
-        (!force_prefill_kernels) && (!sp_active) &&
+        decode_schedule && (!sp_active) &&
         use_p13c_decode_moe_pre && (H == ds41::comm::kRingWormholeHiddenSize) &&
         (weights_->world_size() == kWorldSize) &&
         comm_.wormhole_roce_enabled &&

@@ -12,6 +12,7 @@ inline bool prefill_cublaslt_allowed() {
 }
 
 #include "ds41_prefill_mhc_opt.cuh"
+#include "ds41_mhc_prefill_premix.cuh"
 #include "ds41_prefill_w2_direct_mr.cuh"
 #include "ds41_prefill_w2_l2reuse.cuh"
 #include "ds41_prefill_fused.cuh"

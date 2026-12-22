@@ -50,6 +50,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_force_prefill_fast.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -86,11 +87,16 @@ inline constexpr int32_t kBinvSmallMaxM = 1024;
 // DS41_SP_MIN_M: unset or empty -> 640, otherwise at least 256. BINV=1 never goes below 640: every
 // rank then has at least 158 rows, and small-batch kernels end at 128. DS41_SP_MIN_M=1025 brings back
 // the threshold used before v0.13.0.
+// DS41_FORCE_PREFILL_FAST bit 16 lowers both the default and the bound of BINV=1 to 256 rows. A rank
+// then has 62 rows or more. All of them run the prefill class, so no small-batch kernel is involved.
+// A DS41_SP_MIN_M that is set still counts.
 inline constexpr int32_t kSpMinRows = 640;
 inline int32_t sp_min_rows_from_env(bool binv) noexcept {
     const char* e = std::getenv("DS41_SP_MIN_M");
-    const int32_t m = (!e || e[0] == '\0') ? kSpMinRows : std::max(256, std::atoi(e));
-    return binv ? std::max(kSpMinRows, m) : m;
+    const bool sp256 = binv && (force_prefill_fast::mask() & force_prefill_fast::kSp256) != 0u;
+    const int32_t lowest = sp256 ? force_prefill_fast::kSp256MinRows : kSpMinRows;
+    const int32_t m = (!e || e[0] == '\0') ? lowest : std::max(256, std::atoi(e));
+    return binv ? std::max(lowest, m) : m;
 }
 
 // Prefill kernel-dispatch thresholds by chunk rows M (rank-consistent: from env + cluster

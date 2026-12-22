@@ -112,6 +112,7 @@ int main() {
         "DS41_ROUTER_SHARED_LDG256",
         "DS41_ROUTER_SORT4",
         "DS41_DECODE_M32_FAST",
+        "DS41_FORCE_PREFILL_FAST",
         "DS41_PREFILL_INDEXER_Q8",
         "DS41_H16_HOIST_SHARED_W2_A",
         "DS41_MHC_BEHIND_AR",
@@ -311,6 +312,7 @@ int main() {
         assert(ds41::prefix_resume::sp_min_rows_from_env(true) == binv1);
     }
     unsetenv("DS41_SP_MIN_M");
+    assert(ds41::force_prefill_fast::mask() == 0u); // opt-in; with bit 16 BINV=1 goes down to 256 rows
     assert(ds41::prefix_resume::DispatchThresholds{}.sp_min_m == ds41::prefix_resume::sp_min_rows_from_env(true));
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.

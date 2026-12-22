@@ -560,7 +560,8 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
     int layer_id,
     int src_idx,
     int ratio,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool small_class
 ) {
     if (m_q <= 0) return;
     const auto* iq_pk = static_cast<const ds41::longctx::PackedIndexQuery*>(d_iq_packed);
@@ -609,6 +610,24 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
                 }
             }
         }
+        return;
+    }
+    if (small_class && iq_pk != nullptr && slot_id >= 0 && lctx_ws_max_m_ > 0 && max_c_len <= lctx_ws_max_c_len_) {
+        // DS41_FORCE_PREFILL_FAST bit 2. All rows belong to one slot. The page cutoffs live in the
+        // radix workspace, so the kept certificates of the eight-query path stay valid.
+        const auto ws = workspace();
+        const bool cert_prune = csa2_cert_layer(layer_id) && env_longctx_cert_prune();
+        for_each_lctx_tile(m_q, lctx_ws_max_m_, [&](int m0, int cm, int qgrp) {
+            ds41::longctx::launch_decode_indexer_mxf4_radix(
+                iq_pk + m0, d_iw + static_cast<size_t>(m0) * kIndexHeads, d_slot_ids + m0, d_positions + m0,
+                kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), ws,
+                d_topk + static_cast<size_t>(m0) * kIndexTopK, d_topk_n + m0,
+                d_cblk ? d_cblk + static_cast<size_t>(m0) * kCandidateTopKBlocks : nullptr,
+                d_ccnt ? d_ccnt + m0 : nullptr,
+                cm, max_c_len, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(),
+                0, 1, nullptr, nullptr, stream, /*allow_shared_slot=*/qgrp > 1, /*graph_safe=*/false,
+                qgrp, /*fork_aware=*/false, cert_prune);
+        });
         return;
     }
     const int total_pages = (max_c_len + 63) >> 6;

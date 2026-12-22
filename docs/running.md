@@ -308,7 +308,7 @@ Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continua
 | Chunk rows | What changes |
 | ---: | :--- |
 | 129 | Wider tiles for `wq_a` + `wkv`, `wo_a` and shared W1/W3. Same output (`make test-prefill-narrow-gpu`) |
-| 640 | Sequence-parallel prefill (1,025 before v0.13.0; `DS41_SP_MIN_M=1025` brings that back). Smaller text chunks run the same kernels on every rank, with the same output. Chunks with images below 640 rows run the small-batch kernels |
+| 640 | Sequence-parallel prefill (1,025 before v0.13.0; `DS41_SP_MIN_M=1025` brings that back). Smaller text chunks run the same kernels on every rank, with the same output. Chunks with images below 640 rows run the small-batch kernels. `DS41_FORCE_PREFILL_FAST=1` lowers both limits to 256 |
 | 1,025 | Smallest chunk of the full class (`DS41_PREFIX_CLASS_MIN_M`). No kernel changes here for text since v0.12.0 |
 | 2,049 | `cuBLASLt` may run the shared-expert projection (`DS41_PREFILL_CUBLASLT`) |
 | 4,096 | W1/W3 MoE GEMM (P24D/P43A), packed MoE AllGather, FFN norm fused into the router (P43B) |

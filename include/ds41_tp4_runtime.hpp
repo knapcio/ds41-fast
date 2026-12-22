@@ -2772,7 +2772,8 @@ private:
         int layer_id,
         int src_idx,
         int ratio,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool small_class = false
     );
     bool run_allgather_bf16(
         const __nv_bfloat16* d_in_local,

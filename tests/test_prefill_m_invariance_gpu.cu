@@ -35,8 +35,14 @@
 // as a vision chunk without an image row, then in one batch with two short prompts (SP, no CED). All
 // of it must match byte for byte. The test also checks that SP and Cyclic-4 ran, or did not run.
 //
+// "fast:64,270" compares DS41_FORCE_PREFILL_FAST=0 with bits 2, 4, 8, 16 and with all of them, in one
+// process: prompts of these lengths alone, byte for byte. "fast:65536,65600,65870" with a first number
+// above 1,024 prefills that many tokens and continues with one turn per following number. Both print
+// the time of the last forward. The four ranks share one GPU and the network is emulated, so the times
+// only compare the settings with each other.
+//
 // Exit 1 when a run whose chunks all have more than 1,024 rows differs. Runs with smaller chunks are
-// reported only, except in micro, multi and sp mode, where every byte must match.
+// reported only, except in micro, multi, sp and fast mode, where every byte must match.
 //
 // Synthetic weights by default. MINV_PACK=<dir> loads rank0..3.ds41 (four full packs do not fit
 // on one node: use packs whose expert entries alias a few layers); MINV_TOKENS=<int32 file> gives
@@ -441,12 +447,21 @@ int cublaslt_gemms(const std::array<ds41::runtime::PrefillDiag, 4>& d) {
     for (const auto& r : d) n += r.cublaslt_gemms;
     return n;
 }
+double g_last_forward_ms = 0.0; // wall time of the last forward of run_turns or run_prompts, all four ranks
 int g_micro_vs_cublaslt = 0; // micro runs with a recomputed row whose cold chunk used cuBLASLt
 
+// Slot 0 after a run, to start several runs from the same state.
+struct TurnBase {
+    int at = 0;
+    ds41::prefix_resume::Provenance prov;
+    std::array<ds41::runtime::SlotStateCheckpoint, 4> snap;
+};
+
 // Prefill prompts ending at ends[0] < ends[1] < ... in one slot, each with its own CED trapezoid.
+// `from`: continue from that state instead of an empty slot. `to`: save the state at the end.
 EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bool use_paired_32k = false,
                    double* elapsed_ms_out = nullptr, uint64_t* paired_dec_tx_calls_out = nullptr,
-                   bool micro = false) {
+                   bool micro = false, const TurnBase* from = nullptr, TurnBase* to = nullptr) {
     constexpr int C = 16384;
     namespace pr = ds41::prefix_resume;
     pr::Provenance prov;
@@ -458,13 +473,21 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
     }
     EndState es;
     uint64_t paired_dec_tx_calls = 0;
-    for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(0), "reset_slot");
+    if (!from) for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(0), "reset_slot");
     rig.comm.reset_counters();
     for (auto& rt : rig.rts) CHECK_TRUE(rt.kv_pool().reset_slot(1), "reset_slot");
     for (auto& rt : rig.rts) for (int s : {0, 1}) rt.clear_slot_state_fault(s);
     for (auto& rt : rig.rts) rt.reset_paired_32k_diag();
     const auto t_start = std::chrono::steady_clock::now();
     int at = 0, slot = 0, prompt_end = 0;
+    if (from) {
+        for (int r = 0; r < 4; ++r) {
+            std::string err;
+            CHECK_TRUE(rig.rts[r].restore_slot_state(0, from->snap[size_t(r)], &err), err.c_str());
+        }
+        at = prompt_end = from->at;
+        prov = from->prov;
+    }
     const int v_local = rig.ws[0].head_weight().rows;
     for (int r = 0; r < 4; ++r) es.last_logits[r].assign(size_t(v_local), 0.0f);
     for (const int P : ends) {
@@ -546,6 +569,7 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
             rig.paired_engram_mode = false;
             std::vector<int32_t> s(M, slot), tok(M), pos(M);
             for (int i = 0; i < M; ++i) { pos[i] = at + i; tok[i] = token_at(at + i); }
+            const auto t_fwd = std::chrono::steady_clock::now();
             std::array<std::thread, 4> th;
             for (int r = 0; r < 4; ++r) th[r] = std::thread([&, r]() {
                 ds41::runtime::ForwardOutput fo{};
@@ -562,6 +586,7 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
                 if (at + M == P) { es.score[r] = fo.sampled[M - 1].best_score; es.tok[r] = fo.sampled[M - 1].token_id; }
             });
             for (auto& t : th) t.join();
+            g_last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fwd).count();
             std::array<ds41::runtime::PrefillDiag, 4> cdiag{};
             for (int r = 0; r < 4; ++r) cdiag[r] = rig.rts[r].last_prefill_diag();
             es.chunk_diags.push_back(cdiag);
@@ -584,6 +609,15 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
             std::string err;
             CHECK_TRUE(rt.checkpoint_slot_state(slot, snap, &err), err.c_str());
             CHECK_TRUE(rt.restore_slot_state(slot, snap, &err), err.c_str());
+        }
+    }
+    if (to) {
+        CHECK_TRUE(slot == 0, "a saved state belongs to slot 0");
+        to->at = at;
+        to->prov = prov;
+        for (int r = 0; r < 4; ++r) {
+            std::string err;
+            CHECK_TRUE(rig.rts[r].checkpoint_slot_state(0, to->snap[size_t(r)], &err), err.c_str());
         }
     }
     if (elapsed_ms_out) {
@@ -1011,6 +1045,7 @@ std::vector<PromptState> run_prompts(Rig& rig, const std::vector<Prompt>& prompt
     std::vector<PromptState> out(static_cast<size_t>(n));
     std::array<std::vector<float>, 4> logits;
     const uint32_t prompt_total_len = n == 1 ? uint32_t(M) : (M <= ds41::runtime::kDecodeGraphMaxM ? 1u : 0u);
+    const auto t_fwd = std::chrono::steady_clock::now();
     std::array<std::thread, 4> th;
     for (int r = 0; r < 4; ++r) th[r] = std::thread([&, r]() {
         logits[r].assign(size_t(n) * v_local, 0.f);
@@ -1033,6 +1068,7 @@ std::vector<PromptState> run_prompts(Rig& rig, const std::vector<Prompt>& prompt
         }
     });
     for (auto& t : th) t.join();
+    g_last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fwd).count();
     rig.batch_engram_mode = false;
     for (int k = 0; k < n; ++k) {
         const int slot = first_slot + k;
@@ -1166,8 +1202,9 @@ int compare_sp(Rig& rig, const std::vector<int>& lens) {
         CHECK_TRUE(len >= 1 && len + 145 <= ds41::kPrefillBatchMaxRows, "sp: 1..1,903 tokens");
         const Prompt p{len, 131 * len};
         const bool sp = len >= sp_min;
+        const bool c4 = sp && len > 4 * 127 + 1; // Cyclic-4 needs a trapezoid that is wider than one window
         const PromptState solo = std::move(run_prompts(rig, {p})[0]);
-        const std::string path = layers(sp, sp);
+        const std::string path = layers(sp, c4);
         auto report = [&](const char* what, const std::string& how, const PromptState& a, const PromptState& b, int n) {
             const std::string d = prompt_diffs(a, b, n);
             std::printf("sp P=%d (%s) against %s (%s) %s token %d/%d state diffs%s\n", len, path.c_str(), what, how.c_str(),
@@ -1184,7 +1221,7 @@ int compare_sp(Rig& rig, const std::vector<int>& lens) {
             // chunk keeps the small-batch kernels and is not comparable.
             for (auto& rt : rig.rts) { rt.set_vision_enabled(true); rt.set_next_vision_class(true); }
             const PromptState vision = std::move(run_prompts(rig, {p})[0]);
-            const std::string vis_path = layers(true, true);
+            const std::string vis_path = layers(true, c4);
             for (auto& rt : rig.rts) rt.set_vision_enabled(false);
             report("vision class", vis_path, solo, vision, len);
         }
@@ -1197,6 +1234,69 @@ int compare_sp(Rig& rig, const std::vector<int>& lens) {
     }
     rig.engram_quarters = false;
     std::printf("sp: %d differences over %zu prompts\n", bad, lens.size());
+    std::fflush(stdout);
+    return bad;
+}
+
+// DS41_FORCE_PREFILL_FAST: every bit and all together against 0, in one process.
+int compare_fast(Rig& rig, const std::vector<int>& nums) {
+    const char* env = std::getenv("DS41_FORCE_PREFILL_FAST");
+    const std::string saved = env ? env : "";
+    const bool turns = nums[0] > ds41::prefix_resume::kBinvSmallMaxM;
+    CHECK_TRUE(!turns || nums.size() > 1, "fast: a long prompt needs at least one turn");
+    constexpr int kSettings[] = {0, 2, 4, 8, 16, 1};
+    constexpr int kRuns = 5; // the first warms up, the median of the others counts
+    rig.engram_quarters = true;
+    int bad = 0;
+    TurnBase base_state;
+    std::string how;
+    auto turn = [&](int end, TurnBase& after) {
+        return run_turns(rig, {end}, &how, false, nullptr, nullptr, /*micro=*/true, base_state.at ? &base_state : nullptr, &after);
+    };
+    if (turns) {
+        setenv("DS41_FORCE_PREFILL_FAST", "0", 1);
+        TurnBase first;
+        turn(nums[0], first);
+        base_state = std::move(first);
+    }
+    for (size_t k = turns ? 1 : 0; k < nums.size(); ++k) {
+        TurnBase next; // the next turn starts from the state that flag 0 leaves
+        const int rows = turns ? nums[k] - nums[k - 1] : nums[k];
+        CHECK_TRUE(rows >= 1 && rows <= 1024, "fast: turns and prompts of 1..1,024 tokens");
+        PromptState want;
+        double base = 0.0;
+        for (const int setting : kSettings) {
+            setenv("DS41_FORCE_PREFILL_FAST", std::to_string(setting).c_str(), 1);
+            PromptState got;
+            std::vector<double> ms;
+            for (int i = 0; i < kRuns; ++i) {
+                if (turns) {
+                    TurnBase after;
+                    got.es = turn(nums[k], after);
+                    got.snap = after.snap;
+                    if (setting == 0) next = std::move(after);
+                } else {
+                    got = std::move(run_prompts(rig, {Prompt{rows, 131 * rows}})[0]);
+                }
+                if (i > 0) ms.push_back(g_last_forward_ms);
+            }
+            std::sort(ms.begin(), ms.end());
+            const double med = 0.5 * (ms[(ms.size() - 1) / 2] + ms[ms.size() / 2]);
+            const auto d = rig.rts[0].last_prefill_diag();
+            if (setting == 0) { want = std::move(got); base = med; got = want; }
+            const std::string diff = prompt_diffs(want, got, turns ? nums[k] : rows);
+            std::printf("fast %s%d rows, DS41_FORCE_PREFILL_FAST=%-2d %s forward %8.2f ms (%+.2f) sp=%d c4=%d state diffs%s\n",
+                        turns ? (std::to_string(nums[k - 1]) + "+").c_str() : "", rows, setting, diff.empty() ? "SAME" : "DIFF",
+                        med, med - base, d.sp_layers, d.c4_layers, diff.empty() ? " none" : diff.c_str());
+            std::fflush(stdout);
+            bad += !diff.empty();
+        }
+        if (turns) base_state = std::move(next);
+    }
+    if (env) setenv("DS41_FORCE_PREFILL_FAST", saved.c_str(), 1);
+    else     unsetenv("DS41_FORCE_PREFILL_FAST");
+    rig.engram_quarters = false;
+    std::printf("fast: %d settings differ from 0\n", bad);
     std::fflush(stdout);
     return bad;
 }
@@ -1324,6 +1424,9 @@ int main(int argc, char** argv) {
         } else if (mode == "sp") {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_sp(*rig_ptr, ends);
+        } else if (mode == "fast") {
+            if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
+            bad += compare_fast(*rig_ptr, ends);
         } else {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_turns(*rig_ptr, ends, colon ? mode.c_str() : nullptr);

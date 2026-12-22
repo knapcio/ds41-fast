@@ -1,0 +1,156 @@
+// tests/test_force_prefill_fast_host.cpp: DS41_FORCE_PREFILL_FAST parsing, gates, SP threshold, row
+// tiles and page-certificate bookkeeping (host only). The GB10 byte comparison and the timings are
+// `make test-micro-ttft-fast-gpu`.
+#include "ds41_csa2_cert_tracker.hpp"
+#include "ds41_decode_graph.hpp"
+#include "ds41_force_prefill_fast.hpp"
+#include "ds41_prefix_resume.hpp"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <tuple>
+#include <vector>
+
+using namespace ds41;
+using runtime::for_each_lctx_launch;
+using runtime::for_each_lctx_tile;
+
+#define CHECK(x) do { if (!(x)) { \
+    std::fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
+
+static void policy() {
+    using namespace force_prefill_fast;
+    static_assert(kEvery == 30u && kSp256MinRows == 256);
+    static_assert(parse(nullptr) == 0u && parse("") == 0u && parse("0") == 0u);
+    CHECK(recognised(nullptr) && recognised("") && recognised("0"));
+    for (unsigned m = 1; m <= 31; ++m) {
+        const std::string v = std::to_string(m);
+        CHECK(recognised(v.c_str()) && parse(v.c_str()) == ((m & 1u) ? kEvery : m));
+    }
+    for (const char* v : {"32", "1000", "4294967298", "18446744073709551618", "-1", "01", "00", "2 ", " 2", "+2", "2,4", "on", "0x2"})
+        CHECK(parse(v) == 0u && !recognised(v));
+
+    for (unsigned m = 0; m <= 31; ++m) {
+        for (int rows = -1; rows <= 700; ++rows) {
+            for (int sp = 0; sp < 2; ++sp) {
+                // Nothing outside the small prefill class, and nothing with the flag off.
+                CHECK(!indexer_on(m, false, rows) && !moe_on(m, false, sp != 0) && !mhc_on(m, false, sp != 0, rows, rows));
+                CHECK(indexer_on(m, true, rows) == ((m & 2u) != 0u && rows >= 1 && rows <= kIndexerMaxRows));
+                CHECK(moe_on(m, true, sp != 0) == ((m & 4u) != 0u && sp == 0));
+                CHECK(mhc_on(m, true, sp != 0, rows, rows) == ((m & 8u) != 0u && sp == 0 && rows >= 1 && rows <= kMhcMaxRows));
+                CHECK(!mhc_on(m, true, sp != 0, rows, rows - 1)); // rows trimmed by the CED trapezoid
+            }
+        }
+    }
+}
+
+// DS41_SP_MIN_M and the flag together, for both settings of BINV.
+static void sp_threshold() {
+    struct Case { const char* fast; const char* sp_min; int binv0, binv1; };
+    for (const Case& c : {Case{nullptr, nullptr, 640, 640}, Case{"0", nullptr, 640, 640}, Case{"0", "300", 300, 640},
+                          Case{"14", nullptr, 640, 640}, Case{"14", "256", 256, 640},
+                          Case{"16", nullptr, 640, 256}, Case{"16", "", 640, 256}, Case{"1", nullptr, 640, 256},
+                          Case{"1", "0", 256, 256}, Case{"1", "300", 300, 300}, Case{"1", "640", 640, 640},
+                          Case{"1", "1025", 1025, 1025}, Case{"99", nullptr, 640, 640}}) {
+        if (c.fast) setenv("DS41_FORCE_PREFILL_FAST", c.fast, 1); else unsetenv("DS41_FORCE_PREFILL_FAST");
+        if (c.sp_min) setenv("DS41_SP_MIN_M", c.sp_min, 1);       else unsetenv("DS41_SP_MIN_M");
+        CHECK(prefix_resume::sp_min_rows_from_env(false) == c.binv0);
+        CHECK(prefix_resume::sp_min_rows_from_env(true) == c.binv1);
+    }
+    unsetenv("DS41_FORCE_PREFILL_FAST");
+    unsetenv("DS41_SP_MIN_M");
+}
+
+// The indexer's row tiles cover every row once, fit the workspace, and are the launches decode makes
+// for the same rows of one slot.
+static void tiles() {
+    for (const int cap : {1, 2, 3, 16, 32, 128}) {
+        for (int rows = 0; rows <= 260; ++rows) {
+            std::vector<std::tuple<int, int, int>> a, b;
+            int next = 0;
+            for_each_lctx_tile(rows, cap, [&](int first, int count, int qgrp) {
+                CHECK(first == next && count >= 1 && count <= cap && qgrp >= 1);
+                next += count;
+                a.emplace_back(first, count, qgrp);
+            });
+            CHECK(next == rows);
+            const std::vector<int32_t> slots(static_cast<size_t>(rows) + 1u, 3);
+            for_each_lctx_launch(slots.data(), rows, cap, [&](int first, int count, int qgrp) { b.emplace_back(first, count, qgrp); });
+            CHECK(a == b);
+        }
+    }
+    int calls = 0;
+    for_each_lctx_tile(5, 0, [&](int, int, int) { ++calls; });
+    CHECK(calls == 0);
+}
+
+// Page certificates in device memory, one region per KV source. Large chunks keep them and the
+// tracker says which are valid. The four-query kernel rebuilds region 0 for whatever source it runs,
+// and the radix indexer writes none. A large chunk must never prune with another source's bytes.
+struct CertModel {
+    static constexpr int kPages = 1024;
+    csa2_prune::CertTracker tr;
+    std::array<std::vector<int>, kNumKvSources> region; // source whose keys a page certifies
+    int stale = 0;
+    CertModel() { for (auto& r : region) r.assign(kPages, -1); }
+    void large(int slot, int src, int entries) {
+        const auto r = tr.plan(slot, src, entries);
+        for (int p = r.first_page; p < r.end_page; ++p) region[static_cast<size_t>(src)][static_cast<size_t>(p)] = src;
+        tr.commit(slot, src, entries);
+        for (int p = 0; p < r.end_page; ++p) stale += region[static_cast<size_t>(src)][static_cast<size_t>(p)] != src;
+    }
+    void small_q4(int src, int entries, bool reset_first) {
+        if (reset_first) tr.reset();
+        for (int p = 0; p < csa2_prune::CertTracker{}.plan(0, src, entries).end_page; ++p) region[0][static_cast<size_t>(p)] = src;
+    }
+};
+
+static void certificates() {
+    // reset: the runtime's order. radix: flag bit 2, no four-query kernel. neither: the defect.
+    for (const int mode : {0, 1, 2}) {
+        CertModel m;
+        int len = 0;
+        for (const int add : {16384, 64, 16384, 270, 640, 1, 5000}) {
+            len += add;
+            for (int src = 0; src < 3; ++src) {
+                if (add >= 384)     m.large(0, src, len / 2);
+                else if (mode != 1) m.small_q4(src, len / 2, /*reset_first=*/mode == 0);
+            }
+        }
+        CHECK((m.stale > 0) == (mode == 2)); // the model must see the defect when nothing resets
+    }
+}
+
+static std::string slurp(const char* path) {
+    std::ifstream in(path);
+    CHECK(in.good());
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// The runtime resets the tracker in front of the pruned four-query launch, with any flag value.
+static void runtime_order() {
+    const std::string s = slurp("src/runtime/23_cqsp_comm.cuh");
+    const size_t fn = s.find("::launch_prefill_mxf4_full_indexer(");
+    CHECK(fn != std::string::npos);
+    const size_t small = s.find("if (small_class", fn);
+    const size_t q4 = s.find("\n    if (use_csa2_prune) {", fn);
+    CHECK(small != std::string::npos && q4 != std::string::npos && small < q4);
+    const size_t reset = s.find("if (prefill_indexer_q8_) kv_pool_.csa2_certs().reset();", q4);
+    const size_t launch = s.find("ds41::csa2_prune::Csa2PrefillCertWorkspace cws{};", q4);
+    CHECK(reset != std::string::npos && launch != std::string::npos && reset < launch);
+}
+
+int main() {
+    policy();
+    sp_threshold();
+    tiles();
+    certificates();
+    runtime_order();
+    std::printf("test_force_prefill_fast_host: OK\n");
+    return 0;
+}

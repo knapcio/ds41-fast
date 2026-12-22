@@ -108,6 +108,11 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::cyclic4_ced::env_ced_c4_cont_min_m())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::cyclic4_ced::env_ced_c4_exit_layer())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(env_sp_min_m())));
+    // Picks the MoE wire protocol of small prefill chunks and the row count from which they are sharded.
+    if (const unsigned fast = ds41::force_prefill_fast::mask()) {
+        mix(0x4650464153543031ULL); // "FPFAST01"
+        mix(static_cast<uint64_t>(fast));
+    }
     mix(static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_mode())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(env_strided_enc_indexer_min_clen())));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(ds41::decode_moe_lpt::decode_moe_lpt_env_mode()))));
@@ -1490,6 +1495,20 @@ bool Ds41Tp4Runtime::init(
                              ? " WARNING: moe_two_wave needs DS41_DECODE_MOE_LPT, DS41_LPT_WORMHOLE and the two-wave ring, "
                                "inactive" : "");
         }
+    }
+    // DS41_FORCE_PREFILL_FAST (default 0): scheduling of the small prefill class, BINV=1 only.
+    {
+        using namespace ds41::force_prefill_fast;
+        const unsigned m = mask();
+        const auto bit = [m](unsigned b) { return (m & b) ? 1 : 0; };
+        const bool binv = env_batch_invariant_exact() > 0;
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_FORCE_PREFILL_FAST=%u (indexer=%d moe=%d mhc=%d sp256=%d) "
+                     "sp_min_rows=%d%s%s\n",
+                     weights_->rank(), m, bit(kIndexer), bit(kMoe), bit(kMhc), bit(kSp256),
+                     static_cast<int>(ds41::prefix_resume::sp_min_rows_from_env(binv)),
+                     recognised(std::getenv("DS41_FORCE_PREFILL_FAST"))
+                         ? "" : " WARNING: DS41_FORCE_PREFILL_FAST value not recognised, off",
+                     m != 0u && !binv ? " WARNING: needs DS41_BATCH_INVARIANT_EXACT=1, inactive" : "");
     }
     if (!init_early_work(err_out)) {
         destroy();

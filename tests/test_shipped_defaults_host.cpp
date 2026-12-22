@@ -134,6 +134,7 @@ std::vector<Row> table() {
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
         {"DS41_DECODE_M32_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask()); }},
         {"DS41_DECODE_M64_FAST", "0", kOptIn, [] { return n(ds41::m32_fast::mask() >> ds41::m32_fast::kM64Shift); }},
+        {"DS41_FORCE_PREFILL_FAST", "0", kOptIn, [] { return n(static_cast<int>(ds41::force_prefill_fast::mask())); }},
         {"DS41_ENGRAM_GATE_FAST", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_ENGRAM_GATE_FAST\")"},
         {"DS41_ENGRAM_LOOKAHEAD", "1", kOn, [] { return b(ds41::engram::engram_lookahead_enabled_from_env()); }},
         {"DS41_ENGRAM_READ_RINGS", "4", kOn, [] { return n(ds41::engram::read_rings_from_env()); }},

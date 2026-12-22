@@ -659,14 +659,15 @@ bool Ds41Tp4Runtime::forward_tokens(
     // One kernel class for BINV=1 prefill, so a short prompt gets the same bits alone and in a batch:
     //   - up to 1,024 rows run the prefill kernels at every row count (`force_prefill_class`), for one
     //     slot or many. Decode-style kernels would switch with the row count of the batch;
-    //   - from 640 rows on (sp_min_rows_from_env) the same kernels run sharded over the ranks (SP);
+    //   - from 640 rows on (sp_min_rows_from_env, 256 with DS41_FORCE_PREFILL_FAST bit 16) the same
+    //     kernels run sharded over the ranks (SP);
     //   - up to 2,048 rows, the largest batch of short prompts, KV is written in the sharded chunk's
     //     bytes and no projection reaches cuBLASLt.
     // Every input is in the forward command, so all ranks decide alike. Decode never qualifies: it has
     // no prompt length, no single-row or slice-tail head and at most kDecodeGraphMaxM rows. Vision
     // chunks and handed-over layer states always belong to one slot and keep their path, with one
-    // exception: the Engram store decides on SP by the row count alone, so a vision chunk of 640 to
-    // 1,024 rows runs SP too, on the prefill kernels like a larger vision chunk.
+    // exception: the Engram store decides on SP by the row count alone, so a vision chunk from that
+    // limit to 1,024 rows runs SP too, on the prefill kernels like a larger vision chunk.
     const bool binv_prefill = is_prefill_for_win && env_batch_invariant_exact() > 0;
     const bool binv_batch_sized = binv_prefill && M <= ds41::kPrefillBatchMaxRows;
     const bool class_chunk = binv_batch_sized && !d_init_streams4 && !vis_chunk_active_;
