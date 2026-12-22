@@ -479,18 +479,21 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 }
                 return DS41_OK;
             }
-            if ((static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagResume) != 0u) {
+            if ((static_cast<uint32_t>(spec_k_cmd) &
+                 (ds41::prefix_resume::kAdoptFlagResume | ds41::prefix_resume::kAdoptFlagL20)) != 0u) {
                 // DS41_PREFIX_RESUME: child slot = reset_slot_id, positions = {replay_start, keep_len, donor}.
+                // DS41_L20_CKPT: positions = {boundary, prompt_len, donor}.
                 // Always takes part in the all-rank vote (a malformed command votes "no"); a failed
                 // vote rolls the child back locally and is not an error.
                 const bool well_formed = positions.size() >= 3u;
+                const bool l20 = (static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagL20) != 0u;
                 bool committed = false;
                 if (!prefix_resume_apply_and_vote_locked(
                         engine, reset_slot_id,
                         well_formed ? positions[2] : -1,
                         well_formed ? positions[0] : 0,
-                        well_formed ? positions[1] : 0,
-                        &committed)) {
+                        well_formed ? positions[l20 ? 0 : 1] : 0,
+                        &committed, well_formed && l20 ? positions[1] : 0)) {
                     return DS41_ERR_INTERNAL;
                 }
                 return DS41_OK;

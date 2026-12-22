@@ -804,6 +804,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (cfg->rank == 0 && eng->prefix_micro_cont_enabled) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_MICRO_CONT=1\n");
                 }
+                eng->l20_ckpt_enabled = eng->prefix_micro_cont_enabled && eng->tp4_runtime.l20_ckpt_active();
+                if (cfg->rank == 0 && eng->l20_ckpt_enabled) {
+                    const auto& st = eng->tp4_runtime.l20_ckpt_store();
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_L20_CKPT=1 (step %d, %llu MiB per rank)\n", st.step(),
+                                 static_cast<unsigned long long>(st.capacity() >> 20));
+                }
 
                 uint64_t pack_agree_h = 14695981039346656037ULL;
                 pack_agree_h = fnv1a_update(pack_agree_h, hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
@@ -1024,6 +1030,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         ds41::wormhole::c1_rdma_stripe_env()); stripe_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, &stripe_tag, sizeof(stripe_tag));
+                }
+                // DS41_L20_CKPT: all ranks keep the same checkpoints and know kAdoptFlagL20.
+                if (const uint64_t l20_tag = eng->tp4_runtime.l20_ckpt_startup_tag(); l20_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &l20_tag, sizeof(l20_tag));
                 }
                 // DS41_DECODE_M64_FAST bit 8: two waves instead of four for the MoE AllReduce of 33..64 rows.
                 local_agree.binary_digest_u64 = ds41::m32_fast::fold_startup_agreement(
@@ -2069,6 +2079,23 @@ static ds41_status_t ds41_engine_submit_internal(
 #endif
             if (resume_plan.found) park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
         }
+        // DS41_L20_CKPT: a prompt that leaves a cached one shortly before its end. From here on the plan
+        // is an ordinary resume: same child slot, donor pin, KV budget, vote and fallback.
+        if (prefix_ok && img_marks.empty() && engine->l20_ckpt_enabled && prompt_len > 0 &&
+            prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+            !(park_match.found && park_match.exact_full_prompt)) {
+            const int32_t P = static_cast<int32_t>(prompt_len);
+            int32_t donor = -1;
+            const auto p = plan_l20_resume_locked(
+                engine, prompt_tokens, prompt_len, req_salt_id,
+                resume_plan.found ? resume_plan.replay_rows() : (park_match.found ? P - park_match.hit_len : P), &donor);
+            if (p.found) {
+                resume_plan = p;
+                resume_donor = donor;
+                resume_unsafe = false;
+                park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
+            }
+        }
         // DS41_PREFIX_INFLIGHT_SHARE: running requests are donors too (choose_live_donor). One that
         // already holds the shared prefix is resumed from right below, like a parked slot. One that
         // still prefills it makes this request wait: it is admitted with a slot and a full cold KV
@@ -2785,6 +2812,8 @@ static ds41_status_t ds41_engine_submit_internal(
             r.prefill_done = resume_plan.replay_start;
             r.next_pos = resume_plan.replay_start;
             r.resume_first_chunk = resume_plan.first_chunk;
+            r.resume_force_class = resume_plan.force_prefill_class;
+            r.micro_cont = resume_plan.micro;
             r.resume_no_park = resume_unsafe;
             r.exact_prefix_hit_pending_sample = false;
             r.prompt_ckpt_len = 0;

@@ -251,6 +251,8 @@ struct ds41_engine_t {
     // DS41_PREFIX_MICRO_CONT (default 1): checkpoint continuations of <= 1024 rows.
     // ds41_engine_create clears it if this configuration cannot run them exactly.
     bool prefix_micro_cont_enabled = ds41::prefix_resume::micro_cont_enabled_from_env();
+    // DS41_L20_CKPT (default 0): resume from Layer-20 checkpoints below a prompt end. Set at init.
+    bool l20_ckpt_enabled = false;
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
     // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).
     int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();

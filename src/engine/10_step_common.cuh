@@ -1289,12 +1289,15 @@ inline bool adopt_parked_slot_lockstep_locked(
 // read-only copies of the donor's page-table entries for [0, keep_len), its own zeroed
 // rings/carries, and the donor's Engram token history [0, replay_start).
 // On failure the caller resets the child (which drops the page references).
+// DS41_L20_CKPT (kAdoptFlagL20): l20_prompt_len > 0 is the length of the new prompt, and replay_start ==
+// keep_len is the boundary. The child then takes the donor's Layer-20 checkpoint instead of a write redirect.
 inline bool apply_prefix_resume_locked(
     ds41_engine_t* engine,
     int32_t child_slot,
     int32_t donor_slot,
     int32_t replay_start,
-    int32_t keep_len
+    int32_t keep_len,
+    int32_t l20_prompt_len = 0
 ) {
     if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return false;
     const size_t n_slots = engine->slot_checkpoints.size();
@@ -1304,7 +1307,10 @@ inline bool apply_prefix_resume_locked(
     }
     if (engine->tp4_runtime.slot_state_faulted(donor_slot)) return false; // votes "no" (quarantine)
     const auto& dhist = engine->slot_history[static_cast<size_t>(donor_slot)];
-    if (replay_start <= 0 || keep_len <= replay_start || dhist.size() < static_cast<size_t>(keep_len)) return false;
+    if (replay_start <= 0 || (l20_prompt_len > 0 ? keep_len != replay_start : keep_len <= replay_start) ||
+        dhist.size() < static_cast<size_t>(keep_len)) {
+        return false;
+    }
     if (!engine->tp4_runtime.kv_pool().share_prefix_pages(child_slot, donor_slot, keep_len)) {
         std::fprintf(stderr, "[ds41_engine] rank=%u share_prefix_pages(child=%d, donor=%d, w=%d) failed\n",
                      engine->cfg.rank, child_slot, donor_slot, keep_len);
@@ -1313,7 +1319,13 @@ inline bool apply_prefix_resume_locked(
     // share_prefix_pages synchronized the stream: a running donor's chunk has reported by now.
     if (engine->tp4_runtime.slot_state_faulted(donor_slot)) return false;
     std::string rerr;
-    if (!engine->tp4_runtime.arm_prefix_resume(child_slot, replay_start, keep_len, &rerr)) {
+    if (l20_prompt_len > 0) {
+        if (!engine->tp4_runtime.prepare_l20_resume(child_slot, donor_slot, keep_len, l20_prompt_len, &rerr)) {
+            std::fprintf(stderr, "[ds41_engine] rank=%u prepare_l20_resume(slot=%d, donor=%d, c=%d, P=%d) failed: %s\n",
+                         engine->cfg.rank, child_slot, donor_slot, keep_len, l20_prompt_len, rerr.c_str());
+            return false;
+        }
+    } else if (!engine->tp4_runtime.arm_prefix_resume(child_slot, replay_start, keep_len, &rerr)) {
         std::fprintf(stderr, "[ds41_engine] rank=%u arm_prefix_resume(slot=%d, s=%d, w=%d) failed: %s\n",
                      engine->cfg.rank, child_slot, replay_start, keep_len, rerr.c_str());
         return false;
@@ -1334,22 +1346,25 @@ inline bool apply_prefix_resume_locked(
 // (ds41::prefix_resume::run_resume_admission): apply + vote; on a "no" vote every rank resets the
 // child locally and a second vote acknowledges the rollback. Returns false (fatal on every rank)
 // if a vote transport failed or any rank could not reset; *committed tells whether it resumed.
+// With l20_prompt_len > 0 the ranks that agreed then run layers 20..39 below the boundary together; a
+// failure there is fatal like that of any forward.
 inline bool prefix_resume_apply_and_vote_locked(
     ds41_engine_t* engine,
     int32_t child_slot,
     int32_t donor_slot,
     int32_t replay_start,
     int32_t keep_len,
-    bool* committed
+    bool* committed,
+    int32_t l20_prompt_len = 0
 ) {
     if (committed) *committed = false;
     if (!admission_preflush_all_ranks_locked(engine, "prefix_resume")) return false;
-    bool local_ok = false;
+    bool local_ok = false, resumed = false;
     const bool ok = ds41::kv_vmm::run_vmm_guarded_admission(
         engine->kv_vmm_enabled,
         [&]() noexcept { return kv_vmm_is_faulted(engine); },
         [&]() {
-            local_ok = apply_prefix_resume_locked(engine, child_slot, donor_slot, replay_start, keep_len);
+            local_ok = apply_prefix_resume_locked(engine, child_slot, donor_slot, replay_start, keep_len, l20_prompt_len);
             return local_ok;
         },
         [&](bool mine, bool* all_ok) {
@@ -1366,13 +1381,27 @@ inline bool prefix_resume_apply_and_vote_locked(
             latch_kv_vmm_fatal_locked(engine, "prefix_resume admission FATAL");
             abort_cluster_fatal_locked(engine);
         },
-        committed);
+        &resumed);
     if (!ok) {
         std::fprintf(stderr, "[ds41_engine] rank=%u prefix_resume admission FATAL (vote transport or rollback failed)\n",
                      engine->cfg.rank);
         abort_cluster_fatal_locked(engine);
+        return false;
     }
-    return ok;
+    if (resumed && l20_prompt_len > 0) {
+        std::string rerr;
+        bool ran = false; // an exception on one rank must not leave the others waiting in a collective
+        try { ran = engine->tp4_runtime.run_l20_resume(child_slot, &rerr); } catch (...) {}
+        if (!ran) {
+            std::fprintf(stderr, "[ds41_engine] rank=%u run_l20_resume(slot=%d, c=%d, P=%d) FATAL: %s\n",
+                         engine->cfg.rank, child_slot, keep_len, l20_prompt_len, rerr.c_str());
+            abort_cluster_fatal_locked(engine);
+            return false;
+        }
+        if (engine->cluster.is_active() && engine->cfg.rank == 0) engine->cluster.note_collective_sync();
+    }
+    if (committed) *committed = resumed;
+    return true;
 }
 
 // Rank 0: broadcast + local resume of the freshly allocated `child_slot` from `donor_slot`, a parked
@@ -1389,16 +1418,18 @@ inline bool resume_child_from_parked_lockstep_locked(
 ) {
     if (committed) *committed = false;
     if (!plan.found) return true;
+    const bool l20 = plan.level == ds41::prefix_resume::kLevelL20;
     if (engine->cluster.is_active() && engine->cfg.rank == 0) {
         if (!engine->cluster.broadcast_adopt_parked(
-                child_slot, static_cast<int32_t>(ds41::prefix_resume::kAdoptFlagResume),
-                plan.replay_start, plan.keep_len, donor_slot)) {
+                child_slot, static_cast<int32_t>(l20 ? ds41::prefix_resume::kAdoptFlagL20 : ds41::prefix_resume::kAdoptFlagResume),
+                plan.replay_start, l20 ? plan.prompt_len : plan.keep_len, donor_slot)) {
             abort_cluster_fatal_locked(engine);
             return false;
         }
     }
     bool ok = false;
-    if (!prefix_resume_apply_and_vote_locked(engine, child_slot, donor_slot, plan.replay_start, plan.keep_len, &ok)) {
+    if (!prefix_resume_apply_and_vote_locked(engine, child_slot, donor_slot, plan.replay_start, plan.keep_len, &ok,
+                                             l20 ? plan.prompt_len : 0)) {
         return false;
     }
     if (!ok) return true;
@@ -1412,11 +1443,14 @@ inline bool resume_child_from_parked_lockstep_locked(
     //           rows writing [w, s+C), so [0, s+C) is strict; level 2 keeps only the donor's
     //           strict prefix below s and freezes.
     //   relaxed: donor entries [0, w); the replay chunks extend it from there.
+    //   DS41_L20_CKPT leaves the state of a checkpoint at the boundary.
     if (static_cast<size_t>(child_slot) < engine->slot_resume_prov.size() &&
         static_cast<size_t>(donor_slot) < engine->slot_resume_prov.size()) {
         auto pv = engine->slot_resume_prov[static_cast<size_t>(donor_slot)];
         const int32_t C = engine->max_prefill_chunk;
-        if (plan.level == ds41::prefix_resume::kLevelStrict) {
+        if (l20) {
+            pv.adopt_checkpoint(plan.keep_len);
+        } else if (plan.level == ds41::prefix_resume::kLevelStrict) {
             pv.strict_end = plan.replay_start + C;
             pv.strict_chunk = C;
             pv.strict_frozen = false;
@@ -1429,6 +1463,35 @@ inline bool resume_child_from_parked_lockstep_locked(
     }
     if (committed) *committed = true;
     return true;
+}
+
+// DS41_L20_CKPT (rank 0): the parked donor whose Layer-20 checkpoint leaves the least work, if that is less
+// than prefilling `other_rows` rows on what the parked slots offer otherwise. Text only.
+inline ds41::prefix_resume::Plan plan_l20_resume_locked(
+    const ds41_engine_t* engine, const int32_t* prompt, size_t prompt_len, uint64_t salt_id, int32_t other_rows, int32_t* donor_slot
+) {
+    namespace l20 = ds41::l20_ckpt;
+    ds41::prefix_resume::Plan best{};
+    // No other wide forward may run while a prefill chunk is suspended (DS41_PREFILL_SLICE).
+    if (!engine->l20_ckpt_enabled || engine->slice.active()) return best;
+    const auto th = prefix_dispatch_thresholds(engine);
+    uint64_t best_lru = 0u;
+    for (const auto& c : engine->parked_mgr.lcp_candidates_in_namespace(prompt, prompt_len, l20::kGranule,
+                                                                        engine->cache_namespace_id, salt_id)) {
+        const size_t s = static_cast<size_t>(c.slot_id);
+        if (c.slot_id < 0 || s >= engine->slot_resume_prov.size()) continue;
+        if (s < engine->slot_images.size() && !engine->slot_images[s].empty()) continue;
+        const int32_t lcp = std::min({c.lcp, c.kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(c.slot_id)});
+        const l20::Plan p = l20::plan(engine->tp4_runtime.l20_ckpt_meta(c.slot_id), lcp, static_cast<int32_t>(prompt_len),
+                                      engine->max_prefill_chunk, engine->slot_resume_prov[s], th);
+        if (!l20::beats(p, other_rows)) continue;
+        if (!best.found || p.boundary > best.keep_len || (p.boundary == best.keep_len && c.lru_tick > best_lru)) {
+            best = l20::as_resume_plan(p, lcp);
+            *donor_slot = c.slot_id;
+            best_lru = c.lru_tick;
+        }
+    }
+    return best;
 }
 
 // Prefix-cache outcome counters of one request, once its reuse is final: at admission, or for a
@@ -1701,6 +1764,7 @@ inline bool apply_prefix_share_locked(
         }
     }
     clear_slot_checkpoints_locked(engine, child_slot);
+    engine->tp4_runtime.l20_ckpt_inherit(child_slot, donor_slot, hit_len);
     return true;
 }
 
