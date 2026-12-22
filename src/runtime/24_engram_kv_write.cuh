@@ -237,6 +237,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             const int c_need = (h_positions[m] + 1) / ratio;
             auto& mx = max_c_per_slot[h_slot_ids[m]];
             if (c_need > mx) mx = c_need;
+            kv_pool_.csa2_certs().note_write(h_slot_ids[m], src_idx, h_positions[m] / ratio);
         }
         for (const auto& [slot, c_need] : max_c_per_slot) {
             if (c_need > 0) {

@@ -200,6 +200,7 @@
 1 ds41_csa2_longctx.cuh: M >= 16
 1 ds41_csa2_longctx.cuh: kLctxMaxFlashSplits = 32
 1 ds41_csa2_longctx.cuh: kLctxMaxPivCand = 4096
+1 ds41_csa2_longctx.cuh: kPrefillIndexerQ8MinM = 384
 1 ds41_csa2_prefill_prune.cuh: kCachedUbMaxPages = 1024
 1 ds41_csa2_prefill_prune.cuh: kDefaultMinCompressedLen = 16384
 1 ds41_csa2_prefill_prune.cuh: kDefaultMinContext = 16384

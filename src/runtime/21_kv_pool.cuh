@@ -637,6 +637,7 @@ bool Ds41KvPool::ensure_vmm_local_free_pages_(int need_free, cudaStream_t stream
 }
 
 void Ds41KvPool::destroy(bool force_preserve) {
+    csa2_certs_.reset();
     const bool preserve_transfer_buffers = vmm_destroy_(force_preserve);
     auto freep = [preserve_transfer_buffers](auto*& p) {
         if (p) {
@@ -699,6 +700,7 @@ void Ds41KvPool::destroy(bool force_preserve) {
 
 bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
     if (slot_id < 0 || slot_id >= max_slots_) return false;
+    csa2_certs_.invalidate_slot(slot_id);
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
     const cudaStream_t s = (stream != nullptr) ? stream : stream_;
     const bool touches_forks =
@@ -878,6 +880,7 @@ bool Ds41KvPool::queue_c1_rollback(const c1_pipe::Plan& p, c1_pipe::Device* dev,
     if (!dev || p.slot < 0 || p.slot >= max_slots_ || !slot_snap_valid_[p.slot] || slot_snap_base_pos_[p.slot] != p.base ||
         slot_snap_k_[p.slot] < p.primary - 1 || slot_seq_len_[p.slot] != p.base + p.primary ||
         num_active_forks_ != p.forks) return false;
+    csa2_certs_.rewind_slot(p.slot, p.base);
     for (int i = 0; i < num_active_forks_; ++i) {
         if (fork_src_slot(i) != p.slot || fork_dst_slot(i) != p.fork_slot[i] ||
             fork_j_star(i) != p.depth[i] || fork_base_pos(i) != p.base || fork_len(i) != p.fork_len[i]) return false;
@@ -903,6 +906,7 @@ bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bo
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
     const int old_len = slot_seq_len_[slot_id];
     if (new_len > old_len) return false;
+    csa2_certs_.rewind_slot(slot_id, new_len);
 
     const bool had_snap = (slot_snap_valid_[slot_id] != 0u);
     const int base_pos = slot_snap_base_pos_[slot_id];
@@ -1079,6 +1083,7 @@ bool Ds41KvPool::prepare_fork_slots(
         if (flen < 1 || flen > ds41::ytree_p28a::kMaxForkLen || (f && flen != 1)) {
             return false;
         }
+        csa2_certs_.invalidate_slot(fork_slots[f]);
         resolved_lens[f] = flen;
         for (int g = 0; g < f; ++g) {
             if (fork_slots[f] == fork_slots[g]) return false;
@@ -1468,7 +1473,10 @@ bool Ds41KvPool::finish_fork_slot(int src_slot, int fork_slot, bool took_sibling
 }
 
 void Ds41KvPool::set_slot_seq_len(int slot_id, int new_seq_len) {
-    if (slot_id >= 0 && slot_id < max_slots_) slot_seq_len_[slot_id] = new_seq_len;
+    if (slot_id >= 0 && slot_id < max_slots_) {
+        if (new_seq_len < slot_seq_len_[slot_id]) csa2_certs_.rewind_slot(slot_id, new_seq_len);
+        slot_seq_len_[slot_id] = new_seq_len;
+    }
 }
 
 int Ds41KvPool::slot_seq_len(int slot_id) const noexcept {
@@ -1482,6 +1490,7 @@ int Ds41KvPool::slot_comp_len(int slot_id, int src_idx) const noexcept {
 
 void Ds41KvPool::set_slot_comp_len(int slot_id, int src_idx, int new_comp_len) {
     if (slot_id >= 0 && slot_id < max_slots_ && src_idx >= 0 && src_idx < kNumKvSources) {
+        if (new_comp_len < slot_comp_len_[slot_id][src_idx]) csa2_certs_.note_write(slot_id, src_idx, new_comp_len);
         slot_comp_len_[slot_id][src_idx] = new_comp_len;
     }
 }
@@ -1499,6 +1508,7 @@ void Ds41KvPool::release_page_(int32_t page) {
 }
 
 bool Ds41KvPool::share_prefix_pages(int dst_slot, int src_slot, int len) {
+    csa2_certs_.invalidate_slot(dst_slot);
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
     if (dst_slot < 0 || dst_slot >= max_slots_ || src_slot < 0 || src_slot >= max_slots_ ||
         dst_slot == src_slot || len <= 0 || (len % (2 * kKvPageTokens)) != 0 ||
@@ -1591,6 +1601,7 @@ bool Ds41KvPool::cow_shared_tail_pages_(int slot_id, cudaStream_t stream) {
 }
 
 bool Ds41KvPool::clone_prefix_pages(int dst_slot, int src_slot, int len, const int32_t* comp_lens) {
+    csa2_certs_.invalidate_slot(dst_slot);
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
     if (dst_slot < 0 || dst_slot >= max_slots_ || src_slot < 0 || src_slot >= max_slots_ ||
         dst_slot == src_slot || len <= 0 || comp_lens == nullptr ||

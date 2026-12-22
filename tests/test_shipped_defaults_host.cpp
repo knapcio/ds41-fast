@@ -25,6 +25,7 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_conc_unify.hpp"
+#include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_decode_ar_overlap.hpp"
 #include "ds41_decode_graph.hpp"
@@ -176,6 +177,7 @@ std::vector<Row> table() {
         {"DS41_C64_COPY_ONLY", "1", kOn, [] { return b(ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY"))); }},
         {"DS41_SPEC_MEM", "0", kOptIn, [] { return b(ds41::explicit_opt_in("DS41_SPEC_MEM")); }},
         {"DS41_PB_CERT_BV", "0", kOptIn, {}, flags, "env_flag_with_alias(\"DS41_PB_CERT_BV\", nullptr, false)"},
+        {"DS41_PREFILL_INDEXER_Q8", "0", kOptIn, [] { return b(ds41::csa2_prune::env_prefill_indexer_q8()); }},
         {"DS41_HYBRID_TOPRACE", "0", kOptIn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().hybrid_toprace); }},
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},

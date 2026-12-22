@@ -693,6 +693,7 @@ inline bool nvme_kv_apply_restore_locked(
         }
     }
 
+    pool.csa2_certs().invalidate_slot(c.slot); // the index keys came from the file
     for (int src = 0; src < ds41::kNumKvSources; ++src) {
         pool.set_slot_comp_len(c.slot, src, m.len / ds41::kKvCompressRatios[src]);
     }

@@ -112,6 +112,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_CONC_UNIFY` | `1` | on | Unified concurrent-decode C=2..64 profile (wide-fused CertINT8 M<=96, K0 crossover disabled, blk=3, profiled budget C<=64, DSpark M3 M<=16) |
 | `DS41_SPEC_MEM` | `0` | opt-in | Persistent speculative memory |
 | `DS41_PB_CERT_BV` | `0` | opt-in | Certified block verification |
+| `DS41_PREFILL_INDEXER_Q8` | `0` | opt-in | Eight-query prefill indexer kernels and page certificates kept across chunks |
 | `DS41_HYBRID_TOPRACE` | `0` | opt-in | Hybrid top-race sampling |
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
@@ -254,6 +255,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_ROUTER_SORT4` | `1` | Router top-6 selection with integer keys and sorted groups of four (decode, and prefill batches that use the decode router). Bit-identical to the original scan, so ranks may differ. `0` = original scan. |
 | `DS41_ENGRAM_GATE_FAST` | `1` | Engram gate with precomputed `q_weight * k_weight` (only when every product is exact in FP32) and a shorter FP64 reduction in the same tree order. Bit-identical. Adds 80&nbsp;KB per Engram layer. `0` = original kernel. |
 | `DS41_LONGCTX_CERT_PRUNE` | `1` | Certified `0-ULP` long-context CSA2 candidate pruning. Set `0` to disable. |
+| `DS41_PREFILL_INDEXER_Q8` | `0` | Prefill CSA2 indexer (layers 2, 8, 14) for launches of at least 384 rows. `1` = kernels that score 8 queries per block with 2 key pages in flight, and page certificates that are kept between prefill chunks, so that only new pages are certified (one slot at a time: a chunk of another slot certifies all of its pages). `0` = 4-query kernels, all certificates rebuilt for every call. The top-512 indices are identical, so ranks may differ. Read at startup; adds 228&nbsp;bytes of memory per 64-entry index page of `max_model_len` (3.6&nbsp;MiB at 1M positions). Opt-in until it is measured on GB10 (`make test-prefill-indexer-q8-gpu`). |
 | `DS41_ENGRAM_PRIO_L1` | `2` | L1→L14 Engram NVMe pipeline serialization (`0` = parallel, `1` = submit-pipelined, `2` = strict serialize). |
 | `DS41_ENGRAM_READ_RINGS` | `4` | io_uring readers that share one L1 Engram read of at least 4,096 rows in a first (non-lookahead) prefill chunk. `1` = single reader, at most `6`. Local I/O only, output is identical. |
 | `DS41_ENGRAM_DRAFT_PREFETCH_FORKS` | `1` | Prefetch Engram L1 rows for chosen fork branches during draft rollout. Set `0` to disable. |
