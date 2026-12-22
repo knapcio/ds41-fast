@@ -1747,8 +1747,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (h_slot_q[i] != h_slot_q[0]) { all_same_slot_q = false; break; }
                 }
                 const bool is_full_scan_layer = (layer_id <= kCandidateSourceLayer || max_c_len_q <= ds41::longctx::cand::max_keys);
-                const bool grouped_decode = use_longctx && env_longctx_shared_idx() &&
-                    csa2_shared_decode(cfg_.csa2_shared_bigm, forward_is_prefill_ || force_prefill_kernels, M_q);
+                // DS41_CSA2_SHARED_BIGM: forward_tokens packed the row groups of all M rows for this step.
+                const bool grouped_decode =
+                    use_longctx && d_csa2_groups_ != nullptr && !force_prefill_kernels && M_q == M;
                 const bool is_prefill_idx = !grouped_decode && (M_q >= 64 || force_prefill_kernels);
                 bool lctx_dispatched = false;
 
@@ -1836,7 +1837,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                     d_topk_q, d_topk_n_q, d_cand_blk_q, d_cand_cnt_q,
                                     M_q, layer_id, ratio, W);
                             } else {
-                                auto launch_rows = [&](int m0, int cm, int qg_eff, LctxQueryGroups groups = {}) {
+                                auto launch_rows = [&](int m0, int cm, int qg_eff, const LctxQueryGroups* groups = nullptr) {
                                     ds41::longctx::launch_decode_indexer_mxf4_radix(
                                         d_iq_packed_ + m0, d_iw_ + static_cast<size_t>(m0) * kIndexHeads,
                                         d_slot_q + m0, d_pos_q + m0,
@@ -1852,10 +1853,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                         /*qgrp_override=*/qg_eff, /*fork_aware=*/shared_idx, cert_prune, groups);
                                 };
                                 if (grouped_decode) {
-                                    for_each_lctx_grouped_tile(h_slot_q, M_q, lctx_ws_max_m_,
-                                        [&](int first, int count, LctxQueryGroups groups) {
-                                            launch_rows(first, count, groups.width, groups);
-                                        });
+                                    for_each_lctx_group_tile(M_q, lctx_ws_max_m_, [&](int tile, int first, int count) {
+                                        launch_rows(first, count, 0, d_csa2_groups_ + tile);
+                                    });
                                 } else if (small_decode) {
                                     // One fixed grid even for interleaved forks. Page identity and
                                     // causal ends come from replay-time slot_ids and positions.

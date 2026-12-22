@@ -691,6 +691,13 @@ bool Ds41Tp4Runtime::forward_tokens(
     const bool use_dec_meta_slab =
         (M <= kDecodeGraphMaxM) && !use_inline_win_prev &&
         (d_dec_meta_slab_ != nullptr) && (h_dec_meta_slab_ != nullptr);
+    // DS41_CSA2_SHARED_BIGM: the indexers of this step take their row groups from the slab.
+    const int csa2_tiles = lctx_group_tiles(M, lctx_ws_max_m_);
+    const bool csa2_grouped =
+        use_dec_meta_slab && csa2_shared_decode(cfg_.csa2_shared_bigm, gin.is_prefill, M) &&
+        env_longctx_opt() && env_longctx_shared_idx() &&
+        (kv_pool_.d_idx_k_packed_pool() != nullptr) && (d_iq_packed_ != nullptr) &&
+        csa2_tiles > 0 && csa2_tiles <= kLctxMaxTiles;
 
     struct DecodeMetaSlabScopeGuard {
         Ds41Tp4Runtime* rt = nullptr;
@@ -706,7 +713,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         uint64_t* s_sample_pos     = nullptr;
         float*    s_sample_temps   = nullptr;
         int32_t*  s_batch_win_prev = nullptr;
-        DecodeMetaSlabScopeGuard(Ds41Tp4Runtime* r, bool enable) noexcept : rt(r), active(enable) {
+        DecodeMetaSlabScopeGuard(Ds41Tp4Runtime* r, bool enable, bool csa2_groups) noexcept
+            : rt(r), active(enable) {
             if (active && rt && rt->d_dec_meta_slab_) {
                 s_slot_ids       = rt->d_slot_ids_;
                 s_positions      = rt->d_positions_;
@@ -731,6 +739,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_sample_pos_     = slab->sample_pos;
                 rt->d_sample_temps_   = slab->sample_temps;
                 rt->d_batch_win_prev_ = slab->batch_win_prev;
+                rt->d_csa2_groups_    = csa2_groups ? slab->csa2_groups : nullptr;
             }
         }
         ~DecodeMetaSlabScopeGuard() noexcept { restore(); }
@@ -747,11 +756,12 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_sample_pos_     = s_sample_pos;
                 rt->d_sample_temps_   = s_sample_temps;
                 rt->d_batch_win_prev_ = s_batch_win_prev;
+                rt->d_csa2_groups_    = nullptr;
                 active = false;
             }
         }
     };
-    DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab};
+    DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab, csa2_grouped};
 
     // Pass 15Q: Ensure decode never inherits a persisting L2 reservation from a prior prefill,
     // pre-arm persisting L2 ONCE before the layer loop for qualifying prefill (never inside per-layer W2!),
@@ -1062,6 +1072,11 @@ bool Ds41Tp4Runtime::forward_tokens(
         } else {
             h_slab->fork_meta.num_forks = 0;
         }
+        if (csa2_grouped &&
+            pack_lctx_query_groups(slot_ids, M, lctx_ws_max_m_, h_slab->csa2_groups, kLctxMaxTiles) != csa2_tiles) {
+            if (err_out) *err_out = "CSA2 row groups do not match the indexer tiles";
+            return false;
+        }
         fill_win_prev_small(h_slab->batch_win_prev);
         const size_t slab_copy_bytes = ds41::p17g::decode_meta_slab_copy_bytes(M, /*include_win_prev=*/true);
         fwd_dma_guard.armed = true;
@@ -1280,7 +1295,6 @@ bool Ds41Tp4Runtime::forward_tokens(
             DecodeGraphKey gkey_base{};
             gkey_base.M                  = M;
             gkey_base.short_ctx          = (max_pos_batch < 32) ? 1u : 0u;
-            gkey_base.all_same_slot      = (M >= 64 && all_same_slot) ? 1u : 0u;
             gkey_base.has_spec_snapshot  = kv_pool_.has_active_fork() ? 2u : (kv_pool_.has_any_spec_snapshot() ? 1u : 0u);
             gkey_base.do_head            = do_head ? 1u : 0u;
             gkey_base.engram_mask        = 0u;
@@ -1311,15 +1325,12 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (lmhead_pdl_enabled_ ? 0x40u : 0x00u));
             gkey_base.longctx_flags = lctx_on ? (env_longctx_shared_idx() ? 1u : 0u) |
                                                 (env_longctx_cert_prune() ? 2u : 0u) : 0u;
-            // Captured tile offsets depend on run boundaries, never on physical slot IDs.
-            if (lctx_on && env_longctx_shared_idx() &&
-                csa2_shared_decode(cfg_.csa2_shared_bigm, gin.is_prefill, M) &&
-                (gkey_base.short_idx_skip & 3u) != 3u) {
-                gkey_base.longctx_flags |= 4u;
-                gkey_base.lctx_runs = lctx_run_mask(slot_ids, M);
-            } else {
-                gkey_base.lctx_runs = lctx_decode_graph_mask(lctx_on, all_same_slot, gkey_base.short_idx_skip);
-            }
+            // Grouped tiles read the row layout from the slab: one graph per M for every split between slots.
+            if (csa2_grouped) gkey_base.longctx_flags |= 4u;
+            const DecodeSlotLayout slot_layout =
+                decode_slot_layout(M, all_same_slot, lctx_on, csa2_grouped, gkey_base.short_idx_skip);
+            gkey_base.all_same_slot      = slot_layout.one_slot;
+            gkey_base.mixed_slots        = slot_layout.mixed_slots;
             gkey_base.generation         = decode_graphs_.generation();
 
             struct PreloadScopeGuard {

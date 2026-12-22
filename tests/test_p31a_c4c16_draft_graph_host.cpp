@@ -14,64 +14,6 @@ struct Destroy {
 using Decode = SpeculativeDecodeGraphCacheT<int, Destroy>;
 using Draft = DsparkFullGraphCacheT<DsparkFullGraphKey, DsparkFullGraphKeyHash, int, Destroy>;
 
-void grouped_decode_tiles() {
-    static_assert(!csa2_shared_decode(true, false, 8));
-    static_assert(!csa2_shared_decode(false, false, 192));
-    static_assert(!csa2_shared_decode(true, true, 192));
-    static_assert(!csa2_shared_decode(true, false, 193));
-    static_assert(csa2_cert_layer(2) && csa2_cert_layer(8) && csa2_cert_layer(14));
-    static_assert(!csa2_cert_layer(20) && !csa2_cert_layer(24));
-    for (int m = 9; m <= 192; ++m) {
-        assert(csa2_shared_decode(true, false, m));
-        for (int pattern = 0; pattern < 5; ++pattern) {
-            std::vector<int32_t> slots(m);
-            for (int i = 0; i < m; ++i)
-                slots[i] = pattern == 0 ? 1 : pattern == 1 ? i % 3 :
-                           pattern == 2 ? i / 3 : pattern == 3 ? (i / 9) % 4 : (i / 5 + i / 7) % 16;
-            for (int cap : {1, 8, 16, 32, 64}) {
-                int next = 0, groups_seen = 0;
-                for_each_lctx_grouped_tile(slots.data(), m, cap, [&](int first, int n, LctxQueryGroups g) {
-                    assert(first == next && n > 0 && n <= cap && n <= 32);
-                    assert(g.count > 0 && g.count <= n && g.offsets[g.count] == n);
-                    assert(g.width == 1 || g.width == 2 || g.width == 4 || g.width == 8);
-                    for (int j = 0; j < g.count; ++j) {
-                        ++groups_seen;
-                        int lo = first + g.offsets[j], hi = first + g.offsets[j+1];
-                        assert(lo == next && lo < hi && hi - lo <= g.width && hi <= m);
-                        while (next < hi) {
-                            assert(slots[next] == slots[lo]);
-                            ++next;
-                        }
-                    }
-                });
-                assert(next == m);
-                if (cap >= 8 && pattern == 2) assert(groups_seen == (m + 2) / 3);
-            }
-        }
-    }
-
-    // Same physical IDs can have different run layouts on graph replay.
-    // Changes in any mask word must distinguish captures even in segment C.
-    std::vector<int32_t> slots(192, 0);
-    DecodeGraphKey key{};
-    key.M = 192;
-    key.longctx_flags = 7;
-    for (int boundary : {1, 63, 64, 127, 128, 191}) {
-        std::fill(slots.begin(), slots.end(), 0);
-        std::fill(slots.begin() + boundary, slots.end(), 1);
-        auto other = key;
-        other.lctx_runs = lctx_run_mask(slots.data(), key.M);
-        assert(other.lctx_runs[boundary/64] == (uint64_t{1} << (boundary%64)));
-        assert(!(key == other));
-        for (auto& s : slots) s += 4;
-        assert(other.lctx_runs == lctx_run_mask(slots.data(), key.M));
-        assert(make_decode_graph_segment_key(key, kDecodeGraphSegmentA, 0) ==
-               make_decode_graph_segment_key(other, kDecodeGraphSegmentA, 0));
-        assert(!(make_decode_graph_segment_key(key, kDecodeGraphSegmentC, 0) ==
-                 make_decode_graph_segment_key(other, kDecodeGraphSegmentC, 0)));
-    }
-}
-
 void decode_windows() {
     Decode cache;
     struct Window { int batch, low, high; };
@@ -101,11 +43,13 @@ void decode_windows() {
                     k.generation = cache.generation();
                     k.has_spec_snapshot = 1;
                     k.short_idx_skip = decode_short_idx_skip_mask(pos, true);
-                    k.lctx_runs = lctx_decode_graph_mask(true, false, k.short_idx_skip);
+                    const auto layout = decode_slot_layout(m, false, true, false, k.short_idx_skip);
+                    k.all_same_slot = layout.one_slot;
+                    k.mixed_slots = layout.mixed_slots;
                     k.do_head = k.keep_full_logits = 1;
                     for (int seg = 1; seg <= 3; ++seg) {
                         const auto key = make_decode_graph_segment_key(k, seg, 3);
-                        assert(key.lctx_runs[0] == ((seg == 3 && pos > 511) || (seg == 2 && pos > 1024)));
+                        assert(key.mixed_slots == ((seg == 3 && pos > 511) || (seg == 2 && pos > 1024)));
                         int exec = 0;
                         if (cache.find(key, exec)) assert(exec == m * 10 + seg);
                         else if (cache.should_capture_on_miss(key)) cache.insert(key, m * 10 + seg);
@@ -262,7 +206,6 @@ void binv() {
 } // namespace
 
 int main() {
-    grouped_decode_tiles();
     decode_windows();
     eviction();
     draft_shapes();

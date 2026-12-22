@@ -399,6 +399,11 @@ $(BUILD)/test_p30c_sm121a_host: tests/test_p30c_sm121a_host.cpp include/ds41_pre
     include/ds41_block_verify.hpp include/ds41_router_l2_prefetch.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
+CSA2_GROUPS_HOST_DEPS := tests/test_csa2_groups_host.cpp include/ds41_decode_graph.hpp include/ds41_decode_attn_swa.hpp include/ds41_c1_decode.hpp include/ds41_longctx_decode.hpp include/ds41_kv_layout.hpp include/ds41_config.h
+$(BUILD)/test_csa2_groups_host: $(CSA2_GROUPS_HOST_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+test-host: $(BUILD)/test_csa2_groups_host
+
 $(BUILD)/test_p31a_c4c16_draft_graph_host: tests/test_p31a_c4c16_draft_graph_host.cpp include/ds41_decode_graph.hpp include/ds41_predraft_compact.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -762,6 +767,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p30b_rescue_zerounpack_host
 	./$(BUILD)/test_p30c_sm121a_host
 	./$(BUILD)/test_p31a_c4c16_draft_graph_host
+	./$(BUILD)/test_csa2_groups_host
 	./$(BUILD)/test_p32a_dsbody_host
 	./$(BUILD)/test_p32c_packed_only_kv_host
 	./$(BUILD)/test_p33b_b2_adapter_host
@@ -968,6 +974,9 @@ $(ASAN_BUILD)/test_w4_swa_boundary_host: tests/test_w4_swa_boundary_host.cpp inc
 $(ASAN_BUILD)/test_kv_vmm_host: $(KV_VMM_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread $< -o $@
 
+$(ASAN_BUILD)/test_csa2_groups_host: $(CSA2_GROUPS_HOST_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 ASAN_BINS := \
 	$(ASAN_BUILD)/test_kv_database_host \
 	$(ASAN_BUILD)/test_kv_nvme_l2_host \
@@ -1012,7 +1021,8 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_w4_swa_boundary_host \
 	$(ASAN_BUILD)/test_wfet_gumbel_host \
 	$(ASAN_BUILD)/test_core \
-	$(ASAN_BUILD)/test_kv_vmm_host
+	$(ASAN_BUILD)/test_kv_vmm_host \
+	$(ASAN_BUILD)/test_csa2_groups_host
 
 test-asan: $(ASAN_BINS)
 	@for bin in $(ASAN_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
@@ -1148,7 +1158,7 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: test-p33d-gpu
-$(BUILD)/test_p33d_longctx_gpu: tests/test_p33d_longctx_gpu.cu include/ds41_csa2_longctx.cuh include/ds41_longctx_decode.hpp include/ds41_cuda_primitives.cuh include/ds41_config.h | $(BUILD)
+$(BUILD)/test_p33d_longctx_gpu: tests/test_p33d_longctx_gpu.cu include/ds41_csa2_longctx.cuh include/ds41_longctx_decode.hpp include/ds41_decode_graph.hpp include/ds41_cuda_primitives.cuh include/ds41_config.h | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
 test-p33d-gpu: $(BUILD)/test_p33d_longctx_gpu

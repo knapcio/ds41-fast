@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Shared CSA2 page reads no longer multiply decode graphs (`DS41_CSA2_SHARED_BIGM`, still default `0`):** v0.12.0 captured one decode graph per split of the rows between streams, up to 1,296 splits for four streams, against a cache of 192 graphs. The row groups now travel in the per-step metadata copy and the kernel reads them at replay, so a row count needs one graph, as with the flag off. The kernel also divides its blocks among the groups at replay, so the GPU stays as busy as with a launch sized for them. Not yet measured on four nodes.
+
 ## v0.12.0 — 2026-12-22
 
 High-concurrency speculation scaling (`M = 192`, `1,063 tok/s` code / `730 tok/s` prose at `C=64` with `54/54` `BINV=1` Solo==Batch parity), unified `BINV=1` prefill kernel class across `M <= 2048` (cutting `C=4` TTFT from `0.40 s → 0.33 s` and restoring `C=8` to `288 tok/s` with `0-ULP` parity), live-donor in-flight prefix sharing (`3.0×` faster simultaneous shared bursts), shortest-remaining-first prefill scheduling (`-40%` median `100K` cold TTFT), cached turns from `1,025` new tokens, `max_tokens` cap raised from `32K` to `128K`, and opt-in `0-ULP` micro-continuations.
