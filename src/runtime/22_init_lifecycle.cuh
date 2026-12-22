@@ -992,11 +992,15 @@ bool Ds41Tp4Runtime::init(
     }
     // Pass 16E: Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~155-310 KiB)
     csa2_cert_max_pages_ = ((std::max(kv_pool_.max_pages_per_slot(), 64) + 63) & ~63);
+    prefill_indexer_q8_  = ds41::csa2_prune::env_prefill_indexer_q8();
     {
-        const size_t n_super = static_cast<size_t>(csa2_cert_max_pages_ / ds41::csa2_prune::kSuperPagePages);
+        // Certificates that outlive a call need one workspace per KV source.
+        const size_t n_src   = prefill_indexer_q8_ ? static_cast<size_t>(kNumKvSources) : 1u;
+        const size_t n_pages = n_src * static_cast<size_t>(csa2_cert_max_pages_);
+        const size_t n_super = n_pages / static_cast<size_t>(ds41::csa2_prune::kSuperPagePages);
         if (!alloc_z(&d_csa2_super_c_, n_super * sizeof(ds41::longctx::PackedIndexPage), "d_csa2_super_c") ||
-            !alloc_z(&d_csa2_r_lo_, static_cast<size_t>(csa2_cert_max_pages_) * sizeof(float), "d_csa2_r_lo") ||
-            !alloc_z(&d_csa2_r_hi_, static_cast<size_t>(csa2_cert_max_pages_) * sizeof(float), "d_csa2_r_hi")) {
+            !alloc_z(&d_csa2_r_lo_, n_pages * sizeof(float), "d_csa2_r_lo") ||
+            !alloc_z(&d_csa2_r_hi_, n_pages * sizeof(float), "d_csa2_r_hi")) {
             destroy();
             return false;
         }

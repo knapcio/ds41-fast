@@ -19,12 +19,18 @@
 //   Part 3: Combined 4-Rank TP4 Ring-Direct Strided Indexer + Higham CSA2
 //     Pruner (0/512 top-k diffs + 0 cand_blocks diffs across 8K..128K!) +
 //     uncontended per-rank GB10 silicon speedup BEFORE vs AFTER!
+//   Part 4: DS41_PREFILL_INDEXER_Q8
+//     - Q8 kernels (all pages, and pruned with certificates kept across chunks) against the
+//       Q4 kernels and the radix indexer at 32K..256K: identical top-512 indices and counts.
+//     - Kept certificates equal a full rebuild byte for byte after appends, rewinds and resets.
+//     - ms/call old vs new. Exit code 1: a mismatch; 3: exact, but below the 1.40x speed gate.
 //
 // Build on GB10 (spark-02 / spark-01):
 //   nvcc -std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a -I. -Iinclude \
 //     -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1 \
 //     tests/test_p16e_indexer_gpu.cu src/gpu_direct_ring.cpp -lcuda -lpthread \
-//     -o build/test_p16e_indexer_gpu
+//     -o build/test_p16e_indexer_gpu        (or: make build/test_p16e_indexer_gpu)
+// Run: build/test_p16e_indexer_gpu [1|2|4]   (make test-prefill-indexer-q8-gpu = part 4)
 // ============================================================================
 
 #include "ds41_config.h"
@@ -86,7 +92,8 @@ enum class KeyDist {
     kClusteredRope, // Realistic long-context document paragraphs (semantic NoPE + YaRN RoPE)
     kNeedle,        // Needle-in-a-haystack at start, middle, and end
     kExactTies,     // Identical keys across pages -> stress-tests smaller-index tie-break (ia < ib)
-    kUniformIid     // Adversarial uniform i.i.d. Gaussian keys (0% prunable worst-case!)
+    kUniformIid,    // Adversarial uniform i.i.d. Gaussian keys (0% prunable worst-case!)
+    kRising         // Scores rise towards the end of the context
 };
 
 __global__ void gen_idx_k_bf16_kernel(
@@ -149,7 +156,9 @@ __global__ void gen_idx_k_bf16_kernel(
         // NoPE semantic dimensions [0..63]: coherent within each 64-token page!
         for (int i = 0; i < 32; ++i) {
             const int d = d0 + i;
-            const float topic = is_hot
+            const float topic = (dist_kind == static_cast<int>(KeyDist::kRising))
+                ? (0.2f + 1.5f * static_cast<float>(pg) / static_cast<float>(num_pages))
+                : is_hot
                 ? (1.6f + 0.2f * hash_f(static_cast<uint32_t>(pg * 73 + d * 19)))
                 : (hash_f(static_cast<uint32_t>(pg * 97 + d * 31)) * 0.45f);
             const float jitter = hash_f(static_cast<uint32_t>(pos * 131 + d * 13 + 3)) * 0.08f;
@@ -1124,6 +1133,388 @@ void run_part2_and_part3_ring_direct_strided_and_combined() {
     cudaFree(d_slots_g); cudaFree(d_pos_g);
 }
 
+// ============================================================================
+// PART 4: DS41_PREFILL_INDEXER_Q8. Q8 kernels + certificates kept across chunks vs the Q4 path
+// ============================================================================
+constexpr double kQ8GateSpeedup = 1.40;
+
+struct Q8Bench {
+    static constexpr int kMaxPages = 2048; // 131,072 compressed keys = 256K tokens at ratio 2
+    static constexpr int kMaxM     = 4096;
+
+    PackedIndexPage*  d_pool      = nullptr;
+    __nv_bfloat16*    d_k_bf16    = nullptr;
+    PackedIndexPage*  d_logical   = nullptr;
+    __nv_bfloat16*    d_iq_bf16   = nullptr;
+    PackedIndexQuery* d_iq        = nullptr;
+    float*            d_iw        = nullptr;
+    int32_t*          d_slots     = nullptr;
+    int32_t*          d_pos       = nullptr;
+    int32_t*          d_pt        = nullptr;
+    int32_t*          d_topk[2]{};
+    int32_t*          d_topk_n[2]{};
+    int32_t*          d_cblk      = nullptr;
+    int32_t*          d_ccnt      = nullptr;
+    uint64_t*         d_stats     = nullptr;
+    LctxDecodeIndexerWorkspace rws{};
+    Csa2PrefillCertWorkspace   full, kept; // rebuilt per call / kept across chunks
+    std::vector<int32_t>         h_pt;
+    std::vector<PackedIndexPage> h_logical; // keys of the current context, in logical page order
+    cudaEvent_t ev0{}, ev1{};
+
+    void init() {
+        CHECK_CUDA(cudaMalloc(&d_pool,    kMaxPages * sizeof(PackedIndexPage)));
+        CHECK_CUDA(cudaMalloc(&d_logical, kMaxPages * sizeof(PackedIndexPage)));
+        CHECK_CUDA(cudaMalloc(&d_k_bf16,  static_cast<size_t>(kMaxPages) * 64u * 128u * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_iq_bf16, static_cast<size_t>(kMaxM) * kIndexHeads * 128u * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_iq,      static_cast<size_t>(kMaxM) * sizeof(PackedIndexQuery)));
+        CHECK_CUDA(cudaMalloc(&d_iw,      static_cast<size_t>(kMaxM) * kIndexHeads * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_slots,   kMaxM * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_pos,     kMaxM * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_pt,      static_cast<size_t>(kNumKvSources) * kMaxPages * sizeof(int32_t)));
+        for (int i = 0; i < 2; ++i) {
+            CHECK_CUDA(cudaMalloc(&d_topk[i],   static_cast<size_t>(kMaxM) * kIndexTopK * sizeof(int32_t)));
+            CHECK_CUDA(cudaMalloc(&d_topk_n[i], kMaxM * sizeof(int32_t)));
+        }
+        CHECK_CUDA(cudaMalloc(&d_cblk,  static_cast<size_t>(kMaxM) * kCandidateTopKBlocks * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_ccnt,  kMaxM * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_stats, 2u * sizeof(uint64_t)));
+        CHECK_CUDA(cudaMemset(d_slots, 0, kMaxM * sizeof(int32_t)));
+        rws.max_M = 32;
+        rws.max_c_len = 131072;
+        const size_t rm = static_cast<size_t>(rws.max_M);
+        CHECK_CUDA(cudaMalloc(&rws.d_ord_scores, rm * rws.max_c_len * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&rws.d_hist0,      rm * kLctxRadixBins0 * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&rws.d_hist1,      rm * kLctxRadixBins1 * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&rws.d_piv_ord,    rm * kLctxMaxPivCand * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&rws.d_piv_idx,    rm * kLctxMaxPivCand * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&rws.d_out_cnt,    rm * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&rws.d_piv_cnt,    rm * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&rws.d_blk_max,    rm * (rws.max_c_len / kCandidateBlockSize) * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMemset(rws.d_hist0, 0, rm * kLctxRadixBins0 * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMemset(rws.d_hist1, 0, rm * kLctxRadixBins1 * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMemset(rws.d_out_cnt, 0, rm * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemset(rws.d_piv_cnt, 0, rm * sizeof(int32_t)));
+        CHECK(full.alloc(kMaxPages) && kept.alloc(kMaxPages), "certificate workspace allocation failed");
+        // A different page permutation for every KV source.
+        h_pt.resize(static_cast<size_t>(kNumKvSources) * kMaxPages);
+        for (int s = 0; s < kNumKvSources; ++s)
+            for (int p = 0; p < kMaxPages; ++p)
+                h_pt[static_cast<size_t>(s) * kMaxPages + p] = (p * (17 + 2 * s) + 5 + 301 * s) % kMaxPages;
+        CHECK_CUDA(cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaEventCreate(&ev0));
+        CHECK_CUDA(cudaEventCreate(&ev1));
+    }
+
+    void destroy() {
+        full.release(); kept.release();
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+        cudaFree(d_pool); cudaFree(d_logical); cudaFree(d_k_bf16); cudaFree(d_iq_bf16); cudaFree(d_iq);
+        cudaFree(d_iw); cudaFree(d_slots); cudaFree(d_pos); cudaFree(d_pt);
+        for (int i = 0; i < 2; ++i) { cudaFree(d_topk[i]); cudaFree(d_topk_n[i]); }
+        cudaFree(d_cblk); cudaFree(d_ccnt); cudaFree(d_stats);
+        cudaFree(rws.d_ord_scores); cudaFree(rws.d_hist0); cudaFree(rws.d_hist1); cudaFree(rws.d_piv_ord);
+        cudaFree(rws.d_piv_idx); cudaFree(rws.d_out_cnt); cudaFree(rws.d_piv_cnt); cudaFree(rws.d_blk_max);
+    }
+
+    // Generates `pages` pages of keys in logical order (h_logical); nothing is in the pool yet.
+    void gen_keys(int pages, KeyDist dist, uint32_t seed) {
+        gen_idx_k_bf16_kernel<<<pages, 256>>>(d_k_bf16, pages, static_cast<int>(dist), seed);
+        lctx_pack_idx_k_pages_kernel<<<pages, 256>>>(d_k_bf16, d_logical, nullptr, pages);
+        h_logical.resize(static_cast<size_t>(pages));
+        CHECK_CUDA(cudaMemcpy(h_logical.data(), d_logical, pages * sizeof(PackedIndexPage), cudaMemcpyDeviceToHost));
+    }
+
+    // Writes keys [k0, k1) of h_logical to the pages of source `src`, like a prefill chunk.
+    void write_keys(int src, int k0, int k1) {
+        for (int k = k0; k < k1;) {
+            const int pg = k >> 6, r0 = k & 63, n = std::min(64 - r0, k1 - k);
+            const PackedIndexPage& h = h_logical[static_cast<size_t>(pg)];
+            PackedIndexPage* d = d_pool + h_pt[static_cast<size_t>(src) * kMaxPages + pg];
+            CHECK_CUDA(cudaMemcpyAsync(&d->values[r0][0], &h.values[r0][0], n * sizeof(h.values[0]), cudaMemcpyHostToDevice, 0));
+            CHECK_CUDA(cudaMemcpyAsync(&d->scales[r0][0], &h.scales[r0][0], n * sizeof(h.scales[0]), cudaMemcpyHostToDevice, 0));
+            k += n;
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+    }
+
+    void gen_queries(int M, KeyDist dist, bool signed_iw, uint32_t seed) {
+        gen_iq_iw_kernel<<<M, 128>>>(d_iq_bf16, d_iw, M, static_cast<int>(dist), signed_iw, seed);
+        lctx_pack_iq_bf16_to_mxf4_kernel<<<M, 128>>>(d_iq_bf16, d_iq, nullptr, M);
+    }
+
+    void set_positions(const std::vector<int32_t>& pos) {
+        CHECK_CUDA(cudaMemcpy(d_pos, pos.data(), pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+
+    std::vector<int32_t> fetch(const int32_t* d, size_t n) const {
+        std::vector<int32_t> h(n);
+        CHECK_CUDA(cudaMemcpy(h.data(), d, n * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        return h;
+    }
+
+    // Counts of both outputs, and the first topk_n indices of every row, must be equal.
+    void expect_same(const char* tag, const char* what, int M) const {
+        const auto na = fetch(d_topk_n[0], M), nb = fetch(d_topk_n[1], M);
+        const auto a = fetch(d_topk[0], static_cast<size_t>(M) * kIndexTopK);
+        const auto b = fetch(d_topk[1], static_cast<size_t>(M) * kIndexTopK);
+        for (int m = 0; m < M; ++m) {
+            CHECK(na[m] == nb[m], "%s, %s: topk_n of row %d is %d, expected %d", tag, what, m, nb[m], na[m]);
+            for (int k = 0; k < na[m]; ++k) {
+                const size_t i = static_cast<size_t>(m) * kIndexTopK + k;
+                CHECK(a[i] == b[i], "%s, %s: index %d of row %d is %d, expected %d", tag, what, k, m, b[i], a[i]);
+            }
+        }
+    }
+
+    void clear(int which, int M) {
+        CHECK_CUDA(cudaMemset(d_topk[which], 0xEE, static_cast<size_t>(M) * kIndexTopK * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemset(d_topk_n[which], 0xEE, M * sizeof(int32_t)));
+    }
+
+    // `which` selects the output buffer.
+    void run_q4(int which, int M, int layer, int src) {
+        launch_prefill_indexer_mxf4_q4_256t(d_iq, d_iw, d_slots, d_pos, d_pt, d_pool, d_topk[which], d_topk_n[which],
+                                            d_cblk, d_ccnt, M, layer, src, 2, kMaxPages, 0);
+    }
+    void run_radix(int which, int M, int c_len, int layer, int src) {
+        launch_prefill_indexer_mxf4_chunked_radix(d_iq, d_iw, d_slots, d_pos, d_pt, d_pool, rws, d_topk[which],
+                                                  d_topk_n[which], d_cblk, d_ccnt, M, c_len, layer, src, 2, kMaxPages, 0);
+    }
+    void run_q8(int which, int M, int layer, int src) {
+        CHECK_CUDA(launch_prefill_indexer_mxf4_q8_512t(d_iq, d_iw, d_slots, d_pos, d_pt, d_pool, d_topk[which],
+                                                       d_topk_n[which], M, layer, src, 2, kMaxPages, 0));
+    }
+    // What the runtime launches with the flag off: all certificates, then the pruned Q4 kernel.
+    void run_q4_pruned(int which, int M, int c_len, int layer, int src, uint64_t* stats = nullptr) {
+        full.d_stats = stats;
+        CHECK_CUDA(launch_prefill_indexer_mxf4_csa2_pruned(d_iq, d_iw, d_slots, d_pos, d_pt, d_pool, full, d_topk[which],
+                                                           d_topk_n[which], d_cblk, d_ccnt, M, 0, c_len, layer, src, 2,
+                                                           kMaxPages, 0));
+    }
+    // What the runtime launches with the flag on: the certificates the tracker asks for, then Q8.
+    void run_q8_pruned(int which, CertTracker& tr, int M, int c_len, int layer, int src, uint64_t* stats = nullptr) {
+        build_kept(tr, c_len, src);
+        kept.d_stats = stats;
+        CHECK_CUDA(launch_prefill_indexer_mxf4_csa2_pruned_q8(d_iq, d_iw, d_slots, d_pos, d_pt, d_pool, kept, d_topk[which],
+                                                              d_topk_n[which], M, c_len, layer, src, 2, kMaxPages, 0));
+    }
+    CertBuildRange build_kept(CertTracker& tr, int c_len, int src) {
+        const CertBuildRange r = tr.plan(0, src, c_len);
+        CHECK_CUDA(launch_build_page_certs(d_pt, d_pool, kept, 0, src, kMaxPages, c_len, r, 0));
+        tr.commit(0, src, c_len);
+        return r;
+    }
+    void build_full(int c_len, int src) {
+        CHECK_CUDA(launch_build_page_certs(d_pt, d_pool, full, 0, src, kMaxPages, c_len,
+                                           CertTracker{}.plan(0, src, c_len), 0));
+    }
+    // Byte comparison of the kept certificates with a full rebuild.
+    bool kept_equals_full(int c_len, int src) {
+        build_full(c_len, src);
+        const int pages = CertTracker{}.plan(0, src, c_len).end_page;
+        std::vector<uint8_t> a, b;
+        auto same = [&](const void* x, const void* y, size_t bytes) {
+            a.resize(bytes); b.resize(bytes);
+            CHECK_CUDA(cudaMemcpy(a.data(), x, bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(b.data(), y, bytes, cudaMemcpyDeviceToHost));
+            return std::memcmp(a.data(), b.data(), bytes) == 0;
+        };
+        return same(full.d_super_c, kept.d_super_c, static_cast<size_t>(pages / kSuperPagePages) * sizeof(PackedIndexPage)) &&
+               same(full.d_r_lo, kept.d_r_lo, static_cast<size_t>(pages) * sizeof(float)) &&
+               same(full.d_r_hi, kept.d_r_hi, static_cast<size_t>(pages) * sizeof(float));
+    }
+
+    // Median GPU ms per call of two alternatives, measured alternately after one warm-up of each.
+    template <class A, class B>
+    std::array<double, 2> time_pair(A&& a, B&& b, int rounds) {
+        std::vector<double> t[2];
+        auto once = [&](auto& fn) {
+            CHECK_CUDA(cudaEventRecord(ev0));
+            fn();
+            CHECK_CUDA(cudaEventRecord(ev1));
+            CHECK_CUDA(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+            return static_cast<double>(ms);
+        };
+        (void)once(a);
+        (void)once(b);
+        for (int i = 0; i < rounds; ++i) {
+            if (i & 1) { t[1].push_back(once(b)); t[0].push_back(once(a)); }
+            else       { t[0].push_back(once(a)); t[1].push_back(once(b)); }
+        }
+        for (auto& v : t) std::sort(v.begin(), v.end());
+        return {t[0][t[0].size() / 2], t[1][t[1].size() / 2]};
+    }
+};
+
+// Certificates kept across chunks against a full rebuild, byte for byte.
+void run_part4_incremental_certs(Q8Bench& B) {
+    constexpr int src = 1, cap = Q8Bench::kMaxPages * 64;
+    CertTracker tr;
+    // Stale keys everywhere: a certificate must not depend on anything past the written keys.
+    B.gen_keys(Q8Bench::kMaxPages, KeyDist::kUniformIid, 0xDEADu);
+    B.write_keys(src, 0, cap);
+    B.gen_keys(Q8Bench::kMaxPages, KeyDist::kClusteredRope, 0x5EEDu);
+
+    int c_len = 0, built = 0, rebuilt = 0, chunks = 0;
+    auto append = [&](int n) {
+        const int next = std::min(cap, c_len + n);
+        tr.note_write(0, src, c_len);
+        B.write_keys(src, c_len, next);
+        c_len = next;
+        built += B.build_kept(tr, c_len, src).pages();
+        rebuilt += CertTracker{}.plan(0, src, c_len).pages();
+        ++chunks;
+        CHECK(B.kept_equals_full(c_len, src), "certificates differ after appending up to key %d", c_len);
+    };
+    // 16K-token chunks with partial tails, tiny appends and page-aligned ends.
+    const int steps[] = {8192, 8192, 8159, 1, 37, 63, 64, 8132, 8192, 300, 7892, 16384, 16384, 1, 16383, 16384, 16384};
+    for (int s : steps) append(s);
+    CHECK(c_len > 100000, "the append test ended at key %d", c_len);
+    std::printf("  [PASS] %d appended chunks: kept certificates equal a full rebuild (%d pages built instead of %d)\n",
+                chunks, built, rebuilt);
+
+    // Truncate into the middle of a page, then continue with other keys.
+    B.gen_keys(Q8Bench::kMaxPages, KeyDist::kNeedle, 0xF00Du);
+    for (int cut : {70001, 4096, 33}) {
+        tr.rewind_slot(0, cut * 2);
+        c_len = cut;
+        append(9000);
+    }
+    // Reset, then a new prompt in the same slot.
+    B.gen_keys(Q8Bench::kMaxPages, KeyDist::kRising, 0xCAFEu);
+    tr.invalidate_slot(0);
+    c_len = 0;
+    append(20000);
+    std::printf("  [PASS] rewind to a partial page and slot reset: kept certificates equal a full rebuild\n");
+
+    // Control: the comparison must fail when keys change behind the tracker's back.
+    B.gen_keys(Q8Bench::kMaxPages, KeyDist::kClusteredRope, 0xBAD0u);
+    B.write_keys(src, 0, 640);
+    B.build_kept(tr, c_len, src);
+    CHECK(!B.kept_equals_full(c_len, src), "the certificate comparison does not detect stale certificates");
+    std::printf("  [PASS] control: an unreported key change is detected\n");
+}
+
+// Small and uneven batches: every row must match the Q4 kernel.
+void run_part4_edge_shapes(Q8Bench& B) {
+    struct Shape { const char* tag; int first_pos, stride, M; KeyDist dist; };
+    const Shape shapes[] = {
+        {"rows with 0..1024 keys",         0,     1, 2048, KeyDist::kClusteredRope}, // topk_n < 512 and = 512
+        {"M=1",                            40000, 1, 1,    KeyDist::kClusteredRope},
+        {"M=385, partial tail page",       33001, 1, 385,  KeyDist::kNeedle},
+        {"M=1021, partial tail, stride 4", 28925, 4, 1021, KeyDist::kRising},
+        {"M=512, exact ties",              65024, 1, 512,  KeyDist::kExactTies},
+    };
+    for (const Shape& s : shapes) {
+        std::vector<int32_t> pos(s.M);
+        for (int i = 0; i < s.M; ++i) pos[i] = s.first_pos + s.stride * i;
+        const int c_len = (pos.back() + 1) / 2, pages = std::max(1, (c_len + 63) >> 6);
+        B.gen_keys(pages, s.dist, 0x77u + s.M);
+        B.write_keys(0, 0, pages * 64);
+        B.gen_queries(s.M, s.dist, true, 0x78u + s.M);
+        B.set_positions(pos);
+        B.clear(0, s.M);
+        B.run_q4(0, s.M, 2, 0);
+        B.clear(1, s.M);
+        B.run_q8(1, s.M, 2, 0);
+        B.expect_same(s.tag, "Q8", s.M);
+        CertTracker tr;
+        B.clear(1, s.M);
+        B.run_q8_pruned(1, tr, s.M, c_len, 2, 0);
+        B.expect_same(s.tag, "Q8 pruned", s.M);
+    }
+    std::printf("  [PASS] %zu edge shapes: Q8 and Q8 pruned equal Q4\n", sizeof(shapes) / sizeof(shapes[0]));
+}
+
+bool run_part4_prefill_indexer_q8() {
+    std::printf("\n================================================================================\n");
+    std::printf("PART 4: DS41_PREFILL_INDEXER_Q8 (Q8 kernels + incremental certificates vs Q4)\n");
+    std::printf("================================================================================\n");
+    init_longctx_mxf4_attributes();
+    CHECK_CUDA(init_csa2_prefill_prune_attributes());
+    Q8Bench B;
+    B.init();
+    run_part4_incremental_certs(B);
+    run_part4_edge_shapes(B);
+
+    // One rank's rows of a 16K-token chunk at the end of the context: every 4th position.
+    constexpr int M = 4096, kChunk = 4 * M, kRank = 1;
+    struct Dist { const char* tag; KeyDist dist; bool signed_iw; bool gated; };
+    const Dist dists[] = {
+        {"clustered+RoPE", KeyDist::kClusteredRope, false, true},
+        {"needle",         KeyDist::kNeedle,        true,  false},
+        {"rising score",   KeyDist::kRising,        false, false},
+        {"exact ties",     KeyDist::kExactTies,     true,  false},
+        {"uniform iid",    KeyDist::kUniformIid,    true,  false},
+    };
+    struct Ctx { int tokens, layer, src; };
+    const Ctx ctxs[] = {{32768, 2, 0}, {65536, 8, 1}, {131072, 14, 2}, {262144, 2, 0}};
+    std::printf("\n  M=%d rows, ratio 2, median ms/call. 'serving' = certificates + pruned kernel, as the runtime runs it:\n"
+                "  Q4 rebuilds every certificate, Q8 builds the pages of the last 16K-token chunk.\n"
+                "  The gate is on 'serving' for clustered+RoPE keys. Synthetic keys: they show exactness and kernel\n"
+                "  speed, not how well pages prune on real prompts.\n\n", M);
+    bool gate_ok = true;
+    for (const Dist& d : dists) {
+        for (const Ctx& c : ctxs) {
+            const int c_len = c.tokens / 2, pages = c_len / 64;
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "%s %dK L%d", d.tag, c.tokens / 1024, c.layer);
+            B.gen_keys(pages, d.dist, 0x9000u + c.tokens);
+            B.write_keys(c.src, 0, c_len);
+            B.gen_queries(M, d.dist, d.signed_iw, 0x9001u + c.tokens);
+            std::vector<int32_t> pos(M);
+            for (int i = 0; i < M; ++i) pos[i] = c.tokens - kChunk + 4 * i + kRank;
+            B.set_positions(pos);
+
+            // The previous chunk left its certificates; only this chunk's pages are new.
+            CertTracker tr;
+            const int prev_c_len = c_len - kChunk / 2;
+            if (prev_c_len > 0) B.build_kept(tr, prev_c_len, c.src);
+            const auto new_chunk = [&] { tr.note_write(0, c.src, prev_c_len); };
+
+            B.clear(0, M);
+            B.run_q4(0, M, c.layer, c.src);
+            B.clear(1, M);
+            B.run_radix(1, M, c_len, c.layer, c.src);
+            B.expect_same(tag, "radix", M);
+            B.clear(1, M);
+            B.run_q4_pruned(1, M, c_len, c.layer, c.src);
+            B.expect_same(tag, "Q4 pruned", M);
+            B.clear(1, M);
+            B.run_q8(1, M, c.layer, c.src);
+            B.expect_same(tag, "Q8", M);
+            B.clear(1, M);
+            CHECK_CUDA(cudaMemset(B.d_stats, 0, 2u * sizeof(uint64_t)));
+            B.run_q8_pruned(1, tr, M, c_len, c.layer, c.src, B.d_stats);
+            B.expect_same(tag, "Q8 pruned", M);
+            CHECK(B.kept_equals_full(c_len, c.src), "%s: kept certificates differ from a full rebuild", tag);
+            uint64_t st[2]{};
+            CHECK_CUDA(cudaMemcpy(st, B.d_stats, sizeof(st), cudaMemcpyDeviceToHost));
+
+            const auto ex = B.time_pair([&] { B.run_q4(0, M, c.layer, c.src); },
+                                        [&] { B.run_q8(1, M, c.layer, c.src); }, 5);
+            const auto sv = B.time_pair([&] { B.run_q4_pruned(0, M, c_len, c.layer, c.src); },
+                                        [&] { new_chunk(); B.run_q8_pruned(1, tr, M, c_len, c.layer, c.src); }, 9);
+            const auto ct = B.time_pair([&] { B.build_full(c_len, c.src); },
+                                        [&] { new_chunk(); B.build_kept(tr, c_len, c.src); }, 9);
+            const double gain = sv[0] / sv[1];
+            const bool pass = !d.gated || gain >= kQ8GateSpeedup;
+            gate_ok = gate_ok && pass;
+            std::printf("  %-24s | 0 diffs | pruned %5.1f%% | all pages %7.2f -> %7.2f ms (%.2fx) | certs %5.2f -> %5.2f ms"
+                        " | serving %7.2f -> %7.2f ms (%.2fx)%s\n",
+                        tag, st[0] ? 100.0 * static_cast<double>(st[1]) / static_cast<double>(st[0]) : 0.0,
+                        ex[0], ex[1], ex[0] / ex[1], ct[0], ct[1], sv[0], sv[1], gain,
+                        d.gated ? (pass ? "  GATE >=1.40x PASS" : "  GATE >=1.40x MISS") : "");
+        }
+    }
+    B.destroy();
+    std::printf("\n  [PASS] all index sets are bit-identical; speed gate %s\n", gate_ok ? "PASS" : "MISS");
+    return gate_ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1132,6 +1523,10 @@ int main(int argc, char** argv) {
     std::printf("=== Pass 16E Blackwell GB10 GPU 0-ULP Verification & Silicon Benchmark ===\n");
     if (!only || std::strcmp(only, "1") == 0) run_part1_csa2_prefill_pruner();
     if (!only || std::strcmp(only, "2") == 0) run_part2_and_part3_ring_direct_strided_and_combined();
+    if (!only || std::strcmp(only, "4") == 0 || std::strcmp(only, "q8") == 0) {
+        // Exactness failures exit with 1 at once; a missed speed gate alone is exit code 3.
+        if (!run_part4_prefill_indexer_q8()) return 3;
+    }
     std::printf("\nALL PASS 16E GB10 GPU TESTS PASSED (0/512 DIFFS, 0-ULP EXACT)!\n");
     return 0;
 }

@@ -7,6 +7,8 @@
 //      DS41_STRIDED_ENC_INDEXER (auto vs forced ON vs forced OFF)
 //   3. Exact Row-Permutation Bijection for Fused Ring-Direct Q-A2A,
 //      TopK-A2A, and 1-Call Packed TopK+TopK_n AllGather + Unperm!
+//   4. DS41_PREFILL_INDEXER_Q8: page certificates kept across prefill chunks
+//      (append, partial tail, rewind, reset, shared pages) equal a full rebuild.
 // ============================================================================
 
 #include "ds41_config.h"
@@ -19,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <vector>
@@ -292,6 +295,206 @@ void test_fused_ring_a2a_and_packed_ag_bijection() {
     std::printf("  [PASS] Fused Ring-Direct Q-A2A, TopK-A2A & 1-call Packed AG bijection verified (M=64, 1024, 8192)\n");
 }
 
+void test_cert_tracker_rules() {
+    using ds41::csa2_prune::CertBuildRange;
+    using ds41::csa2_prune::CertTracker;
+    auto is = [](CertBuildRange r, int first, int end) { return r.first_page == first && r.end_page == end; };
+    CertTracker t;
+
+    // Nothing is known at first: build from page 0 to the end of the super-page.
+    CHECK(is(t.plan(0, 0, 8192), 0, 128), "a fresh tracker must build everything");
+    CHECK(t.valid_pages(0, 0) == 0, "plan() must not change the state");
+    t.commit(0, 0, 8192);
+    // The next chunk of 8,192 keys: only its own pages.
+    t.note_write(0, 0, 8192);
+    CHECK(is(t.plan(0, 0, 16384), 128, 256), "an append must build the new pages only");
+    t.commit(0, 0, 16384);
+    // Same length again: nothing to do.
+    CHECK(t.plan(0, 0, 16384).pages() == 0, "an unchanged slot needs no build");
+
+    // A partial tail page is not kept, and is built again once it is full.
+    t.commit(0, 0, 16384 + 100);
+    CHECK(t.valid_pages(0, 0) == 257, "only full pages are valid");
+    CHECK(is(t.plan(0, 0, 16384 + 128), 257, 320), "the former tail page must be rebuilt");
+    // A shorter query: the page that is now partial needs its +INF radius again.
+    CHECK(is(t.plan(0, 0, 1000), 15, 64), "a shorter context must rebuild its tail");
+    t.commit(0, 0, 1000);
+    CHECK(is(t.plan(0, 0, 16384), 15, 256), "pages past a shorter call are not trusted");
+    CHECK(is(t.plan(0, 0, 0), 0, 0), "no keys, no pages");
+
+    // Writes lower the mark to the page of the first written key, never raise it.
+    t.commit(0, 0, 8192);
+    t.note_write(0, 0, 9000);
+    CHECK(t.valid_pages(0, 0) == 128, "a write past the mark changes nothing");
+    t.note_write(0, 0, 4100);
+    CHECK(t.valid_pages(0, 0) == 64, "a write into page 64 keeps pages 0..63");
+    t.note_write(0, 0, -5);
+    CHECK(t.valid_pages(0, 0) == 0, "a negative entry drops everything");
+
+    // Rewind counts positions: every source divides by its own ratio.
+    for (int src = 0; src < ds41::kNumKvSources; ++src) t.commit(0, src, 8192);
+    t.rewind_slot(0, 6401);
+    for (int src = 0; src < ds41::kNumKvSources; ++src) {
+        CHECK(t.valid_pages(0, src) == 6401 / ds41::kKvCompressRatios[src] / 64, "rewind of source %d", src);
+    }
+    // Sources and slots are independent.
+    t.commit(3, 1, 640);
+    CHECK(t.valid_pages(3, 1) == 10 && t.valid_pages(0, 1) == 0, "a workspace holds one slot");
+    CHECK(t.plan(0, 1, 640).first_page == 0, "another slot's certificates must not be used");
+    t.note_write(0, 1, 0);
+    t.rewind_slot(0, 0);
+    t.invalidate_slot(0);
+    CHECK(t.valid_pages(3, 1) == 10, "events of slot 0 must not touch slot 3");
+    CHECK(t.valid_pages(0, 0) == 0 && t.valid_pages(0, 2) == 0, "invalidate_slot must drop every source");
+    t.reset();
+    CHECK(t.valid_pages(3, 1) == 0, "reset must drop everything");
+    // Out-of-range arguments never validate anything.
+    t.commit(-1, 0, 640);
+    t.commit(0, -1, 640);
+    t.commit(0, ds41::kNumKvSources, 640);
+    t.note_write(0, ds41::kNumKvSources, 0);
+    CHECK(t.valid_pages(-1, 0) == 0 && t.valid_pages(0, 0) == 0, "invalid arguments must be ignored");
+
+    CHECK(!ds41::csa2_prune::parse_prefill_indexer_q8(nullptr) && !ds41::csa2_prune::parse_prefill_indexer_q8("0") &&
+          !ds41::csa2_prune::parse_prefill_indexer_q8("") && ds41::csa2_prune::parse_prefill_indexer_q8("1"),
+          "DS41_PREFILL_INDEXER_Q8 must be opt-in");
+    std::printf("  [PASS] certificate tracker: append, partial tail, shrink, rewind, slot change, invalidate, reset\n");
+}
+
+// Random slot histories. A page's certificate is modelled as the exact list of its 64 keys, so any
+// certificate that is kept although a key changed is caught.
+void test_cert_tracker_random_histories() {
+    using namespace ds41::csa2_prune;
+    constexpr int kSlots = 3, kPages = 192, kMaxLen = kPages * 64; // positions; ratio 1 uses all pages
+    using PageKeys = std::array<uint32_t, 64>;                     // all zero: no certificate (+INF)
+    struct Slot {
+        int len = 0;
+        std::array<std::vector<uint32_t>, ds41::kNumKvSources> keys;
+    };
+    std::array<Slot, kSlots> slots;
+    for (auto& s : slots) for (auto& k : s.keys) k.assign(static_cast<size_t>(kMaxLen), 0u);
+    std::array<std::vector<PageKeys>, ds41::kNumKvSources> ws;
+    for (auto& w : ws) w.assign(static_cast<size_t>(kPages), PageKeys{});
+    CertTracker t;
+    std::mt19937 rng(20261222);
+    auto pick = [&](int n) { return static_cast<int>(rng() % static_cast<uint32_t>(n)); };
+    uint32_t version = 0;
+    long built = 0, full = 0;
+    int calls = 0;
+
+    auto cert_of = [](const Slot& s, int src, int pg, int entries) {
+        PageKeys c{};
+        if ((pg + 1) * 64 <= entries) {
+            std::copy_n(s.keys[static_cast<size_t>(src)].begin() + pg * 64, 64, c.begin());
+        }
+        return c;
+    };
+    int sl = 0;
+    for (int step = 0; step < 20000; ++step) {
+        // A prompt usually gets several chunks in a row. Every switch costs a full build.
+        if (pick(8) == 0) sl = pick(kSlots);
+        Slot& s = slots[static_cast<size_t>(sl)];
+        const int op = pick(20);
+        if (op < 14) { // append a chunk, then run the indexer on some of the sources
+            const int n = std::min(kMaxLen - s.len, 1 + pick(op < 9 ? 1500 : 40));
+            if (n <= 0) continue;
+            for (int src = 0; src < ds41::kNumKvSources; ++src) {
+                const int ratio = ds41::kKvCompressRatios[src];
+                const int e0 = s.len / ratio, e1 = (s.len + n) / ratio;
+                t.note_write(sl, src, e0);
+                for (int e = e0; e < e1; ++e) s.keys[static_cast<size_t>(src)][static_cast<size_t>(e)] = ++version;
+            }
+            s.len += n;
+            for (int src = 0; src < ds41::kNumKvSources; ++src) {
+                if (pick(4) == 0) continue;
+                // Sometimes the first micro-batch of a chunk asks for fewer keys.
+                const int entries = (s.len - (pick(3) == 0 ? pick(n) : 0)) / ds41::kKvCompressRatios[src];
+                const CertBuildRange r = t.plan(sl, src, entries);
+                CHECK(r.first_page >= 0 && r.pages() >= 0 && r.end_page % 64 == 0 && r.end_page <= kPages, "bad range");
+                auto& w = ws[static_cast<size_t>(src)];
+                for (int pg = r.first_page; pg < r.end_page; ++pg) w[static_cast<size_t>(pg)] = cert_of(s, src, pg, entries);
+                t.commit(sl, src, entries);
+                built += r.pages();
+                full += r.end_page;
+                ++calls;
+                for (int pg = 0; pg < r.end_page; ++pg) {
+                    CHECK(w[static_cast<size_t>(pg)] == cert_of(s, src, pg, entries),
+                          "stale certificate: step=%d slot=%d src=%d page=%d entries=%d", step, sl, src, pg, entries);
+                }
+            }
+        } else if (op < 17) { // rejected draft tokens, cancelled turn, checkpoint restore
+            s.len = (op == 14) ? std::max(0, s.len - pick(16)) : pick(s.len + 1);
+            t.rewind_slot(sl, s.len);
+        } else if (op == 17) {
+            s.len = 0;
+            t.invalidate_slot(sl);
+        } else if (op == 18) { // pages shared with, or copied from, another slot
+            const Slot& from = slots[static_cast<size_t>((sl + 1) % kSlots)];
+            s.keys = from.keys;
+            s.len = from.len;
+            t.invalidate_slot(sl);
+        } else if (pick(20) == 0) {
+            t.reset();
+        }
+    }
+    CHECK(calls > 10000 && built < full, "calls=%d built=%ld full=%ld", calls, built, full);
+    std::printf("  [PASS] 20000 random slot events, %d indexer calls: no stale certificate, %.1f%% of the pages built\n",
+                calls, 100.0 * static_cast<double>(built) / static_cast<double>(full));
+}
+
+// Real certificates: chunked growth with partial tails against a full rebuild, bit for bit.
+void test_incremental_certs_match_full_rebuild() {
+    using namespace ds41::csa2_prune;
+    using host_ref::HostPageCert;
+    constexpr int kPages = 256;
+    std::mt19937 rng(424242);
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> keys(static_cast<size_t>(kPages) * 64u * 128u);
+    auto write = [&](int e0, int e1) {
+        for (int e = e0; e < e1; ++e) {
+            std::array<float, 128> raw{};
+            for (float& v : raw) v = nd(rng);
+            quant_dequant_mxf4_128(raw.data(), keys.data() + static_cast<size_t>(e) * 128u);
+        }
+    };
+    auto cert = [&](int pg, int entries) {
+        return host_ref::build_page_cert_host(keys.data() + static_cast<size_t>(pg) * 64u * 128u, (pg + 1) * 64 <= entries);
+    };
+    auto same = [](const HostPageCert& a, const HostPageCert& b) {
+        return a.finalized == b.finalized && std::memcmp(&a.r_lo_up, &b.r_lo_up, sizeof(float)) == 0 &&
+               std::memcmp(&a.r_hi_up, &b.r_hi_up, sizeof(float)) == 0 &&
+               std::memcmp(a.c_dec.data(), b.c_dec.data(), sizeof(a.c_dec)) == 0;
+    };
+    std::vector<HostPageCert> kept(kPages);
+    CertTracker t;
+    int entries = 0, built = 0, full = 0;
+    auto chunk = [&](int n) {
+        t.note_write(0, 0, entries);
+        write(entries, entries + n);
+        entries += n;
+        const CertBuildRange r = t.plan(0, 0, entries);
+        for (int pg = r.first_page; pg < r.end_page; ++pg) kept[static_cast<size_t>(pg)] = cert(pg, entries);
+        t.commit(0, 0, entries);
+        built += r.pages();
+        full += r.end_page;
+        for (int pg = 0; pg < r.end_page; ++pg) {
+            CHECK(same(kept[static_cast<size_t>(pg)], cert(pg, entries)), "page %d differs at %d keys", pg, entries);
+        }
+    };
+    for (int n : {4096, 4096, 1000, 1, 63, 2936, 64, 2000}) chunk(n);
+    t.rewind_slot(0, 2 * 5000); // ratio 2: 5,000 keys are left, page 78 is cut
+    entries = 5000;
+    chunk(3000);
+    // Control: without the write notice the same check would see a stale page.
+    write(0, 64);
+    CHECK(t.plan(0, 0, entries).first_page > 0 && !same(kept[0], cert(0, entries)), "the comparison has no teeth");
+    t.invalidate_slot(0);
+    CHECK(t.plan(0, 0, entries).first_page == 0, "invalidate must rebuild page 0");
+    CHECK(built < full, "nothing was kept");
+    std::printf("  [PASS] incremental certificates equal a full rebuild bit for bit (%d pages built instead of %d)\n",
+                built, full);
+}
+
 } // namespace
 
 int main() {
@@ -299,6 +502,9 @@ int main() {
     test_higham_mxf4_soundness_and_pruning();
     test_regime_gating_logic();
     test_fused_ring_a2a_and_packed_ag_bijection();
+    test_cert_tracker_rules();
+    test_cert_tracker_random_histories();
+    test_incremental_certs_match_full_rebuild();
     std::printf("ALL PASS 16E HOST TESTS PASSED!\n");
     return 0;
 }

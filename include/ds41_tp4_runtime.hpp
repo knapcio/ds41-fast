@@ -33,6 +33,7 @@
 #include "ds41_block_verify.hpp"
 #include "ds41_causal_refiner.cuh"
 #include "ds41_config.h"
+#include "ds41_csa2_cert_tracker.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_grammar_mask.hpp"
 #include "ds41_prefill_slice.hpp"
@@ -683,6 +684,8 @@ public:
         return host_page_tables_[static_cast<size_t>(slot_id)][static_cast<size_t>(src_idx)];
     }
     uint64_t slot_reset_epoch(int slot_id) const noexcept;
+    // Which prefill indexer page certificates still match the index keys (DS41_PREFILL_INDEXER_Q8).
+    csa2_prune::CertTracker& csa2_certs() noexcept { return csa2_certs_; }
     bool has_any_spec_snapshot() const noexcept { return active_spec_snapshots_ > 0; }
 
     // DS41_PREFIX_RESUME (include/ds41_prefix_resume.hpp).
@@ -824,6 +827,7 @@ private:
 
     std::vector<int> slot_seq_len_;
     std::vector<uint64_t> slot_reset_epoch_;
+    csa2_prune::CertTracker csa2_certs_;
     std::vector<std::array<int, kNumKvSources>> slot_comp_len_;
     std::vector<std::array<std::vector<int32_t>, kNumKvSources>> host_page_tables_;
     std::vector<int32_t> free_pages_;
@@ -3427,7 +3431,8 @@ private:
     void*          d_csa2_super_c_       = nullptr; // [(csa2_cert_max_pages_/64)] PackedIndexPage
     float*         d_csa2_r_lo_          = nullptr; // [csa2_cert_max_pages_]
     float*         d_csa2_r_hi_          = nullptr; // [csa2_cert_max_pages_]
-    int            csa2_cert_max_pages_  = 0;
+    int            csa2_cert_max_pages_  = 0;       // per KV source
+    bool           prefill_indexer_q8_   = false;   // DS41_PREFILL_INDEXER_Q8; the workspace then holds all KV sources
     float*         d_tp4_idx_local_val_  = nullptr; // [tp4_idx_max_m_, 512]
     int32_t*       d_tp4_idx_local_idx_  = nullptr; // [tp4_idx_max_m_, 512]
     float*         d_tp4_idx_gather_val_ = nullptr; // [4, tp4_idx_max_m_, 512]

@@ -1258,6 +1258,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 if (ratio <= 0 || src_idx < 0) continue;
                 for (int m = 0; m < M; ++m) {
                     const int c_need = (positions[m] + 1) / ratio;
+                    kv_pool_.csa2_certs().note_write(slot_ids[m], src_idx, positions[m] / ratio);
                     if (c_need > 0) {
                         if (!kv_pool_.ensure_compressed_capacity(slot_ids[m], src_idx, c_need, stream_)) {
                             if (err_out) *err_out = "Ds41KvPool compressed page pool exhausted";
