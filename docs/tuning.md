@@ -305,6 +305,8 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILED_BUDGET_MAX_C` | `64` | Largest concurrency `C` handled by `DS41_PROFILED_BUDGET` (`2..64`; `64` default under `DS41_CONC_UNIFY=1`, `16` when `DS41_CONC_UNIFY=0`). |
 | `DS41_PROFILED_BUDGET_MAX_M` | `192` | Largest verify batch the profiled budget may choose (`2..192` default under `DS41_CONC_UNIFY=1`; `2..64` when `DS41_CONC_UNIFY=0`, independent of `DS41_CERT_INT8_MAX_M`). |
 | `DS41_PROFILED_BUDGET_TABLE` | unset | Replaces cost-table rows: `C:ms,...;C:...` with `C` in `2,4,8,16` and nine values for `M = 1,8,9,16,17,24,32,48,64`. |
+| `DS41_DSPARK_C8_ADAPT_BLK` | `0` | Opt-in (`1`) at 8 to 16 concurrent requests: each step drafts one block of 3, 5 or 7 tokens for the whole batch, chosen from the mean recent accepted run of its requests, instead of the fixed `DS41_DSPARK_C16_BLK`. From 8 requests up, history copies may also use up to 8 tokens; the verify budget prices them by how often that request's copies held. Above 16 requests the verify-row budget already limits the draft depth, so the block does not change. |
+| `DS41_DSPARK_C2_ADAPT_K7` | `0` | Opt-in (`1`) at 2 to 7 concurrent requests: a request whose recent steps accepted (almost) whole blocks drafts 7 tokens until its acceptance drops. The other requests keep their depth. |
 | `DS41_PROFILED_BUDGET_SWEEP` | `0` | Calibration only: cycles the verify batch size and logs each step time on rank 0. |
 | `DS41_B18_LEAD_CUTOFF` | `0` | Drafting stops for a request more than this many tokens ahead of a peer with a similar `max_tokens`. `0` = no limit (default since v0.7.9; was `16`). |
 | `DS41_B18_STRAGGLER_FLOOR` | `1` | Smallest draft priority of a request ahead of its peers. `1` = equal priority (default since v0.7.9; was `0.02`). |
@@ -314,6 +316,8 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_B18_CUTOFF_C8` | `0.60` | MoE-TETRIS survival cutoff anchor at concurrency 8. |
 | `DS41_B18_CUTOFF_C16` | `0.62` | MoE-TETRIS survival cutoff anchor at concurrency 16. |
 | `DS41_MOE_TETRIS_BASE_MS` | `13.5` | MoE-TETRIS fixed step latency floor in milliseconds. |
+
+`DS41_DSPARK_C8_ADAPT_BLK` and `DS41_DSPARK_C2_ADAPT_K7` are independent and must be the same on all four ranks (startup agreement). Both act only on steps planned by `DS41_PROFILED_BUDGET` with shared-Gumbel or greedy verification, so the output does not change (`TVD=0`), and never with exact Block/Token verification under `BINV=1`. Explicit lower limits (`DS41_SPEC_K`, `DS41_DRAFT_MAX`, `DS41_B18_MAX_K_C4/C8/C16`, `DS41_B18_BUDGET_C*`, `DS41_DECODE_MAX_M`) stay in force. The verify budget chooses which drafted rows are verified, but it runs after the draft: a deeper block costs draft time even when its extra rows are dropped. To compare, run the same prompts with `0` and `1` and read `ds_blk`, `ds_body_ms`, `ds_roll_ms` and `out` in the `[ds41_prof]` lines.
 
 ### Prefill & CED Defaults
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Opt-in (default `0`)
+
+- **Draft depth from recent acceptance at 8 to 16 streams (`DS41_DSPARK_C8_ADAPT_BLK`, new):** each step drafts a block of 3, 5 or 7 tokens instead of the fixed 3, chosen from what the running requests recently accepted. History copies are no longer cut to 3 tokens from 8 streams up. Simulated on recorded acceptance and the built-in cost table, against the fixed block 3: code `+17%`, thinking `+3%`, prose `0%` at `C=8`; code `+7%`, thinking `+1%`, prose `0%` at `C=16`. Not measured on hardware yet.
+- **7-token drafts at 2 to 7 streams (`DS41_DSPARK_C2_ADAPT_K7`, new):** a request that keeps accepting whole blocks drafts 7 tokens. Simulated: code `+2%` at `C=2` and `+3%` at `C=4`, prose `0%`. Not measured on hardware yet.
+
+With both at `0`, decoding and the startup agreement are the same as in v0.12.0.
+
 ## v0.12.0 — 2026-12-22
 
 High-concurrency speculation scaling (`M = 192`, `1,063 tok/s` code / `730 tok/s` prose at `C=64` with `54/54` `BINV=1` Solo==Batch parity), unified `BINV=1` prefill kernel class across `M <= 2048` (cutting `C=4` TTFT from `0.40 s → 0.33 s` and restoring `C=8` to `288 tok/s` with `0-ULP` parity), live-donor in-flight prefix sharing (`3.0×` faster simultaneous shared bursts), shortest-remaining-first prefill scheduling (`-40%` median `100K` cold TTFT), cached turns from `1,025` new tokens, `max_tokens` cap raised from `32K` to `128K`, and opt-in `0-ULP` micro-continuations.
