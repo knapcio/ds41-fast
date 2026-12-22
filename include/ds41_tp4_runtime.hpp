@@ -33,6 +33,8 @@
 #include "ds41_block_verify.hpp"
 #include "ds41_causal_refiner.cuh"
 #include "ds41_config.h"
+#include "ds41_csa2_cert_tracker.hpp"
+#include "ds41_decode_m192_fast.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_grammar_mask.hpp"
 #include "ds41_prefill_slice.hpp"
@@ -54,6 +56,9 @@
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hfd_fastweights.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_l2pf_windows.hpp"
+#include "ds41_lmhead_g16_rt.hpp"
+#include "ds41_dspark_head_g16.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
@@ -67,6 +72,7 @@
 #include "ds41_pb_cert_bv.hpp"
 #include "ds41_propcal.hpp"
 #include "ds41_prefill_pingpong.hpp"
+#include "ds41_l20_ckpt.hpp"
 #include "ds41_prefill_swa_boundary.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
@@ -245,6 +251,8 @@ struct Mxfp4ExpertTable {
     const void*      d_w1_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 96)
     const void*      d_w3_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 96)
     const void*      d_w2_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 256)
+    const void*      d_w1_pipe_tmaps = nullptr; // CUtensorMap[num_experts], box=(32B, 96), only with DS41_PREFILL_W1W3_PIPE
+    const void*      d_w3_pipe_tmaps = nullptr; // CUtensorMap[num_experts], box=(32B, 96)
     alignas(64) uint8_t w1_stack_tmap[128] = {};
     alignas(64) uint8_t w3_stack_tmap[128] = {};
     alignas(64) uint8_t w2_stack_tmap[128] = {};
@@ -413,6 +421,21 @@ struct CertInt8HeadView {
     }
 };
 
+// Two 4-bit planes of the target LM head (DS41_LMHEAD_G16=1, codec in ds41_lmhead_g16.hpp).
+struct LmHeadG16View {
+    const uint8_t* coarse   = nullptr; // [vocab_local / 8] tiles of 23,040 B
+    const uint8_t* residual = nullptr; // [vocab_local] rows of 2,880 B
+    const float*   bound1   = nullptr; // [vocab_local] certified error of the coarse plane / |x|
+    const float*   bound2   = nullptr; // [vocab_local] the same for both planes
+    int            vocab_local  = 0;
+    int            vocab_offset = 0;
+
+    bool valid() const noexcept {
+        return coarse != nullptr && residual != nullptr && bound1 != nullptr && bound2 != nullptr &&
+               vocab_local == ds41::lmhead_g16::kVocabLocal;
+    }
+};
+
 // ============================================================================
 // L2-Resident EAGLE-3 Drafter Weights (`.ds41_eagle3`, 19.43-19.61 MB < 24 MB L2)
 // ============================================================================
@@ -532,6 +555,9 @@ public:
     // Build Per-Row INT8 Certified LM Head on GPU directly from bound BF16 `head.weight` (0-ULP exact!).
     bool build_cert_int8_head_from_bf16(std::string* err_out = nullptr,
                                         uint64_t min_free_ram_mib = 0ULL);
+    // DS41_LMHEAD_G16=1: build both 4-bit planes on the GPU from the bound BF16 `head.weight`. Takes
+    // the place of the INT8 table.
+    bool build_lmhead_g16_from_bf16(std::string* err_out = nullptr);
     // Pass 15S: Load pre-exported Rank-256 INT8 SVD Drafter Head (`ds41_dspark_svd256.bin`, DS41SVD2, 11 MB/rank L2-resident!)
     bool load_dspark_svd_head(const std::string& path, std::string* err_out = nullptr);
 
@@ -553,6 +579,13 @@ public:
     bool has_dspark() const noexcept { return dspark_.valid(); }
     const CertInt8HeadView& cert_int8_head() const noexcept { return cert_int8_head_; }
     bool has_cert_int8_head() const noexcept { return cert_int8_head_.valid(); }
+    const LmHeadG16View& lmhead_g16() const noexcept { return lmhead_g16_; }
+    bool has_lmhead_g16() const noexcept { return lmhead_g16_.valid(); }
+    // The planes need the BF16 head shard of a 4-rank cluster.
+    bool fits_lmhead_g16() const noexcept {
+        return head_w_.valid() && head_w_.dtype == ds41::pack::DTYPE_BF16 &&
+               head_w_.cols == ds41::lmhead_g16::kHidden && head_w_.rows == ds41::lmhead_g16::kVocabLocal;
+    }
     const dspark_svd::DsparkSvdHeadView& dspark_svd_head() const noexcept { return dspark_svd_head_; }
     bool has_dspark_svd_head() const noexcept { return dspark_svd_head_.valid(); }
 
@@ -603,6 +636,7 @@ private:
     DenseTensorView final_norm_w_{};
     DenseTensorView head_w_{};
     CertInt8HeadView cert_int8_head_{};
+    LmHeadG16View lmhead_g16_{};
     dspark_svd::DsparkSvdHeadView dspark_svd_head_{};
     std::array<LayerWeights, kNumLayers> layers_{};
     Ds41DsparkWeights dspark_{};
@@ -686,6 +720,8 @@ public:
         return host_page_tables_[static_cast<size_t>(slot_id)][static_cast<size_t>(src_idx)];
     }
     uint64_t slot_reset_epoch(int slot_id) const noexcept;
+    // Which prefill indexer page certificates still match the index keys (DS41_PREFILL_INDEXER_Q8).
+    csa2_prune::CertTracker& csa2_certs() noexcept { return csa2_certs_; }
     bool has_any_spec_snapshot() const noexcept { return active_spec_snapshots_ > 0; }
 
     // DS41_PREFIX_RESUME (include/ds41_prefix_resume.hpp).
@@ -827,6 +863,7 @@ private:
 
     std::vector<int> slot_seq_len_;
     std::vector<uint64_t> slot_reset_epoch_;
+    csa2_prune::CertTracker csa2_certs_;
     std::vector<std::array<int, kNumKvSources>> slot_comp_len_;
     std::vector<std::array<std::vector<int32_t>, kNumKvSources>> host_page_tables_;
     std::vector<int32_t> free_pages_;
@@ -1039,6 +1076,9 @@ struct Tp4CommHooks {
     // Consumed and cleared by the very next `allreduce_f32` / `allreduce_f32_bf16ag` call on this rank
     // (pure read-only hardware `prefetch.global.L2` hints, 0-ULP, CUDA-Graph-capturable).
     std::function<void(const void* ptr0, size_t bytes0, const void* ptr1, size_t bytes1)> set_next_l2_prefetch;
+    // DS41_L2PF_W1_WQB_TAIL: after `set_next_l2_prefetch`, a third span behind those two. Only the
+    // one-wave Direct-MR AllReduce finishes take it; the next `set_next_l2_prefetch` clears it.
+    std::function<void(const ds41::early_work::PfSpan& span)> set_next_l2_prefetch_third;
     // DS41_L2PF_WINDOWS bit 16: after `set_next_l2_prefetch`, asks a 2-wave MoE AllReduce finish to go
     // on with those spans on a side stream for `budget_ns` after the arrival (cleared by the next
     // `set_next_l2_prefetch`). `join_l2_post` makes `stream` wait for an outstanding one.
@@ -1352,6 +1392,9 @@ struct EngramRuntimeProvider {
     // have completed and BEFORE embed + L0 execute on the GPU.
     std::function<void(bool allow_async_roce, bool l1_needed, bool l14_needed)> arm_async_prefill_roce;
 
+    // DS41_ENGRAM_STALL_LOG: called at the start of every forward pass. Null when the log is off.
+    std::function<void(const int32_t* h_slot_ids, int M, bool prefill)> stall_pass;
+
     // Optional external NVMe io_uring readers for L1 (`readers[0]`) and L14 (`readers[1]`).
     std::array<ds41::engram::RawUringEngramReader*, kNumEngramLayers> uring_readers{};
 };
@@ -1361,6 +1404,8 @@ struct EngramRuntimeProvider {
 // ============================================================================
 
 struct ForwardConfig {
+    int decode_max_m = kMaxVerifyRows;
+    bool csa2_shared_bigm = csa2_shared_bigm_enabled();
     int  max_slots       = kMaxSlots;
     int  kv_pool_tokens  = 131072; // Aggregate tokens across slots, 890 B/token per rank plus slot state
     int  max_batch_tokens = 4096;  // supports prefill M = 1..4096 and decode M = 1..64
@@ -1465,6 +1510,9 @@ struct ForwardOutput {
     // (only for rows flagged by `logit_rows` or all M rows if `logit_rows == nullptr`).
     float* h_local_logits_out = nullptr;
     int    h_local_logits_rows = 0;
+    // With lm_head_slice_tails_only: h_local_logits_out takes one row per slice, in batch order, and the
+    // head keeps running on the tail rows only. Without it, h_local_logits_out runs the head on all rows.
+    bool   h_local_logits_slice_tails = false;
 
     // Optional: if non-null, copies final hidden state `[M, 5120]` BF16 (after final collapse,
     // before final norm) or last-layer 4-stream state `[M, 4, 5120]` BF16 for single-layer parity!
@@ -1484,6 +1532,9 @@ struct PrefillDiag {
     int swa_boundary_ag_calls = 0;  // Wave-4 opt-in SWA boundary-only AG microbatch calls
     int cqsp64_halfregq_calls = 0;  // CQSP-64 HalfRegQ (P48Swa/Q4Csa2) microbatch calls
     int cqsp64_swa_bf16_calls = 0;  // CQSP-64 prepare_swa_bf16 microbatch calls
+    int cublaslt_gemms = 0;         // Projections that ran in cuBLASLt (0 for chunks of <= 2,048 rows, BINV=1)
+    int sp_layers = 0;              // Single-batch layers that ran sequence-parallel, Cyclic-4 included
+    int c4_layers = 0;              // Of these, layers in Cyclic-4 SP (CED trapezoid)
 
     void reset() noexcept { *this = PrefillDiag{}; }
 };
@@ -1607,6 +1658,10 @@ public:
     bool swa_boundary_ag_enabled() const noexcept { return swa_boundary_ag_enabled_; }
     uint64_t prefill_w2_startup_digest(uint64_t h) const noexcept;
     bool lmhead_pdl_enabled() const noexcept { return lmhead_pdl_enabled_; }
+    bool lmhead_g16_enabled() const noexcept { return lmhead_g16_enabled_; }
+    int  lmhead_g16_max_rows() const noexcept { return lmhead_g16_max_rows_; }
+    unsigned decode_m192_mask() const noexcept { return decode_m192_mask_; }
+    bool dspark_head_g16_enabled() const noexcept { return dspark_head_g16_; }
     bool prefill_superbatch_enabled() const noexcept { return prefill_superbatch_enabled_; }
     uint64_t cublaslt_startup_tag() const noexcept { return cublaslt_startup_tag_; }
     uint64_t prefill_transport_hw_digest() const noexcept;
@@ -1634,6 +1689,15 @@ public:
     // row (all-zero row mask): a replay chunk whose cold chunk holds an image that lies in the
     // reused prefix. One-shot, set on every rank (kFwdFlagVisionClass).
     void set_next_vision_class(bool on) noexcept { pending_vision_class_ = on && vision_enabled_; }
+
+    // DS41_PREFIX_MICRO_CONT: run the next forward_tokens() (one slot, <= 1024 contiguous prompt
+    // rows) with the prefill kernels of a cold chunk of > 1024 rows on every layer. One-shot, set on
+    // every rank (kFwdFlagForcePrefillClass). forward_tokens fails if the chunk does not qualify.
+    // Under BINV=1 forward_tokens picks the same kernels for every text prefill chunk of <= 1024 rows by
+    // itself; this flag asks for them explicitly and adds the check.
+    void set_next_force_prefill_class(bool on) noexcept { pending_force_prefill_class_ = on; }
+    // Can a forced small chunk repeat the kernels of a large one in this configuration?
+    bool micro_cont_runtime_ready() const noexcept;
 
     // Does an image row change the dispatch of the OTHER rows of its prefill chunk? Yes where
     // ping-pong may run (a vision chunk never does). No if a GLP vector blocks ping-pong in a layer
@@ -1890,6 +1954,7 @@ public:
     bool effective_dspark_direct_mr() const noexcept;
     int  effective_dspark_mk_int8_tristate() const noexcept;
     int  effective_dspark_c16_blk() const noexcept;
+    bool dspark_k7_protect_mask_enabled() const noexcept { return dspark_cfg_.k7_protect_mask; }
     bool has_inflight_dspark_win_slots() const noexcept;
     bool flush_and_sync_pending_dspark_window(
         std::string* err_out = nullptr,
@@ -2382,6 +2447,16 @@ public:
     // Reuses `weights_->cert_int8_head()` with ZERO extra VRAM when already attached;
     // otherwise builds an owned compact INT8 copy from BF16 `head.weight` once on GPU.
     bool ensure_cert_int8_head(std::string* err_out = nullptr);
+    // Target LM head. All of it only depends on settings that the startup agreement covers and on the
+    // row count, except whether the INT8 table is resident, which no other rank needs to know.
+    const CertInt8HeadView* target_int8_head() const noexcept;
+    ds41::lmhead_g16::HeadCaps lm_head_caps() const noexcept;
+    ds41::lmhead_g16::HeadPath lm_head_path(int rows, bool needs_all_logits) const noexcept;
+    // DS41_LMHEAD_G16=1 and more rows than it takes: brings the INT8 table back. Call before a capture.
+    void prepare_lm_head(int rows, bool needs_all_logits);
+    // d_x_norm_[0..M) -> d_arg_scores_ / d_arg_ids_, in parts above DS41_LMHEAD_G16_MAX_M rows. exchange:
+    // thresholds of all four ranks, once per part, only where the ranks run the ring argmax for the same rows.
+    bool run_lmhead_g16(int M, bool exchange, std::string* err_out);
     const CertInt8HeadView* active_dspark_int8_head() const noexcept;
     // Pass 9C / 15S: Build per-group-32 symmetric INT4 DSpark proposal head (~88 MB) from INT8 head (all M >= 1!).
     bool ensure_dspark_int4_head(std::string* err_out = nullptr);
@@ -2454,6 +2529,20 @@ public:
         int keep_len,
         std::string* err_out = nullptr
     );
+    // DS41_L20_CKPT (include/ds41_l20_ckpt.hpp). The slot holds [0, boundary) of the donor's pages
+    // (share_prefix_pages). prepare_l20_resume() is rank-local and may fail on one rank: vote, then either
+    // call rollback_l20_resume() and reset the slot everywhere, or call run_l20_resume() everywhere. That one
+    // uses the ring; like a forward, its failure is fatal. Afterwards prefill [boundary, prompt_len) as from a
+    // checkpoint.
+    bool prepare_l20_resume(int slot_id, int donor_slot, int boundary, int prompt_len, std::string* err_out = nullptr);
+    void rollback_l20_resume() noexcept { ds41::l20_ckpt::rollback(l20_store_, l20_resume_); }
+    bool run_l20_resume(int slot_id, std::string* err_out = nullptr);
+    ds41::l20_ckpt::Meta l20_ckpt_meta(int slot_id) const;
+    // `child_slot` was given the first hit_len tokens of `donor_slot` by other means.
+    void l20_ckpt_inherit(int child_slot, int donor_slot, int hit_len);
+    bool l20_ckpt_active() const noexcept { return l20_store_.ready(); }
+    uint64_t l20_ckpt_startup_tag() const noexcept;
+    const ds41::l20_ckpt::Store& l20_ckpt_store() const noexcept { return l20_store_; }
     // One host collective: every rank contributes local_ok. Returns false only if the transport
     // failed; *all_ok tells whether every rank reported success.
     bool vote_all_ranks(bool local_ok, bool* all_ok);
@@ -2707,7 +2796,8 @@ private:
         int layer_id,
         int src_idx,
         int ratio,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool small_class = false
     );
     bool run_allgather_bf16(
         const __nv_bfloat16* d_in_local,
@@ -2880,6 +2970,12 @@ private:
     // will take the Direct-MR post-norm q AllGather and attach the bit-1 wq_b prefetch (W2).
     // Mirrors that branch's predicate; used by W1 (bit 8) to keep the wq_b span otherwise.
     bool l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int M) const;
+    // DS41_L2PF_W1_WQB_TAIL, all empty when there is nothing to hint: this rank's whole wq_b slice in
+    // the form the next layer reads it (whole `unit`s), the Engram wkv shard of `lw`, and the head of
+    // the plane that `run_decode_graph_segment` streams first for these rows.
+    l2pf_windows::Span wq_b_slice_span(int layer_id, const LayerWeights& lw, int M, size_t& unit) const;
+    l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
+    l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
     bool run_moe_sublayer(
         int layer_id,
         int M,
@@ -3109,6 +3205,7 @@ private:
         bool prefill_attn_opt  = false;
         bool binv_exact        = false;
         int  binv_exact_val    = 0;
+        bool k7_protect_mask   = true;  // DS41_DSPARK_K7_PROTECT_MASK (default 1 since v0.13.0)
     };
     bool dspark_pdl_for_m(int M) const noexcept {
         return dspark_cfg_.decode_pdl && M > 0 && M <= 16;
@@ -3137,14 +3234,14 @@ private:
     uint8_t*                d_early_act_fp8_ = nullptr; // [16, 6144]
     uint8_t*                d_early_act_sc_ = nullptr;  // [16, 192]
     __nv_bfloat16*          d_engram_kv_l14_ = nullptr; // [16, 25600]
-    __nv_bfloat16*          d_seed_stage_ = nullptr;    // [3, 16, 512]
+    __nv_bfloat16*          d_seed_stage_ = nullptr;    // [3, 64, 512]
     __nv_bfloat16*          h_early_tx_ = nullptr;      // pinned [16, 6400]
     __nv_bfloat16*          h_early_rx_ = nullptr;      // pinned [4, 16, 6400]
     uint32_t*               h_early_stop_ = nullptr;    // pinned: prefetch generation to stop
     uint32_t                early_gen_ = 0u;
     ds41::early_work::StagedSeed staged_seed_{};
     ds41::early_work::Stats early_stats_{};
-    std::array<cudaGraphExec_t, ds41::early_work::kMaxRows + 1> seed_graphs_{};
+    std::array<cudaGraphExec_t, ds41::early_work::kSeedMaxRows + 1> seed_graphs_{};
     const int32_t*          seed_graph_pos_ = nullptr;
     bool                    seed_graph_failed_ = false;
     // A6 (DS41_SYNC_OVERLAP_AUTOSEED): overlap K=0 auto_seed_dspark_win behind ev_auto_seed_out_
@@ -3211,8 +3308,12 @@ private:
     ds41::mhc_behind_ar::MhcSideStreamMode mhc_side_mode_ = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
     ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t>* mhc_core_fork_task_ = nullptr;
     bool           mhc_side_decode_scope_ = false; // inside run_decode_graph_segment's layer loop
+    l2pf_windows::Span l2pf_head_span_{}; // DS41_L2PF_W1_WQB_TAIL: LM head behind the running segment, or empty
     bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
     bool           forward_is_prefill_    = false; // true while forward_tokens runs a prefill batch
+    unsigned       decode_m192_mask_      = 0u;    // DS41_DECODE_M192_FAST (default 94, startup snapshot)
+    // One bit of it for this pass. False for every prefill chunk, whatever its size, and for sharded prefill.
+    bool m192_on(unsigned bit, int M, bool force_prefill_kernels = false, bool sp_active = false) const noexcept;
     // DS41_MHC_SHARDED (default 1, attention-only; 0 = off): 30-CTA quarter-sharded
     // attention mHC with 288 B/row 3-group wire partials riding the Direct-MR QKV AG.
     bool           mhc_shard_attn_      = false;
@@ -3248,6 +3349,11 @@ private:
     } mhc_shard_req_{};
     bool           swa_boundary_ag_enabled_ = false; // DS41_PREFILL_SWA_BOUNDARY_AG=1 (startup snapshot)
     bool           lmhead_pdl_enabled_         = true;  // DS41_LMHEAD_PDL (default 1 since v0.11.0, startup snapshot)
+    bool           lmhead_g16_enabled_         = false; // DS41_LMHEAD_G16=1 and both planes built (startup snapshot)
+    int            lmhead_g16_warps_           = 16;    // DS41_LMHEAD_G16_WARPS (startup snapshot)
+    int            lmhead_g16_max_rows_        = ds41::lmhead_g16::kMaxRows; // DS41_LMHEAD_G16_MAX_M (startup snapshot)
+    bool           dspark_head_g16_            = false; // DS41_DSPARK_HEAD_G16=1 and usable on this rank (startup snapshot)
+    bool           lmhead_int8_refused_        = false; // no memory for the INT8 table behind g16: dense head above its rows
     bool           prefill_superbatch_enabled_ = true;  // DS41_PREFILL_SUPERBATCH (startup snapshot)
     uint64_t       cublaslt_startup_tag_    = 0ULL;  // Frozen cuBLASLt availability/version/row-split tag
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
@@ -3256,7 +3362,7 @@ private:
     __nv_bfloat16* d_mhc_x_raw_tmp_ = nullptr; // [8, 5120] Pass 13A: 48-CTA 2-phase mHC L2-hot scratch
     double*        d_mhc_sq_h4_8_   = nullptr; // [8, 8]    Pass 13A: 48-CTA 2-phase mHC sum_sq_h4 partials
     double*        d_mhc_sq_x_8_    = nullptr; // [8, 8]    Pass 13A: 48-CTA 2-phase mHC sum_sq_x partials
-    void*          d_pdl_epilogue_scratch_ = nullptr; // Pass 15C/20C: 31,872 B self-resetting PdlEpilogueScratch (M <= 96)
+    void*          d_pdl_epilogue_scratch_ = nullptr; // Pass 15C/20C: 31,872 B self-resetting PdlEpilogueScratch (multi-CTA kernels, M <= 28)
     __nv_bfloat16* d_x_norm_    = nullptr; // [max_M, 5120]
     float*         d_sub_out_   = nullptr; // [max_M, 5120]
 
@@ -3301,6 +3407,8 @@ private:
     bool           p32k_scratch_ready_      = false;
     bool           p32k_w2_smem_ready_      = false;
     int            p32k_inter_rank_         = 0;
+    bool           w1w3_pipe_ready_         = false; // DS41_PREFILL_W1W3_PIPE=1 and its kernel is configured (startup snapshot)
+    bool           w1w3_pipe_single_        = false; // the same kernel for single chunks: DS41_PREFILL_W1W3_PIPE_SINGLE (default 1)
     int            p32k_shared_inter_max_   = 0;
     ds41::paired_32k::Paired32kDiag paired_32k_diag_{};
     uint8_t*       d_p32k_moe_ag_           = nullptr; // [max_m_pad4, 5376] Chunk 1 A2+B2 packed MoE AG
@@ -3328,6 +3436,38 @@ private:
     bool           p32k_handoff_l20_active_ = false;
     ds41::pingpong::ModeSelectionResult p32k_handoff_pp_sel_{};
     bool           p32k_handoff_glp_folded_ = false;
+
+    // DS41_L20_CKPT: one buffer per rank, carved up by l20_store_.
+    struct L20Capture {
+        std::shared_ptr<ds41::l20_ckpt::Piece> piece;
+        int      slot = -1;
+        uint64_t epoch = 0;
+        std::array<uint32_t, ds41::l20_ckpt::kMaxBoundaries> layers{}; // encoder layers copied, one bit each
+        bool     frontier = false;
+        bool     copy_failed = false;
+    };
+    // Every forward has its own capture; a decode step inside a suspended chunk has none.
+    struct L20CaptureScope {
+        Ds41Tp4Runtime* rt;
+        L20Capture*     outer;
+        L20Capture      own{};
+        L20CaptureScope(Ds41Tp4Runtime* r, bool keep_outer) noexcept : rt(r), outer(r->l20_cap_) {
+            if (!keep_outer) rt->l20_cap_ = nullptr;
+        }
+        ~L20CaptureScope() { rt->l20_cap_ = outer; }
+    };
+    bool init_l20_ckpt(std::string* err_out);
+    void l20_begin_capture(L20Capture& cap, int slot, const ds41::l20_ckpt::ChunkShape& shape, uint32_t prompt_total_len);
+    void l20_tap_window(int layer, const int32_t* slot_ids, const int32_t* positions, int m,
+                        const uint8_t* mxfp8, const __nv_bfloat16* bf16);
+    bool l20_capture_frontier(std::string* err_out);
+    void l20_publish_capture();
+    ds41::l20_ckpt::Store l20_store_;
+    uint8_t*       d_l20_ckpt_ = nullptr;
+    L20Capture*    l20_cap_ = nullptr;
+    ds41::l20_ckpt::Resume l20_resume_{};
+    bool           l20_frontier_active_ = false; // one-shot: d_h4_a_ holds the rows on entry to layer 20
+    bool           l20_incomplete_logged_ = false;
 
     // Pass 15M / Pass 24B: Encoder (L0..L19) + Decoder Cyclic-4 (L20..L36) CQSP-64 full-64-head views
     // (0 extra bytes when rank*.ds41 is unsharded; lazy AllGather + independent fail-closed RAM check if sharded!)
@@ -3412,7 +3552,8 @@ private:
     void*          d_csa2_super_c_       = nullptr; // [(csa2_cert_max_pages_/64)] PackedIndexPage
     float*         d_csa2_r_lo_          = nullptr; // [csa2_cert_max_pages_]
     float*         d_csa2_r_hi_          = nullptr; // [csa2_cert_max_pages_]
-    int            csa2_cert_max_pages_  = 0;
+    int            csa2_cert_max_pages_  = 0;       // per KV source
+    bool           prefill_indexer_q8_   = false;   // DS41_PREFILL_INDEXER_Q8; the workspace then holds all KV sources
     float*         d_tp4_idx_local_val_  = nullptr; // [tp4_idx_max_m_, 512]
     int32_t*       d_tp4_idx_local_idx_  = nullptr; // [tp4_idx_max_m_, 512]
     float*         d_tp4_idx_gather_val_ = nullptr; // [4, tp4_idx_max_m_, 512]
@@ -3474,6 +3615,8 @@ private:
     uint8_t*       d_shared_act_sc_ = nullptr; // [max_M, I_shared_max / 32]
     float*         d_sh_p12_scratch_= nullptr; // [2 * 16, I_shared_max] Pass 13A: 144-CTA W1+W3 decode scratch
     uint32_t*      d_sh_p12_ctr_    = nullptr; // [I_shared_max / 32]    Pass 13A: self-resetting arrive counters
+    __nv_bfloat16* d_sh_pair_buf_   = nullptr; // [128, I_shared_max] narrow prefill W1+W3: values of both block halves
+    uint32_t*      d_sh_pair_ctr_   = nullptr; // [I_shared_max / 32] narrow prefill W1+W3: self-resetting arrivals
     float*         d_shared_out_    = nullptr; // [max_M, 5120]
 
     // Engram scratch buffers (allocated lazily on demand if any layer has Engram weights)
@@ -3529,6 +3672,9 @@ private:
     float*         h_fwd_temps_     = nullptr; // Pass 16J: pinned [max_M]
     ds41::p17g::DecodeMetaSlab* d_dec_meta_slab_ = nullptr; // Pass 17G: fixed-address contiguous decode metadata slab (M <= 96)
     ds41::p17g::DecodeMetaSlab* h_dec_meta_slab_ = nullptr; // Pass 17G: pinned host mirror for 1-DMA batched H2D
+    // DS41_CSA2_SHARED_BIGM: row groups of the running decode step in d_dec_meta_slab_, one entry per
+    // indexer tile. Null outside such a step: the indexers then use their uniform query groups.
+    const LctxQueryGroups* d_csa2_groups_ = nullptr;
     uint64_t*      d_sample_seeds_  = nullptr; // [max_M]
     uint64_t*      d_sample_pos_    = nullptr; // [max_M]
     float*         d_sample_temps_  = nullptr; // [max_M]
@@ -3542,6 +3688,8 @@ private:
     unsigned long long* d_cert_seed_v_        = nullptr; // [96] packed (ordered_f32_lb, v_idx) for 1-row exact seed!
     int32_t*            d_cert_surv_ids_      = nullptr; // [16, head_rows] ([0..V) ids, [V_al..5V) u64/u128 masks for M<=96!)
     int32_t*            d_cert_n_surv_        = nullptr; // [96] ([0] = union survivor count)
+    float*              d_g16_thresholds_     = nullptr; // [1 + 4, lmhead_g16_max_rows_] DS41_LMHEAD_G16=1: own thresholds, then those of all ranks
+    int32_t*            d_dspark_g16_cand_    = nullptr; // [56, 256] DS41_DSPARK_HEAD_G16: refined tokens per draft row
     int                 cert_head_rows_       = 0;
     int                 cert_int8_max_m_      = 64;
     bool                cert_int8_wide_fused_ = false;
@@ -3600,7 +3748,7 @@ private:
     __nv_bfloat16* d_dspark_seed_taps_   = nullptr; // [128, dspark_num_taps_ * 5120] BF16
     __nv_bfloat16* d_dspark_seed_x_      = nullptr; // [128, 5120] BF16
     __nv_bfloat16* d_dspark_seed_kv_     = nullptr; // [128, 512] BF16
-    int32_t*       d_dspark_seed_pos_    = nullptr; // [128]
+    int32_t*       d_dspark_seed_pos_    = nullptr; // [kMaxVerifyRows]
     int32_t*       d_dspark_seed_slot_   = nullptr; // [128]
     int32_t*       d_dspark_seed_row_    = nullptr; // [128]
     uint8_t*       d_dspark_seed_act_fp8_= nullptr; // [128, dspark_num_taps_ * 5120]
@@ -3753,8 +3901,8 @@ private:
     DraftFullCache dspark_full_graphs_{{}, DraftFullCache::kCompactCapacity, DraftFullCache::kCompactBatchLimit};
     uint64_t         dspark_scratch_gen_    = 1u;
     // Pass 15D: DSpark 3L Body Opt (Noise-Row Dedup + Split-8 mHC + Fused Shared/MoE) scratch
-    float*           d_dspark_mhc_split_    = nullptr; // [128, 24, 8] FP32
-    uint32_t*        d_dspark_mhc_arrive_   = nullptr; // [128] zero-init, self-resetting
+    float*           d_dspark_mhc_split_    = nullptr; // [kMaxVerifyRows, 24, 8] FP32
+    uint32_t*        d_dspark_mhc_arrive_   = nullptr; // [kMaxVerifyRows] zero-init, self-resetting
     int32_t*         d_dspark_dedup_ids_    = nullptr; // [max_slots + 1]
     int32_t*         h_dspark_dedup_ids_    = nullptr; // pinned [max_slots + 1]
     __nv_bfloat16*   dspark_conf_x_pre_ptr_ = nullptr; // alias to d_o_local_ (P15D) or d_h4_b_ (legacy)
@@ -3976,6 +4124,10 @@ private:
     bool                           vision_enabled_ = false;
     ds41::vision::VisionInjectDesc pending_vision_inject_{};
     bool                           pending_vision_class_ = false;
+    bool                           pending_force_prefill_class_ = false; // one-shot for the next forward
+    // True inside such a forward and inside a BINV=1 prefill chunk of up to 2,048 rows
+    // (forward_tokens: `class_chunk`).
+    bool                           force_prefill_class_active_  = false;
     uint32_t* d_vis_chunk_rows_ = nullptr;
     uint32_t* d_vis_embed_idx_  = nullptr;
     uint8_t*  d_vis_row_mask_   = nullptr;

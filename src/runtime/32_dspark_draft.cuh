@@ -288,10 +288,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             h_dspark_win_start_[b] =
                 (vc == full_cnt) ? 0 : ((apos - vc + 1) & (kSwaWindow - 1));
         }
-        if (exact_slot_k) {
-            h_dspark_win_count_[b] = ds41::predraft_p27d::pack_dspark_window(
-                h_dspark_win_count_[b], blk, exact_slot_k[b]);
-        }
+        h_dspark_win_count_[b] = ds41::predraft_p27d::pack_dspark_window(
+            h_dspark_win_count_[b], blk, exact_slot_k ? exact_slot_k[b] : 0, dspark_cfg_.k7_protect_mask);
         const size_t base = static_cast<size_t>(b) * blk;
         h_dspark_draft_ids_[base] = input_tokens[b];
         h_dspark_draft_pos_[base] = apos + 1;
@@ -514,11 +512,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const int n_ctas = (V_local >= 4096) ? std::min(64, std::max(1, sm_count_)) : std::max(1, (V_local + 255) / 256);
 
     // Restore once for a raw-only consumer, before any capture. Retire graphs
-    // referring to the old allocation before freeing it.
+    // referring to the old allocation before freeing it. Behind the g16 target head both forms stay,
+    // as they do next to the INT8 table of the pack.
     auto ensure_raw_proposal = [&]() {
         if (int8_head->w_int8) return true;
         if (!check_cuda(ds41::dspark_p17f::restore_raw_head(head_state->packed7,
                         owned_dspark_int8_head_.w_int8, stream_), "restore DSpark INT8", err_out)) return false;
+        if (lmhead_g16_enabled_) return true;
         invalidate_dspark_full_graphs();
         head_state->release_packed7();
         return true;
@@ -575,7 +575,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const float dspark_mk_scale   = use_dev_scales ? proposal_mk_scale_   : env_dspark_mk_scale();
     const bool use_fused_markov_argmax_eff = use_fused_markov_argmax && !use_dev_scales;
     const bool will_use_p15d_body =
-        dspark_cfg_.body_opt && (blk >= 2) && (M_d >= 2 && M_d <= 128) &&
+        dspark_cfg_.body_opt && (blk >= 2) && (M_d >= 2 && M_d <= kMaxVerifyRows) &&
         (H == kHiddenSize) && (dsp.num_layers >= 1) &&
         (d_dspark_mhc_split_ != nullptr) && (d_dspark_mhc_arrive_ != nullptr) && (d_dspark_dedup_ids_ != nullptr);
     dspark_conf_x_pre_ptr_ = (will_use_p15d_body && body_needs_conf) ? d_o_local_ : d_h4_b_;
@@ -627,12 +627,17 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (int8_head != nullptr && !int8_head->split_nibble) &&
         (!use_dev_scales) &&
         (dspark_base_scale == 1.0f);
-    const bool use_packed7 = int8_head && head_state && head_state->packed7.tiles &&
+    const bool packed7_ready = int8_head && head_state && head_state->packed7.tiles &&
         head_state->packed_scale == int8_head->row_scale && !svd_head && !int4_head.valid() &&
-        ds41::p37d::env_dspark_head_packed7() &&
+        ds41::p37d::env_dspark_head_packed7();
+    // DS41_DSPARK_HEAD_G16: 4-bit scan plus exact refinement from Packed7, for batches of up to 56 rows.
+    // Never for exact Token/Block verification (save_draft_logits), whose acceptance reads the proposal logits.
+    const bool use_g16_head = dspark_head_g16_ && packed7_ready && !int8_head->split_nibble && !res16_fuse_in_head &&
+        ds41::dspark_g16::use_for_draft(std::min(B, B_chunk) * n_base, V_local, H, save_draft_logits);
+    const bool use_packed7 = !use_g16_head && packed7_ready &&
         ds41::p37d::can_launch_packed7(std::min(B, B_chunk) * n_base, V_local, H,
                                         int8_head->split_nibble, res16_fuse_in_head);
-    if (int8_head && !use_packed7 && !ensure_raw_proposal()) return false;
+    if (int8_head && !use_packed7 && !use_g16_head && !ensure_raw_proposal()) return false;
     const bool res16_fuse_in_markov = res16_active && !res16_fuse_in_head;
     const bool res16_rank16_fused_ok = (!res16_fuse_in_markov) || (res16_adapter_.rank == ds41::res16::kRank);
     const bool use_fused_markov_argmax_eff_r16 = use_fused_markov_argmax_eff && res16_rank16_fused_ok;
@@ -810,6 +815,15 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const int y_count = paired_rollout ? std::min<int>(K - 1, gumbel_top8_cfg_.ingraph_ycont) : 0;
 
     auto launch_proposal_int8 = [&](const __nv_bfloat16* input, int rows) {
+        if (use_g16_head) {
+            g16d::Head h;
+            h.coarse    = weights_->lmhead_g16().coarse;
+            h.packed    = head_state->packed7;
+            h.row_scale = int8_head->row_scale;
+            h.cand      = d_dspark_g16_cand_;
+            h.sms       = sm_count_;
+            return g16d::launch(h, input, d_logits_local_, rows, stream_) == cudaSuccess;
+        }
         if (use_packed7) {
             return dspark_int8::launch_head_5120<7>(input, nullptr, int8_head->row_scale,
                 d_logits_local_, rows, V_local, stream_, head_state->packed7);
@@ -874,8 +888,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 used_fast_head = true;
             } else {
                 used_fast_head = launch_proposal_int8(d_head_in, rows_head);
-                if (use_packed7 && !used_fast_head) {
-                    if (step_err) *step_err = "Invalid DSpark packed7 launch";
+                if ((use_packed7 || use_g16_head) && !used_fast_head) {
+                    if (step_err) *step_err = use_g16_head ? "Invalid DSpark g16 head launch" : "Invalid DSpark packed7 launch";
                     return false;
                 }
             }
@@ -1514,7 +1528,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             auto* dev = static_cast<c1_pipe::Device*>(d_dspark_meta_slab_);
             auto* mapped = &d_c1_->ring[pipe->sequence & 1];
             c1_pipe::verify_and_seed<<<1, 1, 0, stream_>>>(
-                pipe->plan, d_lm_arg_local_, blk, noise_tok, dev);
+                pipe->plan, d_lm_arg_local_, blk, noise_tok, dspark_cfg_.k7_protect_mask, dev);
             if (!check_cuda(cudaGetLastError(), "C1 verify and seed", err_out)) return false;
             if (!kv_pool_.queue_c1_rollback(pipe->plan, dev, stream_)) {
                 if (err_out) *err_out = "C1 invalid KV snapshot or rollback launch";
@@ -1631,7 +1645,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             fkey.B            = B;
             fkey.K            = K;
             fkey.blk          = blk;
-            fkey.use_int8      = use_packed7 ? 2u : (int8_head ? 1u : 0u);
+            fkey.use_int8      = use_g16_head ? 3u : (use_packed7 ? 2u : (int8_head ? 1u : 0u));
             fkey.use_int4      = int4_head.valid() ? 1u : 0u;
             fkey.use_svd       = (svd_head != nullptr) ? 1u : 0u;
             fkey.svd_rescore_k = (svd_head != nullptr) ? static_cast<uint16_t>(svd_rescore_k) : 0u;
@@ -2126,7 +2140,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     used_fast_head = true;
                 } else {
                     used_fast_head = launch_proposal_int8(d_head_in, rows_head);
-                    if (use_packed7 && !used_fast_head) {
+                    if ((use_packed7 || use_g16_head) && !used_fast_head) {
                         if (err_out) *err_out = "Invalid DSpark packed7 launch";
                         return false;
                     }

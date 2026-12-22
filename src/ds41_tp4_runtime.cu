@@ -48,6 +48,7 @@
 #include "ds41_pp_profile.cuh"
 #include "ds41_prefill_moe_tma.cuh"
 #include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_engram_dedup.hpp"
 #include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
@@ -111,6 +112,8 @@ namespace {
 #include "runtime/14_moe_prefill.cuh"
 #include "runtime/15_moe_exact_shared.cuh"
 #include "runtime/16_lm_head.cuh"
+#include "runtime/16b_lm_head_g16.cuh"
+#include "runtime/16c_dspark_head_g16.cuh"
 #include "runtime/17_eagle3_kernels.cuh"
 #include "runtime/18_dspark_kernels.cuh"
 } // namespace
@@ -132,6 +135,7 @@ namespace {
 #include "runtime/33_verify.cuh"
 #include "runtime/34_eagle3.cuh"
 #include "runtime/35_slot_state.cuh"
+#include "runtime/35b_l20_ckpt.cuh"
 #include "runtime/36_debug.cuh"
 #include "runtime/37_early_work.cuh"
 #undef DS41_TP4_RUNTIME_TU

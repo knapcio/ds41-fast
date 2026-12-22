@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ds41_config.h"
+#include "ds41_decode_m32_fast.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -91,12 +92,18 @@ struct TreeBudget {
 struct Options {
     bool w1w3;
     bool w2;
+    bool tile8 = false; // M = 9..32: these tiles for experts with at most eight rows
+    bool redasync = false; // M = 9..32: overlap the general W1/W3 and W2 tiles per expert
+    bool redasync64 = false; // the same for M = 33..64 (DS41_DECODE_M64_FAST)
     constexpr bool any() const noexcept { return w1w3 || w2; }
 };
 
 inline Options options() noexcept {
     static const Options flags{default_on(std::getenv("DS41_C1_W1W3")),
-                               default_on(std::getenv("DS41_C1_W2"))};
+                               default_on(std::getenv("DS41_C1_W2")),
+                               (m32_fast::mask() & m32_fast::kMoeTile8) != 0u,
+                               (m32_fast::mask() & m32_fast::kMoeRedAsync) != 0u,
+                               m32_fast::moe_two_wave64_on(m32_fast::mask(), m32_fast::kMinM64)};
     return flags;
 }
 

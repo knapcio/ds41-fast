@@ -658,6 +658,29 @@ void test_bidir_attn_cpu_fp32_parity(ds41::runtime::Ds41Tp4Runtime& rt) {
                   "Mixed-K bidirectional attention differs from solo");
     }
 
+    // Protected slots: in a block of 6..8, rows 0..4 have the bits of a five-row draft and
+    // deeper rows the bits of an unprotected block. Slot 3 has a wrapped SWA ring.
+    for (int s = 2; s < 4; ++s) {
+        const auto run = [&](int32_t word, int n, std::vector<uint16_t>& out) {
+            REQ_CHECK(rt.debug_run_dspark_bidir_attn(
+                d_q, d_win, &slot_ids[s], &win_start[s], &word, d_draft, d_sink,
+                ds41::pack::DTYPE_F32, d_o, scale, 1, n, H_local, 0, &err), err.c_str());
+            out.resize(static_cast<size_t>(n) * row);
+            CHECK_CUDA(cudaMemcpy(out.data(), d_o, out.size() * 2, cudaMemcpyDeviceToHost));
+        };
+        std::vector<uint16_t> solo5, off, on;
+        run(win_count[s], 5, solo5);
+        for (int n = 6; n <= 8; ++n) {
+            run(win_count[s], n, off);
+            run(ds41::predraft_p27d::pack_dspark_window(win_count[s], n, 0, true), n, on);
+            REQ_CHECK(std::memcmp(on.data(), solo5.data(), 5 * row * 2) == 0,
+                      "Protected slots 0..4 differ from a five-row draft");
+            REQ_CHECK(std::memcmp(on.data() + 5 * row, off.data() + 5 * row, (n - 5) * row * 2) == 0,
+                      "The mask changed a slot beyond the protected ones");
+            REQ_CHECK(std::memcmp(on.data(), off.data(), 5 * row * 2) != 0, "The mask had no effect");
+        }
+    }
+
     // Micro-benchmark B=1, blk=5, H_local=16, 128+5 entries (3 layers equivalent)
     const int32_t s1[1] = {2};
     const int32_t ws1[1] = {0};

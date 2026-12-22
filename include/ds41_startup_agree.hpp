@@ -99,7 +99,12 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // startup folding of transport-critical prefill W2 overrides and hardware capabilities.
 // 18 (v0.9.0 Stage 2): unified opcodes CMD_KV_VMM_SYNC=21, CMD_SAMPLE_FROM_HIDDEN_BATCH=22,
 // CMD_PROMPT_LOGPROBS=23, CMD_GRAMMAR_MASK=24, and split CMD_EVICT_PARKED flags.
-inline constexpr uint64_t kStartupProtocolRev = 18ULL;
+// 19: decode batches of 97..192 rows use the Wormhole ring op instead of the RSAG op, so an
+// older rank would wait for a different transfer.
+// 20 (v0.14.0): by default passes of 17..64 rows exchange LM head thresholds, the MoE AllReduce of
+// 33..64 rows takes two waves instead of four, small prefill chunks start W2 while it still computes,
+// and the staged window seed gathers up to 64 rows.
+inline constexpr uint64_t kStartupProtocolRev = 20ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
@@ -642,6 +647,26 @@ inline uint64_t fold_c1_adapt_startup_agreement(
     }
     for (int i = 0; i < 8; ++i) {
         h ^= (c1_adapt_tag >> (8 * i)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// DS41_PREFILL_SRTF / DS41_C64_COPY_ONLY: only rank 0 acts on them, when it schedules a step. They are
+// agreed on anyway, so ranks started from different configurations refuse to boot. Always folded.
+inline uint64_t fold_scheduler_startup_agreement(
+    uint64_t binary_digest_u64,
+    bool prefill_srtf,
+    bool c64_copy_only
+) noexcept {
+    const uint8_t tag[6] = {
+        'S', 'C', 'H', '1',
+        static_cast<uint8_t>(prefill_srtf ? 1u : 0u),
+        static_cast<uint8_t>(c64_copy_only ? 1u : 0u),
+    };
+    uint64_t h = binary_digest_u64;
+    for (const uint8_t b : tag) {
+        h ^= static_cast<uint64_t>(b);
         h *= 1099511628211ULL;
     }
     return h;

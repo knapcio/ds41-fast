@@ -363,6 +363,9 @@ typedef struct ds41_prefix_stats_t {
 
 // Outcome of the prefix-cache lookup for an admitted request. Valid while the request is
 // active (call it right after a successful submit). DS41_ERR_NOT_FOUND otherwise.
+// DS41_PREFIX_INFLIGHT_SHARE: a request that waits for another one's prefill reports MISS and 0
+// reused tokens until it resumes from it, then RESUME. ds41_engine_prefix_stats counts it once,
+// with the final outcome.
 ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t request_id,
                                       ds41_prefix_info_t* out_info);
 ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_stats_t* out_stats);

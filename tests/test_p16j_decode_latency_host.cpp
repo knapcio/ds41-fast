@@ -232,10 +232,13 @@ void test_ctrl_fastpath_and_fifo_sync() {
     auto p2 = plan_ctrl_send(true, 64u, kRdmaCtrlCreditWindow, false);
     REQUIRE(p2.use_rdma && p2.need_credit_sync_ack && !p2.prepend_tcp_sync);
 
-    auto p3 = plan_ctrl_send(true, 8192u, 3u, false);
+    for (size_t m : {96u, 128u, 160u, 192u})
+        REQUIRE(plan_ctrl_send(true, 20 + 36 * m + 516 + 1284, 3u, false).use_rdma);
+    REQUIRE(plan_ctrl_send(true, kRdmaCtrlMaxPayloadBytes, 3u, false).use_rdma);
+    auto p3 = plan_ctrl_send(true, kRdmaCtrlMaxPayloadBytes + 1, 3u, false);
     REQUIRE(!p3.use_rdma && !p3.need_credit_sync_ack && p3.prepend_tcp_sync);
 
-    auto p4 = plan_ctrl_send(true, 8192u, 0u, false);
+    auto p4 = plan_ctrl_send(true, kRdmaCtrlMaxPayloadBytes + 1, 0u, false);
     REQUIRE(!p4.use_rdma && !p4.prepend_tcp_sync);
 
     // Worker FIFO state machine: TCP sync arrives BEFORE 2 in-flight RDMA commands!

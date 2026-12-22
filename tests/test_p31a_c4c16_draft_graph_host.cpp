@@ -43,11 +43,13 @@ void decode_windows() {
                     k.generation = cache.generation();
                     k.has_spec_snapshot = 1;
                     k.short_idx_skip = decode_short_idx_skip_mask(pos, true);
-                    k.lctx_runs = lctx_decode_graph_mask(true, false, k.short_idx_skip);
+                    const auto layout = decode_slot_layout(m, false, true, false, k.short_idx_skip);
+                    k.all_same_slot = layout.one_slot;
+                    k.mixed_slots = layout.mixed_slots;
                     k.do_head = k.keep_full_logits = 1;
                     for (int seg = 1; seg <= 3; ++seg) {
                         const auto key = make_decode_graph_segment_key(k, seg, 3);
-                        assert(key.lctx_runs[0] == ((seg == 3 && pos > 511) || (seg == 2 && pos > 1024)));
+                        assert(key.mixed_slots == ((seg == 3 && pos > 511) || (seg == 2 && pos > 1024)));
                         int exec = 0;
                         if (cache.find(key, exec)) assert(exec == m * 10 + seg);
                         else if (cache.should_capture_on_miss(key)) cache.insert(key, m * 10 + seg);

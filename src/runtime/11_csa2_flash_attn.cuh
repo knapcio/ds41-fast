@@ -396,6 +396,8 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>(smQ_u4);
     uint8_t* smOut_sc  = smOut_fp8 + 8192;
 
+    float2 rope_sc = make_float2(0.0f, 1.0f);
+    if (freqs32 != nullptr && wid == 3) rope_sc = ds41::prim::inv_rope_sincos(pos, freqs32, lane);
     // Emit 4 block-32s per warp (bh = 0..3 -> 32 cols each = 128 cols/warp!)
     #pragma unroll
     for (int bh = 0; bh < 4; ++bh) {
@@ -409,17 +411,7 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
             float x0 = o0[j] * inv0, x1 = o1[j] * inv0;
             float y0 = o2[j] * inv1, y1 = o3[j] * inv1;
             if (do_rope) {
-                const float2 bx = __bfloat1622float2(__floats2bfloat162_rn(x0, x1));
-                const float2 by = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
-                const int pair = (j - 8) * 4 + t;
-                const float angle = static_cast<float>(pos) * __ldg(freqs32 + pair);
-                float sn_pos, cs;
-                __sincosf(angle, &sn_pos, &cs);
-                const float sn = -sn_pos;
-                x0 = bx.x * cs - bx.y * sn;
-                x1 = bx.x * sn + bx.y * cs;
-                y0 = by.x * cs - by.y * sn;
-                y1 = by.x * sn + by.y * cs;
+                ds41::prim::inv_rope_pair(ds41::prim::inv_rope_shfl(rope_sc, (j - 8) * 4 + t), x0, x1, y0, y1);
             }
             bf0[k] = __floats2bfloat162_rn(x0, x1);
             bf1[k] = __floats2bfloat162_rn(y0, y1);

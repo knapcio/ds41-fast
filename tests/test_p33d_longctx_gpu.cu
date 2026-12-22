@@ -173,6 +173,144 @@ struct Fixture {
         verify();
     }
 
+    // DS41_CSA2_SHARED_BIGM: one captured graph per row count, replayed for several splits of the rows
+    // between slots, against an exhaustive scan with one query per CTA. The groups change in device
+    // memory only. Short rows, copied pages, ragged tails and scores (bit for bit) are included.
+    void check_grouped_decode() {
+        using ds41::runtime::LctxQueryGroups;
+        constexpr int max_m = kMaxVerifyRows, cap = 16; // the tile of a server above 131,072 positions
+        auto* query = buffer<PackedIndexQuery>(max_m);
+        auto* iw = buffer<float>(max_m * kIndexHeads);
+        auto* ids = buffer<int>(max_m);
+        auto* positions = buffer<int>(max_m);
+        auto* result = buffer<int>(max_m * kIndexTopK);
+        auto* sizes = buffer<int>(max_m);
+        auto* cand_ids = buffer<int>(max_m * kCandidateTopKBlocks);
+        auto* cand_sizes = buffer<int>(max_m);
+        auto* groups = buffer<LctxQueryGroups>(ds41::runtime::kLctxMaxTiles);
+        LctxDecodeIndexerWorkspace wide{};
+        wide.max_M = cap;
+        wide.max_c_len = kMaxCtx;
+        wide.d_ord_scores = buffer<uint32_t>(size_t(cap) * kMaxCtx);
+        wide.d_hist0 = buffer<uint32_t>(cap * kLctxRadixBins0);
+        wide.d_hist1 = buffer<uint32_t>(cap * kLctxRadixBins1);
+        wide.d_piv_ord = buffer<uint32_t>(cap * kLctxMaxPivCand);
+        wide.d_piv_idx = buffer<int>(cap * kLctxMaxPivCand);
+        wide.d_out_cnt = buffer<int>(cap);
+        wide.d_piv_cnt = buffer<int>(cap);
+        wide.d_blk_max = buffer<uint32_t>(size_t(cap) * (kMaxCtx / kCandidateBlockSize));
+        for (int i = 0; i < max_m; ++i) {
+            query[i] = q[i % rows];
+            std::copy_n(weights + (i % rows) * kIndexHeads, kIndexHeads, iw + i * kIndexHeads);
+        }
+        auto slot_of = [](int layout, int i) {
+            switch (layout) {
+                case 0:  return 0;                        // one slot, groups of eight
+                case 1:  return i % 3;                    // no neighbours to share with
+                case 2:  return i / 6 % 3;                // four streams of six rows
+                case 3:  return i < 32 ? i / 8 % 3 : (i / 3 + i / 11) % 3;
+                default: return i % 16 < 9 ? 1 : i % 3;   // a run of nine, then single rows
+            }
+        };
+        for (int layer : {2, 8, 14, kCandidateSourceLayer}) {
+            const int src = layer == 2 ? 0 : layer == 8 ? 1 : layer == 14 ? 2 : 3;
+            const int ratio = layer == kCandidateSourceLayer ? 1 : 2;
+            for (int s = 0; s < 3; ++s) {
+                int* pt = table + (s * kNumKvSources + src) * stride;
+                for (int pg = 0; pg < stride; ++pg) pt[pg] = (pg + s * (pg % 5 == 0)) % stride;
+            }
+            for (int m : {9, 24, 45, max_m}) {
+                auto run = [&](bool grouped) {
+                    ds41::runtime::for_each_lctx_group_tile(m, cap, [&](int tile, int first, int n) {
+                        launch_decode_indexer_mxf4_radix(
+                            query + first, iw + first * kIndexHeads, ids + first, positions + first,
+                            table, pages, wide, result + first * kIndexTopK, sizes + first,
+                            cand_ids + first * kCandidateTopKBlocks, cand_sizes + first,
+                            n, kMaxCtx, layer, src, ratio, stride, 0, 1, nullptr, nullptr,
+                            stream, grouped, true, grouped ? 0 : 1, false, grouped, grouped ? groups + tile : nullptr);
+                    });
+                };
+                auto exec = capture([&] { run(true); });
+                for (int layout = 0; layout < 5; ++layout) {
+                    for (int i = 0; i < m; ++i) {
+                        ids[i] = (slot_of(layout, i) + layout) % 3;
+                        positions[i] = (i % 13 == 0 ? 511 : 16385 + 64 * layout + i) * ratio - 1;
+                    }
+                    assert(ds41::runtime::pack_lctx_query_groups(ids, m, cap, groups, ds41::runtime::kLctxMaxTiles) ==
+                           (m + cap - 1) / cap);
+                    run(false);
+                    CUDA(cudaStreamSynchronize(stream));
+                    std::vector<int> ref(result, result + m * kIndexTopK), counts(sizes, sizes + m);
+                    std::vector<int> ref_cand(cand_ids, cand_ids + m * kCandidateTopKBlocks);
+                    std::vector<int> ref_sizes(cand_sizes, cand_sizes + m);
+                    // The workspace keeps the scores of the last tile.
+                    const int last = (m - 1) / cap * cap;
+                    std::vector<std::vector<uint32_t>> scores;
+                    for (int i = last; i < m; ++i) {
+                        const uint32_t* sc = wide.d_ord_scores + size_t(i - last) * kMaxCtx;
+                        scores.emplace_back(sc, sc + (positions[i] + 1) / ratio);
+                    }
+                    std::fill_n(result, m * kIndexTopK, -1);
+                    std::fill_n(sizes, m, -1);
+                    std::fill_n(cand_ids, m * kCandidateTopKBlocks, -1);
+                    std::fill_n(cand_sizes, m, -1);
+                    std::fill_n(wide.d_ord_scores, size_t(cap) * kMaxCtx, 0xdeadbeefu);
+                    CUDA(cudaGraphLaunch(exec, stream));
+                    CUDA(cudaStreamSynchronize(stream));
+                    for (int i = 0; i < m; ++i) {
+                        const int len = (positions[i] + 1) / ratio;
+                        assert(sizes[i] == counts[i] && sizes[i] == std::min(kIndexTopK, len));
+                        int off = i * kIndexTopK;
+                        assert(std::equal(ref.data() + off, ref.data() + off + sizes[i], result + off));
+                        if (layer == kCandidateSourceLayer) {
+                            assert(cand_sizes[i] == ref_sizes[i] && cand_sizes[i] >= 0 && cand_sizes[i] <= kCandidateTopKBlocks);
+                            off = i * kCandidateTopKBlocks;
+                            assert(std::equal(ref_cand.data() + off, ref_cand.data() + off + cand_sizes[i], cand_ids + off));
+                        }
+                        if (i < last || len <= kIndexTopK) continue;
+                        // Only rows with neighbours of their slot, on certified layers, may skip a
+                        // page. A skipped key holds ordinal zero.
+                        const LctxQueryGroups& tile = groups[last / cap];
+                        int g = 0;
+                        while (tile.first[g + 1] <= i - last) ++g;
+                        const bool prunes = layer != kCandidateSourceLayer &&
+                            ds41::runtime::lctx_group_prunes(tile.first[g + 1] - tile.first[g]);
+                        const uint32_t* sc = wide.d_ord_scores + size_t(i - last) * kMaxCtx;
+                        const auto& want = scores[i - last];
+                        for (int k = 0; k < len; ++k)
+                            assert(sc[k] == want[k] || (prunes && k >= kDecodeSeedKeys && sc[k] == 0u));
+                    }
+                }
+                CUDA(cudaGraphExecDestroy(exec));
+            }
+        }
+        // Launch cost per step for four streams of six rows, and for 64 rows that share nothing.
+        for (int m : {24, 64}) {
+            for (int i = 0; i < m; ++i) {
+                ids[i] = m == 24 ? i / 6 % 3 : i % 3;
+                positions[i] = 100000 + i;
+            }
+            ds41::runtime::pack_lctx_query_groups(ids, m, cap, groups, ds41::runtime::kLctxMaxTiles);
+            float ms[2]{};
+            for (int grouped = 0; grouped < 2; ++grouped) {
+                auto exec = capture([&] {
+                    ds41::runtime::for_each_lctx_group_tile(m, cap, [&](int tile, int first, int n) {
+                        launch_decode_indexer_mxf4_radix(
+                            query + first, iw + first * kIndexHeads, ids + first, positions + first,
+                            table, pages, wide, result + first * kIndexTopK, sizes + first,
+                            cand_ids + first * kCandidateTopKBlocks, cand_sizes + first,
+                            n, kMaxCtx / 2, 2, 0, 2, stride, 0, 1, nullptr, nullptr, stream, grouped != 0, true,
+                            grouped ? 0 : 1, false, grouped != 0, grouped ? groups + tile : nullptr);
+                    });
+                });
+                ms[grouped] = replay_ms(exec);
+                CUDA(cudaGraphExecDestroy(exec));
+            }
+            std::printf("M%d L2 100K positions, ms/replay: per row %.6f grouped %.6f saved %+.6f\n",
+                        m, ms[0], ms[1], ms[0] - ms[1]);
+        }
+    }
+
     void check_mixed_chunks() {
         constexpr int n = cand::radix_rows + 1;
         auto* query = buffer<PackedIndexQuery>(n);
@@ -618,6 +756,7 @@ struct Fixture {
 
 int main() {
     Fixture f;
+    f.check_grouped_decode();
     f.check_l20();
     f.check_prefill_l20();
     f.check_mixed_chunks();

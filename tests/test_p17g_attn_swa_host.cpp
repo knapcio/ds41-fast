@@ -214,7 +214,7 @@ static void test_m7_bucket_and_meta_slab() {
     // 1. M=7 is a first-class canonical bucket (captures immediately on 1st call, even under strict_buckets!)
     REQUIRE(is_canonical_decode_bucket(7));
     REQUIRE(next_canonical_decode_bucket(7) == 7);
-    REQUIRE(kCanonicalDecodeBuckets.size() == 21u);
+    REQUIRE(kCanonicalDecodeBuckets.size() == 24u);
 
     struct NoopDestroy { void operator()(int) const noexcept {} };
     DecodeGraphCacheT<int, NoopDestroy> cache(NoopDestroy{}, /*max_entries=*/96u, /*strict_buckets=*/true);
@@ -239,12 +239,12 @@ static void test_m7_bucket_and_meta_slab() {
 
     // 2. DecodeMetaSlab layout & dynamic copy_bytes calculation
     REQUIRE(sizeof(DecodeMetaForkPod) == 64u);
-    REQUIRE(offsetof(DecodeMetaSlab, batch_win_prev) == 4288u);
-    REQUIRE(decode_meta_slab_copy_bytes(0, true)  == 4288u);
-    REQUIRE(decode_meta_slab_copy_bytes(6, false) == 4288u);
-    REQUIRE(decode_meta_slab_copy_bytes(6, true)  == 4288u + 6u * 128u * 4u);
-    REQUIRE(decode_meta_slab_copy_bytes(7, true)  == 4288u + 7u * 128u * 4u);
-    REQUIRE(decode_meta_slab_copy_bytes(96, true) == sizeof(DecodeMetaSlab));
+    REQUIRE(offsetof(DecodeMetaSlab, batch_win_prev) == 8960u);
+    REQUIRE(decode_meta_slab_copy_bytes(0, true)  == 8960u);
+    REQUIRE(decode_meta_slab_copy_bytes(6, false) == 8960u);
+    REQUIRE(decode_meta_slab_copy_bytes(6, true)  == 8960u + 6u * 128u * 4u);
+    REQUIRE(decode_meta_slab_copy_bytes(7, true)  == 8960u + 7u * 128u * 4u);
+    REQUIRE(decode_meta_slab_copy_bytes(192, true) == sizeof(DecodeMetaSlab));
     REQUIRE(decode_meta_slab_copy_bytes(200, true) == sizeof(DecodeMetaSlab));
 
     std::printf("[PASS] test_m7_bucket_and_meta_slab (M=7 canonical 1st-hit capture, segment key bits, DecodeMetaSlab layout)\n");

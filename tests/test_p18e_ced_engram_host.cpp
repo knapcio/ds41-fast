@@ -19,6 +19,7 @@
 #include "ds41_engram_uring.hpp"
 #include "ds41_prefill_cqsp64_enc.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
+#include "ds41_prefix_resume.hpp"
 
 #include <array>
 #include <atomic>
@@ -521,6 +522,7 @@ static void test_pass25a_decode_engram_helpers() {
     assert(!read_decode_compact_entry_idx(entry.data(), 0u, oob_idx));
     // 4. Pass 26D: Extended non-SP compact 268B RoCE ceiling (`M <= 1024 && M < sp_min_m`)
     static_assert(kCompactRoceMaxM == 1024, "kCompactRoceMaxM must cover BINV=1 M<=1024");
+    // DS41_SP_MIN_M=1025: compact AllGather up to 1,024 rows.
     assert(can_use_compact_roce_m(1, 1025) == true);
     assert(can_use_compact_roce_m(96, 1025) == true);
     assert(can_use_compact_roce_m(162, 1025) == true);
@@ -528,10 +530,14 @@ static void test_pass25a_decode_engram_helpers() {
     assert(can_use_compact_roce_m(1024, 1025) == true);
     assert(can_use_compact_roce_m(1025, 1025) == false);
     assert(can_use_compact_roce_m(0, 1025) == false);
-    // Under BINV=0 (`sp_min_m=640`), M >= 640 stays on SP Sparse A2A instead of compact AllGather!
-    assert(can_use_compact_roce_m(639, 640) == true);
-    assert(can_use_compact_roce_m(640, 640) == false);
-    assert(can_use_compact_roce_m(800, 640) == false);
+    // Default: from 640 rows on SP Sparse A2A instead of compact AllGather, with and without BINV=1.
+    unsetenv("DS41_SP_MIN_M");
+    for (const bool binv : {false, true}) {
+        const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(binv);
+        assert(can_use_compact_roce_m(639, sp_min) == true);
+        assert(can_use_compact_roce_m(640, sp_min) == false);
+        assert(can_use_compact_roce_m(800, sp_min) == false);
+    }
 
     // 5. Pass 26D: Compact 268B wire round-trip at M=403 (9,672 total rows, 2.59 MiB << 16 MiB MR)
     {

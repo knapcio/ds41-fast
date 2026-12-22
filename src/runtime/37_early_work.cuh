@@ -9,7 +9,7 @@ namespace ew = ds41::early_work;
 // One CTA per (row, layer), 128 threads x 8 bytes = one 512 x BF16 entry.
 __global__ void rt_dspark_commit_staged_kernel(
     const __grid_constant__ ew::CommitRows c,
-    const __nv_bfloat16* __restrict__ d_stage, // [layers, kMaxRows, 512]
+    const __nv_bfloat16* __restrict__ d_stage, // [layers, kSeedMaxRows, 512]
     __nv_bfloat16* __restrict__ d_win0,        // [slots, 128, 512]
     __nv_bfloat16* __restrict__ d_win1,
     __nv_bfloat16* __restrict__ d_win2
@@ -19,7 +19,7 @@ __global__ void rt_dspark_commit_staged_kernel(
     if (i >= c.n) return;
     __nv_bfloat16* win = (l == 0) ? d_win0 : ((l == 1) ? d_win1 : d_win2);
     const auto* src = reinterpret_cast<const uint64_t*>(
-        d_stage + (static_cast<size_t>(l) * ew::kMaxRows + c.row[i]) * kHeadDim);
+        d_stage + (static_cast<size_t>(l) * ew::kSeedMaxRows + c.row[i]) * kHeadDim);
     auto* dst = reinterpret_cast<uint64_t*>(
         win + (static_cast<size_t>(c.slot[i]) * kSwaWindow + c.ring[i]) * kHeadDim);
     dst[threadIdx.x] = src[threadIdx.x];
@@ -68,11 +68,12 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
     early_mask_ = ew::mask();
     // With these non-default kernels a row's bits are not known to be independent of the batch size.
     if (!tc_decode_gemv_ || dspark_dense_fp4_want_)
-        early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed);
-    if (!weights_->has_dspark()) early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeamL2);
+        early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeedWide);
+    if (!weights_->has_dspark())
+        early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeedWide | ew::kSeamL2);
     early_init_mask_ = early_mask_;
     if (early_mask_ != 0u) {
-        // These buffers are small (2.3 MB). Bits 1 and 2 move collectives, so a rank must not
+        // These buffers are small (2.5 MB). Bits 1 and 2 move collectives, so a rank must not
         // continue without them: fail init instead of falling back on one rank only.
         const size_t rows = static_cast<size_t>(ew::kMaxRows);
         auto dev = [&](void** p, size_t n, const char* what) {
@@ -97,18 +98,24 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
             dev(reinterpret_cast<void**>(&d_early_act_fp8_), rows * kEngramFlatDim, "d_early_act_fp8") &&
             dev(reinterpret_cast<void**>(&d_early_act_sc_), rows * (kEngramFlatDim / 32), "d_early_act_sc") &&
             dev(reinterpret_cast<void**>(&d_engram_kv_l14_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l14") &&
-            dev(reinterpret_cast<void**>(&d_seed_stage_), kDsparkLayers * rows * kHeadDim * sizeof(__nv_bfloat16), "d_seed_stage") &&
+            dev(reinterpret_cast<void**>(&d_seed_stage_), kDsparkLayers * static_cast<size_t>(ew::kSeedMaxRows) * kHeadDim * sizeof(__nv_bfloat16), "d_seed_stage") &&
             host(reinterpret_cast<void**>(&h_early_tx_), rows * (kEngramKvOutDim / 4) * sizeof(__nv_bfloat16), "h_early_tx") &&
             host(reinterpret_cast<void**>(&h_early_rx_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "h_early_rx") &&
             host(reinterpret_cast<void**>(&h_early_stop_), sizeof(uint32_t), "h_early_stop");
         if (!ok) return false;
     }
     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_EARLY_WORK=%u (L14 Engram hoist=%d DSpark staged seed=%d "
-                 "L1-gap L2PF=%d draft-verify seam L2PF=%d, up to %d rows)%s\n",
+                 "L1-gap L2PF=%d draft-verify seam L2PF=%d, up to %d rows, staged seed %d)%s\n",
                  weights_->rank(), early_mask_, (early_mask_ & ew::kEngramL14) ? 1 : 0,
                  (early_mask_ & ew::kDsparkSeed) ? 1 : 0, (early_mask_ & ew::kL1GapL2) ? 1 : 0,
-                 (early_mask_ & ew::kSeamL2) ? 1 : 0, ew::kMaxRows,
+                 (early_mask_ & ew::kSeamL2) ? 1 : 0, ew::kMaxRows, ew::seed_row_limit(early_mask_),
                  ew::recognised(env) ? "" : " WARNING: DS41_EARLY_WORK value not recognised, off");
+    const char* wide = std::getenv("DS41_DSPARK_PREP_FAST");
+    if (wide != nullptr && wide[0] != '\0' && std::strcmp(wide, "0") != 0) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_PREP_FAST=%s: DSpark staged seed up to %d rows%s\n",
+                     weights_->rank(), wide, ew::seed_row_limit(early_mask_),
+                     (early_mask_ & ew::kSeedWide) ? "" : " (not active: needs 1 and the staged seed of DS41_EARLY_WORK)");
+    }
     return true;
 }
 
@@ -185,7 +192,8 @@ bool Ds41Tp4Runtime::start_seam_prefetch(std::string* err_out) {
 bool Ds41Tp4Runtime::early_l14_active(int M, bool split_graph) const noexcept {
     const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
-            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
+            m192_on(ds41::m192_fast::kEngramWkv, M, force_prefill_class_active_));
     // Without the Direct-MR ring the host links first wait for the main stream (drain_legacy_qp_gpu_reads),
     // which would hold layer 14 back instead of helping it.
     return ew::engram_l14_on(early_mask_, M, split_graph, sharded,
@@ -198,7 +206,8 @@ bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
     const Fp8WeightView& wkv = weights_->layer(ds41::kEngramLayers[1]).engram.wkv;
     const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
-            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+            static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
+            m192_on(ds41::m192_fast::kEngramWkv, M, force_prefill_class_active_));
     if (!sharded) {
         launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, d_engram_kv_l14_, true,
                           M, kEngramKvOutDim, kEngramFlatDim, 0, 0, s_early_);
@@ -236,7 +245,7 @@ bool Ds41Tp4Runtime::run_seed_stage_body(int M, std::string* err_out) {
     const auto& dsp = weights_->dspark();
     for (int m = 0; m < dsp.num_layers; ++m) {
         const DsparkLayerWeights& lw = dsp.layers[m];
-        __nv_bfloat16* out = d_seed_stage_ + static_cast<size_t>(m) * ew::kMaxRows * kHeadDim;
+        __nv_bfloat16* out = d_seed_stage_ + static_cast<size_t>(m) * ew::kSeedMaxRows * kHeadDim;
         launch_dspark_seed_wkv(m, M, out);
         rt_dspark_kv_norm_rope_qdq_scatter_kernel<<<M, 256, 0, stream_>>>(
             out, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, d_rope_freqs_, nullptr, nullptr, M, kRmsNormEps);

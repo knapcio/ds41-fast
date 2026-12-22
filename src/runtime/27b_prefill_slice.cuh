@@ -48,9 +48,7 @@ static __global__ void rt_prefill_slice_page_sum_kernel(
 bool Ds41Tp4Runtime::sp_prefill_eligible_for_rows(int rows) const noexcept {
     const char* sp_e = std::getenv("DS41_SP_PREFILL");
     const bool sp_env_on = (!sp_e || sp_e[0] == '\0') ? true : (std::atoi(sp_e) != 0);
-    const int sp_min_m = (env_batch_invariant_exact() > 0)
-        ? std::max(1025, env_sp_min_m())
-        : env_sp_min_m();
+    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0);
     return sp_env_on && comm_.sp_prefill_enabled &&
            weights_ != nullptr && weights_->world_size() == kWorldSize &&
            static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
@@ -136,6 +134,7 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.enc_cqsp64                = env_enc_cqsp64();
     caps.longctx_opt               = env_longctx_opt();
     caps.longctx_shared_idx        = env_longctx_shared_idx();
+    caps.csa2_shared_bigm          = cfg_.csa2_shared_bigm;
     caps.strided_enc_indexer_mode  = env_strided_enc_indexer_mode();
     caps.strided_enc_indexer_min_clen = env_strided_enc_indexer_min_clen();
     caps.ced_cyclic4_sp            = ds41::cyclic4_ced::env_ced_cyclic4_sp();
@@ -173,7 +172,7 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.decode_moe_lpt_mode        = static_cast<int32_t>(ds41::decode_moe_lpt::decode_moe_lpt_env_mode());
     caps.prefill_moe_tma_w2_mode    = static_cast<int32_t>(ds41::prefill_moe_tma::env_moe_tma_w2_mode());
     caps.early_work_collective_mask = static_cast<int32_t>(
-        early_mask_ & static_cast<unsigned>(ds41::early_work::kEngramL14 | ds41::early_work::kDsparkSeed));
+        early_mask_ & ds41::early_work::kCollectiveBits);
     const float base_scale = env_dspark_base_scale();
     const float mk_scale   = env_dspark_mk_scale();
     std::memcpy(&caps.dspark_base_scale_bits, &base_scale, sizeof(caps.dspark_base_scale_bits));
@@ -454,6 +453,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     // Members that other work overwrites and the remaining encoder layers read.
     const int   s_inline_p0    = inline_win_p0_;
     const bool  s_vis_active   = vis_chunk_active_;
+    const bool  s_force_class  = force_prefill_class_active_;
     const int   s_topk_src     = topk_phys_resolved_src_;
     const int   s_cq_src       = cqsp64_phys_resolved_src_;
     const int   s_cq_rows      = cqsp64_phys_resolved_m_sp_;
@@ -484,6 +484,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
 
     inline_win_p0_             = s_inline_p0;
     vis_chunk_active_          = s_vis_active;
+    force_prefill_class_active_ = s_force_class; // decode steps in between clear it
     topk_phys_resolved_src_    = s_topk_src;
     cqsp64_phys_resolved_src_  = s_cq_src;
     cqsp64_phys_resolved_m_sp_ = s_cq_rows;

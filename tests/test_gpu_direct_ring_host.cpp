@@ -4288,12 +4288,12 @@ void test_pass15q_unified_wormhole_4wave_roce() {
         // deterministically exercises out-of-order wave observation even on contended CI runners.
         const int ooo_order[4][4] = {{3,1,0,2}, {2,0,3,1}, {1,3,2,0}, {3,0,2,1}};
 
-        // Sweep Low-M (1, 6, 8) & High-M (12, 24, 48, 64) with in-order cut-through + OOO waves!
+        // Sweep Low-M (1, 6, 8) & High-M (12..192) with in-order cut-through + OOO waves!
         for (int M : {1, 6, 8}) {
             run_low_m_step(M, 159000ull + static_cast<uint64_t>(M), in_order, M == 6);
             run_low_m_step(M, 159100ull + static_cast<uint64_t>(M), ooo_order, M == 6);
         }
-        for (int M : {12, 24, 48, 64}) {
+        for (int M : {12, 24, 48, 64, 96, 128, 160, static_cast<int>(kRingWormholeHighMMaxM)}) {
             run_high_m_step(M, 159200ull + static_cast<uint64_t>(M), in_order, M == 24);
             run_high_m_step(M, 159300ull + static_cast<uint64_t>(M), ooo_order, false);
         }
@@ -4301,7 +4301,7 @@ void test_pass15q_unified_wormhole_4wave_roce() {
         if (do_interleaved_stress) {
             // 220 interleaved ops mixing Wormhole Low-M, Wormhole High-M, ALLREDUCE_F32_1HOP, ALLGATHER_BYTES_1HOP
             const int low_ms[3]  = {1, 6, 8};
-            const int high_ms[4] = {12, 24, 48, 64};
+            const int high_ms[4] = {12, 24, 64, 192};
             for (int step = 0; step < 220; ++step) {
                 const uint64_t seed = 160000ull + static_cast<uint64_t>(step);
                 const int mode = step & 3;

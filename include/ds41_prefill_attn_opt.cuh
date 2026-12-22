@@ -13,6 +13,7 @@
 #include "ds41_pack.h"
 #include "ds41_prefill_tma.cuh"
 
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
@@ -165,6 +166,34 @@ __device__ __forceinline__ uint32_t pa_load_u32_scale(const uint8_t* p) {
     }
     return static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p)))
          | (static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p + 2))) << 16);
+}
+
+// SwiGLU of one W1 / W3 output pair, rounded to BF16 the way the split kernels round it.
+__device__ __forceinline__ __nv_bfloat16 pa_swiglu_bf16(float ga, float ua) {
+    float g_bf = __bfloat162float(__float2bfloat16_rn(ga));
+    float u_bf = __bfloat162float(__float2bfloat16_rn(ua));
+    float g_c = fminf(g_bf, ds41::kSwiGluLimit);
+    float u_c = fmaxf(-ds41::kSwiGluLimit, fminf(u_bf, ds41::kSwiGluLimit));
+    float silu_g = g_c / (1.0f + expf(-g_c));
+    return __float2bfloat16_rn(__fmul_rn(silu_g, u_c));
+}
+
+// MXFP8 quantization of one 32-column block. Eight consecutive lanes hold four BF16 values each;
+// every lane gets the block's scale and its own four FP8 bytes.
+__device__ __forceinline__ uint32_t pa_quant_block32(uint2 v2, uint8_t& scale) {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v2.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v2.y));
+    float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+    scale = pa_ue8m0_from_amax_fp8(amax);
+    const float inv_s = pa_ue8m0_to_inv_float(scale);
+    const uint32_t q0 = pa_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, f0.x * inv_s)));
+    const uint32_t q1 = pa_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, f0.y * inv_s)));
+    const uint32_t q2 = pa_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, f1.x * inv_s)));
+    const uint32_t q3 = pa_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, f1.y * inv_s)));
+    return q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
 }
 
 // ============================================================================
@@ -482,21 +511,10 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_mxfp8_128x128_k64_s3_kernel
                 const int gn_blk = n_cta + nb * 32;
                 if (gm < M && gn_blk < N_eff) {
                     const uint2 v2 = *reinterpret_cast<const uint2*>(&sm.smC_bf[r][nb * 32 + q_sub * 4]);
-                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v2.x));
-                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v2.y));
-                    float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
-                    const uint8_t s = pa_ue8m0_from_amax_fp8(amax);
-                    const float inv_s = pa_ue8m0_to_inv_float(s);
-                    const uint32_t q0 = pa_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, f0.x * inv_s)));
-                    const uint32_t q1 = pa_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, f0.y * inv_s)));
-                    const uint32_t q2 = pa_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, f1.x * inv_s)));
-                    const uint32_t q3 = pa_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, f1.y * inv_s)));
+                    uint8_t s;
+                    const uint32_t q = pa_quant_block32(v2, s);
                     *reinterpret_cast<uint32_t*>(
-                        C_fp8_out + static_cast<size_t>(gm) * c_stride_eff + g_c_col_off + gn_blk + q_sub * 4) =
-                        q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+                        C_fp8_out + static_cast<size_t>(gm) * c_stride_eff + g_c_col_off + gn_blk + q_sub * 4) = q;
                     if (q_sub == 0) {
                         C_sc_out[static_cast<size_t>(gm) * c_k_blocks + g_c_kb_off + (gn_blk >> 5)] = s;
                     }
@@ -757,22 +775,14 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_shared_w1w3_128x64_k64_s3_k
     }
     __syncthreads();
 
-    auto swiglu_bf16 = [](float ga, float ua) -> float {
-        float g_bf = __bfloat162float(__float2bfloat16_rn(ga));
-        float u_bf = __bfloat162float(__float2bfloat16_rn(ua));
-        float g_c = fminf(g_bf, ds41::kSwiGluLimit);
-        float u_c = fmaxf(-ds41::kSwiGluLimit, fminf(u_bf, ds41::kSwiGluLimit));
-        float silu_g = g_c / (1.0f + expf(-g_c));
-        return __bfloat162float(__float2bfloat16_rn(__fmul_rn(silu_g, u_c)));
-    };
     auto emit_row = [&](int mi, int lr, bool hi) {
         const int gm = m_cta + lr;
         float h[8];
         float amax = 0.0f;
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
-            h[ni * 2 + 0] = swiglu_bf16(hi ? g2[mi][ni] : g0[mi][ni], hi ? u2[mi][ni] : u0[mi][ni]);
-            h[ni * 2 + 1] = swiglu_bf16(hi ? g3[mi][ni] : g1[mi][ni], hi ? u3[mi][ni] : u1[mi][ni]);
+            h[ni * 2 + 0] = __bfloat162float(pa_swiglu_bf16(hi ? g2[mi][ni] : g0[mi][ni], hi ? u2[mi][ni] : u0[mi][ni]));
+            h[ni * 2 + 1] = __bfloat162float(pa_swiglu_bf16(hi ? g3[mi][ni] : g1[mi][ni], hi ? u3[mi][ni] : u1[mi][ni]));
             amax = fmaxf(amax, fmaxf(fabsf(h[ni * 2 + 0]), fabsf(h[ni * 2 + 1])));
         }
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
@@ -1448,6 +1458,8 @@ __global__ __launch_bounds__(128, 2) void rt_prefill_csa2_flash_attn_opt_kernel(
     uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>(smQ_u4);
     uint8_t* smOut_sc = smOut_fp8 + 8192;
 
+    float2 rope_sc = make_float2(0.0f, 1.0f);
+    if (freqs32 != nullptr && wid == 3) rope_sc = ds41::prim::inv_rope_sincos(pos, freqs32, lane);
     #pragma unroll
     for (int bh = 0; bh < 4; ++bh) {
         __nv_bfloat162 bf0[4], bf1[4];
@@ -1460,15 +1472,7 @@ __global__ __launch_bounds__(128, 2) void rt_prefill_csa2_flash_attn_opt_kernel(
             float x0 = o0[j] * inv0, x1 = o1[j] * inv0;
             float y0 = o2[j] * inv1, y1 = o3[j] * inv1;
             if (do_rope) {
-                const float2 bx = __bfloat1622float2(__floats2bfloat162_rn(x0, x1));
-                const float2 by = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
-                float sn_pos, cs;
-                __sincosf(static_cast<float>(pos) * __ldg(freqs32 + (j - 8) * 4 + t), &sn_pos, &cs);
-                const float sn = -sn_pos;
-                x0 = bx.x * cs - bx.y * sn;
-                x1 = bx.x * sn + bx.y * cs;
-                y0 = by.x * cs - by.y * sn;
-                y1 = by.x * sn + by.y * cs;
+                ds41::prim::inv_rope_pair(ds41::prim::inv_rope_shfl(rope_sc, (j - 8) * 4 + t), x0, x1, y0, y1);
             }
             bf0[k] = __floats2bfloat162_rn(x0, x1);
             bf1[k] = __floats2bfloat162_rn(y0, y1);
@@ -1531,7 +1535,273 @@ __global__ __launch_bounds__(128, 2) void rt_prefill_csa2_flash_attn_opt_kernel(
 }
 
 // ============================================================================
-// 5. Clean Host Launchers for Drop-In Runtime Integration
+// 5. Narrow N tiles for chunks of up to 128 rows
+//    A single 128-row M tile leaves few blocks on 48 SMs: 14 for wq_a + wkv, 16 for the two local
+//    groups of wo_a and 9 for shared W1 + W3. Blocks of 32 columns, and of 16 columns of both W1 and
+//    W3, give 56, 64 and 36.
+//    Same bits as kernels 1 and 2 above. An output element keeps its place in the same m16n8k32 MMA
+//    (PTX leaves the accumulation order inside one MMA open), and its accumulator takes the K blocks
+//    in the same ascending order. No partial sum leaves a block: only the 32-column quantization
+//    block of shared W1 + W3 spans two blocks, and they exchange finished BF16 values.
+//    `make test-prefill-narrow-gpu` compares every row count byte for byte.
+// ============================================================================
+inline constexpr int kNarrowMaxRows = 128;
+inline constexpr int kNarrowN       = 32; // columns per block
+inline constexpr int kNarrowSharedN = 16; // columns of W1 and of W3 per block
+inline constexpr int kGb10Sms       = 48;
+
+constexpr int pa_tiles(int n, int tile) { return (n + tile - 1) / tile; }
+// Narrow blocks read A more often, so they are for launches that would leave SMs idle.
+constexpr bool use_narrow_tiles(int rows, int wide_blocks) {
+    return rows > 0 && rows <= kNarrowMaxRows && wide_blocks < kGb10Sms;
+}
+static_assert(pa_tiles(kQLoraRank + kHeadDim, 128) == 14 && pa_tiles(kQLoraRank + kHeadDim, kNarrowN) == 56);
+static_assert(2 * pa_tiles(kOLoraRank, 128) == 16 && 2 * pa_tiles(kOLoraRank, kNarrowN) == 64);
+static_assert(pa_tiles(576, 64) == 9 && pa_tiles(576, kNarrowSharedN) == 36);
+
+enum class NarrowOut { Bf16, Quant, SharedSwiglu };
+
+struct NarrowArgs {
+    const uint8_t* A_fp8 = nullptr;
+    const uint8_t* A_scale = nullptr;
+    const uint8_t* W_fp8 = nullptr;    // wq_a, wo_a or W1
+    const uint8_t* W_scale = nullptr;
+    const uint8_t* W2_fp8 = nullptr;   // wkv or W3
+    const uint8_t* W2_scale = nullptr;
+    __nv_bfloat16* C_out = nullptr;    // Bf16: wq_a and wkv outputs
+    __nv_bfloat16* C2_out = nullptr;
+    uint8_t* C_fp8_out = nullptr;      // Quant, SharedSwiglu
+    uint8_t* C_sc_out = nullptr;
+    __nv_bfloat16* pair_buf = nullptr; // SharedSwiglu: [128, N] values of both halves of a 32-column block
+    uint32_t* pair_ctr = nullptr;      // SharedSwiglu: [N / 32] arrivals, zero between launches
+    int M = 0, N = 0, N2 = 0, K = 0;
+    int a_row_stride = 0, a_sc_stride = 0, a_group_off = 0;
+    int c_row_stride = 0, c_group_off = 0;
+    int w_row_off = 0, w_group_row_stride = 0;
+};
+
+// Counts the blocks that finished their half. True for the last one, which also resets the counter.
+__device__ __forceinline__ bool pa_last_arrival(uint32_t* counter, uint32_t expected) {
+    ::cuda::atomic_ref<uint32_t, ::cuda::thread_scope_device> ctr(*counter);
+    if (ctr.fetch_add(1u, ::cuda::memory_order_acq_rel) + 1u != expected) return false;
+    ctr.store(0u, ::cuda::memory_order_relaxed);
+    return true;
+}
+
+// Reads past L1, which may hold a line from before another block wrote its half.
+__device__ __forceinline__ uint2 pa_ld_u2_cg(const void* ptr) {
+    uint2 v;
+    asm volatile("ld.global.cg.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr) : "memory");
+    return v;
+}
+
+template <NarrowOut OUT>
+__global__ __launch_bounds__(256, 2) void rt_prefill_mxfp8_narrow_k64_s4_kernel(const NarrowArgs a) {
+    constexpr bool SHARED = (OUT == NarrowOut::SharedSwiglu);
+    constexpr int M_TILE = kNarrowMaxRows;
+    constexpr int N_TILE = SHARED ? kNarrowSharedN : kNarrowN;
+    constexpr int B_ROWS = 32;
+    constexpr int STAGES = 4;
+
+    const int M = a.M, K = a.K;
+    const int k_steps  = K >> 6;
+    const int k_blocks = K >> 5;
+    const int grp_id   = static_cast<int>(blockIdx.z);
+    const int n_raw    = static_cast<int>(blockIdx.x) * N_TILE;
+    const bool second  = (OUT == NarrowOut::Bf16) && (n_raw >= a.N);
+    const int n_cta    = second ? (n_raw - a.N) : n_raw;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int wm = warp_id * 16; // each warp owns 16 rows x 32 B rows
+    const bool active = wm < M;
+
+    const uint64_t ef = pa_evict_first_pol();
+    const uint64_t el = pa_evict_last_pol();
+
+    __shared__ __align__(16) union {
+        struct {
+            uint4 smA[STAGES][M_TILE][4]; // 32,768 B
+            uint4 smB[STAGES][B_ROWS][4]; //  8,192 B
+        } p;
+        __nv_bfloat16 smC[M_TILE][kNarrowN]; // 8,192 B
+    } sm;
+    __shared__ __align__(16) uint16_t smSFA[STAGES][M_TILE]; // 1,024 B
+    __shared__ __align__(16) uint16_t smSFB[STAGES][2];      //    16 B
+    static_assert(sizeof(sm) + sizeof(smSFA) + sizeof(smSFB) <= 50176u, "two blocks per SM");
+
+    // B rows 0..15 and 16..31: one 32-column block of W, or 16 columns of W1 and of W3.
+    const uint8_t *b_lo, *b_hi, *b_sc_lo, *b_sc_hi;
+    if constexpr (SHARED) {
+        const size_t w_off = static_cast<size_t>(n_cta) * K, s_off = static_cast<size_t>(n_cta >> 5) * k_blocks;
+        b_lo = a.W_fp8 + w_off;      b_hi = a.W2_fp8 + w_off;
+        b_sc_lo = a.W_scale + s_off; b_sc_hi = a.W2_scale + s_off;
+    } else {
+        const int w_row = (second ? 0 : a.w_row_off + grp_id * a.w_group_row_stride) + n_cta;
+        b_lo = (second ? a.W2_fp8 : a.W_fp8) + static_cast<size_t>(w_row) * K;
+        b_hi = b_lo + static_cast<size_t>(16) * K;
+        b_sc_lo = b_sc_hi = (second ? a.W2_scale : a.W_scale) + static_cast<size_t>(w_row >> 5) * k_blocks;
+    }
+
+    float d0[4], d1[4], d2[4], d3[4];
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) d0[ni] = d1[ni] = d2[ni] = d3[ni] = 0.0f;
+
+    // 128 A rows and 32 B rows of 4 uint4: at most 2 + 1 cp.async per thread and step.
+    const int g_a_col_off = grp_id * a.a_group_off;
+    const int r0 = tid >> 2, c0 = tid & 3, sw0 = c0 ^ ((r0 >> 1) & 3);
+    const int r1 = r0 + 64, sw1 = c0 ^ ((r1 >> 1) & 3);
+    const uint8_t* a_src = a.A_fp8 + static_cast<size_t>(r0) * a.a_row_stride + g_a_col_off + c0 * 16;
+    const size_t a_half = static_cast<size_t>(64) * a.a_row_stride;
+    const uint8_t* b_src = (r0 < 16 ? b_lo : b_hi) + static_cast<size_t>(r0 & 15) * K + c0 * 16; // tid < 128
+    const uint8_t* b_sc_src = (tid & 1) ? b_sc_hi : b_sc_lo;                                     // tid 254, 255
+    const uint8_t* a_sc_src = a.A_scale + static_cast<size_t>(tid) * a.a_sc_stride + (g_a_col_off >> 5);
+
+    // Zero rows of the last partly used warp, once per stage.
+    const int m_end = min((M + 15) & ~15, M_TILE);
+    #pragma unroll
+    for (int st = 0; st < STAGES; ++st) {
+        if (tid < (m_end - M) * 4) sm.p.smA[st][M + r0][c0] = make_uint4(0u, 0u, 0u, 0u);
+        if (tid < m_end - M)       smSFA[st][M + tid] = static_cast<uint16_t>(0x7F7Fu);
+    }
+
+    auto issue_step = [&](int st, int ks) {
+        const int k_off = ks * 64;
+        if (r0 < M) pa_cp_async_16b_pol(&sm.p.smA[st][r0][sw0], a_src + k_off, el);
+        if (r1 < M) pa_cp_async_16b_pol(&sm.p.smA[st][r1][sw1], a_src + a_half + k_off, el);
+        if (r0 < B_ROWS) pa_cp_async_16b_pol(&sm.p.smB[st][r0][sw0], b_src + k_off, el);
+        pa_cp_async_commit();
+        if (tid < M) smSFA[st][tid] = __ldg(reinterpret_cast<const uint16_t*>(a_sc_src + ks * 2));
+        if (tid >= 254) smSFB[st][tid - 254] = __ldg(reinterpret_cast<const uint16_t*>(b_sc_src + ks * 2));
+    };
+
+    // Waits for step `next`. Steps after it, at most STAGES - 2, stay in flight.
+    auto wait_step = [&](int next) {
+        static_assert(STAGES == 4);
+        const int in_flight = min(k_steps - 1, next + STAGES - 2) - next;
+        if (in_flight >= 2)      pa_cp_async_wait_n<2>();
+        else if (in_flight == 1) pa_cp_async_wait_n<1>();
+        else                     pa_cp_async_wait0();
+        __syncthreads();
+    };
+
+    const int a_lane_r = lane & 15, a_lane_c = lane >> 4;
+    const int b_lane_r = ((lane >> 4) * 8) + (lane & 7), b_lane_c = (lane >> 3) & 1;
+
+    auto compute_kb = [&](auto st_tag, auto kb_tag, uint32_t sfa_pk, uint32_t sfb0_pk, uint32_t sfb1_pk) {
+        constexpr int ST = decltype(st_tag)::value;
+        constexpr int kb_in = decltype(kb_tag)::value;
+        uint32_t a0, a1, a2, a3, b0[4], b1[4];
+        const int ar = wm + a_lane_r, br0 = b_lane_r, br1 = 16 + b_lane_r;
+        const int ac = kb_in * 2 + a_lane_c, bc = kb_in * 2 + b_lane_c;
+        pa_ldmatrix_x4(a0, a1, a2, a3, &sm.p.smA[ST][ar][ac ^ ((ar >> 1) & 3)]);
+        pa_ldmatrix_x4(b0[0], b1[0], b0[1], b1[1], &sm.p.smB[ST][br0][bc ^ ((br0 >> 1) & 3)]);
+        pa_ldmatrix_x4(b0[2], b1[2], b0[3], b1[3], &sm.p.smB[ST][br1][bc ^ ((br1 >> 1) & 3)]);
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            pa_mma_m16n8k32_e4m3_e4m3_bid<kb_in>(d0[ni], d1[ni], d2[ni], d3[ni], a0, a1, a2, a3, b0[ni], b1[ni],
+                                                 sfa_pk, ni < 2 ? sfb0_pk : sfb1_pk);
+    };
+
+    auto run_step = [&](auto st_tag, int ks) {
+        constexpr int ST = decltype(st_tag)::value;
+        if (ks >= k_steps) return;
+        // The slot of step ks - 1: every warp left it before the barrier in wait_step(ks).
+        if (ks + STAGES - 1 < k_steps) issue_step((ST + STAGES - 1) % STAGES, ks + STAGES - 1);
+        if (active) {
+            const uint32_t sfa_pk = smSFA[ST][wm + g + ((t & 1) ? 8 : 0)];
+            const uint32_t sfb0_pk = smSFB[ST][0], sfb1_pk = smSFB[ST][1];
+            compute_kb(st_tag, std::integral_constant<int, 0>{}, sfa_pk, sfb0_pk, sfb1_pk);
+            compute_kb(st_tag, std::integral_constant<int, 1>{}, sfa_pk, sfb0_pk, sfb1_pk);
+        }
+        wait_step(ks + 1);
+    };
+
+    #pragma unroll
+    for (int st = 0; st < STAGES - 1; ++st)
+        if (st < k_steps) issue_step(st, st);
+    wait_step(0);
+    #pragma unroll 1
+    for (int ks = 0; ks < k_steps; ks += STAGES) {
+        run_step(std::integral_constant<int, 0>{}, ks);
+        run_step(std::integral_constant<int, 1>{}, ks + 1);
+        run_step(std::integral_constant<int, 2>{}, ks + 2);
+        run_step(std::integral_constant<int, 3>{}, ks + 3);
+    }
+
+    // Quantization: eight lanes per row (32 columns), four rows per warp and pass. All lanes of a warp
+    // take part in the shuffles; rows from M on are computed and dropped.
+    const int q_sub = tid & 7, q_row = lane >> 3;
+
+    if constexpr (SHARED) {
+        if (active) {
+            #pragma unroll
+            for (int hi = 0; hi < 2; ++hi) {
+                const int gm = wm + g + hi * 8;
+                if (gm < M) {
+                    #pragma unroll
+                    for (int ni = 0; ni < 2; ++ni) {
+                        const __nv_bfloat16 h0 = pa_swiglu_bf16(hi ? d2[ni] : d0[ni], hi ? d2[ni + 2] : d0[ni + 2]);
+                        const __nv_bfloat16 h1 = pa_swiglu_bf16(hi ? d3[ni] : d1[ni], hi ? d3[ni + 2] : d1[ni + 2]);
+                        *reinterpret_cast<__nv_bfloat162*>(
+                            a.pair_buf + static_cast<size_t>(gm) * a.N + n_cta + ni * 8 + t * 2) = __halves2bfloat162(h0, h1);
+                    }
+                }
+            }
+        }
+        // The barrier hands this block's half to thread 0, the counter hands it to the last block.
+        __threadfence();
+        __syncthreads();
+        __shared__ int sm_last;
+        const int nb = n_cta >> 5;
+        if (tid == 0) sm_last = pa_last_arrival(a.pair_ctr + nb, 32u / kNarrowSharedN) ? 1 : 0;
+        __syncthreads();
+        if (!sm_last) return;
+        for (int rw = warp_id * 4; rw < M; rw += 32) {
+            const int r = rw + q_row;
+            uint8_t s;
+            const uint32_t q = pa_quant_block32(
+                pa_ld_u2_cg(a.pair_buf + static_cast<size_t>(r) * a.N + nb * 32 + q_sub * 4), s);
+            if (r >= M) continue;
+            *reinterpret_cast<uint32_t*>(a.C_fp8_out + static_cast<size_t>(r) * a.N + nb * 32 + q_sub * 4) = q;
+            if (q_sub == 0) a.C_sc_out[static_cast<size_t>(r) * (a.N >> 5) + nb] = s;
+        }
+    } else {
+        if (active) {
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int lc = ni * 8 + t * 2;
+                *reinterpret_cast<__nv_bfloat162*>(&sm.smC[wm + g][lc])     = __floats2bfloat162_rn(d0[ni], d1[ni]);
+                *reinterpret_cast<__nv_bfloat162*>(&sm.smC[wm + g + 8][lc]) = __floats2bfloat162_rn(d2[ni], d3[ni]);
+            }
+        }
+        __syncthreads();
+        if constexpr (OUT == NarrowOut::Quant) {
+            const int c_col = grp_id * a.c_group_off + n_cta;
+            for (int rw = warp_id * 4; rw < M; rw += 32) {
+                const int r = rw + q_row;
+                uint8_t s;
+                const uint32_t q = pa_quant_block32(*reinterpret_cast<const uint2*>(&sm.smC[r][q_sub * 4]), s);
+                if (r >= M) continue;
+                *reinterpret_cast<uint32_t*>(
+                    a.C_fp8_out + static_cast<size_t>(r) * a.c_row_stride + c_col + q_sub * 4) = q;
+                if (q_sub == 0) a.C_sc_out[static_cast<size_t>(r) * (a.c_row_stride >> 5) + (c_col >> 5)] = s;
+            }
+        } else {
+            __nv_bfloat16* dst = (second ? a.C2_out : a.C_out) + n_cta;
+            const int c_stride = second ? a.N2 : a.N;
+            const uint4* src = reinterpret_cast<const uint4*>(&sm.smC[0][0]);
+            for (int u = tid; u < M * 4; u += 256)
+                pa_st_u4_pol(reinterpret_cast<uint4*>(dst + static_cast<size_t>(u >> 2) * c_stride) + (u & 3), src[u], ef);
+        }
+    }
+}
+
+// ============================================================================
+// 6. Clean Host Launchers for Drop-In Runtime Integration
 // ============================================================================
 
 // Pass 18D GB10 silicon receipt (Cold-L2, 64 MiB flush, 0 bit diffs):
@@ -1542,11 +1812,23 @@ inline cudaError_t launch_prefill_wq_a_wkv_fused(
     const uint8_t* Wqa_fp8, const uint8_t* Wqa_scale, __nv_bfloat16* C_qa_out, int N_qa,
     const uint8_t* Wkv_fp8, const uint8_t* Wkv_scale, __nv_bfloat16* C_kv_out, int N_kv,
     int M, int K, cudaStream_t stream,
-    bool allow_tma = true
+    bool allow_tma = true,
+    bool allow_narrow = true
 ) {
     if (allow_tma && ds41::prefill_tma::try_launch_wq_a_wkv_tma(
             A_fp8, A_scale, Wqa_fp8, Wqa_scale, C_qa_out, N_qa,
             Wkv_fp8, Wkv_scale, C_kv_out, N_kv, M, K, stream)) {
+        return cudaPeekAtLastError();
+    }
+    if (allow_narrow && use_narrow_tiles(M, pa_tiles(N_qa + N_kv, 128)) && ((N_qa | N_kv) & 31) == 0) {
+        NarrowArgs a;
+        a.A_fp8 = A_fp8;   a.A_scale = A_scale;
+        a.W_fp8 = Wqa_fp8; a.W_scale = Wqa_scale; a.C_out = C_qa_out;
+        a.W2_fp8 = Wkv_fp8; a.W2_scale = Wkv_scale; a.C2_out = C_kv_out;
+        a.M = M; a.N = N_qa; a.N2 = N_kv; a.K = K;
+        a.a_row_stride = K; a.a_sc_stride = K >> 5;
+        rt_prefill_mxfp8_narrow_k64_s4_kernel<NarrowOut::Bf16>
+            <<<(N_qa + N_kv) / kNarrowN, 256, 0, stream>>>(a);
         return cudaPeekAtLastError();
     }
     const dim3 grid((N_qa + N_kv + 127) / 128, (M + 127) / 128);
@@ -1591,13 +1873,28 @@ inline cudaError_t launch_prefill_wo_a_quant(
     int a_row_stride, int a_group_off, int c_row_stride, int c_group_off,
     int w_row_off, int w_group_row_stride, cudaStream_t stream,
     bool a_evict_first = false,
-    bool allow_tma = true
+    bool allow_tma = true,
+    bool allow_narrow = true
 ) {
     if (allow_tma && ds41::prefill_tma::try_launch_wo_a_quant_tma(
             A_fp8, A_scale, W_fp8, W_scale, C_fp8_out, C_sc_out,
             M, N_per_grp, K_per_grp, num_groups,
             a_row_stride, a_group_off, c_row_stride, c_group_off,
             w_row_off, w_group_row_stride, stream, a_evict_first)) {
+        return cudaPeekAtLastError();
+    }
+    if (allow_narrow && !a_evict_first && use_narrow_tiles(M, num_groups * pa_tiles(N_per_grp, 128)) &&
+        (N_per_grp & 31) == 0) {
+        NarrowArgs a;
+        a.A_fp8 = A_fp8; a.A_scale = A_scale;
+        a.W_fp8 = W_fp8; a.W_scale = W_scale;
+        a.C_fp8_out = C_fp8_out; a.C_sc_out = C_sc_out;
+        a.M = M; a.N = N_per_grp; a.K = K_per_grp;
+        a.a_row_stride = a_row_stride; a.a_sc_stride = a_row_stride >> 5; a.a_group_off = a_group_off;
+        a.c_row_stride = c_row_stride; a.c_group_off = c_group_off;
+        a.w_row_off = w_row_off; a.w_group_row_stride = w_group_row_stride;
+        rt_prefill_mxfp8_narrow_k64_s4_kernel<NarrowOut::Quant>
+            <<<dim3(N_per_grp / kNarrowN, 1, num_groups), 256, 0, stream>>>(a);
         return cudaPeekAtLastError();
     }
     const dim3 grid((N_per_grp + 127) / 128, (M + 127) / 128, num_groups);
@@ -1643,6 +1940,8 @@ inline cudaError_t launch_prefill_mxfp8_128x128(
     return cudaPeekAtLastError();
 }
 
+// pair_buf ([128, N] BF16) and pair_ctr ([N / 32], zeroed) let chunks of up to 128 rows run on narrow
+// tiles. Launches that may overlap need their own pair; without one the wide kernel runs.
 inline cudaError_t launch_prefill_shared_w1w3_opt(
     const uint8_t* A_fp8, const uint8_t* A_scale,
     const uint8_t* W1_fp8, const uint8_t* W1_scale,
@@ -1651,11 +1950,27 @@ inline cudaError_t launch_prefill_shared_w1w3_opt(
     int M, int N, int K, cudaStream_t stream,
     bool allow_tma = true,
     int a_row_stride = 0,
-    int a_sc_row_stride = 0
+    int a_sc_row_stride = 0,
+    __nv_bfloat16* pair_buf = nullptr,
+    uint32_t* pair_ctr = nullptr
 ) {
     if (allow_tma && ds41::prefill_tma::try_launch_shared_w1w3_tma(
             A_fp8, A_scale, W1_fp8, W1_scale, W3_fp8, W3_scale, out_fp8, out_scale, M, N, K, stream,
             -999, a_row_stride, a_sc_row_stride)) {
+        return cudaPeekAtLastError();
+    }
+    if (pair_buf && pair_ctr && use_narrow_tiles(M, pa_tiles(N, 64)) && (N & 31) == 0) {
+        NarrowArgs a;
+        a.A_fp8 = A_fp8;  a.A_scale = A_scale;
+        a.W_fp8 = W1_fp8; a.W_scale = W1_scale;
+        a.W2_fp8 = W3_fp8; a.W2_scale = W3_scale;
+        a.C_fp8_out = out_fp8; a.C_sc_out = out_scale;
+        a.pair_buf = pair_buf; a.pair_ctr = pair_ctr;
+        a.M = M; a.N = N; a.K = K;
+        a.a_row_stride = a_row_stride > 0 ? a_row_stride : K;
+        a.a_sc_stride = a_sc_row_stride > 0 ? a_sc_row_stride : K >> 5;
+        rt_prefill_mxfp8_narrow_k64_s4_kernel<NarrowOut::SharedSwiglu>
+            <<<N / kNarrowSharedN, 256, 0, stream>>>(a);
         return cudaPeekAtLastError();
     }
     const dim3 grid((N + 63) / 64, (M + 127) / 128);

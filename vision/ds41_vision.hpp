@@ -8,10 +8,12 @@
 // ============================================================================
 
 #include "../include/ds41_vision_inject.hpp"
+#include "../include/ds41_vision_tp.hpp"
 #include "../include/ds41_vmm_loader.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #if defined(__CUDACC__) || defined(DS41_USE_CUDART)
@@ -81,6 +83,13 @@ bool pack_has_all_vision_tensors(
     std::string* err_out = nullptr
 );
 
+// Detect whether a PackVmmLoader holds full replicated (925.58 MiB) or TP4-sharded
+// (232.43 MiB) vision tensors. Fails closed (`None`) on partial or mixed layouts.
+ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout(
+    const ds41::pack::PackVmmLoader& loader,
+    std::string* err_out = nullptr
+);
+
 // Compare a vision pack's checkpoint_sha256 against an LM pack's checkpoint_sha256.
 // Synthetic test packs are rejected unless `allow_synthetic` is explicitly true.
 bool verify_vision_checkpoint_match(
@@ -92,44 +101,100 @@ bool verify_vision_checkpoint_match(
 
 #if defined(__CUDACC__) || defined(DS41_USE_CUDART)
 
+using VisionAllReduceF32Fn = std::function<bool(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq)>;
+
 struct VisionBlockWeights1214 {
     const __nv_bfloat16* norm1_w = nullptr; // [1024]
-    const __nv_bfloat16* wqkv_w  = nullptr; // [3072, 1024]
-    const __nv_bfloat16* wqkv_b  = nullptr; // [3072]
-    const __nv_bfloat16* wo_w    = nullptr; // [1024, 1024]
+    const __nv_bfloat16* wqkv_w  = nullptr; // [3 * local_qkv_dim, 1024] when contiguous
+    const __nv_bfloat16* wqkv_b  = nullptr; // [3 * local_qkv_dim] when contiguous
+    // Zero-copy Q/K/V part views (equal to contiguous slices when wqkv_contiguous == true;
+    // point directly into rank's Q/K/V slices when bound zero-copy from a replicated pack).
+    const __nv_bfloat16* wqkv_q_w = nullptr; // [local_qkv_dim, 1024]
+    const __nv_bfloat16* wqkv_k_w = nullptr; // [local_qkv_dim, 1024]
+    const __nv_bfloat16* wqkv_v_w = nullptr; // [local_qkv_dim, 1024]
+    const __nv_bfloat16* wqkv_q_b = nullptr; // [local_qkv_dim]
+    const __nv_bfloat16* wqkv_k_b = nullptr; // [local_qkv_dim]
+    const __nv_bfloat16* wqkv_v_b = nullptr; // [local_qkv_dim]
+    bool                 wqkv_contiguous = true;
+
+    const __nv_bfloat16* wo_w    = nullptr; // [1024, local_qkv_dim], row stride wo_ld
+    uint32_t             wo_ld   = VisionConfig1214::kHidden;
     const __nv_bfloat16* wo_b    = nullptr; // [1024]
     const __nv_bfloat16* norm2_w = nullptr; // [1024]
-    const __nv_bfloat16* mlp_w1  = nullptr; // [5632, 1024]
-    const __nv_bfloat16* mlp_w2  = nullptr; // [1024, 2816]
+
+    const __nv_bfloat16* mlp_w1      = nullptr; // [2 * local_inter, 1024] when contiguous
+    const __nv_bfloat16* mlp_w1_gate = nullptr; // [local_inter, 1024]
+    const __nv_bfloat16* mlp_w1_up   = nullptr; // [local_inter, 1024]
+    bool                 mlp_w1_contiguous = true;
+
+    const __nv_bfloat16* mlp_w2    = nullptr; // [1024, local_inter], row stride mlp_w2_ld
+    uint32_t             mlp_w2_ld = VisionConfig1214::kMlpInter;
 };
 
 struct VisionWeights1214 {
     void*    d_slab        = nullptr; // non-null only when owned by standalone vision pack
     size_t   slab_bytes    = 0u;      // 0 when zero-copy bound from PackVmmLoader
     bool     zero_copy     = false;
+    uint32_t tp_rank       = 0u;
+    uint32_t tp_size       = 1u;
+    bool     pack_sharded  = false;   // true when loaded from --shard-vision pack
 
     const __nv_bfloat16* patch_proj_w  = nullptr; // [1024, 588]
     const __nv_bfloat16* patch_proj_b  = nullptr; // [1024]
     VisionBlockWeights1214 blocks[VisionConfig1214::kNumLayers]{};
     const __nv_bfloat16* final_norm_w  = nullptr; // [1024]
-    const __nv_bfloat16* aligner_w1_w  = nullptr; // [5120, 9216]
-    const __nv_bfloat16* aligner_w1_b  = nullptr; // [5120]
-    const __nv_bfloat16* aligner_w2_w  = nullptr; // [5120, 5120]
+    const __nv_bfloat16* aligner_w1_w  = nullptr; // [local_aligner_dim, 9216]
+    const __nv_bfloat16* aligner_w1_b  = nullptr; // [local_aligner_dim]
+    const __nv_bfloat16* aligner_w2_w  = nullptr; // [5120, local_aligner_dim], row stride aligner_w2_ld
+    uint32_t             aligner_w2_ld = VisionConfig1214::kTextHidden;
     const __nv_bfloat16* aligner_w2_b  = nullptr; // [5120]
     const __nv_bfloat16* image_start   = nullptr; // [5120]
     const __nv_bfloat16* image_newline = nullptr; // [5120]
     const __nv_bfloat16* image_end     = nullptr; // [5120]
 
+    void populate_part_views() noexcept {
+        ds41::vision_tp::VisionTpGeometry g{};
+        if (!ds41::vision_tp::make_vision_tp_geometry(tp_rank, tp_size, g)) return;
+        for (uint32_t i = 0u; i < VisionConfig1214::kNumLayers; ++i) {
+            auto& b = blocks[i];
+            if (b.wqkv_contiguous && b.wqkv_w && !b.wqkv_q_w) {
+                const size_t qkv_step = static_cast<size_t>(g.local_qkv_dim) * VisionConfig1214::kHidden;
+                b.wqkv_q_w = b.wqkv_w;
+                b.wqkv_k_w = b.wqkv_w + qkv_step;
+                b.wqkv_v_w = b.wqkv_w + 2u * qkv_step;
+            }
+            if (b.wqkv_contiguous && b.wqkv_b && !b.wqkv_q_b) {
+                b.wqkv_q_b = b.wqkv_b;
+                b.wqkv_k_b = b.wqkv_b + g.local_qkv_dim;
+                b.wqkv_v_b = b.wqkv_b + 2u * g.local_qkv_dim;
+            }
+            if (b.mlp_w1_contiguous && b.mlp_w1 && !b.mlp_w1_gate) {
+                const size_t mlp_step = static_cast<size_t>(g.local_mlp_inter) * VisionConfig1214::kHidden;
+                b.mlp_w1_gate = b.mlp_w1;
+                b.mlp_w1_up   = b.mlp_w1 + mlp_step;
+            }
+        }
+    }
+
     bool valid() const noexcept {
+        ds41::vision_tp::VisionTpGeometry g{};
+        if (!ds41::vision_tp::make_vision_tp_geometry(tp_rank, tp_size, g)) return false;
         if (!patch_proj_w || !patch_proj_b || !final_norm_w ||
             !aligner_w1_w || !aligner_w1_b || !aligner_w2_w || !aligner_w2_b ||
+            aligner_w2_ld < g.local_aligner_dim ||
             !image_start || !image_newline || !image_end) {
             return false;
         }
         for (uint32_t i = 0u; i < VisionConfig1214::kNumLayers; ++i) {
             const auto& b = blocks[i];
-            if (!b.norm1_w || !b.wqkv_w || !b.wqkv_b || !b.wo_w || !b.wo_b ||
-                !b.norm2_w || !b.mlp_w1 || !b.mlp_w2) {
+            const bool qkv_ok = b.wqkv_contiguous
+                ? (b.wqkv_w != nullptr && b.wqkv_b != nullptr)
+                : (b.wqkv_q_w && b.wqkv_k_w && b.wqkv_v_w && b.wqkv_q_b && b.wqkv_k_b && b.wqkv_v_b);
+            const bool mlp_ok = b.mlp_w1_contiguous
+                ? (b.mlp_w1 != nullptr)
+                : (b.mlp_w1_gate != nullptr && b.mlp_w1_up != nullptr);
+            if (!b.norm1_w || !qkv_ok || !b.wo_w || b.wo_ld < g.local_qkv_dim || !b.wo_b ||
+                !b.norm2_w || !mlp_ok || !b.mlp_w2 || b.mlp_w2_ld < g.local_mlp_inter) {
                 return false;
             }
         }
@@ -138,10 +203,13 @@ struct VisionWeights1214 {
 };
 
 // Zero-copy bind all 266 BF16 vision tensors directly from PackVmmLoader's resident slab (0 extra MiB!).
+// Supports both TP1 (tp_size=1) and TP4 (tp_size=4) on either replicated or --shard-vision packs.
 bool bind_vision_weights_from_pack(
     const ds41::pack::PackVmmLoader& loader,
     VisionWeights1214& out,
-    std::string* err_out = nullptr
+    std::string* err_out = nullptr,
+    uint32_t tp_rank = 0u,
+    uint32_t tp_size = 1u
 );
 
 bool load_vision_pack_cuda(
@@ -150,7 +218,9 @@ bool load_vision_pack_cuda(
     cudaStream_t stream = nullptr,
     std::string* err_out = nullptr,
     const uint8_t* expected_checkpoint_sha256 = nullptr,
-    bool allow_synthetic = false
+    bool allow_synthetic = false,
+    uint32_t tp_rank = 0u,
+    uint32_t tp_size = 1u
 );
 
 void free_vision_weights(VisionWeights1214& w) noexcept;
@@ -167,27 +237,61 @@ public:
         cudaStream_t stream = nullptr,
         std::string* err_out = nullptr,
         const uint8_t* expected_checkpoint_sha256 = nullptr,
-        bool allow_synthetic = false
+        bool allow_synthetic = false,
+        uint32_t tp_rank = 0u,
+        uint32_t tp_size = 1u
     );
-    bool init_from_pack(const ds41::pack::PackVmmLoader& loader, std::string* err_out = nullptr);
+    bool init_from_pack(
+        const ds41::pack::PackVmmLoader& loader,
+        std::string* err_out = nullptr,
+        uint32_t tp_rank = 0u,
+        uint32_t tp_size = 1u
+    );
     bool init_with_weights(const VisionWeights1214& w, std::string* err_out = nullptr);
-    // Pre-allocate worst-case encoder workspace + FP32 patch stage (~211.3 MiB) BEFORE Engram sizing!
+    // Pre-allocate worst-case encoder workspace + patch stage BEFORE Engram sizing:
+    //   - TP1: ~211.30 MiB (190.69 MiB ws + 20.61 MiB FP32 patch stage)
+    //   - TP4: ~86.58 MiB/rank (76.28 MiB lifetime-aliased ws + 10.30 MiB BF16 patch stage)
     bool reserve_max_workspace(std::string* err_out = nullptr);
     size_t reserved_workspace_bytes() const noexcept;
     void release() noexcept;
 
     bool is_ready() const noexcept { return weights_.valid(); }
+    bool is_tp_sharded() const noexcept { return weights_.tp_size > 1u; }
+    uint32_t tp_rank() const noexcept { return weights_.tp_rank; }
+    uint32_t tp_size() const noexcept { return weights_.tp_size; }
     bool last_alloc_oom() const noexcept { return last_alloc_oom_; }
     const VisionWeights1214& weights() const noexcept { return weights_; }
     static size_t workspace_bytes(VisionGrid1214 grid) noexcept;
+    static size_t workspace_bytes_tp(VisionGrid1214 grid, uint32_t tp_size) noexcept;
     static size_t max_workspace_bytes() noexcept;
+    static size_t max_workspace_bytes_tp(uint32_t tp_size) noexcept;
     static size_t max_patch_stage_bytes() noexcept;
+    static size_t max_patch_stage_bf16_bytes() noexcept;
+
+    // Access pre-reserved BF16 patch stage buffer on GPU (sized for max_patch_stage_bf16_bytes()
+    // after reserve_max_workspace(), or dynamically grown for grid).
+    __nv_bfloat16* ensure_bf16_patch_stage(VisionGrid1214 grid, std::string* err_out = nullptr);
 
     // Encode normalized FP32 patches [n_vit_h * n_vit_w, 588] -> aligner features [n_llm_h * n_llm_w, 5120] BF16.
     bool encode_image(
         const float* d_patches_f32,
         VisionGrid1214 grid,
         __nv_bfloat16* d_aligner_out_bf16,
+        cudaStream_t stream = nullptr,
+        const VisionConfig1214& cfg = VisionConfig1214{},
+        std::string* err_out = nullptr
+    );
+
+    // TP-sharded forward over BF16 patches [L, 588] -> aligner features [N, 5120] BF16.
+    // Runs column-parallel wqkv/mlp.w1/aligner.w1 and row-parallel wo/mlp.w2/aligner.w2
+    // with canonical 4-rank FP32 AllReduce (`allreduce_f32`, 65 collectives per image).
+    // All `*_tp` encode functions need TP4 weights (tp_size == 4) and return false for TP1 weights.
+    bool encode_image_tp(
+        const __nv_bfloat16* d_patches_bf16,
+        VisionGrid1214 grid,
+        __nv_bfloat16* d_aligner_out_bf16,
+        const VisionAllReduceF32Fn& allreduce_f32,
+        uint32_t seq_base,
         cudaStream_t stream = nullptr,
         const VisionConfig1214& cfg = VisionConfig1214{},
         std::string* err_out = nullptr
@@ -204,11 +308,36 @@ public:
         std::string* err_out = nullptr
     );
 
+    // TP-sharded span encoder from BF16 patches on GPU.
+    // `d_span_out_bf16` may be nullptr on workers that only participate in TP4 collectives.
+    bool encode_and_assemble_span_tp(
+        const __nv_bfloat16* d_patches_bf16,
+        VisionGrid1214 grid,
+        __nv_bfloat16* d_span_out_bf16,
+        const VisionAllReduceF32Fn& allreduce_f32,
+        uint32_t seq_base,
+        cudaStream_t stream = nullptr,
+        const VisionConfig1214& cfg = VisionConfig1214{},
+        std::string* err_out = nullptr
+    );
+
     // Host convenience wrapper: H2D patches -> encode_and_assemble_span -> optional D2H or device output.
     bool encode_span_from_host_patches(
         const float* h_patches_f32,
         VisionGrid1214 grid,
         __nv_bfloat16* d_span_out_bf16,
+        cudaStream_t stream = nullptr,
+        const VisionConfig1214& cfg = VisionConfig1214{},
+        std::string* err_out = nullptr
+    );
+
+    // Host convenience wrapper for TP4: H2D BF16 patches -> encode_and_assemble_span_tp.
+    bool encode_span_from_host_bf16_patches_tp(
+        const uint16_t* h_patches_bf16,
+        VisionGrid1214 grid,
+        __nv_bfloat16* d_span_out_bf16,
+        const VisionAllReduceF32Fn& allreduce_f32,
+        uint32_t seq_base,
         cudaStream_t stream = nullptr,
         const VisionConfig1214& cfg = VisionConfig1214{},
         std::string* err_out = nullptr
@@ -230,6 +359,13 @@ namespace kernels {
 void launch_cast_f32_to_bf16(const float* src, __nv_bfloat16* dst, uint64_t n, cudaStream_t stream);
 void launch_add_bias_bf16(__nv_bfloat16* x, const __nv_bfloat16* bias, uint32_t rows, uint32_t cols, cudaStream_t stream);
 void launch_add_bias_residual_bf16(__nv_bfloat16* dst, const __nv_bfloat16* x, const __nv_bfloat16* bias, uint32_t rows, uint32_t cols, cudaStream_t stream);
+void launch_add_f32_bias_residual_rmsnorm_bf16(
+    __nv_bfloat16* x_inout, const float* branch_f32, const __nv_bfloat16* bias,
+    const __nv_bfloat16* norm_w, __nv_bfloat16* norm_out,
+    uint32_t rows, uint32_t width, float eps, cudaStream_t stream);
+void launch_cast_f32_add_bias_bf16(
+    const float* src_f32, const __nv_bfloat16* bias, __nv_bfloat16* dst,
+    uint32_t rows, uint32_t cols, cudaStream_t stream);
 void launch_rope_cos_sin_2d_1214(float* cos_out, float* sin_out, uint32_t n_h, uint32_t n_w, float theta, cudaStream_t stream);
 void launch_rmsnorm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out, uint32_t rows, uint32_t width, float eps, cudaStream_t stream);
 void launch_qkv_bias_split_rope_1214(
@@ -237,10 +373,27 @@ void launch_qkv_bias_split_rope_1214(
     const float* cos_tbl, const float* sin_tbl,
     __nv_bfloat16* q_h, __nv_bfloat16* k_h, __nv_bfloat16* v_h,
     uint32_t L, cudaStream_t stream);
+void launch_qkv_bias_split_rope_sharded(
+    const __nv_bfloat16* qkv, const __nv_bfloat16* qkv_bias,
+    const float* cos_tbl, const float* sin_tbl,
+    __nv_bfloat16* q_h, __nv_bfloat16* k_h, __nv_bfloat16* v_h,
+    uint32_t L, uint32_t local_heads, cudaStream_t stream);
+void launch_qkv_bias_split_rope_parts_sharded(
+    const __nv_bfloat16* q_in, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const __nv_bfloat16* q_bias, const __nv_bfloat16* k_bias, const __nv_bfloat16* v_bias,
+    const float* cos_tbl, const float* sin_tbl,
+    __nv_bfloat16* q_h, __nv_bfloat16* k_h, __nv_bfloat16* v_h,
+    uint32_t L, uint32_t local_heads, cudaStream_t stream);
 void launch_flash_attn_noncausal_d64(
     const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
     __nv_bfloat16* out_row_major, uint32_t L, cudaStream_t stream);
+void launch_flash_attn_noncausal_d64_sharded(
+    const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
+    __nv_bfloat16* out_row_major, uint32_t L, uint32_t local_heads, cudaStream_t stream);
 void launch_swiglu_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out, uint32_t rows, uint32_t inter_dim, cudaStream_t stream);
+void launch_swiglu_split_bf16(
+    const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
+    uint32_t rows, uint32_t inter_dim, cudaStream_t stream);
 void launch_aligner_unfold_3x3(const __nv_bfloat16* x, __nv_bfloat16* out, uint32_t n_h, uint32_t n_w, cudaStream_t stream);
 void launch_gelu_erf_bias_inplace(__nv_bfloat16* x, const __nv_bfloat16* bias, uint32_t rows, uint32_t cols, cudaStream_t stream);
 void launch_assemble_image_span(

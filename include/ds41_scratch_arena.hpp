@@ -56,7 +56,7 @@ namespace ds41::scratch_arena {
 
 inline constexpr size_t kAlign = 256u;
 inline constexpr size_t kPackedIndexQueryBytes = 2176u; // sizeof(ds41::longctx::PackedIndexQuery)
-inline constexpr size_t kEngramChunkCap = 2048u;        // ds41::engram_dedup_p24d::kMaxEngramDedupChunk
+inline constexpr size_t kEngramChunkCap = 2304u;        // ds41::engram_dedup_p24d::kMaxEngramDedupChunk
 inline constexpr size_t kEngramKvOutDim = static_cast<size_t>(kHcMult + 1) * static_cast<size_t>(kHiddenSize);
 
 inline constexpr bool checked_mul(size_t a, size_t b, size_t& out) noexcept {

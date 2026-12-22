@@ -15,6 +15,8 @@ Passing one does not imply the other. A deterministic engine can still be consis
 
 With `DS41_BATCH_INVARIANT_EXACT=1` (`BINV=1`), a request produces the same bits alone or in a batch. Live check: `8/8` repeats plus `solo == C8`, at `T=0` and `T=1.0` with thinking on.
 
+Prefill uses one kernel class for this. A text chunk of up to 2,048 rows, whether one prompt or a batch of short prompts, runs the prefill kernels at every row count: on every rank below 640 rows (`DS41_SP_MIN_M`, 256 with `DS41_FORCE_PREFILL_FAST=31`), sharded over the ranks from there on. It never enters `cuBLASLt`, which picks its algorithm from the row count (`DS41_PREFILL_CUBLASLT` still applies to larger chunks). `make test-prefill-multislot-binv-gpu` compares prompts of 1 to 512 tokens alone and in batches of up to 2,048 rows, and single prompts of 639 to 1,100 tokens sharded, unsharded and in a batch, byte for byte: KV rings of all 40 layers, compressed KV and logits.
+
 1. **Canonical Top-K ordering.** The `sqrt(softplus)` MoE router (384 experts, top-6, `routed_scaling_factor = 1.5`) and the CSA2 sparse indexer (top-512) break ties by **ascending index**.
 2. **Batch- and rank-independent reductions.**
    - Routed experts are combined in **ascending expert ID order** with explicit IEEE `__fmul_rn` / `__fadd_rn`. There are no atomic accumulation races and no `__expf` approximations.
@@ -48,6 +50,8 @@ The reference is DeepSeek's official `inference/model.py` and `inference/kernel.
 | `embed.weight` → layer 2 RMSNorm | `max_err = 5.96e-08` |
 | Layer 2 top-6 router and CSR packer | `0/48` ID differences, `rw_err = 0` |
 | `norm.weight` → certified INT8 LM head, vs the full BF16 head | `0/8` token differences at `T=0` and `T=1.0` |
+
+**Position angles** — `make test-prefill-inv-rope-gpu` compares the inverse RoPE of the FlashAttention output with FP64 on one GB10. The sine and cosine are at most `8.7e-08` rad off at every position below 1,048,576. Up to v0.14.0 this step used a fast approximation that was up to `0.018` rad off at 128K and `0.14` rad at 1M. The angle itself is the FP32 product of position and frequency, as in `model.py`; both rotations use the same one.
 
 **Known difference: index scores are ranked in FP32, not BF16.** Sparse attention picks the 512 best keys per query (and, in layer 20, the best blocks) by index score. The checkpoint's `inference/model.py` computes and ranks these scores in BF16, which turns close scores into ties whose order `torch.topk` does not define. We rank the same scores in FP32 and break ties by the lower index, as Hugging Face Transformers does for DeepSeek V3.2 and V4 (which compute them in FP32 too).
 

@@ -1284,6 +1284,30 @@ inline cudaError_t launch_swa_boundary_scatter_mxfp8(
 //        * Identical fused tail-64 inv-RoPE + Block-32 UE8M0 MXFP8 Quant!
 // ============================================================================
 
+// Exact inverse-RoPE (sin, cos) of the 32 tail pairs of every row. The table is staged in O_fp8_out itself, where
+// the output of the same row overwrites it later, so it takes no extra memory and is never stale:
+//   - The V0 kernel stores a row after a CTA-wide barrier that follows its last read: one copy per row.
+//   - The HalfRegQ kernel stores each head group after a barrier of that group only: one copy per head group,
+//     at the start of the group's own 8 KiB.
+__device__ __forceinline__ float2* cq_inv_rope_table(uint8_t* O_fp8_out, size_t head_row) {
+    return reinterpret_cast<float2*>(O_fp8_out + head_row * ds41::kHeadDim);
+}
+
+static __global__ void rt_prefill_cqsp64_inv_rope_table_kernel(
+    const int32_t* __restrict__ positions_sp,  // [M_sp]
+    const float* __restrict__ freqs32,         // [32]
+    uint8_t* __restrict__ O_fp8_out,           // [M_sp, 64 * 512]
+    int M_sp, int copies                       // 1 = per row, 4 = per head group
+) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int m = i >> 5, pair = i & 31;
+    if (m >= M_sp) return;
+    const float2 sc = ds41::prim::inv_rope_sincos(positions_sp[m], freqs32, pair);
+    for (int hg = 0; hg < copies; ++hg) {
+        cq_inv_rope_table(O_fp8_out, static_cast<size_t>(m) * kCqsp64HeadsAll + hg * 16)[pair] = sc;
+    }
+}
+
 template <int Q_PER_CTA, bool WRITE_O_BF16 = false, bool USE_PHYS_ROWS = false>
 __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kernel(
     const __nv_bfloat16* __restrict__ Q_sp,         // [M_sp, 64, 512]
@@ -1299,7 +1323,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
     const int32_t* __restrict__ positions_sp,       // [M_sp]
     const void* __restrict__ attn_sink,             // [64]
     uint32_t sink_dtype,
-    const float* __restrict__ freqs32,              // [32] if non-null => fuse inv-RoPE d=448..511
+    bool inv_rope,                                  // fuse inv-RoPE d=448..511, table staged in O_fp8_out
     __nv_bfloat16* __restrict__ O_sp,               // [M_sp, 64, 512] (nullable)
     uint8_t* __restrict__ O_fp8_out,                // [M_sp, 64 * 512] (nullable)
     uint8_t* __restrict__ O_sc_out,                 // [M_sp, 64 * 16]  (nullable)
@@ -1808,6 +1832,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
         const size_t h_row_base = static_cast<size_t>(m) * kCqsp64HeadsAll;
         const size_t h_r0 = h_row_base + h_base + g;
         const size_t h_r1 = h_row_base + h_base + g + 8;
+        const float2* rope_sc = cq_inv_rope_table(O_fp8_out, h_row_base);
         uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>(smQ_u4); // 32,768 B (64 x 512)
         uint8_t* smOut_sc  = smOut_fp8 + 32768;                  //  1,024 B (64 x 16)
 
@@ -1821,22 +1846,14 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
             float2 f0[4], f1[4];
             float amax0 = 0.0f, amax1 = 0.0f;
 #endif
-            const bool do_rope = (freqs32 != nullptr) && (sw == 1) && (bh >= 6);
+            const bool do_rope = inv_rope && (sw == 1) && (bh >= 6);
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int j = bh * 4 + k;
                 float x0 = o0[j] * inv0, x1 = o1[j] * inv0;
                 float y0 = o2[j] * inv1, y1 = o3[j] * inv1;
                 if (do_rope) {
-                    const float2 bx = __bfloat1622float2(__floats2bfloat162_rn(x0, x1));
-                    const float2 by = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
-                    float sn_pos, cs;
-                    __sincosf(static_cast<float>(pos) * __ldg(freqs32 + (j - 24) * 4 + t), &sn_pos, &cs);
-                    const float sn = -sn_pos;
-                    x0 = bx.x * cs - bx.y * sn;
-                    x1 = bx.x * sn + bx.y * cs;
-                    y0 = by.x * cs - by.y * sn;
-                    y1 = by.x * sn + by.y * cs;
+                    ds41::prim::inv_rope_pair(rope_sc[(j - 24) * 4 + t], x0, x1, y0, y1);
                 }
                 bf0[k] = __floats2bfloat162_rn(x0, x1);
                 bf1[k] = __floats2bfloat162_rn(y0, y1);
@@ -2250,7 +2267,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
     const int32_t* __restrict__ positions_sp,
     const void* __restrict__ attn_sink,
     uint32_t sink_dtype,
-    const float* __restrict__ freqs32,
+    bool inv_rope,
     __nv_bfloat16* __restrict__ O_sp,
     uint8_t* __restrict__ O_fp8_out,
     uint8_t* __restrict__ O_sc_out,
@@ -2639,6 +2656,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
         const size_t h_row_base = static_cast<size_t>(m) * 64u;
         const size_t h_r0 = h_row_base + static_cast<size_t>(h_base + g);
         const size_t h_r1 = h_row_base + static_cast<size_t>(h_base + g + 8);
+        const float2* rope_sc = cq_inv_rope_table(O_fp8_out, h_row_base + h_base);
         #pragma unroll
         for (int bh = 0; bh < 8; ++bh) {
             __nv_bfloat162 bf0[4], bf1[4];
@@ -2652,18 +2670,13 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
 #if DS41_HAS_PTX92_DEQUANT
                 __nv_bfloat162 amax0_b2 = __float2bfloat162_rn(0.0f);
                 __nv_bfloat162 amax1_b2 = __float2bfloat162_rn(0.0f);
-                const bool do_rope = (freqs32 != nullptr) && (sw == 1) && (bh >= 6);
+                const bool do_rope = inv_rope && (sw == 1) && (bh >= 6);
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     const int j = bh * 4 + k;
                     float x0 = o0[j] * inv0, x1 = o1[j] * inv0, y0 = o2[j] * inv1, y1 = o3[j] * inv1;
                     if (do_rope) {
-                        const float2 bx = __bfloat1622float2(__floats2bfloat162_rn(x0, x1));
-                        const float2 by = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
-                        float sn_pos, cs; __sincosf(static_cast<float>(pos) * __ldg(freqs32 + (j - 24) * 4 + t), &sn_pos, &cs);
-                        const float sn = -sn_pos;
-                        x0 = bx.x * cs - bx.y * sn; x1 = bx.x * sn + bx.y * cs;
-                        y0 = by.x * cs - by.y * sn; y1 = by.x * sn + by.y * cs;
+                        ds41::prim::inv_rope_pair(rope_sc[(j - 24) * 4 + t], x0, x1, y0, y1);
                     }
                     bf0[k] = __floats2bfloat162_rn(x0, x1);
                     bf1[k] = __floats2bfloat162_rn(y0, y1);
@@ -2727,18 +2740,13 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
             } else {
                 float2 f0[4], f1[4];
                 float amax0 = 0.0f, amax1 = 0.0f;
-                const bool do_rope = (freqs32 != nullptr) && (sw == 1) && (bh >= 6);
+                const bool do_rope = inv_rope && (sw == 1) && (bh >= 6);
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     const int j = bh * 4 + k;
                     float x0 = o0[j] * inv0, x1 = o1[j] * inv0, y0 = o2[j] * inv1, y1 = o3[j] * inv1;
                     if (do_rope) {
-                        const float2 bx = __bfloat1622float2(__floats2bfloat162_rn(x0, x1));
-                        const float2 by = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
-                        float sn_pos, cs; __sincosf(static_cast<float>(pos) * __ldg(freqs32 + (j - 24) * 4 + t), &sn_pos, &cs);
-                        const float sn = -sn_pos;
-                        x0 = bx.x * cs - bx.y * sn; x1 = bx.x * sn + bx.y * cs;
-                        y0 = by.x * cs - by.y * sn; y1 = by.x * sn + by.y * cs;
+                        ds41::prim::inv_rope_pair(rope_sc[(j - 24) * 4 + t], x0, x1, y0, y1);
                     }
                     bf0[k] = __floats2bfloat162_rn(x0, x1);
                     bf1[k] = __floats2bfloat162_rn(y0, y1);
@@ -3061,18 +3069,24 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
               kv_win_mxfp8 != nullptr, inline_win_p0,
               batch_win_prev_sp != nullptr,
               O_fp8_out != nullptr && O_sc_out != nullptr, env_cqsp64_all_chunks());
+    const bool inv_rope = (freqs32 != nullptr);
+    if (inv_rope) {
+        if (O_fp8_out == nullptr || O_sc_out == nullptr) return cudaErrorInvalidValue; // no room for the table
+        rt_prefill_cqsp64_inv_rope_table_kernel<<<(M_sp + 7) / 8, 256, 0, stream>>>(
+            positions_sp, freqs32, O_fp8_out, M_sp, qt_plan == Cqsp64QtiledPlan::Baseline ? 1 : 4);
+    }
     if (qt_plan == Cqsp64QtiledPlan::HalfRegQP48Swa) {
         const dim3 grid(std::min(48, M_sp));
         if (write_o) {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, true><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, nullptr, nullptr, comp_topk_n_sp,
-                slot_ids_sp, positions_sp, attn_sink, sink_dtype, freqs32,
+                slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 O_sp, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16);
         } else {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, false><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, nullptr, nullptr, comp_topk_n_sp,
-                slot_ids_sp, positions_sp, attn_sink, sink_dtype, freqs32,
+                slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 nullptr, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16);
         }
@@ -3083,13 +3097,13 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
         if (write_o) {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, true><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, comp_kv_fp4_pool, comp_topk_phys_sp, comp_topk_n_sp,
-                slot_ids_sp, positions_sp, attn_sink, sink_dtype, freqs32,
+                slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 O_sp, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16);
         } else {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, false><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, comp_kv_fp4_pool, comp_topk_phys_sp, comp_topk_n_sp,
-                slot_ids_sp, positions_sp, attn_sink, sink_dtype, freqs32,
+                slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 nullptr, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16);
         }
@@ -3106,7 +3120,7 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
             rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, true><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
                 Q_sp, swa_bf16 ? nullptr : kv_win_mxfp8, swa_bf16 ? swa_bf16 : kv_win_cur, win_ring, batch_win_prev_sp,
                 comp_kv_fp4_pool, page_tables, comp_topk_sp, comp_topk_n_sp,
-                slot_ids_sp, positions_sp, attn_sink, sink_dtype, freqs32,
+                slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 WO ? O_sp : nullptr, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
                 inline_win_p0, comp_topk_phys_sp);
@@ -3114,7 +3128,7 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
             rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, false><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
                 Q_sp, swa_bf16 ? nullptr : kv_win_mxfp8, swa_bf16 ? swa_bf16 : kv_win_cur, win_ring, batch_win_prev_sp,
                 comp_kv_fp4_pool, page_tables, comp_topk_sp, comp_topk_n_sp,
-                slot_ids_sp, positions_sp, attn_sink, sink_dtype, freqs32,
+                slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 WO ? O_sp : nullptr, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
                 inline_win_p0, nullptr);

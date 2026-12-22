@@ -1492,6 +1492,186 @@ void test_200_step_cuda_graph_replay(LiveRing4Cluster& cl, std::array<MoeRankFix
 }
 
 // ============================================================================
+// TEST 7: DS41_C1_RDMA_STRIPE — RedAsync W1W3/W2 + 3840 columns RS+AG + 1280 columns in one FP32
+//   hop, M=4..8. Bit parity with the one-wave RSAG in both consumers, then graph replay.
+// ============================================================================
+struct StripeSync {
+    cudaStream_t s_w2 = nullptr, s_aux = nullptr;
+    cudaEvent_t  in = nullptr, csr = nullptr, shared = nullptr, w1w3 = nullptr, w2 = nullptr;
+    void init() {
+        CHECK_CUDA(cudaStreamCreateWithFlags(&s_w2, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaStreamCreateWithFlags(&s_aux, cudaStreamNonBlocking));
+        for (cudaEvent_t* e : {&in, &csr, &shared, &w1w3, &w2}) {
+            CHECK_CUDA(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+        }
+    }
+    void destroy() {
+        for (cudaEvent_t e : {in, csr, shared, w1w3, w2}) cudaEventDestroy(e);
+        cudaStreamDestroy(s_w2);
+        cudaStreamDestroy(s_aux);
+    }
+};
+
+void launch_stripe_producer(LiveRing4Cluster& cl, MoeRankFixture& f, StripeSync& sy, int r, int M) {
+    cudaStream_t s = cl.streams[r];
+    LptDirectMrSink sink{};
+    sink.mode      = LptDirectMrMode::WORMHOLE_2WAVE;
+    sink.ring_ctrl = cl.allocs[r].control_dev();
+    sink.ring_ds   = cl.allocs[r].dev_state();
+    sink.wave_sync = cl.d_wave_sync[r];
+    sink.flags     = kRingFlagRsbalDualRail | kRingFlagInlineHint;
+    sink.M         = M;
+    sink.w0_cols   = static_cast<int>(kRingWormhole2WaveStripeW0Cols);
+    CHECK_CUDA(cudaEventRecord(sy.in, s));
+    CHECK_CUDA(cudaStreamWaitEvent(sy.s_aux, sy.in, 0));
+    CHECK_CUDA(cudaEventRecord(sy.shared, sy.s_aux));
+    bool fatal = false;
+    const LptPdlRedAsyncCtx ctx{sy.s_w2, sy.csr, sy.shared, sy.w1w3, sy.w2, &fatal};
+    // The join callback fails, so a silent fallback to the ordinary split cannot pass.
+    const bool ok = launch_decode_moe_lpt_ordered(true, [] { return false; },
+        f.d_act_fp8, f.d_act_sc, f.d_expert_rows, f.d_pair_rw, f.d_pair_slot,
+        f.d_expert_offs, f.d_active_exp, f.d_num_active,
+        f.d_w1_ptrs, f.d_s1_ptrs, f.d_s1_offs, f.d_w3_ptrs, f.d_s3_ptrs, f.d_s3_offs,
+        f.d_w2_ptrs, f.d_s2_ptrs, f.d_s2_offs, f.d_moe_act_fp8, f.d_moe_act_sc,
+        f.d_shared_out, f.d_pair_out, f.d_moe_out, f.d_ticket, f.d_lpt_state,
+        M, kH, kI, kSMs, s, /*pdl_override=*/1, nullptr, /*mode_override=*/0, sink, -1, -1, -1,
+        ds41::c1::Options{true, true}, ctx);
+    CHECK(ok && !fatal, "striped RedAsync launch M=%d r=%d", M, r);
+}
+
+void finish_stripe_fused(LiveRing4Cluster& cl, MoeRankFixture& f, int r, int M) {
+    auto* ctrl = cl.allocs[r].control_dev();
+    auto* ds   = cl.allocs[r].dev_state();
+    ds41_ring_wormhole_2wave_wait_1warp_kernel<false><<<1, 32, 0, cl.streams[r]>>>(ctrl, ds);
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_CUDA(ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
+        true, ctrl, ds, 0ull, f.d_h4_in, f.d_hc_post, f.d_hc_comb, f.d_next_pre_mix, f.d_next_norm_w,
+        f.d_h4_out, f.d_out_rsqrt, f.d_x_out, f.d_ep_fp8, f.d_ep_sc, f.d_pdl_scratch,
+        M, kH, kRmsNormEps, cl.streams[r], false, /*wormhole_2wave=*/true, /*stripe_tail=*/true));
+}
+
+void check_stripe_counters(LiveRing4Cluster& cl, MoeRankFixture& f, int r, int M) {
+    std::vector<uint32_t> st(kLptStateU32Count);
+    WormholeSharedWaveSync ws{};
+    CHECK_CUDA(cudaMemcpy(st.data(), f.d_lpt_state, st.size() * 4u, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(&ws, cl.d_wave_sync[r], sizeof(ws), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < st.size(); ++i) CHECK(st[i] == 0u, "stripe lpt_state[%zu]=%u M=%d r=%d", i, st[i], M, r);
+    CHECK(ws.lpt_wh_wave_done[0] == 0u && ws.lpt_wh_wave_done[1] == 0u, "stripe wave count stuck M=%d r=%d", M, r);
+}
+
+void test_c1_rdma_stripe(LiveRing4Cluster& cl, std::array<MoeRankFixture, 4>& fx) {
+    std::printf("[TEST 7] DS41_C1_RDMA_STRIPE: RedAsync + 3840 (RS+AG) + 1280 (one FP32 hop), M=4..8\n");
+    CHECK_CUDA(prepare_c1_pdl_redasync_kernels(/*stripe=*/true));
+    std::array<StripeSync, 4> sy;
+    for (auto& y : sy) y.init();
+    auto grab = [](auto& v, const void* d) {
+        CHECK_CUDA(cudaMemcpy(v.data(), d, v.size() * sizeof(v[0]), cudaMemcpyDeviceToHost));
+    };
+    for (int M = 4; M <= 8; ++M) {
+        const size_t n = static_cast<size_t>(M) * kH;
+        const CsrRouting csr = build_zipf_routing(M, MoeRankFixture::kE, 1790u + static_cast<uint32_t>(M));
+        // Reference: one-wave RSAG of the same rows, through both consumers.
+        for (int r = 0; r < 4; ++r) {
+            auto* ctrl = cl.allocs[r].control_dev();
+            auto* ds   = cl.allocs[r].dev_state();
+            auto& f = fx[r];
+            f.upload_routing(csr, cl.streams[r]);
+            launch_decode_moe_lpt_fused(
+                f.d_act_fp8, f.d_act_sc, f.d_expert_rows, f.d_pair_rw, f.d_pair_slot,
+                f.d_expert_offs, f.d_active_exp, f.d_num_active,
+                f.d_w1_ptrs, f.d_s1_ptrs, f.d_s1_offs, f.d_w3_ptrs, f.d_s3_ptrs, f.d_s3_offs,
+                f.d_w2_ptrs, f.d_s2_ptrs, f.d_s2_offs, f.d_moe_act_fp8, f.d_moe_act_sc,
+                f.d_shared_out, f.d_pair_out, f.d_moe_out_ref, f.d_ticket, f.d_lpt_state,
+                M, kH, kI, kSMs, cl.streams[r]);
+            ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, cl.streams[r]>>>(ctrl, ds);
+            ds41_ring_stage_tx_f32_kernel<<<32, 256, 0, cl.streams[r]>>>(ctrl, f.d_moe_out_ref, n, ds);
+            ds41_ring_signal_ready_kernel<<<1, 1, 0, cl.streams[r]>>>(
+                ctrl, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, n, 4u,
+                kRingFlagRsbalDualRail | kRingFlagInlineHint, ds);
+        }
+        cl.sync_all_streams("T7_ref_tx");
+        for (int r = 0; r < 4; ++r) {
+            auto* ctrl = cl.allocs[r].control_dev();
+            auto* ds   = cl.allocs[r].dev_state();
+            auto& f = fx[r];
+            ds41_ring_wait_bf16ag_1thread_kernel<<<1, 32, 0, cl.streams[r]>>>(ctrl, n, 40000000u, 0ull, ds);
+            ds41_ring_unpack_bf16ag_vec_kernel<<<32, 256, 0, cl.streams[r]>>>(ctrl, f.d_moe_out_ref, nullptr, n, 0ull, ds);
+            CHECK_CUDA(ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
+                false, ctrl, ds, 0ull, f.d_h4_in, f.d_hc_post, f.d_hc_comb, f.d_next_pre_mix, f.d_next_norm_w,
+                f.d_h4_out, f.d_out_rsqrt, f.d_x_out, f.d_ep_fp8, f.d_ep_sc, f.d_pdl_scratch,
+                M, kH, kRmsNormEps, cl.streams[r]));
+        }
+        cl.sync_all_streams("T7_ref");
+        std::vector<uint16_t> ref_h4(n * 4u), h4(n * 4u);
+        std::vector<uint8_t>  ref_fp8(n), fp8(n), ref_sc(n / 32u), sc(n / 32u);
+        std::vector<uint32_t> ref_f32(n), f32(n), ref_rs(static_cast<size_t>(M)), rs(static_cast<size_t>(M));
+        grab(ref_h4, fx[0].d_h4_out); grab(ref_fp8, fx[0].d_ep_fp8); grab(ref_sc, fx[0].d_ep_sc);
+        grab(ref_f32, fx[0].d_moe_out_ref); grab(ref_rs, fx[0].d_out_rsqrt);
+
+        for (bool fused : {true, false}) {
+            for (int r = 0; r < 4; ++r) {
+                CHECK_CUDA(cudaMemsetAsync(fx[r].d_h4_out, 0, ref_h4.size() * 2u, cl.streams[r]));
+                CHECK_CUDA(cudaMemsetAsync(fx[r].d_ep_fp8, 0, n, cl.streams[r]));
+                CHECK_CUDA(cudaMemsetAsync(fx[r].d_moe_out, 0, n * 4u, cl.streams[r]));
+                launch_stripe_producer(cl, fx[r], sy[r], r, M);
+            }
+            cl.sync_all_streams("T7_stripe_tx");
+            for (int r = 0; r < 4; ++r) {
+                if (fused) {
+                    finish_stripe_fused(cl, fx[r], r, M);
+                } else {
+                    CHECK_CUDA(launch_ring_wormhole_2wave_wait_and_unpack(
+                        cl.allocs[r].control_dev(), cl.allocs[r].dev_state(), nullptr, fx[r].d_moe_out, M,
+                        cl.streams[r], 0ull, false, nullptr, 0u, nullptr, 0u, nullptr, nullptr, /*stripe_tail=*/true));
+                }
+            }
+            cl.sync_all_streams("T7_stripe");
+            for (int r = 0; r < 4; ++r) {
+                if (fused) {
+                    grab(h4, fx[r].d_h4_out); grab(fp8, fx[r].d_ep_fp8); grab(sc, fx[r].d_ep_sc); grab(rs, fx[r].d_out_rsqrt);
+                    CHECK(h4 == ref_h4 && fp8 == ref_fp8 && sc == ref_sc && rs == ref_rs, "stripe fused bits M=%d r=%d", M, r);
+                } else {
+                    grab(f32, fx[r].d_moe_out);
+                    CHECK(f32 == ref_f32, "stripe unpack bits M=%d r=%d", M, r);
+                }
+                check_stripe_counters(cl, fx[r], r, M);
+            }
+        }
+    }
+    std::printf("  [PASS] stripe: 0 bit diffs, fused and unfused, M=4..8, 4 ranks\n");
+
+    PeerMirrorDriver peers(cl);
+    for (int M : {4, 6, 8}) {
+        const CsrRouting csr = build_zipf_routing(M, MoeRankFixture::kE, 1810u + static_cast<uint32_t>(M));
+        fx[0].upload_routing(csr, cl.streams[0]);
+        CHECK_CUDA(cudaStreamSynchronize(cl.streams[0]));
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(cl.streams[0], cudaStreamCaptureModeRelaxed));
+        launch_stripe_producer(cl, fx[0], sy[0], 0, M);
+        finish_stripe_fused(cl, fx[0], 0, M);
+        CHECK_CUDA(cudaStreamEndCapture(cl.streams[0], &graph));
+        CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        std::vector<uint16_t> first(static_cast<size_t>(M) * 4u * kH), got(first.size());
+        for (int step = 1; step <= 200; ++step) {
+            CHECK_CUDA(cudaGraphLaunch(exec, cl.streams[0]));
+            if (step != 1 && step % 20 != 0) continue;
+            CHECK_CUDA(cudaStreamSynchronize(cl.streams[0]));
+            CHECK(ring_host_load_acquire_u32(&cl.allocs[0].control_host()->fault) == 0u, "stripe graph fault M=%d step=%d", M, step);
+            grab(got, fx[0].d_h4_out);
+            if (step == 1) first = got;
+            CHECK(got == first, "stripe graph drift M=%d step=%d", M, step);
+        }
+        check_stripe_counters(cl, fx[0], 0, M);
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+    }
+    peers.stop();
+    for (auto& y : sy) y.destroy();
+    std::printf("  [PASS] stripe: 200-step graph replay at M=4,6,8, no drift, all counters back to 0\n");
+}
+
+// ============================================================================
 // TEST 6: Cold-L2 GB10 40-Layer Silicon Benchmarks (Unsplit Rank-0 CUDA-Graph)
 // ============================================================================
 void run_cold_l2_benchmarks(LiveRing4Cluster& cl, std::array<MoeRankFixture, 4>& fx) {
@@ -1859,6 +2039,8 @@ int main() {
     for (bool split : {false, true}) test_part17d_b_lpt_2wave_wormhole(cl, fx, split);
     test_part17d_c_qkv_direct_mr(cl);
     test_200_step_cuda_graph_replay(cl, fx);
+    test_c1_rdma_stripe(cl, fx);
+    if (std::getenv("DS41_P17D_NO_BENCH")) return 0;
     run_cold_l2_benchmarks(cl, fx);
 
     for (int r = 0; r < 4; ++r) fx[r].destroy();

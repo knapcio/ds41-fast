@@ -8,13 +8,11 @@
 // legacy v0.9.0 parity with zero change to C=1 and zero StartupAgreement tag).
 //
 // When `DS41_CONC_UNIFY=1` (all sub-knobs independently overridable via env):
-//   1. Keeps `c64_k0_min_slots` at 48 even when `DS41_CONC_UNIFY=1` (Job 188
-//      live silicon: B_spec32 @ 48 beat K0 @ 32 by +45 tok/s; still overridable
-//      via DS41_C64_K0_MIN_SLOTS).
+//   1. Keep speculation enabled through C=64 unless explicitly overridden.
 //   2. Extends 0-ULP Certified INT8 LM Head to M <= 96 with single-read fused
 //      TC-INT8 Pass-1 (`M_TILE = 48/64/96`, zero yhat_f32 DRAM bounce, zero
 //      331 MB BF16 fallback at M=65..96).
-//   3. Enables cost-aware `DS41_PROFILED_BUDGET` across C = 2..64 & M <= 96
+//   3. Enables cost-aware `DS41_PROFILED_BUDGET` across C = 2..64 & M <= 192
 //      (strictly TVD = 0 under Gumbel / greedy verification; never affects C=1).
 //   4. Defaults `DS41_DSPARK_C16_BLK` to 3 for C >= 8 (cutting C=16 DSpark
 //      80 -> 48 rows and C=8 DSpark 40 -> 24 rows; BINV=1 + BlockVerify untouched).
@@ -37,8 +35,8 @@ namespace ds41::conc_unify {
 
 inline constexpr int kCertInt8DefaultMaxM = 64;
 inline constexpr int kCertInt8ExtMaxM     = 96;
-inline constexpr int kDefaultC64K0Slots   = 48;
-inline constexpr int kUnifyC64K0Slots     = 48; // Job 188 live silicon: 48 beats 32 by +45 tok/s at C=32
+inline constexpr int kDefaultC64K0Slots   = 0;
+inline constexpr int kUnifyC64K0Slots     = 0;
 inline constexpr int kDefaultProfiledMaxC = 16;
 inline constexpr int kExtProfiledMaxC     = 64;
 inline constexpr int kUnifyC16ShortBlk    = 3;
@@ -97,7 +95,7 @@ inline bool env_cert_int8_wide_fused() noexcept {
 
 // C64 K=0 target-only slot crossover:
 //   - Explicit valid DS41_C64_K0_MIN_SLOTS (0 or 17..kMaxSlots+1) ALWAYS takes precedence.
-//   - Otherwise 48 even under DS41_CONC_UNIFY=1 (Job 188: B_spec32 @ 48 won C=32 by +45 tok/s).
+//   - Zero disables the crossover.
 inline int resolve_c64_k0_min_slots(bool conc_unify, const char* env_val) noexcept {
     const int def_slots = conc_unify ? kUnifyC64K0Slots : kDefaultC64K0Slots;
     if (!env_val || !*env_val) return def_slots;
@@ -153,8 +151,15 @@ inline int resolve_profiled_budget_max_c(bool conc_unify, const char* env_val) n
     return def_c;
 }
 
+inline int decode_max_m(const char* raw) noexcept {
+    if (raw && std::strcmp(raw, "96") == 0) return 96;
+    if (raw && std::strcmp(raw, "128") == 0) return 128;
+    if (raw && std::strcmp(raw, "160") == 0) return 160;
+    return kMaxVerifyRows;
+}
+
 inline int resolve_profiled_budget_max_m(bool conc_unify, const char* env_val) noexcept {
-    const int cap = conc_unify ? kCertInt8ExtMaxM : kCertInt8DefaultMaxM;
+    const int cap = conc_unify ? kMaxVerifyRows : kCertInt8DefaultMaxM;
     if (!env_val || !*env_val) return cap;
     char* end = nullptr;
     const long m = std::strtol(env_val, &end, 10);
@@ -173,6 +178,48 @@ inline int resolve_profiled_budget_max_m(bool conc_unify, const char* env_val) n
 inline constexpr bool allow_k0_target_only_crossover(
     bool binv_exact_bv_step, bool any_stochastic_req) noexcept {
     return !(binv_exact_bv_step && any_stochastic_req);
+}
+
+// DS41_C64_COPY_ONLY (unset, empty or "1" -> on, anything else -> off): at the K=0 crossover,
+// requests that are repeating their own earlier text still get prompt-lookup drafts. DSpark stays off.
+// The crossover needs an explicit DS41_C64_K0_MIN_SLOTS > 0; at the default 0 this never acts.
+inline bool parse_c64_copy_only_env(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || parse_strict_opt_in(v);
+}
+
+// Shortest repeated suffix (tokens) that earns verify rows. Far above the 4-gram index key, because
+// at this concurrency a rejected draft costs a row in every stream's step.
+inline constexpr int kCopyOnlyMinMatch = 16;
+
+struct CopyOnlySlot {
+    int match_len = 0; // suffix length matched in the request's own tokens, 0 = none
+    int available = 0; // continuation tokens it could draft now
+};
+
+// Splits the rows between the `slots` root rows and `row_cap` among the slots with a long enough
+// match: one draft per slot and round, longest match first (ties: lower index). Writes every slot's
+// draft count to `k_out` and returns their sum; 0 = run the plain target-only step. Rank 0 only.
+inline int plan_copy_only_drafts(const CopyOnlySlot* in, int slots, int row_cap, int* k_out) noexcept {
+    if (!in || !k_out || slots <= 0 || slots > ds41::kMaxSlots) return 0;
+    int order[ds41::kMaxSlots];
+    int n = 0;
+    for (int i = 0; i < slots; ++i) {
+        k_out[i] = 0;
+        if (in[i].match_len < kCopyOnlyMinMatch || in[i].available <= 0) continue;
+        int at = n++;
+        for (; at > 0 && in[order[at - 1]].match_len < in[i].match_len; --at) order[at] = order[at - 1];
+        order[at] = i;
+    }
+    const int extra = row_cap - slots;
+    int used = 0;
+    for (int before = -1; used < extra && used != before;) {
+        before = used;
+        for (int j = 0; j < n && used < extra; ++j) {
+            const int i = order[j];
+            if (k_out[i] < in[i].available) { ++k_out[i]; ++used; }
+        }
+    }
+    return used;
 }
 
 // Bounded microbatch capacity for BINV=1 exact Block/Token verification when active
@@ -247,6 +294,22 @@ inline constexpr int resolve_conc_b18_row_cap(int active_slots, bool conc_unify,
     return (b18_rows > kUnifyMidConcRowCap) ? kUnifyMidConcRowCap : b18_rows;
 }
 
+// Draft depth from recent acceptance (`DS41_DSPARK_C8_ADAPT_BLK`, `DS41_DSPARK_C2_ADAPT_K7`, see
+// ds41_dspark_adapt_blk.hpp). They act only on steps planned by DS41_PROFILED_BUDGET.
+//   - Explicit "1" ALWAYS turns a switch on; any other explicit value turns it off.
+//   - Otherwise on under DS41_CONC_UNIFY=1 (since v0.13.0), off under DS41_CONC_UNIFY=0.
+inline constexpr bool resolve_dspark_adapt(bool conc_unify, const char* env_val) noexcept {
+    return (env_val == nullptr || env_val[0] == '\0') ? conc_unify : parse_strict_opt_in(env_val);
+}
+
+inline bool env_dspark_c8_adapt_blk() noexcept {
+    return resolve_dspark_adapt(env_conc_unify(), std::getenv("DS41_DSPARK_C8_ADAPT_BLK"));
+}
+
+inline bool env_dspark_c2_adapt_k7() noexcept {
+    return resolve_dspark_adapt(env_conc_unify(), std::getenv("DS41_DSPARK_C2_ADAPT_K7"));
+}
+
 struct EffectiveConfig {
     bool     conc_unify                   = false;
     int      cert_int8_max_m              = kCertInt8DefaultMaxM;
@@ -259,6 +322,8 @@ struct EffectiveConfig {
     int      profiled_budget_max_m        = kCertInt8DefaultMaxM;
     uint64_t profiled_budget_table_digest = 0ULL;
     bool     dspark_m3_allow_m16          = false;
+    bool     dspark_c8_adapt_blk          = false; // DS41_DSPARK_C8_ADAPT_BLK
+    bool     dspark_c2_adapt_k7           = false; // DS41_DSPARK_C2_ADAPT_K7
 
     static EffectiveConfig from_env() noexcept {
         EffectiveConfig c{};
@@ -274,6 +339,8 @@ struct EffectiveConfig {
         c.profiled_budget_max_c   = resolve_profiled_budget_max_c(c.conc_unify, std::getenv("DS41_PROFILED_BUDGET_MAX_C"));
         c.profiled_budget_max_m   = resolve_profiled_budget_max_m(c.conc_unify, std::getenv("DS41_PROFILED_BUDGET_MAX_M"));
         c.dspark_m3_allow_m16     = resolve_dspark_m3_allow_m16(c.conc_unify, std::getenv("DS41_DSPARK_MOE_M3_MAX_M"));
+        c.dspark_c8_adapt_blk     = resolve_dspark_adapt(c.conc_unify, std::getenv("DS41_DSPARK_C8_ADAPT_BLK"));
+        c.dspark_c2_adapt_k7      = resolve_dspark_adapt(c.conc_unify, std::getenv("DS41_DSPARK_C2_ADAPT_K7"));
         return c;
     }
 
@@ -286,7 +353,9 @@ struct EffectiveConfig {
                (profiled_budget_max_c != kDefaultProfiledMaxC) ||
                (profiled_budget_max_m != kCertInt8DefaultMaxM) ||
                (profiled_budget_table_digest != 0ULL) ||
-               dspark_m3_allow_m16;
+               dspark_m3_allow_m16 ||
+               dspark_c8_adapt_blk ||
+               dspark_c2_adapt_k7;
     }
 };
 
@@ -317,6 +386,9 @@ inline constexpr uint64_t startup_tag(const EffectiveConfig& c) noexcept {
         static_cast<uint64_t>(static_cast<uint32_t>(c.profiled_budget_max_m)));
     mix(static_cast<uint64_t>(static_cast<uint32_t>(c.dspark_c16_blk)));
     mix(c.profiled_budget_table_digest);
+    // Mixed only when set, so the digest of every earlier configuration stays the same.
+    const uint64_t adapt = (c.dspark_c8_adapt_blk ? 1ULL : 0ULL) | (c.dspark_c2_adapt_k7 ? 2ULL : 0ULL);
+    if (adapt != 0ULL) mix(0x4144415054ULL << 8 | adapt); // "ADAPT"
     return h ? h : 0x434F4E43554E4931ULL;
 }
 

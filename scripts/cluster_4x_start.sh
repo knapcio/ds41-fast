@@ -46,7 +46,7 @@
 #   DS41_VISION           Enable native 1214 Vision across all 4 ranks (0|1; default: 1)
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
 #   DS41_KV_PACKED_ONLY   Packed KV (default 1). Set 0 to allocate BF16 shadows too.
-#   DS41_PREBOOT_COMPACT  Pre-boot `sync && echo 1 > /proc/sys/vm/compact_memory` (0|1; default: 1, non-fatal, skips if no passwordless sudo)
+#   DS41_PREBOOT_COMPACT  Pre-boot `sync`, drop caches, and `compact_memory` (0|1; default: 1, non-fatal, skips if no passwordless sudo)
 #   DS41_CUDA_LIB_DIR     CUDA shared library dir               (default: /usr/local/cuda/lib64)
 #   DS41_RUN_DIR          Private remote dir (mode 700)         (default: ~/.cache/ds41-fast-cluster)
 #   DS41_HEALTH_TIMEOUT   Readiness deadline in seconds         (default: 180)
@@ -426,7 +426,7 @@ validate_config() {
       DS41_ENGRAM_CACHE_MIB=*)
         [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 24576 )); } \
           || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..24576" ;;
-      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*)
+      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_PREFILL_W1W3_PIPE=*|DS41_PREFILL_W1W3_PIPE_SINGLE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "${p%%=*} must be 0 or 1" ;;
       DS41_C1_DUAL_CONF_C=*|DS41_C1_DUAL_CONF_P=*)
         [[ "${p#*=}" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v a="${p#*=}" 'BEGIN { exit !(a >= 0.0 && a <= 1.0) }' \
@@ -520,7 +520,7 @@ mode_summary() {
     vis_str=" | vision=off"
   fi
   [[ "$WORLD_SIZE" == 3 ]] && vis_str="${vis_str} | EXPERIMENTAL 3-node ring"
-  printf 'ds41-fast v0.11.1 TP%d | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
+  printf 'ds41-fast v0.15.0 TP%d | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
     "$WORLD_SIZE" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }
 
@@ -529,28 +529,33 @@ warn_legacy_config() {
   lib_lc="$(printf '%s' "$DS41_LIB" | tr '[:upper:]' '[:lower:]')"
   cuda_dir_lc="$(printf '%s' "${DS41_CUDA_LIB_DIR:-}" | tr '[:upper:]' '[:lower:]')"
   if [[ "$lib_lc" == *cuda130* || "$lib_lc" == *cu130* || "$cuda_dir_lc" == *cuda-13.0* || "$cuda_dir_lc" == *cuda130* ]]; then
-    echo "WARNING: CUDA 13.0 compatibility build/runtime detected (${DS41_LIB}). Prefill and decode are slower than CUDA 13.5 on GB10; upgrade to CUDA 13.5 and libds41_fast-v0.11.1-sm121a-cuda135.so for full speed." >&2
+    echo "WARNING: CUDA 13.0 compatibility build/runtime detected (${DS41_LIB}). Prefill and decode are slower than CUDA 13.5 on GB10; upgrade to CUDA 13.5 and libds41_fast-v0.15.0-sm121a-cuda135.so for full speed." >&2
   fi
   local old_bins=() p base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    if [[ "$base" =~ (v0\.[6-9]|v0\.10|v0[6-9]0|v010[01]?) ]]; then
+    if [[ "$base" =~ (v0\.[6-9]|v0\.1[0-4]|v0[6-9]0|v01[0-4]) ]]; then
       old_bins+=("$base")
     fi
   done
   if (( ${#old_bins[@]} > 0 )); then
-    echo "WARNING: cluster.conf points to an older ds41-fast binary (${old_bins[*]}); update both ds41-serve and libds41_fast.so to v0.11.1 on all ${WORLD_SIZE} nodes." >&2
+    echo "WARNING: cluster.conf points to an older ds41-fast binary (${old_bins[*]}); update both ds41-serve and libds41_fast.so to v0.15.0 on all ${WORLD_SIZE} nodes." >&2
   fi
   local disabled=() entry
   for entry in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
     case "$entry" in
-      DS41_SPEC_K=0|DS41_KV_VMM=0|DS41_CONC_UNIFY=0|DS41_PREFILL_SLICE_ADAPTIVE=0|DS41_C1_TREE_COST_V2=0|DS41_C1_DUAL_CONF_CUTOFF=0|DS41_C1_ADAPT_DEPTH=0|DS41_C1_PLD=0|DS41_LMHEAD_PDL=0|DS41_KV_BATCH_SNAPSHOT=0|DS41_GRAPH_NODE_PRIO=1)
+      DS41_SPEC_K=0|DS41_KV_VMM=0|DS41_CONC_UNIFY=0|DS41_PREFILL_SLICE_ADAPTIVE=0|DS41_C1_TREE_COST_V2=0|DS41_C1_DUAL_CONF_CUTOFF=0|DS41_C1_ADAPT_DEPTH=0|DS41_C1_PLD=0|DS41_LMHEAD_PDL=0|DS41_KV_BATCH_SNAPSHOT=0|DS41_GRAPH_NODE_PRIO=1|\
+      DS41_PREFILL_SRTF=0|DS41_C64_K0_MIN_SLOTS=48|DS41_C64_COPY_ONLY=0|DS41_DECODE_MAX_M=96|DS41_PREFIX_INFLIGHT_SHARE=0|DS41_PREFIX_CLASS_MIN_M=0|DS41_PREFIX_CLASS_MIN_M=4096|\
+      DS41_PREFIX_MICRO_CONT=0|DS41_CSA2_SHARED_BIGM=0|DS41_DECODE_M32_FAST=0|DS41_PREFILL_INDEXER_Q8=0|DS41_H16_HOIST_SHARED_W2_A=1|\
+      DS41_C1_OPT_TREE=0|DS41_DSPARK_C8_ADAPT_BLK=0|DS41_DSPARK_C2_ADAPT_K7=0|DS41_DSPARK_K7_PROTECT_MASK=0|DS41_LMHEAD_G16=0|\
+      DS41_L2PF_W1_WQB_TAIL=0|DS41_PREFILL_W1W3_PIPE=0|DS41_LMHEAD_G16_MAX_M=0|DS41_LMHEAD_G16_MAX_M=16|DS41_DECODE_M64_FAST=0|\
+      DS41_FORCE_PREFILL_FAST=0|DS41_DSPARK_PREP_FAST=0|DS41_PREFILL_W1W3_PIPE_SINGLE=0|DS41_DECODE_M192_FAST=0)
         disabled+=("$entry")
         ;;
     esac
   done
   if (( ${#disabled[@]} > 0 )); then
-    echo "WARNING: DS41_ENV overrides fast v0.11.1 default(s) (${disabled[*]}); remove legacy flags from old configs for full speed unless intentionally testing or rolling back." >&2
+    echo "WARNING: DS41_ENV overrides fast default(s) (${disabled[*]}); remove legacy flags from old configs for full speed unless intentionally testing or rolling back." >&2
   fi
 }
 warn_legacy_config
@@ -585,7 +590,7 @@ if [[ "$DRY_RUN" == 1 ]]; then
     echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size ${WORLD_SIZE} --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS} --peers ${DS41_PEERS} --verbs ${DS41_VERBS} ${role_arg}${vis_arg}${glp_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
   done
   if [[ "$DS41_PREBOOT_COMPACT" == 1 ]]; then
-    echo "pre-boot compact: sync && echo 1 > /proc/sys/vm/compact_memory (DS41_PREBOOT_COMPACT=1; non-fatal, skipped if passwordless sudo unavailable)"
+    echo "pre-boot compact: sync, drop_caches (3), and compact_memory (1) (DS41_PREBOOT_COMPACT=1; non-fatal, skipped if passwordless sudo unavailable)"
   else
     echo "pre-boot compact: disabled (DS41_PREBOOT_COMPACT=0)"
   fi
@@ -725,16 +730,28 @@ done
 COMPACT_STATUS="disabled"
 if [ "$PREBOOT_COMPACT" = "1" ]; then
   if [ -w /proc/sys/vm/compact_memory ]; then
-    if sync && printf "1\n" >/proc/sys/vm/compact_memory 2>/dev/null; then
-      COMPACT_STATUS="ok"
+    sync || true
+    DROP_OK=0
+    if [ -w /proc/sys/vm/drop_caches ] && printf "3\n" >/proc/sys/vm/drop_caches 2>/dev/null; then
+      DROP_OK=1
+    fi
+    if printf "1\n" >/proc/sys/vm/compact_memory 2>/dev/null; then
+      if [ "$DROP_OK" = "1" ]; then COMPACT_STATUS="ok(drop_caches+compact)"; else COMPACT_STATUS="ok"; fi
     else
       COMPACT_STATUS="skipped(write-failed)"
     fi
   elif command -v sudo >/dev/null 2>&1; then
-    if sync && printf "1\n" | sudo -n tee /proc/sys/vm/compact_memory >/dev/null 2>&1; then
-      COMPACT_STATUS="ok"
+    sync || true
+    DROP_OK=0
+    if printf "3\n" | sudo -n tee /proc/sys/vm/drop_caches >/dev/null 2>&1; then
+      DROP_OK=1
+    elif sudo -n sh -c "echo 3 > /proc/sys/vm/drop_caches" 2>/dev/null; then
+      DROP_OK=1
+    fi
+    if printf "1\n" | sudo -n tee /proc/sys/vm/compact_memory >/dev/null 2>&1; then
+      if [ "$DROP_OK" = "1" ]; then COMPACT_STATUS="ok(drop_caches+compact)"; else COMPACT_STATUS="ok"; fi
     elif sudo -n sh -c "echo 1 > /proc/sys/vm/compact_memory" 2>/dev/null; then
-      COMPACT_STATUS="ok"
+      if [ "$DROP_OK" = "1" ]; then COMPACT_STATUS="ok(drop_caches+compact)"; else COMPACT_STATUS="ok"; fi
     else
       COMPACT_STATUS="skipped(no-passwordless-sudo)"
     fi

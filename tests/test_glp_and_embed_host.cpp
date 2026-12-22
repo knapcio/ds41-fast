@@ -778,8 +778,8 @@ static bool glp_fused_cluster_agrees(const ds41::GlpFile& glp, const GlpFusedRan
 }
 
 // Row model of a cached turn against a cold prefill, with the shipping planner.
-//   - Compiled class (4,096 rows): every kept or recomputed row outside an identical chunk comes from a
-//     chunk of at least 4,096 rows in both runs. With GLP such chunks may take different paths, which
+//   - Default class (1,025 rows) and compiled class (4,096 rows): every kept or recomputed row outside an identical chunk comes from a
+//     chunk of at least that many rows in both runs. With GLP such chunks may take different paths, which
 //     is exact because both paths give the same bits (test_glp_pingpong_runtime_gpu).
 //   - DS41_PREFIX_CLASS_MIN_M=7168: every row also takes the path of the cold prefill.
 static void test_glp_pingpong_class_parity() {
@@ -792,12 +792,12 @@ static void test_glp_pingpong_class_parity() {
     REQUIRE(ds41::pingpong::effective_min_rows(false) == 4096 && ds41::pingpong::effective_min_rows(true) == 4096);
     unsetenv("DS41_PREFILL_PINGPONG_MIN_M");
     struct Case { bool glp; int kernel_min; };
-    for (const Case& c : {Case{false, 4096}, Case{false, 7168}, Case{true, 4096}, Case{true, 7168}}) {
+    for (const Case& c : {Case{false, pr::kDefaultClassMinRows}, Case{true, pr::kDefaultClassMinRows}, Case{false, 4096}, Case{false, 7168}, Case{true, 4096}, Case{true, 7168}}) {
         const int lo = ds41::pingpong::effective_min_rows(c.glp);
         const bool same_path = c.kernel_min >= lo; // else a class chunk may be below the ping-pong bound
         pr::DispatchThresholds th; // as Ds41Tp4Runtime::prefix_resume_dispatch_thresholds builds it
         th.pp_min_m = std::min(lo, pr::kKernelClassMinRows);
-        th.kernel_min_m = c.kernel_min;
+        th = pr::with_class_min(th, c.kernel_min); // as prefix_dispatch_thresholds
         REQUIRE(pr::class_min_rows(C, th) == c.kernel_min);
         auto path = [&](int m) { // the runtime's choice for a chunk of m rows
             ds41::pingpong::PingPongConfig cfg;

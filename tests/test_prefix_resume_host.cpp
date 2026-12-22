@@ -582,12 +582,12 @@ static void test_dispatch_class_gate() {
     REQUIRE(regime_ok(q.replay_start, q.keep_len, q.first_chunk, P, C, D, nosp));
     // Fuzz over thresholds: every plan respects the class gate and the cone.
     std::mt19937 rng(4242u);
-    const int32_t sps[] = {1025, 2048, 4096, 8192, INT32_MAX};
+    const int32_t sps[] = {pr::kSpMinRows, 1025, 2048, 4096, 8192, INT32_MAX};
     const int32_t pps[] = {64, 3584, 8193};
     int checked = 0;
     for (int it = 0; it < 200; ++it) {
         pr::DispatchThresholds th;
-        th.sp_min_m = sps[rng() % 5];
+        th.sp_min_m = sps[rng() % 6];
         th.pp_min_m = pps[rng() % 3];
         const int32_t CC = (rng() % 2) ? 16384 : 8192;
         const int32_t donor = 6000 + static_cast<int32_t>(rng() % 40000);

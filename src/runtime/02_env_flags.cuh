@@ -17,6 +17,32 @@ inline bool env_glp_fused_ag()  { return ds41::glp::glp_fused_switches_snapshot(
 inline thread_local int  g_tl_tc_decode_gemv_override = -1; // -1 = live env, 0/1 = frozen snapshot
 inline thread_local bool g_tl_batch_invariant_exact_active = false;
 inline thread_local int  g_tl_batch_invariant_exact_val = 1;
+
+// cuBLASLt picks its algorithm from (M, N, K), so the bits of a row depend on how many rows share the
+// call. Under BINV=1 a prefill chunk of up to kPrefillBatchMaxRows rows can be one prompt or a batch
+// of short ones, and both must give the same bits. Such a chunk keeps every projection on the in-tree
+// kernels; larger chunks always hold one prompt and keep DS41_PREFILL_CUBLASLT.
+inline thread_local bool g_tl_prefill_cublaslt_blocked = false;
+// Projections this thread ran through cuBLASLt (PrefillDiag::cublaslt_gemms).
+inline thread_local uint32_t g_tl_prefill_cublaslt_gemms = 0u;
+struct PrefillCublasLtCountScope {
+    int& out;
+    uint32_t start = g_tl_prefill_cublaslt_gemms;
+    explicit PrefillCublasLtCountScope(int& o) noexcept : out(o) {}
+    ~PrefillCublasLtCountScope() noexcept { out = static_cast<int>(g_tl_prefill_cublaslt_gemms - start); }
+    PrefillCublasLtCountScope(const PrefillCublasLtCountScope&) = delete;
+    PrefillCublasLtCountScope& operator=(const PrefillCublasLtCountScope&) = delete;
+};
+struct PrefillCublasLtBlockGuard {
+    bool prev;
+    explicit PrefillCublasLtBlockGuard(bool block) noexcept : prev(g_tl_prefill_cublaslt_blocked) {
+        g_tl_prefill_cublaslt_blocked = block;
+    }
+    ~PrefillCublasLtBlockGuard() noexcept { g_tl_prefill_cublaslt_blocked = prev; }
+    PrefillCublasLtBlockGuard(const PrefillCublasLtBlockGuard&) = delete;
+    PrefillCublasLtBlockGuard& operator=(const PrefillCublasLtBlockGuard&) = delete;
+};
+
 struct TcDecodeGemvScopeGuard {
     int  prev_tc = -1;
     bool prev_binv_active = false;
@@ -41,14 +67,18 @@ struct TcDecodeGemvSuspendGuard {
     int  prev_tc = -1;
     bool prev_binv_active = false;
     int  prev_binv_val = 1;
+    bool prev_cublaslt_blocked = false;
     TcDecodeGemvSuspendGuard() noexcept
         : prev_tc(g_tl_tc_decode_gemv_override),
           prev_binv_active(g_tl_batch_invariant_exact_active),
-          prev_binv_val(g_tl_batch_invariant_exact_val) {
+          prev_binv_val(g_tl_batch_invariant_exact_val),
+          prev_cublaslt_blocked(g_tl_prefill_cublaslt_blocked) {
         g_tl_tc_decode_gemv_override = -1;
         g_tl_batch_invariant_exact_active = false;
+        g_tl_prefill_cublaslt_blocked = false;
     }
     ~TcDecodeGemvSuspendGuard() noexcept {
+        g_tl_prefill_cublaslt_blocked = prev_cublaslt_blocked;
         g_tl_tc_decode_gemv_override = prev_tc;
         g_tl_batch_invariant_exact_active = prev_binv_active;
         g_tl_batch_invariant_exact_val = prev_binv_val;
@@ -253,12 +283,7 @@ inline bool env_ring_wait_l2pf()      { return env_flag_default_on("DS41_RING_WA
 inline bool env_graph_ring_argmax()   { return env_flag_default_on("DS41_GRAPH_RING_ARGMAX"); }
 inline bool env_defer_dspark_seed()   { return env_flag_default_on("DS41_DEFER_DSPARK_SEED"); }
 inline bool env_l39_prefill_tail_trim(){ return env_flag_default_on("DS41_L39_PREFILL_TAIL_TRIM"); }
-inline int env_sp_min_m() noexcept {
-    const char* v = std::getenv("DS41_SP_MIN_M");
-    if (!v || !*v) return 640;
-    const int parsed = std::atoi(v);
-    return (parsed >= 256) ? parsed : 256;
-}
+inline int env_sp_min_m() noexcept { return ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/false); }
 inline bool env_cert_int8_in_binv() noexcept {
     const char* v = std::getenv("DS41_CERT_INT8_IN_BINV");
     if (!v || v[0] == '\0') return true; // Pass 15M: default ON for M <= 16 (0-ULP batch-invariant across M=1..16; bypassed whenever keep_full_logits=true!)

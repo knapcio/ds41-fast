@@ -56,11 +56,12 @@ bool Ds41Tp4Runtime::run_engram_layer(
         return check_cuda(cudaGetLastError(), "run_engram_layer_prestaged", err_out);
     }
 
-    // Match the allocated rows, KV and dedup scratch even for a short odd-M tail.
-    const int chunk_max = std::min(cfg_.max_batch_tokens, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
+    // Rows, KV and dedup scratch hold block_cap rows.
+    const int block_cap = std::min(cfg_.max_batch_tokens, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
+    const bool rank_aligned = sp_active && env_engram_sp_grid();
 
-    for (int m0 = 0; m0 < M; m0 += chunk_max) {
-        const int mc = std::min(chunk_max, M - m0);
+    for (int m0 = 0, mc = 0; m0 < M; m0 += mc) {
+        mc = engram_block_rows(m0, M, block_cap, rank_aligned);
         // Always call fetch_rows in full-batch lockstep so TP4 prefetch + RoCE gather stay synchronized!
         // Pass 6A P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
         const EngramFetchStatus est = engram_.fetch_rows(
@@ -84,7 +85,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
         ds41::engram_dedup_p24d::EngramDedupPlan dedup;
         if (plan.dedup_sources_owned() && d_engram_dedup_src_ != nullptr && d_engram_dedup_map_ != nullptr) {
             const bool preserve_binv_cublas =
-                (env_batch_invariant_exact() == 1) && env_prefill_cublaslt_enabled();
+                (env_batch_invariant_exact() == 1) && prefill_cublaslt_allowed();
             ds41::engram_dedup_p24d::build_exact_4gram_dedup_plan(
                 h_slot_ids, h_token_ids, h_positions, M,
                 m0 + plan.proj_row_off, plan.proj_m,
@@ -237,6 +238,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             const int c_need = (h_positions[m] + 1) / ratio;
             auto& mx = max_c_per_slot[h_slot_ids[m]];
             if (c_need > mx) mx = c_need;
+            kv_pool_.csa2_certs().note_write(h_slot_ids[m], src_idx, h_positions[m] / ratio);
         }
         for (const auto& [slot, c_need] : max_c_per_slot) {
             if (c_need > 0) {
@@ -391,7 +393,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         } else {
             if (!check_cuda(launch_linear_dense<true, 0>(
                                 d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_latent_,
-                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s),
+                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s, force_prefill_class_active_),
                             "kv_source r1 comp_wkv", err_out)) {
                 return false;
             }
@@ -705,11 +707,11 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         } else {
             if (!check_cuda(launch_linear_dense<false, 0>(
                                 d_x_in, lw.comp_wkv.data, lw.comp_wkv.dtype, d_comp_ckv_,
-                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s),
+                                M, kHeadDim, kHiddenSize, 1.0f, nullptr, s, force_prefill_class_active_),
                             "kv_source comp_wkv", err_out) ||
                 !check_cuda(launch_linear_dense<false, 0>(
                                 d_x_in, lw.comp_wgate.data, lw.comp_wgate.dtype, d_comp_cscore_,
-                                M, wg_rows, kHiddenSize, 1.0f, nullptr, s),
+                                M, wg_rows, kHiddenSize, 1.0f, nullptr, s, force_prefill_class_active_),
                             "kv_source comp_wgate", err_out)) {
                 return false;
             }
@@ -752,7 +754,18 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     }
 
     // Write packed MLA and index keys, plus optional BF16 shadows.
-    bool comp_contig = (M >= 129) && env_prefill_opt_enabled() &&
+    // Three writers store equal values in different bytes:
+    //   - rt_prefill_csa2_pack_356b_local_kernel (sharded chunk, above): keeps nibble 8 (-0) in the
+    //     comp entry and encodes the index key once;
+    //   - rt_csa2_write_compressed_pool_kernel: nibble 8 becomes 0, index key encoded once;
+    //   - rt_prefill_csa2_write_compressed_pool_opt_kernel (M >= 129): nibble 8 becomes 0, and the
+    //     index key is encoded a second time with a new scale. It also re-encodes the rows of the
+    //     first page that earlier chunks wrote.
+    // Chunks of the prefill class (BINV=1 prefill of up to 2,048 rows, or DS41_PREFIX_MICRO_CONT) must
+    // write the bytes of the first writer and leave the kept rows alone, at every M: a batch of
+    // short prompts and a continuation equal the sharded chunk or the single prompt they stand for.
+    const bool as_sharded_chunk = force_prefill_class_active_;
+    bool comp_contig = (M >= 129) && !as_sharded_chunk && env_prefill_opt_enabled() &&
                        (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
                        (ratio == 1 || ratio == 2);
     if (comp_contig) {
@@ -794,7 +807,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             kv_pool_.d_page_tables(), freqs32,
             kv_pool_.d_comp_kv_pool(), kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_idx_k_pool(),
             M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps,
-            kv_pool_.d_idx_k_packed_pool());
+            kv_pool_.d_idx_k_packed_pool(), /*keep_neg_zero=*/as_sharded_chunk);
         if (kv_pool_.has_active_fork() && d_fork_meta_ != nullptr) {
             rt_fork_sync_prefix_comp_kv_kernel<<<8, 256, 0, s>>>(
                 static_cast<const ForkMetaDev*>(d_fork_meta_),

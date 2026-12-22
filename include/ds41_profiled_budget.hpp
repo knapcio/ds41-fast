@@ -1,6 +1,6 @@
 #pragma once
 
-// Profiled verify budget for concurrent speculative decode (2..16 active requests).
+// Profiled verify budget for concurrent speculative decode (2..64 active requests).
 //
 // Each step verifies Q rows: one root per request plus Q - B draft rows. A draft row pays off with
 // the probability that its whole prefix is accepted, so the best Q rows are the B roots and the
@@ -17,6 +17,7 @@
 // independent implementation; DeepInfer's online latency correction is deliberately not used.
 
 #include "ds41_conc_unify.hpp"
+#include "ds41_decode_m192_fast.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace ds41::profiled_budget {
@@ -34,34 +36,41 @@ inline constexpr int kMinBatch    = 2;
 inline constexpr int kMaxBatch    = 16;
 inline constexpr int kExtMaxBatch = 64; // extended concurrency ceiling under DS41_CONC_UNIFY=1 / DS41_PROFILED_BUDGET_MAX_C
 inline constexpr int kMaxRows     = 64; // default certified LM head and single-CTA router limit
-inline constexpr int kExtMaxRows  = 96; // extended certified LM head ceiling (matches kDecodeGraphMaxM)
+inline constexpr int kExtMaxRows  = kMaxVerifyRows;
 
 // Graph sizes the planner may choose: every M up to 24, then the canonical decode buckets.
 inline constexpr bool feasible_rows(int m) noexcept {
     return (m >= 1 && m <= 24) || m == 28 || m == 32 || m == 36 || m == 40 || m == 48 || m == 56 || m == 64;
 }
 
-// Extended canonical decode bucket predicate for M <= 96 (adds canonical buckets 80, 96).
+// Extended canonical decode bucket predicate for M <= 192.
 inline constexpr bool feasible_rows_ext(int m, int max_rows = kMaxRows) noexcept {
     if (m > max_rows) return false;
-    return feasible_rows(m) || (max_rows > kMaxRows && (m == 80 || m == 96));
+    return feasible_rows(m) || (max_rows > kMaxRows && (m == 80 || m == 96 || m == 128 || m == 160 || m == 192));
 }
 
 // Verify-forward milliseconds at fixed row counts, per concurrency. Linear in between.
-// M <= 24: fit to 94 (concurrency, M) medians over 84,907 traced steps at C=2..8 (GLP on, DS41TRC3
-// captures of 2026-12-17 and 2026-12-18; weighted RMS 0.73 ms). The steps at M=9 and M=17 are real.
-// The C=16 row and every value above M=24 are EXTRAPOLATED. DS41_PROFILED_BUDGET_SWEEP=1 measures them.
+// GB10 TP4 medians; the last concurrency anchor holds above C=16. The C=4 and C=8 rows were measured
+// again on four nodes for v0.13.0, C=2 and C=16 are from the earlier sweep. The new C=8 row lies above
+// the C=16 row, so between 8 and 16 streams the price of a batch falls with C.
+// Rows above the last knot cost `tail_ms_per_row` each at every concurrency, or with
+// DS41_DECODE_M192_FAST bit 128 what `wide_ms` says.
 inline constexpr int kNumKnots   = 9;
 inline constexpr int kNumAnchors = 4;
 inline constexpr std::array<int, kNumKnots>   kKnotRows   = {1, 8, 9, 16, 17, 24, 32, 48, 64};
 inline constexpr std::array<int, kNumAnchors> kAnchorConc = {2, 4, 8, 16};
 
+// The graph sizes above 64 rows (feasible_rows_ext).
+inline constexpr int kNumWideKnots = 5;
+inline constexpr std::array<int, kNumWideKnots> kWideKnotRows = {80, 96, 128, 160, 192};
+static_assert(kWideKnotRows.back() == kExtMaxRows);
+
 struct CostTable {
     std::array<std::array<float, kNumKnots>, kNumAnchors> ms = {{
-        {24.9f, 40.4f, 44.9f, 60.5f, 64.9f, 77.1f, 91.0f, 109.6f, 127.0f}, // C=2
-        {27.4f, 43.0f, 47.5f, 63.0f, 67.4f, 79.6f, 93.5f, 112.1f, 129.5f}, // C=4
-        {32.5f, 48.1f, 52.5f, 68.1f, 72.5f, 84.7f, 98.6f, 117.2f, 134.6f}, // C=8
-        {42.7f, 58.3f, 62.7f, 78.3f, 82.7f, 94.9f, 108.8f, 127.4f, 144.8f}, // C=16
+        {19.4f, 36.7f, 40.1f, 53.8f, 58.2f, 70.4f, 84.3f, 102.9f, 120.3f}, // C=2
+        {21.2f, 40.0f, 44.7f, 60.8f, 65.5f, 78.5f, 88.2f, 105.1f, 122.5f}, // C=4
+        {28.6f, 44.2f, 48.7f, 65.0f, 69.3f, 83.7f, 98.0f, 114.9f, 132.3f}, // C=8
+        {21.9f, 37.5f, 41.9f, 57.5f, 61.9f, 72.3f, 82.9f, 99.9f, 119.6f}, // C=16
     }};
     // Cost outside the verify forward (draft pass and host work), with `drafting` proposing requests.
     float overhead_ms           = 3.4f;
@@ -70,8 +79,31 @@ struct CostTable {
     float ctx_ms_per_1k  = 0.27f;
     float ctx_max_tokens = 8192.0f;
 
-    // Additional per-slot concurrency cost above the C=16 anchor (calibrated to GB10 TP4 C=32/64).
-    float extra_conc_ms_per_slot = 0.55f;
+    // Additional per-slot concurrency cost above the C=16 anchor (disabled pending per-concurrency sweeps).
+    float extra_conc_ms_per_slot = 0.0f;
+
+    // Marginal cost of one verify row above M=64. Four nodes measured 0.91 ms before the M=192 fast
+    // paths (fused epilogue, mHC behind the AllReduce, 4-wave Wormhole); 0.80 allows for them and is
+    // to be measured again. The M=48..64 slope (1.23 ms at C=16) does not carry over.
+    float tail_ms_per_row = 0.8f;
+
+    // DS41_DECODE_M192_FAST bit 128: the price of each graph size above 64 rows instead, in ms on top
+    // of M=64, linear in between. A flat price hides that 160 rows cost far more than 128. The shape is
+    // the C=64 sweep of v0.12 (+20.0, +34.1, +57.2, +96.6, +115.6 ms), scaled like the 0.8 above, so
+    // 192 rows keep their price. Measured without bits 2 to 64: they lower the last two entries, which
+    // "wide:" in DS41_PROFILED_BUDGET_TABLE can then replace.
+    bool wide = false;
+    std::array<float, kNumWideKnots> wide_ms = {17.7f, 30.2f, 50.7f, 85.6f, 102.4f};
+
+    float above_64_ms(int rows) const noexcept {
+        const int r = std::min(rows, kExtMaxRows);
+        if (!wide) return tail_ms_per_row * static_cast<float>(r - kKnotRows.back());
+        int   r0 = kKnotRows.back();
+        float t0 = 0.0f;
+        size_t k = 0;
+        while (r > kWideKnotRows[k]) { r0 = kWideKnotRows[k]; t0 = wide_ms[k]; ++k; }
+        return t0 + (wide_ms[k] - t0) * static_cast<float>(r - r0) / static_cast<float>(kWideKnotRows[k] - r0);
+    }
 
     float forward_ms(int rows, int conc) const noexcept {
         const int m_clamped = std::max(1, std::min(rows, kKnotRows.back()));
@@ -80,13 +112,7 @@ struct CostTable {
         const float tm = static_cast<float>(m_clamped - kKnotRows[k - 1]) /
                          static_cast<float>(kKnotRows[k] - kKnotRows[k - 1]);
         const auto at = [&](size_t a) noexcept {
-            float v = ms[a][k - 1] + tm * (ms[a][k] - ms[a][k - 1]);
-            if (rows > kKnotRows.back()) {
-                const float tail_slope = (ms[a][kNumKnots - 1] - ms[a][kNumKnots - 2]) /
-                                         static_cast<float>(kKnotRows[kNumKnots - 1] - kKnotRows[kNumKnots - 2]);
-                v += tail_slope * static_cast<float>(std::min(rows, kExtMaxRows) - kKnotRows.back());
-            }
-            return v;
+            return ms[a][k - 1] + tm * (ms[a][k] - ms[a][k - 1]);
         };
         const int c_clamped = std::max(kAnchorConc.front(), std::min(conc, kAnchorConc.back()));
         size_t a = 1;
@@ -94,6 +120,7 @@ struct CostTable {
         const float tc = static_cast<float>(c_clamped - kAnchorConc[a - 1]) /
                          static_cast<float>(kAnchorConc[a] - kAnchorConc[a - 1]);
         float res = at(a - 1) + tc * (at(a) - at(a - 1));
+        if (rows > kKnotRows.back()) res += above_64_ms(rows);
         if (conc > kAnchorConc.back()) {
             const int extra_c = std::min(conc, kExtMaxBatch) - kAnchorConc.back();
             res += extra_conc_ms_per_slot * static_cast<float>(extra_c);
@@ -107,27 +134,53 @@ struct CostTable {
                ctx_ms_per_1k * ctx / 1000.0f;
     }
 
-    // "C:ms,ms,...;C:..." with one value per entry of kKnotRows. Replaces the listed anchors.
+    // Reads one non-decreasing list of positive values up to ';' or the end, and moves `s` behind it.
+    template <size_t N>
+    static bool parse_row(const char*& s, std::array<float, N>& row) noexcept {
+        for (size_t k = 0; k < N; ++k) {
+            char* end = nullptr;
+            const float v = std::strtof(s, &end);
+            if (end == s || !std::isfinite(v) || v <= 0.0f || (k > 0 && v < row[k - 1])) return false;
+            row[k] = v;
+            const bool last = k + 1 == N;
+            if (!last && *end != ',') return false;
+            if (last && *end != ';' && *end != '\0') return false;
+            s = (*end == '\0') ? end : end + 1;
+        }
+        return true;
+    }
+
+    // "C:ms,ms,...;C:...;tail:ms" with one value per entry of kKnotRows. Replaces the listed anchors
+    // and, with "tail", the price of a row above M=64. A string without "tail" keeps the built-in one.
+    // "wide:ms,ms,ms,ms,ms" replaces `wide_ms`. Without DS41_DECODE_M192_FAST bit 128 it is unknown.
     // All or nothing: any malformed, unknown, non-positive or decreasing entry rejects the string.
     bool parse(const char* s) noexcept {
         if (!s || !*s) return false;
         CostTable next = *this;
         while (*s) {
             char* end = nullptr;
+            constexpr char kTail[] = "tail:";
+            constexpr size_t kTailLen = sizeof(kTail) - 1;
+            if (std::strncmp(s, kTail, kTailLen) == 0) {
+                s += kTailLen;
+                const float v = std::strtof(s, &end);
+                if (end == s || !std::isfinite(v) || v <= 0.0f || (*end != ';' && *end != '\0')) return false;
+                next.tail_ms_per_row = v;
+                s = (*end == '\0') ? end : end + 1;
+                continue;
+            }
+            constexpr char kWide[] = "wide:";
+            if (wide && std::strncmp(s, kWide, sizeof(kWide) - 1) == 0) {
+                s += sizeof(kWide) - 1;
+                if (!parse_row(s, next.wide_ms)) return false;
+                continue;
+            }
             const long c = std::strtol(s, &end, 10);
             const auto it = std::find(kAnchorConc.begin(), kAnchorConc.end(), static_cast<int>(c));
             if (end == s || *end != ':' || it == kAnchorConc.end()) return false;
             auto& row = next.ms[static_cast<size_t>(it - kAnchorConc.begin())];
             s = end + 1;
-            for (size_t k = 0; k < row.size(); ++k) {
-                const float v = std::strtof(s, &end);
-                if (end == s || !std::isfinite(v) || v <= 0.0f || (k > 0 && v < row[k - 1])) return false;
-                row[k] = v;
-                const bool last = k + 1 == row.size();
-                if (!last && *end != ',') return false;
-                if (last && *end != ';' && *end != '\0') return false;
-                s = (*end == '\0') ? end : end + 1;
-            }
+            if (!parse_row(s, row)) return false;
         }
         *this = next;
         return true;
@@ -139,11 +192,13 @@ struct CostTable {
                overhead_per_draft_ms == o.overhead_per_draft_ms &&
                ctx_ms_per_1k == o.ctx_ms_per_1k &&
                ctx_max_tokens == o.ctx_max_tokens &&
-               extra_conc_ms_per_slot == o.extra_conc_ms_per_slot;
+               extra_conc_ms_per_slot == o.extra_conc_ms_per_slot &&
+               tail_ms_per_row == o.tail_ms_per_row &&
+               wide == o.wide && (!wide || wide_ms == o.wide_ms);
     }
 
     uint64_t digest() const noexcept {
-        uint64_t h = 0x504254424C303031ULL; // "PBTBL001"
+        uint64_t h = 0x504254424C303032ULL; // "PBTBL002"
         auto mix_f = [&](float f) noexcept {
             uint32_t bits = 0u;
             std::memcpy(&bits, &f, sizeof(bits));
@@ -160,7 +215,11 @@ struct CostTable {
         mix_f(ctx_ms_per_1k);
         mix_f(ctx_max_tokens);
         mix_f(extra_conc_ms_per_slot);
-        return h ? h : 0x504254424C303031ULL;
+        mix_f(tail_ms_per_row);
+        if (wide) {
+            for (float v : wide_ms) mix_f(v);
+        }
+        return h ? h : 0x504254424C303032ULL;
     }
 };
 
@@ -168,17 +227,19 @@ struct Config {
     bool      enabled        = false;     // DS41_PROFILED_BUDGET (default off; enabled by DS41_CONC_UNIFY=1)
     bool      sweep          = false;     // DS41_PROFILED_BUDGET_SWEEP (calibration only: cycles Q and logs step times)
     int       max_batch      = kMaxBatch; // DS41_PROFILED_BUDGET_MAX_C (default 16; 64 under DS41_CONC_UNIFY=1)
-    int       max_rows       = kMaxRows;  // DS41_PROFILED_BUDGET_MAX_M (default 64; 96 under DS41_CONC_UNIFY=1; independent of CertINT8)
+    int       max_rows       = kMaxRows;  // DS41_PROFILED_BUDGET_MAX_M (default 64; 192 under DS41_CONC_UNIFY=1; independent of CertINT8)
     bool      table_rejected = false;
     CostTable cost{};
 
-    static Config from_env() noexcept {
+    // The M192 mask is the one the kernels use, read once per process (ds41_decode_m192_fast.hpp).
+    static Config from_env(unsigned m192_mask = ds41::m192_fast::mask()) noexcept {
         Config c;
         const auto cu = ds41::conc_unify::EffectiveConfig::from_env();
         c.enabled   = cu.profiled_budget_enabled;
         c.sweep     = cu.profiled_budget_sweep;
         c.max_batch = cu.profiled_budget_max_c;
         c.max_rows  = cu.profiled_budget_max_m;
+        c.cost.wide = (m192_mask & ds41::m192_fast::kCostKnots) != 0u;
         if (const char* v = std::getenv("DS41_PROFILED_BUDGET_TABLE"); v && *v) c.table_rejected = !c.cost.parse(v);
         return c;
     }
@@ -237,7 +298,7 @@ inline Plan plan(const std::vector<std::vector<float>>& survival, int max_depth,
         available += n;
         drafting  += n > 0;
     }
-    const int cap   = std::max(B, std::min(available, row_cap));
+    const int cap   = std::max(B, std::min({available, row_cap, kExtMaxRows}));
     const int first = static_cast<int>(epoch % static_cast<uint64_t>(B));
 
     best.rows     = B;

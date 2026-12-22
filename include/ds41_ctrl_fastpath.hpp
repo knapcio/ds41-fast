@@ -20,13 +20,13 @@ namespace ds41::ctrl {
 // Pass 16J Target 2: Low-Latency Control-Plane Fastpath
 //
 // 1. Dedicated one-sided RDMA Control Channel parameters (Rail 0 RC QP):
-//    - 64 x 4096 B receive ring on each worker (256 KiB per link).
-//    - Payloads <= 4080 B go over RoCE RDMA_WRITE_WITH_IMM (~2 us vs ~120 us TCP),
+//    - 64 x 320 KiB receive ring (20 MiB per link including optional draft tables).
+//    - Payloads fitting one slot go over RoCE RDMA_WRITE_WITH_IMM (~2 us vs ~120 us TCP),
 //      with payloads <= 256 B sent via IBV_SEND_INLINE (zero NIC DMA read).
 //    - Credit window of 48 (< 64) prevents ring overwrite without per-cmd ACK;
 //      reset to 0 after every synchronous 4-rank collective, or drained via
 //      CMD_CTRL_TCP_SYNC(flags=1) if >= 48 non-collective control commands queue.
-// 2. Strict FIFO ordering between RDMA control messages and oversize (>4080 B)
+// 2. Strict FIFO ordering between RDMA control messages and oversize
 //    TCP control messages via `RdmaCtrlSyncState` + `CMD_CTRL_TCP_SYNC`.
 // 3. Single-`recv` buffered TCP reader (`CtrlRxBuffer`) eliminating 6-9 syscalls
 //    per control command on TCP fallback / large prefill commands.
@@ -34,8 +34,8 @@ namespace ds41::ctrl {
 
 inline constexpr uint32_t kRdmaCtrlRingSlots       = 64u;
 inline constexpr uint32_t kRdmaCtrlRingMask        = kRdmaCtrlRingSlots - 1u;
-inline constexpr size_t   kRdmaCtrlSlotBytes       = 4096u;
-inline constexpr size_t   kRdmaCtrlMaxPayloadBytes = 4080u;
+inline constexpr size_t   kRdmaCtrlSlotBytes       = 320u * 1024u;
+inline constexpr size_t   kRdmaCtrlMaxPayloadBytes = kRdmaCtrlSlotBytes - 16u;
 inline constexpr uint32_t kRdmaCtrlCreditWindow    = 48u;
 inline constexpr uint32_t kCtrlSyncAckMagic        = 0x53594E43u; // "SYNC"
 

@@ -34,6 +34,8 @@ inline constexpr int kShardQkvDefaultMaxM = 128;
 inline constexpr int kShardQkvHardMaxM    = 128;
 inline constexpr int kShardMainProjMaxM   = 128;
 inline constexpr int kShardScratchMaxM    = 128;
+// DS41_DECODE_M192_FAST bits 2 and 4: decode passes shard the same reads up to here (`rows192` below).
+inline constexpr int kShardRows192MaxM    = 192;
 
 inline bool env_shard_flag(const char* name, bool default_on) noexcept {
     const char* v = std::getenv(name);
@@ -69,16 +71,18 @@ inline bool should_shard_engram_wkv(
     int N,
     bool has_allgather_bf16,
     bool ring_decode_ag_default,
-    bool sp_active
+    bool sp_active,
+    bool rows192 = false
 ) noexcept {
     return world_size == 4 &&
            has_allgather_bf16 &&
            !sp_active &&
-           M >= 1 && M <= kShardEngramWkvMaxM &&
+           M >= 1 && M <= (rows192 ? kShardRows192MaxM : kShardEngramWkvMaxM) &&
            N > 0 && (N % 128) == 0 &&
            env_shard_flag("DS41_SHARD_ENGRAM_WKV", ring_decode_ag_default);
 }
 
+// An explicit DS41_SHARD_QKV_MAX_M below 128 also wins over `rows192`.
 inline bool should_shard_qkv(
     int world_size,
     int M,
@@ -86,12 +90,14 @@ inline bool should_shard_qkv(
     int kv_dim,
     bool has_allgather_bf16,
     bool ring_decode_ag_default,
-    bool sp_active
+    bool sp_active,
+    bool rows192 = false
 ) noexcept {
+    const int limit = env_shard_qkv_max_m();
     return world_size == 4 &&
            has_allgather_bf16 &&
            !sp_active &&
-           M >= 1 && M <= env_shard_qkv_max_m() &&
+           M >= 1 && M <= (rows192 && limit == kShardQkvHardMaxM ? kShardRows192MaxM : limit) &&
            qr_dim > 0 && (qr_dim % 128) == 0 &&
            kv_dim > 0 && (kv_dim % 128) == 0 &&
            env_shard_flag("DS41_SHARD_QKV", ring_decode_ag_default);

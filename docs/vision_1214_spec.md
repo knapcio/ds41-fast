@@ -55,6 +55,20 @@ All 266 tensors are stored in BF16 in `vision_1214.ds41` (`DS41PACK` v1, 64 KiB 
 
 Total parameter count: `485,268,480` BF16 elements = `970,536,960` bytes (`~925.58 MiB`, `< 1 GiB` VRAM on rank 0).
 
+Under TP4 sharding (`DS41_VISION_TP=1`, or packed with `pack/pack_model_1214.py --shard-vision`), every sharded dimension divides evenly by `4` with zero padding:
+
+| Tensor | Policy | Replicated Shape | TP4 Per-Rank Shape |
+| :--- | :--- | :--- | :--- |
+| `vision.blocks.{i}.attn.wqkv.{weight,bias}` | `row3` (Q/K/V) | `[3072, 1024]` / `[3072]` | `[768, 1024]` / `[768]` (4 heads/rank) |
+| `vision.blocks.{i}.attn.wo.weight` | `col` | `[1024, 1024]` | `[1024, 256]` |
+| `vision.blocks.{i}.mlp.w1.weight` | `row2` (gate/up) | `[5632, 1024]` | `[1408, 1024]` (704 inter/rank) |
+| `vision.blocks.{i}.mlp.w2.weight` | `col` | `[1024, 2816]` | `[1024, 704]` |
+| `aligner.w1.{weight,bias}` | `row` | `[5120, 9216]` / `[5120]` | `[1280, 9216]` / `[1280]` |
+| `aligner.w2.weight` | `col` | `[5120, 5120]` | `[5120, 1280]` |
+| `patch_embed`, `norm*`, `wo.bias`, `aligner.w2.bias`, `image_*` | `rep` | unchanged | unchanged (`1.38 MiB`) |
+
+Sharded per-rank weight size: `243,718,656` bytes (`~232.43 MiB`, saving `693.15 MiB`/rank = `2.71 GiB` cluster-wide). On existing replicated packs, `DS41_VISION_TP=1` binds each rank's slice zero-copy via strided leading dimensions (`0.00 MiB` extra weight RAM).
+
 ## 3. Exact Forward Math
 
 1. **Image preprocessing** (Rust frontend, `front/src/vision.rs`):

@@ -5,7 +5,14 @@
 
 // Pass 7B: 0-ULP exact prefill compute kernels (M >= 129 only)
 #include "ds41_prefill_opt.cuh"
+
+// DS41_PREFILL_CUBLASLT, minus the chunks that must not depend on it (PrefillCublasLtBlockGuard).
+inline bool prefill_cublaslt_allowed() {
+    return !g_tl_prefill_cublaslt_blocked && env_prefill_cublaslt_enabled();
+}
+
 #include "ds41_prefill_mhc_opt.cuh"
+#include "ds41_mhc_prefill_premix.cuh"
 #include "ds41_prefill_w2_direct_mr.cuh"
 #include "ds41_prefill_w2_l2reuse.cuh"
 #include "ds41_prefill_fused.cuh"

@@ -155,6 +155,7 @@ struct ExecCapabilities {
     bool    enc_cqsp64                 = true;
     bool    longctx_opt                = true;
     bool    longctx_shared_idx         = true;
+    bool    csa2_shared_bigm           = true;
     bool    ced_w2_stream_p18b         = true;
     bool    decode_moe_opt             = true;
     bool    tc_decode_gemv             = true;
@@ -199,7 +200,7 @@ struct ExecCapabilities {
     int32_t decode_moe_lpt_mode        = 2;     // LptGateMode: 0=Off, 1=ForceOn, 2=Auto
     int32_t prefill_moe_tma_w2_mode    = -1;    // DS41_PREFILL_MOE_TMA_W2 (-1=auto, 0=off, 1=on)
     int32_t dspark_c16_blk             = 0;     // DS41_DSPARK_C16_BLK (0=default 5, or 2|3)
-    int32_t early_work_collective_mask = 0;     // effective initialized early_mask_ & (kEngramL14|kDsparkSeed)
+    int32_t early_work_collective_mask = 0;     // effective initialized early_mask_ & kCollectiveBits
     int32_t dspark_base_scale_bits     = 0x3F800000; // IEEE-754 bits of DS41_DSPARK_BASE_SCALE (1.0f)
     int32_t dspark_mk_scale_bits       = 0x3F800000; // IEEE-754 bits of DS41_DSPARK_MK_SCALE (1.0f)
 
@@ -253,7 +254,8 @@ struct ExecCapabilities {
                (dspark_graph              ? (1ULL << 46) : 0ULL) |
                (dspark_ring_graph         ? (1ULL << 47) : 0ULL) |
                (dspark_int8_head          ? (1ULL << 48) : 0ULL) |
-               (cert_split_nibble         ? (1ULL << 49) : 0ULL);
+               (cert_split_nibble         ? (1ULL << 49) : 0ULL) |
+               (csa2_shared_bigm          ? (1ULL << 50) : 0ULL);
     }
 };
 
@@ -544,8 +546,10 @@ inline bool in_grace(const Config& cfg, const CostModel& cost, int layer, const 
 
 // The single next cut, or 0 when the rest of the chunk fits the budget. Every resume re-plans, so
 // one cut is enough. The slice holds at least one piece.
+// `queued`: another long prompt waits behind this one. Every cut then delays all waiting prompts, so
+// adaptive mode cuts only where the decoders' deadline requires it, not after every layer.
 inline uint32_t plan_cut(const Config& cfg, const CostModel& cost, int next_layer, const Chunk& k,
-                         int decoders, double slack_ms) noexcept {
+                         int decoders, double slack_ms, bool queued = false) noexcept {
     if (cfg.force_mask != 0u) return cuts_after(cfg.force_mask, next_layer);
     if (!cfg.enabled || decoders <= 0 || k.rows < cfg.min_rows) return 0u;
     const double budget = prefill_budget_ms(cost, slack_ms);
@@ -562,7 +566,7 @@ inline uint32_t plan_cut(const Config& cfg, const CostModel& cost, int next_laye
         return deadline_cut > 0 ? (1u << deadline_cut) : 0u;
     }
     const bool tail = has_decoder_tail(k);
-    const int adapt_cut = adaptive_next_cut_layer(next_layer, k.rows, tail);
+    const int adapt_cut = queued ? 0 : adaptive_next_cut_layer(next_layer, k.rows, tail);
     // Treat adapt_cut == 0 as unrestricted so an earlier valid deadline_cut is never discarded.
     int chosen = 0;
     if (adapt_cut > 0 && deadline_cut > 0) {

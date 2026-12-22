@@ -67,8 +67,10 @@ namespace ds41::dspark_p17f {
 // 1. Host + Device Configuration, Bucket Policy, & Coalesced Metadata Slab
 // ============================================================================
 
-inline constexpr int kMaxMetaBatch   = ds41::kMaxSlots; // 128
-inline constexpr int kMaxMetaDraftM  = 128;             // B * blk <= 128
+inline constexpr int kMaxMetaBatch   = ds41::kMaxSlots;
+inline constexpr int kMaxMetaDraftM  = ds41::kDsparkRouterRows;
+inline constexpr int kMaxMhcRingRows = 128;
+static_assert(kMaxMetaDraftM == 256 && kMaxMetaBatch + 1 <= 256);
 inline constexpr int kMaxMetaCommit  = 128;             // kSwaWindow = 128
 
 inline bool env_dspark_fast_p17f() noexcept {
@@ -117,7 +119,7 @@ inline bool can_use_p17f_mhc_behind_ar(
            has_aux_stream &&
            has_mhc_events &&
            has_fused_ring_hook &&
-           (M_d >= 1 && M_d <= kMaxMetaDraftM) &&
+           (M_d >= 1 && M_d <= kMaxMhcRingRows) &&
            (H == ds41::kHiddenSize);
 }
 
@@ -139,7 +141,7 @@ inline bool can_use_p17f_prologue_commit(
 // Single contiguous pinned POD slab packing ALL per-draft + prologue commit metadata.
 // Replaces up to 14 separate tiny `cudaMemcpyAsync` H2D calls with ONE transfer (~4.5 KB max)!
 struct alignas(64) DsparkCoalescedMetaSlab {
-    // Draft batch metadata (B <= 128, M_d <= 128, M_ded = B + 1 <= 129)
+    // Draft batch metadata (B <= 64, M_d <= 256, M_ded = B + 1)
     int32_t  slot_ids[kMaxMetaBatch];
     int32_t  win_start[kMaxMetaBatch];
     int32_t  win_count[kMaxMetaBatch];
@@ -267,9 +269,9 @@ __global__ void dspark_unpack_meta_slab_kernel(
         if (out_top_ps)    out_top_ps[tid]    = slab->top_ps[tid];
         if (out_prev_toks) out_prev_toks[tid] = slab->prev_toks[tid];
     }
-    if (tid < M_d) {
-        if (out_token_ids) out_token_ids[tid] = slab->draft_ids[tid];
-        if (out_positions) out_positions[tid] = slab->draft_pos[tid];
+    for (int row = tid; row < M_d; row += blockDim.x) {
+        if (out_token_ids) out_token_ids[row] = slab->draft_ids[row];
+        if (out_positions) out_positions[row] = slab->draft_pos[row];
     }
     if (tid <= B && out_dedup_ids) {
         out_dedup_ids[tid] = slab->dedup_ids[tid];
@@ -785,13 +787,13 @@ __global__ void pack_draft5_kernel(const int8_t* raw, p37d::Draft5Tile* dst, uns
 // Pack the already quantized bytes once. Do not publish a view until the
 // upload is complete, including for runtimes using a nonblocking stream.
 inline cudaError_t prepare_packed7(DsparkHostState& state, const int8_t* raw,
-                                   const float* scale, int n, int k) {
+                                   const float* scale, int n, int k,
+                                   const bool want_draft5 = p37d::env_dspark_head_packed5()) {
     if (state.packed7.tiles || !raw || !scale || (uintptr_t(raw) & 15u) ||
         !p37d::can_launch_packed7(1,n,k,false,false))
         return cudaErrorInvalidValue;
-    // Snapshot once. A captured proposal graph retains this choice for
+    // want_draft5 is a snapshot. A captured proposal graph retains this choice for
     // the lifetime of the allocation. Packed5 needs the exact copy to rescore.
-    const bool want_draft5 = p37d::env_dspark_head_packed5();
     const size_t bytes = size_t(n)*k;
     p37d::PackedHead h;
     try {

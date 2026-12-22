@@ -195,7 +195,7 @@ inline constexpr int resolve_swa_read_slot(
 // pinned-host / fixed-device slab so `forward_tokens` replaces up to 11 small
 // `cudaMemcpyAsync` calls (including the stack-pageable `ForkMetaDev` copy!)
 // with ONE single async DMA of `decode_meta_slab_copy_bytes(M)` bytes
-// (e.g., 7,360 B for M=6, 7,872 B for M=7!).
+// including the window prefix for the current number of rows.
 //
 // Every field lives at a fixed offset -> 100% CUDA-Graph pointer-invariant!
 // ============================================================================
@@ -211,21 +211,22 @@ struct alignas(64) DecodeMetaForkPod {
 static_assert(sizeof(DecodeMetaForkPod) == 64u, "DecodeMetaForkPod must be 64 bytes");
 
 struct alignas(64) DecodeMetaSlab {
-    static constexpr int kMaxM = ds41::runtime::kDecodeGraphMaxM; // 96
+    static constexpr int kMaxM = ds41::runtime::kDecodeGraphMaxM;
     static_assert((kMaxM * static_cast<int>(sizeof(int32_t))) % 64 == 0,
                   "kMaxM * 4 must be 64-byte aligned");
 
-    int32_t           slot_ids[kMaxM];                       // offset    0 (384 B)
-    int32_t           positions[kMaxM];                      // offset  384 (384 B)
-    int32_t           token_ids[kMaxM];                      // offset  768 (384 B)
-    int32_t           tap_slot_dst[kMaxM];                   // offset 1152 (384 B)
-    int32_t           comp_pair_even[kMaxM];                 // offset 1536 (384 B)
-    int32_t           comp_save_even[kMaxM];                 // offset 1920 (384 B)
-    DecodeMetaForkPod fork_meta;                             // offset 2304 ( 64 B)
-    uint64_t          sample_seeds[kMaxM];                   // offset 2368 (768 B)
-    uint64_t          sample_pos[kMaxM];                     // offset 3136 (768 B)
-    float             sample_temps[kMaxM];                   // offset 3904 (384 B)
-    int32_t           batch_win_prev[kMaxM * ds41::kSwaWindow]; // offset 4288 (49,152 B)
+    int32_t           slot_ids[kMaxM];
+    int32_t           positions[kMaxM];
+    int32_t           token_ids[kMaxM];
+    int32_t           tap_slot_dst[kMaxM];
+    int32_t           comp_pair_even[kMaxM];
+    int32_t           comp_save_even[kMaxM];
+    DecodeMetaForkPod fork_meta;
+    uint64_t          sample_seeds[kMaxM];
+    uint64_t          sample_pos[kMaxM];
+    float             sample_temps[kMaxM];
+    ds41::runtime::LctxQueryGroups csa2_groups[ds41::runtime::kLctxMaxTiles]; // DS41_CSA2_SHARED_BIGM
+    alignas(64) int32_t batch_win_prev[kMaxM * ds41::kSwaWindow];
 };
 
 static_assert(offsetof(DecodeMetaSlab, slot_ids)       % 64u == 0u, "slot_ids 64B align");
@@ -238,6 +239,7 @@ static_assert(offsetof(DecodeMetaSlab, fork_meta)      % 64u == 0u, "fork_meta 6
 static_assert(offsetof(DecodeMetaSlab, sample_seeds)   % 64u == 0u, "sample_seeds 64B align");
 static_assert(offsetof(DecodeMetaSlab, sample_pos)     % 64u == 0u, "sample_pos 64B align");
 static_assert(offsetof(DecodeMetaSlab, sample_temps)   % 64u == 0u, "sample_temps 64B align");
+static_assert(offsetof(DecodeMetaSlab, csa2_groups)    % 64u == 0u, "csa2_groups 64B align");
 static_assert(offsetof(DecodeMetaSlab, batch_win_prev) % 64u == 0u, "batch_win_prev 64B align");
 
 inline constexpr size_t decode_meta_slab_copy_bytes(int M, bool include_win_prev = true) noexcept {

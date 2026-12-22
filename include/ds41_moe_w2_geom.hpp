@@ -63,7 +63,7 @@ constexpr size_t ticket_words(int inter_rank, size_t max_m, size_t p13c_max_m, s
 // for large batches, so they need rows only for the small-batch and DSpark kernels.
 constexpr size_t pair_out_rows(int inter_rank, size_t max_m, size_t max_slots, size_t hidden) noexcept {
     const bool capped = (inter_rank == kMoeInterPerRank || inter_rank == kTp3InterPerRank) && (hidden % 256u) == 0u;
-    return capped ? std::max(std::min<size_t>(max_m, 128u) * kTopK, max_slots * kv_layout::kMaxSpecK * 4u)
+    return capped ? std::max(std::min(max_m, static_cast<size_t>(kMaxVerifyRows)) * kTopK, max_slots * kv_layout::kMaxSpecK * 4u)
                   : max_m * kTopK;
 }
 

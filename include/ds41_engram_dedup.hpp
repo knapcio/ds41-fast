@@ -15,7 +15,7 @@
 //   `engram.wkv` computes the EXACT same `[25600]` BF16 output row once!
 //
 //   Zero split-K approximation, zero 2-gram/3-gram partial merging, zero heap
-//   allocations (stack open-addressing hash table, ~10 us for M=2048).
+//   allocations (stack open-addressing hash table, ~10 us for 2,048 rows).
 // ============================================================================
 
 #include "ds41_config.h"
@@ -27,8 +27,10 @@
 
 namespace ds41::engram_dedup_p24d {
 
-inline constexpr int kMaxEngramDedupChunk = 2048;
-inline constexpr int kHashTableCap        = 4096; // Power of 2, >= 2 * kMaxEngramDedupChunk
+// Largest Engram block: a rank's quarter of the 9,216-row half of a 16K prefill chunk.
+inline constexpr int kMaxEngramDedupChunk = 2304;
+inline constexpr int kHashTableCap        = 4096; // Power of 2; at most 9/16 full
+static_assert(kHashTableCap * 9 >= kMaxEngramDedupChunk * 16);
 inline constexpr int kHashTableMask       = kHashTableCap - 1;
 
 inline int parse_env_tristate(const char* v) noexcept {
@@ -193,7 +195,7 @@ __device__ __forceinline__ uint8_t engram_float_to_fp8_e4m3(float v) { return ds
 
 // Fused Gather + Block-32 MXFP8 Activation Quantizer for Deduplicated Engram Rows.
 // Bit-for-bit identical (0-ULP) to `rt_act_quant_mxfp8_bf16_kernel` applied to row `unique_src[u]`!
-// Eliminates needing an extra [2048, 6144] BF16 staging buffer (0 extra BF16 VRAM!).
+// Eliminates needing an extra [kMaxEngramDedupChunk, 6144] BF16 staging buffer (0 extra BF16 VRAM!).
 __global__ void rt_engram_gather_quant_mxfp8_kernel(
     const __nv_bfloat16* __restrict__ x_src, // [orig_m, K]
     const int32_t* __restrict__ unique_src,  // [U] -> index in [0, orig_m)

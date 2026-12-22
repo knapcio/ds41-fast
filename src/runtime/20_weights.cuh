@@ -40,6 +40,7 @@ void Ds41ModelWeights::release() {
     final_norm_w_ = DenseTensorView{};
     head_w_ = DenseTensorView{};
     cert_int8_head_ = CertInt8HeadView{};
+    lmhead_g16_ = LmHeadG16View{};
     dspark_svd_head_ = dspark_svd::DsparkSvdHeadView{};
     for (auto& lw : layers_) lw = LayerWeights{};
     dspark_ = Ds41DsparkWeights{};
@@ -322,6 +323,41 @@ bool Ds41ModelWeights::build_cert_int8_head_from_bf16(std::string* err_out,
             }
         }
     }
+    return true;
+}
+
+bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
+    namespace g16 = ds41::lmhead_g16;
+    if (!fits_lmhead_g16()) {
+        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a 4-rank cluster (32320 x 5120)";
+        return false;
+    }
+    constexpr size_t V = g16::kVocabLocal, plane = V * g16::kRowBytes, bounds = V * sizeof(float);
+    void* p[4] = {};
+    const size_t bytes[4] = {plane, plane, bounds, bounds};
+    for (int i = 0; i < 4; ++i) {
+        if (!check_cuda(cudaMalloc(&p[i], bytes[i]), "cudaMalloc g16 LM head", err_out)) {
+            for (int j = 0; j < i; ++j) cudaFree(p[j]);
+            return false;
+        }
+    }
+    owned_gpu_allocs_.insert(owned_gpu_allocs_.end(), p, p + 4);
+
+    LmHeadG16View h;
+    h.coarse       = static_cast<const uint8_t*>(p[0]);
+    h.residual     = static_cast<const uint8_t*>(p[1]);
+    h.bound1       = static_cast<const float*>(p[2]);
+    h.bound2       = static_cast<const float*>(p[3]);
+    h.vocab_local  = g16::kVocabLocal;
+    h.vocab_offset = head_vocab_offset_;
+    g16rt::g16_build_kernel<<<g16::kVocabLocal, g16::kBlocks>>>(
+        static_cast<const __nv_bfloat16*>(head_w_.data), static_cast<uint8_t*>(p[0]), static_cast<uint8_t*>(p[1]),
+        static_cast<float*>(p[2]), static_cast<float*>(p[3]));
+    if (!check_cuda(cudaPeekAtLastError(), "build g16 LM head", err_out) ||
+        !check_cuda(cudaDeviceSynchronize(), "sync g16 LM head", err_out)) {
+        return false;
+    }
+    lmhead_g16_ = h;
     return true;
 }
 
@@ -742,6 +778,16 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
         out.d_w1_tmaps, out.d_w3_tmaps, out.d_w2_tmaps,
         out.w1_stack_tmap, out.w3_stack_tmap, out.w2_stack_tmap,
         out.tma_w1w3_valid, out.tma_w2_valid, out.w1w3_stack_valid, out.w2_stack_valid);
+    // The pipelined W1/W3 kernel takes row-coded scales only (all experts).
+    auto all = [](const std::vector<uint8_t>& v) { return std::all_of(v.begin(), v.end(), [](uint8_t b) { return b != 0u; }); };
+    if (ds41::prefill_w1w3_p24d::env_w1w3_pipe() && out.tma_w1w3_valid && hidden_dim == 5120 && inter_rank == 576 &&
+        all(is_hyb_1) && all(is_hyb_3)) {
+        if (!check_cuda(ds41::prefill_moe_tma::build_w1w3_pipe_maps(
+                            h_w1, h_w3, hidden_dim, inter_rank, owned_gpu_allocs_, out.d_w1_pipe_tmaps, out.d_w3_pipe_tmaps),
+                        "W1/W3 pipe descriptors", err_out)) {
+            return false;
+        }
+    }
     return true;
 }
 

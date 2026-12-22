@@ -139,16 +139,12 @@ public:
         prof_active_.store(prof != nullptr && prof->enabled, std::memory_order_relaxed);
     }
 
-    // Pass 15 Bug Fix #1 + Pass 19B P0 Fix: Exact same SP threshold as Ds41Tp4Runtime::forward_tokens
-    // (DS41_SP_MIN_M default 640 clamped >= 256, raised to >= 1025 when DS41_BATCH_INVARIANT_EXACT > 0)
-    // so ExternalEngramStore NEVER quarter-slices or runs SP Sparse A2A when runtime runs replicated M
-    // (specifically M=640..1024 in BINV=1 C8/C16 batched prefill!).
+    // The SP threshold of Ds41Tp4Runtime::forward_tokens, so the store never sends quarters (SP Sparse
+    // A2A) of a chunk that the runtime runs replicated.
     static int parse_sp_min_m() noexcept {
-        const char* v = std::getenv("DS41_SP_MIN_M");
-        const int base = (!v || !*v) ? 640 : std::max(256, std::atoi(v));
         const char* bi = std::getenv("DS41_BATCH_INVARIANT_EXACT");
         const int binv = (!bi || !*bi) ? 1 : std::atoi(bi);
-        return (binv > 0) ? std::max(1025, base) : base;
+        return ds41::prefix_resume::sp_min_rows_from_env(binv > 0);
     }
 
     uint64_t hash_digest() const noexcept {
@@ -407,7 +403,17 @@ public:
             }
 
             // Start bg-APST = 7 ms keepalive thread to hold GB10 NVMe in PS0!
-            (void)apst_keepalive_.start(first_opened_path, ds41::engram::kDefaultApstIntervalMs, true, -1);
+            const bool rotate = ds41::explicit_opt_in("DS41_ENGRAM_KEEPALIVE_ROTATE");
+            (void)apst_keepalive_.start(first_opened_path, ds41::engram::kDefaultApstIntervalMs, true, -1,
+                                        rotate, stall_log_);
+            if (stall_log_) {
+                layers_[0].reader->set_slowest_batch_sink(stall_.read_sink());
+                layers_[0].read_rings.set_slowest_batch_sink(stall_.read_sink());
+            }
+            if (rotate || stall_log_) {
+                std::fprintf(stderr, "[ds41_engram] rank=%d keepalive running=%d rotate=%d stall_log=%d\n",
+                             rank, apst_keepalive_.is_running() ? 1 : 0, rotate ? 1 : 0, stall_log_ ? 1 : 0);
+            }
             any_active_ = true;
             if (!defer_hot_cache) {
                 (void)init_hot_cache(kv_budget_mib, ds41::engram_pw::kDefaultSafetyFloorMiB);
@@ -757,7 +763,9 @@ public:
             K <= 0 || K > ds41::engram_dpf::kMaxDraftDepth) {
             return false;
         }
+        const uint64_t stall_t0 = stall_log_ ? ds41::engram_stall::now_ns() : 0u;
         wait_prefetch_idle();
+        if (stall_log_) stall_.begin_draft(apst_keepalive_.clock(), stall_t0);
         step_pf_cache_.begin_step();
         step_pf_cache_l14_.begin_step();
         draft_pf_l1_done_phase_.store(-1, std::memory_order_release);
@@ -910,6 +918,7 @@ public:
         if (!zero_wait_draft_handoff) {
             finish_draft_prefetch();
         }
+        if (stall_log_) stall_.begin_batch(apst_keepalive_.clock(), ds41::engram_stall::now_ns());
 
         batch_slots_.assign(slot_ids, slot_ids + M);
         if (token_ids) {
@@ -1364,9 +1373,21 @@ public:
             __nv_bfloat16* d_engram_rows_bf16,
             cudaStream_t stream
         ) -> ds41::runtime::EngramFetchStatus {
-            return this->fetch_rows_impl(
+            const bool l1 = layer_id == ds41::kEngramLayers[0];
+            // A decode pass prints here, while the GPU is busy with the layers before 14.
+            if (this->stall_log_ && !l1) this->print_stall_line();
+            const uint64_t t0 = (this->stall_log_ && l1) ? ds41::engram_stall::now_ns() : 0u;
+            const auto status = this->fetch_rows_impl(
                 layer_id, h_slot_ids, h_token_ids, h_positions, M, d_engram_rows_bf16, stream);
+            if (t0 != 0u) this->stall_.waited(ds41::engram_stall::now_ns() - t0);
+            return status;
         };
+        if (stall_log_) {
+            prov.stall_pass = [this](const int32_t* h_slot_ids, int M, bool prefill) {
+                // Prompt log-probabilities run wide passes that are not marked as prefill.
+                stall_.begin_pass(h_slot_ids, M, prefill || M > ds41::kMaxVerifyRows);
+            };
+        }
         prov.start_prefetch = [this](
             const int32_t* h_slot_ids,
             const int32_t* h_token_ids,
@@ -1412,6 +1433,14 @@ public:
     }
 
 private:
+    void print_stall_line() noexcept {
+        ds41::engram_stall::Line line;
+        if (!stall_.take(apst_keepalive_.clock(), ds41::engram_stall::now_ns(), line)) return;
+        char text[384];
+        (void)ds41::engram_stall::format_line(text, sizeof(text), rank_, line);
+        std::fputs(text, stderr);
+    }
+
     struct LayerStore {
         int layer_id = 0;
         bool active = false;
@@ -2162,6 +2191,7 @@ private:
                 }
             }
         }
+        if (stall_log_ && li == 0) stall_.rows_local(ds41::engram_stall::now_ns(), sc.miss_indices.size());
         // Admit unique newly read (or draft-prefetched) rows into EngramHotCache Tier-2 LRU
         // (deferred until after `pf_layer_[li].ready = true` on prefill to keep L1 critical path minimal!)
         if (cache_enabled_ && !defer_cache_commit && !sc.cache_res.misses.empty()) {
@@ -2664,7 +2694,8 @@ private:
         pf_cv_.wait(lk, [&]() { return !pf_layer_active_[0] && !pf_layer_active_[1]; });
     }
 
-    void prefetch_toks4_layer_into_step_cache(int li, const int64_t* toks4_buf, int n_toks) {
+    // `drafted_ns`: a time at which the newest of these tokens was not drafted yet, or 0 (stall log only).
+    void prefetch_toks4_layer_into_step_cache(int li, const int64_t* toks4_buf, int n_toks, uint64_t drafted_ns = 0u) {
         if (li < 0 || li >= 2 || n_toks <= 0 || !toks4_buf || !layers_[li].active || !layers_[li].reader) return;
         LayerStore& ls = layers_[li];
         LayerScratch& sc = (li == 0) ? draft_pf_scratch_ : draft_pf_scratch_l14_;
@@ -2729,6 +2760,12 @@ private:
         if (!lease) return;
         const size_t max_slab_pages = lease.bytes() / ds41::engram::kPageBytes;
         if (max_slab_pages == 0u) return;
+        // Stall log: the reader stamps the time at which the drive gets the first read. It counts only once
+        // the rows are there; after a failed read the batch reads them again and counts them itself.
+        const bool stall_timed = stall_log_ && li == 0;
+        uint64_t submitted_ns = 0u;
+        const ds41::engram::RawUringEngramReader::SubmitNotifyFn on_submit =
+            stall_timed ? &ds41::engram_stall::stamp_now : nullptr;
 
         if (ls.is_packed4k) {
             auto& tasks = sc.coalesce_plan.mutable_tasks();
@@ -2753,7 +2790,9 @@ private:
                     ds41::engram::kPhysicalRowBytes,
                     static_cast<uint32_t>(ds41::engram::kPhysicalRowBytes),
                     ds41::engram::ReadMode::Auto,
-                    K)) {
+                    K,
+                    on_submit,
+                    &submitted_ns)) {
                 return;
             }
         } else {
@@ -2781,7 +2820,8 @@ private:
                 reqs[j].dst_buf = lease.slice(j * ds41::engram::kPageBytes, ds41::engram::kPageBytes);
                 reqs[j].byte_len = static_cast<uint32_t>(ds41::engram::kPageBytes);
             }
-            if (!ls.reader->read_batch(reqs.data(), static_cast<uint32_t>(reqs.size()))) return;
+            if (!ls.reader->read_batch(reqs.data(), static_cast<uint32_t>(reqs.size()),
+                                       ds41::engram::ReadMode::Auto, on_submit, &submitted_ns)) return;
             const auto* slab_base = static_cast<const uint8_t*>(lease.data());
             auto copy_from = [&](uint64_t abs_off, uint8_t* dst, size_t nbytes) {
                 size_t done = 0;
@@ -2803,6 +2843,8 @@ private:
                           dst264 + ds41::engram::kPhysicalFp8Bytes, ds41::engram::kPhysicalScaleBytes);
             }
         }
+
+        if (stall_timed) stall_.draft_read(drafted_ns, submitted_ns, sc.miss_indices.size());
 
         for (uint32_t raw_i : sc.miss_indices) {
             (void)scache.insert(key_layer, sc.owned_gids[raw_i],
@@ -2852,6 +2894,10 @@ private:
             }
             if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
         }
+        // Stall log: every token this loop has not read yet was missing at this time, so the delay it
+        // reports includes earlier reads that kept the worker busy.
+        const bool stall_timed = stall_log_ && li == 0;
+        uint64_t stall_prev_poll_ns = stall_timed ? stall_.draft_start_ns() : 0u;
         std::vector<int64_t> toks4_buf;
         std::vector<int64_t> fork_toks4_buf;
         const bool c1_forks = cur_B == 1 && draft_pf_forks_;
@@ -2870,7 +2916,7 @@ private:
         }
         if (!pf_cancel_.load(std::memory_order_acquire) &&
             !draft_pf_stop_.load(std::memory_order_acquire)) {
-            prefetch_toks4_layer_into_step_cache(li, toks4_buf.data(), cur_B);
+            prefetch_toks4_layer_into_step_cache(li, toks4_buf.data(), cur_B, stall_prev_poll_ns);
         }
         if (li == 0) {
             draft_pf_l1_done_phase_.store(0, std::memory_order_release);
@@ -2887,6 +2933,7 @@ private:
         while (fetched_j < eff_K &&
                !pf_cancel_.load(std::memory_order_acquire) &&
                !draft_pf_stop_.load(std::memory_order_acquire)) {
+            const uint64_t stall_poll_ns = stall_timed ? ds41::engram_stall::now_ns() : 0u;
             // L1 is the sole bridge to the ordinary mailbox, even while the
             // engine thread is committing taps or waiting for the next command.
             uint64_t queued_steps_seen = 0ull;
@@ -2936,7 +2983,8 @@ private:
                     draft_pf_stop_.load(std::memory_order_acquire)) {
                     break;
                 }
-                prefetch_toks4_layer_into_step_cache(li, toks4_buf.data(), static_cast<int>(toks4_buf.size() / 4u));
+                prefetch_toks4_layer_into_step_cache(li, toks4_buf.data(), static_cast<int>(toks4_buf.size() / 4u),
+                                                     stall_prev_poll_ns);
                 fetched_j = up_to;
                 if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
                 if (li == 0) {
@@ -2958,6 +3006,7 @@ private:
                     cpu_pause_hint();
                 }
             }
+            stall_prev_poll_ns = stall_poll_ns;
         }
         // P43D leaves this deferred list empty on the queued L1 worker.
         if (!fork_toks4_buf.empty() &&
@@ -3783,6 +3832,7 @@ private:
 
         // Synchronous fallback path (e.g. direct call without start_prefetch_for_batch)
         wait_prefetch_idle();
+        if (stall_log_ && li == 0) stall_.begin_batch(apst_keepalive_.clock(), ds41::engram_stall::now_ns());
         if (!wait_h2d_event_safe(sync_h2d_ev_, sync_h2d_ev_recorded_, sync_h2d_stream_, "sync_buf_reuse")) {
             return ds41::runtime::EngramFetchStatus::ERROR;
         }
@@ -4023,6 +4073,9 @@ private:
 
     std::array<LayerStore, 2> layers_{};
     ds41::engram::EngramApstKeepalive apst_keepalive_;
+    const bool stall_log_ = ds41::explicit_opt_in("DS41_ENGRAM_STALL_LOG");
+    ds41::engram_stall::Recorder stall_;
+    static_assert(ds41::engram_stall::kMaxSlotIds == ds41::kMaxSlots);
     ds41::engram::EngramHotCache hot_cache_;
     HostWorkerPool engram_pool_l1_{8};
     HostWorkerPool engram_pool_l14_{8};

@@ -244,7 +244,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                             const DenseTensorView* sk_base  = nullptr,
                                             float* sk_out_pre  = nullptr,
                                             float* sk_out_post = nullptr,
-                                            float* sk_out_comb = nullptr) -> int {
+                                            float* sk_out_comb = nullptr,
+                                            float* split_dst = nullptr) -> int {
         const bool fuse_sk = (sk_scale != nullptr && sk_base != nullptr &&
                               sk_out_pre != nullptr && sk_out_post != nullptr && sk_out_comb != nullptr);
         // Pass 17B Safety Spec #1: dedicated cache-line-aligned arrive counter + 512 KiB split scratch
@@ -285,10 +286,15 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             return fuse_sk ? -8 : 8;
         } else if (has_split40_w) {
             const void* w_ptr = use_onthefly ? fn.data : static_cast<const void*>(hilo_ptr);
-            for (int m0 = 0; m0 < m_rows; m0 += 128) {
-                const int mc = std::min(128, m_rows - m0);
+            // One launch per split-scratch-sized chunk. Chunks run in order on `s` and reuse
+            // split_buf and ctr, so rows above the chunk size need no extra scratch.
+            constexpr int kChunkRows = ds41::mhc_behind_ar::kMhcSplitScratchMaxM;
+            static_assert(kChunkRows <= 8 * 16, "the largest split40 kernel below takes 8 x 16 rows");
+            for (int m0 = 0; m0 < m_rows; m0 += kChunkRows) {
+                const int mc = std::min(kChunkRows, m_rows - m0);
                 const __nv_bfloat16* h4_c = h4_src + static_cast<size_t>(m0) * H4;
-                float* sub_c = fuse_sk ? split_buf : (d_sub_out_ + static_cast<size_t>(m0) * 24u * 40u);
+                float* sub_c = fuse_sk ? split_buf
+                                       : ((split_dst ? split_dst : d_sub_out_) + static_cast<size_t>(m0) * 24u * 40u);
                 const float* rs_c = rsqrt_src ? (rsqrt_src + m0) : nullptr;
                 float* pre_c  = sk_out_pre  ? (sk_out_pre  + static_cast<size_t>(m0) * kHcMult) : nullptr;
                 float* post_c = sk_out_post ? (sk_out_post + static_cast<size_t>(m0) * kHcMult) : nullptr;
@@ -429,6 +435,33 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16,
         has_p17b_scratch,
     });
+
+    // DS41_FORCE_PREFILL_FAST bit 8: the prefill class splits its fused mHC kernel. The input of the
+    // next sublayer is computed at once (rt_mhc_prefill_premix_kernel), the projection behind the next
+    // AllReduce, or at the next join when no AllReduce took it. Same bits as the fused kernel.
+    const auto split_prefill_mhc = [&](const DenseTensorView& fn, const DenseTensorView& norm,
+                                       const __nv_bfloat16* hilo) {
+        return ds41::force_prefill_fast::mhc_on(
+                   ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active, M, M_q) &&
+               mhc_behind_ar_ && has_p17b_scratch && env_batch_invariant_exact() > 0 && env_prefill_mhc_p13e() &&
+               H == kHiddenSize && fn.dtype == ds41::pack::DTYPE_F32 && norm.dtype == ds41::pack::DTYPE_BF16 &&
+               (mhc_onthefly_fp32_ || hilo != nullptr);
+    };
+    const bool split_attn_mhc = split_prefill_mhc(lw.hc_attn_fn, lw.attn_norm, d_hc_attn_hilo_[layer_id]);
+    const bool split_ffn_mhc  = split_prefill_mhc(lw.hc_ffn_fn, lw.ffn_norm, d_hc_ffn_hilo_[layer_id]);
+    // The Sinkhorn kernel of the prefill class, not the one fused into the split-40 kernel: that one
+    // leaves the last multiply-add to the compiler. The partial sums must not go to d_sub_out_, the
+    // AllReduce may be using it.
+    const auto launch_prefill_mhc_proj = [&](const __nv_bfloat16* h4_src, const DenseTensorView& fn,
+                                             const __nv_bfloat16* hilo, const float* rsqrt_src, int rows,
+                                             cudaStream_t s, const DenseTensorView& scale, const DenseTensorView& base,
+                                             float* out_pre) {
+        const int split_k = launch_mhc_proj_smallm_split(h4_src, fn, hilo, nullptr, rows, s, nullptr, nullptr,
+                                                         nullptr, nullptr, nullptr, d_mhc_split_scratch_);
+        rt_mhc_split_sinkhorn_kernel<<<rows, 16, 0, s>>>(
+            d_mhc_split_scratch_, scale.data, scale.dtype, base.data, base.dtype,
+            out_pre, d_hc_post_, d_hc_comb_, rows, d_mhc_split_scratch_, rsqrt_src, split_k);
+    };
 
     const auto mark_mhc = [&](cudaStream_t s, p38a::Mark edge) {
         if (d_stage_stamps_ && (prestaged_engram_mask_ & 0x80u) && p38a::detail())
@@ -672,6 +705,14 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         if (attn_carry.attn_mhc_sinkhorn_done) {
             // Pass 24B: Step 3 of Layer L-1 already fused Sinkhorn for all M_mhc rows into pm_b_sp/post_sp/comb_sp!
             attn_sinkhorn_full_m = true;
+        } else if (!attn_carry.attn_mhc_coeff_ready && force_prefill_kernels) {
+            // Left by the split step 3 of layer L-1. This layer may compute fewer rows than it left.
+            const auto project = [&](cudaStream_t s) {
+                launch_prefill_mhc_proj(d_h4_q, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_ + delta_q,
+                                        M_q, s, lw.hc_attn_scale, lw.hc_attn_base, d_pre_mix_b_);
+            };
+            if (M_q == M) attn_mhc_task.arm(project);
+            else if (M_q > 0) project(stream_);
         } else if (!attn_carry.attn_mhc_coeff_ready) {
             if (defer_attn_mhc) {
                 if (!arm_attn_mhc([&](cudaStream_t s) {
@@ -695,6 +736,16 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 lw.hc_attn_base.data, lw.hc_attn_base.dtype,
                 pm_b_sp, post_sp, comb_sp, M_mhc_q);
         }
+        attn_x_fp8_ready = true;
+    } else if (split_attn_mhc) {
+        const int need_x_norm = (is_kv_source_layer(layer_id) || is_index_source_layer(layer_id)) ? 1 : 0;
+        rt_mhc_prefill_premix_kernel<false><<<M, 256, 0, stream_>>>(
+            d_h4, nullptr, nullptr, nullptr, d_pre_mix, static_cast<const __nv_bfloat16*>(lw.attn_norm.data),
+            nullptr, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_, M, kRmsNormEps, need_x_norm);
+        attn_mhc_task.arm([&](cudaStream_t s) {
+            launch_prefill_mhc_proj(d_h4, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_, M, s,
+                                    lw.hc_attn_scale, lw.hc_attn_base, d_pre_mix_b_);
+        });
         attn_x_fp8_ready = true;
     } else if (((M > 128 && !binv_mhc_smallm) || force_prefill_kernels || (M_q < M)) && lw.hc_attn_fn.dtype == ds41::pack::DTYPE_F32 &&
                lw.attn_norm.dtype == ds41::pack::DTYPE_BF16 && ((H & 63) == 0)) {
@@ -937,7 +988,16 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             return false;
         }
         prof_start();
-        if (ffn_hilo_avail) {
+        if (split_ffn_mhc) {
+            rt_mhc_prefill_premix_kernel<true><<<M, 256, 0, stream_>>>(
+                d_h4, d_sub_out_, d_hc_post_, d_hc_comb_, d_pre_mix_b_,
+                static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                d_h4_b_, d_mhc_rsqrt_b_, d_x_norm_, d_act_fp8_, d_act_scale_, M, kRmsNormEps, /*write_x_norm=*/1);
+            ffn_mhc_task.arm([&](cudaStream_t s) {
+                launch_prefill_mhc_proj(d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], d_mhc_rsqrt_b_, M, s,
+                                        lw.hc_ffn_scale, lw.hc_ffn_base, d_pre_mix);
+            });
+        } else if (ffn_hilo_avail) {
             bool s2_sinkhorn_done = false;
             const void* ffn_w_ptr = mhc_onthefly_fp32_ ? lw.hc_ffn_fn.data : static_cast<const void*>(d_hc_ffn_hilo_[layer_id]);
             if (env_prefill_mhc_p13e()) {
@@ -1278,7 +1338,16 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         const int next_lid = layer_id + 1;
         const bool next_attn_hilo_avail =
             mhc_onthefly_fp32_ || (next_lid < kNumLayers && d_hc_attn_hilo_[next_lid] != nullptr);
-        if (next_attn_hilo_avail) {
+        const bool split_next_mhc = split_prefill_mhc(
+            next_lw_for_fusion->hc_attn_fn, next_lw_for_fusion->attn_norm,
+            (next_lid < kNumLayers) ? d_hc_attn_hilo_[next_lid] : nullptr);
+        if (split_next_mhc) {
+            const int need_x_norm = (is_kv_source_layer(next_lid) || is_index_source_layer(next_lid)) ? 1 : 0;
+            rt_mhc_prefill_premix_kernel<true><<<M, 256, 0, stream_>>>(
+                d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_, d_pre_mix,
+                static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_, M, kRmsNormEps, need_x_norm);
+        } else if (next_attn_hilo_avail) {
             const void* next_w_ptr = mhc_onthefly_fp32_
                 ? next_lw_for_fusion->hc_attn_fn.data
                 : static_cast<const void*>(d_hc_attn_hilo_[next_lid]);
@@ -1465,7 +1534,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             }
         }
         if (next_attn_carry_out) {
-            *next_attn_carry_out = ds41::mhc_behind_ar::MhcLayerCarryState::fully_precomputed();
+            *next_attn_carry_out = split_next_mhc
+                ? ds41::mhc_behind_ar::MhcLayerCarryState::input_only_deferred_mhc()
+                : ds41::mhc_behind_ar::MhcLayerCarryState::fully_precomputed();
             next_attn_carry_out->attn_mhc_sinkhorn_done = s3_sinkhorn_done;
             next_attn_carry_out->attn_hc_bank           = s3_next_hc_bank;
         }

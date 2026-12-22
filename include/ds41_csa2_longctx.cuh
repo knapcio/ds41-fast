@@ -22,6 +22,7 @@
 #include "ds41_longctx_decode.hpp"
 #include "ds41_longctx_radix_cand.hpp"
 #include "ds41_decode_attn_swa.hpp"
+#include "ds41_decode_graph.hpp"
 #include "ds41_pack.h"
 
 #include <cuda_bf16.h>
@@ -92,6 +93,10 @@ __device__ __forceinline__ void lctx_pdl_launch_dependents() {
 #endif
     }
 }
+
+// Largest M for the PDL forms of the decode attention kernels. Callers decide:
+// the runtime asks decode_fused::attn_pdl_enabled(), which stops at 32 by default.
+inline constexpr int kLctxPdlMaxM = 64;
 
 template <bool USE_PDL, typename KernelFn, typename... Args>
 inline void lctx_launch_pdl_kernel(
@@ -715,7 +720,7 @@ inline void launch_resolve_topk_phys_rows(
     bool enable_pdl = false
 ) {
     if (M <= 0) return;
-    if (enable_pdl && M <= 16) {
+    if (enable_pdl && M <= kLctxPdlMaxM) {
         lctx_launch_pdl_kernel<true>(
             dim3(M), dim3(256), 0, stream,
             lctx_resolve_topk_phys_rows_pdl_kernel<true>,
@@ -3003,6 +3008,8 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
     uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>(smQ_u4);
     uint8_t* smOut_sc  = smOut_fp8 + static_cast<size_t>(HEADS_PER_CTA) * kHeadDim;
 
+    float2 rope_sc = make_float2(0.0f, 1.0f);
+    if (freqs32 != nullptr && wid == 3) rope_sc = ds41::prim::inv_rope_sincos(pos, freqs32, lane);
     #pragma unroll
     for (int bh = 0; bh < 4; ++bh) {
         __nv_bfloat162 bf0[4], bf1[4];
@@ -3019,19 +3026,7 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
                 y1 = o3[j] * inv1;
             }
             if (do_rope) {
-                const float2 bx = __bfloat1622float2(__floats2bfloat162_rn(x0, x1));
-                const int pair = (j - 8) * 4 + t;
-                const float angle = static_cast<float>(pos) * __ldg(freqs32 + pair);
-                float sn_pos, cs;
-                __sincosf(angle, &sn_pos, &cs);
-                const float sn = -sn_pos;
-                x0 = __fsub_rn(__fmul_rn(bx.x, cs), __fmul_rn(bx.y, sn));
-                x1 = __fadd_rn(__fmul_rn(bx.x, sn), __fmul_rn(bx.y, cs));
-                if constexpr (kTwoRows) {
-                    const float2 by = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
-                    y0 = __fsub_rn(__fmul_rn(by.x, cs), __fmul_rn(by.y, sn));
-                    y1 = __fadd_rn(__fmul_rn(by.x, sn), __fmul_rn(by.y, cs));
-                }
+                ds41::prim::inv_rope_pair(ds41::prim::inv_rope_shfl(rope_sc, (j - 8) * 4 + t), x0, x1, y0, y1);
             }
             bf0[k] = __floats2bfloat162_rn(x0, x1);
             f0[k] = __bfloat1622float2(bf0[k]);
@@ -4137,7 +4132,7 @@ inline void launch_flash_decode_cqsp_splitk(
     }
     if ((H_local % heads_per_cta) != 0) heads_per_cta = ((H_local & 15) == 0) ? 16 : 8;
 
-    const bool use_pdl = enable_pdl && (M > 0 && M <= 16);
+    const bool use_pdl = enable_pdl && (M > 0 && M <= kLctxPdlMaxM);
 
     auto launch = [&](auto h_tag, auto warp_rows, auto pdl_tag) {
         constexpr int HPC = decltype(h_tag)::value;
@@ -5551,13 +5546,24 @@ __device__ __forceinline__ int lctx_scale_word_max(uint32_t word) {
 
 // One CTA per row. The pivot workspace is idle until the radix filter.
 // A rank-local seed is sufficient even when TP4 partitions the scan.
+// With `groups`, a row that is not pruned has no seed scores and needs no cutoff.
 template<int TOP_K>
 static __global__ void lctx_decode_cutoffs_kernel(
     const uint32_t* hist, const PackedIndexQuery* iq, const float* iw,
     const int32_t* positions, int ratio, int key_base,
-    int rank_len, int32_t* cutoffs
+    int rank_len, int32_t* cutoffs, const ds41::runtime::LctxQueryGroups* groups
 ) {
     const int m = blockIdx.x, tid = threadIdx.x;
+    if (groups) {
+        // One thread per group looks for row m.
+        static_assert(ds41::runtime::LctxQueryGroups::max_rows <= 256);
+        bool unpruned = false;
+        if (tid < groups->count) {
+            const int first = groups->first[tid], end = groups->first[tid + 1];
+            unpruned = first <= m && m < end && !ds41::runtime::lctx_group_prunes(end - first);
+        }
+        if (__syncthreads_or(unpruned)) return;
+    }
     if (rank_len <= kDecodeSeedKeys || (positions[m] + 1) / ratio - key_base <= kDecodeSeedKeys) {
         if (tid == 0) cutoffs[m] = 0;
         return;
@@ -5581,9 +5587,11 @@ static __global__ void lctx_decode_cutoffs_kernel(
     }
 }
 
-template <int Q_GRP, int TOP_K = kIndexTopK, bool FORKS = false, bool SCREEN = false>
-__global__ __launch_bounds__((Q_GRP == 6 ? 192 : 256), (Q_GRP == 6 ? 3 : 2))
-void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
+// Score rows [m0, row_end) on page split `split_id` of `num_splits`. Every load, short-row write and
+// histogram flush is predicated on these rows. The order of the sums inside a score does not depend
+// on Q_GRP, the split or the neighbouring rows, so any grouping gives the same bits.
+template <int Q_GRP, int TOP_K, bool FORKS, bool SCREEN>
+__device__ __forceinline__ void lctx_mq_radix_score_rows(
     const PackedIndexQuery* __restrict__ iq_packed,
     const float* __restrict__ iw,
     const int32_t* __restrict__ slot_ids,
@@ -5595,20 +5603,15 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
     int32_t* __restrict__ out_topk,
     int32_t* __restrict__ out_topk_n,
     int32_t* __restrict__ cand_count,
-    int M, int layer_id, int src_idx, int ratio, int max_pages_per_slot,
-    int num_splits, int score_stride,
-    int tp_rank = 0, int tp_world = 1,
-    int max_c_len_global = 0,
-    bool seed_only = false, const int32_t* cutoffs = nullptr
+    int m0, int row_end, int layer_id, int src_idx, int ratio, int max_pages_per_slot,
+    int split_id, int num_splits, int score_stride,
+    int tp_rank, int tp_world, int max_c_len_global,
+    bool seed_only, const int32_t* cutoffs
 ) {
     static_assert(Q_GRP == 1 || Q_GRP == 2 || Q_GRP == 4 || Q_GRP == 6 || Q_GRP == 8,
                   "Q_GRP must be 1, 2, 4, 6, or 8");
     constexpr int THREADS = (Q_GRP == 6) ? 192 : 256;
     constexpr int WARPS_PER_Q = (Q_GRP == 1) ? 8 : (Q_GRP == 2) ? 4 : (Q_GRP == 4) ? 2 : 1;
-
-    const int split_id = static_cast<int>(blockIdx.x);
-    const int m0 = static_cast<int>(blockIdx.y) * Q_GRP;
-    if (m0 >= M || split_id >= num_splits) return;
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int wid  = tid >> 5;
@@ -5621,7 +5624,7 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
     __shared__ int32_t sm_c_len[Q_GRP];
     if (tid < Q_GRP) {
         const int gm = m0 + tid;
-        sm_c_len[tid] = (gm < M) ? ((positions[gm] + 1) / ratio) : 0;
+        sm_c_len[tid] = (gm < row_end) ? ((positions[gm] + 1) / ratio) : 0;
     }
     __syncthreads();
 
@@ -5634,7 +5637,7 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
             #pragma unroll
             for (int q = 0; q < Q_GRP; ++q) {
                 const int gm = m0 + q;
-                if (gm < M) {
+                if (gm < row_end) {
                     const int cl = sm_c_len[q];
                     if (tid == 0) {
                         out_topk_n[gm] = cl;
@@ -5677,7 +5680,7 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
 
     const int my_gm = m0 + my_q;
     const int my_c_len = sm_c_len[my_q];
-    const bool my_active = (my_gm < M) && ((tp_world > 1) ? (my_c_len > key_base) : (my_c_len > TOP_K));
+    const bool my_active = (my_gm < row_end) && ((tp_world > 1) ? (my_c_len > key_base) : (my_c_len > TOP_K));
 
     LctxMxf4QueryRegs qr;
     if (my_active) {
@@ -5689,7 +5692,7 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
     // The usual common prefix takes one iteration. COW pages may require
     // several, including noncontiguous rows sharing a physical page.
     const int row = m0 + lane;
-    const bool live = lane < Q_GRP && row < M;
+    const bool live = lane < Q_GRP && row < row_end;
     const int len = live ? sm_c_len[lane] : 0;
     const int first_slot = slot_ids[m0];
     const int slot = FORKS && live ? slot_ids[row] : first_slot;
@@ -5864,7 +5867,7 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
     #pragma unroll
     for (int q = 0; q < Q_GRP; ++q) {
         const int gm = m0 + q;
-        const bool need_q = (gm < M) && ((tp_world > 1) ? (sm_c_len[q] > key_base) : (sm_c_len[q] > TOP_K));
+        const bool need_q = (gm < row_end) && ((tp_world > 1) ? (sm_c_len[q] > key_base) : (sm_c_len[q] > TOP_K));
         if (need_q) {
             uint32_t* g_hist = d_hist0 + static_cast<size_t>(gm) * kLctxRadixBins0;
             const uint16_t* s_hist = smHist + q * kLctxRadixBins0;
@@ -5873,6 +5876,85 @@ void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
                 if (c != 0u) atomicAdd(g_hist + b, c);
             }
         }
+    }
+}
+
+template <int Q_GRP, int TOP_K = kIndexTopK, bool FORKS = false, bool SCREEN = false>
+__global__ __launch_bounds__((Q_GRP == 6 ? 192 : 256), (Q_GRP == 6 ? 3 : 2))
+void lctx_csa2_indexer_mq_mxf4_radix_score_kernel(
+    const PackedIndexQuery* __restrict__ iq_packed,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ page_tables,
+    const PackedIndexPage* __restrict__ idx_k_packed_pool,
+    uint32_t* __restrict__ d_ord_scores,
+    uint32_t* __restrict__ d_hist0,
+    int32_t* __restrict__ out_topk,
+    int32_t* __restrict__ out_topk_n,
+    int32_t* __restrict__ cand_count,
+    int M, int layer_id, int src_idx, int ratio, int max_pages_per_slot,
+    int num_splits, int score_stride,
+    int tp_rank = 0, int tp_world = 1,
+    int max_c_len_global = 0,
+    bool seed_only = false, const int32_t* cutoffs = nullptr
+) {
+    const int split_id = static_cast<int>(blockIdx.x);
+    const int m0 = static_cast<int>(blockIdx.y) * Q_GRP;
+    if (m0 >= M || split_id >= num_splits) return;
+    lctx_mq_radix_score_rows<Q_GRP, TOP_K, FORKS, SCREEN>(
+        iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
+        d_ord_scores, d_hist0, out_topk, out_topk_n, cand_count,
+        m0, M, layer_id, src_idx, ratio, max_pages_per_slot, split_id, num_splits, score_stride,
+        tp_rank, tp_world, max_c_len_global, seed_only, cutoffs);
+}
+
+// The groups are read at replay (see LctxGroupGrid), and every group runs the variant of its own
+// width: a single row gets all eight warps, also next to a group of eight. A group that is not worth
+// pruning skips the seed pass, and the screened pass scores all of its pages without screening.
+template <int TOP_K, bool SCREEN>
+__global__ __launch_bounds__(256, 2)
+void lctx_csa2_indexer_grouped_radix_score_kernel(
+    const PackedIndexQuery* __restrict__ iq_packed,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ page_tables,
+    const PackedIndexPage* __restrict__ idx_k_packed_pool,
+    uint32_t* __restrict__ d_ord_scores,
+    uint32_t* __restrict__ d_hist0,
+    int32_t* __restrict__ out_topk,
+    int32_t* __restrict__ out_topk_n,
+    int32_t* __restrict__ cand_count,
+    const ds41::runtime::LctxQueryGroups* __restrict__ groups,
+    ds41::runtime::LctxGroupGrid grid,
+    int layer_id, int src_idx, int ratio, int max_pages_per_slot, int score_stride,
+    bool seed_only, const int32_t* cutoffs
+) {
+    const int count = groups->count;
+    if (count == 0) return;
+    const int splits = grid.splits(count);
+    const int block = static_cast<int>(blockIdx.x);
+    const int group = block / splits;
+    if (group >= count) return;
+    const int m0 = groups->first[group];
+    const int row_end = groups->first[group + 1];
+    const bool prunes = ds41::runtime::lctx_group_prunes(row_end - m0);
+    if (seed_only && !prunes) return;
+    auto score = [&](auto width) {
+        constexpr int Q_GRP = decltype(width)::value;
+        // All groups of one width decide alike.
+        lctx_mq_radix_score_rows<Q_GRP, TOP_K, false, SCREEN && ds41::runtime::lctx_group_prunes(Q_GRP)>(
+            iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
+            d_ord_scores, d_hist0, out_topk, out_topk_n, cand_count,
+            m0, row_end, layer_id, src_idx, ratio, max_pages_per_slot, block % splits, splits, score_stride,
+            0, 1, 0, seed_only, cutoffs);
+    };
+    switch (ds41::runtime::lctx_group_width(row_end - m0)) {
+        case 1:  score(std::integral_constant<int, 1>{}); break;
+        case 2:  score(std::integral_constant<int, 2>{}); break;
+        case 4:  score(std::integral_constant<int, 4>{}); break;
+        default: score(std::integral_constant<int, 8>{}); break;
     }
 }
 
@@ -6017,6 +6099,7 @@ __global__ __launch_bounds__(256, 2) void lctx_csa2_indexer_prefill_mxf4_q4_256t
         const bool has_nxt = (pg_i + 1 < rank_pg1);
         if (has_nxt) issue_k64(pg_i + 1, nxt);
 
+        bool want_flush = false; // this thread's append left its query without room for another page
         const int base = pg_i << 6;
         if (my_active && base < my_c_len) {
             const uint4*    sv = smK_val + cur * 256;
@@ -6036,7 +6119,10 @@ __global__ __launch_bounds__(256, 2) void lctx_csa2_indexer_prefill_mxf4_q4_256t
                     const uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
                     const int cnt_w = __popc(mask);
                     int base_w = 0;
-                    if (lane == 0 && cnt_w > 0) base_w = atomicAdd(&sm_n_cand[my_q], cnt_w);
+                    if (lane == 0 && cnt_w > 0) {
+                        base_w = atomicAdd(&sm_n_cand[my_q], cnt_w);
+                        want_flush |= (base_w + cnt_w >= kIndexTopK - 64);
+                    }
                     base_w = __shfl_sync(0xFFFFFFFFu, base_w, 0);
                     if (pass) {
                         const int pc = base_w + __popc(mask & lmask);
@@ -6050,13 +6136,14 @@ __global__ __launch_bounds__(256, 2) void lctx_csa2_indexer_prefill_mxf4_q4_256t
         }
 
         if (has_nxt) lctx_cp_async_wait0();
-        __syncthreads();
-
         // Only ~6 flushes across ALL 65,536 keys!
-        bool flushed = false;
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            if (sm_n_cand[q] >= kIndexTopK - 64) {
+        // The last append to a query knows its final count from the atomic, so the flush is decided without
+        // reading the counters. They may be read only behind this barrier: before it the query's other warp
+        // can still add to them. Until the flush is over no warp appends again.
+        if (__syncthreads_or(want_flush) != 0) {
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (sm_n_cand[q] < kIndexTopK - 64) continue;
                 const int q_off = q * kIndexTopK;
                 const int nc = sm_n_cand[q];
                 for (int i = nc + tid; i < kIndexTopK; i += 256) {
@@ -6068,12 +6155,10 @@ __global__ __launch_bounds__(256, 2) void lctx_csa2_indexer_prefill_mxf4_q4_256t
                     sm_top_v + q_off, sm_top_i + q_off, sm_cnd_v + q_off, sm_cnd_i + q_off, tid);
                 if (tid == 0) sm_n_cand[q] = 0;
                 __syncthreads();
-                flushed = true;
             }
-        }
-        if (flushed) {
             my_tv = sm_top_v[my_q * kIndexTopK + kIndexTopK - 1];
             my_ti = sm_top_i[my_q * kIndexTopK + kIndexTopK - 1];
+            __syncthreads(); // every warp has read all four counters before any warp appends again
         }
         cur = nxt;
     }
@@ -6114,6 +6199,351 @@ __global__ __launch_bounds__(256, 2) void lctx_csa2_indexer_prefill_mxf4_q4_256t
                                          gm, layer_id, cl, tid);
         }
     }
+}
+
+// ============================================================================
+// 5e-bis. Prefill MXFP4 Q8 512T Kernel (DS41_PREFILL_INDEXER_Q8)
+//
+// Same scores and same top-512 as the Q4 256T kernel above, bit for bit: every key goes through
+// the same lctx_score_mxf4_16keys_rs() call in the same lane, and the selection keeps the 512
+// best keys of the strict total order (score descending, index ascending). That set does not
+// depend on the order in which pages are read or on when candidates are merged.
+//
+// What differs is how the SM is kept busy:
+//   - 8 queries share each key page (2 warps per query, 16 warps, 1 CTA/SM): the same 16 warps/SM
+//     as 2 x Q4, with half the L2 traffic per score;
+//   - 4 page buffers: 2 pages are scored while the next 2 are in flight, so a barrier covers
+//     2 pages x 8 queries of MMA work instead of 1 page x 4;
+//   - page scales also go through cp.async. The Q4 kernel reads them with a blocking load in
+//     warp 0, which then starts its MMAs one L2 latency after the other warps;
+//   - the page-table entry of a page is read one step before it is needed;
+//   - all queries merge their candidates at the same time, each with its own 2 warps, and most
+//     of the bitonic steps need a warp barrier only;
+//   - pages are visited in 16 interleaved passes, newest first. In plain ascending order every
+//     key beats the threshold when scores rise towards the end of the context, and the kernel
+//     then merges after every few pages.
+// ============================================================================
+inline constexpr int kLctxQ8Queries    = 8;
+inline constexpr int kLctxQ8Threads    = 512;
+inline constexpr int kLctxQ8PairLanes  = 64;  // threads per query
+inline constexpr int kLctxQ8StepKeys   = 128; // keys per query between two barriers (2 pages)
+inline constexpr int kLctxQ8PageBufs   = 4;   // 2 stages x 2 pages
+inline constexpr int kLctxQ8PageStride = 16;
+inline constexpr int kLctxQ8CandCap    = 512;
+// 4 page buffers (17,408 B) + top-512 pairs (32,768 B) + candidate pairs (32,768 B)
+inline constexpr size_t kLctxQ8SmemBytes = 82944u;
+static_assert(kLctxQ8SmemBytes == kLctxQ8PageBufs * sizeof(PackedIndexPage) +
+              2u * kLctxQ8Queries * (kIndexTopK + kLctxQ8CandCap) * sizeof(float));
+
+// Starts the copy of one page into buffer `buf`; 256 threads, t256 = 0..255. Rows from `live_rows`
+// on, and every row of a missing page, read as zero. Same swizzled layout as the Q4 kernel.
+__device__ __forceinline__ void lctx_q8_issue_page(
+    uint4* smK_val, uint32_t* smK_sc, int buf,
+    const PackedIndexPage* page, int live_rows, int t256, uint64_t pol
+) {
+    const int kr = t256 >> 2;
+    const int c4 = t256 & 3;
+    uint4* dst = smK_val + buf * 256 + kr * 4 + (c4 ^ ((kr >> 1) & 3));
+    if (page != nullptr && kr < live_rows) {
+        lctx_cp_async_16b_pol(dst, &page->values[kr][c4 * 16], pol);
+    } else {
+        *dst = make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (t256 < 16) {
+        uint4* dst_sc = reinterpret_cast<uint4*>(smK_sc + buf * 64 + t256 * 4);
+        if (page != nullptr) lctx_cp_async_16b_pol(dst_sc, &page->scales[t256 * 4][0], pol);
+        else                 *dst_sc = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+// Barrier after a bitonic step of stride 1 << sj, stage sk. For strides up to 32 the pairs of a
+// 32-aligned range of p lie in one 64-element block, and one warp owns that block in all of these
+// steps. Only longer strides, and the step before one, exchange data between the two warps.
+__device__ __forceinline__ void lctx_q8_step_barrier(int sk, int sj) {
+    if (sj >= 6 || (sj == 0 && sk >= 6)) __syncthreads();
+    else                                 __syncwarp();
+}
+
+// Merges `nc` unsorted candidates of one query into its sorted top-512. Called by all 512 threads;
+// t64 = 0..63 is the thread's index in its query's two warps. Queries with `active` false only take
+// part in the barriers. The result equals lctx_bitonic_merge_top512_nt.
+template <int CND_N>
+__device__ __forceinline__ void lctx_q8_merge_top512(
+    float* top_v, int32_t* top_i, float* cnd_v, int32_t* cnd_i, int nc, int t64, bool active
+) {
+    static_assert(CND_N == 256 || CND_N == 512, "CND_N must be 256 or 512");
+    constexpr int MAX_SK = (CND_N == 256) ? 8 : 9;
+    if (active) {
+        for (int i = t64; i < CND_N; i += kLctxQ8PairLanes) {
+            if (i >= nc) {
+                cnd_v[i] = -CUDART_INF_F;
+                cnd_i[i] = -1;
+            }
+        }
+    }
+    __syncthreads();
+    // 1. Sort the candidates, best first.
+    #pragma unroll
+    for (int sk = 1; sk <= MAX_SK; ++sk) {
+        const int k = 1 << sk;
+        #pragma unroll
+        for (int sj = sk - 1; sj >= 0; --sj) {
+            const int j = 1 << sj;
+            if (active) {
+                for (int p = t64; p < CND_N / 2; p += kLctxQ8PairLanes) {
+                    const int i   = ((p >> sj) << (sj + 1)) + (p & (j - 1));
+                    const int ixj = i + j;
+                    const float   va = cnd_v[i], vb = cnd_v[ixj];
+                    const int32_t ia = cnd_i[i], ib = cnd_i[ixj];
+                    if (((i & k) == 0) != lctx_idx_better(va, ia, vb, ib)) {
+                        cnd_v[i] = vb; cnd_v[ixj] = va;
+                        cnd_i[i] = ib; cnd_i[ixj] = ia;
+                    }
+                }
+            }
+            lctx_q8_step_barrier(sk, sj);
+        }
+    }
+    // 2. Pointwise best of the last CND_N top entries and the reversed candidates.
+    if (active) {
+        for (int ci = t64; ci < CND_N; ci += kLctxQ8PairLanes) {
+            const int ti = (kIndexTopK - CND_N) + ci;
+            const int ri = (CND_N - 1) - ci;
+            if (lctx_idx_better(cnd_v[ri], cnd_i[ri], top_v[ti], top_i[ti])) {
+                top_v[ti] = cnd_v[ri];
+                top_i[ti] = cnd_i[ri];
+            }
+        }
+    }
+    __syncthreads();
+    // 3. One bitonic merge pass over the top-512.
+    #pragma unroll
+    for (int sj = 8; sj >= 0; --sj) {
+        const int j = 1 << sj;
+        if (active) {
+            for (int p = t64; p < kIndexTopK / 2; p += kLctxQ8PairLanes) {
+                const int i   = ((p >> sj) << (sj + 1)) + (p & (j - 1));
+                const int ixj = i + j;
+                const float   va = top_v[i], vb = top_v[ixj];
+                const int32_t ia = top_i[i], ib = top_i[ixj];
+                if (!lctx_idx_better(va, ia, vb, ib)) {
+                    top_v[i] = vb; top_v[ixj] = va;
+                    top_i[i] = ib; top_i[ixj] = ia;
+                }
+            }
+        }
+        lctx_q8_step_barrier(9, sj);
+    }
+}
+
+// Writes the outputs of all 8 queries: the top-512 indices in ascending order, or 0..c_len-1 for a
+// query with at most 512 visible keys. Same output as lctx_finalize_top512_nt.
+__device__ __forceinline__ void lctx_q8_finalize(
+    int32_t* top_i, int32_t* out_topk, int32_t* out_topk_n,
+    int gm, int M, int c_len, int t64
+) {
+    const bool active = (gm < M) && (c_len > kIndexTopK);
+    #pragma unroll
+    for (int sk = 1; sk <= 9; ++sk) {
+        const int k = 1 << sk;
+        #pragma unroll
+        for (int sj = sk - 1; sj >= 0; --sj) {
+            const int j = 1 << sj;
+            if (active) {
+                for (int p = t64; p < kIndexTopK / 2; p += kLctxQ8PairLanes) {
+                    const int i   = ((p >> sj) << (sj + 1)) + (p & (j - 1));
+                    const int ixj = i + j;
+                    const int32_t ia = top_i[i], ib = top_i[ixj];
+                    if (((i & k) == 0) ? (ia > ib) : (ia < ib)) {
+                        top_i[i]   = ib;
+                        top_i[ixj] = ia;
+                    }
+                }
+            }
+            lctx_q8_step_barrier(sk, sj);
+        }
+    }
+    if (gm >= M) return;
+    int32_t* out = out_topk + static_cast<size_t>(gm) * kIndexTopK;
+    const int n = active ? kIndexTopK : c_len;
+    for (int i = t64; i < n; i += kLctxQ8PairLanes) out[i] = active ? top_i[i] : i;
+    if (t64 == 0) out_topk_n[gm] = n;
+}
+
+// Scores the 32 keys of one page that belong to this warp and appends those that beat the query's
+// current 512th best key. Returns true in the thread whose append left the query with less than one
+// step of room. The count comes from the atomic, so nothing shared is read before the next barrier.
+template <int CND_CAP>
+__device__ __forceinline__ bool lctx_q8_score_page(
+    const LctxMxf4QueryRegs& qr, const uint4* sv, const uint32_t* ss,
+    int base, int c_len, int nw, int lane, float tv, int32_t ti,
+    float* cnd_v, int32_t* cnd_i, int32_t* n_cand
+) {
+    bool want_flush = false;
+    const int  g = lane >> 2;
+    const int  t = lane & 3;
+    const bool is_even_g = ((g & 1) == 0);
+    const int  lane_koff = ((g & 4) << 1) + t * 2 + ((g >> 1) & 1);
+    #pragma unroll
+    for (int ns = 0; ns < 2; ++ns) {
+        const int   col0 = nw * 32 + ns * 16;
+        const float sc   = lctx_score_mxf4_16keys_rs(qr, sv, ss, col0, g, t);
+        if (__any_sync(0xFFFFFFFFu, is_even_g && (sc >= tv))) {
+            const int32_t  k_idx = base + col0 + lane_koff;
+            const bool     pass  = is_even_g && (k_idx < c_len) && lctx_idx_better(sc, k_idx, tv, ti);
+            const uint32_t mask  = __ballot_sync(0xFFFFFFFFu, pass);
+            const int      cnt   = __popc(mask);
+            int at = 0;
+            if (lane == 0 && cnt > 0) {
+                at = atomicAdd(n_cand, cnt);
+                want_flush |= (at + cnt > CND_CAP - kLctxQ8StepKeys);
+            }
+            at = __shfl_sync(0xFFFFFFFFu, at, 0) + __popc(mask & ((1u << lane) - 1u));
+            if (pass && at < CND_CAP) {
+                cnd_v[at] = sc;
+                cnd_i[at] = k_idx;
+            }
+        }
+    }
+    return want_flush;
+}
+
+// All rows of the launch must be in one slot, as for the Q4 kernel.
+__global__ __launch_bounds__(512, 1) void lctx_csa2_indexer_prefill_mxf4_q8_512t_kernel(
+    const PackedIndexQuery* __restrict__ iq_packed,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ page_tables,
+    const PackedIndexPage* __restrict__ idx_k_packed_pool,
+    int32_t* __restrict__ out_topk,
+    int32_t* __restrict__ out_topk_n,
+    int M, int src_idx, int ratio, int max_pages_per_slot
+) {
+    const int m0 = static_cast<int>(blockIdx.x) * kLctxQ8Queries;
+    if (m0 >= M) return;
+
+    const int tid  = static_cast<int>(threadIdx.x); // 0..511
+    const int lane = tid & 31;
+    const int t64  = tid & 63;
+    const int my_q = tid >> 6;                      // 0..7
+    const int nw   = (tid >> 5) & 1;                // 0..1: keys nw*32 .. nw*32+31 of a page
+    const int half = tid >> 8;                      // which page of a step this thread loads
+    const int t256 = tid & 255;
+
+    __shared__ int32_t sm_c_len[kLctxQ8Queries];
+    __shared__ int32_t sm_n_cand[kLctxQ8Queries];
+    if (tid < kLctxQ8Queries) {
+        sm_c_len[tid]  = (m0 + tid < M) ? ((positions[m0 + tid] + 1) / ratio) : 0;
+        sm_n_cand[tid] = 0;
+    }
+    __syncthreads();
+
+    int max_c_len = 0;
+    #pragma unroll
+    for (int q = 0; q < kLctxQ8Queries; ++q) max_c_len = max(max_c_len, sm_c_len[q]);
+    const int  my_gm     = m0 + my_q;
+    const int  my_c_len  = sm_c_len[my_q];
+    const bool my_active = (my_gm < M) && (my_c_len > kIndexTopK);
+
+    extern __shared__ uint8_t dyn_q8m[];
+    uint4*    smK_val = reinterpret_cast<uint4*>(dyn_q8m);             // 16,384 B [4 pages][64][4]
+    uint32_t* smK_sc  = reinterpret_cast<uint32_t*>(dyn_q8m + 16384);  //  1,024 B [4 pages][64]
+    float*    top_v   = reinterpret_cast<float*>(dyn_q8m + 17408)   + my_q * kIndexTopK;     // [8][512]
+    int32_t*  top_i   = reinterpret_cast<int32_t*>(dyn_q8m + 33792) + my_q * kIndexTopK;     // [8][512]
+    float*    cnd_v   = reinterpret_cast<float*>(dyn_q8m + 50176)   + my_q * kLctxQ8CandCap; // [8][512]
+    int32_t*  cnd_i   = reinterpret_cast<int32_t*>(dyn_q8m + 66560) + my_q * kLctxQ8CandCap; // [8][512]
+    for (int i = t64; i < kIndexTopK; i += kLctxQ8PairLanes) {
+        top_v[i] = -CUDART_INF_F;
+        top_i[i] = -1;
+    }
+
+    if (max_c_len > kIndexTopK) {
+        LctxMxf4QueryRegs qr;
+        if (my_active) {
+            lctx_load_mxf4_query_regs(qr, iq_packed + my_gm, iw + static_cast<size_t>(my_gm) * kIndexHeads,
+                                      lane >> 2, lane & 3);
+        }
+        const int32_t* pt = page_tables +
+            static_cast<size_t>(slot_ids[m0] * kNumKvSources + src_idx) * max_pages_per_slot;
+        const uint64_t pol = lctx_evict_last_pol();
+        const int n_pages  = (max_c_len + 63) >> 6;
+
+        // Interleaved passes over the pages, newest first; -1 when all were visited.
+        int order_off = 0, order_pass = 0;
+        auto next_page = [&]() -> int {
+            if (order_off >= n_pages) {
+                if (++order_pass >= kLctxQ8PageStride) return -1;
+                order_off = order_pass;
+                if (order_off >= n_pages) return -1;
+            }
+            const int pg = n_pages - 1 - order_off;
+            order_off += kLctxQ8PageStride;
+            return pg;
+        };
+        auto phys_of = [&](int pg_a, int pg_b) -> int {
+            const int pg = half ? pg_b : pg_a;
+            return (pg >= 0) ? __ldg(pt + pg) : -1;
+        };
+        auto issue = [&](int stage, int pg_a, int pg_b, int phys) {
+            const int pg = half ? pg_b : pg_a;
+            lctx_q8_issue_page(smK_val, smK_sc, stage * 2 + half,
+                               (phys >= 0) ? (idx_k_packed_pool + phys) : nullptr,
+                               max_c_len - (pg << 6), t256, pol);
+            lctx_cp_async_commit();
+        };
+
+        float   my_tv = -CUDART_INF_F;
+        int32_t my_ti = -1;
+        int cur_a = next_page(), cur_b = next_page();
+        int nxt_a = next_page(), nxt_b = next_page();
+        int phys_nxt = phys_of(nxt_a, nxt_b);
+        int stage = 0;
+        issue(0, cur_a, cur_b, phys_of(cur_a, cur_b));
+        lctx_cp_async_wait0();
+        __syncthreads();
+
+        while (true) {
+            const bool has_nxt = (nxt_a >= 0);
+            int fut_a = -1, fut_b = -1, phys_fut = -1;
+            if (has_nxt) {
+                issue(stage ^ 1, nxt_a, nxt_b, phys_nxt);
+                fut_a = next_page();
+                fut_b = next_page();
+                phys_fut = phys_of(fut_a, fut_b);
+            }
+            bool want_flush = false;
+            if (my_active) {
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int pg = h ? cur_b : cur_a;
+                    if (pg >= 0 && (pg << 6) < my_c_len) {
+                        want_flush |= lctx_q8_score_page<kLctxQ8CandCap>(
+                            qr, smK_val + (stage * 2 + h) * 256, smK_sc + (stage * 2 + h) * 64,
+                            pg << 6, my_c_len, nw, lane, my_tv, my_ti,
+                            cnd_v, cnd_i, &sm_n_cand[my_q]);
+                    }
+                }
+            }
+            if (has_nxt) lctx_cp_async_wait0();
+            if (__syncthreads_or(want_flush || !has_nxt) != 0) {
+                // Every query merges what it has: the others would only wait for the full one.
+                const int nc = sm_n_cand[my_q];
+                lctx_q8_merge_top512<kLctxQ8CandCap>(top_v, top_i, cnd_v, cnd_i, nc, t64, my_active && nc > 0);
+                my_tv = top_v[kIndexTopK - 1];
+                my_ti = top_i[kIndexTopK - 1];
+                if (t64 == 0) sm_n_cand[my_q] = 0;
+                __syncthreads();
+            }
+            if (!has_nxt) break;
+            cur_a = nxt_a; cur_b = nxt_b;
+            nxt_a = fut_a; nxt_b = fut_b;
+            phys_nxt = phys_fut;
+            stage ^= 1;
+        }
+    }
+
+    lctx_q8_finalize(top_i, out_topk, out_topk_n, my_gm, M, my_c_len, t64);
 }
 
 // ============================================================================
@@ -6202,6 +6632,7 @@ inline void init_longctx_mxf4_attributes() {
     (void)cudaFuncSetAttribute(lctx_csa2_indexer_prefill_mxf4_kernel<2, 2>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
     (void)cudaFuncSetAttribute(lctx_csa2_indexer_prefill_mxf4_kernel<1, 4>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
     (void)cudaFuncSetAttribute(lctx_csa2_indexer_prefill_mxf4_q4_256t_kernel,  cudaFuncAttributeMaxDynamicSharedMemorySize, 41472);
+    (void)cudaFuncSetAttribute(lctx_csa2_indexer_prefill_mxf4_q8_512t_kernel,  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kLctxQ8SmemBytes));
     (void)cudaFuncSetAttribute(lctx_csa2_indexer_mq_mxf4_radix_score_kernel<8, kIndexTopK>, cudaFuncAttributeMaxDynamicSharedMemorySize, 41472);
 }
 
@@ -6226,7 +6657,10 @@ inline void launch_decode_indexer_mxf4_radix(
     bool allow_shared_slot = true,
     bool graph_safe = false,
     int qgrp_override = 0,
-    bool fork_aware = false, bool cert_prune = false
+    bool fork_aware = false, bool cert_prune = false,
+    // Device address of the row groups of these M rows, read at replay. Replaces the uniform query
+    // groups (tp_world == 1 only).
+    const ds41::runtime::LctxQueryGroups* groups = nullptr
 ) {
     const int total_pages = (max_c_len + 63) >> 6;
     const int pages_per_rank = (total_pages + tp_world - 1) / tp_world;
@@ -6238,46 +6672,76 @@ inline void launch_decode_indexer_mxf4_radix(
     const bool dyn_graph_tp1 = (tp_world == 1 && graph_safe);
 
     if (rank_pages > 0 || dyn_graph_tp1) {
+        const int target_ctas = (rank_len >= 16384 || (dyn_graph_tp1 && max_c_len >= 16384)) ? 96 : 48;
+        const int eff_pages = dyn_graph_tp1 ? std::max(rank_pages, (ws.max_c_len + 63) >> 6) : rank_pages;
+        const int min_splits = std::max(1, (eff_pages + 1022) / 1023);
+        // A key cutoff cannot certify exclusion from the best 2048 blocks.
+        const bool certify = cert_prune && ds41::runtime::csa2_cert_layer(layer_id) && TOP_K <= kDecodeSeedKeys &&
+            (dyn_graph_tp1 || rank_len > kDecodeSeedKeys);
+        constexpr int seed_pages = kDecodeSeedKeys / 64;
+        // score(screen): the whole scan, or its seed pages and then the pages the cutoffs leave.
+        auto run_passes = [&](auto score) {
+            score(std::false_type{});
+            if (certify) {
+                lctx_decode_cutoffs_kernel<TOP_K><<<M, 256, 0, stream>>>(
+                    ws.d_hist0, iq_packed, iw, positions, ratio,
+                    rank_pg0 * 64, dyn_graph_tp1 ? score_stride : rank_len, ws.d_piv_idx,
+                    tp_world == 1 ? groups : nullptr);
+                score(std::true_type{});
+            }
+        };
+        auto run_groups = [&] {
+            using ds41::runtime::LctxGroupGrid;
+            using ds41::runtime::LctxQueryGroups;
+            // A captured launch also serves later, longer contexts: do not size it for this length.
+            const int budget = dyn_graph_tp1 ? 96 : target_ctas;
+            const LctxGroupGrid scan{budget, min_splits,
+                                     dyn_graph_tp1 ? std::max(budget, min_splits) : std::max(1, rank_pages)};
+            // One seed page per block up to eight groups. With more groups the blocks take several.
+            const LctxGroupGrid seed{8 * seed_pages, 1, seed_pages};
+            // The width of the groups is unknown here. Reserve the histograms of the widest.
+            const size_t smem = 8704 + static_cast<size_t>(ds41::runtime::lctx_group_width(
+                std::min(M, LctxQueryGroups::max_width))) * kLctxRadixBins0 * 2;
+            run_passes([&](auto screen) {
+                constexpr bool SCREEN = decltype(screen)::value;
+                const LctxGroupGrid grid = (certify && !SCREEN) ? seed : scan;
+                lctx_csa2_indexer_grouped_radix_score_kernel<TOP_K, SCREEN>
+                    <<<grid.blocks(M), 256, smem, stream>>>(
+                        iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
+                        ws.d_ord_scores, ws.d_hist0, out_topk, out_topk_n, cand_count, groups, grid,
+                        layer_id, src_idx, ratio, max_pages_per_slot, score_stride,
+                        certify && !SCREEN, SCREEN ? ws.d_piv_idx : nullptr);
+            });
+        };
         auto run_q = [&](auto q_tag) {
             constexpr int QG = decltype(q_tag)::value;
             constexpr int THREADS = (QG == 6) ? 192 : 256;
             constexpr size_t SMEM = 8704 + QG * kLctxRadixBins0 * 2;
             const int n_qgrp = (M + QG - 1) / QG;
-            const int target_ctas = (rank_len >= 16384 || (dyn_graph_tp1 && max_c_len >= 16384)) ? 96 : 48;
-            const int eff_pages = dyn_graph_tp1 ? std::max(rank_pages, (ws.max_c_len + 63) >> 6) : rank_pages;
-            const int min_splits = std::max(1, (eff_pages + 1022) / 1023);
             int num_splits = std::max(min_splits, target_ctas / n_qgrp);
             if (!dyn_graph_tp1) {
                 num_splits = std::min(num_splits, std::max(1, rank_pages));
             }
-            // A key cutoff cannot certify exclusion from the best 2048 blocks.
-            const bool certify = cert_prune && layer_id != kCandidateSourceLayer && TOP_K <= kDecodeSeedKeys &&
-                (dyn_graph_tp1 || rank_len > kDecodeSeedKeys);
-            auto score = [&](auto forks, auto screen, int splits) {
-                lctx_csa2_indexer_mq_mxf4_radix_score_kernel<QG, TOP_K,
-                    decltype(forks)::value, decltype(screen)::value>
-                    <<<dim3(splits, n_qgrp), THREADS, SMEM, stream>>>(
-                        iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
-                        ws.d_ord_scores, ws.d_hist0, out_topk, out_topk_n, cand_count,
-                        M, layer_id, src_idx, ratio, max_pages_per_slot, splits, score_stride,
-                        tp_rank, tp_world, (tp_world > 1) ? max_c_len : 0,
-                        certify && !screen, screen ? ws.d_piv_idx : nullptr);
-            };
             auto run = [&](auto forks) {
-                score(forks, std::false_type{}, certify ? kDecodeSeedKeys / 64 : num_splits);
-                if (certify) {
-                    lctx_decode_cutoffs_kernel<TOP_K><<<M, 256, 0, stream>>>(
-                        ws.d_hist0, iq_packed, iw, positions, ratio,
-                        rank_pg0 * 64, dyn_graph_tp1 ? score_stride : rank_len, ws.d_piv_idx);
-                    score(forks, std::true_type{}, num_splits);
-                }
+                run_passes([&](auto screen) {
+                    constexpr bool SCREEN = decltype(screen)::value;
+                    const int splits = (certify && !SCREEN) ? seed_pages : num_splits;
+                    lctx_csa2_indexer_mq_mxf4_radix_score_kernel<QG, TOP_K, decltype(forks)::value, SCREEN>
+                        <<<dim3(splits, n_qgrp), THREADS, SMEM, stream>>>(
+                            iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
+                            ws.d_ord_scores, ws.d_hist0, out_topk, out_topk_n, cand_count,
+                            M, layer_id, src_idx, ratio, max_pages_per_slot, splits, score_stride,
+                            tp_rank, tp_world, (tp_world > 1) ? max_c_len : 0,
+                            certify && !SCREEN, SCREEN ? ws.d_piv_idx : nullptr);
+                });
             };
             if constexpr (QG > 1) {
                 if (fork_aware) return run(std::true_type{});
             }
             run(std::false_type{});
         };
-        if (qgrp_override == 1)           run_q(std::integral_constant<int, 1>{});
+        if (groups != nullptr && tp_world == 1) run_groups();
+        else if (qgrp_override == 1)      run_q(std::integral_constant<int, 1>{});
         else if (qgrp_override == 2)      run_q(std::integral_constant<int, 2>{});
         else if (qgrp_override == 4)      run_q(std::integral_constant<int, 4>{});
         else if (qgrp_override == 6)      run_q(std::integral_constant<int, 6>{});
@@ -6361,6 +6825,29 @@ inline void launch_prefill_indexer_mxf4_q4_256t(
         out_topk, out_topk_n, cand_blocks, cand_count,
         M, layer_id, src_idx, ratio, max_pages_per_slot,
         tp_rank, tp_world, tp4_local_val, tp4_local_idx);
+}
+
+// Q8 counterpart of launch_prefill_indexer_mxf4_q4_256t for one slot and any context length.
+// Layer 20 also needs its candidate blocks and keeps its own path.
+inline cudaError_t launch_prefill_indexer_mxf4_q8_512t(
+    const PackedIndexQuery* iq_packed,
+    const float* iw,
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    const int32_t* page_tables,
+    const PackedIndexPage* idx_k_packed_pool,
+    int32_t* out_topk,
+    int32_t* out_topk_n,
+    int M, int layer_id, int src_idx, int ratio, int max_pages_per_slot,
+    cudaStream_t stream
+) {
+    if (M <= 0) return cudaSuccess;
+    if (layer_id == kCandidateSourceLayer) return cudaErrorInvalidValue;
+    lctx_csa2_indexer_prefill_mxf4_q8_512t_kernel
+        <<<(M + kLctxQ8Queries - 1) / kLctxQ8Queries, kLctxQ8Threads, kLctxQ8SmemBytes, stream>>>(
+        iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
+        out_topk, out_topk_n, M, src_idx, ratio, max_pages_per_slot);
+    return cudaPeekAtLastError();
 }
 
 inline void launch_decode_indexer_mxf4_splitk(

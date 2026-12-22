@@ -81,7 +81,9 @@ struct ds41_engine_t {
     int num_bound_layers = 0;
     int max_prefill_chunk = 4096;
     ds41::PrefillFairness prefill_fairness{};
+    ds41::PrefillOrder prefill_order = ds41::PrefillOrder::from_env(); // DS41_PREFILL_SRTF (default 1), agreed at startup
     int c64_k0_min_slots = ds41::GlobalScoredPrefixBudget::c64_k0_min_slots();
+    bool c64_copy_only = ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY")); // default 1, agreed at startup
     int spec_k = 0;            // Controlled by DS41_SPEC_K=0|3|5|6|8 (default 0 => target-only)
     bool draft_dyn_enabled = true; // Pass 12J: DS41_DRAFT_DYN (default 1 when spec_k>=5 && has_dspark())
     int draft_max_k = 7;           // Pass 12J: DS41_DRAFT_MAX (default 7, clamped [spec_k, kMaxSpecK])
@@ -159,6 +161,7 @@ struct ds41_engine_t {
     }
     ds41::routing::DualConfCutoffConfig c1_dual_conf_cfg{}; // Wave 4 opt-in: DS41_C1_DUAL_CONF_CUTOFF (default 0, TVD=0)
     ds41::routing::C2TCalibratorConfig c1_c2t_calib_cfg{};  // Opt-in: DS41_C1_C2T_CALIB (default 0, 30-param logistic, TVD=0, BINV=1)
+    ds41::c1::OptTreeConfig c1_opt_tree_cfg{};              // DS41_C1_OPT_TREE (default 1 since v0.13.0, joint T=0 depth + sibling plan)
     ds41::p36c::TreePolicy tree_policy{};
     ds41::StaticSpecCostTable static_spec_cost{}; // Pass 23A: Calibrated GB10 deterministic latency table (env-overridable, BINV=1 exact)
     ds41::gumbel_top8::C1BayesRenewalTreeController c1_bayes_tree_ctrl{}; // Pass 16G/16N/23A: causal EMA lambda_ema + online-calibrated latency curve
@@ -169,7 +172,8 @@ struct ds41_engine_t {
     int sam_chain_max = 4;           // Pass 11A: DS41_SAM_CHAIN_MAX (default 4)
     int sam_chain_max_b = 2;         // Pass 17H: DS41_SAM_CHAIN_MAX_B (default 2: enable SAM_CHAIN only for B <= 2!)
     bool adaptive_k_enabled = true;  // Pass 5C/11D/12G: DS41_ADAPTIVE_K (default 1) — Expert-Union E[w_j] auction
-    int adaptive_max_rows = 96;      // Pass 5C Task C2: DS41_ADAPTIVE_MAX_ROWS (default 96)
+    int decode_max_m = ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M"));
+    int adaptive_max_rows = decode_max_m;
     ds41::MeasuredStepCurve step_curve = ds41::MeasuredStepCurve::gb10_default();
     ds41::spec_fork::OnlineProposalScaleController proposal_scale_ctrl; // Pass 15G (audit P1-4): device-staged online proposal scale ctrl
     uint64_t proposal_step_id = 0u;
@@ -240,6 +244,15 @@ struct ds41_engine_t {
     // shares the donor's pages (copy of the partial tail page + the checkpoint snapshot); the
     // donor stays parked for other requests (concurrent turns, side requests, retries).
     bool prefix_share_enabled = ds41::prefix_resume::share_enabled_from_env();
+    // DS41_PREFIX_INFLIGHT_SHARE (default 1, needs DS41_PREFIX_RESUME): running requests are resume
+    // donors too, and a request waits for a prefix another one is prefilling right now. Set at init.
+    bool prefix_inflight_share_enabled = false;
+    uint64_t admit_serial_clock = 0ULL;
+    // DS41_PREFIX_MICRO_CONT (default 1): checkpoint continuations of <= 1024 rows.
+    // ds41_engine_create clears it if this configuration cannot run them exactly.
+    bool prefix_micro_cont_enabled = ds41::prefix_resume::micro_cont_enabled_from_env();
+    // DS41_L20_CKPT (default 0): resume from Layer-20 checkpoints below a prompt end. Set at init.
+    bool l20_ckpt_enabled = false;
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
     // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).
     int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();
@@ -342,12 +355,15 @@ struct ds41_engine_t {
     // Rank-0 binds 266 BF16 weights zero-copy from vmm_loader (0 extra MiB!) and pre-reserves
     // encoder scratch (~211.3 MiB) BEFORE Engram cache sizing.
     bool                            vision_enabled = false;
+    bool                            vision_tp_enabled = false;
+    bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
     ds41::vision::VisionEncoder1214 vision_encoder;
     DeviceVisionSlab                worker_vis_slab;
     DeviceVisionRxCompletion        worker_vis_rx_comp;
     std::vector<uint32_t>           worker_vis_positions;
     std::vector<uint16_t>           rank0_vis_bcast_host;
+    std::vector<uint16_t>           rank0_vis_patch_bf16_host;
     uint32_t                        next_vis_chunk_seq = 1u;
     uint32_t                        worker_staged_vis_seq = 0u;
     bool                            worker_staged_vis_is_roce = false;

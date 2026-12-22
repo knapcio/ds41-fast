@@ -198,7 +198,7 @@ inline bool env_ced_c4_fused_idx_ag() noexcept {
 
 // Pass 18E: Keep already-active Cyclic-4 SP alive through L35 (M=636) & L36 (M=509, idx source!),
 // exiting at L37 (M=382, right BEFORE DSpark tap 0 at L37 so zero tap RoCE!).
-// Does NOT affect M_initial <= 1024 BINV=1 entry threshold (`sp_eligible`).
+// Does NOT affect the entry threshold (`sp_eligible`).
 inline int env_ced_c4_cont_min_m() noexcept {
     const char* v = std::getenv("DS41_CED_C4_CONT_MIN_M");
     if (!v || !*v) return 500;

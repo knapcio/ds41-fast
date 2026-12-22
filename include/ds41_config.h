@@ -27,6 +27,10 @@ inline constexpr int kQLoraRank              = 1280;
 inline constexpr int kOLoraRank              = 1024;
 inline constexpr int kOGroups                = 8;
 inline constexpr int kSwaWindow              = 128;
+// Most rows a batch of short prompts may hold. Under BINV=1 every text prefill chunk up to this size
+// runs one M-invariant kernel class (forward_tokens in src/runtime/29_decode_forward.cuh), so the
+// scheduler and the runtime must use the same number.
+inline constexpr int kPrefillBatchMaxRows    = 2048;
 inline constexpr float kSwiGluLimit          = 10.0f;
 inline constexpr float kRmsNormEps           = 1e-20f;
 
@@ -107,6 +111,13 @@ inline constexpr uint64_t resolve_min_free_ram_mib(uint64_t cfg_min_free_ram_mib
 inline constexpr uint64_t kOdirectAlignBytes = 65536; // 64 KiB O_DIRECT alignment
 
 // Batching limits (v0.3 supports C1..C64 slots, up to M=512 decode rows, 12 prose / 256 copy spec rows)
+inline constexpr int kMaxVerifyRows = 192;
+inline constexpr int kDsparkRouterWords = 8;
+inline constexpr int kDsparkRouterRows = 32 * kDsparkRouterWords;
+inline constexpr bool dspark_router_rows_ok(int rows) noexcept {
+    return rows > 0 && rows <= kDsparkRouterRows;
+}
+static_assert(kMaxVerifyRows <= kDsparkRouterRows && kDsparkRouterRows * kDsparkTopK < 65536);
 inline constexpr int kMaxSlots               = 64;
 inline constexpr int kMaxProseSpecRowsPerReq = 12;  // 1 root + variable-length Markov/EAGLE tree
 inline constexpr int kMaxCopySpecRowsPerReq  = 256; // 8 -> 32 -> 64 -> 128 -> 192 -> 256 copy verifier

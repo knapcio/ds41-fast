@@ -3723,6 +3723,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
 //   Retains full non-blocking out-of-order state machine over waves {0, 1},
 //   with per-wave dual-rail selection so Asymmetric 4096+1024 keeps Wave 0 at
 //   >= 24 KiB dual-rail while Wave 1 runs single-rail!
+//   Striped 3840+1280 (DS41_C1_RDMA_STRIPE): wave 1 is one FP32 hop to every
+//   peer. It has no Round 1 flags, no Grace sum and no aux, the GPU sums it.
 // ============================================================================
 uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
     GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out
@@ -3754,7 +3756,9 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
     const size_t r1_wave_off_bytes[2]  = {0u, w_subq_f32_bytes[0]};
     const size_t r2_wave_off_bytes[2]  = {0u, w_subq_bf16_bytes[0]};
     const size_t total_tx_bytes        = 4u * (w_subq_f32_bytes[0] + w_subq_f32_bytes[1]);
-    const size_t total_r1_rx_bytes     = w_subq_f32_bytes[0] + w_subq_f32_bytes[1];
+    const bool   tail_1hop             = ring_wormhole_2wave_tail_1hop(w0_cols);
+    const size_t tail_bytes            = 4u * w_subq_f32_bytes[1];
+    const size_t total_r1_rx_bytes     = w_subq_f32_bytes[0] + ring_wormhole_2wave_w1_f32_rx_bytes(M, w0_cols);
     const size_t total_aux_bytes       = w_subq_bf16_bytes[0] + w_subq_bf16_bytes[1];
     const size_t r1_rx_base            = (slot.rx_capacity_bytes / 2u) & ~static_cast<size_t>(127u);
 
@@ -3770,6 +3774,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
     const bool r1_inl[2]  = {use_inline_hint(w_subq_f32_bytes[0], slot.flags), use_inline_hint(w_subq_f32_bytes[1], slot.flags)};
     const bool r2_dual[2] = {use_dual_rail(w_subq_bf16_bytes[0], slot.flags),  use_dual_rail(w_subq_bf16_bytes[1], slot.flags)};
     const bool r2_inl[2]  = {use_inline_hint(w_subq_bf16_bytes[0], slot.flags), use_inline_hint(w_subq_bf16_bytes[1], slot.flags)};
+    const bool tail_dual  = use_dual_rail(tail_bytes, slot.flags);
+    const bool tail_inl   = use_inline_hint(tail_bytes, slot.flags);
 
     if (direct_mr_active_ && ring_slot_uses_direct_peer_flags(ctrl_, &slot)) {
         if (!wait_slot_sends_free(slot_idx)) return kRingStatusTransportFailed;
@@ -3791,7 +3797,10 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
 
         while (waves_r2_done < kRingWormhole2WaveNumWaves) {
             bool progress = false;
-            for (int w = 0; w < static_cast<int>(kRingWormhole2WaveNumWaves); ++w) {
+            for (int wi = 0; wi < static_cast<int>(kRingWormhole2WaveNumWaves); ++wi) {
+                // A finished one-hop tail is only a post, and it is last on the critical path:
+                // look at it before wave 0's sum.
+                const int w = tail_1hop ? 1 - wi : wi;
                 if (wstate[w] == WAITING_GPU) {
                     if (!ring_seq_reached(ring_host_load_acquire(&slot.gpu_wave_ready_seq[w].seq), seq)) {
                         continue;
@@ -3802,28 +3811,38 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
                         highest_gpu_wave = w;
                     }
                     const bool ring4 = is_ring4_;
+                    const bool hop   = tail_1hop && w == 1;
                     for (int si = 0; si < 3; ++si) {
                         const int step        = ring4 ? (si == 0 ? 2 : (si == 1 ? 1 : 3)) : (si + 1);
                         const int peer        = (cfg_.rank + step) % static_cast<int>(kGpuDirectRingWorldSize);
                         const int remote_pidx = ring_peer_index(peer, cfg_.rank);
                         size_t rx_off = 0u, f0_off = 0u, f1_off = 0u;
+                        // The hop is the peers' final data, so it raises the flags they wait on.
+                        const RingPeerRxFlag* flags = hop ? slot.peer_wave_rx_flag[remote_pidx][w]
+                                                          : slot.peer_wave_rx_flag_r1[remote_pidx][w];
                         if (!direct_slab_offset(slot.rx_buf[remote_pidx], rx_off) ||
-                            !direct_slab_offset(&slot.peer_wave_rx_flag_r1[remote_pidx][w][0].seq, f0_off) ||
-                            !direct_slab_offset(&slot.peer_wave_rx_flag_r1[remote_pidx][w][1].seq, f1_off)) {
+                            !direct_slab_offset(&flags[0].seq, f0_off) ||
+                            !direct_slab_offset(&flags[1].seq, f1_off)) {
                             slot_posting_complete_[slot_idx] = true;
                             return kRingStatusTransportFailed;
                         }
-                        const size_t local_off  = tx_base_off + tx_wave_off_bytes[w] + static_cast<size_t>(peer) * w_subq_f32_bytes[w];
+                        const size_t local_off  = tx_base_off + tx_wave_off_bytes[w] +
+                                                  (hop ? 0u : static_cast<size_t>(peer) * w_subq_f32_bytes[w]);
                         const size_t remote_off = rx_off + r1_rx_base + r1_wave_off_bytes[w];
                         if (!post_direct_peer_split(
                                 slot_idx, peer, local_off, remote_off,
-                                w_subq_f32_bytes[w], f0_off, f1_off, seq, r1_dual[w], r1_inl[w],
+                                hop ? tail_bytes : w_subq_f32_bytes[w], f0_off, f1_off, seq,
+                                hop ? tail_dual : r1_dual[w], hop ? tail_inl : r1_inl[w],
                                 /*count_round=*/(w == 0 && si == 0))) {
                             slot_posting_complete_[slot_idx] = true;
                             return kRingStatusTransportFailed;
                         }
                     }
-                    wstate[w] = R1_POSTED;
+                    wstate[w] = hop ? R2_POSTED : R1_POSTED;
+                    if (hop) {
+                        ++waves_r2_done;
+                        wormhole_waves_dispatched_.fetch_add(1u, std::memory_order_relaxed);
+                    }
                     progress = true;
                 }
 
@@ -3917,7 +3936,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
 
     // Non-Direct-MR fallback: per-wave exchange_round (R1 FP32 RS -> NEON sum -> R2 BF16 AG)
     const size_t chunk_cap = transport_->max_msg_bytes();
-    if (chunk_cap == 0u || w_subq_f32_bytes[0] > chunk_cap || w_subq_f32_bytes[1] > chunk_cap) {
+    if (chunk_cap == 0u || w_subq_f32_bytes[0] > chunk_cap ||
+        ring_wormhole_2wave_w1_f32_rx_bytes(M, w0_cols) > chunk_cap) {
         return kRingStatusTransportFailed;
     }
     const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
@@ -3934,21 +3954,28 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
             ring_cpu_pause();
         }
 
+        const bool   hop      = tail_1hop && w == 1;
+        const size_t r1_bytes = hop ? tail_bytes : w_subq_f32_bytes[w];
         RingPeerTransfer r1_xfers[kGpuDirectRingPeers]{};
         for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) {
             const int peer = ring_peer_rank(cfg_.rank, k);
             r1_xfers[k].peer_rank   = peer;
-            r1_xfers[k].tx_ptr      = slot.tx_buf + tx_wave_off_bytes[w] + static_cast<size_t>(peer) * w_subq_f32_bytes[w];
-            r1_xfers[k].tx_bytes    = w_subq_f32_bytes[w];
+            r1_xfers[k].tx_ptr      = slot.tx_buf + tx_wave_off_bytes[w] +
+                                      (hop ? 0u : static_cast<size_t>(peer) * w_subq_f32_bytes[w]);
+            r1_xfers[k].tx_bytes    = r1_bytes;
             r1_xfers[k].rx_ptr      = slot.rx_buf[k] + r1_rx_base + r1_wave_off_bytes[w];
-            r1_xfers[k].rx_bytes    = w_subq_f32_bytes[w];
-            r1_xfers[k].wire_bytes  = w_subq_f32_bytes[w];
+            r1_xfers[k].rx_bytes    = r1_bytes;
+            r1_xfers[k].wire_bytes  = r1_bytes;
             r1_xfers[k].seq         = static_cast<uint32_t>(seq * 64ull + static_cast<uint64_t>(w * 2));
-            r1_xfers[k].dual_rail   = r1_dual[w];
-            r1_xfers[k].inline_hint = r1_inl[w];
+            r1_xfers[k].dual_rail   = hop ? tail_dual : r1_dual[w];
+            r1_xfers[k].inline_hint = hop ? tail_inl : r1_inl[w];
         }
         if (!transport_->exchange_round(r1_xfers, kGpuDirectRingPeers)) {
             return kRingStatusTransportFailed;
+        }
+        if (hop) {
+            wormhole_waves_dispatched_.fetch_add(1u, std::memory_order_relaxed);
+            continue; // the consumer sums the tail
         }
 
         const float* r_ptrs[4]{nullptr, nullptr, nullptr, nullptr};

@@ -1,5 +1,6 @@
 #pragma once
 #include "ds41_config.h"
+#include "ds41_conc_unify.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_predraft_compact.hpp"
 #include <algorithm>
@@ -3639,16 +3640,10 @@ inline float batch_confidence_threshold(int active_slots, const char* spec) noex
 //   an exact causal stopping time (KL = 0.0) at all temperatures T >= 0!
 // ============================================================================
 struct GlobalScoredPrefixBudget {
-    static constexpr int kVerifyRows = 96;
+    static constexpr int kVerifyRows = kMaxVerifyRows;
 
     static int c64_k0_min_slots() noexcept {
-        const char* value = std::getenv("DS41_C64_K0_MIN_SLOTS");
-        if (!value || !*value) return 48;
-        char* end = nullptr;
-        const long n = std::strtol(value, &end, 10);
-        // 0 disables the crossover. Keep the existing C1..C16 policy.
-        return *end == '\0' && (n == 0 || (n > 16 && n <= kMaxSlots + 1))
-            ? static_cast<int>(n) : 48;
+        return conc_unify::env_c64_k0_min_slots();
     }
 
     static constexpr bool target_only(int slots, int threshold) noexcept {
@@ -3746,10 +3741,10 @@ struct GlobalScoredPrefixBudget {
     }
 
     // Pass 17I / 20C: Canonical CUDA-Graph bucket snapping for multi-user B >= 2 (`DS41_B18_SNAP_CANONICAL_M=1` default).
-    // Matches `ds41::runtime::kCanonicalDecodeBuckets` (M <= 96, 11 buckets covering M = 9..64, incl. M=36!).
-    static constexpr int kCanonicalSnapMaxM = 96;
-    static constexpr std::array<int, 21> kCanonicalSnapBuckets = {
-        1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96
+    // Matches `ds41::runtime::kCanonicalDecodeBuckets` (M <= 192, 11 buckets covering M = 9..64, incl. M=36!).
+    static constexpr int kCanonicalSnapMaxM = kVerifyRows;
+    static constexpr std::array<int, 24> kCanonicalSnapBuckets = {
+        1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128, 160, 192
     };
 
     static constexpr bool is_canonical_snap_bucket(int m) noexcept {
@@ -4212,7 +4207,7 @@ struct GlobalScoredPrefixBudget {
         // Pass 17I: Strictly-Causal Canonical Bucket Snapping (`KL=0, TVD=0`, 0 lookahead bias!).
         //   1. Compute F_0-measurable total available row capacity `avail_all` (depends ONLY on
         //      pre-draft `sv[b].size()` and `depth_cap`, NEVER on any draft token or `surv[b][d]`).
-        //   2. When `snap_canonical_m && admitted_roots >= 2 && !round_robin && eff_cap <= 96`,
+        //   2. When `snap_canonical_m && admitted_roots >= 2 && !round_robin && eff_cap <= kCanonicalSnapMaxM`,
         //      cap `budget` BEFORE Phase 1 to `max_canon = floor_canonical_snap_bucket(eff_cap)`
         //      (provided `max_canon >= admitted_roots`, so we NEVER drop a root row!).
         //   3. After Phase 1 finishes at `rows = M_raw <= max_canon`: if `rows > 8` and non-canonical,

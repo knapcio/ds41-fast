@@ -261,4 +261,46 @@ inline void assemble_image_span(
     put(out_row++, img_end.data());
 }
 
+// Raw FP32-accumulating matmul without BF16 output rounding (used to model row-parallel
+// TP4 partial GEMMs before canonical ((r0 + r1) + (r2 + r3)) FP32 AllReduce).
+inline void linear_f32_accum(
+    const std::vector<float>& x, // [M, K]
+    const std::vector<float>& w, // [N, K]
+    std::vector<float>& out_f32, // [M, N]
+    uint32_t M, uint32_t N, uint32_t K
+) {
+    out_f32.resize(static_cast<size_t>(M) * N);
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* xm = x.data() + static_cast<size_t>(m) * K;
+        float* ym = out_f32.data() + static_cast<size_t>(m) * N;
+        for (uint32_t n = 0u; n < N; ++n) {
+            const float* wn = w.data() + static_cast<size_t>(n) * K;
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) acc += xm[k] * wn[k];
+            ym[n] = acc;
+        }
+    }
+}
+
+// Canonical 4-rank pairwise FP32 AllReduce matching ClusterMesh::hypercube_allreduce_f32:
+// ((r0 + r1) + (r2 + r3)) in FP32, then exact RNE BF16 round + optional bias.
+inline void canonical_tp4_reduce_bf16(
+    const std::vector<float> partials[4],
+    const std::vector<float>* bias,
+    std::vector<float>& out,
+    uint32_t rows, uint32_t cols
+) {
+    out.resize(static_cast<size_t>(rows) * cols);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const size_t idx = static_cast<size_t>(r) * cols + c;
+            const float s01 = partials[0][idx] + partials[1][idx];
+            const float s23 = partials[2][idx] + partials[3][idx];
+            float v = r_bf16(s01 + s23);
+            if (bias) v = r_bf16(v + (*bias)[c]);
+            out[idx] = v;
+        }
+    }
+}
+
 } // namespace ds41::vision::cpu_ref

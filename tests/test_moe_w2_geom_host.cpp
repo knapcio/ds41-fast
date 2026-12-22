@@ -100,7 +100,7 @@ static void test_scratch_rules() {
         for (int k : {512, 576, 1152, 2304}) CHECK(w2::ticket_words(k, max_m, cap, H) == legacy);
 
         const size_t full = max_m * kTopK;
-        const size_t capped = std::max<size_t>(std::min<size_t>(max_m, 128) * kTopK, slots * kv_layout::kMaxSpecK * 4u);
+        const size_t capped = std::max<size_t>(std::min<size_t>(max_m, kMaxVerifyRows) * kTopK, slots * kv_layout::kMaxSpecK * 4u);
         CHECK(w2::pair_out_rows(576, max_m, slots, H) == capped);
         CHECK(w2::pair_out_rows(768, max_m, slots, H) == capped);
         CHECK(w2::pair_out_rows(1152, max_m, slots, H) == full && w2::pair_out_rows(2304, max_m, slots, H) == full);

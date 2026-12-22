@@ -4,9 +4,9 @@
 // Verifies ALL Pass 20C C16 M=17..64 Cliff Optimization & Step-Model Recalibration
 // invariants under -Wall -Wextra -Werror:
 //   1. Fused Ring-mHC Epilogue decoupling:
-//        - kPdlMaxM == 16 (PDL strictly M <= 16), kFusedEpilogueMaxM == 96,
+//        - kPdlMaxM == 16 (PDL strictly M <= 16), kFusedEpilogueMaxM == 192,
 //          kFusedEpilogueMctaMaxM == 28 (GB10 silicon-verified cutoff).
-//        - DS41_FUSED_EPILOGUE_MAX_M env parser (default 96, clamped [0, 96]).
+//        - DS41_FUSED_EPILOGUE_MAX_M env parser (default 192, clamped [0, 192]).
 //        - PdlEpilogueScratch layout, 128B alignment, 31,872 B footprint (< 32 KiB L2),
 //          and safe indexing across all 96 rows.
 //   2. High-BW decode kernel cutoffs (`M <= 48` / silicon-verified):
@@ -16,7 +16,7 @@
 //          m_smem in {8, 16, 32, 48}, off M>=49)
 //        - LPT-1K auto cutoff (`kLptAutoMaxM == 32`, GB10 silicon-verified optimal vs M=36/40)
 //   3. Pass 17I Canonical Bucket Snapping at C16 (`M=36` bucket + 0 dummy rows):
-//        - Exact 21-bucket parity between kCanonicalDecodeBuckets and kCanonicalSnapBuckets.
+//        - Exact 24-bucket parity between kCanonicalDecodeBuckets and kCanonicalSnapBuckets.
 //        - M=33..36 snaps cleanly to M=36 (eliminates forced +7-row jump to M=40!).
 //        - 2,000-trial randomized C16 fuzz proving ZERO dummy rows and strict causality (KL=0).
 //   4. Recalibrated C1StepTimeModel (`T(M) = 19.5 + 2.6*M`, env-overridable):
@@ -87,11 +87,12 @@ void test_fused_epilogue_decoupling_and_scratch() {
     using namespace ds41::pdl_epilogue;
 
     static_assert(kPdlMaxM == 16, "PDL must stay strictly compiled IN only for M <= 16");
-    static_assert(kFusedEpilogueMaxM == 96, "Fused epilogue must support M <= 96");
+    static_assert(kFusedEpilogueMaxM == ds41::kMaxVerifyRows, "Fused epilogue must cover every decode batch");
     static_assert(kFusedEpilogueMctaMaxM == 28, "GB10 silicon-verified mcta<5> cutoff");
     static_assert(alignof(PdlEpilogueScratch) == 128u, "PdlEpilogueScratch must be 128B aligned");
 
-    // Verify PdlEpilogueScratch fits cleanly in L2 (~31.1 KiB) and covers all 96 rows
+    // PdlEpilogueScratch keeps its size (~31.1 KiB, fits in L2): only the multi-CTA kernels index it
+    static_assert(kPdlEpilogueScratchRows == 96 && kFusedEpilogueMctaMaxM <= kPdlEpilogueScratchRows);
     constexpr size_t expected_min_bytes =
         sizeof(double) * 96u * 20u * 2u + (sizeof(float) + 2u * sizeof(uint32_t)) * 96u;
     static_assert(expected_min_bytes == 31872u, "Expected 31,872 B payload");
@@ -100,7 +101,7 @@ void test_fused_epilogue_decoupling_and_scratch() {
 
     PdlEpilogueScratch scr{};
     std::memset(&scr, 0, sizeof(scr));
-    for (int m = 0; m < kFusedEpilogueMaxM; ++m) {
+    for (int m = 0; m < kPdlEpilogueScratchRows; ++m) {
         scr.sq_h4[m][kHiddenWarps5120 - 1] = static_cast<double>(m);
         scr.sq_x[m][kHiddenWarps5120 - 1]  = static_cast<double>(m + 1);
         scr.inv_rms[m] = static_cast<float>(m);
@@ -116,29 +117,31 @@ void test_fused_epilogue_decoupling_and_scratch() {
     REQUIRE( pdl_enabled_for_m(16));
     REQUIRE(!pdl_enabled_for_m(17));
     REQUIRE(!pdl_enabled_for_m(40));
-    REQUIRE(!pdl_enabled_for_m(96));
+    for (int m : {96, 128, 160, 192}) REQUIRE(!pdl_enabled_for_m(m));
 
     // Env parser checks
-    REQUIRE(parse_fused_epilogue_max_m(nullptr) == 96);
-    REQUIRE(parse_fused_epilogue_max_m("")      == 96);
+    REQUIRE(parse_fused_epilogue_max_m(nullptr) == 192);
+    REQUIRE(parse_fused_epilogue_max_m("")      == 192);
     REQUIRE(parse_fused_epilogue_max_m("0")     == 0);
     REQUIRE(parse_fused_epilogue_max_m("16")    == 16);
     REQUIRE(parse_fused_epilogue_max_m("48")    == 48);
-    REQUIRE(parse_fused_epilogue_max_m("96")    == 96);
-    REQUIRE(parse_fused_epilogue_max_m("256")   == 96); // clamped to kFusedEpilogueMaxM
+    REQUIRE(parse_fused_epilogue_max_m("96")    == 96); // the ceiling before M=192
+    REQUIRE(parse_fused_epilogue_max_m("192")   == 192);
+    REQUIRE(parse_fused_epilogue_max_m("256")   == 192); // clamped to kFusedEpilogueMaxM
     REQUIRE(parse_fused_epilogue_max_m("-5")    == 0);  // clamped to 0
-    REQUIRE(parse_fused_epilogue_max_m("bogus") == 96); // fail-safe default
+    REQUIRE(parse_fused_epilogue_max_m("bogus") == 192); // fail-safe default
 
-    // Runtime gate across M = 0..100
-    for (int m = 0; m <= 100; ++m) {
-        const bool want_fused = (m >= 1 && m <= 96);
-        REQUIRE(fused_epilogue_enabled_for_m(m, 96) == want_fused);
+    // Runtime gate across M = 0..200
+    for (int m = 0; m <= 200; ++m) {
+        const bool want_fused = (m >= 1 && m <= 192);
+        REQUIRE(fused_epilogue_enabled_for_m(m, 192) == want_fused);
+        REQUIRE(fused_epilogue_enabled_for_m(m, 96) == (m >= 1 && m <= 96));
         REQUIRE(fused_epilogue_enabled_for_m(m, 0)  == false);
         REQUIRE(fused_epilogue_enabled_for_m(m, 40) == (m >= 1 && m <= 40));
-        REQUIRE(fused_epilogue_enabled_for_m(m, 200) == want_fused);
+        REQUIRE(fused_epilogue_enabled_for_m(m, 256) == want_fused);
     }
 
-    std::printf("[PASS] test_fused_epilogue_decoupling_and_scratch (kPdlMaxM=16, kFusedEpilogueMaxM=96, scratch=%zu B)\n",
+    std::printf("[PASS] test_fused_epilogue_decoupling_and_scratch (kPdlMaxM=16, kFusedEpilogueMaxM=192, scratch=%zu B)\n",
                 sizeof(PdlEpilogueScratch));
 }
 
@@ -199,7 +202,7 @@ void test_p17i_c16_bucket_audit() {
     using namespace ds41;
     using namespace ds41::runtime;
 
-    static_assert(kCanonicalDecodeBuckets.size() == 21u, "21 canonical buckets incl. M=36");
+    static_assert(kCanonicalDecodeBuckets.size() == 24u, "24 canonical buckets incl. M=36");
     static_assert(kCanonicalDecodeBuckets.size() == GlobalScoredPrefixBudget::kCanonicalSnapBuckets.size(),
                   "DecodeGraph and B18 bucket tables must match");
     for (size_t i = 0; i < kCanonicalDecodeBuckets.size(); ++i) {

@@ -825,15 +825,11 @@ inline bool reset_slot_verified_lockstep_locked(ds41_engine_t* engine, int32_t s
     return all_ok;
 }
 
-// Chunk-class thresholds for the gate, the planner and the provenance, with the debug override
-// DS41_PREFIX_CLASS_MIN_M. Read on rank 0; workers execute its decisions.
+// Chunk-class thresholds for the gate, the planner and the provenance, with DS41_PREFIX_CLASS_MIN_M
+// (default 1025) applied. Read on rank 0; workers execute its decisions.
 inline ds41::prefix_resume::DispatchThresholds prefix_dispatch_thresholds(const ds41_engine_t* engine) noexcept {
-    ds41::prefix_resume::DispatchThresholds th = engine->tp4_runtime.prefix_resume_dispatch_thresholds();
-    if (const int32_t m = ds41::prefix_resume::class_min_override_from_env(); m > 0) {
-        th.kernel_min_m = m;
-        th.pp_min_m = std::min(th.pp_min_m, th.kernel_min_m); // a value below 3,584 must take effect too
-    }
-    return th;
+    return ds41::prefix_resume::with_class_min(engine->tp4_runtime.prefix_resume_dispatch_thresholds(),
+                                               ds41::prefix_resume::class_min_override_from_env());
 }
 
 // DS41_PREFIX_DIGEST=1 (debug, default off): print hashes of the slot state at every prompt end, on
@@ -1288,16 +1284,20 @@ inline bool adopt_parked_slot_lockstep_locked(
 
 // DS41_PREFIX_RESUME: rank-local part of a resume, identical on every rank (rank 0 via
 // resume_child_from_parked_lockstep_locked, workers via CMD_ADOPT_PARKED with
-// ds41::prefix_resume::kAdoptFlagResume). The donor stays parked and untouched: the empty child
-// slot gets reference-counted read-only copies of the donor's page-table entries for
-// [0, keep_len), its own zeroed rings/carries, and the donor's Engram token history [0, replay_start).
+// ds41::prefix_resume::kAdoptFlagResume). The donor (parked, or running with
+// DS41_PREFIX_INFLIGHT_SHARE) stays as it is: the empty child slot gets reference-counted
+// read-only copies of the donor's page-table entries for [0, keep_len), its own zeroed
+// rings/carries, and the donor's Engram token history [0, replay_start).
 // On failure the caller resets the child (which drops the page references).
+// DS41_L20_CKPT (kAdoptFlagL20): l20_prompt_len > 0 is the length of the new prompt, and replay_start ==
+// keep_len is the boundary. The child then takes the donor's Layer-20 checkpoint instead of a write redirect.
 inline bool apply_prefix_resume_locked(
     ds41_engine_t* engine,
     int32_t child_slot,
     int32_t donor_slot,
     int32_t replay_start,
-    int32_t keep_len
+    int32_t keep_len,
+    int32_t l20_prompt_len = 0
 ) {
     if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return false;
     const size_t n_slots = engine->slot_checkpoints.size();
@@ -1307,14 +1307,25 @@ inline bool apply_prefix_resume_locked(
     }
     if (engine->tp4_runtime.slot_state_faulted(donor_slot)) return false; // votes "no" (quarantine)
     const auto& dhist = engine->slot_history[static_cast<size_t>(donor_slot)];
-    if (replay_start <= 0 || keep_len <= replay_start || dhist.size() < static_cast<size_t>(keep_len)) return false;
+    if (replay_start <= 0 || (l20_prompt_len > 0 ? keep_len != replay_start : keep_len <= replay_start) ||
+        dhist.size() < static_cast<size_t>(keep_len)) {
+        return false;
+    }
     if (!engine->tp4_runtime.kv_pool().share_prefix_pages(child_slot, donor_slot, keep_len)) {
         std::fprintf(stderr, "[ds41_engine] rank=%u share_prefix_pages(child=%d, donor=%d, w=%d) failed\n",
                      engine->cfg.rank, child_slot, donor_slot, keep_len);
         return false;
     }
+    // share_prefix_pages synchronized the stream: a running donor's chunk has reported by now.
+    if (engine->tp4_runtime.slot_state_faulted(donor_slot)) return false;
     std::string rerr;
-    if (!engine->tp4_runtime.arm_prefix_resume(child_slot, replay_start, keep_len, &rerr)) {
+    if (l20_prompt_len > 0) {
+        if (!engine->tp4_runtime.prepare_l20_resume(child_slot, donor_slot, keep_len, l20_prompt_len, &rerr)) {
+            std::fprintf(stderr, "[ds41_engine] rank=%u prepare_l20_resume(slot=%d, donor=%d, c=%d, P=%d) failed: %s\n",
+                         engine->cfg.rank, child_slot, donor_slot, keep_len, l20_prompt_len, rerr.c_str());
+            return false;
+        }
+    } else if (!engine->tp4_runtime.arm_prefix_resume(child_slot, replay_start, keep_len, &rerr)) {
         std::fprintf(stderr, "[ds41_engine] rank=%u arm_prefix_resume(slot=%d, s=%d, w=%d) failed: %s\n",
                      engine->cfg.rank, child_slot, replay_start, keep_len, rerr.c_str());
         return false;
@@ -1335,22 +1346,25 @@ inline bool apply_prefix_resume_locked(
 // (ds41::prefix_resume::run_resume_admission): apply + vote; on a "no" vote every rank resets the
 // child locally and a second vote acknowledges the rollback. Returns false (fatal on every rank)
 // if a vote transport failed or any rank could not reset; *committed tells whether it resumed.
+// With l20_prompt_len > 0 the ranks that agreed then run layers 20..39 below the boundary together; a
+// failure there is fatal like that of any forward.
 inline bool prefix_resume_apply_and_vote_locked(
     ds41_engine_t* engine,
     int32_t child_slot,
     int32_t donor_slot,
     int32_t replay_start,
     int32_t keep_len,
-    bool* committed
+    bool* committed,
+    int32_t l20_prompt_len = 0
 ) {
     if (committed) *committed = false;
     if (!admission_preflush_all_ranks_locked(engine, "prefix_resume")) return false;
-    bool local_ok = false;
+    bool local_ok = false, resumed = false;
     const bool ok = ds41::kv_vmm::run_vmm_guarded_admission(
         engine->kv_vmm_enabled,
         [&]() noexcept { return kv_vmm_is_faulted(engine); },
         [&]() {
-            local_ok = apply_prefix_resume_locked(engine, child_slot, donor_slot, replay_start, keep_len);
+            local_ok = apply_prefix_resume_locked(engine, child_slot, donor_slot, replay_start, keep_len, l20_prompt_len);
             return local_ok;
         },
         [&](bool mine, bool* all_ok) {
@@ -1361,23 +1375,40 @@ inline bool prefix_resume_apply_and_vote_locked(
         [&]() {
             std::fprintf(stderr, "[ds41_engine] rank=%u prefix_resume vote failed (local_ok=%d): rolling back child %d\n",
                          engine->cfg.rank, local_ok ? 1 : 0, child_slot);
+            // On every rank, also on those that voted yes: the stores must stay equal.
+            if (l20_prompt_len > 0) engine->tp4_runtime.rollback_l20_resume();
             return reset_slot_local_fenced_locked(engine, child_slot);
         },
         [&]() noexcept {
             latch_kv_vmm_fatal_locked(engine, "prefix_resume admission FATAL");
             abort_cluster_fatal_locked(engine);
         },
-        committed);
+        &resumed);
     if (!ok) {
         std::fprintf(stderr, "[ds41_engine] rank=%u prefix_resume admission FATAL (vote transport or rollback failed)\n",
                      engine->cfg.rank);
         abort_cluster_fatal_locked(engine);
+        return false;
     }
-    return ok;
+    if (resumed && l20_prompt_len > 0) {
+        std::string rerr;
+        bool ran = false; // an exception on one rank must not leave the others waiting in a collective
+        try { ran = engine->tp4_runtime.run_l20_resume(child_slot, &rerr); } catch (...) {}
+        if (!ran) {
+            std::fprintf(stderr, "[ds41_engine] rank=%u run_l20_resume(slot=%d, c=%d, P=%d) FATAL: %s\n",
+                         engine->cfg.rank, child_slot, keep_len, l20_prompt_len, rerr.c_str());
+            abort_cluster_fatal_locked(engine);
+            return false;
+        }
+        if (engine->cluster.is_active() && engine->cfg.rank == 0) engine->cluster.note_collective_sync();
+    }
+    if (committed) *committed = resumed;
+    return true;
 }
 
-// Rank 0: broadcast + local resume of the freshly allocated `child_slot` from parked `donor_slot`.
-// The donor is NOT consumed (stays parked, keeps its checkpoints, LRU tick unchanged).
+// Rank 0: broadcast + local resume of the freshly allocated `child_slot` from `donor_slot`, a parked
+// slot or (DS41_PREFIX_INFLIGHT_SHARE) the slot of a running request.
+// The donor is NOT consumed (stays parked or running, keeps its checkpoints, LRU tick unchanged).
 // Returns false only on a fatal (transport) error; *committed tells whether the child resumed.
 // On a recoverable failure every rank has already reset the child.
 inline bool resume_child_from_parked_lockstep_locked(
@@ -1389,16 +1420,18 @@ inline bool resume_child_from_parked_lockstep_locked(
 ) {
     if (committed) *committed = false;
     if (!plan.found) return true;
+    const bool l20 = plan.level == ds41::prefix_resume::kLevelL20;
     if (engine->cluster.is_active() && engine->cfg.rank == 0) {
         if (!engine->cluster.broadcast_adopt_parked(
-                child_slot, static_cast<int32_t>(ds41::prefix_resume::kAdoptFlagResume),
-                plan.replay_start, plan.keep_len, donor_slot)) {
+                child_slot, static_cast<int32_t>(l20 ? ds41::prefix_resume::kAdoptFlagL20 : ds41::prefix_resume::kAdoptFlagResume),
+                plan.replay_start, l20 ? plan.prompt_len : plan.keep_len, donor_slot)) {
             abort_cluster_fatal_locked(engine);
             return false;
         }
     }
     bool ok = false;
-    if (!prefix_resume_apply_and_vote_locked(engine, child_slot, donor_slot, plan.replay_start, plan.keep_len, &ok)) {
+    if (!prefix_resume_apply_and_vote_locked(engine, child_slot, donor_slot, plan.replay_start, plan.keep_len, &ok,
+                                             l20 ? plan.prompt_len : 0)) {
         return false;
     }
     if (!ok) return true;
@@ -1412,11 +1445,14 @@ inline bool resume_child_from_parked_lockstep_locked(
     //           rows writing [w, s+C), so [0, s+C) is strict; level 2 keeps only the donor's
     //           strict prefix below s and freezes.
     //   relaxed: donor entries [0, w); the replay chunks extend it from there.
+    //   DS41_L20_CKPT leaves the state of a checkpoint at the boundary.
     if (static_cast<size_t>(child_slot) < engine->slot_resume_prov.size() &&
         static_cast<size_t>(donor_slot) < engine->slot_resume_prov.size()) {
         auto pv = engine->slot_resume_prov[static_cast<size_t>(donor_slot)];
         const int32_t C = engine->max_prefill_chunk;
-        if (plan.level == ds41::prefix_resume::kLevelStrict) {
+        if (l20) {
+            pv.adopt_checkpoint(plan.keep_len);
+        } else if (plan.level == ds41::prefix_resume::kLevelStrict) {
             pv.strict_end = plan.replay_start + C;
             pv.strict_chunk = C;
             pv.strict_frozen = false;
@@ -1428,6 +1464,256 @@ inline bool resume_child_from_parked_lockstep_locked(
         engine->slot_resume_prov[static_cast<size_t>(child_slot)] = pv;
     }
     if (committed) *committed = true;
+    return true;
+}
+
+// DS41_L20_CKPT (rank 0): the parked donor whose Layer-20 checkpoint leaves the least work, if that is less
+// than prefilling `other_rows` rows on what the parked slots offer otherwise. Text only.
+inline ds41::prefix_resume::Plan plan_l20_resume_locked(
+    const ds41_engine_t* engine, const int32_t* prompt, size_t prompt_len, uint64_t salt_id, int32_t other_rows, int32_t* donor_slot
+) {
+    namespace l20 = ds41::l20_ckpt;
+    ds41::prefix_resume::Plan best{};
+    // No other wide forward may run while a prefill chunk is suspended (DS41_PREFILL_SLICE).
+    if (!engine->l20_ckpt_enabled || engine->slice.active()) return best;
+    const auto th = prefix_dispatch_thresholds(engine);
+    uint64_t best_lru = 0u;
+    for (const auto& c : engine->parked_mgr.lcp_candidates_in_namespace(prompt, prompt_len, l20::kGranule,
+                                                                        engine->cache_namespace_id, salt_id)) {
+        const size_t s = static_cast<size_t>(c.slot_id);
+        if (c.slot_id < 0 || s >= engine->slot_resume_prov.size()) continue;
+        if (s < engine->slot_images.size() && !engine->slot_images[s].empty()) continue;
+        const int32_t lcp = std::min({c.lcp, c.kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(c.slot_id)});
+        const l20::Plan p = l20::plan(engine->tp4_runtime.l20_ckpt_meta(c.slot_id), lcp, static_cast<int32_t>(prompt_len),
+                                      engine->max_prefill_chunk, engine->slot_resume_prov[s], th);
+        if (!l20::beats(p, other_rows)) continue;
+        if (!best.found || p.boundary > best.keep_len || (p.boundary == best.keep_len && c.lru_tick > best_lru)) {
+            best = l20::as_resume_plan(p, lcp);
+            *donor_slot = c.slot_id;
+            best_lru = c.lru_tick;
+        }
+    }
+    return best;
+}
+
+// Prefix-cache outcome counters of one request, once its reuse is final: at admission, or for a
+// held request (DS41_PREFIX_INFLIGHT_SHARE) when it leaves the hold.
+inline void note_prefix_outcome_locked(ds41_engine_t* engine, const ActiveReq& r) noexcept {
+    auto& ps = engine->prefix_stats;
+    switch (r.prefix_kind) {
+        case DS41_PREFIX_KIND_EXACT:  ps.exact_hits++; break;
+        case DS41_PREFIX_KIND_CKPT:   ps.ckpt_hits++; break;
+        case DS41_PREFIX_KIND_RESUME: ps.resume_hits++; break;
+        default:                      ps.misses++; break;
+    }
+    const uint64_t reused = static_cast<uint64_t>(std::max(0, r.prefix_reused));
+    const uint64_t total = static_cast<uint64_t>(r.prompt.size());
+    ps.reused_tokens_total += reused;
+    ps.prefilled_tokens_total += (total > reused) ? (total - reused) : 0u;
+}
+
+// ============================================================================
+// DS41_PREFIX_INFLIGHT_SHARE: running requests as resume donors (rank 0; planner and safety
+// argument in include/ds41_prefix_resume.hpp). Workers only ever see CMD_ADOPT_PARKED + resume.
+// ============================================================================
+inline bool prefix_inflight_active(const ds41_engine_t* engine) noexcept {
+    return engine->prefix_inflight_share_enabled && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized() &&
+           engine->prefix_park_enabled && engine->prefix_resume_level > 0 && engine->batch_invariant_exact;
+}
+
+// Every running request as a donor candidate, oldest admission first.
+inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(const ds41_engine_t* engine) {
+    std::vector<ds41::prefix_resume::LiveDonor> out;
+    out.reserve(engine->reqs.size());
+    const auto& pool = engine->tp4_runtime.kv_pool();
+    for (const auto& [id, q] : engine->reqs) {
+        if (q.slot_id < 0 || static_cast<size_t>(q.slot_id) >= engine->slot_resume_prov.size()) continue;
+        ds41::prefix_resume::LiveDonor d{};
+        d.slot_id = q.slot_id;
+        d.request_id = id;
+        d.serial = q.admit_serial;
+        d.namespace_id = q.cache_ns_id;
+        d.salt_id = q.cache_salt_id;
+        d.tokens = q.prompt.data();
+        d.prompt_len = static_cast<int32_t>(q.prompt.size());
+        d.prefill_done = q.prefill_done;
+        // A suspended chunk (DS41_PREFILL_SLICE) is already cut and has cleared resume_first_chunk.
+        // A chunk with forced prefill kernels (DS41_PREFIX_MICRO_CONT) is never sliced.
+        const bool suspended = engine->slice.active() && engine->slice.request_id == id;
+        d.first_chunk = suspended ? engine->slice.rows() : q.resume_first_chunk;
+        d.first_forced = !suspended && q.resume_force_class;
+        d.seq_len = pool.slot_seq_len(q.slot_id);
+        d.redirect_armed = pool.resume_redirect_armed(q.slot_id);
+        d.cancelled = q.cancelled;
+        d.faulted = q.faulted() || engine->tp4_runtime.slot_state_faulted(q.slot_id);
+        d.waiting = q.inflight_hold.active();
+        d.no_reuse = q.vision_no_park || q.resume_no_park || q.live_donor_refused;
+        d.prov = engine->slot_resume_prov[static_cast<size_t>(q.slot_id)];
+        out.push_back(d);
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.serial < b.serial; });
+    return out;
+}
+
+// The donor slot's own token history must repeat the prompt over everything the plan keeps.
+inline bool donor_history_matches_locked(
+    const ds41_engine_t* engine, int32_t donor_slot, const int32_t* prompt, int32_t keep_len
+) noexcept {
+    if (donor_slot < 0 || static_cast<size_t>(donor_slot) >= engine->slot_history.size() || !prompt || keep_len <= 0) {
+        return false;
+    }
+    const auto& h = engine->slot_history[static_cast<size_t>(donor_slot)];
+    return h.size() >= static_cast<size_t>(keep_len) && std::equal(prompt, prompt + keep_len, h.begin());
+}
+
+// Plan a held request again: against the running requests and, since its leader may have parked
+// (finished, or cancelled with DS41_PREFIX_CANCEL_PARK), the parked slots.
+inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_engine_t* engine, const ActiveReq& r) {
+    namespace pr = ds41::prefix_resume;
+    std::vector<pr::LiveDonor> donors = live_prefix_donors_locked(engine);
+    auto parked = engine->parked_mgr.lcp_candidates_in_namespace(
+        r.prompt.data(), r.prompt.size(), pr::kMinInflightShareTokens, r.cache_ns_id, r.cache_salt_id);
+    std::sort(parked.begin(), parked.end(), [](const auto& a, const auto& b) {
+        return a.lru_tick != b.lru_tick ? a.lru_tick > b.lru_tick : a.slot_id < b.slot_id;
+    });
+    for (const auto& c : parked) {
+        const auto* ps = engine->parked_mgr.parked(c.slot_id);
+        if (!ps || c.slot_id < 0 || static_cast<size_t>(c.slot_id) >= engine->slot_resume_prov.size()) continue;
+        pr::LiveDonor d{};
+        d.slot_id = c.slot_id;
+        d.namespace_id = r.cache_ns_id;
+        d.salt_id = r.cache_salt_id;
+        d.tokens = ps->tokens.data();
+        d.prompt_len = d.prefill_done =
+            std::min<int32_t>(c.kv_tokens, static_cast<int32_t>(std::min<size_t>(ps->tokens.size(), INT32_MAX)));
+        d.seq_len = engine->tp4_runtime.kv_pool().slot_seq_len(c.slot_id);
+        d.redirect_armed = engine->tp4_runtime.kv_pool().resume_redirect_armed(c.slot_id);
+        d.prov = engine->slot_resume_prov[static_cast<size_t>(c.slot_id)];
+        donors.push_back(d);
+    }
+    pr::InflightRequest rq{};
+    rq.prompt = r.prompt.data();
+    rq.prompt_len = static_cast<int32_t>(r.prompt.size());
+    rq.namespace_id = r.cache_ns_id;
+    rq.salt_id = r.cache_salt_id;
+    rq.level = engine->prefix_resume_level;
+    rq.chunk = engine->max_prefill_chunk;
+    rq.disp = prefix_dispatch_thresholds(engine);
+    const bool vis_class_matters = engine->vision_enabled && engine->tp4_runtime.vision_chunk_changes_dispatch();
+    pr::InflightChoice c = pr::choose_live_donor(rq, donors, [&](const pr::LiveDonor& d, int32_t common) {
+        static const ds41::prefix_image::Marks kNoImages;
+        const auto& marks = static_cast<size_t>(d.slot_id) < engine->slot_images.size()
+            ? engine->slot_images[static_cast<size_t>(d.slot_id)] : kNoImages;
+        return ds41::prefix_image::reuse_cap(marks, r.images, common, pr::long_lane_chunk(engine->max_prefill_chunk),
+                                             vis_class_matters).cap;
+    });
+    if (c.action == pr::InflightAction::kAttach &&
+        !donor_history_matches_locked(engine, c.slot_id, r.prompt.data(), c.plan.keep_len)) {
+        c = pr::InflightChoice{};
+    }
+    return c;
+}
+
+inline void hold_for_leader_locked(ActiveReq& r, uint64_t id, const ds41::prefix_resume::InflightChoice& c) {
+    if (!r.inflight_hold.active()) r.inflight_hold_t0 = std::chrono::steady_clock::now();
+    const bool new_leader = r.inflight_hold.leader_serial != c.serial;
+    r.inflight_hold = {c.request_id, c.serial, c.donor_done, c.plan.keep_len};
+    if (new_leader) {
+        std::fprintf(stderr,
+            "[ds41_engine] prefix_inflight hold req=%llu slot=%d leader=%llu donor=%d P=%zu lcp=%d keep=%d "
+            "replay_from=%d leader_done=%d\n",
+            static_cast<unsigned long long>(id), r.slot_id, static_cast<unsigned long long>(c.request_id), c.slot_id,
+            r.prompt.size(), c.plan.lcp, c.plan.keep_len, c.plan.replay_start, c.donor_done);
+    }
+}
+
+// Rank 0, between two commands of a step: every held request whose leader completed a chunk or left
+// either attaches, waits on, or joins the prefill queue. Returns false only on a fatal error.
+inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vector<uint64_t>& req_ids) {
+    namespace pr = ds41::prefix_resume;
+    if (!engine->prefix_inflight_share_enabled) return true; // nothing is ever held
+    std::vector<std::pair<uint64_t, uint64_t>> held;         // admission order: (serial, request id)
+    for (uint64_t id : req_ids) {
+        const auto it = engine->reqs.find(id);
+        if (it != engine->reqs.end() && it->second.inflight_hold.active() && !it->second.cancelled &&
+            !it->second.faulted()) {
+            held.emplace_back(it->second.admit_serial, id);
+        }
+    }
+    std::sort(held.begin(), held.end());
+    for (const auto& serial_id : held) {
+        const uint64_t id = serial_id.second;
+        ActiveReq& r = engine->reqs.at(id);
+        const auto lead = engine->reqs.find(r.inflight_hold.leader_id);
+        const bool found = lead != engine->reqs.end();
+        const bool needs_plan = pr::hold_needs_plan(
+            r.inflight_hold, found, found ? lead->second.admit_serial : 0ULL,
+            found && (lead->second.cancelled || lead->second.faulted()),
+            found && engine->slice.active() && engine->slice.request_id == r.inflight_hold.leader_id,
+            found ? lead->second.prefill_done : 0);
+        auto held_ms = [&]() { return StepProfileStats::ms_since(r.inflight_hold_t0); };
+        const pr::HoldOutcome out = pr::resolve_hold(
+            needs_plan,
+            [&]() { return plan_held_request_locked(engine, r); },
+            [&](const pr::InflightChoice& c) { hold_for_leader_locked(r, id, c); },
+            [&](const pr::InflightChoice& c, bool* committed) {
+                if (!flush_pending_async_checkpoint_locked(engine)) return false;
+                // From the broadcast on, an exception must end in the terminal path: the ranks agree
+                // on the child's state and this request does not record it yet.
+                engine->step_committed_mutation = true;
+                if (!resume_child_from_parked_lockstep_locked(engine, r.slot_id, c.slot_id, c.plan, committed)) {
+                    if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "prefix_inflight attach fatal");
+                    return false;
+                }
+                if (!*committed) {
+                    // Every rank reset the child and released the slot. This request still owns it.
+                    engine->slot_in_use[static_cast<size_t>(r.slot_id)] = 1u;
+                    if (static_cast<size_t>(r.slot_id) < engine->slot_images.size()) {
+                        engine->slot_images[static_cast<size_t>(r.slot_id)] = r.images;
+                    }
+                    const auto donor = engine->reqs.find(c.request_id);
+                    if (c.serial != 0u && donor != engine->reqs.end() && donor->second.admit_serial == c.serial) {
+                        donor->second.live_donor_refused = true;
+                    }
+                    return true;
+                }
+                r.inflight_hold = pr::InflightHold{};
+                r.prefill_done = c.plan.replay_start;
+                r.next_pos = c.plan.replay_start;
+                r.resume_first_chunk = c.plan.first_chunk;
+                r.prompt_ckpt_len = 0;
+                r.prefix_kind = DS41_PREFIX_KIND_RESUME;
+                r.prefix_reused = c.plan.replay_start;
+                r.live_donor_serial = c.serial;
+                if (c.serial == 0u) { // a parked donor
+                    r.share_link = {c.slot_id, engine->parked_mgr.parked_serial(c.slot_id),
+                                    pr::shared_prefix_tokens(c.plan.keep_len)};
+                }
+                if (r.has_vision && !r.vis_positions.empty() &&
+                    static_cast<uint32_t>(r.prefill_done) > r.vis_positions.back()) {
+                    r.vis_embeds.reset();
+                    r.vis_positions.clear();
+                }
+                engine->metrics.prefix_cache_hits++;
+                engine->prefix_resume_hits++;
+                engine->prefix_resume_saved_tokens += static_cast<uint64_t>(c.plan.replay_start);
+                note_prefix_outcome_locked(engine, r);
+                std::fprintf(stderr,
+                    "[ds41_engine] prefix_resume req=%llu slot=%d donor=%d level=%d P=%d lcp=%d keep=%d "
+                    "replay_from=%d rows=%d first_chunk=%d live=%d held_ms=%.1f\n",
+                    static_cast<unsigned long long>(id), r.slot_id, c.slot_id, c.plan.level, c.plan.prompt_len,
+                    c.plan.lcp, c.plan.keep_len, c.plan.replay_start, c.plan.replay_rows(), c.plan.first_chunk,
+                    c.serial != 0u ? 1 : 0, held_ms());
+                return true;
+            },
+            [&]() {
+                r.inflight_hold = pr::InflightHold{};
+                note_prefix_outcome_locked(engine, r);
+                std::fprintf(stderr, "[ds41_engine] prefix_inflight release req=%llu slot=%d held_ms=%.1f: cold prefill\n",
+                             static_cast<unsigned long long>(id), r.slot_id, held_ms());
+            });
+        if (out == pr::HoldOutcome::kFatal) return false;
+    }
     return true;
 }
 
@@ -1480,6 +1766,7 @@ inline bool apply_prefix_share_locked(
         }
     }
     clear_slot_checkpoints_locked(engine, child_slot);
+    engine->tp4_runtime.l20_ckpt_inherit(child_slot, donor_slot, hit_len);
     return true;
 }
 

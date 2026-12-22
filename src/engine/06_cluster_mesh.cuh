@@ -134,7 +134,7 @@ public:
         lpt_wormhole_2wave_enabled_ =
             wormhole_roce_enabled_ &&
             (ds41::wormhole::wormhole_roce_default_on_from_str(std::getenv("DS41_LPT_WORMHOLE")) ||
-             ds41::wormhole::lpt_wormhole_asym_env());
+             ds41::wormhole::lpt_wormhole_asym_env() || ds41::wormhole::c1_rdma_stripe_env());
         // WH-10: Opt-in registered-buffer Direct-MR RoCE broadcast for Vision BF16 features
         // (default OFF for clean A/B; separates startup availability from runtime health).
         vision_roce_bcast_requested_ = ds41::vision_roce::env_vision_roce_bcast();
@@ -1197,7 +1197,13 @@ public:
                         this->next_l2_pf_ptr1_   = ptr1;
                         this->next_l2_pf_bytes1_ = bytes1;
                         this->next_l2_post_ns_   = 0u;
+                        this->next_l2_pf_third_  = {};
                     };
+                    if (ds41::l2pf_windows::w1_tail_enabled()) {
+                        hooks.set_next_l2_prefetch_third = [this](const ds41::early_work::PfSpan& span) {
+                            this->next_l2_pf_third_ = span;
+                        };
+                    }
                     if (ds41::l2pf_windows::mask() & ds41::l2pf_windows::kW1Post) {
                         if (this->ensure_l2_post_resources()) {
                             hooks.set_next_l2_post = [this](uint32_t budget_ns) { this->next_l2_post_ns_ = budget_ns; };
@@ -1981,7 +1987,7 @@ public:
     }
 
     // Pass 16J Target 2: Unified control broadcast over dedicated Rail-0 RDMA Control Channel
-    // (<= 4080 B, parallel IBV_SEND_INLINE for <= 256 B -> ~2 us) with strict-FIFO TCP fallback.
+    // (one control slot, parallel IBV_SEND_INLINE for <= 256 B -> ~2 us) with strict-FIFO TCP fallback.
     bool broadcast_ctrl_packet(
         const void* data,
         size_t len,
@@ -2828,7 +2834,70 @@ public:
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
     }
 
-    // WH-10: Opt-in registered-buffer Direct-MR RoCE broadcast for Vision BF16 features.
+    // DS41_VISION_TP: broadcast BF16 patches [L, 588] over TCP ctrl to launch lockstep 4-rank TP4 encode.
+    bool broadcast_vision_encode(
+        uint32_t n_vit_h,
+        uint32_t n_vit_w,
+        uint32_t encode_seq,
+        const void* h_patches_bf16,
+        uint32_t patch_bytes
+    ) {
+        if (!is_active() || rank_ != 0) return true;
+        if (!h_patches_bf16 || encode_seq == 0u || patch_bytes == 0u) return false;
+        if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
+        ds41::vision_tp::WireVisionEncodeHeader ehdr{};
+        ehdr.magic       = ds41::vision_tp::kVisionTpEncodeMagic;
+        ehdr.encode_seq  = encode_seq;
+        ehdr.n_vit_h     = n_vit_h;
+        ehdr.n_vit_w     = n_vit_w;
+        ehdr.patch_bytes = patch_bytes;
+        ehdr.flags       = ds41::vision_tp::kVisionEncodeFlagNone;
+        if (!ds41::vision_tp::validate_wire_vision_encode_header(ehdr)) return false;
+        StepCmdHeader hdr{kCtrlMagic, CMD_VISION_ENCODE, encode_seq, ehdr.flags, patch_bytes};
+        tx_cmd_buf_.resize(sizeof(hdr) + sizeof(ehdr) + static_cast<size_t>(patch_bytes));
+        uint8_t* p = tx_cmd_buf_.data();
+        std::memcpy(p, &hdr, sizeof(hdr));
+        p += sizeof(hdr);
+        std::memcpy(p, &ehdr, sizeof(ehdr));
+        p += sizeof(ehdr);
+        std::memcpy(p, h_patches_bf16, static_cast<size_t>(patch_bytes));
+        const auto tx_dl = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs);
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+    }
+
+    // DS41_VISION_TP + DS41_VISION_ROCE_BCAST: control-plane metadata for Direct-MR RoCE patch broadcast.
+    bool broadcast_vision_encode_roce_meta(
+        uint32_t n_vit_h,
+        uint32_t n_vit_w,
+        uint32_t encode_seq,
+        uint32_t patch_bytes,
+        const ds41::vision_roce::VisionBcastPlan& plan
+    ) {
+        if (!is_active() || rank_ != 0) return true;
+        if (encode_seq == 0u || patch_bytes == 0u || !plan.use_roce()) return false;
+        if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
+        ds41::vision_tp::WireVisionEncodeHeader ehdr{};
+        ehdr.magic       = ds41::vision_tp::kVisionTpEncodeMagic;
+        ehdr.encode_seq  = encode_seq;
+        ehdr.n_vit_h     = n_vit_h;
+        ehdr.n_vit_w     = n_vit_w;
+        ehdr.patch_bytes = patch_bytes;
+        ehdr.flags       = ds41::vision_tp::kVisionEncodeFlagRoce;
+        if (!ds41::vision_tp::validate_wire_vision_encode_header(ehdr)) return false;
+        const ds41::vision_roce::WireVisionRoceHeader whdr = ds41::vision_roce::make_wire_roce_header(plan);
+        StepCmdHeader hdr{kCtrlMagic, CMD_VISION_ENCODE, encode_seq, ehdr.flags, patch_bytes};
+        tx_cmd_buf_.resize(sizeof(hdr) + sizeof(ehdr) + sizeof(whdr));
+        uint8_t* p = tx_cmd_buf_.data();
+        std::memcpy(p, &hdr, sizeof(hdr));
+        p += sizeof(hdr);
+        std::memcpy(p, &ehdr, sizeof(ehdr));
+        p += sizeof(ehdr);
+        std::memcpy(p, &whdr, sizeof(whdr));
+        const auto tx_dl = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(ds41::vision_roce::kVisionStagedForwardDeadlineMs);
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+    }
     // Separates startup/config availability from runtime transport health (P1-2):
     //   - Disabled / Unavailable / Over-budget -> Legacy TCP fallback
     //   - Ready                                -> Direct-MR RoCE broadcast
@@ -2867,6 +2936,48 @@ public:
 
     size_t vision_roce_chunk_cap_bytes() const noexcept {
         return std::min(roce_chunk_bytes_, std::min(kRingSlotTxBytes, kRingSlotRxBytes));
+    }
+
+    // AllReduce for the TP4 vision encoder: canonical ((r0 + r1) + (r2 + r3)) FP32 sum, rounded to BF16.
+    // Fails without a connected cluster, where the plain collective would return the partial sum as success.
+    bool vision_allreduce_f32(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) {
+        if (!is_active()) return false;
+        return hypercube_allreduce_f32(d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/true);
+    }
+
+    // Worker: report one finished CMD_VISION_ENCODE to rank 0. A failure report is best effort, because the
+    // abort that follows it closes the socket and rank 0 treats that as a failure too.
+    bool send_vision_encode_ack(const ds41::vision_tp::WireVisionEncodeHeader& ehdr, bool ok) noexcept {
+        if (rank_ <= 0 || rank0_ctrl_fd_ < 0) return false;
+        if (ok && poisoned_.load(std::memory_order_acquire)) return false;
+        const ds41::vision_tp::WireVisionEncodeAck ack =
+            ds41::vision_tp::make_wire_vision_encode_ack(ehdr, static_cast<uint32_t>(rank_), ok);
+        return send_all_deadline(rank0_ctrl_fd_, &ack, sizeof(ack),
+                                 std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs));
+    }
+
+    // Rank 0: wait until all workers have reported this image as finished, at most the default control
+    // deadline in total. The workers share every collective with rank 0, so a healthy one is at most the
+    // epilogue of the last collective behind. The caller must abort the mesh on failure.
+    bool wait_vision_encode_acks(
+        uint32_t n_vit_h,
+        uint32_t n_vit_w,
+        uint32_t encode_seq,
+        std::string* err_out
+    ) {
+        if (!is_active() || rank_ != 0 || poisoned_.load(std::memory_order_acquire)) {
+            if (err_out) *err_out = "cluster is not connected";
+            return false;
+        }
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+        return ds41::vision_tp::collect_vision_encode_acks(
+            static_cast<uint32_t>(world_size_), encode_seq, n_vit_h, n_vit_w,
+            [&](uint32_t r, ds41::vision_tp::WireVisionEncodeAck& ack) noexcept {
+                return recv_all_deadline(worker_ctrl_fds_[static_cast<size_t>(r)], &ack, sizeof(ack), deadline);
+            },
+            err_out);
     }
 
     // P1-1: Coordinated abort after Vision RoCE metadata publication or unrecoverable fault.
@@ -3053,6 +3164,9 @@ public:
     uint32_t last_worker_vis_chunk_seq() const noexcept { return worker_vis_chunk_seq_; }
     bool last_worker_vis_roce_mode() const noexcept { return worker_vis_roce_mode_; }
     ds41::vision_roce::WireVisionRoceHeader last_worker_vis_roce_hdr() const noexcept { return worker_vis_roce_hdr_; }
+    ds41::vision_tp::WireVisionEncodeHeader last_worker_vis_encode_hdr() const noexcept { return worker_vis_encode_hdr_; }
+    ds41::vision_roce::WireVisionRoceHeader last_worker_vis_encode_roce_hdr() const noexcept { return worker_vis_encode_roce_hdr_; }
+    const std::vector<uint16_t>& last_worker_vis_encode_patches() const noexcept { return worker_vis_encode_patches_bf16_; }
     uint32_t last_worker_fwd_vis_seq() const noexcept { return worker_fwd_vis_seq_; }
     WirePrefillSlice last_worker_prefill_slice() const noexcept { return worker_prefill_slice_; }
     WirePaired32k last_worker_paired_32k() const noexcept { return worker_paired_32k_; }
@@ -3413,6 +3527,11 @@ public:
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
+            if (!ds41::prefix_resume::force_prefill_wire_ok(
+                    hdr.flags, kFwdForcePrefillExcludes, M, hdr.prompt_total_len)) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
             out_slots.resize(M);
             out_tokens.resize(M);
             out_positions.resize(M);
@@ -3693,6 +3812,54 @@ public:
             vis_parse_guard.committed = true;
             return WorkerPollStatus::CmdVisionChunk;
         }
+        if (hdr.op == CMD_VISION_ENCODE) {
+            struct ParseVisEncAbortGuard {
+                ClusterMesh* self = nullptr;
+                bool committed = false;
+                ~ParseVisEncAbortGuard() noexcept {
+                    if (!committed && self) self->abort_after_vision_fault();
+                }
+            } vis_enc_guard{this, false};
+            ds41::vision_tp::WireVisionEncodeHeader ehdr{};
+            if (!reader.read_exact(&ehdr, sizeof(ehdr)) ||
+                !ds41::vision_tp::validate_wire_vision_encode_header(ehdr) ||
+                ehdr.encode_seq != hdr.count ||
+                ehdr.flags != hdr.flags ||
+                ehdr.patch_bytes != hdr.prompt_total_len) {
+                return WorkerPollStatus::Error;
+            }
+            if ((ehdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) != 0u) {
+                reader.tighten_deadline(
+                    std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(ds41::vision_roce::kVisionStagedForwardDeadlineMs));
+                ds41::vision_roce::WireVisionRoceHeader whdr{};
+                const uint32_t num_patches = ehdr.n_vit_h * ehdr.n_vit_w;
+                const size_t patch_row_bytes =
+                    static_cast<size_t>(ds41::vision::kVisionPatchDim) * sizeof(uint16_t);
+                if (!reader.read_exact(&whdr, sizeof(whdr)) ||
+                    vision_roce_transport_state() != ds41::vision_roce::VisionTransportState::Ready ||
+                    !ds41::vision_roce::validate_wire_roce_header(
+                        whdr, num_patches, patch_row_bytes, vision_roce_chunk_cap_bytes())) {
+                    return WorkerPollStatus::Error;
+                }
+                worker_vis_encode_hdr_      = ehdr;
+                worker_vis_encode_roce_hdr_ = whdr;
+                worker_vis_encode_patches_bf16_.clear();
+                vis_enc_guard.committed = true;
+                return WorkerPollStatus::CmdVisionEncode;
+            }
+            reader.tighten_deadline(
+                std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(ds41::vision_roce::kVisionLegacyPayloadDeadlineMs));
+            worker_vis_encode_hdr_      = ehdr;
+            worker_vis_encode_roce_hdr_ = ds41::vision_roce::WireVisionRoceHeader{};
+            worker_vis_encode_patches_bf16_.resize(static_cast<size_t>(ehdr.patch_bytes) / sizeof(uint16_t));
+            if (!reader.read_exact(worker_vis_encode_patches_bf16_.data(), ehdr.patch_bytes)) {
+                return WorkerPollStatus::Error;
+            }
+            vis_enc_guard.committed = true;
+            return WorkerPollStatus::CmdVisionEncode;
+        }
         if (hdr.op == CMD_GRAMMAR_MASK) {
             worker_grammar_decode_ok_ = false;
             const uint32_t num_rows   = hdr.count;
@@ -3914,9 +4081,11 @@ public:
                 // metadata, 15s for all other control commands) tightened against any genuinely
                 // earlier active transaction deadline (`has_abs_deadline`).
                 const int64_t body_timeout_ms =
-                    (hdr.op == CMD_VISION_CHUNK && hdr.prompt_total_len == 0u)
+                    ((hdr.op == CMD_VISION_CHUNK && hdr.prompt_total_len == 0u) ||
+                     (hdr.op == CMD_VISION_ENCODE && hdr.flags == ds41::vision_tp::kVisionEncodeFlagNone))
                         ? static_cast<int64_t>(ds41::vision_roce::kVisionLegacyPayloadDeadlineMs)
-                    : (hdr.op == CMD_VISION_CHUNK && hdr.prompt_total_len == ds41::vision_roce::kVisionRoceWireMagic)
+                    : ((hdr.op == CMD_VISION_CHUNK && hdr.prompt_total_len == ds41::vision_roce::kVisionRoceWireMagic) ||
+                       (hdr.op == CMD_VISION_ENCODE && (hdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) != 0u))
                         ? static_cast<int64_t>(ds41::vision_roce::kVisionStagedForwardDeadlineMs)
                         : ds41::kv_vmm::kDefaultTxTimeoutMs;
                 const auto cmd_body_dl =
@@ -5613,7 +5782,7 @@ private:
             }
         }
 
-        // 2. Wait + Fused Ring-mHC Epilogue (PDL strictly M<=16; USE_PDL=false for M=17..96; ZERO `[M, 5120]` `d_sub_out` round-trip!)
+        // 2. Wait + Fused Ring-mHC Epilogue (PDL strictly M<=16; USE_PDL=false for M=17..192; ZERO `[M, 5120]` `d_sub_out` round-trip!)
         const bool allow_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         cudaError_t ep_err = cudaSuccess;
         if (use_rsag) {
@@ -5674,7 +5843,7 @@ private:
         bool* out_executed
     ) {
         if (out_executed) *out_executed = false;
-        if (world_size_ != 4 || p.M < 1 || p.M > ds41::dspark_p17f::kMaxMetaDraftM ||
+        if (world_size_ != 4 || p.M < 1 || p.M > ds41::dspark_p17f::kMaxMhcRingRows ||
             p.H != ds41::kHiddenSize || !p.d_self_f32 || !ring_direct_active() || poisoned_) {
             return true;
         }
@@ -6100,6 +6269,7 @@ private:
         next_l2_pf_bytes0_ = 0u;
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
+        const ds41::early_work::PfSpan pf_third = std::exchange(next_l2_pf_third_, {});
 
         const bool attach_pf =
             ring_wait_l2pf_enabled_ &&
@@ -6108,6 +6278,7 @@ private:
         const size_t c_pb0 = attach_pf ? pf_bytes0 : 0u;
         const void*  c_pf1 = attach_pf ? pf_ptr1   : nullptr;
         const size_t c_pb1 = attach_pf ? pf_bytes1 : 0u;
+        const ds41::early_work::PfSpan c_pf2 = attach_pf ? pf_third : ds41::early_work::PfSpan{};
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
@@ -6130,7 +6301,7 @@ private:
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6147,7 +6318,7 @@ private:
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems) * sizeof(float), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6203,6 +6374,7 @@ private:
         next_l2_pf_bytes0_ = 0u;
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
+        const ds41::early_work::PfSpan pf_third = std::exchange(next_l2_pf_third_, {});
 
         const bool attach_pf =
             ring_wait_l2pf_enabled_ &&
@@ -6211,6 +6383,7 @@ private:
         const size_t c_pb0 = attach_pf ? pf_bytes0 : 0u;
         const void*  c_pf1 = attach_pf ? pf_ptr1   : nullptr;
         const size_t c_pb1 = attach_pf ? pf_bytes1 : 0u;
+        const ds41::early_work::PfSpan c_pf2 = attach_pf ? pf_third : ds41::early_work::PfSpan{};
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
@@ -6234,7 +6407,7 @@ private:
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6256,7 +6429,7 @@ private:
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, wait_thr, 0, stream>>>(
                 d_ctrl, static_cast<uint64_t>(num_elems) * sizeof(float), 40000000u, 0ull, d_ds,
-                c_pf0, c_pb0, c_pf1, c_pb1);
+                c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6316,9 +6489,14 @@ private:
             }
         }
 
-        const bool use_pdl = M <= ds41::pdl_epilogue::kPdlMaxM;
+        // The stripe follows RedAsync's join event: its wait takes a full stream dependency, like
+        // the one-wave wait. Runtime uses w0_cols = 3840 for exactly these rows.
+        // DS41_DECODE_M32_FAST bit 8 runs RedAsync at 9..32 rows, so the same holds there.
+        const bool stripe  = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
+        const bool pdl_row = M <= ds41::pdl_epilogue::kPdlMaxM;
+        const bool use_pdl = !stripe && pdl_row && !ds41::m32_fast::moe_redasync_on(ds41::m32_fast::mask(), M);
         uint32_t post_ns = 0u;
-        const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, use_pdl, post_ns);
+        const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, pdl_row || stripe, post_ns);
         cudaError_t wh_err = cudaSuccess;
         if (ds41::l2pf_windows::pf_total_iters(post) > 0u) {
             wh_err = ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
@@ -6329,7 +6507,8 @@ private:
             wh_err = ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
                 d_ctrl, d_ds, /*out_bf16=*/nullptr, d_out_f32, M, stream, 0ull, use_pdl,
                 attach_pf ? pf_ptr0 : nullptr, attach_pf ? pf_bytes0 : 0u,
-                attach_pf ? pf_ptr1 : nullptr, attach_pf ? pf_bytes1 : 0u);
+                attach_pf ? pf_ptr1 : nullptr, attach_pf ? pf_bytes1 : 0u,
+                /*pf_cursor=*/nullptr, /*after_wait=*/nullptr, stripe);
         }
         record_ring_pending_stream(stream);
         if (wh_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
@@ -6406,8 +6585,15 @@ private:
         uint32_t post_ns = 0u;
         const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, use_pdl, post_ns);
         const unsigned int wait_thr = attach_pf ? 256u : 32u;
+        const bool stripe = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
+        // After RedAsync at 9..32 rows (DS41_DECODE_M32_FAST bit 8) as well. The epilogue still
+        // overlaps the wait, so that wait keeps its launch_dependents.
+        const bool after_join = ds41::m32_fast::moe_redasync_on(ds41::m32_fast::mask(), M);
         cudaError_t werr = cudaSuccess;
-        if (use_pdl) {
+        if (use_pdl && !stripe && after_join) {
+            ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true><<<1u, wait_thr, 0u, stream>>>(
+                d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+        } else if (use_pdl && !stripe) { // the stripe's wait follows RedAsync's join event: full dependency
             werr = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
                 dim3(1u), dim3(wait_thr), 0u, stream,
                 ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
@@ -6433,7 +6619,7 @@ private:
             use_pdl, d_ctrl, d_ds, 0ull,
             d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
             d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-            d_pdl_scratch, M, H, eps, stream, /*wormhole_subq=*/false, /*wormhole_2wave=*/true);
+            d_pdl_scratch, M, H, eps, stream, /*wormhole_subq=*/false, /*wormhole_2wave=*/true, stripe);
         record_ring_pending_stream(stream);
         if (ep_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
             mark_poisoned();
@@ -9375,6 +9561,9 @@ private:
     std::vector<uint16_t> worker_vis_embeds_bf16_;
     bool worker_vis_roce_mode_ = false;
     ds41::vision_roce::WireVisionRoceHeader worker_vis_roce_hdr_{};
+    ds41::vision_tp::WireVisionEncodeHeader worker_vis_encode_hdr_{};
+    ds41::vision_roce::WireVisionRoceHeader worker_vis_encode_roce_hdr_{};
+    std::vector<uint16_t> worker_vis_encode_patches_bf16_;
     uint32_t worker_vis_chunk_seq_ = 0u;
     uint32_t worker_fwd_vis_seq_   = 0u;
     WireNvmeKvCmd worker_nvme_kv_{};
@@ -9426,6 +9615,7 @@ private:
     const void*                        next_l2_pf_ptr1_         = nullptr;
     size_t                             next_l2_pf_bytes1_       = 0u;
     uint32_t                           next_l2_post_ns_         = 0u;
+    ds41::early_work::PfSpan           next_l2_pf_third_{};
     cudaStream_t                       s_l2_post_               = nullptr;
     cudaEvent_t                        ev_l2_post_fork_         = nullptr;
     cudaEvent_t                        ev_l2_post_join_         = nullptr;

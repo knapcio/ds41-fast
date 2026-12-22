@@ -116,7 +116,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     const bool use_p15d =
         dspark_cfg_.body_opt &&
         (blk >= 2) &&
-        (M_d >= 2 && M_d <= 128) &&
+        (M_d >= 2 && M_d <= kMaxVerifyRows) &&
         (H == kHiddenSize) &&
         (dsp.num_layers >= 1) &&
         (d_dspark_mhc_split_ != nullptr) &&
