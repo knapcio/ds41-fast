@@ -117,6 +117,7 @@ int main() {
         "DS41_DECODE_M32_FAST",
         "DS41_FORCE_PREFILL_FAST",
         "DS41_PREFILL_W1W3_PIPE",
+        "DS41_PREFILL_W1W3_PIPE_SINGLE",
         "DS41_PREFILL_INDEXER_Q8",
         "DS41_H16_HOIST_SHARED_W2_A",
         "DS41_MHC_BEHIND_AR",
@@ -294,6 +295,7 @@ int main() {
     assert(ds41::force_prefill_fast::mask() == 15u); // without the opt-in bit 16: BINV=1 would then shard from 256 rows
     assert(ds41::l2pf_windows::w1_tail_enabled() == true);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe() == true);
+    assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe_single() == false); // opt-in
     assert(ds41::csa2_prune::env_prefill_indexer_q8() == true);
     assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == false);
     {

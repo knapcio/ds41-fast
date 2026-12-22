@@ -24,11 +24,17 @@
 //   early on the comm stream; it then runs right after the pass. W2 needs it
 //   no sooner.
 //
+//   DS41_PREFILL_W1W3_PIPE_SINGLE=1 (opt-in) also runs it on one ping-pong chunk
+//   of 7,168 to 16,384 rows. Mode 1 always reserves band 0 on the comm stream, and
+//   so do the coupled Mode 4 paths. There the caller makes the comm stream wait for
+//   the end of the pass, so no high-priority kernel is ever queued behind it.
+//
 //   Arithmetic is P24D's: the same ascending K32 MMA chain per output, the
 //   same exact-1214 SwiGLU, UE8M0 amax and E4M3 pack, and the same output
 //   addresses. Only the schedule changes.
 // ============================================================================
 
+#include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w1w3_tiled.cuh"
 
 namespace ds41::prefill_w1w3_p24d {
@@ -46,6 +52,29 @@ inline bool env_w1w3_pipe() noexcept {
 // the layer the caller keeps P24D.
 inline constexpr bool use_w1w3_pipe(int m, bool p43a, bool sized, bool ready, bool maps, int cap, int num_sms) noexcept {
     return p43a && !sized && ready && maps && num_sms > 0 && cap > compute_max_work_items(m, 576);
+}
+
+// DS41_PREFILL_W1W3_PIPE_SINGLE: off by default, only "1" turns it on. It needs
+// DS41_PREFILL_W1W3_PIPE=1 as well, which configures the kernel and builds the maps.
+inline bool parse_w1w3_pipe_single(const char* v) noexcept { return v && std::strcmp(v, "1") == 0; }
+
+inline bool env_w1w3_pipe_single() noexcept {
+    static const bool on = parse_w1w3_pipe_single(std::getenv("DS41_PREFILL_W1W3_PIPE_SINGLE"));
+    return on;
+}
+
+// The smallest chunk that is split into halves A and B by default. Both kernels give the same bits.
+inline constexpr int kPipeSingleMinRows = ds41::pingpong::kAutoPingPongMinTokens;
+
+// One chunk: scanned = the packed A/B scan has already written the P43A queue.
+inline constexpr bool use_w1w3_pipe_single(bool enabled, int m, bool scanned, bool p43a, bool sized, bool ready,
+                                           bool maps, int cap, int num_sms) noexcept {
+    return enabled && scanned && m >= kPipeSingleMinRows && use_w1w3_pipe(m, p43a, sized, ready, maps, cap, num_sms);
+}
+
+// Packed rows of one chunk: A holds [0, ma), B holds [ma, m). The last two parts are empty.
+inline ds41::paired_32k::AgSplit4 single_chunk_split(const uint8_t* a, const uint8_t* b, int ma, int m, int stride) noexcept {
+    return {{a, b, b, b}, {ma, m, m}, stride};
 }
 
 } // namespace ds41::prefill_w1w3_p24d

@@ -8,6 +8,13 @@
 //   3. Timing only: the production CQSP-64 FlashAttention of one 16K chunk (no candidate).
 //
 //   bench_prefill_w1w3_fa_gpu [--routes FILE] [--reps N] [--skip-parity] [--skip-fa]
+//   bench_prefill_w1w3_fa_gpu --single [--routes FILE] [--reps N] [--skip-parity]
+//
+//   --single: DS41_PREFILL_W1W3_PIPE_SINGLE instead. The same kernel on one chunk of 7,168, 8,192,
+//   11,417, 15,463 and 16,384 rows, split into halves A and B as the runtime does, against the
+//   two-way P24D launch of 28_prefill_pingpong.cuh. Parity over the same routings, then paired
+//   times over 20 layers with the captured counts scaled to the chunk. GO needs 8 ms per chunk at
+//   15,463 rows and no size that is slower; else KILL (exit code 3).
 //
 // The verdict uses the smallest saving over the texts, per 16K rows and 20 layers:
 //   GO at 10 ms or more, GAIN BELOW TARGET from 3 ms, else KILL.
@@ -208,6 +215,7 @@ struct World {
     w::P24dWorkItem* items = nullptr;
     int32_t* jobs = nullptr;
     ds41::paired_32k::AgSplit4 ag4;
+    int single = 0;   // rows of half A of a single chunk, 0 = paired 32K
 
     World() {
         const size_t pairs = size_t(kMaxM) * 6;
@@ -224,7 +232,9 @@ struct World {
         CHECK_CUDA(cudaMalloc(&items, kCap * sizeof(*items)));
         CHECK_CUDA(cudaMalloc(&jobs, sizeof(int32_t)));
     }
-    void split(int ma1, int m1, int ma2) { ag4 = {{x[0], x[1], x[2], x[3]}, {ma1, m1, m1 + ma2}, kStride}; }
+    void split(int ma1, int m1, int ma2) { ag4 = {{x[0], x[1], x[2], x[3]}, {ma1, m1, m1 + ma2}, kStride}; single = 0; }
+    void split_single(int ma, int m) { ag4 = w::single_chunk_split(x[0], x[1], ma, m, kStride); single = ma; }
+    size_t pairs() const { return size_t(single ? kMaxM / 2 : kMaxM) * 6; }   // compared, valid or not
     void queue(const Csr& c) {
         w::rt_p24d_build_work_96_kernel<<<1, kE>>>(c.offs, c.n, 3, kCap, false, items, jobs,
             false, -1, nullptr, nullptr, nullptr, 1, true);
@@ -232,13 +242,21 @@ struct World {
     }
     void launch(const Csr& c, bool pipe) {
         if (pipe) {
-            CHECK_TRUE(w::use_w1w3_pipe(c.m, true, false, true, true, kCap, 48), "pipe gate");
+            CHECK_TRUE(single ? w::use_w1w3_pipe_single(true, c.m, true, true, false, true, true, kCap, 48)
+                              : w::use_w1w3_pipe(c.m, true, false, true, true, kCap, 48), "pipe gate");
             CHECK_CUDA(w::launch_prefill_moe_w1w3_pipe(ag4, c.rows, rw, c.offs, c.act, items, jobs, kCap,
                 w1.wp, w3.wp, w1.sp, w1.op, w3.sp, w3.op, w1.tm64, w3.tm64, out, sc, 48, nullptr));
             return;
         }
         // The pack interleaves the experts' tensors, so production has no stacked maps either.
         const uint8_t none[128]{};
+        if (single) {
+            w::launch_prefill_moe_w1w3_p24d(x[0], x[0] + kH, c.rows, rw, c.offs, c.act, c.n, items, jobs, kCap, c.m,
+                w1.tm, w1.sp, w1.op, w3.tm, w3.sp, w3.op, none, none, false, out, sc, kH, kI, nullptr,
+                x[1], single, kStride, -2, true, false, -1, false, true);
+            CHECK_CUDA(cudaGetLastError());
+            return;
+        }
         CHECK_CUDA(w::launch_prefill_moe_w1w3_p24d_4way(ag4, c.rows, rw, c.offs, c.act, c.n, items, jobs, kCap, c.m,
             w1.tm, w1.sp, w1.op, w3.tm, w3.sp, w3.op, none, none, false, out, sc, kH, kI, nullptr,
             -2, true, false, false, true));
@@ -246,7 +264,7 @@ struct World {
     using Bytes = std::vector<uint8_t>;
     // The whole buffers: bytes past the last pair must stay untouched too.
     Bytes run(const Csr& c, bool pipe, int fill) {
-        const size_t n1 = size_t(kMaxM) * 6 * kI, n2 = n1 / 32;
+        const size_t n1 = pairs() * kI, n2 = n1 / 32;
         CHECK_CUDA(cudaMemset(out, fill, n1));
         CHECK_CUDA(cudaMemset(sc, fill, n2));
         queue(c);
@@ -254,7 +272,7 @@ struct World {
         return read();
     }
     Bytes read() const {
-        const size_t n1 = size_t(kMaxM) * 6 * kI, n2 = n1 / 32;
+        const size_t n1 = pairs() * kI, n2 = n1 / 32;
         Bytes b(n1 + n2);
         CHECK_CUDA(cudaDeviceSynchronize());
         CHECK_CUDA(cudaMemcpy(b.data(), out, n1, cudaMemcpyDeviceToHost));
@@ -265,13 +283,34 @@ struct World {
 
 void require_equal(const World::Bytes& a, const World::Bytes& b, const char* what, int m) {
     if (a == b) return;
-    const size_t n1 = size_t(kMaxM) * 6 * kI;
+    const size_t n1 = a.size() / (kI + kI / 32) * kI;
     size_t i = 0, bad = 0;
     while (a[i] == b[i]) ++i;
     for (size_t j = i; j < a.size(); ++j) bad += a[j] != b[j];
     std::printf("MISMATCH %s M=%d: %zu bytes, first in %s at pair %zu\nRESULT: KILL (not bit-exact)\n", what, m, bad,
                 i < n1 ? "FP8" : "UE8M0", i < n1 ? i / kI : (i - n1) / (kI / 32));
     std::exit(1);
+}
+
+// One routing: the reference once, the pipe three times.
+void parity_case(World& W, const char* name, const Tokens& tok) {
+    const Csr c(tok);
+    const auto ref = W.run(c, false, 0x55);
+    for (int rep = 0; rep < 2; ++rep) require_equal(ref, W.run(c, true, 0x55), name, c.m);
+    // Another fill value shows that every valid byte is written.
+    auto got = W.run(c, true, 0xaa);
+    const size_t pairs = size_t(c.m) * 6, n1 = W.pairs() * kI;
+    std::fill(got.begin() + pairs * kI, got.begin() + n1, uint8_t(0x55));
+    std::fill(got.begin() + n1 + pairs * (kI / 32), got.end(), uint8_t(0x55));
+    require_equal(ref, got, name, c.m);
+}
+
+int parity_routes(World& W, int m, unsigned& seed) {
+    const std::pair<const char*, Tokens> routes[] = {
+        {"uniform", sample_weights(m, std::vector<double>(kE, 1.0), ++seed)}, {"zipf 0.85", zipf(m, 0.85, ++seed)},
+        {"zipf 1.6", zipf(m, 1.6, ++seed)}, {"six experts", hot_six(m, 0)}, {"six + single rows", hot_six(m, 130)}};
+    for (const auto& [name, tok] : routes) parity_case(W, name, tok);
+    return int(std::size(routes));
 }
 
 int parity(World& W) {
@@ -285,21 +324,7 @@ int parity(World& W) {
         for (const auto& s : shapes) {
             const int m = 16384 + s.m2;
             W.split(s.ma1, 16384, s.ma2);
-            const std::pair<const char*, Tokens> routes[] = {
-                {"uniform", sample_weights(m, std::vector<double>(kE, 1.0), ++seed)}, {"zipf 0.85", zipf(m, 0.85, ++seed)},
-                {"zipf 1.6", zipf(m, 1.6, ++seed)}, {"six experts", hot_six(m, 0)}, {"six + single rows", hot_six(m, 130)}};
-            for (const auto& [name, tok] : routes) {
-                const Csr c(tok);
-                const auto ref = W.run(c, false, 0x55);
-                for (int rep = 0; rep < 2; ++rep) require_equal(ref, W.run(c, true, 0x55), name, m);
-                // Another fill value shows that every valid byte is written.
-                auto got = W.run(c, true, 0xaa);
-                const size_t pairs = size_t(m) * 6, n1 = size_t(kMaxM) * 6 * kI;
-                std::fill(got.begin() + pairs * kI, got.begin() + n1, uint8_t(0x55));
-                std::fill(got.begin() + n1 + pairs * (kI / 32), got.end(), uint8_t(0x55));
-                require_equal(ref, got, name, m);
-                ++cases;
-            }
+            cases += parity_routes(W, m, seed);
         }
     }
     return cases;
@@ -378,6 +403,107 @@ double time_w1w3(World& W, const std::string& path, int reps) {
     return worst;
 }
 
+// --------------------------------- single chunks -------------------------------
+
+constexpr int kSingleRows[] = {7168, 8192, 11417, 15463, 16384};   // the first is the smallest eligible chunk
+constexpr int kSingleGateRows = 15463;
+constexpr double kSingleTargetMs = 8.0;
+
+// Rows of half A: Mode 1 splits up to 8,192 rows, Mode 4 above.
+int single_ma(int m) {
+    namespace pp = ds41::pingpong;
+    const auto s = m < pp::kHybrid16kMinTokens ? pp::compute_microbatch_split(m) : pp::compute_h16_asymmetric_split(m);
+    CHECK_TRUE(s.valid, "chunk split");
+    return s.a_tokens;
+}
+
+int parity_single(World& W) {
+    int cases = 0;
+    unsigned seed = 500;
+    for (double raw : {0.0, 0.01}) {
+        W.w1.synth(1, raw > 0 ? 0.5 : 0.18, raw);
+        W.w3.synth(2, raw > 0 ? 0.5 : 0.18, raw);
+        for (int m : kSingleRows) {
+            // The second weight set also gets a very uneven split.
+            W.split_single(raw > 0 ? 128 : single_ma(m), m);
+            cases += parity_routes(W, m, seed);
+        }
+    }
+    return cases;
+}
+
+// The 32K counts of a layer scaled to m rows (largest remainder): they sum to 6 m, none exceeds m.
+std::vector<int> scale_counts(const std::vector<int>& cnt, int m) {
+    std::vector<int> out(kE), order(kE);
+    std::vector<int64_t> rem(kE);
+    int left = m * 6;
+    for (int e = 0; e < kE; ++e) {
+        const int64_t v = int64_t(cnt[e]) * m;
+        out[e] = int(v / kMaxM);
+        rem[e] = v % kMaxM;
+        left -= out[e];
+    }
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rem[a] > rem[b]; });
+    for (int i = 0; i < left; ++i) ++out[order[i]];
+    return out;
+}
+
+// True = GO. Each repetition times both kernels back to back, in alternating order.
+bool time_single(World& W, const std::string& path, int reps) {
+    W.w1.synth(1, 0.18, 0.0);
+    W.w3.synth(2, 0.18, 0.0);
+    cudaEvent_t a, b;
+    CHECK_CUDA(cudaEventCreate(&a));
+    CHECK_CUDA(cudaEventCreate(&b));
+    const auto routes = load_routes(path);
+    double gate = 1e9, worst = 1e9;
+    for (int m : kSingleRows) {
+        const int ma = single_ma(m);
+        W.split_single(ma, m);
+        struct Sum { double ms[2] = {0, 0}, saved = 0; int layers = 0, slower = 0; };
+        std::map<std::string, Sum> sums;
+        for (const auto& r : routes) {
+            const Csr c(realize_counts(m, scale_counts(r.cnt, m), 77u + r.layer));
+            const auto ref = W.run(c, false, 0x55);
+            require_equal(ref, W.run(c, true, 0x55), r.text.c_str(), m);
+            std::vector<double> t[2], delta;
+            for (int i = 0; i < reps; ++i) {
+                double ms[2];
+                for (int k = 0; k < 2; ++k) {
+                    const int pipe = (i + k) & 1;
+                    W.queue(c);
+                    CHECK_CUDA(cudaEventRecord(a));
+                    W.launch(c, pipe);
+                    CHECK_CUDA(cudaEventRecord(b));
+                    ms[pipe] = event_ms(a, b);
+                    t[pipe].push_back(ms[pipe]);
+                }
+                delta.push_back(ms[0] - ms[1]);
+            }
+            Sum& s = sums[r.text];
+            for (int k = 0; k < 2; ++k) s.ms[k] += median(t[k]);
+            const double d = median(delta);
+            s.saved += d;
+            s.slower += d <= 0;
+            ++s.layers;
+        }
+        for (const auto& [text, s] : sums) {
+            CHECK_TRUE(s.layers == 20, "the routes file needs layers 0-19 of every text");
+            std::printf("SINGLE M=%-5d (A %d, B %d) %-6s 20 layers, ms per chunk: P24D %.2f, pipe %.2f, "
+                        "paired saving %.2f (%.1f %%), slower in %d layers | bytes equal\n",
+                        m, ma, m - ma, text.c_str(), s.ms[0], s.ms[1], s.saved, 100 * s.saved / s.ms[0], s.slower);
+            worst = std::min(worst, s.saved);
+            if (m == kSingleGateRows) gate = std::min(gate, s.saved);
+        }
+    }
+    const bool go = gate >= kSingleTargetMs && worst > 0;
+    std::printf("RESULT: %s DS41_PREFILL_W1W3_PIPE_SINGLE, bit-exact, smallest saving %.2f ms per chunk at %d rows "
+                "(target %.0f), %.2f ms over all sizes\n",
+                go ? "GO" : "KILL", gate, kSingleGateRows, kSingleTargetMs, worst);
+    return go;
+}
+
 // -------------------------------- FlashAttention -------------------------------
 
 // The stage as 28b_prefill_paired_32k.cuh runs it on rank 1: half A and half B of one
@@ -449,13 +575,14 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string routes = "tests/w1w3_routes_32k.txt";
     int reps = 5;
-    bool run_parity = true, run_fa = true;
+    bool run_parity = true, run_fa = true, single = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--routes" && i + 1 < argc) routes = argv[++i];
         else if (a == "--reps" && i + 1 < argc) reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--skip-parity") run_parity = false;
         else if (a == "--skip-fa") run_fa = false;
+        else if (a == "--single") single = true;
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     CHECK_CUDA(cudaSetDevice(0));
@@ -464,6 +591,11 @@ int main(int argc, char** argv) {
     CHECK_TRUE(sms == 48, "this benchmark is for GB10 (48 SMs)");
     w::init_prefill_w1w3_p24d_kernel_attributes();
     CHECK_CUDA(w::init_prefill_w1w3_pipe_kernel_attributes());
+    if (single) {
+        World W;
+        if (run_parity) std::printf("PARITY: %d single-chunk cases, every output byte equal\n", parity_single(W));
+        return time_single(W, routes, reps) ? 0 : 3;
+    }
     double saved = 0;
     {
         World W;
