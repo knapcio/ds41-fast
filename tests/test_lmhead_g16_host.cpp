@@ -497,7 +497,7 @@ void test_four_ranks(const Problem& p, int rows, const char* name, const std::ve
 
 void test_head_choice() {
     using g16::HeadPath;
-    g16::HeadCaps on; // DS41_LMHEAD_G16=1 after startup: no INT8 table
+    g16::HeadCaps on; // DS41_LMHEAD_G16=1 (default) after startup: no INT8 table
     on.bf16_head = on.certified = on.g16 = true;
     on.int8_max_m = 64;
     g16::HeadCaps on8 = on;
@@ -526,6 +526,14 @@ void test_head_choice() {
     CHECK(g16::parse_scan_warps(nullptr) == 16 && g16::parse_scan_warps("") == 16 && g16::parse_scan_warps("16") == 16);
     CHECK(g16::parse_scan_warps("24") == 24 && g16::parse_scan_warps("8") == 8 && g16::parse_scan_warps("12") == 16);
     for (int warps : {8, 16, 24}) CHECK(warps <= g16::kMaxScanWarps);
+    // On by default, but only for the head of a 4-rank cluster. An explicit "1" is not dropped silently.
+    for (const char* v : {static_cast<const char*>(nullptr), ""}) {
+        CHECK(g16::parse_enabled(v) && g16::wants_planes(v, true) && !g16::wants_planes(v, false));
+    }
+    CHECK(g16::parse_enabled("1") && g16::wants_planes("1", true) && g16::wants_planes("1", false));
+    for (const char* v : {"0", "2", "10", "on", " 1"}) {
+        CHECK(!g16::parse_enabled(v) && !g16::wants_planes(v, true) && !g16::wants_planes(v, false));
+    }
     std::puts("head choice: g16 for M <= 16, INT8 above, dense for logits, off = unchanged");
 }
 

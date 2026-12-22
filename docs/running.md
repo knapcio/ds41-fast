@@ -471,7 +471,7 @@ done
 
 - Require both `attached Engram L1 ` and `attached Engram L14 ` on **each** rank. A single active table can produce a positive Engram summary. Stop on any missing attachment.
 - Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'`. The current engine still logs this v0.6 name, so it does not mean an old build is running.
-- Check for `kv_tokens=20971520`, `slots=64`, `kv_packed_only=1`, `cert_int8=0ulp-on` (`0ulp-g16` with `DS41_LMHEAD_G16=1`) and the intended speculative depth. Compare all four startup agreement values. The agreement record covers a subset of runtime settings.
+- Check for `kv_tokens=20971520`, `slots=64`, `kv_packed_only=1`, `cert_int8=0ulp-g16` (`0ulp-on` with `DS41_LMHEAD_G16=0`) and the intended speculative depth. Compare all four startup agreement values. The agreement record covers a subset of runtime settings.
 - Check the effective cache size and prefill chunk. Memory pressure can reduce the requested 8192 MiB cache or 16384-token prefill chunk. Record the effective settings and investigate discrepancies before using the results.
 - If startup fails, inspect the rank logs under `~/.cache/ds41-fast-cluster/` and check `MemAvailable`, pack paths, device names, GIDs and peer reachability. The launcher attempts to roll back the failed generation. Use the same config to stop any remaining ranks.
 

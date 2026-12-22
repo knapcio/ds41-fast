@@ -415,9 +415,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             const uint64_t eff_min_free_mib = ds41::resolve_min_free_ram_mib(cfg->min_free_ram_mib);
             // Auto-attach 0-ULP Certified Per-Row INT8 LM Head (`ds41_cert_int8_head_rank{r}.bin`) if present
-            // DS41_LMHEAD_G16=1 builds its two 4-bit planes instead. No fallback: the planes decide whether
-            // this rank takes part in the threshold exchange, so a rank without them must not start.
-            if (ds41::lmhead_g16::env_enabled()) {
+            // DS41_LMHEAD_G16 (default 1) builds its two 4-bit planes instead. No fallback if that fails: the
+            // planes decide whether this rank takes part in the threshold exchange, so a rank without them
+            // must not start. The startup agreement compares the choice between the ranks.
+            if (ds41::lmhead_g16::wants_planes(std::getenv("DS41_LMHEAD_G16"), eng->tp4_weights.fits_lmhead_g16())) {
                 std::string g16_err;
                 if (!eng->tp4_weights.build_lmhead_g16_from_bf16(&g16_err)) {
                     std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: DS41_LMHEAD_G16=1: %s\n", cfg->rank, g16_err.c_str());

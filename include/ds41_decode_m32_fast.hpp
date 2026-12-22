@@ -6,9 +6,10 @@
 // Several decode kernels have a tuned form that was only dispatched for
 // M <= 8 (single-stream verify) or M <= 16, although nothing in the kernel
 // needs the whole batch to be that small. `DS41_DECODE_M32_FAST` is a decimal
-// bit mask that extends them. Default 6 (bits 2 and 4) since v0.13.0; 0 = the
-// v0.12.0 dispatch. On one GB10, 6 saves 0.49 to 2.19 ms per step. Bit 1 was
-// mixed or slower there and stays off.
+// bit mask that extends them. Default 14 (bits 2, 4 and 8) since v0.13.0; 0 =
+// the v0.12.0 dispatch. On one GB10, bits 2 and 4 save 0.27 to 1.33 ms per step
+// and bit 8 another 0.58 to 1.15 ms. Bit 1 was mixed or slower there and stays
+// off.
 //
 //   1  M = 9..32   routed MoE, split LPT launches (modes 0 and 5, any sink):
 //          choose the W1/W3 and W2 tile per expert. An expert with at most
@@ -27,8 +28,8 @@
 //          applies. Needs DS41_C1_MOE_PDL_REDASYNC=1 and DS41_DECODE_PDL=1.
 //
 // Every bit keeps the inputs, the ascending-K accumulation order, the MMA
-// operands of each live row and the reduction order, so outputs are intended
-// to be bit-identical (`make test-m32-fast-gpu` compares them on a GB10). The
+// operands of each live row and the reduction order, so outputs are
+// bit-identical (`make test-m32-fast-gpu` compares them on a GB10). The
 // decision depends only on the env value and M: it is the same on every rank
 // and fixed for a captured graph, and no collective changes. Not part of the
 // startup agreement, like the other output-neutral kernel switches.
@@ -50,7 +51,7 @@ inline constexpr int kMinM    = 9;
 inline constexpr int kPdlMinM = 17;
 inline constexpr int kMaxM    = 32;
 
-inline constexpr unsigned kDefaultMask = kDenseWide | kAttnPdl;
+inline constexpr unsigned kDefaultMask = kDenseWide | kAttnPdl | kMoeRedAsync;
 
 // Unset or empty: the default. Plain decimal 0..kAll, no sign, space or leading
 // zero: that mask. Anything else is 0, and init prints a warning.

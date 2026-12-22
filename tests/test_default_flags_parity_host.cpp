@@ -271,10 +271,11 @@ int main() {
     assert(ds41::prefix_resume::micro_cont_enabled_from_env() == true); // since v0.13.0
     // v0.13.0: decode fast paths for 9..32 rows without the per-expert MoE tile (bit 1), the eight-query
     // prefill indexer, no early shared W2 of half A, and the calibrated verify cost table.
-    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 6u);
+    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 14u);
     assert(!ds41::m32_fast::moe_tile8_on(ds41::m32_fast::kDefaultMask, 16));
     assert(ds41::m32_fast::dense_wide_on(ds41::m32_fast::kDefaultMask, 9));
     assert(ds41::m32_fast::attn_pdl_on(ds41::m32_fast::kDefaultMask, 17));
+    assert(ds41::m32_fast::moe_redasync_on(ds41::m32_fast::kDefaultMask, 9));
     assert(ds41::csa2_prune::env_prefill_indexer_q8() == true);
     assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == false);
     {
@@ -284,7 +285,7 @@ int main() {
         assert(cost.tail_ms_per_row == 0.8f);
     }
     // v0.13.0: joint C=1 depth and sibling plan, and draft depth from recent acceptance at C=2..16 with
-    // protected slots in blocks above five. The striped C=1 AllReduce and the 4-bit LM head stay opt-in.
+    // protected slots in blocks above five, and the 4-bit LM head. The striped C=1 AllReduce stays opt-in.
     assert(ds41::c1::OptTreeConfig::from_env().enabled == true);
     assert(ds41::c1::OptTreeConfig{}.enabled == true);
     assert(ds41::c1::OptTreeConfig::from_env().digest_u64() != 0ULL);
@@ -292,7 +293,7 @@ int main() {
     assert(ds41::conc_unify::env_dspark_c2_adapt_k7() == true);
     assert(ds41::predraft_p27d::env_dspark_k7_protect_mask() == true);
     assert(ds41::wormhole::c1_rdma_stripe_env() == false);
-    assert(ds41::lmhead_g16::env_enabled() == false);
+    assert(ds41::lmhead_g16::env_enabled() == true);
     // Sequence-parallel prefill starts at 640 rows. BINV=1 can raise that, but not lower it.
     for (const auto& [text, binv0, binv1] : {std::tuple<const char*, int, int>{nullptr, 640, 640}, {"", 640, 640},
                                              {"1025", 1025, 1025}, {"300", 300, 640}, {"0", 256, 640}, {"8192", 8192, 8192}}) {
@@ -364,9 +365,9 @@ int main() {
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 9u);
     setenv("DS41_L2PF_WINDOWS", "on", 1);
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
-    // DS41_DECODE_M32_FAST: bit mask, default 6 since v0.13.0. 0 restores v0.12.0.
+    // DS41_DECODE_M32_FAST: bit mask, default 14 since v0.13.0. 0 restores v0.12.0.
     setenv("DS41_DECODE_M32_FAST", "", 1);
-    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 6u);
+    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 14u);
     setenv("DS41_DECODE_M32_FAST", "0", 1);
     assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 0u);
     setenv("DS41_DECODE_M32_FAST", "7", 1);

@@ -572,6 +572,11 @@ public:
     bool has_cert_int8_head() const noexcept { return cert_int8_head_.valid(); }
     const LmHeadG16View& lmhead_g16() const noexcept { return lmhead_g16_; }
     bool has_lmhead_g16() const noexcept { return lmhead_g16_.valid(); }
+    // The planes need the BF16 head shard of a 4-rank cluster.
+    bool fits_lmhead_g16() const noexcept {
+        return head_w_.valid() && head_w_.dtype == ds41::pack::DTYPE_BF16 &&
+               head_w_.cols == ds41::lmhead_g16::kHidden && head_w_.rows == ds41::lmhead_g16::kVocabLocal;
+    }
     const dspark_svd::DsparkSvdHeadView& dspark_svd_head() const noexcept { return dspark_svd_head_; }
     bool has_dspark_svd_head() const noexcept { return dspark_svd_head_.valid(); }
 

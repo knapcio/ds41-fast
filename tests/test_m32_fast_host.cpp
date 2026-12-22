@@ -17,13 +17,13 @@ using decode_fused::DenseLoad;
 
 static void policy() {
     using namespace m32_fast;
-    static_assert(kDefaultMask == 6u); // since v0.13.0: the two bits measured faster on a GB10
-    CHECK(parse(nullptr) == 6u && parse("") == 6u);
+    static_assert(kDefaultMask == 14u); // since v0.13.0: the three bits measured faster on a GB10
+    CHECK(parse(nullptr) == 14u && parse("") == 14u);
     for (int M = 1; M <= 64; ++M) {
         CHECK(!moe_tile8_on(kDefaultMask, M));
         CHECK(dense_wide_on(kDefaultMask, M) == (M >= 9 && M <= 32));
         CHECK(attn_pdl_on(kDefaultMask, M) == (M >= 17 && M <= 32));
-        CHECK(!moe_redasync_on(kDefaultMask, M));
+        CHECK(moe_redasync_on(kDefaultMask, M) == (M >= 9 && M <= 32));
     }
     for (unsigned m = 0; m <= kAll; ++m) {
         const std::string v = std::to_string(m);

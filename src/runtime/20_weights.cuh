@@ -310,8 +310,7 @@ bool Ds41ModelWeights::build_cert_int8_head_from_bf16(std::string* err_out,
 
 bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
     namespace g16 = ds41::lmhead_g16;
-    if (!head_w_.valid() || head_w_.dtype != ds41::pack::DTYPE_BF16 || head_w_.cols != g16::kHidden ||
-        head_w_.rows != g16::kVocabLocal) {
+    if (!fits_lmhead_g16()) {
         if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a 4-rank cluster (32320 x 5120)";
         return false;
     }

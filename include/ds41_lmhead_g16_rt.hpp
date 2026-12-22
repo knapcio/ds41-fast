@@ -2,7 +2,7 @@
 
 // ============================================================================
 // include/ds41_lmhead_g16_rt.hpp - how the runtime uses the two-plane g16 LM
-// head of ds41_lmhead_g16.hpp (DS41_LMHEAD_G16=1): which head a pass takes, what
+// head of ds41_lmhead_g16.hpp (DS41_LMHEAD_G16, default 1): which head a pass takes, what
 // the ranks exchange, where the intermediate results live. No CUDA types, so
 // tests/test_lmhead_g16_host.cpp covers every decision made here.
 //
@@ -31,9 +31,17 @@ inline constexpr int kVocabLocal = kVocabSize / kWorldSize;
 inline constexpr double kNoScore = -1e300; // start value of every score reduction of the LM head
 static_assert(kHidden == kHiddenSize && kVocabLocal % kTileRows == 0);
 
-// DS41_LMHEAD_G16: opt-in, only "1" turns it on. Same value on all ranks (startup agreement).
-inline bool env_enabled() noexcept {
-    return conc_unify::parse_strict_opt_in(std::getenv("DS41_LMHEAD_G16"));
+// DS41_LMHEAD_G16: on by default since v0.13.0. Unset, empty or "1" is on, anything else is off. Same
+// value on all ranks (startup agreement).
+inline constexpr bool parse_enabled(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || conc_unify::parse_strict_opt_in(v);
+}
+inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_LMHEAD_G16")); }
+
+// The planes exist only for the head shard of a 4-rank cluster. By default any other head (one or two
+// ranks, small test packs) keeps the INT8 path. An explicit "1" is taken literally: startup then fails.
+inline constexpr bool wants_planes(const char* v, bool head_fits) noexcept {
+    return conc_unify::parse_strict_opt_in(v) || (parse_enabled(v) && head_fits);
 }
 
 // DS41_LMHEAD_G16_WARPS: shape of the stage-1 scan, 16 (default), 24 or 8 warps per CTA. Speed only.

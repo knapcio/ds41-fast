@@ -570,16 +570,18 @@ int main() {
         c[3].binary_digest_u64 = base_d;
         assert_fails_with(c, "rank 3", "binary_digest_u64");
 
-        // DS41_LMHEAD_G16: only "1" turns it on, off leaves the digest alone, and one rank without the
-        // threshold exchange is named at startup instead of hanging the ring.
-        for (const char* v : {"", "0", "2", "10", "true", " 1"}) {
+        // DS41_LMHEAD_G16: on unless set to something other than "1", off leaves the digest alone, and one
+        // rank without the threshold exchange is named at startup instead of hanging the ring.
+        for (const char* v : {"0", "2", "10", "true", " 1"}) {
             setenv("DS41_LMHEAD_G16", v, 1);
             CHECK(!ds41::lmhead_g16::env_enabled());
         }
-        setenv("DS41_LMHEAD_G16", "1", 1);
-        CHECK(ds41::lmhead_g16::env_enabled());
+        for (const char* v : {"", "1"}) {
+            setenv("DS41_LMHEAD_G16", v, 1);
+            CHECK(ds41::lmhead_g16::env_enabled());
+        }
         unsetenv("DS41_LMHEAD_G16");
-        CHECK(!ds41::lmhead_g16::env_enabled());
+        CHECK(ds41::lmhead_g16::env_enabled());
         CHECK(ds41::lmhead_g16::fold_startup_agreement(base_d, false, true) == base_d);
         CHECK(ds41::lmhead_g16::fold_startup_agreement(base_d, false, false) == base_d);
         const uint64_t g16_d = ds41::lmhead_g16::fold_startup_agreement(base_d, true, true);
