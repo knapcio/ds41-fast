@@ -1234,6 +1234,16 @@ bench-prefill-w1w3-fa-gpu: $(BUILD)/bench_prefill_w1w3_fa_gpu
 test-w1w3-pipe-single-gpu: $(BUILD)/bench_prefill_w1w3_fa_gpu
 	./$< --single
 
+# P43A, both W1/W3 pipe forms and P24A against p13c, every output byte, on one GB10 (no network, no weights).
+# Width 768 is one rank of world_size 3. Width 576 is the control: the kernels world_size 4 runs today.
+$(BUILD)/test_prefill_moe_width_gpu_%: tests/test_prefill_moe_width_gpu.cu tests/w1w3_gpu_fixture.cuh tests/w2_gpu_fixture.cuh tests/shared_w2_reference.cuh include/ds41_decode_moe_opt.cuh include/ds41_prefill_w1w3_pipe.cuh include/ds41_prefill_w2_l2reuse.cuh include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_direct_mr.cuh $(P37B_HEADERS) include/ds41_cuda_primitives.cuh | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -DDS41_FIXTURE_INTER=$* -Xptxas=-v,--warn-on-spills $< -lcuda -o $@
+
+.PHONY: test-tp3-prefill-moe-gpu
+test-tp3-prefill-moe-gpu: $(BUILD)/test_prefill_moe_width_gpu_576 $(BUILD)/test_prefill_moe_width_gpu_768
+	./$(BUILD)/test_prefill_moe_width_gpu_576
+	./$(BUILD)/test_prefill_moe_width_gpu_768
+
 $(BUILD)/test_w4_swa_boundary_gpu: tests/test_w4_swa_boundary_gpu.cu include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_cqsp64_enc.cuh include/ds41_cuda_primitives.cuh include/ds41_csa2_longctx.cuh include/ds41_config.h include/ds41_pack.h | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@
 

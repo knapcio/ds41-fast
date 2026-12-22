@@ -2,7 +2,7 @@
 #include "w2_gpu_fixture.cuh"
 
 namespace ds41::runtime {
-// Exact reference shared_w2 band kernel matching rt_prefill_linear_mxfp8_64x128 (K=576, block-32 W_scale)
+// Exact reference shared_w2 band kernel matching rt_prefill_linear_mxfp8_64x128 (K = kI, block-32 W_scale)
 static __global__ void ref_shared_w2_band_kernel(
     const uint8_t* __restrict__ A,
     const uint8_t* __restrict__ A_sc,
@@ -11,8 +11,8 @@ static __global__ void ref_shared_w2_band_kernel(
     float* __restrict__ C,
     int M, int N_band, int w_row_off, int c_stride
 ) {
-    constexpr int K = 576;
-    constexpr int K_BLKS = 18;
+    constexpr int K = kI;
+    constexpr int K_BLKS = kKBlks;
     const int n_cta = blockIdx.x * 128;
     const int m_cta = blockIdx.y * 64;
     if (n_cta >= N_band || m_cta >= M) return;
@@ -39,7 +39,7 @@ static __global__ void ref_shared_w2_band_kernel(
     #pragma unroll
     for (int i = 0; i < 8; ++i) d0[i] = d1[i] = d2[i] = d3[i] = 0.0f;
 
-    for (int step = 0; step < 9; ++step) {
+    for (int step = 0; step < K / 64; ++step) {
         const int kb0 = step * 2;
         const int mr = tid >> 2, c = tid & 3;
         if (m_cta + mr < M) {
