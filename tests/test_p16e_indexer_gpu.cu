@@ -1934,8 +1934,8 @@ int main(int argc, char** argv) {
     const char* only = (argc > 1) ? argv[1] : nullptr;
     std::printf("=== Pass 16E Blackwell GB10 GPU 0-ULP Verification & Silicon Benchmark ===\n");
     if (only && std::strcmp(only, "1") != 0 && std::strcmp(only, "2") != 0 && std::strcmp(only, "4") != 0 &&
-        std::strcmp(only, "q8") != 0 && std::strcmp(only, "fallback") != 0) {
-        std::fprintf(stderr, "unknown part '%s': use 1, 2, 4 (or q8) or fallback\n", only);
+        std::strcmp(only, "q8") != 0 && std::strcmp(only, "fallback") != 0 && std::strcmp(only, "5") != 0) {
+        std::fprintf(stderr, "unknown part '%s': use 1, 2, 4 (or q8), 5 or fallback\n", only);
         return 2;
     }
     if (!only || std::strcmp(only, "1") == 0) run_part1_csa2_prefill_pruner();
