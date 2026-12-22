@@ -840,12 +840,14 @@ bool Ds41Tp4Runtime::init(
     // dspark_c16_blk_ was already snapshotted from ds41::conc_unify::EffectiveConfig::from_env() above.
     inflight_dspark_win_slots_.fill(0ULL);
     sharded_max_m_ = 0;
-    if (weights_->world_size() == 4 && comm_.allgather_bf16) {
+    if (ds41::tp::direct_mr_world(weights_->world_size()) && comm_.allgather_bf16) {
         sharded_max_m_ = std::min(std::max(max_M, 1), ds41::m192_fast::shard_scratch_rows(
             decode_m192_mask_, ds41::sharded::kShardScratchMaxM));
-        const size_t shard_cols_max = static_cast<size_t>(kEngramKvOutDim / 4); // 6400 (>= 1280, >= 448)
+        // The widest payload: 6400 columns per row on four ranks, 8544 on three (main_proj and QKV need less).
+        const size_t shard_cols_max = static_cast<size_t>(
+            ds41::sharded::row_shard(kEngramKvOutDim, weights_->rank(), weights_->world_size()).slot);
         const size_t tx_bytes = static_cast<size_t>(sharded_max_m_) * shard_cols_max * sizeof(__nv_bfloat16);
-        const size_t ag_bytes = 4u * tx_bytes;
+        const size_t ag_bytes = static_cast<size_t>(weights_->world_size()) * tx_bytes;
         if (!alloc_z(&d_sharded_ag_tx_, tx_bytes, "d_sharded_ag_tx") ||
             !alloc_z(&d_sharded_ag_buf_, ag_bytes, "d_sharded_ag_buf")) {
             destroy();

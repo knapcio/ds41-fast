@@ -1020,8 +1020,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             (p38a::split_prefetch(M) || (l2pf_windows::w1_qkv(M) && l2pf_w2_will_fire(next_lid, next_lw, M))) &&
             comm_.decode_direct_mr_enabled &&
             next_lw.wq_a.valid() && next_lw.wkv.valid()) {
-            const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank);
-            const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim);
+            const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank, W);
+            const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim, W);
             if (qa.bytes && kv.bytes) {
                 l2pf_windows::W1Plan plan{{next_lw.wq_a.weight + qa.offset, qa.bytes},
                                           {next_lw.wkv.weight + kv.offset, kv.bytes}, {}};
@@ -1041,9 +1041,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         if (next_lw.wq_a.valid()) {
             if (next_shard_qkv && next_lw.wq_a.rows >= kQLoraRank) {
-                const int qr_local = kQLoraRank / 4;
-                p0 = next_lw.wq_a.weight + static_cast<size_t>(R * qr_local) * next_lw.wq_a.cols;
-                b0 = std::min<size_t>(static_cast<size_t>(qr_local) * next_lw.wq_a.cols, 8ULL * 1024 * 1024);
+                const auto q = sharded::row_shard(kQLoraRank, R, W);
+                p0 = next_lw.wq_a.weight + static_cast<size_t>(q.first) * next_lw.wq_a.cols;
+                b0 = std::min<size_t>(static_cast<size_t>(q.rows) * next_lw.wq_a.cols, 8ULL * 1024 * 1024);
             } else {
                 p0 = next_lw.wq_a.weight;
                 b0 = std::min<size_t>(static_cast<size_t>(next_lw.wq_a.rows) * next_lw.wq_a.cols, 8ULL * 1024 * 1024);

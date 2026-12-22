@@ -743,9 +743,9 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
             d_rows_src, d_unique_src, d_act_fp8_, d_act_scale_, M, kEngramFlatDim, stream_);
     }
     if (use_shard) {
-        const auto rows = ds41::tp::engram_wkv_range(weights_->rank(), W);
-        const int n_local = static_cast<int>(rows.size()); // 6400 (6400 % 32 == 0!)
-        const int row_off = static_cast<int>(rows.begin());
+        const auto rows = ds41::sharded::row_shard(kEngramKvOutDim, weights_->rank(), W); // 6400 on four ranks
+        const int n_local = rows.rows;
+        const int row_off = rows.first;
         if (d_unique_src != nullptr) {
             if (!check_cuda(launch_linear_fp8_prequant(
                                 d_act_fp8_, d_act_scale_, wkv, d_sharded_ag_tx_, true,
@@ -763,8 +763,8 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
                 return false;
             }
         }
-        const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(n_local);
-        if (M == 1) {
+        const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(rows.slot);
+        if (M == 1 && W == kWorldSize) {
             // [4, 6400] IS [1, 25600] directly — zero extra unpack launch!
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_engram_kv_, elems_per_rank, stream_, err_out)) {
                 return false;
@@ -773,8 +773,9 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_sharded_ag_buf_, elems_per_rank, stream_, err_out)) {
                 return false;
             }
-            ds41::sharded::launch_unpack_rowshard_bf16(
-                d_sharded_ag_buf_, d_engram_kv_, M, n_local, stream_);
+            if (!check_cuda(ds41::sharded::launch_unpack_shards_bf16(
+                    d_sharded_ag_buf_, d_engram_kv_, M, kEngramKvOutDim, W, stream_),
+                    "engram_wkv unpack", err_out)) return false;
         }
         return true;
     }

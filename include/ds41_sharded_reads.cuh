@@ -16,6 +16,8 @@
 // stays minimal and merge-friendly.
 // ============================================================================
 
+#include "ds41_tp_layout.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +38,56 @@ inline constexpr int kShardMainProjMaxM   = 128;
 inline constexpr int kShardScratchMaxM    = 128;
 // DS41_DECODE_M192_FAST bits 2 and 4: decode passes shard the same reads up to here (`rows192` below).
 inline constexpr int kShardRows192MaxM    = 192;
+
+// One rank's rows of a replicated projection that the ranks compute in shards. The all-gather wants the same
+// payload from every rank, so all publish `slot` columns per row, the widest shard. A shorter shard is
+// packed with its own width and leaves the end of its payload unused:
+//   row m of rank r starts at r * M * slot + m * rows.
+// Four ranks have equal shards. Three have 448/416/416 (wq_a), 192/160/160 (wkv), 1728/1696/1696 (main_proj)
+// and 8544/8544/8512 (Engram wkv).
+struct RowShard {
+    int first = 0;
+    int rows  = 0;
+    int slot  = 0;
+};
+// The ranges of tp::split_blocks for a `dim` of whole blocks, in 32-bit arithmetic: kernels call this per element.
+DS41_TP_HD constexpr RowShard row_shard(int dim, int rank, int world) noexcept {
+    const int blocks = dim / tp::kScaleBlock;
+    const int base   = blocks / world;
+    const int spare  = blocks % world; // the first ranks take one block more
+    return {(rank * base + (rank < spare ? rank : spare)) * tp::kScaleBlock,
+            (base + (rank < spare ? 1 : 0)) * tp::kScaleBlock,
+            (base + (spare > 0 ? 1 : 0)) * tp::kScaleBlock};
+}
+
+// wq_a and wkv share one payload: M rows of q, then M rows of kv, both in the rank's own widths.
+struct QkvShard {
+    RowShard q, kv;
+    DS41_TP_HD constexpr int slot() const noexcept { return q.slot + kv.slot; }
+};
+DS41_TP_HD constexpr QkvShard qkv_shard(int rank, int world) noexcept {
+    return {row_shard(ds41::kQLoraRank, rank, world), row_shard(ds41::kHeadDim, rank, world)};
+}
+
+// Where column `col` of row m of a [M, dim] result is: whose payload, and which element of it.
+struct ShardPos {
+    int    rank    = 0;
+    size_t in_rank = 0;
+};
+template <int W>
+DS41_TP_HD constexpr ShardPos shard_pos(int dim, int col, int m) noexcept {
+    int r = W - 1;
+    while (r > 0 && col < row_shard(dim, r, W).first) --r;
+    const RowShard s = row_shard(dim, r, W);
+    return {r, static_cast<size_t>(m) * static_cast<size_t>(s.rows) + static_cast<size_t>(col - s.first)};
+}
+// The same for the second matrix of a payload, behind M rows of a matrix `first_dim` wide.
+template <int W>
+DS41_TP_HD constexpr ShardPos shard_pos_behind(int first_dim, int dim, int col, int m, int M) noexcept {
+    ShardPos p = shard_pos<W>(dim, col, m);
+    p.in_rank += static_cast<size_t>(M) * static_cast<size_t>(row_shard(first_dim, p.rank, W).rows);
+    return p;
+}
 
 inline bool env_shard_flag(const char* name, bool default_on) noexcept {
     const char* v = std::getenv(name);
@@ -74,7 +126,7 @@ inline bool should_shard_engram_wkv(
     bool sp_active,
     bool rows192 = false
 ) noexcept {
-    return world_size == 4 &&
+    return tp::direct_mr_world(world_size) &&
            has_allgather_bf16 &&
            !sp_active &&
            M >= 1 && M <= (rows192 ? kShardRows192MaxM : kShardEngramWkvMaxM) &&
@@ -94,7 +146,7 @@ inline bool should_shard_qkv(
     bool rows192 = false
 ) noexcept {
     const int limit = env_shard_qkv_max_m();
-    return world_size == 4 &&
+    return tp::direct_mr_world(world_size) &&
            has_allgather_bf16 &&
            !sp_active &&
            M >= 1 && M <= (rows192 && limit == kShardQkvHardMaxM ? kShardRows192MaxM : limit) &&
@@ -104,16 +156,16 @@ inline bool should_shard_qkv(
 }
 
 // Only suggest contiguous, complete row shards. A replicated weight
-// view must include all four shards even for rank zero.
+// view must include the shards of all ranks even for rank zero.
 struct RowSpan {
     size_t offset = 0;
     size_t bytes = 0;
 };
-inline constexpr RowSpan qkv_weight_span(int rank, int rows, int cols, int dim) noexcept {
-    if (rank < 0 || rank >= 4 || dim <= 0 || dim % 128 || rows < dim || cols != 5120)
+inline constexpr RowSpan qkv_weight_span(int rank, int rows, int cols, int dim, int world = 4) noexcept {
+    if (!tp::direct_mr_world(world) || rank < 0 || rank >= world || dim <= 0 || dim % 128 || rows < dim || cols != 5120)
         return {};
-    const size_t bytes = static_cast<size_t>(dim / 4) * cols;
-    return {static_cast<size_t>(rank) * bytes, bytes};
+    const RowShard s = row_shard(dim, rank, world);
+    return {static_cast<size_t>(s.first) * cols, static_cast<size_t>(s.rows) * cols};
 }
 
 inline bool should_shard_main_proj(
@@ -123,7 +175,7 @@ inline bool should_shard_main_proj(
     bool has_allgather_bf16,
     bool ring_decode_ag_default
 ) noexcept {
-    return world_size == 4 &&
+    return tp::direct_mr_world(world_size) &&
            has_allgather_bf16 &&
            count >= 1 && count <= kShardMainProjMaxM &&
            N > 0 && (N % 128) == 0 &&
@@ -462,9 +514,34 @@ static __global__ void rt_pack_qkv_shard_bf16(
     }
 }
 
+namespace detail {
+
+// `out [M, dim]` from the ranks' payloads of `payload` elements, for unequal shards. `T` moves
+// sizeof(T) / 2 columns. `first_dim` is the width of the matrix in front of this one, 0 if none.
+template <int W, class T>
+__device__ __forceinline__ void copy_uneven_shards(
+    const __nv_bfloat16* ag_all, __nv_bfloat16* out, int M, int dim, int first_dim, size_t payload
+) {
+    constexpr int per = static_cast<int>(sizeof(T) / sizeof(__nv_bfloat16));
+    const size_t row    = static_cast<size_t>(dim / per);
+    const size_t total  = static_cast<size_t>(M) * row;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const int m   = static_cast<int>(i / row);
+        const int col = static_cast<int>(i - static_cast<size_t>(m) * row) * per;
+        const ShardPos at = first_dim > 0 ? shard_pos_behind<W>(first_dim, dim, col, m, M) : shard_pos<W>(dim, col, m);
+        reinterpret_cast<T*>(out)[i] = *reinterpret_cast<const T*>(
+            ag_all + static_cast<size_t>(at.rank) * payload + at.in_rank);
+    }
+}
+
+} // namespace detail
+
 // Unpacks rank-major `[4, M * (qr_cols_local + kv_cols_local)]` BF16 AllGather output
 // into row-major `qr_out [M, 4 * qr_cols_local]` and `kv_out [M, 4 * kv_cols_local]`.
 // Strictly bit-exact 0-ULP byte copy; uses 128-bit `uint4` loads/stores when 16B aligned.
+// W != 4 has unequal shards (RowShard above): the two column counts are then the full widths.
+template <int W = 4>
 static __global__ void rt_unpack_qkv_ag_bf16(
     const __nv_bfloat16* __restrict__ ag_all,
     __nv_bfloat16* __restrict__ qr_out,
@@ -473,6 +550,18 @@ static __global__ void rt_unpack_qkv_ag_bf16(
     int qr_cols_local,
     int kv_cols_local
 ) {
+    if constexpr (W != 4) {
+        const size_t payload = static_cast<size_t>(M) *
+            static_cast<size_t>(row_shard(qr_cols_local, 0, W).slot + row_shard(kv_cols_local, 0, W).slot);
+        if (((reinterpret_cast<uintptr_t>(ag_all) | reinterpret_cast<uintptr_t>(qr_out) |
+              reinterpret_cast<uintptr_t>(kv_out)) & 15u) == 0u) {
+            detail::copy_uneven_shards<W, uint4>(ag_all, qr_out, M, qr_cols_local, 0, payload);
+            detail::copy_uneven_shards<W, uint4>(ag_all, kv_out, M, kv_cols_local, qr_cols_local, payload);
+        } else {
+            detail::copy_uneven_shards<W, __nv_bfloat16>(ag_all, qr_out, M, qr_cols_local, 0, payload);
+            detail::copy_uneven_shards<W, __nv_bfloat16>(ag_all, kv_out, M, kv_cols_local, qr_cols_local, payload);
+        }
+    } else {
     const size_t m_sz         = static_cast<size_t>(M);
     const size_t qr_c         = static_cast<size_t>(qr_cols_local);
     const size_t kv_c         = static_cast<size_t>(kv_cols_local);
@@ -537,17 +626,28 @@ static __global__ void rt_unpack_qkv_ag_bf16(
             }
         }
     }
+    } // W == 4
 }
 
 // Unpacks rank-major `[4, M, cols_per_rank]` BF16 AllGather output into row-major
 // `[M, 4 * cols_per_rank]` BF16 (`engram.wkv` `[M, 25600]`, `main_proj` `[count, 5120]`).
 // Strictly bit-exact 0-ULP byte copy; uses 128-bit `uint4` loads/stores when 16B aligned.
+// W != 4 has unequal shards (RowShard above): `cols_per_rank` is then the full width.
+template <int W = 4>
 static __global__ void rt_unpack_rowshard_bf16(
     const __nv_bfloat16* __restrict__ ag_all,
     __nv_bfloat16* __restrict__ out,
     int M,
     int cols_per_rank
 ) {
+    if constexpr (W != 4) {
+        const size_t payload = static_cast<size_t>(M) * static_cast<size_t>(row_shard(cols_per_rank, 0, W).slot);
+        if (((reinterpret_cast<uintptr_t>(ag_all) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u) {
+            detail::copy_uneven_shards<W, uint4>(ag_all, out, M, cols_per_rank, 0, payload);
+        } else {
+            detail::copy_uneven_shards<W, __nv_bfloat16>(ag_all, out, M, cols_per_rank, 0, payload);
+        }
+    } else {
     const size_t m_sz    = static_cast<size_t>(M);
     const size_t cpr     = static_cast<size_t>(cols_per_rank);
     const size_t tid     = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -583,6 +683,7 @@ static __global__ void rt_unpack_rowshard_bf16(
             out[idx] = ag_all[r * rank_sz + m * cpr + c];
         }
     }
+    } // W == 4
 }
 
 inline void launch_pack_qkv_shard_bf16(
@@ -617,7 +718,7 @@ inline void launch_unpack_qkv_ag_bf16(
     const size_t work  = ((qr_cols_local & 7) == 0 && (kv_cols_local & 7) == 0) ? (total >> 3) : total;
     const unsigned int blocks = static_cast<unsigned int>(
         std::min<size_t>(48u, std::max<size_t>(1u, (work + 255u) / 256u)));
-    rt_unpack_qkv_ag_bf16<<<blocks, 256, 0, stream>>>(
+    rt_unpack_qkv_ag_bf16<4><<<blocks, 256, 0, stream>>>(
         ag_all, qr_out, kv_out, M, qr_cols_local, kv_cols_local);
 }
 
@@ -633,8 +734,38 @@ inline void launch_unpack_rowshard_bf16(
     const size_t work  = ((cols_per_rank & 7) == 0) ? (total >> 3) : total;
     const unsigned int blocks = static_cast<unsigned int>(
         std::min<size_t>(48u, std::max<size_t>(1u, (work + 255u) / 256u)));
-    rt_unpack_rowshard_bf16<<<blocks, 256, 0, stream>>>(
+    rt_unpack_rowshard_bf16<4><<<blocks, 256, 0, stream>>>(
         ag_all, out, M, cols_per_rank);
+}
+
+// The two unpacks by full width, for the ranks of `world` (3 or 4) with the shards of row_shard().
+inline cudaError_t launch_unpack_qkv_shards_bf16(
+    const __nv_bfloat16* ag_all, __nv_bfloat16* qr_out, __nv_bfloat16* kv_out,
+    int M, int qr_dim, int kv_dim, int world, cudaStream_t stream
+) {
+    if (M <= 0 || !tp::direct_mr_world(world) || (qr_dim & 127) || (kv_dim & 127)) return cudaErrorInvalidValue;
+    if (world == 4) {
+        launch_unpack_qkv_ag_bf16(ag_all, qr_out, kv_out, M, qr_dim / 4, kv_dim / 4, stream);
+    } else {
+        const size_t work = static_cast<size_t>(M) * static_cast<size_t>(qr_dim + kv_dim) / 8u;
+        const auto blocks = static_cast<unsigned int>(std::clamp<size_t>((work + 255u) / 256u, 1u, 48u));
+        rt_unpack_qkv_ag_bf16<3><<<blocks, 256, 0, stream>>>(ag_all, qr_out, kv_out, M, qr_dim, kv_dim);
+    }
+    return cudaPeekAtLastError();
+}
+
+inline cudaError_t launch_unpack_shards_bf16(
+    const __nv_bfloat16* ag_all, __nv_bfloat16* out, int M, int dim, int world, cudaStream_t stream
+) {
+    if (M <= 0 || !tp::direct_mr_world(world) || dim <= 0 || (dim & 127)) return cudaErrorInvalidValue;
+    if (world == 4) {
+        launch_unpack_rowshard_bf16(ag_all, out, M, dim / 4, stream);
+    } else {
+        const size_t work = static_cast<size_t>(M) * static_cast<size_t>(dim) / 8u;
+        const auto blocks = static_cast<unsigned int>(std::clamp<size_t>((work + 255u) / 256u, 1u, 48u));
+        rt_unpack_rowshard_bf16<3><<<blocks, 256, 0, stream>>>(ag_all, out, M, dim);
+    }
+    return cudaPeekAtLastError();
 }
 
 #endif // __CUDACC__

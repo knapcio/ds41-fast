@@ -5,10 +5,12 @@
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_moe_w2_geom.hpp"
+#include "ds41_sharded_reads.cuh"
 
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <vector>
 
 using namespace ds41;
 namespace w2 = ds41::moe_w2;
@@ -175,11 +177,70 @@ static void test_g16_request() {
     std::printf("[PASS] test_g16_request\n");
 }
 
+// The all-gather moves equal payloads. Pack each rank's shard the way the kernels do (own width as the
+// stride), then read the result back through shard_pos().
+template <int W>
+static void check_shards(int dim, int behind) { // behind: width of the matrix in front, 0 if none
+    int first = 0;
+    for (int r = 0; r < W; ++r) {
+        const auto s = sharded::row_shard(dim, r, W);
+        CHECK(s.first == first && s.rows > 0 && s.rows <= s.slot && s.rows % 32 == 0);
+        CHECK(s.slot == sharded::row_shard(dim, 0, W).slot);
+        const auto range = tp::split_blocks(dim, tp::kScaleBlock, r, W);
+        CHECK(s.first == range.begin() && s.rows == range.size());
+        if (W == 4) CHECK(s.first == r * (dim / 4) && s.rows == dim / 4 && s.slot == dim / 4);
+        first += s.rows;
+    }
+    CHECK(first == dim);
+    for (int M : {1, 2, 5, 32}) {
+        const size_t slot = static_cast<size_t>(sharded::row_shard(dim, 0, W).slot +
+                                                (behind ? sharded::row_shard(behind, 0, W).slot : 0));
+        const size_t payload = static_cast<size_t>(M) * slot;
+        std::vector<int> all(W * payload, -1);
+        for (int r = 0; r < W; ++r) {
+            const auto s = sharded::row_shard(dim, r, W);
+            const size_t base = r * payload + (behind ? static_cast<size_t>(M) * sharded::row_shard(behind, r, W).rows : 0);
+            for (int m = 0; m < M; ++m)
+                for (int c = 0; c < s.rows; ++c) {
+                    const size_t at = base + static_cast<size_t>(m) * s.rows + c;
+                    CHECK(at < (r + 1) * payload); // nothing past the published payload
+                    all[at] = m * dim + s.first + c;
+                }
+        }
+        for (int m = 0; m < M; ++m)
+            for (int c = 0; c < dim; ++c) {
+                const auto p = behind ? sharded::shard_pos_behind<W>(behind, dim, c, m, M) : sharded::shard_pos<W>(dim, c, m);
+                CHECK(all[p.rank * payload + p.in_rank] == m * dim + c);
+                // The kernels move 8 columns at once.
+                if (c % 8 == 0) CHECK(all[p.rank * payload + p.in_rank + 7] == m * dim + c + 7);
+            }
+    }
+}
+
+static void test_sharded_reads() {
+    for (const int dim : {kQLoraRank, kHeadDim, kHiddenSize, tp::kEngramWkvRows}) {
+        check_shards<4>(dim, 0);
+        check_shards<3>(dim, 0);
+    }
+    check_shards<4>(kHeadDim, kQLoraRank);
+    check_shards<3>(kHeadDim, kQLoraRank);
+    CHECK(sharded::qkv_shard(0, 4).slot() == 448 && sharded::qkv_shard(2, 3).slot() == 640);
+    const int want[3][4] = {{0, 448, 0, 192}, {448, 416, 192, 160}, {864, 416, 352, 160}};
+    for (int r = 0; r < 3; ++r) {
+        const auto s = sharded::qkv_shard(r, 3);
+        CHECK(s.q.first == want[r][0] && s.q.rows == want[r][1] && s.kv.first == want[r][2] && s.kv.rows == want[r][3]);
+    }
+    CHECK(sharded::row_shard(kHiddenSize, 0, 3).slot == 1728 && sharded::row_shard(kHiddenSize, 1, 3).rows == 1696);
+    CHECK(sharded::row_shard(tp::kEngramWkvRows, 0, 3).slot == 8544 && sharded::row_shard(tp::kEngramWkvRows, 2, 3).rows == 8512);
+    std::printf("[PASS] test_sharded_reads\n");
+}
+
 int main() {
     test_width_rules();
     test_one_path_per_pass();
     test_tp3_defaults();
     test_g16_request();
+    test_sharded_reads();
     std::printf("[ALL PASS] test_tp3_routing_host\n");
     return 0;
 }

@@ -724,6 +724,7 @@ struct QkvDirectMrSink {
     // CTAs on `s_mhc_` share `wave_sync->qkv_direct_mr_cta_done` and append
     // their 288 B/row partials behind the QKV rows; whichever CTA finishes last
     // publishes `elem_count_override` u16 once and records the published seq.
+    // Three ranks always set `elem_count_override`: their shards differ, the published size may not.
     uint32_t                                extra_ctas          = 0u;
     uint64_t                                elem_count_override = 0ull;
     uint64_t*                               seq_out             = nullptr;
@@ -4037,7 +4038,9 @@ static __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_p12_ker
     }
 }
 
-template <bool USE_PDL = false, bool REG_NORM = false>
+// W is the number of ranks behind `ag_buf` or the ring slot. Their shards are equal only at four ranks
+// (sharded::shard_pos); columns are read in global order, so sums and rounding do not depend on W.
+template <bool USE_PDL = false, bool REG_NORM = false, int W = 4>
 __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kernel(
     const __nv_bfloat16* __restrict__ ag_buf,
     __nv_bfloat16* __restrict__ qr, __nv_bfloat16* __restrict__ kv_cur,
@@ -4079,6 +4082,12 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
             rx1_p = sl->dev_rx_buf[1];
             rx2_p = sl->dev_rx_buf[2];
         }
+        if constexpr (W != 4) {
+            r_ptr[sr]                                   = reinterpret_cast<const __nv_bfloat16*>(tx_p);
+            r_ptr[ds41::comm::ring_peer_rank(sr, 0, W)] = reinterpret_cast<const __nv_bfloat16*>(rx0_p);
+            r_ptr[ds41::comm::ring_peer_rank(sr, 1, W)] = reinterpret_cast<const __nv_bfloat16*>(rx1_p);
+            return true;
+        }
         r_ptr[sr]                                = reinterpret_cast<const __nv_bfloat16*>(tx_p);
         r_ptr[ds41::comm::ring_peer_rank(sr, 0)] = reinterpret_cast<const __nv_bfloat16*>(rx0_p);
         r_ptr[ds41::comm::ring_peer_rank(sr, 1)] = reinterpret_cast<const __nv_bfloat16*>(rx1_p);
@@ -4110,7 +4119,12 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         double sq = 0.0;
         if (tid < 64) {
             uint4 v;
-            if (ag_buf != nullptr) {
+            if (W != 4 && (ag_buf != nullptr || r_ptr[0] != nullptr)) {
+                const auto at = sharded::shard_pos_behind<W>(kQLoraRank, kHeadDim, tid * 8, m, M);
+                v = ag_buf != nullptr
+                    ? __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(at.rank) * M * sharded::qkv_shard(0, W).slot() + at.in_rank))
+                    : __ldcv(reinterpret_cast<const uint4*>(r_ptr[at.rank] + at.in_rank));
+            } else if (ag_buf != nullptr) {
                 const int r = tid >> 4, c8 = tid & 15;
                 v = __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(r) * M * 448 + static_cast<size_t>(M) * 320 + static_cast<size_t>(m) * 128) + c8);
             } else if (r_ptr[0] != nullptr) {
@@ -4212,7 +4226,12 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         double sq = 0.0;
         uint4 v{};
         if (tid < 160) {
-            if (ag_buf != nullptr) {
+            if (W != 4 && (ag_buf != nullptr || r_ptr[0] != nullptr)) {
+                const auto at = sharded::shard_pos<W>(kQLoraRank, tid * 8, m);
+                v = ag_buf != nullptr
+                    ? __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(at.rank) * M * sharded::qkv_shard(0, W).slot() + at.in_rank))
+                    : __ldcv(reinterpret_cast<const uint4*>(r_ptr[at.rank] + at.in_rank));
+            } else if (ag_buf != nullptr) {
                 const int r = tid / 40, c8 = tid - r * 40;
                 v = __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(r) * M * 448 + static_cast<size_t>(m) * 320) + c8);
             } else if (r_ptr[0] != nullptr) {
@@ -5692,26 +5711,32 @@ inline cudaError_t launch_fused_qkv_post_norms_p12(
     const ds41::comm::GpuDirectRingControl* ring_ctrl = nullptr,
     const ds41::comm::GpuRingDevState* ring_ds = nullptr,
     DenseLoad load = dense_load_mode(),
-    unsigned m32 = m32_fast::mask()
+    unsigned m32 = m32_fast::mask(),
+    int world = 4 // ranks behind `ag_buf` or the ring slot; without either it does not matter
 ) {
+    if (!tp::direct_mr_world(world)) return cudaErrorInvalidValue;
     const bool reg = load != DenseLoad::P12 && M >= 1 && M <= dense_max_m(m32, M) &&
         q_w_dtype == ds41::pack::DTYPE_BF16 && !(reinterpret_cast<uintptr_t>(qr) & 15u) &&
         !(reinterpret_cast<uintptr_t>(qr_fp8_out) & 7u);
-    auto run = [&](auto tag) {
+    auto run = [&](auto tag, auto ranks) {
         constexpr bool use_reg = decltype(tag)::value;
+        constexpr int W = decltype(ranks)::value;
         if (attn_pdl_enabled(M, pdl_override, m32)) {
             return detail::launch_pdl_kernel<true>(
                 dim3(2, M), dim3(256), 0, stream,
-                rt_fused_qkv_post_norms_pdl_p15i_kernel<true, use_reg>,
+                rt_fused_qkv_post_norms_pdl_p15i_kernel<true, use_reg, W>,
                 ag_buf, qr, kv_cur, q_norm_w, q_w_dtype, kv_norm_w, kv_w_dtype,
                 positions, freqs32, qr_fp8_out, qr_sc_out, M, eps, ring_ctrl, ring_ds);
         }
-        rt_fused_qkv_post_norms_pdl_p15i_kernel<false, use_reg><<<dim3(2, M), 256, 0, stream>>>(
+        rt_fused_qkv_post_norms_pdl_p15i_kernel<false, use_reg, W><<<dim3(2, M), 256, 0, stream>>>(
             ag_buf, qr, kv_cur, q_norm_w, q_w_dtype, kv_norm_w, kv_w_dtype,
             positions, freqs32, qr_fp8_out, qr_sc_out, M, eps, ring_ctrl, ring_ds);
         return cudaPeekAtLastError();
     };
-    return reg ? run(std::true_type{}) : run(std::false_type{});
+    const auto pick = [&](auto ranks) {
+        return reg ? run(std::true_type{}, ranks) : run(std::false_type{}, ranks);
+    };
+    return world == 3 ? pick(std::integral_constant<int, 3>{}) : pick(std::integral_constant<int, 4>{});
 }
 
 inline cudaError_t launch_wq_b_rope_p12(

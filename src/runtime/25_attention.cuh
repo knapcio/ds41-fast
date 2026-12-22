@@ -31,9 +31,10 @@ bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int
             W, M, kQLoraRank, kHeadDim, static_cast<bool>(comm_.allgather_bf16),
             comm_.ring_decode_ag_enabled, /*sp_active=*/false);
     if (!use_shard_qkv) return false;
-    const int qr_local = kQLoraRank / 4;
-    const int kv_local = kHeadDim / 4;
-    const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(qr_local + kv_local);
+    const auto qkv = ds41::sharded::qkv_shard(weights_->rank(), W);
+    const int qr_local = qkv.q.rows;
+    const int kv_local = qkv.kv.rows;
+    const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(qkv.slot());
     const bool p12_shard_qkv_ok =
         env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= 128) &&
         ((qr_local & 7) == 0) && ((kv_local & 7) == 0) && ((kHiddenSize & 31) == 0) &&
@@ -41,10 +42,9 @@ bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int
         ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
     const bool p12_qkv_post_norms_ok =
-        env_decode_fused() && qr_local == 320 && kv_local == 128 &&
-        lw.q_norm.dtype == ds41::pack::DTYPE_BF16;
+        env_decode_fused() && lw.q_norm.dtype == ds41::pack::DTYPE_BF16;
     const bool use_direct_mr_qkv =
-        p12_shard_qkv_ok && (W == kWorldSize) &&
+        p12_shard_qkv_ok && ds41::tp::direct_mr_world(W) &&
         comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
         (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
         (comm_.direct_mr_ring_dev_state != nullptr) &&
@@ -664,9 +664,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
         if (use_shard_qkv) {
             q_path |= p38a::Sharded;
-            const int qr_local = kQLoraRank / 4; // 320 (320 % 32 == 0!)
-            const int kv_local = kHeadDim / 4;   // 128 (128 % 32 == 0!)
-            const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(qr_local + kv_local);
+            const auto qkv = ds41::sharded::qkv_shard(R, W); // 320 + 128 rows on each of four ranks
+            const int qr_local = qkv.q.rows;
+            const int kv_local = qkv.kv.rows;
+            const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(qkv.slot());
             const bool p12_shard_qkv_ok =
                 env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= fused_max_m) &&
                 ((qr_local & 7) == 0) && ((kv_local & 7) == 0) && ((kHiddenSize & 31) == 0) &&
@@ -674,10 +675,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
             const bool p12_qkv_post_norms_ok =
-                env_decode_fused() && qr_local == 320 && kv_local == 128 &&
-                lw.q_norm.dtype == ds41::pack::DTYPE_BF16;
+                env_decode_fused() && lw.q_norm.dtype == ds41::pack::DTYPE_BF16;
             const bool use_direct_mr_qkv =
-                p12_shard_qkv_ok && (W == kWorldSize) &&
+                p12_shard_qkv_ok && ds41::tp::direct_mr_world(W) &&
                 comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
                 (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
                 (comm_.direct_mr_ring_dev_state != nullptr) &&
@@ -709,6 +709,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 qkv_dmr_sink.ring_ds   = dmr_ds;
                 qkv_dmr_sink.wave_sync = dmr_sync;
                 qkv_dmr_sink.flags     = qkv_flags;
+                if (W != kWorldSize) qkv_dmr_sink.elem_count_override = static_cast<uint64_t>(elems_per_rank);
                 if (take_mhc_shard) {
                     if (!check_cuda(cudaEventRecord(ev_mhc_fork_, stream_),
                                     "DS41_MHC_SHARDED attn fork record", err_out) ||
@@ -721,7 +722,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     mhc_attn_tx_forked_ = true;
                     const uint32_t qkv_ctas = static_cast<uint32_t>((qr_local + kv_local + 7) / 8);
                     const uint32_t total_wave_ctas = qkv_ctas + static_cast<uint32_t>(msh::kShardCtas);
-                    const size_t byte_off = mhc_shard_payload_byte_off(M, qr_local + kv_local);
+                    const size_t byte_off = mhc_shard_payload_byte_off(M, qkv.slot());
                     qkv_dmr_sink.extra_ctas          = static_cast<uint32_t>(msh::kShardCtas);
                     qkv_dmr_sink.elem_count_override = static_cast<uint64_t>(ag_elems_per_rank);
                     qkv_dmr_sink.seq_out             = d_mhc_shard_seq_;
@@ -756,7 +757,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         d_act_fp8_, d_act_scale_,
                         lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
                         d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
-                        R * qr_local, R * kv_local, stream_, -1, qkv_dmr_sink),
+                        qkv.q.first, qkv.kv.first, stream_, -1, qkv_dmr_sink),
                         "launch_fused_qkv_shard_mxfp8_p12", err_out)) {
                     if (take_mhc_shard) {
                         if (comm_.poison_ring) comm_.poison_ring();
@@ -834,7 +835,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             /*ag_buf=*/nullptr, d_qr_, d_kv_win_cur_,
                             lw.q_norm.data, lw.q_norm.dtype, lw.kv_norm.data, lw.kv_norm.dtype,
                             d_positions_, freqs32, d_act_fp8_, d_act_scale_, M, kRmsNormEps, stream_,
-                            -1, dmr_ctrl, dmr_ds), "launch_fused_qkv_post_norms_p12 (dmr)", err_out)) {
+                            -1, dmr_ctrl, dmr_ds, ds41::decode_fused::dense_load_mode(),
+                            ds41::m32_fast::mask(), W), "launch_fused_qkv_post_norms_p12 (dmr)", err_out)) {
                         return false;
                     }
                 } else {
@@ -843,8 +845,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         return false;
                     }
                     mark(p38a::QDone);
-                    ds41::sharded::launch_unpack_qkv_ag_bf16(
-                        d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M, qr_local, kv_local, stream_);
+                    if (!check_cuda(ds41::sharded::launch_unpack_qkv_shards_bf16(
+                            d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M, kQLoraRank, kHeadDim, W, stream_),
+                            "launch_unpack_qkv_shards_bf16", err_out)) return false;
                     rt_kv_win_norm_rope_fp8qdq_kernel<<<M, 256, 0, stream_>>>(
                         d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32, M, kRmsNormEps);
                     rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M, 256, 0, stream_>>>(
@@ -856,7 +859,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             d_act_fp8_, d_act_scale_,
                             lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
                             d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
-                            R * qr_local, R * kv_local, stream_), "launch_fused_qkv_shard_mxfp8_p12", err_out)) {
+                            qkv.q.first, qkv.kv.first, stream_), "launch_fused_qkv_shard_mxfp8_p12", err_out)) {
                         return false;
                     }
                 } else {
@@ -865,15 +868,15 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             d_act_fp8_, d_act_scale_,
                             lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
                             d_sharded_ag_tx_, M, qr_local, kv_local, kHiddenSize,
-                            R * qr_local, R * kv_local, stream_);
+                            qkv.q.first, qkv.kv.first, stream_);
                     if (!fused_ok) {
                         __nv_bfloat16* d_qr_tx = d_sharded_ag_tx_;
                         __nv_bfloat16* d_kv_tx = d_sharded_ag_tx_ + static_cast<size_t>(M) * static_cast<size_t>(qr_local);
                         if (!check_cuda(launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wq_a, d_qr_tx, true,
-                                                   M, qr_local, kHiddenSize, R * qr_local, 0, stream_),
+                                                   M, qr_local, kHiddenSize, qkv.q.first, 0, stream_),
                                 "run_attention_sublayer shard wq_a", err_out)) return false;
                         if (!check_cuda(launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wkv, d_kv_tx, true,
-                                                   M, kv_local, kHiddenSize, R * kv_local, 0, stream_),
+                                                   M, kv_local, kHiddenSize, qkv.kv.first, 0, stream_),
                                 "run_attention_sublayer shard wkv", err_out)) return false;
                     }
                 }
@@ -887,13 +890,16 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (!check_cuda(ds41::decode_fused::launch_fused_qkv_post_norms_p12(
                             d_sharded_ag_buf_, d_qr_, d_kv_win_cur_,
                             lw.q_norm.data, lw.q_norm.dtype, lw.kv_norm.data, lw.kv_norm.dtype,
-                            d_positions_, freqs32, d_act_fp8_, d_act_scale_, M, kRmsNormEps, stream_),
+                            d_positions_, freqs32, d_act_fp8_, d_act_scale_, M, kRmsNormEps, stream_,
+                            -1, nullptr, nullptr, ds41::decode_fused::dense_load_mode(),
+                            ds41::m32_fast::mask(), W),
                             "launch_fused_qkv_post_norms_p12 (shard)", err_out)) {
                         return false;
                     }
                 } else {
-                    ds41::sharded::launch_unpack_qkv_ag_bf16(
-                        d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M, qr_local, kv_local, stream_);
+                    if (!check_cuda(ds41::sharded::launch_unpack_qkv_shards_bf16(
+                            d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M, kQLoraRank, kHeadDim, W, stream_),
+                            "launch_unpack_qkv_shards_bf16", err_out)) return false;
                     rt_kv_win_norm_rope_fp8qdq_kernel<<<M, 256, 0, stream_>>>(
                         d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32, M, kRmsNormEps);
                     rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M, 256, 0, stream_>>>(

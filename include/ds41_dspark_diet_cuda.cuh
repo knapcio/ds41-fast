@@ -747,7 +747,10 @@ inline void launch_shared_w2_mxfp4_p20a(
 // 4. Fused Blackwell MXFP4 Sharded QKV + Direct-MR QKV AllGather Kernel
 // ============================================================================
 
-template <int M_WARPS, int LOAD_WARPS = 4, int K_BLKS_STEP = 16, int STAGES = 2, int M_SMEM = M_WARPS * 16>
+// PADDED publishes `qkv_dmr.elem_count_override` elements instead of the rank's own count (three ranks,
+// see sharded::RowShard).
+template <int M_WARPS, int LOAD_WARPS = 4, int K_BLKS_STEP = 16, int STAGES = 2, int M_SMEM = M_WARPS * 16,
+          bool PADDED = false>
 __global__ __launch_bounds__(LOAD_WARPS * 32, 4)
 void rt_fused_qkv_shard_mxfp4_p20a_kernel(
     const uint8_t* __restrict__ A_fp8,
@@ -793,7 +796,8 @@ void rt_fused_qkv_shard_mxfp4_p20a_kernel(
                     qkv_dmr.wave_sync->qkv_direct_mr_cta_done = 0u;
                     (void)ds41::comm::ds41_ring_signal_ready_device(
                         qkv_dmr.ring_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
-                        static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
+                        PADDED ? qkv_dmr.elem_count_override
+                               : static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
                         static_cast<uint32_t>(sizeof(uint16_t)), qkv_dmr.flags,
                         qkv_dmr.ring_ds, /*skip_ctrl_fault_check=*/true);
                 }
@@ -953,7 +957,8 @@ void rt_fused_qkv_shard_mxfp4_p20a_kernel(
                 qkv_dmr.wave_sync->qkv_direct_mr_cta_done = 0u;
                 (void)ds41::comm::ds41_ring_signal_ready_device(
                     qkv_dmr.ring_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
-                    static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
+                    PADDED ? qkv_dmr.elem_count_override
+                           : static_cast<uint64_t>(M) * static_cast<uint64_t>(qr_local + kv_local),
                     static_cast<uint32_t>(sizeof(uint16_t)), qkv_dmr.flags,
                     qkv_dmr.ring_ds, /*skip_ctrl_fault_check=*/true);
             }
@@ -992,20 +997,25 @@ inline void launch_fused_qkv_shard_mxfp4_p20a(
 ) {
     if (M <= 0) return;
     const int n_tiles = (qr_local + kv_local + 7) / 8;
-    if (M <= 8) {
-        rt_fused_qkv_shard_mxfp4_p20a_kernel<1, 4, 16, 2, 8><<<dim3(n_tiles, 1), 128, 0, stream>>>(
-            A_fp8, A_sc, Wq.weight, Wq.scale, Wkv.weight, Wkv.scale, packed_tx,
-            M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
-    } else if (M <= 16) {
-        rt_fused_qkv_shard_mxfp4_p20a_kernel<1, 4, 16, 2, 16><<<dim3(n_tiles, 1), 128, 0, stream>>>(
-            A_fp8, A_sc, Wq.weight, Wq.scale, Wkv.weight, Wkv.scale, packed_tx,
-            M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
-    } else {
-        const int my = (M + 31) / 32;
-        rt_fused_qkv_shard_mxfp4_p20a_kernel<2, 4, 8, 2, 32><<<dim3(n_tiles, my), 128, 0, stream>>>(
-            A_fp8, A_sc, Wq.weight, Wq.scale, Wkv.weight, Wkv.scale, packed_tx,
-            M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
-    }
+    const auto run = [&](auto padded) {
+        constexpr bool kPadded = decltype(padded)::value;
+        if (M <= 8) {
+            rt_fused_qkv_shard_mxfp4_p20a_kernel<1, 4, 16, 2, 8, kPadded><<<dim3(n_tiles, 1), 128, 0, stream>>>(
+                A_fp8, A_sc, Wq.weight, Wq.scale, Wkv.weight, Wkv.scale, packed_tx,
+                M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
+        } else if (M <= 16) {
+            rt_fused_qkv_shard_mxfp4_p20a_kernel<1, 4, 16, 2, 16, kPadded><<<dim3(n_tiles, 1), 128, 0, stream>>>(
+                A_fp8, A_sc, Wq.weight, Wq.scale, Wkv.weight, Wkv.scale, packed_tx,
+                M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
+        } else {
+            const int my = (M + 31) / 32;
+            rt_fused_qkv_shard_mxfp4_p20a_kernel<2, 4, 8, 2, 32, kPadded><<<dim3(n_tiles, my), 128, 0, stream>>>(
+                A_fp8, A_sc, Wq.weight, Wq.scale, Wkv.weight, Wkv.scale, packed_tx,
+                M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
+        }
+    };
+    if (qkv_dmr.elem_count_override != 0ull) run(std::true_type{});
+    else run(std::false_type{});
 }
 
 // ============================================================================

@@ -18,6 +18,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCANNED = ("src/runtime", "src/engine")
+SCANNED_HEADERS = ("include/ds41_sharded_reads.cuh",)
 
 CAST = r"(?:(?:static_cast<[\w:]+>|size_t|int|uint64_t)\s*\(\s*)?"
 RANK = r"(?:\b(?:[A-Za-z_]\w*(?:\.|->))?(?:rank|rank_|my_rank)\b(?:\(\))?|\bR\b)"
@@ -32,7 +33,7 @@ PATTERNS = (
 )
 
 SP = "sequence-parallel rows or all-gather slots: every rank has the same stride, four ranks only"
-QKV = "sharded QKV, four ranks only (should_shard_*)"
+QKV = "mHC payload behind the QKV rows, four ranks only (DS41_MHC_SHARDED)"
 LOW_RANK = "R is the low rank of a factored embedding, not the TP rank"
 
 # (file, operand, reason). File and operand are full-match regular expressions. An operand that ends in `/`
@@ -46,10 +47,10 @@ ALLOWED = (
     (r"07_engram_store\.cuh", r"m_sp_stride|ma_sp|mb_sp_stride|cur_M", SP),
     (r"06_cluster_mesh\.cuh", r"quarter_bytes", SP),
     (r"06_cluster_mesh\.cuh", r"bytes_per_rank", "host all-gather: every rank sends the same number of bytes"),
+    (r"ds41_sharded_reads\.cuh", r"payload", "all-gather payload: every rank publishes the same number of elements"),
+    (r"ds41_sharded_reads\.cuh", r"base|blocks/", "row_shard adds the spare blocks; compared with tp::split_blocks on the host"),
     (r"07_engram_store\.cuh", r"part", "equal parts, the last one is cut at the total"),
-    (r"(25|26|30|31)_\w+\.cuh", r"qr_local|kv_local", QKV),
-    (r"(25|26|27|30|31)_\w+\.cuh", r"kQLoraRank/|kHeadDim/", QKV),
-    (r"30_dspark_window\.cuh", r"n_local", "sharded main_proj, four ranks only (should_shard_dspark_main_proj)"),
+    (r"27_layer_forward\.cuh", r"kQLoraRank/|kHeadDim/", QKV),
     (r"23_cqsp_comm\.cuh", r"prefill_cqsp64::kCqsp64O(Flat|Mid)AllDim/|kNumHeads/|bytes", "CQSP-64 gather, four ranks only"),
     (r"05_embed_mhc\.cuh", r"kHiddenSize/", "four CTAs of one kernel, not ranks"),
     (r"22_init_lifecycle\.cuh", r"kMoeInterSize/", "2304 divides by 3 and 4, and the pack can override it"),
@@ -78,6 +79,7 @@ def scan(text):
 def check_offsets():
     errors, used = [], set()
     files = sorted(p for d in SCANNED for p in (ROOT / d).iterdir() if p.is_file())
+    files += [ROOT / h for h in SCANNED_HEADERS]
     if len(files) < 40:
         errors.append(f"only {len(files)} files in {', '.join(SCANNED)}: wrong directory?")
     for path in files:
