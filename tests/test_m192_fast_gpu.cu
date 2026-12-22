@@ -528,6 +528,7 @@ struct Experts {
                                                               dense_ei, dense_moff, n_dense, ctr);
         p13c(n_sparse, sparse);
         const int max_dt = std::min(kMaxTiles, std::max(1, (m * kTopK) / 17 + 32));
+        GPU(cudaFuncSetAttribute(rt_prefill_moe_w1w3_a4_opt_kernel<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, 57344));
         rt_prefill_moe_w1w3_a4_opt_kernel<128><<<dim3(I / 96, max_dt), 384, 57344, S>>>(x, xs, route->rows, route->rw, route->offsets,
             route->ids, dense_ei, dense_moff, n_dense, w1.w + e, w1.s + e, w1.o + e, w3.w + e, w3.s + e, w3.o + e, act, sc, H, I);
         GPU(cudaGetLastError());
