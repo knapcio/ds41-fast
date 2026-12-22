@@ -161,6 +161,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILE_SKEW` | `0` | test only | Rank skew profile |
 | `DS41_PROFILE_EXPERTS` | `0` | test only | Expert statistics |
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
+| `DS41_PROFILE_PREFILL` | `0` | test only | Same switch as `DS41_PP_PROFILE` |
 | `DS41_DECODE_STAGE_PROF` | `0` | test only | Decode stage profile |
 | `DS41_P38A_PROF` | `0` | test only | AllReduce overlap profile |
 | `DS41_PREFILL_ROW_SPLIT_FORCE` | `0` | test only | Forces row-split GEMMs |
@@ -390,6 +391,7 @@ Keep these unset (`0`) in production; enable selectively during profiling or res
 | `DS41_PROFILE_STEP` | `0` | Per-step latency breakdown logging (allocates GPU timestamp buffers when `1`). |
 | `DS41_PROFILE_OPS` | `0` | Detailed per-operator timing on rank 0. For paired LPT kernels, `comb` includes W1W3, the shared expert join, W2 and any send-credit wait and signaling. It excludes collective completion. Profiling synchronizes the head and can delay peers. |
 | `DS41_PROFILE_SKEW` | `0` | Per-hop RoCE rank-skew sampling. |
+| `DS41_PROFILE_PREFILL` | `0` | Prefill encoder stage times per rank, for the single-chunk ping-pong path and for the paired-32K path (`DS41_PP_PROFILE` is the same switch, the higher level wins). `1` prints one table per L0..L19 range with total, per-layer and share-of-wall times; paired ranges add A1/B1/A2/B2/pair columns. `2` adds one line per layer, `3` a timeline. `WAIT_*` is compute-stream time blocked on a collective or a send credit, `COMM_*` is comm-stream time that overlaps compute and is not part of the wall. `0` creates no events. The report synchronizes both streams after the last layer, so take tok/s from a run without it. |
 | `DS41_DSPARK_GUMBEL_1AG` | `0` | Experimental single-AllGather C1 Shared-Gumbel rollout (set identically on all 4 ranks). |
 | `DS41_GATE_SEP` | `0` | Separate router gate stream (empirically slower on GB10; kept for A/B only). |
 | `DS41_CERT_HI4_LOW_M` | `0` | Decoupled low-M 4-bit certified head plane (empirically slower than INT8 at `M >= 4`). |

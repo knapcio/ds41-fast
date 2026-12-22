@@ -45,6 +45,7 @@
 #include "ds41_multislot_sync.hpp"
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
+#include "ds41_pp_profile_stages.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_prefill_swa_boundary.hpp"
@@ -230,7 +231,8 @@ std::vector<Row> table() {
         {"DS41_PROFILE_OPS", "0", kTest, {}, api, "const char* ops_env = std::getenv(\"DS41_PROFILE_OPS\")"},
         {"DS41_PROFILE_SKEW", "0", kTest, {}, mesh, "if (const char* ep = std::getenv(\"DS41_PROFILE_SKEW\"))"},
         {"DS41_PROFILE_EXPERTS", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "std::getenv(\"DS41_PROFILE_EXPERTS\")"},
-        {"DS41_PP_PROFILE", "0", kTest, {}, "include/ds41_pp_profile.cuh", "if (!v || v[0] == '\\0') return 0;"},
+        {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
+        {"DS41_PROFILE_PREFILL", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_DECODE_STAGE_PROF", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "p36a::profile_enabled(std::getenv(\"DS41_DECODE_STAGE_PROF\")"},
         {"DS41_P38A_PROF", "0", kTest, [] { return b(ds41::p38a::detail()); }},
         {"DS41_PREFILL_ROW_SPLIT_FORCE", "0", kTest, {}, "include/ds41_prefill_superbatch.cuh", "if (e[0] != '\\0' && std::atoi(e) != 0) cfg.policy = RowSplitPolicy::kForceMinK;"},
