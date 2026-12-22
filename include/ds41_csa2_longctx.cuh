@@ -3008,6 +3008,8 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
     uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>(smQ_u4);
     uint8_t* smOut_sc  = smOut_fp8 + static_cast<size_t>(HEADS_PER_CTA) * kHeadDim;
 
+    float2 rope_sc = make_float2(0.0f, 1.0f);
+    if (freqs32 != nullptr && wid == 3) rope_sc = ds41::prim::inv_rope_sincos(pos, freqs32, lane);
     #pragma unroll
     for (int bh = 0; bh < 4; ++bh) {
         __nv_bfloat162 bf0[4], bf1[4];
@@ -3024,19 +3026,7 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
                 y1 = o3[j] * inv1;
             }
             if (do_rope) {
-                const float2 bx = __bfloat1622float2(__floats2bfloat162_rn(x0, x1));
-                const int pair = (j - 8) * 4 + t;
-                const float angle = static_cast<float>(pos) * __ldg(freqs32 + pair);
-                float sn_pos, cs;
-                __sincosf(angle, &sn_pos, &cs);
-                const float sn = -sn_pos;
-                x0 = __fsub_rn(__fmul_rn(bx.x, cs), __fmul_rn(bx.y, sn));
-                x1 = __fadd_rn(__fmul_rn(bx.x, sn), __fmul_rn(bx.y, cs));
-                if constexpr (kTwoRows) {
-                    const float2 by = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
-                    y0 = __fsub_rn(__fmul_rn(by.x, cs), __fmul_rn(by.y, sn));
-                    y1 = __fadd_rn(__fmul_rn(by.x, sn), __fmul_rn(by.y, cs));
-                }
+                ds41::prim::inv_rope_pair(ds41::prim::inv_rope_shfl(rope_sc, (j - 8) * 4 + t), x0, x1, y0, y1);
             }
             bf0[k] = __floats2bfloat162_rn(x0, x1);
             f0[k] = __bfloat1622float2(bf0[k]);

@@ -1536,6 +1536,13 @@ $(BUILD)/test_p34a_c1_decode_gpu: tests/test_p34a_c1_decode_gpu.cu $(LIB_CUDA_HD
 $(BUILD)/test_sincosf_nostack_gpu: tests/test_sincosf_nostack_gpu.cu include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -o $@
 
+$(BUILD)/test_prefill_inv_rope_gpu: tests/test_prefill_inv_rope_gpu.cu $(LIB_CUDA_HDRS) $(wildcard src/runtime/*.cuh) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -o $@
+
+.PHONY: test-prefill-inv-rope-gpu
+test-prefill-inv-rope-gpu: $(BUILD)/test_prefill_inv_rope_gpu
+	./$<
+
 .PHONY: test-sincosf-nostack-gpu
 test-sincosf-nostack-gpu: $(BUILD)/test_sincosf_nostack_gpu
 	./$<
