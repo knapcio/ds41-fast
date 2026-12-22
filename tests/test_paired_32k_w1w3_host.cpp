@@ -330,6 +330,17 @@ void test_w1w3_pipe_gate() {
     assert(!use_w1w3_pipe(32768, true, false, true, false, kCap, 48)); // no K64 maps
     assert(!use_w1w3_pipe(32768, true, false, true, true, kCap, 0));
     assert(!use_w1w3_pipe(32768, true, false, false, true, kCap, 48)); // kernel not configured
+
+    // Width 768: four N panels, so a longer queue. p16a_work_cap_ grows with the width.
+    constexpr int kCap768 = 4096 * 8;
+    for (int m : {24577, 32767, 32768}) {
+        const int longest = compute_max_work_items(m, 768);
+        assert(longest == compute_max_work_items(m, 576) / 3 * 4);
+        assert(use_w1w3_pipe(m, true, false, true, true, kCap768, 48, 768));
+        assert(!use_w1w3_pipe(m, true, false, true, true, longest, 48, 768));
+        assert(use_w1w3_pipe(m, true, false, true, true, longest + 1, 48, 768));
+    }
+    for (int other : {512, 672, 1152, 2304}) assert(!use_w1w3_pipe(32768, true, false, true, true, 1 << 20, 48, other));
     std::printf("[PASS] test_w1w3_pipe_gate\n");
 }
 
@@ -361,6 +372,9 @@ void test_w1w3_pipe_single_gate() {
         const int longest = compute_max_work_items(m, 576);
         assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, longest, 48));
         assert(use_w1w3_pipe_single(true, m, true, true, false, true, true, longest + 1, 48));
+        assert(use_w1w3_pipe_single(true, m, true, true, false, true, true, 4096 * 8, 48, 768));
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, compute_max_work_items(m, 768), 48, 768));
+        assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, 1 << 20, 48, 2304)); // no such kernel
     }
     assert(compute_max_work_items(16384, 576) == 4224);
     for (int m : {128, 4096, 7168, 8192, 12288, 14335}) assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
@@ -510,6 +524,7 @@ void test_engram_4way_bijection_and_validation() {
     std::printf("[PASS] test_engram_4way_bijection_and_validation\n");
 }
 
+template <int32_t I_rank>
 void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) {
     constexpr int32_t E = ds41::kNumRoutedExperts; // 384
     constexpr int32_t K = ds41::kTopK;             // 6
@@ -606,8 +621,8 @@ void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) 
     }
 
     namespace p24d = ds41::prefill_w1w3_p24d;
-    constexpr int32_t I_rank = ds41::kMoeInterPerRank;
-    constexpr int32_t kWorkCap = 4096 * 6;
+    constexpr int32_t kWorkCap = 4096 * (I_rank / 96);
+    constexpr int32_t kPanels = p24d::compute_n_tiles_192(I_rank);
     assert(p24d::kP43aMaxM == 32768);
     assert(p24d::use_p43a(m_total, ds41::kHiddenSize, I_rank, false, 1, -1));
     assert(p24d::can_use_w1w3_p24d(
@@ -624,18 +639,18 @@ void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) 
         p43_total_packed += p24d::p43a_count(cnt);
     }
     assert((p43_total_packed & 65535) + (p43_total_packed >> 16) == total_m_tiles);
-    const int32_t p43_blocks = p24d::p43a_blocks(p43_total_packed);
-    assert(p43_blocks == total_m_tiles * 3 && p43_blocks <= kWorkCap);
+    const int32_t p43_blocks = p24d::p43a_blocks<I_rank>(p43_total_packed);
+    assert(p43_blocks == total_m_tiles * kPanels && p43_blocks <= kWorkCap);
 
     std::vector<p24d::P24dWorkItem> p43_items(static_cast<size_t>(p43_blocks), p24d::P24dWorkItem{-999, 0xFFFF, 0xFFFF});
     for (int32_t ei = 0; ei < csr4.num_active; ++ei) {
         const int32_t cnt = csr4.offs[static_cast<size_t>(ei + 1)] - csr4.offs[static_cast<size_t>(ei)];
-        p24d::emit_p43a(ei, cnt, p43_begin[static_cast<size_t>(ei)], p43_total_packed, p43_blocks, p43_items.data());
+        p24d::emit_p43a<I_rank>(ei, cnt, p43_begin[static_cast<size_t>(ei)], p43_total_packed, p43_blocks, p43_items.data());
     }
     std::set<std::tuple<int32_t, int32_t, int32_t>> covered_p43;
     for (int32_t i = 0; i < p43_blocks; ++i) {
         const auto& it = p43_items[static_cast<size_t>(i)];
-        assert(it.ei < csr4.num_active && it.nt < 3);
+        assert(it.ei < csr4.num_active && it.nt < kPanels);
         const int32_t cnt = csr4.offs[static_cast<size_t>(it.ei + 1)] - csr4.offs[static_cast<size_t>(it.ei)];
         assert(it.m_off >= 0 && it.m_off < cnt && (it.m_off % 96) == 0);
         assert(covered_p43.insert({it.ei, it.m_off, it.nt}).second);
@@ -646,7 +661,7 @@ void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) 
     const int32_t w96_count = p24d::build_work_96(
         csr4.offs.data(), csr4.num_active, p24d::compute_n_tiles_192(I_rank),
         kWorkCap, false, w96_items.data(), 1);
-    assert(w96_count == total_m_tiles * 3);
+    assert(w96_count == total_m_tiles * kPanels);
     std::set<std::tuple<int32_t, int32_t, int32_t>> covered_w96;
     for (int32_t i = 0; i < w96_count; ++i) {
         const auto& it = w96_items[static_cast<size_t>(i)];
@@ -656,10 +671,11 @@ void verify_csr4_and_w1w3_worklist(int32_t m1, int32_t m2, bool skewed_hotspot) 
 }
 
 void test_csr4_and_worklists() {
-    verify_csr4_and_w1w3_worklist(16384, 16384, false);
-    verify_csr4_and_w1w3_worklist(16384, 16384, true);
-    verify_csr4_and_w1w3_worklist(16384, 8193,  false);
-    verify_csr4_and_w1w3_worklist(16384, 8193,  true);
+    for (int32_t m2 : {16384, 8193})
+        for (bool skewed : {false, true}) {
+            verify_csr4_and_w1w3_worklist<576>(16384, m2, skewed); // world_size 4
+            verify_csr4_and_w1w3_worklist<768>(16384, m2, skewed); // world_size 3
+        }
     std::printf("[PASS] test_csr4_and_worklists\n");
 }
 

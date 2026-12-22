@@ -29,6 +29,9 @@
 //   right after W1/W3, so the caller makes the comm stream wait for the end of
 //   the pass and no high-priority kernel is ever queued behind it.
 //
+//   InterWidth is the expert width of a rank: 576 (three N panels per M tile)
+//   or 768 (four). Only the panel count and the output strides depend on it.
+//
 //   Arithmetic is P24D's: the same ascending K32 MMA chain per output, the
 //   same exact-1214 SwiGLU, UE8M0 amax and E4M3 pack, and the same output
 //   addresses. Only the schedule changes.
@@ -50,8 +53,10 @@ inline bool env_w1w3_pipe() noexcept {
 // Takes the unsized P43A queue only. The queue's last slot holds the ticket,
 // so it must stay free. Without a configured kernel (ready) or the K64 maps of
 // the layer the caller keeps P24D.
-inline constexpr bool use_w1w3_pipe(int m, bool p43a, bool sized, bool ready, bool maps, int cap, int num_sms) noexcept {
-    return p43a && !sized && ready && maps && num_sms > 0 && cap > compute_max_work_items(m, 576);
+inline constexpr bool use_w1w3_pipe(int m, bool p43a, bool sized, bool ready, bool maps, int cap, int num_sms,
+                                    int inter = 576) noexcept {
+    return p43a && !sized && ready && maps && num_sms > 0 && ds41::prefill_moe::has_tile_kernels(inter) &&
+           cap > compute_max_work_items(m, inter);
 }
 
 // DS41_PREFILL_W1W3_PIPE_SINGLE: on by default since v0.15.0. Unset, empty or "1" = on, anything else
@@ -67,12 +72,13 @@ inline bool env_w1w3_pipe_single() noexcept {
 // Silicon-verified crossover on GB10 across BOTH CUDA 13.5 and CUDA 13.0:
 // P24D is faster on prose through 12,288 rows under CUDA 13.5, while W1W3_PIPE
 // wins cleanly on both code and prose from 14,336 rows upward (15,463 and 16,384).
+// Measured at width 576. Width 768 uses the same limit until it has been timed.
 inline constexpr int kPipeSingleMinRows = 14336;
 
 // One chunk: scanned = the packed A/B scan has already written the P43A queue.
 inline constexpr bool use_w1w3_pipe_single(bool enabled, int m, bool scanned, bool p43a, bool sized, bool ready,
-                                           bool maps, int cap, int num_sms) noexcept {
-    return enabled && scanned && m >= kPipeSingleMinRows && use_w1w3_pipe(m, p43a, sized, ready, maps, cap, num_sms);
+                                           bool maps, int cap, int num_sms, int inter = 576) noexcept {
+    return enabled && scanned && m >= kPipeSingleMinRows && use_w1w3_pipe(m, p43a, sized, ready, maps, cap, num_sms, inter);
 }
 
 // Packed rows of one chunk: A holds [0, ma), B holds [ma, m). The last two parts are empty.
@@ -173,6 +179,7 @@ __device__ __noinline__ uint32_t pipe_raw_scale(const uint8_t* blob, uint32_t sr
 
 } // namespace detail
 
+template <int InterWidth = 576>
 __global__ __launch_bounds__(kPipeThreads, 1)
 void rt_prefill_moe_w1w3_pipe_kernel(
     const CUtensorMap* __restrict__ w1_maps,        // per expert: box (32 B, 96), SWIZZLE_32B
@@ -195,7 +202,10 @@ void rt_prefill_moe_w1w3_pipe_kernel(
     uint32_t* __restrict__ ticket
 ) {
     using namespace ds41::prefill_tma;
-    constexpr int M_TILE = 96, N_TILE = 192, H = 5120, I_dim = 576, NS = kPipeStages;
+    constexpr int M_TILE = 96, N_TILE = 192, H = 5120, I_dim = InterWidth, NS = kPipeStages;
+    static_assert(ds41::prefill_moe::has_tile_kernels(I_dim) && I_dim % N_TILE == 0);
+    // The N panels of an M tile share its rows, so each panel prefetches its part of them.
+    constexpr int NT = I_dim / N_TILE, kPfRows = M_TILE / NT;
     constexpr uint32_t kTxBytes = 2u * N_TILE * (kPipeK / 2);
     const int tid = static_cast<int>(threadIdx.x);
 
@@ -272,7 +282,7 @@ void rt_prefill_moe_w1w3_pipe_kernel(
             detail::p24d_mbar_arrive(&sm.job_full[s]);
             if (e < 0) return;
             const uint64_t ef = detail::p24d_evict_first_pol();
-            const uint8_t* const x_pf = sm.xptr[s][lane * 3 + n0 / N_TILE];   // the three N panels share the rows
+            const uint8_t* const x_pf = (kPfRows >= 32 || lane < kPfRows) ? sm.xptr[s][lane * NT + n0 / N_TILE] : nullptr;
             const bool first = j.flags & kPipeFirst;
             #pragma unroll 1
             for (int w = 0; w < kPipeRuns; ++w, ++runs) {
@@ -563,14 +573,17 @@ void rt_prefill_moe_w1w3_pipe_kernel(
     }
 }
 
-// The kernel may only be launched after this returned cudaSuccess.
-inline cudaError_t init_prefill_w1w3_pipe_kernel_attributes() noexcept {
+// The kernel of a width may only be launched after this returned cudaSuccess for that width.
+inline cudaError_t init_prefill_w1w3_pipe_kernel_attributes(int inter = 576) noexcept {
     constexpr int bytes = static_cast<int>(sizeof(SmemW1W3Pipe));
-    return cudaFuncSetAttribute(rt_prefill_moe_w1w3_pipe_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    return ds41::prefill_moe::with_tile_width(inter, [&](auto w) {
+        return cudaFuncSetAttribute(rt_prefill_moe_w1w3_pipe_kernel<decltype(w)::value>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    });
 }
 
 // Same queue, inputs and outputs as launch_prefill_moe_w1w3_p24d_4way with a
-// ready P43A queue. The caller has checked use_w1w3_pipe().
+// ready P43A queue of width I_rank. The caller has checked use_w1w3_pipe().
 inline cudaError_t launch_prefill_moe_w1w3_pipe(
     const ds41::paired_32k::AgSplit4& ag4, const int32_t* expert_rows, const float* pair_rw,
     const int32_t* expert_offs, const int32_t* active_experts,
@@ -579,16 +592,19 @@ inline cudaError_t launch_prefill_moe_w1w3_pipe(
     const uint8_t* const* w1_s_ptrs, const uint32_t* const* w1_o_ptrs,
     const uint8_t* const* w3_s_ptrs, const uint32_t* const* w3_o_ptrs,
     const void* d_w1_pipe_tmaps, const void* d_w3_pipe_tmaps,
-    uint8_t* act_fp8, uint8_t* act_scale, int num_sms, cudaStream_t stream
+    uint8_t* act_fp8, uint8_t* act_scale, int I_rank, int num_sms, cudaStream_t stream
 ) noexcept {
+    if (!ds41::prefill_moe::has_tile_kernels(I_rank)) return cudaErrorInvalidValue;
     auto* items = static_cast<P24dWorkItem*>(d_work_items_buf);
     auto* ticket = reinterpret_cast<uint32_t*>(items + work_cap - 1);
     const cudaError_t err = cudaMemsetAsync(ticket, 0, sizeof(uint32_t), stream);
     if (err != cudaSuccess) return err;
-    rt_prefill_moe_w1w3_pipe_kernel<<<num_sms, kPipeThreads, sizeof(SmemW1W3Pipe), stream>>>(
-        static_cast<const CUtensorMap*>(d_w1_pipe_tmaps), static_cast<const CUtensorMap*>(d_w3_pipe_tmaps),
-        ag4, expert_rows, pair_rw, expert_offs, active_experts,
-        w1_ptrs, w3_ptrs, w1_s_ptrs, w1_o_ptrs, w3_s_ptrs, w3_o_ptrs, act_fp8, act_scale, items, d_num_work, ticket);
+    ds41::prefill_moe::with_tile_width(I_rank, [&](auto w) {
+        rt_prefill_moe_w1w3_pipe_kernel<decltype(w)::value><<<num_sms, kPipeThreads, sizeof(SmemW1W3Pipe), stream>>>(
+            static_cast<const CUtensorMap*>(d_w1_pipe_tmaps), static_cast<const CUtensorMap*>(d_w3_pipe_tmaps),
+            ag4, expert_rows, pair_rw, expert_offs, active_experts,
+            w1_ptrs, w3_ptrs, w1_s_ptrs, w1_o_ptrs, w3_s_ptrs, w3_o_ptrs, act_fp8, act_scale, items, d_num_work, ticket);
+    });
     return cudaGetLastError();
 }
 

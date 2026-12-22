@@ -325,17 +325,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         end_layer <= kNumEncoderLayers && env_batch_invariant_exact() > 0;
     const bool prime_tma = is_hybrid_16k && env_flag_with_alias("DS41_PP_P41H_PRIME_TMA", nullptr, false);
     const bool fresh_w2 = !is_mode2 && env_flag_with_alias("DS41_PP_P41H_W2_FRESH", nullptr, false);
-    auto dispatch_p24a_band = [](bool discard, bool fuse, bool fresh, auto launch) {
-        auto dispatch = [&](auto d, auto f) {
-            if (fresh) launch(d, f, std::true_type{});
-            else launch(d, f, std::false_type{});
-        };
-        auto select_fusion = [&](auto d) {
-            if (fuse) dispatch(d, std::true_type{});
-            else dispatch(d, std::false_type{});
-        };
-        if (discard) select_fusion(std::true_type{});
-        else select_fusion(std::false_type{});
+    // Every prefill W2 kernel but P24A is built for 576.
+    auto w2_width_ok = [&](int inter, bool p24a) {
+        if (ds41::prefill_p24a::prefill_w2_width_ok(inter, p24a)) return true;
+        if (err_out) *err_out = "pp: this routed W2 path has no kernel for expert width " + std::to_string(inter);
+        return false;
     };
     const bool w2_one_fence = ds41::prefill_p24a::env_w2_one_fence();
     const bool p39e_overlap = p39e_encoder && env_flag_with_alias("DS41_PP_P39E_OVERLAP", nullptr, false);
@@ -2081,6 +2075,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         }
         }
 
+        // Mode 2 launches the 576 instances only.
+        if (!w2_width_ok(I_rank, false)) return false;
+
         // Routed W2 at FULL 48 SMs uncontested + L2-hot in-band shared_w2 (ZERO d_shared_out_ DRAM spill!)
         if (use_m96 || use_zipf) {
             rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
@@ -2630,7 +2627,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             p24d::use_p43a(M, H, I_rank_L, p24d::env_p24d_mtile_reuse(), p24d::env_w1w3_p24d_grp(), -1);
         const bool pipe_single = p24d::use_w1w3_pipe_single(
             w1w3_pipe_single_, M, scan_p24d, p43a, sized_p24d, w1w3_pipe_ready_,
-            lw.experts.d_w1_pipe_tmaps && lw.experts.d_w3_pipe_tmaps, p16a_work_cap_, sm_count_);
+            lw.experts.d_w1_pipe_tmaps && lw.experts.d_w3_pipe_tmaps, p16a_work_cap_, sm_count_, I_rank_L);
         // P24D consumes its own queues. Only split W2 can dispense with
         // the joint M128 table. B borrows the idle CED dense table.
         const bool split_scan = ds41::p41h::split_scan(
@@ -2667,19 +2664,21 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     mbA.moe_ag_buf, n_pairs_a, mbB.moe_ag_buf, n_pairs_b,
                     ds41::prefill_p21b::kMoeAgRowBytes, ds41::prefill_p21b::kMoeAgEidsOffset,
                     d_csr_blk_a, d_csr_blk_b);
-                const p24d::CsrWork96 work{
-                    scan_p24d ? static_cast<p24d::P24dWorkItem*>(d_p16a_work_items_) : nullptr,
-                    d_p16a_num_work_, p24d::compute_n_tiles_192(I_rank_L), p16a_work_cap_,
-                    scan_p24d && p24d::env_p24d_mtile_reuse(), sized_p24d, -1, p24d::env_w1w3_p24d_grp(), p43a};
-                auto scan = [&](auto split_tables) {
+                auto scan = [&](auto split_tables, auto inter_w) {
+                    const p24d::CsrWork96T<decltype(inter_w)::value> work{
+                        scan_p24d ? static_cast<p24d::P24dWorkItem*>(d_p16a_work_items_) : nullptr,
+                        d_p16a_num_work_, p24d::compute_n_tiles_192(I_rank_L), p16a_work_cap_,
+                        scan_p24d && p24d::env_p24d_mtile_reuse(), sized_p24d, -1, p24d::env_w1w3_p24d_grp(), p43a};
                     rt_moe_pack_csr_scan_ab_kernel<decltype(split_tables)::value>
                         <<<1, kNumRoutedExperts, 0, stream_>>>(
                             d_csr_blk_a, d_csr_blk_b, d_active_exp_, d_expert_offs_, d_expert_mid_, d_num_active_,
                             a4_mt, 4096, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_, work,
                             d_moe_dense_tile_ei_, d_moe_dense_tile_moff_, d_moe_num_dense_tiles_);
                 };
-                if (split_scan) scan(std::true_type{});
-                else scan(std::false_type{});
+                ds41::prefill_moe::with_tile_width(I_rank_L, [&](auto inter_w) {
+                    if (split_scan) scan(std::true_type{}, inter_w);
+                    else scan(std::false_type{}, inter_w);
+                });
                 rt_moe_pack_csr_scatter_ab_packed_kernel<<<kP16aCsrBlocks, 256, 0, stream_>>>(
                     mbA.moe_ag_buf, n_pairs_a, mbB.moe_ag_buf, n_pairs_b, Ma,
                     ds41::prefill_p21b::kMoeAgRowBytes, ds41::prefill_p21b::kMoeAgEidsOffset,
@@ -2742,7 +2741,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                lw.experts.d_w1_ptrs, lw.experts.d_w3_ptrs,
                                lw.experts.d_s1_ptrs, lw.experts.d_s1_offs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
                                lw.experts.d_w1_pipe_tmaps, lw.experts.d_w3_pipe_tmaps,
-                               d_moe_act_fp8_, d_moe_act_sc_, sm_count_, stream_), "pp W1/W3 pipe", err_out) &&
+                               d_moe_act_fp8_, d_moe_act_sc_, I_rank_L, sm_count_, stream_), "pp W1/W3 pipe", err_out) &&
                            check_cuda(cudaEventRecord(mbB.ev_ready, stream_), "pp W1/W3 pipe done", err_out) &&
                            check_cuda(cudaStreamWaitEvent(comm_stream_, mbB.ev_ready, 0), "pp comm wait W1/W3 pipe", err_out);
                 }
@@ -3465,6 +3464,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 const uint8_t* sh_sc  = d_shared_act_sc_  + static_cast<size_t>(sh_tok_off) * (I_sh / 32);
                 const bool half_sh_inline = band_sh_inline && !sh_precomputed;
                 const auto& h16_dmr_plan = mb.idx ? wire_b : wire_a;
+                if (!w2_width_ok(I_rank, h16_dmr_plan.valid && !resw2 && ds41::prefill_p24a::env_w2_p24a_enabled())) return false;
                 if (mb.idx == 1) {
                     last_prefill_diag_.m1_dmr_valid = h16_dmr_plan.valid ? 1 : 0;
                 }
@@ -3515,7 +3515,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         mb.m, H, I_sh, lw.shared_w2.rows, lw.shared_w2.cols,
                         reinterpret_cast<uintptr_t>(sh_fp8), reinterpret_cast<uintptr_t>(sh_sc),
                         reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
-                        reinterpret_cast<uintptr_t>(lw.shared_w2.scale));
+                        reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
                     if (pp_prof.active() && mb.idx == 1) {
                         pp_prof.gates().p24a_layers += use_p24a_h16;
                         pp_prof.gates().p24a_fused_layers += use_p24a_fused_sh;
@@ -3633,10 +3633,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                             } else if (use_p24a_h16) {
                                 if (pp_prof.active()) pp_prof.gates().w2_one_fence_bands += w2_one_fence && !fresh_w2;
                                 ++w2_fence_launches_[w2_one_fence && !fresh_w2 ? 1 : 0];
-                                auto launch_fence = [&](auto discard, auto fused, auto fresh, auto one_fence) {
+                                auto launch_fence = [&](auto discard, auto fused, auto fresh, auto one_fence, auto inter_w) {
                                     rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
                                                                  false, false, P24aRawTx, decltype(fresh)::value,
-                                                                 decltype(one_fence)::value>
+                                                                 decltype(one_fence)::value, false, decltype(inter_w)::value>
                                         <<<band_sm, 512, 65536, stream_>>>(
                                             d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                                             starts, d_active_exp_, tile_ei, tile_moff, num_tiles,
@@ -3647,13 +3647,13 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                             sh_fp8, sh_sc, lw.shared_w2.weight, lw.shared_w2.scale, mb.m, 0,
                                             ds41::p37b::reuse_w2_weights());
                                 };
-                                auto launch = [&](auto discard, auto fused, auto fresh) {
+                                auto launch = [&](auto discard, auto fused, auto fresh, auto inter_w) {
                                     if constexpr (!decltype(fresh)::value) {
-                                        if (w2_one_fence) return launch_fence(discard, fused, fresh, std::true_type{});
+                                        if (w2_one_fence) return launch_fence(discard, fused, fresh, std::true_type{}, inter_w);
                                     }
-                                    launch_fence(discard, fused, fresh, std::false_type{});
+                                    launch_fence(discard, fused, fresh, std::false_type{}, inter_w);
                                 };
-                                dispatch_p24a_band(h16_discard, fuse_band, fresh_w2, launch);
+                                ds41::prefill_p24a::dispatch_p24a_band(h16_discard, fuse_band, fresh_w2, I_rank, launch);
                             } else if (h16_discard) {
                                 if (!use_tma_w2_h16 || !ds41::prefill_moe_tma::launch_prefill_moe_w2_tma<false, true, true, 0>(
                                         d_moe_act_fp8_, d_moe_act_sc_, static_cast<size_t>(M) * kTopK,
@@ -4124,7 +4124,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     M, H, I_sh, lw.shared_w2.rows, lw.shared_w2.cols,
                     reinterpret_cast<uintptr_t>(d_shared_act_fp8_), reinterpret_cast<uintptr_t>(d_shared_act_sc_),
                     reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
-                    reinterpret_cast<uintptr_t>(lw.shared_w2.scale));
+                    reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
                 const bool use_p24b_m1 = p24b_candidate && can_fuse_sh;
                 const bool use_p24a_m1 = p24a_candidate && !use_p24b_m1;
                 const bool use_p24a_fused_sh = use_p24a_m1 && can_fuse_sh;
@@ -4152,15 +4152,17 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         }
                     }
                 }
+                if (!w2_width_ok(I_rank, use_p24a_m1 && (m1_dmr_plan.valid || (m1_staged_candidate && !m1_use_l2pin)))) return false;
                 const bool m1_discard = ds41::prefill_p16b::env_w2_band_discard_l2();
                 // With no ring and q_rows=M every token maps to local row
                 // tok. Reuse the same epilogue for the staged [M,band_cols]
                 // buffer, then let the existing A/B collectives consume it.
                 auto launch_m1_p24a = [&](int blocks, float* dst, uint32_t* ctr, int nt, int count,
                                           int width, int bd, const ds41::comm::GpuRingDevState* ring, bool fuse_band) {
-                    auto launch = [&](auto discard, auto fused, auto fresh) {
+                    auto launch = [&](auto discard, auto fused, auto fresh, auto inter_w) {
                         rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
-                                                     false, false, P24aRawTx, decltype(fresh)::value>
+                                                     false, false, P24aRawTx, decltype(fresh)::value,
+                                                     false, false, decltype(inter_w)::value>
                             <<<blocks, 512, 65536, stream_>>>(
                                 d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                                 d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
@@ -4172,7 +4174,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                 d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2.weight, lw.shared_w2.scale, M, 0,
                                 ds41::p37b::reuse_w2_weights());
                     };
-                    dispatch_p24a_band(m1_discard, fuse_band, fresh_w2, launch);
+                    ds41::prefill_p24a::dispatch_p24a_band(m1_discard, fuse_band, fresh_w2, I_rank, launch);
                 };
                 if (m1_dmr_plan.valid) {
                     // Pass 16B Mode 1 Direct-MR Slot-5 TX + In-Band shared_w2 + Stitch-Free Split-AB RS!

@@ -86,6 +86,11 @@ static void test_widths() {
     for (int r = 0; r < 3; ++r) CHECK(tp::moe_inter_range(r, 3).size() == w2::kTp3InterPerRank);
     for (int k : {512, 576, 768}) CHECK(w2::p13c_width(k));
     for (int k : {0, 21, 1152, 2304}) CHECK(!w2::p13c_width(k));
+    // The tiled prefill kernels: instances for 576 and 768, and 576 for every other width.
+    for (int k : {0, 192, 512, 576, 672, 768, 1152, 2304}) {
+        CHECK(prefill_moe::has_tile_kernels(k) == (k == 576 || k == 768));
+        CHECK(prefill_moe::with_tile_width(k, [](auto w) { return int(w()); }) == (k == 768 ? 768 : 576));
+    }
     std::printf("[PASS] test_widths\n");
 }
 

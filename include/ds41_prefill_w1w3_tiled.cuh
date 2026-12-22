@@ -38,6 +38,7 @@
 
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
+#include "ds41_moe_w2_geom.hpp"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_prefill_compact_queues.hpp"
 #include "ds41_prefill_moe_tma.cuh"
@@ -89,7 +90,7 @@ inline bool env_w1w3_p43a() noexcept {
 inline constexpr bool use_p43a(int m, int h, int i, bool reuse, int group, int cutoff) noexcept {
     // Each expert's row count bounds its last tile, so M need not be a power
     // of two. The TMA and P24D gates set the automatic minimum of 4096.
-    return m >= kP43aMinM && m <= kP43aMaxM && h == 5120 && i == 576 &&
+    return m >= kP43aMinM && m <= kP43aMaxM && h == 5120 && ds41::prefill_moe::has_tile_kernels(i) &&
            !reuse && group == 1 && cutoff < 0;
 }
 
@@ -166,24 +167,31 @@ DS41_P24D_HD int build_work_96(const int32_t* expert_offs, int n_act, int n_tile
 }
 
 // P43A: mix weight-streaming, single-tile experts with multi-tile experts
-// in the same 48-CTA wave. Each wave holds 16 M tiles x three N panels.
+// in the same 48-CTA wave. Each wave holds 16 M tiles x three N panels at
+// width 576 and 12 x four at 768. The panel count comes from InterWidth, so
+// a queue must be built by the instance of the width that will read it.
 // One prefix suffices: <= 1408 M tiles in either half, including padding.
 DS41_P24D_HD int p43a_count(int rows) noexcept {
     return rows > 96 ? (rows + 95) / 96 : (int(rows > 0) << 16);
 }
 
+template <int InterWidth = 576>
 DS41_P24D_HD int p43a_blocks(int total) noexcept {
-    return 3 * ((total & 65535) + (total >> 16));
+    return (InterWidth / kW1W3P24dNTile) * ((total & 65535) + (total >> 16));
 }
 
+template <int InterWidth = 576>
 DS41_P24D_HD void emit_p43a(int ei, int rows, int begin, int total, int limit,
                             P24dWorkItem* out) noexcept {
+    constexpr int NT = InterWidth / kW1W3P24dNTile;  // N panels per M tile
+    constexpr int PER = 48 / NT;                     // M tiles per wave
+    static_assert(ds41::prefill_moe::has_tile_kernels(InterWidth) && InterWidth % kW1W3P24dNTile == 0 && PER * NT == 48);
     if (rows <= 0) return;
     const int hot = total & 65535, cold = total >> 16;
-    const int share = (16 * hot + (hot + cold) / 2) / (hot + cold);
-    const int hot_run = (share == 0 && hot) ? 1 : (share == 16 && cold) ? 15 : share;
+    const int share = (PER * hot + (hot + cold) / 2) / (hot + cold);
+    const int hot_run = (share == 0 && hot) ? 1 : (share == PER && cold) ? PER - 1 : share;
     const bool multi = rows > 96;
-    const int run = multi ? hot_run : 16 - hot_run;
+    const int run = multi ? hot_run : PER - hot_run;
     const int other = multi ? cold : hot;
     int idx = multi ? (begin & 65535) : (begin >> 16);
     const int tiles = (rows + 95) / 96;
@@ -191,13 +199,13 @@ DS41_P24D_HD void emit_p43a(int ei, int rows, int begin, int total, int limit,
     for (int first = 0; first < tiles;) {
         // Hot run first, then cold. Clamp the opposite prefix once that
         // class runs out so the last waves have no holes or dummy CTAs.
-        const int before = (wave + int(!multi)) * (16 - run);
-        int pos = 3 * (idx + (before < other ? before : other));
+        const int before = (wave + int(!multi)) * (PER - run);
+        int pos = NT * (idx + (before < other ? before : other));
         const int room = (wave + 1) * run - idx;
         const int end = first + room < tiles ? first + room : tiles;
         // Keep equal weight panels adjacent, but bound X reuse distance
-        // across the three N panels even for a very large expert.
-        for (int n = 0; n < 3; ++n)
+        // across the N panels even for a very large expert.
+        for (int n = 0; n < NT; ++n)
             for (int j = first; j < end && pos < limit; ++j)
                 out[pos++] = {96 * j, uint16_t(ei), uint16_t(n)};
         idx += end - first;
@@ -236,8 +244,8 @@ inline constexpr int compute_max_work_items(int M, int I_rank, int num_experts =
 
 // With whole small experts removed, the tightest case is two tiles for
 // 97 rows. The P41H bound of at least 65 rows per tile no longer applies.
-inline constexpr int p43a_sized_blocks(int m, int limit) noexcept {
-    const int blocks = (2 * m * ds41::kTopK / 97) * 3;
+inline constexpr int p43a_sized_blocks(int m, int n_tiles, int limit) noexcept {
+    const int blocks = (2 * m * ds41::kTopK / 97) * n_tiles;
     return blocks < limit ? blocks : limit;
 }
 
@@ -555,7 +563,9 @@ struct ScaleRowSmemM1 {
 // ============================================================================
 // The joint CSR scan already has the compact expert ID and A+B row
 // count. Reuse its CTA to emit exactly the standalone N-major table.
-struct CsrWork96 {
+// InterWidth only shapes the P43A queue; the other queues take n_tiles.
+template <int InterWidth = 576>
+struct CsrWork96T {
     P24dWorkItem* items;
     int32_t* num_work;
     int n_tiles;
@@ -592,8 +602,8 @@ struct CsrWork96 {
         __shared__ int sums[12];
         if (p43a) {
             const auto q = ds41_expert_prefix(p43a_count(rows), sums);
-            if (threadIdx.x == 0) *num_work = min(p43a_blocks(q.total), capacity);
-            emit_p43a(ei, rows, q.begin, q.total, capacity, items);
+            if (threadIdx.x == 0) *num_work = min(p43a_blocks<InterWidth>(q.total), capacity);
+            emit_p43a<InterWidth>(ei, rows, q.begin, q.total, capacity, items);
             return;
         }
         const auto work = ds41_expert_prefix(work_count_96(rows, n_tiles, reuse, group), sums);
@@ -602,6 +612,9 @@ struct CsrWork96 {
     }
 };
 
+using CsrWork96 = CsrWork96T<>;
+
+template <int InterWidth = 576>
 static __global__ void rt_p24d_build_work_96_kernel(
     const int32_t* __restrict__ expert_offs,
     const int32_t* __restrict__ d_num_active,
@@ -627,7 +640,7 @@ static __global__ void rt_p24d_build_work_96_kernel(
             *sparse_ctr = 0;
         }
     }
-    CsrWork96{out_items, out_num_work, n_tiles, max_work, reuse, sized, sparse_cutoff, group, p43a}(ei, rows);
+    CsrWork96T<InterWidth>{out_items, out_num_work, n_tiles, max_work, reuse, sized, sparse_cutoff, group, p43a}(ei, rows);
 }
 
 // ============================================================================
@@ -1483,13 +1496,15 @@ inline void launch_prefill_moe_w1w3_p24d(
     const int limit = reuse ? ds41::kNumRoutedExperts * n_tiles
                             : compute_max_work_items(M, I_rank, ds41::kNumRoutedExperts, group);
     const int max_work = !sized ? (limit < work_cap ? limit : work_cap)
-                         : p43a ? p43a_sized_blocks(M, limit)
+                         : p43a ? p43a_sized_blocks(M, n_tiles, limit)
                                 : p41h::sized_main_blocks(M, n_tiles, limit);
     auto* witems = static_cast<P24dWorkItem*>(d_work_items_buf);
     if (!work_ready) {
-        rt_p24d_build_work_96_kernel<<<1, ds41::kNumRoutedExperts, 0, stream>>>(
-            expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
-            sized, sparse_cutoff, nullptr, nullptr, nullptr, group, p43a);
+        ds41::prefill_moe::with_tile_width(I_rank, [&](auto w) {
+            rt_p24d_build_work_96_kernel<decltype(w)::value><<<1, ds41::kNumRoutedExperts, 0, stream>>>(
+                expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
+                sized, sparse_cutoff, nullptr, nullptr, nullptr, group, p43a);
+        });
     }
 
     const bool use_stack = w1w3_stack_valid && ((I_rank % 96) == 0);
@@ -1597,14 +1612,16 @@ inline cudaError_t launch_prefill_moe_w1w3_p24d_4way(
     const int limit = reuse ? ds41::kNumRoutedExperts * n_tiles
                             : compute_max_work_items(M, I_rank, ds41::kNumRoutedExperts, group);
     const int max_work = !sized ? (limit < work_cap ? limit : work_cap)
-                         : p43a ? p43a_sized_blocks(M, limit)
+                         : p43a ? p43a_sized_blocks(M, n_tiles, limit)
                                 : p41h::sized_main_blocks(M, n_tiles, limit);
     auto* witems = static_cast<P24dWorkItem*>(d_work_items_buf);
     cudaError_t lerr = cudaSuccess;
     if (!work_ready) {
-        rt_p24d_build_work_96_kernel<<<1, ds41::kNumRoutedExperts, 0, stream>>>(
-            expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
-            sized, -1, nullptr, nullptr, nullptr, group, p43a);
+        ds41::prefill_moe::with_tile_width(I_rank, [&](auto w) {
+            rt_p24d_build_work_96_kernel<decltype(w)::value><<<1, ds41::kNumRoutedExperts, 0, stream>>>(
+                expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
+                sized, -1, nullptr, nullptr, nullptr, group, p43a);
+        });
         if ((lerr = cudaGetLastError()) != cudaSuccess) return lerr;
     }
 
