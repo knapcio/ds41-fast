@@ -19,12 +19,12 @@ namespace g16 = ds41::lmhead_g16;
 namespace {
 
 void switch_and_sizes() {
-    for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) CHECK(dg::parse_enabled(v)); // on by default
-    for (const char* v : {"0", "2", "01", "1 ", "on", "true"}) CHECK(!dg::parse_enabled(v));
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "01", "1 ", "on", "true"}) CHECK(!dg::parse_enabled(v));
+    CHECK(dg::parse_enabled("1"));
     unsetenv("DS41_DSPARK_HEAD_G16");
-    CHECK(dg::env_enabled());
-    setenv("DS41_DSPARK_HEAD_G16", "0", 1);
     CHECK(!dg::env_enabled());
+    setenv("DS41_DSPARK_HEAD_G16", "1", 1);
+    CHECK(dg::env_enabled());
     unsetenv("DS41_DSPARK_HEAD_G16");
 
     static_assert(dg::kMaxRows == 56, "64 rows and more did not pay on a GB10");

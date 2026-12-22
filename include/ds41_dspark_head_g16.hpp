@@ -47,8 +47,8 @@ inline constexpr int kScanWarps  = 16;
 static_assert(kCapSmall <= kMaxCap && kCapMid <= kMaxCap && kCapWide <= kMaxCap);
 static_assert(kCapSmall % 8 == 0 && kCapMid % 8 == 0 && kCapWide % 8 == 0, "one tensor-core CTA takes 8 tokens");
 
-// On by default: unset, empty or "1" is on, anything else is off.
-inline constexpr bool parse_enabled(const char* v) noexcept { return g16::parse_enabled(v); }
+// Opt-in (default 0): only "1" turns it on.
+inline constexpr bool parse_enabled(const char* v) noexcept { return conc_unify::parse_strict_opt_in(v); }
 inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_DSPARK_HEAD_G16")); }
 
 inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept {
