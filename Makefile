@@ -1357,6 +1357,23 @@ test-prefix-micro-cont-band-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	DS41_PREFILL_CUBLASLT=0 DS41_PREFIX_CLASS_MIN_M=1025 ./$< $(MICRO_1025_ARGS)
 	DS41_PREFILL_CUBLASLT=0 DS41_PREFIX_CLASS_MIN_M=1025 MINV_GLP=1 ./$< $(MICRO_1025_ARGS)
 
+# DS41_L20_CKPT: prompts that leave a cached prompt before its end, resumed from its Layer-20 checkpoint,
+# against a cold prefill, byte for byte. Same rig and memory need as above. Arguments: see the test.
+.PHONY: test-l20-ckpt-gpu bench-l20-ckpt-gpu
+$(BUILD)/test_l20_ckpt_gpu: tests/test_l20_ckpt_gpu.cu tests/test_prefill_m_invariance_gpu.cu tests/test_p24b_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Itests $< $(MINV_OBJS) -lpthread -ldl -o $@
+L20_ARGS ?= 20000:1,64,100,280,512,1024,1025,1645,2600,5000 20000@700:280,1100 20001:280 17000:280 2000:280 700:100 \
+	33000:100,1024 24097:280 28000:512 chain:20000:300,300,300,300 chain:32600:100,280,512 replay:26000:280 sliced:20000:280 broken:20000:280,2600
+L20_P32K_ARGS ?= p32k:28000:280 p32k:32768:100 p32k:36000:280
+test-l20-ckpt-gpu: $(BUILD)/test_l20_ckpt_gpu
+	MINV_REQUIRE_CUBLASLT=1 ./$< $(L20_ARGS)
+	MINV_REQUIRE_CUBLASLT=1 MINV_GLP=1 ./$< $(L20_ARGS)
+	./$< $(L20_P32K_ARGS)
+	MINV_GLP=1 ./$< $(L20_P32K_ARGS)
+L20_BENCH_ARGS ?= bench:20000:100,280,512,1024 bench:64000:100,280,512,1024 bench:128000:100,280,512,1024
+bench-l20-ckpt-gpu: $(BUILD)/test_l20_ckpt_gpu
+	./$< $(L20_BENCH_ARGS)
+
 # The same with production's DS41_PREFILL_CUBLASLT=1. The continuation never uses cuBLASLt; the cold
 # chunk that covers its rows does when a rank gets more than 1,024 rows at once, that is with 4,097 to
 # 7,167 rows or more than 8,192. The target fails if cuBLASLt never ran (library missing).
