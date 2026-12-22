@@ -38,8 +38,10 @@ int32_t legacy_pack(int count, int blk, int slot_k) {
 
 void test_flag() {
     unsetenv(kFlag);
-    CHECK(!env_dspark_k7_protect_mask());
-    for (const char* v : {"", "0", "off", "false", "2", "10", "-1", " 1", "ON "}) {
+    CHECK(env_dspark_k7_protect_mask()); // default since v0.13.0
+    setenv(kFlag, "", 1);
+    CHECK(env_dspark_k7_protect_mask());
+    for (const char* v : {"0", "off", "false", "2", "10", "-1", " 1", "ON "}) {
         setenv(kFlag, v, 1);
         CHECK(!env_dspark_k7_protect_mask());
     }

@@ -1,8 +1,11 @@
+#include "ds41_c1_opt_tree.hpp"
 #include "ds41_ced_w2_tiled.cuh"
+#include "ds41_conc_unify.hpp"
 #include "ds41_decode_graph.hpp"
 #include "ds41_dspark_svd_head.cuh"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
+#include "ds41_predraft_compact.hpp"
 #include "ds41_prefill_superbatch.cuh"
 #include "ds41_startup_agree.hpp"
 
@@ -607,6 +610,36 @@ int main() {
         CHECK(ds41::verify_cluster_agreement(c_c1.data(), 4, &err));
         c_c1[1].binary_digest_u64 = base_d;
         assert_fails_with(c_c1, "rank 1", "binary_digest_u64");
+
+        // v0.13.0 speculation defaults: each one is in the digest, so a rank that runs with one of
+        // them at 0 is named at startup. All four at 0 give the v0.12.0 digest.
+        {
+            const char* const names[] = {"DS41_C1_OPT_TREE", "DS41_DSPARK_C8_ADAPT_BLK", "DS41_DSPARK_C2_ADAPT_K7",
+                                         "DS41_DSPARK_K7_PROTECT_MASK"};
+            const auto digest = [&] {
+                uint64_t d = ds41::conc_unify::fold_startup_agreement(
+                    base_d, ds41::conc_unify::startup_tag(ds41::conc_unify::EffectiveConfig::from_env()));
+                d ^= ds41::c1::OptTreeConfig::from_env().digest_u64();
+                return ds41::predraft_p27d::fold_dspark_k7_protect_agreement(
+                    d, ds41::predraft_p27d::env_dspark_k7_protect_mask());
+            };
+            for (const char* n : names) unsetenv(n);
+            const uint64_t shipped = digest();
+            for (const char* n : names) {
+                setenv(n, "1", 1);
+                CHECK(digest() == shipped);
+                setenv(n, "0", 1);
+                auto c_spec = make_cluster(true);
+                for (auto& r : c_spec) r.binary_digest_u64 = shipped;
+                CHECK(ds41::verify_cluster_agreement(c_spec.data(), 4, &err));
+                c_spec[3].binary_digest_u64 = digest();
+                assert_fails_with(c_spec, "rank 3", "binary_digest_u64");
+                unsetenv(n);
+            }
+            for (const char* n : names) setenv(n, "0", 1);
+            CHECK(digest() == ds41::conc_unify::fold_startup_agreement(base_d, 0x9B2B4AF86936419DULL));
+            for (const char* n : names) unsetenv(n);
+        }
 
         // DS41_PREFILL_SRTF / DS41_C64_COPY_ONLY: each combination has its own digest, and one rank
         // with another value of either is named.

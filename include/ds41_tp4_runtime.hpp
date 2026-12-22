@@ -3162,7 +3162,7 @@ private:
         bool prefill_attn_opt  = false;
         bool binv_exact        = false;
         int  binv_exact_val    = 0;
-        bool k7_protect_mask   = false; // DS41_DSPARK_K7_PROTECT_MASK
+        bool k7_protect_mask   = true;  // DS41_DSPARK_K7_PROTECT_MASK (default 1 since v0.13.0)
     };
     bool dspark_pdl_for_m(int M) const noexcept {
         return dspark_cfg_.decode_pdl && M > 0 && M <= 16;

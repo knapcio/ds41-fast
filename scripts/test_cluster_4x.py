@@ -357,7 +357,8 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(f"{older} ({lib})" in self.stderr, old, self.stderr)
         for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M",
                      "DS41_PREFIX_MICRO_CONT", "DS41_CSA2_SHARED_BIGM", "DS41_DECODE_M32_FAST",
-                     "DS41_PREFILL_INDEXER_Q8"):
+                     "DS41_PREFILL_INDEXER_Q8", "DS41_C1_OPT_TREE", "DS41_DSPARK_C8_ADAPT_BLK",
+                     "DS41_DSPARK_C2_ADAPT_K7", "DS41_DSPARK_K7_PROTECT_MASK"):
             with self.subTest(flag=flag):
                 self.invoke(config=f"DS41_ENV=({flag}=0)\n")
                 self.assertIn(f"{disabled} ({flag}=0)", self.stderr)
@@ -367,7 +368,9 @@ class LauncherTests(unittest.TestCase):
         self.assertIn(f"{disabled} ({legacy})", self.stderr)
         for env in ("DS41_C64_K0_MIN_SLOTS=0 DS41_PREFIX_CLASS_MIN_M=7168 DS41_PREFIX_MICRO_CONT=1",
                     "DS41_CSA2_SHARED_BIGM=1",
-                    "DS41_DECODE_M32_FAST=6 DS41_PREFILL_INDEXER_Q8=1 DS41_H16_HOIST_SHARED_W2_A=0"):
+                    "DS41_DECODE_M32_FAST=6 DS41_PREFILL_INDEXER_Q8=1 DS41_H16_HOIST_SHARED_W2_A=0",
+                    "DS41_C1_OPT_TREE=1 DS41_DSPARK_C8_ADAPT_BLK=1 DS41_DSPARK_C2_ADAPT_K7=1 DS41_DSPARK_K7_PROTECT_MASK=1",
+                    "DS41_C1_RDMA_STRIPE=0 DS41_LMHEAD_G16=0"):
             with self.subTest(env=env):
                 self.invoke(config=f"DS41_ENV=({env})\n")
                 self.assertNotIn(disabled, self.stderr)

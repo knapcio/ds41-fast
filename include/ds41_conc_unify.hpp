@@ -294,14 +294,20 @@ inline constexpr int resolve_conc_b18_row_cap(int active_slots, bool conc_unify,
     return (b18_rows > kUnifyMidConcRowCap) ? kUnifyMidConcRowCap : b18_rows;
 }
 
-// Draft depth from recent acceptance (ds41_dspark_adapt_blk.hpp). Both default 0; only "1" enables them,
-// with or without DS41_CONC_UNIFY. They act only on steps planned by DS41_PROFILED_BUDGET.
+// Draft depth from recent acceptance (`DS41_DSPARK_C8_ADAPT_BLK`, `DS41_DSPARK_C2_ADAPT_K7`, see
+// ds41_dspark_adapt_blk.hpp). They act only on steps planned by DS41_PROFILED_BUDGET.
+//   - Explicit "1" ALWAYS turns a switch on; any other explicit value turns it off.
+//   - Otherwise on under DS41_CONC_UNIFY=1 (since v0.13.0), off under DS41_CONC_UNIFY=0.
+inline constexpr bool resolve_dspark_adapt(bool conc_unify, const char* env_val) noexcept {
+    return (env_val == nullptr || env_val[0] == '\0') ? conc_unify : parse_strict_opt_in(env_val);
+}
+
 inline bool env_dspark_c8_adapt_blk() noexcept {
-    return parse_strict_opt_in(std::getenv("DS41_DSPARK_C8_ADAPT_BLK"));
+    return resolve_dspark_adapt(env_conc_unify(), std::getenv("DS41_DSPARK_C8_ADAPT_BLK"));
 }
 
 inline bool env_dspark_c2_adapt_k7() noexcept {
-    return parse_strict_opt_in(std::getenv("DS41_DSPARK_C2_ADAPT_K7"));
+    return resolve_dspark_adapt(env_conc_unify(), std::getenv("DS41_DSPARK_C2_ADAPT_K7"));
 }
 
 struct EffectiveConfig {
@@ -333,8 +339,8 @@ struct EffectiveConfig {
         c.profiled_budget_max_c   = resolve_profiled_budget_max_c(c.conc_unify, std::getenv("DS41_PROFILED_BUDGET_MAX_C"));
         c.profiled_budget_max_m   = resolve_profiled_budget_max_m(c.conc_unify, std::getenv("DS41_PROFILED_BUDGET_MAX_M"));
         c.dspark_m3_allow_m16     = resolve_dspark_m3_allow_m16(c.conc_unify, std::getenv("DS41_DSPARK_MOE_M3_MAX_M"));
-        c.dspark_c8_adapt_blk     = env_dspark_c8_adapt_blk();
-        c.dspark_c2_adapt_k7      = env_dspark_c2_adapt_k7();
+        c.dspark_c8_adapt_blk     = resolve_dspark_adapt(c.conc_unify, std::getenv("DS41_DSPARK_C8_ADAPT_BLK"));
+        c.dspark_c2_adapt_k7      = resolve_dspark_adapt(c.conc_unify, std::getenv("DS41_DSPARK_C2_ADAPT_K7"));
         return c;
     }
 

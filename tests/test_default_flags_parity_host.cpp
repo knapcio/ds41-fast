@@ -27,6 +27,7 @@
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_l2pf_windows.hpp"
+#include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_moe_tetris.hpp"
@@ -43,6 +44,7 @@
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_wormhole_roce.hpp"
 #include "ds41_ytree_cont.hpp"
 
 #include <cassert>
@@ -143,6 +145,11 @@ int main() {
         "DS41_KV_BATCH_SNAPSHOT",
         "DS41_DSPARK_PROLOGUE_COMMIT_FIX",
         "DS41_DSPARK_K7_PROTECT_MASK",
+        "DS41_DSPARK_C8_ADAPT_BLK",
+        "DS41_DSPARK_C2_ADAPT_K7",
+        "DS41_CONC_UNIFY",
+        "DS41_C1_RDMA_STRIPE",
+        "DS41_LMHEAD_G16",
         "DS41_MULTISLOT_SYNC_OPT",
         "DS41_PREFILL_SRTF",
         "DS41_C64_COPY_ONLY",
@@ -234,7 +241,6 @@ int main() {
         assert(std::fabs(dcc.p_thresh - 0.75) < 1e-9);
         assert(std::fabs(dcc.max_temp - 0.70) < 1e-9);
         assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == false);
-        assert(ds41::predraft_p27d::env_dspark_k7_protect_mask() == false);
         assert(ds41::routing::env_w4_prune_stats_enabled() == false);
     }
     // v0.11.0 promoted defaults: C1 adaptive depth/PLD, Target LM Head PDL, and A3 KV batch snapshot.
@@ -277,6 +283,16 @@ int main() {
         assert(cost.forward_ms(1, 8) == 28.6f && cost.forward_ms(64, 8) == 132.3f);
         assert(cost.tail_ms_per_row == 0.8f);
     }
+    // v0.13.0: joint C=1 depth and sibling plan, and draft depth from recent acceptance at C=2..16 with
+    // protected slots in blocks above five. The striped C=1 AllReduce and the 4-bit LM head stay opt-in.
+    assert(ds41::c1::OptTreeConfig::from_env().enabled == true);
+    assert(ds41::c1::OptTreeConfig{}.enabled == true);
+    assert(ds41::c1::OptTreeConfig::from_env().digest_u64() != 0ULL);
+    assert(ds41::conc_unify::env_dspark_c8_adapt_blk() == true);
+    assert(ds41::conc_unify::env_dspark_c2_adapt_k7() == true);
+    assert(ds41::predraft_p27d::env_dspark_k7_protect_mask() == true);
+    assert(ds41::wormhole::c1_rdma_stripe_env() == false);
+    assert(ds41::lmhead_g16::env_enabled() == false);
     // Sequence-parallel prefill starts at 640 rows. BINV=1 can raise that, but not lower it.
     for (const auto& [text, binv0, binv1] : {std::tuple<const char*, int, int>{nullptr, 640, 640}, {"", 640, 640},
                                              {"1025", 1025, 1025}, {"300", 300, 640}, {"0", 256, 640}, {"8192", 8192, 8192}}) {
@@ -380,10 +396,6 @@ int main() {
     assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == true);
     setenv("DS41_C1_C2T_CALIB", "0", 1);
     assert(ds41::routing::C2TCalibratorConfig::from_env().enabled == false);
-    setenv("DS41_C1_OPT_TREE", "1", 1);
-    assert(ds41::c1::OptTreeConfig::from_env().enabled == true);
-    setenv("DS41_C1_OPT_TREE", "0", 1);
-    assert(ds41::c1::OptTreeConfig::from_env().enabled == false);
     // Strict boolean parsing for DS41_PP_W1W3_P43A: unset/empty/"1" -> true, malformed -> false.
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a(nullptr) == true);
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("") == true);
@@ -433,6 +445,17 @@ int main() {
     for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", false}}) {
         setenv("DS41_H16_HOIST_SHARED_W2_A", text, 1);
         assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == want);
+    }
+    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"2", false}, {"", true}}) {
+        setenv("DS41_C1_OPT_TREE", text, 1);
+        assert(ds41::c1::OptTreeConfig::from_env().enabled == want);
+        assert((ds41::c1::OptTreeConfig::from_env().digest_u64() != 0ULL) == want);
+        setenv("DS41_DSPARK_K7_PROTECT_MASK", text, 1);
+        assert(ds41::predraft_p27d::env_dspark_k7_protect_mask() == want);
+        setenv("DS41_DSPARK_C8_ADAPT_BLK", text, 1);
+        assert(ds41::conc_unify::env_dspark_c8_adapt_blk() == want);
+        setenv("DS41_DSPARK_C2_ADAPT_K7", text, 1);
+        assert(ds41::conc_unify::env_dspark_c2_adapt_k7() == want);
     }
     setenv("DS41_PREFIX_INFLIGHT_SHARE", "0", 1);
     assert(ds41::prefix_resume::inflight_share_enabled_from_env() == false);

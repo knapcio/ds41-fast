@@ -3876,7 +3876,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     draft_confs[base_off] >= 0.0f) {
                     const int k_orig = dec_slots[0].k_slot;
                     int k_star = 0;
-                    // Opt-in: choose the depth and its siblings together (ds41_c1_opt_tree.hpp).
+                    // DS41_C1_OPT_TREE: choose the depth and its siblings together (ds41_c1_opt_tree.hpp).
                     ds41::c1::OptTreePlan opt_tree{};
                     if (engine->c1_opt_tree_cfg.enabled && engine->c1_tree_cost_v2.enabled &&
                         engine->c1_tree_cost_v2.closed_loop && use_gumbel_top8_step && fork_top2_ready &&

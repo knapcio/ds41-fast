@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // include/ds41_c1_opt_tree.hpp — Joint depth + sibling planner for greedy C=1
-//   Opt-in: DS41_C1_OPT_TREE=1 (default 0 = the shipped planner, unchanged)
+//   DS41_C1_OPT_TREE (default 1 since v0.13.0; 0 = the v0.12.0 planner, unchanged)
 //
 // T > 0 already plans depth and siblings together (routing::Planner). T = 0 does
 // not: it picks the primary depth K as if no sibling existed, then a fixed gate
@@ -19,6 +19,8 @@
 // taking the best ones above the row price is exact, and scanning K covers every
 // admissible (K, forks) pair. tests/test_c1_opt_tree_host.cpp checks this against
 // enumeration.
+//
+// Below, "shipped" is the v0.12.0 planner, which this one falls back to.
 //
 // Confident long chains keep the shipped plan: the shipped depth rule verifies
 // kKeepShippedFromK or more drafted tokens and the confidence head expects all of
@@ -71,15 +73,15 @@ inline constexpr int    kKeepShippedFromK = 5;
 inline constexpr double kKeepShippedReach = 0.4;
 
 struct OptTreeConfig {
-    bool enabled = false; // DS41_C1_OPT_TREE
+    bool enabled = true; // DS41_C1_OPT_TREE (unset, empty or "1" = on, anything else = off)
 
     static OptTreeConfig from_env() noexcept {
         OptTreeConfig cfg{};
-        cfg.enabled = opt_in(std::getenv("DS41_C1_OPT_TREE"));
+        cfg.enabled = default_on(std::getenv("DS41_C1_OPT_TREE"));
         return cfg;
     }
 
-    // Startup agreement tag over the weights and the limits; 0 when off, so the default digest is unchanged.
+    // Startup agreement tag over the weights and the limits; 0 when off, so the v0.12.0 digest is unchanged.
     uint64_t digest_u64() const noexcept {
         if (!enabled) return 0ULL;
         uint64_t h = 14695981039346656037ULL;

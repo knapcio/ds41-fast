@@ -109,7 +109,8 @@ inline int resolve_dspark_body_blk(
     return blk;
 }
 
-// Protected slots (`DS41_DSPARK_K7_PROTECT_MASK=1`, default 0). DSpark was trained on blocks of five.
+// Protected slots (`DS41_DSPARK_K7_PROTECT_MASK`, default 1 since v0.13.0, `0` disables). DSpark was
+// trained on blocks of five.
 // In a block of 6..8, every row attends to every noise key, so slots 0..4 no longer see their trained
 // context. With the mask, queries 0..4 see draft keys 0..4 only and queries 5..7 still see the whole
 // block. Slots 0..4 then get the attention context of a K=5 draft. Offline replay at a fixed K=7:
@@ -117,8 +118,9 @@ inline int resolve_dspark_body_blk(
 // Only proposals change: the target verifier still decides every token. All ranks must agree, because
 // each rank computes its own heads.
 inline bool parse_dspark_k7_protect_str(const char* raw) noexcept {
-    return raw && (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
-                   std::strcmp(raw, "yes") == 0 || std::strcmp(raw, "on") == 0);
+    if (!raw || raw[0] == '\0') return true;
+    return std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
+           std::strcmp(raw, "yes") == 0 || std::strcmp(raw, "on") == 0;
 }
 
 inline bool env_dspark_k7_protect_mask() noexcept {

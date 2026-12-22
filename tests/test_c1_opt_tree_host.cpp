@@ -85,11 +85,13 @@ bool same(const OptTreePlan& a, const OptTreePlan& b) {
 
 void test_flag_and_digest() {
     unsetenv("DS41_C1_OPT_TREE");
-    CHECK(!OptTreeConfig::from_env().enabled, "default is off");
-    CHECK(OptTreeConfig::from_env().digest_u64() == 0ULL, "off leaves the startup digest unchanged");
-    for (const char* v : {"", "0", "2", "10", "true", "garbage"}) {
+    CHECK(OptTreeConfig::from_env().enabled, "default is on since v0.13.0");
+    setenv("DS41_C1_OPT_TREE", "", 1);
+    CHECK(OptTreeConfig::from_env().enabled, "empty counts as unset");
+    for (const char* v : {"0", "2", "10", "true", "garbage"}) {
         setenv("DS41_C1_OPT_TREE", v, 1);
-        CHECK(!OptTreeConfig::from_env().enabled, "only \"1\" enables the planner");
+        CHECK(!OptTreeConfig::from_env().enabled, "any other value than \"1\" disables the planner");
+        CHECK(OptTreeConfig::from_env().digest_u64() == 0ULL, "off leaves the startup digest unchanged");
     }
     setenv("DS41_C1_OPT_TREE", "1", 1);
     const OptTreeConfig on = OptTreeConfig::from_env();

@@ -51,32 +51,45 @@ double uniform(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
 
 void test_flags() {
     const char* names[] = {"DS41_DSPARK_C8_ADAPT_BLK", "DS41_DSPARK_C2_ADAPT_K7"};
+    unsetenv("DS41_CONC_UNIFY");
     for (const char* n : names) unsetenv(n);
+    const auto both = cu::EffectiveConfig::from_env(); // default since v0.13.0
+    REQUIRE(both.dspark_c8_adapt_blk && both.dspark_c2_adapt_k7);
+    for (const char* on : {"", "1"}) {
+        for (const char* n : names) setenv(n, on, 1);
+        REQUIRE(cu::startup_tag(cu::EffectiveConfig::from_env()) == cu::startup_tag(both));
+    }
+    for (const char* n : names) setenv(n, "0", 1);
     const auto base = cu::EffectiveConfig::from_env();
     REQUIRE(!base.dspark_c8_adapt_blk && !base.dspark_c2_adapt_k7);
     for (const char* n : names) {
-        for (const char* off : {"", "0", "2", "on", "10", " 1"}) {
+        for (const char* off : {"0", "2", "on", "10", " 1"}) {
             setenv(n, off, 1);
             const auto c = cu::EffectiveConfig::from_env();
             REQUIRE(!c.dspark_c8_adapt_blk && !c.dspark_c2_adapt_k7);
             REQUIRE(cu::startup_tag(c) == cu::startup_tag(base));
         }
-        unsetenv(n);
+        setenv(n, "0", 1);
     }
     setenv(names[0], "1", 1);
     const auto wide = cu::EffectiveConfig::from_env();
+    setenv(names[0], "0", 1);
     setenv(names[1], "1", 1);
-    const auto both = cu::EffectiveConfig::from_env();
-    unsetenv(names[0]);
     const auto narrow = cu::EffectiveConfig::from_env();
-    unsetenv(names[1]);
+    // DS41_CONC_UNIFY=0 turns the defaults off; an explicit "1" still wins.
+    setenv("DS41_CONC_UNIFY", "0", 1);
+    REQUIRE(cu::EffectiveConfig::from_env().dspark_c2_adapt_k7);
+    for (const char* n : names) unsetenv(n);
+    const auto legacy = cu::EffectiveConfig::from_env();
+    REQUIRE(!legacy.dspark_c8_adapt_blk && !legacy.dspark_c2_adapt_k7 && cu::startup_tag(legacy) == 0ULL);
+    unsetenv("DS41_CONC_UNIFY");
     REQUIRE(wide.dspark_c8_adapt_blk && !wide.dspark_c2_adapt_k7);
     REQUIRE(!narrow.dspark_c8_adapt_blk && narrow.dspark_c2_adapt_k7);
     const uint64_t tags[] = {cu::startup_tag(base), cu::startup_tag(wide), cu::startup_tag(narrow), cu::startup_tag(both)};
     for (int i = 0; i < 4; ++i) {
         for (int j = i + 1; j < 4; ++j) REQUIRE(tags[i] != tags[j]);
     }
-    std::printf("[PASS] flags default off, literal 1 only, each part of the startup agreement\n");
+    std::printf("[PASS] flags on by default, off for 0 and under DS41_CONC_UNIFY=0, each part of the startup agreement\n");
 }
 
 void test_expected_run() {

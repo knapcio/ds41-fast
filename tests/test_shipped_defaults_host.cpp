@@ -202,7 +202,7 @@ std::vector<Row> table() {
         {"DS41_C1_DUAL_CONF_MAX_TEMP", "0.70", kValue, [] {
             return std::fabs(ds41::routing::DualConfCutoffConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_C1_C2T_CALIB", "0", kOptIn, [] { return b(ds41::routing::C2TCalibratorConfig::from_env().enabled); }},
-        {"DS41_C1_OPT_TREE", "0", kOptIn, [] { return b(ds41::c1::OptTreeConfig::from_env().enabled); }},
+        {"DS41_C1_OPT_TREE", "1", kOn, [] { return b(ds41::c1::OptTreeConfig::from_env().enabled); }},
         {"DS41_C1_C2T_MAX_TEMP", "0.70", kValue, [] {
             return std::fabs(ds41::routing::C2TCalibratorConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_PREFILL_SWA_BOUNDARY_AG", "1", kOn, [] {
@@ -216,7 +216,9 @@ std::vector<Row> table() {
         {"DS41_KV_BATCH_SNAPSHOT", "1", kOn, [] { return b(ds41::multislot_sync::env_kv_batch_snapshot()); }},
         {"DS41_MULTISLOT_SYNC_OPT", "0", kOptIn, [] { return b(ds41::multislot_sync::env_multislot_sync_opt()); }},
         {"DS41_DSPARK_PROLOGUE_COMMIT_FIX", "0", kOptIn, [] { return b(ds41::multislot_sync::env_dspark_prologue_commit_fix()); }},
-        {"DS41_DSPARK_K7_PROTECT_MASK", "0", kOptIn, [] { return b(ds41::predraft_p27d::env_dspark_k7_protect_mask()); }},
+        {"DS41_DSPARK_C8_ADAPT_BLK", "1", kOn, [] { return b(ds41::conc_unify::EffectiveConfig::from_env().dspark_c8_adapt_blk); }},
+        {"DS41_DSPARK_C2_ADAPT_K7", "1", kOn, [] { return b(ds41::conc_unify::EffectiveConfig::from_env().dspark_c2_adapt_k7); }},
+        {"DS41_DSPARK_K7_PROTECT_MASK", "1", kOn, [] { return b(ds41::predraft_p27d::env_dspark_k7_protect_mask()); }},
         {"DS41_C1_ADAPT_DEPTH", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().adapt_depth); }},
         {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},

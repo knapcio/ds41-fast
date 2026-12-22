@@ -88,6 +88,8 @@ void test_strict_opt_in_and_v090_defaults() {
     REQUIRE(def_on.profiled_budget_max_c == 64);
     REQUIRE(def_on.profiled_budget_max_m == 192);
     REQUIRE(def_on.dspark_m3_allow_m16);
+    REQUIRE(def_on.dspark_c8_adapt_blk);
+    REQUIRE(def_on.dspark_c2_adapt_k7);
     REQUIRE(def_on.any_extended_active());
     REQUIRE(startup_tag(def_on) != 0ULL);
 
@@ -111,6 +113,8 @@ void test_strict_opt_in_and_v090_defaults() {
     REQUIRE(def.profiled_budget_max_c == 16);
     REQUIRE(def.profiled_budget_max_m == 64);
     REQUIRE(!def.dspark_m3_allow_m16);
+    REQUIRE(!def.dspark_c8_adapt_blk);
+    REQUIRE(!def.dspark_c2_adapt_k7);
     REQUIRE(!def.any_extended_active());
     REQUIRE(startup_tag(def) == 0ULL);
 
@@ -368,9 +372,13 @@ void test_startup_agreement_fail_closed() {
     { auto m = on; m.profiled_budget_max_m = 64; check_diff(m, "profiled_budget_max_m"); }
     { auto m = on; m.profiled_budget_table_digest = 0x12345678ULL; check_diff(m, "profiled_budget_table_digest"); }
     { auto m = on; m.dspark_m3_allow_m16 = false; check_diff(m, "dspark_m3_allow_m16"); }
-    { auto m = on; m.dspark_c8_adapt_blk = true; check_diff(m, "dspark_c8_adapt_blk"); }
-    { auto m = on; m.dspark_c2_adapt_k7 = true; check_diff(m, "dspark_c2_adapt_k7"); }
-    REQUIRE(tag_on == 0x9B2B4AF86936419DULL); // the v0.12.0 default configuration
+    { auto m = on; m.dspark_c8_adapt_blk = false; check_diff(m, "dspark_c8_adapt_blk"); }
+    { auto m = on; m.dspark_c2_adapt_k7 = false; check_diff(m, "dspark_c2_adapt_k7"); }
+    {
+        auto m = on; // the v0.12.0 default configuration
+        m.dspark_c8_adapt_blk = m.dspark_c2_adapt_k7 = false;
+        REQUIRE(startup_tag(m) == 0x9B2B4AF86936419DULL);
+    }
 
     // 4. Individual opt-in knobs without DS41_CONC_UNIFY=1 still produce non-zero tags (including profiled budget!)
     { auto m = off; m.cert_int8_max_m = 96; REQUIRE(startup_tag(m) != 0ULL); }

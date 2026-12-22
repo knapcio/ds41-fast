@@ -3,7 +3,7 @@
 // ============================================================================
 // include/ds41_dspark_adapt_blk.hpp — draft depth from recent acceptance
 //
-// Two independent switches, both default 0:
+// Two independent switches, both on by default since v0.13.0 (off under DS41_CONC_UNIFY=0):
 //   DS41_DSPARK_C8_ADAPT_BLK=1  C=8..16: one DSpark block of 3, 5 or 7 per step for the whole batch,
 //                               instead of the fixed DS41_DSPARK_C16_BLK. From C=8 up, history copies
 //                               may also use up to 8 tokens, whatever the block is.
