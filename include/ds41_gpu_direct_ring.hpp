@@ -310,12 +310,6 @@ inline constexpr uint32_t kRingFlagRsbalDualRail = 1u << 0; // Enable 50/50 dual
 inline constexpr uint32_t kRingFlagForceDualRail = 1u << 1; // Force 50/50 dual-rail split (>= 2 B)
 inline constexpr uint32_t kRingFlagInlineHint    = 1u << 2; // Hint inline send fast-path when <= 256 B
 inline constexpr uint32_t kRingFlagOutputBf16    = 1u << 3; // Consumer requests BF16 output
-// ALLGATHER_BYTES_1HOP inside the slab's gather region: `slot.reserved0` is the start of the
-// 4-quarter buffer in kRingAgDmrUnit units from `ctrl->ag_region`. Every rank sends its quarter from
-// there and receives the others at the same offsets, without the TX and RX slots.
-inline constexpr uint32_t kRingFlagAgInPlace     = 1u << 4;
-inline constexpr size_t   kRingAgDmrUnit         = 128u;
-inline constexpr uint32_t kRingAgDmrBuffers      = 4u; // gather buffers with their own TX credit
 inline constexpr uint32_t kRingFlagDefault       = kRingFlagRsbalDualRail | kRingFlagInlineHint;
 
 // Local scheduling hint only. The producer strips it from the CPU descriptor.
@@ -434,7 +428,6 @@ enum ClusterCapFlags : uint32_t {
     kClusterCapRdmaCtrl         = 1u << 14,
     kClusterCapLptWormhole2W    = 1u << 15,
     kClusterCapVisionRoceBcast  = 1u << 16,
-    kClusterCapPrefillAgDirectMr = 1u << 17,
 };
 
 inline constexpr uint32_t kClusterCapValidMask =
@@ -454,8 +447,7 @@ inline constexpr uint32_t kClusterCapValidMask =
     kClusterCapW2DirectMrCdfp16 |
     kClusterCapRdmaCtrl |
     kClusterCapLptWormhole2W |
-    kClusterCapVisionRoceBcast |
-    kClusterCapPrefillAgDirectMr;
+    kClusterCapVisionRoceBcast;
 
 struct ClusterCollectiveCaps {
     uint32_t magic                  = kClusterCapsMagic;
@@ -526,22 +518,19 @@ inline bool agree_cluster_collective_caps(
                        kClusterCapRingPrefillRs | kClusterCapRingDecodeAg |
                        kClusterCapDsparkRing | kClusterCapCdfp16Rs |
                        kClusterCapWormholeRoce | kClusterCapW2DirectMrCdfp16 |
-                       kClusterCapLptWormhole2W | kClusterCapVisionRoceBcast |
-                       kClusterCapPrefillAgDirectMr);
+                       kClusterCapLptWormhole2W | kClusterCapVisionRoceBcast);
         out.ring_max_elems = 0u;
     }
     if ((out.flags & kClusterCapRingZeroCopy) == 0u) {
         out.flags &= ~(kClusterCapWormholeRoce | kClusterCapW2DirectMrCdfp16 |
-                       kClusterCapLptWormhole2W | kClusterCapVisionRoceBcast |
-                       kClusterCapPrefillAgDirectMr);
+                       kClusterCapLptWormhole2W | kClusterCapVisionRoceBcast);
     }
     if ((out.flags & kClusterCapWormholeRoce) == 0u) {
         out.flags &= ~kClusterCapLptWormhole2W;
     }
     if ((out.flags & kClusterCapSpPrefill) == 0u) {
         out.flags &= ~(kClusterCapSpW2Overlap | kClusterCapRingPrefillRs |
-                       kClusterCapCdfp16Rs | kClusterCapW2DirectMrCdfp16 |
-                       kClusterCapPrefillAgDirectMr);
+                       kClusterCapCdfp16Rs | kClusterCapW2DirectMrCdfp16);
     }
     if ((out.flags & kClusterCapRingPrefillRs) == 0u) {
         out.flags &= ~(kClusterCapCdfp16Rs | kClusterCapW2DirectMrCdfp16);
@@ -778,14 +767,8 @@ struct alignas(kGpuDirectRingCacheLine) GpuDirectRingControl {
     uint64_t rsbal_min_bytes;
     uint64_t slab_bytes;
     uint64_t layout_checksum;
-    // Optional in-place gather region behind the slots (kRingFlagAgInPlace); null without it.
-    uint8_t* ag_region;
-    uint8_t* dev_ag_region;
-    uint64_t ag_region_bytes;
     GpuDirectRingSlot slots[kGpuDirectRingSlots];
 };
-static_assert(offsetof(GpuDirectRingControl, slots) == kGpuDirectRingCacheLine,
-              "the gather region fields must stay in the header line in front of the slots");
 
 // Shared Host+Device predicate: true iff `slot` completes via Direct-MR NIC-written `peer_rx_flag`.
 DS41_RING_HD inline bool ring_slot_uses_direct_peer_flags(
@@ -907,10 +890,6 @@ struct alignas(64) GpuRingDevState {
     uint64_t w2_decoupled_seq[kGpuDirectRingDecoupledBandSlots];
     uint32_t w2_decoupled_tx_ok[kGpuDirectRingDecoupledBandSlots];
     uint32_t w2_decoupled_rx_ok[kGpuDirectRingDecoupledBandSlots];
-    // Last in-place gather sent from each buffer. Written by the signal kernel, read by the credit
-    // wait in front of the next producer (the streams are ordered by the gather's done event).
-    uint64_t ag_dmr_tx_seq[kRingAgDmrBuffers];
-    uint32_t ag_dmr_tx_valid[kRingAgDmrBuffers];
 };
 
 static_assert(alignof(GpuRingDevState) == 64u,
@@ -949,7 +928,6 @@ struct GpuDirectRingSlabConfig {
     size_t   slot_tx_bytes          = kRingSlotTxBytes;  // 36 MiB default TX buffer per slot
     size_t   slot_rx_bytes          = kRingSlotRxBytes;  // 12 MiB default RX buffer per peer per slot
     size_t   slot_aux_bytes         = kRingSlotAuxBytes; // 3 MiB default own-quarter BF16 aux buffer
-    size_t   ag_region_bytes        = 0u;                // In-place gather region (0 = none, same layout as before)
     uint64_t initial_seq            = 0ull;
     int      gpu_device_id          = 0;
     int      host_numa_id           = 0;
@@ -976,7 +954,7 @@ public:
     GpuDirectRingAllocator& operator=(const GpuDirectRingAllocator&) = delete;
 
     // Allocates a single coherent, RDMA-registrable slab containing
-    // GpuDirectRingControl + 3 slots x (tx_buf, rx_buf[0..2], aux_buf) + optional gather region.
+    // GpuDirectRingControl + 3 slots x (tx_buf, rx_buf[0..2], aux_buf).
     bool allocate_ring_slab(const GpuDirectRingSlabConfig& cfg);
     void release();
     // Fatal GPU-fault teardown: retain the mapped slab until process/CUDA-context exit
@@ -1010,8 +988,6 @@ public:
     void*                 slab_dev_ptr() const noexcept { return slab_.dev_ptr; }
     size_t                slab_bytes() const noexcept { return slab_.total_bytes; }
     uint64_t              layout_checksum() const noexcept { return ctrl_host_ ? ctrl_host_->layout_checksum : 0ull; }
-    uint8_t*              ag_region_dev() const noexcept { return ctrl_host_ ? ctrl_host_->dev_ag_region : nullptr; }
-    size_t                ag_region_bytes() const noexcept { return ctrl_host_ ? static_cast<size_t>(ctrl_host_->ag_region_bytes) : 0u; }
     RingAllocBackend      backend() const noexcept { return slab_.backend; }
     bool                  is_allocated() const noexcept { return ctrl_host_ != nullptr; }
 
@@ -1483,16 +1459,16 @@ private:
         GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq,
         const size_t tx_offs[kGpuDirectRingPeers],
         const size_t nbytes_per_peer[kGpuDirectRingPeers],
-        bool dual, bool in_place = false
+        bool dual
     ) noexcept;
     uint32_t run_direct_pairwise_3phase(
         GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq,
         size_t tx_off_p0, size_t tx_off_p1, size_t tx_off_p2,
-        size_t nbytes, bool dual, bool inl, bool in_place = false
+        size_t nbytes, bool dual, bool inl
     ) noexcept;
     uint32_t run_direct_ring4_allgather(
         GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq,
-        size_t tx_off, size_t chunk_bytes, bool in_place = false
+        size_t tx_off, size_t chunk_bytes
     ) noexcept;
     bool receive_and_reduce_rsag(
         GpuDirectRingSlot& slot, uint64_t seq, const RingQuarterPartition& qp,
@@ -1609,41 +1585,6 @@ inline bool ring_host_wait_send_credit(
         ring_cpu_pause();
     }
     return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
-}
-
-// Host mirror of ds41_ring_signal_ag_dmr_kernel (the caller waits for the slot credit first).
-inline bool ring_host_try_submit_ag_in_place(
-    GpuDirectRingControl* ctrl,
-    uint64_t region_off,
-    uint64_t quarter_bytes,
-    uint32_t flags,
-    uint64_t* seq_out
-) noexcept {
-    if (!ctrl || ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
-    if ((region_off % kRingAgDmrUnit) != 0u || region_off / kRingAgDmrUnit > 0xFFFFFFFFull) return false;
-    const uint64_t next_seq = ctrl->gpu_seq_counter + 1ull;
-    ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)].reserved0 =
-        static_cast<uint32_t>(region_off / kRingAgDmrUnit);
-    return ring_host_try_submit_slot(ctrl, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, quarter_bytes, 1u,
-                                     flags | kRingFlagAgInPlace, seq_out);
-}
-
-// Host mirror of ds41_ring_wait_ag_dmr_tx_credit_kernel for one buffer.
-inline bool ring_host_wait_ag_in_place_tx_done(
-    GpuDirectRingControl* ctrl,
-    uint64_t seq,
-    uint32_t timeout_ms = 5000u
-) noexcept {
-    if (!ctrl) return false;
-    const GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    uint32_t spins = 0u;
-    while (!ring_seq_reached(ring_host_load_acquire(&slot.send_done_seq), seq)) {
-        if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
-        if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) return false;
-        ring_cpu_pause();
-    }
-    return true;
 }
 
 inline bool ring_host_try_stage_and_submit_f32(
@@ -2773,68 +2714,6 @@ static __global__ void ds41_ring_signal_ready_kernel(
         (void)ds41_ring_signal_ready_device(
             ctrl, op, elem_count, dtype_bytes, flags, ds,
             /*skip_ctrl_fault_check=*/(ds != nullptr && reserved_desc < 0), reserved_desc);
-    }
-}
-
-// Doorbell for an in-place gather (kRingFlagAgInPlace), `<<<1, 1>>>` on the comm stream. The own
-// quarter is already in the slab at region_off128 * 128 + rank * quarter_bytes. Launch behind the
-// slot credit wait of the next sequence number, like every other TX. The sequence number is kept
-// per buffer for ds41_ring_wait_ag_dmr_tx_credit_kernel.
-static __global__ void ds41_ring_signal_ag_dmr_kernel(
-    GpuDirectRingControl* __restrict__ ctrl,
-    GpuRingDevState* __restrict__ ds,
-    uint64_t quarter_bytes,
-    uint32_t region_off128,
-    uint32_t buffer,
-    uint32_t flags
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0 || ds->fault_cached != 0u) return;
-    if (buffer >= kRingAgDmrBuffers) {
-        ds->fault_cached = 1u;
-        atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), kRingStatusInvalidBounds);
-        return;
-    }
-    const uint64_t next_seq = ds->gpu_seq_counter + 1ull;
-    // The proxy reads it after acquiring gpu_ready_seq, which the signal below releases.
-    ctrl->slots[ring_slot_index(next_seq, ds->initial_seq)].reserved0 = region_off128;
-    // Always recheck ctrl->fault: a faulted rank must not announce its buffer as ready.
-    const uint64_t seq = ds41_ring_signal_ready_device(
-        ctrl, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, quarter_bytes, 1u, flags | kRingFlagAgInPlace, ds,
-        /*skip_ctrl_fault_check=*/false);
-    if (ds->fault_cached == 0u && seq == next_seq) {
-        ds->ag_dmr_tx_seq[buffer]   = seq;
-        ds->ag_dmr_tx_valid[buffer] = 1u;
-    }
-}
-
-// Runs on the compute stream in front of the first kernel that overwrites the in-place gather
-// buffers. Returns when the NIC no longer reads any of them: K4 sends of the own quarter, and on
-// ring4 also the forwarded quarters. The slot credit wait does not cover this, because it covers
-// slot buffers and looks only three operations back.
-// The caller orders it behind the done events of those gathers. It does not write fault_cached,
-// which belongs to the comm stream; ctrl->fault is sticky and stops every later signal.
-static __global__ void ds41_ring_wait_ag_dmr_tx_credit_kernel(
-    GpuDirectRingControl* __restrict__ ctrl,
-    const GpuRingDevState* __restrict__ ds,
-    uint32_t max_spin_iters = 20000000u
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    uint32_t spins = 0u;
-    for (uint32_t b = 0u; b < kRingAgDmrBuffers; ++b) {
-        if (ds->ag_dmr_tx_valid[b] == 0u) continue;
-        const uint64_t seq = ds->ag_dmr_tx_seq[b];
-        const GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ds->initial_seq)];
-        // Slots are reused, but send_done_seq only grows, so a later operation also satisfies this.
-        while (!ring_seq_reached(ds41_ld_acq_sys_u64(&slot->send_done_seq), seq)) {
-            if ((spins & 15u) == 0u && ds41_ring_load_fault_device(ctrl) != 0u) return;
-            if (++spins >= max_spin_iters) {
-                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault),
-                                static_cast<unsigned int>(kRingStatusTimeout));
-                __threadfence_system();
-                return;
-            }
-            __nanosleep(64u);
-        }
     }
 }
 

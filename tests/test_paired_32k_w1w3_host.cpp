@@ -252,15 +252,6 @@ void test_scratch_budget_and_ram_floor() {
     assert(tot_mib <= kMaxExtraScratchBudgetMiB);
     assert(peak_mib == sb.bytes_to_ceil_mib(sb.total_with_host_bytes + sb.transient_swap_bytes));
 
-    // DS41_PREFILL_AG_DIRECT_MR: only the chunk-1 gather buffer moves out of the budget.
-    {
-        const auto sb_dmr = compute_scratch_bytes(
-            kFullChunkTokens, ds41::kMoeInterPerRank, ds41::kMoeInterPerRank, /*moe_ag_in_ring_slab=*/true);
-        assert(sb.moe_ag_bytes == 88080384u && sb_dmr.moe_ag_bytes == 0u);
-        assert(sb.total_device_bytes - sb_dmr.total_device_bytes == sb.moe_ag_bytes);
-        assert(sb_dmr.transient_swap_bytes == sb.transient_swap_bytes);
-    }
-
     // 2. P0-5 runtime-derived dimension check: wide shared width (e.g. hypothetical 3072) MUST fail hard cap!
     {
         const auto sb_wide = compute_scratch_bytes(kFullChunkTokens, ds41::kMoeInterPerRank, 3072);

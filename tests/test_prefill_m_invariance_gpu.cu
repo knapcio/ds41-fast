@@ -301,8 +301,6 @@ struct Rig {
                     CHECK_TRUE(rts[r].prewarm_prefill_cluster_agreed(&perr), perr.c_str());
                     if (ds41::paired_32k::env_paired_32k_enabled()) {
                         CHECK_TRUE(rts[r].init_paired_32k_cluster_agreed(&perr), perr.c_str());
-                        CHECK_TRUE(rts[r].paired_32k_ag_direct_mr() == ds41::prefill_ag_dmr::env_requested(),
-                                   "DS41_PREFILL_AG_DIRECT_MR must decide where the gather buffers live");
                     }
                 });
             }
@@ -863,8 +861,6 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
                 CHECK_TRUE(false, "paired-32K counter/W2/L20/decoupled-band mismatch");
             }
         }
-        const uint64_t expect_ag_dmr = ds41::prefill_ag_dmr::env_requested() ? 4ULL * expect_w13 : 0ULL;
-        CHECK_TRUE(rig.comm.ag_dmr_calls == expect_ag_dmr, "in-place MoE gathers: expected four per encoder layer");
         if (dec_mode_eff > 0 && expect_inv > 0) {
             CHECK_TRUE(expect_dec_c0 > 0,
                        "paired-32K decoupled TX expected >0 bands for Chunk 0 (M1=16384)");
@@ -875,7 +871,7 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
             CHECK_TRUE(paired_dec_tx_calls >= expect_dec_c0 + expect_dec_c1,
                        "DS41_W2_DECOUPLED_TX enabled for paired-32K but comm decoupled TX count below expected bands");
         }
-        std::printf("TIMING P=%d stock_16k_ms=%.2f paired_32k_ms=%.2f delta_ms=%.2f paired_inv=%llu joint_w1w3=%llu w2=%u l20=%u dec_tx=%llu(c0=%llu,c1=%llu) ag_dmr=%llu\n",
+        std::printf("TIMING P=%d stock_16k_ms=%.2f paired_32k_ms=%.2f delta_ms=%.2f paired_inv=%llu joint_w1w3=%llu w2=%u l20=%u dec_tx=%llu(c0=%llu,c1=%llu)\n",
                     ends.back(), ms_cold, ms_got, ms_got - ms_cold,
                     static_cast<unsigned long long>(expect_inv),
                     static_cast<unsigned long long>(expect_w13),
@@ -883,8 +879,7 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
                     static_cast<unsigned>(rig.rts[0].paired_32k_diag().last_l20_disp),
                     static_cast<unsigned long long>(paired_dec_tx_calls),
                     static_cast<unsigned long long>(rig.rts[0].paired_32k_diag().decoupled_tx_bands_c0),
-                    static_cast<unsigned long long>(rig.rts[0].paired_32k_diag().decoupled_tx_bands_c1),
-                    static_cast<unsigned long long>(rig.comm.ag_dmr_calls));
+                    static_cast<unsigned long long>(rig.rts[0].paired_32k_diag().decoupled_tx_bands_c1));
     }
     if (use_micro) {
         CHECK_TRUE(cold.chunk_diags.size() == size_t((ends.back() + 16383) / 16384), "one cold chunk per 16,384 rows");

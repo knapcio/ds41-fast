@@ -86,8 +86,6 @@ The GPU fast paths are the same as with a switch, and startup fails if Direct-MR
 
 Since v0.10.0 the six fast-profile flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`) are on by default, also on `ring4`. They were checked for `ring4` by code review, but not yet benchmarked on a physical ring. If you troubleshoot a ring, turn them off one at a time with `=0` in `DS41_ENV`. With `DS41_PREFILL_SWA_BOUNDARY_AG=1` the SWA exchange moves to the small path, whose `rank^2` leg uses the CPU relay.
 
-`DS41_PREFILL_AG_DIRECT_MR=1` (opt-in) works on `ring4` only over both rails. With `DS41_AR_RSBAL=0`, or with `DS41_RING_RSBAL_MIN_BYTES` above 1 MiB, the engine logs `NOT available` and keeps the staged gather. It has been tested on `ring4` only in a host simulation.
-
 `DS41_VISION_ROCE_BCAST=1` is withheld automatically on `ring4`: image features go to the workers over TCP, and local vision staging stays on the stock path.
 
 ## Opt-in low-CPU and power tuning

@@ -142,14 +142,6 @@ public:
             vision_roce_bcast_requested_ &&
             ring_direct_enabled_ && ring_zero_copy_enabled_ &&
             (world_size == static_cast<int>(ds41::comm::kGpuDirectRingWorldSize));
-        // DS41_PREFILL_AG_DIRECT_MR=1: in-place MoE AllGather of the paired-32K encoder range. The
-        // gather buffers are part of the ring slab, so the size is fixed before the slab exists.
-        prefill_ag_dmr_requested_ = ds41::prefill_ag_dmr::env_requested();
-        prefill_ag_dmr_enabled_   = false; // Set by the capability agreement
-        prefill_ag_dmr_region_bytes_ = ds41::prefill_ag_dmr::slab_region_bytes(
-            prefill_ag_dmr_requested_, ds41::paired_32k::env_paired_32k_enabled(),
-            ring_direct_enabled_ && ring_zero_copy_enabled_ && sp_prefill_enabled_ &&
-                (world_size == static_cast<int>(ds41::comm::kGpuDirectRingWorldSize)));
         ring_prefill_rs_enabled_ = ring_direct_enabled_ && sp_prefill_enabled_;
         if (const char* eprs = std::getenv("DS41_RING_PREFILL_RS")) {
             ring_prefill_rs_enabled_ = ring_direct_enabled_ && sp_prefill_enabled_ && (std::atoi(eprs) != 0);
@@ -301,7 +293,6 @@ public:
             scfg.slot_tx_bytes = kRingSlotTxBytes;
             scfg.slot_rx_bytes = kRingSlotRxBytes;
             scfg.slot_aux_bytes = kRingSlotAuxBytes;
-            scfg.ag_region_bytes = prefill_ag_dmr_region_bytes_;
             scfg.gpu_device_id = 0;
             scfg.host_numa_id = 0;
             scfg.prefer_cu_mem_host_numa = true;
@@ -536,7 +527,6 @@ public:
             scfg.slot_tx_bytes = kRingSlotTxBytes;
             scfg.slot_rx_bytes = kRingSlotRxBytes;
             scfg.slot_aux_bytes = kRingSlotAuxBytes;
-            scfg.ag_region_bytes = prefill_ag_dmr_region_bytes_;
             scfg.gpu_device_id = 0;
             scfg.host_numa_id = 0;
             scfg.prefer_cu_mem_host_numa = true;
@@ -1263,19 +1253,6 @@ public:
             ) -> bool {
                 return this->alltoall_bytes(d_in_4q, d_out_4q, quarter_bytes, stream, seq);
             };
-            if (prefill_ag_dmr_enabled_ && prefill_ag_dmr_locally_ready()) {
-                hooks.prefill_ag_dmr_region       = ring_alloc_.ag_region_dev();
-                hooks.prefill_ag_dmr_region_bytes = ring_alloc_.ag_region_bytes();
-                hooks.prefill_ag_dmr_fault_flag   = &ring_alloc_.dev_state()->fault_cached;
-                hooks.prefill_ag_dmr_wait_tx_credit = [this](cudaStream_t stream) -> bool {
-                    return this->ring_prefill_ag_dmr_wait_tx_credit(stream);
-                };
-                hooks.prefill_ag_dmr_allgather = [this](
-                    int buffer, size_t region_off, size_t quarter_bytes, cudaStream_t stream
-                ) -> bool {
-                    return this->ring_prefill_ag_dmr_allgather(buffer, region_off, quarter_bytes, stream);
-                };
-            }
 #if defined(DS41_RING_HAS_W2_DIRECT_MR_TX)
             if (ring_direct_active() && ring_proxy_.direct_mr_active() && ring_prefill_rs_enabled_ &&
                 !cdfp16_rs_enabled_ && ring_alloc_.control_dev() != nullptr && ring_alloc_.dev_state() != nullptr) {
@@ -4796,17 +4773,6 @@ private:
         return true;
     }
 
-    // The in-place gather has no staged fallback once it runs, so every condition is checked here.
-    bool prefill_ag_dmr_locally_ready() const noexcept {
-        return ring_direct_active() && ring_proxy_.direct_mr_active() && sp_prefill_enabled_ &&
-               ring_prefill_ag_enabled_ &&
-               ring_alloc_.backend() == ds41::comm::RingAllocBackend::CU_MEM_HOST_NUMA &&
-               ring_alloc_.control_dev() != nullptr && ring_alloc_.dev_state() != nullptr &&
-               ring_alloc_.ag_region_dev() != nullptr &&
-               ring_alloc_.ag_region_bytes() >= ds41::prefill_ag_dmr::kRegionBytes &&
-               ds41::prefill_ag_dmr::transport_supported(sparknet_ring4(), rsbal_enabled_, ring_rsbal_min_bytes_);
-    }
-
     bool exchange_and_agree_capabilities() {
         ds41::comm::ClusterCollectiveCaps local_caps{};
         local_caps.magic = ds41::comm::kClusterCapsMagic;
@@ -4827,9 +4793,6 @@ private:
                     ring_alloc_.control_dev() != nullptr && ring_alloc_.dev_state() != nullptr) {
                     local_caps.flags |= ds41::comm::kClusterCapVisionRoceBcast;
                 }
-            }
-            if (prefill_ag_dmr_locally_ready()) {
-                local_caps.flags |= ds41::comm::kClusterCapPrefillAgDirectMr;
             }
             if (ring_prefill_rs_enabled_ && sp_prefill_enabled_) {
                 local_caps.flags |= ds41::comm::kClusterCapRingPrefillRs;
@@ -4933,16 +4896,6 @@ private:
         wormhole_roce_enabled_   = (agreed.flags & ds41::comm::kClusterCapWormholeRoce) != 0u;
         lpt_wormhole_2wave_enabled_ = (agreed.flags & ds41::comm::kClusterCapLptWormhole2W) != 0u;
         vision_roce_bcast_enabled_  = (agreed.flags & ds41::comm::kClusterCapVisionRoceBcast) != 0u;
-        prefill_ag_dmr_enabled_     = (agreed.flags & ds41::comm::kClusterCapPrefillAgDirectMr) != 0u;
-        if (prefill_ag_dmr_requested_) {
-            std::fprintf(stderr,
-                "[ds41_engine] rank=%d DS41_PREFILL_AG_DIRECT_MR=1: %s (region=%zu MiB in the ring slab, slab=%s, direct_mr=%d, "
-                "rsbal=%d)\n",
-                rank_, prefill_ag_dmr_enabled_ ? "available" : "NOT available, using the staged gather",
-                ring_alloc_.ag_region_bytes() >> 20,
-                ds41::comm::GpuDirectRingAllocator::backend_name(ring_alloc_.backend()),
-                ring_proxy_.direct_mr_active() ? 1 : 0, rsbal_enabled_ ? 1 : 0);
-        }
         if (!ring_zero_copy_enabled_) {
             decode_direct_mr_enabled_ = false;
         }
@@ -6669,58 +6622,6 @@ private:
 
         record_ring_pending_stream(stream);
         return cudaGetLastError() == cudaSuccess;
-    }
-
-    // In-place MoE AllGather of the paired-32K range (DS41_PREFILL_AG_DIRECT_MR). Both functions
-    // only launch kernels. There is no copy: see include/ds41_prefill_ag_direct_mr.hpp.
-    bool ring_prefill_ag_dmr_begin() {
-        if (poisoned_ || !prefill_ag_dmr_enabled_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
-        if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
-            quiesce_and_poison_ring();
-            return false;
-        }
-        return true;
-    }
-
-    bool ring_prefill_ag_dmr_end(cudaStream_t stream) {
-        record_ring_pending_stream(stream);
-        if (cudaGetLastError() != cudaSuccess) {
-            quiesce_and_poison_ring();
-            return false;
-        }
-        return true;
-    }
-
-    // Holds `stream` until the NIC has read the previous contents of all gather buffers.
-    bool ring_prefill_ag_dmr_wait_tx_credit(cudaStream_t stream) {
-        if (!ring_prefill_ag_dmr_begin()) return false;
-        ds41::comm::ds41_ring_wait_ag_dmr_tx_credit_kernel<<<1, 1, 0, stream>>>(
-            ring_alloc_.control_dev(), ring_alloc_.dev_state(), 20000000u);
-        return ring_prefill_ag_dmr_end(stream);
-    }
-
-    // Own quarter at region + region_off + rank * quarter_bytes; afterwards all four are there.
-    bool ring_prefill_ag_dmr_allgather(int buffer, size_t region_off, size_t quarter_bytes, cudaStream_t stream) {
-        const size_t region = ring_alloc_.ag_region_bytes();
-        if (buffer < 0 || buffer >= ds41::prefill_ag_dmr::kMicrobatches ||
-            quarter_bytes < ds41::prefill_ag_dmr::kMinQuarterBytes ||
-            ((region_off | quarter_bytes) % ds41::comm::kRingAgDmrUnit) != 0u ||
-            quarter_bytes > region / 4u || region_off > region - 4u * quarter_bytes) {
-            return false;
-        }
-        if (!ring_prefill_ag_dmr_begin()) return false;
-        ds41::comm::GpuDirectRingControl* d_ctrl = ring_alloc_.control_dev();
-        ds41::comm::GpuRingDevState* d_ds        = ring_alloc_.dev_state();
-        const uint32_t flags =
-            (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
-            ds41::comm::kRingFlagInlineHint;
-        ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(d_ctrl, d_ds);
-        ds41::comm::ds41_ring_signal_ag_dmr_kernel<<<1, 1, 0, stream>>>(
-            d_ctrl, d_ds, static_cast<uint64_t>(quarter_bytes),
-            static_cast<uint32_t>(region_off / ds41::comm::kRingAgDmrUnit), static_cast<uint32_t>(buffer), flags);
-        ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<<<1, 32, 0, stream>>>(
-            d_ctrl, static_cast<uint64_t>(quarter_bytes), 40000000u, 0ull, d_ds);
-        return ring_prefill_ag_dmr_end(stream);
     }
 
 #if defined(DS41_RING_HAS_W2_DIRECT_MR_TX)
@@ -9428,9 +9329,6 @@ private:
     bool                               lpt_wormhole_2wave_enabled_ = true;
     bool                               vision_roce_bcast_requested_ = false;
     bool                               vision_roce_bcast_enabled_   = false;
-    bool                               prefill_ag_dmr_requested_    = false;
-    bool                               prefill_ag_dmr_enabled_      = false;
-    size_t                             prefill_ag_dmr_region_bytes_ = 0u;
     bool                               ring_prefill_rs_enabled_ = true;
     bool                               cdfp16_rs_enabled_       = true;
     bool                               w2_direct_mr_cdfp16_enabled_ = false;

@@ -22,7 +22,6 @@
 // ============================================================================
 
 #include "ds41_gpu_direct_ring.hpp"
-#include "ds41_prefill_ag_direct_mr.hpp"
 #include "ds41_tp4_runtime.hpp"
 #include "prefill_mock_agreement.hpp"
 
@@ -33,7 +32,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -353,13 +351,6 @@ struct InProcTp4DirectMrComm {
     std::array<std::array<std::vector<float>, 4>, ds41::comm::kGpuDirectRingSlots> h_dmr_tx; // [slot][src_rank] -> 3 * q_elems
     std::array<size_t, ds41::comm::kGpuDirectRingSlots> slot_q_elems{};
 
-    // DS41_PREFILL_AG_DIRECT_MR=1: per-rank gather region in the same kind of memory as the engine's
-    // ring slab (CU_MEM_LOCATION_TYPE_HOST_NUMA). The host copies stand in for the NIC.
-    std::array<ds41::comm::GpuDirectRingAllocation, 4> ag_region{};
-    std::array<uint32_t*, 4> d_ag_fault{};
-    std::array<std::array<bool, 4>, 4> ag_sent{}; // [rank][buffer] sent since the last TX credit wait
-    uint64_t ag_dmr_calls = 0;
-
     uint64_t ag_calls = 0, rs_calls = 0, a2a_calls = 0, dmr_calls = 0, dmr_decoupled_calls = 0, ar_calls = 0;
 
     void init() {
@@ -375,15 +366,6 @@ struct InProcTp4DirectMrComm {
             }
             CHECK_CUDA(cudaMalloc(&d_ring_ds[r], sizeof(h_ds)));
             CHECK_CUDA(cudaMemcpy(d_ring_ds[r], &h_ds, sizeof(h_ds), cudaMemcpyHostToDevice));
-            if (ds41::prefill_ag_dmr::env_requested()) {
-                CHECK_TRUE(ds41::comm::GpuDirectRingAllocator::allocate_raw(
-                               ds41::prefill_ag_dmr::kRegionBytes, 0, 0, /*prefer_vmm=*/true,
-                               /*allow_cuda_mapped=*/false, /*allow_posix=*/false, ag_region[r]) &&
-                               ag_region[r].host_ptr != nullptr && ag_region[r].dev_ptr != nullptr,
-                           "HOST_NUMA gather region");
-                CHECK_CUDA(cudaMalloc(&d_ag_fault[r], sizeof(uint32_t)));
-                CHECK_CUDA(cudaMemset(d_ag_fault[r], 0, sizeof(uint32_t)));
-            }
         }
     }
 
@@ -393,13 +375,10 @@ struct InProcTp4DirectMrComm {
                 if (d_tx[r][s]) cudaFree(d_tx[r][s]);
             }
             if (d_ring_ds[r]) cudaFree(d_ring_ds[r]);
-            if (d_ag_fault[r]) cudaFree(d_ag_fault[r]);
-            ds41::comm::GpuDirectRingAllocator::free_raw(ag_region[r]);
         }
     }
 
     void reset_counters() {
-        ag_dmr_calls = 0;
         ag_calls = rs_calls = a2a_calls = dmr_calls = dmr_decoupled_calls = ar_calls = 0;
         tx_seq.fill(0);
         for (int r = 0; r < 4; ++r) {
@@ -471,33 +450,6 @@ struct InProcTp4DirectMrComm {
             CHECK_CUDA(cudaMemcpy(d_out, full.data(), 4u * q_bytes, cudaMemcpyHostToDevice));
             return true;
         };
-        if (ag_region[rank].dev_ptr != nullptr) {
-            h.prefill_ag_dmr_region       = static_cast<uint8_t*>(ag_region[rank].dev_ptr);
-            h.prefill_ag_dmr_region_bytes = ds41::prefill_ag_dmr::kRegionBytes;
-            h.prefill_ag_dmr_fault_flag   = d_ag_fault[rank];
-            h.prefill_ag_dmr_wait_tx_credit = [this, rank](cudaStream_t) -> bool {
-                ag_sent[rank].fill(false);
-                return true;
-            };
-            h.prefill_ag_dmr_allgather = [this, rank](int buffer, size_t off, size_t q, cudaStream_t s) -> bool {
-                CHECK_TRUE(!ag_sent[rank][buffer], "a gather buffer was refilled without a TX credit wait");
-                CHECK_TRUE(off + 4u * q <= ds41::prefill_ag_dmr::kRegionBytes, "gather outside the region");
-                CHECK_CUDA(cudaStreamSynchronize(s));
-                const auto quarter = [&](int at_rank, int of_rank) {
-                    return static_cast<uint8_t*>(ag_region[at_rank].host_ptr) + off + static_cast<size_t>(of_rank) * q;
-                };
-                bufs[rank].assign(quarter(rank, rank), quarter(rank, rank) + q);
-                barrier_run([&]() { ++ag_dmr_calls; });
-                for (int r = 0; r < 4; ++r) {
-                    CHECK_TRUE(bufs[r].size() == q, "ranks disagree on the quarter size");
-                    if (r != rank) std::memcpy(quarter(rank, r), bufs[r].data(), q);
-                }
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                barrier_run([]() {});
-                ag_sent[rank][buffer] = true;
-                return true;
-            };
-        }
         h.alltoall_bytes = [this, rank](const void* d_in, void* d_out, size_t q_bytes, cudaStream_t s, uint32_t) -> bool {
             CHECK_CUDA(cudaStreamSynchronize(s));
             bufs[rank].resize(4u * q_bytes);
