@@ -58,10 +58,13 @@ namespace ds41::pdl_epilogue {
 
 // Critical sm_121a PDL policy: PDL is compiled IN ONLY for M <= 16 graphed decode.
 inline constexpr int kPdlMaxM = 16;
-// Pass 20C: Decouple Fused Ring-mHC Epilogue from kPdlMaxM=16 -> M <= 96
-// (USE_PDL stays strictly M <= 16; M = 17..96 uses USE_PDL=false, 0-ULP bit-exact!).
-inline constexpr int kFusedEpilogueMaxM     = 96;
+// Pass 20C: the fused Ring-mHC epilogue is not tied to kPdlMaxM=16. It covers every decode batch
+// (USE_PDL stays strictly M <= 16; larger M uses USE_PDL=false, 0-ULP bit-exact).
+inline constexpr int kFusedEpilogueMaxM     = ds41::kMaxVerifyRows; // 192
 inline constexpr int kFusedEpilogueMctaMaxM = 28; // GB10 silicon-verified: mcta<5> wins M=13..28 (-0.82..-1.00ms), 1-CTA wins M=29..96 (-0.66..-1.48ms)!
+// Rows of PdlEpilogueScratch. Only the multi-CTA kernels (M <= kFusedEpilogueMctaMaxM) index it. The
+// 1-CTA-per-row kernels keep every partial in their own shared memory, so their row count is free.
+inline constexpr int kPdlEpilogueScratchRows = 96;
 inline constexpr int kHiddenWarps5120 = ds41::kHiddenSize / (8 * 32); // 5120 / 256 = 20 warps
 
 constexpr inline bool pdl_enabled_for_m(int M) noexcept {
@@ -127,15 +130,16 @@ inline constexpr uint64_t fold_lmhead_pdl_startup_agreement(
 // 100% CUDA-Graph replay safe: the last arriving CTA per row resets `arrive[m] = 0` and
 // increments `epoch[m]` with release semantics before exiting.
 struct alignas(128) PdlEpilogueScratch {
-    double   sq_h4[kFusedEpilogueMaxM][kHiddenWarps5120];
-    double   sq_x[kFusedEpilogueMaxM][kHiddenWarps5120];
-    float    inv_rms[kFusedEpilogueMaxM];
-    uint32_t arrive[kFusedEpilogueMaxM];
-    uint32_t epoch[kFusedEpilogueMaxM];
+    double   sq_h4[kPdlEpilogueScratchRows][kHiddenWarps5120];
+    double   sq_x[kPdlEpilogueScratchRows][kHiddenWarps5120];
+    float    inv_rms[kPdlEpilogueScratchRows];
+    uint32_t arrive[kPdlEpilogueScratchRows];
+    uint32_t epoch[kPdlEpilogueScratchRows];
 };
 
 static_assert(alignof(PdlEpilogueScratch) == 128u, "PdlEpilogueScratch must be 128B aligned");
-static_assert(kFusedEpilogueMctaMaxM <= kFusedEpilogueMaxM, "mcta cutoff must fit in PdlEpilogueScratch");
+static_assert(kFusedEpilogueMctaMaxM <= kPdlEpilogueScratchRows, "mcta cutoff must fit in PdlEpilogueScratch");
+static_assert(kFusedEpilogueMctaMaxM <= kFusedEpilogueMaxM, "mcta cutoff must be a fused epilogue size");
 
 #ifdef __CUDACC__
 

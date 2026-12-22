@@ -5,6 +5,7 @@
 ### Performance & Defaults
 
 - **Verify rows above `M=64` are priced at `0.5 ms` (was `1.09–1.23 ms`):** the cost table of `DS41_PROFILED_BUDGET` extended its last measured slope to 192 rows. That put the `M=192` forward at 277 ms, at most 693 tok/s, while v0.12.0 measured 1,063 tok/s at `C=64`, so the planner refused drafts that pay off at `C=32..64`. The slope is now its own parameter. `0.5 ms` is an estimate from traced steps (`0.4–0.8 ms`), not a sweep, and the effect on tok/s is not measured yet. `DS41_PROFILED_BUDGET_TABLE` accepts it as `tail:ms`; `tail:1.23` is close to the old behaviour. Outputs do not change.
+- **Fused AllReduce + mHC epilogue up to `M=192` (was 96):** decode steps with 97 to 192 verify rows no longer write the reduced `[M, 5120]` tensor to DRAM and read it back. Same arithmetic, no extra memory: the scratch is used only by the multi-CTA kernels at `M <= 28`. `DS41_FUSED_EPILOGUE_MAX_M=96` restores the old limit.
 
 ## v0.12.0 — 2026-12-22
 

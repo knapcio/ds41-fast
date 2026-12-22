@@ -5583,7 +5583,7 @@ private:
             }
         }
 
-        // 2. Wait + Fused Ring-mHC Epilogue (PDL strictly M<=16; USE_PDL=false for M=17..96; ZERO `[M, 5120]` `d_sub_out` round-trip!)
+        // 2. Wait + Fused Ring-mHC Epilogue (PDL strictly M<=16; USE_PDL=false for M=17..192; ZERO `[M, 5120]` `d_sub_out` round-trip!)
         const bool allow_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         cudaError_t ep_err = cudaSuccess;
         if (use_rsag) {
