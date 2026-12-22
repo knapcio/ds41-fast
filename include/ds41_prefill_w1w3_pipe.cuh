@@ -63,9 +63,9 @@ inline bool env_w1w3_pipe_single() noexcept {
     return on;
 }
 
-// Silicon-verified crossover on GB10: P24D is faster at 7,168..8,192 rows, while
-// W1W3_PIPE wins from 11,264 rows upward (including 15,463 and 16,384). Both kernels give the same bits.
-inline constexpr int kPipeSingleMinRows = 11264;
+// Silicon-verified crossover on GB10: P24D is faster or flat through 11,417 prose rows, while
+// W1W3_PIPE wins cleanly from 12,288 rows upward (+8.7..+12.5 ms at 15,463..16,384). Same bits.
+inline constexpr int kPipeSingleMinRows = 12288;
 
 // One chunk: scanned = the packed A/B scan has already written the P43A queue.
 inline constexpr bool use_w1w3_pipe_single(bool enabled, int m, bool scanned, bool p43a, bool sized, bool ready,

@@ -333,8 +333,8 @@ void test_w1w3_pipe_gate() {
     std::printf("[PASS] test_w1w3_pipe_gate\n");
 }
 
-// Eligible single-chunk sizes (M >= kPipeSingleMinRows = 11,264) and odd tails.
-constexpr int kSingleRows[] = {11264, 11265, 11417, 12288, 15463, 16383, 16384};
+// Eligible single-chunk sizes (M >= kPipeSingleMinRows = 12,288) and odd tails.
+constexpr int kSingleRows[] = {12288, 12289, 14336, 15463, 16383, 16384};
 
 void test_w1w3_pipe_single_gate() {
     using namespace ds41::prefill_w1w3_p24d;
@@ -363,12 +363,12 @@ void test_w1w3_pipe_single_gate() {
         assert(use_w1w3_pipe_single(true, m, true, true, false, true, true, longest + 1, 48));
     }
     assert(compute_max_work_items(16384, 576) == 4224);
-    for (int m : {128, 4096, 7168, 8192, 11263}) assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
+    for (int m : {128, 4096, 7168, 8192, 11417, 12287}) assert(!use_w1w3_pipe_single(true, m, true, true, false, true, true, kCap, 48));
 
     // Every eligible single-chunk size runs under Mode 4 (Hybrid16kW1W3).
     ds41::pingpong::PingPongConfig cfg;
     cfg.worst_rank_free_mib = 65536;
-    for (int m : {11264, 11417, 15463, 16384}) {
+    for (int m : {12288, 14336, 15463, 16384}) {
         cfg.total_tokens = m;
         const auto mode = ds41::pingpong::select_pingpong_mode(cfg).selected_mode;
         assert(mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3);

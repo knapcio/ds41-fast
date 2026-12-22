@@ -405,7 +405,7 @@ double time_w1w3(World& W, const std::string& path, int reps) {
 
 // --------------------------------- single chunks -------------------------------
 
-constexpr int kSingleRows[] = {11264, 11417, 15463, 16384};   // silicon-verified crossover: P24D wins <= 8192
+constexpr int kSingleRows[] = {12288, 14336, 15463, 16384};   // silicon-verified crossover: P24D wins/flat <= 11417
 constexpr int kSingleGateRows = 15463;
 constexpr double kSingleTargetMs = 8.0;
 
