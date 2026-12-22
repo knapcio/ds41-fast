@@ -159,6 +159,7 @@ enum : int32_t {
     kLevelOff     = 0,
     kLevelStrict  = 1,
     kLevelCone    = 2,
+    kLevelL20     = 3, // DS41_L20_CKPT (include/ds41_l20_ckpt.hpp); never a DS41_PREFIX_RESUME setting
 };
 
 // DS41_PREFIX_RESUME: unset or empty -> 2 (cone-minimal, default), 0 off, 1 strict,
@@ -247,6 +248,9 @@ struct Plan {
     // Rows of the first replay chunk. It always ends on a cold chunk boundary (a multiple of
     // C) or at P, so every later replay chunk is identical to the cold run's chunk.
     int32_t first_chunk  = 0;
+    // kLevelL20 only: as in CkptGateResult.
+    bool    micro               = false;
+    bool    force_prefill_class = false;
 
     int32_t replay_rows() const noexcept { return found ? (prompt_len - replay_start) : 0; }
 };
@@ -448,7 +452,10 @@ inline constexpr uint32_t kAdoptFlagResume = 0x00010000u;
 // the donor's whole pages below hit (shared), a private copy of the partial tail page and the
 // donor's checkpoint snapshot; the donor stays parked and unchanged.
 inline constexpr uint32_t kAdoptFlagShare = 0x00020000u;
-inline constexpr uint32_t kAdoptFlagMask = kAdoptFlagResume | kAdoptFlagShare;
+// DS41_L20_CKPT: resume from a Layer-20 checkpoint of the donor. Payload int32 {boundary, prompt_len, donor_slot}.
+// Ranks agree at startup on ds41::l20_ckpt::startup_tag, so only peers that know this flag receive it.
+inline constexpr uint32_t kAdoptFlagL20 = 0x00040000u;
+inline constexpr uint32_t kAdoptFlagMask = kAdoptFlagResume | kAdoptFlagShare | kAdoptFlagL20;
 inline constexpr bool adopt_has_payload(uint32_t flags) noexcept { return (flags & kAdoptFlagMask) != 0u; }
 
 // DS41_PREFIX_SHARE (default 1; "0" = consuming adoption as before).

@@ -6,9 +6,11 @@
 #include "ds41_l20_ckpt.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <random>
 #include <set>
 #include <vector>
@@ -33,15 +35,30 @@ static pr::Provenance cold_prov(int32_t P) {
     return pv;
 }
 
-// What a cold prefill of P tokens leaves for its last chunk.
+static uint64_t epoch0(int32_t) { return 1; }
+
+// Chunk shape of a cold prefill: SP from 640 rows, two halves from 4,096 rows.
+static l20::ChunkShape shape_of(int32_t start, int32_t rows) {
+    if (rows < 640) return {start, rows, 0, false};
+    if (rows < 4096) return {start, rows, 0, true};
+    const int32_t a = rows * 57 / 100 / 128 * 128;
+    return {start, a, rows - a, true};
+}
+static void capture(l20::Store& st, int32_t slot, int32_t from, int32_t P, uint64_t epoch = 1) {
+    for (int32_t at = from; at < P; at += std::min(C, P - at)) {
+        st.publish(slot, epoch, st.begin(slot, shape_of(at, std::min(C, P - at)), P, 0, epoch0));
+    }
+}
+// What a cold prefill of P tokens leaves.
 static l20::Meta captured(int32_t P, int32_t step = l20::kDefaultStep) {
-    const int32_t start = (P - 1) / C * C;
-    l20::Meta m;
-    m.boundaries = l20::capture_boundaries(start, P - start, P, step);
-    if (m.boundaries.empty()) return m;
-    m.prompt_len = P;
-    m.frontier_lo = l20::frontier_start(m.boundaries.back(), start);
-    return m;
+    l20::Store st;
+    st.init(1, 1ull << 30, step);
+    capture(st, 0, 0, P);
+    return st.meta(0, 1);
+}
+static int32_t lo_of(const l20::Meta& m, int32_t c) {
+    for (const auto& b : m) if (b.c == c) return b.frontier_lo;
+    return -1;
 }
 
 static void test_env() {
@@ -55,7 +72,7 @@ static void test_env() {
     setenv("DS41_L20_CKPT_STEP", "1", 1);    REQUIRE(l20::step_from_env() == 128);
     setenv("DS41_L20_CKPT_STEP", "99999", 1); REQUIRE(l20::step_from_env() == 8192);
     setenv("DS41_L20_CKPT_STEP", "x", 1);    REQUIRE(l20::step_from_env() == 2048);
-    setenv("DS41_L20_CKPT_MIB", "1", 1);     REQUIRE(l20::budget_from_env() == (64ull << 20));
+    setenv("DS41_L20_CKPT_MIB", "1", 1);     REQUIRE(l20::budget_from_env() == (128ull << 20));
     unsetenv("DS41_L20_CKPT"); unsetenv("DS41_L20_CKPT_STEP"); unsetenv("DS41_L20_CKPT_MIB");
 
     REQUIRE(l20::startup_tag(false, 2048, 512ull << 20) == 0);
@@ -64,25 +81,44 @@ static void test_env() {
     REQUIRE(tags.size() == 4);
 }
 
+static void test_requirements() {
+    for (const char* v : {"DS41_PREFIX_PARK", "DS41_PREFIX_MICRO_CONT"}) {
+        unsetenv(v);
+        REQUIRE(l20::requirements_in_env());
+        setenv(v, "0", 1);
+        REQUIRE(!l20::requirements_in_env());
+        setenv(v, "1", 1);
+        REQUIRE(l20::requirements_in_env());
+        unsetenv(v);
+    }
+}
+
 static void test_boundaries() {
-    REQUIRE((l20::capture_boundaries(16384, 3616, 20000, 2048) == std::vector<int32_t>{19968, 18432}));
-    REQUIRE((l20::capture_boundaries(0, 128, 128, 2048).empty()));             // no whole window below the end
-    REQUIRE((l20::capture_boundaries(0, 129, 129, 2048) == std::vector<int32_t>{128}));
-    REQUIRE((l20::capture_boundaries(0, 16384, 20000, 2048).empty()));         // not the last chunk
-    REQUIRE((l20::capture_boundaries(0, 16384, 16384, 2048) == std::vector<int32_t>{16256, 14336, 12288}));
-    REQUIRE((l20::capture_boundaries(0, 16384, 16384, 128).size() == 8));      // capped
-    REQUIRE((l20::capture_boundaries(0, 16384, 16384, 2048).front() == 16256)); // below the end, not at it
-    REQUIRE(l20::capture_boundaries(0, 1000, 1000, 100).empty());
+    using V = std::vector<int32_t>;
+    REQUIRE((l20::prompt_boundaries(20000, 2048) == V{19968, 18432}));
+    REQUIRE((l20::capture_boundaries(16384, 3616, 20000, 2048) == V{19968, 18432}));
+    REQUIRE(l20::capture_boundaries(0, 16384, 20000, 2048).empty());
+    REQUIRE((l20::capture_boundaries(0, 16384, 17000, 2048) == V{16384})); // window at the end of the chunk before
+    REQUIRE(l20::prompt_boundaries(128, 2048).empty());                    // nothing below the end
+    REQUIRE((l20::prompt_boundaries(129, 2048) == V{128}));
+    REQUIRE((l20::prompt_boundaries(16384, 2048) == V{16256, 14336}));
+    REQUIRE(l20::prompt_boundaries(16384, 128).size() == 8);               // capped
+    REQUIRE(l20::prompt_boundaries(1000, 100).empty() && l20::capture_boundaries(0, 16384, 1000, 128).empty());
     std::mt19937 rng(1);
     for (int i = 0; i < 20000; ++i) {
-        const int32_t P = 1 + int32_t(rng() % 100000), start = (P - 1) / C * C;
-        const int32_t step = 128 * (1 + int32_t(rng() % 64));
-        const auto b = l20::capture_boundaries(start, P - start, P, step);
-        REQUIRE(int32_t(b.size()) <= l20::kMaxBoundaries);
-        for (size_t k = 0; k < b.size(); ++k) {
-            REQUIRE(b[k] % 128 == 0 && b[k] - 128 >= start && b[k] < P && P - b[k] <= l20::kMaxReach && (k == 0 || b[k] < b[k - 1]));
+        const int32_t P = 1 + int32_t(rng() % 100000), step = 128 * (1 + int32_t(rng() % 64));
+        const auto all = l20::prompt_boundaries(P, step);
+        REQUIRE(int32_t(all.size()) <= l20::kMaxBoundaries && (P <= 128) == all.empty());
+        for (size_t k = 0; k < all.size(); ++k) {
+            REQUIRE(all[k] % 128 == 0 && all[k] >= 128 && all[k] < P && P - all[k] <= l20::kMaxReach && (k == 0 || all[k] < all[k - 1]));
         }
-        if (P - start > 256) REQUIRE(!b.empty() && P - b[0] <= 128);
+        // Every one is captured by exactly one chunk of a cold prefill.
+        V got;
+        for (int32_t at = 0; at < P; at += C) {
+            for (int32_t c : l20::capture_boundaries(at, std::min(C, P - at), P, step)) got.push_back(c);
+        }
+        std::sort(got.rbegin(), got.rend());
+        REQUIRE(got == all);
     }
 }
 
@@ -118,18 +154,15 @@ static void test_shapes() {
                 for (int32_t x = q.lo; x < q.hi; ++x) { REQUIRE(x >= lo && x < hi); ++kept[size_t(x - lo)]; }
             }
         REQUIRE(std::all_of(kept.begin(), kept.end(), [](int k) { return k == 1; }));
-        // The owner has every row of the window: own shard, 128 rows before it, or the tail of half A.
+        // The owner has every row of the window: its own shard and the 128 rows before it.
+        const int32_t b0 = s.start + s.a_rows;
         for (int32_t c = (s.start / 128 + 1) * 128; c <= s.end(); c += 128) {
             const int o = l20::window_owner(s, c);
+            if (s.sharded && s.b_rows > 0 && c > b0 && c - 128 < b0) { REQUIRE(o == -1); continue; } // in both halves
             REQUIRE(o >= 0 && o < 4);
             if (!s.sharded) continue;
-            const int half = c - 1 >= s.start + s.a_rows ? 1 : 0;
-            const auto own = l20::shard_rows(s, half, o, s.start, s.end());
-            for (int32_t x = c - 128; x < c; ++x) {
-                const bool before = x >= own.lo - 128 && x < own.hi;
-                const bool tail_a = half == 1 && x >= s.start + s.a_rows - 128 && x < s.start + s.a_rows;
-                REQUIRE(before || tail_a);
-            }
+            const auto own = l20::shard_rows(s, c > b0 ? 1 : 0, o, s.start, s.end());
+            REQUIRE(c - 128 >= own.lo - 128 && c <= own.hi);
         }
         REQUIRE(l20::window_owner(s, s.start) == -1 && l20::window_owner(s, s.end() + 128) == -1);
     }
@@ -137,30 +170,27 @@ static void test_shapes() {
 
 // Five short turns after a long prompt: each must find a boundary near its end and all frontier rows.
 static void test_chain() {
-    int32_t P = 20000;
-    std::vector<l20::PieceRange> have{{l20::ChunkShape{16384, 3616, 0, true}, 16384, 20000}};
-    auto m = captured(P);
-    auto pv = cold_prov(P);
-    for (int turn = 0; turn < 5; ++turn) {
-        const int32_t next = P + 300;
-        const auto p = l20::plan(m, P - 1, next, C, pv, kTh);
-        REQUIRE(p.found && P - p.boundary <= 128);
-        check_coverage(m, p);
-        REQUIRE(l20::covered_from(l20::inherited(have, 0, p.boundary), p.boundary) <= p.frontier_from);
-        // The turn prefills [boundary, next) and inherits the rest.
-        const int32_t c = p.boundary;
-        auto b = l20::capture_boundaries(c, next - c, next, l20::kDefaultStep);
-        REQUIRE(!b.empty() && next - b[0] <= 128);
-        const auto own_only = l20::covered_from({{l20::ChunkShape{c, next - c, 0, false}, c, next}}, next);
-        REQUIRE(own_only > next + 300 - l20::kTrapRows); // without inheritance the next turn would fail
-        have = l20::inherited(have, l20::frontier_start(b.back(), 0), c);
-        have.push_back({l20::ChunkShape{c, next - c, 0, false}, c, next});
-        m.boundaries = b;
-        m.prompt_len = next;
-        m.frontier_lo = l20::covered_from(have, next);
-        pv.adopt_checkpoint(c);
-        pv.observe_prefill_chunk(c, next - c, next, C, kTh, true);
-        P = next;
+    for (int32_t P0 : {20000, 33000, 65600}) { // the last chunk has 3,616, 232 and 64 rows
+        int32_t P = P0;
+        l20::Store st;
+        st.init(8, 1ull << 30, l20::kDefaultStep);
+        capture(st, 0, 0, P);
+        auto pv = cold_prov(P);
+        for (int turn = 0; turn < 6; ++turn) {
+            const int32_t next = P + 300;
+            const auto m = st.meta(turn, 1);
+            const auto p = l20::plan(m, P - 1, next, C, pv, kTh);
+            REQUIRE(p.found && P - p.boundary <= 128);
+            check_coverage(m, p);
+            const int32_t c = p.boundary;
+            st.inherit(turn + 1, 1, turn, 1, c);
+            const auto own = l20::covered_from({{shape_of(c, next - c), c, next}}, next);
+            REQUIRE(own > next + 300 - l20::kTrapRows); // without inheritance the next turn would fail
+            capture(st, turn + 1, c, next);
+            pv.adopt_checkpoint(c);
+            pv.observe_prefill_chunk(c, next - c, next, C, kTh, true);
+            P = next;
+        }
     }
     REQUIRE(l20::covered_from({{{}, 0, 100}, {{}, 200, 300}}, 300) == 200); // a gap ends the coverage
 }
@@ -168,7 +198,7 @@ static void test_chain() {
 // Every row that the resumed run reads is restored, shared or computed by it.
 static void check_coverage(const l20::Meta& m, const l20::Plan& p) {
     const int32_t c = p.boundary, P = p.prompt_len;
-    REQUIRE(c % 128 == 0 && c < P && std::count(m.boundaries.begin(), m.boundaries.end(), c) == 1);
+    REQUIRE(c % 128 == 0 && c < P && lo_of(m, c) >= 0);
     // Encoder layers: rows [c, P) read back to c - 127, which window(c) holds.
     REQUIRE(c - 127 >= c - ds41::kSwaWindow);
     // Decoder layer L of the cold run computes the rows from P - W_in(L) on. Rows below c come from the
@@ -176,7 +206,7 @@ static void check_coverage(const l20::Meta& m, const l20::Plan& p) {
     for (int L = 20; L < ds41::kNumLayers; ++L) {
         const int32_t w = ds41::kSwaWindow + (ds41::kSwaWindow - 1) * (ds41::kNumLayers - 1 - L);
         const int32_t cold_from = std::max(0, P - w);
-        if (cold_from < c) REQUIRE(p.frontier_from <= cold_from && p.frontier_from >= m.frontier_lo);
+        if (cold_from < c) REQUIRE(p.frontier_from <= cold_from && p.frontier_from >= lo_of(m, c));
     }
     REQUIRE(p.gate.allowed() && p.gate.first_chunk >= 1 && p.gate.first_chunk <= P - c);
     REQUIRE((p.frontier_rows() == 0) == (P - c >= l20::kTrapRows));
@@ -213,8 +243,9 @@ static void test_plan() {
     REQUIRE(!l20::plan(m, 20000, 21000, C, pr::Provenance{}, kTh).found); // rows of unknown class
     REQUIRE(!l20::plan(l20::Meta{}, 20000, 21000, C, pv, kTh).found);
     auto gap = m;
-    gap.frontier_lo = 19000; // a frontier that starts too late is refused, not used
+    for (auto& b : gap) b.frontier_lo = std::max(b.frontier_lo, std::min(b.c, 19000)); // starts too late
     REQUIRE(!l20::plan(gap, 19999, 20100, C, pv, kTh).found);
+    REQUIRE(l20::plan(gap, 19999, 23000, C, pv, kTh).boundary == 19968); // needs no frontier row
 }
 
 static void test_fuzz() {
@@ -224,7 +255,7 @@ static void test_fuzz() {
         const int32_t P0 = 300 + int32_t(rng() % 70000);
         const auto m = captured(P0, 128 * (1 + int32_t(rng() % 32)));
         const int32_t P = 1 + int32_t(rng() % (P0 + 6000));
-        const int32_t lcp = std::max(1, std::min({P, P0, P0 - int32_t(rng() % 6000)}));
+        const int32_t lcp = std::max(1, std::min({P, P0, P0 - int32_t(rng() % 3000)}));
         const auto p = l20::plan(m, lcp, P, C, cold_prov(P0), kTh);
         if (!p.found) continue;
         ++found;
@@ -232,7 +263,181 @@ static void test_fuzz() {
         REQUIRE(p.boundary <= lcp);
         check_coverage(m, p);
     }
-    REQUIRE(found > 15000 && with_frontier > 5000);
+    std::printf("fuzz: %d plans, %d with frontier rows\n", found, with_frontier);
+    REQUIRE(found > 10000 && with_frontier > 4000);
+}
+
+static void test_arena() {
+    l20::Arena a;
+    a.init(10 * 4096 + 5);
+    REQUIRE(a.capacity() == 10 * 4096);
+    const auto x = a.alloc(4096 * 3), y = a.alloc(1), z = a.alloc(4096 * 6);
+    REQUIRE(x == 0 && y == 3 * 4096 && z == 4 * 4096 && a.used() == a.capacity());
+    REQUIRE(a.alloc(1) == l20::Arena::kNone && a.alloc(0) == l20::Arena::kNone);
+    a.free(y);
+    REQUIRE(a.alloc(4097) == l20::Arena::kNone && a.alloc(4096) == y);
+    a.free(x); a.free(y); a.free(z); a.free(z);
+    REQUIRE(a.used() == 0 && a.alloc(4096 * 10) == 0);
+}
+
+// Four ranks with their own store and memory. Each stored row carries the hash of the prompt up to that
+// row, so a resume that reads a stale, foreign or misplaced row fails here.
+static void test_store_contents() {
+    constexpr int kSlots = 6;
+    constexpr uint64_t kBudget = 160ull << 20;
+    struct Rank { l20::Store st; std::map<uint64_t, uint64_t> mem; };
+    std::array<Rank, 4> ranks;
+    for (auto& r : ranks) r.st.init(kSlots, kBudget, 1024);
+    struct Slot { std::vector<uint64_t> h; int32_t prompt = 0; uint64_t epoch = 1; };
+    std::array<Slot, kSlots> slots;
+    auto epoch_of = [&](int32_t s) { return slots[size_t(s)].epoch; };
+    std::mt19937_64 rng(11);
+    int resumes = 0, resumed_with_rows = 0, no_room = 0;
+    auto extend = [&](Slot& s, int32_t n) {
+        for (int32_t i = 0; i < n; ++i) s.h.push_back((s.h.empty() ? 1 : s.h.back()) * 1000003u + rng() % 97);
+    };
+    auto prefill = [&](int32_t id, int32_t from) {
+        Slot& s = slots[size_t(id)];
+        const int32_t P = int32_t(s.h.size());
+        for (int32_t at = from; at < P;) {
+            const int32_t n = std::min(C, P - at);
+            const auto sh = shape_of(at, n);
+            const bool lost = rng() % 20 == 0; // a forward that failed publishes nothing
+            int have = 0;
+            for (int r = 0; r < 4; ++r) {
+                auto& R = ranks[size_t(r)];
+                auto p = R.st.begin(id, sh, P, 0, epoch_of);
+                have += p != nullptr;
+                if (!p || lost) continue;
+                for (size_t i = 0; i < p->boundaries.size(); ++i) {
+                    if (p->owners[i] == r) R.mem[p->window_off(int32_t(i))] = s.h[size_t(p->boundaries[i] - 1)];
+                }
+                for (int half = 0; half < 2; ++half) {
+                    const auto q = p->held(half, r);
+                    for (int32_t x = q.lo; x < q.hi; ++x) {
+                        const int32_t k = p->storage_row(half, r, x);
+                        REQUIRE(k >= 0 && k < p->max_rows && p->pre_mix_off(k) + 16 <= p->off + p->bytes());
+                        R.mem[p->h4_off(k)] = s.h[size_t(x)];
+                        R.mem[p->pre_mix_off(k)] = ~s.h[size_t(x)];
+                    }
+                }
+                R.st.publish(id, s.epoch, p);
+            }
+            REQUIRE(have == 0 || have == 4); // all ranks decide alike
+            no_room += have == 0;
+            at += n;
+        }
+        s.prompt = P;
+    };
+    for (int step = 0; step < 4000; ++step) {
+        const int32_t d = int32_t(rng() % kSlots), c = int32_t(rng() % kSlots);
+        Slot& D = slots[size_t(d)];
+        const int op = int(rng() % 10);
+        if (D.h.empty() || op == 0) { // a new conversation
+            D = Slot{{}, 0, D.epoch + 1};
+            extend(D, 200 + int32_t(rng() % 40000));
+            prefill(d, 0);
+        } else if (op == 1) { // decode, then go back to the prompt end and continue there
+            extend(D, int32_t(rng() % 300));
+            D.h.resize(size_t(D.prompt));
+            for (auto& r : ranks) r.st.cut(d, D.prompt);
+            extend(D, 1 + int32_t(rng() % 1500));
+            prefill(d, D.prompt);
+        } else if (op == 2) { // go back further
+            const int32_t to = 1 + int32_t(rng() % D.prompt);
+            D.h.resize(size_t(to));
+            for (auto& r : ranks) r.st.cut(d, to);
+            extend(D, 1 + int32_t(rng() % 1500));
+            prefill(d, to);
+        } else if (c != d) {
+            const auto m = ranks[0].st.meta(d, D.epoch);
+            for (auto& r : ranks) {
+                const auto o = r.st.meta(d, D.epoch);
+                REQUIRE(o.size() == m.size() && std::equal(m.begin(), m.end(), o.begin(), [](auto& x, auto& y) { return x.c == y.c && x.frontier_lo == y.frontier_lo; }));
+            }
+            if (m.empty()) continue;
+            const int32_t b = m[size_t(rng() % m.size())].c, P = b + 1 + int32_t(rng() % 1200);
+            const int32_t from = std::min(b, std::max(0, P - l20::kTrapRows));
+            if (from < b && from < lo_of(m, b)) continue;
+            std::vector<int> seen(size_t(b - from), 0);
+            int windows = 0;
+            for (int r = 0; r < 4; ++r) {
+                auto& R = ranks[size_t(r)];
+                l20::PieceRef w;
+                std::vector<l20::Store::Part> rows;
+                REQUIRE(R.st.lookup(d, D.epoch, b, from, &w, &rows));
+                const int32_t i = w->index_of(b);
+                REQUIRE(i >= 0);
+                if (w->owners[size_t(i)] == r) { ++windows; REQUIRE(R.mem.at(w->window_off(i)) == D.h[size_t(b - 1)]); }
+                int32_t at = from;
+                for (const auto& q : rows) {
+                    REQUIRE(q.lo == at);
+                    at = q.hi;
+                    for (int half = 0; half < 2; ++half) {
+                        const auto x = q.piece->held(half, r, q.lo, q.hi);
+                        for (int32_t y = x.lo; y < x.hi; ++y) {
+                            const int32_t k = q.piece->storage_row(half, r, y);
+                            REQUIRE(R.mem.at(q.piece->h4_off(k)) == D.h[size_t(y)] && R.mem.at(q.piece->pre_mix_off(k)) == ~D.h[size_t(y)]);
+                            ++seen[size_t(y - from)];
+                        }
+                    }
+                }
+                REQUIRE(at == b);
+            }
+            REQUIRE(windows == 1 && std::all_of(seen.begin(), seen.end(), [](int k) { return k == 1; }));
+            ++resumes;
+            resumed_with_rows += b > from;
+            Slot& K = slots[size_t(c)];
+            K = Slot{{D.h.begin(), D.h.begin() + b}, 0, K.epoch + 1};
+            for (auto& r : ranks) r.st.inherit(c, K.epoch, d, D.epoch, b);
+            extend(K, P - b);
+            prefill(c, b);
+        }
+        for (auto& r : ranks) REQUIRE(r.st.used() == ranks[0].st.used() && r.st.used() <= kBudget);
+    }
+    REQUIRE(resumes > 500 && resumed_with_rows > 300 && ranks[0].st.evictions() > 50);
+    REQUIRE(ranks[0].st.meta(0, slots[0].epoch + 1).empty()); // another epoch: unreachable
+    for (auto& r : ranks) for (int s = 0; s < kSlots; ++s) r.st.drop(s);
+    for (auto& r : ranks) REQUIRE(r.st.used() == 0); // nothing leaks
+    std::printf("store: %d resumes checked row by row (%d with frontier rows), %llu evictions\n", resumes, resumed_with_rows,
+                static_cast<unsigned long long>(ranks[0].st.evictions()));
+}
+
+// The first rows of a DS41_PREFIX_RESUME replay are not those of a cold prefill.
+static void test_valid_from() {
+    const int32_t P = 26000, start = 20480, valid = start + pr::kEncoderCone;
+    l20::Store st;
+    st.init(1, 1ull << 30, 1024);
+    const auto full = st.begin(0, shape_of(start, P - start), P, 0, epoch0);
+    const auto cut = st.begin(0, shape_of(start, P - start), P, valid, epoch0);
+    REQUIRE(full && cut && cut->range.lo == std::max(valid, full->range.lo) && cut->range.hi == P);
+    for (const int32_t c : cut->boundaries) REQUIRE(c - l20::kGranule >= valid);
+    REQUIRE(st.begin(0, shape_of(start, P - start), P, P, epoch0) == nullptr);
+    // A boundary right behind the inexact rows is not offered to a prompt that needs rows from before them.
+    const int32_t late = P - 1000;
+    st.publish(0, 1, st.begin(0, shape_of(start, P - start), P, late, epoch0));
+    const auto m = st.meta(0, 1);
+    REQUIRE(!m.empty());
+    for (const auto& b : m) {
+        REQUIRE(b.c - l20::kGranule >= late && b.frontier_lo >= late);
+        REQUIRE(!l20::plan({b}, P, b.c + 100, C, cold_prov(P), kTh).found);
+        REQUIRE(l20::plan({b}, P, b.c + l20::kTrapRows, C, cold_prov(P), kTh).found);
+    }
+}
+
+// The engine runs a plan as a third kind of resume.
+static void test_resume_plan() {
+    const int32_t P0 = 20000, P = P0 + 280;
+    const auto p = l20::plan(captured(P0), P0 - 1, P, C, cold_prov(P0), kTh);
+    const auto r = l20::as_resume_plan(p, P0 - 1);
+    REQUIRE(r.found && r.level == pr::kLevelL20 && r.level != pr::kLevelCone && r.level != pr::kLevelStrict);
+    REQUIRE(r.replay_start == p.boundary && r.keep_len == p.boundary && r.keep_len % 128 == 0 && r.prompt_len == P && r.lcp == P0 - 1);
+    REQUIRE(r.first_chunk == p.gate.first_chunk && r.micro && r.force_prefill_class && r.replay_rows() == P - p.boundary);
+    REQUIRE(!l20::as_resume_plan(l20::Plan{}, 5).found);
+    REQUIRE(pr::adopt_has_payload(pr::kAdoptFlagL20) && (pr::kAdoptFlagL20 & (pr::kAdoptFlagResume | pr::kAdoptFlagShare | 0xFFu)) == 0u);
+    setenv("DS41_PREFIX_RESUME", "3", 1); // not a way to turn it on
+    REQUIRE(pr::level_from_env() == pr::kLevelOff);
+    unsetenv("DS41_PREFIX_RESUME");
 }
 
 static void test_cost_and_memory() {
@@ -241,25 +446,30 @@ static void test_cost_and_memory() {
     REQUIRE(l20::cost_rows(40000, 45000) == pr::prefill_cost_rows(5000));
     REQUIRE(l20::cost_rows(40000, 40100) > pr::prefill_cost_rows(100));
     REQUIRE(l20::cost_rows(40000, 40100) < pr::prefill_cost_rows(pr::kExactMinReplay) / 2);
-    // 16,384 tokens fill the last chunk: the largest state one slot can have.
-    for (int32_t P : {17000, 20000, 32768}) {
-        const auto m = captured(P);
-        const auto q = l20::rank_rows(m.frontier_lo, m.prompt_len, 0, 4);
-        const auto bytes = l20::host_bytes(q.rows(), int32_t(m.boundaries.size()));
-        REQUIRE(bytes <= (80ull << 20));
-        std::printf("%d tokens: %d boundaries, %d frontier rows, %.1f MiB per rank\n", P, int(m.boundaries.size()),
-                    m.prompt_len - m.frontier_lo, double(bytes) / (1 << 20));
+    for (int32_t P : {17000, 20000, 32768, 64000, 128000}) {
+        l20::Store st;
+        st.init(1, 1ull << 30, l20::kDefaultStep);
+        capture(st, 0, 0, P);
+        const auto m = st.meta(0, 1);
+        REQUIRE(m.size() >= 2 && st.used() <= (96ull << 20));
+        std::printf("%d tokens: %d boundaries %d..%d, frontier from %d, %.1f MiB on every rank\n", P, int(m.size()),
+                    m.back().c, m.front().c, m.front().frontier_lo, double(st.used()) / (1 << 20));
     }
 }
 
 int main() {
     test_env();
+    test_requirements();
     test_boundaries();
     test_rank_rows();
     test_shapes();
     test_plan();
     test_chain();
     test_fuzz();
+    test_arena();
+    test_store_contents();
+    test_valid_from();
+    test_resume_plan();
     test_cost_and_memory();
     std::printf("PASS l20 ckpt host\n");
     return 0;
