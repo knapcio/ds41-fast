@@ -8,9 +8,9 @@ Version **v0.13.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 
 ## ✨ What you get
 
-- **Fast single stream:** 100.7&nbsp;tok/s geomean (100.4&nbsp;tok/s median) on `speedbench` with thinking on (Prose 88.5&nbsp;tok/s, Structured 116.1&nbsp;tok/s); up to 131.4&nbsp;tok/s Code / 176.5&nbsp;tok/s JSON on RigMark and 150.8&nbsp;tok/s Code / 177.1&nbsp;tok/s JSON at `T=0`
-- **Many users at once:** up to **1,063&nbsp;tok/s** Code and **730&nbsp;tok/s** Prose across 64 concurrent streams, and 538.6&nbsp;tok/s on `sparkDash` with 64 streams. In 54 of 54 checks at 8 to 64 streams, the output was byte-identical to the same request running alone
-- **Fast prompt reading:** 17,702&nbsp;tok/s on a cold 64K prompt and 17,210&nbsp;tok/s at 256K (synthetic text, see [sparkDash](#sparkdash)). Agents that start together on the same long prompt compute it once (3.0× faster), and short prompts go first (40% lower median time to first token at 100K)
+- **Fast single stream:** 102.0&nbsp;tok/s geomean (103.4&nbsp;tok/s median) on `speedbench` with thinking on (Agentic 117.3&nbsp;tok/s, Structured 117.0&nbsp;tok/s, Code 113.4&nbsp;tok/s); 133.0&nbsp;tok/s Code / 86.9&nbsp;tok/s Prose / 185.5&nbsp;tok/s JSON on RigMark and 150.8&nbsp;tok/s Code / 177.1&nbsp;tok/s JSON at `T=0`
+- **Many users at once:** up to **1,063&nbsp;tok/s** Code and **730&nbsp;tok/s** Prose across 64 concurrent streams, **556.9&nbsp;tok/s** on `sparkDash` with 64 streams, **295.4&nbsp;tok/s** on RigMark `C=8`, and **13.50&nbsp;s** median staggered `C=4`. In 54 of 54 checks at 8 to 64 streams, the output was byte-identical to the same request running alone
+- **Fast prompt reading:** **18,057&nbsp;tok/s** on a cold 128K prompt (17,972&nbsp;tok/s at 64K, 17,851&nbsp;tok/s at 256K; synthetic text, see [sparkDash](#sparkdash)). Agents that start together on the same long prompt compute it once (3.0× faster), and short prompts go first (40% lower median time to first token at 100K)
 - **Prefix caching:** follow-up turns of any length and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
 - **Long context:** up to 1M tokens per request, up to 128K (`131,072`) completion tokens per response, 64 request slots
@@ -33,7 +33,7 @@ All other settings are in the [tuning reference](docs/tuning.md).
 
 Measured on four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and no GLP vector. Prefix caching is off, so every prompt is cold, except in the prefix caching table. The [changelog](CHANGELOG.md#documentation) lists the build behind each table.
 
-The `speedbench` quick, `sparkDash`, and high-concurrency saturation tables were measured on v0.12.0 with the recommended CUDA 13.5.79 build, runtime `libcublasLt` 13.11.0.59, and zero manual performance overrides (pure built-in v0.12.0 defaults).
+The `speedbench` quick and `sparkDash` tables were measured on v0.13.0 with the recommended CUDA 13.5.79 build, runtime `libcublasLt` 13.11.0.59, and zero manual performance overrides (pure built-in v0.13.0 defaults); the high-concurrency `BINV=1` saturation table is from v0.12.0.
 
 ### speedbench
 
@@ -41,15 +41,15 @@ Single stream, [`speedbench`](https://github.com/knapcio/speedbench) quick mode:
 
 | Category | Decode |
 | :--- | ---: |
-| **All (geomean)** | **100.7&nbsp;tok/s** |
-| Structured | 116.1&nbsp;tok/s |
-| Agentic | 114.3&nbsp;tok/s |
-| Code | 111.2&nbsp;tok/s |
-| Long context | 100.8&nbsp;tok/s |
-| Prose | 88.5&nbsp;tok/s |
-| Multilingual | 85.9&nbsp;tok/s |
+| **All (geomean)** | **102.0&nbsp;tok/s** |
+| Agentic | 117.3&nbsp;tok/s |
+| Structured | 117.0&nbsp;tok/s |
+| Code | 113.4&nbsp;tok/s |
+| Long context | 101.9&nbsp;tok/s |
+| Prose | 88.4&nbsp;tok/s |
+| Multilingual | 88.1&nbsp;tok/s |
 
-Median decode 100.4&nbsp;tok/s, median time to first token 138.0&nbsp;ms. 90 of 90 runs valid, 2 of 2 sentinels identical (1.39% drift).
+Median decode 103.4&nbsp;tok/s, median time to first token 135.9&nbsp;ms. 90 of 90 runs valid, 2 of 2 sentinels identical.
 
 Long prompts, `speedbench longctx`, geometric mean of 3 documents per size:
 
@@ -64,12 +64,12 @@ Concurrent decode, [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash): distin
 
 | Streams | Total | Per stream | TTFT |
 | ---: | ---: | ---: | ---: |
-| 1 | 82.3&nbsp;tok/s | 84.9&nbsp;tok/s | 158&nbsp;ms |
-| 4 | 156.2&nbsp;tok/s | 40.6&nbsp;tok/s | 248&nbsp;ms |
-| 8 | 205.2&nbsp;tok/s | 27.2&nbsp;tok/s | 488&nbsp;ms |
-| 16 | 294.0&nbsp;tok/s | 19.2&nbsp;tok/s | 367&nbsp;ms |
-| 32 | 392.7&nbsp;tok/s | 12.8&nbsp;tok/s | 401&nbsp;ms |
-| 64 | 538.6&nbsp;tok/s | 8.8&nbsp;tok/s | 909&nbsp;ms |
+| 1 | 84.0&nbsp;tok/s | 86.7&nbsp;tok/s | 157&nbsp;ms |
+| 4 | 157.2&nbsp;tok/s | 43.3&nbsp;tok/s | 244&nbsp;ms |
+| 8 | 216.3&nbsp;tok/s | 28.0&nbsp;tok/s | 337&nbsp;ms |
+| 16 | 288.3&nbsp;tok/s | 18.8&nbsp;tok/s | 340&nbsp;ms |
+| 32 | 402.4&nbsp;tok/s | 13.3&nbsp;tok/s | 395&nbsp;ms |
+| 64 | **556.9&nbsp;tok/s** | 9.2&nbsp;tok/s | 925&nbsp;ms |
 
 High-concurrency `BINV=1` throughput (`256` output tokens, `T=0`, `54/54` exact `Solo == Batch` parity across `C=8..64`):
 
@@ -84,13 +84,13 @@ Cold prefill of `sparkDash`'s synthetic, unique prompts. Real text uses the mode
 
 | Context | Prefill | TTFT |
 | :--- | ---: | ---: |
-| 4K | 13,234&nbsp;tok/s | 433&nbsp;ms |
-| 8K | 16,072&nbsp;tok/s | 633&nbsp;ms |
-| 16K | 15,629&nbsp;tok/s | 1.17&nbsp;s |
-| 32K | 17,224&nbsp;tok/s | 2.03&nbsp;s |
-| 64K | **17,702&nbsp;tok/s** | 3.82&nbsp;s |
-| 128K | 17,567&nbsp;tok/s | 7.58&nbsp;s |
-| 256K | 17,210&nbsp;tok/s | 15.35&nbsp;s |
+| 4K | 13,636&nbsp;tok/s | 422&nbsp;ms |
+| 8K | 16,324&nbsp;tok/s | 623&nbsp;ms |
+| 16K | 16,477&nbsp;tok/s | 1.12&nbsp;s |
+| 32K | 17,525&nbsp;tok/s | 1.99&nbsp;s |
+| 64K | 17,972&nbsp;tok/s | 3.77&nbsp;s |
+| 128K | **18,057&nbsp;tok/s** | 7.38&nbsp;s |
+| 256K | 17,851&nbsp;tok/s | 14.81&nbsp;s |
 
 ### Multi-turn prefix caching
 
