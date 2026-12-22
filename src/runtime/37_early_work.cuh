@@ -4,6 +4,8 @@
 #endif
 
 namespace ew = ds41::early_work;
+namespace r2 = ds41::tp3_rank2;
+static_assert(r2::kL14Rows == kEngramKvOutDim && r2::kL14Cols == kEngramFlatDim);
 
 // Copies the accepted rows' window KV (three layers) from the staging buffer into the window ring.
 // One CTA per (row, layer), 128 threads x 8 bytes = one 512 x BF16 entry.
@@ -72,10 +74,19 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
     if (!weights_->has_dspark())
         early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeedWide | ew::kSeamL2);
     early_init_mask_ = early_mask_;
+    // DS41_TP3_RANK2_BALANCE. Every term is the same on all ranks: it decides an exchange. Without the
+    // tensor-core GEMV the projection could take a kernel that depends on the number of rows. The early
+    // projection runs only in split decode graphs, and those need a ring the GPU can drive.
+    const int world = weights_->world_size(), l14 = ds41::kEngramLayers[1];
+    tp3_l14_balance_ = r2::enabled(world) && (early_mask_ & ew::kEngramL14) && tc_decode_gemv_ && comm_.is_graph_capturable &&
+                       weights_->has_layer(l14) && weights_->layer(l14).engram.wkv.valid() &&
+                       weights_->layer(l14).engram.wkv.rows == r2::kL14Rows && static_cast<bool>(comm_.allgather_host_small);
     if (early_mask_ != 0u) {
         // These buffers are small (2.5 MB). Bits 1 and 2 move collectives, so a rank must not
         // continue without them: fail init instead of falling back on one rank only.
         const size_t rows = static_cast<size_t>(ew::kMaxRows);
+        const size_t tx_cols = tp3_l14_balance_ ? r2::kL14SlotRows : kEngramKvOutDim / 4;
+        const size_t rx_cols = tp3_l14_balance_ ? 3 * r2::kL14SlotRows : kEngramKvOutDim;
         auto dev = [&](void** p, size_t n, const char* what) {
             return check_cuda(cudaMalloc(p, n), what, err_out) && check_cuda(cudaMemset(*p, 0, n), what, err_out);
         };
@@ -99,8 +110,8 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
             dev(reinterpret_cast<void**>(&d_early_act_sc_), rows * (kEngramFlatDim / 32), "d_early_act_sc") &&
             dev(reinterpret_cast<void**>(&d_engram_kv_l14_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l14") &&
             dev(reinterpret_cast<void**>(&d_seed_stage_), kDsparkLayers * static_cast<size_t>(ew::kSeedMaxRows) * kHeadDim * sizeof(__nv_bfloat16), "d_seed_stage") &&
-            host(reinterpret_cast<void**>(&h_early_tx_), rows * (kEngramKvOutDim / 4) * sizeof(__nv_bfloat16), "h_early_tx") &&
-            host(reinterpret_cast<void**>(&h_early_rx_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "h_early_rx") &&
+            host(reinterpret_cast<void**>(&h_early_tx_), rows * tx_cols * sizeof(__nv_bfloat16), "h_early_tx") &&
+            host(reinterpret_cast<void**>(&h_early_rx_), rows * rx_cols * sizeof(__nv_bfloat16), "h_early_rx") &&
             host(reinterpret_cast<void**>(&h_early_stop_), sizeof(uint32_t), "h_early_stop");
         if (!ok) return false;
     }
@@ -110,6 +121,24 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
                  (early_mask_ & ew::kDsparkSeed) ? 1 : 0, (early_mask_ & ew::kL1GapL2) ? 1 : 0,
                  (early_mask_ & ew::kSeamL2) ? 1 : 0, ew::kMaxRows, ew::seed_row_limit(early_mask_),
                  ew::recognised(env) ? "" : " WARNING: DS41_EARLY_WORK value not recognised, off");
+    if (const char* b = std::getenv(r2::kEnv); b != nullptr && b[0] != '\0') {
+        const int rank = weights_->rank();
+        if (!r2::recognised(b)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: %s='%s' not recognised (expected 0 or 1), off\n", rank, r2::kEnv, b);
+        } else if (r2::parse(b) && !r2::applies(world)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: ignored, it is for three ranks\n", rank, r2::kEnv);
+        } else if (r2::parse(b)) {
+            const auto rows = r2::l14_rows(rank);
+            std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: layer 14 Engram rows %d..%d of %d (%s), attention mHC sums %d..%d of %d (%s)\n",
+                         rank, r2::kEnv, static_cast<int>(rows.begin()), static_cast<int>(rows.end()) - 1, r2::kL14Rows,
+                         tp3_l14_balance_ ? "on" : (comm_.is_graph_capturable ? "off: needs DS41_EARLY_WORK bit 1 and DS41_TC_DECODE_GEMV=1"
+                                                                              : "off: decode graphs need the GPU ring"),
+                         ds41::mhc_sharded::tp3_first_sum(rank),
+                         ds41::mhc_sharded::tp3_first_sum(rank) + ds41::mhc_sharded::tp3_sums(rank) - 1, ds41::mhc_sharded::kSums,
+                         tp3_mhc_balance_ ? "on" : (tp_policy_.sharded_mhc ? "off: needs DS41_MHC_SHARDED=1 and DS41_MHC_BEHIND_AR=1"
+                                                                           : "off: needs the Direct-MR ring and sharded QKV for three ranks"));
+        }
+    }
     const char* wide = std::getenv("DS41_DSPARK_PREP_FAST");
     if (wide != nullptr && wide[0] != '\0' && std::strcmp(wide, "0") != 0) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_PREP_FAST=%s: DSpark staged seed up to %d rows%s\n",
@@ -148,6 +177,7 @@ void Ds41Tp4Runtime::destroy_early_work() noexcept {
     d(d_early_act_fp8_); d(d_early_act_sc_); d(d_engram_kv_l14_); d(d_seed_stage_);
     h(h_early_tx_); h(h_early_rx_); h(h_early_stop_);
     early_mask_ = 0u;
+    tp3_l14_balance_ = tp3_mhc_balance_ = false;
 }
 
 // Starts a prefetch on the side stream once everything queued on the main stream so far is done.
@@ -200,9 +230,9 @@ bool Ds41Tp4Runtime::early_l14_active(int M, bool split_graph) const noexcept {
             static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
             m192_on(ds41::m192_fast::kEngramWkv, M, force_prefill_class_active_));
     // Without the Direct-MR ring the host links first wait for the main stream (drain_legacy_qp_gpu_reads),
-    // which would hold layer 14 back instead of helping it.
-    return ew::engram_l14_on(early_mask_, M, split_graph, sharded,
-                             comm_.decode_direct_mr_enabled && static_cast<bool>(comm_.allgather_host_small));
+    // which would hold layer 14 back instead of helping it. Three ranks never had those older GPU links.
+    return ew::engram_l14_on(early_mask_, M, split_graph, sharded || tp3_l14_balance_,
+                             (comm_.decode_direct_mr_enabled || tp3_l14_balance_) && static_cast<bool>(comm_.allgather_host_small));
 }
 
 // Layer 14 Engram projection beside L1..L13. `d_engram_rows_l14_` was filled on `s_early_`. The result
@@ -213,12 +243,14 @@ bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
         ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
             static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
             m192_on(ds41::m192_fast::kEngramWkv, M, force_prefill_class_active_));
-    if (!sharded) {
+    if (!sharded && !tp3_l14_balance_) {
         launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, d_engram_kv_l14_, true,
                           M, kEngramKvOutDim, kEngramFlatDim, 0, 0, s_early_);
     } else {
-        const auto rows = ds41::tp::engram_wkv_range(weights_->rank(), weights_->world_size());
+        const auto rows = tp3_l14_balance_ ? r2::l14_rows(weights_->rank())
+                                           : ds41::tp::engram_wkv_range(weights_->rank(), weights_->world_size());
         const int n_local = static_cast<int>(rows.size());
+        const int n_slot  = tp3_l14_balance_ ? r2::kL14SlotRows : n_local; // equal slots on the wire
         launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, h_early_tx_, true,
                           M, n_local, kEngramFlatDim, static_cast<int>(rows.begin()), 0, s_early_);
         if (!check_cuda(cudaEventRecord(ev_early_out_, s_early_), "early L14 out", err_out) ||
@@ -227,11 +259,19 @@ bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
         // layer 14 row gather). The GPU ring sequence loses exactly one all-gather on every rank.
         const uint32_t seq = comm_seq_++;
         if (!comm_.allgather_host_small(h_early_tx_, h_early_rx_,
-                static_cast<size_t>(M) * n_local * sizeof(__nv_bfloat16), seq)) {
+                static_cast<size_t>(M) * n_slot * sizeof(__nv_bfloat16), seq)) {
             if (err_out) *err_out = "TP4 host all-gather of the layer 14 Engram projection failed";
             return false;
         }
-        if (M == 1) {
+        if (tp3_l14_balance_) {
+            for (int r = 0; r < weights_->world_size(); ++r) {
+                const auto from = r2::l14_rows(r);
+                const size_t width = static_cast<size_t>(from.size()) * sizeof(__nv_bfloat16);
+                if (!check_cuda(cudaMemcpy2DAsync(d_engram_kv_l14_ + from.begin(), kEngramKvOutDim * sizeof(__nv_bfloat16),
+                                                  h_early_rx_ + static_cast<size_t>(r) * M * n_slot, width, width, M,
+                                                  cudaMemcpyHostToDevice, s_early_), "early L14 H2D", err_out)) return false;
+            }
+        } else if (M == 1) {
             if (!check_cuda(cudaMemcpyAsync(d_engram_kv_l14_, h_early_rx_, kEngramKvOutDim * sizeof(__nv_bfloat16),
                                             cudaMemcpyHostToDevice, s_early_), "early L14 H2D", err_out)) return false;
         } else {

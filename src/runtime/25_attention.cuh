@@ -691,7 +691,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 auto* dmr_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
                 auto* dmr_sync = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
                 namespace msh = ds41::mhc_sharded;
-                const size_t shard_total_elems = elems_per_rank + static_cast<size_t>(M) * msh::kPayloadU16PerRow;
+                const size_t shard_total_elems = msh::shard_slot_elems(W, M, elems_per_rank);
+                const int shard_ctas = msh::shard_ctas(W, R);
                 const bool take_mhc_shard =
                     p12_qkv_post_norms_ok && mhc_shard_req_.armed &&
                     (mhc_shard_req_.layer == layer_id) && (mhc_shard_req_.rows == M) &&
@@ -720,22 +721,22 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     // or recording ev_mhc_shard_tx_done_ so any error still joins s_mhc_.
                     mhc_attn_tx_forked_ = true;
                     const uint32_t qkv_ctas = static_cast<uint32_t>((qr_local + kv_local + 7) / 8);
-                    const uint32_t total_wave_ctas = qkv_ctas + static_cast<uint32_t>(msh::kShardCtas);
+                    const uint32_t total_wave_ctas = qkv_ctas + static_cast<uint32_t>(shard_ctas);
                     const size_t byte_off = mhc_shard_payload_byte_off(M, qr_local + kv_local);
-                    qkv_dmr_sink.extra_ctas          = static_cast<uint32_t>(msh::kShardCtas);
+                    qkv_dmr_sink.extra_ctas          = static_cast<uint32_t>(shard_ctas);
                     qkv_dmr_sink.elem_count_override = static_cast<uint64_t>(ag_elems_per_rank);
                     qkv_dmr_sink.seq_out             = d_mhc_shard_seq_;
                     if (!check_cuda(cudaPeekAtLastError(), "DS41_MHC_SHARDED pre-shard pending error", err_out)) {
                         return false;
                     }
-                    rt_mhc_shard_split30_dmr_kernel<<<dim3(msh::kShardGridX, 1, msh::kShardGridZ), 128, 0, s_mhc_>>>(
-                        mhc_shard_req_.h4, mhc_shard_req_.hc_fn,
+                    launch_mhc_shard_tx(
+                        W, R, mhc_shard_req_.h4, mhc_shard_req_.hc_fn,
                         d_mhc_split_scratch_, d_mhc_shard_grp_ctr_,
-                        M, kHiddenSize, R,
+                        M, kHiddenSize,
                         dmr_ctrl, dmr_ds, dmr_sync, byte_off,
                         total_wave_ctas, static_cast<uint64_t>(ag_elems_per_rank), qkv_flags,
-                        d_mhc_shard_seq_);
-                    if (!check_cuda(cudaGetLastError(), "rt_mhc_shard_split30_dmr_kernel", err_out)) {
+                        d_mhc_shard_seq_, s_mhc_);
+                    if (!check_cuda(cudaGetLastError(), "launch_mhc_shard_tx", err_out)) {
                         if (comm_.poison_ring) comm_.poison_ring();
                         mhc_recovery_fatal_ = true;
                         return false;

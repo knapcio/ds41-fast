@@ -7,6 +7,8 @@
 //         dmr_rx_sinkhorn) == production split40<1,true,true> across EVERY
 //         M = 1, 2, 3, 4, 5, 6, 7, 8 x 80 cold FP32 matrices (0 bit diffs,
 //         d_arrive == 0, d_grp_ctr == 0, wave_sync == 0).
+// Gate 1b: The same for three ranks (DS41_TP3_RANK2_BALANCE=1): 36, 36 and 48
+//         CTAs send 3, 3 and 4 whole sums, and all three receivers match.
 // Gate 2:
 //   2a) Concurrent 56-CTA QKV Direct-MR + 30-CTA mHC shard sharing
 //       wave_sync->qkv_direct_mr_cta_done (86 CTAs) over a 4-rank fake ring
@@ -183,7 +185,7 @@ struct FakeRing4 {
                Buf<ds41::wormhole::WormholeSharedWaveSync>(1), Buf<ds41::wormhole::WormholeSharedWaveSync>(1)},
           d_slab(4u * 3u * 4u * kSlotBytes) {}
 
-    void reset(uint64_t seq0) {
+    void reset(uint64_t seq0, int world = 4) {
         init_seq = seq0;
         CHECK_CUDA(cudaMemset(d_slab.p, 0xA5, 4u * 3u * 4u * kSlotBytes));
         for (int r = 0; r < 4; ++r) {
@@ -191,7 +193,7 @@ struct FakeRing4 {
             ds41::comm::GpuRingDevState h_ds{};
             ds41::wormhole::WormholeSharedWaveSync h_ws{};
             h_ctrl.self_rank = static_cast<uint32_t>(r);
-            h_ctrl.world_size = 4u;
+            h_ctrl.world_size = static_cast<uint32_t>(world);
             h_ctrl.num_slots = 3u;
             h_ctrl.direct_mr_enabled = 1u;
             h_ctrl.initial_seq = init_seq;
@@ -294,6 +296,63 @@ void run_gate1_bit_exact(const Buf<__nv_bfloat16>& d_h4, const Buf<float>& d_ban
         verify_ctr_zero(d_grp_ctr.p, sh::kGroupCtrs, "gate1_grp_ctr");
     }
     std::printf("PASS Gate 1: production Direct-MR split30 + rx_sinkhorn == split40, 0 bit diffs (EVERY M=1..8 x 80 cold matrices)\n");
+}
+
+// Gate 1b: three ranks one after the other on one GPU, each as receiver too, against the unsharded kernel.
+void run_gate1b_three_ranks(const Buf<__nv_bfloat16>& d_h4, const Buf<float>& d_bank,
+                            const Buf<float>& d_rsqrt, const Buf<float>& d_scale, const Buf<float>& d_bias) {
+    namespace sh = ds41::mhc_sharded;
+    FakeRing4 ring;
+    ring.reset(100ull, 3);
+    Buf<float> d_split(mhc_behind_ar::kMhcSplitScratchElems);
+    Buf<uint32_t> d_arrive(32), d_grp_ctr(32);
+    Buf<uint64_t> d_seq_out(3);
+    Buf<float> d_ref(sh::kMaxRows * 24), d_got(sh::kMaxRows * 24);
+    uint64_t step_seq = ring.init_seq;
+    for (int m = 1; m <= sh::kMaxRows; ++m) {
+        const size_t slot_elems = sh::shard_slot_elems(3, m, 0);
+        const size_t n = static_cast<size_t>(m) * 24u;
+        std::vector<float> ref(n), got(n);
+        for (int s = 0; s < kSub; ++s) {
+            ++step_seq;
+            const uint32_t sidx = ds41::comm::ring_slot_index(step_seq, ring.init_seq);
+            const float* wl = d_bank.p + static_cast<size_t>(s) * kWsize;
+            rt_mhc_project_hilo_tc_split40_kernel<1, true, true><<<dim3(3, 1, 40), 128>>>(
+                d_h4.p, wl, d_split.p, m, kHiddenSize, d_arrive.p, d_rsqrt.p,
+                d_scale.p, pack::DTYPE_F32, d_bias.p, pack::DTYPE_F32,
+                d_ref.p, d_ref.p + m * 4, d_ref.p + m * 8);
+            for (int r = 0; r < 3; ++r) {
+                launch_mhc_shard_tx(3, r, d_h4.p, wl, d_split.p, d_grp_ctr.p, m, kHiddenSize,
+                                    ring.d_ctrl[r].p, ring.d_ds[r].p, ring.d_ws[r].p, sh::tp3_payload_byte_off(r, m),
+                                    static_cast<uint32_t>(sh::shard_ctas(3, r)), static_cast<uint64_t>(slot_elems), 0u,
+                                    d_seq_out.p + r, nullptr);
+            }
+            CHECK_CUDA(cudaDeviceSynchronize());
+            for (int self = 0; self < 3; ++self) {
+                for (int r = 0; r < 3; ++r) {
+                    if (r == self) continue;
+                    CHECK_CUDA(cudaMemcpy(ring.rx_ptr[self][sidx][ds41::tp::peer_index(self, r, 3)], ring.tx_ptr[r][sidx],
+                                          slot_elems * sizeof(uint16_t), cudaMemcpyDeviceToDevice));
+                }
+                fake_rdma_deliver_and_credit_kernel<<<1, 32>>>(
+                    ring.d_ctrl[self].p, ring.d_ds[self].p, d_seq_out.p + self, nullptr, 0u, 0u);
+            }
+            CHECK_CUDA(cudaMemcpy(ref.data(), d_ref.p, n * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int self = 0; self < 3; ++self) {
+                CHECK_CUDA(cudaMemset(d_got.p, 0xA5, n * sizeof(float)));
+                launch_mhc_shard_rx(3, ring.d_ds[self].p, d_seq_out.p + self, m, d_rsqrt.p,
+                                    d_scale.p, pack::DTYPE_F32, d_bias.p, pack::DTYPE_F32,
+                                    d_got.p, d_got.p + m * 4, d_got.p + m * 8, nullptr);
+                CHECK_CUDA(cudaMemcpy(got.data(), d_got.p, n * sizeof(float), cudaMemcpyDeviceToHost));
+                char tag[64];
+                std::snprintf(tag, sizeof(tag), "gate1b_m%d_sub%d_rank%d", m, s, self);
+                if (!compare_bits(ref, got, tag)) std::exit(1);
+            }
+        }
+        verify_ctr_zero(d_arrive.p, 1, "gate1b_arrive");
+        verify_ctr_zero(d_grp_ctr.p, sh::kOutBlocks * sh::kTp3MaxSums, "gate1b_grp_ctr");
+    }
+    std::printf("PASS Gate 1b: three ranks (3 + 3 + 4 sums) == split40 on all three receivers, 0 bit diffs (EVERY M=1..8 x 80 cold matrices)\n");
 }
 
 // Gate 2: Concurrent 86-CTA QKV+mHC Direct-MR wave sync for EVERY M=1..8,
@@ -1031,6 +1090,7 @@ int main() {
     CHECK_CUDA(cudaMemcpy(d_bias.p, h_bs.data(), h_bs.size() * sizeof(float), cudaMemcpyHostToDevice));
 
     run_gate1_bit_exact(d_h4, d_bank, d_rsqrt, d_scale, d_bias);
+    run_gate1b_three_ranks(d_h4, d_bank, d_rsqrt, d_scale, d_bias);
     run_gate2_dmr_transport(d_h4, d_bank, d_rsqrt, d_scale, d_bias);
     run_gate3_40l_benchmark(d_h4, d_bank, d_rsqrt, d_scale, d_bias);
     return 0;

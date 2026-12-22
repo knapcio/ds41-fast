@@ -80,6 +80,7 @@
 #include "ds41_sampler.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_tp_policy.hpp"
+#include "ds41_tp3_rank2.hpp"
 #include "ds41_tp_weight_check.hpp"
 #include "ds41_vmm_loader.hpp"
 
@@ -1930,6 +1931,9 @@ public:
         return has_pending_dspark_prefill_seed() || pending_batch_win_commit_;
     }
     unsigned early_work_effective_mask() const noexcept { return early_mask_; }
+    uint64_t tp3_rank2_startup_tag() const noexcept {
+        return ds41::tp3_rank2::startup_tag(tp3_l14_balance_, tp3_mhc_balance_);
+    }
     bool dspark_dense_fp4_ready() const noexcept { return dspark_dense_fp4_ready_; }
     bool dspark_prologue_commit_fix_enabled() const noexcept { return a1_prologue_commit_fix_; }
     bool kv_batch_snapshot_enabled() const noexcept { return a3_kv_batch_snapshot_; }
@@ -3227,6 +3231,8 @@ private:
     std::array<cudaEvent_t, kNumLayers> ev_w2_done_{};
     // DS41_EARLY_WORK: its own stream, so nothing queues behind the aux or mHC work.
     unsigned                early_mask_ = 0u;
+    bool                    tp3_l14_balance_ = false; // DS41_TP3_RANK2_BALANCE: what of it runs
+    bool                    tp3_mhc_balance_ = false;
     unsigned                early_init_mask_ = 0u;
     cudaStream_t            s_early_ = nullptr;
     cudaEvent_t             ev_early_fork_ = nullptr;

@@ -559,16 +559,16 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         H,
         weights_->world_size(),
         shard_comm_ready,
+        tp3_mhc_balance_,
     });
     auto shard_attn_rx = [&](cudaStream_t s) {
         const auto* dmr_ds = static_cast<const ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
-        const size_t byte_off = mhc_shard_payload_byte_off(M, kQLoraRank / 4 + kHeadDim / 4);
-        rt_mhc_shard_dmr_rx_sinkhorn_kernel<<<1, 128, 0, s>>>(
-            dmr_ds, d_mhc_shard_seq_, byte_off, M, d_mhc_rsqrt_,
+        launch_mhc_shard_rx(
+            weights_->world_size(), dmr_ds, d_mhc_shard_seq_, M, d_mhc_rsqrt_,
             lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
             lw.hc_attn_base.data, lw.hc_attn_base.dtype,
-            d_pre_mix_b_, d_hc_post_, d_hc_comb_);
-        record_mhc_side_err(cudaGetLastError(), "rt_mhc_shard_dmr_rx_sinkhorn_kernel");
+            d_pre_mix_b_, d_hc_post_, d_hc_comb_, s);
+        record_mhc_side_err(cudaGetLastError(), "launch_mhc_shard_rx");
     };
     auto arm_attn_mhc = [&](std::function<void(cudaStream_t)> full_fn,
                             std::function<void(cudaStream_t)> rsqrt_fn) -> bool {

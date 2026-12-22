@@ -35,6 +35,7 @@ struct TpCapabilities {
     X(direct_mr,           four, "wormhole and Direct-MR decode")                                                 \
     X(fused_mhc_epilogue,  four, "AllReduce fused with the mHC epilogue")                                         \
     X(mhc_behind_ar,       four, "mHC projection behind the AllReduce")                                           \
+    X(sharded_mhc,         four, "sharded attention mHC")                                                         \
     X(gpu_merge,           four, "candidate merge on the GPU")                                                     \
     X(shortlist_1ag,       four, "one-round draft head exchange")                                                 \
     X(lpt_moe,             moe_w2::lpt_width(width), "LPT MoE")                                                   \

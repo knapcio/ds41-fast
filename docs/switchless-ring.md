@@ -204,6 +204,8 @@ Both scripts call the four-node ones with `--world-size 3`, so all other options
 
 **Expect it to be slower than four ranks** (not measured yet). Host-side collectives replace the GPU ring, and sequence-parallel prefill, graph capture and the async Engram paths stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
 
+**Rank 2 has less to do** (16 attention heads, the others 24). `DS41_TP3_RANK2_BALANCE=1` on all three ranks gives it more of the attention mHC and of layer 14's Engram projection, with identical output. It is off by default and has no effect until three nodes have the GPU ring; see [tuning.md](tuning.md).
+
 ## Verify (four nodes)
 
 **1. Check the map and each node** (changes nothing). Run in the `sparknet` checkout, the second command on every node with its own name:

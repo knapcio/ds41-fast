@@ -1178,7 +1178,11 @@ bool Ds41Tp4Runtime::init(
                          "(expected 0 or 1; unset = 1); sharded mHC off\n", weights_->rank(), shard_env);
         }
         const bool req_shard_attn = msh::parse_mhc_sharded(shard_env);
-        const bool eff_shard_attn = mhc_behind_ar_ && req_shard_attn;
+        // Three ranks shard it only as part of DS41_TP3_RANK2_BALANCE.
+        tp3_mhc_balance_ = mhc_behind_ar_ && req_shard_attn && tp_policy_.sharded_mhc &&
+                           ds41::tp3_rank2::enabled(weights_->world_size());
+        const bool eff_shard_attn = mhc_behind_ar_ && req_shard_attn &&
+                                    (tp3_mhc_balance_ || !ds41::tp3_rank2::applies(weights_->world_size()));
         const bool need_side_stream =
             mhc_behind_ar_ && (side_mode != mbar::MhcSideStreamMode::kOff || eff_shard_attn);
 
@@ -1228,10 +1232,11 @@ bool Ds41Tp4Runtime::init(
                         return false;
                     }
                     mhc_shard_attn_ = true;
-                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=1 (attention only; splits %d..%d, 288 B/row/rank)\n",
+                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=1 (attention only; splits %d..%d, %zu B/row/rank)\n",
                                  weights_->rank(),
-                                 msh::rank_split_begin(weights_->rank()),
-                                 msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1);
+                                 tp3_mhc_balance_ ? 4 * msh::tp3_first_sum(weights_->rank()) : msh::rank_split_begin(weights_->rank()),
+                                 tp3_mhc_balance_ ? 4 * (msh::tp3_first_sum(weights_->rank()) + msh::tp3_sums(weights_->rank())) - 1
+                                                  : msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1);
                 }
             }
         }
@@ -1239,7 +1244,7 @@ bool Ds41Tp4Runtime::init(
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
         if (!eff_shard_attn) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=0 (%s)\n", weights_->rank(),
-                         req_shard_attn ? "off: DS41_MHC_BEHIND_AR=0" : "off");
+                         !req_shard_attn ? "off" : !mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0" : "off: three ranks");
         }
     }
     // Snapshot DSpark dispatch-critical controls once at init so StartupAgreement,
