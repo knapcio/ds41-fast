@@ -8,16 +8,16 @@ Version **v0.12.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 
 ## ✨ What you get
 
-- **Fast single stream:** 100.8&nbsp;tok/s geomean (102.7&nbsp;tok/s median) on `speedbench` with thinking on, 118.2&nbsp;ms to the first token; up to 150.8&nbsp;tok/s Code / 177.1&nbsp;tok/s JSON at `T=0`
-- **Many users at once:** 407.2&nbsp;tok/s across 32 streams (419&nbsp;ms TTFT), 502.4&nbsp;tok/s across 64
-- **Fast prompt reading:** 17,626&nbsp;tok/s on a cold 64K prompt and 17,234&nbsp;tok/s at 256K (synthetic text, see [sparkDash](#sparkdash))
-- **Prefix caching:** follow-up turns and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
-- **Lossless:** original weights, no lossy quantization, and the same output alone or under load
-- **Long context:** up to 1M tokens per request, 64 request slots
+- **Fast single stream:** 100.7&nbsp;tok/s geomean (100.4&nbsp;tok/s median) on `speedbench` with thinking on (Prose 88.5&nbsp;tok/s, Structured 116.1&nbsp;tok/s); up to 131.4&nbsp;tok/s Code / 176.5&nbsp;tok/s JSON on RigMark and 150.8&nbsp;tok/s Code / 177.1&nbsp;tok/s JSON at `T=0`
+- **Many users at once:** up to **1,063&nbsp;tok/s** Code and **730&nbsp;tok/s** Prose across 64 concurrent streams (`54/54` byte-identical `Solo == Batch` parity across `C=8..64`), and 538.6&nbsp;tok/s on `sparkDash` `C=64`
+- **Fast prompt reading & multi-agent scheduling:** 17,702&nbsp;tok/s on a cold 64K prompt and 17,210&nbsp;tok/s at 256K (synthetic text, see [sparkDash](#sparkdash)); live-donor in-flight prefix sharing (`3.0×` faster simultaneous shared bursts) and SRTF prefill (`-40%` median `100K` cold TTFT)
+- **Prefix caching:** follow-up turns (from `1,025` new tokens) and edited long prompts reuse earlier work. A short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
+- **Lossless:** original weights, no lossy quantization, unified `BINV=1` prefill class across `M <= 2048`, and the same output alone or under load
+- **Long context:** up to 1M tokens per request, up to 128K (`131,072`) completion tokens per response, 64 request slots
 - **Native Vision:** PNG and JPEG input on by default (zero-copy weights from `rank0.ds41`, 0-ULP match on text-only requests; pass `--no-vision`, or `DS41_VISION=0` in `cluster.conf`, to disable)
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
 
-Every feature above is on by default in the C++/CUDA engine, Rust server, and cluster launcher, including lossless `C=1` adaptive draft depth (`K=5..7`) + zero-allocation Prompt Lookup Decoding (`PLD`), target LM head PDL, batched speculative KV snapshots, elastic VMM KV (`+18 GiB` free RAM/node), unified concurrent decode (`C=2..64`), adaptive prefill slicing, prefix caching, and Native Vision. There is nothing to tune first. **Use the CUDA 13.5.79 build (`cuda135.so`, recommended)** for full GB10 speed — the CUDA 13.0 compatibility build (`cuda130.so`) runs slower on prefill and decode; see [Performance](#-performance).
+Every feature above is on by default in the C++/CUDA engine, Rust server, and cluster launcher, including lossless `C=1` adaptive draft depth (`K=5..8`) + zero-allocation Prompt Lookup Decoding (`PLD`), 192-row concurrent speculation up to 64 streams (`DS41_C64_K0_MIN_SLOTS=0`), unified `BINV=1` prefill (`M <= 2048`), live-donor in-flight prefix sharing (`DS41_PREFIX_INFLIGHT_SHARE=1`), SRTF prefill (`DS41_PREFILL_SRTF=1`), `1,025`-token prefix continuations (`DS41_PREFIX_CLASS_MIN_M=1025`), elastic VMM KV (`+18 GiB` free RAM/node), adaptive prefill slicing, and Native Vision. There is nothing to tune first. **Use the CUDA 13.5.79 build (`cuda135.so`, recommended)** for full GB10 speed — the CUDA 13.0 compatibility build (`cuda130.so`) runs slower on prefill and decode; see [Performance](#-performance).
 
 | Optional | How | What it does |
 | :--- | :--- | :--- |
@@ -33,7 +33,7 @@ All other settings are in the [tuning reference](docs/tuning.md).
 
 Measured on four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and no GLP vector. Prefix caching is off, so every prompt is cold, except in the prefix caching table. The [changelog](CHANGELOG.md#documentation) lists the build behind each table.
 
-The `speedbench` quick and `sparkDash` tables were measured on v0.11.0 with the recommended CUDA 13.5.79 build, runtime `libcublasLt` 13.11.0.59, and zero manual performance overrides (pure built-in v0.11.0 defaults: Vision on, `DS41_C1_ADAPT_DEPTH=1`, `DS41_C1_PLD=1`, `DS41_LMHEAD_PDL=1`, `DS41_KV_BATCH_SNAPSHOT=1`, `DS41_KV_VMM=1`, `DS41_CONC_UNIFY=1`, `DS41_PREFILL_SLICE_ADAPTIVE=1`, `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1`, `DS41_GRAPH_NODE_PRIO=0`, and `DS41_PREFIX_PARK=0` for cold prompts).
+The `speedbench` quick, `sparkDash`, and high-concurrency saturation tables were measured on v0.12.0 with the recommended CUDA 13.5.79 build, runtime `libcublasLt` 13.11.0.59, and zero manual performance overrides (pure built-in v0.12.0 defaults).
 
 ### speedbench
 
@@ -41,15 +41,15 @@ Single stream, [`speedbench`](https://github.com/knapcio/speedbench) quick mode:
 
 | Category | Decode |
 | :--- | ---: |
-| **All (geomean)** | **100.8&nbsp;tok/s** |
-| Agentic | 119.3&nbsp;tok/s |
-| Structured | 113.8&nbsp;tok/s |
-| Code | 112.4&nbsp;tok/s |
-| Long context | 101.1&nbsp;tok/s |
-| Multilingual | 86.8&nbsp;tok/s |
-| Prose | 86.4&nbsp;tok/s |
+| **All (geomean)** | **100.7&nbsp;tok/s** |
+| Structured | 116.1&nbsp;tok/s |
+| Agentic | 114.3&nbsp;tok/s |
+| Code | 111.2&nbsp;tok/s |
+| Long context | 100.8&nbsp;tok/s |
+| Prose | 88.5&nbsp;tok/s |
+| Multilingual | 85.9&nbsp;tok/s |
 
-Median decode 102.7&nbsp;tok/s, median time to first token 118.2&nbsp;ms. 90 of 90 runs valid, 2 of 2 sentinels identical (0.34% drift).
+Median decode 100.4&nbsp;tok/s, median time to first token 138.0&nbsp;ms. 90 of 90 runs valid, 2 of 2 sentinels identical (1.39% drift).
 
 Long prompts, `speedbench longctx`, geometric mean of 3 documents per size:
 
@@ -64,24 +64,33 @@ Concurrent decode, [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash): distin
 
 | Streams | Total | Per stream | TTFT |
 | ---: | ---: | ---: | ---: |
-| 1 | 80.5&nbsp;tok/s | 82.6&nbsp;tok/s | 140&nbsp;ms |
-| 4 | 157.2&nbsp;tok/s | 41.8&nbsp;tok/s | 263&nbsp;ms |
-| 8 | 209.3&nbsp;tok/s | 28.2&nbsp;tok/s | 396&nbsp;ms |
-| 16 | 283.4&nbsp;tok/s | 18.9&nbsp;tok/s | 785&nbsp;ms |
-| 32 | 407.2&nbsp;tok/s | 13.2&nbsp;tok/s | 419&nbsp;ms |
-| 64 | 502.4&nbsp;tok/s | 8.0&nbsp;tok/s | 916&nbsp;ms |
+| 1 | 82.3&nbsp;tok/s | 84.9&nbsp;tok/s | 158&nbsp;ms |
+| 4 | 156.2&nbsp;tok/s | 40.6&nbsp;tok/s | 248&nbsp;ms |
+| 8 | 205.2&nbsp;tok/s | 27.2&nbsp;tok/s | 488&nbsp;ms |
+| 16 | 294.0&nbsp;tok/s | 19.2&nbsp;tok/s | 367&nbsp;ms |
+| 32 | 392.7&nbsp;tok/s | 12.8&nbsp;tok/s | 401&nbsp;ms |
+| 64 | 538.6&nbsp;tok/s | 8.8&nbsp;tok/s | 909&nbsp;ms |
+
+High-concurrency `BINV=1` throughput (`256` output tokens, `T=0`, `54/54` exact `Solo == Batch` parity across `C=8..64`):
+
+| Streams | Code total | Prose total | `Solo == Batch` |
+| ---: | ---: | ---: | :---: |
+| 16 | 616.9&nbsp;tok/s | 381.3&nbsp;tok/s | 6/6 |
+| 32 | 849.1&nbsp;tok/s | 521.3&nbsp;tok/s | 10/10 |
+| 48 | 970.6&nbsp;tok/s | 630.8&nbsp;tok/s | 14/14 |
+| 64 | **1,063.3&nbsp;tok/s** | **730.0&nbsp;tok/s** | 16/16 |
 
 Cold prefill of `sparkDash`'s synthetic, unique prompts. Real text uses the model's experts differently, so its rate can differ. The rate leaves out about 0.1&nbsp;s of fixed overhead; TTFT is the full measured time. With a GLP vector loaded, prefill rates differ.
 
 | Context | Prefill | TTFT |
 | :--- | ---: | ---: |
-| 4K | 12,699&nbsp;tok/s | 425&nbsp;ms |
-| 8K | 15,529&nbsp;tok/s | 630&nbsp;ms |
-| 16K | 16,176&nbsp;tok/s | 1.12&nbsp;s |
-| 32K | 17,249&nbsp;tok/s | 2.00&nbsp;s |
-| 64K | 17,626&nbsp;tok/s | 3.82&nbsp;s |
-| 128K | 17,588&nbsp;tok/s | 7.55&nbsp;s |
-| 256K | 17,234&nbsp;tok/s | 15.31&nbsp;s |
+| 4K | 13,234&nbsp;tok/s | 433&nbsp;ms |
+| 8K | 16,072&nbsp;tok/s | 633&nbsp;ms |
+| 16K | 15,629&nbsp;tok/s | 1.17&nbsp;s |
+| 32K | 17,224&nbsp;tok/s | 2.03&nbsp;s |
+| 64K | **17,702&nbsp;tok/s** | 3.82&nbsp;s |
+| 128K | 17,567&nbsp;tok/s | 7.58&nbsp;s |
+| 256K | 17,210&nbsp;tok/s | 15.35&nbsp;s |
 
 ### Multi-turn prefix caching
 
@@ -103,7 +112,7 @@ A cached prefix is only reused where the result equals a cold prefill, so a shor
 | :--- | :--- |
 | [RealMark](https://github.com/kindlingai/realmark) quick | 1,806.3 · 98.5% (Grade A) |
 | `qeval`, 75 tasks | 72/75 |
-| Same output alone and with 8 concurrent requests | Pass, byte-identical at `T=0` and `T=1.0` |
+| Same output alone and under load (`C=8..64`) | Pass, `54/54` byte-identical at `T=0` (`BINV=1`) |
 | Needle retrieval at 118,752 and 459,951 tokens | Pass |
 
 Honest limits:
