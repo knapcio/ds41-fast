@@ -114,7 +114,7 @@ inline constexpr bool should_use_zero_unpack(
     bool mode1_enabled = false,
     bool packed_csr_ok = true
 ) noexcept {
-    // The aligned A half has no padding. Only the last quarter of B may have
+    // Mode 1 runs with four ranks only. The aligned A half has no padding. Only the last quarter of B may have
     // unused wire rows, which the packed CSR excludes via Mb * kTopK.
     const bool mode1 = mode1_enabled && Ma + Mb >= 3584 && Ma + Mb <= 8192 &&
                        (Ma % 4 == 0) && 3 * ((Mb + 3) / 4) <= Mb;

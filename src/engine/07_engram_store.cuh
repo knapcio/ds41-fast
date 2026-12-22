@@ -1038,7 +1038,7 @@ public:
         if (!any_active_ || !prefetch_enabled_ || !pf_thread_started_ || !slot_ids || !positions) {
             return false;
         }
-        const ds41::paired_32k::Paired32kEngramSplit sp{M1, ma1_tokens, M2, ma2_tokens};
+        const ds41::paired_32k::Paired32kEngramSplit sp{M1, ma1_tokens, M2, ma2_tokens, world_size_};
         if (!sp.valid()) return false;
 
         // Idempotent fast-path if outer engine already armed this exact pair.
@@ -1127,7 +1127,8 @@ public:
             slot_id < 0 || pos0 < 0 || !next_tokens || next_M < 128) {
             return;
         }
-        const bool valid_pp = next_pp_ab && (next_pp_ma > 0) && (next_pp_ma < next_M) && ((next_pp_ma & 3) == 0);
+        const bool valid_pp = next_pp_ab && (next_pp_ma > 0) && (next_pp_ma < next_M) &&
+                              (next_pp_ma % ds41::tp::sp_half_align(world_size_)) == 0;
         la_slots_.assign(static_cast<size_t>(next_M), slot_id);
         la_tokens_.assign(next_tokens, next_tokens + next_M);
         la_positions_.resize(static_cast<size_t>(next_M));

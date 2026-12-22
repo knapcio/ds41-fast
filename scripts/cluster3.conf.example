@@ -19,4 +19,4 @@ DS41_HEALTH_TIMEOUT=300
 
 # Keep the array on one line. The launcher adds DS41_ENABLE_TP3=1.
 # DS41_PREFILL_CHUNK: without it every node picks 16384 or 8192 from its own free memory, and nodes that differ do not start.
-DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=2048 DS41_PREFILL_CHUNK=8192)
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=2048 DS41_PREFILL_CHUNK=16384 DS41_PF_SCRATCH=1)

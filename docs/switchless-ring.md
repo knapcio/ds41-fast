@@ -156,7 +156,7 @@ With three Sparks and three cables, every node is one hop from both others. This
 - `DS41_PEERS` lists the three management-LAN addresses. They carry the handshakes and control traffic. The cable addresses do not work here, because no single one is reachable from both other nodes.
 - `DS41_VERBS` lists four devices in this order: two for the cable to the next rank, two for the cable to the previous rank. Both devices of a cable use the same GID index. If your ports are cabled the other way round, swap the two pairs.
 - The launcher starts with a smaller KV pool (`DS41_KV_TOKENS=2097152`) and Engram cache (`DS41_ENGRAM_CACHE_MIB=2048`), because each node holds a third of the model instead of a quarter. Raise them only after checking `MemAvailable`.
-- Every rank needs the same `DS41_PREFILL_CHUNK`. The example config sets `8192`; without it each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start.
+- Every rank needs the same `DS41_PREFILL_CHUNK`. The example config sets `16384`, with the shared scratch buffers of `DS41_PF_SCRATCH=1` (also the default) to save memory. Set `8192` on every rank if a node runs short; without the variable each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start.
 - Do not set `DS41_LMHEAD_G16=1` or `DS41_VISION_TP=1`: both need four ranks, and startup stops with an error. The packer rejects `--shard-vision` for the same reason. Leave the two variables unset, and the INT8 or BF16 LM head runs. The log lists the other features that stay off (`world_size=3 (TP3) keeps these off`).
 
 **Behind a switch (`DS41_TP3_SWITCHED=1`).** For a first start on three nodes of a switched four-node cluster, without recabling. Each node uses one port, as with four nodes:
@@ -204,7 +204,9 @@ Both scripts call the four-node ones with `--world-size 3`, so all other options
 
 **Sequence-parallel prefill** is on (`DS41_SP_PREFILL=1`, the default). Each rank keeps a third of the rows of a chunk: 5462, 5462 and 5460 of 16,384. The first two counts are equal and even, so that a pair of compressed KV rows never spans two ranks. The encoder layers use CQSP-64, which needs a pack without attention shards (the default). `DS41_SP_PREFILL=0` on every rank returns to one all-reduce of all rows per sublayer.
 
-**Expect it to be slower than four ranks** (not measured yet). Host-side collectives replace the GPU ring, and ping-pong prefill, graph capture and the async Engram paths stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
+**Split prefill** cuts a chunk of more than 8,192 rows in two, so that one half computes while the other is on the wire: 9216 + 7168 rows of 16,384. Two chunks can run as a pair (paired 32K). With three ranks it needs the Direct-MR GPU ring and the prefill MoE kernels for 768 expert columns, and every rank logs `split prefill (...): on` or `off` at startup. Without them a chunk runs as one batch.
+
+**Expect it to be slower than four ranks** (not measured yet). Host-side collectives replace the GPU ring, and graph capture and the async Engram paths stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
 
 ## Verify (four nodes)
 

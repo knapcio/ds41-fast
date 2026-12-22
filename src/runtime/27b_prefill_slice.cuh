@@ -59,8 +59,36 @@ bool Ds41Tp4Runtime::sp_prefill_eligible_for_rows(int rows) const noexcept {
            rows >= sp_min_m;
 }
 
+bool Ds41Tp4Runtime::pp_layer_uses_cqsp64(int L, int ma, int mb) const noexcept {
+    const int W = sp_ranks();
+    const int ma_stride = sp_stride(ma), mb_stride = sp_stride(mb);
+    return sp_world_ok() && env_enc_cqsp64() && enc_cqsp64_layer_ready(L) &&
+           ds41::prefill_cqsp64::cqsp64_scratch_fits(ma_stride, ma_stride, cfg_.max_batch_tokens, W) &&
+           ds41::prefill_cqsp64::cqsp64_scratch_fits(mb_stride, mb_stride, cfg_.max_batch_tokens, W) &&
+           (kv_pool_.d_comp_kv_fp4_pool() != nullptr || compress_ratio_for_layer(L) == 0) &&
+           !(env_batch_invariant_exact() > 0 && (ma <= 1024 || mb <= 1024));
+}
+
+bool Ds41Tp4Runtime::split_prefill_ok() const noexcept {
+    if (!sp_world_ok()) return false;
+    if (weights_->world_size() == kWorldSize) return true;
+    if (!comm_.sp_prefill_enabled || !env_enc_cqsp64()) return false;
+    for (int L = 0; L < kNumEncoderLayers; ++L) {
+        if (!weights_->has_layer(L) || !enc_cqsp64_layer_ready(L) ||
+            !ds41::pingpong::has_split_moe_kernels(weights_->layer(L).experts.inter_per_rank)) {
+            return false;
+        }
+    }
+    // Expert width 768 has one prefill W2 kernel, P24A, and it writes into a slot of the GPU ring.
+    return comm_.w2_direct_mr_enabled && comm_.w2_direct_mr_ring_ds != nullptr &&
+           static_cast<bool>(comm_.w2_direct_mr_reserve_tx) && static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
+           static_cast<bool>(comm_.w2_direct_mr_wait_reduce) && d_moe_out_band_ != nullptr &&
+           env_prefill_opt_enabled() && env_prefill_w2_p13e() && !env_prefill_w2_l2pin() &&
+           ds41::prefill_p16b::env_w2_direct_mr_tx() && ds41::prefill_p24a::env_w2_p24a_enabled();
+}
+
 bool Ds41Tp4Runtime::pp_transport_eligible() const noexcept {
-    return weights_ != nullptr && weights_->world_size() == kWorldSize &&
+    return split_prefill_ok() &&
            comm_stream_ != nullptr && env_sp_wo_a2a() &&
            static_cast<bool>(comm_.alltoall_bytes) &&
            static_cast<bool>(comm_.allgather_bytes) &&
@@ -69,11 +97,11 @@ bool Ds41Tp4Runtime::pp_transport_eligible() const noexcept {
 
 bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
     // The queued C1 pipeline keeps a draft in flight across forwards; it is off by default.
-    if (!initialized_ || weights_ == nullptr || weights_->world_size() != kWorldSize ||
+    if (!initialized_ || !sp_world_ok() ||
         cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers || h_c1_ != nullptr || op_prof_ != nullptr ||
         d_h4_b_ == nullptr || rows > cfg_.max_batch_tokens || !env_prefill_mhc_skip_h4b() ||
         !sp_prefill_eligible_for_rows(rows) ||
-        !ds41::prefill_slice::parking_fits(rows, cfg_.max_batch_tokens)) {
+        !ds41::prefill_slice::parking_fits(rows, cfg_.max_batch_tokens, sp_ranks())) {
         return false;
     }
     // If ping-pong can be selected for `rows`, require rank-uniform skip_h4b eligibility so
@@ -82,7 +110,7 @@ bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
         auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
         if (pp_cfg.requested_mode != ds41::pingpong::PingPongMode::kSingleBatch) {
             pp_cfg.total_tokens = rows;
-            pp_cfg.world_size = kWorldSize;
+            pp_cfg.world_size = weights_->world_size();
             pp_cfg.sp_active = true;
             pp_cfg.worst_rank_free_mib = pp_cfg.hard_ram_floor_mib + (1ULL << 20);
             const auto pp_sel = ds41::pingpong::select_pingpong_mode(pp_cfg);
@@ -90,7 +118,7 @@ bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
                 if (!ds41::prefill_slice::pp_encoder_cuts_supported(
                         env_prefill_mhc_p13e(), env_prefill_mhc64(), env_prefill_mhc_skip_h4b(),
                         d_sub_out_band_bf16_ != nullptr,
-                        pp_sel.split.a_tokens, pp_sel.split.b_tokens)) {
+                        pp_sel.split.a_tokens, pp_sel.split.b_tokens, pp_cfg.world_size)) {
                     return false;
                 }
             }

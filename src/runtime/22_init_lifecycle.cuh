@@ -1629,7 +1629,7 @@ bool Ds41Tp4Runtime::init(
     }
     if (weights_->world_size() == 3) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: "
-                     "ping-pong prefill, the Cyclic-4 prefill tail, W1W3 pipe, GPU ring collectives and graph capture, LPT and "
+                     "the Cyclic-4 prefill tail, W1W3 pipe, GPU ring collectives and graph capture, LPT and "
                      "wormhole MoE, sharded QKV/Engram/DSpark projections, 4-bit LM head, rank-aligned Engram grid, "
                      "layer 20 checkpoints, TP4 vision\n", weights_->rank());
     }
@@ -1888,7 +1888,7 @@ bool Ds41Tp4Runtime::init(
     }
     // Pass 15L: Pre-allocate Ping-Pong staging buffers once at boot (when SP can run && M>=8192)
     // so the very first PF_16K/PF_32K call never pays a ~900 ms cold lazy-cudaMalloc stall!
-    if (sp_world_ok() && (W == kWorldSize || comm_.sp_prefill_enabled) && cfg_.max_batch_tokens >= 8192) {
+    if (split_prefill_ok() && cfg_.max_batch_tokens >= 8192) {
         auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
         pp_cfg.world_size = weights_->world_size();
         pp_cfg.total_tokens = cfg_.max_batch_tokens;
@@ -1899,6 +1899,11 @@ bool Ds41Tp4Runtime::init(
             std::string pp_err;
             (void)ensure_pingpong_scratch(std::max(plan.split.a_tokens, plan.split.b_tokens), &pp_err);
         }
+    }
+    if (W == 3 && comm_.sp_prefill_enabled) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d split prefill (ping-pong, paired 32K, decoupled W2): %s\n", weights_->rank(),
+                     split_prefill_ok() ? "on"
+                                        : "off, it needs the Direct-MR GPU ring and the 768-column prefill MoE kernels");
     }
     // Pass 9C: Pre-warm cuBLASLt handle, SFB swizzle cache, and heuristics once at boot
     // (eliminates the +890-1,000 ms cold first-prefill stall!).

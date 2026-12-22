@@ -150,11 +150,11 @@ static void test_plan_microbatch_geometry_and_fail_closed() {
     assert(p8193.rank_valid[3] == 2046);
     assert(p8193.rank_tail0[3] == 8193 - 128);
 
-    // Fail-closed cases: disabled, !prefill_opt, !contiguous, W != 4, small/irregular m, tight cap.
+    // Fail-closed cases: disabled, !prefill_opt, !contiguous, neither 3 nor 4 ranks, small/irregular m, tight cap.
     assert(!swa::plan_microbatch(false, true, true, 4, 8192, cap_for(8192)).valid);
     assert(!swa::plan_microbatch(true, false, true, 4, 8192, cap_for(8192)).valid);
     assert(!swa::plan_microbatch(true, true, false, 4, 8192, cap_for(8192)).valid);
-    for (int w : {0, 1, 2, 3, 6, 8}) {
+    for (int w : {0, 1, 2, 5, 6, 8}) {
         assert(!swa::plan_microbatch(true, true, true, w, 8192, cap_for(8192)).valid);
     }
     for (int small_m : {0, 1, 64, 128, 129, 256, 511, 512, 513, 514}) {

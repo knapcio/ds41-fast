@@ -2630,10 +2630,12 @@ public:
         return ds41::pingpong::effective_min_rows(glp_steers_range(start_layer, end_layer));
     }
     int noced_pingpong_end_layer() const noexcept {
-        return std::min(cfg_.end_layer,
-                        (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer)
-                            ? dspark_tap_layers_[0]
-                            : cfg_.end_layer);
+        const int end = std::min(cfg_.end_layer,
+                                 (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer)
+                                     ? dspark_tap_layers_[0]
+                                     : cfg_.end_layer);
+        // Three ranks run ping-pong under CQSP-64 only, which the decoder layers do not have there.
+        return sp_ranks() == kWorldSize ? end : std::min(end, kNumEncoderLayers);
     }
     // Ping-pong threshold for non-CED forwards (e.g. prompt_logprobs with prompt_total_len == 0),
     // covering the full extended ping-pong range `[start_layer, noced_pingpong_end_layer())`.
@@ -2682,6 +2684,10 @@ public:
     bool prefill_slice_supported(int rows) const noexcept;
     bool sp_prefill_eligible_for_rows(int rows) const noexcept;
     bool pp_transport_eligible() const noexcept;
+    // True when ping-pong, paired 32K chunks and the 16K split W2 have code for this cluster. Always with
+    // four ranks. Three ranks also need CQSP-64 on every encoder layer and MoE tile kernels for their
+    // expert width.
+    bool split_prefill_ok() const noexcept;
     ds41::prefill_slice::ExecCapabilities prefill_slice_exec_caps() const noexcept;
     void set_prefill_slice(const uint32_t* cuts, std::function<bool(int)> yield) {
         prefill_slice_cuts_ = cuts;
@@ -3166,6 +3172,8 @@ private:
     int  sp_count(int rows) const noexcept { return std::max(0, std::min(sp_stride(rows), rows - sp_first(rows))); }
     // The Cyclic-4 decoder tail owns rows by `m & 3`: four ranks only. Three ranks crop in blocks.
     bool ced_cyclic4_on() const noexcept;
+    // Whether encoder layer L of a ping-pong chunk (A of ma rows, B of mb rows) runs CQSP-64.
+    bool pp_layer_uses_cqsp64(int L, int ma, int mb) const noexcept;
     // Bytes per row of d_act_fp8_; d_act_scale_ holds 1/32 of it.
     size_t act_row_bytes() const noexcept {
         return static_cast<size_t>(std::max(8192, ds41::tp::max_heads(weights_ ? weights_->world_size() : kWorldSize) * kHeadDim));

@@ -1007,7 +1007,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     p32k_plan.chunk1_tokens, false, static_cast<int>(engine->cfg.world_size))
                 : 0;
             const ds41::paired_32k::Paired32kEngramSplit p32k_engram_split{
-                p32k_plan.chunk0_tokens, pf_pp_ma1, p32k_plan.chunk1_tokens, pf_pp_ma2};
+                p32k_plan.chunk0_tokens, pf_pp_ma1, p32k_plan.chunk1_tokens, pf_pp_ma2,
+                static_cast<int>(engine->cfg.world_size)};
 
             // Mark stepped before entering either paired-32K or ordinary prefill so late grammar
             // attachment/replacement is uniformly rejected, and exclude grammar-active requests
@@ -1195,7 +1196,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             // BEFORE broadcast_forward so NVMe/cache lookup overlaps RoCE broadcast + embed + L0!
             record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), chunk);
             const bool cur_vis_class = vis_class(r.prefill_done, r.prefill_done + chunk);
-            const int pf_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+            const int pf_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
                 engine->cluster.sp_prefill_enabled() && chunk >= 64)
                 ? ExternalEngramStore::prefetch_split(
                     chunk, chunk < engine->tp4_runtime.pingpong_min_rows() || cur_vis_class,
@@ -1207,7 +1208,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (engine->cluster.is_active()) pf_guard.enable_nonblocking_abort();
 
             // Pass 18B: Arm multi-chunk Engram lookahead for Chunk c+1 (32K-128K prefill)!
-            // Piggybacked onto Chunk c's CmdForward so ALL 4 ranks fire Chunk c+1's L1+L14 NVMe
+            // Piggybacked onto Chunk c's CmdForward so ALL ranks fire Chunk c+1's L1+L14 NVMe
             // prefetch as soon as Chunk c finishes L14 H2D (hiding behind L15..L39 = 250-500 ms!).
             WireEngramLookaheadHdr la_hdr{};
             const int32_t* la_tok_ptr = nullptr;
@@ -1220,7 +1221,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int next_chunk = std::min(rem_after, next_max_chunk);
                 if (next_chunk >= 128) {
                     const bool next_vis_class = vis_class(next_pos0, next_pos0 + next_chunk);
-                    const int next_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+                    const int next_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
                         engine->cluster.sp_prefill_enabled())
                         ? ExternalEngramStore::prefetch_split(
                             next_chunk, next_chunk < engine->tp4_runtime.pingpong_min_rows() || next_vis_class,

@@ -46,6 +46,7 @@ ALLOWED = (
     (r"07_engram_store\.cuh", r"m_sp_stride|ma_sp|mb_sp_stride|cur_M", SP),
     (r"06_cluster_mesh\.cuh", r"quarter_bytes", SP),
     (r"06_cluster_mesh\.cuh", r"bytes_per_rank", "host all-gather: every rank sends the same number of bytes"),
+    (r"06_cluster_mesh\.cuh", r"total_elems/", "reduce-scatter of padded rows: equal parts"),
     (r"07_engram_store\.cuh", r"part", "equal parts, the last one is cut at the total"),
     (r"(25|26|30|31)_\w+\.cuh", r"qr_local|kv_local", QKV),
     (r"(25|26|27|30|31)_\w+\.cuh", r"kQLoraRank/|kHeadDim/", QKV),

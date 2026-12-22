@@ -331,7 +331,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
                   M, H, comm_.w2_direct_mr_max_q_bytes, 0, 0,
                   ds41::prefill_p16b::env_w2_direct_mr_bands(),
-                  sp_cyclic4 ? c4_trim_off : -1)
+                  sp_cyclic4 ? c4_trim_off : -1, sp_ranks())
             : ds41::prefill_p16b::W2DirectMrBandPlan{};
     const bool use_ced_w2_p24b =
         sp_cyclic4 && direct_mr_plan.valid && direct_mr_plan.c4_trim_off >= 0 &&

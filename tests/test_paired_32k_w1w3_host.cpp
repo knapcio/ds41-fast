@@ -152,7 +152,7 @@ void test_planner_and_odd_tail_fallback() {
         };
         check_reject([](auto& x) { x.feature_enabled = false; }, "flag_off");
         check_reject([](auto& x) { x.cluster_agreed_ready = false; }, "scratch_not_ready");
-        check_reject([](auto& x) { x.world_size = 1; }, "not_tp4");
+        check_reject([](auto& x) { x.world_size = 1; }, "world_size");
         check_reject([](auto& x) { x.sp_prefill_enabled = false; }, "sp_prefill_off");
         check_reject([](auto& x) { x.max_prefill_chunk = 8192; }, "chunk_not_16k");
         check_reject([](auto& x) { x.resident_decoders = 1; }, "decoders_active");

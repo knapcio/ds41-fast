@@ -44,6 +44,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -305,19 +306,26 @@ struct MicrobatchSplit {
     bool    tile128_ok   = false; // Required for cuBLASLt 128x4 SFA tiles at M >= 256
 };
 
+// Rows A must be a multiple of. Four ranks: 128-row tiles (a multiple of 4). Three ranks: 384, so that
+// A / 3 is itself a multiple of 128. Chunks below 256 rows use the SP half alignment only.
+inline constexpr int32_t split_align_rows(int32_t total_tokens, bool sp_active, int32_t world) noexcept {
+    if (total_tokens >= 256) return (sp_active && world == 3) ? 3 * kScaleTileAlignRows : kScaleTileAlignRows;
+    return sp_active ? tp::sp_half_align(world) : 2;
+}
+
 inline MicrobatchSplit compute_microbatch_split(
     int32_t total_tokens,
     bool sp_active = true,
-    int32_t min_tokens = kMinPingPongChunkTokens
+    int32_t min_tokens = kMinPingPongChunkTokens,
+    int32_t world = kWorldSize
 ) noexcept {
     MicrobatchSplit s;
     s.total_tokens = total_tokens;
     if (total_tokens < std::max<int32_t>(2, min_tokens)) {
         return s;
     }
-    const int32_t align = (total_tokens >= 256)
-        ? kScaleTileAlignRows
-        : (sp_active ? 4 : 2);
+    const int32_t align = split_align_rows(total_tokens, sp_active, world);
+    const int32_t sp_align = tp::sp_half_align(world);
     // Pass 22A: Round Ma to the NEAREST multiple of `align` (instead of flooring `total_tokens/2`).
     // Keeps |Ma - Mb| <= align and prevents odd-M Half-B from crossing L2/W2 thresholds
     // (e.g. M=16380: 8192+8188 instead of 8064+8316>8192; M=16115: 8064+8051 instead of 7936+8179;
@@ -326,7 +334,7 @@ inline MicrobatchSplit compute_microbatch_split(
     if (ma >= total_tokens || (sp_active && (total_tokens - ma) < 12 && total_tokens >= 24)) {
         ma = ((total_tokens / 2) / align) * align;
     }
-    if (ma <= 0) ma = (total_tokens / 2) & ~(sp_active ? 3 : 1);
+    if (ma <= 0) ma = sp_active ? (total_tokens / 2 / sp_align) * sp_align : ((total_tokens / 2) & ~1);
     const int32_t mb = total_tokens - ma;
     if (ma <= 0 || mb <= 0) return s;
 
@@ -340,8 +348,18 @@ inline MicrobatchSplit compute_microbatch_split(
     // Pass 15R: Microbatch A is always even (and % 4 == 0 when SP4 is active; % 128 == 0 for M >= 256)
     // so A has zero CSA2 2:1 carry into B and exact rank-uniform quarters. Microbatch B natively
     // supports ANY remainder Mb % 4 in {0, 1, 2, 3} via Mb_sp_stride = (Mb + 3) / 4 & Mb_pad = 4 * Mb_sp_stride!
-    s.valid        = ((ma & 1) == 0) && (!sp_active || ((ma & 3) == 0));
+    // Three ranks keep the same two properties with A % 6 == 0 and tp::sp_stride(B, 3).
+    s.valid        = ((ma & 1) == 0) && (!sp_active || (ma % sp_align) == 0);
     return s;
+}
+
+// One all-gather round of the GPU ring and of the host path (kRingSlotTxBytes).
+inline constexpr size_t kSlotBytesPerRound = 12u * 1024u * 1024u;
+
+// Expert columns per rank for which the routed MoE of a split chunk has tile kernels. Three ranks own
+// 768 columns: ping-pong starts there when those kernels are in the tree.
+inline constexpr bool has_split_moe_kernels(int inter_per_rank) noexcept {
+    return inter_per_rank == kMoeInterPerRank;
 }
 
 // The local B quarter is ready on the router stream. Only split the
@@ -352,11 +370,11 @@ struct LocalBRows {
     int count = 0;
 };
 
-inline constexpr LocalBRows local_b_rows(int mb, int rank, bool skips_self) noexcept {
-    if (!skips_self || mb <= 0 || mb > 16384 || rank < 0 || rank >= 4) return {};
-    const int q = (mb + 3) / 4;
-    if ((q & 7) || mb - 3 * q <= 1024) return {};
-    return {rank * q, rank == 3 ? mb - 3 * q : q};
+inline constexpr LocalBRows local_b_rows(int mb, int rank, bool skips_self, int world = kWorldSize) noexcept {
+    if (!skips_self || mb <= 0 || mb > 16384 || !tp::sp_capable(world) || rank < 0 || rank >= world) return {};
+    const int q = static_cast<int>(tp::sp_stride(mb, world));
+    if ((q & 7) || mb - (world - 1) * q <= 1024) return {};
+    return {rank * q, rank == world - 1 ? mb - (world - 1) * q : q};
 }
 
 // Pass 21A: Asymmetric (Ma > Mb) split for Mode 4 (H16=1) to hide WAIT_moe_ag_B.
@@ -368,21 +386,26 @@ inline constexpr LocalBRows local_b_rows(int mb, int rank, bool skips_self) noex
 //   4. Mb >= 1024 so B's attention still completely hides COMM4 (A moe_ag)!
 // At M=16384: Ma=9216, Mb=7168 (Ma_sp=2304 = 18 exact 128-row tiles, Mb_sp=1792 = 14 exact 128-row tiles;
 // 32 total tiles vs 33 at 9344/7040, +200..300 tok/s across 32K..256K cold prefill).
+// Three ranks send A / 3 rows each, 15.75 MiB at A = 9216, which does not fit one 12 MiB round. They use
+// two rounds instead of a smaller A: 9216/7168 is also their split (3072 rows per rank in A).
 inline MicrobatchSplit compute_h16_asymmetric_split(
     int32_t total_tokens,
     bool sp_active = true,
     int32_t min_tokens = kMinPingPongChunkTokens,
     int32_t explicit_ma = 0,
-    size_t max_moe_ag_q_bytes = 12u * 1024u * 1024u
+    size_t max_moe_ag_q_bytes = kSlotBytesPerRound,
+    int32_t world = kWorldSize
 ) noexcept {
-    const MicrobatchSplit sym = compute_microbatch_split(total_tokens, sp_active, min_tokens);
+    const MicrobatchSplit sym = compute_microbatch_split(total_tokens, sp_active, min_tokens, world);
     if (!sym.valid || !sp_active || total_tokens < 12288) {
         return sym;
     }
-    const int32_t align = kScaleTileAlignRows; // 128 (guarantees Ma % 8 == 0 and Ma_sp_stride % 2 == 0!)
+    const int32_t align = split_align_rows(total_tokens, sp_active, world); // 128: Ma % 8 == 0 and Ma_sp_stride % 2 == 0!
+    const int32_t sp_world = tp::sp_layout_world(world);
+    const size_t ag_rounds = world == 3 ? 2u : 1u;
     const int32_t max_q_rows = static_cast<int32_t>(
-        max_moe_ag_q_bytes / static_cast<size_t>(kSpMoeAgRowBytes));
-    const int32_t max_ma_rdma = ((max_q_rows * kWorldSize) / align) * align;
+        ag_rounds * (max_moe_ag_q_bytes / static_cast<size_t>(kSpMoeAgRowBytes)));
+    const int32_t max_ma_rdma = ((max_q_rows * sp_world) / align) * align;
     const int32_t max_ma_mb   = ((total_tokens - 1024) / align) * align;
     const int32_t max_ma      = std::min(max_ma_rdma, max_ma_mb);
     if (max_ma <= sym.a_tokens) {
@@ -399,12 +422,12 @@ inline MicrobatchSplit compute_h16_asymmetric_split(
         const int32_t mb = total_tokens - ma;
         if (ma < 1024 || mb < 1024) return false;
         if ((ma % align) != 0) return false;
-        const int32_t ma_sp = ma / 4;
-        const int32_t mb_sp = (mb + 3) / 4;
+        const int32_t ma_sp = static_cast<int32_t>(tp::sp_stride(ma, sp_world));
+        const int32_t mb_sp = static_cast<int32_t>(tp::sp_stride(mb, sp_world));
         if ((ma_sp & 1) != 0) return false;
         if ((total_tokens % 8) == 0 && (mb_sp & 1) != 0) return false;
         if (2 * ma_sp > ma || 2 * mb_sp > mb) return false;
-        if (3 * mb_sp > mb) return false; // Guarantees Rank-3-only odd-M padding in Direct-MR!
+        if ((sp_world - 1) * mb_sp > mb) return false; // Guarantees last-rank-only odd-M padding in Direct-MR!
         return true;
     };
 
@@ -466,7 +489,8 @@ inline PingPongMemoryBudget estimate_memory_budget(
     uint64_t hard_floor_mib = kHardMinFreeRamMiB,
     int32_t max_mb_tokens_override = 0,
     bool runtime_checks_scratch = false,
-    int32_t preallocated_scratch_mb = 0
+    int32_t preallocated_scratch_mb = 0,
+    int32_t world = kWorldSize
 ) noexcept {
     PingPongMemoryBudget b;
     b.mode = (mode == PingPongMode::kAuto) ? PingPongMode::kSingleBatch : mode;
@@ -490,7 +514,10 @@ inline PingPongMemoryBudget estimate_memory_budget(
 
     const uint64_t m_u    = static_cast<uint64_t>(M);
     const uint64_t m_mb_u = static_cast<uint64_t>(m_mb);
-    const uint64_t m_sp   = sp_active ? static_cast<uint64_t>((M + 3) / 4) : m_u;
+    const int sp_world    = tp::sp_layout_world(world);
+    const uint64_t m_sp   = sp_active ? static_cast<uint64_t>(tp::sp_stride(M, sp_world)) : m_u;
+    const uint64_t inter  = static_cast<uint64_t>(tp::moe_inter_range(0, sp_world).size()); // 576 / 768
+    const uint64_t q_cols = static_cast<uint64_t>(tp::max_heads(sp_world)) * kHeadDim;      // 8192 / 12288
 
     // 1. Residual h4 [m_sp, 4, 5120] BF16 (2 copies A/B-step) + mHC coeffs (~32B/row)
     b.h4_and_mhc_bytes = m_sp * (2ULL * static_cast<uint64_t>(kHcMult) * kHiddenSize * 2ULL + 128ULL);
@@ -507,7 +534,7 @@ inline PingPongMemoryBudget estimate_memory_budget(
     //    kv_win_cur [m_attn, 512] BF16 + qr [m_attn, 1280] BF16 + iq [m_attn, 4096] BF16):
     //    ONLY ONE microbatch runs Attention on stream_compute_ at a time -> HALVED in Mode 1 & Mode 2!
     const uint64_t attn_row_bytes =
-        (8192ULL + 8192ULL + 512ULL + 1280ULL + 4096ULL) * 2ULL; // 44,544 B/row
+        (q_cols + q_cols + 512ULL + 1280ULL + 4096ULL) * 2ULL; // 44,544 B/row on four ranks
     b.attn_scratch_bytes = m_mb_u * attn_row_bytes;
 
     // 5. Dedicated communication staging buffers (zero-alias with concurrent compute!):
@@ -533,9 +560,9 @@ inline PingPongMemoryBudget estimate_memory_budget(
     //    Mode 2 runs MoE on M/2 at a time -> HALVES d_moe_act_fp8_!
     const uint64_t m_moe = (b.mode == PingPongMode::kFullPingPong) ? m_mb_u : m_u;
     const uint64_t moe_act_bytes =
-        m_moe * static_cast<uint64_t>(kTopK) * static_cast<uint64_t>(kMoeInterPerRank + (kMoeInterPerRank / 32) + 16);
+        m_moe * static_cast<uint64_t>(kTopK) * (inter + (inter / 32) + 16);
     const uint64_t shared_act_bytes =
-        m_u * static_cast<uint64_t>(kMoeInterPerRank + (kMoeInterPerRank / 32));
+        m_u * (inter + (inter / 32));
     b.moe_inter_bytes = moe_act_bytes + shared_act_bytes;
 
     // 7. cuBLASLt workspace (16 MiB) + L2-resident swizzled SFA (2 MiB)
@@ -550,7 +577,8 @@ inline PingPongMemoryBudget estimate_memory_budget(
         b.baseline_8k_bytes = b.total_bytes;
     } else {
         const auto base8 = estimate_memory_budget(
-            PingPongMode::kSingleBatch, 8192, sp_active, worst_rank_free_mib, hard_floor_mib);
+            PingPongMode::kSingleBatch, 8192, sp_active, worst_rank_free_mib, hard_floor_mib,
+            0, false, 0, world);
         b.baseline_8k_bytes = base8.total_bytes;
     }
 
@@ -592,20 +620,23 @@ struct ModeSelectionResult {
 
 inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
     ModeSelectionResult res;
-    res.split = compute_microbatch_split(cfg.total_tokens, cfg.sp_active, cfg.min_pingpong_tokens);
+    res.split = compute_microbatch_split(cfg.total_tokens, cfg.sp_active, cfg.min_pingpong_tokens, cfg.world_size);
 
     auto pick_if_fits = [&](PingPongMode cand) -> bool {
+        // Modes 1 and 2 have no W2 kernel for the expert width of three ranks (768).
+        if (cfg.world_size == 3 && cand != PingPongMode::kHybrid16kW1W3) return false;
         MicrobatchSplit cand_split = res.split;
         int32_t mb_ov = 0;
         if (cand == PingPongMode::kHybrid16kW1W3 && cfg.h16_asym_split) {
             const auto asym = compute_h16_asymmetric_split(
-                cfg.total_tokens, cfg.sp_active, cfg.min_pingpong_tokens, cfg.h16_ma_tokens);
+                cfg.total_tokens, cfg.sp_active, cfg.min_pingpong_tokens, cfg.h16_ma_tokens,
+                kSlotBytesPerRound, cfg.world_size);
             if (asym.valid) {
                 const int32_t asym_max_mb = std::max(asym.a_tokens, asym.b_tokens);
                 const auto b_asym = estimate_memory_budget(
                     cand, cfg.total_tokens, cfg.sp_active, cfg.worst_rank_free_mib,
                     cfg.hard_ram_floor_mib, asym_max_mb, cfg.runtime_checks_scratch,
-                    cfg.preallocated_scratch_mb);
+                    cfg.preallocated_scratch_mb, cfg.world_size);
                 if (b_asym.ram_floor_ok) {
                     res.selected_mode = cand;
                     res.split = asym;
@@ -616,7 +647,7 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
         }
         const auto b = estimate_memory_budget(
             cand, cfg.total_tokens, cfg.sp_active, cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib,
-            mb_ov, cfg.runtime_checks_scratch, cfg.preallocated_scratch_mb);
+            mb_ov, cfg.runtime_checks_scratch, cfg.preallocated_scratch_mb, cfg.world_size);
         if (b.ram_floor_ok) {
             res.selected_mode = cand;
             res.split = cand_split;
@@ -626,11 +657,11 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
         return false;
     };
 
-    if (!cfg.sp_active || cfg.world_size != kWorldSize || !res.split.valid) {
+    if (!cfg.sp_active || !tp::sp_capable(cfg.world_size) || !res.split.valid) {
         res.selected_mode = PingPongMode::kSingleBatch;
         res.budget = estimate_memory_budget(
             PingPongMode::kSingleBatch, cfg.total_tokens, cfg.sp_active,
-            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib);
+            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, 0, false, 0, cfg.world_size);
         res.reason = "Below ping-pong eligibility (M < min_tokens, non-SP, or unaligned split)";
         return res;
     }
@@ -639,7 +670,7 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
         res.selected_mode = PingPongMode::kSingleBatch;
         res.budget = estimate_memory_budget(
             PingPongMode::kSingleBatch, cfg.total_tokens, cfg.sp_active,
-            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib);
+            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, 0, false, 0, cfg.world_size);
         res.reason = "Explicit SingleBatch requested";
         return res;
     }
@@ -661,7 +692,7 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
         res.selected_mode = PingPongMode::kSingleBatch;
         res.budget = estimate_memory_budget(
             PingPongMode::kSingleBatch, cfg.total_tokens, cfg.sp_active,
-            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib);
+            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, 0, false, 0, cfg.world_size);
         res.reason = "Hybrid 16K exceeded 8192 MiB RAM floor -> fallback to SingleBatch";
         return res;
     }
@@ -679,7 +710,7 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
         res.selected_mode = PingPongMode::kSingleBatch;
         res.budget = estimate_memory_budget(
             PingPongMode::kSingleBatch, cfg.total_tokens, cfg.sp_active,
-            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib);
+            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, 0, false, 0, cfg.world_size);
         res.reason = "Mode 2/1 exceeded 8192 MiB RAM floor -> fallback to SingleBatch";
         return res;
     }
@@ -693,7 +724,7 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
         res.selected_mode = PingPongMode::kSingleBatch;
         res.budget = estimate_memory_budget(
             PingPongMode::kSingleBatch, cfg.total_tokens, cfg.sp_active,
-            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib);
+            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, 0, false, 0, cfg.world_size);
         res.reason = "Mode 1 exceeded 8192 MiB RAM floor -> fallback to SingleBatch";
         return res;
     }
@@ -712,7 +743,7 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
         res.selected_mode = PingPongMode::kSingleBatch;
         res.budget = estimate_memory_budget(
             PingPongMode::kSingleBatch, cfg.total_tokens, cfg.sp_active,
-            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib);
+            cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, 0, false, 0, cfg.world_size);
         res.reason = "Auto (Pass 22A): M <= 8K -> Mode 0 SingleBatch (1x dense weights + CQSP-64 + Direct-MR W2)";
         return res;
     }
@@ -744,7 +775,7 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
     res.selected_mode = PingPongMode::kSingleBatch;
     res.budget = estimate_memory_budget(
         PingPongMode::kSingleBatch, cfg.total_tokens, cfg.sp_active,
-        cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib);
+        cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, 0, false, 0, cfg.world_size);
     res.reason = "Auto: fallback to SingleBatch to honor 8192 MiB RAM floor";
     return res;
 }
@@ -973,14 +1004,15 @@ inline DagPlan build_pingpong_dag(const PingPongConfig& cfg, PingPongMode forced
     if (forced_mode != PingPongMode::kAuto) {
         plan.mode  = forced_mode;
         plan.split = (forced_mode == PingPongMode::kHybrid16kW1W3 && cfg.h16_asym_split)
-            ? compute_h16_asymmetric_split(M, cfg.sp_active, cfg.min_pingpong_tokens, cfg.h16_ma_tokens)
-            : compute_microbatch_split(M, cfg.sp_active, cfg.min_pingpong_tokens);
+            ? compute_h16_asymmetric_split(M, cfg.sp_active, cfg.min_pingpong_tokens, cfg.h16_ma_tokens,
+                                           kSlotBytesPerRound, cfg.world_size)
+            : compute_microbatch_split(M, cfg.sp_active, cfg.min_pingpong_tokens, cfg.world_size);
         const int32_t mb_ov = plan.split.valid ? std::max(plan.split.a_tokens, plan.split.b_tokens) : 0;
         plan.budget = estimate_memory_budget(
-            forced_mode, M, cfg.sp_active, cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, mb_ov);
+            forced_mode, M, cfg.sp_active, cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, mb_ov, false, 0, cfg.world_size);
         if (forced_mode != PingPongMode::kSingleBatch && !plan.split.valid) {
             plan.mode = PingPongMode::kSingleBatch;
-            plan.budget = estimate_memory_budget(PingPongMode::kSingleBatch, M, cfg.sp_active, cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib);
+            plan.budget = estimate_memory_budget(PingPongMode::kSingleBatch, M, cfg.sp_active, cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, 0, false, 0, cfg.world_size);
         }
     } else {
         const auto sel = select_pingpong_mode(eff_cfg);

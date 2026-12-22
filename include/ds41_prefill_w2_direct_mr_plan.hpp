@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "ds41_tp_layout.hpp"
+
 #ifdef __CUDACC__
 #define DS41_P16B_HD __host__ __device__ __forceinline__
 #else
@@ -131,22 +133,31 @@ inline int env_w2_overlap_sm_reserve(bool direct_mr_tx) noexcept {
 // Direct-MR W2 Band Plan & Token->Quarter Mapping (0-ULP Exact!)
 // ============================================================================
 
+// Three ranks have one W2 kernel that writes straight into the TX slot: P24A at expert width 768. It has to
+// ask w2_direct_mr_map_token for three owners. While it still asks for four, this stays false: Direct-MR W2,
+// and with it ping-pong and paired 32K, are off at world_size 3 and prefill runs SingleBatch.
+inline constexpr bool kP24aMapsThreeRanks = false;
+
+DS41_P16B_HD constexpr bool w2_direct_mr_world_ok(int world) noexcept {
+    return world == 4 || (world == 3 && kP24aMapsThreeRanks);
+}
+
 struct W2DirectMrBandPlan {
     bool   valid               = false;
     int    num_bands           = 0;
     int    tiles_per_band      = 0; // N_TILE = 256 tiles per communication band
     int    band_cols           = 0; // tiles_per_band * 256
     int    sub_nt              = 0; // L2-hot accumulator sub-band tiles (<= 4, <= 16 MiB L2)
-    int    q_rows              = 0; // rows per rank quarter (= M_sp_stride, or Ma_sp + Mb_sp in Mode 1)
+    int    q_rows              = 0; // rows per rank (= tp::sp_stride(M), or Ma_sp + Mb_sp in Mode 1)
     size_t q_elems             = 0; // q_rows * band_cols
     size_t q_bytes             = 0; // q_elems * sizeof(float)
     int    split_m_a           = 0; // > 0 in Mode 1 Split-AB; 0 in contiguous SingleBatch/Mode 2
-    int    split_ma_sp         = 0; // Ma / 4 in Mode 1
-    int    split_mb_sp         = 0; // (Mb + 3) / 4 in Mode 1 (supports arbitrary Mb % 4 in {0,1,2,3})
+    int    split_ma_sp         = 0; // tp::sp_stride(Ma) in Mode 1: Ma has no padding (Ma / 4 with four ranks)
+    int    split_mb_sp         = 0; // tp::sp_stride(Mb) in Mode 1 (supports any Mb: the last rank is padded)
     int    c4_trim_off         = -1; // >= 0 for Cyclic-4 SP (`owner(m) = (c4_trim_off + tok) & 3`)
     uint32_t pad_rank_mask     = 0u; // bit r set iff rank r has pad_zero_rows at [pad_zero_start_row..)
     int    pad_zero_start_row  = 0; // row index inside padded rank quarter(s) where padding starts
-    int    pad_zero_rows       = 0; // 0..3 in Block-SP (rank 3 only), or 0..1 per padded rank in Cyclic-4
+    int    pad_zero_rows       = 0; // Block-SP: last rank only, 0..3 (0..5 with three ranks); Cyclic-4: 0..1 per padded rank
     size_t pad_zero_start_elem = 0; // pad_zero_start_row * band_cols
     size_t pad_zero_count      = 0; // pad_zero_rows * band_cols
 };
@@ -164,9 +175,11 @@ DS41_P16B_HD W2DirectMrBandPlan plan_w2_direct_mr_bands(
     int split_ma = 0,
     int split_mb = 0,
     int preferred_bands = 0,
-    int c4_trim_off = -1
+    int c4_trim_off = -1,
+    int world = 4
 ) noexcept {
     W2DirectMrBandPlan p{};
+    if (!tp::sp_capable(world) || (c4_trim_off >= 0 && world != 4)) return p;
     if (M < 12 || H <= 0 || (H % 256) != 0 || max_q_bytes < 256u * sizeof(float)) {
         return p;
     }
@@ -183,20 +196,20 @@ DS41_P16B_HD W2DirectMrBandPlan plan_w2_direct_mr_bands(
 
     if (split_ma > 0 || split_mb > 0) {
         if (split_ma <= 0 || split_mb <= 0 || (split_ma + split_mb) != M ||
-            (split_ma % 4) != 0) {
+            (split_ma % tp::sp_half_align(world)) != 0) {
             return p;
         }
-        ma_sp = split_ma / 4;
-        mb_sp = (split_mb + 3) / 4;
-        // Guarantee all Mb padding rows [split_mb, 4*mb_sp) reside strictly inside Rank 3's Mb tail.
-        if (3 * mb_sp > split_mb) {
+        ma_sp = static_cast<int>(tp::sp_stride(split_ma, world));
+        mb_sp = static_cast<int>(tp::sp_stride(split_mb, world));
+        // Guarantee all Mb padding rows [split_mb, world*mb_sp) reside strictly inside the last rank's Mb tail.
+        if ((world - 1) * mb_sp > split_mb) {
             return p;
         }
         q_rows = ma_sp + mb_sp;
-        const int mb_pad = mb_sp * 4;
+        const int mb_pad = mb_sp * world;
         pad_rows = mb_pad - split_mb;
         pad_start_row = q_rows - pad_rows;
-        pad_mask = (pad_rows > 0) ? (1u << 3u) : 0u;
+        pad_mask = (pad_rows > 0) ? (1u << static_cast<uint32_t>(world - 1)) : 0u;
     } else if (c4_trim_off >= 0) {
         q_rows = (M + 3) / 4;
         for (int r = 0; r < 4; ++r) {
@@ -211,15 +224,15 @@ DS41_P16B_HD W2DirectMrBandPlan plan_w2_direct_mr_bands(
         pad_rows = (pad_mask != 0u) ? 1 : 0;
         pad_start_row = q_rows - pad_rows;
     } else {
-        q_rows = (M + 3) / 4;
-        // Guarantee all padding rows [M, 4*q_rows) reside strictly inside Rank 3's quarter.
-        if (3 * q_rows > M) {
+        q_rows = static_cast<int>(tp::sp_stride(M, world));
+        // Guarantee all padding rows [M, world*q_rows) reside strictly inside the last rank's part.
+        if ((world - 1) * q_rows > M) {
             return p;
         }
-        const int M_pad = q_rows * 4;
+        const int M_pad = q_rows * world;
         pad_rows = M_pad - M;
         pad_start_row = q_rows - pad_rows;
-        pad_mask = (pad_rows > 0) ? (1u << 3u) : 0u;
+        pad_mask = (pad_rows > 0) ? (1u << static_cast<uint32_t>(world - 1)) : 0u;
     }
 
     // Keep live FP32 accumulator sub-band L2-resident inside 24 MiB GB10 L2 and <= 1024 cols (d_moe_out_band_ cap):
@@ -290,7 +303,8 @@ struct Mode1DirectPlan {
 
 inline Mode1DirectPlan plan_mode1_direct(int ma, int mb, size_t cap, int preferred,
                                         bool cdfp16, bool p13e, bool legacy_pin,
-                                        bool tx, bool enabled, bool hooks, bool scratch) noexcept {
+                                        bool tx, bool enabled, bool hooks, bool scratch,
+                                        int world = 4) noexcept {
     if (cdfp16) return {{}, "cdfp16"};
     if (!p13e) return {{}, "p13e-off"};
     if (legacy_pin) return {{}, "legacy-pin"};
@@ -298,8 +312,8 @@ inline Mode1DirectPlan plan_mode1_direct(int ma, int mb, size_t cap, int preferr
     if (!enabled) return {{}, "ring-off"};
     if (!hooks) return {{}, "missing-hooks"};
     if (!scratch) return {{}, "no-scratch"};
-    auto w = plan_w2_direct_mr_bands(ma + mb, 5120, cap, ma, mb, preferred);
-    if (!w.valid) w = plan_w2_direct_mr_bands(ma + mb, 5120, cap, ma, mb, 20);
+    auto w = plan_w2_direct_mr_bands(ma + mb, 5120, cap, ma, mb, preferred, -1, world);
+    if (!w.valid) w = plan_w2_direct_mr_bands(ma + mb, 5120, cap, ma, mb, 20, -1, world);
     return {w, w.valid ? "fp32" : "capacity-or-split"};
 }
 
@@ -324,8 +338,8 @@ DS41_P16B_HD W2DirectMrBandPlan plan_h16_unified_w2_bands(
 }
 
 struct W2DirectMrTokenDest {
-    int    owner_rank = 0;  // 0..3
-    int    peer_k     = -1; // -1 if local (owner_rank == self_rank), else 0..2 = (self_rank ^ owner_rank) - 1
+    int    owner_rank = 0;  // 0..world-1
+    int    peer_k     = -1; // -1 if local (owner_rank == self_rank), else tp::peer_index(self_rank, owner_rank)
     int    local_row  = 0;  // 0..q_rows-1
     size_t elem_off   = 0;  // offset inside owner's quarter (or peer_k * q_elems + elem_off in TX)
 };
@@ -360,6 +374,36 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token(
         d.local_row = (b ? split_ma_sp : 0) + t - d.owner_rank * rows;
     }
     d.peer_k = (self_rank ^ d.owner_rank) - 1;
+    d.elem_off = static_cast<size_t>(d.local_row) * static_cast<size_t>(band_cols) +
+                 static_cast<size_t>(col_in_band);
+    return d;
+}
+
+// The same map for `world` ranks. Three ranks have no Cyclic-4 rows. The four-rank function above stays as it
+// is: it is inlined into some 60 W2 kernels, and any edit to it changes their code.
+DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token(
+    int tok,
+    int self_rank,
+    int q_rows,
+    int band_cols,
+    int col_in_band,
+    int split_m_a,
+    int split_ma_sp,
+    int split_mb_sp,
+    int c4_trim_off,
+    int world
+) noexcept {
+    if (world != 3) {
+        return w2_direct_mr_map_token(tok, self_rank, q_rows, band_cols, col_in_band,
+                                      split_m_a, split_ma_sp, split_mb_sp, c4_trim_off);
+    }
+    W2DirectMrTokenDest d{};
+    const bool b = split_m_a > 0 && tok >= split_m_a;
+    const int t = b ? tok - split_m_a : tok;
+    const int rows = split_m_a > 0 ? (b ? split_mb_sp : split_ma_sp) : q_rows;
+    d.owner_rank = (t >= rows) + (t >= 2 * rows);
+    d.local_row = (b ? split_ma_sp : 0) + t - d.owner_rank * rows;
+    d.peer_k = tp::peer_index(self_rank, d.owner_rank, 3);
     d.elem_off = static_cast<size_t>(d.local_row) * static_cast<size_t>(band_cols) +
                  static_cast<size_t>(col_in_band);
     return d;

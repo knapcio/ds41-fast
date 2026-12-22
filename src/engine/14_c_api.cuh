@@ -1321,7 +1321,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->startup_digest = fnv1a_update(eng->startup_digest, &agree_digest, sizeof(agree_digest));
                 if (eng->tp4_runtime.paired_32k_enabled() &&
                     eng->max_prefill_chunk == ds41::paired_32k::kFullChunkTokens &&
-                    cfg->world_size == ds41::kWorldSize) {
+                    ds41::tp::sp_capable(static_cast<int>(cfg->world_size))) {
                     std::string p32k_err;
                     bool p32k_fatal = false;
                     eng->paired_32k_ready = eng->tp4_runtime.init_paired_32k_cluster_agreed(&p32k_err, &p32k_fatal);
@@ -3337,7 +3337,7 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                 }
 
                 record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), chunk);
-                const int pf_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+                const int pf_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
                     engine->cluster.sp_prefill_enabled() && chunk >= 64)
                     ? ExternalEngramStore::prefetch_split(
                         chunk, chunk < engine->tp4_runtime.pingpong_min_rows_noced(),

@@ -101,6 +101,8 @@
 2 27_layer_forward.cuh: M_q >= 1024
 1 27_layer_forward.cuh: M_q >= 256
 1 27_layer_forward.cuh: M_q >= 4096
+1 27b_prefill_slice.cuh: ma <= 1024
+1 27b_prefill_slice.cuh: mb <= 1024
 1 27b_prefill_slice.cuh: rows >= sp_min_m
 2 28_prefill_pingpong.cuh: M <= 1024
 1 28_prefill_pingpong.cuh: M <= 2048
@@ -114,13 +116,11 @@
 1 28_prefill_pingpong.cuh: M >= 256
 1 28_prefill_pingpong.cuh: M >= 3584
 2 28_prefill_pingpong.cuh: M >= 4096
-1 28_prefill_pingpong.cuh: Ma <= 1024
 2 28_prefill_pingpong.cuh: Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()
 3 28_prefill_pingpong.cuh: Ma > 1024
 1 28_prefill_pingpong.cuh: Ma > 128
 1 28_prefill_pingpong.cuh: Ma >= 128
 1 28_prefill_pingpong.cuh: Ma >= 256
-1 28_prefill_pingpong.cuh: Mb <= 1024
 2 28_prefill_pingpong.cuh: Mb > 1024
 1 28_prefill_pingpong.cuh: Mb > 128
 1 28_prefill_pingpong.cuh: Mb >= 128

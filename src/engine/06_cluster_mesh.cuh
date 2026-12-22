@@ -1293,7 +1293,8 @@ public:
                 return this->alltoall_bytes(d_in_4q, d_out_4q, quarter_bytes, stream, seq);
             };
 #if defined(DS41_RING_HAS_W2_DIRECT_MR_TX)
-            if (ring_direct_active() && ring_proxy_.direct_mr_active() && ring_prefill_rs_enabled_ &&
+            if (ds41::prefill_p16b::w2_direct_mr_world_ok(world_size_) &&
+                ring_direct_active() && ring_proxy_.direct_mr_active() && ring_prefill_rs_enabled_ &&
                 !cdfp16_rs_enabled_ && ring_alloc_.control_dev() != nullptr && ring_alloc_.dev_state() != nullptr) {
                 const size_t max_q_bytes = std::min(
                     roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
@@ -3607,7 +3608,7 @@ public:
                         ds41::kMaxSlots, ds41::runtime::kMaxPrefillBatch, ds41::kMaxCtx,
                         is_paired_32k, hdr.flags,
                         out_slots[0], out_positions[0], static_cast<int32_t>(M),
-                        hdr.prompt_total_len)) {
+                        hdr.prompt_total_len, world_size_)) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -6728,6 +6729,13 @@ private:
     }
 #endif
 
+    // Calls f(std::integral_constant<int, W>{}) for the running world size: 3 or 4.
+    template <class F>
+    void launch_for_world(F&& f) const {
+        if (world_size_ == 3) f(std::integral_constant<int, 3>{});
+        else f(std::integral_constant<int, 4>{});
+    }
+
     // Pass 6E/11A: 100% Async Non-Blocking GPU-Polled Prefill FP32 ReduceScatter -> RNE BF16!
     //   - ZERO `cudaStreamSynchronize(stream)` on the main CPU thread!
     //   - Automatically caps stage/reduce grid blocks to `DS41_W2_COMM_BLOCKS` (default 4) when
@@ -6741,7 +6749,8 @@ private:
         int comm_blocks = 0
     ) {
         if (total_elems == 0u) return true;
-        if (world_size_ != 4 || (total_elems % 4u) != 0u || !d_in || !d_out_bf16) return false;
+        const size_t world = static_cast<size_t>(world_size_);
+        if (!ds41::tp::sp_capable(world_size_) || (total_elems % world) != 0u || !d_in || !d_out_bf16) return false;
         if (poisoned_ || !ring_direct_active()) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
             quiesce_and_poison_ring();
@@ -6758,7 +6767,7 @@ private:
             return false;
         }
 
-        const size_t q_elems = total_elems / 4u;
+        const size_t q_elems = total_elems / world;
         const size_t max_ring_q_bytes = std::min(
             roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
         const size_t chunk_q_elems = std::max<size_t>(
@@ -6782,7 +6791,7 @@ private:
         auto launch_stage_signal = [&](size_t ci) -> bool {
             const size_t off = ci * chunk_q_elems;
             const size_t cnt = std::min(chunk_q_elems, q_elems - off);
-            const int stage_blocks = std::min(block_cap, ar_grid_blocks(3u * cnt));
+            const int stage_blocks = std::min(block_cap, ar_grid_blocks((world - 1u) * cnt));
             if (d_ds) {
                 ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
                     d_ctrl, d_ds);
@@ -6791,9 +6800,11 @@ private:
                     return false;
                 }
             }
-            ds41::comm::ds41_ring_stage_prefill_rs_f32_kernel<<<stage_blocks, 256, 0, stream>>>(
-                d_ctrl, d_in, static_cast<uint64_t>(q_elems),
-                static_cast<uint64_t>(off), static_cast<uint64_t>(cnt), d_ds);
+            launch_for_world([&](auto w) {
+                ds41::comm::ds41_ring_stage_prefill_rs_f32_kernel<decltype(w)::value><<<stage_blocks, 256, 0, stream>>>(
+                    d_ctrl, d_in, static_cast<uint64_t>(q_elems),
+                    static_cast<uint64_t>(off), static_cast<uint64_t>(cnt), d_ds);
+            });
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6811,16 +6822,20 @@ private:
             const size_t off = ci * chunk_q_elems;
             const size_t cnt = std::min(chunk_q_elems, q_elems - off);
             const int red_blocks = std::min(block_cap, ar_grid_blocks(cnt));
-            ds41::comm::ds41_ring_wait_ready_1thread_kernel<<<1, 32, 0, stream>>>(
-                d_ctrl, static_cast<uint64_t>(cnt), 40000000u, seq_lag, d_ds);
+            launch_for_world([&](auto w) {
+                ds41::comm::ds41_ring_wait_ready_1thread_kernel<decltype(w)::value><<<1, 32, 0, stream>>>(
+                    d_ctrl, static_cast<uint64_t>(cnt), 40000000u, seq_lag, d_ds);
+            });
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
             }
-            ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_kernel<<<red_blocks, 256, 0, stream>>>(
-                d_ctrl, d_in, reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
-                static_cast<uint64_t>(q_elems),
-                static_cast<uint64_t>(off), static_cast<uint64_t>(cnt), seq_lag, d_ds);
+            launch_for_world([&](auto w) {
+                ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_kernel<decltype(w)::value><<<red_blocks, 256, 0, stream>>>(
+                    d_ctrl, d_in, reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
+                    static_cast<uint64_t>(q_elems),
+                    static_cast<uint64_t>(off), static_cast<uint64_t>(cnt), seq_lag, d_ds);
+            });
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6853,7 +6868,7 @@ private:
     // Pass 16B: Producer-to-NIC Direct-MR W2 Slot-5 TX Ring Operations (0-ULP, ZERO stage copy!).
     //   1. `ring_w2_direct_mr_reserve_tx`: waits send-credit for next ring slot WITHOUT advancing
     //      `gpu_seq_counter`, publishes `tx_base / self_rank / ok` into GPU-HBM `ds->direct_tx_slot`,
-    //      and zeroes Rank-3's 1..3 tail padding rows when `M % 4 != 0`.
+    //      and zeroes the last rank's tail padding rows when the rows do not divide evenly.
     //   2. `ring_w2_direct_mr_signal_tx`: rings NIC doorbell immediately after W2 finishes writing
     //      remote quarters directly into `slot->tx_buf` (NO `ds41_ring_stage_prefill_rs_f32_kernel`!).
     //   3. `ring_w2_direct_mr_wait_reduce`: polls NIC RX flags + reduces compact `d_local_q_f32`
@@ -6864,7 +6879,7 @@ private:
         uint64_t seq_offset = 1ull
     ) {
         if (q_elems == 0u) return true;
-        if (world_size_ != 4 || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (!ds41::tp::sp_capable(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         const size_t max_q_bytes = std::min(
             roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
         if (q_elems * sizeof(float) > max_q_bytes) return false;
@@ -6878,15 +6893,17 @@ private:
             poisoned_ = true;
             return false;
         }
-        ds41::comm::ds41_ring_reserve_tx_slot_kernel<<<1, 32, 0, stream>>>(
-            d_ctrl, d_ds, desc_idx,
-            static_cast<uint64_t>(q_elems),
-            static_cast<uint64_t>(pad_zero_start),
-            static_cast<uint64_t>(pad_zero_count),
-            d_local_q_f32,
-            20000000u,
-            pad_rank_mask,
-            seq_offset);
+        launch_for_world([&](auto w) {
+            ds41::comm::ds41_ring_reserve_tx_slot_kernel<decltype(w)::value><<<1, 32, 0, stream>>>(
+                d_ctrl, d_ds, desc_idx,
+                static_cast<uint64_t>(q_elems),
+                static_cast<uint64_t>(pad_zero_start),
+                static_cast<uint64_t>(pad_zero_count),
+                d_local_q_f32,
+                20000000u,
+                pad_rank_mask,
+                seq_offset);
+        });
         record_ring_pending_stream(stream);
         if (cudaGetLastError() != cudaSuccess) {
             quiesce_and_poison_ring();
@@ -6897,7 +6914,7 @@ private:
 
     bool ring_w2_direct_mr_signal_tx(size_t q_elems, cudaStream_t stream, uint32_t desc_idx) {
         if (q_elems == 0u) return true;
-        if (world_size_ != 4 || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (!ds41::tp::sp_capable(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         const size_t max_q_bytes = std::min(
             roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
         if (q_elems * sizeof(float) > max_q_bytes) return false;
@@ -6936,7 +6953,7 @@ private:
         int split_ma_sp, cudaStream_t stream, uint64_t seq_lag = 0ull
     ) {
         if (q_elems == 0u) return true;
-        if (world_size_ != 4 || !d_local_q_f32 || !d_out_bf16) return false;
+        if (!ds41::tp::sp_capable(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
         if (poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
             quiesce_and_poison_ring();
@@ -6956,19 +6973,23 @@ private:
             is_secondary_stream, w2_comm_blocks_env_set_, w2_comm_blocks_);
         const int red_blocks = std::min(block_cap, ar_grid_blocks(q_elems));
 
-        ds41::comm::ds41_ring_wait_ready_1thread_kernel<<<1, 32, 0, stream>>>(
-            d_ctrl, static_cast<uint64_t>(q_elems), 40000000u, seq_lag, d_ds);
+        launch_for_world([&](auto w) {
+            ds41::comm::ds41_ring_wait_ready_1thread_kernel<decltype(w)::value><<<1, 32, 0, stream>>>(
+                d_ctrl, static_cast<uint64_t>(q_elems), 40000000u, seq_lag, d_ds);
+        });
         record_ring_pending_stream(stream);
         if (cudaGetLastError() != cudaSuccess) {
             quiesce_and_poison_ring();
             return false;
         }
-        ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_kernel<<<red_blocks, 256, 0, stream>>>(
-            d_ctrl, d_local_q_f32,
-            reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
-            reinterpret_cast<__nv_bfloat16*>(d_out_bf16_b),
-            static_cast<uint64_t>(q_elems),
-            dst_row_stride, band_cols, band_col_base, split_ma_sp, seq_lag, d_ds);
+        launch_for_world([&](auto w) {
+            ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_kernel<decltype(w)::value><<<red_blocks, 256, 0, stream>>>(
+                d_ctrl, d_local_q_f32,
+                reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
+                reinterpret_cast<__nv_bfloat16*>(d_out_bf16_b),
+                static_cast<uint64_t>(q_elems),
+                dst_row_stride, band_cols, band_col_base, split_ma_sp, seq_lag, d_ds);
+        });
         record_ring_pending_stream(stream);
         if (cudaGetLastError() != cudaSuccess) {
             quiesce_and_poison_ring();
@@ -6982,7 +7003,7 @@ private:
         size_t q_elems, cudaStream_t stream, uint32_t desc_idx, uint32_t band_slot
     ) {
         if (q_elems == 0u) return true;
-        if (world_size_ != 4 || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (!ds41::tp::sp_capable(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         if (band_slot >= ds41::comm::kGpuDirectRingDecoupledBandSlots) return false;
         const size_t max_q_bytes = std::min(
             roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
@@ -7022,7 +7043,7 @@ private:
         int split_ma_sp, cudaStream_t stream, uint32_t band_slot
     ) {
         if (q_elems == 0u) return true;
-        if (world_size_ != 4 || !d_local_q_f32 || !d_out_bf16) return false;
+        if (!ds41::tp::sp_capable(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
         if (band_slot >= ds41::comm::kGpuDirectRingDecoupledBandSlots) return false;
         if (poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
@@ -7040,19 +7061,23 @@ private:
             is_secondary_stream, w2_comm_blocks_env_set_, w2_comm_blocks_);
         const int red_blocks = std::min(block_cap, ar_grid_blocks(q_elems));
 
-        ds41::comm::ds41_ring_wait_ready_band_kernel<<<1, 32, 0, stream>>>(
-            d_ctrl, static_cast<uint64_t>(q_elems), band_slot, 40000000u, d_ds);
+        launch_for_world([&](auto w) {
+            ds41::comm::ds41_ring_wait_ready_band_kernel<decltype(w)::value><<<1, 32, 0, stream>>>(
+                d_ctrl, static_cast<uint64_t>(q_elems), band_slot, 40000000u, d_ds);
+        });
         record_ring_pending_stream(stream);
         if (cudaGetLastError() != cudaSuccess) {
             quiesce_and_poison_ring();
             return false;
         }
-        ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel<<<red_blocks, 256, 0, stream>>>(
-            d_local_q_f32,
-            reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
-            reinterpret_cast<__nv_bfloat16*>(d_out_bf16_b),
-            static_cast<uint64_t>(q_elems),
-            dst_row_stride, band_cols, band_col_base, split_ma_sp, d_ds, band_slot);
+        launch_for_world([&](auto w) {
+            ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel<decltype(w)::value><<<red_blocks, 256, 0, stream>>>(
+                d_local_q_f32,
+                reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
+                reinterpret_cast<__nv_bfloat16*>(d_out_bf16_b),
+                static_cast<uint64_t>(q_elems),
+                dst_row_stride, band_cols, band_col_base, split_ma_sp, d_ds, band_slot);
+        });
         record_ring_pending_stream(stream);
         if (cudaGetLastError() != cudaSuccess) {
             quiesce_and_poison_ring();
@@ -7685,7 +7710,8 @@ private:
         if (!ds41::tp::sp_capable(world_size_) || !d_in_4q || !d_out_4q) return false;
         if (poisoned_) return false;
 #if defined(DS41_RING_HAS_ALLTOALL_DIRECT_MR)
-        if (ring_direct_active()) {
+        // The ring all-to-all kernels are four-rank. Three ranks use this once per chunk, to crop the decoder tail.
+        if (world_size_ == 4 && ring_direct_active()) {
             return ring_alltoall_bytes(d_in_4q, d_out_4q, quarter_bytes, stream);
         }
 #endif
@@ -8101,8 +8127,8 @@ private:
         // Pass 15M: Uses 0-ULP ~1.78x CDFP-16 wire codec when cluster-agreed (`DS41_CDFP16_RS=1`,
         // W == 4, `elems_per_rank >= cdfp16_rs_min_elems_`), with instant fallback to FP32 RS!
         if (ring_direct_active() && ring_prefill_rs_enabled_) {
-            const size_t q_elems_chk = total_elems / 4u;
-            if (cdfp16_rs_enabled_ && cdfp16_ws_.ready() && q_elems_chk >= cdfp16_rs_min_elems_) {
+            const size_t q_elems_chk = total_elems / static_cast<size_t>(world_size_);
+            if (cdfp16_rs_enabled_ && world_size_ == 4 && cdfp16_ws_.ready() && q_elems_chk >= cdfp16_rs_min_elems_) {
                 return ring_reducescatter_cdfp16_to_bf16(d_in, d_out_bf16, total_elems, stream);
             }
             return ring_reducescatter_f32_to_bf16(d_in, d_out_bf16, total_elems, stream);
