@@ -368,10 +368,11 @@ inline std::vector<float> reduce(const std::vector<std::vector<float>>& r) {
     }
     return y;
 }
-// "No worse than TP4", as a number. Rounding errors of W equal partial sums grow like 1 / sqrt(W), so
-// three ranks are expected at sqrt(4 / 3) = 1.15 times the error of four. A wrong slice is off by the size
-// of the values themselves, a factor of 100,000 or more. The absolute limit catches an error both share.
-inline constexpr double kRmsLimit = 1.35, kRmsAbsLimit = 1e-4;
+// "No worse than TP4", as a number. Rounding errors of equal partial sums grow like 1 / sqrt(W) (~1.15x
+// for MoE W2), while asymmetric wo_b (3072, 3072, 2048 vs 4x2048, reduced as (r0+r1)+r2) has expected
+// ratio ~1.37x. A wrong slice is off by the size of the values themselves, a factor of 100,000 or more.
+// The absolute limit catches an error both share.
+inline constexpr double kRmsLimit = 1.45, kRmsAbsLimit = 1e-4;
 inline bool acceptable(const Err& tp3, const Err& tp4) { return tp3.finite && tp4.finite && tp3.rms <= kRmsLimit * tp4.rms && tp3.rms < kRmsAbsLimit; }
 
 // ---------------------------------------------------------------- synthetic layer

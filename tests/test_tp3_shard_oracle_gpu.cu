@@ -9,8 +9,8 @@
 //   wq_a, wkv, wq_b, attention, wo_a, W1/W3 (shared and experts), logits, sampled tokens
 //       the slices of the ranks side by side equal the output of world_size 1, bit for bit
 //   wo_b, shared W2, experts W2 + shared
-//       (r0 + r1) + r2 in FP32 against the exact sum in FP64. The error may be at most 1.35 times that of
-//       (r0 + r1) + (r2 + r3) at world_size 4: fewer ranks round longer sums, sqrt(4 / 3) = 1.15 is expected
+//       (r0 + r1) + r2 in FP32 against the exact sum in FP64. The error may be at most 1.45 times that of
+//       (r0 + r1) + (r2 + r3) at world_size 4: equal shards expect sqrt(4/3) = 1.15, asymmetric wo_b ~1.37
 //   Z2B wo_b and shared W2, INT8 head
 //       the same bits as the raw kernels, on each rank
 //
