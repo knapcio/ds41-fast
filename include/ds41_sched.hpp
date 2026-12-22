@@ -264,7 +264,7 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
     if (n == 0u || max_prefill_chunk <= 0) return groups;
 
     // A mixed group must use the same BINV kernel class as each solo slice: the runtime runs that
-    // class on up to kPrefillBatchMaxRows rows, without SP up to 1,024 rows and with SP above.
+    // class on up to kPrefillBatchMaxRows rows, without SP below kSpMinRows rows and with SP above.
     if (batch_invariant) max_batch_tokens = std::min(max_batch_tokens, kPrefillBatchMaxRows);
     const int eff_batch_cap = std::min(max_prefill_chunk, std::max(1, max_batch_tokens));
     const int eff_slice_cap = std::min(eff_batch_cap, std::max(1, max_slice_tokens));

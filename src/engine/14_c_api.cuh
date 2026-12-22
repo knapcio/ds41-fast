@@ -169,6 +169,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env();
         eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env();
         eng->c1_c2t_calib_cfg = ds41::routing::C2TCalibratorConfig::from_env();
+        eng->c1_opt_tree_cfg = ds41::c1::OptTreeConfig::from_env();
         eng->tree_policy = ds41::p36c::TreePolicy::from_env();
         eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env();
         eng->c1_bayes_tree_ctrl.configure_priors(
@@ -414,7 +415,19 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             const uint64_t eff_min_free_mib = ds41::resolve_min_free_ram_mib(cfg->min_free_ram_mib);
             // Auto-attach 0-ULP Certified Per-Row INT8 LM Head (`ds41_cert_int8_head_rank{r}.bin`) if present
-            {
+            // DS41_LMHEAD_G16 (default 1) builds its two 4-bit planes instead. No fallback if that fails: the
+            // planes decide whether this rank takes part in the threshold exchange, so a rank without them
+            // must not start. The startup agreement compares the choice between the ranks.
+            if (ds41::lmhead_g16::wants_planes(std::getenv("DS41_LMHEAD_G16"), eng->tp4_weights.fits_lmhead_g16())) {
+                std::string g16_err;
+                if (!eng->tp4_weights.build_lmhead_g16_from_bf16(&g16_err)) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: DS41_LMHEAD_G16=1: %s\n", cfg->rank, g16_err.c_str());
+                    return DS41_ERR_INTERNAL;
+                }
+                std::fprintf(stderr, "[ds41_engine] rank=%u built 0-ULP two-stage 4-bit LM head on GPU: %.1f MB, INT8 table (%.1f MB) not loaded\n",
+                             cfg->rank, 1e-6 * static_cast<double>(ds41::lmhead_g16::kTableBytes),
+                             1e-6 * static_cast<double>(ds41::lmhead_g16::kInt8TableBytes));
+            } else {
                 const std::string cert_path =
                     pack_dir + "/ds41_cert_int8_head_rank" + std::to_string(cfg->rank) + ".bin";
                 std::string cert_err;
@@ -782,9 +795,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (eng->prefix_micro_cont_enabled &&
                     !(eng->prefix_park_enabled && eng->tp4_runtime.micro_cont_runtime_ready())) {
                     eng->prefix_micro_cont_enabled = false;
-                    std::fprintf(stderr,
-                        "[ds41_engine] rank=%u WARNING: DS41_PREFIX_MICRO_CONT=1 is ignored: it needs DS41_PREFIX_PARK=1, "
-                        "DS41_BATCH_INVARIANT_EXACT=1, DS41_PREFILL_CUBLASLT=0 and the default CED/SP prefill\n", cfg->rank);
+                    if (ds41::prefix_resume::micro_cont_requested_in_env()) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u WARNING: DS41_PREFIX_MICRO_CONT=1 is ignored: it needs DS41_PREFIX_PARK=1, "
+                            "DS41_BATCH_INVARIANT_EXACT=1 and the default CED/SP prefill\n", cfg->rank);
+                    }
                 }
                 if (cfg->rank == 0 && eng->prefix_micro_cont_enabled) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_MICRO_CONT=1\n");
@@ -1005,6 +1020,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, kv_vmm_tagged, sizeof(kv_vmm_tagged));
                 }
+                if (const uint64_t stripe_tag = ds41::wormhole::c1_rdma_stripe_startup_tag(
+                        ds41::wormhole::c1_rdma_stripe_env()); stripe_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &stripe_tag, sizeof(stripe_tag));
+                }
                 if (prefix_digest_enabled()) {
                     const uint64_t pfx_dig_tag = 0x5044475300000007ULL;
                     local_agree.binary_digest_u64 = fnv1a_update(
@@ -1037,7 +1057,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     if (cu_tag != 0ULL && cfg->rank == 0u) {
                         std::fprintf(stderr,
                                      "[ds41_conc_unify] rank=0 ACTIVE (unify=%d, cert_max_m=%d, cert_wide_fused=%d, "
-                                     "k0_min_slots=%d, c16_blk=%d, pb=%d[C<=%d,M<=%d], m3_m16=%d, tag=0x%llx)\n",
+                                     "k0_min_slots=%d, c16_blk=%d, pb=%d[C<=%d,M<=%d], m3_m16=%d, c8_adapt_blk=%d, "
+                                     "c2_adapt_k7=%d, tag=0x%llx)\n",
                                      eff_cu.conc_unify ? 1 : 0,
                                      eff_cu.cert_int8_max_m,
                                      eff_cu.cert_int8_wide_fused ? 1 : 0,
@@ -1047,6 +1068,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                                      eff_cu.profiled_budget_max_c,
                                      eff_cu.profiled_budget_max_m,
                                      eff_cu.dspark_m3_allow_m16 ? 1 : 0,
+                                     eff_cu.dspark_c8_adapt_blk ? 1 : 0,
+                                     eff_cu.dspark_c2_adapt_k7 ? 1 : 0,
                                      static_cast<unsigned long long>(cu_tag));
                     }
                 }
@@ -1063,6 +1086,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64, eng->tp4_runtime.swa_boundary_ag_enabled());
                 local_agree.binary_digest_u64 = ds41::pdl_epilogue::fold_lmhead_pdl_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_pdl_enabled());
+                local_agree.binary_digest_u64 = ds41::lmhead_g16::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_g16_enabled(),
+                    eng->tp4_runtime.lm_head_caps().certified);
                 const uint64_t clt_startup_tag = eng->tp4_runtime.cublaslt_startup_tag();
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &clt_startup_tag, sizeof(clt_startup_tag));
@@ -1116,6 +1142,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &c2t_tag, sizeof(c2t_tag));
                 }
+                if (const uint64_t opt_tree_tag = eng->c1_opt_tree_cfg.digest_u64(); opt_tree_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &opt_tree_tag, sizeof(opt_tree_tag));
+                }
+                local_agree.binary_digest_u64 = ds41::predraft_p27d::fold_dspark_k7_protect_agreement(
+                    local_agree.binary_digest_u64, eng->tp4_runtime.dspark_k7_protect_mask_enabled());
                 // A queued draft adds collectives to CMD_FORWARD. Reject mixed
                 // binaries or incompatible graph modes before any request runs.
                 if (eng->tp4_runtime.c1_pipeline() || eng->gumbel_top8_cfg.ingraph_ycont) {
@@ -1453,7 +1485,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 start_layer, end_layer, eng->num_bound_layers,
                 fcfg.kv_pool_tokens, cfg->max_slots, kv_mib, kv_pool.packed_only() ? 1 : 0,
                 eng->engram_store.any_active() ? "nvme-uring-7ms" : "skipped",
-                eng->tp4_weights.has_cert_int8_head() ? "0ulp-on" : "bf16",
+                eng->tp4_runtime.lmhead_g16_enabled() ? "0ulp-g16" : eng->tp4_weights.has_cert_int8_head() ? "0ulp-on" : "bf16",
                 dspark_head_str,
                 spec_mode_str,
                 eng->spec_k,
@@ -1491,6 +1523,16 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->c1_c2t_calib_cfg.enabled ? 1 : 0,
                     eng->c1_c2t_calib_cfg.max_temp,
                     eng->w4_prune_stats ? 1 : 0);
+            }
+            if (eng->c1_opt_tree_cfg.enabled) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u/%u c1_opt_tree=1 (T=0 joint depth + sibling plan)\n",
+                    cfg->rank, cfg->world_size);
+            }
+            if (eng->tp4_runtime.gumbel_1ag_ready() || eng->tp4_runtime.dspark_k7_protect_mask_enabled()) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u/%u dspark_draft gumbel_1ag=%d k7_protect_mask=%d\n",
+                    cfg->rank, cfg->world_size,
+                    eng->tp4_runtime.gumbel_1ag_ready() ? 1 : 0,
+                    eng->tp4_runtime.dspark_k7_protect_mask_enabled() ? 1 : 0);
             }
         } else {
             // No-pack bringup fallback (keeps test_so_gpu_e2e 100% compatible!)

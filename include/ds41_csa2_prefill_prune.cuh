@@ -37,6 +37,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_csa2_cert_tracker.hpp"
 
 #include <algorithm>
 #include <array>
@@ -108,6 +109,16 @@ inline bool should_use_prefill_csa2_prune(
     }
     const int min_ctx = (min_ctx_override >= 1024) ? min_ctx_override : kDefaultMinContext;
     return (max_context_tokens >= min_ctx) && (max_c_len >= kDefaultMinCompressedLen);
+}
+
+// DS41_PREFILL_INDEXER_Q8 (default 1 since v0.13.0): 1 runs the Q8 prefill indexer kernels and keeps page
+// certificates across prefill chunks; 0 runs the Q4 kernels and rebuilds every certificate per call.
+// Top-512 indices are identical, so ranks may differ. Read once, when the runtime is initialized.
+inline bool parse_prefill_indexer_q8(const char* value) noexcept {
+    return value == nullptr || value[0] == '\0' || std::atoi(value) != 0;
+}
+inline bool env_prefill_indexer_q8() noexcept {
+    return parse_prefill_indexer_q8(std::getenv("DS41_PREFILL_INDEXER_Q8"));
 }
 
 // Pure decision helper for Ring-Direct Strided Causal Encoder Indexer (unit-testable on host!):
@@ -372,7 +383,7 @@ struct Csa2PrefillCertWorkspace {
 
 // ============================================================================
 // 1. On-The-Fly Higham-Certified Super-Page Builder Kernel
-//    Grid: num_super_pages * 64 (1 CTA per logical page), Block: 128 threads
+//    Grid: 1 CTA per logical page from `first_page` to the end of the last super-page, 128 threads
 //    Reads PackedIndexPage[phys_pg] ONCE -> writes quantized MXFP4 centroid
 //    into d_super_c[pg>>6] and exact Higham-certified (R_lo_up, R_hi_up)!
 // ============================================================================
@@ -386,9 +397,10 @@ __global__ __launch_bounds__(128, 4) void csa2_build_page_certs_kernel(
     int src_idx,
     int max_pages_per_slot,
     int total_pages,
-    int max_c_len
+    int max_c_len,
+    int first_page
 ) {
-    const int pg_i = static_cast<int>(blockIdx.x);
+    const int pg_i = first_page + static_cast<int>(blockIdx.x);
     const int tid  = static_cast<int>(threadIdx.x); // 0..127
     const int sp   = pg_i >> 6;
     const int poff = pg_i & 63;
@@ -1189,11 +1201,404 @@ __global__ __launch_bounds__(256, 2) void csa2_prefill_indexer_mxf4_pruned_q4_25
     }
 }
 
+// ============================================================================
+// 4. Certified Pruned MXFP4 Q8 512T Prefill Indexer (DS41_PREFILL_INDEXER_Q8)
+//
+// The stages, bounds and pruning test of the Q4 kernel above, on the page pipeline of
+// lctx_csa2_indexer_prefill_mxf4_q8_512t_kernel (8 queries per CTA, 2 pages scored while 2 are in
+// flight). A page is read when at least one of the 8 queries cannot rule it out, and each query
+// scores only the pages it needs. The test stays `ub < threshold` with the threshold of an earlier
+// or the same step, which is never above the final one, so no key of the top-512 is skipped.
+//
+// The next survivors are picked while the current pages are scored, across super-page borders:
+// the pipeline does not drain between super-pages.
+// ============================================================================
+inline constexpr int kQ8PageBufs   = 5;   // 2 stages x 2 pages, plus one super-page for re-screening
+inline constexpr int kQ8CandCap    = 256;
+inline constexpr int kQ8SeedCands  = 32;  // 2 per warp
+// pages 21,760 + top-512 pairs 32,768 + candidate pairs 16,384 + UB cache 16,384 + radii 2,048
+inline constexpr size_t kCsa2PrunedPrefillQ8SmemBytes = 89344u;
+static_assert(kCsa2PrunedPrefillQ8SmemBytes ==
+              kQ8PageBufs * sizeof(ds41::longctx::PackedIndexPage) +
+              2u * ds41::longctx::kLctxQ8Queries * (kIndexTopK + kQ8CandCap) * sizeof(float) +
+              ds41::longctx::kLctxQ8Queries * kCachedUbMaxPages * sizeof(uint16_t) +
+              4u * 2u * kSuperPagePages * sizeof(float));
+
+__device__ __forceinline__ float csa2_max_ub(float a, float b) {
+    return (isfinite(a) || a == -CUDART_INF_F) && (isfinite(b) || b == -CUDART_INF_F)
+        ? fmaxf(a, b) : CUDART_INF_F;
+}
+
+__global__ __launch_bounds__(512, 1) void csa2_prefill_indexer_mxf4_pruned_q8_512t_kernel(
+    const ds41::longctx::PackedIndexQuery* __restrict__ iq_packed,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ page_tables,
+    const ds41::longctx::PackedIndexPage* __restrict__ idx_k_packed_pool,
+    const ds41::longctx::PackedIndexPage* __restrict__ d_super_c,
+    const float* __restrict__ d_r_lo,
+    const float* __restrict__ d_r_hi,
+    int32_t* __restrict__ out_topk,
+    int32_t* __restrict__ out_topk_n,
+    int M, int src_idx, int ratio, int max_pages_per_slot,
+    uint64_t* __restrict__ d_stats = nullptr
+) {
+    using namespace ds41::longctx;
+    constexpr int Q = kLctxQ8Queries;
+    const int m0 = static_cast<int>(blockIdx.x) * Q;
+    if (m0 >= M) return;
+
+    const int tid  = static_cast<int>(threadIdx.x); // 0..511
+    const int wid  = tid >> 5;                      // 0..15
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int t64  = tid & 63;
+    const int my_q = tid >> 6;                      // 0..7
+    const int nw   = wid & 1;                       // 0..1
+    const int half = tid >> 8;                      // which page of a step this thread loads
+    const int t256 = tid & 255;
+    const bool is_even_g = ((g & 1) == 0);
+    const int  lane_koff = ((g & 4) << 1) + t * 2 + ((g >> 1) & 1);
+
+    __shared__ int32_t  sm_c_len[Q];
+    __shared__ int32_t  sm_n_cand[Q];
+    __shared__ int32_t  sm_flush;
+    __shared__ int32_t  sm_n_seed;
+    __shared__ int32_t  sm_seed_cand_pg[kQ8SeedCands];
+    __shared__ int32_t  sm_seed_pg[kSeedMaxPages];
+    __shared__ uint32_t sm_surv[Q][2];                          // surviving pages of a super-page
+    __shared__ float    sm_qn[Q][2][32];                        // [NoPE, RoPE] query norms, rounded up
+    __shared__ float    sm_sp_ub[Q][2][kMaxSuperPagesTracked];  // per warp: best bound of a super-page
+
+    if (tid < Q) {
+        sm_c_len[tid]  = (m0 + tid < M) ? ((positions[m0 + tid] + 1) / ratio) : 0;
+        sm_n_cand[tid] = 0;
+    }
+    if (tid == 0) sm_flush = 0;
+    __syncthreads();
+
+    int max_c_len = 0;
+    #pragma unroll
+    for (int q = 0; q < Q; ++q) max_c_len = max(max_c_len, sm_c_len[q]);
+    const int  my_gm     = m0 + my_q;
+    const int  my_c_len  = sm_c_len[my_q];
+    const bool my_active = (my_gm < M) && (my_c_len > kIndexTopK);
+
+    extern __shared__ uint8_t dyn_csa2_q8[];
+    uint4*    smK_val = reinterpret_cast<uint4*>(dyn_csa2_q8);             // 20,480 B [5][64][4]
+    uint32_t* smK_sc  = reinterpret_cast<uint32_t*>(dyn_csa2_q8 + 20480);  //  1,280 B [5][64]
+    float*    top_v   = reinterpret_cast<float*>(dyn_csa2_q8 + 21760)   + my_q * kIndexTopK;
+    int32_t*  top_i   = reinterpret_cast<int32_t*>(dyn_csa2_q8 + 38144) + my_q * kIndexTopK;
+    float*    cnd_v   = reinterpret_cast<float*>(dyn_csa2_q8 + 54528)   + my_q * kQ8CandCap;
+    int32_t*  cnd_i   = reinterpret_cast<int32_t*>(dyn_csa2_q8 + 62720) + my_q * kQ8CandCap;
+    uint16_t* ub_hi16 = reinterpret_cast<uint16_t*>(dyn_csa2_q8 + 70912) + my_q * kCachedUbMaxPages;
+    float*    sm_r    = reinterpret_cast<float*>(dyn_csa2_q8 + 87296);     //  2,048 B [4][lo, hi][64]
+    for (int i = t64; i < kIndexTopK; i += kLctxQ8PairLanes) {
+        top_v[i] = -CUDART_INF_F;
+        top_i[i] = -1;
+    }
+
+    if (max_c_len > kIndexTopK) {
+        const int total_pages = (max_c_len + 63) >> 6;
+        const int num_super   = (total_pages + kSuperPagePages - 1) >> 6;
+        const int32_t* pt = page_tables +
+            static_cast<size_t>(slot_ids[m0] * kNumKvSources + src_idx) * max_pages_per_slot;
+        const uint64_t pol = lctx_evict_last_pol();
+
+        // Upward-rounded NoPE/RoPE norms of every query head (one head half per thread), as in Q4.
+        float qn = 0.0f;
+        LctxMxf4QueryRegs qr;
+        if (my_active) {
+            const PackedIndexQuery* pq = iq_packed + my_gm;
+            const float sc0 = lctx_ue8m0_to_float(__ldg(&pq->scales[lane][nw * 2 + 0]));
+            const float sc1 = lctx_ue8m0_to_float(__ldg(&pq->scales[lane][nw * 2 + 1]));
+            double s2 = 0.0;
+            #pragma unroll 4
+            for (int b = 0; b < 32; ++b) {
+                const uint8_t pk = __ldg(&pq->values[lane][nw * 32 + b]);
+                const float   sc = (b < 16) ? sc0 : sc1;
+                const double  v0 = static_cast<double>(lctx_decode_fp4_e2m1_nibble(pk & 0x0Fu) * sc);
+                const double  v1 = static_cast<double>(lctx_decode_fp4_e2m1_nibble(pk >> 4) * sc);
+                s2 += v0 * v0 + v1 * v1;
+            }
+            qn = isfinite(s2) ? nextafterf(static_cast<float>(sqrt(s2) * (1.0 + 1e-6)), CUDART_INF_F)
+                              : CUDART_INF_F;
+            lctx_load_mxf4_query_regs(qr, pq, iw + static_cast<size_t>(my_gm) * kIndexHeads, g, t);
+        }
+        sm_qn[my_q][nw][lane] = qn;
+        __syncthreads();
+
+        // Starts the copy of super-page `sp` (centroids into page buffer `buf`, radii into radius
+        // buffer `rb`) by 256 threads.
+        auto issue_super = [&](int sp, int buf, int rb) {
+            const bool valid = (sp < num_super);
+            lctx_q8_issue_page(smK_val, smK_sc, buf, valid ? (d_super_c + sp) : nullptr, 64, t256, pol);
+            const int c = t256 - 16;
+            if (valid && c >= 0 && c < 32) {
+                lctx_cp_async_16b_pol(sm_r + rb * 128 + c * 4,
+                                      ((c < 16) ? d_r_lo : d_r_hi) + (sp << 6) + (c & 15) * 4, pol);
+            }
+        };
+        auto page_ub = [&](int buf, int rb, int col0) -> float {
+            return csa2_ub_mxf4_16pages_rs(
+                qr, smK_val + buf * 256, smK_sc + buf * 64, sm_r + rb * 128, sm_r + rb * 128 + 64,
+                &sm_qn[my_q][0][0], &sm_qn[my_q][1][0], col0, g, t);
+        };
+
+        // --------------------------------------------------------------------
+        // STAGE 1: bound every page through its centroid; keep the 2 best pages per warp as seeds
+        // --------------------------------------------------------------------
+        float   best0_v = -CUDART_INF_F, best1_v = -CUDART_INF_F;
+        int32_t best0_p = -1,            best1_p = -1;
+        issue_super(half, half, half);
+        lctx_cp_async_commit();
+        lctx_cp_async_wait0();
+        __syncthreads();
+        for (int sp0 = 0, st = 0; sp0 < num_super; sp0 += 2, st ^= 1) {
+            const bool has_nxt = (sp0 + 2 < num_super);
+            if (has_nxt) {
+                const int buf = (st ^ 1) * 2 + half;
+                issue_super(sp0 + 2 + half, buf, buf);
+                lctx_cp_async_commit();
+            }
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int sp = sp0 + h;
+                if (sp >= num_super) break;
+                float sp_max = -CUDART_INF_F;
+                if (my_active) {
+                    #pragma unroll
+                    for (int ns = 0; ns < 2; ++ns) {
+                        const int   col0 = nw * 32 + ns * 16;
+                        const float ub   = page_ub(st * 2 + h, st * 2 + h, col0);
+                        const int   pg   = (sp << 6) + col0 + lane_koff;
+                        if (!is_even_g || pg >= total_pages) continue;
+                        if (pg < kCachedUbMaxPages) ub_hi16[pg] = csa2_f32_to_bf16_up(ub);
+                        if ((pg << 6) >= my_c_len) continue;
+                        sp_max = csa2_max_ub(sp_max, ub);
+                        // Partial tail pages (+INF) must not crowd out the hot seeds.
+                        if (isfinite(ub)) {
+                            if (ub > best0_v) {
+                                best1_v = best0_v; best1_p = best0_p;
+                                best0_v = ub;      best0_p = pg;
+                            } else if (ub > best1_v) {
+                                best1_v = ub;      best1_p = pg;
+                            }
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    sp_max = csa2_max_ub(sp_max, __shfl_xor_sync(0xFFFFFFFFu, sp_max, off));
+                }
+                if (lane == 0 && sp < kMaxSuperPagesTracked) sm_sp_ub[my_q][nw][sp] = sp_max;
+            }
+            if (has_nxt) lctx_cp_async_wait0();
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int rank = 0; rank < 2; ++rank) {
+            float   v = best0_v;
+            int32_t p = best0_p;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float   ov = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+                const int32_t op = __shfl_xor_sync(0xFFFFFFFFu, p, off);
+                if (op >= 0 && (p < 0 || ov > v || (ov == v && op < p))) { v = ov; p = op; }
+            }
+            if (lane == 0) sm_seed_cand_pg[rank * 16 + wid] = p;
+            if (best0_p == p) { best0_v = best1_v; best0_p = best1_p; } // second best of the warp
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int ns = 0;
+            auto try_add = [&](int32_t p) {
+                if (p < 0 || p >= total_pages || ns >= kSeedMaxPages) return;
+                for (int i = 0; i < ns; ++i) if (sm_seed_pg[i] == p) return;
+                sm_seed_pg[ns++] = p;
+            };
+            for (int i = 0; i < kQ8SeedCands; ++i) try_add(sm_seed_cand_pg[i]);
+            // At least 10 pages (640 keys), so that every query gets a threshold.
+            if (ns < 10) try_add(0);
+            for (int p = total_pages - 1; p >= 0 && ns < 10; --p) try_add(p);
+            sm_n_seed = ns;
+        }
+        __syncthreads();
+        const int n_seed = sm_n_seed;
+
+        // --------------------------------------------------------------------
+        // STAGES 2 and 3: score the seed pages, then every page that some query cannot rule out
+        // --------------------------------------------------------------------
+        float    my_tv = -CUDART_INF_F;
+        int32_t  my_ti = -1;
+        int      it_seed = 0, it_sp = -1;
+        uint64_t it_cta = 0ull, it_mine = 0ull; // pages left in super-page it_sp: any query, my query
+        uint64_t scored_pages = static_cast<uint64_t>(n_seed);
+
+        auto ruled_out = [&](float ub) { return my_ti >= 0 && isfinite(my_tv) && isfinite(ub) && ub < my_tv; };
+
+        // Survivors of super-page `sp` -> it_cta, it_mine. Collective: contains CTA barriers.
+        auto screen_super = [&](int sp) {
+            const bool mine = my_active && (sp << 12) < my_c_len &&
+                !(sp < kMaxSuperPagesTracked &&
+                  ruled_out(csa2_max_ub(sm_sp_ub[my_q][0][sp], sm_sp_ub[my_q][1][sp])));
+            it_cta = it_mine = 0ull;
+            if (__syncthreads_or(mine) == 0) return;
+
+            uint64_t seeded = 0ull;
+            for (int i = 0; i < n_seed; ++i) {
+                if ((sm_seed_pg[i] >> 6) == sp) seeded |= 1ull << (sm_seed_pg[i] & 63);
+            }
+            uint32_t keep = 0u; // bit b: page (sp << 6) + nw * 32 + b
+            auto test_page = [&](int b, float ub) {
+                const int pg = (sp << 6) + nw * 32 + b;
+                return pg < total_pages && (pg << 6) < my_c_len &&
+                       ((seeded >> (nw * 32 + b)) & 1ull) == 0ull && !ruled_out(ub);
+            };
+            if ((sp << 6) < kCachedUbMaxPages) {
+                const bool k = mine && test_page(lane, csa2_bf16_to_f32(ub_hi16[(sp << 6) + nw * 32 + lane]));
+                keep = __ballot_sync(0xFFFFFFFFu, k);
+            } else {
+                if (half == 0) issue_super(sp, kQ8PageBufs - 1, 0);
+                lctx_cp_async_commit();
+                lctx_cp_async_wait0();
+                __syncthreads();
+                if (mine) {
+                    #pragma unroll
+                    for (int ns = 0; ns < 2; ++ns) {
+                        const float ub = page_ub(kQ8PageBufs - 1, 0, nw * 32 + ns * 16);
+                        const int   b  = ns * 16 + lane_koff;
+                        if (is_even_g && test_page(b, ub)) keep |= 1u << b;
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) keep |= __shfl_xor_sync(0xFFFFFFFFu, keep, off);
+            }
+            if (lane == 0) sm_surv[my_q][nw] = keep;
+            __syncthreads();
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) {
+                const uint64_t m = static_cast<uint64_t>(sm_surv[q][0]) |
+                                   (static_cast<uint64_t>(sm_surv[q][1]) << 32);
+                it_cta |= m;
+                if (q == my_q) it_mine = m;
+            }
+            // sm_surv is written again only after the barrier at the start of the next call.
+        };
+        // The next page of this phase (-1: none left) and whether my query has to score it.
+        // The same page in all threads.
+        auto next_page = [&](int phase, bool& need) -> int {
+            need = false;
+            if (phase == 0) {
+                if (it_seed >= n_seed) return -1;
+                need = true;
+                return sm_seed_pg[it_seed++];
+            }
+            while (it_cta == 0ull) {
+                if (it_sp + 1 >= num_super) return -1;
+                screen_super(++it_sp);
+                scored_pages += static_cast<uint64_t>(__popcll(it_cta));
+            }
+            const int b = __ffsll(it_cta) - 1;
+            it_cta &= it_cta - 1ull;
+            need = ((it_mine >> b) & 1ull) != 0ull;
+            return (it_sp << 6) + b;
+        };
+        auto issue = [&](int stage, int pg_a, int pg_b) {
+            const int pg   = half ? pg_b : pg_a;
+            const int phys = (pg >= 0) ? __ldg(pt + pg) : -1;
+            lctx_q8_issue_page(smK_val, smK_sc, stage * 2 + half,
+                               (phys >= 0) ? (idx_k_packed_pool + phys) : nullptr,
+                               max_c_len - (pg << 6), t256, pol);
+            lctx_cp_async_commit();
+        };
+
+        for (int phase = 0; phase < 2; ++phase) {
+            bool need_a, need_b;
+            int cur_a = next_page(phase, need_a);
+            int cur_b = next_page(phase, need_b);
+            if (cur_a < 0) continue;
+            int stage = 0;
+            issue(0, cur_a, cur_b);
+            lctx_cp_async_wait0();
+            __syncthreads();
+            while (true) {
+                bool need_na, need_nb;
+                const int nxt_a = next_page(phase, need_na);
+                const int nxt_b = next_page(phase, need_nb);
+                const bool has_nxt = (nxt_a >= 0);
+                if (has_nxt) issue(stage ^ 1, nxt_a, nxt_b);
+                if (my_active) {
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int pg = h ? cur_b : cur_a;
+                        if ((h ? need_b : need_a) && pg >= 0 && (pg << 6) < my_c_len) {
+                            lctx_q8_score_page<kQ8CandCap>(
+                                qr, smK_val + (stage * 2 + h) * 256, smK_sc + (stage * 2 + h) * 64,
+                                pg << 6, my_c_len, nw, lane, my_tv, my_ti,
+                                cnd_v, cnd_i, &sm_n_cand[my_q], &sm_flush);
+                        }
+                    }
+                }
+                if (has_nxt) lctx_cp_async_wait0();
+                // Also at the end of a phase: the seeds must set the threshold before screening.
+                // A reducing barrier: a plain read after the barrier could already see the next step's flag.
+                if (__syncthreads_or(sm_flush != 0 || !has_nxt) != 0) {
+                    const int nc = sm_n_cand[my_q];
+                    lctx_q8_merge_top512<kQ8CandCap>(top_v, top_i, cnd_v, cnd_i, nc, t64, my_active && nc > 0);
+                    my_tv = top_v[kIndexTopK - 1];
+                    my_ti = top_i[kIndexTopK - 1];
+                    if (t64 == 0) sm_n_cand[my_q] = 0;
+                    if (tid == 0) sm_flush = 0;
+                    __syncthreads();
+                }
+                if (!has_nxt) break;
+                cur_a = nxt_a; need_a = need_na;
+                cur_b = nxt_b; need_b = need_nb;
+                stage ^= 1;
+            }
+        }
+
+        if (d_stats != nullptr && tid == 0) {
+            const uint64_t tot = static_cast<uint64_t>(total_pages);
+            atomicAdd(reinterpret_cast<unsigned long long*>(&d_stats[0]), static_cast<unsigned long long>(tot));
+            atomicAdd(reinterpret_cast<unsigned long long*>(&d_stats[1]),
+                      static_cast<unsigned long long>((tot > scored_pages) ? (tot - scored_pages) : 0ull));
+        }
+    }
+
+    lctx_q8_finalize(top_i, out_topk, out_topk_n, my_gm, M, my_c_len, t64);
+}
+
 inline cudaError_t init_csa2_prefill_prune_attributes() {
-    return cudaFuncSetAttribute(
+    const cudaError_t q4 = cudaFuncSetAttribute(
         csa2_prefill_indexer_mxf4_pruned_q4_256t_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kCsa2PrunedPrefillSmemBytes));
+    const cudaError_t q8 = cudaFuncSetAttribute(
+        csa2_prefill_indexer_mxf4_pruned_q8_512t_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kCsa2PrunedPrefillQ8SmemBytes));
+    return (q4 != cudaSuccess) ? q4 : q8;
+}
+
+// Builds the certificates of `range` for one slot and source. Pages below range.first_page must
+// already hold the certificates of the same keys (CertTracker); first_page = 0 builds everything.
+inline cudaError_t launch_build_page_certs(
+    const int32_t* page_tables,
+    const ds41::longctx::PackedIndexPage* idx_k_packed_pool,
+    const Csa2PrefillCertWorkspace& ws,
+    int slot, int src_idx, int max_pages_per_slot, int max_c_len,
+    CertBuildRange range, cudaStream_t stream
+) {
+    if (range.first_page < 0 || !ws.ready(range.end_page)) return cudaErrorInvalidValue;
+    if (range.pages() <= 0) return cudaSuccess;
+    csa2_build_page_certs_kernel<<<range.pages(), 128, 0, stream>>>(
+        page_tables, idx_k_packed_pool, ws.d_super_c, ws.d_r_lo, ws.d_r_hi,
+        slot, src_idx, max_pages_per_slot, (max_c_len + 63) >> 6, max_c_len, range.first_page);
+    return cudaPeekAtLastError();
 }
 
 // Unified launcher: builds super-page certificates for the active slot (0.04 ms!)
@@ -1227,11 +1632,11 @@ inline cudaError_t launch_prefill_indexer_mxf4_csa2_pruned(
     const int num_super   = (total_pages + kSuperPagePages - 1) >> 6;
     if (!ws.ready(num_super * kSuperPagePages)) return cudaErrorInvalidValue;
 
-    if (!certs_already_built && total_pages > 0) {
-        csa2_build_page_certs_kernel<<<num_super * kSuperPagePages, 128, 0, stream>>>(
-            page_tables, idx_k_packed_pool,
-            ws.d_super_c, ws.d_r_lo, ws.d_r_hi,
-            slot, src_idx, max_pages_per_slot, total_pages, max_c_len);
+    if (!certs_already_built) {
+        const cudaError_t st = launch_build_page_certs(
+            page_tables, idx_k_packed_pool, ws, slot, src_idx, max_pages_per_slot, max_c_len,
+            CertBuildRange{0, num_super * kSuperPagePages}, stream);
+        if (st != cudaSuccess) return st;
     }
 
     const int grid = (M + 3) / 4;
@@ -1240,6 +1645,34 @@ inline cudaError_t launch_prefill_indexer_mxf4_csa2_pruned(
         ws.d_super_c, ws.d_r_lo, ws.d_r_hi,
         out_topk, out_topk_n, cand_blocks, cand_count,
         M, layer_id, src_idx, ratio, max_pages_per_slot, ws.d_stats);
+    return cudaPeekAtLastError();
+}
+
+// Q8 counterpart for one slot. The certificates in `ws` must be current (launch_build_page_certs).
+inline cudaError_t launch_prefill_indexer_mxf4_csa2_pruned_q8(
+    const ds41::longctx::PackedIndexQuery* iq_packed,
+    const float* iw,
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    const int32_t* page_tables,
+    const ds41::longctx::PackedIndexPage* idx_k_packed_pool,
+    const Csa2PrefillCertWorkspace& ws,
+    int32_t* out_topk,
+    int32_t* out_topk_n,
+    int M, int max_c_len, int layer_id, int src_idx, int ratio, int max_pages_per_slot,
+    cudaStream_t stream
+) {
+    if (M <= 0) return cudaSuccess;
+    // Layer 20 also needs its candidate blocks, which page pruning cannot produce.
+    if (layer_id == kCandidateSourceLayer) return cudaErrorInvalidValue;
+    const int num_super = (((max_c_len + 63) >> 6) + kSuperPagePages - 1) >> 6;
+    if (!ws.ready(num_super * kSuperPagePages)) return cudaErrorInvalidValue;
+    csa2_prefill_indexer_mxf4_pruned_q8_512t_kernel
+        <<<(M + ds41::longctx::kLctxQ8Queries - 1) / ds41::longctx::kLctxQ8Queries,
+           ds41::longctx::kLctxQ8Threads, kCsa2PrunedPrefillQ8SmemBytes, stream>>>(
+        iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
+        ws.d_super_c, ws.d_r_lo, ws.d_r_hi,
+        out_topk, out_topk_n, M, src_idx, ratio, max_pages_per_slot, ws.d_stats);
     return cudaPeekAtLastError();
 }
 

@@ -139,16 +139,12 @@ public:
         prof_active_.store(prof != nullptr && prof->enabled, std::memory_order_relaxed);
     }
 
-    // Pass 15 Bug Fix #1 + Pass 19B P0 Fix: Exact same SP threshold as Ds41Tp4Runtime::forward_tokens
-    // (DS41_SP_MIN_M default 640 clamped >= 256, raised to >= 1025 when DS41_BATCH_INVARIANT_EXACT > 0)
-    // so ExternalEngramStore NEVER quarter-slices or runs SP Sparse A2A when runtime runs replicated M
-    // (specifically M=640..1024 in BINV=1 C8/C16 batched prefill!).
+    // The SP threshold of Ds41Tp4Runtime::forward_tokens, so the store never sends quarters (SP Sparse
+    // A2A) of a chunk that the runtime runs replicated.
     static int parse_sp_min_m() noexcept {
-        const char* v = std::getenv("DS41_SP_MIN_M");
-        const int base = (!v || !*v) ? 640 : std::max(256, std::atoi(v));
         const char* bi = std::getenv("DS41_BATCH_INVARIANT_EXACT");
         const int binv = (!bi || !*bi) ? 1 : std::atoi(bi);
-        return (binv > 0) ? std::max(1025, base) : base;
+        return ds41::prefix_resume::sp_min_rows_from_env(binv > 0);
     }
 
     uint64_t hash_digest() const noexcept {

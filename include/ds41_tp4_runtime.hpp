@@ -33,6 +33,7 @@
 #include "ds41_block_verify.hpp"
 #include "ds41_causal_refiner.cuh"
 #include "ds41_config.h"
+#include "ds41_csa2_cert_tracker.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_grammar_mask.hpp"
 #include "ds41_prefill_slice.hpp"
@@ -54,6 +55,7 @@
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hfd_fastweights.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
@@ -410,6 +412,21 @@ struct CertInt8HeadView {
     }
 };
 
+// Two 4-bit planes of the target LM head (DS41_LMHEAD_G16=1, codec in ds41_lmhead_g16.hpp).
+struct LmHeadG16View {
+    const uint8_t* coarse   = nullptr; // [vocab_local / 8] tiles of 23,040 B
+    const uint8_t* residual = nullptr; // [vocab_local] rows of 2,880 B
+    const float*   bound1   = nullptr; // [vocab_local] certified error of the coarse plane / |x|
+    const float*   bound2   = nullptr; // [vocab_local] the same for both planes
+    int            vocab_local  = 0;
+    int            vocab_offset = 0;
+
+    bool valid() const noexcept {
+        return coarse != nullptr && residual != nullptr && bound1 != nullptr && bound2 != nullptr &&
+               vocab_local == ds41::lmhead_g16::kVocabLocal;
+    }
+};
+
 // ============================================================================
 // L2-Resident EAGLE-3 Drafter Weights (`.ds41_eagle3`, 19.43-19.61 MB < 24 MB L2)
 // ============================================================================
@@ -529,6 +546,9 @@ public:
     // Build Per-Row INT8 Certified LM Head on GPU directly from bound BF16 `head.weight` (0-ULP exact!).
     bool build_cert_int8_head_from_bf16(std::string* err_out = nullptr,
                                         uint64_t min_free_ram_mib = 0ULL);
+    // DS41_LMHEAD_G16=1: build both 4-bit planes on the GPU from the bound BF16 `head.weight`. Takes
+    // the place of the INT8 table.
+    bool build_lmhead_g16_from_bf16(std::string* err_out = nullptr);
     // Pass 15S: Load pre-exported Rank-256 INT8 SVD Drafter Head (`ds41_dspark_svd256.bin`, DS41SVD2, 11 MB/rank L2-resident!)
     bool load_dspark_svd_head(const std::string& path, std::string* err_out = nullptr);
 
@@ -550,6 +570,13 @@ public:
     bool has_dspark() const noexcept { return dspark_.valid(); }
     const CertInt8HeadView& cert_int8_head() const noexcept { return cert_int8_head_; }
     bool has_cert_int8_head() const noexcept { return cert_int8_head_.valid(); }
+    const LmHeadG16View& lmhead_g16() const noexcept { return lmhead_g16_; }
+    bool has_lmhead_g16() const noexcept { return lmhead_g16_.valid(); }
+    // The planes need the BF16 head shard of a 4-rank cluster.
+    bool fits_lmhead_g16() const noexcept {
+        return head_w_.valid() && head_w_.dtype == ds41::pack::DTYPE_BF16 &&
+               head_w_.cols == ds41::lmhead_g16::kHidden && head_w_.rows == ds41::lmhead_g16::kVocabLocal;
+    }
     const dspark_svd::DsparkSvdHeadView& dspark_svd_head() const noexcept { return dspark_svd_head_; }
     bool has_dspark_svd_head() const noexcept { return dspark_svd_head_.valid(); }
 
@@ -600,6 +627,7 @@ private:
     DenseTensorView final_norm_w_{};
     DenseTensorView head_w_{};
     CertInt8HeadView cert_int8_head_{};
+    LmHeadG16View lmhead_g16_{};
     dspark_svd::DsparkSvdHeadView dspark_svd_head_{};
     std::array<LayerWeights, kNumLayers> layers_{};
     Ds41DsparkWeights dspark_{};
@@ -683,6 +711,8 @@ public:
         return host_page_tables_[static_cast<size_t>(slot_id)][static_cast<size_t>(src_idx)];
     }
     uint64_t slot_reset_epoch(int slot_id) const noexcept;
+    // Which prefill indexer page certificates still match the index keys (DS41_PREFILL_INDEXER_Q8).
+    csa2_prune::CertTracker& csa2_certs() noexcept { return csa2_certs_; }
     bool has_any_spec_snapshot() const noexcept { return active_spec_snapshots_ > 0; }
 
     // DS41_PREFIX_RESUME (include/ds41_prefix_resume.hpp).
@@ -824,6 +854,7 @@ private:
 
     std::vector<int> slot_seq_len_;
     std::vector<uint64_t> slot_reset_epoch_;
+    csa2_prune::CertTracker csa2_certs_;
     std::vector<std::array<int, kNumKvSources>> slot_comp_len_;
     std::vector<std::array<std::vector<int32_t>, kNumKvSources>> host_page_tables_;
     std::vector<int32_t> free_pages_;
@@ -1486,6 +1517,9 @@ struct PrefillDiag {
     int swa_boundary_ag_calls = 0;  // Wave-4 opt-in SWA boundary-only AG microbatch calls
     int cqsp64_halfregq_calls = 0;  // CQSP-64 HalfRegQ (P48Swa/Q4Csa2) microbatch calls
     int cqsp64_swa_bf16_calls = 0;  // CQSP-64 prepare_swa_bf16 microbatch calls
+    int cublaslt_gemms = 0;         // Projections that ran in cuBLASLt (0 for chunks of <= 2,048 rows, BINV=1)
+    int sp_layers = 0;              // Single-batch layers that ran sequence-parallel, Cyclic-4 included
+    int c4_layers = 0;              // Of these, layers in Cyclic-4 SP (CED trapezoid)
 
     void reset() noexcept { *this = PrefillDiag{}; }
 };
@@ -1609,6 +1643,7 @@ public:
     bool swa_boundary_ag_enabled() const noexcept { return swa_boundary_ag_enabled_; }
     uint64_t prefill_w2_startup_digest(uint64_t h) const noexcept;
     bool lmhead_pdl_enabled() const noexcept { return lmhead_pdl_enabled_; }
+    bool lmhead_g16_enabled() const noexcept { return lmhead_g16_enabled_; }
     bool prefill_superbatch_enabled() const noexcept { return prefill_superbatch_enabled_; }
     uint64_t cublaslt_startup_tag() const noexcept { return cublaslt_startup_tag_; }
     uint64_t prefill_transport_hw_digest() const noexcept;
@@ -1901,6 +1936,7 @@ public:
     bool effective_dspark_direct_mr() const noexcept;
     int  effective_dspark_mk_int8_tristate() const noexcept;
     int  effective_dspark_c16_blk() const noexcept;
+    bool dspark_k7_protect_mask_enabled() const noexcept { return dspark_cfg_.k7_protect_mask; }
     bool has_inflight_dspark_win_slots() const noexcept;
     bool flush_and_sync_pending_dspark_window(
         std::string* err_out = nullptr,
@@ -2394,6 +2430,16 @@ public:
     // Reuses `weights_->cert_int8_head()` with ZERO extra VRAM when already attached;
     // otherwise builds an owned compact INT8 copy from BF16 `head.weight` once on GPU.
     bool ensure_cert_int8_head(std::string* err_out = nullptr);
+    // Target LM head. All of it only depends on settings that the startup agreement covers and on the
+    // row count, except whether the INT8 table is resident, which no other rank needs to know.
+    const CertInt8HeadView* target_int8_head() const noexcept;
+    ds41::lmhead_g16::HeadCaps lm_head_caps() const noexcept;
+    ds41::lmhead_g16::HeadPath lm_head_path(int rows, bool needs_all_logits) const noexcept;
+    // DS41_LMHEAD_G16=1 and more than 16 rows: brings the INT8 table back. Call before a capture.
+    void prepare_lm_head(int rows, bool needs_all_logits);
+    // d_x_norm_[0..M) -> d_arg_scores_ / d_arg_ids_, M <= 16. exchange: thresholds of all four ranks,
+    // only where the ranks run the ring argmax for the same rows.
+    bool run_lmhead_g16(int M, bool exchange, std::string* err_out);
     const CertInt8HeadView* active_dspark_int8_head() const noexcept;
     // Pass 9C / 15S: Build per-group-32 symmetric INT4 DSpark proposal head (~88 MB) from INT8 head (all M >= 1!).
     bool ensure_dspark_int4_head(std::string* err_out = nullptr);
@@ -3121,6 +3167,7 @@ private:
         bool prefill_attn_opt  = false;
         bool binv_exact        = false;
         int  binv_exact_val    = 0;
+        bool k7_protect_mask   = true;  // DS41_DSPARK_K7_PROTECT_MASK (default 1 since v0.13.0)
     };
     bool dspark_pdl_for_m(int M) const noexcept {
         return dspark_cfg_.decode_pdl && M > 0 && M <= 16;
@@ -3260,6 +3307,9 @@ private:
     } mhc_shard_req_{};
     bool           swa_boundary_ag_enabled_ = false; // DS41_PREFILL_SWA_BOUNDARY_AG=1 (startup snapshot)
     bool           lmhead_pdl_enabled_         = true;  // DS41_LMHEAD_PDL (default 1 since v0.11.0, startup snapshot)
+    bool           lmhead_g16_enabled_         = false; // DS41_LMHEAD_G16=1 and both planes built (startup snapshot)
+    int            lmhead_g16_warps_           = 16;    // DS41_LMHEAD_G16_WARPS (startup snapshot)
+    bool           lmhead_int8_refused_        = false; // no memory for the INT8 table behind g16: dense head above 16 rows
     bool           prefill_superbatch_enabled_ = true;  // DS41_PREFILL_SUPERBATCH (startup snapshot)
     uint64_t       cublaslt_startup_tag_    = 0ULL;  // Frozen cuBLASLt availability/version/row-split tag
     double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
@@ -3268,7 +3318,7 @@ private:
     __nv_bfloat16* d_mhc_x_raw_tmp_ = nullptr; // [8, 5120] Pass 13A: 48-CTA 2-phase mHC L2-hot scratch
     double*        d_mhc_sq_h4_8_   = nullptr; // [8, 8]    Pass 13A: 48-CTA 2-phase mHC sum_sq_h4 partials
     double*        d_mhc_sq_x_8_    = nullptr; // [8, 8]    Pass 13A: 48-CTA 2-phase mHC sum_sq_x partials
-    void*          d_pdl_epilogue_scratch_ = nullptr; // Pass 15C/20C: 31,872 B self-resetting PdlEpilogueScratch (M <= 96)
+    void*          d_pdl_epilogue_scratch_ = nullptr; // Pass 15C/20C: 31,872 B self-resetting PdlEpilogueScratch (multi-CTA kernels, M <= 28)
     __nv_bfloat16* d_x_norm_    = nullptr; // [max_M, 5120]
     float*         d_sub_out_   = nullptr; // [max_M, 5120]
 
@@ -3424,7 +3474,8 @@ private:
     void*          d_csa2_super_c_       = nullptr; // [(csa2_cert_max_pages_/64)] PackedIndexPage
     float*         d_csa2_r_lo_          = nullptr; // [csa2_cert_max_pages_]
     float*         d_csa2_r_hi_          = nullptr; // [csa2_cert_max_pages_]
-    int            csa2_cert_max_pages_  = 0;
+    int            csa2_cert_max_pages_  = 0;       // per KV source
+    bool           prefill_indexer_q8_   = false;   // DS41_PREFILL_INDEXER_Q8; the workspace then holds all KV sources
     float*         d_tp4_idx_local_val_  = nullptr; // [tp4_idx_max_m_, 512]
     int32_t*       d_tp4_idx_local_idx_  = nullptr; // [tp4_idx_max_m_, 512]
     float*         d_tp4_idx_gather_val_ = nullptr; // [4, tp4_idx_max_m_, 512]
@@ -3485,6 +3536,8 @@ private:
     uint8_t*       d_shared_act_sc_ = nullptr; // [max_M, I_shared_max / 32]
     float*         d_sh_p12_scratch_= nullptr; // [2 * 16, I_shared_max] Pass 13A: 144-CTA W1+W3 decode scratch
     uint32_t*      d_sh_p12_ctr_    = nullptr; // [I_shared_max / 32]    Pass 13A: self-resetting arrive counters
+    __nv_bfloat16* d_sh_pair_buf_   = nullptr; // [128, I_shared_max] narrow prefill W1+W3: values of both block halves
+    uint32_t*      d_sh_pair_ctr_   = nullptr; // [I_shared_max / 32] narrow prefill W1+W3: self-resetting arrivals
     float*         d_shared_out_    = nullptr; // [max_M, 5120]
 
     // Engram scratch buffers (allocated lazily on demand if any layer has Engram weights)
@@ -3540,6 +3593,9 @@ private:
     float*         h_fwd_temps_     = nullptr; // Pass 16J: pinned [max_M]
     ds41::p17g::DecodeMetaSlab* d_dec_meta_slab_ = nullptr; // Pass 17G: fixed-address contiguous decode metadata slab (M <= 96)
     ds41::p17g::DecodeMetaSlab* h_dec_meta_slab_ = nullptr; // Pass 17G: pinned host mirror for 1-DMA batched H2D
+    // DS41_CSA2_SHARED_BIGM: row groups of the running decode step in d_dec_meta_slab_, one entry per
+    // indexer tile. Null outside such a step: the indexers then use their uniform query groups.
+    const LctxQueryGroups* d_csa2_groups_ = nullptr;
     uint64_t*      d_sample_seeds_  = nullptr; // [max_M]
     uint64_t*      d_sample_pos_    = nullptr; // [max_M]
     float*         d_sample_temps_  = nullptr; // [max_M]
@@ -3553,6 +3609,7 @@ private:
     unsigned long long* d_cert_seed_v_        = nullptr; // [96] packed (ordered_f32_lb, v_idx) for 1-row exact seed!
     int32_t*            d_cert_surv_ids_      = nullptr; // [16, head_rows] ([0..V) ids, [V_al..5V) u64/u128 masks for M<=96!)
     int32_t*            d_cert_n_surv_        = nullptr; // [96] ([0] = union survivor count)
+    float*              d_g16_thresholds_     = nullptr; // [1 + 4, 16] DS41_LMHEAD_G16=1: own thresholds, then those of all ranks
     int                 cert_head_rows_       = 0;
     int                 cert_int8_max_m_      = 64;
     bool                cert_int8_wide_fused_ = false;

@@ -1,7 +1,11 @@
+#include "ds41_c1_opt_tree.hpp"
 #include "ds41_ced_w2_tiled.cuh"
+#include "ds41_conc_unify.hpp"
 #include "ds41_decode_graph.hpp"
 #include "ds41_dspark_svd_head.cuh"
+#include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
+#include "ds41_predraft_compact.hpp"
 #include "ds41_prefill_superbatch.cuh"
 #include "ds41_startup_agree.hpp"
 
@@ -291,7 +295,7 @@ int main() {
     // 9. Pass 13/14D/15: bv_gpu_merge, w2_l2_budget_mib, engram_prio_l1, draft_dyn, draft_max_k,
     //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, Pass 15 flags, and proto_rev fail closed!
     {
-        static_assert(ds41::kStartupProtocolRev == 18ULL, "v0.9.0 Stage 2 protocol revision must be 18");
+        static_assert(ds41::kStartupProtocolRev == 19ULL, "Wormhole up to 192 rows needs protocol revision 19");
         const uint64_t d_ref = ds41::startup_runtime_config_digest_u64(
             true, true, true, 96, 1.0,
             /*ced_prefill=*/true, /*ced_exact_trim=*/true, /*dspark_win_kv=*/true,
@@ -566,6 +570,39 @@ int main() {
         c[3].binary_digest_u64 = base_d;
         assert_fails_with(c, "rank 3", "binary_digest_u64");
 
+        // DS41_LMHEAD_G16: on unless set to something other than "1", off leaves the digest alone, and one
+        // rank without the threshold exchange is named at startup instead of hanging the ring.
+        for (const char* v : {"0", "2", "10", "true", " 1"}) {
+            setenv("DS41_LMHEAD_G16", v, 1);
+            CHECK(!ds41::lmhead_g16::env_enabled());
+        }
+        for (const char* v : {"", "1"}) {
+            setenv("DS41_LMHEAD_G16", v, 1);
+            CHECK(ds41::lmhead_g16::env_enabled());
+        }
+        unsetenv("DS41_LMHEAD_G16");
+        CHECK(ds41::lmhead_g16::env_enabled());
+        CHECK(ds41::lmhead_g16::fold_startup_agreement(base_d, false, true) == base_d);
+        CHECK(ds41::lmhead_g16::fold_startup_agreement(base_d, false, false) == base_d);
+        const uint64_t g16_d = ds41::lmhead_g16::fold_startup_agreement(base_d, true, true);
+        CHECK(g16_d != base_d && g16_d != on_d);
+        CHECK(ds41::lmhead_g16::fold_startup_agreement(on_d, true, true) != on_d);
+        for (int odd = 0; odd < 4; ++odd) for (bool majority : {false, true}) {
+            auto c_g16 = make_cluster(true);
+            for (auto& r : c_g16) r.binary_digest_u64 = majority ? g16_d : base_d;
+            CHECK(ds41::verify_cluster_agreement(c_g16.data(), 4, &err));
+            c_g16[static_cast<size_t>(odd)].binary_digest_u64 = majority ? base_d : g16_d;
+            CHECK(!ds41::verify_cluster_agreement(c_g16.data(), 4, &err));
+            if (odd != 0) assert_fails_with(c_g16, ("rank " + std::to_string(odd)).c_str(), "binary_digest_u64");
+        }
+        // DS41_CERT_INT8_IN_BINV=0 on one rank only: it would take the dense head and skip the exchange.
+        const uint64_t g16_dense_d = ds41::lmhead_g16::fold_startup_agreement(base_d, true, false);
+        CHECK(g16_dense_d != g16_d && g16_dense_d != base_d);
+        auto c_dense = make_cluster(true);
+        for (auto& r : c_dense) r.binary_digest_u64 = g16_d;
+        c_dense[2].binary_digest_u64 = g16_dense_d;
+        assert_fails_with(c_dense, "rank 2", "binary_digest_u64");
+
         // C=1 adaptive depth + PLD startup agreement folding: 0ULL leaves base untouched, non-zero fails closed.
         CHECK(ds41::fold_c1_adapt_startup_agreement(base_d, 0ULL) == base_d);
         const uint64_t c1_on = ds41::fold_c1_adapt_startup_agreement(base_d, 0x4331414450543031ULL);
@@ -575,6 +612,36 @@ int main() {
         CHECK(ds41::verify_cluster_agreement(c_c1.data(), 4, &err));
         c_c1[1].binary_digest_u64 = base_d;
         assert_fails_with(c_c1, "rank 1", "binary_digest_u64");
+
+        // v0.13.0 speculation defaults: each one is in the digest, so a rank that runs with one of
+        // them at 0 is named at startup. All four at 0 give the v0.12.0 digest.
+        {
+            const char* const names[] = {"DS41_C1_OPT_TREE", "DS41_DSPARK_C8_ADAPT_BLK", "DS41_DSPARK_C2_ADAPT_K7",
+                                         "DS41_DSPARK_K7_PROTECT_MASK"};
+            const auto digest = [&] {
+                uint64_t d = ds41::conc_unify::fold_startup_agreement(
+                    base_d, ds41::conc_unify::startup_tag(ds41::conc_unify::EffectiveConfig::from_env()));
+                d ^= ds41::c1::OptTreeConfig::from_env().digest_u64();
+                return ds41::predraft_p27d::fold_dspark_k7_protect_agreement(
+                    d, ds41::predraft_p27d::env_dspark_k7_protect_mask());
+            };
+            for (const char* n : names) unsetenv(n);
+            const uint64_t shipped = digest();
+            for (const char* n : names) {
+                setenv(n, "1", 1);
+                CHECK(digest() == shipped);
+                setenv(n, "0", 1);
+                auto c_spec = make_cluster(true);
+                for (auto& r : c_spec) r.binary_digest_u64 = shipped;
+                CHECK(ds41::verify_cluster_agreement(c_spec.data(), 4, &err));
+                c_spec[3].binary_digest_u64 = digest();
+                assert_fails_with(c_spec, "rank 3", "binary_digest_u64");
+                unsetenv(n);
+            }
+            for (const char* n : names) setenv(n, "0", 1);
+            CHECK(digest() == ds41::conc_unify::fold_startup_agreement(base_d, 0x9B2B4AF86936419DULL));
+            for (const char* n : names) unsetenv(n);
+        }
 
         // DS41_PREFILL_SRTF / DS41_C64_COPY_ONLY: each combination has its own digest, and one rank
         // with another value of either is named.
@@ -605,6 +672,16 @@ int main() {
               ds41::runtime::make_decode_graph_segment_key(g1, ds41::runtime::kDecodeGraphSegmentB, 0));
         CHECK(!(ds41::runtime::make_decode_graph_segment_key(g0, ds41::runtime::kDecodeGraphSegmentC, 0) ==
                 ds41::runtime::make_decode_graph_segment_key(g1, ds41::runtime::kDecodeGraphSegmentC, 0)));
+
+        // The g16 head has its own bit (0x80): graphs with the head differ, layer-only segments are shared.
+        auto g2 = g0;
+        g2.short_idx_skip |= 0x80u;
+        CHECK(!(g0 == g2) && !(g1 == g2) && gh(g0) != gh(g2));
+        for (const uint8_t seg : {ds41::runtime::kDecodeGraphSegmentA, ds41::runtime::kDecodeGraphSegmentB}) {
+            CHECK(ds41::runtime::make_decode_graph_segment_key(g0, seg, 0) == ds41::runtime::make_decode_graph_segment_key(g2, seg, 0));
+        }
+        CHECK(!(ds41::runtime::make_decode_graph_segment_key(g0, ds41::runtime::kDecodeGraphSegmentC, 0) ==
+                ds41::runtime::make_decode_graph_segment_key(g2, ds41::runtime::kDecodeGraphSegmentC, 0)));
         ++g_tests_run;
     }
 

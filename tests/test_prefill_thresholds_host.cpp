@@ -55,7 +55,7 @@ static std::vector<fs::path> sources() {
         const int n = std::atoi(e.path().filename().string().c_str());
         if ((n >= 4 && n <= 15) || (n >= 22 && n <= 29)) out.push_back(e.path());
     }
-    const std::regex inc("ds41_(prefill|ced|csa2|engram_dedup|cyclic4|l2pf).*\\.(cuh|hpp)");
+    const std::regex inc("ds41_(prefill|prefix_resume|ced|csa2|engram_dedup|cyclic4|l2pf|lmhead_g16_rt).*\\.(cuh|hpp)");
     for (const auto& e : fs::directory_iterator("include"))
         if (std::regex_match(e.path().filename().string(), inc)) out.push_back(e.path());
     std::sort(out.begin(), out.end());
@@ -110,7 +110,27 @@ static std::map<std::string, int> load() {
     return out;
 }
 
+// The runtime and the Engram store must use the same SP threshold (sp_min_rows_from_env). A second
+// parser of DS41_SP_MIN_M, or a second bound for BINV=1, could disagree with it.
+static void check_one_sp_threshold() {
+    const std::regex copy("getenv\\(\"DS41_SP_MIN_M\"\\)|max(?:<\\w+>)?\\((?:1025, *(?:base|env_sp_min_m)|(?:base|env_sp_min_m\\(\\)), *1025)");
+    std::vector<std::string> found;
+    for (const char* dir : {"src", "include"})
+        for (const auto& e : fs::recursive_directory_iterator(dir)) {
+            if (!e.is_regular_file()) continue;
+            std::ifstream in(e.path());
+            std::string l;
+            while (std::getline(in, l))
+                if (std::regex_search(strip_comment(l), copy)) found.push_back(e.path().filename().string() + ": " + l);
+        }
+    const bool ok = found.size() == 1 && found[0].rfind("ds41_prefix_resume.hpp: ", 0) == 0;
+    if (!ok)
+        for (const auto& f : found) std::fprintf(stderr, "  SP threshold: %s\n", f.c_str());
+    REQUIRE(ok);
+}
+
 int main(int argc, char** argv) {
+    check_one_sp_threshold();
     const auto now = scan();
     REQUIRE(now.size() > 100); // the scan ran in the repository root and the patterns still match
     if (argc > 1 && std::string(argv[1]) == "--update") {

@@ -326,7 +326,7 @@ void test_geometry_and_env_gate() {
     }
 
     // Verify exact bijection on [0, M * 5120) for BOTH WAVE_MAJOR and WAVE_SUBQ_MAJOR
-    for (int M : {1, 6, 8, 12, 24, 64}) {
+    for (int M : {1, 6, 8, 12, 24, 64, 96, 128, 160, kWormholeHighMMaxM}) {
         const size_t total = static_cast<size_t>(M) * kWormholeHiddenSize;
         std::vector<uint8_t> seen_lo(total, 0u), seen_hi(total, 0u);
         for (int tok = 0; tok < M; ++tok) {
@@ -529,13 +529,15 @@ void test_low_m_1hop_loopback() {
 }
 
 // ============================================================================
-// Test 3: High-M (320-col symmetric RS_F32_AG_BF16) M = 12, 24, 48, 64
+// Test 3: High-M (320-col symmetric RS_F32_AG_BF16) M = 12..192
 // ============================================================================
 void test_high_m_rsag_loopback() {
     WormholeSimCluster4 cl;
-    CHECK(cl.init(0ull), "cluster init failed");
+    // M=192 fills 3.75 MiB of a TX slot (the simulated default is 2 MiB).
+    CHECK(cl.init(0ull, 4u * 1024u * 1024u, 4u * 1024u * 1024u), "cluster init failed");
 
-    for (int M : {12, 24, 48, 64}) {
+    const std::array<int, 8> ms{12, 24, 48, 64, 96, 128, 160, kWormholeHighMMaxM};
+    for (int M : ms) {
         run_and_verify_op(cl, M, 300ull + static_cast<uint64_t>(M), /*ooo=*/false, /*sym=*/true);
         run_and_verify_op(cl, M, 400ull + static_cast<uint64_t>(M), /*ooo=*/true,  /*sym=*/true);
     }
@@ -543,14 +545,14 @@ void test_high_m_rsag_loopback() {
     uint64_t ooo_seen = 0u;
     for (int r = 0; r < 4; ++r) {
         CHECK(cl.proxies[r].fault_count() == 0u, "rank %d faulted", r);
-        CHECK(cl.proxies[r].high_m_ops() == 8u, "rank %d high_m_ops=%llu",
+        CHECK(cl.proxies[r].high_m_ops() == 2u * ms.size(), "rank %d high_m_ops=%llu",
               r, static_cast<unsigned long long>(cl.proxies[r].high_m_ops()));
-        CHECK(cl.proxies[r].waves_dispatched() == 32u, "rank %d waves=%llu",
+        CHECK(cl.proxies[r].waves_dispatched() == 8u * ms.size(), "rank %d waves=%llu",
               r, static_cast<unsigned long long>(cl.proxies[r].waves_dispatched()));
         ooo_seen += cl.proxies[r].out_of_order_waves();
     }
     CHECK(ooo_seen > 0u, "expected out-of-order waves in High-M");
-    std::printf("[PASS] test_high_m_rsag_loopback (M=12,24,48,64 in-order+OOO, 0/N BF16 bit diffs, 0%% 3-to-1 incast, ooo_waves=%llu)\n",
+    std::printf("[PASS] test_high_m_rsag_loopback (M=12..192 in-order+OOO, 0/N BF16 bit diffs, 0%% 3-to-1 incast, ooo_waves=%llu)\n",
                 static_cast<unsigned long long>(ooo_seen));
 }
 

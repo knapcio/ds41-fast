@@ -24,7 +24,7 @@ DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=1200
 
 # The fast decode, prefill, VMM KV, concurrent decode, mixed prefill/decode, C1 adaptive
 # depth/PLD, LM-head PDL, batched KV snapshot, shared-prefix and prefill-order features of
-# v0.12.0 ship enabled by default in the engine and cluster launcher (see docs/tuning.md and
+# v0.13.0 ship enabled by default in the engine and cluster launcher (see docs/tuning.md and
 # scripts/cluster_4x_start.sh). Override any setting in DS41_ENV.
 # With the optional CUDA 13.5.79 build (docs/running.md), also uncomment these two top-level settings
 # (not inside DS41_ENV; both paths must exist on all four nodes). DS41_CUDA_LIB_DIR holds

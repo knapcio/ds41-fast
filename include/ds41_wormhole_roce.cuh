@@ -1763,9 +1763,13 @@ __global__ void ds41_ring_wormhole_2wave_wait_1warp_kernel(
                 #pragma unroll
                 for (int wi = 0; wi < 2; ++wi) {
                     const int w = 1 - wi;
-                    const size_t wire_bytes = static_cast<size_t>(M) * static_cast<size_t>(w_subq[w]) * sizeof(uint16_t);
+                    // Striped tail: the peers' FP32 is the final data, there is no local sum to wait for.
+                    const bool hop = w == 1 && ds41::comm::ring_wormhole_2wave_tail_1hop(w0_cols);
+                    const size_t wire_bytes = hop
+                        ? ds41::comm::ring_wormhole_2wave_w1_f32_rx_bytes(M, w0_cols)
+                        : static_cast<size_t>(M) * static_cast<size_t>(w_subq[w]) * sizeof(uint16_t);
                     const bool dual = ds41::comm::ring_use_dual_rail(wire_bytes, sflags, rsbal_on, rsbal_min);
-                    if (!detail::ring_wh_wait_single_wave_warp(ctrl, slot, w, seq, dual, /*require_local_aux=*/true, max_spin_iters)) {
+                    if (!detail::ring_wh_wait_single_wave_warp(ctrl, slot, w, seq, dual, /*require_local_aux=*/!hop, max_spin_iters)) {
                         ok = false;
                         break;
                     }
@@ -1798,7 +1802,8 @@ __global__ void ds41_ring_wormhole_2wave_wait_1warp_kernel(
     ds41::decode_moe_opt::detail::pdl_launch_dependents<USE_PDL>();
 }
 
-template <bool USE_PDL = false>
+// STRIPE_TAIL: wave 1 arrived as four FP32 copies (3840 + 1280 columns) and is summed here.
+template <bool USE_PDL = false, bool STRIPE_TAIL = false>
 __global__ __launch_bounds__(256, 2) void ds41_ring_wormhole_2wave_unpack_kernel(
     const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     const ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -1873,6 +1878,12 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wormhole_2wave_unpack_kernel
     else if (self_rank == 2) { q0 = rx1; q1 = rx2; q2 = aux; q3 = rx0; }
     else                     { q0 = rx2; q1 = rx1; q2 = rx0; q3 = aux; }
 
+    const float *t0 = nullptr, *t1 = nullptr, *t2 = nullptr, *t3 = nullptr;
+    if constexpr (STRIPE_TAIL) {
+        if (!ds41::comm::ring_wormhole_2wave_tail_1hop(static_cast<uint32_t>(w0_cols)) ||
+            !ds41::comm::ds41_ring_stripe_tail_ptrs(ctrl, ds, seq_lag, M, t0, t1, t2, t3)) return;
+    }
+
     const int w0_subq = w0_cols >> 2;
     const int cur_cols = (wave == 0) ? w0_cols : (kWormholeHiddenSize - w0_cols);
     const int cur_subq = cur_cols >> 2;
@@ -1892,8 +1903,15 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wormhole_2wave_unpack_kernel
         const int c8_q   = c8_w - owner * v8_per_subq;
         const size_t src_v8 = wave_subq_v8_base + static_cast<size_t>(tok) * static_cast<size_t>(v8_per_subq) + static_cast<size_t>(c8_q);
 
-        const uint16_t* src_buf = (owner == 0) ? q0 : ((owner == 1) ? q1 : ((owner == 2) ? q2 : q3));
-        const uint4 bv = __ldcv(reinterpret_cast<const uint4*>(src_buf) + src_v8);
+        uint4 bv;
+        if (STRIPE_TAIL && wave == 1) {
+            const size_t off = ds41::comm::ring_wormhole_2wave_tx_index(M, tok, w0_cols + c8_w * 8, w0_cols) -
+                               static_cast<size_t>(M) * static_cast<size_t>(w0_cols);
+            bv = ds41::comm::ds41_ring_sum4_f32x8_to_bf16(t0 + off, t1 + off, t2 + off, t3 + off);
+        } else {
+            const uint16_t* src_buf = (owner == 0) ? q0 : ((owner == 1) ? q1 : ((owner == 2) ? q2 : q3));
+            bv = __ldcv(reinterpret_cast<const uint4*>(src_buf) + src_v8);
+        }
 
         const int dst_v8 = tok * (kWormholeHiddenSize / 8) + col_base_v8 + c8_w;
         if (out_bf16) {
@@ -1928,13 +1946,14 @@ inline cudaError_t launch_ring_wormhole_2wave_wait_and_unpack(
     const void* pf_ptr1 = nullptr,
     size_t pf_bytes1 = 0u,
     ds41::l2pf_windows::PostCursor* pf_cursor = nullptr,  // non-PDL only
-    AfterWait after_wait = nullptr                        // host callback between wait and unpack
+    AfterWait after_wait = nullptr,                       // host callback between wait and unpack
+    bool stripe_tail = false                              // 3840 + 1280 columns, non-PDL only
 ) {
     const bool attach_pf = (pf_ptr0 != nullptr && pf_bytes0 > 0u) || (pf_ptr1 != nullptr && pf_bytes1 > 0u);
     const unsigned int wait_thr = attach_pf ? 256u : 32u;
     const int ctas_per_wave = (M <= 4) ? 4 : ((M <= 12) ? 8 : ((M <= 32) ? 16 : 24));
     cudaError_t err = cudaSuccess;
-    if (use_pdl && M <= ds41::decode_moe_opt::kPdlMaxM) {
+    if (use_pdl && !stripe_tail && M <= ds41::decode_moe_opt::kPdlMaxM) {
         err = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
             dim3(1), dim3(wait_thr), 0, stream,
             ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
@@ -1955,6 +1974,11 @@ inline cudaError_t launch_ring_wormhole_2wave_wait_and_unpack(
         if constexpr (!std::is_same_v<AfterWait, std::nullptr_t>) {
             after_wait();
             if ((err = cudaGetLastError()) != cudaSuccess) return err;
+        }
+        if (stripe_tail) {
+            ds41_ring_wormhole_2wave_unpack_kernel<false, true><<<dim3(ctas_per_wave, 2), 256, 0, stream>>>(
+                ctrl, ds, out_bf16, out_f32, seq_lag);
+            return cudaGetLastError();
         }
         ds41_ring_wormhole_2wave_unpack_kernel<false><<<dim3(ctas_per_wave, 2), 256, 0, stream>>>(
             ctrl, ds, out_bf16, out_f32, seq_lag);

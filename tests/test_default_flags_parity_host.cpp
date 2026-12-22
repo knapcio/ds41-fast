@@ -11,10 +11,12 @@
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_decode.hpp"
 #include "ds41_c1_gpu_pipeline.cuh"
+#include "ds41_c1_opt_tree.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_ced_w2_tiled.cuh"
 #include "ds41_conc_unify.hpp"
+#include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_graph.hpp"
 #include "ds41_decode_moe_lpt.cuh"
@@ -25,6 +27,7 @@
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_l2pf_windows.hpp"
+#include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_moe_tetris.hpp"
@@ -34,17 +37,21 @@
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w1w3_tiled.cuh"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_profiled_budget.hpp"
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_wormhole_roce.hpp"
 #include "ds41_ytree_cont.hpp"
 
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <tuple>
 #include <utility>
 
 int main() {
@@ -104,6 +111,9 @@ int main() {
         "DS41_C1_W2",
         "DS41_ROUTER_SHARED_LDG256",
         "DS41_ROUTER_SORT4",
+        "DS41_DECODE_M32_FAST",
+        "DS41_PREFILL_INDEXER_Q8",
+        "DS41_H16_HOIST_SHARED_W2_A",
         "DS41_MHC_BEHIND_AR",
         "DS41_MHC_SIDE_STREAM",
         "DS41_MHC_SIDE_STREAM_PREFILL",
@@ -122,6 +132,7 @@ int main() {
         "DS41_C1_DUAL_CONF_P",
         "DS41_C1_DUAL_CONF_MAX_TEMP",
         "DS41_C1_C2T_CALIB",
+        "DS41_C1_OPT_TREE",
         "DS41_W4_PRUNE_STATS",
         "DS41_C1_ADAPT_DEPTH",
         "DS41_C1_ADAPT_MAX_K",
@@ -133,6 +144,12 @@ int main() {
         "DS41_LMHEAD_PDL",
         "DS41_KV_BATCH_SNAPSHOT",
         "DS41_DSPARK_PROLOGUE_COMMIT_FIX",
+        "DS41_DSPARK_K7_PROTECT_MASK",
+        "DS41_DSPARK_C8_ADAPT_BLK",
+        "DS41_DSPARK_C2_ADAPT_K7",
+        "DS41_CONC_UNIFY",
+        "DS41_C1_RDMA_STRIPE",
+        "DS41_LMHEAD_G16",
         "DS41_MULTISLOT_SYNC_OPT",
         "DS41_PREFILL_SRTF",
         "DS41_C64_COPY_ONLY",
@@ -249,9 +266,44 @@ int main() {
     assert(srtf() == true);
     assert(copy_only() == true);
     assert(decode_max_m() == 192);
-    assert(ds41::runtime::csa2_shared_bigm_enabled() == false);
+    assert(ds41::runtime::csa2_shared_bigm_enabled() == true); // since v0.13.0
     assert(ds41::prefix_resume::inflight_share_enabled_from_env() == true);
-    assert(ds41::prefix_resume::micro_cont_enabled_from_env() == false);
+    assert(ds41::prefix_resume::micro_cont_enabled_from_env() == true); // since v0.13.0
+    // v0.13.0: decode fast paths for 9..32 rows without the per-expert MoE tile (bit 1), the eight-query
+    // prefill indexer, no early shared W2 of half A, and the calibrated verify cost table.
+    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 14u);
+    assert(!ds41::m32_fast::moe_tile8_on(ds41::m32_fast::kDefaultMask, 16));
+    assert(ds41::m32_fast::dense_wide_on(ds41::m32_fast::kDefaultMask, 9));
+    assert(ds41::m32_fast::attn_pdl_on(ds41::m32_fast::kDefaultMask, 17));
+    assert(ds41::m32_fast::moe_redasync_on(ds41::m32_fast::kDefaultMask, 9));
+    assert(ds41::csa2_prune::env_prefill_indexer_q8() == true);
+    assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == false);
+    {
+        const ds41::profiled_budget::CostTable cost;
+        assert(cost.forward_ms(1, 4) == 21.2f && cost.forward_ms(64, 4) == 122.5f);
+        assert(cost.forward_ms(1, 8) == 28.6f && cost.forward_ms(64, 8) == 132.3f);
+        assert(cost.tail_ms_per_row == 0.8f);
+    }
+    // v0.13.0: joint C=1 depth and sibling plan, and draft depth from recent acceptance at C=2..16 with
+    // protected slots in blocks above five, and the 4-bit LM head. The striped C=1 AllReduce stays opt-in.
+    assert(ds41::c1::OptTreeConfig::from_env().enabled == true);
+    assert(ds41::c1::OptTreeConfig{}.enabled == true);
+    assert(ds41::c1::OptTreeConfig::from_env().digest_u64() != 0ULL);
+    assert(ds41::conc_unify::env_dspark_c8_adapt_blk() == true);
+    assert(ds41::conc_unify::env_dspark_c2_adapt_k7() == true);
+    assert(ds41::predraft_p27d::env_dspark_k7_protect_mask() == true);
+    assert(ds41::wormhole::c1_rdma_stripe_env() == false);
+    assert(ds41::lmhead_g16::env_enabled() == true);
+    // Sequence-parallel prefill starts at 640 rows. BINV=1 can raise that, but not lower it.
+    for (const auto& [text, binv0, binv1] : {std::tuple<const char*, int, int>{nullptr, 640, 640}, {"", 640, 640},
+                                             {"1025", 1025, 1025}, {"300", 300, 640}, {"0", 256, 640}, {"8192", 8192, 8192}}) {
+        if (text) setenv("DS41_SP_MIN_M", text, 1);
+        else      unsetenv("DS41_SP_MIN_M");
+        assert(ds41::prefix_resume::sp_min_rows_from_env(false) == binv0);
+        assert(ds41::prefix_resume::sp_min_rows_from_env(true) == binv1);
+    }
+    unsetenv("DS41_SP_MIN_M");
+    assert(ds41::prefix_resume::DispatchThresholds{}.sp_min_m == ds41::prefix_resume::sp_min_rows_from_env(true));
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
     for (const auto& [text, want] : {std::pair<const char*, int>{"", 1025}, {"1025", 1025}, {"1", 1025}, {"1024", 1025},
@@ -313,6 +365,15 @@ int main() {
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 9u);
     setenv("DS41_L2PF_WINDOWS", "on", 1);
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
+    // DS41_DECODE_M32_FAST: bit mask, default 14 since v0.13.0. 0 restores v0.12.0.
+    setenv("DS41_DECODE_M32_FAST", "", 1);
+    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 14u);
+    setenv("DS41_DECODE_M32_FAST", "0", 1);
+    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 0u);
+    setenv("DS41_DECODE_M32_FAST", "7", 1);
+    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 7u);
+    setenv("DS41_DECODE_M32_FAST", "on", 1);
+    assert(ds41::m32_fast::parse(std::getenv("DS41_DECODE_M32_FAST")) == 0u);
     setenv("DS41_ATTN_WINDOW_L2PF", "0", 1);
     assert(ds41::p20bd::env_attn_window_l2pf() == false);
     setenv("DS41_WPR_NO_STALE_PROMO", "0", 1);
@@ -373,14 +434,36 @@ int main() {
     assert(srtf() == false);
     setenv("DS41_DECODE_MAX_M", "96", 1);
     assert(decode_max_m() == 96);
-    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", false}, {"10", false}}) {
+    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", true}}) {
         setenv("DS41_CSA2_SHARED_BIGM", text, 1);
         assert(ds41::runtime::csa2_shared_bigm_enabled() == want);
     }
+    // v0.13.0 rollback overrides.
+    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", true}}) {
+        setenv("DS41_PREFILL_INDEXER_Q8", text, 1);
+        assert(ds41::csa2_prune::env_prefill_indexer_q8() == want);
+    }
+    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", false}}) {
+        setenv("DS41_H16_HOIST_SHARED_W2_A", text, 1);
+        assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == want);
+    }
+    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"2", false}, {"", true}}) {
+        setenv("DS41_C1_OPT_TREE", text, 1);
+        assert(ds41::c1::OptTreeConfig::from_env().enabled == want);
+        assert((ds41::c1::OptTreeConfig::from_env().digest_u64() != 0ULL) == want);
+        setenv("DS41_DSPARK_K7_PROTECT_MASK", text, 1);
+        assert(ds41::predraft_p27d::env_dspark_k7_protect_mask() == want);
+        setenv("DS41_DSPARK_C8_ADAPT_BLK", text, 1);
+        assert(ds41::conc_unify::env_dspark_c8_adapt_blk() == want);
+        setenv("DS41_DSPARK_C2_ADAPT_K7", text, 1);
+        assert(ds41::conc_unify::env_dspark_c2_adapt_k7() == want);
+    }
     setenv("DS41_PREFIX_INFLIGHT_SHARE", "0", 1);
     assert(ds41::prefix_resume::inflight_share_enabled_from_env() == false);
-    setenv("DS41_PREFIX_MICRO_CONT", "1", 1);
-    assert(ds41::prefix_resume::micro_cont_enabled_from_env() == true);
+    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", true}}) {
+        setenv("DS41_PREFIX_MICRO_CONT", text, 1);
+        assert(ds41::prefix_resume::micro_cont_enabled_from_env() == want);
+    }
 
     std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults and overrides verified)\n");
     return 0;

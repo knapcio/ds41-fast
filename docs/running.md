@@ -215,7 +215,7 @@ DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
 Both the C++/Rust engine and the cluster launcher (`scripts/cluster_4x_start.sh`) enable the full fast profile automatically (the launcher keeps the explicit defaults for compatibility; override any flag inside `DS41_ENV`):
 
 - `DS41_KV_VMM=1` maps KV memory on demand instead of at boot. With the full 1M context, about 23.5&nbsp;GiB stay free per node at boot instead of about 5.8&nbsp;GiB. Set `DS41_KV_VMM=0` to fall back to static `cudaMalloc`.
-- `DS41_CONC_UNIFY=1` tunes scheduling for 2 to 64 concurrent streams (CertINT8 `M<=96` wide-fused, profiled verify budget `C<=64`/`M<=192`, short DSpark block `3`, DSpark M3 `M<=16`).
+- `DS41_CONC_UNIFY=1` tunes scheduling for 2 to 64 concurrent streams (CertINT8 `M<=96` wide-fused, profiled verify budget `C<=64`/`M<=192`, short DSpark block `3`, draft depth from recent acceptance up to 16 streams, DSpark M3 `M<=16`).
 - `DS41_PREFILL_SLICE_ADAPTIVE=1` lets running streams decode between the layers of a long prefill (and enables `DS41_STREAM_PACE=1` unless overridden).
 - `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1` and `DS41_GRAPH_NODE_PRIO=0` match the measured setup; see [tuning.md](tuning.md).
 
@@ -288,18 +288,28 @@ Time to first token, for cases that the README table leaves out. The document ca
 A cached prefix is reused only where every recomputed row runs in the same kernel class as in a cold prefill:
 
 - **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed.
-- **A continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
-- **Anything else**, for example a follow-up turn of at most 1,024 new tokens, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
+- **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0), also when the cold run's final chunk has at most 1,024 rows. Its rows run in the kernel class of the cold chunk that covers them.
+- **A longer continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
+- **Anything else**, for example a short follow-up turn in a prompt with images, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
 
-Until v0.7.8, a continuation of at most 1,024 rows ran the small-batch kernels and could differ from a cold prefill. Since v0.12.0 text chunks of up to 1,024 rows run the prefill kernels. The rule stays as it is until short continuations are qualified on four nodes (`DS41_PREFIX_MICRO_CONT`).
+Until v0.7.8, a continuation of at most 1,024 rows ran the small-batch kernels and could differ from a cold prefill. Since v0.12.0 text chunks of up to 1,024 rows run the prefill kernels, which is what makes short text turns exact. `DS41_PREFIX_MICRO_CONT=0` sends them to prefix resume again, as before v0.13.0.
 
-The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`, and with images `image_mismatch`, `vision_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. For a conversation that grows in short turns this costs about 0.3–0.6 s more time to first token per turn at 30–100K context than the old checkpoint continuation.
+With the default `DS41_PREFILL_CUBLASLT=1`, 78 of 78 such runs matched a cold prefill byte for byte on one GPU (`libcublasLt` 13.11.0.59), without and with GLP. On four nodes with GLP, 8 of 8 cached turns gave the cold output; 7 of them added 87 to 758 tokens, one 1,307. These targets repeat the one-GPU comparison (rings of all 40 layers, compressed KV, index keys and logits):
+
+```bash
+make test-prefix-micro-cont-cublaslt-gpu   # DS41_PREFILL_CUBLASLT=1, the default
+make test-prefix-micro-cont-gpu            # DS41_PREFILL_CUBLASLT=0
+```
+
+The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`, and with images `image_mismatch`, `vision_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. With `DS41_PREFIX_MICRO_CONT=0`, a conversation that grows in short turns pays about 0.3–0.6 s more time to first token per turn at 30–100K context.
 
 Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continuation differed from a cold prefill on four nodes. The cause was an Engram deduplication bug that depended on the chunk size and is fixed, not one of the kernels below. With the minimum at 1,025, 22 of 22 cached runs matched a cold prefill on four nodes with GLP. `DS41_PREFIX_CLASS_MIN_M=0` restores 4,096. Kernels change at these sizes:
 
 | Chunk rows | What changes |
 | ---: | :--- |
-| 1,025 | Sequence-parallel prefill. Smaller text chunks run the same kernels on every rank; before v0.12.0 they ran the small-batch kernels and outputs differed |
+| 129 | Wider tiles for `wq_a` + `wkv`, `wo_a` and shared W1/W3. Same output (`make test-prefill-narrow-gpu`) |
+| 640 | Sequence-parallel prefill (1,025 before v0.13.0; `DS41_SP_MIN_M=1025` brings that back). Smaller text chunks run the same kernels on every rank, with the same output. Chunks with images below 640 rows run the small-batch kernels |
+| 1,025 | Smallest chunk of the full class (`DS41_PREFIX_CLASS_MIN_M`). No kernel changes here for text since v0.12.0 |
 | 2,049 | `cuBLASLt` may run the shared-expert projection (`DS41_PREFILL_CUBLASLT`) |
 | 4,096 | W1/W3 MoE GEMM (P24D/P43A), packed MoE AllGather, FFN norm fused into the router (P43B) |
 | 4,609 | W2 band count; end of the compact queues |
@@ -314,14 +324,14 @@ Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continua
 
 ### What the cache reports and where it stops
 
-- Usage: OpenAI responses report the reused prompt tokens in `usage.prompt_tokens_details.cached_tokens`; Anthropic responses move them from `input_tokens` to `cache_read_input_tokens` (`cache_creation_input_tokens` is 0). `/metrics` counts `ds41_prefix_requests_total{outcome="exact|checkpoint|resume|miss"}`, the reused and prefilled tokens, cancel parks and shared adoptions.
+- Usage: OpenAI responses report the reused prompt tokens in `usage.prompt_tokens_details.cached_tokens`; Anthropic responses move them from `input_tokens` to `cache_read_input_tokens` (`cache_creation_input_tokens` is 0). `/v1/chat/completions` also reports `usage.completion_tokens_details.reasoning_tokens`: the part of `completion_tokens` up to and including `</think>`, the same count as in the [Responses API](#input-and-output). `/v1/completions` does not separate reasoning and leaves the field out. `/metrics` counts `ds41_prefix_requests_total{outcome="exact|checkpoint|resume|miss"}`, the reused and prefilled tokens, cancel parks and shared adoptions.
 - Streams send a keepalive while no token has arrived for `DS41_SSE_KEEPALIVE_SECS` (default 10, `0` = off): an Anthropic `ping` event or an SSE comment line for OpenAI clients. A long cold prefill no longer looks idle to client or proxy timeouts.
 - A cancelled request (Esc, disconnect, timeout) keeps its cached prefix (`DS41_PREFIX_CANCEL_PARK`), and a checkpoint hit no longer takes the parked conversation away from other requests (`DS41_PREFIX_SHARE`).
 - Requests that arrive together with a shared uncached prefix of at least 8,192 tokens prefill it once (`DS41_PREFIX_INFLIGHT_SHARE`): the first one computes it, the others wait and resume from it while it keeps running. The engine logs `prefix_inflight hold` for a waiting request, then `prefix_resume ... live=1 held_ms=...` when it resumes, or `prefix_inflight release` when it has to prefill cold. `/metrics` counts the final outcome, but the usage fields of a request that waited report 0 reused tokens, because they are filled in at admission.
 - Any change at the head of the prompt is a full miss: another reasoning-effort bucket, thinking on/off, or a changed tool list (tools render into the system block). The prompt text decides the model's output, so the server does not rewrite it to improve caching.
 - Images (Native Vision, on by default): text and image requests reuse each other's prefix, up to the first image that differs. See [vision.md](vision.md#prefix-reuse-and-feature-cache).
 - The previous answer is normally prefilled again on the next turn: clients send back trimmed or re-rendered text that does not tokenize to the generated tokens, so the match ends at the previous prompt end.
-- Prefix resume (an edit before the last prompt end) reuses KV only up to the end of the last contiguous run of prefill chunks of at least 1,025 rows starting at position 0 (`resume_end=` in the `prefix_park_hit` log line). Turns smaller than that, and decode, do not extend it: KV computed in another kernel regime is not bit-identical to a cold prefill, and every later row depends on it. A long conversation that grew in small turns therefore replays most of the prompt after such an edit. Checkpoint hits (appending to the conversation) are not affected.
+- Prefix resume (an edit before the last prompt end) reuses KV only up to the end of the last contiguous run of prefill chunks in the class of a full chunk, starting at position 0 (`resume_end=` in the `prefix_park_hit` log line). Those are chunks of at least 1,025 rows and, with `DS41_PREFIX_MICRO_CONT=1` (default), single text prompts' chunks of any size. Small chunks with images, short prompts prefilled in a batch, and decode do not extend it: every later row depends on that KV. With `DS41_PREFIX_MICRO_CONT=0` small text turns do not extend it either, so a long conversation that grew in them replays most of the prompt after such an edit. Checkpoint hits (appending to the conversation) are not affected.
 
 ## Prompt format
 
@@ -338,7 +348,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | Anthropic `input_schema` tools | Written as an OpenAI function: `name`, `description`, `parameters`. Other tool fields are dropped |
 | Anthropic text after a `tool_use` block | All text first, then the calls |
 | Anthropic `redacted_thinking`, `is_error` | Dropped |
-| Anthropic `cache_control` | Not part of the prompt, and not needed: shared prefixes are found by comparing tokens. With `DS41_PROFILE_STEP=1` the `[ds41_prof] Anthropic SSE` line counts the markers (`cache_control=tools:1,system:1,messages:2`) |
+| Anthropic `cache_control` | Not part of the prompt, and not needed: shared prefixes are found by comparing tokens ([why the markers place no checkpoints](design-notes.md#5-evaluated-not-built-checkpoints-at-cache_control-markers)). With `DS41_PROFILE_STEP=1` the `[ds41_prof] Anthropic SSE` line counts the markers (`cache_control=tools:1,system:1,messages:2`) |
 | Several `thinking` blocks in one message | Joined with a blank line |
 | Image in a system or assistant message | HTTP 400 |
 | Image placeholder text typed by a user | Encoded as ordinary text. The official encoder refuses it |
@@ -461,7 +471,7 @@ done
 
 - Require both `attached Engram L1 ` and `attached Engram L14 ` on **each** rank. A single active table can produce a positive Engram summary. Stop on any missing attachment.
 - Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'`. The current engine still logs this v0.6 name, so it does not mean an old build is running.
-- Check for `kv_tokens=20971520`, `slots=64`, `kv_packed_only=1`, `cert_int8=0ulp-on` and the intended speculative depth. Compare all four startup agreement values. The agreement record covers a subset of runtime settings.
+- Check for `kv_tokens=20971520`, `slots=64`, `kv_packed_only=1`, `cert_int8=0ulp-g16` (`0ulp-on` with `DS41_LMHEAD_G16=0`) and the intended speculative depth. Compare all four startup agreement values. The agreement record covers a subset of runtime settings.
 - Check the effective cache size and prefill chunk. Memory pressure can reduce the requested 8192 MiB cache or 16384-token prefill chunk. Record the effective settings and investigate discrepancies before using the results.
 - If startup fails, inspect the rank logs under `~/.cache/ds41-fast-cluster/` and check `MemAvailable`, pack paths, device names, GIDs and peer reachability. The launcher attempts to roll back the failed generation. Use the same config to stop any remaining ranks.
 

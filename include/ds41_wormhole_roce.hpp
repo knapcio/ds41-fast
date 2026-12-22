@@ -88,7 +88,7 @@ inline constexpr int      kWormholeWobCtasPerWave  = kWormholeWaveCols / 16;    
 inline constexpr int      kWormholeWobCtasPerSubQ  = kWormholeSubQuarterCols / 16;       // 20
 
 inline constexpr int      kWormholeLowMMaxM       = 8;                                   // M <= 8 -> 1-Hop AR per wave (<= 40 KiB/wave)
-inline constexpr int      kWormholeHighMMaxM      = 96;                                  // Primary decode High-M target (supports up to slot cap)
+inline constexpr int      kWormholeHighMMaxM      = static_cast<int>(ds41::comm::kRingWormholeHighMMaxM); // Largest decode batch (192)
 
 static_assert(kWormholeHiddenSize == kWormholeNumWaves * kWormholeWaveCols,
               "Hidden size must divide evenly into 4 waves");
@@ -100,6 +100,19 @@ static_assert((kWormholeSubQuarterCols % 16) == 0,
               "320-col sub-quarter must be an exact multiple of wo_b 16-col CTA");
 static_assert((kWormholeSubQuarterCols % 8) == 0,
               "320-col sub-quarter must be an exact multiple of 8 for 128-bit BF16 vector loads");
+
+// High-M bytes per slot at the largest batch: all of TX, then the FP32 ReduceScatter and BF16
+// AllGather halves of each peer RX buffer, and the BF16 quarter this rank keeps in AUX.
+static_assert(kWormholeHighMMaxM == ds41::kMaxVerifyRows,
+              "Wormhole must cover every verify batch");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeHiddenSize * sizeof(float) <= ds41::comm::kRingSlotTxBytes,
+              "High-M TX exceeds the ring slot");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(float) <= ds41::comm::kRingSlotRxBytes / 2u,
+              "High-M ReduceScatter rows exceed their half of the peer RX buffer");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes / 2u,
+              "High-M AllGather rows exceed their half of the peer RX buffer");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) <= ds41::comm::kRingSlotAuxBytes,
+              "High-M BF16 quarter exceeds the AUX buffer");
 
 // ============================================================================
 // Env Gate (`DS41_WORMHOLE_ROCE=1`) & Dual-Regime Mode Selection
@@ -126,6 +139,26 @@ inline bool lpt_wormhole_asym_from_str(const char* v) noexcept {
 inline bool lpt_wormhole_asym_env() noexcept {
     static const bool enabled = lpt_wormhole_asym_from_str(std::getenv("DS41_LPT_WORMHOLE_ASYM"));
     return enabled;
+}
+
+// DS41_C1_RDMA_STRIPE (default 0): the routed-MoE AllReduce at 4..8 rows sends columns 0..3839
+// (FP32 ReduceScatter + BF16 AllGather) while W2 still computes the last 1280, which follow in one
+// FP32 hop. Attention wo_b stays one wave: its wait already prefetches the router weights, and
+// all of its tiles finish together. Needs DS41_C1_MOE_PDL_REDASYNC. Same value on every rank.
+inline constexpr int kC1StripeMinM = 4; // below, one FP32 hop already carries the whole row
+inline constexpr int kC1StripeMaxM = 8;
+inline constexpr bool c1_rdma_stripe_from_str(const char* v) noexcept {
+    return ds41::parse_bool_with_default(v, false);
+}
+inline bool c1_rdma_stripe_env() noexcept {
+    static const bool enabled = c1_rdma_stripe_from_str(std::getenv("DS41_C1_RDMA_STRIPE"));
+    return enabled;
+}
+inline constexpr bool c1_rdma_stripe_rows(int M, bool enabled) noexcept {
+    return enabled && M >= kC1StripeMinM && M <= kC1StripeMaxM;
+}
+inline constexpr uint64_t c1_rdma_stripe_startup_tag(bool enabled) noexcept {
+    return enabled ? 0x5354524950453031ULL : 0ULL; // "STRIPE01"
 }
 
 inline bool wormhole_roce_enabled() noexcept {

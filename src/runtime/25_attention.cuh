@@ -1747,8 +1747,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (h_slot_q[i] != h_slot_q[0]) { all_same_slot_q = false; break; }
                 }
                 const bool is_full_scan_layer = (layer_id <= kCandidateSourceLayer || max_c_len_q <= ds41::longctx::cand::max_keys);
-                const bool grouped_decode = use_longctx && env_longctx_shared_idx() &&
-                    csa2_shared_decode(cfg_.csa2_shared_bigm, forward_is_prefill_ || force_prefill_kernels, M_q);
+                // DS41_CSA2_SHARED_BIGM: forward_tokens packed the row groups of all M rows for this step.
+                const bool grouped_decode =
+                    use_longctx && d_csa2_groups_ != nullptr && !force_prefill_kernels && M_q == M;
                 const bool is_prefill_idx = !grouped_decode && (M_q >= 64 || force_prefill_kernels);
                 bool lctx_dispatched = false;
 
@@ -1836,7 +1837,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                     d_topk_q, d_topk_n_q, d_cand_blk_q, d_cand_cnt_q,
                                     M_q, layer_id, ratio, W);
                             } else {
-                                auto launch_rows = [&](int m0, int cm, int qg_eff, LctxQueryGroups groups = {}) {
+                                auto launch_rows = [&](int m0, int cm, int qg_eff, const LctxQueryGroups* groups = nullptr) {
                                     ds41::longctx::launch_decode_indexer_mxf4_radix(
                                         d_iq_packed_ + m0, d_iw_ + static_cast<size_t>(m0) * kIndexHeads,
                                         d_slot_q + m0, d_pos_q + m0,
@@ -1852,10 +1853,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                         /*qgrp_override=*/qg_eff, /*fork_aware=*/shared_idx, cert_prune, groups);
                                 };
                                 if (grouped_decode) {
-                                    for_each_lctx_grouped_tile(h_slot_q, M_q, lctx_ws_max_m_,
-                                        [&](int first, int count, LctxQueryGroups groups) {
-                                            launch_rows(first, count, groups.width, groups);
-                                        });
+                                    for_each_lctx_group_tile(M_q, lctx_ws_max_m_, [&](int tile, int first, int count) {
+                                        launch_rows(first, count, 0, d_csa2_groups_ + tile);
+                                    });
                                 } else if (small_decode) {
                                     // One fixed grid even for interleaved forks. Page identity and
                                     // causal ends come from replay-time slot_ids and positions.
@@ -1923,7 +1923,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             if (use_longctx && !sp_active && M_q == M && M_q > 0 && M_q <= topk_phys_cap_ && d_topk_phys_ != nullptr) {
                 const bool resolve_pdl =
                     (!forward_is_prefill_) && (!force_prefill_kernels) &&
-                    ds41::decode_fused::decode_pdl_enabled(M);
+                    ds41::decode_fused::attn_pdl_enabled(M);
                 ds41::longctx::launch_resolve_topk_phys_rows(
                     d_topk_q, d_topk_n_q, d_slot_q, kv_pool_.d_page_tables(), d_topk_phys_,
                     M_q, src_idx, kv_pool_.max_pages_per_slot(), stream_,
@@ -2106,11 +2106,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         }
         o_act_fp8_fused = true;
     } else if (use_lctx_flash_decode) {
-        // Strictly decode-only: gate on true decode (!forward_is_prefill_), total batch M <= 16,
-        // and non-prefill/non-SP so small prompts and multi-slice prefill tails stay untouched.
+        // Strictly decode-only: gate on true decode (!forward_is_prefill_), total batch M <= 16
+        // (<= 32 with DS41_DECODE_M32_FAST bit 4), and non-prefill/non-SP so small prompts and
+        // multi-slice prefill tails stay untouched.
         const bool flash_decode_pdl =
             (!forward_is_prefill_) && (!force_prefill_kernels) && (!sp_active) && (M_q == M) &&
-            ds41::decode_fused::decode_pdl_enabled(M);
+            ds41::decode_fused::attn_pdl_enabled(M);
         if (env_batch_invariant_exact() > 0) {
             // Strict 0-ULP batch-invariant M=1..1024: USE_P_HI_LO=false, fixed num_splits=(ratio>0 ? 3 : 1),
             // sliced in <=384-row chunks (ZERO extra VRAM, 0/5120 & 0/32320 diffs across M=1..1024!).
@@ -2429,8 +2430,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 (!p12_woa_ok) && use_p13d_gemm(M_q, M) &&
                 ((kOLoraRank & 127) == 0) && (lw.wo_a.cols == 4096) &&
                 (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.wo_a.scale)) & 1u) == 0u);
-            const bool p12_wob_ok =
-                (!force_prefill_kernels) && (!use_sp_wo_a2a) && (M_q >= 1 && M_q <= 128) &&
+            const bool p12_wob_shape_ok =
+                (!force_prefill_kernels) && (!use_sp_wo_a2a) && (M_q >= 1) &&
                 env_decode_fused() && env_tc_decode_gemv() &&
                 ((kHiddenSize & 15) == 0) &&
                 ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u);
@@ -2468,8 +2469,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 sp_wo_a2a_done = true;
             } else {
                 const bool wh_wob_high_m = (M_q > ds41::comm::kRingWormholeLowMMaxM);
+                // Above 128 rows the P12 wo_b runs only as the Wormhole producer, and only with
+                // BINV=1, where launch_linear_fp8_prequant takes the kernel with the same bits.
+                const bool wob_wide = (M_q > 128);
                 const bool use_wormhole_wob =
-                    p12_wob_ok && (!use_sp_wo_a2a) && (!sp_active) && (!force_prefill_kernels) &&
+                    p12_wob_shape_ok && (!wob_wide || env_batch_invariant_exact() > 0) &&
+                    (!use_sp_wo_a2a) && (!sp_active) && (!force_prefill_kernels) &&
                     (kHiddenSize == ds41::comm::kRingWormholeHiddenSize) &&
                     (W == kWorldSize) &&
                     comm_.wormhole_roce_enabled &&
@@ -2483,6 +2488,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     (static_cast<size_t>(M_q) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems) &&
                     ((!wh_wob_high_m && env_wormhole_low_m()) ||
                      (wh_wob_high_m && !require_fp32 && comm_.wormhole_high_m_rsag_enabled && M_q <= ds41::comm::kRingWormholeHighMMaxM));
+                const bool p12_wob_ok = p12_wob_shape_ok && (!wob_wide || use_wormhole_wob);
                 ds41::wormhole::WormholeEpilogueSink wh_wob_sink{};
                 if (use_wormhole_wob) {
                     if (!comm_.wormhole_begin_op(M_q, wh_wob_high_m, /*use_pdl=*/false, stream_)) {

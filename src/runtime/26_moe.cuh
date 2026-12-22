@@ -356,7 +356,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         use_p13c_decode_moe_pre && (!force_prefill_kernels) && (!sp_active) &&
         ((H & 1023) == 0) && (extend_lpt || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M)) &&
         (d_moe_lpt_state_ != nullptr);
-    const int lpt_wh_w0_cols = ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
+    // DS41_C1_RDMA_STRIPE takes 4..8 rows, together with RedAsync only (init checks that). With a
+    // replicated shared expert just one rank could split W1W3 from W2, so all ranks stay on one wave.
+    // Every term here must be the same on all ranks: it picks the wire protocol.
+    const bool stripe_rows = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
+    const int lpt_wh_w0_cols = (stripe_rows && (!c1_moe_pdl_redasync_ || lw.shared_replicated))
+        ? 0 : ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
     const ds41::decode_moe_lpt::LptDispatch lpt_dispatch{
         M, use_decode_moe_lpt_pre, extend_lpt, lw.shared_replicated, profile_separately};
     const bool use_lpt_wormhole_2w =
@@ -370,7 +375,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         (!skip_allreduce || static_cast<bool>(comm_.wormhole_2wave_finish_fused_mhc_epilogue)) &&
         (d_wormhole_wave_sync_ != nullptr) &&
         (static_cast<size_t>(M) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems);
-    // Pass 15Q: Native 4-wave cut-through Wormhole RoCE for decode MoE W2 (M = 1..96, 0-ULP, CUDA-Graph safe!).
+    // Pass 15Q: Native 4-wave cut-through Wormhole RoCE for decode MoE W2 (M = 1..192, 0-ULP, CUDA-Graph safe!).
     // Pass 17D-B: Yields to Wave-Major LPT-1K + 2-Wave Wormhole when `use_lpt_wormhole_2w` is active!
     const bool wh_w2_high_m = (M > ds41::comm::kRingWormholeLowMMaxM);
     static const bool ttft_lpt_pair = ds41::c1::opt_in(std::getenv("DS41_TTFT_LPT_PAIR"));
@@ -473,7 +478,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     d_act_fp8_, d_act_scale_,
                     lw.shared_w1.weight, lw.shared_w1.scale,
                     lw.shared_w3.weight, lw.shared_w3.scale,
-                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, sh_stream);
+                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, sh_stream,
+                    /*allow_tma=*/true, 0, 0, d_sh_pair_buf_, d_sh_pair_ctr_);
             } else if (M >= 129 && env_prefill_opt_enabled() && ((H & 127) == 0) &&
                        (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
                        ((reinterpret_cast<uintptr_t>(d_act_scale_) & 3u) == 0u) &&

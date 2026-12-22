@@ -7,6 +7,7 @@
 // This replays run_engram_layer's planning for every chunk size and checks every row the gate reads.
 #include "ds41_decode_graph.hpp"
 #include "ds41_engram_dedup.hpp"
+#include "ds41_prefix_resume.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -54,13 +55,14 @@ int main() {
     }
     REQUIRE(foreign_rows(4077, false, tok) > 0); // the chunk seen on four nodes fails without the guard
     int exposed = 0, exposed_from_4096 = 0;
-    for (int M = 1025; M <= 16384; ++M) {
+    const int first = ds41::prefix_resume::kSpMinRows;
+    for (int M = first; M <= 16384; ++M) {
         const bool old_bad = M % 4 == 1 || (M >= 4060 && M <= 4120) ? foreign_rows(M, false, tok) > 0 : false;
         exposed += old_bad;
         exposed_from_4096 += old_bad && M >= 4096;
         REQUIRE(foreign_rows(M, true, tok) == 0);
     }
     REQUIRE(exposed_from_4096 > 0); // not only small continuations: cold final chunks too
-    std::printf("engram SP dedup: every gate row comes from its own rank for M=1025..16384 (%d sampled sizes failed without the guard)\n", exposed);
+    std::printf("engram SP dedup: every gate row comes from its own rank for M=%d..16384 (%d sampled sizes failed without the guard)\n", first, exposed);
     return 0;
 }

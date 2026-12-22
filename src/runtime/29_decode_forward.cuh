@@ -185,17 +185,19 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
 
             const int V_local = hw.rows;
             const int vocab_off = weights_->head_vocab_offset();
-            const bool use_cert_int8 =
-                !keep_full_logits &&
-                (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
-                weights_->has_cert_int8_head() &&
-                hw.dtype == ds41::pack::DTYPE_BF16 &&
-                weights_->cert_int8_head().vocab_local == V_local &&
-                V_local <= cert_head_rows_ &&
-                M <= cert_int8_max_m_;
+            const auto head_path = lm_head_path(M, keep_full_logits);
+            const bool use_g16 = head_path == ds41::lmhead_g16::HeadPath::kG16;
+            const bool use_cert_int8 = head_path == ds41::lmhead_g16::HeadPath::kInt8;
 
-            if (use_cert_int8) {
-                const auto& ch = weights_->cert_int8_head();
+            if (use_g16) {
+                // The ring argmax below runs for the same rows on all ranks, so the threshold exchange may too.
+                const bool exchange = use_ring_argmax && static_cast<bool>(comm_.allgather_decode_bytes);
+                if (!run_lmhead_g16(M, exchange, err_out)) {
+                    (void)rejoin_aux_stream("run_decode_graph_segment g16 head error aux join");
+                    return false;
+                }
+            } else if (use_cert_int8) {
+                const auto& ch = *target_int8_head();
                 const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
                 if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
                         d_x_norm_, ch, d_cert_x_norms_,
@@ -258,7 +260,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
             // Pass 16J Target 2: In-graph TP4 Direct-MR Ring Argmax (eliminates host 2-hop legacy-QP
             // hypercube_allreduce_argmax + 2 pageable D2H copies on every decode step, 0-ULP exact!)
             const bool did_local_argmax =
-                use_cert_int8 ||
+                use_g16 || use_cert_int8 ||
                 (!(use_pb_cert_stage1 && pb_cert_ready_ && hw.dtype == ds41::pack::DTYPE_BF16 &&
                    V_local == pb_cert_head_.layout.V_local && M <= ds41::pb_cert::kMaxSupportedM) &&
                  !(keep_full_logits && skip_target_sample));
@@ -321,6 +323,40 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         return false;
     }
     return check_cuda(cudaGetLastError(), "run_decode_graph_segment", err_out);
+}
+
+bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) {
+    g16rt::Pass p;
+    p.x          = d_x_norm_;
+    p.seeds      = d_sample_seeds_;
+    p.pos        = d_sample_pos_;
+    p.temps      = d_sample_temps_;
+    p.head       = static_cast<const __nv_bfloat16*>(weights_->head_weight().data);
+    p.planes     = weights_->lmhead_g16();
+    p.x_norms    = d_cert_x_norms_;
+    p.best_lb    = d_cert_best_lb_;
+    p.seed_v     = d_cert_seed_v_;
+    p.n_surv     = d_cert_n_surv_;
+    p.sms        = sm_count_;
+    p.scan_warps = lmhead_g16_warps_;
+    p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_);
+    p.wire       = d_g16_thresholds_;
+    p.gathered   = d_g16_thresholds_ + ds41::lmhead_g16::kMaxRows;
+    p.out_s      = d_arg_scores_;
+    p.out_id     = d_arg_ids_;
+    p.stream     = stream_;
+    if (!exchange) return check_cuda(g16rt::launch(p, M, 1, nullptr), "g16 LM head", err_out);
+
+    bool ring_ok = true;
+    const cudaError_t st = g16rt::launch(p, M, 1, [&](const float* own, float* gathered, size_t bytes) {
+        ring_ok = comm_.allgather_decode_bytes(own, gathered, bytes, stream_);
+        return ring_ok;
+    });
+    if (!ring_ok) {
+        if (err_out) *err_out = "TP4 allgather_decode_bytes failed during g16 LM head threshold exchange";
+        return false;
+    }
+    return check_cuda(st, "g16 LM head", err_out);
 }
 
 bool Ds41Tp4Runtime::run_decode_graph_body(
@@ -602,16 +638,19 @@ bool Ds41Tp4Runtime::forward_tokens(
     // One kernel class for BINV=1 prefill, so a short prompt gets the same bits alone and in a batch:
     //   - up to 1,024 rows run the prefill kernels at every row count (`force_prefill_class`), for one
     //     slot or many. Decode-style kernels would switch with the row count of the batch;
-    //   - 1,025 rows and more run the same kernels sharded over the ranks (SP);
+    //   - from 640 rows on (sp_min_rows_from_env) the same kernels run sharded over the ranks (SP);
     //   - up to 2,048 rows, the largest batch of short prompts, KV is written in the sharded chunk's
     //     bytes and no projection reaches cuBLASLt.
     // Every input is in the forward command, so all ranks decide alike. Decode never qualifies: it has
     // no prompt length, no single-row or slice-tail head and at most kDecodeGraphMaxM rows. Vision
-    // chunks and handed-over layer states always belong to one slot and keep their path.
+    // chunks and handed-over layer states always belong to one slot and keep their path, with one
+    // exception: the Engram store decides on SP by the row count alone, so a vision chunk of 640 to
+    // 1,024 rows runs SP too, on the prefill kernels like a larger vision chunk.
     const bool binv_prefill = is_prefill_for_win && env_batch_invariant_exact() > 0;
     const bool binv_batch_sized = binv_prefill && M <= ds41::kPrefillBatchMaxRows;
     const bool class_chunk = binv_batch_sized && !d_init_streams4 && !vis_chunk_active_;
-    const bool force_prefill_class = micro_forced_class || (class_chunk && M <= 1024);
+    const bool vision_sp = binv_prefill && vis_chunk_active_ && sp_prefill_eligible_for_rows(M);
+    const bool force_prefill_class = micro_forced_class || ((class_chunk || vision_sp) && M <= 1024);
     force_prefill_class_active_ = micro_forced_class || class_chunk;
     PrefillCublasLtBlockGuard cublaslt_block_guard(binv_batch_sized);
     log_new_faults();
@@ -691,6 +730,13 @@ bool Ds41Tp4Runtime::forward_tokens(
     const bool use_dec_meta_slab =
         (M <= kDecodeGraphMaxM) && !use_inline_win_prev &&
         (d_dec_meta_slab_ != nullptr) && (h_dec_meta_slab_ != nullptr);
+    // DS41_CSA2_SHARED_BIGM: the indexers of this step take their row groups from the slab.
+    const int csa2_tiles = lctx_group_tiles(M, lctx_ws_max_m_);
+    const bool csa2_grouped =
+        use_dec_meta_slab && csa2_shared_decode(cfg_.csa2_shared_bigm, gin.is_prefill, M) &&
+        env_longctx_opt() && env_longctx_shared_idx() &&
+        (kv_pool_.d_idx_k_packed_pool() != nullptr) && (d_iq_packed_ != nullptr) &&
+        csa2_tiles > 0 && csa2_tiles <= kLctxMaxTiles;
 
     struct DecodeMetaSlabScopeGuard {
         Ds41Tp4Runtime* rt = nullptr;
@@ -706,7 +752,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         uint64_t* s_sample_pos     = nullptr;
         float*    s_sample_temps   = nullptr;
         int32_t*  s_batch_win_prev = nullptr;
-        DecodeMetaSlabScopeGuard(Ds41Tp4Runtime* r, bool enable) noexcept : rt(r), active(enable) {
+        DecodeMetaSlabScopeGuard(Ds41Tp4Runtime* r, bool enable, bool csa2_groups) noexcept
+            : rt(r), active(enable) {
             if (active && rt && rt->d_dec_meta_slab_) {
                 s_slot_ids       = rt->d_slot_ids_;
                 s_positions      = rt->d_positions_;
@@ -731,6 +778,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_sample_pos_     = slab->sample_pos;
                 rt->d_sample_temps_   = slab->sample_temps;
                 rt->d_batch_win_prev_ = slab->batch_win_prev;
+                rt->d_csa2_groups_    = csa2_groups ? slab->csa2_groups : nullptr;
             }
         }
         ~DecodeMetaSlabScopeGuard() noexcept { restore(); }
@@ -747,11 +795,12 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_sample_pos_     = s_sample_pos;
                 rt->d_sample_temps_   = s_sample_temps;
                 rt->d_batch_win_prev_ = s_batch_win_prev;
+                rt->d_csa2_groups_    = nullptr;
                 active = false;
             }
         }
     };
-    DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab};
+    DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab, csa2_grouped};
 
     // Pass 15Q: Ensure decode never inherits a persisting L2 reservation from a prior prefill,
     // pre-arm persisting L2 ONCE before the layer loop for qualifying prefill (never inside per-layer W2!),
@@ -1062,6 +1111,11 @@ bool Ds41Tp4Runtime::forward_tokens(
         } else {
             h_slab->fork_meta.num_forks = 0;
         }
+        if (csa2_grouped &&
+            pack_lctx_query_groups(slot_ids, M, lctx_ws_max_m_, h_slab->csa2_groups, kLctxMaxTiles) != csa2_tiles) {
+            if (err_out) *err_out = "CSA2 row groups do not match the indexer tiles";
+            return false;
+        }
         fill_win_prev_small(h_slab->batch_win_prev);
         const size_t slab_copy_bytes = ds41::p17g::decode_meta_slab_copy_bytes(M, /*include_win_prev=*/true);
         fwd_dma_guard.armed = true;
@@ -1240,6 +1294,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 if (ratio <= 0 || src_idx < 0) continue;
                 for (int m = 0; m < M; ++m) {
                     const int c_need = (positions[m] + 1) / ratio;
+                    kv_pool_.csa2_certs().note_write(slot_ids[m], src_idx, positions[m] / ratio);
                     if (c_need > 0) {
                         if (!kv_pool_.ensure_compressed_capacity(slot_ids[m], src_idx, c_need, stream_)) {
                             if (err_out) *err_out = "Ds41KvPool compressed page pool exhausted";
@@ -1280,7 +1335,6 @@ bool Ds41Tp4Runtime::forward_tokens(
             DecodeGraphKey gkey_base{};
             gkey_base.M                  = M;
             gkey_base.short_ctx          = (max_pos_batch < 32) ? 1u : 0u;
-            gkey_base.all_same_slot      = (M >= 64 && all_same_slot) ? 1u : 0u;
             gkey_base.has_spec_snapshot  = kv_pool_.has_active_fork() ? 2u : (kv_pool_.has_any_spec_snapshot() ? 1u : 0u);
             gkey_base.do_head            = do_head ? 1u : 0u;
             gkey_base.engram_mask        = 0u;
@@ -1308,18 +1362,16 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (use_pb_cert_stage1_graph ? 0x04u : 0x00u) |
                 (use_graph_ring_argmax ? 0x08u : 0x00u) |
                 (static_cast<uint8_t>(ds41::p17g::parse_head_split_env()) << 4) |
-                (lmhead_pdl_enabled_ ? 0x40u : 0x00u));
+                (lmhead_pdl_enabled_ ? 0x40u : 0x00u) |
+                ((do_head && lm_head_path(M, keep_full_logits_graph_ok) == ds41::lmhead_g16::HeadPath::kG16) ? 0x80u : 0x00u));
             gkey_base.longctx_flags = lctx_on ? (env_longctx_shared_idx() ? 1u : 0u) |
                                                 (env_longctx_cert_prune() ? 2u : 0u) : 0u;
-            // Captured tile offsets depend on run boundaries, never on physical slot IDs.
-            if (lctx_on && env_longctx_shared_idx() &&
-                csa2_shared_decode(cfg_.csa2_shared_bigm, gin.is_prefill, M) &&
-                (gkey_base.short_idx_skip & 3u) != 3u) {
-                gkey_base.longctx_flags |= 4u;
-                gkey_base.lctx_runs = lctx_run_mask(slot_ids, M);
-            } else {
-                gkey_base.lctx_runs = lctx_decode_graph_mask(lctx_on, all_same_slot, gkey_base.short_idx_skip);
-            }
+            // Grouped tiles read the row layout from the slab: one graph per M for every split between slots.
+            if (csa2_grouped) gkey_base.longctx_flags |= 4u;
+            const DecodeSlotLayout slot_layout =
+                decode_slot_layout(M, all_same_slot, lctx_on, csa2_grouped, gkey_base.short_idx_skip);
+            gkey_base.all_same_slot      = slot_layout.one_slot;
+            gkey_base.mixed_slots        = slot_layout.mixed_slots;
             gkey_base.generation         = decode_graphs_.generation();
 
             struct PreloadScopeGuard {
@@ -1339,6 +1391,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             // when disabled or capture fails, still execute the exact same prestaged segment
             // `run_decode_graph_segment(...)` eagerly so all 4 ranks stay in lockstep!
             const bool allow_graph_cache = DecodeGraphGate::should_attempt(gin);
+            if (do_head) prepare_lm_head(M, keep_full_logits_graph_ok); // may allocate: not inside a capture
             auto exec_decode_segment = [&](uint8_t segment, uint8_t cur_engram_bits) -> bool {
                 const DecodeGraphKey skey = make_decode_graph_segment_key(gkey_base, segment, cur_engram_bits);
                 cudaGraphExec_t exec = nullptr;
@@ -1747,11 +1800,9 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (!e || e[0] == '\0') return true;
         return std::atoi(e) != 0;
     }();
-    // Under BINV=1, SP starts at 1,025 rows. Smaller chunks run the same prefill kernels on every
-    // rank (force_prefill_class), so one prompt (M=60) and a batch (M=420 or M=1,800) get equal bits.
-    const int sp_min_m = (env_batch_invariant_exact() > 0)
-        ? std::max(1025, env_sp_min_m())
-        : env_sp_min_m();
+    // Under BINV=1, chunks too small for SP run the same prefill kernels on every rank
+    // (force_prefill_class), so one prompt (M=60) and a batch (M=420 or M=1,800) get equal bits.
+    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0);
     const int sp_ced_cont_min_m = ced_cyclic4_env
         ? std::min(env_sp_min_m(), ds41::cyclic4_ced::env_ced_c4_cont_min_m())
         : env_sp_min_m();
@@ -1764,8 +1815,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                static_cast<bool>(comm_.allgather_bytes) &&
                (m_cur >= sp_min_m);
     };
-    // Pass 16H: Once M_initial > 1024 has ALREADY entered SP/Cyclic-4, keep SP active down to
-    // `env_sp_min_m()` (default 640 -> L32..L34 stay in Cyclic-4 SP!) without affecting M<=1024 BINV=1!
+    // Pass 16H: a chunk that already runs Cyclic-4 SP stays in it below the entry threshold, down to
+    // `sp_ced_cont_min_m` rows.
     auto sp_ced_continue_eligible = [&](int m_cur) noexcept -> bool {
         return sp_env_on &&
                comm_.sp_prefill_enabled &&
@@ -2091,6 +2142,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
     last_prefill_diag_.reset();
+    PrefillCublasLtCountScope cublaslt_count_scope(last_prefill_diag_.cublaslt_gemms);
     if (!pp_will_run) {
         last_prefill_diag_.pp_mode  = 0;
         last_prefill_diag_.ma       = M;
@@ -3424,6 +3476,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                 positions[M - 1] + 1 == static_cast<int32_t>(prompt_total_len) && env_l39_prefill_tail_trim(),
             sp_active, !out || out->keep_full_logits || out->h_streams4_bf16_out ||
                 out->h_final_hidden_bf16_out || out->h_local_logits_out);
+        last_prefill_diag_.sp_layers += sp_active ? 1 : 0;
+        last_prefill_diag_.c4_layers += (sp_active && sp_cyclic4) ? 1 : 0;
         if (!forward_single_layer_impl(L, cur_slots, cur_toks, cur_pos, cur_M, d_h4_a_, d_pre_mix_a_,
                                        attn_carry, next_lw, &next_carry, err_out, kv_src_written, sp_active,
                                        cur_M_q, layer_force_prefill, sp_cyclic4, ced_view.cur_off, last_moe_only,
@@ -3638,15 +3692,10 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
         }
 
-        const bool use_cert_int8 =
-            !has_grammar_mask &&
-            (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
-            weights_->has_cert_int8_head() &&
-            hw.dtype == ds41::pack::DTYPE_BF16 &&
-            weights_->cert_int8_head().vocab_local == V_local &&
-            V_local <= cert_head_rows_ &&
-            M_head <= cert_int8_max_m_ &&
-            !(out && (out->h_local_logits_out != nullptr || out->keep_full_logits));
+        const bool needs_all_logits =
+            has_grammar_mask || (out && (out->h_local_logits_out != nullptr || out->keep_full_logits));
+        prepare_lm_head(M_head, needs_all_logits);
+        const auto head_path = lm_head_path(M_head, needs_all_logits);
 
         const bool use_pb_cert_eager =
             !has_grammar_mask &&
@@ -3659,8 +3708,19 @@ bool Ds41Tp4Runtime::forward_tokens(
             (hw.dtype == ds41::pack::DTYPE_BF16) &&
             (V_local == pb_cert_head_.layout.V_local);
 
-        if (use_cert_int8) {
-            const auto& ch = weights_->cert_int8_head();
+        if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
+            // Own threshold only: the ranks meet later, on the host, so there is no collective to join here.
+            if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
+            if (!run_lmhead_g16(M_head, /*exchange=*/false, err_out)) return false;
+            if (op_prof_) {
+                cudaEventRecord(prof_ev1_, stream_);
+                cudaEventSynchronize(prof_ev1_);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, prof_ev0_, prof_ev1_);
+                op_prof_->lm_head_gemm_ms += static_cast<double>(ms);
+            }
+        } else if (head_path == ds41::lmhead_g16::HeadPath::kInt8) {
+            const auto& ch = *target_int8_head();
             const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
             if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
             if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
@@ -4070,7 +4130,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         (cfg_.start_layer == 0) && (cfg_.end_layer == kNumLayers) &&
         (!do_head || last_only_head) &&
         (positions[M_pair - 1] < static_cast<int32_t>(prompt_total_len));
-    const int sp_min_m = (env_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m();
+    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0);
     const bool sp_active =
         sp_env_on && comm_.sp_prefill_enabled && (weights_->world_size() == 4) &&
         static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&

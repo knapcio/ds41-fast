@@ -288,10 +288,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             h_dspark_win_start_[b] =
                 (vc == full_cnt) ? 0 : ((apos - vc + 1) & (kSwaWindow - 1));
         }
-        if (exact_slot_k) {
-            h_dspark_win_count_[b] = ds41::predraft_p27d::pack_dspark_window(
-                h_dspark_win_count_[b], blk, exact_slot_k[b]);
-        }
+        h_dspark_win_count_[b] = ds41::predraft_p27d::pack_dspark_window(
+            h_dspark_win_count_[b], blk, exact_slot_k ? exact_slot_k[b] : 0, dspark_cfg_.k7_protect_mask);
         const size_t base = static_cast<size_t>(b) * blk;
         h_dspark_draft_ids_[base] = input_tokens[b];
         h_dspark_draft_pos_[base] = apos + 1;
@@ -514,11 +512,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const int n_ctas = (V_local >= 4096) ? std::min(64, std::max(1, sm_count_)) : std::max(1, (V_local + 255) / 256);
 
     // Restore once for a raw-only consumer, before any capture. Retire graphs
-    // referring to the old allocation before freeing it.
+    // referring to the old allocation before freeing it. Behind the g16 target head both forms stay,
+    // as they do next to the INT8 table of the pack.
     auto ensure_raw_proposal = [&]() {
         if (int8_head->w_int8) return true;
         if (!check_cuda(ds41::dspark_p17f::restore_raw_head(head_state->packed7,
                         owned_dspark_int8_head_.w_int8, stream_), "restore DSpark INT8", err_out)) return false;
+        if (lmhead_g16_enabled_) return true;
         invalidate_dspark_full_graphs();
         head_state->release_packed7();
         return true;
@@ -1514,7 +1514,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             auto* dev = static_cast<c1_pipe::Device*>(d_dspark_meta_slab_);
             auto* mapped = &d_c1_->ring[pipe->sequence & 1];
             c1_pipe::verify_and_seed<<<1, 1, 0, stream_>>>(
-                pipe->plan, d_lm_arg_local_, blk, noise_tok, dev);
+                pipe->plan, d_lm_arg_local_, blk, noise_tok, dspark_cfg_.k7_protect_mask, dev);
             if (!check_cuda(cudaGetLastError(), "C1 verify and seed", err_out)) return false;
             if (!kv_pool_.queue_c1_rollback(pipe->plan, dev, stream_)) {
                 if (err_out) *err_out = "C1 invalid KV snapshot or rollback launch";

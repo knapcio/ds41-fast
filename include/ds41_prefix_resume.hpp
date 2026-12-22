@@ -71,17 +71,33 @@ inline constexpr int32_t kTrapRows = 2560;
 // Exact minimum replay (no alignment): 5081. Conservative: 5100.
 inline constexpr int32_t kExactMinReplay = kEncoderCone + kCedExactTrapRows;            // 5081
 inline constexpr int32_t kMinReplay = kEncoderCone + kTrapRows;                         // 5100
-// Largest chunk that BINV=1 runs without SP. Since v0.12.0 a text chunk of this size runs the prefill
-// kernels at every row count (29_decode_forward.cuh, force_prefill_class); a vision chunk and a
-// prompt-logprob tail of <= 192 rows still run decode-style kernels. The gates below keep treating
-// all of them as a class of their own: a continuation across this bound is not yet qualified.
+// Largest chunk of the small class. Since v0.12.0 a text chunk of this size runs the prefill kernels at
+// every row count (29_decode_forward.cuh, force_prefill_class), and from kSpMinRows rows on it runs
+// them sharded over the ranks, with the same bits. A vision chunk below kSpMinRows rows and a
+// prompt-logprob tail of <= 192 rows still run decode-style kernels. With DS41_PREFIX_MICRO_CONT (the
+// default) the gates below count the rows of a small text chunk as rows of the full class. With 0 they
+// treat all of them as a class of their own.
 inline constexpr int32_t kBinvSmallMaxM = 1024;
+
+// Smallest chunk that runs sequence-parallel prefill (SP), which splits its rows over the four ranks.
+// The runtime and the Engram store must agree on it: the store gives a rank only its own quarter of an
+// SP chunk, and a runtime that read all rows would find zeros. Both use this function, and the value
+// is part of the startup agreement.
+// DS41_SP_MIN_M: unset or empty -> 640, otherwise at least 256. BINV=1 never goes below 640: every
+// rank then has at least 158 rows, and small-batch kernels end at 128. DS41_SP_MIN_M=1025 brings back
+// the threshold used before v0.13.0.
+inline constexpr int32_t kSpMinRows = 640;
+inline int32_t sp_min_rows_from_env(bool binv) noexcept {
+    const char* e = std::getenv("DS41_SP_MIN_M");
+    const int32_t m = (!e || e[0] == '\0') ? kSpMinRows : std::max(256, std::atoi(e));
+    return binv ? std::max(kSpMinRows, m) : m;
+}
 
 // Prefill kernel-dispatch thresholds by chunk rows M (rank-consistent: from env + cluster
 // capabilities, reported by Ds41Tp4Runtime::prefix_resume_dispatch_thresholds()).
-//   - M <= kBinvSmallMaxM: BINV small-M regime (no SP; see above) -- never mixed with the
+//   - M <= kBinvSmallMaxM: BINV small-M regime (see above) -- never mixed with the
 //     larger chunks.
-//   - M >= sp_min_m: sequence-parallel prefill (DS41_SP_MIN_M; under BINV at least 1025).
+//   - M >= sp_min_m: sequence-parallel prefill (sp_min_rows_from_env).
 //   - M >= pp_min_m: dual-microbatch ping-pong eligible (DS41_PREFILL_PINGPONG_MIN_M, 3584).
 // Level 2 only pairs chunks of the SAME class (see plan_cone / Provenance).
 //   - M >= kernel_min_m: the W1/W3 MoE GEMM, the MoE AllGather layout and the fused FFN norm are
@@ -102,7 +118,7 @@ inline int32_t class_min_override_from_env() noexcept {
     return (v > 0) ? std::max(kDefaultClassMinRows, v) : 0;
 }
 struct DispatchThresholds {
-    int32_t sp_min_m = 1025;
+    int32_t sp_min_m = kSpMinRows;
     int32_t pp_min_m = 3584;
     int32_t kernel_min_m = kKernelClassMinRows;
 };
@@ -173,8 +189,8 @@ struct Provenance {
     bool    strict_frozen = false; // no further extension (state not cold-equivalent)
     // Level 2: [0, relaxed_end) was produced by contiguous single-slot prefill
     // chunks whose dispatch class equals that of a full chunk C (see dispatch_class).
-    // DS41_PREFIX_MICRO_CONT: a micro-continuation that ran with forced prefill kernels counts as
-    // such a chunk (it runs the kernels of the cold chunk that covers it).
+    // DS41_PREFIX_MICRO_CONT: a chunk of <= 1024 rows that ran the prefill kernels counts as such a
+    // chunk. Those are the forced continuations and every other text chunk (see kBinvSmallMaxM).
     int32_t relaxed_end   = 0;
 
     void reset() noexcept { *this = Provenance{}; }
@@ -189,11 +205,12 @@ struct Provenance {
         strict_frozen = true;
     }
 
-    // Called on rank 0 after every successful single-slot prefill forward. `forced_prefill_class`:
-    // the chunk ran with kFwdFlagForcePrefillClass (m <= 1024, prefill kernels on every layer).
+    // Called on rank 0 after every successful single-slot prefill forward. `small_prefill_class`:
+    // DS41_PREFIX_MICRO_CONT is on and the chunk, if it has <= 1024 rows, ran the prefill kernels on
+    // every layer (forced or a text chunk). Larger chunks ignore it.
     void observe_prefill_chunk(int32_t pos0, int32_t m, int32_t prompt_total_len, int32_t chunk_c,
                                const DispatchThresholds& th = DispatchThresholds{},
-                               bool forced_prefill_class = false) noexcept {
+                               bool small_prefill_class = false) noexcept {
         if (pos0 < 0 || m <= 0) return;
         const int64_t end = static_cast<int64_t>(pos0) + m;
         // Level 1.
@@ -207,7 +224,7 @@ struct Provenance {
         // Level 2.
         const bool full_class = (m > kBinvSmallMaxM)
             ? (chunk_c > 0 && dispatch_class(m, th) == dispatch_class(chunk_c, th))
-            : forced_prefill_class;
+            : small_prefill_class;
         if (full_class && pos0 <= relaxed_end && end > relaxed_end) {
             relaxed_end = static_cast<int32_t>(std::min<int64_t>(end, INT32_MAX));
         }
@@ -435,18 +452,30 @@ inline bool share_enabled_from_env() noexcept {
     return std::strcmp(e, "0") != 0;
 }
 
-// DS41_PREFIX_MICRO_CONT (default 0; "1" = on): a checkpoint continuation of <= 1024 rows may run
-// from the prompt-end checkpoint in the kernel class of the cold run (micro_continuation_gate).
+// DS41_PREFIX_MICRO_CONT (default 1; "0" = replay as before): a checkpoint continuation of <= 1024
+// rows may run from the prompt-end checkpoint in the kernel class of the cold run
+// (micro_continuation_gate).
 inline bool micro_cont_enabled_from_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
-    return e && std::strcmp(e, "1") == 0;
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0;
+}
+// True if the variable is set to anything but "0". Only then is a configuration that cannot run it
+// worth a warning.
+inline bool micro_cont_requested_in_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
+    return e && *e && std::strcmp(e, "0") != 0;
 }
 // What the toggle needs: prefix parking, and kernels whose per-row results do not depend on the
-// chunk size (BINV exact math, CED with the exact trim). cuBLASLt GEMMs run only above 1,024 rows on
-// one rank and choose their algorithm by (M, N, K), so a forced chunk cannot repeat them. It would be
-// exact only if cuBLASLt rows equal the rows of the native prefill kernels, which is not shown for it.
-inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact, bool cublaslt) noexcept {
-    return park && binv_exact && ced_exact && !cublaslt;
+// chunk size (BINV exact math, CED with the exact trim).
+//
+// DS41_PREFILL_CUBLASLT may be on. A chunk of up to 2,048 rows never enters cuBLASLt
+// (PrefillCublasLtBlockGuard), so a continuation chunk of <= 1,024 rows runs the native prefill
+// kernels. The cold chunk that covers its rows may have used cuBLASLt (more than 1,024 rows on one
+// rank), so both must round alike. The default 1,025-row class already relies on this for longer
+// continuations. make test-prefix-micro-cont-cublaslt-gpu compares the bytes.
+inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact) noexcept {
+    return park && binv_exact && ced_exact;
 }
 
 // CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass in the engine).
@@ -551,9 +580,9 @@ inline constexpr int64_t prefill_cost_rows(int64_t n) noexcept {
 // 1,024 rows ran the small-M kernel set under BINV=1 (no SP, no forced prefill kernels, M-dependent
 // splits) while a cold prefill computed the same rows inside a larger chunk: different bits (four
 // nodes: 20/24 small continuations diverged from DS41_PREFIX_PARK=0, every continuation > 1,024 rows
-// matched). Text chunks now run the prefill kernels, but short continuations stay behind
-// DS41_PREFIX_MICRO_CONT until they are qualified on four nodes. The gate admits a checkpoint only
-// where the level-2 resume rule holds:
+// matched). Text chunks now run the prefill kernels, and DS41_PREFIX_MICRO_CONT (default 1) admits
+// short continuations and cached rows from short chunks (micro_continuation_gate). For everything
+// else, and with the toggle off, the gate admits a checkpoint only where the level-2 resume rule holds:
 //   - exact full-prompt hit (hit == P): only a prompt-end checkpoint (ckpt 0). A finish-end ckpt 1
 //     holds decode-written rows, which a cold prefill never produces.
 //   - continuation (hit < P):
@@ -628,11 +657,13 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
 //              NOT forced.
 //   hit >  B, F in the full-chunk class (th.kernel_min_m, i.e. DS41_PREFIX_CLASS_MIN_M, default
 //              1,025): FORCED.
-//   hit >  B, F below that class: refused. With the small-M kernels (before the prefill class, and
-//              still for vision chunks) M = F and M < F gave other bits: on one GB10, 616 + 270 rows
-//              gave other L38/L39 rings and logits than 886 rows (17,000 -> 17,270).
-// All rows below hit must be full-class rows. The class follows F, not the rows of the continuation:
-// 16,884 + 270 has F = 770 (refused), 20,480 + 270 has F = 4,366 (forced).
+//   hit >  B, F <= 1024: FORCED. The cold chunk is a text chunk, which runs the same kernels at every
+//              row count since v0.12.0. (Decode-style kernels, before that and still for vision
+//              chunks, are not M-invariant: on one GB10, 616 + 270 rows gave other L38/L39 rings and
+//              logits than 886 rows, 17,000 -> 17,270.)
+//   hit >  B, F between the two (only with DS41_PREFIX_CLASS_MIN_M above 1,025): refused.
+// Every row below hit must come from such chunks (Provenance::relaxed_end). Text prompts only: the
+// caller turns the rule off for prompts with images.
 inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
                                               const Provenance& prov, const DispatchThresholds& th) noexcept {
     CkptGateResult r;
@@ -644,7 +675,8 @@ inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int3
         return r;
     }
     const int32_t b = ((prompt_len - 1) / c) * c;
-    if (hit > b && dispatch_class(prompt_len - b, th) != dispatch_class(chunk, th)) {
+    const int32_t f = prompt_len - b;
+    if (hit > b && f > kBinvSmallMaxM && dispatch_class(f, th) != dispatch_class(chunk, th)) {
         r.verdict = CkptGate::kColdFinalClass;
         return r;
     }
@@ -745,7 +777,8 @@ inline constexpr int32_t kMinInflightGainTokens  = 4096;
 
 // Provenance of a prompt after the chunks it still has to prefill: `first_chunk` rows (0 = a full
 // chunk), then full chunks, exactly as the long-prefill lane cuts them. `first_forced`: the first
-// chunk runs with the prefill kernels (DS41_PREFIX_MICRO_CONT).
+// chunk runs with the prefill kernels (DS41_PREFIX_MICRO_CONT). A last chunk of <= 1024 rows may turn
+// out to count too (observe_prefill_chunk): the prediction is then up to 1,024 rows low, never high.
 inline Provenance predict_prompt_provenance(Provenance pv, int32_t prefill_done, int32_t first_chunk,
                                             int32_t prompt_len, int32_t chunk,
                                             const DispatchThresholds& th = DispatchThresholds{},

@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_pp_profile_stages.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_prefill_w2_l2reuse_plan.hpp"
@@ -736,10 +737,50 @@ void test_28b_unblocked_c1_policies() {
     std::printf("[PASS] test_28b_unblocked_c1_policies\n");
 }
 
+// DS41_PROFILE_PREFILL markers: off by default, one switch under two names, and every stage lands
+// in exactly one of wall / compute / wait / comm so the report's sums cover the layer wall.
+void test_prefill_profile_stages() {
+    using namespace ds41::pp_prof;
+    ::unsetenv("DS41_PP_PROFILE");
+    ::unsetenv("DS41_PROFILE_PREFILL");
+    assert(env_pp_profile_level() == 0);
+    ::setenv("DS41_PROFILE_PREFILL", "1", 1);
+    assert(env_pp_profile_level() == 1);
+    ::setenv("DS41_PP_PROFILE", "3", 1);
+    assert(env_pp_profile_level() == 3);
+    ::setenv("DS41_PROFILE_PREFILL", "0", 1);
+    ::setenv("DS41_PP_PROFILE", "", 1);
+    assert(env_pp_profile_level() == 0);
+    ::unsetenv("DS41_PP_PROFILE");
+    ::unsetenv("DS41_PROFILE_PREFILL");
+    assert(profile_level_from_str("-2") == 0 && profile_level_from_str("junk") == 0);
+
+    std::set<std::string> names;
+    int waits = 0, comms = 0;
+    for (int i = 0; i < kNumStages; ++i) {
+        const Stage s = static_cast<Stage>(i);
+        const std::string name = stage_name(s);
+        assert(name != "unknown" && name != "count" && name.size() <= 16u);
+        assert(names.insert(name).second);
+        assert(is_wait_stage(s) == (name.rfind("WAIT_", 0) == 0));
+        assert(is_comm_stage(s) == (name.rfind("COMM_", 0) == 0));
+        waits += is_wait_stage(s);
+        comms += is_comm_stage(s);
+    }
+    assert(waits == 8 && comms == 4);
+    assert(!is_wait_stage(Stage::kLayerWall) && !is_comm_stage(Stage::kLayerWall));
+    // The report sums [1, kCommKvAg) into the wall, so comm stages have to stay last.
+    for (int i = 0; i < kNumStages; ++i) {
+        assert(is_comm_stage(static_cast<Stage>(i)) == (i >= static_cast<int>(Stage::kCommKvAg)));
+    }
+    std::printf("[PASS] test_prefill_profile_stages\n");
+}
+
 } // namespace
 
 int main() {
     test_env_parsing();
+    test_prefill_profile_stages();
     test_planner_and_odd_tail_fallback();
     test_cluster_vote_p0_3_hardening();
     test_scratch_budget_and_ram_floor();

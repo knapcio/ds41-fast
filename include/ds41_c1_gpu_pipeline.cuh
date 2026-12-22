@@ -2,6 +2,7 @@
 
 #include "ds41_dspark_fast_body.cuh"
 #include "ds41_kv_layout.hpp"
+#include "ds41_predraft_compact.hpp"
 #include "ds41_sampler.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -151,11 +152,12 @@ DS41_C1_HD inline Packet verify(const Plan& p, const Winner* w) {
 
 // The last emitted token is the *input* to the next draft. Its KV is
 // uncomputed. The last committed tap is the row that predicted this token.
-DS41_C1_HD inline void seed(const Plan& p, const Packet& r, int blk, int noise, Slab& s) {
+DS41_C1_HD inline void seed(const Plan& p, const Packet& r, int blk, int noise, Slab& s,
+                            bool protect = false) {
     const int token = r.tokens[r.emitted-1];
     const int valid = p.valid_window + r.emitted;
     s.slot_ids[0] = p.slot;
-    s.win_count[0] = valid < kSwaWindow ? valid : kSwaWindow;
+    s.win_count[0] = predraft_p27d::pack_dspark_window(valid < kSwaWindow ? valid : kSwaWindow, blk, 0, protect);
     s.win_start[0] = (valid >= kSwaWindow || valid == r.kv_len)
         ? 0 : (r.kv_len - valid) & (kSwaWindow - 1);
     s.prev_toks[0] = s.dedup_ids[0] = token;
@@ -368,11 +370,11 @@ inline void arm(State* s, uint32_t cmd, double gcouple) {
 #ifdef __CUDACC__
 template<class Winner>
 __global__ void verify_and_seed(Plan p, const Winner* winners, int blk, int noise,
-                                Device* dev) {
+                                bool protect, Device* dev) {
     static_assert(sizeof(Winner) == 16 && offsetof(Winner, token_id) == 8);
     if (blockIdx.x || threadIdx.x) return;
     const Packet r = verify(p, winners);
-    seed(p, r, blk, noise, dev->slab);
+    seed(p, r, blk, noise, dev->slab, protect);
     dev->packet = r;
     dev->fault = 0;
 }

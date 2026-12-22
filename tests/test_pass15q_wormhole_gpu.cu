@@ -356,10 +356,10 @@ void fill_random_mxfp8(std::vector<uint8_t>& w, std::vector<uint8_t>& s, uint32_
 }
 
 // ============================================================================
-// Test 1: `launch_wo_b_p12` + Unified Wormhole 4-Wave RoCE across M=1,6,8,12,24,48,64
+// Test 1: `launch_wo_b_p12` + Unified Wormhole 4-Wave RoCE across M=1..192
 // ============================================================================
 void test_wob_p12_wormhole_exact(LiveRing4Cluster& cl) {
-    constexpr int kMaxM = 64;
+    constexpr int kMaxM = kWormholeHighMMaxM; // 192
     std::array<uint8_t*, 4> d_mid_fp8{}, d_mid_sc{}, d_w_fp8{}, d_w_sc{};
     std::array<float*, 4>   d_ref_local{}, d_wh_out{};
 
@@ -384,7 +384,8 @@ void test_wob_p12_wormhole_exact(LiveRing4Cluster& cl) {
         CHECK_CUDA(cudaMemcpy(d_w_sc[r], h_ws.data(), h_ws.size(), cudaMemcpyHostToDevice));
     }
 
-    for (int M : {1, 6, 8, 12, 24, 48, 64}) {
+    std::array<std::vector<float>, 4> h_prev;
+    for (int M : {1, 6, 8, 12, 24, 48, 64, 96, 128, 160, 192}) {
         const bool high_m = (M > kRingWormholeLowMMaxM);
         const GpuDirectRingOp op = high_m
             ? GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16
@@ -406,6 +407,14 @@ void test_wob_p12_wormhole_exact(LiveRing4Cluster& cl) {
             h_ref[r].resize(static_cast<size_t>(M) * kH);
             CHECK_CUDA(cudaMemcpy(h_ref[r].data(), d_ref_local[r],
                                   h_ref[r].size() * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+
+        // BINV: the first rows keep their bits at every larger M.
+        for (int r = 0; r < 4; ++r) {
+            const size_t n = std::min(h_prev[r].size(), h_ref[r].size());
+            CHECK(n == 0u || std::memcmp(h_prev[r].data(), h_ref[r].data(), n * sizeof(float)) == 0,
+                  "wo_b rows differ from the previous batch size, rank=%d M=%d", r, M);
+            h_prev[r] = h_ref[r];
         }
 
         // 2. Live 4-rank Wormhole wo_b_p12 -> Direct-MR 4-wave proxy -> GPU wait & unpack
@@ -463,16 +472,16 @@ void test_wob_p12_wormhole_exact(LiveRing4Cluster& cl) {
         cudaFree(d_w_fp8[r]);   cudaFree(d_w_sc[r]);
         cudaFree(d_ref_local[r]); cudaFree(d_wh_out[r]);
     }
-    std::printf("[PASS] Test 1: launch_wo_b_p12 + Unified Wormhole 4-Wave RoCE (M=1,6,8 Low-M + M=12,24,48,64 High-M: 0 BIT DIFFS across all 4 ranks!)\n");
+    std::printf("[PASS] Test 1: launch_wo_b_p12 + Unified Wormhole 4-Wave RoCE (M=1,6,8 Low-M + M=12..192 High-M: 0 BIT DIFFS across all 4 ranks!)\n");
 }
 
 // ============================================================================
 // Test 2: Wave-Ordered `shared_w2` on `aux_stream` + `launch_decode_w2_wormhole_p15o`
-//         + Unified Wormhole 4-Wave RoCE across M=1,6,8,12,24,48,64
+//         + Unified Wormhole 4-Wave RoCE across M=1..192
 // ============================================================================
 struct SyntheticMoeW2Fixture {
-    static constexpr int kNumExp = 64; // 64 experts -> covers all M=1..64 Top-6 routing cleanly
-    static constexpr int kMaxM   = 64;
+    static constexpr int kNumExp = 64; // 64 experts -> covers all M=1..192 Top-6 routing cleanly
+    static constexpr int kMaxM   = kWormholeHighMMaxM; // 192
 
     uint8_t*  d_w2_blob = nullptr;
     uint8_t*  d_s2_blob = nullptr;
@@ -653,7 +662,7 @@ void test_moe_w2_and_shared_wave_exact(LiveRing4Cluster& cl, std::array<Syntheti
     std::array<cudaEvent_t, 4> ev_sh_done{};
     for (int r = 0; r < 4; ++r) CHECK_CUDA(cudaEventCreateWithFlags(&ev_sh_done[r], cudaEventDisableTiming));
 
-    for (int M : {1, 6, 8, 12, 24, 48, 64}) {
+    for (int M : {1, 6, 8, 12, 24, 48, 64, 96, 128, 160, 192}) {
         const bool high_m = (M > kRingWormholeLowMMaxM);
         const GpuDirectRingOp op = high_m
             ? GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16
@@ -757,7 +766,7 @@ void test_moe_w2_and_shared_wave_exact(LiveRing4Cluster& cl, std::array<Syntheti
     }
 
     for (int r = 0; r < 4; ++r) cudaEventDestroy(ev_sh_done[r]);
-    std::printf("[PASS] Test 2: Wave-Ordered shared_w2 (aux_stream) + launch_decode_w2_wormhole_p15o (M=1,6,8,12,24,48,64: 0 BIT DIFFS across all 4 ranks!)\n");
+    std::printf("[PASS] Test 2: Wave-Ordered shared_w2 (aux_stream) + launch_decode_w2_wormhole_p15o (M=1..192: 0 BIT DIFFS across all 4 ranks!)\n");
 }
 
 // ============================================================================

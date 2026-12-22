@@ -695,11 +695,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
         }
         // Provenance also drives the checkpoint exactness gate: track it whenever parking is on.
+        // With DS41_PREFIX_MICRO_CONT (which needs BINV=1) a text chunk of <= 1024 rows counts: it ran
+        // the prefill kernels, forced or not. A vision chunk that small did not.
         if ((engine->prefix_resume_level > 0 || engine->prefix_park_enabled) && !r.vision_no_park && r.slot_id >= 0 &&
             static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
             engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
                 r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
-                prefix_dispatch_thresholds(engine), forced_prefill_class);
+                prefix_dispatch_thresholds(engine),
+                forced_prefill_class ||
+                    (engine->prefix_micro_cont_enabled && !r.has_vision && r.images.empty()));
         }
         // Pre-reserve completion containers before advancing request prefill state and mark
         // irreversible step mutation so any post-commit OOM escalates to terminal fault!
@@ -2072,6 +2076,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             uint8_t  p19c_sam_cross[ds41::runtime::kMaxSpecK]{};
             bool     p19c_qmix_applied = false;
             bool     p19c_5x4_frozen   = false;
+            // Adaptive draft depth: planner survival of every drafted token, kept past the row budget.
+            float    draft_survival[ds41::runtime::kMaxSpecK]{};
+            int32_t  draft_survival_n = 0;
+            int32_t  copy_match_len   = 0;
 
             int32_t draft_token_at(int j, const std::vector<int32_t>& draft_toks, int max_k_n) const noexcept {
                 if (draft_source == ds41::c1::DraftSource::PLD) {
@@ -2176,9 +2184,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         const bool smdp_rls_multi_pre =
             !binv_exact_bv_step &&
             engine->smdp_rls_enabled && use_spec_dspark && !use_spec_eagle3 && (elig_ids.size() >= 2u);
+        int b18_k_cap = 0;
         if (!binv_exact_bv_step && elig_ids.size() >= 2u && !smdp_rls_multi_pre &&
             engine->b18_policy != ds41::GlobalScoredPrefixBudget::kPolicyDisabled) {
-            const int b18_k_cap = ds41::GlobalScoredPrefixBudget::max_proposals_per_slot(
+            b18_k_cap = ds41::GlobalScoredPrefixBudget::max_proposals_per_slot(
                 static_cast<int>(elig_ids.size()), engine->b18_policy);
             max_spec_k_cap = 0;
             for (size_t idx = 0; idx < elig_ids.size(); ++idx) {
@@ -2197,6 +2206,37 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // Above C16 reserve one root per slot before any draft is produced.
         // Include exact verification and policy-disabled runs in this bound.
         int verify_limit = std::min(engine->decode_max_m, engine->max_prefill_chunk);
+
+        // Draft depth from recent acceptance (ds41_dspark_adapt_blk.hpp). Only on steps planned by the
+        // profiled budget: shared-Gumbel or greedy verify, never exact Block/Token verify under BINV=1.
+        // An explicit DS41_SPEC_K, DS41_B18_MAX_K_C* or DS41_B18_BUDGET_C* below 5 stays in force.
+        // Without the confidence gate nothing prunes the drafted rows, so the depth stays fixed.
+        const char* cg_env_pre = std::getenv("DS41_CONF_GATE");
+        const int cg_mode_pre = (!cg_env_pre || !*cg_env_pre) ? 1 : std::atoi(cg_env_pre);
+        const bool conf_gate_on_step = (cg_mode_pre >= 2) || (cg_mode_pre == 1 && !use_spec_eagle3);
+        namespace adapt = ds41::adapt_blk;
+        static_assert(adapt::kLongBlk <= ds41::runtime::kMaxSpecK && adapt::kMaxCopy <= ds41::runtime::kMaxSpecK);
+        const auto& adapt_cfg = engine->conc_unify_cfg;
+        const bool adapt_step =
+            (adapt_cfg.dspark_c8_adapt_blk || adapt_cfg.dspark_c2_adapt_k7) &&
+            profiled_budget_step && conf_gate_on_step && engine->adaptive_k_enabled &&
+            !binv_exact_bv_step && !copy_only_step && !engine->tp4_runtime.has_causal_refiner();
+        // Each switch acts only in its own range. `adapt_step` alone just keeps the scores current.
+        const bool adapt_wide_step =
+            adapt_step && adapt_cfg.dspark_c8_adapt_blk && active_decode >= adapt::kWideMinBatch;
+        const bool adapt_narrow_step =
+            adapt_step && adapt_cfg.dspark_c2_adapt_k7 && active_decode < adapt::kWideMinBatch;
+        const bool adapt_depth_step = adapt_wide_step || adapt_narrow_step;
+        int step_c16_blk = engine->dspark_c16_blk;
+        if (adapt_depth_step) {
+            const adapt::StepLimits limits{
+                active_decode, std::min(base_spec_k_cap, b18_k_cap), engine->draft_max_k, engine->dspark_c16_blk,
+                verify_limit, std::min(engine->max_prefill_chunk, engine->tp4_runtime.logits_buf_rows())};
+            step_c16_blk = adapt::plan_depths(limits, [&](int i) {
+                return engine->reqs.at(elig_ids[static_cast<size_t>(i)]).run_score.value;
+            }, slot_k_caps.data());
+            max_spec_k_cap = *std::max_element(slot_k_caps.begin(), slot_k_caps.end());
+        }
         if (active_decode > 16) {
             verify_limit = std::min(verify_limit, std::min(RowBudget::kVerifyRows,
                 std::max(active_decode, engine->adaptive_max_rows)));
@@ -2223,9 +2263,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
 
         // Pass 11D/12G/15B/15L/15P/19A: Per-slot pre-draft Adaptive-K planning
-        const char* cg_env_pre = std::getenv("DS41_CONF_GATE");
-        const int cg_mode_pre = (!cg_env_pre || !*cg_env_pre) ? 1 : std::atoi(cg_env_pre);
-        const bool conf_gate_on_step = (cg_mode_pre >= 2) || (cg_mode_pre == 1 && !use_spec_eagle3);
         const bool conf_gate_c1_step = ds41::GlobalScoredPrefixBudget::parse_env_conf_gate_c1();
         const bool pb_b18_handles_multi =
             smdp_rls_multi_pre ||
@@ -2302,7 +2339,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->dspark_slot_compact_enabled && use_spec_dspark && !use_spec_eagle3,
             predraft_straggler_active,
             binv_exact_bv_step,
-            (use_spec_dspark && !use_spec_eagle3) ? engine->dspark_c16_blk : 0,
+            (use_spec_dspark && !use_spec_eagle3) ? step_c16_blk : 0,
             engine->predraft_straggler_params,
             dsc.predraft_plan);
         if (dp_pre && dsc.predraft_plan.compacted_slots > 0) {
@@ -2326,6 +2363,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
         int total_verify_rows = 0;
         int max_k_neural = 0;
+        int rows_reserved = 0; // roots and depth caps of the slots not visited yet
+        if (adapt_wide_step) {
+            for (int32_t k : dsc.predraft_plan.effective_k_cap) rows_reserved += k + 1;
+        }
         bool any_block_verify_draft = false;
         bool any_grammar_verify = false;
 
@@ -2342,6 +2383,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const int root_rows = static_cast<int>(elig_ids.size() - idx);
             const int draft_room = verify_limit - total_verify_rows - root_rows;
             if (draft_room < 0) return DS41_ERR_INTERNAL;
+            if (adapt_wide_step) rows_reserved -= k_slot + 1;
             k_slot = std::min(k_slot, draft_room);
 
             SpecDecodeSlot sds{};
@@ -2433,7 +2475,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int wide_query_cap = (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
                     ? std::min(std::min(max_k_pos, max_k_gen),
                                std::min(ds41::runtime::kMaxSpecK, draft_room))
-                    : k_slot;
+                    : (adapt_wide_step
+                        ? std::min(std::min(max_k_pos, max_k_gen),
+                                   adapt::copy_cap(k_slot, verify_limit, total_verify_rows, rows_reserved))
+                        : k_slot);
                 if (r.pld_index) {
                     // Compatibility path when DS41_C1_PLD=1 is active on C>=2: zero-alloc lookup from pld_index.
                     const auto pld_res = r.pld_index->propose(std::max(k_slot, wide_query_cap));
@@ -2448,6 +2493,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             sds.k_slot           = take;
                             sds.pld_result       = pld_res;
                             sds.pld_result.count = static_cast<uint8_t>(take);
+                            sds.copy_match_len   = static_cast<int32_t>(pld_res.match_len);
                             if (allow_stoch_sam_slot) {
                                 sds.use_block_verify = true;
                                 const auto snap_f = r.spec_state.freeze_for_draft(
@@ -2639,6 +2685,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
 
             total_verify_rows += (sds.k_slot + 1);
+            if (adapt_wide_step) max_spec_k_cap = std::max(max_spec_k_cap, static_cast<int>(sds.k_slot));
             dec_slots.push_back(std::move(sds));
         }
 
@@ -2880,7 +2927,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     // bidirectional attention context, even on a graph replay.
                     int32_t slot_depth[ds41::runtime::kMaxDecodeBatch]{};
                     const int32_t* exact_slot_k = nullptr;
-                    if (binv_exact_bv_step && B_sp > 1 && max_k_neural > ds41::kDsparkBlockSize) {
+                    if ((binv_exact_bv_step || adapt_depth_step) && B_sp > 1 && max_k_neural > ds41::kDsparkBlockSize) {
                         for (const auto& s : dec_slots) {
                             if (s.neural_idx >= 0) slot_depth[s.neural_idx] = s.k_slot;
                         }
@@ -3829,7 +3876,73 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     draft_confs[base_off] >= 0.0f) {
                     const int k_orig = dec_slots[0].k_slot;
                     int k_star = 0;
-                    if (c1_adapt_depth_step) {
+                    // DS41_C1_OPT_TREE: choose the depth and its siblings together (ds41_c1_opt_tree.hpp).
+                    ds41::c1::OptTreePlan opt_tree{};
+                    if (engine->c1_opt_tree_cfg.enabled && engine->c1_tree_cost_v2.enabled &&
+                        engine->c1_tree_cost_v2.closed_loop && use_gumbel_top8_step && fork_top2_ready &&
+                        !dec_slots[0].use_block_verify && k_orig <= ds41::c1::OptTreePlan::kMaxK) {
+                        const auto& r0_o = engine->reqs.at(dec_slots[0].req_id);
+                        const auto& cost = engine->c1_tree_cost_v2;
+                        const double* pt = (cost.plant_id && !binv_exact) ? engine->c1_tree_plant_id.t_ms : nullptr;
+                        const auto& st_cost = r0_o.spec_state.static_cost;
+                        const int64_t f0 = st_cost.floor_us(0);
+                        const int64_t fp = st_cost.floor_us(dec_slots[0].base_pos);
+                        tree_v2_kv_delta_us = (fp > f0) ? (fp - f0) : 0;
+                        const double kv_ms = static_cast<double>(tree_v2_kv_delta_us) * 0.001;
+                        bool same_draft = true;
+                        bool sibling_ok[ds41::c1::OptTreePlan::kMaxK]{};
+                        for (int j = 0; j < k_orig; ++j) {
+                            const int32_t prim = draft_toks[base_off + static_cast<size_t>(j)];
+                            same_draft = same_draft && fork_prim_toks[j] == prim;
+                            sibling_ok[j] = fork_sib_toks[j] >= 0 && fork_sib_toks[j] != prim &&
+                                dec_slots[0].sam_specs[j].kind == ds41::stoch_sam::SamProposalKind::PureNeural;
+                        }
+                        const int f_max = can_try_spec_fork
+                            ? std::min<int>(engine->c1_tree_max_forks, num_free_fork_slots) : 0;
+                        if (same_draft) {
+                            // Same call as the fallback below: a confident long chain keeps the shipped plan.
+                            const int shipped_k = c1_adapt_depth_step
+                                ? ds41::c1::select_verify_k_linear(
+                                      k_orig, draft_confs.data() + base_off, cost, c1_kv_delta_ms, pt,
+                                      r0_o.c1_adapt_state.m9_tested, engine->c1_adapt_cfg.adapt_max_k)
+                                : ds41::routing::plan_greedy_adapt_k_v2(
+                                      k_orig, draft_confs.data() + base_off, cost, kv_ms, pt);
+                            opt_tree = ds41::c1::plan_opt_tree(
+                                k_orig, draft_confs.data() + base_off, fork_p1, fork_p2, sibling_ok,
+                                f_max, verify_limit, r0_o.spec_state.tree_v2_state.current_hurdle_tps(cost),
+                                cost, kv_ms, pt, ds41::c1::kOptTreeWeights, shipped_k);
+                        }
+                        // K=8 (M=9) stays a separate linear candidate, as for T > 0.
+                        double k8_emit = 0.0, k8_ms = 0.0;
+                        if (opt_tree.valid && c1_adapt_depth_step && engine->c1_adapt_cfg.adapt_max_k >= 8 &&
+                            k_orig >= 8 && verify_limit >= 9 && engine->max_prefill_chunk >= 9 &&
+                            ds41::c1::should_choose_linear_k8(
+                                opt_tree.q, k_orig, opt_tree.expected_emit, opt_tree.expected_ms, cost, kv_ms, pt,
+                                r0_o.c1_adapt_state.m9_tested, &k8_emit, &k8_ms)) {
+                            opt_tree.k = 8;
+                            opt_tree.num_forks = 0;
+                            opt_tree.expected_emit = k8_emit;
+                            opt_tree.expected_ms = k8_ms;
+                            dec_slots[0].c1_k8_linear_selected = true;
+                        }
+                    }
+                    if (opt_tree.valid) {
+                        k_star = opt_tree.k;
+                        for (int f = 0; f < opt_tree.num_forks; ++f) {
+                            const int32_t d = opt_tree.fork_depth[f];
+                            planned_forks[planned_num_forks++] = {d, fork_sib_toks[d], 1};
+                        }
+                        c1_dink_planned = true; // the fork step takes planned_forks, not the fixed gate
+                        // Siblings were priced at this depth: later SAM rows must not take their place.
+                        if (planned_num_forks > 0) b2_k_limit = std::min(b2_k_limit, k_star);
+                        tree_v2_step_planned      = true;
+                        tree_v2_step_sampled      = false;
+                        tree_v2_planned_k         = k_star;
+                        tree_v2_planned_f         = planned_num_forks;
+                        tree_v2_planned_fork_rows = planned_num_forks;
+                        tree_v2_pred_emit         = opt_tree.expected_emit;
+                        tree_v2_planned_ms        = opt_tree.expected_ms;
+                    } else if (c1_adapt_depth_step) {
                         const auto& r0_g = engine->reqs.at(dec_slots[0].req_id);
                         const double* pt = (engine->c1_tree_cost_v2.enabled && engine->c1_tree_cost_v2.plant_id && !binv_exact)
                             ? engine->c1_tree_plant_id.t_ms : nullptr;
@@ -3894,7 +4007,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 cg_surv_probs.reserve(dec_slots.size());
                 cg_remaining_tokens.reserve(dec_slots.size());
                 cg_max_tokens.reserve(dec_slots.size());
-                for (const auto& sds : dec_slots) {
+                for (auto& sds : dec_slots) {
                     const auto& req_ref = engine->reqs.at(sds.req_id);
                     cg_estimators.push_back(req_ref.ew_estimator);
                     cg_remaining_tokens.push_back(
@@ -3963,9 +4076,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         surv.resize(static_cast<size_t>(sds.k_slot));
                         float cum = 1.0f;
                         for (int j = 0; j < sds.k_slot; ++j) {
-                            cum *= 0.99f;
+                            // Longer copies are priced by how often this request's copies hold.
+                            cum = adapt_wide_step
+                                ? std::min(cum, adapt::copy_survival(
+                                      j + 1, sds.copy_match_len, req_ref.wide_copy_policy.km_survival(j + 1),
+                                      req_ref.wide_copy_policy.history_size()))
+                                : cum * 0.99f;
                             surv[static_cast<size_t>(j)] = cum;
                         }
+                    }
+                    if (adapt_step && profiled_budget_multi && sds.neural_idx >= 0) {
+                        sds.draft_survival_n = static_cast<int32_t>(
+                            std::min(surv.size(), static_cast<size_t>(ds41::runtime::kMaxSpecK)));
+                        std::copy_n(surv.data(), sds.draft_survival_n, sds.draft_survival);
                     }
                     cg_surv_probs.push_back(std::move(surv));
                 }
@@ -3985,10 +4108,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const int neural_b = static_cast<int>(neural_slot_ids.size());
                     if (drafting > 0) {
                         const int actual_blk = (neural_b > 0) ? engine->tp4_runtime.last_dspark_body_blk() : 0;
-                        const float neural_scale =
-                            (actual_blk > 0 && actual_blk < ds41::predraft_p27d::kStandardDsparkBlk)
-                                ? (static_cast<float>(actual_blk) / static_cast<float>(ds41::predraft_p27d::kStandardDsparkBlk))
-                                : 1.0f;
+                        const float neural_scale = adapt::draft_cost_scale(actual_blk, adapt_depth_step);
                         const float neural_frac =
                             static_cast<float>(std::min(neural_b, drafting)) / static_cast<float>(drafting);
                         eff_cost.overhead_per_draft_ms *= (neural_frac * neural_scale);
@@ -5574,6 +5694,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         : accepted_drafts;
                 } else {
                     r.last_accepted_drafts = 0;
+                }
+                if (sds.draft_survival_n > 0 && emitted > 0 && !quarantined) {
+                    // Also when the budget verified none of the drafts: their survival still informs the depth.
+                    r.run_score.observe(sds.draft_survival, sds.draft_survival_n, sds.k_neural,
+                                        std::min<int>(accepted_primary, sds.k_neural));
                 }
 
                 // Pass 27A: Strictly post-verify per-committed-token 384-bit MoE-TETRIS affinity update

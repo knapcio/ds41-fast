@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace ds41::profiled_budget {
@@ -48,9 +49,10 @@ inline constexpr bool feasible_rows_ext(int m, int max_rows = kMaxRows) noexcept
 }
 
 // Verify-forward milliseconds at fixed row counts, per concurrency. Linear in between.
-// GB10 TP4 medians at C=2,8,16; the last concurrency anchor holds above C=16. The C=4 row is the
-// v0.11.1 fit to traced steps (M <= 24, extrapolated above): C=4 was not part of the later sweep.
-// Beyond M=64 the last row slope is an estimate.
+// GB10 TP4 medians; the last concurrency anchor holds above C=16. The C=4 and C=8 rows were measured
+// again on four nodes for v0.13.0, C=2 and C=16 are from the earlier sweep. The new C=8 row lies above
+// the C=16 row, so between 8 and 16 streams the price of a batch falls with C.
+// Rows above the last knot cost `tail_ms_per_row` each at every concurrency.
 inline constexpr int kNumKnots   = 9;
 inline constexpr int kNumAnchors = 4;
 inline constexpr std::array<int, kNumKnots>   kKnotRows   = {1, 8, 9, 16, 17, 24, 32, 48, 64};
@@ -59,8 +61,8 @@ inline constexpr std::array<int, kNumAnchors> kAnchorConc = {2, 4, 8, 16};
 struct CostTable {
     std::array<std::array<float, kNumKnots>, kNumAnchors> ms = {{
         {19.4f, 36.7f, 40.1f, 53.8f, 58.2f, 70.4f, 84.3f, 102.9f, 120.3f}, // C=2
-        {27.4f, 43.0f, 47.5f, 63.0f, 67.4f, 79.6f, 93.5f, 112.1f, 129.5f}, // C=4
-        {24.9f, 40.5f, 43.4f, 56.6f, 60.9f, 70.0f, 79.7f, 96.6f, 114.0f}, // C=8
+        {21.2f, 40.0f, 44.7f, 60.8f, 65.5f, 78.5f, 88.2f, 105.1f, 122.5f}, // C=4
+        {28.6f, 44.2f, 48.7f, 65.0f, 69.3f, 83.7f, 98.0f, 114.9f, 132.3f}, // C=8
         {21.9f, 37.5f, 41.9f, 57.5f, 61.9f, 72.3f, 82.9f, 99.9f, 119.6f}, // C=16
     }};
     // Cost outside the verify forward (draft pass and host work), with `drafting` proposing requests.
@@ -73,6 +75,11 @@ struct CostTable {
     // Additional per-slot concurrency cost above the C=16 anchor (disabled pending per-concurrency sweeps).
     float extra_conc_ms_per_slot = 0.0f;
 
+    // Marginal cost of one verify row above M=64. Four nodes measured 0.91 ms before the M=192 fast
+    // paths (fused epilogue, mHC behind the AllReduce, 4-wave Wormhole); 0.80 allows for them and is
+    // to be measured again. The M=48..64 slope (1.23 ms at C=16) does not carry over.
+    float tail_ms_per_row = 0.8f;
+
     float forward_ms(int rows, int conc) const noexcept {
         const int m_clamped = std::max(1, std::min(rows, kKnotRows.back()));
         size_t k = 1;
@@ -80,13 +87,7 @@ struct CostTable {
         const float tm = static_cast<float>(m_clamped - kKnotRows[k - 1]) /
                          static_cast<float>(kKnotRows[k] - kKnotRows[k - 1]);
         const auto at = [&](size_t a) noexcept {
-            float v = ms[a][k - 1] + tm * (ms[a][k] - ms[a][k - 1]);
-            if (rows > kKnotRows.back()) {
-                const float tail_slope = (ms[a][kNumKnots - 1] - ms[a][kNumKnots - 2]) /
-                                         static_cast<float>(kKnotRows[kNumKnots - 1] - kKnotRows[kNumKnots - 2]);
-                v += tail_slope * static_cast<float>(std::min(rows, kExtMaxRows) - kKnotRows.back());
-            }
-            return v;
+            return ms[a][k - 1] + tm * (ms[a][k] - ms[a][k - 1]);
         };
         const int c_clamped = std::max(kAnchorConc.front(), std::min(conc, kAnchorConc.back()));
         size_t a = 1;
@@ -94,6 +95,9 @@ struct CostTable {
         const float tc = static_cast<float>(c_clamped - kAnchorConc[a - 1]) /
                          static_cast<float>(kAnchorConc[a] - kAnchorConc[a - 1]);
         float res = at(a - 1) + tc * (at(a) - at(a - 1));
+        if (rows > kKnotRows.back()) {
+            res += tail_ms_per_row * static_cast<float>(std::min(rows, kExtMaxRows) - kKnotRows.back());
+        }
         if (conc > kAnchorConc.back()) {
             const int extra_c = std::min(conc, kExtMaxBatch) - kAnchorConc.back();
             res += extra_conc_ms_per_slot * static_cast<float>(extra_c);
@@ -107,13 +111,24 @@ struct CostTable {
                ctx_ms_per_1k * ctx / 1000.0f;
     }
 
-    // "C:ms,ms,...;C:..." with one value per entry of kKnotRows. Replaces the listed anchors.
+    // "C:ms,ms,...;C:...;tail:ms" with one value per entry of kKnotRows. Replaces the listed anchors
+    // and, with "tail", the price of a row above M=64. A string without "tail" keeps the built-in one.
     // All or nothing: any malformed, unknown, non-positive or decreasing entry rejects the string.
     bool parse(const char* s) noexcept {
         if (!s || !*s) return false;
         CostTable next = *this;
         while (*s) {
             char* end = nullptr;
+            constexpr char kTail[] = "tail:";
+            constexpr size_t kTailLen = sizeof(kTail) - 1;
+            if (std::strncmp(s, kTail, kTailLen) == 0) {
+                s += kTailLen;
+                const float v = std::strtof(s, &end);
+                if (end == s || !std::isfinite(v) || v <= 0.0f || (*end != ';' && *end != '\0')) return false;
+                next.tail_ms_per_row = v;
+                s = (*end == '\0') ? end : end + 1;
+                continue;
+            }
             const long c = std::strtol(s, &end, 10);
             const auto it = std::find(kAnchorConc.begin(), kAnchorConc.end(), static_cast<int>(c));
             if (end == s || *end != ':' || it == kAnchorConc.end()) return false;
@@ -139,11 +154,12 @@ struct CostTable {
                overhead_per_draft_ms == o.overhead_per_draft_ms &&
                ctx_ms_per_1k == o.ctx_ms_per_1k &&
                ctx_max_tokens == o.ctx_max_tokens &&
-               extra_conc_ms_per_slot == o.extra_conc_ms_per_slot;
+               extra_conc_ms_per_slot == o.extra_conc_ms_per_slot &&
+               tail_ms_per_row == o.tail_ms_per_row;
     }
 
     uint64_t digest() const noexcept {
-        uint64_t h = 0x504254424C303031ULL; // "PBTBL001"
+        uint64_t h = 0x504254424C303032ULL; // "PBTBL002"
         auto mix_f = [&](float f) noexcept {
             uint32_t bits = 0u;
             std::memcpy(&bits, &f, sizeof(bits));
@@ -160,7 +176,8 @@ struct CostTable {
         mix_f(ctx_ms_per_1k);
         mix_f(ctx_max_tokens);
         mix_f(extra_conc_ms_per_slot);
-        return h ? h : 0x504254424C303031ULL;
+        mix_f(tail_ms_per_row);
+        return h ? h : 0x504254424C303032ULL;
     }
 };
 

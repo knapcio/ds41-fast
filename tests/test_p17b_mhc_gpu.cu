@@ -55,7 +55,7 @@ __global__ void sim_ring_wait_until_kernel(const uint64_t* __restrict__ t_start_
 }
 
 template <bool OnTheFlyF32>
-void launch_split40_for_m(
+void launch_split40_chunk(
     const __nv_bfloat16* d_h4, const void* w_ptr, float* d_split40,
     int M, int H, uint32_t* d_ctr, const float* d_rsqrt,
     const float* d_scale, const float* d_base,
@@ -81,6 +81,25 @@ void launch_split40_for_m(
         rt_mhc_project_hilo_tc_split40_kernel<8, OnTheFlyF32><<<dim3(3, 1, 40), 256, 0, stream>>>(
             d_h4, w_ptr, d_split40, M, H, d_ctr, d_rsqrt,
             d_scale, ds41::pack::DTYPE_F32, d_base, ds41::pack::DTYPE_F32, d_pre, d_post, d_comb);
+    }
+}
+
+// Same chunk walk as launch_mhc_proj_smallm_split: every chunk reuses d_split40 and d_ctr,
+// so d_split40 holds only the last chunk afterwards.
+constexpr int kChunkRows = ds41::mhc_behind_ar::kMhcSplitScratchMaxM;
+
+template <bool OnTheFlyF32>
+void launch_split40_for_m(
+    const __nv_bfloat16* d_h4, const void* w_ptr, float* d_split40,
+    int M, int H, uint32_t* d_ctr, const float* d_rsqrt,
+    const float* d_scale, const float* d_base,
+    float* d_pre, float* d_post, float* d_comb, cudaStream_t stream
+) {
+    for (int m0 = 0; m0 < M; m0 += kChunkRows) {
+        launch_split40_chunk<OnTheFlyF32>(
+            d_h4 + static_cast<size_t>(m0) * kHcMult * H, w_ptr, d_split40,
+            std::min(kChunkRows, M - m0), H, d_ctr, d_rsqrt + m0, d_scale, d_base,
+            d_pre + m0 * 4, d_post + m0 * 4, d_comb + m0 * 16, stream);
     }
 }
 
@@ -110,7 +129,7 @@ int main() {
 
     constexpr int H  = kHiddenSize; // 5120
     constexpr int H4 = kHcMult * H; // 20480
-    constexpr int kMaxM = 128;
+    constexpr int kMaxM = ds41::mhc_behind_ar::kMhcBehindArMaxM; // 192
     constexpr int kSublayers = 80;  // 40 layers x (attn + ffn)
 
     cudaStream_t stream = nullptr;
@@ -120,7 +139,7 @@ int main() {
     std::normal_distribution<float> w_dist(0.0f, 0.04f);
     std::normal_distribution<float> x_dist(0.0f, 0.8f);
 
-    // Prepare host inputs for M_max = 128
+    // Prepare host inputs for the largest deferred batch
     std::vector<__nv_bfloat16> h_h4(static_cast<size_t>(kMaxM) * H4);
     for (size_t i = 0; i < h_h4.size(); ++i) h_h4[i] = __float2bfloat16(x_dist(rng));
 
@@ -184,16 +203,18 @@ int main() {
     CHECK_CUDA(cudaStreamSynchronize(stream));
 
     // =========================================================================
-    // 1. 0-ULP Exact Bit Parity & Batch-Invariance across M in {1,4,6,8,16,32,64,96,128}
+    // 1. 0-ULP Exact Bit Parity & Batch-Invariance across M in {1,4,6,8,16,32,64,96,128,129,160,192}
     // =========================================================================
     std::printf("\n[1] 0-ULP Bit-Exact Parity + BINV=1 + CUDA-Graph Determinism:\n");
-    const int ms[] = {1, 4, 6, 8, 16, 32, 64, 96, 128};
+    const int ms[] = {1, 4, 6, 8, 16, 32, 64, 96, 128, 129, 160, 192};
     std::vector<float> m1_row0_pre, m1_row0_post, m1_row0_comb;
     size_t total_bit_diffs = 0;
 
     for (int M : ms) {
-        CHECK_CUDA(cudaMemsetAsync(d_split_ref, 0xA5, static_cast<size_t>(M) * 24 * 40 * sizeof(float), stream));
-        CHECK_CUDA(cudaMemsetAsync(d_split_otf, 0x5A, static_cast<size_t>(M) * 24 * 40 * sizeof(float), stream));
+        // Rows of the last chunk, the only ones left in the split scratch.
+        const int split_rows = (M - 1) % kChunkRows + 1;
+        CHECK_CUDA(cudaMemsetAsync(d_split_ref, 0xA5, ds41::mhc_behind_ar::kMhcSplitScratchAllocBytes, stream));
+        CHECK_CUDA(cudaMemsetAsync(d_split_otf, 0x5A, ds41::mhc_behind_ar::kMhcSplitScratchAllocBytes, stream));
 
         launch_split40_for_m<false>(d_h4, d_hilo0, d_split_ref, M, H, d_ctr, d_rsqrt,
                                     d_scale, d_base, d_pre_ref, d_post_ref, d_comb_ref, stream);
@@ -204,7 +225,7 @@ int main() {
         uint32_t h_ctr = 999u;
         CHECK_CUDA(cudaMemcpy(&h_ctr, d_ctr, sizeof(uint32_t), cudaMemcpyDeviceToHost));
 
-        std::vector<float> sp_ref(static_cast<size_t>(M) * 24 * 40), sp_otf(static_cast<size_t>(M) * 24 * 40);
+        std::vector<float> sp_ref(static_cast<size_t>(split_rows) * 24 * 40), sp_otf(static_cast<size_t>(split_rows) * 24 * 40);
         std::vector<float> pre_ref(M * 4), pre_otf(M * 4);
         std::vector<float> post_ref(M * 4), post_otf(M * 4);
         std::vector<float> comb_ref(M * 16), comb_otf(M * 16);
@@ -236,10 +257,25 @@ int main() {
                 if (std::memcmp(&m1_row0_comb[i], &comb_otf[i], sizeof(float)) != 0) ++binv_diffs;
             }
         }
+        if (M > kChunkRows) {
+            // Rows of the second chunk must match the same row launched alone.
+            for (int row : {kChunkRows, M - 1}) {
+                launch_split40_for_m<true>(d_h4 + static_cast<size_t>(row) * H4, d_fn0, d_split_ref, 1, H, d_ctr,
+                                           d_rsqrt + row, d_scale, d_base, d_pre_ref, d_post_ref, d_comb_ref, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                std::vector<float> s_pre(4), s_post(4), s_comb(16);
+                CHECK_CUDA(cudaMemcpy(s_pre.data(), d_pre_ref, 4 * sizeof(float), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(s_post.data(), d_post_ref, 4 * sizeof(float), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(s_comb.data(), d_comb_ref, 16 * sizeof(float), cudaMemcpyDeviceToHost));
+                if (std::memcmp(s_pre.data(),  &pre_otf[row * 4],   4 * sizeof(float)) != 0) ++binv_diffs;
+                if (std::memcmp(s_post.data(), &post_otf[row * 4],  4 * sizeof(float)) != 0) ++binv_diffs;
+                if (std::memcmp(s_comb.data(), &comb_otf[row * 16], 16 * sizeof(float)) != 0) ++binv_diffs;
+            }
+        }
 
-        // Capture & replay 5x via CUDA Graph for M in {1, 6, 16, 128}
+        // Capture & replay 5x via CUDA Graph for M in {1, 6, 16, 128, 192}
         size_t graph_diffs = 0;
-        if (M == 1 || M == 6 || M == 16 || M == 128) {
+        if (M == 1 || M == 6 || M == 16 || M == 128 || M == 192) {
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));

@@ -687,9 +687,8 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
     const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled && weights_ && (weights_->world_size() == 4) &&
                           static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                           static_cast<bool>(comm_.allgather_bytes);
-    // Mirrors forward_tokens: under BINV the SP threshold is at least 1025.
     th.sp_min_m = sp_avail
-        ? ((effective_batch_invariant_exact() > 0) ? std::max(1025, env_sp_min_m()) : env_sp_min_m())
+        ? ds41::prefix_resume::sp_min_rows_from_env(effective_batch_invariant_exact() > 0)
         : std::numeric_limits<int32_t>::max();
     // Ping-pong and single-batch prefill give the same bits from kKernelClassMinRows rows on
     // (test_glp_pingpong_runtime_gpu runs both paths), so the path alone never splits a class:
@@ -716,8 +715,7 @@ bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
                            ds41::cyclic4_ced::env_ced_cyclic4_sp() && cfg_.start_layer == 0 &&
                            cfg_.end_layer == kNumLayers;
     return sp && ds41::prefix_resume::micro_cont_supported(
-        /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact,
-        env_prefill_opt_enabled() && env_prefill_cublaslt_enabled());
+        /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact);
 }
 
 bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
@@ -827,16 +825,12 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
         return false;
     }
 
-    const bool use_cert_int8 =
-        !has_grammar_mask &&
-        (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
-        weights_->has_cert_int8_head() &&
-        hw.dtype == ds41::pack::DTYPE_BF16 &&
-        weights_->cert_int8_head().vocab_local == V_local &&
-        V_local <= cert_head_rows_;
+    const auto head_path = lm_head_path(1, has_grammar_mask);
 
-    if (use_cert_int8) {
-        const auto& ch = weights_->cert_int8_head();
+    if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
+        if (!run_lmhead_g16(1, /*exchange=*/false, err_out)) return false;
+    } else if (head_path == ds41::lmhead_g16::HeadPath::kInt8) {
+        const auto& ch = *target_int8_head();
         const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
         if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
                 d_x_norm_, ch, d_cert_x_norms_,
@@ -1025,12 +1019,6 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
 
     const int V_local = hw.rows;
     const int vocab_off = weights_->head_vocab_offset();
-    const bool cert_int8_avail =
-        (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
-        weights_->has_cert_int8_head() &&
-        hw.dtype == ds41::pack::DTYPE_BF16 &&
-        weights_->cert_int8_head().vocab_local == V_local &&
-        V_local <= cert_head_rows_;
 
     if (teardown_quarantined()) {
         if (err_out) *err_out = "Runtime quarantined after lost GPU fence in sample_from_slots_last_hidden_batch";
@@ -1043,6 +1031,8 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
             if (err_out) *err_out = "Zero chunk size in sample_from_slots_last_hidden_batch";
             return false;
         }
+        if (B <= 64) prepare_lm_head(B, /*needs_all_logits=*/false);
+        const auto head_path = lm_head_path(B, /*needs_all_logits=*/false);
         for (int b = 0; b < B; ++b) {
             h_fwd_slot_ids_[b] = slot_ids[off + b];
             h_fwd_seeds_[b]    = sample_params ? sample_params[off + b].seed : 0ULL;
@@ -1083,9 +1073,10 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
         rt_mhc_pre_mix_rmsnorm_kernel<<<B, 256, 0, stream_>>>(
             d_h4_a_, d_pre_mix_a_, fnw.data, fnw.dtype, d_x_norm_, B, kHiddenSize, kRmsNormEps);
 
-        const bool use_cert_int8 = cert_int8_avail && (B <= 64);
-        if (use_cert_int8) {
-            const auto& ch = weights_->cert_int8_head();
+        if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
+            if (!run_lmhead_g16(B, /*exchange=*/false, err_out)) return false;
+        } else if (head_path == ds41::lmhead_g16::HeadPath::kInt8 && B <= 64) {
+            const auto& ch = *target_int8_head();
             const bool use_lo4_ref = env_cert_split_nibble_lo4_refine();
             if (!check_cuda(launch_rt_cert_int8_lmhead_pass1(
                     d_x_norm_, ch, d_cert_x_norms_,

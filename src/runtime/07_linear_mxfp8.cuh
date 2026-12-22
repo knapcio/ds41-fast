@@ -1428,7 +1428,10 @@ cudaError_t launch_linear_fp8_prequant(
                     M, N, K, w_row_off, stream,
                     ds41::prefill_sb::frozen_rowsplit_config(), false, &fatal, &fatal_err,
                     /*allow_alloc=*/false);
-                if (ok) return cudaPeekAtLastError();
+                if (ok) {
+                    ++g_tl_prefill_cublaslt_gemms;
+                    return cudaPeekAtLastError();
+                }
                 if (fatal) {
                     const cudaError_t perr = cudaPeekAtLastError();
                     const cudaError_t ferr = (fatal_err != cudaSuccess) ? fatal_err
@@ -1449,7 +1452,10 @@ cudaError_t launch_linear_fp8_prequant(
                     d_act_fp8, d_act_scale, w.weight, w.scale, d_out, true,
                     M, N, K, w_row_off, stream, &fatal, &fatal_err,
                     /*allow_alloc=*/false);
-                if (ok) return cudaPeekAtLastError();
+                if (ok) {
+                    ++g_tl_prefill_cublaslt_gemms;
+                    return cudaPeekAtLastError();
+                }
                 if (fatal) {
                     const cudaError_t perr = cudaPeekAtLastError();
                     const cudaError_t ferr = (fatal_err != cudaSuccess) ? fatal_err

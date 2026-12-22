@@ -697,7 +697,7 @@ static void test_restricted_donor_is_equivalent() {
     int hits = 0, resumes = 0, cut = 0;
     for (int it = 0; it < 300000; ++it) {
         const int32_t C = (it & 1) ? 16384 : 8192;
-        const pr::DispatchThresholds th{1025, 3584};
+        const pr::DispatchThresholds th{pr::kSpMinRows, 3584};
         const int32_t P0 = rnd(300, 120000);              // donor prompt
         pr::Provenance prov;
         int32_t pos = 0;
@@ -742,7 +742,7 @@ static void test_restricted_donor_is_equivalent() {
 }
 
 static void test_index() {
-    const pr::DispatchThresholds th{1025, 3584};
+    const pr::DispatchThresholds th{pr::kSpMinRows, 3584};
     Conv a(91, 60000, 1, 60000), b(92, 90000, 1, 90000);
     std::copy(a.tokens.begin(), a.tokens.end(), b.tokens.begin()); // b continues a
     b.chain = token_chain(b.tokens.data(), b.tokens.size());

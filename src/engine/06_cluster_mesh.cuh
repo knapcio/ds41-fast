@@ -134,7 +134,7 @@ public:
         lpt_wormhole_2wave_enabled_ =
             wormhole_roce_enabled_ &&
             (ds41::wormhole::wormhole_roce_default_on_from_str(std::getenv("DS41_LPT_WORMHOLE")) ||
-             ds41::wormhole::lpt_wormhole_asym_env());
+             ds41::wormhole::lpt_wormhole_asym_env() || ds41::wormhole::c1_rdma_stripe_env());
         // WH-10: Opt-in registered-buffer Direct-MR RoCE broadcast for Vision BF16 features
         // (default OFF for clean A/B; separates startup availability from runtime health).
         vision_roce_bcast_requested_ = ds41::vision_roce::env_vision_roce_bcast();
@@ -5583,7 +5583,7 @@ private:
             }
         }
 
-        // 2. Wait + Fused Ring-mHC Epilogue (PDL strictly M<=16; USE_PDL=false for M=17..96; ZERO `[M, 5120]` `d_sub_out` round-trip!)
+        // 2. Wait + Fused Ring-mHC Epilogue (PDL strictly M<=16; USE_PDL=false for M=17..192; ZERO `[M, 5120]` `d_sub_out` round-trip!)
         const bool allow_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         cudaError_t ep_err = cudaSuccess;
         if (use_rsag) {
@@ -6286,9 +6286,14 @@ private:
             }
         }
 
-        const bool use_pdl = M <= ds41::pdl_epilogue::kPdlMaxM;
+        // The stripe follows RedAsync's join event: its wait takes a full stream dependency, like
+        // the one-wave wait. Runtime uses w0_cols = 3840 for exactly these rows.
+        // DS41_DECODE_M32_FAST bit 8 runs RedAsync at 9..32 rows, so the same holds there.
+        const bool stripe  = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
+        const bool pdl_row = M <= ds41::pdl_epilogue::kPdlMaxM;
+        const bool use_pdl = !stripe && pdl_row && !ds41::m32_fast::moe_redasync_on(ds41::m32_fast::mask(), M);
         uint32_t post_ns = 0u;
-        const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, use_pdl, post_ns);
+        const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, pdl_row || stripe, post_ns);
         cudaError_t wh_err = cudaSuccess;
         if (ds41::l2pf_windows::pf_total_iters(post) > 0u) {
             wh_err = ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
@@ -6299,7 +6304,8 @@ private:
             wh_err = ds41::wormhole::launch_ring_wormhole_2wave_wait_and_unpack(
                 d_ctrl, d_ds, /*out_bf16=*/nullptr, d_out_f32, M, stream, 0ull, use_pdl,
                 attach_pf ? pf_ptr0 : nullptr, attach_pf ? pf_bytes0 : 0u,
-                attach_pf ? pf_ptr1 : nullptr, attach_pf ? pf_bytes1 : 0u);
+                attach_pf ? pf_ptr1 : nullptr, attach_pf ? pf_bytes1 : 0u,
+                /*pf_cursor=*/nullptr, /*after_wait=*/nullptr, stripe);
         }
         record_ring_pending_stream(stream);
         if (wh_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
@@ -6376,8 +6382,15 @@ private:
         uint32_t post_ns = 0u;
         const auto post = take_l2_post(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, attach_pf, use_pdl, post_ns);
         const unsigned int wait_thr = attach_pf ? 256u : 32u;
+        const bool stripe = ds41::wormhole::c1_rdma_stripe_rows(M, ds41::wormhole::c1_rdma_stripe_env());
+        // After RedAsync at 9..32 rows (DS41_DECODE_M32_FAST bit 8) as well. The epilogue still
+        // overlaps the wait, so that wait keeps its launch_dependents.
+        const bool after_join = ds41::m32_fast::moe_redasync_on(ds41::m32_fast::mask(), M);
         cudaError_t werr = cudaSuccess;
-        if (use_pdl) {
+        if (use_pdl && !stripe && after_join) {
+            ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true><<<1u, wait_thr, 0u, stream>>>(
+                d_ctrl, d_ds, 0ull, 40000000u, c_pf0, c_pb0, c_pf1, c_pb1);
+        } else if (use_pdl && !stripe) { // the stripe's wait follows RedAsync's join event: full dependency
             werr = ds41::decode_moe_opt::detail::launch_pdl_kernel<true>(
                 dim3(1u), dim3(wait_thr), 0u, stream,
                 ds41::wormhole::ds41_ring_wormhole_2wave_wait_1warp_kernel<true>,
@@ -6403,7 +6416,7 @@ private:
             use_pdl, d_ctrl, d_ds, 0ull,
             d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
             d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-            d_pdl_scratch, M, H, eps, stream, /*wormhole_subq=*/false, /*wormhole_2wave=*/true);
+            d_pdl_scratch, M, H, eps, stream, /*wormhole_subq=*/false, /*wormhole_2wave=*/true, stripe);
         record_ring_pending_stream(stream);
         if (ep_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
             mark_poisoned();

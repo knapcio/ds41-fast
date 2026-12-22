@@ -34,6 +34,7 @@
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_sharded_reads.cuh"
+#include "ds41_decode_m32_fast.hpp"
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_pack.h"
 #include "ds41_router_guard.cuh"
@@ -57,7 +58,7 @@
 namespace ds41::decode_fused {
 
 // Pass 15I: Blackwell sm_121a Programmatic Dependent Launch (PDL) control.
-// Strictly compiled IN only for M <= 16 (and compiled completely OUT for M >= 17!).
+// Used only for M <= 16, except the attention kernels under attn_pdl_enabled().
 // Default ON for M <= 16; disable at runtime via `DS41_DECODE_PDL=0`.
 constexpr int kPdlMaxM = 16;
 
@@ -75,6 +76,14 @@ inline bool decode_pdl_enabled(int M, int pdl_override = -1) {
     if (pdl_override == 0) return false;
     if (pdl_override > 0) return true;
     return decode_pdl_env_enabled();
+}
+
+// PDL for the attention kernels. M <= 16 is decode_pdl_enabled(); M = 17..32 also needs
+// DS41_DECODE_M32_FAST bit 4. MoE, Z2B, epilogue and LM head keep the kPdlMaxM cap.
+inline bool attn_pdl_enabled(int M, int pdl_override = -1, unsigned m32 = m32_fast::mask()) {
+    if (M <= kPdlMaxM) return decode_pdl_enabled(M, pdl_override);
+    if (!m32_fast::attn_pdl_on(m32, M) || pdl_override == 0) return false;
+    return pdl_override > 0 || decode_pdl_env_enabled();
 }
 
 // Router top-6 selection: sorted groups + integer keys (default) or the original scan
@@ -109,21 +118,27 @@ inline DenseLoad dense_load_mode() noexcept {
 
 // Full K steps only. Each scale row is copied in aligned 8-byte chunks.
 // A pair of sharded weights must satisfy the alignment checks together.
+// Above eight rows (max_m, see dense_max_m) only Wide has a kernel.
 inline constexpr DenseLoad dense_load_for(DenseLoad mode, int m, int k, int step,
-        uintptr_t activation, uintptr_t weights, uintptr_t scales) noexcept {
-    if (m < 1 || m > 8 || k <= 0 || (step != 8 && step != 16) || k % (step * 32) ||
+        uintptr_t activation, uintptr_t weights, uintptr_t scales, int max_m = 8) noexcept {
+    if (m < 1 || m > max_m || k <= 0 || (step != 8 && step != 16) || k % (step * 32) ||
         ((activation | weights) & 15u) || (scales & 7u)) return DenseLoad::P12;
-    if (mode == DenseLoad::Wide && (weights & 31u)) return DenseLoad::Async;
-    return mode;
+    if (mode == DenseLoad::Wide && (weights & 31u)) mode = DenseLoad::Async;
+    return m <= 8 || mode == DenseLoad::Wide ? mode : DenseLoad::P12;
+}
+
+// Largest M for the dense decode loads and the register post-norm.
+inline constexpr int dense_max_m(unsigned m32) noexcept {
+    return m32_fast::dense_wide_on(m32, m32_fast::kMaxM) ? m32_fast::kMaxM : 8;
 }
 
 inline DenseLoad dense_load_for_buffers(DenseLoad mode, int m, int k, int step,
         const uint8_t* a, const uint8_t* sa, const uint8_t* w, const uint8_t* sw,
-        const uint8_t* w2 = nullptr, const uint8_t* sw2 = nullptr) noexcept {
+        const uint8_t* w2 = nullptr, const uint8_t* sw2 = nullptr, int max_m = 8) noexcept {
     return dense_load_for(mode, m, k, step, reinterpret_cast<uintptr_t>(a),
         reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(w2),
         reinterpret_cast<uintptr_t>(sa) | reinterpret_cast<uintptr_t>(sw) |
-        reinterpret_cast<uintptr_t>(sw2));
+        reinterpret_cast<uintptr_t>(sw2), max_m);
 }
 
 // Pass 15S: RIDES (pre-pdl_wait deep weight prefetch + co-scheduled dual-op grids)
@@ -595,6 +610,7 @@ __device__ __forceinline__ void dense_stage(
     DenseWeightPipe<Threads, Rows, Step>* pipe = nullptr
 ) {
     constexpr int width = 2 * Step, chunks = Step / 8;
+    static_assert(Weight || Rows * chunks <= Threads);
     const int tid = threadIdx.x;
     const int scale_rows = Weight ? 1 : valid;
     if (tid < scale_rows * chunks) {
@@ -634,6 +650,39 @@ __device__ __forceinline__ void dense_mma8(
         mma_m16n8k32_e4m3_e4m3(d0, d1, d2, d3, a0, 0u, a2, 0u, b0, b1,
                                 sa[(lane >> 2) * Step + i], sb[i]);
     }
+}
+
+// M = 9..32: the P12 A fragments (x4 = rows g and g + 8 of both K halves) with the
+// dense_mma8 weight fragments. `mw` selects the 16-row group, `nw` the 8 columns.
+template <int Step, int ARows, int Rows>
+__device__ __forceinline__ void dense_mma16(
+    const uint4 (&a)[ARows][Step * 2], const uint4 (&b)[Rows][Step * 2],
+    const uint8_t* sa, const uint8_t* sb, int mw, int nw,
+    float& d0, float& d1, float& d2, float& d3
+) {
+    static_assert(ARows == 16 || ARows == 32);
+    const int lane = threadIdx.x & 31;
+    const int ar = mw * 16 + (lane & 15), br = nw * 8 + (lane & 7);
+    const int sr = mw * 16 + (lane >> 2) + ((lane & 1) ? 8 : 0);
+    #pragma unroll
+    for (int i = 0; i < Step; ++i) {
+        uint32_t a0, a1, a2, a3, b0, b1;
+        ldmatrix_x4(a0, a1, a2, a3,
+                    &a[ar][sharded::dense_vector_col(ar, i * 2 + (lane >> 4), false)]);
+        ldmatrix_x2(b0, b1,
+                    &b[br][sharded::dense_vector_col(br, i * 2 + ((lane >> 3) & 1), true)]);
+        mma_m16n8k32_e4m3_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1,
+                                sa[sr * Step + i], sb[i]);
+    }
+}
+
+// M = 9..32: one 16-row MMA group up to M = 16, two above.
+template<class Launch>
+inline cudaError_t dispatch_rows32(int M, bool pdl, Launch launch) {
+    auto run = [&](auto rows16) {
+        return pdl ? launch(rows16, std::true_type{}) : launch(rows16, std::false_type{});
+    };
+    return M <= 16 ? run(std::integral_constant<int, 1>{}) : run(std::integral_constant<int, 2>{});
 }
 
 template<class Launch>
@@ -770,7 +819,7 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
     const int tot_b_u4 = N_TILE * K_U4;
 
     constexpr bool fast = LOAD != DenseLoad::P12, wide = LOAD == DenseLoad::Wide;
-    static_assert(!fast || (M_TILE == 8 && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
+    static_assert(!fast || ((M_TILE == 8 || (wide && M_TILE <= 32)) && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
     static_assert(!wide || STAGES == 2);
     detail::DenseWeightPipe<THREADS, N_TILE, K_BLKS_STEP> pipe;
     auto issue_b = [&](int kb0, int st) {
@@ -899,7 +948,10 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
         if (warp_id < M_WARPS) {
             const int kb0 = step * K_BLKS_STEP;
             const int rem = min(K_BLKS_STEP, k_blocks - kb0);
-            if constexpr (fast) {
+            if constexpr (fast && M_TILE > 8) {
+                detail::dense_mma16<K_BLKS_STEP>(smA[cur], smB[0],
+                    &smSFA[cur][0][0], smSFB[cur], warp_id, 0, d0, d1, d2, d3);
+            } else if constexpr (fast) {
                 detail::dense_mma8<wide, K_BLKS_STEP>(smA[cur], smB[wide ? 0 : cur],
                     &smSFA[cur][0][0], smSFB[cur], 0, d0, d1, d2, d3);
             } else if (rem == K_BLKS_STEP) {
@@ -4238,7 +4290,7 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
 // ============================================================================
 template <bool OUT_BF16, int M_WARPS, int N_WARPS, int K_BLKS_STEP, int STAGES,
           int EPILOGUE_MODE, int HEAD_DIM = 512, bool USE_PDL = false, int M_SMEM = M_WARPS * 16,
-          DenseLoad LOAD = DenseLoad::P12>
+          DenseLoad LOAD = DenseLoad::P12, bool M_FIRST = false>
 __global__ __launch_bounds__(M_WARPS * N_WARPS * 32, (K_BLKS_STEP <= 8 && STAGES == 2 ? 4 : (M_SMEM == 8 ? 3 : 2)))
 void rt_linear_mxfp8_tc_decode_p12_kernel(
     const uint8_t* __restrict__ A_fp8, const uint8_t* __restrict__ A_scale,
@@ -4258,7 +4310,11 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
     constexpr int SWZ_MASK = ((K_U4 & 7) == 0) ? 7 : 3; // K_U4=12 (K_BLKS_STEP=6) must swizzle within 4-wide chunks!
     constexpr int TOTAL_W = M_WARPS * N_WARPS, THREADS = TOTAL_W * 32;
 
-    const int gl = static_cast<int>(blockIdx.z), m_cta = static_cast<int>(blockIdx.y) * M_TILE, n_cta = static_cast<int>(blockIdx.x) * N_TILE;
+    // Grid is (columns, rows), or (rows, columns) with M_FIRST: x runs first, so all row tiles
+    // of a column block share one weight read and Wormhole waves complete one after another.
+    const uint32_t bm = M_FIRST ? blockIdx.x : blockIdx.y, bn = M_FIRST ? blockIdx.y : blockIdx.x;
+    const uint32_t wave_ctas = ((M_FIRST ? gridDim.y : gridDim.x) >> 2) * (M_FIRST ? gridDim.x : gridDim.y);
+    const int gl = static_cast<int>(blockIdx.z), m_cta = static_cast<int>(bm) * M_TILE, n_cta = static_cast<int>(bn) * N_TILE;
     const int m_valid = min(M_TILE, max(0, M - m_cta));
     if (m_valid <= 0 || n_cta >= N) {
         detail::pdl_wait<USE_PDL>();
@@ -4294,11 +4350,9 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
                     }
                 } else {
                     const int wave = n_cta / ds41::wormhole::kWormholeWaveCols;
-                    const uint32_t expected_wave_ctas =
-                        (static_cast<uint32_t>(gridDim.x) >> 2) * static_cast<uint32_t>(gridDim.y);
                     if (wh_sink.ring_ctrl != nullptr && wh_sink.ring_ds != nullptr) {
                         if (wh_sink.ring_ds->fault_cached == 0u) {
-                            if (detail::last_arrival(&wh_sink.wave_sync->wob_wave_done[wave], expected_wave_ctas)) {
+                            if (detail::last_arrival(&wh_sink.wave_sync->wob_wave_done[wave], wave_ctas)) {
                                 __threadfence_system();
                                 ds41::comm::ds41_st_rel_sys_u64(
                                     &wh_sink.ring_ctrl->slots[wh_sink.ring_ds->active_slot_idx].gpu_wave_ready_seq[wave].seq,
@@ -4306,7 +4360,7 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
                             }
                         }
                     } else {
-                        if (detail::last_arrival(&wh_sink.wave_sync->shared_wave_ctas[wave], expected_wave_ctas)) {
+                        if (detail::last_arrival(&wh_sink.wave_sync->shared_wave_ctas[wave], wave_ctas)) {
                             const uint32_t next_ep = wh_sink.wave_sync->shared_wave_ready[wave] + 1u;
                             #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
                             asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(&wh_sink.wave_sync->shared_wave_ready[wave]), "r"(next_ep) : "memory");
@@ -4353,7 +4407,7 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
     const int tot_b_full = N_TILE * K_U4;
 
     constexpr bool fast = LOAD != DenseLoad::P12, wide = LOAD == DenseLoad::Wide;
-    static_assert(!fast || (M_TILE == 8 && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
+    static_assert(!fast || ((M_TILE == 8 || (wide && M_TILE <= 32)) && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
     static_assert(!wide || STAGES == 2);
     detail::DenseWeightPipe<THREADS, N_TILE, K_BLKS_STEP> pipe;
     auto issue_b = [&](int kb0, int st) {
@@ -4463,7 +4517,10 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
             else                       detail::cp_async_wait_n<1>();
         } else detail::cp_async_wait0();
         __syncthreads();
-        if constexpr (fast) {
+        if constexpr (fast && M_TILE > 8) {
+            detail::dense_mma16<K_BLKS_STEP>(sm.p.smA[cur], sm.p.smB[0],
+                &smSFA[cur][0][0], smSFB[cur], mw, nw, d0, d1, d2, d3);
+        } else if constexpr (fast) {
             detail::dense_mma8<wide, K_BLKS_STEP>(sm.p.smA[cur], sm.p.smB[wide ? 0 : cur],
                 &smSFA[cur][0][0], smSFB[cur], nw, d0, d1, d2, d3);
         } else if (rem == K_BLKS_STEP) {
@@ -4637,9 +4694,7 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
                 __syncthreads();
                 if (tid == 0) {
                     const int wave = n_cta / ds41::wormhole::kWormholeWaveCols;
-                    const uint32_t expected_wave_ctas =
-                        (static_cast<uint32_t>(gridDim.x) >> 2) * static_cast<uint32_t>(gridDim.y);
-                    if (detail::last_arrival(&wh_sink.wave_sync->wob_wave_done[wave], expected_wave_ctas)) {
+                    if (detail::last_arrival(&wh_sink.wave_sync->wob_wave_done[wave], wave_ctas)) {
                         __threadfence_system();
                         ds41::comm::ds41_st_rel_sys_u64(
                             &wh_sink.ring_ctrl->slots[wh_sink.ring_ds->active_slot_idx].gpu_wave_ready_seq[wave].seq,
@@ -4666,9 +4721,7 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
         __syncthreads();
         if (tid == 0) {
             const int wave = n_cta / ds41::wormhole::kWormholeWaveCols;
-            const uint32_t expected_wave_ctas =
-                (static_cast<uint32_t>(gridDim.x) >> 2) * static_cast<uint32_t>(gridDim.y);
-            if (detail::last_arrival(&wh_sink.wave_sync->shared_wave_ctas[wave], expected_wave_ctas)) {
+            if (detail::last_arrival(&wh_sink.wave_sync->shared_wave_ctas[wave], wave_ctas)) {
                 const uint32_t next_ep = wh_sink.wave_sync->shared_wave_ready[wave] + 1u;
                 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
                 asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(&wh_sink.wave_sync->shared_wave_ready[wave]), "r"(next_ep) : "memory");
@@ -5074,14 +5127,15 @@ inline cudaError_t launch_fused_qkv_shard_mxfp8_p12(
     int qr_row_off, int kv_row_off, cudaStream_t stream,
     int pdl_override = -1,
     QkvDirectMrSink qkv_dmr = {},
-    DenseLoad load = dense_load_mode()
+    DenseLoad load = dense_load_mode(),
+    unsigned m32 = m32_fast::mask()
 ) {
     const int n_tiles = (qr_local + kv_local + 7) / 8;
-    const bool use_pdl = decode_pdl_enabled(M, pdl_override);
+    const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
+    const auto mode = ((qr_local | kv_local | qr_row_off | kv_row_off) & 7)
+        ? DenseLoad::P12 : dense_load_for_buffers(load, M, K, 16, A_fp8, A_scale, Wq_fp8, Wq_scale,
+                                                 Wkv_fp8, Wkv_scale, dense_max_m(m32));
     if (M <= 8) {
-        const auto mode = ((qr_local | kv_local | qr_row_off | kv_row_off) & 7)
-            ? DenseLoad::P12 : dense_load_for_buffers(load, M, K, 16, A_fp8, A_scale,
-                                                     Wq_fp8, Wq_scale, Wkv_fp8, Wkv_scale);
         return detail::dispatch_dense_load(mode, use_pdl, [&](auto tag, auto pdl) {
             constexpr auto path = decltype(tag)::value;
             constexpr bool dep = decltype(pdl)::value;
@@ -5091,6 +5145,17 @@ inline cudaError_t launch_fused_qkv_shard_mxfp8_p12(
             return detail::launch_pdl_kernel<dep>(
                 dim3(n_tiles), dim3(warps * 32), 0, stream,
                 rt_fused_qkv_shard_mxfp8_p12_kernel<1, warps, 16, stages, dep, 8, path>,
+                A_fp8, A_scale, Wq_fp8, Wq_scale, Wkv_fp8, Wkv_scale, packed_tx,
+                M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
+        });
+    } else if (mode == DenseLoad::Wide) {
+        // M = 9..32, same 56 CTAs of four warps.
+        return detail::dispatch_rows32(M, use_pdl, [&](auto rows16, auto pdl) {
+            constexpr int mw = decltype(rows16)::value;
+            constexpr bool dep = decltype(pdl)::value;
+            return detail::launch_pdl_kernel<dep>(
+                dim3(n_tiles), dim3(128), 0, stream,
+                rt_fused_qkv_shard_mxfp8_p12_kernel<mw, 4, 16, 2, dep, mw * 16, DenseLoad::Wide>,
                 A_fp8, A_scale, Wq_fp8, Wq_scale, Wkv_fp8, Wkv_scale, packed_tx,
                 M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
         });
@@ -5106,6 +5171,12 @@ inline cudaError_t launch_fused_qkv_shard_mxfp8_p12(
                 A_fp8, A_scale, Wq_fp8, Wq_scale, Wkv_fp8, Wkv_scale, packed_tx,
                 M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
         }
+    } else if (M <= 32 && use_pdl) {
+        return detail::launch_pdl_kernel<true>(
+            dim3(n_tiles, 1), dim3(128), 0, stream,
+            rt_fused_qkv_shard_mxfp8_p12_kernel<2, 4, 8, 2, true>,
+            A_fp8, A_scale, Wq_fp8, Wq_scale, Wkv_fp8, Wkv_scale, packed_tx,
+            M, qr_local, kv_local, K, qr_row_off, kv_row_off, qkv_dmr);
     } else if (M <= 32) {
         rt_fused_qkv_shard_mxfp8_p12_kernel<2, 4, 8, 2, false><<<dim3(n_tiles, 1), 128, 0, stream>>>(
             A_fp8, A_scale, Wq_fp8, Wq_scale, Wkv_fp8, Wkv_scale, packed_tx,
@@ -5552,14 +5623,15 @@ inline cudaError_t launch_fused_qkv_post_norms_p12(
     int pdl_override = -1,
     const ds41::comm::GpuDirectRingControl* ring_ctrl = nullptr,
     const ds41::comm::GpuRingDevState* ring_ds = nullptr,
-    DenseLoad load = dense_load_mode()
+    DenseLoad load = dense_load_mode(),
+    unsigned m32 = m32_fast::mask()
 ) {
-    const bool reg = load != DenseLoad::P12 && M >= 1 && M <= 8 &&
+    const bool reg = load != DenseLoad::P12 && M >= 1 && M <= dense_max_m(m32) &&
         q_w_dtype == ds41::pack::DTYPE_BF16 && !(reinterpret_cast<uintptr_t>(qr) & 15u) &&
         !(reinterpret_cast<uintptr_t>(qr_fp8_out) & 7u);
     auto run = [&](auto tag) {
         constexpr bool use_reg = decltype(tag)::value;
-        if (decode_pdl_enabled(M, pdl_override)) {
+        if (attn_pdl_enabled(M, pdl_override, m32)) {
             return detail::launch_pdl_kernel<true>(
                 dim3(2, M), dim3(256), 0, stream,
                 rt_fused_qkv_post_norms_pdl_p15i_kernel<true, use_reg>,
@@ -5580,12 +5652,14 @@ inline cudaError_t launch_wq_b_rope_p12(
     __nv_bfloat16* Q_out, int M, int N, int K, int w_row_off,
     const int32_t* positions, const float* freqs32, cudaStream_t stream,
     int pdl_override = -1,
-    DenseLoad load = dense_load_mode()
+    DenseLoad load = dense_load_mode(),
+    unsigned m32 = m32_fast::mask()
 ) {
-    const bool use_pdl = decode_pdl_enabled(M, pdl_override);
+    const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
+    const auto mode = ((N | w_row_off) & 31) ? DenseLoad::P12 :
+        dense_load_for_buffers(load, M, K, 8, qr_fp8, qr_sc, W_fp8, W_sc,
+                               nullptr, nullptr, dense_max_m(m32));
     if (M <= 8 && decode_tide_enabled()) {
-        const auto mode = ((N | w_row_off) & 31) ? DenseLoad::P12 :
-            dense_load_for_buffers(load, M, K, 8, qr_fp8, qr_sc, W_fp8, W_sc);
         return detail::dispatch_dense_load(mode, use_pdl, [&](auto tag, auto pdl) {
             constexpr auto path = decltype(tag)::value;
             constexpr bool dep = decltype(pdl)::value;
@@ -5594,6 +5668,20 @@ inline cudaError_t launch_wq_b_rope_p12(
             return detail::launch_pdl_kernel<dep>(
                 dim3(N / 32), dim3(128), 0, stream,
                 rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, stages, 1, kHeadDim, dep, 8, path>,
+                qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
+                w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+                static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
+                static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+                ds41::wormhole::WormholeEpilogueSink{});
+        });
+    } else if (M > 8 && mode == DenseLoad::Wide) {
+        // M = 9..32: 16 (M <= 16) or 24 KiB of tiles per CTA.
+        return detail::dispatch_rows32(M, use_pdl, [&](auto rows16, auto pdl) {
+            constexpr int mw = decltype(rows16)::value;
+            constexpr bool dep = decltype(pdl)::value;
+            return detail::launch_pdl_kernel<dep>(
+                dim3(N / 32), dim3(mw * 128), 0, stream,
+                rt_linear_mxfp8_tc_decode_p12_kernel<true, mw, 4, 8, 2, 1, kHeadDim, dep, mw * 16, DenseLoad::Wide>,
                 qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
                 w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
                 static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
@@ -5614,6 +5702,15 @@ inline cudaError_t launch_wq_b_rope_p12(
             rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, 3, 1, kHeadDim, false, 16><<<dim3(N / 32, 1, 1), 128, 0, stream>>>(
                 qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32);
         }
+    } else if (M <= 32 && use_pdl) {
+        return detail::launch_pdl_kernel<true>(
+            dim3(N / 32, 1, 1), dim3(256), 0, stream,
+            rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 1, kHeadDim, true>,
+            qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
+            w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+            static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
+            static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+            ds41::wormhole::WormholeEpilogueSink{});
     } else if (M <= 32) {
         rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 1, kHeadDim, false><<<dim3(N / 32, 1, 1), 256, 0, stream>>>(
             qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32);
@@ -5675,12 +5772,14 @@ inline cudaError_t launch_wo_a_fp8_p12(
     uint8_t* mid_fp8, uint8_t* mid_sc,
     int M, int o_rank, int k_per_grp, int o_grp, int w_row_off, cudaStream_t stream,
     int pdl_override = -1,
-    DenseLoad load = dense_load_mode()
+    DenseLoad load = dense_load_mode(),
+    unsigned m32 = m32_fast::mask()
 ) {
-    const bool use_pdl = decode_pdl_enabled(M, pdl_override);
+    const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
+    const auto mode = ((o_rank | w_row_off) & 31) ? DenseLoad::P12 :
+        dense_load_for_buffers(load, M, k_per_grp, 16, O_fp8, O_sc, W_fp8, W_sc,
+                               nullptr, nullptr, dense_max_m(m32));
     if (M <= 8 && decode_tide_enabled()) {
-        const auto mode = ((o_rank | w_row_off) & 31) ? DenseLoad::P12 :
-            dense_load_for_buffers(load, M, k_per_grp, 16, O_fp8, O_sc, W_fp8, W_sc);
         return detail::dispatch_dense_load(mode, use_pdl, [&](auto tag, auto pdl) {
             constexpr auto path = decltype(tag)::value;
             constexpr bool dep = decltype(pdl)::value;
@@ -5691,6 +5790,21 @@ inline cudaError_t launch_wo_a_fp8_p12(
             return detail::launch_pdl_kernel<dep>(
                 dim3(o_rank / 32, 1, o_grp), dim3(128), 0, stream,
                 rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, step, stages, 3, 512, dep, 8, path>,
+                O_fp8, O_sc, W_fp8, W_sc, static_cast<void*>(nullptr), M, o_rank, k_per_grp,
+                w_row_off, 0, k_per_grp, o_grp * k_per_grp, k_per_grp, o_grp * o_rank, o_rank, o_rank,
+                static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr), mid_fp8, mid_sc,
+                static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+                ds41::wormhole::WormholeEpilogueSink{});
+        });
+    } else if (M > 8 && mode == DenseLoad::Wide) {
+        // M = 9..32, still one CTA per 32-column scale group. The 32-row form keeps
+        // the P12 K step of eight so 256 threads hold one weight pair each.
+        return detail::dispatch_rows32(M, use_pdl, [&](auto rows16, auto pdl) {
+            constexpr int mw = decltype(rows16)::value;
+            constexpr bool dep = decltype(pdl)::value;
+            return detail::launch_pdl_kernel<dep>(
+                dim3(o_rank / 32, 1, o_grp), dim3(mw * 128), 0, stream,
+                rt_linear_mxfp8_tc_decode_p12_kernel<true, mw, 4, 16 / mw, 2, 3, 512, dep, mw * 16, DenseLoad::Wide>,
                 O_fp8, O_sc, W_fp8, W_sc, static_cast<void*>(nullptr), M, o_rank, k_per_grp,
                 w_row_off, 0, k_per_grp, o_grp * k_per_grp, k_per_grp, o_grp * o_rank, o_rank, o_rank,
                 static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr), mid_fp8, mid_sc,
@@ -5713,6 +5827,15 @@ inline cudaError_t launch_wo_a_fp8_p12(
                 w_row_off, 0, k_per_grp, o_grp * k_per_grp, k_per_grp, o_grp * o_rank, o_rank, o_rank,
                 nullptr, nullptr, mid_fp8, mid_sc);
         }
+    } else if (M <= 32 && use_pdl) {
+        return detail::launch_pdl_kernel<true>(
+            dim3(o_rank / 32, 1, o_grp), dim3(256), 0, stream,
+            rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 3, 512, true>,
+            O_fp8, O_sc, W_fp8, W_sc, static_cast<void*>(nullptr), M, o_rank, k_per_grp,
+            w_row_off, 0, k_per_grp, o_grp * k_per_grp, k_per_grp, o_grp * o_rank, o_rank, o_rank,
+            static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr), mid_fp8, mid_sc,
+            static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+            ds41::wormhole::WormholeEpilogueSink{});
     } else if (M <= 32) {
         rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 3, 512, false><<<dim3(o_rank / 32, 1, o_grp), 256, 0, stream>>>(
             O_fp8, O_sc, W_fp8, W_sc, nullptr, M, o_rank, k_per_grp,
@@ -5776,6 +5899,13 @@ inline cudaError_t launch_wo_b_p12(
         }
     } else if (M <= 32) {
         rt_linear_mxfp8_tc_decode_p12_kernel<false, 2, 2, 16, 2, 0, 512, false><<<dim3(H / 16, 1, 1), 128, 0, stream>>>(
+            mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
+    } else if (M > 128 && wh_sink.wave_sync != nullptr) {
+        // Three row tiles: with columns first, wave 0 would complete only after two full passes
+        // over the 10 MiB weight. Rows first releases the waves in order. Same bits.
+        rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 8, 2, 0, 512, false, 64, DenseLoad::P12, true><<<
+            dim3((M + 63) / 64, H / 16, 1), 256, 0, stream>>>(
             mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
     } else {

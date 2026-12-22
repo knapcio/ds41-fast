@@ -14,6 +14,9 @@
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#define DS41_GRAPH_HD __host__ __device__
+#else
+#define DS41_GRAPH_HD
 #endif
 
 namespace ds41::runtime {
@@ -68,7 +71,8 @@ inline constexpr int prev_or_eq_canonical_decode_bucket(int M) noexcept {
 // Every single host-branch inside `forward_tokens` for `M <= 192` is captured in this key:
 //   - `M`: exact batch token count (`1..192`)
 //   - `short_ctx`: `(max_pos_batch < 32)` -> controls `flash_splits` (1 vs 16/8/4/2) in attention
-//   - `all_same_slot`: `(M >= 64 && all rows share one slot)` -> controls `q4_tc` vs `tc` indexer
+//   - `all_same_slot`: `DecodeSlotLayout::one_slot` -> `q4_tc` vs `tc` indexer, contiguous KV writers
+//   - `mixed_slots`: `DecodeSlotLayout::mixed_slots` -> long-context tiles without shared page reads
 //   - `has_spec_snapshot`: `kv_pool_.has_any_spec_snapshot()` -> controls `rt_csa2_record_spec_even_kernel`
 //   - `do_head`: whether final norm + LM head (+ optional local argmax) is included inside the graph
 //   - `engram_mask`: bit 0 = L1 pre-staged active, bit 1 = L14 pre-staged active
@@ -129,12 +133,13 @@ inline void for_each_lctx_launch(const int32_t* slots, int M, int capacity, Laun
     });
 }
 
-// DS41_CSA2_SHARED_BIGM (default 0). Its captured graphs are keyed by the slot run boundaries, one
-// per split of M rows between slots. With several long streams most steps then miss the graph cache
-// and capture again. Off: one key per M, as before v0.12.0.
+// DS41_CSA2_SHARED_BIGM (default 1, 0 disables): decode steps of 9 to 192 rows read each index page
+// once per group of rows of one slot, not once per row. The groups are a device input
+// (LctxQueryGroups), so one captured graph per row count serves every split of the rows between
+// streams.
 inline bool csa2_shared_bigm_enabled() noexcept {
     const char* v = std::getenv("DS41_CSA2_SHARED_BIGM");
-    return v && v[0] == '1' && v[1] == '\0';
+    return !(v && v[0] == '0' && v[1] == '\0');
 }
 
 inline constexpr bool csa2_shared_decode(bool enabled, bool prefill, int rows) noexcept {
@@ -145,54 +150,84 @@ inline constexpr bool csa2_cert_layer(int layer) noexcept {
     return layer == 2 || layer == 8 || layer == 14;
 }
 
-// One score grid per workspace tile, with a separate CTA group per slot
-// run. Offsets are relative to the tile. The radix passes keep row order.
-// A zero count selects the original uniform grid, including small forks.
+// Row groups of one workspace tile. A group is up to `max_width` adjacent rows of one slot, scored
+// by the same CTAs from one read of every page. Rows count from the start of the tile. The host packs
+// the groups of every step next to slot_ids, and the score kernel reads them at replay.
 struct LctxQueryGroups {
-    static constexpr int capacity = 32;
-    uint8_t offsets[capacity + 1];
+    static constexpr int max_rows  = 32; // largest tile of the radix workspace
+    static constexpr int max_width = 8;  // rows one CTA can score
     uint8_t count;
-    uint8_t width;
+    uint8_t first[max_rows + 1]; // group g holds rows [first[g], first[g + 1])
 };
 
-template<class Launch>
-inline void for_each_lctx_grouped_tile(const int32_t* slots, int rows, int capacity, Launch launch) {
-    if (!slots || capacity <= 0) return;
-    capacity = std::min(capacity, LctxQueryGroups::capacity);
-    for (int first = 0; first < rows;) {
-        int n = std::min(capacity, rows - first);
-        // Keep a short run intact when the next workspace would split it.
-        if (n < rows - first && slots[first+n] == slots[first+n-1]) {
-            int boundary = n;
-            while (boundary && slots[first+boundary-1] == slots[first+n]) --boundary;
-            if (boundary) n = boundary;
-        }
-        LctxQueryGroups groups{};
-        int widest = 1;
-        compute_lctx_slot_runs(slots + first, n, [&](int start, int length) {
-            for (int i = 0; i < length; i += 8) {
-                groups.offsets[groups.count++] = static_cast<uint8_t>(start + i);
-                widest = std::max(widest, std::min(8, length - i));
-            }
-        });
-        groups.offsets[groups.count] = static_cast<uint8_t>(n);
-        groups.width = widest <= 2 ? widest : widest <= 4 ? 4 : 8;
-        launch(first, n, groups);
-        first += n;
-    }
+// The workspace holds 16 or 32 rows, or a whole smaller batch.
+inline constexpr int kLctxMaxTiles = kDecodeGraphMaxM / 16;
+
+// Tiles start at fixed rows, so their launches depend on the row count and never on the slots.
+template<class Visit>
+inline void for_each_lctx_group_tile(int rows, int capacity, Visit visit) {
+    capacity = std::min(capacity, LctxQueryGroups::max_rows);
+    if (capacity <= 0) return;
+    for (int tile = 0, first = 0; first < rows; ++tile, first += capacity)
+        visit(tile, first, std::min(capacity, rows - first));
 }
 
-// One bit per run start after row zero. M is already in the key. Physical
-// slot IDs and positions are device inputs and may change at replay.
-using LctxRunMask = std::array<uint64_t, (kDecodeGraphMaxM + 63) / 64>;
-inline LctxRunMask lctx_run_mask(const int32_t* slots, int M) noexcept {
-    LctxRunMask mask{};
-    if (M > kDecodeGraphMaxM) return mask; // outside graph eligibility
-    compute_lctx_slot_runs(slots, M, [&](int first, int) {
-        if (first) mask[first / 64] |= uint64_t{1} << (first % 64);
-    });
-    return mask;
+inline int lctx_group_tiles(int rows, int capacity) noexcept {
+    int tiles = 0;
+    for_each_lctx_group_tile(rows, capacity, [&](int, int, int) { ++tiles; });
+    return tiles;
 }
+
+// A run of rows that crosses the edge of a tile is packed as two groups. Returns the number of
+// tiles, or 0 (nothing written) if there are none or more than `max_tiles`.
+inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
+                                  LctxQueryGroups* out, int max_tiles) noexcept {
+    const int tiles = lctx_group_tiles(rows, capacity);
+    if (!slots || !out || tiles > max_tiles) return 0;
+    for_each_lctx_group_tile(rows, capacity, [&](int tile, int first, int n) {
+        LctxQueryGroups groups{};
+        compute_lctx_slot_runs(slots + first, n, [&](int start, int length) {
+            for (int i = 0; i < length; i += LctxQueryGroups::max_width)
+                groups.first[groups.count++] = static_cast<uint8_t>(start + i);
+        });
+        groups.first[groups.count] = static_cast<uint8_t>(n);
+        out[tile] = groups;
+    });
+    return tiles;
+}
+
+// Queries per CTA of the score kernel variant that fits a group.
+DS41_GRAPH_HD inline constexpr int lctx_group_width(int rows) noexcept {
+    return rows <= 2 ? rows : rows <= 4 ? 4 : 8;
+}
+
+// Pruning costs a seed pass, a cutoff per row and a check of the scales before every page read. That
+// pays off when a page read serves several rows. A row without neighbours of its slot takes the scan
+// of the ungrouped launch instead: all pages in the last pass, nothing in the seed and cutoff passes.
+// Both ways give the same top keys, so the choice can follow the groups of the replayed step.
+DS41_GRAPH_HD inline constexpr bool lctx_group_prunes(int rows) noexcept {
+    return rows > 1;
+}
+
+// Block grid of a grouped launch. A captured grid cannot follow the number of groups. A grid of one
+// row of blocks per possible group would leave most blocks idle: 4 groups in a 32-row tile would run
+// on 12 blocks instead of 96. The kernel therefore derives the page splits per group from the
+// replayed group count. Block b takes split b % splits of group b / splits, the order of a
+// (splits, groups) launch, and blocks behind the last group exit at once.
+struct LctxGroupGrid {
+    int budget;     // blocks to divide among the groups
+    int min_splits; // keeps the 16-bit histogram bins of a split from overflowing
+    int max_splits; // 1 page per split
+
+    DS41_GRAPH_HD constexpr int splits(int groups) const noexcept {
+        const int n = budget / groups;
+        return n < min_splits ? min_splits : n > max_splits ? max_splits : n;
+    }
+    // Enough for any 1 <= groups <= rows: groups * splits(groups) never exceeds it.
+    constexpr int blocks(int rows) const noexcept {
+        return std::min(std::max(budget, rows * min_splits), rows * max_splits);
+    }
+};
 
 // Pass 31A fallback for larger batches. Pass 33D uses one fixed group
 // for up to eight decode rows and resolves physical sharing on device.
@@ -212,11 +247,23 @@ inline void for_each_lctx_decode_launch(const int32_t* slots, int M, int capacit
         launch(first, std::min(capacity, M - first), 1);
 }
 
-inline constexpr LctxRunMask lctx_decode_graph_mask(bool longctx, bool all_same_slot,
-                                                    uint8_t skip) noexcept {
-    // Bit zero is never a run boundary. It distinguishes mixed-slot captures.
-    return longctx && (skip & 3u) != 3u && use_independent_lctx_queries(true, all_same_slot)
-        ? LctxRunMask{1u} : LctxRunMask{};
+// What a captured graph knows about the slots of its rows. The IDs and the run boundaries are device
+// inputs and may change at replay. Two host branches remain:
+//   - `one_slot`: the shared-slot prefill indexer from 64 rows on (never with grouped tiles), and
+//     above kSwaWindow rows the contiguous writers of the window ring and of the compressed KV;
+//   - `mixed_slots`: without grouped tiles, rows of several slots are scored one query per CTA.
+struct DecodeSlotLayout {
+    uint8_t one_slot    = 0;
+    uint8_t mixed_slots = 0;
+};
+
+inline constexpr DecodeSlotLayout decode_slot_layout(int M, bool all_same_slot, bool longctx,
+                                                     bool grouped, uint8_t skip) noexcept {
+    DecodeSlotLayout layout{};
+    layout.one_slot = (all_same_slot && (grouped ? M > kSwaWindow : M >= 64)) ? 1u : 0u;
+    layout.mixed_slots = (longctx && !grouped && (skip & 3u) != 3u &&
+                          use_independent_lctx_queries(true, all_same_slot)) ? 1u : 0u;
+    return layout;
 }
 
 struct DecodeGraphKey {
@@ -231,9 +278,9 @@ struct DecodeGraphKey {
     uint8_t  skip_target_sample = 0; // Pass 11B: 1 => skip redundant target argmax when keep_full_logits=1
     uint8_t  segment            = 0; // Pass 12A: 0=full, 1=SegA(embed+L0), 2=SegB(L1..L13), 3=SegC(L14..L39+head)
     uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles
+    uint8_t  mixed_slots        = 0; // 1 => ungrouped long-context tiles, one query per CTA
     uint8_t  short_idx_skip     = 0; // Pass 12B: bit0=ratio2(<=1024), bit1=ratio1(<=511) 0-ULP indexer skip
     uint64_t generation         = 0;
-    LctxRunMask lctx_runs{};
 
     bool operator==(const DecodeGraphKey& o) const noexcept {
         return M == o.M &&
@@ -248,7 +295,7 @@ struct DecodeGraphKey {
                segment == o.segment &&
                longctx_flags == o.longctx_flags &&
                short_idx_skip == o.short_idx_skip &&
-               lctx_runs == o.lctx_runs &&
+               mixed_slots == o.mixed_slots &&
                generation == o.generation;
     }
 };
@@ -272,9 +319,9 @@ struct DecodeGraphKeyHash {
             (static_cast<uint64_t>(k.skip_target_sample) << 21) |
             (static_cast<uint64_t>(k.segment)            << 22) |
             (static_cast<uint64_t>(k.short_idx_skip)     << 24) |
-            (static_cast<uint64_t>(k.longctx_flags)      << 40);
+            (static_cast<uint64_t>(k.longctx_flags)      << 40) |
+            (static_cast<uint64_t>(k.mixed_slots)        << 48);
         mix(bits);
-        for (auto word : k.lctx_runs) mix(word);
         mix(k.generation);
         return static_cast<size_t>(h);
     }
@@ -291,14 +338,14 @@ inline DecodeGraphKey make_decode_graph_segment_key(
     k.segment = segment;
     const uint8_t attn_split_bits = static_cast<uint8_t>(base_key.short_idx_skip & 0x30u);
     if (segment == kDecodeGraphSegmentA) {
-        k.lctx_runs          = {}; // No CSA2 indexers in segment A.
+        k.mixed_slots        = 0u; // No CSA2 indexers in segment A.
         k.engram_mask        = 0u;
         k.do_head            = 0u;
         k.keep_full_logits   = 0u;
         k.skip_target_sample = 0u;
         k.short_idx_skip     = attn_split_bits; // SegA (embed + L0) has no CSA2 indexers (preserves attn split mode)
     } else if (segment == kDecodeGraphSegmentB) {
-        if (base_key.short_idx_skip & 1u) k.lctx_runs = {}; // Both ratio-2 indexers skipped.
+        if (base_key.short_idx_skip & 1u) k.mixed_slots = 0u; // Both ratio-2 indexers skipped.
         k.engram_mask        = static_cast<uint8_t>(engram_bits & 0x01u);
         k.do_head            = 0u;
         k.keep_full_logits   = 0u;
@@ -1277,3 +1324,5 @@ using DecodeGraphCache = SpeculativeDecodeGraphCacheT<cudaGraphExec_t, CudaGraph
 #endif
 
 } // namespace ds41::runtime
+
+#undef DS41_GRAPH_HD

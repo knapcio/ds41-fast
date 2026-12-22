@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 using namespace ds41;
@@ -180,10 +181,12 @@ __global__ void ref_ring_unpack_bf16ag_kernel(
 
 static void run_part1_fused_epilogue(L2Flusher& flusher, cudaStream_t stream) {
     std::printf("\n================================================================================\n");
-    std::printf("PART 1: Decoupled Fused Ring-mHC Epilogue (M = 17..96, USE_PDL=false, 0-ULP!)\n");
+    std::printf("PART 1: Decoupled Fused Ring-mHC Epilogue (M = 17..192, USE_PDL=false, 0-ULP!)\n");
     std::printf("================================================================================\n");
 
-    constexpr int kMaxM = 96;
+    constexpr int kMaxM = ds41::pdl_epilogue::kFusedEpilogueMaxM; // 192
+    // The multi-CTA kernels index PdlEpilogueScratch by row, so they stop at its size.
+    constexpr int kMctaRows = ds41::pdl_epilogue::kPdlEpilogueScratchRows;
     const size_t max_elems = static_cast<size_t>(kMaxM) * kH;
     std::mt19937 rng(20260417u);
     std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
@@ -240,11 +243,13 @@ static void run_part1_fused_epilogue(L2Flusher& flusher, cudaStream_t stream) {
     CHECK_CUDA(cudaMalloc(&d_pm, h_pm.size() * sizeof(float)));
 
     auto alloc_out = [&](__nv_bfloat16*& h4, float*& rs, __nv_bfloat16*& xo, uint8_t*& fp8, uint8_t*& sc) {
-        CHECK_CUDA(cudaMalloc(&h4, h_h4.size() * sizeof(__nv_bfloat16)));
-        CHECK_CUDA(cudaMalloc(&rs, kMaxM * sizeof(float)));
-        CHECK_CUDA(cudaMalloc(&xo, max_elems * sizeof(__nv_bfloat16)));
-        CHECK_CUDA(cudaMalloc(&fp8, max_elems));
-        CHECK_CUDA(cudaMalloc(&sc, static_cast<size_t>(kMaxM) * kNBlks));
+        // One guard row behind each output.
+        constexpr size_t rows = static_cast<size_t>(kMaxM) + 1u;
+        CHECK_CUDA(cudaMalloc(&h4, rows * 4u * kH * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&rs, rows * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&xo, rows * kH * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&fp8, rows * kH));
+        CHECK_CUDA(cudaMalloc(&sc, rows * kNBlks));
     };
     alloc_out(d_h4_ref, d_rs_ref, d_x_ref, d_fp8_ref, d_sc_ref);
     alloc_out(d_h4_f1,  d_rs_f1,  d_x_f1,  d_fp8_f1,  d_sc_f1);
@@ -321,11 +326,30 @@ static void run_part1_fused_epilogue(L2Flusher& flusher, cudaStream_t stream) {
         }
     };
 
-    const int parity_ms[] = {1, 17, 20, 24, 32, 40, 48, 64, 96};
+    // Fill row M of the 1-CTA outputs before a launch, and check afterwards that it was not written.
+    auto guard_row = [&](int M, bool check) {
+        const size_t m = static_cast<size_t>(M);
+        const std::pair<uint8_t*, size_t> outs[] = {
+            {reinterpret_cast<uint8_t*>(d_h4_f1), 4u * kH * 2u}, {reinterpret_cast<uint8_t*>(d_rs_f1), 4u},
+            {reinterpret_cast<uint8_t*>(d_x_f1), kH * 2u}, {d_fp8_f1, kH}, {d_sc_f1, kNBlks}};
+        for (const auto& [ptr, row_bytes] : outs) {
+            if (!check) {
+                CHECK_CUDA(cudaMemsetAsync(ptr + m * row_bytes, 0xA5, row_bytes, stream));
+                continue;
+            }
+            std::vector<uint8_t> got(row_bytes);
+            CHECK_CUDA(cudaMemcpy(got.data(), ptr + m * row_bytes, row_bytes, cudaMemcpyDeviceToHost));
+            for (uint8_t b : got) REQUIRE(b == 0xA5u);
+        }
+    };
+
+    const int parity_ms[] = {1, 17, 20, 24, 32, 40, 48, 64, 96, 128, 160, 192};
     std::vector<uint8_t> row0_fp8_m1(kH), row0_sc_m1(kNBlks);
 
     for (int M : parity_ms) {
         const size_t ne = static_cast<size_t>(M) * kH;
+        const bool mcta = M <= kMctaRows;
+        guard_row(M, /*check=*/false);
         // A. Reduce4 F32: unfused vs 1-CTA<false> vs mcta<false, 5>
         ref_ring_reduce4_f32_kernel<<<48, 256, 0, stream>>>(d_r0, d_r1, d_r2, d_r3, d_sub_out, ne);
         ds41::decode_fused::rt_mhc_post_update_rsqrt_premix_256t_p12_kernel<false, false><<<M, 256, 0, stream>>>(
@@ -335,13 +359,14 @@ static void run_part1_fused_epilogue(L2Flusher& flusher, cudaStream_t stream) {
             nullptr, d_ds_f32, 0ull, nullptr, d_h4_in, d_post, d_comb, d_pm, d_nw,
             d_h4_f1, d_rs_f1, d_x_f1, d_fp8_f1, d_sc_f1, M, kH, kEps);
 
-        ds41::pdl_epilogue::ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel<false, 5, false><<<dim3(5u, M), 128, 0, stream>>>(
+        if (mcta) ds41::pdl_epilogue::ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel<false, 5, false><<<dim3(5u, M), 128, 0, stream>>>(
             nullptr, d_ds_f32, 0ull, nullptr, d_h4_in, d_post, d_comb, d_pm, d_nw,
             d_h4_fm, d_rs_fm, d_x_fm, d_fp8_fm, d_sc_fm, d_scratch, M, kH, kEps);
         CHECK_CUDA(cudaStreamSynchronize(stream));
         compare_out(M, "reduce4_1cta", d_h4_ref, d_rs_ref, d_x_ref, d_fp8_ref, d_sc_ref,
                     d_h4_f1, d_rs_f1, d_x_f1, d_fp8_f1, d_sc_f1);
-        compare_out(M, "reduce4_mcta5", d_h4_ref, d_rs_ref, d_x_ref, d_fp8_ref, d_sc_ref,
+        guard_row(M, /*check=*/true);
+        if (mcta) compare_out(M, "reduce4_mcta5", d_h4_ref, d_rs_ref, d_x_ref, d_fp8_ref, d_sc_ref,
                     d_h4_fm, d_rs_fm, d_x_fm, d_fp8_fm, d_sc_fm);
 
         // BINV=1 row 0 invariance across M!
@@ -350,8 +375,8 @@ static void run_part1_fused_epilogue(L2Flusher& flusher, cudaStream_t stream) {
             CHECK_CUDA(cudaMemcpy(row0_sc_m1.data(),  d_sc_fm, kNBlks, cudaMemcpyDeviceToHost));
         } else {
             std::vector<uint8_t> r0f(kH), r0s(kNBlks);
-            CHECK_CUDA(cudaMemcpy(r0f.data(), d_fp8_fm, kH, cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(r0s.data(), d_sc_fm, kNBlks, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(r0f.data(), mcta ? d_fp8_fm : d_fp8_f1, kH, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(r0s.data(), mcta ? d_sc_fm : d_sc_f1, kNBlks, cudaMemcpyDeviceToHost));
             REQUIRE(count_bit_diffs(row0_fp8_m1.data(), r0f.data(), kH) == 0u);
             REQUIRE(count_bit_diffs(row0_sc_m1.data(),  r0s.data(), kNBlks) == 0u);
         }
@@ -366,21 +391,21 @@ static void run_part1_fused_epilogue(L2Flusher& flusher, cudaStream_t stream) {
                 ds41::pdl_epilogue::ds41_ring_unpack_bf16ag_fused_mhc_epilogue_kernel<false, false, false><<<M, 256, 0, stream>>>(
                     nullptr, d_ds_bf16, 0ull, d_h4_in, d_post, d_comb, d_pm, d_nw,
                     d_h4_f1, d_rs_f1, d_x_f1, d_fp8_f1, d_sc_f1, M, kH, kEps);
-                ds41::pdl_epilogue::ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<false, 5, false, false><<<dim3(5u, M), 128, 0, stream>>>(
+                if (mcta) ds41::pdl_epilogue::ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<false, 5, false, false><<<dim3(5u, M), 128, 0, stream>>>(
                     nullptr, d_ds_bf16, 0ull, d_h4_in, d_post, d_comb, d_pm, d_nw,
                     d_h4_fm, d_rs_fm, d_x_fm, d_fp8_fm, d_sc_fm, d_scratch, M, kH, kEps);
             } else if (mode == 1) {
                 ds41::pdl_epilogue::ds41_ring_unpack_bf16ag_fused_mhc_epilogue_kernel<false, true, false><<<M, 256, 0, stream>>>(
                     nullptr, d_ds_bf16, 0ull, d_h4_in, d_post, d_comb, d_pm, d_nw,
                     d_h4_f1, d_rs_f1, d_x_f1, d_fp8_f1, d_sc_f1, M, kH, kEps);
-                ds41::pdl_epilogue::ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<false, 5, true, false><<<dim3(5u, M), 128, 0, stream>>>(
+                if (mcta) ds41::pdl_epilogue::ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<false, 5, true, false><<<dim3(5u, M), 128, 0, stream>>>(
                     nullptr, d_ds_bf16, 0ull, d_h4_in, d_post, d_comb, d_pm, d_nw,
                     d_h4_fm, d_rs_fm, d_x_fm, d_fp8_fm, d_sc_fm, d_scratch, M, kH, kEps);
             } else {
                 ds41::pdl_epilogue::ds41_ring_unpack_bf16ag_fused_mhc_epilogue_kernel<false, false, true><<<M, 256, 0, stream>>>(
                     nullptr, d_ds_bf16, 0ull, d_h4_in, d_post, d_comb, d_pm, d_nw,
                     d_h4_f1, d_rs_f1, d_x_f1, d_fp8_f1, d_sc_f1, M, kH, kEps);
-                ds41::pdl_epilogue::ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<false, 5, false, true><<<dim3(5u, M), 128, 0, stream>>>(
+                if (mcta) ds41::pdl_epilogue::ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<false, 5, false, true><<<dim3(5u, M), 128, 0, stream>>>(
                     nullptr, d_ds_bf16, 0ull, d_h4_in, d_post, d_comb, d_pm, d_nw,
                     d_h4_fm, d_rs_fm, d_x_fm, d_fp8_fm, d_sc_fm, d_scratch, M, kH, kEps);
             }
@@ -388,12 +413,13 @@ static void run_part1_fused_epilogue(L2Flusher& flusher, cudaStream_t stream) {
             compare_out(M, mode == 0 ? "bf16ag_1cta" : (mode == 1 ? "wh4w_1cta" : "wh2w_1cta"),
                         d_h4_ref, d_rs_ref, d_x_ref, d_fp8_ref, d_sc_ref,
                         d_h4_f1, d_rs_f1, d_x_f1, d_fp8_f1, d_sc_f1);
-            compare_out(M, mode == 0 ? "bf16ag_mcta5" : (mode == 1 ? "wh4w_mcta5" : "wh2w_mcta5"),
+            guard_row(M, /*check=*/true);
+            if (mcta) compare_out(M, mode == 0 ? "bf16ag_mcta5" : (mode == 1 ? "wh4w_mcta5" : "wh2w_mcta5"),
                         d_h4_ref, d_rs_ref, d_x_ref, d_fp8_ref, d_sc_ref,
                         d_h4_fm, d_rs_fm, d_x_fm, d_fp8_fm, d_sc_fm);
         }
     }
-    std::printf("[PASS] 0-ULP bit-exact parity + BINV=1 row-0 invariance across M={1,17,20,24,32,40,48,64,96} (reduce4 + bf16ag + wh4w + wh2w, 1-CTA & mcta<5>)!\n");
+    std::printf("[PASS] 0-ULP bit-exact parity + BINV=1 row-0 invariance across M={1,17,20,24,32,40,48,64,96,128,160,192} (reduce4 + bf16ag + wh4w + wh2w, 1-CTA to M=192 & mcta<5> to M=96, no write behind row M)!\n");
 
     // 5x CUDA-Graph replay determinism at M=40 & M=96
     for (int M : {40, 96}) {
@@ -418,7 +444,7 @@ static void run_part1_fused_epilogue(L2Flusher& flusher, cudaStream_t stream) {
     std::printf("\nCold-L2 80-sublayer/step latency (BF16-AG WH-4W Unpack + mHC Epilogue):\n");
     std::printf("  %4s | %11s | %11s | %11s | %11s | %11s\n",
                 "M", "Unfused(ms)", "Fused1C(ms)", "FusedM5(ms)", "Save1C(ms)", "SaveM5(ms)");
-    const int bench_ms[] = {17, 20, 24, 32, 40, 48, 64, 96};
+    const int bench_ms[] = {17, 20, 24, 32, 40, 48, 64, 96, 128, 160, 192};
     cudaEvent_t ev0, ev1;
     CHECK_CUDA(cudaEventCreate(&ev0));
     CHECK_CUDA(cudaEventCreate(&ev1));
@@ -449,7 +475,7 @@ static void run_part1_fused_epilogue(L2Flusher& flusher, cudaStream_t stream) {
                 nullptr, d_ds_bf16, 0ull, d_h4_in, d_post, d_comb, d_pm, d_nw,
                 d_h4_f1, d_rs_f1, d_x_f1, d_fp8_f1, d_sc_f1, M, kH, kEps);
         });
-        const float fm_ms = bench_one([&]() {
+        const float fm_ms = (M > kMctaRows) ? std::nanf("") : bench_one([&]() {
             ds41::pdl_epilogue::ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<false, 5, true, false><<<dim3(5u, M), 128, 0, stream>>>(
                 nullptr, d_ds_bf16, 0ull, d_h4_in, d_post, d_comb, d_pm, d_nw,
                 d_h4_fm, d_rs_fm, d_x_fm, d_fp8_fm, d_sc_fm, d_scratch, M, kH, kEps);

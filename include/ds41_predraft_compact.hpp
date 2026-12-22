@@ -109,26 +109,71 @@ inline int resolve_dspark_body_blk(
     return blk;
 }
 
+// Protected slots (`DS41_DSPARK_K7_PROTECT_MASK`, default 1 since v0.13.0, `0` disables). DSpark was
+// trained on blocks of five.
+// In a block of 6..8, every row attends to every noise key, so slots 0..4 no longer see their trained
+// context. With the mask, queries 0..4 see draft keys 0..4 only and queries 5..7 still see the whole
+// block. Slots 0..4 then get the attention context of a K=5 draft. Offline replay at a fixed K=7:
+// +0.063 accepted drafts per step on thinking (90% CI 0.047..0.079) and +0.040 on code (-0.012..0.093).
+// Only proposals change: the target verifier still decides every token. All ranks must agree, because
+// each rank computes its own heads.
+inline bool parse_dspark_k7_protect_str(const char* raw) noexcept {
+    if (!raw || raw[0] == '\0') return true;
+    return std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
+           std::strcmp(raw, "yes") == 0 || std::strcmp(raw, "on") == 0;
+}
+
+inline bool env_dspark_k7_protect_mask() noexcept {
+    return parse_dspark_k7_protect_str(std::getenv("DS41_DSPARK_K7_PROTECT_MASK"));
+}
+
+// Startup agreement. Off leaves the digest unchanged.
+inline uint64_t fold_dspark_k7_protect_agreement(uint64_t digest, bool on) noexcept {
+    if (!on) return digest;
+    constexpr uint32_t tag = 0x4B375052u; // "K7PR"
+    for (int shift = 0; shift < 32; shift += 8) {
+        digest ^= static_cast<uint64_t>((tag >> shift) & 0xFFu);
+        digest *= 1099511628211ULL;
+    }
+    return digest;
+}
+
+#ifdef __CUDACC__
+#define DS41_PREDRAFT_HD __host__ __device__
+#else
+#define DS41_PREDRAFT_HD
+#endif
+
 // A rectangular K=7 draft must not let a five-row request see two
 // additional noise keys. Carry its solo extent in the unused high bits of
 // the existing window count. Zero high bits preserve the full-block ABI.
-inline constexpr int32_t pack_dspark_window(int count, int blk, int slot_k) noexcept {
-    const int extent = std::max(kStandardDsparkBlk, slot_k);
-    return slot_k > 0 && extent < blk ? count | (extent << 8) : count;
+// Bits 0..7: window count, 8..15: extent, 16: protected slots.
+inline constexpr int32_t kDsparkWindowProtectBit = 1 << 16;
+
+DS41_PREDRAFT_HD inline constexpr int32_t pack_dspark_window(
+    int count, int blk, int slot_k, bool protect = false) noexcept {
+    const int extent = slot_k > kStandardDsparkBlk ? slot_k : kStandardDsparkBlk;
+    const int32_t word = slot_k > 0 && extent < blk ? count | (extent << 8) : count;
+    return protect && blk > kStandardDsparkBlk ? word | kDsparkWindowProtectBit : word;
 }
 
 struct DsparkWindow {
     int count;
     int extent;
+    bool protect;
+
+    // Number of leading draft keys that block row `query` attends to.
+    DS41_PREDRAFT_HD constexpr int visible(int query) const noexcept {
+        return protect && query < kStandardDsparkBlk && extent > kStandardDsparkBlk
+            ? kStandardDsparkBlk : extent;
+    }
 };
 
-#ifdef __CUDACC__
-__host__ __device__
-#endif
-inline constexpr DsparkWindow unpack_dspark_window(int32_t word, int blk) noexcept {
-    const int extent = word >> 8;
-    return {word & 255, extent > 0 && extent < blk ? extent : blk};
+DS41_PREDRAFT_HD inline constexpr DsparkWindow unpack_dspark_window(int32_t word, int blk) noexcept {
+    const int extent = (word >> 8) & 255;
+    return {word & 255, extent > 0 && extent < blk ? extent : blk, (word & kDsparkWindowProtectBit) != 0};
 }
+#undef DS41_PREDRAFT_HD
 
 // StragglerSync lead parameters. The verify budget (ds41_spec.hpp) parses both variables with the
 // functions below, so the two passes cannot disagree about a value.

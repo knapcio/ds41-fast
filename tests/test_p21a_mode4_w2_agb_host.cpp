@@ -199,7 +199,7 @@ static void test_env_gates_and_policy_resolution() {
 
     assert(env_h16_w2_bands() == 0);
     assert(env_h16_unified_w2() == false);
-    assert(env_h16_hoist_shared_w2_a() == true);
+    assert(env_h16_hoist_shared_w2_a() == false); // since v0.13.0
     assert(resolve_h16_preferred_bands(0, 0, true) == 20);
     assert(resolve_h16_preferred_bands(0, 0, false) == 0);
     assert(resolve_h16_preferred_bands(4, 10, true) == 4);
@@ -207,12 +207,16 @@ static void test_env_gates_and_policy_resolution() {
 
     setenv("DS41_H16_W2_BANDS", "10", 1);
     setenv("DS41_H16_UNIFIED_W2", "1", 1);
-    setenv("DS41_H16_HOIST_SHARED_W2_A", "0", 1);
+    setenv("DS41_H16_HOIST_SHARED_W2_A", "1", 1);
     setenv("DS41_H16_ASYM_SPLIT", "0", 1);
     setenv("DS41_H16_MA_TOKENS", "9216", 1);
 
     assert(env_h16_w2_bands() == 10);
     assert(env_h16_unified_w2() == true);
+    assert(env_h16_hoist_shared_w2_a() == true);
+    setenv("DS41_H16_HOIST_SHARED_W2_A", "0", 1);
+    assert(env_h16_hoist_shared_w2_a() == false);
+    setenv("DS41_H16_HOIST_SHARED_W2_A", "", 1);
     assert(env_h16_hoist_shared_w2_a() == false);
     const auto cfg = PingPongConfig::from_env();
     assert(cfg.h16_asym_split == false);
