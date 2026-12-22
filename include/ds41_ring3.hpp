@@ -27,27 +27,8 @@ namespace ds41::comm {
 inline constexpr int kRing3World = 3;
 inline constexpr int kRing3Peers = 2;
 
-// Same rule as ring_make_quarter_partition: multiples of 4 elements, the last part takes the rest.
-struct RingThirdPartition {
-    size_t off[3];
-    size_t len[3];
-};
-
-DS41_RING_HD inline RingThirdPartition ring_make_third_partition(size_t num_elems) noexcept {
-    const size_t base = (num_elems / 3u) & ~static_cast<size_t>(3u);
-    RingThirdPartition p{};
-    p.off[0] = 0u;
-    p.off[1] = base;
-    p.off[2] = 2u * base;
-    p.len[0] = base;
-    p.len[1] = base;
-    p.len[2] = num_elems - 2u * base;
-    return p;
-}
-
-// Round-1 FP32 lands in the upper half of rx_buf, round-2 BF16 in the lower half.
 DS41_RING_HD inline size_t ring3_round1_rx_off(const GpuDirectRingSlot* slot) noexcept {
-    return (slot->rx_capacity_bytes / 2u) & ~static_cast<size_t>(15u);
+    return ring3_round1_rx_off(static_cast<size_t>(slot->rx_capacity_bytes));
 }
 
 // Bytes that `from_rank` delivers to each peer in the op's final round. Sender and receiver
@@ -72,32 +53,6 @@ DS41_RING_HD inline size_t ring3_payload_bytes(const GpuDirectRingSlot* slot, in
             return ring_make_third_partition(n).len[from_rank] * sizeof(uint16_t);
         default:
             return 0u;
-    }
-}
-
-// World-3 counterpart of ring_slot_uses_direct_peer_flags: true if the op completes through
-// peer_rx_flag, false if through cpu_done_seq.
-DS41_RING_HD inline bool ring3_uses_direct_peer_flags(
-    const GpuDirectRingControl* ctrl, const GpuDirectRingSlot* slot
-) noexcept {
-    if (!ctrl || !slot || ctrl->direct_mr_enabled == 0u) return false;
-    switch (slot->op) {
-        case GpuDirectRingOp::ALLREDUCE_F32_1HOP:
-        case GpuDirectRingOp::ALLREDUCE_BF16_1HOP:
-        case GpuDirectRingOp::ALLGATHER_BF16_1HOP:
-        case GpuDirectRingOp::ALLGATHER_BYTES_1HOP:
-        case GpuDirectRingOp::ALLTOALL_FP8_1HOP:
-        case GpuDirectRingOp::PREFILL_RS_F32_TO_BF16:
-        case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP:
-            return true;
-        case GpuDirectRingOp::RS_F32_AG_BF16_2ROUND: {
-            const size_t max_len = ring_make_third_partition(static_cast<size_t>(slot->elem_count)).len[2];
-            const size_t r1_off  = ring3_round1_rx_off(slot);
-            return max_len * sizeof(float) <= slot->rx_capacity_bytes - r1_off &&
-                   max_len * sizeof(uint16_t) <= r1_off;
-        }
-        default:
-            return false;
     }
 }
 

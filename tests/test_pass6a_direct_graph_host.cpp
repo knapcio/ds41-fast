@@ -136,6 +136,26 @@ void test_cluster_mesh_ring_dispatch() {
     w2.world_size = 2;
     REQUIRE(select_ring_direct_mode(w2, 5120u, true) == RingDispatchMode::FALLBACK_HOST_SYNC);
 
+    // Three ranks: the same choice, with the later crossover the engine sets (147456 bytes, so M >= 8).
+    RingDispatchConfig w3 = cfg;
+    w3.world_size = 3;
+    w3.ring_rsag_min_elems = 147456u / sizeof(float);
+    for (size_t m = 1u; m <= 96u; ++m) {
+        REQUIRE(select_ring_direct_mode(w3, m * 5120u, true) ==
+                (m >= 8u ? RingDispatchMode::RING_RS_F32_AG_BF16 : RingDispatchMode::RING_ALLREDUCE_F32));
+        REQUIRE(select_ring_direct_mode(w3, m * 5120u, false) == RingDispatchMode::RING_ALLREDUCE_F32);
+    }
+    // Below 192 elements a third would be empty, whatever the threshold says. Quarters start at 16.
+    RingDispatchConfig any = w3;
+    any.ring_rsag_min_elems = 1u;
+    REQUIRE(select_ring_direct_mode(any, 191u, true) == RingDispatchMode::RING_ALLREDUCE_F32);
+    REQUIRE(select_ring_direct_mode(any, 192u, true) == RingDispatchMode::RING_RS_F32_AG_BF16);
+    any.world_size = 4;
+    REQUIRE(select_ring_direct_mode(any, 15u, true) == RingDispatchMode::RING_ALLREDUCE_F32);
+    REQUIRE(select_ring_direct_mode(any, 16u, true) == RingDispatchMode::RING_RS_F32_AG_BF16);
+    REQUIRE(ring_dispatch_world(3, [](auto w) { return int(decltype(w)::value); }) == 3);
+    REQUIRE(ring_dispatch_world(4, [](auto w) { return int(decltype(w)::value); }) == 4);
+
     // Overriding ring_max_elems for chunked prefill works cleanly
     RingDispatchConfig pf = cfg;
     pf.ring_max_elems = 512u * 5120u;

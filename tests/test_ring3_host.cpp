@@ -342,9 +342,25 @@ void test_third_partition() {
     for (size_t n = 1; n < 20000; n = n < 70 ? n + 1 : n * 3 / 2 + 1) {
         const RingThirdPartition p = ring_make_third_partition(n);
         CHECK(p.off[0] == 0 && p.off[1] == p.len[0] && p.off[2] == p.len[0] + p.len[1], "gap n %zu", n);
-        CHECK(p.off[2] + p.len[2] == n && p.off[1] % 4 == 0 && p.off[2] % 4 == 0, "tiling n %zu", n);
-        CHECK(p.len[2] >= p.len[0] && p.len[2] - p.len[0] < 12, "balance n %zu", n);
+        CHECK(p.off[2] + p.len[2] == n && p.off[1] % 64 == 0 && p.off[2] % 64 == 0, "tiling n %zu", n);
+        CHECK(p.len[2] >= p.len[0] && p.len[2] - p.len[0] < 192, "balance n %zu", n);
+        CHECK((p.len[0] == 0) == (n < ring_rsag_floor(3)), "empty third n %zu", n);
+        const RingRankPartition<3> w3(n);
+        const RingRankPartition<4> w4(n);
+        const RingQuarterPartition q = ring_make_quarter_partition(n);
+        for (int r = 0; r < 3; ++r) CHECK(w3.off(r) == p.off[r] && w3.len(r) == p.len[r], "W=3 view n %zu", n);
+        for (int r = 0; r < 4; ++r) CHECK(w4.off(r) == q.q_off[r] && w4.len(r) == q.q_len[r], "W=4 view n %zu", n);
     }
+    for (size_t m = 1; m <= 1024; ++m) { // every decode width: 16-byte loads need aligned BF16 offsets
+        const RingThirdPartition p = ring_make_third_partition(m * 5120);
+        CHECK(p.len[0] > 0 && p.off[1] * 2 % 128 == 0 && p.off[2] * 2 % 128 == 0, "M %zu", m);
+        CHECK(p.len[2] - p.len[0] < 192, "M %zu balance", m);
+    }
+    // Both sides decide from this one function whether an op completes through peer flags.
+    const size_t rx = size_t(12) << 20;
+    CHECK(ring3_op_uses_direct_peer_flags(GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 192 * 5120, rx), "RSAG fits");
+    CHECK(!ring3_op_uses_direct_peer_flags(GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 1024 * 5120, rx), "RSAG too big");
+    CHECK(!ring3_op_uses_direct_peer_flags(GpuDirectRingOp::ALLGATHER_FP8_1HOP, 64, rx), "FP8 AG is two-sided");
     std::printf("[PASS] test_third_partition\n");
 }
 
@@ -380,6 +396,9 @@ void test_setup_bounds() {
     CHECK(!proxy.start(slab.control_host(), &t4, pc), "TP3 proxy on a TP4 transport");
     CHECK(proxy.start(slab.control_host(), &t3, pc), "matching world 3");
     proxy.stop();
+    InProcessDirect4Transport t3r1(fabric, 1, 3);
+    pc.rank = 1;
+    CHECK(!proxy.start(slab.control_host(), &t3r1, pc), "slab of rank 2 on rank 1");
 
     DirectFabric df;
     Link a(df, fabric, 0, 1, 4096), b(df, fabric, 0, 2, 4096);
@@ -491,6 +510,85 @@ void test_rendezvous_with_slow_rank() {
     });
     CHECK(ungated.direct_fabric.early_writes > 0u, "early-write detector never fires");
     std::printf("[PASS] test_rendezvous_with_slow_rank\n");
+}
+
+// Two ops in flight, small payloads (no rendezvous), and one rank that reads its slots late. A peer
+// that already finished `s` must not post `s + 2` into the slot this rank still reads for `s - 1`.
+void test_receive_credit() {
+    using Op = GpuDirectRingOp;
+    // ALLGATHER_FP8 and the broadcast leave no flag to wait for, so the op after them needs tokens.
+    const std::vector<std::vector<Op>> mixes = {
+        {Op::ALLREDUCE_F32_1HOP},
+        {Op::ALLREDUCE_BF16_1HOP},
+        {Op::RS_F32_AG_BF16_2ROUND},
+        {Op::ALLGATHER_BYTES_1HOP},
+        {Op::ALLREDUCE_F32_1HOP, Op::BCAST_ROOT0_BYTES_1HOP, Op::ALLREDUCE_BF16_1HOP, Op::RS_F32_AG_BF16_2ROUND,
+         Op::ALLGATHER_BYTES_1HOP, Op::BCAST_ROOT0_BYTES_1HOP, Op::RS_F32_AG_BF16_2ROUND, Op::ALLGATHER_FP8_1HOP,
+         Op::ALLREDUCE_F32_1HOP},
+    };
+    constexpr uint64_t kOps = 60;
+    const size_t n = 5000; // thirds of 1664, 1664 and 1672: the last rank's part is longer
+    for (size_t m = 0; m < mixes.size(); ++m) {
+        for (int slow = 0; slow < 3; ++slow) {
+            Cluster3 c(true, 1u << 16, 1u << 16, 1u << 15);
+            const auto kind  = [&](uint64_t s) { return mixes[m][s % mixes[m].size()]; };
+            const auto dtype = [](Op op) {
+                return op == Op::ALLREDUCE_F32_1HOP || op == Op::RS_F32_AG_BF16_2ROUND ? 4u
+                       : op == Op::ALLREDUCE_BF16_1HOP                                 ? 2u
+                                                                                       : 1u;
+            };
+            on_ranks([&](int r) {
+                GpuDirectRingControl* ctrl = c.ctrl(r);
+                const auto read = [&](uint64_t s) {
+                    CHECK(ring3_host_wait_slot(ctrl, s), "mix %zu slow %d rank %d wait %llu fault %u", m, slow, r,
+                          static_cast<unsigned long long>(s), ctrl->fault);
+                    if (r == slow) std::this_thread::sleep_for(std::chrono::microseconds(300));
+                    const GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(s, ctrl->initial_seq)];
+                    const Op op = kind(s);
+                    bool ok = true;
+                    if (op == Op::ALLREDUCE_F32_1HOP) {
+                        std::vector<float> out(n);
+                        ring3_host_reduce_f32(slot, r, out.data(), n);
+                        for (size_t i = 0; i < n; ++i) ok &= bits(out[i]) == bits(ref_sum(s, i));
+                    } else if (op == Op::RS_F32_AG_BF16_2ROUND || op == Op::ALLREDUCE_BF16_1HOP) {
+                        std::vector<uint16_t> out(n);
+                        if (op == Op::ALLREDUCE_BF16_1HOP) ring3_host_reduce_bf16(slot, r, out.data(), n);
+                        else ring3_host_unpack_rsag(slot, r, out.data(), n);
+                        const auto in = [&](int q, size_t i) { return bf16_to_float(float_to_bf16_rn(value(s, q, i))); };
+                        for (size_t i = 0; i < n; ++i) {
+                            const float want = op == Op::ALLREDUCE_BF16_1HOP ? (in(0, i) + in(1, i)) + in(2, i)
+                                                                             : ref_sum(s, i);
+                            ok &= out[i] == float_to_bf16_rn(want);
+                        }
+                    } else {
+                        for (int k = 0; k < 2; ++k) {
+                            const int p = ring_peer_rank(r, k, 3);
+                            if (op == Op::BCAST_ROOT0_BYTES_1HOP && p != 0) continue;
+                            for (size_t i = 0; i < n; ++i) ok &= slot.rx_buf[k][i] == byte_value(s, p, 3, i);
+                        }
+                    }
+                    CHECK(ok, "mix %zu: rank %d read seq %llu after a peer reused the slot", m, r,
+                          static_cast<unsigned long long>(s));
+                };
+                for (uint64_t s = 1; s <= kOps; ++s) {
+                    CHECK(ring_host_wait_send_credit(ctrl, s), "credit");
+                    uint8_t* tx = c.next_slot(r).tx_buf;
+                    const Op op = kind(s);
+                    for (size_t i = 0; i < n; ++i) {
+                        if (dtype(op) == 4u) reinterpret_cast<float*>(tx)[i] = value(s, r, i);
+                        else if (dtype(op) == 2u) reinterpret_cast<uint16_t*>(tx)[i] = float_to_bf16_rn(value(s, r, i));
+                        else tx[i] = byte_value(s, r, 3, i);
+                    }
+                    uint64_t seq = 0;
+                    CHECK(ring_host_try_submit_slot(ctrl, op, n, dtype(op), kRingFlagRsbalDualRail, &seq) && seq == s,
+                          "submit");
+                    if (s > 1) read(s - 1);
+                }
+                read(kOps);
+            });
+        }
+    }
+    std::printf("[PASS] test_receive_credit (%zu op mixes, each rank slow in turn)\n", mixes.size());
 }
 
 void test_reduction_semantics() {
@@ -730,6 +828,7 @@ int main() {
     }
     test_wire_volume();
     test_rendezvous_with_slow_rank();
+    test_receive_credit();
     test_cabling();
     test_switched_cabling();
     test_mesh_collectives();

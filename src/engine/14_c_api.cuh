@@ -1106,6 +1106,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 constexpr uint64_t ctrl_stride = ds41::ctrl::kRdmaCtrlSlotBytes;
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &ctrl_stride, sizeof(ctrl_stride));
+                if (cfg->world_size == 3u) {
+                    constexpr uint64_t ring3_rev = ds41::comm::kRing3WireRev;
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &ring3_rev, sizeof(ring3_rev));
+                }
                 {
                     // Fold effective concurrent-unification settings (0ULL when off -> frozen v0.9.0 digest).
                     auto eff_cu = eng->conc_unify_cfg;

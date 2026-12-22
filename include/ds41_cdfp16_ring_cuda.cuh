@@ -1047,9 +1047,9 @@ inline void preload_cdfp16_ring_kernels() noexcept {
     (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41::comm::ds41_ring_wait_send_credit_1thread_kernel));
     (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41::comm::ds41_ring_signal_ready_kernel));
     (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41::comm::ds41_ring_wait_ready_1thread_kernel));
-    (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel));
+    (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<>));
     (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41::comm::ds41_ring_stage_tx_bytes_kernel));
-    (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41::comm::ds41_ring_unpack_allgather_bytes_kernel));
+    (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41::comm::ds41_ring_unpack_allgather_bytes_kernel<>));
     (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41_cdfp16_encode_4q_ring_tx_kernel));
     (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41_cdfp16_encode_4q_ring_tx_tail_kernel));
     (void)cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(ds41_cdfp16_certify_ring_rx_kernel));

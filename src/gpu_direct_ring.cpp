@@ -472,6 +472,14 @@ bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& c
     checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(rx_stride));
     checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(aux_stride));
     checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(total_bytes));
+    if (cfg.world_size == kRing3World) {
+        // Unrounded capacities place the RSAG round-1 half, so all three ranks have to agree on them.
+        // The TP4 checksum stays as it was.
+        checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(cfg.world_size));
+        checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(cfg.slot_tx_bytes));
+        checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(cfg.slot_rx_bytes));
+        checksum = fnv1a_mix_u64(checksum, static_cast<uint64_t>(cfg.slot_aux_bytes));
+    }
 
     ctrl_host_->gpu_seq_counter   = cfg.initial_seq;
     ctrl_host_->initial_seq       = cfg.initial_seq;
@@ -1087,6 +1095,8 @@ bool GpuDirectRingProxy::start(
     if (!ring_world_supported(cfg.world_size) ||
         // A world-3 slab has no third rx buffer, so it must never meet a world-4 proxy (or vice versa).
         (cfg.world_size == kRing3World) != (ctrl->world_size == static_cast<uint32_t>(kRing3World)) ||
+        // The three-rank peer map is not symmetric: a slab made for another rank would swap payloads.
+        (cfg.world_size == kRing3World && ctrl->self_rank != static_cast<uint32_t>(cfg.rank)) ||
         cfg.rank < 0 || cfg.rank >= cfg.world_size ||
         transport->rank() != cfg.rank ||
         transport->world_size() != cfg.world_size ||
@@ -1125,6 +1135,7 @@ bool GpuDirectRingProxy::start(
     prev_pairwise_slot_idx_ = 0u;
     prev_pairwise_seq_      = cfg.initial_seq;
     prev_pairwise_dual_     = false;
+    ring3_prev_flags_       = false;
     rs_own_f32_scratch_.clear();
 
     stop_requested_.store(false, std::memory_order_release);
@@ -4029,6 +4040,25 @@ struct GpuDirectRingProxy::Ring3Payload {
     bool           wait_ready = false;
 };
 
+// Receive credit: may the peers' copy of this slot be overwritten?
+//
+// Slots are reused every three ops. A GPU signals op s-1 only after it has read op s-3, both in
+// lockstep and with two ops in flight, so a peer's flag for s-1 shows that slot s is free. The
+// flag is on its way in any case: this costs no message, and in lockstep it has already arrived
+// before the local GPU could signal s. Ops that did not leave such flags (a broadcast, or the
+// two-sided path) are followed by an explicit token exchange instead. Which case applies depends
+// only on the op sequence, so all ranks choose the same one.
+GpuDirectRingProxy::Ring3Credit GpuDirectRingProxy::ring3_credit(uint64_t seq) const noexcept {
+    if (seq - ctrl_->initial_seq <= kGpuDirectRingSlots) return Ring3Credit::FREE;
+    return ring3_prev_flags_ ? Ring3Credit::PREV_FLAGS : Ring3Credit::TOKENS;
+}
+
+bool GpuDirectRingProxy::ring3_wait_prev_flags(uint64_t seq) noexcept {
+    // Rail 0 carries a flag for every payload; any rail of s-1 proves that the peer signalled it.
+    return ring3_wait_flags(ctrl_->slots[ring_slot_index(seq - 1ull, ctrl_->initial_seq)].peer_rx_flag, seq - 1ull,
+                            /*dual=*/false);
+}
+
 bool GpuDirectRingProxy::ring3_begin_posting(uint32_t slot_idx, uint64_t seq) noexcept {
     if (!wait_slot_sends_free(slot_idx)) return false;
     slot_posting_complete_[slot_idx] = false;
@@ -4103,13 +4133,13 @@ bool GpuDirectRingProxy::ring3_post_direct(
     return true;
 }
 
-bool GpuDirectRingProxy::ring3_wait_round1(GpuDirectRingSlot& slot, uint64_t seq, bool dual) noexcept {
+bool GpuDirectRingProxy::ring3_wait_flags(const RingPeerRxFlag (*flags)[2], uint64_t seq, bool dual) noexcept {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     for (uint32_t spins = 1u;; ++spins) {
         bool ready = true;
         for (int k = 0; k < kRing3Peers && ready; ++k) {
-            ready = ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag_r1[k][0].seq), seq) &&
-                    (!dual || ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag_r1[k][1].seq), seq));
+            ready = ring_seq_reached(ring_host_load_acquire(&flags[k][0].seq), seq) &&
+                    (!dual || ring_seq_reached(ring_host_load_acquire(&flags[k][1].seq), seq));
         }
         if (stop_requested_.load(std::memory_order_acquire) || ring_host_load_acquire_u32(&ctrl_->fault) != 0u) {
             return false;
@@ -4159,6 +4189,15 @@ bool GpuDirectRingProxy::ring3_exchange(
 uint32_t GpuDirectRingProxy::dispatch_slot_ring3(
     GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out
 ) {
+    const bool bcast = slot.op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP;
+    const uint32_t status = run_ring3_op(slot, slot_idx, seq, direct_peer_flag_out);
+    ring3_prev_flags_ = status == kRingStatusOk && direct_peer_flag_out && !bcast;
+    return status;
+}
+
+uint32_t GpuDirectRingProxy::run_ring3_op(
+    GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out
+) {
     uint32_t want_dtype = 0u; // 0 = any non-zero size
     size_t   tx_parts   = 1u; // payloads staged back to back in tx_buf
     bool     bulk       = false;
@@ -4205,7 +4244,8 @@ uint32_t GpuDirectRingProxy::dispatch_slot_ring3(
     }
 
     const bool bcast = slot.op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP;
-    const bool gated = bulk && nbytes > cfg_.pairwise_min_bytes;
+    const Ring3Credit credit = ring3_credit(seq);
+    const bool gated = (bulk && nbytes > cfg_.pairwise_min_bytes) || (!bcast && credit == Ring3Credit::TOKENS);
     Ring3Payload p{};
     p.wait_ready = gated || bcast;
     for (int k = 0; k < kRing3Peers; ++k) {
@@ -4222,6 +4262,9 @@ uint32_t GpuDirectRingProxy::dispatch_slot_ring3(
     }
 
     if (direct_mr_active_ && ring3_uses_direct_peer_flags(ctrl_, &slot)) {
+        if (!p.wait_ready && credit == Ring3Credit::PREV_FLAGS && !ring3_wait_prev_flags(seq)) {
+            return kRingStatusTransportFailed;
+        }
         if (!ring3_begin_posting(slot_idx, seq)) return kRingStatusTransportFailed;
         const bool posted = ring3_post_direct(slot, slot_idx, seq, p, /*round1=*/false);
         if (!ring3_finish_posting(slot, slot_idx, seq, posted)) return kRingStatusTransportFailed;
@@ -4279,9 +4322,13 @@ uint32_t GpuDirectRingProxy::run_ring3_rsag(
         src[peer]      = reinterpret_cast<const float*>(r1.rx[k]);
     }
     if (direct) {
+        // Round 2 needs no credit of its own: a peer that sent round 1 has entered this op.
+        const Ring3Credit credit = ring3_credit(seq);
+        r1.wait_ready = r1.send_ready[0] = r1.send_ready[1] = credit == Ring3Credit::TOKENS;
+        if (credit == Ring3Credit::PREV_FLAGS && !ring3_wait_prev_flags(seq)) return kRingStatusTransportFailed;
         if (!ring3_begin_posting(slot_idx, seq)) return kRingStatusTransportFailed;
         if (!ring3_post_direct(slot, slot_idx, seq, r1, /*round1=*/true) ||
-            !ring3_wait_round1(slot, seq, use_dual_rail(own_len * sizeof(float), slot.flags))) {
+            !ring3_wait_flags(slot.peer_rx_flag_r1, seq, use_dual_rail(own_len * sizeof(float), slot.flags))) {
             (void)ring3_finish_posting(slot, slot_idx, seq, false);
             return kRingStatusTransportFailed;
         }
