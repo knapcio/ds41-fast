@@ -1730,6 +1730,20 @@ $(BUILD)/test_tp3_shard_oracle_gpu: tests/test_tp3_shard_oracle_gpu.cu tests/tp3
 test-tp3-shard-oracle-gpu: $(BUILD)/test_tp3_shard_oracle_gpu
 	./$< $(TP3_ORACLE_ARGS)
 
+# The decode kernels of three ranks on one GB10, bit for bit: split LPT, its overlap for one stream and for
+# 9..64 rows, and the drafter's M3 chain at expert width 768 (the tests of width 576, compiled again), then
+# the reads with uneven row shards. No network and no model pack, about 13 GB.
+TP3_WIDTH_GPU := $(addprefix $(BUILD)/,test_p16f_lpt_moe_768_gpu test_p34a_c1_decode_768_gpu test_m32_fast_768_gpu test_dspark_m3_pdl_768_gpu)
+.PHONY: test-tp3-width-gpu
+$(TP3_WIDTH_GPU): $(BUILD)/%_768_gpu: tests/%_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -DDS41_TEST_INTER=768 $(TP3_WIDTH_DEFS) -Xptxas=--warn-on-spills $< -lpthread -o $@
+$(BUILD)/test_dspark_m3_pdl_768_gpu: TP3_WIDTH_DEFS := -DDS41_RING_TEST_POLL_HOOK
+$(BUILD)/test_tp3_sharded_reads_gpu: tests/test_tp3_sharded_reads_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -lpthread -o $@
+
+test-tp3-width-gpu: $(TP3_WIDTH_GPU) $(BUILD)/test_tp3_sharded_reads_gpu
+	set -e; for t in $^; do ./$$t; done
+
 .PHONY: test-p41f-gpu
 $(BUILD)/test_p41f_attn_router_gpu: tests/test_p41f_attn_router_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@

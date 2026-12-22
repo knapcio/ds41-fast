@@ -23,6 +23,9 @@
 // without bit 8: P13C W1/W3, then W2 into the four-wave send buffer. Its bytes and those of the
 // two-wave buffer are put in row order and compared. Timed with two routings, because the gain of
 // LPT depends on them. What four or two waves cost on the wire is not part of this test.
+//
+// -DDS41_TEST_INTER=768 runs only the bytes of part 2, up to 64 rows, at the expert width of three ranks.
+// That width has no two-wave sink and no W2 tile of 32 rows, so mode 5 runs as mode 0.
 #include "ds41_csa2_longctx.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_moe_lpt.cuh"
@@ -39,6 +42,10 @@
 #define GPU(...) do { const cudaError_t e_ = (__VA_ARGS__); if (e_ != cudaSuccess) { \
     std::fprintf(stderr, "CUDA failure at line %d: %s\n", __LINE__, cudaGetErrorString(e_)); \
     std::exit(2); } } while (0)
+
+#ifndef DS41_TEST_INTER
+#define DS41_TEST_INTER 576
+#endif
 
 namespace {
 using namespace ds41;
@@ -408,8 +415,9 @@ void bench(Fixture& f) {
 // ---------------------------------------------------------------- routed MoE
 namespace moe {
 using namespace ds41::decode_moe_lpt;
-constexpr int I = kMoeInterPerRank, P = 768, E = kNumRoutedExperts, Pairs = Mmax * kTopK;
-static_assert(I == 576 && E == 384);
+constexpr int I = DS41_TEST_INTER, P = 768, E = kNumRoutedExperts, Pairs = Mmax * kTopK;
+constexpr int Sinks = moe_w2::wormhole_width(I) ? 3 : 2;
+static_assert((I == 576 || I == 768) && E == 384);
 
 // Per 16 rows: 12 one-bit, 3 two-bit and 1 literal scale row, as in test_p34a_c1_decode_gpu.cu.
 template<int N, int K>
@@ -513,8 +521,8 @@ struct Fixture {
         for (cudaStream_t* q : {&stream, &s_aux, &s_w2}) GPU(cudaStreamCreateWithFlags(q, cudaStreamNonBlocking));
         GPU(cudaEventCreateWithFlags(&aux_in, cudaEventDisableTiming));
         for (auto& layer : ev) for (cudaEvent_t& e : layer) GPU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-        GPU(prepare_c1_pdl_redasync_kernels());
-        GPU(prepare_m32_redasync_kernels());
+        GPU(prepare_c1_pdl_redasync_kernels(wormhole::c1_rdma_stripe_env(), I));
+        GPU(prepare_m32_redasync_kernels(I));
         fill_bytes(x, Mmax * H, 41, 1);
         fill_bytes(xs, Mmax * H / 32, 53, 2);
         std::vector<float> s(Mmax * H);
@@ -717,7 +725,7 @@ void parity(Fixture& f) {
             const int n = r.offsets[i + 1] - r.offsets[i];
             ++kind[n <= 8 ? 0 : n <= 16 ? 1 : 2];
         }
-        for (int mode : {0, 5}) for (int dmr : {0, 1, 2}) {
+        for (int mode : {0, 5}) for (int dmr = 0; dmr < Sinks; ++dmr) {
             f.reset(m);
             uint64_t seq = 0;
             f.poison(m, layers, 0x55);
@@ -751,8 +759,8 @@ void parity(Fixture& f) {
                 GPU(cudaGraphExecDestroy(exec));
             }
         }
-        std::printf("PASS MoE M=%-2d: %d experts (%d with <=8 rows, %d with 9..16, %d with more), modes 0/5, sinks 0/1/2\n",
-                    m, r.active, kind[0], kind[1], kind[2]);
+        std::printf("PASS MoE M=%-2d: %d experts (%d with <=8 rows, %d with 9..16, %d with more), modes 0/5, sinks 0..%d\n",
+                    m, r.active, kind[0], kind[1], kind[2], Sinks - 1);
     }
 }
 
@@ -771,10 +779,10 @@ void bench(Fixture& f) {
     describe("W1W3 base", rt_moe_decode_w1w3_lpt_kernel<false, false, 2>);
     describe("W1W3 tile8", rt_moe_decode_w1w3_lpt_kernel<false, false, 2, false, true>);
     describe("W1W3 tile8 PDL", rt_moe_decode_w1w3_lpt_kernel<false, true, 2, false, true>);
-    describe("W2 M16 base", rt_moe_decode_w2_lpt_kernel<I, false, false, false, 2>);
-    describe("W2 M16 tile8", rt_moe_decode_w2_lpt_kernel<I, false, false, false, 2, false, true>);
-    describe("W2 M32 base", rt_moe_decode_w2_lpt_kernel<I, false, true, false, 2>);
-    describe("W2 M32 tile8", rt_moe_decode_w2_lpt_kernel<I, false, true, false, 2, false, true>);
+    describe("W2 M16 base", rt_moe_decode_w2_lpt_kernel<kMoeInterPerRank, false, false, false, 2>);
+    describe("W2 M16 tile8", rt_moe_decode_w2_lpt_kernel<kMoeInterPerRank, false, false, false, 2, false, true>);
+    describe("W2 M32 base", rt_moe_decode_w2_lpt_kernel<kMoeInterPerRank, false, true, false, 2>);
+    describe("W2 M32 tile8", rt_moe_decode_w2_lpt_kernel<kMoeInterPerRank, false, true, false, 2, false, true>);
     describe("W1W3 RedAsync", rt_moe_decode_w1w3_lpt_redasync_kernel<2, true>);
     describe("W2 M16 RedAsync", rt_moe_decode_w2_lpt_redasync_kernel<2, true, false>);
     describe("W2 M32 RedAsync", rt_moe_decode_w2_lpt_redasync_kernel<2, true, true>);
@@ -822,6 +830,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::printf("%s, %d SMs\n", prop.name, prop.multiProcessorCount);
+    if (moe::I != kMoeInterPerRank) {
+        Ms = {8, 9, 12, 16, 17, 24, 32, 33, 40, 48, 64};
+        moe::Fixture f;
+        moe::parity(f);
+        std::printf("PASS every output byte identical at expert width %d\n", moe::I);
+        return 0;
+    }
     if (argc > 1 && !std::strcmp(argv[1], "--m64")) {
         M64 = true;
         Ms = {17, 24, 32, 36, 40, 48, 56, 64};
