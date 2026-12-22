@@ -84,6 +84,11 @@ $(BUILD)/test_tp_layout_host: tests/test_tp_layout_host.cpp include/ds41_l2pf_wi
 $(BUILD)/test_ring3_host: tests/test_ring3_host.cpp src/gpu_direct_ring.cpp include/ds41_ring3.hpp include/ds41_mesh3.hpp include/ds41_tp_layout.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_ring3_host.cpp src/gpu_direct_ring.cpp -o $@
 
+# Four-rank wire trace against recorded digests. `--dump` prints it for a comparison of two trees.
+$(BUILD)/test_ring_wire_trace_host: tests/test_ring_wire_trace_host.cpp src/gpu_direct_ring.cpp include/ds41_ring3.hpp include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/test_ring_wire_trace_host.cpp src/gpu_direct_ring.cpp -o $@
+test-host: $(BUILD)/test_ring_wire_trace_host
+
 $(BUILD)/test_moe_w2_geom_host: tests/test_moe_w2_geom_host.cpp include/ds41_moe_w2_geom.hpp include/ds41_tp_layout.hpp include/ds41_kv_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -99,9 +104,10 @@ test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_m
 
 # TP3 (world_size 3) host tests only; test-host runs them too.
 .PHONY: test-tp3
-test-tp3: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_p18b_ced_engram_hybrid_host
+test-tp3: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_ring_wire_trace_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_p18b_ced_engram_hybrid_host
 	./$(BUILD)/test_tp_layout_host
 	./$(BUILD)/test_ring3_host
+	./$(BUILD)/test_ring_wire_trace_host
 	./$(BUILD)/test_moe_w2_geom_host
 	./$(BUILD)/test_tp3_routing_host
 	python3 -B tests/test_tp3_offsets_host.py
@@ -738,6 +744,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_conc_unify_host
 	./$(BUILD)/test_tp_layout_host
 	./$(BUILD)/test_ring3_host
+	./$(BUILD)/test_ring_wire_trace_host
 	./$(BUILD)/test_moe_w2_geom_host
 	./$(BUILD)/test_tp3_routing_host
 	python3 -B tests/test_tp3_offsets_host.py
