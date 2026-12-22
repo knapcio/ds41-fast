@@ -141,8 +141,8 @@ static void test_flag_off_is_legacy() {
         const int n = static_cast<int>(rng() % 9);
         for (int i = 0; i < n; ++i) {
             const int32_t total = (rng() % 3) ? 513 + static_cast<int32_t>(rng() % 140000) : 1 + static_cast<int32_t>(rng() % 512);
-            q.push_back({static_cast<uint64_t>(i * 3 + 1), static_cast<int32_t>(rng() % static_cast<uint32_t>(total + 1)), total, rng() % 60u,
-                         rng() % 4u ? 0 : 1 + static_cast<int32_t>(rng() % 60000u)});
+            q.push_back({static_cast<uint64_t>(i * 3 + 1), static_cast<int32_t>(rng() % static_cast<uint32_t>(total + 1)), total,
+                         static_cast<uint32_t>(rng() % 60u), rng() % 4u ? 0 : 1 + static_cast<int32_t>(rng() % 60000u)});
         }
         std::shuffle(q.begin(), q.end(), rng);
         const auto want = legacy_plan(q, kChunk, kShort, 16, &a);
