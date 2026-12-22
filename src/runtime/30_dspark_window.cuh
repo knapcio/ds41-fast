@@ -1395,6 +1395,7 @@ ds41::lmhead_g16::HeadCaps Ds41Tp4Runtime::lm_head_caps() const noexcept {
     c.bf16_head     = hw.dtype == ds41::pack::DTYPE_BF16 && hw.rows <= cert_head_rows_;
     c.certified     = env_batch_invariant_exact() == 0 || env_cert_int8_in_binv();
     c.g16           = lmhead_g16_enabled_ && weights_->lmhead_g16().vocab_local == hw.rows;
+    c.g16_max_rows  = lmhead_g16_max_rows_;
     c.int8          = int8 != nullptr && int8->vocab_local == hw.rows;
     c.int8_max_m    = cert_int8_max_m_;
     return c;
@@ -1427,11 +1428,11 @@ void Ds41Tp4Runtime::prepare_lm_head(int rows, bool needs_all_logits) {
         (void)cudaGetLastError();
         lmhead_int8_refused_ = true;
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1: no INT8 LM head above %d rows (%s), using the BF16 head there\n",
-                     weights_->rank(), ds41::lmhead_g16::kMaxRows, err.empty() ? "packed table missing" : err.c_str());
+                     weights_->rank(), lmhead_g16_max_rows_, err.empty() ? "packed table missing" : err.c_str());
         return;
     }
     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1: INT8 LM head resident for passes above %d rows (+%llu MiB)\n",
-                 weights_->rank(), ds41::lmhead_g16::kMaxRows, static_cast<unsigned long long>(need_mib));
+                 weights_->rank(), lmhead_g16_max_rows_, static_cast<unsigned long long>(need_mib));
 }
 
 const CertInt8HeadView* Ds41Tp4Runtime::active_dspark_int8_head() const noexcept {

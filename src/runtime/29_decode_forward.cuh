@@ -360,9 +360,9 @@ bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) 
     p.n_surv     = d_cert_n_surv_;
     p.sms        = sm_count_;
     p.scan_warps = lmhead_g16_warps_;
-    p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_);
+    p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_, M);
     p.wire       = d_g16_thresholds_;
-    p.gathered   = d_g16_thresholds_ + ds41::lmhead_g16::kMaxRows;
+    p.gathered   = d_g16_thresholds_ + lmhead_g16_max_rows_;
     p.out_s      = d_arg_scores_;
     p.out_id     = d_arg_ids_;
     p.stream     = stream_;

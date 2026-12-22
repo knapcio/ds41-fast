@@ -1446,6 +1446,12 @@ $(BUILD)/bench_lmhead_g16_2stage_gpu: tests/bench_lmhead_g16_2stage_gpu.cu $(wil
 bench-lmhead-g16-gpu: $(BUILD)/bench_lmhead_g16_2stage_gpu
 	./$< $(LMHEAD_G16_ARGS)
 
+# DS41_LMHEAD_G16_MAX_M=64: the same head at M = 17, 24, 32, 36, 40, 48, 56, 64, exactness and time. Takes
+# LMHEAD_G16_ARGS too; synthetic weights without them.
+.PHONY: test-m64-fast-g16-gpu
+test-m64-fast-g16-gpu: $(BUILD)/bench_lmhead_g16_2stage_gpu
+	./$(BUILD)/bench_lmhead_g16_2stage_gpu --wide $(LMHEAD_G16_ARGS)
+
 .PHONY: test-p38a-gpu
 $(BUILD)/test_p38a_decode_ar_wo_gpu: tests/test_p38a_decode_ar_wo_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@

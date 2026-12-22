@@ -1088,7 +1088,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_pdl_enabled());
                 local_agree.binary_digest_u64 = ds41::lmhead_g16::fold_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_g16_enabled(),
-                    eng->tp4_runtime.lm_head_caps().certified);
+                    eng->tp4_runtime.lm_head_caps().certified, eng->tp4_runtime.lmhead_g16_max_rows());
                 const uint64_t clt_startup_tag = eng->tp4_runtime.cublaslt_startup_tag();
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &clt_startup_tag, sizeof(clt_startup_tag));

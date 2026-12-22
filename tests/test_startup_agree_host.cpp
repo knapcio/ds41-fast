@@ -598,6 +598,18 @@ int main() {
         // DS41_CERT_INT8_IN_BINV=0 on one rank only: it would take the dense head and skip the exchange.
         const uint64_t g16_dense_d = ds41::lmhead_g16::fold_startup_agreement(base_d, true, false);
         CHECK(g16_dense_d != g16_d && g16_dense_d != base_d);
+        // DS41_LMHEAD_G16_MAX_M: 16 rows are the digest from before the flag, every other limit is its own.
+        CHECK(ds41::lmhead_g16::fold_startup_agreement(base_d, true, true, 16) == g16_d);
+        CHECK(ds41::lmhead_g16::fold_startup_agreement(base_d, false, true, 64) == base_d);
+        for (int rows : {17, 32, 48, 64}) {
+            const uint64_t d = ds41::lmhead_g16::fold_startup_agreement(base_d, true, true, rows);
+            CHECK(d != g16_d && d != base_d && d != ds41::lmhead_g16::fold_startup_agreement(base_d, true, true, rows - 1));
+            auto c_rows = make_cluster(true);
+            for (auto& r : c_rows) r.binary_digest_u64 = d;
+            CHECK(ds41::verify_cluster_agreement(c_rows.data(), 4, &err));
+            c_rows[1].binary_digest_u64 = g16_d; // would miss the exchange of a wide pass
+            assert_fails_with(c_rows, "rank 1", "binary_digest_u64");
+        }
         auto c_dense = make_cluster(true);
         for (auto& r : c_dense) r.binary_digest_u64 = g16_d;
         c_dense[2].binary_digest_u64 = g16_dense_d;

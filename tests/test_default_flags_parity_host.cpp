@@ -151,6 +151,7 @@ int main() {
         "DS41_CONC_UNIFY",
         "DS41_C1_RDMA_STRIPE",
         "DS41_LMHEAD_G16",
+        "DS41_LMHEAD_G16_MAX_M",
         "DS41_MULTISLOT_SYNC_OPT",
         "DS41_PREFILL_SRTF",
         "DS41_C64_COPY_ONLY",
@@ -296,6 +297,7 @@ int main() {
     assert(ds41::predraft_p27d::env_dspark_k7_protect_mask() == true);
     assert(ds41::wormhole::c1_rdma_stripe_env() == false);
     assert(ds41::lmhead_g16::env_enabled() == true);
+    assert(ds41::lmhead_g16::env_max_rows() == 16);
     // Sequence-parallel prefill starts at 640 rows. BINV=1 can raise that, but not lower it.
     for (const auto& [text, binv0, binv1] : {std::tuple<const char*, int, int>{nullptr, 640, 640}, {"", 640, 640},
                                              {"1025", 1025, 1025}, {"300", 300, 640}, {"0", 256, 640}, {"8192", 8192, 8192}}) {

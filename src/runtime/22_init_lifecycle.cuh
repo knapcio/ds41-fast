@@ -1066,21 +1066,24 @@ bool Ds41Tp4Runtime::init(
     lmhead_int8_refused_ = false;
     if (weights_->has_lmhead_g16()) {
         namespace g16 = ds41::lmhead_g16;
-        const size_t have = static_cast<size_t>(cert_int8_max_m_) * cert_head_rows_ * sizeof(double);
-        if (g16::scratch_layout(sm_count_).bytes > have || g16::kSurvivorInts > static_cast<size_t>(16) * cert_head_rows_) {
+        const int max_rows = g16::env_max_rows();
+        const size_t scratch   = static_cast<size_t>(cert_int8_max_m_) * cert_head_rows_ * sizeof(double);
+        const size_t survivors = static_cast<size_t>(16) * cert_head_rows_ * sizeof(int32_t);
+        if (max_rows > cert_int8_max_m_ || !g16::buffers_fit(sm_count_, max_rows, scratch, survivors)) {
             if (err_out) *err_out = "DS41_LMHEAD_G16=1: LM head scratch too small for this GPU";
             destroy();
             return false;
         }
-        if (!check_cuda(g16rt::configure(), "g16 LM head shared memory", err_out) ||
-            !alloc_z(&d_g16_thresholds_, static_cast<size_t>(1 + g16::kRanks) * g16::kMaxRows * sizeof(float), "d_g16_thresholds")) {
+        if (!check_cuda(g16rt::configure(max_rows), "g16 LM head shared memory", err_out) ||
+            !alloc_z(&d_g16_thresholds_, static_cast<size_t>(1 + g16::kRanks) * max_rows * sizeof(float), "d_g16_thresholds")) {
             destroy();
             return false;
         }
-        lmhead_g16_warps_   = g16::env_scan_warps();
-        lmhead_g16_enabled_ = true;
+        lmhead_g16_warps_    = g16::env_scan_warps();
+        lmhead_g16_max_rows_ = max_rows;
+        lmhead_g16_enabled_  = true;
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head up to %d rows, %d warps per scan CTA)\n",
-                     weights_->rank(), g16::kMaxRows, lmhead_g16_warps_);
+                     weights_->rank(), max_rows, lmhead_g16_warps_);
     }
     prefill_superbatch_enabled_ = env_prefill_superbatch();
     if (lmhead_pdl_enabled_) {

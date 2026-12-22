@@ -225,8 +225,8 @@
 1 ds41_l2pf_windows.hpp: kW1QkvMaxM = 8
 1 ds41_l2pf_windows.hpp: kW1TailMinM = 4
 1 ds41_lmhead_g16_rt.hpp: kMaxScanWarps = 24
+1 ds41_lmhead_g16_rt.hpp: kMaxWideRows = 64
 1 ds41_lmhead_g16_rt.hpp: rows <= c.int8_max_m
-1 ds41_lmhead_g16_rt.hpp: rows <= kMaxRows
 1 ds41_prefill_attn_opt.cuh: kNarrowMaxRows = 128
 1 ds41_prefill_attn_opt.cuh: rows <= kNarrowMaxRows
 1 ds41_prefill_cdfp16_gate.hpp: M >= 12288
