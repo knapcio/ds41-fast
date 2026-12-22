@@ -71,6 +71,7 @@
 #include "ds41_pb_cert_bv.hpp"
 #include "ds41_propcal.hpp"
 #include "ds41_prefill_pingpong.hpp"
+#include "ds41_l20_ckpt.hpp"
 #include "ds41_prefill_swa_boundary.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
@@ -2526,6 +2527,20 @@ public:
         int keep_len,
         std::string* err_out = nullptr
     );
+    // DS41_L20_CKPT (include/ds41_l20_ckpt.hpp). The slot holds [0, boundary) of the donor's pages
+    // (share_prefix_pages). prepare_l20_resume() is rank-local and may fail on one rank: vote, then either
+    // call rollback_l20_resume() and reset the slot everywhere, or call run_l20_resume() everywhere. That one
+    // uses the ring; like a forward, its failure is fatal. Afterwards prefill [boundary, prompt_len) as from a
+    // checkpoint.
+    bool prepare_l20_resume(int slot_id, int donor_slot, int boundary, int prompt_len, std::string* err_out = nullptr);
+    void rollback_l20_resume() noexcept { ds41::l20_ckpt::rollback(l20_store_, l20_resume_); }
+    bool run_l20_resume(int slot_id, std::string* err_out = nullptr);
+    ds41::l20_ckpt::Meta l20_ckpt_meta(int slot_id) const;
+    // `child_slot` was given the first hit_len tokens of `donor_slot` by other means.
+    void l20_ckpt_inherit(int child_slot, int donor_slot, int hit_len);
+    bool l20_ckpt_active() const noexcept { return l20_store_.ready(); }
+    uint64_t l20_ckpt_startup_tag() const noexcept;
+    const ds41::l20_ckpt::Store& l20_ckpt_store() const noexcept { return l20_store_; }
     // One host collective: every rank contributes local_ok. Returns false only if the transport
     // failed; *all_ok tells whether every rank reported success.
     bool vote_all_ranks(bool local_ok, bool* all_ok);
@@ -3419,6 +3434,38 @@ private:
     bool           p32k_handoff_l20_active_ = false;
     ds41::pingpong::ModeSelectionResult p32k_handoff_pp_sel_{};
     bool           p32k_handoff_glp_folded_ = false;
+
+    // DS41_L20_CKPT: one buffer per rank, carved up by l20_store_.
+    struct L20Capture {
+        std::shared_ptr<ds41::l20_ckpt::Piece> piece;
+        int      slot = -1;
+        uint64_t epoch = 0;
+        std::array<uint32_t, ds41::l20_ckpt::kMaxBoundaries> layers{}; // encoder layers copied, one bit each
+        bool     frontier = false;
+        bool     copy_failed = false;
+    };
+    // Every forward has its own capture; a decode step inside a suspended chunk has none.
+    struct L20CaptureScope {
+        Ds41Tp4Runtime* rt;
+        L20Capture*     outer;
+        L20Capture      own{};
+        L20CaptureScope(Ds41Tp4Runtime* r, bool keep_outer) noexcept : rt(r), outer(r->l20_cap_) {
+            if (!keep_outer) rt->l20_cap_ = nullptr;
+        }
+        ~L20CaptureScope() { rt->l20_cap_ = outer; }
+    };
+    bool init_l20_ckpt(std::string* err_out);
+    void l20_begin_capture(L20Capture& cap, int slot, const ds41::l20_ckpt::ChunkShape& shape, uint32_t prompt_total_len);
+    void l20_tap_window(int layer, const int32_t* slot_ids, const int32_t* positions, int m,
+                        const uint8_t* mxfp8, const __nv_bfloat16* bf16);
+    bool l20_capture_frontier(std::string* err_out);
+    void l20_publish_capture();
+    ds41::l20_ckpt::Store l20_store_;
+    uint8_t*       d_l20_ckpt_ = nullptr;
+    L20Capture*    l20_cap_ = nullptr;
+    ds41::l20_ckpt::Resume l20_resume_{};
+    bool           l20_frontier_active_ = false; // one-shot: d_h4_a_ holds the rows on entry to layer 20
+    bool           l20_incomplete_logged_ = false;
 
     // Pass 15M / Pass 24B: Encoder (L0..L19) + Decoder Cyclic-4 (L20..L36) CQSP-64 full-64-head views
     // (0 extra bytes when rank*.ds41 is unsharded; lazy AllGather + independent fail-closed RAM check if sharded!)

@@ -2309,6 +2309,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             eff_inline_win_p0, kv_pool_.d_slot_swa_src());
     }
 
+    l20_tap_window(layer_id, h_slot_ids, h_positions, M, kv_mxfp8_all, d_kv_win_cur_);
     // Commit current batch sliding-window KV (all M = W_in(L) rows!) into ring buffer AFTER attention finishes!
     // Pass 27C: Skipped when already fused into `lctx_csa2_flash_split_merge_kernel` (`hd == 0`, 0-ULP exact!).
     if (!ring_committed_in_attn) {

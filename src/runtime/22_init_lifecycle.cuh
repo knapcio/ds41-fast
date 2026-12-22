@@ -2019,7 +2019,8 @@ bool Ds41Tp4Runtime::init(
         return rt.prewarm_prefill_cluster_agreed(error);
     };
 
-    if (!check_cuda(cudaStreamSynchronize(stream_), "Ds41Tp4Runtime::init final sync", err_out)) {
+    if (!init_l20_ckpt(err_out) ||
+        !check_cuda(cudaStreamSynchronize(stream_), "Ds41Tp4Runtime::init final sync", err_out)) {
         destroy();
         return false;
     }
@@ -2904,6 +2905,10 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_batch_win_prev_); freep(d_slot_base_pos_);
     freep(d_h4_a_); freep(d_h4_b_);
     freep(d_slice_sum_);
+    l20_resume_ = ds41::l20_ckpt::Resume{};
+    l20_cap_ = nullptr;
+    l20_store_ = ds41::l20_ckpt::Store{};
+    freep(d_l20_ckpt_);
     prefill_slice_cuts_ = nullptr;
     prefill_slice_yield_ = nullptr;
     freep(d_pre_mix_a_); freep(d_pre_mix_b_);
