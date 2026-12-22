@@ -40,7 +40,7 @@ Fixes silently wrong attention context in v0.13.0. **Update all four nodes.** Un
 
 ### Tests
 
-- **Mixed chunk sizes:** the choice of kernel and the certificate bookkeeping are now in functions that the runtime and the tests share, so removing the fix fails the tests. `tests/test_p16e_indexer_host.cpp` runs large, small and unevenly split chunks of one slot and of two slots on one certificate workspace per rank. `make test-prefill-indexer-fallback-gpu` runs such sequences through the real kernels on a GB10 and compares every top-512 index with `DS41_PREFILL_INDEXER_Q8=0`; it has not been run yet. Both also run the v0.13.0 bookkeeping as a control and require it to fail.
+- **Mixed chunk sizes:** the choice of kernel and the certificate bookkeeping are now in functions that the runtime and the tests share, so removing the fix fails the tests. `tests/test_p16e_indexer_host.cpp` runs large, small and unevenly split chunks of one slot and of two slots on one certificate workspace per rank. `make test-prefill-indexer-fallback-gpu` runs such sequences through the real kernels on a GB10 and compares every top-512 index with `DS41_PREFILL_INDEXER_Q8=0`; verified on GB10 with both CUDA 13.5 and CUDA 13.0 (0 of 80,933,376 top-512 indices differ across same-slot, two-slot and uneven-chunk sequences, vs 1.27–2.29M differing under v0.13.0 bookkeeping; `compute-sanitizer --tool synccheck`: 0 errors; full 20-scene Q8 suite: 0 diffs). Both also run the v0.13.0 bookkeeping as a control and require it to fail.
 - **Launcher:** the old-binary warning now also names v0.13.0 files.
 
 ## v0.13.0 — 2026-12-22
