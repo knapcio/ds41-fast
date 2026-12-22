@@ -178,6 +178,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PREFILL_SLICE_FORCE` | `0` | test only | Fixed cut mask |
 | `DS41_PREFILL_SLICE_LOG` | `0` | test only | One line per sliced chunk |
 | `DS41_PROFILED_BUDGET_SWEEP` | `0` | test only | Calibration run |
+| `DS41_TP3_COST_SCALE` | `0` | opt-in | Three nodes: estimated three-rank step times in the draft planners |
 | `DS41_NVME_KV_VERIFY` | `0` | test only | GPU readback after a restore |
 | `DS41_VISION_CACHE_VERIFY` | `0` | test only | Re-encodes cached images |
 | `DS41_ENGRAM_STALL_LOG` | `0` | test only | One log line per rank for each of the first 50 decode steps of a response |
@@ -354,6 +355,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_DSPARK_C8_ADAPT_BLK` | `1` | Default-on under `DS41_CONC_UNIFY=1` since v0.13.0 (`0` disables), at 8 to 16 concurrent requests: each step drafts one block of 3, 5 or 7 tokens for the whole batch, chosen from the mean recent accepted run of its requests, instead of the fixed `DS41_DSPARK_C16_BLK`. From 8 requests up, history copies may also use up to 8 tokens; the verify budget prices them by how often that request's copies held. Above 16 requests the verify-row budget already limits the draft depth, so the block does not change. |
 | `DS41_DSPARK_C2_ADAPT_K7` | `1` | Default-on under `DS41_CONC_UNIFY=1` since v0.13.0 (`0` disables), at 2 to 7 concurrent requests: a request whose recent steps accepted (almost) whole blocks drafts 7 tokens until its acceptance drops. The other requests keep their depth. |
 | `DS41_PROFILED_BUDGET_SWEEP` | `0` | Calibration only: cycles the verify batch size and logs each step time on rank 0. |
+| `DS41_TP3_COST_SCALE` | `0` | Opt-in (`1`), three nodes only, same value on all ranks (startup agreement). The draft planners choose how much to verify from step times measured on four nodes. This scales them by the larger shards of three nodes: first row x1.2, every further row x1.4, sibling and continuation rows x4/3, long context x1.5. These are estimates, no three-node step has been timed yet. Measured values in `DS41_C1_TREE_COST_V2_MS`, `DS41_C1_TREE_V2_SIBLING_MS`, `DS41_C1_TREE_V2_CONT_MS`, `DS41_C1_TREE_FLOOR_MS` and `DS41_PROFILED_BUDGET_TABLE` still win. Output does not change, only speed. |
 | `DS41_B18_LEAD_CUTOFF` | `0` | Drafting stops for a request more than this many tokens ahead of a peer with a similar `max_tokens`. `0` = no limit (default since v0.7.9; was `16`). |
 | `DS41_B18_STRAGGLER_FLOOR` | `1` | Smallest draft priority of a request ahead of its peers. `1` = equal priority (default since v0.7.9; was `0.02`). |
 | `DS41_B18_BUDGET_C4` | `20` | PB-B18 verify row budget anchor at concurrency 4. |

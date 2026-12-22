@@ -28,6 +28,10 @@ DS41_CUT_HD bool eligible(bool enabled, bool binv, bverify::SpecVerifyMode mode)
     return enabled && binv && mode == bverify::SpecVerifyMode::Gumbel;
 }
 
+// The planner runs on rank 0. Its route history comes from the router taps of rank 0, which hold all 384
+// experts at any world size, and the workers receive the finished tree.
+constexpr bool eligible_ranks(int world) noexcept { return world == 3 || world == 4; }
+
 inline bool routing_sam_chain_enabled() noexcept {
     const char* v = std::getenv("DS41_C1_ROUTING_SAM_CHAIN");
     return v && std::strcmp(v, "1") == 0;
@@ -546,9 +550,9 @@ inline constexpr double prior(int k, int forks, int cont = 0,
     return Cost::union_size(k + cont) + forks * sibling_experts;
 }
 
-inline int64_t step_us(top16_bayes::RenewalCostUs prices, double experts) noexcept {
-    return std::max<int64_t>(0, prices.step_us(5, 0) - std::llround(expert_us * prior(5, 0)))
-           + std::llround(expert_us * experts);
+inline int64_t step_us(top16_bayes::RenewalCostUs prices, double experts, double us_per_expert = expert_us) noexcept {
+    return std::max<int64_t>(0, prices.step_us(5, 0) - std::llround(us_per_expert * prior(5, 0)))
+           + std::llround(us_per_expert * experts);
 }
 
 struct Routes {
@@ -636,6 +640,7 @@ struct Planner {
     c1::TreeCostV2Config cost_v2{};
     int64_t kv_delta_us = 0;
     const double* plant_t_ms = nullptr;
+    double us_per_expert = expert_us; // one routed expert of this rank in all layers
     float primary[Cost::max_k]{}, second[Cost::max_k]{}, third[Cost::max_k]{};
     const Routes* chain[max_rows]{};
     const Routes* alt[2*Cost::max_k]{};
@@ -699,17 +704,17 @@ struct Planner {
             }
             int chosen[c1::TreeBudget::max_forks]{};
             const double sib_exp_eff = cost_v2.enabled
-                ? (cost_v2.sibling_ms * 1000.0 / expert_us)
+                ? (cost_v2.sibling_ms * 1000.0 / us_per_expert)
                 : Cost::sibling;
             const int64_t min_us = cost_v2.enabled
                 ? std::max<int64_t>(0, static_cast<int64_t>(0.75 * static_cast<double>(cost_v2.sibling_us())) - 1)
-                : static_cast<int64_t>(.75 * Cost::sibling * expert_us);
+                : static_cast<int64_t>(.75 * Cost::sibling * us_per_expert);
             auto search = [&](auto&& self, int first, int f, int c, float extra, const Union& u) -> void {
                 const int64_t total_us = cost_v2.enabled
                     ? (cost_v2.step_us(k, f, c, kv_delta_us,
-                                       std::llround(expert_us * u.correction(sib_exp_eff)),
+                                       std::llround(us_per_expert * u.correction(sib_exp_eff)),
                                        plant_t_ms) + setup)
-                    : (step_us(prices, prior(k, f, c) + u.correction()) + setup);
+                    : (step_us(prices, prior(k, f, c) + u.correction(), us_per_expert) + setup);
                 const auto rate = Rate::from(emit + extra, total_us);
                 if (c1_dink::better_tree(rate, best_rate, hurdle)) {
                     best_rate = rate;

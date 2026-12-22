@@ -22,6 +22,7 @@
 
 #include "ds41_c1_decode.hpp"
 #include "ds41_top16_bayes_weights.hpp"
+#include "ds41_tp3_cost_scale.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -240,21 +241,31 @@ struct TreeCostV2Config {
         return true;
     }
 
-    static TreeCostV2Config from_env() noexcept {
+    // The environment is read after this, so an explicit value always wins.
+    void scale_defaults(const tp3_cost::Scale& s) noexcept {
+        if (!s.on()) return;
+        for (int m = 1; m <= kMaxM; ++m) step_ms[m] = s.step(kDefaultStepMs[m], kDefaultStepMs[1]);
+        sibling_ms = kDefaultSiblingMs * s.expert;
+        cont_ms    = kDefaultContMs * s.expert;
+        init_tps   = kDefaultInitTps * kDefaultStepMs[6] / step_ms[6]; // K = 5
+    }
+
+    static TreeCostV2Config from_env(const tp3_cost::Scale& scale = {}) noexcept {
         TreeCostV2Config cfg{};
+        cfg.scale_defaults(scale);
         cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
         cfg.bias_correct    = parse_bool("DS41_C1_TREE_V2_BIAS_CORRECT", true);
         cfg.plant_id        = opt_in(std::getenv("DS41_C1_TREE_V2_PLANT_ID"));
-        cfg.sibling_ms      = parse_double("DS41_C1_TREE_V2_SIBLING_MS", kDefaultSiblingMs, 0.50, 5.00);
-        cfg.cont_ms         = parse_double("DS41_C1_TREE_V2_CONT_MS", kDefaultContMs, 0.50, 5.00);
+        cfg.sibling_ms      = parse_double("DS41_C1_TREE_V2_SIBLING_MS", cfg.sibling_ms, 0.50, 5.00);
+        cfg.cont_ms         = parse_double("DS41_C1_TREE_V2_CONT_MS", cfg.cont_ms, 0.50, 5.00);
         cfg.renewal_alpha   = parse_double("DS41_C1_TREE_V2_RENEWAL_ALPHA", kDefaultRenewalAlpha, 0.50, 1.25);
         cfg.bias_lo         = parse_double("DS41_C1_TREE_V2_BIAS_LO", kDefaultBiasLo, 0.30, 1.00);
         cfg.bias_hi         = parse_double("DS41_C1_TREE_V2_BIAS_HI", kDefaultBiasHi, 1.00, 1.50);
         cfg.bias_prior_spec = parse_double("DS41_C1_TREE_V2_BIAS_PRIOR_SPEC", kDefaultBiasPriorSpec, 0.05, 5.00);
         cfg.ema_decay       = parse_double("DS41_C1_TREE_V2_EMA_DECAY", kDefaultEmaDecay, 0.01, 0.50);
         cfg.prior_weight    = parse_double("DS41_C1_TREE_V2_PRIOR_WEIGHT", kDefaultPriorWeight, 1.0, 50.0);
-        cfg.init_tps        = parse_double("DS41_C1_TREE_V2_INIT_TPS", kDefaultInitTps, 20.0, 200.0);
+        cfg.init_tps        = parse_double("DS41_C1_TREE_V2_INIT_TPS", cfg.init_tps, 20.0, 200.0);
         cfg.min_tps         = parse_double("DS41_C1_TREE_V2_MIN_TPS", kDefaultMinTps, 5.0, 150.0);
         cfg.max_tps         = parse_double("DS41_C1_TREE_V2_MAX_TPS", kDefaultMaxTps, cfg.min_tps, 400.0);
         cfg.plant_alpha     = parse_double("DS41_C1_TREE_V2_PLANT_ALPHA", kDefaultPlantAlpha, 0.01, 0.50);

@@ -25,13 +25,28 @@ constexpr bool p13c_width(int inter_rank) noexcept {
     return inter_rank == 512 || inter_rank == 576 || inter_rank == kTp3InterPerRank;
 }
 
-// Widths with LPT and wormhole kernels. 768 has neither: their W2 launchers have no such instance.
+// Widths with LPT kernels. 768 has the split pair at modes 0 and 1 only (lpt_mode_768 below), one wave.
 constexpr bool lpt_width(int inter_rank) noexcept {
+    return inter_rank == 512 || inter_rank == kMoeInterPerRank || inter_rank == kTp3InterPerRank;
+}
+
+// Widths with the M <= 8 row tiles (DS41_C1_W1W3, DS41_C1_W2) and the RedAsync overlap of W1/W3 and W2.
+constexpr bool c1_width(int inter_rank) noexcept { return c1::supports_width(inter_rank); }
+
+// Widths with the 2-wave and 4-wave wormhole W2. Both protocols are for four ranks.
+constexpr bool wormhole_width(int inter_rank) noexcept {
     return inter_rank == 512 || inter_rank == kMoeInterPerRank;
 }
 
-// Width 768 runs p13c at every M: no other W2 kernel is built for it, and only p13c lets the pair buffer
-// stay capped (pair_out_rows below). So no routing switch may turn it off.
+// Widths with the DSpark router, W1/W3 and W2 kernels of the fast draft body. The M3 chain needs c1_width.
+constexpr bool dspark_width(int inter_rank) noexcept { return p13c_width(inter_rank); }
+
+// LPT without a two-wave sink.
+constexpr bool one_wave_only(int inter_rank) noexcept { return lpt_width(inter_rank) && !wormhole_width(inter_rank); }
+
+// Width 768 always has the p13c schedule: the legacy kernels need one pair row per (token, expert), and
+// the pair buffer is capped (pair_out_rows below). So no routing switch may turn it off. LPT may still
+// take over the pass.
 constexpr bool p13c_only(int inter_rank, int hidden) noexcept {
     return inter_rank == kTp3InterPerRank && (hidden & 63) == 0;
 }
@@ -55,7 +70,17 @@ constexpr const char* w2_path_name(W2Path p) noexcept {
     return p == W2Path::Lpt ? "LPT" : (p == W2Path::Wormhole ? "wormhole" : "p13c");
 }
 constexpr bool has_w2_kernel(W2Path p, int inter_rank) noexcept {
-    return p == W2Path::P13c ? p13c_width(inter_rank) : lpt_width(inter_rank);
+    return p == W2Path::P13c ? p13c_width(inter_rank)
+         : p == W2Path::Lpt  ? lpt_width(inter_rank) : wormhole_width(inter_rank);
+}
+
+// LPT mode at width 768. Its 32-row W2 tile needs 40,864 B per CTA, so three CTAs per SM hold only the
+// 16-row tile (28,176 B) of modes 0 (lock-free, needs pair rows) and 1 (tickets, needs none). `mode` is
+// what width 576 would run and `forced` says that a caller or DS41_DECODE_MOE_LPT_MODE asked for it.
+constexpr int lpt_mode_768(int rows, int mode, bool forced) noexcept {
+    if (rows > kMaxVerifyRows) return 1; // the pair buffer ends there
+    if (forced) return mode == 1 || mode == 3 || mode == 4 ? 1 : 0;
+    return rows <= 64 ? 0 : 1; // mode 0 is the one that overlaps W1/W3 and W2
 }
 
 template <int K_DIM>

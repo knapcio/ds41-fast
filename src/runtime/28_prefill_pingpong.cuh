@@ -1964,12 +1964,15 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                             "pp M2 p13c work_ctr memset", err_out)) {
                 return false;
             }
-            ds41::decode_moe_opt::launch_decode_w1w3_p13c(
-                mb.act_fp8, mb.act_sc, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
-                lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
-                lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
-                d_moe_act_fp8_, d_moe_act_sc_, mb.m, H, I_rank, sm_count,
-                d_num_active_, d_moe_work_ctr_ + 0, stream_);
+            if (!check_cuda(ds41::decode_moe_opt::launch_decode_w1w3_p13c(
+                    mb.act_fp8, mb.act_sc, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
+                    lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
+                    lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
+                    d_moe_act_fp8_, d_moe_act_sc_, mb.m, H, I_rank, sm_count,
+                    d_num_active_, d_moe_work_ctr_ + 0, stream_),
+                    "pp M2 p13c w1w3", err_out)) {
+                return false;
+            }
             if (run_shared) {
                 if (!check_cuda(launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                                            mb.m, H, I_sh, 0, 0, stream_),

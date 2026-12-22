@@ -52,6 +52,16 @@ static void test_collectives() {
             assert(!sharded::qkv_weight_span(r, dim, 5121, dim).bytes);
         }
         assert(!sharded::qkv_weight_span(4, dim, kHiddenSize, dim).bytes);
+        // Three ranks: unequal spans that still cover every row once.
+        size_t end = 0;
+        for (int r = 0; r < 3; ++r) {
+            const auto span = sharded::qkv_weight_span(r, dim, kHiddenSize, dim, 3);
+            assert(span.offset == end && span.bytes > 0 && span.bytes % (32 * kHiddenSize) == 0);
+            end += span.bytes;
+        }
+        assert(end == size_t(dim) * kHiddenSize);
+        assert(!sharded::qkv_weight_span(3, dim, kHiddenSize, dim, 3).bytes);
+        assert(!sharded::qkv_weight_span(0, dim, kHiddenSize, dim, 2).bytes);
     }
     assert(local == 2293760 && 3 * local * kNumLayers == 275251200);
 }

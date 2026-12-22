@@ -840,12 +840,14 @@ bool Ds41Tp4Runtime::init(
     // dspark_c16_blk_ was already snapshotted from ds41::conc_unify::EffectiveConfig::from_env() above.
     inflight_dspark_win_slots_.fill(0ULL);
     sharded_max_m_ = 0;
-    if (weights_->world_size() == 4 && comm_.allgather_bf16) {
+    if (ds41::tp::direct_mr_world(weights_->world_size()) && comm_.allgather_bf16) {
         sharded_max_m_ = std::min(std::max(max_M, 1), ds41::m192_fast::shard_scratch_rows(
             decode_m192_mask_, ds41::sharded::kShardScratchMaxM));
-        const size_t shard_cols_max = static_cast<size_t>(kEngramKvOutDim / 4); // 6400 (>= 1280, >= 448)
+        // The widest payload: 6400 columns per row on four ranks, 8544 on three (main_proj and QKV need less).
+        const size_t shard_cols_max = static_cast<size_t>(
+            ds41::sharded::row_shard(kEngramKvOutDim, weights_->rank(), weights_->world_size()).slot);
         const size_t tx_bytes = static_cast<size_t>(sharded_max_m_) * shard_cols_max * sizeof(__nv_bfloat16);
-        const size_t ag_bytes = 4u * tx_bytes;
+        const size_t ag_bytes = static_cast<size_t>(weights_->world_size()) * tx_bytes;
         if (!alloc_z(&d_sharded_ag_tx_, tx_bytes, "d_sharded_ag_tx") ||
             !alloc_z(&d_sharded_ag_buf_, ag_bytes, "d_sharded_ag_buf")) {
             destroy();
@@ -1366,6 +1368,8 @@ bool Ds41Tp4Runtime::init(
 #if CUDART_VERSION >= 12030
             const char* fail_what = nullptr;
             cudaError_t fail_err = cudaSuccess;
+            // A width without these kernels never reaches them, so prepare the ones of width 576 as before.
+            const int redasync_width = ds41::moe_w2::c1_width(inter_rank) ? inter_rank : kMoeInterPerRank;
             fail_err = cudaStreamCreateWithFlags(&s_w2_, cudaStreamNonBlocking);
             if (fail_err != cudaSuccess) {
                 fail_what = "cudaStreamCreateWithFlags s_w2";
@@ -1379,14 +1383,15 @@ bool Ds41Tp4Runtime::init(
                 if (fail_err != cudaSuccess) { fail_what = "cudaEventCreateWithFlags ev_w2_done"; break; }
             }
             if (fail_err == cudaSuccess) {
-                fail_err = ds41::decode_moe_lpt::prepare_c1_pdl_redasync_kernels();
+                fail_err = ds41::decode_moe_lpt::prepare_c1_pdl_redasync_kernels(
+                    ds41::wormhole::c1_rdma_stripe_env(), redasync_width);
                 if (fail_err != cudaSuccess) {
                     fail_what = "prepare_c1_pdl_redasync_kernels";
                 }
             }
             // The same kernels serve 9..32 rows (redasync) and 33..64 rows (redasync64). A capture cannot prepare them.
             if (fail_err == cudaSuccess && (c1_opts.redasync || c1_opts.redasync64)) {
-                fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_kernels();
+                fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_kernels(redasync_width);
                 if (fail_err != cudaSuccess) {
                     fail_what = "prepare_m32_redasync_kernels";
                 }
@@ -1632,9 +1637,9 @@ bool Ds41Tp4Runtime::init(
     }
     if (weights_->world_size() == 3) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: "
-                     "sequence-parallel and ping-pong prefill, W1W3 pipe, LPT and wormhole MoE, Direct-MR wo_b, "
-                     "sharded QKV/Engram/DSpark projections, 4-bit draft head, rank-aligned Engram grid, "
-                     "layer 20 checkpoints, TP4 vision\n", weights_->rank());
+                     "sequence-parallel and ping-pong prefill, W1W3 pipe, wormhole waves, compact Engram gather, "
+                     "layer 20 checkpoints, TP4 vision%s\n", weights_->rank(),
+                     sharded_max_m_ > 0 ? "" : ", sharded QKV/Engram/DSpark projections (they need the GPU ring)");
     }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_csa2_indexer_q4_tc_kernel,          cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);

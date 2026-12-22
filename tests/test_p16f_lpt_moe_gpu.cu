@@ -14,6 +14,9 @@
 //   5. Real cold-L2 GB10 40-layer silicon benchmark (CUDA-Graph & Eager) at
 //      M = 6 (C1), 12 (C2), 16 (C4), 26 (C8), 50 (C16) under realistic
 //      Random-ID Zipf, Tail-Heavy Zipf, and Uniform routing!
+//
+// -DDS41_TEST_INTER=768 runs 1 to 4 at the expert width of three ranks. That width has only the split
+// kernels of modes 0 and 1, so every other mode asked for runs one of these.
 // ============================================================================
 
 #include "ds41_config.h"
@@ -42,6 +45,10 @@ using namespace ds41;
             std::exit(1);                                                           \
         }                                                                           \
     } while (0)
+
+#ifndef DS41_TEST_INTER
+#define DS41_TEST_INTER 576
+#endif
 
 namespace {
 
@@ -305,10 +312,10 @@ int main() {
                 prop.sharedMemPerMultiprocessor / 1024u);
 
     constexpr int H = kHiddenSize;           // 5120
-    constexpr int I_rank = kMoeInterPerRank; // 576
+    constexpr int I_rank = DS41_TEST_INTER;  // 576, or 768 for three ranks
     constexpr int E = kNumRoutedExperts;     // 384
     constexpr int K_blks_H = H / 32;         // 160
-    constexpr int K_blks_I = I_rank / 32;    // 18
+    constexpr int K_blks_I = I_rank / 32;    // 18 or 24
 
     // ------------------------------------------------------------------------
     // 0. Occupancy report for ALL Pass 16F kernels vs P15I baseline
@@ -338,6 +345,8 @@ int main() {
         show_occ("P16F W2-LPT-576<M32,0>",     ds41::decode_moe_lpt::rt_moe_decode_w2_lpt_lockfree_kernel<576, true, false>);
         show_occ("P30A W1W3-Compact DMR2", ds41::decode_moe_lpt::rt_moe_decode_w1w3_lpt_kernel<false, false, 2>, true);
         show_occ("P30A W2-576 M16 LF", ds41::decode_moe_lpt::rt_moe_decode_w2_lpt_kernel<576, false, false, false, 0>, true);
+        show_occ("P30A W2-768 M16 LF", ds41::decode_moe_lpt::rt_moe_decode_w2_lpt_kernel<768, false, false, false, 0>, true);
+        show_occ("P30A W2-768 M16 TK DMR1", ds41::decode_moe_lpt::rt_moe_decode_w2_lpt_kernel<768, false, false, true, 1>, true);
         show_occ("P30A W2-576 M32 TK DMR1", ds41::decode_moe_lpt::rt_moe_decode_w2_lpt_kernel<576, false, true, true, 1>, true);
         show_occ("P30A W2-576 M32 LF DMR2", ds41::decode_moe_lpt::rt_moe_decode_w2_lpt_kernel<576, false, true, false, 2>, true);
         show_occ("P30A W2-512 M32 LF DMR2", ds41::decode_moe_lpt::rt_moe_decode_w2_lpt_kernel<512, false, true, false, 2>, true);
@@ -814,6 +823,10 @@ int main() {
         }
         cudaFree(d_s512); cudaFree(d_o512); cudaFree(d_s512_p); cudaFree(d_o512_p);
         std::printf("[PASS] 4. Raw F8_E8M0 Scales & I_rank=512 0-ULP Parity (M=6,12,16,26,50): 0 BIT DIFFS\n");
+    }
+    if (I_rank != kMoeInterPerRank) {
+        std::printf("\nALL PARITY CHECKS PASSED AT EXPERT WIDTH %d (the benchmarks run at %d)\n", I_rank, kMoeInterPerRank);
+        return 0;
     }
 
     // ========================================================================

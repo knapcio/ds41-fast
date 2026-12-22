@@ -18,6 +18,7 @@
 
 #include "ds41_conc_unify.hpp"
 #include "ds41_decode_m192_fast.hpp"
+#include "ds41_tp3_cost_scale.hpp"
 
 #include <algorithm>
 #include <array>
@@ -134,6 +135,18 @@ struct CostTable {
                ctx_ms_per_1k * ctx / 1000.0f;
     }
 
+    // The overhead stays: most of it is host work, which does not depend on the number of ranks.
+    void scale(const tp3_cost::Scale& s) noexcept {
+        if (!s.on()) return;
+        for (auto& row : ms) {
+            const float one_row = row[0];
+            for (float& v : row) v = static_cast<float>(s.step(v, one_row));
+        }
+        for (float& v : wide_ms) v *= static_cast<float>(s.more_rows);
+        tail_ms_per_row *= static_cast<float>(s.more_rows);
+        ctx_ms_per_1k   *= static_cast<float>(s.context);
+    }
+
     // Reads one non-decreasing list of positive values up to ';' or the end, and moves `s` behind it.
     template <size_t N>
     static bool parse_row(const char*& s, std::array<float, N>& row) noexcept {
@@ -232,7 +245,7 @@ struct Config {
     CostTable cost{};
 
     // The M192 mask is the one the kernels use, read once per process (ds41_decode_m192_fast.hpp).
-    static Config from_env(unsigned m192_mask = ds41::m192_fast::mask()) noexcept {
+    static Config from_env(unsigned m192_mask = ds41::m192_fast::mask(), const tp3_cost::Scale& scale = {}) noexcept {
         Config c;
         const auto cu = ds41::conc_unify::EffectiveConfig::from_env();
         c.enabled   = cu.profiled_budget_enabled;
@@ -240,6 +253,7 @@ struct Config {
         c.max_batch = cu.profiled_budget_max_c;
         c.max_rows  = cu.profiled_budget_max_m;
         c.cost.wide = (m192_mask & ds41::m192_fast::kCostKnots) != 0u;
+        c.cost.scale(scale);
         if (const char* v = std::getenv("DS41_PROFILED_BUDGET_TABLE"); v && *v) c.table_rejected = !c.cost.parse(v);
         return c;
     }

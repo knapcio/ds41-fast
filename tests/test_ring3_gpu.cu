@@ -8,6 +8,7 @@
 //
 //   FP32 AR, BF16 AR, RSAG     every consumer kernel against (r0 + r1) + r2 on the host, bit for bit
 //   BF16 and byte all-gathers  all unpack kernels, also with two chunks in flight
+//   wo_b into the send slot    the Direct-MR sink with 3072, 3072 and 2048 columns, one hop and RSAG
 //   argmax merges              LM head and DSpark, with negative scores only and a fourth row that would win
 //   block verify               both GPU merge rounds against the CPU reference
 //   fused mHC epilogues        against the four-rank kernels with a fourth operand of -0.0f, which adds nothing
@@ -19,10 +20,13 @@
 // Exit code: 0 pass, 1 a difference, 2 no GPU or a CUDA error.
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_block_verify_cuda.cuh"
+#include "ds41_decode_fused.cuh"
 #include "ds41_dspark_fast_body.cuh"
 #include "ds41_dspark_int8_head.cuh"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
+#include "ds41_tp_layout.hpp"
+#include "ds41_wormhole_roce.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -436,6 +440,79 @@ void test_rsag(Ring3& g) {
         }
     }
     std::puts("[PASS] RSAG in thirds");
+}
+
+// The one-wave Direct-MR sink of wo_b: every CTA writes its partial sums into the send slot and the last one signals.
+// The ranks have different numbers of columns. The same kernel without the sink gives the operands.
+void test_direct_wo_b(Ring3& g) {
+    constexpr int kRows = 32;
+    constexpr size_t kCols = 3072;
+    const auto cols = [](int r) { return ds41::tp::attn_shard(r, W).o_mid; };
+    CHECK(cols(0) == int(kCols) && cols(1) == int(kCols) && cols(2) == 2048, "test bug: shards");
+    auto sync = per_rank<ds41::wormhole::WormholeSharedWaveSync>(1);
+    auto a = per_rank<uint8_t>(kRows * kCols), sa = per_rank<uint8_t>(kRows * kCols / 32);
+    auto w = per_rank<uint8_t>(H * kCols), sw = per_rank<uint8_t>(H * kCols / 32);
+    for (int r = 0; r < W; ++r) {
+        const auto fp8 = [&](uint64_t seed, size_t n) { // no NaN codes
+            std::vector<uint8_t> v(n);
+            for (size_t i = 0; i < n; ++i) { v[i] = uint8_t(mix(seed, r, i)); if ((v[i] & 0x7F) == 0x7F) v[i] ^= 1; }
+            return v;
+        };
+        const auto scale = [&](uint64_t seed, size_t n) {
+            std::vector<uint8_t> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = uint8_t(119 + mix(seed, r, i) % 9);
+            return v;
+        };
+        a[r].put(fp8(701, a[r].n)); sa[r].put(scale(702, sa[r].n));
+        w[r].put(fp8(703, w[r].n)); sw[r].put(scale(704, sw[r].n));
+    }
+    const auto launch = [&](int r, float* out, int m, ds41::wormhole::WormholeEpilogueSink sink) {
+        GPU(ds41::decode_fused::launch_wo_b_p12(a[r].p, sa[r].p, w[r].p, sw[r].p, out, m, H, cols(r), 0, cols(r), g.s[r], -1, sink));
+    };
+    size_t other = 0;
+    for (int m : {1, 8, 9, 16, 25, 26, 32}) {
+        const size_t n = size_t(m) * H;
+        std::array<std::vector<float>, W> part;
+        {
+            auto ref = per_rank<float>(n);
+            for (int r = 0; r < W; ++r) launch(r, ref[r].p, m, {});
+            g.sync("wo_b operands");
+            for (int r = 0; r < W; ++r) part[r] = ref[r].get();
+        }
+        std::vector<float> want(n);
+        for (size_t i = 0; i < n; ++i) {
+            const float ab = part[0][i] + part[1][i], bc = part[1][i] + part[2][i];
+            want[i] = ab + part[2][i];
+            other += to_bits(part[0][i] + bc) != to_bits(want[i]);
+        }
+        for (bool rsag : {false, true}) {
+            auto out = per_rank<float>(n + kGuard);
+            auto out16 = per_rank<uint16_t>(n + kGuard);
+            for (int r = 0; r < W; ++r) { out[r].fill(0xA5); out16[r].fill(0xA5); }
+            for (int r = 0; r < W; ++r) {
+                ds41::wormhole::WormholeEpilogueSink sink{};
+                sink.ring_ctrl       = g.ctrl(r);
+                sink.ring_ds         = g.ds(r);
+                sink.wave_sync       = sync[r].p;
+                sink.direct_mr_op    = rsag ? Op::RS_F32_AG_BF16_2ROUND : Op::ALLREDUCE_F32_1HOP;
+                sink.direct_mr_flags = kFlags;
+                sink.direct_mr_1wave = true;
+                launch(r, out[r].p, m, sink);
+            }
+            for (int r = 0; r < W; ++r) {
+                if (rsag) consume_rsag(g, r, 0, out[r].p, out16[r].p, n);
+                else consume_f32(g, r, n > 10240 ? 1 : 0, out[r].p, n);
+            }
+            g.sync("wo_b into the send slot");
+            const auto want16 = bf16_of(want);
+            for (int r = 0; r < W; ++r) {
+                expect_bits(out[r].get(), rsag ? f32_of(want16) : want, label("wo_b", r, n, rsag));
+                if (rsag) expect_bits(out16[r].get(), want16, label("wo_b BF16", r, n));
+            }
+        }
+    }
+    CHECK(other > 1000, "only %zu sums depend on the order", other);
+    std::puts("[PASS] wo_b into the send slot");
 }
 
 void test_allgathers(Ring3& g) {
@@ -924,6 +1001,7 @@ int run() {
         test_allreduce_f32(g);
         test_allreduce_bf16(g);
         test_rsag(g);
+        test_direct_wo_b(g);
         test_allgathers(g);
         test_argmax(g);
         test_verify(g);

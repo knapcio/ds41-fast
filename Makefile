@@ -101,7 +101,7 @@ test-host: $(BUILD)/test_ring_wire_trace_host
 $(BUILD)/test_moe_w2_geom_host: tests/test_moe_w2_geom_host.cpp include/ds41_moe_w2_geom.hpp include/ds41_tp_layout.hpp include/ds41_kv_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-TP3_ROUTING_HOST_DEPS := tests/test_tp3_routing_host.cpp include/ds41_moe_w2_geom.hpp include/ds41_decode_moe_lpt.cuh include/ds41_decode_moe_opt.cuh include/ds41_c1_decode.hpp include/ds41_decode_m32_fast.hpp include/ds41_decode_m192_fast.hpp include/ds41_decode_stage_telemetry.hpp include/ds41_gpu_direct_ring.hpp include/ds41_wormhole_roce.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_conc_unify.hpp include/ds41_config.h include/ds41_pack.h
+TP3_ROUTING_HOST_DEPS := tests/test_tp3_routing_host.cpp include/ds41_moe_w2_geom.hpp include/ds41_decode_moe_lpt.cuh include/ds41_decode_moe_opt.cuh include/ds41_c1_decode.hpp include/ds41_decode_m32_fast.hpp include/ds41_decode_m192_fast.hpp include/ds41_decode_stage_telemetry.hpp include/ds41_gpu_direct_ring.hpp include/ds41_wormhole_roce.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_sharded_reads.cuh include/ds41_tp_layout.hpp include/ds41_conc_unify.hpp include/ds41_config.h include/ds41_pack.h
 $(BUILD)/test_tp3_routing_host: $(TP3_ROUTING_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -222,7 +222,7 @@ $(BUILD)/test_fp4_e2m1_midpoints_host: tests/test_fp4_e2m1_midpoints_host.cpp $(
 $(BUILD)/test_c1_dinkelbach_host: tests/test_c1_dinkelbach_host.cpp include/ds41_c1_dinkelbach.hpp include/ds41_c1_decode.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_c1_dinkelbach_host.cpp -o $@
 
-$(BUILD)/test_c1_tree_cost_v2_host: tests/test_c1_tree_cost_v2_host.cpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_routing_tree.hpp include/ds41_request_spec_state.hpp include/ds41_c1_decode.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_c1_tree_cost_v2_host: tests/test_c1_tree_cost_v2_host.cpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_routing_tree.hpp include/ds41_request_spec_state.hpp include/ds41_c1_decode.hpp include/ds41_tp3_cost_scale.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_c1_tree_cost_v2_host.cpp -o $@
 test-host: $(BUILD)/test_c1_tree_cost_v2_host
 
@@ -276,7 +276,7 @@ $(BUILD)/test_causal_refiner_host: tests/test_causal_refiner_host.cpp include/ds
 $(BUILD)/test_p15r_straggler_sync_host: tests/test_p15r_straggler_sync_host.cpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p15r_straggler_sync_host.cpp -o $@
 
-$(BUILD)/test_profiled_budget_host: tests/test_profiled_budget_host.cpp include/ds41_profiled_budget.hpp include/ds41_decode_m192_fast.hpp include/ds41_conc_unify.hpp | $(BUILD)
+$(BUILD)/test_profiled_budget_host: tests/test_profiled_budget_host.cpp include/ds41_profiled_budget.hpp include/ds41_tp3_cost_scale.hpp include/ds41_decode_m192_fast.hpp include/ds41_conc_unify.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_p16b_w2_host: tests/test_p16b_w2_host.cpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_gpu_direct_ring.hpp include/ds41_config.h | $(BUILD)
@@ -1085,7 +1085,7 @@ $(ASAN_BUILD)/test_mhc_sharded_host: tests/test_mhc_sharded_host.cpp include/ds4
 $(ASAN_BUILD)/test_p17b_mhc_host: tests/test_p17b_mhc_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_p17b_mhc_host.cpp -o $@
 
-$(ASAN_BUILD)/test_c1_tree_cost_v2_host: tests/test_c1_tree_cost_v2_host.cpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_routing_tree.hpp include/ds41_request_spec_state.hpp include/ds41_c1_decode.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_c1_tree_cost_v2_host: tests/test_c1_tree_cost_v2_host.cpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_routing_tree.hpp include/ds41_request_spec_state.hpp include/ds41_c1_decode.hpp include/ds41_tp3_cost_scale.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_c1_tree_cost_v2_host.cpp -o $@
 
 $(ASAN_BUILD)/test_dspark_adapt_blk_host: tests/test_dspark_adapt_blk_host.cpp tests/dspark_accept_replay.inc include/ds41_dspark_adapt_blk.hpp include/ds41_conc_unify.hpp include/ds41_decode_graph.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_prompt_lookup.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
@@ -1768,6 +1768,20 @@ $(BUILD)/test_ring3_gpu: tests/test_ring3_gpu.cu src/gpu_direct_ring.cpp src/run
 
 test-ring3-gpu: $(BUILD)/test_ring3_gpu
 	./$<
+
+# The decode kernels of three ranks on one GB10, bit for bit: split LPT, its overlap for one stream and for
+# 9..64 rows, and the drafter's M3 chain at expert width 768 (the tests of width 576, compiled again), then
+# the reads with uneven row shards. No network and no model pack, about 13 GB.
+TP3_WIDTH_GPU := $(addprefix $(BUILD)/,test_p16f_lpt_moe_768_gpu test_p34a_c1_decode_768_gpu test_m32_fast_768_gpu test_dspark_m3_pdl_768_gpu)
+.PHONY: test-tp3-width-gpu
+$(TP3_WIDTH_GPU): $(BUILD)/%_768_gpu: tests/%_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -DDS41_TEST_INTER=768 $(TP3_WIDTH_DEFS) -Xptxas=--warn-on-spills $< -lpthread -o $@
+$(BUILD)/test_dspark_m3_pdl_768_gpu: TP3_WIDTH_DEFS := -DDS41_RING_TEST_POLL_HOOK
+$(BUILD)/test_tp3_sharded_reads_gpu: tests/test_tp3_sharded_reads_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -lpthread -o $@
+
+test-tp3-width-gpu: $(TP3_WIDTH_GPU) $(BUILD)/test_tp3_sharded_reads_gpu
+	set -e; for t in $^; do ./$$t; done
 
 .PHONY: test-p41f-gpu
 $(BUILD)/test_p41f_attn_router_gpu: tests/test_p41f_attn_router_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)

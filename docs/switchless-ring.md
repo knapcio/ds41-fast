@@ -192,7 +192,12 @@ make test-tp3-shard-oracle-gpu TP3_ORACLE_ARGS="$PACK"     # layers 0 and 20 of 
 
 Projections, attention, W1/W3, logits and sampled tokens must match bit for bit. The three-way sums after `wo_b` and W2 are compared with an exact FP64 sum, and their error may be at most 1.35 times that of four ranks (1.15 is expected, because three ranks round longer partial sums). `--tp4-pack DIR` also checks that a TP4 pack of the same checkpoint holds the same weights. The test ends with the times of the expert kernels at width 768 and 576. Stop the engine on that Spark first: the test needs about 5 GB.
 
-Two more tests cover single parts with three-rank sizes: `make test-p17g-attn-swa-gpu` compares the attention blocks for 24 heads, and `make test-tp3-lmhead-g16-gpu` compares the 4-bit LM head with the BF16 head on all three vocabulary shards.
+More tests cover single parts with three-rank sizes, each on one Spark:
+
+- `make test-ring3-gpu`: the GPU ring with three ranks in one process, reductions, gathers, merges, graph replay, and a slow and a dead rank. Run it before the first start on three nodes.
+- `make test-tp3-width-gpu`: the MoE and drafter kernels for 768-wide experts and the uneven QKV, Engram and drafter shards. Needs about 13 GB.
+- `make test-p17g-attn-swa-gpu`: the attention blocks for 24 heads.
+- `make test-tp3-lmhead-g16-gpu`: the 4-bit LM head against the BF16 head on all three vocabulary shards.
 
 **Launch:**
 
@@ -206,7 +211,7 @@ bash scripts/cluster_3x_stop.sh --config cluster3.conf
 
 Both scripts call the four-node ones with `--world-size 3`, so all other options are the same. Every rank should log `EXPERIMENTAL world_size=3`, and later `READY engine='ds41-fast-sm121a-v0.6-tp3'`.
 
-**Expect it to be slower than four ranks** (not measured yet). Host-side collectives replace the GPU ring, and sequence-parallel prefill, graph capture and the async Engram paths stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
+**Expect it to be slower than four ranks** (not measured yet). Sequence-parallel prefill, the two- and four-wave sends and the compact Engram gather stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
 
 ## Verify (four nodes)
 

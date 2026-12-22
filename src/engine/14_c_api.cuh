@@ -150,7 +150,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->moe_tetris_cfg = ds41::moe_tetris::TetrisConfig::from_env();
         eng->conc_unify_cfg = ds41::conc_unify::EffectiveConfig::from_env();
         eng->c64_k0_min_slots = eng->conc_unify_cfg.c64_k0_min_slots;
-        eng->profiled_budget_cfg = ds41::profiled_budget::Config::from_env();
+        eng->tp3_cost = ds41::tp3_cost::from_env(static_cast<int>(cfg->world_size));
+        if (eng->tp3_cost.on() && cfg->rank == 0) {
+            std::fprintf(stderr, "[ds41_engine] DS41_TP3_COST_SCALE=1: draft planners use step times estimated for "
+                         "three ranks where no measured value is set\n");
+        }
+        eng->profiled_budget_cfg = ds41::profiled_budget::Config::from_env(ds41::m192_fast::mask(), eng->tp3_cost);
         if (eng->profiled_budget_cfg.table_rejected) {
             std::fprintf(stderr, "[ds41_engine] DS41_PROFILED_BUDGET_TABLE is malformed; using the built-in table\n");
         }
@@ -182,14 +187,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->c1_tree_min_k     = ds41::gumbel_top8::env_c1_tree_min_k();
         eng->c1_tree_ratio_plan = ds41::gumbel_top8::env_c1_tree_ratio_plan(eng->batch_invariant_exact);
         eng->c1_routing_tree = ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE"));
-        eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env();
+        eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env(eng->tp3_cost);
         eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
         eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env();
         eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env();
         eng->c1_c2t_calib_cfg = ds41::routing::C2TCalibratorConfig::from_env();
         eng->c1_opt_tree_cfg = ds41::c1::OptTreeConfig::from_env();
         eng->tree_policy = ds41::p36c::TreePolicy::from_env();
-        eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env();
+        eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env(eng->tp3_cost);
         eng->c1_bayes_tree_ctrl.configure_priors(
             static_cast<float>(eng->static_spec_cost.base_step_ms),
             static_cast<float>(eng->static_spec_cost.per_row_ms),
@@ -1177,6 +1182,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     const auto hurdle = ds41::routing::routing_hurdle();
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &hurdle, sizeof(hurdle));
+                }
+                if (eng->tp3_cost.on()) {
+                    constexpr uint32_t tp3_cost_tag = 0x54503343u; // "TP3C"
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &tp3_cost_tag, sizeof(tp3_cost_tag));
                 }
                 if (eng->c1_tree_cost_v2.enabled) {
                     const uint64_t tv2_digest = eng->c1_tree_cost_v2.digest_u64();

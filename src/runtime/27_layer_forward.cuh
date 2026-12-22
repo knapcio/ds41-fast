@@ -562,7 +562,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     });
     auto shard_attn_rx = [&](cudaStream_t s) {
         const auto* dmr_ds = static_cast<const ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
-        const size_t byte_off = mhc_shard_payload_byte_off(M, kQLoraRank / 4 + kHeadDim / 4);
+        const size_t byte_off = mhc_shard_payload_byte_off(M, ds41::sharded::qkv_shard(weights_->rank(), weights_->world_size()).slot());
         rt_mhc_shard_dmr_rx_sinkhorn_kernel<<<1, 128, 0, s>>>(
             dmr_ds, d_mhc_shard_seq_, byte_off, M, d_mhc_rsqrt_,
             lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,

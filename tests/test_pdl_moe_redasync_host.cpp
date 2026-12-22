@@ -106,6 +106,8 @@ int main() {
                        m, ds41::kHiddenSize, ds41::kMoeInterPerRank, true, 0, dmr, true, true, true) == expect);
             assert(!lpt::c1_moe_pdl_redasync_supported(
                        m, ds41::kHiddenSize, ds41::kMoeInterPerRank, true, 0, dmr, true, true, false));
+            assert(lpt::c1_moe_pdl_redasync_supported(
+                       m, ds41::kHiddenSize, ds41::kMoeInterSize / 3, true, 0, dmr, true, true, true) == expect);
         }
     }
     assert(!lpt::c1_moe_pdl_redasync_supported(6, ds41::kHiddenSize, ds41::kMoeInterPerRank, false, 0, 1, true, true, true));

@@ -908,7 +908,7 @@ inline cudaError_t launch_decode_w2_wormhole_p15o(
     int64_t* wave_clock_out = nullptr,
     int pdl_override = -1
 ) {
-    if (!ds41::moe_w2::lpt_width(K)) return cudaErrorInvalidValue;
+    if (!ds41::moe_w2::wormhole_width(K)) return cudaErrorInvalidValue;
     const int max_active = (M * ds41::kTopK < ds41::kNumRoutedExperts) ? (M * ds41::kTopK) : ds41::kNumRoutedExperts;
     const int ntiles     = (N + 63) / 64;
     const int wave_tasks = max_active * kWormholeW2NTilesPerWave;
