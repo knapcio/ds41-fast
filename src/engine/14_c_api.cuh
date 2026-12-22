@@ -1090,6 +1090,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &ds41::paired_32k::kStartupProtoTag, sizeof(ds41::paired_32k::kStartupProtoTag));
                 }
+                // A rank with a different setting has a different ring slab and must not serve.
+                local_agree.binary_digest_u64 = ds41::prefill_ag_dmr::fold_startup_agreement(
+                    local_agree.binary_digest_u64, ds41::prefill_ag_dmr::env_requested());
                 if (eng->c1_routing_tree) {
                     constexpr uint32_t routing_version = 0x41324701u;
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,

@@ -121,6 +121,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_W2_DECOUPLED_TX` | `2` | on | Decoupled stream-side W2 Direct-MR TX (`1` early RX fence, `2` late RX fence before signal; `0` disables) |
 | `DS41_VISION_ROCE_BCAST` | `0` | opt-in | Broadcasts Vision BF16 features over registered Direct-MR RoCE instead of TCP (and enables local async vision staging only when cluster capability is active) |
+| `DS41_PREFILL_AG_DIRECT_MR` | `0` | opt-in | Zero-copy MoE-input AllGather in paired 32K prefill (gather buffers inside the registered ring slab) |
 | `DS41_SYNC_OVERLAP_AUTOSEED` | `0` | opt-in | Overlaps K=0 auto DSpark window seeding behind sample return with pinned metadata |
 | `DS41_SYNC_ASYNC_CKPT` | `0` | opt-in | Overlaps deferred prompt-end checkpoint D2H on a dedicated copy stream behind Step #1 draft |
 | `DS41_SYNC_BATCH_PREFIX_SAMPLE` | `0` | opt-in | Batches exact full-prompt prefix-cache hit sampling into one control command and sync |
@@ -167,6 +168,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILE_SKEW` | `0` | test only | Rank skew profile |
 | `DS41_PROFILE_EXPERTS` | `0` | test only | Expert statistics |
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
+| `DS41_PROFILE_PREFILL` | `0` | test only | Same switch as `DS41_PP_PROFILE` |
 | `DS41_DECODE_STAGE_PROF` | `0` | test only | Decode stage profile |
 | `DS41_P38A_PROF` | `0` | test only | AllReduce overlap profile |
 | `DS41_PREFILL_ROW_SPLIT_FORCE` | `0` | test only | Forces row-split GEMMs |
@@ -342,6 +344,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PREFILL_CQSP64_ALL_CHUNKS` | `1` | Enables HalfRegQQ4 CQSP-64 encoder prefill across all eligible chunks (requires prewarmed phys-cache; folded into startup agreement). Set `0` to restrict HalfRegQQ4 to the initial chunk. |
 | `DS41_W2_DECOUPLED_TX` | `2` | Default-on Mode `2` (`0` disables, `1` early RX fence, `2` late RX fence before signal) decoupled stream-side W2 Direct-MR TX overlap in prefill (`DS41_P32K_W2_DECOUPLED_TX=0` disables it inside paired 32K only). |
 | `DS41_PREFILL_PAIRED_32K_W1W3` | `1` | Default-on (`0` disables) paired 32K W1/W3 prefill across two adjacent 16K-class chunks so the 384 routed experts are read once per pair (cluster-agreed at boot and per step; requires empty prefill queue at admission; ~169 MiB extra scratch per rank). |
+| `DS41_PREFILL_AG_DIRECT_MR` | `0` | Opt-in (`1`, not yet measured on four nodes): in paired 32K prefill the packed MoE inputs (5,376 B/row) are gathered in place. The router writes its quarter straight into registered memory and the other ranks write theirs next to it, so the copies into and out of the ring slots are gone. The bytes and the kernels that use them do not change, so the output should equal `0`. Adds 168 MiB to the ring slab and saves the 84 MiB chunk-2 buffer (about +84 MiB per rank); the whole slab is registered with the NIC, so a `memlock` limit must cover it. Needs Direct-MR on all ranks and, on `ring4`, both rails. The engine logs `available` or `NOT available, using the staged gather` at boot. The paired path needs at least 24,577 tokens left to prefill, so nothing changes for shorter prompts. Set it identically on all ranks (checked at startup). |
 | `DS41_PREFILL_28B_UNBLOCKED_C1` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` enables; unrecognized disables) unblocked cross-chunk C0->C1 Direct-MR W2 pipelining inside paired 32K using disjoint quarter-packed slices of `d_sub_out_` (0 extra VRAM; removes 20 per-layer C0->C1 Mode-2 drains; snapshotted at init and folded into startup and step agreement). |
 | `DS41_PF_SCRATCH` | `1` | Default-on (`0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` enables; unrecognized disables) typed 4-phase prefill scratch arena aliasing disjoint runtime scratch buffers (~992 MiB/rank saved at 16K; snapshotted and folded into startup agreement). |
 | `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
@@ -405,6 +408,7 @@ Keep these unset (`0`) in production; enable selectively during profiling or res
 | `DS41_PROFILE_OPS` | `0` | Detailed per-operator timing on rank 0. For paired LPT kernels, `comb` includes W1W3, the shared expert join, W2 and any send-credit wait and signaling. It excludes collective completion. Profiling synchronizes the head and can delay peers. |
 | `DS41_PROFILE_SKEW` | `0` | Per-hop RoCE rank-skew sampling. |
 | `DS41_DSPARK_K7_PROTECT_MASK` | `0` | Opt-in (`1`), same value on all four ranks (part of the startup agreement when on). DSpark was trained on blocks of five. In a block of 6 to 8 every slot attends to every noise key, which changes the context of slots 0..4. With `1`, slots 0..4 see draft keys 0..4 only, and slots 5..7 still see the whole block. Blocks of five are not affected. Only draft proposals change, so output tokens stay the same with the default `gumbel` verifier. Offline replay at a fixed `K=7`: `+0.063` accepted drafts per step on thinking (90% CI `0.047..0.079`), `+0.040` on code (`-0.012..0.093`). Not measured on four nodes yet. |
+| `DS41_PROFILE_PREFILL` | `0` | Prefill encoder stage times per rank, for the single-chunk ping-pong path and for the paired-32K path (`DS41_PP_PROFILE` is the same switch, the higher level wins). `1` prints one table per L0..L19 range with total, per-layer and share-of-wall times; paired ranges add A1/B1/A2/B2/pair columns. `2` adds one line per layer, `3` a timeline. `WAIT_*` is compute-stream time blocked on a collective or a send credit, `COMM_*` is comm-stream time that overlaps compute and is not part of the wall. `0` creates no events. The report synchronizes both streams after the last layer, so take tok/s from a run without it. |
 | `DS41_DSPARK_GUMBEL_1AG` | `0` | Experimental single-AllGather C1 Shared-Gumbel rollout (set identically on all 4 ranks). |
 | `DS41_GATE_SEP` | `0` | Separate router gate stream (empirically slower on GB10; kept for A/B only). |
 | `DS41_CERT_HI4_LOW_M` | `0` | Decoupled low-M 4-bit certified head plane (empirically slower than INT8 at `M >= 4`). |

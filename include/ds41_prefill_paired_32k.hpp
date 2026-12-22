@@ -150,7 +150,8 @@ struct Paired32kScratchBytes {
 inline Paired32kScratchBytes compute_scratch_bytes(
     int32_t max_batch_tokens     = kFullChunkTokens,
     int32_t inter_rank           = kMoeInterPerRank,
-    int32_t enc_shared_inter_max = kMoeInterPerRank
+    int32_t enc_shared_inter_max = kMoeInterPerRank,
+    bool    moe_ag_in_ring_slab  = false // DS41_PREFILL_AG_DIRECT_MR: gather buffers come from the ring slab
 ) noexcept {
     Paired32kScratchBytes s{};
     if (max_batch_tokens <= 0 || inter_rank <= 0 || enc_shared_inter_max <= 0) return s;
@@ -166,7 +167,8 @@ inline Paired32kScratchBytes compute_scratch_bytes(
     const size_t old_act_sc  = max_pairs * (i_rank / 32u);
     const size_t old_csr_arr = max_pairs * (sizeof(int32_t) + sizeof(float) + sizeof(uint8_t));
 
-    s.moe_ag_bytes      = max_m_pad4 * static_cast<size_t>(ds41::pingpong::kSpMoeAgRowBytes);
+    s.moe_ag_bytes      = moe_ag_in_ring_slab
+        ? 0u : max_m_pad4 * static_cast<size_t>(ds41::pingpong::kSpMoeAgRowBytes);
     s.moe_act_fp8_extra = old_act_fp8;
     s.moe_act_sc_extra  = old_act_sc;
     s.csr_extra         = old_csr_arr + 3u * static_cast<size_t>(kNumRoutedExperts + 1) * sizeof(int32_t);

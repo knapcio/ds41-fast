@@ -62,6 +62,7 @@
 #include "ds41_prefix_limits.hpp"
 #include "ds41_prefix_image.hpp"
 #include "ds41_vision_roce_bcast.hpp"
+#include "ds41_prefill_ag_direct_mr.hpp"
 #include "ds41_sync_opt.hpp"
 #include "../vision/ds41_vision.hpp"
 #include "ds41_spec_fork_exact.hpp"

@@ -380,6 +380,20 @@ __global__ void rt_moe_pack_csr_hist_ab4_packed_kernel(
     }
 }
 
+// For in-place gather buffers (DS41_PREFILL_AG_DIRECT_MR), between histogram and scan. After a
+// transport fault a late peer write can change the expert ids once they have been counted, and the
+// scatter would then run past the counted ranges. With all counts at zero no expert is active, and
+// every scatter cursor starts at 0 and stays below one block's share of the pairs.
+__global__ void rt_moe_pack_csr_drop_on_fault_kernel(
+    const uint32_t* __restrict__ fault,
+    int32_t* __restrict__ blk_cnt, // four consecutive [48, 384] arrays
+    int n
+) {
+    if (*fault == 0u) return;
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < n; i += stride) blk_cnt[i] = 0;
+}
+
 __global__ void rt_moe_pack_csr_scatter_ab4_packed_kernel(
     const uint8_t* __restrict__ ag_a1, int n_pairs_a1, int tok_off_a1,
     const uint8_t* __restrict__ ag_b1, int n_pairs_b1, int tok_off_b1,

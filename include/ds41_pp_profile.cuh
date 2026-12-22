@@ -1,15 +1,21 @@
 #pragma once
 // ============================================================================
 // include/ds41_pp_profile.cuh — Pass 16M Zero-Perturbation Async cudaEvent
-//   X-Ray Profiler for `forward_prefill_pingpong_range` (`DS41_PP_PROFILE=1`)
+//   X-Ray Profiler for `forward_prefill_pingpong_range` and
+//   `forward_prefill_pingpong_paired_32k_range`
+//   (`DS41_PP_PROFILE=1` or `DS41_PROFILE_PREFILL=1`, the same switch)
 //
 // Design:
-//   - 0.00 ms overhead when `DS41_PP_PROFILE` is unset or `0` (not even a
-//     single cudaEvent is allocated or recorded).
+//   - 0.00 ms overhead when both are unset or `0` (not even a single cudaEvent
+//     is allocated or recorded).
 //   - `3` adds one timeline line per layer: every span as stage@start+duration, in us from
 //     the first span, with `c:` marking comm-stream spans. Gaps between spans are the
 //     unaccounted time.
-//   - When `DS41_PP_PROFILE=1` (summary) or `2` (summary + per-layer):
+//   - The paired-32K path tags spans with their microbatch and adds A1/B1/A2/B2/pair columns.
+//   - The report synchronizes both streams once, after the last layer of the range, so a
+//     profiled run loses the overlap between consecutive ranges. Compare stages within a
+//     profiled run; take tok/s from an unprofiled one.
+//   - Level `1` (summary) or `2` (summary + per-layer):
 //     records non-blocking `cudaEventRecord` pairs on `stream_` and
 //     `comm_stream_` with ZERO mid-loop `cudaStreamSynchronize`, preserving
 //     exact dual-stream overlap and measuring every compute op, collective,
@@ -18,6 +24,9 @@
 
 #include <cuda_runtime.h>
 
+#include "ds41_pp_profile_stages.hpp"
+
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -25,86 +34,6 @@
 #include <vector>
 
 namespace ds41::pp_prof {
-
-enum class Stage : int {
-    kLayerWall = 0,
-    kEngram,
-    kWaitPrevW2,
-    kMhcPre,
-    kQkvPack,
-    kWaitKvAg,
-    kWqb,
-    kCompKv,
-    kIndexer,
-    kFlash,
-    kWoa,
-    kWob,
-    kMhcRouter,
-    kWaitMoeAgA,
-    kUnpackShA,
-    kWaitMoeAgB,
-    kUnpackShCsrB,
-    kLocalB,
-    kW1W3,
-    kW2WaitTx0,
-    kW2WaitTxN,
-    kW2Shared,
-    kW2Routed,
-    kW2Staged,
-    kW2Codec,
-    kFinalPost,
-    // Comm-stream durations (measured on comm_stream_, overlapped with compute!)
-    kCommKvAg,
-    kCommWoA2a,
-    kCommMoeAg,
-    kCommW2Rs,
-    kCount
-};
-
-inline constexpr int kNumStages = static_cast<int>(Stage::kCount);
-
-inline const char* stage_name(Stage s) noexcept {
-    switch (s) {
-        case Stage::kLayerWall:    return "layer_wall";
-        case Stage::kEngram:       return "engram";
-        case Stage::kWaitPrevW2:   return "WAIT_prev_w2rs";
-        case Stage::kMhcPre:       return "mhc_pre";
-        case Stage::kQkvPack:      return "qkv_pack";
-        case Stage::kWaitKvAg:     return "WAIT_kv_ag";
-        case Stage::kWqb:          return "wq_b_rope";
-        case Stage::kCompKv:       return "comp_kv";
-        case Stage::kIndexer:      return "indexer";
-        case Stage::kFlash:        return "flash_attn";
-        case Stage::kWoa:          return "wo_a";
-        case Stage::kWob:          return "wo_b_c4";
-        case Stage::kMhcRouter:    return "mhc_router";
-        case Stage::kWaitMoeAgA:   return "WAIT_moe_ag_A";
-        case Stage::kUnpackShA:    return "unpack_sh_A";
-        case Stage::kWaitMoeAgB:   return "WAIT_moe_ag_B";
-        case Stage::kUnpackShCsrB: return "unpack_csr_B";
-        case Stage::kLocalB:       return "shared_w1w3_Bloc";
-        case Stage::kW1W3:         return "routed_w1w3";
-        case Stage::kW2WaitTx0:    return "WAIT_w2_tx0";
-        case Stage::kW2WaitTxN:    return "WAIT_w2_txN";
-        case Stage::kW2Shared:     return "shared_w2";
-        case Stage::kW2Routed:     return "routed_w2";
-        case Stage::kW2Staged:     return "staged_w2";
-        case Stage::kW2Codec:      return "cdfp16_w2";
-        case Stage::kFinalPost:    return "final_post";
-        case Stage::kCommKvAg:     return "COMM_kv_ag";
-        case Stage::kCommWoA2a:    return "COMM_wo_a2a";
-        case Stage::kCommMoeAg:    return "COMM_moe_ag";
-        case Stage::kCommW2Rs:     return "COMM_w2_rs";
-        case Stage::kCount:        return "count";
-    }
-    return "unknown";
-}
-
-inline int env_pp_profile_level() noexcept {
-    const char* v = std::getenv("DS41_PP_PROFILE");
-    if (!v || v[0] == '\0') return 0;
-    return std::atoi(v);
-}
 
 struct GateTelemetry {
     int  rank               = 0;
@@ -149,6 +78,14 @@ struct GateTelemetry {
     int  swa_boundary_ag_calls = 0;
     int  strided_idx_calls  = 0;
     int  fallback_w2_calls  = 0;
+    // Paired-32K only (M1 > 0): Ma/Mb above describe chunk 0, these describe chunk 1.
+    int  M1                 = 0;
+    int  Ma2                = 0;
+    int  Mb2                = 0;
+    int  w2_decoupled_chunks = 0;
+    int  unblocked_c1_layers = 0;
+    int  hoist_shared_layers = 0;
+    bool ag_direct_mr        = false; // DS41_PREFILL_AG_DIRECT_MR in use
 };
 
 class RangeProfiler {
@@ -158,12 +95,13 @@ public:
         Stage       stage;
         cudaEvent_t ev0;
         cudaEvent_t ev1;
+        int         mb;     // paired-32K microbatch, -1 = whole range
     };
 
     explicit RangeProfiler(int level) : level_(level) {
         if (level_ > 0) {
-            spans_.reserve(2048);
-            pool_.reserve(4096);
+            spans_.reserve(4096);
+            pool_.reserve(8192);
         }
     }
 
@@ -181,14 +119,14 @@ public:
 
     GateTelemetry& gates() noexcept { return gates_; }
 
-    int begin(int layer, Stage stage, cudaStream_t stream) {
+    int begin(int layer, Stage stage, cudaStream_t stream, int mb = -1) {
         if (level_ <= 0) return -1;
         cudaEvent_t e0 = alloc_event();
         cudaEvent_t e1 = alloc_event();
         if (!e0 || !e1) return -1;
         (void)cudaEventRecord(e0, stream);
         const int id = static_cast<int>(spans_.size());
-        spans_.push_back(Span{layer, stage, e0, e1});
+        spans_.push_back(Span{layer, stage, e0, e1, mb});
         return id;
     }
 
@@ -208,6 +146,8 @@ public:
         std::array<double, kNumStages> tot_ms{};
         std::array<int, kNumStages>    cnt{};
         std::vector<std::array<double, kNumStages>> per_layer(static_cast<size_t>(n_layers));
+        // [stage][A1, B1, A2, B2, whole pair]
+        std::array<std::array<double, kNumMicrobatches + 1>, kNumStages> per_mb{};
 
         for (const Span& sp : spans_) {
             float ms = 0.0f;
@@ -215,6 +155,8 @@ public:
                 const int si = static_cast<int>(sp.stage);
                 tot_ms[static_cast<size_t>(si)] += static_cast<double>(ms);
                 cnt[static_cast<size_t>(si)] += 1;
+                const int mi = (sp.mb >= 0 && sp.mb < kNumMicrobatches) ? sp.mb : kNumMicrobatches;
+                per_mb[static_cast<size_t>(si)][static_cast<size_t>(mi)] += static_cast<double>(ms);
                 const int li = sp.layer - gates_.start_layer;
                 if (li >= 0 && li < n_layers) {
                     per_layer[static_cast<size_t>(li)][static_cast<size_t>(si)] += static_cast<double>(ms);
@@ -232,9 +174,7 @@ public:
         for (int si = 1; si < static_cast<int>(Stage::kCommKvAg); ++si) {
             const Stage st = static_cast<Stage>(si);
             const double v = tot_ms[static_cast<size_t>(si)];
-            if (st == Stage::kWaitPrevW2 || st == Stage::kWaitKvAg ||
-                st == Stage::kWaitMoeAgA || st == Stage::kWaitMoeAgB ||
-                st == Stage::kW2WaitTx0  || st == Stage::kW2WaitTxN) {
+            if (is_wait_stage(st)) {
                 wait_sum += v;
             } else {
                 compute_sum += v;
@@ -259,6 +199,14 @@ public:
             int(g.wob_c4_used), g.wob_p2_mode, g.strided_idx_calls, g.swa_boundary_ag_calls,
             g.p24d_sized_layers, g.split_scan_layers, g.resw2_layers,
             g.w2_one_fence_bands);
+        const bool paired = g.M1 > 0;
+        if (paired) {
+            std::fprintf(stderr,
+                "[ds41_pp_xray] paired_32k M1=%d (A1=%d B1=%d) M2=%d (A2=%d B2=%d) "
+                "w2_decoupled_chunks=%d unblocked_c1_layers=%d hoist_shared_layers=%d ag_direct_mr=%d\n",
+                g.M1, g.Ma, g.Mb, g.M - g.M1, g.Ma2, g.Mb2,
+                g.w2_decoupled_chunks, g.unblocked_c1_layers, g.hoist_shared_layers, int(g.ag_direct_mr));
+        }
         std::fprintf(stderr,
             "[ds41_pp_xray] TOTAL wall=%.2f ms (%.3f ms/L, %.0f tok/s) | "
             "compute_sum=%.2f ms (%.3f ms/L) | exposed_wait=%.2f ms (%.3f ms/L) | unaccounted=%.2f ms (%.3f ms/L)\n",
@@ -267,14 +215,22 @@ public:
             compute_sum, compute_sum * inv_l,
             wait_sum, wait_sum * inv_l,
             wall_tot - compute_sum - wait_sum, (wall_tot - compute_sum - wait_sum) * inv_l);
-        std::fprintf(stderr, "  %-16s | %9s | %8s | %6s | %6s\n", "Stage", "Total(ms)", "ms/L", "%Wall", "Calls");
-        std::fprintf(stderr, "  -----------------+-----------+----------+--------+-------\n");
+        std::fprintf(stderr, "  %-16s | %9s | %8s | %6s | %6s", "Stage", "Total(ms)", "ms/L", "%Wall", "Calls");
+        if (paired) {
+            std::fprintf(stderr, " | %8s | %8s | %8s | %8s | %8s", "A1(ms)", "B1(ms)", "A2(ms)", "B2(ms)", "pair(ms)");
+        }
+        std::fprintf(stderr, "\n  -----------------+-----------+----------+--------+-------%s\n",
+                     paired ? "+----------+----------+----------+----------+---------" : "");
         for (int si = 1; si < kNumStages; ++si) {
             if (cnt[static_cast<size_t>(si)] == 0) continue;
             const double v = tot_ms[static_cast<size_t>(si)];
             const double pct = (wall_tot > 0.0) ? (100.0 * v / wall_tot) : 0.0;
-            std::fprintf(stderr, "  %-16s | %9.2f | %8.3f | %5.1f%% | %6d\n",
+            std::fprintf(stderr, "  %-16s | %9.2f | %8.3f | %5.1f%% | %6d",
                 stage_name(static_cast<Stage>(si)), v, v * inv_l, pct, cnt[static_cast<size_t>(si)]);
+            if (paired) {
+                for (const double m : per_mb[static_cast<size_t>(si)]) std::fprintf(stderr, " | %8.2f", m);
+            }
+            std::fprintf(stderr, "\n");
         }
 
         if (level_ >= 2) {
@@ -286,16 +242,17 @@ public:
                 const double wfa = a[static_cast<size_t>(Stage::kWqb)] + a[static_cast<size_t>(Stage::kFlash)];
                 const double wob = a[static_cast<size_t>(Stage::kWoa)] + a[static_cast<size_t>(Stage::kWob)];
                 const double cix = a[static_cast<size_t>(Stage::kCompKv)] + a[static_cast<size_t>(Stage::kIndexer)];
-                const double wt  = a[static_cast<size_t>(Stage::kWaitPrevW2)] + a[static_cast<size_t>(Stage::kWaitKvAg)] +
-                                   a[static_cast<size_t>(Stage::kWaitMoeAgA)] + a[static_cast<size_t>(Stage::kWaitMoeAgB)] +
-                                   a[static_cast<size_t>(Stage::kW2WaitTx0)] + a[static_cast<size_t>(Stage::kW2WaitTxN)];
+                double wt = 0.0;
+                for (int si = 1; si < kNumStages; ++si) {
+                    if (is_wait_stage(static_cast<Stage>(si))) wt += a[static_cast<size_t>(si)];
+                }
                 std::fprintf(stderr,
                     "                 L%02d | %6.2f | %6.2f | %5.2f | %6.2f | %5.2f | %8.2f | %5.2f | %5.2f | %5.2f | %5.2f | %6.2f\n",
                     g.start_layer + li,
                     a[static_cast<size_t>(Stage::kLayerWall)],
                     mhc, a[static_cast<size_t>(Stage::kQkvPack)], wfa, wob, cix,
                     a[static_cast<size_t>(Stage::kW1W3)],
-                    a[static_cast<size_t>(Stage::kW2Shared)],
+                    a[static_cast<size_t>(Stage::kW2Shared)] + a[static_cast<size_t>(Stage::kHoistSharedW2)],
                     a[static_cast<size_t>(Stage::kW2Routed)] +
                         a[static_cast<size_t>(Stage::kW2Staged)] + a[static_cast<size_t>(Stage::kW2Codec)],
                     wt,
@@ -310,7 +267,7 @@ public:
                     float at = 0.0f, dur = 0.0f;
                     if (cudaEventElapsedTime(&at, spans_[0].ev0, sp.ev0) != cudaSuccess ||
                         cudaEventElapsedTime(&dur, sp.ev0, sp.ev1) != cudaSuccess) continue;
-                    std::fprintf(stderr, " %s%s@%.0f+%.0f", sp.stage >= Stage::kCommKvAg ? "c:" : "",
+                    std::fprintf(stderr, " %s%s@%.0f+%.0f", is_comm_stage(sp.stage) ? "c:" : "",
                                  stage_name(sp.stage), at * 1000.0f, dur * 1000.0f);
                 }
                 std::fprintf(stderr, "\n");
@@ -338,9 +295,9 @@ struct ScopeGuard {
     cudaStream_t   stream = nullptr;
     int            id = -1;
 
-    ScopeGuard(RangeProfiler& p, int layer, Stage st, cudaStream_t s) noexcept
+    ScopeGuard(RangeProfiler& p, int layer, Stage st, cudaStream_t s, int mb = -1) noexcept
         : prof(p.active() ? &p : nullptr), stream(s) {
-        if (prof) id = prof->begin(layer, st, s);
+        if (prof) id = prof->begin(layer, st, s, mb);
     }
     ~ScopeGuard() noexcept {
         if (prof && id >= 0) prof->end(id, stream);
