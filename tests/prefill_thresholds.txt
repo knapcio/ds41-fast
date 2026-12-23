@@ -257,6 +257,10 @@
 1 ds41_prefill_cqsp64_enc.cuh: M_sp >= 2048
 1 ds41_prefill_cqsp64_enc.cuh: kCqsp64KvPageTokens = 64
 2 ds41_prefill_cqsp64_enc.cuh: kMaxE4m3Bf2 = 0
+4 ds41_prefill_dense_persist.cuh: 16 < rows
+1 ds41_prefill_dense_persist.cuh: M >= kMinRows
+1 ds41_prefill_dense_persist.cuh: kMinRows = 512
+1 ds41_prefill_dense_persist.hpp: kMaxReserveSms = 8
 1 ds41_prefill_ldmatrix_moe.cuh: M <= 4096
 1 ds41_prefill_mhc_direct_ag.cuh: M >= 3072
 1 ds41_prefill_mhc_direct_ag.cuh: Mb <= 8192

@@ -1685,6 +1685,19 @@ bool Ds41Tp4Runtime::init(
                                static_cast<int>(ds41::prefill_attn_opt::kPrefillFlashOptSmemBytes));
     (void)ds41::prefill_p15k::init_p15k_kernel_attributes();
     ds41::prefill_tma::init_prefill_tma_kernel_attributes();
+    {
+        namespace dense_p = ds41::prefill_dense_p;
+        const std::string line = dense_p::startup_line(std::getenv("DS41_PREFILL_DENSE_PERSIST"),
+                                                       std::getenv("DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS"), sm_count_);
+        if (!line.empty()) std::fprintf(stderr, "[ds41_tp4] %s\n", line.c_str());
+        if (dense_p::env_stages() != 0 && !d_pp_dense_ctr_) {
+            dense_p::init_kernel_attributes();
+            if (!check_cuda(cudaMalloc(&d_pp_dense_ctr_, dense_p::kCounterBytes), "d_pp_dense_ctr", err_out) ||
+                !check_cuda(cudaMemset(d_pp_dense_ctr_, 0, dense_p::kCounterBytes), "d_pp_dense_ctr zero", err_out)) {
+                return false;
+            }
+        }
+    }
     ds41::prefill_moe_tma::init_prefill_moe_tma_kernel_attributes();
     p24d_smem_ok_ = ds41::prefill_w1w3_p24d::init_prefill_w1w3_p24d_kernel_attributes();
     w1w3_pipe_ready_ = false;
@@ -3382,6 +3395,7 @@ void Ds41Tp4Runtime::destroy() {
         freep(d_pp_moe_ag_[i]);
     }
     freep(d_pp_win_prev_b_);
+    freep(d_pp_dense_ctr_);
     pp_scratch_max_mb_ = 0;
     auto destroy_ev = [&preserve_gpu_bufs](cudaEvent_t& e) {
         if (e) {

@@ -212,7 +212,7 @@ struct World {
             sink.p, pack::DTYPE_F32, rope ? freqs.p : nullptr, bf16 ? reinterpret_cast<__nv_bfloat16*>(o.bf16.p) : nullptr,
             o.fp8.p, o.sc.p, 1.f / std::sqrt(float(kHeadDim)), s.m, kLayer, kLayers, s.csa ? 0 : -1, s.csa ? 2 : 0,
             pool_rows / 64 + 1, nullptr, 0, s.p0, s.csa ? topk.p : nullptr, /*qtiled_mode_override=*/2,
-            swa_bf16 ? win.p : nullptr, /*fast_start_override=*/mode));
+            swa_bf16 ? win.p : nullptr, /*rope_q=*/false, /*fast_start_override=*/mode));
     }
 };
 
