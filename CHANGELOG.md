@@ -2,9 +2,26 @@
 
 ## v0.18.0 — 2026-12-23
 
-Promotes five Wave-9 performance features to built-in defaults ON (`0-ULP` bit-identical, each independently overridable with `=0`), adds dual-model stock + Weightless GLP serving (`--glp-dual-model` / `DS41_GLP_DUAL_MODEL`, #59), eliminates active-decode KV VMM stalls and isolates `HostWorkerPool`, and resolves formal-verification audit issues `#14–#34`.
+Promotes five Wave-9 switchless-ring performance features to built-in defaults ON (`0-ULP` bit-identical, each independently overridable with `=0`), raising **TP=4 Switchless Ring** to **SparkIndex 2.3 = `95.5` (`#1 Unchanged` / `#2 Overall`, `194.77 tok/s` structured `#1 Overall`, `0` `packet_seq_err`, no switch)**. Adds simultaneous stock + Weightless GLP dual-model serving (`--glp-dual-model` / `DS41_GLP_DUAL_MODEL`, #59), eliminates active-decode KV VMM stalls and isolates `HostWorkerPool`, and resolves all 20+ open formal-verification audit issues `#14–#34`.
 
 **Upgrading from v0.17.0:** no repacking for three- or four-Spark packs. Update `ds41-serve` and `libds41_fast.so` together on all nodes; startup digests reflect the newly default-on prefill features (set `=0` on all ranks to roll back any promoted switch).
+
+### Verified TP=4 Switchless Ring Results (four NVIDIA DGX Sparks, pure `v0.18.0` built-in defaults, CUDA 13.5.79 + `sparknet v0.8.0`, wired 200G control plane, Vision ON, `0-ULP` lossless, `0 0 0 0` HCA `packet_seq_err`)
+
+- **SparkModelBench (official 7/7 lanes, UNCAPPED stock clocks, `--effort low`, commit `7e5b724`):** **SparkIndex 2.3 = `95.5`** (`95.4933`) — **`#1 Unchanged`** (`as_shipped` native lossless; `+2.2` over #2 unchanged, `+4.4` over `christopherowen/spark-ds41f`), **`#2 Overall`** (ahead of lossy `Ocean's 14` `95.1`, within `0.7` of lossy `Bonelli W5 Speed` `96.2`, with no switch).
+  - **Quality:** `11/12` tasks passed (`statement-redact` hits model output token cap — exact reference parity; `15/15` decode gates).
+  - **Fidelity / Prompt NLL:** **`20.0/20.0`** (`NLL = 0.87145`, short `1.29618` / long 32K `0.55353`, `0` non-finite).
+  - **2-hop needles (16K–128K):** **`24/24`** (`100.00%`) in **`47.32 s`** (`47.80 s` capped).
+  - **Decode (median):** `142.83` Code (peak `145.7`) / `88.32` Prose (peak `104.8`) / **`194.77 tok/s`** Structured (peak `198.2`, **`#1 Overall`**).
+  - **Concurrency (aggregate):** `106.81` (C=1) / `137.66` (C=2) / `213.50` (C=4) / **`311.85 tok/s`** (C=8, peak `316.6`).
+  - **Staggered C4:** **`13.41 s`** median wall (R2 **`12.99 s`**), longest visible gap **`1.18 s`** across every round (zero jitter).
+  - **Cold prefill & warm replay:** `12,406` (`0.004 s` replay, 8K) / `16,909` (`0.006 s`, 32K) / `17,601` (`0.007 s`, 64K) / `17,571` (`0.010 s`, 131K) / `17,508 tok/s` (`0.014 s` / `19.15M tok/s`, 262K).
+- **2,200 MHz Capped Baseline (6-lane SparkModelBench, pure `v0.18.0` built-in defaults, `0 0 0 0` `packet_seq_err`):**
+  - **Decode (median):** `142.21` Code / `87.55` Prose / `193.58 tok/s` Structured.
+  - **Concurrency (aggregate):** `106.31` (C=1) / `134.61` (C=2) / `210.20` (C=4) / `292.97 tok/s` (C=8).
+  - **Staggered C4:** `13.74 s` median wall (R3 `13.70 s`, max gap `1.18 s`).
+  - **Cold prefill & warm replay:** `12,358` (`0.004 s`, 8K) / `16,717` (`0.005 s`, 32K) / `17,412` (`0.006 s`, 64K) / `17,630` (`0.007 s`, 131K) / `17,159 tok/s` (`0.010 s` / `22.45M tok/s`, 262K).
+  - **Fidelity, Needles & Parity:** `NLL = 0.87145` (`0` non-finite), `24/24` needles (`47.80 s`), `0-ULP` parity (`9cff7ab961814552`, `3a103c873a605bad`), Vision smoke PASS.
 
 ### Highlights & Changes (v0.18.0)
 
@@ -15,8 +32,9 @@ Promotes five Wave-9 performance features to built-in defaults ON (`0-ULP` bit-i
   - `DS41_PREFILL_MULTI_PAIR_CMD=1`: sends long-prompt token IDs once across Paired-32K runs so subsequent pairs fit in one ~100-byte RDMA control slot.
   - `DS41_MOE_REDASYNC_FAST_M8=3` (`1` = W1/W3, `2` = W2, `3` = both): enables the C1 fast `m_cnt <= 8` tile path inside 9–64-row RedAsync routed MoE kernels.
   - `DS41_RING4_WORMHOLE_PAIRED_RS` remains opt-in (`0`).
-- **Simultaneous stock + Weightless GLP serving (#59):** opt-in `--glp-dual-model` / `--glp-model-name` (`DS41_GLP_DUAL_MODEL` / `DS41_GLP_MODEL_NAME`) serves both unsteered stock and GLP-steered models from one engine with per-request KV/prefix-cache isolation and dual-keyed CUDA Graphs.
-- **Active-decode latency & stability:** defers KV VMM slab unmap while decode is active, isolates `HostWorkerPool` concurrency, lowers Engram NVMe APST keepalive to 7 ms, and fixes formal-verification audit issues `#14–#34` across HTTP/tokenizer security, CUDA event races, NVMe KV, and RDMA/ring handling.
+- **Simultaneous stock + Weightless GLP serving (#59, requested by `@pedrib`, inspired by `@christopherowen`'s `spark-ds41f`):** opt-in `--glp-dual-model` / `--glp-model-name` (`DS41_GLP_DUAL_MODEL` / `DS41_GLP_MODEL_NAME`) serves both `deepseek-v4.1-flash-1214` (`0-ULP` stock) and `deepseek-v4.1-flash-1214-weightless` (GLP-steered) from one engine instance with strict prefix/NVMe KV cache namespace isolation and dual-keyed CUDA Graphs ([glp.md](docs/glp.md#serving-stock-and-weightless-glp-simultaneously---glp-dual-model)).
+- **Formal-verification audit hardening (`#14–#34`, reported by Christopher Owen / `@christopherowen` via `spark-ds41f-rattle`):** fixed all 20+ open audit issues across CUDA shared-memory warp races, alignment and numerical guards (`#14`, `#23–#25`, `#28–#29`), NVMe KV crash-recovery/sweep/restore durability (`#15–#19`, `#34`), RDMA setup timeout and atomic CAS fault-latching (`#20–#21`), `io_uring` async cancel safety (`#22`), tokenizer byte-unicode fallback and DSML tool-call truncation (`#26–#27`, `#30`), and `stb_image` DoS/OOB/UB hardening (`#31–#33`).
+- **Active-decode latency, stability & wired 200G control plane:** defers KV VMM slab unmap while decode is active, isolates `HostWorkerPool` concurrency, lowers Engram NVMe APST keepalive to 7 ms, and documents routing `DS41_PEERS` over the wired 200G ConnectX-7 mesh in [switchless-ring.md](docs/switchless-ring.md#wired-200g-control-plane-ds41_peers) to eliminate Wi-Fi control stalls.
 
 ## v0.17.0 — 2026-12-23
 
