@@ -200,6 +200,7 @@ public:
             }
         }
         ring4_ag_ = {}; // read once the transport has reported a ring4
+        ring4_opt_ = {};
         tp3_ag_chunk_bytes_ = ds41::comm::tp3_ag_chunk_bytes(world_size, std::getenv("DS41_TP3_AG_CHUNK_KB"));
         if (tp3_ag_chunk_bytes_ != 0u) {
             std::fprintf(stderr, "[ds41_engine] rank=%d DS41_TP3_AG_CHUNK_KB=%zu: long prefill all-gathers run in equal rounds of at most this size\n",
@@ -357,6 +358,7 @@ public:
                     ring_rsbal_min_bytes_ = 4096u;
                 }
                 read_ring4_ag_env();
+                ring4_opt_ = ds41::ring4_opt::from_env(true); // the only read of the environment
             }
             if (!exchange_and_agree_wire_thresholds()) {
                 std::fprintf(stderr, "[ds41_engine] rank=%d sparknet wire threshold agreement failed\n", rank);
@@ -374,7 +376,7 @@ public:
             pcfg.pairwise_min_bytes = ring_pairwise_min_bytes_;
             pcfg.ring4_ag_min_bytes = ring4_ag_.min_bytes;
             pcfg.ring4_ag_wave_bytes = ring4_ag_.wave_bytes;
-            const ds41::ring4_opt::Options r4opt = ring4_options();
+            const ds41::ring4_opt::Options& r4opt = ring4_options();
             pcfg.ring4_bf16_ag_min_bytes = r4opt.bf16_ag_min_bytes;
             if (r4opt.any()) {
                 std::fprintf(stderr,
@@ -951,10 +953,10 @@ public:
                 static_cast<uint64_t>(q_elems), step, band_slot, d_ds);
         }
     }
-    // The opt-in transfers of ds41_ring4_opt.hpp. All off unless this is a switchless four-rank ring.
-    ds41::ring4_opt::Options ring4_options() const noexcept {
-        return ds41::ring4_opt::from_env(sparknet_ring4());
-    }
+    // The opt-in transfers of ds41_ring4_opt.hpp, as init() found them. All off unless this is a switchless
+    // four-rank ring. The proxy, the SWA hook and the startup agreement must all use this one copy: a later
+    // read of the environment could differ from what the running proxy does.
+    const ds41::ring4_opt::Options& ring4_options() const noexcept { return ring4_opt_; }
     bool can_compact_engram_roce(int M) const noexcept {
         if (!tp_policy_.compact_engram || !connected_ || poisoned_ ||
             M < 1 || M > ds41::engram_dpf::kCompactRoceMaxM) {
@@ -6687,11 +6689,13 @@ private:
                 mark_poisoned();
                 return false;
             }
+            // At 17..32 rows the wait above stays a full dependency. Only what follows the epilogue may start early.
             ep_err = ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
                 use_pdl, d_ctrl, d_ds, 0ull,
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                d_pdl_scratch, M, H, eps, stream, /*wormhole_subq=*/true);
+                d_pdl_scratch, M, H, eps, stream, /*wormhole_subq=*/true, /*wormhole_2wave=*/false,
+                /*stripe_tail=*/false, /*world=*/4, /*pre_start=*/ds41::decode_fused::router_pre_start(M));
         } else if (M == 1 && !attach_pf) {
             // Single-CTA fused 4-wave wait + prefetch(h4_in, next_norm_w) + reduce4 + mHC + RMSNorm + MXFP8!
             ep_err = ds41::pdl_epilogue::launch_pdl_kernel<true>(
@@ -10332,6 +10336,7 @@ private:
     size_t                             roce_chunk_bytes_        = 12u * 1024u * 1024u;
     size_t                             tp3_ag_chunk_bytes_      = 0u;
     ds41::comm::Ring4AgConfig          ring4_ag_{};
+    ds41::ring4_opt::Options           ring4_opt_{};
     int                                w2_comm_blocks_          = 8;
     bool                               w2_comm_blocks_env_set_  = false;
     const void*                        next_l2_pf_ptr0_         = nullptr;

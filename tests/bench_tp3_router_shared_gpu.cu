@@ -20,6 +20,11 @@
 // Width 576 (four ranks) is the control: there the switch must do nothing. `TP4` is the kernel that four ranks
 // really run up to 8 rows (LDG256); it exists only at 576.
 //
+//   early   DS41_ROUTER_SHARED_M32_PDL at 17..32 rows and both widths: the grid and the top-6/CSR kernel are dependent
+//         launches (bits 1 and 2), against the same grid without them. `PDL 1` of the bits part is that form above 16
+//         rows. In the timed graph the grid overlaps the top-6 kernel of the layer before. In a decode step it can
+//         overlap the epilogue of the attention AllReduce, and only with bit 4, so there the gain may be smaller.
+//
 // Exit 0: bits equal. Exit 1: bits differ. Exit 2: no GPU or bad arguments.
 // Usage: make bench-tp3-router-shared-gpu ROUTER_SHARED_ARGS="--reps 60 --rows 1,4,6,8 [--gather-us 8] [--check]"
 #include "ds41_config.h"
@@ -129,7 +134,11 @@ struct Weights {
           gate(static_cast<size_t>(kE) * kH) {}
 };
 
-enum Arm { kBase, kSwitch, kWideArm, kBaseAgain, kTp4Live, kArms };
+enum Arm { kBase, kSwitch, kWideArm, kBaseAgain, kTp4Live, kEarly, kArms };
+
+// An explicit PDL 1 includes 17..32 rows, as bits 1 and 2 of DS41_ROUTER_SHARED_M32_PDL do. Everything else is
+// without them, whatever the environment says.
+constexpr unsigned early_mask(int pdl) { return pdl == 1 ? m32_fast::kRouterGridPdl | m32_fast::kRouterCsrPdl : 0u; }
 
 // The parts of DS41_TP3_ROUTER_RANK2. Packet: rank 2 up to its packet, without the shared expert beside it.
 enum class Role { Others, Rank2, Packet };
@@ -190,6 +199,7 @@ struct Bench {
 
     bool has(Arm arm, int m) const {
         if (arm == kTp4Live) return width == kTp4 && m <= 8;
+        if (arm == kEarly) return m >= m32_fast::kPdlMinM; // up to 16 rows PDL is the default
         return arm != kWideArm || (width == kTp3 && m <= 16); // above 16 rows the switch selects it
     }
 
@@ -210,6 +220,7 @@ struct Bench {
 
     // One layer: the grid, then top-6 and CSR. `pdl`: -1 is the engine's choice.
     void layer(Arm arm, int copy, int m, int pdl) {
+        if (arm == kEarly) return layer(kSwitch, copy, m, 1);
         const Weights& w = *weights[copy];
         const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x.p);
         const auto* gate = reinterpret_cast<const __nv_bfloat16*>(w.gate.p);
@@ -222,10 +233,10 @@ struct Bench {
         } else {
             CHECK_CUDA(df::launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
                 static_cast<const uint8_t*>(a.p), static_cast<const uint8_t*>(sa.p), w.w1.p, w.s1.p, w.w3.p, w.s3.p, gu.p,
-                arrive.p, out.p, sc.p, width, xb, gate, raw.p, m, kH, s, pdl, arm == kSwitch ? 3 : 0));
+                arrive.p, out.p, sc.p, width, xb, gate, raw.p, m, kH, s, pdl, arm == kSwitch ? 3 : 0, false, early_mask(pdl)));
         }
         CHECK_CUDA(df::launch_router_topk6_csr_p15i(raw.p, bias.p, pack::DTYPE_F32, ids.p, route_w.p, active.p, offs.p,
-                                                    rows.p, pair_w.p, pairs.p, slot.p, count.p, ctr.p, m, s, pdl));
+                                                    rows.p, pair_w.p, pairs.p, slot.p, count.p, ctr.p, m, s, pdl, nullptr, early_mask(pdl)));
     }
 
     // One layer of DS41_TP3_ROUTER_RANK2 on one rank, in the launch order of src/runtime/26_moe.cuh. `gate_copy`: whose
@@ -244,9 +255,10 @@ struct Bench {
         }
         if (role != Role::Others) {
             CHECK_CUDA(df::launch_binv_router_only_gemv_p17e(reinterpret_cast<const __nv_bfloat16*>(x.p),
-                                                             reinterpret_cast<const __nv_bfloat16*>(weights[gate_copy]->gate.p), raw.p, m, width, kH, s, pdl));
+                                                             reinterpret_cast<const __nv_bfloat16*>(weights[gate_copy]->gate.p), raw.p, m, width, kH, s, pdl, -1,
+                                                             early_mask(pdl)));
             CHECK_CUDA(df::launch_router_topk6_csr_p15i(raw.p, bias.p, pack::DTYPE_F32, ids_at(tx.p), weights_at(tx.p), active.p, offs.p,
-                                                        rows.p, pair_w.p, pairs.p, slot.p, count.p, ctr.p, m, s, pdl));
+                                                        rows.p, pair_w.p, pairs.p, slot.p, count.p, ctr.p, m, s, pdl, nullptr, early_mask(pdl)));
         } else {
             if (gather_ns >= 0) wait_kernel<<<1, 1, 0, s>>>(static_cast<unsigned long long>(gather_ns));
             uint8_t* const got = rx.p + rr::router_gathered_off(m);
@@ -345,6 +357,7 @@ const char* arm_name(Arm arm, int m) {
         case kBase: case kBaseAgain: return "old grid";
         case kSwitch: return m <= 16 ? "five" : "wide";
         case kWideArm: return "wide";
+        case kEarly: return "early";
         default: return "TP4";
     }
 }
@@ -355,8 +368,8 @@ size_t check_bits(Bench& b, int m) {
     for (int copy : {0, kCopies - 1}) {
         const Bytes ref = b.run(kBase, copy, m, 0);
         for (int arm = kBase; arm < kArms; ++arm) {
-            if (arm == kBaseAgain || !b.has(static_cast<Arm>(arm), m)) continue;
-            for (int pdl = 0; pdl <= (m <= df::kPdlMaxM ? 1 : 0); ++pdl) {
+            if (arm == kBaseAgain || arm == kEarly || !b.has(static_cast<Arm>(arm), m)) continue; // kEarly is kSwitch with PDL 1
+            for (int pdl = 0; pdl <= 1; ++pdl) {
                 const size_t d = bit_diffs(ref, b.run(static_cast<Arm>(arm), copy, m, pdl));
                 if (d) std::printf("[FAIL] width %d, %d rows, %s, PDL %d: %zu bits differ\n", b.width, m, arm_name(static_cast<Arm>(arm), m), pdl, d);
                 total += d;
@@ -372,7 +385,7 @@ size_t check_rank2(Bench& b, int m) {
     for (int copy : {0, kCopies - 1}) {
         const Bytes ref = b.run(kBase, copy, m, 0);
         const size_t scores = static_cast<size_t>(m) * kE * 4; // the first output
-        for (int pdl = 0; pdl <= (m <= df::kPdlMaxM ? 1 : 0); ++pdl) {
+        for (int pdl = 0; pdl <= 1; ++pdl) {
             b.poison(m);
             CHECK_CUDA(cudaMemsetAsync(b.tx.p, 0xCC, b.tx.n, b.s));
             b.rank2_layer(Role::Rank2, copy, copy, m, pdl, -1);
@@ -427,12 +440,17 @@ void show_kernels(int sms) {
     show_kernel("9-16", "wide", kGrid<16, 8, 3, true, 3, 16>, 144, sms);
     show_kernel("17-32", "old grid", kGrid<32, 8, 2, false, 4, 8>, 240, sms);
     show_kernel("17-32", "wide", kGrid<32, 8, 2, false, 3, 16>, 144, sms);
+    show_kernel("17-32", "early", kGrid<32, 8, 2, true, 3, 16>, 144, sms);
+    std::printf("at width 576\n");
+    show_kernel("17-32", "old grid", kGrid<32, 8, 2, false, 4, 8>, 192, sms);
+    show_kernel("17-32", "early", kGrid<32, 8, 2, true, 4, 8>, 192, sms);
 }
 
 struct Row { int m; double saved, noise; };
 
-// Times all arms of one width. `out` gets what the switch saves at each row count, per layer.
-size_t time_width(Bench& b, const std::vector<int>& rows, int reps, std::vector<Row>& out) {
+// Times all arms of one width. `out` gets what the switch saves at each row count, per layer, and `early` what the
+// dependent launches save on top of it.
+size_t time_width(Bench& b, const std::vector<int>& rows, int reps, std::vector<Row>& out, std::vector<Row>& early) {
     const double bytes = static_cast<double>(2 * b.width) * kH + static_cast<double>(kE) * kH * 2;
     std::printf("\nwidth %d: %.1f MB of weights per layer, %d repetitions, medians. us per layer, `40 layers` in ms\n", b.width, bytes / 1e6, reps);
     const char* extra = b.width == kTp3 ? "wide" : "TP4";
@@ -448,7 +466,7 @@ size_t time_width(Bench& b, const std::vector<int>& rows, int reps, std::vector<
             execs.push_back(b.capture(arms.back(), m));
         }
         const int n = static_cast<int>(arms.size());
-        std::vector<double> t[kArms], saved[kArms];
+        std::vector<double> t[kArms], saved[kArms], early_saved;
         for (int r = -kWarmup; r < reps; ++r) {
             double us[kArms] = {};
             for (int k = 0; k < n; ++k) {
@@ -457,6 +475,7 @@ size_t time_width(Bench& b, const std::vector<int>& rows, int reps, std::vector<
             }
             if (r < 0) continue;
             for (const Arm arm : arms) { t[arm].push_back(us[arm]); saved[arm].push_back(us[kBase] - us[arm]); }
+            if (b.has(kEarly, m)) early_saved.push_back(us[kSwitch] - us[kEarly]);
         }
         // The same graphs once more: the last layer must still have the bits of the old grid.
         const Bytes ref = b.run(kBase, kCopies - 1, m, 0);
@@ -478,7 +497,9 @@ size_t time_width(Bench& b, const std::vector<int>& rows, int reps, std::vector<
         std::printf("  %4d %9.2f %9.2f %9s | %+9.2f %9s %+7.2f | %10.3f %+9.3f | %6.0f\n", m, base, median(t[kSwitch]), third_us, gain, third_saved,
                     noise, base * kLayers / 1000.0, gain * kLayers / 1000.0, bytes / base / 1000.0);
         out.push_back({m, gain, noise});
+        if (!early_saved.empty()) early.push_back({m, median(early_saved), noise});
     }
+    for (const Row& r : early) std::printf("  %4d rows, early: %+.2f us per layer against the same grid without it (noise %+.2f)\n", r.m, r.saved, r.noise);
     return bad;
 }
 
@@ -586,7 +607,7 @@ int main(int argc, char** argv) {
     show_kernels(prop.multiProcessorCount);
 
     size_t bad = 0;
-    std::vector<Row> tp3, tp4, rank2;
+    std::vector<Row> tp3, tp4, rank2, early3, early4;
     for (const int width : {kTp3, kTp4}) {
         Bench b(width);
         if (!check_is_sharp(b)) { std::printf("[FAIL] width %d: the comparison does not see other weights\n", width); return 1; }
@@ -599,7 +620,7 @@ int main(int argc, char** argv) {
             if (rank2_diffs == 0) std::printf("[PASS] rank 2 routes: router alone, shared expert alone and the CSR from the packet have 0 bits of difference\n");
         }
         bad += diffs + rank2_diffs;
-        if (!check_only && diffs == 0) bad += time_width(b, rows, reps, width == kTp3 ? tp3 : tp4);
+        if (!check_only && diffs == 0) bad += time_width(b, rows, reps, width == kTp3 ? tp3 : tp4, width == kTp3 ? early3 : early4);
         if (!check_only && width == kTp3 && rank2_diffs == 0) bad += time_rank2(b, rows, reps, gather_us, rank2);
     }
     if (bad != 0) { std::printf("[FAIL] %zu bits differ\n", bad); return 1; }
@@ -609,6 +630,10 @@ int main(int argc, char** argv) {
     const auto has_rows = [&](int lo, int hi) { return std::any_of(rows.begin(), rows.end(), [&](int m) { return m >= lo && m <= hi; }); };
     if (has_rows(1, 16)) verdict(tp3, 1, 16, "DS41_TP3_ROUTER_ONE_WAVE bit 1 (five per SM, 1-16 rows, default on)");
     if (has_rows(17, 32)) verdict(tp3, 17, 32, "DS41_TP3_ROUTER_ONE_WAVE bit 2 (16-column tiles, 17-32 rows, default on)");
+    if (has_rows(17, 32)) {
+        verdict(early4, 17, 32, "DS41_ROUTER_SHARED_M32_PDL at width 576 (four ranks, 17-32 rows, default off)");
+        verdict(early3, 17, 32, "DS41_ROUTER_SHARED_M32_PDL at width 768 (three ranks, 17-32 rows, default off)");
+    }
     for (const auto& [value, lo, hi] : {std::array<int, 3>{1, 1, rr::kRouterRows}, {2, rr::kRouterRows + 1, rr::kRouterMaxRows}}) {
         if (!has_rows(lo, hi)) continue;
         std::string stop;

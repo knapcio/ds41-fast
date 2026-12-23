@@ -59,7 +59,8 @@
 namespace ds41::decode_fused {
 
 // Pass 15I: Blackwell sm_121a Programmatic Dependent Launch (PDL) control.
-// Used only for M <= 16, except the attention kernels under attn_pdl_enabled().
+// Used only for M <= 16, except the attention kernels under attn_pdl_enabled() and the router under
+// router_pdl_enabled().
 // Default ON for M <= 16; disable at runtime via `DS41_DECODE_PDL=0`.
 constexpr int kPdlMaxM = 16;
 
@@ -80,12 +81,27 @@ inline bool decode_pdl_enabled(int M, int pdl_override = -1) {
 }
 
 // PDL for the attention kernels. M <= 16 is decode_pdl_enabled(); M = 17..32 also needs
-// DS41_DECODE_M32_FAST bit 4, M = 33..64 the same bit of DS41_DECODE_M64_FAST. MoE, Z2B,
-// epilogue and LM head keep the kPdlMaxM cap.
+// DS41_DECODE_M32_FAST bit 4, M = 33..64 the same bit of DS41_DECODE_M64_FAST. Routed experts, Z2B
+// and LM head keep the kPdlMaxM cap.
 inline bool attn_pdl_enabled(int M, int pdl_override = -1, unsigned m32 = m32_fast::mask()) {
     if (M <= kPdlMaxM) return decode_pdl_enabled(M, pdl_override);
     if (!m32_fast::attn_pdl_on(m32, M) || pdl_override == 0) return false;
     return pdl_override > 0 || decode_pdl_env_enabled();
+}
+
+// PDL for the router grid (kRouterGridPdl) and the top-6/CSR kernel behind it (kRouterCsrPdl). M <= 16 is
+// decode_pdl_enabled(); M = 17..32 also needs that bit of DS41_ROUTER_SHARED_M32_PDL.
+inline bool router_pdl_enabled(int M, int pdl_override, unsigned bit, unsigned m32_pdl) {
+    if (M <= kPdlMaxM) return decode_pdl_enabled(M, pdl_override);
+    if (!m32_fast::router_pdl_on(m32_pdl, bit, M) || pdl_override == 0) return false;
+    return pdl_override > 0 || decode_pdl_env_enabled();
+}
+
+// May the epilogue of the attention AllReduce start the router grid early at 17..32 rows? Only if the grid is
+// a dependent launch as well.
+inline bool router_pre_start(int M, unsigned m32_pdl = m32_fast::router_pdl_mask()) {
+    return m32_fast::router_pdl_on(m32_pdl, m32_fast::kRouterPreStart, M) &&
+           router_pdl_enabled(M, -1, m32_fast::kRouterGridPdl, m32_pdl);
 }
 
 // Router top-6 selection: sorted groups + integer keys (default) or the original scan
@@ -145,6 +161,22 @@ inline DenseLoad dense_load_for_buffers(DenseLoad mode, int m, int k, int step,
         reinterpret_cast<uintptr_t>(sw2), max_m);
 }
 
+// The weight loads that launch_wo_a_fp8_p12 picks for these rows and buffers.
+inline DenseLoad wo_a_load_for(DenseLoad load, unsigned m32, int M, int o_rank, int k_per_grp, int w_row_off,
+        const uint8_t* O_fp8, const uint8_t* O_sc, const uint8_t* W_fp8, const uint8_t* W_sc) noexcept {
+    return ((o_rank | w_row_off) & 31) ? DenseLoad::P12 :
+        dense_load_for_buffers(load, M, k_per_grp, 16, O_fp8, O_sc, W_fp8, W_sc,
+                               nullptr, nullptr, dense_max_m(m32, M));
+}
+
+// Does wo_a of a decode batch run in launch_wo_a_fp8_p12? Up to 48 rows always. At 49..64 only with the
+// wide loads (DS41_DECODE_M64_FAST bit 2): without them the launcher makes two passes over the weights,
+// and the kernel behind launch_linear_fp8_prequant one. Same bits from both. A rank's share of a sharded
+// prefill keeps its own kernels above 48 rows, because they also pack the all-to-all.
+inline constexpr bool wo_a_in_p12(int M, bool sp_active, DenseLoad load) noexcept {
+    return M >= 1 && (M <= 48 || (M <= m32_fast::kMaxM64 && !sp_active && load == DenseLoad::Wide));
+}
+
 // Pass 15S: RIDES (pre-pdl_wait deep weight prefetch + co-scheduled dual-op grids)
 // and TIDE (weight-stationary M=1..8 single-read multi-row decode) env toggles.
 // Both default ON; set =0 for clean A/B benchmarking.
@@ -167,7 +199,7 @@ inline bool decode_tide_enabled() {
 }
 
 // Pass 17E / 20C: BINV=1 Exact 192-CTA Co-Scheduled Router (48C ascending-K BF16 TC MMA +
-// last-CTA TopK-6/CSR) + Shared W1W3 (144C MXFP8 SwiGLU+Quant) for M = 1..48 (PDL strictly M <= 16!).
+// last-CTA TopK-6/CSR) + Shared W1W3 (144C MXFP8 SwiGLU+Quant) for M = 1..48 (PDL: router_pdl_enabled()).
 // Default ON; set DS41_BINV_COSCHED_ROUTER_SHARED=0 to fall back to separate paths.
 inline constexpr int kSharedW1W3P12MaxM      = 24; // GB10 silicon-verified: wins M<=24 (-0.04..-0.08ms); M>=25 uses SMEM-fused decode_kernel<2> (BINV=1 CoSched covers M<=48!)
 inline constexpr int kBinvCoschedMaxM        = 48;
@@ -5560,15 +5592,17 @@ inline cudaError_t launch_router_unsharded_p12(
 
 // Pass 15M/17E: Standalone PDL TopK-6 + CSR launcher (M <= 192) for runtime call site!
 // Uses 256T (8 warps) for M <= 8 and 512T (16 warps = 1 pass!) for M = 9..16.
+// PDL up to 16 rows, with DS41_ROUTER_SHARED_M32_PDL bit 2 up to 32.
 template <RouterSelect SEL>
 inline cudaError_t launch_router_topk6_csr_p15i_select(
     const float* raw_scores, const void* gate_bias, uint32_t bias_dtype,
     int32_t* out_ids, float* out_weights,
     int32_t* active_exp, int32_t* expert_offs, int32_t* expert_rows, float* pair_rw,
     int32_t* tok_to_pairs, uint8_t* pair_slot, int32_t* out_num_active, uint32_t* out_work_ctr,
-    int M, cudaStream_t stream, int pdl_override, uint16_t* tap
+    int M, cudaStream_t stream, int pdl_override, uint16_t* tap,
+    unsigned m32_pdl = m32_fast::router_pdl_mask()
 ) {
-    const bool use_pdl = decode_pdl_enabled(M, pdl_override);
+    const bool use_pdl = router_pdl_enabled(M, pdl_override, m32_fast::kRouterCsrPdl, m32_pdl);
     if (M > 128) { // DS41_DECODE_M192_FAST bit 16
         rt_router_topk6_csr_pdl_p15i_kernel<false, 512, 192, true, SEL><<<1, 512, 0, stream>>>(
             raw_scores, gate_bias, bias_dtype, out_ids, out_weights,
@@ -5616,13 +5650,14 @@ inline cudaError_t launch_router_topk6_csr_p15i(
     int32_t* out_ids, float* out_weights,
     int32_t* active_exp, int32_t* expert_offs, int32_t* expert_rows, float* pair_rw,
     int32_t* tok_to_pairs, uint8_t* pair_slot, int32_t* out_num_active, uint32_t* out_work_ctr,
-    int M, cudaStream_t stream, int pdl_override = -1, uint16_t* tap = nullptr
+    int M, cudaStream_t stream, int pdl_override = -1, uint16_t* tap = nullptr,
+    unsigned m32_pdl = m32_fast::router_pdl_mask()
 ) {
     const auto launch = router_sort4_enabled() ? &launch_router_topk6_csr_p15i_select<RouterSelect::Sort4>
                                                : &launch_router_topk6_csr_p15i_select<RouterSelect::Scan>;
     return launch(raw_scores, gate_bias, bias_dtype, out_ids, out_weights,
                   active_exp, expert_offs, expert_rows, pair_rw, tok_to_pairs, pair_slot,
-                  out_num_active, out_work_ctr, M, stream, pdl_override, tap);
+                  out_num_active, out_work_ctr, M, stream, pdl_override, tap, m32_pdl);
 }
 
 inline cudaError_t launch_router_sharded96_p12(
@@ -5922,9 +5957,7 @@ inline cudaError_t launch_wo_a_fp8_p12(
     unsigned m32 = m32_fast::mask()
 ) {
     const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
-    const auto mode = ((o_rank | w_row_off) & 31) ? DenseLoad::P12 :
-        dense_load_for_buffers(load, M, k_per_grp, 16, O_fp8, O_sc, W_fp8, W_sc,
-                               nullptr, nullptr, dense_max_m(m32, M));
+    const auto mode = wo_a_load_for(load, m32, M, o_rank, k_per_grp, w_row_off, O_fp8, O_sc, W_fp8, W_sc);
     if (M <= 8 && decode_tide_enabled()) {
         return detail::dispatch_dense_load(mode, use_pdl, [&](auto tag, auto pdl) {
             constexpr auto path = decltype(tag)::value;
@@ -6745,7 +6778,7 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     int M, int K
 ) {
     static_assert(M_SMEM == 8 || M_SMEM == 16 || M_SMEM == 32 || M_SMEM == 48);
-    static_assert(!USE_PDL || M_SMEM <= 16, "PDL must be compiled OUT for M >= 17");
+    static_assert(!USE_PDL || M_SMEM <= 32, "PDL must be compiled OUT for M >= 33");
     static_assert(K_STEP == 8 || K_STEP == 16);
     static_assert(STAGES == 2 || STAGES == 3);
     static_assert(SH_COLS == 8 || (SH_COLS == 16 && M_SMEM <= 32), "16 columns x 48 rows need more than four warps");
@@ -7202,11 +7235,12 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
     const __nv_bfloat16* X_bf16, const __nv_bfloat16* W_router,
     float* router_raw_out,
     int M, int K, cudaStream_t stream,
-    int pdl_override = -1, int one_wave_override = -1, bool router_only = false
+    int pdl_override = -1, int one_wave_override = -1, bool router_only = false,
+    unsigned m32_pdl = m32_fast::router_pdl_mask()
 ) {
     const BinvCoschedGridSpec spec = compute_binv_cosched_grid(M, I_shared, K);
     if (!spec.valid) return cudaErrorInvalidValue;
-    const bool use_pdl = decode_pdl_enabled(M, pdl_override);
+    const bool use_pdl = router_pdl_enabled(M, pdl_override, m32_fast::kRouterGridPdl, m32_pdl);
     const CoschedGrid layout = binv_cosched_grid_for(
         spec, one_wave_override < 0 ? router_one_wave_mask() : static_cast<unsigned>(one_wave_override));
     const dim3 grid(static_cast<unsigned int>(router_only ? spec.router_ctas : binv_cosched_ctas(spec, layout)));
@@ -7217,7 +7251,7 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
         constexpr int ST = decltype(st_tag)::value;
         constexpr int SM = decltype(sm_tag)::value;
         constexpr int CO = decltype(cols_tag)::value;
-        if constexpr (MS <= 16) {
+        if constexpr (MS <= 32) { // 17..32 rows: DS41_ROUTER_SHARED_M32_PDL bit 1
             if (use_pdl) {
                 return detail::launch_pdl_kernel<true>(
                     grid, dim3(128), 0, stream,
@@ -7269,12 +7303,12 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
 inline cudaError_t launch_binv_router_only_gemv_p17e(
     const __nv_bfloat16* X_bf16, const __nv_bfloat16* W_router, float* router_raw_out,
     int M, int I_shared, int K, cudaStream_t stream,
-    int pdl_override = -1, int one_wave_override = -1
+    int pdl_override = -1, int one_wave_override = -1, unsigned m32_pdl = m32_fast::router_pdl_mask()
 ) {
     if (M > 32) return cudaErrorInvalidValue;
     return launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        I_shared, X_bf16, W_router, router_raw_out, M, K, stream, pdl_override, one_wave_override, /*router_only=*/true);
+        I_shared, X_bf16, W_router, router_raw_out, M, K, stream, pdl_override, one_wave_override, /*router_only=*/true, m32_pdl);
 }
 
 inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_p17e(

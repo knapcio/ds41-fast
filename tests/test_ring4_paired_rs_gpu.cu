@@ -10,10 +10,15 @@
 //   one stream  W2 bands with padding rows, two in flight, pair sums right after the signal
 //   split       the same with the rows of two microbatches and two output buffers
 //   two streams W2 bands with DS41_W2_DECOUPLED_TX=2, pair sums first on the reduce stream
+//   pair sums   one op at a time: the FP32 sums between the two stages, coupled and decoupled
 //   fault       a rank is missing and the ring faults: the streams drain and nothing is written
 //
-// Operands are cancelling pairs, signed zeros, subnormals, infinities, NaN and wide exponents. The output has to
-// match RN(RN(r0 + r1) + RN(r2 + r3)) -> BF16 bit for bit, and so does the unpaired path in the same chains.
+// Operands are cancelling pairs, signed zeros, subnormals, infinities, wide exponents, and quiet and signalling
+// NaNs of both signs with several payloads. Three checks, the first two on raw bits:
+//   1. The paired path writes every byte that the unpaired one writes in the same chain from the same operands.
+//   2. The pair sums, where they are made and where they arrive, are those of __fadd_rn(lower rank, higher rank).
+//   3. Both paths match RN(RN(r0 + r1) + RN(r2 + r3)) -> BF16 computed on the host. Here any two NaNs count as
+//      equal, because their sign and payload differ between a CPU and the GPU.
 // The test counts what a rank sends to rank ^ 2. No network, no pack, about 200 MB.
 // Exit code: 0 pass, 1 a difference, 2 no GPU or a CUDA error.
 #include "ds41_gpu_direct_ring.hpp"
@@ -221,8 +226,12 @@ uint64_t mix(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-// Operand of rank r for element i of the whole matrix.
-float operand(uint64_t seed, int r, size_t i) {
+uint32_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+
+// Operand of rank r for element i of the whole matrix. As bits, so that a signalling NaN stays one.
+uint32_t operand(uint64_t seed, int r, size_t i) {
+    static const uint32_t nans[10] = {0x7fc00000u, 0xffc00000u, 0x7fc12345u, 0xffd5aaaau, 0x7fffffffu, 0xffffffffu,  // quiet
+                                      0x7f800001u, 0xff812345u, 0x7fbfffffu, 0xffa00000u};                             // signalling
     static const float special[24] = {
         0.0f, -0.0f, 0x1p-149f, -0x1p-149f, 0x1.fffffcp-127f, -FLT_MIN, 1.0f, -1.0f, 0x1.000002p0f, -0x1.fffffep-1f,
         0x1p-8f, 0x1.000002p-8f, -0x1p-24f, 0x1p-25f, 0x1p24f, -0x1p24f, 1e30f, -1e30f, 3.0f, FLT_MAX, -FLT_MAX,
@@ -232,18 +241,20 @@ float operand(uint64_t seed, int r, size_t i) {
         const float m = 1.0f + float(v & 0x7fffff) * 0x1p-23f;
         return std::ldexp((v >> 23) & 1 ? -m : m, lo + int((v >> 24) % uint64_t(span)));
     };
-    switch (h % 4) {
-        case 0: return special[own % 24];
-        case 1: return value(own, -149, 277);
+    switch (h % 5) {
+        case 0: return bits(special[own % 24]);
+        case 1: return bits(value(own, -149, 277));
         case 2: { // r1 ~ -r0 and r3 ~ -r2, a few units in the last place away
             const float a = value(mix(h + 7 + uint64_t(r / 2)), -20, 40);
-            return r % 2 ? -a * (1.0f + float(int(own % 9) - 4) * 0x1p-23f) : a;
+            return bits(r % 2 ? -a * (1.0f + float(int(own % 9) - 4) * 0x1p-23f) : a);
         }
-        default: return value(own, -8, 16);
+        case 3: return (own >> 8) % 2 ? nans[own % 10] : bits(special[own % 24]); // NaN with NaN, number or infinity
+        default: return bits(value(own, -8, 16));
     }
 }
 
-bool same(uint16_t a, uint16_t b) {
+// For the host's result only.
+bool same_or_nan(uint16_t a, uint16_t b) {
     const auto nan = [](uint16_t v) { return (v & 0x7f80u) == 0x7f80u && (v & 0x7fu) != 0u; };
     return a == b || (nan(a) && nan(b));
 }
@@ -295,7 +306,11 @@ struct Chains {
     }
 };
 
-void test_reduce_scatter(Ring4& g, bool on) {
+// Every output in the order of the runs, with the guard behind it.
+using Outputs = std::vector<std::vector<uint16_t>>;
+
+// `unpaired` is filled by the run without the option and read by the one with it.
+void test_reduce_scatter(Ring4& g, bool on, Outputs& unpaired) {
     namespace p16b = ds41::prefill_p16b;
     constexpr int kRows = 253, kRowsA = 128; // 64 rows per rank, the last one has 3 rows of padding
     const auto plan  = p16b::plan_w2_direct_mr_bands(kRows, H, kMaxQ * sizeof(float), 0, 0, 20, -1, W);
@@ -308,6 +323,7 @@ void test_reduce_scatter(Ring4& g, bool on) {
     const Chains c{g, on};
     CHECK(!on || (c.paired(q) && c.paired(chunk) && !c.paired(part - (chunks - 1) * chunk)), "test bug: sizes");
     Submitters sub;
+    size_t run = 0;
 
     for (const Path path : {kStaged, kOneStream, kSplit, kTwoStreams}) {
         for (int slow : {-1, 0, 3}) {
@@ -317,7 +333,10 @@ void test_reduce_scatter(Ring4& g, bool on) {
             std::vector<std::vector<float>> x(W);
             for (int r = 0; r < W; ++r) {
                 x[r].resize(W * part, 0.0f);
-                for (size_t i = 0; i < size_t(kRows) * H; ++i) x[r][i] = operand(seed, r, i);
+                for (size_t i = 0; i < size_t(kRows) * H; ++i) {
+                    const uint32_t u = operand(seed, r, i);
+                    std::memcpy(&x[r][i], &u, 4);
+                }
                 in.emplace_back(W * part);
                 in[r].put(x[r]);
                 own.emplace_back(part, 0x7F); // a row that nobody zeroes or writes spoils the sum
@@ -396,6 +415,14 @@ void test_reduce_scatter(Ring4& g, bool on) {
                 const uint32_t f = ring_host_load_acquire_u32(&g.fabric.ctrl[r]->fault);
                 CHECK(f == 0u, "%s, slow %d: ring fault %u on rank %d", kPathName[path], slow, f, r);
                 const auto got = out[r].get();
+                if (!on) {
+                    unpaired.push_back(got);
+                } else {
+                    const auto& ref = unpaired.at(run++);
+                    for (size_t i = 0; i < got.size(); ++i)
+                        CHECK(got[i] == ref[i], "%s, slow %d: rank %d element %zu: paired %04x, unpaired %04x", kPathName[path], slow, r, i,
+                              got[i], ref[i]);
+                }
                 for (int l = 0; l < plan.q_rows; ++l) {
                     int row = r * plan.q_rows + l;
                     if (path == kSplit) row = l < split.split_ma_sp ? r * split.split_ma_sp + l
@@ -404,7 +431,7 @@ void test_reduce_scatter(Ring4& g, bool on) {
                         const size_t i = size_t(row) * H + h;
                         const float p01 = x[0][i] + x[1][i], p23 = x[2][i] + x[3][i];
                         const uint16_t want = float_to_bf16_rn(p01 + p23), have = got[size_t(l) * H + h];
-                        CHECK(same(have, want), "%s, slow %d, paired %d: rank %d row %d col %d: %04x, want %04x", kPathName[path],
+                        CHECK(same_or_nan(have, want), "%s, slow %d, paired %d: rank %d row %d col %d: %04x, want %04x", kPathName[path],
                               slow, on, r, row, h, have, want);
                     }
                 }
@@ -416,7 +443,79 @@ void test_reduce_scatter(Ring4& g, bool on) {
                 else CHECK(opp > 0u, "test bug: the unpaired path never used the opposite rank");
             }
         }
-        std::printf("[PASS] %s, %s\n", kPathName[path], on ? "paired" : "unpaired");
+        std::printf("[PASS] %s, %s\n", kPathName[path], on ? "paired, every byte as unpaired" : "unpaired");
+        std::fflush(stdout);
+    }
+    CHECK(!on || run == unpaired.size(), "test bug: %zu of %zu outputs compared", run, unpaired.size());
+}
+
+// What the pair sums must be, on the same GPU: the lower rank is the left operand.
+__global__ void pair_sum_oracle_kernel(const float* lower, const float* higher, size_t n, uint32_t* out) {
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+        out[i] = __float_as_uint(__fadd_rn(lower[i], higher[i]));
+}
+
+// Rank r adds the operands of its pair for the quarter of its cross neighbour r ^ 3, in place in TX part 2, and
+// that rank gets them in rx_buf[2]. A slot keeps both until its next turn. The odd size takes the scalar loops.
+void test_pair_sums() {
+    Ring4 g;
+    const Chains c{g, true};
+    Submitters sub;
+    uint64_t seq = 0;
+    for (bool two_streams : {false, true}) {
+        for (size_t q : {size_t(16384), size_t(28672), size_t(40001)}) {
+            CHECK(c.paired(q), "test bug: size");
+            ++seq;
+            std::vector<Buf<float>> in;
+            std::vector<Buf<uint32_t>> want;
+            std::vector<Buf<uint16_t>> out;
+            for (int r = 0; r < W; ++r) {
+                std::vector<float> x(W * q);
+                for (size_t i = 0; i < x.size(); ++i) {
+                    const uint32_t u = operand(1000 + seq, r, i);
+                    std::memcpy(&x[i], &u, 4);
+                }
+                in.emplace_back(x.size());
+                in[r].put(x);
+                want.emplace_back(q);
+                out.emplace_back(q);
+            }
+            sub.run([&](int r) {
+                const cudaStream_t s = g.s[r];
+                const int slot = two_streams ? int(seq % kGpuDirectRingSlots) : -1;
+                if (two_streams) ds41_ring_reserve_tx_slot_kernel<W><<<1, 32, 0, s>>>(g.ctrl(r), g.ds(r), 0u);
+                else ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, s>>>(g.ctrl(r), g.ds(r));
+                ds41_ring_stage_prefill_rs_f32_kernel<W><<<kCtas, 256, 0, s>>>(g.ctrl(r), in[r].p, q, 0, q, g.ds(r));
+                if (two_streams) ds41_ring_signal_ready_decoupled_kernel<<<1, 1, 0, s>>>(g.ctrl(r), Op::PREFILL_RS_F32_TO_BF16, q, 4u,
+                                                                                         c.flags(q), g.ds(r), 0, uint32_t(slot));
+                else ds41_ring_signal_ready_kernel<<<1, 1, 0, s>>>(g.ctrl(r), Op::PREFILL_RS_F32_TO_BF16, q, 4u, c.flags(q), g.ds(r));
+                c.forward(r, q, slot, s);
+                c.reduce(r, q, in[r].p + size_t(r) * q, bf(out[r].p), nullptr, 0, 0, 0, 0, 0, slot, s);
+                const size_t theirs = size_t(r ^ 3) * q;
+                pair_sum_oracle_kernel<<<kCtas, 256, 0, s>>>(in[r & ~1].p + theirs, in[r | 1].p + theirs, q, want[r].p);
+            });
+            g.drain();
+            for (int r = 0; r < W; ++r) {
+                const uint32_t f = ring_host_load_acquire_u32(&g.fabric.ctrl[r]->fault);
+                CHECK(f == 0u, "pair sums: ring fault %u on rank %d", f, r);
+                const auto slot_of = [&](int rank) -> const GpuDirectRingSlot& {
+                    return g.fabric.ctrl[rank]->slots[ring_slot_index(seq, g.fabric.ctrl[rank]->initial_seq)];
+                };
+                const auto ref = want[r].get();
+                std::vector<uint32_t> made(q), arrived(q);
+                std::memcpy(made.data(), reinterpret_cast<const float*>(slot_of(r).tx_buf) + 2 * q, q * 4);
+                std::memcpy(arrived.data(), slot_of(r ^ 3).rx_buf[2], q * 4);
+                size_t nans = 0;
+                for (size_t i = 0; i < q; ++i) {
+                    nans += (ref[i] & 0x7fffffffu) > 0x7f800000u;
+                    CHECK(made[i] == ref[i], "pair sum of rank %d, q %zu, element %zu: %08x, want %08x", r, q, i, made[i], ref[i]);
+                    CHECK(arrived[i] == ref[i], "pair sum from rank %d at rank %d, q %zu, element %zu: %08x, want %08x", r, r ^ 3, q, i,
+                          arrived[i], ref[i]);
+                }
+                CHECK(nans > q / 16 && nans < q / 2, "test bug: %zu NaNs in %zu sums", nans, q);
+            }
+        }
+        std::printf("[PASS] pair sums, %s: raw FP32 bits of __fadd_rn\n", two_streams ? "decoupled" : "coupled");
         std::fflush(stdout);
     }
 }
@@ -459,8 +558,10 @@ int run() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) { std::puts("no CUDA device"); return 2; }
     {
         Ring4 g;
-        for (bool on : {true, false}) test_reduce_scatter(g, on);
+        Outputs unpaired;
+        for (bool on : {false, true}) test_reduce_scatter(g, on, unpaired);
     }
+    test_pair_sums();
     for (bool two_streams : {false, true}) test_fault(two_streams);
     std::puts("[ALL PASS] test_ring4_paired_rs_gpu");
     return 0;

@@ -582,11 +582,21 @@ void test_engine_wiring() {
         CHECK(a != std::string::npos && b != std::string::npos, from);
         return src.substr(a, b - a);
     };
-    const std::string poll = body("const ds41::ctrl::RdmaCtrlState rdma_state = rdma_ctrl_state();", "auto poll_rdma_ctrl");
-    const size_t check = poll.find("rdma_state == ds41::ctrl::RdmaCtrlState::NegotiatedButFailed");
-    CHECK(check != std::string::npos && poll.find("abort_after_rdma_ctrl_fault(", check) < poll.find("return WorkerPollStatus::Error;", check) &&
-              poll.find("return WorkerPollStatus::Error;", check) < poll.find("const bool use_rdma"),
-          "a worker must stop before it reads the next TCP command");
+    // The sender asks for the state with the same line, so the search starts at the worker's own function.
+    const std::string poll = body("    WorkerPollStatus worker_poll_cmd(", "auto poll_rdma_ctrl = ");
+    const std::string guard = "        if (rdma_state == ds41::ctrl::RdmaCtrlState::NegotiatedButFailed) {\n"
+                              "            abort_after_rdma_ctrl_fault(\"while waiting for a command\");\n"
+                              "            return WorkerPollStatus::Error;\n"
+                              "        }\n";
+    const auto stops_before_tcp = [&](const std::string& s) {
+        const size_t state = s.find("const ds41::ctrl::RdmaCtrlState rdma_state = rdma_ctrl_state();");
+        const size_t stop = s.find(guard), use = s.find("const bool use_rdma = ");
+        return state != std::string::npos && stop != std::string::npos && use != std::string::npos && state < stop && stop < use;
+    };
+    CHECK(stops_before_tcp(poll), "a worker must stop before it reads the next TCP command");
+    std::string without = poll;
+    without.erase(without.find(guard), guard.size());
+    CHECK(!stops_before_tcp(without), "this check must notice a missing guard");
     CHECK(src.find("if (rrc < 0) {\n") != std::string::npos, "receive errors");
     for (size_t p = src.find("if (rrc < 0) {"); p != std::string::npos; p = src.find("if (rrc < 0) {", p + 1)) {
         CHECK(src.find("abort_after_rdma_ctrl_fault(", p) < src.find("return WorkerPollStatus::Error;", p),

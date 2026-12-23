@@ -120,7 +120,7 @@ $(BUILD)/test_ring4_paired_rs_host: $(RING4_PAIRED_RS_HOST_DEPS) $(BUILD)/host/s
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/gpu_direct_ring.o -o $@
 test-host: $(BUILD)/test_ring4_paired_rs_host
 # DS41_RING4_BF16_AG_MIN_BYTES and DS41_RING4_SPARSE_SWA: bytes, traffic, poison, mixes and faults on a simulated ring.
-RING4_OPT_HOST_DEPS := tests/test_ring4_opt_host.cpp include/ds41_ring4_opt.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_cqsp64_enc.cuh src/runtime/28_prefill_pingpong.cuh src/runtime/28b_prefill_paired_32k.cuh include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h
+RING4_OPT_HOST_DEPS := tests/test_ring4_opt_host.cpp include/ds41_ring4_opt.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_cqsp64_enc.cuh src/runtime/28_prefill_pingpong.cuh src/runtime/28b_prefill_paired_32k.cuh src/engine/06_cluster_mesh.cuh src/engine/14_c_api.cuh include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h
 $(BUILD)/test_ring4_opt_host: $(RING4_OPT_HOST_DEPS) $(BUILD)/host/src/gpu_direct_ring.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/gpu_direct_ring.o -o $@
 test-host: $(BUILD)/test_ring4_opt_host
@@ -372,7 +372,7 @@ $(BUILD)/test_p17h_multiuser_host: tests/test_p17h_multiuser_host.cpp include/ds
 $(BUILD)/test_p17g_attn_swa_host: tests/test_p17g_attn_swa_host.cpp include/ds41_decode_attn_swa.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p17g_attn_swa_host.cpp -o $@
 
-$(BUILD)/test_p17e_binv_roush_host: tests/test_p17e_binv_roush_host.cpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_wormhole_roce.hpp include/ds41_config.h include/ds41_pack.h | $(BUILD)
+$(BUILD)/test_p17e_binv_roush_host: tests/test_p17e_binv_roush_host.cpp include/ds41_decode_fused.cuh include/ds41_decode_m32_fast.hpp include/ds41_pdl_fused_epilogue.cuh src/engine/06_cluster_mesh.cuh src/engine/14_c_api.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_wormhole_roce.hpp include/ds41_config.h include/ds41_pack.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p17e_binv_roush_host.cpp -o $@
 
 $(BUILD)/test_p17b_mhc_host: tests/test_p17b_mhc_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(BUILD)
@@ -659,7 +659,7 @@ $(BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_l2pf_windows_host
-$(BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(BUILD)
+$(BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h include/ds41_tp_layout.hpp src/runtime/25_attention.cuh | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_m32_fast_host
@@ -1237,7 +1237,7 @@ $(ASAN_BUILD)/test_engram_queue_lookahead_host: $(ENGRAM_QUEUE_LOOKAHEAD_HOST_DE
 
 $(ASAN_BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l2pf_windows.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_sharded_reads.cuh include/ds41_tp_policy.hpp include/ds41_early_work.hpp include/ds41_tp_layout.hpp include/ds41_router_l2_prefetch.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_l2pf_windows_host.cpp -o $@
-$(ASAN_BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h include/ds41_tp_layout.hpp src/runtime/25_attention.cuh | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_m32_fast_host.cpp -o $@
 $(ASAN_BUILD)/test_engram_draft_lanes_host: $(DRAFT_LANES_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread $< -o $@
@@ -1993,6 +1993,15 @@ $(BUILD)/test_m32_fast_gpu: tests/test_m32_fast_gpu.cu $(LIB_CUDA_HDRS) | $(BUIL
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -o $@
 
 test-m32-fast-gpu: $(BUILD)/test_m32_fast_gpu
+	./$<
+
+# wo_a at 49..64 decode rows: the wide kernel of DS41_DECODE_M64_FAST bit 2 against the kernel that ran there
+# before. Every byte, for the head groups of each rank of three and four, then the time of 40 layers. 1.3 GB.
+.PHONY: test-woa-dispatch-gpu
+$(BUILD)/test_woa_dispatch_gpu: tests/test_woa_dispatch_gpu.cu $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -o $@
+
+test-woa-dispatch-gpu: $(BUILD)/test_woa_dispatch_gpu
 	./$<
 
 # DS41_DECODE_M192_FAST: every bit against 0 on one GB10. Bytes at M = 65, 80, 96, 128, 129, 144, 160,

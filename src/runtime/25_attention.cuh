@@ -2571,7 +2571,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             uint8_t* mid_fp8 = reinterpret_cast<uint8_t*>(d_o_mid_local_);
             uint8_t* mid_sc  = mid_fp8 + static_cast<size_t>(M_q) * o_mid_local_dim;
             const bool p12_woa_ok =
-                (!force_prefill_kernels) && (M_q >= 1 && M_q <= static_cast<int>(ds41::z2b::kZ2bWoaMaxM)) &&
+                (!force_prefill_kernels) &&
+                ds41::decode_fused::wo_a_in_p12(M_q, sp_active, ds41::decode_fused::wo_a_load_for(
+                    ds41::decode_fused::dense_load_mode(), ds41::m32_fast::mask(), M_q, kOLoraRank, 4096,
+                    group_base * kOLoraRank, d_act_fp8_, d_act_scale_, lw.wo_a.weight, lw.wo_a.scale)) &&
                 env_decode_fused() && env_tc_decode_gemv() &&
                 (lw.wo_a.cols == 4096);
             const bool p13d_woa_ok =

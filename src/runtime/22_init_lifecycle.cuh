@@ -1573,6 +1573,18 @@ bool Ds41Tp4Runtime::init(
                          ds41::decode_evict_first::kMaxRows, ef.known ? "" : " WARNING: value not recognised, off");
         }
     }
+    // DS41_ROUTER_SHARED_M32_PDL (default 0): silent while it is off, changes no output bit.
+    {
+        namespace m32 = ds41::m32_fast;
+        const auto& rp = m32::router_pdl_snapshot();
+        if (rp.mask != 0u || !rp.known) {
+            const auto bit = [&](unsigned b) { return (rp.mask & b) ? 1 : 0; };
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_ROUTER_SHARED_M32_PDL=%u: grid=%d topk_csr=%d epilogue=%d at %d-%d rows%s%s\n",
+                         weights_->rank(), rp.mask, bit(m32::kRouterGridPdl), bit(m32::kRouterCsrPdl), bit(m32::kRouterPreStart),
+                         m32::kPdlMinM, m32::kMaxM, rp.known ? "" : " WARNING: value not recognised, off",
+                         rp.mask != 0u && !ds41::decode_fused::decode_pdl_env_enabled() ? " WARNING: DS41_DECODE_PDL=0, inactive" : "");
+        }
+    }
     // DS41_DECODE_M32_FAST (default 14): decode fast paths for 9..32 rows.
     {
         using namespace ds41::m32_fast;

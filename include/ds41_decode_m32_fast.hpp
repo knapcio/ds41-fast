@@ -51,6 +51,21 @@
 //
 // Rows 1..32 never look at it. `make test-m64-fast-g16-gpu` compares and times
 // all of it on a GB10.
+//
+// `DS41_ROUTER_SHARED_M32_PDL` extends programmatic dependent launch to the router
+// and the shared expert at M = 17..32. A sum, default 0 = the dispatch without it.
+//
+//   1  the grid of router and shared W1/W3 is a dependent launch and loads its
+//          first weight tiles before it waits for the activations.
+//   2  the top-6 and CSR kernel behind it is a dependent launch too.
+//   4  the fused epilogue of a four-rank wormhole AllReduce lets the next kernel
+//          start before its last stores. Without it the grid of bit 1 finds no
+//          kernel to overlap in a decode step, only a shorter launch. Needs bit 1.
+//
+// These are the forms that M = 9..16 always runs. Start times move, operands and
+// the ascending-K order do not, so outputs are bit-identical and the switch is not
+// part of the startup agreement. `DS41_DECODE_PDL=0` still wins.
+// `make bench-tp3-router-shared-gpu` compares and times bits 1 and 2 on a GB10.
 // ============================================================================
 
 #include <cstdint>
@@ -162,6 +177,45 @@ inline constexpr bool moe_redasync_on(unsigned m, int M) noexcept {
 // M = 33..64: LPT and the two-wave AllReduce instead of the four-wave path.
 inline constexpr bool moe_two_wave64_on(unsigned m, int M) noexcept {
     return M >= kMinM64 && moe_redasync_on(m, M);
+}
+
+// DS41_ROUTER_SHARED_M32_PDL.
+enum RouterPdlBits : unsigned {
+    kRouterGridPdl  = 1u,
+    kRouterCsrPdl   = 2u,
+    kRouterPreStart = 4u,
+    kRouterPdlAll   = 7u,
+};
+
+// Unset, empty or "0": off. One digit up to 7: that mask. Anything else is off, and init prints a warning.
+// Bit 4 has no use without bit 1, so "4" and "6" are not valid.
+inline constexpr bool parse_router_pdl_into(const char* v, unsigned& out) noexcept {
+    out = 0u;
+    if (v == nullptr || v[0] == '\0') return true;
+    if (v[1] != '\0' || v[0] < '0' || v[0] > '0' + static_cast<int>(kRouterPdlAll)) return false;
+    const unsigned m = static_cast<unsigned>(v[0] - '0');
+    if ((m & kRouterPreStart) != 0u && (m & kRouterGridPdl) == 0u) return false;
+    out = m;
+    return true;
+}
+
+// Read once per process: a captured graph must not outlive a change of the variable.
+struct RouterPdl {
+    unsigned mask  = 0u;
+    bool     known = true; // false: not a valid value, so off
+};
+inline const RouterPdl& router_pdl_snapshot() noexcept {
+    static const RouterPdl s = [] {
+        RouterPdl r;
+        r.known = parse_router_pdl_into(std::getenv("DS41_ROUTER_SHARED_M32_PDL"), r.mask);
+        return r;
+    }();
+    return s;
+}
+inline unsigned router_pdl_mask() noexcept { return router_pdl_snapshot().mask; }
+
+inline constexpr bool router_pdl_on(unsigned m, unsigned bit, int M) noexcept {
+    return (m & bit) != 0u && M >= kPdlMinM && M <= kMaxM;
 }
 
 // Only the bit that changes the AllReduce of 33..64 rows. Off keeps the digest of v0.13.0.

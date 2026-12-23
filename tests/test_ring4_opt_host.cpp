@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -965,6 +966,35 @@ void test_environment() {
     std::printf("[PASS] environment, startup agreement, SWA plan\n");
 }
 
+// The proxy keeps what it was given at startup. So the SWA hook, the log and the startup agreement must use
+// the same copy: with a second read of the environment one rank could agree on settings its proxy does not have.
+void test_one_snapshot() {
+    size_t reads = 0u;
+    for (const auto& e : std::filesystem::recursive_directory_iterator("src")) {
+        if (e.is_regular_file()) reads += count_of(slurp(e.path().c_str()), "ring4_opt::from_env(");
+    }
+    CHECK(reads == 1u, "the environment is read %zu times, want once", reads);
+
+    const std::string mesh = slurp("src/engine/06_cluster_mesh.cuh"), api = slurp("src/engine/14_c_api.cuh");
+    const auto at = [&](const char* what, size_t from = 0u) {
+        const size_t p = mesh.find(what, from);
+        CHECK(p != std::string::npos, "06_cluster_mesh.cuh lacks '%s'", what);
+        return p;
+    };
+    CHECK(count_of(mesh, "ring4_opt_=") == 2u, "one reset and one snapshot");
+    const size_t reset = at("ring4_opt_={};"), detected = at("if(sparknet_.ring4()){"),
+                 snapshot = at("ring4_opt_=ds41::ring4_opt::from_env(true);"),
+                 agreed = at("if(!exchange_and_agree_wire_thresholds()){"), proxy = at("=r4opt.bf16_ag_min_bytes;");
+    CHECK(reset < at("if(world_size<=1)"), "a new init() must start from 'off', also when it ends early");
+    CHECK(detected < snapshot && mesh.find('}', at("read_ring4_ag_env();", detected)) > snapshot, "only on a switchless four-rank ring");
+    CHECK(snapshot < agreed && agreed < proxy, "taken before the proxy is configured");
+    CHECK(at("constds41::ring4_opt::Options&r4opt=ring4_options();") < proxy, "proxy");
+    CHECK(count_of(mesh, "ring4_options()constnoexcept{returnring4_opt_;}") == 1u, "the accessor returns the stored copy");
+    CHECK(count_of(mesh, "if(ring4_options().sparse_swa&&") == 1u, "SWA hook");
+    CHECK(count_of(api, "ring4_opt::fold_startup_agreement(local_agree.binary_digest_u64,eng->cluster.ring4_options());") == 1u, "agreement");
+    std::printf("[PASS] one snapshot of the options for proxy, SWA hook and startup agreement\n");
+}
+
 } // namespace
 
 // Without an argument everything runs. The groups are independent processes for whoever is in a hurry.
@@ -987,6 +1017,7 @@ int main(int argc, char** argv) {
     }
     if (on("swa")) {
         test_environment();
+        test_one_snapshot();
         test_swa_readers();
         test_sparse_swa({"both on", 16384u});
         test_sparse_swa({"SWA only, one rail, wrap", 0u, 4096u, false, true, true, wrap});

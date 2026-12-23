@@ -1,8 +1,8 @@
 // ============================================================================
 // tests/test_prefill_ctrl_host.cpp — DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows and RDMA control bursts
 //
-// The sender, the CMD_FORWARD encoder and parser and the worker poll loop are the engine's own code, cut out of
-// src/engine/06_cluster_mesh.cuh by tests/cut_ctrl_mesh.awk. Only the links are simulated: 64-slot control rings
+// The channel state, the sender, the CMD_FORWARD encoder and parser and the worker poll loop are the engine's own
+// code, cut out of src/engine/06_cluster_mesh.cuh by tests/cut_ctrl_mesh.awk. Only the links are simulated: 64-slot control rings
 // with the slot sizes of sparknet and of DualRailRoceLink. TCP is a socket pair.
 //
 //   1. Switch and startup agreement: off changes nothing, on is refused by ranks that have it off.
@@ -11,6 +11,8 @@
 //   4. Frames: sizes around every boundary, each wrong header field, order, length.
 //   5. Whole path: 32K chunks without one TCP byte, a random mix in strict order without ring overflow,
 //      and lost, cut, repeated, swapped and damaged frames.
+//   6. A channel that was agreed and then failed: no burst, no message and no TCP byte after it, on either side,
+//      whatever was in flight. A channel that was never agreed still means TCP.
 // ============================================================================
 #if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700 // ucontext, in ds41_prefill_slice.hpp
@@ -139,13 +141,28 @@ private:
     uint32_t posted_ = 0;
 };
 
+// One end of a control channel. It can fail at once, or by itself after some more looks at its state.
+struct SimHealth {
+    std::atomic<bool> failed{false};
+    mutable std::atomic<int> looks_left{-1}; // -1: never
+    uint32_t refused = 0u;                   // sends tried after the fault
+    bool ok() const { return !failed.load(); }
+    bool may_send() { return ok() || (++refused, false); }
+    bool check() const {
+        if (looks_left.load() >= 0 && looks_left.fetch_sub(1) == 0) const_cast<SimHealth*>(this)->failed.store(true);
+        return ok();
+    }
+};
+
 // The two transports of the engine, with the calls that the cut-out code makes.
 namespace ds41::comm {
 struct SimRoceLink {
     SimRing* ring = nullptr;
-    bool post_ctrl_send(const void* d, size_t n, uint32_t seq) { return ring->post(d, n, seq); }
-    bool wait_ctrl_send(uint32_t, int) { return true; }
-    int try_poll_ctrl_recv(uint32_t seq, const uint8_t** p, size_t* n) { return ring->poll(seq, p, n); }
+    SimHealth health;
+    bool ctrl_ready() const { return health.check(); }
+    bool post_ctrl_send(const void* d, size_t n, uint32_t seq) { return health.may_send() && ring->post(d, n, seq); }
+    bool wait_ctrl_send(uint32_t, int) { return health.ok(); }
+    int try_poll_ctrl_recv(uint32_t seq, const uint8_t** p, size_t* n) { return health.ok() ? ring->poll(seq, p, n) : -1; }
     bool arm_ctrl_recv_notify() { return true; }
     void ack_ctrl_recv_events() {}
     int ctrl_comp_fd() const { return -1; }
@@ -153,10 +170,13 @@ struct SimRoceLink {
 } // namespace ds41::comm
 struct SimSparknet {
     std::vector<SimRing*> peer; // rank 0: by worker rank. Worker: its own ring at [0].
+    SimHealth health;
     bool active() const { return !peer.empty(); }
-    bool post_ctrl_send(int r, const void* d, size_t n, uint32_t seq) { return peer[size_t(r)]->post(d, n, seq); }
-    bool wait_ctrl_send(int, uint32_t, int) { return true; }
-    int try_poll_ctrl_recv(uint32_t seq, const uint8_t** p, size_t* n) { return peer[0]->poll(seq, p, n); }
+    bool healthy() const { return health.ok(); }
+    bool ctrl_ready() const { return health.check(); }
+    bool post_ctrl_send(int r, const void* d, size_t n, uint32_t seq) { return health.may_send() && peer[size_t(r)]->post(d, n, seq); }
+    bool wait_ctrl_send(int, uint32_t, int) { return health.ok(); }
+    int try_poll_ctrl_recv(uint32_t seq, const uint8_t** p, size_t* n) { return health.ok() ? peer[0]->poll(seq, p, n) : -1; }
 };
 
 // ---- The engine's code -------------------------------------------------------------------------------------------
@@ -178,12 +198,6 @@ public:
     }
 
     bool is_active() const noexcept { return connected_ && world_size_ > 1; }
-    bool rdma_ctrl_active() const noexcept { return sparknet_.active() || peer_links_[rank_ == 0 ? 1u : 0u] != nullptr; }
-    ds41::ctrl::RdmaCtrlState rdma_ctrl_state() const noexcept {
-        return rdma_ctrl_active() ? ds41::ctrl::RdmaCtrlState::ActiveHealthy
-                                  : ds41::ctrl::RdmaCtrlState::DisabledByConfig;
-    }
-    void abort_after_rdma_ctrl_fault(const char*) noexcept { poison_and_abort_ctrl(); }
     size_t rdma_ctrl_max_payload() const noexcept {
         return sparknet_.active() ? kSparknetSlotPayload : ds41::ctrl::kRdmaCtrlMaxPayloadBytes;
     }
@@ -239,6 +253,7 @@ public:
     int rank0_ctrl_fd_ = -1;
     std::vector<std::unique_ptr<ds41::comm::DualRailRoceLink>> peer_links_;
     SimSparknet sparknet_;
+    bool rdma_ctrl_enabled_ = false; // agreed at startup
     uint64_t ctrl_broadcast_epoch_ = 0, ctrl_synced_epoch_ = 0;
     uint32_t rdma_tx_seq_ = 0u, unacked_rdma_ctrl_ = 0u;
     bool tcp_barrier_needed_ = false, force_tcp_next_ctrl_ = false, kv_vmm_enabled_ = false;
@@ -471,6 +486,7 @@ struct Cluster {
             rings.push_back(std::make_unique<SimRing>(slot));
             workers.push_back(std::make_unique<Mesh>(r, world, on));
             Mesh& w = *workers.back();
+            head.rdma_ctrl_enabled_ = w.rdma_ctrl_enabled_ = true;
             int fds[2];
             CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
             // send_all_deadline() relies on MSG_DONTWAIT, which macOS ignores for send().
@@ -492,9 +508,18 @@ struct Cluster {
         for (int fd : head.worker_ctrl_fds_) if (fd >= 0) ::close(fd);
         for (auto& w : workers) ::close(w->rank0_ctrl_fd_);
     }
+    // The end of the channel at `rank`. Rank 0 has one link per worker on a switch: only the one to rank 2 fails.
+    static SimHealth& health(Mesh& m) {
+        return m.sparknet_.active() ? m.sparknet_.health : m.peer_links_[m.rank_ == 0 ? 2u : 0u]->health;
+    }
     bool overrun() const {
         for (const auto& r : rings) if (r->overrun()) return true;
         return false;
+    }
+    uint32_t posted() const {
+        uint32_t n = 0u;
+        for (const auto& r : rings) n += r->posted();
+        return n;
     }
     size_t tcp_bytes() const {
         size_t n = head.tcp_tx_bytes;
@@ -1072,6 +1097,212 @@ void test_faults() {
     std::printf("[PASS] %zu faults end in a poisoned mesh, none in a command\n", runs.size());
 }
 
+// ---- 6. An agreed channel that failed ------------------------------------------------------------------------------
+
+using ds41::ctrl::RdmaCtrlState;
+constexpr struct { int world; Cluster::Net net; const char* name; } kNets[] = {
+    {4, Cluster::Net::Sparknet, "ring of four"},
+    {4, Cluster::Net::DualRail, "switch, four ranks"},
+    {3, Cluster::Net::DualRail, "ring of three"},
+};
+
+bool send_short(Cluster& c, uint32_t serial, bool tcp = false) {
+    const StepCmdHeader h{kCtrlMagic, CMD_PREFILL_RESUME, serial, 0u, 0u};
+    return c.head.broadcast_ctrl_packet(&h, sizeof(h), tcp);
+}
+
+// The next command, however late it comes. On a switch a completion channel wakes a sleeping worker. The simulated
+// link has none, so poll in short turns, as the engine's loop does anyway after a timeout.
+Got next_command(Mesh& w) {
+    const auto give_up = Clock::now() + std::chrono::seconds(120);
+    Got g = poll_worker(w, 1);
+    while (g.st == WorkerPollStatus::Timeout && Clock::now() < give_up) g = poll_worker(w, 1);
+    return g;
+}
+
+// Rank 0 has closed the sockets: the worker ends its loop without another command.
+bool stops(Mesh& w) {
+    const WorkerPollStatus st = next_command(w).st;
+    return st == WorkerPollStatus::CmdShutdown || st == WorkerPollStatus::Error;
+}
+
+// What the workers have not read yet when the channel fails.
+enum class InFlight { Nothing, Rdma, TcpBarrier };
+constexpr InFlight kInFlight[] = {InFlight::Nothing, InFlight::Rdma, InFlight::TcpBarrier};
+uint32_t put_in_flight(Cluster& c, InFlight what) {
+    if (what == InFlight::Nothing) return 0u;
+    for (uint32_t i = 1u; i <= 3u; ++i) CHECK(send_short(c, i));
+    CHECK(c.head.unacked_rdma_ctrl_ == 3u && !c.head.tcp_barrier_needed_ && c.tcp_bytes() == 0u);
+    if (what == InFlight::Rdma) return 3u;
+    CHECK(send_short(c, 4u, true)); // unread, so the next RDMA message must wait for it
+    CHECK(c.head.unacked_rdma_ctrl_ == 3u && c.head.tcp_barrier_needed_ && c.tcp_bytes() > 0u);
+    return 4u;
+}
+
+struct FailCase {
+    const char* name;
+    Fwd f;
+    bool force_tcp = false; // as for a vision chunk whose features went over TCP
+    bool send(Cluster& c) const {
+        c.head.force_tcp_next_ctrl_ = force_tcp;
+        return broadcast(c.head, f);
+    }
+};
+std::vector<FailCase> fail_cases() {
+    Fwd vision = prefill(4096, true, 41u);
+    vision.vis_seq = 17u;
+    return {{"burst", pair_with_lookahead(40u)}, {"vision over TCP", vision}, {"forced TCP", prefill(300, true, 42u), true},
+            {"one message", prefill(300, true, 43u)}};
+}
+
+// The same commands while the channel is healthy: they take the paths that the test below closes.
+void test_paths_while_healthy() {
+    for (const auto& k : kNets) {
+        for (const InFlight what : kInFlight) {
+            for (const FailCase& fc : fail_cases()) {
+                Cluster c(k.world, k.net, true);
+                CHECK(c.head.rdma_ctrl_state() == RdmaCtrlState::ActiveHealthy && c.workers[0]->rdma_ctrl_active());
+                const uint32_t before = put_in_flight(c, what);
+                std::vector<std::thread> readers;
+                for (auto& wp : c.workers) {
+                    readers.emplace_back([&, w = wp.get()] {
+                        for (uint32_t i = 1u; i <= before; ++i) {
+                            CHECK(next_command(*w).st == WorkerPollStatus::CmdPrefillResume && w->short_cmd == i);
+                        }
+                        CHECK(same_got(next_command(*w), v016_got(fc.f)));
+                    });
+                }
+                const uint32_t posted = c.posted();
+                const size_t tcp = c.head.tcp_tx_bytes;
+                CHECK(fc.send(c));
+                for (auto& t : readers) t.join();
+                const bool wants_tcp = fc.force_tcp || fc.f.vis_seq != 0u;
+                const uint32_t frames = (c.posted() - posted) / uint32_t(k.world - 1);
+                CHECK(wants_tcp ? frames == 0u && c.head.tcp_tx_bytes > tcp : frames > 0u || what == InFlight::TcpBarrier);
+                if (k.net == Cluster::Net::Sparknet && fc.f.pair.chunk0_tokens != 0 && what != InFlight::TcpBarrier) {
+                    CHECK(frames == 49u); // a real burst, not one message
+                }
+                CHECK(!c.head.poisoned_ && !c.overrun());
+            }
+        }
+    }
+    std::printf("[PASS] healthy channel: burst, vision over TCP, forced TCP and one message, with and without commands in flight\n");
+}
+
+void test_failed_channel_on_rank0() {
+    int cases = 0;
+    for (const auto& k : kNets) {
+        for (const InFlight what : kInFlight) {
+            for (const FailCase& fc : fail_cases()) {
+                Cluster c(k.world, k.net, true);
+                const uint32_t before = put_in_flight(c, what);
+                const uint32_t posted = c.posted(), seq = c.head.rdma_tx_seq_, unacked = c.head.unacked_rdma_ctrl_;
+                const size_t tcp = c.head.tcp_tx_bytes;
+                const bool barrier = c.head.tcp_barrier_needed_;
+                Cluster::health(c.head).failed.store(true);
+                CHECK(c.head.rdma_ctrl_state() == RdmaCtrlState::NegotiatedButFailed && !c.head.rdma_ctrl_active());
+                CHECK(!fc.send(c) && c.head.poisoned_);
+                CHECK(!fc.send(c) && !send_short(c, 99u) && !send_short(c, 99u, true)); // and it stays that way
+                CHECK(c.head.tcp_tx_bytes == tcp && c.posted() == posted && Cluster::health(c.head).refused == 0u);
+                CHECK(c.head.rdma_tx_seq_ == seq && c.head.unacked_rdma_ctrl_ == unacked && c.head.tcp_barrier_needed_ == barrier);
+                // Workers whose own end still works run what was sent before the fault, in order, and then stop.
+                for (auto& w : c.workers) {
+                    for (uint32_t i = 1u; i <= before; ++i) {
+                        CHECK(next_command(*w).st == WorkerPollStatus::CmdPrefillResume && w->short_cmd == i);
+                    }
+                    CHECK(stops(*w));
+                }
+                ++cases;
+            }
+        }
+    }
+    std::printf("[PASS] failed channel on rank 0: %d commands refused, no TCP byte and no RDMA message after the fault\n", cases);
+}
+
+// The channel is healthy when a TCP command starts and has failed when it ends.
+void test_channel_fails_during_tcp_forward() {
+    for (const auto& k : kNets) {
+        for (const InFlight what : kInFlight) {
+            for (const FailCase& fc : fail_cases()) {
+                if (!fc.force_tcp && fc.f.vis_seq == 0u) continue;
+                Cluster c(k.world, k.net, true);
+                const uint32_t before = put_in_flight(c, what);
+                std::vector<std::thread> readers;
+                for (auto& wp : c.workers) {
+                    readers.emplace_back([&, w = wp.get()] {
+                        for (uint32_t i = 1u; i <= before; ++i) {
+                            CHECK(next_command(*w).st == WorkerPollStatus::CmdPrefillResume && w->short_cmd == i);
+                        }
+                        CHECK(same_got(next_command(*w), v016_got(fc.f))); // whole and in order
+                        CHECK(stops(*w));
+                    });
+                }
+                Cluster::health(c.head).looks_left.store(1);
+                CHECK(!fc.send(c) && c.head.poisoned_);
+                CHECK(c.head.tcp_tx_bytes > 0u && c.head.rdma_ctrl_state() == RdmaCtrlState::NegotiatedButFailed);
+                const size_t tcp = c.head.tcp_tx_bytes;
+                CHECK(!broadcast(c.head, pair_with_lookahead(44u)) && c.head.tcp_tx_bytes == tcp);
+                CHECK(Cluster::health(c.head).refused == 0u);
+                for (auto& t : readers) t.join();
+            }
+        }
+    }
+    std::printf("[PASS] channel fails during a vision or forced TCP forward: reported, nothing follows it\n");
+}
+
+void test_failed_channel_on_worker() {
+    for (const auto& k : kNets) {
+        for (const InFlight what : kInFlight) {
+            for (const bool burst : {false, true}) {
+                Cluster c(k.world, k.net, true);
+                put_in_flight(c, what);
+                if (burst && what != InFlight::TcpBarrier) CHECK(broadcast(c.head, pair_with_lookahead(45u)));
+                for (auto& w : c.workers) {
+                    Cluster::health(*w).failed.store(true);
+                    CHECK(w->rdma_ctrl_state() == RdmaCtrlState::NegotiatedButFailed);
+                    for (int again = 0; again < 2; ++again) {
+                        CHECK(poll_worker(*w, 50).st == WorkerPollStatus::Error && w->poisoned_);
+                    }
+                    CHECK(w->short_cmd == 0u && w->rdma_ctrl_sync_.rdma_rx_seq == 0u && !w->ctrl_rx_buf_.has_buffered());
+                }
+            }
+        }
+        // It fails while the worker waits.
+        Cluster c(k.world, k.net, true);
+        std::thread fault([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            Cluster::health(*c.workers[0]).failed.store(true);
+        });
+        // One long wait where nothing has to wake the worker, and short turns on a switch.
+        const WorkerPollStatus st = k.net == Cluster::Net::Sparknet ? poll_worker(*c.workers[0], 60000).st : next_command(*c.workers[0]).st;
+        CHECK(st == WorkerPollStatus::Error && c.workers[0]->poisoned_);
+        fault.join();
+    }
+    std::printf("[PASS] failed channel on a worker: stops before the next RDMA or TCP command, also while it waits\n");
+}
+
+// Links that are down mean nothing if the ranks never agreed on the channel.
+void test_never_agreed_is_tcp() {
+    Script s;
+    for (const FailCase& fc : fail_cases()) s.add(fc.f);
+    for (uint32_t i = 0; i < 12u; ++i) {
+        s.steps.push_back(Step{false, i + 1u, 0u, false, false});
+        s.steps.push_back(Step{true, 0u, i % s.fwds.size(), i % 3u == 0u, i % 4u == 0u});
+    }
+    for (const auto& k : kNets) {
+        for (const bool on : {false, true}) {
+            Cluster c(k.world, k.net, on);
+            for (Mesh* m : {&c.head, c.workers[0].get(), c.workers[1].get()}) Cluster::health(*m).failed.store(true);
+            c.head.rdma_ctrl_enabled_ = false;
+            for (auto& w : c.workers) w->rdma_ctrl_enabled_ = false;
+            CHECK(c.head.rdma_ctrl_state() == RdmaCtrlState::DisabledByConfig);
+            run_script(c, s, 5u, false);
+            CHECK(c.posted() == 0u && !c.head.tcp_barrier_needed_ && c.head.unacked_rdma_ctrl_ == 0u);
+        }
+    }
+    std::printf("[PASS] a channel that was never agreed: everything over TCP, in order\n");
+}
+
 } // namespace
 
 int main() {
@@ -1086,6 +1317,11 @@ int main() {
     test_32k_without_tcp();
     test_random_mix();
     test_faults();
+    test_paths_while_healthy();
+    test_failed_channel_on_rank0();
+    test_channel_fails_during_tcp_forward();
+    test_failed_channel_on_worker();
+    test_never_agreed_is_tcp();
     std::printf("ALL prefill control tests PASSED\n");
     return 0;
 }
