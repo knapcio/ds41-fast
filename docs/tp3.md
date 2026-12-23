@@ -1,11 +1,11 @@
 # Three Sparks (TP=3, experimental)
 
-**Status: it runs, and tuning is in progress.** The first start on three Sparks in a switchless ring was on 2026-12-22. Since then three Sparks have got most of the fast paths of four, including split prefill of 16,384-token chunks. That version has not run on three Sparks yet. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
+**Status: qualified on a live switchless ring (SparkIndex 2.3 = 85.1).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
 
 | Setup | Status | Benchmarks |
 | :--- | :--- | :--- |
-| [Switchless ring](#cables): three cables, no switch | Runs | In progress (measured on a live switchless ring) |
-| [Behind a switch](#behind-a-switch): one port per Spark | Implemented | Not measured yet, the ring comes first |
+| [Switchless ring](#cables): three cables, no switch | Qualified | **SparkIndex 2.3 = 85.1** ([below](#benchmarks)) |
+| [Behind a switch](#behind-a-switch): one port per Spark | Implemented | Benchmark in progress |
 
 This page has only what is specific to three Sparks. The steps that all topologies share are in [Running ds41-fast](running.md).
 
@@ -40,7 +40,7 @@ Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `clu
 | `DS41_KV_TOKENS` | `8388608`. This reserves 7&nbsp;GiB of address space, not memory: the [elastic KV pool](tuning.md) maps about 178&nbsp;MiB at the start, grows on demand and stops where less than `DS41_MIN_FREE_MIB` (`3072`) would stay free. How much of the pool fits therefore depends on `MemAvailable`. With `DS41_KV_VMM=0` all of it is allocated at the start, so go back to `2097152` there |
 | `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). Three-node starts so far had 10,899 to 13,779&nbsp;MiB. Raise it only after checking this |
 | `DS41_PREFILL_CHUNK`, `DS41_PF_SCRATCH` | `16384` and `1`, the same on every rank. `DS41_PF_SCRATCH=1` (also the default) shares scratch buffers to save memory. Use a chunk of `8192` on every rank if a node runs short. Without a chunk size, each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start |
-| `DS41_VISION` | `0`. The runs so far had vision off |
+| `DS41_VISION` | `1`. Vision ON is qualified on three Sparks alongside the 8.4M elastic KV pool; set `0` to disable |
 
 Do not set `DS41_VISION_TP=1` and do not pack with `--shard-vision`. Both need four ranks and stop with an error.
 
@@ -149,11 +149,16 @@ More tests check single parts with three-rank sizes, each on one Spark:
 
 ## Benchmarks
 
+Measured with [SparkModelBench](https://github.com/enntity/sparkmodelbench) on three DGX Sparks in a switchless 200G RoCE ring (built-in defaults, CUDA&nbsp;13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, Vision ON, `DS41_KV_TOKENS=8388608`, `DS41_ENGRAM_CACHE_MIB=2048`):
+
 | Test | Switchless ring | Behind a switch |
 | :--- | :--- | :--- |
-| Decode, one stream | In progress (measured on a live switchless ring) | Not measured yet |
-| Concurrency | In progress (measured on a live switchless ring) | Not measured yet |
-| Cold prefill | In progress (measured on a live switchless ring) | Not measured yet |
-| SparkModelBench | In progress (measured on a live switchless ring) | Not measured yet |
+| **SparkIndex 2.3** | **85.1** (`15/15` gates, `20.0/20.0` fidelity) | In progress |
+| Decode, code / prose / structured | **106.4** / **66.8** / **142.8**&nbsp;tok/s | In progress |
+| Concurrency (C1 / C2 / C4 / C8) | 78.2 / 107.7 / **158.9** / **220.2**&nbsp;tok/s | In progress |
+| Staggered C4 wall (gap) | **17.92&nbsp;s** (1.60–1.66&nbsp;s) | In progress |
+| Cold prefill (8K / 32K / 64K / 128K / 256K) | 9,161 / 12,385 / 13,284 / **13,363** / 13,113&nbsp;tok/s | In progress |
+| Warm replay TTFT (8K–256K) | **0.005–0.037&nbsp;s** (`264.6×` speedup) | In progress |
+| 2-hop needles (16K–128K) &amp; NLL | **24/24** (`66.12&nbsp;s`) · short `1.2959` / 32K `0.5545` | In progress |
 
-Numbers appear here once a qualified run is done. Until then, see [TP=4](tp4.md#results) for what the engine does on four Sparks.
+See [TP=4](tp4.md#results) for the four-Spark comparison.

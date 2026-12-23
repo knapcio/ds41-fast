@@ -12,10 +12,10 @@ Version **v0.15.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 | :--- | :--- | :--- | ---: | ---: | ---: |
 | **[TP=4 Switched](docs/tp4.md)** | 4 Sparks, 200G RoCE switch | ✅ Default | **95.3** | 136.8&nbsp;tok/s | 17,986&nbsp;tok/s |
 | **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables | ☑️ Opt-in build | not measured by us | not measured by us | not measured by us |
-| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | 🧪 Experimental | in progress ¹ | in progress ¹ | in progress ¹ |
-| **[TP=3 Switched](docs/tp3.md#behind-a-switch)** | 3 Sparks, 200G RoCE switch | 🧪 Experimental | in progress ² | in progress ² | in progress ² |
+| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | 🧪 Preview | **85.1** | 106.4&nbsp;tok/s | 13,363&nbsp;tok/s |
+| **[TP=3 Switched](docs/tp3.md#behind-a-switch)** | 3 Sparks, 200G RoCE switch | 🧪 Experimental | in progress ¹ | in progress ¹ | in progress ¹ |
 
-¹ Measured on a live switchless ring; numbers follow after a qualified run. ² Follows after the ring; nothing measured behind a switch yet.
+¹ Behind-a-switch TP=3 benchmark is in progress; switchless ring numbers above are from a qualified 7-lane SparkModelBench run (built-in defaults, CUDA 13.5.79 build, 2,200&nbsp;MHz cap, Vision ON, 8.4M elastic KV pool).
 
 TP is the number of Sparks that share the model. Build, APIs and tuning are the same for all four. The weights are packed for three or for four Sparks, and one pack does not work for the other.
 
@@ -44,7 +44,7 @@ Everything above is on by default. Optional: [turn vision off](docs/vision.md#en
 
 [All v0.15.0 results](docs/tp4.md#results) · [More benchmarks and methods](docs/benchmarks.md) · [What "lossless" covers](docs/quality.md)
 
-**TP=3:** in progress, measured on a live switchless ring. [Status](docs/tp3.md#benchmarks)
+**TP=3 Switchless Ring:** SparkIndex&nbsp;2.3 **85.1** (106.4 / 66.8 / 142.8&nbsp;tok/s decode, 13,363&nbsp;tok/s cold prefill at 128K, 24/24 2-hop needles, 0.005–0.037&nbsp;s warm replay). [All TP=3 results](docs/tp3.md#benchmarks)
 
 ## 🚀 Quick start
 
@@ -83,6 +83,6 @@ The server listens on `127.0.0.1:8199` on rank 0 only and has no authentication.
 
 ## 🙏 Credits and license
 
-ds41-fast builds on the work of others: DeepSeek AI (model), NVIDIA (DGX Spark), Andy Shu (`dsgb10`), Patrick Moorhead (`pico-dgx-ds4`), MiaAI-Lab (recipes and `sparkDash`), Christopher Owen (`dgx-spark-networking`, switchless ring), `@nickharris808` (`certhead`), Matt Suiche (GLP and Weightless) and Kindling AI (RealMark). [Credits](CREDITS.md) has the full list with links.
+ds41-fast builds on the work of others: DeepSeek AI (model), NVIDIA (DGX Spark), Andy Shu (`dsgb10`), Patrick Moorhead (`pico-dgx-ds4`), MiaAI-Lab (recipes and `sparkDash`), Christopher Owen (`dgx-spark-networking`, switchless ring), Jason McCartney (`SparkModelBench`), Alex Ellis (`RigMark`), `@nickharris808` (`certhead`), Matt Suiche (GLP and Weightless) and Kindling AI (RealMark). [Credits](CREDITS.md) has the full list with links.
 
 The code uses the [MIT License](LICENSE). Model weights are a separate download under their upstream terms.
