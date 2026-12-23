@@ -4873,7 +4873,7 @@ void test_glp_ag_canonicalization_across_rsag_threshold() {
     }
     for (int h = 0; h < H; ++h) dir[h] = static_cast<float>(dir[h] / std::sqrt(nrm));
 
-    // Engine default (06_cluster_mesh: decode_rsag_min_bytes_ = 65536 B) and struct default.
+    // Engine default (decode_rsag_min_bytes(4) = 65536 B) and struct default.
     const RingDispatchConfig rcfg_engine{true, true, 4, 512u * 5120u, 65536u / sizeof(float), true, true};
     const RingDispatchConfig rcfg_struct{true, true, 4, 512u * 5120u, 8u * 5120u + 1u, true, true};
     for (int M : {1, 2, 3, 4, 5, 7, 8, 9, 16, 33}) {

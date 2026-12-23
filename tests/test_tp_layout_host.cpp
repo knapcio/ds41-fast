@@ -572,6 +572,9 @@ static void test_feature_policy() {
         CHECK(p.lpt_moe == moe_w2::lpt_width(768) && p.dspark_fast_moe == moe_w2::dspark_width(768) &&
               p.w1w3_pipe == prefill_moe::has_tile_kernels(768));
     }
+    // wo_b writes into the send slot up to two row tiles with three ranks, and as before with any other count.
+    for (int w = 0; w <= 5; ++w) CHECK(tp::wo_b_direct_mr_max_rows(w) == (w == 3 ? 64 : 32));
+
     // One and two ranks never had the four-rank features, and still start when one is requested.
     for (const int w : {1, 2}) {
         const P p = tp::tp_feature_policy(w);

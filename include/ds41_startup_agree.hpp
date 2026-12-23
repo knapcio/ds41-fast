@@ -104,7 +104,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // 20 (v0.14.0): by default passes of 17..64 rows exchange LM head thresholds, the MoE AllReduce of
 // 33..64 rows takes two waves instead of four, small prefill chunks start W2 while it still computes,
 // and the staged window seed gathers up to 64 rows.
-inline constexpr uint64_t kStartupProtocolRev = 20ULL;
+// 21: the attention AllReduce has its own RSAG threshold (DS41_DECODE_RSAG_MIN_BYTES_ATTN), and three ranks use two
+// rounds there from 16 rows. An older rank would wait for a different transfer.
+inline constexpr uint64_t kStartupProtocolRev = 21ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
@@ -186,7 +188,7 @@ inline uint64_t startup_agreement_digest_u64(const StartupAgreement& a) noexcept
 // `DS41_CED_EXACT_TRIM`, `DS41_DSPARK_WIN_KV`, `max_batch_tokens`, `DS41_BV_GPU_MERGE`,
 // `DS41_W2_L2_BUDGET_MIB`, `DS41_ENGRAM_PRIO_L1`, `DS41_DRAFT_DYN`, `DS41_DRAFT_MAX`,
 // `DS41_BATCH_INVARIANT_EXACT`, `DS41_SP_WO_A2A`, `DS41_SP_MIN_M`,
-// `DS41_DECODE_RSAG_MIN_BYTES`, and `proto_rev`) so any cross-rank env or binary mismatch
+// `DS41_DECODE_RSAG_MIN_BYTES`, `DS41_DECODE_RSAG_MIN_BYTES_ATTN`, and `proto_rev`) so any cross-rank env or binary mismatch
 // fails closed at cluster boot (audit Pass 7A+8B+13+14D).
 inline uint64_t startup_runtime_config_digest_u64(
     bool shard_engram_wkv,
@@ -207,7 +209,7 @@ inline uint64_t startup_runtime_config_digest_u64(
     uint64_t proto_rev = kStartupProtocolRev,
     bool sp_wo_a2a = true,
     int32_t sp_min_m = 640,
-    uint64_t decode_rsag_min_bytes = 65536ULL,
+    uint32_t decode_rsag_min_bytes = 65536u,
     bool pdl_fused_epilogue = true,
     bool dspark_body_opt = true,
     bool prefill_superbatch = true,
@@ -226,7 +228,8 @@ inline uint64_t startup_runtime_config_digest_u64(
     bool decode_direct_mr = true,
     bool lpt_wormhole = true,
     bool lpt_wormhole_asym = false,
-    uint64_t tree_cost_digest = 0ULL
+    uint64_t tree_cost_digest = 0ULL,
+    uint32_t decode_rsag_min_bytes_attn = 65536u
 ) noexcept {
     // Canonicalize -0.0 -> +0.0 for bit-exact representation.
     const double gc = (spec_gcouple == 0.0) ? 0.0 : spec_gcouple;
@@ -276,7 +279,8 @@ inline uint64_t startup_runtime_config_digest_u64(
         (spec_mem ? 32u : 0u) |
         (gsample_top8 ? 64u : 0u));
     put_u32(buf + 44, static_cast<uint32_t>(sp_min_m));
-    put_u64(buf + 48, decode_rsag_min_bytes);
+    put_u32(buf + 48, decode_rsag_min_bytes);
+    put_u32(buf + 52, decode_rsag_min_bytes_attn);
     put_u32(buf + 56, static_cast<uint32_t>(b18_policy));
     buf[60] = 0xA5u;
     buf[61] = 0x5Au;

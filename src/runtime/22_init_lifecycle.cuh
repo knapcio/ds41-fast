@@ -1506,10 +1506,20 @@ bool Ds41Tp4Runtime::init(
             std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_L2PF_W1_WQB_TAIL must be 0 or 1, off\n", weights_->rank());
         } else if (ds41::l2pf_windows::w1_tail_enabled()) {
             const bool on = ring_pf && comm_.set_next_l2_prefetch_third &&
-                            ds41::l2pf_windows::w1_tail(ds41::l2pf_windows::kW1TailMinM);
-            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_W1_WQB_TAIL=1: %s\n", weights_->rank(), !on
-                         ? "INACTIVE, needs the ring wait L2PF and DS41_L2PF_WINDOWS bits 1 and 8"
-                         : "MoE AllReduce wait at 4..8 rows also prefetches the last 6 MiB of wq_b, the L1 Engram shard and the LM head");
+                            ds41::l2pf_windows::w1_tail(ds41::l2pf_windows::kW1TailMaxM);
+            const int min_m = ds41::l2pf_windows::w1_tail_min_m();
+            if (!on) {
+                std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_W1_WQB_TAIL=1: INACTIVE, needs the ring wait L2PF and "
+                             "DS41_L2PF_WINDOWS bits 1 and 8\n", weights_->rank());
+            } else {
+                std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_W1_WQB_TAIL=1: MoE AllReduce wait at %d..%d rows also "
+                             "prefetches the last 6 MiB of wq_b%s, the L1 Engram shard and the LM head\n", weights_->rank(),
+                             min_m, ds41::l2pf_windows::kW1TailMaxM,
+                             ds41::l2pf_windows::w1_tail_first(weights_->world_size()) ? " (first)" : "");
+            }
+            if (!ds41::l2pf_windows::w1_tail_min_m_recognised(std::getenv("DS41_L2PF_W1_TAIL_MIN_M")))
+                std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_L2PF_W1_TAIL_MIN_M must be 1..8, using %d\n",
+                             weights_->rank(), min_m);
             if (on && ds41::wormhole::c1_rdma_stripe_env())
                 std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_C1_RDMA_STRIPE=1 takes the same AllReduce and "
                              "ignores the third span (no wq_b tail)\n", weights_->rank());

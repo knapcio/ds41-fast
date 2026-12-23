@@ -1193,7 +1193,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                         d_h4, d_hc_post_, d_hc_comb_,
                         d_pre_mix_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
                         d_h4_b_, rsqrt_h4b, d_x_norm_, d_act_fp8_, d_act_scale_,
-                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, attn_dmr_use_rsag, stream_)) {
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, attn_dmr_use_rsag,
+                        comm::RingArSite::Attention, stream_)) {
                     if (err_out) *err_out = "TP4 Pass 17D Direct-MR 1-Wave fused mHC epilogue (attn->ffn) failed";
                     return false;
                 }
@@ -1204,12 +1205,14 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                         d_sub_out_, d_h4, d_hc_post_, d_hc_comb_,
                         d_pre_mix_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
                         d_h4_b_, rsqrt_h4b, d_x_norm_, d_act_fp8_, d_act_scale_,
-                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, stream_, seq, &pdl_fused_done)) {
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps,
+                        comm::RingArSite::Attention, stream_, seq, &pdl_fused_done)) {
                     if (err_out) *err_out = "TP4 Pass 15C fused Ring-mHC epilogue (attn->ffn) failed";
                     return false;
                 }
                 if (!pdl_fused_done) {
-                    if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true)) {
+                    if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M) * H, err_out,
+                                           /*bf16_ag_exact=*/true, comm::RingArSite::Attention)) {
                         return false;
                     }
                 }
@@ -1568,7 +1571,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                         d_h4_b_, d_hc_post_, d_hc_comb_,
                         d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
                         d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
-                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, moe_dmr_use_rsag, stream_)) {
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, moe_dmr_use_rsag,
+                        comm::RingArSite::Moe, stream_)) {
                     if (err_out) *err_out = "TP4 Pass 17D Direct-MR 1-Wave fused mHC epilogue (ffn->next) failed";
                     return false;
                 }
@@ -1589,12 +1593,13 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                         d_sub_out_, d_h4_b_, d_hc_post_, d_hc_comb_,
                         d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
                         d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
-                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, stream_, seq, &pdl_fused_done)) {
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps,
+                        comm::RingArSite::Moe, stream_, seq, &pdl_fused_done)) {
                     if (err_out) *err_out = "TP4 Pass 15C fused Ring-mHC epilogue (ffn->next) failed";
                     return false;
                 }
                 if (!pdl_fused_done) {
-                    if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true)) {
+                    if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Moe)) {
                         return false;
                     }
                 }

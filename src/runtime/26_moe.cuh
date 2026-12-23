@@ -1033,7 +1033,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     size_t unit = 0u;
                     const auto wqb = wq_b_slice_span(next_lid, next_lw, M, unit);
                     plan = l2pf_windows::w1_tail_plan(
-                        plan.s0, plan.s1, l2pf_windows::span_tail(wqb, unit, l2pf_windows::kW1TailBytes), engram);
+                        plan.s0, plan.s1, l2pf_windows::span_tail(wqb, unit, l2pf_windows::kW1TailBytes), engram, W);
                 }
                 comm_.set_next_l2_prefetch(plan.s0.ptr, plan.s0.bytes, plan.s1.ptr, plan.s1.bytes);
                 if (plan.s2.ptr != nullptr) comm_.set_next_l2_prefetch_third(plan.s2);
@@ -2132,7 +2132,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (skip_allreduce) return true;
         ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
             &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
-        return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true);
+        return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Moe);
     }
 
     // 4. Decode / Small-M / Generic Exact-1214 MXFP8xMXFP4 W1+W3 + W2!
@@ -2190,7 +2190,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                        (!skip_allreduce || static_cast<bool>(comm_.direct_mr_finish_fused_mhc_epilogue))) {
                 uint32_t dmr_op = 0u, dmr_flags = 0u;
                 if (comm_.direct_mr_select_op(
-                        static_cast<size_t>(M) * H, /*bf16_ag_exact=*/true, dmr_op, dmr_flags)) {
+                        static_cast<size_t>(M) * H, /*bf16_ag_exact=*/true, comm::RingArSite::Moe, dmr_op, dmr_flags)) {
                     lpt_dmr_1w_armed = true;
                     lpt_dmr_1w_use_rsag =
                         (dmr_op == static_cast<uint32_t>(ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND));
@@ -2354,7 +2354,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> dmr_moe_ar_guard(
                 &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
             if (!comm_.direct_mr_finish_allreduce_f32(
-                    d_moe_out, static_cast<size_t>(M) * H, lpt_dmr_1w_use_rsag, stream_)) {
+                    d_moe_out, static_cast<size_t>(M) * H, lpt_dmr_1w_use_rsag, comm::RingArSite::Moe, stream_)) {
                 if (err_out) *err_out = "TP4 Pass 17D Direct-MR 1-Wave MoE LPT AllReduce failed";
                 return false;
             }
@@ -2377,7 +2377,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (skip_allreduce) return true;
         ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
             &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
-        return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true);
+        return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Moe);
     }
     // Every kernel below writes one d_moe_pair_out_ row per (token, expert) pair.
     if (static_cast<size_t>(M) * kTopK > moe_pair_out_rows_) {
@@ -2549,6 +2549,6 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     if (skip_allreduce) return true;
     ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
         &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
-    return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true);
+    return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Moe);
 }
 

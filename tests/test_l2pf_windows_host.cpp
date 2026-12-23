@@ -225,6 +225,15 @@ void test_w1_tail() {
         CHECK(w1_tail_on(true, kAll, M) == (M >= 4 && M <= 8));
         CHECK(!w1_tail_on(true, kAll & ~kAgWqb, M));  // without W2 the wq_b head stays in this window
         CHECK(!w1_tail_on(true, kAll & ~kW1Qkv, M));
+        // DS41_L2PF_W1_TAIL_MIN_M moves the lower end only.
+        for (int min_m = 1; min_m <= 8; ++min_m) CHECK(w1_tail_on(true, kAll, M, min_m) == (M >= min_m && M <= 8));
+    }
+    for (const char* v : {(const char*)nullptr, "", "0", "9", "02", "2 ", " 2", "-1", "x", "10"}) {
+        CHECK(parse_w1_tail_min_m(v) == 4 && w1_tail_min_m_recognised(v) == (v == nullptr || v[0] == '\0'));
+    }
+    for (int m = 1; m <= 8; ++m) {
+        const char v[2] = {char('0' + m), '\0'};
+        CHECK(parse_w1_tail_min_m(v) == m && w1_tail_min_m_recognised(v));
     }
     const uint8_t* const base = reinterpret_cast<const uint8_t*>(uintptr_t(1) << 30);
     CHECK(kW1TailBytes == size_t(6) << 20 && kW1TailBytes <= kSpanCapBytes);
@@ -257,15 +266,36 @@ void test_w1_tail() {
     CHECK(as_rows({}).ptr == nullptr && as_rows({base, kSpanCapBytes + 1u}).ptr == nullptr);
 
     const Span qa{base, 1638400u}, kv{base + 8192, 655360u}, tail{base + 65536, 4096u}, engram{base + 131072, 8192u};
-    const W1Plan layer = w1_tail_plan(qa, kv, tail, {});
-    CHECK(layer.s0.ptr == qa.ptr && layer.s1.ptr == kv.ptr && layer.s2.ptr == tail.ptr && layer.s2.head == tail.bytes);
-    const W1Plan l1 = w1_tail_plan(qa, kv, tail, engram);
-    CHECK(l1.s0.ptr == engram.ptr && l1.s1.ptr == qa.ptr && l1.s2.ptr == kv.ptr && l1.s2.head == kv.bytes);
-    CHECK(w1_tail_plan(qa, kv, {}, {}).s2.ptr == nullptr);
+    const auto same = [](const Span& a, const Span& b) { return a.ptr == b.ptr && a.bytes == b.bytes; };
+    const auto third = [](const ds41::early_work::PfSpan& a, const Span& b) {
+        return a.ptr == b.ptr && a.rows == 1u && a.head == b.bytes && a.stride == b.bytes;
+    };
+    const W1Plan layer = w1_tail_plan(qa, kv, tail, {}, 4);
+    CHECK(same(layer.s0, qa) && same(layer.s1, kv) && third(layer.s2, tail));
+    // Three ranks: the tail first, wkv last.
+    const W1Plan layer3 = w1_tail_plan(qa, kv, tail, {}, 3);
+    CHECK(same(layer3.s0, tail) && same(layer3.s1, qa) && third(layer3.s2, kv));
+    for (int world : {3, 4}) {
+        const W1Plan l1 = w1_tail_plan(qa, kv, tail, engram, world);
+        CHECK(same(l1.s0, engram) && same(l1.s1, qa) && third(l1.s2, kv));
+        // No tail: the order of the plain window.
+        const W1Plan none = w1_tail_plan(qa, kv, {}, {}, world);
+        CHECK(same(none.s0, qa) && same(none.s1, kv) && none.s2.ptr == nullptr);
+    }
+    // The real slices of three ranks: 24, 24 and 16 heads. The tail is the end of the rank's own rows.
+    for (int rank = 0; rank < 3; ++rank) {
+        const Span all = wq_b_shard_span(base, 32768, 1280, rank, 3, false, SIZE_MAX);
+        const Span t = span_tail(all, cols, kW1TailBytes);
+        const int first_head = rank * 24, heads = rank == 2 ? 16 : 24;
+        CHECK(all.ptr == base + size_t(first_head) * 512 * cols && all.bytes == size_t(heads) * 512 * cols);
+        CHECK(static_cast<const uint8_t*>(t.ptr) + t.bytes == base + size_t(first_head + heads) * 512 * cols);
+        CHECK(same(w1_tail_plan(qa, kv, t, {}, 3).s0, t));
+    }
 }
 
 void test_env_cached() {
     CHECK(w1_tail_enabled() == ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), true));
+    CHECK(w1_tail_min_m() == parse_w1_tail_min_m(std::getenv("DS41_L2PF_W1_TAIL_MIN_M")));
     // mask() is read once; it must agree with parse() of the process env.
     CHECK(mask() == parse(std::getenv("DS41_L2PF_WINDOWS")));
 }

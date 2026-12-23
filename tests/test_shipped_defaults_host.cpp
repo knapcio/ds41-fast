@@ -204,6 +204,8 @@ std::vector<Row> table() {
         {"DS41_HYBRID_TOPRACE", "0", kOptIn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().hybrid_toprace); }},
         {"DS41_C1_RDMA_STRIPE", "0", kOptIn, [] { return b(ds41::wormhole::c1_rdma_stripe_env()); }},
         {"DS41_L2PF_W1_WQB_TAIL", "1", kOn, [] { return b(ds41::l2pf_windows::w1_tail_enabled()); }},
+        {"DS41_L2PF_W1_TAIL_MIN_M", "4", kValue, [] { return n(ds41::l2pf_windows::w1_tail_min_m()); }},
+        {"DS41_RING_WAIT_L2PF_AFTER_R1", "0", kOptIn, [] { return b(ds41::comm::ring_wait_l2pf_after_r1(3, std::getenv("DS41_RING_WAIT_L2PF_AFTER_R1"))); }},
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_W2_DECOUPLED_TX", "2", kOn, [] { return n(ds41::prefill_p24a::env_w2_decoupled_tx_mode()); }},

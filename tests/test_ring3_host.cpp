@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace ds41::comm;
@@ -356,6 +357,90 @@ void test_routing() {
     CHECK(ring_world_supported(3) && ring_world_supported(4) && !ring_world_supported(2) && !ring_world_supported(5),
           "worlds");
     std::printf("[PASS] test_routing\n");
+}
+
+// The op of a decode AllReduce, per site. The producer of a Direct-MR op, its wait and the fallback AllReduce all ask
+// select_ring_direct_mode with this threshold (ClusterMesh::ring_dispatch_config).
+bool two_rounds(int world, const DecodeRsagMinBytes& t, RingArSite site, size_t m) {
+    const RingDispatchConfig cfg{true, true, world, 512u * 5120u, t.min_elems(site), true, true};
+    CHECK(select_ring_direct_mode(cfg, m * 5120u, false) == RingDispatchMode::RING_ALLREDUCE_F32, "FP32 stays on one hop");
+    const RingDispatchMode mode = select_ring_direct_mode(cfg, m * 5120u, true);
+    CHECK(mode != RingDispatchMode::FALLBACK_HOST_SYNC, "ring");
+    return mode == RingDispatchMode::RING_RS_F32_AG_BF16;
+}
+void test_rsag_threshold_per_site() {
+    // How the engine read the only threshold before there was one per site.
+    const auto before = [](int world, const char* env, const char* old_env) {
+        size_t bytes = world == 3 ? 524288u : 65536u;
+        const char* e = env && env[0] ? env : old_env;
+        if (e && e[0] && std::atoll(e) >= 64) bytes = size_t(std::atoll(e));
+        return (bytes + 3u) / 4u;
+    };
+    const RingArSite all[] = {RingArSite::Other, RingArSite::Attention, RingArSite::Moe};
+    // Defaults: the first row count with two rounds. 64 KiB is 3.2 rows, 327680 B is 16 rows, 524288 B is 25.6 rows.
+    for (int world : {3, 4}) {
+        const DecodeRsagMinBytes t = decode_rsag_min_bytes(world, nullptr, nullptr, nullptr);
+        for (size_t m = 1; m <= 64; ++m) {
+            CHECK(two_rounds(world, t, RingArSite::Attention, m) == (m >= (world == 3 ? 16u : 4u)), "attention, world %d M %zu", world, m);
+            CHECK(two_rounds(world, t, RingArSite::Moe, m) == (m >= (world == 3 ? 26u : 4u)), "MoE, world %d M %zu", world, m);
+            CHECK(two_rounds(world, t, RingArSite::Other, m) == two_rounds(world, t, RingArSite::Moe, m), "draft model, M %zu", m);
+        }
+    }
+    // Without DS41_DECODE_RSAG_MIN_BYTES_ATTN nothing changes for four ranks, and only attention for three.
+    const char* const values[] = {nullptr, "", "0", "63", "64", "20480", "65535", "65537", "163841", "286720", "524288", "9000000000", "x", "-5"};
+    for (const char* v : values) for (const char* old_v : {(const char*)nullptr, "", "122880", "7"}) for (const char* attn : {(const char*)nullptr, "", "63", "-1", "x"}) {
+        for (int world : {3, 4}) {
+            const DecodeRsagMinBytes t = decode_rsag_min_bytes(world, v, old_v, attn);
+            for (RingArSite site : all) {
+                if (world == 3 && site == RingArSite::Attention) {
+                    CHECK(t.at(site) == 327680u, "three ranks do not take the shared value");
+                    continue;
+                }
+                RingDispatchConfig old_cfg{true, true, world, 512u * 5120u, before(world, v, old_v), true, true};
+                for (size_t m = 1; m <= 512; ++m) {
+                    const bool was = select_ring_direct_mode(old_cfg, m * 5120u, true) == RingDispatchMode::RING_RS_F32_AG_BF16;
+                    CHECK(two_rounds(world, t, site, m) == was, "world %d, value %s, M %zu", world, v ? v : "unset", m);
+                }
+            }
+        }
+    }
+    // Set: attention only, at both world sizes.
+    for (int world : {3, 4}) {
+        const DecodeRsagMinBytes base = decode_rsag_min_bytes(world, nullptr, nullptr, nullptr);
+        for (const auto& [text, first] : {std::pair<const char*, size_t>{"286720", 14}, {"327680", 16}, {"327681", 17}, {"524288", 26}, {"64", 1}}) {
+            const DecodeRsagMinBytes t = decode_rsag_min_bytes(world, nullptr, nullptr, text);
+            CHECK(t.shared == base.shared && t.at(RingArSite::Moe) == base.shared && t.at(RingArSite::Other) == base.shared, "shared value");
+            for (size_t m = 1; m <= 64; ++m) CHECK(two_rounds(world, t, RingArSite::Attention, m) == (m >= first), "%s, M %zu", text, m);
+        }
+    }
+    CHECK(decode_rsag_min_bytes(4, "9000000000", nullptr, "4294967296").shared == UINT32_MAX, "saturates");
+    CHECK(decode_rsag_min_bytes(4, "9000000000", nullptr, "4294967296").attn == UINT32_MAX, "saturates");
+
+    // Ranks with different values agree on the larger one, each threshold for itself.
+    ClusterCollectiveCaps caps[3], agreed{};
+    const char* const attn[3] = {"286720", nullptr, "524288"};
+    for (int r = 0; r < 3; ++r) {
+        const DecodeRsagMinBytes t = decode_rsag_min_bytes(3, r == 1 ? "655360" : nullptr, nullptr, attn[r]);
+        caps[r].decode_rsag_min_bytes = t.shared;
+        caps[r].decode_rsag_min_bytes_attn = t.attn;
+    }
+    bool mismatch = false;
+    CHECK(agree_cluster_collective_caps(caps, 3, &agreed, &mismatch) && mismatch, "agreement");
+    CHECK(agreed.decode_rsag_min_bytes == 655360u && agreed.decode_rsag_min_bytes_attn == 524288u, "max of the ranks");
+    caps[1] = caps[2] = caps[0];
+    CHECK(agree_cluster_collective_caps(caps, 3, &agreed, &mismatch) && !mismatch && agreed == caps[0], "equal ranks");
+    ++caps[2].decode_rsag_min_bytes_attn;
+    CHECK(agree_cluster_collective_caps(caps, 3, &agreed, &mismatch) && mismatch, "a different attention value is a mismatch");
+    // A build from before the second threshold sends a record of the same size with another magic.
+    caps[2].magic = 0x43415036u;
+    CHECK(!agree_cluster_collective_caps(caps, 3, &agreed, &mismatch), "older build");
+
+    // DS41_RING_WAIT_L2PF_AFTER_R1: off unless it is 1, three ranks only.
+    for (int world = 1; world <= 4; ++world) {
+        CHECK(ring_wait_l2pf_after_r1(world, "1") == (world == 3), "world %d", world);
+        for (const char* off : {(const char*)nullptr, "", "0", "off", "2"}) CHECK(!ring_wait_l2pf_after_r1(world, off), "off");
+    }
+    std::printf("[PASS] test_rsag_threshold_per_site\n");
 }
 
 void test_third_partition() {
@@ -1278,6 +1363,7 @@ void test_fail_closed() {
 
 int main() {
     test_routing();
+    test_rsag_threshold_per_site();
     test_third_partition();
     test_setup_bounds();
     test_shared_port_has_one_sender();

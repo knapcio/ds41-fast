@@ -550,6 +550,7 @@ void test_p0_1_cluster_capability_agreement() {
                   kClusterCapSpW2Overlap;
         c.ring_max_elems         = 96u * 5120u;
         c.decode_rsag_min_bytes  = 8u * 5120u * sizeof(float) + 1u;
+        c.decode_rsag_min_bytes_attn = c.decode_rsag_min_bytes;
         c.rabenseifner_min_elems = 128u * 5120u;
         return c;
     };
@@ -646,6 +647,7 @@ void test_p0_1_cluster_capability_agreement() {
         REQUIRE((agreed.flags & kClusterCapSpW2Overlap) == 0u); // cleared automatically!
         REQUIRE((agreed.flags & kClusterCapDecodeRsag) != 0u);
         REQUIRE(agreed.decode_rsag_min_bytes == 16u * 5120u * sizeof(float));
+        REQUIRE(agreed.decode_rsag_min_bytes_attn == make_full().decode_rsag_min_bytes_attn);
         REQUIRE(agreed.rabenseifner_min_elems == 256u * 5120u);
     }
 

@@ -398,7 +398,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 uint32_t dmr_op = 0u, dmr_flags = 0u;
                 if (comm_.direct_mr_select_op(
                         static_cast<size_t>(M_cur) * static_cast<size_t>(H),
-                        /*bf16_ag_exact=*/true, dmr_op, dmr_flags)) {
+                        /*bf16_ag_exact=*/true, comm::RingArSite::Other, dmr_op, dmr_flags)) {
                     dmr_wob_armed = true;
                     dmr_wob_use_rsag =
                         (dmr_op == static_cast<uint32_t>(ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND));
@@ -460,13 +460,13 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             }
             if (dmr_wob_armed) {
                 if (!comm_.direct_mr_finish_allreduce_f32(
-                        d_sub_out_, static_cast<size_t>(M_cur) * H, dmr_wob_use_rsag, stream_)) {
+                        d_sub_out_, static_cast<size_t>(M_cur) * H, dmr_wob_use_rsag, comm::RingArSite::Other, stream_)) {
                     if (err_out) *err_out = "TP4 Pass 20A DSpark Direct-MR 1-Wave wo_b AllReduce failed";
                     return false;
                 }
                 return true;
             }
-            return run_allreduce_f32(d_sub_out_, static_cast<size_t>(M_cur) * H, err_out, /*bf16_ag_exact=*/true);
+            return run_allreduce_f32(d_sub_out_, static_cast<size_t>(M_cur) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Other);
         };
 
         auto run_dspark_moe_p15d = [&](int mtp_idx, int M_cur, bool skip_allreduce, bool* out_used_fast_moe,
@@ -508,7 +508,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 uint32_t dmr_op = 0u, dmr_flags = 0u;
                 if (comm_.direct_mr_select_op(
                         static_cast<size_t>(M_cur) * static_cast<size_t>(H),
-                        /*bf16_ag_exact=*/true, dmr_op, dmr_flags) &&
+                        /*bf16_ag_exact=*/true, comm::RingArSite::Other, dmr_op, dmr_flags) &&
                     ds41::dspark_moe_m3::dmr_op_supported_for_m3(dmr_op)) {
                     dmr_moe_armed = true;
                     dmr_moe_use_rsag =
@@ -678,13 +678,13 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             }
             if (dmr_moe_armed) {
                 if (!comm_.direct_mr_finish_allreduce_f32(
-                        d_sub_out_, static_cast<size_t>(M_cur) * H, dmr_moe_use_rsag, stream_)) {
+                        d_sub_out_, static_cast<size_t>(M_cur) * H, dmr_moe_use_rsag, comm::RingArSite::Other, stream_)) {
                     if (err_out) *err_out = "TP4 Pass 20A DSpark Direct-MR 1-Wave MoE W2 AllReduce failed";
                     return false;
                 }
                 return true;
             }
-            return run_allreduce_f32(d_sub_out_, static_cast<size_t>(M_cur) * H, err_out, /*bf16_ag_exact=*/true);
+            return run_allreduce_f32(d_sub_out_, static_cast<size_t>(M_cur) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Other);
         };
 
         auto launch_mhc_proj = [&](
@@ -792,11 +792,11 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                                     "DSpark attn mHC projection failed", err_out)) return false;
                     if (attn_dmr_armed) {
                         if (!comm_.direct_mr_finish_allreduce_f32(
-                                d_sub_out_, static_cast<size_t>(M_cur) * H, attn_dmr_rsag, stream_)) {
+                                d_sub_out_, static_cast<size_t>(M_cur) * H, attn_dmr_rsag, comm::RingArSite::Other, stream_)) {
                             if (err_out) *err_out = "TP4 Pass 20A DSpark Direct-MR wo_b fallback finish failed";
                             return false;
                         }
-                    } else if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M_cur) * H, err_out, /*bf16_ag_exact=*/true)) {
+                    } else if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M_cur) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Other)) {
                         return false;
                     }
                     if (is_l0) {
@@ -923,11 +923,11 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     if (used_fast_moe) {
                         if (moe_dmr_armed) {
                             if (!comm_.direct_mr_finish_allreduce_f32(
-                                    d_sub_out_, static_cast<size_t>(M_cur) * H, moe_dmr_rsag, stream_)) {
+                                    d_sub_out_, static_cast<size_t>(M_cur) * H, moe_dmr_rsag, comm::RingArSite::Other, stream_)) {
                                 if (err_out) *err_out = "TP4 Pass 20A DSpark Direct-MR MoE W2 fallback finish failed";
                                 return false;
                             }
-                        } else if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M_cur) * H, err_out, /*bf16_ag_exact=*/true)) {
+                        } else if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M_cur) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Other)) {
                             return false;
                         }
                     }

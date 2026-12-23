@@ -50,6 +50,10 @@
 //   L0 -> L1    the Engram wkv shard, which L1 reads first, then wq_a and wkv.
 //   last layer  the first 5 MB of the plane the target LM head streams first.
 //
+// With three ranks the tail of wq_b comes first and wkv last. The wait is shorter there (about 14 us) and the wq_b
+// slice is larger, so the old order rarely reached the tail. The Engram order of L1 is the same for both.
+// `DS41_L2PF_W1_TAIL_MIN_M` (1..8, default 4) moves the lower end of the row range, for the LM head hint too.
+//
 // Needs bits 1 and 8 above. Hints only, and decided from the env value, the row count and the
 // layer, so like the mask it is not part of the startup agreement.
 // ============================================================================
@@ -164,7 +168,7 @@ inline Span wq_b_shard_span(const uint8_t* weight, int rows_total, int cols, int
 }
 
 // ---- DS41_L2PF_W1_WQB_TAIL ----
-inline constexpr int    kW1TailMinM   = 4; // below, wq_a + wkv alone outlast the wait
+inline constexpr int    kW1TailMinM   = 4; // below, wq_a + wkv alone outlast the wait of four ranks
 inline constexpr int    kW1TailMaxM   = kW1QkvMaxM;
 inline constexpr size_t kW1TailBytes  = 6u * 1024u * 1024u; // beat 4 MiB at 5 and 6 rows on one GB10
 inline constexpr size_t kHeadHintBytes = 5u * 1000u * 1000u;
@@ -173,10 +177,21 @@ inline bool w1_tail_enabled() noexcept {
     static const bool on = ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), true);
     return on;
 }
-inline constexpr bool w1_tail_on(bool enabled, unsigned m, int M) noexcept {
-    return enabled && ag_wqb_on(m, M) && w1_qkv_on(m, M) && M >= kW1TailMinM && M <= kW1TailMaxM;
+// DS41_L2PF_W1_TAIL_MIN_M: one digit, 1..8. Unset, empty or anything else is the default.
+inline constexpr bool w1_tail_min_m_recognised(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || (v[0] >= '1' && v[0] <= '0' + kW1TailMaxM && v[1] == '\0');
 }
-inline bool w1_tail(int M) noexcept { return w1_tail_on(w1_tail_enabled(), mask(), M); }
+inline constexpr int parse_w1_tail_min_m(const char* v) noexcept {
+    return v != nullptr && v[0] != '\0' && w1_tail_min_m_recognised(v) ? v[0] - '0' : kW1TailMinM;
+}
+inline int w1_tail_min_m() noexcept {
+    static const int m = parse_w1_tail_min_m(std::getenv("DS41_L2PF_W1_TAIL_MIN_M"));
+    return m;
+}
+inline constexpr bool w1_tail_on(bool enabled, unsigned m, int M, int min_m = kW1TailMinM) noexcept {
+    return enabled && ag_wqb_on(m, M) && w1_qkv_on(m, M) && M >= min_m && M <= kW1TailMaxM;
+}
+inline bool w1_tail(int M) noexcept { return w1_tail_on(w1_tail_enabled(), mask(), M, w1_tail_min_m()); }
 
 // The first / last whole units (weight rows, head tiles) of `s` that fit in `cap` bytes.
 inline Span span_head(Span s, size_t unit, size_t cap) noexcept {
@@ -200,14 +215,17 @@ inline early_work::PfSpan as_rows(Span s) noexcept {
     return r;
 }
 
+inline constexpr bool w1_tail_first(int world) noexcept { return world == 3; }
+
 // What the wait prefetches, in this order.
 struct W1Plan {
     Span s0, s1;
     early_work::PfSpan s2;
 };
 // `engram` is valid only in front of the layer whose Engram projection runs first.
-inline W1Plan w1_tail_plan(Span qa, Span kv, Span wqb_tail, Span engram) noexcept {
+inline W1Plan w1_tail_plan(Span qa, Span kv, Span wqb_tail, Span engram, int world) noexcept {
     if (engram.valid()) return {engram, qa, as_rows(kv)};
+    if (w1_tail_first(world) && wqb_tail.valid()) return {wqb_tail, qa, as_rows(kv)};
     return {qa, kv, as_rows(wqb_tail)};
 }
 

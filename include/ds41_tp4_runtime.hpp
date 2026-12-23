@@ -96,6 +96,10 @@ namespace ds41::z2b {
 struct RuntimeBridge;
 }
 
+namespace ds41::comm {
+enum class RingArSite : uint32_t; // ds41_gpu_direct_ring.hpp
+}
+
 #include "ds41_decode_attn_swa.hpp"
 #include "ds41_decode_graph.hpp"
 
@@ -979,6 +983,9 @@ struct Tp4CommHooks {
     // whose consumer immediately rounds the finished FP32 sum to BF16 (`__float2bfloat16_rn`).
     // When nullptr, `run_allreduce_f32(..., true)` falls back seamlessly to `allreduce_f32`.
     std::function<bool(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq)> allreduce_f32_bf16ag;
+    // The same for the attention output of a decode layer, which can have its own RSAG threshold
+    // (DS41_DECODE_RSAG_MIN_BYTES_ATTN). When nullptr, `allreduce_f32_bf16ag` runs.
+    std::function<bool(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq)> allreduce_f32_bf16ag_attn;
 
     // Pass 15C: Fused GPU-Direct Ring AllReduce + Blackwell PDL mHC Post-Update + Next Pre-Mix
     // + RMSNorm + Block-32 MXFP8 Quant for decode (`M <= 16`). Eliminates 80 `[M, 5120]`
@@ -999,6 +1006,7 @@ struct Tp4CommHooks {
         uint8_t* d_act_sc_out,
         void* d_pdl_scratch,
         int M, int H, float eps,
+        ds41::comm::RingArSite site,
         cudaStream_t stream,
         uint32_t seq,
         bool* out_executed
@@ -1158,8 +1166,11 @@ struct Tp4CommHooks {
     uint32_t direct_mr_ring_flags       = 0u;
     void*    direct_mr_ring_ctrl_dev    = nullptr;
     void*    direct_mr_ring_dev_state   = nullptr;
-    std::function<bool(size_t num_elems, bool bf16_ag_exact, uint32_t& out_op, uint32_t& out_flags)> direct_mr_select_op;
-    std::function<bool(float* d_out_f32, size_t num_elems, bool use_rsag, cudaStream_t stream)> direct_mr_finish_allreduce_f32;
+    // `site`: see RingArSite. The finish hooks take the site and the `use_rsag` that select_op returned for it.
+    std::function<bool(size_t num_elems, bool bf16_ag_exact, ds41::comm::RingArSite site, uint32_t& out_op, uint32_t& out_flags)>
+        direct_mr_select_op;
+    std::function<bool(float* d_out_f32, size_t num_elems, bool use_rsag, ds41::comm::RingArSite site, cudaStream_t stream)>
+        direct_mr_finish_allreduce_f32;
     std::function<bool(
         const __nv_bfloat16* d_h4_in,
         const float* d_hc_post,
@@ -1174,6 +1185,7 @@ struct Tp4CommHooks {
         void* d_pdl_scratch,
         int M, int H, float eps,
         bool use_rsag,
+        ds41::comm::RingArSite site,
         cudaStream_t stream
     )> direct_mr_finish_fused_mhc_epilogue;
     std::function<bool(float* d_out_f32, int M, cudaStream_t stream)> wormhole_2wave_finish_allreduce_f32;
@@ -2747,7 +2759,8 @@ private:
         bool skip_target_sample = false,
         bool use_pb_cert_stage1 = false
     );
-    bool run_allreduce_f32(float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact = false);
+    bool run_allreduce_f32(float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact,
+                           ds41::comm::RingArSite site);
     bool run_sp_reducescatter_f32_to_bf16(
         const float* d_in,
         __nv_bfloat16* d_out_bf16,

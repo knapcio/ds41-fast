@@ -2569,10 +2569,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                            static_cast<bool>(comm_.direct_mr_select_op) &&
                            static_cast<bool>(comm_.direct_mr_finish_allreduce_f32) &&
                            (!skip_allreduce || static_cast<bool>(comm_.direct_mr_finish_fused_mhc_epilogue)) &&
-                           (d_wormhole_wave_sync_ != nullptr) && (M_q >= 1 && M_q <= 32)) {
+                           (d_wormhole_wave_sync_ != nullptr) &&
+                           (M_q >= 1 && M_q <= ds41::tp::wo_b_direct_mr_max_rows(weights_->world_size()))) {
                     uint32_t dmr_op = 0u, dmr_flags = 0u;
                     if (comm_.direct_mr_select_op(
-                            static_cast<size_t>(M_q) * kHiddenSize, /*bf16_ag_exact=*/!glp_ar_fp32, dmr_op, dmr_flags)) {
+                            static_cast<size_t>(M_q) * kHiddenSize, /*bf16_ag_exact=*/!glp_ar_fp32,
+                            comm::RingArSite::Attention, dmr_op, dmr_flags)) {
                         direct_mr_wob_armed = true;
                         direct_mr_wob_use_rsag =
                             (dmr_op == static_cast<uint32_t>(ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND));
@@ -2797,7 +2799,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> dmr_ar_guard(
             &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
         if (!comm_.direct_mr_finish_allreduce_f32(
-                d_attn_out, static_cast<size_t>(M_q) * kHiddenSize, direct_mr_wob_use_rsag, stream_)) {
+                d_attn_out, static_cast<size_t>(M_q) * kHiddenSize, direct_mr_wob_use_rsag,
+                comm::RingArSite::Attention, stream_)) {
             if (err_out) *err_out = "TP4 Pass 17D Direct-MR 1-Wave wo_b AllReduce failed";
             return false;
         }
@@ -2810,6 +2813,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     // (`glp_ar_fp32`); the effective switch is part of the startup agreement digest.
     ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
         &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
-    return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_q) * kHiddenSize, err_out, /*bf16_ag_exact=*/!glp_ar_fp32);
+    return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_q) * kHiddenSize, err_out,
+                             /*bf16_ag_exact=*/!glp_ar_fp32, comm::RingArSite::Attention);
 }
 

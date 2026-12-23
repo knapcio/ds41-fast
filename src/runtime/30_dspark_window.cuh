@@ -1164,7 +1164,7 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
     if (!check_cuda(cudaGetLastError(), "run_dspark_attention_sublayer", err_out)) return false;
     stamp_dspark_body(mtp_idx, DsparkStepProfile::AttnAr);
     // Consumer (`rt_mhc_post_update_kernel`) immediately rounds `d_attn_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact!
-    return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_d) * kHiddenSize, err_out, /*bf16_ag_exact=*/true);
+    return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_d) * kHiddenSize, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Other);
 }
 
 bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
@@ -1314,7 +1314,7 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
     if (!check_cuda(cudaGetLastError(), "run_dspark_moe_sublayer", err_out)) return false;
     stamp_dspark_body(mtp_idx, DsparkStepProfile::MoeAr);
     // Consumer (`rt_mhc_post_update_kernel`) immediately rounds `d_moe_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact!
-    return run_allreduce_f32(d_moe_out, static_cast<size_t>(M_d) * H, err_out, /*bf16_ag_exact=*/true);
+    return run_allreduce_f32(d_moe_out, static_cast<size_t>(M_d) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Other);
 }
 
 bool Ds41Tp4Runtime::ensure_cert_int8_head(std::string* err_out) {

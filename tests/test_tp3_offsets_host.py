@@ -78,7 +78,6 @@ WORLD_ALLOWED = (
     ("06_cluster_mesh.cuh", "if (world_size_ == 4 && num_elems >= 16u) {", 1, "split of the host all-reduce"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 4) {", 1, "second round of the host all-gather"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 3)", 8, "host collectives of the triangle"),
-    ("06_cluster_mesh.cuh", "decode_rsag_min_bytes_ = (world_size == 3)", 1, "default of DS41_DECODE_RSAG_MIN_BYTES"),
     ("06_cluster_mesh.cuh", "world_size_ == 3 ? nullptr : link(2)", 1, "the third link of four ranks"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 4 || (tp_policy_.gpu_ring &&", 1, "four ranks also have the host BF16 all-gather"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 4 && ring_direct_active())", 1, "all-to-all of the four-rank ring"),

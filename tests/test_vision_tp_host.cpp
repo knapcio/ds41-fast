@@ -471,7 +471,7 @@ static void test_startup_agreement_folding() {
         d_no_ack = (d_no_ack ^ b) * 1099511628211ULL;
     }
     assert(d_no_ack != d_tp4_rep);
-    static_assert(ds41::kStartupProtocolRev == 20ULL, "TP vision changes no startup protocol revision");
+    static_assert(ds41::kStartupProtocolRev == 21ULL, "TP vision changes no startup protocol revision");
 
     // 4-rank cluster agreement passes when homogeneous and rejects any mismatch
     auto cluster = agreeing_cluster(4u, d_tp4_rep);

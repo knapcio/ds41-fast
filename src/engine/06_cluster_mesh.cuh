@@ -53,21 +53,9 @@ public:
         if (const char* erb = std::getenv("DS41_AR_RSBAL")) {
             rsbal_enabled_ = (std::atoi(erb) != 0);
         }
-        // Pass 14D: Default 64 KiB (`65536 B`) puts M=6 (122,880 B) on 2-round RS_F32_AG_BF16
-        // (-1.124 ms/step C1 wire!); override via DS41_DECODE_RSAG_MIN_BYTES (or legacy DS41_AR_DECODE_RSAG_MIN_BYTES).
-        // Three ranks have direct cables and an RSAG third is larger than a quarter, so the second
-        // round pays off later: 524288 B keeps M <= 25 on one hop.
-        decode_rsag_min_bytes_ = (world_size == 3) ? 524288u : 65536u;
-        const char* em_rsag = std::getenv("DS41_DECODE_RSAG_MIN_BYTES");
-        if (!em_rsag || em_rsag[0] == '\0') {
-            em_rsag = std::getenv("DS41_AR_DECODE_RSAG_MIN_BYTES");
-        }
-        if (em_rsag && em_rsag[0] != '\0') {
-            long long parsed = std::atoll(em_rsag);
-            if (parsed >= 64LL) {
-                decode_rsag_min_bytes_ = static_cast<size_t>(parsed);
-            }
-        }
+        decode_rsag_min_ = ds41::comm::decode_rsag_min_bytes(
+            world_size, std::getenv("DS41_DECODE_RSAG_MIN_BYTES"), std::getenv("DS41_AR_DECODE_RSAG_MIN_BYTES"),
+            std::getenv("DS41_DECODE_RSAG_MIN_BYTES_ATTN"));
         // When Direct 2-Round Decode RS+AG is enabled, Rabenseifner takes M >= 128 (prefill);
         // when DS41_AR_DECODE_RSAG=0, Rabenseifner drops all the way down to M >= 16 so C8 & C16 still get 1.125*S!
         rabenseifner_min_elems_ = (decode_rsag_enabled_ ? 128u : 16u) * 5120u;
@@ -182,6 +170,11 @@ public:
         ring_wait_l2pf_enabled_ = ring_direct_enabled_;
         if (const char* ewl2 = std::getenv("DS41_RING_WAIT_L2PF")) {
             ring_wait_l2pf_enabled_ = ring_direct_enabled_ && (std::atoi(ewl2) != 0);
+        }
+        ring_wait_l2pf_after_r1_ = ring_wait_l2pf_enabled_ &&
+            ds41::comm::ring_wait_l2pf_after_r1(world_size, std::getenv("DS41_RING_WAIT_L2PF_AFTER_R1"));
+        if (ring_wait_l2pf_after_r1_) {
+            std::fprintf(stderr, "[ds41_engine] rank=%d DS41_RING_WAIT_L2PF_AFTER_R1=1: the MoE wait prefetches after round 1\n", rank);
         }
         ring_rsbal_min_bytes_ = ds41::comm::GpuDirectRingProxy::parse_rsbal_min_bytes_env();
         ring_pairwise_min_bytes_ = ds41::comm::GpuDirectRingProxy::parse_pairwise_min_bytes_env();
@@ -721,7 +714,7 @@ public:
         connected_ = true;
         std::fprintf(stderr,
             "[ds41_engine] rank=%d/%d Dual-Rail RoCE mesh (%s,%s gid=%d, mr=%zuMiB/%s, chunk=%zuKiB, qp_to=%u, tc=%u, gpu_mapped=%d/%d, "
-            "ring_direct=%d(%s,zc=%d,wh=%d,vis_roce=%d,pf_rs=%d,cdfp16_rs=%d(>=%zu,chunk=%zu),p16l_dmr=%d(q=%zu),pf_ag=%d,dec_ag=%d,rsbal_min=%zu,pin=%d,max_M=%zu) rabenseifner=%d(>=%zuM) bf16_ag=%d decode_rsag=%d(>=%zuB) "
+            "ring_direct=%d(%s,zc=%d,wh=%d,vis_roce=%d,pf_rs=%d,cdfp16_rs=%d(>=%zu,chunk=%zu),p16l_dmr=%d(q=%zu),pf_ag=%d,dec_ag=%d,rsbal_min=%zu,pin=%d,max_M=%zu) rabenseifner=%d(>=%zuM) bf16_ag=%d decode_rsag=%d(>=%uB, attention >=%uB) "
             "rsbal=%d sp_prefill=%d sp_w2_overlap=%d ctrl_spin=%d(%dus) rdma_ctrl=%d skew=%d) + TCP ctrl ready (base_port=%d)\n",
             rank, world_size, rail0_dev.c_str(), rail1_dev.c_str(), gid_idx,
             kRoceBufBytes / (1024u * 1024u),
@@ -747,7 +740,7 @@ public:
             ring_pin_cpu, ring_max_elems_ / 5120u,
             rabenseifner_enabled_ ? 1 : 0, rabenseifner_min_elems_ / 5120u,
             ar_bf16_ag_enabled_ ? 1 : 0,
-            decode_rsag_enabled_ ? 1 : 0, decode_rsag_min_bytes_,
+            decode_rsag_enabled_ ? 1 : 0, decode_rsag_min_.shared, decode_rsag_min_.attn,
             rsbal_enabled_ ? 1 : 0,
             sp_prefill_enabled_ ? 1 : 0,
             sp_w2_overlap_enabled_ ? 1 : 0,
@@ -1036,6 +1029,10 @@ public:
             hooks.allreduce_f32_bf16ag = [this](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
                 return this->hypercube_allreduce_f32(d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/true);
             };
+            hooks.allreduce_f32_bf16ag_attn = [this](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
+                return this->hypercube_allreduce_f32(d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/true,
+                                                     ds41::comm::RingArSite::Attention);
+            };
             hooks.allreduce_argmax = [this](ds41::runtime::DistributedArgmaxCandidate* cands, int M, uint32_t seq) -> bool {
                 return this->hypercube_allreduce_argmax(cands, M, seq);
             };
@@ -1063,6 +1060,7 @@ public:
                         uint8_t* d_act_sc_out,
                         void* d_pdl_scratch,
                         int M, int H, float eps,
+                        ds41::comm::RingArSite site,
                         cudaStream_t stream,
                         uint32_t seq,
                         bool* out_executed
@@ -1071,7 +1069,7 @@ public:
                             d_self_f32, d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                             d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
                             static_cast<ds41::pdl_epilogue::PdlEpilogueScratch*>(d_pdl_scratch),
-                            M, H, eps, stream, seq, out_executed);
+                            M, H, eps, site, stream, seq, out_executed);
                     };
                 }
                 if (tp_policy_.mhc_behind_ar) {
@@ -1132,14 +1130,16 @@ public:
                     hooks.direct_mr_ring_ctrl_dev  = static_cast<void*>(ring_alloc_.control_dev());
                     hooks.direct_mr_ring_dev_state = static_cast<void*>(ring_alloc_.dev_state());
                     hooks.direct_mr_select_op = [this](
-                        size_t num_elems, bool bf16_ag_exact, uint32_t& out_op, uint32_t& out_flags
+                        size_t num_elems, bool bf16_ag_exact, ds41::comm::RingArSite site,
+                        uint32_t& out_op, uint32_t& out_flags
                     ) -> bool {
-                        return this->ring_direct_mr_select_op(num_elems, bf16_ag_exact, out_op, out_flags);
+                        return this->ring_direct_mr_select_op(num_elems, bf16_ag_exact, site, out_op, out_flags);
                     };
                     hooks.direct_mr_finish_allreduce_f32 = [this](
-                        float* d_out_f32, size_t num_elems, bool use_rsag, cudaStream_t stream
+                        float* d_out_f32, size_t num_elems, bool use_rsag, ds41::comm::RingArSite site,
+                        cudaStream_t stream
                     ) -> bool {
-                        return this->ring_direct_mr_finish_allreduce_f32(d_out_f32, num_elems, use_rsag, stream);
+                        return this->ring_direct_mr_finish_allreduce_f32(d_out_f32, num_elems, use_rsag, site, stream);
                     };
                     if (pdl_epilogue_enabled_) {
                         hooks.direct_mr_finish_fused_mhc_epilogue = [this](
@@ -1156,13 +1156,14 @@ public:
                             void* d_pdl_scratch,
                             int M, int H, float eps,
                             bool use_rsag,
+                            ds41::comm::RingArSite site,
                             cudaStream_t stream
                         ) -> bool {
                             return this->ring_direct_mr_finish_fused_mhc_epilogue(
                                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
                                 static_cast<ds41::pdl_epilogue::PdlEpilogueScratch*>(d_pdl_scratch),
-                                M, H, eps, use_rsag, stream);
+                                M, H, eps, use_rsag, site, stream);
                         };
                     }
                     if (hooks.lpt_wormhole_2wave_enabled) {
@@ -4695,7 +4696,7 @@ public:
         return !sync_lost;
     }
 
-    size_t decode_rsag_min_bytes() const noexcept { return decode_rsag_min_bytes_; }
+    ds41::comm::DecodeRsagMinBytes decode_rsag_min_bytes() const noexcept { return decode_rsag_min_; }
 
 private:
     bool connect_control_sockets(
@@ -5169,7 +5170,8 @@ private:
         if (rdma_ctrl_enabled_ && rdma_ctrl_links_ready()) {
             local_caps.flags |= ds41::comm::kClusterCapRdmaCtrl;
         }
-        local_caps.decode_rsag_min_bytes  = static_cast<uint64_t>(decode_rsag_min_bytes_);
+        local_caps.decode_rsag_min_bytes      = decode_rsag_min_.shared;
+        local_caps.decode_rsag_min_bytes_attn = decode_rsag_min_.attn;
         local_caps.rabenseifner_min_elems = static_cast<uint64_t>(rabenseifner_min_elems_);
 
         ds41::comm::ClusterCollectiveCaps agreed{};
@@ -5265,18 +5267,18 @@ private:
         if (!ring_direct_active()) {
             ring_prefill_ag_enabled_ = false;
         }
-        decode_rsag_min_bytes_   = static_cast<size_t>(agreed.decode_rsag_min_bytes);
+        decode_rsag_min_         = {agreed.decode_rsag_min_bytes, agreed.decode_rsag_min_bytes_attn};
         rabenseifner_min_elems_  = static_cast<size_t>(agreed.rabenseifner_min_elems);
 
         if (any_mismatch) {
             std::fprintf(stderr,
                 "[ds41_engine] rank=%d NOTICE: cluster capability agreement resolved rank mismatch -> "
-                "ring_direct=%d(max_M=%zu) ring_decode_ag=%d decode_rsag=%d(>=%zuB) bf16_ag=%d rsbal=%d rabenseifner=%d(>=%zuM) "
+                "ring_direct=%d(max_M=%zu) ring_decode_ag=%d decode_rsag=%d(>=%uB, attention >=%uB) bf16_ag=%d rsbal=%d rabenseifner=%d(>=%zuM) "
                 "sp_prefill=%d sp_w2_overlap=%d\n",
                 rank_,
                 ring_direct_active() ? 1 : 0, ring_max_elems_ / 5120u,
                 ring_decode_ag_enabled_ ? 1 : 0,
-                decode_rsag_enabled_ ? 1 : 0, decode_rsag_min_bytes_,
+                decode_rsag_enabled_ ? 1 : 0, decode_rsag_min_.shared, decode_rsag_min_.attn,
                 ar_bf16_ag_enabled_ ? 1 : 0,
                 rsbal_enabled_ ? 1 : 0,
                 rabenseifner_enabled_ ? 1 : 0, rabenseifner_min_elems_ / 5120u,
@@ -5650,6 +5652,40 @@ private:
         return true;
     }
 
+    // The op of a decode AllReduce depends on these settings, the size and the site. Every rank agreed on them.
+    ds41::comm::RingDispatchConfig ring_dispatch_config(ds41::comm::RingArSite site) const noexcept {
+        return {
+            ring_direct_enabled_,
+            ring_direct_active(),
+            world_size_,
+            ring_max_elems_,
+            decode_rsag_min_.min_elems(site),
+            ar_bf16_ag_enabled_,
+            decode_rsag_enabled_,
+        };
+    }
+
+    // The wait of a two-round AllReduce. With `attach_pf` seven more warps load the next weights into L2 meanwhile.
+    void launch_ring_wait_bf16ag(
+        ds41::comm::GpuDirectRingControl* d_ctrl, ds41::comm::GpuRingDevState* d_ds, size_t num_elems,
+        ds41::comm::RingArSite site, cudaStream_t stream, bool attach_pf,
+        const void* pf_ptr0, size_t pf_bytes0, const void* pf_ptr1, size_t pf_bytes1,
+        const ds41::early_work::PfSpan& pf2 = {}
+    ) {
+        const unsigned int wait_thr = attach_pf ? 256u : 32u;
+        if (ring_wait_l2pf_after_r1_ && attach_pf && site == ds41::comm::RingArSite::Moe) {
+            ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<3, /*L2pfAfterR1=*/true><<<1, wait_thr, 0, stream>>>(
+                d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
+                pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, pf2);
+            return;
+        }
+        ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
+            ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<decltype(w)::value><<<1, wait_thr, 0, stream>>>(
+                d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
+                pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, pf2);
+        });
+    }
+
     // Pass 6A: 100% Async, CUDA-Graph-Capturable GPU-Polled Direct-4 RoCE AllReduce!
     //   - ZERO `cudaStreamSynchronize(stream)` calls!
     //   - M <= 8 (or !bf16_ag_exact): 1-hop `ALLREDUCE_F32_1HOP` + canonical GPU `((r0+r1)+(r2+r3))`
@@ -5658,7 +5694,8 @@ private:
     bool ring_allreduce_f32(
         float* d_buf, size_t num_elems, cudaStream_t stream, bool use_rsag_bf16,
         const void* pf_ptr0 = nullptr, size_t pf_bytes0 = 0u,
-        const void* pf_ptr1 = nullptr, size_t pf_bytes1 = 0u
+        const void* pf_ptr1 = nullptr, size_t pf_bytes1 = 0u,
+        ds41::comm::RingArSite site = ds41::comm::RingArSite::Other
     ) {
         if (world_size_ <= 1 || num_elems == 0u) return true;
         if (poisoned_ || !ring_direct_active()) return false;
@@ -5745,12 +5782,7 @@ private:
                 const unsigned int wait_blocks = static_cast<unsigned int>(
                     std::min<size_t>(48u, std::max<size_t>(1u, (((cnt + 7u) >> 3) + 255u) / 256u)));
 #if defined(DS41_RING_HAS_1THREAD_WAIT)
-                const unsigned int wait_thr = attach_pf ? 256u : 32u;
-                ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
-                    ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<decltype(w)::value><<<1, wait_thr, 0, stream>>>(
-                        d_ctrl, static_cast<uint64_t>(cnt), 40000000u, 0ull, d_ds,
-                        c_pf0, c_pb0, c_pf1, c_pb1);
-                });
+                launch_ring_wait_bf16ag(d_ctrl, d_ds, cnt, site, stream, attach_pf, c_pf0, c_pb0, c_pf1, c_pb1);
                 if (cudaGetLastError() != cudaSuccess) {
                     mark_poisoned();
                     return false;
@@ -5831,6 +5863,7 @@ private:
         uint8_t* d_act_sc_out,
         ds41::pdl_epilogue::PdlEpilogueScratch* d_pdl_scratch,
         int M, int H, float eps,
+        ds41::comm::RingArSite site,
         cudaStream_t stream,
         uint32_t /*seq*/,
         bool* out_executed
@@ -5844,15 +5877,7 @@ private:
         const size_t num_elems = static_cast<size_t>(M) * static_cast<size_t>(H);
         if (num_elems > ring_slot_max_elems_) return true;
 
-        const ds41::comm::RingDispatchConfig rcfg{
-            ring_direct_enabled_,
-            ring_direct_active(),
-            world_size_,
-            ring_max_elems_,
-            (decode_rsag_min_bytes_ + sizeof(float) - 1u) / sizeof(float),
-            ar_bf16_ag_enabled_,
-            decode_rsag_enabled_,
-        };
+        const ds41::comm::RingDispatchConfig rcfg = ring_dispatch_config(site);
         const ds41::comm::RingDispatchMode rmode =
             ds41::comm::select_ring_direct_mode(rcfg, num_elems, /*bf16_ag_exact=*/true);
         if (rmode != ds41::comm::RingDispatchMode::RING_ALLREDUCE_F32 &&
@@ -5952,12 +5977,7 @@ private:
         const bool allow_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         cudaError_t ep_err = cudaSuccess;
         if (use_rsag) {
-            const unsigned int wait_thr = attach_pf ? 256u : 32u;
-            ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
-                ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<decltype(w)::value><<<1, wait_thr, 0, stream>>>(
-                    d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
-                    c_pf0, c_pb0, c_pf1, c_pb1);
-            });
+            launch_ring_wait_bf16ag(d_ctrl, d_ds, num_elems, site, stream, attach_pf, c_pf0, c_pb0, c_pf1, c_pb1);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6022,15 +6042,7 @@ private:
         const size_t num_elems = static_cast<size_t>(p.M) * static_cast<size_t>(p.H);
         if (num_elems > ring_slot_max_elems_) return true;
 
-        const ds41::comm::RingDispatchConfig rcfg{
-            ring_direct_enabled_,
-            ring_direct_active(),
-            world_size_,
-            ring_max_elems_,
-            (decode_rsag_min_bytes_ + sizeof(float) - 1u) / sizeof(float),
-            ar_bf16_ag_enabled_,
-            decode_rsag_enabled_,
-        };
+        const ds41::comm::RingDispatchConfig rcfg = ring_dispatch_config(ds41::comm::RingArSite::Other);
         const ds41::comm::RingDispatchMode rmode =
             ds41::comm::select_ring_direct_mode(rcfg, num_elems, /*bf16_ag_exact=*/true);
         if (rmode != ds41::comm::RingDispatchMode::RING_ALLREDUCE_F32 &&
@@ -6128,11 +6140,7 @@ private:
         // 3. 1-CTA NIC wait on `stream` (leaves 47 SMs completely free for `s_aux_` mHC projection!)
         const unsigned int wait_thr = attach_pf ? 256u : 32u;
         if (use_rsag) {
-            ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
-                ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<decltype(w)::value><<<1, wait_thr, 0, stream>>>(
-                    d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
-                    c_pf0, c_pb0, c_pf1, c_pb1);
-            });
+            launch_ring_wait_bf16ag(d_ctrl, d_ds, num_elems, ds41::comm::RingArSite::Other, stream, attach_pf, c_pf0, c_pb0, c_pf1, c_pb1);
         } else {
             ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                 ds41::comm::ds41_ring_wait_peer_flags_1thread_kernel<decltype(w)::value><<<1, wait_thr, 0, stream>>>(
@@ -6385,6 +6393,7 @@ private:
     bool ring_direct_mr_select_op(
         size_t num_elems,
         bool bf16_ag_exact,
+        ds41::comm::RingArSite site,
         uint32_t& out_op,
         uint32_t& out_flags
     ) const noexcept {
@@ -6393,15 +6402,7 @@ private:
             !decode_direct_mr_enabled_) {
             return false;
         }
-        const ds41::comm::RingDispatchConfig rcfg{
-            ring_direct_enabled_,
-            ring_direct_active(),
-            world_size_,
-            ring_max_elems_,
-            (decode_rsag_min_bytes_ + sizeof(float) - 1u) / sizeof(float),
-            ar_bf16_ag_enabled_,
-            decode_rsag_enabled_,
-        };
+        const ds41::comm::RingDispatchConfig rcfg = ring_dispatch_config(site);
         const ds41::comm::RingDispatchMode rmode =
             ds41::comm::select_ring_direct_mode(rcfg, num_elems, bf16_ag_exact);
         if (rmode != ds41::comm::RingDispatchMode::RING_ALLREDUCE_F32 &&
@@ -6422,6 +6423,7 @@ private:
         float* d_out_f32,
         size_t num_elems,
         bool use_rsag,
+        ds41::comm::RingArSite site,
         cudaStream_t stream
     ) {
         if (!ds41::comm::ring_world_supported(world_size_) || num_elems == 0u || num_elems > ring_slot_max_elems_ || !d_out_f32) return false;
@@ -6474,12 +6476,7 @@ private:
         if (use_rsag) {
             const unsigned int wait_blocks = static_cast<unsigned int>(
                 std::min<size_t>(48u, std::max<size_t>(1u, (((num_elems + 7u) >> 3) + 255u) / 256u)));
-            const unsigned int wait_thr = attach_pf ? 256u : 32u;
-            ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
-                ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<decltype(w)::value><<<1, wait_thr, 0, stream>>>(
-                    d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
-                    c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
-            });
+            launch_ring_wait_bf16ag(d_ctrl, d_ds, num_elems, site, stream, attach_pf, c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -6534,6 +6531,7 @@ private:
         ds41::pdl_epilogue::PdlEpilogueScratch* d_pdl_scratch,
         int M, int H, float eps,
         bool use_rsag,
+        ds41::comm::RingArSite site,
         cudaStream_t stream
     ) {
         if (!pdl_epilogue_enabled_ || !ds41::comm::ring_world_supported(world_size_) ||
@@ -6590,12 +6588,7 @@ private:
         const bool allow_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         cudaError_t ep_err = cudaSuccess;
         if (use_rsag) {
-            const unsigned int wait_thr = attach_pf ? 256u : 32u;
-            ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
-                ds41::comm::ds41_ring_wait_bf16ag_1thread_kernel<decltype(w)::value><<<1, wait_thr, 0, stream>>>(
-                    d_ctrl, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds,
-                    c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
-            });
+            launch_ring_wait_bf16ag(d_ctrl, d_ds, num_elems, site, stream, attach_pf, c_pf0, c_pb0, c_pf1, c_pb1, c_pf2);
             if (cudaGetLastError() != cudaSuccess) {
                 mark_poisoned();
                 return false;
@@ -9098,7 +9091,8 @@ private:
     //      Direct 2-Round FP32-RS + BF16-AG across all 3 peer QPs (1.125*S wire, 2 rounds, 50/50 dual-rail!)
     //   3. Small decode fallback or W=2: 2-hop Direct-4 Hypercube (min QP doorbells!)
     bool hypercube_allreduce_f32(
-        float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq, bool bf16_ag_exact = false
+        float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq, bool bf16_ag_exact = false,
+        ds41::comm::RingArSite site = ds41::comm::RingArSite::Other
     ) {
         // Pass 14D: Always consume & clear one-shot wait-warp L2 prefetch hints so they never leak across calls!
         const void*  pf_ptr0   = next_l2_pf_ptr0_;
@@ -9110,24 +9104,16 @@ private:
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
 
-        const ds41::comm::RingDispatchConfig rcfg{
-            ring_direct_enabled_,
-            ring_direct_active(),
-            world_size_,
-            ring_max_elems_,
-            (decode_rsag_min_bytes_ + sizeof(float) - 1u) / sizeof(float),
-            ar_bf16_ag_enabled_,
-            decode_rsag_enabled_,
-        };
+        const ds41::comm::RingDispatchConfig rcfg = ring_dispatch_config(site);
         const ds41::comm::RingDispatchMode rmode =
             ds41::comm::select_ring_direct_mode(rcfg, num_elems, bf16_ag_exact);
         if (rmode == ds41::comm::RingDispatchMode::RING_ALLREDUCE_F32) {
             return ring_allreduce_f32(d_buf, num_elems, stream, /*use_rsag_bf16=*/false,
-                                      pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1);
+                                      pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, site);
         }
         if (rmode == ds41::comm::RingDispatchMode::RING_RS_F32_AG_BF16) {
             return ring_allreduce_f32(d_buf, num_elems, stream, /*use_rsag_bf16=*/true,
-                                      pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1);
+                                      pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, site);
         }
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (sparknet_.active() && ring_direct_active()) {
@@ -9156,7 +9142,7 @@ private:
             if (rabenseifner_enabled_ && num_elems >= rabenseifner_min_elems_) {
                 return rabenseifner_allreduce_f32(d_buf, num_elems, stream, seq, bf16_ag_exact);
             }
-            if (decode_rsag_enabled_ && (num_elems * sizeof(float)) >= decode_rsag_min_bytes_) {
+            if (decode_rsag_enabled_ && (num_elems * sizeof(float)) >= decode_rsag_min_.at(site)) {
                 return direct_2round_allreduce_f32(d_buf, num_elems, stream, seq, bf16_ag_exact);
             }
         }
@@ -9883,7 +9869,7 @@ private:
     bool ar_bf16_ag_enabled_ = true;
     bool decode_rsag_enabled_ = true;
     bool rsbal_enabled_ = true;
-    size_t decode_rsag_min_bytes_ = 65536u;
+    ds41::comm::DecodeRsagMinBytes decode_rsag_min_{};
     bool ctrl_spin_enabled_ = true;
     int ctrl_spin_us_ = 2000;
     bool ctrl_spin_active_ = false;
@@ -9949,6 +9935,7 @@ private:
     bool                               ring_prefill_ag_enabled_ = true;
     bool                               ring_decode_ag_enabled_  = true;
     bool                               ring_wait_l2pf_enabled_  = true;
+    bool                               ring_wait_l2pf_after_r1_ = false; // three ranks only
     bool                               pdl_epilogue_enabled_    = []() noexcept -> bool {
         const char* e = std::getenv("DS41_PDL_FUSED_EPILOGUE");
         if (!e || e[0] == '\0') return true;
