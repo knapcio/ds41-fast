@@ -1214,6 +1214,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 // DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows and RDMA control bursts.
                 local_agree.binary_digest_u64 = ds41::prefill_ctrl::fold_startup_agreement(
                     local_agree.binary_digest_u64, eng->cluster.roce_prefill_ctrl_enabled());
+                // DS41_PREFILL_MULTI_PAIR_CMD: 32K pairs without the token ids that the workers have.
+                local_agree.binary_digest_u64 = ds41::prefill_run::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.multi_pair_cmd_enabled());
                 if (cfg->world_size == 3u) {
                     constexpr uint64_t ring3_rev = ds41::comm::kRing3WireRev;
                     local_agree.binary_digest_u64 = fnv1a_update(

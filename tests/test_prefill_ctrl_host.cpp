@@ -1,5 +1,6 @@
 // ============================================================================
-// tests/test_prefill_ctrl_host.cpp — DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows and RDMA control bursts
+// tests/test_prefill_ctrl_host.cpp — DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows and RDMA control bursts,
+//                                    DS41_PREFILL_MULTI_PAIR_CMD: the 32K pairs of a prompt from one command
 //
 // The channel state, the sender, the CMD_FORWARD encoder and parser and the worker poll loop are the engine's own
 // code, cut out of src/engine/06_cluster_mesh.cuh by tests/cut_ctrl_mesh.awk. Only the links are simulated: 64-slot control rings
@@ -13,6 +14,8 @@
 //      and lost, cut, repeated, swapped and damaged frames.
 //   6. A channel that was agreed and then failed: no burst, no message and no TCP byte after it, on either side,
 //      whatever was in flight. A channel that was never agreed still means TCP.
+//   6. Pair runs: the split of a prompt, every pair of prompts up to 1M tokens against the v0.16.0 encoder, the
+//      bytes on each path, prompts that take turns, stop, skip pairs or reuse a slot, and broken commands.
 // ============================================================================
 #if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700 // ucontext, in ds41_prefill_slice.hpp
@@ -30,6 +33,7 @@
 #include "ds41_oco_sam_hfd.hpp"
 #include "ds41_ot_fork_exact.hpp"
 #include "ds41_prefill_ctrl.hpp"
+#include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_prefix_resume.hpp"
@@ -76,6 +80,7 @@
     } while (0)
 
 namespace pc = ds41::prefill_ctrl;
+namespace run = ds41::prefill_run;
 using Clock = std::chrono::steady_clock;
 
 // What the cut-out code needs from headers that require CUDA.
@@ -192,7 +197,8 @@ inline void cpu_pause_hint() noexcept { std::this_thread::yield(); }
 
 class Mesh {
 public:
-    Mesh(int rank, int world, bool on) : rank_(rank), world_size_(world), roce_prefill_ctrl_(on) {
+    Mesh(int rank, int world, bool on, bool multi_pair = false)
+        : rank_(rank), world_size_(world), roce_prefill_ctrl_(on), multi_pair_cmd_(multi_pair) {
         peer_links_.resize(size_t(world));
         worker_ctrl_fds_.assign(size_t(world), -1);
     }
@@ -258,6 +264,9 @@ public:
     uint32_t rdma_tx_seq_ = 0u, unacked_rdma_ctrl_ = 0u;
     bool tcp_barrier_needed_ = false, force_tcp_next_ctrl_ = false, kv_vmm_enabled_ = false;
     bool roce_prefill_ctrl_, roce_prefill_burst_logged_ = false;
+    bool multi_pair_cmd_, multi_pair_logged_ = true; // no log lines here
+    run::Sender pair_run_tx_{};
+    run::Receiver pair_run_rx_{};
     std::vector<uint8_t> tx_cmd_buf_, tx_sync_buf_, tx_burst_frame_;
     pc::BurstAssembler rx_burst_{};
     ds41::ctrl::CoalescedTruncateState<WireTruncateItem, WireForkCmd> pending_trunc_;
@@ -311,6 +320,8 @@ struct Fwd {
     uint32_t vis_seq = 0u;
     WirePrefillSlice slice{};
     WirePaired32k pair{};
+    std::shared_ptr<const std::vector<int32_t>> prompt; // null: the caller names no prompt
+    uint64_t key = 0u;
     int rows() const { return int(tokens.size()); }
 };
 
@@ -405,11 +416,13 @@ bool broadcast(Mesh& m, const Fwd& f) {
     if (!f.trunc.empty() || f.has_trunc_fork) {
         CHECK(m.pending_trunc_.stage(f.trunc.data(), int(f.trunc.size()), f.has_trunc_fork ? &f.trunc_fork : nullptr));
     }
+    const run::Source src{f.key, f.prompt ? f.prompt->data() : nullptr, f.prompt ? int32_t(f.prompt->size()) : 0};
     return m.broadcast_forward(
         f.slots.data(), f.tokens.data(), f.positions.data(), f.sps.empty() ? nullptr : f.sps.data(), f.rows(),
         f.extra_flags, f.prompt_total_len, f.snap_slots.data(), f.snap_ks.data(), int(f.snap_slots.size()),
         f.has_fork ? &f.fork : nullptr, f.la_tokens.empty() ? nullptr : &f.la, f.la_tokens.data(), f.vis_seq,
-        f.slice.generation != 0u ? &f.slice : nullptr, f.pair.chunk0_tokens != 0 ? &f.pair : nullptr);
+        f.slice.generation != 0u ? &f.slice : nullptr, f.pair.chunk0_tokens != 0 ? &f.pair : nullptr,
+        f.prompt ? &src : nullptr);
 }
 
 // Everything a worker gets out of one command.
@@ -479,12 +492,12 @@ struct Cluster {
     std::vector<std::unique_ptr<Mesh>> workers;
     std::vector<std::unique_ptr<SimRing>> rings;
 
-    Cluster(int world, Net net, bool on) : head(0, world, on) {
+    Cluster(int world, Net net, bool on, bool multi_pair = false) : head(0, world, on, multi_pair) {
         const size_t slot = net == Net::Sparknet ? kSparknetSlotPayload : ds41::ctrl::kRdmaCtrlMaxPayloadBytes;
         if (net == Net::Sparknet) head.sparknet_.peer.assign(size_t(world), nullptr);
         for (int r = 1; r < world; ++r) {
             rings.push_back(std::make_unique<SimRing>(slot));
-            workers.push_back(std::make_unique<Mesh>(r, world, on));
+            workers.push_back(std::make_unique<Mesh>(r, world, on, multi_pair));
             Mesh& w = *workers.back();
             head.rdma_ctrl_enabled_ = w.rdma_ctrl_enabled_ = true;
             int fds[2];
@@ -529,8 +542,8 @@ struct Cluster {
 };
 
 // The bytes broadcast_forward() makes of a command, over the ring with the small slots.
-std::vector<uint8_t> engine_bytes(const Fwd& f, bool on, bool* used_burst = nullptr) {
-    Cluster c(2, Cluster::Net::Sparknet, on);
+std::vector<uint8_t> engine_bytes(const Fwd& f, bool on, bool* used_burst = nullptr, bool multi_pair = false) {
+    Cluster c(2, Cluster::Net::Sparknet, on, multi_pair);
     const size_t want = v016_bytes(f).size();
     std::atomic<bool> sent{false};
     std::thread drain([&] { // for a command that uses TCP. No blocking recv(): macOS can lose the wakeup of shutdown().
@@ -544,7 +557,7 @@ std::vector<uint8_t> engine_bytes(const Fwd& f, bool on, bool* used_burst = null
     sent.store(true);
     drain.join();
     if (used_burst) *used_burst = c.rings[0]->posted() > 1u;
-    CHECK(on || c.head.tx_cmd_buf_.size() == want);
+    CHECK(on || multi_pair || c.head.tx_cmd_buf_.size() == want);
     CHECK(!c.head.pending_trunc_.has_pending());
     return c.head.tx_cmd_buf_;
 }
@@ -895,6 +908,16 @@ void test_burst_plan() {
     CHECK(pc::plan_burst(true, true, false, true, pair, sn, 0u) == 0u);    // a TCP command is unread
     CHECK(pc::plan_burst(true, true, false, false, 60u * 4064u, sn, 0u) == 60u);
     CHECK(pc::plan_burst(true, true, false, false, 60u * 4064u + 1u, sn, 0u) == 0u);
+    for (uint32_t used = 0u; used <= 64u; ++used) { // burst_room() is the exact limit of plan_burst()
+        for (const size_t slot : {sn, dr}) {
+            const size_t room = pc::burst_room(true, true, false, false, slot, used);
+            CHECK((room == 0u) == (used >= 60u));
+            CHECK(room <= slot || pc::plan_burst(true, true, false, false, room, slot, used) > 0u);
+            CHECK(pc::plan_burst(true, true, false, false, std::max(room, slot) + 1u, slot, used) == 0u);
+        }
+    }
+    CHECK(pc::burst_room(false, true, false, false, sn, 0u) == 0u && pc::burst_room(true, false, false, false, sn, 0u) == 0u);
+    CHECK(pc::burst_room(true, true, true, false, sn, 0u) == 0u && pc::burst_room(true, true, false, true, sn, 0u) == 0u);
     std::printf("[PASS] burst plan (32K pair with lookahead: 49 of 60 slots)\n");
 }
 
@@ -1303,6 +1326,400 @@ void test_never_agreed_is_tcp() {
     std::printf("[PASS] a channel that was never agreed: everything over TCP, in order\n");
 }
 
+// ---- 6. Pair runs ------------------------------------------------------------------------------------------------
+
+using Prompt = std::shared_ptr<const std::vector<int32_t>>;
+Prompt make_prompt(int len, uint32_t seed) {
+    auto p = std::make_shared<std::vector<int32_t>>(size_t(len));
+    std::mt19937 rng(seed);
+    for (auto& t : *p) t = int32_t(rng() % 163840u);
+    return p;
+}
+
+// The pair that rank 0 would run at `pos0`, as src/engine/12_step_tp4.cuh builds it. False if there is none.
+bool pair_at(const Prompt& prompt, uint64_t key, int32_t slot, int32_t pos0, Fwd& f, bool has_sp = true, bool lookahead = true) {
+    ds41::paired_32k::Paired32kPlanInput in{};
+    in.feature_enabled = in.cluster_agreed_ready = in.sp_prefill_enabled = in.ced_prefill_enabled = true;
+    in.world_size = 4;
+    in.max_prefill_chunk = 16384;
+    in.prefill_done = pos0;
+    in.prompt_len = int32_t(prompt->size());
+    in.first_chunk_planned = std::min(16384, in.prompt_len - pos0);
+    const auto plan = ds41::paired_32k::plan_paired_32k(in);
+    if (!plan.eligible) return false;
+    const int rows = plan.total_tokens, end = pos0 + rows, after = in.prompt_len - end;
+    f = Fwd{};
+    f.slots.assign(size_t(rows), slot);
+    f.tokens.assign(prompt->begin() + pos0, prompt->begin() + end);
+    f.positions.resize(size_t(rows));
+    for (int i = 0; i < rows; ++i) f.positions[size_t(i)] = pos0 + i;
+    if (has_sp) f.sps.assign(size_t(rows), ds41::SampleParams{key * 77u + 5u, 0.7f, 0.95f, 40});
+    f.prompt_total_len = uint32_t(in.prompt_len);
+    f.pair = WirePaired32k{plan.chunk0_tokens, plan.chunk1_tokens};
+    f.extra_flags = after == 0 ? 2u : 4u;
+    if (const int n = std::min(after, 16384); lookahead && n >= 128) {
+        f.la = WireEngramLookaheadHdr{slot, end, n, 0, 0u, 0u};
+        f.la_tokens.assign(prompt->begin() + end, prompt->begin() + end + n);
+    }
+    f.prompt = prompt;
+    f.key = key;
+    return true;
+}
+std::vector<Fwd> pairs_of(const Prompt& prompt, uint64_t key, int32_t slot, bool has_sp = true) {
+    std::vector<Fwd> out;
+    Fwd f;
+    for (int32_t p = 0; pair_at(prompt, key, slot, p, f, has_sp); p += f.rows()) out.push_back(f);
+    return out;
+}
+
+void test_run_switch_and_split() {
+    CHECK(!run::parse_env(nullptr) && !run::parse_env("") && !run::parse_env("0") && !run::parse_env("on") &&
+          !run::parse_env("2") && !run::parse_env("1 ") && run::parse_env("1"));
+    ::unsetenv("DS41_PREFILL_MULTI_PAIR_CMD");
+    CHECK(!run::enabled_from_env());
+    ::setenv("DS41_PREFILL_MULTI_PAIR_CMD", "1", 1);
+    CHECK(run::enabled_from_env());
+    ::unsetenv("DS41_PREFILL_MULTI_PAIR_CMD");
+    for (const uint64_t d : {0ull, 1ull, 0xcbf29ce484222325ull, ~0ull}) {
+        const char tag[4] = {'M', 'P', 'C', '1'};
+        CHECK(run::fold_startup_agreement(d, false) == d);
+        CHECK(run::fold_startup_agreement(d, true) == engine::fnv1a_update(d, tag, sizeof(tag)));
+        // The four settings of both switches give four digests.
+        const uint64_t only_rpc = pc::fold_startup_agreement(d, true), only_mpc = run::fold_startup_agreement(d, true);
+        const uint64_t both = run::fold_startup_agreement(only_rpc, true);
+        CHECK(only_rpc != d && only_mpc != d && only_rpc != only_mpc && both != d && both != only_rpc && both != only_mpc);
+    }
+    CHECK(run::next_generation(0u) == 1u && run::next_generation(~0u) == 1u);
+
+    // run_end() is where the last pair and its lookahead end, for every length around the limits of the planner.
+    int lengths = 0;
+    for (int base : {24576, 24577, 32768, 40960, 49152, 57344, 57345, 65536, 98304, 131072, 170030, 262144, 1048576}) {
+        for (int d : {-1, 0, 1, 127, 128, 8192, 8193}) {
+            const Prompt prompt = std::make_shared<const std::vector<int32_t>>(size_t(base + d));
+            const std::vector<Fwd> ps = pairs_of(prompt, 1u, 0);
+            for (const Fwd& f : ps) {
+                const Fwd& last = ps.back();
+                const int32_t last_end = last.positions.back() + 1;
+                CHECK(run::run_end(f.positions.back() + 1, base + d) == last_end + std::min(base + d - last_end, 16384));
+            }
+            ++lengths;
+        }
+    }
+    std::printf("[PASS] multi-pair switch, startup agreement, split of %d prompt lengths\n", lengths);
+}
+
+// Every pair of a prompt, over every kind of link. The workers must get what the v0.16.0 command gives them.
+void test_run_whole_prompts() {
+    constexpr size_t kOldPair = 1179676u; // rows of one pair in the long form, without lookahead
+    struct Path { int world; Cluster::Net net; bool burst; const char* name; };
+    const std::vector<Path> paths = {{4, Cluster::Net::Sparknet, false, "ring of four"},
+                                     {4, Cluster::Net::Sparknet, true, "ring of four, bursts"},
+                                     {3, Cluster::Net::Sparknet, false, "ring of three"},
+                                     {4, Cluster::Net::DualRail, false, "switch"}};
+    std::vector<std::thread> runs;
+    std::mutex print;
+    for (const Path& path : paths) {
+        runs.emplace_back([&path, &print] {
+            for (int len : {24577, 32768, 65536, 98304 + 8192, 131072, 170030, 262144, 600001, 1048576}) {
+                const Prompt prompt = make_prompt(len, uint32_t(len));
+                Script s;
+                for (const Fwd& f : pairs_of(prompt, 9u, 3, len != 65536)) s.add(f);
+                for (size_t i = 0; i < s.fwds.size(); ++i) s.steps.push_back(Step{true, 0u, i, false, true});
+                const size_t n = s.steps.size(), peers = size_t(path.world - 1);
+                Cluster c(path.world, path.net, path.burst, /*multi_pair=*/true);
+                c.rings[1]->delay = std::chrono::microseconds(200);
+                run_script(c, s, 3u, false);
+                const size_t tcp = c.tcp_bytes() / peers;
+                for (auto& w : c.workers) CHECK(w->pair_run_rx_.held() <= size_t(run::kMaxTokensPerCmd) + 49152u);
+                if (path.burst || path.net == Cluster::Net::DualRail) {
+                    CHECK(tcp == 0u);
+                } else {
+                    // One TCP command per 1 MiB of token ids, all others in one control slot each.
+                    const size_t want_cmds = (size_t(run::run_end(0, len)) + size_t(run::kMaxTokensPerCmd) - 1u) / size_t(run::kMaxTokensPerCmd);
+                    const size_t tcp_cmds = n - c.rings[0]->posted();
+                    CHECK(tcp_cmds >= 1u && tcp_cmds <= want_cmds);
+                    CHECK(tcp <= size_t(len) * 4u + tcp_cmds * 200u);
+                    CHECK(tcp / tcp_cmds <= kOldPair);
+                }
+                if (len == 131072 || len == 1048576) {
+                    const std::lock_guard<std::mutex> lock(print);
+                    std::printf("  %-22s %7d tokens, %2zu pairs: %8zu TCP bytes per worker (was %zu), %u control slots\n", path.name,
+                                len, n, tcp, n * kOldPair + (n - 1u) * 65560u, c.rings[0]->posted());
+                }
+            }
+        });
+    }
+    for (auto& t : runs) t.join();
+    std::printf("[PASS] pair runs: same worker state as v0.16.0 for prompts up to 1M tokens\n");
+}
+
+// Prompts that take turns, stop in the middle, skip pairs, or come back in the same slot with other tokens, between
+// ordinary commands of all kinds.
+void test_run_random_schedule() {
+    std::vector<Prompt> prompts;
+    for (int i = 0; i < 4; ++i) prompts.push_back(make_prompt(90000 + 61111 * i, uint32_t(50 + i)));
+    { // same length and first pair as prompt 1, other tokens after it
+        auto twin = std::make_shared<std::vector<int32_t>>(*prompts[1]);
+        for (size_t i = 32768; i < twin->size(); ++i) (*twin)[i] ^= 1;
+        prompts.push_back(twin);
+    }
+    std::vector<std::thread> runs;
+    std::atomic<int> continued{0}, started{0};
+    for (uint32_t seed = 1u; seed <= 6u; ++seed) {
+        runs.emplace_back([&prompts, &continued, &started, seed] {
+            std::mt19937 rng(seed * 1237u);
+            Script s;
+            struct Req { Prompt prompt; uint64_t key; int32_t slot, pos; bool sp; };
+            uint64_t key = 0u;
+            const auto fresh = [&] {
+                return Req{prompts[rng() % prompts.size()], ++key, int32_t(rng() % 2u), 0, rng() % 4u != 0u};
+            };
+            std::array<Req, 2> reqs{fresh(), fresh()};
+            uint32_t serial = 0u;
+            for (int i = 0; i < 90; ++i) {
+                const uint32_t what = rng() % 100u;
+                Req& r = reqs[rng() % 8u == 0u ? 1u : 0u];
+                if (what < 60u) {
+                    Fwd f;
+                    if (!pair_at(r.prompt, r.key, r.slot, r.pos, f, r.sp, rng() % 8u != 0u)) {
+                        r = fresh();
+                        continue;
+                    }
+                    if (rng() % 10u == 0u) f.trunc = {{3, 100, -1, 2, 90}};
+                    r.pos += f.rows();
+                    s.add(f);
+                    s.steps.push_back(Step{true, 0u, s.fwds.size() - 1u, rng() % 20u == 0u, rng() % 8u != 0u});
+                } else if (what < 70u && r.pos + 16384 < int(r.prompt->size())) { // a chunk that ran alone
+                    Fwd f = prefill(16384, true, 1000u + uint32_t(i));
+                    s.add(f);
+                    s.steps.push_back(Step{true, 0u, s.fwds.size() - 1u, false, true});
+                    r.pos += 16384;
+                } else if (what < 72u) {
+                    r.slot ^= 1; // parked and resumed in another slot
+                } else if (what < 75u) {
+                    r = fresh(); // cancelled
+                } else {
+                    s.steps.push_back(Step{false, ++serial, 0u, rng() % 10u == 0u, rng() % 4u == 0u});
+                }
+            }
+            for (const bool burst : {false, true}) {
+                Cluster c(int(3u + seed % 2u), seed % 3u == 0u ? Cluster::Net::DualRail : Cluster::Net::Sparknet, burst, true);
+                run_script(c, s, seed, true);
+            }
+            // The plan itself: how often did a pair continue a run?
+            run::Sender tx;
+            uint32_t gen = 0u;
+            for (const Fwd& f : s.fwds) {
+                if (!f.prompt) continue;
+                const run::Source src{f.key, f.prompt->data(), int32_t(f.prompt->size())};
+                const auto p = tx.plan(src, f.slots[0], f.positions[0], f.rows(), int(f.la_tokens.size()), {});
+                ++(p.generation == gen ? continued : started);
+                gen = p.generation;
+                tx.commit(src, f.slots[0], f.positions.back() + 1, p);
+            }
+        });
+    }
+    for (auto& t : runs) t.join();
+    CHECK(continued.load() > 50 && started.load() > 20);
+    std::printf("[PASS] random schedules: %d pairs continued a run, %d started one\n", continued.load(), started.load());
+}
+
+// When a pair continues the run of the one before, and how many token ids a command takes along on each path.
+void test_run_plan() {
+    const Prompt prompt = make_prompt(400000, 8u);
+    const run::Source src{7u, prompt->data(), 400000};
+    run::Sender tx;
+    const auto first = tx.plan(src, 3, 0, 32768, 16384, {});
+    CHECK(first.generation == 1u && first.tok_from == 0 && first.tok_count == run::kMaxTokensPerCmd);
+    tx.commit(src, 3, 32768, first);
+    const auto next = tx.plan(src, 3, 32768, 32768, 16384, {});
+    CHECK(next.generation == 1u && next.tok_from == first.tok_count && next.tok_count == 0);
+    const auto starts_over = [&](const run::Source& s, int32_t slot, int32_t pos0) {
+        const auto p = tx.plan(s, slot, pos0, 32768, 16384, {});
+        return p.generation == 2u && p.tok_from == pos0 && p.tok_count >= 49152;
+    };
+    CHECK(starts_over({8u, src.prompt, src.prompt_len}, 3, 32768)); // another admission
+    CHECK(starts_over({7u, src.prompt, 399999}, 3, 32768));
+    CHECK(starts_over(src, 2, 32768));                              // the request moved to another slot
+    CHECK(starts_over(src, 3, 16384) && starts_over(src, 3, 262145)); // back, or beyond what the workers have
+    CHECK(tx.plan(src, 3, 49152, 32768, 16384, {}).generation == 1u); // a chunk ran alone in between
+
+    // A path is taken if the ids that this pair needs fit, and then it is filled up.
+    const auto count = [&](size_t slot, size_t burst) { return run::Sender{}.plan(src, 3, 0, 32768, 16384, {100u, slot, burst}).tok_count; };
+    const size_t need = 100u + 4u * 49152u;
+    CHECK(count(need, 0u) == 49152 && count(need + 3u, 0u) == 49152 && count(need + 4u, 0u) == 49153);
+    CHECK(count(4080u, need) == 49152 && count(4080u, need + 400u) == 49252 && count(need, need + 400u) == 49152);
+    CHECK(count(4080u, need - 1u) == run::kMaxTokensPerCmd && count(0u, 0u) == run::kMaxTokensPerCmd && count(99u, 100u) == run::kMaxTokensPerCmd);
+
+    // The engine closes a path here exactly when broadcast_ctrl_packet() would not take it. Then a command has the
+    // TCP length, not the length of the closed path.
+    const std::vector<Fwd> ps = pairs_of(prompt, 1u, 3);
+    const auto tokens_sent = [&](Cluster::Net net, bool burst, auto prepare) {
+        Cluster c(2, net, burst, true);
+        prepare(c.head);
+        std::thread drain([&] { CHECK(poll_worker(*c.workers[0], 5000).st == WorkerPollStatus::CmdForward); });
+        CHECK(broadcast(c.head, ps[0]));
+        drain.join();
+        run::RunHead head{};
+        std::memcpy(&head, c.head.tx_cmd_buf_.data() + sizeof(StepCmdHeader), sizeof(head));
+        CHECK((c.tcp_bytes() != 0u) == (head.tok_count == run::kMaxTokensPerCmd));
+        return head.tok_count;
+    };
+    const auto nothing = [](Mesh&) {};
+    const auto grammar_mask = [](Mesh& m) { m.force_tcp_next_ctrl_ = true; };
+    const auto unread_tcp = [](Mesh& m) { m.tcp_barrier_needed_ = true; };
+    CHECK(tokens_sent(Cluster::Net::Sparknet, true, nothing) < 61440 && tokens_sent(Cluster::Net::DualRail, false, nothing) < 82000);
+    CHECK(tokens_sent(Cluster::Net::Sparknet, false, nothing) == run::kMaxTokensPerCmd);
+    CHECK(tokens_sent(Cluster::Net::DualRail, false, grammar_mask) == run::kMaxTokensPerCmd);
+    CHECK(tokens_sent(Cluster::Net::Sparknet, true, grammar_mask) == run::kMaxTokensPerCmd);
+    CHECK(tokens_sent(Cluster::Net::Sparknet, true, unread_tcp) == run::kMaxTokensPerCmd);
+    std::printf("[PASS] which pairs continue a run, and how many token ids a command takes along\n");
+}
+
+// What does not come from the prompt, or is no pair, keeps the bytes it had.
+void test_run_falls_back() {
+    const Prompt prompt = make_prompt(131072, 5u);
+    Fwd good;
+    CHECK(pair_at(prompt, 1u, 3, 32768, good));
+    CHECK(engine_bytes(good, false, nullptr, true).size() < v016_bytes(good).size());
+    CHECK(same_vec(engine_bytes(good, false), v016_bytes(good))); // switch off
+    int n = 0;
+    const auto same_as_before = [&](const Fwd& f) {
+        for (const bool on : {false, true}) CHECK(same_vec(engine_bytes(f, on, nullptr, true), engine_bytes(f, on)));
+        ++n;
+    };
+    Fwd f = good;
+    f.tokens[20000] ^= 1;
+    same_as_before(f);
+    f = good;
+    f.la_tokens.back() ^= 1;
+    same_as_before(f);
+    f = good;
+    f.la.pos0 += 1; // the bytes are compared here, no worker would accept this one
+    same_as_before(f);
+    f = good;
+    f.prompt_total_len += 1u;
+    same_as_before(f);
+    f = good;
+    f.sps[7].seed ^= 1u;
+    same_as_before(f);
+    f = good;
+    f.prompt = nullptr;
+    same_as_before(f);
+    f = prefill(16384, true, 4u); // single chunk
+    f.prompt = prompt;
+    same_as_before(f);
+    std::printf("[PASS] %d commands that are no pair of the prompt keep their form\n", n);
+}
+
+void test_run_broken_commands() {
+    const Prompt prompt = make_prompt(400000, 6u);
+    std::vector<Fwd> ps = pairs_of(prompt, 1u, 3);
+    // The commands as sent over TCP: tokens in the first one, none in the second.
+    Cluster c(2, Cluster::Net::Sparknet, false, true);
+    std::vector<std::vector<uint8_t>> cmd;
+    for (size_t i = 0; i < 2u; ++i) {
+        std::thread drain([&] { CHECK(poll_worker(*c.workers[0], 5000).st == WorkerPollStatus::CmdForward); });
+        CHECK(broadcast(c.head, ps[i]));
+        drain.join();
+        c.head.note_collective_sync();
+        cmd.push_back(c.head.tx_cmd_buf_);
+    }
+    CHECK(cmd[0].size() > 4u * 262144u && cmd[1].size() < 128u);
+    const size_t kHead = sizeof(StepCmdHeader);
+    enum { GEN = 0, SLOT = 4, POS = 8, FROM = 12, COUNT = 16 };
+    const auto edit = [&](std::vector<uint8_t> b, size_t off, int32_t v) {
+        std::memcpy(b.data() + off, &v, 4u);
+        return b;
+    };
+    const auto accepts = [&](const std::vector<std::vector<uint8_t>>& before, const std::vector<uint8_t>& b, bool on = true) {
+        Mesh w(1, 4, true, on);
+        for (const auto& p : before) {
+            Got g;
+            CHECK(parse(w, p, g));
+        }
+        Got g;
+        const bool ok = parse(w, b, g);
+        CHECK(ok || (w.poisoned_ && g.st == WorkerPollStatus::Error));
+        return ok;
+    };
+    CHECK(accepts({}, cmd[0]) && accepts({cmd[0]}, cmd[1]));
+    CHECK(!accepts({}, cmd[0], false));           // this rank has the feature off
+    CHECK(!accepts({}, cmd[1]));                  // the first command never came
+    CHECK(!accepts({cmd[0], cmd[1]}, cmd[1]));    // twice
+    CHECK(!accepts({cmd[0]}, cmd[0]));
+    for (size_t n = kHead; n < cmd[1].size(); ++n) CHECK(!accepts({cmd[0]}, {cmd[1].begin(), cmd[1].begin() + long(n)}));
+    for (size_t n : {kHead, kHead + 19u, kHead + 20u, kHead + 43u, kHead + 44u, cmd[0].size() / 2u, cmd[0].size() - 1u}) {
+        CHECK(!accepts({}, {cmd[0].begin(), cmd[0].begin() + long(n)}));
+    }
+    const int32_t top = std::numeric_limits<int32_t>::max(), low = std::numeric_limits<int32_t>::min();
+    struct Field { size_t off; std::vector<int32_t> first, later; };
+    const std::vector<Field> fields = {
+        {GEN, {0, 2, -1}, {0, 2, -1}},
+        {SLOT, {-1, ds41::kMaxSlots, top, low}, {-1, 2, 4, ds41::kMaxSlots}},
+        {POS, {-1, 1, 32768, top, low}, {-1, 0, 16384, 32767, 262144, 262145, top, low}},
+        {FROM, {-1, 1, 262144, top, low}, {-1, 0, 32768, 262143, 262145, top, low}},
+        {COUNT, {-1, 0, 32767, 262145, top, low}, {-1, 1, 262144, top, low}},
+    };
+    int refused = 0;
+    for (const Field& f : fields) {
+        for (const int32_t v : f.first) { CHECK(!accepts({}, edit(cmd[0], kHead + f.off, v))); ++refused; }
+        for (const int32_t v : f.later) { CHECK(!accepts({cmd[0]}, edit(cmd[1], kHead + f.off, v))); ++refused; }
+    }
+    // Header of the command: rows, flags, prompt length.
+    uint32_t flags = 0u;
+    std::memcpy(&flags, cmd[1].data() + 12, 4u);
+    CHECK((flags & (kFwdFlagPairRun | kFwdFlagPaired32k | kFwdFlagCompactPrefill)) == (kFwdFlagPairRun | kFwdFlagPaired32k));
+    for (const uint32_t v : {flags & ~kFwdFlagPaired32k, flags | kFwdFlagCompactPrefill, flags & ~kFwdFlagPairRun}) {
+        CHECK(!accepts({cmd[0]}, edit(cmd[1], 12u, int32_t(v))));
+    }
+    { // The flag of a pair and its trailer are both gone: nothing but the flag of the run is wrong.
+        std::vector<uint8_t> b = edit(cmd[1], 12u, int32_t(flags & ~kFwdFlagPaired32k));
+        b.resize(b.size() - sizeof(WirePaired32k));
+        CHECK(!accepts({cmd[0]}, b));
+        // The same with as many rows as a single chunk may have, and the lookahead after them.
+        CHECK(!accepts({cmd[0]}, edit(edit(b, 8u, 16384), kHead + sizeof(run::RunHead) + sizeof(WireSampleParams) + 4u, 32768 + 16384)));
+    }
+    for (const int32_t v : {399999, 400001, 65535, 0, -1}) CHECK(!accepts({cmd[0]}, edit(cmd[1], 16u, v)));
+    for (const int32_t v : {32767, 32769, 16384, 0}) CHECK(!accepts({cmd[0]}, edit(cmd[1], 8u, v)));
+    // A lookahead that the run does not cover: the pair before the end of what this rank has.
+    {
+        run::Receiver rx;
+        std::vector<int32_t> out;
+        CHECK(!rx.copy(0, 1, out));
+        Mesh w(1, 4, false, true);
+        Got g;
+        CHECK(parse(w, cmd[0], g));
+        CHECK(w.pair_run_rx_.copy(262144 - 5, 5, out) && out.size() == 5u && out[4] == (*prompt)[262143]);
+        CHECK(!w.pair_run_rx_.copy(262144 - 5, 6, out) && !w.pair_run_rx_.copy(-1, 1, out) && !w.pair_run_rx_.copy(0, 0, out));
+    }
+    std::printf("[PASS] %d wrong fields, cut, repeated and missing commands poison the worker\n", refused);
+}
+
+void test_pair_clock() {
+    using C = run::PairClock;
+    const C::Clock::time_point t0{};
+    const auto at = [&](int ms) { return t0 + std::chrono::milliseconds(ms); };
+    const auto near = [](double a, double b) { return a > b - 1e-6 && a < b + 1e-6; };
+    C clock;
+    clock.enter(at(100));
+    clock.launch(at(104));
+    auto t = clock.done(at(2100), 3, 0, 32768);
+    CHECK(t.between_ms < 0.0 && near(t.prepare_ms, 4.0) && near(t.run_ms, 1996.0)); // nothing before it
+    clock.enter(at(2160));
+    clock.launch(at(2163));
+    t = clock.done(at(4163), 3, 32768, 32768);
+    CHECK(near(t.between_ms, 60.0) && near(t.prepare_ms, 3.0) && near(t.run_ms, 2000.0));
+    clock.enter(at(5000));
+    clock.launch(at(5001));
+    CHECK(clock.done(at(7000), 4, 65536, 32768).between_ms < 0.0);     // another slot
+    clock.enter(at(8000));
+    CHECK(clock.done(at(9000), 4, 131072, 32768).between_ms < 0.0);    // not the next pair
+    ::unsetenv("DS41_PREFILL_PAIR_TIMES");
+    CHECK(!run::pair_times_from_env());
+    std::printf("[PASS] pair clock\n");
+}
+
 } // namespace
 
 int main() {
@@ -1322,6 +1739,13 @@ int main() {
     test_channel_fails_during_tcp_forward();
     test_failed_channel_on_worker();
     test_never_agreed_is_tcp();
+    test_run_switch_and_split();
+    test_run_whole_prompts();
+    test_run_random_schedule();
+    test_run_plan();
+    test_run_falls_back();
+    test_run_broken_commands();
+    test_pair_clock();
     std::printf("ALL prefill control tests PASSED\n");
     return 0;
 }

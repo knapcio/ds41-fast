@@ -177,6 +177,13 @@ inline constexpr uint32_t plan_burst(bool enabled, bool rdma_active, bool force_
     return slots_in_use < kBurstMaxSlotsInUse && n <= kBurstMaxSlotsInUse - slots_in_use ? n : 0u;
 }
 
+// The longest command that plan_burst() accepts with the same arguments, 0 if none.
+inline constexpr size_t burst_room(bool enabled, bool rdma_active, bool force_tcp, bool tcp_unread,
+                                   size_t slot_payload, uint32_t slots_in_use) noexcept {
+    if (!enabled || !rdma_active || force_tcp || tcp_unread || slots_in_use >= kBurstMaxSlotsInUse) return 0u;
+    return std::min(kBurstMaxBytes, (kBurstMaxSlotsInUse - slots_in_use) * burst_frame_capacity(slot_payload));
+}
+
 // Cuts `msg` into frames and calls send(data, bytes) for each. `send` has to deliver them with the sequence
 // numbers first_seq, first_seq + 1, ... and must not keep the pointer. False as soon as a frame fails.
 template <typename SendFrame>

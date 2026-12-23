@@ -1817,6 +1817,56 @@ fn default_driver_burst_cap_us() -> u64 {
     parse_driver_burst_cap_us(std::env::var("DS41_DRIVER_BURST_CAP_US").ok().as_deref())
 }
 
+/// How long an idle driver waits for more requests before it starts the first step.
+///
+/// A single request waits `coalesce_us` and nothing else. From the second one on, every arrival keeps the
+/// window open for another `wide_slide`, so that eight requests sent together are not prefilled as 5 + 3.
+/// The wide slide ends `WIDE_CAP_US` after the start, also if DS41_DRIVER_BURST_CAP_US is higher; from there
+/// to the cap an arrival adds `slide`, as before.
+struct BurstWindow {
+    deadline: Instant,
+    cap: Instant,
+    wide_cap: Instant,
+    slide: Duration,
+    wide_slide: Duration,
+    seen: usize,
+}
+
+impl BurstWindow {
+    const WIDE_CAP_US: u64 = 8_000;
+
+    /// `queued`: requests that are waiting when the window opens.
+    fn open(start: Instant, coalesce_us: u64, burst_cap_us: u64, queued: usize) -> Self {
+        // DS41_DRIVER_BURST_CAP_US at or below the coalesce time switches the slides off: cap == deadline.
+        let cap_us = coalesce_us.max(burst_cap_us);
+        let slide_us = coalesce_us.clamp(300, 1_000);
+        let deadline = start + Duration::from_micros(coalesce_us);
+        let mut window = Self {
+            deadline,
+            cap: start + Duration::from_micros(cap_us),
+            wide_cap: start + Duration::from_micros(cap_us.min(Self::WIDE_CAP_US)),
+            slide: Duration::from_micros(slide_us),
+            wide_slide: Duration::from_micros(3 * slide_us),
+            seen: 0,
+        };
+        window.observe(start, queued);
+        window
+    }
+
+    /// Call with the queue length after every wakeup. Only new arrivals move the deadline, and only forward.
+    fn observe(&mut self, now: Instant, queued: usize) {
+        if queued <= self.seen {
+            return;
+        }
+        self.seen = queued;
+        if queued >= 2 {
+            let narrow = (now + self.slide).min(self.cap);
+            let wide = (now + self.wide_slide).min(self.wide_cap);
+            self.deadline = self.deadline.max(narrow).max(wide);
+        }
+    }
+}
+
 /// Returns the byte length (`0..7`) of the longest suffix of `text` that matches a
 /// strict prefix of `"</think>"`. Used during SSE streaming so 99.9% of tokens flush
 /// with 0 holdback while preserving 100% exact tag splitting across chunk boundaries.
@@ -2707,35 +2757,18 @@ fn driver_loop(
                 && !guard.submits.is_empty()
                 && guard.prompt_logprobs.is_empty()
             {
-                let start = Instant::now();
-                let mut deadline = start + Duration::from_micros(coalesce_us);
-                let burst_cap = start + Duration::from_micros(coalesce_us.max(burst_cap_us));
-                let mut seen_submits = guard.submits.len();
-                // Pass 15R: Single-stream C1 (`seen_submits == 1`) exits cleanly at `coalesce_us` (1,000 us).
-                // When a concurrent burst (`seen_submits >= 2`) is already queued or arrives,
-                // slide by `burst_slide_us` (300..1,000 us) up to `burst_cap_us` (default 5,000 us)
-                // so C2/C4/C8/C16 concurrent arrivals never split-prefill!
-                let burst_slide_us = coalesce_us.clamp(300, 1_000);
-                if seen_submits >= 2 && burst_cap_us > coalesce_us {
-                    let extended = start + Duration::from_micros(burst_slide_us);
-                    deadline = deadline.max(extended.min(burst_cap));
-                }
+                let mut window =
+                    BurstWindow::open(Instant::now(), coalesce_us, burst_cap_us, guard.submits.len());
                 loop {
                     let now = Instant::now();
-                    if now >= deadline || guard.shutdown {
+                    if now >= window.deadline || guard.shutdown {
                         break;
                     }
                     let (g, _) = cvar
-                        .wait_timeout(guard, deadline - now)
+                        .wait_timeout(guard, window.deadline - now)
                         .unwrap_or_else(|e| e.into_inner());
                     guard = g;
-                    if guard.submits.len() > seen_submits {
-                        seen_submits = guard.submits.len();
-                        if seen_submits >= 2 && burst_cap_us > coalesce_us {
-                            let extended = Instant::now() + Duration::from_micros(burst_slide_us);
-                            deadline = deadline.max(extended.min(burst_cap));
-                        }
-                    }
+                    window.observe(Instant::now(), guard.submits.len());
                 }
             }
             queue.pending.store(false, Ordering::Release);
@@ -10088,6 +10121,122 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             0,
             "timed-out EngineDriver request must reap active_slots to 0"
         );
+    }
+
+    /// Cohorts that the driver would prefill, for requests that reach its queue at `arrivals_us`. `wait` maps the
+    /// first arrival and the later ones to the end of the window.
+    fn cohorts(arrivals_us: &[u64], wait: impl Fn(&[u64]) -> u64) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut rest = arrivals_us;
+        while !rest.is_empty() {
+            let end = wait(rest);
+            let n = rest.iter().take_while(|&&t| t <= end).count();
+            out.push(n);
+            rest = &rest[n..];
+        }
+        out
+    }
+
+    /// End of the window in us on the clock of `arrivals_us`, as the driver loop computes it.
+    fn window_end_us(arrivals_us: &[u64], coalesce_us: u64, cap_us: u64) -> u64 {
+        let base = Instant::now();
+        let at = |us: u64| base + Duration::from_micros(us);
+        let mut window = BurstWindow::open(at(arrivals_us[0]), coalesce_us, cap_us, 1);
+        for (i, &t) in arrivals_us.iter().enumerate().skip(1) {
+            if at(t) >= window.deadline {
+                break;
+            }
+            window.observe(at(t), i + 1);
+        }
+        (window.deadline - base).as_micros() as u64
+    }
+
+    #[test]
+    fn burst_window_adds_nothing_for_a_single_request() {
+        let start = Instant::now();
+        for coalesce_us in [1, 75, 300, 1_000, 5_000, 20_000] {
+            for cap_us in [0, 1_000, 5_000, 12_000] {
+                let mut w = BurstWindow::open(start, coalesce_us, cap_us, 1);
+                let alone = start + Duration::from_micros(coalesce_us);
+                assert_eq!(w.deadline, alone);
+                // Wakeups without a new request (a cancel, a spurious one) do not extend it either.
+                w.observe(start + Duration::from_micros(coalesce_us / 2), 1);
+                assert_eq!(w.deadline, alone);
+            }
+        }
+    }
+
+    #[test]
+    fn burst_window_keeps_eight_requests_together() {
+        let new = |a: &[u64]| window_end_us(a, 1_000, 5_000);
+        // The window before: every arrival added at most 1 ms.
+        let old = |a: &[u64]| {
+            let mut end = a[0] + 1_000;
+            for &t in &a[1..] {
+                if t >= end {
+                    break;
+                }
+                end = end.max((t + 1_000).min(a[0] + 5_000));
+            }
+            end
+        };
+        // Five requests at once, three that come 1.8 ms later: the 5 + 3 split of the TP3 C8 round.
+        let split = [0, 100, 250, 400, 600, 2_400, 2_500, 2_700];
+        assert_eq!(cohorts(&split, old), [5, 3]);
+        assert_eq!(cohorts(&split, new), [8]);
+        // Already together before, and still together.
+        assert_eq!(cohorts(&[0, 50, 100, 150, 200, 250, 300, 350], new), [8]);
+        // The second request still has to come within the coalesce time of the first.
+        assert_eq!(cohorts(&[0, 1_500], new), [1, 1]);
+        // Two queued at the start: 3 ms from there.
+        let start = Instant::now();
+        assert_eq!(BurstWindow::open(start, 1_000, 5_000, 2).deadline, start + Duration::from_millis(3));
+        assert_eq!(BurstWindow::open(start, 1_000, 5_000, 8).deadline, start + Duration::from_millis(3));
+    }
+
+    #[test]
+    fn burst_window_is_capped() {
+        let trickle: Vec<u64> = (0..64).map(|i| i * 900).collect(); // never a gap of 1 ms
+        assert_eq!(window_end_us(&trickle, 1_000, 5_000), 5_000);
+        assert_eq!(window_end_us(&trickle, 1_000, 12_000), 12_000); // the 1 ms slide goes on to the cap
+        let slow: Vec<u64> = (0..64).map(|i| if i == 0 { 0 } else { 500 + (i - 1) * 2_900 }).collect();
+        for cap_us in [8_000, 12_000, 50_000] {
+            assert_eq!(window_end_us(&slow, 1_000, cap_us), 8_000); // the 3 ms slide does not
+        }
+        // A cap at or below the coalesce time switches the slides off, whatever is queued.
+        let start = Instant::now();
+        for cap_us in [0, 400, 1_000] {
+            assert_eq!(BurstWindow::open(start, 1_000, cap_us, 8).deadline, start + Duration::from_millis(1));
+        }
+        // Short coalesce times keep proportionate slides, long ones are never cut.
+        assert_eq!(BurstWindow::open(start, 120, 5_000, 2).deadline, start + Duration::from_micros(900));
+        assert_eq!(BurstWindow::open(start, 20_000, 5_000, 2).deadline, start + Duration::from_millis(20));
+    }
+
+    #[test]
+    fn burst_window_never_closes_earlier_than_before() {
+        let start = Instant::now();
+        let at = |us: u64| start + Duration::from_micros(us);
+        for coalesce_us in [75u64, 1_000, 5_000] {
+            for cap_us in [0u64, 5_000, 12_000] {
+                for gap_us in [10u64, 400, 950, 1_700, 2_900] {
+                    let mut w = BurstWindow::open(start, coalesce_us, cap_us, 1);
+                    let cap = coalesce_us.max(cap_us);
+                    let mut old = coalesce_us;
+                    for n in 2..20u64 {
+                        let t = (n - 1) * gap_us;
+                        if at(t) >= w.deadline {
+                            break;
+                        }
+                        w.observe(at(t), n as usize);
+                        if t < old {
+                            old = old.max((t + coalesce_us.clamp(300, 1_000)).min(cap));
+                        }
+                        assert!(w.deadline >= at(old) && w.deadline <= at(cap));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

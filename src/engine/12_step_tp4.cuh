@@ -1117,6 +1117,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     finished_ids.reserve(finished_ids.size() + 1u);
                 }
                 const WirePaired32k wire_p32k{M1, M2};
+                const ds41::prefill_run::Source run_prompt{r.admit_serial, r.prompt.data(), static_cast<int32_t>(r.prompt.size())};
                 {
                     auto tb = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     if (!engine->cluster.broadcast_forward(
@@ -1127,7 +1128,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             la_tok_ptr,
                             0u,
                             nullptr,
-                            &wire_p32k)) {
+                            &wire_p32k,
+                            &run_prompt)) {
                         return DS41_ERR_INTERNAL;
                     }
                     if (pf_prof) pf_prof->ctrl_bcast_ms += StepProfileStats::ms_since(tb);

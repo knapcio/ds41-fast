@@ -90,6 +90,7 @@
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_startup_agree.hpp"
 #include "ds41_prefill_ctrl.hpp"
+#include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_vmm_loader.hpp"

@@ -124,6 +124,9 @@ constexpr uint32_t kFwdFlagPaired32k             = 1u << 23;
 // DS41_ROCE_PREFILL_CTRL: the rows are in the compact form of ds41_prefill_ctrl.hpp. Only on the wire: the
 // parser expands the rows and clears the bit.
 constexpr uint32_t kFwdFlagCompactPrefill        = 1u << 25;
+// DS41_PREFILL_MULTI_PAIR_CMD: the token ids of this pair and of its lookahead come from the run that
+// ds41_prefill_pair_run.hpp describes. Only on the wire, like the bit above, and only with kFwdFlagPaired32k.
+constexpr uint32_t kFwdFlagPairRun               = 1u << 26;
 // DS41_PREFIX_MICRO_CONT: run this forward (<= 1024 prompt rows of one slot) with the prefill kernels
 // of a cold chunk of > 1024 rows (Ds41Tp4Runtime::set_next_force_prefill_class). No trailer.
 constexpr uint32_t kFwdFlagForcePrefillClass     = ds41::prefix_resume::kForwardFlagForcePrefillClass;
@@ -136,9 +139,10 @@ static_assert(kFwdFlagForcePrefillClass == (1u << 24) &&
               (kFwdFlagForcePrefillClass & (kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
                                             kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
                                             ds41::c1_pipe::kCommandMask | 31u)) == 0u);
-static_assert((kFwdFlagCompactPrefill & (kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
-                                         kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
-                                         ds41::c1_pipe::kCommandMask | 31u)) == 0u);
+static_assert(((kFwdFlagCompactPrefill | kFwdFlagPairRun) &
+               (kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
+                kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate | ds41::c1_pipe::kCommandMask | 31u)) == 0u &&
+              kFwdFlagCompactPrefill != kFwdFlagPairRun);
 static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagVisionClass & (kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagPrefillSlice & kFwdFlagPaired32k) == 0u);

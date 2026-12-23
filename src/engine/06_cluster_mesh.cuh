@@ -84,6 +84,10 @@ public:
         ctrl_rx_buf_.reset();
         roce_prefill_ctrl_ = ds41::prefill_ctrl::enabled_from_env();
         roce_prefill_burst_logged_ = false;
+        multi_pair_cmd_ = ds41::prefill_run::enabled_from_env();
+        multi_pair_logged_ = false;
+        pair_run_tx_.reset();
+        pair_run_rx_.reset();
         profile_skew_ = false;
         if (const char* ep = std::getenv("DS41_PROFILE_SKEW")) {
             profile_skew_ = (std::atoi(ep) != 0);
@@ -829,6 +833,8 @@ public:
     }
     // DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows, and RDMA bursts for a CMD_FORWARD longer than one slot.
     bool roce_prefill_ctrl_enabled() const noexcept { return roce_prefill_ctrl_; }
+    // DS41_PREFILL_MULTI_PAIR_CMD: the token ids of a long prompt reach the workers once, not with every 32K pair.
+    bool multi_pair_cmd_enabled() const noexcept { return multi_pair_cmd_; }
     void log_ctrl_send_failure(const void* data, size_t len, int peer, const char* path) const noexcept {
         StepCmdHeader hdr{};
         if (data && len >= sizeof(hdr)) std::memcpy(&hdr, data, sizeof(hdr));
@@ -2433,7 +2439,8 @@ public:
         const int32_t* inline_lookahead_tokens = nullptr,
         uint32_t vision_chunk_seq = 0u,
         const WirePrefillSlice* prefill_slice = nullptr,
-        const WirePaired32k* paired_32k = nullptr
+        const WirePaired32k* paired_32k = nullptr,
+        const ds41::prefill_run::Source* prompt = nullptr
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (M <= 0 || !slot_ids || !token_ids || !positions) return false;
@@ -2448,8 +2455,14 @@ public:
                              inline_lookahead_tokens != nullptr);
         const bool has_inline_trunc = pending_trunc_.has_pending();
         const bool has_vis_seq = (vision_chunk_seq != 0u);
-        const bool compact = roce_prefill_ctrl_ &&
+        const bool uniform = (roce_prefill_ctrl_ || multi_pair_cmd_) &&
             ds41::prefill_ctrl::rows_uniform<WireSampleParams>(slot_ids, positions, sample_params, M);
+        const bool pair_run = multi_pair_cmd_ && uniform && paired_32k != nullptr && prompt != nullptr &&
+            static_cast<int64_t>(prompt->prompt_len) == static_cast<int64_t>(prompt_total_len) &&
+            ds41::prefill_run::matches_prompt(
+                *prompt, positions[0], token_ids, M, has_la ? inline_lookahead_hdr->pos0 : 0,
+                inline_lookahead_tokens, has_la ? inline_lookahead_hdr->next_m : 0);
+        const bool compact = roce_prefill_ctrl_ && uniform && !pair_run;
         const uint32_t hdr_flags = (has_sp ? 1u : 0u) |
                                    (extra_flags & ~1u) |
                                    (has_snap ? kFwdFlagInlineSnapshotSpec : 0u) |
@@ -2459,26 +2472,43 @@ public:
                                    (has_vis_seq ? kFwdFlagHasVisionChunk : 0u) |
                                    (prefill_slice ? kFwdFlagPrefillSlice : 0u) |
                                    (paired_32k ? kFwdFlagPaired32k : 0u) |
-                                   (compact ? kFwdFlagCompactPrefill : 0u);
+                                   (compact ? kFwdFlagCompactPrefill : 0u) |
+                                   (pair_run ? kFwdFlagPairRun : 0u);
         StepCmdHeader hdr{kCtrlMagic, CMD_FORWARD, static_cast<uint32_t>(M),
                           hdr_flags, prompt_total_len};
         const size_t meta_bytes = static_cast<size_t>(M) * sizeof(int32_t);
         const size_t sp_bytes = has_sp ? static_cast<size_t>(M) * sizeof(WireSampleParams) : 0u;
-        const size_t row_bytes = compact
+        size_t row_bytes = compact
             ? ds41::prefill_ctrl::compact_rows_bytes<WireSampleParams>(M, has_sp)
             : 3u * meta_bytes + sp_bytes;
+        if (pair_run) row_bytes = sizeof(ds41::prefill_run::RunHead) + (has_sp ? sizeof(WireSampleParams) : 0u); // + token ids
         const size_t snap_bytes = has_snap
             ? (sizeof(uint32_t) + 2u * static_cast<size_t>(B_snap) * sizeof(int32_t))
             : 0u;
         const size_t fork_bytes = has_fork ? sizeof(WireForkCmd) : 0u;
         const size_t la_bytes = has_la
-            ? (sizeof(WireEngramLookaheadHdr) + static_cast<size_t>(inline_lookahead_hdr->next_m) * sizeof(int32_t))
+            ? (sizeof(WireEngramLookaheadHdr) +
+               (pair_run ? 0u : static_cast<size_t>(inline_lookahead_hdr->next_m) * sizeof(int32_t)))
             : 0u;
         const size_t trunc_bytes = has_inline_trunc ? pending_trunc_.inline_payload_bytes() : 0u;
         const size_t vis_seq_bytes = has_vis_seq ? sizeof(uint32_t) : 0u;
-        const size_t total = sizeof(hdr) + row_bytes + snap_bytes + fork_bytes + la_bytes + trunc_bytes + vis_seq_bytes +
-                             (prefill_slice ? sizeof(WirePrefillSlice) : 0u) +
-                             (paired_32k ? sizeof(WirePaired32k) : 0u);
+        size_t total = sizeof(hdr) + row_bytes + snap_bytes + fork_bytes + la_bytes + trunc_bytes + vis_seq_bytes +
+                       (prefill_slice ? sizeof(WirePrefillSlice) : 0u) +
+                       (paired_32k ? sizeof(WirePaired32k) : 0u);
+        // Vision-bearing and grammar-masked forwards MUST travel over the exact same TCP FIFO as
+        // CMD_VISION_CHUNK / CMD_GRAMMAR_MASK so RDMA ctrl can NEVER overtake staged state!
+        const bool force_tcp = has_vis_seq || force_tcp_next_ctrl_;
+        ds41::prefill_run::TxPlan run{};
+        if (pair_run) {
+            const bool rdma = rdma_ctrl_state() == ds41::ctrl::RdmaCtrlState::ActiveHealthy;
+            const ds41::prefill_run::PathLimits limits{
+                total, rdma && !force_tcp ? rdma_ctrl_max_payload() : 0u,
+                ds41::prefill_ctrl::burst_room(roce_prefill_ctrl_, rdma, force_tcp, tcp_barrier_needed_,
+                                               rdma_ctrl_max_payload(), unacked_rdma_ctrl_)};
+            run = pair_run_tx_.plan(*prompt, slot_ids[0], positions[0], M,
+                                    has_la ? inline_lookahead_hdr->next_m : 0, limits);
+            total += static_cast<size_t>(run.tok_count) * sizeof(int32_t);
+        }
 
         tx_cmd_buf_.resize(total);
         uint8_t* p = tx_cmd_buf_.data();
@@ -2487,6 +2517,18 @@ public:
         if (compact) {
             p = ds41::prefill_ctrl::write_compact_rows<WireSampleParams>(
                 p, slot_ids, token_ids, positions, sample_params, M);
+        } else if (pair_run) {
+            const ds41::prefill_run::RunHead head{run.generation, slot_ids[0], positions[0], run.tok_from, run.tok_count};
+            std::memcpy(p, &head, sizeof(head));
+            p += sizeof(head);
+            if (has_sp) {
+                const WireSampleParams wsp = ds41::prefill_ctrl::to_wire<WireSampleParams>(sample_params[0]);
+                std::memcpy(p, &wsp, sizeof(wsp));
+                p += sizeof(wsp);
+            }
+            const size_t run_bytes = static_cast<size_t>(run.tok_count) * sizeof(int32_t);
+            if (run_bytes != 0u) std::memcpy(p, prompt->prompt + run.tok_from, run_bytes);
+            p += run_bytes;
         } else {
             std::memcpy(p, slot_ids, meta_bytes);
             p += meta_bytes;
@@ -2495,7 +2537,7 @@ public:
             std::memcpy(p, positions, meta_bytes);
             p += meta_bytes;
         }
-        if (has_sp && !compact) {
+        if (has_sp && !compact && !pair_run) {
             for (int m = 0; m < M; ++m) {
                 WireSampleParams wsp{
                     sample_params[m].seed,
@@ -2524,8 +2566,8 @@ public:
         if (has_la) {
             std::memcpy(p, inline_lookahead_hdr, sizeof(WireEngramLookaheadHdr));
             p += sizeof(WireEngramLookaheadHdr);
-            const size_t lb = static_cast<size_t>(inline_lookahead_hdr->next_m) * sizeof(int32_t);
-            std::memcpy(p, inline_lookahead_tokens, lb);
+            const size_t lb = la_bytes - sizeof(WireEngramLookaheadHdr);
+            if (lb != 0u) std::memcpy(p, inline_lookahead_tokens, lb);
             p += lb;
         }
         if (has_inline_trunc) {
@@ -2548,17 +2590,26 @@ public:
             p += sizeof(WirePaired32k);
         }
 
-        // Vision-bearing and grammar-masked forwards MUST travel over the exact same TCP FIFO as
-        // CMD_VISION_CHUNK / CMD_GRAMMAR_MASK so RDMA ctrl can NEVER overtake staged state!
-        const bool force_tcp = has_vis_seq || force_tcp_next_ctrl_;
         force_tcp_next_ctrl_ = false;
         if (force_tcp) {
             const auto tx_dl = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-            return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+            if (!broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl)) return false;
+        } else if (!broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false,
+                                          /*deadline=*/nullptr, /*allow_burst=*/true)) {
+            return false;
         }
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false,
-                                     /*deadline=*/nullptr, /*allow_burst=*/true);
+        if (pair_run) {
+            pair_run_tx_.commit(*prompt, slot_ids[0], positions[0] + M, run);
+            if (!multi_pair_logged_) {
+                multi_pair_logged_ = true;
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=0 DS41_PREFILL_MULTI_PAIR_CMD: first 32K pair sent with %d of %d prompt tokens "
+                    "(%zu bytes); later pairs send only what the workers miss\n",
+                    run.tok_count, prompt->prompt_len, tx_cmd_buf_.size());
+            }
+        }
+        return true;
     }
 
     bool broadcast_draft_dspark(
@@ -3910,7 +3961,9 @@ public:
                 return WorkerPollStatus::Error;
             }
             const bool compact = (hdr.flags & kFwdFlagCompactPrefill) != 0u;
-            if (compact && !roce_prefill_ctrl_) {
+            const bool pair_run = (hdr.flags & kFwdFlagPairRun) != 0u;
+            if ((compact && !roce_prefill_ctrl_) ||
+                (pair_run && (!multi_pair_cmd_ || compact || !is_paired_32k))) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -3918,10 +3971,13 @@ public:
             out_tokens.resize(M);
             out_positions.resize(M);
             out_has_sp = (hdr.flags & 1u) != 0;
-            out_fwd_flags = hdr.flags & ~kFwdFlagCompactPrefill; // the rows are expanded right here
+            out_fwd_flags = hdr.flags & ~(kFwdFlagCompactPrefill | kFwdFlagPairRun); // the rows are expanded right here
             out_prompt_total_len = hdr.prompt_total_len;
             out_sample_params.clear();
-            const bool rows_ok = compact
+            const bool rows_ok = pair_run
+                ? pair_run_rx_.read_rows<WireSampleParams>(
+                      reader, M, out_has_sp, hdr.prompt_total_len, out_slots, out_tokens, out_positions, out_sample_params)
+                : compact
                 ? ds41::prefill_ctrl::read_compact_rows<WireSampleParams>(
                       reader, M, out_has_sp, out_slots, out_tokens, out_positions, out_sample_params)
                 : (reader.read_exact(out_slots.data(), M * sizeof(int32_t)) &&
@@ -3931,7 +3987,7 @@ public:
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
-            if (out_has_sp && !compact) {
+            if (out_has_sp && !compact && !pair_run) {
                 worker_wire_sp_.resize(M);
                 if (!reader.read_exact(worker_wire_sp_.data(), M * sizeof(WireSampleParams))) {
                     poisoned_ = true;
@@ -3988,7 +4044,8 @@ public:
                     return WorkerPollStatus::Error;
                 }
                 std::vector<int32_t> tmp_la(static_cast<size_t>(lah.next_m));
-                if (!reader.read_exact(tmp_la.data(), static_cast<size_t>(lah.next_m) * sizeof(int32_t))) {
+                if (pair_run ? !pair_run_rx_.copy(lah.pos0, lah.next_m, tmp_la)
+                             : !reader.read_exact(tmp_la.data(), static_cast<size_t>(lah.next_m) * sizeof(int32_t))) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -10262,6 +10319,10 @@ private:
     bool roce_prefill_burst_logged_ = false;
     std::vector<uint8_t> tx_burst_frame_;    // rank 0: the frame being sent
     ds41::prefill_ctrl::BurstAssembler rx_burst_{}; // workers: the command being received
+    bool multi_pair_cmd_ = false;            // DS41_PREFILL_MULTI_PAIR_CMD, same on all ranks (startup agreement)
+    bool multi_pair_logged_ = false;
+    ds41::prefill_run::Sender pair_run_tx_{};   // rank 0: what the workers have of the prompt
+    ds41::prefill_run::Receiver pair_run_rx_{}; // workers: its token ids
     bool kv_vmm_enabled_ = false;
     uint64_t ctrl_broadcast_epoch_ = 0ULL;
     uint64_t ctrl_synced_epoch_ = 0ULL;

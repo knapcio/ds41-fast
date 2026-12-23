@@ -74,6 +74,7 @@
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_l20_ckpt.hpp"
 #include "ds41_prefill_swa_boundary.hpp"
+#include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
 #include "ds41_rdma.hpp"
@@ -3498,6 +3499,8 @@ private:
     bool           w1w3_pipe_single_        = false; // the same kernel for single chunks: DS41_PREFILL_W1W3_PIPE_SINGLE (default 1)
     int            p32k_shared_inter_max_   = 0;
     ds41::paired_32k::Paired32kDiag paired_32k_diag_{};
+    bool pair_times_ = ds41::prefill_run::pair_times_from_env(); // DS41_PREFILL_PAIR_TIMES
+    ds41::prefill_run::PairClock pair_clock_{};
     uint8_t*       d_p32k_moe_ag_           = nullptr; // [max_m_pad4, 5376] Chunk 1 A2+B2 packed MoE AG
     uint8_t*       d_p32k_shared_act_fp8_   = nullptr; // [max_M, I_shared_max]
     uint8_t*       d_p32k_shared_act_sc_    = nullptr; // [max_M, I_shared_max / 32]

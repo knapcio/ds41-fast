@@ -277,6 +277,7 @@
 1 ds41_prefill_moe_tma.cuh: kMoeTmaW1W3MinMForce = 129
 1 ds41_prefill_moe_tma.cuh: kMoeTmaW2MinM = 129
 2 ds41_prefill_opt.cuh: M < 129
+1 ds41_prefill_pair_run.hpp: kMaxTokensPerCmd = 262144
 1 ds41_prefill_paired_32k.hpp: kFullChunkTokens = 16384
 1 ds41_prefill_paired_32k.hpp: kMaxPairedTokens = 2
 1 ds41_prefill_pingpong.hpp: M < min_tokens
