@@ -374,7 +374,7 @@ int Bench::w1(int reps) {
             const uint8_t *w = W + l * wl, *qb = w + kQa + kKv;
             const Span all = wq_b_raw_span(qb, 8192, 1280, 0, 8192, SIZE_MAX);
             W1Plan plan{{w, kQa}, {w + kQa, kKv}, {}};
-            if (a == 1 || a == 2) plan = w1_tail_plan(plan.s0, plan.s1, span_tail(all, 1280, a == 1 ? size_t(4) << 20 : kW1TailBytes), {});
+            if (a == 1 || a == 2) plan = w1_tail_plan(plan.s0, plan.s1, span_tail(all, 1280, a == 1 ? size_t(4) << 20 : kW1TailBytes), {}, 4);
             if (a == 3) plan.s2 = early_work::pf_span(qb, 2048, 6144, 1280, 4u << 20);
             bg(size_t(24) << 20);
             moe_wait(M, l, c.wait, plan);
@@ -416,7 +416,7 @@ int Bench::w1(int reps) {
         edge[1].push_back(compare(M, kEdges, 1, pair, reps, [&](int a, int i) {
             const uint8_t* w = W + i * wl;
             const Span qa{w, kQa}, kvs{w + kQa, kKv};
-            edge_front(a, i, {qa, kvs, {}}, w1_tail_plan(qa, kvs, {}, span_head({eng, eng_bytes}, kEngCols, kSpanCapBytes)));
+            edge_front(a, i, {qa, kvs, {}}, w1_tail_plan(qa, kvs, {}, span_head({eng, eng_bytes}, kEngCols, kSpanCapBytes), 4));
             gap_prefetch_k<<<1, early_work::kPfThreads, 0, S>>>(early_work::pf_span(eng, 0, kEngRows, kEngCols, early_work::kL1GapBytes), (unsigned long long)(c.gap * 1000));
             decode_fused::rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, 2, 0><<<kEngRows / 32, 128, 0, S>>>(
                 eng_a, eng_as, eng, Wsc, eng_out, M, kEngRows, kEngCols, 0, 0, kEngCols, kEngCols, 0, kEngRows, 0, 0);

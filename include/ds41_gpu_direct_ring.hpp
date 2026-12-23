@@ -363,6 +363,13 @@ inline constexpr uint32_t kRingLocalPdlConsumer = 1u << 31;
 //
 // Capture-time policy only. Operation, flags and sequence still come from
 // the normal TP4 selector. No changes to the mapped descriptor.
+
+// Which AllReduce of a step asks for an op. Attention and MoE are the two of a decode layer of the target model.
+// Everything else, the draft model included, is Other. The producer that writes the send slot, the kernel that
+// waits for the result and the fallback AllReduce must pass the same site: the site can change the op, and two
+// ranks with different ops wait for different transfers.
+enum class RingArSite : uint32_t { Other = 0u, Attention = 1u, Moe = 2u };
+
 inline bool ring_p41a_enabled(const char* value) noexcept {
     return value && std::strcmp(value, "1") == 0;
 }
@@ -380,13 +387,13 @@ DS41_RING_HD inline constexpr bool ring_p41a_ar(GpuDirectRingOp op) noexcept {
 // publication on a miss, so the caller can still use the standard hook.
 template<class Hooks>
 inline GpuDirectRingOp ring_p41a_stage_op(const Hooks& hooks, bool binv, int rows, int hidden,
-                                          uint32_t& flags) {
+                                          RingArSite site, uint32_t& flags) {
     uint32_t op = 0;
     const size_t n = static_cast<size_t>(rows) * kRingWormholeHiddenSize;
     if (!binv || hidden != int(kRingWormholeHiddenSize) || !ring_p41a_shape(n) ||
         !hooks.decode_direct_mr_enabled || !hooks.direct_mr_ring_ctrl_dev ||
         !hooks.direct_mr_ring_dev_state || !hooks.direct_mr_finish_fused_mhc_epilogue ||
-        !hooks.direct_mr_select_op || !hooks.direct_mr_select_op(n, true, op, flags) ||
+        !hooks.direct_mr_select_op || !hooks.direct_mr_select_op(n, true, site, op, flags) ||
         !ring_p41a_ar(static_cast<GpuDirectRingOp>(op))) return GpuDirectRingOp::NONE;
     return static_cast<GpuDirectRingOp>(op);
 }
@@ -410,7 +417,7 @@ inline constexpr uint32_t kRingStatusTimeout         = 5u;
 //   marking ClusterMesh connected so all ranks execute the EXACT same
 //   collective schedule even if one rank fails proxy init or differs in env!
 // ============================================================================
-inline constexpr uint32_t kClusterCapsMagic = 0x43415036u; // "CAP6"
+inline constexpr uint32_t kClusterCapsMagic = 0x43415037u; // "CAP7"
 
 enum ClusterCapFlags : uint32_t {
     kClusterCapNone          = 0u,
@@ -456,7 +463,8 @@ struct ClusterCollectiveCaps {
     uint32_t magic                  = kClusterCapsMagic;
     uint32_t flags                  = kClusterCapNone;
     uint64_t ring_max_elems         = 0u;
-    uint64_t decode_rsag_min_bytes  = 0u;
+    uint32_t decode_rsag_min_bytes  = 0u;
+    uint32_t decode_rsag_min_bytes_attn = 0u;
     uint64_t rabenseifner_min_elems = 0u;
 
     bool operator==(const ClusterCollectiveCaps& o) const noexcept {
@@ -464,11 +472,14 @@ struct ClusterCollectiveCaps {
                flags == o.flags &&
                ring_max_elems == o.ring_max_elems &&
                decode_rsag_min_bytes == o.decode_rsag_min_bytes &&
+               decode_rsag_min_bytes_attn == o.decode_rsag_min_bytes_attn &&
                rabenseifner_min_elems == o.rabenseifner_min_elems;
     }
     bool operator!=(const ClusterCollectiveCaps& o) const noexcept { return !(*this == o); }
 };
 
+// The size never changes: the exchange has no deadline, so a rank of an older build must be able to read the
+// whole record and refuse its magic.
 static_assert(sizeof(ClusterCollectiveCaps) == 32, "ClusterCollectiveCaps must be 32 bytes");
 static_assert(std::is_trivially_copyable<ClusterCollectiveCaps>::value,
               "ClusterCollectiveCaps must be trivially copyable");
@@ -480,7 +491,7 @@ static_assert(std::is_trivially_copyable<ClusterCollectiveCaps>::value,
 //   - `sp_w2_overlap` is cleared whenever `sp_prefill` is clear.
 //   - `ring_max_elems` agrees by min across ranks (0 + clears `ring_direct` if any rank disabled it
 //     or reported 0).
-//   - `decode_rsag_min_bytes` and `rabenseifner_min_elems` agree by max across ranks.
+//   - `decode_rsag_min_bytes`, `decode_rsag_min_bytes_attn` and `rabenseifner_min_elems` agree by max across ranks.
 inline bool agree_cluster_collective_caps(
     const ClusterCollectiveCaps* per_rank,
     int world_size,
@@ -500,6 +511,7 @@ inline bool agree_cluster_collective_caps(
     out.flags                  = per_rank[0].flags;
     out.ring_max_elems         = per_rank[0].ring_max_elems;
     out.decode_rsag_min_bytes  = per_rank[0].decode_rsag_min_bytes;
+    out.decode_rsag_min_bytes_attn = per_rank[0].decode_rsag_min_bytes_attn;
     out.rabenseifner_min_elems = per_rank[0].rabenseifner_min_elems;
 
     bool mismatch = false;
@@ -510,6 +522,9 @@ inline bool agree_cluster_collective_caps(
         if (cur.ring_max_elems < out.ring_max_elems) out.ring_max_elems = cur.ring_max_elems;
         if (cur.decode_rsag_min_bytes > out.decode_rsag_min_bytes) {
             out.decode_rsag_min_bytes = cur.decode_rsag_min_bytes;
+        }
+        if (cur.decode_rsag_min_bytes_attn > out.decode_rsag_min_bytes_attn) {
+            out.decode_rsag_min_bytes_attn = cur.decode_rsag_min_bytes_attn;
         }
         if (cur.rabenseifner_min_elems > out.rabenseifner_min_elems) {
             out.rabenseifner_min_elems = cur.rabenseifner_min_elems;
@@ -567,6 +582,43 @@ inline constexpr uint64_t kRing3WireRev = 1ULL;
 // quarters round down to 4 elements, thirds to 64.
 DS41_RING_HD inline constexpr size_t ring_rsag_floor(int world) noexcept {
     return world == 3 ? 192u : 16u;
+}
+
+// Smallest AllReduce in bytes that takes the two rounds of RS_F32_AG_BF16_2ROUND, per site.
+struct DecodeRsagMinBytes {
+    uint32_t shared = 65536u;
+    uint32_t attn   = 65536u;
+
+    constexpr uint32_t at(RingArSite site) const noexcept { return site == RingArSite::Attention ? attn : shared; }
+    constexpr size_t min_elems(RingArSite site) const noexcept {
+        return (static_cast<size_t>(at(site)) + sizeof(float) - 1u) / sizeof(float);
+    }
+};
+
+// shared: DS41_DECODE_RSAG_MIN_BYTES, or its old name DS41_AR_DECODE_RSAG_MIN_BYTES if that is unset or empty.
+// Four ranks start at 64 KiB, which puts 6 rows (122880 B) on two rounds. Three ranks have direct cables and a third
+// is larger than a quarter, so the second round pays off later: 524288 B keeps 25 rows on one hop.
+// attn: DS41_DECODE_RSAG_MIN_BYTES_ATTN. Three ranks start at 327680 B (16 rows): the prefetch in the attention wait is
+// small, so the shorter wire time is a gain there, while the MoE wait needs the time for its prefetch. Without
+// the variable four ranks use the shared value, also when it is overridden.
+// Values below 64 are ignored, values above 4 GiB - 1 count as 4 GiB - 1.
+inline DecodeRsagMinBytes decode_rsag_min_bytes(int world, const char* shared_env, const char* shared_env_old,
+                                                const char* attn_env) noexcept {
+    const auto parse = [](const char* text, uint32_t fallback) noexcept {
+        const long long v = (text && text[0] != '\0') ? std::atoll(text) : 0LL;
+        if (v < 64LL) return fallback;
+        return v > static_cast<long long>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(v);
+    };
+    DecodeRsagMinBytes t;
+    t.shared = parse((shared_env && shared_env[0] != '\0') ? shared_env : shared_env_old, world == 3 ? 524288u : 65536u);
+    t.attn   = parse(attn_env, world == 3 ? 327680u : t.shared);
+    return t;
+}
+
+// DS41_RING_WAIT_L2PF_AFTER_R1=1: with three ranks, the wait of a two-round MoE AllReduce starts its L2 prefetch after
+// the first round. Off by default. Only a hint for the cache, so the ranks do not have to agree.
+inline bool ring_wait_l2pf_after_r1(int world, const char* env) noexcept {
+    return world == 3 && ds41::parse_bool_with_default(env, false);
 }
 
 // Calls f(std::integral_constant<int, W>{}) for the running world size, so launch sites pick the
@@ -2960,15 +3012,15 @@ inline bool ring_p41a_staged_epilogue(
     const Hooks& hooks, bool binv, const float* src, const __nv_bfloat16* h4,
     const float* post, const float* comb, const float* mix, const __nv_bfloat16* norm,
     __nv_bfloat16* out, float* rsqrt, __nv_bfloat16* x, uint8_t* fp8, uint8_t* sc,
-    void* scratch, int rows, int hidden, float eps, cudaStream_t stream, uint32_t seq, bool* ran
+    void* scratch, int rows, int hidden, float eps, RingArSite site, cudaStream_t stream, uint32_t seq, bool* ran
 ) {
     static const bool enabled = ring_p41a_enabled(std::getenv("DS41_P41A_FUSED_TX"));
     uint32_t flags = 0;
-    const auto kind = enabled && src && ran ? ring_p41a_stage_op(hooks, binv, rows, hidden, flags)
+    const auto kind = enabled && src && ran ? ring_p41a_stage_op(hooks, binv, rows, hidden, site, flags)
                                            : GpuDirectRingOp::NONE;
     if (kind == GpuDirectRingOp::NONE) {
         return hooks.allreduce_f32_fused_mhc_epilogue(src, h4, post, comb, mix, norm,
-            out, rsqrt, x, fp8, sc, scratch, rows, hidden, eps, stream, seq, ran);
+            out, rsqrt, x, fp8, sc, scratch, rows, hidden, eps, site, stream, seq, ran);
     }
     // A launch or finish failure after this point must never resubmit TX.
     *ran = true;
@@ -2981,7 +3033,7 @@ inline bool ring_p41a_staged_epilogue(
     if (cudaPeekAtLastError() != cudaSuccess) return false;
     return hooks.direct_mr_finish_fused_mhc_epilogue(h4, post, comb, mix, norm,
         out, rsqrt, x, fp8, sc, scratch, rows, hidden, eps,
-        kind == GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, stream);
+        kind == GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, site, stream);
 }
 
 // Pass 6E/11C Prefill ReduceScatter TX staging kernel:
@@ -3293,6 +3345,19 @@ __device__ __forceinline__ void ds41_ring_wait_l2_prefetch_rows_warps(
     }
 }
 
+// Holds a worker warp until round 1 is done (returns true) or the whole wait is over (false). Warp 0 sets both flags,
+// and it always sets `s_wait_done` in the end, so this cannot wait longer than warp 0 does.
+__device__ __forceinline__ bool ds41_ring_wait_l2_prefetch_hold(const uint32_t* s_r1_done, const uint32_t* s_wait_done) {
+    const uint32_t lane = threadIdx.x & 31u;
+    for (;;) {
+        uint32_t state = 0u;
+        if (lane == 0u) state = ds41_ring_cta_flag_load(s_wait_done) != 0u ? 2u : ds41_ring_cta_flag_load(s_r1_done);
+        state = __shfl_sync(0xFFFFFFFFu, state, 0);
+        if (state != 0u) return state == 1u;
+        __nanosleep(64u);
+    }
+}
+
 // Pass 11C/14A: Warp-0 parallel Direct-MR peer-flag wait!
 // Lanes 0..6 each poll their OWN dedicated 128B cache-line flag via `ld.acquire.sys`
 // simultaneously in ONE NVLink-C2C RTT while lane 7 polls `ctrl->fault` (zero serialized
@@ -3300,7 +3365,8 @@ __device__ __forceinline__ void ds41_ring_wait_l2_prefetch_rows_warps(
 // (1-warp launch), idle lanes 8..31 cooperatively issue paced 48-line L2 prefetch bursts
 // between poll checks, exiting immediately on completion! Must be called by all 32 lanes of warp 0.
 // `W == 3` has two peers: lanes 4 and 5 stay idle and `dual_p2` is ignored.
-template<bool LatchReady = false, int W = 4>
+// `MarkAux` sets the CTA flag `s_aux_ready` as soon as `local_aux_ready_seq` arrives (needs `require_local_aux`).
+template<bool LatchReady = false, int W = 4, bool MarkAux = false>
 __device__ __forceinline__ bool ds41_ring_wait_peer_flags_warp_device(
     GpuDirectRingControl* __restrict__ ctrl,
     GpuDirectRingSlot* __restrict__ slot,
@@ -3314,7 +3380,8 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_warp_device(
     const void* pf_ptr0 = nullptr,
     size_t pf_bytes0 = 0u,
     const void* pf_ptr1 = nullptr,
-    size_t pf_bytes1 = 0u
+    size_t pf_bytes1 = 0u,
+    uint32_t* s_aux_ready = nullptr
 ) {
     const unsigned lane = threadIdx.x & 31u;
     if (W == 3 && lane == 0u) ds41_ring_release_prev_slot<W>(ctrl, slot, target_seq);
@@ -3348,6 +3415,9 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_warp_device(
         int my_fault = 0;
         if (!my_ready) {
             my_ready = ring_seq_reached(ds41_ld_acq_sys_u64(flag_ptr), target_seq);
+            if constexpr (MarkAux) {
+                if (lane == 6u && my_ready) ds41_ring_cta_flag_store(s_aux_ready, 1u);
+            }
         } else if (lane == 7u && (spins & 15u) == 0u) {
             my_fault = ds41_ring_load_fault_device(ctrl) != 0u;
         }
@@ -3664,7 +3734,9 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
 // Pass 9B/11A/11C/14A: Dedicated 1-warp (or multi-warp w/ wait-warp L2 prefetch) wait kernel
 // for 2-round `RS_F32_AG_BF16_2ROUND`! Handles per-peer dual-rail quarter thresholds +
 // `require_local_aux=true` + legacy fallback + optional Kimi-Fast wait-warp L2 prefetch.
-template <int W = 4>
+// `L2pfAfterR1` keeps the prefetch warps idle until the first round is received and reduced. Before that the proxy
+// reads three operands per element from the same DRAM, afterwards only the wire is busy.
+template <int W = 4, bool L2pfAfterR1 = false>
 static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     uint64_t elem_count,
@@ -3683,8 +3755,12 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
         const bool multi_warp_pf = has_pf && (blockDim.x >= 64) &&
             !ring_p41a_compact(ds, seq_lag, elem_count, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND);
         __shared__ uint32_t s_wait_done;
+        __shared__ uint32_t s_r1_done;
         if (multi_warp_pf) {
             if (threadIdx.x == 0) s_wait_done = 0u;
+            if constexpr (L2pfAfterR1) {
+                if (threadIdx.x == 0) s_r1_done = 0u;
+            }
             __syncthreads();
         } else if (threadIdx.x >= 32) {
             return;
@@ -3712,11 +3788,14 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
                     const bool d0 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 0, W)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
                     const bool d1 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 1, W)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
                     const bool d2 = W == 4 && ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 2)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
-                    ok = ds41_ring_wait_peer_flags_warp_device<true, W>(
+                    ok = ds41_ring_wait_peer_flags_warp_device<true, W, L2pfAfterR1>(
                         ctrl, slot, seq, d0, d1, d2, max_spin_iters, 16u, /*require_local_aux=*/true,
                         multi_warp_pf ? nullptr : pf_ptr0, multi_warp_pf ? 0u : pf_bytes0,
-                        multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
+                        multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1, &s_r1_done);
                 } else {
+                    if constexpr (L2pfAfterR1) { // this path does not report the rounds
+                        if (threadIdx.x == 0) ds41_ring_cta_flag_store(&s_r1_done, 1u);
+                    }
                     int done_ok = 0;
                     if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                     ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
@@ -3731,6 +3810,12 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
                 ds41_ring_cta_flag_store(&s_wait_done, 1u);
             }
         } else {
+            if constexpr (L2pfAfterR1) {
+                if (!ds41_ring_wait_l2_prefetch_hold(&s_r1_done, &s_wait_done)) {
+                    __syncthreads();
+                    return;
+                }
+            }
             if (!ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done))
                 ds41_ring_wait_l2_prefetch_rows_warps(pf2, &s_wait_done);
         }

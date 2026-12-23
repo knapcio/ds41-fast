@@ -8,7 +8,7 @@
 //
 //   FP32 AR, BF16 AR, RSAG     every consumer kernel against (r0 + r1) + r2 on the host, bit for bit
 //   BF16 and byte all-gathers  all unpack kernels, also with two chunks in flight
-//   wo_b into the send slot    the Direct-MR sink with 3072, 3072 and 2048 columns, one hop and RSAG
+//   wo_b into the send slot    the Direct-MR sink with 3072, 3072 and 2048 columns, 1 to 64 rows, one hop and RSAG
 //   argmax merges              LM head and DSpark, with negative scores only and a fourth row that would win
 //   block verify               both GPU merge rounds against the CPU reference
 //   fused mHC epilogues        against the four-rank kernels with a fourth operand of -0.0f, which adds nothing
@@ -29,6 +29,7 @@
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_tp_layout.hpp"
+#include "ds41_tp_policy.hpp"
 #include "ds41_wormhole_roce.hpp"
 
 #include <cuda_bf16.h>
@@ -330,6 +331,18 @@ void wait_flags(Ring3& g, int r, size_t bytes, uint64_t lag = 0, uint32_t spins 
 void wait_rsag(Ring3& g, int r, size_t n) {
     ds41_ring_wait_bf16ag_1thread_kernel<W><<<1, 32, 0, g.s[r]>>>(g.ctrl(r), n, kSpins, 0ull, g.ds(r));
 }
+// The same with seven warps that prefetch three spans, from the start or after the first round.
+void wait_rsag_l2pf(Ring3& g, int r, size_t n, const void* data, size_t bytes, bool after_r1, uint32_t spins = kSpins) {
+    const uint8_t* const p = static_cast<const uint8_t*>(data);
+    const size_t third = bytes / 3;
+    ds41::early_work::PfSpan last;
+    last.ptr = p + 2 * third;
+    last.rows = 1;
+    last.stride = last.head = uint32_t(third);
+    if (after_r1) ds41_ring_wait_bf16ag_1thread_kernel<W, true><<<1, 256, 0, g.s[r]>>>(g.ctrl(r), n, spins, 0ull, g.ds(r), p, third, p + third, third, last);
+    else ds41_ring_wait_bf16ag_1thread_kernel<W><<<1, 256, 0, g.s[r]>>>(g.ctrl(r), n, spins, 0ull, g.ds(r), p, third, p + third, third, last);
+    GPU(cudaGetLastError());
+}
 
 // Consumers of one FP32 AllReduce. false: this path does not take `n`.
 bool consume_f32(Ring3& g, int r, int path, float* out, size_t n) {
@@ -345,9 +358,11 @@ bool consume_f32(Ring3& g, int r, int path, float* out, size_t n) {
     GPU(cudaGetLastError());
     return true;
 }
+// Paths: 0 plain wait, 1 wait and unpack in one kernel, 2 wait with L2 prefetch, 3 the prefetch only after round 1.
 void consume_rsag(Ring3& g, int r, int path, float* out, uint16_t* out16, size_t n) {
-    if (path == 0) {
-        wait_rsag(g, r, n);
+    if (path != 1) {
+        if (path == 0) wait_rsag(g, r, n);
+        else wait_rsag_l2pf(g, r, n, out, n * sizeof(float), path == 3);
         ds41_ring_unpack_bf16ag_vec_kernel<W><<<blocks(n / 8), 256, 0, g.s[r]>>>(g.ctrl(r), out, bf(out16), n, 0ull, g.ds(r));
     } else {
         ds41_ring_wait_and_unpack_bf16ag_kernel<W><<<blocks(n / 8), 256, 0, g.s[r]>>>(g.ctrl(r), out, bf(out16), n);
@@ -428,7 +443,7 @@ void test_rsag(Ring3& g) {
         if (n < ring_rsag_floor(W)) continue; // the engine takes one hop there
         const RingThirdPartition part = ring_make_third_partition(n);
         CHECK(part.off[1] % 64 == 0 && part.off[2] % 64 == 0 && part.off[2] + part.len[2] == n, "thirds of %zu", n);
-        for (int path = 0; path < 2; ++path) {
+        for (int path = 0; path < 4; ++path) {
             ++seed;
             auto in = per_rank<float>(n);
             auto out = per_rank<float>(n + kGuard);
@@ -451,7 +466,7 @@ void test_rsag(Ring3& g) {
 // The one-wave Direct-MR sink of wo_b: every CTA writes its partial sums into the send slot and the last one signals.
 // The ranks have different numbers of columns. The same kernel without the sink gives the operands.
 void test_direct_wo_b(Ring3& g) {
-    constexpr int kRows = 32;
+    constexpr int kRows = ds41::tp::wo_b_direct_mr_max_rows(W);
     constexpr size_t kCols = 3072;
     const auto cols = [](int r) { return ds41::tp::attn_shard(r, W).o_mid; };
     CHECK(cols(0) == int(kCols) && cols(1) == int(kCols) && cols(2) == 2048, "test bug: shards");
@@ -476,7 +491,7 @@ void test_direct_wo_b(Ring3& g) {
         GPU(ds41::decode_fused::launch_wo_b_p12(a[r].p, sa[r].p, w[r].p, sw[r].p, out, m, H, cols(r), 0, cols(r), g.s[r], -1, sink));
     };
     size_t other = 0;
-    for (int m : {1, 8, 9, 16, 25, 26, 32}) {
+    for (int m : {1, 8, 9, 16, 25, 26, 32, 33, 48, 64}) { // 33..64 rows: one tile of 64 rows, four warps per CTA
         const size_t n = size_t(m) * H;
         std::array<std::vector<float>, W> part;
         {
@@ -984,7 +999,7 @@ void test_slow_ranks(Ring3& g) {
                 if (r == slow && i % 6 == 0) GPU(cudaLaunchHostFunc(g.s[r], sleep_20ms, nullptr));
                 submit_f32(g, r, in[i][r].p, op, n);
                 if (r == slow && i % 6 == 3) GPU(cudaLaunchHostFunc(g.s[r], sleep_20ms, nullptr)); // sent, not yet read
-                if (i % 2) consume_rsag(g, r, 0, out[i][r].p, nullptr, n);
+                if (i % 2) consume_rsag(g, r, i % 4 == 1 ? 0 : 3, out[i][r].p, nullptr, n);
                 else consume_f32(g, r, 1, out[i][r].p, n);
             }
         }
@@ -1147,16 +1162,22 @@ void test_prefill_rs(Ring3& g) {
     std::printf("[PASS] prefill reduce-scatter: %zu and %d ops in a row, no timeout\n", kRounds * chunks, kRounds * plan.num_bands);
 }
 
-void test_dead_rank() {
+void test_dead_rank(bool rsag) {
     Ring3 g;
     constexpr size_t n = 2 * H;
+    const Op op = rsag ? Op::RS_F32_AG_BF16_2ROUND : Op::ALLREDUCE_F32_1HOP;
     auto in = per_rank<float>(n), out = per_rank<float>(n);
     for (int r = 0; r < W; ++r) { in[r].put(f32_input(1, r, n)); out[r].fill(0xA5); }
     const auto t0 = std::chrono::steady_clock::now();
     for (int r = 0; r < 2; ++r) { // rank 2 never takes part
-        submit_f32(g, r, in[r].p, Op::ALLREDUCE_F32_1HOP, n);
-        wait_flags(g, r, n * 4, 0, 200000u);
-        ds41_ring_reduce4_f32_vec_kernel<W><<<blocks(n / 4), 256, 0, g.s[r]>>>(g.ctrl(r), out[r].p, nullptr, n, 0ull, g.ds(r));
+        submit_f32(g, r, in[r].p, op, n);
+        if (rsag) { // the prefetch warps wait for a first round that never ends
+            wait_rsag_l2pf(g, r, n, in[r].p, n * sizeof(float), true, 200000u);
+            ds41_ring_unpack_bf16ag_vec_kernel<W><<<blocks(n / 8), 256, 0, g.s[r]>>>(g.ctrl(r), out[r].p, nullptr, n, 0ull, g.ds(r));
+        } else {
+            wait_flags(g, r, n * 4, 0, 200000u);
+            ds41_ring_reduce4_f32_vec_kernel<W><<<blocks(n / 4), 256, 0, g.s[r]>>>(g.ctrl(r), out[r].p, nullptr, n, 0ull, g.ds(r));
+        }
         submit_f32(g, r, in[r].p, Op::ALLREDUCE_F32_1HOP, n); // must not hang either
         consume_f32(g, r, 1, out[r].p, n);
     }
@@ -1167,7 +1188,7 @@ void test_dead_rank() {
         expect_bits(out[r].get(), std::vector<float>{}, label("dead rank", r, n));
     }
     CHECK(s < 10.0, "the timeout took %.1f s", s);
-    std::printf("[PASS] dead rank: timeout after %.2f s, no output\n", s);
+    std::printf("[PASS] dead rank, %s: timeout after %.2f s, no output\n", rsag ? "RSAG" : "FP32", s);
 }
 
 int run() {
@@ -1191,7 +1212,7 @@ int run() {
         test_slow_ranks(g);
         test_prefill_rs(g);
     }
-    test_dead_rank();
+    for (bool rsag : {false, true}) test_dead_rank(rsag);
     std::puts("[ALL PASS] test_ring3_gpu");
     return 0;
 }

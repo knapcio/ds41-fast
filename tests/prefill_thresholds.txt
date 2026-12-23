@@ -42,7 +42,7 @@
 1 25_attention.cuh: M_q <= 1024
 1 25_attention.cuh: M_q <= 128
 5 25_attention.cuh: M_q <= 16
-3 25_attention.cuh: M_q <= 32
+2 25_attention.cuh: M_q <= 32
 1 25_attention.cuh: M_q <= 42
 1 25_attention.cuh: M_q <= 48
 1 25_attention.cuh: M_q <= ds41::comm::kRingWormholeHighMMaxM
@@ -226,7 +226,7 @@
 1 ds41_l2pf_windows.hpp: M <= kW1QkvMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1TailMaxM
 1 ds41_l2pf_windows.hpp: M >= kW1PostMinM
-1 ds41_l2pf_windows.hpp: M >= kW1TailMinM
+1 ds41_l2pf_windows.hpp: M >= min_m
 1 ds41_l2pf_windows.hpp: kAgWqbMaxM = 16
 1 ds41_l2pf_windows.hpp: kAttnArMaxM = 42
 1 ds41_l2pf_windows.hpp: kW1PostMaxM = 32

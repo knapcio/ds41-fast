@@ -21,29 +21,30 @@ void test_staged_tx() {
         GpuDirectRingControl* direct_mr_ring_ctrl_dev;
         GpuRingDevState* direct_mr_ring_dev_state;
         bool direct_mr_finish_fused_mhc_epilogue;
-        std::function<bool(size_t, bool, uint32_t&, uint32_t&)> direct_mr_select_op;
+        std::function<bool(size_t, bool, RingArSite, uint32_t&, uint32_t&)> direct_mr_select_op;
     } hooks{true, &ctrl, &ds, true, {}};
     uint32_t flags = 0;
-    assert(ring_p41a_stage_op(hooks, true, 6, H, flags) == Op::NONE);
+    assert(ring_p41a_stage_op(hooks, true, 6, H, RingArSite::Moe, flags) == Op::NONE);
     Op selected = Op::ALLREDUCE_F32_1HOP;
     bool available = true;
-    hooks.direct_mr_select_op = [&](size_t n, bool exact, uint32_t& op, uint32_t& f) {
-        assert(n == 6 * H && exact);
+    RingArSite site = RingArSite::Attention;
+    hooks.direct_mr_select_op = [&](size_t n, bool exact, RingArSite s, uint32_t& op, uint32_t& f) {
+        assert(n == 6 * H && exact && s == site);
         op = static_cast<unsigned>(selected);
         f = kRingFlagDefault;
         return available;
     };
-    assert(ring_p41a_stage_op(hooks, false, 6, H, flags) == Op::NONE);
-    assert(ring_p41a_stage_op(hooks, true, 6, H + 1, flags) == Op::NONE);
-    assert(ring_p41a_stage_op(hooks, true, 9, H, flags) == Op::NONE);
+    assert(ring_p41a_stage_op(hooks, false, 6, H, site, flags) == Op::NONE);
+    assert(ring_p41a_stage_op(hooks, true, 6, H + 1, site, flags) == Op::NONE);
+    assert(ring_p41a_stage_op(hooks, true, 9, H, site, flags) == Op::NONE);
     hooks.direct_mr_finish_fused_mhc_epilogue = false;
-    assert(ring_p41a_stage_op(hooks, true, 6, H, flags) == Op::NONE);
+    assert(ring_p41a_stage_op(hooks, true, 6, H, site, flags) == Op::NONE);
     hooks.direct_mr_finish_fused_mhc_epilogue = true;
     available = false;
-    assert(ring_p41a_stage_op(hooks, true, 6, H, flags) == Op::NONE);
+    assert(ring_p41a_stage_op(hooks, true, 6, H, site, flags) == Op::NONE);
     available = true;
     selected = Op::ALLGATHER_BF16_1HOP;
-    assert(ring_p41a_stage_op(hooks, true, 6, H, flags) == Op::NONE);
+    assert(ring_p41a_stage_op(hooks, true, 6, H, site, flags) == Op::NONE);
     ctrl.gpu_seq_counter = ctrl.initial_seq = UINT64_MAX - 2;
     ctrl.direct_mr_enabled = 1;
     std::vector<float> input(6 * H), tx(3 * input.size());
@@ -53,7 +54,8 @@ void test_staged_tx() {
     }
     for (unsigned step = 0; step < 9; ++step) {
         selected = step % 2 ? Op::ALLREDUCE_F32_1HOP : Op::RS_F32_AG_BF16_2ROUND;
-        Op op = ring_p41a_stage_op(hooks, true, 6, H, flags);
+        site = step % 3 ? RingArSite::Attention : RingArSite::Moe; // the staged producer passes on the caller's site
+        Op op = ring_p41a_stage_op(hooks, true, 6, H, site, flags);
         assert(op == selected && flags == kRingFlagDefault);
         for (size_t j = 0; j < input.size(); ++j) input[j] = float(j) - step;
         uint64_t seq = 0;

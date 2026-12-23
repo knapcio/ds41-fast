@@ -297,7 +297,7 @@ int main() {
     // 9. Pass 13/14D/15: bv_gpu_merge, w2_l2_budget_mib, engram_prio_l1, draft_dyn, draft_max_k,
     //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, Pass 15 flags, and proto_rev fail closed!
     {
-        static_assert(ds41::kStartupProtocolRev == 20ULL, "the default collectives of v0.14.0 need protocol revision 20");
+        static_assert(ds41::kStartupProtocolRev == 21ULL, "the RSAG threshold per site needs protocol revision 21");
         const uint64_t d_ref = ds41::startup_runtime_config_digest_u64(
             true, true, true, 96, 1.0,
             /*ced_prefill=*/true, /*ced_exact_trim=*/true, /*dspark_win_kv=*/true,
@@ -447,6 +447,23 @@ int main() {
         CHECK(d_ref != d_a2a_off);
         CHECK(d_ref != d_spmin_256);
         CHECK(d_ref != d_rsag_163k);
+        // The attention threshold is the last argument. It is not mixed up with the shared one, and its default is
+        // that of four ranks.
+        const auto with_rsag = [](uint32_t shared, uint32_t attn) {
+            return ds41::startup_runtime_config_digest_u64(
+                true, true, true, 96, 1.0, true, true, true, 4096,
+                true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, shared,
+                true, true, true, true, true, true, 3, 0ULL, false, 0ULL, 0ULL, true, true, 2, 1, true, true, false, 0ULL, attn);
+        };
+        const uint64_t d_attn = with_rsag(65536u, 327680u);
+        CHECK(with_rsag(65536u, 65536u) == d_ref);
+        CHECK(d_attn != d_ref && d_attn != with_rsag(327680u, 65536u) && d_attn != with_rsag(65536u, 327684u));
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[2].binary_digest_u64 = d_attn;
+            assert_fails_with(c, "rank 2", "binary_digest_u64");
+        }
         {
             auto c = make_cluster(true);
             for (auto& r : c) r.binary_digest_u64 = d_ref;

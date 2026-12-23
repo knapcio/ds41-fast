@@ -127,6 +127,7 @@ int main() {
         "DS41_MHC_SHARDED",
         "DS41_L2PF_WINDOWS",
         "DS41_L2PF_W1_WQB_TAIL",
+        "DS41_L2PF_W1_TAIL_MIN_M",
         "DS41_ATTN_WINDOW_L2PF",
         "DS41_ATTN_L2PF_MB",
         "DS41_ATTN_L2PF_CTAS",
@@ -304,6 +305,7 @@ int main() {
     unsetenv("DS41_DECODE_M192_FAST");
     assert(ds41::force_prefill_fast::mask() == 15u); // without the opt-in bit 16: BINV=1 would then shard from 256 rows
     assert(ds41::l2pf_windows::w1_tail_enabled() == true);
+    assert(ds41::l2pf_windows::w1_tail_min_m() == 4);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe() == true);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe_single() == true); // since v0.15.0
     assert(ds41::csa2_prune::env_prefill_indexer_q8() == true);

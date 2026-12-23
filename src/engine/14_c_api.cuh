@@ -939,8 +939,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->batch_invariant_exact = (batch_invariant_exact != 0);
                 const bool sp_wo_a2a = env_def_on("DS41_SP_WO_A2A");
                 const int32_t sp_min_m = static_cast<int32_t>(ExternalEngramStore::parse_sp_min_m());
-                const uint64_t decode_rsag_min_bytes =
-                    static_cast<uint64_t>(eng->cluster.decode_rsag_min_bytes());
+                const ds41::comm::DecodeRsagMinBytes decode_rsag_min = eng->cluster.decode_rsag_min_bytes();
                 const bool pdl_fused_epilogue = env_def_on("DS41_PDL_FUSED_EPILOGUE");
                 const bool dspark_body_opt    = eng->tp4_runtime.dspark_body_opt_enabled();
                 const bool prefill_superbatch = eng->tp4_runtime.prefill_superbatch_enabled();
@@ -1061,7 +1060,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     proto_rev,
                     sp_wo_a2a,
                     sp_min_m,
-                    decode_rsag_min_bytes,
+                    decode_rsag_min.shared,
                     pdl_fused_epilogue,
                     dspark_body_opt,
                     prefill_superbatch,
@@ -1085,7 +1084,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             eng->ytree_fork_cont_cfg.effective_cont_row_ms(
                                 static_cast<float>(eng->static_spec_cost.fork_row_ms))),
                         eng->ytree_fork_cont_cfg.effective_cont_row_ms(
-                            static_cast<float>(eng->tree_policy.cost.fork_row_ms))));
+                            static_cast<float>(eng->tree_policy.cost.fork_row_ms))),
+                    decode_rsag_min.attn);
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     proto_fields, sizeof(proto_fields));
                 if (const uint64_t kv_vmm_tag = ds41::kv_vmm::startup_proto_tag(kv_pool.vmm_config());

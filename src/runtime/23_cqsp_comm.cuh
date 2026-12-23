@@ -291,13 +291,17 @@ DecodeGraphCacheStats Ds41Tp4Runtime::decode_graph_stats() const noexcept {
     return decode_graphs_.stats();
 }
 
-bool Ds41Tp4Runtime::run_allreduce_f32(float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact) {
+bool Ds41Tp4Runtime::run_allreduce_f32(
+    float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact, comm::RingArSite site
+) {
     const int W = weights_->world_size();
     if (W <= 1 || num_elems == 0) return true; // Exact no-op when world_size == 1!
 
     const uint32_t seq = comm_seq_++;
-    if (bf16_ag_exact && comm_.allreduce_f32_bf16ag) {
-        if (!comm_.allreduce_f32_bf16ag(d_buf, num_elems, stream_, seq)) {
+    const auto& bf16ag = (site == comm::RingArSite::Attention && comm_.allreduce_f32_bf16ag_attn)
+        ? comm_.allreduce_f32_bf16ag_attn : comm_.allreduce_f32_bf16ag;
+    if (bf16_ag_exact && bf16ag) {
+        if (!bf16ag(d_buf, num_elems, stream_, seq)) {
             if (err_out) *err_out = "TP4 AllReduce (FP32-RS/BF16-AG) callback failed";
             return false;
         }
