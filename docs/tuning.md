@@ -221,6 +221,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_BUDGET_FINISH_WEIGHT` | `0` | opt-in | At 2 or more streams, more drafts for the request that will finish last (`0..3`). Three nodes default to `1.5` |
 | `DS41_C1_K8_UNLOCK_TP3` | `1` | on | Three nodes only: a single stream may verify eight drafts without a 5% predicted lead |
 | `DS41_NVME_KV_VERIFY` | `0` | test only | GPU readback after a restore |
+| `DS41_VERIFY_EXPERTS_SHA256` | `0` | test only | Boot SHA-256 verification of all experts in the TP2 `DS41EXPB` file |
 | `DS41_VISION_CACHE_VERIFY` | `0` | test only | Re-encodes cached images |
 | `DS41_ENGRAM_STALL_LOG` | `0` | test only | One log line per rank for each of the first 50 decode steps of a response |
 | `DS41_ALLOW_NO_ENGRAM` | `0` | test only | Starts without Engram data |

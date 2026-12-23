@@ -81,6 +81,7 @@
 2 26_moe.cuh: M <= sh_max_m
 1 26_moe.cuh: M <= sh_p12_max_m
 1 26_moe.cuh: M <= sharded_max_m_
+1 26_moe.cuh: M <= tp2_partials_max_m_
 6 26_moe.cuh: M > 1024
 3 26_moe.cuh: M > 128
 1 26_moe.cuh: M > 42
