@@ -92,6 +92,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_DECODE_M32_FAST` | `14` | on | Dense-load, PDL and MoE overlap fast paths for decode steps of 9 to 32 rows |
 | `DS41_DECODE_M64_FAST` | `14` | on | The same for 33 to 64 rows (`0-ULP` bit-exact) |
 | `DS41_ROUTER_SHARED_M32_PDL` | `0` | opt-in | Earlier start of the router and shared-expert kernels in decode steps of 17 to 32 rows (`0-ULP` bit-exact) |
+| `DS41_MOE_REDASYNC_FAST_M8` | `0` | opt-in | Fast `m_cnt <= 8` tile path inside the 9 to 64-row RedAsync MoE kernels (`1` = W1/W3, `2` = W2, `3` = both; `0-ULP` bit-exact) |
 | `DS41_DECODE_M192_FAST` | `94` | on | Fast paths for decode steps of 129 to 192 rows and the 4-bit LM head above 64 rows (`0-ULP` bit-exact); opt-in bit `128` adds planner prices above 64 rows |
 | `DS41_DECODE_EVICT_FIRST` | `0` | opt-in | L2 `evict_first` hint for the dense weights of decode steps of 49 to 64 rows (`0-ULP` bit-exact) |
 | `DS41_FORCE_PREFILL_FAST` | `15` | on | Faster scheduling for text chunks of 1 to 1,024 rows (`0-ULP` bit-exact); bit `16` shards prefill from 256 rows, opt-in on four nodes and on by default on three |
@@ -158,6 +159,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_RING4_AG_WAVE_KB` | `0` | opt-in | Switchless four-node ring only: prefill all-gathers are forwarded in waves of this size |
 | `DS41_RING4_BF16_AG_MIN_BYTES` | `65536` | on | Switchless four-node ring only: BF16 all-gathers from this many bytes per rank go over neighbor cables, without the CPU relay |
 | `DS41_RING4_SPARSE_SWA` | `1` | on | Switchless four-node ring only: the SWA boundary exchange sends just the six parts that are read |
+| `DS41_RING4_WORMHOLE_PAIRED_RS` | `0` | opt-in | Switchless four-node ring only: relay-free 2-step direct-cable Paired-RS for decode Wormhole and 1-wave FP32 Reduce-Scatter (`0-ULP` bit-exact, `3S` cable bytes/rank) |
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_W2_DECOUPLED_TX` | `2` | on | Decoupled stream-side W2 Direct-MR TX (`1` early RX fence, `2` late RX fence before signal; `0` disables) |

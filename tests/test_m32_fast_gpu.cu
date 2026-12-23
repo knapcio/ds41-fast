@@ -525,7 +525,11 @@ struct Fixture {
         for (auto& layer : ev) for (cudaEvent_t& e : layer) GPU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         GPU(prepare_c1_pdl_redasync_kernels(wormhole::c1_rdma_stripe_env(), I));
         GPU(prepare_m32_redasync_kernels(I));
-        if (Sinks[2] == Mesh3) GPU(prepare_mesh3_redasync_kernels());
+        GPU(prepare_m32_redasync_fast_m8_kernels(I, m32_fast::kFastM8All));
+        if (Sinks[2] == Mesh3) {
+            GPU(prepare_mesh3_redasync_kernels());
+            GPU(prepare_mesh3_redasync_fast_m8_kernels(m32_fast::kFastM8All));
+        }
         fill_bytes(x, Mmax * H, 41, 1);
         fill_bytes(xs, Mmax * H / 32, 53, 2);
         std::vector<float> s(Mmax * H);
@@ -669,10 +673,20 @@ struct Fixture {
     }
 };
 
-// 0 = v0.12.0, then bit 1 for W1/W3 only, W2 only and both, then bit 8 alone and with bit 1.
-const c1::Options Variant[] = {{true, true}, {true, false, true}, {false, true, true}, {true, true, true},
-                               {true, true, false, true, true}, {true, true, true, true, true}};
-constexpr int Variants = 6, RedAsync = 4;
+// 0 = v0.12.0, then bit 1 for W1/W3 only, W2 only and both, then bit 8 alone, with bit 1,
+// and with DS41_MOE_REDASYNC_FAST_M8=1 (W1/W3), 2 (W2), 3 (both).
+const c1::Options Variant[] = {
+    {true, true},
+    {true, false, true},
+    {false, true, true},
+    {true, true, true},
+    {true, true, false, true, true, 0u},
+    {true, true, true, true, true, 0u},
+    {true, true, false, true, true, m32_fast::kFastM8W1W3},
+    {true, true, false, true, true, m32_fast::kFastM8W2},
+    {true, true, false, true, true, m32_fast::kFastM8All},
+};
+constexpr int Variants = 9, RedAsync = 4, RedAsyncFastM8 = 8;
 
 // Send buffer in row order. waves: 0 = memory, already so; Mesh3 = the two waves of three ranks.
 Bytes by_row(const Bytes& b, int m, int layers, int waves) {
@@ -711,7 +725,7 @@ void against_stock(Fixture& f) {
         f.poison(m, layers, 0xa1);
         f.stock(m, layers, true);
         same("four-wave send buffer against memory", 4, uniform);
-        for (int v : {0, RedAsync}) for (int pdl : {0, 1}) {
+        for (int v : {0, RedAsync, RedAsyncFastM8}) for (int pdl : {0, 1}) {
             f.poison(m, layers, 0xa2 + v);
             f.launch(m, layers, mode, 2, Variant[v], pdl, v >= RedAsync);
             same("two-wave LPT against the four-wave path", 2, v * 10 + pdl);
@@ -760,8 +774,8 @@ void parity(Fixture& f) {
                 require(f.take(m, layers, dmr) == ref, "MoE bytes", m, mode * 1000 + dmr * 100 + v * 10 + pdl);
                 f.published(m, layers, dmr, ++seq);
             }
-            // Three replays of one graph, for bit 1 and for bit 8.
-            for (int v : {3, RedAsync}) {
+            // Three replays of one graph, for bit 1, bit 8, and bit 8 + FAST_M8=3.
+            for (int v : {3, RedAsync, RedAsyncFastM8}) {
                 cudaGraph_t graph{};
                 cudaGraphExec_t exec{};
                 GPU(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
@@ -804,39 +818,46 @@ void bench(Fixture& f) {
     describe("W2 M32 base", rt_moe_decode_w2_lpt_kernel<kMoeInterPerRank, false, true, false, 2>);
     describe("W2 M32 tile8", rt_moe_decode_w2_lpt_kernel<kMoeInterPerRank, false, true, false, 2, false, true>);
     describe("W1W3 RedAsync", rt_moe_decode_w1w3_lpt_redasync_kernel<2, true>);
+    describe("W1W3 RedAsync FM8", rt_moe_decode_w1w3_lpt_redasync_kernel<2, true, true>);
     describe("W2 M16 RedAsync", rt_moe_decode_w2_lpt_redasync_kernel<2, true, false>);
+    describe("W2 M16 RedAsync FM8", rt_moe_decode_w2_lpt_redasync_kernel<2, true, false, 576, true>);
     describe("W2 M32 RedAsync", rt_moe_decode_w2_lpt_redasync_kernel<2, true, true>);
+    describe("W2 M32 RedAsync FM8", rt_moe_decode_w2_lpt_redasync_kernel<2, true, true, 576, true>);
     std::printf("\nRouted MoE, %d layers, production mode and sink, median ms (paired delta against mask 0, quartiles)\n", L);
     std::printf("M = 8 is the C1 RedAsync pair in every column\n");
-    std::printf("%3s %7s %9s %34s %34s\n", "M", "experts", "mask 0", "bit 1", "bit 8");
-    const int pick[] = {0, 3, RedAsync};
+    std::printf("%3s %7s %9s %34s %34s %34s\n", "M", "experts", "mask 0", "bit 1", "bit 8", "bit 8 + FAST_M8=3");
+    const int pick[] = {0, 3, RedAsync, RedAsyncFastM8};
     for (int m : Ms) {
         f.setup(m);
-        const auto t = time_graphs(f.stream, 3, [&](int v) { f.launch(m, L, -1, m <= 8 ? 1 : 2, Variant[pick[v]], -1, true); });
+        const auto t = time_graphs(f.stream, 4, [&](int v) { f.launch(m, L, -1, m <= 8 ? 1 : 2, Variant[pick[v]], -1, true); });
         std::printf("%3d %7d %9.3f", m, routing(m).active, t[0].ms);
-        for (int v = 1; v < 3; ++v) print(t[v]);
+        for (int v = 1; v < 4; ++v) print(t[v]);
         std::puts("");
         savings.push_back({"1 MoE tile8", m, t[1].delta});
         savings.push_back({"8 MoE RedAsync", m, t[2].delta});
+        savings.push_back({"8 MoE RA+FAST_M8", m, t[3].delta});
     }
 }
 
 // "off" is what runs without bit 8: LPT with two waves up to 32 rows, P13C with four above.
 void bench64(Fixture& f) {
     describe("W1W3 RedAsync", rt_moe_decode_w1w3_lpt_redasync_kernel<2, true>);
+    describe("W1W3 RedAsync FM8", rt_moe_decode_w1w3_lpt_redasync_kernel<2, true, true>);
     describe("W2 M32 RedAsync", rt_moe_decode_w2_lpt_redasync_kernel<2, true, true>);
+    describe("W2 M32 RedAsync FM8", rt_moe_decode_w2_lpt_redasync_kernel<2, true, true, 576, true>);
     std::printf("\nRouted MoE, %d layers, producers only (no network), median ms (paired delta against off, quartiles)\n", L);
-    std::printf("%-8s %3s %7s %9s %34s %34s\n", "routing", "M", "experts", "off", "LPT, two waves, no overlap", "bit 8");
+    std::printf("%-8s %3s %7s %9s %34s %34s %34s\n", "routing", "M", "experts", "off", "LPT, two waves, no overlap", "bit 8", "bit 8 + FAST_M8=3");
     for (bool uniform : {false, true}) for (int m : Ms) {
         f.setup(m, uniform);
-        const auto t = time_graphs(f.stream, 3, [&](int v) {
+        const auto t = time_graphs(f.stream, 4, [&](int v) {
             if (v == 0 && m > m32_fast::kMaxM) f.stock(m, L, true);
-            else f.launch(m, L, 5, 2, Variant[v == 2 ? RedAsync : 0], -1, true);
+            else f.launch(m, L, 5, 2, Variant[v == 3 ? RedAsyncFastM8 : v == 2 ? RedAsync : 0], -1, true);
         });
         std::printf("%-8s %3d %7d %9.3f", uniform ? "uniform" : "skewed", m, routing(m, uniform).active, t[0].ms);
-        for (int v = 1; v < 3; ++v) print(t[v]);
+        for (int v = 1; v < 4; ++v) print(t[v]);
         std::puts("");
         savings.push_back({uniform ? "8 MoE, uniform" : "8 MoE, skewed", m, t[2].delta});
+        savings.push_back({uniform ? "8+FM8, uniform" : "8+FM8, skewed", m, t[3].delta});
     }
 }
 } // namespace moe

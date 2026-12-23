@@ -1420,6 +1420,13 @@ bool Ds41Tp4Runtime::init(
                     fail_what = "prepare_m32_redasync_kernels";
                 }
             }
+            if (fail_err == cudaSuccess && (c1_opts.redasync || c1_opts.redasync64) && c1_opts.redasync_fast_m8 != 0u) {
+                fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_fast_m8_kernels(
+                    redasync_width, c1_opts.redasync_fast_m8);
+                if (fail_err != cudaSuccess) {
+                    fail_what = "prepare_m32_redasync_fast_m8_kernels";
+                }
+            }
             if (fail_err != cudaSuccess) {
                 if (pdl_ra_explicit || !is_recoverable_pdl_err(fail_err)) {
                     (void)check_cuda(fail_err, fail_what ? fail_what : "c1_moe_pdl_redasync init", err_out);
@@ -1583,6 +1590,21 @@ bool Ds41Tp4Runtime::init(
                          weights_->rank(), rp.mask, bit(m32::kRouterGridPdl), bit(m32::kRouterCsrPdl), bit(m32::kRouterPreStart),
                          m32::kPdlMinM, m32::kMaxM, rp.known ? "" : " WARNING: value not recognised, off",
                          rp.mask != 0u && !ds41::decode_fused::decode_pdl_env_enabled() ? " WARNING: DS41_DECODE_PDL=0, inactive" : "");
+        }
+    }
+    // DS41_MOE_REDASYNC_FAST_M8 (default 0): silent while it is off, changes no output bit.
+    {
+        namespace m32 = ds41::m32_fast;
+        const auto& fm8 = m32::moe_redasync_fast_m8_snapshot();
+        if (fm8.mask != 0u || !fm8.known) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MOE_REDASYNC_FAST_M8=%u: w1w3=%d w2=%d at %d-%d rows%s%s\n",
+                         weights_->rank(), fm8.mask,
+                         (fm8.mask & m32::kFastM8W1W3) ? 1 : 0,
+                         (fm8.mask & m32::kFastM8W2) ? 1 : 0,
+                         m32::kMinM, m32::kMaxM64,
+                         fm8.known ? "" : " WARNING: value not recognised, off",
+                         fm8.mask != 0u && !(c1_moe_pdl_redasync_ && ds41::decode_moe_opt::decode_pdl_env_default())
+                             ? " WARNING: needs DS41_C1_MOE_PDL_REDASYNC and DS41_DECODE_PDL, inactive" : "");
         }
     }
     // DS41_DECODE_M32_FAST (default 14): decode fast paths for 9..32 rows.

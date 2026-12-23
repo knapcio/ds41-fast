@@ -222,6 +222,7 @@ struct Setup {
     bool     shuffled      = true;
     uint64_t initial_seq   = 0u;
     size_t   decode_ar_min = 0u;
+    bool     wh_paired_rs  = false;
 };
 
 struct Cluster {
@@ -255,6 +256,7 @@ struct Cluster {
             c.initial_seq = s.initial_seq;
             c.ring4_bf16_ag_min_bytes = s.ag_min;
             c.ring4_decode_ar_min_bytes = s.decode_ar_min;
+            c.ring4_wormhole_paired_rs = s.wh_paired_rs;
             CHECK(proxy[r].start(ctrl(r), port[r].get(), c), "proxy of rank %d", r);
         }
     }
@@ -267,6 +269,7 @@ struct Cluster {
     uint64_t next_seq() { return ctrl(0)->gpu_seq_counter + 1u; }
     bool native(size_t bytes) const { return setup.ring4 && setup.ag_min != 0u && bytes >= std::max<size_t>(setup.ag_min, 64u); }
     bool native_decode_ar(size_t bytes) const { return setup.ring4 && setup.decode_ar_min != 0u && bytes >= std::max<size_t>(setup.decode_ar_min, 64u); }
+    bool paired_rs() const { return setup.ring4 && setup.wh_paired_rs; }
     bool dual(size_t bytes) const { return setup.rsbal && bytes >= setup.rsbal_min; }
 
     // Everyone's slot for the next op, once its last sends are done.
@@ -514,7 +517,7 @@ std::vector<Post> run_wormhole(Cluster& c, int M, uint32_t w0_cols, const char* 
         for (const uint8_t* rx : c.slot(r, seq).rx_buf) CHECK(all_poison(rx + gathered, kGuard), "%s: %s wrote behind the payload", c.setup.name, what);
     }
 
-    // Round 1 is untouched. Round 2 and a striped one-hop tail are told from it by where they land.
+    // Round 1 (and the one-hop tail). Round 2 is told from it by where it lands.
     auto log = c.wire.take_log();
     const auto in_rx_off = [&](const Post& p) {
         const size_t slot0 = static_cast<size_t>(c.slot(p.dst, seq).rx_buf[0] - c.wire.slab[p.dst]);
@@ -551,11 +554,17 @@ std::vector<Post> run_wormhole(Cluster& c, int M, uint32_t w0_cols, const char* 
         return true;
     });
     size_t want_r1 = 0u;
+    size_t want_r1_phys = 0u;
     for (int w = 0; w < (tail ? 1 : waves); ++w) {
         const size_t n = part_elems[w] * 4u;
         want_r1 += 4u * 3u * (c.dual(n) ? 2u : 1u);
+        want_r1_phys += 4u * (c.paired_rs() ? 3u : 4u) * n;
     }
     CHECK(r1.posts == want_r1 && r1.posts + round2 + tail_posts == log.size(), "%s: %s: %zu round 1 posts", c.setup.name, what, r1.posts);
+    CHECK(r1.physical == want_r1_phys, "%s: %s: round 1 physical bytes %zu != %zu", c.setup.name, what, r1.physical, want_r1_phys);
+    if (c.paired_rs()) {
+        CHECK(r1.opposite == 0u, "%s: %s: paired-RS wrote %zu posts to opposite rank", c.setup.name, what, r1.opposite);
+    }
     return log;
 }
 
@@ -670,17 +679,19 @@ std::vector<Post> run_wormhole_low_m(Cluster& c, int M, const char* what) {
 }
 
 // The other ops of the ring, so that every slot field gets reused by everything.
-std::vector<Post> run_rsag(Cluster& c, size_t elems, bool check_traffic = false) {
-    static std::array<std::vector<float>, 4> in;
+std::vector<Post> run_rsag(Cluster& c, size_t elems, bool check_traffic = false,
+                           const std::array<std::vector<float>, 4>* custom_in = nullptr) {
+    static std::array<std::vector<float>, 4> in_buf;
     const uint64_t seq = c.next_seq();
     const RingQuarterPartition q = ring_make_quarter_partition(elems);
     const size_t max_r2 = q.q_len[3] * sizeof(uint16_t);
     random_slow_queue(c);
     c.wire.take_log();
     c.open([&](int r, GpuDirectRingSlot& s) {
-        fill_floats(in[r], elems, seq * 4u + static_cast<uint64_t>(r));
-        poison(s, 0u, max_r2 + kGuard);
+        if (!custom_in) fill_floats(in_buf[r], elems, seq * 4u + static_cast<uint64_t>(r));
+        poison(s, 0u, std::max(max_r2 + kGuard, elems));
     });
+    const auto& in = custom_in ? *custom_in : in_buf;
     for (int r = 0; r < 4; ++r) {
         CHECK(ring_host_try_stage_and_submit_f32(c.ctrl(r), in[r].data(), GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, elems, kRingFlagDefault, nullptr), "submit");
     }
@@ -691,7 +702,7 @@ std::vector<Post> run_rsag(Cluster& c, size_t elems, bool check_traffic = false)
             const auto* got = reinterpret_cast<const uint16_t*>(o == r ? s.aux_buf : s.rx_buf[ring_peer_index(r, o)]);
             for (size_t i = 0; i < q.q_len[o]; ++i) {
                 const size_t j = q.q_off[o] + i;
-                CHECK(got[i] == float_to_bf16_rn((in[0][j] + in[1][j]) + (in[2][j] + in[3][j])), "%s: RSAG differs", c.setup.name);
+                CHECK(got[i] == float_to_bf16_rn((in[0][j] + in[1][j]) + (in[2][j] + in[3][j])), "%s: RSAG differs at %zu", c.setup.name, j);
             }
             if (o != r) {
                 CHECK(all_poison(s.rx_buf[ring_peer_index(r, o)] + q.q_len[o] * sizeof(uint16_t), kGuard),
@@ -700,6 +711,7 @@ std::vector<Post> run_rsag(Cluster& c, size_t elems, bool check_traffic = false)
         }
     }
     auto log = c.wire.take_log();
+    const bool eq_quarters = q.q_len[0] > 0u && q.q_len[0] == q.q_len[1] && q.q_len[0] == q.q_len[2] && q.q_len[0] == q.q_len[3];
     if (check_traffic) {
         const size_t r1_off = (kRxCap / 2u) & ~static_cast<size_t>(15u);
         const auto is_r2 = [&](const Post& p) {
@@ -732,6 +744,17 @@ std::vector<Post> run_rsag(Cluster& c, size_t elems, bool check_traffic = false)
             }
         }
         CHECK(r1.posts == want_r1 && r1.posts + r2.posts == log.size(), "%s: RSAG R1 posts %zu != %zu", c.setup.name, r1.posts, want_r1);
+    }
+    if (c.paired_rs() && eq_quarters) {
+        const size_t r1_base = (kRxCap / 2u) & ~size_t{127};
+        const Traffic r1 = traffic(log, [&](const Post& p) {
+            const size_t slot0 = static_cast<size_t>(c.slot(p.dst, seq).rx_buf[0] - c.wire.slab[p.dst]);
+            const size_t slot1 = static_cast<size_t>(c.slot(p.dst, seq).rx_buf[1] - c.wire.slab[p.dst]);
+            const size_t in_rx = (p.to - slot0) % (slot1 - slot0);
+            return in_rx >= r1_base;
+        });
+        CHECK(r1.opposite == 0u, "%s: RSAG paired-RS wrote %zu posts to opposite rank", c.setup.name, r1.opposite);
+        CHECK(r1.physical == 4u * 3u * q.q_len[0] * 4u, "%s: RSAG paired-RS physical bytes %zu", c.setup.name, r1.physical);
     }
     return log;
 }
@@ -846,7 +869,9 @@ void test_off_is_unchanged() {
     CHECK(trace({"ring4, high threshold", size_t{1} << 20}) == off, "below the threshold");
     CHECK(trace({"switched, off", 0u, 4096u, true, false}) == off, "the same writes with and without a switch");
     CHECK(trace({"switched, on", 1u, 4096u, true, false}) == off, "a switched cluster ignores the option");
+    CHECK(trace({"switched, paired RS on", 0u, 4096u, true, false, true, 0u, true}) == off, "a switched cluster ignores paired RS");
     CHECK(!(trace({"ring4, on", 1u}) == off), "the option does something");
+    CHECK(!(trace({"ring4, paired RS on", 0u, 4096u, true, true, true, 0u, 0u, true}) == off), "paired RS changes round 1 posts");
     std::printf("[PASS] off, below the threshold and behind a switch: %zu identical posts\n", off.size());
 }
 
@@ -909,6 +934,96 @@ void test_decode_ar_off_is_unchanged() {
     CHECK(trace({"switched, decode_ar on", 0u, 4096u, true, false, true, 0u, 1u}) == off, "switched ignores decode_ar");
     CHECK(!(trace({"ring4, decode_ar on", 0u, 4096u, true, true, true, 0u, 1u}) == off), "decode_ar changes wire");
     std::printf("[PASS] decode AR off, below threshold and behind a switch: %zu identical posts\n", off.size());
+}
+
+// Relay-free 2-step Paired-RS for Wormhole (4-wave, 2-wave) and 1-wave RS_F32_AG_BF16_2ROUND:
+// exact canonical ((r0+r1)+(r2+r3)) -> RNE BF16, 0 opposite-rank posts in Round 1 (and 0 total
+// when combined with native R2 AG), 3S/rank cable bytes, IEEE-754 edge floats, and fail-closed faults.
+void test_wormhole_paired_rs() {
+    // 1. Full Wormhole & RSAG traffic + 0-ULP checks across dual-rail, single-rail, and wrap.
+    const Setup setups[] = {
+        {"paired RS + native AG 64B", 1u, 4096u, true, true, true, 0u, 0u, true},
+        {"paired RS + native AG 16K, wrap", 16384u, 4096u, true, true, true, UINT64_MAX - 40u, 0u, true},
+        {"paired RS + native AG+AR 16K", 16384u, 4096u, true, true, true, 0u, 16384u, true},
+        {"paired RS + legacy AG, 1-rail", 0u, 4096u, false, true, true, 0u, 0u, true},
+    };
+    for (const Setup& s : setups) {
+        Cluster c(s);
+        for (const int M : {1, 4, 8, 9, 16, 28, 32, 36, 48, 64}) {
+            const auto log4 = run_wormhole(c, M, 0u, "Paired-RS 4x1280");
+            const auto log2 = run_wormhole(c, M, 2560u, "Paired-RS 2560+2560");
+            const auto loga = run_wormhole(c, M, 4096u, "Paired-RS 4096+1024");
+            (void)run_wormhole(c, M, 3840u, "Paired-RS 3840+1280");
+            if (s.ag_min == 1u) {
+                CHECK(traffic(log4).opposite == 0u, "%s: 4-wave M=%d had opposite posts", s.name, M);
+                CHECK(traffic(log2).opposite == 0u, "%s: 2-wave 2560 M=%d had opposite posts", s.name, M);
+                CHECK(traffic(loga).opposite == 0u, "%s: 2-wave 4096 M=%d had opposite posts", s.name, M);
+            }
+        }
+        // Equal-quarter RSAG (uses Paired-RS) and odd non-multiple-of-4 RSAG (cleanly falls back).
+        for (const size_t elems : {4u, 8u, 12u, 16u, 20u, 28u, 32u, 64u, 128u, 5120u, 5120u * 16u, 5120u * 36u,
+                                   1u, 3u, 5u, 7u, 13u, 127u}) {
+            run_rsag(c, elems);
+        }
+        // IEEE-754 edge floats: signed zeros, subnormals, RNE ties, overflow/Inf, NaN, and strict
+        // ((r0+r1)+(r2+r3)) non-associative cancellation (differs if summed in any other order!).
+        {
+            constexpr size_t kQ = 32u; // 4 quarters * 32 = 128 elems (exercises NEON 4-wide + tail)
+            constexpr size_t kN = 4u * kQ;
+            auto fbits = [](uint32_t u) { float f; std::memcpy(&f, &u, 4u); return f; };
+            std::array<std::vector<float>, 4> edge;
+            for (int r = 0; r < 4; ++r) edge[r].assign(kN, 0.0f);
+            const float pat[][4] = {
+                {-0.0f, -0.0f, -0.0f, -0.0f},                           // -0.0 preserved
+                {-0.0f, -0.0f, +0.0f, -0.0f},                           // +0.0
+                {1.0e8f, -1.0e8f, 1.0f, 0.5f},                          // ((1e8-1e8)+(1+0.5))=1.5 (other orders lose 0.5!)
+                {1.0e8f, 1.0f, -1.0e8f, 0.5f},                          // ((1e8+1)+(-1e8+0.5))=0 (canonical order matters!)
+                {fbits(0x00000001u), fbits(0x00000002u), fbits(0x00000003u), fbits(0x00000004u)}, // subnormals
+                {fbits(0x3f808000u), 0.0f, 0.0f, 0.0f},                 // BF16 RNE tie to even (1.00390625 -> 0x3f80)
+                {fbits(0x3f818000u), 0.0f, 0.0f, 0.0f},                 // BF16 RNE tie to even (1.01171875 -> 0x3f82)
+                {3.0e38f, 3.0e38f, -3.0e38f, -3.0e38f},                 // (+Inf) + (-Inf) = NaN
+                {fbits(0x7f800000u), 1.0f, 2.0f, 3.0f},                 // +Inf
+                {fbits(0xff800000u), -1.0f, -2.0f, -3.0f},              // -Inf
+                {fbits(0x7fc01234u), 1.0f, 2.0f, 3.0f},                 // quiet NaN
+            };
+            for (size_t i = 0; i < kN; ++i) {
+                const auto& row = pat[i % std::size(pat)];
+                for (int r = 0; r < 4; ++r) edge[r][i] = row[r];
+            }
+            run_rsag(c, kN, /*check_traffic=*/false, &edge);
+        }
+        for (int r = 0; r < 4; ++r) CHECK(c.proxy[r].stats().fault_count == 0u, "%s: fault", s.name);
+        std::printf("[PASS] %-34s Paired-RS 4-wave/2-wave/1-wave + edge floats, 0-ULP, 0 opp R1 posts\n", s.name);
+    }
+
+    // 2. Fail-closed fault handling when a Step-1 (pair) or Step-2 (cross) paired-RS post fails.
+    for (const bool step2 : {false, true}) {
+        Cluster c({"paired RS fail", 1u, 4096u, true, true, true, 0u, 0u, true});
+        const int M = 16;
+        const uint64_t seq = c.next_seq();
+        // Rank 0 -> 1 is Step 1 (pair); rank 0 -> 3 is Step 2 (cross).
+        const int bad_dst = step2 ? 3 : 1;
+        c.wire.fail = [&](const Post& p) { return p.src == 0 && p.dst == bad_dst; };
+        c.open([&](int r, GpuDirectRingSlot& s) { std::memset(s.tx_buf, 0x11 * (r + 1), kTxCap); poison(s, 0u, kRxCap / 4u); });
+        for (int r = 0; r < 4; ++r) {
+            GpuDirectRingSlot& s = c.slot(r, seq);
+            s.op = GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16;
+            s.elem_count = static_cast<uint64_t>(M) * kRingWormholeHiddenSize;
+            s.dtype_bytes = 4u;
+            s.flags = kRingFlagDefault;
+            s.reserved0 = ring_wormhole_2wave_pack_meta(static_cast<uint32_t>(M), 2560u);
+            for (int w = 0; w < 2; ++w) ring_host_store_release(&s.gpu_wave_ready_seq[w].seq, seq);
+            c.ctrl(r)->gpu_seq_counter = seq;
+            ring_host_store_release(&s.gpu_ready_seq, seq);
+        }
+        for (int i = 0; i < 5000 && ring_host_load_acquire_u32(&c.ctrl(0)->fault) == 0u; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(ring_host_load_acquire_u32(&c.ctrl(0)->fault) != 0u, "failed paired-RS step %d must fault rank 0", step2 ? 2 : 1);
+        for (auto& p : c.proxy) p.stop();
+        CHECK(ring_host_load_acquire_u32(&c.ctrl(bad_dst)->fault) != 0u, "stopping after failed paired-RS must fault peer");
+    }
+    std::printf("[PASS] paired-RS Step-1 and Step-2 post failures raise fault fail-closed\n");
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1212,30 +1327,50 @@ void test_environment() {
         CHECK(r4::parse_bf16_ag_min_bytes(bad) == 0u, "malformed '%s' must be off", bad);
         CHECK(r4::parse_decode_ar_min_bytes(bad) == 0u, "malformed decode_ar '%s' must be off", bad);
     }
+    CHECK(!r4::parse_wormhole_paired_rs(nullptr) && !r4::parse_wormhole_paired_rs("") && !r4::parse_wormhole_paired_rs("0"), "paired RS default off");
+    CHECK(r4::parse_wormhole_paired_rs("1"), "paired RS opt-in");
+    for (const char* bad : {"2", "01", "1 ", " 1", "true", "on", "-1"}) {
+        CHECK(!r4::parse_wormhole_paired_rs(bad), "malformed '%s' must be off", bad);
+    }
+    for (int r = 0; r < 4; ++r) {
+        const int pair  = r4::paired_rs_pair_peer(r);
+        const int cross = r4::paired_rs_cross_peer(r);
+        const int opp   = r4::paired_rs_opp_peer(r);
+        CHECK(pair != r && cross != r && opp != r && pair != cross && pair != opp && cross != opp, "distinct peers");
+        CHECK((r ^ pair) != 2 && (r ^ cross) != 2 && (r ^ opp) == 2, "pair and cross are 1-hop neighbors");
+        CHECK(r4::paired_rs_pair_peer(pair) == r && r4::paired_rs_cross_peer(cross) == r, "symmetric edges");
+        CHECK(r4::paired_rs_pair_cross_quarter(r) == r4::paired_rs_cross_peer(pair), "pair-cross quarter matches");
+    }
     unsetenv("DS41_RING4_BF16_AG_MIN_BYTES");
     unsetenv("DS41_RING4_SPARSE_SWA");
     unsetenv("DS41_RING4_DECODE_AR_MIN_BYTES");
+    unsetenv("DS41_RING4_WORMHOLE_PAIRED_RS");
     CHECK(r4::from_env(true).bf16_ag_min_bytes == r4::kDefaultBf16AgMinBytes && r4::from_env(true).sparse_swa &&
-          r4::from_env(true).decode_ar_min_bytes == 0u, "bf16_ag/swa default on, decode_ar default off on ring4");
+          r4::from_env(true).decode_ar_min_bytes == 0u && !r4::from_env(true).wormhole_paired_rs,
+          "bf16_ag/swa default on, decode_ar/paired_rs default off on ring4");
     CHECK(!r4::from_env(false).any(), "all off when not ring4");
     setenv("DS41_RING4_BF16_AG_MIN_BYTES", "0", 1);
     setenv("DS41_RING4_SPARSE_SWA", "0", 1);
     setenv("DS41_RING4_DECODE_AR_MIN_BYTES", "0", 1);
+    setenv("DS41_RING4_WORMHOLE_PAIRED_RS", "0", 1);
     CHECK(!r4::from_env(true).any(), "all can be explicitly disabled");
     setenv("DS41_RING4_BF16_AG_MIN_BYTES", "32768", 1);
     setenv("DS41_RING4_SPARSE_SWA", "1", 1);
     setenv("DS41_RING4_DECODE_AR_MIN_BYTES", "16384", 1);
+    setenv("DS41_RING4_WORMHOLE_PAIRED_RS", "1", 1);
     CHECK(r4::from_env(true).bf16_ag_min_bytes == 32768u && r4::from_env(true).sparse_swa &&
-          r4::from_env(true).decode_ar_min_bytes == 16384u, "all on");
+          r4::from_env(true).decode_ar_min_bytes == 16384u && r4::from_env(true).wormhole_paired_rs, "all on");
     CHECK(!r4::from_env(false).any(), "only on a switchless four-rank ring");
 
     constexpr uint64_t d = 0x123456789ABCDEFull;
     CHECK(r4::fold_startup_agreement(d, {}) == d && r4::fold_startup_agreement(d, r4::from_env(false)) == d, "off keeps the digest");
-    CHECK(r4::fold_startup_agreement(d, {16384u, true, 0u}) == r4::fold_startup_agreement(d, {16384u, true}), "decode_ar=0 keeps digest");
-    const uint64_t all[] = {d, r4::fold_startup_agreement(d, {16384u, false, 0u}), r4::fold_startup_agreement(d, {32768u, false, 0u}),
-                            r4::fold_startup_agreement(d, {0u, true, 0u}), r4::fold_startup_agreement(d, {16384u, true, 0u}),
-                            r4::fold_startup_agreement(d, {0u, false, 16384u}), r4::fold_startup_agreement(d, {0u, false, 32768u}),
-                            r4::fold_startup_agreement(d, {16384u, true, 16384u}),
+    CHECK(r4::fold_startup_agreement(d, {16384u, true, 0u, false}) == r4::fold_startup_agreement(d, {16384u, true}), "defaults keep digest");
+    const uint64_t all[] = {d, r4::fold_startup_agreement(d, {16384u, false, 0u, false}), r4::fold_startup_agreement(d, {32768u, false, 0u, false}),
+                            r4::fold_startup_agreement(d, {0u, true, 0u, false}), r4::fold_startup_agreement(d, {16384u, true, 0u, false}),
+                            r4::fold_startup_agreement(d, {0u, false, 16384u, false}), r4::fold_startup_agreement(d, {0u, false, 32768u, false}),
+                            r4::fold_startup_agreement(d, {16384u, true, 16384u, false}),
+                            r4::fold_startup_agreement(d, {0u, false, 0u, true}), r4::fold_startup_agreement(d, {16384u, true, 0u, true}),
+                            r4::fold_startup_agreement(d, {16384u, true, 16384u, true}),
                             swa::fold_startup_agreement(d, true)};
     for (size_t i = 0; i < std::size(all); ++i) {
         for (size_t j = 0; j < i; ++j) CHECK(all[i] != all[j], "ranks with different settings must not agree");
@@ -1243,6 +1378,7 @@ void test_environment() {
     unsetenv("DS41_RING4_BF16_AG_MIN_BYTES");
     unsetenv("DS41_RING4_SPARSE_SWA");
     unsetenv("DS41_RING4_DECODE_AR_MIN_BYTES");
+    unsetenv("DS41_RING4_WORMHOLE_PAIRED_RS");
 
     // The plan is what the prefill says it needs.
     for (int r = 0; r < 4; ++r) {
@@ -1309,6 +1445,7 @@ int main(int argc, char** argv) {
         test_decode_ar({"decode_ar from 64 B, one rail", 0u, 4096u, false, true, true, 0u, 1u});
         test_decode_ar({"decode_ar switched, set", 0u, 4096u, true, false, true, 0u, 1u});
         test_decode_ar_off_is_unchanged();
+        test_wormhole_paired_rs();
     }
     if (on("swa")) {
         test_environment();
@@ -1322,6 +1459,7 @@ int main(int argc, char** argv) {
     if (on("mix")) {
         test_mix({"mix, native from 64 B, wrap", 1u, 4096u, true, true, true, UINT64_MAX - 150u, 1u}, 400, 11u);
         test_mix({"mix, native from 16 KiB", 16384u, 4096u, true, true, true, 0u, 16384u}, 400, 12u);
+        test_mix({"mix, paired RS + native 16 KiB", 16384u, 4096u, true, true, true, 0u, 16384u, true}, 300, 15u);
         test_mix({"mix, one rail", 1u, 4096u, false, true, true, 0u, 1u}, 200, 13u);
         test_mix({"mix, option off", 0u}, 200, 14u);
         for (const bool refuse : {false, true}) {

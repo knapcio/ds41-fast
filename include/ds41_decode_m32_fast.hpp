@@ -218,6 +218,41 @@ inline constexpr bool router_pdl_on(unsigned m, unsigned bit, int M) noexcept {
     return (m & bit) != 0u && M >= kPdlMinM && M <= kMaxM;
 }
 
+// DS41_MOE_REDASYNC_FAST_M8 (default 0): inside the M = 9..64 RedAsync routed MoE
+// kernels (GENERAL = true), run experts with m_cnt <= 8 on the C1 fast M8 path
+// (interleaved W1+W3 sharing smA8, ldmatrix.x2, no SMEM zero-padding, direct 32-byte
+// pair_out stores in W2). Bit-identical to the general tile; not in startup agreement.
+enum MoeRedAsyncFastM8Bits : unsigned {
+    kFastM8W1W3 = 1u,
+    kFastM8W2   = 2u,
+    kFastM8All  = 3u,
+};
+
+// Unset, empty or "0": off. "1".."3": that mask. Anything else is off, and init prints a warning.
+inline constexpr bool parse_moe_redasync_fast_m8_into(const char* v, unsigned& out) noexcept {
+    out = 0u;
+    if (v == nullptr || v[0] == '\0') return true;
+    if (v[1] != '\0' || v[0] < '0' || v[0] > '0' + static_cast<int>(kFastM8All)) return false;
+    out = static_cast<unsigned>(v[0] - '0');
+    return true;
+}
+
+struct MoeRedAsyncFastM8 {
+    unsigned mask  = 0u;
+    bool     known = true;
+};
+inline const MoeRedAsyncFastM8& moe_redasync_fast_m8_snapshot() noexcept {
+    static const MoeRedAsyncFastM8 s = [] {
+        MoeRedAsyncFastM8 r;
+        r.known = parse_moe_redasync_fast_m8_into(std::getenv("DS41_MOE_REDASYNC_FAST_M8"), r.mask);
+        return r;
+    }();
+    return s;
+}
+inline unsigned moe_redasync_fast_m8_mask() noexcept {
+    return moe_redasync_fast_m8_snapshot().mask;
+}
+
 // Only the bit that changes the AllReduce of 33..64 rows. Off keeps the digest of v0.13.0.
 inline constexpr std::uint64_t startup_tag(unsigned m) noexcept {
     return moe_two_wave64_on(m, kMinM64) ? 0x4D363457415645ULL : 0ULL; // "M64WAVE"

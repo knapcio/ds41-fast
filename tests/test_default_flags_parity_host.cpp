@@ -44,6 +44,7 @@
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_profiled_budget.hpp"
+#include "ds41_ring4_opt.hpp"
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
@@ -119,6 +120,8 @@ int main() {
         "DS41_ROUTER_SORT4",
         "DS41_TP3_ROUTER_ONE_WAVE",
         "DS41_ROUTER_SHARED_M32_PDL",
+        "DS41_MOE_REDASYNC_FAST_M8",
+        "DS41_RING4_WORMHOLE_PAIRED_RS",
         "DS41_BUDGET_FINISH_WEIGHT",
         "DS41_C1_K8_UNLOCK_TP3",
         "DS41_TP3_ROUTER_RANK2",
@@ -245,7 +248,9 @@ int main() {
     assert(ds41::bverify::parse_spec_verify_policy_env() == ds41::bverify::SpecVerifyPolicy::Gumbel);
     assert(ds41::pingpong::PingPongConfig::from_env().hybrid_16k_w1w3 == true);
     const auto c1_opts = ds41::c1::options();
-    assert(c1_opts.w1w3 == true && c1_opts.w2 == true);
+    assert(c1_opts.w1w3 == true && c1_opts.w2 == true && c1_opts.redasync_fast_m8 == 0u);
+    assert(ds41::m32_fast::moe_redasync_fast_m8_mask() == 0u);
+    assert(ds41::ring4_opt::from_env(true).wormhole_paired_rs == false);
     assert(ds41::p20bd::router_ldg256_enabled() == true);
     assert(ds41::decode_fused::router_sort4_enabled() == true);
     assert(ds41::decode_fused::parse_router_sort4("") == true);
