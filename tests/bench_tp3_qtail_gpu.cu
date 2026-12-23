@@ -187,7 +187,7 @@ size_t count_bit_diffs(Bench& b, int M, int x, int wrong_rows = 0) {
         b.heads(0, tp::wq_b_rows(o, 3), M, b.q.p, 0);
         CHECK_CUDA(cudaStreamSynchronize(b.s));
         const auto want = host(b.q.p, n);
-        CHECK_CUDA(cudaMemset(b.q.p, 0x7F, n * sizeof(BF)));
+        CHECK_CUDA(cudaMemsetAsync(b.q.p, 0x7F, n * sizeof(BF), b.s));
         b.heads(0, r2::qtail_own_rows(o, x), M, b.q.p, kCols0);
         auto rows = r2::qtail_foreign_rows(o, x);
         rows.first -= wrong_rows;
